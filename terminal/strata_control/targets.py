@@ -30,6 +30,24 @@ BACKEND_MATRIX: dict[str, tuple[str, ...]] = {
     "cpu": ("macos-arm64", "macos-x86_64", "windows-x86_64", "linux-x86_64"),
 }
 
+def _sycl_ling_ships() -> bool:
+    """THE Intel switch of Ling-3.2-Air (ling32_family.SYCL_ENGINE_SHIPPED).  Off: Intel Arc is a Linux-only family as before.  On: the Windows Ling SYCL engine (Level Zero) is a combination
+    the project commits to, so a `sycl` component may be activated on windows-x86_64.  One word flips both (the ship flip)."""
+    try:
+        from strata_control import ling32_family
+        return bool(ling32_family.SYCL_ENGINE_SHIPPED)
+    except Exception:                                  # noqa: BLE001 - the matrix must always load
+        return False
+
+
+def sycl_platforms(shipped: bool | None = None) -> tuple[str, ...]:
+    """Where a `sycl` component may be activated: Linux, and Windows once the Ling Intel engine ships."""
+    return ("linux-x86_64", "windows-x86_64") if (_sycl_ling_ships() if shipped is None else shipped) else ("linux-x86_64",)
+
+
+BACKEND_MATRIX["sycl"] = sycl_platforms()
+
+
 def host_platform() -> str:
     """This machine as an `os-arch` key, matching `BACKEND_MATRIX`."""
     # sysinfo, not platform: on Windows `platform.system()` and `.machine()` query WMI with no timeout, and a stuck winmgmt

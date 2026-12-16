@@ -139,23 +139,15 @@ def write_intel_notice(intel: dict[str, str], roots: list[str], out: Path) -> li
     folder.mkdir(parents=True, exist_ok=True)
     text = source.read_text(encoding="utf-8") + "\n" + "".join(f"  {name} <- {path}\n" for name, path in sorted(intel.items()))
     (folder / source.name).write_text(text, encoding="utf-8")
-    wanted = (("intel-oneapi-license.txt", ("license.txt", "license")), ("intel-oneapi-third-party-programs.txt", ("third-party-programs.txt", "third-party-programs")))
-    found = set()
-    for root in roots:
-        lic = Path(root) / "licensing"
-        if not lic.is_dir():
-            continue
-        for version in sorted((d for d in lic.iterdir() if d.is_dir()), key=lambda d: d.name, reverse=True):     # latest first
-            for dest, names in wanted:
-                if dest in found:
-                    continue
-                hit = next((f for f in sorted(version.iterdir()) if f.is_file() and f.name.lower() in names), None)
-                if hit is not None:
-                    _copy(hit, folder / dest)
-                    found.add(dest)
-    for dest, _names in wanted:
-        if dest not in found:
-            print(f"WARNING: {dest} not found under {roots}/licensing; the notice names it, so copy it into licenses/ by hand", file=sys.stderr)
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import lib_notices
+    texts = lib_notices.intel_license_files(lib_notices.intel_platform(intel))      # the checked-in oneAPI licence texts of the platform (notices/intel-oneapi/SOURCES.txt): never the build machine's
+    if not texts:
+        raise SystemExit(f"oneAPI libraries are bundled but tools/packaging/notices/{lib_notices.INTEL_SETS[lib_notices.intel_platform(intel)]}/ has no licence texts")
+    for src in texts:
+        _copy(src, folder / src.name)
     return sorted(intel)
 
 

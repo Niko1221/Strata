@@ -769,12 +769,19 @@ def run_cell(spec: dict, out_root: Path) -> dict:
     try:
         # ---- feed
         feed = spec["feed"]
+        trust = spec.get("trust")
         if not re.match(r"^https?://", feed):
-            feed_server = FeedServer(os.path.expanduser(feed))
+            feed_dir = os.path.expanduser(feed)
+            if not trust and os.path.isfile(os.path.join(feed_dir, "test-trust.json")):
+                trust = os.path.join(feed_dir, "test-trust.json")          # a test feed carries its own public key (install.sh in test mode reads it from there)
+            feed_server = FeedServer(feed_dir)
             feed = feed_server.url
         env["STRATA_UPDATE_FEED"] = feed
-        if spec.get("trust"):
-            env["STRATA_UPDATE_TRUSTED_KEYS"] = os.path.expanduser(spec["trust"])
+        if trust:
+            if not os.path.isfile(os.path.expanduser(trust)):
+                steps["install"] = step(FAIL, "the trust file %s of the test feed does not exist (a test feed needs test-trust.json in its folder: grid.py stage-feed)" % trust)
+                raise StopCell()
+            env["STRATA_UPDATE_TRUSTED_KEYS"] = os.path.expanduser(trust)
             env["STRATA_INSTALL_TEST_TRUST"] = "1"
         # ---- install (once per release label and box; later cells reuse it)
         mark = home / ".grid-install-ok"

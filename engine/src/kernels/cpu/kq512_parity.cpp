@@ -93,7 +93,7 @@ std::vector<std::vector<uint8_t>> make_acts(int type, int n, int nt, bool real) 
 
 double now_us() { return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
-int check(int type, int n, int rows, int& cases) {
+int check(int type, int n, int rows, int& cases, bool direct) {   // direct: the STRATA_RDNA23 rows (kq_avx512.hpp), the same bits
     int bad = 0;
     const pq::Tr tr = pq::traits(type);
     size_t rb = 0;
@@ -107,30 +107,30 @@ int check(int type, int n, int rows, int& cases) {
             std::vector<float> got((size_t) nt * rows), want((size_t) nt * rows);
             std::vector<float*> gp((size_t) nt);
             for (int t = 0; t < nt; ++t) gp[(size_t) t] = &got[(size_t) t * rows];
-            cpu::kq512_rows(type, w.data(), rb, n, ap, nt, gp.data(), 0, rows);
+            cpu::kq512_rows(type, w.data(), rb, n, ap, nt, gp.data(), 0, rows, direct);
             for (int t = 0; t < nt; ++t)
                 for (int r = 0; r < rows; ++r) tr.dot(n, &want[(size_t) t * rows + r], w.data() + (size_t) r * rb, ap[t]);
             ++cases;
             if (std::memcmp(got.data(), want.data(), got.size() * sizeof(float)) != 0) {
                 ++bad;
-                std::printf("  FAIL %s rows n=%d nt=%d %s\n", tname(type), n, nt, real ? "real activations" : "raw bytes");
+                std::printf("  FAIL %s rows%s n=%d nt=%d %s\n", tname(type), direct ? " (direct)" : "", n, nt, real ? "real activations" : "raw bytes");
             }
             // a sub-range of rows (the pool hands a thread a row range)
             if (rows > 8) {
                 std::vector<float> g2((size_t) nt * rows, 0.f);
                 for (int t = 0; t < nt; ++t) gp[(size_t) t] = &g2[(size_t) t * rows];
-                cpu::kq512_rows(type, w.data(), rb, n, ap, nt, gp.data(), 3, rows - 2);
+                cpu::kq512_rows(type, w.data(), rb, n, ap, nt, gp.data(), 3, rows - 2, direct);
                 bool same = true;
                 for (int t = 0; t < nt && same; ++t)
                     for (int r = 3; r < rows - 2; ++r)
                         if (std::memcmp(&g2[(size_t) t * rows + r], &want[(size_t) t * rows + r], 4) != 0) { same = false; break; }
                 ++cases;
-                if (!same) { ++bad; std::printf("  FAIL %s row range n=%d nt=%d\n", tname(type), n, nt); }
+                if (!same) { ++bad; std::printf("  FAIL %s row range%s n=%d nt=%d\n", tname(type), direct ? " (direct)" : "", n, nt); }
             }
             if (type == 12) {   // gate/up + SwiGLU
                 std::vector<float> gu((size_t) nt * rows), wu((size_t) nt * rows);
                 for (int t = 0; t < nt; ++t) gp[(size_t) t] = &gu[(size_t) t * rows];
-                cpu::kq512_gu_rows(type, w.data(), rb, (size_t) rows * rb, n, ap, nt, gp.data(), 0, rows);
+                cpu::kq512_gu_rows(type, w.data(), rb, (size_t) rows * rb, n, ap, nt, gp.data(), 0, rows, direct);
                 for (int t = 0; t < nt; ++t)
                     for (int r = 0; r < rows; ++r) {
                         float g = 0.f, u = 0.f;
@@ -141,7 +141,7 @@ int check(int type, int n, int rows, int& cases) {
                 ++cases;
                 if (std::memcmp(gu.data(), wu.data(), gu.size() * sizeof(float)) != 0) {
                     ++bad;
-                    std::printf("  FAIL Q4_K gate/up n=%d nt=%d %s\n", n, nt, real ? "real activations" : "raw bytes");
+                    std::printf("  FAIL Q4_K gate/up%s n=%d nt=%d %s\n", direct ? " (direct)" : "", n, nt, real ? "real activations" : "raw bytes");
                 }
             }
         }
@@ -196,9 +196,11 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) do_bench = do_bench || std::string(argv[i]) == "--bench";
     std::printf("kq512_parity: %s\n", cpu::cpu_name().c_str());
     int bad = 0, cases = 0;
-    for (const int n : {256, 512, 2560}) bad += check(12, n, 24, cases);       // gate/up: n_embd 2560 as the model has it, and shorter rows
-    for (const int n : {32, 96, 640}) bad += check(7, n, 24, cases);           // down: n_ff 640 (20 blocks), an odd 3-block row
-    for (const int n : {32, 96, 640}) bad += check(8, n, 24, cases);
+    for (const bool direct : {false, true}) {   // the default rows, then the STRATA_RDNA23 rows (a parameter since #795: kq_avx512.cpp reads no setting)
+        for (const int n : {256, 512, 2560}) bad += check(12, n, 24, cases, direct);       // gate/up: n_embd 2560 as the model has it, and shorter rows
+        for (const int n : {32, 96, 640}) bad += check(7, n, 24, cases, direct);           // down: n_ff 640 (20 blocks), an odd 3-block row
+        for (const int n : {32, 96, 640}) bad += check(8, n, 24, cases, direct);
+    }
     std::printf("kq512_parity: %d cases, %d differ: %s\n", cases, bad, bad == 0 ? "PASS" : "FAIL");
     if (do_bench) {
         bench(12, 2560, 256);

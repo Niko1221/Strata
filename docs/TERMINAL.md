@@ -38,6 +38,17 @@ Installed discovery scans only top-level `strata-*.json` files in the install fo
 
 `models list --served` uses the saved read-only connection and reports the **current server instance's** model ID and loaded state from telemetry. It is not a catalog of every installed or available model. `models import PATH --plan` inspects a local GGUF file or directory for bounded shard names, presence, regular files and GGUF v3 metadata. It checks for the expected `qwen4exp` architecture and `gpt2` tokenizer fields, and compares shard names with this checkout's known supported setup selections. It parses each bounded tensor directory, rejects payload extents past the end of a shard, and reports observed routed-expert encodings against the known variant's allowed encodings. An optional `mmproj` GGUF in the folder is listed as auxiliary and left untouched. A matching name produces a `setup_args_hint`, not a compatibility verdict: the preview does not read tensor payloads, hash entire files, verify provenance or test an engine load. Full artifact, model-pack, engine-version and hardware checks remain before actual adoption. No import, copy, download, repair or engine launch occurs in these inventory and preview commands.
 
+Model files you already have: `strata scan` says what the files in a folder (or one file) are, **by content, not by name** (the GGUF header and the exact size, and with `--verify sha` the SHA-256, against the published files), which role each file has (model, per-layer embeddings (PLE), draft layer, picture reader, Loop), what is missing with its size and source, and the folder a download of the missing files would go to (default: your folder). It never moves, renames, writes or repairs a file; a checksum mismatch is only reported.
+
+```sh
+strata scan /path/to/folder-or-file --verify size --output json
+strata downloads add /path/to/folder          # download what the scan says is missing, in the background (resumable)
+strata downloads list --output json           # progress, speed, time left, "Verifying" percent
+strata downloads pause|resume|cancel ID
+```
+
+`strata launch --model-path` and the app use such files where they are; for files under names of their own the scan's `use.files` goes to setup as `--gguf-file ROLE=PATH` (Qwen4 GGUF builds). The files an install prepares (the model view for the engine, the expert table, the draft layer's runtime) go to one folder of Strata's own per build (`models/qwen4-35b-a3b/prepared/<quant>`), not into your folder, unless you pass `--prepared-beside-files`.
+
 Save a monitor endpoint separately from the model's serving profile. A connection stores the server root, an optional reverse-proxy prefix and the **name** of a credential environment variable; it never stores the secret:
 
 ```sh

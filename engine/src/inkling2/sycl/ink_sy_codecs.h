@@ -740,7 +740,8 @@ inline void k_linear_sk_sg16(const uint8_t* W, int N, int K, const float* X, flo
 
 // GPU-side expert binning (1 WG of 128 threads = 8 SG16, 1 thread per expert e in 0..127)
 // When ex_layer != nullptr, only bins experts owned by this GPU (ex_layer[e].body_ptr != nullptr) for Dual-GPU EP!
-inline void k_moe_plan_sg16_q(sycl::queue& q, const int* topk_idx, int P, int* uexp, int* uoff, int* ucnt, int* pair_list, int* n_uniq_dev,
+template <class QT>
+inline void k_moe_plan_sg16_q(QT& q, const int* topk_idx, int P, int* uexp, int* uoff, int* ucnt, int* pair_list, int* n_uniq_dev,
                               const InkSyExpertDev* ex_layer = nullptr) {
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<int, 1> sg_u(8, h);
@@ -777,8 +778,9 @@ inline void k_moe_plan_sg16(const int* topk_idx, int P, int* uexp, int* uoff, in
 }
 
 // Fused w13 + SITU(4.0, 25.0) + 1/sq_xd_dn (grid: 72 x max_uniq, 256 threads = 16 SG16 -> 16 inter channels/WG)
+template <class QT>
 inline void k_moe_gu_situ_sg16_q(
-    sycl::queue& q,
+    QT& q,
     const InkSyExpertDev* ex_layer, const float* x_in,
     const int* uexp, const int* uoff, const int* ucnt, const int* pair_list, const int* n_uniq_dev,
     int max_uniq, float* h_act) {
@@ -907,8 +909,9 @@ inline void k_moe_gu_situ_sg16_q(
 
 // Down projection w2 (SF4 / MX8 / paired 2-row S_K SB_0..SB_8) * router weight -> y_pairs [P, 2304]
 // Grid: 72 x max_uniq, 256 threads = 16 SG16 (each SG handles 1 row-pair = 2 output rows!)
+template <class QT>
 inline void k_moe_dn_sg16_q(
-    sycl::queue& q,
+    QT& q,
     const InkSyExpertDev* ex_layer, const float* topk_w,
     const int* uexp, const int* uoff, const int* ucnt, const int* pair_list, const int* n_uniq_dev,
     int max_uniq, const float* h_act, float* y_pairs) {
@@ -1046,7 +1049,8 @@ inline void k_moe_dn_sg16(
     k_moe_dn_sg16_q(Q(), ex_layer, topk_w, uexp, uoff, ucnt, pair_list, n_uniq_dev, max_uniq, h_act, y_pairs);
 }
 
-inline void k_moe_reduce8_sg16_q(sycl::queue& q, const float* y_pairs, float* moe_out, int M,
+template <class QT>
+inline void k_moe_reduce8_sg16_q(QT& q, const float* y_pairs, float* moe_out, int M,
                                  const InkSyExpertDev* ex_layer = nullptr, const int* topk_idx = nullptr) {
     q.parallel_for(NR2(9, (size_t)M, 256), [=](sycl::nd_item<2> it) INK_REQD_SG16 {
         const int m = (int)it.get_group(0);

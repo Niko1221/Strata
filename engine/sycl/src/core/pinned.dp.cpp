@@ -3,6 +3,7 @@
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
 #include "strata/core/pinned.hpp"
+#include "strata/copy_queue.hpp"
 #include "strata/platform/memory.hpp"
 
 #include <atomic>
@@ -38,6 +39,26 @@
 #define MAP_HUGE_2MB (21 << 26)
 #endif
 #endif
+
+namespace strata {
+namespace {
+std::mutex& copy_reg_mu() { static std::mutex m; return m; }
+std::vector<std::pair<uintptr_t, uintptr_t>>& copy_reg_ranges() {
+    static std::vector<std::pair<uintptr_t, uintptr_t>> v;
+    return v;
+}
+}  // namespace
+
+bool sycl_arena_copy_registered(const void* ptr) {
+    if (ptr == nullptr) return false;
+    const uintptr_t a = reinterpret_cast<uintptr_t>(ptr);
+    std::lock_guard<std::mutex> lk(copy_reg_mu());
+    for (const auto& r : copy_reg_ranges()) {
+        if (a >= r.first && a < r.second) return true;
+    }
+    return false;
+}
+}  // namespace strata
 
 namespace strata::core {
 
@@ -326,19 +347,8 @@ namespace {
 bool sliced_pin_limit(uint64_t& limit, std::string& why) {
     constexpr uint64_t GiB = 1ull << 30;
     char buf[256];
-    int dev = 0;
-    cudaDeviceProp p{};
-    uint64_t budget = 0, usage = 0;
-    std::string err = "no CUDA device properties";
-    if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
-        strata::platform::gpu_shared_memory_budget(p.luid, budget, usage, err)) {
-        limit = budget > usage + 4 * GiB ? budget - usage - 4 * GiB : 0;
-        std::snprintf(buf, sizeof buf, "the GPU's shared-memory budget %.1f GiB - %.1f GiB in use - 4 GiB",
-                      (double) budget / GiB, (double) usage / GiB);
-        why = buf;
-        return true;
-    }
-    (void) cudaGetLastError();
+    // SYCL port: there is no cudaHostRegister and no CUDA device properties; pinning is a no-op here, so only the RAM rule applies
+    std::string err = "no GPU shared-memory budget on this backend";
     const uint64_t ram = strata::platform::total_physical_memory();
     if (ram == 0) return false;
     limit = ram / 2 > 8 * GiB ? ram / 2 - 8 * GiB : 0;
@@ -374,6 +384,23 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t> &bounds,
         mapping_base = base;
         mapping_bytes = bytes;
     }
+
+#if defined(SYCL_EXT_ONEAPI_COPY_OPTIMIZE)
+    if (base != nullptr) {
+        const char* reg = std::getenv("STRATA_ARENA_COPY_REGISTER");
+        if (reg != nullptr && reg[0] == '1') {
+            try {
+                sycl::ext::oneapi::experimental::prepare_for_device_copy(base, bytes, dpct::get_in_order_queue());
+                std::lock_guard<std::mutex> lk(strata::copy_reg_mu());
+                const uintptr_t p0 = reinterpret_cast<uintptr_t>(base);
+                strata::copy_reg_ranges().emplace_back(p0, p0 + (uintptr_t) bytes);
+                note = "imported for device copies (STRATA_ARENA_COPY_REGISTER=1); " + note;
+            } catch (const sycl::exception& ex) {
+                note = std::string("import for device copies refused (") + ex.what() + "); " + note;
+            }
+        }
+    }
+#endif
 
     // Register with CUDA BEFORE any page is touched: cudaHostRegister pins what is resident now, and a region
     // that has already been faulted in page by page is far more expensive to register and may fail outright.
@@ -524,6 +551,23 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds, De
         mapping_base = base;
         mapping_bytes = bytes;
     }
+
+#if defined(SYCL_EXT_ONEAPI_COPY_OPTIMIZE)
+    if (base != nullptr) {
+        const char* reg = std::getenv("STRATA_ARENA_COPY_REGISTER");
+        if (reg != nullptr && reg[0] == '1') {
+            try {
+                sycl::ext::oneapi::experimental::prepare_for_device_copy(base, bytes, dpct::get_in_order_queue());
+                std::lock_guard<std::mutex> lk(strata::copy_reg_mu());
+                const uintptr_t p0 = reinterpret_cast<uintptr_t>(base);
+                strata::copy_reg_ranges().emplace_back(p0, p0 + (uintptr_t) bytes);
+                note = "imported for device copies (STRATA_ARENA_COPY_REGISTER=1); " + note;
+            } catch (const sycl::exception& ex) {
+                note = std::string("import for device copies refused (") + ex.what() + "); " + note;
+            }
+        }
+    }
+#endif
     slice_bytes = 1;   // sliced: one registration per layer
 }
 
@@ -574,6 +618,24 @@ catch (sycl::exception const &exc) {
 
 PinnedArena::~PinnedArena() {
     if (base) {
+#if defined(SYCL_EXT_ONEAPI_COPY_OPTIMIZE)
+        {
+            const uintptr_t p0 = reinterpret_cast<uintptr_t>(base);
+            bool had_reg = false;
+            {
+                std::lock_guard<std::mutex> lk(strata::copy_reg_mu());
+                auto& v = strata::copy_reg_ranges();
+                for (auto it = v.begin(); it != v.end(); ++it) {
+                    if (it->first == p0) { v.erase(it); had_reg = true; break; }
+                }
+            }
+            if (had_reg) {
+                try {
+                    sycl::ext::oneapi::experimental::release_from_device_copy(base, dpct::get_in_order_queue());
+                } catch (...) {}
+            }
+        }
+#endif
         if (locked_bytes) strata::platform::unlock_resident((uint8_t*) base + (slice_bytes ? registered_bytes : 0), locked_bytes);
         if (slice_bytes) {
             /*

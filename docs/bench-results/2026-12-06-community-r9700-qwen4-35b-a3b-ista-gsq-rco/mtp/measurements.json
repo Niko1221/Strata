@@ -1,0 +1,710 @@
+{
+ "iq2_s-no-mtp": {
+  "engine": "build-hip/strata, engine 0.1.75.2 (main 209be8e61 + #7896's commit, see README)",
+  "file": "IQ2_S",
+  "drafter": null,
+  "spec": 2,
+  "spec_min_p": "0.00",
+  "expert_cache": "auto",
+  "expert_slots": 10240,
+  "engine_info_drafting": {
+   "drafting": "off",
+   "spec": 4,
+   "mtp_max": 2,
+   "lookup": 3
+  },
+  "card_used_before_mib": 9857,
+  "engine_vram_after_load_mib": 13170,
+  "engine_vram_peak_mib": 13254,
+  "load_s": 13.0,
+  "known_answer_start": "42",
+  "known_answer_end": "42",
+  "nonfinite_log_lines": 0,
+  "chat_decode_tps": {
+   "median": 85.9,
+   "min": 85.1,
+   "max": 88.3,
+   "n": 9
+  },
+  "agent_turn_decode_tps": {
+   "median": 85.7,
+   "min": 81.8,
+   "max": 90.5,
+   "n": 10
+  },
+  "prompt_4k_tps": {
+   "median": 3032.4,
+   "min": 2947.2,
+   "max": 3039.7,
+   "n": 3
+  },
+  "prompt_16k_tps": {
+   "median": 3218.7,
+   "min": 3164.6,
+   "max": 3275.8,
+   "n": 3
+  },
+  "strata_bench_failures": [
+   {
+    "where": "agent",
+    "error": "no token came back"
+   }
+  ],
+  "code_tps_after_first_token": {
+   "median": 90.0,
+   "min": 88.8,
+   "max": 91.3,
+   "n": 3
+  },
+  "prose_tps_after_first_token": {
+   "median": 85.7,
+   "min": 85.5,
+   "max": 88.9,
+   "n": 3
+  },
+  "drafts_offered": 506,
+  "drafts_accepted": 261,
+  "mtp_load_lines": []
+ },
+ "iq2_s-mtp-ista-spec3": {
+  "engine": "build-hip/strata, engine 0.1.75.2 (main 209be8e61 + #7896's commit, see README)",
+  "file": "IQ2_S",
+  "drafter": "ista-blk40-q4k",
+  "spec": 3,
+  "spec_min_p": "0.50",
+  "expert_cache": "auto",
+  "expert_slots": 10240,
+  "engine_info_drafting": {
+   "drafting": "mtp",
+   "spec": 5,
+   "mtp_max": 3,
+   "lookup": 3
+  },
+  "card_used_before_mib": 9813,
+  "engine_vram_after_load_mib": 13892,
+  "engine_vram_peak_mib": 13979,
+  "load_s": 11.5,
+  "known_answer_start": "42",
+  "known_answer_end": "42",
+  "nonfinite_log_lines": 0,
+  "chat_decode_tps": {
+   "median": 128.9,
+   "min": 113.3,
+   "max": 160.5,
+   "n": 9
+  },
+  "agent_turn_decode_tps": {
+   "median": 134.2,
+   "min": 117.0,
+   "max": 147.9,
+   "n": 15
+  },
+  "prompt_4k_tps": {
+   "median": 2446.9,
+   "min": 2389.7,
+   "max": 2480.0,
+   "n": 3
+  },
+  "prompt_16k_tps": {
+   "median": 2624.7,
+   "min": 2607.5,
+   "max": 2672.7,
+   "n": 3
+  },
+  "strata_bench_failures": [],
+  "code_tps_after_first_token": {
+   "median": 154.0,
+   "min": 152.0,
+   "max": 155.9,
+   "n": 3
+  },
+  "prose_tps_after_first_token": {
+   "median": 131.5,
+   "min": 130.9,
+   "max": 133.2,
+   "n": 3
+  },
+  "drafts_offered": 4083,
+  "drafts_accepted": 3177,
+  "mtp_load_lines": [
+   "strata mtp: draft layer loaded (native Q4_K/Q4_K), 576 MiB of VRAM (experts 432, dense 61), files read in 0.41 s (1190 MiB/s)",
+   "strata mtp: draft head over 106299 tokens (142.7 MiB)"
+  ]
+ },
+ "iq2_s-mtp-ista-spec2": {
+  "engine": "build-hip/strata, engine 0.1.75.2 (main 209be8e61 + #7896's commit, see README)",
+  "file": "IQ2_S",
+  "drafter": "ista-blk40-q4k",
+  "spec": 2,
+  "spec_min_p": "0.50",
+  "expert_cache": "auto",
+  "expert_slots": 10240,
+  "engine_info_drafting": {
+   "drafting": "mtp",
+   "spec": 4,
+   "mtp_max": 2,
+   "lookup": 3
+  },
+  "card_used_before_mib": 9877,
+  "engine_vram_after_load_mib": 13970,
+  "engine_vram_peak_mib": 13987,
+  "load_s": 12.5,
+  "known_answer_start": "42",
+  "known_answer_end": "42",
+  "nonfinite_log_lines": 0,
+  "chat_decode_tps": {
+   "median": 120.7,
+   "min": 109.4,
+   "max": 137.8,
+   "n": 9
+  },
+  "agent_turn_decode_tps": {
+   "median": 121.5,
+   "min": 114.5,
+   "max": 131.0,
+   "n": 15
+  },
+  "prompt_4k_tps": {
+   "median": 2455.6,
+   "min": 2385.9,
+   "max": 2473.1,
+   "n": 3
+  },
+  "prompt_16k_tps": {
+   "median": 2638.3,
+   "min": 2628.2,
+   "max": 2668.6,
+   "n": 3
+  },
+  "strata_bench_failures": [],
+  "code_tps_after_first_token": {
+   "median": 145.5,
+   "min": 140.4,
+   "max": 145.5,
+   "n": 3
+  },
+  "prose_tps_after_first_token": {
+   "median": 127.7,
+   "min": 126.3,
+   "max": 128.6,
+   "n": 3
+  },
+  "drafts_offered": 2890,
+  "drafts_accepted": 2491,
+  "mtp_load_lines": [
+   "strata mtp: draft layer loaded (native Q4_K/Q4_K), 575 MiB of VRAM (experts 432, dense 61), files read in 0.38 s (1291 MiB/s)",
+   "strata mtp: draft head over 106299 tokens (142.7 MiB)"
+  ]
+ },
+ "iq2_s-mtp-ista-spec4": {
+  "engine": "build-hip/strata, engine 0.1.75.2 (main 209be8e61 + #7896's commit, see README)",
+  "file": "IQ2_S",
+  "drafter": "ista-blk40-q4k",
+  "spec": 4,
+  "spec_min_p": "0.50",
+  "expert_cache": "auto",
+  "expert_slots": 10240,
+  "engine_info_drafting": {
+   "drafting": "mtp",
+   "spec": 6,
+   "mtp_max": 4,
+   "lookup": 3
+  },
+  "card_used_before_mib": 9886,
+  "engine_vram_after_load_mib": 13920,
+  "engine_vram_peak_mib": 14032,
+  "load_s": 12.5,
+  "known_answer_start": "42",
+  "known_answer_end": "42",
+  "nonfinite_log_lines": 0,
+  "chat_decode_tps": {
+   "median": 122.4,
+   "min": 115.2,
+   "max": 160.6,
+   "n": 9
+  },
+  "agent_turn_decode_tps": {
+   "median": 124.0,
+   "min": 113.6,
+   "max": 138.3,
+   "n": 15
+  },
+  "prompt_4k_tps": {
+   "median": 2474.5,
+   "min": 2470.7,
+   "max": 3028.0,
+   "n": 3
+  },
+  "prompt_16k_tps": {
+   "median": 2627.0,
+   "min": 2623.1,
+   "max": 2685.6,
+   "n": 3
+  },
+  "strata_bench_failures": [],
+  "code_tps_after_first_token": {
+   "median": 155.0,
+   "min": 151.7,
+   "max": 155.2,
+   "n": 3
+  },
+  "prose_tps_after_first_token": {
+   "median": 126.7,
+   "min": 125.8,
+   "max": 128.9,
+   "n": 3
+  },
+  "drafts_offered": 4395,
+  "drafts_accepted": 3216,
+  "mtp_load_lines": [
+   "strata mtp: draft layer loaded (native Q4_K/Q4_K), 576 MiB of VRAM (experts 432, dense 61), files read in 0.41 s (1214 MiB/s)",
+   "strata mtp: draft head over 106299 tokens (142.7 MiB)"
+  ]
+ },
+ "iq2_s-mtp-unsloth-q8-spec3": {
+  "engine": "build-hip/strata, engine 0.1.75.2 (main 209be8e61 + #7896's commit, see README)",
+  "file": "IQ2_S",
+  "drafter": "unsloth-mtp-q8_0",
+  "spec": 3,
+  "spec_min_p": "0.50",
+  "expert_cache": "auto",
+  "expert_slots": 10240,
+  "engine_info_drafting": {
+   "drafting": "mtp",
+   "spec": 5,
+   "mtp_max": 3,
+   "lookup": 3
+  },
+  "card_used_before_mib": 9878,
+  "engine_vram_after_load_mib": 14291,
+  "engine_vram_peak_mib": 14318,
+  "load_s": 13.0,
+  "known_answer_start": "42",
+  "known_answer_end": "42",
+  "nonfinite_log_lines": 0,
+  "chat_decode_tps": {
+   "median": 131.9,
+   "min": 120.7,
+   "max": 154.1,
+   "n": 9
+  },
+  "agent_turn_decode_tps": {
+   "median": 131.4,
+   "min": 114.5,
+   "max": 145.6,
+   "n": 15
+  },
+  "prompt_4k_tps": {
+   "median": 2463.5,
+   "min": 2428.4,
+   "max": 2481.2,
+   "n": 3
+  },
+  "prompt_16k_tps": {
+   "median": 2667.8,
+   "min": 2665.5,
+   "max": 2742.2,
+   "n": 3
+  },
+  "strata_bench_failures": [],
+  "code_tps_after_first_token": {
+   "median": 158.6,
+   "min": 153.6,
+   "max": 159.1,
+   "n": 3
+  },
+  "prose_tps_after_first_token": {
+   "median": 132.9,
+   "min": 132.1,
+   "max": 134.8,
+   "n": 3
+  },
+  "drafts_offered": 3971,
+  "drafts_accepted": 3088,
+  "mtp_load_lines": [
+   "strata mtp: draft layer loaded (native Q8_0/Q8_0), 960 MiB of VRAM (experts 816, dense 61), files read in 0.66 s (1324 MiB/s)",
+   "strata mtp: draft head over 106299 tokens (142.7 MiB)"
+  ]
+ },
+ "iq3_xxs-no-mtp": {
+  "engine": "build-hip/strata, engine 0.1.75.2 (main 209be8e61 + #7896's commit, see README)",
+  "file": "IQ3_XXS",
+  "drafter": null,
+  "spec": 2,
+  "spec_min_p": "0.00",
+  "expert_cache": "auto",
+  "expert_slots": 10240,
+  "engine_info_drafting": {
+   "drafting": "off",
+   "spec": 4,
+   "mtp_max": 2,
+   "lookup": 3
+  },
+  "card_used_before_mib": 9805,
+  "engine_vram_after_load_mib": 15170,
+  "engine_vram_peak_mib": 15254,
+  "load_s": 13.0,
+  "known_answer_start": "42",
+  "known_answer_end": "42",
+  "nonfinite_log_lines": 0,
+  "chat_decode_tps": {
+   "median": 84.6,
+   "min": 81.8,
+   "max": 86.8,
+   "n": 9
+  },
+  "agent_turn_decode_tps": {
+   "median": 83.5,
+   "min": 81.4,
+   "max": 98.8,
+   "n": 15
+  },
+  "prompt_4k_tps": {
+   "median": 3043.1,
+   "min": 2919.6,
+   "max": 3053.6,
+   "n": 3
+  },
+  "prompt_16k_tps": {
+   "median": 3187.8,
+   "min": 3182.6,
+   "max": 3370.4,
+   "n": 3
+  },
+  "strata_bench_failures": [],
+  "code_tps_after_first_token": {
+   "median": 85.6,
+   "min": 84.6,
+   "max": 85.8,
+   "n": 3
+  },
+  "prose_tps_after_first_token": {
+   "median": 84.1,
+   "min": 83.5,
+   "max": 84.2,
+   "n": 3
+  },
+  "drafts_offered": 700,
+  "drafts_accepted": 299,
+  "mtp_load_lines": []
+ },
+ "iq3_xxs-mtp-ista-spec3": {
+  "engine": "build-hip/strata, engine 0.1.75.2 (main 209be8e61 + #7896's commit, see README)",
+  "file": "IQ3_XXS",
+  "drafter": "ista-blk40-q4k",
+  "spec": 3,
+  "spec_min_p": "0.50",
+  "expert_cache": "auto",
+  "expert_slots": 10240,
+  "engine_info_drafting": {
+   "drafting": "mtp",
+   "spec": 5,
+   "mtp_max": 3,
+   "lookup": 3
+  },
+  "card_used_before_mib": 9811,
+  "engine_vram_after_load_mib": 15932,
+  "engine_vram_peak_mib": 15955,
+  "load_s": 13.5,
+  "known_answer_start": "42",
+  "known_answer_end": "42",
+  "nonfinite_log_lines": 0,
+  "chat_decode_tps": {
+   "median": 120.5,
+   "min": 109.6,
+   "max": 152.5,
+   "n": 9
+  },
+  "agent_turn_decode_tps": {
+   "median": 124.6,
+   "min": 115.7,
+   "max": 135.0,
+   "n": 15
+  },
+  "prompt_4k_tps": {
+   "median": 2422.6,
+   "min": 2372.0,
+   "max": 2440.9,
+   "n": 3
+  },
+  "prompt_16k_tps": {
+   "median": 2598.6,
+   "min": 2590.8,
+   "max": 2678.3,
+   "n": 3
+  },
+  "strata_bench_failures": [],
+  "code_tps_after_first_token": {
+   "median": 143.5,
+   "min": 142.0,
+   "max": 144.8,
+   "n": 3
+  },
+  "prose_tps_after_first_token": {
+   "median": 122.4,
+   "min": 122.0,
+   "max": 123.9,
+   "n": 3
+  },
+  "drafts_offered": 4555,
+  "drafts_accepted": 3479,
+  "mtp_load_lines": [
+   "strata mtp: draft layer loaded (native Q4_K/Q4_K), 576 MiB of VRAM (experts 432, dense 61), files read in 0.40 s (1222 MiB/s)",
+   "strata mtp: draft head over 106299 tokens (170.3 MiB)"
+  ]
+ },
+ "iq2_s-cache-1024-no-mtp": {
+  "engine": "build-hip/strata, engine 0.1.75.2 (main 209be8e61 + #7896's commit, see README)",
+  "file": "IQ2_S",
+  "drafter": null,
+  "spec": 2,
+  "spec_min_p": "0.00",
+  "expert_cache": "1024",
+  "expert_slots": 1401,
+  "engine_info_drafting": {
+   "drafting": "off",
+   "spec": 4,
+   "mtp_max": 2,
+   "lookup": 3
+  },
+  "card_used_before_mib": 9877,
+  "engine_vram_after_load_mib": 4844,
+  "engine_vram_peak_mib": 4865,
+  "load_s": 10.5,
+  "known_answer_start": "42",
+  "known_answer_end": "42",
+  "nonfinite_log_lines": 0,
+  "chat_decode_tps": {
+   "median": 67.0,
+   "min": 65.1,
+   "max": 69.7,
+   "n": 9
+  },
+  "agent_turn_decode_tps": {
+   "median": 68.3,
+   "min": 64.7,
+   "max": 75.1,
+   "n": 15
+  },
+  "prompt_4k_tps": {
+   "median": 2719.3,
+   "min": 2586.5,
+   "max": 2743.7,
+   "n": 3
+  },
+  "prompt_16k_tps": {
+   "median": 2826.2,
+   "min": 2764.7,
+   "max": 2834.7,
+   "n": 3
+  },
+  "strata_bench_failures": [],
+  "code_tps_after_first_token": {
+   "median": 69.7,
+   "min": 69.0,
+   "max": 69.7,
+   "n": 3
+  },
+  "prose_tps_after_first_token": {
+   "median": 69.0,
+   "min": 67.2,
+   "max": 69.4,
+   "n": 3
+  },
+  "drafts_offered": 415,
+  "drafts_accepted": 228,
+  "mtp_load_lines": []
+ },
+ "iq2_s-cache-1024-mtp-ista-spec3": {
+  "engine": "build-hip/strata, engine 0.1.75.2 (main 209be8e61 + #7896's commit, see README)",
+  "file": "IQ2_S",
+  "drafter": "ista-blk40-q4k",
+  "spec": 3,
+  "spec_min_p": "0.50",
+  "expert_cache": "1024",
+  "expert_slots": 1401,
+  "engine_info_drafting": {
+   "drafting": "mtp",
+   "spec": 5,
+   "mtp_max": 3,
+   "lookup": 3
+  },
+  "card_used_before_mib": 9813,
+  "engine_vram_after_load_mib": 5579,
+  "engine_vram_peak_mib": 5669,
+  "load_s": 12.0,
+  "known_answer_start": "42",
+  "known_answer_end": "42",
+  "nonfinite_log_lines": 0,
+  "chat_decode_tps": {
+   "median": 90.0,
+   "min": 86.1,
+   "max": 107.1,
+   "n": 9
+  },
+  "agent_turn_decode_tps": {
+   "median": 99.1,
+   "min": 89.0,
+   "max": 112.5,
+   "n": 15
+  },
+  "prompt_4k_tps": {
+   "median": 1909.7,
+   "min": 1906.5,
+   "max": 1964.2,
+   "n": 3
+  },
+  "prompt_16k_tps": {
+   "median": 2069.9,
+   "min": 2036.8,
+   "max": 2085.6,
+   "n": 3
+  },
+  "strata_bench_failures": [],
+  "code_tps_after_first_token": {
+   "median": 109.0,
+   "min": 105.7,
+   "max": 111.7,
+   "n": 3
+  },
+  "prose_tps_after_first_token": {
+   "median": 94.7,
+   "min": 93.4,
+   "max": 95.4,
+   "n": 3
+  },
+  "drafts_offered": 3801,
+  "drafts_accepted": 2961,
+  "mtp_load_lines": [
+   "strata mtp: draft layer loaded (native Q4_K/Q4_K), 576 MiB of VRAM (experts 432, dense 61), files read in 0.41 s (1199 MiB/s)",
+   "strata mtp: draft head over 106299 tokens (142.7 MiB)"
+  ]
+ },
+ "iq2_s-no-mtp-repeat": {
+  "engine": "build-hip/strata, engine 0.1.75.2 (main 209be8e61 + #7896's commit, see README)",
+  "file": "IQ2_S",
+  "drafter": null,
+  "spec": 2,
+  "spec_min_p": "0.00",
+  "expert_cache": "auto",
+  "expert_slots": 10240,
+  "engine_info_drafting": {
+   "drafting": "off",
+   "spec": 4,
+   "mtp_max": 2,
+   "lookup": 3
+  },
+  "card_used_before_mib": 9931,
+  "engine_vram_after_load_mib": 13186,
+  "engine_vram_peak_mib": 13203,
+  "load_s": 12.0,
+  "known_answer_start": "42",
+  "known_answer_end": "42",
+  "nonfinite_log_lines": 0,
+  "chat_decode_tps": {
+   "median": 85.4,
+   "min": 83.4,
+   "max": 90.0,
+   "n": 9
+  },
+  "agent_turn_decode_tps": {
+   "median": 83.6,
+   "min": 77.0,
+   "max": 103.1,
+   "n": 15
+  },
+  "prompt_4k_tps": {
+   "median": 2880.7,
+   "min": 2490.7,
+   "max": 3031.7,
+   "n": 3
+  },
+  "prompt_16k_tps": {
+   "median": 3175.4,
+   "min": 2688.9,
+   "max": 3281.3,
+   "n": 3
+  },
+  "strata_bench_failures": [],
+  "code_tps_after_first_token": {
+   "median": 90.6,
+   "min": 89.4,
+   "max": 91.4,
+   "n": 3
+  },
+  "prose_tps_after_first_token": {
+   "median": 85.3,
+   "min": 84.5,
+   "max": 85.5,
+   "n": 3
+  },
+  "drafts_offered": 567,
+  "drafts_accepted": 289,
+  "mtp_load_lines": []
+ },
+ "iq2_s-mtp-ista-spec3-repeat": {
+  "engine": "build-hip/strata, engine 0.1.75.2 (main 209be8e61 + #7896's commit, see README)",
+  "file": "IQ2_S",
+  "drafter": "ista-blk40-q4k",
+  "spec": 3,
+  "spec_min_p": "0.50",
+  "expert_cache": "auto",
+  "expert_slots": 10240,
+  "engine_info_drafting": {
+   "drafting": "mtp",
+   "spec": 5,
+   "mtp_max": 3,
+   "lookup": 3
+  },
+  "card_used_before_mib": 9931,
+  "engine_vram_after_load_mib": 13907,
+  "engine_vram_peak_mib": 13932,
+  "load_s": 12.5,
+  "known_answer_start": "42",
+  "known_answer_end": "42",
+  "nonfinite_log_lines": 0,
+  "chat_decode_tps": {
+   "median": 125.6,
+   "min": 119.9,
+   "max": 149.5,
+   "n": 9
+  },
+  "agent_turn_decode_tps": {
+   "median": 130.3,
+   "min": 107.9,
+   "max": 146.2,
+   "n": 15
+  },
+  "prompt_4k_tps": {
+   "median": 2429.4,
+   "min": 2310.5,
+   "max": 2447.0,
+   "n": 3
+  },
+  "prompt_16k_tps": {
+   "median": 2607.3,
+   "min": 2604.3,
+   "max": 2671.2,
+   "n": 3
+  },
+  "strata_bench_failures": [],
+  "code_tps_after_first_token": {
+   "median": 155.4,
+   "min": 149.9,
+   "max": 156.2,
+   "n": 3
+  },
+  "prose_tps_after_first_token": {
+   "median": 129.3,
+   "min": 127.3,
+   "max": 131.2,
+   "n": 3
+  },
+  "drafts_offered": 3943,
+  "drafts_accepted": 3074,
+  "mtp_load_lines": [
+   "strata mtp: draft layer loaded (native Q4_K/Q4_K), 576 MiB of VRAM (experts 432, dense 61), files read in 0.41 s (1213 MiB/s)",
+   "strata mtp: draft head over 106299 tokens (142.7 MiB)"
+  ]
+ }
+}

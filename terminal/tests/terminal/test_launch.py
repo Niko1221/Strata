@@ -145,10 +145,14 @@ class CatalogRules(unittest.TestCase):
         with Home():
             cat = catalog(hw)
             rows = {r.model: r for r in cat.rows()}
-            self.assertEqual(set(rows), {"Q2_0", "IQ3_XXS", "IQ3_S", "Gyro-S", "Gyro-M", "UD-IQ1_M",
-                                "UD-Q2_0", "UD-IQ2_XS", "UD-Q2_K_XL", "UD-IQ3_XXS", "UD-Q3_K_XL", "UD-IQ4_XS-v31", "UD-Q4_K_XL", "UD-Q5_K_XL", "UD-Q6_K_XL",
+            from strata_control import qwen4_family
+            kq = set(qwen4_family.KQ_BUILDS) if qwen4_family.KQ_PUBLIC else set()          # ISTA-DASLab's kquants, once their repo is public (they run on a Mac too)
+            self.assertEqual(set(rows) - kq, {"Q2_0", "IQ3_XXS", "IQ3_S", "Gyro-S", "Gyro-M", "UD-IQ1_M",
+                                "UD-Q2_0", "UD-IQ2_XS", "UD-Q2_K_XL", "UD-IQ3_XXS", "UD-Q3_K_XL", "UD-IQ4_XS-v31", "UD-Q4_K_XL", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL",
                                 "SQ-64", "SQ-96", "SQ-128",
-                                "SQ-20", "SQ-15", "SQ-10", "GSQ-RCO-IQ3_S"})   # Unsloth's sets + Hy4-Flash + Inkling-2-Mini's offered builds on Mac (UD-Q4_K_XL is both Qwen's Unsloth size and Inkling's); the other Inkling quants are not offered
+                                "SQ-20", "SQ-15", "SQ-10", "GSQ-RCO-IQ3_S",
+                                "Compact", "Balanced", "Ultra", "UD-IQ4_XS", "UD-Q4_K_M"})   # 0.2.26: Qwen4-35B-A3B's tiers and its UD-IQ4_XS (released); UD-Q4_K_M (#7902) as UD-Q4_K_XL; Unsloth's sets + Hy4-Flash + Inkling-2-Mini's offered builds on Mac (UD-Q4_K_XL is both Qwen's Unsloth size and Inkling's); the other Inkling quants are not offered
+            self.assertLessEqual(kq, set(rows))
             self.assertEqual([r.model for r in rows.values() if r.recommended], ["Q2_0"])
             self.assertEqual((rows["Q2_0"].verdict, rows["Q2_0"].words), ("slower", "may run slower"))
             self.assertEqual(rows["IQ3_S"].verdict, "slower")
@@ -338,6 +342,51 @@ class RunConfig(unittest.TestCase):
         lazy = derive_config({**self.BASE, "vision": True}, S.LaunchSettings(), bool_flags=frozenset(),
                              prev={**self.BASE, "lazy_load": True})
         self.assertNotIn("lazy_load", lazy)                                       # lazy loading is text-only; the page itself refuses it for a picture model
+
+    Q4_BASE = {"exe": "component:strata-q4-lite/strata-q4-lite", "arch": "qwen4exp_q4_lite", "model_name": "qwen4-35b-a3b-compact", "port": 8095, "env": {}, "drafting": "off",
+               "args": ["--model", "Qwen4-35B-A3B-Compact.strata", "--max-ctx", "32768", "--kv", "int8"], "effort": "high", "thinking": "on"}
+
+    def test_thinking_level_survives_a_bare_launch_and_a_restart(self):
+        # `strata launch --effort off` ran with Off; the next `strata launch` (no flag, or a preset without one) rebuilds the config from the installed one
+        # (effort high) and used to think again: the report "the settings in Strata do not stop it from thinking".
+        off = derive_config(self.Q4_BASE, S.LaunchSettings(family="qwen4-35b-a3b", effort="off"), bool_flags=frozenset())
+        self.assertEqual((off["effort"], off["thinking"]), ("off", "off"))
+        bare = derive_config(self.Q4_BASE, S.LaunchSettings(family="qwen4-35b-a3b"), bool_flags=frozenset(), prev=off)
+        self.assertEqual((bare["effort"], bare["thinking"]), ("off", "off"))
+        again = derive_config(self.Q4_BASE, S.LaunchSettings(family="qwen4-35b-a3b"), bool_flags=frozenset(), prev=bare)
+        self.assertEqual((again["effort"], again["thinking"]), ("off", "off"))          # and the next one after that
+        plain = derive_config(self.Q4_BASE, S.LaunchSettings(family="qwen4-35b-a3b"), bool_flags=frozenset())
+        self.assertEqual((plain["effort"], plain["thinking"]), ("high", "on"))          # no earlier start: the installed config's own level
+
+    def test_a_launch_flag_beats_the_level_of_the_earlier_start(self):
+        off = derive_config(self.Q4_BASE, S.LaunchSettings(family="qwen4-35b-a3b", effort="off"), bool_flags=frozenset())
+        low = derive_config(self.Q4_BASE, S.LaunchSettings(family="qwen4-35b-a3b", effort="low"), bool_flags=frozenset(), prev=off)
+        self.assertEqual((low["effort"], low["thinking"]), ("low", "on"))
+        on = derive_config(self.Q4_BASE, S.LaunchSettings(family="qwen4-35b-a3b", thinking="on"), bool_flags=frozenset(), prev=off)
+        self.assertEqual((on["effort"], on["thinking"]), ("high", "on"))
+
+    def test_effort_high_after_a_carried_thinking_off_thinks_in_the_terminal_and_the_app(self):
+        # (c) `strata launch --thinking off` (or --effort off), then `strata launch --effort high`: the level the launch names wins over what was carried.
+        from serve import qwen4_kind
+        off = derive_config(self.Q4_BASE, S.LaunchSettings(family="qwen4-35b-a3b", thinking="off"), bool_flags=frozenset())
+        self.assertEqual((off["effort"], off["thinking"], off["ui_thinking_written"]), ("off", "off", "off"))
+        self.assertEqual(qwen4_kind.effort_default(off), "none")
+        bare = derive_config(self.Q4_BASE, S.LaunchSettings(family="qwen4-35b-a3b"), bool_flags=frozenset(), prev=off)
+        self.assertEqual(qwen4_kind.effort_default(bare), "none")                         # a bare launch keeps Off (the carry-over)
+        for flag in ({"effort": "high"}, {"thinking": "on"}, {"effort": "xhigh"}):
+            high = derive_config(self.Q4_BASE, S.LaunchSettings(family="qwen4-35b-a3b", **flag), bool_flags=frozenset(), prev=off)
+            self.assertEqual(qwen4_kind.effort_default(high), flag.get("effort", "high"), flag)
+        # (b) the app's Load starts from the INSTALLED config (native-control.mjs recordFile), which `strata launch` never writes: the carried Off is not in it.
+        self.assertEqual(qwen4_kind.effort_default(self.Q4_BASE), "high")
+        # a hand-edited switch in the carried launch config still wins over the level setup wrote
+        edited = {**off, "effort": "high", "thinking": "off", "ui_thinking_written": "on"}
+        self.assertEqual(qwen4_kind.effort_default(derive_config(self.Q4_BASE, S.LaunchSettings(family="qwen4-35b-a3b"), bool_flags=frozenset(), prev=edited)), "none")
+
+    def test_a_config_reasoning_effort_of_the_earlier_start_is_kept(self):
+        prev = {**self.BASE, "reasoning_effort": "none"}
+        cfg = derive_config(self.BASE, S.LaunchSettings(), bool_flags=frozenset(), prev=prev)
+        self.assertEqual(cfg["reasoning_effort"], "none")
+        self.assertNotIn("reasoning_effort", derive_config(self.BASE, S.LaunchSettings(), bool_flags=frozenset()))
 
     def test_idle_unload_from_a_flag_is_a_server_setting_not_an_engine_option(self):
         # The engine knows no --idle-unload: given one it stops with "unknown argument: --idle-unload" and restarts forever.
@@ -590,7 +639,7 @@ class AdoptRules(unittest.TestCase):
             d, m = self.files(h.base)
             src = Path(__file__).resolve().parents[2]
             cfg, problems = adopt.plan(family="qwen", model="IQ3_XXS", model_dir=m, data_dir=d, src=src, context=32768, kv=None,
-                                       model_name="qwen3.8-flash-next-iq3_xxs", family_def={}, log=h.base / "x.log", backend="sycl")
+                                       model_name="qwen3.8-flash-next-iq3_xxs", family_def={}, log=h.base / "x.log", backend="sycl", platform="linux")
             self.assertEqual(problems, [])
             a = cfg["args"]
             self.assertEqual(a[a.index("--max-context") + 1], "32768")
@@ -608,7 +657,7 @@ class AdoptRules(unittest.TestCase):
                 d, m = self.files(h.base)
                 for ctx, reserve in ((32768, "1024"), (65536, "2048")):
                     cfg, problems = adopt.plan(family="qwen", model="IQ3_XXS", model_dir=m, data_dir=d, src=Path(__file__).resolve().parents[2],
-                                               context=ctx, kv=None, model_name="x", family_def={}, log=h.base / "x.log", backend="sycl")
+                                               context=ctx, kv=None, model_name="x", family_def={}, log=h.base / "x.log", backend="sycl", platform="linux")
                     self.assertEqual(problems, [])
                     a = cfg["args"]
                     for w in want:
@@ -1285,6 +1334,27 @@ class ConnectCommand(unittest.TestCase):
         self.assertNotIn("abcdefghij1234", out)
         code, out, _ = run_cli(["connect", "opencode", "--url", "http://127.0.0.1:8123", "--key", "sk-strata-abcdefghij1234", "--show-key"])
         self.assertIn("sk-strata-abcdefghij1234", out)
+
+    def test_opencode_uses_health_to_advertise_image_input(self):
+        from strata_cli.client import Endpoint
+
+        health = {"service": "strata", "model": "m1", "images": True}
+        for reply, expected in (
+            (health, ["text", "image"]),
+            ({**health, "images": False}, ["text"]),
+            ({**health, "model": "other"}, ["text"]),
+            ({**health, "service": "other"}, ["text"]),
+        ):
+            with self.subTest(reply=reply):
+                with mock.patch.object(Endpoint, "get", autospec=True, return_value=reply) as get:
+                    code, out, err = run_cli(["connect", "opencode", "--output", "json", "--model", "m1",
+                                              "--url", "http://127.0.0.1:8123/v1", "--key", "sk-local"])
+                self.assertEqual(code, 0, err)
+                endpoint, path = get.call_args.args
+                self.assertEqual((endpoint.base_url, path), ("http://127.0.0.1:8123", "/health"))
+                self.assertIsNone(endpoint.credential)
+                model = json.loads(json.loads(out)["files"][0]["text"])["providers"]["strata"]["models"]["m1"]
+                self.assertEqual(model["capabilities"]["input"], expected)
 
     def test_claude_code_uses_the_anthropic_variables_without_a_login(self):
         code, out, _ = run_cli(["connect", "claude-code", "--url", "http://127.0.0.1:8080", "--key", "sk-x1234567890abc", "--show-key"])

@@ -15,6 +15,8 @@ requests==2.34.2
 pillow==13.0.0; python_version >= "3.11"
 pillow==12.3.0; python_version < "3.11"
 psutil==7.2.2
+# reads the zstd-compressed manifest of a .strata file: the Mac install of the Qwen4-35B-A3B tiers (tools/qwen4_strata_to_gguf.py and the other converters) needs it, and the app's hash-locked bundle has no pip step
+zstandard==0.25.0
 
 # their dependencies
 markupsafe==3.0.3

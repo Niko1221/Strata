@@ -1,7 +1,7 @@
 /**
  * Response settings for agent turns.
  *
- * The chat's own path sends the Expert sampling (temperature, top-p, top-k, repeat penalty, seed) and the composer's thinking budget with
+ * The chat's own path sends non-default Expert sampling (temperature, top-p, top-k, repeat penalty, seed) and the composer's thinking budget with
  * every request. The agent's requests are made by the Harness, which has no place for either, so they never reached the model. The agent's
  * model route goes through the small forwarding endpoint below (on this computer only), which adds exactly the fields that differ from the
  * defaults and passes everything else through untouched; with every setting at its default the request and the reply pass byte for byte.
@@ -134,6 +134,7 @@ export function shapeBody(body, { sampling = null, budget = 0, nativeAgent = fal
   const out = { ...body };
   const isHy4 = hy4 || /^hy4-flash/i.test(String(out.model ?? ''));
   const isInkling = /^inkling-2-mini/i.test(String(out.model ?? ''));
+  const isLing = /^(ling-3\.2-air|qwen4-35b-a3b)/i.test(String(out.model ?? ''));   // Ling-3.2-Air pins nothing through strata_prefix either (its own cache, serve/ling32_kind.py)
   if (isHy4) {
     if (typeof out.reasoning_effort === 'string') out.reasoning_effort = clampHy4Effort(out.reasoning_effort);
     if (out.chat_template_kwargs && typeof out.chat_template_kwargs === 'object' && !Array.isArray(out.chat_template_kwargs)) {
@@ -174,7 +175,7 @@ export function shapeBody(body, { sampling = null, budget = 0, nativeAgent = fal
   }
   // Pin the shared system + tool-schema prefix on Turn 1 of an agent session so every new chat and subagent reuses the ~10.8K root checkpoint.
   // Inkling-2 handles its own chunk-aligned prefix pinning inside serve/server.py via STRATA_INKLING_SHARED_PREFIX=1.
-  if (nativeAgent && !isHy4 && !isInkling && out.strata_prefix === undefined
+  if (nativeAgent && !isHy4 && !isInkling && !isLing && out.strata_prefix === undefined
       && Array.isArray(out.tools) && out.tools.length > 0
       && Array.isArray(out.messages) && out.messages.length >= 2
       && !out.messages.some(m => m?.role === 'assistant' || m?.role === 'tool')

@@ -10,7 +10,7 @@
 # building for a pre-Ampere arch would produce a binary that runs and is wrong about its own performance, which is
 # the worst of both outcomes.
 cmake_minimum_required(VERSION 3.24)
-project(strata VERSION 0.1.72 LANGUAGES CXX)
+project(strata VERSION 0.1.82 LANGUAGES CXX)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_geometry.cmake)   # -DSTRATA_GEOMETRY=<name>: the model shape the kernels are compiled for (default flash_next, no flag added)
 # The build is cut by backend (cleanup 5.4): each file below only DEFINES macros (strata_<part>()), which run here, in this scope, at the place their
 # block used to be - so this file reads in the order the old single CMakeLists.txt evaluated.
@@ -23,6 +23,8 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/backends/cuda.cmake)        # NVIDIA: 
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/backends/hip.cmake)         # AMD: gfx906 compat, Strata's prompt kernels on HIP
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_gpu_engine.cmake)    # the GPU engine both of them build
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/backends/mgpu.cmake)        # strata_mgpu: the shared multi-GPU layer (topology probe, planner, transports), P0
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/backends/comm.cmake)        # strata_comm: expert-parallel dispatch, one copy per card (STRATA_UNIEP_MULTICAST), tests
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/backends/bridge.cmake)      # strata_bridge: the hybrid cache translator (.strata-bridge), opt-in library + tests
 # EXPERIMENTAL: the Intel Arc engine, the SYCL port in sycl/ (PR #423; icpx + oneMKL, docs/INTEL_ARC.md). It is its
 # own project that takes the unported sources from src/; with this on, nothing below is configured.
 option(STRATA_ENABLE_SYCL "EXPERIMENTAL: build the Intel Arc (SYCL) engine from sycl/ - docs/INTEL_ARC.md" OFF)
@@ -122,15 +124,33 @@ endif()
 # the HIP engines (a HIP code object loads on first use, so the extra kernels cost nothing until a wide window forms)
 # and 8 for CUDA, which loads every kernel at start (CUDA_MODULE_LOADING=EAGER: the wide kernels would take VRAM from
 # the expert cache of every card); -DSTRATA_WINDOW_MAX_T=16 builds the wide CUDA engine.
-set(STRATA_WINDOW_MAX_T "auto" CACHE STRING "rows of a verify / batch window: 8, 12, 16 or auto (HIP 16, CUDA 8)")
-set_property(CACHE STRATA_WINDOW_MAX_T PROPERTY STRINGS auto 8 12 16)
-if(NOT STRATA_WINDOW_MAX_T STREQUAL "auto" AND NOT STRATA_WINDOW_MAX_T STREQUAL "8" AND NOT STRATA_WINDOW_MAX_T STREQUAL "12" AND NOT STRATA_WINDOW_MAX_T STREQUAL "16")
-  message(FATAL_ERROR "STRATA_WINDOW_MAX_T must be auto, 8, 12 or 16 (got '${STRATA_WINDOW_MAX_T}')")
+option(STRATA_BW_Q4_BUILD "opt-in Blackwell sm_120a-real build additions for STRATA_BW_Q4=1 (default OFF)" OFF)
+set(STRATA_WINDOW_MAX_T "auto" CACHE STRING "rows of a verify / batch window: 8, 12, 16, 32, 64 or auto (Blackwell 64, HIP 16, CUDA 8)")
+set_property(CACHE STRATA_WINDOW_MAX_T PROPERTY STRINGS auto 8 12 16 32 64)
+if(NOT STRATA_WINDOW_MAX_T STREQUAL "auto" AND NOT STRATA_WINDOW_MAX_T STREQUAL "8" AND NOT STRATA_WINDOW_MAX_T STREQUAL "12" AND NOT STRATA_WINDOW_MAX_T STREQUAL "16" AND NOT STRATA_WINDOW_MAX_T STREQUAL "32" AND NOT STRATA_WINDOW_MAX_T STREQUAL "64")
+  message(FATAL_ERROR "STRATA_WINDOW_MAX_T must be auto, 8, 12, 16, 32 or 64 (got '${STRATA_WINDOW_MAX_T}')")
 endif()
 if(STRATA_ENABLE_HIP OR STRATA_ENABLE_CUDA)
   if(STRATA_WINDOW_MAX_T STREQUAL "auto")
-    if(STRATA_ENABLE_HIP)
-      set(_strata_window_max_t 16)
+    if(STRATA_BW_Q4_BUILD)
+      set(_strata_window_max_t 64)
+    elseif(STRATA_ENABLE_HIP)
+      # gfx12-only builds (the rx9070 package: gfx1200;gfx1201, the R9700's): 64 rows (Tree32, C4..C64). A build that
+      # also holds other cards' code objects (an all-arch source / Windows build) keeps 16, as before.
+      set(_strata_hip_all_gfx12 FALSE)
+      if(";${CMAKE_HIP_ARCHITECTURES};" MATCHES ";gfx1201;")
+        set(_strata_hip_all_gfx12 TRUE)
+        foreach(_a IN LISTS CMAKE_HIP_ARCHITECTURES)
+          if(NOT _a MATCHES "^gfx120[01]$")
+            set(_strata_hip_all_gfx12 FALSE)
+          endif()
+        endforeach()
+      endif()
+      if(_strata_hip_all_gfx12)
+        set(_strata_window_max_t 64)
+      else()
+        set(_strata_window_max_t 16)
+      endif()
     else()
       set(_strata_window_max_t 8)
     endif()
@@ -232,6 +252,13 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
   add_executable(session_save_reclaim_test src/core/session_save_reclaim_test.cpp src/core/conversation_file.cpp)
   target_include_directories(session_save_reclaim_test PRIVATE include)
   add_test(NAME session_save_reclaim_test COMMAND session_save_reclaim_test)
+  if(STRATA_WITH_LOOP_BUILD)
+    add_executable(loop_adapter_test src/kernels/loop_adapter_test.cpp src/core/conversation_file.cpp)
+    target_include_directories(loop_adapter_test PRIVATE include)
+    target_compile_features(loop_adapter_test PRIVATE cxx_std_17)
+    target_link_libraries(loop_adapter_test PRIVATE Threads::Threads)
+    add_test(NAME loop_adapter_test COMMAND loop_adapter_test)
+  endif()
 endif()
 
 if(STRATA_HIP_GFX906)
@@ -323,7 +350,15 @@ if(STRATA_BUILD_TESTS)
   add_executable(ink_batch_budget_test tests/core/ink_batch_budget_test.cpp)
   target_include_directories(ink_batch_budget_test PRIVATE src/inkling2)
   add_test(NAME ink_batch_budget_test COMMAND ink_batch_budget_test)
+  # the elastic expert pool of strata-inkling (the K/V takes 2 MiB chunks from the coldest experts) and the FP16 scaling of the K8V8 / K8V4 tensor-core attention: simulated chunks, no GPU
+  add_executable(ink_elastic_sec4_test tests/core/ink_elastic_sec4_test.cpp)
+  target_include_directories(ink_elastic_sec4_test PRIVATE include src/inkling2)
+  add_test(NAME ink_elastic_sec4_test COMMAND ink_elastic_sec4_test)
+  set_tests_properties(ink_elastic_sec4_test PROPERTIES TIMEOUT 60)
   # #6770 / #6755: when strata-inkling's CUDA global K/V may grow in VRAM (net growth, not the whole new K/V; no GPU)
+  add_executable(ink_cold_lane_test tests/core/ink_cold_lane_test.cpp)
+  target_include_directories(ink_cold_lane_test PRIVATE include)
+  add_test(NAME ink_cold_lane_test COMMAND ink_cold_lane_test)
   add_executable(ink_kv_grow_test tests/core/ink_kv_grow_test.cpp)
   target_include_directories(ink_kv_grow_test PRIVATE include)
   add_test(NAME ink_kv_grow_test COMMAND ink_kv_grow_test)
@@ -426,6 +461,14 @@ if(STRATA_BUILD_TESTS)
   add_executable(batch_read_test tests/program/batch_read_test.cpp)
   target_include_directories(batch_read_test PRIVATE include)
   add_test(NAME batch_read_test COMMAND batch_read_test)
+  # token-budgeted sub-chunk prefill yield beside decoding writers (STRATA_PREFILL_YIELD_TOKENS)
+  add_executable(prefill_yield_test tests/program/prefill_yield_test.cpp)
+  target_compile_features(prefill_yield_test PRIVATE cxx_std_17)
+  add_test(NAME prefill_yield_test COMMAND prefill_yield_test)
+  # KKT shared-memory layout arithmetic for sm_75 (host-only, no CUDA device).
+  add_executable(gdn_chunk_layout_test tests/program/gdn_chunk_layout_test.cpp)
+  target_include_directories(gdn_chunk_layout_test PRIVATE include)
+  add_test(NAME gdn_chunk_layout_test COMMAND gdn_chunk_layout_test)
   # the model's geometry from its metadata, and the check against the kernels' compiled shape (synthetic)
   add_executable(gguf_geometry_test tests/core/gguf_geometry_test.cpp)
   target_link_libraries(gguf_geometry_test PRIVATE strata_artifact)
@@ -491,6 +534,14 @@ if(STRATA_BUILD_TESTS)
   add_executable(qsa_batch_check_test tests/prefill/qsa_batch_check_test.cpp)
   target_include_directories(qsa_batch_check_test PRIVATE include)
   add_test(NAME qsa_batch_check_test COMMAND qsa_batch_check_test)
+  # Unfused prompt query/gate rows, including a padded output projection (host arithmetic, no GPU).
+  add_executable(qsa_query_rows_test tests/prefill/qsa_query_rows_test.cpp)
+  target_include_directories(qsa_query_rows_test PRIVATE include)
+  add_test(NAME qsa_query_rows_test COMMAND qsa_query_rows_test)
+  # Qwen4-35B-A3B Phase 1 (PRs 1.1-1.5) standalone logic verification suite (no GPU).
+  add_executable(test_q4_phase1_logic tests/qwen4/test_q4_phase1_logic.cpp)
+  target_include_directories(test_q4_phase1_logic PRIVATE include)
+  add_test(NAME test_q4_phase1_logic COMMAND test_q4_phase1_logic)
 
   # #5715: strata-q36's one-session context check (the reporter's 12 GB card from its log): header-only, no GPU
   add_executable(q36_context_fit_test tests/program/q36_context_fit_test.cpp)
@@ -644,6 +695,22 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(mmq_resident_sort_test PRIVATE include)
   add_test(NAME mmq_resident_sort_test COMMAND mmq_resident_sort_test)
 
+  add_executable(per_device_cache_test tests/prefill/per_device_cache_test.cpp)
+  target_link_libraries(per_device_cache_test PRIVATE Threads::Threads)
+  add_test(NAME per_device_cache_test COMMAND per_device_cache_test)
+  add_executable(nvfp4_device_dispatch_test tests/prefill/nvfp4_device_dispatch_test.cpp)
+  target_include_directories(nvfp4_device_dispatch_test PRIVATE include)
+  add_test(NAME nvfp4_device_dispatch_test COMMAND nvfp4_device_dispatch_test)
+  # REVIEW-NV: the #8211 card rule (strata/core/nv8211.hpp): opt-in on every card, the 12.0 SKU table, the switches
+  add_executable(nv8211_rule_test tests/core/nv8211_rule_test.cpp)
+  target_include_directories(nv8211_rule_test PRIVATE include)
+  add_test(NAME nv8211_rule_test COMMAND nv8211_rule_test)
+
+  # Value-checked env-flag helpers (strata/core/env_flag.hpp): explicit "=0" must parse as OFF (header-only, no GPU)
+  add_executable(env_flag_test tests/core/env_flag_test.cpp)
+  target_include_directories(env_flag_test PRIVATE include)
+  add_test(NAME env_flag_test COMMAND env_flag_test)
+
   # STRATA_SELECT_TWO_PASS: the bound between the single-pass and 3xTF32 QSA block scores and the cut-off rule that
   # keeps the selection (header-only, no GPU)
   add_executable(qsa_two_pass_test tests/prefill/qsa_two_pass_test.cpp)
@@ -692,6 +759,19 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(run_manifest_test PRIVATE include)
   add_test(NAME run_manifest_test COMMAND run_manifest_test)
 
+  # STRATA_KV_HOST_LAZY / STRATA_KV_HOST_SHRINK: lazy KV host pinning, shrink remap, and split host ranges (header-only, no GPU)
+  if(UNIX)
+    add_executable(kv_lazy_test tests/core/kv_lazy_test.cpp)
+    target_include_directories(kv_lazy_test PRIVATE include)
+    target_link_libraries(kv_lazy_test PRIVATE Threads::Threads)
+    add_test(NAME kv_lazy_test COMMAND kv_lazy_test)
+  endif()
+
+  # STRATA_ROPE_TABLE_SKIP=1: opt-in QSA RoPE table omission decision matrix (header-only, no GPU)
+  add_executable(rope_table_skip_test tests/core/rope_table_skip_test.cpp)
+  target_include_directories(rope_table_skip_test PRIVATE include)
+  add_test(NAME rope_table_skip_test COMMAND rope_table_skip_test)
+
   # the Windows HIP auto prefill chunk cap (#1630) and the commit-limit verdict (#1607): header-only, no GPU
   add_executable(host_limits_test tests/platform/host_limits_test.cpp)
   target_include_directories(host_limits_test PRIVATE include)
@@ -722,6 +802,10 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(io_priority_test PRIVATE include)
   add_test(NAME io_priority_test COMMAND io_priority_test)
   set_tests_properties(io_priority_test PROPERTIES SKIP_RETURN_CODE 77)
+  # the live VRAM pressure guard of the elastic expert / K/V pool: the policy (shed, reclaim, hysteresis) and the throttle with a made-up card and clock (no GPU)
+  add_executable(vram_guard_test tests/platform/vram_guard_test.cpp src/platform/vram_guard.cpp)
+  target_include_directories(vram_guard_test PRIVATE include)
+  add_test(NAME vram_guard_test COMMAND vram_guard_test)
 endif()
 
 # ---- strata_plan ----------------------------------------------------------
@@ -904,6 +988,15 @@ if(STRATA_NATIVE_EXPERTS)
         set_tests_properties(native_expert_parity_new_${_g}_${_d} PROPERTIES TIMEOUT 300)
       endforeach()
     endforeach()
+    # ISTA-DASLab's GSQ-RCO Qwen4-35B-A3B GGUFs at their shape (n_embd 2048, expert FF 512): every gate/up type they use
+    # (IQ1_S natively: -- opt-in tools/qwen4_split_gguf.py --iq1s-as-iq1m writes it as IQ1_M for an engine without it) with every IQ down type they use
+    foreach(_g iq1_s iq1_m iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s)
+      foreach(_d iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s)
+        add_test(NAME native_expert_parity_q4ista_${_g}_${_d} COMMAND native_expert_parity --synthetic ${_g}/${_d})
+        set_tests_properties(native_expert_parity_q4ista_${_g}_${_d} PROPERTIES TIMEOUT 300
+                             ENVIRONMENT "Q4KQ_PARITY_EMBD=2048;Q4KQ_PARITY_FF=512")
+      endforeach()
+    endforeach()
     add_executable(native_dense_types_parity src/kernels/native_dense_types_parity.cpp)
     target_include_directories(native_dense_types_parity PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(native_dense_types_parity PRIVATE strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
@@ -938,6 +1031,12 @@ strata_cpu_tests()
 # the shared multi-GPU layer (P0: the probe, the planner, the transports; no engine calls it yet)
 strata_mgpu()
 
+# expert-parallel dispatch, one copy per destination card (STRATA_UNIEP_MULTICAST, opt-in): its tests and kernels
+strata_comm()
+
+# the hybrid cache translator between Qwen hybrid models (.strata-bridge sidecars): a library and its tests, opt-in
+strata_bridge()
+
 # CUDA release kernels must not spill or keep a per-thread array in local memory: every access there is a round trip
 # to device memory in the hottest loops the engine has, and nothing on the build machine says so without -Xptxas -v
 # or a GPU.  tools/check_cuda_spills.py reads the resource usage the compiler wrote into the kernel libraries
@@ -961,6 +1060,14 @@ strata_hip_gfx906_sources()
 option(STRATA_BUILD_SPLIT "Build strata-split: sFNX's split-every-layer engine, host-memory exchange (Linux, CUDA or HIP gfx1201, 2-4 cards)" OFF)
 if(STRATA_BUILD_SPLIT)
   add_subdirectory(src/split)
+endif()
+
+# ---- strata-ling32: inclusionAI Ling-3.2-Air .strata v1.1 engine (src/ling32: 35 KDA + 7 absorbed MLA, 40 x 512-expert ALF-LB MoE, CUDA) ----
+# OFF by default.  A standalone project (own zstd lookup, own tests): `cmake -S engine/src/ling32 -B build-ling32 -DLING32_CUDA=ON`, or turn this on to build it
+# inside the engine tree (the CUDA targets also need -DLING32_CUDA=ON).  No existing target depends on it.
+option(STRATA_BUILD_LING32 "Build strata-ling32: Ling-3.2-Air .strata v1.1 engine (CUDA, Mode A)" OFF)
+if(STRATA_BUILD_LING32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ling32/CMakeLists.txt")
+  add_subdirectory(src/ling32 ling32)
 endif()
 
 # ---- strata-hy4: Tencent Hy4-Flash 220B-A12B .strata engine (src/hy4flash/run, CUDA sm_70+ or HIP) ----

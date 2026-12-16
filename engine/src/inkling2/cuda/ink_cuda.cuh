@@ -35,6 +35,7 @@
 #define INK_CK(call)                                                                                                  \
     do {                                                                                                              \
         cudaError_t _e = (call);                                                                                      \
+        if (_e == cudaErrorMemoryAllocation) strata::ink::ink_alloc_failed(_e, 0, __FILE__, __LINE__);                \
         if (_e != cudaSuccess) {                                                                                      \
             char _what[256];                                                                                          \
             std::snprintf(_what, sizeof(_what), "strata-inkling CUDA error %d at %s:%d", (int)_e, __FILE__, __LINE__);\
@@ -74,12 +75,15 @@ inline void ink_alloc_failed(cudaError_t e, size_t bytes, const char* file, int 
     cudaGetLastError();
     cudaMemGetInfo(&vf, &vt);
     char _what[300];
-    std::snprintf(_what, sizeof(_what), "strata-inkling CUDA error %d at %s:%d (allocating %.0f MiB; %.0f of %.0f MiB free)",
-                  (int)e, file, line, (double)bytes / 1048576.0, (double)vf / 1048576.0, (double)vt / 1048576.0);
+    if (bytes > 0)
+        std::snprintf(_what, sizeof(_what), "strata-inkling CUDA error %d at %s:%d (allocating %.0f MiB; %.0f of %.0f MiB free)",
+                      (int)e, file, line, (double)bytes / 1048576.0, (double)vf / 1048576.0, (double)vt / 1048576.0);
+    else   // an INK_CK allocation (the size is not known here)
+        std::snprintf(_what, sizeof(_what), "strata-inkling CUDA error %d at %s:%d (%.0f of %.0f MiB free)", (int)e, file, line, (double)vf / 1048576.0, (double)vt / 1048576.0);
     if (ink_alloc_throws()) throw InkAllocFailure(_what);
     if (e == cudaErrorMemoryAllocation)
-        std::fprintf(stderr, "[InkCUDA] The card has too little free memory for this model and these settings (%.0f of %.0f MiB free): close other programs that use the GPU, or use a smaller model or a smaller --max-context.\n",
-                     (double)vf / 1048576.0, (double)vt / 1048576.0);
+        std::fprintf(stderr, "[InkCUDA] The card has too little free memory for this model and these settings (%.0f of %.0f MiB free): close other programs that use the GPU, use fewer parallel requests (--parallel), "
+                             "a smaller --max-context, or a smaller model.\n", (double)vf / 1048576.0, (double)vt / 1048576.0);
     strata::core::exit_device_error(_what, cudaGetErrorString(e));
 }
 

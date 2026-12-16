@@ -25,6 +25,7 @@ PATH_FLAGS = {
     "--expert-profile": "file",
     "--mtp": "directory",
     "--control-vector-scaled": "file_with_scale",
+    "--loop-adapter": "file",
 }
 MONITOR_TEXTUAL_VERSION = "8.2.8"
 
@@ -172,7 +173,8 @@ def _drafter_is_dflash2(cfg: dict) -> bool:
     try:
         from strata_control import drafting
         backend, archs = drafting.hardware_for(cfg.get("backend"))   # #5109: the config's card family on a mixed NVIDIA + AMD computer
-        return cfg.get("mtp") is not False and drafting.choice_of(cfg.get("drafting"), model_name=cfg.get("model_name"), backend=backend, archs=archs) == "dflash2"
+        return cfg.get("mtp") is not False and drafting.choice_of(cfg.get("drafting"), model_name=cfg.get("model_name"), backend=backend, archs=archs,
+                                                                  pack=drafting.custom_pack(cfg)) == "dflash2"
     except Exception:                                    # noqa: BLE001 - unknown means the MTP, which stays required
         return False
 
@@ -359,8 +361,8 @@ def inspect(config_path: Path | None, *, profile_id: str | None = None, live: bo
                                "required": True, "reason": "missing argument value"})
             continue
         raw = args[index + 1]
-        if arg == "--mtp" and str(raw).isdigit():
-            continue                                    # Qwen3.6: --mtp 2 is the draft depth, not a folder (#3298)
+        if arg == "--mtp" and (str(raw).isdigit() or str(raw).startswith("--")):
+            continue                                    # Qwen3.6: --mtp 2 is the draft depth, not a folder (#3298); a Hy4-Flash GGUF's --mtp is a switch (--draft-tokens 3 follows)
         if kind == "file_with_scale":
             candidate, separator, scale = raw.rpartition(":")
             if separator:
@@ -400,6 +402,9 @@ def inspect(config_path: Path | None, *, profile_id: str | None = None, live: bo
     access = _device_access_issue(cfg.get("backend"))
     if access:
         report["issues"].append(access)
+    rebar = _intel_rebar_issue(cfg.get("backend"))
+    if rebar:
+        report["issues"].append(rebar)
     cpu_pack = _cpu_pack_issue(cfg, config_path)
     if cpu_pack:
         report["issues"].append(cpu_pack)
@@ -425,6 +430,45 @@ def _device_access_issue(backend: str | None, dev_root: str = "/dev") -> dict | 
     return {"code": "GPU_DEVICE_ACCESS", "severity": "warning",
             "message": f"this user cannot open {', '.join(str(n) for n in nodes)}; the {backend} engine will not see the card. "
                        "Add the user to the `render` group (and `video` for some distributions), then log in again"}
+
+
+def _intel_rebar_issue(backend: str | None, pci_root: str = "/sys/bus/pci/devices") -> dict | None:
+    """Check that discrete Linux Intel Arc cards expose a full Resizable BAR PCIe aperture (>= 512 MiB).
+    Without Above 4G Decoding + Resizable BAR enabled in BIOS, BAR2 stays at 256 MiB and large VRAM allocations or DMA streams degrade severely."""
+    if backend != "sycl" or not sys.platform.startswith("linux"):
+        return None
+    try:
+        devs = sorted(Path(pci_root).iterdir())
+    except OSError:
+        return None
+    for dev in devs:
+        try:
+            if (dev / "vendor").read_text(encoding="utf-8").strip().lower() != "0x8086":
+                continue
+            cls = (dev / "class").read_text(encoding="utf-8").strip().lower()
+            if not cls.startswith("0x03"):
+                continue
+            if not ((dev / "tile0").is_dir() or (dev / "hwmon").is_dir()):
+                continue
+            res_lines = (dev / "resource").read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        max_bar = 0
+        for line in res_lines[:6]:
+            parts = line.split()
+            if len(parts) < 3:
+                continue
+            try:
+                start, end, flags = int(parts[0], 16), int(parts[1], 16), int(parts[2], 16)
+            except ValueError:
+                continue
+            if end > start and (flags & 0x2000):             # IORESOURCE_PREFETCH (0x2000) memory BAR
+                max_bar = max(max_bar, end - start + 1)
+        if 0 < max_bar < (512 << 20):
+            return {"code": "INTEL_ARC_REBAR_DISABLED", "severity": "warning",
+                    "message": f"Intel Arc PCIe device {dev.name} has only a {max_bar >> 20} MiB prefetchable BAR aperture "
+                               "(Resizable BAR appears off in BIOS). Enable Above 4G Decoding and Resizable BAR in BIOS for full VRAM access and MoE throughput"}
+    return None
 
 
 AVX512_FULL = {"avx512f", "avx512bw", "avx512vl", "avx512_vnni", "avx512vbmi"}   # what the Q2_0 pack's CPU kernel uses

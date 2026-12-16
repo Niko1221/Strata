@@ -112,7 +112,7 @@ class CarryOver(unittest.TestCase):
             p = Path(d) / "strata-x.json"
             p.write_text("{cut off", encoding="utf-8")
             quiet(setup.write_setup_config, p, {"exe": "e", "args": []})
-            self.assertEqual(json.loads(p.read_text(encoding="utf-8")), {"exe": "e", "args": [], "args_written": []})
+            self.assertEqual(json.loads(p.read_text(encoding="utf-8")), {"exe": "e", "args": [], "args_written": [], "state_epoch": setup.state_epoch.CURRENT})
             self.assertEqual((Path(d) / "strata-x.json.bak").read_text(encoding="utf-8"), "{cut off")
 
     def test_display_tip_and_typed_ahead_flush(self):
@@ -178,7 +178,7 @@ class CarryOver(unittest.TestCase):
             p = Path(d) / "strata-x.json"
             quiet(setup.write_setup_config, p, {"exe": "new"}, src)
             self.assertEqual(json.loads(p.read_text(encoding="utf-8")),
-                             {"exe": "new", "mcp_servers": {"a": {"command": "x"}}})
+                             {"exe": "new", "mcp_servers": {"a": {"command": "x"}}, "state_epoch": setup.state_epoch.CURRENT})
             self.assertFalse((Path(d) / "strata-x.json.bak").exists())   # nothing here was replaced
 
 

@@ -34,30 +34,31 @@ class TestInklingFitAndHardwareSelection(unittest.TestCase):
             self.assertTrue(rec["fits"])
 
     def test_discrete_16gb_and_24gb_mac_select_sq15(self):
+        # (every plan here is the 32K plan: since 0.2.25 the default context is 128K, which test_inkling_default_context.py covers)
         # #6613: 16 GiB discrete GPU at 32K plans SQ-15 as safe hybrid (never OOMing on KV growth),
         # while speed preference selects 100%-VRAM SQ-10 and 24 GiB Mac UMA fits SQ-15 100% in memory.
         # quality: the biggest build with part of its experts in RAM (safe on HIP, slow); CUDA balanced: SQ-15 all in the card, K/V in RAM
-        rec_16 = inkling_fit.recommend(vram_gib=16, ram_gib=32, preference="quality", fp8_kv=False)
+        rec_16 = inkling_fit.recommend(vram_gib=16, ram_gib=32, preference="quality", fp8_kv=False, ctx=32768)
         self.assertEqual(rec_16["build"], "SQ-15")
         self.assertEqual(rec_16["mode"], "ram_vram_zero_ssd")
         self.assertTrue(rec_16["fits"])
         self.assertLessEqual(rec_16["placement"]["vram_gb"], 10.6)
-        rec_16_cuda = inkling_fit.recommend(vram_gib=16, ram_gib=32, backend="cuda", preference="balanced", fp8_kv=False)
+        rec_16_cuda = inkling_fit.recommend(vram_gib=16, ram_gib=32, backend="cuda", preference="balanced", fp8_kv=False, ctx=32768)
         self.assertEqual(rec_16_cuda["build"], "SQ-15")
         self.assertEqual(rec_16_cuda["mode"], "full_vram")
         self.assertGreater(rec_16_cuda["placement"]["host_kv_gb"], 0.5)
         # "balanced" with a backend that is not named, or HIP, keeps SQ-10 (the K/V grow pool of #6613 has no room beside SQ-15)
         for bkd in (None, "hip"):
-            rec_16_safe = inkling_fit.recommend(vram_gib=16, ram_gib=32, backend=bkd, preference="balanced", fp8_kv=False)
+            rec_16_safe = inkling_fit.recommend(vram_gib=16, ram_gib=32, backend=bkd, preference="balanced", fp8_kv=False, ctx=32768)
             self.assertEqual(rec_16_safe["build"], "SQ-10", bkd)
             self.assertEqual(rec_16_safe["mode"], "full_vram", bkd)
 
-        rec_16_speed = inkling_fit.recommend(vram_gib=16, ram_gib=32, preference="speed", fp8_kv=False)
+        rec_16_speed = inkling_fit.recommend(vram_gib=16, ram_gib=32, preference="speed", fp8_kv=False, ctx=32768)
         self.assertEqual(rec_16_speed["build"], "SQ-10")
         self.assertEqual(rec_16_speed["mode"], "full_vram")
         self.assertTrue(rec_16_speed["fits"])
 
-        rec_mac24 = inkling_fit.recommend(vram_gib=None, ram_gib=24, unified=True)
+        rec_mac24 = inkling_fit.recommend(vram_gib=None, ram_gib=24, unified=True, ctx=32768)      # 32K: see the 16 GB Mac above
         self.assertEqual(rec_mac24["build"], "SQ-15")
         self.assertEqual(rec_mac24["mode"], "full_vram")
         self.assertTrue(rec_mac24["fits"])
@@ -82,7 +83,8 @@ class TestInklingFitAndHardwareSelection(unittest.TestCase):
         self.assertEqual(rec_8["build"], "SQ-10")
         self.assertTrue(rec_8["fits"])
 
-        rec_mac16 = inkling_fit.recommend(vram_gib=None, ram_gib=16, unified=True)
+        # at 32K: the default context is 128K since 0.2.25, which a 16 GB Mac does not hold; it steps down (test_inkling_default_context.py), this test is about the build
+        rec_mac16 = inkling_fit.recommend(vram_gib=None, ram_gib=16, unified=True, ctx=32768)
         self.assertEqual(rec_mac16["build"], "SQ-10")
         self.assertTrue(rec_mac16["fits"])
 

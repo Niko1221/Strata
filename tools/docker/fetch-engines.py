@@ -14,8 +14,8 @@ What it does, in the same order and with the same code as `strata update`:
 4. unpacks it (the archive's names and links are checked, its size may not exceed what the feed declares), checks that the
    manifest is the one the feed names and says what the feed says, then the package signature and every file's hash.
 
-Stdout gets one line per flavor, tab separated: `<flavor> <build.sh --flavor value> <package folder>`; everything else goes to
-stderr. Nothing is installed anywhere and nothing is pushed. Needs only the Python standard library and this repository.
+Stdout gets one line per flavor, tab separated: `<flavor> <build.sh --flavor value> <package folder> [<hy4 folder> [<inkling2 folder> [<ling32 folder> [<q4_lite folder>]]]]` (the folders of the
+model-shape engines the feed has for that flavor, an empty column for one it has not; a line stops after the last one it has); everything else goes to stderr. Nothing is installed anywhere and nothing is pushed. Needs only the Python standard library and this repository.
 """
 from __future__ import annotations
 
@@ -157,11 +157,17 @@ def main() -> int:
             continue
         hy4_pkg = pick_shape(feed, "hy4", flavor, pkg)
         ink_pkg = pick_shape(feed, "inkling2", flavor, pkg)
+        ling_pkg = pick_shape(feed, "ling32", flavor, pkg)
+        q4_pkg = pick_shape(feed, "q4_lite", flavor, pkg)          # Qwen4-35B-A3B (strata-q4-lite: strata-q4-lite + strata + strata-vision), 0.2.26
         log(f"{flavor}: {pkg.label} ({pkg.url})")
         if hy4_pkg is not None:
             log(f"{flavor} [hy4]: {hy4_pkg.label} ({hy4_pkg.url})")
         if ink_pkg is not None:
             log(f"{flavor} [inkling2]: {ink_pkg.label} ({ink_pkg.url})")
+        if ling_pkg is not None:
+            log(f"{flavor} [ling32]: {ling_pkg.label} ({ling_pkg.url})")
+        if q4_pkg is not None:
+            log(f"{flavor} [q4_lite]: {q4_pkg.label} ({q4_pkg.url})")
         if a.list:
             print(f"{flavor}\t{FLAVORS[flavor][2]}\t{pkg.url}\t{pkg.size}\t{pkg.sha256}")
             continue
@@ -169,11 +175,12 @@ def main() -> int:
         folder = fetch_one(feed, pkg, a.out, trusted)
         hy4_folder = fetch_one(feed, hy4_pkg, a.out, trusted, subdir="shapes/hy4") if hy4_pkg is not None else ""
         ink_folder = fetch_one(feed, ink_pkg, a.out, trusted, subdir="shapes/inkling2") if ink_pkg is not None else ""
+        ling_folder = fetch_one(feed, ling_pkg, a.out, trusted, subdir="shapes/ling32") if ling_pkg is not None else ""
+        q4_folder = fetch_one(feed, q4_pkg, a.out, trusted, subdir="shapes/q4_lite") if q4_pkg is not None else ""
         cols = [flavor, FLAVORS[flavor][2], str(folder)]
-        if hy4_folder or ink_folder:
-            cols.append(str(hy4_folder))
-        if ink_folder:
-            cols.append(str(ink_folder))
+        shape_cols = [hy4_folder, ink_folder, ling_folder, q4_folder]          # hy4, inkling2, ling32, q4_lite: a line stops after the last one it has
+        last = max((i for i, f in enumerate(shape_cols) if f), default=-1)
+        cols.extend(str(f) for f in shape_cols[:last + 1])
         print("\t".join(cols), flush=True)
     if a.out and (a.out / ".partial").is_dir():
         shutil.rmtree(a.out / ".partial", ignore_errors=True)

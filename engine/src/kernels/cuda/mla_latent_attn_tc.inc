@@ -27,7 +27,8 @@ template <> struct CsType<true> { using type = __half; };
 
 constexpr size_t tc_smem_bytes(bool f16c, int mt, bool split) {
     const size_t ro = 16 * mt;
-    return static_cast<size_t>(16) * kTcCS * (f16c ? 2 : 4) + 4 * ro * 16 * 4 + ro * kPS * 2 * (split ? 2 : 1) + ro * 4 + 2 * ro * 4 + 2 * kBN * 4 + 20 + kPreCap * 4;
+    return static_cast<size_t>(16) * kTcCS * (f16c ? 2 : 4) + 4 * ro * 16 * 4 + ro * kPS * 2 * (split ? 2 : 1) + ro * 4 + 2 * ro * 4 + 2 * kBN * 4 + 20 + kPreCap * 4 +
+           ((split && mt > 1) ? static_cast<size_t>(4) * 9 * mt * 32 * 16 + 16 : 0);
 }
 
 __device__ __forceinline__ uint32_t h2bits(__half2 h) { return *reinterpret_cast<uint32_t*>(&h); }
@@ -44,6 +45,13 @@ __device__ __forceinline__ void mma16816(float (&c)[4], const uint32_t* a, uint3
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750   // Turing: two m16n8k8 steps on the same fp32 accumulators (A {a0, a1} and b0 carry k 0..7, {a2, a3} and b1 carry k 8..15)
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(b0));
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[2]), "r"(a[3]), "r"(b1));
 #endif
 }
 
@@ -57,8 +65,7 @@ template <int CT, int CS> __device__ __forceinline__ void tc_commit(Loader<CT, C
 // tiles stay in registers, every B fragment feeds two mma.  A row's arithmetic does not depend on MT (the mma rows and the order of the K-slice partial sums are the same).
 template <int CT, bool SPLIT, int MT = 1>
 __global__ void __launch_bounds__(kThreads, (SPLIT || MT > 1 ? 1 : 2)) mla_tc_kernel(const DevArgs a) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    static_assert(MT == 1 || !SPLIT, "the 32-head tile exists for the single-plane mode only");
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     constexpr bool F16C = (CT == 1) || (CT == 2 && !SPLIT);   // the key tile is fp16 in shared memory (an fp16 cache as loaded, or Q8_0 dequantised once into one plane)
     constexpr int RO = 16 * MT;                               // rows of the block
     using E = typename CsType<F16C>::type;
@@ -73,9 +80,11 @@ __global__ void __launch_bounds__(kThreads, (SPLIT || MT > 1 ? 1 : 2)) mla_tc_ke
     int* Pany = Prow + 2 * kBN;                                                                      // [2] does the tile have a visible row
     int* Pnext = Pany + 2;                                                                           // [3] next tile index of the two buffers, [2] the first tile
     int* PreRow = Pnext + 3;   // [kPreCap] pre-resolved rows of the whole block
+    constexpr bool QLS = SPLIT && MT > 1;   // the 32-row split tile keeps the low halves of its query fragments in shared memory (registers: 255 and spilled otherwise)
+    uint32_t* Qls = reinterpret_cast<uint32_t*>((reinterpret_cast<uintptr_t>(PreRow + kPreCap) + 15) & ~static_cast<uintptr_t>(15));   // [4 kg][9 ks][MT][32 lane][4 part]
 
     pdl_wait();
-    const int hb = blockIdx.x, s = blockIdx.y, t = blockIdx.z;
+    const int t = blockIdx.x, hb = blockIdx.y, s = blockIdx.z;   // token fastest (see mla_fast_kernel)
     const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
     const int g = lane >> 2, tq = lane & 3, kg = w & 3, kh = w >> 2;
     const int h0 = hb * RO;
@@ -107,6 +116,7 @@ __global__ void __launch_bounds__(kThreads, (SPLIT || MT > 1 ? 1 : 2)) mla_tc_ke
 
     uint32_t qh[MT][9][4], ql[MT][9][4];
     Loader<CT, kTcCS> ld;
+    if constexpr (CT == 0) ld.old_below = a.lat_old ? max(0, nkv - a.recent) : 0;
     if (nonempty) {
 #pragma unroll
         for (int m = 0; m < MT; ++m)
@@ -122,9 +132,13 @@ __global__ void __launch_bounds__(kThreads, (SPLIT || MT > 1 ? 1 : 2)) mla_tc_ke
                                                   : a.q_rope + t * a.qr_tok + static_cast<int64_t>(h) * a.qr_head + (k - kR);
                         v = *reinterpret_cast<const float2*>(src);
                     }
-                    split_h2(v.x, v.y, qh[m][ks][part], ql[m][ks][part]);
+                    uint32_t lo;
+                    split_h2(v.x, v.y, qh[m][ks][part], lo);
+                    if (QLS) { if (kh == 0) Qls[((((kg * 9 + ks) * MT + m) * 32) + lane) * 4 + part] = lo; }
+                    else ql[m][ks][part] = lo;
                 }
             }
+        if (QLS) __syncthreads();
         if (pre_ok) {
             for (int e = tid; e < n_blk_units * kUnit; e += kThreads)
                 PreRow[e] = resolve_row(a, t, nkv, qpos, (s + (e >> 6) * a.nsplit) * kUnit + (e & (kUnit - 1)), end);
@@ -191,7 +205,14 @@ __global__ void __launch_bounds__(kThreads, (SPLIT || MT > 1 ? 1 : 2)) mla_tc_ke
                     mma16816(c1[m], qh[m][ks], bh0, bh1);
                     if (SPLIT) {
                         if (!F16C) mma16816(cx[m], qh[m][ks], bl0, bl1);
-                        mma16816(cx[m], ql[m][ks], bh0, bh1);
+                        uint32_t qa[4];
+                        if (QLS) {
+                            const uint4 q4 = *reinterpret_cast<const uint4*>(Qls + ((((kg * 9 + ks) * MT + m) * 32) + lane) * 4);
+                            qa[0] = q4.x; qa[1] = q4.y; qa[2] = q4.z; qa[3] = q4.w;
+                        } else {
+                            qa[0] = ql[m][ks][0]; qa[1] = ql[m][ks][1]; qa[2] = ql[m][ks][2]; qa[3] = ql[m][ks][3];
+                        }
+                        mma16816(cx[m], qa, bh0, bh1);
                     }
                 }
             }

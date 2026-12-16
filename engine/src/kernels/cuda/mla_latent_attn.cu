@@ -34,13 +34,16 @@ constexpr int kBN = 16;           // slots per key tile
 constexpr int kUnit = 64;         // slots per round-robin unit of the split-K assignment
 constexpr int kPreCap = 1024;     // rows of one block resolved up front (shared-memory table)
 constexpr int kR = 512, kP = 64, kW = kR + kP;
-constexpr int kMaxSplit = 64;
+constexpr int kMaxSplit = 256;       // chunks of one call (the merge kernel loops over them)
+constexpr int kDefaultSplitCap = 64;   // the automatic rule keeps this cap for reserved lengths below kLongCtx (default arithmetic unchanged)
+constexpr int kLongCtx = 65536;        // from this reserved length the automatic rule may use up to kMaxSplit chunks (big cards at 64K+: more blocks than SMs)
 __device__ __forceinline__ float neg_inf() { return __int_as_float(static_cast<int>(0xff800000u)); }
 
 struct DevArgs {
     const float* q_abs; const float* q_rope;
     int64_t qa_tok, qa_head, qr_tok, qr_head;
     const void* lat; const void* scales; const void* pe;   // pe == nullptr: k_pe interleaved after c_lat in the lat row
+    const void* lat_old; int recent;                       // study switch: slots below n_kv - recent come from lat_old (fp32 caches)
     int64_t lat_stride, scale_stride, pe_stride;
     const int* page_table; int page_size; int64_t pt_tok;
     int kv_base, n_kv; const int* kv_base_dev; const int* n_kv_dev; int n_kv_dev_stride;
@@ -147,6 +150,7 @@ template <int CT, int CS = kW> struct Loader;
 template <int CS> struct Loader<0, CS> {  // f32
     static constexpr int NU = 9;  // 16 * 144 float4 / 256 threads
     float4 r[NU];
+    int old_below = 0;            // study switch (a.lat_old): rows below this come from the second cache
     __device__ __forceinline__ void issue(const DevArgs& a, const int* prow, int tid) {
 #pragma unroll
         for (int u = 0; u < NU; ++u) {
@@ -154,9 +158,10 @@ template <int CS> struct Loader<0, CS> {  // f32
             float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
             if (pr >= 0) {
                 const float* src;
-                if (c < 128) src = static_cast<const float*>(a.lat) + static_cast<int64_t>(pr) * a.lat_stride + c * 4;
+                const void* lb = pr < old_below ? a.lat_old : a.lat;
+                if (c < 128) src = static_cast<const float*>(lb) + static_cast<int64_t>(pr) * a.lat_stride + c * 4;
                 else if (a.pe) src = static_cast<const float*>(a.pe) + static_cast<int64_t>(pr) * a.pe_stride + (c - 128) * 4;
-                else src = static_cast<const float*>(a.lat) + static_cast<int64_t>(pr) * a.lat_stride + kR + (c - 128) * 4;
+                else src = static_cast<const float*>(lb) + static_cast<int64_t>(pr) * a.lat_stride + kR + (c - 128) * 4;
                 v = __ldg(reinterpret_cast<const float4*>(src));
             }
             r[u] = v;
@@ -257,7 +262,6 @@ template <int CS> struct Loader<2, CS> {  // Q8_0 latent (int8 + f16 scale per 3
                     uint4* dst = reinterpret_cast<uint4*>(Cs + key * CS + c * 32);
                     const float s = sc[u];
                     const uint32_t w[8] = {q0[u].x, q0[u].y, q0[u].z, q0[u].w, q1[u].x, q1[u].y, q1[u].z, q1[u].w};
-#pragma unroll
                     const __half2 s2 = __half2half2(__float2half_rn(s)), bias = __float2half2_rn(1152.0f);
                     auto dq2 = [&](uint32_t u, uint32_t sel) {   // two bytes of u (already + 128) -> half2 (x0 * s, x1 * s)
                         const uint32_t hb = __byte_perm(u, 0x64646464u, sel);   // 0x64 b1 0x64 b0: halves 1024 + b0, 1024 + b1
@@ -325,7 +329,7 @@ __global__ void __launch_bounds__(kThreads) mla_fast_kernel(const DevArgs a) {
     constexpr int NV = SR * 4;                        // values per lane in the score phase
 
     pdl_wait();
-    const int hb = blockIdx.x, s = blockIdx.y, t = blockIdx.z;
+    const int t = blockIdx.x, hb = blockIdx.y, s = blockIdx.z;   // token fastest: the blocks of a verify batch that read the same chunk of the cache are neighbours in the launch order and share it through L2
     const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
     const int h0 = hb * RM;
     const int nkv = n_kv_of(a, t);
@@ -380,6 +384,7 @@ __global__ void __launch_bounds__(kThreads) mla_fast_kernel(const DevArgs a) {
         __syncthreads();
     }
     Loader<CT> ld;
+    if constexpr (CT == 0) ld.old_below = a.lat_old ? max(0, nkv - a.recent) : 0;
     if (nonempty) {
         ld.issue(a, Prow, tid);
         ld.commit(Cs, tid);
@@ -562,6 +567,7 @@ __global__ void __launch_bounds__(kThreads) mla_fast_kernel(const DevArgs a) {
 }
 
 #include "mla_latent_attn_tc.inc"
+#include "mla_latent_attn_wmma.inc"
 
 // ---------------------------------------------------------------------------------------------------------------- generic kernel
 __device__ __forceinline__ float ld_lat(const DevArgs& a, int64_t pr, int i) {
@@ -655,10 +661,10 @@ __global__ void __launch_bounds__(128) mla_merge_kernel(const DevArgs a) {
     for (int k = 0; k < ns; ++k) M = fmaxf(M, __ldg(a.pmd + (base + k) * 2));
     float sk = neg_inf();
     if (a.sinks) { sk = __ldg(a.sinks + h); M = fmaxf(M, sk); }
-    if (tid < ns) {
-        const float mk = __ldg(a.pmd + (base + tid) * 2);
-        wsh[tid] = (mk == neg_inf()) ? 0.0f : expf(mk - M);
-        lsh[tid] = __ldg(a.pmd + (base + tid) * 2 + 1);
+    for (int k = tid; k < ns; k += 128) {
+        const float mk = __ldg(a.pmd + (base + k) * 2);
+        wsh[k] = (mk == neg_inf()) ? 0.0f : expf(mk - M);
+        lsh[k] = __ldg(a.pmd + (base + k) * 2 + 1);
     }
     __syncthreads();
     float L = (a.sinks && sk != neg_inf()) ? expf(sk - M) : 0.0f;
@@ -699,7 +705,12 @@ DevInfo& dev_info() {
     return d;
 }
 
-enum Variant { kVarFast16 = 1, kVarFast8 = 2, kVarGeneric = 3, kVarTcFast = 4, kVarTcSplit = 5 };
+#if defined(STRATA_USE_HIP)
+constexpr bool kTcCompiled = false;   // the mma.sync kernels are PTX: not built for AMD, the scalar fp32 kernels serve every precision
+#else
+constexpr bool kTcCompiled = true;
+#endif
+enum Variant { kVarFast16 = 1, kVarFast8 = 2, kVarGeneric = 3, kVarTcFast = 4, kVarTcSplit = 5, kVarWmma = 6 };
 
 bool aligned16(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0; }
 
@@ -729,6 +740,12 @@ cudaError_t validate(const MlaLatentArgs& a) {
     if (a.n_head <= 0 || a.n_tok <= 0 || a.R <= 0 || a.P < 0 || a.R % 4 || a.R > 1024) return cudaErrorInvalidValue;
     if (!a.q_abs || !a.q_rope || !a.lat) return cudaErrorInvalidValue;
     if (a.type == MlaCacheType::kQ8_0 && (!a.pe || !a.lat_scales || a.R % 32)) return cudaErrorInvalidValue;
+    if (a.type == MlaCacheType::kF16x2) {   // the WMMA kernel: AMD only, R = 512, P = 64, interleaved k_pe, dense visibility, 16 B aligned rows
+#if !defined(STRATA_USE_HIP)
+        return cudaErrorInvalidValue;
+#endif
+        if (a.R != 512 || a.P != 64 || a.pe || a.kv_pos || a.sel || a.sel_mask || a.page_table || a.lat_stride != 1152 || (reinterpret_cast<uintptr_t>(a.lat) & 15u)) return cudaErrorInvalidValue;
+    }
     if (a.page_table && a.page_size <= 0) return cudaErrorInvalidValue;
     if ((a.kv_pos || a.n_kv_cap_by_qpos) && !a.q_pos) return cudaErrorInvalidValue;
     if (a.sel_mask && a.mask_words <= 0) return cudaErrorInvalidValue;
@@ -753,8 +770,8 @@ bool tc_by_default(const MlaLatentArgs& a, const DevInfo& d) { return d.cc >= 80
 
 // Single-plane tensor-core kernel: `resident` blocks run at once (2 per SM for the 16-head tile, 1 for the 32-head tile).  A block with n chunks does ceil(units / n) units of 64 slots
 // plus a fixed cost (loading its queries, the prologue: about 0.8 of a unit); a call takes waves(n) block times, and every extra chunk adds merge traffic (0.05 of a unit).
-int pick_splits_tc(long tiles, long resident, int units) {
-    const int hi = units < kMaxSplit ? units : kMaxSplit;
+int pick_splits_tc(long tiles, long resident, int units, int cap) {
+    const int hi = units < cap ? units : cap;
     int best = 1;
     double best_cost = 1e30;
     for (int n = 1; n <= hi; ++n) {
@@ -770,7 +787,8 @@ Chosen choose(const MlaLatentArgs& a) {
     const DevInfo& d = dev_info();
     const Resolved rs = resolve_strides(a);
     Chosen c{kVarGeneric, 1, 1, 16};
-    if (fast_ok(a, rs.lat_stride, rs.pe_stride) && d.cc >= 61) {
+    if (a.type == MlaCacheType::kF16x2) { c.variant = kVarWmma; c.rm = 16; }
+    else if (fast_ok(a, rs.lat_stride, rs.pe_stride) && d.cc >= 61) {
         if (d.smem_optin >= static_cast<int>(fast_smem_bytes(16))) { c.variant = kVarFast16; c.rm = 16; }
         else if (d.smem_optin >= static_cast<int>(fast_smem_bytes(8))) { c.variant = kVarFast8; c.rm = 8; }
         // STRATA_MLA_FORCE=rm8|generic: test hooks that run the small-shared-memory (sm_75) variant or the generic kernel on any device
@@ -778,9 +796,10 @@ Chosen choose(const MlaLatentArgs& a) {
         if (force == 1 && d.smem_optin >= static_cast<int>(fast_smem_bytes(8))) { c.variant = kVarFast8; c.rm = 8; }
         if (force == 2) { c.variant = kVarGeneric; c.rm = 1; }
         const bool want_tc = a.precision == MlaPrecision::kTcFast || a.precision == MlaPrecision::kTcSplit || (a.precision == MlaPrecision::kAuto && tc_by_default(a, d));
-        if (force == 0 && want_tc && mma_allowed(a) && d.cc >= 80 && d.smem_optin >= static_cast<int>(tc_smem_bytes(false, 2, false))) {
+        if (force == 0 && want_tc && mma_allowed(a) && kTcCompiled && d.cc >= 75 && d.smem_optin >= static_cast<int>(tc_smem_bytes(false, 2, false))) {
             c.variant = (a.precision == MlaPrecision::kTcFast) ? kVarTcFast : kVarTcSplit;
-            c.rm = (c.variant == kVarTcFast && a.n_head % 32 == 0 && (static_cast<long>(a.n_tok) * (a.n_head / 32) >= 16 || (a.type == MlaCacheType::kQ8_0 && a.n_head >= 128 && d.sm >= 96)) && !a.bit_exact_per_query) ? 32 : 16;   // Q8_0 decode at 128 heads: the dequantisation repeats for every 16-head tile; measured: +13 % on the 110-SM sm_120 card, -12 % on the 48-SM sm_86 card   // 32 heads a block pays off with 16+ tiles of 32 heads (verify windows of 8+, prompts); decode and the per-query mode keep 16 (2 blocks per SM, more parallelism)
+            static const int split_mt2 = [] { const char* e = std::getenv("STRATA_MLA_SPLIT_MT"); return e ? std::atoi(e) : 2; }();   // 32-head tiles in the split mode (bit-identical to 16 heads; STRATA_MLA_SPLIT_MT=0 turns them off)
+            c.rm = (c.variant == kVarTcSplit && split_mt2 == 2 && d.smem_optin >= static_cast<int>(tc_smem_bytes(false, 2, true)) && a.n_head % 32 == 0 && a.n_tok >= 16 && !a.bit_exact_per_query) ? 32 : (c.variant == kVarTcFast && a.n_head % 32 == 0 && (static_cast<long>(a.n_tok) * (a.n_head / 32) >= 16 || (a.type == MlaCacheType::kQ8_0 && a.n_head >= 128 && d.sm >= 96)) && !a.bit_exact_per_query) ? 32 : 16;   // Q8_0 decode at 128 heads: the dequantisation repeats for every 16-head tile; measured: +13 % on the 110-SM sm_120 card, -12 % on the 48-SM sm_86 card   // 32 heads a block pays off with 16+ tiles of 32 heads (verify windows of 8+, prompts); decode and the per-query mode keep 16 (2 blocks per SM, more parallelism)
         }
     }
     const int max_idx = a.sel ? a.n_sel : a.max_kv;
@@ -789,14 +808,15 @@ Chosen choose(const MlaLatentArgs& a) {
     // Chunks are round-robin units of kUnit slots, so the chunk count never needs to follow the real length: it follows the reserved length
     // (graph replay) and the number of row tiles (bit_exact_per_query: as for one token), aiming at two waves of blocks.
     const int units = ceil_div(max_idx, kUnit);
+    const int cap = max_idx >= kLongCtx ? kMaxSplit : kDefaultSplitCap;   // long reserved contexts (128K / 256K): up to 256 chunks, so a card with more SMs than 2 x 64 blocks is not left idle
     int ns;
     if (a.n_split > 0) ns = a.n_split < kMaxSplit ? a.n_split : kMaxSplit;   // an explicit count is honoured exactly (a caller's merge expects that many chunks; extra ones are empty)
     else if (c.variant == kVarTcFast) {
-        ns = pick_splits_tc(tiles, static_cast<long>(d.sm) * (c.rm == 32 ? 1 : 2), units);
+        ns = pick_splits_tc(tiles, static_cast<long>(d.sm) * (c.rm == 32 ? 1 : 2), units, cap);
     } else {
         const long target = 2L * d.sm;   // two waves at one block per SM (the scalar and the split kernels; Ling's choice, unchanged)
         ns = static_cast<int>((target + tiles - 1) / tiles);
-        if (ns > kMaxSplit) ns = kMaxSplit;
+        if (ns > cap) ns = cap;
         if (ns > units) ns = units;
     }
     if (ns < 1) ns = 1;
@@ -807,6 +827,11 @@ Chosen choose(const MlaLatentArgs& a) {
 
 template <typename Kern, typename... Args>
 cudaError_t launch_k(Kern k, dim3 g, dim3 b, size_t smem, cudaStream_t st, bool pdl, Args... args) {
+#if defined(STRATA_USE_HIP)
+    (void)pdl;   // no programmatic dependent launch on AMD
+    hipLaunchKernelGGL(k, g, b, smem, st, args...);
+    return hipGetLastError();
+#else
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = g; cfg.blockDim = b; cfg.dynamicSmemBytes = smem; cfg.stream = st;
     cudaLaunchAttribute at[1];
@@ -814,6 +839,7 @@ cudaError_t launch_k(Kern k, dim3 g, dim3 b, size_t smem, cudaStream_t st, bool 
     at[0].val.programmaticStreamSerializationAllowed = 1;
     if (pdl && dev_info().cc >= 90) { cfg.attrs = at; cfg.numAttrs = 1; }
     return cudaLaunchKernelEx(&cfg, k, args...);
+#endif
 }
 
 // The attribute is set once per (kernel, device) so that a launch inside a captured graph does no host-side configuration after the first call.
@@ -828,6 +854,9 @@ void set_smem(K kernel, size_t bytes) {
     std::lock_guard<std::mutex> lk(mu);
     for (auto& p : done) if (p.first == key && p.second == dev) return;
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes));
+#if defined(STRATA_USE_HIP)
+    (void)hipGetLastError();   // a refused attribute must not become the error of the next launch
+#endif
     done.emplace_back(key, dev);
 }
 
@@ -851,9 +880,9 @@ cudaError_t launch_tc_t(const DevArgs& d, dim3 grid, cudaStream_t st, bool pdl) 
 // mt32: 32 heads a block (single-plane mode only)
 cudaError_t launch_tc(const DevArgs& d, MlaCacheType type, bool split, bool mt32, dim3 grid, cudaStream_t st, bool pdl) {
     switch (type) {
-        case MlaCacheType::kF32: return split ? launch_tc_t<0, true, 1>(d, grid, st, pdl) : mt32 ? launch_tc_t<0, false, 2>(d, grid, st, pdl) : launch_tc_t<0, false, 1>(d, grid, st, pdl);
-        case MlaCacheType::kF16: return split ? launch_tc_t<1, true, 1>(d, grid, st, pdl) : mt32 ? launch_tc_t<1, false, 2>(d, grid, st, pdl) : launch_tc_t<1, false, 1>(d, grid, st, pdl);
-        default: return split ? launch_tc_t<2, true, 1>(d, grid, st, pdl) : mt32 ? launch_tc_t<2, false, 2>(d, grid, st, pdl) : launch_tc_t<2, false, 1>(d, grid, st, pdl);
+        case MlaCacheType::kF32: return split ? (mt32 ? launch_tc_t<0, true, 2>(d, grid, st, pdl) : launch_tc_t<0, true, 1>(d, grid, st, pdl)) : mt32 ? launch_tc_t<0, false, 2>(d, grid, st, pdl) : launch_tc_t<0, false, 1>(d, grid, st, pdl);
+        case MlaCacheType::kF16: return split ? (mt32 ? launch_tc_t<1, true, 2>(d, grid, st, pdl) : launch_tc_t<1, true, 1>(d, grid, st, pdl)) : mt32 ? launch_tc_t<1, false, 2>(d, grid, st, pdl) : launch_tc_t<1, false, 1>(d, grid, st, pdl);
+        default: return split ? (mt32 ? launch_tc_t<2, true, 2>(d, grid, st, pdl) : launch_tc_t<2, true, 1>(d, grid, st, pdl)) : mt32 ? launch_tc_t<2, false, 2>(d, grid, st, pdl) : launch_tc_t<2, false, 1>(d, grid, st, pdl);
     }
 }
 
@@ -868,7 +897,7 @@ void fill_dev(const MlaLatentArgs& a, const Chosen& c, bool direct, bool zero_em
     const Resolved rs = resolve_strides(a);
     d->q_abs = a.q_abs; d->q_rope = a.q_rope;
     d->qa_tok = a.qa_tok; d->qa_head = a.qa_head; d->qr_tok = a.qr_tok; d->qr_head = a.qr_head;
-    d->lat = a.lat; d->scales = a.lat_scales; d->pe = a.pe;
+    d->lat = a.lat; d->scales = a.lat_scales; d->pe = a.pe; d->lat_old = a.lat_old; d->recent = a.recent;
     d->lat_stride = rs.lat_stride; d->scale_stride = rs.scale_stride; d->pe_stride = rs.pe_stride;
     d->page_table = a.page_table; d->page_size = a.page_size; d->pt_tok = a.pt_tok;
     d->kv_base = a.kv_base; d->kv_base_dev = a.kv_base_dev; d->n_kv = a.n_kv; d->n_kv_dev = a.n_kv_dev; d->n_kv_dev_stride = a.n_kv_dev_stride;
@@ -884,9 +913,13 @@ void fill_dev(const MlaLatentArgs& a, const Chosen& c, bool direct, bool zero_em
 cudaError_t launch_main(const MlaLatentArgs& a, const Chosen& c, bool direct, bool zero_empty, float* part, float* pmd, cudaStream_t st) {
     DevArgs d;
     fill_dev(a, c, direct, zero_empty, part, pmd, &d);
-    if (c.variant == kVarTcFast || c.variant == kVarTcSplit) return launch_tc(d, a.type, c.variant == kVarTcSplit, c.rm == 32, dim3(ceil_div(a.n_head, c.rm), c.n_split, a.n_tok), st, a.use_pdl);
-    if (c.variant == kVarFast16) return launch_fast<16, 8>(d, a.type, dim3(ceil_div(a.n_head, 16), c.n_split, a.n_tok), st, a.use_pdl);
-    if (c.variant == kVarFast8) return launch_fast<8, 4>(d, a.type, dim3(ceil_div(a.n_head, 8), c.n_split, a.n_tok), st, a.use_pdl);
+    if (c.variant == kVarTcFast || c.variant == kVarTcSplit) return launch_tc(d, a.type, c.variant == kVarTcSplit, c.rm == 32, dim3(a.n_tok, ceil_div(a.n_head, c.rm), c.n_split), st, a.use_pdl);
+    if (c.variant == kVarWmma) {
+        set_smem(mla_wmma_kernel, mw_smem_bytes());
+        return launch_k(mla_wmma_kernel, dim3(a.n_tok, ceil_div(a.n_head, 16), c.n_split), dim3(kThreads), mw_smem_bytes(), st, a.use_pdl, d);
+    }
+    if (c.variant == kVarFast16) return launch_fast<16, 8>(d, a.type, dim3(a.n_tok, ceil_div(a.n_head, 16), c.n_split), st, a.use_pdl);
+    if (c.variant == kVarFast8) return launch_fast<8, 4>(d, a.type, dim3(a.n_tok, ceil_div(a.n_head, 8), c.n_split), st, a.use_pdl);
     const dim3 grid(a.n_head, c.n_split, a.n_tok);
     if (a.R <= 128) return launch_generic<4>(d, grid, st, a.use_pdl);
     if (a.R <= 256) return launch_generic<8>(d, grid, st, a.use_pdl);
@@ -920,7 +953,10 @@ void prep_tc() { set_smem(mla_tc_kernel<CT, SPLIT, MT>, tc_smem_bytes(CT == 1 ||
 
 void prepare_kernels(const Chosen& c, const MlaLatentArgs& a) {
     const int ct = static_cast<int>(a.type);
-    if (c.variant == kVarTcSplit) { if (ct == 0) prep_tc<0, true, 1>(); else if (ct == 1) prep_tc<1, true, 1>(); else prep_tc<2, true, 1>(); }
+    if (c.variant == kVarTcSplit) {
+        if (c.rm == 32) { if (ct == 0) prep_tc<0, true, 2>(); else if (ct == 1) prep_tc<1, true, 2>(); else prep_tc<2, true, 2>(); }
+        else { if (ct == 0) prep_tc<0, true, 1>(); else if (ct == 1) prep_tc<1, true, 1>(); else prep_tc<2, true, 1>(); }
+    }
     if (c.variant == kVarTcFast) {
         if (c.rm == 32) { if (ct == 0) prep_tc<0, false, 2>(); else if (ct == 1) prep_tc<1, false, 2>(); else prep_tc<2, false, 2>(); }
         else { if (ct == 0) prep_tc<0, false, 1>(); else if (ct == 1) prep_tc<1, false, 1>(); else prep_tc<2, false, 1>(); }

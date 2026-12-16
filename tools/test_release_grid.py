@@ -68,6 +68,74 @@ class CellList(unittest.TestCase):
         specs = grid.build_specs(gl.load_cells(), [grid.parse_release("v0.2.20")], boxes=["p2006"], models=["ink-sq10"])
         self.assertEqual(specs["p2006"][0]["model_spec"]["path"], "~/grid0221/models/Inkling-2-Mini-SQ-10")
 
+    def test_a_test_feed_keeps_its_trust_whatever_its_folder_is_called(self):
+        """0.2.25 rc1: a test feed in .../feeds/v0.2.25-rc1 lost --trust (the old rule looked for /feeds/v in the path) and failed with 'update feed is not trusted'."""
+        data = gl.load_cells()
+        feed = "/workspace/grid/feeds/v0.2.25-rc1"
+        rel = [grid.parse_release("v0.2.24"), grid.parse_release("v0.2.25-rc1=" + feed)]
+        specs = grid.build_specs(data, rel, boxes=["p1006"], models=["ink-ud-iq1s"], trust="/workspace/grid/feeds/rc-trust.json")
+        by = {s["label"]: s for s in specs["p1006"]}
+        self.assertIsNone(by["v0.2.24"]["trust"])                                      # a published tag needs no test key
+        self.assertEqual(by["v0.2.25-rc1"]["trust"], "/workspace/grid/feeds/rc-trust.json")
+        specs = grid.build_specs(data, rel, boxes=["p1006"], models=["ink-ud-iq1s"])    # no --trust: the folder's own test-trust.json
+        self.assertEqual({s["label"]: s for s in specs["p1006"]}["v0.2.25-rc1"]["trust"], feed + "/test-trust.json")
+
+    def test_a_published_release_staged_on_a_box_without_dns_needs_no_trust(self):
+        data = gl.load_cells()
+        data["boxes"]["p1006"]["offline"] = True
+        specs = grid.build_specs(data, [grid.parse_release("v0.2.24")], boxes=["p1006"], models=["ink-ud-iq1s"], trust="/x/trust.json")
+        s = specs["p1006"][0]
+        self.assertIn("/feeds/v0.2.24", s["feed"])
+        self.assertIsNone(s["trust"])
+
+    def test_feed_trust_rules(self):
+        self.assertIsNone(grid.feed_trust("https://github.com/x/releases/download/v1.2.3", True, "/t.json"))
+        self.assertEqual(grid.feed_trust("https://example.org/feed", False, "/t.json"), "/t.json")
+        self.assertIsNone(grid.feed_trust("https://example.org/feed", False, None))        # a URL feed needs an explicit trust file
+        self.assertEqual(grid.feed_trust("/data/f/", False, None), "/data/f/test-trust.json")
+
+    def test_the_lock_folder_is_made_on_a_fresh_box_and_follows_the_user(self):
+        data = gl.load_cells()
+        box = data["boxes"]["p1006"]
+        cmd = grid.prep_cmd(box, ["/x/bin-1"])
+        self.assertIn("/root/strata-locks", cmd)                                     # root
+        self.assertIn("$HOME/strata-locks", cmd)                                     # any other user
+        self.assertIn('id -u', cmd)
+        self.assertIn('mkdir -p "$L"', cmd)
+        self.assertIn(box["grid_dir"].rstrip("/") + "/results", cmd)
+        self.assertIn("/x/bin-1", cmd)
+        own = dict(box, lock_dir="/srv/locks")
+        self.assertIn('L="/srv/locks"', grid.prep_cmd(own))
+        self.assertNotIn("/root/strata-locks", grid.prep_cmd(own))
+
+    def test_local_feed_files_and_a_missing_one(self):
+        with tempfile.TemporaryDirectory() as d:
+            up = Path(d)
+            for n in ("install.sh", "install-manifest.txt", "strata-feed.json", "strata-feed.json.sig", "strata-control-0.1.74-linux-x86_64.tar.gz",
+                      "strata-engine-0.1.74-linux-x86_64-cuda-cuda13.tar.gz", "strata-inkling-0.1.74-linux-x86_64-cuda-cuda13.tar.gz",
+                      "strata-ling32-0.1.74-linux-x86_64-cuda-cuda13.tar.gz", "strata-engine-0.1.74-linux-x86_64-cuda-cuda12.tar.gz", "strata-engine-0.1.74-windows-x86_64-cuda-cuda13.tar.gz"):
+                (up / n).write_bytes(b"x")
+            got = grid.local_feed_files(up, ["cuda-cuda13"])
+            self.assertIn("strata-ling32-0.1.74-linux-x86_64-cuda-cuda13.tar.gz", got)
+            self.assertNotIn("strata-engine-0.1.74-linux-x86_64-cuda-cuda12.tar.gz", got)      # another variant
+            self.assertNotIn("strata-engine-0.1.74-windows-x86_64-cuda-cuda13.tar.gz", got)    # another OS
+            (up / "strata-feed.json.sig").unlink()
+            with self.assertRaises(SystemExit):
+                grid.local_feed_files(up, ["cuda-cuda13"])
+
+    def test_a_test_feed_without_its_trust_file_is_found_before_a_job_is_queued(self):
+        class R:
+            def __init__(self, out):
+                self.stdout = out
+        asked = []
+        def runner(cmd, check=True):
+            asked.append(cmd)
+            return R("MISSING /f/test-trust.json\n")
+        self.assertEqual(grid.feed_problems({"ssh": "b"}, "/f", "/f/test-trust.json", runner), ["/f/test-trust.json"])
+        self.assertEqual(grid.feed_problems({"ssh": "b"}, "https://h/x", "/t", runner), [])           # a URL feed is not looked at
+        self.assertEqual(grid.feed_problems({"ssh": "b"}, "/f", None, runner), [])                    # a published release: no trust, no check
+        self.assertEqual(len(asked), 1)
+
     def test_release_arguments(self):
         self.assertEqual(grid.parse_release("v0.2.20")[0], "v0.2.20")
         self.assertEqual(grid.parse_release("main-abc=/data/feed"), ("main-abc", "/data/feed"))
@@ -90,6 +158,73 @@ class Pins(unittest.TestCase):
         data, lock = gl.load_cells(), fm.load_lock()
         for mid, m in data["models"].items():
             self.assertIn(m["pins"], lock, mid)
+
+    def test_the_committed_lock_is_what_the_product_tables_say(self):
+        """The lock was stale for a release (11-23 to 12-03). It has to equal the pins the product trusts, so a product pin change fails here until `fetch_models.py refresh --write` ran."""
+        repo = Path(fm.HERE).parents[1]
+        self.assertEqual(fm.stale_problems(repo), [])
+
+    def test_the_drafter_pin_pairs_the_size_with_the_hash_of_the_same_file(self):
+        sys.path.insert(0, str(Path(fm.HERE).parents[1] / "terminal"))
+        from strata_control import inkling_family as ink
+        first = ink.pins_for(ink.DFLASH2_FILE)[0]
+        for key, spec in fm.load_lock().items():
+            for f in spec["files"]:
+                if f["url"] == ink.DFLASH2_URL:
+                    self.assertEqual((f["bytes"], f["sha256"]), first, key)              # was 551,600,700 bytes with the original's hash
+        self.assertEqual(first[0], 989_975_616)
+        self.assertIn((ink.DFLASH2_Q_PIN[0], ink.DFLASH2_Q_PIN[1]), [(a["bytes"], a["sha256"]) for a in
+                      [x for f in fm.load_lock()["ink/SQ-10"]["files"] if f["name"] == ink.DFLASH2_FILE for x in f.get("accepts", [])]])
+
+    def test_a_stale_lock_is_named_per_file(self):
+        a = {"k": {"folder": "k", "files": [{"name": "m.gguf", "bytes": 1, "sha256": "a" * 64, "url": "https://h/m"}]}}
+        b = {"k": {"folder": "k", "files": [{"name": "m.gguf", "bytes": 2, "sha256": "b" * 64, "url": "https://h/m2"}]}, "n": {"folder": "n", "files": []}}
+        problems = fm.lock_vs_product(a, b)
+        self.assertEqual(len(problems), 2)
+        self.assertIn("differs in bytes, sha256, url", problems[0])
+        self.assertIn("n: in the product tables, not in the lock", problems[1])
+        self.assertEqual(fm.lock_vs_product(b, b), [])
+
+    def test_the_upstream_check_compares_size_and_lfs_hash(self):
+        models = {"k": {"folder": "k", "files": [
+            {"name": "ok.bin", "bytes": 10, "sha256": "a" * 64, "url": "https://h/ok"},
+            {"name": "size.bin", "bytes": 10, "sha256": "a" * 64, "url": "https://h/size"},
+            {"name": "hash.bin", "bytes": 10, "sha256": "a" * 64, "url": "https://h/hash"},
+            {"name": "gone.bin", "bytes": 10, "sha256": "a" * 64, "url": "https://h/gone"}]}}
+        served = {"https://h/ok": (302, {"x-linked-size": "10", "x-linked-etag": '"%s"' % ("a" * 64)}),
+                  "https://h/size": (302, {"x-linked-size": "11", "x-linked-etag": "a" * 64}),
+                  "https://h/hash": (302, {"x-linked-size": "10", "x-linked-etag": "b" * 64}),
+                  "https://h/gone": (404, {})}
+        rows = {r["name"]: r for r in fm.upstream_rows(models, head_fn=lambda u: served[u])}
+        self.assertEqual(rows["ok.bin"]["problems"], [])
+        self.assertIn("upstream size 11", rows["size.bin"]["problems"][0])
+        self.assertIn("upstream sha256 bbbbbbbbbbbb", rows["hash.bin"]["problems"][0])
+        self.assertIn("HTTP 404", rows["gone.bin"]["problems"][0])
+
+    def test_refresh_writes_only_when_upstream_agrees(self):
+        repo = Path(fm.HERE).parents[1]
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "lock.json"
+            lines = []
+            bad = lambda u: (302, {"x-linked-size": "1", "x-linked-etag": "c" * 64})
+            self.assertEqual(fm.refresh(repo, out, upstream=True, write=True, head_fn=bad, log=lines.append), 1)
+            self.assertFalse(out.exists())
+            self.assertTrue(any("not written" in x for x in lines))
+            self.assertEqual(fm.refresh(repo, out, upstream=True, write=True, force=True, head_fn=bad, log=lambda *_: None), 0)
+            self.assertTrue(out.exists())
+            self.assertEqual(fm.stale_problems(repo, out), [])
+
+    def test_verify_accepts_another_pin_the_product_accepts(self):
+        with tempfile.TemporaryDirectory() as d:
+            import hashlib
+            lock = {"models": {"x/y": {"folder": "y", "files": [{"name": "a.bin", "bytes": 3, "sha256": "0" * 64, "url": "https://x/a",
+                                                                  "accepts": [{"bytes": 4, "sha256": hashlib.sha256(b"abcd").hexdigest()}]}]}}}
+            lf = Path(d) / "lock.json"
+            lf.write_text(json.dumps(lock))
+            (Path(d) / "a.bin").write_bytes(b"abcd")
+            self.assertEqual(fm.verify("x/y", Path(d), lock=lf), [])
+            (Path(d) / "a.bin").write_bytes(b"abce")
+            self.assertIn("SHA-256 differs", fm.verify("x/y", Path(d), lock=lf)[0])
 
     def test_a_wrong_file_is_found_by_verify(self):
         with tempfile.TemporaryDirectory() as d:

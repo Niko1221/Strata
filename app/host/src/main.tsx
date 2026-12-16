@@ -31,6 +31,7 @@ void translationsReady().then(() => {
 });
 
 import './styles/annotation-fixes.css';
+import './styles/files.css';
 
 // Loaded last: the shared depth, material and interaction treatment. See the
 // header of the file for the order of the layers and why it sits here.

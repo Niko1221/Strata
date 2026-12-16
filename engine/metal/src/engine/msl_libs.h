@@ -31,6 +31,8 @@ inline MslLib lib_gdn() { return {{"gdn.metal"}, kNoQuantHeader}; }
 inline MslLib lib_qsa() { return {{"qsa.metal", "qsa2.metal"}, geo::prelude() + kNoQuantHeader}; }
 inline MslLib lib_sample() { return {{"sample.metal"}, kNoQuantHeader}; }
 inline MslLib lib_ple(const std::string& engine_dir) { return {{engine_dir + "/ple.metal"}, kNoQuantHeader}; }
+// the looped recurrent core (--loop-adapter, loop.inc)
+inline MslLib lib_loop(const std::string& engine_dir) { return {{engine_dir + "/loop.metal"}, kNoQuantHeader}; }
 // the MTP draft layer
 inline MslLib lib_mtp(const std::string& engine_dir) { return {{engine_dir + "/mtp.metal"}, kNoQuantHeader}; }
 inline MslLib lib_mtp_chain(const std::string& engine_dir) { return {{"quant.metal", "units.metal", engine_dir + "/mtp_chain.metal"}, ""}; }
@@ -42,6 +44,8 @@ inline MslLib lib_prompt(const std::string& kq) {
 }
 inline MslLib lib_prompt_gdn() { return {{"gdn.metal", "gdn_prompt.metal"}, kNoQuantHeader}; }
 inline MslLib lib_prompt_qsa() { return {{"qsa.metal", "qsa_prompt.metal"}, geo::prelude() + kNoQuantHeader}; }
+// the .strata experts of a prompt chunk on the matrix units: an MPP kernel (macOS 26); compiled only in pc_setup behind b.k4, like lib_prompt
+inline MslLib lib_q4m_mm() { return {{"sk_codes.metal", "q4m_moe.metal", "q4m_mm.metal"}, ""}; }
 inline MslLib lib_coop_probe() { return {{"mm_bench.metal"}, kNoQuantHeader}; }
 
 }  // namespace strata_metal

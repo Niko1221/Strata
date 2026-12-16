@@ -4,7 +4,7 @@ Raw results and short reports from measurement runs, one folder per run, named b
 the Strata version, hardware and method of its own day, and none is a statement about a later release. Current numbers are in the
 [docs](../README.md) and the [README](../../README.md); how to measure is in [BENCHMARK_PROTOCOL.md](../BENCHMARK_PROTOCOL.md).
 
-This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 152 folders and 3 loose files, 2268 files in all.
+This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 183 folders and 3 loose files, 2610 files in all.
 
 
 ## 2026-09
@@ -173,6 +173,42 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 | [2026-11-23-standard-rx-9070-xt-3900x-0e6041d3](2026-11-23-standard-rx-9070-xt-3900x-0e6041d3/) | Strata standard benchmark: AMD Radeon | 8 |
 | [2026-11-23-standard-rx-9070-xt-3900x-1e463ce6](2026-11-23-standard-rx-9070-xt-3900x-1e463ce6/) | Strata standard benchmark: AMD Radeon | 8 |
 | [2026-11-23-standard-rx-9070-xt-3900x-bbb73d60](2026-11-23-standard-rx-9070-xt-3900x-bbb73d60/) | Strata standard benchmark: AMD Radeon | 8 |
+
+## 2026-12
+
+| Folder | What | Files |
+| --- | --- | ---: |
+| [2026-12-03-community-rtx-5090-qwen4-35b-a3b](2026-12-03-community-rtx-5090-qwen4-35b-a3b/) | Community benchmark on NVIDIA GeForce RTX 5090 (Qwen4-35B-A3B UD-Q4_K_XL +/- Q8_0 MTP) | 4 |
+| [2026-12-03-qwen4-35b-a3b-1x-v100](2026-12-03-qwen4-35b-a3b-1x-v100/) | Community benchmark on Tesla V100-PCIE-16GB | 2 |
+| [2026-12-03-qwen4-35b-a3b-1x-v100-mtp](2026-12-03-qwen4-35b-a3b-1x-v100-mtp/) | Community benchmark on Tesla V100-PCIE-16GB | 2 |
+| [2026-12-03-qwen4-35b-a3b-2x-v100](2026-12-03-qwen4-35b-a3b-2x-v100/) | Community benchmark on Tesla V100-PCIE-16GB + Tesla V100-PCIE-16GB | 2 |
+| [2026-12-03-qwen4-35b-a3b-2x-v100-mtp](2026-12-03-qwen4-35b-a3b-2x-v100-mtp/) | Community benchmark on Tesla V100-PCIE-16GB + Tesla V100-PCIE-16GB | 2 |
+| [2026-12-03-qwen4-35b-a3b-3x-v100](2026-12-03-qwen4-35b-a3b-3x-v100/) | Community benchmark on Tesla V100-PCIE-16GB + Tesla V100-PCIE-16GB + Tesla V100-PCIE-16GB | 2 |
+| [2026-12-04-community-3x-tesla-32gb-qwen4-35b-a3b](2026-12-04-community-3x-tesla-32gb-qwen4-35b-a3b/) | Qwen4-35B-A3B on three 32 GB Tesla cards (2x PG500-216 + 1x V100-PCIE-32GB) | 5 |
+| [2026-12-04-community-radeon-vii-flash-next](2026-12-04-community-radeon-vii-flash-next/) | Community benchmark on N/A | 2 |
+| [2026-12-04-community-radeon-vii-qwen4](2026-12-04-community-radeon-vii-qwen4/) | Community benchmark on N/A | 2 |
+| [2026-12-04-community-rtx-2080-ti-qwen4-35b-a3b-q4km](2026-12-04-community-rtx-2080-ti-qwen4-35b-a3b-q4km/) | Community benchmark on NVIDIA GeForce RTX 2080 Ti | 3 |
+| [2026-12-04-community-rtx-3090-qwen4-35b-a3b](2026-12-04-community-rtx-3090-qwen4-35b-a3b/) | Community benchmark on NVIDIA GeForce RTX 3090 | 2 |
+| [2026-12-04-community-rtx-3090-qwen4-35b-a3b-ud-q4-k-xl](2026-12-04-community-rtx-3090-qwen4-35b-a3b-ud-q4-k-xl/) | Community benchmark on NVIDIA GeForce RTX 3090 | 2 |
+| [2026-12-04-community-rtx-4090-qwen4-35b-a3b-iq3-xxs-iq3xxs](2026-12-04-community-rtx-4090-qwen4-35b-a3b-iq3-xxs-iq3xxs/) | Community benchmark on NVIDIA GeForce RTX 4090 | 2 |
+| [2026-12-05-community-3x-rtx-2080-ti-layer-split](2026-12-05-community-3x-rtx-2080-ti-layer-split/) | Community benchmark: 3x RTX 2080 Ti (11 GB), layer split auto vs a tuned split | 11 |
+| [2026-12-05-community-instinct-mi50-qwen4](2026-12-05-community-instinct-mi50-qwen4/) | Community benchmark on Radeon Instinct MI50 32GB | 3 |
+| [2026-12-05-community-rx-9070-xt-linux-hip](2026-12-05-community-rx-9070-xt-linux-hip/) | Community benchmark on AMD Radeon RX 9070 XT (16 GiB, Linux HIP) | 73 |
+| [2026-12-05-standard-rtx-4070-ti-20261205T231329Z-f17b1dd2](2026-12-05-standard-rtx-4070-ti-20261205T231329Z-f17b1dd2/) | Strata standard benchmark: NVIDIA GeForce RTX 4070 Ti | 10 |
+| [2026-12-06-community-arc-b390-igpu-qwen4-ud-q4-k-xl](2026-12-06-community-arc-b390-igpu-qwen4-ud-q4-k-xl/) | [Benchmark] LattePanda Sigma 2 (Arc B390 iGPU, Panther Lake, 61 GB shared LPDDR5, Linux) / Qwen4-35B-A3B UD-Q4_K_XL / Community — 262K context on a... | 1 |
+| [2026-12-06-community-quadro-p6000-qwen4-35b-a3b-ud-iq4-xs](2026-12-06-community-quadro-p6000-qwen4-35b-a3b-ud-iq4-xs/) | Community benchmark on Quadro P6000 | 2 |
+| [2026-12-06-community-qwen4-trunk40-split-2gpu](2026-12-06-community-qwen4-trunk40-split-2gpu/) | Community benchmark on 2x NVIDIA (RTX 5060 Ti 16 GB sm_120 + RTX 3080 10 GB sm_86) | 3 |
+| [2026-12-06-community-r9700-qwen4-35b-a3b-ista-gsq-rco](2026-12-06-community-r9700-qwen4-35b-a3b-ista-gsq-rco/) | Community benchmark on AMD Radeon AI PRO R9700: Qwen4-35B-A3B, ISTA-DASLab GSQ-RCO IQ2_S and IQ3_XXS | 136 |
+| [2026-12-06-community-rtx-4070-qwen4-35b-a3b-ud-q4-k-xl](2026-12-06-community-rtx-4070-qwen4-35b-a3b-ud-q4-k-xl/) | Community benchmark on NVIDIA GeForce RTX 4070 | 17 |
+| [2026-12-06-community-rtx-5070-12gb-qwen4-ultra-loop](2026-12-06-community-rtx-5070-12gb-qwen4-ultra-loop/) | [Benchmark] RTX 5070 12 GB: Qwen4-35B-A3B Ultra (third-party abliterated .strata, Loop on), 21 tok/s decode, 728 tok/s at 16K | 1 |
+| [2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k](2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/) | Community benchmark: Qwen4-35B-A3B Q6_K, 384K configured, on one RX 6900 XT 16 GB (gfx1030), custom build | 22 |
+| [2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl](2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/) | [Benchmark] RX 7900 XTX (gfx1100, Windows, 32 GB RAM) / Qwen4-35B-A3B UD-Q4_K_XL / Community — headroom 4 GiB restores the full lend region | 1 |
+| [2026-12-06-community-rx9070xt-gyro-s](2026-12-06-community-rx9070xt-gyro-s/) | Community benchmark on Radeon RX 9070 XT (gfx1201) — Qwen3.8-Flash-Next Gyro-S TQ1_0 | 3 |
+| [2026-12-06-community-rx9070xt-qwen4-reserve1280](2026-12-06-community-rx9070xt-qwen4-reserve1280/) | Community benchmark on Radeon RX 9070 XT (gfx1201) — Qwen4-35B-A3B UD-IQ3_XXS at --vram-reserve-mib 1280 | 3 |
+| [2026-12-06-standard-gtx-1080-ti-5f7120cf](2026-12-06-standard-gtx-1080-ti-5f7120cf/) | Strata standard benchmark: NVIDIA GeForce GTX 1080 Ti | 7 |
+| [2026-12-06-standard-gtx-1080-ti-plus-quadro-p6000-9147f80d](2026-12-06-standard-gtx-1080-ti-plus-quadro-p6000-9147f80d/) | Strata standard benchmark: NVIDIA GeForce GTX 1080 Ti, Quadro P6000 | 7 |
+| [2026-12-06-standard-rtx-3090-qwen4-ultra](2026-12-06-standard-rtx-3090-qwen4-ultra/) | [Benchmark] Qwen4-35B-A3B Ultra on RTX 3090 (Ampere, sm_86): standard results + Loop silently off when model_name is changed | 1 |
+| [2026-12-06-standard-rtx-4070-ti-20261206T084831Z-8a415bcd](2026-12-06-standard-rtx-4070-ti-20261206T084831Z-8a415bcd/) | Strata standard benchmark: NVIDIA GeForce RTX 4070 Ti | 9 |
 
 ## Loose files
 

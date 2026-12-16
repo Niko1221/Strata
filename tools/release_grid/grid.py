@@ -5,13 +5,17 @@
     grid.py planfile --cand v0.2.20 --boxes github-b70                                     a plan file for a box without jobq (the Intel B70 runner)
     grid.py run     --cand v0.2.20 [--prev v0.2.19] --boxes p620,p1006 [--timeout 6h]      push the scripts, write the plan, submit one jobq job per box
     grid.py stage   --cand v0.2.20 --boxes p620                                             copy a published release's files to a box without DNS (p620, l620)
+    grid.py stage-feed --upload DIR --label v0.2.26-rc1 --boxes p620 [--trust-pub KEY.pub.json]   a TEST-signed release folder to a box, with test-trust.json in the feed folder
+    grid.py prep    --boxes vast0226-3060                                                   fresh rented box: grid folders and the jobq lock folder (root: /root/strata-locks, else $HOME/strata-locks)
+    grid.py lock    [--write] [--force] [--no-upstream]                                     models.lock.json from the product tables + upstream size / sha256 check
     grid.py fetch   --boxes vast0221-3060 [--models qwen-pack-q2]                           jobq job per box: download + SHA-256 check of the cells' `fetch` models
     grid.py collect --work DIR [--boxes ...] --cand v0.2.20                                 copy the result files back from the boxes
     grid.py summary --work DIR --cand v0.2.20 [--prev v0.2.19]                              table (markdown + JSON) with pass / fail / skip and the numbers
     grid.py boxes                                                                          the cells.json box list
 
 A release label is a tag (v0.2.20: the GitHub release folder is its feed) or LABEL=FEED where FEED is a URL, or a folder on the box that holds a
-test-signed feed (add --trust FILE-ON-BOX for the test key). --prev is the previous release: its cells run first on the same box, in the same job,
+test-signed feed (--trust FILE-ON-BOX names the test key; without it a folder feed is trusted through the test-trust.json inside the folder; a published tag never
+needs one, whatever its folder is called). `run` and `fetch` refuse a models.lock.json that disagrees with the product tables (--allow-stale-lock). --prev is the previous release: its cells run first on the same box, in the same job,
 and the speed and greedy-fingerprint rules compare against it (docs/RELEASE_GRID.md).
 Jobs: `python jobq.py wait <id>` is run by the caller (the job ids are printed and kept in WORK/jobs.json).
 """
@@ -31,6 +35,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import fetch_models as fm  # noqa: E402
 import grid_lib as gl  # noqa: E402
 
 SCRIPTS = ["grid_lib.py", "cell_runner.py", "fetch_models.py", "vram_hog.cu", "usage/usage_suite.py", "models.lock.json", "cells.json"]
@@ -83,6 +88,26 @@ def model_spec(data, box, model_id, entry):
     return spec
 
 
+def is_url(text: str) -> bool:
+    return bool(re.match(r"^https?://", text or ""))
+
+
+def feed_trust(feed: str, published: bool, trust=None):
+    """The file of public feed keys a cell trusts for its feed.
+
+    A PUBLISHED release (a tag: signed with the release key, which the product already trusts) needs none, wherever its files are: a box without
+    DNS gets them staged under <grid_dir>/feeds/<label> (a folder whose name has /feeds/v in it, which the old rule mistook for "no trust needed"
+    for a test feed too). A TEST feed (LABEL=FEED, signed with a test key) is trusted through --trust, else, for a folder on the box, through the
+    test-trust.json that has to sit in that folder (install.sh in test mode fetches it from there; `grid.py stage-feed` puts it there)."""
+    if published:
+        return None
+    if trust:
+        return trust
+    if feed and not is_url(feed):
+        return feed.rstrip("/") + "/test-trust.json"
+    return None
+
+
 def build_specs(data, releases, boxes=None, models=None, tier=None, drafters=None, trust=None):
     """releases: [(label, feed), ...], previous first. -> {box id: [spec, ...]} with the cells of each release interleaved per cell."""
     out = {}
@@ -90,11 +115,12 @@ def build_specs(data, releases, boxes=None, models=None, tier=None, drafters=Non
         box = data["boxes"][c["box"]]
         entry = box["models"][c["model"]]
         for label, feed in releases:
-            if box.get("offline") and feed.startswith(GH_DOWNLOAD % ""):
+            published = feed.startswith(GH_DOWNLOAD % "")
+            if box.get("offline") and published:
                 feed = "%s/feeds/%s" % (box["grid_dir"].rstrip("/"), label)     # no DNS on the box: grid.py stage copied the release files there
             spec = {
                 "cell": c["id"], "label": label, "box": c["box"], "model": c["model"], "drafter": c["drafter"], "family": c["family"],
-                "feed": feed, "trust": (None if feed.startswith(GH_DOWNLOAD % "") or "/feeds/v" in feed else trust), "grid_dir": box["grid_dir"], "port": data["defaults"]["port"],
+                "feed": feed, "trust": feed_trust(feed, published, trust), "grid_dir": box["grid_dir"], "port": data["defaults"]["port"],
                 "env": box.get("env") or {}, "vram_class_gib": box.get("vram_class_gib"), "ram_cap_gib": box.get("ram_cap_gib"), "launch_extra": list(box.get("launch_extra") or []) + list(entry.get("launch_extra") or []),
                 "profile": merged_profile(data, box, c["model"], entry),
             }
@@ -125,11 +151,32 @@ def script_hash() -> str:
     return h.hexdigest()[:8]
 
 
+#: jobq's gpu lock of a root-owned rented box is /root/strata-locks/gpu.lock (flock). The folder does not exist on a fresh box, and jobq then cannot
+#: take the lock; a box that is not root needs a folder of its own (its jobq entry in boxes.json names the same path). cells.json `lock_dir` overrides.
+ROOT_LOCK_DIR = "/root/strata-locks"
+USER_LOCK_DIR = "$HOME/strata-locks"
+
+
+def lock_dir_expr(box: dict) -> str:
+    """A shell expression for the box's jobq lock folder: the box's own `lock_dir`, else /root/strata-locks for root and $HOME/strata-locks for any other user."""
+    if box.get("lock_dir"):
+        return box["lock_dir"]
+    return '$([ "$(id -u)" = 0 ] && echo %s || echo "%s")' % (ROOT_LOCK_DIR, USER_LOCK_DIR)
+
+
+def prep_cmd(box: dict, extra_dirs=()) -> str:
+    """The remote command that makes a fresh box ready for grid jobs: the grid folders and the jobq lock folder. Prints `LOCK-DIR <path>`."""
+    g = box["grid_dir"].rstrip("/")
+    dirs = " ".join([g + "/plans", g + "/results", g + "/models", g + "/feeds"] + list(extra_dirs))
+    return 'mkdir -p %s && L="%s" && mkdir -p "$L" && echo "LOCK-DIR $L"' % (dirs, lock_dir_expr(box))
+
+
 def push(box: dict) -> str:
-    """Copy the scripts to <grid_dir>/bin-<hash>/ (a new folder per version: a running job never sees its script change). Returns the folder."""
+    """Copy the scripts to <grid_dir>/bin-<hash>/ (a new folder per version: a running job never sees its script change). Returns the folder.
+    Also makes the jobq lock folder (missing on a fresh rented box)."""
     ssh = box["ssh"]
     folder = "%s/bin-%s" % (box["grid_dir"].rstrip("/"), script_hash())
-    sh(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=30", ssh, "mkdir -p %s/plans %s/results" % (box["grid_dir"], box["grid_dir"]) + " %s" % folder])
+    sh(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=30", ssh, prep_cmd(box, [folder])])
     sh(["scp", "-o", "BatchMode=yes", "-q"] + [str(HERE / n) for n in SCRIPTS] + ["%s:%s/" % (ssh, remote_rel(folder))], timeout=600)
     return folder
 
@@ -187,7 +234,9 @@ def cmd_plan(a, data):
 def cmd_run(a, data):
     rel = [parse_release(r) for r in ([a.prev] if a.prev else []) + [a.cand]]
     boxes = _csv(a.boxes)
+    check_lock_fresh(a)
     specs = build_specs(data, rel, boxes, _csv(a.models), a.tier, _csv(a.drafters), unmsys(a.trust))
+    check_feeds(a, data, specs)
     if a.launch_parallel or a.tag:
         for lst in specs.values():
             for sp in lst:
@@ -279,7 +328,109 @@ def cmd_stage(a, data):
         print("%s: staged %d files (%.0f MB) in %s" % (bid, len(files), sum(f.stat().st_size for f in files) / 1e6, dest))
 
 
+def local_feed_files(upload: Path, variants) -> list:
+    """The files of a (test-signed) release folder that a Linux x86_64 grid box with these engine variants needs: the installer, the manifest, the signed feed,
+    the Control archive, and for every variant the engine, Inkling and Ling packages (install.sh finds them through the feed). Raises SystemExit for a missing one."""
+    names = ["install.sh", "install-manifest.txt", "strata-feed.json", "strata-feed.json.sig"]
+    names += sorted(p.name for p in upload.glob("strata-control-*-linux-x86_64.tar.gz"))
+    for v in variants:
+        names += sorted(p.name for p in upload.glob("strata-*-linux-x86_64-*%s.tar.gz" % v) if not p.name.startswith("strata-control-"))
+    names = list(dict.fromkeys(names))
+    missing = [n for n in names if not (upload / n).is_file()]
+    if missing:
+        raise SystemExit("the feed folder %s lacks %s" % (upload, ", ".join(missing)))
+    if not any(n.startswith("strata-control-") for n in names):
+        raise SystemExit("the feed folder %s has no strata-control-*-linux-x86_64.tar.gz" % upload)
+    return names
+
+
+def cmd_stage_feed(a, data):
+    """A test feed (a release candidate signed with a test key) to a box: copy the files its card class needs to <grid_dir>/feeds/<label>/ AND put the public test key there as
+    test-trust.json (install.sh in test mode reads it from the feed folder). Prints the --cand to run the grid with. Nothing here reads a secret key."""
+    if not a.upload or not a.label:
+        raise SystemExit("stage-feed needs --upload <test-signed release folder> and --label <name, e.g. v0.2.26-rc1>")
+    up = Path(a.upload)
+    pub = Path(a.trust_pub) if a.trust_pub else up / "test-trust.json"
+    if not pub.is_file():
+        raise SystemExit("no public test key: give --trust-pub <feed-key.pub.json> (or put test-trust.json in %s)" % up)
+    for bid in _csv(a.boxes) or []:
+        box = data["boxes"][bid]
+        files = local_feed_files(up, box.get("feed_variants") or [])
+        dest = "%s/feeds/%s" % (box["grid_dir"].rstrip("/"), a.label)
+        total = sum((up / f).stat().st_size for f in files)
+        print("%s: %d files, %.2f GB -> %s" % (bid, len(files), total / 1e9, dest))
+        if a.dry:
+            continue
+        sh(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=30", box["ssh"], prep_cmd(box, [dest])])
+        sh(["scp", "-o", "BatchMode=yes", "-q"] + [str(up / f) for f in files] + ["%s:%s/" % (box["ssh"], remote_rel(dest))], timeout=7200)
+        sh(["scp", "-o", "BatchMode=yes", "-q", str(pub), "%s:%s/test-trust.json" % (box["ssh"], remote_rel(dest))])
+        sh(["ssh", "-o", "BatchMode=yes", box["ssh"], "ls -l %s/test-trust.json %s/install.sh %s/strata-feed.json" % (dest, dest, dest)])
+        print("%s: staged. Run with: --cand %s=%s" % (bid, a.label, dest))
+
+
+def cmd_prep(a, data):
+    """Make a fresh (rented) box ready: grid folders and the jobq lock folder (/root/strata-locks for root, $HOME/strata-locks otherwise; cells.json `lock_dir` overrides).
+    jobq's boxes.json entry of the box has to name the printed folder's gpu.lock."""
+    for bid in _csv(a.boxes) or []:
+        box = data["boxes"][bid]
+        r = sh(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=30", box["ssh"], prep_cmd(box)])
+        lock = next((ln.split(" ", 1)[1] for ln in r.stdout.splitlines() if ln.startswith("LOCK-DIR ")), "?")
+        print('%s: ready. jobq boxes.json "gpu" lock path: %s/gpu.lock' % (bid, lock))
+
+
+def feed_problems(box: dict, feed: str, trust, runner=None) -> list:
+    """For a test feed that is a folder on the box: do install.sh, the signed feed and the trust file exist there? (One ssh call.) A published release has no such check."""
+    if is_url(feed) or not trust:
+        return []
+    runner = runner or sh
+    need = [feed.rstrip("/") + "/install.sh", feed.rstrip("/") + "/strata-feed.json", trust]
+    cmd = "; ".join('[ -f %s ] || echo "MISSING %s"' % (shlex.quote(p), p) for p in need) + "; true"
+    r = runner(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=30", box["ssh"], cmd], check=False)
+    return [ln[8:] for ln in r.stdout.splitlines() if ln.startswith("MISSING ")]
+
+
+def check_feeds(a, data, specs):
+    """Stop before a job is queued when a test feed on a box lacks its files or its trust file (the failure would otherwise show up an hour later as 'update feed is not trusted')."""
+    if a.no_feed_check:
+        return
+    seen = set()
+    for bid, lst in specs.items():
+        box = data["boxes"][bid]
+        if not box.get("jobq"):
+            continue
+        for s in lst:
+            if s.get("skip") or not s.get("trust") or (bid, s["feed"]) in seen:
+                continue
+            seen.add((bid, s["feed"]))
+            missing = feed_problems(box, s["feed"], s["trust"])
+            if missing:
+                raise SystemExit("%s: the test feed %s is not ready on the box: missing %s\n(stage it with: grid.py stage-feed --upload <folder> --label <label> --boxes %s; test feeds need test-trust.json in the feed folder, see docs/RELEASE_GRID.md)"
+                                 % (bid, s["feed"], ", ".join(missing), bid))
+
+
+def check_lock_fresh(a):
+    """Refuse to start jobs from a models.lock.json that disagrees with the pins this checkout's product tables hold (it was stale for a release before)."""
+    if a.allow_stale_lock:
+        return
+    try:
+        problems = fm.stale_problems(HERE.parents[1])
+    except Exception as e:  # noqa: BLE001 (a checkout whose product modules cannot be imported here)
+        print("warning: could not compare models.lock.json with the product tables (%s: %s)" % (type(e).__name__, e))
+        return
+    if problems:
+        raise SystemExit("models.lock.json is stale against the product tables (%d difference(s)):\n  %s\nrun: python tools/release_grid/fetch_models.py refresh --write   (or pass --allow-stale-lock)"
+                         % (len(problems), "\n  ".join(problems[:8])))
+
+
+def cmd_lock(a, data):
+    """models.lock.json from the product tables, with the upstream size / sha256 check (fetch_models.py refresh)."""
+    rc = fm.refresh(HERE.parents[1], gl.LOCK_FILE, upstream=not a.no_upstream, write=a.write, force=a.force)
+    if rc:
+        raise SystemExit(rc)
+
+
 def cmd_fetch(a, data):
+    check_lock_fresh(a)
     lock = json.loads(gl.LOCK_FILE.read_text(encoding="utf-8"))["models"]
     for bid in _csv(a.boxes):
         box = data["boxes"][bid]
@@ -344,7 +495,16 @@ def _csv(text):
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["boxes", "plan", "planfile", "stage", "run", "fetch", "collect", "summary"])
+    ap.add_argument("cmd", choices=["boxes", "plan", "planfile", "stage", "stage-feed", "prep", "lock", "run", "fetch", "collect", "summary"])
+    ap.add_argument("--upload", help="stage-feed: a (test-signed) release folder on this PC")
+    ap.add_argument("--label", help="stage-feed: the release label, e.g. v0.2.26-rc1 (the feed folder on the box is <grid_dir>/feeds/<label>)")
+    ap.add_argument("--trust-pub", help="stage-feed: the PUBLIC test key file (feed-key.pub.json); default <upload>/test-trust.json")
+    ap.add_argument("--dry", action="store_true", help="stage-feed: list the files, copy nothing")
+    ap.add_argument("--no-feed-check", action="store_true", help="run: do not check that a test feed folder on the box has install.sh, strata-feed.json and its trust file")
+    ap.add_argument("--allow-stale-lock", action="store_true", help="run / fetch: start although models.lock.json disagrees with the product tables")
+    ap.add_argument("--write", action="store_true", help="lock: write models.lock.json (without it the command only reports)")
+    ap.add_argument("--force", action="store_true", help="lock: write although an upstream size or hash differs")
+    ap.add_argument("--no-upstream", action="store_true", help="lock: skip the HEAD requests to the model hosts")
     ap.add_argument("--cells", default=None)
     ap.add_argument("--cand")
     ap.add_argument("--prev")
@@ -369,9 +529,9 @@ def main(argv=None) -> int:
     ap.add_argument("--assets", default="C:/w-0221-grid-scratch/assets", help="owner-PC cache of downloaded release files (stage)")
     a = ap.parse_args(argv)
     data = gl.load_cells(a.cells)
-    if a.cmd != "boxes" and a.cmd != "fetch" and not a.cand:
+    if a.cmd not in ("boxes", "fetch", "stage-feed", "prep", "lock") and not a.cand:
         raise SystemExit("--cand is required")
-    {"boxes": cmd_boxes, "plan": cmd_plan, "planfile": cmd_planfile, "stage": cmd_stage, "run": cmd_run, "fetch": cmd_fetch, "collect": cmd_collect, "summary": cmd_summary}[a.cmd](a, data)
+    {"boxes": cmd_boxes, "plan": cmd_plan, "planfile": cmd_planfile, "stage": cmd_stage, "stage-feed": cmd_stage_feed, "prep": cmd_prep, "lock": cmd_lock, "run": cmd_run, "fetch": cmd_fetch, "collect": cmd_collect, "summary": cmd_summary}[a.cmd](a, data)
     return 0
 
 

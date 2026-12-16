@@ -1,6 +1,7 @@
 // hy4-flash image tensors use patch-major rows, with contiguous channels in each row.
 #pragma once
 #include <cuda_fp16.h>
+#include "cub_msvc12.h"
 #include <cub/block/block_reduce.cuh>
 
 namespace strata::hy4_flash::vision {

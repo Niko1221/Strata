@@ -46,8 +46,8 @@ static bool in(const std::vector<std::string>& v, const char* k) {
 int main() {
     using namespace strata::core;
     const uint64_t GiB = 1ull << 30;
-    unset("STRATA_SM120_PERF"); unset("STRATA_SM121_PERF"); unset("STRATA_SM86_PERF"); unset("STRATA_SM70_PERF"); unset("STRATA_SM60_PERF");
-    unset("STRATA_DEFAULTS"); unset("STRATA_EMULATE_CC"); unset("STRATA_ADAPT_FETCH");
+    unset("STRATA_SM120_PERF"); unset("STRATA_SM121_PERF"); unset("STRATA_SM100_PERF"); unset("STRATA_SM90_PERF"); unset("STRATA_SM89_PERF"); unset("STRATA_SM86_PERF"); unset("STRATA_SM80_PERF"); unset("STRATA_SM70_PERF"); unset("STRATA_SM60_PERF");
+    unset("STRATA_DEFAULTS"); unset("STRATA_EMULATE_CC"); unset("STRATA_ADAPT_FETCH"); unset("STRATA_Q4_OPT"); unset("STRATA_Q4_ARCH");
 
     // the card rule: compute capability 12.x, 0 < memory <= 16 GiB
     CHECK(kAdaptFetchMaxVramBytes == 16 * GiB);
@@ -78,21 +78,28 @@ int main() {
                  "STRATA_ADAPT_FETCH", "STRATA_VERIFY_DEVICE_HITS", "STRATA_L2_PF", "STRATA_HC_UPMIX",
                  "STRATA_Q80_ROWS1", "STRATA_EXP_MODE", "STRATA_SIDE_MIXER", "STRATA_DEQUANT_SIDE",
                  "STRATA_QFUSE", "STRATA_LFUSE", "STRATA_PLE_COMPACT", "STRATA_PLE_COPY_STREAM",
-                 "STRATA_PF_FUSED_KQ", "STRATA_HC_Q8", "STRATA_PREFILL_CPU_SHARE_NT", "STRATA_PREFILL_NVFP4"}) {
+                 "STRATA_PF_FUSED_KQ", "STRATA_HC_Q8", "STRATA_PREFILL_CPU_SHARE_NT", "STRATA_PREFILL_NVFP4",
+                 "STRATA_GRAPH_PRIO", "STRATA_LFUSE_PAIR", "STRATA_BATCH_SIDE_MIXER", "STRATA_BATCH_QSA_STREAM_OPT",
+                 "STRATA_BATCH_SLOT_RUNS", "STRATA_DF_PLE"}) {
             unset(k);
         }
     };
 
-    // the table: the sm_120 entries (12 base, #6431: L2_PF opt-in), + ADAPT_FETCH for <= 16 GiB or + VERIFY_DEVICE_HITS for > 16 GiB
+#ifdef STRATA_Q4_OPT
+    constexpr size_t kSm120Base = 17;
+#else
+    constexpr size_t kSm120Base = 12;
+#endif
+    // the table: the sm_120 entries (kSm120Base, #6431: L2_PF opt-in), + ADAPT_FETCH for <= 16 GiB or + VERIFY_DEVICE_HITS for > 16 GiB
     {
         const auto t = nv_default_env(12, 0, false, 12 * GiB);
-        CHECK(t.size() == 13 && has(t, "STRATA_ADAPT_FETCH", "2") && has(t, "STRATA_HC_UPMIX", "1") && has(t, "STRATA_EXP_MODE", "8"));
-        CHECK(nv_default_env(12, 0, false, 16 * GiB).size() == 13);
-        CHECK(nv_default_env(12, 0, false, 32 * GiB).size() == 13 &&
+        CHECK(t.size() == kSm120Base + 1 && has(t, "STRATA_ADAPT_FETCH", "2") && has(t, "STRATA_HC_UPMIX", "1") && has(t, "STRATA_EXP_MODE", "8"));
+        CHECK(nv_default_env(12, 0, false, 16 * GiB).size() == kSm120Base + 1);
+        CHECK(nv_default_env(12, 0, false, 32 * GiB).size() == kSm120Base + 1 &&
               has(nv_default_env(12, 0, false, 32 * GiB), "STRATA_VERIFY_DEVICE_HITS", "1") &&
               lacks(nv_default_env(12, 0, false, 32 * GiB), "STRATA_ADAPT_FETCH"));
-        CHECK(nv_default_env(12, 0, false, 0).size() == 12);              // no memory given: the base sm_120 table
-        CHECK(nv_default_env(12, 0, false).size() == 12);
+        CHECK(nv_default_env(12, 0, false, 0).size() == kSm120Base);      // no memory given: the base sm_120 table
+        CHECK(nv_default_env(12, 0, false).size() == kSm120Base);
         CHECK(nv_default_env(12, 0, true, 12 * GiB).empty());           // STRATA_DEFAULTS=026
         put("STRATA_SM120_PERF", "0");
         CHECK(nv_default_env(12, 0, false, 12 * GiB).empty());          // STRATA_SM120_PERF=0 leaves the whole table out, the switch with it
@@ -110,12 +117,20 @@ int main() {
     CHECK(lacks(nv_default_env(7, 0, false, 16 * GiB), "STRATA_ADAPT_FETCH"));
     CHECK(lacks(nv_default_env(6, 0, false, 16 * GiB), "STRATA_ADAPT_FETCH"));
     CHECK(nv_default_env(10, 0, false, 16 * GiB).empty());
+    {
+        put("STRATA_Q4_ARCH", "1");
+        CHECK(lacks(nv_default_env(8, 0, false, 16 * GiB), "STRATA_ADAPT_FETCH"));
+        CHECK(lacks(nv_default_env(9, 0, false, 16 * GiB), "STRATA_ADAPT_FETCH"));
+        CHECK(lacks(nv_default_env(10, 0, false, 16 * GiB), "STRATA_ADAPT_FETCH"));
+        CHECK(has(nv_default_env(10, 0, false, 32 * GiB), "STRATA_VERIFY_DEVICE_HITS", "1"));
+        unset("STRATA_Q4_ARCH");
+    }
 
     // apply_nv_defaults: sets the environment where the user has not
     {
         unset_sm120();
         const auto set = apply_nv_defaults(12, 0, 12 * GiB);
-        CHECK(in(set, "STRATA_ADAPT_FETCH") && set.size() == 13);
+        CHECK(in(set, "STRATA_ADAPT_FETCH") && set.size() == kSm120Base + 1);
         const char* v = val("STRATA_ADAPT_FETCH");
         CHECK(v != nullptr && std::string(v) == "2");
         CHECK(adapt_fetch_is_default());
@@ -123,7 +138,7 @@ int main() {
     {   // a card over 16 GiB: the 12 base entries + VERIFY_DEVICE_HITS, ADAPT_FETCH stays unset, the flag is false
         unset_sm120();
         const auto set = apply_nv_defaults(12, 0, 32 * GiB);
-        CHECK(!in(set, "STRATA_ADAPT_FETCH") && in(set, "STRATA_VERIFY_DEVICE_HITS") && set.size() == 13);
+        CHECK(!in(set, "STRATA_ADAPT_FETCH") && in(set, "STRATA_VERIFY_DEVICE_HITS") && set.size() == kSm120Base + 1);
         CHECK(val("STRATA_ADAPT_FETCH") == nullptr);
         CHECK(!adapt_fetch_is_default());
     }
@@ -132,7 +147,7 @@ int main() {
             unset_sm120();
             put("STRATA_ADAPT_FETCH", mine);
             const auto set = apply_nv_defaults(12, 0, 12 * GiB);
-            CHECK(!in(set, "STRATA_ADAPT_FETCH") && set.size() == 12);
+            CHECK(!in(set, "STRATA_ADAPT_FETCH") && set.size() == kSm120Base);
             const char* v = val("STRATA_ADAPT_FETCH");
             CHECK(v != nullptr && std::string(v) == mine);
             CHECK(!adapt_fetch_is_default());
@@ -158,7 +173,21 @@ int main() {
     {   // no memory given (the two-argument call of the other callers): as before (12 base entries)
         unset_sm120();
         const auto set = apply_nv_defaults(12, 0);
-        CHECK(set.size() == 12 && val("STRATA_ADAPT_FETCH") == nullptr && !adapt_fetch_is_default());
+        CHECK(set.size() == kSm120Base && val("STRATA_ADAPT_FETCH") == nullptr && !adapt_fetch_is_default());
+    }
+    {   // sm_120 CUDA 13.0+ enables STRATA_DF_PLE=1 unless user set it
+        unset_sm120();
+        const auto s128 = apply_nv_defaults(12, 0, 32 * GiB, 12080);
+        CHECK(!in(s128, "STRATA_DF_PLE") && s128.size() == kSm120Base + 1 && val("STRATA_DF_PLE") == nullptr);
+        unset_sm120();
+        const auto s130 = apply_nv_defaults(12, 0, 32 * GiB, 13000);
+        CHECK(in(s130, "STRATA_DF_PLE") && s130.size() == kSm120Base + 2 && val("STRATA_DF_PLE") != nullptr &&
+              std::string(val("STRATA_DF_PLE")) == "1");
+        unset_sm120();
+        put("STRATA_DF_PLE", "0");
+        const auto s_user = apply_nv_defaults(12, 0, 32 * GiB, 13000);
+        CHECK(!in(s_user, "STRATA_DF_PLE") && s_user.size() == kSm120Base + 1 && val("STRATA_DF_PLE") != nullptr &&
+              std::string(val("STRATA_DF_PLE")) == "0");
     }
     unset_sm120();
     if (fails == 0) std::printf("adapt_fetch_default_test: ok\n");

@@ -1859,6 +1859,33 @@ class SharedPrefix(unittest.TestCase):
             with self.assertRaises(ValueError, msg=bad):
                 self.svc.prepare(self.MSGS, None, {}, 16, req={"strata_prefix": bad})
 
+    def test_a_head_the_template_refuses_alone_is_ignored_not_refused(self):
+        """#8183 / #8370 / #8420: the app marks the leading system message as the prefix of a first agent turn; Qwen's template raises "No user query found in messages." for a head with no user turn, which
+        made every new chat a 400.  The request must go on, with no pin."""
+        with tempfile.TemporaryDirectory() as d:
+            tpl = Path(d) / "chat_template.jinja"
+            tpl.write_text("{% set ns = namespace(user=false) %}{% for m in messages %}{% if m.role == 'user' %}{% set ns.user = true %}{% endif %}{% endfor %}"
+                           "{% if not ns.user %}{{ raise_exception('No user query found in messages.') }}{% endif %}"
+                           "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}", encoding="utf-8")
+            svc = Service(MockEngine(self.tok, "ok", max_context=CTX), self.tok, ChatTemplate(tpl))
+            msgs = [{"role": "system", "content": "You are helpful."}, {"role": "user", "content": "Hello"}]
+            for spec in ({"messages": 1}, {"message": 0, "chars": 3}):
+                req = {"strata_prefix": spec}
+                if "chars" in spec:
+                    msgs_c = [{"role": "user", "content": "Hello there, friend"}]
+                else:
+                    msgs_c = msgs
+                with contextlib.redirect_stdout(io.StringIO()) as said:
+                    ids, _, _ = svc.prepare(msgs_c, None, {}, 16, req=req)
+                self.assertTrue(ids, spec)
+                if "chars" not in spec:
+                    self.assertEqual(req["strata_prefix"], {}, spec)
+                    self.assertIn("ignored", said.getvalue())
+                    self.assertIn("No user query found", said.getvalue())
+            # the whole conversation still refuses a template that finds no user turn: the 400 of #365 is unchanged
+            with self.assertRaises(ValueError):
+                svc.prepare([{"role": "system", "content": "Only a system."}], None, {}, 16)
+
     def test_chars_end_inside_a_message(self):
         # a document and its question in ONE message: the prefix is the first 160 characters of it
         text = "DOC " * 40 + "Which word repeats?"
@@ -6228,6 +6255,7 @@ class SilentEngine(unittest.TestCase):
             self.assertIn("running out of RAM", engine.death_note())
 
     def test_death_note_names_a_finite_rttime_limit_on_signal_9(self):
+        self._as_a_posix_pc()
         # #3238: a hard RLIMIT_RTTIME of 0 (PipeWire without rtkit) kills with -9 and no OOM; say so, not "out of RAM"
         import sys
         import tempfile
@@ -6254,6 +6282,7 @@ class SilentEngine(unittest.TestCase):
             self.assertIn("SIGSEGV", note)
 
     def test_a_crash_the_system_reports_is_not_blamed_on_ram(self):
+        self._as_a_posix_pc()
         # #7245: the 0.1.69 Windows host-copy overrun ended the engine with 0xC0000005 (an access violation); the note told the reporter it was
         # "running out of RAM" and to close programs. A crash code, a signal that is a crash and an exit nobody can read on Windows are not RAM.
         import tempfile
@@ -6282,6 +6311,24 @@ class SilentEngine(unittest.TestCase):
         with mock.patch.object(sys, "platform", "win32"):
             return engine.death_note()
 
+    def _as_a_posix_pc(self):
+        """For the rest of the test the engine's exit status is read as a Linux / macOS PC reads it: a negative status is a signal (-11 SIGSEGV, -9 the kernel's kill).  Windows has no
+        signals, so there the same numbers are plain numbers (engines.engine_exit_words / engine_crashed look at os.name, and death_note at sys.platform), which is right for a
+        Windows PC and why the tests that pin the signal wording have to describe the Linux PC on every host, as the tests for the Windows words describe the Windows one (_on_windows)."""
+        from unittest import mock
+        from serve.server_parts import engines
+        real_os = engines.os
+
+        class PosixOs:
+            name = "posix"
+
+            def __getattr__(self, attr):
+                return getattr(real_os, attr)
+
+        for patch in (mock.patch.object(sys, "platform", "linux"), mock.patch.object(engines, "os", PosixOs())):
+            patch.start()
+            self.addCleanup(patch.stop)
+
     def test_an_exit_nobody_can_read_is_not_called_ram_on_windows(self):
         # the reporter's text said "status unavailable": nothing points at memory, and Windows does not end programs for it
         import tempfile
@@ -6299,6 +6346,7 @@ class SilentEngine(unittest.TestCase):
             self.assertIn("running out of RAM", engine.death_note() if sys.platform != "win32" else "running out of RAM")   # Linux keeps its hint
 
     def test_ram_is_still_named_when_the_log_or_the_kill_says_so(self):
+        self._as_a_posix_pc()
         import tempfile
         engine = self.bare(0.3)
         with tempfile.TemporaryDirectory() as d:

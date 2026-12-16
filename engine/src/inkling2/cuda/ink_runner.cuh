@@ -11,6 +11,7 @@
 #include "ink_cuda.cuh"
 #include "ink_dflash2_path.cuh"
 #include "ink_hybrid.cuh"
+#include "../ink_elastic_sec4.hpp"
 #include "ink_elastic_kv_ssd.cuh"
 #include "ink_rtx5060ti_opt.cuh"
 #include "ink_5060ti_fp8.cuh"
@@ -24,9 +25,12 @@
 #include "ink_head_screen.cuh"   // PERF-STEP: INT8-screened exact top-128 of the head (STRATA_INK_HEAD_SCREEN)
 
 #include "strata/artifact/strata_reader.hpp"
+#include "strata/core/ink_cold_lane.hpp"
 #include "strata/core/ink_kv_grow.hpp"
 #include "strata/core/ink_kv_reserve.hpp"
 #include "strata/core/vmm.hpp"
+#include "strata/platform/vram_guard.hpp"
+#include "strata/platform/vram_guard_driver.hpp"
 
 #include <algorithm>
 #include <array>
@@ -300,6 +304,20 @@ struct InkCudaModel {
     bool layer_has_host[24] = {};
     bool layer_has_peer[24] = {};
     InkHybridEngine hybrid;
+    // Elastic expert pool (ink_elastic_sec4.hpp): d_sec4 in virtual memory, the coldest tail goes to the K/V when it grows. The hybrid engine
+    // is not started until the first expert leaves the card (elastic_arm); until then the card holds all 3072 experts exactly as before.
+    InkElasticSec4Pool elastic_sec4;
+    std::vector<InkExpertDev> h_exp_shadow;         // the host copy of d_experts[] (a leaving or returning expert rewrites its layer's table)
+    std::vector<InkHostExpertMeta> elastic_src;     // per key: layout facts of the expert (size, codes, down offset); its host copy is made when it leaves the card
+    size_t elastic_max_body = 0;
+    int elastic_cpu_threads = 0;
+    bool elastic_armed = false;                     // the hybrid engine is started (arming step 2)
+    bool elastic_arena_ready = false;               // the host copy exists (arming step 1)
+    bool elastic_tier = false;                      // the pool is the hybrid engine's slot pool (hybrid loads): experts leave by turning their slots off, the host copies exist already
+    uint64_t elastic_arena_plan = 0;                // bytes of the host copy to reserve at the first eviction (set by the runner from max_ctx)
+    uint64_t elastic_arena_used = 0;
+    std::vector<int64_t> elastic_arena_off;         // per key: its slot in the host arena (-1 = none yet); a slot stays with its key
+    uint64_t elastic_evicted_total = 0;             // experts that left the card, over the session (for the log)
 
     // Exact 2-stage unembed screening index (for BF16 unembed in SQ-20)
     UnembedScreenIndex unembed_screen;
@@ -365,6 +383,7 @@ struct InkCudaModel {
 
         double t0 = now_s();
         const auto& opt5060_ld = ink_rtx5060ti_cfg(primary_gpu);
+        const bool compact_was_on_pre = opt5060_ld.compact_vram;   // the plan was made with COMPACT's memory plan; a refusal below changes the table (PLAN-0225 item 23)
         size_t vfree_pre = 0, vtot_pre = 0;
         INK_CK(ink_cuda_mem_info(&vfree_pre, &vtot_pre));
         bool do_compact_vram = opt5060_ld.compact_vram && !ssd_experts && vram_experts_gb <= 0.0 &&
@@ -421,6 +440,15 @@ struct InkCudaModel {
             const size_t compact_margin = (768ull << 20) + (64ull << 20) + (plan_slots_pre == 1 ? df2_pre_bytes : 0u);   // + DFlash 2's real total for 1 slot (the precheck did not count it); 16 and more slots: the rings that fit
             std::fprintf(stderr, "[Ink5060Ti] COMPACT check: free %zu MiB, trunk %zu MiB + experts %zu MiB + headroom %zu MiB = %zu MiB needed\n",
                          vfree_pre >> 20, est_trunk >> 20, est_sec4 >> 20, compact_margin >> 20, (est_trunk + est_sec4 + compact_margin) >> 20);
+            // PLAN-0225 item 17: a 16 GB row (COMPACT without the hybrid) whose card cannot hold every expert because a display or another program holds part of it: the experts are short by
+            // a few hundred MiB, not by the trunk. COMPACT_HYBRID (the 12 GB row's set) then runs instead of the old path (5060 Ti 16 GB, SQ-20 v2, 800 MiB held: decode 51 -> 108 tok/s on chat with
+            // DFlash 2, 48 -> 82 on code), when at least 3 GiB of experts still fit next to the compact trunk (below that the old path stays) and the run is one slot.
+            if (do_compact_vram && !opt5060_ld.compact_hybrid && all_sf4_or_mx8_pre && (plan_slots_pre == 1 || plan_slots_pre >= 16) && vfree_pre < est_trunk + est_sec4 + compact_margin &&
+                vfree_pre >= est_trunk + (3ull << 30) && sm120_compact_to_hybrid(primary_gpu)) {
+                std::fprintf(stderr, "[Ink5060Ti] COMPACT needs %zu MiB for every expert, %zu MiB are free (a display or another program holds the rest): COMPACT_HYBRID runs instead of the old path "
+                                     "(the compact trunk, the experts that fit on the card, the rest in RAM; PACK / PREFILL / PLD / CORE_GRAPH / C64_SPEC off as on the 12 GB row; STRATA_INK_SM120_COMPACT_HYBRID=0 refuses COMPACT here)\n",
+                             (est_trunk + est_sec4 + compact_margin) >> 20, vfree_pre >> 20);
+            }
             const bool hybrid_going = do_compact_vram && opt5060_ld.compact_hybrid && (!all_sf4_or_mx8_pre || vfree_pre < est_trunk + est_sec4 + compact_margin);
             if (hybrid_going) {
                 // COMPACT_HYBRID: the experts do not all fit (8 / 12 GB card): build the compact trunk anyway (it is 2.3 GiB smaller than the BF16 trunk) and let the normal hybrid
@@ -459,6 +487,15 @@ struct InkCudaModel {
                     do_compact_vram = false;
                     sm120_compact_refuse(primary_gpu);
                 }
+            }
+        }
+        if (compact_was_on_pre && !ink_rtx5060ti_cfg(primary_gpu).compact_vram) {
+            // COMPACT was refused after the VRAM plan counted the sliding-window rings of 16 slots and more as host memory: the old path puts them on the card, so the experts are placed with them held back
+            // (5060 Ti 16 GB, SQ-20 v2, 64 slots, 800 MiB held by a display: 206 MiB short of COMPACT, 1,884 experts placed, then "not enough free GPU memory for the working buffers" at every chunk size)
+            const size_t swa_planned = sm120_plan_swa_host_bytes_ref().load();
+            if (swa_planned > 0) {
+                extra_reserve_bytes += swa_planned;
+                std::fprintf(stderr, "[InkCUDA] COMPACT refused: the sliding-window K/V of %d slots (%zu MiB) stays on the card on the old path, held back from the experts\n", sm120_plan_slots_ref().load(), swa_planned >> 20);
             }
         }
         if (do_compact_vram) {
@@ -837,7 +874,17 @@ struct InkCudaModel {
         if (do_compact_vram && all_sf4_or_mx8 && vfree > compact_sec4_bytes + (768ull << 20)) {
             // 100.0% ALL-3,072-EXPERT GDDR7 RESIDENCY on 16 GB RTX 5060 Ti (0 host misses, GPU MX8->SF4 transcode < 20 ms)!
             sec4_bytes = compact_sec4_bytes;
-            INK_CK(cudaMalloc(&d_sec4, sec4_bytes));
+            // one slot: the experts live in the elastic pool (packed hottest first) so the global K/V can take chunks from the coldest ones instead of going to host RAM;
+            // ce_off[directory index] = the expert's offset in d_sec4. Empty (pool off, several slots, no virtual memory): one cudaMalloc packed in directory order, as before.
+            std::vector<uint64_t> ce_off;
+            size_t ce_pack = 0;
+            if (sm120_plan_slots_ref().load() == 1 && compact_elastic_layout(dir, rd, opt5060_ld.compact_xcode, sf4_body_c, sf4_dn_off_c, ce_pack, ce_off)) {
+                d_sec4 = elastic_sec4.base();
+                sec4_bytes = ce_pack;
+            } else {
+                ce_off.clear();
+                INK_CK(cudaMalloc(&d_sec4, sec4_bytes));
+            }
             uint8_t* d_mx8_tmp = nullptr;
             uint32_t* d_amax_u32 = nullptr;
             INK_CK(cudaMalloc(&d_mx8_tmp, 16ull << 20));
@@ -852,13 +899,14 @@ struct InkCudaModel {
                     const auto& e = dir[di];
                     const int key = il * man.c.n_experts + e.expert_id;
                     auto& dev = h_exp[key];
+                    const size_t at = ce_off.empty() ? v_cur : (size_t)ce_off[(size_t)di];   // where this expert goes in d_sec4
                     if (!rd.read_at(hdr.sections[4].file_offset + e.body_offset, h_stg, e.body_bytes, err)) {
                         cudaFreeHost(h_stg); cudaFree(d_mx8_tmp); cudaFree(d_amax_u32);
                         return false;
                     }
                     if (opt5060_ld.compact_xcode && e.gu_code_id == FMT_MX8 && e.dn_code_id == FMT_MX8) {
                         INK_CK(cudaMemcpy(d_mx8_tmp, h_stg, e.body_bytes, cudaMemcpyHostToDevice));
-                        uint8_t* dst = d_sec4 + v_cur;
+                        uint8_t* dst = d_sec4 + at;
                         float* dst_hdr = reinterpret_cast<float*>(dst);
                         // Gate+Up: [2304, 2304]
                         const uint8_t* gu_sp = d_mx8_tmp;
@@ -876,19 +924,19 @@ struct InkCudaModel {
                         INK_CK(cudaMemset(d_amax_u32, 0, 4));
                         k_ink_mx8_amax<<<256, 256>>>(dn_sp, dn_ss, kInkHidden, kInkInter, d_amax_u32);
                         k_ink_mx8_to_sf4<<<kInkHidden, 256>>>(dn_sp, dn_ss, d_amax_u32, dn_dp, dn_ds, dst_hdr + 2, kInkHidden, kInkInter);
-                        dev.body_off = v_cur;
+                        dev.body_off = at;
                         dev.dn_off   = (uint32_t)sf4_dn_off_c;
                         dev.gu_code  = FMT_SF4;
                         dev.dn_code  = FMT_SF4;
                         dev.tier     = 0;
-                        v_cur += sf4_body_c;
+                        if (ce_off.empty()) v_cur += sf4_body_c;
                         ++n_transcoded;
                         any_tr_layer = true;
                     } else {
-                        INK_CK(cudaMemcpy(d_sec4 + v_cur, h_stg, e.body_bytes, cudaMemcpyHostToDevice));
-                        dev.body_off = v_cur;
+                        INK_CK(cudaMemcpy(d_sec4 + at, h_stg, e.body_bytes, cudaMemcpyHostToDevice));
+                        dev.body_off = at;
                         dev.tier     = 0;
-                        v_cur += e.body_bytes;
+                        if (ce_off.empty()) v_cur += e.body_bytes;
                     }
                 }
                 if (any_tr_layer) {
@@ -911,21 +959,96 @@ struct InkCudaModel {
                          n_vram_experts, (size_t)n_total,
                          (double)sec4_bytes / 1073741824.0, n_transcoded, (double)vf_after / 1048576.0);
         } else if (!ssd_experts && vfree > sec4_bytes + reserve && sec4_bytes <= user_vram_cap) {
-            // 100% VRAM resident! Single sequential streaming DMA!
-            INK_CK(cudaMalloc(&d_sec4, sec4_bytes));
-            const size_t CH = 64ull << 20;
-            uint8_t* hbuf = halloc_pinned<uint8_t>(std::min(CH, sec4_bytes));
-            size_t done = 0;
-            while (done < sec4_bytes) {
-                size_t want = std::min(CH, sec4_bytes - done);
-                if (!rd.read_at(hdr.sections[4].file_offset + done, hbuf, want, err)) {
-                    cudaFreeHost(hbuf);
-                    return false;
+            // 100% VRAM resident at startup. With virtual memory the experts are packed in descending heat order (the 3x-looped core layers first,
+            // the 1x prelude / coda layers last) into one address range (InkElasticSec4Pool): when the global K/V later grows past what the card has
+            // free, whole 2 MiB chunks of the coldest tail go to the K/V instead of the K/V going to mapped host RAM (the experts that lose their
+            // chunk are served by the hybrid engine from a host copy, see elastic_arm). STRATA_INK_ELASTIC_EXPERTS=0 keeps one cudaMalloc.
+            bool used_elastic_vmm = false;
+            const char* kv_vmm_env_ld = std::getenv("STRATA_INK_KV_VMM");
+            const int plan_slots_el = sm120_plan_slots_ref().load();
+            if (InkElasticSec4Pool::env_enabled() && plan_slots_el > 1 && strata::core::vmm_available())
+                std::fprintf(stderr, "[InkElastic] off: %d parallel slots (a slot's K/V cannot grow alone inside one address range); the experts are placed as before\n", plan_slots_el);
+            if (InkElasticSec4Pool::env_enabled() && InkElasticSec4Pool::slots_allowed(plan_slots_el) && !(kv_vmm_env_ld && kv_vmm_env_ld[0] == '0') && strata::core::vmm_available()) {
+                const auto& vorder = rd.vram_load_order();
+                std::vector<uint16_t> order;
+                if ((int)vorder.size() == n_total) {
+                    order = vorder;
+                } else {
+                    order.reserve(n_total);
+                    for (int il = man.c.core_start; il < man.c.core_end; ++il)
+                        for (int r = 0; r < man.c.n_experts; ++r) order.push_back((uint16_t)(il * man.c.n_experts + r));
+                    for (int il = 0; il < man.c.core_start; ++il)
+                        for (int r = 0; r < man.c.n_experts; ++r) order.push_back((uint16_t)(il * man.c.n_experts + r));
+                    for (int il = man.c.core_end; il < man.c.n_phys; ++il)
+                        for (int r = 0; r < man.c.n_experts; ++r) order.push_back((uint16_t)(il * man.c.n_experts + r));
                 }
-                INK_CK(cudaMemcpy(d_sec4 + done, hbuf, want, cudaMemcpyHostToDevice));
-                done += want;
+                std::vector<uint16_t> key_order;
+                key_order.reserve(order.size());
+                std::vector<InkElasticSlot> eslots;
+                eslots.reserve(order.size());
+                uint64_t pack_off = 0;
+                for (uint16_t di : order) {
+                    const auto& e = dir[di];
+                    const int il  = di / man.c.n_experts;
+                    const int key = il * man.c.n_experts + e.expert_id;
+                    key_order.push_back((uint16_t)key);
+                    InkElasticSlot s{};
+                    s.key        = key;
+                    s.body_off   = pack_off;
+                    s.body_bytes = e.body_bytes;
+                    s.gu_code    = e.gu_code_id;
+                    s.dn_code    = e.dn_code_id;
+                    s.resident   = true;
+                    eslots.push_back(s);
+                    pack_off += e.body_bytes;
+                }
+                elastic_sec4.heat().init(man.c.n_phys, man.c.n_experts, man.c.core_start, man.c.core_end, key_order);
+                if (elastic_sec4.init_vmm(pack_off, pack_off, eslots)) {
+                    d_sec4 = elastic_sec4.base();
+                    sec4_bytes = (size_t)pack_off;
+                    elastic_src.assign((size_t)n_total, {});
+                    for (int di = 0; di < n_total; ++di) {
+                        const auto& e = dir[di];
+                        const int il  = di / man.c.n_experts;
+                        const int key = il * man.c.n_experts + e.expert_id;
+                        elastic_src[key].body_bytes = e.body_bytes;   // the layout facts of the expert (no host copy yet: it is made when the expert leaves the card)
+                        elastic_src[key].dn_off     = e.dn_offset;
+                        elastic_src[key].gu_code    = e.gu_code_id;
+                        elastic_src[key].dn_code    = e.dn_code_id;
+                        elastic_max_body = std::max<size_t>(elastic_max_body, e.body_bytes);
+                    }
+                    uint8_t* h_one = halloc_pinned<uint8_t>(elastic_max_body);
+                    const auto& placed = elastic_sec4.slots();   // placed[i] is the expert of directory entry order[i]
+                    for (size_t i = 0; i < placed.size(); ++i) {
+                        const auto& s  = placed[i];
+                        const auto& de = dir[order[i]];
+                        if (!rd.read_at(hdr.sections[4].file_offset + de.body_offset, h_one, s.body_bytes, err)) { cudaFreeHost(h_one); return false; }
+                        INK_CK(cudaMemcpy(d_sec4 + s.body_off, h_one, s.body_bytes, cudaMemcpyHostToDevice));
+                        h_exp[s.key].body_off = s.body_off;
+                        h_exp[s.key].tier     = 0;
+                    }
+                    INK_CK(cudaFreeHost(h_one));
+                    used_elastic_vmm = true;
+                } else {
+                    elastic_sec4.release();
+                }
             }
-            INK_CK(cudaFreeHost(hbuf));
+            if (!used_elastic_vmm) {
+                INK_CK(cudaMalloc(&d_sec4, sec4_bytes));
+                const size_t CH = 64ull << 20;
+                uint8_t* hbuf = halloc_pinned<uint8_t>(std::min(CH, sec4_bytes));
+                size_t done = 0;
+                while (done < sec4_bytes) {
+                    size_t want = std::min(CH, sec4_bytes - done);
+                    if (!rd.read_at(hdr.sections[4].file_offset + done, hbuf, want, err)) {
+                        cudaFreeHost(hbuf);
+                        return false;
+                    }
+                    INK_CK(cudaMemcpy(d_sec4 + done, hbuf, want, cudaMemcpyHostToDevice));
+                    done += want;
+                }
+                INK_CK(cudaFreeHost(hbuf));
+            }
             n_vram_experts = n_total;
             n_host_experts = 0;
         } else {
@@ -1060,7 +1183,11 @@ struct InkCudaModel {
                 }
             }
             if (tier_mode) {
+                // the slot pool in the elastic pool's virtual memory: the global K/V can then take chunks from it (hybrid.tier_shrink)
+                const char* kv_vmm_env_t = std::getenv("STRATA_INK_KV_VMM");
+                if (InkElasticSec4Pool::env_enabled() && InkElasticSec4Pool::slots_allowed(sm120_plan_slots_ref().load()) && !(kv_vmm_env_t && kv_vmm_env_t[0] == '0') && strata::core::vmm_available()) hybrid.tier_vmm = &elastic_sec4;
                 if (hybrid.tier_alloc()) {
+                    elastic_tier = hybrid.tier_vmm != nullptr;
                     const int E = man.c.n_experts;
                     size_t n_start = 0;
                     for (int di = 0; di < n_total; ++di) {
@@ -1235,6 +1362,9 @@ struct InkCudaModel {
         }
         double t_exp = now_s() - t1;
 
+        h_exp_shadow = h_exp;
+        elastic_cpu_threads = cpu_threads;
+        elastic_heat_on();
         for (int il = 0; il < man.c.n_phys; ++il) {
             d_experts[il] = dalloc<InkExpertDev>(man.c.n_experts);
             INK_CK(cudaMemcpy(d_experts[il], h_exp.data() + (size_t)il * man.c.n_experts,
@@ -2458,6 +2588,309 @@ struct InkCudaModel {
         return true;
     }
 
+    // ---- Elastic expert pool, COMPACT (all-SF4 on the card, 16 GB RTX 50) ----
+    // Lays the 3072 experts out in descending heat order (rd.vram_load_order(): the 3x-looped core first) and makes the pool (one VmmRange over the whole expert section).
+    // off_of_di[directory index] = the expert's offset in d_sec4; pack_bytes = the section's size. MX8 experts are held transcoded to SF4 on the card, so the pool slot and the facts of
+    // the host copy (elastic_src) are the SF4 form: an expert that leaves the card is copied device-to-host as it is. false: the pool is off or could not be made (nothing is
+    // left allocated); the caller keeps its one cudaMalloc packed in directory order. STRATA_INK_ELASTIC_COMPACT=0 turns this path off alone.
+    template <class Dir, class Reader>
+    bool compact_elastic_layout(const Dir& dir, Reader& rd, bool xcode, size_t sf4_body, size_t sf4_dn_off, size_t& pack_bytes, std::vector<uint64_t>& off_of_di) {
+        const char* ec = std::getenv("STRATA_INK_ELASTIC_COMPACT");
+        const char* kv_vmm_env = std::getenv("STRATA_INK_KV_VMM");
+        if (!InkElasticSec4Pool::env_enabled() || (ec && ec[0] == '0') || (kv_vmm_env && kv_vmm_env[0] == '0') || !strata::core::vmm_available()) return false;
+        // measured clean up to 262144 (200K prompt: 947 prefill tok/s, 22.7 decode); above STRATA_INK_ELASTIC_COMPACT_MAX_CTX (default 262144) COMPACT keeps its host K/V as before
+        const char* lim = std::getenv("STRATA_INK_ELASTIC_COMPACT_MAX_CTX");
+        const int ctx_limit = lim ? std::atoi(lim) : 262144;
+        if (compact_elastic_ctx > ctx_limit) {
+            std::fprintf(stderr, "[InkCUDA] COMPACT elastic expert pool off: max-context %d is above %d (STRATA_INK_ELASTIC_COMPACT_MAX_CTX); the K/V beyond the card stays in host memory as before\n", compact_elastic_ctx, ctx_limit);
+            return false;
+        }
+        const int n_total = man.c.n_phys * man.c.n_experts;
+        const auto& vorder = rd.vram_load_order();
+        std::vector<uint16_t> order;
+        if ((int)vorder.size() == n_total) {
+            order = vorder;
+        } else {
+            order.reserve((size_t)n_total);
+            for (int il = man.c.core_start; il < man.c.core_end; ++il)
+                for (int r = 0; r < man.c.n_experts; ++r) order.push_back((uint16_t)(il * man.c.n_experts + r));
+            for (int il = 0; il < man.c.core_start; ++il)
+                for (int r = 0; r < man.c.n_experts; ++r) order.push_back((uint16_t)(il * man.c.n_experts + r));
+            for (int il = man.c.core_end; il < man.c.n_phys; ++il)
+                for (int r = 0; r < man.c.n_experts; ++r) order.push_back((uint16_t)(il * man.c.n_experts + r));
+        }
+        std::vector<uint16_t> key_order;
+        std::vector<InkElasticSlot> eslots;
+        key_order.reserve(order.size());
+        eslots.reserve(order.size());
+        off_of_di.assign((size_t)n_total, 0);
+        std::vector<InkHostExpertMeta> src((size_t)n_total);
+        size_t max_body = 0;
+        uint64_t pack_off = 0;
+        for (uint16_t di : order) {
+            const auto& e = dir[di];
+            const int il  = di / man.c.n_experts;
+            const int key = il * man.c.n_experts + e.expert_id;
+            const bool tr = xcode && e.gu_code_id == FMT_MX8 && e.dn_code_id == FMT_MX8;   // held as SF4 on the card
+            const uint32_t bytes = tr ? (uint32_t)sf4_body : (uint32_t)e.body_bytes;
+            key_order.push_back((uint16_t)key);
+            InkElasticSlot s{};
+            s.key        = key;
+            s.body_off   = pack_off;
+            s.body_bytes = bytes;
+            s.gu_code    = tr ? (uint8_t)FMT_SF4 : e.gu_code_id;
+            s.dn_code    = tr ? (uint8_t)FMT_SF4 : e.dn_code_id;
+            s.resident   = true;
+            eslots.push_back(s);
+            off_of_di[(size_t)di] = pack_off;
+            src[(size_t)key].body_bytes = bytes;
+            src[(size_t)key].dn_off     = tr ? (uint32_t)sf4_dn_off : (uint32_t)e.dn_offset;
+            src[(size_t)key].gu_code    = s.gu_code;
+            src[(size_t)key].dn_code    = s.dn_code;
+            max_body = std::max<size_t>(max_body, bytes);
+            pack_off += bytes;
+        }
+        elastic_sec4.heat().init(man.c.n_phys, man.c.n_experts, man.c.core_start, man.c.core_end, key_order);
+        if (!elastic_sec4.init_vmm(pack_off, pack_off, eslots)) {
+            elastic_sec4.release();
+            off_of_di.clear();
+            return false;
+        }
+        elastic_src = std::move(src);
+        elastic_max_body = std::max(elastic_max_body, max_body);
+        pack_bytes = (size_t)pack_off;
+        elastic_compact = true;
+        elastic_compact_sf4_only = true;
+        for (const auto& s : eslots) if (s.gu_code != FMT_SF4 || s.dn_code != FMT_SF4) { elastic_compact_sf4_only = false; break; }
+        return true;
+    }
+    int compact_elastic_ctx = 0;              // the context asked for (set by the backend before the load; 0 = not known): the COMPACT pool is limited to the contexts it is proven for
+    bool elastic_compact = false;             // the experts of the COMPACT all-SF4 load are in the elastic pool
+    bool elastic_compact_sf4_only = false;    // and every one of them is SF4 (the macro prefill's host pass runs the SF4 tensor-core kernels only)
+
+    // ---- Elastic expert pool (see ink_elastic_sec4.hpp) ----
+    // What arming allocates on the card: the prefill staging pair, the exact lane's staging slots, the hybrid engine's small buffers. Nothing is set aside in
+    // advance (an idle card would lose it for nothing, and the drafter's allocations are sized against the free memory): the first eviction frees this much
+    // more than it needs, straight to the OS, right before the allocations (reclaim_experts_for_kv).
+    size_t elastic_arm_vram_bytes() const {
+        if (elastic_max_body == 0) return 0;
+        const size_t stage = ((elastic_max_body + 255ull) & ~255ull) * kInkTopK;
+        return 2 * InkHybridEngine::pf_stage_size(elastic_max_body) + stage + (16ull << 20);
+    }
+
+    // Routing heat (k_ink_heat_add): which experts to give up first is decided by how often the router picked them lately (a 32-token half-life),
+    // not only by their place in the pack's order. The slot pool of a hybrid load has its own usage policy, so this is for the d_sec4 pool only.
+    // Default OFF: measured no gain (the pack's own load order is already a routing profile): SQ-10 doc128k FP16 on a 12 GB 5070 with 1309 experts off the card, 35.32 tok/s
+    // without the heat, 35.22 with it, identical tokens; STRATA_INK_ELASTIC_HEAT=1 turns it on.
+    float* d_elastic_heat = nullptr;
+    void elastic_heat_on() {
+        if (!elastic_sec4.active() || elastic_tier) return;
+        const char* e = std::getenv("STRATA_INK_ELASTIC_HEAT");
+        if (!(e && e[0] == '1')) return;
+        const size_t n = (size_t)man.c.n_phys * man.c.n_experts;
+        d_elastic_heat = dalloc<float>(n);
+        INK_CK(cudaMemset(d_elastic_heat, 0, n * sizeof(float)));
+        InkHeatCfg& hc = ink_heat_cfg();
+        hc.dev = d_elastic_heat;
+        for (int il = 0; il < man.c.n_phys && il < 24; ++il) {
+            const int visits = (il >= man.c.core_start && il < man.c.core_end) ? 3 : 1;   // the looped core runs 3 times per token
+            hc.decay[il] = std::pow(InkExpertHeatTracker::kDecayPerToken, 1.0f / (float)visits);
+        }
+    }
+    void elastic_refresh_heat() {
+        if (!d_elastic_heat) return;
+        cudaSetDevice(primary_gpu);
+        const size_t n = (size_t)man.c.n_phys * man.c.n_experts;
+        std::vector<float> h(n);
+        cudaDeviceSynchronize();   // the counts of the decode steps in flight are in
+        if (cudaMemcpy(h.data(), d_elastic_heat, n * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) { (void)cudaGetLastError(); return; }
+        elastic_sec4.heat().set_recent(h.data(), (int)n);
+    }
+
+    // Arming, step 1 (host memory only): the host copy of the experts that leave and the hybrid engine's tables of them.
+    bool elastic_arm_host() {
+        if (elastic_arena_ready) return true;
+        if (!elastic_sec4.active() || elastic_max_body == 0) return false;
+        const size_t n_total = (size_t)man.c.n_phys * man.c.n_experts;
+        // the K/V's plan, and at least what the guard may need when other programs take memory (1 GiB of the pool at most)
+        const uint64_t arena_bytes = std::max<uint64_t>(std::max<uint64_t>(elastic_arena_plan, std::min<uint64_t>(elastic_sec4.reclaimable_bytes(), 1ull << 30)), (uint64_t)elastic_max_body * 64ull);
+        uint8_t* arena = hybrid.alloc_host_arena((size_t)arena_bytes);
+        if (!arena) {
+            std::fprintf(stderr, "[InkElastic] cannot allocate the host copy (%.2f GiB): no expert leaves the card\n", (double)arena_bytes / 1073741824.0);
+            return false;
+        }
+        hybrid.host_meta.assign(n_total, {});
+        hybrid.orig_host_off.assign(n_total, 0);
+        elastic_arena_off.assign(n_total, -1);
+        elastic_arena_used = 0;
+        elastic_arena_ready = true;
+        return true;
+    }
+    // Arming, step 2 (needs arm_vram_bytes() free on the card): start the hybrid engine (CPU pool, doorbell, prefill staging) and pick the lane.
+    // Lane: the exact one (the card copies a cold expert in and computes it with its own kernels: the same bits wherever the expert lives) whenever the host
+    // copy can be pinned; STRATA_INK_EXACT=0 forces the CPU lane. On a pageable arena the CPU lane stays (the copy lane would sync on every visit).
+    bool elastic_arm_vram() {
+        if (elastic_armed) return true;
+        if (!elastic_arena_ready) return false;
+        cudaSetDevice(primary_gpu);
+        cudaDeviceSynchronize();
+        const size_t n_total = (size_t)man.c.n_phys * man.c.n_experts;
+        hybrid.start_workers(elastic_cpu_threads);
+        if (!hybrid.alloc_pf_stage(elastic_max_body)) {
+            std::fprintf(stderr, "[InkElastic] cannot allocate the prefill staging buffers\n");
+            return false;
+        }
+        hybrid.alloc_staging(elastic_max_body, 0);   // the pinned bounce pair when the arena is pageable (no VRAM is requested with 0 available)
+        if (hybrid.lane_pref != 2 && (hybrid.lane_pref == 1 || hybrid.sec4_is_pinned)) {
+            hybrid.set_lane(true);
+            const bool graph = hybrid.exact_prepare_elastic(elastic_max_body, n_total);
+            for (size_t k = 0; k < n_total; ++k)   // experts that left before the lane existed (the ones freed for these very allocations)
+                if (hybrid.host_meta[k].body) hybrid.exact_set_key_bytes((int)k, hybrid.host_meta[k].body_bytes);
+            hybrid.exact_flush_key_bytes(0);
+            std::fprintf(stderr, "[InkElastic] cold experts: copied into the card and computed by its kernels (exact, identical answers)%s\n",
+                         graph ? ", staged inside the CUDA graph" : ", eager (no pinned host copy)");
+        } else {
+            std::fprintf(stderr, "[InkElastic] cold experts: computed on the CPU where they are (%s; the answer can differ in rounding)\n",
+                         hybrid.lane_pref == 2 ? "STRATA_INK_EXACT=0" : "the host copy is not pinned");
+        }
+        elastic_armed = true;
+        std::fprintf(stderr, "[InkElastic] armed: host copy %.2f GiB (%s)\n", (double)hybrid.h_sec4_bytes / 1073741824.0, hybrid.sec4_is_pinned ? "pinned" : "pageable");
+        return true;
+    }
+
+    // Takes `want_chunks` chunks from the coldest tail of d_sec4: their experts are copied to the host arena (device to host, whatever their layout), their
+    // table entries become tier 2, and the chunks go to the pool's donor list (the K/V's map takes them from there: no cuMemRelease / cuMemCreate in between)
+    // or, with release_to_os, straight back to the driver. Returns the chunks gained.
+    int64_t elastic_evict_chunks(int64_t want_chunks, bool release_to_os, cudaStream_t sync_st) {
+        const uint64_t gran = elastic_sec4.granularity();
+        const int E = man.c.n_experts;
+        // the host copy holds the experts that left; a chunk takes at most gran bytes of them plus one straddling expert
+        const uint64_t arena_total = hybrid.h_sec4_bytes;
+        const uint64_t arena_free = arena_total > elastic_arena_used ? arena_total - elastic_arena_used : 0;
+        const int64_t arena_chunks = arena_free > elastic_max_body ? (int64_t)((arena_free - elastic_max_body) / gran) : 0;
+        const int64_t take = std::min<int64_t>(want_chunks, arena_chunks);
+        if (take <= 0) return 0;
+
+        auto sync_fn = [&]() {
+            cudaSetDevice(primary_gpu);
+            cudaDeviceSynchronize();   // an eviction is rare: nothing may still read the tail
+        };
+        auto d2d_swap_fn = [&](uint64_t off_a, uint64_t off_b, uint32_t bytes) -> bool {
+            if (!hybrid.d_pf_stage[0] || hybrid.pf_stage_bytes < bytes) return false;   // (not armed yet: no scratch, no swap)
+            uint8_t* scratch = hybrid.d_pf_stage[0];
+            cudaMemcpyAsync(scratch, d_sec4 + off_a, bytes, cudaMemcpyDeviceToDevice, sync_st);
+            cudaMemcpyAsync(d_sec4 + off_a, d_sec4 + off_b, bytes, cudaMemcpyDeviceToDevice, sync_st);
+            cudaMemcpyAsync(d_sec4 + off_b, scratch, bytes, cudaMemcpyDeviceToDevice, sync_st);
+            return true;
+        };
+        auto publish_fn = [&](const std::vector<int>& evicted, const std::vector<std::pair<int, uint64_t>>& moved) {
+            bool dirty_layer[24] = {};
+            for (const auto& mv : moved) {
+                h_exp_shadow[(size_t)mv.first].body_off = mv.second;
+                dirty_layer[mv.first / E] = true;
+            }
+            for (int key : evicted) {
+                const int il = key / E;
+                const auto& src = elastic_src[(size_t)key];
+                int64_t off = elastic_arena_off[(size_t)key];
+                if (off < 0) {
+                    off = (int64_t)elastic_arena_used;
+                    elastic_arena_used += (src.body_bytes + 63ull) & ~63ull;
+                    elastic_arena_off[(size_t)key] = off;
+                }
+                uint8_t* dst = const_cast<uint8_t*>(hybrid.sec4_is_pinned ? hybrid.h_sec4_pinned : hybrid.h_sec4_pageable) + off;
+                // the host copy is what is on the card now (a rescued or swapped expert sits at its new offset, h_exp_shadow has it): bytes as they are, any layout
+                cudaMemcpyAsync(dst, d_sec4 + h_exp_shadow[(size_t)key].body_off, src.body_bytes, cudaMemcpyDeviceToHost, sync_st);
+                auto& hm = hybrid.host_meta[(size_t)key];
+                hm.body = dst; hm.body_bytes = src.body_bytes; hm.dn_off = src.dn_off; hm.gu_code = src.gu_code; hm.dn_code = src.dn_code; hm.cold_ssd = false;
+                hybrid.orig_host_off[(size_t)key] = (uint64_t)off;
+                hybrid.exact_set_key_bytes(key, src.body_bytes);   // (ignored until the exact lane exists: elastic_arm_vram fills the table then)
+                h_exp_shadow[(size_t)key].body_off = (uint64_t)off;
+                h_exp_shadow[(size_t)key].tier     = 2;
+                layer_has_host[il]                 = true;
+                dirty_layer[il]                    = true;
+                if (n_vram_experts > 0) --n_vram_experts;
+                ++n_host_experts;
+                ++elastic_evicted_total;
+            }
+            for (int il = 0; il < man.c.n_phys; ++il) {
+                if (dirty_layer[il] && d_experts[il]) {
+                    cudaMemcpyAsync(d_experts[il], h_exp_shadow.data() + (size_t)il * E, (size_t)E * sizeof(InkExpertDev), cudaMemcpyHostToDevice, sync_st);
+                }
+            }
+            cudaStreamSynchronize(sync_st);
+            hybrid.exact_flush_key_bytes(sync_st);
+        };
+        elastic_refresh_heat();   // who goes first: the router's own counts of the last tokens (the pack's order until there are enough)
+        return elastic_sec4.reclaim_chunks(take, release_to_os, sync_fn, d2d_swap_fn, publish_fn);
+    }
+
+    // The K/V (or the guard) needs `want_chunks` chunks the card does not have free. Returns the chunks gained (in the donor list). The first call arms the engine:
+    // host side first, then, if the card has not got arm_vram_bytes() free, that much more is freed to the OS, and only then the allocations are made.
+    int64_t reclaim_experts_for_kv(int64_t want_chunks, cudaStream_t sync_st) {
+        if (elastic_tier) return hybrid.tier_shrink(d_experts, sync_st, want_chunks, layer_has_host);
+        if (!elastic_sec4.active() || want_chunks <= 0 || h_exp_shadow.empty()) return 0;
+        const uint64_t gran = elastic_sec4.granularity();
+        if (gran == 0) return 0;
+        int64_t arm_loss_chunks = 0;   // the free memory the caller counted for the K/V that arming just used (it was taken before the allocations): evict that much more
+        if (!elastic_armed) {
+            if (!elastic_arm_host()) return 0;
+            size_t vf = 0, vt = 0;
+            const size_t need = elastic_arm_vram_bytes();
+            if (ink_cuda_mem_info(&vf, &vt, primary_gpu) != cudaSuccess) return 0;
+            if (vf < need) {
+                const int64_t extra = (int64_t)((need - vf + gran - 1) / gran);
+                if (elastic_evict_chunks(extra, /*release_to_os=*/true, sync_st) < extra) std::fprintf(stderr, "[InkElastic] could not free the memory the engine needs to start\n");
+            }
+            arm_loss_chunks = (int64_t)((std::min(need, vf) + gran - 1) / gran);
+            if (!elastic_arm_vram()) return 0;   // (the experts freed above are served by the CPU lane's tables, which arming could not start: nothing more leaves)
+        }
+        return elastic_evict_chunks(want_chunks + arm_loss_chunks, /*release_to_os=*/false, sync_st);
+    }
+
+    // Chunks the K/V gave back (a context that ended): they map behind the experts that left, which are read back from the host copy.
+    int64_t regrow_experts_from_donated(cudaStream_t sync_st) {
+        return regrow_experts((int64_t)elastic_sec4.donated_chunk_count(), /*allow_os=*/false, sync_st);
+    }
+    // `max_chunks` chunks behind the experts that left: the donated ones first and, when allow_os, new ones from the OS (the guard: other programs gave memory back).
+    int64_t regrow_experts(int64_t max_chunks, bool allow_os, cudaStream_t sync_st) {
+        if (elastic_tier) return hybrid.tier_regrow(sync_st, max_chunks, allow_os);
+        if (!elastic_sec4.active() || !elastic_armed || max_chunks <= 0 || (!allow_os && elastic_sec4.donated_chunk_count() == 0) || h_exp_shadow.empty()) return 0;
+        const int E = man.c.n_experts;
+        auto h2d_reload = [&](int key, uint64_t dst_off, uint32_t bytes) -> bool {
+            if ((size_t)key >= hybrid.host_meta.size() || !hybrid.host_meta[(size_t)key].body) return false;
+            return cudaMemcpyAsync(d_sec4 + dst_off, hybrid.host_meta[(size_t)key].body, bytes, cudaMemcpyHostToDevice, sync_st) == cudaSuccess;
+        };
+        auto sync_fn = [&]() {
+            cudaSetDevice(primary_gpu);
+            cudaStreamSynchronize(sync_st);
+        };
+        auto restore_pub = [&](const std::vector<std::pair<int, uint64_t>>& restored) {
+            bool dirty_layer[24] = {};
+            for (const auto& r : restored) {
+                const int key = r.first;
+                const int il  = key / E;
+                h_exp_shadow[(size_t)key].body_off = r.second;
+                h_exp_shadow[(size_t)key].tier     = 0;
+                hybrid.host_meta[(size_t)key].body = nullptr;   // on the card again: the prefill streamer and the doorbell must not treat it as cold
+                dirty_layer[il] = true;
+                ++n_vram_experts;
+                if (n_host_experts > 0) --n_host_experts;
+            }
+            for (int il = 0; il < man.c.n_phys; ++il) {
+                if (!dirty_layer[il]) continue;
+                bool any_host = false;
+                for (int e = 0; e < E; ++e) if (h_exp_shadow[(size_t)il * E + e].tier != 0) { any_host = true; break; }
+                layer_has_host[il] = any_host;
+                if (d_experts[il]) {
+                    cudaMemcpyAsync(d_experts[il], h_exp_shadow.data() + (size_t)il * E, (size_t)E * sizeof(InkExpertDev), cudaMemcpyHostToDevice, sync_st);
+                }
+            }
+            cudaStreamSynchronize(sync_st);
+        };
+        return elastic_sec4.regrow_chunks(max_chunks, allow_os, h2d_reload, sync_fn, restore_pub);
+    }
+
     void free_all() {
         if (ep2_active && peer_gpu >= 0) {
             cudaSetDevice(peer_gpu);
@@ -2500,6 +2933,10 @@ struct InkCudaModel {
         cudaSetDevice(primary_gpu);
         stage_d_sec4[0] = nullptr;
         ls_active = false; n_stages = 1;
+        if (d_elastic_heat) { ink_heat_cfg().dev = nullptr; cudaFree(d_elastic_heat); d_elastic_heat = nullptr; }
+        if (elastic_sec4.active()) { elastic_sec4.release(); d_sec4 = nullptr; }
+        h_exp_shadow.clear();
+        elastic_src.clear(); elastic_arena_off.clear(); elastic_armed = false; elastic_arena_ready = false; elastic_tier = false; elastic_arena_used = 0; elastic_compact = false; elastic_compact_sf4_only = false;
         if (d_sec4) { cudaFree(d_sec4); d_sec4 = nullptr; }
         if (h_sec4_pinned) { cudaFreeHost(h_sec4_pinned); h_sec4_pinned = nullptr; }
         if (h_embed_raw) { cudaFreeHost(h_embed_raw); h_embed_raw = nullptr; d_embed_mapped = nullptr; }
@@ -2527,6 +2964,7 @@ struct InkCudaRunner {
     // the context grows. Nothing is copied, so the card never holds the old and the new buffer at once and growth reaches max_ctx with every free byte (the copy path needed one old visit
     // buffer extra and stopped 1.2 to 1.8 GB short). Off for several slots (the slot stride is the capacity), layer split, the elastic 1M mode and where the driver has no virtual memory.
     bool kv_vmm = false;
+    bool ce_kv_vmm = false;       // COMPACT elastic pool: the global K/V is in virtual memory beside the slab (the slab keeps the SWA rings and ShortConv state), grows by taking chunks from the coldest experts
     struct KvVmmBuf { strata::core::VmmRange r; size_t bpp = 0; };
     KvVmmBuf kv_vmm_buf[kInkVisits][4];   // per visit: K, V, K scales, V scales (FP16: only K and V)
     int kv_dev_ctx = 0;           // Global KV positions resident in VRAM
@@ -2537,6 +2975,20 @@ struct InkCudaRunner {
     int tree_cap = 16;
     int max_passes_override = 0;  // 0 = full 3 passes (48 visits); 1 or 2 = early-pass exit probe!
     InkKvDtype kv_dtype = InkKvDtype::FP16;
+    // The 0.2.26 default rule of the tensor-core attention (ink_attn_tc.cuh, tcattn::kRuleMinCtx): the one-token step of an FP8 K/V, on a card whose set does not carry TC_ATTN, not COMPACT, one slot, sm_80+, no
+    // drafter loaded (tc_rule_block: set by the backend when it is). The kernel call itself checks the K/V capacity (65536 positions or more) and the step (M == 1, no tree).
+    bool tc_rule_block = false;
+    int tc_rule_cc8 = -1;   // -1 unknown, 0 no, 1 yes: the primary card is sm_80 or newer (asked once)
+    bool tc_rule_possible() {
+        if (tc_rule_block || !tcattn::rule_env_on() || kv_dtype != InkKvDtype::FP8 || max_slots != 1 || m.ls_active || m.ep2_active) return false;
+        const Sm120Cfg& c = sm120_cfg(m.primary_gpu);
+        if (c.tc_attn || c.compact) return false;
+        if (tc_rule_cc8 < 0) {
+            int major = 0;
+            tc_rule_cc8 = (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, m.primary_gpu) == cudaSuccess && major >= 8) ? 1 : 0;
+        }
+        return tc_rule_cc8 == 1;
+    }
 
     // KV Cache (48 visits: 40 SWA in VRAM, 8 Global split across VRAM + zero-copy mapped pinned host RAM!)
     InkKvVisitDesc kv_desc[kInkVisits]{};
@@ -2986,14 +3438,14 @@ struct InkCudaRunner {
             const size_t rtx_extra_res =
                 ((s120_r.fp8_cache && !m.ls_active) ? ((size_t)s120_r.ws_extra_fp8_mib << 20) : 0ull) +
                 ((s120_r.dspark_opt && !s120_r.exact && max_slots >= 2 && m.man.has_dspark) ? ((size_t)s120_r.ws_extra_dspark_mib << 20) : 0ull) +
-                (s120_r.tc_attn ? (size_t)tree_cap * (size_t)std::max(0, tcattn::splits_dev(m.primary_gpu) + 1 - kInkAttnMaxSplits) * kInkHeads * (kInkHeadDim + 2) * 4 : 0ull);   // TC_ATTN: the larger split-K partial buffers (a 5090: 32 x 54 x 24 x 130 x 4 = 13 MiB; a 5060 Ti: none)
+                ((s120_r.tc_attn || tc_rule_possible()) ? (size_t)tree_cap * (size_t)std::max(0, tcattn::splits_dev(m.primary_gpu) + 1 - kInkAttnMaxSplits) * kInkHeads * (kInkHeadDim + 2) * 4 : 0ull);   // TC_ATTN: the larger split-K partial buffers (a 5090: 32 x 54 x 24 x 130 x 4 = 13 MiB; a 5060 Ti: none)
             // RTX 5060 Ti row ("compact"): the all-VRAM expert set sizes the workspaces after the K/V itself, so its own, smaller reserve is used.
             // Every other case, with every switch off included, keeps the shipped reserve (the 5060 Ti hand-over applied the smaller one to every
             // all-VRAM load, which moved the KV split from 4352 to 4096 device tokens on an A4000: review finding B1).
             // the small compact reserve was sized with the FP8 KV: COMPACT_KV=0 (FP16 KV) left 43 MiB and crashed at the first top-k, so it takes the shipped reserve
             // DFlash 2 as the drafter (STRATA_INK_DRAFTER=dflash2): its weights, rings and scratch come out of what the K/V may take
             const size_t df2_extra = df2_replaces_dspark(m.path) ? ((opt5060_r.compact_vram && m.all_sf4_vram) ? df2_real_bytes(max_slots)
-                                                                                                               : ((df2_total_mib(df2_variant(vtot < (24ull << 30)), max_slots) + 180) << 20)) : 0ull;
+                                                                                                               : ((df2_total_mib(df2_variant(vtot < (24ull << 30)), max_slots, df2_planned_rings_here(max_slots, vtot, m.all_sf4_vram)) + 180) << 20)) : 0ull;
             // COMPACT_HYBRID that still placed every expert on the card (a non-SF4 pack such as SQ-15 on a 16 GB card): the compact trunk is built, but every
             // workspace after the K/V keeps its non-all_sf4_vram size (moe_ws, d_w_scratch, d_ctrl_*, d_img_emb, the BF16 screen, cuBLAS' own workspace, no slab),
             // so it takes its own reserve (strata/core/ink_kv_reserve.hpp) plus the card's rtx_extra_res, and the 128 MiB floor below. Gated to the one case it was measured
@@ -3068,6 +3520,36 @@ struct InkCudaRunner {
                 kv_dev_ctx = std::max(256, std::min(max_ctx, (max_slots == 1) ? c1_init_dev_cap : 4096));
                 kv_host_ctx = 0;
                 kv_alloc_ctx = kv_dev_ctx;
+            } else if (max_slots == 1 && !m.ls_active && !m.ep2_active && m.all_sf4_vram && kv_offload_mode == 0 && m.elastic_sec4.active() && m.n_host_experts == 0 &&
+                       strata::core::vmm_available() && elastic_fits_max_ctx(avail_glob, per_pos_glob, max_ctx)) {
+                // COMPACT elastic pool (16 GB RTX 50, every expert on the card as SF4): the global K/V is no longer in the slab. It starts small (what the 128 MiB-free rule leaves, at most
+                // c1_init_dev_cap tokens) in its own virtual memory and grows by taking chunks from the coldest experts (reclaim_experts_for_kv), never from mapped host RAM.
+                // 200 MiB, not the 128 of the host-K/V rule: the K/V of the pool is mapped in whole 2 MiB chunks per buffer (a start of a few thousand tokens costs more than its bytes), and the first long prompt
+                // needs the macro prefill's scratch (72 MiB + a 48 MiB guard, ensure_pf_attn) from what is free after the start: with less the prefill fell back to the chunked path (4K prompt 3.9K -> 2.2K tok/s)
+                const double keep = 200.0 * 1048576.0;
+                const double room_s = (double)vfree - (double)eff_swa_vram - (double)sconv_bytes - (double)ws_reserve - keep;   // nothing is set aside for arming: the first eviction frees what it needs
+                const int safe_start = room_s > 0.0 ? ((int)std::min<double>((double)(1 << 20), room_s / (double)std::max<size_t>(1, per_pos_glob)) & ~63) : 0;
+                kv_dev_ctx = std::max(256, std::min(std::min(max_ctx, c1_init_dev_cap), std::max(256, safe_start)));
+                kv_host_ctx = 0;
+                kv_alloc_ctx = kv_dev_ctx;
+                ce_kv_vmm = kv_dev_ctx < max_ctx;
+                const size_t room_e = elastic_free_room(avail_glob);
+                const size_t need_evict = (size_t)max_ctx * per_pos_glob > room_e ? (size_t)max_ctx * per_pos_glob - room_e : 0;
+                m.elastic_arena_plan = std::min<uint64_t>(m.elastic_sec4.reclaimable_bytes(), (uint64_t)need_evict + need_evict / 8 + (96ull << 20));
+                std::fprintf(stderr, "[InkCUDA] COMPACT elastic expert pool (kv_fmt=%d): K/V starts at %d tokens on the card (own virtual memory) and grows to %d with no host K/V; at most %.2f GiB of the coldest experts leave the card for it (%.2f GiB may)\n",
+                             (int)kv_dtype, kv_dev_ctx, max_ctx, (double)need_evict / 1073741824.0, (double)m.elastic_sec4.reclaimable_bytes() / 1073741824.0);
+            } else if (max_slots == 1 && !m.ls_active && !m.ep2_active && !m.all_sf4_vram && kv_offload_mode == 0 && m.elastic_sec4.active() && (m.n_host_experts == 0 || m.elastic_tier) &&
+                       strata::core::vmm_available() && elastic_fits_max_ctx(avail_glob, per_pos_glob, max_ctx)) {
+                // Elastic expert pool: the whole global K/V stays on the card (kv_host_ctx = 0). It starts small and grows through the K/V's virtual memory;
+                // what the card does not have free by then comes from the coldest tail of d_sec4 (reclaim_experts_for_kv), never from mapped host RAM.
+                kv_dev_ctx = std::max(256, std::min(max_ctx, c1_init_dev_cap));
+                kv_host_ctx = 0;
+                kv_alloc_ctx = kv_dev_ctx;
+                const size_t room = elastic_free_room(avail_glob);
+                const size_t need_evict = (size_t)max_ctx * per_pos_glob > room ? (size_t)max_ctx * per_pos_glob - room : 0;
+                m.elastic_arena_plan = std::min<uint64_t>(m.elastic_sec4.reclaimable_bytes(), (uint64_t)need_evict + need_evict / 8 + (96ull << 20));
+                std::fprintf(stderr, "[InkCUDA] Elastic expert pool (kv_fmt=%d): K/V starts at %d tokens on the card and grows to %d with no host K/V; at most %.2f GiB of the coldest experts leave the card for it (%.2f GiB may)\n",
+                             (int)kv_dtype, kv_dev_ctx, max_ctx, (double)need_evict / 1073741824.0, (double)m.elastic_sec4.reclaimable_bytes() / 1073741824.0);
             } else if (kv_offload_mode == 0 && host_fit_ctx >= 256) {
                 int dev_part = (vram_fit_ctx >= 1024) ? ((vram_fit_ctx * 3 / 4) & ~255) : 0;
                 int host_part = std::min(max_ctx - dev_part, host_fit_ctx);
@@ -3100,7 +3582,7 @@ struct InkCudaRunner {
         // 256-byte-aligned slab to eliminate ~240 separate 2 MiB cudaMalloc rounding slabs (~240+ MiB reclaimed)!
         const bool use_slab = m.all_sf4_vram && !m.ls_active;
         kv_vmm = false;
-        if (max_slots == 1 && !m.ls_active && !use_slab && !elastic_kv.enabled && kv_host_ctx == 0 && kv_dev_ctx > 0 && kv_dev_ctx < max_ctx) {
+        if (max_slots == 1 && !m.ls_active && (!use_slab || ce_kv_vmm) && !elastic_kv.enabled && kv_host_ctx == 0 && kv_dev_ctx > 0 && kv_dev_ctx < max_ctx) {
             const char* vmm_env = std::getenv("STRATA_INK_KV_VMM");
             if (!(vmm_env && vmm_env[0] == '0')) {
                 cudaSetDevice(m.primary_gpu);
@@ -3118,7 +3600,7 @@ struct InkCudaRunner {
                 const int ip = ink_visit_phys(v);
                 const bool swa = m.man.c.is_swa[ip] != 0;
                 const int dcap = swa ? swa_ring : kv_dev_ctx;
-                if (dcap > 0 && !(swa && swa_in_host && !swa_pinned[v])) {
+                if (dcap > 0 && !(swa && swa_in_host && !swa_pinned[v]) && !(kv_vmm && !swa)) {   // the global K/V of the COMPACT elastic pool is not in the slab
                     const size_t elems = (size_t)max_slots * dcap * kInkKVHeads * kInkHeadDim;
                     if (kv_dtype == InkKvDtype::FP16) {
                         kv_bump(elems * sizeof(__half));
@@ -3175,7 +3657,7 @@ struct InkCudaRunner {
                     if (!ok_sw) {
                         ink_alloc_failed(cudaErrorMemoryAllocation, elems, __FILE__, __LINE__);
                     }
-                } else if (use_slab) {
+                } else if (use_slab && !(kv_vmm && !swa)) {
                     if (kv_dtype == InkKvDtype::FP16) {
                         kv_desc[v].k_f16 = reinterpret_cast<__half*>(kv_slice(elems * sizeof(__half)));
                         kv_desc[v].v_f16 = reinterpret_cast<__half*>(kv_slice(elems * sizeof(__half)));
@@ -3246,7 +3728,7 @@ struct InkCudaRunner {
 
         const size_t MB = (size_t)max_batch;
         const size_t sp_cap = std::max<size_t>(std::max<size_t>((size_t)kInkAttnMaxSplits, (size_t)tree_cap * kInkAttnMaxSplits),   // #6671: a tree uses the M == 1 split count
-                                               sm120_cfg(m.primary_gpu).tc_attn ? (size_t)tree_cap * (size_t)(tcattn::splits_dev(m.primary_gpu) + 1) : (size_t)0);   // TC_ATTN: the card's slices + the verify tail per head (85 on a 5090, 18 on a 5060 Ti)
+                                               (sm120_cfg(m.primary_gpu).tc_attn || tc_rule_possible()) ? (size_t)tree_cap * (size_t)(tcattn::splits_dev(m.primary_gpu) + 1) : (size_t)0);   // TC_ATTN: the card's slices + the verify tail per head (85 on a 5090, 18 on a 5060 Ti)
         const size_t x_bf16_elems = m.all_sf4_vram
             ? std::max<size_t>(MB * (size_t)(3 * kInkHidden), 256ull * kInkDsparkInter)
             : (MB * (size_t)std::max(kInkDsparkInter, std::max(kInkQDim, kInkHidden)));
@@ -3405,7 +3887,7 @@ struct InkCudaRunner {
             if (m.man.has_dspark && df2_replaces_dspark(m.path)) {
                 size_t vf_l = 0, vt_l = 0;
                 if (ink_cuda_mem_info(&vf_l, &vt_l, m.primary_gpu) == cudaSuccess)
-                    fp8_later = (df2_total_mib(df2_variant(vt_l < (24ull << 30)), max_slots) + 256ull) << 20;
+                    fp8_later = (df2_total_mib(df2_variant(vt_l < (24ull << 30)), max_slots, df2_planned_rings_here(max_slots, vt_l, m.all_sf4_vram)) + 256ull) << 20;
             }
             fp8_eng.init(m, max_batch, st, fp8_later);
         }
@@ -3588,7 +4070,8 @@ struct InkCudaRunner {
         if (g == 0) return false;
         for (int b = 0; b < kv_vmm_nbuf(); ++b) {
             const uint64_t bytes = (uint64_t)upto_pos * kv_vmm_buf[v][b].bpp;
-            if (!kv_vmm_buf[v][b].r.map_range(0, (int64_t)((bytes + g - 1) / g), [] { return (strata::core::VmmChunk)0; })) return false;
+            if (!kv_vmm_buf[v][b].r.map_range(0, (int64_t)((bytes + g - 1) / g),
+                                              [this] { return m.elastic_sec4.take_donated_chunk(); })) return false;
         }
         return true;
     }
@@ -3612,9 +4095,105 @@ struct InkCudaRunner {
         kv_dev_ctx = cap;
         kv_alloc_ctx = cap;
     }
+    // ---- elastic expert pool: room for the global K/V ----
+    static constexpr size_t kElasticGrowFloor = 256ull << 20;   // free memory the card keeps (the floor the copying K/V growth keeps too)
+    static size_t elastic_free_room(size_t avail_glob) { return avail_glob > kElasticGrowFloor ? avail_glob - kElasticGrowFloor : 0; }
+    // Does a K/V of `ctx` positions fit on the card when the experts the pool may give up are given up?
+    bool elastic_fits_max_ctx(size_t avail_glob, size_t per_pos_glob, int ctx) const {
+        const uint64_t have = (uint64_t)elastic_free_room(avail_glob) + m.elastic_sec4.reclaimable_bytes();
+        return have / std::max<size_t>(1, per_pos_glob) >= (uint64_t)ctx;
+    }
+    // chunks the global K/V still has to map to hold `pos` positions
+    int64_t kv_vmm_missing_chunks(int pos) const {
+        const uint64_t g = strata::core::vmm_granularity();
+        int64_t missing = 0;
+        if (g == 0) return 0;
+        for (int v = 0; v < kInkVisits; ++v) {
+            if (kv_desc[v].is_swa) continue;
+            for (int b = 0; b < kv_vmm_nbuf(); ++b) {
+                const int64_t want_c = (int64_t)(((uint64_t)pos * kv_vmm_buf[v][b].bpp + g - 1) / g);
+                const int64_t cur_c  = kv_vmm_buf[v][b].r.mapped_count();
+                if (want_c > cur_c) missing += want_c - cur_c;
+            }
+        }
+        return missing;
+    }
+    // Room for `pos` positions: the chunks the K/V gave back and what the card has free above the floor first, then the coldest experts. false: not enough.
+    bool elastic_make_room(int pos) {
+        if (!m.elastic_sec4.active()) return true;
+        const uint64_t g = strata::core::vmm_granularity();
+        if (g == 0) return false;
+        int64_t need = kv_vmm_missing_chunks(pos) - (int64_t)m.elastic_sec4.donated_chunk_count();
+        if (need <= 0) return true;
+        // what the card has free above the headroom the guard keeps (on Windows it sees the other programs' memory, the driver's number does not)
+        if (vram_guard.enabled()) {
+            need -= (int64_t)(vram_guard.spare_for_growth() / g);
+        } else {
+            size_t vf = 0, vt = 0;
+            if (ink_cuda_mem_info(&vf, &vt, m.primary_gpu) == cudaSuccess && vf > kElasticGrowFloor) need -= (int64_t)((vf - kElasticGrowFloor) / g);
+        }
+        if (need <= 0) return true;
+        const int64_t got = m.reclaim_experts_for_kv(need, st);
+        if (got > 0) {
+            drop_all_graphs();   // the table of experts and which layers have cold ones changed: the graphs are captured again
+            std::fprintf(stderr, "[InkElastic] %lld chunks (%.1f MiB) of the coldest experts went to the K/V: %zu of %d experts stay on the card, %zu on the host\n",
+                         (long long)got, (double)(got * (int64_t)g) / 1048576.0, m.n_vram_experts, m.man.c.n_phys * m.man.c.n_experts, m.n_host_experts);
+        }
+        return got >= need;
+    }
+    // ---- live VRAM pressure (strata/platform/vram_guard.hpp): another program took memory, or gave it back ----
+    // Shed: idle chunks of the pool first, then the coldest experts, and the chunks go back to the OS. MayReclaim (only for what was shed): the experts come
+    // back into chunks taken from the OS again. Polled on every request for K/V capacity, which the decode loop makes before each step.
+    strata::platform::VramGuard vram_guard;
+    uint64_t elastic_shed_bytes = 0;
+    bool elastic_guard_started = false;
+    void elastic_guard_init() {
+        if (!m.elastic_sec4.active()) return;
+        strata::platform::VramGuardConfig c = strata::platform::make_cuda_config(m.primary_gpu);
+        c.chunk_bytes = strata::core::vmm_granularity();
+        if (m.elastic_compact) { c.low_mib = 96; c.target_mib = 144; c.high_mib = 320; }   // COMPACT starts with ~175 MiB free by design and lazy allocations of the first requests take ~60 MiB of it (117 MiB measured): the general 192 / 352 / 512 shed 350 MiB of experts at the first poll, 128 / 176 / 352 still 160 MiB, and the first request paid the arming (3 GiB pinned host copy, ~3 s: decode 89 -> 38 tok/s on a 128-token reply)
+        if (vram_guard.init(c)) std::fprintf(stderr, "[InkElastic] VRAM guard on: %s (low %llu MiB, target %llu MiB, high %llu MiB)\n", vram_guard.status(),
+                                              (unsigned long long)(vram_guard.low_bytes() >> 20), (unsigned long long)(vram_guard.target_bytes() >> 20), (unsigned long long)(vram_guard.high_bytes() >> 20));
+    }
+    void elastic_guard_poll() {
+        if (!elastic_guard_started) { elastic_guard_started = true; elastic_guard_init(); }
+        if (!vram_guard.enabled() || !m.elastic_sec4.active()) return;
+        const uint64_t g = strata::core::vmm_granularity();
+        if (g == 0) return;
+        const strata::platform::VramAdvice adv = vram_guard.poll(elastic_shed_bytes);
+        if (adv.kind == strata::platform::VramAdvice::Shed) {
+            const int64_t want = (int64_t)(adv.bytes / g);
+            int64_t done = 0;
+            while (done < want && m.elastic_sec4.donated_chunk_count() > 0) { strata::core::vmm_chunk_free(m.elastic_sec4.take_donated_chunk()); ++done; }   // idle chunks first
+            if (done < want) {
+                const int64_t got = m.reclaim_experts_for_kv(want - done, st);
+                for (int64_t i = 0; i < got; ++i) strata::core::vmm_chunk_free(m.elastic_sec4.take_donated_chunk());
+                if (got > 0) drop_all_graphs();
+                done += got;
+            }
+            elastic_shed_bytes += (uint64_t)done * g;
+            vram_guard.report_applied((uint64_t)done * g, 0);
+            std::fprintf(stderr, "[InkElastic] VRAM pressure (headroom %.0f MiB): %.0f MiB of experts / idle chunks went back to the OS (%.0f MiB shed in all)\n",
+                         (double)adv.snap.headroom_bytes / 1048576.0, (double)(done * (int64_t)g) / 1048576.0, (double)elastic_shed_bytes / 1048576.0);
+        } else if (adv.kind == strata::platform::VramAdvice::MayReclaim && elastic_shed_bytes > 0) {
+            const int64_t want = (int64_t)(std::min<uint64_t>(adv.bytes, elastic_shed_bytes) / g);
+            const int64_t got = m.regrow_experts(want, /*allow_os=*/true, st);
+            if (got > 0) drop_all_graphs();
+            elastic_shed_bytes -= std::min<uint64_t>(elastic_shed_bytes, (uint64_t)got * g);
+            vram_guard.report_applied(0, (uint64_t)got * g);
+            if (got > 0) std::fprintf(stderr, "[InkElastic] memory is free again (headroom %.0f MiB): %.0f MiB of experts are back on the card (%.0f MiB still shed)\n",
+                                      (double)adv.snap.headroom_bytes / 1048576.0, (double)(got * (int64_t)g) / 1048576.0, (double)elastic_shed_bytes / 1048576.0);
+        }
+    }
+
     // growth without a copy: map more physical memory behind the same addresses. When even the request itself does not fit the tail goes to host RAM (kv_spill_tail), as before.
     bool kv_vmm_grow(int old_cap, int new_cap, int needed_pos) {
         int target = new_cap;
+        const bool elastic = m.elastic_sec4.active();
+        if (elastic && !elastic_make_room(target)) {
+            const int tight = std::min(max_ctx, ((needed_pos + 255) & ~255));
+            if (tight > old_cap && tight < target && elastic_make_room(tight)) target = tight;
+        }
         if (!kv_vmm_map_all(target)) {
             const int tight = std::min(max_ctx, ((needed_pos + 255) & ~255));
             if (tight > old_cap && tight < target && kv_vmm_map_all(tight)) target = tight;
@@ -3624,10 +4203,40 @@ struct InkCudaRunner {
         std::fprintf(stderr, "[InkCUDA] Elastic global KV grown (virtual memory, no copy): %d -> %d tokens (max_ctx=%d)\n", old_cap, target, max_ctx);
         return true;
     }
+
+    // A conversation ended (the slot is reset) and experts are off the card: the K/V goes back to its start size and the chunks it frees take the experts back.
+    void kv_vmm_trim_and_regrow_experts(int keep_pos = 8192) {
+        if (!kv_vmm || max_slots != 1 || kv_host_ctx > 0 || !m.elastic_sec4.active() || m.elastic_sec4.mapped_chunks() >= m.elastic_sec4.total_chunks()) return;   // nothing left the card: nothing to give back
+        const int target = std::max(256, std::min(kv_dev_ctx, keep_pos));
+        if (target >= kv_dev_ctx) return;
+        const uint64_t g = strata::core::vmm_granularity();
+        if (g == 0) return;
+        cudaSetDevice(m.primary_gpu);
+        cudaDeviceSynchronize();
+        int64_t returned = 0;
+        for (int v = 0; v < kInkVisits; ++v) {
+            if (kv_desc[v].is_swa) continue;
+            for (int b = 0; b < kv_vmm_nbuf(); ++b) {
+                const int64_t keep_c = (int64_t)(((uint64_t)target * kv_vmm_buf[v][b].bpp + g - 1) / g);
+                for (int64_t c = kv_vmm_buf[v][b].r.chunks() - 1; c >= keep_c; --c) {
+                    const strata::core::VmmChunk h = kv_vmm_buf[v][b].r.unmap(c);
+                    if (h != 0) { m.elastic_sec4.donate_chunk(h); ++returned; }
+                }
+            }
+        }
+        kv_vmm_publish(target);
+        if (returned > 0) {
+            const int64_t regrown = m.regrow_experts_from_donated(st);
+            drop_all_graphs();
+            std::fprintf(stderr, "[InkElastic] context ended: K/V back to %d tokens, %lld chunks went back to the experts (%zu on the card, %zu on the host)\n",
+                         target, (long long)regrown, m.n_vram_experts, m.n_host_experts);
+        }
+    }
     // STRATA_INK_KV_PREALLOC=1 (--kv-prealloc): the whole max_ctx is mapped now, so nothing grows at run time and the start-up says whether the context fits. false: it does not.
     bool kv_prealloc_all() {
         if (!kv_vmm || kv_alloc_ctx >= max_ctx) return kv_vmm;
         const int old_cap = kv_alloc_ctx;
+        if (!elastic_make_room(max_ctx)) return false;
         if (!kv_vmm_map_all(max_ctx)) return false;
         kv_vmm_publish(max_ctx);
         std::fprintf(stderr, "[InkCUDA] kv-prealloc: global K/V mapped for the whole context: %d -> %d tokens\n", old_cap, max_ctx);
@@ -3693,6 +4302,7 @@ struct InkCudaRunner {
     }
 
     bool ensure_global_kv_cap(int needed_pos) {
+        if (m.elastic_sec4.active() && max_slots == 1) elastic_guard_poll();   // other programs' memory: shed or take back experts (cheap: one clock read between samples)
         if (elastic_kv.enabled) return elastic_kv.ensure_cap(*this, needed_pos);
         if (needed_pos <= kv_alloc_ctx) return true;
         if (needed_pos > max_ctx) return false;
@@ -3819,6 +4429,9 @@ struct InkCudaRunner {
 
     void reset_slot(int slot) {
         elastic_kv.reset_slot(slot);
+        if (slot == 0 && max_slots == 1 && kv_vmm && m.elastic_sec4.active() && kv_dev_ctx > 8192) {
+            kv_vmm_trim_and_regrow_experts(8192);
+        }
         constexpr int c_off[4] = {0, kInkKVDim, 2 * kInkKVDim, 2 * kInkKVDim + kInkHidden};
         constexpr int c_len[4] = {kInkKVDim, kInkKVDim, kInkHidden, kInkHidden};
         for (int v = 0; v < kInkVisits; ++v) {
@@ -5297,12 +5910,14 @@ struct InkCudaRunner {
                 dim3 gsp(kInkKVHeads, n_sp, M);
                 // fast only (STRATA_INK_SM120_TC_ATTN): tensor-core split-K for the global visits; falls back to the old kernels for K8V8 / K8V4 KV, SWA visits and prefill chunks
                 bool tc_done = false;
-                if (!is_swa && !dpol_short_kv && sm120_cfg(m.primary_gpu).tc_attn && (mode == 2 || (mode == 0 && M <= 16) || mode == 1)) {
+                const bool tc_set = sm120_cfg(m.primary_gpu).tc_attn;
+                const bool tc_by_rule = !tc_set && tc_rule_possible() && mode == 0 && M == 1;   // the 0.2.26 default rule: the one-token step only
+                if (!is_swa && !dpol_short_kv && (tc_set || tc_by_rule) && (mode == 2 || (mode == 0 && M <= 16) || mode == 1)) {
                     const bool deep = (mode == 2 && d_tree_anc32 != nullptr);
                     tc_done = tcattn::launch(st, d_q, d_rel_table, d_sinks, kv_desc[visit], (mode == 1) ? d_slots : nullptr, slot0, d_pos,
                                              (mode == 2) ? d_k : nullptr, (mode == 2) ? d_v : nullptr,
                                              (mode == 2) ? (deep ? d_tree_anc32 : d_tree_anc) : nullptr, (mode == 2) ? d_tree_dep : nullptr,
-                                             deep ? (int)kInkMaxTree : (int)kInkMaxTreeDepth, d_attn_pm, d_attn_pl, d_attn_po, M);
+                                             deep ? (int)kInkMaxTree : (int)kInkMaxTreeDepth, d_attn_pm, d_attn_pl, d_attn_po, M, 0, 0, tcattn::nbuf_cfg(), tcattn::depth_cfg(), tc_by_rule);
                 }
                 if (tc_done) {
                 } else if (mode == 2 && is_swa && M >= 2 && M <= 16 && d_tree_anc32 != nullptr && max_slots == 1 && ink_5090_draftpol_on(m.primary_gpu)) {
@@ -5952,6 +6567,7 @@ struct InkCudaRunner {
         if (!ink_rtx5060ti_cfg(m.primary_gpu).prefill_lm || !sm120::available()) return false;
         if (m.ls_active || m.ep2_active || !m.hybrid.active || m.hybrid.ssd_only || m.hybrid.tier_on) return false;
         if (max_passes_override != 0 || m.n_host_experts == 0) return false;
+        if (m.elastic_compact) return false;   // the elastic pool takes experts from the middle of layers, not whole coda layers: this path streams whole layers only
         const int fhc = first_host_coda_layer();
         return (fhc >= m.man.c.core_end && fhc < m.man.c.n_phys);
     }
@@ -6063,8 +6679,19 @@ struct InkCudaRunner {
 
     bool can_allvram_macro_prefill() const noexcept {
         if (!ink_rtx5060ti_cfg(m.primary_gpu).prefill_lm || !sm120::available()) return false;
-        if (!m.all_sf4_vram || m.ls_active || m.ep2_active || max_passes_override != 0 || m.n_host_experts != 0) return false;
+        if (!m.all_sf4_vram || m.ls_active || m.ep2_active || max_passes_override != 0 || (m.n_host_experts != 0 && !macro_host_pass_ok())) return false;
         return (d_pf_slab != nullptr && d_pf_slab_bytes >= (72ull << 20));
+    }
+    // COMPACT elastic pool: experts that left the card for the K/V are streamed layer by layer inside the macro prefill (macro_host_pass), so a long prompt keeps its
+    // single-sweep speed after the first eviction. Needs the exact lane's staging pair, a pinned host copy and SF4 experts only.
+    bool macro_host_pass_ok() const noexcept {
+        const auto& h = m.hybrid;
+        return m.elastic_compact && m.elastic_compact_sf4_only && m.elastic_armed && h.d_pf_stage[0] && h.d_pf_stage[1] && h.pf_stage_bytes >= (8ull << 20) &&
+               h.sec4_is_pinned && !h.tier_on && !h.ssd_only && !host_macro_off();
+    }
+    static bool host_macro_off() noexcept {   // STRATA_INK_ELASTIC_MACRO_HOST=0: the evicted experts keep the generic chunked prefill (the old behaviour of this lane)
+        const char* e = std::getenv("STRATA_INK_ELASTIC_MACRO_HOST");
+        return e && e[0] == '0';
     }
 
     // Visit-Major All-VRAM Macro-Prefill (W = 2048..4096 tokens per MoE weight sweep -> >15,000-20,000 ppts on 8K+!):
@@ -6243,6 +6870,57 @@ struct InkCudaRunner {
                 const Sm120MoeSel mac_sel = macro_moe_sel(tile_rows);
                 sm120::moe_sf4_gu_tc(m.d_sec4, m.d_experts[ip], tb, opt5060_macro.d_xa_fp4, d_ha_mac, max_tiles, tile_rows, st, &mac_sel);
                 sm120::moe_sf4_dn_tc(m.d_sec4, m.d_experts[ip], tb, d_ha_mac, opt5060_macro.d_tw, d_y_acc, max_tiles, tile_rows, st, /*atomic_reduce=*/true, &mac_sel);
+                if (m.n_host_experts > 0 && m.layer_has_host[ip]) {
+                    // The experts of this layer that left the card (COMPACT elastic pool): the same single W-token sweep, over the host copy streamed through the staging pair
+                    // in chunks of at most 24 MiB. The binning skips every expert whose table entry is tier 2, so each pass counts only the experts of its chunk.
+                    auto& hyb = m.hybrid;
+                    struct HostChunk { std::vector<int> eids; std::vector<size_t> offs; size_t total = 0; };
+                    std::vector<HostChunk> hchunks;
+                    {
+                        HostChunk cur;
+                        size_t used = 0;
+                        const size_t cap = std::min<size_t>(hyb.pf_stage_bytes, 24ull << 20);
+                        for (int e = 0; e < kInkExperts; ++e) {
+                            const auto& hm = hyb.host_meta[(size_t)ip * kInkExperts + e];
+                            if (!hm.body) continue;
+                            const size_t b = (hm.body_bytes + 255ull) & ~255ull;
+                            if (used + b > cap && !cur.eids.empty()) { cur.total = used; hchunks.push_back(std::move(cur)); cur = {}; used = 0; }
+                            cur.eids.push_back(e);
+                            cur.offs.push_back(used);
+                            used += b;
+                        }
+                        if (!cur.eids.empty()) { cur.total = used; hchunks.push_back(std::move(cur)); }
+                    }
+                    auto issue_host_dma = [&](size_t ci, int buf) {
+                        if (hyb.pf_buf_busy[buf]) { INK_CK(cudaEventSynchronize(hyb.pf_ev_done[buf])); hyb.pf_buf_busy[buf] = false; }
+                        const auto& ch = hchunks[ci];
+                        InkExpertDev* he = hyb.h_pf_exp_pin[buf];
+                        for (int e = 0; e < kInkExperts; ++e) { he[e] = {}; he[e].tier = 2; }
+                        for (size_t i = 0; i < ch.eids.size(); ++i) {
+                            const int e = ch.eids[i];
+                            const auto& hm = hyb.host_meta[(size_t)ip * kInkExperts + e];
+                            he[e].body_off = ch.offs[i];
+                            he[e].dn_off   = hm.dn_off;
+                            he[e].gu_code  = hm.gu_code;
+                            he[e].dn_code  = hm.dn_code;
+                            he[e].tier     = 0;
+                            INK_CK(cudaMemcpyAsync(hyb.d_pf_stage[buf] + ch.offs[i], hm.body, hm.body_bytes, cudaMemcpyHostToDevice, hyb.pf_dma_st));
+                        }
+                        INK_CK(cudaMemcpyAsync(hyb.d_pf_exp_tmp[buf], he, (size_t)kInkExperts * sizeof(InkExpertDev), cudaMemcpyHostToDevice, hyb.pf_dma_st));
+                        INK_CK(cudaEventRecord(hyb.pf_ev_dma[buf], hyb.pf_dma_st));
+                    };
+                    if (!hchunks.empty()) issue_host_dma(0, 0);
+                    for (size_t ci = 0; ci < hchunks.size(); ++ci) {
+                        const int buf = (int)(ci & 1);
+                        if (ci + 1 < hchunks.size()) issue_host_dma(ci + 1, 1 - buf);
+                        INK_CK(cudaStreamWaitEvent(st, hyb.pf_ev_dma[buf], 0));
+                        k_ink_moe_bin<<<1, 128, 0, st>>>(hyb.d_pf_exp_tmp[buf], opt5060_macro.d_tidx, W, tile_rows, tb);
+                        sm120::moe_sf4_gu_tc(hyb.d_pf_stage[buf], hyb.d_pf_exp_tmp[buf], tb, opt5060_macro.d_xa_fp4, d_ha_mac, max_tiles, tile_rows, st, &mac_sel);
+                        sm120::moe_sf4_dn_tc(hyb.d_pf_stage[buf], hyb.d_pf_exp_tmp[buf], tb, d_ha_mac, opt5060_macro.d_tw, d_y_acc, max_tiles, tile_rows, st, /*atomic_reduce=*/true, &mac_sel);
+                        INK_CK(cudaEventRecord(hyb.pf_ev_done[buf], st));
+                        hyb.pf_buf_busy[buf] = true;
+                    }
+                }
                 if (prof_prefill) { INK_CK(cudaStreamSynchronize(st)); tm_stepB += mms(tb0, mnow()); }
                 auto tc0 = mnow();
 
@@ -6767,9 +7445,10 @@ struct InkCudaRunner {
     }
 
     // Launch probe for the cold-expert lane (STRATA_INK_EXACT unset): the same short run of decode steps is timed with the CPU lane and with
-    // the card's own copy-in lane (exact), on the placement the loaders made (the tier is paused and learns nothing), and the faster one is kept:
-    // the CPU lane unless the card's copy is clearly (10%) faster, because a CPU lane is the default of this engine and the probe is noisy.
-    // Runs once after the runner exists, before any request; a slot is reset when a request takes it, so the probe leaves no state behind.
+    // the card's own copy-in lane (exact), on the placement the loaders made (the tier is paused and learns nothing). The probe is run three times, alternating the lanes, and the median of
+    // each lane is compared (strata/core/ink_cold_lane.hpp): the exact (copy-in) lane unless the CPU lane is clearly (10%) faster, a tie going to the exact lane. The old rule (one probe per
+    // lane, the CPU lane unless the copy-in lane was 10% faster) kept the CPU lane on a quiet RTX 5070 at a ratio of 0.95 and decoded 11 to 64% slower than the copy-in lane;
+    // STRATA_INK_LANE_PROBE_OLD=1 brings it back. Runs once after the runner exists, before any request; a slot is reset when a request takes it, so the probe leaves no state behind.
     void pick_cold_lane() {
         auto& h = m.hybrid;
         if (h.lane_pref != 0 || !h.active || m.n_host_experts == 0) return;   // forced lane, or nothing is cold
@@ -6797,10 +7476,29 @@ struct InkCudaRunner {
             return ms[ms.size() / 2];
         };
         h.probing = true;
-        const double t_cpu = run_lane(false);
-        const double t_card = run_lane(true);
+        const char* old_env = std::getenv("STRATA_INK_LANE_PROBE_OLD");
+        const bool old_rule = old_env && old_env[0] == '1';
+        std::vector<double> v_cpu, v_card;
+        for (int rep = 0; rep < (old_rule ? 1 : 3); ++rep) {
+            v_cpu.push_back(run_lane(false));
+            v_card.push_back(run_lane(true));
+        }
+        // a noisy lane (its slowest round 25 % over its best) gets three more rounds, once
+        bool noisy = false;
+        if (!old_rule && (strata::core::ink_probe_spread(v_cpu) > 1.25 || strata::core::ink_probe_spread(v_card) > 1.25)) {
+            noisy = true;
+            for (int rep = 0; rep < 3; ++rep) {
+                v_cpu.push_back(run_lane(false));
+                v_card.push_back(run_lane(true));
+            }
+        }
         h.probing = false;
-        const bool exact = t_card < 0.9 * t_cpu;
+        const double t_cpu = strata::core::ink_probe_median(v_cpu);
+        const double t_card = strata::core::ink_probe_median(v_card);
+        // the lane rule compares the best round of each lane (a throttled or busy start only makes readings slower); the old rule keeps its single probe
+        const double b_cpu = old_rule ? t_cpu : strata::core::ink_probe_best(v_cpu);
+        const double b_card = old_rule ? t_card : strata::core::ink_probe_best(v_card);
+        const bool exact = strata::core::ink_cold_lane_exact(b_cpu, b_card, old_rule);
         h.set_lane(exact);
         if (ink_rtx5060ti_cfg(m.primary_gpu).compact_hybrid && !exact && t_cpu > 0.0 && t_card > 0.0 && h.dec_share_user < 0.0) {
             // COMPACT_HYBRID row: the split of the batched cold experts comes from this box's own two lane times (see auto_pcie_share)
@@ -6817,8 +7515,17 @@ struct InkCudaRunner {
         std::fill(h.h_use_batch.begin(), h.h_use_batch.end(), 0.0f);   // the eager copy lane counted its routing here
         if (h.d_trace_n) { INK_CK(cudaMemsetAsync(h.d_trace_n, 0, 4, st)); h.trace_flushed = 0; }
         INK_CK(cudaStreamSynchronize(st));
-        std::fprintf(stderr, "[InkHybrid] cold experts: launch probe (%d decode steps each): CPU lane %.1f ms/token, copy into the card %.1f ms/token -> %s%s\n",
-                     kTimed, t_cpu, t_card, exact ? "copied into the card and computed by its kernels (identical answers wherever an expert lives)"
+        if (!old_rule) {
+            std::string rd_cpu, rd_card;
+            char nb[24];
+            for (double x : v_cpu) { std::snprintf(nb, sizeof(nb), "%s%.1f", rd_cpu.empty() ? "" : " ", x); rd_cpu += nb; }
+            for (double x : v_card) { std::snprintf(nb, sizeof(nb), "%s%.1f", rd_card.empty() ? "" : " ", x); rd_card += nb; }
+            std::fprintf(stderr, "[InkHybrid] cold experts: probe rounds (ms/token) CPU lane [%s], copy lane [%s]; best CPU %.1f / copy %.1f = %.2f (the CPU lane is kept below %.2f)%s\n",
+                         rd_cpu.c_str(), rd_card.c_str(), b_cpu, b_card, b_card > 0.0 ? b_cpu / b_card : 0.0, strata::core::kCpuClearlyFaster,
+                         noisy ? "; a noisy lane, three more rounds were taken" : "");
+        }
+        std::fprintf(stderr, "[InkHybrid] cold experts: launch probe (%d decode steps each, median of %d): CPU lane %.1f ms/token, copy into the card %.1f ms/token -> %s%s\n",
+                     kTimed, (int)v_cpu.size(), t_cpu, t_card, exact ?"copied into the card and computed by its kernels (identical answers wherever an expert lives)"
                                                   : "computed on the CPU where they are (the answer can differ from an all-resident run in rounding)",
                      " (STRATA_INK_EXACT=1 or 0 forces a lane)");
     }

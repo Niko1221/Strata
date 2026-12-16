@@ -517,6 +517,62 @@ sycl::event launch_gemm(sycl::queue& q, const sycl::event* dep, const Item* item
     return launch_gemm_simt<MODE>(q, dep, items, nitems, X, out);
 }
 
+int queue_xmx_mode(const sycl::queue& q) {
+    if (std::getenv("HY4S_NO_XMX") && std::getenv("HY4S_NO_XMX")[0] == '1') return 0;
+    const auto dev = q.get_device();
+    bool has_sg8 = false, has_sg16 = false;
+    for (auto s : dev.get_info<sycl::info::device::sub_group_sizes>()) {
+        if (s == 8) has_sg8 = true;
+        if (s == 16) has_sg16 = true;
+    }
+    const std::string nm = dev.get_info<sycl::info::device::name>();
+    bool is_arc_or_xmx = (nm.find("Arc") != std::string::npos || nm.find("Data Center") != std::string::npos ||
+                          nm.find("A7") != std::string::npos || nm.find("A5") != std::string::npos ||
+                          nm.find("A3") != std::string::npos || nm.find("B5") != std::string::npos ||
+                          nm.find("B6") != std::string::npos || nm.find("B7") != std::string::npos ||
+                          nm.find("Pro B") != std::string::npos ||
+                          nm.find("140V") != std::string::npos || nm.find("130V") != std::string::npos ||
+                          nm.find("Battlemage") != std::string::npos || nm.find("Alchemist") != std::string::npos ||
+                          nm.find("DG2") != std::string::npos || nm.find("BMG") != std::string::npos);
+#if defined(SYCL_EXT_ONEAPI_DEVICE_ARCHITECTURE)
+    try {
+        namespace exp = sycl::ext::oneapi::experimental;
+        const auto a = dev.get_info<exp::info::device::architecture>();
+        if (a == exp::architecture::intel_gpu_acm_g10 || a == exp::architecture::intel_gpu_acm_g11 ||
+            a == exp::architecture::intel_gpu_acm_g12 || a == exp::architecture::intel_gpu_bmg_g21 ||
+            a == exp::architecture::intel_gpu_bmg_g31 || a == exp::architecture::intel_gpu_lnl_m ||
+            a == exp::architecture::intel_gpu_pvc || a == exp::architecture::intel_gpu_pvc_vg) {
+            is_arc_or_xmx = true;
+        }
+    } catch (...) {
+    }
+#endif
+    if (!is_arc_or_xmx) {
+        if (const size_t b = nm.find("[0x"); b != std::string::npos) {
+            const unsigned long id = std::strtoul(nm.c_str() + b + 1, nullptr, 16);
+            if ((id >= 0xE200 && id <= 0xE2FF) || (id >= 0x5690 && id <= 0x56BF) || id == 0x56C0 || id == 0x56C1)
+                is_arc_or_xmx = true;
+        }
+    }
+    if (!is_arc_or_xmx) return 0;
+    if (has_sg8) return 1;
+    if (has_sg16) return 2;
+    return 0;
+}
+
+template <int MODE>
+sycl::event launch_gemm_peer(sycl::queue& q, const sycl::event* dep, const Item* items, int nitems, const half* X, void* out) {
+    const int xmx = queue_xmx_mode(q);
+#ifndef HY4S_DISABLE_SG8
+    if (xmx == 1) return launch_gemm_xmx<MODE>(q, dep, items, nitems, X, out);
+#endif
+#ifdef HY4S_ENABLE_SG16_XMX
+    if (xmx == 2) return launch_gemm_xmx_sg16<MODE>(q, dep, items, nitems, X, out);
+#endif
+    (void)xmx;
+    return launch_gemm_simt<MODE>(q, dep, items, nitems, X, out);
+}
+
 sycl::event launch_gather(sycl::queue& q, const float* z, const int32_t* ptok, half* zg, int P) {
     const size_t n = (size_t)P * K;
     return q.parallel_for(NR((n + 255) / 256, 256), [=](sycl::nd_item<1> it) {
@@ -979,6 +1035,20 @@ void GpuExperts::run(int L, int T, const float* z_dev, const int32_t* idx, const
     I.stats.pairs += P;
     I.stats.calls++;
     I.stats.seconds += now_s() - t_start;
+}
+
+void run_peer_xmx_batch(sycl::queue& q, const float* d_z, const int32_t* d_ptok, half* d_zg,
+                        const PeerXmxItem* d_items, int nitems, int P, half* d_hb, float* d_ye,
+                        const int32_t* d_red, const float* d_pw, float* d_zout, int T) {
+    static_assert(sizeof(PeerXmxItem) == sizeof(Item) && alignof(PeerXmxItem) == alignof(Item),
+                  "PeerXmxItem must match Item layout");
+    if (P > 0 && nitems > 0) {
+        launch_gather(q, d_z, d_ptok, d_zg, P);
+        const Item* items = reinterpret_cast<const Item*>(d_items);
+        launch_gemm_peer<0>(q, nullptr, items, nitems, d_zg, d_hb);
+        launch_gemm_peer<1>(q, nullptr, items, nitems, d_hb, d_ye);
+    }
+    launch_reduce(q, d_ye, d_red, d_pw, d_zout, T);
 }
 
 }  // namespace hy4s

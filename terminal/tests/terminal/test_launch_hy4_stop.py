@@ -11,6 +11,7 @@ import pytest
 from strata_cli.cli import main
 from strata_cli.launch import cmd as C, settings as S
 from strata_cli.launch.runner import Runner, launch_name_of
+from strata_control import engine_component as ec, models
 from tests.terminal.launch_support import HW_12, Home, catalog
 from tests.terminal.test_models import gguf_fixture
 
@@ -53,6 +54,8 @@ def test_a_flag_launch_of_a_hy4_gguf_without_a_name_plans_as_hy4_flash(gguf, tmp
     from strata_cli.launch import catalog as catalog_module
     real_catalog = catalog_module.Catalog                          # a fixed NVIDIA computer, whatever this machine has
     with Home(), contextlib.redirect_stdout(out), \
+            mock.patch.object(ec, "detect_backend", return_value=("cuda", "fixed for the test")), \
+            mock.patch.object(models, "hy4_gguf_runs_here", return_value=True), \
             mock.patch.object(catalog_module, "Catalog", lambda *a, **k: real_catalog(*a, **{**k, "hardware": HW_12})):
         main(["launch", "--family", "hy4-flash", "--model-path", str(gguf), "--engine-path", str(exe), "--pack-path", str(pack),
               "--plan", "--no-tui"])

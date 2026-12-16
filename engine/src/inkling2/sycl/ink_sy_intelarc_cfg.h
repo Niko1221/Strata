@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 
 namespace ink_sycl {
@@ -69,6 +70,14 @@ inline bool env_truthy_arc(const char* name) noexcept {
     return e[0] == '1' || e[0] == 'y' || e[0] == 'Y' || e[0] == 't' || e[0] == 'T';
 }
 
+inline bool b70_turbo_env_requested() noexcept {
+    if (env_truthy_arc("STRATA_INK_B70_TURBO") || env_truthy_arc("STRATA_INK_INTELARC_BMG_FAST")) return true;
+    const char* ts = std::getenv("STRATA_INK_TAIL_SKIP");
+    if (!ts || !ts[0]) return false;
+    // --turbo / --turbo-max in ink_main.cpp sets STRATA_INK_TAIL_SKIP=turbo / turbo-max before backend init
+    return (std::strcmp(ts, "turbo") == 0 || std::strcmp(ts, "turbo-max") == 0 || std::strcmp(ts, "turbo_max") == 0);
+}
+
 inline bool intelarc_env_requested() noexcept {
     return env_truthy_arc("STRATA_INK_INTELARC");
 }
@@ -95,9 +104,10 @@ inline int intelarc_arch_is_battlemage(const sycl::device& dev) {
 #endif
 }
 
-// The fast Intel Arc set (STRATA_INK_INTELARC=1 without _EXACT) is refused on Battlemage in 0.2.23: on a real Arc Pro B70 it lost the GPU (UR_RESULT_ERROR_DEVICE_LOST) on the GGUF files and in the
-// 32-slot run and returned garbage text from the server; only the exact set is verified there. Alchemist keeps the fast set as measured.
+// In default/STRATA_INK_INTELARC=1 runs on Battlemage, keep EXACT mode unless the user explicitly opted into
+// --turbo / --turbo-max / STRATA_INK_B70_TURBO=1 / STRATA_INK_INTELARC_BMG_FAST=1 (VNNI-packed XMX + TDR-safe chunking!).
 inline bool intelarc_fast_refused(bool battlemage, bool exact_requested) noexcept {
+    if (battlemage && b70_turbo_env_requested() && !exact_requested) return false;
     return battlemage && !exact_requested;
 }
 
@@ -110,6 +120,8 @@ inline std::string to_lower_ascii(const std::string& s) {
 inline IntelArcCfg probe_intelarc_card(const sycl::device& dev, int ordinal) {
     IntelArcCfg cfg;
     cfg.requested = intelarc_env_requested();
+    // --turbo (STRATA_INK_TAIL_SKIP=turbo) and STRATA_INK_B70_TURBO=1 switch the Arc fast set on for Battlemage only; other Arc cards keep their old behaviour
+    if (!cfg.requested && b70_turbo_env_requested()) cfg.requested = (intelarc_arch_is_battlemage(dev) == 1);
     cfg.dev_name = dev.get_info<sycl::info::device::name>();
     cfg.vram_bytes = dev.get_info<sycl::info::device::global_mem_size>();
     cfg.eu_count = dev.get_info<sycl::info::device::max_compute_units>();
@@ -192,8 +204,10 @@ inline IntelArcCfg probe_intelarc_card(const sycl::device& dev, int ordinal) {
 
     // Effective prefill chunk sized by real VRAM (with intra-chunk SWA pos&1023 fix!)
     // Kept at 0 (baseline 512) in EXACT mode to guarantee 100% greedy bit-identity vs OFF on 8K+ prompts!
+    // Capped at 4096 on Battlemage (and further capped to 2048 at >128K ctx in backend) to prevent >2s TDR & 32-slot OOM!
     if (cfg.fast) {
-        if (gib >= 28.0) cfg.effective_chunk = 8192;
+        if (cfg.is_bmg) cfg.effective_chunk = (gib >= 20.5) ? 4096 : 2048;
+        else if (gib >= 28.0) cfg.effective_chunk = 8192;
         else if (gib >= 20.5) cfg.effective_chunk = 4096;
         else cfg.effective_chunk = 2048;
     } else {
@@ -213,17 +227,18 @@ inline IntelArcCfg probe_intelarc_card(const sycl::device& dev, int ordinal) {
     cfg.use_vec_lsc_decode = true;
     cfg.use_dflash2 = true;
 
-    // Lossy optimizations strictly gated to FAST mode (!exact), itemized 1-by-1 in HANDOFF.md:
-    //   1. Native SG16 joint_matrix XMX FP16/INT8 DPAS (Battlemage Xe2 only; zero oneMKL; FP16/INT8 input rounding)
-    //   2. Fused 1-byte Q8_ROW dense trunk compaction (quantizes BF16 attn projections to Q8_ROW)
-    //   3. Auto FP8_E4M3 64-token paged KV cache (when --kv auto)
-    //   4. BF16 ShortConv history storage (halves ShortConv footprint)
-    //   5. Larger effective prefill chunk (2048/4096/8192 vs 512) with intra-chunk SWA
+    // Lossy optimizations strictly gated to FAST / --turbo mode (!exact):
     if (cfg.fast) {
         cfg.use_joint_matrix_xmx = cfg.is_bmg && cfg.has_xmx && !env_truthy_arc("STRATA_SYCL_NO_XMX") && !env_truthy_arc("INK_SYCL_NO_XMX");
         cfg.use_q8_trunk = !env_truthy_arc("STRATA_INK_INTELARC_NO_Q8_TRUNK");
-        cfg.use_fp8_kv_auto = !env_truthy_arc("STRATA_INK_INTELARC_NO_FP8_KV");
-        cfg.use_bf16_sconv = !env_truthy_arc("STRATA_INK_INTELARC_NO_BF16_SCONV");
+        // On Battlemage B70 (31.2 GiB), enable Hybrid FP8 Global KV + FP16 SWA-1024 KV automatically at long context in --turbo!
+        if (cfg.is_bmg) {
+            cfg.use_fp8_kv_auto = !env_truthy_arc("STRATA_INK_INTELARC_NO_FP8_KV");
+            cfg.use_bf16_sconv = env_truthy_arc("STRATA_INK_INTELARC_BF16_SCONV");
+        } else {
+            cfg.use_fp8_kv_auto = !env_truthy_arc("STRATA_INK_INTELARC_NO_FP8_KV");
+            cfg.use_bf16_sconv = !env_truthy_arc("STRATA_INK_INTELARC_NO_BF16_SCONV");
+        }
     }
 
     static std::array<bool, 16> logged{};

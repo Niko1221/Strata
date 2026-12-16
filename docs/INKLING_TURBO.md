@@ -16,9 +16,10 @@ cards that hold only part of the model and fetch the rest from RAM or the SSD (8
 | Engine | `strata-inkling --turbo ...` or `STRATA_INK_TAIL_SKIP=turbo` | `strata-inkling --turbo-max ...` or `STRATA_INK_TAIL_SKIP=turbo-max` |
 
 Take the flag away (or set `STRATA_INK_TAIL_SKIP=off`) and the answers are exact again. A value you set yourself in `STRATA_INK_TAIL_SKIP`
-wins over the flag. The Terminal shows a warning when a preset is on. The app does not have a switch for it. Metal, SYCL and CPU builds do
+wins over the flag. The Terminal shows a warning when a preset is on. The app does not have a switch for it. Metal, CPU and SYCL builds on a card other than an Intel Arc Battlemage do
 not have it: the engine says so at the start and the answers stay exact there. On HIP it applies to the one-token and verify-window decode
-(the direct expert path).
+(the direct expert path). On an Intel Arc Battlemage card (Arc Pro B70), `--turbo` turns on the card's fast set instead (Q8 trunk, FP8 hybrid K/V, Quest
+block selection, the tail skip); see [INTEL_ARC.md](INTEL_ARC.md).
 
 ## The two presets
 

@@ -1,0 +1,253 @@
+"""Where a model file comes from when two sources hold the same pinned bytes: the "Download source" setting and the Automatic choice.
+
+Setting (owner 2026-12-04: only files pinned identical by SHA-256 may come from either host, and the choice is the person's):
+
+* ``auto`` (the default): at the start of a download of a file that both Hugging Face and ModelScope hold (Unsloth's Qwen4 GGUFs and the Qwen4
+  draft layer: the files Strata pins by SHA-256, so a copy from either is checked against the same hash) the two are measured for a few seconds
+  and the faster one is used, wherever the PC is (Hugging Face from the US or Spain, ModelScope where it measures faster); the other is the
+  fallback, and a download that crawls or breaks switches to it.  Never silent: the choice and its reason are said.
+* ``huggingface`` / ``modelscope``: that source (ModelScope keeps Hugging Face as its fallback after an error; Hugging Face has none).
+
+Strata's own Qwen4-35B-A3B repo (the ``.strata`` tiers, PLE tables, draft layer, Vision, Loop, tokenizer files; W1-12, 0.2.31) is held by THREE hosts: Hugging Face and ModelScope's two
+sites (www.modelscope.ai, www.modelscope.cn).  data/qwen4-sources.json tags each with its ``site``; ``arrange`` / ``rank`` / ``switch_below`` below order them by the setting:
+huggingface = Hugging Face, then ModelScope; modelscope = the faster ModelScope site (measured), then Hugging Face; auto = all three measured at download time (16 ranged reads each, 1 MiB
+warm-up, 4 s cap, once per run), the fastest first, Hugging Face keeps first place unless another host is 1.25 times faster.  A host whose first byte takes longer than the cap counts as
+"did not answer" (ModelScope's .ai answers a cold range after 12-18 s from most places): it stays in the list as a fallback, last.  Measured 2026-12-13 from five places (the owner PC and four rented
+boxes, see phaseA-tests/notes-ms0231.md): Hugging Face is the fastest almost everywhere; on a box in mainland China www.modelscope.cn gave 110 MB/s against Hugging Face's 18.
+
+Where it is kept: ``download-source.json`` beside the user's settings.json (setup.source_home(): the app's data folder, or %APPDATA%/Strata, ~/.config/strata; never the Control folder, which an update replaces) (``{"download_source": "auto"}``); the app's settings screen and
+``setup.py --set-source`` write it.  Order of precedence: ``--source`` / ``STRATA_SOURCE`` of this run, then the saved setting, then ``auto``.
+
+Nothing here touches the network by itself except ``measure``, which is given the opener (setup's ``_urlopen``: the acquisition rule applies).
+"""
+from __future__ import annotations
+
+import json
+import os
+import threading
+import time
+import urllib.request
+from pathlib import Path
+from typing import Callable
+
+CHOICES = ("auto", "huggingface", "modelscope")
+FILE_NAME = "download-source.json"
+KEY = "download_source"
+
+PROBE_CONNS = 4                 # ranges read side by side (a cold range on Hugging Face's CDN is slow on one connection and fast on several)
+PROBE_BYTES = 8 << 20           # bytes asked of each
+PROBE_CAP_S = 5.0               # seconds a measurement of one source may take at most
+MS_WINS_BY = 1.5                # ModelScope is chosen when it is this many times faster than Hugging Face (Hugging Face stays the default on a tie)
+MIN_RATE = 256 << 10            # bytes/s: a source below this has not answered usefully
+WARM_BYTES = 1 << 20            # bytes each connection reads before its pace is timed: TCP slow start and a cold range's first seconds are not the host's speed
+AUTO_WINS_BY = 1.25             # three hosts (Qwen4 .strata): the first host (Hugging Face) keeps first place unless another is this many times faster
+SWITCH_FRACTION = 0.3           # the first host is left mid-download when its pace falls under this fraction of the next host's measured pace (the 16-connection measurement reads about twice what a download gets, so 0.3 of it is about 0.7 of what the other host would give) ...
+SWITCH_FLOOR = 1 << 20          # ... but never under 1 MiB/s, and only toward a host that was measured at least ...
+SWITCH_WORTH = 2 << 20          # ... this fast
+SWITCH_CAP = 10 << 20           # a download that keeps 10 MB/s is not leaving, whatever the other host measured
+
+
+def settings_path(home: "str | os.PathLike[str]") -> Path:
+    return Path(home) / FILE_NAME
+
+
+def saved(home: "str | os.PathLike[str] | None") -> str | None:
+    """The saved choice, or None (nothing saved, unreadable, or not one of CHOICES)."""
+    if not home:
+        return None
+    try:
+        value = str(json.loads(settings_path(home).read_text(encoding="utf-8")).get(KEY, "")).strip().lower()
+    except (OSError, ValueError, AttributeError):
+        return None
+    return value if value in CHOICES else None
+
+
+def save(home: "str | os.PathLike[str]", value: str) -> Path:
+    """Write the choice (atomically); ValueError for a word that is not one of CHOICES."""
+    word = str(value).strip().lower()
+    word = {"ms": "modelscope", "hf": "huggingface"}.get(word, word)
+    if word not in CHOICES:
+        raise ValueError(f"download source must be one of {', '.join(CHOICES)}, not {value!r}")
+    path = settings_path(home)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps({KEY: word}), encoding="utf-8")
+    os.replace(tmp, path)
+    return path
+
+
+def effective(asked: str | None, home: "str | os.PathLike[str] | None") -> tuple[str, str]:
+    """(choice, where it came from): this run's word (``--source`` / STRATA_SOURCE) first, then the saved setting, then ``auto``."""
+    word = (asked or "").strip().lower()
+    word = {"ms": "modelscope", "hf": "huggingface"}.get(word, word)
+    if word in CHOICES and word != "auto":
+        return word, "this run's --source"
+    if word == "auto":                                  # an explicit "auto" is a choice too: it beats a saved one
+        return "auto", "this run's --source"
+    kept = saved(home)
+    if kept:
+        return kept, "the Download source setting"
+    return "auto", "the default"
+
+
+def measure(url: str, size: int | None, opener: Callable, *, conns: int = PROBE_CONNS, per: int = PROBE_BYTES, cap: float = PROBE_CAP_S,
+            clock: Callable[[], float] = time.monotonic, timeout: float = 12.0, warm: int = WARM_BYTES) -> float | None:
+    """Bytes per second the source gives for `url`: `conns` ranges of `per` bytes read side by side from places spread over the file (not its
+    start: that is what everybody reads and what a CDN has warm), stopped after `cap` seconds.  None when nothing came (no answer, an error,
+    no ranges).  `opener(request, timeout=...)` is setup's ``_urlopen``."""
+    warm = max(0, min(warm, per // 4))                    # (a short range keeps most of its bytes for the timing)
+    span = size if size and size > per * conns * 2 else None
+    offsets = [(span - per) * (i + 1) // (conns + 1) for i in range(conns)] if span else [(256 << 20) * (i + 1) for i in range(conns)]
+    got = [0] * conns
+    first = [None] * conns                                # (time, bytes) of the first block of each connection: the wait for it is the host's latency, not its speed
+    last = [None] * conns                                 # (time, bytes) of the latest block
+    stop = threading.Event()
+    t0 = clock()
+
+    def one(i: int):
+        req = urllib.request.Request(url, headers={"User-Agent": "strata-setup", "Range": f"bytes={offsets[i]}-{offsets[i] + per - 1}"})
+        try:
+            with opener(req, timeout=timeout) as r:
+                if getattr(r, "status", 206) != 206:
+                    return                                # no range support: nothing to learn about speed from this answer
+                while not stop.is_set():
+                    block = r.read(256 << 10)
+                    if not block:
+                        return
+                    got[i] += len(block)
+                    now = clock()
+                    if first[i] is None and got[i] >= warm:      # the pace is timed from here: the first `warm` bytes (slow start, the redirect, a cold range) are not counted
+                        first[i] = (now, got[i])
+                    last[i] = (now, got[i])
+        except Exception:                                 # noqa: BLE001 - a source that fails is a source that did not answer
+            return
+
+    threads = [threading.Thread(target=one, args=(i,), daemon=True) for i in range(conns)]
+    for t in threads:
+        t.start()
+    while any(t.is_alive() for t in threads) and clock() - t0 < cap:
+        time.sleep(0.02)
+    stop.set()
+    elapsed = max(clock() - t0, 1e-3)
+    total = sum(got)
+    if total <= 0:
+        return None
+    # The pace each connection kept once its first block was there (a TLS handshake and a cold range's first byte cost 0.1-3 s on a host that then
+    # runs at 100 MB/s: counting them would rate a fast host by its latency), added up over the connections.  A connection too short to time
+    # counts as its bytes over the whole measurement.
+    rate = 0.0
+    for i in range(conns):
+        if got[i] <= 0:
+            continue
+        if first[i] and last[i] and last[i][0] - first[i][0] >= 0.03 and last[i][1] > first[i][1]:
+            rate += (last[i][1] - first[i][1]) / (last[i][0] - first[i][0])
+        else:
+            rate += got[i] / elapsed
+    return rate
+
+
+def choose(hf_rate: float | None, ms_rate: float | None) -> tuple[str, str]:
+    """("huggingface" | "modelscope", the sentence that says why): ModelScope when it is MS_WINS_BY times faster than Hugging Face or Hugging Face did not
+    answer; Hugging Face otherwise (the default, also when neither answered)."""
+    def mb(x):
+        return f"{x / 1e6:.1f} MB/s"
+    if hf_rate is None or hf_rate < MIN_RATE:
+        if ms_rate is not None and ms_rate >= MIN_RATE:
+            return "modelscope", f"ModelScope {mb(ms_rate)}; Hugging Face " + ("did not answer" if hf_rate is None else f"only {mb(hf_rate)}")
+        return "huggingface", "neither source answered the speed test; Hugging Face is the default"
+    if ms_rate is None or ms_rate < MIN_RATE:
+        return "huggingface", f"Hugging Face {mb(hf_rate)}; ModelScope " + ("did not answer" if ms_rate is None else f"only {mb(ms_rate)}")
+    if ms_rate >= MS_WINS_BY * hf_rate:
+        return "modelscope", f"ModelScope {mb(ms_rate)} vs Hugging Face {mb(hf_rate)}"
+    return "huggingface", f"Hugging Face {mb(hf_rate)} vs ModelScope {mb(ms_rate)}: no clear gain from ModelScope"
+
+
+def rank(rates: dict, static_order: list, home: str | None = None, wins_by: float = AUTO_WINS_BY) -> list:
+    """The hosts of one file, best first, from their measured pace (bytes/s, None = did not answer).  Hosts that answered (MIN_RATE or more) come in
+    the order of their pace; `home` (Hugging Face under Automatic) keeps first place unless the fastest host is `wins_by` times faster; hosts that
+    did not answer come last, in `static_order` (a failed probe is a fluke often enough that they stay as fallbacks).  Nothing measured at all:
+    `static_order` as it is."""
+    good = [s for s in static_order if (rates.get(s) or 0) >= MIN_RATE]
+    rest = [s for s in static_order if s not in good]
+    good.sort(key=lambda s: -rates[s])                      # stable: a tie keeps the static order
+    if home in good and good[0] != home and rates[good[0]] < wins_by * rates[home]:
+        good.remove(home)
+        good.insert(0, home)
+    return good + rest
+
+
+# ---- sources of one repository that more than one host holds (Qwen4 .strata: data/qwen4-sources.json tags each shipped source with its "site") ----
+SITE_HF = "huggingface"
+SITE_MS = "modelscope"          # a site is "huggingface", or "modelscope.<tld>" (modelscope.ai, modelscope.cn, or "modelscope.custom" for MODELSCOPE_ENDPOINT)
+SITE_NAMES = {"huggingface": "Hugging Face", "modelscope.ai": "ModelScope (modelscope.ai)", "modelscope.cn": "ModelScope (modelscope.cn)", "modelscope.custom": "ModelScope (your MODELSCOPE_ENDPOINT)"}
+
+
+def site_of(src: dict) -> str:
+    """The site a source is tagged with, "" for a source nobody tagged (one the person set by hand: it keeps its place, first)."""
+    return str((src or {}).get("site") or "").strip().lower()
+
+
+def is_modelscope(site: str) -> bool:
+    return site.startswith(SITE_MS)
+
+
+def with_endpoint(sources: list, endpoint: str | None) -> list:
+    """MODELSCOPE_ENDPOINT (a ModelScope host chosen on purpose, e.g. https://www.modelscope.cn): the tagged ModelScope sources are replaced by ONE with the
+    same path on that host.  Nothing changes without an endpoint or without a ModelScope source to take the path from."""
+    endpoint = (endpoint or "").strip().rstrip("/")
+    mine = [s for s in sources if is_modelscope(site_of(s))]
+    if not endpoint or not mine:
+        return list(sources)
+    base = str(mine[0].get("base") or "")
+    path = base.split("://", 1)[-1].partition("/")[2]
+    swapped = dict(mine[0], site="modelscope.custom", base=f"{endpoint}/{path}")
+    return [swapped if s is mine[0] else s for s in sources if s is mine[0] or not is_modelscope(site_of(s))]
+
+
+def probe_sites(sources: list, setting: str) -> list:
+    """The sites worth measuring for this setting: Automatic measures every tagged host; ModelScope measures its own sites (when it has more than one:
+    which of them is faster is the only question); Hugging Face measures nothing (its order is fixed, ModelScope after it as the fallback)."""
+    sites = [site_of(s) for s in sources if site_of(s)]
+    if setting == "auto":
+        return sites if len(sites) > 1 else []
+    if setting == "modelscope":
+        ms = [s for s in sites if is_modelscope(s)]
+        return ms if len(ms) > 1 else []
+    return []
+
+
+def arrange(sources: list, setting: str, rates: dict | None = None) -> list:
+    """The sources in the order they are tried: the untagged ones (set by hand) first, in their order; then the tagged hosts.
+    huggingface: Hugging Face, then the ModelScope sites.  modelscope: the ModelScope sites (by measured pace, else as listed), then Hugging Face.
+    auto: every tagged host by measured pace (`rank`; Hugging Face keeps first place unless another is AUTO_WINS_BY times faster); not measured: as listed
+    (Hugging Face first)."""
+    rates = rates or {}
+    custom = [s for s in sources if not site_of(s)]
+    tagged = {site_of(s): s for s in sources if site_of(s)}
+    listed = list(tagged)
+    hf = [s for s in listed if not is_modelscope(s)]
+    ms = [s for s in listed if is_modelscope(s)]
+    if setting == "huggingface":
+        order = hf + ms
+    elif setting == "modelscope":
+        order = rank(rates, ms) + hf
+    else:
+        order = rank(rates, listed, home=SITE_HF)
+    return custom + [tagged[s] for s in order]
+
+
+def switch_below(rates: dict, ordered: list) -> float | None:
+    """The pace (bytes/s) under which a download from `ordered[0]` goes on from the next host: SWITCH_FRACTION of the best pace measured for another host (at least SWITCH_FLOOR, at most
+    SWITCH_CAP: a measurement of a warm CDN reads 300 MB/s where the download gets 40, so a fraction of it alone would leave a healthy host), and only when another host was measured at
+    SWITCH_WORTH or more.  None: no host worth leaving for, so a slow pace is waited out."""
+    others = [rates.get(s) or 0 for s in ordered[1:]]
+    alt = max(others, default=0)
+    return min(SWITCH_CAP, max(SWITCH_FLOOR, SWITCH_FRACTION * alt)) if alt >= SWITCH_WORTH else None
+
+
+def describe(rates: dict, ordered: list, names: dict) -> str:
+    """One line for the Terminal and the app: every host with its measured pace, best first."""
+    def one(s):
+        r = rates.get(s)
+        return f"{names.get(s, s)} " + (f"{r / 1e6:.1f} MB/s" if r and r >= MIN_RATE else "did not answer" if r is None else f"only {r / 1e6:.2f} MB/s")
+    return ", ".join(one(s) for s in ordered)

@@ -14,7 +14,9 @@
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/core/window_wait.hpp"
 #include "strata/kernels/resident_plan_mirror.hpp"
+#include "strata/kernels/ep_kernels.hpp"
 #include "strata/kernels/dp4a.hpp"
+#include "strata/kernels/q8_1_finite.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -27,6 +29,9 @@
 #include <stdexcept>
 #include <thread>
 #include <vector>
+#ifdef OUT
+#undef OUT   // windows.h (via the SYCL headers): the kernels use OUT as a template parameter
+#endif
 
 #ifndef STRATA_PLAN_LOCAL
 #define STRATA_PLAN_LOCAL 1   // 0: the original one-thread plan kernel (A/B)
@@ -306,7 +311,8 @@ __dpct_inline__ void gdn_step_commit_kernel(
 }
 
 // S26 (STRATA_QFUSE=1): the q8_1 image of a 32-column block, written by the warp that holds those columns with
-// native_quantize_q8_1_kernel's quantizer (the same XOR-tree max and sum, d = amax / 127, roundf(x / d), ds = (d, sum)).
+// native_quantize_q8_1_kernel's quantizer (the same XOR-tree max and sum, d = amax / 127, roundf(x / d), ds = (d, sum),
+// and #606's finite scale and sum from q8_1_finite.hpp, as the CUDA gdn_q8_1_store; #7297).
 struct GdnQ81 { sycl::half2 ds; int8_t qs[32]; };
 __dpct_inline__ void gdn_q8_1_store(GdnQ81 *__restrict__ xq, size_t idx,
                                     float xi) {
@@ -334,10 +340,10 @@ __dpct_inline__ void gdn_q8_1_store(GdnQ81 *__restrict__ xq, size_t idx,
         dpct::experimental::permute_sub_group_by_xor(
             0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
             sum, o);
-    const float d = amax / 127.0f;
-    const int8_t q = amax == 0.0f ? 0 : sycl::round(xi / d);
+    const float d = q8_1_finite(amax / 127.0f);   // #606 / #7297, as native_quantize_q8_1_kernel: finite blocks bit for bit
+    const int8_t q = q8_1_quant(xi, d, amax);
     xq[idx / 32].qs[idx % 32] = q;
-    if (idx % 32 == 0) xq[idx / 32].ds = sycl::half2(d, sum);
+    if (idx % 32 == 0) xq[idx / 32].ds = q8_1_ds(d, sum);
 }
 
 template <bool ALL_OUT, bool Q, bool QK_REG = false>
@@ -1330,8 +1336,7 @@ void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, 
     if (cap <= 0) return;
     if (blob_bytes % 16 != 0) { std::fprintf(stderr, "fetch_blobs: blob size must be a multiple of 16\n"); std::exit(1); }
     {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
         strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
             ->submit([&](sycl::handler &cgh) {
@@ -1353,8 +1358,7 @@ void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, 
 
 void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64_t blob_bytes, void* stream) {
     {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
         strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
             ->template parallel_for<dpct_kernel_name<class rebase_ptrs_kernel_436f27>>(
@@ -1370,8 +1374,7 @@ void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64
 
 void add_streams_broadcast(const float* h, const float* e, float* R, int64_t n_embd, int hc, int n_tok, void* stream) {
     {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
         strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
             ->template parallel_for<
@@ -1396,8 +1399,7 @@ void ident_hits(const int32_t* ids, int n, int32_t* slot, int32_t* dst, int32_t*
     Adjust the work-group size if needed.
     */
     {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
         strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
             ->template parallel_for<dpct_kernel_name<class ident_hits_kernel_287489>>(
@@ -1435,8 +1437,7 @@ copy_row_to_first_kernel(const int32_t *__restrict__ row_dev, float *a,
 void copy_row_to_first(const int32_t* row_dev, float* a, int64_t a_n, float* b, int64_t b_n, float* c, int64_t c_n,
                        void* stream) {
     {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
         strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
             ->template parallel_for<
@@ -1454,8 +1455,7 @@ void copy_row_to_first(const int32_t* row_dev, float* a, int64_t a_n, float* b, 
 void mtp_select(const float* R_src, int64_t R_stride, const int32_t* ids, const int32_t* row_dev, float* R_dst,
                 int32_t* tok_dst, int32_t* out, int j, void* stream, const float* probs, float* out_p) {
     {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
         strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
             ->template parallel_for<dpct_kernel_name<class mtp_select_kernel_4611fe>>(
@@ -1471,8 +1471,7 @@ void mtp_select(const float* R_src, int64_t R_stride, const int32_t* ids, const 
 
 void force_token(int32_t* tok, const int32_t* force, int j, void* stream) {
     {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
         strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
             ->template parallel_for<dpct_kernel_name<class force_token_kernel_a9fa72>>(
@@ -1488,8 +1487,7 @@ void gather_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int6
     dpct::queue_ptr s = strata::q_of(stream);
     if (row_bytes % 16 == 0)
     {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
         strata::kprof::kp(s, __FILE__, __func__, __LINE__)->submit([&](sycl::handler &cgh) {
             long long row_bytes_ct1 = row_bytes / 16;
@@ -1506,8 +1504,7 @@ void gather_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int6
         });
     } else if (row_bytes % 4 == 0)
     {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
         strata::kprof::kp(s, __FILE__, __func__, __LINE__)->submit([&](sycl::handler &cgh) {
             long long row_bytes_ct1 = row_bytes / 4;
@@ -1523,8 +1520,7 @@ void gather_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int6
                 });
         });
     } else {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
         strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<
             dpct_kernel_name<class gather_rows_kernel_c5b171, uint8_t>>(
@@ -1540,8 +1536,7 @@ void gather_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int6
 
 void map_ids(int32_t* ids, const int32_t* table, int n, void* stream) {
     {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
         strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
             ->template parallel_for<dpct_kernel_name<class map_ids_kernel_43a113>>(
@@ -1560,8 +1555,7 @@ void row_top_prob(const float* logits, int n_rows, int n_vocab, const int32_t* i
     Adjust the work-group size if needed.
     */
     {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
         strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
             ->template parallel_for<dpct_kernel_name<class row_top_prob_kernel_6adbe2>>(
@@ -1779,13 +1773,13 @@ runtimes. You may need to adjust the code.
         dpct::experimental::permute_sub_group_by_xor(
             0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(), s,
             o);
-    if ((item_ct1.get_local_id(2) & 31) == 0) parts[vt >> 5] = s;
-    /*
-    DPCT1078: Consider replacing memory_order::acq_rel with
-    memory_order::seq_cst for correctness if strong memory order restrictions
-    are needed.
-    */
-    sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::device);
+    // Work-item 0 writes this work-group's parts, then fences and counts, as in argmax_rows: its release before the
+    // count covers its own writes, so parts written by the other sub-groups would not be guaranteed to reach the last
+    // work-group (#7542). The sub-groups' sums go to work-item 0 through local memory.
+    constexpr int kSubs = 1024 / kTopBlocks / 32;   // sub-groups per work-group
+    auto &sub = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[kSubs]>(
+        sycl::ext::oneapi::this_work_item::get_work_group<3>());
+    if ((item_ct1.get_local_id(2) & 31) == 0) sub[item_ct1.get_local_id(2) >> 5] = s;
     /*
     DPCT1065: Consider replacing sycl::nd_item::barrier() with
     sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
@@ -1794,10 +1788,13 @@ runtimes. You may need to adjust the code.
     item_ct1.barrier();
     auto &last = *sycl::ext::oneapi::group_local_memory_for_overwrite<bool>(
         sycl::ext::oneapi::this_work_item::get_work_group<3>());
-    if (item_ct1.get_local_id(2) == 0) last =
-        dpct::atomic_fetch_add<sycl::access::address_space::generic_space>(
-            &rows[row].counter, 1u) ==
-        (unsigned)(item_ct1.get_group_range(2) - 1);
+    if (item_ct1.get_local_id(2) == 0) {
+        const int first = (int) item_ct1.get_group(2) * kSubs;   // vt >> 5 of this work-group's work-item 0
+        for (int w = 0; w < kSubs; ++w) parts[first + w] = sub[w];
+        sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::device);
+        last = dpct::atomic_fetch_add<sycl::access::address_space::generic_space>(&rows[row].counter, 1u) ==
+               (unsigned)(item_ct1.get_group_range(2) - 1);
+    }
     /*
     DPCT1065: Consider replacing sycl::nd_item::barrier() with
     sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
@@ -1827,8 +1824,7 @@ void argmax_rows(const float* logits, int n_rows, int n, void* scratch, int32_t*
     const int nb = std::min(kArgMaxBlocks, std::max(1, (n + 4095) / 4096));
     const int per_block = (n + nb - 1) / nb;
     {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
         strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
             ->template parallel_for<dpct_kernel_name<class argmax_rows_kernel_d5bcf6>>(
@@ -1852,8 +1848,7 @@ void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int3
                         void* stream) {
     if (n_rows <= 0) return;
     {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
         strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
             ->template parallel_for<
@@ -1945,8 +1940,7 @@ __dpct_inline__ void window_ids_kernel(int32_t *steps, int window, int32_t *ids,
 
 void window_ids(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_stride, void* stream) {
     {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
         strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
             ->template parallel_for<dpct_kernel_name<class window_ids_kernel_581536>>(
@@ -1963,8 +1957,7 @@ void window_ids(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_str
 
 void dense_steps(const int32_t* cells, int n, int32_t* steps, void* stream) {
     {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
         strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
             ->template parallel_for<dpct_kernel_name<class dense_steps_kernel_fd7245>>(
@@ -1984,8 +1977,7 @@ void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv
         std::exit(1);
     }
     {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
         strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
             ->template parallel_for<
@@ -2007,8 +1999,7 @@ void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv
 
 void gdn_conv_commit(float* history, const float* qkv, int channels, const int32_t* n_keep, void* stream) {
     {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
         strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
             ->template parallel_for<
@@ -2034,8 +2025,7 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
     dpct::queue_ptr st = strata::q_of(stream);
     switch (n_tok) {
     case 1: {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
         strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<
             dpct_kernel_name<class gdn_ab_multi_kernel_34dcce,
@@ -2049,8 +2039,7 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
             });
     } break;
     case 2: {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
         strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<
             dpct_kernel_name<class gdn_ab_multi_kernel_34dcce,
@@ -2064,8 +2053,7 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
             });
     } break;
     case 3: {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
         strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<
             dpct_kernel_name<class gdn_ab_multi_kernel_34dcce,
@@ -2079,8 +2067,7 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
             });
     } break;
     case 4: {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
         strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<
             dpct_kernel_name<class gdn_ab_multi_kernel_34dcce,
@@ -2094,8 +2081,7 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
             });
     } break;
     case 5: {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
         strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<
             dpct_kernel_name<class gdn_ab_multi_kernel_34dcce,
@@ -2109,8 +2095,7 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
             });
     } break;
     case 6: {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
         strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<
             dpct_kernel_name<class gdn_ab_multi_kernel_34dcce,
@@ -2124,8 +2109,7 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
             });
     } break;
     default: {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
         strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class gdn_ab_multi_kernel_34dcce,
                                           dpct_kernel_scalar<kVerifyMaxT>,
@@ -2145,7 +2129,8 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
 
 void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_channels, const float* gate, const float* beta,
                           const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, bool commit,
-                          void* stream) {
+                          void* stream, bool state_only) {
+    (void) state_only;
     if (groups.n < 1 || groups.n > 8 || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k) {
         std::fprintf(stderr, "gdn_step_norm_groups: invalid arguments\n");
         std::exit(1);
@@ -2205,14 +2190,22 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
         std::exit(1);
     }
     static const bool b60_decode_pool = [] {
-        const char* v=std::getenv("STRATA_PRIVATE_B60_NEXT_POOL");return v && v[0]=='1';
+        const char* v = std::getenv("STRATA_PRIVATE_B60_NEXT_POOL");
+        return v && v[0] == '1';
     }();
+    const bool geom_match = (conv_channels == (int) strata::core::kCompiledGeometry.ssm_conv_channels &&
+                             h_k == (int) strata::core::kCompiledGeometry.ssm_k_heads &&
+                             h_v == (int) strata::core::kCompiledGeometry.ssm_v_heads);
+    const bool b60_ntok_ok = strata::core::kCompiledGeometry.n_embd == 2560
+        ? (n_tok == 2 || n_tok == 4)
+        : (n_tok >= 2 && n_tok <= kVerifyMaxT &&
+           strata::intel_gpu_gen(strata::q_of(stream)->get_device()) == strata::IntelGpuGen::Battlemage);
     if (b60_decode_pool && n_keep==nullptr && t_out_begin==0 && !xq &&
-        conv_channels==10240 && h_k==16 && h_v==48 && eps==1e-6f && (n_tok == 2 || n_tok == 4)) {
+        geom_match && eps==1e-6f && b60_ntok_ok) {
         const unsigned device=dpct::get_device_id(strata::q_of(stream)->get_device());
         static std::atomic<uint64_t> reported{0};
         if(device<8) {
-            const uint64_t bit=uint64_t(1)<<(device*8+unsigned(n_tok));
+            const uint64_t bit=uint64_t(1)<<(device*8+unsigned(n_tok & 7));
             if(!(reported.fetch_or(bit,std::memory_order_relaxed)&bit))
                 std::fprintf(stderr,"[B60_GDN_SPLIT_LOCAL] capture device=%u T=%d\n",device,n_tok);
         }
@@ -2220,9 +2213,10 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
         check("gdn_step_norm_multi");
         return;
     }
-    static const bool qk_reg = strata::bm_default_on("STRATA_GDN_QK_REG", strata::q_of(stream)->get_device(), false);
+    static const bool qk_reg = strata::bm_default_on("STRATA_GDN_QK_REG", strata::q_of(stream)->get_device(),
+                                                     strata::core::kCompiledGeometry.n_embd != 2560);
     if (qk_reg && !xq && !n_keep && t_out_begin == 0 &&
-        h_k == 16 && h_v == 48 && conv_channels == 10240 &&
+        geom_match &&
         strata::intel_gpu_gen(strata::q_of(stream)->get_device()) == strata::IntelGpuGen::Battlemage) {
         static const bool note = [] {
             std::fprintf(stderr, "strata: GDN QK register broadcast enabled (GRF256)\n");
@@ -2230,7 +2224,6 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
         }();
         (void) note;
         auto props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync,
             sycl::ext::intel::experimental::grf_size<256>};
         strata::q_of(stream)->parallel_for<dpct_kernel_name<class gdn_qk_register>>(
             sycl::nd_range<3>(sycl::range(1, RG, (unsigned) h_v * S), sycl::range(1, RG, S)),
@@ -2260,8 +2253,7 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
                                       info::device::max_work_group_size. Adjust the work-group size if
                                       needed.
                                       */
-            auto exp_props = sycl::ext::oneapi::experimental::properties{
-                sycl::ext::oneapi::experimental::use_root_sync};
+            auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
             strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
                 ->template parallel_for<
@@ -2354,8 +2346,7 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
     }();
     if (commit_split && n_keep != nullptr && t_out_begin >= n_tok) {
         {
-            auto exp_props = sycl::ext::oneapi::experimental::properties{
-                sycl::ext::oneapi::experimental::use_root_sync};
+            auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
             strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
                 ->template parallel_for<
@@ -2380,8 +2371,7 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
         info::device::max_work_group_size. Adjust the work-group size if needed.
         */
         if (all_out) {
-            auto exp_props = sycl::ext::oneapi::experimental::properties{
-                sycl::ext::oneapi::experimental::use_root_sync};
+            auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
             strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
                 ->template parallel_for<dpct_kernel_name<
@@ -2401,8 +2391,7 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
         info::device::max_work_group_size. Adjust the work-group size if needed.
         */
         else {
-            auto exp_props = sycl::ext::oneapi::experimental::properties{
-                sycl::ext::oneapi::experimental::use_root_sync};
+            auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
             strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
                 ->template parallel_for<dpct_kernel_name<
@@ -2423,8 +2412,7 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
         the limit. To get the device limit, query
         info::device::max_work_group_size. Adjust the work-group size if needed.
         */
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
         strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
             ->template parallel_for<dpct_kernel_name<
@@ -2443,8 +2431,7 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
         the limit. To get the device limit, query
         info::device::max_work_group_size. Adjust the work-group size if needed.
         */
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
         strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
             ->template parallel_for<dpct_kernel_name<
@@ -2501,7 +2488,13 @@ resident_plan_kernel(const int32_t *__restrict__ ids, int n, int k,
                      const unsigned long long *slot_off, long long blob,
                      int32_t *__restrict__ pl, long long capx, uint32_t *skip,
                      uint32_t ring, const unsigned long long *__restrict__ mir,
-                     volatile uint32_t *plan_err, int32_t *usage) {
+                     volatile uint32_t *plan_err, int32_t *usage,
+                     uint32_t *__restrict__ stats = nullptr,
+                     const int32_t *__restrict__ res_other = nullptr, int ep_role = 0) {
+    // STRATA_MIRROR_STATS: `stats` is this layer's four counters (resident_plan_set_stats) or null: routed entries
+    // served from a VRAM slot, from the host mirror, from neither, and the groups the plan formed
+    using stat_ref = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                                      sycl::access::address_space::global_space>;
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
 auto &s_ids = *sycl::ext::oneapi::group_local_memory_for_overwrite<
     int32_t[kResidentPlanMax]>(
@@ -2521,17 +2514,23 @@ auto &s_ids = *sycl::ext::oneapi::group_local_memory_for_overwrite<
     int32_t eid = -1;
     int32_t slot = -1;
     unsigned long long maddr = 0;   // SYCL port: a host-mirrored expert (not in VRAM): its pinned mirror, read over PCIe
+    bool foreign = false;           // expert parallelism (ep_kernels.hpp): the other card computes this entry
     if (tid < n) {
         eid = ids[tid];
         s_ids[tid] = eid;
-        slot = (eid >= 0 && eid < n_expert) ? res[eid] : -1;
-        if (slot < 0 && eid >= 0 && eid < n_expert && mir != nullptr) maddr = mir[eid];
-        if (usage != nullptr && eid >= 0 && eid < n_expert)   // the adaptive tier's routing counts (device side)
+        const bool in_range = eid >= 0 && eid < n_expert;
+        slot = in_range ? res[eid] : -1;
+        if (usage != nullptr && in_range)   // the adaptive tier's routing counts (device side)
             sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
                              sycl::access::address_space::global_space>(usage[eid]).fetch_add(1);
-        if (slot < 0 && maddr == 0)
+        // card 0 owns what it holds; card 1 owns what card 0 does not hold (`res` is the planning card's own table)
+        if (ep_role == 1 && slot < 0 && in_range) foreign = res_other[eid] >= 0;
+        if (ep_role == 2 && in_range && res_other[eid] >= 0) { foreign = true; slot = -1; }
+        if (slot < 0 && in_range && mir != nullptr && !foreign) maddr = mir[eid];
+        if (slot < 0 && maddr == 0 && !foreign)
             dpct::atomic_fetch_or<sycl::access::address_space::generic_space>(
                 &s_bad, 1);
+        if (stats != nullptr && !foreign) stat_ref(stats[slot >= 0 ? 0 : maddr != 0 ? 1 : 2]).fetch_add(1u);
     }
     item_ct1.barrier(sycl::access::fence_space::local_space);
     if (s_bad) {
@@ -2615,7 +2614,7 @@ auto &s_ids = *sycl::ext::oneapi::group_local_memory_for_overwrite<
                                  : maddr;
         start[grp_idx] = ent_start;
     }
-    if (tid < n) {
+    if (tid < n && !foreign) {
         const int fj_warp = first_j >> 5;
         int fj_tot = s_excl[first_j];
 #pragma unroll
@@ -2627,14 +2626,16 @@ auto &s_ids = *sycl::ext::oneapi::group_local_memory_for_overwrite<
         tok[out_idx] = tid / k;
     }
     if (tid == 0) {
-        int groups = 0;
-        for (int w = 0; w < n_warps; ++w) groups += s_wsum[w];
-        groups &= 0xffff;
-        start[groups] = n;
-        start2[0] = n;
+        int packed = 0;
+        for (int w = 0; w < n_warps; ++w) packed += s_wsum[w];
+        const int groups = packed & 0xffff;
+        const int ents = ep_role != 0 ? (packed >> 16) : n;   // without a peer every entry is in a group
+        start[groups] = ents;
+        start2[0] = ents;
         counts[0] = groups;
-        counts[1] = n;
+        counts[1] = ents;
         counts[2] = 0;
+        if (stats != nullptr) stat_ref(stats[3]).fetch_add((uint32_t) groups);
         if (skip != nullptr) {
             /*
             DPCT1078: Consider replacing memory_order::acq_rel with
@@ -2792,12 +2793,23 @@ bool in_mirror_table(const int32_t* res_layer) {
     if (g_mirror_res == nullptr || res_layer < g_mirror_res) return false;
     return g_mirror_entries <= 0 || res_layer - g_mirror_res < g_mirror_entries;
 }
+// STRATA_MIRROR_STATS: the [n_layers][4] counter buffer and the residency table its layers are found from
+const int32_t* g_stats_res = nullptr;
+uint32_t* g_stats = nullptr;
+long long g_stats_layers = 0;
+long long g_stats_expert = 0;
 }
 void resident_plan_set_mirror(const int32_t* d_res, const unsigned long long* mirror_table, int32_t* usage, long long entries) {
     g_mirror_entries = entries;
     g_usage = usage;
     g_mirror_res = d_res;
     g_mirror_table = mirror_table;
+}
+void resident_plan_set_stats(const int32_t* d_res, uint32_t* stats, long long n_layers, long long n_expert) {
+    g_stats_res = d_res;
+    g_stats = stats;
+    g_stats_layers = n_layers;
+    g_stats_expert = n_expert;
 }
 void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
@@ -2808,9 +2820,13 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
     if (g_usage != nullptr && in_mirror_table(res_layer)) use = g_usage + (res_layer - g_mirror_res);
     static const bool compact = strata::bm_default_on("STRATA_RESIDENT_PLAN_COMPACT", strata::q_of(stream)->get_device(), false);
     const int threads = compact ? std::max(32, ((n_entries + 31) / 32) * 32) : kResidentPlanMax;
+    uint32_t* stats = nullptr;   // STRATA_MIRROR_STATS: this layer's four counters (a fixed address, so baked at capture)
+    if (g_stats != nullptr && g_stats_res != nullptr && g_stats_expert > 0 && res_layer >= g_stats_res) {
+        const long long layer = (long long) (res_layer - g_stats_res) / g_stats_expert;
+        if (layer < g_stats_layers) stats = g_stats + layer * 4;
+    }
     {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
         strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
             ->template parallel_for<dpct_kernel_name<class resident_plan_kernel_db6b7a>>(
@@ -2821,10 +2837,32 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
                     [[sycl::reqd_sub_group_size(32)]] {
                         resident_plan_kernel(
                             ids, n_entries, k, res_layer, n_expert, cache_base,
-                            slot_off, blob, plan, capx, skip, ring, mir, plan_err, use);
+                            slot_off, blob, plan, capx, skip, ring, mir, plan_err, use, stats);
                     });
     }
     check("resident_plan");
+}
+void resident_plan_ep(const int32_t* ids, int n_entries, int k, const int32_t* res0, const int32_t* res1, int role,
+                      int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
+                      int32_t* plan, long long capx, void* stream, uint32_t* plan_err) {
+    const int32_t* own = role == 1 ? res0 : res1;
+    const int32_t* other = role == 1 ? res1 : res0;
+    {
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
+
+        strata::q_of(stream)
+            ->parallel_for<dpct_kernel_name<class resident_plan_ep_kernel>>(
+                sycl::nd_range<3>(sycl::range(1, 1, kResidentPlanMax),
+                                  sycl::range(1, 1, kResidentPlanMax)),
+                exp_props,
+                [=](sycl::nd_item<3> item_ct1)
+                    [[sycl::reqd_sub_group_size(32)]] {
+                        resident_plan_kernel(
+                            ids, n_entries, k, own, n_expert, cache_base,
+                            slot_off, blob, plan, capx, nullptr, 0, nullptr, plan_err, nullptr, nullptr, other, role);
+                    });
+    }
+    check("resident_plan_ep");
 }
 void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream) {
     wait_flag_ge_or(flag, value, skip, stream, nullptr, 0);
@@ -2832,8 +2870,7 @@ void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip,
 void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream, uint32_t* rec, uint32_t site) {
     const uint32_t spin_max = strata::spin_max(*strata::q_of(stream));
     {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
         strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
             ->template parallel_for<
@@ -2849,8 +2886,7 @@ void copy_i32_from_mapped_unless(int32_t* dst, const int32_t* src, long long n, 
                                  void* stream) {
     if (n <= 0) return;
     {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
         strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
             ->template parallel_for<
@@ -2871,8 +2907,7 @@ void copy_or_zero_from_mapped(float* dst, const float* src, long long n, const u
     const bool pair = strata::a770_fast();
     const int blocks = (int) ((n4 + 255) / 256 < 64 ? (n4 + 255) / 256 : 64);
     {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
         strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
             ->template parallel_for<dpct_kernel_name<class copy_or_zero_kernel_5ef081>>(
@@ -2894,8 +2929,7 @@ void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream) {
 void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream, uint32_t* rec, uint32_t site) {
     const uint32_t spin_max = strata::spin_max(*strata::q_of(stream));
     {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
         strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
             ->template parallel_for<dpct_kernel_name<class wait_flag_ge_kernel_d7debf>>(
@@ -2911,8 +2945,7 @@ void embedding_gather_dev(const uint8_t* codes, const float* scales, const float
                           int n_tok, int64_t n, int code_bits, int code_bias, int group_elems, uint64_t row_codes,
                           uint64_t row_groups, float* out, void* stream) {
     {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
         strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
             ->template parallel_for<
@@ -2932,8 +2965,7 @@ void embedding_gather_dev(const uint8_t* codes, const float* scales, const float
 
 void broadcast_streams(const float* x, float* R, int64_t n_embd, int hc, int n_tok, void* stream) {
     {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
         strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
             ->template parallel_for<
@@ -2953,8 +2985,7 @@ void broadcast_streams(const float* x, float* R, int64_t n_embd, int hc, int n_t
 void copy_indexed(float* dst, const float* src, int64_t stride, const int32_t* index, int64_t n, void* stream) {
     const unsigned blocks = (unsigned) ((n + 255) / 256 < 64 ? (n + 255) / 256 : 64);
     {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
         strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
             ->template parallel_for<dpct_kernel_name<class copy_indexed_kernel_b12e23>>(
@@ -3023,17 +3054,15 @@ class B60GdnReadonlySplitLocalNorm;
 void launch_b60_gdn_readonly_split_local(float* state,const float* h,int C,
  const float* gate,const float* beta,const float* z,const float* gamma,float* y,
  int HK,int HV,int T,void* stream){
-  const auto props=sycl::ext::oneapi::experimental::properties{
-   sycl::ext::oneapi::experimental::use_root_sync};
   auto* q=strata::q_of(stream);
-  q->parallel_for<B60GdnReadonlySplitLocal>(
+  strata::kprof::kp(q, __FILE__, __func__, __LINE__)->template parallel_for<B60GdnReadonlySplitLocal>(
    sycl::nd_range<3>(sycl::range<3>(1,4*RG,size_t(HV)*GS_COLS),sycl::range<3>(1,RG,GS_COLS)),
-   props,[=](sycl::nd_item<3>) {
+   [=](sycl::nd_item<3>) {
     b60_gdn_split_local_kernel<true>(state,h,C,gate,beta,y,HK,HV,T,nullptr,0);
    });
-  q->parallel_for<B60GdnReadonlySplitLocalNorm>(
+  strata::kprof::kp(q, __FILE__, __func__, __LINE__)->template parallel_for<B60GdnReadonlySplitLocalNorm>(
    sycl::nd_range<3>(sycl::range<3>(1,T*RG,size_t(HV)*S),sycl::range<3>(1,RG,S)),
-   props,[=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {
+   [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {
     gdn_out_norm_kernel<false>(z,gamma,1e-6f,y,HV,T,nullptr,0,nullptr);
    });
 }

@@ -146,7 +146,8 @@ screens; leave out what you do not care about.
 | `PARALLEL` | requests answered at the same time, 1 to 8 | fitted to the card |
 | `VISION` | `off`, `on` (the model reads pictures), `gpu`, `cpu`; the picture-reader file (about 0.9 GB) is downloaded with the model | `off` |
 | `KV` | conversation memory format: `int8`, `q4_0` (half the memory), `k8v4`, `fp16` | `int8` |
-| `DRAFTING` | which drafter guesses ahead: `auto`, `mtp`, `dflash2` or `off` | `auto` |
+| `DRAFTING` | which drafter guesses ahead: `auto` (uses a drafter that is already in `/data`; a start never downloads one), `mtp` or `dflash2` (named: downloaded once, at the start that asks for it), `off` | `auto` |
+| `LOOP` | Loop (2 steps), Qwen4-35B-A3B only: `on` runs the model's recurrent-depth pass twice per word (the Loop file, 147 MB, is downloaded once); `off` turns it off and clears an earlier `on` from the saved preset. Another family ignores it (one line in the log). Left out: the preset keeps what it has, Off on a first start | `off` |
 | `DRAFT_VOCAB` | which tokens the drafter may guess: `cjk` (with Chinese, Japanese and Korean), `en`, `cyrillic`, `fr`, `latin` or `arabic` (each with English and code) | picked from the container's languages, else `cjk` |
 | `GPU` / `GPUS` | card numbers as the monitor lists them, `0` or `0,1`; empty or `all` = the engine's choice. Changing it later makes the model's run settings again (the files stay) | all that fit |
 | `GPU_ROLES` | a role for each card, `1=main,0=helper` (`main`, `helper`, `off`; cards you do not name are off; not together with `GPU` / `GPUS`). Passed to `launch --gpu-roles`; see [MULTI_GPU.md](MULTI_GPU.md) | none |
