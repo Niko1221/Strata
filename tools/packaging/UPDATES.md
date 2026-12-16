@@ -223,6 +223,15 @@ All signing happens on the release PC, on the finished files.
 `set-app-platform` checks each `.sig` against the public key in `tauri.conf.json` over the exact bytes, so a file signed with another key, or changed after
 signing, stops the release. The Mac dmg is not in `latest.json` (the updater uses `Strata.app.tar.gz`) and needs no Tauri signature; it is downloaded by hand.
 
+### The Windows Intel Qwen4 package (dual-arch from 0.1.79)
+
+The Windows SYCL package of the Qwen4 engine (`strata-q4-lite-<ver>-windows-x86_64-sycl-port`) is AOT with **no SPIR-V fallback**: its manifest `archs` are the whole hardware offer. The Control offers Windows Qwen4 to exactly the cards in `QWEN4_SYCL_WINDOWS_ARCHS` (`strata_control/intel_app.py`), so the release package must be built for the same set or those cards are gated in and then never offered the package. Build it on the Windows Intel box with the default `--aot` (from 0.1.79: `bmg-g31,bmg-g21`; 0.1.78 shipped `bmg-g31` only):
+
+    python tools/packaging/build_sycl_port_windows.py --oneapi C:/oneapi --vcvars "C:/.../VC/Auxiliary/Build/vcvars64.bat" --out RELEASE/shapes
+    # equals --aot bmg-g31,bmg-g21; check the printed package_engine.py line: two --arch flags, both targets
+
+Then the shape-engine flow above: `sign-package`, `pack-engine` (the component's own prefix `strata-q4-lite-` is automatic), one folder of entries, `build-feed --shapes RELEASE/shapes`. If a release ever needs a single-arch Windows package, pass `--aot` explicitly and keep the manifest's `archs` and `QWEN4_SYCL_WINDOWS_ARCHS` in agreement in the same change. The guards: `terminal/tools/test_build_sycl_port_windows.py` (the builder forwards both targets, default included) and `terminal/tests/terminal/test_sycl_windows_package_manifest.py` (the emitted manifest and feed entry advertise both, and a bmg-g21 PC is offered the real package).
+
 ### Symbols (kept from 0.2.22; owner decision 2026-11-25)
 
 Every engine package of a release keeps a **symbol file**: what turns an address from a crash report or a minidump of the user's engine back into a source line.

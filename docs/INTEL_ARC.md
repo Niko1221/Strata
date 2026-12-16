@@ -238,6 +238,15 @@ Running on Windows:
 
 Note: `windows-x86_64-sycl` packages both `strata-engine.exe` (`tools/packaging/build_sycl_windows.py`) and `strata-inkling.exe` natively on Windows 11 without Docker or WSL2. WSL2 with an Arc was also used by an earlier Linux tester, though Linux `setup_intel.py` cannot read `/sys/class/drm` inside WSL2.
 
+### Qwen4-35B-A3B (`strata-q4-lite`) on Windows
+
+The Windows SYCL package of the Qwen4 engine is compiled ahead of time, with no SPIR-V fallback, so it only starts on a card it was
+built for. The 0.1.78 package covers `bmg-g31` (Arc Pro B70 / B65), the cards the maintainers test on. From 0.1.79 the package also
+carries `bmg-g21` (B580 / B570 / B50 / B60): the engine already ran AOT `bmg-g21` on real G21 hardware under Linux (the two B60 rows
+below), and the Windows enablement is community-contributed and **not yet measured on a G21 card on Windows** - first B580 reports
+are welcome under [Reporting a problem](#reporting-a-problem). A-series cards stay on the 0.1.74 package; a card the package does
+not name is never offered it.
+
 ## Reporting a problem
 
 Open an issue with the card, the driver version, the `sycl-ls` output, the oneAPI version, the model and flags, and the engine's

@@ -1,5 +1,6 @@
 """Control 0.1.78, Windows Intel (INT-0178): the Windows SYCL packages of 0.1.78 are built ahead of time for bmg-g31 only (Arc Pro B70 / B65).  A Windows PC with such a card is offered 0.1.78; a PC with an A-series
-card, a B580-class (G21) card or only an integrated GPU keeps the 0.1.74 package and is never offered 0.1.78; Qwen4 on Windows Intel is offered on bmg-g31 cards only and every other card sees the 0.2.29 answer.
+card, a B580-class (G21) card or only an integrated GPU keeps the 0.1.74 package and is never offered 0.1.78; Qwen4 on Windows Intel is offered on the cards of QWEN4_SYCL_WINDOWS_ARCHS only (bmg-g31
+since 0.1.78, bmg-g21 added by Control 0.1.79; the feed-row part of this file still pins the 0.1.78 rows, which stay bmg-g31-only) and every other card sees the 0.2.29 answer.
 Linux (JIT, "intel-arc") is not affected.  The 0.1.74 rows are judged as before (no arch rule for SYCL)."""
 from __future__ import annotations
 
@@ -80,12 +81,16 @@ class DeviceIds(unittest.TestCase):
 
 
 class Qwen4RouteOnWindows(unittest.TestCase):
-    def test_only_a_g31_card_routes_qwen4(self):
+    def test_only_the_gated_cards_route_qwen4(self):
         self.assertTrue(intel_app.route_here("qwen4", "win32", adapters=[adapter(0xe223)]))
         self.assertTrue(intel_app.route_here("qwen4", "win32", adapters=[adapter(0xe222), adapter(0x7d55)]))
-        for dev in (0xe20b, 0xe20c, 0xe212, 0xe221, 0x56a0, 0x56a1, 0x56a5, 0x7d55):
+        for dev in (0xe20b, 0xe20c, 0xe212, 0xe221, 0xe211):          # bmg-g21 (B580 / B570 / B50 / B60), added by Control 0.1.79
+            self.assertTrue(intel_app.route_here("qwen4", "win32", adapters=[adapter(dev)]), hex(dev))
+        for dev in (0x56a0, 0x56a1, 0x56a5, 0x7d55):                  # the A-series and a processor's graphics stay out
             self.assertFalse(intel_app.route_here("qwen4", "win32", adapters=[adapter(dev)]), hex(dev))
         self.assertFalse(intel_app.route_here("qwen4", "win32", adapters=[]))
+        for arch in intel_app.QWEN4_SYCL_WINDOWS_ARCHS:
+            self.assertIn(arch, ("bmg-g31", "bmg-g21"), arch)         # the gate names the architectures the Windows q4_lite package is built for
 
     def test_linux_routes_every_card_and_the_other_families_are_unchanged(self):
         self.assertTrue(intel_app.route_here("qwen4", "linux"))
@@ -102,7 +107,7 @@ class Qwen4RouteOnWindows(unittest.TestCase):
             said.append((msg, hint))
             raise SystemExit(1)
 
-        with mock.patch.object(setup, "fail", fail), mock.patch.object(setup.sys, "platform", "win32"), mock.patch.object(intel_app, "windows_intel_archs", lambda adapters=None: ["bmg-g21"]), \
+        with mock.patch.object(setup, "fail", fail), mock.patch.object(setup.sys, "platform", "win32"), mock.patch.object(intel_app, "windows_intel_archs", lambda adapters=None: ["acm-g10"]), \
                 mock.patch.object(setup, "say", lambda *a, **k: None), mock.patch.object(setup, "step", lambda *a, **k: None):
             with self.assertRaises(SystemExit):
                 setup.intel_control_setup(args)
