@@ -2,6 +2,10 @@
 
     python terminal/tools/kv_api_parity.py --port 11434 --slots 4 --run
 
+Add --vision for two fixed images and follow-ups on all three APIs. Add
+--structured for Chat and Responses JSON object and schema checks. These
+extra cases compare buffered and streamed turns serially after the slot test.
+
 Connects directly to loopback without credentials or redirects. Changes the
 conversation cache and cancels requests. Does not start or configure a server.
 Run separately for each engine configuration. Native logs must establish KV
@@ -10,15 +14,18 @@ HTTP metrics cannot confirm BDONE after cancellation. Pair with the slot
 ownership tests and native traces before claiming engine release ordering.
 """
 import argparse
+import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.client import HTTPConnection
 import json
 from pathlib import Path
+import struct
 import sys
 import threading
 import time
 import uuid
+import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.server_parts.anthropic_api import anthropic_collect
@@ -254,10 +261,98 @@ def check_isolation(route, result, code, markers):
           f'{route} cross-client leakage')
 
 
-def run(client, slots):
+def complete(client, route, body, slow=False):
+    with client.open('/v1/' + route, body) as response:
+        if body['stream']:
+            events = []
+            for event in frames(response):
+                events.append(event)
+                if slow:
+                    time.sleep(.01)
+            reply = assemble(route, events)
+        else:
+            reply = json.load(response)
+    return normalized(route, reply)
+
+
+def paired_text(client, route, body, label):
+    buffered = complete(client, route, body)
+    streamed = dict(body, stream=True)
+    if route == CHAT:
+        streamed['stream_options'] = {'include_usage': True}
+    check(buffered == complete(client, route, streamed), f'{route} {label} SSE/JSON mismatch')
+    text, reasoning, calls, _ = buffered
+    check(text.strip() and not reasoning.strip() and not calls, f'{route} expected plain {label} answer')
+    return text
+
+
+def color_fixture(right):
+    """256 by 128 RGB sample. Only the right-hand pixels change between cases."""
+    def chunk(tag, data):
+        return struct.pack('>I', len(data)) + tag + data + struct.pack('>I', zlib.crc32(tag + data))
+
+    rgb = {'blue': b'\0\0\xff', 'green': b'\0\xff\0'}[right]
+    row = b'\0' + b'\xff\0\0' * 128 + rgb * 128
+    header = struct.pack('>IIBBBBB', 256, 128, 8, 2, 0, 0, 0)
+    png = (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header)
+           + chunk(b'IDAT', zlib.compress(row * 128)) + chunk(b'IEND', b''))
+    return base64.b64encode(png).decode('ascii')
+
+
+def vision_checks(client, model):
+    # Neither the prompt nor the first answer distinguishes the two right halves.
+    # Reusing the wrong image or dropping it from history must fail at least one case.
+    pairs = 0
+    for route in ROUTES:
+        for right in ('blue', 'green'):
+            data = color_fixture(right)
+            url = 'data:image/png;base64,' + data
+            image = {CHAT: dict(type='image_url', image_url={'url': url}),
+                     RESPONSES: dict(type='input_image', image_url=url),
+                     MESSAGES: dict(type='image', source=dict(type='base64', media_type='image/png', data=data))
+                     }[route]
+            question = dict(type='input_text' if route == RESPONSES else 'text',
+                            text='What color is the LEFT half of this picture? Answer with one color word.')
+            body = request(route, model, '', False, 'text')
+            key = 'input' if route == RESPONSES else 'messages'
+            body[key] = [dict(role='user', content=[image, question])]
+            answer = paired_text(client, route, body, 'vision')
+            check(answer.strip().lower() == 'red', f'{route} wrong left color')
+            follow = 'What color is the RIGHT half of that picture? Answer with one color word.'
+            body[key] = body[key] + [dict(role='assistant', content=answer), dict(role='user', content=follow)]
+            second = paired_text(client, route, body, 'vision follow-up')
+            check(second.strip().lower() == right, f'{route} wrong right color, expected {right}')
+            pairs += 2
+    return pairs
+
+
+def structured_checks(client, model):
+    schema = dict(type='object', properties={'code': {'type': 'string'}},
+                  required=['code'], additionalProperties=False)
+    spec = dict(name='record', strict=True, schema=schema)
+    pairs = 0
+    for route in (CHAT, RESPONSES):
+        for kind, code in [('json_object', 'amber-23'), ('json_schema', 'violet-45')]:
+            prompt = f'Return one JSON object with a single field named code and the string value "{code}".'
+            body = request(route, model, prompt, False, 'text')
+            fmt = {'type': kind}
+            if kind == 'json_schema':
+                fmt.update({'json_schema': spec} if route == CHAT else spec)
+            if route == CHAT:
+                body['response_format'] = fmt
+            else:
+                body['text'] = {'format': fmt}
+            text = paired_text(client, route, body, kind)
+            check(json.loads(text) == {'code': code}, f'{route} wrong {kind} object')
+            pairs += 1
+    return pairs
+
+
+def run(client, slots, *, vision=False, structured=False):
     initial = client.metrics()
     check(idle(initial['live']), 'requires an exclusive idle server')
     check((initial['live'].get('parallel') or 1) == slots, 'effective slot count mismatch')
+    check(not vision or initial['engine'].get('images'), 'vision requested but no image reader')
     model = initial['engine']['model']
     markers = [uuid.uuid4().hex[:8] for _ in range(6)]
     cancelled = {phase: uuid.uuid4().hex[:8] for phase in ('reading', 'generating')}
@@ -275,17 +370,7 @@ def run(client, slots):
                       'reason': f'Think about 17 times 29. Then answer with only this code: {code}.'}[mode]
             body = request(route, model, prompt, stream, mode)
         barrier.wait(timeout=10)
-        with client.open('/v1/' + route, body) as response:
-            if stream:
-                events = []
-                for event in frames(response):
-                    events.append(event)
-                    if i == 0:
-                        time.sleep(.01)
-                reply = assemble(route, events)
-            else:
-                reply = json.load(response)
-        result = normalized(route, reply)
+        result = complete(client, route, body, slow=i == 0)
         text, reasoning, calls, _ = result
         check_isolation(route, result, code, all_markers)
         if mode == 'tool':
@@ -315,22 +400,29 @@ def run(client, slots):
             if mode == 'text':
                 history = reference
                 cancellations = [cancel(client, model, phase, marker) for phase, marker in cancelled.items()]
+    extra = {}
+    if vision:
+        extra['vision_pairs'] = vision_checks(client, model)
+    if structured:
+        extra['structured_pairs'] = structured_checks(client, model)
     final = client.metrics()
     check(idle(final['live']), 'requests still active')
     check(final['engine']['gen'] == initial['engine']['gen'], 'engine restarted during test')
-    return {'slots': slots, 'paired_requests': 24, 'cancellations': cancellations}
+    return {'slots': slots, 'paired_requests': 24 + sum(extra.values()), 'cancellations': cancellations, **extra}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--port', type=int, default=11434)
     parser.add_argument('--slots', type=int, choices=(1, 2, 4), default=4)
+    parser.add_argument('--vision', action='store_true', help='also check image inputs and follow-up turns')
+    parser.add_argument('--structured', action='store_true', help='also check JSON objects and schemas')
     parser.add_argument('--run', action='store_true')
     args = parser.parse_args()
     if not args.run:
         print('Dry run. No network traffic. Use --run only on an exclusive local test server.')
         return
-    print(json.dumps(run(Client(args.port), args.slots)))
+    print(json.dumps(run(Client(args.port), args.slots, vision=args.vision, structured=args.structured)))
 
 
 if __name__ == '__main__':

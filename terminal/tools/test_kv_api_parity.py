@@ -1,4 +1,5 @@
 """Offline contract checks against the server's actual event producers."""
+import base64
 import io
 import json
 from contextlib import contextmanager
@@ -9,9 +10,11 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools import kv_api_parity as api
-from serve.frontend import Event, ToolCall
-from serve.responses import Assembler
+from tools.test_png_write import read_png
+from serve.frontend import Event, ToolCall, anthropic_to_messages, images_of, openai_to_messages
+from serve.responses import Assembler, input_messages, text_format
 from serve.server import anthropic_events, openai_chunks
+from serve.structured import prepare_format
 
 
 def events(route, pieces):
@@ -35,6 +38,73 @@ def events(route, pieces):
 
 
 class ApiParity(unittest.TestCase):
+    def test_vision_pairs_replay_the_image_and_answer_on_every_route(self):
+        seen = []
+
+        def complete(client, route, body):
+            if route == api.RESPONSES:
+                messages = input_messages(body)
+            elif route == api.CHAT:
+                messages = openai_to_messages(body)[0]
+            else:
+                messages = anthropic_to_messages(body)[0]
+            image, = images_of(messages)
+            self.assertTrue(image.startswith('data:image/png;base64,'))
+            _, header, pixels = read_png(base64.b64decode(image.split(',', 1)[1], validate=True))
+            self.assertEqual(header[:4], (256, 128, 3, 8))
+            right = {b'\0\0\xff': 'blue', b'\0\xff\0': 'green'}[pixels[-3:]]
+            self.assertEqual(pixels, (b'\xff\0\0' * 128 + pixels[-3:] * 128) * 128)
+            follow = len(messages) == 3
+            if follow:
+                self.assertEqual(messages[1], {'role': 'assistant', 'content': 'Red'})
+                self.assertIn('RIGHT', messages[2]['content'])
+            seen.append((route, right, follow, body['stream']))
+            return (right if follow else 'Red', '', [], (20, 1))
+
+        with patch.object(api, 'complete', complete):
+            self.assertEqual(api.vision_checks(None, 'm'), 12)
+        self.assertCountEqual(seen, [(route, color, follow, stream) for route in api.ROUTES
+                                     for color in ('green', 'blue') for follow in (True, False)
+                                     for stream in (True, False)])
+
+    def test_vision_rejects_missing_reader_stale_image_and_stream_mismatch(self):
+        client = Mock()
+        client.metrics.return_value = {'live': dict(state='idle', parallel=4, queued=0),
+                                       'engine': {'images': False}}
+        with self.assertRaisesRegex(RuntimeError, 'no image reader'):
+            api.run(client, 4, vision=True)
+        client.open.assert_not_called()
+        red, blue = ('red', '', [], (20, 1)), ('blue', '', [], (20, 1))
+        with patch.object(api, 'complete', side_effect=[red, blue]):
+            with self.assertRaisesRegex(RuntimeError, 'SSE/JSON mismatch'):
+                api.vision_checks(None, 'm')
+        with patch.object(api, 'complete', side_effect=[red, red, blue, blue] * 2):
+            with self.assertRaisesRegex(RuntimeError, 'wrong right color, expected green'):
+                api.vision_checks(None, 'm')
+
+    def test_structured_pairs_use_supported_formats_and_check_values(self):
+        seen = []
+
+        def complete(client, route, body):
+            fmt = body['response_format'] if route == api.CHAT else text_format(body)
+            _, validator = prepare_format(fmt, [])
+            kind = fmt['type']
+            if kind == 'json_schema':
+                self.assertTrue(fmt['json_schema']['strict'])
+                self.assertEqual(fmt['json_schema']['schema']['required'], ['code'])
+            seen.append((route, kind, body['stream']))
+            value = {'code': 'amber-23' if kind == 'json_object' else 'violet-45'}
+            self.assertFalse(list(validator.iter_errors(value)))
+            return json.dumps(value), '', [], (30, 9)
+
+        with patch.object(api, 'complete', complete):
+            self.assertEqual(api.structured_checks(None, 'm'), 4)
+        self.assertCountEqual(seen, [(route, kind, stream) for route in (api.CHAT, api.RESPONSES)
+                                     for kind in ('json_object', 'json_schema') for stream in (False, True)])
+        with patch.object(api, 'complete', return_value=('{"code":"wrong"}', '', [], (30, 9))):
+            with self.assertRaisesRegex(RuntimeError, 'wrong json_object'):
+                api.structured_checks(None, 'm')
+
     def test_reasoning_and_text_across_all_protocols(self):
         pieces = [Event('reasoning', 'why'), Event('content', 'te'), Event('content', 'xt')]
         for route in api.ROUTES:
