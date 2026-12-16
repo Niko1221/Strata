@@ -403,6 +403,7 @@ class PreTokenizerType(unittest.TestCase):
         self.assertEqual(ST.pre_tokenizer_kind("qwen35"), "qwen35")
         self.assertEqual(ST.pre_tokenizer_kind("qwen4"), "qwen35")
         self.assertEqual(ST.pre_tokenizer_kind("qwen2"), "qwen2")
+        self.assertEqual(ST.pre_tokenizer_kind("minicpm5"), "minicpm5")
         self.assertEqual(ST.pre_tokenizer_kind(None), "qwen35")
         self.assertEqual(ST.pre_tokenizer_kind(""), "qwen35")
         for p in ("deepseek3", "deepseek-v3", "deepseek-llm", "deepseek41"):
@@ -418,6 +419,18 @@ class PreTokenizerType(unittest.TestCase):
         q2 = ST.Tokenizer(toks, [], None, "qwen2")._split(text)
         self.assertEqual(q35, ["a\u0301", "-"])
         self.assertEqual(q2, ["a", "\u0301-"])
+
+
+    def test_minicpm5_numbers_split_one_to_three_digits(self):
+        # llama.cpp's LLAMA_VOCAB_PRE_TYPE_MINICPM5: digits 1..3 first, the word rule without a digit arm second,
+        # then any remaining digit run.  The first pattern is what makes "1234" become "123","4".
+        toks = ["a", "b", "1", "12", "123", "4", " ", "abc", " ab"]
+        tk = ST.Tokenizer(toks, [], None, "minicpm5")
+        self.assertEqual(tk._split("1234 12 abc"), ["123", "4", " ", "12", " abc"])
+        self.assertEqual(tk._split("x123456"), ["x", "123", "456"])
+        self.assertEqual(tk._split("a1" * 5), ["a", "1", "a", "1", "a", "1", "a", "1", "a", "1"])
+        seq = [ST.regex.compile(x) for x in ST.MINICPM5_PATTERNS]
+        self.assertEqual(tk._split("1234 12 abc"), ST._sequence_findall(seq, "1234 12 abc"))
 
     def test_unknown_types_are_refused_with_the_name(self):
         for p in ("qwen3", "qwen5", "default", "gpt2", "llama-bpe", "joyai-llm", "Qwen35", " qwen35"):
