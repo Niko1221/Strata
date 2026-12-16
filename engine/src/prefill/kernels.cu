@@ -2522,7 +2522,7 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
                 static bool attrs75[64] = {};
                 if (!attrs75[dev]) {
                     cudaFuncSetAttribute(gdn_tc_scan_sm75_kernel<3, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSm75<4>);
-                    cudaFuncSetAttribute(gdn_tc_prep_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcPrepSmem);
+                    cudaFuncSetAttribute(gdn_tc_prep_kernel<3>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcPrepSmem);
                     attrs75[dev] = true;
                 }
                 static bool logged75 = false;
