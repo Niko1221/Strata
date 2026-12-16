@@ -2128,7 +2128,7 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
         }
     }
 #endif
-    if (n_tok >= 9 && n_tok <= 64 && n_in >= 64 && (n_in % 64) == 0 && (n_out % 16) == 0 && n_out >= 64 &&
+    if (n_tok >= 9 && n_tok <= STRATA_VERIFY_MAX_T && n_in >= 64 && (n_in % 64) == 0 && (n_out % 16) == 0 && n_out >= 64 &&
         (reinterpret_cast<uintptr_t>(w) & 3u) == 0 && bf16_tc_enabled()) {
         const cudaStream_t st_tc = (cudaStream_t) stream;
         const unsigned g_tc = (unsigned) ((n_out + 15) / 16);
@@ -2136,7 +2136,17 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
 #if !defined(__HIPCC__) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12000) && (STRATA_VERIFY_MAX_T >= 16)
         const int dsm_ks = bf16_tc_dsm_ks_mode();
         if (dsm_ks > 0 && n_out <= 512 && n_in >= 1024) {
-            dsm_ran = bf16_tc_dsm_ks_dispatch(dsm_ks, x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok, st_tc);
+            if (n_tok <= 64) {
+                dsm_ran = bf16_tc_dsm_ks_dispatch(dsm_ks, x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok, st_tc);
+            } else {
+                bool ok_all = true;
+                for (int t0 = 0; t0 < n_tok && ok_all; t0 += 64) {
+                    const int nt = (n_tok - t0) < 64 ? (n_tok - t0) : 64;
+                    ok_all = bf16_tc_dsm_ks_dispatch(dsm_ks, x + (size_t) t0 * (size_t) ldx, ldx, w,
+                                                     y + (size_t) t0 * (size_t) ldy, ldy, (int) n_in, (int) n_out, nt, st_tc);
+                }
+                dsm_ran = ok_all;
+            }
         }
 #endif
         const bool tc_ks_legacy = !dsm_ran && [] {

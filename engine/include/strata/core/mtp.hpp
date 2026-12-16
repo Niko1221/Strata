@@ -70,6 +70,10 @@ public:
     }
     /// At most this many drafts per round (below max_t - 1): a window longer than the MTP's comes from elsewhere.
     void set_max_drafts(int k) { max_drafts_ = k; }
+    /// STRATA_KQP_PARALLEL=1 lightweight sliding-ring slot MTP: allocate ONLY the slot's sliding-ring QsaState (~1.5 MiB)
+    /// and borrow all execution buffers and head logits from the solo drafter's `draft_slots()` workspace.
+    void set_kv_only_slot(bool on) { kv_only_slot_ = on; }
+    bool kv_only_slot() const { return kv_only_slot_; }
     /// --mtp-hnorm stream (opt-in; before the first draft or prefill): pre_fc_norm_hidden normalizes each
     /// hyper-connection stream on its own, as llama.cpp's qwen4exp MTP graph does, instead of one RMS over all four.
     void set_hnorm_per_stream(bool on) { hnorm_stream_ = on; }
@@ -193,9 +197,9 @@ public:
         float* out_prob = nullptr;        ///< optional host output for draft 0's probability
     };
     /// True when every item meets the preconditions for batched multi-slot drafting; false falls back cleanly to per-slot draft().
-    bool can_draft_slots(const BatchSlotDraft* items, int n_items) const;
-    /// Executes one batched multi-slot draft round (1 draft per slot) on this drafter's stream and workspace.
-    bool draft_slots(const BatchSlotDraft* items, int n_items, std::string& err);
+    bool can_draft_slots(const BatchSlotDraft* items, int n_items, int n_drafts = 1) const;
+    /// Executes one batched multi-slot draft round (`n_drafts` in 1..3 drafts per slot) on this drafter's stream and workspace.
+    bool draft_slots(const BatchSlotDraft* items, int n_items, std::string& err, int n_drafts = 1);
 
     /// COUPLED DRAFT SAMPLING (core/coupled_draft.hpp; STRATA_SPEC_COUPLED=1, set up by bind()): the request's
     /// sampling.  A sampled request (temperature > 0, not greedy) then drafts by SAMPLING with the target's chain and
@@ -300,11 +304,12 @@ private:
     /// the head, the draft and its probability.  Needs row 0's R_, inj_ and mixed_ (its q8_1 rows in xq_).
     bool record_rest(int step_row, cudaStream_t cs, std::string& err);
     // STRATA_BATCH_MTP_FUSED=1: lazy staging, multi-slot front/rest recording, and LRU graph cache
-    bool ensure_batch_mtp_buffers(std::string& err);
+    bool ensure_batch_mtp_buffers(std::string& err, int64_t slot_cap_hint = 0);
     bool record_front_slots(int T, const int32_t* tok_d, const int32_t* step_d, const int32_t* pos_d,
                             const float* Rin_d, QsaState* const* states, cudaStream_t cs, std::string& err);
     bool record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d, QsaState* const* states, cudaStream_t cs,
-                           std::string& err);
+                           std::string& err, int64_t slot_window = -1, int64_t slot_cap = -1, int out_step = 0,
+                           const int32_t* floor_d = nullptr);
     bool capture_batch_slots(const std::vector<uintptr_t>& key, int n_cu, QsaState* const* states_cu, int n_acc,
                              QsaState* const* states_acc, cudaGraphExec_t& out_exec, std::string& err);
     void norm_rope(float* data, const float* gamma, int rows, int cols, const int32_t* p, cudaStream_t cs);
@@ -486,19 +491,22 @@ private:
     int64_t cap_ = 0, attn_scratch_floats_ = 0;
 
     // STRATA_BATCH_MTP_FUSED=1: lazily allocated only on first draft_slots() call (0 B when off)
+    bool kv_only_slot_ = false;
     bool bm_ready_ = false;
     int bm_max_t_ = 0;
     void* bm_arena_ = nullptr;
     float *bm_Rin_cu_ = nullptr, *bm_Rin_acc_ = nullptr;
-    int32_t *bm_tok_ = nullptr, *bm_step_ = nullptr, *bm_pos_ = nullptr;
+    int32_t *bm_tok_ = nullptr, *bm_step_ = nullptr, *bm_pos_ = nullptr, *bm_floor_ = nullptr;
     float *bm_sh_gate_ = nullptr, *bm_sh_up_ = nullptr, *bm_sh_g_ = nullptr;
     uint16_t* bm_x_bf16_ = nullptr;
     float* bm_dummy_inj_ = nullptr;
     float* bm_attn_scratch_ = nullptr;   // optional (<= 32 MiB or STRATA_BATCH_MTP_ATTN_SLOTS=1)
+    int64_t bm_attn_cap_ = 0;
     uint8_t* bm_xq_ = nullptr;           // batch-sized Q8_1 staging for M > 8 (R9700 fused batch MTP)
     int32_t *h_bm_tok_ = nullptr, *m_bm_tok_ = nullptr;
     int32_t *h_bm_step_ = nullptr, *m_bm_step_ = nullptr;
     int32_t *h_bm_pos_ = nullptr, *m_bm_pos_ = nullptr;
+    int32_t *h_bm_floor_ = nullptr, *m_bm_floor_ = nullptr;
     int32_t *h_bm_out_ = nullptr, *m_bm_out_ = nullptr;
     float *h_bm_prob_ = nullptr, *m_bm_prob_ = nullptr;
     std::map<std::vector<uintptr_t>, cudaGraphExec_t> bm_graphs_;
