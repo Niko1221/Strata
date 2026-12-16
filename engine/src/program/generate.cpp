@@ -22759,10 +22759,10 @@ int main(int argc, char** argv) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                         std::printf("BDONE %d %lld nonfinite %.1f\n", b, (long long) sl.produced, ms);
                         sl.active = false;
-                        sl.draft_ready = false;
-                        sl.n_drafts = 0;
                         sl.cached = false;
                         sl.checks.clear();
+                        sl.draft_ready = false;
+                        sl.n_drafts = 0;
                         release_slot_shared_kv(b);
                         nan_flush = true;
                         continue;
