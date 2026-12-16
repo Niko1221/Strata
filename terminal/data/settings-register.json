@@ -4095,7 +4095,7 @@
    "first_commit": "d706f598a5",
    "first_date": "2026-12-07",
    "since": "v0.2.29",
-   "last_commit": "bb9538cbe5",
+   "last_commit": "f5b018b2ec",
    "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "q4lite",
@@ -4290,7 +4290,7 @@
    "first_commit": "d706f598a5",
    "first_date": "2026-12-07",
    "since": "v0.2.29",
-   "last_commit": "bb9538cbe5",
+   "last_commit": "f5b018b2ec",
    "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "core/bw_q4",
@@ -7613,7 +7613,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/dflash2.inc",
-     "line": 915,
+     "line": 917,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -7685,7 +7685,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/dflash2.inc",
-     "line": 429,
+     "line": 431,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -7718,7 +7718,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/dflash2.inc",
-     "line": 429,
+     "line": 431,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -7823,7 +7823,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/dflash2.inc",
-     "line": 432,
+     "line": 434,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -8002,7 +8002,7 @@
     },
     {
      "file": "engine/metal/src/engine/dflash2.inc",
-     "line": 336,
+     "line": 338,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -8115,7 +8115,7 @@
     },
     {
      "file": "engine/metal/src/engine/dflash2.inc",
-     "line": 430,
+     "line": 432,
      "backend": "metal",
      "fn": "getenv"
     },
@@ -8235,7 +8235,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/dflash2.inc",
-     "line": 461,
+     "line": 463,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -8374,7 +8374,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/dflash2.inc",
-     "line": 814,
+     "line": 816,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -8763,25 +8763,25 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/dflash2.inc",
-     "line": 732,
+     "line": 734,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/dflash2.inc",
-     "line": 815,
+     "line": 817,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/dflash2.inc",
-     "line": 933,
+     "line": 935,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/dflash2.inc",
-     "line": 1013,
+     "line": 1015,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -13780,7 +13780,7 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "8ed9a598e8",
+   "last_commit": "f5b018b2ec",
    "last_date": "2026-12-16",
    "status": "default",
    "owner": "prefill",
@@ -14783,7 +14783,7 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "45833c1d69",
+   "last_commit": "f5b018b2ec",
    "last_date": "2026-12-16",
    "status": "default",
    "owner": "core",
@@ -43573,13 +43573,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/dflash2.inc",
-     "line": 325,
+     "line": 327,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/dflash2.inc",
-     "line": 325,
+     "line": 327,
      "backend": "metal",
      "fn": "getenv"
     },
@@ -50830,7 +50830,7 @@
    "first_commit": "cb5333a2d1",
    "first_date": "2026-12-07",
    "since": "v0.2.29",
-   "last_commit": "bb9538cbe5",
+   "last_commit": "f5b018b2ec",
    "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "q4lite",
@@ -50869,7 +50869,7 @@
    "first_commit": "cb5333a2d1",
    "first_date": "2026-12-07",
    "since": "v0.2.29",
-   "last_commit": "bb9538cbe5",
+   "last_commit": "f5b018b2ec",
    "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "q4lite",
@@ -53385,7 +53385,7 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "39920c20e4",
+   "last_commit": "f5b018b2ec",
    "last_date": "2026-12-16",
    "status": "default",
    "owner": "core",
@@ -55808,7 +55808,7 @@
    "first_commit": "83de0012c9",
    "first_date": "2026-12-09",
    "since": "v0.2.32",
-   "last_commit": "8ed9a598e8",
+   "last_commit": "f5b018b2ec",
    "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "prefill",
@@ -62165,7 +62165,7 @@
    "first_commit": "83de0012c9",
    "first_date": "2026-12-09",
    "since": "v0.2.32",
-   "last_commit": "8ed9a598e8",
+   "last_commit": "f5b018b2ec",
    "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "kernels/cuda",
@@ -64155,7 +64155,7 @@
    "first_commit": "ba3f128c55",
    "first_date": "2026-12-08",
    "since": "v0.2.30",
-   "last_commit": "93dba98ec7",
+   "last_commit": "f5b018b2ec",
    "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "q4lite",
@@ -66384,7 +66384,7 @@
    "first_commit": "ba3f128c55",
    "first_date": "2026-12-08",
    "since": "v0.2.30",
-   "last_commit": "86c52ebe8b",
+   "last_commit": "f5b018b2ec",
    "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "q4lite",
@@ -67144,7 +67144,7 @@
    "first_commit": "04bc7e1591",
    "first_date": "2026-12-08",
    "since": "v0.2.30",
-   "last_commit": "93dba98ec7",
+   "last_commit": "f5b018b2ec",
    "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "q4lite",
@@ -69949,7 +69949,7 @@
    "first_commit": "043b2a5154",
    "first_date": "2026-12-13",
    "since": "v0.2.32",
-   "last_commit": "3d5f9a1888",
+   "last_commit": "f5b018b2ec",
    "last_date": "2026-12-16",
    "status": "rollback",
    "owner": "owner-r9700",
@@ -74467,7 +74467,7 @@
    "first_commit": "d889b8a651",
    "first_date": "2026-12-14",
    "since": "v0.2.32",
-   "last_commit": "3d5f9a1888",
+   "last_commit": "f5b018b2ec",
    "last_date": "2026-12-16",
    "status": "research",
    "owner": "owner-r9700",
@@ -74632,7 +74632,7 @@
    "first_commit": "043b2a5154",
    "first_date": "2026-12-13",
    "since": "v0.2.32",
-   "last_commit": "3d5f9a1888",
+   "last_commit": "f5b018b2ec",
    "last_date": "2026-12-16",
    "status": "research",
    "owner": "owner-r9700",
@@ -89040,7 +89040,7 @@
    "first_commit": "a14c910fe6",
    "first_date": "2026-11-21",
    "since": "v0.2.19",
-   "last_commit": "8a19d8ad92",
+   "last_commit": "f5b018b2ec",
    "last_date": "2026-12-16",
    "status": "default",
    "owner": "core",
@@ -89863,7 +89863,7 @@
    "first_commit": "e78cd033ca",
    "first_date": "2026-11-21",
    "since": "v0.2.19",
-   "last_commit": "45833c1d69",
+   "last_commit": "f5b018b2ec",
    "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "kernels/cuda",
