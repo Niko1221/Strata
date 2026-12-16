@@ -1838,10 +1838,15 @@ bool collect_extended_status(const SessionState& ss, const ModelGeometry& g, int
 
 bool commit_extended_rows(SessionState& ss, const ModelGeometry& g, int64_t lo, int64_t hi,
                           const int32_t* step, uint32_t rows, cudaStream_t stream,
-                          const int32_t* commit, int32_t* status, bool batch, std::string& err) {
+                          const int32_t* commit, int32_t* status, bool batch, std::string& err,
+                          const int32_t* tree_path = nullptr) {
     using namespace strata::kernels;
     KvExtCommitLayers layers{};
     const bool grouped = batch && status;  // mapped result implies the stage fits the layer array
+    if (tree_path && !grouped) {
+        err = "verify: missing KVarN tree commit status";
+        return false;
+    }
     for (int64_t j = 0; j < ss.verify_qsa_count(lo, hi, g.qsa_interval); ++j) {
         auto& layer = ss.qsa_states[lo / g.qsa_interval + j];
         if (!layer.extended || (grouped && layers.count >= KvExtStatusSources::capacity)) {
@@ -1858,7 +1863,7 @@ bool commit_extended_rows(SessionState& ss, const ModelGeometry& g, int64_t lo, 
             return false;
         }
     }
-    if (grouped && kv_ext_commit_layers(layers, step, rows, commit, stream) != cudaSuccess) {
+    if (grouped && kv_ext_commit_layers(layers, step, rows, commit, stream, tree_path) != cudaSuccess) {
         err = "verify: extended KV stage commit failed";
         return false;
     }
@@ -3506,6 +3511,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 // STRATA_QSA_SPLIT_ATTN=1: the split tensor-core attention where it applies (int8 KV, sm_80+)
                 static const bool split_attn = [] { const char* v = std::getenv("STRATA_QSA_SPLIT_ATTN"); return v != nullptr && std::atoi(v) != 0; }();
 #if defined(STRATA_HAS_KV_EXT)
+                // The tree selector appends only this node and its ancestors
+                // to historical IDs. Its augmented width is separate from
+                // the history-only step used during selection.
+                if (tree_rec_ && st.extended &&
+                    kv_ext_set_query_steps(st.extended->query, attn_step, cs) != cudaSuccess) {
+                    err = "verify: binding KVarN ancestor selection failed";
+                    return false;
+                }
                 if (st.extended)
                     qsa_ext_decode_batch(qcur_ + tb * NH * HD, st.extended->query, sel_ + (size_t) tb * cap_, cap_, s,
                                          attn_ + tb * NH * HD, attn_scratch_ + (size_t) tb * attn_scratch_floats_, n, cs,
@@ -4549,7 +4562,6 @@ bool Verifier::capture(int T, std::string& err) {
         return false;
     }
     const bool is_tree = active_tree_ != nullptr;
-    if (is_tree && qsa_kv_extended()) { err = "verify: extended KV does not support tree windows"; return false; }
     cudaGraphExec_t& exec_t = is_tree
         ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
         : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
@@ -5238,6 +5250,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #endif
     using namespace strata::kernels;
     const OnDevice on_device(device_);
+    if (extended_tree_pending_) {
+        err = "verify: commit or cancel the previous KVarN tree first";
+        return false;
+    }
     last_batch_ = false;
     split_logits_materialized_ = false;
 #ifdef STRATA_WITH_LOOP
@@ -6098,6 +6114,22 @@ bool Verifier::run_tree(int T, const strata::spec::TreePlan& tree, int64_t pos0,
         err = "verify: run_tree requires a single-GPU verifier";
         return false;
     }
+#if defined(STRATA_HAS_KV_EXT)
+    if (qsa_kv_extended()) {
+        const auto& ext = ss_->qsa_states[ss_->qsa_primary()].extended;
+        if (!ext || !strata::kernels::kv_ext_group_size(ext->binding) || !m_kv_status_ ||
+            ss_->loop_qsa_extra || T > max_t_ || pos0 < 0 || pos0 > ss_->max_cells - T ||
+            strata::kernels::kv_ext_tree_cap(pos0, T, ext->binding.tail_tokens) != T ||
+            strata::spec::ubtree_exact_qsa_cap(pos0, g_->idx_top_k + g_->idx_block - 1, T) != T) {
+            err = "verify: KVarN tree requires an exact single-seal QSA window";
+            return false;
+        }
+        if (!tree.valid_ancestry(T)) {
+            err = "verify: invalid KVarN tree ancestry";
+            return false;
+        }
+    }
+#endif
     if (ss_->ple.ready() &&
         ((ss_->ple.w.key_bf16 == nullptr && ss_->ple.w.key_native_data == nullptr) ||
          ss_->ple.w.value_bf16 == nullptr)) {
@@ -6109,7 +6141,9 @@ bool Verifier::run_tree(int T, const strata::spec::TreePlan& tree, int64_t pos0,
         ~Guard() { slot = nullptr; }
     } g{active_tree_};
     active_tree_ = &tree;
-    return run(T, tree.tok, pos0, pool, user, out, err);
+    if (!run(T, tree.tok, pos0, pool, user, out, err)) return false;
+    extended_tree_pending_ = qsa_kv_extended();
+    return true;
 #endif
 }
 
@@ -6174,7 +6208,15 @@ bool Verifier::capture_commit_tree(std::string& err) {
                 ++qi;
             }
             if (ok && nq > 0) {
-                qsa_tree_compact_kv_layers(kvl, nq, s, d_tree_commit_, cs_);
+#if defined(STRATA_HAS_KV_EXT)
+                if (qsa_kv_extended()) {
+                    // Keep provisional planes untouched. Gather the accepted
+                    // root-to-leaf path directly into chronological ring rows.
+                    ok = commit_extended_rows(ss, g, lb_, le_, step_, (uint32_t) MT, cs_, commit_,
+                                              m_kv_status_, true, err, d_tree_commit_ + 2);
+                } else
+#endif
+                    qsa_tree_compact_kv_layers(kvl, nq, s, d_tree_commit_, cs_);
                 qsa_tree_compact_idx_raw_layers(idx_raw_L_, MT * ID, (int) ID, nq, d_tree_commit_, cs_);
                 native_qsa_indexer_append_steps_layers(idx_raw_L_, MT * ID, commit_ + 2, 1,
                                                        (int) MT, 0, EPS, il, nq, s, mc, rope_scaling(), cs_);
@@ -6214,6 +6256,32 @@ bool Verifier::commit_tree(const int32_t* path, int n_keep, std::string& err) {
     return false;
 #else
     const OnDevice on_device(device_);
+#if defined(STRATA_HAS_KV_EXT)
+    if (qsa_kv_extended()) {
+        if (!extended_tree_pending_) {
+            err = "verify: no KVarN tree awaiting commit";
+            return false;
+        }
+        if (n_keep == 0) {
+            // Tree verification never appends the indexer or mutates GDN.
+            // Discard the provisional frontier, including candidate seals.
+            if (cudaMemsetAsync(commit_, 0, sizeof(int32_t), cs_) != cudaSuccess ||
+                !commit_extended_rows(*ss_, *g_, lb_, le_, step_, last_t_, cs_, commit_,
+                                      m_kv_status_, true, err) ||
+                cudaStreamSynchronize(cs_) != cudaSuccess || !check_kv_status(err)) {
+                if (err.empty()) err = "verify: cancelling KVarN tree failed";
+                return false;
+            }
+            extended_tree_pending_ = false;
+            last_t_ = 0;
+            return true;
+        }
+        if (!strata::spec::TreePlan::valid_path(h_tree_parent_, last_t_, path, n_keep)) {
+            err = "verify: invalid KVarN acceptance path";
+            return false;
+        }
+    }
+#endif
     if (n_keep < 1 || n_keep > last_t_ || n_keep > strata::spec::TreePlan::kMaxT || path == nullptr) {
         err = "verify: tree commit count out of range";
         return false;
@@ -6236,11 +6304,16 @@ bool Verifier::commit_tree(const int32_t* path, int n_keep, std::string& err) {
     }
     // If non-linear path compacted tap_dev_, sync before DFlash2's separate stream reads tap_dev_.
     const bool non_linear_taps = (tap_dev_ != nullptr && !tap_layers_.empty() && path[n_keep - 1] != n_keep - 1);
-    if (!g_commit_async || next_ != nullptr || non_linear_taps) {
+    if (!g_commit_async || next_ != nullptr || non_linear_taps || extended_tree_pending_) {
         const cudaError_t se = cudaStreamSynchronize(cs_);
         if (se != cudaSuccess) {
             err = std::string("verify: tree commit: ") + cudaGetErrorString(se);
             return false;
+        }
+        if (extended_tree_pending_) {
+            if (!check_kv_status(err)) return false;
+            extended_tree_pending_ = false;
+            last_t_ = 0;
         }
     } else {
         const cudaError_t re = cudaEventRecord(commit_done_, cs_);
@@ -6297,6 +6370,11 @@ bool Verifier::commit(int n_keep, std::string& err) {
     return strata::metal_engine::window_commit(metal_, n_keep, err);
 #endif
     const OnDevice on_device(device_);
+    if (extended_tree_pending_) {
+        if (n_keep == 0) return commit_tree(nullptr, 0, err);
+        err = "verify: KVarN tree requires a root-to-leaf path";
+        return false;
+    }
     if (n_keep == 0 && last_t_ > 0 && qsa_kv_extended()) {
         if (!rollback_extended_indexer(*ss_, *g_, lb_, le_, tail_snap_, last_pos0_, last_t_ == 1 && !always_publish_, cs_, err)) return false;
         last_t_ = 0;

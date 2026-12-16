@@ -170,8 +170,9 @@ __global__ void prepare_window(const KvExtDesc* desc, KvExtAppend* append_out, K
     }
 }
 
+template<bool Tree = false>
 __device__ void commit_layer(const KvExtDesc* desc, KvExtCurrent current, const int32_t* steps,
-                             uint32_t max_rows, const int32_t* accepted_rows) {
+                             uint32_t max_rows, const int32_t* accepted_rows, const int32_t* path = nullptr) {
     auto& state = *desc->state;
     if (state.status) return;
     const uint32_t pos = static_cast<uint32_t>(*steps);
@@ -186,7 +187,17 @@ __device__ void commit_layer(const KvExtDesc* desc, KvExtCurrent current, const 
     const KvExtAppend append{pos, pos + count, state.epoch};
     ExactRange range;
     const auto error = exact_range(*desc, append, max_rows, range);
-    if (error != KvExtStatus::Ok || count == 0 || append.end > state.pending_end ||
+    bool invalid_path = false;
+    if constexpr (Tree) {
+        // Host acceptance verifies the parent relation. Check the gather
+        // indices against the actual pending window, not the graph capacity.
+        invalid_path = count > max_rows || count > 8 || path[0] != 0;
+        for (uint32_t i = 0; !invalid_path && i < count; ++i)
+            invalid_path = (i && path[i] <= path[i - 1]) ||
+                static_cast<uint32_t>(path[i]) >= max_rows ||
+                static_cast<uint32_t>(path[i]) >= state.pending_end - pos;
+    }
+    if (error != KvExtStatus::Ok || count == 0 || append.end > state.pending_end || invalid_path ||
         range.sealed_until > state.pending_sealed_until) {
         // The failure path is CTA-uniform. Every lane makes the decision before
         // the designated writer updates status.
@@ -200,7 +211,8 @@ __device__ void commit_layer(const KvExtDesc* desc, KvExtCurrent current, const 
     for (uint32_t i = threadIdx.x; i < copy_rows * vectors; i += blockDim.x) {
         const uint32_t row = i / vectors;
         const uint32_t logical = range.ring_begin + row;
-        const uint64_t source = uint64_t{logical - pos} * vectors + i % vectors;
+        const uint32_t src = Tree ? static_cast<uint32_t>(path[logical - pos]) : logical - pos;
+        const uint64_t source = uint64_t{src} * vectors + i % vectors;
         const uint64_t dest = uint64_t{logical & desc->ring_mask} * vectors + i % vectors;
         reinterpret_cast<uint4*>(desc->k_ring)[dest] =
             reinterpret_cast<const uint4*>(current.k)[source];
@@ -218,9 +230,10 @@ __global__ void commit_window(const KvExtDesc* desc, KvExtCurrent current, const
     commit_layer(desc, current, steps, max_rows, accepted_rows);
 }
 
+template<bool Tree>
 __global__ void commit_layers(const KvExtCommitLayers layers, const int32_t* steps,
-                              uint32_t max_rows, const int32_t* accepted_rows) {
-    commit_layer(layers.desc[blockIdx.x], layers.current[blockIdx.x], steps, max_rows, accepted_rows);
+                              uint32_t max_rows, const int32_t* accepted_rows, const int32_t* path) {
+    commit_layer<Tree>(layers.desc[blockIdx.x], layers.current[blockIdx.x], steps, max_rows, accepted_rows, path);
 }
 
 __global__ void snapshot_indexer(float* tail_copy, const float* tail, uint32_t tail_count,
@@ -443,13 +456,19 @@ cudaError_t kv_ext_commit_window(const KvExtDesc* desc, KvExtCurrent current, co
 }
 
 cudaError_t kv_ext_commit_layers(const KvExtCommitLayers& layers, const int32_t* steps,
-                                 uint32_t max_rows, const int32_t* accepted_rows, cudaStream_t stream) {
+                                 uint32_t max_rows, const int32_t* accepted_rows, cudaStream_t stream,
+                                 const int32_t* tree_path) {
     if (layers.count < 0 || layers.count > KvExtStatusSources::capacity) return cudaErrorInvalidValue;
     if (!layers.count) return cudaSuccess;  // a split with no QSA layers
     if (!steps || !max_rows) return cudaErrorInvalidValue;
     for (int i = 0; i < layers.count; ++i)
         if (!layers.desc[i] || !layers.current[i].k || !layers.current[i].v) return cudaErrorInvalidValue;
-    commit_layers<<<layers.count, max_rows == 1 ? 64 : 128, 0, stream>>>(layers, steps, max_rows, accepted_rows);
+    if (tree_path) {
+        if (!accepted_rows) return cudaErrorInvalidValue;
+        commit_layers<true><<<layers.count, 128, 0, stream>>>(layers, steps, max_rows, accepted_rows, tree_path);
+    } else {
+        commit_layers<false><<<layers.count, max_rows == 1 ? 64 : 128, 0, stream>>>(layers, steps, max_rows, accepted_rows, nullptr);
+    }
     return cudaGetLastError();
 }
 

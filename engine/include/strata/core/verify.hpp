@@ -825,6 +825,7 @@ private:
     cudaGraphExec_t exec_[2][strata::kernels::kVerifyLongT + 1] = {};
     const strata::spec::TreePlan* active_tree_ = nullptr;
     bool tree_rec_ = false;
+    bool extended_tree_pending_ = false;
     bool tree_seq_gdn_ = false;
     cudaGraphExec_t exec_tree_[2][strata::spec::TreePlan::kMaxT + 1] = {};
     cudaGraphExec_t exec_tree_nr_[2][strata::spec::TreePlan::kMaxT + 1] = {};

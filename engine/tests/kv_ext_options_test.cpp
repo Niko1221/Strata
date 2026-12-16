@@ -2,6 +2,7 @@
 #include "strata/kernels/kv_kvarn_stream.hpp"
 #include "strata/hy4flash_gguf/engine.hpp"
 #include "strata/program/kv_options.hpp"
+#include "strata/spec/ubtree.hpp"
 
 #include <cstdio>
 #include <string>
@@ -89,10 +90,84 @@ static int kvarn_rewind_sources() {
     return 0;
 }
 
+static int tree_bounds() {
+    using namespace strata::kernels;
+    using strata::spec::TreePlan;
+    // Positive tail overlays also use extended storage. They must keep the
+    // ordinary DFlash2 adaptive histogram and PCIe admissions.
+    for (auto fmt : {KvExtFormat::Int8, KvExtFormat::Q4_0, KvExtFormat::K8V4}) {
+        KvExtPolicy raw{}, policy{};
+        raw.format = fmt;
+        raw.max_context = 16384;
+        raw.cuda_sm = 86;
+        raw.has_tail = true;
+        raw.tail_tokens = 128;
+        CHECK(kv_ext_validate_policy(raw, policy) == KvExtPolicyError::None);
+        const bool kvarn = kv_ext_is_kvarn(static_cast<uint32_t>(policy.format));
+        CHECK(policy.tail_tokens == 128 && !kvarn);
+        CHECK(!strata::spec::CommittedRoutes::fetch_exclusion(kvarn, 1));
+    }
+    // Every legal tail for the 512K baseline, including exact-only and
+    // zero-tail. Every legal tree start precedes the exact-QSA limit.
+    for (int tail = 0; tail <= 524288; tail += 128) {
+        for (int base = 0; base < 2051; ++base) {
+            const int cap = kv_ext_tree_cap(base, TreePlan::kMaxT, tail);
+            CHECK(cap >= 1 && cap <= TreePlan::kMaxT);
+            const auto before = kv_ext_sealed_until(base, tail, 128);
+            CHECK(kv_ext_sealed_until(base + cap - 1, tail, 128) == before);
+            if (cap < TreePlan::kMaxT) {
+                CHECK(kv_ext_sealed_until(base + cap, tail, 128) == before + 128);
+                CHECK(kv_ext_tree_cap(base + cap, TreePlan::kMaxT, tail) == TreePlan::kMaxT);
+            }
+        }
+    }
+    TreePlan tree{};
+    tree.T = 5;
+    tree.parent[0] = -1;
+    tree.parent[3] = 1;
+    tree.parent[4] = 2;
+    for (int i = 1; i < tree.T; ++i) {
+        const int p = tree.parent[i];
+        tree.depth[i] = tree.depth[p] + 1;
+        tree.anc_mask[i] = tree.anc_mask[p] | (1u << p);
+    }
+    CHECK(tree.valid_ancestry(5));
+    const int32_t accepted[]{0, 2, 4}, sibling[]{0, 1, 4}, repeated[]{0, 2, 2};
+    CHECK(TreePlan::valid_path(tree.parent, 5, accepted, 3));
+    CHECK(!TreePlan::valid_path(tree.parent, 4, accepted, 3));
+    CHECK(!TreePlan::valid_path(tree.parent, 5, sibling, 3));
+    CHECK(!TreePlan::valid_path(tree.parent, 5, repeated, 3));
+    strata::spec::CommittedRoutes routes(2);
+    std::vector<float> counts(10);
+    const int32_t ids[]{1, 2, 4, 3, 1, 2, 4, 3, 2, 0};
+    routes.append(1, ids, 4);
+    CHECK(!routes.credit(counts, 5, 2, 5, accepted, 3));
+    routes.append(1, ids + 4, 6);
+    CHECK(!routes.credit(counts, 5, 2, 5, repeated, 3));
+    CHECK(routes.credit(counts, 5, 2, 5, accepted, 3));
+    CHECK(counts == std::vector<float>({0,0,0,0,0, 1,2,3,0,0}));
+    // Siblings 1 and 3 both route experts 3 and 4. Counting even one
+    // speculative visit could evict a cold expert at the default threshold.
+    for (int mode : {1, 2}) {
+        CHECK(routes.fetch_exclusion(true, mode) != nullptr);
+        CHECK(routes.fetch_exclusion(false, mode) == nullptr);
+        CHECK(counts[8] == 0 && counts[9] == 0);
+    }
+    CHECK(routes.fetch_exclusion(true, 0) == nullptr);
+    routes.reset();
+    routes.append(0, ids, 4);
+    CHECK(routes.credit(counts, 5, 2, 2, nullptr, 1));
+    CHECK(counts == std::vector<float>({0,1,1,0,0, 1,2,3,0,0}));
+    tree.anc_mask[4] |= 1u << 1;
+    CHECK(!tree.valid_ancestry(5) && tree.valid_ancestry(4));
+    return 0;
+}
+
 int main() {
     using namespace strata::kernels;
     using strata::program::extended_kv_option;
     CHECK(kvarn_policy_and_layout() == 0);
+    CHECK(tree_bounds() == 0);
     CHECK(kvarn_rewind_sources() == 0);
     for (const std::string name : {"--k", "--v", "--kv-tail", "--kv-tail-tokens", "--kv-kvarn-iters", "--dump-follow-logits"}) {
         CHECK(extended_kv_option(name) == name);

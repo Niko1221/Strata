@@ -119,6 +119,17 @@ STRATA_KV_HD constexpr uint32_t kv_ext_sealed_until(uint32_t end, uint32_t tail,
     return group ? (kv_ext_sub(end, tail) / group) * group : 0;
 }
 
+// Tree nodes use distinct temporary cells pos0 + node and RoPE positions
+// pos0 + depth. Keep all queries within one seal interval so classifying
+// by either position sees exactly the same historical records. Recompute
+// this bound after every acceptance, independently of the draft policy.
+constexpr int kv_ext_tree_cap(int64_t pos0, int available, uint32_t tail) {
+    if (pos0 < 0 || available < 1) return 0;
+    const int64_t room = pos0 < tail ? int64_t{tail} - pos0 + kKvExtGroupTokens :
+        kKvExtGroupTokens - (pos0 - tail) % kKvExtGroupTokens;
+    return room < available ? static_cast<int>(room) : available;
+}
+
 STRATA_KV_HD constexpr uint32_t kv_ext_retained_lower_bound(uint32_t end, uint32_t tail,
                                                            uint32_t rewind, uint32_t group) {
     if (group) return kv_ext_sealed_until(kv_ext_sub(end, rewind), tail, group);
@@ -337,8 +348,11 @@ struct KvExtCommitLayers {
     KvExtCurrent current[KvExtStatusSources::capacity]{};
     int count = 0;
 };
+// An optional validated tree path selects the provisional rows to publish
+// in chronological order. A zero accepted count cancels the whole window.
 cudaError_t kv_ext_commit_layers(const KvExtCommitLayers& layers, const int32_t* steps,
-                                 uint32_t max_rows, const int32_t* accepted_rows, cudaStream_t stream);
+                                 uint32_t max_rows, const int32_t* accepted_rows, cudaStream_t stream,
+                                 const int32_t* tree_path = nullptr);
 // ring_capacity is a launch bound only. The validated range on device remains
 // authoritative and the copy loop strides across any remaining rows.
 cudaError_t kv_ext_commit_exact_host(const KvExtDesc* desc, KvExtAppend append, KvExtCurrent current,

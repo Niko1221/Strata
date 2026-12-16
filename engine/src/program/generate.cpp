@@ -1696,6 +1696,7 @@ bool parse_i64_list(const char* s, std::vector<int64_t>& out, std::string& err) 
 /// The pool's adapter plus the wall-clock it spent, so the report can say how much of the token was the CPU.
 struct Drive {
     strata::core::ExpertDispatch d;
+    strata::spec::CommittedRoutes* committed_routes = nullptr;
     double cpu_ms = 0;
     int64_t calls = 0;
     /// THE ROUTING TRACE, which is P0.S8 and a stated prerequisite of Phase 3.  `drive_pool` is called once
@@ -1744,6 +1745,7 @@ void drive_pool_multi_impl(void* user, const float* x_f, const int32_t* ids, int
                            int64_t layer, strata::kernels::cpu::NativeArithmetic arithmetic) {
     Drive* t = (Drive*) user;
     t->d.layers = layer;
+    if (t->committed_routes) t->committed_routes->append(layer, ids, n_tok * k);
     const Clock::time_point a = Clock::now();
     strata::core::expert_pool_dispatch_multi(t->d, x_f, ids, n_tok, k, out, arithmetic);
     t->cpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - a).count();
@@ -5511,6 +5513,29 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: --kv %s: %s\n", o.kv.c_str(), why);
         return 2;
     }
+    const bool kvarn_target = strata::kernels::kv_ext_is_kvarn(static_cast<uint32_t>(kv_policy.format));
+    const bool kvarn_tree = kv_routes.tree_verify && kvarn_target;
+    if (kvarn_tree) {
+#if defined(STRATA_HAS_KV_EXT) && defined(STRATA_HAVE_DFLASH2)
+        const int mode = std::atoi(std::getenv("STRATA_UBTREE"));
+        const char* cycle = std::getenv("STRATA_SPEC_T_CYCLE");
+        if (mode != 4 && cycle && cycle[0]) {
+            std::fprintf(stderr, "strata generate: STRATA_SPEC_T_CYCLE overrides KVarN UBTree branch selection\n");
+            return 2;
+        }
+        if (mode < 1 || mode > 4 || o.serve || !split_devs.empty() || !o.greedy ||
+            o.spec < 2 || o.draft_cap == 1 || o.mtp_max_t == 1 ||
+            o.draft != "dflash2" || o.draft_auto || o.draft_model.empty() ||
+            o.spec_corrupt > 0 || !o.spec_follow.empty() || !o.spec_oracle.empty()) {
+            std::fprintf(stderr, "strata generate: KVarN STRATA_UBTREE=1..4 requires single-GPU CLI --greedy "
+                                 "--draft dflash2 --draft-model PACK --spec >=2, width at least 2, without follow, oracle or corruption\n");
+            return 2;
+        }
+#else
+        std::fprintf(stderr, "strata generate: KVarN trees require a CUDA build with DFlash2\n");
+        return 2;
+#endif
+    }
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer; the draft policy (strata/spec/draft_policy.hpp) takes one only where it pays. Code
     // edits +6-11%, ordinary text unchanged (bench/results/2026-09-27-spec). --suffix-draft 0 turns it off.
@@ -9057,7 +9082,7 @@ int main(int argc, char** argv) {
                     }
                     return true;
                 };
-                if (df2.load(o.draft_model, multi_gpu && last_st != nullptr && !df2_first ? last_st->dev : 0, err) && df2_matches_target(err)) {
+                if (df2.load(o.draft_model, multi_gpu && last_st != nullptr && !df2_first ? last_st->dev : primary_device, err) && df2_matches_target(err)) {
                     use_df2 = true;
                     // --draft-tap block-input reads the NEXT layer's input, so every pack tap needs a layer after it; the drafter allocated a landing row
                     // for each tap and the verifier must keep exactly those (core/tap_plan.hpp).  A pack whose last target layer is the model's last-but-one
@@ -13473,6 +13498,62 @@ int main(int argc, char** argv) {
                          ev, v.why.c_str());
         return false;
     };
+#if defined(STRATA_HAS_KV_EXT)
+    // KVSTATS is an opt-in idle barrier. Complete deferred work on every
+    // device before reading its maps. Keep INFO and ordinary replies intact.
+    auto kv_stats = [&](std::FILE* out) {
+        const auto shape = strata::core::qsa_shapes(g);
+        for (size_t k = 0; k <= stages.size(); ++k) {
+            const strata::core::OnDevice on_k(k == 0 ? primary_device : stages[k - 1]->dev);
+            if (cudaDeviceSynchronize() != cudaSuccess) return false;
+            const int slots = k < bslot_ss.size() ? (int) bslot_ss[k].size() : 0;
+            for (int b = -1; b < slots; ++b) {
+                const auto& session = b >= 0 ? *bslot_ss[k][b] : (k == 0 ? ss : stages[k - 1]->ss);
+                strata::kernels::KvBenchCounters c;
+                uint64_t staged_bytes = 0, affine_bytes = 0, direct_bytes = 0, provisional_bytes = 0;
+                uint64_t writeback_bytes = 0, kernel_writeback_bytes = 0, prefetches = 0;
+                int64_t resident = 0;
+                // Counters are cumulative, even when a one-pass request
+                // temporarily leaves the recurrent pools inactive.
+                for (int64_t j = 0; j < session.loop_qsa_count(false); ++j) {
+                    const auto& st = session.qsa_states[session.qsa_ord0 + j];
+                    const int64_t cells = st.kv_mode == 1 ? st.n_slots * shape.page_size : 0;
+                    if (j && cells != resident) return false;
+                    resident = cells;
+                    if (st.kv_mode != 1) continue;
+                    const auto bytes = st.extended ? strata::kernels::kvarn_page_bytes(st.extended->binding.record_bytes)
+                        : strata::kernels::kv_block_bytes(shape, strata::core::qsa_kv_format(st));
+                    if (!strata::kernels::kv_bench_accumulate(st.map, bytes, c)) return false;
+                    if (st.extended) {
+                        strata::kernels::KvarnTraffic traffic;
+                        if (cudaMemcpy(&traffic, st.extended->cache.traffic, sizeof(traffic),
+                                       cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+                        affine_bytes += traffic.affine;
+                        direct_bytes += traffic.direct;
+                        provisional_bytes += traffic.provisional;
+                        staged_bytes += st.extended->staged_bytes;
+                        writeback_bytes += st.extended->writeback_bytes;
+                        kernel_writeback_bytes += traffic.writeback;
+                        prefetches += st.extended->prefetches;
+                    }
+                }
+                std::fprintf(out, "KV_BENCH stage=%zu slot=%d reads=%llu misses=%llu bytes=%llu evictions=%llu "
+                                  "overflow=%llu fallback=%llu kv=%s resident=%lld layers=%lld "
+                                  "staged_bytes=%llu affine_bytes=%llu direct_bytes=%llu provisional_bytes=%llu "
+                                  "writeback_bytes=%llu kernel_writeback_bytes=%llu prefetches=%llu\n",
+                             k, b, (unsigned long long) c.reads, (unsigned long long) c.misses,
+                             (unsigned long long) (c.bytes + affine_bytes), (unsigned long long) c.evictions,
+                             (unsigned long long) c.overflow, (unsigned long long) c.fallback,
+                             o.kv.c_str(), (long long) resident, (long long) session.owned_qsa_count,
+                             (unsigned long long) staged_bytes, (unsigned long long) affine_bytes,
+                             (unsigned long long) direct_bytes, (unsigned long long) provisional_bytes,
+                             (unsigned long long) writeback_bytes, (unsigned long long) kernel_writeback_bytes,
+                             (unsigned long long) prefetches);
+            }
+        }
+        return true;
+    };
+#endif
     if (o.serve) {
         if (o.spec < 2 || o.prefill_chunk <= 0 ||
             (graph_hits && (thits.d_res == nullptr || host_res.empty()))) {
@@ -14846,7 +14927,7 @@ int main(int argc, char** argv) {
             // where the drafter's weights come from: the last stage's card by default (its head rows and embedding path), as the MTP's
             const bool df2_on_last = multi_gpu && last_st != nullptr && !df2_first;
             const bool df2_chain = n_stages > 1;   // the taps come from several verifiers (gather_taps lands them on the drafter's card)
-            if (df2.device() != 0 && strata::core::native_embed() != nullptr && strata::core::native_embed()->in_vram()) why_not = "the embedding table sits in CUDA0's VRAM (STRATA_EMBED_VRAM), out of reach of the drafter's card";
+            if (df2.device() != primary_device && strata::core::native_embed() != nullptr && strata::core::native_embed()->in_vram()) why_not = "the embedding table sits in the primary card's VRAM (STRATA_EMBED_VRAM), out of reach of the drafter's card";
             else if (!(df2_chain ? ver.tapping_chain() : ver.tapping())) why_not = "the verifier keeps no taps here";
             else if ((!prefill_head_alias_df2_bound && !df2.bind(df2_on_last ? last_st->wt : wt, multi_gpu ? &last_st->head : &native_head, df2_vocab_path(), why_not, df2_first ? last_st->dev : -1)) ||
                      !df2.prepare(df2_chain ? df2.landing() : ver.tap_dev(), why_not) ||
@@ -20462,62 +20543,6 @@ int main(int argc, char** argv) {
                 if (!pump(false)) return false;
             return pmtp_settle();
         };
-#if defined(STRATA_HAS_KV_EXT)
-        // KVSTATS is an opt-in idle barrier. Complete deferred work on every
-        // device before reading its maps. Keep INFO and ordinary replies intact.
-        auto kv_stats = [&](std::FILE* out) {
-            const auto shape = strata::core::qsa_shapes(g);
-            for (size_t k = 0; k <= stages.size(); ++k) {
-                const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
-                if (cudaDeviceSynchronize() != cudaSuccess) return false;
-                const int slots = k < bslot_ss.size() ? (int) bslot_ss[k].size() : 0;
-                for (int b = -1; b < slots; ++b) {
-                    const auto& session = b >= 0 ? *bslot_ss[k][b] : (k == 0 ? ss : stages[k - 1]->ss);
-                    strata::kernels::KvBenchCounters c;
-                    uint64_t staged_bytes = 0, affine_bytes = 0, direct_bytes = 0, provisional_bytes = 0;
-                    uint64_t writeback_bytes = 0, kernel_writeback_bytes = 0, prefetches = 0;
-                    int64_t resident = 0;
-                    // Counters are cumulative, even when a one-pass request
-                    // temporarily leaves the recurrent pools inactive.
-                    for (int64_t j = 0; j < session.loop_qsa_count(false); ++j) {
-                        const auto& st = session.qsa_states[session.qsa_ord0 + j];
-                        const int64_t cells = st.kv_mode == 1 ? st.n_slots * shape.page_size : 0;
-                        if (j && cells != resident) return false;
-                        resident = cells;
-                        if (st.kv_mode != 1) continue;
-                        const auto bytes = st.extended ? strata::kernels::kvarn_page_bytes(st.extended->binding.record_bytes)
-                            : strata::kernels::kv_block_bytes(shape, strata::core::qsa_kv_format(st));
-                        if (!strata::kernels::kv_bench_accumulate(st.map, bytes, c)) return false;
-                        if (st.extended) {
-                            strata::kernels::KvarnTraffic traffic;
-                            if (cudaMemcpy(&traffic, st.extended->cache.traffic, sizeof(traffic),
-                                           cudaMemcpyDeviceToHost) != cudaSuccess) return false;
-                            affine_bytes += traffic.affine;
-                            direct_bytes += traffic.direct;
-                            provisional_bytes += traffic.provisional;
-                            staged_bytes += st.extended->staged_bytes;
-                            writeback_bytes += st.extended->writeback_bytes;
-                            kernel_writeback_bytes += traffic.writeback;
-                            prefetches += st.extended->prefetches;
-                        }
-                    }
-                    std::fprintf(out, "KV_BENCH stage=%zu slot=%d reads=%llu misses=%llu bytes=%llu evictions=%llu "
-                                      "overflow=%llu fallback=%llu kv=%s resident=%lld layers=%lld "
-                                      "staged_bytes=%llu affine_bytes=%llu direct_bytes=%llu provisional_bytes=%llu "
-                                      "writeback_bytes=%llu kernel_writeback_bytes=%llu prefetches=%llu\n",
-                                 k, b, (unsigned long long) c.reads, (unsigned long long) c.misses,
-                                 (unsigned long long) (c.bytes + affine_bytes), (unsigned long long) c.evictions,
-                                 (unsigned long long) c.overflow, (unsigned long long) c.fallback,
-                                 o.kv.c_str(), (long long) resident, (long long) session.owned_qsa_count,
-                                 (unsigned long long) staged_bytes, (unsigned long long) affine_bytes,
-                                 (unsigned long long) direct_bytes, (unsigned long long) provisional_bytes,
-                                 (unsigned long long) writeback_bytes, (unsigned long long) kernel_writeback_bytes,
-                                 (unsigned long long) prefetches);
-                }
-            }
-            return true;
-        };
-#endif
         for (;;) {
             line_drain_ms = 0.0;
             strata::core::manifest::instance().flush_if_dirty("request");   // STRATA_MANIFEST: what the last request added (a no-op when off)
@@ -27406,6 +27431,14 @@ int main(int argc, char** argv) {
                                  "to the CPU). The MTP drafts instead.\n", err.c_str());
             use_df2 = false;
         }
+        if (kvarn_tree) {
+            if (!use_df2 || !ubtree_mode) {
+                std::fprintf(stderr, "strata generate: KVarN UBTree requires an active DFlash2 drafter and a tree-compatible PLE\n");
+                return 2;
+            }
+            std::fprintf(stderr, "strata generate: KVarN UBTree splits at each 128-token seal; "
+                                 "one row left uses a linear step, then width resumes until the exact QSA limit\n");
+        }
         if (use_df2) std::fprintf(stderr, "strata generate: DFlash2 drafter on (%s, graphs captured in %.0f ms), %s\n", o.draft_model.c_str(), df2.ms_capture, df2_solo ? "no MTP layer is loaded (--draft-fallback none)" : "the MTP layer stays as the fallback");
         else if (o.draft == "dflash2" && o.draft_mtp_spec_set && o.spec > o.draft_mtp_spec) o.spec = o.draft_mtp_spec;   // fell back: the MTP's own window
 #endif
@@ -27446,6 +27479,10 @@ int main(int argc, char** argv) {
             }
         }
         if (o.adapt_every > 0 && o.adapt_swaps > 0) drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
+        // Credit only accepted DFlash2 rows, in both KVarN tree and linear windows.
+        // A PCIe fetch admission would overwrite the victim *during* verification,
+        // before the accepted path is known. Keep the ordinary post-walk swaps.
+        const bool committed_adapt = use_df2 && o.greedy && kvarn_target && !drive.d.usage.empty();
         const char* fetch_off = d_res == nullptr ? "no residency table" : xcache.slots() <= 0 ? "0-slot expert cache" : o.spec_split ? "--spec-split"
                               : multi_gpu ? "a layer split" : drive.d.peer != nullptr ? "a peer tier"
                               : drive.d.remote_count > 0 ? "helper GPUs" : nullptr;
@@ -27456,7 +27493,8 @@ int main(int argc, char** argv) {
                                      "(--pcie-frac 0: no plan/PCIe flag waits)\n");
         }
         if (adapt_fetch() > 0) {   // STRATA_ADAPT_FETCH (opt-in; the default on a 12.x card of 16 GiB or less)
-            const char* off = drive.d.usage.empty() ? "the adaptive tier is off" : fetch_off != nullptr ? fetch_off
+            const char* deferred = strata::spec::CommittedRoutes::fetch_exclusion(committed_adapt, adapt_fetch());
+            const char* off = deferred ? deferred : drive.d.usage.empty() ? "the adaptive tier is off" : fetch_off != nullptr ? fetch_off
                             : o.pcie_mode == "dma" || o.pcie_mode == "direct" ? "--pcie-mode dma / direct"
                             : drive.d.plan == nullptr ? "no GPU plan"
                             : drive.d.pcie_num <= 0 ? "no PCIe share"
@@ -28039,6 +28077,9 @@ int main(int argc, char** argv) {
                                   nullptr, gated_proposal ? &generation : nullptr);
         };
         int win_cap = o.spec;   // the widest window the VRAM allows (lowered on an out-of-memory capture, see below)
+        strata::spec::CommittedRoutes routes(committed_adapt ? g.n_layers : 0);
+        std::vector<float> saved_usage;
+        int64_t adapted_tokens = 0;
         while ((int64_t) produced.size() < max_new) {
             const Clock::time_point t0 = Clock::now();
             bool dfr_lookup = false;
@@ -28132,11 +28173,16 @@ int main(int argc, char** argv) {
                     chain_n = policy.chain(T, p_mtp, chain_n, cm);
                 }
             }
+            auto tree_window = [&](int width) {
+                const auto cap = strata::spec::ubtree_exact_qsa_cap(
+                    p, ubtree_qsa_cap, std::min<int>({strata::spec::TreePlan::kMaxT, width, room}));
+                return kvarn_tree ? strata::kernels::kv_ext_tree_cap(p, cap, kv_policy.tail_tokens) : cap;
+            };
             bool round_is_tree = false;
             bool use_tree_tokens = false;
             if (ubtree_mode == 4 && !first_window && !from_sfx && chain_n == 0 && !gated_proposal && T >= 2) {
-                const int tree_cap = strata::spec::ubtree_exact_qsa_cap(
-                    p, ubtree_qsa_cap, std::min<int>({strata::spec::TreePlan::kMaxT, T, room}));
+                const int tree_cap = tree_window(T);
+                if (kvarn_tree && tree_cap == 1) T = 1;
                 if (tree_cap >= 2) {
                     cur_tree = {};
                     cur_tree.T = tree_cap;
@@ -28157,8 +28203,8 @@ int main(int argc, char** argv) {
                     use_tree_tokens = true;
                 }
             } else if (ubtree_mode > 0 && ubtree_mode != 4 && have_tree && t_cycle.empty() && !first_window && !from_sfx && chain_n == 0 && !gated_proposal && cur_tree.tok[0] == x) {
-                const int tree_cap = strata::spec::ubtree_exact_qsa_cap(
-                    p, ubtree_qsa_cap, std::min<int>({strata::spec::TreePlan::kMaxT, S_mtp, room}));
+                const int tree_cap = tree_window(S_mtp);
+                if (kvarn_tree && tree_cap == 1) T = 1;
                 if (tree_cap >= 2) {
                     const int T_tree = (o.draft_conf_set && o.draft_conf <= 0.0)
                         ? tree_cap
@@ -28234,9 +28280,18 @@ int main(int argc, char** argv) {
             else if (strata::spec::mtp_q_applies(use_mtp, spec_uses_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp) && o.spec_corrupt <= 0)
                 ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
             const auto decode_pool_fn = use_mtp && mtp.prob() ? &drive_pool_multi_invariant : &drive_pool_multi;
+            if (committed_adapt) {
+                routes.reset();
+                drive.committed_routes = &routes;
+                saved_usage.swap(drive.d.usage);
+            }
             const bool run_ok = round_is_tree
                 ? ver.run_tree(T, cur_tree, p, decode_pool_fn, &drive, outv.data(), err)
                 : ver.run(T, window.data(), p, decode_pool_fn, &drive, outv.data(), err);
+            if (committed_adapt) {
+                drive.committed_routes = nullptr;
+                saved_usage.swap(drive.d.usage);
+            }
             if (!run_ok) {
                 // The graph of a window size is captured the first time it is used, and the draft source took VRAM: when the capture runs
                 // out of memory the window gets one row narrower (the widths below it are already captured) instead of the run failing.
@@ -28307,7 +28362,16 @@ int main(int argc, char** argv) {
             // GPU commits and drafts; it touches only the residency tables, which nothing reads until the next window
             std::thread adapt_thr;
             bool adapt_ok = true;
-            if (!drive.d.usage.empty() && pending.empty() && ((rounds + 1) % o.adapt_iv(rounds)) == 0) {
+            if (committed_adapt && !routes.credit(drive.d.usage, g.n_expert, ss.k, T,
+                                                  round_is_tree ? tree_path : nullptr, a + 1)) {
+                std::fprintf(stderr, "strata generate: invalid KVarN DFlash2 expert routing window\n");
+                return 1;
+            }
+            const int64_t accepted_tokens = p - spec_pos + a + 1;
+            if (!drive.d.usage.empty() && pending.empty() &&
+                (committed_adapt ? accepted_tokens - adapted_tokens >= o.adapt_iv(adapted_tokens)
+                                 : ((rounds + 1) % o.adapt_iv(rounds)) == 0)) {
+                adapted_tokens = accepted_tokens;
                 std::vector<float> usnap = drive.d.usage;
                 for (float& v : drive.d.usage) v *= o.adapt_decay;
                 adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
@@ -28456,8 +28520,9 @@ int main(int argc, char** argv) {
                         drive.d.ms_plan / rounds, drive.d.ms_actq / rounds, drive.d.ms_jobs / rounds,
                         drive.d.ms_run / rounds);
         if (rounds > 0 && !drive.d.usage.empty())
-            std::printf("%-24s %lld experts swapped into the VRAM tier (every %d rounds, %.3f ms/round)\n", "adaptive tier",
-                        (long long) swaps_total, o.adapt_every, ms_adapt / rounds);
+            std::printf("%-24s %lld experts swapped into the VRAM tier (every %d %s, %.3f ms/round)\n", "adaptive tier",
+                        (long long) swaps_total, o.adapt_every, committed_adapt ? "committed tokens or more" : "rounds",
+                        ms_adapt / rounds);
         if (rounds > 0 && drive.d.fetch_admit > 0)
             std::printf("%-24s %lld experts admitted from the PCIe share (%.2f a round)\n", "fetch admission",
                         (long long) drive.d.fetch_admitted, (double) drive.d.fetch_admitted / (double) rounds);
@@ -28550,6 +28615,14 @@ int main(int argc, char** argv) {
     }
     if (o.stage_timing) strata::core::stage_timing_report(g.n_layers);
 
+#if defined(STRATA_HAS_KV_EXT)
+    // DFlash2 UBTree is a CLI-only route. Report actual stream activity
+    // at completion using the same opt-in counters as the server.
+    if (o.draft == "dflash2" && strata::kernels::kv_bench_enabled() && !kv_stats(stderr)) {
+        std::fprintf(stderr, "strata generate: cannot read KV benchmark counters\n");
+        return 1;
+    }
+#endif
     const int64_t decoded = (int64_t) produced.size();
     std::printf("prompt  :");
     for (int64_t t : o.tokens) std::printf(" %lld", (long long) t);

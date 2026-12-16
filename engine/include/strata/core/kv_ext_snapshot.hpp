@@ -78,7 +78,10 @@ bool kv_ext_snapshot_hash(const QsaState& st, const ModelGeometry& g, int64_t up
 bool kv_ext_snapshot_validate(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                               int64_t upto, bool index, std::string& error);
 bool kv_ext_snapshot_restore(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
-                             int64_t captured, int64_t upto, bool index, std::string& error);
+                             int64_t captured, int64_t upto, bool index, std::string& error,
+                             const ExtendedKvView* exchanged = nullptr);
+bool kv_ext_snapshot_totals(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index,
+                            std::array<size_t, 5>& totals, std::string& error);
 bool kv_ext_snapshot_bytes(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                            int64_t upto, bool index, size_t& bytes, std::string& error);
 void kv_ext_snapshot_read_limit(SessionReadLimits& limits, size_t layer, const QsaState& st);

@@ -55,6 +55,7 @@ template <class... A> bool ckpt_save(A&&... a) {
 template <class... A> bool snap_save(A&&... a) {
     const bool ok = conversation_snapshot_save(std::forward<A>(a)...);
     conversation_checkpoint_join(nullptr);
+    conversation_park_join();
     return ok;
 }
 }  // namespace
@@ -652,7 +653,18 @@ void extended_kv_capability() {
 #endif
     route = {};
     route.tree_verify = true;
-    check_gate(false, "KVarN requires linear verification");
+    check_gate(true, "streamed KVarN tree");
+    p.streaming = false;
+    check_gate(true, "resident KVarN tree");
+    route.loop_adapter = true;
+    check_gate(false, "tree rejects recurrent layers");
+    route.loop_adapter = false;
+    route.batch = 2;
+    check_gate(false, "tree rejects batch");
+    route.batch = 0;
+    route.pipeline_windows = 1;
+    check_gate(false, "tree rejects pipelined windows");
+    p.streaming = true;
     route = {};
     for (int mode : {1, 2}) {
         route.pipeline_windows = mode;
@@ -770,11 +782,11 @@ void extended_loop_roundtrip() {
     std::string err;
     SavedConversation full, bypass;
     check(ss.verify_qsa_count(0, ss.layer_hi, g.qsa_interval) == 2 &&
-          conversation_snapshot_save(full, {ids, images, checkpoints, false, 2}, ss, g, nullptr, err) &&
+          snap_save(full, ConversationView{ids, images, checkpoints, false, 2}, ss, g, nullptr, err) &&
           full.kv.size() == 2 && !equal(full.kv[0], full.kv[1]), "Loop saves distinct pass rows");
     ss.owned_qsa_count = ss.loop_qsa_count(true);
     check(ss.verify_qsa_count(0, ss.layer_hi, g.qsa_interval) == 1 &&
-          conversation_snapshot_save(bypass, {ids, images, checkpoints, false, 1}, ss, g, nullptr, err) &&
+          snap_save(bypass, ConversationView{ids, images, checkpoints, false, 1}, ss, g, nullptr, err) &&
           bypass.kv.size() == 1 && equal(full.kv[0], bypass.kv[0]), "one-pass image omits inactive rows");
     check(conversation_snapshot_validate(full, ss, g, nullptr, err) && ss.owned_qsa_count == 1,
           "Loop preflight preserves the live pass count");
@@ -875,6 +887,106 @@ void cancel_one_row_indexer(QsaState& st, const ModelGeometry& g) {
     cuda_check(cudaGraphDestroy(graph));
     cuda_check(cudaStreamDestroy(stream));
     cuda_check(cudaFree(snapshot));
+}
+
+void extended_storage(QsaState& st, const ModelGeometry& g, uint32_t end, const ConversationKv& saved) {
+    SessionState ss{};
+    ss.max_cells = st.max_cells;
+    ss.layer_hi = g.qsa_interval;
+    ss.qsa_alloc = ss.owned_qsa_count = 1;
+    ss.qsa_states = &st;
+    const std::vector<int32_t> ids(end, 17), shorter(end - 27, 17);
+    const std::vector<ConversationImageKey> images;
+    const std::vector<ConversationCheckpoint> checkpoints;
+    const ConversationView view{ids, images, checkpoints, false};
+    const ConversationView prefix{shorter, images, checkpoints, false};
+    std::string err;
+    SavedConversation image;
+    check(conversation_snapshot_save(image, view, ss, g, nullptr, err), "park KVarN session");
+    auto& kv = image.kv.front();
+    const char* async = std::getenv("STRATA_PARK_ASYNC");
+    const char* budget = std::getenv("STRATA_PARK_VRAM_MIB");
+    if (async && *async == '1') {
+        check(image.pending && kv.landing, "extended park launched a background copy");
+        if (budget && std::atoll(budget) >= 64)
+            check(kv.dev_tag && kv.pending && conversation_detail::extended_slot(kv, 4, kv.pooled.size()) &&
+                  (st.kv_mode || conversation_detail::extended_slot(kv, 0, kv.k.size())),
+                  "retained slot contains index and resident records");
+    }
+    check(conversation_snapshot_restore(image, ss, g, nullptr, err) == ConversationRestore::restored,
+          "restore immediately after park");
+    conversation_park_join();
+    check((!kv.landing || kv.landing->load() == ConversationKv::Landing::ready) && equal(kv, saved),
+          "background copy lands every committed plane");
+    if (kv.dev_tag) {
+        // Distinguish a device hit from a transparent host fallback.
+        auto original = kv.pooled;
+        kv.pooled.visit(0, kv.pooled.size(), [](uint8_t* p, size_t n, size_t) {
+            for (size_t i = 0; i < n; ++i) p[i] ^= 0xff;
+            return true;
+        });
+        ConversationKv actual;
+        check(conversation_kv_restore(kv, st, g, end, true, err) &&
+              conversation_kv_save(actual, st, g, end, true, err) && equal(actual, saved),
+              "retained slot restored without reading stale host index");
+        kv.pooled = std::move(original);
+        check(conversation_park_vram_release_all() && !conversation_detail::extended_slot(kv, 4, 1) &&
+              conversation_kv_restore(kv, st, g, end, true, err), "eviction falls back to completed host bytes");
+    }
+    SessionReadLimits limits;
+    SavedConversation loaded;
+    const auto path = std::filesystem::temp_directory_path() /
+        ("strata-kvarn-park-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".bin");
+    size_t bytes = 0;
+    const SessionFileIdentity id{1, 2};
+    // The RAM-floor path writes a fresh park immediately, with neither a
+    // restore nor a join between the background launch and serialization.
+    SavedConversation fresh;
+    check(conversation_session_read_limits(limits, ss, g, nullptr, end, 0, err) &&
+          conversation_snapshot_save(fresh, view, ss, g, nullptr, err) &&
+          session_file_write(path.string(), fresh, id, bytes, err) &&
+          (!fresh.kv.front().landing || fresh.kv.front().landing->load() == ConversationKv::Landing::ready),
+          "immediate spill waits for host copies");
+    check(session_file_read(path.string(), id, loaded, bytes, err, limits) && equal(loaded.kv.front(), saved) &&
+          conversation_snapshot_restore(loaded, ss, g, nullptr, err) == ConversationRestore::restored,
+          "spill, read and restore extended v2 session");
+    std::filesystem::remove(path);
+    kv.landing = std::make_shared<std::atomic<ConversationKv::Landing>>(ConversationKv::Landing::failed);
+    check(!conversation_snapshot_validate(image, ss, g, nullptr, err) &&
+          !session_file_write(path.string(), image, id, bytes, err) && !std::filesystem::exists(path) &&
+          !write_kv_ext(kv, end, [](const auto&) {}, [](const auto&, size_t, size_t, bool) {}),
+          "failed async copy cannot be restored or spilled");
+    if (st.kv_mode == 1 && !async && !std::getenv("STRATA_CKPT_ASYNC") &&
+        !std::getenv("STRATA_SNAPSHOT_VERIFY") && !std::getenv("STRATA_SNAPSHOT_FULL_CAPTURE") &&
+        !std::getenv("STRATA_CKPT_REREAD")) {
+        check(conversation_kv_restore_prefix(saved, st, g, end, shorter.size(), true, err), "prepare shorter active session");
+        const auto& d = st.extended->binding;
+        cuda_check(cudaMemset(d.k_records, 0x39, 128));
+        cuda_check(cudaMemset(d.v_ring, 0x25, st.extended->layout.ring_bytes / 2));
+        cuda_check(cudaDeviceSynchronize());
+        ConversationKv expected, actual;
+        check(conversation_kv_save(expected, st, g, shorter.size(), true, err), "capture expected outgoing image");
+        ConversationSwapPlan plan;
+        SavedConversation outgoing;
+        constexpr size_t block = 4096;
+        auto exchange = [&](SavedConversation& in, SavedConversation& out, const ConversationView& active, bool allow) {
+            check(conversation_snapshot_swap_prepare(plan, in, active, ss, g, nullptr, block, err),
+                  "prepare mapped record exchange");
+            return conversation_snapshot_swap(plan, in, out, active, ss, g, block,
+                [&](size_t actual_bytes, size_t held) {
+                    return allow && actual_bytes <= plan.image_bytes && held <= plan.held_bytes;
+                }, err);
+        };
+        check(exchange(loaded, outgoing, prefix, false) == ConversationSwap::unavailable &&
+              equal(loaded.kv.front(), saved), "denied swap preserves the incoming image");
+        check(exchange(loaded, outgoing, prefix, true) == ConversationSwap::swapped &&
+              equal(outgoing.kv.front(), expected) && conversation_kv_save(actual, st, g, end, true, err) &&
+              equal(actual, saved), "swap restores longer records and exact history");
+        check(exchange(outgoing, loaded, view, true) == ConversationSwap::swapped &&
+              equal(loaded.kv.front(), saved) && conversation_kv_save(actual, st, g, shorter.size(), true, err) &&
+              equal(actual, expected), "reverse swap restores shorter records and exact history");
+        check(conversation_kv_restore(saved, st, g, end, true, err), "restore fixture after swap");
+    }
 }
 
 void extended_kv_roundtrip(KvExtFormat format, bool stream = false) {
@@ -991,6 +1103,7 @@ void extended_kv_roundtrip(KvExtFormat format, bool stream = false) {
     const bool captured = conversation_kv_save(saved, st, g, end, true, error);
     if (!captured) std::fprintf(stderr, "%s\n", error.c_str());
     check(captured, "extended K/V capture");
+    if (format == KvExtFormat::Kvarn4) extended_storage(st, g, end, saved);
     if (records) {
         QsaState slot;
         void* storage = nullptr;

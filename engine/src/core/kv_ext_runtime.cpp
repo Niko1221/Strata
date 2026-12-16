@@ -62,7 +62,9 @@ const char* validate_kv_ext_capability(std::string_view architecture, const Mode
         return "this build does not support Loop";
 #endif
     }
-    if (routes.tree_verify) return "extended KV does not support tree verification (STRATA_UBTREE)";
+    if (routes.tree_verify && (!kv_ext_is_kvarn(static_cast<uint32_t>(policy.format)) || routes.batch > 0 ||
+                               routes.pipeline_windows > 0 || routes.loop_adapter))
+        return "extended tree verification requires solo KVarN without Loop or pipelined windows";
     return nullptr;
 #else
     (void) architecture; (void) g; (void) s; (void) policy; (void) routes;

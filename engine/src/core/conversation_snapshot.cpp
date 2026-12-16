@@ -236,6 +236,7 @@ bool vram_kv_locate(const VramKvSlot& s, uint64_t tag, const std::array<size_t,5
 struct ParkAsync {
     std::mutex mu;
     std::future<cudaError_t> pending;
+    std::shared_ptr<std::atomic<ConversationKv::Landing>> landing;
     struct Item { uint8_t* dst; size_t n, at; };
     std::vector<Item> items;
     uint8_t* stage = nullptr;
@@ -409,6 +410,57 @@ void parallel_host_memcpy(const std::vector<HostCopySpan>& spans) {
     pool->run(chunks);
 }
 } // namespace
+
+bool conversation_detail::park_extended(ConversationKv& image, const QsaState& st,
+                                         const std::array<size_t, 5>& keep, std::string& error) {
+    image.dev_tag = 0;
+    image.staged_parts = 0;
+    image.landing.reset();
+    auto& a = park_async();
+    if (!a.active) return true;
+    const auto& d = st.extended->binding;
+    const std::array<const void*, 5> src{d.k_records, d.v_records, nullptr, nullptr, st.idx_pooled};
+    const std::array<ConversationBuffer*, 5> dst{&image.k, &image.v, nullptr, nullptr, &image.pooled};
+    for (size_t i : {0u, 1u, 4u}) {
+        if (i < 2 && (st.kv_mode != 0 || !strata::kernels::kv_ext_group_size(d))) continue;
+        const size_t bytes = dst[i]->size();
+        if (bytes <= keep[i] || !src[i]) continue;
+        // A retained slot must hold the entire plane, even on prefix reuse.
+        const size_t start = a.slot ? 0 : keep[i];
+        size_t& used = a.slot ? a.slot->used : a.used;
+        const size_t cap = a.slot ? a.slot->cap : a.cap;
+        if (bytes - start > cap - used) continue;
+        auto* stage = a.slot ? static_cast<uint8_t*>(a.slot->p) : a.stage;
+        const auto result = copy_nonblocking(stage + used, static_cast<const uint8_t*>(src[i]) + start,
+                                             bytes - start, true);
+        if (result != cudaSuccess) {
+            error = std::string("conversation snapshot extended stage: ") + cudaGetErrorString(result);
+            return false;
+        }
+        if (a.slot) {
+            if (!image.dev_tag) image.dev_tag = vram_kv().next_tag++;
+            a.slot->parts.push_back({image.dev_tag, i, used, bytes});
+        }
+        if (!dst[i]->visit(keep[i], bytes - keep[i], [&](uint8_t* p, size_t n, size_t at) {
+                a.items.push_back({p, n, used + (at - start)});
+                return true;
+            })) { error = "conversation snapshot: invalid extended park segment"; return false; }
+        if (!a.landing) a.landing = std::make_shared<std::atomic<ConversationKv::Landing>>(ConversationKv::Landing::pending);
+        image.landing = a.landing;
+        used += bytes - start;
+        image.staged_parts |= uint8_t(1u << i);
+    }
+    return true;
+}
+
+const uint8_t* conversation_detail::extended_slot(const ConversationKv& image, size_t part, size_t bytes) {
+    if (const auto* slot = vram_kv_find(image.dev_tag)) {
+        for (const auto& p : slot->parts)
+            if (p.tag == image.dev_tag && p.part == part && p.bytes >= bytes)
+                return static_cast<const uint8_t*>(slot->p) + p.offset;
+    }
+    return nullptr;
+}
 
 bool conversation_kv_capture_bytes(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                                    int64_t upto, bool index, size_t& bytes, std::string& error) {
@@ -788,6 +840,17 @@ std::array<ConversationBuffer*, 5> swap_buffers(ConversationKv& kv) {
     return {&kv.k, &kv.v, &kv.k_scale, &kv.v_scale, &kv.pooled};
 }
 
+std::array<void*, 5> swap_pools(const QsaState& st) {
+    if (!st.extended) return pools(st);
+    const auto& d = st.extended->binding;
+    return {d.k_records, d.v_records, nullptr, nullptr, st.idx_pooled};
+}
+
+const ConversationBuffer& swap_allocation(const ConversationKvSwapLayer& layer, size_t i) {
+    if (i < 5) return *swap_buffers(*layer.image)[i];
+    return i == 5 ? layer.pooled : layer.exact[i - 6];
+}
+
 bool swap_range(const void* p, size_t n) {
     const uintptr_t a = reinterpret_cast<uintptr_t>(p);
     return n == 0 || (p != nullptr && n <= UINTPTR_MAX - a);
@@ -808,7 +871,7 @@ bool swap_ranges_valid(const ConversationSwapPlan& plan, const uint8_t* scratch,
     if (scratch_bytes && !swap_range(scratch, scratch_bytes)) return bad();
     for (size_t l = 0; l < plan.layers.size(); ++l) {
         const auto& x = plan.layers[l];
-        const auto xd = pools(*x.state);
+        const auto xd = swap_pools(*x.state);
         for (size_t p = 0; p < 5; ++p) {
             const size_t n = std::max(x.active_bytes[p], x.incoming_bytes[p]);
             if (!swap_range(xd[p], n) || (p < 4 && !swap_range(x.active[p], n))) return bad();
@@ -816,7 +879,7 @@ bool swap_ranges_valid(const ConversationSwapPlan& plan, const uint8_t* scratch,
                                   (p < 4 && swap_overlap(x.active[p], n, scratch, scratch_bytes)))) return bad();
             for (size_t m = 0; m < plan.layers.size(); ++m) {
                 const auto& y = plan.layers[m];
-                const auto yd = pools(*y.state);
+                const auto yd = swap_pools(*y.state);
                 for (size_t q = 0; q < 5; ++q) {
                     const size_t z = std::max(y.active_bytes[q], y.incoming_bytes[q]);
                     if ((l != m || p != q) && swap_overlap(xd[p], n, yd[q], z)) return bad();
@@ -829,23 +892,21 @@ bool swap_ranges_valid(const ConversationSwapPlan& plan, const uint8_t* scratch,
     }
     // Include the new outgoing pooled buffers as well as every incoming part.
     for (size_t l = 0; l < plan.layers.size(); ++l) {
-        const auto xb = swap_buffers(*plan.layers[l].image);
-        for (size_t p = 0; p < 6; ++p) {
-            const ConversationBuffer& a = p == 5 ? plan.layers[l].pooled : *xb[p];
+        for (size_t p = 0; p < 8; ++p) {
+            const ConversationBuffer& a = swap_allocation(plan.layers[l], p);
             if (!a.visit_allocations([&](const uint8_t* ap, size_t an, size_t ai) {
                 strata::core::progress_beat();
                 if (!swap_range(ap, an) || swap_overlap(ap, an, scratch, scratch_bytes)) return false;
                 for (size_t m = 0; m < plan.layers.size(); ++m) {
                     const auto& y = plan.layers[m];
-                    const auto yd = pools(*y.state);
-                    const auto yb = swap_buffers(*y.image);
+                    const auto yd = swap_pools(*y.state);
                     for (size_t q = 0; q < 5; ++q) {
                         const size_t n = std::max(y.active_bytes[q], y.incoming_bytes[q]);
                         if (swap_overlap(ap, an, yd[q], n) ||
                             (q < 4 && swap_overlap(ap, an, y.active[q], n))) return false;
                     }
-                    for (size_t q = 0; q < 6; ++q) {
-                        const ConversationBuffer& b = q == 5 ? y.pooled : *yb[q];
+                    for (size_t q = 0; q < 8; ++q) {
+                        const ConversationBuffer& b = swap_allocation(y, q);
                         if (!b.visit_allocations([&](const uint8_t* bp, size_t bn, size_t bi) {
                             if (!swap_range(bp, bn)) return false;
                             return (l == m && p == q && ai == bi) || !swap_overlap(ap, an, bp, bn);
@@ -882,7 +943,7 @@ bool conversation_kv_swap_prepare(ConversationSwapPlan& plan, SavedConversation&
         ConversationKv& image = incoming.kv[j];
         Layout a{}, b{};
         if ((index && st.kv_mode != 1) || (!index && st.kv_mode != 1 && st.kv_mode != 2) ||
-            image.dev_tag || image.pending || !st.host_cpu_base || !st.host_device_base || !st.host_allocation_bytes ||
+            image.dev_tag || image.pending || image.landing || !st.host_cpu_base || !st.host_device_base || !st.host_allocation_bytes ||
             !layout(st, g, active_tokens, index, a, error) || !valid(st, a, active_tokens, error) ||
             !layout(st, g, incoming_tokens, index, b, error) || !valid(st, b, incoming_tokens, error) ||
             !conversation_kv_validate(image, st, g, incoming_tokens, index, error)) {
@@ -901,7 +962,20 @@ bool conversation_kv_swap_prepare(ConversationSwapPlan& plan, SavedConversation&
             return false;
         }
         layer.format = a.format; layer.cells = a.cells; layer.pooled_rows = a.pooled_rows; layer.page_size = a.page_size;
-        const auto aliases = pools(st);
+        if (st.extended) {
+            if (!index || !layer.incoming_view.bind(image, incoming_tokens) || !layer.incoming_view.metadata.group) {
+                error = "conversation swap: expected streamed KVarN records";
+                return false;
+            }
+            std::array<size_t, 5> totals{};
+            if (!kv_ext_snapshot_totals(st, g, active_tokens, index, totals, error)) return false;
+            layer.active_tokens = active_tokens;
+            layer.active_bytes = {totals[0], totals[1], 0, 0, a.pooled};
+            layer.incoming_bytes = {image.k.size(), image.v.size(), 0, 0, b.pooled};
+            layer.exact_limit = {totals[2], totals[3]};
+            layer.format = kExtendedConversationKv;
+        }
+        const auto aliases = swap_pools(st);
         const uintptr_t cpu = reinterpret_cast<uintptr_t>(st.host_cpu_base);
         const uintptr_t base = reinterpret_cast<uintptr_t>(st.host_device_base);
         if (!swap_range(st.host_cpu_base, st.host_allocation_bytes) ||
@@ -926,14 +1000,14 @@ bool conversation_kv_swap_prepare(ConversationSwapPlan& plan, SavedConversation&
 #endif
 }
 
-bool conversation_kv_swap_reserve(ConversationSwapPlan& plan, uint8_t* scratch, size_t block_bytes,
+bool conversation_kv_swap_reserve(ConversationSwapPlan& plan, const ModelGeometry& g, uint8_t* scratch, size_t block_bytes,
                                   bool& transfer_failed, std::string& error) {
     transfer_failed = false;
     if (!scratch || !block_bytes) { error = "conversation swap: no scratch block"; return false; }
     plan.final_additional_bytes = block_bytes;
     for (auto& layer : plan.layers) {
         const auto buffers = swap_buffers(*layer.image);
-        for (size_t i = 0; i < 4; ++i) {
+        for (size_t i = 0; i < layer.mapped_parts(); ++i) {
             ConversationBuffer& buffer = *buffers[i];
             const size_t old_size = buffer.size(), old_bytes = buffer.bytes();
             const size_t target = std::max(layer.active_bytes[i], layer.incoming_bytes[i]);
@@ -953,6 +1027,38 @@ bool conversation_kv_swap_reserve(ConversationSwapPlan& plan, uint8_t* scratch, 
                 (target > old_size && !conversation_detail::add(plan.final_additional_bytes, old_capacity - old_size))) {
                 error = "conversation swap: growth byte count overflow";
                 return false;
+            }
+        }
+        if (layer.state->extended) {
+            SessionKvSource source;
+            if (!kv_ext_snapshot_source(source, *layer.state, g, layer.active_tokens, true, error)) {
+                transfer_failed = true;
+                return false;
+            }
+            for (size_t i = 0; i < 2; ++i) {
+                auto& buffer = layer.exact[i];
+                const size_t base = i == 0 ? sizeof(ExtendedKvMetadata) : 0;
+                const size_t bytes = base + source.sizes[2 + i];
+                if (bytes > layer.exact_limit[i] || source.sizes[i] != layer.active_bytes[i]) {
+                    error = "conversation swap: extended history exceeds reservation";
+                    return false;
+                }
+                buffer.resize_for_overwrite(bytes);
+                if (!conversation_detail::add(plan.final_additional_bytes, buffer.bytes() - bytes)) {
+                    error = "conversation swap: history capacity overflow";
+                    return false;
+                }
+                if (base) buffer.visit(0, base, [&](uint8_t* p, size_t n, size_t at) {
+                    std::memcpy(p, reinterpret_cast<const uint8_t*>(&*source.extended) + at, n);
+                    return true;
+                });
+                if (!buffer.visit(base, bytes - base, [&](uint8_t* p, size_t n, size_t at) {
+                        return source.read(i + 2, at - base, p, n);
+                    })) {
+                    error = source.error();
+                    transfer_failed = true;
+                    return false;
+                }
             }
         }
         layer.pooled.resize_for_overwrite(layer.active_bytes[4]);
@@ -982,7 +1088,7 @@ bool conversation_kv_swap_reserve(ConversationSwapPlan& plan, uint8_t* scratch, 
 void conversation_kv_swap_rollback(ConversationSwapPlan& plan) {
     for (auto& layer : plan.layers) {
         const auto buffers = swap_buffers(*layer.image);
-        for (size_t i = 0; i < 4; ++i) buffers[i]->resize_for_overwrite(layer.incoming_bytes[i]);
+        for (size_t i = 0; i < layer.mapped_parts(); ++i) buffers[i]->resize_for_overwrite(layer.incoming_bytes[i]);
     }
 }
 
@@ -991,7 +1097,7 @@ bool conversation_kv_swap_exchange(ConversationSwapPlan& plan, const ModelGeomet
                                    bool& written, std::string& error) {
     for (auto& layer : plan.layers) {
         const auto buffers = swap_buffers(*layer.image);
-        for (size_t i = 0; i < 4; ++i) {
+        for (size_t i = 0; i < layer.mapped_parts(); ++i) {
             if (!conversation_buffer_exchange(*buffers[i], layer.active[i], layer.active_bytes[i],
                                               layer.incoming_bytes[i], scratch, block_bytes, written)) {
                 error = "conversation swap: host exchange failed";
@@ -1002,6 +1108,12 @@ bool conversation_kv_swap_exchange(ConversationSwapPlan& plan, const ModelGeomet
     // The device index is not a CPU mapping. Restore it using the existing
     // transfer path, then invalidate streaming slots or refill the draft ring.
     for (auto& layer : plan.layers) {
+        written = true; // Device writes alone also make a failed exchange terminal.
+        if (layer.state->extended) {
+            if (!kv_ext_snapshot_restore(*layer.image, *layer.state, g, incoming_tokens, incoming_tokens, true,
+                                         error, &layer.incoming_view)) return false;
+            continue;
+        }
         void* target = pools(*layer.state)[4];
         if (!layer.image->pooled.visit(0, layer.incoming_bytes[4], [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(target ? static_cast<uint8_t*>(target) + at : nullptr, p, n, error);
@@ -1015,7 +1127,11 @@ void conversation_kv_swap_publish(ConversationSwapPlan& plan, SavedConversation&
     for (auto& layer : plan.layers) {
         auto& kv = *layer.image;
         const auto buffers = swap_buffers(kv);
-        for (size_t i = 0; i < 4; ++i) buffers[i]->resize_for_overwrite(layer.active_bytes[i]);
+        for (size_t i = 0; i < layer.mapped_parts(); ++i) buffers[i]->resize_for_overwrite(layer.active_bytes[i]);
+        if (layer.state->extended) {
+            kv.k_scale = std::move(layer.exact[0]);
+            kv.v_scale = std::move(layer.exact[1]);
+        }
         kv.pooled = std::move(layer.pooled);
         kv.format = layer.format; kv.cells = layer.cells; kv.heads = g.n_head_kv; kv.head_dim = g.head_dim;
         kv.page_size = layer.page_size; kv.pooled_rows = layer.pooled_rows; kv.idx_dim = g.idx_key_dim;
@@ -1115,6 +1231,7 @@ bool conversation_park_async_begin(size_t need) {
     ParkAsync& a = park_async();
     a.active = false;
     a.items.clear();
+    a.landing.reset();
     a.used = 0;
     a.slot = nullptr;
     a.slot_tag = 0;
@@ -1211,11 +1328,11 @@ bool conversation_park_async_launch(std::string& error) {
     const int dev = a.dev;
     std::lock_guard<std::mutex> lk(a.mu);
     // two pinned pieces in turn: the next piece's DMA runs while this one is copied into its segment
-    a.pending = std::async(std::launch::async, [items = std::move(items), stage, host, st, dev] {
+    a.pending = std::async(std::launch::async, [items = std::move(items), stage, host, st, dev, landing = a.landing] {
         conversation_detail::background_thread_placement();
-        (void) cudaSetDevice(dev);
+        cudaError_t e = cudaSetDevice(dev);
         cudaEvent_t done[2] = {nullptr, nullptr};
-        cudaError_t e = cudaEventCreateWithFlags(&done[0], cudaEventDisableTiming | cudaEventBlockingSync);
+        if (e == cudaSuccess) e = cudaEventCreateWithFlags(&done[0], cudaEventDisableTiming | cudaEventBlockingSync);
         if (e == cudaSuccess) e = cudaEventCreateWithFlags(&done[1], cudaEventDisableTiming | cudaEventBlockingSync);
         struct Piece { uint8_t* dst; size_t n; };
         Piece held[2] = {{nullptr, 0}, {nullptr, 0}};
@@ -1237,7 +1354,9 @@ bool conversation_park_async_launch(std::string& error) {
             }
         land(b);
         land(b ^ 1);
+        if (e != cudaSuccess) (void) cudaStreamSynchronize(st);
         for (cudaEvent_t d : done) if (d) (void) cudaEventDestroy(d);
+        if (landing) landing->store(e == cudaSuccess ? ConversationKv::Landing::ready : ConversationKv::Landing::failed);
         return e;
     });
     return true;

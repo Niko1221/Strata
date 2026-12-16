@@ -1,4 +1,7 @@
 #include "strata/core/conversation_file.hpp"
+#if defined(STRATA_HAS_KV_EXT)
+#include "strata/core/conversation_snapshot.hpp"
+#endif
 
 #include <algorithm>
 #include <bit>
@@ -1140,6 +1143,13 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
     st.error = SessionError::invalid;   // refusals before any disk access
     if (has_stage_parts(image)) { error = "session file: layer-split state cannot be saved"; return false; }
     if (sources && !image.kv.empty()) { error = "session file: K/V given both in the image and as sources"; return false; }
+#if defined(STRATA_HAS_KV_EXT)
+    // Either the RAM floor or the eviction writer can spill a park before
+    // its DMA lands. Disk needs host bytes even on a retained VRAM hit.
+    // Join before sizing, which already checks the extended landing status.
+    if (image.live_pending) conversation_checkpoint_join(image.live.gdn.data());
+    if (image.pending) conversation_park_join();
+#endif
     Out sizing;
     put_payload(sizing, image, sources);
     if (sizing.overflow || sizing.n > UINT64_MAX - kHeader - kTrailer ||
