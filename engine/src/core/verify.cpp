@@ -14,6 +14,7 @@
 #include "strata/core/verify.hpp"
 #include "strata/core/r9700_q4.hpp"
 #include "strata/core/kqp_parallel.hpp"
+#include "strata/core/r9700_q4_draft.hpp"
 #include "strata/core/kqp_amd.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/pending_cuda_error.hpp"
@@ -62,6 +63,7 @@
 #include "strata/core/nv8211.hpp"
 #endif
 #include "strata/core/kqp_parallel.hpp"
+#include "strata/core/r9700_q4_draft.hpp"
 namespace {
 // REVIEW-NV M3: the #8211 batch-window widths (grouped GDN recurrences of any width up to kVerifyMaxT slot runs, attention rows up to
 // kAttnRowsMax = 16 in one launch) only on a CUDA card of the strata/core/nv8211.hpp table; HIP (gfx1100 / gfx1151 set
@@ -3217,7 +3219,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         return;
                     }
 #if !defined(STRATA_GPU_METAL)
-                    if (tree_rec_ && strata::core::r9700_q4_tree_exact()) {
+                    if (tree_rec_ && (strata::core::r9700_q4_tree_exact() || strata::core::r9700_q4_draft_exact())) {
                         // Exact per-node intra-window QSA block scoring & remapping along each node's ancestor path:
                         // fixes pos0 > 2048 divergence where newly completed 4-token blocks inside the tree window
                         // were previously unscored. Leaves st.idx_tail and st.idx_pooled untouched.
@@ -6554,7 +6556,7 @@ bool Verifier::capture_commit_tree(std::string& err) {
         if (ok && tap_dev_ != nullptr && !tap_layers_.empty()) {
             tap_tree_compact(tap_dev_, (int64_t) tap_layers_.size() * N, d_tree_commit_, cs_);
         }
-        if (ok && R_ != nullptr && strata::core::r9700_q4_active()) {
+        if (ok && R_ != nullptr && strata::core::r9700_q4_draft_active()) {
             tap_tree_compact(R_, (int64_t) g.hc * N, d_tree_commit_, cs_);
         }
     } catch (const std::exception& e) {
@@ -6585,8 +6587,8 @@ bool Verifier::run_tree16(int T, const strata::spec::TreePlan16& tree, int64_t p
     err = "verify: run_tree16 is not supported on Metal";
     return false;
 #else
-    if (!strata::core::r9700_q4_active()) {
-        err = "verify: run_tree16 requires STRATA_R9700_Q4=1 on gfx1201";
+    if (!strata::core::r9700_q4_draft_active()) {
+        err = "verify: run_tree16 requires STRATA_R9700_Q4=1 on gfx1201 or STRATA_KQP_CUDA=1 on CUDA";
         return false;
     }
     if (T < 2 || T > strata::spec::TreePlan16::kMaxT || T > max_t_ || T > tree.T) {
@@ -6615,8 +6617,8 @@ bool Verifier::commit_tree16(const int32_t* path, int n_keep, std::string& err) 
     return false;
 #else
     const OnDevice on_device(device_);
-    if (!strata::core::r9700_q4_active()) {
-        err = "verify: commit_tree16 requires STRATA_R9700_Q4=1 on gfx1201";
+    if (!strata::core::r9700_q4_draft_active()) {
+        err = "verify: commit_tree16 requires STRATA_R9700_Q4=1 on gfx1201 or STRATA_KQP_CUDA=1 on CUDA";
         return false;
     }
     if (n_keep < 1 || n_keep > last_t_ || n_keep > kTreeCap || path == nullptr) {
