@@ -16658,6 +16658,7 @@ int main(int argc, char** argv) {
                     c.switches.push_back({"loop_core_end", lad.core_end});
                 }
 #endif
+                c.serial_mtp_terminal_kv = serial_terminal_mtp;
                 config_fp = strata::core::session_config_fingerprint(c);
             }
             id.model = *model_fp;

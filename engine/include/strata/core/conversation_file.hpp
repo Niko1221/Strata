@@ -80,6 +80,8 @@ struct SessionConfig {
     uint64_t cvec = 0;
     // the arithmetic switches that change the computed state (name, value), in a fixed order
     std::vector<std::pair<std::string, int64_t>> switches;
+    // The serial CUDA MTP serve path repairs retained draft cells before publishing a terminal window.
+    bool serial_mtp_terminal_kv = false;
 };
 uint64_t session_config_fingerprint(const SessionConfig& config);
 
