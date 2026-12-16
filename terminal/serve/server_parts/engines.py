@@ -852,10 +852,12 @@ def parallel_args(cfg: dict, args: list[str]) -> list[str]:
         return []
     # (on a layer split the pipelined groups each hold up to 8 slots - 16 in a HIP engine with wide windows - so more than 8 is
     # not a limit there: the engine says how many slots it runs, INFO batch_slots)
-    if (n > PARALLEL_MAX and "--batch-mtp" not in args and os.environ.get("STRATA_BATCH_MTP", "0") in ("", "0")
+    kqp_par = os.environ.get("STRATA_KQP_PARALLEL", "0") not in ("", "0")
+    eff_max = 64 if kqp_par else PARALLEL_MAX
+    if (n > eff_max and "--batch-mtp" not in args and os.environ.get("STRATA_BATCH_MTP", "0") in ("", "0")
             and not layer_split_of(cfg)):
-        print(f'[strata] "parallel": {n} - the engine runs at most {PARALLEL_MAX} requests together; it will use '
-              f"{PARALLEL_MAX}", flush=True)
+        print(f'[strata] "parallel": {n} - the engine runs at most {eff_max} requests together; it will use '
+              f"{eff_max}", flush=True)
     return ["--batch", str(n)]
 
 

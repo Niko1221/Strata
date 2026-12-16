@@ -354,6 +354,7 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
     cfg = sycl_drafter_cfg(cfg, announce, exe)                                   # Intel Arc: no drafter where the rules of qwen4_fit say plain (every other backend: cfg itself)
     cfg = auto_plain_cfg(cfg, announce)                                           # NVIDIA / AMD: Drafting Auto is the plan's rule at every start (a tier that spills: plain)
     args = list(base_args)
+    had_batch_mtp = "--batch-mtp" in [str(a) for a in (cfg.get("args") or [])] or "--batch-mtp" in [str(a) for a in (cfg.get("user_args") or [])]
     info = probe(exe, args, cfg) if exe and ("--vision" in args or cfg.get(qwen4_family.MTP_CONFIG_KEY)) else None
     build = qwen4_family.build_of_config(cfg, args)                         # (#8403: the file the start names says the build when the config's model_name is a name of the person's)
     be = str(cfg.get("backend") or "cuda").lower()
@@ -435,6 +436,8 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
                 if args.count(flag) > 1:
                     i = len(args) - 1 - args[::-1].index(flag)
                     del args[i:i + 2]
+            if had_batch_mtp and "--batch-mtp" not in args:
+                args.append("--batch-mtp")
     loop = cfg.get(qwen4_family.LOOP_CONFIG_KEY)
     backend = cfg.get("backend") or "cuda"
     if not qwen4_family.loop_ready(build, backend, env=main_env_override):                      # Loop is coming for this build on this backend: an old config's key and flags are ignored

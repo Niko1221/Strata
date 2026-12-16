@@ -2706,11 +2706,18 @@ def ensure_gguf_profile(
     return "uniform"
 
 
+def kqp_spill_active(env: dict | None = None) -> bool:
+    """True when opt-in STRATA_KQP_SPILL=1 is enabled in `env` (or os.environ)."""
+    e = os.environ if env is None else env
+    v = str(e.get("STRATA_KQP_SPILL", "")).strip()
+    return bool(v) and v != "0"
+
+
 def write_uniform_profile(path, n_layer: int = 40, n_expert: int = 256, *, backend=None, env: dict | None = None, archs=None, calibrated_path: Path | str | None = None) -> None:
     """A uniform expert-cache profile (STRP v1): pairs interleaved across layers, expert-major (every layer's expert 0, then expert 1, ...).  The same bytes as Q4-GGUF's q4g_profile.py (81,944 B at 40 x 256).
-    On Intel Arc (`sycl`) or under `STRATA_HALO_Q4=1` on HIP Strix Halo (`gfx1151`), writes the calibrated STRP v1 ranking from `terminal/data/qwen4_strp_ranks.bin` (falling back to the uniform profile if absent)."""
+    On Intel Arc (`sycl`), under `STRATA_HALO_Q4=1` on HIP Strix Halo (`gfx1151`), or under opt-in `STRATA_KQP_SPILL=1`, writes the calibrated STRP v1 ranking from `terminal/data/qwen4_strp_ranks.bin` (falling back to the uniform profile if absent)."""
     import struct
-    if n_layer == 40 and n_expert == 256 and (str(backend or "").strip().lower() == "sycl" or halo_q4_active(backend, env=env, archs=archs)):
+    if n_layer == 40 and n_expert == 256 and (str(backend or "").strip().lower() == "sycl" or halo_q4_active(backend, env=env, archs=archs) or kqp_spill_active(env)):
         calibrated = load_calibrated_profile(n_layer, n_expert, path=calibrated_path)
         if calibrated is not None:
             with open(path, "wb") as f:

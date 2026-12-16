@@ -2457,7 +2457,7 @@ def _pack_target(path: Path) -> dict[str, Any] | None:
     return facts
 
 
-def q4_lite_draft_mode(cfg: dict[str, Any], family: str | None = None) -> str | None:
+def q4_lite_draft_mode(cfg: dict[str, Any], family: str | None = None, slots: int | float | None = 0) -> str | None:
     """An explicit DFlash2 pack for a Qwen4-35B target. Stock Flash-Next packs do not apply to this geometry."""
     mine = cfg.get("user_args") or []
     args = cfg.get("args") or []
@@ -2469,6 +2469,8 @@ def q4_lite_draft_mode(cfg: dict[str, Any], family: str | None = None) -> str | 
     pack = option("--draft-model")
     if not pack or (mode == "auto" and option("--draft") != "dflash2"):
         return None
+    if mode == "auto" and request_count(args, slots) > 1:
+        return None  # Auto keeps MTP / plain when parallel > 1
     if mode == "auto":  # --draft dflash2 was given explicitly
         mode = "dflash2"
     if any(str(value or "").lower() in ("q4_lite", "qwen4exp_q4_lite") for value in
@@ -2514,7 +2516,7 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
     if cfg.get("split_engine_note") and _flag_value(args, "--draft") == "dflash2":   # the all-cards split engine started with DFlash2 as its drafter (split_engine.split_config): its flags are its own, nothing is added or taken out
         return Decision("dflash2", "dflash2")
     mine = cfg.get("user_args") or []
-    q4_mode = q4_lite_draft_mode(cfg, family)
+    q4_mode = q4_lite_draft_mode(cfg, family, slots=slots)
     if q4_mode is not None:
         from . import user_args
         args = user_args.merge(args, cfg.get("user_args"))
