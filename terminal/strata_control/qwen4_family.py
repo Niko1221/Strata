@@ -2543,6 +2543,91 @@ def load_calibrated_profile(n_layer: int = 40, n_expert: int = 256, *, path: Pat
     return raw
 
 
+#: SHA-256 of the stock uniform 40 x 256 STRP v1 profile produced by `write_uniform_profile`.
+UNIFORM_PROFILE_40X256_SHA256 = "2d2b771dcf90d3a9d56b0ebb4180717eade94adbf4392308dfe90782040a292c"
+
+
+def _uniform_profile_bytes(n_layer: int = 40, n_expert: int = 256) -> bytes:
+    """Build the uniform STRP v1 profile bytes in memory (same layout as `write_uniform_profile`)."""
+    import struct
+    ranked = [(l, e) for e in range(n_expert) for l in range(n_layer)]
+    table = [[-1] * n_expert for _ in range(n_layer)]
+    for slot, (l, e) in enumerate(ranked):
+        table[l][e] = slot
+    parts = [b"STRP" + struct.pack("<5I", 1, n_layer, n_expert, len(ranked), len(ranked))]
+    parts.extend(struct.pack("<HH", l, e) for l, e in ranked)
+    parts.extend(struct.pack("<%di" % n_expert, *table[l]) for l in range(n_layer))
+    return b"".join(parts)
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Publish bytes atomically via sibling `.part` + `os.replace` (matches `write_main_profile`)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".part")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+
+
+def is_uniform_profile_file(path, n_layer: int = 40, n_expert: int = 256) -> bool:
+    """Return True if `path` is an existing file whose exact bytes match the generated uniform STRP v1 profile."""
+    import hashlib
+    p = Path(path)
+    expected_len = 24 + n_layer * n_expert * 8
+    try:
+        if not p.is_file() or p.stat().st_size != expected_len:
+            return False
+        raw = p.read_bytes()
+    except OSError:
+        return False
+    if n_layer == 40 and n_expert == 256:
+        return hashlib.sha256(raw).hexdigest() == UNIFORM_PROFILE_40X256_SHA256
+    return raw == _uniform_profile_bytes(n_layer, n_expert)
+
+
+def ensure_gguf_profile(
+    path,
+    *,
+    backend=None,
+    env: dict | None = None,
+    archs=None,
+    n_layer: int = 40,
+    n_expert: int = 256,
+    calibrated_path: Path | str | None = None,
+) -> str:
+    """Ensure the GGUF expert-cache STRP v1 profile exists at `path` for `backend`.
+    On CUDA (`backend` is None / "" / "cuda") for the 40 x 256 Qwen4 geometry:
+    - Fresh install: atomically publishes `load_calibrated_profile` (`terminal/data/qwen4_strp_ranks.bin`),
+      falling back to the uniform STRP profile when missing or corrupt.
+    - Existing file matching the generated uniform SHA-256: atomically migrates it to the calibrated profile.
+    - Any existing custom, learned, or already-calibrated profile: preserved untouched.
+    On SYCL / HIP / Metal: preserves existing behavior (if missing, delegates to `write_uniform_profile`;
+    never modifies an existing file).
+    Returns `"calibrated"`, `"migrated"`, `"uniform"`, or `"existing"`."""
+    out = Path(path)
+    be = str(backend or "cuda").strip().lower()
+    if be != "cuda":
+        if out.is_file():
+            return "existing"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        write_uniform_profile(out, n_layer=n_layer, n_expert=n_expert, backend=backend, env=env, archs=archs, calibrated_path=calibrated_path)
+        if n_layer == 40 and n_expert == 256 and (be == "sycl" or halo_q4_active(backend, env=env, archs=archs)):
+            if load_calibrated_profile(n_layer, n_expert, path=calibrated_path) is not None:
+                return "calibrated"
+        return "uniform"
+
+    calibrated = load_calibrated_profile(n_layer, n_expert, path=calibrated_path) if (n_layer == 40 and n_expert == 256) else None
+    if out.is_file():
+        if calibrated is not None and is_uniform_profile_file(out, n_layer=n_layer, n_expert=n_expert):
+            _atomic_write_bytes(out, calibrated)
+            return "migrated"
+        return "existing"
+    if calibrated is not None:
+        _atomic_write_bytes(out, calibrated)
+        return "calibrated"
+    _atomic_write_bytes(out, _uniform_profile_bytes(n_layer, n_expert))
+    return "uniform"
+
+
 def write_uniform_profile(path, n_layer: int = 40, n_expert: int = 256, *, backend=None, env: dict | None = None, archs=None, calibrated_path: Path | str | None = None) -> None:
     """A uniform expert-cache profile (STRP v1): pairs interleaved across layers, expert-major (every layer's expert 0, then expert 1, ...).  The same bytes as Q4-GGUF's q4g_profile.py (81,944 B at 40 x 256).
     On Intel Arc (`sycl`) or under `STRATA_HALO_Q4=1` on HIP Strix Halo (`gfx1151`), writes the calibrated STRP v1 ranking from `terminal/data/qwen4_strp_ranks.bin` (falling back to the uniform profile if absent)."""
