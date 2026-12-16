@@ -124,6 +124,9 @@ int main() {
             for (const char* bits : {"STRATA_PF_GEMM", "STRATA_PF_FUSED", "STRATA_HC_UPMIX", "STRATA_PA_FAST", "STRATA_HIP_WMMA",
                                      "STRATA_SELECT_WMMA", "STRATA_HC_Q8", "STRATA_PF_HCDOWN", "STRATA_WMMA_GEMM"})
                 CHECK(kv.first != bits);
+#if defined(STRATA_Q4_OPT) && defined(STRATA_USE_HIP)
+            CHECK(kv.first != "STRATA_ATTN_LANECELL");   // the HIP Qwen4 (q4_lite) build: the lane-cell scorer is the slow one there
+#endif
         }
     }
     // 0.2.7: STRATA_SH_STREAM.  Windows gfx1151 leaves the shared-expert fork off (it measured slower there, same ids); Linux gfx1151,
@@ -205,7 +208,11 @@ int main() {
     unset("STRATA_GFX12_DEFAULTS");
     for (const char* a : {"gfx1200", "gfx1201", "gfx1201:sramecc-:xnack-"}) {
         const auto t = arch_default_env(a);
+#if !(defined(STRATA_Q4_OPT) && defined(STRATA_USE_HIP))
         CHECK(t.size() == 12);
+#else
+        CHECK(t.size() == 11);   // the q4_lite (Qwen4-35B-A3B) build leaves STRATA_ATTN_LANECELL out (arch_defaults.cpp)
+#endif
         bool attn_lane = false, attn_merge = false, tsum = false, expdec = false;
         for (const auto& kv : t) {
             if (kv.first == "STRATA_ATTN_LANECELL") attn_lane = kv.second == "1";
@@ -213,7 +220,11 @@ int main() {
             if (kv.first == "STRATA_TSUM") tsum = kv.second == "1";
             if (kv.first == "STRATA_EXPDEC") expdec = kv.second == "1";
         }
+#if !(defined(STRATA_Q4_OPT) && defined(STRATA_USE_HIP))
         CHECK(attn_lane && attn_merge && tsum && expdec);   // the 0.2.7 R9700 decode measurement, bit-identical
+#else
+        CHECK(!attn_lane && attn_merge && tsum && expdec);
+#endif
         for (const auto& kv : t) CHECK(kv.first != "STRATA_HCD_EXACT");
         for (const auto& kv : t) {
             CHECK(kv.first != "STRATA_Q8_PACKED" && kv.first != "STRATA_SH_STREAM" && kv.first != "STRATA_PF_GEMM" &&
@@ -359,8 +370,15 @@ int main() {
     for (const char* k : g12) unset(k);
     unset("STRATA_SMALL_UNR"); unset("STRATA_GR_Q32_G"); unset("STRATA_GR_Q8_PFS");
     const auto g12set = apply_arch_defaults("gfx1201", false);
+#if !(defined(STRATA_Q4_OPT) && defined(STRATA_USE_HIP))
     CHECK(g12set.size() == 12);
+#else
+    CHECK(g12set.size() == 11);   // the HIP Qwen4 (q4_lite) build: no STRATA_ATTN_LANECELL
+#endif
     for (const char* k : g12) {
+#if defined(STRATA_Q4_OPT) && defined(STRATA_USE_HIP)
+        if (std::strcmp(k, "STRATA_ATTN_LANECELL") == 0) { CHECK(std::getenv(k) == nullptr); continue; }
+#endif
         CHECK(std::getenv(k) != nullptr);
         CHECK(std::string(std::getenv(k)) == (std::strcmp(k, "STRATA_GDN_PP") == 0 ? "2" : "1"));
     }
@@ -625,10 +643,18 @@ int main() {
                 for (const auto& kv : t) if (kv.first == k) return true;
                 return false;
             };
+#if !(defined(STRATA_Q4_OPT) && defined(STRATA_USE_HIP))
             CHECK(t26.size() == 5 && t27.size() == 12);
+#else
+            CHECK(t26.size() == 5 && t27.size() == 11);   // the HIP Qwen4 (q4_lite) build: no STRATA_ATTN_LANECELL
+#endif
             CHECK(has(t26, "STRATA_GDN_HEAD") && has(t26, "STRATA_CVEC_FUSE"));
             CHECK(!has(t26, "STRATA_ATTN_LANECELL") && !has(t26, "STRATA_ATTN_MERGE_V2") && !has(t26, "STRATA_TSUM") && !has(t26, "STRATA_EXPDEC"));
+#if !(defined(STRATA_Q4_OPT) && defined(STRATA_USE_HIP))
             CHECK(has(t27, "STRATA_ATTN_LANECELL") && has(t27, "STRATA_ATTN_MERGE_V2") && has(t27, "STRATA_TSUM") && has(t27, "STRATA_EXPDEC"));
+#else
+            CHECK(!has(t27, "STRATA_ATTN_LANECELL") && has(t27, "STRATA_ATTN_MERGE_V2") && has(t27, "STRATA_TSUM") && has(t27, "STRATA_EXPDEC"));
+#endif
             CHECK(has(t27, "STRATA_SMALL_UNR") && has(t27, "STRATA_GR_Q32_G") && has(t27, "STRATA_GR_Q8_PFS"));   // AMD-Q: bitwise load-ordering switches
             CHECK(!has(t26, "STRATA_SMALL_UNR") && !has(t26, "STRATA_GR_Q32_G") && !has(t26, "STRATA_GR_Q8_PFS"));
             CHECK(strata::core::arch_default_env("gfx1200", true).size() == 5);
