@@ -20,6 +20,7 @@ Owner decision 2026-12-14: on NVIDIA (CUDA), Intel Arc (SYCL) and Mac (Metal) ev
   An installed engine older than the main route (no `strata_on_main` word) holds the move back and the Models page says "needs a newer engine".
 - A converted CUDA tier can keep the bare reference `component:strata-q4-lite`. That is the Qwen4 component name. In the 0.1.81 CUDA package it starts the `strata` program built for Qwen4's geometry. An already converted tier with `--pack` and `--native <Tier>.gguf` under `main/<tier>/` reports no pending move.
   The [all-cards split engine](SPLIT_ENGINE.md) has its own hardware and configuration requirements.
+- The 0.1.81 Windows HIP `rx9070` package contains both programs. Its component entry point `strata.exe` is the main engine built for the Qwen4 shape. `strata-q4-lite.exe` is the standalone runner for the default HIP tier route.
 - The default number of requests at once on NVIDIA is the fitted one (`qwen4_family.parallel_for`: the q4-lite rule's number for the card and context, at most 8, the batch window); the person can ask for more (`--batch N`, see "Several requests at once on the main route" below). The rule's inputs are q4-lite's and are used as they are: the conservative side for the main route.
 - `STRATA_QWEN4_ON_MAIN=0` changes nothing on NVIDIA, Intel and Mac: there is no `strata-q4-lite` to hand the tier to.
 
