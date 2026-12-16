@@ -65,6 +65,14 @@ template <int NTL>
 constexpr size_t kTcScan8cSmemSplit =
     2 * (4 * GCH * GTC_KP * 2 + GCH * 16) + GCH * kGtcVp8<NTL> * 4 + 4 * GCH * GTC_PP * 2 + 16 + 2 * 3 * (GTC_CW8 / NTL) * 4;
 static_assert(kTcScan8cSmemSplit<4> == 86128, "gdn_tc.cuh: the 8c split shared-memory plan");
+// Compact NP=1 SMEM plan: omits unused kl/ql/tl/pl and warp-pair max scratch (46,096 B at NTL=4, 44,048 B at NTL=8 ->
+// 2 blocks/SM fit inside 99 KiB on sm_120, allowing 256 CTAs at NTL=8 to execute in a single wave across all 170 SMs).
+template <int NTL, int NP>
+constexpr size_t kTcScan8cSmem =
+    (NP == 1)
+        ? (2 * (2 * GCH * GTC_KP * 2 + GCH * 16) + GCH * kGtcVp8<NTL> * 4 + 2 * GCH * GTC_PP * 2 + 16)
+        : kTcScan8cSmemSplit<NTL>;
+static_assert(kTcScan8cSmem<4, 1> == 46096 && kTcScan8cSmem<8, 1> == 44048, "gdn_tc.cuh: compact NP=1 8c SMEM plan");
 // the prep's scratch for a super-block (gdn_tc_scratch, one a device, 60.3 MB): the T images x 2^et as
 // [chunk][vh][2: hi, lo][GCH][GCH] f16 and their scales 2^-et as [chunk][vh], the token scalars as float4
 // [chunk][vh][GCH], the k and q images x 2^8 as [chunk][qh][4: k hi, k lo, q hi, q lo][GCH][S] and the P images x 2^8
@@ -205,6 +213,13 @@ __device__ __forceinline__ void gtc_split_f16x2(float x0, float x1, uint32_t& hi
     cv.h = __floats2half2_rn(x0 - r.x, x1 - r.y);
     lo = cv.u;
 }
+// four consecutive elements of an f16 hi-only row from a float4 x scale (for NP == 1)
+__device__ __forceinline__ void gtc_hi_store4(uint16_t* hi, float4 v, float scale) {
+    const __half2 h0 = __floats2half2_rn(v.x * scale, v.y * scale);
+    const __half2 h1 = __floats2half2_rn(v.z * scale, v.w * scale);
+    *reinterpret_cast<uint2*>(hi) = make_uint2(*reinterpret_cast<const uint32_t*>(&h0),
+                                               *reinterpret_cast<const uint32_t*>(&h1));
+}
 // four consecutive elements of an f16 hi / lo row from a float4 x scale (an 8-byte store each)
 __device__ __forceinline__ void gtc_split_store4(uint16_t* hi, uint16_t* lo, float4 v, float scale) {
     uint32_t h0, l0, h1, l1;
@@ -324,6 +339,7 @@ __device__ __forceinline__ void gtc_update_state(float (&s)[16][4], const float 
 // P differ from gdn_chunk_prep_kernel's by that.
 constexpr size_t kTcPrepSmem = (size_t) 4 * GCH * GTC_KP * 2 + 2 * GCH * GTP * 4;   // the images, then k_t.k_i and q_t.k_i
 static_assert(VPK * GCH * GTP * 4 <= 4 * GCH * GTC_KP * 2, "gdn_tc_prep_kernel: A fits where the images were");
+template <int NP_PREP = 3>
 __global__ void __launch_bounds__(256) gdn_tc_prep_kernel(const float* __restrict__ h, const float* __restrict__ gate,
                                                           const float* __restrict__ beta, uint16_t* __restrict__ ti,
                                                           float* __restrict__ te, float4* __restrict__ sc,
@@ -359,10 +375,20 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_kernel(const float* __restric
         for (int m = 0; m < NP; ++m) {
             const int p = tid + 256 * m, t = p / (S / 4), r = (p % (S / 4)) * 4;
             const int o = t * GTC_KP + r;
-            gtc_split_store4(im + o, im + GCH * GTC_KP + o, kv[m], 256.0f);
-            gtc_split_store4(im + 2 * GCH * GTC_KP + o, im + 3 * GCH * GTC_KP + o, qv[m], 256.0f);
-            gtc_split_store4(img + t * S + r, img + GCH * S + t * S + r, kv[m], 256.0f);
-            gtc_split_store4(img + 2 * GCH * S + t * S + r, img + 3 * GCH * S + t * S + r, qv[m], 256.0f);
+            if constexpr (NP_PREP == 1) {
+                gtc_hi_store4(im + o, kv[m], 256.0f);
+                gtc_hi_store4(im + 2 * GCH * GTC_KP + o, qv[m], 256.0f);
+                gtc_hi_store4(img + t * S + r, kv[m], 256.0f);
+                gtc_hi_store4(img + 2 * GCH * S + t * S + r, qv[m], 256.0f);
+            } else {
+                gtc_split_store4(im + o, im + GCH * GTC_KP + o, kv[m], 256.0f);
+                gtc_split_store4(im + 2 * GCH * GTC_KP + o, im + 3 * GCH * GTC_KP + o, qv[m], 256.0f);
+                gtc_split_store4(img + t * S + r, img + GCH * S + t * S + r, kv[m], 256.0f);
+                if constexpr (NP_PREP == 3)
+                    gtc_split_store4(img + 2 * GCH * S + t * S + r, img + 3 * GCH * S + t * S + r, qv[m], 256.0f);
+                else
+                    gtc_hi_store4(img + 2 * GCH * S + t * S + r, qv[m], 256.0f);
+            }
         }
     }
     __syncthreads();
@@ -375,13 +401,19 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_kernel(const float* __restric
         float c[2][4] = {};
 #pragma unroll
         for (int kk = 0; kk < S / 16; ++kk) {
-            uint32_t ah[4], al[4], bh[4], bl[4];
+            uint32_t ah[4], bh[4];
             gtc_ldsm_x4(ah, ah_ + 16 * kk);
-            gtc_ldsm_x4(al, ah_ + GCH * GTC_KP + 16 * kk);
             gtc_ldsm_x4(bh, bh_ + 16 * kk);
-            gtc_ldsm_x4(bl, bh_ + GCH * GTC_KP + 16 * kk);
-            gtc_mma3_f16(c[0], ah, al, bh[0], bh[1], bl[0], bl[1]);
-            gtc_mma3_f16(c[1], ah, al, bh[2], bh[3], bl[2], bl[3]);
+            if constexpr (NP_PREP == 1) {
+                gtc_mma_f16(c[0], ah, bh[0], bh[1]);
+                gtc_mma_f16(c[1], ah, bh[2], bh[3]);
+            } else {
+                uint32_t al[4], bl[4];
+                gtc_ldsm_x4(al, ah_ + GCH * GTC_KP + 16 * kk);
+                gtc_ldsm_x4(bl, bh_ + GCH * GTC_KP + 16 * kk);
+                gtc_mma3_f16(c[0], ah, al, bh[0], bh[1], bl[0], bl[1]);
+                gtc_mma3_f16(c[1], ah, al, bh[2], bh[3], bl[2], bl[3]);
+            }
         }
         float* g = pr ? sqk : skk;
         const int gid = lane >> 2, tig = lane & 3;
@@ -409,7 +441,7 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_kernel(const float* __restric
             const float p = (i <= t ? expf(gt - gam) * sqk[t * GTP + i] : 0.0f) * 256.0f;
             const __half hi = __float2half_rn(p);
             Ph[t * GCH + i] = __half_as_ushort(hi);
-            Pl[t * GCH + i] = __half_as_ushort(__float2half_rn(p - __half2float(hi)));
+            if constexpr (NP_PREP == 3) Pl[t * GCH + i] = __half_as_ushort(__float2half_rn(p - __half2float(hi)));
         }
         const float gL = __shfl_sync(0xffffffffu, gam, GCH - 1);
         sc[((int64_t) ch * HV + vh) * GCH + i] = make_float4(b, expf(gam), expf(gL - gam), gam);
@@ -448,7 +480,7 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_kernel(const float* __restric
         const float x = tv[t] * sT;
         const __half hi = __float2half_rn(x);
         Th[t * GCH + i] = __half_as_ushort(hi);
-        Tl[t * GCH + i] = __half_as_ushort(__float2half_rn(x - __half2float(hi)));
+        if constexpr (NP_PREP >= 2) Tl[t * GCH + i] = __half_as_ushort(__float2half_rn(x - __half2float(hi)));
     }
     if (i == 0) te[(int64_t) ch * HV + vh] = gtc_pow2(-et);
 }
@@ -532,8 +564,8 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
                 const int pc = tid + NT * m, im = pc / (GCH * GCH / 8), t = (pc % (GCH * GCH / 8)) / (GCH / 8), i = (pc % (GCH / 8)) * 8;
                 const int64_t src = ((((int64_t) ch * HV + vh) * 2 + im) * GCH + t) * GCH + i;
                 const int dst = (bv * GCH + t) * GTC_PP + i;
-                gdn_cp16(reinterpret_cast<float*>((im ? tl : th) + dst), reinterpret_cast<const float*>(tig_ + src));
-                gdn_cp16(reinterpret_cast<float*>((im ? pl : ph) + dst), reinterpret_cast<const float*>(pig + src));
+                if (im == 0 || NP >= 2) gdn_cp16(reinterpret_cast<float*>((im ? tl : th) + dst), reinterpret_cast<const float*>(tig_ + src));
+                if (im == 0 || NP == 3) gdn_cp16(reinterpret_cast<float*>((im ? pl : ph) + dst), reinterpret_cast<const float*>(pig + src));
             }
         }
         gdn_cp_commit();
@@ -558,9 +590,9 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
         __syncthreads();     // every thread's: chunk ch's buffer complete; every read of the other one done
         if (ch + 1 < nch) stage(ch + 1, b ^ 1, SPLIT ? 1 : 3);
         const uint16_t* bkh = kh + b * GCH * GTC_KP;
-        const uint16_t* bkl = kl + b * GCH * GTC_KP;
+        const uint16_t* bkl = (NP == 1) ? nullptr : (kl + b * GCH * GTC_KP);
         const uint16_t* bqh = qh + b * GCH * GTC_KP;
-        const uint16_t* bql = ql + b * GCH * GTC_KP;
+        const uint16_t* bql = (NP == 1) ? nullptr : (ql + b * GCH * GTC_KP);
         const int bv = SPLIT ? 0 : b;
         const uint16_t* bth = th + bv * GCH * GTC_PP;
         const uint16_t* btl = tl + bv * GCH * GTC_PP;
@@ -711,6 +743,7 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
 // ---- 8-column-per-warp transposed products (A = K / Q / T / P / K^T [16 x 16] via ldmatrix, B = S / Y / D / Dd [16 x 8]
 // via f16x2 split + movmatrix.m8n8.trans.b16): half the MMAs and half the state registers per warp, enabling NTL = 4 with
 // 4 warps/block (128 threads, all 4 SM sub-partitions busy on 4 x HV SMs = 2x active TC pipes on RTX 5090 q4_lite).
+template <int NP_X = 3, int NP_Q = 3>
 __device__ __forceinline__ void gtc_prod_state_8c(const float (&s)[8][4], float sA, const uint16_t* kh, const uint16_t* kl,
                                                   const uint16_t* qh, const uint16_t* ql, float (&x)[2][4], float (&qs)[2][4]) {
     const int lane = threadIdx.x & 31;
@@ -721,21 +754,30 @@ __device__ __forceinline__ void gtc_prod_state_8c(const float (&s)[8][4], float 
         gtc_split_f16x2(s[kk][0] * sA, s[kk][1] * sA, h0, l0);
         gtc_split_f16x2(s[kk][2] * sA, s[kk][3] * sA, h1, l1);
         const uint32_t bh0 = gtc_movm_trans(h0), bh1 = gtc_movm_trans(h1);
-        const uint32_t bl0 = gtc_movm_trans(l0), bl1 = gtc_movm_trans(l1);
+        const uint32_t bl0 = (NP_X == 3 || NP_Q == 3) ? gtc_movm_trans(l0) : 0u;
+        const uint32_t bl1 = (NP_X == 3 || NP_Q == 3) ? gtc_movm_trans(l1) : 0u;
 #pragma unroll
         for (int mt = 0; mt < 2; ++mt) {
             const int o = a_off + 16 * mt * GTC_KP + 16 * kk;
             uint32_t ah[4], al[4];
             gtc_ldsm_x4(ah, kh + o);
-            gtc_ldsm_x4(al, kl + o);
-            gtc_mma3_f16_t(x[mt], ah, al, bh0, bh1, bl0, bl1);
+            if constexpr (NP_X == 3) {
+                gtc_ldsm_x4(al, kl + o);
+                gtc_mma3_f16_t(x[mt], ah, al, bh0, bh1, bl0, bl1);
+            } else {
+                gtc_mma_f16(x[mt], ah, bh0, bh1);
+            }
             gtc_ldsm_x4(ah, qh + o);
-            gtc_ldsm_x4(al, ql + o);
-            gtc_mma3_f16_t(qs[mt], ah, al, bh0, bh1, bl0, bl1);
+            if constexpr (NP_Q == 3) {
+                gtc_ldsm_x4(al, ql + o);
+                gtc_mma3_f16_t(qs[mt], ah, al, bh0, bh1, bl0, bl1);
+            } else {
+                gtc_mma_f16(qs[mt], ah, bh0, bh1);
+            }
         }
     }
 }
-template <bool SKIP>
+template <bool SKIP, int NP_P = 3>
 __device__ __forceinline__ void gtc_prod_dt_8c(const float (&dt)[2][4], float sD, const uint16_t* ph, const uint16_t* pl,
                                                float (&ot)[2][4]) {
     const int lane = threadIdx.x & 31;
@@ -746,18 +788,24 @@ __device__ __forceinline__ void gtc_prod_dt_8c(const float (&dt)[2][4], float sD
         gtc_split_f16x2(dt[ks][0] * sD, dt[ks][1] * sD, h0, l0);
         gtc_split_f16x2(dt[ks][2] * sD, dt[ks][3] * sD, h1, l1);
         const uint32_t bh0 = gtc_movm_trans(h0), bh1 = gtc_movm_trans(h1);
-        const uint32_t bl0 = gtc_movm_trans(l0), bl1 = gtc_movm_trans(l1);
+        const uint32_t bl0 = (NP_P == 3) ? gtc_movm_trans(l0) : 0u;
+        const uint32_t bl1 = (NP_P == 3) ? gtc_movm_trans(l1) : 0u;
 #pragma unroll
         for (int mt = 0; mt < 2; ++mt) {
             if (SKIP && ks == 1 && mt == 0) continue;
             const int o = a_off + 16 * mt * GTC_PP + 16 * ks;
             uint32_t ah[4], al[4];
             gtc_ldsm_x4(ah, ph + o);
-            gtc_ldsm_x4(al, pl + o);
-            gtc_mma3_f16_t(ot[mt], ah, al, bh0, bh1, bl0, bl1);
+            if constexpr (NP_P == 3) {
+                gtc_ldsm_x4(al, pl + o);
+                gtc_mma3_f16_t(ot[mt], ah, al, bh0, bh1, bl0, bl1);
+            } else {
+                gtc_mma_f16(ot[mt], ah, bh0, bh1);
+            }
         }
     }
 }
+template <int NP_S = 3>
 __device__ __forceinline__ void gtc_update_state_8c(float (&s)[8][4], const float (&dd)[2][4], const uint16_t* kh,
                                                     const uint16_t* kl) {
     const int lane = threadIdx.x & 31;
@@ -768,20 +816,25 @@ __device__ __forceinline__ void gtc_update_state_8c(float (&s)[8][4], const floa
         gtc_split_f16x2(dd[ks][0], dd[ks][1], h0, l0);
         gtc_split_f16x2(dd[ks][2], dd[ks][3], h1, l1);
         const uint32_t bh0 = gtc_movm_trans(h0), bh1 = gtc_movm_trans(h1);
-        const uint32_t bl0 = gtc_movm_trans(l0), bl1 = gtc_movm_trans(l1);
+        const uint32_t bl0 = (NP_S == 3) ? gtc_movm_trans(l0) : 0u;
+        const uint32_t bl1 = (NP_S == 3) ? gtc_movm_trans(l1) : 0u;
 #pragma unroll
         for (int mt = 0; mt < S / 16; ++mt) {
             const int o = at_off + 16 * ks * GTC_KP + 16 * mt;
             uint32_t ah[4], al[4];
             gtc_ldsm_x4_trans(ah, kh + o);
-            gtc_ldsm_x4_trans(al, kl + o);
-            gtc_mma3_f16_t(s[mt], ah, al, bh0, bh1, bl0, bl1);
+            if constexpr (NP_S == 3) {
+                gtc_ldsm_x4_trans(al, kl + o);
+                gtc_mma3_f16_t(s[mt], ah, al, bh0, bh1, bl0, bl1);
+            } else {
+                gtc_mma_f16(s[mt], ah, bh0, bh1);
+            }
         }
     }
 }
 
-template <int NTL = 4>
-__global__ void __launch_bounds__((GTC_CW8 / NTL) * 32, 1)
+template <int NTL = 4, int NP = 3>
+__global__ void __launch_bounds__((GTC_CW8 / NTL) * 32, (NP == 1 && NTL >= 8) ? 2 : 1)
 gdn_tc_scan_8c_kernel(float* __restrict__ state, const float* __restrict__ h, const uint16_t* __restrict__ tig_,
                       const float* __restrict__ teg, const float4* __restrict__ scg, const uint16_t* __restrict__ kqg,
                       const uint16_t* __restrict__ pig, float* __restrict__ oc_out, int64_t t0, int nch, int64_t T) {
@@ -794,17 +847,17 @@ gdn_tc_scan_8c_kernel(float* __restrict__ state, const float* __restrict__ h, co
                   "gdn_tc_scan_8c_kernel: even cp.async staging");
     extern __shared__ __align__(16) unsigned char gtc_sm[];
     uint16_t* kh = reinterpret_cast<uint16_t*>(gtc_sm);                 // [2][GCH][GTC_KP]
-    uint16_t* kl = kh + 2 * GCH * GTC_KP;
-    uint16_t* qh = kl + 2 * GCH * GTC_KP;
-    uint16_t* ql = qh + 2 * GCH * GTC_KP;
-    float* sv = reinterpret_cast<float*>(ql + 2 * GCH * GTC_KP);        // [GCH][VP]  v (single-buffered, SPLIT)
+    uint16_t* kl = (NP == 1) ? nullptr : (kh + 2 * GCH * GTC_KP);
+    uint16_t* qh = (NP == 1) ? (kh + 2 * GCH * GTC_KP) : (kl + 2 * GCH * GTC_KP);
+    uint16_t* ql = (NP == 1) ? nullptr : (qh + 2 * GCH * GTC_KP);
+    float* sv = reinterpret_cast<float*>((NP == 1 ? qh : ql) + 2 * GCH * GTC_KP);   // [GCH][VP]  v (single-buffered, SPLIT)
     uint16_t* th = reinterpret_cast<uint16_t*>(sv + GCH * VP);          // [GCH][GTC_PP]
-    uint16_t* tl = th + GCH * GTC_PP;
-    uint16_t* ph = tl + GCH * GTC_PP;
-    uint16_t* pl = ph + GCH * GTC_PP;
-    float4* sc = reinterpret_cast<float4*>(pl + GCH * GTC_PP);          // [2][GCH]
+    uint16_t* tl = (NP == 1) ? nullptr : (th + GCH * GTC_PP);
+    uint16_t* ph = (NP == 1) ? (th + GCH * GTC_PP) : (tl + GCH * GTC_PP);
+    uint16_t* pl = (NP == 1) ? nullptr : (ph + GCH * GTC_PP);
+    float4* sc = reinterpret_cast<float4*>((NP == 1 ? ph : pl) + GCH * GTC_PP);     // [2][GCH]
     float* ste = reinterpret_cast<float*>(sc + 2 * GCH);                // [2] (+ 2 pad floats for 16-B align)
-    float* smax = ste + 4;                                              // [2][3][NW]  warp-pair max scratch (es, ey, ed)
+    float* smax = (NP == 1) ? nullptr : (ste + 4);                      // [2][3][NW]  warp-pair max scratch (es, ey, ed)
     const int vh = blockIdx.x / NTL, qhd = vh % HK, cb = (blockIdx.x % NTL) * (S / NTL);
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, tig = lane & 3;
     const size_t rs = (size_t) HV * S;
@@ -813,21 +866,36 @@ gdn_tc_scan_8c_kernel(float* __restrict__ state, const float* __restrict__ h, co
         const int n = (int) min((int64_t) GCH, T - c_t0);
         if (parts & 1) {
             const uint16_t* img = kqg + ((size_t) ch * HK + qhd) * 4 * GCH * S;
-            // keep kq staging rolled across the 4 images (kh/kl/qh/ql) so ptxas does not hoist 16x 64-bit pointers across ch
             constexpr int kPerImg = GCH * S / 8 / NT;
             constexpr int kRowStep = NT / (S / 8);
             static_assert((GCH * S / 8) % NT == 0 && (NT % (S / 8)) == 0, "gdn_tc_scan_8c_kernel: kq rows per image");
             const int m_t0 = tid / (S / 8), m_r = (tid % (S / 8)) * 8;
-            int n_im = 4;
-            asm volatile("" : "+r"(n_im));
+            if constexpr (NP == 1) {
+                int n_im = 2;
+                asm volatile("" : "+r"(n_im));
 #pragma unroll 1
-            for (int im = 0; im < n_im; ++im) {
-                uint16_t* dst_im = kh + (im * 2 + b) * GCH * GTC_KP + m_r;
-                const uint16_t* src_im = img + (size_t) im * GCH * S + m_r;
+                for (int im = 0; im < n_im; ++im) {
+                    uint16_t* dst_im = (im == 0 ? kh : qh) + b * GCH * GTC_KP + m_r;
+                    const uint16_t* src_im = img + (size_t) (im * 2) * GCH * S + m_r;
 #pragma unroll
-                for (int m = 0; m < kPerImg; ++m) {
-                    const int t = m_t0 + kRowStep * m;
-                    gdn_cp16(reinterpret_cast<float*>(dst_im + t * GTC_KP), reinterpret_cast<const float*>(src_im + t * S));
+                    for (int m = 0; m < kPerImg; ++m) {
+                        const int t = m_t0 + kRowStep * m;
+                        gdn_cp16(reinterpret_cast<float*>(dst_im + t * GTC_KP), reinterpret_cast<const float*>(src_im + t * S));
+                    }
+                }
+            } else {
+                int n_im = 4;
+                asm volatile("" : "+r"(n_im));
+#pragma unroll 1
+                for (int im = 0; im < n_im; ++im) {
+                    if constexpr (NP == 2) { if (im == 3) continue; }
+                    uint16_t* dst_im = kh + (im * 2 + b) * GCH * GTC_KP + m_r;
+                    const uint16_t* src_im = img + (size_t) im * GCH * S + m_r;
+#pragma unroll
+                    for (int m = 0; m < kPerImg; ++m) {
+                        const int t = m_t0 + kRowStep * m;
+                        gdn_cp16(reinterpret_cast<float*>(dst_im + t * GTC_KP), reinterpret_cast<const float*>(src_im + t * S));
+                    }
                 }
             }
             if (tid < GCH) gdn_cp16(reinterpret_cast<float*>(sc + b * GCH + tid), reinterpret_cast<const float*>(scg + ((int64_t) ch * HV + vh) * GCH + tid));
@@ -841,13 +909,24 @@ gdn_tc_scan_8c_kernel(float* __restrict__ state, const float* __restrict__ h, co
                 if (t < n) gdn_cp16(dst, h + (c_t0 + t) * C + 2 * HK * S + vh * S + cb + r);
                 else *reinterpret_cast<float4*>(dst) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             }
+            if constexpr (NP == 1) {
 #pragma unroll
-            for (int m = 0; m < 2 * GCH * GCH / 8 / NT; ++m) {
-                const int pc = tid + NT * m, im = pc / (GCH * GCH / 8), t = (pc % (GCH * GCH / 8)) / (GCH / 8), i = (pc % (GCH / 8)) * 8;
-                const int64_t src = ((((int64_t) ch * HV + vh) * 2 + im) * GCH + t) * GCH + i;
-                const int dst = t * GTC_PP + i;
-                gdn_cp16(reinterpret_cast<float*>((im ? tl : th) + dst), reinterpret_cast<const float*>(tig_ + src));
-                gdn_cp16(reinterpret_cast<float*>((im ? pl : ph) + dst), reinterpret_cast<const float*>(pig + src));
+                for (int m = 0; m < GCH * GCH / 8 / NT; ++m) {
+                    const int pc = tid + NT * m, t = pc / (GCH / 8), i = (pc % (GCH / 8)) * 8;
+                    const int64_t src = (((int64_t) ch * HV + vh) * 2 * GCH + t) * GCH + i;
+                    const int dst = t * GTC_PP + i;
+                    gdn_cp16(reinterpret_cast<float*>(th + dst), reinterpret_cast<const float*>(tig_ + src));
+                    gdn_cp16(reinterpret_cast<float*>(ph + dst), reinterpret_cast<const float*>(pig + src));
+                }
+            } else {
+#pragma unroll
+                for (int m = 0; m < 2 * GCH * GCH / 8 / NT; ++m) {
+                    const int pc = tid + NT * m, im = pc / (GCH * GCH / 8), t = (pc % (GCH * GCH / 8)) / (GCH / 8), i = (pc % (GCH / 8)) * 8;
+                    const int64_t src = ((((int64_t) ch * HV + vh) * 2 + im) * GCH + t) * GCH + i;
+                    const int dst = t * GTC_PP + i;
+                    if (im == 0 || NP >= 2) gdn_cp16(reinterpret_cast<float*>((im ? tl : th) + dst), reinterpret_cast<const float*>(tig_ + src));
+                    if (im == 0 || NP == 3) gdn_cp16(reinterpret_cast<float*>((im ? pl : ph) + dst), reinterpret_cast<const float*>(pig + src));
+                }
             }
         }
         gdn_cp_commit();
@@ -870,18 +949,23 @@ gdn_tc_scan_8c_kernel(float* __restrict__ state, const float* __restrict__ h, co
         const int64_t c_t0 = t0 + (int64_t) ch * GCH;
         const int n = (int) min((int64_t) GCH, T - c_t0);
         auto pair_max = [&](int slot, float wmax) {
-            float* row = smax + (b * 3 + slot) * NW;
-            if (lane == 0) row[warp] = wmax;
-            __syncthreads();
-            return fmaxf(row[warp & ~1], row[warp | 1]);
+            if constexpr (NP == 1) {
+                (void) slot;
+                return wmax;
+            } else {
+                float* row = smax + (b * 3 + slot) * NW;
+                if (lane == 0) row[warp] = wmax;
+                __syncthreads();
+                return fmaxf(row[warp & ~1], row[warp | 1]);
+            }
         };
         gdn_cp_wait_all();
         __syncthreads();
         if (ch + 1 < nch) stage(ch + 1, b ^ 1, 1);
         const uint16_t* bkh = kh + b * GCH * GTC_KP;
-        const uint16_t* bkl = kl + b * GCH * GTC_KP;
+        const uint16_t* bkl = (NP == 1) ? nullptr : (kl + b * GCH * GTC_KP);
         const uint16_t* bqh = qh + b * GCH * GTC_KP;
-        const uint16_t* bql = ql + b * GCH * GTC_KP;
+        const uint16_t* bql = (NP == 1) ? nullptr : (ql + b * GCH * GTC_KP);
         const float4* bsc = sc + b * GCH;
         // (a) X = K . S and QS = Q . S (pair_max matches 16-col warp max bit-for-bit)
         float m4[4] = {};
@@ -892,7 +976,7 @@ gdn_tc_scan_8c_kernel(float* __restrict__ state, const float* __restrict__ h, co
         const float ms = fmaxf(fmaxf(m4[0], m4[1]), fmaxf(m4[2], m4[3]));
         const int es = gtc_scale_exp(pair_max(0, gtc_warp_max(ms)));
         float x[2][4] = {}, qs[2][4] = {};
-        gtc_prod_state_8c(s, gtc_pow2(es), bkh, bkl, bqh, bql, x, qs);
+        gtc_prod_state_8c<(NP == 1 ? 1 : 3), (NP == 3 ? 3 : 1)>(s, gtc_pow2(es), bkh, bkl, bqh, bql, x, qs);
         // (b) Y = beta_i (V - e'_i X), 0-conflict LDS.64 on sv[GCH][VP]
         const float eS = gtc_pow2(-(8 + es));
         float y[2][4];
@@ -916,7 +1000,7 @@ gdn_tc_scan_8c_kernel(float* __restrict__ state, const float* __restrict__ h, co
             for (int q = 0; q < 4; ++q) my4[q] = fmaxf(my4[q], fabsf(y[mt][q]));
         const int ey = gtc_scale_exp(pair_max(1, gtc_warp_max(fmaxf(fmaxf(my4[0], my4[1]), fmaxf(my4[2], my4[3])))));
         float d[2][4] = {};
-        gtc_prod_dt_8c<true>(y, gtc_pow2(ey), th, tl, d);
+        gtc_prod_dt_8c<true, (NP == 1 ? 1 : 3)>(y, gtc_pow2(ey), th, tl, d);
         const float sYT = gtc_pow2(-ey) * ste[b];
 #pragma unroll
         for (int mt = 0; mt < 2; ++mt)
@@ -938,7 +1022,7 @@ gdn_tc_scan_8c_kernel(float* __restrict__ state, const float* __restrict__ h, co
             o[mt][0] = qs[mt][0] * e0; o[mt][1] = qs[mt][1] * e0;
             o[mt][2] = qs[mt][2] * e1; o[mt][3] = qs[mt][3] * e1;
         }
-        gtc_prod_dt_8c<true>(d, sD, ph, pl, o);
+        gtc_prod_dt_8c<true, (NP == 3 ? 3 : 1)>(d, sD, ph, pl, o);
 #pragma unroll
         for (int mt = 0; mt < 2; ++mt) {
             const int t0_ = 16 * mt + gid;
@@ -968,7 +1052,7 @@ gdn_tc_scan_8c_kernel(float* __restrict__ state, const float* __restrict__ h, co
             dd[mt][0] = d[mt][0] * f0; dd[mt][1] = d[mt][1] * f0;
             dd[mt][2] = d[mt][2] * f1; dd[mt][3] = d[mt][3] * f1;
         }
-        gtc_update_state_8c(s, dd, bkh, bkl);
+        gtc_update_state_8c<(NP == 1 ? 1 : 3)>(s, dd, bkh, bkl);
 #pragma unroll
         for (int kk = 0; kk < S / 16; ++kk)
 #pragma unroll

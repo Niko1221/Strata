@@ -260,7 +260,28 @@ def _signals(a, want: dict) -> dict:
         return {"args": [], "vram_mib": None}
 
 
-HY4_DRAFTING_LINE = "Tencent Hy4-Flash has its DFly2 drafter built into the model file; no separate drafter download is needed."
+def _qwen4_mtp_repair(a, sig: dict) -> bool:
+    """Does this Qwen4 run config need its missing draft layer repaired at the Load (strata_control/qwen4_mtp_repair.needed)?  Never raises."""
+    try:
+        from strata_control import qwen4_mtp_repair
+        cfg = json.loads(Path(a.config).read_text(encoding="utf-8-sig")) if a.config else None
+        vram = sig.get("vram_mib")
+        return qwen4_mtp_repair.needed(cfg, vram_gib=(float(vram) / 1024.0) if vram else None)
+    except Exception:                                        # noqa: BLE001 - an early question is never a reason to stop
+        return False
+
+
+def _qwen4_mtp_gb(a=None) -> float:
+    """What the repair downloads: 0 when the pinned file is already on the disk (only the run config's keys are written), else the pinned file's size."""
+    from strata_control import qwen4_mtp_repair
+    try:
+        cfg = json.loads(Path(a.config).read_text(encoding="utf-8-sig")) if a is not None and a.config else None
+    except Exception:                                        # noqa: BLE001
+        cfg = None
+    return round(qwen4_mtp_repair.download_gb(cfg) if cfg is not None else qwen4_mtp_repair.mtp_gb(), 2)
+
+
+HY4_DRAFTING_LINE ="Tencent Hy4-Flash has its DFly2 drafter built into the model file; no separate drafter download is needed."
 INKLING_DRAFTING_LINE = ("Inkling-2-Mini's drafter is DFlash 2: dflash2.safetensors (0.55 GB) beside the model file. Setup and update download it; without it the model runs "
                              "with no drafter. This command downloads nothing for Inkling-2-Mini.")
 
@@ -284,6 +305,52 @@ def _is_inkling_drafting(a) -> bool:
     except Exception:
         pass
     return False
+
+
+def _inkling_missing_drafter(a) -> tuple[Path, int] | None:
+    """0.2.32: (the model's folder, the file's size) when the run config (--config) is Strata's own Inkling-2-Mini install whose DFlash 2 file (dflash2.safetensors) is not beside
+    the model and drafting was not turned off; None otherwise.  The person's own folder (a model outside Strata's models/inkling-2-mini folder) is never written to."""
+    from serve import inkling_kind
+    from strata_control import inkling_family
+    if not getattr(a, "config", None):
+        return None
+    try:
+        cfg = json.loads(Path(a.config).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    if not inkling_kind.is_inkling(cfg):
+        return None
+    raw = cfg.get("drafting")
+    if raw is False or str(raw or "").strip().lower() in ("off", "none", "false", "0") or str(getattr(a, "mode", None) or "").lower() == "off":
+        return None
+    model = inkling_kind.model_of(cfg)
+    if not model or inkling_family.dflash2_sidecar(model) is not None:
+        return None
+    folder = Path(model).parent                                                                # where dflash2_sidecar looks: beside the model
+    strata_own = any(p.name == inkling_family.FAMILY and p.parent.name == "models" for p in (folder, *folder.parents))
+    if not strata_own:
+        return None
+    return folder, int(inkling_family.size_of(inkling_family.DFLASH2_FILE))
+
+
+def _inkling_fetch_drafter(a, missing: tuple[Path, int], machine: bool) -> int:
+    """Fetch the DFlash 2 file beside Strata's own Inkling install (setup's own fetch: pinned size and SHA-256; a failed fetch leaves nothing behind and is not an error)."""
+    import argparse
+    from strata_cli.launch.catalog import Catalog
+    folder, size = missing
+    S = Catalog().strata.setup_module()
+    try:
+        got = S.inkling_fetch_dflash2(argparse.Namespace(gguf_dir=None), folder, False)
+    except SystemExit:
+        got = None
+    ok = got is not None
+    msg = (f"Downloaded the DFlash 2 drafter ({size / 1e9:.2f} GB) beside the model: the next start uses it." if ok
+           else "The DFlash 2 drafter could not be downloaded; the model runs without a drafter. The next Load tries again.")
+    if machine:
+        print(json.dumps({"schema_version": 1, "ok": ok, "event": "result", "pack": str(got) if ok else None, "skipped": False, "message": msg}, ensure_ascii=False))
+    else:
+        print(msg)
+    return 0 if ok else 1
 
 
 def _is_hy4_drafting(a) -> bool:
@@ -329,10 +396,14 @@ def run(a) -> int:
         is_ink = _is_inkling_drafting(a)
         line = INKLING_DRAFTING_LINE if is_ink else HY4_DRAFTING_LINE
         drafter_id = "dflash2" if is_ink else "dfly2"
+        ink_missing = _inkling_missing_drafter(a) if is_ink else None        # (folder, bytes): Strata's own Inkling install whose dflash2.safetensors is not there
+        if is_ink and ink_missing is not None and a.drafting_command != "plan":
+            return _inkling_fetch_drafter(a, ink_missing, machine)
         if a.drafting_command == "plan":
             if machine:
-                print(json.dumps({"schema_version": 1, "ok": True, "needed": False, "tuned_needed": False, "mtp_here": False,
-                                  "mtp_needed": False, "mtp_gb": 0.0, "serves": False, "ready": True, "gb": 0.0,
+                ink_gb = round(ink_missing[1] / 1e9, 2) if ink_missing is not None else 0.0
+                print(json.dumps({"schema_version": 1, "ok": True, "needed": ink_missing is not None, "tuned_needed": False, "mtp_here": False,
+                                  "mtp_needed": False, "mtp_gb": 0.0, "serves": False, "ready": ink_missing is None, "gb": ink_gb,
                                   "drafter": drafter_id, "choice": "off" if getattr(a, "mode", None) == "off" else "auto",
                                   "split": False, "note": "", "line": line, "text": line,
                                   "support": "none", "support_line": line}, ensure_ascii=False))
@@ -357,7 +428,8 @@ def run(a) -> int:
     is_q4 = drafting.is_qwen4_model(want["model_name"], want["family"], args=sig.get("args"))
     needed = drafting.needs_pack(**want, **sig) or drafting.needs_tuned(**want, **sig)       # (the tuned drafter is a download of its own, where the set and the card use it)
     tuned_needed = drafting.needs_tuned(**want, **sig)
-    mtp_needed = False if is_q4 else (
+    q4_repair = _qwen4_mtp_repair(a, sig) if is_q4 else False      # 0.2.32: a main-route tier whose draft layer is missing while Auto means the MTP here (strata_control/qwen4_mtp_repair.py)
+    mtp_needed = q4_repair if is_q4 else (
         drafting.needs_mtp(**want, **sig) or (not needed and want["mtp_here"] is False and drafting.normalize(want["mode"]) != "off"
                                               and not drafting.intel_plain(want["backend"], want["model_name"])
                                               and drafting.decide(**want, **sig).drafter == "off")
@@ -371,7 +443,7 @@ def run(a) -> int:
             support = drafting.hardware_support(want["backend"], want["archs"], want["model_name"])
             plan_exe = drafting.installed_engine_exe(want["backend"])
         # serves: this computer's engine can run DFlash2 (the build has the code and the card is one it is made for); the app offers the choice only then
-        result = {**drafting_fetch.plan(folder, plan_exe, model_name=want["model_name"], backend=want["backend"], archs=want["archs"], **sig), "needed": needed, "tuned_needed": tuned_needed, "mtp_here": want["mtp_here"], "mtp_needed": mtp_needed, "mtp_gb": MTP_FETCH_GB if mtp_needed else 0.0,
+        result = {**drafting_fetch.plan(folder, plan_exe, model_name=want["model_name"], backend=want["backend"], archs=want["archs"], **sig), "needed": needed, "tuned_needed": tuned_needed, "mtp_here": want["mtp_here"], "mtp_needed": mtp_needed, "mtp_gb": (_qwen4_mtp_gb(a) if q4_repair else MTP_FETCH_GB) if mtp_needed else 0.0, "mtp_repair": q4_repair,
                   "serves": drafting.ENGINE_SERVES_DFLASH2 and support.can_run, "drafter": decision.drafter,
                   "choice": drafting.choice_of(want["mode"], model_name=want["model_name"], family=want["family"], backend=want["backend"], archs=want["archs"], engine=want.get("engine"), **sig),
                   "split": bool(getattr(a, "_split", False)), "note": decision.note, "line": drafting.summary_line(decision), "support": support.level, "support_line": support.line}

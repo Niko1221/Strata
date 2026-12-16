@@ -241,6 +241,9 @@ def pack_engine(folder: Path, out: Path, fmt: str = "tar.gz", *, url_prefix: str
              "manifest_sha256": _sha256(folder / ec.MANIFEST), "installed_bytes": installed, "notes": component.notes}
     if component.shape:
         entry["shape"] = component.shape
+    words = (getattr(component, "raw", None) or {}).get("features")
+    if isinstance(words, (list, tuple)) and words:
+        entry["features"] = sorted(str(w) for w in words)           # what the package declares (strata_on_main, strata_tiers): a PC judges the engine it is about to install from the signed feed
     (Path(out) / (name + ".entry.json")).write_text(json.dumps(entry, indent=1) + "\n", encoding="utf-8")
     return entry
 
