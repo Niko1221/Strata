@@ -478,6 +478,44 @@ class PreTokenizerType(unittest.TestCase):
             self.assertTrue(cfg["ignore_merges"])
             self.assertEqual(cfg["pre_pattern"], ST.QWEN35_PATTERN)
 
+    def test_explicit_ignore_merges_overrides_pre_default_and_extract_hf_roundtrip(self):
+        import json
+        import tempfile
+        toks = ["a", "b", "c", "ab", "abc"]
+        # Explicit flag overrides the pre-type default in both directions.
+        q35_on = ST.Tokenizer(toks, ["a b"], None, "qwen35", ignore_merges=True)
+        q4_off = ST.Tokenizer(toks, ["a b"], None, "qwen4", ignore_merges=False)
+        self.assertTrue(q35_on.ignore_merges)
+        self.assertFalse(q4_off.ignore_merges)
+        self.assertEqual(q35_on.encode("abc"), [4])
+        self.assertEqual(q4_off.encode("abc"), [3, 2])
+        # An extracted HF tokenizer whose metadata says ignore_merges=true keeps that behaviour when
+        # reloaded the way serve/server.py loads pack/tokenizer/ (even when extracted with pre="qwen35").
+        with tempfile.TemporaryDirectory() as d:
+            hf_dir = Path(d) / "hf"
+            hf_dir.mkdir()
+            (hf_dir / "tokenizer.json").write_text(json.dumps({
+                "version": "1.0",
+                "added_tokens": [],
+                "model": {"type": "BPE", "vocab": {t: i for i, t in enumerate(toks)}, "merges": ["a b"], "ignore_merges": True},
+            }), encoding="utf-8")
+            for pre in ("qwen35", "qwen4"):
+                pack = Path(d) / f"pack_{pre}"
+                cfg = ST.extract_hf(hf_dir, pack, pre=pre)
+                self.assertTrue(cfg["ignore_merges"])
+                tdir = pack / "tokenizer"
+                vocab = json.loads((tdir / "vocab.json").read_text(encoding="utf-8"))
+                loaded = [None] * len(vocab)
+                for t, i in vocab.items():
+                    loaded[i] = t
+                merges = (tdir / "merges.txt").read_text(encoding="utf-8").split("\n")
+                types = json.loads((tdir / "token_type.json").read_text(encoding="utf-8"))
+                tcfg = json.loads((tdir / "tokenizer.json").read_text(encoding="utf-8"))
+                reloaded = ST.Tokenizer(loaded, merges, types, tcfg.get("pre") or "qwen35", tcfg.get("special_ids") or None,
+                                        normalizer=tcfg.get("normalizer"), ignore_merges=tcfg.get("ignore_merges"))
+                self.assertTrue(reloaded.ignore_merges)
+                self.assertEqual(reloaded.encode("abc"), [4])
+
     def test_accepted_types_split_as_before(self):
         rnd = random.Random(7)
         toks = [chr(i) for i in range(32, 127)] + ["\n", "\t", "你", "好"]
