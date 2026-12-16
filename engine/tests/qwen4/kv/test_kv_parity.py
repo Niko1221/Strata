@@ -1,0 +1,274 @@
+"""Offline protocol and statistics checks. No GPU or model required."""
+import sys
+import time
+from copy import deepcopy
+
+import pytest
+
+import kv_parity as bench
+
+
+def case(*args):
+    c = bench.parse_args([sys.executable, "profile.json", "out", "--prompt", "512",
+                          "--decode", "3", "--rounds", "40", *args])
+    c.prefill = 256
+    return c
+
+
+def profile():
+    return dict(args=["--pack", "demo/pack", "--native", "demo", "--native-dense-gguf", "demo/trunk",
+                      "--ple-gguf", "demo/ple", "--expert-profile", "demo/experts", "--kv", "int8",
+                      "--spec", "2", "--kv-resident", "196608", "--batch-mtp", "--batch-groups", "2",
+                      "--prefill", "256", "--max-context", "524288", "--vision"],
+                user_args=["--kv-resident", "196608"], qwen4_mtp="demo/mtp")
+
+
+def test_profile_and_pair():
+    cmd, env, public = bench.command(profile(), case(), "int8")
+    assert cmd[0] == "--serve"
+    assert cmd.count("--kv-resident") == cmd.count("--spec") == 1
+    assert public["--layer-split"] == "22" and public["--batch"] == "4"
+    assert public["--pack"] == "pack" and public["--mtp"] == "mtp"
+    assert env["STRATA_PIPED_MTP"] == "1" and env["STRATA_BATCH_MTP"] == "0"
+    single = case("--gpus", "1", "--split", "none", "--groups", "1", "--slots", "1",
+                  "--no-mtp", "--resident", "0", "--tail", "0")
+    cmd, env, public = bench.command(profile(), single, "kvarn6/kvarn4")
+    assert not {"--batch", "--kv", "--layer-split", "--mtp", "--spec", "--batch-mtp"}.intersection(cmd)
+    assert (public["--k"], public["--v"], public["--kv-tail"]) == ("kvarn6", "kvarn4", "0")
+    assert env["CUDA_VISIBLE_DEVICES"] == "1"
+    with pytest.raises(bench.Invalid):
+        bench.command(dict(profile(), user_args=["--batch", "1"]), single, "int8")
+
+
+def test_no_downgrades():
+    c = case()
+    info = bench.fields(("context=524288 kv=kvarn4 kv_extended=kvarn4 T=128 kv_resident=196608 "
+                         "prefill_stages=2 prefill_cap=256 batch_slots=4 batch_groups=2 spec=2").split())
+    logs = ("CUDA1 holds its weights, session [22, 40)\n--batch-mtp: 4 slot drafters on CUDA1\n"
+            "STRATA_PIPED_MTP: 2 pipelined groups of 2 slots draft up to 1 MTP proposal per slot each window")
+    bench.check_info(c, "kvarn4", info, logs)
+    bench.check_info(c, "kvarn4", dict(info, spec="4", mtp_max="2", lookup="3"), logs)
+    with pytest.raises(bench.Invalid, match="MTP window"):
+        bench.check_info(c, "kvarn4", dict(info, spec="4", mtp_max="3", lookup="3"), logs)
+    for key in info:
+        with pytest.raises(bench.Invalid):
+            bench.check_info(c, "kvarn4", {**info, key: "0"}, logs)
+    with pytest.raises(bench.Invalid):
+        bench.check_info(c, "kvarn4", info, logs.replace("22", "19"))
+    with pytest.raises(bench.Invalid, match="piped MTP"):
+        bench.check_info(c, "kvarn4", info, logs.replace("1 MTP proposal", "2 MTP proposals"))
+
+
+@pytest.mark.parametrize("prompt", ["200000", "196608", "196607", "196605"])
+def test_misses_must_be_measured_after_warmup(prompt):
+    c = case("--prompt", prompt)
+    before = {(i, j): dict(reads=100, misses=10, bytes=20480, overflow=0, fallback=0,
+                           evictions=0, resident=196608, kv="int8", layers=5)
+              for i in range(2) for j in range(-1, 4)}
+    after = {owner: dict(row, reads=200, misses=11, bytes=24576) for owner, row in before.items()}
+    delta = bench.check_stats(c, "int8", before, after)
+    assert len(delta) == 10 and delta[0]["bytes"] == 4096
+    after[1, 3]["misses"] = 10
+    with pytest.raises(bench.Invalid, match="RAM refill on stage 1 slot 3"):
+        bench.check_stats(c, "int8", before, after)
+    for slot in range(4):
+        after[1, slot]["misses"] = 10
+    with pytest.raises(bench.Invalid, match="RAM refill on stage 1 slot 0"):
+        bench.check_stats(c, "int8", before, after)
+    for slot in range(-1, 4):
+        for snap in (before, after):
+            snap[1, slot].update(layers=0, resident=0, reads=0, misses=0, bytes=0)
+    assert bench.check_stats(c, "int8", before, after)[-1]["layers"] == 0
+    after[1, 0]["layers"] = 1
+    with pytest.raises(bench.Invalid, match="ownership"):
+        bench.check_stats(c, "int8", before, after)
+    del after[1, 0]
+    with pytest.raises(bench.Invalid, match="owner"):
+        bench.check_stats(c, "int8", before, after)
+
+
+class Stream:
+    def __init__(self, lines):
+        self.lines = iter(lines)
+        self.commands = []
+
+    def send(self, text):
+        self.commands.append(text)
+
+    def begin(self):
+        self.deadline = time.monotonic() + 5
+
+    def remaining(self):
+        return self.deadline - time.monotonic()
+
+    def read(self):
+        return time.monotonic(), next(self.lines).split()
+
+
+DONE = "DONE 1 512 772.6 14.0 length 0 0 0 0 0 0 0 0.0 512 0 chunk=256 experts_streamed=0"
+REPLY = ["T 1", DONE, "BADM 0 1", "BT 0 2", "T 8", DONE, "BADM 1 1",
+         "BT 1 5", "BT 1 9", "BDONE 1 3 length 20 drafts=2:1", "BT 0 6",
+         "BDONE 0 3 length 25 drafts=2:0"]
+
+
+@pytest.mark.parametrize("arrival", ["simultaneous", "staggered"])
+def test_overlapping_admissions(arrival):
+    c = case("--slots", "2", "--arrival", arrival, "--stagger", ".001")
+    engine, rows = Stream(REPLY), []
+    bench.requests(engine, c, ["1,2", "5,6"], 3, rows)
+    bench.validate_rows(c, rows)
+    assert engine.commands == ["BGEN 0 3 slot_read=1 1,2", "BGEN 1 3 slot_read=1 5,6"]
+    assert rows[1]["accepted"] == 1 and rows[0]["accepted"] == 0
+    assert rows[0]["decode_ms"] == 39 and rows[1]["decode_ms"] == 34
+    assert rows[1]["end"] < rows[0]["end"]
+
+
+def test_serial_and_false_overlap():
+    engine = Stream(REPLY[:4] + REPLY[-2:] + REPLY[4:10])
+    c = case("--slots", "2")
+    with pytest.raises(bench.Invalid, match="active together"):
+        bench.requests(engine, c, ["1", "2"], 3, [])
+    c.arrival = "serial"
+    rows = []
+    bench.requests(Stream(REPLY[:4] + REPLY[-2:] + REPLY[4:10]), c, ["1", "2"], 3, rows)
+    assert rows[0]["end"] <= rows[1]["dispatch"]
+
+
+def test_slot_read_and_reuse():
+    c = case("--slots", "2", "--mode", "reuse", "--suffix", "128")
+    corpus = ["1", "2", "3"]
+    warm = bench.prompts(c, corpus, 5, True)
+    timed = bench.prompts(c, corpus, 5)
+    assert warm[0] != warm[1]
+    for t, w in zip(timed, warm):
+        assert len(w.split(",")) == 386
+        assert t.split(",")[:384] == w.split(",")[:384]
+        assert t.split(",")[384] != w.split(",")[384]
+    engine = Stream(REPLY)
+    bench.requests(engine, c, warm, 3, [], pin=384)
+    assert engine.commands[0] == f"BGEN 0 3 pin=384 {warm[0]}"
+    lines = ["DONE 0 512 5.0 0.0 length 0 0 384 0 0 0 0 0.0 128 0", "BADM 0 1",
+             "DONE 0 512 4.0 0.0 length 0 0 384 0 0 0 0 0.0 128 0", "BADM 1 1"]
+    for j in (0, 1):
+        lines += [f"BT {j} 4"] * 3 + [f"BDONE {j} 3 length 10 read=100 drafts=1:0"]
+    rows = []
+    bench.requests(Stream(lines), c, timed, 3, rows)
+    bench.validate_rows(c, rows)
+    assert rows[0]["prompt_ms"] == 105 and rows[0]["fresh"] == 128
+    assert bench.metrics(rows)["slot0.prompt_tps"] == pytest.approx(128000/105)
+    rows[1].update(reused=1, fresh=511)
+    with pytest.raises(bench.Invalid, match="prefix reuse"):
+        bench.validate_rows(c, rows)
+
+
+def test_pipe_protocol_single_slot():
+    script = """
+import sys
+print('INFO context=524288 kv=int8')
+print('READY 524288 stop')
+assert input() == 'KVSTATS'
+print('KV_BENCH stage=0 slot=-1 reads=0')
+print('KV_END')
+assert input() == 'GEN 3 1,2'
+for i in range(3):
+    print('T', i)
+print('DONE 3 512 10.5 5.5 length 2 2 0 0 0 0 0 0.0 512 0')
+assert input() == 'QUIT'
+"""
+    e = bench.Engine(case().exe, ["-u", "-c", script], {}, 5)
+    try:
+        assert e.ready()["kv"] == "int8"
+        assert e.stats()[0, -1]["reads"] == "0"
+        c = case("--groups", "1", "--slots", "1")
+        rows = []
+        bench.requests(e, c, ["1,2"], 3, rows)
+        bench.validate_rows(c, rows)
+    finally:
+        e.close(True)
+
+
+@pytest.mark.parametrize("blocked_write", [True, False])
+def test_deadline_includes_stalled_pipe_and_progress(blocked_write):
+    script = """
+import time
+print('INFO context=524288 kv=int8')
+print('READY 524288 stop')
+for i in range(200):
+    print('PP', i)
+    time.sleep(.025)
+"""
+    e = bench.Engine(case().exe, ["-u", "-c", script], {}, 5)
+    try:
+        e.ready()
+        e.timeout = .25
+        c = case("--slots", "1", "--groups", "1")
+        start = time.monotonic()
+        with pytest.raises(bench.Invalid, match="deadline exceeded"):
+            bench.requests(e, c, ["1," * (2000000 if blocked_write else 1) + "1"], 3, [])
+    finally:
+        e.close(False)
+    assert time.monotonic() - start < 3
+    assert e.p.poll() is not None
+
+
+def test_solo_mtp_requires_non_lookup_drafts_for_timed_turn():
+    logs = ("strata mtp: draft layer loaded (example)\n"
+            "strata serve: prompt 12 tokens = 0 reused + 12 read, drafts accepted 2 of 2, 2 checkpoints\n"
+            "strata serve: prompt 512 tokens = 0 reused + 512 read, drafts accepted 4 of 6, 2 checkpoints\n")
+    row = dict(accepted=4, proposed=6)
+    marker = "strata serve: suffix drafts: 3 windows, "
+    with pytest.raises(bench.Invalid, match="unverified MTP"):
+        bench.solo_drafts(row, logs + marker + "4 of 6 drafts accepted\n", True)
+    with pytest.raises(bench.Invalid, match="ambiguous suffix count"):
+        bench.solo_drafts(row, logs + marker, True)
+    with pytest.raises(bench.Invalid, match="ambiguous MTP"):
+        bench.solo_drafts(row, logs, False)
+    with pytest.raises(bench.Invalid, match="no MTP layer"):
+        bench.solo_drafts(row, logs.split("\n", 1)[1], True)
+    bench.solo_drafts(row, logs + marker + "2 of 3 drafts accepted\n", True)
+    assert (row["mtp_accepted"], row["mtp_proposed"]) == (2, 3)
+    bench.solo_drafts(row, logs, True)
+    assert (row["mtp_accepted"], row["mtp_proposed"]) == (4, 6)
+
+
+def test_gate_checks_each_control_and_preserves_missing_rounds():
+    c = case("--mode", "reuse", "--suffix", "128",
+             "--slots", "1", "--groups", "1")
+    row = dict(slot=0, prompt_ms=10, decode_ms=10, tokens=[1, 2, 3], fresh=128, reused=384,
+               dispatch=0, end=4)
+    records = {kv: [dict(status="measured", rows=[deepcopy(row)]) for _ in range(c.rounds)]
+               for kv in bench.formats_for(c)}
+    for r in records["fp16"]:
+        r["rows"][0]["decode_ms"] = 7
+    report = bench.qualify(c, records)
+    assert report["status"] == "pass"
+    assert "fp16" not in report["comparisons"]
+    assert report["reference"]["fp16"]["slot0.decode_tps.p50"]["ratio"] == pytest.approx(.7)
+    excluded = case("--exclude", "k8v4", "--exclude", "fp8", "--mode", "reuse", "--suffix", "128",
+                    "--slots", "1", "--groups", "1")
+    partial = {k: records[k] for k in bench.formats_for(excluded)}
+    assert bench.qualify(excluded, partial)["status"] == "incomplete"
+    for r in records["kvarn4"]:
+        r["rows"][0].update(reused=1, fresh=511)
+    assert bench.qualify(c, records)["status"] == "incomplete"
+    for r in records["kvarn4"]:
+        r["rows"][0].update(reused=384, fresh=128)
+    for r in records["q4_0"]:
+        r["rows"][0]["decode_ms"] = 8
+    result = bench.qualify(c, records)
+    assert result["status"] == "fail"
+    assert result["comparisons"]["q4_0"]["slot0.decode_tps.p50"]["ratio"] == pytest.approx(.8)
+    records["int8"].pop()
+    assert bench.qualify(c, records)["status"] == "incomplete"
+
+
+def test_sparse_and_truncated():
+    c = case("--rounds", "1", "--prompt", "524032", "--slots", "1", "--groups", "1")
+    records = {kv: [dict(status="measured")] for kv in bench.formats_for(c)}
+    assert bench.qualify(c, records)["status"] == "smoke"
+    del records["int8"]
+    assert bench.qualify(c, records)["status"] == "incomplete"
+    with pytest.raises(bench.Invalid, match="truncated"):
+        bench.validate_rows(c, [dict(prompt=524032, fresh=524032, tokens=[1, 2])])
+    with pytest.raises(bench.Invalid, match="prompt size"):
+        bench.validate_rows(c, [dict(prompt=524031, fresh=524031, tokens=[1, 2, 3])])

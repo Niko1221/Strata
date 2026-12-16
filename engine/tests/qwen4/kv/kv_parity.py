@@ -1,0 +1,597 @@
+#!/usr/bin/env python3
+"""One matched native Qwen4 KV benchmark cell, in isolated --serve processes.
+
+Example (start with --rounds 1 for a smoke test):
+  python kv_parity.py ENGINE PROFILE.json RESULTS.jsonl --candidate kvarn4 \
+    --prompt 524032 --decode 128 --rounds 40
+PROFILE is a local Strata Qwen4 GGUF profile like the Q5_K_S 4x512K preset.
+Use a separate result file for each case. Run below, at and above the window,
+and near the context limit. --corpus accepts a JSON array of public Qwen4 token
+IDs, cycled after a distinct per-client marker. Default synthetic IDs measure
+load only. Keep build, hardware, memory and quality evidence alongside results.
+
+Each round rotates the launch order. Warm runs prime with a different prompt.
+Reuse pins the desired prefix before a different two-token suffix. --arrival serial runs the slots one at a
+time, without making a concurrency claim. ITL uses native token line arrivals.
+STRATA_KV_BENCH=1 enables KVSTATS between requests. Its stdout reply is one
+KV_BENCH stage=0 slot=-1 reads=10 misses=2 bytes=1024 evictions=0 overflow=0
+fallback=0 kv=kvarn4 resident=196608 layers=5 line per owner, then KV_END. Main is -1.
+FP16 is reported as a reference only. Each quantized control gates performance.
+Use --legacy for smoke tests on engines without counters (never qualifies).
+"""
+import argparse
+import json
+import math
+import os
+import queue
+import re
+import subprocess
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as WriteTimeout
+from pathlib import Path
+
+import numpy as np
+
+
+class Invalid(Exception):
+    """A request or measurement cannot support a performance claim."""
+
+
+def require(ok, message):
+    if not ok:
+        raise Invalid(message)
+
+
+def fields(words):
+    return dict(word.split("=", 1) for word in words if "=" in word)
+
+
+def command(profile, case, kv):
+    """Allow only benchmark inputs from the preset. Never launch its wrapper."""
+    flags = {"--vision", "--no-prefill-borrow", "--mmap-experts", "--batch-mtp"}
+    paths = {"--pack", "--native-dense-gguf", "--ple-gguf", "--expert-profile"}
+    values = paths | {"--native", "--expert-cache", "--prefill", "--vram-reserve-mib", "--kv", "--spec",
+                      "--max-context", "--rope-scaling", "--rope-scale", "--yarn-orig-ctx",
+                      "--ple-io", "--kv-resident", "--conversation-cache-mib", "--batch-groups"}
+    options = {}
+    args = iter(profile["args"])
+    for key in args:
+        require(key in flags | values and key not in options, "unknown or duplicate profile flag")
+        value = None if key in flags else next(args, None)
+        require(key in flags or (isinstance(value, str) and not value.startswith("--")),
+                "invalid profile value")
+        options[key] = value
+    require(paths <= options.keys() and options["--kv"] == "int8", "expected INT8 GGUF preset")
+    require(profile.get("user_args", []) in ([], ["--kv-resident", options["--kv-resident"]]),
+            "unexpected preset overrides")
+    for key in ("--spec", "--batch-groups", "--batch-mtp"):
+        options.pop(key, None)
+    options.update({"--max-context": str(case.context), "--kv-resident": str(case.resident)})
+    if "/" in kv:
+        del options["--kv"]
+        options["--k"], options["--v"] = kv.split("/")
+    else:
+        options["--kv"] = kv
+    if kv.startswith("kvarn"):
+        if case.tail is not None:
+            options["--kv-tail"] = str(case.tail)
+        if case.iters is not None:
+            options["--kv-kvarn-iters"] = str(case.iters)
+    if case.split:
+        options["--layer-split"] = case.split
+    if case.slots > 1:
+        options["--batch"] = str(case.slots)
+        options["--batch-groups"] = str(case.groups)
+        if case.mtp:
+            options["--batch-mtp"] = None
+    options["--conversation-cache-min-tokens"] = "1024"
+    if case.mtp:
+        options.update({"--mtp": profile["qwen4_mtp"], "--spec": "2", "--spec-min-p": "0.5"})
+    env = {"CUDA_VISIBLE_DEVICES": ",".join(map(str, case.gpus)),
+           "STRATA_BATCH_MTP": "0", "STRATA_PIPED_MTP": str(int(case.mtp and case.groups > 1)),
+           "STRATA_FILE_RELEASE": "1", "STRATA_KV_BENCH": str(int(not case.legacy))}
+    argv = ["--serve"]
+    public = {}
+    for key, value in options.items():
+        argv.append(key)
+        if value is not None:
+            argv.append(value)
+        public[key] = Path(value).name if key in paths | {"--mtp"} else value
+    return argv, env, public
+
+
+def effective_window(case):
+    return 0 if case.resident == case.context else case.resident
+
+
+def check_info(case, kv, info, logs):
+    expected = {"context": case.context, "kv": kv, "kv_resident": effective_window(case),
+                "prefill_stages": len(case.gpus), "prefill_cap": case.prefill,
+                "batch_slots": case.slots if case.slots > 1 else 0}
+    if case.slots > 1:
+        expected["batch_groups"] = case.groups
+    if case.mtp:
+        # The default suffix lookup can widen INFO spec beyond the MTP window.
+        spec = int(info["spec"])
+        cap = int(info.get("mtp_max", 0))
+        require((spec == 2 and cap in (0, 2)) or
+                (spec >= 2 and cap == 2 and int(info.get("lookup", 0)) > 0),
+                "effective MTP window mismatch")
+    if kv.startswith("kvarn"):
+        expected.update(kv_extended=kv, T=case.tail if case.tail is not None else 128)
+        if case.iters is not None:
+            expected["I"] = case.iters
+    for key, value in expected.items():
+        require(info.get(key, "0" if key == "batch_slots" else None) == str(value),
+                f"effective {key} mismatch")
+    if case.split:
+        cuts = list(map(int, case.split.split(","))) + [40]
+        for gpu, (start, stop) in enumerate(zip(cuts, cuts[1:]), 1):
+            require(f"CUDA{gpu} holds its weights, session [{start}, {stop})" in logs,
+                    "layer split changed")
+    if case.mtp and case.slots > 1:
+        require(f"--batch-mtp: {case.slots} slot drafters on CUDA{len(case.gpus)-1}" in logs,
+                "missing MTP drafters")
+        if case.groups > 1:
+            n = case.slots // case.groups
+            require(f"STRATA_PIPED_MTP: {case.groups} pipelined groups of {n} "
+                    f"slot{'s' if n != 1 else ''} draft up to 1 MTP proposal per slot each window" in logs,
+                    "missing or changed piped MTP")
+
+
+COUNTERS = ("reads", "misses", "bytes", "evictions", "overflow", "fallback")
+
+
+def check_stats(case, kv, before, after):
+    slots = range(-1, case.slots if case.slots > 1 else 0)
+    owners = {(stage, slot) for stage in range(len(case.gpus)) for slot in slots}
+    require(set(before) == set(after) == owners, "missing KV owner")
+    deltas = []
+    layers = [int(before[stage, -1]["layers"]) for stage in range(len(case.gpus))]
+    require(min(layers) >= 0 and sum(layers) > 0, "no QSA layers")
+    for stage, slot in sorted(owners):
+        a, b = before[stage, slot], after[stage, slot]
+        window = effective_window(case) if layers[stage] else 0
+        for row in (a, b):
+            require(int(row["layers"]) == layers[stage], "QSA ownership changed")
+            require(row["kv"] == kv and int(row["resident"]) == window, "KV policy changed")
+        delta = {k: int(b[k]) - int(a[k]) for k in COUNTERS}
+        require(min(delta.values()) >= 0 and delta["overflow"] == 0, "counter reset or overflow")
+        if window and (slot >= 0 or case.slots == 1):
+            require(delta["reads"] > 0, "no streamed reads on active owner")
+            if case.prompt + case.decode >= window:
+                require(delta["misses"] and delta["bytes"],
+                        f"no proven RAM refill on stage {stage} slot {slot}")
+        deltas.append(dict(stage=stage, slot=slot, layers=layers[stage], **delta))
+    return deltas
+
+
+class Engine:
+    """Drain stdout independently so long prompt writes cannot block token reads."""
+
+    def __init__(self, exe, argv, switches, timeout):
+        self.lines = queue.Queue()
+        self.logs = []
+        self.timeout = timeout
+        self.begin()
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("STRATA_")}
+        self.p = subprocess.Popen([str(exe), *argv], cwd=exe.parent, env={**env, **switches},
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                                  errors="replace", bufsize=1)
+        self.readers = [threading.Thread(target=self.drain, args=(pipe,), daemon=True)
+                        for pipe in (self.p.stdout, self.p.stderr)]
+        self.writer = ThreadPoolExecutor(max_workers=1)
+        for t in self.readers:
+            t.start()
+
+    def drain(self, pipe):
+        for line in pipe:
+            if pipe is self.p.stdout:
+                self.lines.put((time.monotonic(), line.split()))
+            elif any(s in line for s in ("holds its weights, session", "slot drafters on",
+                                         "pipelined group", "strata mtp: draft layer loaded",
+                                         "strata serve: suffix drafts:", "strata serve: lookup chain:",
+                                         "drafts accepted ")):
+                self.logs.append(line)
+        if pipe is self.p.stdout:
+            self.lines.put((time.monotonic(), ["EOF"]))
+
+    def begin(self):
+        self.deadline = time.monotonic() + self.timeout
+
+    def remaining(self):
+        seconds = self.deadline - time.monotonic()
+        require(seconds > 0, "engine deadline exceeded")
+        return seconds
+
+    def read(self):
+        try:
+            when, words = self.lines.get(timeout=self.remaining())
+        except queue.Empty:
+            raise Invalid("engine deadline exceeded") from None
+        self.remaining()
+        require(words and words[0] not in ("ERR", "BERR", "EOF"), "engine error or EOF")
+        return when, words
+
+    def send(self, cmd):
+        def write():
+            self.p.stdin.write(cmd + "\n")
+            self.p.stdin.flush()
+
+        # A busy engine can stop draining stdin during a multi-megabyte BGEN.
+        # On expiry close(False) kills the child before joining the writer.
+        self.remaining()
+        try:
+            self.writer.submit(write).result(timeout=self.remaining())
+        except WriteTimeout:
+            raise Invalid("engine write deadline exceeded") from None
+
+    def ready(self):
+        info = {}
+        while True:
+            _, words = self.read()
+            if words[0] == "INFO":
+                info.update(fields(words[1:]))
+            if words[0] == "READY":
+                require(words[1] == info.get("context"), "READY and INFO disagree")
+                return info
+
+    def stats(self):
+        self.begin()
+        self.send("KVSTATS")
+        result = {}
+        while True:
+            _, words = self.read()
+            if words[0] == "KV_END":
+                return result
+            require(words[0] == "KV_BENCH", "unexpected KVSTATS reply")
+            row = fields(words[1:])
+            key = int(row["stage"]), int(row["slot"])
+            require(key not in result, "duplicate KV owner")
+            result[key] = row
+
+    def close(self, success):
+        try:
+            if success:
+                self.begin()
+                self.send("QUIT")
+                require(self.p.wait(timeout=min(60, self.remaining())) == 0, "nonzero engine exit")
+        finally:
+            if self.p.poll() is None:
+                self.p.kill()
+                self.p.wait()
+            self.writer.shutdown()
+            for t in self.readers:
+                t.join()
+            for pipe in (self.p.stdin, self.p.stdout, self.p.stderr):
+                pipe.close()
+
+
+def requests(engine, case, prompts, limit, results, pin=0):
+    """DONE belongs to the next admission. BT and BDONE can interrupt any admission."""
+    batch = case.slots > 1
+    extra = f"pin={pin} " if pin else ("slot_read=1 " if batch else "")
+    commands = [(f"BGEN {slot} {limit} " if batch else f"GEN {limit} ") + extra + ids
+                for slot, ids in enumerate(prompts)]
+    engine.begin()
+    start = time.monotonic()
+    admitting = finished = 0
+    active = set()
+
+    def dispatch(slot):
+        results.append(dict(slot=slot, dispatch=time.monotonic() - start, tokens=[]))
+        engine.send(commands[slot])
+
+    if case.arrival == "serial":
+        dispatch(0)
+    else:
+        for slot in range(case.slots):
+            if slot and case.arrival == "staggered":
+                require(case.stagger < engine.remaining(), "stagger exceeds deadline")
+                time.sleep(case.stagger)
+            dispatch(slot)
+    while finished < case.slots:
+        stamp, words = engine.read()
+        t = stamp - start
+        op = words[0]
+        if op not in ("T", "BT", "DONE", "BADM", "BDONE"):
+            continue
+        slot = int(words[1]) if op.startswith("B") else admitting
+        require(0 <= slot < len(results), "wrong slot")
+        row = results[slot]
+        if op in ("T", "BT"):
+            require(slot in active if op == "BT" else "prompt" not in row, "misrouted token")
+            row["tokens"].append(t)
+            continue
+        if op == "BADM":
+            require(slot == admitting and words[2] == "1" and "prompt" in row, "admission failed")
+            row["admit"] = t
+            active.add(slot)
+            admitting += 1
+            continue
+        if op == "DONE":
+            require("prompt" not in row and int(words[1]) == len(row["tokens"]), "bad DONE")
+            row.update(prompt=int(words[2]), prompt_ms=float(words[3]), decode_ms=float(words[4]),
+                       accepted=int(words[6]), proposed=int(words[7]), reused=int(words[8]),
+                       fresh=int(words[14]), finish=words[5])
+            require(words[5] == "length", "early admission stop")
+            if batch:
+                continue
+        else:
+            require(slot in active and int(words[2]) == len(row["tokens"]), "bad BDONE")
+            active.remove(slot)
+            extra = fields(words[5:])
+            row["finish"] = words[3]
+            row["decode_ms"] += float(words[4])
+            row["prompt_ms"] += float(extra.get("read", 0))
+            row["proposed"], row["accepted"] = map(int, extra.get("drafts", "0:0").split(":"))
+        row["end"] = t
+        require(row["finish"] == "length" and len(row["tokens"]) == limit, "truncated reply")
+        finished += 1
+        if case.arrival == "serial" and finished < case.slots:
+            dispatch(finished)
+    if batch and case.arrival != "serial":
+        require(max(r["admit"] for r in results) < min(r["end"] for r in results),
+                "not all slots were active together")
+
+
+def validate_rows(case, rows):
+    require(len(rows) == case.slots, "missing client")
+    for slot, r in enumerate(rows):
+        require(r.get("slot", slot) == slot, "unexpected client order")
+        require(r["prompt"] == case.prompt and 0 < r["fresh"] <= case.prompt, "prompt size changed")
+        require(len(r["tokens"]) == case.decode, "truncated reply")
+        expected = case.prompt - case.suffix if case.mode == "reuse" else 0
+        require(r["reused"] == expected and r["fresh"] == case.prompt - expected,
+                "unexpected prefix reuse or fresh token count")
+        require(0 <= r["accepted"] <= r["proposed"] and (r["proposed"] > 0) == case.mtp,
+                "drafting mismatch")
+        require(all(0 < r[k] < math.inf for k in ("decode_ms", "prompt_ms")), "missing engine timing")
+
+
+def solo_drafts(row, logs, warmed):
+    """DONE counts suffix drafts too. Attribute only this request's non-lookup proposals."""
+    require("strata mtp: draft layer loaded" in logs, "no MTP layer evidence")
+    require("strata serve: lookup chain:" not in logs, "unexpected lookup chain")
+    # generate.cpp writes a prompt summary after each DONE. Its suffix summary
+    # follows when the request ran any suffix windows. Readers have joined here.
+    parts = re.split(r"strata serve: prompt \d+ tokens = ", logs)
+    require(len(parts) == 2 + int(warmed), "ambiguous MTP request summary")
+    summary = parts[-1]
+    total = re.search(r"drafts accepted (\d+) of (\d+),", summary)
+    require(total and tuple(map(int, total.groups())) == (row["accepted"], row["proposed"]),
+            "MTP summary disagrees with DONE")
+    suffix = re.findall(r"strata serve: suffix drafts: \d+ windows, (\d+) of (\d+) drafts accepted", summary)
+    require(summary.count("strata serve: suffix drafts:") == len(suffix) <= 1, "ambiguous suffix count")
+    kept, offered = map(int, suffix[0]) if suffix else (0, 0)
+    row["mtp_proposed"] = row["proposed"] - offered
+    row["mtp_accepted"] = row["accepted"] - kept
+    require(kept <= offered and row["mtp_proposed"] > 0 and
+            0 <= row["mtp_accepted"] <= row["mtp_proposed"], "unverified MTP drafting")
+
+
+def prompts(case, corpus, index, warm=False):
+    size = case.prompt
+    if warm and case.mode == "reuse":
+        size -= case.suffix
+    elif warm:
+        size = min(size, 4096)
+    base = 1000 + (index * 2 + int(warm and case.mode != "reuse")) * case.slots
+    result = []
+    for slot in range(case.slots):
+        ids = [str(base + slot)] + [corpus[(i + slot * 137) % len(corpus)] for i in range(size - 1)]
+        if warm and case.mode == "reuse":
+            # pin=N requires N < prompt length - 1. Diverge exactly at N.
+            next_id = corpus[(size - 1 + slot * 137) % len(corpus)]
+            ids.extend(["500" if next_id != "500" else "501", "502"])
+        result.append(",".join(ids))
+    return result
+
+
+def run(case, profile, record, timed, prime):
+    kv = record["kv"]
+    argv, env, public = command(profile, case, kv)
+    record.update(args=public, switches=env, rows=[])
+    engine = Engine(case.exe, argv, env, case.timeout)
+    success = False
+    try:
+        info = engine.ready()
+        record["info"] = {key: info[key] for key in (
+            "context", "kv", "kv_extended", "T", "I", "prefill_stages", "prefill_cap",
+            "batch_slots", "batch_groups", "spec", "mtp_max", "lookup", "kv_resident", "engine", "vram_free_mib"
+        ) if key in info}
+        if prime:
+            record["warmup"] = []
+            pin = case.prompt - case.suffix if case.mode == "reuse" else 0
+            requests(engine, case, prime, case.decode, record["warmup"], pin=pin)
+        before = {} if case.legacy else engine.stats()
+        requests(engine, case, timed, case.decode, record["rows"])
+        if not case.legacy:
+            record["kv_delta"] = check_stats(case, kv, before, engine.stats())
+        validate_rows(case, record["rows"])
+        success = True
+    finally:
+        engine.close(success)
+    logs = "".join(engine.logs)
+    check_info(case, kv, info, logs)
+    if case.mtp and case.slots == 1:
+        solo_drafts(record["rows"][0], logs, bool(prime))
+    record["status"] = "legacy" if case.legacy else "measured"
+
+
+def metrics(rows):
+    result = {"aggregate_tps": sum(len(r["tokens"]) for r in rows) /
+              (max(r["end"] for r in rows) - min(r["dispatch"] for r in rows))}
+    for r in rows:
+        duration = r["end"] - r["dispatch"]
+        n = len(r["tokens"])
+        prefix = f"slot{r['slot']}."
+        result[prefix + "prompt_tps"] = 1000 * r["fresh"] / r["prompt_ms"]
+        result[prefix + "decode_tps"] = 1000 * n / r["decode_ms"]
+        result[prefix + "client_tps"] = n / duration
+        result[prefix + "ttft_s"] = r["tokens"][0] - r["dispatch"]
+        result[prefix + "duration_s"] = duration
+        result[prefix + "itl_s"] = np.diff(r["tokens"])
+    return result
+
+
+def compare(candidate, control, draws):
+    """Resample whole paired rounds, preserving the tokens within each round."""
+    left, right = [[metrics(r["rows"]) for r in records] for records in (candidate, control)]
+    report = {}
+    for name in left[0]:
+        a, b = (np.asarray([m[name] for m in group]) for group in (left, right))
+        rate = name.endswith("_tps")
+        for q in ([50] if rate else [50, 95]):
+            x, y = float(np.percentile(a, q)), float(np.percentile(b, q))
+            require(x > 0 and y > 0 and math.isfinite(x + y), "invalid timing")
+            ratios = []
+            for i in range(0, len(draws), 32):
+                idx = draws[i:i+32]
+                c, d = (np.percentile(v[idx].reshape(len(idx), -1), q, axis=1) for v in (a, b))
+                require(np.all(d > 0), "undefined control rate or latency")
+                ratios.extend(c / d)
+            low, high = map(float, np.percentile(ratios, [2.5, 97.5]))
+            if rate:
+                verdict = "pass" if low >= .90 else "fail" if high < .90 else "inconclusive"
+            else:
+                verdict = "pass" if high <= 1.10 else "fail" if low > 1.10 else "inconclusive"
+            report[f"{name}.p{q}"] = dict(candidate=x, control=y, ratio=x/y,
+                                           lower=low, upper=high, verdict=verdict)
+    return report
+
+
+def qualify(case, records):
+    if set(records) != set(formats_for(case)) or any(
+           len(group) != case.rounds or any(r["status"] == "error" for r in group)
+           for group in records.values()):
+        return {"status": "incomplete"}
+    if case.legacy or case.rounds < 40:
+        return {"status": "smoke"}
+    draws = np.random.default_rng(42).integers(case.rounds, size=(2000, case.rounds))
+    pairs = {}
+    reference = {}
+    candidate = records[case.candidate]
+    for kv, group in records.items():
+        if kv == case.candidate:
+            continue
+        for i, (a, b) in enumerate(zip(candidate, group)):
+            left, right = ([(r["slot"], r["reused"], r["fresh"]) for r in sample["rows"]]
+                           for sample in (a, b))
+            if left != right:
+                return dict(status="incomplete", error=f"unmatched request lengths vs {kv} in round {i}")
+        comparison = compare(candidate, group, draws)
+        if kv == "fp16":
+            reference[kv] = comparison
+        else:
+            pairs[kv] = comparison
+    verdicts = {m["verdict"] for pair in pairs.values() for m in pair.values()}
+    status = "fail" if "fail" in verdicts else "pass" if verdicts == {"pass"} else "inconclusive"
+    missing = sorted(set(case.exclude) - {"fp16"})
+    if missing and status == "pass":
+        status = "incomplete"
+    return dict(status=status, comparisons=pairs, reference=reference, excluded_controls=missing)
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("exe", type=Path)
+    parser.add_argument("profile", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--candidate", default="kvarn4", help="e.g. kvarn4 or kvarn6/kvarn4")
+    parser.add_argument("--exclude", action="append", choices=["q4_0", "k8v4", "fp8", "fp16"],
+                        default=[], help="excluding a quantized control leaves the run unqualified")
+    parser.add_argument("--legacy", action="store_true")
+    parser.add_argument("--corpus", type=Path)
+    parser.add_argument("--timeout", type=int, default=3600,
+                        help="deadline in seconds per startup, request round (including writes), or stats call")
+    parser.add_argument("--rounds", type=int, required=True, help="under 40 gives smoke data only")
+    parser.add_argument("--mode", choices=["cold", "warm", "reuse"], default="cold")
+    parser.add_argument("--suffix", type=int, default=2048, help="fresh suffix for reuse")
+    parser.add_argument("--arrival", choices=["simultaneous", "staggered", "serial"], default="simultaneous")
+    parser.add_argument("--stagger", type=float, default=.1, help="seconds between writes")
+    parser.add_argument("--prompt", type=int, required=True)
+    parser.add_argument("--decode", type=int, default=128)
+    parser.add_argument("--tail", type=int)
+    parser.add_argument("--iters", type=int, choices=[8, 16])
+    parser.add_argument("--slots", type=int, default=4)
+    parser.add_argument("--groups", type=int, default=2)
+    parser.add_argument("--gpus", type=int, nargs="+", default=[0, 1])
+    parser.add_argument("--split", default="22", help="comma-separated layer cuts, 'none' for one GPU")
+    parser.add_argument("--context", type=int, default=524288)
+    parser.add_argument("--resident", type=int, default=196608)
+    parser.add_argument("--no-mtp", dest="mtp", action="store_false")
+    c = parser.parse_args(argv)
+    if c.split == "none":
+        c.split = ""
+    if not re.fullmatch(r"kvarn[2-8](/kvarn[2-8])?", c.candidate):
+        parser.error("expected KVarN format")
+    if c.rounds < 1 or c.timeout <= 0 or c.slots < 1 or c.groups < 1 or c.slots % c.groups:
+        parser.error("invalid rounds, timeout or slot groups")
+    if not math.isfinite(c.stagger) or c.stagger <= 0:
+        parser.error("stagger must be positive")
+    cuts = [int(x) for x in c.split.split(",")] if c.split else []
+    if (len(c.gpus) != len(set(c.gpus)) or min(c.gpus) < 0 or len(c.gpus) != len(cuts)+1
+            or [0, *cuts, 40] != sorted({0, *cuts, 40}) or (not cuts and c.groups != 1)):
+        parser.error("use distinct GPUs and valid layer cuts")
+    if not (0 <= c.resident <= c.context and c.decode >= 2 and c.prompt >= 2
+            and c.decode + c.prompt + 2 <= c.context):
+        parser.error("invalid window or insufficient context")
+    if c.mode == "reuse" and not 0 < c.suffix < c.prompt:
+        parser.error("reuse needs a shorter positive suffix")
+    c.exe = c.exe.resolve(strict=True)
+    return c
+
+
+def formats_for(case):
+    return [kv for kv in ["int8", "q4_0", "k8v4", "fp8", "fp16", case.candidate]
+            if kv not in case.exclude]
+
+
+def main():
+    case = parse_args()
+    profile = json.loads(case.profile.read_text(encoding="utf-8-sig"))
+    case.prefill = int(profile["args"][profile["args"].index("--prefill") + 1])
+    ids = json.loads(case.corpus.read_text(encoding="utf-8")) if case.corpus else list(range(2000, 2512))
+    require(isinstance(ids, list) and ids and all(type(x) is int and x >= 0 for x in ids),
+            "expected a JSON array of public token IDs")
+    corpus = list(map(str, ids))
+    formats = formats_for(case)
+    records = {kv: [] for kv in formats}
+    with case.output.open("x", encoding="utf-8") as out:
+        def emit(row):
+            print(json.dumps(row, allow_nan=False), file=out, flush=True)
+
+        emit({"case": {k: v.name if isinstance(v, Path) else v for k, v in vars(case).items()},
+              "bootstrap": "2000 paired rounds resamples, seed 42, central 95%, min 40 rounds"})
+        for index in range(case.rounds):
+            timed = prompts(case, corpus, index)
+            prime = prompts(case, corpus, index, True) if case.mode != "cold" else None
+            order = formats if index % 2 == 0 else reversed(formats)
+            for kv in order:
+                record = dict(kv=kv, round=index, status="error")
+                try:
+                    run(case, profile, record, timed, prime)
+                except Invalid as error:
+                    record["error"] = str(error)
+                except (OSError, ValueError, KeyError, IndexError, subprocess.TimeoutExpired) as error:
+                    # Never write raw engine output, environment or private paths.
+                    record["error"] = type(error).__name__
+                emit(record)
+                records[kv].append(record)
+                print(index, kv, record.get("error", record["status"]), flush=True)
+            if any(group[-1]["status"] == "error" for group in records.values()):
+                break
+        try:
+            report = qualify(case, records)
+        except Invalid as error:
+            report = dict(status="incomplete", error=str(error))
+        emit(report)
+        print(report["status"])
+        return 0 if report["status"] in ("pass", "smoke") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
