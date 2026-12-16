@@ -2469,8 +2469,8 @@ def q4_lite_draft_mode(cfg: dict[str, Any], family: str | None = None, slots: in
     pack = option("--draft-model")
     if not pack or (mode == "auto" and option("--draft") != "dflash2"):
         return None
-    if mode == "auto" and request_count(args, slots) > 1 and str(os.environ.get("STRATA_KQP_PARALLEL", "") or "").strip() not in ("", "0"):
-        return None  # Auto keeps MTP / plain when parallel > 1 (STRATA_KQP_PARALLEL only until the owner decides the default; vram_fit.kqp_parallel_requested)
+    if mode == "auto" and request_count(args, slots) > 1:
+        return None  # Auto keeps MTP / plain when parallel > 1 (owner, 2026-12-16: the default)
     if mode == "auto":  # --draft dflash2 was given explicitly
         mode = "dflash2"
     if any(str(value or "").lower() in ("q4_lite", "qwen4exp_q4_lite") for value in

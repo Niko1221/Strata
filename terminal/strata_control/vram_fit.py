@@ -289,18 +289,18 @@ def _qwen4_slot_mib(ctx: int, kv: str = "int8", kv_resident: int = 0) -> tuple[f
 
 
 def kqp_parallel_requested(env: dict | None = None) -> bool:
-    """STRATA_KQP_PARALLEL is set (and not 0).  The kquants-parallel Control changes (this clamp, --batch-mtp kept through drafting,
-    Auto keeping MTP / plain at parallel > 1) apply only then, until the owner decides their defaults; unset = 0.2.33 behaviour."""
+    """STRATA_KQP_PARALLEL is set (and not 0).  The kquants-parallel Control change still waiting for the owner (--batch-mtp kept
+    through drafting, serve/qwen4_kind.py) applies only then; unset = 0.2.33 behaviour."""
     have = os.environ if env is None else env
     return str(have.get("STRATA_KQP_PARALLEL", "") or "").strip() not in ("", "0")
 
 
-def clamp_batch_mtp_parallel(cfg: dict, args: list, vram_mib: float | None, backend: str | None) -> tuple[int | None, str]:
-    """0.2.33 shared fix: clamp ``parallel`` when per-chat MTP (--batch-mtp / STRATA_BATCH_MTP=1) is active so a 24/32 GB card
-    does not die with EngineDied trying to carve 32/64 static 128K slots + per-slot MTP drafters.  Only with STRATA_KQP_PARALLEL
-    (kqp_parallel_requested): the 2026-11-02 rule is never fewer requests, so the default stays 0.2.33's until the owner decides."""
-    if not kqp_parallel_requested():
-        return None, ""
+def batch_mtp_fit(cfg: dict, args: list, vram_mib: float | None, backend: str | None) -> tuple[int | None, str]:
+    """Per-chat MTP (--batch-mtp / STRATA_BATCH_MTP=1) with "parallel" 2 or more on one card: how many chats fit WITH a per-slot MTP drafter
+    (None: all of them, or nothing to say) and the line about it.  Owner, 2026-12-16: never fewer requests - when per-chat MTP does not fit, the
+    start drops per-chat MTP and keeps the person's "parallel" (fit_start takes --batch-mtp out; STRATA_BATCH_MTP=1 in the environment is the
+    person's own setting, so the line only says to unset it).  A 24/32 GB card asked for 32/64 static 128K slots plus per-slot MTP drafters
+    died with EngineDied before."""
     n = cfg.get("parallel")
     if not (isinstance(n, int) and not isinstance(n, bool) and n >= 2):
         return None, ""
@@ -343,27 +343,32 @@ def clamp_batch_mtp_parallel(cfg: dict, args: list, vram_mib: float | None, back
     avail = float(vram_mib) - GAP_MIB.get(vendor, GAP_OTHER_MIB) - base - headroom
     per_slot = slot_mib + mtp_mib
     max_fit = int(avail // per_slot) if avail > 0 and per_slot > 0 else 1
-    clamped = max(1, max_fit)
-    if n <= clamped:
+    fits = max(1, max_fit)
+    if n <= fits:
         return None, ""
     title = str(cfg.get("model_name") or "This model")
     vram_gb = float(vram_mib) / 1024.0
-    note = (f"{title} on this {vram_gb:.0f} GB card: per-chat MTP (--batch-mtp) fits at most {clamped} parallel "
-            f"chat{'s' if clamped != 1 else ''} at {ctx_label(ctx)} (asked {n}); clamping parallel to {clamped} — "
-            f"use fewer chats or a smaller context")
-    return clamped, note
+    head = (f"{title} on this {vram_gb:.0f} GB card: per-chat MTP (--batch-mtp) fits at most {fits} parallel "
+            f"chat{'s' if fits != 1 else ''} at {ctx_label(ctx)} (asked {n})")
+    if "--batch-mtp" in args:
+        note = f"{head}; starting all {n} chats without per-chat MTP"
+    else:
+        note = f"{head}; STRATA_BATCH_MTP=1 is set in the environment - unset it to start all {n} chats without per-chat MTP"
+    return fits, note
 
 
 def fit_start(cfg: dict, args: list, vram_mib: float | None, backend: str | None) -> tuple[list, int | None, str]:
     """The engine arguments of one start, moved off the GPU where the card is short: (args, parallel, note).  Never the context (--max-context) and never the number of
-    requests at once (except clamping per-chat MTP parallel slots that would otherwise OOM): `parallel` comes back None otherwise.  The knobs are the backend's (KNOBS): on CUDA the KV window (--kv-resident); on Arc the prompt chunk and the
+    requests at once: `parallel` always comes back None.  Per-chat MTP that does not fit the requests is dropped (batch_mtp_fit).  The knobs are the backend's (KNOBS): on CUDA the KV window (--kv-resident); on Arc the prompt chunk and the
     reserve first.  A value the person set (``user_args``) is kept.  Nothing changes without a single card's memory (several cards, a shared-memory chip: None), on a
     layer split, or for DeepSeek, which size themselves."""
-    clamped_par, clamp_note = clamp_batch_mtp_parallel(cfg, args, vram_mib, backend)
-    n = clamped_par if clamped_par is not None else cfg.get("parallel")
+    mtp_fits, mtp_note = batch_mtp_fit(cfg, args, vram_mib, backend)
+    if mtp_fits is not None and "--batch-mtp" in args:
+        args = [a for a in args if a != "--batch-mtp"]
+    n = cfg.get("parallel")
     n = n if isinstance(n, int) and not isinstance(n, bool) and n >= 2 else 0
     if not vram_mib or backend in (None, "", "metal"):
-        return args, clamped_par, clamp_note
+        return args, None, mtp_note
     if cfg.get("layer_split") or "--layer-split" in args:
         return args, None, ""
 
@@ -387,9 +392,9 @@ def fit_start(cfg: dict, args: list, vram_mib: float | None, backend: str | None
               ctx_fixed=True, reserve_fixed=(vendor in SINGLE_MEASURED_VENDORS) or ("--vram-reserve-mib" in user),
               prefill_fixed=not str(pf).startswith("auto"), slots=n, kv_resident=kv_resident, drafter=drafter_of(args),
               kv_fixed="--kv-resident" in user)
-    note = " ".join(x for x in (clamp_note, fr.line) if x)
+    note = " ".join(x for x in (mtp_note, fr.line) if x)
     if not fr.changed:
-        return args, clamped_par, note
+        return args, None, note
     out = list(args)
     if fr.kv_resident is not None:
         if "--kv-resident" in out:
@@ -403,7 +408,7 @@ def fit_start(cfg: dict, args: list, vram_mib: float | None, backend: str | None
             out[out.index("--vram-reserve-mib") + 1] = str(fr.reserve_mib)
         else:
             out += ["--vram-reserve-mib", str(fr.reserve_mib)]
-    return out, clamped_par, note
+    return out, None, note
 
 
 def fit_context(model: str, vram_gb: float, ctx: int, kv: str = "int8", reserve_mib: int = 300, vendor: str = "intel") -> int:
