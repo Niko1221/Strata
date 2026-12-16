@@ -37,7 +37,7 @@ class Qwen4DflashTwoOnAmd(unittest.TestCase):
             self.assertFalse(drafting.qwen4_arch_ok("hip", archs), archs)                            # an arch of no class, or none that can be read
         self.assertTrue(drafting.qwen4_arch_ok("cuda", ["sm_86"]))                                   # unchanged elsewhere
         self.assertTrue(drafting.qwen4_arch_ok("sycl", []))
-        self.assertFalse(drafting.qwen4_arch_ok("metal", []))
+        self.assertTrue(drafting.qwen4_arch_ok("metal", []))                                         # MAC-DF2 (0.2.33): the Mac passes the gate; the engine probe decides
 
     def test_the_window_is_capped_at_the_widest_exact_one_per_class(self):
         self.assertEqual(drafting.qwen4_window_for("hip", ["gfx1201"]), 6)                           # RDNA4: as before (exact at 4 to 8)
