@@ -716,6 +716,11 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(kqp_switches_test PRIVATE include)
   add_test(NAME kqp_switches_test COMMAND kqp_switches_test)
 
+  # --batch with per-chat drafters on a short card: the drafters give way, never the slots (strata/core/slot_drafter_fit.hpp, header-only, no GPU)
+  add_executable(slot_drafter_fit_test tests/core/slot_drafter_fit_test.cpp)
+  target_include_directories(slot_drafter_fit_test PRIVATE include)
+  add_test(NAME slot_drafter_fit_test COMMAND slot_drafter_fit_test)
+
   # Value-checked env-flag helpers (strata/core/env_flag.hpp): explicit "=0" must parse as OFF (header-only, no GPU)
   add_executable(env_flag_test tests/core/env_flag_test.cpp)
   target_include_directories(env_flag_test PRIVATE include)

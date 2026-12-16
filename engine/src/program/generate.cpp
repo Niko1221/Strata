@@ -46,6 +46,7 @@
 #include "strata/core/adapt_coverage_rules.hpp"
 #include "strata/core/low_vram_rules.hpp"
 #include "strata/core/kqp_switches.hpp"
+#include "strata/core/slot_drafter_fit.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/batch_telemetry.hpp"
 #include "strata/core/dma_batch.hpp"
@@ -9613,47 +9614,41 @@ int main(int argc, char** argv) {
                     }
                 }
 #endif
-                // 0.2.33 shared fix: cap batch slots to what leaves room for the expert cache, drafters, head, and
-                // prompt path on single-GPU runs instead of consuming all VRAM and failing later without saying "use fewer chats".
-                // KQP-TAKE: on with the KQP switches only until the owner decides the default (0.2.33 behaviour when they are off).
-                const bool kqp_slot_cap_guard = strata::core::kqp_parallel_or_amd_batch() || strata::core::kqp_metal_enabled() || strata::core::kqp_spill_enabled();
-                if (kqp_slot_cap_guard && stages.empty() && !multi_gpu && fit >= 2 && bytes > 0 && !slot_kv_elastic && !slot_gdn_elastic && !use_shared_k) {
+                // --batch with per-chat MTP (--batch-mtp / STRATA_BATCH_MTP=1) on one card (owner, 2026-12-16: "Keep both chats
+                // running"): when the slots and their per-chat drafters do not both fit next to the solo drafter, head, prompt path,
+                // the person's reserve and a minimal expert cache, the per-chat drafters give way; the slots are never fewer
+                // (strata/core/slot_drafter_fit.hpp).  A plain --batch and the DFlash2 slot drafts keep the 0.2.33 path.
+                if (batch_mtp && !batch_df2_wanted && !o.mtp.empty() && stages.empty() && !multi_gpu && fit >= 2 && bytes > 0 &&
+                    !slot_kv_elastic && !slot_gdn_elastic && !use_shared_k) {
                     size_t fb_pre = 0, tb_pre = 0;
                     if (cudaMemGetInfo(&fb_pre, &tb_pre) == cudaSuccess) {
-                        uint64_t per_slot_draft = 0;
-                        if (batch_df2_wanted) {
-                            per_slot_draft = 160ULL << 20;
-                        } else if (batch_mtp && !o.mtp.empty()) {
-                            const int64_t mtp_ring = (o.mtp_window > 0 && o.mtp_window < o.max_context)
-                                ? (o.mtp_window + 4LL * (int64_t) pm_drafter_rows() + 64LL) : 0LL;
-                            const bool kv_h_was = strata::core::qsa_kv_hybrid();
-                            const bool kv_i8_was = strata::core::qsa_kv_int8();
-                            strata::core::qsa_set_kv_hybrid(false);
-                            if (kv_h_was) strata::core::qsa_set_kv_int8(true);
-                            per_slot_draft = strata::core::qsa_state_bytes(g, o.max_context, false, mtp_ring) + (24ULL << 20);
-                            strata::core::qsa_set_kv_int8(kv_i8_was);
-                            strata::core::qsa_set_kv_hybrid(kv_h_was);
-                        }
-                        const uint64_t solo_draft_b = (!o.mtp.empty() || o.draft == "dflash2") ? (1088ULL << 20) : 0ULL;
+                        const int64_t mtp_ring = (o.mtp_window > 0 && o.mtp_window < o.max_context)
+                            ? (o.mtp_window + 4LL * (int64_t) pm_drafter_rows() + 64LL) : 0LL;
+                        const bool kv_h_was = strata::core::qsa_kv_hybrid();
+                        const bool kv_i8_was = strata::core::qsa_kv_int8();
+                        strata::core::qsa_set_kv_hybrid(false);
+                        if (kv_h_was) strata::core::qsa_set_kv_int8(true);
+                        const uint64_t per_slot_draft = strata::core::qsa_state_bytes(g, o.max_context, false, mtp_ring) + (24ULL << 20);
+                        strata::core::qsa_set_kv_int8(kv_i8_was);
+                        strata::core::qsa_set_kv_hybrid(kv_h_was);
+                        const uint64_t solo_draft_b = 1088ULL << 20;
                         const uint64_t head_b = !o.native_head_gguf.empty() ? (512ULL << 20) : 0ULL;
                         const uint64_t pf_min_b = o.prefill_chunk > 0
                             ? strata::prefill::Prefill::bytes_needed_owned(g, ss, std::min<int64_t>(o.prefill_chunk, 256), true) : 0ULL;
                         const uint64_t res_b = (uint64_t) std::max(o.vram_reserve_mib, 300) << 20;
                         const uint64_t min_cache_b = (o.expert_cache != 0) ? (384ULL << 20) : 0ULL;
                         const uint64_t keep_free = solo_draft_b + head_b + pf_min_b + res_b + min_cache_b;
-                        const uint64_t per_slot = bytes + per_slot_draft;
-                        if (per_slot > 0 && (fb_pre <= keep_free || (uint64_t) fit * per_slot > fb_pre - keep_free)) {
-                            const int max_fit = fb_pre > keep_free ? (int) ((fb_pre - keep_free) / per_slot) : 0;
-                            if (max_fit < fit) {
-                                std::fprintf(stderr,
-                                    "strata generate: WARNING: --batch %d%s: capping slots %d -> %d to leave room for the "
-                                    "expert cache and prompt path (%.2f GiB/slot, %.2f GiB free, %.2f GiB reserved for "
-                                    "cache/prompt/head); use fewer chats or a smaller --max-context\n",
-                                    o.batch, batch_mtp ? " --batch-mtp" : "", fit, max_fit,
-                                    (double) per_slot / 1073741824.0, (double) fb_pre / 1073741824.0,
-                                    (double) keep_free / 1073741824.0);
-                                fit = max_fit;
-                            }
+                        const strata::core::SlotDrafterFit sdf =
+                            strata::core::slot_drafter_fit(fit, bytes, per_slot_draft, fb_pre, keep_free, true);
+                        if (sdf.drop_slot_drafters) {
+                            std::fprintf(stderr,
+                                "strata generate: WARNING: --batch-mtp is off: %d slots with a per-chat drafter each (%.2f + %.2f GiB a slot) "
+                                "do not fit next to the expert cache and prompt path (%.2f GiB free, %.2f GiB kept for the drafter, "
+                                "prompt path, head and reserve); all %d chats run without per-chat drafts\n",
+                                fit, (double) bytes / 1073741824.0, (double) per_slot_draft / 1073741824.0,
+                                (double) fb_pre / 1073741824.0, (double) keep_free / 1073741824.0, fit);
+                            batch_mtp = false;
+                            kqp_ring_batch_mtp = false;
                         }
                     }
                 }
