@@ -601,9 +601,9 @@ uint64_t g_kv_host_bytes = 0;
 // under_wddm() does (/dev/dxg, the device its GPU goes through to the Windows driver), the copy is anonymous memory
 // registered Portable|Mapped before any page is touched, which also leaves WSL's small cudaHostAlloc budget to the
 // staging buffers. Elsewhere cudaHostAlloc stays first. Either way the other method is the fallback when the first
-// is refused. STRATA_KV_HOST_REGISTER=1/0 forces registering first or cudaHostAlloc first. Like the cudaHostAlloc
-// copy it lives as long as the process.
-uint8_t* kv_host_alloc(uint64_t bytes, [[maybe_unused]] bool records) {
+// is refused. STRATA_KV_HOST_REGISTER=1/0 forces registering first or cudaHostAlloc first. Save the method for slot rollback.
+uint8_t* kv_host_alloc(uint64_t bytes, [[maybe_unused]] bool records, bool& registered) {
+    registered = false;
     auto host_alloc = [](uint64_t n) -> uint8_t* {
         uint8_t* h = nullptr;
         if (strata::core::host_alloc_guarded((void**) &h, n, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) return h;
@@ -613,7 +613,6 @@ uint8_t* kv_host_alloc(uint64_t bytes, [[maybe_unused]] bool records) {
 #ifdef _WIN32
 #if defined(STRATA_HAS_KV_EXT)
     // KVarN follows the same explicit allocation-order override on Windows.
-    // The allocation, like the mapped copy above, has process lifetime.
     const char* order = std::getenv("STRATA_KV_HOST_REGISTER");
     if (records && order && (order[0] == '0' || order[0] == '1')) {
         const bool register_first = order[0] == '1';
@@ -626,6 +625,7 @@ uint8_t* kv_host_alloc(uint64_t bytes, [[maybe_unused]] bool records) {
                     return true;
                 }();
                 (void) reported;
+                registered = true;
                 return static_cast<uint8_t*>(host);
             }
             (void) cudaGetLastError();
@@ -641,7 +641,7 @@ uint8_t* kv_host_alloc(uint64_t bytes, [[maybe_unused]] bool records) {
         if (e != nullptr && (e[0] == '0' || e[0] == '1')) return e[0] == '1';
         return std::filesystem::exists("/dev/dxg");
     }();
-    auto register_anon = [](uint64_t n) -> uint8_t* {
+    auto register_anon = [&registered](uint64_t n) -> uint8_t* {
         void* m = mmap(nullptr, (size_t) n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (m == MAP_FAILED) return nullptr;
         if (cudaHostRegister(m, (size_t) n, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
@@ -654,6 +654,7 @@ uint8_t* kv_host_alloc(uint64_t bytes, [[maybe_unused]] bool records) {
             std::fprintf(stderr, "strata: KV streaming: the host copy is pinned with cudaHostRegister\n");
             said = true;
         }
+        registered = true;
         return (uint8_t*) m;
     };
     if (register_first) {
@@ -897,6 +898,50 @@ bool extended_layout(const strata::kernels::QsaShapes& s, int64_t max_cells,
 constexpr int kExtendedWindowRows = std::max(strata::kernels::kWindowMaxT, strata::kernels::kVerifyLongT);
 }
 
+bool qsa_discard_unpublished(QsaState& st, const QsaState* main, const ModelGeometry& g, int64_t max_cells) {
+    if (st.owns_rope) {
+        strata::kernels::rope_table_release(st.cos_tab);
+        if (main && main->owns_rope && qsa_shapes(g).n_rot == 64)
+            strata::kernels::rope_table_set(main->cos_tab, main->sin_tab, (int) max_cells, strata::kernels::rope_scaling());
+        st.owns_rope = false;
+    }
+    // Match host_alloc_guarded, including the simulated pin ceiling.
+    auto unpin = [](void* p) {
+        if (!p) return true;
+        auto& pins = pin_detail::st();
+        std::lock_guard<std::mutex> lock(pins.mu);
+        if (cudaFreeHost(p) != cudaSuccess) return false;
+        pin_detail::sim_uncharge(pins, p);
+        return true;
+    };
+    bool ok = unpin(st.host_pos);
+    if (!unpin(st.host_step)) ok = false;
+    if (auto* h = st.host_cpu_base) {
+        if (!st.host_registered) {
+            if (!unpin(h)) return false;
+        } else {
+#ifdef _WIN32
+            if (pin_unregister(h) != cudaSuccess) return false;
+            _aligned_free(h);
+#else
+            if (cudaHostUnregister(h) != cudaSuccess || munmap(h, st.host_allocation_bytes) != 0) return false;
+#endif
+        }
+        g_kv_host_bytes -= st.host_allocation_bytes;
+    }
+    return ok;
+}
+
+uint64_t qsa_draft_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t ring_cells) {
+    const auto shape = qsa_shapes(g);
+    const auto plan = kv_plan(shape, max_cells, ring_cells);
+    if (!plan.mode) return 0;
+    const auto format = pool_format(KvPoolRole::Draft, ring_cells);
+    using namespace strata::kernels;
+    const int storage = format == KvExtFormat::Q4_0 ? kKvQ4 : kKvInt8;
+    return (uint64_t) plan.pages * kv_block_bytes(shape, storage) + 4 * 256;
+}
+
 bool qsa_kv_streams(const ModelGeometry& g, int64_t max_cells) {
     return kv_plan(qsa_shapes(g), max_cells, 0).mode == 1;
 }
@@ -1117,12 +1162,15 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.attention_status = c.take<int32_t>(1);
     st.pos_dev = c.take<int32_t>((uint64_t) s.n_head);
     // the pinned staging the uploads copy FROM - see the note on `host_step` in the header
-    if (strata::core::host_alloc_guarded((void**) &st.host_step, strata::kernels::qsa_step_bytes() + sizeof(int32_t),
-                      cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
-        strata::core::host_alloc_guarded((void**) &st.host_pos, (size_t) s.n_head * 4, cudaHostAllocMapped | cudaHostAllocPortable) !=
-            cudaSuccess) {
-        return 0;   // the caller sees a zero byte count; a half-built state is worse than none
-    }
+    auto pin_stage = [](int32_t*& dst, size_t bytes) {
+        void* p = nullptr;
+        if (host_alloc_guarded(&p, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess)
+            return false;  // never publish a failed allocator's output to slot rollback
+        dst = static_cast<int32_t*>(p);
+        return true;
+    };
+    if (!pin_stage(st.host_step, strata::kernels::qsa_step_bytes() + sizeof(int32_t)) ||
+        !pin_stage(st.host_pos, (size_t) s.n_head * 4)) return 0;
     st.host_step[strata::kernels::kStepCount] = 0;
     // KV streaming: the authoritative K/V of every cell, pinned and device-mapped, in the identity layout
     st.host = strata::kernels::KvHostPools{};
@@ -1133,10 +1181,15 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         const uint64_t hrows = (uint64_t) pages * s.n_head_kv * s.page_size;
         const uint64_t bytes = records ? std::max<uint64_t>(256, 2 * st.extended->layout.record_plane_bytes)
                                        : (uint64_t) pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256;
-        uint8_t* h = nullptr;
+        // Record ownership before alias lookup, which can itself fail.
+        uint8_t* h = kv_host_alloc(bytes, records, st.host_registered);
+        if (h) {
+            st.host_cpu_base = h;
+            st.host_allocation_bytes = (size_t) bytes;
+            g_kv_host_bytes += bytes;
+        }
         uint8_t* d = nullptr;
-        if ((h = kv_host_alloc(bytes, records)) == nullptr ||
-            cudaHostGetDevicePointer((void**) &d, h, 0) != cudaSuccess) {
+        if (!h || cudaHostGetDevicePointer((void**) &d, h, 0) != cudaSuccess) {
             // both cudaHostRegister and cudaHostAlloc were refused (kv_host_alloc): usually not enough free RAM
             if (p.mode == 1) std::fprintf(stderr, "strata: KV streaming: cannot pin %.2f GiB of RAM for a layer's KV copy "
                                  "(%.2f GiB pinned so far): RAM or the driver refused to pin it - lower the context, "
@@ -1144,10 +1197,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                                  (double) g_kv_host_bytes / 1073741824.0);
             return 0;
         }
-        g_kv_host_bytes += bytes;
-        st.host_cpu_base = h;
         st.host_device_base = d;
-        st.host_allocation_bytes = (size_t) bytes;
         Cursor hc{d};
         if (records) {
             st.extended->cache.pages = st.page_table;

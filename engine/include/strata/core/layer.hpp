@@ -279,6 +279,7 @@ struct QsaState {
 
     float* cos_tab = nullptr;        ///< (max_cells, n_rot/2), built on the HOST in float64
     bool owns_rope = false;          ///< built the table above (not borrowed with share_rope): it releases it
+    bool host_registered = false;   ///< host_cpu_base came from cudaHostRegister, not cudaHostAlloc
     float* sin_tab = nullptr;
 
     /// THE PER-TOKEN COUNTS, IN DEVICE MEMORY - the whole reason this layer can be a graph.  `qsa_step_fill`
@@ -302,6 +303,10 @@ struct QsaState {
     int32_t* host_pos = nullptr;     ///< (n_head,) pinned
 };
 
+/// Startup rollback on a synchronized device, before destroying a partial draft or slot state.
+/// Only slots owning their RoPE table restore the main registration. Drafts borrow their table.
+bool qsa_discard_unpublished(QsaState& state, const QsaState* main, const ModelGeometry& g, int64_t max_cells);
+
 /// Plan v0.3 P7: the RoPE cos/sin table (max_cells x n_rot/2 x 2 floats, 64 MiB at 262K) is identical in every
 /// QSA layer. `with_rope = false` sizes a state that borrows it; `share_rope` points `st` at another state's table
 /// instead of building a copy (the session builds it once, in the first QSA layer).
@@ -309,6 +314,8 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, KvPoolRole r
                          bool with_rope = true, int64_t ring_cells = 0);
 void qsa_set_kv_extended(const strata::kernels::KvExtPolicy& policy);
 bool qsa_kv_extended();
+/// Authoritative backing of an MTP layer. Uses the same ring override and draft format as qsa_state_init.
+uint64_t qsa_draft_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t ring_cells);
 bool qsa_kv_streams(const ModelGeometry& g, int64_t max_cells);
 void qsa_extended_allocation(const QsaState& st, const ModelGeometry& g, uint64_t& mapped, uint64_t& reserved);
 // The readback is captured with the layer. Read the pinned result after the stream completes.

@@ -385,6 +385,34 @@ bool MtpDrafter::make_q4_head(std::string& err) {
 #endif
 }
 
+// Solo and slot drafters borrow their session's RoPE. A failed pin or alias
+// can leave staging and backing allocated even though state_init returned 0.
+// Publish only a complete state, and release each failed attempt exactly once.
+static bool init_draft_kv(const ModelGeometry& g, const QsaState& primary, int64_t ring,
+                          void*& arena, QsaState& state, uint64_t& bytes, std::string& err) {
+    const int64_t cells = primary.max_cells;
+    for (;;) {
+        void* buf = nullptr;
+        const auto size = qsa_state_bytes(g, cells, KvPoolRole::Draft, false, ring);
+        if (cudaMalloc(&buf, size) != cudaSuccess) { err = "mtp: the K/V state does not fit"; return false; }
+        QsaState attempt{};
+        if (qsa_state_init(g, cells, buf, attempt, KvPoolRole::Draft, &primary, ring)) {
+            state = std::move(attempt);
+            arena = buf;
+            bytes = size;
+            return true;
+        }
+        const bool retry = ring >= 0 && attempt.kv_mode != 0;
+        (void) cudaGetLastError();
+        if (cudaDeviceSynchronize() != cudaSuccess) { err = "mtp: K/V rollback sync failed"; return false; }
+        const bool released = qsa_discard_unpublished(attempt, nullptr, g, cells);
+        if (cudaFree(buf) != cudaSuccess || !released) { err = "mtp: K/V rollback failed"; return false; }
+        if (!retry) { err = "mtp: state init failed"; return false; }
+        std::fprintf(stderr, "strata mtp: no pinned RAM left for the draft layer's K/V copy; keeping it in VRAM\n");
+        ring = -1;  // fully resident, at most one retry
+    }
+}
+
 bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
                       int64_t window, const MtpDrafter* shared) {
 #if defined(STRATA_GPU_METAL)
@@ -738,19 +766,8 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     // With no bounded window, zero would select the target's sparse CLOCK
     // map, which the dense draft never resolves.
     if (traits && traits->is_kvarn && !ring) ring = -1;
-    uint64_t sb = qsa_state_bytes(g, max_cells, KvPoolRole::Draft, false, ring);
-    if (cudaMalloc(&state_arena_, sb) != cudaSuccess) { err = "mtp: the K/V state does not fit"; return false; }
-    if (qsa_state_init(g, max_cells, state_arena_, st_, KvPoolRole::Draft, &ss.qsa_states[ss.qsa_primary()], ring) == 0) {
-        if (st_.kv_mode == 0) { err = "mtp: state init failed"; return false; }
-        std::fprintf(stderr, "strata mtp: no pinned RAM left for the draft layer's K/V copy; keeping it in VRAM\n");
-        cudaGetLastError();
-        cudaFree(state_arena_);
-        st_ = QsaState{};
-        ring = -1;   // fully resident
-        sb = qsa_state_bytes(g, max_cells, KvPoolRole::Draft, false, ring);
-        if (cudaMalloc(&state_arena_, sb) != cudaSuccess) { err = "mtp: the K/V state does not fit"; return false; }
-        if (qsa_state_init(g, max_cells, state_arena_, st_, KvPoolRole::Draft, &ss.qsa_states[ss.qsa_primary()], ring) == 0) { err = "mtp: state init failed"; return false; }
-    }
+    uint64_t sb = 0;
+    if (!init_draft_kv(g, ss.qsa_states[ss.qsa_primary()], ring, state_arena_, st_, sb, err)) return false;
     if (traits)
         std::fprintf(stderr, "strata mtp: target K/V %s, draft K/V %s (mode %d)\n", traits->name.data(),
                      kv_ext_traits(traits->draft_format)->name.data(), st_.kv_mode);
