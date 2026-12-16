@@ -3449,7 +3449,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (st.extended)
                     qsa_ext_decode_batch(qcur_ + tb * NH * HD, st.extended->query, sel_ + (size_t) tb * cap_, cap_, s,
                                          attn_ + tb * NH * HD, attn_scratch_ + (size_t) tb * attn_scratch_floats_, n, cs,
-                                         static_cast<KvExtFormat>(st.extended->binding.format), compact_ids);
+                                         static_cast<KvExtFormat>(st.extended->binding.format), compact_ids,
+                                         st.kv_mode == 1 ? &st.extended->cache : nullptr);
                 else
 #endif
                 if (!(split_attn && qsa_decode_attn_split(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,

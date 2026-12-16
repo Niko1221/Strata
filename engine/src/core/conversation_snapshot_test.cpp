@@ -629,6 +629,24 @@ void extended_kv_capability() {
     check_gate(false, "pre-SM75 owner");
     p.cuda_sm = 75; p.streaming = true;
     check_gate(false, "streamed target");
+    p.format = KvExtFormat::Kvarn4;
+    check_gate(true, "streamed KVarN target");
+    route.batch = 1;
+    check_gate(true, "one explicit slot uses the single-request verifier");
+    p.streaming = false;
+    check_gate(true, "one explicit slot permits resident KVarN");
+    p.format = KvExtFormat::K8V4;
+    p.tail_tokens = 128;
+    check_gate(true, "one explicit slot permits a resident precision tail");
+    route.batch = 2;
+    check_gate(false, "multiple slots reject a precision tail");
+    p.format = KvExtFormat::Kvarn4;
+    p.streaming = true;
+    check_gate(false, "streaming does not enable multi-slot verification");
+    route = {};
+    p.format = KvExtFormat::K8V4;
+    p.tail_tokens = 128;
+    check_gate(false, "streaming with a legacy tail remains unsupported");
     check(!kv_ext_traits(static_cast<KvExtFormat>(99)) && !kv_ext_wire_traits(99),
           "unregistered formats have no fallback traits");
 }
@@ -758,11 +776,11 @@ void cancel_one_row_indexer(QsaState& st, const ModelGeometry& g) {
     cuda_check(cudaFree(snapshot));
 }
 
-void extended_kv_roundtrip(KvExtFormat format) {
+void extended_kv_roundtrip(KvExtFormat format, bool stream = false) {
     const uint32_t bits = kv_ext_kvarn_bits((uint32_t) format);
     const bool records = bits != 0;
-    const uint32_t end = records ? 665 : 2713;
-    const uint32_t capacity = end + 512;
+    const uint32_t end = stream ? 4096 + 665 : records ? 665 : 2713;
+    const uint32_t capacity = stream ? 16384 : end + 512;
     const uint32_t prefix_end = end - 27;
     const auto g = kCompiledGeometry;
     if (g.n_head != 16 || g.n_head_kv != 2 || g.head_dim != 256) return;
@@ -772,6 +790,8 @@ void extended_kv_roundtrip(KvExtFormat format) {
     policy.tail_tokens = records ? 128 : 2048;
     policy.rewind_horizon = 128;
     policy.iterations = records ? 16 : 0;
+    policy.streaming = stream;
+    qsa_set_kv_resident(stream ? 4097 : 0);
     qsa_set_kv_q4(records || format == KvExtFormat::Q4_0);
     qsa_set_kv_int8(format == KvExtFormat::Int8 || format == KvExtFormat::Fp8);
     qsa_set_kv_hybrid(format == KvExtFormat::K8V4);
@@ -781,8 +801,15 @@ void extended_kv_roundtrip(KvExtFormat format) {
     void* arena = nullptr;
     const auto bytes = qsa_state_bytes(g, capacity, KvPoolRole::Target);
     cuda_check(cudaMalloc(&arena, bytes));
-    check(qsa_state_init(g, capacity, arena, st, KvPoolRole::Target) <= bytes && st.extended,
+    const auto allocated = qsa_state_init(g, capacity, arena, st, KvPoolRole::Target);
+    check(allocated && allocated <= bytes && st.extended,
           "extended state fits its session byte estimate");
+    if (stream) {
+        check(st.kv_mode == 1 && st.n_slots == 1025 && st.extended->cache.pages == st.page_table,
+              "streamed state rounds its resident capacity up to a whole page");
+        check(st.host_allocation_bytes == 2 * st.extended->layout.record_plane_bytes,
+              "streamed backing covers both logical planes");
+    }
     if (format == KvExtFormat::K8V4) {
         // The tail changes only the target. The draft must still qualify
         // for the same batched prompt path and use identically sized pools.
@@ -838,6 +865,26 @@ void extended_kv_roundtrip(KvExtFormat format) {
     }
     cuda_check(cudaMemcpy(d.state, &state, sizeof(state), cudaMemcpyHostToDevice));
     cuda_check(cudaDeviceSynchronize());
+    if (stream) {
+        // Read every committed group through a smaller CLOCK cache. The
+        // subsequent snapshot must still contain even the evicted pages.
+        int32_t* ids = nullptr;
+        std::vector<int32_t> selected(2048);
+        cuda_check(cudaMalloc(&ids, selected.size() * sizeof(int32_t)));
+        for (uint32_t pos = 0; pos < sealed; pos += 2048) {
+            const int width = std::min(2048, int(sealed - pos));
+            for (int i = 0; i < width; ++i) selected[i] = pos + i;
+            const int32_t steps[kStepCount]{int(end), int(end + 1), int(end / 4), width};
+            cuda_check(cudaMemcpy(ids, selected.data(), width * sizeof(int32_t), cudaMemcpyHostToDevice));
+            cuda_check(cudaMemcpy(st.step, steps, sizeof(steps), cudaMemcpyHostToDevice));
+            qsa_kv_resolve(st, g, ids, st.step, 1, width, nullptr);
+        }
+        cuda_check(cudaDeviceSynchronize());
+        cuda_check(cudaFree(ids));
+        const auto stats = kv_stream_counters(st.map);
+        check(stats.misses == sealed / 4 && stats.misses > st.n_slots && !stats.overflow,
+              "streamed round trip begins after eviction");
+    }
     std::string error;
     ConversationKv saved, restored;
     const bool captured = conversation_kv_save(saved, st, g, end, true, error);
@@ -918,7 +965,17 @@ void extended_kv_roundtrip(KvExtFormat format) {
         if (st.v_scale) cuda_check(cudaMemset(st.v_scale, 0x3e, uint64_t(st.n_pages) * 4 * 16));
     }
     cuda_check(cudaDeviceSynchronize());
+    if (stream) {
+        cuda_check(cudaMemset(st.page_table, 0, 4));
+        cuda_check(cudaMemset(x.cache.valid, 1, 4));
+    }
     check(conversation_kv_restore(saved, st, g, end, true, error), "extended K/V restore");
+    if (stream) {
+        int32_t page = 0, tag = 1;
+        cuda_check(cudaMemcpy(&page, st.page_table, 4, cudaMemcpyDeviceToHost));
+        cuda_check(cudaMemcpy(&tag, x.cache.valid, 4, cudaMemcpyDeviceToHost));
+        check(page == -1 && !tag, "restore invalidates stale code and affine cache entries");
+    }
     check(kv_hash() == original_hash, "restore reproduces the logical K/V hash across epochs");
     check(conversation_kv_save(restored, st, g, end, true, error) && equal(saved, restored),
           "extended K/V round trip is byte exact");
@@ -960,6 +1017,24 @@ void extended_kv_roundtrip(KvExtFormat format) {
     cuda_check(cudaMemcpy(&aborted, d.state, sizeof(aborted), cudaMemcpyDeviceToHost));
     check(aborted.committed_end == prefix.committed_end && aborted.sealed_until == prefix.sealed_until,
           "zero-row commit leaves the frontier untouched");
+    if (stream) {
+        // A rejected provisional seal may leave bytes in backing, but
+        // replay must rewrite them and count both mapped host stores.
+        const auto offset = (prefix.sealed_until / group) * x.layout.group_plane_bytes;
+        const auto bytes = ((pending.pending_sealed_until - prefix.sealed_until) / group) * x.layout.group_plane_bytes;
+        check(bytes > 0, "the streamed test window crosses a seal");
+        std::vector<uint8_t> before(bytes), after(bytes);
+        auto* mapped = static_cast<uint8_t*>(d.k_records) + offset;
+        cuda_check(cudaMemcpy(before.data(), mapped, bytes, cudaMemcpyDefault));
+        cuda_check(cudaMemset(mapped, 0xfe, bytes));
+        check(qsa_extended_prepare(st, rows, rows, st.step, window_rows, nullptr), "replay the rejected seal");
+        cuda_check(cudaDeviceSynchronize());
+        cuda_check(cudaMemcpy(after.data(), mapped, bytes, cudaMemcpyDefault));
+        KvarnTraffic traffic{};
+        cuda_check(cudaMemcpy(&traffic, x.cache.traffic, sizeof(traffic), cudaMemcpyDeviceToHost));
+        check(before == after && traffic.writeback == 4 * bytes,
+              "replay regenerates the provisional group and charges both planes twice");
+    }
     int32_t* accepted_rows = nullptr;
     cuda_check(cudaMalloc(&accepted_rows, sizeof(*accepted_rows)));
     const int32_t one = 1;
@@ -1013,6 +1088,7 @@ void extended_kv_roundtrip(KvExtFormat format) {
     if (st.owns_rope) rope_table_release(st.cos_tab);
     cuda_check(cudaFree(arena));
     qsa_set_kv_extended({});
+    qsa_set_kv_resident(0);
     qsa_set_kv_q4(false);
     qsa_set_kv_int8(false);
     qsa_set_kv_hybrid(false);
@@ -1027,6 +1103,7 @@ int main() {
     extended_kv_capability();
     extended_kv_zero_qsa_stage();
     for (uint32_t bits = 2; bits <= 8; ++bits) extended_kv_roundtrip(kv_ext_kvarn_format_for_bits(bits));
+    extended_kv_roundtrip(KvExtFormat::Kvarn4, true);
     for (auto format : {KvExtFormat::Q4_0, KvExtFormat::Int8, KvExtFormat::Fp8, KvExtFormat::K8V4})
         extended_kv_roundtrip(format);
 #endif

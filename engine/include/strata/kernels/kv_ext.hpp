@@ -231,7 +231,7 @@ STRATA_KV_HD constexpr KvExtPolicyError kv_ext_validate_policy(KvExtPolicy raw, 
     if (kvarn || raw.tail_tokens) {
         if (raw.format == KvExtFormat::Fp16 || raw.format == KvExtFormat::SealKv) return KvExtPolicyError::Format;
         if (raw.cuda_sm < 75) return KvExtPolicyError::Architecture;
-        if (raw.streaming) return KvExtPolicyError::Streaming;
+        if (raw.streaming && !kvarn) return KvExtPolicyError::Streaming;
     }
     if ((kvarn && raw.iterations != 8 && raw.iterations != 16) || (!kvarn && raw.iterations))
         return KvExtPolicyError::Iterations;

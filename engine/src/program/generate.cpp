@@ -1300,11 +1300,11 @@ void usage() {
                  "  --kv-tail N          FP16 tail for selected rows, zero or a multiple of 128 up to the context size\n"
                  "                       (alias --kv-tail-tokens). Legacy quantized caches keep the last N rows.\n"
                  "                       KVarN also keeps the open group, 1 to 128 rows including the query, even at N=0.\n"
-                 "                       KVarN or a positive tail needs fully resident CUDA Qwen4-35B cache, one slot,\n"
-                 "                       and no pipelined windows.\n"
-                 "  --kv-capabilities    list this build's extended cache formats as JSON and exit (standalone)\n"
+                 "                       CUDA Qwen4-35B only, one request without multi-slot or pipelined windows.\n"
+                 "                       KVarN can stream. Legacy caches with a positive tail need full residency.\n"
+                 "  --kv-capabilities    list this build's extended cache formats and routes as JSON and exit\n"
                  "  --kv-kvarn-iters 8|16  KVarN quantization iterations (default 16)\n"
-                 "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (min 20480) and the\n"
+                 "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (CUDA min 4096) and the\n"
                  "                       whole K/V in pinned RAM; the freed VRAM goes to expert slots. 0 (default):\n"
                  "                       all of it in VRAM. A context of N cells or fewer is not streamed\n"
                  "  --kv-grow            the K/V takes VRAM only for the cells the requests reach and the expert\n"
@@ -3862,7 +3862,15 @@ int main(int argc, char** argv) {
                 std::printf("%s\"%.*s\"", first ? "" : ",", static_cast<int>(entry.name.size()), entry.name.data());
                 first = false;
             }
-            std::printf("],\"pairs\":[]}\n");
+            std::printf("],\"pairs\":[],\"routes\":[{\"formats\":[");
+            first = true;
+            for (const auto& entry : strata::core::kKvExtFormats) {
+                if (!entry.is_kvarn) continue;
+                std::printf("%s\"%.*s\"", first ? "" : ",", static_cast<int>(entry.name.size()), entry.name.data());
+                first = false;
+            }
+            std::printf("],\"streaming\":true,\"batch\":false,\"split\":true,\"mtp\":true,"
+                        "\"pipeline_windows\":false}]}\n");
             return 0;
         }
 #endif
@@ -8192,7 +8200,8 @@ int main(int argc, char** argv) {
         // smaller one (the rest of the K/V streams from pinned RAM), so the search runs again at 20480, 8192, 4096 cells a layer (the engine's smallest) and keeps the first window
         // that has a startable placement.  The context and the number of requests are not touched.  Never reached by a start that has a placement.
         if (best.empty() && std::getenv("STRATA_SPILL_OFF") == nullptr && spill_discrete_gpu()) {
-            if (strata::core::qsa_kv_extended()) {
+            if (strata::core::qsa_kv_extended() &&
+                !strata::kernels::kv_ext_is_kvarn(static_cast<uint32_t>(kv_policy.format))) {
                 std::fprintf(stderr, "strata generate: --kv %s: no layer split fits with full GPU residency; extended KV cannot spill to RAM\n",
                              o.kv.c_str());
                 return 2;
@@ -20360,22 +20369,43 @@ int main(int argc, char** argv) {
                 for (int b = -1; b < slots; ++b) {
                     const auto& session = b >= 0 ? *bslot_ss[k][b] : (k == 0 ? ss : stages[k - 1]->ss);
                     strata::kernels::KvBenchCounters c;
+                    uint64_t staged_bytes = 0, affine_bytes = 0, direct_bytes = 0, provisional_bytes = 0;
+                    uint64_t writeback_bytes = 0, kernel_writeback_bytes = 0, prefetches = 0;
                     int64_t resident = 0;
-                    for (int64_t j = 0; j < session.qsa_alloc; ++j) {
+                    for (int64_t j = 0; j < session.owned_qsa_count; ++j) {
                         const auto& st = session.qsa_states[session.qsa_ord0 + j];
                         const int64_t cells = st.kv_mode == 1 ? st.n_slots * shape.page_size : 0;
                         if (j && cells != resident) return false;
                         resident = cells;
                         if (st.kv_mode != 1) continue;
-                        const auto bytes = strata::kernels::kv_block_bytes(shape, strata::core::qsa_kv_format(st));
+                        const auto bytes = st.extended ? strata::kernels::kvarn_page_bytes(st.extended->binding.record_bytes)
+                            : strata::kernels::kv_block_bytes(shape, strata::core::qsa_kv_format(st));
                         if (!strata::kernels::kv_bench_accumulate(st.map, bytes, c)) return false;
+                        if (st.extended) {
+                            strata::kernels::KvarnTraffic traffic;
+                            if (cudaMemcpy(&traffic, st.extended->cache.traffic, sizeof(traffic),
+                                           cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+                            affine_bytes += traffic.affine;
+                            direct_bytes += traffic.direct;
+                            provisional_bytes += traffic.provisional;
+                            staged_bytes += st.extended->staged_bytes;
+                            writeback_bytes += st.extended->writeback_bytes;
+                            kernel_writeback_bytes += traffic.writeback;
+                            prefetches += st.extended->prefetches;
+                        }
                     }
                     std::fprintf(out, "KV_BENCH stage=%zu slot=%d reads=%llu misses=%llu bytes=%llu evictions=%llu "
-                                      "overflow=%llu fallback=%llu kv=%s resident=%lld layers=%lld\n",
+                                      "overflow=%llu fallback=%llu kv=%s resident=%lld layers=%lld "
+                                      "staged_bytes=%llu affine_bytes=%llu direct_bytes=%llu provisional_bytes=%llu "
+                                      "writeback_bytes=%llu kernel_writeback_bytes=%llu prefetches=%llu\n",
                                  k, b, (unsigned long long) c.reads, (unsigned long long) c.misses,
-                                 (unsigned long long) c.bytes, (unsigned long long) c.evictions,
+                                 (unsigned long long) (c.bytes + affine_bytes), (unsigned long long) c.evictions,
                                  (unsigned long long) c.overflow, (unsigned long long) c.fallback,
-                                 o.kv.c_str(), (long long) resident, (long long) session.qsa_alloc);
+                                 o.kv.c_str(), (long long) resident, (long long) session.owned_qsa_count,
+                                 (unsigned long long) staged_bytes, (unsigned long long) affine_bytes,
+                                 (unsigned long long) direct_bytes, (unsigned long long) provisional_bytes,
+                                 (unsigned long long) writeback_bytes, (unsigned long long) kernel_writeback_bytes,
+                                 (unsigned long long) prefetches);
                 }
             }
             return true;
@@ -26435,15 +26465,34 @@ int main(int argc, char** argv) {
                 // (this device's owned ordinals; a split's other stages hold theirs)
                 uint64_t miss = 0, look = 0;
                 bool over = false;
-                for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
-                    const strata::kernels::KvStreamCounters c =
-                        strata::kernels::kv_stream_counters(ss.qsa_states[ss.qsa_ord0 + j].map);
-                    miss += c.misses; look += c.lookups; over = over || c.overflow;
+#if defined(STRATA_HAS_KV_EXT)
+                if (ss.qsa_states[ss.qsa_primary()].extended) {
+                    strata::kernels::KvBenchCounters stats;
+                    for (int64_t j = 0; j < ss.owned_qsa_count; ++j) {
+                        const auto& st = ss.qsa_states[ss.qsa_ord0 + j];
+                        if (!strata::kernels::kv_bench_accumulate(st.map,
+                                strata::kernels::kvarn_page_bytes(st.extended->binding.record_bytes), stats)) {
+                            std::fprintf(stderr, "strata serve: cannot read KVarN stream counters\n");
+                            return 1;
+                        }
+                    }
+                    std::fprintf(stderr, "strata serve: KV streaming: %llu block reads, %llu refills "
+                                         "(%.1f MiB of KVarN codes), %llu direct page reads\n",
+                                 (unsigned long long) stats.reads, (unsigned long long) stats.misses,
+                                 (double) stats.bytes / 1048576.0, (unsigned long long) stats.fallback);
+                } else
+#endif
+                {
+                    for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
+                        const strata::kernels::KvStreamCounters c =
+                            strata::kernels::kv_stream_counters(ss.qsa_states[ss.qsa_ord0 + j].map);
+                        miss += c.misses; look += c.lookups; over = over || c.overflow;
+                    }
+                    std::fprintf(stderr, "strata serve: KV streaming: %.2f%% of %llu block reads hit VRAM, %.1f MiB read "
+                                         "from RAM%s\n", look ? 100.0 * (double) (look - miss) / (double) look : 100.0,
+                                 (unsigned long long) look, (double) miss * 4224.0 / 1048576.0,
+                                 over ? " - OVERFLOW (too few resident cells)" : "");
                 }
-                std::fprintf(stderr, "strata serve: KV streaming: %.2f%% of %llu block reads hit VRAM, %.1f MiB read "
-                                     "from RAM%s\n", look ? 100.0 * (double) (look - miss) / (double) look : 100.0,
-                             (unsigned long long) look, (double) miss * 4224.0 / 1048576.0,
-                             over ? " - OVERFLOW (too few resident cells)" : "");
             }
             if (sfx_windows > 0)
                 std::fprintf(stderr, "strata serve: suffix drafts: %lld windows, %lld of %lld drafts accepted\n",

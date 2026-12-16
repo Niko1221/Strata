@@ -2,6 +2,7 @@
 
 #if defined(STRATA_HAS_KV_EXT)
 #include "strata/kernels/kv_ext.hpp"
+#include "strata/kernels/kv_kvarn_stream.hpp"
 #include "strata/kernels/qsa.hpp"
 
 namespace strata::kernels {
@@ -28,7 +29,8 @@ void qsa_ext_decode_step(const float* q, const KvExtQuerySrc* d_src, const int32
                          KvExtFormat format = KvExtFormat::Fp16);
 void qsa_ext_decode_batch(const float* q, const KvExtQuerySrc* d_src, const int32_t* idx,
                           int64_t cap, const QsaShapes& s, float* out, float* scratch, int64_t n_q,
-                          void* stream, KvExtFormat format = KvExtFormat::Fp16, bool compact = false);
+                          void* stream, KvExtFormat format = KvExtFormat::Fp16, bool compact = false,
+                          const KvarnCache* cache = nullptr);
 
 enum class KvExtPromptResult { Launched, Disabled, Unsupported, Error };
 
@@ -38,7 +40,7 @@ enum class KvExtPromptResult { Launched, Disabled, Unsupported, Error };
 /// narrowing to FP16 produces Inf or NaN. Never clamp or retry a failed append.
 KvExtPromptResult qsa_ext_prompt_batch(const float* q, const KvExtQuerySrc* d_src, const int32_t* idx,
                                        int64_t cap, const QsaShapes& s, float* out, int64_t n_q, void* stream,
-                                       KvExtFormat format = KvExtFormat::Fp16);
+                                       KvExtFormat format = KvExtFormat::Fp16, const KvarnCache* cache = nullptr);
 
 }  // namespace strata::kernels
 #endif

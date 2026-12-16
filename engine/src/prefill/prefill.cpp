@@ -1787,6 +1787,7 @@ struct Prefill::Impl {
     PrefillStats* stats = nullptr;
     // KV streaming: one layer's whole K/V, staged from the host copy per layer and chunk (identity layout)
     strata::kernels::KvHostPools stage;
+    uint8_t* kvarn_stage = nullptr;
     int32_t* ident_table = nullptr;
     cudaStream_t kv_copy = nullptr;
     cudaEvent_t kv_released = nullptr, kv_ready = nullptr;
@@ -1847,13 +1848,23 @@ namespace {
 // rounds differently: without this an A/B compares two expert placements as well as two KV placements)
 bool stage_own() { static const bool v = std::getenv("STRATA_KV_STAGE_OWN") != nullptr; return v; }
 void take_stage(Alloc& o_borrowed, const core::SessionState& ss, const strata::kernels::QsaShapes& s,
-                strata::kernels::KvHostPools& st, bool& ok) {
+                strata::kernels::KvHostPools& st, uint8_t*& kvarn_stage, size_t chunk, bool& ok) {
     const core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
     if (q0.kv_mode != 1) return;
     if (stage_own() && o_borrowed.count_only) return;
     Alloc own;
     own.owned = o_borrowed.owned;
     Alloc& o = stage_own() ? own : o_borrowed;
+#if defined(STRATA_HAS_KV_EXT)
+    // The split planner also calls this with a synthetic, unbound session.
+    const auto& policy = core::qsa_extended_policy();
+    const auto bits = strata::kernels::kv_ext_kvarn_bits(static_cast<uint32_t>(policy.format));
+    if (bits) {
+        const auto record = strata::kernels::kv_ext_kvarn_record_bytes(bits);
+        kvarn_stage = o.take<uint8_t>(strata::kernels::kvarn_prompt_bytes(chunk, record), ok);
+        return;
+    }
+#endif
     const size_t rows = (size_t) q0.n_pages * s.n_head_kv * s.page_size;
     if (q0.kv_hybrid) {   // K8V4: the three runs of kKvHybrid; pools_of() then reads as the hybrid pools (mode 3)
         st.k_q = o.take<int8_t>(rows * s.head_dim, ok);
@@ -3187,7 +3198,7 @@ bool Prefill::carve(size_t T, void* alloc) {
     }
     m.ple_emb = o.take<float>(T * N, ok);
     m.ple_norm = o.take<float>((size_t) strata::kernels::NG_HC_DIM, ok);
-    take_stage(o, ss, s, m.stage, ok);
+    take_stage(o, ss, s, m.stage, m.kvarn_stage, T, ok);
     m.T = (int64_t) T;
     m.group_cap = pf_group_scratch() && !m.fused_bufs ? group_cap_rows(T, m.g->n_expert) : 0;
     if (m.group_cap > 0 || hcr) {   // activation evidence: once per layout (a chunk size), what the switches took
@@ -4071,7 +4082,8 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     f(T * N);
     f((size_t) strata::kernels::NG_HC_DIM);
     strata::kernels::KvHostPools stage;
-    take_stage(o, ss, s, stage, ok);
+    uint8_t* kvarn_stage = nullptr;
+    take_stage(o, ss, s, stage, kvarn_stage, T, ok);
     return o.used + (8u << 20);   // alignment slack
 }
 
@@ -4361,8 +4373,28 @@ struct PfTimer {
     }
 };
 
+bool kv_prefetch_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_KV_PREFETCH");
+        return e && std::atoi(e) != 0;
+    }();
+    return on;
+}
+
+template<class Mem>
+bool kv_prefetch_init(Mem& m, std::string& err) {
+    if ((!m.kv_copy && cudaStreamCreateWithFlags(&m.kv_copy, cudaStreamNonBlocking) != cudaSuccess) ||
+        (!m.kv_released && cudaEventCreateWithFlags(&m.kv_released, cudaEventDisableTiming) != cudaSuccess) ||
+        (!m.kv_ready && cudaEventCreateWithFlags(&m.kv_ready, cudaEventDisableTiming) != cudaSuccess)) {
+        err = "prefill: KV prefetch stream/events";
+        return false;
+    }
+    return true;
+}
+
 #if defined(STRATA_HAS_KV_EXT)
 struct ExtendedPrompt {
+    strata::kernels::KvarnStage stage{};
     uint32_t position = 0;
     template<class Mem>
     bool prepare(const core::QsaState& st, const Mem& m, int64_t pos, int64_t rows,
@@ -4370,7 +4402,39 @@ struct ExtendedPrompt {
         position = static_cast<uint32_t>(pos);
         return !st.extended || core::prepare_extended_prompt(*st.extended, m.Kc, m.Vc, m.k_exact, m.v_exact,
             m.steps_dev, (uint32_t) pos, (uint32_t) rows, cs,
-            strata::kernels::kv_ext_group_size(st.extended->binding) && st.kv_rot, err);
+            strata::kernels::kv_ext_group_size(st.extended->binding) && st.kv_rot, err, m.kvarn_stage, stage);
+    }
+
+    bool prefetched = false;
+
+    // Top-k owns the selected IDs until the release event. Overlap the
+    // sparse refill with query normalization and rotation, then join before
+    // attention. The same stage scratch is reusable after attention retires
+    // its temporary pages on the compute stream.
+    template<class Mem, class Query>
+    bool prefetch(const core::QsaState& st, Mem& m, int64_t rows, cudaStream_t cs, Query query, std::string& err) {
+        if (!kv_prefetch_init(m, err)) return false;
+        if (cudaEventRecord(m.kv_released, cs) != cudaSuccess ||
+            cudaStreamWaitEvent(m.kv_copy, m.kv_released, 0) != cudaSuccess) {
+            err = "prefill: releasing KVarN selections";
+            return false;
+        }
+        auto& ext = *st.extended;
+        auto cache = ext.cache;
+        cache.stage = stage;
+        strata::kernels::kvarn_resolve(st.map, cache, ext.desc, m.sel_ids, m.steps_dev,
+                                       static_cast<int>(rows), static_cast<int>(m.cap), m.kv_copy);
+        const auto recorded = cudaEventRecord(m.kv_ready, m.kv_copy);
+        query();
+        if (recorded != cudaSuccess || cudaStreamWaitEvent(cs, m.kv_ready, 0) != cudaSuccess) {
+            strata::kernels::kvarn_release_stage(st.map, stage, m.kv_copy);
+            cudaStreamSynchronize(m.kv_copy);
+            err = "prefill: waiting for KVarN page prefetch";
+            return false;
+        }
+        prefetched = true;
+        ++ext.prefetches;
+        return true;
     }
 
     template<class Mem>
@@ -4378,7 +4442,7 @@ struct ExtendedPrompt {
                 cudaStream_t cs, cudaStream_t timing_stream, PfTimer& pt, std::string& err,
                 bool state_only = false) const {
         if (!state_only) {
-            if (!core::attend_extended_prompt(*st.extended, m.q, m.sel_ids, m.steps_dev, m.attn,
+            if (!core::attend_extended_prompt(st, stage, prefetched, m.q, m.sel_ids, m.steps_dev, m.attn,
                                               m.attn_scratch, s, m.cap, m.attn_batch, rows, cs)) {
                 err = "prefill: extended KV attention failed";
                 return false;
@@ -4598,19 +4662,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     double host_sync_ms = 0, host_chunk_ms = 0, host_setup_ms = 0;   // STRATA_PREFILL_TIMING: the host's share
     strata::kernels::QsaShapes s = core::qsa_shapes(g);
     // read once (STRATA_KV_PREFETCH=1/0: the next streamed layer's KV prefix is staged on its own stream)
-    static const bool kv_prefetch_on = [] {
-        const char* e = std::getenv("STRATA_KV_PREFETCH");
-        return e ? std::atoi(e) != 0 : false;
-    }();
-    const bool kv_prefetch = kv_prefetch_on;
-    if (kv_prefetch) {
-        if ((!m.kv_copy && cudaStreamCreateWithFlags(&m.kv_copy, cudaStreamNonBlocking) != cudaSuccess) ||
-            (!m.kv_released && cudaEventCreateWithFlags(&m.kv_released, cudaEventDisableTiming) != cudaSuccess) ||
-            (!m.kv_ready && cudaEventCreateWithFlags(&m.kv_ready, cudaEventDisableTiming) != cudaSuccess)) {
-            err = "prefill: KV prefetch stream/events";
-            return false;
-        }
-    }
+    const bool kv_prefetch = kv_prefetch_enabled();
+    if (kv_prefetch && !kv_prefetch_init(m, err)) return false;
     // An early return must drain DMA before the caller refills the borrowed expert slots.
     struct KvDrain {
         cudaStream_t stream;
@@ -5000,7 +5053,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             for (int64_t l = layer; l < LE; ++l) {
                 if (!core::is_qsa_layer(g, l)) continue;
                 const core::QsaState& state = ss.qsa_states[ordinal];
-                if (state.kv_mode != 1) { ++ordinal; continue; }
+                if (state.kv_mode != 1 || state.extended) { ++ordinal; continue; }
                 // Reuse one KV pool only after its last attention reader completes. The next layer's
                 // [0, p0) host prefix is immutable throughout this chunk; its new rows are appended later.
                 if (cudaEventRecord(m.kv_released, cs) != cudaSuccess ||
@@ -5866,7 +5919,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     // KV streaming: this layer's cells [0, p0) come in from the host copy to the staging pool, and the
                     // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks
-                    const bool staged = st.kv_mode == 1;
+                    const bool staged = st.kv_mode == 1 && !st.extended;
                     if (staged) {
                         pt.mark(kPfKvStage, cs);
                         if (kv_pending == qsa_index) {
@@ -5939,14 +5992,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     constexpr bool rotate_query = false;
                     const auto query_norm = rms_rope_rows;
 #endif
-                    if (qsa_fuse_nr()) {
-                        query_norm(m.Qf, kNHead * 2 * kHeadDim, 2 * kHeadDim, m.q, kQW, (const float*) wqn->data, T, kNHead, kHeadDim, EPS, p0, strata::kernels::rope_scaling(), m.cs);
-                    } else {
-                        split_q(m.Qf, m.q, T, m.cs);
-                        rms_rows(m.q, (const float*) wqn->data, T * kNHead, kHeadDim, kHeadDim, EPS, m.cs);
-                        rope(m.q, T, kNHead, kHeadDim, kQW, p0, strata::kernels::rope_scaling(), m.cs);
-                    }
-                    if (st.kv_rot && !(rotate_query && qsa_fuse_nr())) strata::kernels::fwht256_inplace_cuda(m.q, T * kNHead, m.cs);
+                    const auto prepare_query = [&] {
+                        if (qsa_fuse_nr()) {
+                            query_norm(m.Qf, kNHead * 2 * kHeadDim, 2 * kHeadDim, m.q, kQW, (const float*) wqn->data, T, kNHead, kHeadDim, EPS, p0, strata::kernels::rope_scaling(), m.cs);
+                        } else {
+                            split_q(m.Qf, m.q, T, m.cs);
+                            rms_rows(m.q, (const float*) wqn->data, T * kNHead, kHeadDim, kHeadDim, EPS, m.cs);
+                            rope(m.q, T, kNHead, kHeadDim, kQW, p0, strata::kernels::rope_scaling(), m.cs);
+                        }
+                        if (st.kv_rot && !(rotate_query && qsa_fuse_nr())) strata::kernels::fwht256_inplace_cuda(m.q, T * kNHead, m.cs);
+                    };
+                    const bool defer_query = st.kv_mode == 1 && st.extended && kv_prefetch_enabled() && p0 > 0;
+                    if (!defer_query) prepare_query();
                     if (qsa_fuse_nr()) {
                         rms_rope_rows(m.q_idx, kIdxQW, kIdxK, m.q_idx, kIdxQW, (const float*) wiqn->data, T, kIdxQHeads, kIdxK, EPS, p0, strata::kernels::rope_scaling(), m.cs);
                     } else {
@@ -6195,6 +6252,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // queries a batch in the same scratch; any refusal or launch failure runs the loop below
 #if defined(STRATA_HAS_KV_EXT)
                     if (st.extended) {
+                        if (defer_query && !extended.prefetch(st, m, T, m.cs, prepare_query, err)) return false;
+                        if (extended.prefetched) ++kv_prefetches;
                         if (!extended.finish(st, m, T, s, m.cs, cs, pt, err)) return false;
                     } else
 #endif
@@ -9104,7 +9163,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             err = std::string("prefill: KV prefetch stream: ") + cudaGetErrorString(cst);
             return false;
         }
-        std::fprintf(stderr, "strata KV prefetch: %lld layer prefixes, single existing staging pool\n",
+        std::fprintf(stderr, m.kvarn_stage ? "strata KV prefetch: %lld selected KVarN page sets\n" :
+                                            "strata KV prefetch: %lld layer prefixes, single existing staging pool\n",
                      (long long) kv_prefetches);
     }
     stats_.ms_total += ms_since(t_start);
@@ -10554,7 +10614,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             rms_rows(m.Kc, (const float*) wkn->data, T * 2, 256, 256, EPS, cs);
                             rope(m.Kc, T, 2, 256, 512, p0, strata::kernels::rope_scaling(), cs);
                         }
-                        const bool staged = st.kv_mode == 1;
+                        const bool staged = st.kv_mode == 1 && !st.extended;
                         if (staged) {
                             pt.mark(kPfKvStage, cs);
                             strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
@@ -10614,14 +10674,18 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         constexpr bool rotate_query = false;
                         const auto query_norm = rms_rope_rows;
 #endif
-                        if (qsa_fuse_nr()) {
-                            query_norm(m.Qf, kQFull, 2 * kHeadDim, m.q, kQW, (const float*) wqn->data, T, kNHead, kHeadDim, EPS, p0, strata::kernels::rope_scaling(), cs);
-                        } else {
-                            split_q(m.Qf, m.q, T, cs);
-                            rms_rows(m.q, (const float*) wqn->data, T * kNHead, kHeadDim, kHeadDim, EPS, cs);
-                            rope(m.q, T, kNHead, kHeadDim, kQW, p0, strata::kernels::rope_scaling(), cs);
-                        }
-                        if (st.kv_rot && !(rotate_query && qsa_fuse_nr())) strata::kernels::fwht256_inplace_cuda(m.q, T * kNHead, cs);
+                        const auto prepare_query = [&] {
+                            if (qsa_fuse_nr()) {
+                                query_norm(m.Qf, kQFull, 2 * kHeadDim, m.q, kQW, (const float*) wqn->data, T, kNHead, kHeadDim, EPS, p0, strata::kernels::rope_scaling(), cs);
+                            } else {
+                                split_q(m.Qf, m.q, T, cs);
+                                rms_rows(m.q, (const float*) wqn->data, T * kNHead, kHeadDim, kHeadDim, EPS, cs);
+                                rope(m.q, T, kNHead, kHeadDim, kQW, p0, strata::kernels::rope_scaling(), cs);
+                            }
+                            if (st.kv_rot && !(rotate_query && qsa_fuse_nr())) strata::kernels::fwht256_inplace_cuda(m.q, T * kNHead, cs);
+                        };
+                        const bool defer_query = st.kv_mode == 1 && st.extended && kv_prefetch_enabled() && p0 > 0;
+                        if (!defer_query) prepare_query();
                         if (qsa_fuse_nr()) {
                             rms_rope_rows(m.q_idx, 512, 128, m.q_idx, 512, (const float*) wiqn->data, T, 4, 128, EPS, p0, strata::kernels::rope_scaling(), cs);
                         } else {
@@ -10668,6 +10732,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                                                                         m.Qf, m.attn_h, ZV, T, cs);
 #if defined(STRATA_HAS_KV_EXT)
                         if (st.extended) {
+                            if (defer_query && !extended.prefetch(st, m, T, cs, prepare_query, err)) return false;
                             if (!extended.finish(st, m, T, s, cs, cs, pt, err)) return false;
                         } else
 #endif

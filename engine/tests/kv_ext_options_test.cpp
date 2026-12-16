@@ -1,4 +1,5 @@
 #include "strata/core/kv_ext_runtime.hpp"
+#include "strata/kernels/kv_kvarn_stream.hpp"
 #include "strata/hy4flash_gguf/engine.hpp"
 #include "strata/program/kv_options.hpp"
 
@@ -29,7 +30,8 @@ static int kvarn_policy_and_layout() {
         CHECK(kv_ext_validate_policy(raw, policy) == KvExtPolicyError::Architecture);
         raw.cuda_sm = 75;
         raw.streaming = true;
-        CHECK(kv_ext_validate_policy(raw, policy) == KvExtPolicyError::Streaming);
+        CHECK(kv_ext_validate_policy(raw, policy) == KvExtPolicyError::None);
+        CHECK(policy.streaming && policy.format == raw.format);
         raw.streaming = false;
         CHECK(kv_ext_validate_policy(raw, policy) == KvExtPolicyError::None);
         const auto* traits = strata::core::kv_ext_traits(policy.format);
@@ -43,6 +45,17 @@ static int kvarn_policy_and_layout() {
         CHECK(layout.groups == 4095);
         CHECK(layout.record_plane_bytes == 4095ull * 4 * (2048 * bits + 768));
         CHECK(layout.ring_capacity == 512 && layout.ring_bytes == 1048576);
+        CHECK(kvarn_stage_bytes(256, layout.group_plane_bytes) == 4 * layout.group_plane_bytes);
+        CHECK(kvarn_prompt_bytes(256, kv_ext_kvarn_record_bytes(bits)) ==
+              4 * layout.group_plane_bytes + 8192 * (512 * bits + 4) + 16);
+        for (uint32_t rows : {1u, 127u, 128u, 129u, 255u, 256u, 257u, 2048u}) {
+            for (uint32_t pos = 2048; pos < 2048 + 128; ++pos) {
+                const uint32_t first = kv_ext_sealed_until(pos, policy.tail_tokens, 128);
+                const uint32_t end = kv_ext_sealed_until(pos + rows, policy.tail_tokens, 128);
+                CHECK(2 * ((end - first) / 128) * layout.group_plane_bytes <=
+                      kvarn_stage_bytes(rows, layout.group_plane_bytes));
+            }
+        }
     }
     return 0;
 }

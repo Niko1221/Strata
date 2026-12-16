@@ -1,6 +1,7 @@
 // src/kernels/cuda/kv_stream.cu - see include/strata/kernels/kv_stream.hpp.
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/kv_bench.hpp"
+#include "strata/kernels/kv_kvarn_stream.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
 
@@ -87,12 +88,13 @@ __device__ int block_scan(int v, int* warp_sums, int& total) {
     return excl;
 }
 
-// The spare ctl words at 10 and 12 hold 64-bit eviction and overflow
-// counts. Unlike ctl[3] these never follow a copied residency map.
-static_assert(kKvCtlInts >= 14);
-template<bool Bench>
+// The spare ctl words at 10, 12 and 14 hold 64-bit eviction, overflow
+// and direct-read fallback counts. These never follow a copied residency map.
+static_assert(kKvCtlInts >= 16);
+template<bool Bench, bool Kvarn = false>
 __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __restrict__ ids,
-                                             const int32_t* __restrict__ steps, int n_q, int cap, int page_size) {
+                                             const int32_t* __restrict__ steps, int n_q, int cap, int page_size,
+                                             const KvExtDesc* desc = nullptr, KvarnCache cache = {}) {
     __shared__ int s_nmiss, s_lookups, s_cut;
     __shared__ int warp_sums[32];
     const int epoch = m.ctl[0] + 1;
@@ -101,18 +103,36 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
     // 1. hits take this epoch and their reference bit; a missing block is claimed exactly once (-1 -> -2)
     int lookups = 0;
     for (int q = 0; q < n_q; ++q) {
-        const int width = steps[q * kStepCount + kStepWidth];
+        int width = steps[q * kStepCount + kStepWidth];
+        unsigned visible = 0;
+        if constexpr (Kvarn) {
+            // Never cache provisional groups. A rejected window can reseal
+            // them with different values at the same logical addresses.
+            const int pos = steps[q * kStepCount + kStepPos];
+            width = pos < 0 || unsigned(pos) >= desc->max_context ? 0 : min(width, cap);
+            visible = min(desc->state->sealed_until,
+                          kv_ext_sealed_until(pos, desc->tail_tokens, kKvExtGroupTokens));
+        }
         const int32_t* qi = ids + (long long) q * cap;
         for (int i = threadIdx.x; i < width; i += RT) {
+            if constexpr (Kvarn) if (unsigned(qi[i]) >= visible) continue;
             const int b = qi[i] / page_size;
-            if (i > 0 && qi[i - 1] / page_size == b) continue;   // ids are ascending: one lookup per block
+            if (i > 0 && (!Kvarn || qi[i - 1] >= 0) && qi[i - 1] / page_size == b) continue;
             ++lookups;
             const int sl = m.page_table[b];
             if (sl >= 0) {
                 m.slot_stamp[sl] = epoch;
                 m.slot_ref[sl] = 1;
             } else if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
-                m.miss_block[atomicAdd(&s_nmiss, 1)] = b;
+                const int at = atomicAdd(&s_nmiss, 1);
+                if constexpr (Kvarn) {
+                    if (at >= m.n_slots) {
+                        const auto index = at - m.n_slots;
+                        if (index < cache.stage.capacity) cache.stage.ids[index] = b;
+                        continue;
+                    }
+                }
+                m.miss_block[at] = b;
             }
         }
     }
@@ -120,16 +140,18 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
     __syncthreads();
     // 2. one victim per miss: a clock sweep from the hand. A slot this call uses (stamp == epoch) is never taken;
     //    a referenced one loses its bit as the hand passes it and is taken on the next pass.
-    const int need = s_nmiss, n = (int) m.n_slots;
+    const int n = (int) m.n_slots;
+    const int need = Kvarn ? min(s_nmiss, n) : s_nmiss;
     int hand = m.ctl[1], got = 0;
-    for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
+    const int sweep = Kvarn ? min(n, RT) : RT;
+    for (int scanned = 0; got < need && scanned < 3 * n; scanned += sweep) {
         const int j = (int) (((long long) hand + threadIdx.x) % n);
-        const bool mine = m.slot_stamp[j] == epoch;
+        const bool mine = (Kvarn && threadIdx.x >= sweep) || m.slot_stamp[j] == epoch;
         const bool cand = !mine && (m.slot_block[j] < 0 || m.slot_ref[j] == 0);
         int total = 0;
         const int rank = block_scan(cand ? 1 : 0, warp_sums, total);
         const int want = need - got;
-        if (threadIdx.x == 0) s_cut = RT;
+        if (threadIdx.x == 0) s_cut = sweep;
         __syncthreads();
         if (cand && rank == want - 1) s_cut = threadIdx.x + 1;   // the hand stops just past the last slot taken
         __syncthreads();
@@ -146,8 +168,15 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
     }
     // 3. re-point the table; the copy kernel fills the slots
     const int placed = got < need ? got : need;
-    for (int k = threadIdx.x; k < need; k += RT) {
-        const int b = m.miss_block[k];
+    const int staged = Kvarn ? min(s_nmiss - placed, cache.stage.capacity) : 0;
+    const int refills = placed + staged;
+    for (int k = threadIdx.x; k < (Kvarn ? max(need, refills) : need); k += RT) {
+        const int b = Kvarn && k >= n ? cache.stage.ids[k - n] : m.miss_block[k];
+        // -1 is unmapped, -2 a claim, -3 and below are prompt-only slots.
+        if (Kvarn && k >= placed && k < refills) {
+            m.page_table[b] = -3 - (k - placed);
+            continue;
+        }
         if (k >= placed) { m.page_table[b] = -1; continue; }   // overflow: never happens with a legal n_slots
         const int sl = m.miss_slot[k];
         const int old = m.slot_block[sl];
@@ -160,18 +189,106 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
         m.slot_ref[sl] = 1;
         m.page_table[b] = sl;
     }
+    if constexpr (Kvarn) {
+        // Keep excess pages claimed until every query has been inspected.
+        // Count mapped reads per selected token, including repeats. The
+        // byte estimate amortizes one affine record over its 128 tokens.
+        // Prompt seals have local staging, speculative decode seals do not.
+        const unsigned committed = desc->state->sealed_until;
+        const unsigned pending = desc->state->pending_sealed_until;
+        if (s_nmiss > refills || (!cache.stage.k && pending > committed)) {
+            __syncthreads();
+            unsigned long long direct = 0, provisional = 0;
+            for (int q = 0; q < n_q; ++q) {
+                const int width = min(steps[q * kStepCount + kStepWidth], cap);
+                const int pos = steps[q * kStepCount + kStepPos];
+                if (unsigned(pos) >= desc->max_context) continue;
+                const unsigned visible = min(pending, kv_ext_sealed_until(pos, desc->tail_tokens, kKvExtGroupTokens));
+                const auto* qi = ids + (long long) q * cap;
+                for (int i = threadIdx.x; i < width; i += RT) {
+                    const unsigned id = qi[i];
+                    if (id >= visible) continue;
+                    if (id >= committed) {
+                        if (!cache.stage.k) { ++provisional; ++direct; }
+                        continue;
+                    }
+                    const int b = id / page_size;
+                    const int slot = m.page_table[b];
+                    if (slot >= 0 || slot <= -3) continue;
+                    if (s_nmiss > n) atomicCAS(&m.page_table[b], -2, -1);
+                    ++direct;
+                }
+            }
+            const unsigned bytes = 2 * kKvExtRecordsPerGroup * desc->record_bytes / kKvExtGroupTokens;
+            if (direct) atomicAdd(reinterpret_cast<unsigned long long*>(&cache.traffic->direct), direct * bytes);
+            if (provisional) atomicAdd(reinterpret_cast<unsigned long long*>(&cache.traffic->provisional), provisional * bytes);
+        }
+    }
     if (threadIdx.x == 0) {
         m.ctl[0] = epoch;
         m.ctl[1] = hand;
         m.ctl[2] = placed;
-        if (placed < need) m.ctl[3] += 1;
+        if (!Kvarn && placed < need) m.ctl[3] += 1;
         unsigned long long* c = reinterpret_cast<unsigned long long*>(m.ctl + 4);
-        c[0] += (unsigned long long) placed;
+        if constexpr (Kvarn) if (cache.stage.count) *cache.stage.count = staged;
+        c[0] += (unsigned long long) refills;
         c[1] += (unsigned long long) s_lookups;
         c[2] += 1ull;
-        if constexpr (Bench) c[4] += placed < need;
+        if constexpr (Bench && !Kvarn) c[4] += placed < need;
+        if constexpr (Kvarn) c[5] += s_nmiss - refills;
     }
 }
+
+#if defined(STRATA_HAS_KV_EXT)
+__global__ void __launch_bounds__(RT) kvarn_resolve_kernel(KvStreamMap m, KvarnCache cache, const KvExtDesc* desc,
+                                                          const int32_t* ids, const int32_t* steps,
+                                                          int rows, int cap) {
+    resolve_body<true, true>(m, ids, steps, rows, cap, kKvExtPageCells, desc, cache);
+}
+
+__global__ void kvarn_refill_kernel(KvStreamMap m, KvarnCache cache, const KvExtDesc* desc) {
+    constexpr int pages = kKvExtGroupTokens / kKvExtPageCells;
+    constexpr int records = kKvExtRecordsPerGroup;
+    const int placed = m.ctl[2];
+    const int need = placed + (cache.stage.count ? *cache.stage.count : 0);
+    if (!need) return;
+    const unsigned record = desc->record_bytes;
+    const unsigned page = (record - sizeof(KvarnAffine)) / pages;
+    __shared__ int fill;
+    for (int k = blockIdx.x; k < need; k += gridDim.x) {
+        const unsigned block = k < m.n_slots ? m.miss_block[k] : cache.stage.ids[k - m.n_slots];
+        const unsigned group = block / pages, slot = k < placed ? m.miss_slot[k] : k - placed;
+        if (threadIdx.x == 0) {
+            fill = atomicExch(cache.valid + group, 1u) == 0;
+            if (fill) atomicAdd(reinterpret_cast<unsigned long long*>(&cache.traffic->affine),
+                                2ull * records * sizeof(KvarnAffine));
+        }
+        __syncthreads();
+        // One warp per head slice. All copies finish before attention
+        // starts on this stream, including the CTA which won the tag.
+        const unsigned slice = threadIdx.x / 32, lane = threadIdx.x % 32;
+        const auto* base = static_cast<const uint8_t*>(slice < records ? desc->k_records : desc->v_records);
+        const auto* src = base + (uint64_t{group} * records + slice % records) * record;
+        auto* dst = (k < placed ? cache.codes : cache.stage.codes) + (uint64_t{slot} * (2 * records) + slice) * page;
+        for (unsigned i = lane * 16; i < page; i += 32 * 16)
+            *reinterpret_cast<uint4*>(dst + i) = *reinterpret_cast<const uint4*>(src + (block % pages) * page + i);
+        if (fill)
+            for (unsigned i = lane; i < sizeof(KvarnAffine) / 16; i += 32)
+                reinterpret_cast<uint4*>(cache.affine + group * (2 * records) + slice)[i] =
+                    reinterpret_cast<const uint4*>(src + record - sizeof(KvarnAffine))[i];
+        __syncthreads();
+    }
+}
+
+__global__ void kvarn_release_stage_kernel(KvStreamMap m, KvarnStage stage) {
+    const int placed = m.ctl[2];
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < *stage.count; i += gridDim.x * blockDim.x) {
+        const int k = placed + i;
+        const int b = k < m.n_slots ? m.miss_block[k] : stage.ids[k - m.n_slots];
+        m.page_table[b] = -1;
+    }
+}
+#endif
 
 template<bool Bench>
 __global__ void __launch_bounds__(RT) resolve_kernel(KvStreamMap m, const int32_t* __restrict__ ids,
@@ -278,19 +395,35 @@ void kv_stream_reset(const KvStreamMap& m, void* stream) {
 }
 
 #if defined(STRATA_HAS_KV_EXT)
+void kvarn_release_stage(const KvStreamMap& m, KvarnStage stage, void* stream) {
+    kvarn_release_stage_kernel<<<32, 256, 0, static_cast<cudaStream_t>(stream)>>>(m, stage);
+    check("KVarN release prompt pages");
+}
+
+void kvarn_resolve(const KvStreamMap& m, const KvarnCache& cache, const KvExtDesc* desc,
+                   const int32_t* ids, const int32_t* steps, int rows, int cap, void* stream) {
+    if (rows <= 0) return;
+    const auto cs = static_cast<cudaStream_t>(stream);
+    kvarn_resolve_kernel<<<1, RT, 0, cs>>>(m, cache, desc, ids, steps, rows, cap);
+    check("KVarN resolve");
+    kvarn_refill_kernel<<<96, 2 * kKvExtRecordsPerGroup * 32, 0, cs>>>(m, cache, desc);
+    check("KVarN refill");
+}
+
 void kv_bench_reset_map(const KvStreamMap& m, void* stream) {
     reset_kernel<4><<<128, 256, 0, (cudaStream_t) stream>>>(m);
     check("reset benchmark map");
 }
 
 bool kv_bench_accumulate(const KvStreamMap& m, uint64_t block_bytes, KvBenchCounters& total) {
-    uint64_t c[5];
+    uint64_t c[6];
     if (!m.ctl || cudaMemcpy(c, m.ctl + 4, sizeof(c), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
     total.misses += c[0];
     total.reads += c[1];
     total.bytes += c[0] * block_bytes;
     total.evictions += c[3];
     total.overflow += c[4];
+    total.fallback += c[5];
     return true;
 }
 #endif

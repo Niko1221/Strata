@@ -40,6 +40,7 @@
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/kv_ext.hpp"
+#include "strata/kernels/kv_kvarn_stream.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/ple.hpp"
 
@@ -212,6 +213,8 @@ bool layer_shared_early();
 /// shorter than the sequence would have `rope_neox_apply` read past it, which is a wrong rotation rather than a
 /// fault.
 struct QsaExtendedKv {
+    strata::kernels::KvarnCache cache{};
+    mutable uint64_t staged_bytes = 0, writeback_bytes = 0, prefetches = 0;
     strata::kernels::KvExtDesc binding{};
     strata::kernels::KvExtDesc* desc = nullptr;
     strata::kernels::KvExtQuerySrc* query = nullptr;
@@ -566,7 +569,7 @@ bool lm_head(const WeightTable& tables, const ModelGeometry& g, const BlockBuffe
 bool lm_head_mix(const WeightTable& tables, const ModelGeometry& g, const BlockBuffers& bb,
                  void* stream, std::string& err);
 
-/// THE PER-LAYER OP ORDER of `phases/phase-2-correct-engine.md` P2.S5, architecture Ă„â€šĂ˘â‚¬ĹľÄ‚ËĂ˘â€šÂ¬ÄąË‡Ă„â€šĂ‹ÂÄ‚ËĂ˘â‚¬ĹˇĂ‚Â¬Ă„Ä…Ă‹â€ˇÄ‚â€žĂ˘â‚¬ĹˇÄ‚ËĂ˘â€šÂ¬ÄąË‡Ă„â€šĂ˘â‚¬ĹˇÄ‚â€šĂ‚Â§6.1, for ONE layer:
+/// THE PER-LAYER OP ORDER of `phases/phase-2-correct-engine.md` P2.S5, architecture Ä‚â€žÃ¢â‚¬Å¡Ä‚Ë˜Ã¢â€šÂ¬Ä¹Ä¾Ã„â€šÃ‹Â˜Ä‚Ë˜Ã¢â‚¬Å¡Ã‚Â¬Ã„Ä…Ã‹â€¡Ä‚â€žÃ¢â‚¬Å¡Ä‚â€¹Ã‚Â˜Ã„â€šÃ‹Â˜Ä‚Ë˜Ã¢â€šÂ¬Ä¹Ë‡Ä‚â€šÃ‚Â¬Ä‚â€žÃ„â€¦Ä‚â€¹Ã¢â‚¬Ë‡Ã„â€šÃ¢â‚¬Å¾Ä‚Ë˜Ã¢â€šÂ¬Ä¹Ë‡Ã„â€šÃ‹Â˜Ä‚Ë˜Ã¢â‚¬Å¡Ã‚Â¬Ã„Ä…Ã‹â€¡Ä‚â€žÃ¢â‚¬Å¡Ä‚Ë˜Ã¢â€šÂ¬Ä¹Ë‡Ã„â€šÃ¢â‚¬Å¡Ä‚â€šÃ‚Â§6.1, for ONE layer:
 ///
 ///     gr_read (attn)  ->  mixer  ->  gr_write (attn)
 ///     gr_read (ffn)   ->  MoE    ->  gr_write (ffn)

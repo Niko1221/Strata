@@ -1,4 +1,5 @@
 #include "strata/core/kv_ext_snapshot.hpp"
+#include "strata/kernels/kv_bench.hpp"
 
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/kv_ext_runtime.hpp"
@@ -411,6 +412,18 @@ bool kv_ext_snapshot_source(SessionKvSource& out, const QsaState& st, const Mode
     return true;
 }
 
+// The image carries canonical records only. Rewinding can later reseal
+// the same logical group with a different suffix, so retire both caches.
+static bool invalidate_cache(const QsaState& st, std::string& error) {
+    const auto& ext = *st.extended;
+    if (!ext.cache.pages) return true;
+    strata::kernels::kv_stream_invalidate(st.map, nullptr);
+    if ((ext.layout.groups && cudaMemset(ext.cache.valid, 0, ext.layout.groups * sizeof(uint32_t)) != cudaSuccess) ||
+        cudaStreamSynchronize(nullptr) != cudaSuccess)
+        return extended_error(error, "cannot invalidate streaming cache");
+    return true;
+}
+
 bool kv_ext_snapshot_restore(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                       int64_t captured, int64_t upto, bool index, std::string& error) {
     ExtendedKvView view;
@@ -435,6 +448,7 @@ bool kv_ext_snapshot_restore(const ConversationKv& image, const QsaState& st, co
     const auto end = (uint32_t) upto;
     const uint32_t sealed = kv_ext_sealed_until(end, m.tail, m.group);
     if (m.group) {
+        if (!invalidate_cache(st, error)) return false;
         const size_t bytes = sealed / m.group * st.extended->layout.group_plane_bytes;
         if (!to_device(0, 0, d.k_records, bytes) || !to_device(1, 0, d.v_records, bytes)) return false;
     } else {
@@ -571,6 +585,7 @@ static bool rewind_extended_layer(const QsaState& st, uint32_t upto, bool publis
     if (!extended_prefix(m, upto, from))
         return extended_error(error, "checkpoint requires recycled exact rows");
     if (!publish) return true;
+    if (!invalidate_cache(st, error)) return false;
     const auto sealed = kv_ext_sealed_until(upto, m.tail, m.group);
     const KvExtState next{upto, sealed, from, state.epoch + 1, upto, sealed, 0, 0};
     return transfer(st.extended->binding.state, &next, sizeof(next), error);

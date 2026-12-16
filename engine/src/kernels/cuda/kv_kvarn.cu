@@ -392,7 +392,7 @@ __device__ void pack_tile(SealScratch& scratch, KvarnRecord<Bits>& record, KvExt
 
 template<int Bits>
 __global__ void kvarn_seal_group_kernel(const KvExtDesc* desc, KvExtAppend host, const KvExtAppend* device,
-                                        KvExtCurrent current, uint32_t heads, uint32_t dim, uint32_t prepared_rows) {
+                                        KvExtCurrent current, uint32_t heads, uint32_t dim, uint32_t prepared_rows, KvarnStage stage) {
     auto& state = *desc->state;
     // Read status once per CTA. A failing CTA can stop other provisional work,
     // but the decision must be uniform before any CTA-wide barrier.
@@ -431,8 +431,14 @@ __global__ void kvarn_seal_group_kernel(const KvExtDesc* desc, KvExtAppend host,
     const bool key = (blockIdx.x & 1) == 0;
     const uint64_t head_slice = tile % plane_tiles;
     const uint64_t channel = head_slice * width;
-    const uint64_t record_index = (start / width) * plane_tiles + head_slice;
-    auto* records = static_cast<KvarnRecord<Bits>*>(key ? desc->k_records : desc->v_records);
+    const uint64_t index = start / width;
+    if (stage.k && (!stage.v || index < stage.first || index - stage.first >= stage.groups)) {
+        if (threadIdx.x == 0) atomicCAS(&state.status, 0u, static_cast<uint32_t>(KvExtStatus::InvalidAppend));
+        return;
+    }
+    const uint64_t record_index = (stage.k ? index - stage.first : index) * plane_tiles + head_slice;
+    void* base = stage.k ? (key ? stage.k : stage.v) : (key ? desc->k_records : desc->v_records);
+    auto* records = static_cast<KvarnRecord<Bits>*>(base);
     __shared__ SealScratch scratch;
     if (load_tile(scratch, key ? desc->k_ring : desc->v_ring, key ? current.k : current.v,
                   static_cast<uint32_t>(start), append.pos0, desc->ring_mask, uint64_t{heads} * dim, channel, key)) {
@@ -454,6 +460,9 @@ __global__ void kvarn_seal_group_kernel(const KvExtDesc* desc, KvExtAppend host,
         select_best(scratch, best, pass + 1 < desc->iterations);
     }
     pack_tile(scratch, records[record_index], state, key);
+    if (stage.mapped_writeback && threadIdx.x == 0)
+        atomicAdd(reinterpret_cast<unsigned long long*>(stage.mapped_writeback),
+                  static_cast<unsigned long long>(sizeof(KvarnRecord<Bits>)));
 }
 
 template<int Bits>
@@ -473,7 +482,7 @@ __global__ void unpack_records(const KvarnRecord<Bits>* records, float* tiles, b
 
 cudaError_t launch_seal(const KvExtDesc* desc, KvExtAppend host, const KvExtAppend* device,
                         KvExtCurrent current, uint32_t heads, uint32_t dim, uint32_t groups, cudaStream_t stream,
-                        uint32_t bits, uint32_t prepared_rows = 0) {
+                        uint32_t bits, uint32_t prepared_rows = 0, KvarnStage stage = {}) {
     if (!desc || !heads || !dim || dim % width || bits < 2 || bits > 8) return cudaErrorInvalidValue;
     if (!groups) return cudaSuccess;
     const uint64_t per_group = 2 * uint64_t{heads} * (dim / width);
@@ -482,7 +491,7 @@ cudaError_t launch_seal(const KvExtDesc* desc, KvExtAppend host, const KvExtAppe
         per_group > SIZE_MAX / (kvarn_record_layout(width, width, bits).bytes * uint64_t{INT32_MAX / width})) return cudaErrorInvalidValue;
     return kvarn_dispatch_bits(bits, [&](auto bit) {
         kvarn_seal_group_kernel<bit.value><<<static_cast<unsigned>(grid), threads, 0, stream>>>(
-            desc, host, device, current, heads, dim, prepared_rows);
+            desc, host, device, current, heads, dim, prepared_rows, stage);
         return cudaGetLastError();
     });
 }
@@ -556,11 +565,11 @@ cudaError_t kvarn_seal_eligible_host(const KvExtDesc* desc, KvExtAppend append, 
 
 cudaError_t kvarn_seal_eligible_dev(const KvExtDesc* desc, const KvExtAppend* append, KvExtCurrent current,
                                    uint32_t heads, uint32_t head_dim, uint32_t max_rows, cudaStream_t stream,
-                                   KvExtFormat format, uint32_t prepared_rows) {
+                                   KvExtFormat format, uint32_t prepared_rows, KvarnStage stage) {
     if (!append || prepared_rows > max_rows) return cudaErrorInvalidValue;
     const auto groups = static_cast<uint32_t>((uint64_t{max_rows - prepared_rows} + width - 1) / width);
     return launch_seal(desc, {}, append, current, heads, head_dim, groups, stream,
-                       kv_ext_kvarn_bits(static_cast<uint32_t>(format)), prepared_rows);
+                       kv_ext_kvarn_bits(static_cast<uint32_t>(format)), prepared_rows, stage);
 }
 
 cudaError_t kvarn_unpack_records_cuda(const void* records, uint32_t count, float* tiles,

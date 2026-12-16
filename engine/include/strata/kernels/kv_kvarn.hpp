@@ -1,6 +1,6 @@
 #pragma once
 
-#include "strata/kernels/kv_ext.hpp"
+#include "strata/kernels/kv_kvarn_stream.hpp"
 
 namespace strata::kernels {
 
@@ -72,7 +72,7 @@ cudaError_t kvarn_seal_eligible_host(const KvExtDesc* desc, KvExtAppend append, 
 cudaError_t kvarn_seal_eligible_dev(const KvExtDesc* desc, const KvExtAppend* append, KvExtCurrent current,
                                    uint32_t heads, uint32_t head_dim, uint32_t max_rows,
                                    cudaStream_t stream, KvExtFormat format = KvExtFormat::Kvarn4,
-                                   uint32_t prepared_rows = 0);
+                                   uint32_t prepared_rows = 0, KvarnStage stage = {});
 cudaError_t kvarn_unpack_records_cuda(const void* records, uint32_t count, float* tiles,
                                      cudaStream_t stream, KvExtFormat format, bool key = false);
 cudaError_t kvarn_seal_attributes(cudaFuncAttributes* attributes, uint32_t bits = 4);

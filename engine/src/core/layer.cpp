@@ -51,6 +51,8 @@
 #include <limits>
 #ifndef _WIN32
 #include <sys/mman.h>
+#else
+#include <malloc.h>
 #endif
 #include <memory>
 #include <vector>
@@ -601,7 +603,7 @@ uint64_t g_kv_host_bytes = 0;
 // staging buffers. Elsewhere cudaHostAlloc stays first. Either way the other method is the fallback when the first
 // is refused. STRATA_KV_HOST_REGISTER=1/0 forces registering first or cudaHostAlloc first. Like the cudaHostAlloc
 // copy it lives as long as the process.
-uint8_t* kv_host_alloc(uint64_t bytes) {
+uint8_t* kv_host_alloc(uint64_t bytes, [[maybe_unused]] bool records) {
     auto host_alloc = [](uint64_t n) -> uint8_t* {
         uint8_t* h = nullptr;
         if (strata::core::host_alloc_guarded((void**) &h, n, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) return h;
@@ -609,6 +611,29 @@ uint8_t* kv_host_alloc(uint64_t bytes) {
         return nullptr;
     };
 #ifdef _WIN32
+#if defined(STRATA_HAS_KV_EXT)
+    // KVarN follows the same explicit allocation-order override on Windows.
+    // The allocation, like the mapped copy above, has process lifetime.
+    const char* order = std::getenv("STRATA_KV_HOST_REGISTER");
+    if (records && order && (order[0] == '0' || order[0] == '1')) {
+        const bool register_first = order[0] == '1';
+        if (!register_first) if (auto* host = host_alloc(bytes)) return host;
+        const size_t size = (bytes + 4095) & ~size_t{4095};
+        if (void* host = _aligned_malloc(size, 4096)) {
+            if (pin_register(host, size, cudaHostRegisterPortable | cudaHostRegisterMapped) == cudaSuccess) {
+                static const bool reported = [] {
+                    std::fprintf(stderr, "strata: KV streaming: the host copy is pinned with cudaHostRegister\n");
+                    return true;
+                }();
+                (void) reported;
+                return static_cast<uint8_t*>(host);
+            }
+            (void) cudaGetLastError();
+            _aligned_free(host);
+        }
+        if (!register_first) return nullptr;
+    }
+#endif
     return host_alloc(bytes);
 #else
     static const bool register_first = [] {
@@ -892,7 +917,9 @@ void qsa_extended_allocation(const QsaState& st, const ModelGeometry& g, uint64_
     const QsaShapes shape = qsa_shapes(g);
     const uint64_t cells = (uint64_t) st.n_slots * shape.page_size;
     const uint64_t q4 = kv_q4_bytes_per_cell(shape), q8 = kv_q8_bytes_per_cell(shape);
-    const uint64_t body = kv_ext_group_size(st.extended->binding) ? 2 * layout.record_plane_bytes :
+    const uint64_t body = st.extended->cache.pages ?
+        kvarn_cache_bytes(layout.groups, st.n_slots, st.extended->binding.record_bytes) :
+        kv_ext_group_size(st.extended->binding) ? 2 * layout.record_plane_bytes :
         cells * (st.kv_q4 ? q4 : st.kv_hybrid ? (q4 + q8) / 2 : q8);
     mapped += body;
     reserved += body;
@@ -914,6 +941,8 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, KvPoolRole r
         n += layout.ring_bytes + layout.exact_row_bytes * kExtendedWindowRows;
         n += sizeof(KvExtDesc) + sizeof(KvExtQuerySrc) + sizeof(KvExtState) + 32 + align_up16(s.idx_dim * 4);
         if (!records) n += align_up16(sizeof(QsaAttnPools));
+        else if (p.mode == 1) n += kvarn_cache_bytes(layout.groups, p.slots,
+                                                     kv_ext_kvarn_record_bytes(format->bits)) + 4 * 16;
         else if (!g_kv_elastic) n += 2 * layout.record_plane_bytes;
     }
     if (!records && !(g_kv_elastic && p.mode == 0))   // the elastic K/V's pools are in their own VMM range
@@ -942,7 +971,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     const bool records = format && format->is_kvarn;
     Cursor c{(uint8_t*) base};
     if (extended) {
-        if (p.mode != 0) return 0;
+        if (p.mode != 0 && !(records && p.mode == 1)) return 0;
         st.extended = std::make_unique<QsaExtendedKv>();
         auto& ext = *st.extended;
         if (!extended_layout(s, max_cells, policy, format, ext.layout)) return 0;
@@ -980,7 +1009,16 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     const uint64_t rows = (uint64_t) p.slots * s.n_head_kv * s.page_size;   // VRAM rows: the slots
     const uint64_t q4_row = strata::kernels::kv_q4_bytes_per_head((int) s.head_dim);
     st.kv_elastic = -1;
-    if (records && (!g_kv_elastic || st.extended->layout.groups == 0)) {
+    if (records && p.mode == 1) {
+        auto& cache = st.extended->cache;
+        const uint64_t groups = st.extended->layout.groups;
+        cache.codes = c.take<uint8_t>(p.slots * kvarn_page_bytes(st.extended->binding.record_bytes));
+        cache.affine = c.take<KvarnAffine>(groups * 2 * kKvExtRecordsPerGroup);
+        cache.valid = c.take<uint32_t>(groups);
+        cache.traffic = c.take<KvarnTraffic>(1);
+        if ((groups && cudaMemset(cache.valid, 0, groups * sizeof(uint32_t)) != cudaSuccess) ||
+            cudaMemset(cache.traffic, 0, sizeof(KvarnTraffic)) != cudaSuccess) return 0;
+    } else if (records && (!g_kv_elastic || st.extended->layout.groups == 0)) {
         const uint64_t bytes = st.extended->layout.record_plane_bytes;
         if (bytes) {
             st.extended->binding.k_records = c.take<uint8_t>(bytes);
@@ -1093,10 +1131,11 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.host_allocation_bytes = 0;
     if (p.mode != 0) {
         const uint64_t hrows = (uint64_t) pages * s.n_head_kv * s.page_size;
-        const uint64_t bytes = (uint64_t) pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256;
+        const uint64_t bytes = records ? std::max<uint64_t>(256, 2 * st.extended->layout.record_plane_bytes)
+                                       : (uint64_t) pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256;
         uint8_t* h = nullptr;
         uint8_t* d = nullptr;
-        if ((h = kv_host_alloc(bytes)) == nullptr ||
+        if ((h = kv_host_alloc(bytes, records)) == nullptr ||
             cudaHostGetDevicePointer((void**) &d, h, 0) != cudaSuccess) {
             // both cudaHostRegister and cudaHostAlloc were refused (kv_host_alloc): usually not enough free RAM
             if (p.mode == 1) std::fprintf(stderr, "strata: KV streaming: cannot pin %.2f GiB of RAM for a layer's KV copy "
@@ -1110,7 +1149,11 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         st.host_device_base = d;
         st.host_allocation_bytes = (size_t) bytes;
         Cursor hc{d};
-        if (st.kv_hybrid) {
+        if (records) {
+            st.extended->cache.pages = st.page_table;
+            st.extended->binding.k_records = d;
+            st.extended->binding.v_records = d + st.extended->layout.record_plane_bytes;
+        } else if (st.kv_hybrid) {
             st.host.k_q = hc.take<int8_t>(hrows * s.head_dim);
             st.host.k_scale = hc.take<uint16_t>(hrows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
             st.host.v_q4 = hc.take<uint8_t>(hrows * q4_row);
@@ -1206,7 +1249,11 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     // A streamed state starts over with nothing resident. Its host copy is not cleared (GBs over PCIe per new
     // conversation): no reader names a cell before this sequence has written it, and a block copied in whole
     // carries the unwritten cells past the end, which nothing reads.
-    if (st.kv_mode == 1) strata::kernels::kv_stream_invalidate(st.map, stream);
+    if (st.kv_mode == 1) {
+        strata::kernels::kv_stream_invalidate(st.map, stream);
+        if (st.extended && st.extended->layout.groups)
+            cudaMemsetAsync(st.extended->cache.valid, 0, st.extended->layout.groups * sizeof(uint32_t), cs);
+    }
     cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_pooled, 0, (size_t) st.idx_pooled_rows * s.idx_dim * 4, cs);
@@ -1229,11 +1276,13 @@ bool qsa_extended_prepare(const QsaState& st, const float* k, const float* v, co
     const auto& ext = *st.extended;
     const auto cs = static_cast<cudaStream_t>(stream);
     const KvExtCurrent current{ext.k_current, ext.v_current};
+    KvarnStage stage{};
+    if (ext.cache.traffic) stage.mapped_writeback = &ext.cache.traffic->writeback;
     return offset < rows && rows <= kExtendedWindowRows &&
            kv_ext_prepare_window(ext.desc, ext.append, ext.query, current, steps, rows, offset, k, v, cs, rotate) == cudaSuccess &&
            (!kv_ext_group_size(ext.binding) ||
             kvarn_seal_eligible_dev(ext.desc, ext.append, current, kKvExtKvHeads, kKvExtHeadDim, rows, cs,
-                                    static_cast<KvExtFormat>(ext.binding.format), offset) == cudaSuccess);
+                                    static_cast<KvExtFormat>(ext.binding.format), offset, stage) == cudaSuccess);
 #else
     return false;
 #endif
@@ -1276,6 +1325,13 @@ bool qsa_extended_restore_indexer(const QsaState& st, const ModelGeometry& g, in
 void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,
                     int64_t cap, void* stream) {
     if (st.kv_mode != 1) return;
+#if defined(STRATA_HAS_KV_EXT)
+    if (st.extended) {
+        strata::kernels::kvarn_resolve(st.map, st.extended->cache, st.extended->desc, ids, steps,
+                                       static_cast<int>(n_q), static_cast<int>(cap), stream);
+        return;
+    }
+#endif
     strata::kernels::kv_stream_resolve(st.map, qsa_attn_pools(st), st.host, qsa_kv_format(st), ids, steps, n_q, cap,
                                        qsa_shapes(g), stream);
 }
@@ -1548,8 +1604,9 @@ int64_t max_blocks = (st.max_cells / s.idx_block) + 2;
     if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(b.qcur, g.n_head, stream);   // <Hq, Hk> = <q, k>
 #if defined(STRATA_HAS_KV_EXT)
     if (st.extended) {
-        qsa_ext_decode_step(b.qcur, st.extended->query, b.ids, cap, s, b.attn, b.attn_scratch, stream,
-                            static_cast<KvExtFormat>(st.extended->binding.format));
+        qsa_ext_decode_batch(b.qcur, st.extended->query, b.ids, cap, s, b.attn, b.attn_scratch, 1, stream,
+                             static_cast<KvExtFormat>(st.extended->binding.format), false,
+                             st.kv_mode == 1 ? &st.extended->cache : nullptr);
         if (!qsa_extended_commit(st, st.step, 1, stream) || !qsa_extended_copy_status(st, stream)) {
             err = "qsa_layer: extended KV commit or status readback failed";
             return false;

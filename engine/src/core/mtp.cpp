@@ -734,6 +734,10 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     int64_t ring = (window > 0 && window < max_cells) ? window + 4 * (int64_t) max_t + 64 : 0;
     const auto* traits = qsa_kv_extended() ? kv_ext_traits(qsa_extended_policy().format) : nullptr;
     if (qsa_kv_extended() && !traits) { err = "mtp: unsupported extended KV format"; return false; }
+    // A dense draft reads through the identity table or its window ring.
+    // With no bounded window, zero would select the target's sparse CLOCK
+    // map, which the dense draft never resolves.
+    if (traits && traits->is_kvarn && !ring) ring = -1;
     uint64_t sb = qsa_state_bytes(g, max_cells, KvPoolRole::Draft, false, ring);
     if (cudaMalloc(&state_arena_, sb) != cudaSuccess) { err = "mtp: the K/V state does not fit"; return false; }
     if (qsa_state_init(g, max_cells, state_arena_, st_, KvPoolRole::Draft, &ss.qsa_states[ss.qsa_primary()], ring) == 0) {
