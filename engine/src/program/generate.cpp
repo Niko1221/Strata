@@ -8606,7 +8606,13 @@ int main(int argc, char** argv) {
     // A6000 (RESULTS-DF2MGPU.md section 3): +25% / +9% over no drafts at 2 / 3 active slots, level at 4, within 1.5% at 8 and with users joining and leaving.
     // They run through the serial windows (one group); a layer split whose slots would be pipelined in groups by default keeps its groups and its undrafted
     // slots (the pipelined groups carry no drafts), and so does an explicit --batch-groups above 1.  One card: on with the explicit pair (STRATA_BATCH_DF2=1 forces them on).
-    const bool batch_df2_wanted = [&] {
+    namespace sr = strata::program::stage_reserve;
+    sr::SlotDrafts slot_drafts;
+    bool& batch_df2_wanted = slot_drafts.df2;
+    bool& batch_mtp = slot_drafts.enabled;
+    bool& piped_mtp = slot_drafts.piped;
+    int& pm_drafts = slot_drafts.proposals;
+    batch_df2_wanted = [&] {
         const char* e = std::getenv("STRATA_BATCH_DF2");
         const bool off = e != nullptr && e[0] == '0';
         const bool forced = e != nullptr && e[0] != '0' && e[0] != '\0';
@@ -8620,7 +8626,7 @@ int main(int argc, char** argv) {
         return stages.empty() || batch_groups_for(false).groups <= 1;
     }();
     const char* batch_mtp_env = std::getenv("STRATA_BATCH_MTP");
-    bool batch_mtp = o.batch_mtp || (batch_mtp_env != nullptr && batch_mtp_env[0] != '\0' && batch_mtp_env[0] != '0') || batch_df2_wanted;
+    batch_mtp = o.batch_mtp || (batch_mtp_env != nullptr && batch_mtp_env[0] != '\0' && batch_mtp_env[0] != '0') || batch_df2_wanted;
     if (batch_mtp) {
         // (--pipeline-windows is already off with --batch slots)
         const char* why = o.batch < 2 ? "it needs --batch 2 or more" : o.mtp.empty() && !batch_df2_wanted ? "it needs --mtp"
@@ -8656,10 +8662,10 @@ int main(int argc, char** argv) {
     // STRATA_PIPED_MTP (opt-in): --batch-mtp's proposals in the pipelined groups of a layer split, one slot per group;
     // each stage commits a group's window once the last stage has judged its proposals
     // (Verifier::batch_launch_rows / batch_commit_rows)
-    bool piped_mtp = batch_mtp && !stages.empty() && batch_groups_for(true).mtp_piped;   // (final once the slots that fit are known, below)
+    piped_mtp = batch_mtp && !stages.empty() && batch_groups_for(true).mtp_piped;   // (final once the slots that fit are known, below)
     // STRATA_PIPED_MTP=N: up to N proposals per slot and window (at most --spec - 1); the first always, each further
     // one while the draft layer is at least --spec-min-p sure of it, as the solo path extends its windows
-    int pm_drafts = 0;
+    pm_drafts = 0;
     if (piped_mtp) {
         pm_drafts = std::clamp(std::atoi(std::getenv("STRATA_PIPED_MTP")), 1,
                                std::max(1, std::min(o.spec - 1, (int) strata::kernels::kVerifyNarrowT - 1)));
@@ -8744,7 +8750,9 @@ int main(int argc, char** argv) {
         o.batch = asked;
         return n;
     };
-    std::vector<std::vector<std::unique_ptr<strata::core::SessionState>>> bslot_ss;
+    auto stage_device = [&](size_t k) { return sr::stage_device(primary_device, stages, k); };
+    struct SlotSession : strata::core::SessionState { void* arena = nullptr; };
+    std::vector<std::vector<std::unique_ptr<SlotSession>>> bslot_ss;
     if (o.batch != 0) {
         const int cap = strata::kernels::kVerifyMaxT;
         const char* off = !o.serve ? "it needs --serve" : o.batch < 2 ? "it needs 2 or more slots"
@@ -8752,6 +8760,7 @@ int main(int argc, char** argv) {
         if (off != nullptr) {
             std::fprintf(stderr, "strata generate: WARNING: --batch %d is off: %s\n", o.batch, off);
             o.batch = 0;
+            slot_drafts = {};
         } else if (o.batch > cap && !batch_mtp) {
             const int n = slots_in_windows(o.batch);
             if (n < o.batch) {
@@ -8864,58 +8873,93 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        // A lone session cannot form a batch. Leave its memory available
+        // for the main drafter if host admission already ruled out batching.
+        // No graphs or drafters borrow a slot yet. Every completed stage
+        // has synchronized before trimming, including the failed attempt.
+        auto trim = [&](int keep) {
+            for (size_t i = 0; i < bslot_ss.size(); ++i) {
+                auto& slots = bslot_ss[i];
+                if ((int) slots.size() <= keep) continue;
+                const int dev = stage_device(i);
+                const strata::core::OnDevice on_device(dev);
+                int current = -1;
+                const auto& main = i == 0 ? ss : stages[i - 1]->ss;
+                const auto* rope = main.qsa_alloc ? &main.qsa_states[main.qsa_primary()] : nullptr;
+                if (cudaGetDevice(&current) != cudaSuccess || current != dev ||
+                    !sr::trim_slots(slots, keep, [&](auto& q) {
+                        return strata::core::qsa_discard_unpublished(q, rope, g, o.max_context);
+                    }, [](void* p) { return cudaFree(p) == cudaSuccess; })) {
+                    std::fprintf(stderr, "strata generate: --batch: slot rollback failed on CUDA%d\n", dev);
+                    return false;
+                }
+            }
+            return true;
+        };
         uint64_t bytes0 = 0;
-        for (size_t k = 0; k < bslot_ss.size(); ++k) {
-            const int dev = k == 0 ? 0 : stages[k - 1]->dev;
+        for (size_t k = 0; fit >= 2 && k < bslot_ss.size(); ++k) {
+            const int dev = stage_device(k);
             const int64_t lo = k == 0 ? 0 : stages[k - 1]->lb;
             const int64_t hi = k == 0 ? (multi_gpu ? split_at[0] : -1) : stages[k - 1]->le;
             const strata::core::OnDevice on_k(dev);
             const uint64_t bytes = strata::core::session_bytes(g, o.max_context, K, lo, hi);
             if (k == 0) bytes0 = bytes;
-            for (int b = 0; b < fit; ++b) {
-                auto u = std::make_unique<strata::core::SessionState>();
-                void* buf = nullptr;
-                if (cudaMalloc(&buf, bytes) != cudaSuccess || strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi) == 0) {
-                    cudaGetLastError();
-                    if (buf != nullptr) cudaFree(buf);
-                    size_t fb = 0, tb = 0;
-                    cudaMemGetInfo(&fb, &tb);
-                    std::fprintf(stderr, "strata generate: WARNING: --batch %d: slot %d's session does not fit on CUDA%d "
-                                         "(%.2f GiB each, %.2f GiB free); %d slot%s\n", o.batch, b, dev,
-                                 (double) bytes / 1073741824.0, (double) fb / 1073741824.0, b, b == 1 ? "" : "s");
-                    fit = b;
-                    break;
-                }
-                strata::core::session_zero(*u, g, nullptr, nullptr);
-                bslot_ss[k].push_back(std::move(u));
+            int current = -1;
+            if (cudaGetDevice(&current) != cudaSuccess || current != dev) {
+                std::fprintf(stderr, "strata generate: --batch: cannot select CUDA%d\n", dev);
+                return 1;
             }
-            cudaDeviceSynchronize();
+            const int requested = fit;
+            for (int b = 0; b < fit; ++b) {
+                auto u = std::make_unique<SlotSession>();
+                if (cudaMalloc(&u->arena, bytes) == cudaSuccess) {
+                    auto& slot = *u;
+                    bslot_ss[k].push_back(std::move(u));
+                    if (strata::core::session_init(g, o.max_context, K, slot.arena, slot, lo, hi) != 0) {
+                        strata::core::session_zero(slot, g, nullptr, nullptr);
+                        continue;
+                    }
+                }
+                cudaGetLastError();
+                size_t fb = 0, tb = 0;
+                cudaMemGetInfo(&fb, &tb);
+                std::fprintf(stderr, "strata generate: WARNING: --batch %d: slot %d's session does not fit on CUDA%d "
+                                     "(%.2f GiB each, %.2f GiB free); %d slot%s\n", o.batch, b, dev,
+                             (double) bytes / 1073741824.0, (double) fb / 1073741824.0, b, b == 1 ? "" : "s");
+                fit = b;
+                break;
+            }
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                std::fprintf(stderr, "strata generate: --batch: slot synchronization failed on CUDA%d\n", dev);
+                return 1;
+            }
+            if (fit < requested && !trim(fit >= 2 ? fit : 0)) return 1;
             size_t fb = 0, tb = 0;
             cudaMemGetInfo(&fb, &tb);
             std::fprintf(stderr, "strata generate: --batch: %d slot sessions on CUDA%d (%.2f GiB each); %.2f GiB free\n",
                          (int) bslot_ss[k].size(), dev, (double) bytes / 1073741824.0, (double) fb / 1073741824.0);
         }
-        for (auto& v : bslot_ss) if ((int) v.size() > fit) v.resize((size_t) fit);   // the same count on every stage
-        if (fit < 2) {
-            std::fprintf(stderr, "strata generate: WARNING: --batch is off: not two slot sessions fit (a smaller "
-                                 "--max-context or KV streaming, --kv-resident, makes them smaller)\n");
+        if (!slot_drafts.admit(fit)) {
+            std::fprintf(stderr, "strata generate: WARNING: --batch is off: requested=%d fit=%d effective=0; "
+                                 "continuing in single-request mode without slot drafts\n", o.batch, fit);
             bslot_ss.clear();
             o.batch = 0;
+            o.batch_groups = 1;
         } else {
             const int n = slots_in_windows(fit);   // (the slots that fit are held to kVerifyMaxT rows per group too)
             if (n < fit) {
                 std::fprintf(stderr, "strata generate: WARNING: --batch: %d slot sessions fit, and a batch window holds "
                                      "at most %d rows, so %d slots\n", fit, (int) strata::kernels::kVerifyMaxT, n);
-                for (auto& v : bslot_ss) v.resize((size_t) n);
+                if (!trim(n)) return 1;
                 fit = n;
             }
             o.batch = fit;
             resolve_groups_auto();   // (the slots that fit may not be the ones asked for)
             if (o.batch_groups > 1 && o.batch % o.batch_groups != 0) o.batch_groups = 1;
             // the sessions' VRAM is the expert cache's: say what it costs (docs/BATCHING.md has the measured trade)
-            std::fprintf(stderr, "strata generate: --batch %d: the slot sessions take %.2f GiB of VRAM on CUDA0 that the "
+            std::fprintf(stderr, "strata generate: --batch %d: the slot sessions take %.2f GiB of VRAM on CUDA%d that the "
                                  "expert cache would otherwise hold\n", o.batch,
-                         (double) bytes0 * o.batch / 1073741824.0);
+                         (double) bytes0 * o.batch / 1073741824.0, primary_device);
         }
     }
 
@@ -9157,7 +9201,7 @@ int main(int argc, char** argv) {
             // DFlash2 did not start: the MTP drafts, with its own window (the wider --spec was DFlash2's), when --draft-mtp-spec names it
             if (!use_df2 && o.draft_mtp_spec_set && o.spec > o.draft_mtp_spec) o.spec = o.draft_mtp_spec;
         }
-        if (batch_df2_wanted && batch_mtp) {   // the slots' DFlash2 drafters: streams and buffers now (the cache is sized around them); the head binds later
+        if (slot_drafts.clone_df2(o.batch)) {   // the slots' DFlash2 drafters: streams and buffers now (the cache is sized around them); the head binds later
             if (use_df2) {
                 std::string e2;
                 for (int b = 0; b < o.batch; ++b) {
@@ -9169,6 +9213,7 @@ int main(int argc, char** argv) {
                     slot_df2.push_back(std::move(d));
                 }
                 batch_df2 = true;
+                const strata::core::OnDevice on_df(df2.device());
                 size_t fb = 0, tb = 0;
                 cudaMemGetInfo(&fb, &tb);
                 std::fprintf(stderr, "strata generate: STRATA_BATCH_DF2: %d slot drafters on CUDA%d (%.0f MiB of private K/V ring and buffers each, sharing the "
@@ -9176,11 +9221,11 @@ int main(int argc, char** argv) {
                              (double) slot_df2.front()->vram_bytes() / 1048576.0, (double) fb / 1073741824.0);
             } else {
                 std::fprintf(stderr, "strata generate: WARNING: STRATA_BATCH_DF2 is off: DFlash2 is not running\n");
-                batch_mtp = false;
+                slot_drafts = {};
             }
         }
 #endif
-        if (batch_mtp && !batch_df2_wanted) {
+        if (o.batch >= 2 && batch_mtp && !batch_df2_wanted) {
             // Slot b's drafter lives where the solo drafter does (the guard above: the last stage's GPU), carved from the
             // LAST stage's slot-b session (bslot_ss.back(): stage 0's on one GPU): it borrows that session's context
             // length and RoPE table, which are on that device.  Its PLE history is the first stage's slot session: PLE
@@ -14884,7 +14929,7 @@ int main(int argc, char** argv) {
             dland.cs.assign((size_t) n_stages, nullptr);
             for (int k = 0; k < n_stages; ++k) {
                 if (dland.nt[(size_t) k] == 0) continue;
-                const strata::core::OnDevice on_s(k == 0 ? 0 : stages[(size_t) k - 1]->dev);
+                const strata::core::OnDevice on_s(stage_device(k));
                 if (cudaStreamCreateWithFlags(&dland.cs[(size_t) k], cudaStreamNonBlocking) != cudaSuccess) { why = "the prompt tap copy stream"; return false; }
                 if (!df2_stage_prefill(k).reserve_taps(df2.tap_layers(), 2048, g.n_embd, why, o.draft_tap_block)) return false;
             }
@@ -14983,7 +15028,7 @@ int main(int argc, char** argv) {
         } else if (batch_df2) {   // the solo drafter did not start (a fallback is loaded): the slots decode without drafts
             std::fprintf(stderr, "strata serve: STRATA_BATCH_DF2 is off: DFlash2 did not start\n");
             batch_df2 = false;
-            batch_mtp = false;
+            slot_drafts = {};
         }
 #endif
         const bool draft_on = use_mtp || use_df2;   // some drafter proposes (--draft-fallback none: DFlash2 alone, use_mtp false)
@@ -15018,7 +15063,7 @@ int main(int argc, char** argv) {
                 std::vector<strata::core::SessionState*> ptrs;
                 for (auto& u : bslot_ss[k]) ptrs.push_back(u.get());
                 strata::core::Verifier& vk = k == 0 ? ver : stages[k - 1]->ver;
-                const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                const strata::core::OnDevice on_k(stage_device(k));
                 if (!vk.init_slots(ptrs, err)) {
                     std::fprintf(stderr, "strata serve: --batch, stage %zu: %s\n", k + 1, err.c_str());
                     return 1;
@@ -18701,7 +18746,7 @@ int main(int argc, char** argv) {
             auto sync_all = [&]() {
                 bool ok = true;
                 for (size_t k = 0; k < bslot_ss.size(); ++k) {
-                    const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                    const strata::core::OnDevice on_k(stage_device(k));
                     ok = cudaDeviceSynchronize() == cudaSuccess && ok;
                 }
                 return ok;
@@ -18717,7 +18762,7 @@ int main(int argc, char** argv) {
                 strata::core::SessionState& slot_ss = *bslot_ss[k][(size_t) b];
                 strata::core::SessionState& from = into_slot ? main_ss : slot_ss;
                 strata::core::SessionState& to = into_slot ? slot_ss : main_ss;
-                const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                const strata::core::OnDevice on_k(stage_device(k));
                 if (!strata::core::conversation_checkpoint_copy(from, to, ids, g, e, queued)) return failed();
                 for (int64_t j = 0; j < (extended_slots ? from.owned_qsa_count : from.qsa_alloc); ++j)
                     if (!strata::core::conversation_kv_copy(from.qsa_states[from.qsa_ord0 + j],
@@ -18740,7 +18785,7 @@ int main(int argc, char** argv) {
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
                 strata::core::SessionState& from = k == 0 ? ss : stages[k - 1]->ss;
                 strata::core::SessionState& to = *bslot_ss[k][(size_t) b];
-                const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                const strata::core::OnDevice on_k(stage_device(k));
                 if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch admission: device sync failed"; return false; }
                 strata::core::ConversationCheckpoint ck;
                 ck.ids = ids;
@@ -18810,7 +18855,7 @@ int main(int argc, char** argv) {
                 for (size_t k = 0; k < bslot_ss.size(); ++k) {
                     strata::core::SessionState& from = *bslot_ss[k][(size_t) b];
                     strata::core::SessionState& to = k == 0 ? ss : stages[k - 1]->ss;
-                    const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                    const strata::core::OnDevice on_k(stage_device(k));
                     if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch slot restore: device sync failed"; return false; }
                     if (!extended_slots && !strata::core::conversation_checkpoint_restore(k == 0 ? *at : at->stage_parts[k - 1], to, g, e))
                         return false;
@@ -18826,7 +18871,7 @@ int main(int argc, char** argv) {
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
                 strata::core::SessionState& from = *bslot_ss[k][(size_t) b];
                 strata::core::SessionState& to = k == 0 ? ss : stages[k - 1]->ss;
-                const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                const strata::core::OnDevice on_k(stage_device(k));
                 if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch slot restore: device sync failed"; return false; }
                 strata::core::ConversationCheckpoint ck;
                 if (at != nullptr) {
@@ -18956,7 +19001,7 @@ int main(int argc, char** argv) {
                 // whose frontier may be stale after a cancelled admission.
                 sl.pad_pos = sl.cached ? (int64_t) sl.ids.size() : 0;
                 if (!sl.cached) for (size_t k = 0; k < bslot_ss.size(); ++k) {
-                    const strata::core::OnDevice on(k == 0 ? primary_device : stages[k - 1]->dev);
+                    const strata::core::OnDevice on(stage_device(k));
                     const auto cs = stage_verifier((int) k).stream();
                     strata::core::session_zero(*bslot_ss[k][(size_t) b], g, nullptr, cs);
                     if (cudaStreamSynchronize(cs) != cudaSuccess) {
@@ -19563,7 +19608,7 @@ int main(int argc, char** argv) {
                 std::string per_stage;   // every stage's own host wait for its GPU and its pool time (run_slot_rows recurses)
                 for (size_t k = 0; k <= stages.size(); ++k) {
                     char sb[96];
-                    std::snprintf(sb, sizeof sb, "%sCUDA%d wait %.2f + pool %.2f", k == 0 ? "" : ", ", k == 0 ? 0 : stages[k - 1]->dev,
+                    std::snprintf(sb, sizeof sb, "%sCUDA%d wait %.2f + pool %.2f", k == 0 ? "" : ", ", stage_device(k),
                                   (stage_verifier((int) k).ms_wait - bt_stage_wait0[k]) / w,
                                   (stage_verifier((int) k).ms_pool - bt_stage_pool0[k]) / w);
                     per_stage += sb;
@@ -19842,7 +19887,7 @@ int main(int argc, char** argv) {
             for (ConvCheckpoint& part : c.stage_parts) part.ids = c.ids;
             bool ok = true;
             for (size_t k = 0; k < bslot_ss.size() && ok; ++k) {
-                const strata::core::OnDevice on_k(k == 0 ? -1 : stages[k - 1]->dev);
+                const strata::core::OnDevice on_k(stage_device(k));
                 ok = cudaDeviceSynchronize() == cudaSuccess &&
                      checkpoint_save(k == 0 ? c : c.stage_parts[k - 1], *bslot_ss[k][(size_t) b], g);
             }
@@ -21820,7 +21865,7 @@ int main(int argc, char** argv) {
                     if (!pmtp_settle()) return 1;
                     strata::core::KvRewindBounds bounds;
                     for (size_t k = 0; k < bslot_ss.size(); ++k) {
-                        const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                        const strata::core::OnDevice on_k(stage_device(k));
                         if (!bounds.collect(*bslot_ss[k][(size_t) b], err)) {
                             std::printf("ERR checking slot checkpoint: %s\n", err.c_str());
                             return 1;
@@ -21835,7 +21880,7 @@ int main(int argc, char** argv) {
                     if (!pmtp_settle()) return 1;   // (what the slots' last windows queued - commits, chains - has run)
                     if (from_ck)
                         for (size_t k = 0; k < bslot_ss.size(); ++k) {
-                            const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                            const strata::core::OnDevice on_k(stage_device(k));
                             if (cudaDeviceSynchronize() != cudaSuccess ||
                                 !checkpoint_restore(k == 0 ? *rd_ck : rd_ck->stage_parts[k - 1], *bslot_ss[k][(size_t) b], g)) {
                                 std::printf("ERR restoring a conversation checkpoint failed\n");
@@ -22502,7 +22547,7 @@ int main(int argc, char** argv) {
                 if (use_mtp && std::getenv("STRATA_SNAPSHOT_VERIFY") != nullptr) {
                     uint64_t draft_hash = 0;
                     const auto& draft_kv = stages.empty() || mtp_first ? incoming->kv.back() : incoming->stage_images.back().kv.back();
-                    const strata::core::OnDevice on_d(stages.empty() || mtp_first ? 0 : stages.back()->dev);
+                    const strata::core::OnDevice on_d(mtp.device());
                     if (!strata::core::conversation_kv_verify(draft_kv, mtp.kv_state(), g,
                             int64_t(incoming->live.ids.size()), false, draft_hash, err)) {
                         std::printf("ERR verifying restored draft KV: %s\n", err.c_str());
@@ -23431,7 +23476,7 @@ int main(int argc, char** argv) {
                     for (const CoReq* c : used) {
                         park_slot(c->slot);   // the conversation the slot holds, before this read overwrites it
                         for (size_t k = 0; k < bslot_ss.size(); ++k) {
-                            const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                            const strata::core::OnDevice on_k(stage_device(k));
                             strata::core::session_zero(*bslot_ss[k][(size_t) c->slot], g, nullptr, nullptr);
                             cudaDeviceSynchronize();
                         }

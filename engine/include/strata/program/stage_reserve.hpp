@@ -154,4 +154,43 @@ inline int64_t room_bytes(int64_t free_bytes, const Inputs& in) {
     return std::max<int64_t>(free_bytes - (reserve_mib(in) << 20), 0);
 }
 
+// Slot proposals are independent of the solo drafter. A RAM limit or a
+// failed session allocation can leave fewer than two usable slots.
+struct SlotDrafts {
+    bool enabled = false, df2 = false, piped = false;
+    int proposals = 0;
+
+    int admit(int fit) {
+        if (fit >= 2) return fit;
+        *this = {};
+        return 0;
+    }
+    bool clone_df2(int slots) const { return slots >= 2 && enabled && df2; }
+};
+
+// A stage index is not a device ordinal, including on an unsplit model.
+template<class Stages>
+int stage_device(int primary, const Stages& later, size_t stage) {
+    return stage == 0 ? primary : later[stage - 1]->dev;
+}
+
+// Only unpublished, synchronized sessions. Partial session_init leaves a
+// value-initialized QSA array indexed by global ordinals. Release borrowers
+// before the primary, then the descriptors and finally the device arena.
+template<class Slots, class ReleaseLayer, class ReleaseArena>
+bool trim_slots(Slots& slots, int keep, ReleaseLayer layer, ReleaseArena arena) {
+    bool ok = true;
+    while ((int) slots.size() > keep) {
+        auto& slot = *slots.back();
+        if (slot.qsa_states) {
+            for (int64_t j = slot.qsa_alloc; j > 0; --j)
+                if (!layer(slot.qsa_states[slot.qsa_ord0 + j - 1])) ok = false;
+            delete[] slot.qsa_states;
+        }
+        if (!arena(slot.arena)) ok = false;
+        slots.pop_back();
+    }
+    return ok;
+}
+
 }  // namespace strata::program::stage_reserve

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <vector>
+#include <memory>
 #include <string>
 
 using namespace strata::program::stage_reserve;
@@ -31,6 +32,75 @@ int64_t legacy_room(int64_t fb, int64_t vram_reserve_mib, int64_t vram_reserve_l
 }  // namespace
 
 int main() {
+    {
+        struct Stage { int dev; } later{3};
+        std::vector<Stage*> stages;
+        check(stage_device(2, stages, 0) == 2, "nonzero unsplit primary");
+        stages.push_back(&later);
+        check(stage_device(2, stages, 0) == 2 && stage_device(2, stages, 1) == 3, "stage device map");
+    }
+    // Fail on the second stage after stage zero succeeded. Include a
+    // partial init with one complete QSA state, one with just host_step
+    // and a zero-initialized suffix. Global ordinals start at 3 on stage 1.
+    for (int fit : {0, 1, 2, 3}) for (bool partial : {false, true}) {
+        struct Slot {
+            int qsa_ord0, qsa_alloc = 3, *qsa_states, arena;
+        };
+        std::vector<std::unique_ptr<Slot>> stages[2];
+        int live = 0, arenas = 0;
+        for (int k = 0; k < 2; ++k) {
+            for (int b = 0; b < 4; ++b) {
+                const bool fail = k == 1 && b == fit;
+                if (fail && !partial) break;  // arena allocation failed
+                auto slot = std::make_unique<Slot>();
+                slot->arena = k + 2;
+                ++arenas;
+                slot->qsa_ord0 = 3 * k;
+                slot->qsa_states = new int[slot->qsa_ord0 + 3]();
+                for (int j = 0; j < 3; ++j) {
+                    const int n = fail && j > 0 ? (j == 1 ? 1 : 0) : 3;
+                    slot->qsa_states[slot->qsa_ord0 + j] = n;
+                    live += n;
+                }
+                stages[k].push_back(std::move(slot));
+                if (fail) break;
+            }
+        }
+        auto trim = [&](int keep) {
+            for (int k = 0; k < 2; ++k)
+                check(trim_slots(stages[k], keep, [&](int n) { live -= n; return true; },
+                                 [&](int dev) { --arenas; return dev == k + 2; }), "release on owning device");
+            check(arenas == 2 * keep && live == 18 * keep, "only retained slots own memory");
+        };
+        const int keep = fit < 2 ? 0 : fit;
+        trim(keep);
+        std::printf("slot rollback stage=1 fit=%d partial=%d arenas=%d pinned_buffers=%d\n", fit, (int) partial, arenas, live);
+        trim(keep);  // no double free
+        if (keep == 3) trim(2);  // window trim
+        trim(0);
+    }
+    {
+        constexpr uint64_t mib = 1ull << 20;
+        const auto main = df2_budget(700*mib, 80*mib, 640, 100*mib, 4*mib, 0, true);
+        for (int fit : {0, 1, 2}) {
+            SlotDrafts drafts{true, true, false, 0};
+            const int slots = drafts.admit(fit);
+            const auto device = main.fit((940 + slots*84)*mib, 1408, slots, false, true, false, true, 0);
+            check(device == Df2Budget::Fit::All, "main drafter still admitted");
+            check(slots == (fit == 2 ? 2 : 0), "fewer than two sessions selects solo");
+            check(drafts.enabled == (fit == 2) && drafts.df2 == (fit == 2), "solo disables slot verifier widths");
+            check(drafts.clone_df2(slots) == (fit == 2), "no clone or front access on an empty slot list");
+            const int clones = drafts.clone_df2(slots) ? slots : 0;
+            std::printf("DF2 requested=2 fit=%d effective=%d main=%d clones=%d\n",
+                        fit, slots, (int) (device == Df2Budget::Fit::All), clones);
+        }
+        SlotDrafts piped{true, false, true, 3};
+        check(!piped.admit(1) && !piped.enabled && !piped.df2 && !piped.piped && !piped.proposals,
+              "slot allocation failure also clears piped MTP proposals");
+        SlotDrafts reduced{true, true, false, 0};
+        check(!reduced.clone_df2(0) && !reduced.clone_df2(1) && reduced.admit(3) == 3 && reduced.clone_df2(3),
+              "a reduced batch with at least two slots keeps its drafters");
+    }
     check(sessions(123, 0) == 123, "solo arena");
     check(sessions(123, 4) == 615, "main plus four complete arenas");
     check(sessions(123, 4, 9) == 651, "slot drafts on their owning stage only");
