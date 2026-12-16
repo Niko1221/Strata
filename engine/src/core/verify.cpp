@@ -1243,7 +1243,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_);
 #if defined(STRATA_HAS_KV_EXT)
     if (ok && qsa_kv_extended() &&
-        (le_ - lb_ + g.qsa_interval - 1) / g.qsa_interval <= strata::kernels::KvExtStatusSources::capacity)
+        ss.loop_qsa_count(false) <= strata::kernels::KvExtStatusSources::capacity)
         ok = mapped(sizeof(*h_kv_status_), (void**) &h_kv_status_, (void**) &m_kv_status_);
 #endif
 #ifdef STRATA_WITH_LOOP
@@ -1788,6 +1788,7 @@ bool Verifier::set_loop_request(int passes, float cd_omega, bool cd_thinking, bo
         if (!wait_commit(err)) return false;
         select_loop_bypass(want_bypass);
     }
+    if (ss_ && ss_->loop_qsa_extra) ss_->owned_qsa_count = ss_->loop_qsa_count(want_bypass);
     loop_req_set_ = true;
     loop_cd_omega_ = cd_omega;
     loop_cd_thinking_ = cd_thinking;
@@ -1817,15 +1818,18 @@ bool collect_extended_status(const SessionState& ss, const ModelGeometry& g, int
                              int32_t* status, cudaStream_t stream, std::string& err) {
     using namespace strata::kernels;
     KvExtStatusSources sources{};
-    for (int64_t l = lo, qi = lo / g.qsa_interval; l < hi; ++l) {
-        if (!is_qsa_layer(g, l)) continue;
-        const auto& ext = ss.qsa_states[qi++].extended;
+    // Loop visits reuse physical weights, never the pass's cache slot.
+    // During a cyclic split all slots of this owner commit once after its
+    // last visit, in allocation order, even if the itinerary reorders them.
+    for (int64_t j = 0; j < ss.verify_qsa_count(lo, hi, g.qsa_interval); ++j) {
+        const int64_t qi = lo / g.qsa_interval + j;
+        const auto& ext = ss.qsa_states[qi].extended;
         if (!ext || !ext->binding.state || sources.count == KvExtStatusSources::capacity) {
             err = "verify: invalid extended KV status sources";
             return false;
         }
         sources.state[sources.count] = ext->binding.state;
-        sources.layer[sources.count++] = static_cast<int>(l);
+        sources.layer[sources.count++] = static_cast<int>((qi + 1) * g.qsa_interval - 1);
     }
     if (kv_ext_collect_status(sources, status, stream) == cudaSuccess) return true;
     err = "verify: extended KV status collection failed";
@@ -1838,9 +1842,8 @@ bool commit_extended_rows(SessionState& ss, const ModelGeometry& g, int64_t lo, 
     using namespace strata::kernels;
     KvExtCommitLayers layers{};
     const bool grouped = batch && status;  // mapped result implies the stage fits the layer array
-    for (int64_t l = lo, qi = lo / g.qsa_interval; l < hi; ++l) {
-        if (!is_qsa_layer(g, l)) continue;
-        auto& layer = ss.qsa_states[qi++];
+    for (int64_t j = 0; j < ss.verify_qsa_count(lo, hi, g.qsa_interval); ++j) {
+        auto& layer = ss.qsa_states[lo / g.qsa_interval + j];
         if (!layer.extended || (grouped && layers.count >= KvExtStatusSources::capacity)) {
             err = "verify: invalid extended KV commit layers";
             return false;
@@ -6272,9 +6275,10 @@ bool Verifier::check_kv_status(std::string& err) const {
     if (!qsa_kv_extended()) return true;
     int64_t failed = h_kv_status_ ? *h_kv_status_ - 1 : -1;
     if (!h_kv_status_) {
-        for (int64_t l = lb_, qi = lb_ / g_->qsa_interval; l < le_; ++l) {
-            if (!is_qsa_layer(*g_, l)) continue;
-            const auto& layer = ss_->qsa_states[qi++];
+        for (int64_t j = 0; j < ss_->verify_qsa_count(lb_, le_, g_->qsa_interval); ++j) {
+            const int64_t qi = lb_ / g_->qsa_interval + j;
+            const int64_t l = (qi + 1) * g_->qsa_interval - 1;
+            const auto& layer = ss_->qsa_states[qi];
             if (!layer.extended || !layer.host_step || layer.host_step[strata::kernels::kStepCount] != 0) {
                 failed = l;
                 break;
@@ -6282,7 +6286,9 @@ bool Verifier::check_kv_status(std::string& err) const {
         }
     }
     if (failed < 0) return true;
-    err = "verify: extended KV state or exact history is invalid at layer " + std::to_string(failed);
+    err = "verify: extended KV state or exact history is invalid at ";
+    err += failed >= le_ ? "recurrent QSA slot " + std::to_string(failed / g_->qsa_interval)
+                         : "layer " + std::to_string(failed);
     return false;
 }
 

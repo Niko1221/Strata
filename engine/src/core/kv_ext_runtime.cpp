@@ -52,8 +52,16 @@ const char* validate_kv_ext_capability(std::string_view architecture, const Mode
         return "extended KV requires full GPU residency (--kv-resident 0)";
     if ((routes.batch > 1 || routes.pipeline_windows > 0) && !kv_ext_is_kvarn(static_cast<uint32_t>(policy.format)))
         return "extended KV requires single-slot, non-pipelined verification";
-    if (routes.short_attention || routes.loop_adapter)
-        return "extended KV does not support the requested attention or loop adapter";
+    if (routes.short_attention)
+        return "extended KV does not support native short attention (requires 24 query heads)";
+    if (routes.loop_adapter) {
+#ifdef STRATA_WITH_LOOP
+        if (!kv_ext_is_kvarn(static_cast<uint32_t>(policy.format)) || routes.batch > 0 || routes.pipeline_windows > 0)
+            return "extended Loop requires KVarN without batch slots or pipelined windows";
+#else
+        return "this build does not support Loop";
+#endif
+    }
     if (routes.tree_verify) return "extended KV does not support tree verification (STRATA_UBTREE)";
     return nullptr;
 #else

@@ -237,6 +237,9 @@ struct SessionReadLimits {
     // index is bounded by max_kv_bytes[i][4]. Zero denotes a legacy layer.
     std::vector<uint64_t> max_kv_extension_bytes;
     std::optional<ExtendedKvMetadata> extended_policy;
+    // A one-pass Loop image omits recurrent target pools. Its optional
+    // final drafter has the same limits as in a full-pass image.
+    std::optional<size_t> loop_bypass_draft;
     // the RAM PREFLIGHT: asked once the header and identity match and before any payload allocation, with what the
     // parse holds at its peak (session_read_peak_bytes); false refuses the file.  Not a reservation.
     std::function<bool(uint64_t need_bytes, std::string& why)> admit;

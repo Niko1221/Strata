@@ -10,8 +10,8 @@ namespace strata::core {
 inline bool rollback_extended_indexer(const SessionState& ss, const ModelGeometry& g, int64_t lo, int64_t hi,
                                const float* tail_snap, int64_t position, bool one, cudaStream_t stream, std::string& err) {
     const int64_t stride = (g.idx_block - 1) * g.idx_key_dim;
-    for (int64_t l = lo, qi = lo / g.qsa_interval; l < hi; ++l) {
-        if (!is_qsa_layer(g, l)) continue;
+    for (int64_t j = 0; j < ss.verify_qsa_count(lo, hi, g.qsa_interval); ++j) {
+        const int64_t qi = lo / g.qsa_interval + j;
         const QsaState& layer = ss.qsa_states[qi];
         if (!layer.extended) {
             err = "verify: missing extended KV indexer binding";
@@ -25,7 +25,6 @@ inline bool rollback_extended_indexer(const SessionState& ss, const ModelGeometr
             err = "verify: restoring the extended KV indexer failed";
             return false;
         }
-        ++qi;
     }
     if (cudaStreamSynchronize(stream) == cudaSuccess) return true;
     err = "verify: rolling back the extended KV window failed";

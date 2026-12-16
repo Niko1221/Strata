@@ -105,7 +105,12 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
 #endif
     s.qsa_ord0 = layer_lo / I;
     s.owned_qsa_count = q_n_range;
+    s.loop_qsa_extra = 0;
 #ifdef STRATA_WITH_LOOP
+    if (qsa_kv_extended()) {
+        s.loop_qsa_extra = extra_q;
+        s.owned_qsa_count += extra_q;
+    }
     s.qsa_alloc = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0) + extra_q;
 #else
     s.qsa_alloc = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0);

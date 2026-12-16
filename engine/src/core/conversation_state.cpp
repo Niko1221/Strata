@@ -771,8 +771,10 @@ bool conversation_session_read_limits(SessionReadLimits& limits, const SessionSt
     if (!conversation_session_sizes(g, ss, z, error)) return false;
     if (ss.max_cells < 0) return fail(error, "invalid session cells");
     const uint64_t tokens = std::min<uint64_t>(max_tokens, (uint64_t) ss.max_cells);
-    const size_t layers = owned_qsa(ss);
-    if ((owned_qsa(ss) && !ss.qsa_states)) return fail(error, "invalid session running-state targets");
+    // The file can have been saved with either pass count, independently
+    // of the request whose state is live when the file is opened.
+    const size_t layers = ss.loop_qsa_extra ? (size_t) ss.loop_qsa_count(false) : owned_qsa(ss);
+    if (layers && !ss.qsa_states) return fail(error, "invalid session running-state targets");
     size_t tails = 0, dead = 0, block_pos = 0;
     if (!product(tails, {layers, z.tail}) || !product(dead, {layers, z.dead}) ||
         !product(block_pos, {layers, z.block_pos})) return fail(error, "indexer byte count overflow");
@@ -780,6 +782,8 @@ bool conversation_session_read_limits(SessionReadLimits& limits, const SessionSt
     l.max_tokens = tokens;
     l.max_checkpoints = max_checkpoints;
     l.max_kv_layers = layers + (draft ? 1 : 0);
+    l.loop_bypass_draft.reset();
+    if (draft && ss.loop_qsa_extra) l.loop_bypass_draft = (size_t) ss.loop_qsa_count(true);
     l.geometry = geometry_key(g);
     l.layer_range = std::make_pair(ss.layer_lo, ss.layer_hi);
     l.max_state_bytes = {z.gdn, ss.ple_hist ? z.ple : 0, tails, dead, block_pos};
@@ -809,6 +813,13 @@ bool conversation_snapshot_validate(const SavedConversation& image, const Sessio
     if (image.layer_lo != ss.layer_lo || image.layer_hi != ss.layer_hi)
         return fail(error, "snapshot from another session layer range");
 #ifdef STRATA_WITH_LOOP
+    // The outgoing session remains live until preflight succeeds. Validate
+    // against the incoming pass count without mutating its bindings.
+    if (ss.loop_qsa_extra && ss.owned_qsa_count != ss.loop_qsa_count(image.loop_key == 1)) {
+        SessionState target = ss;
+        target.owned_qsa_count = ss.loop_qsa_count(image.loop_key == 1);
+        return conversation_snapshot_validate(image, target, g, draft, error);
+    }
     const ConversationView view{image.live.ids, image.live.imgs, image.checkpoints, image.cvec, image.loop_key};
 #else
     const ConversationView view{image.live.ids, image.live.imgs, image.checkpoints, image.cvec};
@@ -953,6 +964,9 @@ ConversationRestore conversation_snapshot_restore(const SavedConversation& image
     for (const auto& c : image.checkpoints) conversation_checkpoint_join(c.gdn.data());
     conversation_park_join_for(image);   // (STRATA_PARK_VRAM_MIB: no wait when the K/V comes from its slot)
     if (!conversation_snapshot_validate(image, ss, g, draft, error)) return ConversationRestore::invalid;
+#ifdef STRATA_WITH_LOOP
+    if (ss.loop_qsa_extra) ss.owned_qsa_count = ss.loop_qsa_count(image.loop_key == 1);
+#endif
     if (!sync(error)) return ConversationRestore::transfer_failed;
     const int64_t upto = (int64_t) image.live.ids.size();
     for (size_t j = 0; j < owned_qsa(ss); ++j)
@@ -1022,22 +1036,27 @@ ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation
         return ConversationRestore::invalid;
     }
     if (!conversation_snapshot_validate(image, ss, g, draft, error)) return ConversationRestore::invalid;
+    size_t layers = owned_qsa(ss);
+#ifdef STRATA_WITH_LOOP
+    if (ss.loop_qsa_extra) layers = (size_t) ss.loop_qsa_count(image.loop_key == 1);
+#endif
     const int64_t captured = (int64_t) image.live.ids.size();
     if (upto < 1 || upto > captured) {
         fail(error, "the borrowed prefix is not inside the parked conversation");
         return ConversationRestore::invalid;
     }
-    for (size_t j = 0; j < owned_qsa(ss); ++j)
+    for (size_t j = 0; j < layers; ++j)
         if (!conversation_kv_can_restore_prefix(image.kv[j], (uint32_t) upto)) {
             fail(error, "borrowed prefix requires recycled exact rows");
             return ConversationRestore::invalid;
         }
     if (!sync(error)) return ConversationRestore::transfer_failed;
-    for (size_t j = 0; j < owned_qsa(ss); ++j)
+    for (size_t j = 0; j < layers; ++j)
         if (!conversation_kv_restore_prefix(image.kv[j], owned(ss, j), g, captured, upto, true, error))
             return ConversationRestore::transfer_failed;
     if (draft && !conversation_kv_restore_prefix(image.kv.back(), *draft, g, captured, upto, false, error))
         return ConversationRestore::transfer_failed;
+    if (ss.loop_qsa_extra) ss.owned_qsa_count = (int64_t) layers;
     return ConversationRestore::restored;
 }
 } // namespace strata::core

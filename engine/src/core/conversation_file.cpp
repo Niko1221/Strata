@@ -813,6 +813,9 @@ bool get_payload(In& in, SavedConversation& s) {
     s.kv.resize((size_t) n);
     for (auto& k : s.kv) {
         in.kv_layer = (size_t) (&k - s.kv.data());
+        if (in.limits.loop_bypass_draft == in.kv_layer && in.kv_layer + 1 == s.kv.size() &&
+            in.limits.max_kv_layers > s.kv.size())
+            in.kv_layer = (size_t) in.limits.max_kv_layers - 1;
         int64_t format = 0;
         if (!in.i64(format) || !in.i64(k.cells) || !in.i64(k.heads) || !in.i64(k.head_dim) ||
             !in.i64(k.page_size) || !in.i64(k.pooled_rows) || !in.i64(k.idx_dim)) return false;

@@ -3863,17 +3863,23 @@ int main(int argc, char** argv) {
                 first = false;
             }
             std::printf("],\"pairs\":[],\"routes\":[");
-            for (int pipeline = 0; pipeline <= 1; ++pipeline) {
-                std::printf("%s{\"formats\":[", pipeline ? "," : "");
+            bool first_route = true;
+            auto route = [&](const char* flags) {
+                std::printf("%s{\"formats\":[", first_route ? "" : ",");
+                first_route = false;
                 first = true;
                 for (const auto& entry : strata::core::kKvExtFormats) {
                     if (!entry.is_kvarn) continue;
                     std::printf("%s\"%.*s\"", first ? "" : ",", static_cast<int>(entry.name.size()), entry.name.data());
                     first = false;
                 }
-                std::printf("],\"streaming\":true,\"batch\":%s,\"split\":true,\"mtp\":true,\"pipeline_windows\":%s}",
-                            pipeline ? "false" : "true", pipeline ? "true" : "false");
-            }
+                std::printf("],\"streaming\":true,%s}", flags);
+            };
+            route(R"("batch":true,"split":true,"mtp":true,"pipeline_windows":false)");
+            route(R"("batch":false,"split":true,"mtp":true,"pipeline_windows":true)");
+#if defined(STRATA_WITH_LOOP)
+            route(R"("batch":false,"split":true,"mtp":false,"pipeline_windows":false,"loop":true)");
+#endif
             std::printf("]}\n");
             return 0;
         }
@@ -20471,7 +20477,9 @@ int main(int argc, char** argv) {
                     uint64_t staged_bytes = 0, affine_bytes = 0, direct_bytes = 0, provisional_bytes = 0;
                     uint64_t writeback_bytes = 0, kernel_writeback_bytes = 0, prefetches = 0;
                     int64_t resident = 0;
-                    for (int64_t j = 0; j < session.owned_qsa_count; ++j) {
+                    // Counters are cumulative, even when a one-pass request
+                    // temporarily leaves the recurrent pools inactive.
+                    for (int64_t j = 0; j < session.loop_qsa_count(false); ++j) {
                         const auto& st = session.qsa_states[session.qsa_ord0 + j];
                         const int64_t cells = st.kv_mode == 1 ? st.n_slots * shape.page_size : 0;
                         if (j && cells != resident) return false;
@@ -22141,6 +22149,16 @@ int main(int argc, char** argv) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
             }
+#ifdef STRATA_WITH_LOOP
+            // Park with the outgoing pass count. Select the new set of
+            // target pools before any rewind, prompt append or restore.
+            if (req_la.loaded() && strata::core::qsa_kv_extended()) {
+                const bool bypass = req_loop_passes == 1;
+                ss.owned_qsa_count = ss.loop_qsa_count(bypass);
+                for (auto& stage : stages)
+                    stage->ss.owned_qsa_count = stage->ss.loop_qsa_count(bypass);
+            }
+#endif
             if (slot_source >= 0) {
                 lent_slot = -1;   // (a longer start than the main session's)
                 const auto t0 = Clock::now();

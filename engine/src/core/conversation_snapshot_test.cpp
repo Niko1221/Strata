@@ -631,6 +631,29 @@ void extended_kv_capability() {
     check_gate(false, "streamed target");
     p.format = KvExtFormat::Kvarn4;
     check_gate(true, "streamed KVarN target");
+    route.short_attention = true;
+    check_gate(false, "short attention requires 24 query heads");
+    route = {};
+    route.loop_adapter = true;
+#ifdef STRATA_WITH_LOOP
+    check_gate(true, "streamed KVarN Loop");
+    p.streaming = false;
+    check_gate(true, "resident KVarN Loop");
+    p.streaming = true;
+    route.batch = 1;
+    check_gate(false, "Loop rejects even one explicit batch slot");
+    route.batch = 2;
+    check_gate(false, "Loop rejects multiple slots");
+    route.batch = 0;
+    route.pipeline_windows = 1;
+    check_gate(false, "Loop excludes pipelined windows");
+#else
+    check_gate(false, "Loop requires build support");
+#endif
+    route = {};
+    route.tree_verify = true;
+    check_gate(false, "KVarN requires linear verification");
+    route = {};
     for (int mode : {1, 2}) {
         route.pipeline_windows = mode;
         check_gate(true, "streamed KVarN pipeline");
@@ -709,6 +732,72 @@ void extended_kv_zero_qsa_stage() {
     qsa_set_kv_q4(false);
     qsa_set_kv_extended({});
 }
+
+#ifdef STRATA_WITH_LOOP
+void extended_loop_roundtrip() {
+    const auto& g = kCompiledGeometry;
+    if (g.n_head != 16 || g.n_head_kv != 2 || g.head_dim != 256) return;
+    constexpr int64_t capacity = 256;
+    KvExtPolicy policy{};
+    policy.format = KvExtFormat::Kvarn4;
+    policy.tail_tokens = 128; policy.rewind_horizon = 128; policy.max_context = capacity; policy.iterations = 16;
+    qsa_set_kv_extended(policy);
+    qsa_set_kv_q4(true);
+    // Exercise a physical slot and its recurrent slot without requiring
+    // trained adapter weights. Each pass owns a distinct exact row.
+    SessionState ss{};
+    ss.max_cells = capacity;
+    ss.layer_hi = g.qsa_interval;
+    ss.qsa_alloc = ss.owned_qsa_count = 2;
+    ss.loop_qsa_extra = 1;
+    QsaState layers[2]{};
+    ss.qsa_states = layers;
+    void* storage[2]{};
+    const auto bytes = qsa_state_bytes(g, capacity, KvPoolRole::Target);
+    for (int i = 0; i < 2; ++i) {
+        cuda_check(cudaMalloc(&storage[i], bytes));
+        check(qsa_state_init(g, capacity, storage[i], layers[i], KvPoolRole::Target) != 0, "Loop target");
+        qsa_state_zero(layers[i], g, nullptr);
+        const auto& d = layers[i].extended->binding;
+        const KvExtState state{1, 0, 0, 1, 1, 0, 0, 0};
+        cuda_check(cudaMemcpy(d.state, &state, sizeof(state), cudaMemcpyHostToDevice));
+        cuda_check(cudaMemset(d.k_ring, 0x10 + i, 1024));
+        cuda_check(cudaMemset(d.v_ring, 0x20 + i, 1024));
+    }
+    const std::vector<int32_t> ids{1};
+    const std::vector<ConversationImageKey> images;
+    const std::vector<ConversationCheckpoint> checkpoints;
+    std::string err;
+    SavedConversation full, bypass;
+    check(ss.verify_qsa_count(0, ss.layer_hi, g.qsa_interval) == 2 &&
+          conversation_snapshot_save(full, {ids, images, checkpoints, false, 2}, ss, g, nullptr, err) &&
+          full.kv.size() == 2 && !equal(full.kv[0], full.kv[1]), "Loop saves distinct pass rows");
+    ss.owned_qsa_count = ss.loop_qsa_count(true);
+    check(ss.verify_qsa_count(0, ss.layer_hi, g.qsa_interval) == 1 &&
+          conversation_snapshot_save(bypass, {ids, images, checkpoints, false, 1}, ss, g, nullptr, err) &&
+          bypass.kv.size() == 1 && equal(full.kv[0], bypass.kv[0]), "one-pass image omits inactive rows");
+    check(conversation_snapshot_validate(full, ss, g, nullptr, err) && ss.owned_qsa_count == 1,
+          "Loop preflight preserves the live pass count");
+    check(conversation_snapshot_restore_prefix(full, 2, ss, g, nullptr, err) == ConversationRestore::invalid &&
+          ss.owned_qsa_count == 1, "invalid borrowed prefix preserves live pass count");
+    SessionReadLimits limits;
+    check(conversation_session_read_limits(limits, ss, g, nullptr, capacity, 0, err) &&
+          limits.max_kv_layers == 2, "Loop reader accepts either pass count");
+    qsa_state_zero(layers[1], g, nullptr);
+    check(conversation_snapshot_restore(full, ss, g, nullptr, err) == ConversationRestore::restored &&
+          ss.owned_qsa_count == 2, "restore recurrent rows after bypass");
+    check(conversation_snapshot_restore(bypass, ss, g, nullptr, err) == ConversationRestore::restored &&
+          ss.owned_qsa_count == 1, "restore bypass after recurrent request");
+    session_release(ss);
+    for (int i = 0; i < 2; ++i) {
+        cuda_check(cudaFreeHost(layers[i].host_step));
+        cuda_check(cudaFreeHost(layers[i].host_pos));
+        cuda_check(cudaFree(storage[i]));
+    }
+    qsa_set_kv_q4(false);
+    qsa_set_kv_extended({});
+}
+#endif
 
 void cancel_one_row_indexer(QsaState& st, const ModelGeometry& g) {
     constexpr int dim = 128, tail = 3 * dim;
@@ -1229,6 +1318,9 @@ int main() {
 #if defined(STRATA_HAS_KV_EXT)
     extended_kv_capability();
     extended_kv_zero_qsa_stage();
+#ifdef STRATA_WITH_LOOP
+    extended_loop_roundtrip();
+#endif
     for (uint32_t bits = 2; bits <= 8; ++bits) extended_kv_roundtrip(kv_ext_kvarn_format_for_bits(bits));
     extended_kv_roundtrip(KvExtFormat::Kvarn4, true);
     for (auto format : {KvExtFormat::Q4_0, KvExtFormat::Int8, KvExtFormat::Fp8, KvExtFormat::K8V4})

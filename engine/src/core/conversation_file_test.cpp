@@ -251,6 +251,29 @@ int main() {
         SavedConversation loaded;
         check(session_file_read(v2.string(), id, loaded, read, error, limits) && read == size &&
               same(ext, loaded), "typed v2 extension round trip");
+#ifdef STRATA_WITH_LOOP
+        if (format == KvExtFormat::Kvarn4) {
+            auto bypass = ext;
+            bypass.loop_key = 1;
+            ConversationKv& draft = bypass.kv.emplace_back();
+            draft.format = 2; draft.cells = layer.cells; draft.heads = 2; draft.head_dim = 256;
+            draft.page_size = 4; draft.idx_dim = 128;
+            draft.k = pattern(64, 1); draft.v = pattern(64, 2);
+            SessionReadLimits both = limits;
+            both.max_kv_layers = 3;
+            both.loop_bypass_draft = 1;
+            both.max_kv_extension_bytes = {size, size, 0};
+            const auto file = dir / "loop-bypass-v2.bin";
+            SavedConversation result;
+            size_t bytes = 0;
+            check(session_file_write(file.string(), bypass, id, bytes, error) &&
+                  session_file_read(file.string(), id, result, read, error, both) &&
+                  result.loop_key == 1 && same(bypass, result), "v2 Loop bypass locates the final draft");
+            both.loop_bypass_draft.reset();
+            check(!session_file_read(file.string(), id, result, read, error, both),
+                  "v2 requires an extended recurrent layer without bypass");
+        }
+#endif
         limits.max_kv_extension_bytes = {1};
         check(!session_file_read(v2.string(), id, loaded, read, error, limits) &&
               error.find("layer allocation cap") != std::string::npos && same(ext, loaded),
