@@ -38,6 +38,16 @@ import { announcedContext, effectiveContext, announcedContextNote } from './anno
 const ROOT=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 
 /* A Qwen4 drafter install also rewrites its run config. Use the existing context instead of asking Setup for its default. */
+/** #9852: the folder of the model's own files for the installer's --gguf-dir when the app fetches the MTP layer. The person's own folder (`own_gguf_dir`) when
+ *  setup remembered it; for a Qwen4 .strata tier that Strata converted (<family folder>/main/<tier>/<Tier>.gguf, or metal/<tier>/ on a Mac) the family folder
+ *  that holds the tier file, not the conversion's own folder: setup adds main/<tier> or metal/<tier> to the folder it is given, and with the conversion folder
+ *  it looked for the tier in metal/compact/metal/compact (and a Mac model was "missing" after every restart). Otherwise the folder of --native, as before. */
+export function mtpSourceDir(config,native){
+ if(typeof config?.own_gguf_dir==='string'&&config.own_gguf_dir&&existsSync(config.own_gguf_dir))return config.own_gguf_dir;
+ if(!native)return undefined;
+ const conversion=basename(dirname(dirname(native))).toLowerCase();
+ return conversion==='main'||conversion==='metal'?dirname(dirname(dirname(native))):dirname(native);
+}
 function qwen4DrafterContext(args,config){
  const words=mergeUserArgs(config.args,captureUserArgs(config));
  // Match the context flag order in terminal/strata_control/models.py.
@@ -754,7 +764,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   const fam=snapshot.catalog?.families?.find(f=>f.sizes.some(s=>s.id===args.model)),size=fam?.sizes.find(s=>s.id===args.model);
   if(!fam||!size)return;
   job.summary='Downloading the MTP drafter…';emit();
-  /* the model's own files folder (the run config's --native): without it the installer, asked for this model by name, would fetch the whole model again next to the layer (an app install adopted from the person's own GGUF folder has its files elsewhere) */const native=(()=>{const a=(config.args??[]).map(String),i=a.indexOf('--native');return i>=0?(a[i+1]??''):'';})();try{await install(job,{family:fam.family,model:size.model,drafter:'mtp',vision:args.vision??(config.vision?'yes':'no'),context:isQwen4Family(fam.family)?qwen4DrafterContext(args,config):undefined,...(native?{gguf_dir:dirname(native)}:{}),...(keepRunning?{drafterOnly:true}:{})});
+  /* the model's own files folder (the run config's --native): without it the installer, asked for this model by name, would fetch the whole model again next to the layer (an app install adopted from the person's own GGUF folder has its files elsewhere) */const native=(()=>{const a=(config.args??[]).map(String),i=a.indexOf('--native');return i>=0?(a[i+1]??''):'';})();try{await install(job,{family:fam.family,model:size.model,drafter:'mtp',vision:args.vision??(config.vision?'yes':'no'),context:isQwen4Family(fam.family)?qwen4DrafterContext(args,config):undefined,...(mtpSourceDir(config,native)?{gguf_dir:mtpSourceDir(config,native)}:{}),...(keepRunning?{drafterOnly:true}:{})});
    /* offline the installer goes on without the layer (tools/mtp_fetch.py OFFLINE): the same words as the Terminal's (strata_control/drafting.py MTP_OFFLINE_NOTE) */const layer=(()=>{const a=(config.args??[]).map(String),i=a.indexOf('--mtp');return i>=0?(a[i+1]??''):'';})();
    if(layer&&!existsSync(join(layer,'experts.bin'))&&!existsSync(join(dirname(layer),'mtp-q2_0.gguf'))){if(job.state==='running'){job.drafterNote=MTP_OFFLINE_NOTE;emit();}return false;}
    return true;}
