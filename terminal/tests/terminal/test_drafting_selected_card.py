@@ -55,7 +55,8 @@ class SelectedCard(unittest.TestCase):
             self.assertEqual(drafting.hardware_of_config(None), OLD_FIRST)
 
     def test_the_gate_follows_the_named_card(self):
-        with mock.patch.object(drafting, "detect_hardware", return_value=OLD_FIRST):
+        # Pascal (sm_61) passes the Qwen4 DFlash2 gate since 0.2.33 (QWEN4_OLD_NVIDIA_SM), so the card that must not decide is a Maxwell one here
+        with mock.patch.object(drafting, "detect_hardware", return_value=("cuda", ["sm_52", "sm_75"])), _smi(["0, 5.2", "1, 7.5"]):
             backend, archs = drafting.hardware_of_config({"backend": "cuda", "gpu": 1})
             self.assertTrue(drafting.qwen4_arch_ok(backend, archs))
             backend, archs = drafting.hardware_of_config({"backend": "cuda", "gpu": 0})
@@ -68,8 +69,8 @@ class SelectedCard(unittest.TestCase):
     def test_a_card_without_a_capability_does_not_shift_the_others(self):
         """#9718 review: nvidia-smi gives ``[N/A]`` for a field it cannot read.  cuda_archs_present() leaves that card out, so the second card sat
         at position 0 of its list and ``--gpu 1`` was judged as the third card.  Each card is read with its own index."""
-        with mock.patch.object(drafting, "detect_hardware", return_value=OLD_FIRST), _smi(["0, [N/A]", "1, 6.1", "2, 7.5"]):
-            self.assertEqual(drafting.hardware_for("cuda", [1]), ("cuda", ["sm_61"]))
+        with mock.patch.object(drafting, "detect_hardware", return_value=OLD_FIRST), _smi(["0, [N/A]", "1, 5.2", "2, 7.5"]):
+            self.assertEqual(drafting.hardware_for("cuda", [1]), ("cuda", ["sm_52"]))
             self.assertFalse(drafting.qwen4_arch_ok(*drafting.hardware_of_config({"gpu": 1})))
             self.assertEqual(drafting.hardware_for("cuda", [2]), ("cuda", ["sm_75"]))
             self.assertTrue(drafting.qwen4_arch_ok(*drafting.hardware_of_config({"gpu": 2})))
