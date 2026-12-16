@@ -8150,15 +8150,12 @@ int exp_mode() {
         const char* sm121 = std::getenv("STRATA_SM121_PERF");
         const bool gb10 = strata::is_sm121(major, minor) && !strata::qwen_defaults_026() &&
                           (sm121 == nullptr || std::atoi(sm121) != 0);
-        // Turing (sm_75): mode 4 (native_expert_bench, real Q2_0 rows of Flash-Next, bitwise equal to mode 0 on an RTX
-        // 2080 Ti: 10 experts x 1 entry 47.3 -> 41.4 us, 30 x 1 120.2 -> 100.2 us); the down projection keeps the CUDA
-        // layout in windows of 4+ tokens (sm75_down_em below).  STRATA_SM75_EXP=0 keeps the CUDA layout.
-        // (off unless STRATA_SM75_PERF=1; STRATA_SM75_EXP=0 / 1 forces it off / on)
+        // Turing (sm_75): the grouped mode 8 for every native pack inside the series (the i-quant families and Q2_0):
+        // measured the fastest grouped layout end-to-end there, +2.7% to +12.3% single-stream decode over mode 4 on
+        // the i-quant packs (bitwise equal to mode 0) and +3.2% over the mode-4 default on Q2_0 (8 slots x 262144,
+        // cold prefix: 168.9 vs 164.1 tok/s).  STRATA_SM75_EXP=0 keeps the CUDA layout.
+        // (the series is on by default since 0.2.23; STRATA_SM75_PERF=0 turns it off, STRATA_SM75_EXP=0 / 1 forces it)
         const bool turing = strata::sm75_switch("STRATA_SM75_EXP", major, minor);
-        // Turing's default inside the series is the grouped mode 8 for every native pack: measured the fastest
-        // grouped layout end-to-end there on the i-quant families (+2.7% to +12.3% single-stream decode over
-        // mode 4, bitwise equal) and on Q2_0 as well (8 slots x 262144, cold prefix: 168.9 vs 164.1 tok/s,
-        // +3.2% over the mode-4 default).
         per_dev[dev] = 1 + ((major == 7 && minor < 5 && sm70 != nullptr && std::atoi(sm70) != 0) || p100 || p40 || gb10 ? 8 : turing ? 8 : kExpModeDefault);
     }
     return per_dev[dev] - 1;
@@ -8166,21 +8163,6 @@ int exp_mode() {
 }
 #endif
 int g_exp_phase = 0;   // the bench: 0 all, 1 gate/up + swiglu + quantize only, 2 down only, 3 gate/up only
-#if STRATA_EXP_LAYOUTS && !defined(__HIPCC__)
-// The down projection's mode on Turing's default: mode 4 is slower than the CUDA layout once groups have 3+ entries
-// (12 x 3: 36.5 -> 40.8 us, 16 x 4: 56.9 -> 68.9) - windows of 4+ tokens (cap_groups > 30) keep mode 0 there.
-int sm75_down_em(int em0, int64_t cap_groups) {
-    if (em0 != 4 || g_exp_mode >= 0 || std::getenv("STRATA_EXP_MODE") != nullptr || cap_groups <= 30) return em0;
-    int dev = 0, major = 0, minor = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) return em0;
-    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-    return strata::is_sm75(major, minor) ? 0 : em0;
-}
-#else
-int sm75_down_em(int em0, int64_t) { return em0; }
-#endif
-
 void native_expert_set_mode(int mode, int phase) {
 #if STRATA_EXP_LAYOUTS
     g_exp_mode = mode;
@@ -9437,7 +9419,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         return;
     }
 #if STRATA_EXP_LAYOUTS
-    const int em0d = sm75_down_em(em0, cap_groups);
+    const int em0d = em0;
     int dev_d = 0;
     cudaGetDevice(&dev_d);
     // gfx1151: the LDS down kernel is slower than the CUDA layout for IQ4_NL (86 vs 63 us, 24 groups) and faster for Q2_0 (-18%)
