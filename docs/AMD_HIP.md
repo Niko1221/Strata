@@ -212,6 +212,11 @@ the card's name, its architecture and the build's list.
 
 - If CMake cannot find the HIP compiler, add `-DCMAKE_HIP_COMPILER=/path/to/rocm/llvm/bin/clang++`. Use the compiler and
   libraries from the same ROCm installation.
+- Large kernel files take minutes each because the per-architecture fatbinary of one file is linked on one core.
+  `-DSTRATA_HIP_LTO_PARTITIONS=auto` (or a number, e.g. `8`; Clang itself accepts no `auto` here) splits that LTO
+  codegen over that many `ld.lld` partitions. It is off by default, Clang-only, and adds `-flto -fuse-ld=lld` to the
+  HIP flags. Measured on an RX 9060 XT at `gfx1200` only: `native_mmvq.cu` 7.2 -> 4.1 minutes, `iq_kernels.cu`
+  5.4 -> 3.2 minutes (#9971). Runtime performance with it is not measured yet.
 - Do not enable both GPU backends in one build.
 - Linux engine packages: `VARIANT=rx6000 tools/packaging/build_hip_linux.sh`.
 - **A hand-built engine has no tuning table.** The packaged engines carry `tuning/<arch>-hipblaslt-<version>.txt` beside the binary
