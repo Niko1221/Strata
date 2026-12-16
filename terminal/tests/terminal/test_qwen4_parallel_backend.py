@@ -29,6 +29,27 @@ HW_HALO = {**HW_12, "ram_gb": 128.0, "disk_free_gb": 900.0, "engine_vendor": "am
 CFG = {"exe": "component:strata-q4-lite/strata-q4-lite", "arch": "qwen4exp_q4_lite", "model_name": "qwen4-35b-a3b-compact", "port": 8080, "tokenizer": "/m/tok",
        "args": ["--model", "/m/Qwen4-35B-A3B-Compact.strata", "--ple-gguf", "/m/PLE-Q4.gguf", "--max-ctx", "32768"]}
 
+# ---- the 0.2.33 AMD route table (LITE-OUT, 0.2.34): a .strata tier on hip ran on the standalone strata-q4-lite.  No route reaches that host since 0.2.34 (owner 2026-12-16: one engine on AMD
+# too); the cases below pin the host's own behaviour, which a saved config that is not moved yet can still reach, so the module runs with the old table put back.
+_Q4LITE_LEGACY: list = []
+
+
+def setUpModule():
+    from unittest import mock as _mock
+    from strata_control import qwen4_family as _F
+    _Q4LITE_LEGACY[:] = [_mock.patch.object(_F, "Q4LITE_BACKENDS", ("hip",)),
+                         _mock.patch.dict(_F.PROGRAM_BY_SOURCE_BACKEND, {("strata", "hip"): _F.STRATA_PROGRAM}),
+                         _mock.patch.dict(_F.PACKAGE_PROGRAMS, {"hip": (_F.GGUF_PROGRAM, _F.STRATA_PROGRAM)}),
+                         _mock.patch.object(_F, "main_route_default", lambda build=None, backend=None, **kw: build in _F.BUILDS and str(backend or "cuda").strip().lower() in ("cuda", "sycl"))]
+    for p in _Q4LITE_LEGACY:
+        p.start()
+
+
+def tearDownModule():
+    for p in reversed(_Q4LITE_LEGACY):
+        p.stop()
+    _Q4LITE_LEGACY.clear()
+
 
 def ready():
     """The engine takes --parallel (0.1.75.1 and later)."""

@@ -111,8 +111,8 @@ class OfferedBuilds(unittest.TestCase):
             for n in names:
                 text = (REPO / "tools" / "packaging" / n).read_text(encoding="utf-8")
                 self.assertIsNone(BUILDS_HOST.search(text), f"{n}: a {backend} script builds strata-q4-lite")
-        for retired in ("build_sycl_port_linux.sh", "build_sycl_port_windows.py"):
-            self.assertIn("retired", (REPO / "tools" / "packaging" / retired).read_text(encoding="utf-8"), retired)
+        for gone in ("build_sycl_port_linux.sh", "build_sycl_port_windows.py"):          # deleted in 0.2.34 (git keeps them)
+            self.assertFalse((REPO / "tools" / "packaging" / gone).exists(), gone)
         self.assertEqual(F.PACKAGE_PROGRAMS["metal"], (F.GGUF_PROGRAM,))                                  # a Mac runs the tiers on `strata` (converted at install)
         self.assertEqual(F.PACKAGE_PROGRAMS["cuda"], (F.GGUF_PROGRAM,))
         self.assertEqual(F.PACKAGE_PROGRAMS["sycl"], (F.GGUF_PROGRAM,))

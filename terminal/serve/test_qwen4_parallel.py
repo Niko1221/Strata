@@ -14,7 +14,7 @@ TERMINAL = Path(__file__).resolve().parents[1]
 if str(TERMINAL) not in sys.path:
     sys.path.insert(0, str(TERMINAL))
 
-from serve import server  # noqa: E402
+from serve import qwen4_kind, server  # noqa: E402
 from strata_control import qwen4_family as F  # noqa: E402
 from strata_control import qwen4_fit as T  # noqa: E402
 
@@ -160,7 +160,7 @@ class Serve(unittest.TestCase):
 
     def args(self, cfg):
         with mock.patch("builtins.print"):
-            return server.engine_args(cfg, EXE, announce=True)
+            return qwen4_kind.strata_engine_args(cfg, EXE, announce=True)          # the q4-lite start of a saved config (server.engine_args refuses it since 0.2.34)
 
     def test_not_ready_nothing_reaches_the_engine(self):
         with ready(False):
@@ -172,13 +172,13 @@ class Serve(unittest.TestCase):
     def test_nobody_chose_one_request_and_an_explicit_number_still_goes_through(self):
         # one engine (owner 2026-12-14): the fitted default N0 belonged to strata-q4-lite on NVIDIA, which is gone; AMD (the only standalone host left) is not measured: one request unless asked
         with ready(True), mock.patch.object(F, "card_vram_gib", return_value=24.0):
-            self.assertNotIn("--parallel", server.engine_args(CFG, EXE, announce=False))
+            self.assertNotIn("--parallel", qwen4_kind.strata_engine_args(CFG, EXE, announce=False))
             ultra = {**CFG, "model_name": "qwen4-35b-a3b-ultra", "args": ["--model", "C:/m/Qwen4-35B-A3B-Ultra.strata", "--ple-gguf", "C:/m/P.gguf", "--max-ctx", "8192"]}
-            self.assertNotIn("--parallel", server.engine_args(ultra, EXE, announce=False))
-            self.assertEqual(server.engine_args({**CFG, "parallel": 1}, EXE, announce=False).count("--parallel"), 0)    # an explicit 1 stays one
-            self.assertEqual(server.engine_args({**CFG, "parallel": 4}, EXE, announce=False)[-2:], ["--parallel", "4"])
+            self.assertNotIn("--parallel", qwen4_kind.strata_engine_args(ultra, EXE, announce=False))
+            self.assertEqual(qwen4_kind.strata_engine_args({**CFG, "parallel": 1}, EXE, announce=False).count("--parallel"), 0)    # an explicit 1 stays one
+            self.assertEqual(qwen4_kind.strata_engine_args({**CFG, "parallel": 4}, EXE, announce=False)[-2:], ["--parallel", "4"])
         with ready(True), mock.patch.object(F, "card_vram_gib", return_value=24.0), mock.patch("builtins.print") as said:
-            server.engine_args({**CFG, "parallel": 32}, EXE, announce=True)
+            qwen4_kind.strata_engine_args({**CFG, "parallel": 32}, EXE, announce=True)
             self.assertIn("each reply gets slower", " ".join(str(c) for c in said.call_args_list))
 
     def test_ready_the_config_number_or_an_explicit_flag_becomes_one_parallel(self):

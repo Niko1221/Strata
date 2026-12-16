@@ -738,6 +738,46 @@ def is_strata_build(cfg: dict | None) -> bool:
     return qwen4_family.uses_standalone_host(build, cfg.get("backend"), parallel=par, **_route(qwen4_family.saved_route_env(cfg)))
 
 
+#: 0.2.34 (owner 2026-12-16): no engine package holds strata-q4-lite any more, so a saved run config that still names it (written before the move to the main engine, and not moved by `strata update` or a
+#: Load since) is MOVED here, once, before the start (route_move_cmd.run_move: the same move as update / Load / `strata models move-to-main`; made from the files on the disk, nothing downloaded), and the start reads
+#: the rewritten config.  A move that cannot happen ends the start with its one plain line: a start never runs strata-q4-lite.
+MOVE_FAILED_LINE = "Qwen4-35B-A3B could not start: its run config still names strata-q4-lite, which this Strata no longer has, and the one-time move to the main engine did not work. {note}"
+
+
+def needs_move_before_start(cfg) -> bool:
+    """Is this a saved Qwen4 .strata run config that still names strata-q4-lite (qwen4_family.saved_route_env marks it)?"""
+    from strata_control import qwen4_family
+    return isinstance(cfg, dict) and is_qwen4(cfg) and qwen4_family.saved_q4lite(qwen4_family.saved_route_env(cfg))
+
+
+def move_before_start(cfg_path, cfg: dict, *, run_move=None, read=None, say=None) -> dict:
+    """The run config a start uses: `cfg` as it is, or, for a config that still names strata-q4-lite (needs_move_before_start), the config the one-time move to the main engine wrote (read again from
+    `cfg_path` with `read(path) -> dict`).  Raises SystemExit with one plain line when the move did not happen (never a start on strata-q4-lite).  `run_move(path, on_event) -> dict` and `say` are for tests."""
+    if not needs_move_before_start(cfg):
+        return cfg
+    from strata_control import qwen4_family, qwen4_move
+    tell = say or (lambda text: print(text, flush=True))
+    if not cfg_path:
+        raise SystemExit("[strata] " + MOVE_FAILED_LINE.format(note="Run it from its run config file (strata models move-to-main), then start it again."))
+    if run_move is None:
+        from strata_cli import route_move_cmd
+        run_move = route_move_cmd.run_move
+    build = qwen4_family.build_of_config(cfg) or "Compact"
+    tell(f"[strata] Qwen4-35B-A3B: {qwen4_move.preparing_line(build)}")
+
+    def on_event(ev: dict) -> None:
+        text = ev.get("text")
+        if text:
+            tell(f"[strata]   {text}")
+    got = run_move(Path(cfg_path), on_event) or {}
+    if not got.get("moved"):
+        raise SystemExit("[strata] " + MOVE_FAILED_LINE.format(note=str(got.get("note") or "Nothing was changed.")).strip())
+    new = (read or (lambda p: json.loads(Path(p).read_text(encoding="utf-8-sig"))))(cfg_path)
+    if needs_move_before_start(new):
+        raise SystemExit("[strata] " + MOVE_FAILED_LINE.format(note="The run config was not rewritten."))
+    tell("[strata] Qwen4-35B-A3B: moved to the main engine; starting it.")
+    return new
+
 def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
     """The arguments of a `strata-q4-lite --serve` start: the config's (setup wrote --model, --ple-gguf, --max-ctx), the options the person set by hand over them, `--pool-workers` dropped, only the flags the engine
     takes (qwen4_family.STRATA_SERVE_FLAGS), and the ones it accepts and ignores left out.  Any other flag would end the start with exit 2, so it is dropped with one line, never passed."""

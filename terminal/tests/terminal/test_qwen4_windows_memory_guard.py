@@ -105,8 +105,8 @@ class WindowsStart(unittest.TestCase):
         for what, cfg, kw in (("linux", gguf_cfg(), dict(windows=False, discrete=True)),
                               ("an integrated GPU", gguf_cfg(), dict(windows=True, discrete=False)),
                               ("a Mac", gguf_cfg(backend="metal"), dict(windows=True, discrete=True)),
-                              ("a .strata build on the standalone host (AMD: the only backend that still has it)", {"exe": "component:strata-q4-lite/strata-q4-lite", "arch": F.ARCH, "backend": "hip", "model_name": F.model_key("Compact"),
-                                                   "args": list(ISSUE_ARGS)}, dict(windows=True, discrete=True)),
+                              ("a .strata build saved on the standalone host (not moved yet)", {"exe": "component:strata-q4-lite/strata-q4-lite", "arch": F.ARCH, "backend": "hip", "model_name": F.model_key("Compact"),
+                                                   "args": ["--model", "C:/m/Qwen4-35B-A3B-Compact.strata", "--ple-gguf", "C:/m/Qwen4-35B-A3B-PLE-Q4.gguf", "--max-ctx", "32768"]}, dict(windows=True, discrete=True)),
                               ("switched off in the config", gguf_cfg(memory_guard=False), dict(windows=True, discrete=True)),
                               ("not a Qwen4 model", {"exe": "x", "arch": "other", "backend": "hip", "args": list(ISSUE_ARGS)}, dict(windows=True, discrete=True))):
             self.assertEqual(K.with_windows_vram_rule(cfg, list(ISSUE_ARGS), announce=False, vram_gib=16.0, **kw), ISSUE_ARGS, what)

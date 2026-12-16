@@ -144,7 +144,7 @@ At run time a reader that still cannot start tells why (stderr tail, exit status
 
 ## Picture reader in an Intel Arc (SYCL) q4_lite package
 
-The `strata-q4-lite` package of Intel Arc (`build_sycl_port_windows.py`, `build_sycl_port_linux.sh`, and `build_sycl_windows.py` / `build_sycl_linux.sh` with `SHAPE=q4_lite`) carries
+The `strata-q4-lite` component package of Intel Arc (`build_sycl_windows.py` / `build_sycl_linux.sh` with `SHAPE=q4_lite`; the strata-q4-lite port packagers are deleted since 0.2.34) carries
 the CPU picture reader `strata-vision[.exe]` beside `strata` (built by `packaging/vision_cpu.py`: Strata's own reader, portable, no GPU runtime; `--no-reader` / `READER=0` leave it out).
 `package_engine.py` then writes the capability word `strata_vision` into the manifest's `features` (a package without the reader writes none), `feed_tool.py` copies it into the feed
 entry, and the Control moves a Qwen4 tier that spills the card to the main `strata` route with pictures on only for a package that declares it

@@ -67,7 +67,7 @@ if [ -z "${VISION_ONLY:-}" ]; then
   [ -x "$OUT/b/strata" ] || { st "ABORT no strata"; exit 1; }
 fi
 # SHAPE=q4_lite: the package carries `strata` ALONE (built above at -DSTRATA_GEOMETRY=q4_lite): one engine on AMD too (owner 2026-12-16, release 0.2.34), every Qwen4 .strata tier runs on it and
-# package_engine.py refuses strata-q4-lite in any package (Q4LITE_PACKAGE_BACKENDS is empty).  Until 0.2.33 this script also built engine/src/q4lite (Q4LITE_HIP=ON) as `strata-q4-lite`.
+# package_engine.py refuses strata-q4-lite in any package (Q4LITE_PACKAGE_BACKENDS is empty).  Until 0.2.33 this script also built the standalone host (its own CMake project, Q4LITE_HIP=ON) as `strata-q4-lite`.
 # MIN_RUNTIME is required for it: a Control older than the one that routes every AMD tier to `strata` (0.1.84) still starts some tiers on strata-q4-lite and must keep its older package
 # until it has updated itself (as the cuda / sycl q4_lite packages of 0.1.81 did, tools/packaging/shape_build.sh).
 if [ "${SHAPE:-}" = q4_lite ] && [ -z "${MIN_RUNTIME:-}" ] && [ -z "${NO_PACKAGE:-}" ]; then

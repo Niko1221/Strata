@@ -68,18 +68,13 @@ def flags_of(args) -> set:
 
 
 class SetupOff(unittest.TestCase):
-    """Off in setup, for the .strata build (standalone host) and the GGUF build, from every earlier state."""
-
-    def strata(self, old, **kw):
-        kw.setdefault("vram_gb", 32.0)          # an AMD card that holds Balanced: Auto keeps the draft layer (a spilled tier is plain under Auto, qwen4_fit.HIP_SPILL_PLAIN_WHY)
-        return run_setup_over(old, T.Install().run_install, model="Balanced", ple="q4", **kw)
+    """Off in setup, for the GGUF build, from every earlier state.  (The .strata build's standalone-host install is gone since 0.2.34: a tier installs on the main route, whose own tests are tests/terminal/test_qwen4_on_main.py.)"""
 
     def gguf(self, old, **kw):
         with mock.patch.dict(F.FILES, T.TINY):
             return run_setup_over(old, lambda **k: T.GgufBuild().run_install(source=True, **k), model="UD-Q4_K_XL", **kw)
 
     def builds(self):
-        yield "strata", self.strata, ["--model", "C:/m/Qwen4-35B-A3B-Balanced.strata"]
         yield "gguf", self.gguf, ["--native", "C:/m/trunk40.gguf"]
 
     @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, T.STRATA_READY)
@@ -199,7 +194,10 @@ class ServeOff(unittest.TestCase):
     def start(self, cfg, exe=EXE):
         with mock.patch.object(K, "probe", return_value=None), mock.patch("builtins.print"), \
                 mock.patch.dict(F.STRATA_BUILD_FLAG_READY, T.STRATA_READY), mock.patch.dict(F.LOOP_READY, T.ALL_READY):
-            return server.engine_args(copy.deepcopy(cfg), exe, announce=True)
+            cfg = copy.deepcopy(cfg)
+            if K.needs_move_before_start(cfg):                                       # a saved strata-q4-lite config: its own start options (0.2.34: serve moves it first; server.engine_args refuses it)
+                return K.strata_engine_args(cfg, exe, announce=True)
+            return server.engine_args(cfg, exe, announce=True)
 
     def with_files(self, base, **extra):
         d = tempfile.TemporaryDirectory()
