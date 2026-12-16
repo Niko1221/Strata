@@ -424,6 +424,158 @@ fn create(
     Ok((record, revision(&data)))
 }
 
+fn lock_name(name: &str) -> Result<std::fs::File, ConnError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let directory = connection_dir(true)?;
+    let path = directory.join(format!(".{name}.lock"));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|_| ConnError::Message("connection lock cannot be opened".to_string(), 5))?;
+    let meta = file
+        .metadata()
+        .map_err(|_| ConnError::Message("connection lock cannot be read".to_string(), 5))?;
+    if !meta.file_type().is_file() {
+        return Err(ConnError::Message(
+            "connection lock must be owner-only".to_string(),
+            5,
+        ));
+    }
+    owner_ok(&path, &meta, false)?;
+    let fd = std::os::unix::io::AsRawFd::as_raw_fd(&file);
+    let locked = unsafe { libc::flock(fd, libc::LOCK_EX) };
+    if locked != 0 {
+        return Err(ConnError::Message(
+            "connection lock cannot be taken".to_string(),
+            5,
+        ));
+    }
+    Ok(file)
+}
+
+fn replace_record(path: &Path, data: &[u8]) -> Result<(), ConnError> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let parent = path
+        .parent()
+        .ok_or_else(|| ConnError::Message("connection file is unwritable".to_string(), 5))?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let temp = parent.join(format!(
+        ".{}.{}.tmp",
+        path.file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("connection"),
+        stamp
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)
+        .map_err(|_| ConnError::Message("connection file is unwritable".to_string(), 5))?;
+    let result = file.write_all(data).and_then(|_| file.sync_all());
+    drop(file);
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+        return Err(ConnError::Message(
+            "connection file is unwritable".to_string(),
+            5,
+        ));
+    }
+    if let Err(e) = std::fs::rename(&temp, path) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(ConnError::Message(
+            format!("connection file is unwritable ({e})"),
+            5,
+        ));
+    }
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    Ok(())
+}
+
+fn propose(name: &str, assignment: &str) -> Result<(Record, String), ConnError> {
+    let (current, revision) = load(name)?;
+    let Some((key, raw)) = assignment.split_once('=') else {
+        return Err(ConnError::Message(
+            "expected url=ROOT, prefix=/PATH or credential_env=ENV_NAME".to_string(),
+            2,
+        ));
+    };
+    if !matches!(key, "url" | "prefix" | "credential_env") {
+        return Err(ConnError::Message(
+            "expected url=ROOT, prefix=/PATH or credential_env=ENV_NAME".to_string(),
+            2,
+        ));
+    }
+    let mut candidate = current.clone();
+    match key {
+        "url" => candidate.url = server_url(raw)?,
+        "prefix" => {
+            candidate.prefix = prefix_path(raw).map_err(|_| {
+                let message = if raw.len() > 256 {
+                    "connection prefix must be a short URL path"
+                } else {
+                    "connection prefix must use simple /path segments without traversal"
+                };
+                ConnError::Message(message.to_string(), 2)
+            })?;
+        }
+        _ => {
+            if !valid_credential(raw) {
+                return Err(ConnError::Message(
+                    "credential reference must be an ASCII environment variable name".to_string(),
+                    2,
+                ));
+            }
+            candidate.credential_env = raw.to_string();
+        }
+    }
+    let checked = validate_record(&candidate.value(), Some(name))?;
+    Ok((checked, revision))
+}
+
+fn save(
+    name: &str,
+    value: &Record,
+    expected_revision: &str,
+) -> Result<(Record, String), ConnError> {
+    if expected_revision.len() != 16
+        || !expected_revision
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    {
+        return Err(ConnError::Message(
+            "connection revision must be 16 lowercase hex characters".to_string(),
+            2,
+        ));
+    }
+    let _lock = lock_name(name)?;
+    let (current, current_revision) = load(name)?;
+    if current_revision != expected_revision {
+        return Err(ConnError::Message(
+            "connection changed since preview; inspect it again".to_string(),
+            6,
+        ));
+    }
+    if current.value() == value.value() {
+        return Ok((current, current_revision));
+    }
+    let data = record_bytes(value)?;
+    let path = connection_dir(false)?.join(format!("{name}.json"));
+    replace_record(&path, &data)?;
+    Ok((value.clone(), revision(&data)))
+}
+
 fn load(name: &str) -> Result<(Record, String), ConnError> {
     if !valid_name(name) {
         return Err(ConnError::Message(
@@ -713,6 +865,90 @@ fn run_create(args: &[&str]) -> Result<ExitCode, ConnError> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn parse_set(args: &[&str]) -> Option<(String, String, bool, Option<String>, Output)> {
+    let mut name: Option<String> = None;
+    let mut assignment: Option<String> = None;
+    let mut plan = false;
+    let mut if_revision: Option<String> = None;
+    let mut output_text: Option<String> = None;
+    let mut json_flag = false;
+    let mut quiet = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i];
+        match arg {
+            "--plan" => {
+                plan = true;
+                i += 1;
+            }
+            "--if-revision" => {
+                if_revision = Some(args.get(i + 1).map(|v| v.to_string())?);
+                i += 2;
+            }
+            "-h" | "--help" => return None,
+            _ if arg.starts_with("--") => {
+                if !output_options(args, &mut i, &mut output_text, &mut json_flag, &mut quiet) {
+                    return None;
+                }
+            }
+            _ => {
+                if name.is_none() {
+                    name = Some(arg.to_string());
+                } else if assignment.is_none() {
+                    assignment = Some(arg.to_string());
+                } else {
+                    return None;
+                }
+                i += 1;
+            }
+        }
+    }
+    let name = name?;
+    let assignment = assignment?;
+    let machine = json_flag || output_text.as_deref() == Some("json");
+    Some((
+        name,
+        assignment,
+        plan,
+        if_revision,
+        Output {
+            machine,
+            quiet: quiet && !machine,
+        },
+    ))
+}
+
+fn run_set(args: &[&str]) -> Result<ExitCode, ConnError> {
+    let Some((name, assignment, plan, if_revision, output)) = parse_set(args) else {
+        return Err(ConnError::Fallback);
+    };
+    let (current, revision) = propose(&name, &assignment)?;
+    if let Some(expected) = &if_revision {
+        if expected != &revision {
+            return Err(ConnError::Message(
+                "connection changed since preview; inspect it again".to_string(),
+                6,
+            ));
+        }
+    }
+    if plan {
+        let would_save = current.value() != load(&name)?.0.value();
+        return {
+            print_payload(
+                json!({"schema_version": 1, "ok": true, "connection": current.value(), "revision": revision, "would_save": would_save}),
+                &output,
+            );
+            Ok(ExitCode::SUCCESS)
+        };
+    }
+    let (saved, new_revision) = save(&name, &current, &revision)?;
+    print_payload(
+        json!({"schema_version": 1, "ok": true, "connection": saved.value(), "previous_revision": revision, "revision": new_revision}),
+        &output,
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
 pub fn run(args: &[OsString]) -> Option<ExitCode> {
     #[cfg(not(unix))]
     {
@@ -728,7 +964,7 @@ pub fn run(args: &[OsString]) -> Option<ExitCode> {
         let Some(command) = words.first().copied() else {
             return None;
         };
-        if !matches!(command, "list" | "show" | "create") {
+        if !matches!(command, "list" | "show" | "create" | "set") {
             return None;
         }
         let rest = &words[1..];
@@ -739,7 +975,8 @@ pub fn run(args: &[OsString]) -> Option<ExitCode> {
         let result = match command {
             "list" => run_list(rest),
             "show" => run_show(rest),
-            _ => run_create(rest),
+            "create" => run_create(rest),
+            _ => run_set(rest),
         };
         match result {
             Ok(code) => Some(code),

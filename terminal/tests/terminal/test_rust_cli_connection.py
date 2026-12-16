@@ -87,6 +87,56 @@ class Connection(unittest.TestCase):
         self.assertEqual(native.returncode, python.returncode)
         self.assertEqual(json.loads(native.stdout)["error"]["code"], 2)
 
+
+    def test_set_plan_and_save_match_python(self):
+        with tempfile.TemporaryDirectory(prefix="strata-rust-set-") as tmp:
+            root = Path(tmp)
+            envs = []
+            for tool in ("native", "python"):
+                directory = root / tool / "connections"
+                with mock.patch.dict(os.environ, {"STRATA_CONNECTION_DIR": str(directory)}):
+                    connections.create("edge", "https://example.com:443", prefix="/old", credential_env="KEY")
+                envs.append({**self.env, "STRATA_CONNECTION_DIR": str(directory)})
+            revision = "0" * 16
+            with mock.patch.dict(os.environ, {"STRATA_CONNECTION_DIR": str(root / "python" / "connections")}):
+                revision = connections.load("edge")[1]
+            for extra, expected_file_change in ((("--plan", "--if-revision", revision), False),
+                                                (("--if-revision", revision), True)):
+                argv = ("connection", "set", "edge", "prefix=/new", *extra, "--json")
+                native = subprocess.run([str(self.exe), *argv], capture_output=True, text=True, timeout=120, env=envs[0])
+                python = subprocess.run([sys.executable, str(ROOT / "strata.py"), *argv], capture_output=True, text=True,
+                                        timeout=120, env=envs[1], cwd=str(ROOT.parent))
+                self.assertEqual(native.returncode, python.returncode, native.stderr)
+                self.assertEqual(json.loads(native.stdout), json.loads(python.stdout))
+                before = (root / "native" / "connections" / "edge.json").read_bytes()
+                after = (root / "python" / "connections" / "edge.json").read_bytes()
+                self.assertEqual(before, after)
+                if not expected_file_change:
+                    self.assertNotIn(b"/new", before)
+                else:
+                    self.assertIn(b"/new", before)
+                    revision = json.loads(native.stdout)["revision"]
+
+    def test_a_stale_revision_is_refused_with_code_6_and_changes_nothing(self):
+        record = self.directory / "edge.json"
+        before = record.read_bytes()
+        argv = ("connection", "set", "edge", "prefix=/new", "--if-revision", "0" * 16, "--json")
+        native = subprocess.run([str(self.exe), *argv], capture_output=True, text=True, timeout=120, env=self.env)
+        python = subprocess.run([sys.executable, str(ROOT / "strata.py"), *argv], capture_output=True, text=True,
+                                timeout=120, env=self.env, cwd=str(ROOT.parent))
+        self.assertEqual(native.returncode, python.returncode)
+        self.assertEqual(json.loads(native.stdout)["error"]["code"], 6)
+        self.assertEqual(record.read_bytes(), before)
+
+    def test_an_invalid_assignment_is_refused_with_code_2(self):
+        for assignment in ("nope", "name=x"):
+            argv = ("connection", "set", "edge", assignment, "--json")
+            native = subprocess.run([str(self.exe), *argv], capture_output=True, text=True, timeout=120, env=self.env)
+            python = subprocess.run([sys.executable, str(ROOT / "strata.py"), *argv], capture_output=True, text=True,
+                                    timeout=120, env=self.env, cwd=str(ROOT.parent))
+            self.assertEqual(native.returncode, python.returncode)
+            self.assertEqual(json.loads(native.stdout)["error"]["code"], 2)
+
     def test_a_missing_connection_and_an_unreadable_file_keep_the_python_codes(self):
         native, python = self.run_both("connection", "show", "missing", "--json")
         self.assertEqual(native.returncode, python.returncode)

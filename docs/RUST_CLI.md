@@ -17,7 +17,7 @@ so the feature set does not shrink while the migration is in progress.
 | `strata hub use PATH` | Native entry: starts the existing launch path with `--model-path PATH`. |
 | `strata complete --shell bash\|zsh\|fish` | Native: generated from the checked-in CLI grammar (`grammar.json`). |
 | `strata install [setup.py options]` | Native in a source checkout: the setup arguments and environment are handed to `setup.py`; bundle layouts, help and Windows use the Python path. |
-| `strata connection list\|show\|create` | Native on POSIX: reads and creates owner-only connection records with the same validation, bytes and revision as Python; `set` and `config` still use the Python path. |
+| `strata connection list\|show\|create\|set` | Native on POSIX: reads and edits owner-only connection records with the same validation, bytes and revision as Python; `config` still uses the Python path. |
 
 Every other command (launch, connect, monitor, doctor, serve, models, downloads, bench, ...) is
 handed to `terminal/strata.py` with exactly the same arguments, environment and working directory.
