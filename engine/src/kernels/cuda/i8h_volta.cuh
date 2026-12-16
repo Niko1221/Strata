@@ -24,8 +24,8 @@
 constexpr int I8H_BM = 64;            // entries of a tile
 constexpr int I8H_LDH = 136;          // halves per shared row: 128 + 8 (bank spread)
 constexpr int I8H_RS = 16;            // words per row of the scale records: 4 sub-blocks x {m0, m1, base, 0}
-// formats of the Volta form: the decodes with no per-32 minimum (the minimum formats Q4_K / Q5_K / Q5_1 keep the dp4a kernels)
-__host__ __device__ constexpr bool i8h_type(int t) { return t != 11 && !i8_min_type(t) && (i8_gu_type(t) || i8_d_type(t)); }
+// formats of the Volta form: the decodes with no per-32 minimum (the minimum formats Q2_K / Q4_K / Q5_K / Q5_1 keep the dp4a kernels)
+__host__ __device__ constexpr bool i8h_type(int t) { return t != 10 && t != 11 && !i8_min_type(t) && (i8_gu_type(t) || i8_d_type(t)); }
 
 template <int T>
 struct I8HSmem {
