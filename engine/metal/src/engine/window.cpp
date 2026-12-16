@@ -589,9 +589,11 @@ private:
     bool tk_split_now_ = false;   // this window's selection takes qsa_topk_part + qsa_topk_merge (run() sets it; part of the window key)
     // ---- expert tap (STRATA_EXPERT_TAP=<file>, off by default; expert_tap.h): every layer's routed ids of the last decode window
     // and a running count per (layer, expert), published in a small memory-mapped file after each window.
-    mtl::Buffer xtap_ids_;            // G_NL x MAXT x TOPK int32: layer l's ids_ after its router (q4m_xtap_ids)
+    mtl::Buffer xtap_ids_;            // G_NL x MAXT x TOPK int32: layer l's ids_ after its router (expert_tap.metal)
     strata::metal_engine::ExpertTap xtap_;
     bool xtap_on_ = false;
+    int lxtap_ = -1;                  // expert_tap.metal, compiled only when the tap is on
+    void xtap_layer(std::vector<mtl::Dispatch>& ds, int l, int ntok);
     mtl::Buffer h16_;   // STRATA_METAL_F16: the routed gate/up's h as half, for the down
     // STRATA_KQP_METAL (default ON on Apple Silicon; STRATA_KQP_METAL=0 disables): wide batching, zero-barrier MMA, bit-plane LM head.
     bool kqp_metal_on_ = false;
@@ -1314,10 +1316,11 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     xn_ = A(4 * MAXT * HC * N); lo_ = A(4 * MAXT * LR); qkv_ = A(4 * MAXT * G_CONV); z_ = A(4 * MAXT * G_ZV);
     al_ = A(4 * MAXT * G_HV); be_ = A(4 * MAXT * G_HV); yg_ = A(4 * MAXT * G_ZV); logits_ = A(4 * MAXT * 512);
     ids_ = A(4 * MAXT * TOPK); wts_ = A(4 * MAXT * TOPK); plan_ = A(4 * P_INTS); plan_miss_ = A(4 * P_INTS); smap_miss_ = A(4 * 512); h_ = A(4 * MAXT * TOPK * NFF);
-    if (const char* tap = std::getenv("STRATA_EXPERT_TAP"); sx_on_ && tap != nullptr && tap[0] != 0) {
+    if (const char* tap = std::getenv("STRATA_EXPERT_TAP"); tap != nullptr && tap[0] != 0) {
         if (xtap_.open(tap, G_NL, nexp_, TOPK, MAXT)) {
             xtap_ids_ = A((size_t) 4 * G_NL * MAXT * TOPK);
             std::memset(xtap_ids_.ptr, 0xff, (size_t) 4 * G_NL * MAXT * TOPK);   // -1: no id yet
+            lxtap_ = cx_->compile({"expert_tap.metal"}, "");
             xtap_on_ = true;
             std::fprintf(stderr, "strata metal: expert tap on: %s (%d layers x %d experts, top %d, %zu bytes)\n", tap, G_NL, nexp_, TOPK, xtap_.bytes());
         } else {
@@ -2193,6 +2196,20 @@ void Window::had_rows_ind(std::vector<mtl::Dispatch>& ds, int lib, const std::st
     push(ds, d);
 }
 
+// The expert tap: after a layer's router, that layer's routed ids into its slice of the log (expert_tap.h).  Both of the window's
+// expert paths call it: the experts of a GGUF (resident or streamed) and the Qwen4 .strata routed experts.
+void Window::xtap_layer(std::vector<mtl::Dispatch>& ds, int l, int ntok) {
+    if (!xtap_on_ || l < 0 || l >= G_NL || ntok < 1 || ntok > MAXT) return;
+    const uint32_t nid = (uint32_t) (ntok * TOPK);
+    mtl::Dispatch x;
+    x.p = P(lxtap_, "expert_tap_ids", {}, "expert_tap_ids");
+    x.args = {mtl::Arg::B(ids_), mtl::Arg::B(xtap_ids_, (size_t) l * MAXT * TOPK * 4), mtl::Arg::V(nid)};
+    x.grid[0] = 1;
+    x.tg[0] = (uint32_t) (MAXT * TOPK);
+    nb_ = false;   // it reads what the router just wrote: a barrier
+    push(ds, x);
+}
+
 void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0) {
     const std::string b = "blk." + std::to_string(l) + ".";
     // ---- the mixer: layer 1's read after the PLE is not applied again (its pending write was applied before it)
@@ -2421,16 +2438,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         r.args = {mtl::Arg::B(logits_), mtl::Arg::B(ids_), mtl::Arg::B(wts_), mtl::Arg::B(plan_), mtl::Arg::V(a)};
         r.tg[0] = 512;
         push(ds, r);
-        if (xtap_on_ && l >= 0 && l < G_NL && ntok >= 1 && ntok <= MAXT) {   // expert tap: this layer's ids into its slice of the log
-            const uint32_t nid = (uint32_t) (ntok * TOPK);
-            mtl::Dispatch x;
-            x.p = P(lsx_, "q4m_xtap_ids", {}, "q4m_xtap_ids");
-            x.args = {mtl::Arg::B(ids_), mtl::Arg::B(xtap_ids_, (size_t) l * MAXT * TOPK * 4), mtl::Arg::V(nid)};
-            x.grid[0] = 1;
-            x.tg[0] = (uint32_t) (MAXT * TOPK);
-            nb_ = false;   // it reads what the router just wrote: a barrier
-            push(ds, x);
-        }
+        xtap_layer(ds, l, ntok);
         {
             GlueArgs ga{NFF, MAXT, N, TOPK};
             mtl::Dispatch d;
@@ -2669,6 +2677,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             push(ds, make_dn(plan_miss_, true));
         } else {
         push(ds, r);
+        xtap_layer(ds, l, ntok);
         {
             GlueArgs ga{NFF, MAXT, N, TOPK};
             mtl::Dispatch d;

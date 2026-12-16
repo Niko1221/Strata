@@ -1,6 +1,6 @@
 // metal/src/engine/expert_tap.h - the expert tap's file (STRATA_EXPERT_TAP=<file>, off by default): which experts every layer of
 // the last decode window routed, and a running count per (layer, expert).  Host code only, no Metal, so it is tested without a
-// device (metal/tests/expert_tap_test.cpp).  The window copies each layer's routed ids into a log buffer on the GPU (q4m_xtap_ids)
+// device (metal/tests/expert_tap_test.cpp).  The window copies each layer's routed ids into a log buffer on the GPU (expert_tap.metal)
 // and hands that buffer to publish() after the window; nothing the window computes with is touched.
 //
 // The file (little-endian, every field naturally aligned), mapped MAP_SHARED so a reader sees it without a call into the engine:
@@ -15,6 +15,7 @@
 //   64  int32    last_ids[n_layers * max_rows * topk]   (-1: no id; row r of layer l at (l * max_rows + r) * topk)
 //   ..  uint64   counts[n_layers * n_experts]            (times the pair was routed: every row of every decode window)
 // A reader copies the file and takes the copy when seq was even before and is unchanged after; otherwise it copies again.
+// Any model the decode window routes experts for: the sizes are the model's own and are in the header.
 // Decode windows only: a prompt is read by other kernels and is not counted.  The rows of a window include drafted rows that are
 // rejected afterwards, so the counts are "experts computed", a little more than "experts behind the final text".
 #pragma once

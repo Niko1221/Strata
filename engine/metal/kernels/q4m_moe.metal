@@ -629,11 +629,3 @@ kernel void q4m_sg_dn(device const uchar* sec4 [[buffer(0)]], device const SxDes
         default: q4m_sg_dn_run<8>(wbase, HS, YE, row0, n0, a.n_embd, a.n_ff, a.hl, tab, Wd, sg, tid); break;
     }
 }
-
-// Expert tap (STRATA_EXPERT_TAP, off by default): copies one layer's routed ids (moe_route's output, rewritten by every layer) into that
-// layer's slice of a log buffer, so the host can see which experts each layer of the window used.  Reads ids only; writes nothing the
-// window computes with.
-kernel void q4m_xtap_ids(device const int* src [[buffer(0)]], device int* dst [[buffer(1)]], constant uint& n [[buffer(2)]],
-                         uint gid [[thread_position_in_grid]]) {
-    if (gid < n) dst[gid] = src[gid];
-}
