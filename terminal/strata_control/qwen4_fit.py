@@ -116,8 +116,8 @@ def _kvarn_layout(ctx, kv, tail, resident, env):
     groups = (ctx - tail) // 128
     records = groups * 128 * kv_bytes_per_token(kv) // 10
     # kv_kvarn_stream.hpp keeps packed codes per page, eight affine records
-    # and one validity word per logical group, and a transfer byte counter.
-    pool = cells // 4 * 512 * int(kv[-1]) + groups * (8 * 768 + 4) + 8 if cells else records
+    # and one validity word per logical group, plus three uint64 traffic counters.
+    pool = cells // 4 * 512 * int(kv[-1]) + groups * (8 * 768 + 4) + 24 if cells else records
     rows = min(ctx, tail + 128 + 128)  # rewind horizon and open group
     ring = (1 << (rows - 1).bit_length()) * KV_BYTES_PER_TOKEN["fp16"] // 10
     return cells, records, pool, ring
@@ -146,19 +146,23 @@ def kv_cache_bytes(ctx: int, kv: str | None = None, tail: int | None = None, *, 
 def kvarn_stage_bytes(ctx: int, kv: str, tail: int | None = None, *, resident: int = 0,
                        layer_lo: int = 0, layer_hi: int = 40, batch: int = 0,
                        draft_rows: tuple[int, ...] = (), mtp_window: int = 32768, verify_max_t: int = 8,
-                       env: dict | None = None) -> dict[str, int]:
+                       prefill_rows: int = 4096, env: dict | None = None) -> dict[str, int]:
     """Estimate q4_lite cache allocations on one CUDA stage, excluding VMM and Loop.
 
     Use the engine's [layer_lo, layer_hi) cut and --batch (0 for solo). On the
     draft owner, pass the allocation width of each drafter, including the solo
-    one. Pass effective environment overrides explicitly. Staging can overlap
-    borrowed expert memory. Account for weights, other session workspaces,
+    one. Use the actual allocated prefill rows (GGUF default 4096) and pass
+    effective environment overrides explicitly. Staging can overlap borrowed
+    expert memory unless STRATA_KV_STAGE_OWN is set. The device total includes
+    staging once either way. Account for weights, other session workspaces,
     graph allocations and transient copies separately when comparing to peaks.
     """
     if not 0 <= layer_lo < layer_hi <= 40 or batch < 0 or verify_max_t not in (8, 12, 16, 32, 64):
         raise ValueError("Invalid Qwen4 stage, batch or verification width.")
     if len(draft_rows) > 1 + batch or any(t <= 0 for t in draft_rows):
         raise ValueError("Specify one positive width per allocated drafter.")
+    if type(prefill_rows) is not int or prefill_rows < 0:
+        raise ValueError("Expected a nonnegative prefill row count.")
     env = env or {}
     kv = kv.lower()
     cells, records, pool, ring = _kvarn_layout(ctx, kv, tail, resident, env)
@@ -197,14 +201,21 @@ def kvarn_stage_bytes(ctx: int, kv: str, tail: int | None = None, *, resident: i
         draft += state_bytes((window if bounded else pages * 4) * legacy + 64 + 4 * 16, draft_ring=bounded)
         if bounded:
             draft_host += pages * 4 * legacy + 1024
-    # prefill.cpp takes one identity table and one layer of staging per stage.
-    stage = _align(96 + records + 256, 256) if cells else 0
-    identity = pages * 4 if cells else 0
+    # prefill.cpp take_stage shares one bounded prompt tile across layers
+    # and slots. Only groups sealed by the current chunk need both planes.
+    stage = identity = 0
+    if cells and prefill_rows:
+        bits = int(kv[-1])
+        provisional = ((prefill_rows + 127) // 128) * 8 * (2048 * bits + 768)
+        tile = 8192 * (4 + 512 * bits) + 16  # page IDs, codes and count
+        stage = _align(provisional + tile + 256, 256)
+        identity = pages * 4
     # host_step and host_pos are pinned even for fully resident states.
     control = (sessions * max(1, owners) + len(draft_rows)) * (16 + 4 + 16 * 4)
     return dict(resident=cells, qsa_layers=owners, sessions=sessions,
                 qsa=qsa * sessions, recurrent=recurrent * sessions, draft=draft,
-                staging=stage, identity=identity, backing=host * sessions,
+                staging=stage, staging_owned=stage if "STRATA_KV_STAGE_OWN" in env else 0,
+                identity=identity, backing=host * sessions,
                 draft_backing=draft_host, pinned=host * sessions + draft_host + control,
                 device=(qsa + recurrent) * sessions + draft + stage + identity)
 
