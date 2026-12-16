@@ -548,12 +548,17 @@ def kv_streaming(s: LaunchSettings) -> bool:
 
 
 def kv_window_env(s: LaunchSettings, env: dict | None = None) -> dict:
-    """Use the inherited floor unless a launch or its resolved config overrides it."""
-    key = "STRATA_KV_RESIDENT_MIN"
-    value = (s.extra if env is None else env).get(key)
-    if value is None or str(value).lower() in ("off", "unset", "none"):
-        value = os.environ.get(key, "0")
-    return {key: str(value)}
+    """Mirror launch overrides. Native presence switches also take effect for '0'."""
+    result = {}
+    for key in ("STRATA_KV_RESIDENT_MIN", "STRATA_KV_MAIN_OFF", "STRATA_KV_RING_OFF",
+                "STRATA_KV_STAGE_OWN", "STRATA_GDN_DEFERRED", "STRATA_BATCH_MTP",
+                "STRATA_PIPED_MTP", "STRATA_PIPED_LOOKUP", "STRATA_SLOT_READ", "STRATA_SLOT_READ_WIDE"):
+        value = (s.extra if env is None else env).get(key)
+        if value is None or (env is None and str(value).lower() in ("off", "unset", "none")):
+            value = os.environ.get(key)
+        if value is not None:
+            result[key] = str(value)
+    return result
 
 
 def extended_kv_bytes(s: LaunchSettings) -> int:
@@ -589,7 +594,82 @@ def extended_kv_bytes(s: LaunchSettings) -> int:
                                     resident=s.kv_resident or 0, env=kv_window_env(s))
 
 
-def kvarn_memory(s: LaunchSettings, *, parallel: int | None = None, env: dict | None = None) -> str:
+def _kvarn_working_memory(s, batch, window, options, mtp):
+    """Size an explicit CUDA layout. Automatic cuts and runtime peaks need engine telemetry."""
+    from strata_control import qwen4_family, qwen4_fit
+
+    def enabled(key):
+        return window.get(key, "")[:1] not in ("", "0")
+
+    cuts = options.get("--layer-split", "" if s.gpus and len(s.gpus) == 1 else "auto")
+    if (s.loop == "on" or options.get("--draft") in ("dflash2", "auto")
+            or options.get("--pipeline-windows", "0") != "0"):
+        return " Extra model and pipeline memory depends on the selected engine route."
+    try:
+        prefill = int(options.get("--prefill", 4096))
+        mtp_window = int(options.get("--mtp-window", 32768))
+        spec = int(options.get("--spec", qwen4_family.GGUF_SPEC_DEFAULT_K if mtp else 2))
+        if int(options.get("--suffix-draft", 3)) > 0 and spec >= 2 and not int(options.get("--mtp-max-t", 0)):
+            spec = min(spec + 2, 8)
+        if not 1 <= spec <= 8 or mtp_window < 0 or prefill < 0:
+            raise ValueError
+    except (ValueError, TypeError):
+        return " Draft and scratch estimates need the effective prefill and verification widths."
+    requested = options.get("--batch-mtp") not in (None, "off", "false", "no", "none") or enabled("STRATA_BATCH_MTP")
+    slot_mtp = batch and requested and mtp and spec >= 2
+    try:
+        bounds = [0] + ([int(v) for v in str(cuts).split(",")] if cuts else []) + [40]
+        groups = int(options.get("--batch-groups", "auto")) if cuts and batch else 1
+        if any(lo >= hi for lo, hi in zip(bounds, bounds[1:])) or groups < 1 or (groups > 1 and (
+                len(bounds) == 2 or not batch or batch % groups)):
+            raise ValueError
+    except (ValueError, TypeError):
+        bounds = []  # Auto placement or unresolved batch groups
+        groups = 1
+    piped = slot_mtp and groups > 1 and enabled("STRATA_PIPED_MTP")
+    if groups > 1 and not piped:
+        slot_mtp = False
+    wide = piped and enabled("STRATA_SLOT_READ") and enabled("STRATA_SLOT_READ_WIDE")
+    group_rows = 0
+    if piped:
+        proposals = window["STRATA_PIPED_MTP"]
+        per_slot = 1 + min(spec - 1, max(1, int(proposals) if proposals.isdecimal() and len(proposals) < 10 else 1))
+        if enabled("STRATA_PIPED_LOOKUP"):
+            per_slot = max(per_slot, min(spec, 8 // (batch // groups)))
+        group_rows = max(8 if wide else 0, per_slot * (batch // groups))
+    widths = (spec,) if mtp else ()
+    if slot_mtp:
+        widths += (8 if wide else spec,) * batch
+    max_t = 8 if slot_mtp and not piped else max(spec, min(8, batch), min(8, group_rows))
+    mib = 1 << 20
+    text = ""
+    # Without cuts we can still size the requested draft backing. Do not
+    # present the one-stage calculation as a per-device estimate.
+    ranges = list(zip(bounds, bounds[1:])) or [(0, 40)]
+    for lo, hi in ranges:
+        stage = qwen4_fit.kvarn_stage_bytes(
+            s.context, s.kv, s.kv_tail, resident=s.kv_resident or 0, layer_lo=lo, layer_hi=hi,
+            batch=batch, batch_groups=groups, batch_max_t=max_t, piped_group_rows=group_rows,
+            draft_rows=widths if hi == 40 else (), mtp_window=mtp_window, prefill_rows=prefill, env=window)
+        if bounds:
+            text += (f" Layers {lo}–{hi - 1} including fixed scratch use about {stage['known_device'] / mib:,.1f} MiB"
+                     f" on GPU and {stage['known_pinned'] / mib:,.1f} MiB pinned.")
+        if hi == 40 and widths:
+            draft_label = "1 requested MTP drafter" if len(widths) == 1 else f"{len(widths)} requested MTP drafters"
+            text += (f" Allow for {draft_label} with {stage['draft'] / mib:,.2f} MiB of GPU cache"
+                     f" and {stage['draft_backing'] / mib:,.2f} MiB of pinned backing before any pin fallback.")
+    if not bounds:
+        text += " Automatic placement leaves per-stage totals and active slot drafts unknown."
+    if mtp is None:
+        text += " Automatic drafting is excluded until resolved."
+    if stage["staging"]:
+        policy = "allocated separately" if stage["staging_owned"] else "potentially borrowed from experts"
+        text += f" Staging uses {stage['staging'] / mib:,.2f} MiB per stage, {policy}."
+    return text + " Weights, graph buffers, optional workspaces and temporary copies need runtime peak measurements."
+
+
+def kvarn_memory(s: LaunchSettings, *, parallel: int | None = None, env: dict | None = None,
+                 options: dict | None = None, mtp: bool | None = None) -> str:
     """Report target payloads across all ten attention layers, independent of the layer cut."""
     from strata_control import qwen4_fit
     slots = (s.parallel if parallel is None else parallel) or 1
@@ -605,7 +685,12 @@ def kvarn_memory(s: LaunchSettings, *, parallel: int | None = None, env: dict | 
         text += f" Main session plus {slots} slots total {payload * sessions / mib:,.2f} MiB across GPUs."
     if stage["backing"]:
         text += f" Cache backing adds {stage['backing'] / mib:,.2f} MiB of pinned RAM in total."
-    return text + " Excludes other state, drafts and staging. Staging may borrow expert memory."
+    text += " Excludes other state, drafts and staging."
+    if options is None:
+        options = s.extra
+        if s.mtp in ("on", "off") or s.drafting in ("mtp", "off") or "--mtp" in options:
+            mtp = s.mtp == "on" or (s.mtp is None and (s.drafting == "mtp" or "--mtp" in options))
+    return text + _kvarn_working_memory(s, sessions - 1, window, options, mtp)
 
 
 def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | None, disk_free_gb: float | None = None, unified: bool = False, vendor: str | None = None,

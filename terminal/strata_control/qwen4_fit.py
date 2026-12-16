@@ -164,6 +164,47 @@ def _kvarn_batch_bytes(batch, max_t, groups, piped_group_rows, ple):
     return slots, shadow, deferred, mapped
 
 
+def _attention_scratch(cap: int) -> int:
+    # Both CUDA decode kernels use CHUNK=64, 16 heads, HD=256.
+    return 4 * (((cap + 63) // 64) * 16 * (256 + 2) + 64)
+
+
+def _session_work_bytes(ctx: int, state: int) -> int:
+    """session.cpp session_bytes minus the already counted QSA and recurrent states."""
+    # layer.cpp, q4_lite (2048 hidden, 8 experts selected, 4 residual streams).
+    q8k, q8 = 8 * 292, 64 * 34
+    gdn = (q8k + q8 + 2048 * 2 + 3 * 8192 * 4 + 3 * 32 * 4 + 3 * 4096 * 4
+           + 2 * (q8k + q8) + (32 * 128 * 128 + 8192 * 3) * 4)
+    shared = 2 * 512 * 4 + 16 * 34 + _align(2 * 292, 16) + 32
+    moe = 2 * 2048 * 2 + 256 * 4 + 2 * 8 * 4 + 2048 * 4 + shared + q8 + q8k
+    cap = 2048 + 4 - 1  # indexer top-k plus partial block
+    qsa = (q8k + q8 + 2048 * 2 + (3 * 4096 + 2 * 512 + 5 * 128 + ctx) * 4
+           + cap * (4 + 2048) + 4096 * (4 + 2 + 4) + 2 * q8k + _attention_scratch(cap) + 16)
+    gr = 8192 * (4 + 2 + 4) + 256 * (2 + 4)
+    block = (8192 + 2 * 2048) * 4 + 3 * 4 * 4 + 32 + q8k + gr
+    total = state + gdn + moe + _align(qsa, 16) + 256 + _align(block, 16) + 256 + 9 * 8192 * 4
+    return _align(total, 256) + 4096 - state
+
+
+def _draft_work_bytes(ctx: int, window: int, rows: tuple[int, ...]) -> tuple[int, int]:
+    """Fixed MTP workspace excluding backend-specific expert, head and sampler buffers."""
+    cap = _align(window if 0 < window < ctx else ctx, 64)
+    device = pinned = 0
+    for i, t in enumerate(rows):
+        # mtp.cpp Bump aligns every carve separately. Each slot also gets a
+        # residual buffer in generate.cpp. The solo drafter borrows its input.
+        # (number of arrays, elements per row) through sample_ in carve().
+        parts = ((1, 1), (1, 8), (1, 32), (1, cap), (5, 8192), (8, 2048),
+                 (3, 4), (1, 256), (1, 8192), (3, 4096), (2, 512),
+                 (1, 256), (2, 8), (1, 8 * 2048))
+        device += 256 + sum(count * _align(t * width * 4, 256) for count, width in parts)
+        device += _attention_scratch(cap) + 8 * 128 * 36
+        if i:
+            device += t * 8192 * 4
+        pinned += 6 * 64 + (3 + 8 + 32) * t * 4  # optional floor and force arrays excluded
+    return device, pinned
+
+
 def kvarn_stage_bytes(ctx: int, kv: str, tail: int | None = None, *, resident: int = 0,
                        layer_lo: int = 0, layer_hi: int = 40, batch: int = 0,
                        batch_groups: int = 1, batch_max_t: int | None = None, piped_group_rows: int = 0,
@@ -180,8 +221,12 @@ def kvarn_stage_bytes(ctx: int, kv: str, tail: int | None = None, *, resident: i
     prefill rows (GGUF default 4096) and pass
     effective environment overrides explicitly. Staging can overlap borrowed
     expert memory unless STRATA_KV_STAGE_OWN is set. The device total includes
-    staging once either way. Account for weights, other session workspaces,
-    graph allocations and transient copies separately when comparing to peaks.
+    staging once either way. session_bytes and backing_bytes are per session,
+    matching the KV_BENCH owner fields. Other byte counts are stage totals.
+    device and pinned are cache subtotals. known_device
+    and known_pinned also include fixed session and draft work. Weights, verifier
+    graphs, optional draft buffers, other prefill work and transient copies
+    still require runtime measurements.
     """
     if not 0 <= layer_lo < layer_hi <= 40 or batch < 0 or verify_max_t not in (8, 12, 16, 32, 64):
         raise ValueError("Invalid Qwen4 stage, batch or verification width.")
@@ -246,13 +291,24 @@ def kvarn_stage_bytes(ctx: int, kv: str, tail: int | None = None, *, resident: i
     control = (sessions * max(1, owners) + len(draft_rows)) * (16 + 4 + 16 * 4)
     slots, shadow, deferred, mapped = _kvarn_batch_bytes(
         batch, batch_max_t, batch_groups, piped_group_rows, ple_ready and layer_lo <= 1 < layer_hi)
+    device = (qsa + recurrent) * sessions + draft + stage + identity + slots + shadow + deferred
+    pinned = host * sessions + draft_host + control + mapped
+    session_work = _session_work_bytes(ctx, qsa + recurrent)
+    work = sessions * session_work
+    draft_work, draft_mapped = _draft_work_bytes(ctx, mtp_window, draft_rows)
+    # GdnDeferredHead stores a count, eight gates and eight key/delta pairs.
+    if str(env.get("STRATA_GDN_DEFERRED", ""))[:1] not in ("", "0"):
+        work += batch * (layer_hi - layer_lo - owners) * 32 * (1 + 8 + 2 * 8 * 128) * 4
     return dict(resident=cells, qsa_layers=owners, sessions=sessions,
                 qsa=qsa * sessions, recurrent=recurrent * sessions, draft=draft,
                 staging=stage, staging_owned=stage if "STRATA_KV_STAGE_OWN" in env else 0,
                 identity=identity, backing=host * sessions,
                 slot_buffers=slots, ple_shadow=shadow, deferred=deferred, batch_mapped=mapped,
-                draft_backing=draft_host, pinned=host * sessions + draft_host + control + mapped,
-                device=(qsa + recurrent) * sessions + draft + stage + identity + slots + shadow + deferred)
+                draft_backing=draft_host, pinned=pinned, device=device,
+                session_bytes=qsa + recurrent + session_work, backing_bytes=host, session_work=work,
+                draft_residual_bytes=sum(draft_rows[1:]) * 8192 * 4,  # included in draft_work
+                draft_work=draft_work, draft_mapped=draft_mapped,
+                known_device=device + work + draft_work, known_pinned=pinned + draft_mapped)
 
 
 GDN_STATE_BYTES = 30 * 32 * 128 * 128 * 4

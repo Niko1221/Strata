@@ -1,7 +1,12 @@
 """Qwen4 CUDA cache allocation checks, independent of GPU and model files."""
 
+import json
+import os
 import unittest
+from pathlib import Path
+from unittest import mock
 
+from strata_cli.launch import settings
 from strata_control import qwen4_fit as fit
 
 
@@ -58,6 +63,16 @@ class KvarnFitTest(unittest.TestCase):
         solo = fit.kvarn_stage_bytes(524288, "kvarn4", resident=196608, layer_hi=22, prefill_rows=256)
         self.assertEqual(first["qsa"], 5 * solo["qsa"])
         self.assertEqual(first["staging"], solo["staging"])
+        self.assertEqual(first["session_work"], 5 * solo["session_work"])
+        self.assertEqual(first["session_bytes"], solo["session_bytes"])
+        self.assertEqual(first["session_bytes"], solo["session_work"] + solo["qsa"] + solo["recurrent"])
+        self.assertEqual(first["known_device"], first["device"] + first["session_work"])
+        self.assertEqual(first["draft_work"], 0)
+        self.assertEqual(last["known_device"], last["device"] + last["session_work"] + last["draft_work"])
+        self.assertEqual(last["draft_work"], 53274368)
+        self.assertEqual(last["draft_residual_bytes"], 4 * 4 * 8192 * 4)
+        self.assertEqual(last["backing_bytes"] * 5, last["backing"])
+        self.assertEqual(last["known_pinned"], last["pinned"] + 5 * (6 * 64 + 43 * 4 * 4))
         for name in ("slot_buffers", "ple_shadow", "deferred", "batch_mapped"):
             self.assertEqual(solo[name], 0)
 
@@ -133,3 +148,63 @@ class KvarnFitTest(unittest.TestCase):
                 fit.kvarn_stage_bytes(8192, "kvarn4", **kw)
         with self.assertRaises(ValueError):
             fit.kv_cache_bytes(8192, "int8", resident=4096)
+
+    def test_deferred_gdn_only_charges_slot_layers(self):
+        args = dict(ctx=16384, kv="kvarn4", layer_hi=22, batch=4)
+        off = fit.kvarn_stage_bytes(**args, env={"STRATA_GDN_DEFERRED": "0"})
+        on = fit.kvarn_stage_bytes(**args, env={"STRATA_GDN_DEFERRED": "1"})
+        self.assertEqual(on["known_device"] - off["known_device"], 4 * 17 * 32 * 8228)
+        self.assertEqual(on["pinned"], off["pinned"])
+
+
+class KvarnLaunchMemoryTest(unittest.TestCase):
+    def setUp(self):
+        self.s = settings.LaunchSettings(
+            family=settings.QWEN4_FAMILY, model="UD-IQ4_XS", kv="kvarn4", context=524288,
+            parallel=4, mtp="on", kv_resident=196608, gpus=[0, 1],
+            extra={"--batch-groups": "2", "--batch-mtp": "on", "--layer-split": "22",
+                   "--prefill": "256", "--spec": "2", "STRATA_BATCH_MTP": "0", "STRATA_PIPED_MTP": "1"})
+
+    @mock.patch.dict(os.environ, {}, clear=True)
+    def test_explicit_budget_and_presence_switches(self):
+        text = settings.kvarn_memory(self.s)
+        for part in ("13,996.58 MiB", "5 requested MTP drafters", "1,440.00 MiB", "16.17 MiB per stage",
+                     "5,561.9 MiB", "5,662.4 MiB", "runtime peak measurements"):
+            self.assertIn(part, text)
+        with mock.patch.dict(os.environ, STRATA_KV_RING_OFF="0", STRATA_KV_STAGE_OWN="0"):
+            text = settings.kvarn_memory(self.s)
+            self.assertIn("allocated separately", text)
+            self.assertIn("0.00 MiB of pinned backing", text)
+            self.assertNotIn("1,440.00 MiB", text)
+        with mock.patch.dict(os.environ, STRATA_KV_MAIN_OFF="0"):
+            text = settings.kvarn_memory(self.s)
+            self.assertIn("fully resident", text)
+            self.assertIn("1,440.00 MiB", text)
+            self.assertNotIn("Staging uses", text)
+
+    @mock.patch.dict(os.environ, {}, clear=True)
+    def test_automatic_layout_and_draft_selection(self):
+        text = settings.kvarn_memory(self.s.copy(extra={}, mtp="auto"))
+        self.assertIn("Automatic placement", text)
+        self.assertIn("Automatic drafting", text)
+        self.assertNotIn("Layers ", text)
+        self.assertNotIn("requested MTP", settings.kvarn_memory(self.s.copy(mtp="off")))
+        serial = self.s.copy(extra={"--layer-split": "22", "--batch-groups": "1"})
+        self.assertIn("288.00 MiB of pinned backing", settings.kvarn_memory(serial))
+
+    def test_profile_summary_uses_config_and_user_args(self):
+        from strata_cli.launch import runner
+        from tests.terminal.launch_support import Home, catalog
+        from tests.terminal.test_qwen4_parallel_backend import HW_NVIDIA
+        with Home() as home:
+            events = []
+            launch = runner.Runner(self.s.copy(extra={}, mtp=None), catalog=catalog(HW_NVIDIA), emit=events.append)
+            cfg = Path(home.base) / "cfg.json"
+            cfg.write_text(json.dumps(dict(
+                exe="component:strata-q4-lite", arch="qwen4exp_q4_lite", model_name="qwen4-35b-a3b-ud-iq4_xs",
+                tokenizer="tokenizer", gpu=[0, 1], layer_split="22", qwen4_mtp="sidecar", qwen4_mtp_spec=2,
+                args=["--native", "trunk.gguf", "--batch-mtp", "--batch-groups", "2", "--prefill", "4096"],
+                user_args=["--prefill", "256"], env={"STRATA_PIPED_MTP": "1"})), encoding="utf-8")
+            launch.ensure_profile(cfg)
+            self.assertIn("5 requested MTP drafters", events[-1].text)
+            self.assertIn("16.17 MiB per stage", events[-1].text)

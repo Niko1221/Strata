@@ -3107,10 +3107,23 @@ class Runner:
             if "parallel" in keep:
                 _check_kv_route(self._extended_kv_caps, self.s, cfg, parallel=want["parallel"])
             if self.s.kv in S.KVARN_FORMATS:
+                from serve.qwen4_kind import draft_layer_off
+                from serve.server_parts.engines import layer_split_of, layer_split_value
+                from strata_control import qwen4_family as q4, user_args
                 slots = want.get("parallel", cfg.get("parallel", 1))
                 env = cfg.get("env") or {}
-                if slots != (self.s.parallel or 1) or S.kv_window_env(self.s, env) != S.kv_window_env(self.s):
-                    self.emit("config", S.kvarn_memory(self.s, parallel=slots, env=env))
+                options = _pairs(user_args.merge(cfg["args"], cfg.get(user_args.USER_KEY)))
+                if layer_split_of(cfg):
+                    try:
+                        options["--layer-split"] = layer_split_value(cfg)
+                    except ValueError as exc:
+                        raise LaunchError(str(exc), code=2) from exc
+                else:
+                    options.setdefault("--layer-split", "")
+                mtp = bool(cfg.get(q4.MTP_CONFIG_KEY) or "--mtp" in options) and not draft_layer_off(cfg)
+                if mtp and cfg.get(q4.MTP_CONFIG_KEY):
+                    options["--spec"] = cfg.get(q4.MTP_SPEC_CONFIG_KEY) or q4.GGUF_SPEC_DEFAULT_K
+                self.emit("config", S.kvarn_memory(self.s, parallel=slots, env=env, options=options, mtp=mtp))
         if saved != want or cur.get("hand_set", []) != keep:
             proposed = {k: v for k, v in cur.items() if k != "hand_set"}
             proposed["overrides"] = want
