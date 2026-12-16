@@ -581,11 +581,23 @@ bool Dflash2Drafter::alloc(std::string& err) {
             (void) cudaGetLastError();
         }
     }
-    // R9700 Addition 1: 128K QSA-sparse BF16 drafter KV pool (strictly gated on STRATA_R9700_Q4=1)
+    // R9700 / CUDA KQP Addition 1: 128K QSA-sparse BF16 drafter KV pool (strictly gated on active draft switch)
     sparse_kv_on_ = ring_bf16_ && r9700_q4_draft_part("STRATA_R9700_Q4_DF2_SPARSE_KV", true);
     if (sparse_kv_on_) {
+        int def_long_cap = 24576;
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+        // Preserve 100% expert residency on 24 GB consumer cards (RTX 4090 / 3090): 8192 BF16 slots = 80 MiB
+        // (more than offset by the -158 MiB Q4_0 draft head savings!).
+        {
+            cudaDeviceProp dp{};
+            if (cudaGetDeviceProperties(&dp, device_) == cudaSuccess &&
+                static_cast<uint64_t>(dp.totalGlobalMem) < (28ULL << 30)) {
+                def_long_cap = 8192;
+            }
+        }
+#endif
         const char* ce = std::getenv("STRATA_R9700_Q4_DF2_LONG_CAP");
-        long_cap_ = (ce && ce[0]) ? std::clamp(std::atoi(ce), 4096, 65536) : 24576;
+        long_cap_ = (ce && ce[0]) ? std::clamp(std::atoi(ce), 4096, 65536) : def_long_cap;
         const char* le = std::getenv("STRATA_R9700_Q4_DF2_LOCAL_KEEP");
         local_keep_ = (le && le[0]) ? std::clamp(std::atoi(le), 256, 2048) : 1912;
         const char* me = std::getenv("STRATA_R9700_Q4_DF2_MAX_LONG");

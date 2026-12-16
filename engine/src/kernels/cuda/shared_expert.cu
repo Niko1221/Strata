@@ -33,6 +33,8 @@
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/core/sm120_series.hpp"
+#include "strata/core/kqp_cuda.hpp"
+#include "strata/core/kqp_parallel.hpp"
 #include "strata/core/nv8211.hpp"
 #include "strata/core/r9700_q4.hpp"
 #include "strata/core/kqp_amd.hpp"
@@ -605,6 +607,9 @@ static int mode() {
     if (e != nullptr && e[0] != '\0') {
         want = std::atoi(e);
         if (want <= 0) return 0;
+    } else if (strata::core::kqp_cuda_exact() || strata::core::kqp_parallel_exact()) {
+        // In 0-ULP EXACT mode, skip non-0-ULP sh_w64_tc so T>=24 falls through to 0-ULP exact Q8_0 TC in native_mmvq.
+        return 0;
     }
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return 0; }

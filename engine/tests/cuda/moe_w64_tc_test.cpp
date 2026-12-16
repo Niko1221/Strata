@@ -128,7 +128,10 @@ void build_zipf_plan(int T, int n_blobs, const uint8_t* d_blobs, size_t slot,
 
     std::vector<int> counts;
     int rem = cap;
-    if (T >= 64) {
+    if (T >= 128) {
+        const int hot[] = {43, 35, 31, 27, 24, 21, 19, 17, 16, 15, 13, 12, 11, 10, 9, 9, 8, 8, 7, 7, 6, 6, 5, 5, 4, 4, 4, 4};
+        for (int c : hot) { if (rem >= c) { counts.push_back(c); rem -= c; } }
+    } else if (T >= 64) {
         const int hot[] = {27, 21, 18, 16, 15, 13, 12, 11, 10, 9, 9, 8, 8, 7, 7, 6, 6, 5, 5, 4, 4, 4};
         for (int c : hot) { if (rem >= c) { counts.push_back(c); rem -= c; } }
     } else if (T >= 32) {
@@ -181,11 +184,13 @@ int main(int argc, char** argv) {
     }
 
     const bool bench = (argc > 1 && std::string(argv[1]) == "--bench");
+    const bool exact_only = (argc > 1 && std::string(argv[1]) == "--exact-0ulp");
+    (void) exact_only;
     cudaStream_t s = nullptr;
     ck(cudaStreamCreate(&s), "stream");
 
     const int n_embd = 2048, n_ff = 512;
-    const int max_T = 64, max_cap = max_T * 8;
+    const int max_T = 128, max_cap = max_T * 8;
     std::mt19937 rng(7264u);
     std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
 
@@ -625,6 +630,153 @@ int main(int argc, char** argv) {
             cudaFree(d_blobs);
         }
         std::printf("  PASS all 18 GSQ-RCO pairs x {T=8,16,64} x {mode=8,9}!\n");
+    }
+
+    // ---- EXACT 0.000000-ULP Bitwise Gate (mode=10 bucketed tc_min=4 & mode=11 all-TC) across all 18 GSQ-RCO + K-quant pairs x {T=8,16,32,64,128} ----
+    {
+        auto ulp_diff = [](float a, float b) -> uint64_t {
+            if (a == b) return 0ull;  // handles +0.0f == -0.0f
+            uint32_t ua = 0, ub = 0;
+            std::memcpy(&ua, &a, 4);
+            std::memcpy(&ub, &b, 4);
+            auto ord = [](uint32_t u) -> int64_t {
+                return (u & 0x80000000u) ? -(int64_t) (u & 0x7fffffffu) : (int64_t) u;
+            };
+            const int64_t d = ord(ua) - ord(ub);
+            return (uint64_t) (d < 0 ? -d : d);
+        };
+        const std::pair<int, int> exact_pairs[] = {
+            {10, 10}, {10, 11}, {10, 23},
+            {11, 10}, {11, 11}, {11, 12}, {11, 23}, {11, 42},
+            {12, 12}, {12, 13}, {12, 23},
+            {13, 10}, {13, 13},
+#ifdef STRATA_Q6K_EXPERTS
+            {12, 14}, {14, 14},
+#endif
+            {23, 11}, {23, 12}, {23, 23},
+            {42, 10}, {42, 11}, {42, 12}, {42, 42},
+        };
+        std::printf("--- EXACT 0-ULP INT8 TC Gate (mode=10 tc_min=4 & mode=11 all-TC, T=8..128, NaN-poisoned) ---\n");
+        for (auto [tg, td] : exact_pairs) {
+            const k::NativeExpertLayout L = k::native_expert_layout(tg, td, n_embd, n_ff);
+            const size_t slot = (L.bytes + 255u) & ~(size_t) 255u;
+            const int n_blobs = (bench && ((tg == 23 && td == 23) || (tg == 23 && td == 12) || (tg == 12 && td == 12) || (tg == 11 && td == 23) || (tg == 10 && td == 23)))
+                                    ? std::max(32, std::min(224, (int) ((size_t(280u) * 1024u * 1024u) / slot)))
+                                    : 16;
+            uint8_t* d_blobs = nullptr;
+            ck(cudaMalloc(&d_blobs, (size_t) n_blobs * slot), "ex_blobs");
+            std::vector<uint8_t> hb(L.bytes, 0);
+            for (int b = 0; b < std::min(n_blobs, 16); ++b) {
+                fill_kquant_blob(tg, hb.data(), (size_t) n_ff, n_embd, rng);
+                fill_kquant_blob(tg, hb.data() + L.up_off, (size_t) n_ff, n_embd, rng);
+                fill_kquant_blob(td, hb.data() + L.down_off, (size_t) n_embd, n_ff, rng);
+                ck(cudaMemcpy(d_blobs + (size_t) b * slot, hb.data(), L.bytes, cudaMemcpyHostToDevice), "ex_bcp");
+            }
+            for (int b = 16; b < n_blobs; ++b) {
+                ck(cudaMemcpy(d_blobs + (size_t) b * slot, d_blobs + (size_t) (b % 16) * slot, L.bytes, cudaMemcpyDeviceToDevice), "ex_bd2d");
+            }
+            ck(cudaStreamSynchronize(s), "ex_bsync");
+
+            for (int T : {8, 16, 32, 64, 128}) {
+                const int cap = T * 8;
+                std::vector<unsigned long long> hptr;
+                std::vector<int32_t> hstart, hdst, htok;
+                int ng = 0;
+                build_zipf_plan(T, n_blobs, d_blobs, slot, hptr, hstart, hdst, htok, ng);
+                ck(cudaMemcpy(d_ptr, hptr.data(), (size_t) cap * 8, cudaMemcpyHostToDevice), "eup");
+                ck(cudaMemcpy(d_start, hstart.data(), (size_t) (cap + 1) * 4, cudaMemcpyHostToDevice), "eus");
+                ck(cudaMemcpy(d_ng, &ng, 4, cudaMemcpyHostToDevice), "eung");
+                ck(cudaMemcpy(d_dst, hdst.data(), (size_t) cap * 4, cudaMemcpyHostToDevice), "eud");
+                ck(cudaMemcpy(d_tok, htok.data(), (size_t) cap * 4, cudaMemcpyHostToDevice), "eut");
+
+                const size_t n_el = (size_t) cap * (size_t) n_embd;
+                ck(cudaMemsetAsync(d_out0, 0x7f, n_el * 4, s), "epoison0");
+                k::native_expert_set_mode(8, 0);
+                set_env("STRATA_MOE_W64_TC", "0");
+                k::native_expert_grouped(L, d_ptr, d_start, d_ng, d_dst, d_tok, cap, cap, d_xq, d_scr, d_out0, s, 0);
+                ck(cudaStreamSynchronize(s), "esync0");
+                std::vector<float> o0(n_el), o1(n_el);
+                ck(cudaMemcpy(o0.data(), d_out0, n_el * 4, cudaMemcpyDeviceToHost), "er0");
+
+                for (const char* ms : {"10", "11"}) {
+                    ck(cudaMemsetAsync(d_out1, 0x7f, n_el * 4, s), "epoison1");
+                    k::native_expert_set_mode(-1, 0);
+                    set_env("STRATA_MOE_W64_TC", ms);
+                    set_env("STRATA_KQP_PARALLEL_MOE_TC_MIN", nullptr);
+                    k::native_expert_grouped(L, d_ptr, d_start, d_ng, d_dst, d_tok, cap, cap, d_xq, d_scr, d_out1, s, 0);
+                    ck(cudaStreamSynchronize(s), "esync1");
+                    ck(cudaMemcpy(o1.data(), d_out1, n_el * 4, cudaMemcpyDeviceToHost), "er1");
+                    uint64_t max_ulp = 0;
+                    size_t n_diff = 0;
+                    int n_nan = 0;
+                    float max_abs = 0.0f;
+                    size_t first_idx = 0;
+                    for (size_t i = 0; i < n_el; ++i) {
+                        if (!std::isfinite(o1[i])) ++n_nan;
+                        const uint64_t u = ulp_diff(o1[i], o0[i]);
+                        if (u > 0) {
+                            if (n_diff == 0) first_idx = i;
+                            ++n_diff;
+                            if (u > max_ulp) max_ulp = u;
+                            max_abs = std::max(max_abs, std::fabs(o1[i] - o0[i]));
+                        }
+                    }
+                    if (n_nan > 0 || max_ulp > 0) {
+                        std::fprintf(stderr, "FAIL EXACT_0ULP m=%s (%d,%d) T=%d ng=%d nan=%d n_diff=%zu/%zu max_ulp=%llu max_abs=%.3e first[%zu]: got=%.9g ref=%.9g\n",
+                                     ms, tg, td, T, ng, n_nan, n_diff, n_el, (unsigned long long) max_ulp, max_abs, first_idx, o1[first_idx], o0[first_idx]);
+                        return 1;
+                    }
+                }
+            }
+
+            if (bench && ((tg == 23 && td == 23) || (tg == 23 && td == 12) || (tg == 12 && td == 12) || (tg == 11 && td == 23) || (tg == 10 && td == 23))) {
+                for (int T : {64, 128}) {
+                    const int cap = T * 8;
+                    std::vector<unsigned long long> hptr;
+                    std::vector<int32_t> hstart, hdst, htok;
+                    int ng = 0;
+                    build_zipf_plan(T, n_blobs, d_blobs, slot, hptr, hstart, hdst, htok, ng);
+                    ck(cudaMemcpy(d_ptr, hptr.data(), (size_t) cap * 8, cudaMemcpyHostToDevice), "bep");
+                    ck(cudaMemcpy(d_start, hstart.data(), (size_t) (cap + 1) * 4, cudaMemcpyHostToDevice), "bes");
+                    ck(cudaMemcpy(d_ng, &ng, 4, cudaMemcpyHostToDevice), "ben");
+                    ck(cudaMemcpy(d_dst, hdst.data(), (size_t) cap * 4, cudaMemcpyHostToDevice), "bed");
+                    ck(cudaMemcpy(d_tok, htok.data(), (size_t) cap * 4, cudaMemcpyHostToDevice), "bet");
+                    cudaEvent_t e0, e1;
+                    cudaEventCreate(&e0); cudaEventCreate(&e1);
+                    auto run_e = [&](const char* m, const char* tc_min) {
+                        k::native_expert_set_mode(m[0] == '0' ? 8 : -1, 0);
+                        set_env("STRATA_MOE_W64_TC", m);
+                        set_env("STRATA_KQP_PARALLEL_MOE_TC_MIN", tc_min);
+                        cudaGraph_t bg = nullptr; cudaGraphExec_t bge = nullptr;
+                        ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "bec0");
+                        k::native_expert_grouped(L, d_ptr, d_start, d_ng, d_dst, d_tok, cap, cap, d_xq, d_scr, d_out1, s, 0);
+                        ck(cudaStreamEndCapture(s, &bg), "bec1");
+                        ck(cudaGraphInstantiate(&bge, bg, nullptr, nullptr, 0), "bei");
+                        ck(cudaGraphDestroy(bg), "bede");
+                        for (int w = 0; w < 5; ++w) ck(cudaGraphLaunch(bge, s), "bew");
+                        ck(cudaStreamSynchronize(s), "bews");
+                        cudaEventRecord(e0, s);
+                        for (int it = 0; it < 30; ++it) ck(cudaGraphLaunch(bge, s), "beit");
+                        cudaEventRecord(e1, s);
+                        ck(cudaEventSynchronize(e1), "bees");
+                        float ms = 0.0f; cudaEventElapsedTime(&ms, e0, e1);
+                        ck(cudaGraphExecDestroy(bge), "begd");
+                        return (double) ms / 30.0;
+                    };
+                    const double b0 = run_e("0", nullptr);
+                    const double b10_4 = run_e("10", "4");
+                    const double b11 = run_e("11", nullptr);
+                    const double b8_4 = run_e("8", "4");
+                    set_env("STRATA_KQP_PARALLEL_MOE_TC_MIN", nullptr);
+                    std::printf("  BENCH EXACT_0ULP (%2d,%2d) T=%3d ng=%3d: base=%.3f  m10_ex(tc>=4)=%.3f (%+.1f%%)  m11_ex(allTC)=%.3f (%+.1f%%)  m8_fast(tc>=4)=%.3f (%+.1f%%) ms/L\n",
+                                tg, td, T, ng, b0, b10_4, 100.0 * (b10_4 - b0) / b0, b11, 100.0 * (b11 - b0) / b0, b8_4, 100.0 * (b8_4 - b0) / b0);
+                    cudaEventDestroy(e0); cudaEventDestroy(e1);
+                }
+            }
+            cudaFree(d_blobs);
+        }
+        std::printf("  PASS EXACT_0ULP (max_ulp_diff == 0, 0.000000e+00) across ALL %zu pairs x {T=8,16,32,64,128} x {mode=10,11}!\n",
+                    sizeof(exact_pairs) / sizeof(exact_pairs[0]));
     }
 
     k::native_expert_set_mode(-1, 0);

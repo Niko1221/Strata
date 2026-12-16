@@ -39,6 +39,8 @@
 #include "strata/core/halo_q4.hpp"
 #include "strata/core/r9700_q4.hpp"
 #include "strata/core/kqp_amd.hpp"
+#include "strata/core/kqp_cuda.hpp"
+#include "strata/core/kqp_parallel.hpp"
 #include "s26_tsum.cuh"
 #if !defined(STRATA_HIP_GFX906)
 #include "q8_1_il.cuh"
@@ -5081,6 +5083,23 @@ static bool dense_i8_tc_q8_only_allow(int ggml_type, int n_out, int ncols) {
 
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream) {
+#if !defined(__HIPCC__)
+    // 0.000000-ULP exact CUDA path under STRATA_KQP_CUDA=1 / STRATA_KQP_PARALLEL=1 (EXACT):
+    // handles Q8_0 (dense/trunk/HC) and Q6_K (LM head) across T=8..128 bit-identically to T=1 DP4A.
+    const bool kqp_exact = strata::core::kqp_cuda_exact() || strata::core::kqp_parallel_exact();
+    if (kqp_exact) {
+        if (n_out >= 256 && ncols >= 8 && ncols <= 128 &&
+            (ggml_type == 8 || ggml_type == 14) && dense_i8_tc_decode_enabled()) {
+            const int8_t* qs = nullptr;
+            const bool inplace = ggml_type == 8 && native_q8_0_packed_lookup(weights, &qs, nullptr, nullptr, nullptr) &&
+                                 qs == weights;
+            if (!inplace && dense_i8_tc_mmvq_exact_cuda(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
+                strata::dispatch::kernel(strata::dispatch::kDense, 30, ggml_type, n_in, n_out, ncols);
+                return;
+            }
+        }
+    } else
+#endif
     // Clean-room MIT coalesced INT8 Tensor Core path (sm_80+: RTX 3090 & RTX 5090):
     // Evaluates T >= min_t (default 3; STRATA_DENSE_I8_TC=0 disables; STRATA_DENSE_I8_TC_MIN_T overrides)
     // up to T=16 in a single coalesced smem-staged weight pass using mma.m16n8k32/k16.
