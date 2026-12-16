@@ -125,6 +125,9 @@ public:
     };
     /// Enable the single-card optimizations after loading the pack, before capturing a draft.
     void configure_qwen4(bool resident, bool allow_tree);
+    /// Choose the graph for this request. Greedy tree verification alone
+    /// can use a different set of draft candidates.
+    void use_greedy_tree(bool enabled) { greedy_graph_ = enabled && (screen_ || weight_history_); }
     bool device_tree_enabled() const { return tree_cut_ >= 0; }
     Proposal tree_plan() const;
     int kv_heads() const { return NKV_; }
@@ -146,6 +149,10 @@ private:
     };
     static constexpr int kPromptRows = 128;
     void prepare_q4_panels();
+    void prepare_screen();
+    dpct::experimental::command_graph_exec_ptr& draft_graph(int drafts, int n, bool defer_head);
+    uint8_t* screen_ = nullptr;
+    bool greedy_graph_ = false, weight_history_ = false;
     uint8_t* q4_panels_ = nullptr;
     bool use_panels_ = false;
     bool prompt_tiles_ = false;
@@ -223,6 +230,7 @@ private:
     float *logits_ = nullptr, *topval_ = nullptr, *hsel_ = nullptr;
     int32_t* toptok_ = nullptr;
     uint32_t* topscratch_ = nullptr;
+    dpct::experimental::command_graph_exec_ptr exec_greedy_[kRows + 1] = {};
     dpct::experimental::command_graph_exec_ptr exec_[kDrafts + 1][kRows + 1] = {};
     dpct::experimental::command_graph_exec_ptr exec_without_head_[kDrafts + 1][kRows + 1] = {};
     using BatchKey = std::array<std::tuple<std::uintptr_t, int, int>, kBatchSlots>;

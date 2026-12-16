@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include "../kernels/qwen4_output_prefetch.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 #include "strata/sycl_queue.hpp"
 #include "strata/kprof.hpp"
@@ -14,22 +15,47 @@ struct Q81 {
 };
 static_assert(sizeof(Q81) == 36);
 
-// The convolution is independent for each flat row once the three preceding
-// rows are looked up by parent. Negative indices extend into the saved history.
-inline void conv(sycl::queue* queue, const float* hist, const float* qkv, const float* w, float* h, const int32_t* parents, int rows,
-                 float eps) {
+// The previous three rows come from the parent chain or the linear prefix.
+// For a paired Battlemage verification window, start reading the recurrent state
+// while the convolution and Q/K normalization are in flight.
+template <bool Tree, bool Prefetch>
+inline void conv_impl(sycl::queue* queue, const float* state, const float* hist, const float* qkv, const float* w,
+                      float* h, const int32_t* parents, int rows, float eps) {
     constexpr int S = state_size, C = channels;
     strata::kprof::kp(queue, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& cgh) {
         sycl::local_accessor<float, 1> part(4, cgh);
         cgh.parallel_for(sycl::nd_range<1>{size_t(rows) * C, S}, [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
             const int t = it.get_group_linear_id() / (C / S), head = it.get_group_linear_id() % (C / S);
             const int lane = it.get_local_linear_id(), c = head * S + lane;
-            int a = parents[t];
+            if constexpr (Prefetch) {
+                // The state update uses one group per value head. Fetch the
+                // first six heads of each row in contiguous 64-byte lines.
+                namespace xp = sycl::ext::oneapi::experimental;
+                constexpr size_t line = 64 / sizeof(float);
+                constexpr size_t row_lines = value_heads * S / line;
+                constexpr size_t workers = 64, lines = 6 * S / line;
+                static_assert(S % line == 0 && lines <= workers && lines <= row_lines);
+                const size_t index = it.get_global_linear_id();
+                const size_t col = index % workers;
+                if (index < S * workers && col < lines) {
+                    const size_t offset = (index / workers * row_lines + col) * line;
+                    xp::prefetch(state + offset, size_t(1), xp::properties{xp::prefetch_hint_L2});
+                }
+            }
             float win[3];
+            if constexpr (Tree) {
+                int a = parents[t];
 #pragma unroll
-            for (int j = 2; j >= 0; --j) {
-                win[j] = a >= 0 ? qkv[size_t(a) * C + c] : hist[c * 3 + 3 + a];
-                a = a >= 0 ? parents[a] : a - 1;
+                for (int j = 2; j >= 0; --j) {
+                    win[j] = a >= 0 ? qkv[size_t(a) * C + c] : hist[c * 3 + 3 + a];
+                    a = a >= 0 ? parents[a] : a - 1;
+                }
+            } else {
+#pragma unroll
+                for (int j = 0; j < 3; ++j) {
+                    const int src = t + j;
+                    win[j] = src < 3 ? hist[c * 3 + src] : qkv[size_t(src - 3) * C + c];
+                }
             }
             const float x = qkv[size_t(t) * C + c];
             const float sum = win[0] * w[c * 4] + win[1] * w[c * 4 + 1] + win[2] * w[c * 4 + 2] + x * w[c * 4 + 3];
@@ -49,6 +75,11 @@ inline void conv(sycl::queue* queue, const float* hist, const float* qkv, const 
     });
 }
 
+inline void conv(sycl::queue* queue, const float* hist, const float* qkv, const float* w, float* h,
+                 const int32_t* parents, int rows, float eps) {
+    conv_impl<true, false>(queue, nullptr, hist, qkv, w, h, parents, rows, eps);
+}
+
 inline float sum4(sycl::sub_group sg, float v) {
     const float p1 = sycl::permute_group_by_xor(sg, v, 4), p2 = sycl::permute_group_by_xor(sg, v, 8);
     const float p3 = sycl::permute_group_by_xor(sg, v, 12);
@@ -57,9 +88,10 @@ inline float sum4(sycl::sub_group sg, float v) {
 
 // Share the input state across all the nodes of one head, then apply
 // the updates along each parent chain.
-template <bool CacheInputs>
+template <bool CacheInputs, bool Prefetch>
 inline void step_shared_impl(sycl::queue* queue, const float* base, const float* h, const float* gate, const float* beta, const float* z,
-                             const float* gamma, float eps, float* y, void* q8, const int32_t* parents, int rows) {
+                             const float* gamma, float eps, float* y, void* q8, const int32_t* parents, int rows,
+                             const uint8_t* output_codes) {
     constexpr int S = state_size, H = value_heads, K = key_heads, C = channels, RPG = 32, WG = 512;
     auto* xq = static_cast<Q81*>(q8);
     strata::kprof::kp(queue, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& cgh) {
@@ -169,6 +201,7 @@ inline void step_shared_impl(sycl::queue* queue, const float* base, const float*
                     if (l == 0) squares[t * 4 + warp] = sq;
                 }
                 it.barrier(sycl::access::fence_space::local_space);
+                if constexpr (Prefetch) qwen4_output::prefetch<4096>(output_codes, it.get_global_linear_id());
                 if (t < rows) {
                     const int d = warp * 32 + l, j = t * 4;
                     const size_t idx = (size_t(t) * H + head) * S + d;
@@ -198,11 +231,16 @@ inline void step_shared_impl(sycl::queue* queue, const float* base, const float*
     });
 }
 inline void step_shared(sycl::queue* queue, const float* base, const float* h, const float* gate, const float* beta, const float* z,
-                        const float* gamma, float eps, float* y, void* q8, const int32_t* parents, int rows) {
-    if (rows >= 4)
-        step_shared_impl<true>(queue, base, h, gate, beta, z, gamma, eps, y, q8, parents, rows);
-    else
-        step_shared_impl<false>(queue, base, h, gate, beta, z, gamma, eps, y, q8, parents, rows);
+                        const float* gamma, float eps, float* y, void* q8, const int32_t* parents, int rows,
+                        const uint8_t* output_codes = nullptr) {
+    auto launch = [&]<bool Prefetch>() {
+        if (rows >= 4)
+            step_shared_impl<true, Prefetch>(queue, base, h, gate, beta, z, gamma, eps, y, q8, parents, rows, output_codes);
+        else
+            step_shared_impl<false, Prefetch>(queue, base, h, gate, beta, z, gamma, eps, y, q8, parents, rows, output_codes);
+    };
+    if (output_codes) launch.template operator()<true>();
+    else launch.template operator()<false>();
 }
 
 // For each column, read every winning row before overwriting any source.

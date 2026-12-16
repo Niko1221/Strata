@@ -2,10 +2,20 @@
 #include "b60_mtp_q8_cache.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
 #include "qwen4_moe_down.hpp"
+#include "qwen4_ple_window.hpp"
+#include "qwen4_qsa_prepare.hpp"
+#include "qwen4_output_prefetch.hpp"
+#include "../core/qwen4_tree_gdn.hpp"
+#include "qwen4_tree.hpp"
+#include "strata/kernels/native_qsa_indexer.hpp"
+#include "strata/kernels/qsa_select.hpp"
+#include "strata/kernels/kv_q8.hpp"
+#include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/native_router.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_qsa.hpp"
+#include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 
 #include <algorithm>
@@ -13,6 +23,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <new>
 #include <random>
 #include <vector>
 
@@ -35,6 +46,90 @@ static float projection_reference(const float* input, const uint16_t* weights) {
     float stripes[8];
     for (int i = 0; i < 8; ++i) stripes[i] = sum(partial + 32 * i, 32);
     return sum(stripes, 8);
+}
+
+// Check the active chunk data as well as the quantized output. Poison the
+// unused chunks and padding between rows to catch a tight stride by mistake.
+static bool check_qsa_merge(sycl::queue& q) {
+    constexpr int rows = 8, heads = 16, dim = 256, cells = 4096, pages = cells / 4;
+    constexpr int cap = 2051, elements = rows * heads * dim, pool_size = cells * 2 * dim;
+    const auto shape = k::qsa_real_shapes();
+    if (shape.n_head != heads || shape.n_head_kv != 2 || shape.head_dim != dim || shape.page_size != 4 ||
+        k::qsa_selection_width(cells, shape) != cap)
+        return false;
+    const size_t span = k::qsa_decode_attn_scratch_floats(cap, shape);
+    const size_t bytes = k::native_q8_1_bytes(heads * dim, rows);
+    std::vector<void*> allocations;
+    auto take = [&]<typename T>(size_t n) {
+        T* p = sycl::aligned_alloc_shared<T>(64, n, q);
+        if (!p) throw std::bad_alloc();
+        allocations.push_back(p);
+        return p;
+    };
+    auto* kv = take.operator()<int8_t>(2 * pool_size);
+    auto* scales = take.operator()<uint16_t>(2 * pool_size / 64);
+    auto* table = take.operator()<int32_t>(pages);
+    auto* query = take.operator()<float>(3 * elements);
+    auto* gate = query + elements;
+    auto* ids = take.operator()<int32_t>(rows * cap);
+    auto* steps = take.operator()<int32_t>(rows * k::kStepCount);
+    auto* attn = take.operator()<float>(elements);
+    auto* original = take.operator()<float>(rows * span + 32);
+    auto* fused = take.operator()<float>(rows * span + 32);
+    auto* ref = take.operator()<uint8_t>(bytes + 64);
+    auto* got = take.operator()<uint8_t>(bytes + 64);
+
+    std::mt19937 random(112);
+    for (int i = 0; i < 2 * pool_size; ++i) kv[i] = int(random() % 255) - 127;
+    for (int i = 0; i < 2 * pool_size / 64; ++i) scales[i] = uint16_t(0x2100 + random() % 1024);
+    for (int i = 0; i < 3 * elements; ++i) query[i] = (int(random() % 16384) - 8192) / 5203.f;
+    for (int i = 0; i < pages; ++i) table[i] = (i * 73 + 1) % pages;
+    table[0] = table[107] = -1;
+    constexpr int lengths[] = {cap, 2048, 65, 1, 63, 64, 2049, 385};
+    for (int t = 0; t < rows; ++t) {
+        const int count = lengths[t];
+        k::qsa_step_fill(steps + t * k::kStepCount, (t == 0 ? cells : count) - 1, shape);
+        for (int c = 0; c < cap; ++c) ids[t * cap + c] = c + (t == 0 ? 1024 : 0);
+        if (t >= 2) std::shuffle(ids + t * cap, ids + t * cap + count, random);
+    }
+    k::QsaAttnPools pool{};
+    pool.page_table = table;
+    pool.k_q = kv;
+    pool.v_q = kv + pool_size;
+    pool.k_scale = scales;
+    pool.v_scale = scales + pool_size / 64;
+    auto* panel = take.operator()<uint8_t>(k::qwen4_output::code_bytes);
+    q.memset(panel, 0x58, k::qwen4_output::code_bytes);
+    auto run = [&](int n, int limit, const uint8_t* codes = nullptr) {
+        return k::qwen4_qsa_gated(query, pool, ids, steps, limit, shape, fused, gate, got, n, &q, codes);
+    };
+    bool ok = !run(1, cap) && !run(rows, cap - 1);
+    const auto* values = pool.v_q;
+    pool.v_q = nullptr;
+    ok = ok && !run(rows, cap);
+    pool.v_q = values;
+    for (int n = 2; n <= rows && ok; ++n) {
+        const size_t scratch_bytes = (rows * span + 32) * sizeof(float);
+        q.memset(original, 0xff, scratch_bytes);
+        q.memset(fused, 0xff, scratch_bytes);
+        q.memset(ref, 0x5a, bytes + 64);
+        q.memset(got, 0x5a, bytes + 64);
+        k::qsa_decode_attn_batch(query, pool, ids, steps, cap, shape, original, attn, n, &q);
+        k::native_qsa_gate_quantize_q8_1(attn, gate, ref, heads, dim, n, &q);
+        const bool launched = run(n, cap);
+        q.wait_and_throw();
+        ok = launched && !std::memcmp(original, fused, scratch_bytes) && !std::memcmp(ref, got, bytes + 64);
+        if (ok) {
+            q.memset(fused, 0xff, scratch_bytes);
+            q.memset(got, 0x5a, bytes + 64);
+            const bool hinted = run(n, cap, panel);
+            q.wait_and_throw();
+            ok = hinted && !std::memcmp(original, fused, scratch_bytes) && !std::memcmp(ref, got, bytes + 64);
+        }
+        if (!ok) std::fprintf(stderr, "Qwen4 QSA chunk or gate mismatch at %d rows, stride %zu\n", n, span);
+    }
+    for (void* p : allocations) sycl::free(p, q);
+    return ok;
 }
 
 // Exercise a partial workgroup and more than one head/token. Check the FP16
@@ -303,12 +398,335 @@ static bool check_qsa_projections(sycl::queue& q) {
     return same;
 }
 
+// Verification uses in-order kernels. Only compare the host views once all
+// dependent commands have completed, including writes to the snapshot slots.
+struct WindowBuffers {
+    sycl::queue& q;
+    std::vector<void*> storage;
+
+    template <class T = float> T* take(size_t n) {
+        auto* p = sycl::aligned_alloc_shared<T>(64, n, q);
+        if (!p) throw std::bad_alloc();
+        storage.push_back(p);
+        return p;
+    }
+    ~WindowBuffers() {
+        q.wait();
+        for (auto* p : storage) sycl::free(p, q);
+    }
+};
+
+// Both GDN paths read the same initial recurrent state. A weight
+// hint must leave the guarded outputs, including every Q8 scale, intact.
+static bool check_gdn_output_hint(sycl::queue& q) {
+    constexpr int rows = 8, width = 4096, channels = 8192, heads = 32;
+    WindowBuffers b{q, {}};
+    auto* panel = b.take<uint8_t>(k::qwen4_output::code_bytes);
+    q.memset(panel, 0x58, k::qwen4_output::code_bytes);
+    std::mt19937 rng(8137);
+    auto data = [&](int count) {
+        auto* p = b.take(count);
+        for (int i = 0; i < count; i++) p[i] = float(int(rng() % 2049) - 1024) * 0x1p-14f;
+        return p;
+    };
+    auto* state = data(width * 128);
+    auto* h = data(rows * channels);
+    auto* gate = data(rows * heads);
+    auto* beta = data(rows * heads);
+    auto* z = data(rows * width);
+    auto* gamma = data(128);
+    auto* parents = b.take<int32_t>(rows);
+    for (int i = 0; i < rows; ++i) parents[i] = i == 0 ? -1 : (i - 1) / 2;
+    // Verify all rows and the unrequested tail, for both linear and tree histories.
+    auto* history = data(channels * 3);
+    auto* qkv = data(rows * channels);
+    auto* filter = data(channels * 4);
+    constexpr size_t elements = rows * channels + 16;
+    auto* expected = b.take(elements);
+    auto* actual = b.take(elements);
+    for (int n = 2; n <= rows; ++n) {
+        for (bool tree : {false, true}) {
+            q.memset(expected, 0x5a, elements * sizeof(float));
+            q.memset(actual, 0x5a, elements * sizeof(float));
+            if (tree) {
+                k::qwen_tree_gdn::conv(&q, history, qkv, filter, expected, parents, n, 1.e-6f);
+                k::qwen_tree_gdn::conv_impl<true, true>(&q, state, history, qkv, filter, actual, parents, n, 1.e-6f);
+            } else {
+                k::gdn_conv_l2_multi(history, qkv, filter, expected, channels, heads, 1.e-6f, n, &q);
+                k::qwen_tree_gdn::conv_impl<false, true>(&q, state, history, qkv, filter, actual, nullptr, n, 1.e-6f);
+            }
+            q.wait_and_throw();
+            if (std::memcmp(expected, actual, elements * sizeof(float))) {
+                std::fprintf(stderr, "GDN convolution differs with state prefetch, %d rows, tree=%d\n", n, int(tree));
+                return false;
+            }
+        }
+    }
+    const size_t bytes = k::native_q8_1_bytes(width, rows) + 64;
+    auto* x = b.take<uint8_t>(bytes * 2);
+    constexpr size_t count = rows * width + 16;
+    auto* y = b.take(count * 2);
+    for (int n = 2; n <= rows; ++n)
+        for (bool tree : {false, true}) {
+            q.memset(x, 0xa5, 2 * bytes);
+            q.memset(y, 0x5a, 2 * count * sizeof(float));
+            for (int arm = 0; arm < 2; ++arm) {
+                auto* dest = y + arm * count;
+                auto* im = x + arm * bytes;
+                const auto* codes = arm ? panel : nullptr;
+                if (tree) {
+                    k::qwen_tree_gdn::step_shared(&q, state, h, gate, beta, z, gamma, 1.e-6f, dest, im, parents, n,
+                                                  codes);
+                } else if (!k::gdn_try_qwen4_readonly_norm(state, h, channels, gate, beta, z, gamma, 1.e-6f, dest, 16,
+                                                           heads, n, &q, im, codes))
+                    return false;
+            }
+            q.wait_and_throw();
+            if (std::memcmp(x, x + bytes, bytes) || std::memcmp(y, y + count, count * sizeof(float))) {
+                std::fprintf(stderr, "GDN output differs with hints, %d rows, tree=%d\n", n, int(tree));
+                return false;
+            }
+        }
+    return true;
+}
+
+static bool check_qsa_prepare(sycl::queue& q) {
+    constexpr int tokens = 8, cells = 32, pool = 2 * cells * 256, index = 4 * 128;
+    WindowBuffers b{q, {}};
+    auto* qg = b.take(tokens * 8192);
+    auto* input = b.take(tokens * index);
+    auto* kv = b.take(tokens * 1024);
+    auto* rotated = b.take(tokens * 512);
+    auto* gamma = b.take(256 + 256 + 128);
+    auto* tail = b.take(3 * 128);
+    auto* slots = b.take<int32_t>(tokens * k::kStepCount);
+    auto* pos = b.take<int32_t>(tokens * 16);
+    auto* table = b.take<int32_t>(cells / 4);
+    std::mt19937 rng(5473);
+    auto fill = [&](float* p, int n) {
+        for (int j = 0; j < n; ++j) p[j] = float(int(rng() % 65537) - 32768) / 8192.f;
+    };
+    fill(qg, tokens * 8192);
+    fill(input, tokens * index);
+    fill(kv, tokens * 1024);
+    fill(gamma, 640);
+    fill(tail, 384);
+    for (int i = 0; i < cells / 4; ++i) table[i] = i == 2 ? -1 : (5 * i + 3) % 8;
+    for (int i = 0; i < 16 * tokens; ++i) pos[i] = 4092 + i / 16;
+    const auto shape = k::qsa_real_shapes();
+    const k::RopeScaling rope{};
+    constexpr float eps = 1e-6f;
+    constexpr size_t floats = tokens * (4096 + index) + 384;
+    constexpr size_t bytes = 2 * pool + 2 * pool / 64 * sizeof(uint16_t);
+    auto* ref = b.take(floats);
+    auto* got = b.take(floats);
+    auto* a = b.take<int8_t>(bytes);
+    auto* c = b.take<int8_t>(bytes);
+    constexpr int dim = 128, blocks = 1030;
+    auto* raw = b.take(tokens * dim);
+    auto* steps = b.take<int32_t>(tokens * k::kStepCount);
+    auto* parents = b.take<int32_t>(tokens);
+    auto* prefix = b.take(blocks * dim);
+    auto* dead = b.take(dim);
+    auto* overlay = b.take(tokens * 2 * dim);
+    auto* expected = b.take(tokens * blocks);
+    auto* scores = b.take(tokens * blocks);
+    fill(raw, tokens * dim);
+    fill(prefix, blocks * dim);
+    fill(dead, dim);
+    for (int n = 2; n <= tokens; ++n) {
+        const int step = n % 2 ? 1 : k::kStepCount;
+        for (int t = 0; t < n; ++t) slots[t * step] = (t * 5 + 3) % cells;
+        for (auto* p : {ref, got}) {
+            std::memset(p, 0x69, floats * sizeof(float));
+            std::memcpy(p, input, tokens * index * sizeof(float));
+        }
+        for (auto* p : {a, c}) std::memset(p, 0x69, bytes);
+        auto* as = reinterpret_cast<uint16_t*>(a + 2 * pool);
+        auto* cs = reinterpret_cast<uint16_t*>(c + 2 * pool);
+        auto* v = kv + tokens * 512;
+        k::native_qsa_rms_norm_rope(kv, 256, gamma + 256, rotated, 2 * n, 256, 64, eps, rope, pos, &q);
+        k::kv_append_q8_steps(a, a + pool, as, as + pool / 64, table, slots, step, rotated, v, 512, n, shape, &q,
+                              nullptr);
+        k::native_qsa_rms_norm_rope(qg, 512, gamma, ref + tokens * index, 16 * n, 256, 64, eps, rope, pos, &q);
+        k::native_qsa_rms_norm_rope(ref, 128, gamma + 512, ref, 4 * n, 128, 64, eps, rope, pos, &q);
+        q.memcpy(ref + floats - 384, tail, 384 * sizeof(float));
+        const k::qwen4_stage::Rows rows{qg, kv, v, got + tokens * index, got, gamma, gamma + 256, gamma + 512,
+                                        pos, pos, pos, slots, step, table, c, c + pool, cs, cs + pool / 64,
+                                        tail, got + floats - 384};
+        k::qwen4_stage::prepare(&q, n, rows, rope, eps);
+        q.wait_and_throw();
+        if (std::memcmp(ref, got, floats * sizeof(float)) || std::memcmp(a, c, bytes)) {
+            std::fprintf(stderr, "QSA preparation mismatch with %d rows\n", n);
+            return false;
+        }
+
+        // Append each ancestry independently. The last two rows are
+        // siblings, so they share a depth but may finish different keys.
+        const int root = 4095 - (n - 2) % 4;
+        k::QsaScoreRows view{};
+        view.n = n;
+        WindowBuffers scratch{q, {}};
+        for (int t = 0; t < n; ++t) {
+            parents[t] = t == n - 1 && t > 1 ? t - 2 : t - 1;
+            const int p = t ? steps[parents[t] * k::kStepCount + k::kStepPos] + 1 : root;
+            auto* st = steps + t * k::kStepCount;
+            st[k::kStepPos] = p;
+            st[k::kStepNKv] = p + 1;
+            st[k::kStepNBid] = (p + 1) / 4;
+            st[k::kStepWidth] = k::qsa_selection_width(p + 1, shape);
+        }
+        for (int t = 0; t < n; ++t) {
+            const int count = steps[t * k::kStepCount + k::kStepPos] + 1 - root;
+            auto* path = scratch.take(count * dim);
+            auto* seq = scratch.take<int32_t>(count);
+            for (int j = count - 1, node = t; j >= 0; --j, node = parents[node]) {
+                seq[j] = root + j;
+                std::copy_n(raw + dim * node, dim, path + dim * j);
+            }
+            k::QsaIndexerBuffers state{scratch.take(384), dead, scratch.take(blocks * dim), scratch.take<int32_t>(1)};
+            std::copy_n(tail, 384, state.tail);
+            std::copy_n(prefix, blocks * dim, state.pooled);
+            view.pooled[t] = state.pooled;
+            view.dead[t] = dead;
+            k::native_qsa_indexer_append_steps(path, seq, 1, count, 0, gamma + 512, eps, state, shape, 4 * blocks, rope, &q);
+        }
+        k::qsa_block_scores_rows(view, ref, steps, n, blocks, shape, expected, &q);
+        q.memcpy(got, input, tokens * index * sizeof(float));
+        k::qwen4_stage::prepare(&q, n, rows, rope, eps, k::qwen4_stage::Branch{raw, gamma + 512, steps, parents, overlay});
+        k::qwen4_tree_scores(prefix, dead, overlay, got, steps, n, blocks, scores, &q);
+        q.wait_and_throw();
+        if (std::memcmp(ref, got, floats * sizeof(float)) || std::memcmp(a, c, bytes)) {
+            std::fprintf(stderr, "QSA branch preparation mismatch with %d rows\n", n);
+            return false;
+        }
+        for (int t = 0; t < n; ++t) {
+            const int end = steps[t * k::kStepCount + k::kStepNBid];
+            const auto* blocks_ref = view.pooled[t] + (root / 4) * dim;
+            if (std::memcmp(blocks_ref, overlay + 2 * t * dim, (end - root / 4) * dim * sizeof(float)) ||
+                std::memcmp(expected + t * blocks, scores + t * blocks, (end + 1) * sizeof(float))) {
+                std::fprintf(stderr, "QSA branch keys or scores mismatch at row %d of %d\n", t, n);
+                return false;
+            }
+        }
+
+        // Check the whole mutable index, including unused tail slots, the
+        // initial spare and the pre-append snapshot used for rollback.
+        constexpr int entries = (cells / 4 + 1) * dim, words = 4 * dim + entries;
+        auto* serial = scratch.take(words);
+        auto* linear = scratch.take(words);
+        auto* last = scratch.take<int32_t>(2);
+        for (int start : {0, 1, 2, 3, 4, 7, cells - n}) {
+            for (int t = 0; t < n; ++t) slots[t * step] = start + t;
+            for (auto* p : {serial, linear}) {
+                std::copy_n(tail, 3 * dim, p);
+                std::copy_n(dead, dim, p + 3 * dim);
+                std::copy_n(prefix, entries, p + 4 * dim);
+            }
+            last[0] = last[1] = -1;
+            std::copy_n(input, tokens * index, got);
+            std::memset(got + floats - 384, 0x69, 384 * sizeof(float));
+            k::QsaIndexerBuffers prior{serial, serial + 3 * dim, serial + 4 * dim, last};
+            k::native_qsa_indexer_append_steps(raw, slots, step, n, 0, gamma + 512, eps, prior, shape, cells, rope, &q);
+            auto current = rows;
+            current.before = linear;
+            k::qwen4_stage::Linear state{raw, gamma + 512, linear, linear + 3 * dim, linear + 4 * dim, last + 1, cells};
+            k::qwen4_stage::prepare(&q, n, current, rope, eps, state);
+            q.wait_and_throw();
+            if (std::memcmp(serial, linear, words * sizeof(float)) || last[0] != last[1] ||
+                std::memcmp(tail, current.snapshot, 384 * sizeof(float))) {
+                std::fprintf(stderr, "QSA linear index mismatch at position %d with %d rows\n", start, n);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static bool check_ple_window(sycl::queue& q) {
+    constexpr int N = 2048, C = 4 * N, T = 8, H = C * 9;
+    WindowBuffers b{q, {}};
+    std::mt19937 rng(762);
+    auto values = [&](int n) {
+        auto* p = b.take(n);
+        for (int i = 0; i < n; ++i) p[i] = float(int(rng() % 4097) - 2048) / 1024.f;
+        return p;
+    };
+    auto* x = values(N * T);
+    auto* r = values(C * T);
+    auto* state = values(H);
+    auto* gamma = values(3 * C);
+    auto* w = b.take<uint16_t>((C + N) * N);
+    auto* filter = b.take<uint16_t>(4 * C);
+    for (int i = 0; i < (C + N) * N; ++i) w[i] = uint16_t((rng() & 0x8000u) | (0x3900u + rng() % 1024));
+    for (int i = 0; i < 4 * C; ++i) filter[i] = uint16_t((rng() & 0x8000u) | (0x3000u + rng() % 2048));
+    k::PleWeights p{};
+    p.key_bf16 = w;
+    p.value_bf16 = w + C * N;
+    p.conv1d_f16 = filter;
+    p.norm_key = gamma;
+    p.norm_query = gamma + C;
+    p.norm_conv = gamma + C * 2;
+    auto* parent = b.take<int32_t>(T);
+    for (int t = 0; t < T; ++t) parent[t] = t ? (t - 1) / 2 : -1;
+    auto* scratch = b.take<uint8_t>(k::ple_block_scratch_bytes());
+    auto* kref = b.take(C * T);
+    auto* vref = b.take(N * T);
+    auto* keys = b.take(C * T);
+    auto* val = b.take(N * T);
+    auto* norm = b.take(C * T);
+    constexpr size_t words = C * T + H * (1 + T);
+    auto* ref = b.take(words);
+    auto* got = b.take(words);
+    for (int n = 2; n <= T; ++n) {
+        k::bf16_gemv_fp32_mmvf_multi(x, N, p.key_bf16, kref, C, N, C, n, &q);
+        k::bf16_gemv_fp32_mmvf_multi(x, N, p.value_bf16, vref, N, N, N, n, &q);
+        k::ple_window::project_rows(q, n, x, p, keys, val);
+        q.wait_and_throw();
+        if (std::memcmp(keys, kref, n * C * 4) || std::memcmp(val, vref, n * N * 4)) {
+            std::fprintf(stderr, "PLE projection mismatch with %d rows\n", n);
+            return false;
+        }
+        for (bool tree : {false, true}) {
+            std::memcpy(keys, kref, n * C * 4);
+            std::memcpy(ref, r, C * T * 4);
+            auto* live = ref + C * T;
+            auto* snapshots = live + H;
+            std::memcpy(live, state, H * 4);
+            std::memset(snapshots, 0xa5, H * T * 4);
+            std::memcpy(got, ref, words * 4);
+            for (int t = 0; t < n; ++t) {
+                auto* dst = snapshots + t * H;
+                auto* prev = live;
+                if (tree) {
+                    q.memcpy(dst, t ? snapshots + parent[t] * H : live, H * 4);
+                    prev = dst;
+                }
+                k::PleOut out{};
+                out.normalized = norm + t * C;
+                out.result = ref + t * C;
+                k::ple_block_projected(kref + t * C, vref + t * N, out.result, prev, p, out, scratch, &q);
+                k::ple_history_advance(prev, out.normalized, &q);
+                if (!tree) q.memcpy(dst, live, H * 4);
+            }
+            k::ple_window::apply(q, n, keys, val, got, got + C * T, got + C * T + H, tree ? parent : nullptr, p);
+            q.wait_and_throw();
+            if (std::memcmp(got, ref, words * 4) || std::memcmp(norm, keys, n * C * 4)) {
+                std::fprintf(stderr, "PLE result or history mismatch with %d rows, tree=%d\n", n, int(tree));
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 int main() {
     auto& q = dpct::get_in_order_queue();
     if (!strata::qwen4_bmg::verify(q.get_device())) return 77;
     strata::qwen4_bmg::resident_serving.store(true, std::memory_order_relaxed);
 
-    if (!check_qsa_projections(q)) return 1;
+    if (!check_qsa_prepare(q) || !check_ple_window(q) || !check_gdn_output_hint(q)) return 1;
+    if (!check_qsa_projections(q) || !check_qsa_merge(q)) return 1;
     if (!check_q8_soa(q, 4096, 2048) || !check_q8_soa(q, 2048, 8192) || !check_q8_soa(q, 2048, 512)) return 1;
 
     // An odd output width also exercises the last partially occupied workgroup.

@@ -86,7 +86,20 @@ inline bool pack_hc_up(const uint16_t* bf16, uint8_t* packed) {
 
 namespace strata::kernels {
 struct FusedGrArgs;
+struct Qwen4GdnQ5Input;
+// A caller can lend the verifier's existing projection scratch for this
+// read only. A fallback leaves the ordinary conversion responsible for it.
+struct HcGdnOutput {
+    Qwen4GdnQ5Input* buffer = nullptr;
+    bool prepared = false;
+};
+// The two Q6 encodings store identical coefficients and scales.
+enum class HcUpLayout { Default, Q6Rows, Q6Columns };
+HcUpLayout qwen4_hc_q6_layout(bool single_slot_dflash2);
+// next_weights, when supplied by the resident Battlemage verifier, starts an
+// aligned region of at least 512 KiB in the following projection.
 bool fused_gr_read_multi_packed(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
                                 unsigned long long* stamp_buf, int stamp_i0, const uint8_t* packed_up,
-                                const uint8_t* packed_down = nullptr, bool q6_up = false, bool q8_down = false);
+                                const uint8_t* packed_down = nullptr, HcUpLayout layout = HcUpLayout::Default,
+                                bool q8_down = false, HcGdnOutput* gdn = nullptr, const uint8_t* next_weights = nullptr);
 } // namespace strata::kernels

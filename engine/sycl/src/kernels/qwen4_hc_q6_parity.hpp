@@ -1,6 +1,8 @@
 #pragma once
 #include "../qwen4_bmg.hpp"
 #include "../qwen4_hc.hpp"
+#include "qwen4_gdn_q5.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 #include "../qwen4_hc_up_q6.hpp"
 #include "../qwen4_hc_down_q8.hpp"
 #include "strata/artifact/gguf_reader.hpp"
@@ -58,12 +60,14 @@ inline int qwen4_hc_q6_parity(const std::filesystem::path& pack, const char* q8_
     };
     auto f32 = [&](int count) { return allocate.template operator()<float>(count); };
     auto u16 = [&](int count) { return allocate.template operator()<uint16_t>(count); };
-    std::vector<uint8_t> host_packed(gguf ? hc_down_inject_q8_bytes : hc_up_elements);
+    std::vector<uint8_t> host_packed(hc_down_inject_q8_bytes);
     std::vector<uint16_t> host_down(LR * D), host_up(D * LR), host_inject(HC * D);
     std::vector<float> host_norm(D);
     auto* packed = allocate.template operator()<uint8_t>(host_packed.size());
-    std::vector<uint8_t> host_q6(gguf ? hc_up_elements : 0);
-    auto* q6 = gguf ? allocate.template operator()<uint8_t>(host_q6.size()) : nullptr;
+    std::vector<uint8_t> host_q6(hc_up_elements);
+    auto* q6 = allocate.template operator()<uint8_t>(host_q6.size());
+    std::vector<uint8_t> host_columns(hc_up_elements);
+    auto* columns = allocate.template operator()<uint8_t>(host_columns.size());
     auto *wd = u16(LR * D), *wu = u16(D * LR), *wi = u16(HC * D);
     auto *wn = f32(D), *R = f32(M * D), *bo = f32(M * N), *inj = f32(M * HC), *xn = f32(M * D);
     std::mt19937 random(20261207);
@@ -75,13 +79,18 @@ inline int qwen4_hc_q6_parity(const std::filesystem::path& pack, const char* q8_
     constexpr size_t row_words = LR + 2 * HC + N + D;
     float *ref = f32(M * row_words), *got = f32(M * row_words);
     auto *ref_q8 = allocate.template operator()<uint8_t>(M * qbytes), *got_q8 = allocate.template operator()<uint8_t>(M * qbytes);
+    auto* stage = allocate.template operator()<Qwen4GdnQ5Input>(M + 1);
+    auto* reference = allocate.template operator()<Qwen4GdnQ5Input>(M);
+    constexpr size_t prepared_bytes = sizeof(Qwen4GdnQ5Input);
+    std::vector<uint8_t> actual_stage((M + 1) * prepared_bytes), expected_stage((M + 1) * prepared_bytes, 0xa5);
+    int checked_stage = 0;
     std::vector<float> host_ref(M * row_words), host_got(M * row_words);
     std::vector<uint8_t> host_ref_q8(M * qbytes), host_got_q8(M * qbytes);
     uint16_t rejected[16]{0x3f80, 0x3b80};
     uint8_t scratch[16];
     float scale;
     if (fit_hc_up_q6(rejected, scratch, scale)) throw std::runtime_error("inconsistent scale was accepted");
-    int checked = 0;
+    int checked = 0, paired_banks = 0;
     for (int bank = 0; bank < 16; ++bank) {
         const std::string p = "blk." + std::to_string(bank / 2) + (bank % 2 ? ".hc_ffn_" : ".hc_attn_");
         load(p + "up.weight", host_up);
@@ -106,8 +115,17 @@ inline int qwen4_hc_q6_parity(const std::filesystem::path& pack, const char* q8_
             check_down(p + "down.weight", host_down.data(), hc_up_elements, host_packed.data());
             check_down(p + "inject.weight", host_inject.data(), hc_inject_elements,
                        host_packed.data() + hc_q8_bytes(hc_up_elements));
-        } else if (!pack_hc_up_q6(host_up.data(), hc_up_elements, host_packed.data()))
-            throw std::runtime_error("HC pack rejected " + p);
+        }
+        // A BF16-only pack may also admit lossless Q8 down and injection
+        // weights. Exercise the paired tile in that case, with no shard.
+        const bool q6_ok = pack_hc_up_q6(host_up.data(), hc_up_elements, host_q6.data());
+        if (!gguf && !q6_ok) throw std::runtime_error("HC pack rejected " + p);
+        const bool q8_ok = gguf ||
+            (pack_hc_down_q8(host_down.data(), hc_up_elements, nullptr, host_packed.data()) &&
+             pack_hc_down_q8(host_inject.data(), hc_inject_elements, nullptr,
+                             host_packed.data() + hc_q8_bytes(hc_up_elements)));
+        const bool paired = q6_ok && q8_ok;
+        paired_banks += paired;
         if (bank == 0) {
             std::fprintf(stderr, "%s: first weight bank read and packed on host\n", name);
             q.memcpy(R, host_r.data(), host_r.size() * sizeof(float));
@@ -118,14 +136,17 @@ inline int qwen4_hc_q6_parity(const std::filesystem::path& pack, const char* q8_
         q.memcpy(wd, host_down.data(), host_down.size() * sizeof(uint16_t));
         q.memcpy(wi, host_inject.data(), host_inject.size() * sizeof(uint16_t));
         q.memcpy(wn, host_norm.data(), host_norm.size() * sizeof(float));
-        // A Q8 down-only pack may lack a lossless Q6 up representation.
-        const bool paired = gguf && pack_hc_up_q6(host_up.data(), hc_up_elements, host_q6.data());
-        if (paired) q.memcpy(q6, host_q6.data(), host_q6.size());
-        q.memcpy(packed, host_packed.data(), host_packed.size());
+        if (q6_ok) q.memcpy(q6, host_q6.data(), host_q6.size());
+        if (paired) {
+            if (!pack_hc_up_q6(host_up.data(), hc_up_elements, host_columns.data(), true))
+                throw std::runtime_error("HC column pack rejected " + p);
+            q.memcpy(columns, host_columns.data(), host_columns.size());
+        }
+        if (q8_ok) q.memcpy(packed, host_packed.data(), host_packed.size());
         q.wait_and_throw();
         if (bank == 0) std::fprintf(stderr, "%s: first weight bank uploaded to device\n", name);
         for (int n = 1; n <= M; ++n) for (bool apply : {false, true}) for (bool quant : {false, true}) {
-            for (int mode = 0; mode < (paired ? 4 : 3); ++mode) {
+            for (int mode = 0; mode < (paired ? 6 : 3); ++mode) {
                 float* output = mode ? got : ref;
                 auto* q8 = mode ? got_q8 : ref_q8;
                 q.memset(output, mode ? 0x3c : 0x38, n * row_words * sizeof(float));
@@ -148,9 +169,31 @@ inline int qwen4_hc_q6_parity(const std::filesystem::path& pack, const char* q8_
                     }
                     a.q8_mixed = quant ? q8 + t * qbytes : nullptr;
                 }
+                const bool use_q6 = mode >= 3 || (mode && !gguf);
+                const bool use_q8 = mode >= 3 || (mode && gguf);
+                const auto layout = mode >= 4 ? HcUpLayout::Q6Columns : use_q6 ? HcUpLayout::Q6Rows : HcUpLayout::Default;
+                HcGdnOutput gdn;
+                if (mode >= 4 && !apply && quant) {
+                    gdn.buffer = qwen4_gdn_q5_buffer(q8, stage, M * prepared_bytes, N, 8192, 4096, n, &q);
+                    q.memset(stage, 0xa5, (M + 1) * prepared_bytes);
+                }
+                // A separate resident matrix exercises the Battlemage prefetch
+                // specialization without changing any arithmetic input.
+                const auto* next = mode == 5 ? reinterpret_cast<const uint8_t*>(wd) : nullptr;
                 const bool produced = fused_gr_read_multi_packed(args, n, xn, &q, nullptr, 0,
-                    mode == 3 ? q6 : (mode && !gguf ? packed : nullptr), mode && gguf ? packed : nullptr,
-                    mode == 3 || (mode && !gguf), mode && gguf);
+                    mode >= 4 ? columns : use_q6 ? q6 : nullptr, use_q8 ? packed : nullptr, layout, use_q8, &gdn, next);
+                if (gdn.prepared) {
+                    if (n < 2 || !gdn.buffer || !produced ||
+                        !native_qwen4_prepare_gdn_q5(q8, reference, M * prepared_bytes, N, 8192, 4096, n, &q))
+                        throw std::runtime_error("unexpected HC to GDN dispatch");
+                    q.memcpy(expected_stage.data(), reference, n * prepared_bytes);
+                    q.memcpy(actual_stage.data(), stage, (n + 1) * prepared_bytes).wait_and_throw();
+                    if (std::memcmp(actual_stage.data(), expected_stage.data(), n * prepared_bytes) ||
+                        !std::all_of(actual_stage.begin() + n * prepared_bytes, actual_stage.begin() + (n + 1) * prepared_bytes,
+                                     [](uint8_t b) { return b == 0xa5; }))
+                        throw std::runtime_error("prepared GDN input or guard mismatch for " + p + " rows=" + std::to_string(n));
+                    ++checked_stage;
+                }
                 if (produced != quant) {
                     std::fprintf(stderr, "%s format mismatch %s rows=%d apply=%d quant=%d layout=%d\n", name, p.c_str(), n, apply, quant, mode);
                     return 1;
@@ -184,7 +227,9 @@ inline int qwen4_hc_q6_parity(const std::filesystem::path& pack, const char* q8_
             }
         }
     }
+    std::printf("%s: %d prepared GDN inputs match the Q8_1 conversion and keep their guards\n", name, checked_stage);
     for (void* ptr : buffers) sycl::free(ptr, q);
-    std::printf("%s: %d real-weight cases match the original BF16 projections\n", name, checked);
+    std::printf("%s: %d real-weight cases match the original BF16 projections (%d paired banks)\n",
+                name, checked, paired_banks);
     return 0;
 }

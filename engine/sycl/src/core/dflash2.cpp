@@ -6,9 +6,12 @@
 #include "strata/core/dflash2.hpp"
 #include "../qwen4_bmg.hpp"
 #include "../kernels/qwen4_tree.hpp"
+#include "../kernels/qwen4_draft_paths.hpp"
 #include "strata/core/dflash2_attention_mode.hpp"
 
 #include "strata/core/native_head.hpp"
+#include "strata/core/expert_cache.hpp"
+#include "../kernels/qwen4_draft_head.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/weights.hpp"
@@ -70,6 +73,7 @@ Dflash2Drafter::~Dflash2Drafter() try {
         for (auto& graph : by_rows) delete graph;
     for (auto& by_rows : exec_without_head_)
         for (auto& graph : by_rows) delete graph;
+    for (auto graph : exec_greedy_) delete graph;
     auto fr = [&](void* p) { if (p) sycl::free(p, *cs_); };
     if (!shared_weights_) {
         fr(blob_);
@@ -77,6 +81,7 @@ Dflash2Drafter::~Dflash2Drafter() try {
         fr(dvocab_);
         fr(dhead_);
     }
+    fr(screen_);
     fr(q4_panels_);
     fr(slab_);   // every work buffer, the rings and the rebuild scratch live in the slab
     fr(logits_);
@@ -564,6 +569,8 @@ bool Dflash2Drafter::record_blocks(std::span<Dflash2Drafter*> slots, std::span<c
         const int B = short_block ? 4 : kRows;
         const int cstride = conv_stride();
         const int chalf = cstride / 2;
+        const bool hint_mlp = slots.size() == 1 && q4_panels_ && B == 8 && N_ == 2048 && I_ == 6144 &&
+                              group_ == 16 && qwen4_bmg::is_battlemage(cs_->get_device());
         auto each = [&](auto&& step) {
             for (size_t i = 0; i < slots.size(); ++i) step(*slots[i], drafts[i]);
         };
@@ -596,6 +603,11 @@ bool Dflash2Drafter::record_blocks(std::span<Dflash2Drafter*> slots, std::span<c
                                               d.tag_, d.d_meta_ + 18);
                     return;
                 }
+                if (d.greedy_graph_ && d.weight_history_ && slots.size() == 1 && !defer_head && drafts.front() == kDrafts) {
+                    df2_qwen4_history(d.qn_, d.kring_[l], d.vring_[l], d.kblk_, d.v_, d.d_meta_ + 17, kRing,
+                                      d.part_, d.xqp_, d.xdp_, cs_, d.tag_, d.d_meta_ + 18);
+                    return;
+                }
                 df2_attention(d.qn_, d.kring_[l], d.vring_[l], d.kblk_, d.v_, d.d_meta_ + 17, kRing, window_,
                               NH_, NKV_, d.part_, d.xqp_, d.xdp_, cs_, d.tag_, d.d_meta_ + 18, causal_);
             });
@@ -605,13 +617,28 @@ bool Dflash2Drafter::record_blocks(std::span<Dflash2Drafter*> slots, std::span<c
                 df2_conv_rms_quant(d.o_, d.dyn_ + chalf, cstride, base_a + 2 * N_, d.h_, post_norm, d.xn_,
                                    B, N_, group_, eps_, d.xqp_, d.xdp_, cs_);
             });
+            // Only hint the Q4 panels actually packed for this single-slot block.
+            auto mlp_panel = [&](const std::string& name, int rows, int cols) -> const uint8_t* {
+                if (!hint_mlp) return nullptr;
+                const auto& t = find(name);
+                return t.rows == rows && t.cols == cols ? t.panel : nullptr;
+            };
+            const auto* gate_panel = mlp_panel(gp, I_, N_);
+            const auto* up_panel = mlp_panel(up, I_, N_);
+            const auto* down_panel = mlp_panel(dp, N_, I_);
             project({{mkp.c_str(), &Dflash2Drafter::dyn_}});
             each([&](Dflash2Drafter& d, int) {
-                df2_conv_quant(d.xn_, d.dyn_, cstride, base_m, B, N_, group_, d.xqp_, d.xdp_, cs_);
+                if (gate_panel && up_panel)
+                    df2_mlp_conv_quant(d.xn_, d.dyn_, base_m, gate_panel, up_panel, d.xqp_, d.xdp_, cs_);
+                else
+                    df2_conv_quant(d.xn_, d.dyn_, cstride, base_m, B, N_, group_, d.xqp_, d.xdp_, cs_);
             });
             project({{gp.c_str(), &Dflash2Drafter::gate_}, {up.c_str(), &Dflash2Drafter::up_}});
             each([&](Dflash2Drafter& d, int) {
-                df2_swiglu_quant(d.gate_, d.up_, B, I_, d.xqp_, d.xdp_, cs_);
+                if (down_panel)
+                    df2_mlp_swiglu_quant(d.gate_, d.up_, down_panel, d.xqp_, d.xdp_, cs_);
+                else
+                    df2_swiglu_quant(d.gate_, d.up_, B, I_, d.xqp_, d.xdp_, cs_);
             });
             project({{dp.c_str(), &Dflash2Drafter::mlp_}});
             const float* next_norm = f32(l + 1 < L_ ? "layers." + std::to_string(l + 1) + ".input_layernorm.weight" : "norm.weight");
@@ -628,8 +655,12 @@ bool Dflash2Drafter::record_blocks(std::span<Dflash2Drafter*> slots, std::span<c
         if (slots.size() > 1) {
             project_batch_head(slots, drafts);
         } else if (!defer_head) {
-            native_mmvq(head_type_, head_w_, xq_, logits_, N_, (int) n_dvocab_, drafts.front(), cs_);
-            select_draft(logits_, drafts.front());
+            const int rows = drafts.front();
+            static_assert(kDrafts == qwen4_draft_head::rows && kDf2TopBlocks * kDf2TopK == qwen4_draft_head::finalists);
+            const bool ready = greedy_graph_ && screen_ && rows == kDrafts &&
+                qwen4_draft_head::project(*cs_, head_w_, int(n_dvocab_), screen_, xq_, dvocab_, topscratch_, topval_, toptok_);
+            if (!ready) native_mmvq(head_type_, head_w_, xq_, logits_, N_, (int) n_dvocab_, rows, cs_);
+            select_draft(ready ? nullptr : logits_, rows);
         }
     } catch (const std::exception& e) {
         err = e.what();
@@ -653,6 +684,8 @@ void Dflash2Drafter::configure_qwen4(bool resident, bool allow_tree) {
         const float v = std::strtof(cut, &end);
         if (end && !*end && v >= 0.f && v <= 1.f) tree_cut_ = v;
     }
+    const char* history = std::getenv("STRATA_SYCL_QWEN4_DF2_HISTORY");
+    weight_history_ = history && history[0] == '1' && device_tree_enabled() && window_ == 256;
 }
 
 Dflash2Drafter::Proposal Dflash2Drafter::tree_plan() const {
@@ -666,17 +699,69 @@ Dflash2Drafter::Proposal Dflash2Drafter::tree_plan() const {
 
 void Dflash2Drafter::select_draft(const float* logits, int drafts, sycl::queue* queue) {
     if (!queue) queue = cs_;
-    kernels::df2_topk(logits, (int) n_dvocab_, dvocab_, drafts, topscratch_, topval_, toptok_, queue);
+    // A screened graph has already filled the top-16 scores and token IDs.
+    if (logits) kernels::df2_topk(logits, (int) n_dvocab_, dvocab_, drafts, topscratch_, topval_, toptok_, queue);
     const auto* pred = reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.predecessor_codebook").off);
     const auto* succ = reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.successor_codebook").off);
+    if (device_tree_enabled() && !cb_q4_ && rank_ == 256 && drafts > 0 && drafts <= kDrafts &&
+        queue->is_in_order() && qwen4_bmg::is_battlemage(queue->get_device())) {
+        namespace paths = kernels::draft_paths;
+        // Both selection paths have finished with the top-k scratch on this queue.
+        static_assert(kDrafts + 1 == kernels::df2_tree::max_rows);
+        static_assert(paths::work_bytes <= kDrafts * kernels::kDf2TopBlocks * kernels::kDf2TopK * 2 * sizeof(uint32_t));
+        auto* edges = reinterpret_cast<paths::Options*>(topscratch_);
+        paths::links(queue, hsel_, topval_, toptok_, pred, succ, drafts, d_meta_ + 16, edges);
+        paths::walk(queue, edges, toptok_, d_meta_ + 16, drafts, d_out_, tree_cut_);
+        return;
+    }
     kernels::df2_select(hsel_, topval_, toptok_, pred, succ, rank_, drafts, d_meta_ + 16, d_out_,
                         reinterpret_cast<float*>(d_out_) + 16, queue, cb_q4_);
     if (device_tree_enabled())
         kernels::df2_device_tree(hsel_, topval_, toptok_, pred, succ, rank_, drafts, d_meta_ + 16, d_out_, queue, tree_cut_);
 }
 
+// Only the optional single-card Qwen4 tree uses this copy. All other
+// requests share the original projection and its existing graph cache.
+void Dflash2Drafter::prepare_screen() {
+#if defined(STRATA_XMX_SG16)
+    namespace screen = kernels::qwen4_draft_head;
+    const char* setting = std::getenv("STRATA_SYCL_QWEN4_DF2_HEAD");
+    if (!setting || setting[0] != '1' || screen_ || !device_tree_enabled() || !use_panels_ || shared_weights_ ||
+        ndraft_ != screen::rows || !dhead_ || !dvocab_ || head_type_ != 14 || N_ != screen::width ||
+        !screen::supported(n_dvocab_) || !screen::fits(device_free_bytes(), n_dvocab_))
+        return;
+    const size_t bytes = screen::bytes(n_dvocab_);
+    uint8_t* storage = nullptr;
+    try {
+        storage = sycl::aligned_alloc_device<uint8_t>(128, bytes, *cs_);
+    } catch (const sycl::exception& e) {
+        if (e.code() != sycl::errc::memory_allocation) throw;
+    }
+    if (!storage) return;
+    try {
+        if (!screen::prepare(*cs_, head_w_, int(n_dvocab_), storage)) {
+            sycl::free(storage, *cs_);
+            return;
+        }
+    } catch (...) {
+        sycl::free(storage, *cs_);
+        throw;
+    }
+    screen_ = storage;
+    vram_ += bytes;
+    std::fprintf(stderr, "strata dflash2: Qwen4 two-bit draft screening, %d Q6_K finalists per row (%.1f MiB)\n",
+                 screen::finalists, double(bytes) / (1024 * 1024));
+#endif
+}
+
+dpct::experimental::command_graph_exec_ptr& Dflash2Drafter::draft_graph(int drafts, int n, bool defer_head) {
+    if (defer_head) return exec_without_head_[drafts][n];
+    if (greedy_graph_ && drafts == kDrafts) return exec_greedy_[n];
+    return exec_[drafts][n];
+}
+
 bool Dflash2Drafter::capture(int n, const float* taps, int drafts, std::string& err, bool defer_head) {
-    auto& graph = (defer_head ? exec_without_head_ : exec_)[drafts][n];
+    auto& graph = draft_graph(drafts, n, defer_head);
     if (graph) return true;
     if (DPCT_CHECK_ERROR(dpct::experimental::begin_recording(cs_)) != 0) { err = "dflash2: begin capture"; return false; }
     bool ok = record_context(taps, n, err);
@@ -694,6 +779,7 @@ void Dflash2Drafter::set_max_drafts(int n) {
     for (auto& by_rows : exec_without_head_)
         for (auto& graph : by_rows) { delete graph; graph = nullptr; }
     clear_batch_graphs();
+    for (auto& graph : exec_greedy_) { delete graph; graph = nullptr; }
     graph_taps_ = nullptr;
     ndraft_ = n;
 }
@@ -732,6 +818,7 @@ bool Dflash2Drafter::prepare(const float* taps, std::string& err, int max_rows) 
     if (!bound_) { err = "dflash2: not bound"; return false; }
     const OnDevice on_device(device_);
     prepare_q4_panels();
+    prepare_screen();
     const Clock::time_point t0 = Clock::now();
     for (int n = 1; n <= max_rows; ++n)
         if (!capture(n, taps, ndraft_, err)) return false;
@@ -1128,7 +1215,7 @@ bool Dflash2Drafter::enqueue_draft(const float* taps, int n_new, int64_t pos0, i
     const OnDevice on_device(device_);
     draft_started_ = Clock::now();
     if (graph_taps_ != nullptr && graph_taps_ != taps) { err = "dflash2: the taps buffer moved after capture"; return false; }
-    auto& graph = (defer_head ? exec_without_head_ : exec_)[drafts][n_new];
+    auto& graph = draft_graph(drafts, n_new, defer_head);
     if (!graph) {
         if (!capture(n_new, taps, drafts, err, defer_head)) return false;
         graph_taps_ = taps;

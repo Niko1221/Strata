@@ -128,6 +128,138 @@ static void test_qwen4_q4_panels(sycl::queue& q) {
 #endif
 }
 
+// Zero query and key vectors make every valid key equally likely. Only
+// the first context tile has non-zero values. The causal window drops one
+// of these keys for each new draft row and admits one more block value.
+static void test_qwen4_mlp_quant(sycl::queue& q) {
+    using namespace strata::kernels;
+    if (!strata::qwen4_bmg::is_battlemage(q.get_device())) {
+        std::puts("  SKIP Qwen4 MLP quantization requires Battlemage");
+        return;
+    }
+    constexpr int rows = 8, width = 2048, hidden = 6144, elems = rows * hidden;
+    constexpr size_t panel = size_t(width) * hidden / 32 * 18;
+    constexpr size_t bytes = elems + elems / 32 * sizeof(float) + 128;
+    auto* panels = sycl::aligned_alloc_device<uint8_t>(64, 2 * panel, q);
+    auto* inputs = sycl::malloc_device<float>(2 * elems, q);
+    auto* out = sycl::aligned_alloc_device<uint8_t>(64, bytes, q);
+    if (panels && inputs && out) {
+        std::vector<float> host(2 * elems);
+        for (size_t i = 0; i < host.size(); ++i)
+            host[i] = i % 97 ? (int((i * 6113) % 4093) - 2046) / 1024.f : 0.f;
+        q.memset(panels, 0x5a, 2 * panel);
+        q.memcpy(inputs, host.data(), host.size() * sizeof(float));
+        auto* aux = inputs + elems;
+        auto* scales = reinterpret_cast<float*>(out + elems + 64);
+        auto capture = [&](bool swiglu, bool hint) {
+            q.memset(out, 0xa5, bytes);
+            if (swiglu) {
+                if (hint) df2_mlp_swiglu_quant(inputs, aux, panels, out, scales, &q);
+                else df2_swiglu_quant(inputs, aux, rows, hidden, out, scales, &q);
+            } else {
+                const auto* base = aux + rows * 512;
+                if (hint) df2_mlp_conv_quant(inputs, aux, base, panels, panels + panel, out, scales, &q);
+                else df2_conv_quant(inputs, aux, 512, base, rows, width, 16, out, scales, &q);
+            }
+            std::vector<uint8_t> image(bytes);
+            q.memcpy(image.data(), out, bytes).wait_and_throw();
+            return image;
+        };
+        check(capture(false, false) == capture(false, true), "Qwen4 MLP convolution preserves codes, scales and padding");
+        check(capture(true, false) == capture(true, true), "Qwen4 MLP SwiGLU preserves codes, scales and padding");
+    } else {
+        check(false, "Qwen4 MLP quantization buffers allocated");
+    }
+    if (out) sycl::free(out, q);
+    if (inputs) sycl::free(inputs, q);
+    if (panels) sycl::free(panels, q);
+}
+
+static void test_qwen4_history(sycl::queue& q) {
+    using namespace strata::kernels;
+    using strata::qwen4_bmg::resident_serving;
+    if (!strata::qwen4_bmg::verify(q.get_device()) || !df2_short_block_supported()) return;
+    if (std::getenv("STRATA_DF2_ATTN_CHUNK")) return;
+    constexpr int rows = 8, ring = 2064, width = 2048, kv = 2, hd = 128, heads = 16;
+    const bool previous = resident_serving.exchange(true);
+    auto* x = sycl::malloc_device<float>(rows * width, q);
+    auto* ring_k = sycl::malloc_device<float>(ring * kv * hd, q);
+    auto* ring_v = sycl::malloc_device<float>(ring * kv * hd, q);
+    auto* anchor = sycl::malloc_device<int32_t>(1, q);
+    auto* part = sycl::malloc_device<float>(kDf2PartChunks * (heads / 4) * 32 * 130, q);
+    auto* codes = sycl::malloc_device<int8_t>(rows * width, q);
+    auto* scale = sycl::malloc_device<float>(rows * width / 32, q);
+    q.fill(x, 0.f, rows * width);
+    q.fill(ring_k, 0.f, ring * kv * hd);
+    std::vector<float> scales(rows * width / 32);
+    std::vector<int8_t> values(rows * width);
+    bool correct = true;
+    for (int pos : {2047, 2048, 2310, 4096}) {
+        q.fill(anchor, int32_t(pos), 1);
+        q.parallel_for(sycl::range<1>(ring * kv * hd), [=](sycl::id<1> i) {
+            const int slot = i[0] / hd % ring;
+            ring_v[i] = (slot + 2 * ring - (pos - 255)) % ring < 64 ? 1.f : 0.f;
+        });
+        for (bool history : {false, true}) {
+            if (history)
+                df2_qwen4_history(x, ring_k, ring_v, x, x, anchor, ring, part, codes, scale, &q, nullptr, nullptr);
+            else
+                df2_attention(x, ring_k, ring_v, x, x, anchor, ring, 256, heads, kv, part, codes, scale, &q,
+                              nullptr, nullptr, true);
+            q.memcpy(scales.data(), scale, scales.size() * sizeof(float));
+            q.memcpy(values.data(), codes, values.size()).wait_and_throw();
+            const int factor = history && pos >= 2048 ? 8 : 1;
+            for (int j = 0; j < rows * width; ++j) {
+                const int live = 64 - j / width;
+                const float expected = float(live * factor) / (256 + live * (factor - 1));
+                correct &= values[j] == 127 && std::fabs(scales[j / 32] * 127 - expected) < 2e-6f;
+            }
+        }
+    }
+    check(correct, "Qwen4 short history keeps causal masking, context wrap and the 2048-position threshold");
+    // Compare the full payload, including masked chunks, with the
+    // ordinary attention path. Only the oldest chunk's peak can change.
+    constexpr int chunk_words = rows * heads * (hd + 2), words = 5 * chunk_words;
+    std::vector<float> expected(words), actual(words);
+    auto* tags = sycl::malloc_device<int64_t>(ring, q);
+    auto* epoch = sycl::malloc_device<int32_t>(1, q);
+    q.fill(epoch, int32_t(7), 1);
+    q.parallel_for(sycl::range<1>(ring * kv * hd), [=](sycl::id<1> i) {
+        uint32_t seed = uint32_t(i[0]) * 1664525u + 1013904223u;
+        auto sample = [&]() {
+            seed = (seed ^ (seed >> 16)) * 0x96bbca6bu;
+            return float(int(seed >> 8) - 8388608) / 8388608.f;
+        };
+        ring_k[i] = sample();
+        ring_v[i] = sample();
+        if (i[0] < rows * width) x[i] = sample();
+    });
+    bool match = true;
+    for (int pos : {0, 1, 255, 256, 2047, 2048, 2161, 4350, 32768}) {
+        q.fill(anchor, int32_t(pos), 1);
+        q.parallel_for(sycl::range<1>(ring), [=](sycl::id<1> item) {
+            const int i = item[0], p = pos - 1 - i;
+            const int slot = (p + ring) % ring;
+            // Use a stale epoch for a full tile and isolated positions.
+            const int64_t version = (i >= 63 && i < 127) || (i % 11 == 0) ? 6 : 7;
+            tags[slot] = p >= 0 ? ((version << 32) | p) : -1;
+        });
+        df2_attention(x, ring_k, ring_v, x, x, anchor, ring, 256, heads, kv, part, codes, scale, &q, tags, epoch, true);
+        q.memcpy(expected.data(), part, words * sizeof(float)).wait_and_throw();
+        q.memset(part, 0xab, words * sizeof(float));
+        df2_qwen4_history(x, ring_k, ring_v, x, x, anchor, ring, part, codes, scale, &q, tags, epoch);
+        q.memcpy(actual.data(), part, words * sizeof(float)).wait_and_throw();
+        if (pos >= 2048)
+            for (int j = 0; j < chunk_words; j += hd + 2) expected[j] += 2.07944154f;
+        match &= std::memcmp(expected.data(), actual.data(), words * sizeof(float)) == 0;
+    }
+    check(match, "Qwen4 history partials match attention with missing, stale and wrapped keys");
+    sycl::free(tags, q);
+    sycl::free(epoch, q);
+    for (void* p : std::vector<void*>{x, ring_k, ring_v, anchor, part, codes, scale}) sycl::free(p, q);
+    resident_serving.store(previous);
+}
+
 static void test_qwen4_heads(sycl::queue& q) {
     using namespace strata::kernels;
     using strata::qwen4_bmg::resident_serving;
@@ -296,6 +428,8 @@ int main(int argc, char** argv) {
     if (!legacy) {
         test_qwen4_heads(*s);
         test_qwen4_q4_panels(*s);
+        test_qwen4_mlp_quant(*s);
+        test_qwen4_history(*s);
     }
     std::printf("%s\n", g_fail ? "FAILED" : "all ok");
     return g_fail ? 1 : 0;

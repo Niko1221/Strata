@@ -9,6 +9,7 @@
 #include <sycl/sycl.hpp>
 #include <vector>
 #include "qwen4_tree.hpp"
+#include "qwen4_draft_paths.hpp"
 #include "../qwen4_bmg.hpp"
 #include "strata/kernels/dflash2.hpp"
 #include "strata/core/qwen4_tree_context.hpp"
@@ -150,6 +151,9 @@ int main() {
     auto* sp = copy(s);
     int* anchor = sycl::malloc_device<int>(1, q);
     int* output = sycl::malloc_device<int>(64, q);
+    namespace paths = strata::kernels::draft_paths;
+    auto* options = static_cast<paths::Options*>(sycl::malloc_device(paths::work_bytes, q));
+    if (!options) throw std::bad_alloc();
     q.memset(anchor, 0, sizeof(int));
     for (int pattern = 0; pattern < 3; ++pattern) {
         std::fill(h.begin(), h.end(), 0.0f);
@@ -173,8 +177,19 @@ int main() {
         for (int n : {1, 2, 5, 7})
             for (float cut : {0.f, .2f, .95f}) {
                 std::array<int, 64> actual{};
+                q.memset(output, 0xa5, sizeof(actual));
+                strata::kernels::df2_select(hp, uv, ip, pp, sp, K, n, anchor, output,
+                                             reinterpret_cast<float*>(output + 16), &q);
                 strata::kernels::df2_device_tree(hp, uv, ip, pp, sp, K, n, anchor, output, &q, cut);
                 q.memcpy(actual.data(), output, actual.size() * sizeof(int)).wait_and_throw();
+                if (strata::qwen4_bmg::is_battlemage(q.get_device())) {
+                    std::array<int, 64> paired{};
+                    q.memset(output, 0xa5, sizeof(paired));
+                    paths::links(&q, hp, uv, ip, pp, sp, n, anchor, options);
+                    paths::walk(&q, options, ip, anchor, n, output, cut);
+                    q.memcpy(paired.data(), output, sizeof(paired)).wait_and_throw();
+                    if (actual != paired) throw std::runtime_error("DFlash tokens, probabilities or tree differ");
+                }
                 auto ref = reference(n, cut, unary, ids, p, s, h);
                 if (actual[56] != int(ref.size())) {
                     std::fprintf(stderr, "tree count differs: pattern=%d draft=%d threshold=%g got=%d expected=%zu\n", pattern, n,
@@ -188,7 +203,7 @@ int main() {
                     throw std::runtime_error("missing non-top-three children");
             }
     }
-    for (void* v : std::vector<void*>{hp, uv, ip, pp, sp, anchor, output})
+    for (void* v : std::vector<void*>{hp, uv, ip, pp, sp, anchor, output, options})
         sycl::free(v, q);
     std::puts("PASS 36 selector comparisons, including seven siblings and "
               "predecessor-dependent paths");

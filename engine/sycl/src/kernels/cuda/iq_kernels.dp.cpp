@@ -1823,17 +1823,24 @@ template<> struct Split<20> {   // IQ4_NL
 template<> inline constexpr bool kSplit<23> = true;
 template<> struct Split<23> {   // IQ4_XS
     struct W { sycl::int2 v[4]; int ls; float dw; };
-    template<bool STAGE_GRID = false, bool BothNibbles = false>
+    template<bool STAGE_GRID = false, bool BothNibbles = false, bool Planes = false>
     static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
         const block_iq4_xs* bq4 = (const block_iq4_xs*) vbq + kbx;
         W r;
+        if constexpr (Planes && BothNibbles && STRATA_IQ4XS_LUT_SWAR) {
+            uint32_t z[4];
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int word = get_int_b4(bq4->qs, iqs + j);
-            if constexpr (BothNibbles && STRATA_IQ4XS_LUT_SWAR)
-                r.v[j] = iq4_decode::unpack_pair(uint32_t(word));
-            else
-                r.v[j] = iq4nl_pair(word);
+            for (int j = 0; j < 4; ++j) z[j] = uint32_t(get_int_b4(bq4->qs, iqs + j));
+            iq4_decode::unpack_four(r.v, z[0], z[1], z[2], z[3]);
+        } else {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int word = get_int_b4(bq4->qs, iqs + j);
+                if constexpr (BothNibbles && STRATA_IQ4XS_LUT_SWAR)
+                    r.v[j] = iq4_decode::unpack_pair(uint32_t(word));
+                else
+                    r.v[j] = iq4nl_pair(word);
+            }
         }
         r.ls = ((bq4->scales_l[iqs / 8] >> (iqs & 0x04)) & 0x0F) | (((bq4->scales_h >> (iqs / 2)) & 0x03) << 4);
         r.dw = sycl::vec<sycl::half, 1>(bq4->d)
@@ -6652,7 +6659,7 @@ bool qwen4_expert_match(const NativeExpertLayout& l, sycl::queue* queue) {
         l.up_off == shape.up_off && !l.tail_off && !l.gu_nib && strata::qwen4_bmg::iq4() &&
         strata::qwen4_bmg::verify(queue->get_device());
 }
-template<int Entries>
+template<int Entries, bool Planes>
 __dpct_inline__ void qwen4_paired_gu_rows(const uint8_t* gate_row, const uint8_t* up_row,
                                           const block_q8_1* x, const int32_t* tokens,
                                           int row, int first, int lane, float* gate, float* up) {
@@ -6665,9 +6672,10 @@ __dpct_inline__ void qwen4_paired_gu_rows(const uint8_t* gate_row, const uint8_t
     // iq4_xs has eight 32-value scale groups per 256-value block.
     // The reference's lane-strided loop visits precisely these eight blocks
     // in increasing order within the lane.
+#pragma unroll 1
     for (int k = 0; k < 8; ++k) {
-        const auto g = Split<23>::load<false, true>(gate_row, k, lane * 4);
-        const auto u = Split<23>::load<false, true>(up_row, k, lane * 4);
+        const auto g = Split<23>::load<false, true, Planes>(gate_row, k, lane * 4);
+        const auto u = Split<23>::load<false, true, Planes>(up_row, k, lane * 4);
 #pragma unroll
         for (int e = 0; e < Entries; ++e) {
             const auto& a = activation[e][k * 8 + lane];
@@ -6700,12 +6708,15 @@ __dpct_inline__ void qwen4_paired_gu_rows(const uint8_t* gate_row, const uint8_t
 }
 
 class Qwen4VerifyGuOnlyRepeated;
+class Qwen4VerifyGuPlanes;
+template<bool Planes>
 inline void launch_qwen4_paired_gu(unsigned groups, sycl::queue* q, const unsigned long long* pointers,
                                    const int32_t* starts, const int32_t* group_count,
                                    const int32_t* tokens, const block_q8_1* x, float* gate, float* up) {
+    using Kernel = std::conditional_t<Planes, Qwen4VerifyGuPlanes, Qwen4VerifyGuOnlyRepeated>;
     constexpr int threads = 64;
     constexpr auto layout = qwen4_expert_layout();
-    strata::kprof::kp(q, __FILE__, __func__, __LINE__)->parallel_for<Qwen4VerifyGuOnlyRepeated>(
+    strata::kprof::kp(q, __FILE__, __func__, __LINE__)->template parallel_for<Kernel>(
         sycl::nd_range<3>{sycl::range<3>(1, groups, 1024 * 8), sycl::range<3>(1, 1, threads)},
         [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(16)]] {
             const int row = int(it.get_global_id(2)) / 8;
@@ -6722,8 +6733,9 @@ inline void launch_qwen4_paired_gu(unsigned groups, sycl::queue* q, const unsign
                     const int entry = starts[g];
                     const auto* input = x + size_t(tokens[entry]) * 64;
                     float sum = 0.f;
+#pragma unroll 1
                     for (int k = 0; k < 8; ++k) {
-                        const auto block = Split<23>::load<false, true>(gw, k, lane * 4);
+                        const auto block = Split<23>::load<false, true, Planes>(gw, k, lane * 4);
                         sum += Split<23>::apply(block, input + 8 * k, lane * 4);
                     }
                     const float result = lanes_sum<8>(sum);
@@ -6736,11 +6748,11 @@ inline void launch_qwen4_paired_gu(unsigned groups, sycl::queue* q, const unsign
                 int e = starts[g];
                 const int end = starts[g + 1];
                 for (; e + 4 <= end; e += 4)
-                    qwen4_paired_gu_rows<4>(gw, uw, x, tokens, row, e, lane, gate, up);
+                    qwen4_paired_gu_rows<4, Planes>(gw, uw, x, tokens, row, e, lane, gate, up);
                 switch (end - e) {
-                case 3: qwen4_paired_gu_rows<3>(gw, uw, x, tokens, row, e, lane, gate, up); break;
-                case 2: qwen4_paired_gu_rows<2>(gw, uw, x, tokens, row, e, lane, gate, up); break;
-                case 1: qwen4_paired_gu_rows<1>(gw, uw, x, tokens, row, e, lane, gate, up); break;
+                case 3: qwen4_paired_gu_rows<3, Planes>(gw, uw, x, tokens, row, e, lane, gate, up); break;
+                case 2: qwen4_paired_gu_rows<2, Planes>(gw, uw, x, tokens, row, e, lane, gate, up); break;
+                case 1: qwen4_paired_gu_rows<1, Planes>(gw, uw, x, tokens, row, e, lane, gate, up); break;
                 }
             }
         });
@@ -6823,7 +6835,10 @@ void launch_gu_port(unsigned groups, dpct::queue_ptr s, const unsigned long long
                     static const bool noted = (std::fprintf(stderr, "strata: Qwen4 paired IQ4_XS gate/up input reuse\n"), true);
                     (void)noted;
                 }
-                launch_qwen4_paired_gu(groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, gate, up);
+                if (STRATA_IQ4XS_LUT_SWAR && strata::qwen4_bmg::is_battlemage(s->get_device()))
+                    launch_qwen4_paired_gu<true>(groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, gate, up);
+                else
+                    launch_qwen4_paired_gu<false>(groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, gate, up);
                 return;
             }
             constexpr size_t rows = 1024;
@@ -8874,7 +8889,48 @@ static void launch_qwen4_moe_down(const Qwen4SharedDown &shared,
 namespace qwen4_grouped_down {
 constexpr int out_width = 2048, n_exp = 8;
 constexpr int Cols = 8, Batch = 4, Local = 64;
-template <int Rows>
+// Carry two independent outputs in one butterfly step. The lower half
+// adds the two x partials and the upper half adds the two y partials.
+// Keep the lower lane on the left in both sums.
+template <int Mask>
+inline float pair_step(sycl::sub_group sg, int lane, float x, float y) {
+    const bool upper = (lane & Mask) != 0;
+    const float peer = sycl::permute_group_by_xor(sg, upper ? x : y, Mask);
+    return upper ? peer + y : x + peer;
+}
+
+// Reduce two rows of eight columns per subgroup. For a single trailing
+// row, two lanes share each output. The FP32 tree is always 8, 4, 2, 1.
+template <int First, int Rows>
+inline void store_pair(const float (&acc)[Cols][Rows], const int (&slots)[Rows], int col, int lane, float* partial) {
+    static_assert(Cols == 8 && Batch == 4 && First < Rows);
+    const auto sg = sycl::ext::oneapi::this_work_item::get_sub_group();
+    float x[4];
+    if constexpr (First + 1 < Rows) {
+        float v[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) v[i] = pair_step<8>(sg, lane, acc[i][First], acc[i][First + 1]);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) x[i] = pair_step<4>(sg, lane, v[i], v[i + 4]);
+    } else {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) x[i] = pair_step<8>(sg, lane, acc[i][First], acc[i + 4][First]);
+    }
+    if constexpr (First + 1 < Rows) {
+        const float a = pair_step<2>(sg, lane, x[0], x[2]);
+        const float b = pair_step<2>(sg, lane, x[1], x[3]);
+        const int slot = lane < 8 ? slots[First] : slots[First + 1];
+        partial[slot * out_width + col + lane % 8] = pair_step<1>(sg, lane, a, b);
+    } else {
+        const float a = pair_step<4>(sg, lane, x[0], x[2]);
+        const float b = pair_step<4>(sg, lane, x[1], x[3]);
+        const float y = pair_step<2>(sg, lane, a, b);
+        const float sum = y + sycl::permute_group_by_xor(sg, y, 1);
+        if (!(lane & 1)) partial[slots[First] * out_width + col + lane / 2] = sum;
+    }
+}
+
+template <int Rows, bool Fold>
 inline void group_down_block(int first, const int* dst, const block_q8_1* hq, const uint8_t* blob, int col, int lane, float* partial) {
     const block_q8_1* inputs[Rows];
     int slots[Rows];
@@ -8894,94 +8950,126 @@ inline void group_down_block(int first, const int* dst, const block_q8_1* hq, co
                 acc[j][t] += Split<12>::apply(w, inputs[t] + 8 * k, 2 * lane);
         }
     }
+    if constexpr (Fold) {
+        store_pair<0>(acc, slots, col, lane, partial);
+        if constexpr (Rows > 2) store_pair<2>(acc, slots, col, lane, partial);
+    } else {
 #pragma unroll
-    for (int t = 0; t < Rows; t++) {
-        sycl::vec<float, Cols> values;
+        for (int t = 0; t < Rows; t++) {
+            sycl::vec<float, Cols> values;
 #pragma unroll
-        for (int j = 0; j < Cols; j++) values[j] = lanes_sum<16>(acc[j][t]);
-        if (!lane) __builtin_memcpy(partial + slots[t] * out_width + col, &values, sizeof(values));
+            for (int j = 0; j < Cols; j++) values[j] = lanes_sum<16>(acc[j][t]);
+            if (!lane) __builtin_memcpy(partial + slots[t] * out_width + col, &values, sizeof(values));
+        }
     }
 }
+
+// Each subgroup projects one four-by-four tile of the shared expert.
+// Each half of a 32-byte block contributes to the same butterfly as
+// the single-token dot product. The final tile repeats its first
+// input in any unused rows and discards those results.
+inline void shared_tile(sycl::sub_group sg, const Qwen4SharedDown& shared, int index, int rows, float* out) {
+    constexpr int span = 4, tile = 4;
+    const int start = index / (out_width / tile) * span;
+    const int col = index % (out_width / tile) * tile;
+    const int lane = sg.get_local_linear_id(), half = lane % 2;
+    const auto* activations = static_cast<const block_q8_1*>(shared.activation);
+    float value = 0.f;
+#pragma unroll
+    for (int j = 0; j < tile; ++j) {
+        float sum[span]{};
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int kb = lane / 2 + 8 * p, block = (col + j) * 16 + kb;
+            const auto codes = reinterpret_cast<const sycl::int4*>(shared.codes)[2 * block + half];
+            const float d = float(static_cast<const sycl::half*>(shared.scales)[block]);
+#pragma unroll
+            for (int r = 0; r < span; ++r) {
+                const int t = start + r < rows ? start + r : start;
+                const auto& x = activations[t * 16 + kb];
+                sycl::int4 input;
+                __builtin_memcpy(&input, x.qs + 16 * half, sizeof(input));
+                int dot = 0;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) dot = strata::dp4a(codes[k], input[k], dot);
+                float term = 0.f;
+                term += d * float(x.ds[0]) * float(dot);
+                sum[r] += term;
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < span; ++r) {
+#pragma unroll
+            for (int offset = 8; offset; offset /= 2)
+                sum[r] += sycl::permute_group_by_xor(sg, sum[r], offset);
+            if (lane == r * tile + j) value = sum[r];
+        }
+    }
+    const int t = start + lane / tile;
+    if (t < rows) out[t * out_width + col + lane % tile] = value;
+}
+
+template <bool Fold>
 inline void stage(sycl::queue& q, const unsigned long long* ptr, const int* starts, const int* counts, const int* dst,
-                  const block_q8_1* hq, int rows, float* partial) {
+                  const block_q8_1* hq, int rows, float* partial, const Qwen4SharedDown& shared, float* out) {
     // Repeated experts are common. Stride over all groups when the plan
     // contains more distinct experts than the initial wave of work.
     const int physical = rows * 5;
+    // Run the shared projection beside the routed experts. Its result
+    // occupies out until the next kernel adds the ordered routing sum.
+    const int dense = ((rows + 3) / 4) * (out_width / 4);
     strata::kprof::kp(q, __FILE__, __func__, __LINE__)
-        ->parallel_for(sycl::nd_range<1>{size_t(physical) * (out_width / Cols) * 16, Local},
+        ->parallel_for(sycl::nd_range<1>{(size_t(physical) * (out_width / Cols) + dense) * 16, Local},
                        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
                            if (counts[1] != rows * n_exp) return;
-                           const int gi = it.get_global_linear_id() / 16;
+                           const int index = it.get_global_linear_id() / 16;
+                           if (index < dense) {
+                               shared_tile(it.get_sub_group(), shared, index, rows, out);
+                               return;
+                           }
+                           const int gi = index - dense;
                            const int col = gi % (out_width / Cols) * Cols;
                            const int lane = it.get_local_linear_id() % 16;
                            for (int g = gi / (out_width / Cols); g < counts[0]; g += physical) {
                                auto blob = reinterpret_cast<const uint8_t*>(ptr[g]);
                                int first = starts[g], end = starts[g + 1];
                                for (; first + Batch <= end; first += Batch)
-                                   group_down_block<Batch>(first, dst, hq, blob, col, lane, partial);
+                                   group_down_block<Batch, Fold>(first, dst, hq, blob, col, lane, partial);
                                switch (end - first) {
                                case 3:
-                                   group_down_block<3>(first, dst, hq, blob, col, lane, partial);
+                                   group_down_block<3, Fold>(first, dst, hq, blob, col, lane, partial);
                                    break;
                                case 2:
-                                   group_down_block<2>(first, dst, hq, blob, col, lane, partial);
+                                   group_down_block<2, Fold>(first, dst, hq, blob, col, lane, partial);
                                    break;
                                case 1:
-                                   group_down_block<1>(first, dst, hq, blob, col, lane, partial);
+                                   group_down_block<1, Fold>(first, dst, hq, blob, col, lane, partial);
                                    break;
                                }
                            }
                        });
 }
-template <int Tile>
-inline void combine(sycl::queue& q, const Qwen4SharedDown& shared, const int* counts, const float* partial, const float* weights,
-                    int rows, float* out) {
+
+inline void add_routed(sycl::queue& q, const Qwen4SharedDown& shared, const int* counts,
+                       const float* partial, const float* weights, int rows, float* out) {
+    const float* gate = shared.scalar;
+    constexpr int vectors = out_width / 4;
     strata::kprof::kp(q, __FILE__, __func__, __LINE__)
-        ->parallel_for(sycl::nd_range<1>{size_t(rows) * (out_width / Tile) * 16, 128},
+        ->parallel_for(sycl::nd_range<1>{size_t(rows) * vectors, 128},
                        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
                            if (counts[1] != rows * n_exp) return;
-                           const auto sg = it.get_sub_group();
-                           const int k = it.get_global_linear_id() / 16, token = k / (out_width / Tile);
-                           const int col = (k % (out_width / Tile)) * Tile;
-                           const int lane = sg.get_local_linear_id(), half = lane % 2;
-                           const float scale = 1.f / (1.f + sycl::native::exp(-shared.scalar[token]));
-                           float answer = 0.f;
+                           const int i = it.get_global_linear_id(), t = i / vectors;
+                           const float* route = weights + t * n_exp;
+                           const auto* terms = reinterpret_cast<const sycl::float4*>(partial)
+                                               + t * n_exp * vectors + i % vectors;
+                           const float scale = 1.f / (1.f + sycl::native::exp(-gate[t]));
+                           sycl::float4 sum = terms[0] * route[0];
 #pragma unroll
-                           for (int j = 0; j < Tile; j++) {
-                               // Do the first butterfly of the 32-lane shared projection in registers.
-                               float sum = 0.f;
-#pragma unroll
-                               for (int pair = 0; pair < 2; pair++) {
-                                   const int kb = lane / 2 + 8 * pair;
-                                   const auto& x = static_cast<const block_q8_1*>(shared.activation)[token * 16 + kb];
-                                   sycl::int4 input;
-                                   __builtin_memcpy(&input, x.qs + 16 * half, sizeof(input));
-                                   const int block = (col + j) * 16 + kb;
-                                   const auto codes = reinterpret_cast<const sycl::int4*>(shared.codes)[2 * block + half];
-                                   int dot = 0;
-#pragma unroll
-                                   for (int i = 0; i < 4; i++)
-                                       dot = strata::dp4a(codes[i], input[i], dot);
-                                   float term = 0.f;
-                                   term += float(static_cast<const sycl::half*>(shared.scales)[block]) * float(x.ds[0]) * float(dot);
-                                   sum += term;
-                               }
-#pragma unroll
-                               for (int off = 8; off; off >>= 1)
-                                   sum += sycl::permute_group_by_xor(sg, sum, off);
-                               if (lane == j) answer = sum;
-                           }
-                           // Every active lane combines a different contiguous column in rank order.
-                           if (lane < Tile) {
-                               const float* route = weights + token * n_exp;
-                               const float* values = partial + token * n_exp * out_width + col + lane;
-                               float tot = values[0] * route[0];
-#pragma unroll
-                               for (int r = 1; r < n_exp; r++)
-                                   tot += values[r * out_width] * route[r];
-                               const float sh = answer * scale;
-                               out[token * out_width + col + lane] = tot + sh;
-                           }
+                           for (int r = 1; r < n_exp; ++r)
+                               sum = sycl::fma(terms[r * vectors], sycl::float4(route[r]), sum);
+                           auto& dst = reinterpret_cast<sycl::float4*>(out)[i];
+                           const sycl::float4 projected = dst * scale;
+                           dst = sum + projected;
                        });
 }
 } // namespace qwen4_grouped_down
@@ -8992,15 +9080,19 @@ static void qwen4_dispatch_down(const Qwen4SharedDown &shared,
                                 const int32_t *dst, const block_q8_1 *hq,
                                 const float *weights, int rows, float *out,
                                 sycl::queue &q) {
-  if (shared.direct_cache && shared.partials && rows >= 2 && rows <= 8) {
-    qwen4_grouped_down::stage(q, ptr, starts, counts, dst, hq, rows, shared.partials);
-    if (rows <= 4)
-      qwen4_grouped_down::combine<4>(q, shared, counts, shared.partials, weights, rows, out);
+  if (shared.direct_cache && shared.partials && rows >= 2 && rows <= 8 &&
+      (reinterpret_cast<uintptr_t>(out) | reinterpret_cast<uintptr_t>(shared.partials)) % alignof(sycl::float4) == 0) {
+    if (strata::qwen4_bmg::is_battlemage(q.get_device()))
+        qwen4_grouped_down::stage<true>(q, ptr, starts, counts, dst, hq, rows, shared.partials, shared, out);
     else
-      qwen4_grouped_down::combine<8>(q, shared, counts, shared.partials, weights, rows, out);
+        qwen4_grouped_down::stage<false>(q, ptr, starts, counts, dst, hq, rows, shared.partials, shared, out);
+    qwen4_grouped_down::add_routed(q, shared, counts, shared.partials, weights, rows, out);
     return;
   }
-  if (shared.direct_cache && rows >= 4 && rows <= 8)
+  // The Q8_1 activations are in token/rank order whenever direct_cache
+  // survived the gate/up check. This also holds for two or three tokens
+  // whose output does not satisfy the vector alignment above.
+  if (shared.direct_cache && rows >= 2 && rows <= 8)
     launch_qwen4_moe_down<true>(shared, ptr, starts, counts, dst, hq, weights, rows, out, q);
   else
     launch_qwen4_moe_down<>(shared, ptr, starts, counts, dst, hq, weights, rows, out, q);

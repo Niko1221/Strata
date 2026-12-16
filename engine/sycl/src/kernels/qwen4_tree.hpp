@@ -18,4 +18,9 @@ void df2_device_tree(const float* hidden, const float* unary, const int32_t* tok
 // before the root are shared. The activation positions stay absolute.
 void qwen4_tree_pools(float* rows, int stride, int T, int n, int tail_words, int pool_offset, const int32_t* root, float* dead,
                       const float* gamma, float eps, int max_cells, const RopeScaling& scaling, void* stream);
+
+// Use the shared prefix up to the root block, then the completed blocks
+// for the current row (two slots per row, produced by qwen4_stage::prepare).
+void qwen4_tree_scores(const float* pooled, const float* dead, const float* blocks, const float* queries,
+                       const int32_t* steps, int n, int64_t stride, float* scores, void* stream);
 } // namespace strata::kernels

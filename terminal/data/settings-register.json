@@ -38489,7 +38489,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4493,
+     "line": 4496,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -38503,7 +38503,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:444"
+    "docs/INTEL.md:449",
+    "docs/benchmarks/2026-12-13-qwen4-gguf-b70.md:146"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -62043,7 +62044,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:435"
+    "docs/INTEL.md:440",
+    "docs/benchmarks/2026-12-13-qwen4-gguf-b70.md:149"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -62296,7 +62298,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:707"
+    "docs/INTEL.md:742"
    ],
    "first_commit": "71e109b844",
    "first_date": "2026-12-08",
@@ -76736,13 +76738,13 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/verify_kernels.dp.cpp",
-     "line": 2826,
+     "line": 3100,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 1753,
+     "line": 2288,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -76756,8 +76758,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:433",
-    "docs/INTEL.md:618"
+    "docs/INTEL.md:476",
+    "docs/INTEL.md:725"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -79192,7 +79194,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:437"
+    "docs/INTEL.md:442",
+    "docs/benchmarks/2026-12-13-qwen4-gguf-b70.md:149"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -84657,7 +84660,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:492"
+    "docs/INTEL.md:532"
    ],
    "status": "opt-in",
    "owner": "sycl/batch",
@@ -84687,7 +84690,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:491"
+    "docs/INTEL.md:531"
    ],
    "status": "opt-in",
    "owner": "sycl/batch",
@@ -84717,7 +84720,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:490"
+    "docs/INTEL.md:530"
    ],
    "status": "opt-in",
    "owner": "sycl/batch",
@@ -84733,7 +84736,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 10444,
+     "line": 10446,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -84747,7 +84750,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:493"
+    "docs/INTEL.md:533"
    ],
    "status": "opt-in",
    "owner": "sycl/batch",
@@ -84763,7 +84766,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 10807,
+     "line": 10809,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -84777,7 +84780,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:497"
+    "docs/INTEL.md:537"
    ],
    "status": "opt-in",
    "owner": "sycl/batch",
@@ -84807,7 +84810,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:495"
+    "docs/INTEL.md:535"
    ],
    "status": "opt-in",
    "owner": "sycl/batch",
@@ -84823,7 +84826,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 1352,
+     "line": 1405,
      "backend": "sycl",
      "fn": "env_on"
     }
@@ -84837,7 +84840,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:498"
+    "docs/INTEL.md:538"
    ],
    "status": "opt-in",
    "owner": "sycl/batch",
@@ -84923,7 +84926,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:496"
+    "docs/INTEL.md:536"
    ],
    "status": "opt-in",
    "owner": "sycl/batch",
@@ -84939,31 +84942,31 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 10791,
+     "line": 10793,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2553,
+     "line": 2708,
      "backend": "sycl",
      "fn": "env_on"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 4572,
+     "line": 4748,
      "backend": "sycl",
      "fn": "env_on"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 4642,
+     "line": 4818,
      "backend": "sycl",
      "fn": "env_on"
     },
     {
      "file": "engine/sycl/src/core/dflash2.cpp",
-     "line": 1291,
+     "line": 1378,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -84977,7 +84980,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:499"
+    "docs/INTEL.md:539"
    ],
    "status": "opt-in",
    "owner": "sycl/batch",
@@ -85007,7 +85010,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:494"
+    "docs/INTEL.md:534"
    ],
    "status": "opt-in",
    "owner": "sycl/batch",
@@ -85037,7 +85040,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:489"
+    "docs/INTEL.md:529"
    ],
    "status": "opt-in",
    "owner": "sycl/batch",
@@ -85327,7 +85330,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 6078,
+     "line": 6102,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -85341,8 +85344,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:475",
-    "docs/benchmarks/2026-12-13-qwen4-gguf-b70.md:133"
+    "docs/INTEL.md:515",
+    "docs/benchmarks/2026-12-13-qwen4-gguf-b70.md:147"
    ],
    "status": "opt-in",
    "owner": "sycl/prefill",
@@ -86342,7 +86345,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/qwen4_bmg.hpp",
-     "line": 72,
+     "line": 76,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -86356,7 +86359,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:435"
+    "docs/INTEL.md:441"
    ],
    "first_commit": null,
    "first_date": null,
@@ -86377,7 +86380,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3081,
+     "line": 3126,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -86391,10 +86394,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:439",
-    "docs/INTEL.md:440",
-    "docs/INTEL.md:441",
-    "docs/INTEL.md:442"
+    "docs/INTEL.md:444",
+    "docs/INTEL.md:445",
+    "docs/INTEL.md:446",
+    "docs/INTEL.md:447",
+    "docs/benchmarks/2026-12-13-qwen4-gguf-b70.md:148"
    ],
    "first_commit": null,
    "first_date": null,
@@ -86415,7 +86419,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 134,
+     "line": 135,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -86429,9 +86433,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:443",
-    "docs/INTEL.md:444",
-    "docs/INTEL.md:445"
+    "docs/INTEL.md:448",
+    "docs/INTEL.md:449",
+    "docs/INTEL.md:450",
+    "docs/benchmarks/2026-12-13-qwen4-gguf-b70.md:148"
    ],
    "first_commit": null,
    "first_date": null,
@@ -86445,6 +86450,70 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SYCL_QWEN4_DF2_HEAD",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/core/dflash2.cpp",
+     "line": 728,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:495",
+    "docs/benchmarks/2026-12-13-qwen4-gguf-b70.md:154",
+    "docs/benchmarks/2026-12-13-qwen4-gguf-b70.md:227"
+   ],
+   "status": "opt-in",
+   "owner": "sycl/draft",
+   "note": "Set to 1 to shortlist DFlash 2 proposals on resident Battlemage Qwen4. The eight-row greedy tree rescans 1,024 draft candidates per position with Q6_K weights. The target verifier is unchanged.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_QWEN4_DF2_HISTORY",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/core/dflash2.cpp",
+     "line": 687,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:504",
+    "docs/benchmarks/2026-12-13-qwen4-gguf-b70.md:154",
+    "docs/benchmarks/2026-12-13-qwen4-gguf-b70.md:227"
+   ],
+   "status": "opt-in",
+   "owner": "sycl/draft",
+   "note": "Set to 1 to give the oldest 64 positions in a 256-token Qwen4 DFlash 2 window eight times the usual attention weight from position 2,048. Applies to eligible eight-row greedy trees on Battlemage.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SYCL_QWEN4_DF2_PROMPT",
    "backends": [
     "sycl"
@@ -86452,7 +86521,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/dflash2.cpp",
-     "line": 252,
+     "line": 259,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -86466,7 +86535,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:455"
+    "docs/INTEL.md:480",
+    "docs/benchmarks/2026-12-13-qwen4-gguf-b70.md:151"
    ],
    "status": "opt-in",
    "owner": "sycl/draft",
@@ -86482,7 +86552,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/dflash2.cpp",
-     "line": 642,
+     "line": 682,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -86495,7 +86565,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/INTEL.md:488",
+    "docs/benchmarks/2026-12-13-qwen4-gguf-b70.md:151"
+   ],
    "status": "opt-in",
    "owner": "sycl/draft",
    "note": "On resident Qwen4 Battlemage serving, use a DFlash 2 proposal tree for greedy decoding. Set the minimum joint path probability from 0 to 1. Unset keeps linear verification.",
@@ -86510,7 +86583,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/dflash2.cpp",
-     "line": 636,
+     "line": 676,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -86523,7 +86596,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/INTEL.md:485",
+    "docs/benchmarks/2026-12-13-qwen4-gguf-b70.md:152"
+   ],
    "status": "opt-in",
    "owner": "sycl/draft",
    "note": "Limit the DFlash 2 drafter history on resident single-request Qwen4 Battlemage serving. Accepts 64 through the pack window. The target model reads its full context.",
@@ -86538,13 +86614,25 @@
    "reads": [
     {
      "file": "engine/sycl/src/qwen4_bmg.hpp",
-     "line": 27,
+     "line": 83,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
+     "file": "engine/sycl/src/prefill/prefill.cpp",
+     "line": 170,
+     "backend": "sycl",
+     "fn": "env_tri"
+    },
+    {
+     "file": "engine/sycl/src/prefill/prefill.cpp",
+     "line": 4582,
+     "backend": "sycl",
+     "fn": "env_tri"
+    },
+    {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 7933,
+     "line": 7959,
      "backend": "sycl",
      "fn": "env_tri"
     }
@@ -86558,7 +86646,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:429"
+    "docs/INTEL.md:434"
    ],
    "first_commit": null,
    "first_date": null,
@@ -86593,7 +86681,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:438"
+    "docs/INTEL.md:443",
+    "docs/benchmarks/2026-12-13-qwen4-gguf-b70.md:147"
    ],
    "status": "opt-in",
    "owner": "sycl/prefill",
@@ -86607,6 +86696,38 @@
    "last_date": null
   },
   {
+   "name": "STRATA_SYCL_QWEN4_GREEDY_HEAD",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 692,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:451",
+    "docs/benchmarks/2026-12-13-qwen4-gguf-b70.md:153",
+    "docs/benchmarks/2026-12-13-qwen4-gguf-b70.md:226"
+   ],
+   "status": "opt-in",
+   "owner": "sycl/verify",
+   "note": "Set to 1 to bound greedy DFlash 2 Q6_K scores on resident Battlemage Qwen4. Keeps the full head available and needs 243 MiB extra VRAM.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SYCL_QWEN4_HC",
    "backends": [
     "sycl"
@@ -86614,7 +86735,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/qwen4_bmg.hpp",
-     "line": 58,
+     "line": 62,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -86628,7 +86749,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:432"
+    "docs/INTEL.md:437"
    ],
    "first_commit": null,
    "first_date": null,
@@ -86642,6 +86763,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SYCL_QWEN4_HC_COLUMNS",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/kernels/cuda/fused_gr.dp.cpp",
+     "line": 5038,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:474",
+    "docs/benchmarks/2026-12-13-qwen4-gguf-b70.md:153",
+    "docs/benchmarks/2026-12-13-qwen4-gguf-b70.md:219",
+    "docs/benchmarks/2026-12-13-qwen4-gguf-b70.md:226"
+   ],
+   "status": "rollback",
+   "owner": "sycl",
+   "note": "On Battlemage AOT builds, use columns for eligible resident six-bit HC up weights with single-slot DFlash 2. Auto and other modes use rows. Set 0 to force rows or 1 to force columns.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SYCL_QWEN4_HC_PACK",
    "backends": [
     "sycl"
@@ -86649,7 +86803,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 752,
+     "line": 813,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -86663,7 +86817,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:433"
+    "docs/INTEL.md:438"
    ],
    "first_commit": null,
    "first_date": null,
@@ -86684,7 +86838,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/qwen4_bmg.hpp",
-     "line": 41,
+     "line": 97,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -86698,7 +86852,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:430"
+    "docs/INTEL.md:435"
    ],
    "first_commit": null,
    "first_date": null,
@@ -86719,7 +86873,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/qwen4_bmg.hpp",
-     "line": 34,
+     "line": 90,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -86733,7 +86887,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:431"
+    "docs/INTEL.md:436"
    ],
    "first_commit": null,
    "first_date": null,
@@ -86754,7 +86908,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/qwen4_bmg.hpp",
-     "line": 65,
+     "line": 69,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -86768,7 +86922,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:434"
+    "docs/INTEL.md:439"
    ],
    "first_commit": null,
    "first_date": null,
@@ -86789,7 +86943,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/qwen4_bmg.hpp",
-     "line": 49,
+     "line": 106,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -86803,7 +86957,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:428"
+    "docs/INTEL.md:433"
    ],
    "first_commit": null,
    "first_date": null,
@@ -86871,7 +87025,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:486"
+    "docs/INTEL.md:526"
    ],
    "status": "opt-in",
    "owner": "sycl/batch",
@@ -86901,7 +87055,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:488"
+    "docs/INTEL.md:528"
    ],
    "status": "opt-in",
    "owner": "sycl/batch",
@@ -86931,7 +87085,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:487"
+    "docs/INTEL.md:527"
    ],
    "status": "rollback",
    "owner": "sycl/batch",
@@ -88276,13 +88430,13 @@
     },
     {
      "file": "engine/sycl/src/prefill/qwen4_qsa_scores.dp.cpp",
-     "line": 317,
+     "line": 412,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/qsa_select.dp.cpp",
-     "line": 2558,
+     "line": 2604,
      "backend": "sycl",
      "fn": "getenv"
     }

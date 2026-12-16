@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (705)
+## Switches you can turn on (708)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -688,12 +688,15 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_SYCL_GEMM_STAGE` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_NO_GRAPH` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_NO_XMX` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
-| `STRATA_SYCL_QWEN4_DENSE_PROMPT` | number | Intel Arc | [INTEL.md](INTEL.md) |
-| `STRATA_SYCL_QWEN4_DEVICE_EXPERTS` | number | Intel Arc | [INTEL.md](INTEL.md) |
-| `STRATA_SYCL_QWEN4_DF2_PROMPT` | bool | Intel Arc | [INTEL.md](INTEL.md) |
-| `STRATA_SYCL_QWEN4_DF2_TREE_CUT` | number | Intel Arc | - |
-| `STRATA_SYCL_QWEN4_DF2_WINDOW` | number | Intel Arc | - |
-| `STRATA_SYCL_QWEN4_GDN_C16` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
+| `STRATA_SYCL_QWEN4_DENSE_PROMPT` | number | Intel Arc | [INTEL.md](INTEL.md), [2026-12-13-qwen4-gguf-b70.md](benchmarks/2026-12-13-qwen4-gguf-b70.md) |
+| `STRATA_SYCL_QWEN4_DEVICE_EXPERTS` | number | Intel Arc | [INTEL.md](INTEL.md), [2026-12-13-qwen4-gguf-b70.md](benchmarks/2026-12-13-qwen4-gguf-b70.md) |
+| `STRATA_SYCL_QWEN4_DF2_HEAD` | on / off | Intel Arc | [INTEL.md](INTEL.md), [2026-12-13-qwen4-gguf-b70.md](benchmarks/2026-12-13-qwen4-gguf-b70.md) |
+| `STRATA_SYCL_QWEN4_DF2_HISTORY` | on / off | Intel Arc | [INTEL.md](INTEL.md), [2026-12-13-qwen4-gguf-b70.md](benchmarks/2026-12-13-qwen4-gguf-b70.md) |
+| `STRATA_SYCL_QWEN4_DF2_PROMPT` | bool | Intel Arc | [INTEL.md](INTEL.md), [2026-12-13-qwen4-gguf-b70.md](benchmarks/2026-12-13-qwen4-gguf-b70.md) |
+| `STRATA_SYCL_QWEN4_DF2_TREE_CUT` | number | Intel Arc | [INTEL.md](INTEL.md), [2026-12-13-qwen4-gguf-b70.md](benchmarks/2026-12-13-qwen4-gguf-b70.md) |
+| `STRATA_SYCL_QWEN4_DF2_WINDOW` | number | Intel Arc | [INTEL.md](INTEL.md), [2026-12-13-qwen4-gguf-b70.md](benchmarks/2026-12-13-qwen4-gguf-b70.md) |
+| `STRATA_SYCL_QWEN4_GDN_C16` | on / off | Intel Arc | [INTEL.md](INTEL.md), [2026-12-13-qwen4-gguf-b70.md](benchmarks/2026-12-13-qwen4-gguf-b70.md) |
+| `STRATA_SYCL_QWEN4_GREEDY_HEAD` | on / off | Intel Arc | [INTEL.md](INTEL.md), [2026-12-13-qwen4-gguf-b70.md](benchmarks/2026-12-13-qwen4-gguf-b70.md) |
 | `STRATA_SYCL_SHARED_KV_CELLS` | number | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_SHARED_KV_PARK_OVERWRITE` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_TLA_ATTN` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
@@ -722,7 +725,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WATCHDOG_S` | text | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (287)
+## Switches that go back to earlier behaviour (288)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -913,7 +916,7 @@ version made it the default.
 | `STRATA_PREFILL_LOAN_WALK` | on / off | NVIDIA and AMD | v0.2.16 | - |
 | `STRATA_PREFILL_STREAM_MIN` | number | NVIDIA and AMD, Intel Arc | v0.2.16 | [AMD_HIP.md](AMD_HIP.md), [STRIX_HALO.md](STRIX_HALO.md), [README.md](bench-results/2026-10-09-community-strix-halo-laptop-70w/README.md) |
 | `STRATA_PREFILL_TAIL_LOAN` | on / off | NVIDIA and AMD | v0.2.16 | - |
-| `STRATA_PROMPT_ATTN_ESIMD` | number | Intel Arc | v0.2.16 | [INTEL.md](INTEL.md) |
+| `STRATA_PROMPT_ATTN_ESIMD` | number | Intel Arc | v0.2.16 | [INTEL.md](INTEL.md), [2026-12-13-qwen4-gguf-b70.md](benchmarks/2026-12-13-qwen4-gguf-b70.md) |
 | `STRATA_PROMPT_ATTN_OLD` | on / off | NVIDIA and AMD, Intel Arc | v0.2.16 | [NVIDIA_V100.md](NVIDIA_V100.md), [OLDER_GPUS.md](OLDER_GPUS.md), [README.md](bench-results/2026-10-03-v100-prompt-attn/README.md) |
 | `STRATA_Q2_WARP` | on / off | NVIDIA and AMD | v0.2.16 | [DETAILS.md](DETAILS.md) |
 | `STRATA_Q36_CHUNK` | number | NVIDIA and AMD | v0.2.16 | [QWEN36.md](QWEN36.md) |
@@ -997,6 +1000,7 @@ version made it the default.
 | `STRATA_SYCL_QWEN4_DENSE_GDN` | on / off | Intel Arc | - | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_QWEN4_EXPERTS` | on / off | Intel Arc | - | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_QWEN4_HC` | on / off | Intel Arc | - | [INTEL.md](INTEL.md) |
+| `STRATA_SYCL_QWEN4_HC_COLUMNS` | on / off | Intel Arc | - | [INTEL.md](INTEL.md), [2026-12-13-qwen4-gguf-b70.md](benchmarks/2026-12-13-qwen4-gguf-b70.md) |
 | `STRATA_SYCL_QWEN4_HC_PACK` | on / off | Intel Arc | - | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_QWEN4_IQ4` | on / off | Intel Arc | - | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_QWEN4_MOE_DOWN` | on / off | Intel Arc | - | [INTEL.md](INTEL.md) |

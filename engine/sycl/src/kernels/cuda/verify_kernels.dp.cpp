@@ -4,6 +4,7 @@
 // elementwise.cu) with the same operation order, so a verify window reproduces plain decode bit for bit.
 #define DPCT_PROFILING_ENABLED
 #include "../../qwen4_bmg.hpp"
+#include "../qwen4_output_prefetch.hpp"
 #include <sycl/sycl.hpp>
 #include "strata/kprof.hpp"
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
@@ -537,10 +538,10 @@ inline float gdn_qwen4_ordered_row_sum(sycl::sub_group sg, float value) {
 
 // A subgroup owns four state columns. All tokens finish their recurrent
 // updates before the workgroup reduces their output norms together.
-template <bool Quantize>
+template <bool Quantize, bool Prefetch = false>
 void gdn_qwen4_readonly_norm(sycl::queue& q, const float* state, const float* h, const float* gate,
                             const float* beta, const float* z, const float* gamma, float eps,
-                            float* y, int tokens, GdnQ81* xq) {
+                            float* y, int tokens, GdnQ81* xq, const uint8_t* output_codes = nullptr) {
     constexpr int K = 16, H = 32, C = (H + 2 * K) * S;
     constexpr int width = 16, cols = width / RG, threads = S * RG;
     strata::kprof::kp(&q, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& cgh) {
@@ -598,6 +599,7 @@ void gdn_qwen4_readonly_norm(sycl::queue& q, const float* state, const float* h,
                     if (l == 0) squares[t * (S / 32) + warp] = sq;
                 }
                 it.barrier(sycl::access::fence_space::local_space);
+                if constexpr (Prefetch) qwen4_output::prefetch<4096>(output_codes, it.get_global_linear_id());
                 if constexpr (Quantize) {
                     // Match the standalone Q8_1 quantizer's 32-column reduction.
                     for (int pair = id; pair < tokens * S / 2; pair += threads) {
@@ -647,13 +649,14 @@ void gdn_qwen4_readonly_norm(sycl::queue& q, const float* state, const float* h,
 
 // Four row groups of the same state column share one subgroup. Each
 // token's state update keeps its original FMA and row reduction order.
+template <int Registers>
 void gdn_qwen4_commit(sycl::queue& q, float* state, int64_t state_stride,
                             const float* h, int64_t h_stride, const float* gate, const float* beta,
                             int64_t gb_stride, int n_layers, const int32_t* n_keep) {
     constexpr int H = 32, K = 16, C = (H + 2 * K) * S, Width = 16, Lanes = Width / RG;
     constexpr int Columns = 32, Threads = Columns * RG;
     strata::kprof::kp(&q, __FILE__, __func__, __LINE__)->parallel_for(sycl::nd_range<1>(size_t(n_layers) * H * S * RG, Threads),
-        sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>},
+        sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<Registers>},
         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(Width)]] {
             const int n = *n_keep;
             if (n <= 0) return;
@@ -2215,7 +2218,12 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
         reinterpret_cast<uintptr_t>(h) % vector_alignment == 0 &&
         h_stride % (vector_alignment / sizeof(float)) == 0 &&
         qwen4_bmg::dense_gdn() && qwen4_bmg::verify(queue->get_device())) {
-        gdn_qwen4_commit(*queue, state, state_stride, h, h_stride, gate, beta, gb_stride, n_layers, n_keep);
+        // The short Battlemage commit fits in 128 registers. Keep the same
+        // subgroup size and update the recurrent state in token order.
+        if (n_max <= 8)
+            gdn_qwen4_commit<128>(*queue, state, state_stride, h, h_stride, gate, beta, gb_stride, n_layers, n_keep);
+        else
+            gdn_qwen4_commit<256>(*queue, state, state_stride, h, h_stride, gate, beta, gb_stride, n_layers, n_keep);
         check("gdn_commit_layers");
         return true;
     }
@@ -2420,7 +2428,8 @@ void gdn_step_norm_qkreg(float* state, const float* h, int conv_channels, const 
 
 bool gdn_try_qwen4_readonly_norm(const float* state, const float* h, int conv_channels, const float* gate,
                                  const float* beta, const float* z, const float* gamma, float eps,
-                                 float* y, int h_k, int h_v, int n_tok, void* stream, void* xq_out) {
+                                 float* y, int h_k, int h_v, int n_tok, void* stream, void* xq_out,
+                                 const uint8_t* output_codes) {
     if (n_tok < 1 || n_tok > 8 || h_k != 16 || h_v != 32 || conv_channels != 8192 ||
         reinterpret_cast<uintptr_t>(h) % alignof(sycl::float8) != 0)
         return false;
@@ -2429,8 +2438,11 @@ bool gdn_try_qwen4_readonly_norm(const float* state, const float* h, int conv_ch
     if (xq_out) {
         static const bool split = [] { const char* v = std::getenv("STRATA_GDN_SPLIT"); return v && v[0] == '1'; }();
         if (split) return false;
-        gdn_qwen4_readonly_norm<true>(q, state, h, gate, beta, z, gamma, eps, y, n_tok,
-                                      static_cast<GdnQ81*>(xq_out));
+        auto* image = static_cast<GdnQ81*>(xq_out);
+        if (output_codes && n_tok >= 2)
+            gdn_qwen4_readonly_norm<true, true>(q, state, h, gate, beta, z, gamma, eps, y, n_tok, image, output_codes);
+        else
+            gdn_qwen4_readonly_norm<true>(q, state, h, gate, beta, z, gamma, eps, y, n_tok, image);
     } else {
         gdn_qwen4_readonly_norm<false>(q, state, h, gate, beta, z, gamma, eps, y, n_tok, nullptr);
     }

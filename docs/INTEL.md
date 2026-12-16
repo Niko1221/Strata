@@ -426,7 +426,7 @@ on the SYCL port they are ([Pictures](#pictures-on-an-arc)).
 
 ## Qwen4-35B-A3B GGUF on Battlemage
 
-The [B70 benchmark](benchmarks/2026-12-13-qwen4-gguf-b70.md) covers Control Auto and named DFlash 2 on UD-Q4_K_XL and UD-IQ4_XS, plus a direct UD-IQ4_XS engine run. The engine can keep the entire expert cache resident and use owned prompt buffers when both fit on a single Battlemage GPU. Explicit `--prefill-borrow` and `--no-prefill-borrow` remain available. The resident kernel groups require separate prompt buffers and a single request slot.
+The [B70 benchmark](benchmarks/2026-12-13-qwen4-gguf-b70.md) covers Control Auto and named DFlash 2 on UD-Q4_K_XL and UD-IQ4_XS, plus the opt-in direct UD-IQ4_XS configuration. The direct build uses sycl-tla at `87f6850680a580654b9ea2c80dbc01aeb36ad231` for `STRATA_SYCL_TLA_EXPERT_GU=ON`. The recipe lists the two required legacy headers. The engine can keep the entire expert cache resident and use owned prompt buffers when both fit on a single Battlemage GPU. Explicit `--prefill-borrow` and `--no-prefill-borrow` remain available. The resident kernel groups require separate prompt buffers and a single request slot.
 
 | Setting | Effect |
 |---|---|
@@ -448,10 +448,30 @@ The [B70 benchmark](benchmarks/2026-12-13-qwen4-gguf-b70.md) covers Control Auto
 | `STRATA_SYCL_QWEN4_DEVICE_EXPERTS=1` | Opt in to grouped expert prefill on eligible Battlemage source builds with sycl-tla. This can change the output. |
 | `STRATA_SYCL_QWEN4_DEVICE_EXPERTS=2` | Opt in to ESIMD grouped GGUF prefill on single-device Battlemage Qwen4 AOT builds. Requires all experts resident. With `--kv-grow`, later growth can evict experts and disable grouping. If the full KV fits, set `STRATA_KV_GROW_INIT` to the desired context capacity, including generation, and verify expert residency. Supports IQ4_XS gate/up with Q4_K or Q5_K down, and Q4_K or Q5_K gate/up with Q5_K or Q6_K down. It reads the original expert cache, unpacks weights to FP16 in registers and accumulates in FP32. This can change the output relative to automatic INT8/FP16 selection. |
 | `STRATA_SYCL_QWEN4_DEVICE_EXPERTS=3` | Use the same resident ESIMD products as mode 2 and store the down projection in FP16 before combining the selected experts. Accumulation and routing weights stay in FP32. Values outside the finite FP16 range are clipped. This reduces intermediate traffic and can change the output. |
+| `STRATA_SYCL_QWEN4_GREEDY_HEAD=1` | Opt in to pruning the Q6_K output projection for greedy DFlash 2 decoding. Requires 243 MiB of extra VRAM. |
+
+The greedy head works on one Battlemage GPU with all experts resident, one request
+at a time and a planar 248,320 × 2,048 Q6_K output matrix. For windows of one to
+eight rows it reads the high four bits of every weight to bound each token's score.
+It evaluates all six bits for every token that can still win or tie. The original
+weights stay available for full logits. The initial window, sampling, history penalties,
+follow mode and log probability requests keep the full projection. If the extra buffer
+would consume the reserve or leave less than 512 MiB free, the engine skips it.
+Leave the setting unset to keep the full projection for every window.
+
+The resident HC up projection packs each pair of 16 coefficients into two 16-byte
+loads with their scales. It keeps one byte per weight and verifies the original BF16
+bits before using the packed matrix. Ineligible matrices retain the existing fallback.
 
 On a fully resident single-device Qwen4 GGUF pack, `STRATA_PREFILL_RING=8` requests routed-only staging. With ESIMD device experts (mode 2 or 3) and owned prefill buffers, the embedding uses the later output buffer and the HC gates reuse the attention and expert scratch region. Pair this with `STRATA_PREFILL_MMQ=0` to avoid extra INT8 staging slots. Check expert residency and the FP16 prompt projection cache after changing chunk or KV capacity. Reducing the ring can slow a workload that streams non-resident experts.
 
 The Qwen4 resident HC upmix uses the existing `STRATA_HC_UPMIX` setting and requires a source build with sycl-tla. It uses the same Battlemage eligibility on G21 and G31. `STRATA_GDN_XE` retains its upstream default. Batch commit is automatic on qualifying Qwen4 SYCL sessions. `STRATA_COMMIT_BATCH=0` selects per-layer commit.
+
+Battlemage AOT builds pack eligible resident Qwen4 six-bit HC up weights
+by column for single-slot DFlash 2 and by row for other modes, including Auto.
+Rows support single-token Q6 reads. Columns handle 2–8 contiguous rows with
+compatible Q8 down and injection weights and use BF16 for single-token reads.
+Set `STRATA_SYCL_QWEN4_HC_COLUMNS=0` to force rows or `=1` to force columns.
 
 Qwen4 resident MoE defaults to quantize once and use compact resident plans. `STRATA_VERIFY_QDEDUP` overrides activation deduplication. Setting `STRATA_RESIDENT_PLAN_COMPACT=1` selects the compact planner without fused routing. Setting it to `0` selects the full-size planner without fused routing.
 
@@ -459,7 +479,7 @@ On qualifying Battlemage GGUF builds, Control's named DFlash 2 launch uses linea
 
 Set `STRATA_SYCL_QWEN4_DF2_PROMPT=1` on Battlemage to fill the Qwen4 DFlash 2 context ring in tiles of up to 128 rows. It applies to in-order prompt updates of at least 16 rows with five taps, two KV heads and the 2,048-wide pack. It reuses the ring rebuild scratch and keeps the eight-row decode graph. Leaving it unset keeps the original prompt path.
 
-Two more controls apply to the causal Qwen4 DFlash 2 pack on a single
+The following controls apply to the causal Qwen4 DFlash 2 pack on a single
 Battlemage device with resident experts and one request at a time.
 
 - `STRATA_SYCL_QWEN4_DF2_WINDOW` limits the history read by the **drafter**.
@@ -472,6 +492,21 @@ Battlemage device with resident experts and one request at a time.
   and no split, suffix, or lookup-chain drafting. The target verifies the tree
   in one pass and commits only the matching path. The tree threshold replaces
   the linear draft confidence threshold on eligible windows.
+- `STRATA_SYCL_QWEN4_DF2_HEAD=1` enables an approximate shortlist for the
+  **drafter only**. It scores the draft vocabulary with two-bit weights, then
+  recomputes 1,024 candidates per position with the original Q6_K weights and
+  keeps the best 16. This can change the proposals and acceptance rate.
+  The target still verifies every token. This option requires a Battlemage
+  AOT build, an eight-row greedy tree and a planar Q6_K draft head with
+  32,768 to 131,072 entries. The 98,337-entry head needs about 63 MiB of
+  extra VRAM. If the buffer would leave less than 512 MiB free, the drafter
+  keeps its full projection. Leave the option unset to use the full projection.
+- `STRATA_SYCL_QWEN4_DF2_HISTORY=1` gives the oldest 64 positions in the
+  short window eight times their usual attention weight before normalization.
+  This applies from position 2,048 on the 256-token, eight-row greedy draft
+  path with the default 64-key attention tiles. It can change the proposals
+  and acceptance rate. It is off by default and works independently of the
+  draft head shortlist. The target still uses its full history.
 
 For example, set the window to 256 and the threshold to 0.225 with
 `--spec 8 --mtp-max-t 8 --suffix-draft 0`. Compare both draft counts and

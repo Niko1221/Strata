@@ -61,23 +61,55 @@ inline bool fit_hc_up_q6(const uint16_t* source, uint8_t (&codes)[16], float& sc
     return false;
 }
 
-inline bool pack_hc_up_q6(const uint16_t* source, size_t elements, uint8_t* packed) {
-    if (!elements || elements % 16) return false;
-    for (size_t i = 0; i < elements; i += 16) {
-        uint8_t codes[16];
-        float scale;
-        if (!fit_hc_up_q6(source + i, codes, scale)) return false;
-        for (int j = 0; j < 16; j += 8) {
-            uint32_t low = 0;
-            uint16_t high = 0;
-            for (int k = 0; k < 8; ++k) {
-                low |= uint32_t(codes[j + k] & 15) << (4 * k);
-                high |= uint16_t((codes[j + k] >> 4) << (2 * k));
+// Each SIMD16 lane consumes two groups of eight, 128 positions apart.
+// Keep three sets of four signed codes in the upper six bits of a byte.
+// The fourth set occupies two bits in each set. A lane fetches 12 bytes
+// of codes and one FP32 scale, then exchanges scales with its neighbor.
+// The layout stays at one byte per BF16 weight.
+inline bool pack_hc_up_q6(const uint16_t* source, size_t elements, uint8_t* packed, bool columns = false) {
+    if (columns && elements != 4 * 2048 * 256) return false;
+    constexpr size_t width = 256;
+    if (!elements || elements % width) return false;
+    for (size_t row = 0; row < elements; row += width) {
+        for (int group = 0; group < 8; group++) {
+            uint8_t codes[2][16];
+            float scale[2];
+            for (int half = 0; half < 2; ++half) {
+                if (!fit_hc_up_q6(source + row + half * 128 + 16 * group, codes[half], scale[half])) return false;
+                // Unpacking puts the six-bit integer in bits 10..15 of an
+                // int16. Only accept exact power-of-two scale conversions.
+                if (scale[half] != 0.f && !std::isnormal(scale[half] * 0x1p-10f)) return false;
             }
-            std::memcpy(packed + (i + j) / 2, &low, sizeof(low));
-            std::memcpy(packed + elements / 2 + (i + j) / 4, &high, sizeof(high));
+            for (int side = 0; side < 2; ++side) {
+                const int lane = 2 * group + side;
+                uint32_t words[4]{};
+                for (int i = 0; i < 4; ++i) {
+                    const int j = 8 * side + i;
+                    // The fitted values are biased by 32. Flip the sign bit
+                    // to obtain the six-bit two's complement representation.
+                    const unsigned last = codes[1][j + 4] ^ 32u;
+                    for (int set = 0; set < 3; ++set) {
+                        const unsigned v = codes[set / 2][j + (set % 2) * 4] ^ 32u;
+                        const unsigned byte = (v << 2) | ((last >> (2 * set)) & 3u);
+                        words[set] |= uint32_t(byte) << (8 * i);
+                    }
+                }
+                words[3] = std::bit_cast<uint32_t>(scale[side] * 0x1p-10f);
+                if (columns) {
+                    // The four streams for one 32-column block stay together.
+                    // Each 16-column panel holds 64 consecutive SIMD reads.
+                    const size_t output = row / width;
+                    const size_t stream = output / 2048, col = output % 2048;
+                    const size_t panel = (col / 32 * 4 + stream) * 32 + (col / 16 % 2) * 16;
+                    for (int w = 0; w < 4; ++w) {
+                        const size_t at = panel * width + ((4 * lane + w) * 16 + col % 16) * sizeof(uint32_t);
+                        std::memcpy(packed + at, &words[w], sizeof(uint32_t));
+                    }
+                } else {
+                    std::memcpy(packed + row + lane * sizeof(words), words, sizeof(words));
+                }
+            }
         }
-        std::memcpy(packed + 3 * elements / 4 + (i / 16) * sizeof(scale), &scale, sizeof(scale));
     }
     return true;
 }

@@ -1,6 +1,7 @@
 // src/kernels/cuda/qsa_select.cu - see include/strata/kernels/qsa_select.hpp.
 #define DPCT_PROFILING_ENABLED
 #include "../../qwen4_bmg.hpp"
+#include "../qwen4_tree.hpp"
 #include <sycl/sycl.hpp>
 #if !defined(STRATA_NO_DG2_XMX) && !defined(STRATA_XMX_SG8_ONLY)   // the joint_matrix block scorer (block_scores_xmx)
 #include <sycl/ext/oneapi/matrix/matrix.hpp>
@@ -1495,9 +1496,10 @@ void launch_scores_transposed(void* stream, const float* pooled, const float* de
         });
 }
 
+template <bool Tree = false>
 void qwen4_decode_scores16(strata::kprof::QP queue, const float* pooled, const float* dead,
                            const float* q_idx, const int32_t* steps, int nq,
-                           int64_t max_blocks, float* out) {
+                           int64_t max_blocks, float* out, const float* blocks = nullptr) {
     constexpr int lanes = 16, blocks_per_group = 8, groups = 512;
     constexpr int threads = blocks_per_group * lanes;
     queue.submit([&](sycl::handler& h) {
@@ -1522,14 +1524,23 @@ void qwen4_decode_scores16(strata::kprof::QP queue, const float* pooled, const f
                  b += groups * blocks_per_group) {
                 const auto* keys = reinterpret_cast<const sycl::float4*>(pooled) + b * (IDX_DIM / 4);
                 const auto* tail = reinterpret_cast<const sycl::float4*>(dead);
-                const auto kl = b < top ? keys[lane] : sycl::float4{};
-                const auto kh = b < top ? keys[lane + lanes] : sycl::float4{};
+                // A branch may finish the same block with different keys.
+                // Only fetch a common key for a complete prefix block.
+                const int shared = Tree ? steps[kStepPos] / R : top;
+                const auto kl = b < shared ? keys[lane] : sycl::float4{};
+                const auto kh = b < shared ? keys[lane + lanes] : sycl::float4{};
                 for (int qi = 0; qi < nq; ++qi) {
                     const auto* step = steps + qi * kStepCount;
                     const int end = step[kStepNBid];
                     if (b > end) continue;
-                    const auto low = b == end ? tail[lane] : kl;
-                    const auto high = b == end ? tail[lane + lanes] : kh;
+                    const auto* key = tail;
+                    if constexpr (Tree) {
+                        if (b >= shared && b < end)
+                            key = reinterpret_cast<const sycl::float4*>(blocks + (qi * 2 + b - shared) * IDX_DIM);
+                    }
+                    const bool local = Tree ? b >= shared : b == end;
+                    const auto low = local ? key[lane] : kl;
+                    const auto high = local ? key[lane + lanes] : kh;
                     float score = 0.f;
 #pragma unroll
                     for (int head = 0; head < IDX_HEADS; ++head) {
@@ -1929,6 +1940,12 @@ bool topk_scan_on() {
     return on;
 }
 }  // namespace
+
+void qwen4_tree_scores(const float* pooled, const float* dead, const float* blocks, const float* queries,
+                       const int32_t* steps, int n, int64_t stride, float* scores, void* stream) {
+    qwen4_decode_scores16<true>(strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__),
+                               pooled, dead, queries, steps, n, stride, scores, blocks);
+}
 
 void qsa_block_scores_rows(const QsaScoreRows& rows, const float* q_idx, const int32_t* steps, int64_t nq,
                            int64_t max_blocks, const QsaShapes& s, float* scores, void* stream) {

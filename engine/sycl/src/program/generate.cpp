@@ -10424,8 +10424,10 @@ int main(int argc, char **argv) try {
         };
         if (!multi_gpu && xcache.slots() >= g.n_layers * g.n_expert) {
             const size_t reserve = size_t(std::max(0, o.vram_reserve_mib)) << 20;
-            ver.pack_qwen4_hc_weights(reserve, o.no_prefill_borrow);
+            const bool single_slot_dflash2 = o.batch < 2 && o.draft == "dflash2" && strata::qwen4_bmg::resident();
+            ver.pack_qwen4_hc_weights(reserve, o.no_prefill_borrow, single_slot_dflash2);
             ver.pack_qwen4_decode_weights(reserve);
+            if (single_slot_dflash2) ver.pack_qwen4_greedy_head(reserve);
         }
         if (strata::qwen4_bmg::resident()) strata::kernels::b60_build_dense_q8_caches();
         {
@@ -13244,6 +13246,7 @@ int main(int argc, char **argv) try {
                     std::remove(fp);
                 }
             }
+            if (use_df2) df2.use_greedy_tree(use_tree_policy && fol.empty());
             static std::FILE* fol_lp = [] {
                 const char* p = std::getenv("STRATA_FOLLOW_LOGPOS");
                 return p != nullptr ? std::fopen(p, "ab") : nullptr;
@@ -14271,7 +14274,9 @@ int main(int argc, char **argv) try {
                 strata::workload_trace::set_context(p, T, -1);
                 strata::workload_trace::Scope verify_trace("decode.verify", nullptr, T);
                 const Clock::time_point tw0 = Clock::now();
-                if (!ver.run(T, window.data(), p, win_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
+                // Keep all logits for the initial window, follow mode and logprob requests.
+                const bool argmax_only = !first_window && fol.empty() && req_logprobs < 0;
+                if (!ver.run(T, window.data(), p, win_pool_fn, win_pool_user, outv.data(), err, argmax_only) || drive.d.failed) {
                     const char* msg = drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str();
                     std::printf("ERR %s\n", msg);
                     if (strata::device_is_lost() || strata::is_device_lost(err)) device_lost_exit(1);

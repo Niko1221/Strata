@@ -43,6 +43,8 @@
 #include <string>
 #include <vector>
 
+namespace strata::kernels { enum class HcUpLayout; }
+
 namespace strata::core {
 
 class NativeHead;
@@ -107,15 +109,18 @@ public:
     bool init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
               const NativeHead* head, int max_t, std::string& err);
 
-    /// Prepare the resident Qwen4 shared expert Q8_0 projections before graph capture.
-    void pack_qwen4_hc_weights(size_t reserve_bytes, bool owned_prefill);
+    /// Pack resident HC weights once before graph capture.
+    void pack_qwen4_hc_weights(size_t reserve_bytes, bool owned_prefill, bool single_slot_dflash2);
     Qwen4TreeWindow& tree_window() { return tree_; }
     void pack_qwen4_decode_weights(size_t reserve_bytes);
+    void pack_qwen4_greedy_head(size_t reserve_bytes);
     bool qwen4_merged_down() const { return qwen4_shared_packed_; }
 
     /// One window: `tokens[0..T)` at positions pos0.., the pool served per layer; `out[t]` = argmax after token t.
     /// The PLE rows are gathered here from `ss.ple_prev` and the tokens.  Captures the T-token graph on first use.
-    bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
+    /// argmax_only permits the greedy Q6 head. Reading full logits later replays just the output projection.
+    bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err,
+             bool argmax_only = false);
     /// Diagnostics: row `t` of the last window's head logits (n_vocab floats) to the host. Valid after run().
     bool copy_logits(int t, float* host) const;
     int64_t vocab() const { return next_ ? next_->vocab() : n_vocab_; }
@@ -499,8 +504,15 @@ private:
 
     std::vector<std::pair<const void*, uint8_t*>> qwen4_decode_packed_;
     bool qwen4_shared_packed_ = false;
+    uint8_t* greedy_head_ = nullptr;
+    float greedy_scale_ = 0.f;
+    bool greedy_capture_ = false;
+    mutable int last_greedy_rows_ = 0;
+    void restore_head_logits() const;
+    // Bank 0 is linear. Banks 1..3 are the sparse attention tree layouts.
+    dpct::experimental::command_graph_exec_ptr greedy_graphs_[4][9] = {};
     uint8_t* qwen4_hc_up_ = nullptr;           ///< device slab indexed by layer and half
-    bool qwen4_hc_up_q6_ = false;
+    kernels::HcUpLayout qwen4_hc_up_layout_{};   ///< encoding of the uploaded slab
     uint8_t* qwen4_hc_down_ = nullptr;         ///< adjacent down and inject images per layer and half
     bool qwen4_hc_down_q8_ = false;
     const WeightTable* wt_ = nullptr;

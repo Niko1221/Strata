@@ -12,6 +12,7 @@
 // Everything is asynchronous on the queue, allocates nothing and can be recorded into a sycl graph.
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
+#include <sycl/ext/oneapi/experimental/prefetch.hpp>
 #include <dpct/dpct.hpp>
 #if defined(STRATA_XMX_SG16)
 #include <sycl/ext/intel/esimd.hpp>
@@ -247,9 +248,120 @@ static int df2_attention_mode() {
 
 bool df2_short_block_supported() { return df2_attention_mode() == 2; }
 
+// Eight causal draft rows share the two KV heads. Each group handles 16
+// queries on one KV head and a 64-key chunk. Transpose K in local memory
+// for the score dot products and leave V contiguous for the weighted sum.
+static void qwen4_history_attention(sycl::queue* queue, const float* q, const float* kring, const float* vring,
+                                    const float* kblk, const float* vblk, const int32_t* anchor_pos, float* part,
+                                    void* xq, float* xd, const int64_t* tag, const int32_t* epoch_ptr) {
+    static_assert(kDf2Rows == 8 && HD == 128);
+    constexpr int slots = 2064, window = 256, chunk_size = 64, chunks = 5;
+    constexpr int queries = 8 * 16, group = 16, lanes = 32, stride = 34;
+    using F = sycl::float4;
+    queue->submit([&](sycl::handler& h) {
+        sycl::local_accessor<F, 1> keys(32 * stride, h), values(32 * lanes, h), query(group * lanes, h);
+        h.parallel_for(sycl::nd_range<2>{{chunks, queries * lanes}, {1, group * lanes}}, [=](nd_item<2> it) DF2_SG32 {
+            const auto sg = it.get_sub_group();
+            const int sub = sg.get_group_linear_id(), lane = sg.get_local_linear_id();
+            const int chunk = it.get_group(0), slot = it.get_group(1) * group + sub;
+            const int row = slot % 32 / 4, head = slot / 32 * 4 + slot % 4, kv = head / 8;
+            const int pos = *anchor_pos, lo = sycl::max(0, pos - (window - 1));
+            const int history = pos - lo, end = history + kDf2Rows, start = chunk * chunk_size;
+            const int64_t epoch = tag ? int64_t(*epoch_ptr) << 32 : 0;
+            float* dst = part + (chunk * queries + slot) * (HD + 2);
+            const auto* qrow = reinterpret_cast<const F*>(q) + (row * 16 + head) * lanes;
+            query[sub * lanes + lane] = qrow[lane] * sycl::rsqrt(float(HD));
+            float peak = -INFINITY, denom = 0.f;
+            F output(0.f);
+            for (int base = start; base < sycl::min(end, start + chunk_size); base += 32) {
+                if (base != start) bar(it);
+#pragma unroll
+                for (int i = 0; i < 32; i += group) {
+                    const int key = sub + i, index = base + key;
+                    F k(0.f), v(0.f);
+                    if (index < history) {
+                        const int at = (kv * slots + (lo + index) % slots) * lanes + lane;
+                        k = reinterpret_cast<const F*>(kring)[at];
+                        v = reinterpret_cast<const F*>(vring)[at];
+                    } else if (index < end) {
+                        const int at = ((index - history) * 2 + kv) * lanes + lane;
+                        k = reinterpret_cast<const F*>(kblk)[at];
+                        v = reinterpret_cast<const F*>(vblk)[at];
+                    }
+                    keys[lane * stride + key] = k;
+                    values[key * lanes + lane] = v;
+                }
+                bar(it);
+                const int index = base + lane;
+                const bool live = index < history
+                    ? lo + index > pos + row - window && (!tag || tag[(lo + index) % slots] == (epoch | int64_t(lo + index)))
+                    : index < end && index - history <= row;
+                float score = 0.f;
+#pragma unroll 16
+                for (int d = 0; d < lanes; ++d) {
+                    const F a = query[sub * lanes + d], b = keys[d * stride + lane];
+                    score += a.x() * b.x() + a.y() * b.y() + a.z() * b.z() + a.w() * b.w();
+                }
+                if (!live) score = -INFINITY;
+                const float next = sycl::fmax(peak, sycl::reduce_over_group(sg, score, sycl::maximum<float>()));
+                const float correction = peak == -INFINITY ? 0.f : sycl::exp(peak - next);
+                const float weight = score == -INFINITY ? 0.f : sycl::exp(score - next);
+                // Match the four adjacent additions and the subsequent
+                // butterfly from the original 32-key softmax tile.
+                float sum = 0.f;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) sum += sycl::select_from_group(sg, weight, (lane & ~3) + j);
+#pragma unroll
+                for (int step = 4; step < lanes; step *= 2) sum += xorf(sg, sum, step);
+                denom = denom * correction + sum;
+                peak = next;
+                output *= correction;
+#pragma unroll 16
+                for (int j = 0; j < 32; ++j) {
+                    F v = values[j * lanes + lane];
+                    output = sycl::fma(F(sycl::group_broadcast(sg, weight, j)), v, output);
+                }
+            }
+            if (lane == 0) {
+                // Give the oldest chunk the same factor of eight at merge.
+                if (pos >= 2048 && chunk == 0) peak += 2.07944154f;
+                dst[0] = peak;
+                dst[1] = denom;
+            }
+            // Two metadata floats precede the unaligned payload.
+            __builtin_memcpy(dst + 2 + lane * 4, &output, sizeof(output));
+        });
+    });
+
+    queue->parallel_for(sycl::nd_range<1>{queries * HD, HD}, [=](nd_item<1> it) DF2_SG32 {
+        const auto sg = it.get_sub_group();
+        const int slot = it.get_group(0), d = it.get_local_id(0);
+        const float* base = part + slot * (HD + 2);
+        float peak = -INFINITY, sum = 0.f, value = 0.f;
+        float maxima[chunks], scale[chunks], payload[chunks];
+#pragma unroll
+        for (int j = 0; j < chunks; ++j) {
+            const float* p = base + j * queries * (HD + 2);
+            maxima[j] = p[0];
+            scale[j] = p[1];
+            payload[j] = p[2 + d];
+            peak = sycl::fmax(peak, maxima[j]);
+        }
+#pragma unroll
+        for (int j = 0; j < chunks; ++j) {
+            const float w = maxima[j] == -INFINITY ? 0.f : sycl::exp(maxima[j] - peak);
+            sum += scale[j] * w;
+            value = sycl::fma(payload[j], w, value);
+        }
+        const int row = slot % 32 / 4, head = slot / 32 * 4 + slot % 4;
+        quant_block<true>(sg, sum > 0.f ? value / sum : 0.f, head * 4 + d / 32, row, 2048, static_cast<int8_t*>(xq), xd);
+    });
+}
+
 template <int Rows, bool ShortRing = false>
 static void df2_attention_rows(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos, int ring_size,
-                   int window, int heads, int kv, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch_ptr, bool causal) {
+                   int window, int heads, int kv, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch_ptr, bool causal,
+                   bool weight_history = false) {
     const int ring_slots = ShortRing ? 2064 : ring_size;
     const int q_heads = ShortRing ? 16 : heads, kv_heads = ShortRing ? 2 : kv;
     if (q_heads < 4 || (q_heads % 4) != 0 || kv_heads < 1 || ((q_heads / 4) % kv_heads) != 0)
@@ -266,8 +378,12 @@ static void df2_attention_rows(const float* q, const float* kring, const float* 
         if (causal && av == 2 && CK == 64 && window >= 64 && window <= 512 &&
             ring_slots == 2064 && q_heads == 16 && kv_heads == 2 &&
             qwen4_bmg::resident() && qwen4_bmg::verify(qu->get_device())) {
+            if (weight_history && window == 256) {
+                qwen4_history_attention(qu, q, kring, vring, kblk, vblk, anchor_pos, part, xq, xd, tag, epoch_ptr);
+                return;
+            }
             df2_attention_rows<Rows, true>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots,
-                window, q_heads, kv_heads, part, xq, xd, stream, tag, epoch_ptr, causal);
+                window, q_heads, kv_heads, part, xq, xd, stream, tag, epoch_ptr, causal, weight_history);
             return;
         }
     }
@@ -405,7 +521,19 @@ static void df2_attention_rows(const float* q, const float* kring, const float* 
                     }
                 }
                 bar(it);
-                if (tid < query_count) { pbase[tid * 130] = m_s[tid]; pbase[tid * 130 + 1] = l_s[tid]; }
+                if (tid < query_count) {
+                    float peak = m_s[tid];
+                    // ShortRing reads 64 keys per tile. When the full 2048-key
+                    // history would be available, give the oldest retained tile
+                    // eight times its mass in the final softmax merge. Shifting
+                    // just the maximum leaves the within-tile weights unchanged.
+                    if constexpr (ShortRing) {
+                        constexpr float log_eight = 2.07944154f;
+                        if (weight_history && s >= 2048 && chunk == 0) peak += log_eight;
+                    }
+                    pbase[tid * 130] = peak;
+                    pbase[tid * 130 + 1] = l_s[tid];
+                }
 #pragma unroll
                 for (int i = 0; i < 2; ++i) {
                     float* o = pbase + (size_t) (qg_pv * 2 + i) * 130 + 2 + dg_pv * 8;
@@ -582,6 +710,13 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
                    void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch_ptr, bool causal) {
     df2_attention_rows<kDf2Rows>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, q_heads, kv_heads,
                                 part, xq, xd, stream, tag, epoch_ptr, causal);
+}
+
+void df2_qwen4_history(const float* q, const float* kring, const float* vring, const float* kblk,
+                       const float* vblk, const int32_t* anchor_pos, int ring_slots, float* part,
+                       void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch_ptr) {
+    df2_attention_rows<kDf2Rows>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, 256, 16, 2,
+                                part, xq, xd, stream, tag, epoch_ptr, true, true);
 }
 
 void df2_short_block_attention(const float* q, const float* kring, const float* vring, const float* kblk,
@@ -1081,11 +1216,30 @@ void df2_rms_quant(const float* h, const float* gamma, float* xn, int rows, int 
 }
 
 // conv (as df2_conv, no residual) then the planar quantization: grid (ceil(H / 32 / 8), rows), 256 work-items
-void df2_conv_quant(const float* x, const float* dyn, int dyn_stride, const float* base, int rows, int H, int group, void* xq, float* xd, void* stream,
-                    int block_len) {
-    if (block_len != 0) throw std::invalid_argument("df2_conv_quant: block_len (R9700 2-branch drafter) is not on SYCL");
+// The two 2048 x 6144 projections and their transpose each occupy
+// 6 MiB of Q4 codes followed by 768 KiB of FP16 scales. Hint every
+// 32nd code line and every fourth scale line while quantizing the input.
+static inline void prefetch_mlp_panel(const uint8_t* panel, size_t lane) {
+    namespace xp = sycl::ext::oneapi::experimental;
+    constexpr size_t codes = 2048 * 6144 / 2, scales = codes / 8;
+    if (lane < codes / (32 * 64))
+        xp::prefetch(reinterpret_cast<const uint32_t*>(panel + lane * 32 * 64), size_t(1),
+                     xp::properties{xp::prefetch_hint_L2});
+    if (lane < scales / (4 * 64))
+        xp::prefetch(reinterpret_cast<const uint32_t*>(panel + codes + lane * 4 * 64), size_t(1),
+                     xp::properties{xp::prefetch_hint_L2});
+}
+
+template <bool Prefetch>
+static void conv_quant_impl(const float* x, const float* dyn, int dyn_stride, const float* base, int rows, int H,
+                            int group, void* xq, float* xd, void* stream, const uint8_t* gate_panel,
+                            const uint8_t* up_panel) {
     int8_t* xqi = static_cast<int8_t*>(xq);
     strata::q_of(stream)->parallel_for(sycl::nd_range<2>({(size_t) rows, (size_t) ((H / 32 + 7) / 8) * 256}, {1, 256}), [=](nd_item<2> it) DF2_SG32 {
+        if constexpr (Prefetch) {
+            prefetch_mlp_panel(gate_panel, it.get_global_linear_id());
+            prefetch_mlp_panel(up_panel, it.get_global_linear_id());
+        }
         const sycl::sub_group sg = it.get_sub_group();
         const int b = (int) it.get_group(0), blk = (int) it.get_group(1) * 8 + (int) (it.get_local_id(1) >> 5), lane = (int) sg.get_local_linear_id();
         if (blk * 32 >= H) return;
@@ -1099,6 +1253,17 @@ void df2_conv_quant(const float* x, const float* dyn, int dyn_stride, const floa
         }
         quant_block(sg, acc, blk, b, H, xqi, xd);
     });
+}
+
+void df2_conv_quant(const float* x, const float* dyn, int dyn_stride, const float* base, int rows, int H, int group, void* xq, float* xd, void* stream,
+                    int block_len) {
+    if (block_len != 0) throw std::invalid_argument("df2_conv_quant: block_len (R9700 2-branch drafter) is not on SYCL");
+    conv_quant_impl<false>(x, dyn, dyn_stride, base, rows, H, group, xq, xd, stream, nullptr, nullptr);
+}
+
+void df2_mlp_conv_quant(const float* x, const float* dyn, const float* base, const uint8_t* gate_panel,
+                        const uint8_t* up_panel, void* xq, float* xd, void* stream) {
+    conv_quant_impl<true>(x, dyn, 512, base, 8, 2048, 16, xq, xd, stream, gate_panel, up_panel);
 }
 
 // The Qwen4 block has only eight rows. Spread the convolution and
@@ -1265,9 +1430,12 @@ void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int3
 }
 
 // silu(gate) * up then the planar quantization: grid (ceil(I / 32 / 8), rows), 256 work-items
-void df2_swiglu_quant(const float* gate, const float* up, int rows, int I, void* xq, float* xd, void* stream) {
+template <bool Prefetch>
+static void swiglu_quant_impl(const float* gate, const float* up, int rows, int I, void* xq, float* xd, void* stream,
+                              const uint8_t* down_panel) {
     int8_t* xqi = static_cast<int8_t*>(xq);
     strata::q_of(stream)->parallel_for(sycl::nd_range<2>({(size_t) rows, (size_t) ((I / 32 + 7) / 8) * 256}, {1, 256}), [=](nd_item<2> it) DF2_SG32 {
+        if constexpr (Prefetch) prefetch_mlp_panel(down_panel, it.get_global_linear_id());
         const sycl::sub_group sg = it.get_sub_group();
         const int b = (int) it.get_group(0), blk = (int) it.get_group(1) * 8 + (int) (it.get_local_id(1) >> 5), lane = (int) sg.get_local_linear_id();
         if (blk * 32 >= I) return;
@@ -1275,6 +1443,15 @@ void df2_swiglu_quant(const float* gate, const float* up, int rows, int I, void*
         const float g = gate[i];
         quant_block(sg, g / (1.0f + sycl::exp(-g)) * up[i], blk, b, I, xqi, xd);
     });
+}
+
+void df2_swiglu_quant(const float* gate, const float* up, int rows, int I, void* xq, float* xd, void* stream) {
+    swiglu_quant_impl<false>(gate, up, rows, I, xq, xd, stream, nullptr);
+}
+
+void df2_mlp_swiglu_quant(const float* gate, const float* up, const uint8_t* down_panel,
+                          void* xq, float* xd, void* stream) {
+    swiglu_quant_impl<true>(gate, up, 8, 6144, xq, xd, stream, down_panel);
 }
 
 // ggml Q4_0 blocks (18 bytes: fp16 d, 16 bytes with value i in the low nibble of byte i and value i + 16 in the high nibble) of a [n_out][n_in] matrix -> the

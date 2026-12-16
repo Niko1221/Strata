@@ -51,6 +51,14 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
 void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
 
+/// Decode unrotated INT8 KV and emit gated Q8_1 rows for Qwen4 verification.
+/// Scratch uses qsa_decode_attn_scratch_floats per query. A false return
+/// leaves the queue and output untouched so the regular batch path can run.
+// Optional output_codes points to the resident 4096 x 2048 Q8 code plane.
+bool qwen4_qsa_gated(const float* query, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                      int64_t cap, const QsaShapes& s, float* scratch, const float* query_gate, void* output,
+                      int64_t n_q, void* stream, const uint8_t* output_codes = nullptr);
+
 /// Up to this many queries of different slots in one qsa_decode_attn_slots call.
 constexpr int kQsaAttnMaxSlots = 8;
 
