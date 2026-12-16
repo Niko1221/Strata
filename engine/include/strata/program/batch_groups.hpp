@@ -102,6 +102,76 @@ inline std::size_t batch_start_slot(bool batch_df2, bool batch_wide_df2, bool df
     return next_slot;
 }
 
+/// Bucketed adaptive batch DFlash2 window planner (Lever 3):
+/// Maps an active-slot prefix count `eff_slots` (1-based) to a uniform draft count per slot `W`
+/// and maps active slot indices to a small canonical prefix bucket `P` in {2, 4, 6, 8, 12, ...}
+/// so batch verify/commit HIP/CUDA graphs collapse from ~33-43 unique captures/burst to <= 4 reusable graphs.
+struct Df2BucketConfig {
+    bool enabled = false;
+    int widths[16] = {3, 3, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};  // indexed by (eff_slots - 1)
+    int count = 8;
+    int max_width = 3;
+};
+
+/// Parse STRATA_BATCH_DF2_BUCKETS:
+/// - nullptr / "" / "0" -> disabled
+/// - "1" / "default"    -> default R9700 ladder {3, 3, 2, 2, 2, 2, 0, 0} (auto-backoff to self-committing fixed graph at c>=7)
+/// - CSV "w1,w2,..."    -> explicit per-slot-count draft widths (e.g. "3,3,2,2,2,2,0,0")
+inline Df2BucketConfig parse_df2_buckets(const char* env_val) {
+    Df2BucketConfig cfg;
+    if (env_val == nullptr || env_val[0] == '\0' || (env_val[0] == '0' && env_val[1] == '\0'))
+        return cfg;
+    cfg.enabled = true;
+    if ((env_val[0] == '1' && env_val[1] == '\0') || std::strcmp(env_val, "default") == 0)
+        return cfg;
+    int n = 0;
+    int max_w = 0;
+    const char* p = env_val;
+    while (*p != '\0' && n < 16) {
+        while (*p == ' ' || *p == '\t' || *p == ',') ++p;
+        if (*p == '\0') break;
+        char* end = nullptr;
+        const long v = std::strtol(p, &end, 10);
+        if (end == p) break;
+        const int w = (int) std::max<long>(0, std::min<long>(v, 7));
+        cfg.widths[n++] = w;
+        if (w > max_w) max_w = w;
+        p = end;
+        while (*p == ' ' || *p == '\t') ++p;
+        if (*p == ',') ++p;
+    }
+    if (n > 0) {
+        cfg.count = n;
+        cfg.max_width = max_w;
+    }
+    return cfg;
+}
+
+/// Canonical prefix bucket size P in {2, 4, 6, 8, 12, 16, ...} covering slots [0, max_active_slot].
+/// Returns 0 when fixed-graph prefix padding should not be used (e.g. active_count < min_active, or when
+/// round-robin slot assignment puts active slots high enough that padding would add > max_pad_slack dummy slots).
+inline int df2_prefix_bucket(int max_active_slot, int total_slots, int active_count, int min_active,
+                             int max_pad_slack = 1) {
+    if (min_active <= 0 || active_count < min_active || max_active_slot < 0 || total_slots <= 0) return 0;
+    const int need = max_active_slot + 1;
+    if (need > total_slots) return 0;
+    int p = need <= 2 ? 2 : need <= 4 ? 4 : need <= 6 ? 6 : need <= 8 ? 8 : ((need + 3) / 4) * 4;
+    if (p > total_slots) p = total_slots;
+    if (max_pad_slack >= 0 && (p - active_count) > max_pad_slack) return 0;
+    return p;
+}
+
+/// Uniform draft rows per slot for a bucket of `eff_slots` slots, respecting drafter cap and window capacity.
+inline int df2_bucket_extra(const Df2BucketConfig& cfg, int eff_slots, int max_drafts, int configured_drafts,
+                            int requested_cap, int win_cap) {
+    if (!cfg.enabled || eff_slots <= 0 || win_cap < eff_slots) return 0;
+    const int idx = std::min(eff_slots, cfg.count) - 1;
+    int w = cfg.widths[idx];
+    const int fit = std::max(0, win_cap / eff_slots - 1);
+    w = std::min({w, fit, max_drafts, configured_drafts, requested_cap});
+    return std::max(0, w);
+}
+
 
 /// STRATA_PIPE_ADAPT_EVERY=auto: the interval follows what the rounds find (pipe_adapt_next), from kPipeAdaptStart.
 /// (The floor is where a fixed interval measured best on 2x RTX 3090 with two conversations whose experts do not all

@@ -360,6 +360,40 @@ int main() {
           "plain batch: keeps next_slot");
     check(bg::batch_start_slot(false, false, false, true, true, 0, 8, 2) == 2,
           "batch_mtp canonical pack (=1): zero active slots leaves next_slot");
+    // Bucketed adaptive batch DFlash2 + fixed_graph prefix planner (Lever 3)
+    {
+        const auto off = bg::parse_df2_buckets(nullptr);
+        const auto off0 = bg::parse_df2_buckets("0");
+        const auto def = bg::parse_df2_buckets("1");
+        const auto csv = bg::parse_df2_buckets("3,3,2,2,2,2,1,1");
+        check(!off.enabled && !off0.enabled && def.enabled && csv.enabled,
+              "df2 buckets: parse off / default / explicit CSV");
+        check(bg::df2_bucket_extra(def, 2, 7, 7, 99, 64) == 3 &&
+              bg::df2_bucket_extra(def, 4, 7, 7, 99, 64) == 2 &&
+              bg::df2_bucket_extra(def, 6, 7, 7, 99, 64) == 2 &&
+              bg::df2_bucket_extra(def, 8, 7, 7, 99, 64) == 0,
+              "df2 buckets: default ladder picks uniform widths 3/2/2/0 for 2/4/6/8");
+        check(bg::df2_bucket_extra(csv, 6, 7, 7, 99, 64) == 2 &&
+              bg::df2_bucket_extra(csv, 8, 7, 7, 99, 64) == 1 &&
+              csv.max_width == 3,
+              "df2 buckets: explicit CSV overrides c=7..8 draft width");
+        check(bg::df2_bucket_extra(csv, 8, 7, 7, 99, 16) == 1 &&
+              bg::df2_bucket_extra(def, 4, 7, 7, 1, 64) == 1 &&
+              bg::df2_bucket_extra(csv, 8, 7, 7, 99, 8) == 0,
+              "df2 buckets: respects requested_cap and win_cap");
+        check(bg::df2_prefix_bucket(1, 8, 2, 2) == 2 &&
+              bg::df2_prefix_bucket(3, 8, 3, 2) == 4 &&
+              bg::df2_prefix_bucket(3, 8, 4, 2) == 4 &&
+              bg::df2_prefix_bucket(5, 8, 5, 2) == 6 &&
+              bg::df2_prefix_bucket(5, 8, 6, 2) == 6 &&
+              bg::df2_prefix_bucket(7, 8, 7, 2) == 8 &&
+              bg::df2_prefix_bucket(7, 8, 8, 2) == 8 &&
+              bg::df2_prefix_bucket(7, 8, 1, 2) == 0 &&
+              bg::df2_prefix_bucket(5, 6, 4, 2) == 0 &&
+              bg::df2_prefix_bucket(5, 6, 2, 2) == 0 &&
+              bg::df2_prefix_bucket(2, 8, 2, 2) == 0,
+              "df2 prefix bucket: pads <=1-slack prefixes to {2,4,6,8} and rejects >1-slot round-robin waste");
+    }
 
     std::printf("%s\n", g_fail == 0 ? "batch_groups_test: all passed" : "batch_groups_test: FAILED");
     return g_fail == 0 ? 0 : 1;
