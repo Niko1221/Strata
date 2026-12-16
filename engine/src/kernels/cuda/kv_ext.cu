@@ -455,6 +455,84 @@ cudaError_t kv_ext_commit_layers(const KvExtCommitLayers& layers, const int32_t*
 
 // A proposed row may have completed the last open indexer block. Restore
 // that spare, the dead key and the block position before replaying the keep.
+// Run on the same stream as both parities. In particular the successor
+// cannot refill a newly sealed group while rollback removes its tags.
+template<bool Restore>
+__global__ void pipeline_checkpoint(KvExtPipelineLayer layer, KvExtPipelineJournal* journal,
+                                    uint32_t pos, uint32_t rows) {
+    const auto& desc = *layer.desc;
+    auto& state = *desc.state;
+    const KvExtState prepared = Restore ? journal->prepared : state;
+    const auto i = threadIdx.x;
+    if (state.status) return;
+    if (prepared.committed_end != pos || prepared.pending_end != pos + rows ||
+        (Restore && (state.committed_end != prepared.pending_end || state.epoch != prepared.epoch + 1))) {
+        __syncthreads();
+        if (!i) state.status = static_cast<uint32_t>(KvExtStatus::InvalidAppend);
+        return;
+    }
+    constexpr unsigned vectors = window_stride * sizeof(uint16_t) / sizeof(uint4);
+    for (unsigned j = i; j < rows * vectors; j += blockDim.x) {
+        const unsigned p = pos + j / vectors;
+        const uint64_t ring = uint64_t{p & desc.ring_mask} * vectors + j % vectors;
+        // A previously unused ring row has no contents to preserve.
+        const bool live = p - prepared.tail_valid_from > desc.ring_mask;
+        if constexpr (Restore) {
+            reinterpret_cast<uint4*>(layer.k)[j] = reinterpret_cast<uint4*>(journal->k)[j];
+            reinterpret_cast<uint4*>(layer.v)[j] = reinterpret_cast<uint4*>(journal->v)[j];
+            if (live) {
+                reinterpret_cast<uint4*>(desc.k_ring)[ring] = reinterpret_cast<uint4*>(journal->old_k)[j];
+                reinterpret_cast<uint4*>(desc.v_ring)[ring] = reinterpret_cast<uint4*>(journal->old_v)[j];
+            }
+        } else {
+            reinterpret_cast<uint4*>(journal->k)[j] = reinterpret_cast<uint4*>(layer.k)[j];
+            reinterpret_cast<uint4*>(journal->v)[j] = reinterpret_cast<uint4*>(layer.v)[j];
+            if (live) {
+                reinterpret_cast<uint4*>(journal->old_k)[j] = reinterpret_cast<uint4*>(desc.k_ring)[ring];
+                reinterpret_cast<uint4*>(journal->old_v)[j] = reinterpret_cast<uint4*>(desc.v_ring)[ring];
+            }
+        }
+    }
+    if constexpr (Restore) {
+        if (i < 128) layer.dead[i] = journal->dead[i];
+        if (!i) *layer.block = journal->block;
+        // Only fully committed groups enter CLOCK. A successor can have
+        // cached the one seal crossed by the speculative commit. Backing
+        // past sealed_until is invisible until a subsequent reseal.
+        if (layer.pages && prepared.pending_sealed_until > prepared.sealed_until) {
+            if (!i) layer.affine_valid[prepared.sealed_until / kKvExtGroupTokens] = 0;
+            if (i < kKvExtGroupTokens / kKvExtPageCells) {
+                const unsigned page = prepared.sealed_until / kKvExtPageCells + i;
+                const int slot = layer.pages[page];
+                if (slot >= 0) layer.slots[slot] = -1;
+                layer.pages[page] = -1;
+            }
+        }
+        __syncthreads();
+        if (!i) {
+            const auto epoch = state.epoch;
+            state = prepared;
+            state.epoch = epoch;  // never reuse the epoch of a discarded proposal
+        }
+    } else {
+        if (i < 128) journal->dead[i] = layer.dead[i];
+        if (!i) {
+            journal->block = *layer.block;
+            journal->prepared = prepared;
+        }
+    }
+}
+
+cudaError_t kv_ext_pipeline_checkpoint(KvExtPipelineLayer layer, KvExtPipelineJournal* journal,
+                                       uint32_t pos, uint32_t rows, bool restore, cudaStream_t stream) {
+    if (!journal || !layer.desc || !layer.k || !layer.v || !layer.dead || !layer.block ||
+        (layer.pages && (!layer.slots || !layer.affine_valid)) || !rows || rows > KvExtPipelineJournal::rows)
+        return cudaErrorInvalidValue;
+    if (restore) pipeline_checkpoint<true><<<1, threads, 0, stream>>>(layer, journal, pos, rows);
+    else pipeline_checkpoint<false><<<1, threads, 0, stream>>>(layer, journal, pos, rows);
+    return cudaGetLastError();
+}
+
 __global__ void restore_slot_indexer(float* dead, float* pooled, int32_t* block, const float* dead_copy,
                                      const int32_t* block_copy, uint32_t width, const KvExtDesc* desc) {
     const auto pos = desc->state->committed_end;

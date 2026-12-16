@@ -50,7 +50,7 @@ const char* validate_kv_ext_capability(std::string_view architecture, const Mode
     if (policy.cuda_sm < 75) return "extended KV requires CUDA SM 75 or newer on every owner";
     if (policy.streaming && !kv_ext_is_kvarn(static_cast<uint32_t>(policy.format)))
         return "extended KV requires full GPU residency (--kv-resident 0)";
-    if ((routes.batch > 1 && !kv_ext_is_kvarn(static_cast<uint32_t>(policy.format))) || routes.pipeline_windows > 0)
+    if ((routes.batch > 1 || routes.pipeline_windows > 0) && !kv_ext_is_kvarn(static_cast<uint32_t>(policy.format)))
         return "extended KV requires single-slot, non-pipelined verification";
     if (routes.short_attention || routes.loop_adapter)
         return "extended KV does not support the requested attention or loop adapter";

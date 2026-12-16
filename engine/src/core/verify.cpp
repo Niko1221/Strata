@@ -869,6 +869,8 @@ Verifier::~Verifier() {
         if (kv.second) cudaGraphExecDestroy(kv.second);
     for (auto& kv : commit_bm_)
         if (kv.second) cudaGraphExecDestroy(kv.second);
+    if (pl_kv_) cudaFree(pl_kv_);
+    if (pl_ple_before_) cudaFree(pl_ple_before_);
     if (arena_b_) cudaFree(arena_b_);
     if (h_commitb_) cudaFreeHost(h_commitb_);
     for (auto* m : {&save_bm_, &dcommit_bm_})
@@ -2862,7 +2864,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         if (st.extended) {
                             if (kv_ext_snapshot_indexer(tail_copy, st.idx_tail, TS, st.extended->verify_dead,
                                                         st.idx_dead, ID, st.extended->verify_block_pos,
-                                                        st.idx_block_pos, ns, T == 1 ? step_ : nullptr) != cudaSuccess)
+                                                        st.idx_block_pos, ns, T == 1 && !always_publish_ ? step_ : nullptr) != cudaSuccess)
                                 throw std::runtime_error("extended KV indexer checkpoint failed");
                         } else
 #endif
@@ -6290,7 +6292,7 @@ bool Verifier::commit(int n_keep, std::string& err) {
 #endif
     const OnDevice on_device(device_);
     if (n_keep == 0 && last_t_ > 0 && qsa_kv_extended()) {
-        if (!rollback_extended_indexer(*ss_, *g_, lb_, le_, tail_snap_, last_pos0_, last_t_ == 1, cs_, err)) return false;
+        if (!rollback_extended_indexer(*ss_, *g_, lb_, le_, tail_snap_, last_pos0_, last_t_ == 1 && !always_publish_, cs_, err)) return false;
         last_t_ = 0;
         return next_ == nullptr || next_->commit(0, err);
     }
@@ -8074,10 +8076,25 @@ void Verifier::diag_pipelined(std::FILE* f, const char* name) const {
                  rd(h_flagB_), ev(ev_done_), ev(ev_commit_), (int) commit_live_);
 }
 
-bool Verifier::capture_all(std::string& err) {
+bool Verifier::capture_all(std::string& err, bool speculative_front) {
     const OnDevice on_device(device_);
     if (g_ == nullptr) { err = "verify: capture_all before init"; return false; }
-    if (qsa_kv_extended()) { err = "verify: extended KV does not support pipelined windows"; return false; }
+    if (qsa_kv_extended()) {
+        if (!always_publish_ || !strata::kernels::kv_ext_is_kvarn((uint32_t) qsa_extended_policy().format)) {
+            err = "verify: extended pipeline requires deferred KVarN windows";
+            return false;
+        }
+        if (ss_->ple.ready() && ple_stage() && !pl_ple_before_ &&
+            cudaMalloc((void**) &pl_ple_before_, strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM * sizeof(float)) != cudaSuccess) {
+            err = "verify: cannot allocate the pipeline PLE journal";
+            return false;
+        }
+        if (speculative_front && !pl_kv_ && ss_->owned_qsa_count > 0 &&
+            cudaMalloc((void**) &pl_kv_, sizeof(*pl_kv_) * ss_->owned_qsa_count) != cudaSuccess) {
+            err = "verify: cannot allocate the pipeline KVarN journal";
+            return false;
+        }
+    }
     if (remote_opt_ != nullptr) { err = "verify: pipelined windows do not serve --remote-expert-opt"; return false; }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
     struct NoEvict {   // every size is wanted at once here: a capture must not free another size's graph
@@ -8143,6 +8160,10 @@ bool Verifier::prestage(int T, const int32_t* tokens, int64_t pos0, const int32_
 bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string& err) {
     const OnDevice on_device(device_);
     if (fl_active_) { err = "verify: a window is already in flight on this verifier"; return false; }
+    if (qsa_kv_extended() && !(kv_graph_key_ == session_kv_graph_key(*ss_))) {
+        err = "verify: KVarN pipeline binding changed";
+        return false;
+    }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
     if (T < 1 || T > max_t_ || T > strata::kernels::kVerifyMaxT) { err = "verify: window size out of range"; return false; }
     SessionState& ss = *ss_;
@@ -8183,6 +8204,12 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
             err = "verify: peer autonomous window launch failed";
             return false;
         }
+    }
+    if (pl_ple_before_ && cudaMemcpyAsync(pl_ple_before_, ss.ple.hist,
+            strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM * sizeof(float),
+            cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+        err = "verify: cannot checkpoint pipeline PLE history";
+        return false;
     }
     const cudaError_t le = cudaGraphLaunch(exec_[sl][T], cs_);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
@@ -8333,11 +8360,69 @@ bool Verifier::done(std::string& err) {
     return true;
 }
 
+bool Verifier::pl_checkpoint_kv(bool restore, std::string& err) {
+#if defined(STRATA_HAS_KV_EXT)
+    using namespace strata::kernels;
+    static_assert(kVerifyNarrowT == KvExtPipelineJournal::rows);
+    const OnDevice on(device_);
+    for (int64_t j = 0; j < ss_->owned_qsa_count; ++j) {
+        const auto& layer = ss_->qsa_states[ss_->qsa_ord0 + j];
+        const auto& x = *layer.extended;
+        const KvExtPipelineLayer src{x.desc, x.k_current, x.v_current, x.verify_dead, x.verify_block_pos,
+                                     x.cache.pages, layer.map.slot_block, x.cache.valid};
+        if (!pl_kv_ || kv_ext_pipeline_checkpoint(src, pl_kv_ + j, (uint32_t) last_pos0_, last_t_, restore, cs_) != cudaSuccess ||
+            (restore && kv_ext_restore_slot_indexer(layer.idx_dead, layer.idx_pooled, layer.idx_block_pos,
+                                                   x.verify_dead, x.verify_block_pos, g_->idx_key_dim, x.desc, cs_) != cudaSuccess)) {
+            err = "verify: KVarN pipeline journal failed";
+            return false;
+        }
+    }
+#endif
+    return true;
+}
+
+bool Verifier::pl_wait_kv(std::string& err) {
+    const OnDevice on(device_);
+    if (commit_live_) {
+        const auto result = cudaEventSynchronize(ev_commit_);
+        if (result != cudaSuccess) {
+            err = std::string("verify: pipelined commit: ") + cudaGetErrorString(result);
+            return false;
+        }
+        commit_live_ = false;
+    }
+    return check_kv_status(err);
+}
+
+// STOP and discarded successors never advance GDN or PLE. Restore the
+// indexer's open block and clear the pending frontier of this stage only.
+bool Verifier::pl_drop_kv(std::string& err) {
+#if defined(STRATA_HAS_KV_EXT)
+    const OnDevice on(device_);
+    if (pl_ple_before_ && cudaMemcpyAsync(ss_->ple.hist, pl_ple_before_,
+            strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM * sizeof(float),
+            cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+        err = "verify: cannot restore pipeline PLE history";
+        return false;
+    }
+    if (cudaMemsetAsync(commit_, 0, sizeof(*commit_), cs_) != cudaSuccess ||
+        !commit_extended_rows(*ss_, *g_, lb_, le_, step_, last_t_, cs_, commit_, m_kv_status_, false, err)) {
+        if (err.empty()) err = "verify: KVarN pipeline discard failed";
+        return false;
+    }
+    return rollback_extended_indexer(*ss_, *g_, lb_, le_, tail_snap_, last_pos0_, false, cs_, err) &&
+           check_kv_status(err);
+#else
+    return true;
+#endif
+}
+
 bool Verifier::pl_finish(int32_t* out, std::string& err) {
     using namespace strata::kernels;
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
     fl_active_ = false;
+    if (qsa_kv_extended() && !pl_wait_kv(err)) return false;
     if (fl_prof_) accumulate_profile(prof_pin_);
     ++windows;
     trace_ev("DONE (pipelined)", -1, -1, (int64_t) (now_ms() - fl_launch_ms_));

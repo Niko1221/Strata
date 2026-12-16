@@ -631,6 +631,18 @@ void extended_kv_capability() {
     check_gate(false, "streamed target");
     p.format = KvExtFormat::Kvarn4;
     check_gate(true, "streamed KVarN target");
+    for (int mode : {1, 2}) {
+        route.pipeline_windows = mode;
+        check_gate(true, "streamed KVarN pipeline");
+        p.streaming = false;
+        check_gate(true, "resident KVarN pipeline");
+        p.format = KvExtFormat::K8V4;
+        p.tail_tokens = 128;
+        check_gate(false, "resident precision tails cannot use the pipeline");
+        p.format = KvExtFormat::Kvarn4;
+        p.streaming = true;
+    }
+    route = {};
     route.batch = 1;
     check_gate(true, "one explicit slot uses the single-request verifier");
     p.streaming = false;
@@ -1106,6 +1118,49 @@ void extended_kv_roundtrip(KvExtFormat format, bool stream = false) {
         cuda_check(cudaMemcpy(&traffic, x.cache.traffic, sizeof(traffic), cudaMemcpyDeviceToHost));
         check(before == after && traffic.writeback == 4 * bytes,
               "replay regenerates the provisional group and charges both planes twice");
+    }
+    if (records) {
+        // Front stage A commits two rows across a seal. B can now cache
+        // the seal and overwrite A's per-layer scratch before rejection.
+        KvExtPipelineJournal* journal = nullptr;
+        cuda_check(cudaMalloc(&journal, sizeof(*journal)));
+        const KvExtPipelineLayer layer{x.desc, x.k_current, x.v_current, x.verify_dead, x.verify_block_pos,
+                                       x.cache.pages, st.map.slot_block, x.cache.valid};
+        cuda_check(cudaMemset(x.verify_dead, 0, g.idx_key_dim * sizeof(float)));
+        cuda_check(cudaMemset(x.verify_block_pos, 0, sizeof(int32_t)));
+        check(qsa_extended_prepare(st, rows, rows, st.step, 2, nullptr), "prepare pipeline seal boundary");
+        cuda_check(kv_ext_pipeline_checkpoint(layer, journal, prefix_end, 2, false, nullptr));
+        check(qsa_extended_commit(st, st.step, 2, nullptr), "speculative pipeline commit");
+        const unsigned page = prefix.sealed_until / kKvExtPageCells;
+        if (stream) {
+            const int slot = 0, logical = (int) page;
+            cuda_check(cudaMemcpy(x.cache.pages + page, &slot, sizeof(slot), cudaMemcpyHostToDevice));
+            cuda_check(cudaMemcpy(st.map.slot_block, &logical, sizeof(logical), cudaMemcpyHostToDevice));
+            cuda_check(cudaMemset(x.cache.valid + prefix.sealed_until / group, 1, sizeof(uint32_t)));
+        }
+        cuda_check(cudaMemset(x.k_current, 1, 2 * 512 * sizeof(uint16_t)));
+        cuda_check(cudaMemset(x.verify_dead, 1, g.idx_key_dim * sizeof(float)));
+        cuda_check(kv_ext_pipeline_checkpoint(layer, journal, prefix_end, 2, true, nullptr));
+        KvExtState back{};
+        cuda_check(cudaMemcpy(&back, d.state, sizeof(back), cudaMemcpyDeviceToHost));
+        check(!back.status && back.committed_end == prefix_end && back.sealed_until == prefix.sealed_until &&
+              back.pending_end == prefix_end + 2 && back.epoch > pending.epoch,
+              "pipeline undo restores the original frontier under a fresh epoch");
+        uint16_t first = 1;
+        uint32_t dead = 1;
+        cuda_check(cudaMemcpy(&first, x.k_current, sizeof(first), cudaMemcpyDeviceToHost));
+        cuda_check(cudaMemcpy(&dead, x.verify_dead, sizeof(dead), cudaMemcpyDeviceToHost));
+        check(!first && !dead, "pipeline undo restores the proposed row and indexer checkpoint");
+        if (stream) {
+            int slot = 0, logical = 0;
+            uint32_t valid = 1;
+            cuda_check(cudaMemcpy(&slot, x.cache.pages + page, sizeof(slot), cudaMemcpyDeviceToHost));
+            cuda_check(cudaMemcpy(&logical, st.map.slot_block, sizeof(logical), cudaMemcpyDeviceToHost));
+            cuda_check(cudaMemcpy(&valid, x.cache.valid + prefix.sealed_until / group, sizeof(valid), cudaMemcpyDeviceToHost));
+            check(slot == -1 && logical == -1 && !valid, "pipeline undo invalidates both page directions and affine data");
+        }
+        cuda_check(cudaFree(journal));
+        check(qsa_extended_prepare(st, rows, rows, st.step, window_rows, nullptr), "reprepare widest window after undo");
     }
     int32_t* accepted_rows = nullptr;
     cuda_check(cudaMalloc(&accepted_rows, sizeof(*accepted_rows)));

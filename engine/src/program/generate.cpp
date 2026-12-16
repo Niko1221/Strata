@@ -1301,7 +1301,7 @@ void usage() {
                  "                       (alias --kv-tail-tokens). Legacy quantized caches keep the last N rows.\n"
                  "                       KVarN also keeps the open group, 1 to 128 rows including the query, even at N=0.\n"
                  "                       CUDA Qwen4-35B only. KVarN supports streaming, multiple slots and layer splits.\n"
-                 "                       Legacy tails require one resident slot. Pipelined solo windows are unsupported.\n"
+                 "                       Legacy tails require one resident slot without pipelined solo windows.\n"
                  "  --kv-capabilities    list this build's extended cache formats and routes as JSON and exit\n"
                  "  --kv-kvarn-iters 8|16  KVarN quantization iterations (default 16)\n"
                  "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (CUDA min 4096) and the\n"
@@ -3862,15 +3862,19 @@ int main(int argc, char** argv) {
                 std::printf("%s\"%.*s\"", first ? "" : ",", static_cast<int>(entry.name.size()), entry.name.data());
                 first = false;
             }
-            std::printf("],\"pairs\":[],\"routes\":[{\"formats\":[");
-            first = true;
-            for (const auto& entry : strata::core::kKvExtFormats) {
-                if (!entry.is_kvarn) continue;
-                std::printf("%s\"%.*s\"", first ? "" : ",", static_cast<int>(entry.name.size()), entry.name.data());
-                first = false;
+            std::printf("],\"pairs\":[],\"routes\":[");
+            for (int pipeline = 0; pipeline <= 1; ++pipeline) {
+                std::printf("%s{\"formats\":[", pipeline ? "," : "");
+                first = true;
+                for (const auto& entry : strata::core::kKvExtFormats) {
+                    if (!entry.is_kvarn) continue;
+                    std::printf("%s\"%.*s\"", first ? "" : ",", static_cast<int>(entry.name.size()), entry.name.data());
+                    first = false;
+                }
+                std::printf("],\"streaming\":true,\"batch\":%s,\"split\":true,\"mtp\":true,\"pipeline_windows\":%s}",
+                            pipeline ? "false" : "true", pipeline ? "true" : "false");
             }
-            std::printf("],\"streaming\":true,\"batch\":true,\"split\":true,\"mtp\":true,"
-                        "\"pipeline_windows\":false}]}\n");
+            std::printf("]}\n");
             return 0;
         }
 #endif
@@ -7247,6 +7251,7 @@ int main(int argc, char** argv) {
                         : nullptr;
         if (off != nullptr) {
             std::fprintf(stderr, "strata generate: --pipeline-windows %d is off: %s\n", o.pipeline_windows, off);
+            if (strata::core::qsa_kv_extended()) return 1;
             o.pipeline_windows = 0;
         } else if (o.batch != 0) {
             std::fprintf(stderr, "strata generate: --pipeline-windows %d stays on for the solo path beside %d batch slots "
@@ -14977,6 +14982,7 @@ int main(int argc, char** argv) {
             cudaStream_t side = nullptr;
             cudaEvent_t pre[2] = {nullptr, nullptr}, ev[2] = {nullptr, nullptr};
         };
+        const bool pl_extended = pipe && strata::core::qsa_kv_extended();
         const int pl_nf = pipe ? n_stages - 1 : 0;   // the front stages
         std::vector<PlSnap> pl_snaps((size_t) pl_nf);
         bool pl_snap_ok = false, pl_snap_overlap = false;
@@ -14992,9 +14998,11 @@ int main(int argc, char** argv) {
                 const strata::core::OnDevice on(sn.dev);
                 if (cudaMalloc((void**) &sn.buf[0], sn.bytes) != cudaSuccess) {
                     std::fprintf(stderr, "strata serve: --pipeline-windows 2: the GDN snapshot of stage %d (%.1f MiB) does "
-                                         "not fit; the decode stays serial\n", st + 1, (double) sn.bytes / 1048576.0);
+                                         "not fit%s\n", st + 1, (double) sn.bytes / 1048576.0,
+                                 pl_extended ? "" : "; the decode stays serial");
                     cudaGetLastError();
                     sn.buf[0] = nullptr;
+                    if (pl_extended) return 1;
                     pl_snap_ok = false;
                     break;
                 }
@@ -15031,7 +15039,7 @@ int main(int argc, char** argv) {
                 for (int par = 0; par < 2; ++par) {
                     strata::core::Verifier& v = stage_ver_p(st, par);
                     const strata::core::OnDevice on(v.device());
-                    if (!v.capture_all(e)) return false;
+                    if (!v.capture_all(e, st < pl_nf && o.pipeline_windows >= 2)) return false;
                 }
             if (!mtp.prepare_prefill(e)) return false;
             if (o.pipeline_windows >= 2 && pl_snap_ok && !mtp.prepare_chain(e)) return false;
@@ -15048,7 +15056,7 @@ int main(int argc, char** argv) {
         // here (a checkpoint, a park, the next request and the serial paths all find both stages and the drafter idle).
         // Every window in flight is served to its end (its picks discarded), then both stages and the drafter idle.
         // (--adapt-async: the decode loop then settles the asynchronous tier's round, a_pl_settle, see its end.)
-        auto pl_drain = [&]() {
+        auto pl_drain = [&]() -> bool {
             std::string e2;
             for (int round = 0; round < 10000000; ++round) {
                 bool any = false;
@@ -15057,18 +15065,20 @@ int main(int argc, char** argv) {
                         strata::core::Verifier& v = stage_ver_p(st, par);
                         if (!v.in_flight()) continue;
                         any = true;
-                        if (v.service(&drive_pool_split, PSD[par], e2) < 0) return;
-                        if (v.done(e2)) v.pl_finish(nullptr, e2);
-                        else if (!e2.empty()) return;
+                        if (v.service(&drive_pool_split, PSD[par], e2) < 0) return false;
+                        if (v.done(e2)) {
+                            if (!v.pl_finish(nullptr, e2) && pl_extended) return false;
+                        } else if (!e2.empty()) return false;
                     }
                 if (!any) break;
             }
             for (int st = 0; st < n_stages && pipe; ++st) {
                 const strata::core::OnDevice on(stage_ver_p(st, 0).device());
-                cudaStreamSynchronize(stage_ver_p(st, 0).stream());
+                if (pl_extended && (stage_ver_p(st, 0).in_flight() || stage_ver_p(st, 1).in_flight())) return false;
+                if (cudaStreamSynchronize(stage_ver_p(st, 0).stream()) != cudaSuccess && pl_extended) return false;
             }
             const strata::core::OnDevice on(mtp.device());
-            cudaStreamSynchronize(mtp.stream());
+            return cudaStreamSynchronize(mtp.stream()) == cudaSuccess;
         };
         std::vector<int64_t> cur;
         // ---- the conversation cache (see ConvCheckpoint).  `live` is what the session holds right now: the tokens
@@ -22630,7 +22640,7 @@ int main(int argc, char** argv) {
             // so every window commits whole: stage 0 queues window K, its commit and window K+1 back to back (each
             // parity's verifier keeps its own window), and stage 1 runs window K once stage 0 is done with it.  Every
             // stage runs the same windows in the same order as read_windows below, so the session ends the same.
-            auto read_windows_pl = [&](int64_t a, int64_t b, std::string& e) -> bool {
+            auto read_windows_pl = [&](int64_t a, int64_t b, std::string& e, bool& stopped_between_windows) -> bool {
                 strata::core::progress_at("reading the prompt (pipelined verify windows), from token", a);
                 if (!pl_prepare(e)) return false;
                 for (int par = 0; par < 2; ++par) PV[0][par]->set_head_sampling(false);   // reaches stage 1 (set_next)
@@ -22674,11 +22684,20 @@ int main(int argc, char** argv) {
                     }
                     return true;
                 };
-                while (f1 < N) {
-                    if (stop_req.load()) return fail("cancelled");
+                size_t limit = N;
+                bool stopping = false;
+                while (f1 < limit) {
+                    if (stop_req.load()) {
+                        if (!pl_extended) return fail("cancelled");
+                        // Bring the second stage and drafter up to the last
+                        // already queued prompt row before parking the prefix.
+                        limit = l0;
+                        stopping = true;
+                        if (f1 == limit) break;
+                    }
                     // stage 0: up to two windows queued; window K+2 (K's parity) only once stage 1 has finished window
                     // K, whose hand-off K+2 overwrites
-                    while (l0 < N && l0 < f0 + 2 && l0 < f1 + 2) {
+                    while (l0 < limit && l0 < f0 + 2 && l0 < f1 + 2) {
                         const Win& w = wins[l0];
                         for (int t = 0; t < w.T; ++t) w0[(size_t) t] = (int32_t) cur[(size_t) (w.q + t)];
                         strata::core::Verifier& v = *PV[0][l0 & 1];
@@ -22727,8 +22746,14 @@ int main(int argc, char** argv) {
                     }
                     if (drive.d.failed) return fail(drive.d.fail ? drive.d.fail : "the expert pool failed");
                 }
-                pl_drain();   // nothing in flight: both stages' commits and the drafter's rows have landed
+                if (!pl_drain() && pl_extended) { e = "pipeline: prompt drain failed"; return false; }
                 pl_mtp_live[0] = pl_mtp_live[1] = false;
+                if (stopping) {
+                    stopped_between_windows = pp_exact = true;
+                    e = "cancelled";
+                    return false;
+                }
+                if (trace) std::fprintf(stderr, "strata pipeline: prompt %zu windows, %lld tokens\n", N, (long long) (b - a));
                 const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
                 std::printf("PP %lld %lld %.0f %.1f\n", (long long) b, (long long) pp_total, ms,
                             ms > 0.0 ? 1000.0 * (double) (b - pp_from) / ms : 0.0);
@@ -22748,7 +22773,7 @@ int main(int argc, char** argv) {
             auto read_windows = [&](int64_t a, int64_t b, std::string& e, bool& stopped_between_windows) -> bool {
                 // (STRATA_LOGPOS reads every window's logits: the serial loop)
                 // the pipelined prompt read stays two-stage (three or more stages read serially; only the decode overlaps)
-                if (pipe && n_stages == 2 && pl_pw >= 1 && std::getenv("STRATA_LOGPOS") == nullptr) return read_windows_pl(a, b, e);
+                if (pipe && n_stages == 2 && pl_pw >= 1 && std::getenv("STRATA_LOGPOS") == nullptr) return read_windows_pl(a, b, e, stopped_between_windows);
 #ifdef STRATA_WITH_LOOP
                 if (req_la.loaded() &&
                     !ver.set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking, think_before(a), e))
@@ -24624,6 +24649,44 @@ int main(int argc, char** argv) {
                     const char* v = pipe_dbg_env("STRATA_PIPELINE_AGREE");
                     return v == nullptr || std::atoi(v) != 0;
                 }();
+                // Both parities own their graph scratch, but the stage's indexed
+                // cache and recurrent state are shared. Settle the split before
+                // printing a token. A and B still run on different GPUs together.
+                auto settle_extended = [&](int keep, bool keep_b) -> bool {
+                    while (B.fl) if (!pump0(B)) return false;
+                    if (drive.d.failed) {
+                        err = drive.d.fail ? drive.d.fail : "the expert pool failed";
+                        return false;
+                    }
+                    auto apply = [&](strata::core::Verifier& v) {
+                        return keep ? v.pl_commit_async(keep, err) : v.pl_drop_kv(err);
+                    };
+                    if (!apply(V1(A))) return false;
+                    for (int st = 0; st < pl_nf; ++st) {
+                        auto& v = VF(st, A);
+                        if (A.com & (1u << st)) {
+                            if (!v.pl_wait_kv(err)) return false;
+                            if (keep_b) continue;
+                            PlSnap& sn = pl_snaps[(size_t) st];
+                            const strata::core::OnDevice on(sn.dev);
+                            if (cudaMemcpyAsync(sn.state, sn.buf[pl_snap_overlap ? (A.seq & 1) : 0], sn.bytes,
+                                                cudaMemcpyDeviceToDevice, pl_stream[(size_t) st]) != cudaSuccess) {
+                                err = "restoring the speculative GDN snapshot failed";
+                                return false;
+                            }
+                            if (st == 0) {
+                                ss.ple_prev[0] = undo_ple[0];
+                                ss.ple_prev[1] = undo_ple[1];
+                            }
+                            if (!v.pl_checkpoint_kv(true, err)) return false;
+                        }
+                        if (!apply(v)) return false;
+                    }
+                    for (int st = 0; st < pl_nf; ++st)
+                        if (!VF(st, A).pl_wait_kv(err)) return false;
+                    if (B.launched && !keep_b) ++pl_undo;
+                    return V1(A).pl_wait_kv(err);
+                };
                 auto ms_now = [&]() { return std::chrono::duration<double, std::milli>(Clock::now() - pl_t0).count(); };
                 while (true) {
                     g_pl_diag.iters.fetch_add(1, std::memory_order_relaxed);
@@ -24841,7 +24904,8 @@ int main(int argc, char** argv) {
                                 undo_ple[0] = ss.ple_prev[0];
                                 undo_ple[1] = ss.ple_prev[1];
                             }
-                            if (!VF(st, A).pl_commit_async(A.T, err) || !snap_take(st, B.seq) ||
+                            if ((pl_extended && !VF(st, A).pl_checkpoint_kv(false, err)) ||
+                                !VF(st, A).pl_commit_async(A.T, err) || !snap_take(st, B.seq) ||
                                 !VF(st, B).pl_launch(B.T, B.tok, B.p, err))
                                 return die(err.empty() ? std::string("the GDN snapshot failed") : err);
                             A.com |= 1u << st;
@@ -24890,7 +24954,9 @@ int main(int argc, char** argv) {
                         for (int st = 0; deferred && st < pl_nf; ++st) deferred = VF(st, A).commit_deferred();
                         if (strata::core::serve_skip_stopped_window(true, true, false, false, deferred)) {
                             finish = "cancel";
-                            if (B.launched) {
+                            if (pl_extended) {
+                                if (!settle_extended(0, false)) return die(err);
+                            } else if (B.launched) {
                                 doomed = true;
                                 D = B;
                                 undo_w = A;
@@ -24901,7 +24967,10 @@ int main(int argc, char** argv) {
                             continue;
                         }
                     }
-                    if (!V1(A).pl_commit_async(a + 1, err)) return die(err);
+                    if (pl_extended) {
+                        const bool hit = B.launched && a == A.T - 1 && B.tok[0] == outp[(size_t) A.T - 1];
+                        if (!settle_extended(a + 1, hit)) return die(err);
+                    } else if (!V1(A).pl_commit_async(a + 1, err)) return die(err);
                     for (int i = 0; i <= a; ++i) consumed.push_back(A.tok[i]);
                     draft_offered += A.T - 1;
                     draft_accepted += a;
@@ -25012,15 +25081,23 @@ int main(int argc, char** argv) {
                         // A accepted whole: its commit on the front stages B has not reached yet (B, now A, runs there
                         // after it)
                         for (int st = 0; st < pl_nf; ++st)
-                            if ((A.com & (1u << st)) == 0 && !VF(st, A).pl_commit_async(A.T, err)) return die(err);
+                            if (!pl_extended && (A.com & (1u << st)) == 0 && !VF(st, A).pl_commit_async(A.T, err)) return die(err);
                         A = B;
                         B = nB;
                     } else {
                         // the front stages B never ran on take A's real commit now; those it did run on are undone
                         // (snapshot restored, the commit replayed) once it has stopped
                         for (int st = 0; st < pl_nf; ++st)
-                            if ((A.com & (1u << st)) == 0 && !VF(st, A).pl_commit_async(a + 1, err)) return die(err);
-                        if (B.launched) {   // a wrong guess (or the end): undo once it has stopped
+                            if (!pl_extended && (A.com & (1u << st)) == 0 && !VF(st, A).pl_commit_async(a + 1, err)) return die(err);
+                        if (pl_extended && B.launched) {
+                            // A correct guess at STOP, EOS or the generation cap
+                            // still leaves a prepared successor to discard.
+                            if (a == A.T - 1 && B.tok[0] == outp[(size_t) A.T - 1]) {
+                                for (int st = 0; st < B.fr; ++st)
+                                    if (!VF(st, B).pl_drop_kv(err)) return die(err);
+                                ++pl_undo;
+                            }
+                        } else if (B.launched) {   // a wrong guess (or the end): undo once it has stopped
                             doomed = true;
                             D = B;
                             undo_w = A;
@@ -25052,7 +25129,7 @@ int main(int argc, char** argv) {
                     if (!last && ajob && !adapt_tick(false)) return die("an adaptive refill failed");
                     if (last) ending = true;
                 }
-                pl_drain();   // nothing in flight: both stages' commits and the drafter have landed
+                if (!pl_drain() && pl_extended) return die("pipeline: decode drain failed");
                 strata::core::diag_pipeline_fn().store(nullptr);
                 if (pl_adapt_thr.joinable()) pl_adapt_thr.join();   // its copies waited only for finished work
                 adapt_fence = nullptr;
