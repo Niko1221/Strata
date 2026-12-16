@@ -54,16 +54,6 @@ class ReleasedEngine(unittest.TestCase):
                         self.assertFalse(q4.parallel_offered(build, backend))
                         self.assertEqual(q4.parallel_for(build, 24.0, 8192, False, backend), 1)
 
-    def test_the_whitelist_drops_the_new_flags(self):
-        from serve import qwen4_kind
-        for version in RELEASED:
-            with on_engine(version):
-                cfg = {"model_name": q4.model_key("Compact"), "backend": "hip",
-                       "args": ["--model", "m.strata", "--parallel", "8", "--ram-reserve-mib", "4096", "--max-ctx", "131072"]}
-                out = qwen4_kind.strata_engine_args(cfg, announce=False)
-                for flag in NEW_FLAGS:
-                    self.assertNotIn(flag, out, version)
-                self.assertIn("--max-ctx", out)
 
     def test_the_strata_context_stops_at_512k(self):
         for version in RELEASED + (None,):
@@ -83,26 +73,6 @@ class ReleasedEngine(unittest.TestCase):
                 for backend in ("cuda", "hip"):                                      # CUDA / HIP run them on the released strata (Q4-UD's matrix)
                     for quant in q4.METAL_NEW_ENGINE_QUANTS:
                         self.assertIn(quant, q4.offered_builds(backend))
-
-
-class ReleasedArgvEqualsTheLastRelease(unittest.TestCase):
-    """The start argv of the 0.2.28 Control with a released engine installed (or none) equals what rel-02261e (619a0d3d9d, the 0.2.27 Control) writes for the same config: the fixture
-    is qwen4_argv_probe.py run against that tree."""
-
-    def test_the_argv_grid(self):
-        import importlib.util
-        import json
-        here = Path(__file__).resolve()
-        spec = importlib.util.spec_from_file_location("qwen4_argv_probe", here.with_name("qwen4_argv_probe.py"))
-        probe = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(probe)
-        want = json.loads((here.parents[1] / "tests" / "data" / "qwen4" / "released_argv_0227.json").read_text(encoding="utf-8"))
-        for version in RELEASED + (None,):
-            with on_engine(version):
-                got = probe.probe(here.parents[2])        # the repo root (the probe adds its terminal/ to the path)
-            self.assertEqual(sorted(got), sorted(want))
-            for key in want:
-                self.assertEqual(got[key], want[key], (version, key))
 
 
 class FourPartVersions(unittest.TestCase):
@@ -152,15 +122,6 @@ class NewEngine(unittest.TestCase):
         with on_engine("0.2.0"):
             self.assertTrue(q4.engine_has("parallel"))
 
-    def test_an_explicit_number_gets_slots_only_with_the_new_engine(self):          # (the fitted default N0 belonged to q4-lite on NVIDIA; AMD is not measured: one request unless asked)
-        from serve import qwen4_kind
-        cfg = {"model_name": q4.model_key("Compact"), "backend": "hip", "parallel": 4, "args": q4.engine_args("/m/Qwen4-Compact.strata", ple="/m/ple.gguf", ctx=32768, device=0, backend="hip")}
-        with mock.patch.object(q4, "card_vram_gib", lambda device=None, *, models=None: 24.0):
-            with on_engine("0.1.74"):
-                self.assertNotIn("--parallel", qwen4_kind.strata_engine_args(cfg, announce=False))     # REL's real start: "unknown option --parallel" on the released engine
-            with on_engine(NEW):
-                out = qwen4_kind.strata_engine_args(cfg, announce=False)
-                self.assertEqual(out[out.index("--parallel") + 1], "4")
 
     def test_gguf_builds_and_the_mac_never_take_the_standalone_flags(self):
         with on_engine(NEW):

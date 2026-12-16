@@ -407,25 +407,12 @@ class SyclTierDflash2WithoutTheFlags(unittest.TestCase):
                 self.assertIn("this start is plain" if build == "Ultra" else "uses the draft layer", said, build)
                 self.assertEqual(self.start(root, exe, build, "auto", announce=True)[1].count(self.NOTE), 0)
 
-    def test_a_stub_without_the_flags(self):
-        self.check_engine(lambda root: self.exe(root, False))
 
     def test_the_real_windows_package_engine(self):
         if not Path(self.REAL).is_file():
             self.skipTest("the Windows package's strata-q4-lite.exe is not on this machine (set STRATA_SYCL_Q4LITE_EXE)")
         self.check_engine(lambda root: Path(self.REAL))
 
-    def test_an_engine_with_the_flags_keeps_dflash2(self):
-        import tempfile
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            exe = self.exe(root, True)
-            self.assertFalse(drafting.sycl_tier_df2_unflagged("sycl", str(exe), True))
-            for build in ("Compact", "Balanced", "Ultra"):
-                self.assertEqual(drafting.choice_of("dflash2", model_name=name(build), family="qwen4-35b-a3b", backend="sycl", archs=[], vram_mib=self.B70, engine=str(exe)), "dflash2", build)
-                argv, said = self.start(root, exe, build, "dflash2", announce=True)           # (the control: the same patches reach the DFlash2 flags when the engine has them)
-                self.assertIn("--draft-fallback", argv, build)
-                self.assertNotIn(self.NOTE, said, build)
 
     @unittest.skip("one engine (owner 2026-12-14): the SYCL strata-q4-lite port is retired, a tier on Intel runs on the main strata where Auto drafts with MTP; only a saved config that still names the port reaches this rule, and its start is the old one")
     def test_the_choice_and_the_decision_follow_what_auto_starts(self):

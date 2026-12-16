@@ -60,17 +60,6 @@ class SavedConfigKeepsItsRoute(unittest.TestCase):
         self.assertIn(VISION, args)                                                    # `--vision <Vision.strata>`: strata-q4-lite reads images (a bare --vision gave images=0 and a 400)
         self.assertEqual(args[args.index("--vision") + 1], VISION)
 
-    def test_a_plain_v2_compact_install_keeps_its_picture_file_on_every_card(self):
-        """The coordinator's case: a v2 Compact saved on strata-q4-lite (0.2.29's install) on a 12, 16 and 24 GB card, the engine declaring strata_on_main: the start names the picture file, whatever the default rule
-        would say for the pinned v3 size (extra_args knows no model size, the card or the context: it reads the route from the config)."""
-        import os
-        os.environ.pop(F.QWEN4_ON_MAIN_ENV, None)
-        for gib in (12.0, 16.0, 24.0, 32.0):
-            with declares("strata_on_main"), mock.patch.object(F, "route_vram_gib", return_value=gib), mock.patch.object(F, "route_ram_gib", return_value=64.0),                     mock.patch.object(K, "engine_reads_pictures", return_value=True):
-                for fn in (K.extra_args, K.strata_engine_args):
-                    args = fn(dict(Q4L_CFG), list(Q4L_CFG["args"]), announce=False) if fn is K.extra_args else fn(dict(Q4L_CFG), announce=False)
-                    self.assertIn("--vision", args, (gib, fn.__name__))
-                    self.assertEqual(args[args.index("--vision") + 1], VISION, (gib, fn.__name__))
 
     def test_a_main_route_config_keeps_the_bare_flag(self):
         import tempfile

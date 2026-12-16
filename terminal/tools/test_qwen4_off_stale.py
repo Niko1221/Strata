@@ -186,18 +186,13 @@ class ServeOff(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
 
-    STRATA = {"exe": "component:strata-q4-lite/strata-q4-lite", "arch": F.ARCH, "model_name": "qwen4-35b-a3b-balanced", "backend": "cuda", "drafting": "off",
-              "args": ["--model", "C:/m/Qwen4-35B-A3B-Balanced.strata", "--ple-gguf", "C:/m/ple.gguf", "--max-ctx", "32768"]}
     GGUF = {"exe": "component:strata-q4-lite", "arch": F.ARCH, "model_name": "qwen4-35b-a3b-ud-q4_k_xl", "backend": "cuda", "drafting": "off",
             "args": ["--native", "C:/m/trunk40.gguf", "--native-dense-gguf", "C:/m/trunk40.gguf", "--ple-gguf", "C:/m/shard2.gguf", "--spec", "2", "--max-context", "32768"]}
 
     def start(self, cfg, exe=EXE):
         with mock.patch.object(K, "probe", return_value=None), mock.patch("builtins.print"), \
                 mock.patch.dict(F.STRATA_BUILD_FLAG_READY, T.STRATA_READY), mock.patch.dict(F.LOOP_READY, T.ALL_READY):
-            cfg = copy.deepcopy(cfg)
-            if K.needs_move_before_start(cfg):                                       # a saved strata-q4-lite config: its own start options (0.2.34: serve moves it first; server.engine_args refuses it)
-                return K.strata_engine_args(cfg, exe, announce=True)
-            return server.engine_args(cfg, exe, announce=True)
+            return server.engine_args(copy.deepcopy(cfg), exe, announce=True)
 
     def with_files(self, base, **extra):
         d = tempfile.TemporaryDirectory()
@@ -208,7 +203,7 @@ class ServeOff(unittest.TestCase):
         return {**base, **extra}, str(loop), str(mtp)
 
     def test_stale_loop_flags_without_the_key_never_reach_the_engine(self):
-        for base in (self.STRATA, self.GGUF):
+        for base in (self.GGUF,):          # (the .strata saved config is moved before any start since 0.2.34: serve/test_qwen4_move_before_start.py)
             for flags in (["--loop-adapter", LOOP, "--loop-passes", "2"], ["--loop", "2", "--loop-file", LOOP], BOTH_SPELLINGS):
                 with self.subTest(model=base["model_name"], flags=flags[:2]):
                     cfg = {**base, "args": base["args"] + flags, "user_args": flags}
@@ -218,7 +213,7 @@ class ServeOff(unittest.TestCase):
                     self.assertNotIn(LOOP, args)
 
     def test_loop_on_still_starts_with_the_loop(self):
-        for base in (self.STRATA, self.GGUF):
+        for base in (self.GGUF,):          # (the .strata saved config is moved before any start since 0.2.34: serve/test_qwen4_move_before_start.py)
             with self.subTest(model=base["model_name"]):
                 cfg, loop, _ = self.with_files(base)
                 cfg[F.LOOP_CONFIG_KEY] = loop
@@ -227,7 +222,7 @@ class ServeOff(unittest.TestCase):
                 self.assertEqual(args[args.index("--loop-passes") + 1], "2")
 
     def test_the_sidecar_key_and_flags_never_start_the_draft_layer_when_the_switch_is_off(self):
-        for base in (self.STRATA, self.GGUF):
+        for base in (self.GGUF,):          # (the .strata saved config is moved before any start since 0.2.34: serve/test_qwen4_move_before_start.py)
             for off in ({"mtp": False}, {F.MTP_MODE_KEY: "off"}):
                 with self.subTest(model=base["model_name"], off=list(off)):
                     cfg, _, mtp = self.with_files(base, **off)
@@ -244,7 +239,7 @@ class ServeOff(unittest.TestCase):
                         self.assertNotIn("--spec", args)
 
     def test_the_draft_layer_on_still_starts_with_the_sidecar(self):
-        for base in (self.STRATA, self.GGUF):
+        for base in (self.GGUF,):          # (the .strata saved config is moved before any start since 0.2.34: serve/test_qwen4_move_before_start.py)
             with self.subTest(model=base["model_name"]):
                 cfg, _, mtp = self.with_files(base)
                 cfg[F.MTP_CONFIG_KEY] = mtp
@@ -254,7 +249,7 @@ class ServeOff(unittest.TestCase):
 
     def test_off_after_on_after_off_after_restart(self):
         """the same file read again by a new start (an app restart): the keys decide, never an earlier start"""
-        for base in (self.STRATA, self.GGUF):
+        for base in (self.GGUF,):          # (the .strata saved config is moved before any start since 0.2.34: serve/test_qwen4_move_before_start.py)
             with self.subTest(model=base["model_name"]):
                 cfg, loop, mtp = self.with_files(base)
                 on = {**cfg, F.LOOP_CONFIG_KEY: loop, F.MTP_CONFIG_KEY: mtp, F.MTP_MODE_KEY: "on"}

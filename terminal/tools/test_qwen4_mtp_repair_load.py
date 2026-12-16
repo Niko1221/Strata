@@ -108,8 +108,8 @@ class Needed(unittest.TestCase):
     def test_setup_repairs_on_every_route(self):
         src = (HERE.parent / "setup.py").read_text(encoding="utf-8")
         self.assertEqual(src.count("qwen4_main_repairs_drafter(mtp_mode, own, vram_gib, True, model, \"metal\")"), 1)          # install_qwen4_metal
-        self.assertEqual(src.count("qwen4_main_repairs_drafter(mtp_mode, own, vram_gib, unified, model, backend, (gpu or {}).get(\"name\"))"), 1)     # install_qwen4 (strata-q4-lite)
-        self.assertEqual(src.count("say(QWEN4_MTP_REPAIR_LINE.format("), 3)                                                     # main, Metal, q4-lite each say it
+        self.assertEqual(src.count("qwen4_main_repairs_drafter(mtp_mode, own, vram_gib, unified, model, backend, (gpu or {}).get(\"name\"))"), 0)     # install_qwen4's strata-q4-lite install is gone (0.2.34)
+        self.assertEqual(src.count("say(QWEN4_MTP_REPAIR_LINE.format("), 2)                                                     # main and Metal each say it (the q4-lite install is gone, 0.2.34)
 
     def test_the_size_is_the_pinned_file(self):
         self.assertAlmostEqual(Q.mtp_gb(), F.FILES[F.MTP_FILE][0] / 1e9)

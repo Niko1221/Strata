@@ -202,36 +202,6 @@ class RamKept(unittest.TestCase):
         self.assertEqual(K.ram_floor_args(gguf_cfg(), [*ISSUE_ARGS, "--ram-keep-gib", "6"], ram_gib=31.1, windows=True, discrete=True), [*ISSUE_ARGS, "--ram-keep-gib", "6"])
 
 
-class StrataBuildsOnWindows(unittest.TestCase):
-    """The .strata builds: the engine's own RAM reserve is 2 GiB; a Windows start with an engine that takes `--ram-reserve-mib` (0.1.75) asks for a fifth of the RAM, as the app does."""
-    CFG = {"exe": "component:strata-q4-lite/strata-q4-lite", "arch": F.ARCH, "backend": "cuda", "model_name": F.model_key("Balanced"), "args": []}
-
-    def reserve(self, out=("--model", "m.strata"), ready=True, **kw):
-        kw.setdefault("windows", True)
-        kw.setdefault("discrete", True)
-        kw.setdefault("ram_gib", 31.1)
-        with mock.patch.object(F, "ram_reserve_flag_ready", lambda: ready):
-            return K._with_windows_ram_reserve(list(out), dict(self.CFG, **kw.pop("cfg", {})), "Balanced", announce=False, **kw)
-
-    def test_a_31_gb_pc_keeps_a_fifth(self):
-        out = self.reserve()
-        self.assertEqual(value(out, "--ram-reserve-mib"), str(F.qwen4_ram_reserve_mib("work", 31.1)))
-        self.assertEqual(out[:2], ["--model", "m.strata"])
-
-    def test_the_released_engine_linux_a_shared_pool_and_the_persons_own_number_are_as_they_were(self):
-        self.assertEqual(self.reserve(ready=False), ["--model", "m.strata"])
-        self.assertEqual(self.reserve(windows=False), ["--model", "m.strata"])
-        self.assertEqual(self.reserve(discrete=False), ["--model", "m.strata"])
-        self.assertEqual(self.reserve(cfg={"memory_guard": False}), ["--model", "m.strata"])
-        self.assertEqual(self.reserve(out=("--ram-reserve-mib", "2048")), ["--ram-reserve-mib", "2048"])
-        self.assertEqual(self.reserve(out=("--ram-budget-mib", "8000")), ["--ram-budget-mib", "8000"])
-        self.assertEqual(self.reserve(cfg={"backend": "metal"}), ["--model", "m.strata"])
-
-    def test_the_gguf_build_is_not_touched_here(self):
-        with mock.patch.object(F, "ram_reserve_flag_ready", lambda: True):
-            self.assertEqual(K._with_windows_ram_reserve(["--native", "t.gguf"], gguf_cfg(), None, windows=True, discrete=True, ram_gib=31.1, announce=False), ["--native", "t.gguf"])
-
-
 class ServerStart(unittest.TestCase):
     """The real server functions: the environment of the engine and the argument list the start builds."""
 

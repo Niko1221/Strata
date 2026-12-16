@@ -711,7 +711,6 @@ def engine_has(feature: str, components=None) -> bool:
 HALO_Q4_ENV = "STRATA_HALO_Q4"
 STRIX_HALO_ARCH = "gfx1151"
 CALIBRATED_PROFILE_FILE = Path(__file__).resolve().parents[1] / "data" / "qwen4_strp_ranks.bin"
-HALO_STRATA_SERVE_FLAGS = {"--ple-io": 1, "--mtp-screen": 0}
 
 
 def halo_env_truthy(value) -> bool:
@@ -752,6 +751,7 @@ def is_strix_halo(backend=None, *, env: dict | None = None, archs=None) -> bool:
             return False
     detected = _hip_archs_detected(archs)
     return bool(detected) and all(a == STRIX_HALO_ARCH for a in detected) and _strix_halo_cards_ok()
+
 
 
 #: EXACT BY DEFAULT for the .strata builds (owner, 2026-12-07): the Control sets the engine's EXACT switches in the engine's environment (serve/qwen4_kind.with_exact_default_env) on the two cards where
@@ -1112,95 +1112,11 @@ STRATA_METAL_READY = {"mtp": True, "vision": True, "loop": True}
 STRATA_SPEC_ARGS = ["--spec", "2"]            # with --mtp <MTP.strata> on a strata build: K = 2, what the lanes measured (Q4-CORE #53/#56: A6000 Compact 1.35x, R9700 1.59x, 3060 1.08-1.12x); the engine raises the VRAM reserve to 1000 MiB by itself
 STRATA_LOOP_ALIASES = ("--loop", "--loop-file")  # the engine's own short spelling (`--loop 2 --loop-file F`): accepted by it, never written by us, but stripped like the rest
 ALL_LOOP_FLAGS = ENGINE_LOOP_FLAGS + STRATA_LOOP_ALIASES        # every Loop flag of either spelling: stripped together when Loop is off or not ready
-class _HaloFlagDict(dict):
-    """`STRATA_SERVE_FLAGS` view: byte-identical to the base dict unless `STRATA_HALO_Q4=1` is active on HIP Strix Halo,
-    in which case `HALO_STRATA_SERVE_FLAGS` (`--ple-io`, `--mtp-screen`, both parsed by `q4_main.cpp`) are exposed."""
 
-    def _merged(self) -> dict[str, int]:
-        out = {k: dict.__getitem__(self, k) for k in dict.__iter__(self)}
-        if halo_q4_active():
-            out.update(HALO_STRATA_SERVE_FLAGS)
-        return out
-
-    def __contains__(self, key: object) -> bool:
-        if dict.__contains__(self, key):
-            return True
-        return key in HALO_STRATA_SERVE_FLAGS and halo_q4_active()
-
-    def __getitem__(self, key: str) -> int:
-        if dict.__contains__(self, key):
-            return dict.__getitem__(self, key)
-        if key in HALO_STRATA_SERVE_FLAGS and halo_q4_active():
-            return HALO_STRATA_SERVE_FLAGS[key]
-        raise KeyError(key)
-
-    def get(self, key: str, default=None):
-        try:
-            return self[key]
-        except KeyError:
-            return default
-
-    def items(self):
-        return self._merged().items()
-
-    def keys(self):
-        return self._merged().keys()
-
-    def values(self):
-        return self._merged().values()
-
-    def __iter__(self):
-        return iter(self._merged())
-
-    def __len__(self) -> int:
-        return len(self._merged())
-
-    def __eq__(self, other: object) -> bool:
-        return self._merged() == other
-
-    def copy(self) -> dict[str, int]:
-        return self._merged()
-
-
-class _HaloIgnoredSet(frozenset):
-    """`STRATA_SERVE_IGNORED` view: identical to the base frozenset unless `STRATA_HALO_Q4=1` is active on HIP Strix
-    Halo, in which case flags promoted into `HALO_STRATA_SERVE_FLAGS` (`--ple-io`) are no longer ignored."""
-
-    def _active(self) -> frozenset[str]:
-        base = frozenset(frozenset.__iter__(self))
-        return base - frozenset(HALO_STRATA_SERVE_FLAGS) if halo_q4_active() else base
-
-    def __contains__(self, key: object) -> bool:
-        if not frozenset.__contains__(self, key):
-            return False
-        return not (key in HALO_STRATA_SERVE_FLAGS and halo_q4_active())
-
-    def __iter__(self):
-        return iter(self._active())
-
-    def __len__(self) -> int:
-        return len(self._active())
-
-    def __eq__(self, other: object) -> bool:
-        return self._active() == other
 
 
 #: THE flags of `strata-q4-lite --serve` (SHIP, GATE-Q4-SERVE; any other flag exits 2): {flag: values taken}.  Aliases the engine accepts: --native = --model, --max-context = --max-ctx, --gpu = --device.
 STRATA_DFLASH2_FLAGS = ("--draft", "--draft-model", "--draft-fallback", "--draft-tap", "--draft-conf", "--draft-cap", "--mtp-draft-vocab")
-STRATA_SERVE_FLAGS = _HaloFlagDict({"--model": 1, "--native": 1, "--ple-gguf": 1, "--max-ctx": 1, "--max-context": 1, "--device": 1, "--gpu": 1, "--chunk": 1, "--max-tokens": 1, "--eos": 1,
-                      "--vision": 1, "--vision-device": 1, "--vision-max-pixels": 1,
-                      "--vram-budget": 1, "--vram-reserve": 1, "--embed-host": 1, "--mtp": 1, "--spec": 1, "--loop-adapter": 1, "--loop-passes": 1, "--loop": 1, "--loop-file": 1, "--loop-coda": 1, "--kv": 1, "--parallel": 1, "--batch": 1, "--slots": 1,
-                      **{k: 1 for k in STRATA_DFLASH2_FLAGS}})      # the Loop flags: only with a Loop ready for the build (serve strips them otherwise)
-#: `--kv` is in the table for when the host takes it, but passed ONLY when strata_kv_flag_ready() (KV_READY of the "strata" source); before that serve drops it with the usual one line (exit 2 otherwise)
-STRATA_SERVE_GATED = ("--kv", "--parallel", "--batch", "--slots", "--vision", "--vision-device", "--vision-max-pixels", *STRATA_DFLASH2_FLAGS)
-#: the picture flags of the standalone engine (0.2.28): passed only when the table says vision AND `strata-q4-lite --features` says vision=1 (serve/qwen4_kind.engine_reads_pictures)
-STRATA_VISION_FLAGS = ("--vision", "--vision-device", "--vision-max-pixels")
-#: flags the engine ACCEPTS AND IGNORES (it prints a stderr note): the launcher's and the GGUF build's spellings of options this engine does not have yet.  Serve leaves them out of the start, quietly.
-STRATA_SERVE_IGNORED = _HaloIgnoredSet({"--vision", "--vision-device", "--vision-max-pixels", "--loop-direct-t1", "--spec-min-p", "--conversation-cache-mib",
-                                  "--ple-io", "--threads", "--logits-rows", "--kv-init", "--tail-role-token", "--session-save-reclaim", "--no-mmap", "--ple-ram"})
-#: the GEN keys the engine takes (a request sends nothing else; hold=, logprobs=, image= and the loop keys are answered ERR): serve/server.py StrataEngine.sampling_keys(q4s=True)
-STRATA_GEN_KEYS = ("temperature", "top_p", "top_k", "min_p", "seed", "penalty_repeat", "penalty_freq", "penalty_present", "penalty_last_n", "pen_from", "thinking")
-STRATA_TOP_K_CAP = 64
 STRATA_COMING_NOTE = "Coming with the engine: the draft layer (MTP) and picture reading are not in the engine for this build yet. They stay off for now."
 
 
@@ -1215,7 +1131,6 @@ def coming_note(build=None, backend=None) -> str:
     return STRATA_COMING_NOTE
 
 
-STRATA_SERVE_NOTE = "The engine's server mode is not in this build yet: this build starts when the engine for it is updated."
 METAL_COMING_NOTE = "Picture reading is off for this build on this Mac: the tool that prepares it is not in this Strata, or it did not finish. Everything else works."
 
 
@@ -1359,10 +1274,6 @@ def vision_ready(build, backend=None, *, env: dict | None = None, components=Non
         return bool(STRATA_SYCL_READY["vision"])
     return True if build in GGUF_BUILDS else strata_vision_ready() if build in BUILDS else False
 
-
-def strata_serve_ready() -> bool:
-    """The table's word for the strata-q4-lite engine's `--serve` (serve/qwen4_kind.engine_serves also asks the engine itself).  False today."""
-    return bool(STRATA_BUILD_FLAG_READY["serve"])
 
 
 def model_arg(args) -> str | None:
@@ -3203,11 +3114,7 @@ RAM_RESERVE_PROFILES = ("work", "performance")
 RAM_RESERVE_DEFAULT_PROFILE = "work"               # the app's own default of the Computer use choice
 #: Does the engine take the flag yet?  False until INT merges ELASTIC's commit: while False NOTHING is added to any engine argv (the engines end an unknown flag with exit 2).
 STRATA_BUILD_FLAG_READY["ram_reserve"] = False
-STRATA_SERVE_FLAGS["--ram-reserve-mib"] = 1
-STRATA_SERVE_GATED = (*STRATA_SERVE_GATED, "--ram-reserve-mib")
 VISION_RESERVE_FLAG = "--vision-reserve-mib"           # 0.1.75 and newer (ENGINE_FEATURE_MIN["vision"]): VRAM kept free of experts for the picture reader (-1 auto: its weights + one picture; 0 nothing, the reader goes to the card at the first picture if it fits, else the CPU encoder)
-STRATA_SERVE_FLAGS[VISION_RESERVE_FLAG] = 1
-STRATA_SERVE_GATED = (*STRATA_SERVE_GATED, VISION_RESERVE_FLAG)         # passed only on CUDA, with pictures usable and an engine that has them (qwen4_kind.strata_engine_args); on a Mac it stays what it was: unknown to the table
 #: the small text of the two Computer use buttons for a Qwen4 model (every other family keeps its own words)
 RAM_RESERVE_WORK_HINT = "Keeps 20% of memory free for other programs."
 RAM_RESERVE_PERFORMANCE_HINT = "Keeps 2 GB of memory free for the system."

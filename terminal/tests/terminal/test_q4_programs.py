@@ -323,31 +323,5 @@ class SetupWritesTheProgram(unittest.TestCase):
             self.assertEqual(cfg.get("shape_title"), "Qwen Qwen4-35B-A3B")
 
 
-class OnlyStrataInThePackage(Installed):
-    """A package with only `strata`: the GGUF build runs, the .strata builds say they need a newer engine."""
-
-    def test_the_gguf_build_keeps_working_and_a_strata_build_says_why(self):
-        from serve import qwen4_kind
-        folder = self.put(second=False)
-        gguf_exe = ec.expand(F.exe_reference(F.GGUF_BUILD), CUDA)
-        self.assertEqual(Path(gguf_exe), folder / TS.EXE)
-        self.assertFalse(qwen4_kind.is_strata_q4_exe(gguf_exe))                                # the GGUF build's start is the generic one
-        with self.assertRaises(shape_engine.ShapeEngineMissing) as caught:
-            ec.expand(F.exe_reference("Compact", "hip"), CUDA)
-        self.assertIn("needs a newer engine", str(caught.exception))
-
-    def test_with_both_the_resolved_path_is_the_standalone_program(self):
-        from serve import qwen4_kind
-        self.put(second=True)
-        host = ec.expand(F.exe_reference("Compact", "hip"), CUDA)
-        self.assertTrue(qwen4_kind.is_strata_q4_exe(host))                                    # serve's q4s_engine detection by program name works on the resolved path
-        self.assertFalse(qwen4_kind.is_strata_q4_exe(ec.expand(F.exe_reference(F.GGUF_BUILD), CUDA)))
-        cfg = {"exe": F.exe_reference("Compact", "hip"), "args": ["--model", "C:/m/Qwen4-35B-A3B-Compact.strata"], "model_name": "qwen4-35b-a3b-compact"}
-        self.assertTrue(qwen4_kind.is_qwen4(cfg))
-        self.assertTrue(qwen4_kind.is_qwen4({"exe": PLAIN}))
-        self.assertTrue(qwen4_kind.is_qwen4({"exe": HOST}))
-        self.assertFalse(qwen4_kind.is_qwen4({"exe": "component:strata-hy4"}))
-
-
 if __name__ == "__main__":
     unittest.main()

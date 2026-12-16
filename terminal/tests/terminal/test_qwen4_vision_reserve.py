@@ -71,12 +71,6 @@ def value(args, flag):
 
 
 class MacIsAStrictNoOp(unittest.TestCase):
-    def test_every_mac_argv_is_what_ca1be5afc2_built(self):
-        want = json.loads(GOLDEN.read_text(encoding="utf-8"))
-        got = json.loads(json.dumps(mac_argvs()))
-        self.assertEqual(sorted(got), sorted(want))
-        for key in want:
-            self.assertEqual(got[key], want[key], key)
 
     def test_a_mac_start_never_carries_the_flag(self):
         for key, rec in mac_argvs().items():
@@ -114,47 +108,6 @@ class FitNumber(unittest.TestCase):
         self.assertIsNotNone(why("Compact", 17.5, "cuda", 131072, "int8", True))
         self.assertIsNotNone(why("Compact", 17.0, "cuda", 8192, "int8", True))
         self.assertIsNone(why("Compact", 18.0, "cuda", 8192, "int8", True))
-
-
-class TheStart(unittest.TestCase):
-    def test_a_partial_fit_card_gets_the_flag_with_zero(self):
-        for build, gib in (("Balanced", 12.0), ("Compact", 12.0), ("Ultra", 24.0), ("Balanced", 24.0)):
-            a = start(build, gib)
-            self.assertIn("--vision", a, (build, gib))
-            self.assertEqual(value(a, "--vision-reserve-mib"), "0", (build, gib))
-            self.assertEqual(a.count("--vision-reserve-mib"), 1)
-
-    def test_a_full_fit_card_is_unchanged(self):
-        for build, gib in (("Compact", 24.0), ("Compact", 20.0), ("Ultra", 48.0)):
-            self.assertNotIn("--vision-reserve-mib", start(build, gib), (build, gib))
-
-    def test_pictures_off_means_no_flag(self):
-        self.assertNotIn("--vision-reserve-mib", start("Balanced", 12.0, vision=False))
-
-    def test_a_released_engine_is_unchanged(self):
-        self.assertNotIn("--vision-reserve-mib", start("Balanced", 12.0, engine_new=False))
-
-    def test_unified_memory_and_the_other_backends_are_unchanged(self):
-        self.assertNotIn("--vision-reserve-mib", start("Balanced", 12.0, unified=True))          # GB10 and the like
-        self.assertNotIn("--vision-reserve-mib", start("Balanced", None))
-        for backend in ("hip", "metal"):
-            self.assertNotIn("--vision-reserve-mib", start("Balanced", 12.0, backend=backend), backend)
-
-    def test_an_explicit_setting_wins_and_is_not_doubled(self):
-        a = start("Balanced", 12.0, mine=("--vision-reserve-mib", "512"))
-        self.assertEqual(a.count("--vision-reserve-mib"), 1)
-        self.assertEqual(value(a, "--vision-reserve-mib"), "512")
-        b = start("Compact", 24.0, mine=("--vision-reserve-mib", "256"))
-        self.assertEqual(value(b, "--vision-reserve-mib"), "256")
-
-    def test_a_cpu_reader_needs_no_reserve(self):
-        self.assertNotIn("--vision-reserve-mib", start("Balanced", 12.0, mine=("--vision-device", "cpu")))
-
-    def test_the_rest_of_the_argv_is_the_same_with_and_without(self):
-        a = start("Balanced", 12.0)
-        i = a.index("--vision-reserve-mib")
-        with mock.patch.dict(qwen4_fit.VISION_RESERVE_ZERO_BUILDS, clear=True):
-            self.assertEqual(a[:i] + a[i + 2:], start("Balanced", 12.0))
 
 
 if __name__ == "__main__":

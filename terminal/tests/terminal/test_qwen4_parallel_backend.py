@@ -137,20 +137,5 @@ class LaunchProfile(unittest.TestCase):
         self.assertEqual(self.overrides("hip", hw=HW_HALO, parallel=4, detected="hip").get("parallel"), 4)
 
 
-class ServerSide(unittest.TestCase):
-    """The server's own rule (serve/qwen4_kind.py _with_parallel) already reads the config's backend: no --parallel unless asked on a card that is not NVIDIA."""
-
-    def test_hip_config_without_a_number_adds_no_parallel_flag(self):
-        from serve import qwen4_kind
-        base = ["--model", "/m/Qwen4-35B-A3B-Compact.strata", "--max-ctx", "32768"]
-        with ready():
-            hip = qwen4_kind._with_parallel(list(base), {"backend": "hip"}, "Compact", announce=False)
-            self.assertNotIn("--parallel", hip)
-            asked = qwen4_kind._with_parallel(list(base), {"backend": "hip", "parallel": 4}, "Compact", announce=False)
-            self.assertEqual(asked[asked.index("--parallel") + 1], "4", "a person's number still goes through")
-            one = qwen4_kind._with_parallel(list(base), {"backend": "hip", "parallel": 1}, "Compact", announce=False)
-            self.assertNotIn("--parallel", one)
-
-
 if __name__ == "__main__":
     unittest.main()

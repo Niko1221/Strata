@@ -554,13 +554,6 @@ class Serve(unittest.TestCase):
            "args": ["--pack", "/d/pack", "--native", "/d/Compact.gguf", "--native-dense-gguf", "/d/Compact.gguf", "--ple-gguf", "/m/PLE.gguf", "--expert-profile", "/d/profile.bin",
                     "--expert-cache", "64", "--mmap-experts", "--prefill", "auto", "--spec", "2", "--max-context", "65536"]}
 
-    def test_a_mac_tier_is_not_the_standalone_host(self):
-        self.assertFalse(K.is_strata_build(self.CFG))
-        self.assertFalse(K.is_strata_build({**self.CFG, "backend": "hip"}))         # no backend has the standalone host since 0.2.34 (owner 2026-12-16)
-        self.assertFalse(K.is_strata_build({**self.CFG, "backend": "cuda"}))
-        self.assertFalse(K.is_strata_build({k: v for k, v in self.CFG.items() if k != "backend"}))
-        self.assertTrue(K.engine_serves(self.CFG, None))
-        self.assertIsNone(K.serve_blocked(self.CFG, None))
 
     def test_the_draft_layer_is_added_without_touching_the_spec_depth(self):
         with tempfile.TemporaryDirectory() as d:

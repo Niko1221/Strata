@@ -333,17 +333,6 @@ class StrataFlagTable(unittest.TestCase):
                 for other in {"mtp": ("--vision", "--loop-adapter"), "vision": ("--mtp", "--loop-adapter"), "loop": ("--mtp", "--vision")}[role]:
                     self.assertNotIn(other, args, (role, other))
 
-    def test_the_readiness_helpers(self):
-        self.assertEqual([F.mtp_ready(b) for b in ("Compact", "Balanced", "Ultra", "UD-Q4_K_XL", "Nope")], [True, True, True, True, False])
-        self.assertEqual([F.vision_ready(b, "hip") for b in ("Compact", "Ultra", "UD-Q4_K_XL")], [True, True, True])             # 0.2.34: every AMD tier runs on main `strata`, which reads pictures
-        with q4lite_legacy():
-            self.assertEqual([F.vision_ready(b, "hip") for b in ("Compact", "Ultra", "UD-Q4_K_XL")], [False, False, True])      # the standalone host (0.2.33 AMD)
-        with q4lite_legacy(), mock.patch.dict(F.STRATA_BUILD_FLAG_READY, {"mtp": False, "vision": True}):
-            self.assertTrue(F.vision_ready("Ultra", "hip") and not F.mtp_ready("Compact", "hip"))
-            self.assertIn("draft layer", F.coming_note("Compact", "hip"))
-        self.assertTrue(F.strata_serve_ready())                                          # the engine's --serve is there (SHIP, GATE-Q4-SERVE)
-        self.assertIn("oming with the engine", F.STRATA_COMING_NOTE)
-
 
 class MillionContext(unittest.TestCase):
     """The model is natively 1,048,576 tokens (Q4-1M proved needles at 256K, 512K and 1M on UD-Q4_K_XL): the menu offers 512K and 1M, the default stays 128K, nothing is blocked, no rope scaling."""

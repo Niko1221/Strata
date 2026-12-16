@@ -56,9 +56,6 @@ class Numbers(unittest.TestCase):
         self.assertEqual(F.qwen4_ram_reserve_mib("work", None), 0)              # RAM unknown: nothing to compute
         self.assertEqual(F.qwen4_ram_reserve_mib("work", 64, "x"), 13107)
 
-    def test_the_video_memory_reserve_of_the_work_profile(self):
-        self.assertEqual(F.VRAM_RESERVE_WORK_MIB, 2048)                        # server/qwen4.mjs QWEN4_VRAM_RESERVE_WORK_MIB mirrors it (the host test pins both)
-        self.assertIn("--vram-reserve", F.STRATA_SERVE_FLAGS)                  # strata-q4-lite takes it (serve keeps it: a start that names one is never changed)
 
     def test_the_words(self):
         self.assertEqual(F.ram_reserve_hint("work"), "Keeps 20% of memory free for other programs.")
@@ -84,15 +81,6 @@ class Argv(unittest.TestCase):
             self.assertEqual(F.ram_reserve_args("UD-Q4_K_XL", "cuda", 2048), [])         # the GGUF build too: no such flag there
             self.assertEqual(F.ram_reserve_args("Compact", "cuda", 0), [])
             self.assertEqual(F.ram_reserve_args("Compact", "cuda", None), [])
-
-    def test_serve_passes_the_flag_only_when_ready(self):
-        cfg = {**STRATA, "args": [*STRATA["args"], "--ram-reserve-mib", "2048"]}
-        with mock.patch.dict(F.STRATA_BUILD_FLAG_READY, {"ram_reserve": False}):
-            self.assertNotIn("--ram-reserve-mib", K.strata_engine_args(cfg, announce=False))      # an engine that does not take it would end with exit 2
-        with mock.patch.dict(F.STRATA_BUILD_FLAG_READY, {"ram_reserve": True}):
-            out = K.strata_engine_args(cfg, announce=False)
-            self.assertEqual(out[out.index("--ram-reserve-mib") + 1], "2048")
-            self.assertEqual(out.count("--ram-reserve-mib"), 1)
 
 
 if __name__ == "__main__":

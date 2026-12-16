@@ -356,7 +356,6 @@ class TestServeMainDialectAndHealth(unittest.TestCase):
                 "vision": F.main_vision_section(root / "strata-vision.exe", mp, 2048),
             }
             self.assertFalse(K.is_strata_build(cfg))
-            self.assertTrue(K.engine_serves(cfg))
 
             with mock.patch.object(K, "probe", return_value=None), mock.patch.object(F, "main_spec_deep_backend", return_value=None):   # an engine without --spec-long-ctx
                 args = server.engine_args(cfg, "C:/eng/strata.exe", announce=False)
