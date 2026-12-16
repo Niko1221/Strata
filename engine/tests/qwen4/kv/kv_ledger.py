@@ -12,6 +12,9 @@ for the actual placement. The inventory is a proposed expansion of the plan.
 No counts imply a pass or waive measurements on other claimed routes.
 --timing reads unedited kv_parity.py JSONL including interrupted runs. Each
 native case retains individual rounds, controls and the runner's own report.
+--with-contention adds targeted cold native trials to the topology inventory.
+Use kv_parity.py --switch NAME=N for STRATA_ entries. Other entries are CLI
+flags. Each distinct combination has its own ID, including imported variants.
 Nonstandard workloads appear separately. Evidence references are basenames
 and line numbers. Keep originals, command lines, machine details, peaks and
 review alongside the ledger. Never include private inputs or credentials.
@@ -25,6 +28,8 @@ Optional info and rows use kv_parity's INFO keys and per-request fields
 (slot, prompt, fresh, reused, dispatch, admit, end in seconds, proposed,
 accepted). Omit unknowns. Never substitute HTTP concurrency for admissions.
 Use separate notes for retries or repeats. Report only the actual route.
+For contention observations supply effective (the measured controls) and
+unverified (a list). Missing or mismatched proof stays incomplete.
 """
 import argparse
 import itertools
@@ -39,7 +44,9 @@ ROUTES = ["native"] + [f"{api}-{mode}" for api in ("chat", "messages", "response
                        for mode in ("buffered", "streamed")]
 INFO = ("kv", "kv_extended", "T", "I", "context", "kv_resident", "prefill_stages",
         "prefill_cap", "batch_slots", "batch_groups", "spec", "mtp_max", "lookup",
-        "engine", "reply", "route", "split", "gpus", "piped_mtp")
+        "engine", "reply", "route", "split", "gpus", "piped_mtp", "stream_all_min",
+        "prefill_pipe", "expert_slots", "expert_slots_primary", "expert_cache_mib",
+        "expert_cache_primary_mib", "arena_mib", "kv_mapped_bytes", "kv_reserved_bytes")
 BUILD = ("baseline", "matrix", "k-ge-v", "all-pairs")
 
 
@@ -79,24 +86,60 @@ def inventory():
                                    tail=None, iters=None)
 
 
+def contention_inventory(case):
+    """Representative independent variations. Extra combinations import separately."""
+    if not (case["route"] == "native" and case["mode"] == "cold" and
+            case["arrival"] == "simultaneous" and case["resident"] == 4096):
+        return
+    variants = [{"--ple-io": mode} for mode in ("direct", "mmap", "ram")]
+    variants.extend([{"--mmap-experts": True}, {"--resident-experts": True},
+                     {"--expert-cache": "256", "STRATA_PREFILL_STREAM_MIN": "1"},
+                     {"STRATA_PREFILL_RING": "96", "STRATA_PREFILL_STREAM_MIN": "1"}])
+    for key in ("KV_HOST_DMA", "KV_HOST_REGISTER", "KV_PREFETCH", "PREFILL_LAYER_MAJOR"):
+        variants.extend({"STRATA_" + key: value} for value in ("0", "1"))
+    if case["mtp"]:
+        # Exercise a real draft ring beyond the default MTP window of 32768.
+        for name in ("STRATA_KV_RING_OFF", "STRATA_KV_MAIN_OFF"):
+            yield dict(case, context=65536, prompt=40960, contention={name: "1"})
+    if case["split"]:
+        # A cap of 256 cannot be reduced on the native 256-token grid.
+        yield dict(case, prompt=6144, prefill=4096, contention={"--prefill-pipe": "1"})
+        variants.extend([{"STRATA_SPLIT_RING": "96", "STRATA_PREFILL_STREAM_MIN": "1"},
+                         {"STRATA_P2P_HANDOFF": "0"}, {"STRATA_HANDOFF_PIPE": "2"},
+                         {"STRATA_SPLIT_OVERLAP": "1"}])
+    else:
+        yield dict(case, gpus=[0, 1], contention={"--peer-device": "1"})
+        yield dict(case, gpus=[0, 1], contention={"--expert-cache-device1": "auto"})
+    for controls in variants:
+        yield dict(case, contention=controls)
+
+
 def identifier(build, kv, case):
     # Explicit field order keeps references stable across JSON key orderings.
     keys = ("route", "gpus", "split", "slots", "groups", "mtp", "context", "resident",
             "retry", "prompt", "decode", "prefill", "mode", "suffix", "arrival",
             "stagger", "tail", "iters")
-    return "|".join([build, kv] + [str(case[k]) for k in keys])
+    key = "|".join([build, kv] + [str(case[k]) for k in keys])
+    if case.get("contention"):
+        key += "|" + json.dumps(case["contention"], sort_keys=True, separators=(",", ":"))
+    return key
 
 
 def observation(record, slots):
     """Keep partial failures. Only complete admission intervals prove overlap."""
     info = record.get("info", {})
     effective = {k: info[k] for k in INFO if k in info}
+    if "effective" in record or "unverified" in record:
+        effective["contention"] = record.get("effective", {})
+        effective["unverified"] = record.get("unverified")
     lengths, events = [], []
     rows = record.get("rows", [])
     complete = len(rows) == slots and {r.get("slot") for r in rows} == set(range(slots))
     for row in rows:
         lengths.append({k: row[k] for k in ("slot", "prompt", "fresh", "reused",
-                                            "proposed", "accepted", "dispatch", "admit", "end")
+                                            "proposed", "accepted", "dispatch", "admit", "end",
+                                            "experts_streamed", "chunk", "expert_hits", "expert_lookups",
+                                            "expert_ram_reads", "expert_file_reads", "expert_file_mb", "expert_offload")
                         if k in row})
         if "tokens" in row:
             lengths[-1]["output"] = len(row["tokens"])
@@ -127,6 +170,16 @@ def read_jsonl(path):
             yield f"{path.name}:{index}", json.loads(line)
 
 
+def controls_observed(case, record):
+    requested = case.get("contention")
+    if not requested:
+        return True
+    actual = record.get("effective")
+    return (record.get("unverified") == [] and isinstance(actual, dict)
+            and all(type(actual.get(k)) is type(v) and actual[k] == v
+                    for k, v in requested.items()))
+
+
 def timing(path, build, owner):
     lines = read_jsonl(path)
     header, first = next(lines, (None, {}))
@@ -139,9 +192,12 @@ def timing(path, build, owner):
     case.update(route="native", retry=None, tail=c.get("tail"), iters=c.get("iters"),
                 suffix=c["suffix"] if c["mode"] == "reuse" else None,
                 stagger=c["stagger"] if c["arrival"] == "staggered" else None)
+    if c.get("contention"):
+        case["contention"] = c["contention"]
     records, seen = [], Counter()
     report = None
     failed = False
+    verified = True
     for ref, record in lines:
         if report is not None:
             raise ValueError("unexpected data after timing report")
@@ -156,13 +212,14 @@ def timing(path, build, owner):
         if fmt not in (*CONTROLS, kv) or status not in ("measured", "legacy", "error"):
             raise ValueError("unknown timing record")
         failed |= status == "error"
+        verified &= controls_observed(case, record)
         if record["round"] != seen[fmt]:
             raise ValueError("out-of-order or duplicate format round")
         seen[fmt] += 1
         records.append(dict(evidence=ref, kv=fmt, round=record["round"], status=status,
                             **observation(record, case["slots"])))
     expected = c["rounds"]
-    incomplete = (not report or report["status"] == "incomplete" or
+    incomplete = (not verified or not report or report["status"] == "incomplete" or
                   any(seen[fmt] != expected for fmt in (kv, *CONTROLS[:-1])))
     result = "failed" if failed else "incomplete" if incomplete else "observed"
     return kv, case, dict(status=result, evidence=header, owner=owner, rounds=expected,
@@ -188,7 +245,7 @@ def manual(note, slots):
     return dict(entry, **observation(note, slots))
 
 
-def ledger(build, timings, notes, owner):
+def ledger(build, timings, notes, owner, with_contention=False):
     attempts, pending, extra = defaultdict(list), defaultdict(list), {}
     for path in timings:
         kv, case, attempt = timing(path, build, owner)
@@ -201,7 +258,11 @@ def ledger(build, timings, notes, owner):
 
     def row(key, kv, case, planned):
         entries = attempts.pop(key, [])
-        entries.extend(manual(n, case["slots"]) for n in pending.pop(key, []))
+        for note in pending.pop(key, []):
+            entry = manual(note, case["slots"])
+            if entry["status"] == "observed" and not controls_observed(case, note):
+                entry["status"] = "incomplete"
+            entries.append(entry)
         statuses = {e["status"] for e in entries}
         if "na" in statuses and len(statuses) > 1:
             raise ValueError("conflicting inapplicability and other evidence")
@@ -212,11 +273,13 @@ def ledger(build, timings, notes, owner):
                     owner=owner if case["route"] == "native" else "api",
                     result=result, attempts=entries)
 
-    for case in inventory():
-        for kv in candidates(build):
-            key = identifier(build, kv, case)
-            extra.pop(key, None)
-            yield row(key, kv, case, True)
+    for base in inventory():
+        variants = contention_inventory(base) if with_contention else ()
+        for case in itertools.chain([base], variants):
+            for kv in candidates(build):
+                key = identifier(build, kv, case)
+                extra.pop(key, None)
+                yield row(key, kv, case, True)
     for key, (kv, case) in extra.items():
         yield row(key, kv, case, False)
     if pending:
@@ -228,6 +291,7 @@ def main(argv=None):
     parser.add_argument("output", type=Path)
     parser.add_argument("--build", choices=BUILD, default="baseline")
     parser.add_argument("--owner", default="benchmark")
+    parser.add_argument("--with-contention", action="store_true")
     for name in ("--timing", "--notes"):
         parser.add_argument(name, action="append", default=[], type=Path)
     args = parser.parse_args(argv)
@@ -237,7 +301,7 @@ def main(argv=None):
         parser.error("use distinct timing basenames for evidence references")
     counts = Counter()
     # Validate the complete input before creating the output.
-    rows = list(ledger(args.build, args.timing, args.notes, args.owner))
+    rows = list(ledger(args.build, args.timing, args.notes, args.owner, args.with_contention))
     with args.output.open("x", encoding="utf-8") as out:
         for row in rows:
             counts[row["result"]] += 1

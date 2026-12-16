@@ -29,6 +29,75 @@ def test_inventory():
         ["simultaneous", "staggered"]))
 
 
+def test_contention_inventory():
+    cases = [variant for base in ledger.inventory() for variant in ledger.contention_inventory(base)]
+    ids = {ledger.identifier("baseline", "kvarn4", c) for c in cases}
+    assert len(ids) == len(cases) == 318
+    ordinary = {ledger.identifier("baseline", "kvarn4", c) for c in ledger.inventory()}
+    assert len(ordinary) == 3276 and not ordinary.intersection(ids)
+    assert all(c["prompt"] + c["decode"] < c["context"] and
+               c["prompt"] > c["resident"] for c in cases)
+    for c in cases:
+        controls = c["contention"]
+        if controls.keys() & {"STRATA_SPLIT_RING", "STRATA_PREFILL_RING"}:
+            assert controls["STRATA_PREFILL_STREAM_MIN"] == "1"
+        if controls.keys() & {"--expert-cache-device1", "--peer-device"}:
+            assert not c["split"] and c["gpus"] == [0, 1]
+    selected = [c["contention"] for c in cases]
+    assert {"--expert-cache-device1": "auto"} in selected
+    assert {"--peer-device": "1"} in selected
+    assert {"STRATA_KV_RING_OFF": "1"} in selected
+    assert {"STRATA_PREFILL_LAYER_MAJOR": "0"} in selected
+    assert {"STRATA_PREFILL_LAYER_MAJOR": "1"} in selected
+    assert all(c["mtp"] for c in cases if "STRATA_KV_MAIN_OFF" in c["contention"])
+    assert all(c["context"] > c["prompt"] > 32768 for c in cases
+               if c["contention"].keys() & {"STRATA_KV_MAIN_OFF", "STRATA_KV_RING_OFF"})
+    piped = [c for c in cases if "--prefill-pipe" in c["contention"]]
+    assert len(piped) == 10
+    assert all(c["split"] and c["prefill"] == 4096 and c["prompt"] == 6144 for c in piped)
+
+
+def test_contention_does_not_fill_default(case, tmp_path):
+    variant = {"--prefill-pipe": "1", "STRATA_KV_PREFETCH": "1"}
+    header = {"case": dict(case, candidate="kvarn4", rounds=1, contention=variant)}
+    record = dict(kv="int8", round=0, status="measured", rows=[{"experts_streamed": 15}],
+                  info={"prefill_pipe": "1"}, effective={"--prefill-pipe": "1"},
+                  unverified=["STRATA_KV_PREFETCH"])
+    raw = write(tmp_path / "opt.jsonl", header, record, {"status": "incomplete"})
+    rows = list(ledger.ledger("baseline", [raw], [], "test"))
+    assert all(r["result"] == "unrun" for r in rows[:-1])
+    observed = rows[-1]
+    assert observed["requested"]["contention"] == variant
+    assert observed["result"] == "incomplete"
+    arm, = observed["attempts"][0]["records"]
+    assert arm["effective"]["unverified"] == ["STRATA_KV_PREFETCH"]
+    assert arm["inputs"][0]["experts_streamed"] == 15
+    reverse = dict(case, contention=dict(reversed(list(variant.items()))))
+    assert ledger.identifier("baseline", "kvarn4", reverse) == observed["case_id"]
+
+
+def test_unproven_contention_stays_open(case, tmp_path, monkeypatch):
+    variant = {"--resident-experts": True}
+    target = dict(case, contention=variant)
+    monkeypatch.setattr(ledger, "contention_inventory", lambda _: [target])
+    header = {"case": dict(target, candidate="kvarn4", rounds=1)}
+    records = [dict(kv=fmt, round=0, status="measured", effective=variant, unverified=[])
+               for fmt in ("kvarn4", *ledger.CONTROLS[:-1])]
+    key = ledger.identifier("baseline", "kvarn4", target)
+    for fields, expected in [({}, "incomplete"), (dict(effective=variant), "incomplete"),
+                             (dict(effective=variant, unverified=list(variant)), "incomplete"),
+                             (dict(effective={"--resident-experts": 1}, unverified=[]), "incomplete"),
+                             (dict(effective=variant, unverified=[]), "observed")]:
+        last = dict(kv="fp8", round=0, status="measured", **fields)
+        raw = write(tmp_path / "raw.jsonl", header, *records[:-1], last, {"status": "pass"})
+        note = dict(case_id=key, owner="bench", evidence="run.log", status="observed", **fields)
+        notes = write(tmp_path / "notes.jsonl", note)
+        rows = list(ledger.ledger("baseline", [raw], [notes], "test", with_contention=True))
+        row, = [r for r in rows if r["attempts"]]
+        assert row["planned"] and row["case_id"] == key and row["result"] == expected
+        assert [a["status"] for a in row["attempts"]] == [expected, expected]
+
+
 def test_overlap_uses_admission_only():
     rows = [dict(slot=i, dispatch=0, admit=i, end=4 + i) for i in range(4)]
     measured = ledger.observation({"rows": rows}, 4)
