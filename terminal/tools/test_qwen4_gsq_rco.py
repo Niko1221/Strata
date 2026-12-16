@@ -175,13 +175,13 @@ class Offering(unittest.TestCase):
                     self.assertEqual(why, "This build needs engine 0.1.76 or newer; update Strata first")          # F.ENGINE_TOO_OLD: the same line in the list and in setup
 
     def test_mac_never_offers_them_and_intel_arc_offers_them_from_0_1_76(self):
-        # one engine (owner 2026-12-14, 0.2.32): Intel Arc also lists the .strata tiers (they run on `strata`), after the GGUF builds
-        with engine("0.1.74"):
+        # The Battlemage catalog also lists the .strata tiers after the GGUF builds.
+        with engine("0.1.74"), mock.patch.object(F, "intel_card_archs", return_value=["bmg-g31"]):
             self.assertEqual(F.offered_builds("sycl"), UD + F.BUILDS)
             self.assertEqual(F.offered_builds("metal"), F.BUILDS + tuple(g for g in UD if g not in F.METAL_NEW_ENGINE_QUANTS))
         with engine("0.1.74.1"):
             self.assertEqual(F.offered_builds("metal"), F.BUILDS + UD)
-        with engine(None):
+        with engine(None), mock.patch.object(F, "intel_card_archs", return_value=["bmg-g31"]):
             self.assertEqual(F.offered_builds("sycl"), UD + GSQ + ABL + UKIS + F.KQ_BUILDS + F.BUILDS)
             self.assertIn("not offered on a Mac", F.gsq_hidden("GSQ-RCO-IQ2_S", "metal"))
             self.assertIsNone(F.gsq_hidden("GSQ-RCO-IQ3_XXS", "sycl"))

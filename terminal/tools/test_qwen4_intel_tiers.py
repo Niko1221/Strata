@@ -53,7 +53,7 @@ def engine(declares=True, holds_program=True, windows=True, version="0.1.75"):
 class Offer(unittest.TestCase):
     def offered(self, backend="sycl", **kw):
         a, b, c, d = engine(**kw)
-        with a, b, c, d:
+        with a, b, c, d, mock.patch.object(F, "intel_card_archs", return_value=["bmg-g31"]):
             return F.offered_builds(backend), F.default_build_for(backend)
 
     def test_the_flag_is_strata_tiers(self):
