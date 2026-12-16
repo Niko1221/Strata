@@ -3326,7 +3326,7 @@ bool MtpDrafter::ensure_batch_mtp_buffers(std::string& err, int64_t slot_cap_hin
     const uint64_t M = (uint64_t) cap_m, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc;
     const uint64_t NH = (uint64_t) g.n_head, NKV = (uint64_t) g.n_head_kv, FF = (uint64_t) g.n_ff;
     const uint64_t D = HC * N, LR = (uint64_t) g.hc_lr;
-    const bool want_hc_q8 = strata::core::kqp_parallel_active() && (D % 32) == 0 && (LR % 32) == 0 &&
+    const bool want_hc_q8 = strata::core::kqp_parallel_or_amd_batch() && (D % 32) == 0 && (LR % 32) == 0 &&
                             bf16("attn_hyper_connection.input_mix_weight_down.weight") != nullptr &&
                             bf16("attn_hyper_connection.input_mix_weight_up.weight") != nullptr &&
                             bf16("mlp_hyper_connection.input_mix_weight_down.weight") != nullptr &&

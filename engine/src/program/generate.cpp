@@ -8816,9 +8816,26 @@ int main(int argc, char** argv) {
         // Under STRATA_KQP_R9700 (32 GiB) with --batch >= 4, default ON (unless explicitly set to 0)
         // and size the shared KV pool to >= batch * 512 cells so C32/C64 fit cleanly without --kv-grow.
         // On 96 GiB Strix Halo (STRATA_KQP_STRIX), keep per-slot KV so auto-coalesced BGEN admission stays active.
-        const bool kqp_skv_default = strata::core::kqp_r9700_active() && strata::core::kqp_amd_batch() && o.batch >= 4 &&
-                                     !(std::getenv("STRATA_SHARED_KV_POOL") != nullptr &&
-                                       std::getenv("STRATA_SHARED_KV_POOL")[0] == '0');
+        uint64_t kqp_dev0_vram_bytes = 0;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+        if (strata::core::kqp_parallel_active() && !multi_gpu && o.serve && o.batch >= 8) {
+            cudaDeviceProp kp{};
+            if (cudaGetDeviceProperties(&kp, 0) == cudaSuccess)
+                kqp_dev0_vram_bytes = (uint64_t) kp.totalGlobalMem;
+            else
+                (void) cudaGetLastError();
+        }
+#endif
+        const bool kqp_cuda_24gb_skv = strata::core::kqp_parallel_active() && !multi_gpu && o.serve && o.batch >= 8 &&
+                                       kqp_dev0_vram_bytes > 0 && kqp_dev0_vram_bytes <= (26ULL << 30) &&
+                                       (std::getenv("STRATA_SHARED_KV_POOL") == nullptr || std::getenv("STRATA_SHARED_KV_POOL")[0] == '\0') &&
+                                       (std::getenv("STRATA_SLOT_KV_ELASTIC") == nullptr || std::getenv("STRATA_SLOT_KV_ELASTIC")[0] == '\0') &&
+                                       (std::getenv("STRATA_KQP_PARALLEL_KV") == nullptr || std::getenv("STRATA_KQP_PARALLEL_KV")[0] == '\0' ||
+                                        std::getenv("STRATA_KQP_PARALLEL_KV")[0] != '0');
+        const bool kqp_skv_default = (strata::core::kqp_r9700_active() && strata::core::kqp_amd_batch() && o.batch >= 4 &&
+                                      !(std::getenv("STRATA_SHARED_KV_POOL") != nullptr &&
+                                        std::getenv("STRATA_SHARED_KV_POOL")[0] == '0')) ||
+                                     kqp_cuda_24gb_skv;
         const bool shared_kv_want = (strata::core::shared_kv_pool_enabled() || kqp_skv_default) && o.serve && o.batch >= 2 &&
                                     o.kv_resident <= 0 && !strata::core::qsa_kv_elastic() && !split_same &&
                                     g.n_qsa_layers() > 0;
@@ -9002,6 +9019,7 @@ int main(int argc, char** argv) {
     bool batch_mtp = o.batch_mtp || (batch_mtp_env != nullptr && batch_mtp_env[0] != '\0' && batch_mtp_env[0] != '0') || batch_df2_wanted;
     if (!batch_mtp_off_explicit && !batch_df2_wanted &&
         strata::core::kqp_parallel_or_amd_batch() && strata::core::kqp_parallel_spec_batch() &&
+        (batch_mtp || !strata::core::kqp_strix_active()) &&
         o.batch >= ((batch_mtp || !strata::core::kqp_parallel_exact()) ? 2 : 16) && o.serve && !o.mtp.empty() && o.spec >= 2 &&
         stages.empty() && !multi_gpu && (int) strata::kernels::kVerifyMaxT >= 32) {
         batch_mtp = true;
@@ -26821,7 +26839,8 @@ int main(int argc, char** argv) {
             const bool kqp_coalesce_stacked = strata::core::kqp_parallel_coalesce_bgen_stacked();
             if (strata::core::kqp_parallel_coalesce_bgen() && admit_slot >= 0 && !geni && req_imgs.empty() &&
                 req_logprobs < 0 && req_pin == 0 && req_hold_n < 0 && req_bias.empty() && req_sp.greedy &&
-                hist_n == 0 && !piped && stages.empty() && !multi_gpu && !batch_df2 && !o.vram_elastic &&
+                hist_n == 0 && !piped && stages.empty() && !multi_gpu && !batch_df2 &&
+                !(batch_mtp && strata::core::kqp_strix_active()) && !o.vram_elastic &&
                 o.peer_device < 0 && co_set.empty() && resume == 0 && !ss.shared_kv && o.prefill_chunk > 0 &&
                 mrope_identity && n >= 2 && (kqp_coalesce_stacked || (n - 1 > req_short_read)) &&
                 !strata::kernels::cvec().loaded()) {
