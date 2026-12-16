@@ -50,22 +50,31 @@ bool finish_capture(sycl::queue* cs, bool ok, dpct::experimental::command_graph_
 
 }  // namespace
 
-Dflash2Drafter::~Dflash2Drafter() try {
-    if (device_ < 0) return;
-    const OnDevice on_device(device_);
-    if (cs_) cs_->wait();
-    for (auto& e : exec_)
-        if (e) delete e;
-    auto fr = [&](void* p) { if (p) sycl::free(p, *cs_); };
-    fr(blob_); fr(slab_);   // every work buffer, the rings and the rebuild scratch live in the slab
-    if (dhead_) kernels::native_q6_k_unpack(dhead_);   // a planar draft head (#5286) is in the planar registry under its address
-    fr(logits_); fr(dvocab_); fr(dhead_);
-    if (h_logq_) sycl::free(h_logq_, *cs_);
-    if (h_logd_) sycl::free(h_logd_, *cs_);
-    if (h_meta_) strata::host_free_polled(h_meta_, *cs_);
-    if (h_out_) strata::host_free_polled(h_out_, *cs_);
-    if (cs_) dpct::get_current_device().destroy_queue(cs_);
-} catch (...) {
+Dflash2Drafter::~Dflash2Drafter() {
+    // The rule `Verifier::~Verifier` states: a destructor's function-try-block rethrows, a destructor is implicitly
+    // noexcept, so the empty `catch (...)` here suppressed nothing.
+    try {
+        if (device_ < 0) return;
+        const OnDevice on_device(device_);
+        if (cs_) cs_->wait();
+        for (auto& e : exec_)
+            if (e) delete e;
+        auto fr = [&](void* p) { if (p) sycl::free(p, *cs_); };
+        fr(blob_); fr(slab_);   // every work buffer, the rings and the rebuild scratch live in the slab
+        if (dhead_) kernels::native_q6_k_unpack(dhead_);   // a planar draft head (#5286) is in the planar registry under its address
+        fr(logits_); fr(dvocab_); fr(dhead_);
+        if (h_logq_) sycl::free(h_logq_, *cs_);
+        if (h_logd_) sycl::free(h_logd_, *cs_);
+        if (h_meta_) strata::host_free_polled(h_meta_, *cs_);
+        if (h_out_) strata::host_free_polled(h_out_, *cs_);
+        if (cs_) dpct::get_current_device().destroy_queue(cs_);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "strata dflash2: teardown took a device error: %s (the engine was already ending; the error either surfaced from an earlier failure or is this teardown call's own)\n", e.what());
+        std::fflush(stderr);
+    } catch (...) {
+        std::fprintf(stderr, "strata dflash2: teardown took an unknown device error (the engine was already ending)\n");
+        std::fflush(stderr);
+    }
 }
 
 const Dflash2Drafter::Tensor& Dflash2Drafter::find(const std::string& name) const {
