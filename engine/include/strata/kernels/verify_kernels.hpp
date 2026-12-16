@@ -69,6 +69,8 @@ struct GdnGroups {
     int n = 0;
 };
 static_assert(sizeof(GdnGroups) <= 2048, "sm_86 4KB kernel param limit");
+void gdn_commit_slots(GdnGroups groups, int64_t stride, int64_t offset, const float* qkv, const float* hidden,
+                      const float* gate, const float* beta, int channels, int keys, int heads, int rows, int layers, void* stream);
 /// gdn_step_norm_multi over several slots' groups at once (the generic kernel, grid.y = group; per group the
 /// same arithmetic as one call each: bit-identical).  `commit`: every group keeps *keep[i] tokens, no outputs used.
 void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_channels, const float* gate, const float* beta,

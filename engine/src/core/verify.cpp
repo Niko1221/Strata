@@ -6977,9 +6977,32 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                 copy_i32_from_mapped(commitb_ + (size_t) rows[t] * CB, m_commitb_ + (size_t) rows[t] * CB, CB, cs_);
         int64_t qsa_index = 0, gdn_index = 0;
         for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
+        bool fused = false;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+        static const bool fast_commit = env_on("STRATA_AD102_GDN_COMMIT");
+        fused = fast_commit && g_batch_gdn_groups && !batch_gdn_deferred_on() && S <= 8 && lb_ == 0 &&
+                le_ == 40 && g.n_gdn_layers() == 30 && g.ssm_d_conv == 4 && g.ssm_state_size == 128;
+        GdnGroups runs;
+        for (int row = 0; fused && row < S;) {
+            const int first = row;
+            while (row < S && rows[row] == rows[first]) ++row;
+            auto& session = *slots_[(size_t)rows[first]];
+            if (session.gdn_ord0 != 0) fused = false;
+            for (int prev = 0; prev < runs.n; ++prev)
+                if (runs.state[prev] == session.gdn_state) fused = false;
+            runs.state[runs.n] = session.gdn_state;
+            runs.first[runs.n] = first;
+            runs.keep[runs.n] = commitb_ + (size_t)rows[first] * CB;
+            runs.ntok[runs.n++] = row - first;
+        }
+        fused = fused && runs.n >= 2;
+        if (fused) gdn_commit_slots(runs, gdn_floats, g.ssm_state_size * HV * g.ssm_state_size,
+                                   qkv_L_, h_L_, gate_L_, beta_L_, C, g.ssm_k_heads, HV, MT, 30, cs_);
+#endif
         for (int64_t l = lb_; l < le_ && ok; ++l) {
             const LayerView v(*wt_, l);
             if (!is_qsa_layer(g, l)) {
+                if (fused) continue;
                 const WeightRef* wnm = need(v, "ssm_norm.weight", err);
                 if (!wnm) { ok = false; break; }
                 // STRATA_BATCH_GDN_GROUPS=1: commit all slot runs (up to kVerifyMaxT groups, any multi-token width!) in ONE launch!

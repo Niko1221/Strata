@@ -16235,6 +16235,8 @@ int main(int argc, char** argv) {
                 auto& d = *slot_df2[b];
                 if (!d.clone_bind(df2, err)) { std::fprintf(stderr, "strata serve: STRATA_BATCH_DF2: slot %zu: %s\n", b, err.c_str()); return 1; }
                 d.set_max_drafts((o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1);
+                if (const char* flag = std::getenv("STRATA_AD102_SHARED_HEAD"); flag && flag[0] == '1' && o.batch == 3 && o.spec == 6 && o.suffix_draft == 0)
+                    d.enable_shared_head();
                 if (!d.prepare(d.landing(), err)) { std::fprintf(stderr, "strata serve: STRATA_BATCH_DF2: slot %zu: %s\n", b, err.c_str()); return 1; }
             }
             std::fprintf(stderr, "strata serve: STRATA_BATCH_DF2: %zu slot drafters ready (batch windows carry each slot's token and its spare-row drafts)\n", slot_df2.size());
@@ -20553,6 +20555,9 @@ int main(int argc, char** argv) {
                         strata::core::slot_cap(q.max_new, q.hold) - q.produced - 1,
                         (int64_t) o.max_context - q.p - 2, df2_cap);
                     int df2_want = df2_max;
+#if defined(STRATA_HAVE_DFLASH2)
+                    if (q.draft_ready && !slot_df2[b]->ensure_drafts(df2_max, q.draft.data(), q.dprob.data(), err)) return false;
+#endif
                     if (q.draft_ready && df2_conf > 0.0) {
                         double chain = 1.0;
                         int keep_n = 0;
@@ -21182,6 +21187,11 @@ int main(int argc, char** argv) {
                 }
             }
 #if defined(STRATA_HAVE_DFLASH2)
+            if (df2_launched.size() >= 2 && df2_launched.size() <= 3) {
+                strata::core::Dflash2Drafter* group[3];
+                for (size_t index = 0; index < df2_launched.size(); ++index) group[index] = slot_df2[df2_launched[index]].get();
+                if (!strata::core::Dflash2Drafter::shared_head(group, (int)df2_launched.size(), err)) return false;
+            }
             for (const int b : df2_launched) {
                 int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                 float pp[strata::core::Dflash2Drafter::kDrafts];

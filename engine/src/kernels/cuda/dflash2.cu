@@ -3382,6 +3382,76 @@ static int df2_q8_auto(int rows) {
          : rows >= 15000 ? 10
                          : (rows % 32 == 0 ? 1 : 2);
 }
+template<int Columns>
+__global__ void __launch_bounds__(128) gemm_rows_kernel_slots(Df2Segs weights, Df2Slots slots, int width, int columns) {
+    const int warp = blockIdx.x * 4 + threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const int group = warp / 4 * 8;
+    const int sub = warp % 4 * 2;
+    const auto segment = df2_pick(weights, group);
+    const int matrix = int(weights.n > 1 && group >= weights.s[1].row0) + int(weights.n > 2 && group >= weights.s[2].row0);
+    const int base = group - segment.row0;
+    const int blocks = width / 32;
+    const int4* codes = reinterpret_cast<const int4*>(segment.q + base * width) + lane + sub * 32;
+    const __half* scales = segment.d + base * blocks + lane / 2 + sub * 16;
+    float accum[3][2][Columns] = {};
+#pragma unroll 2
+    for (int step = 0; step < width / 512; ++step) {
+        int4 weight[2];
+        float scale[2];
+#pragma unroll
+        for (int row = 0; row < 2; ++row) {
+            weight[row] = codes[step * 256 + row * 32];
+            scale[row] = __half2float(scales[step * 128 + row * 16]);
+        }
+#pragma unroll
+        for (int slot = 0; slot < 3; ++slot) {
+#pragma unroll
+            for (int col = 0; col < Columns; ++col) {
+                const int4 activation = reinterpret_cast<const int4*>(slots.codes[slot])[col * (width / 16) + step * 32 + lane];
+                const float factor = slots.scales[slot][col * blocks + step * 16 + lane / 2];
+#pragma unroll
+                for (int row = 0; row < 2; ++row) {
+                    int dot = STRATA_DP4A(weight[row].x, activation.x, 0);
+                    dot = STRATA_DP4A(weight[row].y, activation.y, dot);
+                    dot = STRATA_DP4A(weight[row].z, activation.z, dot);
+                    dot = STRATA_DP4A(weight[row].w, activation.w, dot);
+                    accum[slot][row][col] = fmaf(scale[row] * factor, float(dot), accum[slot][row][col]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int slot = 0; slot < 3; ++slot) {
+        float* target = matrix == 0 ? slots.output[slot][0] : matrix == 1 ? slots.output[slot][1] : slots.output[slot][2];
+#pragma unroll
+        for (int col = 0; col < Columns; ++col) {
+            float pair[2] = {accum[slot][0][col], accum[slot][1][col]};
+            const float sum = s26ts::tsum<2>(pair, lane);
+            const int row = s26ts::tsum_token<2>(lane);
+            if (col < columns && lane == s26ts::tsum_lane<2>(row))
+                target[col * segment.n_out + base + sub + row] = sum;
+        }
+    }
+}
+
+void df2_slot_gemm(const Df2Mat* mats, int count, Df2Slots slots, int width, int columns, void* stream) {
+    Df2Segs weights{};
+    weights.n = count;
+    int rows = 0;
+    for (int index = 0; index < count; ++index) {
+        const auto* codes = static_cast<const int8_t*>(mats[index].w);
+        weights.s[index] = {codes, reinterpret_cast<const __half*>(codes + mats[index].n_out * width), nullptr, mats[index].n_out, rows};
+        rows += mats[index].n_out;
+    }
+    if (columns == 3)
+        gemm_rows_kernel_slots<3><<<rows / 8, 128, 0, (cudaStream_t)stream>>>(weights, slots, width, columns);
+    else if (columns == 2)
+        gemm_rows_kernel_slots<2><<<rows / 8, 128, 0, (cudaStream_t)stream>>>(weights, slots, width, columns);
+    else throw std::invalid_argument("df2_slot_gemm shape");
+    check("df2_slot_gemm");
+}
+
 void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream, bool prefer_tc) {
     if (n < 1 || n > 3 || n_in % 512 != 0 || ncols < 1) throw std::invalid_argument("df2_gemm: unsupported shape");
     Df2Segs segs;
