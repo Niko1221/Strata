@@ -260,15 +260,16 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
             if family == "qwen4-35b-a3b" and fam_mod.is_gguf_build(model):      # a GGUF build (UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS): Unsloth's file, in two shards (shard 2 holds the PLE table), the MTP gguf, the picture reader
                 from strata_control import qwen4_fit
                 gfiles = fam_mod.gguf_files(model)
-                ple_role = next((r for r in ("shard2", fam_mod.gguf_ple_role(model, "bf16")) if (folder / gfiles[r][0]).is_file()), "shard2")      # either PLE table is the table (the build's own, or the full-precision one chosen)
-                st.on_disk_gb = sum(p.stat().st_size for p in (folder / gfiles[r][0] for r in ("shard1", ple_role)) if p.is_file()) / 1e9
+                disk_ple = next((r for r in ("shard2", fam_mod.gguf_ple_role(model, "bf16")) if (folder / gfiles[r][0]).is_file()), "shard2")
+                st.on_disk_gb = sum(p.stat().st_size for p in (folder / gfiles[r][0] for r in ("shard1", disk_ple)) if p.is_file()) / 1e9
+                # The shared table's size belongs to that file alone. Setup fetches shard 1 and the selected table.
+                roles = ("shard1", "shard2") if fam_mod.gguf_ple_role(model, ple) == "shard2" else ("shard1",)
+                missing = sum(gfiles[r][1] for r in roles if not (folder / gfiles[r][0]).is_file())
+                if missing:
+                    st.parts.append(Part("weights", "the model", round(missing / 1e9, 1)))
                 full = qwen4_ple_part(model, ple, [folder])
-                if full is not None:                                             # the full-precision table chosen: the model is shard 1, the table its own line (the standard table is not fetched)
-                    if not (folder / gfiles["shard1"][0]).is_file():
-                        st.parts.append(Part("weights", "the model", round(gfiles["shard1"][1] / 1e9, 1)))
+                if full is not None:
                     st.parts.append(full)
-                elif not all((folder / gfiles[r][0]).is_file() for r in ("shard1", ple_role)):
-                    st.parts.append(Part("weights", "the model", max(st.total_gb - st.on_disk_gb, 0.0)))
                 if mtp != "off":
                     if str(backend or "").lower() == "metal":                          # a Mac drafts with Qwen's separate draft layer file (MTP.strata), downloaded unless it is here already
                         if fam_mod.find_file(fam_mod.MTP_FILE, None, [folder, base / "models" / fam_mod.FAMILY]) is None and not (folder / "mtp" / "rt").is_dir():
