@@ -2627,7 +2627,7 @@ static int launch_moe_w64_tc_kq(
     const int32_t** cold_count_out = nullptr, const int32_t** cold_idx_out = nullptr,
     bool* kqp_bucketed_out = nullptr) {
     if (kqp_bucketed_out != nullptr) *kqp_bucketed_out = false;
-    if (cap_entries < 32 || cap_entries > 4095 || cap_groups <= 0 || cap_groups > 2048) return 0;
+    if (cap_entries < 32 || cap_entries > 4095 || cap_groups <= 0 || cap_groups > 1024) return 0;   // KQP-TAKE: the tile builder keeps at most 1024 groups (ng_ovf); more would leave experts uncomputed while this returns 1
     if (L.had_block != 0 || L.tail_off != 0 || (L.n_embd % 256) != 0 || (L.n_ff % 256) != 0) return 0;
     if ((L.up_off & 15u) != 0 || (L.down_off & 15u) != 0) return 0;
     int sm_cnt = 1;

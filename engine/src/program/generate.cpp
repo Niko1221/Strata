@@ -8958,7 +8958,7 @@ int main(int argc, char** argv) {
         // Under STRATA_KQP_R9700 (32 GiB) with --batch >= 4, default ON (unless explicitly set to 0)
         // and size the shared KV pool to >= batch * 512 cells so C32/C64 fit cleanly without --kv-grow.
         // On 96 GiB Strix Halo (STRATA_KQP_STRIX), keep per-slot KV so auto-coalesced BGEN admission stays active.
-        uint64_t kqp_dev0_vram_bytes = 0;
+        kqp_dev0_vram_bytes = 0;   // KQP-TAKE: the outer one, not a shadow: the <= 26 GiB spec-batch rules (window packing, burst admission) read it
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
         if (strata::core::kqp_parallel_active() && !multi_gpu && o.serve && o.batch >= 8) {
             cudaDeviceProp kp{};
