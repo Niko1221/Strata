@@ -65,9 +65,22 @@ class MonitoredGpu(unittest.TestCase):
             with self.subTest(hint=hint):
                 self.assertEqual(server.monitor_backend({}, {"STRATA_ENGINE_BACKEND": hint}), "hip")
                 self.assertEqual(server.monitor_backend({"backend": "cuda"}, {"STRATA_ENGINE_BACKEND": hint}), "cuda")
-        self.assertIsNone(server.monitor_backend({}, {"STRATA_ENGINE_BACKEND": "unknown"}))
-        self.assertIsNone(server.monitor_backend({}, {}))
+        with mock.patch.object(server.engine_component, "saved_backend", return_value=None):
+            self.assertIsNone(server.monitor_backend({}, {"STRATA_ENGINE_BACKEND": "unknown"}))
+            self.assertIsNone(server.monitor_backend({}, {}))
         self.assertIsNone(server.monitor_backend({}, None))
+
+    def test_the_saved_engine_family_names_the_card_when_the_config_does_not(self):
+        """#9990: an RTX 5080 beside an RX 6900 XT, the engine started on the AMD card by the saved `--backend` choice: the Monitor,
+        /v1/status and the bench report named the NVIDIA card."""
+        with mock.patch.object(server.engine_component, "saved_backend", return_value="hip") as saved:
+            self.assertEqual(server.monitor_backend({}, {"PATH": "/usr/bin"}), "hip")
+            self.assertEqual(server.monitor_backend({"backend": "cuda"}, {"PATH": "/usr/bin"}), "cuda")                        # the config's own word wins
+            self.assertEqual(server.monitor_backend({}, {"STRATA_ENGINE_BACKEND": "cuda"}), "cuda")            # then the engine's env hint
+            self.assertIsNone(server.monitor_backend({}, None))                                                 # no engine of ours: nothing is guessed
+        self.assertEqual(saved.call_count, 1)
+        with mock.patch.object(server.engine_component, "saved_backend", return_value="martian"):
+            self.assertIsNone(server.monitor_backend({}, {"PATH": "/usr/bin"}))
 
 
 if __name__ == "__main__":

@@ -4446,12 +4446,17 @@ def pre26_metal_defaults(env: dict, cfg: dict, *, platform_name: str | None = No
 
 
 def monitor_backend(cfg: dict, env: dict | None) -> str | None:
-    """The monitor uses the configured backend, falling back to the engine environment's hint."""
+    """The monitor uses the configured backend, falling back to the engine environment's hint, then (#9990) to the engine family the
+    person chose with `strata launch --backend` (the saved choice that also picks the engine package when the config names none): on a
+    PC with an NVIDIA and an AMD card, an engine serving on the AMD card was reported (Monitor, /v1/status, the bench report) as the NVIDIA one."""
     backend = cfg.get("backend")
     if backend or not env:
         return backend
     family, _ = engine_component.split_backend(env.get(engine_component.ENV_BACKEND))
-    return family if family in engine_component.BACKEND_MATRIX else backend
+    if family in engine_component.BACKEND_MATRIX:
+        return family
+    saved = engine_component.saved_backend()
+    return saved if saved in engine_component.BACKEND_MATRIX else backend
 
 
 def child_env(cfg: dict, *, offline: bool = False) -> dict:
