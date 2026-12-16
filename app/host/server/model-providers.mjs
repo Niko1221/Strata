@@ -113,6 +113,7 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
     const temp = `${file}.${randomUUID()}.tmp`;
     writeFileSync(temp, JSON.stringify(next, null, 2), { mode: 0o600 });
     makePrivate(temp); renameSync(temp, file); makePrivate(file);
+    announcedCache.clear(); // advertised contexts may belong to the previous destinations
     connections = next; changed(list()); return list();
   }
   function draft(body) {
@@ -190,25 +191,39 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
       if (connection.protocol !== 'anthropic' || !data.has_more) break;
       after = data.last_id; if (!after) break;
     }
-    const models = [...new Map(rows.filter(m => text(m.id, 256)).map(m => [m.id, { id: text(m.id, 256), name: text(m.display_name ?? m.name) || text(m.id, 256), contextMax: modelContextMax(m), maxOutput: numeric(m.max_output_tokens ?? m.max_completion_tokens ?? m.top_provider?.max_completion_tokens), vision: modelReadsPictures(m), reasoning: modelSupportsReasoning(m) }])).values()];
+    const models = [...new Map(rows.filter(m => text(m.id, 256)).map(m => [m.id, {
+      id: text(m.id, 256),
+      name: text(m.display_name ?? m.name) || text(m.id, 256),
+      contextMax: modelContextMax(m),
+      maxOutput: numeric(m.max_output_tokens ?? m.max_completion_tokens ?? m.top_provider?.max_completion_tokens),
+      vision: modelReadsPictures(m),
+      reasoning: modelSupportsReasoning(m),
+    }])).values()];
     return { models: models.sort((a, b) => a.name.localeCompare(b.name)) };
   }
-  /** The context the server itself advertises for this model, fetched once per connection/model and cached. null when it advertises none. */
-  async function announcedContextMax(connection, modelId) {
-    const key = `${connection.id}/${modelId}`;
-    if (announcedCache.has(key)) return announcedCache.get(key);
+  /** The context the server itself advertises for this model. Fetched once per connection/model (in-flight deduped, then cached for a minute; nulls too, so a server advertising none is not re-asked every turn). null when it advertises none. */
+  async function announcedContextMax(connection, modelId, signal) {
+    const key = `${connection.id}|${connection.baseUrl}|${connection.protocol}/${modelId}`;
+    const hit = announcedCache.get(key);
+    if (hit?.promise) return hit.promise;
+    if (hit && Date.now() - hit.at < 60_000) return hit.value;
     if (connection.protocol === 'anthropic') return null;
-    try {
-      const res = await request(connection, 'models', { signal: AbortSignal.timeout(3000) });
-      const data = await res.json().catch(() => null);
-      const row = Array.isArray(data?.data) ? data.data.find(m => m?.id === modelId) : null;
-      const found = modelContextMax(row);
-      if (found !== null) announcedCache.set(key, found);
-      return found;
-    } catch { return null; }
+    const promise = (async () => {
+      try {
+        const res = await request(connection, 'models', { signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(3000)]) : AbortSignal.timeout(3000) });
+        const data = await res.json().catch(() => null);
+        const row = Array.isArray(data?.data) ? data.data.find(m => m?.id === modelId) : null;
+        return modelContextMax(row);
+      } catch { return null; }
+    })();
+    announcedCache.set(key, { promise });
+    const found = await promise;
+    announcedCache.set(key, { value: found, at: Date.now() });
+    return found;
   }
   async function stream({ selection, message, history = [], systemPrompt = '', images = [], thinking, signal, onFrame }) {
     const { connection, model } = resolve(selection);
+    const announcedP = model.contextMax == null ? announcedContextMax(connection, model.id, signal).catch(() => null) : null;
     const started = Date.now();
     // Pictures only go to OpenAI-style servers (the one protocol every local server shares); other protocols keep the text.
     const pics = connection.protocol === 'openai-chat' ? images : [];
@@ -243,7 +258,7 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
     const requestSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(10 * 60 * 1000)]) : AbortSignal.timeout(10 * 60 * 1000);
     const res = await request(connection, protocol === 'anthropic' ? 'messages' : protocol === 'openai-responses' ? 'responses' : 'chat/completions', { method: 'POST', body: JSON.stringify(payload), signal: requestSignal });
     if (!res.body) fail('The model API returned an empty response.');
-    onFrame({ type: 'start', model: model.name, contextMax: model.contextMax ?? await announcedContextMax(connection, model.id).catch(() => null), demo: false });
+    onFrame({ type: 'start', model: model.name, contextMax: model.contextMax ?? await announcedP, demo: false });
     let tokensIn = null, tokensOut = null, textLength = 0, firstToken = null, finished = false;
     function emit(type, value) {
       if (typeof value !== 'string' || !value) return;

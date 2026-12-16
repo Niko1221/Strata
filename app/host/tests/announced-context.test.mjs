@@ -40,6 +40,12 @@ test('a provider row context is read from the fields servers actually send', () 
   assert.equal(modelContextMax({ limit: { context: 8192 } }), 8192);
   assert.equal(modelContextMax({}), null);
   assert.equal(modelContextMax(null), null);
+  assert.equal(modelContextMax({ max_model_len: 111, max_context_length: 222 }), 111, 'max_model_len wins over max_context_length (announcedContext order)');
+  assert.equal(modelContextMax({ contextMax: 333, context_length: 444 }), 333, 'an explicitly saved contextMax wins');
+  assert.equal(modelContextMax({ context_length: 0, meta: { n_ctx: 555 } }), 555, 'zero falls through to the next field');
+  assert.equal(modelContextMax({ context_length: true, meta: { n_ctx: 2048 } }), 2048, 'booleans are not numbers');
+  assert.equal(modelContextMax({ context_length: '4096' }), 4096, 'numeric strings are accepted');
+  assert.equal(modelContextMax({ context_length: [4096] }), null, 'arrays are not numbers');
 });
 
 test('a Load whose engine announces less keeps the smaller window, the asked-for one and the note', async () => {

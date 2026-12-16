@@ -11,7 +11,7 @@
 /** The context one model row advertises, across the field names servers use (a saved row may carry `contextMax` explicitly), or null when it advertises none. */
 export function modelContextMax(model) {
   for (const value of [model?.contextMax, model?.context_length, model?.max_model_len, model?.max_context_length, model?.context_window, model?.meta?.n_ctx, model?.limit?.context]) {
-    const n = Number(value);
+    const n = typeof value === 'number' ? value : typeof value === 'string' && value.trim() !== '' ? Number(value) : NaN;
     if (Number.isFinite(n) && n > 0) return Math.floor(n);
   }
   return null;
