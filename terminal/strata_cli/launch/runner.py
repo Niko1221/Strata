@@ -1507,7 +1507,7 @@ class Runner:
         from strata_control import qwen4_family
         if self.is_qwen4() and getattr(self.s, "model", None) in qwen4_family.BUILDS:       # a .strata build on NVIDIA / AMD needs the second program of the component: an older package has only `strata`
             # (a Mac runs the .strata tiers on `strata` through the converted file: no second program, so no line there)
-            if qwen4_family.uses_standalone_host(self.s.model, self.loop_backend() or ("metal" if sys.platform == "darwin" else None)) and qwen4_family.engine_has_program(root) is False:
+            if qwen4_family.tier_engine_ready(self.s.model, self.loop_backend() or ("metal" if sys.platform == "darwin" else None), root) is False:
                 self.emit("engine", shape_engine.needs_newer_words(shape, title), 100, level="warn")
 
     def needed_engine(self) -> tuple[int, ...] | None:
@@ -2069,7 +2069,7 @@ class Runner:
             raise LaunchError("No model was chosen.", "Choose a model, or use --model NAME (strata launch --help lists them).", 2)
         path, desc = self.installed_state()
         if path is not None and desc is not None and desc_matches(desc, s) and not files_present(read_config(path)) and not self.layer_back(path) \
-                and not getattr(self, "_layer_fetch", False):
+                and not getattr(self, "_layer_fetch", False) and not getattr(self, "_qwen4_mtp_repair", False):     # (the draft-layer repair runs setup again: repair_qwen4_mtp)
             if self.installed_serves_request(path):
                 self.refresh_old_drafter(path)
                 self.emit("model", f"{s.family} {s.model} is already installed with these choices.", 100)
@@ -2410,10 +2410,29 @@ class Runner:
             from strata_cli.launch import custom
             cfg.update(custom.run_config_keys(s, model_dir))
         adopt.write(path, cfg)
+        self.move_adopted_tier(path, cfg, backend)
         self.notices.append("The downloader built into this Terminal sets up NVIDIA and AMD cards only (Intel Arc cards have a separate installer), so Strata wrote the "
                             f"run settings itself from the prepared model files already on this computer ({path.name}). No model files were downloaded.")
         self.emit("model", f"Used your prepared model files and wrote the run settings ({path.name}); this card is not one the built-in downloader sets up.", 100, level="warn")
         return path
+
+    def move_adopted_tier(self, path: Path, cfg: dict, backend: str | None) -> None:
+        """One engine (owner, 2026-12-14): a Qwen4 .strata tier adopted from the person's own folder is written in the shape of the standalone host (adopt.plan), and only AMD has that host.  On NVIDIA and Intel the config
+        is converted to the main `strata` route right here (the same one-time move as `strata models move-to-main`, nothing downloaded), so the start that follows runs on the engine the package has.  A move that does
+        not happen (short disk, no tokenizer) is said in one line and leaves the config as it is."""
+        from strata_control import qwen4_family
+        try:
+            if self.s.family != qwen4_family.FAMILY or qwen4_family.has_q4lite(backend) or str(backend or "").lower() == "metal":
+                return
+            if qwen4_family.program_of(cfg.get("exe")) != qwen4_family.STRATA_PROGRAM:
+                return
+            from strata_cli import route_move_cmd
+            self.emit("model", "Preparing your Qwen4-35B-A3B files for the engine (one time) ...", 100)
+            got = route_move_cmd.run_move(path, lambda ev: self.emit("model", str(ev.get("text") or ev.get("step") or ""), 100) if ev.get("text") else None)
+            if not got.get("moved"):
+                self.emit("model", str(got.get("note") or "The model could not be prepared for the engine."), 100, level="warn")
+        except Exception as e:                                # noqa: BLE001 - the adoption itself worked; the start says what is missing
+            self.emit("model", f"The model could not be prepared for the engine ({e}).", 100, level="warn")
 
     def check_own_files(self) -> None:
         """The person's own model files, looked at once: a path that is not there or holds no model is said in plain words first, and the
@@ -3832,7 +3851,7 @@ class Runner:
         lines, then the start decides again. Offline (setup goes on without the layer) or a server that does not answer: the start goes on without, with
         the start's own line. Never stops the launch."""
         if self.is_native_strata_family():                   # no MTP layer to fetch: drafter is embedded in the .strata file
-            return base_path
+            return self.repair_qwen4_mtp(base_path) if self.is_qwen4() else base_path
         from strata_control import drafting
         try:
             cfg = read_config(base_path)
@@ -3854,6 +3873,37 @@ class Runner:
             return base_path
         finally:
             self._layer_fetch = False
+
+    def repair_qwen4_mtp(self, base_path: Path) -> Path:
+        """0.2.32, the owner's "Auto-repair on Load": a Qwen4 .strata tier on the main engine whose draft layer is missing while Drafting Auto means the MTP on this card
+        (strata_control/qwen4_mtp_repair.needed) runs setup again with Drafting still Auto; setup fetches the pinned layer, checks it, converts it and writes the run config's
+        draft-layer keys (install_qwen4_main, qwen4_main_repairs_drafter).  It never stops the start: offline, no room or an error leave the model starting without it."""
+        from strata_control import drafting, qwen4_mtp_repair
+        try:
+            cfg = read_config(base_path)
+            want = self.drafting_inputs(cfg)
+            vram = drafting.card_vram_mib(cfg, want.get("backend"), want.get("archs"))
+            if not qwen4_mtp_repair.needed(cfg, vram_gib=(float(vram) / 1024.0) if vram else None):
+                return base_path
+        except Exception:                                    # noqa: BLE001 - a question asked early is never a reason to stop a launch
+            return base_path
+        self.emit("model", qwen4_mtp_repair.repair_line(cfg), None)
+        self._qwen4_mtp_repair = True
+        try:
+            got = self.ensure_model()
+        except Cancelled:
+            raise
+        except LaunchError:                                  # the layer could not be had: the start goes on without it and says so
+            self.emit("model", qwen4_mtp_repair.FAILED_LINE, None, level="warn")
+            return base_path
+        finally:
+            self._qwen4_mtp_repair = False
+        try:
+            if not qwen4_mtp_repair.layer_present(read_config(got)):
+                self.emit("model", qwen4_mtp_repair.FAILED_LINE, None, level="warn")
+        except Exception:                                    # noqa: BLE001
+            pass
+        return got
 
     def note_setup_lines(self, lines: list[str]) -> None:
         """Remember that setup could not fetch the draft layer because this computer is offline: tools/mtp_fetch.py's own line (netpolicy "offline"),

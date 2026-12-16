@@ -30,6 +30,7 @@
 #include "strata/core/emulate.hpp"
 #include "strata/core/rdna23_opt.hpp"
 #include "strata/core/halo_q4.hpp"
+#include "strata/core/r9700_q4_pf.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/gfx12_platform_defaults.hpp"
 
@@ -153,7 +154,7 @@ static_assert((int) strata::quant::Type::Q5_1 == strata::prefill::fused_tile::kT
               "fused_tile_rule.hpp's wide_pair and kq_flash_kind use ggml's type ids");
 constexpr int T_IQ2_XXS = (int) strata::quant::Type::IQ2_XXS, T_IQ2_XS = (int) strata::quant::Type::IQ2_XS, T_IQ2_S = (int) strata::quant::Type::IQ2_S,
               T_IQ3_XXS = (int) strata::quant::Type::IQ3_XXS, T_IQ3_S = (int) strata::quant::Type::IQ3_S, T_IQ4_XS = (int) strata::quant::Type::IQ4_XS,
-              T_IQ4_NL = (int) strata::quant::Type::IQ4_NL, T_Q2_0 = (int) strata::quant::Type::Q2_0,
+              T_IQ4_NL = (int) strata::quant::Type::IQ4_NL, T_IQ1_M = (int) strata::quant::Type::IQ1_M, T_Q2_0 = (int) strata::quant::Type::Q2_0,
               // Aurora (opt-in, HIP gfx11 only): Unsloth UD-Q4_K_XL's experts - gate/up Q4_K (one layer Q5_K), down Q5_1
               // (five layers Q8_0).  Their weights are w = d_w q + m_w (a minimum), so a sub-block's dot is
               //   sum w x = d_x (d_w sum q a + m_w sum a):
@@ -189,14 +190,14 @@ __host__ __device__ constexpr bool is_tq(int t) { return t == T_TQ2_T || t == T_
 __host__ __device__ constexpr int tq_k(int t) { return t == T_TQK6 ? 6 : t == T_TQK7 ? 7 : 8; }
 static_assert(sizeof(block_iq2_xxs) == 66 && sizeof(block_iq2_xs) == 74 && sizeof(block_iq2_s) == 82 &&
               sizeof(block_iq3_xxs) == 98 && sizeof(block_iq3_s) == 110 && sizeof(block_iq4_xs) == 136 &&
-              sizeof(block_iq4_nl) == 18 && sizeof(block_q2_0) == 18 && sizeof(block_q4_K) == 144 &&
+              sizeof(block_iq4_nl) == 18 && sizeof(block_iq1_m) == 56 && sizeof(block_q2_0) == 18 && sizeof(block_q4_K) == 144 &&
               sizeof(block_q5_K) == 176 && sizeof(block_q5_0) == 22 && sizeof(block_q5_1) == 24 && sizeof(block_q8_0) == 34 &&
               sizeof(block_q6_K) == 210 && sizeof(block_nvfp4) == 36,
               "the block layouts this file decodes");
 
 // block bytes, scale per 16 values, codebook bytes in shared memory
 __host__ __device__ constexpr int block_bytes(int t) {
-    return t == T_IQ2_XXS ? 66 : t == T_IQ2_XS ? 74 : t == T_IQ2_S ? 82 : t == T_IQ3_XXS ? 98 : t == T_IQ3_S ? 110
+    return t == T_IQ1_M ? 56 : t == T_IQ2_XXS ? 66 : t == T_IQ2_XS ? 74 : t == T_IQ2_S ? 82 : t == T_IQ3_XXS ? 98 : t == T_IQ3_S ? 110
          : t == T_IQ4_XS ? 136 : t == T_Q4_K ? 144 : t == T_Q5_K ? 176 : t == T_Q5_0 ? 22 : t == T_Q5_1 ? 24 : t == T_Q8_0 ? 34
          : t == T_Q6_K ? 210 : t == T_NVFP4 ? 36 : t == T_TQ2_T ? 34 : t == T_TQK6 ? 26 : t == T_TQK7 ? 30 : 18;
 }
@@ -205,7 +206,7 @@ __host__ __device__ constexpr bool has_min(int t) { return t == T_Q4_K || t == T
 __host__ __device__ constexpr int raw_words(int t) {
     return t == T_Q4_K ? 10 : t == T_Q5_K ? 18 : t == T_Q5_0 ? 6 : t == T_Q5_1 ? 6 : t == T_Q8_0 ? 9 : t == T_Q6_K ? 18 : t == T_TQ2_T ? 4 : 5;
 }
-__host__ __device__ constexpr bool per16(int t) { return t == T_IQ2_XS || t == T_IQ2_S || t == T_Q6_K || t == T_NVFP4; }
+__host__ __device__ constexpr bool per16(int t) { return t == T_IQ1_M || t == T_IQ2_XS || t == T_IQ2_S || t == T_Q6_K || t == T_NVFP4; }
 __host__ __device__ constexpr int grid_bytes(int t) {
     return t == T_IQ2_XXS ? 256 * 8 : t == T_IQ2_XS ? 512 * 8 : t == T_IQ2_S ? 1024 * 8 : t == T_IQ3_XXS ? 256 * 4
          : t == T_IQ3_S ? 512 * 4 : is_tq(t) ? 2048 * 2 : 0;   // (the trellis types: the int8 codebook tq_lut_i8, 2,048 points of two int8)
@@ -532,7 +533,15 @@ __device__ __forceinline__ uint32_t ld32a(const uint8_t* p) {
 }
 template <int T, int NW> __device__ __forceinline__ void load_unit(const uint8_t* bp, int ib, uint32_t (&w)[NW]) {
     static_assert(NW >= raw_words(T), "raw words");
-    if constexpr (T == T_IQ2_XXS) {
+    if constexpr (T == T_IQ1_M) {
+        w[0] = ld32(bp + 4 * ib);
+        w[1] = ld16(bp + 32 + 2 * ib);
+        const uint32_t sc0 = ld16(bp + 48), sc1 = ld16(bp + 50), sc2 = ld16(bp + 52), sc3 = ld16(bp + 54);
+        const uint32_t d16 = (sc0 >> 12) | ((sc1 >> 8) & 0x00F0u) | ((sc2 >> 4) & 0x0F00u) | (sc3 & 0xF000u);
+        const uint32_t sc_ib = ld16(bp + 48 + 2 * (ib >> 1));
+        const uint32_t tmp6 = (sc_ib >> (6 * (ib & 1))) & 0x3Fu;
+        w[2] = d16 | (tmp6 << 16);
+    } else if constexpr (T == T_IQ2_XXS) {
         w[0] = ld32(bp + 2 + 8 * ib); w[1] = ld32(bp + 6 + 8 * ib); w[2] = ld16(bp);
     } else if constexpr (T == T_IQ2_XS) {
         w[0] = ld32(bp + 2 + 8 * ib); w[1] = ld32(bp + 6 + 8 * ib); w[2] = ld16(bp) | ((uint32_t) bp[66 + ib] << 16);
@@ -766,6 +775,22 @@ __device__ __forceinline__ void convert(const uint32_t (&w)[NW], const uint8_t* 
             q[j] = (uint32_t) lut[x >> 21] | ((uint32_t) lut[(x >> 10) & 2047u] << 16);
         }
         s0 = s1 = half_at(w[3]) * TQ_LUT_I8_SCALE;
+    } else if constexpr (T == T_IQ1_M) {
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t qs_l = (w[0] >> (8 * l)) & 0xFFu;
+            const uint32_t qh_l = (w[1] >> (4 * l)) & 0x0Fu;
+            const uint32_t g = iq1s_grid_gpu[qs_l | ((qh_l & 7u) << 8)];
+            const uint32_t g0 = g & 0x0F0F0F0Fu;
+            const uint32_t g1 = (g >> 4) & 0x0F0F0F0Fu;
+            const uint32_t off = (qh_l & 8u) ? 0x09090909u : 0x07070707u;
+            q[2 * l]     = (((g0 << 3) | 0x80808080u) - off) ^ 0x80808080u;
+            q[2 * l + 1] = (((g1 << 3) | 0x80808080u) - off) ^ 0x80808080u;
+        }
+        const float d = half_at(w[2] & 0xFFFFu) * 0.125f;
+        const uint32_t tmp6 = (w[2] >> 16) & 0x3Fu;
+        s0 = d * (float) (2 * (tmp6 & 7u) + 1);
+        s1 = d * (float) (2 * ((tmp6 >> 3) & 7u) + 1);
     } else if constexpr (T == T_IQ2_XXS) {
         const uint2* g = (const uint2*) grid;
 #pragma unroll
@@ -1549,7 +1574,7 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
         // (K-quant DOWN, gfx12 Qwen3.6 copy: n_ff 512 = two whole 256-value super-blocks a row, UD-Q4_K_XL's Q5_K / Q6_K downs) the same walk for a down row: a Q4_K / Q5_K / Q6_K down with K a multiple
         // of 256, as the CUDA kernel's GU256 (D_ROWS_K % 256 == 0).  False for every other instance: GU instances keep their value, and the downs that exist (Q2_0, Q5_0, Q5_1, Q8_0, IQ4_NL,
         // the trellis types) are no K-quants.
-        constexpr bool KQD256 = !GU && (WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K) && D_ROWS_K % 256 == 0;
+        constexpr bool KQD256 = !GU && (WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K || WT == T_IQ4_XS || iq_down_format(WT)) && D_ROWS_K % 256 == 0;
         constexpr bool GU256 = (GU && WT != T_Q2_0 && WT != T_Q8_0) || KQD256;
         auto unit = [&](int s) -> const uint8_t* {
             if constexpr (B128) return wrow + (s >> 1) * BS;
@@ -2520,6 +2545,8 @@ int nh_blocks_wgp() {
     return v;
 }
 
+#include "moe_h12p_r9700.inc"
+
 // STRATA_PF_F16=1 (gfx11): the other native formats on the F16 matrix cores - moe_f16_common.cuh's work item,
 // staged activations and epilogues.  load_unit / convert decode each sub-block once into the weight tile in LDS (int8
 // codes, the scales as half2), and each wave turns its own 16 rows into F16 before its products.  Gate/up rows 0..63
@@ -3149,6 +3176,33 @@ bool tq_hip_requested();   // (STRATA_PF_FUSED_TQ on HIP: below)
 bool tq_hip_device(const DevInfo& d);   // (the trellis instances on this device: gfx12, gfx1151 by its own rule; below)
 bool q8gu_hip_requested();   // (STRATA_PF_FUSED_Q8GU on HIP: below)
 bool q6k_hip_requested();    // (STRATA_PF_FUSED_Q6K on HIP: below)
+bool r9700_exact_moe_on() {
+    return strata::core::r9700_pf_exact() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_EXACT_MOE", false);
+}
+bool r9700_fused_moe_on() {
+    return (strata::core::r9700_pf_fast() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_MOE", true)) ||
+           r9700_exact_moe_on();
+}
+bool r9700_w12p_wanted() {
+    return r9700_fused_moe_on() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_W12P", false);
+}
+bool r9700_h12p_wanted() {
+    return !r9700_w12p_wanted() && r9700_fused_moe_on() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_MOE_H12P", true);
+}
+bool r9700_gu_ok(int t) {
+    return t == T_IQ1_M || t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS || t == T_IQ3_S ||
+           t == T_IQ4_XS || t == T_Q2_0 || t == T_Q4_K || t == T_Q5_K || t == T_Q6_K || t == T_Q8_0;
+}
+bool r9700_d_ok(int t) {
+    if (t == T_Q2_0 || t == T_IQ4_NL || t == T_Q5_0 || t == T_Q5_1 || t == T_Q8_0) return true;
+    if constexpr (D_ROWS_K % 256 == 0) {
+        if (t == T_IQ1_M || t == T_Q4_K || t == T_Q5_K || t == T_Q6_K || t == T_IQ4_XS || iq_down_format(t)) return true;
+    }
+    return false;
+}
+bool r9700_takes_pair(int gu_type, int d_type) {
+    return r9700_gu_ok(gu_type) && r9700_d_ok(d_type);
+}
 #endif
 bool gu_covered(int t) {
     return t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS || t == T_IQ3_S || t == T_IQ4_XS
@@ -3167,6 +3221,7 @@ bool gu_covered(int t) {
            || (t == T_Q8_0 && (((dev_info().w12 || (dev_info().g11_wmma && strata::core::rdna23_rx7900xt())) && q8gu_hip_requested()) || (dev_info().g1151 && strata::core::halo_q4_fast())))   // STRATA_PF_FUSED_Q8GU=1 on gfx12 / RX 7900 XT fast mode; STRATA_HALO_Q4=1 fast form on gfx1151
            || (t == T_Q6_K && (((dev_info().w12 || (dev_info().g11_wmma && strata::core::rdna23_rx7900xt())) && q6k_hip_requested()) || (dev_info().g1151 && strata::core::halo_q4_fast())))    // STRATA_PF_FUSED_Q6K=1 on gfx12 / RX 7900 XT fast mode; STRATA_HALO_Q4=1 fast form on gfx1151
            || (t == T_NVFP4 && dev_info().g11_wmma && !dev_info().w12 && h11p_wanted())   // gfx11 WMMA (STRATA_PF_F16=2): native_h11p_kernel<T_NVFP4>
+           || (dev_info().w12 && r9700_fused_moe_on() && r9700_gu_ok(t))
 #endif
         ;
 }
@@ -3307,6 +3362,7 @@ bool d_covered_on(int t, const DevInfo& d) {
     if (t == T_Q6_K && d.g11_wmma && !d.w12 && D_ROWS_K % 256 == 0 && strata::core::rdna23_rx7900xt() && q6k_hip_requested()) return true;
     if (t == T_TQK7 || t == T_TQ2_T) return tq_hip_device(d);   // STRATA_PF_FUSED_TQ=1 on gfx12, gfx1151 by fused_tq_hip.hpp (behind a trellis gate/up only: native_supported)
     if (t == T_NVFP4) return d.g11_wmma && !d.w12 && h11p_wanted();   // gfx11 WMMA (STRATA_PF_F16=2): behind an NVFP4 gate/up only (native_supported)
+    if (d.w12 && r9700_fused_moe_on() && r9700_d_ok(t)) return true;
 #else
     if (iq_down_format(t)) return d.occ_iq_down > 0 && d.occ_nt <= 0 && !d.ws;
     if (t == T_Q5_0) return d.q50;   // STRATA_PF_FUSED_Q50=1 and its kernels set up (dev_info)
@@ -3710,6 +3766,11 @@ bool native_supported(int gu_type, int d_type) {
         const DevInfo& d = dev_info();
         return d.ok && d.g11_wmma && !d.w12 && d_covered_on(d_type, d);
     }
+    // R9700 (gfx1201, >=30 GiB, STRATA_R9700_Q4=1 fast mode): unlock fused MoE for GSQ-RCO-IQ3_S and UD-Q*_K_XL pairs.
+    if (r9700_fused_moe_on()) {
+        const DevInfo& d = dev_info();
+        if (d.ok && d.w12 && r9700_takes_pair(gu_type, d_type)) return true;
+    }
 #endif
     // default: only these three; the Q2_0 one (148-amd) is on Linux only: on Windows it is opt-in (STRATA_PF_FUSED=1) until tested there.
     // AMD-Q (owner decision 10-31): the IQ2_S and IQ4_XS gate/up layers too (the IQ3_S pack's 21 layers that kept MMQ), Linux only like the Q2_0 entry.
@@ -3787,6 +3848,7 @@ bool h11p_wanted() {
         return v != nullptr && v[0] == '2';
     }();
     const DevInfo& d = dev_info();
+    if (d.w12 && r9700_h12p_wanted()) return true;
     return on && d.g11_wmma && !d.w12;
 #else
     return false;
@@ -3795,6 +3857,7 @@ bool h11p_wanted() {
 bool h11p_takes_pair(int gu_type, int d_type) {
 #if defined(__HIPCC__)
     if (!h11p_wanted()) return false;
+    if (dev_info().w12 && r9700_h12p_wanted()) return r9700_takes_pair(gu_type, d_type);
     if (gu_type == T_NVFP4 && d_type == T_NVFP4) return true;
     const bool gu_ok = gu_type == T_IQ2_XXS || gu_type == T_IQ2_XS || gu_type == T_IQ2_S ||
                        gu_type == T_IQ3_XXS || gu_type == T_IQ3_S || gu_type == T_IQ4_XS ||
@@ -3855,7 +3918,11 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     constexpr bool kqd_pair = false;
 #endif
     const bool gu_ok = gu_covered(g.gu_type) &&
-                       (!iq_down_format(g.d_type) || strata::prefill::fused_tile::default_gate_format(g.gu_type));
+                       (!iq_down_format(g.d_type) || strata::prefill::fused_tile::default_gate_format(g.gu_type)
+#if defined(__HIPCC__)
+                        || (d.w12 && r9700_fused_moe_on())
+#endif
+                       );
     if (!d.ok || !gu_ok || (!d_covered_on(g.d_type, d) && !kqd_pair) || t75_missing) {
         std::fprintf(stderr, "prefill fused experts (native): types %d / %d are not covered here\n", g.gu_type, g.d_type);
         std::exit(1);
@@ -3875,9 +3942,135 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             ck(cudaGetLastError(), "experts_native (P1A)");
             return;
         }
+        // R9700 (gfx1201, STRATA_R9700_Q4=1 fast mode): 128-token-pair RDNA4 INT8 WMMA kernel (native_w12p_kernel, 382 TOPS!)
+        // Covers 40/40 layers of GSQ-RCO-IQ3_S (including Layer 1 IQ1_M!) + UD-Q4/5/6_K_XL with 2-3 CTAs/CU & FP16 down output!
+        if (d.w12 && r9700_w12p_wanted() && !g_rot_on && r9700_takes_pair(g.gu_type, g.d_type)) {
+            const int64_t gp_gu_items = (tiles / 2 + (b.e1 - b.e0)) * (GU_ROWS_N / NW_ROWS);
+            const int64_t gp_d_items = (tiles / 2 + (b.e1 - b.e0)) * (D_ROWS_N / NW_ROWS);
+            const uint8_t* xa8 = (const uint8_t*) xa;
+            uint8_t* ha8 = (uint8_t*) ha;
+            const bool d16_h = g_dm16_want;
+            g_dm16_used = d16_h;
+#define STRATA_NW12_GU(T) native_w12p_kernel<T, true, false><<<(unsigned) std::min<int64_t>(gp_gu_items, (int64_t) d.sms * nw12_blocks_wgp<T, true, false>()), NW_THREADS, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr)
+            switch (g.gu_type) {
+                case T_IQ1_M:   STRATA_NW12_GU(T_IQ1_M);   break;
+                case T_IQ2_XXS: STRATA_NW12_GU(T_IQ2_XXS); break;
+                case T_IQ2_XS:  STRATA_NW12_GU(T_IQ2_XS);  break;
+                case T_IQ2_S:   STRATA_NW12_GU(T_IQ2_S);   break;
+                case T_IQ3_XXS: STRATA_NW12_GU(T_IQ3_XXS); break;
+                case T_IQ3_S:   STRATA_NW12_GU(T_IQ3_S);   break;
+                case T_Q2_0:    STRATA_NW12_GU(T_Q2_0);    break;
+                case T_Q4_K:    STRATA_NW12_GU(T_Q4_K);    break;
+                case T_Q5_K:    STRATA_NW12_GU(T_Q5_K);    break;
+                case T_Q6_K:    STRATA_NW12_GU(T_Q6_K);    break;
+                case T_Q8_0:    STRATA_NW12_GU(T_Q8_0);    break;
+                default:        STRATA_NW12_GU(T_IQ4_XS);  break;
+            }
+#undef STRATA_NW12_GU
+#define STRATA_NW12_D(T) do { \
+    if (d16_h) native_w12p_kernel<T, false, true><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nw12_blocks_wgp<T, false, true>()), NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm); \
+    else native_w12p_kernel<T, false, false><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nw12_blocks_wgp<T, false, false>()), NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm); \
+} while (0)
+            if (g.d_type == T_Q2_0) STRATA_NW12_D(T_Q2_0);
+            else if (g.d_type == T_Q5_0) STRATA_NW12_D(T_Q5_0);
+            else if (g.d_type == T_Q5_1) STRATA_NW12_D(T_Q5_1);
+            else if (g.d_type == T_Q8_0) STRATA_NW12_D(T_Q8_0);
+            else if constexpr (D_ROWS_K % 256 == 0) {
+                if (g.d_type == T_IQ1_M) STRATA_NW12_D(T_IQ1_M);
+                else if (g.d_type == T_IQ2_XXS) STRATA_NW12_D(T_IQ2_XXS);
+                else if (g.d_type == T_IQ2_XS) STRATA_NW12_D(T_IQ2_XS);
+                else if (g.d_type == T_IQ2_S) STRATA_NW12_D(T_IQ2_S);
+                else if (g.d_type == T_IQ3_XXS) STRATA_NW12_D(T_IQ3_XXS);
+                else if (g.d_type == T_IQ3_S) STRATA_NW12_D(T_IQ3_S);
+                else if (g.d_type == T_IQ4_XS) STRATA_NW12_D(T_IQ4_XS);
+                else if (g.d_type == T_Q4_K) STRATA_NW12_D(T_Q4_K);
+                else if (g.d_type == T_Q5_K) STRATA_NW12_D(T_Q5_K);
+                else if (g.d_type == T_Q6_K) STRATA_NW12_D(T_Q6_K);
+                else STRATA_NW12_D(T_IQ4_NL);
+            } else STRATA_NW12_D(T_IQ4_NL);
+#undef STRATA_NW12_D
+            ck(cudaGetLastError(), "experts_native (w12p)");
+            return;
+        }
+        // R9700 (gfx1201, STRATA_R9700_Q4_PF_W12P=0 fallback): 128-token-pair RDNA4 FP16 WMMA kernel (native_h12p_kernel)
+        if (d.w12 && r9700_h12p_wanted() && g_p1a_x16 != nullptr && !g_rot_on && r9700_takes_pair(g.gu_type, g.d_type) &&
+            (size_t) n * kMoeFF * 2 <= g_p1a_h_bytes) {
+            const int64_t gp_gu_items = (tiles / 2 + (b.e1 - b.e0)) * (GU_ROWS_N / NW_ROWS);
+            const int64_t gp_d_items = (tiles / 2 + (b.e1 - b.e0)) * (D_ROWS_N / NW_ROWS);
+            const _Float16* x16 = (const _Float16*) g_p1a_x16;
+            _Float16* h16 = (_Float16*) ha;
+            const bool exact_moe = r9700_exact_moe_on() ||
+                (strata::core::r9700_pf_fast() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_EXACT_UNPACK", false));
+            const bool d16_h = g_dm16_want && !exact_moe;
+            g_dm16_used = d16_h;
+            static const bool bk32_on = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_H12P_BK32", true);
+            static const bool t64_on = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_H12P_T64", false);
+            static const bool dirb_on = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_H12P_DIRB", false);
+            const int64_t t64_gu_items = tiles * (GU_ROWS_N / NW_ROWS);
+            const int64_t t64_d_items = tiles * (D_ROWS_N / NW_ROWS);
+#define STRATA_NH12_GU(T) do { \
+    if (exact_moe) native_h12p_bk32_kernel<T, true, false, true><<<(unsigned) std::min<int64_t>(gp_gu_items, (int64_t) d.sms * nh12_bk32_blocks_wgp<T, true, false>()), NW_THREADS, 0, s>>>(b, g, tb, x16, src, h16, nullptr); \
+    else if (dirb_on) native_h12p_dirb_kernel<T, true, false><<<(unsigned) std::min<int64_t>(gp_gu_items, (int64_t) d.sms * nh12_dirb_blocks_wgp<T, true, false>()), NW_THREADS, 0, s>>>(b, g, tb, x16, src, h16, nullptr); \
+    else if (t64_on && grid_bytes(T) <= 4096) native_h12p_t64_kernel<T, true, false><<<(unsigned) std::min<int64_t>(t64_gu_items, (int64_t) d.sms * nh12_t64_blocks_wgp<T, true, false>()), NW_THREADS, 0, s>>>(b, g, tb, x16, src, h16, nullptr); \
+    else if (bk32_on) native_h12p_bk32_kernel<T, true, false, false><<<(unsigned) std::min<int64_t>(gp_gu_items, (int64_t) d.sms * nh12_bk32_blocks_wgp<T, true, false>()), NW_THREADS, 0, s>>>(b, g, tb, x16, src, h16, nullptr); \
+    else native_h12p_kernel<T, true, false><<<(unsigned) std::min<int64_t>(gp_gu_items, (int64_t) d.sms * nh12_blocks_wgp<T, true, false>()), NW_THREADS, 0, s>>>(b, g, tb, x16, src, h16, nullptr); \
+} while (0)
+            switch (g.gu_type) {
+                case T_IQ1_M:   STRATA_NH12_GU(T_IQ1_M);   break;
+                case T_IQ2_XXS: STRATA_NH12_GU(T_IQ2_XXS); break;
+                case T_IQ2_XS:  STRATA_NH12_GU(T_IQ2_XS);  break;
+                case T_IQ2_S:   STRATA_NH12_GU(T_IQ2_S);   break;
+                case T_IQ3_XXS: STRATA_NH12_GU(T_IQ3_XXS); break;
+                case T_IQ3_S:   STRATA_NH12_GU(T_IQ3_S);   break;
+                case T_Q2_0:    STRATA_NH12_GU(T_Q2_0);    break;
+                case T_Q4_K:    STRATA_NH12_GU(T_Q4_K);    break;
+                case T_Q5_K:    STRATA_NH12_GU(T_Q5_K);    break;
+                case T_Q6_K:    STRATA_NH12_GU(T_Q6_K);    break;
+                case T_Q8_0:    STRATA_NH12_GU(T_Q8_0);    break;
+                default:        STRATA_NH12_GU(T_IQ4_XS);  break;
+            }
+#undef STRATA_NH12_GU
+#define STRATA_NH12_D(T) do { \
+    if (exact_moe) { \
+        native_h12p_bk32_kernel<T, false, false, true><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh12_bk32_blocks_wgp<T, false, false>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
+    } else if (dirb_on) { \
+        if (d16_h) native_h12p_dirb_kernel<T, false, true><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh12_dirb_blocks_wgp<T, false, true>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
+        else native_h12p_dirb_kernel<T, false, false><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh12_dirb_blocks_wgp<T, false, false>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
+    } else if (t64_on && grid_bytes(T) <= 4096) { \
+        if (d16_h) native_h12p_t64_kernel<T, false, true><<<(unsigned) std::min<int64_t>(t64_d_items, (int64_t) d.sms * nh12_t64_blocks_wgp<T, false, true>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
+        else native_h12p_t64_kernel<T, false, false><<<(unsigned) std::min<int64_t>(t64_d_items, (int64_t) d.sms * nh12_t64_blocks_wgp<T, false, false>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
+    } else if (bk32_on) { \
+        if (d16_h) native_h12p_bk32_kernel<T, false, true, false><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh12_bk32_blocks_wgp<T, false, true>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
+        else native_h12p_bk32_kernel<T, false, false, false><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh12_bk32_blocks_wgp<T, false, false>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
+    } else { \
+        if (d16_h) native_h12p_kernel<T, false, true><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh12_blocks_wgp<T, false, true>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
+        else native_h12p_kernel<T, false, false><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh12_blocks_wgp<T, false, false>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
+    } \
+} while (0)
+            if (g.d_type == T_Q2_0) STRATA_NH12_D(T_Q2_0);
+            else if (g.d_type == T_Q5_0) STRATA_NH12_D(T_Q5_0);
+            else if (g.d_type == T_Q5_1) STRATA_NH12_D(T_Q5_1);
+            else if (g.d_type == T_Q8_0) STRATA_NH12_D(T_Q8_0);
+            else if constexpr (D_ROWS_K % 256 == 0) {
+                if (g.d_type == T_IQ1_M) STRATA_NH12_D(T_IQ1_M);
+                else if (g.d_type == T_IQ2_XXS) STRATA_NH12_D(T_IQ2_XXS);
+                else if (g.d_type == T_IQ2_XS) STRATA_NH12_D(T_IQ2_XS);
+                else if (g.d_type == T_IQ2_S) STRATA_NH12_D(T_IQ2_S);
+                else if (g.d_type == T_IQ3_XXS) STRATA_NH12_D(T_IQ3_XXS);
+                else if (g.d_type == T_IQ3_S) STRATA_NH12_D(T_IQ3_S);
+                else if (g.d_type == T_IQ4_XS) STRATA_NH12_D(T_IQ4_XS);
+                else if (g.d_type == T_Q4_K) STRATA_NH12_D(T_Q4_K);
+                else if (g.d_type == T_Q5_K) STRATA_NH12_D(T_Q5_K);
+                else if (g.d_type == T_Q6_K) STRATA_NH12_D(T_Q6_K);
+                else STRATA_NH12_D(T_IQ4_NL);
+            } else STRATA_NH12_D(T_IQ4_NL);
+#undef STRATA_NH12_D
+            ck(cudaGetLastError(), "experts_native (h12p)");
+            return;
+        }
         // STRATA_PF_F16=2 (gfx11 WMMA): 128-token pair FP16 WMMA kernel (native_h11p_kernel) on FP16 layer input (m.mixed_h)
         // with empty-column skip, 128B nibble sign LUT (3 blocks/WGP), and optional FP16 down output (moe_combine16).
-        if (h11p_wanted() && g_p1a_x16 != nullptr && !g_rot_on && d.g11_wmma && h11p_takes_pair(g.gu_type, g.d_type) &&
+        if (h11p_wanted() && g_p1a_x16 != nullptr && !g_rot_on && d.g11_wmma && !d.w12 && h11p_takes_pair(g.gu_type, g.d_type) &&
             (size_t) n * kMoeFF * 2 <= g_p1a_h_bytes) {
             const int64_t gp_gu_items = (tiles / 2 + (b.e1 - b.e0)) * (GU_ROWS_N / NW_ROWS);
             const int64_t gp_d_items = (tiles / 2 + (b.e1 - b.e0)) * (D_ROWS_N / NW_ROWS);
@@ -4045,7 +4238,14 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         else if (g.d_type == T_Q5_1) STRATA_NW_D(T_Q5_1);
         else if (g.d_type == T_Q8_0) STRATA_NW_D(T_Q8_0);
         else if constexpr (D_ROWS_K % 256 == 0) {
-            if (g.d_type == T_Q5_K) native_w11_kernel<T_Q5_K, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm);
+            if (g.d_type == T_IQ2_XXS) native_w11_kernel<T_IQ2_XXS, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm);
+            else if (g.d_type == T_IQ2_XS) native_w11_kernel<T_IQ2_XS, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm);
+            else if (g.d_type == T_IQ2_S) native_w11_kernel<T_IQ2_S, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm);
+            else if (g.d_type == T_IQ3_XXS) native_w11_kernel<T_IQ3_XXS, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm);
+            else if (g.d_type == T_IQ3_S) native_w11_kernel<T_IQ3_S, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm);
+            else if (g.d_type == T_IQ4_XS) native_w11_kernel<T_IQ4_XS, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm);
+            else if (g.d_type == T_Q4_K) native_w11_kernel<T_Q4_K, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm);
+            else if (g.d_type == T_Q5_K) native_w11_kernel<T_Q5_K, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm);
             else if (g.d_type == T_Q6_K) native_w11_kernel<T_Q6_K, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm);
             else STRATA_NW_D(T_IQ4_NL);
         }

@@ -350,7 +350,7 @@ class ApplyUpdate(unittest.TestCase):
                 raise failure
             res = self.run_update(fetch=fetch)
             self.assertEqual((res["updated"], res["failed"]), (False, True), res)
-            self.assertIn("keeps running", res["note"])
+            self.assertIn("nothing was changed", res["note"].lower())
             self.assert_v2_as_it_was()
             self.assertTrue((self.folder / U.STAGE_NAME / (COMPACT + ".part")).is_file(), "the partial download is kept to continue from")
 
@@ -394,7 +394,7 @@ class ApplyUpdate(unittest.TestCase):
             raise OSError("the converter stopped")
         res = self.run_update(rebuild=rebuild, rebuild_wanted=True)
         self.assertEqual((res["updated"], res["failed"]), (False, True))
-        self.assertIn("keeps running", res["note"])
+        self.assertIn("nothing was changed", res["note"].lower())
         self.assert_v2_as_it_was()
         self.assertFalse((self.main / "half.bin").exists())
         self.assertEqual((self.folder / U.STAGE_NAME / COMPACT).read_bytes(), V3_BYTES, "the checked download is kept for the next try")
@@ -907,7 +907,7 @@ class CliAndCatalog(unittest.TestCase):
         with mock.patch.object(tier_update_cmd.subprocess, "Popen", return_value=Proc()):
             res = tier_update_cmd.run_update(Path("cfg.json"))
         self.assertEqual((res["updated"], res["failed"]), (False, True))
-        self.assertIn("keeps running", res["note"])
+        self.assertIn("nothing was changed", res["note"].lower())
 
 
 if __name__ == "__main__":

@@ -72,22 +72,31 @@ class Which(unittest.TestCase):
         self.assertTrue(r.drafting_plan_line().startswith("Drafting: MTP sidecar"))
 
     def test_the_setup_arguments_name_the_choices_setup_reads(self):
-        r = runner_for(FAM, model="Balanced", context=32768, vision="off", ple="q8", loop="on", mtp="off")
-        r._catalog = mock.Mock()
-        r._catalog.resolve.side_effect = lambda model, fam: (fam, model)
-        r.feed = None
-        r.move_data = False
-        r.existing_data_dir = lambda: None
-        r.installed_card_args = lambda: []
-        with mock.patch.object(R.Runner, "intel_chosen", return_value=False), mock.patch.object(R.Runner, "intel_route_here", return_value=False):
-            args = r.setup_args()
-        self.assertEqual(value(args, "--family"), FAM)
-        self.assertEqual(value(args, "--model"), "Balanced")
-        self.assertEqual(value(args, "--ple"), "q8")
-        self.assertEqual(value(args, "--loop"), "on")
-        self.assertEqual(value(args, "--mtp"), "off")
-        for flag in ("--drafter", "--draft-vocab", "--kv", "--backend"):
-            self.assertNotIn(flag, args)
+        for plat in ("linux", "win32", "darwin"):
+            r = runner_for(FAM, model="Balanced", context=32768, vision="off", ple="q8", loop="on", mtp="off")
+            r._catalog = mock.Mock()
+            r._catalog.resolve.side_effect = lambda model, fam: (fam, model)
+            r.feed = None
+            r.move_data = False
+            r.existing_data_dir = lambda: None
+            r.installed_card_args = lambda: []
+            with (
+                mock.patch.object(R.sys, "platform", plat),
+                mock.patch.object(R.Runner, "intel_chosen", return_value=False),
+                mock.patch.object(R.Runner, "intel_route_here", return_value=False),
+            ):
+                args = r.setup_args()
+            self.assertEqual(value(args, "--family"), FAM, plat)
+            self.assertEqual(value(args, "--model"), "Balanced", plat)
+            if plat == "darwin":
+                self.assertIsNone(value(args, "--ple"), plat)
+                self.assertIsNone(value(args, "--loop"), plat)
+            else:
+                self.assertEqual(value(args, "--ple"), "q8", plat)
+                self.assertEqual(value(args, "--loop"), "on", plat)
+            self.assertEqual(value(args, "--mtp"), "off", plat)
+            for flag in ("--drafter", "--draft-vocab", "--kv", "--backend"):
+                self.assertNotIn(flag, args, plat)
 
     def test_the_drafting_word_is_the_mtp_question_at_a_first_install(self):
         """Docker's DRAFTING=mtp (`--drafting mtp`) with no --mtp and no run config yet: setup must hear --mtp on, or it reads auto and defers the draft layer
@@ -406,7 +415,7 @@ class Flags(unittest.TestCase):
 
     def test_the_setting_words_match_the_family_module(self):
         self.assertEqual(S.EFFORT_MODES, F.EFFORTS)
-        self.assertEqual(S.PLE_MODES, tuple(k.lower() for k in F.PLE_KINDS))
+        self.assertEqual(S.PLE_MODES, tuple(k.lower() for k in F.PLE_KINDS) + tuple(F.PLE_CHOICES))
         self.assertEqual(S.QWEN4_FAMILY, F.FAMILY)
         self.assertEqual(S.MTP_MODES, ("on", "off", "auto"))
 
@@ -682,7 +691,7 @@ class Quants(unittest.TestCase):
                 cat.rows.return_value = []
                 cat.installed_config.return_value = None
                 st = modelstate.assess(cat, FAM, b, vision="on", data_dir=td, rows=[], mtp="auto", use_installed=False)
-                self.assertEqual([p.kind for p in st.parts], ["weights", "mtp", "mmproj"], b)
+                self.assertEqual([p.kind for p in st.parts], ["weights", "mmproj"] if F.gguf_mtp_in_file(b) else ["weights", "mtp", "mmproj"], b)      # a draft layer in the file: nothing to download
                 (folder / F.gguf_files(b)["shard2"][0]).write_bytes(b"x")                              # a shard 2 alone does not complete this quant
                 (folder / F.GGUF_FILES["mmproj"][0]).write_bytes(b"x")
                 self.assertIn("weights", [p.kind for p in modelstate.assess(cat, FAM, b, vision="on", data_dir=td, rows=[], mtp="off", use_installed=False).parts], b)
@@ -796,7 +805,7 @@ class LoopComing(unittest.TestCase):
                 self.assertEqual(F.loop_ready(build, be), want, (build, be))
         self.assertEqual((F.loop_source("UD-Q4_K_XL"), F.loop_source("Compact"), F.loop_source("Ultra")), ("gguf", "strata", "strata"))
         self.assertFalse(F.loop_ready("Nope", "cuda"))
-        self.assertTrue(F.loop_ready("Compact", "sycl"))                    # Intel Arc: the .strata tiers take the Loop since 0.1.78 (STRATA_SYCL_READY["loop"])
+        self.assertFalse(F.loop_ready("Compact", "sycl"))                   # Intel Arc: the tiers run on the main strata now (one engine, owner 2026-12-14), which has no Loop row for sycl (STRATA_SYCL_READY["loop"] is only for a saved config that still names the q4-lite port)
         self.assertFalse(F.loop_ready("UD-Q4_K_XL", "sycl"))
         self.assertIn("coming", F.LOOP_COMING_NOTE)
         self.assertIn("coming soon", F.LOOP_COMING_LABEL.lower())
@@ -806,7 +815,8 @@ class LoopComing(unittest.TestCase):
             self.assertTrue(F.loop_ready("UD-Q4_K_XL"))                      # no backend means cuda
             self.assertTrue(F.loop_ready("UD-Q4_K_XL", "cuda"))
             for build in ("Compact", "Balanced", "Ultra"):
-                self.assertFalse(F.loop_ready(build, "cuda"), build)
+                self.assertTrue(F.loop_ready(build, "cuda"), build)             # a tier on NVIDIA runs on the main strata (one engine, owner 2026-12-14): it follows the gguf/cuda row
+                self.assertFalse(F.loop_ready(build, "hip"), build)             # AMD keeps the standalone host: the strata/hip row
             for be in ("hip", "metal"):
                 self.assertFalse(F.loop_ready("UD-Q4_K_XL", be), be)
 
@@ -837,20 +847,22 @@ class LoopComing(unittest.TestCase):
             gguf = S.check_qwen4(S.LaunchSettings(family=FAM, model="UD-Q4_K_XL", loop="on"), vram_gb=24, ram_gb=64, vendor="nvidia", cards=cards)
             self.assertTrue(any(n.text == F.LOOP_HELP for n in gguf))        # ready here: the help line, not "coming"
             compact = S.check_qwen4(S.LaunchSettings(family=FAM, model="Compact", loop="on"), vram_gb=24, ram_gb=64, vendor="nvidia", cards=cards)
-            self.assertTrue(any(n.text == F.loop_coming_note("Compact", "cuda") for n in compact))
+            self.assertTrue(any(n.text == F.LOOP_HELP for n in compact))          # a tier on NVIDIA follows the gguf/cuda row (main route)
+            compact_amd_patched = S.check_qwen4(S.LaunchSettings(family=FAM, model="Compact", loop="on"), vram_gb=24, ram_gb=64, vendor="amd", cards=[{"vendor": "amd", "arch": "gfx1100", "vram_gb": 24}])
+            self.assertTrue(any(n.text == F.loop_coming_note("Compact", "hip") for n in compact_amd_patched))
             amd = S.check_qwen4(S.LaunchSettings(family=FAM, model="UD-Q4_K_XL", loop="on"), vram_gb=24, ram_gb=64, vendor="amd", cards=[{"vendor": "amd", "arch": "gfx1100", "vram_gb": 24}])
             self.assertTrue(any(n.text == F.loop_coming_note("UD-Q4_K_XL", "hip") for n in amd))
 
     def test_an_old_configs_loop_key_and_flags_are_stripped_and_nothing_is_downloaded(self):
         flags = ["--loop-adapter", "C:/m/Loop.safetensors", "--loop-passes", "2", "--loop-coda", "universal", "--loop-direct-t1"]
-        saved = {"exe": "component:strata-q4-lite", "arch": F.ARCH, "model_name": "qwen4-35b-a3b-compact", F.LOOP_CONFIG_KEY: "C:/m/Loop.safetensors", "args": ["--native", "C:/m/Q.strata", *flags]}
+        saved = {"exe": "component:strata-q4-lite/strata-q4-lite", "backend": "hip", "arch": F.ARCH, "model_name": "qwen4-35b-a3b-compact", F.LOOP_CONFIG_KEY: "C:/m/Loop.safetensors", "args": ["--native", "C:/m/Q.strata", *flags]}          # AMD: the only backend whose tiers still run on the standalone host (owner 2026-12-14)
         for word in (None, "on"):
             with mock.patch.dict(F.LOOP_READY, self.GGUF_CUDA):                  # the .strata builds "coming" (the table as before #48): an old config's key and flags go
                 cfg = R.derive_config(saved, S.LaunchSettings(family=FAM, loop=word), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
             self.assertNotIn(F.LOOP_CONFIG_KEY, cfg)
             for flag in F.ENGINE_LOOP_FLAGS:
                 self.assertNotIn(flag, cfg["args"])
-        gguf = {**saved, "model_name": "qwen4-35b-a3b-ud-q4_k_xl"}
+        gguf = {**saved, "exe": "component:strata-q4-lite", "backend": "cuda", "model_name": "qwen4-35b-a3b-ud-q4_k_xl"}
         with mock.patch.dict(F.LOOP_READY, self.GGUF_CUDA):
             kept = R.derive_config(gguf, S.LaunchSettings(family=FAM, loop="on"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
             self.assertIn(F.LOOP_CONFIG_KEY, kept)                           # UD-Q4_K_XL on CUDA: ready, kept
@@ -866,7 +878,7 @@ class StrataFlagsComing(unittest.TestCase):
     """A .strata build while the engine takes no --mtp, --vision or --loop: the launcher writes no key and no flag for them, and says so."""
 
     def setUp(self):
-        self.base = {"exe": "component:strata-q4-lite", "arch": F.ARCH, "model_name": "qwen4-35b-a3b-compact", "port": 8080, "drafting": "off", "args": ["--model", "C:/m/Qwen4-35B-A3B-Compact.strata", "--max-ctx", "32768"]}
+        self.base = {"exe": "component:strata-q4-lite/strata-q4-lite", "backend": "hip", "arch": F.ARCH, "model_name": "qwen4-35b-a3b-compact", "port": 8080, "drafting": "off", "args": ["--model", "C:/m/Qwen4-35B-A3B-Compact.strata", "--max-ctx", "32768"]}
 
     def test_no_sidecar_key_and_no_vision_flag(self):
         with_keys = {**self.base, F.MTP_CONFIG_KEY: "C:/m/M.strata", F.MTP_MODE_KEY: "auto", "args": [*self.base["args"], "--vision", "C:/m/V.strata", "--mtp", "C:/m/M.strata"]}
@@ -883,16 +895,16 @@ class StrataFlagsComing(unittest.TestCase):
         self.assertIn("--vision", kept["args"])
 
     def test_the_notices_say_it_is_coming(self):
-        cards = [{"vendor": "nvidia", "arch": 89, "vram_gb": 24}]
-        out = S.check_qwen4(S.LaunchSettings(family=FAM, model="Compact"), vram_gb=24, ram_gb=64, vendor="nvidia", cards=cards)
-        note = F.coming_note("Compact", "cuda")
+        cards = [{"vendor": "amd", "arch": "gfx1100", "vram_gb": 24}]          # AMD: the only backend whose tiers run on the standalone host (owner 2026-12-14)
+        out = S.check_qwen4(S.LaunchSettings(family=FAM, model="Compact"), vram_gb=24, ram_gb=64, vendor="amd", cards=cards)
+        note = F.coming_note("Compact", "hip")
         self.assertIn("picture reading", note)
         self.assertNotIn("draft layer", note)                                               # the draft layer is ready: only pictures are coming
         self.assertFalse(any(n.text == note for n in out))                                   # 0.2.26.1: not said in the launcher (the model starts, pictures off)
-        gguf = S.check_qwen4(S.LaunchSettings(family=FAM, model="UD-Q4_K_XL"), vram_gb=24, ram_gb=64, vendor="nvidia", cards=cards)
+        gguf = S.check_qwen4(S.LaunchSettings(family=FAM, model="UD-Q4_K_XL"), vram_gb=24, ram_gb=64, vendor="amd", cards=cards)
         self.assertFalse(any(n.text in (note, F.STRATA_COMING_NOTE) for n in gguf))        # the GGUF build is unchanged
         with mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY):
-            ready = S.check_qwen4(S.LaunchSettings(family=FAM, model="Compact"), vram_gb=24, ram_gb=64, vendor="nvidia", cards=cards)
+            ready = S.check_qwen4(S.LaunchSettings(family=FAM, model="Compact"), vram_gb=24, ram_gb=64, vendor="amd", cards=cards)
         self.assertFalse(any(n.text in (note, F.STRATA_COMING_NOTE) for n in ready))
 
 

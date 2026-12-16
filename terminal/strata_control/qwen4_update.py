@@ -215,7 +215,7 @@ def _free(folder, free_bytes) -> int | None:
 
 
 def room_sentence(need: int, free: int) -> str:
-    return f"Not enough free disk space for the update: it needs about {need / 1e9:.1f} GB and {free / 1e9:.1f} GB are free. The model keeps running as it is."
+    return f"Not enough free disk space for the update: it needs about {need / 1e9:.1f} GB and {free / 1e9:.1f} GB are free. Nothing was changed."
 
 
 def _why(e) -> str:
@@ -284,7 +284,7 @@ def apply_update(folder, build: str, *, fetch: Callable[[Path], None], rebuild: 
                 raise OSError("the new file is not whole")
         except (SystemExit, OSError, ValueError, RuntimeError) as e:
             out["failed"] = True
-            out["note"] = f"The new file could not be downloaded or checked ({_why(e)}). The model keeps running as it is."
+            out["note"] = f"The new file could not be downloaded or checked ({_why(e)}). Nothing was changed."
             return out
         return _swap(folder, build, path, new, info, rebuild, wanted_final, read_mark, write_mark, say, out)
     finally:
@@ -330,7 +330,7 @@ def _swap(folder, build, path, new, info, rebuild, rebuild_wanted, read_mark, wr
     except OSError as e:
         undo()
         out["failed"] = True
-        out["note"] = f"The new file could not be put in place ({_why(e)}): the model keeps running as before."
+        out["note"] = f"The new file could not be put in place ({_why(e)}): nothing was changed."
         return out
     if rebuild is not None and (had_conversion or rebuild_wanted):
         say("Preparing the model for the new file ...")
@@ -338,11 +338,11 @@ def _swap(folder, build, path, new, info, rebuild, rebuild_wanted, read_mark, wr
         try:
             ok = bool(rebuild())
         except (SystemExit, OSError, ValueError, RuntimeError) as e:
-            out["note"] = f"The model could not be prepared for the new file ({_why(e)}): it keeps running as before."
+            out["note"] = f"The model could not be prepared for the new file ({_why(e)}): nothing was changed."
         if not ok:
             undo()
             out["failed"] = True
-            out["note"] = out["note"] or "The model could not be prepared for the new file: it keeps running as before."
+            out["note"] = out["note"] or "The model could not be prepared for the new file: nothing was changed."
             return out
         out["rebuilt"] = True
     try:                                                      # the new file is in place and its conversion (if any) is made: the old ones go

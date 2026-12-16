@@ -442,6 +442,14 @@ MODEL_PREFIX = "qwen3.8-flash-next-"
 #: gfx1201 (RX 9070 / R9700 class): the open DFlash2 PROMPT STALL, 11 of 50 engines on 0.2.11 never got past the prompt, until PE-RDNA4's fix lands. Only Auto is affected: DFlash2 chosen
 #: by name (the Drafting step, the app's dropdown, `--drafting dflash2`, a saved "drafting": "dflash2") still starts DFlash2, and every other card and platform is unchanged.
 AUTO_MTP = {("hip", "gfx1201"): "the DFlash2 prompt stall (11 of 50 engines on 0.2.11); PE-RDNA4's fix is pending"}
+#: Cards where Auto starts the MTP because it MEASURED faster than DFlash2 there (not a fault: DFlash2 named by the person still runs, and it may still stand in for a missing
+#: MTP layer). Keyed like AUTO_MTP; a card-class entry (CLASS_DEFAULTS, e.g. the 12 GB streaming class's measured DFlash2 for UD-IQ4_XS-v31) still wins over this.
+#: sm_86 (RTX 30 / A-series), MEASURED 2026-12-15 on boston's RTX A6000 sized to 24 GB (--vram-reserve-mib 24576, ~8.7K slots, conf 0.5 as the Control writes it), engine 0.1.81 (X'' fb649f5f43),
+#: Flash-Next GSQ-RCO IQ3_S, 256 tokens, 3 interleaved rounds: decode at a 4K prompt MTP 86.9 / DFlash2 80.0 tok/s (x0.92; at conf 0.35 87.1 / 73.1), at 1K equal (no drafts there);
+#: greedy ids identical with pinned flags. The support table's "slower" for sm_86 (_SLOWER) said the same; Auto did not follow it until now.
+#: Keyed (engine family, first architecture, set): only the set that was measured; and only on a card whose memory is known and that is NOT of the streaming class (the measurement was a
+#: resident card: ~8.7K slots); a card with no memory signal keeps the general rule.
+AUTO_MTP_FASTER = {("cuda", "sm_86", "iq3_s"): "the MTP decoded faster than DFlash2 on an RTX A6000 at 24 GB (4K prompt: 86.9 against 80.0 tok/s)"}
 
 
 def set_of(model_name: str | None) -> str:
@@ -496,9 +504,29 @@ def class_entry(backend: str | None, model_name: str | None, archs: Any = None, 
     return None
 
 
+#: The owner (2026-12-15, 0.2.32, "Auto = DFlash2 + menu"): the cards where Auto starts DFlash2 for the Coder (NAMED_ONLY_FAMILIES), keyed (engine family, first architecture) like
+#: AUTO_MTP. Only the cards it was MEASURED faster on (decode, the same greedy answer): #5240 (RTX 4090, 45/45 agent tasks, +21-37% decode) and the 2026-12-15 Control-argv A/B
+#: (phaseA-tests/pr0232/quants/coder_ab/). Every other card keeps the MTP under Auto; DFlash2 by name still runs the Coder everywhere DFlash2 runs.
+AUTO_DFLASH2_NAMED = {("cuda", "sm_89"): "RTX 4090: DFlash2 measured faster than the MTP", ("cuda", "sm_120"): "RTX 50: DFlash2 measured faster than the MTP"}
+
+
+def auto_dflash2_named(backend: str | None, archs: Any = None, model_name: str | None = None, family: str | None = None) -> bool:
+    """Does Auto start DFlash2 for this named-only model (the Coder) on this card (AUTO_DFLASH2_NAMED)?"""
+    named_only = (family is not None and family.lower() in NAMED_ONLY_FAMILIES) or (family is None and bool(model_name and _NAMED_ONLY_NAME.match(str(model_name))))
+    return named_only and (str(backend or "").strip().lower(), first_arch(archs)) in AUTO_DFLASH2_NAMED
+
+
 def auto_mtp_only(backend: str | None, archs: Any = None) -> bool:
     """Is this card one where Auto starts the MTP (AUTO_MTP)? Auto only: a DFlash2 asked for by name is not looked at here."""
     return (str(backend or "").strip().lower(), first_arch(archs)) in AUTO_MTP
+
+
+def auto_mtp_faster(backend: str | None, archs: Any = None, model_name: str | None = None, *, args: list[Any] | None = None, vram_mib: float | None = None) -> bool:
+    """Does Auto start the MTP for this set on this card because it measured faster there (AUTO_MTP_FASTER)? Only with a known card memory and outside the streaming class. Auto only."""
+    if (str(backend or "").strip().lower(), first_arch(archs), set_of(model_name)) not in AUTO_MTP_FASTER:
+        return False
+    slots = slots_of(list(args or []), vram_mib)
+    return slots is not None and not streaming_class(backend, archs, args=args, vram_mib=vram_mib)
 
 
 def tuned_applies(backend: str | None, model_name: str | None, archs: Any = None, *, args: list[Any] | None = None, vram_mib: float | None = None) -> bool:
@@ -927,7 +955,7 @@ def is_qwen4_model(model_name: str | None = None, family: str | None = None, *,
 
 def is_qwen4_strata_tier(model_name: str | None = None, *, args: list[Any] | None = None,
                          cfg: dict[str, Any] | None = None, backend: str | None = None) -> bool:
-    """Does this Qwen4 start run on the standalone `strata-q4-lite` engine (.strata Compact/Balanced/Ultra on CUDA/HIP)?"""
+    """Does this Qwen4 start run on the standalone `strata-q4-lite` engine (.strata Compact/Balanced/Ultra on AMD, or a saved NVIDIA / Intel config that still names it and is not moved yet)?"""
     try:
         from strata_control import qwen4_family
         be = str(backend or (cfg or {}).get("backend") or "cuda").strip().lower()
@@ -959,22 +987,68 @@ def qwen4_sm_number(archs: Any) -> int | None:
     return val
 
 
+#: 0.2.33 (owner: everyone can select DFlash2): Pascal and Volta run Qwen4 DFlash2 on the released CUDA 12 engine (its kernels' dp4a / scalar paths below sm_80).
+#: Measured by lane QUANTS (KQV, QUANTS-RESULTS.md "DFlash2 on Pascal / Volta"): Tesla P40 (sm_61) and V100 (sm_70), GSQ-RCO-Q4_K_S, greedy ids identical to MTP
+#: and to plain decoding on six cases, 391 and the picture right, no OOM at 131072. Speed against MTP: P40 -16% (d16k -24%), V100 +3% short / -8% d16k.
+#: Opened for DFlash2 chosen by name only: Auto stays the MTP on every Qwen4 card (choice_of), so nothing a 0.2.32 Auto start runs changes.
+QWEN4_OLD_NVIDIA_SM = (60, 61, 70)
+
+
 def qwen4_cuda_arch_ok(backend: str | None, archs: Any = None) -> bool:
-    """Qwen4 DFlash2 CUDA architecture gate: NVIDIA CUDA sm_75+ (Turing, Ampere, Ada, Hopper, Blackwell, DGX Spark)."""
+    """Qwen4 DFlash2 CUDA architecture gate: NVIDIA CUDA sm_75+ (Turing, Ampere, Ada, Hopper, Blackwell, DGX Spark), and Pascal / Volta (QWEN4_OLD_NVIDIA_SM) on the CUDA 12 engine."""
     if str(backend or "").strip().lower() != "cuda":
         return False
     first = first_arch(archs)
     if not first:
         return True
     sm = qwen4_sm_number(archs)
-    return sm is not None and sm >= 75
+    return sm is not None and (sm >= 75 or sm in QWEN4_OLD_NVIDIA_SM)
+
+
+#: AMD-ONE (0.2.33): RDNA4 (gfx1200 / gfx1201), where DFlash2 is exact at every window: R9700 Ultra on the main `strata` engine, greedy ids the same as the MTP in 60 of 60
+#: (round, context) pairs, windows 4 to 8.  On RDNA3 / 3.5 (RX 7900 XT, Strix Halo) a verify window of 6 or more rows gives other greedy ids (7900: --spec 6 5 of 12, --spec 8
+#: 7 of 12 pairs differ; Strix Halo 3 of 8 and 10 of 10), window 4 is exact: those classes are capped (QWEN4_HIP_DF2_CLASSES).
+QWEN4_HIP_DF2_ARCHS = ("gfx1200", "gfx1201")
+#: Owner, 0.2.33: "make sure everyone can select DFlash2 if they want".  DFlash2 by NAME on every AMD class whose answer is the plain engine's, at the widest verify window
+#: that keeps it (Auto does not change: MTP or plain, never DFlash2 on AMD).  Class -> (the archs, the widest exact DFlash2 window):
+#:   gfx12 (RDNA4, R9700): 6, as before (60 of 60 pairs the MTP's ids, windows 4 to 8);
+#:   gfx11 (RDNA3 / 3.5: RX 7900, gfx1100-1103, Strix gfx1150 / gfx1151): 5 (window 4: 7900 12 of 12, Strix 8 of 8; window 5: 7900 24 of 24, Strix 24 of 24, 3 rounds x d0 / d4k / d8k / d16k
+#:          at conf 0.35 and 0.55; windows 6 and 8 change ids there).  Speed vs MTP S3: 7900 w5 x1.02 / x1.05 / x1.03 / x0.99, Strix w5 about x1.07 at d0, x0.97 at d16k;
+#:   gfx103 (RDNA2: RX 6000, gfx1030-1032): 6 (RX 6700 XT Compact, windows 4 and 6 the MTP's ids in 48 of 48 pairs; window 8 not measured).  It loads and works but is slower than the MTP there
+#:          (w6c55 x0.99 / x0.94 / x0.92 / x0.91 vs MTP S3 at d0 / d4k / d8k / d16k), and Auto on that card is plain (the spill rule): offered by name only, as everywhere on AMD.
+QWEN4_HIP_DF2_CLASSES = {
+    "gfx12": (("gfx1200", "gfx1201"), 6),
+    "gfx11": (("gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx1151"), 5),
+    "gfx103": (("gfx1030", "gfx1031", "gfx1032"), 6),
+}
+
+
+def _qwen4_hip_df2_archs(archs: Any) -> list[str]:
+    """The HIP archs that decide DFlash2 for Qwen4: an integrated chip (engine_component.HIP_IGPU_ARCHS) beside a card with memory of its own does not count."""
+    found = [str(a).strip().lower().split(":", 1)[0] for a in ([archs] if isinstance(archs, str) else list(archs or [])) if str(a).strip()]
+    try:
+        from strata_control.engine_component import HIP_IGPU_ARCHS as igpu
+    except Exception:                                    # noqa: BLE001
+        igpu = ()
+    return [a for a in found if a not in igpu] or found
+
+
+def qwen4_hip_df2_window(archs: Any) -> int | None:
+    """The widest DFlash2 window whose greedy ids are the plain engine's on every deciding HIP card (QWEN4_HIP_DF2_CLASSES), None where DFlash2 is not offered (an arch
+    of no class, or none that can be read)."""
+    found = _qwen4_hip_df2_archs(archs)
+    wins = [next((w for members, w in QWEN4_HIP_DF2_CLASSES.values() if a in members), None) for a in found]
+    return min(wins) if found and all(w is not None for w in wins) else None
 
 
 def qwen4_arch_ok(backend: str | None, archs: Any = None) -> bool:
-    """Qwen4 DFlash2 backend/architecture gate: NVIDIA CUDA sm_75+ or Intel Arc SYCL (gated by binary capability probe)."""
+    """Qwen4 DFlash2 backend/architecture gate: NVIDIA CUDA sm_75+, Intel Arc SYCL, Apple silicon (Metal), or an AMD class of QWEN4_HIP_DF2_CLASSES, gated by the binary
+    capability probe (engine_reads_qwen4_dflash2: a Mac engine from before MAC-DF2 has no Qwen4 geometry marker and is not offered it)."""
     be = str(backend or "").strip().lower()
-    if be == "sycl":
+    if be in ("sycl", "metal"):
         return True
+    if be == "hip":
+        return qwen4_hip_df2_window(archs) is not None
     return qwen4_cuda_arch_ok(be, archs)
 
 
@@ -1047,12 +1121,16 @@ def installed_qwen4_engine_exe(model_name: str | None = None, backend: str | Non
 
 #: Per-SM support level for Qwen4 DFlash2 on NVIDIA (measured 5-pair interleaved A/Bs against MTP default across
 #: sm_120 RTX PRO 6000 / RTX 5090 / RTX 5080, sm_89 RTX 4090, and sm_86 RTX 3060 12 GB).
-QWEN4_TESTED_ARCHS = {"sm_120", "sm_89", "sm_86"}
-QWEN4_SLOWER_ARCHS: set[str] = set()
+QWEN4_TESTED_ARCHS = {"sm_120", "sm_89", "sm_86", "sm_70", "gfx1201", "gfx1100", "gfx1151"}      # sm_70 (V100, 0.2.33 KQV): +3% short, -8% at 16K; gfx1201 / gfx1100 / gfx1151: AMD-ONE (R9700 Ultra, RX 7900, Strix Halo)
+QWEN4_SLOWER_ARCHS: set[str] = {"sm_60", "sm_61", "gfx1030", "gfx1031", "gfx1032"}                # Pascal (P40, 0.2.33 KQV): -16% after 4K, -24% at 16K against MTP; RDNA2 (AMD-ONE): slower than the MTP
 QWEN4_GGUF_WINDOW = 6
 QWEN4_GGUF_CONF = 0.35
 QWEN4_STRATA_WINDOW = 5
 QWEN4_STRATA_CONF = 0.5
+#: A Mac (Metal, M5 Max; both routes run `strata`): the window is 4.  Measured MAC-DF2 2026-12-15: on the .strata tier (Compact) a window of 5 or more verifies in the engine's multi-row path and
+#: the greedy ids can differ from the plain decode (the same flip appears with the MTP at --spec 6, so it is the engine's window, not the drafter); 4 and below were identical on every case.
+QWEN4_METAL_WINDOW = 4
+QWEN4_METAL_CONF = 0.35
 
 
 def qwen4_hardware_support(backend: str | None, archs: Any = None, model_name: str | None = None, *,
@@ -1064,6 +1142,8 @@ def qwen4_hardware_support(backend: str | None, archs: Any = None, model_name: s
     exe = installed_qwen4_engine_exe(model_name, backend) if engine is None else engine
     if exe is not None and not engine_reads_qwen4_dflash2(exe, strata_tier=tier):
         return Support(False, "none", "")
+    if str(backend or "").strip().lower() == "metal":
+        return Support(True, "tested", LINE_TESTED)               # MAC-DF2, M5 Max, both Mac routes: about as fast as the MTP, faster on some text and slower on others
     arch = first_arch(archs)
     if arch in QWEN4_TESTED_ARCHS:
         return Support(True, "tested", LINE_TESTED)
@@ -1124,13 +1204,24 @@ def qwen4_window_for(backend: str | None, archs: Any = None, vram_mib: float | N
                      slots: int | float | None = None, *, strata_tier: bool = False) -> int:
     """Measured `--spec` window width for Qwen4-35B-A3B DFlash2 on NVIDIA (`sm_75+`):
     - `.strata` (`strata-q4-lite`): 5 (`--spec 5 --draft-conf 0.5` avoids low-acceptance tail expert fan-out, +25..35 tok/s over w=8).
-    - GGUF (`strata`): 6 (`--spec 6 --draft-conf 0.35`, 14..15/15 workload wins across sm_120, sm_89, and 12 GB sm_86)."""
-    return QWEN4_STRATA_WINDOW if strata_tier else QWEN4_GGUF_WINDOW
+    - GGUF (`strata`): 6 (`--spec 6 --draft-conf 0.35`, 14..15/15 workload wins across sm_120, sm_89, and 12 GB sm_86).
+    AMD (`hip`): never wider than the class's widest exact window (QWEN4_HIP_DF2_CLASSES: gfx12 6, gfx11 5, gfx103 6).  Mac (`metal`): QWEN4_METAL_WINDOW."""
+    be = str(backend or "").strip().lower()
+    if be == "metal":
+        return QWEN4_METAL_WINDOW
+    w = QWEN4_STRATA_WINDOW if strata_tier else QWEN4_GGUF_WINDOW
+    if be == "hip":
+        cap = qwen4_hip_df2_window(archs)
+        if cap is not None:
+            w = min(w, cap)
+    return w
 
 
 def qwen4_conf_for(backend: str | None, archs: Any = None, vram_mib: float | None = None,
                    slots: int | float | None = None, *, strata_tier: bool = False) -> float:
     """Measured `--draft-conf` for Qwen4-35B-A3B DFlash2 on NVIDIA: 0.5 on `.strata` (`strata-q4-lite`), 0.35 on GGUF (`strata`)."""
+    if str(backend or "").strip().lower() == "metal":
+        return QWEN4_METAL_CONF
     return QWEN4_STRATA_CONF if strata_tier else QWEN4_GGUF_CONF
 
 
@@ -1326,6 +1417,7 @@ NOT_THIS_CARD = "DFlash2 isn't available on this graphics card"
 NO_MTP = "the MTP drafter isn't downloaded yet"
 NONE_HERE = "no drafter is downloaded yet"
 QWEN4_PLAIN = "Auto: this model's experts don't all fit the card, and plain decoding is faster there; Drafting MTP turns it on"
+QWEN4_PLAIN_HIP = "Auto: this model's experts don't all fit the card, and on AMD the draft layer brings no speed there; Drafting MTP turns it on"      # (qwen4_fit.HIP_SPILL_PLAIN_WHY)
 QWEN4_PLAIN_SYCL = "On Intel Arc, plain decoding with lookup is as fast as the draft layer for this build; Drafting MTP turns it on"      # (INT-0178: what Auto means on Intel, qwen4_fit.mtp_auto_off_build)
 QWEN4_PLAIN_SYCL_UNKNOWN = "On Intel Arc, Auto starts this build with plain decoding with lookup; Drafting MTP turns the draft layer on"      # (the card's memory is not known)
 
@@ -1333,6 +1425,8 @@ QWEN4_PLAIN_SYCL_UNKNOWN = "On Intel Arc, Auto starts this build with plain deco
 def qwen4_plain_note(backend: str | None, model_name: str | None = None, vram_mib: float | None = None) -> str:
     """The words of an Auto that starts plain.  CUDA: the experts do not all fit the card (QWEN4_PLAIN).  Intel Arc: the true reason of that build and card: the build does not fit the card with the draft layer
     (QWEN4_SYCL_NOFIT, a named MTP is not started either), or it fits and plain decoding with lookup is as fast as the draft layer (every Unsloth build, Ultra: QWEN4_PLAIN_SYCL), or the card is not known."""
+    if str(backend or "").strip().lower() == "hip":
+        return QWEN4_PLAIN_HIP
     if str(backend or "").strip().lower() != "sycl":
         return QWEN4_PLAIN
     if not vram_mib:
@@ -2054,7 +2148,8 @@ def _host_platform() -> str:
 def qwen4_auto_plain(backend: str | None, model_name: str | None, vram_mib: float | None) -> bool:
     """Does Auto mean no drafter for this Qwen4 build on this card: the build is in qwen4_fit.MTP_AUTO_OFF_BUILDS (Ultra), the engine is CUDA and the card (the ONE card of the start, MiB; None = not known,
     several cards or a shared-memory chip: not known to be short) holds less than the Control's own fit number for the whole build.  Only Auto: Drafting MTP by name always starts the drafter.
-    Intel Arc (sycl) has its own rule (qwen4_fit.mtp_auto_off_build): plain unless the build is a GSQ-RCO build or Compact / Balanced AND the card holds it; a card not known counts as not holding it."""
+    Intel Arc (sycl) has its own rule (qwen4_fit.mtp_auto_off_build): plain unless the build is a GSQ-RCO build or Compact / Balanced AND the card holds it; a card not known counts as not holding it.
+    AMD (hip) too: a .strata tier whose experts spill out of the card is plain (qwen4_fit.HIP_SPILL_PLAIN_WHY)."""
     if str(backend or "").strip().lower() == "sycl":
         try:
             from strata_control import qwen4_family, qwen4_fit
@@ -2128,7 +2223,10 @@ def choice_of(mode: Any, *, model_name: str | None = None, family: str | None = 
     klass = class_entry(backend, model_name, archs, args=args, vram_mib=vram_mib)
     if asked == "auto" and klass is not None and klass.drafter == "mtp":
         return "mtp"                                          # this set on this class of card (CLASS_DEFAULTS)
-    return "dflash2" if can_run_dflash2(model_name, family, backend, archs, named=asked == "dflash2", pack=pack) else "mtp"
+    if asked == "auto" and klass is None and auto_mtp_faster(backend, archs, model_name, args=args, vram_mib=vram_mib):
+        return "mtp"                                          # a card where the MTP measured faster than DFlash2 (AUTO_MTP_FASTER, sm_86); a class entry still wins
+    named = asked == "dflash2" or (asked == "auto" and auto_dflash2_named(backend, archs, model_name, family))      # the Coder on a card where Auto is DFlash2 (AUTO_DFLASH2_NAMED)
+    return "dflash2" if can_run_dflash2(model_name, family, backend, archs, named=named, pack=pack) else "mtp"
 
 
 def decide(mode: Any, *, klass: str = "other", model_name: str | None = None, family: str | None = None, data_dir: str | Path | None = None,
@@ -2175,7 +2273,8 @@ def decide(mode: Any, *, klass: str = "other", model_name: str | None = None, fa
     # start never goes without a drafter while one is on disk; not where Auto keeps the MTP because DFlash2 stalls there (AUTO_MTP, gfx1201)
     # (and never as the stand-in for a chosen MTP either: owner 11-15, a chosen drafter stays chosen and its fallback must be safe on the card; DFlash2 named by
     # itself is the person's own choice and is not looked at here)
-    runnable = can_run_dflash2(model_name, family, backend, archs, named=asked == "dflash2", pack=pack) and not (asked != "dflash2" and auto_mtp_only(backend, archs))
+    runnable = can_run_dflash2(model_name, family, backend, archs, named=asked == "dflash2" or (asked == "auto" and auto_dflash2_named(backend, archs, model_name, family)),
+                               pack=pack) and not (asked != "dflash2" and auto_mtp_only(backend, archs))
     if asked != "dflash2" and str(backend or "").strip().lower() != "metal" and canonical_pack(args):
         runnable = False                            # #7090: not a stand-in on a canonical pack either (the engine refuses it: "it needs a native pack"); the start goes without a drafter, and the safety net fetches the MTP
 
@@ -2269,7 +2368,7 @@ def needs_mtp(mode: Any, *, klass: str = "other", model_name: str | None = None,
 DRAFT_FLAGS = {"--draft": True, "--draft-model": True, "--draft-conf": True, "--draft-mtp-spec": True, "--draft-fallback": True, "--draft-cap": True,
                "--draft-rule": True, "--draft-mtp-min-p": True, "--draft-tap": True}
 #: The engine options of the MTP layer; none of them goes with DFlash2 (``--mtp-max-t`` is left: DFlash2 reads it too).
-MTP_ONLY_FLAGS = {"--mtp": True, "--mtp-q4": True, "--mtp-hnorm": True, "--mtp-window": True, "--mtp-draft-vocab": True, "--spec-min-p": True, "--batch-mtp": False}
+MTP_ONLY_FLAGS = {"--mtp": True, "--mtp-q4": True, "--mtp-hnorm": True, "--mtp-window": True, "--mtp-draft-vocab": True, "--spec-min-p": True, "--spec-long-ctx": True, "--batch-mtp": False}
 
 
 def _strip(args: list[Any], table: dict[str, bool]) -> list[str]:
@@ -2303,6 +2402,11 @@ def data_dir_of(args: list[Any]) -> Path | None:
             path = Path(items[items.index(flag) + 1])
             if flag == "--mtp" and path.name.isdigit():
                 continue
+            if flag == "--pack" and path.name == "pack" and len(path.parents) > 1 and path.parents[1].name in ("metal", "main"):
+                # a .strata tier's converted files (qwen4_family.metal_paths / main_paths): <data>/models/<family>/<metal|main>/<tier>/pack, not <data>/packs/<tag>
+                for parent in path.parents:
+                    if parent.name.lower() == "models" and parent.parent != parent:
+                        return parent.parent
             return path.parents[up - 1] if len(path.parents) >= up else None
     for flag in ("--model", "--native", "--ple-gguf"):
         if flag in items and items.index(flag) + 1 < len(items):
@@ -2441,7 +2545,8 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
         fit = file_fit(args, data_dir, pack=named_pack) if family is None and not _EXCLUDED_NAME.search(str(name or "")) else ""
         if fit == "fits":
             name = known_name_of_file(args) or FILE_FITS_AS        # a file that is exactly a known set gets that set's table entry; any other the general defaults
-    if not supported_model(name, family, named=normalize(cfg.get("drafting")) == "dflash2", pack=named_pack):     # another model: its drafting is not this choice's business (Swift, NVFP4, Qwen3.6, the Coder under Auto...)
+    named = normalize(cfg.get("drafting")) == "dflash2" or (normalize(cfg.get("drafting")) == "auto" and auto_dflash2_named(backend, archs, name, family))     # the Coder under Auto on an AUTO_DFLASH2_NAMED card
+    if not supported_model(name, family, named=named, pack=named_pack):     # another model: its drafting is not this choice's business (Swift, NVFP4, Qwen3.6, the Coder under Auto elsewhere...)
         asked = normalize(cfg.get("drafting"))
         if asked == "off" or cfg.get("mtp") is False:            # no drafter for this model (its draft layer is off, or a feed model whose entry says drafter: none): say so, start none
             # "mtp": false: the server's own draft-layer step takes the layer out (and says so); "drafting": "off" alone: taken out here

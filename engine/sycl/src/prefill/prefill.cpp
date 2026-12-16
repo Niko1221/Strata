@@ -10,6 +10,7 @@
 #include "strata/prefill/bmg_gate_up.hpp"
 #endif
 #include "strata/prefill/esimd_moe.hpp"
+#include "strata/prefill/kq_group.hpp"
 #include "strata/prefill_copy_queue.hpp"
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/prefill/prefill.hpp"
@@ -373,8 +374,29 @@ inline int stage_slots() {
     return (strata::prefill::xmx::mode() == 2 || i8) ? STAGE + strata::prefill::xmx::kMaxGroup : STAGE;
 }
 constexpr int DQ = 2;              // dequantized-expert ring (FP16 gate/up + down)
+// 0.2.32 (the kquants on Battlemage, include/strata/prefill/kq_group.hpp): the layers with a Q2_K / Q3_K matrix or Q2_0 gate/up run the grouped
+// product of STRATA_PF_XMX=1 while STRATA_PF_XMX is unset.  The device / binary / switch part, once per process; the pack part per call (the
+// expert layout is loaded before the prompt path is priced or carved).
+inline bool kq_group_gate() {
+    static const bool v = [] {
+        const char* e = std::getenv("STRATA_PF_KQ_GROUP");
+        const bool battlemage =
+            strata::intel_gpu_gen(strata::q_of(nullptr)->get_device()) == strata::IntelGpuGen::Battlemage;
+        // on by default only where Gemm::f16 is the engine's own XMX kernel (no oneMKL: the Windows build); STRATA_PF_KQ_GROUP=1 / 0 decide
+        return strata::prefill::kq_group::gate(battlemage, strata::prefill::xmx::sg16_built(), strata::prefill::xmx::mode(),
+                                               strata::prefill::kq_group::env_value(e), strata::prefill::kq_group::gemm_own_xmx_build());
+    }();
+    return v;
+}
+inline bool kq_group_pack() {
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    return lay.native && strata::prefill::kq_group::any_layer_in_scope(lay.fmt);
+}
 // A770 port: STRATA_PF_XMX=1 dequantizes a whole group of experts, then one grouped XMX launch per product
-inline int dq_slots() { return strata::prefill::xmx::mode() == 1 ? strata::prefill::xmx::kMaxGroup : DQ; }
+inline int dq_slots() {
+    return strata::prefill::kq_group::slots(strata::prefill::xmx::mode(), kq_group_gate(), kq_group_gate() && kq_group_pack(),
+                                            strata::prefill::xmx::kMaxGroup, DQ);
+}
 // The BF16-weight projections (hyper-connection, SSM alpha/beta, indexer, router, shared gate, PLE key/value) take
 // BF16 activations here and FP32 ones in decode. STRATA_PREFILL_BF16X2=1 adds each activation's BF16 remainder as a
 // second GEMM (Y = W.hi + W.lo, ~16 mantissa bits): a router that picks its top 10 from the same x decode would.
@@ -952,6 +974,7 @@ struct Prefill::Impl {
 #endif
     uint16_t* dq_gu[strata::prefill::xmx::kMaxGroup] = {};
     uint16_t* dq_d[strata::prefill::xmx::kMaxGroup] = {};
+    int n_dq = 0;                            // the dequantized-expert slots carved (dq_slots() at carve time)
     uint8_t* stage_dev[RING_MAX] = {};
     int ring = STAGE;                        // the slots of this layout's ring (ring_slots)
     // this layout's GU, H and Xq are the fused path's (moe_bufs' `fused`), so a layer that runs MMQ or the FP16 path may
@@ -1959,7 +1982,8 @@ bool Prefill::carve(size_t T, void* alloc) {
         }
         if (base == nullptr) ok = false;
     }
-    for (int i = 0; i < dq_slots(); ++i) { m.dq_gu[i] = o.take<uint16_t>(kFF2 * kEmbd, ok); m.dq_d[i] = o.take<uint16_t>(kEmbd * kFF, ok); }
+    m.n_dq = dq_slots();
+    for (int i = 0; i < m.n_dq; ++i) { m.dq_gu[i] = o.take<uint16_t>(kFF2 * kEmbd, ok); m.dq_d[i] = o.take<uint16_t>(kEmbd * kFF, ok); }
     if (mmq_plan().any) {
         const MmqPlan& mp = mmq_plan();
         m.ids_identity = o.take<int32_t>(T * K, ok);
@@ -5806,8 +5830,14 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                                 }
                                 flush_f16();
                             }
-                            const bool xmx_on = strata::prefill::xmx::mode() == 1;
-                            const int q = (int) (j % (size_t) dq_slots());
+                            // the slots this stage carved (dq_slots() at carve time): 2, or a group of 16 (STRATA_PF_XMX=1, or a kquants pack
+                            // on Battlemage, kq_group.hpp).  A kquants layer in scope takes the grouped product only when the group was carved.
+                            const int nslots = m.n_dq > 0 ? m.n_dq : DQ;
+                            const bool kq_grouped = lay.native && nslots == strata::prefill::xmx::kMaxGroup &&
+                                strata::prefill::kq_group::grouped(kq_group_gate(), lay.fmt[(size_t) l].gu_type, lay.fmt[(size_t) l].d_type,
+                                                                   lay.fmt[(size_t) l].n_embd);
+                            const bool xmx_on = strata::prefill::xmx::mode() == 1 || kq_grouped;
+                            const int q = (int) (j % (size_t) nslots);
                             if (lay.native) {
                                 // plan v0.3 P6: a native pack's layer, dequantized by llama.cpp's own formulas
                                 const auto& f = lay.fmt[(size_t) l];
@@ -5834,11 +5864,13 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                             if (xmx_on) {
                                 if (static bool said = false; !said) {
                                     said = true;
-                                    std::fprintf(stderr, "strata: prompt experts on the grouped XMX GEMM (STRATA_PF_XMX=1)\n");
+                                    std::fprintf(stderr, kq_grouped && strata::prefill::xmx::mode() != 1
+                                        ? "strata: the kquants' Q2_K / Q3_K / Q2_0 expert layers on the grouped XMX GEMM (STRATA_PF_KQ_GROUP=0: one expert at a time)\n"
+                                        : "strata: prompt experts on the grouped XMX GEMM (STRATA_PF_XMX=1)\n");
                                 }
                                 // A770 port: the group's experts sit in dq slots 0..q, their rows back to back from
                                 // the first one's (the order is by id and so are the offsets)
-                                if (q + 1 < dq_slots() && j + 1 < order.size()) return true;
+                                if (q + 1 < nslots && j + 1 < order.size()) return true;
                                 const size_t j0 = j - (size_t) q;
                                 const int ng = q + 1;
                                 int32_t gc[strata::prefill::xmx::kMaxGroup];
