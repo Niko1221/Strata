@@ -51,6 +51,17 @@ class IntelCardsAreToldByName(unittest.TestCase):
         for driver, devid in (("i915", "4680"), ("i915", "a7a0"), ("xe", "7d55"), ("i915", "zz"), ("", "")):
             self.assertEqual(k(driver, devid), "intel_igpu", (driver, devid))
 
+    def test_windows_battlemage_uses_pci_identity(self):
+        from strata_control import engine_component
+
+        adapters = [
+            {"vendor": "8086", "name": "Intel Arc Pro B70", "device": 0xE223},
+            {"vendor": "8086", "name": "Intel Arc B390", "device": 0xB080},
+        ]
+        with mock.patch.object(drafting.os, "name", "nt"), \
+             mock.patch.object(engine_component, "windows_display_adapters", return_value=adapters):
+            self.assertEqual(drafting.sycl_archs_present(), ["arc_b", "intel_igpu"])
+
     def test_a_series_is_tested_and_the_rest_is_not(self):
         h = drafting.hardware_support
         self.assertEqual(h("sycl", ["arc_a"]), drafting.Support(True, "tested", drafting.LINE_TESTED))

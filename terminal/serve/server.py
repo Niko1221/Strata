@@ -2207,6 +2207,8 @@ class StrataEngine:
         if self.slot_read and self._several_chats():        # its next turn is read in this slot: it stays
             return False
         with self.slot_cv:
+            if self.info.get("batch_shared_kv") == 1 and self.admitting:
+                return False  # completing a slot releases its KV reservation for a waiting admission
             return sum(1 for b in self.slot_busy if b) == 1 and self.waiting == 0
 
     # INFO slot_read=1: the engine reads the next turn of a conversation in the slot that holds it - no copy to its
@@ -2294,6 +2296,31 @@ class StrataEngine:
         """#656: someone waits for the control lines with a prompt under half this one's: worth giving way to."""
         with self.slot_cv:
             return any(e[0] * 2 <= plen for e in self.wait_lens)
+
+    def _wait_for_shared_kv(self, peers, cancel, born, deadline):
+        """Wait until an admission's competing batch slot releases its KV reservation."""
+        started = beat = time.monotonic()
+        try:
+            while not cancel.is_set():
+                with self.slot_cv:
+                    if self.gen != born or not self.alive():
+                        raise EngineDied("the engine stopped while this request waited for shared KV")
+                    if any(not self.slot_busy[b] or self.slot_live[b] is not peer for b, peer in peers.items()):
+                        return True
+                    left = deadline - time.monotonic() if deadline is not None else 0.5
+                    if left <= 0:
+                        raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                    self.slot_cv.wait(timeout=min(0.5, left))
+                if time.monotonic() - beat >= 10.0:
+                    beat = time.monotonic()
+                    yield None
+            return False
+        finally:
+            with self.slot_cv:
+                self.admitting = max(0, self.admitting - 1)
+            if os.environ.get("STRATA_SYCL_BATCH_PROFILE") == "1":
+                elapsed_ms = (time.monotonic() - started) * 1000
+                print(f"[strata] batch profile: kv_wait_ms={elapsed_ms:.3f}", flush=True)
 
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
         """--batch.  Alone (no slot busy, nobody waiting): the solo path (GEN, with drafts: the fastest stream)
@@ -2398,7 +2425,8 @@ class StrataEngine:
                 if getattr(self, "inkling_engine", False) and self.batch > 1:
                     solo = alone and left > 1 and not embeddings and self._inkling_route(prompt) == 0
                 else:
-                    solo = pictures or (alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt)))
+                    shared_kv = self.info.get("batch_shared_kv") == 1
+                    solo = pictures or (alone and left > 1 and (shared_kv or not (not embeddings and self._turn_in_slot(prompt))))
                 if solo:
                     if getattr(self, "inkling_engine", False) and self.batch:
                         if (self.batch == 1 and not self._side_note_said and len(self.slot_held[0]) >= self.SIDE_REQUEST_MIN
@@ -2559,6 +2587,12 @@ class StrataEngine:
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
                     if deadline is not None and time.monotonic() >= deadline:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                    kv_peers = {}
+                    if self.info.get("batch_shared_kv") == 1:
+                        with self.slot_cv:
+                            kv_peers = {b: peer for b, peer in enumerate(self.slot_live)
+                                        if b != slot and peer is not None and self.slot_busy[b]}
+                    held_before, prompt_before = self.slot_held[slot], self.slot_prompt[slot]
                     self.slot_live[slot] = live
                     self._last_done = None                  # (#879: this admission's DONE decides below)
                     if COALESCE_PREFILL > 1 and not embeddings:
@@ -2602,6 +2636,30 @@ class StrataEngine:
                                 note_progress()
                                 yield None
                     except ValueError as e:
+                        if (kv_peers and self._ctl_erred and
+                            str(e).startswith("shared KV capacity exhausted for this request")):
+                            # The engine refused before touching this slot. Give back the control
+                            # lines and the claim so the live requests can finish or return to solo.
+                            phase, admission_pending = "none", False
+                            self._ctl_erred = False
+                            with self.slot_cv:
+                                if self.gen != born:
+                                    raise EngineDied("the engine restarted while this request was admitted")
+                                self.slot_held[slot], self.slot_prompt[slot] = held_before, prompt_before
+                                self.slot_live[slot] = None
+                                self.slot_busy[slot] = False
+                                self.slot_claims.discard(slot)
+                                self.admitting += 1
+                                self.slot_cv.notify_all()
+                            slot = None
+                            self.ctl.release()
+                            holding = False
+                            if deadline is not None:
+                                cancel._strata_queue_deadline = deadline
+                            print(f"[strata] parallel: waiting for shared KV capacity ({e})", flush=True)
+                            if not (yield from self._wait_for_shared_kv(kv_peers, cancel, born, deadline)):
+                                return
+                            break
                         # #1994: the engine says this slot is not free (its view and ours differ for a moment, or a
                         # slot it still holds).  That is not the request's fault and nothing was read: park the slot
                         # for a moment (busy here too), and wait for another one - never a 400 for the conversation.
@@ -2635,6 +2693,8 @@ class StrataEngine:
                         yielded_legs.append(self.last)
                         continue                            # gave way: again once the shorter request is in
                     break
+                if not holding:
+                    continue                         # shared KV admission will retry from the control queue
                 self.ctl.release()
                 holding = False
                 if not cont:
@@ -2687,14 +2747,18 @@ class StrataEngine:
                             self.slot_held[slot] = []
                             raise EngineNonFinite("the engine's logits became non-finite (#879)")
                         self._raise_if_closed_under(f[3] if len(f) > 3 else None, cancel)   # #6055
-                        if (going_solo and f[3:4] == ["cancel"] and not cancel.is_set() and len(out) < int(max_new)
+                        kv_yield = f[3:4] == ["kv_yield"]
+                        if ((kv_yield or (going_solo and f[3:4] == ["cancel"]))
+                                and not cancel.is_set() and len(out) < int(max_new)
                                 and not (out and out[-1] in self.batch_eos_ids)):
-                            # the solo path continues it: the engine copies the slot's sessions back (all but the
-                            # last token are in them) and decodes with MTP drafts again
-                            carry_leg(carry, self.last)         # #1869: the solo path's DONE replaces these figures
+                            carry_leg(carry, self.last)
                             self.slot_live[slot] = None
                             self.slot_used[slot] = time.time()
                             with self.slot_cv:
+                                peers = ({b: peer for b, peer in enumerate(self.slot_live)
+                                          if self.slot_busy[b] and peer is not None} if kv_yield else {})
+                                if peers:
+                                    self.admitting += 1
                                 self.slot_busy[slot] = False
                                 self.slot_claims.discard(slot)
                                 self.slot_cv.notify_all()
@@ -2702,8 +2766,13 @@ class StrataEngine:
                             if reused0 is None:
                                 reused0 = (self.last or {}).get("reused")
                             prompt, left = list(ids) + out, int(max_new) - len(out)
-                            solo_again += 1
-                            btrace("back to the solo path")
+                            if kv_yield:
+                                btrace("continuing after the shared KV lease")
+                                if peers and not (yield from self._wait_for_shared_kv(peers, cancel, born, None)):
+                                    return
+                            else:
+                                solo_again += 1
+                                btrace("back to the solo path")
                             break
                         return
         finally:

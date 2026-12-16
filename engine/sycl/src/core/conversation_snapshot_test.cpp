@@ -1,7 +1,7 @@
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
-#include "strata/core/conversation_snapshot.hpp"
+#include "strata/core/shared_kv_park.hpp"
 #include "strata/core/conversation_file.hpp"
 #include "strata/kernels/kv_q4.hpp"
 
@@ -348,6 +348,99 @@ void full_session(int fmt, int mode, int experts) {
 }
 }
 
+static void shared_park() {
+    Fixture fixture(kKvInt8, 0);
+    auto& g = fixture.g;
+    g.n_layers = g.qsa_interval;
+    g.ssm_state_size = 2;
+    g.ssm_v_heads = 2;
+    g.ssm_conv_channels = 8;
+    SessionState ss;
+    ss.max_cells = fixture.state.max_cells;
+    ss.qsa_states = &fixture.state;
+    ss.layer_hi = g.n_layers;
+    ss.gdn_alloc = g.n_gdn_layers();
+    ss.qsa_alloc = g.n_qsa_layers();
+    std::string error;
+    ConversationStateSizes sizes;
+    check(conversation_state_sizes(g, sizes, error), "shared snapshot geometry");
+    fixture.alloc(ss.gdn_state, sizes.gdn);
+    fixture.alloc(ss.ple_hist, sizes.ple);
+    fixture.alloc(fixture.state.idx_tail, sizes.tail);
+    fixture.alloc(fixture.state.idx_dead, sizes.dead);
+    fixture.alloc(fixture.state.idx_block_pos, sizes.block_pos);
+
+    fixture.fill(29);
+    auto& queue = dpct::get_in_order_queue();
+    queue.memset(ss.gdn_state, 41, sizes.gdn);
+    queue.memset(ss.ple_hist, 43, sizes.ple);
+    queue.memset(fixture.state.idx_tail, 47, sizes.tail);
+    queue.memset(fixture.state.idx_dead, 53, sizes.dead);
+    queue.memset(fixture.state.idx_block_pos, 0, sizes.block_pos);
+    auto arena = std::make_shared<SharedKvArena>(g, 96, queue);
+    arena->pages.version.resize(arena->pages.total_pages);
+    arena->pages.track_versions = true;
+    arena->share_checkpoint_state = true;
+    ss.shared_kv = std::make_unique<SharedKvSlot>(arena, arena->pages.total_pages);
+    auto& slot = *ss.shared_kv;
+    fixture.alloc(slot.device_table, slot.table.size() * sizeof(int32_t));
+    auto& state = fixture.state;
+    state.shared_kv = &slot;
+    state.k_q = reinterpret_cast<int8_t*>(arena->array(0, 0));
+    state.v_q = reinterpret_cast<int8_t*>(arena->array(0, 1));
+    state.k_scale = reinterpret_cast<uint16_t*>(arena->array(0, 2));
+    state.v_scale = reinterpret_cast<uint16_t*>(arena->array(0, 3));
+
+    const int64_t page = arena->pages.page_size;
+    const int64_t prefix = 2 * page;
+    std::vector<int32_t> ids(prefix, 17);
+    const std::vector<ConversationImageKey> images;
+    const std::vector<ConversationCheckpoint> checkpoints;
+    const ConversationView view{ids, images, checkpoints, true};
+    check(slot.prepare(0, prefix, queue, error), "reserve shared prefix");
+    check(slot.prepare(prefix, page, queue, error), "reserve first suffix page");
+    SharedKvSlot gap(arena, arena->pages.total_pages);
+    fixture.alloc(gap.device_table, gap.table.size() * sizeof(int32_t));
+    check(gap.prepare(0, page, queue, error), "reserve a different physical page to fragment the source");
+    check(slot.prepare(prefix + page, 2 * page, queue, error), "extend fragmented suffix");
+    for (size_t part = 0; part < arena->page_bytes.size(); ++part)
+        for (int64_t p = 0; p < slot.active; ++p)
+            queue.memset(arena->array(0, part) + slot.table[p] * arena->page_bytes[part],
+                         11 + part + 5 * p, arena->page_bytes[part]);
+    queue.wait_and_throw();
+
+    SavedConversation donor, synchronous, borrowed;
+    const QsaState* no_draft = nullptr;
+    check(conversation_snapshot_save(donor, view, ss, g, no_draft, error), "save parent prefix");
+    // Place the cut inside a payload segment and copy a fragmented suffix.
+    ids.resize(4 * page + 1, 22);
+    check(conversation_snapshot_save(synchronous, view, ss, g, no_draft, error), "save full fragmented branch");
+    size_t reused = 0;
+    check(conversation_snapshot_save(borrowed, view, ss, g, no_draft, error,
+                                     shared_kv_park_prefix(donor.kv, prefix), &reused), "save borrowed prefix");
+    check(reused != 0 && equal(synchronous.kv.front(), borrowed.kv.front()), "borrowed image is byte-identical");
+    const ConversationCheckpoint retained = donor.live;
+    check(retained.shared_gdn && retained.shared_gdn == donor.live.shared_gdn &&
+          retained.gdn_bytes() == synchronous.live.gdn_bytes(), "immutable GDN checkpoint survives a branch copy");
+
+    const int32_t old = slot.table[prefix / page];
+    const auto version = arena->pages.version[old];
+    sycl::queue copy(queue.get_context(), queue.get_device(), sycl::property::queue::in_order{});
+    SharedKvPark park(slot, copy, ids.size(), prefix, error);
+    check(park.valid() && shared_kv_park_submit(park, view, ss, g, shared_kv_park_prefix(donor.kv, prefix), error),
+          "queue asynchronous snapshot with a shared prefix");
+    check(slot.prepare(prefix + 1, 1, queue, error), "overwrite the leased page via CoW");
+    check(slot.table[prefix / page] != old && arena->pages.version[old] == version,
+          "snapshot lease preserves the old physical page");
+    queue.memset(ss.gdn_state, 0x55, sizes.gdn);
+    queue.memset(state.idx_pooled, 0x55, fixture.sizes[4]).wait_and_throw();
+    slot.truncate(0, queue);
+    check(park.work.get(), "join asynchronous snapshot");
+    check(equal(synchronous.kv.front(), park.image.kv.front()) && synchronous.live.gdn_bytes() == park.image.live.gdn_bytes() &&
+          park.reused_bytes != 0 && park.copied_bytes != 0,
+          "async snapshot preserves KV and pooled rows after overwrite");
+}
+
 int main() {
     int devices=0;
     if (DPCT_CHECK_ERROR(devices = dpct::device_count()) != 0 ||
@@ -464,5 +557,6 @@ int main() {
     for (int fmt : {kKvF16,kKvInt8,kKvQ4}) for (int mode : {0,1}) for (int experts : {256,512})
         full_session(fmt,mode,experts);
     for (int experts : {256,512}) full_session(3,0,experts);
+    shared_park();
     std::printf("conversation_snapshot_test: %d checks passed\n",checks);
 }

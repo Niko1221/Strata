@@ -44,13 +44,24 @@
 #include <functional>
 
 #include "strata/core/vmm.hpp"
+#ifdef STRATA_USE_SYCL
+#include <memory>
+#else
 #include "strata/core/shared_kv_pool.hpp"
+#endif
 #include <cstdlib>
 #include <cstddef>
 #include <cstdint>
 #include <string>
 
 namespace strata::core {
+#ifdef STRATA_USE_SYCL
+// SYCL owns its slot arena. The common entry points also declare the
+// CUDA binding type so they can reject a CUDA pool on this backend.
+struct SharedKvArena;
+struct SharedKvBinding;
+struct SharedKvSlot;
+#endif
 
 /// Select pinned CUDA BF16/F32 projections for SSM gates, routing and the sparse indexer.
 /// Configure before session capture; captured graphs retain the selected implementation.
@@ -209,6 +220,10 @@ bool layer_shared_early();
 /// shorter than the sequence would have `rope_neox_apply` read past it, which is a wrong rotation rather than a
 /// fault.
 struct QsaState {
+#ifdef STRATA_USE_SYCL
+    SharedKvSlot* shared_kv = nullptr;
+    int64_t shared_kv_layer = 0;
+#endif
     uint16_t* k_pool = nullptr;      ///< [page][kv_head][page_size][head_dim] fp16 (null in INT8 mode)
     uint16_t* v_pool = nullptr;
     /// Plan v0.3 P7: INT8 KV (qsa_set_kv_int8). Codes [page][kv_head][page_size][head_dim], one FP16 scale per 64.
@@ -241,9 +256,11 @@ struct QsaState {
     /// The elastic K/V (qsa_set_kv_elastic): this state's pools are in a VMM range mapped only as far as the
     /// context needs - its index in layer.cpp's registry; -1: carved from the arena as before.
     int32_t kv_elastic = -1;
+#ifndef STRATA_USE_SYCL
     /// S10 Shared Paged KV Pool (#9057): non-null when this state shares physical pages from a SharedKvArena.
     std::shared_ptr<SharedKvBinding> shared_kv;
     int32_t shared_kv_layer_idx = -1;
+#endif
     strata::kernels::KvHostPools host;
     // The device aliases in `host` are not necessarily CPU addresses.  These
     // bounds identify the allocation from which those aliases were carved.

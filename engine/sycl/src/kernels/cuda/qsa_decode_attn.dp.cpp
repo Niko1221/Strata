@@ -7,10 +7,14 @@
 #include "strata/core/geometry.hpp"
 #include <dpct/dpct.hpp>
 #include "strata/sycl_queue.hpp"
+#include "../../qwen4_bmg.hpp"
+#include "../qwen4_output_prefetch.hpp"
+#include <type_traits>
 #include "strata/workload_trace.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/qsa_decode_attn_multi.hpp"
 #include "strata/kernels/kv_q8.hpp"
+#include "strata/kernels/q8_1_finite.hpp"
 #include "strata/kernels/kv_q4.hpp"
 
 #include <cfloat>
@@ -719,6 +723,7 @@ __dpct_inline__ QsaMergeGroupPartial qsa_merge_group_partial(
 }
 
 constexpr int QsaMergeGroupChunks = 32;
+constexpr int QsaMergeHeads = strata::core::kCompiledGeometry.n_head;
 class QsaMergeTwoStageOriginal;
 class QsaMergeTwoStagePartial;
 class QsaMergeTwoStageFinal;
@@ -728,7 +733,7 @@ void launch_qsa_merge_two_stage_original(const float* part_acc,
     sycl::queue* queue) {
     auto props = sycl::ext::oneapi::experimental::properties{};
     queue->parallel_for<QsaMergeTwoStageOriginal>(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, size_t(24) * THREADS),
+        sycl::nd_range<3>(sycl::range<3>(1, 1, size_t(QsaMergeHeads) * THREADS),
                           sycl::range<3>(1, 1, THREADS)), props,
         [=](sycl::nd_item<3>) {
             attn_merge_kernel(part_acc, part_m, part_l, n_chunks, out, 0);
@@ -739,12 +744,10 @@ void launch_qsa_merge_two_stage_partial(const float* part_acc,
     const float* part_m, const float* part_l, int n_chunks,
     float* group_acc, float* group_m, float* group_l, int n_groups,
     float* out, sycl::queue* queue) {
-    // Flash-Next's 24-head shape only (the caller's shape check `n_head == 24` keeps every other geometry off this path);
-    // the kernel itself indexes by G, so the assert no longer stops a q4_* build.
     static_assert(HD == 256 && THREADS == 256);
     auto props = sycl::ext::oneapi::experimental::properties{};
     queue->parallel_for<QsaMergeTwoStagePartial>(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, size_t(24) * n_groups * THREADS),
+        sycl::nd_range<3>(sycl::range<3>(1, 1, size_t(QsaMergeHeads) * n_groups * THREADS),
                           sycl::range<3>(1, 1, THREADS)), props,
         [=](sycl::nd_item<3> item) {
             const size_t index = item.get_group(2);
@@ -763,7 +766,7 @@ void launch_qsa_merge_two_stage_partial(const float* part_acc,
     // The caller's in-order queue/capture supplies the inter-kernel dependency.
     // No new wait/event/node API, SLM or global barrier is introduced here.
     queue->parallel_for<QsaMergeTwoStageFinal>(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, size_t(24) * THREADS),
+        sycl::nd_range<3>(sycl::range<3>(1, 1, size_t(QsaMergeHeads) * THREADS),
                           sycl::range<3>(1, 1, THREADS)), props,
         [=](sycl::nd_item<3>) {
             attn_merge_kernel(group_acc, group_m, group_l, n_groups, out, 0);
@@ -969,36 +972,41 @@ bool qsa_chunk_down_supported(int64_t cap, int64_t n_q, const QsaShapes& s, void
         const char* v = std::getenv("STRATA_SYCL_QSA_CHUNK_DOWN");
         return !v || v[0] == '1';
     }();
-    const bool batch = n_q >= 1 && n_q <= 6;
+    const bool wide = strata::qwen4_bmg::qsa();
+    const bool wide_bmg = wide && G == 8 && s.n_head == 16 && cap == 2051 &&
+                          (n_q == 7 || n_q == 8);
+    const bool batch = (n_q >= 1 && n_q <= 6) || wide_bmg;
     const bool shape = (cap == 2051 && (batch || n_q == 32)) || (cap == 32768 && batch);
-    return enabled && shape && s.n_head == 24 && s.n_head_kv == 2 && s.page_size == 4 &&
-        strata::intel_gpu_gen(strata::q_of(stream)->get_device()) == strata::IntelGpuGen::Battlemage;
+    if (!enabled || !shape || s.n_head_kv != 2 || s.page_size != 4) return false;
+    const auto device = strata::q_of(stream)->get_device();
+    if (s.n_head == 16 && G == 8) return wide && strata::qwen4_bmg::verify(device);
+    return s.n_head == 24 && strata::intel_gpu_gen(device) == strata::IntelGpuGen::Battlemage;
 }
 // BEGIN PRIVATE QSA TWO STAGE ENTRY
 uint64_t qsa_merge_two_stage_scratch_floats(int n_chunks) {
-    if (n_chunks <= 0 || n_chunks > INT_MAX / 24)
+    if (n_chunks <= 0 || n_chunks > INT_MAX / QsaMergeHeads)
         throw std::invalid_argument("QSA two-stage scratch arguments");
     const uint64_t n_groups = (uint64_t(n_chunks) + 31) / 32;
-    return n_groups * 24 * (HD + 2) + 64;
+    return n_groups * QsaMergeHeads * (HD + 2) + 64;
 }
 
 void qsa_merge_two_stage_probe(int mode, const float* scratch, int n_chunks,
                                float* group_scratch, float* out, void* stream) {
     if (mode < 0 || mode > 1 || !scratch || !out || !stream || n_chunks <= 0 ||
-        n_chunks > INT_MAX / 24 || (mode == 1 && !group_scratch))
+        n_chunks > INT_MAX / QsaMergeHeads || (mode == 1 && !group_scratch))
         throw std::invalid_argument("QSA two-stage diagnostic arguments");
     auto* queue = strata::q_of(stream);
     if (!queue->is_in_order())
         throw std::invalid_argument("QSA two-stage probe requires an in-order queue");
-    const float* part_m = scratch + size_t(n_chunks) * 24 * HD;
-    const float* part_l = part_m + size_t(n_chunks) * 24;
+    const float* part_m = scratch + size_t(n_chunks) * QsaMergeHeads * HD;
+    const float* part_l = part_m + size_t(n_chunks) * QsaMergeHeads;
     if (mode == 0) {
         launch_qsa_merge_two_stage_original(scratch, part_m, part_l, n_chunks, out, queue);
         return;
     }
     const int n_groups = (n_chunks + 31) / 32;
-    float* group_m = group_scratch + size_t(n_groups) * 24 * HD;
-    float* group_l = group_m + size_t(n_groups) * 24;
+    float* group_m = group_scratch + size_t(n_groups) * QsaMergeHeads * HD;
+    float* group_l = group_m + size_t(n_groups) * QsaMergeHeads;
     launch_qsa_merge_two_stage_partial(scratch, part_m, part_l, n_chunks,
                                       group_scratch, group_m, group_l, n_groups, out, queue);
 }
@@ -1776,7 +1784,7 @@ chunk_vector_codes_kernel(const float *__restrict__ q, QsaAttnPools p,
     auto &sq =
         *sycl::ext::oneapi::group_local_memory_for_overwrite<float[G][HD]>(
             sycl::ext::oneapi::this_work_item::get_work_group<
-                3>()); // 12 KB: this KV head's query heads
+                3>()); // this KV head's query heads
     auto &sp =
         *sycl::ext::oneapi::group_local_memory_for_overwrite<float[G][CHUNK]>(
             sycl::ext::oneapi::this_work_item::get_work_group<
@@ -1800,9 +1808,19 @@ chunk_vector_codes_kernel(const float *__restrict__ q, QsaAttnPools p,
         if (t < G) { part_m[slot * G + t] = -FLT_MAX; part_l[slot * G + t] = 0.0f; }
         return;
     }
+    if constexpr (G == WARPS) {
+        // Each subgroup loads one query head. Transpose its 32 vectors
+        // in local memory so adjacent lanes read adjacent banks in QK.
+        static_assert(HD == 32 * 8);
+        sycl::float8 query;
+        __builtin_memcpy(&query, q + (kvh * G) * HD + t * 8, sizeof(query));
 #pragma unroll
-    for (int i = t; i < G * HD; i += THREADS)
-        sq[i / HD][i % HD] = q[(size_t)(kvh * G) * HD + i];
+        for (int j = 0; j < 8; ++j) sq[warp][j * 32 + lane] = query[j];
+    } else {
+#pragma unroll
+        for (int i = t; i < G * HD; i += THREADS)
+            sq[i / HD][i % HD] = q[(size_t)(kvh * G) * HD + i];
+    }
     if (t < CHUNK) {
         long long r = -1;
         if (t < n_here) {
@@ -1814,12 +1832,7 @@ chunk_vector_codes_kernel(const float *__restrict__ q, QsaAttnPools p,
         }
         srow[t] = r;
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
-    item_ct1.barrier();
+    item_ct1.barrier(sycl::access::fence_space::local_space);
     // scores: each warp takes cells warp, warp+8, ...; each lane holds 8 of the 256 dimensions.
     for (int c = warp; c < CHUNK; c += WARPS) {
         if (c >= n_here || srow[c] < 0) {
@@ -1830,10 +1843,15 @@ chunk_vector_codes_kernel(const float *__restrict__ q, QsaAttnPools p,
         private_load8_vector_codes(p, false, srow[c], lane * 8, k8);
 #pragma unroll
         for (int h = 0; h < G; ++h) {
-            const sycl::float4 qa =
-                *reinterpret_cast<const sycl::float4 *>(&sq[h][lane * 8]);
-            const sycl::float4 qb =
-                *reinterpret_cast<const sycl::float4 *>(&sq[h][lane * 8 + 4]);
+            sycl::float4 qa, qb;
+            if constexpr (G == WARPS) {
+                const auto* src = &sq[h][lane];
+                qa = sycl::float4{src[0], src[32], src[64], src[96]};
+                qb = sycl::float4{src[128], src[160], src[192], src[224]};
+            } else {
+                qa = *reinterpret_cast<const sycl::float4*>(&sq[h][lane * 8]);
+                qb = *reinterpret_cast<const sycl::float4*>(&sq[h][lane * 8 + 4]);
+            }
             float s = k8[0] * qa.x() + k8[1] * qa.y() + k8[2] * qa.z() +
                       k8[3] * qa.w() + k8[4] * qb.x() + k8[5] * qb.y() +
                       k8[6] * qb.z() + k8[7] * qb.w();
@@ -1841,12 +1859,7 @@ chunk_vector_codes_kernel(const float *__restrict__ q, QsaAttnPools p,
             if (lane == 0) sp[h][c] = s * scale;
         }
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
-    item_ct1.barrier();
+    item_ct1.barrier(sycl::access::fence_space::local_space);
     // per-head chunk max and exp-sum: warp w handles heads w and w+8.
     for (int h = warp; h < G; h += WARPS) {
         const float a = sp[h][lane], b = sp[h][lane + 32];
@@ -1862,24 +1875,22 @@ chunk_vector_codes_kernel(const float *__restrict__ q, QsaAttnPools p,
         const float l = lane0_sum(ea + eb);
         if (lane == 0) { part_m[slot * G + h] = m; part_l[slot * G + h] = l; }
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
-    item_ct1.barrier();
-    // values: thread t owns dimension t for all 12 heads.
+    item_ct1.barrier(sycl::access::fence_space::local_space);
+    // Thread t owns dimension t for all query heads.
     float acc[G];
 #pragma unroll
     for (int h = 0; h < G; ++h) acc[h] = 0.0f;
     for (int c0 = 0; c0 < n_here; c0 += 8) {
-        long long rows[8]; bool full = c0 + 8 <= n_here;
+        // The entire chunk is initialized. Missing pages and the tail
+        // both have row -1, so a single sign test covers all eight rows.
+        static_assert(CHUNK % 8 == 0);
+        long long rows[8], combined = 0;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            rows[j] = c0 + j < n_here ? srow[c0 + j] : -1;
-            full = full && rows[j] >= 0;
+            rows[j] = srow[c0 + j];
+            combined |= rows[j];
         }
-        if (full) {
+        if (combined >= 0) {
             float values[8];
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
@@ -2688,6 +2699,14 @@ static void launch_normal_qsa_vector(int mode,const float* q,const QsaAttnPools&
         sycl::nd_range<3>(sycl::range<3>(1,nq,size_t(sh.n_head)*THREADS),sycl::range<3>(1,1,THREADS)),props,
         [=](sycl::nd_item<3>){attn_merge_kernel(scratch,pm,pl,chunks,attn,stride);});
 }
+static bool qsa_vector_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_SYCL_QSA_VALUE8_K8_VEC");
+        return !v || v[0] == '1';
+    }();
+    return enabled;
+}
+
 static void launch_qsa_chunk_down(int mode,const float* q,const QsaAttnPools& pools,
     const int32_t* ids,const int32_t* steps,int64_t cap,const QsaShapes& s,
     float* scratch,float* attn,int64_t nq,void* stream){
@@ -2696,11 +2715,13 @@ static void launch_qsa_chunk_down(int mode,const float* q,const QsaAttnPools& po
         qsa_decode_attn_batch(q,pools,ids,steps,cap,s,scratch,attn,nq,stream);return;
     }
     if(nq<=0)return;
-    static const bool vector_enabled = [] {
-        const char* v = std::getenv("STRATA_SYCL_QSA_VALUE8_K8_VEC");
-        return !v || v[0] == '1';
-    }();
-    const bool vector_shape=(cap==2051&&(nq==1||nq==2||nq==3||nq==4||nq==32))||(cap==32768&&nq==1);
+    const bool vector_enabled = qsa_vector_enabled();
+    const bool wide_vector = strata::qwen4_bmg::qsa();
+    const bool vector_shape =
+        (cap == 2051 &&
+         (nq == 1 || nq == 2 || nq == 3 || nq == 4 || nq == 32 ||
+          (wide_vector && G == 8 && s.n_head == 16 && nq >= 5 && nq <= 8))) ||
+        (cap == 32768 && nq == 1);
     if(vector_enabled&&vector_shape){launch_normal_qsa_vector(1,q,pools,ids,steps,cap,s,scratch,attn,nq,stream);return;}
     const int chunks=int((cap+CHUNK-1)/CHUNK);
     const long long stride=qsa_decode_attn_scratch_floats(cap,s);
@@ -2732,10 +2753,7 @@ bool qsa_decode_attn_batch_try_two_stage(const float* q, const QsaAttnPools& poo
         !pools.k_q || !pools.v_q || !pools.k_scale || !pools.v_scale ||
         pools.k_q4 || pools.v_q4 || !qsa_chunk_down_supported(cap, n_q, s, stream))
         return false;
-    static const bool vector_enabled = [] {
-        const char* v = std::getenv("STRATA_SYCL_QSA_VALUE8_K8_VEC");
-        return !v || v[0] == '1';
-    }();
+    const bool vector_enabled = qsa_vector_enabled();
     auto* queue = strata::q_of(stream);
     const int chunks = int((cap + CHUNK - 1) / CHUNK);
     const uint64_t used = qsa_merge_two_stage_scratch_floats(chunks);
@@ -2765,3 +2783,475 @@ void qsa_query_float4_probe(int mode,const float*q,const QsaAttnPools&p,const in
  launch_normal_qsa_vector(1,q,p,ids,steps,cap,sh,scratch,attn,T,stream,secondary);
 }
 }
+
+namespace strata::kernels {
+namespace {
+namespace qwen4_qsa {
+
+struct ImageBlock {
+    sycl::half2 ds;
+    int8_t qs[32];
+};
+static_assert(sizeof(ImageBlock) == 36);
+
+constexpr int heads = 16;
+constexpr int pitch = CHUNK + 4;
+constexpr int per_kv = 8;
+constexpr int chunks = 33;
+constexpr int capacity = 2051;
+static_assert((capacity + CHUNK - 1) / CHUNK == chunks && HD == 256);
+
+// Each subgroup owns 32 output channels. Fetch the first 32 chunk maxima
+// in parallel. Keep the original serial FMA order for both weighted sums.
+void merge(sycl::queue* q, const float* scratch, long long stride, const float* query_gate,
+           int tokens, ImageBlock* output) {
+    q->parallel_for(sycl::nd_range<1>{size_t(tokens) * heads * HD, 128},
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const auto sg = it.get_sub_group();
+            const int i = it.get_global_linear_id(), lane = i % 32;
+            const int t = i / (heads * HD), h = i / HD % heads, column = i % HD;
+            const int base = (h / per_kv) * per_kv * chunks + h % per_kv;
+            const auto* row = scratch + t * stride;
+            const auto* partial = row + base * HD + column;
+            const auto* maxima = row + chunks * heads * HD + base;
+            const auto* sums = maxima + heads * chunks;
+            const float gate = query_gate[(i / HD * 2 + 1) * HD + column];
+            const float m = maxima[lane * per_kv], l = sums[lane * per_kv];
+            const float last = maxima[32 * per_kv];
+            float peak = sycl::fmax(m, last);
+#pragma unroll
+            for (int step = 16; step; step /= 2)
+                peak = sycl::fmax(peak, sycl::permute_group_by_xor(sg, peak, step));
+            const float weight = sycl::native::exp(m - peak);
+            float numerator = 0.f, denominator = 0.f;
+            if (sycl::all_of_group(sg, m != -FLT_MAX)) {
+#pragma unroll
+                for (int j = 0; j < 32; ++j) {
+                    const float w = sycl::group_broadcast(sg, weight, j);
+                    denominator = sycl::fma(sycl::group_broadcast(sg, l, j), w, denominator);
+                    numerator = sycl::fma(partial[j * per_kv * HD], w, numerator);
+                }
+            } else {
+                // Inactive chunks only publish their maximum and sum.
+                for (int j = 0; j < 32; ++j) {
+                    if (maxima[j * per_kv] == -FLT_MAX) continue;
+                    const float w = sycl::native::exp(maxima[j * per_kv] - peak);
+                    denominator = sycl::fma(sums[j * per_kv], w, denominator);
+                    numerator = sycl::fma(partial[j * per_kv * HD], w, numerator);
+                }
+            }
+            if (last != -FLT_MAX) {
+                const float w = sycl::native::exp(last - peak);
+                denominator = sycl::fma(sums[32 * per_kv], w, denominator);
+                numerator = sycl::fma(partial[32 * per_kv * HD], w, numerator);
+            }
+            float x = denominator > 0.f ? numerator / denominator : 0.f;
+            x *= 1.f / (1.f + sycl::native::exp(-gate));
+            float maximum = sycl::fabs(x), sum = x;
+#pragma unroll
+            for (int j = 16; j; j /= 2) {
+                maximum = sycl::fmax(maximum, sycl::permute_group_by_xor(sg, maximum, j));
+                sum += sycl::permute_group_by_xor(sg, sum, j);
+            }
+            const float d = q8_1_finite(maximum / 127.f);
+            auto& block = output[i / 32];
+            if (!lane) block.ds = q8_1_ds(d, sum);
+            block.qs[lane] = q8_1_quant(x, d, maximum);
+        });
+}
+
+// A subgroup shares eight queries across two keys. Each shuffle
+// exchanges one head/key bit for the next bit of the original reduction
+// tree, so the 16, 8, 4, 2, 1 sequence of FP32 additions is unchanged.
+inline void score_pairs(sycl::sub_group sg, const QsaAttnPools& pool, const int64_t* rows,
+                        const sycl::float4* query, float* scores, int count) {
+    const int lane = sg.get_local_linear_id();
+    for (int c = 2 * sg.get_group_linear_id(); c < CHUNK; c += 16) {
+        if (c >= count) {
+            if (lane < per_kv) scores[lane * pitch + c] = scores[lane * pitch + c + 1] = -FLT_MAX;
+            continue;
+        }
+        float keys[2][8]{};
+#pragma unroll
+        for (int j = 0; j < 2; ++j)
+            if (rows[c + j] >= 0) private_load8_vector_codes(pool, false, rows[c + j], lane * 8, keys[j]);
+        float sums[2 * per_kv];
+#pragma unroll
+        for (int h = 0; h < per_kv; ++h) {
+            sycl::float4 a, b;
+            __builtin_memcpy(&a, query + 64 * h + lane, sizeof(a));
+            __builtin_memcpy(&b, query + 64 * h + 32 + lane, sizeof(b));
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const auto* k = keys[j];
+                sums[2 * h + j] = k[0] * a.x() + k[1] * a.y() + k[2] * a.z() + k[3] * a.w() +
+                                  k[4] * b.x() + k[5] * b.y() + k[6] * b.z() + k[7] * b.w();
+            }
+        }
+#pragma unroll
+        for (int n = per_kv; n > 0; n >>= 1) {
+            const bool high = lane & (2 * n);
+#pragma unroll
+            for (int j = 0; j < n; ++j) {
+                const float a = sums[j], b = sums[j + n];
+                const float other = sycl::permute_group_by_xor(sg, high ? a : b, 2 * n);
+                sums[j] = (high ? b : a) + other;
+            }
+        }
+        const float result = sums[0] + sycl::shift_group_left(sg, sums[0], 1);
+        if (lane % 2 == 0) {
+            const int h = lane / 4, cell = c + (lane / 2) % 2;
+            scores[h * pitch + cell] = rows[cell] < 0 ? -FLT_MAX : result * (1.f / 16.f);
+        }
+    }
+}
+
+struct ChunkTile {
+    sycl::float4 queries[per_kv * HD / 4];
+    // Stagger neighboring heads across local-memory banks.
+    float scores[per_kv * pitch];
+    int64_t rows[CHUNK];
+    sycl::float4 scales[CHUNK];
+    int full;
+};
+
+class QueryPairs;
+void attend(sycl::queue* q, const float* query, QsaAttnPools pool, const int32_t* ids,
+            const int32_t* steps, float* scratch, long long stride, int tokens) {
+    static_assert(THREADS == HD && CHUNK == 64 && KV_Q8_GROUP == 64 && per_kv == THREADS / 32);
+    const sycl::range<3> local{1, 1, THREADS};
+    q->parallel_for<QueryPairs>(sycl::nd_range<3>{sycl::range<3>{size_t(tokens), 2, chunks} * local, local},
+        [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int t = it.get_group(0), kv = it.get_group(1), chunk = it.get_group(2);
+            const int d = it.get_local_id(2), lane = d % 32, h = d / 32;
+            const int start = chunk * CHUNK;
+            const int count = sycl::min(CHUNK, steps[t * kStepCount + kStepWidth] - start);
+            const int first = (kv * chunks + chunk) * per_kv;
+            auto* row = scratch + t * stride;
+            auto* maxima = row + chunks * heads * HD + first;
+            auto* sums = maxima + heads * chunks;
+            if (count <= 0) {
+                if (d < per_kv) {
+                    maxima[d] = -FLT_MAX;
+                    sums[d] = 0.f;
+                }
+                return;
+            }
+
+            auto& tile = *sycl::ext::oneapi::group_local_memory_for_overwrite<ChunkTile>(it.get_group());
+            const auto* src = query + (t * heads + kv * per_kv) * HD + d * 8;
+            __builtin_memcpy(&tile.queries[h * 64 + lane], src, sizeof(sycl::float4));
+            __builtin_memcpy(&tile.queries[h * 64 + lane + 32], src + 4, sizeof(sycl::float4));
+            if (d < CHUNK) {
+                int64_t r = -1;
+                if (d < count) {
+                    const int cell = ids[t * capacity + start + d];
+                    const int64_t page = pool.page_table[cell / 4];
+                    if (page >= 0) r = (page * 2 + kv) * 4 + cell % 4;
+                }
+                tile.rows[d] = r;
+            }
+            if (d == CHUNK) tile.full = count == CHUNK;
+            it.barrier(sycl::access::fence_space::local_space);
+
+            // A quartet of value rows shares four scale reads across
+            // the 64 channels of each quantization group.
+            if (d < CHUNK) {
+                const int base = d & ~3;
+                const auto* r = tile.rows + base;
+                if (r[0] >= 0 && r[1] >= 0 && r[2] >= 0 && r[3] >= 0) {
+                    sycl::ushort4 scales;
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) scales[i] = pool.v_scale[r[i] * 4 + d % 4];
+                    tile.scales[d] = scales.as<sycl::half4>().convert<float>();
+                } else {
+                    sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                     sycl::access::address_space::local_space>(tile.full).store(0);
+                }
+            }
+            score_pairs(it.get_sub_group(), pool, tile.rows, tile.queries, tile.scores, count);
+            it.barrier(sycl::access::fence_space::local_space);
+            float* scores = tile.scores + h * pitch;
+            const float x = scores[lane], y = scores[lane + 32];
+            const float peak = warp_max(sycl::fmax(x, y));
+            const float a = tile.rows[lane] >= 0 ? sycl::native::exp(x - peak) : 0.f;
+            const float b = tile.rows[lane + 32] >= 0 ? sycl::native::exp(y - peak) : 0.f;
+            scores[lane] = a;
+            scores[lane + 32] = b;
+            const float sum = lane0_sum(a + b);
+            if (!lane) {
+                maxima[h] = peak;
+                sums[h] = sum;
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            float result[per_kv]{};
+            if (tile.full) {
+                for (int c = 0; c < CHUNK; c += 8) {
+                    float v[8];
+#pragma unroll
+                    for (int j = 0; j < 8; j += 4) {
+                        const auto scales = tile.scales[c + j + d / KV_Q8_GROUP];
+#pragma unroll
+                        for (int i = 0; i < 4; ++i)
+                            v[j + i] = pool.v_q[tile.rows[c + j + i] * HD + d] * scales[i];
+                    }
+#pragma unroll
+                    for (int g = 0; g < per_kv; ++g) {
+#pragma unroll
+                        for (int j = 0; j < 8; j += 4) {
+                            sycl::float4 weights;
+                            __builtin_memcpy(&weights, tile.scores + g * pitch + c + j, sizeof(weights));
+#pragma unroll
+                            for (int i = 0; i < 4; ++i)
+                                result[g] = sycl::fma(weights[i], v[j + i], result[g]);
+                        }
+                    }
+                }
+            } else {
+                for (int c = 0; c < count; ++c) {
+                    const int64_t r = tile.rows[c];
+                    if (r < 0) continue;
+                    const float scale = float(sycl::bit_cast<sycl::half>(pool.v_scale[r * 4 + d / KV_Q8_GROUP]));
+                    const float v = pool.v_q[r * HD + d] * scale;
+#pragma unroll
+                    for (int g = 0; g < per_kv; ++g)
+                        result[g] = sycl::fma(tile.scores[g * pitch + c], v, result[g]);
+                }
+            }
+#pragma unroll
+            for (int g = 0; g < per_kv; ++g) row[(first + g) * HD + d] = result[g];
+        });
+}
+
+// Eight SIMD16 subgroups share the 64 selected cells. Each lane evaluates
+// both 128-column halves, so the first addition replaces the XOR-16
+// exchange. The remaining reduction still uses offsets 8, 4, 2 and 1.
+inline void score_halves(sycl::sub_group sg, const QsaAttnPools& pool, const int64_t* rows,
+                         const sycl::float4* query, float* scores, int count) {
+    const int lane = sg.get_local_linear_id();
+    for (int c = 2 * sg.get_group_linear_id(); c < CHUNK; c += 2 * per_kv) {
+        const int cell = c + lane % 2;
+        if (c >= count) {
+            scores[(lane / 2) * pitch + cell] = -FLT_MAX;
+            continue;
+        }
+        float keys[2][2][8]{};
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const auto r = rows[c + j];
+            if (r < 0) continue;
+#pragma unroll
+            for (int half = 0; half < 2; ++half)
+                private_load8_vector_codes(pool, false, r, half * 128 + lane * 8, keys[j][half]);
+        }
+        float sums[2 * per_kv];
+#pragma unroll
+        for (int h = 0; h < per_kv; ++h) {
+            float first[2];
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                const int m = h * 64 + lane + 16 * half;
+                const auto a = query[m], b = query[m + 32];
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const auto* k = keys[j][half];
+                    const float x = k[0] * a.x() + k[1] * a.y() + k[2] * a.z() + k[3] * a.w() +
+                                    k[4] * b.x() + k[5] * b.y() + k[6] * b.z() + k[7] * b.w();
+                    if (!half) first[j] = x;
+                    else sums[2 * h + j] = first[j] + x;
+                }
+            }
+        }
+#pragma unroll
+        for (int bit = per_kv; bit; bit >>= 1) {
+            const bool high = lane & bit;
+#pragma unroll
+            for (int j = 0; j < bit; ++j) {
+                const float x = sums[j], y = sums[j + bit];
+                const float other = sycl::permute_group_by_xor(sg, high ? x : y, bit);
+                sums[j] = (high ? y : x) + other;
+            }
+        }
+        scores[(lane / 2) * pitch + cell] = rows[cell] < 0 ? -FLT_MAX : sums[0] * (1.f / 16.f);
+    }
+}
+
+class ColumnPairs;
+class ColumnPairsNext;
+// On Battlemage each subgroup computes the probabilities of one query head.
+// Two adjacent value columns per work-item halve the number of threads
+// sharing a tile, keeping the existing partial-result layout for merge.
+template <bool Prefetch>
+void attend_columns(sycl::queue* q, const float* query, QsaAttnPools pool, const int32_t* ids,
+                    const int32_t* steps, float* scratch, long long stride, int tokens,
+                    const uint8_t* output_codes = nullptr) {
+    using Kernel = std::conditional_t<Prefetch, ColumnPairsNext, ColumnPairs>;
+    static_assert(THREADS == HD && CHUNK == 64 && KV_Q8_GROUP == 64 && per_kv == THREADS / 32);
+    constexpr int Columns = 2, lanes = 16;
+    const sycl::range<3> local{1, 1, THREADS / Columns};
+    q->parallel_for<Kernel>(sycl::nd_range<3>{sycl::range<3>{size_t(tokens), 2, chunks} * local, local},
+        [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(lanes)]] {
+            const int t = it.get_group(0), kv = it.get_group(1), chunk = it.get_group(2);
+            const int d = it.get_local_id(2), lane = d % 32, h = d / lanes;
+            const int start = chunk * CHUNK;
+            const int count = sycl::min(CHUNK, steps[t * kStepCount + kStepWidth] - start);
+            const int first = (kv * chunks + chunk) * per_kv;
+            auto* row = scratch + t * stride;
+            auto* maxima = row + chunks * heads * HD + first;
+            auto* sums = maxima + heads * chunks;
+            if (count <= 0) {
+                if (d < per_kv) {
+                    maxima[d] = -FLT_MAX;
+                    sums[d] = 0.f;
+                }
+                return;
+            }
+
+            auto& tile = *sycl::ext::oneapi::group_local_memory_for_overwrite<ChunkTile>(it.get_group());
+#pragma unroll
+            for (int j = 0; j < Columns; ++j) {
+                const int idx = d + (THREADS / Columns) * j;
+                const auto* src = query + (t * heads + kv * per_kv) * HD + idx * 8;
+                __builtin_memcpy(&tile.queries[(idx / 32) * 64 + lane], src, sizeof(sycl::float4));
+                __builtin_memcpy(&tile.queries[(idx / 32) * 64 + lane + 32], src + 4, sizeof(sycl::float4));
+            }
+            if (d < CHUNK) {
+                int64_t r = -1;
+                if (d < count) {
+                    const int cell = ids[t * capacity + start + d];
+                    const int64_t page = pool.page_table[cell / 4];
+                    if (page >= 0) r = (page * 2 + kv) * 4 + cell % 4;
+                }
+                tile.rows[d] = r;
+            }
+            if (d == 0) tile.full = count == CHUNK;
+            it.barrier(sycl::access::fence_space::local_space);
+
+            // A quartet of value rows shares four scale reads across
+            // the 64 channels of each quantization group.
+            if (d < CHUNK) {
+                const int base = d & ~3;
+                const auto* r = tile.rows + base;
+                if (r[0] >= 0 && r[1] >= 0 && r[2] >= 0 && r[3] >= 0) {
+                    sycl::ushort4 scales;
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) scales[i] = pool.v_scale[r[i] * 4 + d % 4];
+                    tile.scales[d] = scales.as<sycl::half4>().convert<float>();
+                } else {
+                    sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                     sycl::access::address_space::local_space>(tile.full).store(0);
+                }
+            }
+            score_halves(it.get_sub_group(), pool, tile.rows, tile.queries, tile.scores, count);
+            // Issue the output hints while value accumulation is still pending.
+            if constexpr (Prefetch) qwen4_output::prefetch<16384>(output_codes, it.get_global_linear_id());
+            it.barrier(sycl::access::fence_space::local_space);
+            {
+                const auto sg = it.get_sub_group();
+                const int i = d % 16;
+                float* scores = tile.scores + h * pitch;
+                float x[4], peak = -FLT_MAX;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    x[j] = scores[i + 16 * j];
+                    peak = sycl::fmax(peak, x[j]);
+                }
+                peak = sycl::reduce_over_group(sg, peak, sycl::maximum<float>());
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const auto z = tile.rows[i + 16 * j] >= 0 ? sycl::native::exp(x[j] - peak) : 0.f;
+                    scores[i + 16 * j] = x[j] = z;
+                }
+                float sum = (x[0] + x[2]) + (x[1] + x[3]);
+#pragma unroll
+                for (int bit = 8; bit; bit >>= 1) sum += sycl::shift_group_left(sg, sum, bit);
+                if (!i) {
+                    maxima[h] = peak;
+                    sums[h] = sum;
+                }
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            // Adjacent value columns share a quantization scale. Accumulate
+            // each column in the same order as the scalar path.
+            const int col = d * Columns;
+            float result[per_kv][Columns]{};
+            if (tile.full) {
+                for (int c = 0; c < CHUNK; c += 8) {
+                    float v[8][Columns];
+#pragma unroll
+                    for (int j = 0; j < 8; j += 4) {
+                        const auto scales = tile.scales[c + j + col / KV_Q8_GROUP];
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            sycl::vec<int8_t, Columns> raw;
+                            __builtin_memcpy(&raw, pool.v_q + tile.rows[c + j + i] * HD + col, Columns);
+#pragma unroll
+                            for (int k = 0; k < Columns; ++k) v[j + i][k] = raw[k] * scales[i];
+                        }
+                    }
+#pragma unroll
+                    for (int g = 0; g < per_kv; ++g) {
+#pragma unroll
+                        for (int j = 0; j < 8; j += 4) {
+                            sycl::float4 weights;
+                            __builtin_memcpy(&weights, tile.scores + g * pitch + c + j, sizeof(weights));
+#pragma unroll
+                            for (int i = 0; i < 4; ++i) {
+#pragma unroll
+                                for (int k = 0; k < Columns; ++k)
+                                    result[g][k] = sycl::fma(weights[i], v[j + i][k], result[g][k]);
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (int c = 0; c < count; ++c) {
+                    const int64_t r = tile.rows[c];
+                    if (r < 0) continue;
+                    const float scale = float(sycl::bit_cast<sycl::half>(pool.v_scale[r * 4 + col / KV_Q8_GROUP]));
+#pragma unroll
+                    for (int k = 0; k < Columns; ++k) {
+                        const float v = pool.v_q[r * HD + col + k] * scale;
+#pragma unroll
+                        for (int g = 0; g < per_kv; ++g)
+                            result[g][k] = sycl::fma(tile.scores[g * pitch + c], v, result[g][k]);
+                    }
+                }
+            }
+#pragma unroll
+            for (int g = 0; g < per_kv; ++g)
+                __builtin_memcpy(row + (first + g) * HD + col, result[g], sizeof(result[g]));
+        });
+}
+
+} // namespace qwen4_qsa
+} // namespace
+
+bool qwen4_qsa_gated(const float* query, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                      int64_t cap, const QsaShapes& s, float* scratch, const float* query_gate, void* output,
+                      int64_t n_q, void* stream, const uint8_t* output_codes) {
+    if (G != qwen4_qsa::per_kv || s.n_head != qwen4_qsa::heads || s.head_dim != HD ||
+        n_q < 2 || n_q > 8 || cap != qwen4_qsa::capacity || !stream || !scratch || !query || !ids || !steps ||
+        !output || !query_gate || !pools.page_table || !pools.k_q || !pools.v_q || !pools.k_scale || !pools.v_scale ||
+        pools.k_q4 || pools.v_q4 || !qsa_vector_enabled() || !qsa_chunk_down_supported(cap, n_q, s, stream) ||
+        b60_layout_requested() || b60_qsa_float4_probe_mode)
+        return false;
+    auto* q = strata::q_of(stream);
+    if (!q->is_in_order() || reinterpret_cast<uintptr_t>(output) % alignof(qwen4_qsa::ImageBlock) ||
+        (reinterpret_cast<uintptr_t>(pools.k_q) % alignof(sycl::vec<int8_t, 8>)))
+        return false;
+    strata::workload_trace::Scope trace("decode.qsa_attention", stream, n_q, s.n_head, s.head_dim,
+                                        cap, s.n_head_kv, 1);
+    const auto stride = qsa_decode_attn_scratch_floats(cap, s);
+    if (qwen4_bmg::is_battlemage(q->get_device())) {
+        if (output_codes)
+            qwen4_qsa::attend_columns<true>(q, query, pools, ids, steps, scratch, stride, int(n_q), output_codes);
+        else
+            qwen4_qsa::attend_columns<false>(q, query, pools, ids, steps, scratch, stride, int(n_q));
+    } else
+        qwen4_qsa::attend(q, query, pools, ids, steps, scratch, stride, int(n_q));
+    qwen4_qsa::merge(q, scratch, stride, query_gate, int(n_q), static_cast<qwen4_qsa::ImageBlock*>(output));
+    return true;
+}
+
+} // namespace strata::kernels

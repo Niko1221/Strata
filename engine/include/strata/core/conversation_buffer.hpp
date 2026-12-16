@@ -32,8 +32,8 @@ inline void segment_free(void* p, size_t bytes) noexcept {
 }   // namespace conversation_buffer_detail
 
 // Snapshot-owned host storage. Appending never relocates existing payloads;
-// only the small segment directory can move. No sharing or copy-on-write is
-// needed because a parked image and its retained active buffers have one owner.
+// only the small segment directory can move. Parked prefixes can share
+// immutable payloads; a subsequent write detaches just the affected segment.
 class ConversationBuffer {
 public:
     static constexpr size_t segment_bytes = 16 * 1024 * 1024;
@@ -69,7 +69,7 @@ public:
     size_t allocation_peak(size_t n) const {
         size_t total = bytes();
         if (n <= size_) return total;
-        const size_t spare = segments_.empty() ? 0 : segments_.back().capacity() - segments_.back().size();
+        const size_t spare = segments_.empty() ? 0 : segments_.back().spare();
         const size_t extra = n - size_ - std::min(n - size_, spare);
         const size_t full = extra / segment_bytes, tail = extra % segment_bytes;
         if (!add(total, full * segment_bytes)) return SIZE_MAX;
@@ -81,12 +81,23 @@ public:
             (count > SIZE_MAX / sizeof(Segment) || !add(total, count * sizeof(Segment)))) return SIZE_MAX;
         return total;
     }
+    // Share the exact prefix, including a partial final segment.
+    void borrow_prefix(const ConversationBuffer& source, size_t n) {
+        ConversationBuffer prefix;
+        for (const auto& segment : source.segments_) {
+            if (prefix.size_ == n) break;
+            const size_t count = std::min(n - prefix.size_, segment.size());
+            prefix.segments_.emplace_back(segment.payload, count);
+            prefix.size_ += count;
+        }
+        *this = std::move(prefix);
+    }
     void resize(size_t n, uint8_t value = 0) { resize_impl(n, &value); }
     void resize_impl(size_t n, const uint8_t* value) {
         if (n > size_) {
             const size_t held = size_;
             const bool growing = held != 0;
-            const size_t spare = segments_.empty() ? 0 : segments_.back().capacity() - segments_.back().size();
+            const size_t spare = segments_.empty() ? 0 : segments_.back().spare();
             const size_t extend = std::min(n - size_, spare);
             const size_t extra = n - size_ - extend;
             segments_.reserve(segments_.size() + extra / segment_bytes + (extra % segment_bytes != 0));
@@ -166,7 +177,43 @@ private:
         template<class U> void construct(U* p) { ::new ((void*) p) U; }
         template<class U, class... A> void construct(U* p, A&&... a) { ::new ((void*) p) U(std::forward<A>(a)...); }
     };
-    using Segment = std::vector<uint8_t, DefaultInit<uint8_t>>;
+    using Payload = std::vector<uint8_t, DefaultInit<uint8_t>>;
+    struct Segment {
+        std::shared_ptr<Payload> payload = std::make_shared<Payload>();
+        size_t used = 0;
+
+        Segment() = default;
+        Segment(std::shared_ptr<Payload> storage, size_t count) : payload(std::move(storage)), used(count) {}
+        Segment(const Segment& other)
+            : payload(std::make_shared<Payload>(other.data(), other.data() + other.used)), used(other.used) {}
+        Segment& operator=(const Segment& other) {
+            if (this != &other) *this = Segment(other);
+            return *this;
+        }
+        Segment(Segment&&) noexcept = default;
+        Segment& operator=(Segment&&) noexcept = default;
+
+        size_t size() const { return used; }
+        size_t capacity() const { return payload->capacity(); }
+        size_t spare() const { return payload.unique() && payload->size() == used ? capacity() - used : 0; }
+        const uint8_t* data() const { return payload->data(); }
+        uint8_t* data() {
+            if (!payload.unique()) payload = std::make_shared<Payload>(data_const(), data_const() + used);
+            return payload->data();
+        }
+        void reserve(size_t n) { payload->reserve(n); }
+        void resize(size_t n) {
+            if (n > used || payload.unique()) payload->resize(n);
+            used = n;
+        }
+        void resize(size_t n, uint8_t value) {
+            payload->resize(n, value);
+            used = n;
+        }
+
+    private:
+        const uint8_t* data_const() const { return payload->data(); }
+    };
     // A fresh capture allocates exactly its payload. Later appends reserve
     // geometrically growing segments, bounded by 16 MiB. Small chat turns then
     // extend the final allocation instead of adding one transfer per turn.

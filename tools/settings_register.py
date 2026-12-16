@@ -51,14 +51,14 @@ LAUNCH_KINDS = ("launcher-flag", "setup-flag", "engine-flag", "env")
 
 NAME_RE = re.compile(r"STRATA_[A-Z0-9_]+")
 # a call whose first argument is the name literal: getenv, env_on, env_int, pipe_dbg_env, il_env_on, kva_env_flag ...
-CALL_RE = re.compile(r'(\w*(?:getenv|env\w*|\w*_env\w*|q4_arch_flag|q4_arch_int|sub_on|sub_exact)\s*\(\s*)"(STRATA_[A-Z0-9_]+)"')
+CALL_RE = re.compile(r'(\w*(?:getenv|env\w*|\w*_env\w*|q4_arch_flag|q4_arch_int|sub_on|sub_exact|park_flag)\s*\(\s*)"(STRATA_[A-Z0-9_]+)"')
 # q4lite's sub_on(name, exact_name) (q4_arch_switches.hpp) reads both names
 SECOND_RE = re.compile(r'(\bsub_on\s*\(\s*)"STRATA_[A-Z0-9_]+"\s*,\s*"(STRATA_[A-Z0-9_]+)"')
 # the architecture switches (strata/core/q4_arch_switch.hpp, q4lite/q4_arch_switches.hpp): unset follows STRATA_Q4_ARCH (=1 turns them on)
 ARCH_FNS = {"q4_arch_flag", "q4_arch_int", "sub_on", "sub_exact"}
 WRITE_FN_RE = re.compile(r"put|set_env|unset|setenv")
 
-FLAG_FNS = {"env_on", "env_flag", "il_env_on", "kva_env_flag", "env_tri"}
+FLAG_FNS = {"env_on", "env_flag", "park_flag", "il_env_on", "kva_env_flag", "env_tri"}
 INT_FNS = {"env_int", "env_int_or", "kva_env_i64", "a_env", "env_count", "lanes_env"}
 FLOAT_FNS = {"env_num", "env_f"}
 
@@ -258,7 +258,7 @@ def _analyze(lines, i, name, fn, col):
         arg = argm.group(1).strip() if argm else None
         if short == "il_env_on":
             return "flag", "on", "set to 0 turns it off"
-        if short in ("env_on", "env_flag"):
+        if short in ("env_on", "env_flag", "park_flag"):
             return "flag", "off", "unset is off"
         if short == "kva_env_flag":
             d = None if arg is None else ("on" if arg in ("true", "1") else "off" if arg in ("false", "0") else None)

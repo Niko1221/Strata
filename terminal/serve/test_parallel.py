@@ -51,7 +51,7 @@ def reader():
 threading.Thread(target=reader, daemon=True).start()
 print("INFO engine=0.1.39" + (f" batch_slots={fit}" if fit >= 2 else "") +
       (" slot_cache=1" if "--slotcache" in args else "") + (f" batch_groups={groups}" if groups > 1 else "") +
-      (" slot_read=1" if SR else ""), flush=True)
+      (" slot_read=1" if SR else "") + (" batch_shared_kv=1" if "--shared-kv" in args else ""), flush=True)
 if "--fake-stage-plan" in args:
     print("strata serve: layer split: layers 0-11 (CUDA0), 12-23 (CUDA1), 24-35 (CUDA2), "
           "36-47 (CUDA3), one hand-off per window", file=sys.stderr, flush=True)
@@ -68,6 +68,7 @@ def reply(ids):            # the rest of the reply after what the prompt already
     return R[k:]
 active = {}          # slot -> [tokens left, max_new, produced]
 stopped = set()      # BSTOPped slots: they end "cancel"
+leased = set()       # short KV leases: a normal end resumes the same HTTP stream
 # #879: a prompt with NFSOLO / NFADMIT ends its first GEN / BGEN with DONE ... nonfinite (nothing emitted); one with
 # NFSLOT ends its slot with BDONE ... nonfinite after its second token
 fired, nf_slots = set(), set()
@@ -91,8 +92,9 @@ def window():        # one batch window: every active slot one token
         if b in meta:
             meta[b][1].append(t)
         if t == 257 or produced >= max_new:
-            fin = 'stop' if t == 257 else 'cancel' if b in stopped else 'length'
+            fin = 'stop' if t == 257 else 'cancel' if b in stopped else 'kv_yield' if b in leased else 'length'
             stopped.discard(b)
+            leased.discard(b)
             prompt_ids, emitted, in_slot = meta.pop(b, ([], [], False))
             slot_ids[b] = prompt_ids + emitted[:-1]
             print(f"BDONE {b} {produced} {fin}{BDONE_MS}" + (" read=3.0" if in_slot else "") +
@@ -135,6 +137,11 @@ while True:
             continue
         # #1994: the engine's own view of its slots differs: BUSYSLOT is refused once, BUSYALL always
         pbx = bytes(int(x) & 255 for x in ids)
+        if slot is not None and active and b"KVWAIT" in pbx:
+            print("ERR shared KV capacity exhausted for this request (need 12 of 8 pages)", flush=True)
+            if log:
+                log.write(f"KVWAIT {slot}\n"); log.flush()
+            continue
         if slot is not None and (b"BUSYALL" in pbx or (b"BUSYSLOT" in pbx and "busyslot" not in fired)):
             fired.add("busyslot")
             print(f"ERR BGEN: no such free slot (--batch {slots}) or a bad max_new", flush=True)
@@ -216,6 +223,12 @@ while True:
         if slot is not None:
             cont = fin == "length" and max_new > 1
             if cont:
+                if active and b"KVLEASE" in pbx and "kvlease" not in fired:
+                    fired.add("kvlease")
+                    leased.add(slot)
+                    max_new = 3
+                    if log:
+                        log.write(f"KVLEASE {slot}\n"); log.flush()
                 active[slot] = [toks[1:], max_new, 1]
                 meta[slot] = [iids, toks[:1], False]
             print(f"BADM {slot} {1 if cont else 0}", flush=True)
@@ -783,6 +796,26 @@ class BatchLegAccounting(FakeEngineCase):
 class ParallelService(FakeEngineCase):
     """The real StrataEngine and Service over HTTP, the fake engine behind them: slots, queues, benchmarks, telemetry.
     The yielding, restart and failure tests are in serve/test_parallel_yield.py (this file alone ran past 100 s)."""
+
+    def test_shared_kv_admission_waits_for_the_live_slot(self):
+        self.start(2, slot_cache=True, more=("--shared-kv",))
+        replies = self._two_at_once("KVWAIT hello")
+        self.assertEqual({key: reply[0] for key, reply in replies.items()}, {"a": "ok", "b": "ok"})
+        self.assertEqual(replies["b"][1]["choices"][0]["message"]["content"], "ok, done.")
+        self.assertEqual(self.log.read_text().count("KVWAIT "), 1)
+        self.assertEqual(self.engine.slot_busy, [False, False])
+        self.assertEqual(self.engine.admitting, 0)
+
+    def test_shared_kv_lease_resumes_the_same_reply(self):
+        self.start(2, slot_cache=True, more=("--shared-kv",))
+        replies = self._two_at_once("KVLEASE hello")
+        self.assertEqual({key: reply[0] for key, reply in replies.items()}, {"a": "ok", "b": "ok"})
+        choice = replies["b"][1]["choices"][0]
+        self.assertEqual(choice["message"]["content"], "ok, done.")
+        self.assertEqual(choice["finish_reason"], "stop")
+        self.assertEqual(self.log.read_text().count("KVLEASE "), 1)
+        self.assertEqual(self.engine.slot_busy, [False, False])
+        self.assertEqual(self.engine.admitting, 0)
 
     def test_bgen_refused_by_the_engine_is_retried_not_a_400(self):
         """#1994: the engine refuses a BGEN ("no such free slot") although the server saw the slot free: the request

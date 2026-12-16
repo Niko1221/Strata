@@ -1,4 +1,5 @@
 #include "b60_layout_state.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 // Private phase-boundary adapter for the measured same-payload layouts.
 #include <sycl/sycl.hpp>
 #include <cstdint>
@@ -190,9 +191,10 @@ void b60_release_weight_cache(const void* original,int kind,int device,void* str
 #include <utility>
 #include <vector>
 #include "b60_mtp_q8_cache.hpp"
+#include "../../qwen4_bmg.hpp"
 namespace strata::kernels {
 namespace {
-struct B60MtpQ8Cache {void* allocation;void* packed;int rows,cols,device;unsigned token_mask;};
+struct B60MtpQ8Cache {void* allocation;void* packed;int rows,cols,device;unsigned token_mask; size_t scale_offset = 0;};
 struct B60DenseQ8Cand {const void* raw;int rows,cols,device;};
 std::mutex b60_mtp_q8_mutex;
 std::map<uintptr_t,B60MtpQ8Cache> b60_mtp_q8_caches;
@@ -202,17 +204,22 @@ std::vector<uintptr_t> b60_dense_q8_keys;
 class B60MtpQ8ByteCache;
 class B60DenseQ8SlabByteCache;
 }
-bool b60_has_mtp_q8_cache(const void* raw){
+bool b60_has_mtp_q8_cache(const void* raw, size_t* scale_offset){
  std::lock_guard<std::mutex> lock(b60_mtp_q8_mutex);
- return b60_mtp_q8_caches.count(reinterpret_cast<uintptr_t>(raw))!=0;
+ auto it=b60_mtp_q8_caches.find(reinterpret_cast<uintptr_t>(raw));
+ if(it==b60_mtp_q8_caches.end())return false;
+ if(scale_offset)*scale_offset=it->second.scale_offset;
+ return true;
 }
-const void* b60_cached_mtp_q8_weight(const void* raw,int rows,int cols,int tokens,int device){
+const void* b60_cached_mtp_q8_weight(const void* raw,int rows,int cols,int tokens,int device,size_t* scale_offset){
  std::lock_guard<std::mutex> lock(b60_mtp_q8_mutex);
  auto it=b60_mtp_q8_caches.find(reinterpret_cast<uintptr_t>(raw));
  if(it==b60_mtp_q8_caches.end())return nullptr;
  const auto& c=it->second;
  if(c.rows!=rows||c.cols!=cols||c.device!=device)throw std::logic_error("B60 MTP Q8 cached pointer geometry/device");
- return tokens>=1&&tokens<=8&&(c.token_mask&(1u<<tokens))?c.packed:nullptr;
+ if(tokens<1||tokens>8||!(c.token_mask&(1u<<tokens)))return nullptr;
+ if(scale_offset)*scale_offset=c.scale_offset;
+ return c.packed;
 }
 void b60_make_mtp_q8_cache(const void* raw,int rows,int cols,unsigned mask,int device,void* stream){
  const bool shape=(cols==2560&&(rows==2560||rows==12288||rows==512||rows==640))||
@@ -270,7 +277,8 @@ void b60_build_dense_q8_caches(){
  {
   std::lock_guard<std::mutex> lock(b60_mtp_q8_mutex);
   if(!b60_dense_q8_keys.empty()||b60_dense_q8_cands.empty())return;
-  cands=b60_dense_q8_cands;
+  for(const auto& c:b60_dense_q8_cands)
+   if(!native_q8_0_packed_registered(c.raw))cands.push_back(c);
  }
  size_t max_bytes=0,total_bytes=0;
  for(const auto& c:cands){
@@ -291,7 +299,11 @@ void b60_build_dense_q8_caches(){
  std::vector<std::pair<uintptr_t,B60MtpQ8Cache>> built;
  built.reserve(cands.size());
  try{
+  const bool planar = strata::qwen4_bmg::resident() && strata::qwen4_bmg::verify(q.get_device());
   for(const auto& c:cands){
+   const bool shape = (c.cols == 4096 && c.rows == 2048) ||
+                      (c.cols == 2048 && (c.rows == 8192 || c.rows == 512));
+   const size_t scale_offset = planar && shape ? size_t(c.rows) * c.cols : 0;
    const size_t bytes=size_t(c.rows)*(c.cols/32)*34;
    auto* dst=static_cast<uint8_t*>(const_cast<void*>(c.raw));
    const int blocks=c.cols/32;
@@ -301,12 +313,14 @@ void b60_build_dense_q8_caches(){
     const size_t i=it.get_global_id(0);
     if(i<bytes){
      const size_t row=i/(size_t(blocks)*34),kb=(i/34)%blocks,x=i%34,r=row%16;
-     const size_t base=(row/16)*size_t(blocks)*544+kb*544;
-     const size_t out_idx=x<2?base+r*2+x:base+32+((x-2)/4)*64+r*4+(x-2)%4;
+     const size_t tile=(row/16)*size_t(blocks)+kb;
+     const size_t scales=scale_offset ? scale_offset+tile*32 : tile*544;
+     const size_t codes=scale_offset ? tile*512 : tile*544+32;
+     const size_t out_idx=x<2?scales+r*2+x:codes+((x-2)/4)*64+r*4+(x-2)%4;
      dst[out_idx]=src[i];
     }
    });
-   built.emplace_back(reinterpret_cast<uintptr_t>(c.raw),B60MtpQ8Cache{nullptr,dst,c.rows,c.cols,c.device,0x1FEu});
+   built.emplace_back(reinterpret_cast<uintptr_t>(c.raw),B60MtpQ8Cache{nullptr,dst,c.rows,c.cols,c.device,0x1FEu,scale_offset});
   }
   q.wait_and_throw();
  }catch(...){

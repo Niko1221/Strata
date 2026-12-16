@@ -2,10 +2,12 @@
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
 #include "strata/core/conversation_snapshot.hpp"
+#include "strata/core/shared_kv_park.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "conversation_checked.hpp"
 
 #include <array>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -89,7 +91,7 @@ std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
 bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error) {
     if (upto < 0 || upto > st.max_cells || st.n_pages < 0 || l.cells / l.page_size > st.n_pages ||
         st.kv_mode < 0 || st.kv_mode > 2 || st.n_slots <= 0 ||
-        (st.kv_mode == 0 && st.n_slots < st.n_pages) ||
+        (st.kv_mode == 0 && !st.shared_kv && st.n_slots < st.n_pages) ||
         l.pooled_rows > st.idx_pooled_rows || (st.kv_mode != 0 && !st.host.present())) {
         error = "conversation snapshot: invalid K/V extent or missing authoritative host pool";
         return false;
@@ -144,6 +146,71 @@ catch (sycl::exception const &exc) {
             << ", line:" << __LINE__ << std::endl;
   std::exit(1);
 }
+template<class Element>
+void transfer_pages(sycl::queue& q, const int32_t* table, uint8_t* backing, uint8_t* staging,
+                    size_t stride, size_t logical_offset, size_t bytes, bool restore) {
+    const size_t count = bytes / sizeof(Element);
+    q.parallel_for(sycl::range<1>(count), [=](sycl::id<1> index) {
+        const size_t offset = logical_offset + index[0] * sizeof(Element);
+        const size_t physical = static_cast<size_t>(table[offset / stride]) * stride + offset % stride;
+        auto* page = reinterpret_cast<Element*>(backing + physical);
+        auto* linear = reinterpret_cast<Element*>(staging) + index[0];
+        if (restore) *page = *linear;
+        else *linear = *page;
+    });
+}
+
+// Preserve the serialized layout. A contiguous extent uses DMA directly;
+// fragmented extents gather or scatter in a single GPU operation per segment.
+template<class Visit>
+bool visit_kv(const QsaState& st, void* base, size_t part, size_t offset, size_t bytes,
+              Visit visit, std::string& error, bool restore = false, SharedKvPark* park = nullptr) {
+    if (bytes == 0) return true;
+    if (!base) {
+        error = "conversation snapshot: missing K/V buffer";
+        return false;
+    }
+    auto* backing = static_cast<uint8_t*>(base);
+    if (!st.shared_kv || part == 4) return visit(backing + offset, bytes);
+    const SharedKvSlot& slot = *st.shared_kv;
+    const size_t stride = slot.arena->page_bytes[part];
+    const size_t first = offset / stride;
+    const size_t last = (offset + bytes - 1) / stride;
+    if (last >= static_cast<size_t>(slot.active)) {
+        error = "conversation snapshot: unallocated shared K/V page";
+        return false;
+    }
+    const int32_t physical = slot.table[first];
+    bool contiguous = true;
+    for (size_t p = first; p <= last; ++p) {
+        if (slot.table[p] < 0) {
+            error = "conversation snapshot: unallocated shared K/V page";
+            return false;
+        }
+        contiguous &= slot.table[p] == physical + static_cast<int32_t>(p - first);
+    }
+    if (contiguous) return visit(backing + physical * stride + offset % stride, bytes);
+
+    auto& q = park ? park->gather : slot.arena->queue;
+    uint8_t* staging = park ? park->scratch : slot.arena->snapshot_scratch();
+    while (bytes != 0) {
+        const size_t span = std::min(bytes, SharedKvArena::snapshot_bytes);
+        if (restore && !visit(staging, span)) return false;
+        if ((offset | span) % 16 == 0) {
+            transfer_pages<sycl::vec<uint32_t, 4>>(q, slot.device_table, backing, staging, stride,
+                                                   offset, span, restore);
+        } else {
+            transfer_pages<uint8_t>(q, slot.device_table, backing, staging, stride, offset, span, restore);
+        }
+        if (park) q.wait_and_throw();
+        if (!restore && !visit(staging, span)) return false;
+        offset += span;
+        bytes -= span;
+    }
+    if (restore) q.wait_and_throw();
+    return true;
+}
+
 } // namespace
 
 bool conversation_kv_capture_bytes(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
@@ -169,9 +236,9 @@ size_t conversation_kv_bytes(const QsaState& st, const ModelGeometry& g, int64_t
     return conversation_kv_capture_bytes({}, st, g, upto, index, bytes, error) ? bytes : 0;
 }
 
-bool conversation_kv_save(ConversationKv& image, const QsaState& st, const ModelGeometry& g,
-                          int64_t upto, bool index, std::string& error,
-                          int64_t unchanged_tokens, size_t* reused_bytes) {
+static bool save_kv(ConversationKv& image, const QsaState& st, const ModelGeometry& g,
+                    int64_t upto, bool index, std::string& error, int64_t unchanged_tokens,
+                    size_t* reused_bytes, bool borrowed, SharedKvPark* park = nullptr, bool pooled_only = false) {
     Layout l{};
     if (!layout(st, g, upto, index, l, error)) return false;
     if (!valid(st, l, upto, error)) return false;
@@ -190,19 +257,100 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     const auto src = pools(st);
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     const std::array<ConversationBuffer*,5> dst = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
-    for (size_t i = 0; i < dst.size(); ++i) {
+    static const bool park_overwrite = [] {
+        const char* value = std::getenv("STRATA_SYCL_SHARED_KV_PARK_OVERWRITE");
+        return value && value[0] == '1';
+    }();
+    const size_t begin = pooled_only ? 4 : 0;
+    const size_t end = park ? 4 : 5;
+    for (size_t i = begin; i < end; ++i) {
         // Recopy the partial page and the indexer's moving spare row. Completed
         // pages/rows strictly before the first rewritten token remain identical.
-        const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0)
+        const size_t keep = i == 4 ? (index && !borrowed ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0)
                                   : l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
         if (keep > dst[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
-        dst[i]->resize(sizes[i]);
+        // A successful save writes every byte beyond the retained prefix
+        // before the caller publishes the snapshot.
+        if (park_overwrite && st.shared_kv) dst[i]->resize_for_overwrite(sizes[i]);
+        else dst[i]->resize(sizes[i]);
         if (!dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
-                return transfer(p, src[i] ? static_cast<const uint8_t*>(src[i]) + at : nullptr, n, error);
+                return visit_kv(st, src[i], i, at, n, [&](const uint8_t* source, size_t span) {
+                    if (park) {
+                        while (span) {
+                            const size_t count = std::min(span, SharedKvArena::snapshot_bytes);
+                            park->copy.memcpy(park->pinned, source, count).wait_and_throw();
+                            std::memcpy(p, park->pinned, count);
+                            park->copied_bytes += count;
+                            p += count;
+                            source += count;
+                            span -= count;
+                        }
+                    } else {
+                        if (!transfer(p, source, span, error)) return false;
+                        p += span;
+                    }
+                    return true;
+                }, error, false, park);
             })) return false;
         if (reused_bytes) *reused_bytes += keep;
     }
     return true;
+}
+
+bool conversation_kv_save(ConversationKv& image, const QsaState& st, const ModelGeometry& g,
+                          int64_t upto, bool index, std::string& error,
+                          int64_t unchanged_tokens, size_t* reused_bytes) {
+    return save_kv(image, st, g, upto, index, error, unchanged_tokens, reused_bytes, false);
+}
+
+bool shared_kv_save_layer(ConversationKv& image, const QsaState& st, const ModelGeometry& g,
+                           int64_t tokens, int64_t keep, bool borrowed, size_t* reused, std::string& error,
+                           SharedKvPark* park, bool pooled_only) {
+    return save_kv(image, st, g, tokens, true, error, keep, reused, borrowed, park, pooled_only);
+}
+
+SharedKvPark::SharedKvPark(const SharedKvSlot& source, sycl::queue& copy_queue, int64_t cells, int64_t keep,
+                           std::string& why)
+    : gather(copy_queue.get_context(), copy_queue.get_device(), sycl::property::queue::in_order{}),
+      copy(copy_queue), lease(source.arena, (cells + source.arena->pages.page_size - 1) / source.arena->pages.page_size) {
+    auto& pages = source.arena->pages;
+    const int64_t copied_from = keep / pages.page_size;
+    for (size_t p = 0; p < lease.table.size(); ++p) {
+        if (p >= static_cast<size_t>(source.active) || source.table[p] < 0) {
+            why = "snapshot source pages are not resident";
+            return;
+        }
+    }
+    try {
+        pinned = sycl::malloc_host<uint8_t>(SharedKvArena::snapshot_bytes, gather);
+        scratch = sycl::malloc_device<uint8_t>(SharedKvArena::snapshot_bytes, gather);
+        device_table = sycl::malloc_device<int32_t>(lease.table.size(), gather);
+        if (valid()) {
+            lease.active = lease.table.size();
+            for (int64_t p = copied_from; p < lease.active; ++p) {
+                lease.table[p] = source.table[p];
+                ++pages.refcount[(size_t) lease.table[p]];
+            }
+            lease.device_table = device_table;
+            lease.publish(0, lease.active, gather);
+            return;
+        }
+        why = "snapshot staging allocation failed";
+    } catch (const sycl::exception& e) {
+        why = e.what();
+    }
+    if (pinned) sycl::free(pinned, gather);
+    if (scratch) sycl::free(scratch, gather);
+    if (device_table) sycl::free(device_table, gather);
+    pinned = scratch = nullptr;
+    device_table = nullptr;
+}
+
+SharedKvPark::~SharedKvPark() {
+    if (work.valid()) work.wait();
+    if (pinned) sycl::free(pinned, gather);
+    if (scratch) sycl::free(scratch, gather);
+    if (device_table) sycl::free(device_table, gather);
 }
 
 bool conversation_kv_validate(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
@@ -231,9 +379,18 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
     const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     const auto dst = pools(st);
+    if (st.shared_kv && st.shared_kv_layer == 0) {
+        auto& q = dpct::get_in_order_queue();
+        st.shared_kv->truncate(0, q);
+        if (!st.shared_kv->prepare(0, upto, q, error)) return false;
+    }
     for (size_t i = 0; i < src.size(); ++i)
         if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
-                return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
+                return visit_kv(st, dst[i], i, at, n, [&](uint8_t* target, size_t span) {
+                    if (!transfer(target, p, span, error)) return false;
+                    p += span;
+                    return true;
+                }, error, true);
             })) return false;
     // VRAM slots still contain the outgoing conversation. Resolve must refill
     // them from the restored authoritative pools before any attention reads.
@@ -281,9 +438,14 @@ bool conversation_kv_source(SessionKvSource& out, const QsaState& st, const Mode
     const auto src = pools(st);
     const auto sizes = s.sizes;
     auto why = std::make_shared<std::string>();
-    s.read = [src, sizes, why](size_t part, size_t offset, void* dst, size_t n) {
+    s.read = [&st, src, sizes, why](size_t part, size_t offset, void* dst, size_t n) {
         if (part >= 5 || offset > sizes[part] || n > sizes[part] - offset) { *why = "K/V read out of range"; return false; }
-        return transfer(dst, src[part] ? static_cast<const uint8_t*>(src[part]) + offset : nullptr, n, *why);
+        auto* out = static_cast<uint8_t*>(dst);
+        return visit_kv(st, src[part], part, offset, n, [&](const uint8_t* source, size_t span) {
+            if (!transfer(out, source, span, *why)) return false;
+            out += span;
+            return true;
+        }, *why);
     };
     s.error = [why] { return *why; };
     out = std::move(s);
@@ -312,7 +474,11 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
     const auto authoritative = pools(st);
     for (size_t i = 0; i < saved.size(); ++i)
         if (!saved[i]->visit(0, saved[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
-                return compare(static_cast<const uint8_t*>(authoritative[i]) + at, p, n, true);
+                return visit_kv(st, authoritative[i], i, at, n, [&](const uint8_t* source, size_t span) {
+                    if (!compare(source, p, span, true)) return false;
+                    p += span;
+                    return true;
+                }, error);
             })) return false;
     if (st.kv_mode == 2 && image.cells > 0) {
         const auto resident = pools(st, true);

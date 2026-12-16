@@ -5,6 +5,7 @@
 #include <dpct/dpct.hpp>
 #include "strata/sycl_queue.hpp"
 #include "strata/core/layer.hpp"
+#include "strata/core/shared_kv.hpp"
 #include "strata/core/native_head.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
@@ -24,6 +25,7 @@
 #include "strata/kernels/native_gdn.hpp"
 #include "strata/kernels/native_gdn_preprocess.hpp"
 #include "strata/kernels/native_router.hpp"
+#include "router_projection.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/mrope.hpp"
@@ -387,6 +389,11 @@ q8k_bytes(g.n_embd),
 // x_q8k
 };    uint64_t total = 0;    for (uint64_t v : parts) total += (v + 15) & ~(uint64_t) 15;    return total;}
 uint64_t moe_buffers_init(const ModelGeometry& g, int64_t k, void* base, MoEBuffers& b) {    const uint64_t parts[] = {        (uint64_t) g.n_embd * 2, (uint64_t) g.n_embd * 2, (uint64_t) g.n_expert * 4,        (uint64_t) k * 4, (uint64_t) k * 4, (uint64_t) g.n_embd * 4,        strata::kernels::shared_expert_scratch_bytes(g.n_ff),        (uint64_t) (g.n_embd / 32) * 34, q8k_bytes(g.n_embd),    };    uint8_t* p = (uint8_t*) base;    void* ptr[9];    uint64_t total = 0;    for (int i = 0; i < 9; ++i) {        ptr[i] = p;        const uint64_t al = (parts[i] + 15) & ~(uint64_t) 15;        p += al;        total += al;    }    b.x_bf16 = (uint16_t*) ptr[0];    b.x_f16 = (uint16_t*) ptr[1];    b.logits = (float*) ptr[2];    b.ids = (int*) ptr[3];    b.weights = (float*) ptr[4];    b.shared = (float*) ptr[5];    b.sh_scratch = (float*) ptr[6];    b.x_q8_0 = (uint8_t*) ptr[7];    b.x_q8k = (uint8_t*) ptr[8];    return total;}
+void project_router_logits(const float* x, uint16_t* scratch, const uint16_t* weights, float* logits,
+                           int64_t width, int64_t experts, void* stream) {
+    if (!native_bf16_projections) kernels::f32_to_bf16_bulk(x, scratch, width, stream);
+    project_bf16(x, scratch, weights, logits, width, experts, true, stream);
+}
 bool moe_route(const WeightTable &tables, const ModelGeometry &g, int64_t layer,
                int64_t k, const MoEBuffers &b, const float *x, void *stream,
                std::string &err, const Doorbell *db) try {
@@ -398,7 +405,6 @@ bool moe_route(const WeightTable &tables, const ModelGeometry &g, int64_t layer,
         err = "moe_route: k must be 1..64"; return false;
     }
 // ---- the router's activation.  The router's weight is BF16 and that is the one `ref/moe.py` singles out.
-if (!native_bf16_projections) f32_to_bf16_bulk(x, b.x_bf16, g.n_embd, stream);
 // ---- logits = ffn_gate_inp @ bf16(x).  The weight is BF16, so this is `bf16_gemv` and not `s_gemv` -
 //      and using the fp16 activation here instead is the 8.100e-03 error that flips a selection.
 //
@@ -408,7 +414,7 @@ if (!native_bf16_projections) f32_to_bf16_bulk(x, b.x_bf16, g.n_embd, stream);
 //      memory-bound floor and the largest single item left inside the MoE after the top-10 was fixed.
 //      `bf16_gemv_split` exists for precisely this case; its own header says so.  Measured here:
 //      LEDGER L41 -> L42.
-project_bf16(x, b.x_bf16, (const uint16_t*) w_router->data, b.logits, g.n_embd, g.n_expert, true, stream);
+project_router_logits(x, b.x_bf16, (const uint16_t*) w_router->data, b.logits, g.n_embd, g.n_expert, stream);
 // ---- routing: softmax over ALL experts, stable descending argsort with ties by index, gather, renormalise
 if (native_router_enabled() && native_router_topk_supported((int) g.n_expert, (int) k)) {
     try { native_router_topk(b.logits, b.ids, b.weights, (int) g.n_expert, (int) k, 1, stream); }
@@ -759,15 +765,19 @@ uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
 
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells, bool external_kv_pool,
                          bool with_page_table) {
-    // #9141 widened the declaration (include/strata/core/layer.hpp) for the CUDA shared KV pool; the SYCL engine has none: defaults only
+    // The CUDA pool flags never select SYCL slot sharing.
     if (external_kv_pool || !with_page_table) {
-        std::fprintf(stderr, "qsa_state_bytes: the shared KV pool is not available in the SYCL engine\n");
+        std::fprintf(stderr, "qsa_state_bytes: the CUDA shared KV pool is not available in the SYCL engine\n");
         std::abort();
     }
+    return qsa_slot_state_bytes(g, max_cells, with_rope, ring_cells, false);
+}
+
+uint64_t qsa_slot_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells, bool shared_kv) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     uint64_t n = 0;
-    if (!(g_kv_elastic && p.mode == 0))   // the elastic K/V's pools are in their own VMM range
+    if (!shared_kv && !(g_kv_elastic && p.mode == 0))   // the elastic K/V's pools are in their own VMM range
         n += kv_pool_bytes(s, p.slots, g_kv_hybrid && ring_cells <= 0,
                            g_kv_int8 || g_kv_hybrid) + 4 * 16;   // K/V pools (the VRAM slots)
     n += (uint64_t) p.pages * 4;                                               // page_table
@@ -787,9 +797,15 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                         std::shared_ptr<SharedKvBinding>* shared_binding, int32_t shared_layer_idx) {
     (void) shared_layer_idx;
     if (shared_arena || shared_binding) {   // #9141's shared KV pool is CUDA only (see qsa_state_bytes)
-        std::fprintf(stderr, "qsa_state_init: the shared KV pool is not available in the SYCL engine\n");
+        std::fprintf(stderr, "qsa_state_init: the CUDA shared KV pool is not available in the SYCL engine\n");
         std::abort();
     }
+    return qsa_slot_state_init(g, max_cells, base, st, share_rope, ring_cells, nullptr, 0);
+}
+
+uint64_t qsa_slot_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
+                             const QsaState* share_rope, int64_t ring_cells, SharedKvSlot* shared_kv,
+                             int64_t shared_layer) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     const int64_t pages = p.pages;
@@ -809,7 +825,15 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     const uint64_t rows = (uint64_t) p.slots * s.n_head_kv * s.page_size;   // VRAM rows: the slots
     const uint64_t q4_row = strata::kernels::kv_q4_bytes_per_head((int) s.head_dim);
     st.kv_elastic = -1;
-    if (g_kv_elastic && p.mode == 0) {
+    if (shared_kv) {
+        st.shared_kv = shared_kv;
+        st.shared_kv_layer = shared_layer;
+        st.n_slots = shared_kv->arena->pages.total_pages;
+        st.k_q = reinterpret_cast<int8_t*>(shared_kv->arena->array(shared_layer, 0));
+        st.v_q = reinterpret_cast<int8_t*>(shared_kv->arena->array(shared_layer, 1));
+        st.k_scale = reinterpret_cast<uint16_t*>(shared_kv->arena->array(shared_layer, 2));
+        st.v_scale = reinterpret_cast<uint16_t*>(shared_kv->arena->array(shared_layer, 3));
+    } else if (g_kv_elastic && p.mode == 0) {
         // the elastic K/V: each array at a chunk boundary of the state's own range, the first cells mapped
         const uint64_t slot_rows = (uint64_t) s.n_head_kv * s.page_size;
         const uint64_t scale_row = (uint64_t) (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2;
@@ -861,6 +885,14 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         st.v_pool = c.take<uint16_t>(rows * s.head_dim);
     }
     st.page_table = c.take<int32_t>((uint64_t) pages);
+    if (shared_kv) {
+        if (shared_layer == 0) {
+            shared_kv->device_table = st.page_table;
+            shared_kv->publish(0, pages, dpct::get_in_order_queue());
+        } else {
+            st.page_table = shared_kv->device_table;
+        }
+    }
     st.n_pages = pages;
     st.max_cells = max_cells;
     st.map = strata::kernels::KvStreamMap{};
@@ -977,7 +1009,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     }
     // the page table starts as the IDENTITY, which is the simplest legal mapping and what a caller that does
     // not page at all wants; a streamed state starts with nothing resident, a ring at `block % n_slots`.
-    if (p.mode == 0) {
+    if (!shared_kv && p.mode == 0) {
         std::vector<int32_t> tab((size_t) pages);
         for (int64_t i = 0; i < pages; ++i) tab[(size_t) i] = (int32_t) i;
         dpct::get_in_order_queue()
@@ -985,7 +1017,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             .wait();
     } else if (p.mode == 1) {
         strata::kernels::kv_stream_reset(st.map, nullptr);
-    } else {
+    } else if (p.mode == 2) {
         strata::kernels::kv_ring_table(st.page_table, pages, p.slots, nullptr);
     }
     dpct::get_current_device().queues_wait_and_throw();
@@ -998,7 +1030,9 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     // an elastic state zeroes what is mapped (the rest is zeroed when it is mapped)
     const int64_t live_slots = st.kv_elastic >= 0 ? pool_slots_mapped(*g_pools[(size_t) st.kv_elastic]) : st.n_slots;
     const size_t rows = (size_t) live_slots * s.n_head_kv * s.page_size;
-    if (st.kv_hybrid) {
+    if (st.shared_kv) {
+        // The session releases its references once, before clearing the indexer.
+    } else if (st.kv_hybrid) {
         strata::big_fill_zero(*cs, st.k_q, rows * s.head_dim);
         strata::big_fill_zero(*cs, st.k_scale,
                    rows * (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2);

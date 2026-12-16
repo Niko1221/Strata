@@ -68,10 +68,15 @@ struct ConversationCheckpoint {
     // Ordinary layer-split checkpoints retain each device's running state.
     // Whole-session parking is currently single-GPU and rejects these parts.
     std::vector<ConversationCheckpoint> stage_parts;
+    // A saved GDN state is immutable. A shared-KV park can carry an existing
+    // checkpoint into another branch without duplicating its host payload.
+    std::shared_ptr<const std::vector<uint8_t>> shared_gdn;
+
+    const std::vector<uint8_t>& gdn_bytes() const { return shared_gdn ? *shared_gdn : gdn; }
 
     size_t bytes() const {
         size_t n = ids.capacity() * sizeof(int32_t) + imgs.capacity() * sizeof(ConversationImageKey) +
-               gdn.capacity() + ple.capacity() + tails.capacity() + dead.capacity() + block_pos.capacity() +
+               gdn_bytes().capacity() + ple.capacity() + tails.capacity() + dead.capacity() + block_pos.capacity() +
                stage_parts.capacity() * sizeof(ConversationCheckpoint);
         for (const auto& part : stage_parts) n += part.bytes();
         return n;
@@ -110,9 +115,11 @@ struct ConversationKvReuse {
     // Loop execution mode compatibility key (0 when --loop-adapter is off; prevents cross-mode K/V reuse).
     uint64_t loop_key = 0;
 #endif
+    bool borrowed_prefix = false;
+    std::vector<uint64_t> shared_kv_versions;
     size_t bytes() const {
         size_t n = kv.capacity() * sizeof(ConversationKv) + stages.capacity() * sizeof(ConversationKvReuse) +
-                   ids.capacity() * sizeof(int32_t);
+                   ids.capacity() * sizeof(int32_t) + shared_kv_versions.capacity() * sizeof(uint64_t);
         for (const auto& layer : kv) n += layer.bytes();
         for (const auto& s : stages) n += s.bytes();
         return n;
@@ -161,7 +168,8 @@ inline ConversationCheckpointSplit conversation_checkpoints_split(std::vector<Co
         for (size_t k = 0; k < stages; ++k) {
             auto& dst = out.parts[k][w];
             auto& src = c.stage_parts[k];
-            dst.gdn = std::move(src.gdn); dst.dev_tag = src.dev_tag; dst.ple = std::move(src.ple);
+            dst.gdn = std::move(src.gdn); dst.shared_gdn = std::move(src.shared_gdn);
+            dst.dev_tag = src.dev_tag; dst.ple = std::move(src.ple);
             dst.tails = std::move(src.tails); dst.dead = std::move(src.dead);
             dst.block_pos = std::move(src.block_pos);
         }
@@ -226,6 +234,7 @@ struct SavedConversation {
 #endif
     // with a layer split, the later stages' own images, one per stage, in stage order
     std::vector<SavedConversation> stage_images;
+    std::vector<uint64_t> shared_kv_versions; // Process-local, never serialized.
     // STRATA_PARK_ASYNC: set while a background copy fills this image's K/V; its deleter waits for that copy, and as
     // one of the last members it runs before any buffer is freed (whichever copy of the image goes last)
     std::shared_ptr<void> pending;
@@ -239,7 +248,7 @@ struct SavedConversation {
     }
 
     size_t bytes() const {
-        size_t n = live.bytes() + checkpoints.capacity() * sizeof(ConversationCheckpoint) +
+        size_t n = live.bytes() + shared_kv_versions.capacity() * sizeof(uint64_t) + checkpoints.capacity() * sizeof(ConversationCheckpoint) +
                    kv.capacity() * sizeof(ConversationKv);
         for (const auto& s : stage_images) n += s.bytes();
         for (const auto& c : checkpoints) n += c.bytes();
@@ -349,11 +358,11 @@ public:
 #endif
         reuse_ = {};
 #ifdef STRATA_WITH_LOOP
-        ConversationKvReuse candidate{std::move(kv), tokens, tokens, {}, std::move(ids), loop_key};
-        for (auto& k : stage_kv) candidate.stages.push_back(ConversationKvReuse{std::move(k), tokens, tokens, {}, {}, loop_key});
+        ConversationKvReuse candidate{std::move(kv), tokens, tokens, {}, std::move(ids), loop_key, false, {}};
+        for (auto& k : stage_kv) candidate.stages.push_back(ConversationKvReuse{std::move(k), tokens, tokens, {}, {}, loop_key, false, {}});
 #else
-        ConversationKvReuse candidate{std::move(kv), tokens, tokens, {}, std::move(ids)};
-        for (auto& k : stage_kv) candidate.stages.push_back(ConversationKvReuse{std::move(k), tokens, tokens, {}, {}});
+        ConversationKvReuse candidate{std::move(kv), tokens, tokens, {}, std::move(ids), false, {}};
+        for (auto& k : stage_kv) candidate.stages.push_back(ConversationKvReuse{std::move(k), tokens, tokens, {}, {}, false, {}});
 #endif
         if (enabled() && candidate.bytes() <= budget_ - bytes_) reuse_ = std::move(candidate);
     }
@@ -485,6 +494,28 @@ public:
     const SavedConversation* find(uint64_t serial) const {
         const size_t i = index_of(serial);
         return i == SIZE_MAX ? nullptr : &entries_[i];
+    }
+    // The first differing generation ends the byte-identical prefix. Token
+    // equality alone cannot establish identity for pages computed separately.
+    const std::vector<ConversationKv>* shared_kv_donor(const std::vector<uint64_t>& versions, size_t& pages) const {
+        const std::vector<ConversationKv>* donor = nullptr;
+        pages = 0;
+        const auto consider = [&](const std::vector<uint64_t>& previous, const std::vector<ConversationKv>& kv) {
+            const size_t end = std::min(versions.size(), previous.size());
+            size_t same = 0;
+            while (same < end && versions[same] != 0 && versions[same] == previous[same]) ++same;
+            if (same > pages) {
+                pages = same;
+                donor = &kv;
+            }
+        };
+        for (const auto& entry : entries_) consider(entry.shared_kv_versions, entry.kv);
+        consider(reuse_.shared_kv_versions, reuse_.kv);
+        return donor;
+    }
+    void set_retained_shared_kv_versions(std::vector<uint64_t>&& versions) {
+        if (!reuse_.kv.empty() && versions.capacity() <= (budget_ - bytes()) / sizeof(uint64_t))
+            reuse_.shared_kv_versions = std::move(versions);
     }
     // While a borrowed entry (the donor) is being restored, parking the outgoing conversation must not evict or drop
     // it: guard() it.  When the outgoing image fits only without it, make_room refuses before evicting anything and

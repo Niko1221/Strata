@@ -39,13 +39,14 @@ def with_hold(script: str, says_holdb: bool = True) -> str:
              "\"hold\" if hold_on and out >= hold[0] and (out < n or slot is not None) else \"length\")\n")
     s = swap(s, "                active[slot] = [toks[1:], max_new, 1]\n", "                active[slot] = [toks[1:], max_new, 1, hold, hold_on]\n")
     s = swap(s, "        left, max_new, produced = active[b]\n", "        left, max_new, produced, hold, hold_on = active[b]\n")
+    # Keep the batch engine's finish reason (kv_yield or length) when the request reaches its token limit.
     s = swap(s, "        print(f\"BT {b} {t}\", flush=True)\n        if b in meta:\n            meta[b][1].append(t)\n"
                 "        if t == 257 or produced >= max_new:\n"
-                "            fin = 'stop' if t == 257 else 'cancel' if b in stopped else 'length'\n",
+                "            fin = 'stop' if t == 257 else 'cancel' if b in stopped else ",
              "        print(f\"BT {b} {t}\", flush=True)\n        if b in meta:\n            meta[b][1].append(t)\n"
              "        if hold_on and t == hold[1]:\n            hold_on = False\n"
              "        if t == 257 or produced >= max_new or (hold_on and produced >= hold[0]):\n"
-             "            fin = 'stop' if t == 257 else 'cancel' if b in stopped else 'length' if produced >= max_new else 'hold'\n")
+             "            fin = 'stop' if t == 257 else 'cancel' if b in stopped else 'hold' if produced < max_new else ")
     s = swap(s, "            active[b] = [left, max_new, produced]\n", "            active[b] = [left, max_new, produced, hold, hold_on]\n")
     return s
 

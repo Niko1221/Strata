@@ -5,7 +5,10 @@
 #include "strata/sycl_queue.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "s26_tsum.dp.hpp"
+#include "qwen4_bf16_project.hpp"
 #include "strata/kernels/bf16_bits.hpp"
+#include "strata/kernels/window_limits.hpp"
+#include "../../qwen4_bmg.hpp"
 
 #include <cstdlib>
 #include <limits>
@@ -526,7 +529,54 @@ int mmvf_block_size(int64_t n_in) {
     return best;
 }
 
+bool qwen4_mmvf_shape(int64_t n_in, int64_t n_out, dpct::queue_ptr queue) {
+    return n_in == 2048 && (n_out == 128 || n_out == 256 || n_out == 512) &&
+           qwen4_bmg::dense_gdn() && qwen4_bmg::verify(queue->get_device());
+}
+
+template <int NT, bool Pair = false>
+void launch_qwen4_mmvf(const float* x, int64_t ldx, const uint16_t* w, float* y,
+                       int64_t ldy, int64_t n_out, dpct::queue_ptr queue,
+                       const uint16_t* other_w = nullptr, float* other_y = nullptr, int64_t other_out = 0) {
+    constexpr int input_width = 2048, subgroup_width = 16, warps = 8, threads = subgroup_width * warps;
+    strata::kprof::kp(queue, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& cgh) {
+        sycl::local_accessor<float, 1> partials(NT * warps, cgh);
+        cgh.parallel_for(sycl::nd_range<1>{size_t(n_out + (Pair ? other_out : 0)) * threads, threads},
+            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(subgroup_width)]] {
+                const size_t group = item.get_group_linear_id();
+                const bool second = Pair && group >= size_t(n_out);
+                const size_t row = second ? group - n_out : group;
+                const auto* matrix = second ? other_w : w;
+                qwen4_bf16_project<NT>(item, x, ldx, matrix + row * input_width,
+                                       (second ? other_y : y) + row, second ? other_out : ldy, partials);
+            });
+    });
+}
+
 }  // namespace
+
+bool qwen4_indexer_pair(const float* x, const uint16_t* key, const uint16_t* query,
+                        float* k, float* q, int tokens, void* stream) {
+    if (tokens < 2 || tokens > 8 || !x || !key || !query || !k || !q ||
+        (reinterpret_cast<uintptr_t>(x) & 7u) ||
+        ((reinterpret_cast<uintptr_t>(key) | reinterpret_cast<uintptr_t>(query)) & 3u) ||
+        std::getenv("STRATA_MMVF_ROWS") || !strata::qwen4_bmg::qsa()) return false;
+    auto* st = strata::q_of(stream);
+    if (!qwen4_mmvf_shape(2048, 128, st)) return false;
+    auto launch = [&]<int T>() {
+        launch_qwen4_mmvf<T, true>(x, 2048, key, k, 128, 128, st, query, q, 512);
+    };
+    switch (tokens) {
+        case 2: launch.template operator()<2>(); break;
+        case 3: launch.template operator()<3>(); break;
+        case 4: launch.template operator()<4>(); break;
+        case 5: launch.template operator()<5>(); break;
+        case 6: launch.template operator()<6>(); break;
+        case 7: launch.template operator()<7>(); break;
+        case 8: launch.template operator()<8>(); break;
+    }
+    return true;
+}
 
 bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                    int64_t n_in, int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux,
@@ -575,6 +625,13 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
 
 void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                int64_t n_in, int64_t n_out, int n_tok, void* stream) {
+    if (n_tok > kVerifyNarrowT && n_tok <= kWindowMaxT) {
+        for (int token = 0; token < n_tok; token += kVerifyNarrowT) {
+            bf16_gemv_fp32_mmvf_multi(x + token * ldx, ldx, w, y + token * ldy, ldy, n_in, n_out,
+                                     std::min(kVerifyNarrowT, n_tok - token), stream);
+        }
+        return;
+    }
     if (n_tok == 1 && ldy >= n_out) { bf16_gemv_fp32_mmvf(x, w, y, n_in, n_out, stream); return; }
     if (n_tok < 1 || n_tok > 8 || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 || x == nullptr ||
         w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
@@ -616,6 +673,18 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
                 std::string("bf16_gemv_fp32_mmvf_multi launch: ") +
                 dpct::get_error_string_dummy(result));
         return;
+    }
+    if (ldx >= n_in && ldy >= n_out && (reinterpret_cast<uintptr_t>(w) & 3u) == 0 &&
+        qwen4_mmvf_shape(n_in, n_out, st)) {
+        switch (n_tok) {
+            case 2: launch_qwen4_mmvf<2>(x, ldx, w, y, ldy, n_out, st); return;
+            case 3: launch_qwen4_mmvf<3>(x, ldx, w, y, ldy, n_out, st); return;
+            case 4: launch_qwen4_mmvf<4>(x, ldx, w, y, ldy, n_out, st); return;
+            case 5: launch_qwen4_mmvf<5>(x, ldx, w, y, ldy, n_out, st); return;
+            case 6: launch_qwen4_mmvf<6>(x, ldx, w, y, ldy, n_out, st); return;
+            case 7: launch_qwen4_mmvf<7>(x, ldx, w, y, ldy, n_out, st); return;
+            case 8: launch_qwen4_mmvf<8>(x, ldx, w, y, ldy, n_out, st); return;
+        }
     }
 #define STRATA_MMVF_M(N)                                                       \
     case N:                                                                    \
@@ -857,6 +926,10 @@ void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
         (reinterpret_cast<uintptr_t>(y) & 3u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf: null or misaligned pointer");
     const dpct::queue_ptr st = strata::q_of(stream);
+    if (qwen4_mmvf_shape(n_in, n_out, st)) {
+        launch_qwen4_mmvf<1>(x, n_in, w, y, n_out, n_out, st);
+        return;
+    }
 #define STRATA_MMVF_CASE(N)                                                    \
     case N: {                                                                  \
         auto exp_props = sycl::ext::oneapi::experimental::properties{};        \

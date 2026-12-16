@@ -25,6 +25,7 @@
 #include <dpct/dpct.hpp>
 #include "strata/sycl_queue.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
+#include "../qwen4_tree.hpp"
 #include "strata/kernels/mrope.hpp"
 #include <atomic>
 #include <cmath>
@@ -63,7 +64,7 @@ append(const float *__restrict__ raw, const int32_t *__restrict__ pos_dev,
        float *__restrict__ dead, float *__restrict__ pooled,
        int32_t *__restrict__ block_pos, int max_cells, float theta_scale,
        float freq_scale, float corr_low, float corr_high, float ext_factor,
-       float mscale, const int32_t *__restrict__ mtab, RopeTab rt) {
+       float mscale, const int32_t *__restrict__ mtab, RopeTab rt, int first_block = 0) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
 auto &values = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[D]>(
     sycl::ext::oneapi::this_work_item::get_work_group<3>());
@@ -163,9 +164,9 @@ auto &values = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[D]>(
                         const float a = values[pair], z = values[pair + ROT / 2];
                         y = d < ROT / 2 ? a * c - z * s : a * s + z * c;
                     }
-                    pooled[std::size_t(b) * D + d] = y;
+                    pooled[std::size_t(b - first_block) * D + d] = y;
                     if (pos == 0) dead[d] = y;
-                    else pooled[std::size_t(b + 1) * D + d] = dead[d];
+                    else pooled[std::size_t(b + 1 - first_block) * D + d] = dead[d];
                     if (d == 0 && pos != 0) *block_pos = rope_pos;
                 }
             }
@@ -373,7 +374,44 @@ bool overlaps(Span a, Span b) {
     const auto x = reinterpret_cast<std::uintptr_t>(a.p), y = reinterpret_cast<std::uintptr_t>(b.p);
     return x < y + b.n && y < x + a.n;
 }
+void validate_append_spans(const float* raw, const int32_t* relative_pos_device,
+                           int pos_stride, int n_steps, const float* gamma, const QsaIndexerBuffers& b,
+                           int64_t max_cells, const float* tail_src) {
+    const std::size_t pos_span = (n_steps == 1 || pos_stride <= 0) ? 4 : (std::size_t(n_steps - 1) * pos_stride + 1) * 4;
+    const Span spans[] = {{raw,std::size_t(n_steps)*D*4},{relative_pos_device,pos_span},{gamma,D*4},{b.tail,(R-1)*D*4},
+        {b.dead,D*4},{b.pooled,std::size_t(max_cells/R+1)*D*4},{b.block_pos,4},{tail_src,(R-1)*D*4}};
+    const int count = tail_src ? 8 : 7;
+    for (int i = 0; i < count; ++i) validate(spans[i]);
+    for (int i = 0; i < count; ++i) for (int j = i + 1; j < count; ++j)
+        if (overlaps(spans[i], spans[j])) throw std::invalid_argument("native QSA indexer buffers overlap");
+}
 } // namespace
+
+// Eight independent ancestry paths; each owns its speculative blocks and tail. Absolute positions
+// remain available to RoPE. The local storage omits immutable prefix blocks.
+void qwen4_tree_pools(float* rows, int stride, int T, int n, int tail_words, int pool_offset, const int32_t* root, float* dead, const float* gamma,
+                      float eps, int max_cells, const RopeScaling& scaling, void* stream) {
+    const float theta_scale = powf((float)scaling.freq_base, -2.f / ROT);
+    const RopeKernelArgs k = scaling.kernel_args(ROT);
+    const RopeTab rt = rope_table_for(scaling);
+    auto launch = [&]<bool TABLE>() {
+        strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)->submit([&](sycl::handler& cgh) {
+            const auto mt = mrope_table();
+            cgh.parallel_for(sycl::nd_range<3>(sycl::range<3>(n, 1, THREADS), sycl::range<3>(1, 1, THREADS)),
+                             [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(32)]] {
+                                 float* row = rows + size_t(it.get_group(0)) * stride;
+                                 float* tail = row + T * D;
+                                 int32_t* pos = reinterpret_cast<int32_t*>(tail + tail_words);
+                                 append<TABLE>(row, pos + 1, 1, T, 0, gamma, eps, tail, dead, row + pool_offset, pos, max_cells, theta_scale,
+                                               k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mt, rt, *root / R);
+                             });
+        });
+    };
+    if (rt.cos)
+        launch.template operator()<true>();
+    else
+        launch.template operator()<false>();
+}
 
 void native_qsa_indexer_set_enabled(bool value) { enabled.store(value, std::memory_order_relaxed); }
 bool native_qsa_indexer_enabled() { return enabled.load(std::memory_order_relaxed); }
@@ -387,12 +425,7 @@ void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_p
         int64_t(pos_base) + max_cells > INT32_MAX || !std::isfinite(epsilon) || epsilon <= 0.0f ||
         rope_scaling_invalid(scaling) != nullptr)
         throw std::invalid_argument("native QSA indexer requires fixed geometry, aligned position base, positive capacity/epsilon, valid frequency/scaling and explicit stream");
-    const std::size_t pos_span = (n_steps == 1 || pos_stride <= 0) ? 4 : (std::size_t(n_steps - 1) * pos_stride + 1) * 4;
-    const Span spans[] = {{raw,std::size_t(n_steps)*D*4},{relative_pos_device,pos_span},{gamma,D*4},{b.tail,(R-1)*D*4},
-        {b.dead,D*4},{b.pooled,std::size_t(max_cells/R+1)*D*4},{b.block_pos,4}};
-    for (const auto& span : spans) validate(span);
-    for (int i = 0; i < 7; ++i) for (int j = i + 1; j < 7; ++j)
-        if (overlaps(spans[i], spans[j])) throw std::invalid_argument("native QSA indexer buffers overlap");
+    validate_append_spans(raw, relative_pos_device, pos_stride, n_steps, gamma, b, max_cells, nullptr);
     const float theta_scale = powf((float) scaling.freq_base, -2.0f / ROT);
     const RopeKernelArgs k = scaling.kernel_args(ROT);   // none: the identity constants
     const RopeTab rt = rope_table_for(scaling);
@@ -466,6 +499,51 @@ void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_p
     */
     if (error !=
         0) throw std::runtime_error(dpct::get_error_string_dummy(error));
+}
+
+void native_qsa_indexer_append_steps_layers(const float* raw0, int64_t raw_stride,
+                                            const int32_t* relative_pos_device, int pos_stride,
+                                            int n_steps, int32_t pos_base, float epsilon,
+                                            const QsaIndexerLayers& layers, int n_layers, const QsaShapes& s,
+                                            int64_t max_cells, const RopeScaling& scaling, void* stream) {
+    if (n_steps <= 0 || n_layers <= 0) return;
+    if (!raw0 || raw_stride < int64_t(n_steps) * D || raw_stride > INT64_MAX / n_layers ||
+        !stream || n_layers > QsaIndexerLayers::kMax || s.idx_dim != D || s.idx_block != R ||
+        s.n_rot != ROT || max_cells < 1 || max_cells > INT32_MAX || pos_base < 0 || pos_base % R ||
+        int64_t(pos_base) + max_cells > INT32_MAX || !std::isfinite(epsilon) || epsilon <= 0.0f ||
+        rope_scaling_invalid(scaling) != nullptr)
+        throw std::invalid_argument("native QSA indexer (layers): bad geometry, layer count or parameters");
+    for (int i = 0; i < n_layers; ++i) {
+        const QsaIndexerBuffers b{layers.tail[i], layers.dead[i], layers.pooled[i], layers.block_pos[i]};
+        validate_append_spans(raw0 + i * raw_stride, relative_pos_device, pos_stride, n_steps, layers.gamma[i],
+                              b, max_cells, layers.tail_src[i]);
+    }
+    const float theta_scale = powf(float(scaling.freq_base), -2.0f / ROT);
+    const RopeKernelArgs k = scaling.kernel_args(ROT);
+    const RopeTab rt = rope_table_for(scaling);
+    auto* q = strata::q_of(stream);
+    auto launch = [&]<bool HasTable>() {
+        const auto props = sycl::ext::oneapi::experimental::properties{
+            sycl::ext::oneapi::experimental::use_root_sync};
+        strata::kprof::kp(q, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& h) {
+            const auto* mtab = mrope_table();
+            h.parallel_for(sycl::nd_range<3>{{1, 1, size_t(n_layers) * THREADS}, {1, 1, THREADS}},
+                           props, [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(32)]] {
+                const int layer = item.get_group(2);
+                if (const float* src = layers.tail_src[layer]) {
+                    for (int i = item.get_local_id(2); i < (R - 1) * D; i += THREADS)
+                        layers.tail[layer][i] = src[i];
+                    item.barrier();
+                }
+                append<HasTable>(raw0 + layer * raw_stride, relative_pos_device, pos_stride, n_steps, pos_base,
+                                 layers.gamma[layer], epsilon, layers.tail[layer], layers.dead[layer],
+                                 layers.pooled[layer], layers.block_pos[layer], int(max_cells), theta_scale,
+                                 k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mtab, rt);
+            });
+        });
+    };
+    if (rt.cos != nullptr) launch.template operator()<true>();
+    else launch.template operator()<false>();
 }
 
 void native_qsa_indexer_append(const float* raw, const int32_t* relative_pos_device, int32_t pos_base,
