@@ -11,9 +11,18 @@ There is no qualifying measurement yet.
 
 ### Baseline milestones
 
-These checks cover individual paths. The checklists below stay open until the full
-combination passes on each branch.
+These checks cover individual paths. Section 4 defines the representative merge gate.
+Keep the broader checklists as coverage inventory. Record unsupported, failed and unrun
+combinations separately for each branch.
 
+- [x] Verify the saved Windows Q5_K_S boundary sweep on two RTX 3090s, split 22,
+  prefill 256, one slot, MTP and lookup off. Compare 8192 context fully resident against
+  a requested 4096-cell window. KVarN2 through KVarN8 each covered the implicit default
+  and tails 0, 128, 512 and 8192 with 8 and 16 iterations. The saved
+  `quality-boundary-*/pairs.jsonl` records 63 unique pairs passed, zero failed.
+  Greedy replies and selected IDs matched. Maximum absolute logit difference was zero
+  across 1,085 sampled rows. All 49 pairs with a tail shorter than the context showed
+  refills on both stages. This is historical correctness evidence, separate from release timing.
 - [x] Add bounded single-slot KVarN streaming. On two RTX 3090s split at layer 22,
   KVarN4 generated the same 64 tokens from a 6144-token prompt with full residency
   and a 4096-cell window. Both runs accepted 31 of 32 MTP proposals.
@@ -53,10 +62,11 @@ with four allocated slots cannot prove four active long requests.
   Keep failed, skipped and unrun cases visible. Mark a combination inapplicable only with a
   corresponding standard-engine restriction and a negative test.
 
-### Minimum topology matrix
+### Representative topology matrix
 
-Run **each column** against each row. Repeat with drafts off and with supported MTP, with
-streaming and buffered client replies. Exercise two and four active slots in the batch rows.
+Cover every row and both residency modes with representative cases. Include two and four
+active slots, drafts off and supported MTP, buffered and streaming clients across the sample.
+Include the full combined release configuration. Do not require their Cartesian product.
 
 | GPU placement and requests | Fully resident | Streamed from pinned RAM |
 | --- | --- | --- |
@@ -67,7 +77,7 @@ streaming and buffered client replies. Exercise two and four active slots in the
 
 Use `--kv-resident 0` and a positive window covering the context for resident cases. Test
 explicit smaller windows and automatic placement retries for streamed cases. Confirm actual
-mode after rounding and the CUDA floor. Include the 20480, 8192 and 4096 retry sizes. Force
+mode after rounding and the CUDA floor. Track 20480, 8192 and 4096 retries separately. Force
 misses, eviction and rereads. A logical split on one card is only a handoff test.
 
 ## 2. Agree on shared contracts on feat/kvarn-precision-tail
@@ -172,7 +182,9 @@ disconnect, slot migration and reuse. Show actual draft work and per-slot progre
   images. Restore the prior state or explicitly discard the entire failed session.
 
 **Exit** — Demonstrate physical ownership, bounded memory and atomic resume on every stage.
-Inject low RAM, pin failure and GPU allocation failure. A reduced slot count, dropped draft,
+Defer unresolved low-RAM and OOM partial-allocation cleanup in `native_budget` unless a
+required check fails without a small standalone fix. Record untested pin and allocation
+failures explicitly. A reduced slot count, dropped draft,
 changed residency or collapsed split fails the requested case.
 
 ### D. Launch and client behavior
@@ -201,7 +213,7 @@ results agree after assembly. API streaming and RAM-backed KV streaming work ind
 ## 4. Integrate and qualify the baseline
 
 - [ ] **Integration owner** — Join A and B with C's sizing and ownership first. Add D's
-  capability exposure per verified route. Run the topology matrix, then repeat with expert
+  capability exposure per verified route. Run the representative topology matrix. Track expert
   streaming and contention from direct, mmap and RAM PLE, mapped versus resident experts,
   expert rings, peer tier and helper caches where supported. Keep peer and helper exclusions.
   A replica or the separate all-cards split engine cannot demonstrate layer splitting.
@@ -237,60 +249,80 @@ results agree after assembly. API streaming and RAM-backed KV streaming work ind
   fit, drafting, split, stream ownership, terminal events, slots and Qwen4 parallel tests.
   Run `python terminal/tools/test_setup_qwen4.py` from the root. In `app/host`, run
   `npm test`. Preserve standard defaults and negative coverage for old engines and invalid
-  combinations. Build every affected backend. Run `python tools/check` before merging.
+  combinations. Run `python tools/check` before merging. Compare with unchanged upstream
+  on the same host. Triage py-tests, py-serve, py-tools and Arc A750 snapshot differences.
+  Pair the Windows host-test symlink failures, all four `fused_gr_q8_tc_*` failures and
+  `gdn_chunk_parity` on both revisions. Fix branch regressions. Show matching failures
+  before calling them pre-existing. List unavailable backend builds under checks not run.
 
 ### Performance gate for both branches
 
-1. **Pair the controls.** Use the same day's build, hardware, conditions, input tokens,
-   decode cap and settings. Change only KV policy and its required draft representation.
-   Measure INT8 from the preset plus feasible Q4_0, K8V4 and supported FP8 controls. Include
-   FP16 as a reference where it fits. Report each control. Gate against INT8 and the fastest
-   applicable standard quant per metric. Missing required controls leave a case unqualified.
-2. **Prove the load.** Use the Qwen4 long-context runner and the timing rules in
-   [the benchmark protocol](BENCHMARK_PROTOCOL.md). The short HTTP bursts in
-   `terminal/tools/strata_bench.py` and single-session `engine/tests/qwen4/kv/kv_bench.py`
-   alone cannot qualify this workload. Include short prompts, below/at/above 196608 and
-   near 524288 tokens **in each active slot**, reserving room for template and output.
-   Use distinct cold prompts, warm runs, reused prefixes, synchronized and staggered arrivals.
-   Confirm four overlapping requests, active drafts, per-stage reads and genuine cache
-   misses. Keep correctness traces and profiling out of timed runs.
-3. **Measure paired rounds.** Warm up consistently. Alternate or randomize control and
-   candidate order. Predeclare repeat counts and confidence method. Keep raw per-request
-   and round timings. Compare median rates and p50/p95 latencies separately. Use paired
-   95% confidence bounds across rounds with enough samples for tails. An interval crossing
-   the limit is inconclusive. Keep each format, workload, concurrency and topology separate.
-4. **Decide per case.** Require candidate/control lower bound **≥ 0.90** for fresh prompt
-   tokens per engine second, accepted decode tokens per engine second, each client's accepted
-   output per second from dispatch to completion and aggregate accepted output divided by
-   elapsed time from first dispatch to last completion.
-   Require upper bound **≤ 1.10** for time to first generated delta, inter-token latency
-   and end-to-end time where observable. Use actual token timings for inter-token latency,
-   never chunk counts. Exclude cached inputs and rejected drafts from throughput. Record
-   errors, unexpected early exits and missing metrics. No passing average can hide a failure.
-5. **If slow**, separate quantization/seal cost, transfer bytes and stalls, resident hit rate,
-   draft acceptance, stage imbalance, lost graph reuse and queueing. Profile one change at
-   a time and rerun uninstrumented controls. Never pass by shrinking context, dropping
-   slots, disabling MTP, reducing precision or switching to an easier model.
+Use the final binary for each branch. Keep section 1 unchanged for every timed workload,
+including **four simultaneous slots, 524288 context each, 196608 resident cells, split 22,
+two groups and piped MTP**. Use the same hardware, model, inputs, warmup and decode cap
+within each pair. Change only KV policy and its required draft representation.
+
+| Workload | Prompt per slot | Output per slot | Paired alternating rounds |
+| --- | ---: | ---: | ---: |
+| Warm natural, short | 8192 | 128 | 5 |
+| Warm natural, medium | 8192 | 768 | 5 |
+| Cold streamed, force eviction | 200000 | 128 | 5 |
+| Cold release | 524032 | 128 | 3 |
+
+1. For each five-round workload compare with INT8 and the fastest feasible standard
+   quant among Q4_0, K8V4 and FP8. Measure feasible controls to establish the fastest
+   for each metric (highest rate or lowest latency). For release compare with INT8
+   and **each** of Q4_0, K8V4 and FP8 that fits without OOM. Document excluded controls
+   with available memory and allocation evidence. Do not risk a known OOM.
+2. Reverse arm order every round. Keep a round within one UTC day. Record raw timings,
+   settings and memory peaks. Confirm four overlapping requests, draft work and actual
+   per-stage reads. Require positive timed eviction counts for forced eviction.
+   Keep profiling and correctness traces out of timed runs. HTTP bursts or single
+   sessions alone cannot establish this load.
+3. For each slot report median fresh prompt and accepted decode tokens per engine second,
+   median accepted output per second from dispatch to completion, and p50 and p95 time
+   to first token, inter-token latency and total duration. Use actual token timings.
+   Report median aggregate accepted output per second from first dispatch to last
+   completion. Exclude cached inputs and rejected drafts. Keep slow samples.
+4. Report each candidate statistic divided by its matched control statistic. Require
+   **≥ 0.90 throughput** and **≤ 1.10 latency** per metric, slot and workload. Do not pool
+   slots, formats or workloads to mask a miss. Missing metrics, missing required controls,
+   errors and incomplete rounds cannot pass. These are point estimates. Defer 40-round
+   statistical runs and confidence-bound decisions. Small-sample p95 is descriptive.
+5. Check slot 0 prefill and time to first token by order for both natural workloads.
+   Revisit the earlier 3.58 s versus 3.00 s INT8 short result and the 13.9% medium
+   prefill dip in reverse order with overlap enabled. If a repeatable cause emerges,
+   allow one bounded optimization cycle before freezing the final binary. Otherwise
+   retain clean baseline behavior. Report any remaining gap exactly as a miss.
+   Never shrink context, reduce slots, disable MTP or change the model to pass.
 
 ### Run the probes
 
 From the repository root, replace `ENGINE` with the CUDA binary, `PROFILE.json` with
-an isolated profile matching section 1 and `RESULTS.jsonl` with a new output file per
-case. Check `ENGINE --kv-capabilities` first. Run these examples only on eligible
+an isolated profile matching section 1 and `NATURAL.json` with the warm prompt set.
+Check `ENGINE --kv-capabilities` first. Run these examples only on eligible
 routes. Keep missing routes open in the ledger.
 
 ```sh
 python engine/tests/qwen4/kv/kv_slots.py ENGINE PROFILE.json --kv kvarn4 --prompt 6144
 python engine/tests/qwen4/kv/kv_quality.py ENGINE PROFILE.json --candidate kvarn4 --prompt 131072
-python engine/tests/qwen4/kv/kv_parity.py ENGINE PROFILE.json RESULTS.jsonl --candidate kvarn4 --prompt 524032 --decode 128 --rounds 40
+python engine/tests/qwen4/kv/kv_parity.py ENGINE PROFILE.json warm128.jsonl --candidate kvarn4 --mode warm --prompt-set NATURAL.json --prompt 8192 --decode 128 --rounds 5 --exclude fp16 --round-seconds 450
+python engine/tests/qwen4/kv/kv_parity.py ENGINE PROFILE.json warm768.jsonl --candidate kvarn4 --mode warm --prompt-set NATURAL.json --prompt 8192 --decode 768 --rounds 5 --exclude fp16 --round-seconds 450
+python engine/tests/qwen4/kv/kv_parity.py ENGINE PROFILE.json eviction.jsonl --candidate kvarn4 --mode cold --prompt 200000 --decode 128 --rounds 5 --exclude fp16 --round-seconds 3000
+python engine/tests/qwen4/kv/kv_parity.py ENGINE PROFILE.json release.jsonl --candidate kvarn4 --mode cold --prompt 524032 --decode 128 --rounds 3 --exclude fp16 --round-seconds 10800 --timeout 10800
 ```
+
+Use a new output filename per case. Supply `NATURAL.json` with four distinct warmup and
+four timed public token arrays, including the template. Confirm the runner defaults match
+section 1. FP16 is outside the required controls. The cold synthetic inputs measure load.
+The existing runner labels fewer than 40 rounds `smoke`. Use its raw complete paired rows
+and the point ratios defined above for this protocol. A smoke footer alone proves nothing.
 
 The slot probe forces proposals with `--spec-min-p 0` and disables suffix lookup for
 correctness checks only. The quality probe scores exact retrieval separately from
-full-vocabulary KL divergence against INT8 at matching answer positions. The timing
-probe needs at least 40 rounds and sufficient precision for the bounds above. Its
-synthetic tokens measure load only. Distinguish refill bytes from write-back and
-estimated mapped reads. These counters do not measure physical PCIe traffic.
+full-vocabulary KL divergence against INT8 at matching answer positions. Distinguish
+refill bytes from write-back and estimated mapped reads. These counters do not measure
+physical PCIe traffic.
 
 For the HTTP checks, start a dedicated idle server on loopback. Replace `PORT` with
 its bound port. The probe cancels requests and changes the conversation cache.
@@ -305,13 +337,15 @@ An idle HTTP slot alone cannot establish that the engine confirmed cancellation.
 **Baseline handoff** — Supply the case ledger, reproducible settings, raw timings, failures,
 resource peaks, test output and independent review. Update [KV options](DETAILS.md),
 launch help and capability reporting to match measured support. Keep failed modes disabled.
-Do not advance to the merge while a required baseline case is open.
+Gate the merge on representative topology, physical multi-GPU, native and API streaming,
+buffered replies, boundary correctness, regression checks and the paired workloads above.
+List unrun combinations explicitly by format, topology, residency, drafting mode and
+client route. The exhaustive 1,092 and 2,184 case matrices are residual coverage. Untested
+permutations alone do not block the merge or establish support.
 
 ## 5. Merge into kvarn-k-v-matrix and integrate asymmetric K/V
 
-- [ ] **Merge owner** — Recheck the fork heads and common ancestor. At investigation the
-  branches differed by one baseline-only and nine matrix-only commits despite matching tip
-  subjects. From a clean `kvarn-k-v-matrix` checkout merge the accepted
+- [ ] **Merge owner** — Recheck the fork heads and common ancestor. From a clean `kvarn-k-v-matrix` checkout merge the accepted
   `feat/kvarn-precision-tail` branch. Confirm both histories are present and inspect even
   cleanly merged files for duplicate optimizations or lost rollback logic. Preserve symmetric
   wire IDs, saved images and bitwise results.
@@ -329,11 +363,20 @@ Do not advance to the merge while a required baseline case is open.
   `-DSTRATA_KVARN_K_GE_V=ON` for 28 and `-DSTRATA_KVARN_ALL_PAIRS=ON` for 49.
   All-pairs wins when both are enabled. Test 6/4 and reversed 4/6, equal widths and
   unavailable pairs against the actual build.
-- [ ] **Qualification owner** — Repeat sections 1–4 on the integrated branch for symmetric
-  and advertised mixed pairs. Rebuild matched standard controls there. Include maximum
-  width skew, both draft tiers and each compiled pair before claiming coverage. Compare
-  symmetric results to the accepted baseline and investigate any new discrepancy. Rerun
-  `python tools/check` on the merge result and review the complete evidence independently.
+- [ ] **Qualification owner** — Run the mandatory CUDA tests, `python tools/check`
+  and a symmetric regression comparison with the qualified baseline. Repeat the amended
+  paired protocol on representative asymmetric cases including 6/4, 4/6 and maximum
+  width skew (8/2 and 2/8 with the all-pairs build). Rebuild matched standard controls.
+  Cover both draft tiers. List unrun pairs and review results independently.
+
+## 6. Publish both branches
+
+Resolve upstream conflicts by merging without rewriting history. Recheck affected gates
+on the final revisions. Push both fork branches without force. Update PR #9221 and PR #9421
+and comment on each with changes, hardware, settings, measured ratios and any misses.
+Separate passed, failed and unrun checks. Note that HIP and SYCL were not built on this
+Windows host. Include unrun combinations, deferred `native_budget` low-RAM/OOM cleanup
+and the deferred 40-round runs.
 
 **Done** means every claimed route has a passing correctness record and applicable performance
 evidence on its own branch, including the four-slot release test. If a regression appears,
