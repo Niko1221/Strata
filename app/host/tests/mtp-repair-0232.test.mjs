@@ -8,8 +8,10 @@ import './helpers/isolate-profile.mjs';   // a test run never writes the owner's
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { qwen4MtpChoice } from '../server/qwen4.mjs';
+import { isQwen4Family, qwen4MtpChoice } from '../server/qwen4.mjs';
+import { capture as captureUserArgs, flagValue, merge as mergeUserArgs } from '../server/native-user-args.mjs';
 
 const src = readFileSync(fileURLToPath(new URL('../server/native-control.mjs', import.meta.url)), 'utf8');
 const loadBlock = src.slice(src.indexOf('let drafts=await draftPlan(args,configFile),noSplit=false;'), src.indexOf('const drafterOffer=drafterOfferOf(drafts,config,args)'));
@@ -58,6 +60,40 @@ test('the installer keeps Drafting Auto and fetches only the layer', () => {
   assert.match(repairFn, /await install\(job,\{family:fam\.family,model:size\.model,vision:[^}]*drafterOnly:true\}\)/);
   assert.doesNotMatch(repairFn, /drafter:'mtp'|mtp:'on'/, 'no --mtp word: the saved choice stays Auto (setup repairs under Auto: qwen4_main_repairs_drafter)');
   assert.match(src, /const MTP_REPAIR_SUMMARY='The draft layer \(MTP\) is missing; downloading it once so replies use it again…';/);
+});
+
+test('repair and explicit MTP installs carry the existing Qwen4 context to Setup', async () => {
+  const contextFn = src.match(/function qwen4DrafterContext\(args,config\)\{[\s\S]*?^\}/m)?.[0] ?? '';
+  const installFn = src.slice(src.indexOf('async function installMtpLayer('), src.indexOf('/* 0.2.32, the owner\'s "Auto-repair on Load"'));
+  const install = [];
+  const snapshot = { catalog: { families: [{ family: 'qwen4-35b-a3b', sizes: [{ id: 'compact', model: 'Compact' }] }] } };
+  const create = new Function('snapshot', 'install', 'emit', 'flagValue', 'captureUserArgs', 'mergeUserArgs',
+    'isQwen4Family', 'dirname', 'join', 'existsSync', 'MTP_REPAIR_ON', 'MTP_REPAIR_SUMMARY',
+    `${contextFn}\n${installFn}\n${repairFn}\nreturn {repairMtpLayer,installMtpLayer};`);
+  const { repairMtpLayer, installMtpLayer } = create(snapshot, async (_job, args) => install.push(args), () => {},
+    flagValue, captureUserArgs, mergeUserArgs, isQwen4Family, dirname, join, () => true, 'repair on disk', 'repair');
+  const job = { state: 'running' };
+  const args = { model: 'compact' };
+  for (const [words, asked, expected] of [
+    [['--max-context', '32768'], undefined, 32768],
+    [['--max-ctx', '65536'], undefined, 65536],
+    [['--ctx', 32768], 65536, 65536],
+    [['--max-ctx', '--vision', '--max-context', '32768'], '', 32768],
+    [['--max-context', '--vision'], undefined, undefined],
+  ]) {
+    const config = { args: [...words, '--native', join('models', 'Compact.gguf')], vision: true };
+    await repairMtpLayer(job, { ...args, context: asked }, config);
+    await installMtpLayer(job, { ...args, context: asked }, config, { keepRunning: true });
+    assert.equal(install.length, 2);
+    assert.equal(install[0].drafter, undefined);
+    assert.equal(install[1].drafter, 'mtp');
+    assert.equal(install[1].gguf_dir, 'models');
+    for (const payload of install.splice(0)) {
+      assert.equal(payload.context, expected);
+      assert.equal(payload.vision, 'yes');
+      assert.equal(payload.drafterOnly, true);
+    }
+  }
 });
 
 test('a layer file already on the disk (Control: mtp_gb 0) is turned back on without a download', () => {
