@@ -85,6 +85,10 @@ async def typed(pilot, text):
 
 class Base(unittest.TestCase):
     def setUp(self):
+        # The screen assertions expect Unicode glyphs on headless runners.
+        term = mock.patch.dict(os.environ, {"TERM": "xterm-256color"})
+        term.start()
+        self.addCleanup(term.stop)
         self.home = Home().__enter__()
         self.addCleanup(self.home.__exit__, None, None, None)
         FakeRunner.instances.clear()
