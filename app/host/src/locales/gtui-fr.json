@@ -139,5 +139,6 @@
  "q480": "Pour ce chargement uniquement. Loop nécessite un adaptateur installé et traite une seule requête à la fois.",
  "q481": "Jetons en mémoire graphique",
  "q482": "Avec zéro, le cache reste entièrement sur le GPU.",
- "q483": "Ce moteur ne prend pas en charge les réglages KVarN choisis."
+ "q483": "Ce moteur ne prend pas en charge les réglages KVarN choisis.",
+ "q484": "Aucune estimation de mémoire disponible pour KVarN."
 }

@@ -139,5 +139,6 @@
  "q480": "Nur für diesen Start. Loop benötigt einen installierten Adapter und verarbeitet jeweils eine Anfrage.",
  "q481": "Tokens im Grafikspeicher",
  "q482": "Bei null bleibt der gesamte Cache auf der GPU.",
- "q483": "Diese Engine unterstützt die gewählten KVarN-Einstellungen nicht."
+ "q483": "Diese Engine unterstützt die gewählten KVarN-Einstellungen nicht.",
+ "q484": "Für KVarN ist keine Schätzung des Speicherbedarfs verfügbar."
 }

@@ -186,8 +186,8 @@ function checkKvarnPipeline(cfg, setup, baseDir, flags) {
   return true;
 }
 
-/** Apply an explicit Expert choice only to the launch copy, after user flags, GPU placement and drafting. */
-export function qwen4KvarnLaunch(cfg, choice, options, baseDir = '.') {
+/** Validate both the requested setup and the eventual launch against one installed route. */
+export function checkQwen4Kvarn(cfg, choice, options, baseDir = '.', setup = null) {
   if (cfg.exe !== 'component:' + QWEN4_COMPONENT || cfg.arch !== QWEN4_ARCH || (cfg.backend ?? 'cuda') !== 'cuda'
       || !isQwen4GgufBuild(qwen4BuildOfConfig(cfg)) || !/\.gguf$/i.test(qwen4ModelArg(cfg))) {
     throw new Error('KVarN needs a Qwen4 GGUF model with the installed CUDA engine.');
@@ -215,21 +215,31 @@ export function qwen4KvarnLaunch(cfg, choice, options, baseDir = '.') {
     required.push('streaming');
   }
   if (parallel > 1) required.push('batch');
-  if (checkKvarnPipeline(cfg, null, baseDir, flags)) required.push('pipeline_windows');
+  const pipeline = checkKvarnPipeline(cfg, setup, baseDir, flags);
+  if (pipeline) required.push('pipeline_windows');
   if (loop) {
     if (parallel !== 1) throw new Error('Loop requires one request at a time without pipelined windows.');
     required.push('loop');
   }
   if (required.length) {
     const count = kvarnCards(cfg).length;
-    if (has('--layer-split') || (count > 1 && !has('--peer-device'))) required.push('split');
-    if (!loop && (cfg[QWEN4_MTP_KEY] || has('--mtp') || has('--batch-mtp'))) required.push('mtp');
+    if (pipeline || has('--layer-split') || (count > 1 && !has('--peer-device'))) required.push('split');
+    const requested = setup && installMtpChoice(setup);
+    const saved = cfg.mtp !== false && cfg[QWEN4_MTP_MODE_KEY] !== 'off' && (cfg[QWEN4_MTP_KEY] || has('--mtp') || has('--batch-mtp'));
+    if (!loop && (pipeline || requested === 'on' || (requested !== 'off' && saved))) required.push('mtp');
     if (!option.routes.some(row => required.every(key => row[key] === true))) throw new Error('The engine does not support this KVarN combination (' + required.join(', ') + ').');
   }
+  return { args, user, loop, adapter };
+}
+
+/** Apply an explicit Expert choice only to the launch copy, after user flags, GPU placement and drafting. */
+export function qwen4KvarnLaunch(cfg, choice, options, baseDir = '.') {
+  const { args, user, loop, adapter } = checkQwen4Kvarn(cfg, choice, options, baseDir);
+  const { kv, resident, parallel } = choice;
   const replace = new Set(['--kv', '--kv-resident', '--kv-tail', '--kv-tail-tokens', '--kv-kvarn-iters', '--batch', '--parallel', '--slots', '--k', '--v']);
   // Serve supplies the adapter and plain speculation from the Loop key. Keep saved draft settings intact.
   if (loop) for (const key of [...QWEN4_ALL_LOOP_FLAGS, '--mtp', '--batch-mtp', '--spec', '--spec-min-p']) replace.add(key);
-  const strip = args => groups(args).filter(g => !replace.has(flag(g))).flat();
+  const strip = args => groups(args).filter(g => !replace.has(flagOf(g).split('=')[0])).flat();
   const next = { ...cfg, parallel, args: [...strip(args), '--kv', kv, '--kv-resident', String(resident)] };
   if (loop) Object.assign(next, { [QWEN4_LOOP_KEY]: adapter, [QWEN4_MTP_KEY]: undefined, [QWEN4_MTP_MODE_KEY]: undefined, mtp: false, drafting: 'off' });
   if (cfg.user_args) next.user_args = strip(user);

@@ -17,22 +17,23 @@ const until = async (cond, what) => { for (let i = 0; i < 600; i++) { if (cond()
 const SUMMARY = "Updating the draft layer to Qwen's new version…";
 
 /** One installed Qwen4 UD-Q4_K_XL (a GGUF build on the standalone engine) with its draft layer folder; `refresh` is what Control does for the refresh calls, null = a Control that has none. */
-function fixture({ config = {}, needed = true, refresh = undefined, neededThrows = false } = {}) {
+function fixture({ config = {}, needed = true, refresh = undefined, neededThrows = false, model = 'UD-Q4_K_XL' } = {}) {
+  const id = 'qwen4-35b-a3b-' + model.toLowerCase();
   const root = mkdtempSync(join(tmpdir(), 'strata-draft-refresh-'));
   const install = join(root, 'install'), data = join(root, 'host-data'), home = join(root, 'home'), modelsDir = join(home, 'models');
   for (const d of [install, data, modelsDir]) mkdirSync(d, { recursive: true });
   const earlier = process.env.STRATA_INSTALL_DIR;
   process.env.STRATA_INSTALL_DIR = install;
-  const folder = join(root, 'Strata-data', 'models', 'UD-Q4_K_XL');
-  const gguf = join(folder, 'Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf');
+  const folder = join(root, 'Strata-data', 'models', model);
+  const gguf = join(folder, 'Qwen4-35B-A3B-' + model + '-00001-of-00002.gguf');
   mkdirSync(folder, { recursive: true });
   writeFileSync(gguf, 'GGUF'); writeFileSync(gguf.replace('00001', '00002'), 'GGUF');
-  const trunk = join(folder, 'trunk40.gguf'), mtp = join(folder, 'mtp-rt'), pack = join(root, 'Strata-data', 'packs', 'qwen4-35b-a3b-ud-q4_k_xl');
+  const trunk = join(folder, 'trunk40.gguf'), mtp = join(folder, 'mtp-rt'), pack = join(root, 'Strata-data', 'packs', id);
   writeFileSync(trunk, 'T'); mkdirSync(mtp, { recursive: true }); writeFileSync(join(mtp, 'dense.bin'), 'OLD'); writeFileSync(join(mtp, 'experts.bin'), 'OLD');
   mkdirSync(join(pack, 'tokenizer'), { recursive: true }); writeFileSync(join(pack, 'native_experts.txt'), 'x');
-  const configPath = join(install, 'strata-qwen4-35b-a3b-ud-q4_k_xl.json');
+  const configPath = join(install, 'strata-' + id + '.json');
   const args = ['--pack', pack, '--native', trunk, '--native-dense-gguf', trunk, '--ple-gguf', gguf.replace('00001', '00002'), '--max-context', '131072', '--kv', 'int8', '--spec', '3'];
-  writeFileSync(configPath, JSON.stringify({ exe: 'component:strata-q4-lite', arch: 'qwen4exp_q4_lite', tokenizer: join(pack, 'tokenizer'), args, model_name: 'qwen4-35b-a3b-ud-q4_k_xl', port: 8080,
+  writeFileSync(configPath, JSON.stringify({ exe: 'component:strata-q4-lite', arch: 'qwen4exp_q4_lite', tokenizer: join(pack, 'tokenizer'), args, model_name: id, port: 8080,
     qwen4_mtp: mtp, qwen4_mtp_mode: 'auto', ...config }));
   writeFileSync(process.env.STRATA_SETTINGS_FILE, JSON.stringify({ data_dir: join(root, 'host-owned', 'Strata-data'), data_dir_at: 1700000000 }));
   const calls = [], saved = [];
@@ -40,7 +41,7 @@ function fixture({ config = {}, needed = true, refresh = undefined, neededThrows
   const control = {
     control: { dir: join(root, 'control'), python: join(root, 'control', 'python', 'python') }, version: '0.1.77',
     async installedModels() {
-      return { install_dir: install, models: [{ id: 'qwen4-35b-a3b-ud-q4_k_xl', name: 'qwen4-35b-a3b-ud-q4_k_xl', source_config: configPath, context_tokens: 131072, backend: 'cuda', component_status: 'present', missing: [], issue_codes: [] }] };
+      return { install_dir: install, models: [{ id, name: id, source_config: configPath, context_tokens: 131072, backend: 'cuda', component_status: 'present', missing: [], issue_codes: [] }] };
     },
     async engine() { return { usable: true, backend: 'cuda', components_dir: join(root, 'c'), engine: { version: '0.1.77', platform: 'linux-x86_64', backend: 'cuda', exe: join(root, 'engine', 'strata'), root: join(root, 'engine') } }; },
     async saveProfile(name, path) { calls.push(['saveProfile']); saved.push(JSON.parse(readFileSync(path, 'utf8'))); return {}; },
@@ -60,8 +61,8 @@ function fixture({ config = {}, needed = true, refresh = undefined, neededThrows
     };
   }
   const catalog = { families: [{ family: 'qwen4-35b-a3b', title: 'Qwen4-35B-A3B', about: 'x', images: false, experimental: false, sizes: [
-    { id: 'qwen4-35b-a3b-ud-q4_k_xl', model: 'UD-Q4_K_XL', download_gb: 22, ram_needed_gb: 60, about: 'x', on_this_pc: 'fits', installed: true, images: false, experimental: false }] }],
-    contexts: [32768, 131072], recommendation: { family: 'qwen4-35b-a3b', model: 'UD-Q4_K_XL', context: 131072 }, context_note: '' };
+    { id, model, download_gb: 22, ram_needed_gb: 60, about: 'x', on_this_pc: 'fits', installed: true, images: false, experimental: false }] }],
+    contexts: [32768, 131072, 524288], recommendation: { family: 'qwen4-35b-a3b', model, context: 131072 }, context_note: '' };
   const hardware = { ram_gb: 128, cpu: { name: 'cpu', cores: 16 }, engine_vendor: 'nvidia', gpus: [{ index: 0, name: 'NVIDIA GeForce RTX 5070', vendor: 'nvidia', vram_gb: 12, arch: 120, usable: true }] };
   const spawnProcess = (command, argv) => {
     if (!String(argv[0]).endsWith('strata_mcp.py')) throw new Error('no process but the installer may be started in packaged mode: ' + command + ' ' + argv.join(' '));
@@ -77,6 +78,10 @@ function fixture({ config = {}, needed = true, refresh = undefined, neededThrows
         calls.push(['plan', message.params.arguments.loop, message.params.arguments.mtp]);
         result = { structuredContent: { summary: 'Plan', plan: {} } };
       }
+      else if (message.params.name === 'strata_install') {
+        calls.push(['install']);
+        result = { structuredContent: { summary: 'Install finished', install: { running: false, exit_code: 0 } } };
+      }
       else if (message.params.name === 'strata_status') result = { structuredContent: { hardware, recommendation: catalog.recommendation, install: null, running: [], summary: 'x' } };
       else result = { structuredContent: { summary: 'Install finished', install: { running: false, exit_code: 0 } } };
       queueMicrotask(() => child.stdout.emit('data', Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: message.id, result }) + String.fromCharCode(10))));
@@ -90,6 +95,47 @@ function fixture({ config = {}, needed = true, refresh = undefined, neededThrows
 }
 // the Models screen's own Load: no downloadDrafter (the page never sends it), Auto
 const load = (f, args = {}) => f.native.operation('load', { model: 'qwen4-35b-a3b-ud-q4_k_xl', ...args });
+
+test('ordinary KVarN checks all requested features together before setup, before unloading and after planning', async () => {
+  const model = 'UD-Q5_K_XL';
+  const f = fixture({ model, config: { gpu: [0, 1] }, needed: false });
+  try {
+    const formats = ['kvarn4'];
+    const caps = { version: 1, formats };
+    let checks = 0;
+    f.control.kvCapabilities = async () => { checks++; return caps; };
+    await f.native.refresh(true);
+    const running = await finish(f.native, load(f, { model: 'qwen4-35b-a3b-ud-q5_k_xl' }).id);
+    assert.equal(running.state, 'done', running.error);
+    const stops = () => f.calls.filter(([name]) => name === 'stop').length;
+    const before = stops();
+    const standard = { family: 'qwen4-35b-a3b', model, context: 524288, gpus: '0,1', mtp: 'on' };
+    const kvarn = { kv: 'kvarn4', context: 524288, resident: 196608, parallel: 4, loop: false };
+    const setup = { ...standard, kvarn };
+    await assert.rejects(f.native.plan(setup), /combination/);
+    assert.equal(checks, 1);
+    const row = { formats, streaming: true, split: true, batch: true, mtp: true };
+    for (const feature of ['streaming', 'split', 'batch', 'mtp']) {
+      caps.routes = [{ ...row, [feature]: false }, { formats, [feature]: true }];
+      await assert.rejects(f.native.plan(setup), /combination/);
+    }
+    assert.equal(f.names().includes('plan'), false);
+    caps.routes = [row];
+    await f.native.plan(setup);
+    assert.equal(f.names().includes('plan'), true);
+    delete caps.routes;
+    const rejected = await finish(f.native, f.native.operation('install', setup).id);
+    assert.match(rejected.error, /combination/);
+    assert.equal(checks, 7);
+    assert.equal(f.names().includes('install'), false);
+    assert.equal(stops(), before);
+    assert.equal(f.native.hasLive(), true);
+    await f.native.plan({ ...standard, kvarn: { ...kvarn, resident: 0, parallel: 1 } });
+    assert.equal(checks, 8);
+    await f.native.plan(standard);
+    assert.equal(checks, 8);
+  } finally { await f.native.close(); f.cleanup(); }
+});
 
 test('KVarN pipeline checks explicit setup choices before installer calls, and resolved MTP at load', async () => {
   const f = fixture({ config: { user_args: ['--pipeline-windows=1'], gpu: [0, 1] }, needed: false });

@@ -139,5 +139,6 @@
  "q480": "Solo para esta carga. Loop requiere un adaptador instalado y procesa una solicitud a la vez.",
  "q481": "Tokens residentes",
  "q482": "Con cero, toda la caché se queda en la GPU.",
- "q483": "Este motor no admite los ajustes de KVarN seleccionados."
+ "q483": "Este motor no admite los ajustes de KVarN seleccionados.",
+ "q484": "No hay estimaciones de memoria disponibles para KVarN."
 }

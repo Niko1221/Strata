@@ -139,5 +139,6 @@
  "q480": "For this load only. Loop needs an installed adapter and runs one request at a time.",
  "q481": "Resident tokens",
  "q482": "Zero keeps the entire cache on the GPU.",
- "q483": "This engine does not support the selected KVarN settings."
+ "q483": "This engine does not support the selected KVarN settings.",
+ "q484": "Memory estimates are unavailable for KVarN."
 }

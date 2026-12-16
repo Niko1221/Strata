@@ -4,7 +4,7 @@ import { createJobStore } from './native-job-store.mjs';
 import { isHy4, isHy4Family, isHy4Gguf, isHy4GgufModel, hy4VisionShard, withoutHy4Vision, withoutHy4GgufDrafting } from './hy4.mjs';
 import { isInkling, isInklingFamily, inklingVisionShard, withoutInklingVision } from './inkling.mjs';
 import { ling32ReserveArgs, isLing32, isLing32Family, ling32VisionShard, LING32_ARCH, LING32_MTP_KEY, LING32_MTP_FILE, LING32_MTP_MODE_KEY, ling32MtpChoice, ling32MtpPatch, ling32SkipChoice, ling32WithSkip, withoutLing32Skip, LING32_SKIP_FLAG, LING32_SKIP_MEDIUM, LING32_SKIP_CHOICES, LING32_READY_S, LING32_DRAIN_S } from './ling32.mjs';
-import { installMtpChoice, qwen4KvarnPipeline, qwen4KvarnLaunch, qwen4KvarnOptions, isQwen4, isQwen4Family, QWEN4_ARCH, QWEN4_MTP_KEY, QWEN4_MTP_FILE, QWEN4_MTP_MODE_KEY, qwen4MtpChoice, qwen4MtpPatch, qwen4EffortChoice, qwen4EffortPatch, qwen4LoopChoice, qwen4LoopPath, qwen4WithLoop, qwen4WithoutStaleLoop, QWEN4_LOOP_CHOICES, qwen4LoopReadyFor, qwen4ParallelFor, qwen4MtpReadyFor, qwen4VisionReadyFor, withoutQwen4Vision, QWEN4_LOOP_MISSING, QWEN4_READY_S, QWEN4_DRAIN_S, qwen4RamReserveArgs, qwen4VramReserveArgs } from './qwen4.mjs';
+import { installMtpChoice, checkQwen4Kvarn, qwen4KvarnLaunch, qwen4KvarnOptions, isQwen4, isQwen4Family, QWEN4_ARCH, QWEN4_MTP_KEY, QWEN4_MTP_FILE, QWEN4_MTP_MODE_KEY, qwen4MtpChoice, qwen4MtpPatch, qwen4EffortChoice, qwen4EffortPatch, qwen4LoopChoice, qwen4LoopPath, qwen4WithLoop, qwen4WithoutStaleLoop, QWEN4_LOOP_CHOICES, qwen4LoopReadyFor, qwen4ParallelFor, qwen4MtpReadyFor, qwen4VisionReadyFor, withoutQwen4Vision, QWEN4_LOOP_MISSING, QWEN4_READY_S, QWEN4_DRAIN_S, qwen4RamReserveArgs, qwen4VramReserveArgs } from './qwen4.mjs';
 import { isNativeStrata, isNativeStrataFamily, nativeStrataVisionShard, withoutNativeStrataVision } from './native-strata.mjs';
 import { metricsPowerW, noteEnginePower } from './energy-meter.mjs';
 import { spawn } from 'node:child_process';
@@ -410,29 +410,23 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
  async function settingsHints(model){try{const {path,config}=record(model);if(isHy4(config))return {drafting:'DFly2 is Hy4-Flash’s built-in speculative drafter (on by default). Off disables speculative drafting.'};if(isInkling(config))return {drafting:'DFlash 2 is Inkling-2-Mini’s drafter: a 0.55 GB file (dflash2.safetensors) that setup downloads beside the model. Without the file the model runs with no drafter. Off disables speculative drafting.'};if(!packaged||typeof control.draftingPlan!=='function')return {};const d=await control.draftingPlan({configPath:path,mode:'dflash2'});return Number(d?.drafter_gb)>0?{drafting:draftingHint(d.drafter_gb)}:{};}catch{return {};}}
  function save(model,{values,mcp,base}){if([...jobs.values()].some(j=>j.state==='running'))throw new Error('Finish the current operation before saving native settings.');const {path,config}=record(model);if(busy(requests().filter(r=>instances.get(r.instanceId)?.model===model)))throw new Error('Finish this model’s requests before saving its settings.');const patch=validateNativeSettings(values??{});let next={...config},lingSkip,q4Loop;/* #6772: the panel sends the values it loaded as `base`: only what the person changed in it is written, and an entry added to the file by hand since (an env flag, an argument) stays. Without a base the whole form is written, as before. */let baseValues=null;try{if(base&&typeof base==='object'&&!Array.isArray(base))baseValues=validateNativeSettings(base);}catch{baseValues=null;}const changed=key=>!baseValues||!(key in baseValues)||JSON.stringify(patch[key])!==JSON.stringify(baseValues[key]);for(const field of nativeFields())if(field.supported===false&&patch[field.id]!=null&&JSON.stringify(patch[field.id])!==JSON.stringify(config[field.id]))throw new Error(`${field.label} needs a newer native Strata installation. Update it in Settings → About.`);for(const [key,value] of Object.entries(patch)){if(!changed(key))continue;if(key==='env')next.env=restoreNativeEnv(baseValues?mergeEnvChanges(value,baseValues.env??{},config.env??{}):value,config.env??{});else if(key==='ling_skip'){lingSkip=value??'off';}else if(key==='q4_loop'){q4Loop=value??'off';}else if(key==='ling_mtp'){for(const [k,v] of Object.entries(ling32MtpPatch(value))){if(v===null)delete next[k];else next[k]=v;}}else if(key==='effort'&&isQwen4(next)){for(const [k,v] of Object.entries(qwen4EffortPatch(value))){if(v===null)delete next[k];else next[k]=v;}}else if(key==='q4_mtp'){if(isQwen4(next)){for(const [k,v] of Object.entries(qwen4MtpPatch(value??'auto'))){if(v===null)delete next[k];else next[k]=v;}if((value??'auto')!=='dflash2'&&next.drafting==='dflash2')next.drafting='off';}}else if(value===null)delete next[key];else next[key]=value;}if('vram_reserve_mib' in patch&&changed('vram_reserve_mib')){const base=captureUserArgs(next);const mine=setUserFlag(base,'--vram-reserve-mib',patch.vram_reserve_mib);if(mine.length)next[USER_KEY]=mine;else delete next[USER_KEY];next.args=mine.length&&patch.vram_reserve_mib!==null?mergeUserArgs(next.args??[],mine):setUserFlag(next.args??[],'--vram-reserve-mib',null);delete next.ui_reserve_applied;if(Array.isArray(next.args_written))next.args_written=[...next.args];}if(q4Loop!==undefined&&isQwen4(next)&&QWEN4_LOOP_CHOICES.includes(q4Loop)){const path=qwen4LoopPath(next,repo());if(q4Loop==='on'&&!path)throw new Error(QWEN4_LOOP_MISSING);next=qwen4WithLoop(next,q4Loop,path);}if(lingSkip!==undefined&&isLing32(next))next=ling32WithSkip(next,lingSkip);/* Expert skip: the pair `--skip-tau 0.05` in the args and in user_args (ling32.mjs), nothing at all for Off */if(mcp!==undefined){next.mcp_servers=validateMcpServers(mcp,config.mcp_servers??config.mcpServers??{});delete next.mcpServers;}copyFileSync(path,path+'.bak');chmodSync(path+'.bak',0o600);const temp=path+'.ui-tmp';writeFileSync(temp,JSON.stringify(next,null,2)+'\n',{mode:0o600});renameSync(temp,path);return settings(model);}
  function previousEngine(){if(packaged)return !!snapshot.engine?.previous;try{const data=snapshot.installed?.data_dir??snapshot.installed?.data_folder;return [join(repo(),'engine/.previous'),data&&join(data,'engine/.previous')].filter(Boolean).some(existsSync)&&readFileSync(join(repo(),'setup.py'),'utf8').includes('--rollback-engine');}catch{return false;}}
- // Check explicit pipeline and Loop choices before setup or unloading anything. Recheck the prepared model at load.
+ // Check the installed component before setup or unloading anything. Recheck after setup resolves automatic choices.
  async function checkKvarnInstall(args){
   if(args.kvarn===undefined)return args;
-  const loop=args.loop==='on'||args.kvarn?.loop===true;
-  if(loop&&(!isQwen4Family(args.family)||args.custom_label||args.loop!=='on'))throw new Error(QWEN4_LOOP_MISSING);
+  if(!isQwen4Family(args.family)||args.custom_label)throw new Error('Choose an installed Qwen4 GGUF model for KVarN.');
   const size=snapshot.catalog?.families?.find(f=>f.family===args.family)?.sizes.find(s=>s.model===args.model);
-  if(!loop&&!snapshot.installed?.models?.some(m=>m.model===size?.id))return args;
   const {entry,config}=record(size?.id);
-  if(!loop){
-   if(qwen4KvarnPipeline(config,args)){
-    const {kv,parallel,resident,context}=args.kvarn;
-    const option=(await kvarnOptions()).find(item=>item.kv===kv);
-    if(!option?.routes.some(row=>row.pipeline_windows&&row.split&&row.mtp&&(parallel===1||row.batch)&&(!(resident>0&&resident<context)||row.streaming)))throw new Error('The engine does not support this KVarN pipeline combination.');
-   }
-   return args;
-  }
-  const adapter=qwen4LoopPath(config,repo());
-  if(!entry.ready||!adapter)throw new Error(QWEN4_LOOP_MISSING);
-  const projected={...config,qwen4_loop:adapter,gpu:args.gpus??args.gpu??config.gpu};
+  if(!entry.ready)throw new Error('Prepare this model before choosing KVarN.');
+  const loop=args.loop==='on';
+  const adapter=loop?qwen4LoopPath(config,repo()):null;
+  if(loop&&!adapter)throw new Error(QWEN4_LOOP_MISSING);
+  const projected=qwen4WithLoop(config,loop?'on':'off',adapter);
+  if(args.backend!==undefined)projected.backend=args.backend;
   if(args.gpuRoles!==undefined){delete projected.gpu;projected.gpu_roles=args.gpuRoles;}
-  if(args.context!==undefined)projected.args=setUserFlag(config.args,'--max-context',args.context);
-  qwen4KvarnLaunch(projected,args.kvarn,await kvarnOptions(),repo());
-  return {...args,kvarn:{...args.kvarn,loop:true},mtp:'off',drafting:undefined,drafter:undefined};
+  else if(args.gpus!==undefined||args.gpu!==undefined){projected.gpu=args.gpus??args.gpu;delete projected.gpu_roles;}
+  if(args.context!==undefined)projected.args=setUserFlag(projected.args,'--max-context',args.context);
+  checkQwen4Kvarn(projected,args.kvarn,await kvarnOptions(),repo(),args);
+  return loop?{...args,kvarn:{...args.kvarn,loop:true},mtp:'off',drafting:undefined,drafter:undefined}:args;
  }
  async function plan(args){await refresh();if(!snapshot.available)throw new Error(snapshot.error);args=await checkKvarnInstall(args);args=await controlDrafter(args);const result=await tool('strata_install',installArgs(args,false));
   /* A chosen drafter that is not on this computer yet is part of the download: its size is listed beside the model's (Control decides; nothing is fetched here). */

@@ -54,10 +54,11 @@ function plainVersionHint(v: CatalogVersion): string {
  * memory it needs are behind "Show details" (open from the start in Expert mode). The other base models are not in this list: they
  * appear when picked at the top of the page.
  */
-export function VersionPicker({ versions, selectedId, hardware, onSelect, onOwnGguf, downloaded, showRecommended = true, moreLabel, pick, cache, details: detailsOpen = false }: {
+export function VersionPicker({ versions, selectedId, hideSelectedFit = false, hardware, onSelect, onOwnGguf, downloaded, showRecommended = true, moreLabel, pick, cache, details: detailsOpen = false }: {
   /** The versions of the chosen base model. */
   versions: CatalogVersion[];
   selectedId: string;
+  hideSelectedFit?: boolean;
   hardware: FitHardware | null | undefined;
   onSelect: (id: string) => void;
   onOwnGguf: () => void;
@@ -114,6 +115,7 @@ export function VersionPicker({ versions, selectedId, hardware, onSelect, onOwnG
   const foldedOpen = moreOpen || !top.length || more.some(v => v.id === selectedId);
 
   const need = (v: CatalogVersion, technical: boolean) => {
+    if (hideSelectedFit && v.id === selectedId) return '';
     const size = typeof v.fit_gb === 'number' && Number.isFinite(v.fit_gb) ? v.fit_gb : fitOn(v, hardware, true, cache).memoryGb;       // the files without the lookup table: the figure the label uses
     if (technical) return tr("{0} RAM + VRAM", [gb(size)]);
     return tr("Needs {0} of memory", [whole(size)]);
@@ -121,7 +123,7 @@ export function VersionPicker({ versions, selectedId, hardware, onSelect, onOwnG
   const row = (v: CatalogVersion) => {
     const on = v.id === selectedId, have = !!downloaded?.has(v.id) && !v.custom;       // a custom build has its own "Custom" tag instead of "Downloaded": its files are the person's own
     const onDisk = !have && !v.custom && v.files_on_disk === true;
-    const state = versionFit(v, hardware, cache);
+    const state = hideSelectedFit && on ? 'unknown' : versionFit(v, hardware, cache);
     const technical = [makerOf(v), need(v, true), v.credit ? tr(v.credit) : ''].filter(Boolean).join(' · ');
     const note = versionNote(v.model);
     const hint = plainVersionHint(v);
