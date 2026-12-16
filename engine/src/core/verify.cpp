@@ -1700,6 +1700,13 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             ok2 = cudaMalloc((void**) &slot_off_d_, (size_t) hits.n_slots * sizeof(unsigned long long)) == cudaSuccess &&
                   cudaMemcpy(slot_off_d_, hits.slot_off, (size_t) hits.n_slots * sizeof(unsigned long long),
                              cudaMemcpyHostToDevice) == cudaSuccess;
+            // A pageable H2D upload can return after staging. The first
+            // warm-up launches on a nonblocking stream and reads these offsets
+            // before any prompt work would otherwise drain the legacy stream.
+            if (ok2 && cudaStreamSynchronize(nullptr) != cudaSuccess) {
+                err = "verify: expert slot offset upload failed";
+                return false;
+            }
         }
         if (!ok2) { cudaGetLastError(); all_resident_ = false; device_plan_ = false; device_hits_ = false; }
     }
