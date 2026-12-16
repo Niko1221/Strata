@@ -3217,7 +3217,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 static const bool split_attn_env = [] { const char* ev = std::getenv("STRATA_QSA_SPLIT_ATTN"); return ev != nullptr && std::atoi(ev) != 0; }();
                 const bool prefer_slot_split = batch_rec_ && slot_runs && split_attn_env && !stream_opt_ok;
                 bool rows_ok = batch_rec_ && !stream_opt_ok && !prefer_slot_split && g_batch_attn_rows &&
-                               te - tb <= (nv8211_batch_wide() ? strata::kernels::kVerifyMaxT : std::min(8, strata::kernels::kAttnRowsMax));
+                               te - tb <= (nv8211_batch_wide() ? (strata::core::kqp_parallel_or_amd_batch() ? strata::kernels::kVerifyMaxT : strata::kernels::kAttnRowsMax)   // the full window is the KQP switches'; off: 16 rows as in 0.2.33
+                                                         : std::min(8, strata::kernels::kAttnRowsMax));
                 for (int t = tb; rows_ok && t < te; ++t) rows_ok = slot_ss(t).qsa_states[qi].kv_mode != 1;
                 auto idx_select = [&](cudaStream_t ns) {
                     if (batch_rec_) {
@@ -3287,9 +3288,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
 #if !defined(STRATA_GPU_METAL)
 #ifdef STRATA_RTX30_CUDA
-                    if (tree_rec_ && (strata::core::r9700_q4_tree_exact() || strata::core::rtx30_q4_tree_exact() || strata::core::r9700_q4_draft_exact())) {
+                    if (tree_rec_ && (strata::core::r9700_q4_tree_exact() || strata::core::rtx30_q4_tree_exact() || strata::core::kqp_draft_exact())) {
 #else  // not STRATA_RTX30_CUDA: the base text
-                    if (tree_rec_ && (strata::core::r9700_q4_tree_exact() || strata::core::r9700_q4_draft_exact())) {
+                    if (tree_rec_ && (strata::core::r9700_q4_tree_exact() || strata::core::kqp_draft_exact())) {
 #endif  // STRATA_RTX30_CUDA
                         // Exact per-node intra-window QSA block scoring & remapping along each node's ancestor path:
                         // fixes pos0 > 2048 divergence where newly completed 4-token blocks inside the tree window
@@ -6663,10 +6664,10 @@ bool Verifier::run_tree16(int T, const strata::spec::TreePlan16& tree, int64_t p
     return false;
 #else
 #ifdef STRATA_RTX30_CUDA
-    if (!strata::core::r9700_q4_draft_active() && !strata::core::rtx30_q4_active()) {
+    if (!strata::core::r9700_q4_active() && !strata::core::kqp_draft_active() && !strata::core::rtx30_q4_active()) {
         err = "verify: run_tree16 requires STRATA_R9700_Q4=1 on gfx1201, STRATA_KQP_CUDA=1 on CUDA or STRATA_RTX30_Q4=1 on sm_86";
 #else  // not STRATA_RTX30_CUDA: the base text
-    if (!strata::core::r9700_q4_draft_active()) {
+    if (!strata::core::r9700_q4_active() && !strata::core::kqp_draft_active()) {
         err = "verify: run_tree16 requires STRATA_R9700_Q4=1 on gfx1201 or STRATA_KQP_CUDA=1 on CUDA";
 #endif  // STRATA_RTX30_CUDA
         return false;
@@ -6698,10 +6699,10 @@ bool Verifier::commit_tree16(const int32_t* path, int n_keep, std::string& err) 
 #else
     const OnDevice on_device(device_);
 #ifdef STRATA_RTX30_CUDA
-    if (!strata::core::r9700_q4_draft_active() && !strata::core::rtx30_q4_active()) {
+    if (!strata::core::r9700_q4_active() && !strata::core::kqp_draft_active() && !strata::core::rtx30_q4_active()) {
         err = "verify: commit_tree16 requires STRATA_R9700_Q4=1 on gfx1201, STRATA_KQP_CUDA=1 on CUDA or STRATA_RTX30_Q4=1 on sm_86";
 #else  // not STRATA_RTX30_CUDA: the base text
-    if (!strata::core::r9700_q4_draft_active()) {
+    if (!strata::core::r9700_q4_active() && !strata::core::kqp_draft_active()) {
         err = "verify: commit_tree16 requires STRATA_R9700_Q4=1 on gfx1201 or STRATA_KQP_CUDA=1 on CUDA";
 #endif  // STRATA_RTX30_CUDA
         return false;
@@ -7085,6 +7086,8 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                 }
                 strata::kernels::GdnGroups gg;
                 strata::kernels::GdnConvCommitGroups ccg;
+                // the one-launch conv commit (gdn_conv_commit_groups) is the KQP parallel / AMD batch switches'; off: one gdn_conv_commit per slot, as in 0.2.33
+                const bool kqp_conv_grp = grp_commit && strata::core::kqp_parallel_or_amd_batch();
                 for (int t = 0; t < S;) {
                     const int first = t;
                     while (t < S && rows[t] == rows[first]) ++t;
@@ -7093,11 +7096,16 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                     sx.flush_gdn_deferred_layer(gdn_index, cs_);
                     float* state = sx.gdn_state + (size_t) (gdn_index - sx.gdn_ord0) * gdn_floats;
                     float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
-                    if (grp_commit) {
+                    if (kqp_conv_grp) {
                         ccg.conv[ccg.n] = conv;
                         ccg.keep[ccg.n] = keep;
                         ccg.first[ccg.n] = first;
                         ++ccg.n;
+                    } else {
+                        gdn_conv_commit(conv, qkv_L_ + (size_t) gdn_index * MT * C + (size_t) first * C,
+                                        (int) C, keep, cs_);
+                    }
+                    if (grp_commit) {
                         gg.state[gg.n] = state;
                         gg.keep[gg.n] = keep;
                         gg.first[gg.n] = first;
@@ -7105,8 +7113,6 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                         ++gg.n;
                         continue;
                     }
-                    gdn_conv_commit(conv, qkv_L_ + (size_t) gdn_index * MT * C + (size_t) first * C,
-                                    (int) C, keep, cs_);
                     gdn_step_norm_multi(state, h_L_ + (size_t) gdn_index * MT * C + (size_t) first * C, (int) C,
                                         gate_L_ + (size_t) gdn_index * MT * HV + (size_t) first * HV,
                                         beta_L_ + (size_t) gdn_index * MT * HV + (size_t) first * HV,
@@ -7126,7 +7132,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
             } else {
                 const WeightRef* wikn = need(v, "indexer.k_norm.weight", err);
                 if (!wikn) { ok = false; break; }
-                if (g_batch_gdn_groups && nv8211_batch_wide()) {
+                if (g_batch_gdn_groups && nv8211_batch_wide() && strata::core::kqp_parallel_or_amd_batch()) {   // the grouped indexer commit is the KQP switches'; off: the per-slot appends of 0.2.33
                     strata::kernels::QsaIndexerCommitGroups cg{};
                     for (int t = 0; t < S;) {
                         const int first = t;

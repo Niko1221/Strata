@@ -97,6 +97,25 @@ inline bool r9700_q4_draft_exact() {
     return e;
 }
 
+/// The KQP switches' share of the drafter gates above: false whenever every KQP switch is off, so a check written
+/// `<its 0.2.33 form> || kqp_draft_active()` is the 0.2.33 check by default.  CUDA builds: STRATA_KQP_CUDA (wide build,
+/// STRATA_UBTREE); HIP and the rest: STRATA_KQP_R9700 / STRATA_KQP_STRIX on their card.
+inline bool kqp_draft_active() {
+#if defined(STRATA_R9700_DRAFT_CUDA_BUILT)
+    return r9700_q4_draft_active();
+#else
+    return kqp_amd_active();
+#endif
+}
+
+inline bool kqp_draft_exact() {
+#if defined(STRATA_R9700_DRAFT_CUDA_BUILT)
+    return r9700_q4_draft_exact();
+#else
+    return kqp_amd_exact();
+#endif
+}
+
 inline bool r9700_q4_draft_part(const char* name, bool def_on = true) {
     if (!r9700_q4_draft_active()) return false;
     const char* v = std::getenv(name);

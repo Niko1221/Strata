@@ -4,6 +4,7 @@
 #include "strata/core/tail_skip_default.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/core/foresight_swap.hpp"
+#include "strata/core/kqp_switches.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/page_cache_drop.hpp"
 #include "strata/core/ple_residency.hpp"
@@ -3662,7 +3663,7 @@ bool RouterLookahead::start(std::vector<std::vector<uint16_t>> routers, int64_t 
     n_expert_ = n_expert;
     k_ = k < 1 ? 1 : k > (int) n_expert ? (int) n_expert : k;
     src_ = src;
-    const int64_t max_tok = std::max<int64_t>(8, strata::kernels::kWindowMaxT);
+    const int64_t max_tok = strata::core::kqp_spill_enabled() ? std::max<int64_t>(8, strata::kernels::kWindowMaxT) : 8;   // wider look-ahead windows: STRATA_KQP_SPILL; off: 8 tokens as in 0.2.33
     x_.assign((size_t) (max_tok * n_embd), 0.f);
     thread_ = std::thread([this] {
         strata::platform::name_this_thread("strata-lookahead");
@@ -3679,7 +3680,7 @@ void RouterLookahead::submit(int64_t layer, const float* x, int64_t n_tok, const
         // Zero-drop latest-submission overwrite: even when busy_ is true, overwrite the pending staging slot
         // (worker runs from work_x_ / work_res_) so the freshest L+1/L+2 prediction is never skipped!
         if (pending_) skipped_.fetch_add(1, std::memory_order_relaxed);  // superseded unstarted older layer
-        const int64_t max_tok = std::max<int64_t>(8, strata::kernels::kWindowMaxT);
+        const int64_t max_tok = strata::core::kqp_spill_enabled() ? std::max<int64_t>(8, strata::kernels::kWindowMaxT) : 8;   // wider look-ahead windows: STRATA_KQP_SPILL; off: 8 tokens as in 0.2.33
         n_tok_ = std::min<int64_t>(n_tok, max_tok);
         std::memcpy(x_.data(), x, (size_t) (n_tok_ * n_embd_) * sizeof(float));
         layer_ = layer + 1;
@@ -3790,7 +3791,7 @@ void RouterLookahead::stats_score(int64_t layer, const int32_t* ids, int64_t n, 
 }
 
 void RouterLookahead::run() {
-    const int64_t max_tok = std::max<int64_t>(8, strata::kernels::kWindowMaxT);
+    const int64_t max_tok = strata::core::kqp_spill_enabled() ? std::max<int64_t>(8, strata::kernels::kWindowMaxT) : 8;   // wider look-ahead windows: STRATA_KQP_SPILL; off: 8 tokens as in 0.2.33
     std::vector<float> logits((size_t) (max_tok * n_expert_));
     std::vector<int32_t> order((size_t) n_expert_);
     std::vector<int64_t> want;
@@ -3918,7 +3919,7 @@ void RouterLookahead::run() {
         if (scored) src_->warm_scored(layer, want.data(), wconf.data(), (int64_t) want.size(), dj + 1);
         else src_->warm(layer, want.data(), (int64_t) want.size());
         if (fs != nullptr && dj == 0 && !want.empty()) {   // the next layer only: vote-rank so hottest cold experts fill slots first
-            if (want.size() > 1 && nt > 1) {
+            if (want.size() > 1 && nt > 1 && strata::core::kqp_spill_enabled()) {   // vote order: STRATA_KQP_SPILL; off: the order of 0.2.33
                 std::vector<size_t> rank(want.size());
                 for (size_t i = 0; i < want.size(); ++i) rank[i] = i;
                 std::stable_sort(rank.begin(), rank.end(), [&](size_t a, size_t b) { return wvote[a] > wvote[b]; });

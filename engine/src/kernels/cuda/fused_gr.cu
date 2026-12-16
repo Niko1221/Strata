@@ -10297,7 +10297,7 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
             if (fused_gr_q8_r97_exact(a, n_tok, stream, stamp_buf, stamp_i0, &q8_r97)) return q8_r97;
         } else {
             bool q8_r97 = false;
-            if (fused_gr_q8_r97_exact_wide(a, n_tok, stream, stamp_buf, stamp_i0, &q8_r97)) return q8_r97;
+            if (strata::core::kqp_amd_active() && fused_gr_q8_r97_exact_wide(a, n_tok, stream, stamp_buf, stamp_i0, &q8_r97)) return q8_r97;   // the wide launch is the KQP AMD switch's; off: the 16-token slices of 0.2.33
             bool all_ok = true, all_q8 = true;
             for (int t0 = 0; t0 < n_tok && all_ok; t0 += 16) {
                 const int nt = (n_tok - t0 > 16) ? 16 : (n_tok - t0);

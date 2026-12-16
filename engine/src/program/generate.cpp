@@ -5779,7 +5779,7 @@ int main(int argc, char** argv) {
 #endif
     if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 0) {
         o.mtp_max_t = o.spec;
-        const int s_lim = strata::core::r9700_q4_draft_active() ? (int) strata::kernels::kVerifyLongT : 8;
+        const int s_lim = (strata::core::r9700_q4_active() || strata::core::kqp_draft_active()) ? (int) strata::kernels::kVerifyLongT : 8;
         o.spec = std::min(o.spec + 2, s_lim);   // kVerifyMaxT
     }
     // --lookup-max-t N: lookup windows up to N tokens, the MTP's stay at --spec.  Not given: 12 where the pr-nv2 runs measured it (serve, one GPU, the 8-row
@@ -5845,7 +5845,7 @@ int main(int argc, char** argv) {
     // A speculative (solo) window holds at most kVerifyNarrowT rows: the hand-offs, the penalty history and the drafters'
     // buffers are sized for that.  Only a plain --batch forms the wider windows of a build with kVerifyMaxT > 8.
     // (--lookup-max-t: a prompt-lookup window may be longer, up to kVerifyLongT; the MTP drafts stay at mtp_max_t)
-    const int spec_cap = ((o.lookup_max_t > 0 && o.suffix_draft > 0) || strata::core::r9700_q4_draft_active())
+    const int spec_cap = ((o.lookup_max_t > 0 && o.suffix_draft > 0) || strata::core::r9700_q4_active() || strata::core::kqp_draft_active())
                                                                   ? (int) strata::kernels::kVerifyLongT
                                                                   : (int) strata::kernels::kVerifyNarrowT;
     if (o.spec > spec_cap) {
@@ -9615,7 +9615,9 @@ int main(int argc, char** argv) {
 #endif
                 // 0.2.33 shared fix: cap batch slots to what leaves room for the expert cache, drafters, head, and
                 // prompt path on single-GPU runs instead of consuming all VRAM and failing later without saying "use fewer chats".
-                if (stages.empty() && !multi_gpu && fit >= 2 && bytes > 0 && !slot_kv_elastic && !slot_gdn_elastic && !use_shared_k) {
+                // KQP-TAKE: on with the KQP switches only until the owner decides the default (0.2.33 behaviour when they are off).
+                const bool kqp_slot_cap_guard = strata::core::kqp_parallel_or_amd_batch() || strata::core::kqp_metal_enabled() || strata::core::kqp_spill_enabled();
+                if (kqp_slot_cap_guard && stages.empty() && !multi_gpu && fit >= 2 && bytes > 0 && !slot_kv_elastic && !slot_gdn_elastic && !use_shared_k) {
                     size_t fb_pre = 0, tb_pre = 0;
                     if (cudaMemGetInfo(&fb_pre, &tb_pre) == cudaSuccess) {
                         uint64_t per_slot_draft = 0;
@@ -12535,7 +12537,7 @@ int main(int argc, char** argv) {
             if (w != nullptr && w->kind == strata::core::WeightKind::Bf16InF32 && w->bytes == n_el * 2) {
                 routers[(size_t) l].resize(n_el);
                 ok = cudaMemcpy(routers[(size_t) l].data(), w->data, (size_t) w->bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
-            } else if (w != nullptr && w->kind == strata::core::WeightKind::F32 && w->bytes == n_el * 4) {
+            } else if (kqp_spill_on && w != nullptr && w->kind == strata::core::WeightKind::F32 && w->bytes == n_el * 4) {   // F32 routers: the STRATA_KQP_SPILL look-ahead only; off: "routers are not BF16" as in 0.2.33
                 std::vector<float> tmp(n_el);
                 ok = cudaMemcpy(tmp.data(), w->data, (size_t) w->bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
                 if (ok) {
@@ -22103,7 +22105,8 @@ int main(int argc, char** argv) {
             report_batch_window(S, A, !batch_on(), w0);
             pc.window(S, A);
             if (!batch_on() && bt_windows > 0) {
-                if ((slot_kv_elastic || slot_gdn_elastic) && !in_prompt_read) reclaim_idle_slot_kv(-1);
+                if ((slot_kv_elastic || slot_gdn_elastic) && !in_prompt_read && (slot_gdn_elastic || strata::core::kqp_parallel_or_amd_batch()))
+                    reclaim_idle_slot_kv(-1);   // reclaim at drain: the KQP switches' (and elastic GDN's); off: at the next request, as in 0.2.33
                 const double w = (double) bt_windows, wall = msd(bt_start, Clock::now());
                 pc.flush(wall, pc_ex());
                 const double L = (double) g.n_layers;
@@ -27885,7 +27888,8 @@ int main(int argc, char** argv) {
             }
             // Solo->slot handoff (read_from == n - 1): the lead request had 0 prompt tokens to read so read_part()
             // never ran, leaving waiting BCO followers unserved in co_set. Read all followers together in one pass!
-            if (!cancelled && !co_set.empty() && admit_slot >= 0 && req_imgs.empty() && !shared_kv_oom_abort) {
+            if (!cancelled && !co_set.empty() && admit_slot >= 0 && req_imgs.empty() && !shared_kv_oom_abort &&
+                (strata::core::kqp_parallel_or_amd_batch() || strata::core::kqp_metal_enabled())) {   // KQP switches only; off: the followers read their own prompts at admission, as in 0.2.33
                 const auto used = strata::core::co_read_followers(co_set, bs, admit_slot);
                 if (used.size() >= 2) {
                     using PSeg = strata::prefill::Prefill::Seg;
