@@ -357,6 +357,12 @@ inline bool route_window_on() {
     const char* v = std::getenv("STRATA_ROUTE_WIN");
 #if defined(STRATA_HIP_GFX906)
     return v == nullptr || v[0] != '0';
+#elif defined(STRATA_USE_HIP)
+    // HIP (AMD-ONE): on by default as on gfx906.  The batched routing is bitwise the per-token calls (route_window_parity),
+    // and on the Qwen4 Q4S route it is what made R9700 EXACT faster than stock (bisect: without it EXACT ran x0.88-0.94).
+    // STRATA_ROUTE_WIN=0, or STRATA_R9700_Q4_ROUTE_WIN=0 under the R9700 switch, turns it off.
+    if (v != nullptr) return v[0] != '0';
+    return !strata::core::r9700_q4_active() || strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_ROUTE_WIN", true);
 #else
     if (v != nullptr) return v[0] == '1';
     return strata::core::r9700_q4_active() && strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_ROUTE_WIN", true);

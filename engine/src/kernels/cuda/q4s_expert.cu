@@ -11,8 +11,9 @@
 //   3. 100% CUDA-Graph and HIP-Graph capturable for q4s_fwht128 and q4s_expert_grouped
 //      (zero host sync, zero allocation during launch; q4s_init() called ahead of capture).
 //   4. Fast Tensor-Core prefill on CUDA sm_70+ (FP16 hi+lo exact-integer MMA for codes {1,3,4,5,6,7,8},
-//      automatic 0-ULP scalar tile-grouped fallback for code 2 S2_K, small batches < 32, sm_60, HIP,
-//      or STRATA_Q4S_EXACT=1).
+//      automatic 0-ULP scalar tile-grouped fallback for code 2 S2_K, small batches < 32, sm_60, HIP without WMMA,
+//      or STRATA_Q4S_EXACT=1).  HIP gfx11 / gfx12: the same tile on wave32 WMMA (q4s_expert_hip_wmma.inc;
+//      STRATA_Q4S_WMMA=0 keeps the scalar tile).
 
 #include "strata/kernels/q4s_expert.hpp"
 #include "strata/core/q4s_header.hpp"
@@ -22,6 +23,8 @@
 #include <cuda_runtime.h>
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
 #include <mma.h>
+#else
+#include "strata/kernels/gfx_arch.hpp"
 #endif
 
 #include <algorithm>
@@ -1127,6 +1130,8 @@ k_q4s_tc(const unsigned long long* __restrict__ grp_ptr,
 #endif
 }
 
+#else  // STRATA_USE_HIP || __HIPCC__: the gfx11 / gfx12 WMMA prompt tile
+#include "q4s_expert_hip_wmma.inc"
 #endif  // !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
 
 // -----------------------------------------------------------------------------
@@ -1191,7 +1196,7 @@ struct Q4sPrefillWork {
     int ring_pos = 0;
     bool ring_mapped_ok = true;
 
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    // (CUDA and HIP: the HIP WMMA tile uses the same split buffers)
     // Pre-split activation buffers for Tensor-Core GU (layer-wide) and DN (per-batch)
     __half* xh_gu = nullptr;
     __half* xl_gu = nullptr;
@@ -1205,7 +1210,6 @@ struct Q4sPrefillWork {
 
     // Cached cudaFuncSetAttribute max dynamic SMEM set per (code 1..8, dn 0..1)
     std::atomic<int> smem_set[9][2]{};
-#endif
 
     bool ensure_tiles(int need_stride, int need_entries) {
         if (need_stride > tile_stride_cap) {
@@ -1293,7 +1297,6 @@ struct Q4sPrefillWork {
         return true;
     }
 
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
     bool ensure_split_gu(size_t elems) {
         if (elems <= gu_cap && xh_gu && xl_gu && xs_gu) return true;
         cudaFree(xh_gu); cudaFree(xl_gu); cudaFree(xs_gu);
@@ -1325,7 +1328,6 @@ struct Q4sPrefillWork {
         dn_cap = elems;
         return true;
     }
-#endif
 };
 
 Q4sPrefillWork g_pf_work[kMaxDevices];
@@ -1440,8 +1442,17 @@ bool q4s_init(int device) {
 
 bool q4s_prefill_tc_available(int device) {
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)
-    (void) device;
-    return false;
+    // HIP: the gfx11 / gfx12 WMMA tile (q4s_expert_hip_wmma.inc); STRATA_Q4S_EXACT=1 or STRATA_Q4S_WMMA=0 keep the scalar tile
+    if (q4s_force_exact_env() || q4s_hw_env_off()) return false;
+    int dev = device;
+    if (dev < 0) {
+        if (cudaGetDevice(&dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+    }
+    if (!q4s_init(dev)) return false;
+    return q4s_hw_arch_ok(dev);
 #else
     if (q4s_force_exact_env()) return false;
     int dev = device;
@@ -1525,8 +1536,18 @@ void q4s_expert_grouped(const unsigned long long* grp_ptr, const int32_t* grp_st
 
 void q4s_prefill_prep_x(const float* xr_f32, int n_tok, int n_embd, void* stream) {
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)
-    (void) xr_f32; (void) n_tok; (void) n_embd; (void) stream;
-    return;
+    if (n_tok <= 0 || n_embd <= 0) return;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return;
+    if (!q4s_prefill_tc_available(dev)) return;
+    Q4sPrefillWork& w = g_pf_work[dev & (kMaxDevices - 1)];
+    std::lock_guard<std::mutex> lk(w.mu);
+    const size_t elems = static_cast<size_t>(n_tok) * static_cast<size_t>(n_embd);
+    if (!w.ensure_split_gu(elems)) return;
+    const size_t n_groups = elems / 64;
+    const unsigned blocks = static_cast<unsigned>((n_groups + 7) / 8);
+    k_q4s_hw_split_act<<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        xr_f32, n_groups, w.xh_gu, w.xl_gu, w.xs_gu);
 #else
     if (n_tok <= 0 || n_embd <= 0) return;
     int dev = 0;
@@ -1591,7 +1612,19 @@ void q4s_prefill_grouped(const unsigned long long* grp_ptr, const int32_t* grp_s
         }
     }
 #else
-    (void) n_tok; (void) prep_x; (void) force_exact; (void) gm; (void) dm;
+    // HIP gfx11 / gfx12: the WMMA tile (same split buffers and tile lists as the CUDA Tensor-Core path)
+    if (!force_exact && n_entries >= 32 && q4s_prefill_tc_available(dev)) {
+        const size_t gu_elems = static_cast<size_t>(n_tok) * static_cast<size_t>(n_embd);
+        const size_t dn_elems = static_cast<size_t>(n_entries) * static_cast<size_t>(n_ff);
+        if (w.ensure_split_gu(gu_elems) && w.ensure_split_dn(dn_elems)) {
+            use_tc = true;
+            if (prep_x) {
+                const size_t ng = gu_elems / 64;
+                k_q4s_hw_split_act<<<static_cast<unsigned>((ng + 7) / 8), 256, 0, s>>>(
+                    xr_f32, ng, w.xh_gu, w.xl_gu, w.xs_gu);
+            }
+        }
+    }
 #endif
 
     // ---------------- Stage 1: Gate/Up ----------------
@@ -1616,6 +1649,21 @@ void q4s_prefill_grouped(const unsigned long long* grp_ptr, const int32_t* grp_s
         if (gm & (1u << 6)) launch_tc_code<6, false>(w, cc, grp_ptr, grp_start, max_tiles_s, max_tiles_tc, ent_dst, ent_tok, w.xh_gu, w.xl_gu, w.xs_gu, gu_scratch, 2 * n_ff, n_embd, e8p, trit, s);
         if (gm & (1u << 7)) launch_tc_code<7, false>(w, cc, grp_ptr, grp_start, max_tiles_s, max_tiles_tc, ent_dst, ent_tok, w.xh_gu, w.xl_gu, w.xs_gu, gu_scratch, 2 * n_ff, n_embd, e8p, trit, s);
         if (gm & (1u << 8)) launch_tc_code<8, false>(w, cc, grp_ptr, grp_start, max_tiles_s, max_tiles_tc, ent_dst, ent_tok, w.xh_gu, w.xl_gu, w.xs_gu, gu_scratch, 2 * n_ff, n_embd, e8p, trit, s);
+        if (gm & (1u << 2)) {
+            const dim3 grid((2 * n_ff + 3) / 4, max_tiles_s);
+            k_q4s_scalar_tile<false><<<grid, 128, 0, s>>>(
+                grp_ptr, grp_start, w.tile_g + 2 * max_tiles_s, w.tile_j + 2 * max_tiles_s, w.code_ntiles + 2,
+                ent_dst, ent_tok, xr_f32, gu_scratch, 2 * n_ff, n_embd, e8p, trit);
+        }
+#else
+        k_q4s_build_tiles<<<1, 256, 0, s>>>(
+            grp_ptr, grp_start, n_groups, n_entries, /*is_dn=*/0, /*by_code=*/1,
+            max_tiles_s, w.tile_g, w.tile_j, w.code_ntiles, w.ent_grp);
+        const int max_tiles_tc = n_entries / kTcN + n_groups + 1;
+#define Q4S_HW_GU(CC) \
+        if (gm & (1u << CC)) launch_hw_code<CC, false>(grp_ptr, grp_start, w.tile_g, w.tile_j, w.code_ntiles, max_tiles_s, max_tiles_tc, ent_dst, ent_tok, w.xh_gu, w.xl_gu, w.xs_gu, gu_scratch, 2 * n_ff, n_embd, e8p, trit, s);
+        Q4S_HW_GU(1) Q4S_HW_GU(3) Q4S_HW_GU(4) Q4S_HW_GU(5) Q4S_HW_GU(6) Q4S_HW_GU(7) Q4S_HW_GU(8)
+#undef Q4S_HW_GU
         if (gm & (1u << 2)) {
             const dim3 grid((2 * n_ff + 3) / 4, max_tiles_s);
             k_q4s_scalar_tile<false><<<grid, 128, 0, s>>>(
@@ -1655,6 +1703,25 @@ void q4s_prefill_grouped(const unsigned long long* grp_ptr, const int32_t* grp_s
         if (dm & (1u << 6)) launch_tc_code<6, true>(w, cc, grp_ptr, grp_start, max_tiles_s, max_tiles_tc, ent_dst, ent_tok, w.xh_dn, w.xl_dn, w.xs_dn, out_f32, n_embd, n_ff, e8p, trit, s);
         if (dm & (1u << 7)) launch_tc_code<7, true>(w, cc, grp_ptr, grp_start, max_tiles_s, max_tiles_tc, ent_dst, ent_tok, w.xh_dn, w.xl_dn, w.xs_dn, out_f32, n_embd, n_ff, e8p, trit, s);
         if (dm & (1u << 8)) launch_tc_code<8, true>(w, cc, grp_ptr, grp_start, max_tiles_s, max_tiles_tc, ent_dst, ent_tok, w.xh_dn, w.xl_dn, w.xs_dn, out_f32, n_embd, n_ff, e8p, trit, s);
+        if (dm & (1u << 2)) {
+            const dim3 grid((n_embd + 3) / 4, max_tiles_s);
+            k_q4s_scalar_tile<true><<<grid, 128, 0, s>>>(
+                grp_ptr, grp_start, w.tile_g + 2 * max_tiles_s, w.tile_j + 2 * max_tiles_s, w.code_ntiles + 2,
+                ent_dst, ent_tok, act_scratch, out_f32, n_embd, n_ff, e8p, trit);
+        }
+#else
+        const size_t dn_elems = static_cast<size_t>(n_entries) * static_cast<size_t>(n_ff);
+        const size_t ng = dn_elems / 64;
+        k_q4s_hw_split_act<<<static_cast<unsigned>((ng + 7) / 8), 256, 0, s>>>(
+            act_scratch, ng, w.xh_dn, w.xl_dn, w.xs_dn);
+        k_q4s_build_tiles<<<1, 256, 0, s>>>(
+            grp_ptr, grp_start, n_groups, n_entries, /*is_dn=*/1, /*by_code=*/1,
+            max_tiles_s, w.tile_g, w.tile_j, w.code_ntiles, nullptr);
+        const int max_tiles_tc = n_entries / kTcN + n_groups + 1;
+#define Q4S_HW_DN(CC) \
+        if (dm & (1u << CC)) launch_hw_code<CC, true>(grp_ptr, grp_start, w.tile_g, w.tile_j, w.code_ntiles, max_tiles_s, max_tiles_tc, ent_dst, ent_tok, w.xh_dn, w.xl_dn, w.xs_dn, out_f32, n_embd, n_ff, e8p, trit, s);
+        Q4S_HW_DN(1) Q4S_HW_DN(3) Q4S_HW_DN(4) Q4S_HW_DN(5) Q4S_HW_DN(6) Q4S_HW_DN(7) Q4S_HW_DN(8)
+#undef Q4S_HW_DN
         if (dm & (1u << 2)) {
             const dim3 grid((n_embd + 3) / 4, max_tiles_s);
             k_q4s_scalar_tile<true><<<grid, 128, 0, s>>>(

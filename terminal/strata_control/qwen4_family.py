@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -60,8 +61,8 @@ Q4LITE_BACKENDS = ("hip",)
 #: THE ROUTE of a Qwen4-35B-A3B `.strata` tier (Compact / Balanced / Ultra): the main `strata` engine (converting the small dense half to a GGUF while reading Section 4 experts in place from the `.strata` file) or the
 #: standalone `strata-q4-lite`.  ONE ENGINE (owner decision 2026-12-14, end state of release 0.2.32): on NVIDIA (cuda) and Intel Arc (sycl) every tier runs on the main `strata`, always: no fit rule, no RAM rule, no v2 / v3
 #: rule, no picture rule, no several-requests rule, and the packages of those backends no longer hold `strata-q4-lite`.  A Mac (metal) converts the tier and runs `strata` too (uses_metal_converter).  Only AMD (hip,
-#: Q4LITE_BACKENDS) keeps `strata-q4-lite` until the owner hands AMD over: there the default stays what it was (`strata-q4-lite`, never the main route: it loses decode there, x0.65 - 0.79), and STRATA_QWEN4_ON_MAIN=1
-#: puts a tier on the main route, 0 on `strata-q4-lite` (the manual escape; ignored on every other backend, which has no q4-lite to fall back to).
+#: Q4LITE_BACKENDS) keeps `strata-q4-lite`, for the card classes whose 0.2.33 gate has not passed (QWEN4_HIP_MAIN_CLASSES: the classes that run on the main route by default, owner 2026-12-15 "AMD one engine"),
+#: and STRATA_QWEN4_ON_MAIN=1 puts a tier on the main route, 0 on `strata-q4-lite` (the manual escape; ignored on every other backend, which has no q4-lite to fall back to).
 QWEN4_ON_MAIN_ENV = "STRATA_QWEN4_ON_MAIN"
 MAIN_BACKENDS = ("cuda", "hip", "sycl")
 MAIN_DEFAULT_BACKENDS = ("cuda", "sycl")
@@ -183,13 +184,45 @@ def saved_q4lite(env: dict | None) -> bool:
     return isinstance(env, dict) and str(env.get(SAVED_Q4LITE_ENV) or "") == "1"
 
 
-def main_route_default(build=None, backend=None, *, vram_gib=None, ctx=None, model_bytes=None, ram_gib=None, env: dict | None = None, components=None, pictures: bool | None = None) -> bool:
+#: AMD, 0.2.33 (owner: "AMD one engine"): the HIP card classes whose .strata tiers run on the main `strata` by default.  A class is here only once its 0.2.33 AMD gate passed (the Control's own argv
+#: after the real move, ids, golden top-1 / KL vs BF16 within the owner's margin, speed vs strata-q4-lite 0.1.81, a picture, 20 starts without a fault; notes-amd-one.md "0.2.33 AMD gate"); a class that is
+#: not here (not measured, or failed: remove its line) keeps `strata-q4-lite`.  Every deciding HIP card must be of a listed class (an integrated chip beside a card with memory of its own does not count).
+#:   gfx12  R9700 Ultra: prompt x1.13 / x1.29 vs q4-lite 0.1.81 (3326 / 3580 vs 2930 / 2778 tok/s at 4K / 16K), decode x0.94 / x1.03 / x0.90 (d0 / d4k / d16k: the no-kv-grow cost, next-update list);
+#:          golden vs BF16 top-1 0.97587 / KL 0.016016 (0.2.32 engine 0.97691 / 0.015002); 20 / 20 starts; owner 2026-12-15 "Move it, fast kernel on".
+#:   gfx103 RX 6700 XT Compact (the Control's plain argv, the spill rule): prompt x2.87 / x3.13, decode x1.27 / x2.02 / x2.29 vs q4-lite 0.1.81; greedy ids the 0.2.32 engine's (no WMMA tile on RDNA2);
+#:          20 / 20 starts.
+#:   gfx11  RX 7900 XT Compact: prompt x1.15 / x1.40, decode x1.09 / x0.99 / x1.00; golden top-1 0.94549 / KL 0.077974 (0.2.32 engine 0.94531 / 0.076268); 20 / 20 starts.
+#:          Strix Halo Ultra (Windows): prompt x1.36 / x1.48, decode x1.03 / x1.08 / x0.98 (Compact x1.44 / x1.50, x0.93 / x1.05 / x0.92); golden 0.97656 / 0.014937 (0.97639 / 0.015229); 20 / 20 starts.
+QWEN4_HIP_MAIN_CLASSES = {
+    "gfx12": ("gfx1200", "gfx1201"),
+    "gfx11": ("gfx1100", "gfx1101", "gfx1102", "gfx1151"),           # the archs the rx7900 / halo / Windows rdna3 packages are built for
+    "gfx103": ("gfx1030", "gfx1031", "gfx1032"),                     # the archs the rx6000 packages are built for
+}
+
+
+def hip_main_default(archs=None) -> bool:
+    """AMD: do this PC's HIP cards (``archs``, else the ones it shows) run a .strata tier on the main `strata` by default?  True when every deciding card is of a class in QWEN4_HIP_MAIN_CLASSES (integrated
+    chips beside a card with memory of its own are left out, as the MTP depth rule does); False when one is not, or none can be read."""
+    found = _hip_archs_detected(archs)
+    try:
+        from strata_control.engine_component import HIP_IGPU_ARCHS as igpu
+    except Exception:                                        # noqa: BLE001
+        igpu = ()
+    found = [a for a in found if a not in igpu] or found
+    members = {a for archs_of in QWEN4_HIP_MAIN_CLASSES.values() for a in archs_of}
+    return bool(found) and all(a in members for a in found)
+
+
+def main_route_default(build=None, backend=None, *, vram_gib=None, ctx=None, model_bytes=None, ram_gib=None, env: dict | None = None, components=None, pictures: bool | None = None, archs=None) -> bool:
     """The default route rule (see QWEN4_ON_MAIN_ENV above), WITHOUT the switch: True for a .strata tier on CUDA and on SYCL (MAIN_DEFAULT_BACKENDS), always (owner decision 2026-12-14: one engine; no fit, RAM, v2 / v3,
-    picture or several-requests carve-out), False for AMD (hip) and for any build that is not a tier.  The keyword arguments (`vram_gib` ... `pictures`) are the old rule's inputs and are kept so every caller still
-    compiles; none of them is read any more."""
+    picture or several-requests carve-out); on AMD (hip) True for the card classes whose gate passed (QWEN4_HIP_MAIN_CLASSES, hip_main_default; ``archs`` for tests), else False (`strata-q4-lite`); False for any
+    build that is not a tier.  The keyword arguments (`vram_gib` ... `pictures`) are the old rule's inputs and are kept so every caller still compiles; none of them is read any more."""
     if build not in BUILDS:
         return False
-    return str(backend or "cuda").strip().lower() in MAIN_DEFAULT_BACKENDS
+    be = str(backend or "cuda").strip().lower()
+    if be == "hip":
+        return hip_main_default(archs)
+    return be in MAIN_DEFAULT_BACKENDS
 
 
 def qwen4_on_main_enabled(env: dict | None = None, components=None, *, build=None, backend=None, vram_gib=None, ctx=None, model_bytes=None, ram_gib=None, pictures: bool | None = None) -> bool:
@@ -850,10 +883,12 @@ def strata_vision_ready() -> bool:
 
 
 def parallel_offered(build=None, backend=None, *, env: dict | None = None, archs=None) -> bool:
-    """Is the Parallel choice offered for this build on this backend?  A .strata tier on the standalone host, once the engine takes the flag; or a tier on the main route on NVIDIA (main_parallel_offered)."""
+    """Is the Parallel choice offered for this build on this backend?  A .strata tier whose several-requests start runs on the standalone host, once the engine takes the flag (AMD: a tier
+    on the main route by default - QWEN4_HIP_MAIN_CLASSES - still starts several requests on strata-q4-lite, uses_main_converter, so the choice stays where it was); or a tier on the main
+    route on NVIDIA (main_parallel_offered)."""
     if str(backend or "").lower() == "sycl":
         return False                                          # Intel Arc: no slots until a gate says so
-    return (uses_standalone_host(build, backend) and strata_parallel_ready(backend=backend, env=env, archs=archs)) or main_parallel_offered(build, backend, env=env)
+    return (uses_standalone_host(build, backend, parallel=2) and strata_parallel_ready(backend=backend, env=env, archs=archs)) or main_parallel_offered(build, backend, env=env)
 
 
 def main_parallel_offered(build=None, backend=None, *, env: dict | None = None, components=None) -> bool:
@@ -1808,12 +1843,37 @@ MAIN_SUBDIR = "main"
 MAIN_TOOLS = {**METAL_TOOLS, "mtp_rt": "tools/qwen4_mtp_strata_rt.py"}
 MAIN_ENV = {"STRATA_PREFILL_CPU_SHARE": "auto"}
 MAIN_RUN_ARGS = ["--ple-io", "direct", "--expert-cache", "auto", "--kv-grow", "--prefill", "4096"]
+#: AMD-ONE item 6 (0.2.33): the hip main route starts WITHOUT --kv-grow.  With it, starts on an RX 7900 XT ended with a GPU memory fault ("hipMemMap failed: an illegal
+#: memory access"): 1 run in 33 at the default grow step, 1 to 4 runs in 15 when the K/V grows often (STRATA_KV_GROW_INIT=1024 STEP=512): the first write into a K/V chunk the
+#: engine has just mapped (hipMemMap + hipMemSetAccess both succeeded) faults, the same symptom engine/src/core/layer.cpp documents on the R9700.  Not a race (it stays with
+#: AMD_SERIALIZE_KERNEL=3 / AMD_SERIALIZE_COPY=3), not the trim, the expert cache's adapt or the SDMA engine, and no in-engine workaround tried cured it (map every pool first,
+#: set access again, device syncs): a ROCm virtual-memory issue.  Without --kv-grow: 0 faults in 27 runs.  The price (the K/V is allocated for the whole context up front, so
+#: the expert cache is smaller): R9700 Ultra decode x0.934, prompt x0.92 (10079 against 10240 expert slots); Strix Halo Ultra decode x1.011, 4K prompt x0.961; RX 7900 XT Compact equal.
+HIP_MAIN_NO_KV_GROW = True
 MAIN_SPEC_ARGS = ["--spec", "2"]
+
+
+def main_run_args(backend=None) -> list[str]:
+    """The main route's fixed run arguments for this backend: MAIN_RUN_ARGS, without --kv-grow on hip (HIP_MAIN_NO_KV_GROW)."""
+    be = str(backend or "cuda").strip().lower()
+    if be == "hip" and HIP_MAIN_NO_KV_GROW:
+        return [a for a in MAIN_RUN_ARGS if a != "--kv-grow"]
+    return list(MAIN_RUN_ARGS)
 #: ONE-ENG: the MTP depth of the main route on these backends when the engine declares ENGINE_CAPABILITY_FLAGS["spec_long_ctx"]: --spec 3 (two drafts) below a prompt of
 #: N tokens, one draft from there (the engine's --spec-long-ctx N; the verified tokens are the same as with --spec 2, only the speed differs).  Measured (tok/s at d0 / 1K / 2K / 3K /
 #: 4K / 8K / 16K; --spec 2 against this): RTX 5070 v2 Compact 112.2 / 118.0 / 137.0 / 171.7 / 161.7 / 156.4 / 165.0 against 130.7 / 125.3 / 146.0 / 170.2 / 161.8 / 176.9 / 175.9;
 #: Tesla P100 v3 Compact 54.6 / 54.0 / 56.2 / 65.9 / 60.1 / 56.8 / 57.7 against 62.9 / 59.5 / 59.7 / 62.2 / 59.6 / 57.1 / 58.2.  A K the config names (qwen4_mtp_spec) wins.
-MAIN_SPEC_DEEP = {"cuda": ("3", "3072")}
+#: AMD-ONE (hip): --spec 3 at every context (N None: no --spec-long-ctx, so no engine word is needed; every main engine takes --spec 3).  Measured with the Control's argv, pictures
+#: off, 3 interleaved rounds, greedy ids the same as --spec 2 in every (round, context) pair: RX 7900 XT Compact d0 / 1K / 2K / 4K / 16K 108.1 / 103.2 / 113.2 / 131.7 / 104.7 against
+#: 128.5 / 120.3 / 119.8 / 134.3 / 112.4; RX 6700 XT Compact 43.4 / 47.3 / 58.2 / 62.8 / 46.0 against 46.0 / 50.8 / 61.9 / 64.7 / 47.0; Strix Halo 8060S (Windows) Ultra
+#: 63.6 / 60.2 / 62.3 / 73.8 / 65.9 against 75.2 / 69.5 / 66.3 / 77.2 / 71.5; R9700 Ultra d0 / 4K / 16K about 110.7 / 117.9 / 111.9 against 133 / 128 / 121.
+#: AMD-ONE (0.2.33): --spec 4 on gfx11 / gfx12 ("hip-wmma": every HIP card of the PC is an RDNA3 / RDNA3.5 / RDNA4 part), --spec 3 on any other HIP card or one the Control cannot read.
+#: Measured on engine w4 (the batched verify-window router on by default), the Control's argv, 3 interleaved rounds, greedy ids the same as --spec 3 in every (round, context) pair;
+#: tok/s at d0 / d4k / d8k / d16k, --spec 3 against --spec 4: RX 7900 XT Compact 131.5 / 129.2 / 119.2 / 115.4 against 142.6 / 141.7 / 121.0 / 116.1 (w3; w4: 138.2 / 136.3 / - / 120.9 against
+#: 152.2 / 151.1 / - / 124.1); R9700 Ultra 148.4 / 145.7 / 145.3 / 134.0 against 162.8 / 157.7 / 154.6 / 134.9; Strix Halo Ultra 76.9 / 78.9 / 77.3 / 72.8 against 83.8 / 78.3 / 81.1 / 73.9.
+#: RX 6700 XT (gfx1031) stays at 3: --spec 4 x1.057 / x0.968 / x0.99 / x0.915.  Wider than 4 is not used on gfx11: a verify window of 6+ rows there gives other greedy ids (7900 and Strix Halo).
+MAIN_SPEC_DEEP = {"cuda": ("3", "3072"), "hip": ("3", None), "hip-wmma": ("4", None)}
+HIP_WMMA_ARCH = re.compile(r"^gfx1(1[05]|20)[0-9]$")      # gfx1100-gfx1103, gfx1150-gfx1152 (RDNA3 / 3.5), gfx1200 / gfx1201 (RDNA4)
 MAIN_DISK_HEADROOM_BYTES = 5_000_000_000      # 5 GB headroom required above conversion outputs
 MAIN_PACK_OVERHEAD_BYTES = 100_000_000        # pack/ + profile.bin (< 0.1 GB)
 MAIN_MTP_RT_BYTES = 120_000_000               # dense.bin (~70-100 MB; zero 240 MB experts.bin copy on disk)
@@ -1962,7 +2022,7 @@ def main_engine_args(
         "--native-dense-gguf", str(paths["gguf"]),
         "--ple-gguf", str(ple),
         "--expert-profile", str(paths["profile"]),
-        *MAIN_RUN_ARGS,
+        *main_run_args(be),
     ]
     if kv_flag_wanted(be):
         kv_word_s = str(kv or "").strip().lower()
@@ -2782,17 +2842,32 @@ METAL_MTP_SOURCE_FILE = "mtp-source.txt"                  # beside the converted
 SYCL_GGUF_MTP_ARGS = ("--mtp-q4", "proj", "--mtp-hnorm", "stream")
 
 
-def main_spec_deep_backend(backend, components=None) -> str | None:
-    """The backend name for mtp_engine_args(main_deep=...) when the main route's MTP depth follows the context (MAIN_SPEC_DEEP and an engine that declares strata_spec_long_ctx), else None."""
+def main_spec_deep_backend(backend, components=None, archs=None) -> str | None:
+    """The backend name for mtp_engine_args(main_deep=...) when the main route's MTP depth follows the context (MAIN_SPEC_DEEP and an engine that declares strata_spec_long_ctx), else None.
+    hip: "hip-wmma" (--spec 4) when every HIP card the engine runs on (``archs``: serve.qwen4_kind.engine_card_archs, the card of the start; else the ones this PC shows) is a
+    gfx11 / gfx12 part, else "hip" (--spec 3).  Integrated chips (engine_component.HIP_IGPU_ARCHS) are left out while a card with memory of its own is there, as the
+    Windows probe and the Automatic card choice do: a Linux AM5 PC lists its gfx1036 iGPU in the KFD topology beside the RX 7900.  An arch that cannot be read: "hip"."""
     be = str(backend or "cuda").strip().lower()
-    return be if be in MAIN_SPEC_DEEP and engine_declares_for(ENGINE_CAPABILITY_FLAGS["spec_long_ctx"], components, be) else None
+    if be not in MAIN_SPEC_DEEP:
+        return None
+    if be == "hip":
+        found = _hip_archs_detected(archs)
+        try:
+            from strata_control.engine_component import HIP_IGPU_ARCHS as igpu
+        except Exception:                                # noqa: BLE001 - no list: every card counts, as before
+            igpu = ()
+        found = [a for a in found if a not in igpu] or found
+        return "hip-wmma" if found and all(HIP_WMMA_ARCH.match(a) for a in found) else "hip"
+    if MAIN_SPEC_DEEP[be][1] is None:              # no context cutoff: plain --spec K, which every main engine takes
+        return be
+    return be if engine_declares_for(ENGINE_CAPABILITY_FLAGS["spec_long_ctx"], components, be) else None
 
 
 def mtp_engine_args(mtp: str | os.PathLike | None, mode: str | None = "auto", gguf: bool = False, spec_k=None, metal: bool = False, mac_gguf: bool = False, sycl: bool = False, main: bool = False, main_deep: str | None = None) -> list[str]:
     """The sidecar's flags for a start: nothing for off or no file; `--mtp FILE` for auto and on (the engine's own rule decides in auto, as for the other speculative sidecars).  PROVISIONAL (see ENGINE_FILE_FLAGS).
     On a Mac (`metal`, a .strata tier): `--mtp <rt>` only, the depth stays the `--spec 2` already in the arguments (Q4-METAL's measurements).
     On the main `strata` engine (`main`, a `.strata` tier on CUDA/HIP/SYCL): `--mtp <rt> --spec <K>` (default K=2); with `main_deep` (a backend of MAIN_SPEC_DEEP whose engine
-    declares strata_spec_long_ctx) and no K of its own: `--mtp <rt> --spec 3 --spec-long-ctx N`."""
+    declares strata_spec_long_ctx) and no K of its own: `--mtp <rt> --spec 3 --spec-long-ctx N`; hip (no cutoff): `--mtp <rt> --spec 4` on gfx11 / gfx12, `--spec 3` elsewhere."""
     if not mtp or str(mode or "auto").lower() == "off":
         return []
     if mac_gguf:                                           # a UD build on a Mac (Q4-METAL2, M5 Max): `--mtp <rt> --spec 3`, no --spec-min-p
@@ -2802,6 +2877,8 @@ def mtp_engine_args(mtp: str | os.PathLike | None, mode: str | None = "auto", gg
     if main:
         deep = MAIN_SPEC_DEEP.get(str(main_deep or "").lower()) if not spec_k else None
         if deep:
+            if deep[1] is None:                            # hip: the deeper window at every context
+                return [ENGINE_FILE_FLAGS["mtp"], str(mtp), "--spec", deep[0]]
             return [ENGINE_FILE_FLAGS["mtp"], str(mtp), "--spec", deep[0], "--spec-long-ctx", deep[1]]
         return [ENGINE_FILE_FLAGS["mtp"], str(mtp), "--spec", str(int(spec_k) if spec_k else 2)]
     if not gguf:                                           # a .strata build: the engine's own spelling, only when it takes it (STRATA_BUILD_FLAG_READY["mtp"])

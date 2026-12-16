@@ -110,8 +110,8 @@ class Qwen4Dflash2PinAndOfferTests(unittest.TestCase):
                 self.assertFalse(drafting.qwen4_hardware_support("sycl", [arch], "qwen4-35b-a3b-compact", engine=q4_old, strata_tier=True).can_run, arch)
                 self.assertFalse(drafting.qwen4_hardware_support("sycl", [arch], "qwen4-35b-a3b-ud-q4_k_xl", engine=gguf_old, strata_tier=False).can_run, arch)
 
-            # Pre-Turing NVIDIA (V100 sm_70) and AMD/Metal backends are never offered
-            for be, arch in (("cuda", "sm_70"), ("cuda", "sm_61"), ("hip", "gfx1100"), ("hip", "gfx1201"), ("hip", "gfx1151"), ("metal", "apple")):
+            # Pre-Turing NVIDIA (V100 sm_70), AMD archs of no DFlash2 class and Metal are never offered
+            for be, arch in (("cuda", "sm_70"), ("cuda", "sm_61"), ("hip", "gfx906"), ("hip", "gfx90a"), ("metal", "apple")):     # AMD: an arch of no class (QWEN4_HIP_DF2_CLASSES, test_amd_one_0233)
                 self.assertFalse(drafting.qwen4_hardware_support(be, [arch], "qwen4-35b-a3b-compact", engine=q4_new, strata_tier=True).can_run, (be, arch))
                 self.assertFalse(drafting.qwen4_hardware_support(be, [arch], "qwen4-35b-a3b-ud-q4_k_xl", engine=gguf_new, strata_tier=False).can_run, (be, arch))
                 self.assertFalse(qwen4_family.dflash2_ready("Compact", be, [arch]), (be, arch))
@@ -179,7 +179,7 @@ class Qwen4Dflash2FetchTests(unittest.TestCase):
             }), encoding="utf-8")
 
             with (
-                mock.patch.object(drafting, "hardware_for", return_value=("hip", ["gfx1201"])),
+                mock.patch.object(drafting, "hardware_for", return_value=("hip", ["gfx906"])),          # an AMD card of no DFlash2 class
                 mock.patch.object(drafting, "installed_qwen4_engine_exe", return_value=q4_exe),
                 mock.patch("sys.stdout.write") as out_hip,
             ):
