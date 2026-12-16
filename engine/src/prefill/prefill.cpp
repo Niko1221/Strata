@@ -304,8 +304,15 @@ void down(const Layer&, void*) {}
 namespace strata::metal_engine {
 bool window_ensure(const strata::core::ModelGeometry& g, strata::core::SessionState& ss, int64_t max_cells, std::string& err);
 bool prompt_taps(const std::vector<int>& layers, int64_t first_pos, const std::function<bool(const float*, int64_t, int64_t, std::string&)>& cb, std::string& err, bool block_input = false);   // dflash2.inc
+struct MetalPromptSeg {
+    const int64_t* tokens = nullptr;
+    int64_t n = 0;
+    int64_t pos0 = 0;
+    strata::core::SessionState* ss = nullptr;
+};
 bool prompt_run(const int64_t* tokens, int64_t n, int64_t pos0, const float* const* embd_rows,
                 const std::function<bool(const float*, int64_t, int64_t, std::string&)>& on_chunk, std::string& err);
+bool prompt_run_multi(const std::vector<MetalPromptSeg>& segs, std::string& err);
 }  // namespace strata::metal_engine
 #endif
 
@@ -10325,6 +10332,21 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
 bool Prefill::run_multi(const std::vector<Seg>& segs, std::string& err) {
     err.clear();
     if (segs.empty()) { err = "prefill: no prompt"; return false; }
+#if defined(STRATA_GPU_METAL)
+    if (hand_in_ != nullptr || !impl_) { err = "prefill: multi-prompt read declined (chunk hand-off in use)"; return false; }
+    if (!tap_layers_.empty()) { err = "prefill: multi-prompt read declined (the DFlash2 prompt taps are for one prompt)"; return false; }
+    std::vector<strata::metal_engine::MetalPromptSeg> msegs;
+    msegs.reserve(segs.size());
+    for (const Seg& sg : segs) {
+        strata::metal_engine::MetalPromptSeg ms;
+        ms.tokens = sg.tokens;
+        ms.n = sg.n;
+        ms.pos0 = sg.pos0;
+        ms.ss = (!sg.stage_ss.empty() && sg.stage_ss[0] != nullptr) ? sg.stage_ss[0] : impl_->ss;
+        msegs.push_back(ms);
+    }
+    return strata::metal_engine::prompt_run_multi(msegs, err);
+#endif
     int64_t total = 0;
     for (const Seg& sg : segs) total += sg.n;
     std::string why;

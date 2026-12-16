@@ -146,4 +146,24 @@ inline bool kqp_spill_want_all_gpu(bool exact, int /*batch*/, double /*cov*/, do
     return exact;
 }
 
+/// Auto-size async layer l+1 cold-expert PCIe DMA prefetch ring (ForesightSwap) under STRATA_KQP_SPILL=1.
+/// Returns 0 when switch is off, when all experts fit in VRAM, or when free VRAM headroom cannot safely hold the ring.
+/// Does not alter router indices or weights -> 0.000000 ULP bit-exact!
+inline int kqp_spill_fs_auto_slots(bool spill_active, bool all_resident, uint64_t total_vram_bytes,
+                                   uint64_t free_vram_bytes, uint64_t bytes_per_slot_all_layers) noexcept {
+    if (!spill_active || all_resident || bytes_per_slot_all_layers == 0) return 0;
+    if (kqp_env_set("STRATA_FS_SLOTS")) return 0;   // explicit user override wins
+    // Keep at least 192 MiB of VRAM safety headroom untouched so CUDA graphs / KV never OOM.
+    constexpr uint64_t kHeadroom = 192ull << 20;
+    if (free_vram_bytes <= kHeadroom) return 0;
+    const uint64_t avail = free_vram_bytes - kHeadroom;
+    const int target = (total_vram_bytes >= (12ull << 30)) ? 4 : 2;
+    int s = target;
+    while (s > 0 && (uint64_t) s * bytes_per_slot_all_layers > avail) --s;
+    return s;
+}
+
+inline int kqp_spill_fs_auto_budget() noexcept { return 256; }
+inline int kqp_spill_fs_auto_depth(bool pipelined) noexcept { return pipelined ? 4 : 2; }
+
 }  // namespace strata::core

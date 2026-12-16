@@ -131,6 +131,11 @@ if COALESCE_PREFILL == 0 and not os.environ.get("STRATA_COALESCE_PREFILL") and o
     from strata_control import qwen4_family as _q4f   # the card check of the engine's guard (a Strix Halo 8060S): nothing on any other machine
     if _q4f.halo_q4_active():
         COALESCE_PREFILL = 16
+# Apple Silicon Metal opt-in (STRATA_KQP_METAL=1): enable BCO joint multi-slot prefill when STRATA_COALESCE_PREFILL is unset.
+if COALESCE_PREFILL == 0 and sys.platform == "darwin" and not os.environ.get("STRATA_COALESCE_PREFILL") and os.environ.get("STRATA_KQP_METAL") not in (None, "", "0", "false", "off", "no"):
+    COALESCE_PREFILL = 64
+    if not os.environ.get("STRATA_COALESCE_WAIT_MS"):
+        COALESCE_WAIT_MS = 20
 from serve.server_parts.core import (  # noqa: F401  (moved unchanged, file split)
     Detokenizer,
     NO_LINE,
@@ -2561,7 +2566,7 @@ class StrataEngine:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                     self.slot_live[slot] = live
                     self._last_done = None                  # (#879: this admission's DONE decides below)
-                    if COALESCE_PREFILL > 1 and not embeddings:
+                    if COALESCE_PREFILL > 1 and not embeddings and not getattr(cancel, "_strata_co", False):
                         self._coalesce(cancel, prompt)
                     self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
                     if deadline is not None:

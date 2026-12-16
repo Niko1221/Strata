@@ -64,6 +64,18 @@ int main() {
     assert(!kqp_spill_want_all_gpu(false, 0, 0.38, 44.5)); // 8 GB cap C1 -> hybrid CPU+PCIe (~2x miss BW)
     assert(!kqp_spill_want_all_gpu(false, 16, 0.63, 44.5));// Parallel batch -> hybrid CPU+PCIe
 
+    // 5. Async layer l+1 cold-expert PCIe DMA prefetch auto-sizing (ForesightSwap)
+    const uint64_t slot_bytes = 40ull * (1600ull << 10);  // ~62.5 MiB per slot across 40 layers
+    assert(kqp_spill_fs_auto_slots(false, false, 16ull << 30, 1ull << 30, slot_bytes) == 0); // switch off
+    assert(kqp_spill_fs_auto_slots(true, true, 16ull << 30, 1ull << 30, slot_bytes) == 0);   // all resident
+    assert(kqp_spill_fs_auto_slots(true, false, 16ull << 30, 512ull << 20, slot_bytes) == 4);// 16 GB w/ 512 MiB free -> 4
+    assert(kqp_spill_fs_auto_slots(true, false, 8ull << 30, 512ull << 20, slot_bytes) == 2); // 8 GB -> 2
+    assert(kqp_spill_fs_auto_slots(true, false, 16ull << 30, 260ull << 20, slot_bytes) == 1);// tight VRAM -> scale down to 1
+    assert(kqp_spill_fs_auto_slots(true, false, 16ull << 30, 180ull << 20, slot_bytes) == 0);// below 192 MiB headroom -> 0
+    assert(kqp_spill_fs_auto_budget() == 256);
+    assert(kqp_spill_fs_auto_depth(false) == 2);
+    assert(kqp_spill_fs_auto_depth(true) == 4);
+
     std::printf("kqp_switches_test: ALL PASS\n");
     return 0;
 }
