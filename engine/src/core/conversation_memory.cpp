@@ -194,7 +194,7 @@ CacheCredit reclaimable_cache(const fs::path& dir, uint64_t current, bool v1) {
 // group), and the usage and credit of the topmost visible group (the root of this namespace - what a container's own
 // limit is measured over).
 struct CgroupScan {
-    struct Limit { uint64_t limit, current; CacheCredit credit; };
+    struct Limit { uint64_t limit, current; CacheCredit credit; const char* file; };
     std::vector<Limit> limits;
     std::optional<uint64_t> root_current;
     uint64_t root_credit = 0;
@@ -222,10 +222,11 @@ bool scan_levels(const std::vector<fs::path>& dirs, const char* const* limit_nam
         out.any_files = true;
         const CacheCredit credit = reclaimable_cache(dirs[i], current.n, v1);
         if (i == 0) { out.root_current = current.n; out.root_credit = credit.inactive; }
-        for (const Value& v : limits) {
+        for (size_t k = 0; k < limits.size(); ++k) {
+            const Value& v = limits[k];
             if (v.kind != Value::number) continue;
             if (v1 && v.n >= (1ull << 62)) continue;   // v1's "unlimited" is a number near 2^63
-            out.limits.push_back({v.n, current.n, credit});
+            out.limits.push_back({v.n, current.n, credit, limit_names[k]});
         }
     }
     return true;
@@ -304,6 +305,7 @@ std::optional<HostMemoryReading> combine(std::optional<uint64_t> available, std:
             r.available = room;
             r.source = MemorySource::cgroup;
             r.limit = l.limit;
+            r.cgroup_limit_file = l.file;
             r.current = l.current;
             r.credit = credit;
         }
@@ -319,6 +321,7 @@ std::optional<HostMemoryReading> combine(std::optional<uint64_t> available, std:
             r.available = room;
             r.source = MemorySource::flag;
             r.limit = explicit_limit;
+            r.cgroup_limit_file = nullptr;
             r.current = used;
             r.credit = credit;
         }
