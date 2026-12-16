@@ -40,6 +40,7 @@ fn main() -> ExitCode {
         Some("complete") => completion::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
         Some("install") => install::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
         Some("connection") => connection::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
+        Some("config") => connection::run(&args[..]).unwrap_or_else(|| app::fallback(&args)),
         _ => app::fallback(&args),
     }
 }

@@ -949,6 +949,208 @@ fn run_set(args: &[&str]) -> Result<ExitCode, ConnError> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn resolve_config(
+    url: Option<&str>,
+    connection: Option<&str>,
+    credential_env: Option<&str>,
+    timeout: Option<f64>,
+) -> Result<Value, ConnError> {
+    if url.is_some() && connection.is_some() {
+        return Err(ConnError::Message(
+            "choose --url or --connection, not both".to_string(),
+            2,
+        ));
+    }
+    let env_connection = std::env::var("STRATA_CONNECTION")
+        .ok()
+        .filter(|v| !v.is_empty());
+    let env_url = std::env::var("STRATA_URL").ok().filter(|v| !v.is_empty());
+    let selected = connection.map(|s| s.to_string()).or_else(|| {
+        if url.is_some() {
+            None
+        } else {
+            env_connection
+        }
+    });
+    let (root, prefix, mut key_ref, revision, mut origins) = if let Some(name) = &selected {
+        let (record, revision) = load(name)?;
+        (
+            record.url,
+            record.prefix,
+            record.credential_env,
+            Some(revision),
+            std::collections::BTreeMap::from([
+                ("url".to_string(), "connection".to_string()),
+                ("prefix".to_string(), "connection".to_string()),
+                ("credential_env".to_string(), "connection".to_string()),
+            ]),
+        )
+    } else {
+        let root = url
+            .map(|s| s.to_string())
+            .or_else(|| env_url.clone())
+            .unwrap_or_else(|| "http://127.0.0.1:8095".to_string());
+        let mut origins = std::collections::BTreeMap::from([
+            (
+                "url".to_string(),
+                if url.is_some() {
+                    "flag"
+                } else if env_url.is_some() {
+                    "environment"
+                } else {
+                    "default"
+                }
+                .to_string(),
+            ),
+            ("prefix".to_string(), "default".to_string()),
+            ("credential_env".to_string(), "default".to_string()),
+        ]);
+        let _ = &mut origins;
+        (
+            root,
+            String::new(),
+            "STRATA_API_KEY".to_string(),
+            None,
+            origins,
+        )
+    };
+    if let Some(reference) = credential_env {
+        key_ref = reference.to_string();
+        origins.insert("credential_env".to_string(), "flag".to_string());
+    }
+    if let Some(seconds) = timeout {
+        if !(seconds > 0.0 && seconds <= 30.0) {
+            return Err(ConnError::Message(
+                "timeout must be greater than zero and at most 30 seconds".to_string(),
+                2,
+            ));
+        }
+    }
+    origins.insert(
+        "timeout_s".to_string(),
+        if timeout.is_some() { "flag" } else { "default" }.to_string(),
+    );
+    let normalized_url = server_url(&root)?;
+    let normalized_prefix = prefix_path(&prefix).map_err(|_| {
+        ConnError::Message(
+            "connection prefix must use simple /path segments without traversal".to_string(),
+            5,
+        )
+    })?;
+    if !valid_credential(&key_ref) {
+        return Err(ConnError::Message(
+            "credential reference must be an ASCII environment variable name".to_string(),
+            2,
+        ));
+    }
+    let present = std::env::var(&key_ref)
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+    Ok(json!({
+        "url": normalized_url,
+        "prefix": normalized_prefix,
+        "base_url": format!("{}{}", normalized_url, normalized_prefix),
+        "credential_env": key_ref,
+        "credential_present": present,
+        "timeout_s": timeout.unwrap_or(3.0),
+        "connection": selected.clone().map(Value::from).unwrap_or(Value::Null),
+        "connection_revision": revision.map(Value::from).unwrap_or(Value::Null),
+        "origins": origins,
+    }))
+}
+
+fn parse_config(
+    args: &[&str],
+) -> Option<(
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<f64>,
+    Output,
+)> {
+    let mut url: Option<String> = None;
+    let mut connection: Option<String> = None;
+    let mut credential_env: Option<String> = None;
+    let mut timeout: Option<f64> = None;
+    let mut output_text: Option<String> = None;
+    let mut json_flag = false;
+    let mut quiet = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i];
+        match arg {
+            "--effective" => {
+                i += 1;
+            }
+            "--url" => {
+                url = Some(args.get(i + 1)?.to_string());
+                i += 2;
+            }
+            "--connection" => {
+                connection = Some(args.get(i + 1)?.to_string());
+                i += 2;
+            }
+            "--credential-env" => {
+                credential_env = Some(args.get(i + 1)?.to_string());
+                i += 2;
+            }
+            "--timeout" => {
+                let value = args.get(i + 1)?;
+                timeout = Some(value.parse::<f64>().ok()?);
+                i += 2;
+            }
+            "-h" | "--help" => return None,
+            _ if arg.starts_with("--") => {
+                if !output_options(args, &mut i, &mut output_text, &mut json_flag, &mut quiet) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    let machine = json_flag || output_text.as_deref() == Some("json");
+    Some((
+        url,
+        connection,
+        credential_env,
+        timeout,
+        Output {
+            machine,
+            quiet: quiet && !machine,
+        },
+    ))
+}
+
+fn run_config(args: &[&str]) -> Result<ExitCode, ConnError> {
+    let Some((url, connection, credential_env, timeout, output)) = parse_config(args) else {
+        return Err(ConnError::Fallback);
+    };
+    let effective = resolve_config(
+        url.as_deref(),
+        connection.as_deref(),
+        credential_env.as_deref(),
+        timeout,
+    )?;
+    if output.quiet && !output.machine {
+        return Ok(ExitCode::SUCCESS);
+    }
+    if output.machine {
+        println!(
+            "{}",
+            serde_json::to_string(
+                &json!({"schema_version": 1, "ok": true, "effective": effective})
+            )
+            .unwrap_or_else(|_| "{}".to_string())
+        );
+    } else {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&effective).unwrap_or_else(|_| "{}".to_string())
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 pub fn run(args: &[OsString]) -> Option<ExitCode> {
     #[cfg(not(unix))]
     {
@@ -964,6 +1166,21 @@ pub fn run(args: &[OsString]) -> Option<ExitCode> {
         let Some(command) = words.first().copied() else {
             return None;
         };
+        if command == "config" {
+            if words.get(1).copied() != Some("show") {
+                return None;
+            }
+            let rest: Vec<&str> = words[2..].to_vec();
+            let machine = rest.contains(&"--json")
+                || rest
+                    .windows(2)
+                    .any(|w| w[0] == "--output" && w[1] == "json");
+            return match run_config(&rest) {
+                Ok(code) => Some(code),
+                Err(ConnError::Fallback) => None,
+                Err(ConnError::Message(message, code)) => Some(fail(message, code, machine)),
+            };
+        }
         if !matches!(command, "list" | "show" | "create" | "set") {
             return None;
         }

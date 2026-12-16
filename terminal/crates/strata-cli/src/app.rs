@@ -146,7 +146,7 @@ pub fn native_status() -> String {
     };
     format!(
         "front end   rust\n\
-         native      --version, --native-status, complete, install, connection list|show|create|set, hub list|files|download|use\n\
+         native      --version, --native-status, complete, install, connection list|show|create|set, config show, hub list|files|download|use\n\
          fallback    python (terminal/strata.py)\n\
          app root    {root_text}\n\
          interpreter {py_text}"

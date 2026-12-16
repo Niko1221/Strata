@@ -137,6 +137,34 @@ class Connection(unittest.TestCase):
             self.assertEqual(native.returncode, python.returncode)
             self.assertEqual(json.loads(native.stdout)["error"]["code"], 2)
 
+
+    def test_config_show_origins_and_overrides_match_python(self):
+        env = {**self.env, "STRATA_CONNECTION": "edge", "STRATA_URL": "https://ignored.example", "STRATA_READ_KEY": "test-secret"}
+        for argv in (("config", "show", "--effective", "--output", "json"),
+                     ("config", "show", "--url", "https://Other.example", "--credential-env", "OTHER_KEY",
+                      "--timeout", "4.5", "--json")):
+            native = subprocess.run([str(self.exe), *argv], capture_output=True, text=True, timeout=120, env=env)
+            python = subprocess.run([sys.executable, str(ROOT / "strata.py"), *argv], capture_output=True, text=True,
+                                    timeout=120, env=env, cwd=str(ROOT.parent))
+            self.assertEqual(native.returncode, python.returncode, native.stderr)
+            self.assertEqual(json.loads(native.stdout), json.loads(python.stdout), argv)
+            self.assertNotIn("test-secret", native.stdout)
+        effective = json.loads(subprocess.run([str(self.exe), "config", "show", "--output", "json"], capture_output=True,
+                                              text=True, timeout=120, env=env).stdout)["effective"]
+        self.assertEqual(effective["origins"]["url"], "connection")
+        self.assertEqual(effective["base_url"], "https://example.com:443/proxy/strata")
+        self.assertTrue(effective["credential_present"])
+
+    def test_config_errors_match_python(self):
+        for argv in (("config", "show", "--url", "https://other.example", "--connection", "edge", "--json"),
+                     ("config", "show", "--connection", "missing", "--json"),
+                     ("config", "show", "--timeout", "0", "--json")):
+            native = subprocess.run([str(self.exe), *argv], capture_output=True, text=True, timeout=120, env=self.env)
+            python = subprocess.run([sys.executable, str(ROOT / "strata.py"), *argv], capture_output=True, text=True,
+                                    timeout=120, env=self.env, cwd=str(ROOT.parent))
+            self.assertEqual(native.returncode, python.returncode, argv)
+            self.assertEqual(json.loads(native.stdout)["error"]["code"], json.loads(python.stdout)["error"]["code"], argv)
+
     def test_a_missing_connection_and_an_unreadable_file_keep_the_python_codes(self):
         native, python = self.run_both("connection", "show", "missing", "--json")
         self.assertEqual(native.returncode, python.returncode)

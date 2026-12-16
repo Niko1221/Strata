@@ -6,7 +6,7 @@ command is handed to the Python CLI with exactly the same arguments, so the feat
 reduced during the migration.
 
 Native today: `--version`, `--native-status`, `complete` (bash/zsh/fish from `grammar.json`), `install`
-(a source checkout's setup.py launcher), `connection list|show|create|set` (the saved monitor connections on POSIX), and
+(a source checkout's setup.py launcher), `connection list|show|create|set` and `config show` (the saved monitor connections on POSIX), and
 `hub` — the Hugging Face model and harness-adapter browser and downloader (`hub list`, `hub files`, `hub download`,
 `hub use`).
 
