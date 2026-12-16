@@ -340,10 +340,13 @@ kernel void qsa_attn(device const float* qcur [[buffer(0)]], device const char* 
                      device const uint* rinfo [[buffer(8), function_constant(qsa_rows)]],
                      uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                      ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
-    constexpr int HPG = QH / QKV;   // 12 query heads per kv head
-    threadgroup float qs[HPG][QD];
+    constexpr int HPG = QH / QKV;   // query heads per kv head
+    // qs swizzled as [HPG][8][32] so lane reads qs[h][slot][lane] with zero bank conflicts; ks/vs staged once per chunk
+    threadgroup float qs[HPG][8][32];
     threadgroup float s[HPG][QCH];
     threadgroup int cid[QCH];
+    threadgroup float ks[QCH][4];
+    threadgroup float vs[QCH][4];
     const int chunk = int(tg.x), g = int(tg.y), t = int(tg.z);
     const uint n_kv = (qsa_rows ? rinfo[8 + 4 * t + 1] : a.pos0 + uint(t)) + 1, width = min(n_kv, uint(QBUDGET));
     if (qsa_rows) { const ulong sl = rinfo[8 + 4 * t]; kq += sl * rinfo[0]; vq += sl * rinfo[0]; ksc += sl * rinfo[1]; vsc += sl * rinfo[1]; }
@@ -357,19 +360,35 @@ kernel void qsa_attn(device const float* qcur [[buffer(0)]], device const char* 
         return;
     }
     const int nc = min(QCH, int(width) - c0);
-    for (int h = 0; h < HPG; ++h) qs[h][tid] = qcur[(t * QH + g * HPG + h) * QD + tid];
-    if (tid < QCH) cid[tid] = tid < nc ? ids[t * QBUDGET + c0 + tid] : 0;
+    // Map tid -> (slot, qlane) where lane l owns dims 4*l..4*l+3 (slots 0..3) and 128+4*l..128+4*l+3 (slots 4..7)
+    const int q_slot = ((tid >> 7) << 2) | (tid & 3);
+    const int q_lane = (tid & 127) >> 2;
+    for (int h = 0; h < HPG; ++h) qs[h][q_slot][q_lane] = qcur[(t * QH + g * HPG + h) * QD + tid];
+    for (int i = tid; i < QCH * 4; i += 256) {
+        const int c = i >> 2, sb = i & 3;
+        const int id = c < nc ? ids[t * QBUDGET + c0 + c] : 0;
+        if (sb == 0) cid[c] = id;
+        const uint rowi = uint(id) * QKV + uint(g);
+        ks[c][sb] = float(ksc[rowi * 4 + sb]);
+        vs[c][sb] = float(vsc[rowi * 4 + sb]);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    // scores: 12 x 64 dots of 256; simdgroup sg takes cells sg, sg + 8, ...; lanes split the 256 dims (8 each)
+    // scores: simdgroup sg takes cells sg, sg + 8, ...; each lane loads two coalesced char4 vectors (0..127 and 128..255)
+    const int ksb0 = lane >> 4, ksb1 = 2 + (lane >> 4);
     for (int c = sg; c < nc; c += 8) {
         const uint rowi = uint(cid[c]) * QKV + uint(g);
         device const char* kr = kq + rowi * QD;
-        float kv[8];
-        const float scl = float(ksc[rowi * 4 + (lane >> 3)]);
-        for (int i = 0; i < 8; ++i) kv[i] = float(kr[lane * 8 + i]) * scl;
+        const float4 k0 = float4(*(device const char4*)(kr + lane * 4)) * ks[c][ksb0];
+        const float4 k1 = float4(*(device const char4*)(kr + 128 + lane * 4)) * ks[c][ksb1];
         for (int h = 0; h < HPG; ++h) {
-            float d = 0.0f;
-            for (int i = 0; i < 8; ++i) d = fma(qs[h][lane * 8 + i], kv[i], d);
+            float d = fma(qs[h][0][lane], k0.x, 0.0f);
+            d = fma(qs[h][1][lane], k0.y, d);
+            d = fma(qs[h][2][lane], k0.z, d);
+            d = fma(qs[h][3][lane], k0.w, d);
+            d = fma(qs[h][4][lane], k1.x, d);
+            d = fma(qs[h][5][lane], k1.y, d);
+            d = fma(qs[h][6][lane], k1.z, d);
+            d = fma(qs[h][7][lane], k1.w, d);
             d = simd_sum(d);
             if (lane == 0) s[h][c] = d * 0.0625f;
         }
@@ -391,12 +410,31 @@ kernel void qsa_attn(device const float* qcur [[buffer(0)]], device const char* 
         if (lane == 0) { mh[h] = m; lh[h] = l; }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    // acc[h][j] = sum_c p[h][c] v[c][j]: thread = dim j
+    // acc[h][j] = sum_c p[h][c] v[c][j]: thread = dim j; unrolled x4 to overlap vq loads & use staged vs
+    const int vsb = tid >> 6;
     float acc[HPG];
     for (int h = 0; h < HPG; ++h) acc[h] = 0.0f;
-    for (int c = 0; c < nc; ++c) {
+    int c = 0;
+    for (; c + 3 < nc; c += 4) {
+        const uint r0 = uint(cid[c]) * QKV + uint(g);
+        const uint r1 = uint(cid[c + 1]) * QKV + uint(g);
+        const uint r2 = uint(cid[c + 2]) * QKV + uint(g);
+        const uint r3 = uint(cid[c + 3]) * QKV + uint(g);
+        const float v0 = float(vq[r0 * QD + tid]) * vs[c][vsb];
+        const float v1 = float(vq[r1 * QD + tid]) * vs[c + 1][vsb];
+        const float v2 = float(vq[r2 * QD + tid]) * vs[c + 2][vsb];
+        const float v3 = float(vq[r3 * QD + tid]) * vs[c + 3][vsb];
+        for (int h = 0; h < HPG; ++h) {
+            const float4 sv = *(threadgroup const float4*)(&s[h][c]);
+            acc[h] = fma(sv.x, v0, acc[h]);
+            acc[h] = fma(sv.y, v1, acc[h]);
+            acc[h] = fma(sv.z, v2, acc[h]);
+            acc[h] = fma(sv.w, v3, acc[h]);
+        }
+    }
+    for (; c < nc; ++c) {
         const uint rowi = uint(cid[c]) * QKV + uint(g);
-        const float v = float(vq[rowi * QD + tid]) * float(vsc[rowi * 4 + (tid >> 6)]);
+        const float v = float(vq[rowi * QD + tid]) * vs[c][vsb];
         for (int h = 0; h < HPG; ++h) acc[h] = fma(s[h][c], v, acc[h]);
     }
     for (int h = 0; h < HPG; ++h) {
