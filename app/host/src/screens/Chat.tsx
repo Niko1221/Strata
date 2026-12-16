@@ -550,7 +550,9 @@ export function ChatScreen() {
             if (sent) {
                 scrollToLatest();
             }
-            else if (Date.now() - readerInput.current > INPUT_WINDOW_MS) {
+            else {
+                // Keep INPUT_WINDOW_MS in ResizeObserver, not in the already-pinned content effect,
+                // so explicitly scrolling back to the bottom followed by a single update still lands on the new bottom (#9893).
                 const next = nextPinnedScrollTop(el, streamingRef.current);
                 if (next !== null)
                     el.scrollTop = next;
