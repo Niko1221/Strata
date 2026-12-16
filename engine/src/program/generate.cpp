@@ -30190,8 +30190,48 @@ int main(int argc, char** argv) {
                 helper_bytes_before = bytes;
             }
         }
+        // QUIT / EOF: with --conversation-spill-persist everything parked in RAM and every resident slot's conversation goes to
+        // the stable folder now, so the next engine adopts them instead of re-reading its prompt (the metal engine drains here too,
+        // hy4_metal_serve.h). Best-effort: a write that fails is one conversation the next run reads from its own prompt, and this
+        // must not hang or crash an exit.
+        if (o.conversation_spill_persist && spill.persistent()) {
+            size_t flushed = 0;
+            // The live conversation first. It parks only when the NEXT request arrives (#4420), so the last one served is still
+            // in the session and would otherwise go with the process; held counts an incoming request's bytes, and at an exit there
+            // is none. A park that cannot run - nothing live to take, a declined capture - is a no-op, and the drain writes what lands.
+            (void) park_current(0);
+            // Then every resident slot: its conversation joins the cache and the same drain below writes it. Not on Metal, where
+            // #5401 keeps a slot's state in the window rather than the session, so parking there would only log at exit.
+#if !defined(STRATA_GPU_METAL)
+            for (size_t b = 0; b < bs.size(); ++b) {
+                BSlot& sl = bs[b];
+                // cached is the same gate the other callers use before parking a slot's conversation (#20473): an uncached one
+                // has nothing to hand over. A running slot is left alone - its state lives in the window until it finishes.
+                if (!sl.cached || sl.img) continue;
+                if (!conversations.wants((int64_t) sl.ids.size())) continue;
+                park_slot((int) b);
+            }
+#endif
+            // Let the background writer finish what it holds, then give that RAM back before the drain asks for more.
+            if (spill_writer) {
+                spill_writer->wait_idle();
+                spill_reclaim();
+            }
+            while (conversations.size() > 0) {
+                strata::core::SavedConversation img = conversations.take(0);
+                // A layer split's stage images are not written by the tier at all (spill_ready refuses them), so skipping here
+                // costs nothing that a later run could have used.
+                if (!img.stage_images.empty()) continue;
+                if (spill_write(img, "the engine is ending") != 0) ++flushed;
+            }
+            if (flushed > 0)
+                std::fprintf(stderr, "strata serve: conversation cache: flushed %zu conversation%s to SSD (%s)\n",
+                             flushed, flushed == 1 ? "" : "s", spill.dir().string().c_str());
+        }
+
         save_profile("exit");   // #477: QUIT, or the server closed stdin
 #if defined(STRATA_USE_HIP) && defined(__linux__)
+        kfdq_exit::g_stop.store(nullptr);   // the flag goes with this scope
         kfdq_exit::g_stop.store(nullptr);   // the flag goes with this scope
 #endif
 #if defined(STRATA_GPU_METAL)
