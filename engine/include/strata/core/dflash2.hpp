@@ -95,8 +95,10 @@ public:
     int64_t n_catchups = 0, n_catchup_rows = 0, n_deferred_rows = 0;
     double ms_catchup = 0;
 
-    /// A new request: the ring is empty again.
+    /// A new request: the ring is empty again (clears parked stash too).
     void reset();
+    /// Invalidate only the live ring without wiping parked conversation lineages in stash_.
+    void discard_live();
     /// Serve: a request starts with prompt `ids` (n tokens) and the session continues at `resume`.  The drafter keeps the token history of the rows its ring
     /// was filled for, and (RING LOG, below) the activation rows those K/V rows were made from.  The window the first draft will read is the n - 2047 ... n - 1
     /// positions; the part of it below `resume` is not read again by the prompt, so it must already be in the ring:

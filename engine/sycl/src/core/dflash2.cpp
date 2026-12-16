@@ -552,6 +552,13 @@ void Dflash2Drafter::reset() {
     invalidate_ring();
 }
 
+void Dflash2Drafter::discard_live() {
+    have_ctx_ = 0;
+    stash_push(std::move(cur_));
+    cur_ = Lineage{};
+    invalidate_ring();
+}
+
 void Dflash2Drafter::invalidate_ring() {
     ++epoch_;
     ring_hi_ = 0;

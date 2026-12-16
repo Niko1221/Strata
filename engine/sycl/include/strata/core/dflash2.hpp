@@ -45,8 +45,10 @@ public:
     /// any other head is gathered as rows.  Null with `err` set when the draft head does not fit.  `ids_dev` holds the `n` row numbers (device memory).
     static uint8_t* gather_draft_head(const void* head_w, int head_type, int64_t row_bytes, const int32_t* ids_dev, int64_t n, sycl::queue* cs, std::string& err);
 
-    /// A new request: the ring is empty again.
+    /// A new request: the ring is empty again (clears parked stash too).
     void reset();
+    /// Invalidate only the live ring without wiping parked conversation lineages in stash_.
+    void discard_live();
     /// Serve: a request starts with prompt `ids` (n tokens) and the session continues at `resume`.  The drafter keeps the token history of the rows its ring was
     /// filled for and (RING LOG) the activation rows those K/V rows were made from; the part of the first draft's window [n - 2047, n - 1) below `resume` is not read
     /// again by the prompt, so the ring slots a later, longer turn overwrote (the ring wraps every 2064 positions) are rebuilt from the log; a parked lineage is
