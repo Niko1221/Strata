@@ -310,12 +310,11 @@ def files_present(cfg: dict) -> list[str]:
 def _extended_kv_args(cfg: dict, s: S.LaunchSettings) -> None:
     """Apply the explicit request only to this launch, after setup and saved overrides."""
     from strata_control import qwen4_family as q4, user_args
+    loop = s.loop == "on" or (s.loop is None and cfg.get(q4.LOOP_CONFIG_KEY))
     try:
-        S.extended_kv_bytes(s)
+        S.extended_kv_bytes(s.copy(loop="on") if loop else s)
     except ValueError as exc:
         raise LaunchError(str(exc), code=2) from None
-    if cfg.get(q4.LOOP_CONFIG_KEY):
-        raise LaunchError("Extended KV cannot run with Loop.", "Use --loop off.", 2)
     options = ["--max-context", str(s.context), "--kv", s.kv or "int8", "--kv-resident", str(s.kv_resident or 0)]
     if s.kv_tail is not None:
         options += ["--kv-tail", str(s.kv_tail)]
@@ -324,7 +323,10 @@ def _extended_kv_args(cfg: dict, s: S.LaunchSettings) -> None:
     # A profile turns parallel into --batch at server start. Old engine flags would mask it.
     cfg["parallel"] = s.parallel or 1
     replaced = {"--max-context", "--max-ctx", "--kv", "--kv-resident", "--kv-tail", "--kv-tail-tokens", "--kv-kvarn-iters",
-                "--batch", "--slots", "--parallel"}
+                "--batch", "--slots", "--parallel", q4.ENGINE_FILE_FLAGS["loop"], "--loop-file"}
+    if loop:
+        # GGUF Loop uses plain speculation. Serve supplies --spec and the adapter from the config.
+        replaced.update(("--mtp", "--batch-mtp", "--spec", "--spec-min-p"))
     for key in ("args", user_args.USER_KEY):
         if key in cfg:
             cfg[key] = user_args.flat([g for g in user_args.groups(cfg[key]) if user_args.flag_of(g).split("=")[0] not in replaced])
@@ -343,30 +345,44 @@ def _check_kv_route(caps: dict, s: S.LaunchSettings, cfg: dict | None = None, *,
         if "STRATA_KV_MAIN_OFF" in os.environ or (cfg is not None and "STRATA_KV_MAIN_OFF" in (cfg.get("env") or {})):
             raise LaunchError("STRATA_KV_MAIN_OFF disables the requested KV streaming window.", code=2)
         required.append("streaming")
-    if (parallel if parallel is not None else s.parallel or 1) > 1:
+    slots = parallel if parallel is not None else ((cfg or {}).get("parallel") or s.parallel or 1)
+    if slots > 1:
         required.append("batch")
     if cfg is None:
         options = s.extra
         split = len(s.gpus or []) > 1 and "--peer-device" not in options
         mtp = s.mtp == "on" or (s.mtp is None and s.drafting == "mtp")
+        loop = s.loop == "on"
     else:
         from serve.server_parts.engines import layer_split_of
         options = _pairs(user_args.merge(cfg["args"], cfg.get(user_args.USER_KEY)))
         split = layer_split_of(cfg)
         mtp = bool(cfg.get(qwen4_family.MTP_CONFIG_KEY))
+        loop = cfg.get(qwen4_family.LOOP_CONFIG_KEY)
+        if (loop or s.loop == "on") and not (loop and Path(str(loop)).is_file()):
+            raise LaunchError("The Qwen4 Loop adapter is missing.", "Install the adapter or use --loop off.", 2)
+    options = {k.partition("=")[0]: k.partition("=")[2] if "=" in k else v for k, v in options.items()}
     if options.get("--pipeline-windows", "0") not in ("0", "off", "false", "no", "none"):
         required.append("pipeline_windows")
+    if loop:
+        if slots > 1 or "pipeline_windows" in required or any(k in options for k in ("--batch", "--parallel", "--slots")):
+            raise LaunchError("Loop requires one request at a time without batch slots or pipelined windows.", code=2)
+        if kv in S.KVARN_FORMATS:
+            required.append("loop")
+        elif s.kv_tail:
+            raise LaunchError("Loop with a positive KV tail requires KVarN.", code=2)
     if not required:
         return
     if split or "--layer-split" in options:
         required.append("split")
-    if mtp or "--mtp" in options or "--batch-mtp" in options:
+    if not loop and (mtp or "--mtp" in options or "--batch-mtp" in options):
         required.append("mtp")
     routes = caps.get("routes")
     if kv not in S.KVARN_FORMATS or not isinstance(routes, list) or not any(
             isinstance(row, dict) and isinstance(row.get("formats"), list) and kv in row["formats"]
             and all(row.get(feature) is True for feature in required) for row in routes):
         raise LaunchError(f"This engine did not advertise {kv} with {', '.join(required)} together.",
+                          "Use --loop off or install a Loop-compatible engine." if loop else
                           "Use one request at a time with --kv-resident 0 and no pipelined windows, or install a compatible engine.", 2)
 
 

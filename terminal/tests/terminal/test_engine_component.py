@@ -482,6 +482,7 @@ class KvCapabilities(unittest.TestCase):
         self.assertEqual(self.command(), (0, base))    # format-only engines
         for payload in (None, [], {}, dict(base, version=True), dict(base, version=2), dict(base, formats="kvarn4"),
                         dict(base, formats=[]), dict(base, pairs=[4]), dict(base, routes={}),
+                        dict(base, routes=[{"formats": ["kvarn4"], "loop": "true"}]),
                         dict(base, routes=[{"formats": ["kvarn4"], "batch": 1}]), dict(base, routes=[{"formats": ["unknown"]}])):
             with self.subTest(payload=payload):
                 self.probe.return_value.stdout = json.dumps(payload)

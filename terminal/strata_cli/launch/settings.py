@@ -561,10 +561,13 @@ def extended_kv_bytes(s: LaunchSettings) -> int:
     from strata_control import qwen4_family, qwen4_fit
     if s.family != QWEN4_FAMILY or not qwen4_family.is_gguf_build(s.model):
         raise ValueError("Extended KV requires a Qwen4-35B-A3B GGUF build on CUDA.")
-    if s.loop == "on":
-        raise ValueError("Extended KV requires Loop off.")
     if s.parallel is not None and (type(s.parallel) is not int or not 1 <= s.parallel <= qwen4_family.PARALLEL_MAX):
         raise ValueError(f"--parallel requires a number from 1 to {qwen4_family.PARALLEL_MAX}.")
+    if s.loop == "on":
+        if s.kv not in KVARN_FORMATS and s.kv_tail:
+            raise ValueError("Loop with a positive KV tail requires KVarN.")
+        if (s.parallel or 1) > 1:
+            raise ValueError(qwen4_family.LOOP_ONE_REQUEST_NOTE)
     if (s.parallel or 1) > 1 and s.kv not in KVARN_FORMATS:
         raise ValueError("An explicit KV tail without KVarN requires one request at a time.")
     if s.kv_resident is not None and (s.kv not in KVARN_FORMATS or type(s.kv_resident) is not int or not 0 <= s.kv_resident <= qwen4_fit.max_context_for(s.model)):
@@ -577,8 +580,10 @@ def extended_kv_bytes(s: LaunchSettings) -> int:
         raise ValueError("Use --kv int8, fp8, q4_0, k8v4 or kvarn2 through kvarn8 with --kv-tail.")
     if type(s.context) is not int or not 0 < s.context <= qwen4_fit.max_context_for(s.model):
         raise ValueError("Extended KV requires a context within the model's supported range.")
-    if any(k in s.extra for k in ("--kv", "--kv-tail", "--kv-tail-tokens", "--kv-kvarn-iters", "--kv-resident",
-                                  "--max-context", "--max-ctx", "--batch", "--slots", "--parallel")):
+    if any(k.split("=")[0] in qwen4_family.ALL_LOOP_FLAGS for k in s.extra):
+        raise ValueError("Use --loop on or --loop off instead of a Loop flag in --set.")
+    if any(k.split("=")[0] in ("--kv", "--kv-tail", "--kv-tail-tokens", "--kv-kvarn-iters", "--kv-resident",
+                             "--max-context", "--max-ctx", "--batch", "--slots", "--parallel") for k in s.extra):
         raise ValueError("Use the launch memory, context and parallel options without duplicate --set overrides.")
     return qwen4_fit.kv_cache_bytes(s.context, s.kv or "int8", s.kv_tail,
                                     resident=s.kv_resident or 0, env=kv_window_env(s))

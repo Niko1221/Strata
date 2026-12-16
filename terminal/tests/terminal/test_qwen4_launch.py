@@ -358,7 +358,9 @@ class ExtendedKv(unittest.TestCase):
     def test_unsupported_routes_cannot_silently_drop_the_request(self):
         s = self.settings("--kv", "kvarn4")
         for changes in (dict(family="qwen"), dict(model="Compact"), dict(kv_tail=3), dict(kv_tail=-128), dict(kv_tail=65664),
-                        dict(parallel=2, kv="int8", kv_tail=128), dict(loop="on"), dict(kv="int8", kv_kvarn_iters=8), dict(kv="fp16", kv_tail=128)):
+                        dict(parallel=2, kv="int8", kv_tail=128), dict(loop="on", kv="int8", kv_tail=128),
+                        dict(loop="on", parallel=2), dict(extra={"--loop-adapter": "adapter"}), dict(extra={"--batch=1": ""}),
+                        dict(kv="int8", kv_kvarn_iters=8), dict(kv="fp16", kv_tail=128)):
             with self.subTest(**changes), self.assertRaises(ValueError):
                 S.extended_kv_bytes(s.copy(**changes))
         for cfg in (BASE, dict(self.base, backend="hip"), dict(self.base, exe="another.exe")):
@@ -470,6 +472,66 @@ class ExtendedKv(unittest.TestCase):
                     r.ensure_engine()
             run.return_value.stdout = json.dumps(dict(caps, routes=[full]))
             r.ensure_engine()
+
+    def test_loop_requires_a_single_advertised_route_even_when_resident(self):
+        s = self.settings("--kv", "kvarn4", "--loop", "on", "--mtp", "on", "--parallel", "1")
+        self.assertEqual(S.LaunchSettings.from_dict(s.to_dict()), s)
+        caps = {"version": 1, "formats": ["kvarn4"]}
+        stream = {"formats": ["kvarn4"], "streaming": True, "split": True, "mtp": True}
+        loop = dict(stream, loop=True, mtp=False, batch=False, pipeline_windows=False)
+        for routes in ([], [stream], [dict(loop, loop=1)]):
+            with self.subTest(routes=routes), self.assertRaisesRegex(R.LaunchError, "loop"):
+                R._check_kv_route(dict(caps, routes=routes), s)
+        R._check_kv_route(dict(caps, routes=[loop]), s)
+        s = s.copy(kv_resident=4096, gpus=[0, 1])
+        for missing in ("streaming", "split"):
+            with self.subTest(missing=missing), self.assertRaises(R.LaunchError):
+                R._check_kv_route(dict(caps, routes=[stream, {**loop, missing: False}]), s)
+        R._check_kv_route(dict(caps, routes=[loop]), s)
+        with self.assertRaisesRegex(R.LaunchError, "adapter"):
+            R._check_kv_route(dict(caps, routes=[loop]), s, self.base)
+
+    def test_saved_loop_uses_plain_gguf_speculation_and_no_batch_flag(self):
+        from serve import qwen4_kind
+        from serve.server_parts.engines import parallel_args
+        from strata_control import user_args
+        s = self.settings("--kv", "kvarn4", "--kv-resident", "4096", "--parallel", "1")
+        caps = {"formats": ["kvarn4"], "routes": [{"formats": ["kvarn4"], "streaming": True, "loop": True}]}
+        with tempfile.TemporaryDirectory() as td:
+            adapter = Path(td) / F.LOOP_FILE
+            adapter.touch()
+            explicit = s.copy(loop="on", mtp="on")
+            with mock.patch.object(F, "find_file", return_value=adapter):
+                fresh = R.derive_config(dict(self.base, qwen4_mtp="draft"), explicit, bool_flags=tune_knobs.BOOL_FLAGS)
+            self.assertEqual(fresh[F.LOOP_CONFIG_KEY], str(adapter))
+            R._check_kv_route(caps, explicit, fresh)
+            plain = explicit.copy(kv="int8", kv_tail=0, kv_resident=None)
+            legacy = R.derive_config(dict(self.base, qwen4_loop=str(adapter)), plain, bool_flags=tune_knobs.BOOL_FLAGS)
+            R._check_kv_route({"formats": ["int8"]}, plain, legacy)
+            base = dict(self.base, qwen4_loop=str(adapter), qwen4_mtp="draft", parallel=4,
+                        args=[*self.base["args"], "--batch", "1", "--mtp", "draft", "--spec", "3"],
+                        user_args=["--batch-mtp", "--slots", "2", "--loop-adapter", "obsolete"])
+            cfg = R.derive_config(base, s, bool_flags=tune_knobs.BOOL_FLAGS)
+            R._check_kv_route(caps, s, cfg)
+            args = user_args.merge(cfg["args"], cfg.get("user_args"))
+            args = qwen4_kind.extra_args(cfg, args, announce=False) + parallel_args(cfg, args)
+            self.assertEqual(value(args, "--loop-adapter"), str(adapter))
+            self.assertEqual(value(args, "--spec"), "2")
+            for flag in ("--batch", "--parallel", "--slots", "--mtp", "--batch-mtp"):
+                self.assertNotIn(flag, args)
+            with self.assertRaisesRegex(R.LaunchError, "loop"):
+                R._check_kv_route({"formats": ["kvarn4"]}, s, cfg)
+            with self.assertRaisesRegex(R.LaunchError, "batch"):
+                R._check_kv_route(caps, s, cfg, parallel=2)
+            for flags in (["--batch", "1"], ["--pipeline-windows", "1"], ["--pipeline-windows=1"]):
+                with self.subTest(flags=flags), self.assertRaisesRegex(R.LaunchError, "Loop"):
+                    R._check_kv_route(caps, s, dict(cfg, user_args=flags))
+            with self.assertRaisesRegex(R.LaunchError, "tail"):
+                R.derive_config(base, s.copy(kv="int8", kv_tail=128, kv_resident=None), bool_flags=tune_knobs.BOOL_FLAGS)
+            off = R.derive_config(base, s.copy(loop="off"), bool_flags=tune_knobs.BOOL_FLAGS)
+            self.assertNotIn(F.LOOP_CONFIG_KEY, off)
+        with self.assertRaisesRegex(R.LaunchError, "adapter"):
+            R._check_kv_route(caps, s, cfg)
 
     def test_final_route_checks_installed_gpu_list_mtp_and_user_options(self):
         s = self.settings("--kv", "kvarn4", "--kv-resident", "4096")

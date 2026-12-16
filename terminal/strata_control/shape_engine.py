@@ -279,7 +279,7 @@ def qwen4_kv_capabilities(components: Path | None = None) -> dict:
     for route in caps.get("routes", []):
         if (not isinstance(route, dict) or not formats(route.get("formats"))
                 or not set(route["formats"]).issubset(caps["formats"])
-                or any(type(route[k]) is not bool for k in ("streaming", "batch", "split", "mtp", "pipeline_windows") if k in route)):
+                or any(type(route[k]) is not bool for k in ("streaming", "batch", "split", "mtp", "pipeline_windows", "loop") if k in route)):
             raise ValueError("The Qwen4 engine reported an invalid KV route.")
     return caps
 
