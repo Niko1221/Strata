@@ -80,6 +80,7 @@
 #include "strata/core/layer.hpp"
 #include "strata/core/q4_opt.hpp"
 #include "strata/core/halo_q4.hpp"
+#include "strata/core/kqp_amd.hpp"
 #include "strata/core/kv_grow_rules.hpp"
 #include "strata/core/slot_kv_vmm.hpp"
 #include "strata/core/co_read.hpp"
@@ -5060,6 +5061,17 @@ int main(int argc, char** argv) {
         (void) cudaGetLastError();
     }
 #endif
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    // KQP parallel serving (--batch >= 4): cap bare `--prefill auto` so prefill scratch never starves
+    // parallel slot admission (e.g. R9700 32 GiB needs <=4096 to keep all 10,240 experts + 64 slots resident;
+    // Windows Strix Halo keeps <=2048 to stay safely under the 2s WDDM TDR limit).
+    if (strata::core::kqp_amd_batch() && o.batch >= 4 && o.prefill_auto_bare) {
+        const int64_t cap = strata::core::kqp_strix_active() ? 2048 : 4096;
+        if (o.prefill_auto_cap <= 0 || o.prefill_auto_cap > cap) o.prefill_auto_cap = cap;
+        if (o.prefill_auto_max > cap) o.prefill_auto_max = cap;
+        if (o.prefill_chunk > cap) o.prefill_chunk = cap;
+    }
+#endif
 #if defined(STRATA_HIP_GFX906)
     {   // #1728: the gfx906 build's kernels assume 64-lane waves; on a wave32 card they would fault or give wrong
         // numbers, so say so before the first launch (the ready-made wave32 engine is the one for those cards)
@@ -8799,7 +8811,12 @@ int main(int argc, char** argv) {
         }
         // S10 Shared Paged KV Pool (#9057): opt-in STRATA_SHARED_KV_POOL=1 shares one physical paged KV arena
         // per GPU stage across main_ss and all --batch slots (0-ULP paged indirection + CoW prefix sharing).
-        const bool shared_kv_want = strata::core::shared_kv_pool_enabled() && o.serve && o.batch >= 2 &&
+        // Under STRATA_KQP_R9700 / STRATA_KQP_STRIX with --batch >= 4, default ON (unless explicitly set to 0)
+        // and size the shared KV pool to >= batch * 512 cells so C32/C64 fit cleanly without --kv-grow.
+        const bool kqp_skv_default = strata::core::kqp_amd_batch() && o.batch >= 4 &&
+                                     !(std::getenv("STRATA_SHARED_KV_POOL") != nullptr &&
+                                       std::getenv("STRATA_SHARED_KV_POOL")[0] == '0');
+        const bool shared_kv_want = (strata::core::shared_kv_pool_enabled() || kqp_skv_default) && o.serve && o.batch >= 2 &&
                                     o.kv_resident <= 0 && !strata::core::qsa_kv_elastic() && !split_same &&
                                     g.n_qsa_layers() > 0;
         int64_t shared_kv_cells = 0;
@@ -8810,6 +8827,11 @@ int main(int argc, char** argv) {
             } else {
                 const int64_t mult = strata::core::prefix_cow_enabled() ? 2 : std::min<int64_t>(o.batch + 1, 4);
                 shared_kv_cells = std::min<int64_t>((int64_t) (o.batch + 1) * o.max_context, o.max_context * mult);
+                if (strata::core::kqp_amd_batch() && o.batch >= 16) {
+                    const int64_t kqp_min_cells = (int64_t) o.batch * 512;
+                    shared_kv_cells = std::min<int64_t>((int64_t) (o.batch + 1) * o.max_context,
+                                                        std::max<int64_t>(shared_kv_cells, kqp_min_cells));
+                }
             }
             const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
             const int64_t hi0_eff = hi0 < 0 ? g.n_layers : hi0;
@@ -9084,6 +9106,11 @@ int main(int argc, char** argv) {
     // stalled on an R9700 (p620 gate, --batch 64, no progress for 60 s), and 16 is what int-0232b runs there.
     const int batch_win_cap = [] {
 #if defined(STRATA_USE_HIP)
+        if (strata::core::kqp_amd_batch()) {
+            const int ov = strata::core::kqp_amd_win_cap();
+            if (ov > 0) return std::min(ov, (int) strata::kernels::kVerifyMaxT);
+            return (int) strata::kernels::kVerifyMaxT;
+        }
         if ((int) strata::kernels::kVerifyMaxT > 16 && !strata::core::r9700_q4_active()) return 16;
 #endif
 #if defined(STRATA_GPU_METAL)
@@ -9094,7 +9121,7 @@ int main(int argc, char** argv) {
     auto slots_in_windows = [&](int n) {
         const int cap = batch_win_cap;
         if (batch_mtp || n <= cap) return n;
-        if ((strata::core::halo_q4_active() || strata::core::kqp_parallel_active()) && stages.empty())
+        if ((strata::core::halo_q4_active() || strata::core::kqp_parallel_active() || strata::core::kqp_amd_batch()) && stages.empty())
             return std::min(n, (int) strata::kernels::kBatchMaxSlots);
         const int asked = o.batch;
         for (; n > cap; --n) {
@@ -9260,8 +9287,10 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        const bool slot_slim = strata::program::slot_slim_enabled(std::getenv("STRATA_SLOT_SLIM")) ||
-                               (strata::core::kqp_parallel_active() && std::getenv("STRATA_SLOT_SLIM") == nullptr);
+        const char* slim_env = std::getenv("STRATA_SLOT_SLIM");
+        const bool slot_slim = strata::program::slot_slim_enabled(slim_env) ||
+                               (slim_env == nullptr && (strata::core::kqp_parallel_active() ||
+                                                        (strata::core::kqp_amd_batch() && o.batch >= 4)));
         // STRATA_KQP_PARALLEL=1 (CUDA single-GPU): enable zero-copy D2D slot transfers + checkpoint pooling by default
         // (respecting explicit user overrides) so C8..C64 slot admissions never round-trip through host RAM.
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
@@ -9283,7 +9312,7 @@ int main(int argc, char** argv) {
         // R9700 (STRATA_R9700_Q4=1): enable zero-copy D2D slot transfers + checkpoint pooling by default (respecting explicit user overrides)
         // and enforce context-aware VRAM slot admission so 100% of experts (10,240 / 10,240) remain VRAM-resident with zero eviction!
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-        if (strata::core::r9700_q4_active() && stages.empty() && !multi_gpu) {
+        if ((strata::core::r9700_q4_active() || strata::core::kqp_amd_batch()) && stages.empty() && !multi_gpu) {
             auto set_r97_dflt = [](const char* k, const char* v) {
 #if defined(_WIN32)
                 if (std::getenv(k) == nullptr) _putenv_s(k, v);
@@ -21323,7 +21352,7 @@ int main(int argc, char** argv) {
                                                               "(STRATA_SLOT_READ_AHEAD)" : "")).c_str() : "",
                          (long long) slot_read_max);
         if (GS > strata::kernels::kVerifyMaxT && !batch_mtp &&
-            !((strata::core::halo_q4_active() || strata::core::kqp_parallel_active()) && !piped &&
+            !((strata::core::halo_q4_active() || strata::core::kqp_parallel_active() || strata::core::kqp_amd_batch()) && !piped &&
               o.batch <= (int) strata::kernels::kBatchMaxSlots)) {   // (slots_in_windows keeps it so: a group's window is
             // PGroup's rows, and the serial windows reach only the first kVerifyMaxT slots)
             std::fprintf(stderr, "strata generate: --batch %d in %d group%s: more than %d rows per window\n",
