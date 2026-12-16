@@ -4,7 +4,9 @@
 #include "strata/core/dflash2_attention_mode.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/core/r9700_q4_draft.hpp"
+#ifdef STRATA_RTX30_CUDA
 #include "strata/core/rtx30_q4.hpp"
+#endif  // STRATA_RTX30_CUDA
 #if defined(STRATA_OWN_CPU_QUANT)
 #include "strata/quant/act.hpp"
 #include "strata/quant/dequant.hpp"
@@ -34,14 +36,19 @@
 #include <exception>
 #include <atomic>
 #include <initializer_list>
+#ifdef STRATA_RTX30_CUDA
 #include <mutex>
+#endif  // STRATA_RTX30_CUDA
 #include <stdexcept>
 #include <thread>
+#ifdef STRATA_RTX30_CUDA
 #include <vector>
+#endif  // STRATA_RTX30_CUDA
 
 namespace strata::core {
 namespace {
 
+#ifdef STRATA_RTX30_CUDA
 // PR 12 (STRATA_RTX30_Q4): bounded process-wide pool for DFlash2's 80 MiB pinned host deferred-tap
 // buffers (`dpend_`). Without this, C64 batch slots can permanently pin 64 x 80 MiB = 5.12 GiB of host RAM.
 // When STRATA_RTX30_Q4 is off, this pool is never touched and stock behavior is 100% unchanged.
@@ -102,6 +109,7 @@ Rtx30DpendPool& rtx30_dpend_pool() {
     return pool;
 }
 
+#endif  // STRATA_RTX30_CUDA
 using Clock = std::chrono::steady_clock;
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
@@ -174,6 +182,7 @@ Dflash2Drafter::~Dflash2Drafter() {
     if (h_logd_) cudaFreeHost(h_logd_);
     fr(rb_q_); fr(rb_d_); fr(rb_pos_);
     if (!blob_shared_) fr(blob_);
+#ifdef STRATA_RTX30_CUDA
     fr(landing_);
     if (dpend_) {
         if (dpend_pinned_) cudaFreeHost(dpend_);
@@ -181,6 +190,9 @@ Dflash2Drafter::~Dflash2Drafter() {
         dpend_ = nullptr;
     }
     fr(tag_); fr(d_meta_); fr(xq_); fr(xil_); fr(xqp_); fr(xdp_); fr(xqc_); fr(xdc_); fr(rt_ctx_); fr(rope_inv_);
+#else  // not STRATA_RTX30_CUDA: the base text
+    fr(landing_); if (dpend_) cudaFreeHost(dpend_); fr(tag_); fr(d_meta_); fr(xq_); fr(xil_); fr(xqp_); fr(xdp_); fr(xqc_); fr(xdc_); fr(rt_ctx_); fr(rope_inv_);
+#endif  // STRATA_RTX30_CUDA
     for (int l = 0; l < kMaxLayers; ++l) { fr(kring_[l]); fr(vring_[l]); }
     fr(fcy_); fr(hctx_); fr(kc_); fr(vc_); fr(h_); fr(xn_); fr(xc_); fr(dyn_); fr(q_); fr(qn_); fr(k_); fr(v_); fr(kblk_); fr(ao_); fr(o_);
     fr(gate_); fr(up_); fr(mlp_); fr(part_); fr(fn_); fr(logits_); fr(topval_); fr(hsel_); fr(toptok_); fr(topscratch_);
@@ -1228,6 +1240,7 @@ bool Dflash2Drafter::copy_state_from(Dflash2Drafter& src, std::string& err) {
     return true;
 }
 
+#ifdef STRATA_RTX30_CUDA
 void Dflash2Drafter::clear_deferred() {
     dpend_lo_ = dpend_hi_ = 0;
     if (dpend_ != nullptr && device_ >= 0 &&
@@ -1239,12 +1252,14 @@ void Dflash2Drafter::clear_deferred() {
     }
 }
 
+#endif  // STRATA_RTX30_CUDA
 float* Dflash2Drafter::defer_rows(int64_t pos0, int n, std::string& err) {
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
     spec_ctx_cancel();
 #endif
     if (dpend_ == nullptr) {
         const OnDevice on_device(device_);
+#ifdef STRATA_RTX30_CUDA
         const size_t bytes = (size_t) kRing2048 * taps_.size() * (size_t) N_ * 4;
         if (rtx30_q4_active(device_) && rtx30_q4_feature_exact("STRATA_RTX30_Q4_BOUNDED_DPEND", true)) {
             dpend_ = rtx30_dpend_pool().acquire(bytes, dpend_pinned_);
@@ -1262,6 +1277,13 @@ float* Dflash2Drafter::defer_rows(int64_t pos0, int n, std::string& err) {
                 return nullptr;
             }
             dpend_bytes_ = bytes;
+#else  // not STRATA_RTX30_CUDA: the base text
+        if (cudaHostAlloc((void**) &dpend_, (size_t) kRing2048 * taps_.size() * (size_t) N_ * 4, cudaHostAllocPortable) != cudaSuccess) {
+            (void) cudaGetLastError();
+            dpend_ = nullptr;
+            err = "dflash2: the deferred-rows buffer does not fit in pinned memory";
+            return nullptr;
+#endif  // STRATA_RTX30_CUDA
         }
     }
     if (!has_deferred() || pos0 != dpend_hi_) { dpend_lo_ = pos0; dpend_hi_ = pos0; }

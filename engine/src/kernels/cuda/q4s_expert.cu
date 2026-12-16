@@ -17,8 +17,10 @@
 
 #include "strata/kernels/q4s_expert.hpp"
 #include "strata/core/q4s_header.hpp"
+#ifdef STRATA_RTX30_CUDA
 #include "strata/core/rtx30_q4.hpp"
 #include "strata/prefill/rtx30_pf_exp.hpp"
+#endif  // STRATA_RTX30_CUDA
 #include "../../q4lite/q4_codec.hpp"
 
 #include <cuda_fp16.h>
@@ -1132,6 +1134,7 @@ k_q4s_tc(const unsigned long long* __restrict__ grp_ptr,
 #endif
 }
 
+#ifdef STRATA_RTX30_CUDA
 // -----------------------------------------------------------------------------
 // CUDA sm_80+ Ampere INT8 Tensor-Core Prefill Kernels (STRATA_RTX30_Q4=1 fast)
 // Runs mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 (284 TOPS on RTX 3090 vs
@@ -1416,6 +1419,7 @@ k_q4s_tc_i8(const unsigned long long* __restrict__ grp_ptr,
 #endif
 }
 
+#endif  // STRATA_RTX30_CUDA
 #else  // STRATA_USE_HIP || __HIPCC__: the gfx11 / gfx12 WMMA prompt tile
 #include "q4s_expert_hip_wmma.inc"
 #endif  // !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
@@ -1496,6 +1500,7 @@ struct Q4sPrefillWork {
 
     // Cached cudaFuncSetAttribute max dynamic SMEM set per (code 1..8, dn 0..1)
     std::atomic<int> smem_set[9][2]{};
+#ifdef STRATA_RTX30_CUDA
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
     // INT8 TC prefill activation buffers (STRATA_RTX30_Q4=1 fast, 4x smaller than xh+xl)
     int8_t* xq_gu = nullptr;
@@ -1508,6 +1513,7 @@ struct Q4sPrefillWork {
 
     std::atomic<int> smem_i8_set[9][2]{};
 #endif
+#endif  // STRATA_RTX30_CUDA
 
     bool ensure_tiles(int need_stride, int need_entries) {
         if (need_stride > tile_stride_cap) {
@@ -1626,6 +1632,7 @@ struct Q4sPrefillWork {
         dn_cap = elems;
         return true;
     }
+#ifdef STRATA_RTX30_CUDA
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
 
     bool ensure_i8_gu(size_t elems) {
@@ -1658,11 +1665,13 @@ struct Q4sPrefillWork {
         return true;
     }
 #endif
+#endif  // STRATA_RTX30_CUDA
 };
 
 Q4sPrefillWork g_pf_work[kMaxDevices];
 
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+#ifdef STRATA_RTX30_CUDA
 inline bool q4s_prefill_i8_tc_enabled(int dev) {
     if (!strata::core::rtx30_q4_fast(dev)) return false;
     static const int env = [] {
@@ -1694,6 +1703,7 @@ void launch_tc_i8_code(Q4sPrefillWork& w,
         w.tile_g + C * tile_stride, w.tile_j + C * tile_stride, w.code_ntiles + C,
         ent_dst, ent_tok, xq, xs, out, rows, K, e8p, trit);
 }
+#endif  // STRATA_RTX30_CUDA
 template <int C, bool DN>
 void launch_tc_code(Q4sPrefillWork& w, int cc,
                     const unsigned long long* grp_ptr, const int32_t* grp_start,
@@ -1917,8 +1927,13 @@ void q4s_prefill_prep_x(const float* xr_f32, int n_tok, int n_embd, void* stream
     Q4sPrefillWork& w = g_pf_work[dev & (kMaxDevices - 1)];
     std::lock_guard<std::mutex> lk(w.mu);
     const size_t elems = static_cast<size_t>(n_tok) * static_cast<size_t>(n_embd);
+#ifdef STRATA_RTX30_CUDA
+#else  // not STRATA_RTX30_CUDA: the base text
+    if (!w.ensure_split_gu(elems)) return;
+#endif  // STRATA_RTX30_CUDA
     const size_t n_groups = elems / 64;
     const unsigned blocks = static_cast<unsigned>((n_groups + 7) / 8);
+#ifdef STRATA_RTX30_CUDA
     if (q4s_prefill_i8_tc_enabled(dev)) {
         if (!w.ensure_i8_gu(elems)) return;
         k_q4s_quant_act_i8<<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
@@ -1926,6 +1941,7 @@ void q4s_prefill_prep_x(const float* xr_f32, int n_tok, int n_embd, void* stream
         return;
     }
     if (!w.ensure_split_gu(elems)) return;
+#endif  // STRATA_RTX30_CUDA
     k_q4s_split_act<<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
         xr_f32, n_groups, w.xh_gu, w.xl_gu, w.xs_gu);
 #endif
@@ -1964,12 +1980,15 @@ void q4s_prefill_grouped(const unsigned long long* grp_ptr, const int32_t* grp_s
     const uint32_t dm = (dn_code_mask & kAllCodesMask) ? (dn_code_mask & kAllCodesMask) : kAllCodesMask;
 
     bool use_tc = false;
+#ifdef STRATA_RTX30_CUDA
     bool use_i8_tc = false;
+#endif  // STRATA_RTX30_CUDA
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
     const int cc = g_dev[slot].cc.load(std::memory_order_acquire);
     if (!force_exact && !q4s_force_exact_env() && n_entries >= 32 && q4s_prefill_tc_available(dev)) {
         const size_t gu_elems = static_cast<size_t>(n_tok) * static_cast<size_t>(n_embd);
         const size_t dn_elems = static_cast<size_t>(n_entries) * static_cast<size_t>(n_ff);
+#ifdef STRATA_RTX30_CUDA
         if (cc >= 80 && q4s_prefill_i8_tc_enabled(dev) && w.ensure_i8_gu(gu_elems) && w.ensure_i8_dn(dn_elems)) {
             use_tc = true;
             use_i8_tc = true;
@@ -1979,6 +1998,9 @@ void q4s_prefill_grouped(const unsigned long long* grp_ptr, const int32_t* grp_s
                     xr_f32, ng, w.xq_gu, w.xqs_gu);
             }
         } else if (w.ensure_split_gu(gu_elems) && w.ensure_split_dn(dn_elems)) {
+#else  // not STRATA_RTX30_CUDA: the base text
+        if (w.ensure_split_gu(gu_elems) && w.ensure_split_dn(dn_elems)) {
+#endif  // STRATA_RTX30_CUDA
             use_tc = true;
             if (prep_x) {
                 const size_t ng = gu_elems / 64;
@@ -2001,7 +2023,9 @@ void q4s_prefill_grouped(const unsigned long long* grp_ptr, const int32_t* grp_s
             }
         }
     }
+#ifdef STRATA_RTX30_CUDA
     (void) use_i8_tc;
+#endif  // STRATA_RTX30_CUDA
 #endif
 
     // ---------------- Stage 1: Gate/Up ----------------
@@ -2019,6 +2043,7 @@ void q4s_prefill_grouped(const unsigned long long* grp_ptr, const int32_t* grp_s
             grp_ptr, grp_start, n_groups, n_entries, /*is_dn=*/0, /*by_code=*/1,
             max_tiles_s, w.tile_g, w.tile_j, w.code_ntiles, w.ent_grp);
         const int max_tiles_tc = n_entries / kTcN + n_groups + 1;
+#ifdef STRATA_RTX30_CUDA
         if (use_i8_tc) {
             if (gm & (1u << 1)) launch_tc_i8_code<1, false>(w, grp_ptr, grp_start, max_tiles_s, max_tiles_tc, ent_dst, ent_tok, w.xq_gu, w.xqs_gu, gu_scratch, 2 * n_ff, n_embd, e8p, trit, s);
             if (gm & (1u << 3)) launch_tc_i8_code<3, false>(w, grp_ptr, grp_start, max_tiles_s, max_tiles_tc, ent_dst, ent_tok, w.xq_gu, w.xqs_gu, gu_scratch, 2 * n_ff, n_embd, e8p, trit, s);
@@ -2036,6 +2061,15 @@ void q4s_prefill_grouped(const unsigned long long* grp_ptr, const int32_t* grp_s
             if (gm & (1u << 7)) launch_tc_code<7, false>(w, cc, grp_ptr, grp_start, max_tiles_s, max_tiles_tc, ent_dst, ent_tok, w.xh_gu, w.xl_gu, w.xs_gu, gu_scratch, 2 * n_ff, n_embd, e8p, trit, s);
             if (gm & (1u << 8)) launch_tc_code<8, false>(w, cc, grp_ptr, grp_start, max_tiles_s, max_tiles_tc, ent_dst, ent_tok, w.xh_gu, w.xl_gu, w.xs_gu, gu_scratch, 2 * n_ff, n_embd, e8p, trit, s);
         }
+#else  // not STRATA_RTX30_CUDA: the base text
+        if (gm & (1u << 1)) launch_tc_code<1, false>(w, cc, grp_ptr, grp_start, max_tiles_s, max_tiles_tc, ent_dst, ent_tok, w.xh_gu, w.xl_gu, w.xs_gu, gu_scratch, 2 * n_ff, n_embd, e8p, trit, s);
+        if (gm & (1u << 3)) launch_tc_code<3, false>(w, cc, grp_ptr, grp_start, max_tiles_s, max_tiles_tc, ent_dst, ent_tok, w.xh_gu, w.xl_gu, w.xs_gu, gu_scratch, 2 * n_ff, n_embd, e8p, trit, s);
+        if (gm & (1u << 4)) launch_tc_code<4, false>(w, cc, grp_ptr, grp_start, max_tiles_s, max_tiles_tc, ent_dst, ent_tok, w.xh_gu, w.xl_gu, w.xs_gu, gu_scratch, 2 * n_ff, n_embd, e8p, trit, s);
+        if (gm & (1u << 5)) launch_tc_code<5, false>(w, cc, grp_ptr, grp_start, max_tiles_s, max_tiles_tc, ent_dst, ent_tok, w.xh_gu, w.xl_gu, w.xs_gu, gu_scratch, 2 * n_ff, n_embd, e8p, trit, s);
+        if (gm & (1u << 6)) launch_tc_code<6, false>(w, cc, grp_ptr, grp_start, max_tiles_s, max_tiles_tc, ent_dst, ent_tok, w.xh_gu, w.xl_gu, w.xs_gu, gu_scratch, 2 * n_ff, n_embd, e8p, trit, s);
+        if (gm & (1u << 7)) launch_tc_code<7, false>(w, cc, grp_ptr, grp_start, max_tiles_s, max_tiles_tc, ent_dst, ent_tok, w.xh_gu, w.xl_gu, w.xs_gu, gu_scratch, 2 * n_ff, n_embd, e8p, trit, s);
+        if (gm & (1u << 8)) launch_tc_code<8, false>(w, cc, grp_ptr, grp_start, max_tiles_s, max_tiles_tc, ent_dst, ent_tok, w.xh_gu, w.xl_gu, w.xs_gu, gu_scratch, 2 * n_ff, n_embd, e8p, trit, s);
+#endif  // STRATA_RTX30_CUDA
         if (gm & (1u << 2)) {
             const dim3 grid((2 * n_ff + 3) / 4, max_tiles_s);
             k_q4s_scalar_tile<false><<<grid, 128, 0, s>>>(
@@ -2077,6 +2111,7 @@ void q4s_prefill_grouped(const unsigned long long* grp_ptr, const int32_t* grp_s
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
         const size_t dn_elems = static_cast<size_t>(n_entries) * static_cast<size_t>(n_ff);
         const size_t ng = dn_elems / 64;
+#ifdef STRATA_RTX30_CUDA
         if (use_i8_tc) {
             k_q4s_quant_act_i8<<<static_cast<unsigned>((ng + 7) / 8), 256, 0, s>>>(
                 act_scratch, ng, w.xq_dn, w.xqs_dn);
@@ -2084,10 +2119,15 @@ void q4s_prefill_grouped(const unsigned long long* grp_ptr, const int32_t* grp_s
             k_q4s_split_act<<<static_cast<unsigned>((ng + 7) / 8), 256, 0, s>>>(
                 act_scratch, ng, w.xh_dn, w.xl_dn, w.xs_dn);
         }
+#else  // not STRATA_RTX30_CUDA: the base text
+        k_q4s_split_act<<<static_cast<unsigned>((ng + 7) / 8), 256, 0, s>>>(
+            act_scratch, ng, w.xh_dn, w.xl_dn, w.xs_dn);
+#endif  // STRATA_RTX30_CUDA
         k_q4s_build_tiles<<<1, 256, 0, s>>>(
             grp_ptr, grp_start, n_groups, n_entries, /*is_dn=*/1, /*by_code=*/1,
             max_tiles_s, w.tile_g, w.tile_j, w.code_ntiles, nullptr);
         const int max_tiles_tc = n_entries / kTcN + n_groups + 1;
+#ifdef STRATA_RTX30_CUDA
         if (use_i8_tc) {
             if (dm & (1u << 1)) launch_tc_i8_code<1, true>(w, grp_ptr, grp_start, max_tiles_s, max_tiles_tc, ent_dst, ent_tok, w.xq_dn, w.xqs_dn, out_f32, n_embd, n_ff, e8p, trit, s);
             if (dm & (1u << 3)) launch_tc_i8_code<3, true>(w, grp_ptr, grp_start, max_tiles_s, max_tiles_tc, ent_dst, ent_tok, w.xq_dn, w.xqs_dn, out_f32, n_embd, n_ff, e8p, trit, s);
@@ -2105,6 +2145,15 @@ void q4s_prefill_grouped(const unsigned long long* grp_ptr, const int32_t* grp_s
             if (dm & (1u << 7)) launch_tc_code<7, true>(w, cc, grp_ptr, grp_start, max_tiles_s, max_tiles_tc, ent_dst, ent_tok, w.xh_dn, w.xl_dn, w.xs_dn, out_f32, n_embd, n_ff, e8p, trit, s);
             if (dm & (1u << 8)) launch_tc_code<8, true>(w, cc, grp_ptr, grp_start, max_tiles_s, max_tiles_tc, ent_dst, ent_tok, w.xh_dn, w.xl_dn, w.xs_dn, out_f32, n_embd, n_ff, e8p, trit, s);
         }
+#else  // not STRATA_RTX30_CUDA: the base text
+        if (dm & (1u << 1)) launch_tc_code<1, true>(w, cc, grp_ptr, grp_start, max_tiles_s, max_tiles_tc, ent_dst, ent_tok, w.xh_dn, w.xl_dn, w.xs_dn, out_f32, n_embd, n_ff, e8p, trit, s);
+        if (dm & (1u << 3)) launch_tc_code<3, true>(w, cc, grp_ptr, grp_start, max_tiles_s, max_tiles_tc, ent_dst, ent_tok, w.xh_dn, w.xl_dn, w.xs_dn, out_f32, n_embd, n_ff, e8p, trit, s);
+        if (dm & (1u << 4)) launch_tc_code<4, true>(w, cc, grp_ptr, grp_start, max_tiles_s, max_tiles_tc, ent_dst, ent_tok, w.xh_dn, w.xl_dn, w.xs_dn, out_f32, n_embd, n_ff, e8p, trit, s);
+        if (dm & (1u << 5)) launch_tc_code<5, true>(w, cc, grp_ptr, grp_start, max_tiles_s, max_tiles_tc, ent_dst, ent_tok, w.xh_dn, w.xl_dn, w.xs_dn, out_f32, n_embd, n_ff, e8p, trit, s);
+        if (dm & (1u << 6)) launch_tc_code<6, true>(w, cc, grp_ptr, grp_start, max_tiles_s, max_tiles_tc, ent_dst, ent_tok, w.xh_dn, w.xl_dn, w.xs_dn, out_f32, n_embd, n_ff, e8p, trit, s);
+        if (dm & (1u << 7)) launch_tc_code<7, true>(w, cc, grp_ptr, grp_start, max_tiles_s, max_tiles_tc, ent_dst, ent_tok, w.xh_dn, w.xl_dn, w.xs_dn, out_f32, n_embd, n_ff, e8p, trit, s);
+        if (dm & (1u << 8)) launch_tc_code<8, true>(w, cc, grp_ptr, grp_start, max_tiles_s, max_tiles_tc, ent_dst, ent_tok, w.xh_dn, w.xl_dn, w.xs_dn, out_f32, n_embd, n_ff, e8p, trit, s);
+#endif  // STRATA_RTX30_CUDA
         if (dm & (1u << 2)) {
             const dim3 grid((n_embd + 3) / 4, max_tiles_s);
             k_q4s_scalar_tile<true><<<grid, 128, 0, s>>>(

@@ -1591,6 +1591,7 @@ __global__ void __launch_bounds__(WARPS * 32) dense_i8_tc_decode_kernel(
 #endif
 }
 
+#ifdef STRATA_RTX30_CUDA
 // ---- Fast Ampere+ (sm_80+) Block-32 Q8_0 x Q8_1 Prefill Kernel: BM=128, BN=64, BK=64 ----
 // Coalesced 8-thread-per-row Q8_0 & Q8_1 SMEM staging + ldmatrix.m8n8.x4 + MAGIC-biased mma.m16n8k32
 // (0-ULP bit-exact I2F) + 100% coalesced 2-pass SMEM epilogue. Keeps exact block-32 Q8_0 x Q8_1 math!
@@ -1800,6 +1801,7 @@ __global__ void __launch_bounds__(256) dense_q8_0_tc_prefill_sm80_kernel(
 }
 #endif  // !__HIPCC__
 
+#endif  // STRATA_RTX30_CUDA
 // ---- Prompt Prefill Kernel: 8 warps (256 threads) = 64 output rows x 64 tokens per CTA ----
 // Grid: (ceil(T / 64), min(65535, ceil(N / 64))). Token axis T sits on gridDim.x (2^31 - 1 limit).
 template <int GTYPE>
@@ -6018,6 +6020,7 @@ bool dense_i8_tc_q8_multi_mmvq(
 }
 
 size_t dense_i8_tc_prefill_scratch_bytes(int64_t T, int64_t K) {
+#ifdef STRATA_RTX30_CUDA
     if (T <= 0 || K <= 0 || (K & 31) != 0) return 0;
     return (size_t) T * (size_t) (K / 32) * sizeof(Q81Block);
 }
@@ -6134,6 +6137,64 @@ bool dense_i8_tc_prefill(const uint16_t* X_f16, int ggml_type, const void* W_blo
            == DenseI8PrefillStatus::Submitted;
 }
 
+#else  // not STRATA_RTX30_CUDA: the base text
+    return (size_t) T * (size_t) (K / 32) * sizeof(Q81Block);
+}
+
+bool dense_i8_tc_prefill(const uint16_t* X_f16, int ggml_type, const void* W_blocks, float* Y,
+                         int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,
+                         void* scratch, size_t scratch_bytes, void* stream) {
+#if defined(__HIPCC__)
+    (void) X_f16; (void) ggml_type; (void) W_blocks; (void) Y; (void) T; (void) N; (void) K; (void) ldy; (void) beta; (void) scratch; (void) scratch_bytes; (void) stream;
+    return false;
+#else
+    if (!dense_i8_tc_supported() || !dense_i8_tc_type_ok(ggml_type)) return false;
+    if (X_f16 == nullptr || W_blocks == nullptr || Y == nullptr || scratch == nullptr) return false;
+    if (T <= 0 || N <= 0 || K <= 0) return false;
+    const int align_k = (ggml_type == kTypeQ8_0 || ggml_type == kTypeIQ4_NL) ? 32 : 256;
+    if ((K % align_k) != 0) return false;
+    if (ldy <= 0) ldy = N;
+
+    const size_t need = dense_i8_tc_prefill_scratch_bytes(T, K);
+    if (scratch_bytes < need) return false;
+
+    const cudaStream_t s = static_cast<cudaStream_t>(stream);
+    auto* xq = reinterpret_cast<Q81Block*>(scratch);
+    const int64_t total_blocks = T * (K / 32);
+    const unsigned q_grid = (unsigned) std::min<int64_t>((total_blocks + 7) / 8, 0x7fffffffLL);
+    quantize_f16_to_q8_1_kernel<<<q_grid, 256, 0, s>>>(X_f16, xq, total_blocks);
+
+    const unsigned gx = (unsigned) ((T + 63) / 64);
+    const unsigned gy = (unsigned) std::min<int64_t>((N + 63) / 64, 65535LL);
+    const dim3 grid(gx, gy);
+    const auto* w = reinterpret_cast<const uint8_t*>(W_blocks);
+
+    switch (ggml_type) {
+        case kTypeQ8_0: dense_i8_tc_prefill_kernel<kTypeQ8_0><<<grid, 256, 0, s>>>(w, xq, Y, T, N, K, ldy, beta); break;
+        case kTypeQ2_K: dense_i8_tc_prefill_kernel<kTypeQ2_K><<<grid, 256, 0, s>>>(w, xq, Y, T, N, K, ldy, beta); break;
+        case kTypeQ3_K: dense_i8_tc_prefill_kernel<kTypeQ3_K><<<grid, 256, 0, s>>>(w, xq, Y, T, N, K, ldy, beta); break;
+        case kTypeQ4_K: dense_i8_tc_prefill_kernel<kTypeQ4_K><<<grid, 256, 0, s>>>(w, xq, Y, T, N, K, ldy, beta); break;
+        case kTypeQ5_K: dense_i8_tc_prefill_kernel<kTypeQ5_K><<<grid, 256, 0, s>>>(w, xq, Y, T, N, K, ldy, beta); break;
+        case kTypeQ6_K: {
+            const int q6mode = dense_i8_tc_q6k_cpasync_mode(w, xq, K);
+            if (q6mode == 1 || q6mode == 3) {
+                dense_i8_tc_q6k_bm64_cpasync_kernel<<<grid, 256, 0, s>>>(w, xq, Y, T, N, K, ldy, beta);
+            } else {
+                dense_i8_tc_prefill_kernel<kTypeQ6_K><<<grid, 256, 0, s>>>(w, xq, Y, T, N, K, ldy, beta);
+            }
+            break;
+        }
+        case kTypeIQ3_XXS: dense_i8_tc_prefill_kernel<kTypeIQ3_XXS><<<grid, 256, 0, s>>>(w, xq, Y, T, N, K, ldy, beta); break;
+        case kTypeIQ4_NL: dense_i8_tc_prefill_kernel<kTypeIQ4_NL><<<grid, 256, 0, s>>>(w, xq, Y, T, N, K, ldy, beta); break;
+        case kTypeIQ3_S: dense_i8_tc_prefill_kernel<kTypeIQ3_S><<<grid, 256, 0, s>>>(w, xq, Y, T, N, K, ldy, beta); break;
+        case kTypeIQ4_XS: dense_i8_tc_prefill_kernel<kTypeIQ4_XS><<<grid, 256, 0, s>>>(w, xq, Y, T, N, K, ldy, beta); break;
+        default: return false;
+    }
+    return cudaGetLastError() == cudaSuccess;
+#endif
+}
+
+#endif  // STRATA_RTX30_CUDA
 bool dense_i8_tc_q8_multi_mmvq(const void* x_q8_1, int n_in, int T, const DenseI8TcQ8Out* outs, int n_outs,
                                void* stream) {
 #if !defined(__HIPCC__)

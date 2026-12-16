@@ -43,6 +43,7 @@ NativeHead::~NativeHead() {
     unload();
 }
 
+#ifdef STRATA_RTX30_CUDA
 bool NativeHead::ensure_bitplane(uint64_t min_free_bytes) const {
     if (bitplane_ != nullptr) return true;
     if (host_ != nullptr || weights_ == nullptr) return false;
@@ -67,6 +68,7 @@ bool NativeHead::ensure_bitplane(uint64_t min_free_bytes) const {
     return false;
 }
 
+#endif  // STRATA_RTX30_CUDA
 void NativeHead::unload() {
     if (bitplane_) { strata::kernels::vhead_bitplane_destroy(bitplane_); bitplane_ = nullptr; }
     if (peer_device_ >= 0) {
@@ -291,7 +293,22 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         if (host_ == nullptr && (type_ == 8 || type_ == 12 || type_ == 13 || type_ == 14) &&
             strata::kernels::vhead_bitplane_enabled() &&
             !(type_ == 14 && strata::kernels::native_q6_k_packed_enabled())) {
+#ifdef STRATA_RTX30_CUDA
             (void) ensure_bitplane(1536ull << 20);
+#else  // not STRATA_RTX30_CUDA: the base text
+            size_t free_b = 0, total_b = 0;
+            // Require >= 1.5 GiB VRAM headroom so small-VRAM cards keep their expert slots.
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > (1536ull << 20)) {
+                bitplane_ = strata::kernels::vhead_bitplane_create(type_, weights_, n_in_, n_out_);
+                if (bitplane_ != nullptr) {
+                    std::fprintf(stderr, "strata: exact bit-plane LM head enabled (%s, +%.1f MiB VRAM; STRATA_VHEAD_BITPLANE=0 disables)\n",
+                                 strata::gguf_type_name((uint32_t) type_),
+                                 (double) strata::kernels::vhead_bitplane_bytes(bitplane_) / (1024.0 * 1024.0));
+                }
+            } else {
+                (void) cudaGetLastError();
+            }
+#endif  // STRATA_RTX30_CUDA
         }
         if (strata::core::manifest::enabled()) {   // STRATA_MANIFEST: what the head holds and where
             namespace mf = strata::core::manifest;
