@@ -14,6 +14,7 @@
 #   CONTEXT       32k, 64k, 128k, 256k or a number of tokens
 #   PARALLEL      requests answered at the same time, 1 to 8 (empty: fit to the card)
 #   VISION        off | on | gpu | cpu  (pictures; the picture reader file is downloaded with the model)
+#   VISION_TOKENS  maximum image tokens per picture when the picture reader is on (empty: use its existing budget)
 #   KV            int8 | q4_0 | k8v4 | fp16  (conversation memory format)
 #   DRAFTING      auto | mtp | dflash2 | off  (which drafter guesses ahead; auto uses one that is already in /data and never downloads at a start, mtp / dflash2 name it and fetch it once)
 #   LOOP          on | off  (Loop (2 steps), Qwen4-35B-A3B only; off unless asked; another family: ignored with one line)
@@ -224,6 +225,7 @@ if [ -n "${VISION:-}" ]; then
   esac
   set -- "$@" --vision "$v"; have=1
 fi
+[ -n "${VISION_TOKENS:-}" ] && { set -- "$@" --vision-tokens "$VISION_TOKENS"; have=1; }
 gpus="${GPUS:-${GPU:-}}"
 case "$gpus" in ""|all|ALL) ;; *)
   set -- "$@" --gpu "$gpus"; have=1
