@@ -53,8 +53,14 @@ int main() {
         const auto ex_lin = gfx11_discrete_exact_env(g, false, false);
         const auto ex_win = gfx11_discrete_exact_env(g, false, true);
         const auto wm     = gfx11_discrete_wmma_env(g, false);
-        CHECK(ex_lin.size() == 24);
-        CHECK(ex_win.size() == 26);
+        // gfx1100 adds four measured decode switches on Linux, two on Windows (ADAPT_OVERLAP is refused there, GR_FUSED never fuses)
+        const bool x1100 = strata::kernels::gfx_arch_is(g, "gfx1100");
+        CHECK(ex_lin.size() == (x1100 ? 28u : 24u));
+        CHECK(ex_win.size() == (x1100 ? 28u : 26u));
+        for (const char* k : {"STRATA_QSA_ROWS", "STRATA_VERIFY_QDEDUP"})
+            CHECK(has_kv(ex_lin, k, "1") == x1100 && has_kv(ex_win, k, "1") == x1100);
+        for (const char* k : {"STRATA_ADAPT_OVERLAP", "STRATA_GR_FUSED"})
+            CHECK(has_kv(ex_lin, k, "1") == x1100 && !has_kv(ex_win, k, "1"));
         CHECK(wm.size() == 12);
         CHECK(has_kv(ex_lin, "STRATA_GDN_HEAD", "1"));
         CHECK(has_kv(ex_lin, "STRATA_GDN_PP", "2"));
