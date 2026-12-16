@@ -9007,6 +9007,10 @@ int main(int argc, char** argv) {
     // slots' draft-KV copies use this one too
     static const strata::core::ModelGeometry draft_geometry = strata::core::kCompiledGeometry;
     std::vector<std::unique_ptr<strata::core::MtpDrafter>> slot_mtp;
+    const auto residual_bytes = [&]() -> uint64_t {
+        return (uint64_t) pm_drafter_rows() * g.hc * g.n_embd * sizeof(float);
+    };
+    size_t slot_residuals = 0;
     // KVA (0.2.7: opt-in with STRATA_KVA=1; unset is the exact 0.2.6 path): what only the engine knows.  A layer split and
     // the batch slots read their prompts in pieces and in stages, which the one-device, one-cold-read rule of the
     // approximate prompt read cannot follow, so they stay on the exact path (and say so here, once).  The draft layer
@@ -13551,10 +13555,16 @@ int main(int argc, char** argv) {
     // KVSTATS is an opt-in idle barrier. Complete deferred work on every
     // device before reading its maps. Keep INFO and ordinary replies intact.
     auto kv_stats = [&](std::FILE* out) {
+#if defined(STRATA_HAVE_DFLASH2)
+        strata::core::Dflash2Drafter::SeenChunks seen_chunks;
+#endif
         const auto shape = strata::core::qsa_shapes(g);
         for (size_t k = 0; k <= stages.size(); ++k) {
-            const strata::core::OnDevice on_k(k == 0 ? primary_device : stages[k - 1]->dev);
-            if (cudaDeviceSynchronize() != cudaSuccess) return false;
+            const int dev = stage_device(k);
+            const strata::core::OnDevice on_k(dev);
+            int current = -1;
+            if (cudaGetDevice(&current) != cudaSuccess || current != dev || cudaDeviceSynchronize() != cudaSuccess)
+                return false;
             const int slots = k < bslot_ss.size() ? (int) bslot_ss[k].size() : 0;
             for (int b = -1; b < slots; ++b) {
                 const auto& session = b >= 0 ? *bslot_ss[k][b] : (k == 0 ? ss : stages[k - 1]->ss);
@@ -13586,10 +13596,30 @@ int main(int argc, char** argv) {
                         prefetches += st.extended->prefetches;
                     }
                 }
+                uint64_t backing = 0;
+                for (int64_t j = 0; j < session.qsa_alloc; ++j)
+                    backing += session.qsa_states[session.qsa_ord0 + j].host_allocation_bytes;
+                const auto arena = strata::core::session_bytes(g, o.max_context, K, session.layer_lo, session.layer_hi);
+                auto owns = [&](bool first) { return !split_same || k == (first ? 0 : stages.size()); };
+                const auto* draft = sr::draft_owner(mtp, slot_mtp, b, dev, owns(mtp_first));
+                uint64_t df2_bytes = 0, df2_pinned = 0, df2_pageable = 0, df2_stash = 0, df2_history = 0;
+#if defined(STRATA_HAVE_DFLASH2)
+                if (const auto* d = sr::draft_owner(df2, slot_df2, b, dev, owns(df2_first))) {
+                    df2_bytes = d->vram_bytes();
+                    df2_pinned = d->pinned_bytes();
+                    const auto live = d->lineage_bytes(seen_chunks);
+                    df2_pageable = live.total();
+                    df2_stash = live.stash;
+                    df2_history = live.history;
+                }
+#endif
                 std::fprintf(out, "KV_BENCH stage=%zu slot=%d reads=%llu misses=%llu bytes=%llu evictions=%llu "
                                   "overflow=%llu fallback=%llu kv=%s resident=%lld layers=%lld "
                                   "staged_bytes=%llu affine_bytes=%llu direct_bytes=%llu provisional_bytes=%llu "
-                                  "writeback_bytes=%llu kernel_writeback_bytes=%llu prefetches=%llu\n",
+                                  "writeback_bytes=%llu kernel_writeback_bytes=%llu prefetches=%llu "
+                                  "session_bytes=%llu backing_bytes=%llu draft_backing_bytes=%llu "
+                                  "draft_load_bytes=%llu draft_residual_bytes=%llu df2_bytes=%llu df2_pinned_bytes=%llu "
+                                  "df2_pageable_bytes=%llu df2_history_bytes=%llu df2_stash_bytes=%llu draft_mode=%d device=%d\n",
                              k, b, (unsigned long long) c.reads, (unsigned long long) c.misses,
                              (unsigned long long) (c.bytes + affine_bytes), (unsigned long long) c.evictions,
                              (unsigned long long) c.overflow, (unsigned long long) c.fallback,
@@ -13597,7 +13627,13 @@ int main(int argc, char** argv) {
                              (unsigned long long) staged_bytes, (unsigned long long) affine_bytes,
                              (unsigned long long) direct_bytes, (unsigned long long) provisional_bytes,
                              (unsigned long long) writeback_bytes, (unsigned long long) kernel_writeback_bytes,
-                             (unsigned long long) prefetches);
+                             (unsigned long long) prefetches, (unsigned long long) arena, (unsigned long long) backing,
+                             (unsigned long long) (draft ? draft->kv_state().host_allocation_bytes : 0),
+                             (unsigned long long) (draft ? draft->vram_bytes() : 0),
+                             (unsigned long long) (draft && b >= 0 && (size_t) b < slot_residuals ? residual_bytes() : 0),
+                             (unsigned long long) df2_bytes, (unsigned long long) df2_pinned,
+                             (unsigned long long) df2_pageable, (unsigned long long) df2_history,
+                             (unsigned long long) df2_stash, draft ? draft->kv_state().kv_mode : -1, dev);
             }
         }
         return true;
@@ -15041,13 +15077,14 @@ int main(int argc, char** argv) {
             const strata::core::OnDevice on_slot_mtp(mtp.device());
             for (int b = 0; b < o.batch; ++b) {
                 float* r = nullptr;
-                const size_t bytes = (size_t) pm_drafter_rows() * (size_t) g.hc * (size_t) g.n_embd * sizeof(float);
+                const size_t bytes = residual_bytes();
                 if (cudaMalloc((void**) &r, bytes) != cudaSuccess) {
                     std::fprintf(stderr, "strata serve: batch MTP slot %d residual buffer does not fit%s\n",
                                  b, vram_free_note().c_str());
                     return 1;
                 }
                 slot_mtp_rows.emplace_back(r, free_slot_mtp_rows);
+                slot_residuals = slot_mtp_rows.size();
                 if (!slot_mtp[(size_t) b]->bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head, r, err,
                                                 &mtp) ||
                     (piped_mtp && !slot_mtp[(size_t) b]->prepare_chain(err))) {   // STRATA_PIPED_MTP: the chain graphs
@@ -17928,6 +17965,8 @@ int main(int argc, char** argv) {
             if (strata::core::qsa_kv_extended()) {
                 std::vector<const strata::core::SessionState*> owners{&ss};
                 for (const auto& stage : stages) owners.push_back(&stage->ss);
+                for (const auto& slots : bslot_ss)
+                    for (const auto& slot : slots) owners.push_back(slot.get());
                 strata::core::report_kv_ext_allocation(g, owners);
             }
             if (strata::core::manifest::enabled()) {   // STRATA_MANIFEST: engine choice and budgets (a diagnostic; off by default)

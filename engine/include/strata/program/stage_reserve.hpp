@@ -174,6 +174,15 @@ int stage_device(int primary, const Stages& later, size_t stage) {
     return stage == 0 ? primary : later[stage - 1]->dev;
 }
 
+// A failed bind can leave a loaded drafter and its clones alive even
+// after fallback disables proposals. Attribute each to its actual card.
+// On a same-card split only one logical stage owns the allocation.
+template<class Drafter, class Slots>
+const Drafter* draft_owner(const Drafter& main, const Slots& slots, int b, int device, bool owning_stage) {
+    const Drafter* d = b < 0 ? &main : (size_t) b < slots.size() ? slots[b].get() : nullptr;
+    return owning_stage && d && d->device() == device ? d : nullptr;
+}
+
 // Only unpublished, synchronized sessions. Partial session_init leaves a
 // value-initialized QSA array indexed by global ordinals. Release borrowers
 // before the primary, then the descriptors and finally the device arena.

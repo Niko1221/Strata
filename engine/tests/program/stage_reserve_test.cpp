@@ -38,6 +38,23 @@ int main() {
         check(stage_device(2, stages, 0) == 2, "nonzero unsplit primary");
         stages.push_back(&later);
         check(stage_device(2, stages, 0) == 2 && stage_device(2, stages, 1) == 3, "stage device map");
+        struct Draft {
+            int dev, bytes;
+            int device() const { return dev; }
+        } main{2, 100}, unloaded{-1, 0};
+        std::vector<std::unique_ptr<Draft>> clones;
+        for (int b = 0; b < 2; ++b) clones.push_back(std::make_unique<Draft>(Draft{2, 11}));
+        int live = 0;
+        for (int b = -1; b < 2; ++b) {
+            auto* d = draft_owner(main, clones, b, stage_device(2, stages, 0), true);
+            if (d) live += d->bytes;
+            check(!draft_owner(main, clones, b, 3, true), "no draft bytes on another card");
+            check(!draft_owner(main, clones, b, 2, false), "same-card split counts each owner once");
+        }
+        check(live == 122 && !draft_owner(main, clones, 2, 2, true) && !draft_owner(unloaded, clones, -1, 2, true),
+              "retained fallback pack and allocated clones only");
+        std::printf("slot primary=%d second=%d retained draft bytes=%d\n", stage_device(2, stages, 0),
+                    stage_device(2, stages, 1), live);
     }
     // Fail on the second stage after stage zero succeeded. Include a
     // partial init with one complete QSA state, one with just host_step
