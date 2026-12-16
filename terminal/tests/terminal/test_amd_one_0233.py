@@ -158,6 +158,11 @@ class AmdOneEngineRoute(unittest.TestCase):
         self.assertTrue(self.on_main(["gfx1036", "gfx1201"]))                                        # the iGPU beside it does not count
         self.assertFalse(self.on_main(["gfx1201", "gfx906"]))                                         # a second card of no gated class: strata-q4-lite
 
+    def test_the_radeon_890m_moves(self):
+        self.assertIn("gfx1150", F.QWEN4_HIP_MAIN_CLASSES["gfx11"])                                  # 0.2.34: Strix Point on the main strata (owner 2026-12-16)
+        self.assertTrue(self.on_main(["gfx1150"]))
+        self.assertTrue(F.main_route_default("Compact", "hip", archs=["gfx1150"]))
+
     def test_the_switch_and_several_requests_still_decide(self):
         self.assertFalse(self.on_main(["gfx1201"], env={F.QWEN4_ON_MAIN_ENV: "0"}))
         self.assertTrue(self.on_main(["gfx906"], env={F.QWEN4_ON_MAIN_ENV: "1"}))
