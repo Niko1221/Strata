@@ -750,7 +750,7 @@ def test_non_stage_gpu(flag, value, log):
     bench.check_info(c, "int8", info, "--batch-mtp: 4 slot drafters on CUDA0")
     record = dict(info=info, kv="int8", rows=[{}])
     bench.observe_contention(c, record, log)
-    assert record["effective"] == {}
+    assert 250 in record["effective"].values()
     assert record["unverified"] == [flag]
     bench.observe_contention(c, record, log.replace("250", "0"))
     assert record["effective"] == {}
@@ -769,7 +769,7 @@ def test_split_helpers_and_isolation_controls():
     assert bench.stages(c) == 2 and bench.effective_window(c) == 0
     record = dict(info={"kv_resident": "0"}, rows=[{}], kv="int8")
     bench.observe_contention(c, record, "CUDA2: 600 additional experts,")
-    assert record["effective"] == {}
+    assert record["effective"]["--expert-cache-device1_slots"] == 600
     assert record["unverified"] == ["--expert-cache-device1", "STRATA_KV_MAIN_OFF"]
     ring = case("--switch", "STRATA_KV_RING_OFF=1")
     assert bench.effective_window(ring) == ring.resident
@@ -791,7 +791,76 @@ def test_contention_pending_native_proof():
     assert bench.qualify(c, {k: v[:1] for k, v in records.items()})["status"] == "smoke"
 
 
+@pytest.mark.parametrize("name,mode,resident", [("STRATA_KV_MAIN_OFF", 2, "0"), ("STRATA_KV_RING_OFF", 0, "4096")])
+def test_draft_modes_require_all_drafters_no_fallback(name, mode, resident):
+    c = case("--switch", name + "=1", "--context", "65536", "--resident", "4096")
+    record = dict(info=dict(kv_resident=resident), rows=[{}], kv="kvarn4")
+    line = bench.diagnostic(f"strata mtp: target K/V kvarn4, draft K/V q4_0 (mode {mode})") + "\n"
+    fallback = bench.diagnostic("strata mtp: no pinned RAM left for the draft layer's K/V copy; keeping it in VRAM")
+    bench.observe_contention(c, record, line * 5)
+    assert record["unverified"] == []
+    for logs in (line * 4, line * 5 + fallback):
+        bench.observe_contention(c, record, logs)
+        assert record["unverified"] == [name]
+    c.context = 32768
+    bench.observe_contention(c, record, line * 5)
+    assert record["unverified"] == [name]
+
+
+def test_contention_evidence_and_missing_gate():
+    c = case("--switch", "STRATA_KV_PREFETCH=1", "--switch", "STRATA_KV_HOST_DMA=1",
+             "--switch", "STRATA_KV_HOST_REGISTER=1", "--switch", "STRATA_PREFILL_STREAM_MIN=1",
+             "--prefill-pipe", "1", "--ple-io", "ram", "--resident-experts")
+    record = dict(info=dict(prefill_pipe="1", stream_all_min="1"), status="measured", kv="kvarn4",
+                  rows=[dict(experts_streamed=10, expert_file_reads=0, expert_ram_reads=1)] * 4,
+                  kv_delta=[dict(prefetches=1, writeback_bytes=256)])
+    logs = ("strata generate: resident RAM mode: 2.00 GiB\nPLE table locked in RAM (--ple-io ram)\n"
+            "strata: KV streaming: the host copy is pinned with cudaHostRegister")
+    bench.observe_contention(c, record, logs)
+    assert record["unverified"] == ["--prefill-pipe", "STRATA_KV_HOST_REGISTER", "STRATA_PREFILL_STREAM_MIN"]
+    assert record["effective"]["host_register_seen"]
+    assert record["effective"]["announced_stream_min"] == 1
+    record["kv_delta"][0]["prefetches"] = 0
+    bench.observe_contention(c, record, "resident mode does not fit")
+    assert set(record["unverified"]) == {"STRATA_KV_HOST_REGISTER", "STRATA_KV_PREFETCH",
+                                       "STRATA_PREFILL_STREAM_MIN",
+                                       "--ple-io", "--resident-experts", "--prefill-pipe"}
+    records = {fmt: [record] * 40 for fmt in bench.formats_for(c)}
+    result = bench.qualify(c, records)
+    assert result["status"] == "incomplete" and "unverified" in result["error"]
+    assert bench.qualify(case("--rounds", "1", "--resident-experts"),
+                         {k: v[:1] for k, v in records.items()})["status"] == "smoke"
+
+
 PLAN = "strata prefill: 6144 tokens in 3072-token chunks over 2 stages (--prefill-pipe 1: today's chunk count, evened out)"
+
+
+def test_pipe_requires_real_timed_chunks():
+    c = case("--prompt", "6144", "--prefill", "4096", "--prefill-pipe", "1")
+    cmd, _, public = bench.command(profile(), c, "kvarn4")
+    assert cmd.count("--prefill") == 1 and public["--prefill"] == "4096"
+    record = dict(info=dict(prefill_pipe="1", stream_all_min="2048"), kv="int8",
+                  rows=[dict(chunk=3072, fresh=6144) for _ in range(4)])
+    logs = (PLAN + "\n") * 4
+    bench.observe_contention(c, record, logs)
+    assert record["unverified"] == [] and record["effective"]["pipe_chunk"] == 3072
+    for bad in ("", PLAN, logs.replace("2 stages", "1 stages"), logs.replace("3072", "2048")):
+        bench.observe_contention(c, record, bad)
+        assert record["unverified"] == ["--prefill-pipe"]
+    record["rows"][3]["chunk"] = 4096
+    bench.observe_contention(c, record, logs)
+    assert record["unverified"] == ["--prefill-pipe"]
+    record["rows"][3]["chunk"] = 3072
+    record["warmup"] = deepcopy(record["rows"])
+    bench.observe_contention(c, record, logs)
+    assert record["unverified"] == ["--prefill-pipe"]
+    bench.observe_contention(c, record, logs * 2)
+    assert not record["unverified"]
+    record["info"]["stream_all_min"] = "2049"
+    bench.observe_contention(c, record, logs * 2)
+    assert record["unverified"] == ["--prefill-pipe"]
+    with pytest.raises(SystemExit):
+        case("--prefill", "0")
 
 
 def test_stderr_drain_keeps_only_evidence():
@@ -840,6 +909,44 @@ def test_stderr_drain_keeps_only_evidence():
     assert "whole resident RAM mode does not fit" in logs
     assert "peer GPU 1: 250 experts" in logs
     assert "CUDA2: 190 additional experts" in logs
+    record = dict(kv="int8", info=info, rows=[dict(expert_file_reads=0, expert_ram_reads=10)] * 4)
+    peer = case("--split", "none", "--groups", "1", "--peer-device", "1")
+    bench.observe_contention(peer, record, logs)
+    assert record["effective"]["peer_slots"] == 250 and record["unverified"] == ["--peer-device"]
+    c = case("--resident-experts", "--ple-io", "ram", "--switch", "STRATA_SPLIT_OVERLAP=1",
+             "--no-mtp", "--expert-cache-device1", "auto", "--gpus", "0", "1", "2")
+    bench.observe_contention(c, record, logs)
+    assert record["effective"]["--expert-cache-device1_slots"] == 190
+    assert record["effective"]["resident_fallback"] and record["effective"]["announced_overlap"]
+    assert record["unverified"] == ["--expert-cache-device1", "--ple-io", "--resident-experts", "STRATA_SPLIT_OVERLAP"]
+
+
+def test_partial_residency_and_inactive_expert_tiers():
+    c = case("--resident-experts")
+    rows = [dict(expert_file_reads=0, expert_ram_reads=0) for _ in range(4)]
+    record = dict(kv="kvarn4", info={}, rows=rows)
+    mode = bench.diagnostic("strata generate: resident RAM mode: 2.0 GiB")
+    bench.observe_contention(c, record, mode)
+    assert record["unverified"] == ["--resident-experts"]
+    rows[0]["expert_ram_reads"] = 5
+    bench.observe_contention(c, record, mode)
+    assert not record["unverified"]
+    for qualifier in ("", "whole "):
+        warning = bench.diagnostic(f"strata generate: WARNING: the {qualifier}resident RAM mode does not fit (private)")
+        bench.observe_contention(c, record, warning + "\n" + mode)
+        assert record["unverified"] == ["--resident-experts"]
+    rows[1]["expert_file_reads"] = 1
+    bench.observe_contention(c, record, mode)
+    assert record["unverified"] == ["--resident-experts"]
+
+
+@pytest.mark.parametrize("floor", ["1", "4096"])
+def test_announced_ring_cannot_prove_streamed_walk(floor):
+    c = case("--switch", "STRATA_SPLIT_RING=96", "--switch", "STRATA_PREFILL_STREAM_MIN=" + floor)
+    record = dict(kv="kvarn4", info=dict(stream_all_min=floor), rows=[dict(experts_streamed=123, chunk=256)] * 4)
+    bench.observe_contention(c, record, "streamed ring 96 slots")
+    assert record["effective"]["announced_split_ring"] == 96
+    assert record["unverified"] == ["STRATA_PREFILL_STREAM_MIN", "STRATA_SPLIT_RING"]
 
 
 def test_contention_switches_are_campaign_identity(campaign):

@@ -54,8 +54,9 @@ profile remains unchanged. Repeat --switch
 for independent controls. STRATA_KV_MAIN_OFF and STRATA_KV_RING_OFF are
 presence flags, use =1 or omit them. STRATA_PREFILL_LAYER_MAJOR=0 selects
 the conventional prompt walk and =1 requests the segmented walk.
-Contention runs record the requested settings as unverified. They do not
-qualify until native execution evidence is available.
+Each arm reports effective evidence and unverified settings. Some paths
+(including handoff pieces and per-device helper hits) have no positive signal.
+These can collect data but cannot qualify without additional instrumentation.
 
 To continue an interrupted campaign, repeat the original command with a NEW
 output file and --resume PRIOR.jsonl. Preserve every prior file. Only complete
@@ -171,10 +172,119 @@ PIPE_PLAN = re.compile(r"strata prefill: (\d+) tokens in (\d+)-token chunks over
                        r"\(--prefill-pipe 1: today's chunk count, evened out\)")
 
 
+def observe_pipe(case, record, logs, evidence):
+    """Require the native plan plus matching DONE chunks from every timed slot."""
+    info = record["info"]
+    setting = info.get("prefill_pipe")
+    plans = PIPE_PLAN.findall(logs)
+    evidence["pipe_plans"] = len(plans)
+    if setting == "0" and not plans:
+        evidence["--prefill-pipe"] = "0"
+        return
+    if setting != "1" or "stream_all_min" not in info or len(record["rows"]) != case.slots:
+        return
+    floor = int(info["stream_all_min"])
+    cap = case.prefill
+    # generate.cpp: read_part logs exactly when the plan shortened a segment.
+    # Count mandatory equal-length warmup plans too, so they cannot stand in
+    # for timed evidence. Keep checkpointed/fragmented reads unverified.
+    n = case.suffix if case.mode == "reuse" else case.prompt
+    count = (n + cap - 1) // cap
+    if count < 2 or n - (count - 1) * cap < floor:
+        return
+    chunk = ((n + count - 1) // count + 255) // 256 * 256
+    if not 0 < chunk < min(n, cap) or any(
+            row.get("fresh") != n or row.get("chunk") != chunk for row in record["rows"]):
+        return
+    required = case.slots
+    required += sum(row.get("fresh") == n for row in record.get("warmup", []))
+    if plans.count((str(n), str(chunk), str(stages(case)))) == required:
+        evidence["--prefill-pipe"] = "1"
+        evidence["pipe_chunk"] = chunk
+
+
 def observe_contention(case, record, logs):
-    # Neither successful startup nor configuration logs establish timed activity.
-    record["effective"] = {}
-    record["unverified"] = sorted(case.contention)
+    """Positive evidence only. Keep unverifiable requests open, even on a successful run."""
+    info = record["info"]
+    evidence = {}
+    requested = case.contention
+    if "--prefill-pipe" in requested:
+        observe_pipe(case, record, logs, evidence)
+    rows = record["rows"]
+    if requested.keys() & {"STRATA_KV_MAIN_OFF", "STRATA_KV_RING_OFF"}:
+        modes = re.findall(r"strata mtp: target K/V \S+, draft K/V \S+ \(mode (\d+)\)", logs)
+        evidence["draft_modes"] = modes
+        evidence["draft_fallback"] = "strata mtp: no pinned RAM left" in logs
+        # mtp.cpp loads one solo drafter plus each batch drafter. The default
+        # 32768-token window needs spare rows beyond the attention window.
+        count = 1 + (case.slots if case.slots > 1 else 0)
+        if case.context >= 65536 and not evidence["draft_fallback"]:
+            if modes == ["2"] * count and info.get("kv_resident") == "0":
+                evidence["STRATA_KV_MAIN_OFF"] = "1"
+            if modes == ["0"] * count and int(info.get("kv_resident", 0)) > 0:
+                evidence["STRATA_KV_RING_OFF"] = "1"
+    if "--resident-experts" in requested:
+        evidence["resident_fallback"] = "resident RAM mode does not fit" in logs
+        if ("strata generate: resident RAM mode:" in logs and not evidence["resident_fallback"]
+                and len(rows) == case.slots and all(r.get("expert_file_reads") == 0 for r in rows)
+                and any(r.get("expert_ram_reads", 0) > 0 for r in rows)):
+            evidence["--resident-experts"] = True
+    if "STRATA_SPLIT_OVERLAP" in requested and "one hand-off per window" in logs:
+        # verify.cpp skips the handoff flags while recording batch graphs.
+        evidence["announced_overlap"] = "(overlapped: STRATA_SPLIT_OVERLAP=1)" in logs
+    if "--ple-io" in requested:
+        if "PLE table locked in RAM (--ple-io ram)" in logs and "PLE table lock given back" not in logs:
+            evidence["--ple-io"] = "ram"
+        elif "PLE direct read probe:" in logs and "PLE on, table" in logs:
+            evidence["--ple-io"] = "direct"
+    if "--expert-cache" in requested and info.get("expert_slots_primary"):
+        evidence["primary_slots"] = int(info["expert_slots_primary"])
+        if requested["--expert-cache"] != "auto" and any(r.get("expert_hits", 0) > 0 for r in rows):
+            evidence["--expert-cache"] = info["expert_slots_primary"]
+    # Startup counts prove allocation only. DONE offload combines remote
+    # execution and PCIe reads and cannot identify an individual device.
+    for index, helper in enumerate(HELPERS, stages(case)):
+        if helper in requested:
+            match = re.search(rf"CUDA{index}: ([1-9]\d*) additional experts,", logs)
+            if match:
+                evidence[helper + "_slots"] = int(match[1])
+    if "--peer-device" in requested:
+        match = re.search(r"peer GPU 1: ([1-9]\d*) experts,", logs)
+        if match:
+            evidence["peer_slots"] = int(match[1])
+    if "STRATA_PREFILL_LAYER_MAJOR" in requested:
+        prompts = re.findall(r"strata prefill: layer-major \(layers (\d+)\.\.\d+\): (\d+) tokens", logs)
+        if prompts:
+            evidence["lm_prompts"] = len(prompts)
+            starts = ["0"] + (case.split.split(",") if case.split else [])
+            if (all(prompts.count((start, str(case.prompt))) >= case.slots * (1 + int(case.mode != "cold"))
+                    for start in starts)
+                    and "layer-major off" not in logs and "layer-major still off" not in logs):
+                evidence["STRATA_PREFILL_LAYER_MAJOR"] = "1"
+    if "STRATA_PREFILL_STREAM_MIN" in requested and "stream_all_min" in info:
+        evidence["announced_stream_min"] = int(info["stream_all_min"])
+    if ("--mmap-experts" in requested and "--resident-experts" not in requested and
+            "strata generate: experts via mmap (" in logs and "resident RAM mode:" not in logs
+            and any(r.get("experts_streamed", 0) > 0 for r in rows)):
+        evidence["--mmap-experts"] = True
+    if "STRATA_SPLIT_RING" in requested:
+        match = re.search(r"streamed ring (\d+) slots", logs)
+        if match:
+            # This is the planning override. Both the short staged walk and
+            # actual ring transfers increment experts_streamed.
+            evidence["announced_split_ring"] = int(match[1])
+    if record["kv"].startswith("kvarn"):
+        if "STRATA_KV_HOST_REGISTER" in requested and "host copy is pinned with cudaHostRegister" in logs:
+            # This diagnostic is emitted only once even for a mixed set of allocations.
+            evidence["host_register_seen"] = True
+        deltas = record.get("kv_delta", [])
+        for key, metric in (("STRATA_KV_HOST_DMA", "writeback_bytes"),
+                            ("STRATA_KV_PREFETCH", "prefetches")):
+            if key in requested and deltas and all(d.get(metric) is not None for d in deltas):
+                if sum(d[metric] for d in deltas):
+                    evidence[key] = "1"
+    record["effective"] = evidence
+    record["unverified"] = sorted(k for k, value in requested.items() if evidence.get(k) != value)
 
 
 def command(profile, case, kv):
@@ -817,10 +927,11 @@ def qualify(case, records):
                     return dict(status="incomplete", error="unmatched automatic placement")
     if case.legacy or case.rounds < 40:
         return {"status": "smoke"}
-    if case.contention:
-        return dict(status="incomplete", error="unverified contention mode")
     for kv, group in records.items():
         for i, record in enumerate(group):
+            if case.contention and (not record.get("rows") or record.get("unverified") != [] or any(
+                    record.get("effective", {}).get(k) != v for k, v in case.contention.items())):
+                return dict(status="incomplete", error=f"unverified contention mode for {kv} in round {i}")
             deltas = record.get("kv_delta")
             if not deltas or any(d.get(key) is None for d in deltas for key in TRANSFER_COUNTERS):
                 return dict(status="incomplete", error=f"missing KV transfer counters for {kv} in round {i}")
