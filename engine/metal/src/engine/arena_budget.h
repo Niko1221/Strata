@@ -45,6 +45,7 @@ struct ArenaMem {
     double arena_gb = -1;     // STRATA_METAL_ARENA_GB (< 0: unset)
     double leave_share = -1;  // STRATA_METAL_LEAVE_SHARE: the share of the RAM a big Mac leaves to macOS (< 0: kLeaveShare)
     bool from_avail = false;  // STRATA_METAL_ARENA_FROM_AVAIL=1: a Mac under kBigMac plans from the free memory too (the old rule)
+    bool elastic = false;     // the arena follows memory (STRATA_METAL_ARENA_ELASTIC): only its live part is held
 };
 
 constexpr double kGB = 1e9;
@@ -113,6 +114,10 @@ inline double arena_ple_reserve(const ArenaMem& m) { return m.ple_mapped > 0 ? m
 inline double arena_budget(const ArenaMem& m) {
     if (m.arena_gb >= 0) return m.arena_gb * kGB;
     const double gpu = m.working_set - footprint_base(m) - 1.0 * kGB;
+    // An elastic arena holds only what free memory allows at each moment (mem_spare, which also keeps macOS's file-cache
+    // floor: that moves, 6-23 GB on a 64 GB Mac), so its plan is the RAM less what macOS needs (arena_keep) and the
+    // engine's other memory: the whole model when that fits
+    if (m.elastic) return std::max(1.0 * kGB, std::min(gpu, m.phys - arena_keep(m) - footprint_base(m) - arena_ple_reserve(m)));
     const double foot = footprint_cap(m) - footprint_base(m) - arena_ple_reserve(m);   // the whole footprint under the cap
     // A Mac under kBigMac plans from the footprint cap alone (#7849: 'available now' moves 4.8-14 GB run to run with the file cache of the
     // model's own pages, and a 32 GB M1 Max planned 4.84 GB of a 19.2 GB cap: decode 13.5 tok/s against 41.3 with every expert resident).  The
