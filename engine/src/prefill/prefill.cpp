@@ -4,6 +4,7 @@
 #endif
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/prefill/prefill.hpp"
+#include "strata/kernels/kv_bench.hpp"
 #include "strata/core/tap_plan.hpp"
 #include "strata/prefill/lm_walk_rule.hpp"
 #include "strata/prefill/copy_events.hpp"
@@ -4619,6 +4620,7 @@ struct KvaTap {
 
 bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
     err.clear();
+    auto* bench = strata::kernels::kv_bench_enabled() ? &activity_ : nullptr;
     // force_chunk is for this run only: taken before any early return can leave it to the next one
     const int64_t forced = hand_in_ == nullptr ? std::exchange(force_chunk_, 0) : 0;
     const bool forced_single = force_single_, forced_planned = force_planned_;
@@ -5070,6 +5072,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     return false;
                 }
                 kv_pending = ordinal;
+                if (bench) ++bench->prefetch_calls;
                 ++kv_prefetches;
                 break;
             }
@@ -5921,6 +5924,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // KV streaming: this layer's cells [0, p0) come in from the host copy to the staging pool, and the
                     // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks
                     const bool staged = st.kv_mode == 1 && !st.extended;
+                    if (bench && staged && p0 > 0) {
+#ifdef STRATA_WITH_LOOP
+                        if (!loop_on)
+#endif
+                            ++bench->prefetch_eligible;
+                    }
                     if (staged) {
                         pt.mark(kPfKvStage, cs);
                         if (kv_pending == qsa_index) {
@@ -5929,6 +5938,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 return false;
                             }
                             kv_pending = -1;
+                            if (bench) ++bench->prefetch_joined;
                         } else strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
                                                             core::qsa_kv_format(st),
                                                             (p0 + s.page_size - 1) / s.page_size, s, m.cs);
@@ -5947,6 +5957,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     static const bool kv_host_dma = core::kv_host_dma_on(std::getenv("STRATA_KV_HOST_DMA"), true);
 #endif
                     const bool host_by_dma = core::kv_host_dma_use(kv_host_dma, staged, m.stage.present());
+                    if (bench && staged && st.host.present()) {
+                        if (host_by_dma && !st.kv_hybrid) ++bench->dma_writes;
+                        else ++bench->kernel_writes;
+                    }
                     const strata::kernels::KvHostPools* host_w = host_by_dma ? nullptr : &st.host;
                     const bool kvarn = st.extended && strata::kernels::kv_ext_group_size(st.extended->binding);
                     if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
@@ -5983,7 +5997,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
 #if defined(STRATA_HAS_KV_EXT)
                     ExtendedPrompt extended;
+                    const auto prior_dma = bench && st.extended ? st.extended->writeback_bytes : 0;
                     if (!extended.prepare(st, m, p0, T, m.cs, err)) return false;
+                    if (bench && extended.stage.groups) {
+                        if (st.extended->writeback_bytes != prior_dma) ++bench->dma_writes;
+                        else ++bench->kernel_writes;
+                    }
 #endif
                     if (staged) pf_step("reading the prompt (batched, step sync): the K/V append at layer", l);
 #if defined(STRATA_HAS_KV_EXT)
@@ -6253,9 +6272,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // queries a batch in the same scratch; any refusal or launch failure runs the loop below
 #if defined(STRATA_HAS_KV_EXT)
                     if (st.extended) {
+                        if (bench && st.kv_mode == 1 && p0 > 0) ++bench->prefetch_eligible;
                         if (defer_query && !extended.prefetch(st, m, T, m.cs, prepare_query, err)) return false;
+                        if (bench && extended.prefetched) ++bench->prefetch_calls;
                         if (extended.prefetched) ++kv_prefetches;
                         if (!extended.finish(st, m, T, s, m.cs, cs, pt, err)) return false;
+                        if (bench && extended.prefetched) ++bench->prefetch_joined;
                     } else
 #endif
                     if (!gated && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
@@ -6862,6 +6884,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 const int32_t c = m.cnt[(size_t) e];
                                 if (c > 0 && !m.pp->ps_flag.empty() && m.pp->ps_flag[(size_t) l * m.g->n_expert + e]) {   // peer-streamed
                                     on_peer[(size_t) e] = 2;
+                                    if (bench) bench->peer_stream_rows += c;
                                     rows_peer += c;
                                     continue;
                                 }
@@ -6870,6 +6893,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     continue;
                                 if (rows_peer + c > m.pp->cap_rows) { ++m.pp->over_cap; continue; }
                                 on_peer[(size_t) e] = 1;
+                                if (bench) bench->peer_cache_rows += c;
                                 rows_peer += c;
                             }
                             rows_local = T * K - rows_peer;
@@ -8023,6 +8047,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             stage_of[j] = sl;
                             stats_.ms_experts_host += ms_since(th);
                             ++stats_.experts_streamed;
+                            if (bench) ++bench->staged_copies;
                             return true;
                         };
                         // In the streamed walk an MMQ group is gathered in ONE launch, after ONE wait on its last
@@ -8901,6 +8926,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             }
         }
         if (!ple_land()) return false;   // a stage that ends before layer 1: the rows land anyway, the next gather starts
+
         if (issuer.joinable()) {
             issuer.join();
             stats_.ms_experts_host += iss_ms;
@@ -8917,10 +8943,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                              (long long) iss_waits, (long long) iss_dedup);
         }
 #ifdef STRATA_WITH_LOOP
-        if (cyc_vis_ == nullptr || cyc_vis_->owner_first) stats_.tokens += T;
+        const bool first_visit = cyc_vis_ == nullptr || cyc_vis_->owner_first;
 #else
-        stats_.tokens += T;
+        constexpr bool first_visit = true;
 #endif
+        if (first_visit) stats_.tokens += T;
+        if (bench) bench->chunk(T, issued + iss_streamed, m.ring, first_visit);
         core::progress_at("reading the prompt (batched): finishing the chunk from token", p0);
         pt.mark(kPfStart, cs);
 #ifdef STRATA_WITH_LOOP
@@ -8936,6 +8964,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 return false;
             }
             if (!core::session_extended_kv_ok(ss, err)) return false;
+            if (bench) ++bench->hand_host;
             if (cyc_vis_->owner_last) {
 #if defined(STRATA_HAVE_DFLASH2)
                 if (tap_rows > 0 && on_taps && !on_taps(tap_dev_, tap_rows, p0 + tap_t0, err)) return false;
@@ -8975,6 +9004,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 for (int i = 0; ok && i < hp; ++i) {
                     int64_t r0 = 0, nr = 0;
                     handoff_piece(T, hp, i, r0, nr);
+                    if (bench && nr > 0) ++bench->hand_pieces;
                     if (nr > 0)
                         ok = cudaMemcpyAsync(h + (size_t) r0 * D, m.R + (size_t) r0 * D, (size_t) nr * D * 4,
                                              cudaMemcpyDeviceToHost, m.cs) == cudaSuccess;
@@ -9024,8 +9054,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     return false;
                 }
                 next_->hand_in_ = next_->impl_->R;
+                if (bench) ++bench->hand_peer;
             } else {
                 next_->hand_in_ = h;
+                if (bench) {
+                    ++bench->hand_host;
+                    if (hp > 0) ++bench->hand_piped;
+                }
             }
             next_->hand_ev_ = hp > 0 ? static_cast<const void*>(m.hand_ev[hand_buf_])
                                      : (p2p_stage ? static_cast<const void*>(&m.p2p_ev) : nullptr);
@@ -9669,6 +9704,7 @@ bool Prefill::run_multi(const std::vector<Seg>& segs, std::string& err) {
 }
 
 bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<LmSub>* given_super, std::string& err) {
+    auto* bench = strata::kernels::kv_bench_enabled() ? &activity_ : nullptr;
     err.clear();
     Impl& m = *impl_;
     const core::OnDevice on_device(m.device);
@@ -10059,6 +10095,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             stage_of[u] = sl;
             stats_.ms_experts_host += ms_since(tq);
             ++stats_.experts_streamed;
+            if (bench) ++bench->layer_major_copies;
             ++lm_streamed;
             lm_bytes += (uint64_t) lay.blob_bytes(l);
             return true;
@@ -10410,6 +10447,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     // the per-layer download) once the next stage has finished the previous super-chunk
                     stats_.tokens += T;
                     ++stats_.chunks;
+                    if (bench) {
+                        bench->chunk(T);
+                        ++bench->hand_host;
+                    }
                     if (c == 0 && next_run_.valid() && !next_run_.get()) { err = next_err_; return false; }
                     cudaEventRecord(lb.ev_done[c & 1], cs);
                     cudaStreamWaitEvent(m.copy, lb.ev_done[c & 1], 0);
@@ -10425,6 +10466,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     // ---- the final rows of this sub-chunk: reported in order, as run_impl's chunks are
                     stats_.tokens += T;
                     ++stats_.chunks;
+                    if (bench) bench->chunk(T);
                     if (const char* dump = std::getenv("STRATA_PREFILL_DUMP_R")) {   // debug: run_impl's dump format
                         cudaStreamSynchronize(cs);
                         if (std::FILE* f = std::fopen(dump, c0 == 0 ? "wb" : "ab")) {
@@ -10629,6 +10671,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         static const bool kv_host_dma = core::kv_host_dma_on(std::getenv("STRATA_KV_HOST_DMA"), true);
 #endif
                         const bool host_by_dma = core::kv_host_dma_use(kv_host_dma, staged, m.stage.present());
+                        if (bench && staged && st.host.present()) {
+                            if (host_by_dma && !st.kv_hybrid) ++bench->dma_writes;
+                            else ++bench->kernel_writes;
+                        }
                         const strata::kernels::KvHostPools* host_w = host_by_dma ? nullptr : &st.host;
                         const bool kvarn = st.extended && strata::kernels::kv_ext_group_size(st.extended->binding);
                         if (st.kv_hybrid) {
@@ -10666,7 +10712,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         pt.mark(kPfQsaPrep, cs);
 #if defined(STRATA_HAS_KV_EXT)
                         ExtendedPrompt extended;
+                        const auto prior_dma = bench && st.extended ? st.extended->writeback_bytes : 0;
                         if (!extended.prepare(st, m, p0, T, cs, err)) return false;
+                        if (bench && extended.stage.groups) {
+                            if (st.extended->writeback_bytes != prior_dma) ++bench->dma_writes;
+                            else ++bench->kernel_writes;
+                        }
 #endif
 #if defined(STRATA_HAS_KV_EXT)
                         const bool rotate_query = st.extended && st.kv_rot && kHeadDim == 256;
@@ -10733,8 +10784,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                                                                         m.Qf, m.attn_h, ZV, T, cs);
 #if defined(STRATA_HAS_KV_EXT)
                         if (st.extended) {
+                            if (bench && st.kv_mode == 1 && p0 > 0) ++bench->prefetch_eligible;
                             if (defer_query && !extended.prefetch(st, m, T, cs, prepare_query, err)) return false;
+                            if (bench && extended.prefetched) ++bench->prefetch_calls;
                             if (!extended.finish(st, m, T, s, cs, cs, pt, err)) return false;
+                            if (bench && extended.prefetched) ++bench->prefetch_joined;
                         } else
 #endif
                         if (!gated && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
