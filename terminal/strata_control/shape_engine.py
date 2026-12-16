@@ -239,6 +239,51 @@ def status(components: Path | None = None) -> list[dict]:
     return rows
 
 
+def _probe_env(exe: Path) -> dict:
+    from strata_control.childenv import quiet_crash_env
+    env = quiet_crash_env(dict(os.environ))                  # no debugger when a program of the package crashes in the test (strata_control/childenv.py)
+    var = "PATH" if sys.platform == "win32" else ("DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH")
+    dirs = [d for d in ec.package_lib_dirs(Path(exe).parent) if Path(d).is_dir()]
+    if dirs:
+        env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
+    return env
+
+
+def qwen4_kv_capabilities(components: Path | None = None) -> dict:
+    """Ask the verified installed GGUF engine, never an executable from a run config."""
+    import json
+    import subprocess
+    from strata_control import qwen4_family
+
+    try:
+        engine = find(qwen4_family.SHAPE, components, full=True)
+        if engine.backend != "cuda":
+            raise ValueError("Extended KV requires the CUDA Qwen4 GGUF engine.")
+        exe = engine.exe.resolve()
+        result = subprocess.run([str(exe), "--kv-capabilities"], cwd=exe.parent, env=_probe_env(exe),
+                                timeout=10, text=True, capture_output=True, check=True)
+        caps = json.loads(result.stdout)
+    except subprocess.TimeoutExpired:
+        raise ValueError("The Qwen4 engine timed out reporting KV capabilities.") from None
+    except (ec.EngineMissing, ec.ComponentProblem, OSError, subprocess.SubprocessError, UnicodeError, json.JSONDecodeError, RecursionError):
+        raise ValueError("Could not verify extended KV support. Install a Qwen4 GGUF CUDA engine with --kv-capabilities support.") from None
+
+    def formats(items) -> bool:
+        return isinstance(items, list) and bool(items) and all(isinstance(s, str) and re.fullmatch(r"[a-z0-9_]+", s) for s in items)
+
+    if (not isinstance(caps, dict) or type(caps.get("version")) is not int or caps["version"] != 1
+            or not formats(caps.get("formats")) or not isinstance(caps.get("pairs", []), list)
+            or not all(isinstance(p, str) and re.fullmatch(r"[2-8]/[2-8]", p) for p in caps.get("pairs", []))
+            or not isinstance(caps.get("routes", []), list)):
+        raise ValueError("The Qwen4 engine did not return valid version 1 KV capabilities.")
+    for route in caps.get("routes", []):
+        if (not isinstance(route, dict) or not formats(route.get("formats"))
+                or not set(route["formats"]).issubset(caps["formats"])
+                or any(type(route[k]) is not bool for k in ("streaming", "batch", "split", "mtp", "pipeline_windows") if k in route)):
+            raise ValueError("The Qwen4 engine reported an invalid KV route.")
+    return caps
+
+
 # ---------------------------------------------------------------------------------------------- fetching from the signed feed
 
 def _test_start(exe: Path, timeout: float = 120.0, shape: str | None = None) -> tuple[bool, str]:
@@ -246,12 +291,7 @@ def _test_start(exe: Path, timeout: float = 120.0, shape: str | None = None) -> 
     library path first, as the start path does. With `shape`, ``strata --geometry`` (engine 0.2.13 and later) must name that shape: an engine compiled for another geometry than
     the signed manifest says is refused here, not at its first load, and so is one that cannot answer the flag (NO_SHAPE_ANSWER, owner 11-09)."""
     import subprocess
-    from strata_control.childenv import quiet_crash_env
-    env = quiet_crash_env(dict(os.environ))                  # no debugger when a program of the package crashes in the test (strata_control/childenv.py)
-    var = "PATH" if sys.platform == "win32" else ("DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH")
-    dirs = [d for d in ec.package_lib_dirs(Path(exe).parent) if Path(d).is_dir()]
-    if dirs:
-        env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
+    env = _probe_env(exe)
     try:
         done = subprocess.run([str(exe), "--version"], capture_output=True, text=True, errors="replace", timeout=timeout, cwd=str(Path(exe).parent), env=env)
     except (OSError, subprocess.SubprocessError) as exc:

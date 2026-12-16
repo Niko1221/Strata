@@ -336,8 +336,7 @@ def _check_kv_route(caps: dict, s: S.LaunchSettings, cfg: dict | None = None, *,
     For new combinations, one route must cover every requested feature together."""
     from strata_control import qwen4_family, user_args
     kv = s.kv or "int8"
-    if (not isinstance(caps, dict) or type(caps.get("version")) is not int or caps["version"] != 1
-            or not isinstance(caps.get("formats"), list) or kv not in caps["formats"]):
+    if kv not in caps["formats"]:
         raise LaunchError(f"This engine did not advertise extended KV support for {kv}.", code=2)
     required = []
     if S.kv_streaming(s):
@@ -1566,26 +1565,12 @@ class Runner:
 
     def check_extended_kv_engine(self) -> None:
         """A released engine can have the same version but no extended cache kernels."""
-        from strata_control import engine_component as ec, qwen4_family as q4, shape_engine
+        from strata_control import shape_engine
         try:
             S.extended_kv_bytes(self.s)
+            caps = shape_engine.qwen4_kv_capabilities(Path(self.components_dir) if self.components_dir else None)
         except ValueError as exc:
             raise LaunchError(str(exc), code=2) from None
-        root = Path(self.components_dir) if self.components_dir else None
-        try:
-            engine = shape_engine.find(q4.SHAPE, root, full=True)
-            if engine.backend != "cuda":
-                raise LaunchError("Extended KV requires the CUDA Qwen4 GGUF engine.", code=2)
-            exe = engine.exe.resolve()
-            env = os.environ.copy()
-            key = "PATH" if WINDOWS else "LD_LIBRARY_PATH"
-            env[key] = os.pathsep.join(ec.package_lib_dirs(exe.parent) + ([env[key]] if env.get(key) else []))
-            result = subprocess.run([str(exe), "--kv-capabilities"], cwd=exe.parent, env=env, timeout=10,
-                                    text=True, errors="replace", capture_output=True, check=True)
-            caps = json.loads(result.stdout)
-        except (ec.EngineMissing, OSError, subprocess.SubprocessError, ValueError):
-            raise LaunchError("Could not verify extended KV support.",
-                              "Install a Qwen4 GGUF CUDA engine with --kv-capabilities support.", 2) from None
         _check_kv_route(caps, self.s)
         self._extended_kv_caps = caps
         self.emit("engine", f"Installed Qwen4 CUDA engine supports {self.s.kv or 'int8'}.", 100)
