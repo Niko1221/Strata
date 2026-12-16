@@ -2176,7 +2176,13 @@ bool query_swizzle_gfx906_device() {
             (void) hipGetLastError();
             return false;
         }
-        cached_supported = gfx_arch_is(prop.gcnArchName, "gfx906") && prop.warpSize == 64;
+        // gfx803 (Polaris / RX 570-590) port: the requirement here is a 64-lane wavefront with int8 KV
+        // pools, not the gfx906 name - the kernel is instantiated for gfx803 in this build, and Polaris
+        // shares every relevant trait with gfx906 (wave64, no WMMA, no packed byte arithmetic). The
+        // swizzle and REDUCE12 variants were written for exactly this shape (docs/AMD_HIP.md: "compiled
+        // only into this build"). Measured on 2x RX 580: see memory/RESULTS.md.
+        cached_supported = (gfx_arch_is(prop.gcnArchName, "gfx906") ||
+                            gfx_arch_is(prop.gcnArchName, "gfx803")) && prop.warpSize == 64;
         cached_device = device;
     }
     return cached_supported;
