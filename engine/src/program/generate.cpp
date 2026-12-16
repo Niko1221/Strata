@@ -8788,6 +8788,7 @@ int main(int argc, char** argv) {
     // held all 48 layers' state whatever layers it ran, which is the same disease the chunked-QSA-prefill PR
     // fixed in llama.cpp: allocation sized by the whole model instead of the device's own work.
     std::vector<std::shared_ptr<strata::core::SharedKvArena>> shared_kv_arenas;
+    uint64_t kqp_dev0_vram_bytes = 0;
     {
         const strata::core::OnDevice on0(primary_device);   // STRATA_PRIMARY_DEVICE (upstream: a literal 0)
         const int64_t hi0 = multi_gpu ? split_at[0] : -1;
@@ -8814,9 +8815,28 @@ int main(int argc, char** argv) {
         // per GPU stage across main_ss and all --batch slots (0-ULP paged indirection + CoW prefix sharing).
         // Under STRATA_KQP_R9700 / STRATA_KQP_STRIX with --batch >= 4, default ON (unless explicitly set to 0)
         // and size the shared KV pool to >= batch * 512 cells so C32/C64 fit cleanly without --kv-grow.
-        const bool kqp_skv_default = strata::core::kqp_amd_batch() && o.batch >= 4 &&
-                                     !(std::getenv("STRATA_SHARED_KV_POOL") != nullptr &&
-                                       std::getenv("STRATA_SHARED_KV_POOL")[0] == '0');
+        // Under STRATA_KQP_PARALLEL=1 on <=26 GiB CUDA GPUs (RTX 4090/3090/5080/5060Ti) with --batch >= 8,
+        // default ON at 1x max_context (0 GiB incremental KV above main_ss vs 1.25-2.50 GiB of per-slot 2 MiB VMM granules)
+        // so all 10,240/10,240 Q4_K_S experts remain VRAM-resident at C32/C64 on 24 GB cards (and more on 16 GB).
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+        {
+            cudaDeviceProp dp{};
+            if (cudaGetDeviceProperties(&dp, primary_device) == cudaSuccess)
+                kqp_dev0_vram_bytes = static_cast<uint64_t>(dp.totalGlobalMem);
+            else
+                (void) cudaGetLastError();
+        }
+#endif
+        const bool kqp_cuda_24gb_skv = strata::core::kqp_parallel_active() && !multi_gpu && o.serve && o.batch >= 8 &&
+                                       kqp_dev0_vram_bytes > 0 && kqp_dev0_vram_bytes <= (26ULL << 30) &&
+                                       (std::getenv("STRATA_SHARED_KV_POOL") == nullptr || std::getenv("STRATA_SHARED_KV_POOL")[0] == '\0') &&
+                                       (std::getenv("STRATA_SLOT_KV_ELASTIC") == nullptr || std::getenv("STRATA_SLOT_KV_ELASTIC")[0] == '\0') &&
+                                       (std::getenv("STRATA_KQP_PARALLEL_KV") == nullptr || std::getenv("STRATA_KQP_PARALLEL_KV")[0] == '\0' ||
+                                        std::strcmp(std::getenv("STRATA_KQP_PARALLEL_KV"), "shared") == 0);
+        const bool kqp_skv_default = (strata::core::kqp_amd_batch() && o.batch >= 4 &&
+                                      !(std::getenv("STRATA_SHARED_KV_POOL") != nullptr &&
+                                        std::getenv("STRATA_SHARED_KV_POOL")[0] == '0')) ||
+                                     kqp_cuda_24gb_skv;
         const bool shared_kv_want = (strata::core::shared_kv_pool_enabled() || kqp_skv_default) && o.serve && o.batch >= 2 &&
                                     o.kv_resident <= 0 && !strata::core::qsa_kv_elastic() && !split_same &&
                                     g.n_qsa_layers() > 0;
@@ -8825,6 +8845,8 @@ int main(int argc, char** argv) {
             const int64_t env_cells = strata::core::shared_kv_pool_cells_env();
             if (env_cells > 0) {
                 shared_kv_cells = std::max<int64_t>(env_cells, o.max_context);
+            } else if (kqp_cuda_24gb_skv && !strata::core::shared_kv_pool_enabled()) {
+                shared_kv_cells = std::max<int64_t>(o.max_context, (int64_t) o.batch * 512);
             } else {
                 const int64_t mult = strata::core::prefix_cow_enabled() ? 2 : std::min<int64_t>(o.batch + 1, 4);
                 shared_kv_cells = std::min<int64_t>((int64_t) (o.batch + 1) * o.max_context, o.max_context * mult);
@@ -20771,12 +20793,17 @@ int main(int argc, char** argv) {
             auto kqp_snap_extra = [&](int nact) -> int {
                 if (!strata::core::kqp_parallel_spec_batch() || batch_df2 || !kqp_ring_batch_mtp || nact <= 0 || skv_no_drafts)
                     return 0;
+                // On <=26 GiB CUDA GPUs (RTX 4090/3090/5080/5060Ti), multi-slot MTP emit dominates at C>=16;
+                // keep C>=16 plain unless STRATA_KQP_SPEC_BATCH=2/force.
+                if (kqp_dev0_vram_bytes > 0 && kqp_dev0_vram_bytes <= (26ULL << 30) && nact >= 16 &&
+                    !strata::core::kqp_parallel_spec_batch_force())
+                    return 0;
                 const int raw = win_cap / nact;
                 int e = (raw >= 4) ? 3 : (raw >= 2 ? 1 : 0);
                 if (!strata::core::kqp_parallel_spec_batch_force() && kqp_spec_obs >= 5) {
                     const bool probe_wake = (kqp_spec_backoff_wins >= 32);
                     if (probe_wake) return e;
-                    const double min_e1 = (nact > 32) ? (strata::core::kqp_parallel_fast() ? 0.65 : 0.80) : 0.42;
+                    const double min_e1 = (nact > 32) ? (strata::core::kqp_parallel_fast() ? 0.65 : 0.72) : 0.42;
                     if (e == 1 && kqp_spec_acc_ema < min_e1) e = 0;
                     else if (e == 3) {
                         if (kqp_spec_acc_ema < 0.12) e = 0;
@@ -27032,10 +27059,13 @@ int main(int argc, char** argv) {
                         if (batch_mtp && !batch_df2 && !admitted_idx.empty()) {
                             int active_after = 0;
                             for (size_t bi = 0; bi < bs.size(); ++bi) if (bs[bi].active) ++active_after;
+                            const bool kqp_init_24gb_skip = kqp_dev0_vram_bytes > 0 && kqp_dev0_vram_bytes <= (26ULL << 30) &&
+                                                            active_after >= 16 && !strata::core::kqp_parallel_spec_batch_force();
                             const int raw_init = batch_max_t() / std::max(active_after, 1);
-                            const int init_extra = kqp_ring_batch_mtp
-                                                       ? (raw_init >= 4 ? 3 : (raw_init >= 2 ? 1 : 0))
-                                                       : 1;
+                            const int init_extra = (kqp_ring_batch_mtp && kqp_init_24gb_skip) ? 0
+                                                   : (kqp_ring_batch_mtp
+                                                          ? (raw_init >= 4 ? 3 : (raw_init >= 2 ? 1 : 0))
+                                                          : 1);
                             const size_t r_stride = (size_t) g.hc * (size_t) g.n_embd;
                             std::vector<strata::core::MtpDrafter::BatchSlotDraft> init_items;
                             std::vector<int32_t> init_toks(admitted_idx.size());
