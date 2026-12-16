@@ -280,6 +280,8 @@ struct QsaState {
     float* cos_tab = nullptr;        ///< (max_cells, n_rot/2), built on the HOST in float64
     bool owns_rope = false;          ///< built the table above (not borrowed with share_rope): it releases it
     bool host_registered = false;   ///< host_cpu_base came from cudaHostRegister, not cudaHostAlloc
+    bool host_fallback = false;     ///< the first allocator failed and the other supplied the backing
+    bool draft_retry = false;       ///< MTP retried a failed streamed allocation with full residency
     float* sin_tab = nullptr;
 
     /// THE PER-TOKEN COUNTS, IN DEVICE MEMORY - the whole reason this layer can be a graph.  `qsa_step_fill`
@@ -306,6 +308,16 @@ struct QsaState {
 /// Startup rollback on a synchronized device, before destroying a partial draft or slot state.
 /// Only slots owning their RoPE table restore the main registration. Drafts borrow their table.
 bool qsa_discard_unpublished(QsaState& state, const QsaState* main, const ModelGeometry& g, int64_t max_cells);
+
+/// Physical page capacity and backing of one published state. Sum allocator
+/// counts across layers per owner so mixed fallback remains observable.
+struct QsaBacking {
+    int mode;                  ///< QsaState::kv_mode (2 is the MTP ring)
+    int64_t slot_cells;        ///< page-rounded capacity, including any guard cells
+    uint64_t host_bytes;
+    bool allocated, registered, fallback, draft_retry;
+};
+QsaBacking qsa_backing(const QsaState& st, const ModelGeometry& g);
 
 /// Plan v0.3 P7: the RoPE cos/sin table (max_cells x n_rot/2 x 2 floats, 64 MiB at 262K) is identical in every
 /// QSA layer. `with_rope = false` sizes a state that borrows it; `share_rope` points `st` at another state's table

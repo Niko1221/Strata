@@ -602,8 +602,9 @@ uint64_t g_kv_host_bytes = 0;
 // registered Portable|Mapped before any page is touched, which also leaves WSL's small cudaHostAlloc budget to the
 // staging buffers. Elsewhere cudaHostAlloc stays first. Either way the other method is the fallback when the first
 // is refused. STRATA_KV_HOST_REGISTER=1/0 forces registering first or cudaHostAlloc first. Save the method for slot rollback.
-uint8_t* kv_host_alloc(uint64_t bytes, [[maybe_unused]] bool records, bool& registered) {
+uint8_t* kv_host_alloc(uint64_t bytes, [[maybe_unused]] bool records, bool& registered, bool& fallback) {
     registered = false;
+    fallback = false;
     auto host_alloc = [](uint64_t n) -> uint8_t* {
         uint8_t* h = nullptr;
         if (strata::core::host_alloc_guarded((void**) &h, n, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) return h;
@@ -626,12 +627,14 @@ uint8_t* kv_host_alloc(uint64_t bytes, [[maybe_unused]] bool records, bool& regi
                 }();
                 (void) reported;
                 registered = true;
+                fallback = !register_first;
                 return static_cast<uint8_t*>(host);
             }
             (void) cudaGetLastError();
             _aligned_free(host);
         }
         if (!register_first) return nullptr;
+        fallback = true;
     }
 #endif
     return host_alloc(bytes);
@@ -659,9 +662,11 @@ uint8_t* kv_host_alloc(uint64_t bytes, [[maybe_unused]] bool records, bool& regi
     };
     if (register_first) {
         if (uint8_t* m = register_anon(bytes)) return m;
+        fallback = true;
         return host_alloc(bytes);
     }
     if (uint8_t* h = host_alloc(bytes)) return h;
+    fallback = true;
     return register_anon(bytes);
 #endif
 }
@@ -883,6 +888,12 @@ int64_t qsa_kv_resident_min() {
     return v;
 }
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
+
+QsaBacking qsa_backing(const QsaState& st, const ModelGeometry& g) {
+    const bool backed = st.host_cpu_base != nullptr;
+    return {st.kv_mode, st.n_slots * qsa_shapes(g).page_size, st.host_allocation_bytes,
+            backed && !st.host_registered, backed && st.host_registered, backed && st.host_fallback, st.draft_retry};
+}
 
 namespace {
 bool extended_layout(const strata::kernels::QsaShapes& s, int64_t max_cells,
@@ -1177,12 +1188,13 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.host_cpu_base = nullptr;
     st.host_device_base = nullptr;
     st.host_allocation_bytes = 0;
+    st.host_registered = st.host_fallback = st.draft_retry = false;
     if (p.mode != 0) {
         const uint64_t hrows = (uint64_t) pages * s.n_head_kv * s.page_size;
         const uint64_t bytes = records ? std::max<uint64_t>(256, 2 * st.extended->layout.record_plane_bytes)
                                        : (uint64_t) pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256;
         // Record ownership before alias lookup, which can itself fail.
-        uint8_t* h = kv_host_alloc(bytes, records, st.host_registered);
+        uint8_t* h = kv_host_alloc(bytes, records, st.host_registered, st.host_fallback);
         if (h) {
             st.host_cpu_base = h;
             st.host_allocation_bytes = (size_t) bytes;

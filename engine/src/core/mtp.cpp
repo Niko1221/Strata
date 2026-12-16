@@ -568,12 +568,14 @@ MtpDrafter::PrivateBytes MtpDrafter::private_bytes(const ModelGeometry& g, int64
 static bool init_draft_kv(const ModelGeometry& g, const QsaState& primary, int64_t ring,
                           void*& arena, QsaState& state, uint64_t& bytes, std::string& err) {
     const int64_t cells = primary.max_cells;
+    const int64_t initial_ring = ring;
     for (;;) {
         void* buf = nullptr;
         const auto size = qsa_state_bytes(g, cells, KvPoolRole::Draft, false, ring);
         if (cudaMalloc(&buf, size) != cudaSuccess) { err = "mtp: the K/V state does not fit"; return false; }
         QsaState attempt{};
         if (qsa_state_init(g, cells, buf, attempt, KvPoolRole::Draft, &primary, ring)) {
+            attempt.draft_retry = ring != initial_ring;
             state = std::move(attempt);
             arena = buf;
             bytes = size;
