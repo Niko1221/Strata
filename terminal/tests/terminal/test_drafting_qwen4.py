@@ -110,8 +110,15 @@ class Qwen4Dflash2PinAndOfferTests(unittest.TestCase):
                 self.assertFalse(drafting.qwen4_hardware_support("sycl", [arch], "qwen4-35b-a3b-compact", engine=q4_old, strata_tier=True).can_run, arch)
                 self.assertFalse(drafting.qwen4_hardware_support("sycl", [arch], "qwen4-35b-a3b-ud-q4_k_xl", engine=gguf_old, strata_tier=False).can_run, arch)
 
-            # Pre-Turing NVIDIA (V100 sm_70) and AMD/Metal backends are never offered
-            for be, arch in (("cuda", "sm_70"), ("cuda", "sm_61"), ("hip", "gfx1100"), ("hip", "gfx1201"), ("hip", "gfx1151"), ("metal", "apple")):
+            # 0.2.33: Pascal and Volta on the CUDA 12 engine (measured, QWEN4_OLD_NVIDIA_SM): offered by name; Pascal says slower, Volta tested
+            for arch, level in (("sm_60", "slower"), ("sm_61", "slower"), ("sm_70", "tested")):
+                sup_s = drafting.qwen4_hardware_support("cuda", [arch], "qwen4-35b-a3b-compact", engine=q4_new, strata_tier=True)
+                sup_g = drafting.qwen4_hardware_support("cuda", [arch], "qwen4-35b-a3b-ud-q4_k_xl", engine=gguf_new, strata_tier=False)
+                self.assertTrue(sup_s.can_run and sup_g.can_run, arch)
+                self.assertEqual((sup_s.level, sup_g.level), (level, level), arch)
+
+            # Older NVIDIA (Maxwell sm_52, Volta's Xavier sm_72) and AMD/Metal backends are not offered
+            for be, arch in (("cuda", "sm_52"), ("cuda", "sm_72"), ("hip", "gfx1100"), ("hip", "gfx1201"), ("hip", "gfx1151"), ("metal", "apple")):
                 self.assertFalse(drafting.qwen4_hardware_support(be, [arch], "qwen4-35b-a3b-compact", engine=q4_new, strata_tier=True).can_run, (be, arch))
                 self.assertFalse(drafting.qwen4_hardware_support(be, [arch], "qwen4-35b-a3b-ud-q4_k_xl", engine=gguf_new, strata_tier=False).can_run, (be, arch))
                 self.assertFalse(qwen4_family.dflash2_ready("Compact", be, [arch]), (be, arch))
@@ -392,8 +399,27 @@ class Qwen4Dflash2ReasonTests(unittest.TestCase):
         self.assertIn('return [str(arch).split(":")[0].lower()]', text)
 
     def test_the_real_gate_on_a_closed_card_gives_a_reason(self) -> None:
-        """Without mocks: an NVIDIA card below sm_75 is closed today (drafting.qwen4_cuda_arch_ok), so it gets the older-card line."""
-        self.assertEqual(qwen4_family.dflash2_reason("GSQ-RCO-Q4_K_S", "cuda", ["sm_61"]), qwen4_family.DF2_REASON_OLD_NVIDIA)
+        """Without mocks: an NVIDIA card below sm_75 that was not measured (Maxwell sm_52) is closed (drafting.qwen4_cuda_arch_ok), so it gets the older-card line."""
+        self.assertEqual(qwen4_family.dflash2_reason("GSQ-RCO-Q4_K_S", "cuda", ["sm_52"]), qwen4_family.DF2_REASON_OLD_NVIDIA)
+
+    def test_pascal_and_volta_by_name_only_auto_unchanged_and_the_pascal_note(self) -> None:
+        """0.2.33 gate (KQV measurement): DFlash2 by name on sm_60 / 61 / 70; Auto keeps what 0.2.32 chose (the MTP, or plain where qwen4_auto_plain says so); Pascal gets the slower note."""
+        for sm in ("sm_60", "sm_61", "sm_70"):
+            self.assertTrue(drafting.qwen4_cuda_arch_ok("cuda", [sm]), sm)
+            for model in ("qwen4-35b-a3b-gsq-rco-q4_k_s", "qwen4-35b-a3b-ud-q4_k_xl"):
+                self.assertEqual(drafting.choice_of("dflash2", model_name=model, backend="cuda", archs=[sm]), "dflash2", (sm, model))
+                self.assertEqual(drafting.choice_of("auto", model_name=model, backend="cuda", archs=[sm]), "mtp", (sm, model))
+                self.assertEqual(drafting.choice_of("mtp", model_name=model, backend="cuda", archs=[sm]), "mtp", (sm, model))
+        for sm in ("sm_52", "sm_72"):
+            self.assertFalse(drafting.qwen4_cuda_arch_ok("cuda", [sm]), sm)
+            self.assertEqual(drafting.choice_of("dflash2", model_name="qwen4-35b-a3b-gsq-rco-q4_k_s", backend="cuda", archs=[sm]), "mtp", sm)
+        with mock.patch.object(qwen4_family, "dflash2_ready", return_value=True):
+            self.assertEqual(qwen4_family.dflash2_hint("GSQ-RCO-Q4_K_S", "cuda", ["sm_61"]), qwen4_family.DF2_HINT_SLOWER)
+            self.assertEqual(qwen4_family.dflash2_hint("GSQ-RCO-Q4_K_S", "cuda", ["sm_60"]), qwen4_family.DF2_HINT_SLOWER)
+            for sm in ("sm_70", "sm_86", "sm_120"):
+                self.assertIsNone(qwen4_family.dflash2_hint("GSQ-RCO-Q4_K_S", "cuda", [sm]), sm)
+        with mock.patch.object(qwen4_family, "dflash2_ready", return_value=False):
+            self.assertIsNone(qwen4_family.dflash2_hint("GSQ-RCO-Q4_K_S", "cuda", ["sm_61"]), "a card that cannot run it has the reason, not the hint")
 
 
 if __name__ == "__main__":

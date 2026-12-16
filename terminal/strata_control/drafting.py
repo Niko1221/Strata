@@ -987,15 +987,22 @@ def qwen4_sm_number(archs: Any) -> int | None:
     return val
 
 
+#: 0.2.33 (owner: everyone can select DFlash2): Pascal and Volta run Qwen4 DFlash2 on the released CUDA 12 engine (its kernels' dp4a / scalar paths below sm_80).
+#: Measured by lane QUANTS (KQV, QUANTS-RESULTS.md "DFlash2 on Pascal / Volta"): Tesla P40 (sm_61) and V100 (sm_70), GSQ-RCO-Q4_K_S, greedy ids identical to MTP
+#: and to plain decoding on six cases, 391 and the picture right, no OOM at 131072. Speed against MTP: P40 -16% (d16k -24%), V100 +3% short / -8% d16k.
+#: Opened for DFlash2 chosen by name only: Auto stays the MTP on every Qwen4 card (choice_of), so nothing a 0.2.32 Auto start runs changes.
+QWEN4_OLD_NVIDIA_SM = (60, 61, 70)
+
+
 def qwen4_cuda_arch_ok(backend: str | None, archs: Any = None) -> bool:
-    """Qwen4 DFlash2 CUDA architecture gate: NVIDIA CUDA sm_75+ (Turing, Ampere, Ada, Hopper, Blackwell, DGX Spark)."""
+    """Qwen4 DFlash2 CUDA architecture gate: NVIDIA CUDA sm_75+ (Turing, Ampere, Ada, Hopper, Blackwell, DGX Spark), and Pascal / Volta (QWEN4_OLD_NVIDIA_SM) on the CUDA 12 engine."""
     if str(backend or "").strip().lower() != "cuda":
         return False
     first = first_arch(archs)
     if not first:
         return True
     sm = qwen4_sm_number(archs)
-    return sm is not None and sm >= 75
+    return sm is not None and (sm >= 75 or sm in QWEN4_OLD_NVIDIA_SM)
 
 
 def qwen4_arch_ok(backend: str | None, archs: Any = None) -> bool:
@@ -1075,8 +1082,8 @@ def installed_qwen4_engine_exe(model_name: str | None = None, backend: str | Non
 
 #: Per-SM support level for Qwen4 DFlash2 on NVIDIA (measured 5-pair interleaved A/Bs against MTP default across
 #: sm_120 RTX PRO 6000 / RTX 5090 / RTX 5080, sm_89 RTX 4090, and sm_86 RTX 3060 12 GB).
-QWEN4_TESTED_ARCHS = {"sm_120", "sm_89", "sm_86"}
-QWEN4_SLOWER_ARCHS: set[str] = set()
+QWEN4_TESTED_ARCHS = {"sm_120", "sm_89", "sm_86", "sm_70"}      # sm_70 (V100, 0.2.33 KQV): +3% short, -8% at 16K: faster on some text, slower on other
+QWEN4_SLOWER_ARCHS: set[str] = {"sm_60", "sm_61"}                # Pascal (P40, 0.2.33 KQV): -16% after 4K, -24% at 16K against MTP
 QWEN4_GGUF_WINDOW = 6
 QWEN4_GGUF_CONF = 0.35
 QWEN4_STRATA_WINDOW = 5

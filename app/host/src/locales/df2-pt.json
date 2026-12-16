@@ -29,5 +29,6 @@
  "df28": "O DFlash2 ainda não está disponível no Mac.",
  "df29": "O DFlash2 ainda não foi testado em placas anteriores à série RTX 20.",
  "df30": "Este motor ainda não consegue executar o DFlash2; atualize o motor.",
- "df31": "O DFlash2 ainda não está disponível nesta placa."
+ "df31": "O DFlash2 ainda não está disponível nesta placa.",
+ "df32": "Nesta placa, o DFlash2 costuma ser mais lento do que o MTP."
 }

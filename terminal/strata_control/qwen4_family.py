@@ -1274,6 +1274,20 @@ def dflash2_reason(build, backend=None, archs=None, components=None) -> str | No
     return DF2_REASON_OTHER
 
 
+#: Where DFlash2 can be chosen but was measured slower than the MTP on this kind of card (drafting.QWEN4_SLOWER_ARCHS: Pascal, 0.2.33 KQV P40 -16% / -24% at 16K): the menu says so.
+DF2_HINT_SLOWER = "DFlash2 is usually slower than MTP on this card."
+
+
+def dflash2_hint(build, backend=None, archs=None, components=None) -> str | None:
+    """One line beside a DFlash2 entry that CAN be chosen here but was measured slower than the MTP on this class of card; None elsewhere (and where it cannot run: dflash2_reason says why)."""
+    if build not in ALL_BUILDS or str(backend or "cuda").strip().lower() != "cuda":
+        return None
+    from strata_control import drafting
+    if drafting.first_arch(archs) not in drafting.QWEN4_SLOWER_ARCHS:
+        return None
+    return DF2_HINT_SLOWER if dflash2_ready(build, backend, archs, components) else None
+
+
 def vision_ready(build, backend=None, *, env: dict | None = None, components=None) -> bool:
     """Does the engine read pictures for this build?  The GGUF build: yes (strata-vision with the mmproj); a .strata tier on a Mac or main `strata`: yes (Vision.strata converted to the mmproj);
     a .strata tier on the standalone host: only with an engine that has it (strata_vision_ready: the table or the installed engine >= ENGINE_FEATURE_MIN["vision"])."""
