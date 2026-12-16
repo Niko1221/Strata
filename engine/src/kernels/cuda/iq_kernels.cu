@@ -18,7 +18,6 @@
 #include "strata/core/r9700_q4.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/sm75_series.hpp"
-#include "strata/core/pack_quant.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/nv8211.hpp"
 #include "strata/core/dispatch_stats.hpp"
@@ -8156,11 +8155,11 @@ int exp_mode() {
         // layout in windows of 4+ tokens (sm75_down_em below).  STRATA_SM75_EXP=0 keeps the CUDA layout.
         // (off unless STRATA_SM75_PERF=1; STRATA_SM75_EXP=0 / 1 forces it off / on)
         const bool turing = strata::sm75_switch("STRATA_SM75_EXP", major, minor);
-        // Turing's default inside the series is per pack: the grouped mode 8 for the i-quant packs
-        // (IQ2_XS / IQ3_XXS / IQ3_S; measured the fastest grouped layout there, +2.7% to +12.3% single-stream
-        // decode over mode 4) and mode 4 for Q2_0 (see the comment above).
-        const bool turing_m8 = turing && strata::core::native_pack_iquant();
-        per_dev[dev] = 1 + ((major == 7 && minor < 5 && sm70 != nullptr && std::atoi(sm70) != 0) || p100 || p40 || gb10 ? 8 : turing ? (turing_m8 ? 8 : 4) : kExpModeDefault);
+        // Turing's default inside the series is the grouped mode 8 for every native pack: measured the fastest
+        // grouped layout end-to-end there on the i-quant families (+2.7% to +12.3% single-stream decode over
+        // mode 4, bitwise equal) and on Q2_0 as well (8 slots x 262144, cold prefix: 168.9 vs 164.1 tok/s,
+        // +3.2% over the mode-4 default).
+        per_dev[dev] = 1 + ((major == 7 && minor < 5 && sm70 != nullptr && std::atoi(sm70) != 0) || p100 || p40 || gb10 ? 8 : turing ? 8 : kExpModeDefault);
     }
     return per_dev[dev] - 1;
 #endif
