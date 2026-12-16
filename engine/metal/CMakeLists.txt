@@ -97,10 +97,16 @@ endif()
 
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
+  # the harness pastes window.cpp's geometry block (MAXT = kWindowMaxT): build it with the engine's window (the cache entry is declared again below, next to strata_metal_host)
+  set(STRATA_WINDOW_MAX_T "8" CACHE STRING "rows of a Metal verify / batch window: 8, 16, 32, or 64")
+  set(_strata_pw_defines)
+  if(NOT STRATA_WINDOW_MAX_T STREQUAL "8")
+    set(_strata_pw_defines --define "STRATA_VERIFY_MAX_T=${STRATA_WINDOW_MAX_T}")
+  endif()
   add_test(NAME prompt_workspace_growth
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_prompt_workspace.py"
       --cxx "${CMAKE_OBJCXX_COMPILER}" --runtime "$<TARGET_FILE:mtl_rt>" --runtime-core "$<TARGET_FILE:mtl_rt_core>"
-      --build-dir "${CMAKE_BINARY_DIR}/prompt-workspace-test")
+      --build-dir "${CMAKE_BINARY_DIR}/prompt-workspace-test" ${_strata_pw_defines})
   set_tests_properties(prompt_workspace_growth PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
 endif()
 

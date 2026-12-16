@@ -969,8 +969,9 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     if (strata::core::kqp_metal_enabled()) {
         if (strata::core::kqp_metal_device_ok(cx_->device_name())) {
             kqp_metal_on_ = true;
-            std::fprintf(stderr, "strata metal: STRATA_KQP_METAL=1 active on %s (MAXT=%d, slot_cap=%d, exact=%d)\n",
-                         cx_->device_name().c_str(), MAXT, g_slot_cap, strata::core::kqp_metal_exact() ? 1 : 0);
+            std::fprintf(stderr, "strata metal: STRATA_KQP_METAL=1 active on %s (MAXT=%d, slot_cap=%d; every Metal KQP path is exact, "
+                                 "=1 and STRATA_KQP_METAL_EXACT=1 run the same)\n",
+                         cx_->device_name().c_str(), MAXT, g_slot_cap);
         } else {
             std::fprintf(stderr, "strata metal: STRATA_KQP_METAL=1 refused on unsupported device '%s' (keeping stock path)\n",
                          cx_->device_name().c_str());
