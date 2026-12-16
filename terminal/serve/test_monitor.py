@@ -257,9 +257,11 @@ class ConversationCacheCard(unittest.TestCase):
 
     SKIPS = [
         "strata serve: conversation cache: skip parking (12 tokens, below the 512 minimum ...)\n",
-        "strata serve: conversation cache: skip parking (snapshot 9000 MiB exceeds available budget)\n",
+        "strata serve: conversation cache: skip parking (snapshot 9000 MiB exceeds available budget); "
+        "live snapshot on SSD: saved\n",
         "strata serve: conversation cache: skip parking (physical RAM admission; need 4000 MiB plus 2560 MiB floor, "
-        "MemAvailable 5000 MiB; evicted 4, 0 still parked)\n",
+        "MemAvailable 5000 MiB; evicted 4, 0 still parked); "
+        "live snapshot on SSD: not saved: not enough RAM to stage the write\n",
         "strata serve: conversation cache: skip parking (physical RAM admission; need 4000 MiB plus 2560 MiB floor, "
         "MemAvailable 5000 MiB; evicted 1, 3 still parked; the last eviction gave no memory back, so the rest stay parked)\n",
         "strata serve: conversation cache: skip parking (RAM floor after capture: 2560 MiB needed, MemAvailable 2000 MiB)\n",
