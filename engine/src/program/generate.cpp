@@ -88,6 +88,7 @@
 #include "strata/prefill/moe_fp4_tc.hpp"
 #include "strata/quant/nvfp4_recipe.hpp"
 #include "strata/kernels/gfx_arch.hpp"
+#include "strata/kernels/q4_photon_post_l2.hpp"
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/kernels/cpu/card_node.hpp"
@@ -130,6 +131,7 @@
 #include "strata/prefill/kva.hpp"
 #include "strata/prefill/kva_floor.hpp"
 #include "strata/prefill/prefill.hpp"
+#include "strata/prefill/photon_dsa.hpp"
 #include "strata/prefill/pf_fused_override.hpp"
 #include "strata/prefill/own_only_switches.hpp"
 #include "strata/prefill/gp100_prompt_default.hpp"
@@ -983,6 +985,20 @@ struct Options {
     bool kv_given = false;             ///< --kv was on the command line (the Metal build says what its int8-only KV does with another value)
     int64_t kv_resident = 0;           ///< KV streaming: resident cells per QSA layer (0: all in VRAM)
     bool kv_grow = false;              ///< the elastic K/V (--kv-grow, STRATA_KV_GROW=1; kvg_ensure)
+    /// PHOTON v3 post-L2 prefill compression for q4_lite (the nefon track): the .hfp adapter
+    /// (--photon). Empty = off. Prompts above the threshold then run L0-L2 exact, collapse the
+    /// 4-stream hidden with the C=8 chunker, and sweep L3-L39 at 1/8 rate with Mode A
+    /// exact-position skip-KV; the last 1024 tokens stay exact. The front-anchor and Mode-B
+    /// knobs nefon exposes are later phases.
+    std::string photon_adapter;
+    /// PHOTON-DSA v2 (nefon v0.2.5 port): query-relevance exact-tile selection + washout.
+    /// -1 / "" = unset (the --prefill-profile preset fills it); explicit flags override the preset.
+    int photon_dsa = -1;                 // --photon-dsa / --no-photon-dsa
+    int64_t photon_dsa_min_tail = -1;    // --photon-dsa-min-tail
+    int64_t photon_front_exact = -1;     // --photon-front-exact
+    int photon_dsa_budget = -1;          // --photon-dsa-budget
+    int photon_dsa_max_coh = -1;         // --photon-dsa-max-coh
+    std::string prefill_profile;         // --prefill-profile: default|lossless|photon-dsa|photon-dsa-fast
     std::string dump_residual;
     /// The head input, `bb.mixed`.  It exists so the head can be SPLIT: steps 1-4 (the per-stream norm, the two
     /// bf16 projections and the stream mean) recompute cheaply in Python, and only the 794 MB GEMV does not.
@@ -1425,6 +1441,10 @@ void usage() {
                  "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (min 20480) and the\n"
                  "                       whole K/V in pinned RAM; the freed VRAM goes to expert slots. 0 (default):\n"
                  "                       all of it in VRAM. A context of N cells or fewer is not streamed\n"
+                 "  --photon <path>      PHOTON v3 post-L2 prefill compression (nefon track): the .hfp adapter;\n"
+                 "                       prompts above the threshold run L0-L2 exact, then sweep L3-L39 at 1/8 rate\n"
+                 "                       with the C=8 chunker and Mode A exact-position skip-KV (last 1024 tokens\n"
+                 "                       exact). ~8x prefill on long contexts; below the threshold the stock path.\n"
                  "  --kv-grow            the K/V takes VRAM only for the cells the requests reach and the expert\n"
                  "                       cache holds the rest, giving slots back as the context grows (one GPU, with\n"
                  "                       --expert-profile; STRATA_KV_GROW=1/0 also). Default: the whole --max-context\n"
@@ -4266,6 +4286,14 @@ int main(int argc, char** argv) {
         else if (a == "--kv-resident") o.kv_resident = std::atoll(next("--kv-resident"));
         else if (a == "--kv-grow") o.kv_grow = true;
         else if (a == "--no-kv-grow") o.kv_grow = false;
+        else if (a == "--photon") o.photon_adapter = next("--photon");
+        else if (a == "--photon-dsa") o.photon_dsa = 1;
+        else if (a == "--no-photon-dsa") o.photon_dsa = 0;
+        else if (a == "--photon-dsa-min-tail") o.photon_dsa_min_tail = std::stoll(next("--photon-dsa-min-tail"));
+        else if (a == "--photon-front-exact") o.photon_front_exact = std::stoll(next("--photon-front-exact"));
+        else if (a == "--photon-dsa-budget") o.photon_dsa_budget = std::stoi(next("--photon-dsa-budget"));
+        else if (a == "--photon-dsa-max-coh") o.photon_dsa_max_coh = std::stoi(next("--photon-dsa-max-coh"));
+        else if (a == "--prefill-profile") o.prefill_profile = next("--prefill-profile");
         else if (a == "--stream-token") o.stream_token = true;
         else if (a == "--check-logits") o.check_logits = true;
         else if (a == "--gr-fp32-activations") o.gr_fp32_activations = true;
@@ -5652,6 +5680,40 @@ int main(int argc, char** argv) {
         return 2;
     }
     strata::core::qsa_set_kv_resident(o.kv_resident);
+    if (!o.photon_adapter.empty()) {
+        // Fail on a bad path now; the .hfp itself loads lazily at the first photon prompt,
+        // where the GPU context and scratch exist (photon_adapter_load_once).
+        std::FILE* photon_pf = std::fopen(o.photon_adapter.c_str(), "rb");
+        if (photon_pf == nullptr) {
+            std::fprintf(stderr, "strata generate: --photon: cannot open %s\n", o.photon_adapter.c_str());
+            return 2;
+        }
+        std::fclose(photon_pf);
+        strata::kernels::photon_post_l2_configure(o.photon_adapter);
+        std::fprintf(stderr, "strata generate: PHOTON v3 post-L2 compression armed (%s); prompts of at least %lld tokens take it\n",
+                    o.photon_adapter.c_str(), static_cast<long long>(strata::kernels::kPhotonPostL2MinPromptTokens));
+        // PHOTON-DSA v2: apply the --prefill-profile preset, then explicit flag overrides.
+        {
+            strata::prefill::PhotonDsaConfig dcfg;
+            if (o.prefill_profile == "photon-dsa") {
+                dcfg.enabled = true; dcfg.min_tail = 12288; dcfg.front_exact = 8192;
+                dcfg.params.budget_tiles = 42; dcfg.params.max_coh = 3;
+            } else if (o.prefill_profile == "photon-dsa-fast") {
+                dcfg.enabled = true; dcfg.min_tail = 12288; dcfg.front_exact = 8192;
+                dcfg.params.budget_tiles = 72; dcfg.params.max_coh = 2;
+            }
+            if (o.photon_dsa >= 0) dcfg.enabled = (o.photon_dsa != 0);
+            if (o.photon_dsa_min_tail >= 0) dcfg.min_tail = o.photon_dsa_min_tail;
+            if (o.photon_front_exact >= 0) dcfg.front_exact = o.photon_front_exact;
+            if (o.photon_dsa_budget >= 0) dcfg.params.budget_tiles = o.photon_dsa_budget;
+            if (o.photon_dsa_max_coh >= 0) dcfg.params.max_coh = o.photon_dsa_max_coh;
+            strata::prefill::photon_dsa_configure(dcfg);
+            if (dcfg.enabled)
+                std::fprintf(stderr, "strata generate: PHOTON-DSA v2 armed (min_tail=%lld front_exact=%lld budget=%d max_coh=%d)\n",
+                             static_cast<long long>(dcfg.min_tail), static_cast<long long>(dcfg.front_exact),
+                             dcfg.params.budget_tiles, dcfg.params.max_coh);
+        }
+    }
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer; the draft policy (strata/spec/draft_policy.hpp) takes one only where it pays. Code
     // edits +6-11%, ordinary text unchanged (bench/results/2026-09-27-spec). --suffix-draft 0 turns it off.

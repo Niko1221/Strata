@@ -130,6 +130,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_sources(strata_kernels PRIVATE src/kernels/cuda/loop_adapter.cu)
     target_link_libraries(strata_kernels PUBLIC ${_strata_gpu_blas_target})
   endif()
+  if(STRATA_PHOTON_POST_L2 AND STRATA_ENABLE_CUDA)   # PHOTON v3 post-L2 compression (ported from nefon):
+    target_sources(strata_kernels PRIVATE src/kernels/cuda/q4_photon_post_l2.cu)
+    target_compile_definitions(strata_kernels PRIVATE STRATA_PHOTON_POST_L2=1)
+    target_link_libraries(strata_kernels PUBLIC ${_strata_gpu_blas_target})   # the Skip-KV GEMMs (cuBLAS FP16)
+  endif()
   # Exact gfx1100 prompt scorer (PR1825 method port): optional standalone test,
   # also available where the published source omits tests/.
   option(STRATA_PARITY_GFX1100_QSA_SCORES "Build the exact gfx1100 QSA score/ID check" OFF)
@@ -522,7 +527,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # what composes them into a token.  No tokenizer - the prompt arrives as ids - because Gate C1 compares logits
   # against llama.cpp on the SAME ids and a tokenizer on one side of that comparison is a second variable.
   # plan v0.3 P5: batched prompt processing (tensor-core GEMMs through cuBLAS).
-  add_library(strata_prefill STATIC src/prefill/gemm.cu src/prefill/kernels.cu src/prefill/prefill.cpp)
+  add_library(strata_prefill STATIC src/prefill/gemm.cu src/prefill/kernels.cu src/prefill/prefill.cpp src/prefill/photon_dsa.cpp)
   if(STRATA_ENABLE_HIP)
     # #313: the RDNA3 WMMA GEMMs include hip_runtime.h: AMD builds only (a CUDA build never sees this file)
     target_sources(strata_prefill PRIVATE src/prefill/wmma_gemm.cu)

@@ -5078,6 +5078,27 @@ class Service:
         prompt from it would send nothing, #351).  Reporting only: requests are checked in prepare()."""
         return int(getattr(self.engine, "max_context", 0) or getattr(self.engine, "known_ctx", 0) or 0)
 
+    def photon_health(self) -> dict | None:
+        """PHOTON / PHOTON-DSA state for /health, read back from the engine's launch args
+        (the DSA presets and flags are applied in the engine; this reports what was asked for)."""
+        args = list(self.engine.spawn[1]) if getattr(self.engine, "spawn", None) else []
+        if "--photon" not in args:
+            return None
+        def val(flag):
+            i = args.index(flag) if flag in args else -1
+            return args[i + 1] if 0 <= i and i + 1 < len(args) else None
+        prof = val("--prefill-profile")
+        return {
+            "enabled": True,
+            "adapter": val("--photon"),
+            "profile": prof,
+            "dsa": ("--photon-dsa" in args) or (prof in ("photon-dsa", "photon-dsa-fast")),
+            "min_tail": val("--photon-dsa-min-tail"),
+            "front_exact": val("--photon-front-exact"),
+            "budget": val("--photon-dsa-budget"),
+            "max_coh": val("--photon-dsa-max-coh"),
+        }
+
     def output_cap(self) -> int:
         """#6402: the most tokens one answer may run to, for a client that sizes a request from /v1/models.  That is
         the room the context itself leaves (ctx - CTX_SLACK, the margin prepare() enforces) - a request with no
@@ -8292,7 +8313,7 @@ def make_handler(svc: Service):
                                  "family": svc.family,
                                  "images": svc.has_vision(), "api_key": bool(svc.api_key),
                                  "image_generation": svc.images is not None,
-                                 "loaded": svc.loaded(), "service": "strata"})
+                                 "loaded": svc.loaded(), "service": "strata", "photon": svc.photon_health()})
             elif path.startswith("/v1/images/files/"):
                 # response_format url: the name (32 random hex digits) is the access, as an OpenAI image URL is
                 f = svc.images.file(path[len("/v1/images/files/"):]) if svc.images is not None else None
