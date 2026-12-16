@@ -314,11 +314,11 @@ class LoopComing(unittest.TestCase):
             loop.write_bytes(b"x")
             gguf = dict(CFG, **{F.LOOP_CONFIG_KEY: str(loop), "model_name": "qwen4-35b-a3b-ud-q4_k_xl"})
             compact = dict(CFG, **{F.LOOP_CONFIG_KEY: str(loop), "backend": "hip"})          # a tier on AMD: the standalone host (a tier on NVIDIA is on the main route and follows the gguf row)
-            with mock.patch.dict(F.LOOP_READY, {("gguf", "cuda"): True, ("strata", "hip"): False}):
+            with mock.patch.dict(F.LOOP_READY, {("gguf", "cuda"): True, ("gguf", "hip"): False, ("strata", "hip"): False}):
                 on = K.extra_args(gguf, gguf["args"], None, announce=False)
                 self.assertEqual(on[on.index("--loop-coda") + 1], "universal")
                 self.assertNotIn("--loop-direct-t1", on)
-                for cfg in (compact, {**gguf, "backend": "hip"}, {**gguf, "backend": "sycl"}):          # (gguf, metal) is ready since the Loop merge
+                for cfg in (compact, {**gguf, "backend": "hip"}, {**gguf, "backend": "sycl"}):          # (gguf, metal) is ready since the Loop merge; (gguf, hip) is patched back to "coming" for this case
                     args = K.extra_args(cfg, cfg["args"], None, announce=False)
                     for flag in F.ENGINE_LOOP_FLAGS:
                         self.assertNotIn(flag, args)
