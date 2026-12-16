@@ -102,6 +102,8 @@ class Item:
     key: Any = None
     enabled: bool = True
     style: str = ""          # whole-row style when not selected
+    span: bool = False       # one cell across the whole line (a tree group header), not fitted to the columns
+    kind: str = ""           # the tree node kind: "group", "family" or "model" (strata_cli/launch/mtree.py)
 
 
 def cell(c: Cell | str) -> Cell:
@@ -197,6 +199,27 @@ class Menu(Static):
             more_lines: list[str] = []                       # S2: the end of a last cell that does not fit, on the lines below it
             hang = 0
             row_style = ""
+            if it.span:                                      # a tree group header: the whole line is its own column
+                text = cell(it.cells[0]).text if it.cells else ""
+                style = cell(it.cells[0]).style if it.cells else ""
+                if not selected and not style and it.style:
+                    style = it.style
+                if not it.enabled and not selected:
+                    style = self.palette.mute
+                if selected:
+                    style = f"bold {self.palette.accent}" if style in ("", None) else style
+                room = avail - 2 if avail else len(text)
+                if room and len(text) > room:
+                    text = text[:max(0, room - 1)] + ("…" if self.g.unicode else ".")
+                line.append(text, style=style)
+                if selected:
+                    line.stylize(f"on {self.palette.sel}")
+                    line.pad_right(max(0, (self.size.width or 100) - len(line.plain)))
+                    line.stylize(f"on {self.palette.sel}")
+                out.append_text(line)
+                if n < len(rows) - 1:
+                    out.append("\n")
+                continue
             for k, c in enumerate(it.cells):
                 c = cell(c)
                 w = widths[k] if k < len(widths) else 0

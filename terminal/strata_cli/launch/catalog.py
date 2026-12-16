@@ -101,6 +101,25 @@ def verdict(on_this_pc: str | None) -> tuple[str, str]:
     return TIGHT, text
 
 
+#: Which builds are variations of one model.  The catalog lists them as separate families (so each keeps its own files,
+#: titles and settings); the Model step shows them as one tree, e.g. Qwen3.8-Flash-Next with Swift, Coder, Unsloth, Gyro
+#: and NVFP4 underneath.  A family not named here is its own one-family group.
+MODEL_GROUPS = {
+    "qwen": ("qwen3.8-flash-next", "Qwen3.8-Flash-Next"),
+    "swift": ("qwen3.8-flash-next", "Qwen3.8-Flash-Next"),
+    "coder": ("qwen3.8-flash-next", "Qwen3.8-Flash-Next"),
+    "unsloth": ("qwen3.8-flash-next", "Qwen3.8-Flash-Next"),
+    "gyro": ("qwen3.8-flash-next", "Qwen3.8-Flash-Next"),
+    "nvfp4": ("qwen3.8-flash-next", "Qwen3.8-Flash-Next"),
+}
+
+
+def family_group(family: str, title: str) -> tuple[str, str]:
+    """(group id, group title) for a family: its entry in MODEL_GROUPS, else the family and its own title."""
+    found = MODEL_GROUPS.get(family)
+    return found if found is not None else (family, title)
+
+
 @dataclass
 class ModelRow:
     family: str
@@ -132,6 +151,8 @@ class ModelRow:
     custom: bool = False          # a custom build: the person's own compatible .strata / .gguf files; `id` is its run config's id, `model` its base model
     display_name: str = ""        # ... and the name they gave it
     custom_bytes: int = 0         # ... and the size of its files (the fit figures are the base model's, scaled by this)
+    group: str = ""              # the model group this family branches under (strata_cli/launch/mtree.py)
+    group_title: str = ""
 
     @property
     def title(self) -> str:
@@ -537,7 +558,8 @@ class Catalog:
                     memory_gb=float(size.get("memory_gb") or 0), fit_gb=float(size.get("fit_gb") or size.get("memory_gb") or 0),
                     recommended=(rec.get("family") == fam["family"] and rec.get("model") == size["model"]),
                     offered=size.get("offered", True) is not False, credit=str(size.get("credit") or ""), update=bool(size.get("update_available")),
-                    update_hint=str((size.get("qwen4") or {}).get("update_hint") or "") if size.get("update_available") else ""))
+                    update_hint=str((size.get("qwen4") or {}).get("update_hint") or "") if size.get("update_available") else "",
+                    **dict(zip(("group", "group_title"), family_group(fam["family"], fam["title"])))))
         self.apply_disk(out, hw, own)
         for row in self.custom_rows(out, hw):                  # under the family of their base model, after its official builds
             at = max((i for i, r in enumerate(out) if r.family == row.family), default=len(out) - 1)

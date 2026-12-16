@@ -172,12 +172,13 @@ class S1StepCounter(Base):
                 menu = app.screen.menu()
                 first = app.screen.head_text().plain
                 self.assertRegex(first, r"Step 1 of 10: Model")                    # qwen has a Drafting step
-                other = next((it for it in menu.items if it.key[0] not in drafting.SUPPORTED_FAMILIES), None)
+                models = [it for it in menu.items if getattr(it, "kind", "") == "model"]     # the tree's group rows are not models
+                other = next((it for it in models if it.key[0] not in drafting.SUPPORTED_FAMILIES), None)
                 self.assertIsNotNone(other, "the list has a family without a Drafting step")
                 menu.select(other.key)
                 app.screen.paint()
                 self.assertIn("Step 1 of 9: Model", app.screen.head_text().plain)
-                menu.select(next(it for it in menu.items if it.key[0] == "qwen").key)
+                menu.select(next(it for it in models if it.key[0] == "qwen").key)
                 app.screen.paint()
                 await press(pilot, "enter")
                 self.assertIn("Step 2 of 10", text_of(app))                         # the next step says the same total: steady

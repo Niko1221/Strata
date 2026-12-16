@@ -24,6 +24,7 @@ from strata_cli.launch import params as P
 from strata_cli.launch import settings as S
 from strata_cli.launch import store
 from strata_cli.launch import custom
+from strata_cli.launch import mtree
 from strata_cli.launch.catalog import pick_row
 
 
@@ -476,9 +477,11 @@ class ModelScreen(Base):
     step_id = "model"
     hints = "↑↓ choose   Enter next   o use my own files   Esc back   ? help"
     help_text = ("Pick the model. 'Needs' is the RAM + graphics memory the model's files take (the app's figure; the n-gram table stays on your SSD and is not counted). 'fits' means they fit the RAM and "
-                 "the graphics memory together; 'may run slower' means part streams directly from your NVMe SSD (GPU + SSD or CPU + SSD with a bounded RAM ring and 0 swap). Neither is a block: you can still try it.")
+                 "the graphics memory together; 'may run slower' means part streams directly from your NVMe SSD (GPU + SSD or CPU + SSD with a bounded RAM ring and 0 swap). Neither is a block: you can still try it. "
+                 "Models of one family are grouped: Enter on a group opens or closes it, Left and Right do the same, and Enter on a model goes on.")
 
-    BINDINGS = Base.BINDINGS + [Binding("o", "own", "Own files", show=False), Binding("u", "update_model", "Update to v3", show=False)]
+    BINDINGS = Base.BINDINGS + [Binding("o", "own", "Own files", show=False), Binding("u", "update_model", "Update to v3", show=False),
+                                Binding("right", "expand", "Open group", show=False), Binding("left", "collapse", "Close group", show=False)]
 
     def body(self) -> ComposeResult:
         yield Static("", id="question", markup=False)
@@ -489,8 +492,13 @@ class ModelScreen(Base):
     def on_mount(self) -> None:
         self.rows = self.ctx.rows
         s = self.ctx.settings
+        self.collapsed: set = set()            # closed tree nodes (mtree.node keys); all open at first, so every model is visible
         self.build_menu(initial=True)
         self.paint()
+        try:
+            self.call_after_refresh(self.fit_menu)
+        except Exception:                                    # noqa: BLE001 - a screen that is closing
+            pass
         if self.ctx.start_own_files and not s.model_path:
             self.ctx.start_own_files = False
             self.action_own()
@@ -502,18 +510,43 @@ class ModelScreen(Base):
             return [("Model", min(max(42, longest), 52)), ("Download", 10), ("Needs (RAM + VRAM)", 20), ("On this computer", 0)]
         return [("Model", min(max(41, longest), 43)), ("Size", 8), ("Needs", 7), ("Fits?", 0)]      # 80 columns: the verdict column keeps room (the long words are below the list)
 
-    def build_menu(self, initial: bool = False) -> None:
+    def menu_rows(self) -> int:
+        """How many model rows the menu may show: what is left of the body after the question line, the column header and the
+        "1-12 of 65" footer. Computing it from the laid-out body (not a fixed "height - 12") is what keeps the body from needing a
+        scroll to reach the menu's last rows and the key hints under it on a short terminal."""
+        try:
+            rows = self.query_one("#body").size.height
+        except Exception:                                    # noqa: BLE001 - before the layout
+            rows = 0
+        if not rows:
+            rows = max(4, (self.size.height or 30) - 12)
+        try:
+            asked = max(1, self.query_one("#question").size.height)
+        except Exception:                                    # noqa: BLE001 - before the layout
+            asked = 1
+        return max(1, rows - asked - 2)                      # the question (1 or more lines), the header (1), the range footer (1)
+
+    def node_label(self, node, is_open: bool) -> str:
+        arrow = ("▾ " if is_open else "▸ ") if self.g.unicode else ("v " if is_open else "> ")
+        return "  " * node.depth + arrow + node.label
+
+    def build_menu(self, initial: bool = False, keep=None) -> None:
         s = self.ctx.settings
         if not (s.family and s.model) and not s.model_path:
             rec = next((r for r in self.rows if r.recommended), None) or next((r for r in self.rows if r.verdict == "fits" and r.offered), None)
             if rec is not None:
                 s.family, s.model = rec.family, rec.model
         items: list[Item] = []
-        sel = 0
         m = self.query_one(Menu)
         cols = self.widths()
         room = (m.size.width or self.width()) - 2 - sum(w for _t, w in cols[:-1])     # what is left of the line for the verdict (a scrollbar takes two cells: S2)
-        for i, r in enumerate(self.rows):
+        roots = mtree.build(self.rows)
+        for node, is_open in mtree.flatten(roots, getattr(self, "collapsed", set())):
+            if node.kind != mtree.MODEL:
+                items.append(Item([Cell(self.node_label(node, is_open), f"bold {ACCENT}" if node.depth == 0 else ACCENT)],
+                                  key=node.key, span=True, kind=node.kind))
+                continue
+            r = node.row
             col = {"fits": "", "slower": WARN, "tight": WARN, "no": BAD, "disk": WARN}[r.verdict]
             tag = (" (recommended)" if r.recommended else "") + (" (installed)" if r.installed else "") + (" [experimental]" if r.experimental else "") + ("" if r.offered else " [no longer offered]") + (" [update available]" if r.update else "")
             if r.custom:                                     # the person's own build: its name, a Custom marker and the size of its files (no download)
@@ -526,18 +559,60 @@ class ModelScreen(Base):
                 full, short = ((f" [{CUSTOM_BADGE}]", " [cust.]") if r.custom else (" (recommended)", " (rec.)") if r.recommended else (" (installed)", " (inst.)") if r.installed else
                                (" [experimental]", " [exp.]") if r.experimental else ("", ""))
                 verdict = base + (full if len(base + full) <= room else short)      # "no disk (rec.)": the mark stays visible when the long one does not fit
-            items.append(Item([r.title, f"{r.download_gb:.0f} GB", need, Cell(verdict, col)], key=r.key))
-            if (r.custom and s.custom_id == r.id) or (not r.custom and not s.custom_id and (s.family, s.model) == (r.family, r.model)):
-                sel = i
+            # the row keeps its full flat title (it is what the width budget was measured on); the branches above it are the tree
+            items.append(Item([r.title, f"{r.download_gb:.0f} GB", need, Cell(verdict, col)], key=row_key(r), kind=node.kind))
         m.columns = cols
         m.show_header = True
-        m.window = max(4, (self.size.height or 30) - 12)
-        m.set_items(items, sel if (initial or not m.items) else None)
+        m.window = self.menu_rows()
+        # which row to stand on: the first build the settings name, else the row the caller kept (a toggled group, the current cursor)
+        sel_key = (s.family, s.model, s.custom_id) if s.custom_id else (s.family, s.model)
+        want = keep if keep is not None else (sel_key if initial or not m.items else (m.current.key if m.current else None))
+        sel = next((i for i, it in enumerate(items) if it.key == want), None)
+        if sel is None and (initial or not m.items or keep is not None):
+            sel = next((i for i, it in enumerate(items) if it.key == sel_key), 0)
+        m.set_items(items, sel if sel is not None else None)
+
+    def action_expand(self) -> None:
+        cur = self.menu().current if self.menu() else None
+        if cur is not None and cur.kind in (mtree.GROUP, mtree.FAMILY) and cur.key in getattr(self, "collapsed", set()):
+            self.collapsed.discard(cur.key)
+            self.build_menu(keep=cur.key)
+
+    def action_collapse(self) -> None:
+        cur = self.menu().current if self.menu() else None
+        if cur is not None and cur.kind in (mtree.GROUP, mtree.FAMILY) and cur.key not in getattr(self, "collapsed", set()):
+            self.collapsed.add(cur.key)
+            self.build_menu(keep=cur.key)
+
+    def toggle_group(self, key) -> None:
+        if key in getattr(self, "collapsed", set()):
+            self.collapsed.discard(key)
+        else:
+            self.collapsed.add(key)
+        self.build_menu(keep=key)
 
     def on_resize(self, _e) -> None:
         if hasattr(self, "rows"):
             self.build_menu()
         self.paint()
+        # the body's own height is laid out after the screen's: refit the menu rows once it is known, so resizing to a short
+        # terminal never leaves a menu built for the old, taller window (the body then needed one scroll for its last row)
+        try:
+            self.call_after_refresh(self.fit_menu)
+        except Exception:                                    # noqa: BLE001 - a screen that is closing
+            pass
+
+    def fit_menu(self) -> None:
+        try:
+            m, body = self.menu(), self.query_one("#body")
+            if m is None or not body.size.height:
+                return
+            if m.window != self.menu_rows():
+                self.build_menu()
+                self.paint()
+                self.call_after_refresh(self.fit_menu)       # a wrapped line may have changed the body's room once more
+        except Exception:                                    # noqa: BLE001 - a screen that is closing
+            pass
 
     def refresh_body(self) -> None:
         q = Text()
@@ -594,7 +669,7 @@ class ModelScreen(Base):
     def update_row(self):
         m = self.menu()
         cur = m.current if m else None
-        if cur is None or not hasattr(self, "rows"):
+        if cur is None or not hasattr(self, "rows") or getattr(cur, "kind", "") != mtree.MODEL:
             return None
         return next((x for x in self.rows if row_key(x) == cur.key), None)
 
@@ -690,12 +765,15 @@ class ModelScreen(Base):
         exists only for some families); it changes while the cursor moves, never after the model is chosen."""
         m = self.menu()
         cur = m.current if m is not None else None
-        return flow_for(self.ctx, cur.key[0] if cur is not None and isinstance(cur.key, tuple) else None)
+        return flow_for(self.ctx, cur.key[0] if cur is not None and getattr(cur, "kind", "") == mtree.MODEL
+                        and isinstance(cur.key, tuple) else None)
 
     def commit(self) -> None:
         if self.input_open():
             return
         cur = self.menu().current
+        if cur is not None and cur.kind in (mtree.GROUP, mtree.FAMILY):
+            return                       # a family row is not a model: Enter only opens or closes it
         if cur is not None:
             s = self.ctx.settings
             fam, model, *more = cur.key
@@ -723,6 +801,10 @@ class ModelScreen(Base):
 
     def action_next(self) -> None:
         if self.input_open():
+            return
+        cur = self.menu().current if self.menu() else None
+        if cur is not None and cur.kind in (mtree.GROUP, mtree.FAMILY):
+            self.toggle_group(cur.key)   # Enter opens or closes a model family, it does not start the download
             return
         if self.ctx.settings.model_path and not self.ctx.picked_in_list:
             self.app.advance()           # type: ignore[attr-defined]
