@@ -19,9 +19,68 @@ std::string_view hy4(std::vector<std::string> args) {
 
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "failed: %s\n", #expr); return 1; } } while (false)
 
+static int kvarn_policy_and_layout() {
+    using namespace strata::kernels;
+    for (uint32_t bits = 2; bits <= 8; ++bits) {
+        KvExtPolicy raw{}, policy{};
+        raw.format = kv_ext_kvarn_format_for_bits(bits);
+        raw.max_context = 524288;
+        raw.cuda_sm = 74;
+        CHECK(kv_ext_validate_policy(raw, policy) == KvExtPolicyError::Architecture);
+        raw.cuda_sm = 75;
+        raw.streaming = true;
+        CHECK(kv_ext_validate_policy(raw, policy) == KvExtPolicyError::Streaming);
+        raw.streaming = false;
+        CHECK(kv_ext_validate_policy(raw, policy) == KvExtPolicyError::None);
+        const auto* traits = strata::core::kv_ext_traits(policy.format);
+        CHECK(traits && traits->bits == bits && traits->is_kvarn);
+        CHECK(traits->draft_format == (bits <= 4 ? KvExtFormat::Q4_0 : KvExtFormat::Int8));
+
+        // Logical backing includes every sealable group, even with a smaller device pool.
+        KvExtLayout layout{};
+        CHECK(kv_ext_layout(policy.max_context, policy.tail_tokens, policy.rewind_horizon,
+                            traits->group_tokens, 2, 256, layout, bits));
+        CHECK(layout.groups == 4095);
+        CHECK(layout.record_plane_bytes == 4095ull * 4 * (2048 * bits + 768));
+        CHECK(layout.ring_capacity == 512 && layout.ring_bytes == 1048576);
+    }
+    return 0;
+}
+
+static int kvarn_rewind_sources() {
+    using namespace strata::kernels;
+    KvExtDesc desc{};
+    desc.format = static_cast<uint32_t>(KvExtFormat::Kvarn4);
+    desc.max_context = 524288;
+    desc.tail_tokens = desc.rewind_horizon = 128;
+    desc.ring_mask = 511;
+    // A speculative window crosses a seal at the residency boundary. The first
+    // query still needs the exact row even if the next query has sealed it.
+    constexpr uint32_t start = 196607, row = 196352;
+    const auto retained = kv_ext_retained_lower_bound(start + 2, 128, 128, 128);
+    CHECK(retained == row);
+    const auto pending = kv_ext_sealed_until(start + 2, 128, 128);
+    const auto before = kv_ext_classify(desc, start, row, start, 2, retained, pending);
+    CHECK(before.kind == KvExtSourceKind::Ring && before.index == 256);
+    const auto after = kv_ext_classify(desc, start + 1, row, start, 2, retained, pending);
+    CHECK(after.kind == KvExtSourceKind::Sealed && after.index == 1534);
+
+    // Rejection restores the committed frontier. A stale sealed copy cannot
+    // satisfy a query until the next window prepares the group again.
+    const auto committed = kv_ext_sealed_until(start, 128, 128);
+    CHECK(kv_ext_classify(desc, start + 1, row, start, 2, retained, committed).kind ==
+          KvExtSourceKind::ErrorMissing);
+    CHECK(kv_ext_classify(desc, start, row, start, 1, retained, committed).kind == KvExtSourceKind::Ring);
+    CHECK(kv_ext_classify(desc, start, start + 1, start, 2, retained, pending).kind ==
+          KvExtSourceKind::ErrorMissing);
+    return 0;
+}
+
 int main() {
     using namespace strata::kernels;
     using strata::program::extended_kv_option;
+    CHECK(kvarn_policy_and_layout() == 0);
+    CHECK(kvarn_rewind_sources() == 0);
     for (const std::string name : {"--k", "--v", "--kv-tail", "--kv-tail-tokens", "--kv-kvarn-iters", "--dump-follow-logits"}) {
         CHECK(extended_kv_option(name) == name);
         CHECK(hy4({"strata", "--serve", name, "128"}) == name);
