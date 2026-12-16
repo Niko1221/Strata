@@ -54,18 +54,20 @@ __device__ __forceinline__ kqp_i32x8_t kqp_wmma_s8_4(int a4, int b4, kqp_i32x8_t
 // Supports N_IN = 512, 2048, 4096; MTILE = 1 (T=1..16) or 2 (T=17..32); PAIR = false (single) or true (w1+w2).
 // 8 waves (256 threads) / 16 rows: wave = b8 (0..7). Preserves exact native_q8_0_mmvq warp-ascending +
 // XOR-16,8,4 (over b8=0..7) + XOR-2,1 (over q4=0..3) FP32 reduction tree -> 0.000000 ULP bit-identical!
-template <int N_IN, int MTILE, bool PAIR = false>
+template <int N_IN, int MTILE, bool PAIR = false, bool WIDE = false>
 __global__ void __launch_bounds__(256, (MTILE == 1 ? 2 : 1)) kqp_dense_i8_wmma_q80_exact_kernel(
     const uint8_t* __restrict__ w1, const Q81Block* __restrict__ xq,
     float* __restrict__ y1, int n_out, int T,
-    const uint8_t* __restrict__ w2 = nullptr, float* __restrict__ y2 = nullptr) {
+    const uint8_t* __restrict__ w2 = nullptr, float* __restrict__ y2 = nullptr,
+    int n_chunks = 1) {
 #if KQP_DENSE_HAS_WMMA
-    static_assert(N_IN == 512 || N_IN == 2048 || N_IN == 4096, "Q8_0 exact WMMA supports n_in 512, 2048, or 4096");
+    static_assert(N_IN == 512 || N_IN == 1024 || N_IN == 2048 || N_IN == 4096,
+                  "Q8_0 exact WMMA supports n_in 512, 1024, 2048, or 4096");
     static_assert(MTILE == 1 || MTILE == 2, "MTILE must be 1 or 2");
     constexpr int kRows  = MTILE * 16;
     constexpr int NB32   = N_IN >> 5;
-    constexpr int NW_ACT = (NB32 >= 32) ? 4 : (NB32 >> 3);  // 2 for 512, 4 for 2048/4096
-    constexpr int NITER  = (NB32 >= 32) ? (NB32 >> 5) : 1;  // 1 for 512, 2 for 2048, 4 for 4096
+    constexpr int NW_ACT = (NB32 >= 32) ? 4 : (NB32 >> 3);  // 2 for 512, 4 for 1024/2048/4096
+    constexpr int NITER  = (NB32 >= 32) ? (NB32 >> 5) : 1;  // 1 for 512/1024, 2 for 2048, 4 for 4096
     constexpr size_t RBYTES = (size_t) NB32 * 34u;
 
     __shared__ union {
@@ -80,6 +82,17 @@ __global__ void __launch_bounds__(256, (MTILE == 1 ? 2 : 1)) kqp_dense_i8_wmma_q
     } u;
 
     int bx = (int) blockIdx.x;
+    if constexpr (WIDE) {
+        const int ch = bx % n_chunks;
+        bx /= n_chunks;
+        const int t0 = ch * kRows;
+        T = (T - t0 > kRows) ? kRows : (T - t0);
+        xq += (size_t) t0 * (size_t) NB32;
+        y1 += (size_t) t0 * (size_t) n_out;
+        if constexpr (PAIR) y2 += (size_t) t0 * (size_t) n_out;
+    } else {
+        (void) n_chunks;
+    }
     const uint8_t* weights = w1;
     float* out = y1;
     if constexpr (PAIR) {
@@ -238,17 +251,17 @@ __global__ void __launch_bounds__(256, (MTILE == 1 ? 2 : 1)) kqp_dense_i8_wmma_q
         }
     }
 #else
-    (void) w1; (void) xq; (void) y1; (void) n_out; (void) T; (void) w2; (void) y2;
+    (void) w1; (void) xq; (void) y1; (void) n_out; (void) T; (void) w2; (void) y2; (void) n_chunks;
 #endif
 }
 
 // ---- Unified RDNA4 (gfx1201) + RDNA3.5 (gfx1151) 0-ULP Exact-Tree INT8 WMMA Q6_K Kernel (n_in=2048) ----
 // Matches native_q6_k_mmvq_kernel<false> (WARPS=4, kbx=w,w+4, XOR-16,8,4,2,1) bit-for-bit (0.000000 ULP)!
 // Zero-spill design: stages both kbx = w and w+4 into 19.5 KB LDS + keeps sw[MTILE][8] (16 VGPRs).
-template <int MTILE>
+template <int MTILE, bool WIDE = false>
 __global__ void __launch_bounds__(256, (MTILE == 1 ? 2 : 1)) kqp_dense_i8_wmma_q6k_exact_kernel(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq,
-    float* __restrict__ out, int n_out, int T) {
+    float* __restrict__ out, int n_out, int T, int n_chunks = 1) {
 #if KQP_DENSE_HAS_WMMA
     static_assert(MTILE == 1 || MTILE == 2, "MTILE must be 1 or 2");
     constexpr int kRows = MTILE * 16;
@@ -269,12 +282,24 @@ __global__ void __launch_bounds__(256, (MTILE == 1 ? 2 : 1)) kqp_dense_i8_wmma_q
         } r;
     } u;
 
+    int bx = (int) blockIdx.x;
+    if constexpr (WIDE) {
+        const int ch = bx % n_chunks;
+        bx /= n_chunks;
+        const int t0 = ch * kRows;
+        T = (T - t0 > kRows) ? kRows : (T - t0);
+        xq  += (size_t) t0 * (size_t) NB32;
+        out += (size_t) t0 * (size_t) n_out;
+    } else {
+        (void) n_chunks;
+    }
+
     const int tid  = (int) threadIdx.x;
     const int w8   = tid >> 5;           // 0..7 -> iqs = w8 * 4 + q4
     const int lane = tid & 31;
     const int l16  = lane & 15;
     const int hi   = lane >> 4;
-    const int row0 = (int) blockIdx.x * 16;
+    const int row0 = bx * 16;
     const int r_my = row0 + l16;
     const bool r_ok = (r_my < n_out);
     const uint8_t* w_my = r_ok ? (weights + (size_t) r_my * RBYTES) : nullptr;
@@ -433,12 +458,14 @@ __global__ void __launch_bounds__(256, (MTILE == 1 ? 2 : 1)) kqp_dense_i8_wmma_q
         }
     }
 #else
-    (void) weights; (void) xq; (void) out; (void) n_out; (void) T;
+    (void) weights; (void) xq; (void) out; (void) n_out; (void) T; (void) n_chunks;
 #endif
 }
 
-static inline bool kqp_strix_defer_q80_to_fast_dec() {
-    if (!strata::core::kqp_strix_exact()) return false;
+// rdna_q80_wmma_mmvq only runs for ncols <= 16; for T > 16 stock falls back to scalar native_mmvq
+// which is 0.000000-ULP identical to kqp_dense_i8_wmma_q80_exact_kernel, so only defer T <= 16!
+static inline bool kqp_strix_defer_q80_to_fast_dec(int T) {
+    if (T > 16 || !strata::core::kqp_strix_exact()) return false;
     const char* v = std::getenv("STRATA_HIP_FAST_DEC");
     return v != nullptr && v[0] != '\0' && v[0] != '0';
 }
@@ -453,34 +480,41 @@ static bool launch_kqp_exact_hip(int ggml_type, const void* weights, const void*
     const bool is_strix = strata::core::kqp_strix_active();
 
     if (ggml_type == kTypeQ6_K && n_in == 2048 && T >= (is_strix ? 16 : 8)) {
-        for (int t0 = 0; t0 < T; t0 += 32) {
-            const int nt = (T - t0 > 32) ? 32 : (T - t0);
-            const Q81Block* x_sub = xq + (size_t) t0 * x_col_blk;
-            float* y_sub = y + (size_t) t0 * (size_t) n_out;
-            if (nt <= 16) kqp_dense_i8_wmma_q6k_exact_kernel<1><<<grid16, 256u, 0, s>>>(w, x_sub, y_sub, n_out, nt);
-            else          kqp_dense_i8_wmma_q6k_exact_kernel<2><<<grid16, 256u, 0, s>>>(w, x_sub, y_sub, n_out, nt);
+        if (T <= 16) {
+            kqp_dense_i8_wmma_q6k_exact_kernel<1, false><<<grid16, 256u, 0, s>>>(w, xq, y, n_out, T);
+        } else {
+            const int n_chunks = (T + 15) / 16;
+            kqp_dense_i8_wmma_q6k_exact_kernel<1, true><<<grid16 * (unsigned) n_chunks, 256u, 0, s>>>(
+                w, xq, y, n_out, T, n_chunks);
         }
         return cudaGetLastError() == cudaSuccess;
     }
 
+    const bool q8_in_ok = (n_in == 512 || n_in == 1024 || n_in == 2048 || n_in == 4096);
     const bool q8_shape_ok = is_strix
-        ? (!kqp_strix_defer_q80_to_fast_dec() &&
-           ((n_in == 512 && T >= 16) || ((n_in == 2048 || n_in == 4096) && T >= 17)))
-        : (n_in == 512 || (n_in == 2048 && T >= 12) || n_in == 4096);
+        ? (!kqp_strix_defer_q80_to_fast_dec(T) && q8_in_ok && T >= 16)
+        : (n_in == 512 || n_in == 1024 || (n_in == 2048 && T >= 12) || n_in == 4096);
     if (ggml_type == kTypeQ8_0 && q8_shape_ok) {
-        for (int t0 = 0; t0 < T; t0 += 32) {
-            const int nt = (T - t0 > 32) ? 32 : (T - t0);
-            const Q81Block* x_sub = xq + (size_t) t0 * x_col_blk;
-            float* y_sub = y + (size_t) t0 * (size_t) n_out;
-            if (nt <= 16) {
-                if (n_in == 512)       kqp_dense_i8_wmma_q80_exact_kernel<512,  1, false><<<grid16, 256u, 0, s>>>(w, x_sub, y_sub, n_out, nt);
-                else if (n_in == 2048) kqp_dense_i8_wmma_q80_exact_kernel<2048, 1, false><<<grid16, 256u, 0, s>>>(w, x_sub, y_sub, n_out, nt);
-                else                   kqp_dense_i8_wmma_q80_exact_kernel<4096, 1, false><<<grid16, 256u, 0, s>>>(w, x_sub, y_sub, n_out, nt);
-            } else {
-                if (n_in == 512)       kqp_dense_i8_wmma_q80_exact_kernel<512,  2, false><<<grid16, 256u, 0, s>>>(w, x_sub, y_sub, n_out, nt);
-                else if (n_in == 2048) kqp_dense_i8_wmma_q80_exact_kernel<2048, 2, false><<<grid16, 256u, 0, s>>>(w, x_sub, y_sub, n_out, nt);
-                else                   kqp_dense_i8_wmma_q80_exact_kernel<4096, 2, false><<<grid16, 256u, 0, s>>>(w, x_sub, y_sub, n_out, nt);
-            }
+        if (T <= 16) {
+            if (n_in == 512)       kqp_dense_i8_wmma_q80_exact_kernel<512,  1, false, false><<<grid16, 256u, 0, s>>>(w, xq, y, n_out, T);
+            else if (n_in == 1024) kqp_dense_i8_wmma_q80_exact_kernel<1024, 1, false, false><<<grid16, 256u, 0, s>>>(w, xq, y, n_out, T);
+            else if (n_in == 2048) kqp_dense_i8_wmma_q80_exact_kernel<2048, 1, false, false><<<grid16, 256u, 0, s>>>(w, xq, y, n_out, T);
+            else                   kqp_dense_i8_wmma_q80_exact_kernel<4096, 1, false, false><<<grid16, 256u, 0, s>>>(w, xq, y, n_out, T);
+        } else if (n_in == 512 || n_in == 1024) {
+            // Small n_in (weights L2/MALL-resident): WIDE MTILE=1 maximizes occupancy (2 blocks/CU) in 1 launch.
+            const int n_chunks = (T + 15) / 16;
+            const unsigned grid_w = grid16 * (unsigned) n_chunks;
+            if (n_in == 512) kqp_dense_i8_wmma_q80_exact_kernel<512,  1, false, true><<<grid_w, 256u, 0, s>>>(w, xq, y, n_out, T, nullptr, nullptr, n_chunks);
+            else             kqp_dense_i8_wmma_q80_exact_kernel<1024, 1, false, true><<<grid_w, 256u, 0, s>>>(w, xq, y, n_out, T, nullptr, nullptr, n_chunks);
+        } else if (T <= 32) {
+            if (n_in == 2048) kqp_dense_i8_wmma_q80_exact_kernel<2048, 2, false, false><<<grid16, 256u, 0, s>>>(w, xq, y, n_out, T);
+            else              kqp_dense_i8_wmma_q80_exact_kernel<4096, 2, false, false><<<grid16, 256u, 0, s>>>(w, xq, y, n_out, T);
+        } else {
+            // Large n_in (2048/4096): single-launch WIDE MTILE=2 reuses each Q8_0 weight row across 32 tokens + shares in L2 across chunks.
+            const int n_chunks = (T + 31) / 32;
+            const unsigned grid_w = grid16 * (unsigned) n_chunks;
+            if (n_in == 2048) kqp_dense_i8_wmma_q80_exact_kernel<2048, 2, false, true><<<grid_w, 256u, 0, s>>>(w, xq, y, n_out, T, nullptr, nullptr, n_chunks);
+            else              kqp_dense_i8_wmma_q80_exact_kernel<4096, 2, false, true><<<grid_w, 256u, 0, s>>>(w, xq, y, n_out, T, nullptr, nullptr, n_chunks);
         }
         return cudaGetLastError() == cudaSuccess;
     }
@@ -502,27 +536,32 @@ static bool launch_kqp_exact_hip(int ggml_type, const void* weights, const void*
 static bool launch_kqp_pair_exact_hip(int ggml_type, const void* w1, const void* w2, const void* x_q8_1,
                                       float* y1, float* y2, int n_in, int n_out, int T, cudaStream_t s) {
     if (T < 4 || n_out <= 0 || ggml_type != kTypeQ8_0) return false;
-    if (n_in != 512 && n_in != 2048 && n_in != 4096) return false;
-    if (strata::core::kqp_strix_active() && (T < 16 || kqp_strix_defer_q80_to_fast_dec())) return false;
+    if (n_in != 512 && n_in != 1024 && n_in != 2048 && n_in != 4096) return false;
+    if (strata::core::kqp_strix_active() && (T < 16 || kqp_strix_defer_q80_to_fast_dec(T))) return false;
     const auto* p1 = reinterpret_cast<const uint8_t*>(w1);
     const auto* p2 = reinterpret_cast<const uint8_t*>(w2);
     const auto* xq = reinterpret_cast<const Q81Block*>(x_q8_1);
-    const size_t x_col_blk = (size_t) (n_in >> 5);
     const unsigned grid = (unsigned) (2 * ((n_out + 15) / 16));
-    for (int t0 = 0; t0 < T; t0 += 32) {
-        const int nt = (T - t0 > 32) ? 32 : (T - t0);
-        const Q81Block* x_sub = xq + (size_t) t0 * x_col_blk;
-        float* y1_sub = y1 + (size_t) t0 * (size_t) n_out;
-        float* y2_sub = y2 + (size_t) t0 * (size_t) n_out;
-        if (nt <= 16) {
-            if (n_in == 512)       kqp_dense_i8_wmma_q80_exact_kernel<512,  1, true><<<grid, 256u, 0, s>>>(p1, x_sub, y1_sub, n_out, nt, p2, y2_sub);
-            else if (n_in == 2048) kqp_dense_i8_wmma_q80_exact_kernel<2048, 1, true><<<grid, 256u, 0, s>>>(p1, x_sub, y1_sub, n_out, nt, p2, y2_sub);
-            else                   kqp_dense_i8_wmma_q80_exact_kernel<4096, 1, true><<<grid, 256u, 0, s>>>(p1, x_sub, y1_sub, n_out, nt, p2, y2_sub);
-        } else {
-            if (n_in == 512)       kqp_dense_i8_wmma_q80_exact_kernel<512,  2, true><<<grid, 256u, 0, s>>>(p1, x_sub, y1_sub, n_out, nt, p2, y2_sub);
-            else if (n_in == 2048) kqp_dense_i8_wmma_q80_exact_kernel<2048, 2, true><<<grid, 256u, 0, s>>>(p1, x_sub, y1_sub, n_out, nt, p2, y2_sub);
-            else                   kqp_dense_i8_wmma_q80_exact_kernel<4096, 2, true><<<grid, 256u, 0, s>>>(p1, x_sub, y1_sub, n_out, nt, p2, y2_sub);
-        }
+    if (T <= 16) {
+        if (n_in == 512)       kqp_dense_i8_wmma_q80_exact_kernel<512,  1, true, false><<<grid, 256u, 0, s>>>(p1, xq, y1, n_out, T, p2, y2);
+        else if (n_in == 1024) kqp_dense_i8_wmma_q80_exact_kernel<1024, 1, true, false><<<grid, 256u, 0, s>>>(p1, xq, y1, n_out, T, p2, y2);
+        else if (n_in == 2048) kqp_dense_i8_wmma_q80_exact_kernel<2048, 1, true, false><<<grid, 256u, 0, s>>>(p1, xq, y1, n_out, T, p2, y2);
+        else                   kqp_dense_i8_wmma_q80_exact_kernel<4096, 1, true, false><<<grid, 256u, 0, s>>>(p1, xq, y1, n_out, T, p2, y2);
+    } else if (n_in == 512 || n_in == 1024 || n_out <= 512) {
+        const int n_chunks = (T + 15) / 16;
+        const unsigned grid_w = grid * (unsigned) n_chunks;
+        if (n_in == 512)       kqp_dense_i8_wmma_q80_exact_kernel<512,  1, true, true><<<grid_w, 256u, 0, s>>>(p1, xq, y1, n_out, T, p2, y2, n_chunks);
+        else if (n_in == 1024) kqp_dense_i8_wmma_q80_exact_kernel<1024, 1, true, true><<<grid_w, 256u, 0, s>>>(p1, xq, y1, n_out, T, p2, y2, n_chunks);
+        else if (n_in == 2048) kqp_dense_i8_wmma_q80_exact_kernel<2048, 1, true, true><<<grid_w, 256u, 0, s>>>(p1, xq, y1, n_out, T, p2, y2, n_chunks);
+        else                   kqp_dense_i8_wmma_q80_exact_kernel<4096, 1, true, true><<<grid_w, 256u, 0, s>>>(p1, xq, y1, n_out, T, p2, y2, n_chunks);
+    } else if (T <= 32) {
+        if (n_in == 2048) kqp_dense_i8_wmma_q80_exact_kernel<2048, 2, true, false><<<grid, 256u, 0, s>>>(p1, xq, y1, n_out, T, p2, y2);
+        else              kqp_dense_i8_wmma_q80_exact_kernel<4096, 2, true, false><<<grid, 256u, 0, s>>>(p1, xq, y1, n_out, T, p2, y2);
+    } else {
+        const int n_chunks = (T + 31) / 32;
+        const unsigned grid_w = grid * (unsigned) n_chunks;
+        if (n_in == 2048) kqp_dense_i8_wmma_q80_exact_kernel<2048, 2, true, true><<<grid_w, 256u, 0, s>>>(p1, xq, y1, n_out, T, p2, y2, n_chunks);
+        else              kqp_dense_i8_wmma_q80_exact_kernel<4096, 2, true, true><<<grid_w, 256u, 0, s>>>(p1, xq, y1, n_out, T, p2, y2, n_chunks);
     }
     return cudaGetLastError() == cudaSuccess;
 }

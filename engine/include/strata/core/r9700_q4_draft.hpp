@@ -15,6 +15,7 @@
 #include <cstring>
 
 #include "strata/core/halo_env.hpp"
+#include "strata/core/kqp_amd.hpp"
 #include "strata/core/r9700_q4.hpp"
 
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
@@ -39,9 +40,10 @@ inline bool r9700_q4_draft_card(int dev) {
 }
 #endif
 
-/// True iff the R9700 path is requested (r9700_q4_request: unset = exact by default) AND every visible HIP device is a Radeon AI PRO R9700 (gfx1201, >=30 GiB, 64 CUs/32 WGPs, discrete).
+/// True iff the R9700 path is requested (r9700_q4_request: unset = exact by default) AND every visible HIP device is a Radeon AI PRO R9700 (gfx1201, >=30 GiB, 64 CUs/32 WGPs, discrete), OR STRATA_KQP_R9700 / STRATA_KQP_STRIX is active on its validated AMD HIP card.
 inline bool r9700_q4_draft_active() {
     static const bool on = [] {
+        if (kqp_amd_active()) return true;
         if (!r9700_q4_draft_requested()) return false;
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
         int n = 0;
@@ -74,7 +76,7 @@ inline bool r9700_q4_draft_active() {
 }
 
 inline bool r9700_q4_draft_exact() {
-    static const bool e = r9700_q4_draft_active() && r9700_q4_request().mode == 1;
+    static const bool e = kqp_amd_exact() || (r9700_q4_draft_active() && r9700_q4_request().mode == 1);
     return e;
 }
 
