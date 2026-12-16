@@ -2551,6 +2551,51 @@ def _shape_steps(ctx: Context, feed: feedmod.Feed, engine: bool) -> list:
     return [(shape_engine.component_id(shape), (lambda shape=shape: step(shape))) for shape in shape_engine.installed_shapes(ctx.components)]
 
 
+MOVE_COMPONENT = "model-move"
+
+
+def _move_steps(ctx: Context, engine: bool) -> list:
+    """The step AFTER the engine steps (owner, 2026-12-14: one engine): an installed Qwen4-35B-A3B .strata config that runs on strata-q4-lite and that the route rule now sends to the main `strata` (the engine this update
+    just installed declares what the rule asks for) is moved there once, inside the update's own progress (setup.py --move-to-main: made from the files on the disk, nothing downloaded, the run config written only when
+    it worked).  The list of configs is read when the step runs, after the engine is in.  A PC with nothing to move gets no result row; a move that does not happen (short disk, a conversion that failed) is a row, never a failed update."""
+    if not engine:
+        return []
+
+    def step():
+        from strata_cli import route_move_cmd
+        configs = route_move_cmd.pending_configs()
+        if not configs:
+            return None
+        try:
+            busy = bool(ctx.serving())
+        except Exception:                                  # noqa: BLE001 - not knowing is not a reason to move under a running model
+            busy = True
+        result = {"component": MOVE_COMPONENT, "status": "current", "changed": False, "moved": [], "failed": [], "note": ""}
+        if busy:
+            result.update(status="skipped", note="A model is running, so the move to the faster engine waits: it happens at the next update, or the first time the model is loaded.")
+            return result
+        for path in configs:
+            if ctx.cancel is not None and ctx.cancel.is_set():
+                break
+
+            def on_event(ev: dict, path=path) -> None:
+                text = ev.get("text") or ev.get("step") or ""
+                if text:
+                    ctx.say("move", str(text), component=MOVE_COMPONENT, **({"done": ev["done"], "total": ev["total"]} if ev.get("event") == "progress" else {}))
+            got = route_move_cmd.run_move(path, on_event)
+            if got.get("moved"):
+                result["moved"].append(path.name)
+            elif got.get("failed") or got.get("reason"):
+                result["failed"].append({"config": path.name, "note": got.get("note") or ""})
+        if result["moved"]:
+            result.update(status="moved", changed=True, note="Moved to the faster engine: " + ", ".join(result["moved"]) + ".")
+        if result["failed"]:
+            result["status"] = "moved" if result["moved"] else "not-moved"
+            result["note"] = (result["note"] + " " if result["note"] else "") + " ".join(f["note"] for f in result["failed"] if f["note"])
+        return result
+    return [(MOVE_COMPONENT, step)]
+
+
 def run_update(ctx: Context, *, engine: bool = True, control: bool = True, app: bool = False, want_engine: bool = False) -> dict:
     """`strata update`: the feed once, then the engine, Control and (if asked) the app installer, each reported separately.
     A component that fails does not undo one that succeeded; the exit code is the worst one.
@@ -2565,11 +2610,14 @@ def run_update(ctx: Context, *, engine: bool = True, control: bool = True, app: 
         _model_check(ctx, feed, state, engine=engine, control=control)
         steps = ([("engine", lambda: update_engine(ctx, feed, state))] if engine and qwen_engine_wanted(ctx, want_engine) else []) + \
                 _shape_steps(ctx, feed, engine) + \
+                _move_steps(ctx, engine) + \
                 ([("control", lambda: update_control(ctx, feed, state))] if control else []) + \
                 ([("app", lambda: update_app(ctx, feed))] if app else [])
         for name, step in steps:
             try:
-                results.append(step())
+                row = step()
+                if row is not None:                       # (the move step has nothing to say on a PC with nothing to move)
+                    results.append(row)
             except UpdateError as exc:
                 results.append({"component": name, "status": "failed", "changed": False, "error": str(exc), "exit_code": exc.exit_code,
                                 "installed_before": _installed_before(name, ctx)})
