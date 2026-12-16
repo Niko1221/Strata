@@ -37322,6 +37322,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_KV_BENCH",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/kernels/kv_bench.hpp",
+     "line": 14,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "424b9a2b5b",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "424b9a2b5b",
+   "last_date": "2026-12-16",
+   "status": "research",
+   "owner": "program",
+   "note": "Set to 1 on a CUDA build with extended KV to collect per-stage and per-slot cache counters. Read them with KVSTATS while slots are idle or from the shutdown report.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_KV_COPY_RESIDENT",
    "backends": [
     "cuda-hip"
@@ -37351,6 +37384,72 @@
    "status": "research",
    "owner": "program",
    "note": "[reviewed] #5864, opt-in (off by default): =1 lets a direct K/V copy between a batch slot and the main sessions carry the streamed K/V's VRAM pages and map along; unset, the target's residency is reset. Not measured here.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_KV_FAIL_BEFORE_QUEUE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 18577,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "program",
+   "note": "With STRATA_KV_BENCH=1 and a valid STRATA_KV_FAIL_STAGE, set to 1 to stop before queuing that stage. This tests rollback of both queued and unqueued stages.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_KV_FAIL_STAGE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 18570,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "program",
+   "note": "With STRATA_KV_BENCH=1, choose a zero-based stage number to reject one prepared KVarN batch window after queuing that stage. The engine rolls back all stages and retries before publishing tokens.",
    "retire_after": "",
    "retired_in": ""
   },
