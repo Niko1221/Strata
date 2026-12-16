@@ -1,0 +1,83 @@
+"""Qwen4 CUDA cache allocation checks, independent of GPU and model files."""
+
+import unittest
+
+from strata_control import qwen4_fit as fit
+
+
+class KvarnFitTest(unittest.TestCase):
+    def test_streamed_payload_by_width(self):
+        # 127 sealed groups, 1024 four-token pages, 512 exact rows.
+        for bits in range(2, 9):
+            kv = f"kvarn{bits}"
+            body = 127 * 8 * (2048 * bits + 768)
+            cache = 4096 * 128 * bits + 127 * 6148 + 8
+            self.assertEqual(fit.kv_cache_bytes(16384, kv), 10 * (body + 1048576))
+            self.assertEqual(fit.kv_cache_bytes(16384, kv, resident=4096), 10 * (cache + 1048576))
+            self.assertEqual(fit.kvarn_stage_bytes(16384, kv, resident=4096)["backing"], 10 * body)
+
+    def test_floor_rounding_and_full_coverage(self):
+        def window(ctx, resident, **env):
+            return fit.kvarn_stage_bytes(ctx, "kvarn4", resident=resident, env=env)["resident"]
+
+        self.assertEqual(window(8192, 1), 4096)
+        self.assertEqual(window(8192, 1, STRATA_KV_RESIDENT_MIN="1025"), 1028)
+        self.assertEqual(window(8192, 1, STRATA_KV_RESIDENT_MIN="1023"), 4096)
+        self.assertEqual(window(8192, 4097), 4100)
+        self.assertEqual(window(8192, 4097, STRATA_KV_MAIN_OFF="0"), 0)
+        self.assertEqual(window(4096, 1), 0)
+        self.assertEqual(window(8192, 8189), 0)
+        self.assertEqual(window(8193, 8192), 8192)
+        self.assertEqual(window(8193, 8193), 0)
+        self.assertEqual(window(8193, 0), 0)
+
+    def test_session_sizing_and_stage_split(self):
+        args = dict(ctx=524288, kv="kvarn4", resident=196608, batch=4)
+        first = fit.kvarn_stage_bytes(**args, layer_hi=22)
+        last = fit.kvarn_stage_bytes(**args, layer_lo=22, draft_rows=(4,) * 5)
+        self.assertEqual(first["sessions"], 5)
+        self.assertEqual(first["qsa_layers"], last["qsa_layers"])
+        self.assertEqual(first["qsa_layers"], 5)
+        self.assertEqual(first["backing"], 25 * 4095 * 71680)
+        self.assertEqual(first["qsa"], last["qsa"])
+        self.assertEqual(first["recurrent"] - last["recurrent"], 5 * 4 * (524288 + 24576) * 4)
+        self.assertEqual(first["identity"], 524288)
+        self.assertEqual(first["staging"], 4095 * 71680 + 512)
+        self.assertEqual(first["draft"], 0)
+        self.assertEqual(last["draft_backing"], 5 * (524288 * 576 + 1024))
+        self.assertEqual(last["pinned"], last["backing"] + last["draft_backing"] + 30 * 84)
+        self.assertEqual(last["device"], sum(last[k] for k in ("qsa", "recurrent", "draft", "staging", "identity")))
+        solo = fit.kvarn_stage_bytes(524288, "kvarn4", resident=196608, layer_hi=22)
+        self.assertEqual(first["qsa"], 5 * solo["qsa"])
+        self.assertEqual(first["staging"], solo["staging"])
+
+    def test_no_owned_qsa_uses_placeholder(self):
+        stage = fit.kvarn_stage_bytes(16384, "kvarn8", layer_lo=0, layer_hi=3, resident=4096)
+        self.assertEqual(stage["qsa_layers"], 0)
+        self.assertEqual(stage["backing"], 16384 * 1056 + 1024)
+        self.assertGreater(stage["qsa"], 16384 * 256)
+
+    def test_draft_ring_independent_of_target(self):
+        args = dict(ctx=65536, kv="kvarn5", resident=4096, draft_rows=(4,))
+        ordinary = fit.kvarn_stage_bytes(**args)
+        main_off = fit.kvarn_stage_bytes(**args, env={"STRATA_KV_MAIN_OFF": "1"})
+        ring_off = fit.kvarn_stage_bytes(**args, env={"STRATA_KV_RING_OFF": "1"})
+        self.assertEqual(main_off["resident"], 0)
+        self.assertEqual(main_off["backing"], 0)
+        self.assertEqual(main_off["draft_backing"], 65536 * 1056 + 1024)
+        self.assertEqual(main_off["draft"], ordinary["draft"])
+        self.assertEqual(ring_off["draft_backing"], 0)
+        self.assertGreater(ring_off["draft"], ordinary["draft"])
+        self.assertEqual(ring_off["draft"], fit.kvarn_stage_bytes(**args, mtp_window=65536)["draft"])
+        self.assertEqual(ring_off["draft"], fit.kvarn_stage_bytes(**args, mtp_window=65535)["draft"])
+
+    def test_exact_only_and_validation(self):
+        stage = fit.kvarn_stage_bytes(8192, "kvarn4", tail=8192, resident=4096)
+        self.assertEqual(stage["backing"], 10 * 256)
+        self.assertEqual(stage["staging"], 512)
+        for kw in (dict(tail=129), dict(tail=8320), dict(resident=-1), dict(layer_lo=40),
+                   dict(batch=-1), dict(draft_rows=(4, 4)), dict(verify_max_t=3)):
+            with self.subTest(kw=kw), self.assertRaises(ValueError):
+                fit.kvarn_stage_bytes(8192, "kvarn4", **kw)
+        with self.assertRaises(ValueError):
+            fit.kv_cache_bytes(8192, "int8", resident=4096)
