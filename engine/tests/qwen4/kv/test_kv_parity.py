@@ -12,7 +12,8 @@ import kv_parity as bench
 def case(*args):
     c = bench.parse_args([sys.executable, "profile.json", "out", "--prompt", "512",
                           "--decode", "3", "--rounds", "40", *args])
-    c.prefill = 256
+    if c.prefill is None:
+        c.prefill = 256
     return c
 
 
@@ -623,6 +624,172 @@ def test_reject_invalid_prompt_sets(campaign):
         c.prompt_set.write_text(json.dumps(data), encoding="utf8")
         with pytest.raises(bench.Invalid):
             bench.load_prompt_set(c)
+
+
+def test_typed_admission_counters():
+    rows = []
+    messages = list(REPLY)
+    messages[1] = ("DONE 1 512 772.6 14.0 length 0 0 0 10 22 3 4 1.5 512 7 "
+                   "chunk=256 experts_streamed=9")
+    bench.requests(Stream(messages), case("--slots", "2"), ["1", "2"], 3, rows)
+    assert dict(expert_hits=10, expert_lookups=22, expert_ram_reads=3, expert_file_reads=4,
+                expert_file_mb=1.5, expert_offload=7, chunk=256, experts_streamed=9).items() <= rows[0].items()
+    assert rows[1]["expert_hits"] == rows[1]["experts_streamed"] == 0
+
+
+def test_contention_is_explicit_and_shared():
+    selected = ["--resident-experts", "--prefill-pipe", "1", "--switch", "STRATA_SPLIT_RING=128",
+                "--switch", "STRATA_KV_HOST_DMA=0", "--switch", "STRATA_KV_HOST_REGISTER=1",
+                "--switch", "STRATA_KV_PREFETCH=1", "--ple-io", "ram", "--expert-cache", "256"]
+    c = case(*selected)
+    preset = profile()
+    preset["args"].extend(["--resident-experts", "--prefill-pipe", "1", "--ple-io", "direct",
+                           "--mmap-experts", "--expert-cache", "auto"])
+    original = deepcopy(preset)
+    with pytest.raises(bench.Invalid):
+        bench.command(preset, case(), "int8")
+    for fmt in bench.formats_for(c):
+        cmd, env, public = bench.command(preset, c, fmt)
+        assert cmd.count("--resident-experts") == cmd.count("--prefill-pipe") == 1
+        assert public["--ple-io"] == "ram" and public["--expert-cache"] == "256"
+        assert all(env[k] == v for k, v in c.contention.items() if k.startswith("STRATA_"))
+    assert preset == original
+    with pytest.raises(bench.Invalid, match="conflicting"):
+        bench.command(preset, case("--resident-experts", "--prefill-pipe", "0"), "kvarn4")
+
+
+@pytest.mark.parametrize("args", [
+    ("--switch", "STRATA_KV_MAIN_OFF=0"), ("--switch", "STRATA_KV_RING_OFF=0"),
+    ("--switch", "STRATA_KV_HOST_DMA=1", "--switch", "STRATA_KV_HOST_DMA=0"),
+    ("--switch", "STRATA_OTHER=1"), ("--switch", "STRATA_KV_PREFETCH=yes"),
+    ("--switch", "STRATA_KV_HOST_DMA=0", "--resident", "0"),
+    ("--switch", "STRATA_KV_MAIN_OFF=1", "--switch", "STRATA_KV_PREFETCH=1"),
+    ("--switch", "STRATA_KV_RING_OFF=1", "--no-mtp"), ("--expert-cache", "-1"),
+    ("--peer-device", "1"), ("--expert-cache-device1", "auto"),
+    ("--split", "none", "--groups", "1", "--peer-device", "1", "--expert-cache-device1", "auto"),
+    ("--split", "none", "--groups", "1", "--peer-device", "1", "--switch", "STRATA_SPLIT_RING=96"),
+    ("--switch", "STRATA_HANDOFF_PIPE=17"), ("--switch", "STRATA_PEER_NO_P2P=1"),
+    ("--switch", "STRATA_PREFILL_RING=96", "--switch", "STRATA_SPLIT_RING=96"),
+    ("--expert-cache-device2", "auto", "--gpus", "0", "1", "2"),
+])
+def test_reject_unmatched_controls(args):
+    with pytest.raises(SystemExit):
+        case(*args)
+
+
+@pytest.mark.parametrize("flag,value,log", [
+    ("--peer-device", "1", "strata generate: peer GPU 1: 250 experts, 1.2 GiB"),
+    ("--expert-cache-device1", "auto", "strata generate: CUDA1: 250 additional experts, 1.2 GiB")])
+def test_non_stage_gpu(flag, value, log):
+    c = case("--split", "none", "--groups", "1", flag, value)
+    p = profile()
+    p["args"] += [flag, value]
+    cmd, env, _ = bench.command(p, c, "int8")
+    assert cmd.count(flag) == 1 and env["CUDA_VISIBLE_DEVICES"] == "0,1"
+    info = dict(context="524288", kv="int8", kv_resident="196608", prefill_stages="1",
+                prefill_cap="256", spec="2", batch_slots="4", batch_groups="1")
+    bench.check_info(c, "int8", info, "--batch-mtp: 4 slot drafters on CUDA0")
+    record = dict(info=info, kv="int8", rows=[{}])
+    bench.observe_contention(c, record, log)
+    assert record["effective"] == {}
+    assert record["unverified"] == [flag]
+    bench.observe_contention(c, record, log.replace("250", "0"))
+    assert record["effective"] == {}
+    assert record["unverified"] == [flag]
+    with pytest.raises(bench.Invalid, match="prefill_stages"):
+        bench.check_info(c, "int8", dict(info, prefill_stages="2"), log)
+
+
+def test_split_helpers_and_isolation_controls():
+    helper = ("--gpus", "2", "0", "1", "--expert-cache-device1", "auto")
+    for groups in ("1", "2"):
+        with pytest.raises(SystemExit):
+            case(*helper, "--groups", groups)
+        assert not case(*helper, "--groups", groups, "--no-mtp").mtp
+    c = case(*helper, "--slots", "1", "--groups", "1", "--switch", "STRATA_KV_MAIN_OFF=1")
+    assert bench.stages(c) == 2 and bench.effective_window(c) == 0
+    record = dict(info={"kv_resident": "0"}, rows=[{}], kv="int8")
+    bench.observe_contention(c, record, "CUDA2: 600 additional experts,")
+    assert record["effective"] == {}
+    assert record["unverified"] == ["--expert-cache-device1", "STRATA_KV_MAIN_OFF"]
+    ring = case("--switch", "STRATA_KV_RING_OFF=1")
+    assert bench.effective_window(ring) == ring.resident
+    bench.observe_contention(ring, record, "")
+    assert record["unverified"] == ["STRATA_KV_RING_OFF"]
+
+
+def test_contention_pending_native_proof():
+    c = case("--prompt", "6144", "--prefill", "4096", "--prefill-pipe", "1")
+    cmd, _, public = bench.command(profile(), c, "kvarn4")
+    assert cmd.count("--prefill") == 1 and public["--prefill"] == "4096"
+    with pytest.raises(SystemExit):
+        case("--prefill", "0")
+    record = dict(status="measured", effective=c.contention, unverified=[])
+    records = {fmt: [record] * 40 for fmt in bench.formats_for(c)}
+    result = bench.qualify(c, records)
+    assert result["status"] == "incomplete" and "unverified" in result["error"]
+    c.rounds = 1
+    assert bench.qualify(c, {k: v[:1] for k, v in records.items()})["status"] == "smoke"
+
+
+PLAN = "strata prefill: 6144 tokens in 3072-token chunks over 2 stages (--prefill-pipe 1: today's chunk count, evened out)"
+
+
+def test_stderr_drain_keeps_only_evidence():
+    lines = [
+        PLAN + " private",
+        "strata generate: peer GPU 1: 250 experts, 1.2 GiB",
+        "strata generate: CUDA2: 190 additional experts, 1.2 GiB",
+        "strata generate: resident RAM mode: 2.0 GiB",
+        "strata generate: WARNING: the whole resident RAM mode does not fit (private)",
+        "strata generate: PLE table locked in RAM (--ple-io ram) in 2.0 s",
+        "strata serve: PLE table lock given back: private",
+        "strata generate: PLE direct read probe: 123 rows/s (fine)",
+        "strata generate: PLE on, table 123 rows of private",
+        "strata generate: experts via mmap (private)",
+        "strata serve: layer split: 99% of the experts resident, the prompt path's streamed ring 96 slots",
+        "strata serve: layer split: layers 0-21 (CUDA0), 22-39 (CUDA1), one hand-off per window "
+        "(overlapped: STRATA_SPLIT_OVERLAP=1)",
+        "strata prefill: layer-major (layers 0..22): 512 tokens in 2 super-chunks",
+        "strata prefill: layer-major off for this prompt: private",
+        "strata: KV streaming: the host copy is pinned with cudaHostRegister",
+        "strata mtp: draft layer loaded (private)",
+        "strata serve: prompt 512 tokens = private, drafts accepted 4 of 6, 1 checkpoint",
+        "strata serve: suffix drafts: 2 windows, 2 of 3 drafts accepted",
+        "strata generate: layer split: CUDA1 holds its weights, session [22, 40) and the head",
+        "strata generate: --batch-mtp: 4 slot drafters on CUDA1 (private)",
+        "strata generate: STRATA_PIPED_MTP: 2 pipelined groups of 2 slots draft up to 1 MTP proposal per slot each window",
+        "private error including strata generate: peer GPU 1: 500 experts, ignored",
+    ]
+    script = ("import sys\nfor line in " + repr(lines) + ": print(line,file=sys.stderr)\n"
+              "print('INFO context=524288')\nprint('READY 524288 stop')\nassert input() == 'QUIT'\n")
+    engine = bench.Engine(case().exe, ["-u", "-c", script], {}, 5)
+    try:
+        engine.ready()
+    finally:
+        engine.close(True)
+    logs = "".join(engine.logs)
+    assert len(engine.logs) == len(lines) - 1
+    assert "private" not in logs and "500 experts" not in logs
+    assert PLAN in logs
+    row = dict(accepted=4, proposed=6)
+    bench.solo_drafts(row, logs, False)
+    assert row["mtp_proposed"] == 3
+    info = dict(context="524288", kv="int8", kv_resident="196608", prefill_stages="2",
+                prefill_cap="256", batch_slots="4", batch_groups="2", spec="2")
+    bench.check_info(case(), "int8", info, logs)
+    assert "whole resident RAM mode does not fit" in logs
+    assert "peer GPU 1: 250 experts" in logs
+    assert "CUDA2: 190 additional experts" in logs
+
+
+def test_contention_switches_are_campaign_identity(campaign):
+    c, _, _ = campaign
+    assert bench.main() == 0
+    checkpoint(c, read(c.output)[:-1])
+    c.contention = {"STRATA_KV_HOST_DMA": "0"}
+    with pytest.raises(bench.Invalid, match="changed campaign"):
+        bench.main()
 
 
 def test_exact_prompt_cli():

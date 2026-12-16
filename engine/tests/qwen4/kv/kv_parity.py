@@ -40,6 +40,21 @@ Use --legacy for smoke tests on engines without counters (never qualifies).
 Extended INFO allocation bytes cover the main session across stages, not
 the batch slots, draft rings or a process-wide peak.
 
+Contention cases require explicit CLI options. For example, use --ple-io mmap
+--resident-experts --switch STRATA_SPLIT_RING=96. To test equalized pipe
+chunks use --prefill-pipe 1 --prefill 4096 --prompt 6144 on a split. At a
+stream floor up to 2048 this plans two 3072-token chunks. The usual 256
+cap cannot be reduced by the 256-token grid. A peer
+trial uses --split none --groups 1 --gpus 0 1 --peer-device 1. For a helper
+replace --peer-device 1 with --expert-cache-device1 auto. Append any helpers
+after all split GPUs. Split helpers need --no-mtp or one slot. The original
+profile remains unchanged. Repeat --switch
+for independent controls. STRATA_KV_MAIN_OFF and STRATA_KV_RING_OFF are
+presence flags, use =1 or omit them. STRATA_PREFILL_LAYER_MAJOR=0 selects
+the conventional prompt walk and =1 requests the segmented walk.
+Contention runs record the requested settings as unverified. They do not
+qualify until native execution evidence is available.
+
 To continue an interrupted campaign, repeat the original command with a NEW
 output file and --resume PRIOR.jsonl. Preserve every prior file. Only complete
 rounds are copied. A partial round restarts in full. Errors, damaged records,
@@ -86,6 +101,78 @@ def fields(words):
 MODEL_PATHS = {"--native", "--pack", "--native-dense-gguf", "--ple-gguf", "--expert-profile", "--mtp"}
 
 
+# Keep extra inputs explicit in the command, campaign identity and ledger.
+HELPERS = tuple(f"--expert-cache-device{i}" for i in (1, 2, 3))
+PLACEMENT = ("--resident-experts", "--mmap-experts", "--expert-cache", "--peer-device",
+             "--prefill-pipe", "--ple-io", *HELPERS)
+SWITCHES = {
+    "STRATA_KV_HOST_DMA": (0, 1), "STRATA_KV_HOST_REGISTER": (0, 1),
+    "STRATA_KV_PREFETCH": (0, 1), "STRATA_PREFILL_LAYER_MAJOR": (0, 1),
+    "STRATA_KV_MAIN_OFF": (1, 1), "STRATA_KV_RING_OFF": (1, 1),
+    "STRATA_SPLIT_OVERLAP": (0, 1), "STRATA_P2P_HANDOFF": (0, 1),
+    "STRATA_HANDOFF_PIPE": (2, 16), "STRATA_PREFILL_STREAM_MIN": (0, 2147483647),
+    "STRATA_PREFILL_RING": (16, 1024), "STRATA_SPLIT_RING": (0, 1024),
+    "STRATA_PEER_NO_P2P": (0, 1),
+}
+
+
+def selection(parser, args):
+    chosen = {}
+    for key in PLACEMENT:
+        value = vars(args).pop(key[2:].replace("-", "_"))
+        if value is None:
+            continue
+        if key in (*HELPERS, "--expert-cache") and value != "auto":
+            if not re.fullmatch("[1-9][0-9]{0,4}", value) or int(value) > 10240:
+                parser.error("expert slots must be auto or 1..10240")
+        chosen[key] = value
+    for item in vars(args).pop("switch"):
+        key, _, value = item.partition("=")
+        if key not in SWITCHES or key in chosen or not re.fullmatch("0|[1-9][0-9]{0,9}", value):
+            parser.error("unknown, duplicate or malformed --switch")
+        low, high = SWITCHES[key]
+        if not low <= int(value) <= high:
+            parser.error(f"{key} requires {low}..{high}")
+        chosen[key] = value
+    helpers = [name for name in HELPERS if name in chosen]
+    peer = "--peer-device" in chosen
+    if helpers != list(HELPERS[:len(helpers)]) or (peer and (helpers or args.split)):
+        parser.error("use contiguous helpers from device1 or a peer tier without a split or helpers")
+    if helpers and args.split and args.mtp and args.slots > 1:
+        parser.error("split helper caches disable batch MTP, use --no-mtp or one slot")
+    if "STRATA_PEER_NO_P2P" in chosen and not peer:
+        parser.error("peer transfer controls require a peer")
+    if not args.split and chosen.keys() & {"--prefill-pipe", "STRATA_HANDOFF_PIPE", "STRATA_SPLIT_RING",
+                                          "STRATA_P2P_HANDOFF", "STRATA_SPLIT_OVERLAP"}:
+        parser.error("split controls require a physical layer split")
+    if "STRATA_PREFILL_RING" in chosen and "STRATA_SPLIT_RING" in chosen:
+        parser.error("select only one expert ring override")
+    if any(key.startswith("STRATA_KV_") for key in chosen) and (
+            not effective_window(args) or args.legacy):
+        parser.error("KV streaming controls require a streamed window and telemetry")
+    if "STRATA_KV_MAIN_OFF" in chosen and any(
+            key.startswith("STRATA_KV_") and key != "STRATA_KV_MAIN_OFF" for key in chosen):
+        parser.error("main isolation cannot exercise a second KV override")
+    if chosen.keys() & {"STRATA_KV_RING_OFF", "STRATA_KV_MAIN_OFF"} and not args.mtp:
+        parser.error("draft ring isolation requires MTP")
+    args.contention = chosen
+    return len(helpers) + int(peer)
+
+
+def stages(case):
+    return len(case.split.split(",")) + 1 if case.split else 1
+
+
+PIPE_PLAN = re.compile(r"strata prefill: (\d+) tokens in (\d+)-token chunks over (\d+) stages "
+                       r"\(--prefill-pipe 1: today's chunk count, evened out\)")
+
+
+def observe_contention(case, record, logs):
+    # Neither successful startup nor configuration logs establish timed activity.
+    record["effective"] = {}
+    record["unverified"] = sorted(case.contention)
+
+
 def command(profile, case, kv):
     """Allow only benchmark inputs from the preset. Never launch its wrapper."""
     flags = {"--vision", "--no-prefill-borrow", "--mmap-experts", "--batch-mtp"}
@@ -93,6 +180,10 @@ def command(profile, case, kv):
     values = paths | {"--expert-cache", "--prefill", "--vram-reserve-mib", "--kv", "--spec",
                       "--max-context", "--rope-scaling", "--rope-scale", "--yarn-orig-ctx",
                       "--ple-io", "--kv-resident", "--conversation-cache-mib", "--batch-groups"}
+    requested = getattr(case, "contention", {})
+    if "--resident-experts" in requested:
+        flags.add("--resident-experts")
+    values.update(key for key in PLACEMENT if key in requested and key not in flags)
     options = {}
     args = iter(profile["args"])
     for key in args:
@@ -105,9 +196,21 @@ def command(profile, case, kv):
             "expected INT8 GGUF preset")
     require(profile.get("user_args", []) in ([], ["--kv-resident", options["--kv-resident"]]),
             "unexpected preset overrides")
+    if hasattr(case, "contention"):
+        for key, default in (("--ple-io", "direct"), ("--expert-cache", "auto")):
+            require(options.get(key, default) == default or key in requested,
+                    f"pass {key} explicitly for a non-default preset")
     for key in ("--spec", "--batch-groups", "--batch-mtp"):
         options.pop(key, None)
+    for key in PLACEMENT:
+        if key in requested:
+            value = None if key in flags else requested[key]
+            if key not in ("--ple-io", "--expert-cache"):
+                require(options.get(key, value) == value, f"conflicting {key} profile")
+            options[key] = value
     options.update({"--max-context": str(case.context), "--kv-resident": str(case.resident)})
+    if getattr(case, "prefill", None) is not None:
+        options["--prefill"] = str(case.prefill)
     if "/" in kv:
         del options["--kv"]
         options["--k"], options["--v"] = kv.split("/")
@@ -133,6 +236,7 @@ def command(profile, case, kv):
     env = {"CUDA_VISIBLE_DEVICES": ",".join(map(str, case.gpus)),
            "STRATA_BATCH_MTP": "0", "STRATA_PIPED_MTP": str(int(case.mtp and case.groups > 1)),
            "STRATA_FILE_RELEASE": "1", "STRATA_KV_BENCH": str(int(not case.legacy))}
+    env.update({k: v for k, v in requested.items() if k in SWITCHES})
     argv = ["--serve"]
     public = {}
     for key, value in options.items():
@@ -149,13 +253,15 @@ def command(profile, case, kv):
 
 def effective_window(case):
     # layer.cpp kv_plan, CUDA floor with STRATA_* stripped, Qwen4 four-cell pages.
+    if "STRATA_KV_MAIN_OFF" in getattr(case, "contention", {}):
+        return 0
     cells = (max(4096, case.resident) + 3) // 4 * 4
     return cells if case.resident and cells < case.context else 0
 
 
 def check_info(case, kv, info, logs):
     expected = {"context": case.context, "kv": kv, "kv_resident": effective_window(case),
-                "prefill_stages": len(case.gpus), "prefill_cap": case.prefill,
+                "prefill_stages": stages(case), "prefill_cap": case.prefill,
                 "batch_slots": case.slots if case.slots > 1 else 0}
     if case.slots > 1:
         expected["batch_groups"] = case.groups
@@ -183,7 +289,7 @@ def check_info(case, kv, info, logs):
             require(f"CUDA{gpu} holds its weights, session [{start}, {stop})" in logs,
                     "layer split changed")
     if case.mtp and case.slots > 1:
-        require(f"--batch-mtp: {case.slots} slot drafters on CUDA{len(case.gpus)-1}" in logs,
+        require(f"--batch-mtp: {case.slots} slot drafters on CUDA{stages(case)-1}" in logs,
                 "missing MTP drafters")
         if case.groups > 1:
             n = case.slots // case.groups
@@ -216,10 +322,10 @@ def counter_delta(before, after):
 
 def check_stats(case, kv, before, after):
     slots = range(-1, case.slots if case.slots > 1 else 0)
-    owners = {(stage, slot) for stage in range(len(case.gpus)) for slot in slots}
+    owners = {(stage, slot) for stage in range(stages(case)) for slot in slots}
     require(set(before) == set(after) == owners, "missing KV owner")
     deltas = []
-    layers = [int(before[stage, -1]["layers"]) for stage in range(len(case.gpus))]
+    layers = [int(before[stage, -1]["layers"]) for stage in range(stages(case))]
     require(min(layers) >= 0 and sum(layers) > 0, "no QSA layers")
     for stage, slot in sorted(owners):
         a, b = before[stage, slot], after[stage, slot]
@@ -235,6 +341,41 @@ def check_stats(case, kv, before, after):
                         f"no proven RAM refill on stage {stage} slot {slot}")
         deltas.append(dict(stage=stage, slot=slot, layers=layers[stage], **delta))
     return deltas
+
+
+# Only retain the fixed diagnostic and the numbers used by the checks.
+# Native lines may also contain model paths, errors and other private data.
+DIAGNOSTIC = re.compile(
+    r"strata generate: (?:"
+    r"layer split: CUDA\d+ holds its weights, session \[\d+, \d+\)"
+    r"|--batch-mtp: \d+ slot drafters on CUDA\d+"
+    r"|STRATA_PIPED_MTP: \d+ pipelined groups? of \d+ slots? draft up to \d+ MTP proposals? per slot each window"
+    r"|peer GPU \d+: \d+ experts,"
+    r"|CUDA\d+: \d+ additional experts,"
+    r"|resident RAM mode:|WARNING: the (?:whole )?resident RAM mode does not fit"
+    r"|experts via mmap \("
+    r"|PLE table locked in RAM \(--ple-io ram\)|PLE direct read probe:|PLE on, table)"
+    r"|strata serve: (?:PLE table lock given back|lookup chain:"
+    r"|suffix drafts:(?: \d+ windows, \d+ of \d+ drafts accepted)?"
+    r"|layer split: \d+% of the experts resident, the prompt path's streamed ring \d+ slots"
+    r"|layer split: layers (?:\d+-\d+ \(CUDA\d+\), )+one hand-off per window"
+    r"(?: \(overlapped: STRATA_SPLIT_OVERLAP=1\))?)"
+    r"|strata prefill: layer-major (?:\(layers \d+\.\.\d+\): \d+ tokens|still off|off)"
+    r"|strata mtp: draft layer loaded"
+    r"|strata mtp: no pinned RAM left for the draft layer"
+    r"|strata mtp: target K/V kvarn[2-8](?:/kvarn[2-8])?, draft K/V (?:int8|q4_0) \(mode [0-2]\)"
+    r"|strata: KV streaming: the host copy is pinned with cudaHostRegister")
+
+
+def diagnostic(line):
+    match = DIAGNOSTIC.match(line) or PIPE_PLAN.match(line)
+    if match:
+        return match[0]
+    prompt = re.match(r"strata serve: prompt \d+ tokens = ", line)
+    if prompt:
+        drafts = re.search(r"drafts accepted \d+ of \d+,", line)
+        return prompt[0] + (drafts[0] if drafts else "")
+    return None
 
 
 class Engine:
@@ -260,11 +401,8 @@ class Engine:
         for line in pipe:
             if pipe is self.p.stdout:
                 self.lines.put((time.monotonic(), line.split()))
-            elif any(s in line for s in ("holds its weights, session", "slot drafters on",
-                                         "pipelined group", "strata mtp: draft layer loaded",
-                                         "strata serve: suffix drafts:", "strata serve: lookup chain:",
-                                         "drafts accepted ")):
-                self.logs.append(line)
+            elif signal := diagnostic(line):
+                self.logs.append(signal + "\n")
         if pipe is self.p.stdout:
             self.lines.put((time.monotonic(), ["EOF"]))
 
@@ -388,6 +526,13 @@ def requests(engine, case, prompts, limit, results, pin=0):
                        accepted=int(words[6]), proposed=int(words[7]), reused=int(words[8]),
                        fresh=int(words[14]), finish=words[5])
             require(words[5] == "length", "early admission stop")
+            extra = fields(words[16:])
+            row.update(expert_hits=int(words[9]), expert_lookups=int(words[10]),
+                       expert_ram_reads=int(words[11]), expert_file_reads=int(words[12]),
+                       expert_file_mb=float(words[13]), expert_offload=int(words[15]))
+            for key in ("experts_streamed", "chunk"):
+                if key in extra:
+                    row[key] = int(extra[key])
             if not case.mtp:
                 require(row["accepted"] == row["proposed"] == 0, "unexpected admission drafts")
             if batch:
@@ -502,6 +647,8 @@ def run(case, profile, record, timed, prime):
         record["info"] = {key: info[key] for key in (
             "context", "kv", "kv_extended", "T", "I", "prefill_stages", "prefill_cap",
             "kv_mapped_bytes", "kv_reserved_bytes", "ring_cap", "R", "bits",
+            "expert_slots", "expert_slots_primary", "expert_cache_mib", "expert_cache_primary_mib",
+            "stream_all_min", "prefill_pipe", "arena_mib",
             "batch_slots", "batch_groups", "spec", "mtp_max", "lookup", "kv_resident", "engine", "vram_free_mib"
         ) if key in info}
         if prime:
@@ -518,6 +665,8 @@ def run(case, profile, record, timed, prime):
         engine.close(success)
     logs = "".join(engine.logs)
     check_info(case, kv, info, logs)
+    if getattr(case, "contention", None):
+        observe_contention(case, record, logs)
     if case.mtp and case.slots == 1:
         solo_drafts(record["rows"][0], logs, bool(prime))
     record["status"] = "legacy" if case.legacy else "measured"
@@ -572,6 +721,8 @@ def qualify(case, records):
         return {"status": "incomplete"}
     if case.legacy or case.rounds < 40:
         return {"status": "smoke"}
+    if case.contention:
+        return dict(status="incomplete", error="unverified contention mode")
     for kv, group in records.items():
         for i, record in enumerate(group):
             deltas = record.get("kv_delta")
@@ -634,7 +785,19 @@ def parse_args(argv=None):
     parser.add_argument("--context", type=int, default=524288)
     parser.add_argument("--resident", type=int, default=196608)
     parser.add_argument("--no-mtp", dest="mtp", action="store_false")
+    parser.add_argument("--resident-experts", action="store_true", default=None)
+    parser.add_argument("--mmap-experts", action="store_true", default=None)
+    parser.add_argument("--ple-io", choices=("direct", "mmap", "ram"))
+    parser.add_argument("--prefill-pipe", choices=("0", "1"))
+    parser.add_argument("--prefill", type=int, help="override the profile's prompt chunk cap")
+    parser.add_argument("--peer-device", choices=("1",))
+    for key in ("--expert-cache", *HELPERS):
+        parser.add_argument(key, metavar="SLOTS")
+    parser.add_argument("--switch", action="append", default=[], metavar="NAME=N",
+                        help="explicit benchmark switches: " + ", ".join(SWITCHES))
     c = parser.parse_args(argv)
+    if c.prefill is not None and not 1 <= c.prefill <= c.context:
+        parser.error("invalid prefill chunk cap")
     if c.prompt_set and c.mode != "warm":
         parser.error("--prompt-set requires --mode warm")
     c.warmup_decode = c.decode
@@ -648,7 +811,8 @@ def parse_args(argv=None):
     if not math.isfinite(c.stagger) or c.stagger <= 0:
         parser.error("stagger must be positive")
     cuts = [int(x) for x in c.split.split(",")] if c.split else []
-    if (len(c.gpus) != len(set(c.gpus)) or min(c.gpus) < 0 or len(c.gpus) != len(cuts)+1
+    extra_devices = selection(parser, c)
+    if (len(c.gpus) != len(set(c.gpus)) or min(c.gpus) < 0 or len(c.gpus) != len(cuts)+1+extra_devices
             or [0, *cuts, 40] != sorted({0, *cuts, 40}) or (not cuts and c.groups != 1)):
         parser.error("use distinct GPUs and valid layer cuts")
     if not (0 <= c.resident <= c.context and c.decode >= 2 and c.prompt >= 2
@@ -812,7 +976,8 @@ def restore(case, profile, header, formats):
 def main():
     case = parse_args()
     profile = json.loads(case.profile.read_text(encoding="utf-8-sig"))
-    case.prefill = int(profile["args"][profile["args"].index("--prefill") + 1])
+    if case.prefill is None:
+        case.prefill = int(profile["args"][profile["args"].index("--prefill") + 1])
     ids = json.loads(case.corpus.read_text(encoding="utf-8")) if case.corpus else list(range(2000, 2512))
     require(isinstance(ids, list) and ids and all(type(x) is int and x >= 0 for x in ids),
             "expected a JSON array of public token IDs")
