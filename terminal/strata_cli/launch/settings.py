@@ -11,6 +11,7 @@ a value that cannot be run at all (a port that is not a number, an unknown acces
 from __future__ import annotations
 
 import difflib
+import os
 import re
 import sys
 from pathlib import Path
@@ -546,6 +547,15 @@ def kv_streaming(s: LaunchSettings) -> bool:
     return 0 < (s.kv_resident or 0) < (s.context or 0)
 
 
+def kv_window_env(s: LaunchSettings, env: dict | None = None) -> dict:
+    """Use the inherited floor unless a launch or its resolved config overrides it."""
+    key = "STRATA_KV_RESIDENT_MIN"
+    value = (s.extra if env is None else env).get(key)
+    if value is None or str(value).lower() in ("off", "unset", "none"):
+        value = os.environ.get(key, "0")
+    return {key: str(value)}
+
+
 def extended_kv_bytes(s: LaunchSettings) -> int:
     """Validate a launch before setup or downloads. The engine also checks each device."""
     from strata_control import qwen4_family, qwen4_fit
@@ -570,7 +580,27 @@ def extended_kv_bytes(s: LaunchSettings) -> int:
     if any(k in s.extra for k in ("--kv", "--kv-tail", "--kv-tail-tokens", "--kv-kvarn-iters", "--kv-resident",
                                   "--max-context", "--max-ctx", "--batch", "--slots", "--parallel")):
         raise ValueError("Use the launch memory, context and parallel options without duplicate --set overrides.")
-    return qwen4_fit.kv_cache_bytes(s.context, s.kv or "int8", s.kv_tail)
+    return qwen4_fit.kv_cache_bytes(s.context, s.kv or "int8", s.kv_tail,
+                                    resident=s.kv_resident or 0, env=kv_window_env(s))
+
+
+def kvarn_memory(s: LaunchSettings, *, parallel: int | None = None, env: dict | None = None) -> str:
+    """Report target payloads across all ten attention layers, independent of the layer cut."""
+    from strata_control import qwen4_fit
+    slots = (s.parallel if parallel is None else parallel) or 1
+    window = kv_window_env(s, env)
+    stage = qwen4_fit.kvarn_stage_bytes(s.context, s.kv, s.kv_tail, resident=s.kv_resident or 0,
+                                        batch=slots if slots > 1 else 0, env=window)
+    payload = qwen4_fit.kv_cache_bytes(s.context, s.kv, s.kv_tail, resident=s.kv_resident or 0, env=window)
+    mib = 1 << 20
+    sessions = stage["sessions"]
+    placement = f"{stage['resident']:,} GPU cells per layer" if stage["resident"] else "fully resident"
+    text = f"At {s.context:,} tokens, the estimated {s.kv} cache and exact ring ({placement}) use {payload / mib:,.2f} MiB on GPU per session."
+    if sessions > 1:
+        text += f" Main session plus {slots} slots total {payload * sessions / mib:,.2f} MiB across GPUs."
+    if stage["backing"]:
+        text += f" Cache backing adds {stage['backing'] / mib:,.2f} MiB of pinned RAM in total."
+    return text + " Excludes other state, drafts and staging. Staging may borrow expert memory."
 
 
 def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | None, disk_free_gb: float | None = None, unified: bool = False, vendor: str | None = None,
@@ -583,8 +613,9 @@ def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | Non
             size = extended_kv_bytes(s)
         except ValueError as exc:
             return [Notice("error", str(exc))]
-        detail = f"Requested GPU window of {s.kv_resident} cells per layer with backing in RAM. " if kv_streaming(s) else ""
-        out.append(Notice("warn", detail + f"At full residency the {s.kv or 'int8'} cache and exact ring need {size / (1 << 20):,.2f} MiB per session before scratch and draft memory.",
+        detail = kvarn_memory(s) if s.kv in KVARN_FORMATS else (
+            f"At full residency the {s.kv or 'int8'} cache and exact ring need {size / (1 << 20):,.2f} MiB per session before scratch and draft memory.")
+        out.append(Notice("warn", detail,
                           "Requires an installed Qwen4 GGUF CUDA engine with extended KV support on SM 7.5 or newer."))
     if s.family != QWEN4_FAMILY:
         chose4 = [n for n, v in (("--ple", s.ple), ("--effort", s.effort), ("--loop", s.loop if s.loop == "on" else None)) if v]

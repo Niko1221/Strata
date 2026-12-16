@@ -398,6 +398,25 @@ class FolderStep(Base):
 
 
 class ContextStep(Base):
+    def test_kvarn_window_and_slot_estimates(self):
+        from strata_cli.launch.screens import ContextScreen, ParallelScreen
+
+        async def case(app, pilot, ctx):
+            await app.push_screen(ContextScreen())
+            await pilot.pause()
+            self.assertIn("+1.3 GB", flat(app))     # per session with 196608 resident cells at 512K
+            self.assertIn("pinned RAM", flat(app))
+            await app.push_screen(ParallelScreen())
+            await pilot.pause()
+            self.assertIn("Default (1 request)", flat(app))
+            self.assertIn("13,996.58 MiB of pinned RAM", flat(app))
+            await press(pilot, "up")
+            self.assertIn("Main session plus 3 slots", flat(app))
+
+        s = S.LaunchSettings(family=S.QWEN4_FAMILY, model="UD-IQ4_XS", kv="kvarn4", context=524288,
+                             kv_resident=196608, parallel=4)
+        self.run_app(case, ctx=make_ctx(HW_24, settings=s))
+
     def reach(self):
         async def f(app, pilot, ctx):
             await press(pilot, "enter", "enter", "enter")

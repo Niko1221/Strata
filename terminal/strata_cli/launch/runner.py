@@ -2967,8 +2967,15 @@ class Runner:
                                     f"To change it, run: strata profile set {name} {key}=<value>", level="warn")
             want[key] = saved[key]
         keep = profiles.hand_set_keys(cur)
-        if S.extended_kv(self.s) and "parallel" in keep:
-            _check_kv_route(self._extended_kv_caps, self.s, read_config(config), parallel=want["parallel"])
+        if S.extended_kv(self.s):
+            cfg = read_config(config)
+            if "parallel" in keep:
+                _check_kv_route(self._extended_kv_caps, self.s, cfg, parallel=want["parallel"])
+            if self.s.kv in S.KVARN_FORMATS:
+                slots = want.get("parallel", cfg.get("parallel", 1))
+                env = cfg.get("env") or {}
+                if slots != (self.s.parallel or 1) or S.kv_window_env(self.s, env) != S.kv_window_env(self.s):
+                    self.emit("config", S.kvarn_memory(self.s, parallel=slots, env=env))
         if saved != want or cur.get("hand_set", []) != keep:
             proposed = {k: v for k, v in cur.items() if k != "hand_set"}
             proposed["overrides"] = want

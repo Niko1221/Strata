@@ -330,6 +330,31 @@ class ExtendedKv(unittest.TestCase):
         self.assertIn("359.32 MiB", notes[0].text)
         self.assertFalse(any("int8 is used" in n.text for n in notes))
 
+    def test_streamed_cache_budget_counts_the_main_session_and_all_slots(self):
+        from strata_cli.launch.catalog import Catalog
+        s = self.settings("--kv", "kvarn4", "--kv-resident", "196608", "--parallel", "4").copy(context=524288)
+        # 49152 packed pages, 4095 sets of affine records and validity words, counter and exact ring.
+        expected = 10 * (49152 * 512 * 4 + 4095 * 6148 + 8 + 1048576)
+        self.assertEqual(S.extended_kv_bytes(s), expected)
+        self.assertEqual(Catalog.kv_gb(None, s.context, s.kv, FAM, resident=s.kv_resident), expected / 1e9)
+        detail = S.check_qwen4(s, vram_gb=24, ram_gb=64, vendor="nvidia")[0].text
+        for part in ("524,288 tokens", "196,608 GPU cells", "1,210.10 MiB", "4 slots", "6,050.49 MiB",
+                     "13,996.58 MiB of pinned RAM", "Excludes other state, drafts and staging"):
+            self.assertIn(part, detail)
+
+    def test_rounded_windows_and_environment_in_the_estimate(self):
+        s = self.settings("--kv", "kvarn4", "--kv-resident", "1").copy(context=8192)
+        with mock.patch.dict(os.environ, STRATA_KV_RESIDENT_MIN="5025"):
+            self.assertIn("5,028 GPU cells", S.kvarn_memory(s))
+            override = s.copy(extra={"STRATA_KV_RESIDENT_MIN": "2048"})
+            self.assertIn("2,048 GPU cells", S.kvarn_memory(override))
+            self.assertLess(S.extended_kv_bytes(override), S.extended_kv_bytes(s))
+            full = s.copy(kv_resident=8190)
+            self.assertEqual(S.extended_kv_bytes(full), S.extended_kv_bytes(s.copy(kv_resident=0)))
+            self.assertIn("fully resident", S.kvarn_memory(full))
+            self.assertNotIn("pinned RAM", S.kvarn_memory(full))
+            self.assertNotIn("slots total", S.kvarn_memory(full))
+
     def test_unsupported_routes_cannot_silently_drop_the_request(self):
         s = self.settings("--kv", "kvarn4")
         for changes in (dict(family="qwen"), dict(model="Compact"), dict(kv_tail=3), dict(kv_tail=-128), dict(kv_tail=65664),
@@ -465,7 +490,8 @@ class ExtendedKv(unittest.TestCase):
         self.assertEqual(R.fit_parallel_for(None, s, 48, "cuda"), 1)
         self.assertEqual(C._parallel_word({}, s), "1")
         with Home() as home:
-            r = R.Runner(s, catalog=catalog(HW_NVIDIA))
+            events = []
+            r = R.Runner(s, catalog=catalog(HW_NVIDIA), emit=events.append)
             r._extended_kv_caps = {"version": 1, "formats": ["kvarn4"]}
             cfg = Path(home.base) / "cfg.json"
             cfg.write_text(json.dumps(R.apply_choices(dict(self.base, parallel=4, tokenizer="tokenizer"), s)), encoding="utf-8")
@@ -477,6 +503,7 @@ class ExtendedKv(unittest.TestCase):
             r._extended_kv_caps["routes"] = [{"formats": ["kvarn4"], "batch": True}]
             r.ensure_profile(cfg)
             self.assertEqual(profiles.load(r.profile)[0]["overrides"]["parallel"], 4)
+            self.assertIn("Main session plus 4 slots", events[-1].text)
 
 
 class Notices(unittest.TestCase):
