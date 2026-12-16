@@ -482,6 +482,8 @@ bool VitGpu::encode(const PreparedImage& img, std::vector<float>& rows, int& nx,
     VitGpuImpl& m = *impl_;
     const VitGeometry& g = m.g;
     if (m.layers.empty()) { err = "the tower is not loaded"; return false; }
+    // a video's frame pair (two frames against the two temporal taps) is read by the CPU, CUDA and HIP towers only
+    if (!img.chw1.empty()) { err = "this GPU picture reader cannot read videos yet; the CPU picture reader can"; return false; }
     if (img.w <= 0 || img.h <= 0 || img.w % g.align() != 0 || img.h % g.align() != 0) { err = "the picture size is not a multiple of patch * merge"; return false; }
     if (g.head_dim > 96 || g.head_dim % 4 != 0) { err = "this head size is not handled by the GPU attention kernel"; return false; }
     const int P = g.patch, D = g.width, H = g.heads, HD = g.head_dim, F = g.ffn;
