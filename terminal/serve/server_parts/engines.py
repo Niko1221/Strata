@@ -905,25 +905,40 @@ def profile_shape(path: str) -> tuple[int, int] | None:
 
 
 def learned_profile_args(cfg: dict, args: list[str]) -> list[str]:
-    """#477 (opt-in): "expert_profile_save": "<path>" in the config has the engine (0.1.36+) save what its adaptive
-    tier learned there - on QUIT and every "expert_profile_save_every" minutes (10 by default, 0 = at QUIT only) -
-    and the next start begins from it instead of the config's --expert-profile, when it is a profile of the same
-    model (its header's layers and experts match); otherwise from the config's own, as before.  A relative path is
-    the engine's (the config's "cwd").  Without the key, the arguments are the config's, unchanged."""
-    save = cfg.get("expert_profile_save")
-    if not isinstance(save, str) or not save.strip() or "--expert-profile-save" in args:
-        return args
-    args = args + ["--expert-profile-save", save]
-    every = cfg.get("expert_profile_save_every")
-    if isinstance(every, (int, float)) and not isinstance(every, bool) and every >= 0:
-        args += ["--expert-profile-save-every", str(every)]
-    if "--expert-profile" in args[:-1]:
-        i = args.index("--expert-profile") + 1
+    """#477 (opt-in): the save flag or config key lets the next start reuse a compatible learned STRP profile.
+    Look relative to the engine's working directory, and keep the original profile when either shape is unknown."""
+    def last_value_index(flag: str) -> int | None:
+        for i in range(len(args) - 1, -1, -1):
+            if args[i] == flag:
+                value = args[i + 1] if i + 1 < len(args) else None
+                if isinstance(value, str) and value.strip() and not value.startswith("--"):
+                    return i + 1
+                return None
+        return None
+
+    if "--expert-profile-save" in args:
+        save_at = last_value_index("--expert-profile-save")
+        if save_at is None:
+            return args
+        save = args[save_at]
+    else:
+        save = cfg.get("expert_profile_save")
+        if not isinstance(save, str) or not save.strip():
+            return args
+        args = [*args, "--expert-profile-save", save]
+        every = cfg.get("expert_profile_save_every")
+        if ("--expert-profile-save-every" not in args and isinstance(every, (int, float))
+                and not isinstance(every, bool) and every >= 0):
+            args += ["--expert-profile-save-every", str(every)]
+
+    profile_at = last_value_index("--expert-profile")
+    if profile_at is not None:
         here = cfg.get("cwd") or "."
-        learned = profile_shape(save if os.path.isabs(save) else os.path.join(here, save))
-        base = profile_shape(args[i] if os.path.isabs(args[i]) else os.path.join(here, args[i]))
+        learned = profile_shape(os.path.join(here, save))
+        base = profile_shape(os.path.join(here, args[profile_at]))
         if learned is not None and learned == base:
-            args[i] = save
+            args = list(args)
+            args[profile_at] = save
     return args
 
 

@@ -2861,6 +2861,48 @@ class LearnedProfile(unittest.TestCase):
         (d / "learned.bin").write_bytes((d / "learned.bin").read_bytes()[:30])   # truncated
         self.assertEqual(engine_args(cfg)[:2], ["--expert-profile", "base.bin"])
 
+    def test_save_flag_reloads_an_existing_compatible_profile(self):
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            self.write(folder / "base.bin")
+            args = ["--expert-profile", "base.bin", "--expert-profile-save", "learned file.bin",
+                    "--expert-profile-save-every", "7"]
+            cfg = {"args": list(args), "cwd": name}
+            self.assertEqual(engine_args(cfg), args)
+            self.write(folder / "learned file.bin")
+            wanted = [args[0], args[3], *args[2:]]
+            self.assertEqual(engine_args(cfg), wanted)
+            self.assertEqual(engine_args({**cfg, "expert_profile_save": "other.bin", "expert_profile_save_every": 3}), wanted)
+            self.assertEqual(cfg["args"], args)
+            self.write(folder / "learned file.bin", ne=256)
+            self.assertEqual(engine_args(cfg), args)
+
+    def test_learned_profile_uses_the_effective_cli_options(self):
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            self.write(folder / "first-base.bin", ne=256)
+            self.write(folder / "actual-base.bin")
+            self.write(folder / "learned.bin")
+            args = ["--expert-profile", "first-base.bin", "--expert-profile-save", "obsolete.bin",
+                    "--expert-profile", "actual-base.bin", "--expert-profile-save", "learned.bin"]
+            wanted = list(args)
+            wanted[5] = "learned.bin"
+            self.assertEqual(engine_args({"args": args, "cwd": name}), wanted)
+
+    def test_malformed_cli_save_does_not_fall_back_to_the_json_key(self):
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            self.write(folder / "base.bin")
+            self.write(folder / "learned.bin")
+            args = ["--expert-profile", "base.bin", "--expert-profile-save", "learned.bin", "--expert-profile-save"]
+            cfg = {"args": list(args), "cwd": name, "expert_profile_save": "learned.bin"}
+            self.assertEqual(engine_args(cfg), args)
+
+    def test_save_cadence_remains_an_explicit_option(self):
+        args = ["--expert-profile-save-every", "7"]
+        cfg = {"args": list(args), "expert_profile_save": "learned.bin", "expert_profile_save_every": 3}
+        self.assertEqual(engine_args(cfg), [*args, "--expert-profile-save", "learned.bin"])
+
     def test_no_profile_in_the_args(self):
         cfg = {"args": ["--native", "x"], "expert_profile_save": "learned.bin"}
         self.assertEqual(engine_args(cfg), ["--native", "x", "--expert-profile-save", "learned.bin"])
