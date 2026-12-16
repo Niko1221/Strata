@@ -103,7 +103,7 @@ public:
         }
     }
     int max_t() const { return max_t_; }
-    // Whether the ordinary draft round catches up only the retained rows, on its own stream.
+    // Whether the ordinary draft round uses retained-width catch-up without experimental draft paths.
     bool retained_serial_catchup() const;
     uint64_t vram_bytes() const { return vram_; }
 

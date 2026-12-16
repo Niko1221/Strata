@@ -29270,20 +29270,20 @@ int main(int argc, char** argv) {
                 if (draft_on && !eos && produced_n < cap_now()) {
                     drafted = req_df2 ? ((!merged && defer_df2(a)) || draft_df2(a)) : draft_mtp_only();
                 } else if (serial_terminal_mtp) {
-                    drafted = strata::program::draft_kv::finish_serial_window(
-                        o.prompt_cache > 0 && req_ckpt, merged, a + 1, [&](int kept) {
-                            if (!stop_bound || hold_on || !req_sp.greedy || mtp.coupled() || gated_proposal ||
-                                req_df2 || srv_mtp_tree || srv_round_tree || from_sfx || chain_n > 0 ||
-                                win_forced || kept > mtp.max_t()) {
-                                // This request can share the session identity with ordinary MTP. Only publish
-                                // earlier prompt checkpoints when its terminal rows did not get caught up.
-                                terminal_mtp_kv_current = false;
-                                return true;
-                            }
+                    using strata::program::draft_kv::TerminalResult;
+                    const bool supported = stop_bound && !hold_on && req_sp.greedy && !mtp.coupled() &&
+                        !gated_proposal && !req_df2 && !srv_mtp_tree && !srv_round_tree && !from_sfx &&
+                        chain_n == 0 && !win_forced && a < mtp.max_t();
+                    const auto terminal = strata::program::draft_kv::finish_serial_window(
+                        o.prompt_cache > 0 && req_ckpt, merged, a + 1, supported, [&](int kept) {
                             // Linear commit retained window[0..a]. For cell p+i use that row's residual and
                             // outv[i], its verified next token. Include the exempt last cell to match draft width.
                             return mtp.prefill(ver.final_R_all(), outv.data(), kept, p, err);
                         });
+                    drafted = terminal != TerminalResult::failed;
+                    // This request shares the session identity with ordinary MTP. Use earlier prompt
+                    // checkpoints when its terminal rows needed catch-up through another path.
+                    terminal_mtp_kv_current = terminal != TerminalResult::needs_replay;
                 }
                 {
                     const Clock::time_point tw3 = Clock::now();

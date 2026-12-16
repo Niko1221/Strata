@@ -1224,7 +1224,7 @@ bool MtpDrafter::dual_stream_active() const {
 }
 
 bool MtpDrafter::retained_serial_catchup() const {
-    return !mtp_catchup_all() && !dual_stream_active();
+    return !mtp_catchup_all() && !dual_stream_active() && !vocab_tier_.enabled();
 }
 
 namespace {
