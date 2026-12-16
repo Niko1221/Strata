@@ -6,15 +6,15 @@
 //! `STRATA_CLI_PYTHON=off` to refuse the fallback (useful to prove a command is native); `STRATA_CLI_TRACE=1` prints which
 //! path a command took to stderr.
 //!
-//! Native today: `--version`, `--native-status`, and `hub` (the Hugging Face model and harness-adapter browser and
-//! downloader). Every other argument is handed to the Python CLI until its command is ported; the migration list is in
-//! `docs/RUST_CLI.md`.
+//! Native today: `--version`, `--native-status`, `complete`, `install`, `hub` (the Hugging Face model and harness-adapter
+//! browser and downloader), the connection/config family on POSIX, and `presets list|show`. Every other argument is
+//! handed to the Python CLI until its command is ported; the migration list is in `docs/RUST_CLI.md`.
 
 use std::env;
 
 use std::ffi::OsString;
 use std::process::ExitCode;
-use strata_cli::{app, completion, connection, hub, install};
+use strata_cli::{app, completion, connection, hub, install, presets};
 
 const PRODUCT_VERSION: &str = env!("STRATA_PRODUCT_VERSION");
 const BUILD_VERSION: &str = env!("STRATA_BUILD_VERSION");
@@ -41,6 +41,7 @@ fn main() -> ExitCode {
         Some("install") => install::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
         Some("connection") => connection::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
         Some("config") => connection::run(&args[..]).unwrap_or_else(|| app::fallback(&args)),
+        Some("presets") => presets::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
         _ => app::fallback(&args),
     }
 }

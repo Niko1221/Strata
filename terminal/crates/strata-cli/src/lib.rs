@@ -4,3 +4,4 @@ pub mod completion;
 pub mod connection;
 pub mod hub;
 pub mod install;
+pub mod presets;
