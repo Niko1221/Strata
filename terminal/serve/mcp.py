@@ -45,6 +45,11 @@ PROTOCOL = "2025-06-18"               # the MCP revision Strata asks for; the se
 # image_results: None = not set in the config, which means on when the loaded model has a picture reader (#2343, the owner's rule
 # that every picture-capable model reads pictures by default); true / false in the config decide it (resolve_image_results)
 DEFAULTS = {"timeout_s": 60.0, "max_result_chars": 20000, "max_rounds": 8, "start_timeout_s": 120.0, "image_results": None}
+# One tool result carries at most MAX_RESULT_IMAGES pictures to the model, each of at most MAX_IMAGE_CHARS base64
+# characters (about 18 MB decoded); the rest are named in the text.  serve/server.py's lift of a picture a tool left
+# as base64 in its TEXT obeys the same cap, so the two MCP picture paths agree (#2343).
+MAX_RESULT_IMAGES = 4
+MAX_IMAGE_CHARS = 24_000_000
 
 
 def resolve_image_results(settings: dict, has_picture_reader: bool) -> bool:
@@ -558,10 +563,10 @@ def cache_images(result, directory):
         if not isinstance(block, dict):
             continue
         mime = block.get("mimeType")
-        if block.get("type") != "image" or mime not in types or len(images) >= 4:
+        if block.get("type") != "image" or mime not in types or len(images) >= MAX_RESULT_IMAGES:
             continue
         encoded = block.get("data")
-        if not isinstance(encoded, str) or len(encoded) > 24_000_000:
+        if not isinstance(encoded, str) or len(encoded) > MAX_IMAGE_CHARS:
             continue
         try:
             data = base64.b64decode(encoded, validate=True)

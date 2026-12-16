@@ -23,3 +23,15 @@ The transport tests use an existing mock engine and scripted tool response. They
 ## Browser layout checks
 
 Use a configured image MCP fixture and the mock engine; no GPU is needed for the transport or layout check. Include a long tool name and long text result, and check a running call while Stop is visible. At viewport widths 320, 390, 640, 768 and 1280 pixels, the document must not be wider than the viewport and the preview must fit its chat bubble. Also expand tool details, reload the page, and check that the preview and download link return. A missing cache may remove the picture but must not prevent the next text turn.
+
+## A picture a tool left as base64 in its text
+
+A client that runs the MCP server itself (Chatbox and other clients built on the AI SDK) does not send a picture as
+an image part: for a chat-completions upstream the SDK JSON-stringifies a `content` tool output, so the base64 lands
+inside the tool message - a 2 MB photo is 3,117,060 characters, about 780,000 tokens, and the request dies before it
+reaches the model. `Service._lift_pictures_from_tool_text` takes such a picture out of the tool's text and gives it
+to the encoder on Strata's own image path, leaving the line `[image (image/png, 1,508 bytes)]` in the text so the
+model still knows what it is looking at. Only a tool's text is read this way (a user who pastes base64 means the
+characters), the bytes are matched by magic number rather than by any label a client sends, and the caps are the ones
+above: `MAX_RESULT_IMAGES` pictures per result and `IMAGE_URL_MAX` bytes each. The check runs on every request,
+because clients resend the whole history every turn. Tests: `python -m unittest serve.test_tool_text_images`.
