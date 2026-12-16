@@ -153,7 +153,9 @@ class Chain(unittest.TestCase):
                 self.assertEqual(setup.qwen4_metal_prepare(paths, strata, ple, tok_files(root), mtp), True)
             self.assertEqual((first, len(ran)), (4, 4))                                               # nothing ran the second time
             with mock.patch.multiple(setup, run=fake_tools(ran), qwen4_ensure_zstd=lambda: None, say=lambda *x, **y: None):
-                os.utime(strata, None)                                                                # a newer .strata: the conversion and what depends on it run again, not the draft layer
+                # a newer .strata: the conversion and what depends on it run again, not the draft layer.  A minute ahead, not "now": the outputs were written a moment ago, and on Windows
+                # (a system clock that ticks every ~15 ms, a file time taken from it) "now" can equal or trail their time, so the step looked fresh (the 2026-12-15 Windows runner)
+                os.utime(strata, (time.time() + 60, time.time() + 60))
                 setup.qwen4_metal_prepare(paths, strata, ple, tok_files(root), mtp)
             self.assertEqual([Path(c[1]).name for c in ran[4:]], ["qwen4_strata_to_gguf.py", "iq_pack.py", "qwen4_strata_pack_fix.py"])
 
