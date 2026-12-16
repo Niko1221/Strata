@@ -113,6 +113,7 @@ class EnginePackage:
     installed_bytes: int
     notes: str = ""
     shape: str = ""                 # the engine of one model shape (feed member ``shape_engines``, strata_control/shape_engine.py): its compiled geometry's name; "" for the others
+    features: tuple | None = None   # the capability words of the package's manifest ("strata_on_main", "strata_tiers"), copied into the entry by feed_tool so a PC can judge the engine it is ABOUT to install; None: the entry carries none (an older feed)
 
     @property
     def label(self) -> str:
@@ -123,7 +124,7 @@ class EnginePackage:
                 "archs": list(self.archs), "min_driver": dict(self.min_driver), "min_runtime": self.min_runtime,
                 "build_id": self.build_id, "size": self.size, "installed_bytes": self.installed_bytes,
                 "format": self.format, "url": self.url, "sha256": self.sha256, "manifest_sha256": self.manifest_sha256,
-                **({"shape": self.shape} if self.shape else {})}
+                **({"shape": self.shape} if self.shape else {}), **({"features": list(self.features)} if self.features is not None else {})}
 
 
 @dataclass(frozen=True)
@@ -293,7 +294,7 @@ class Feed:
     #: ``models_dropped`` (and the log); the rest of the feed, and the other models, work. Older Controls ignore the member.
     models: tuple[FeedModel, ...] = ()
     models_dropped: tuple[str, ...] = ()
-    #: the detached signature that went with ``raw`` (fetch fills it for a feed that has models: the cache of the model list keeps both)
+    #: the detached signature that went with ``raw`` (fetch fills it on every read: the cache of the feed keeps both)
     signature: bytes = b""
     #: the engines of model shapes (feed member ``shape_engines``, EnginePackage with ``shape``): a separate component for each shape, fetched when a model of that shape is
     #: chosen (strata_control/shape_engine.py). Kept out of ``engine`` so that `strata update` never picks one as THE engine. Older Controls ignore the member.
@@ -356,7 +357,8 @@ def _engine_package(item: dict, skipped: list | None = None) -> EnginePackage | 
                          build_id=_need(item, "build_id", str, where), url=_need(item, "url", str, where), format=fmt,
                          size=size, sha256=_hex(item.get("sha256"), where),
                          manifest_sha256=_hex(item.get("manifest_sha256"), where), installed_bytes=installed,
-                         notes=str(item.get("notes") or ""))
+                         notes=str(item.get("notes") or ""),
+                         features=tuple(str(x) for x in item["features"] if isinstance(x, str)) if isinstance(item.get("features"), list) else None)
 
 
 def _shape_engine_package(item: dict, skipped: list | None = None) -> EnginePackage | None:
@@ -714,7 +716,7 @@ def fetch(source: str, trusted: dict[str, bytes], *, timeout: float = 30, say=No
         raise FeedError(f"the update feed could not be read: {exc}", 6) from None
     guards.setdefault("server_now", transfer.server_date())
     loaded = verify_and_parse(payload, signature, source=location, trusted=trusted, **guards)
-    return dataclasses.replace(loaded, signature=signature) if loaded.models else loaded
+    return dataclasses.replace(loaded, signature=signature)          # always: the kept copy of the feed (feed_models.remember) serves the model list AND the engine plan of a PC that has no engine yet
 
 
 # ---------------------------------------------------------------------------------------------- hardware and selection

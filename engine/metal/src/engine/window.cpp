@@ -17,6 +17,7 @@
 #include "resource_path.h"
 #include "ref_quant.h"
 #include "arena_budget.h"
+#include "prompt_v6_types.h"
 #include "ple_conv_kw.h"
 #include "stream.h"
 #include "geo.h"
@@ -2068,7 +2069,9 @@ bool Window::stream_arena(std::string& err) {
     }
     am.available = avail_now();
     if (main_ss_ && main_ss_->ple.table && main_ss_->ple.table->mode() == strata::kernels::PleIo::Mmap)
-        am.ple_mapped = (double) ss_->ple.table->rows() * 192.0;   // a row is at most 192 bytes (Q8_0 + its scale)
+        // 192 bytes a row covers IQ4_NL / Q5_1 / Q8_0 (the figure every earlier engine used); a BF16 table has two bytes a value (Qwen4: 256 B a row),
+        // so the table's own size counts when it is larger (a 41 GB BF16 table would otherwise be counted as 30.7 GB)
+        am.ple_mapped = std::max((double) ss_->ple.table->rows() * 192.0, (double) ss_->ple.table->table_bytes());
     if (const char* e = std::getenv("STRATA_METAL_KEEP_FREE_GB")) am.keep_gb = std::atof(e);
     if (const char* e = std::getenv("STRATA_METAL_ARENA_GB")) am.arena_gb = std::atof(e);
     const bool addback = !(std::getenv("STRATA_METAL_ARENA_ADDBACK") && std::atoi(std::getenv("STRATA_METAL_ARENA_ADDBACK")) == 0);   // 0: the fill counts its own chunk buffers as pressure (the old behaviour; for measuring)

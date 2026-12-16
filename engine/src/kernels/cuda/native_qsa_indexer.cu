@@ -129,7 +129,6 @@ __global__ void append(const float* __restrict__ raw, const int32_t* __restrict_
     append_body<TAB>(raw, pos_dev, pos_stride, n_steps, pos_base, gamma, epsilon, tail, dead, pooled, block_pos, max_cells,
                      theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt);
 }
-#if !defined(__HIPCC__)
 template <bool TAB>
 __global__ void append_groups(const float* raw, const int32_t* pos, int pos_stride, const float* gamma, float epsilon,
                               QsaIndexerAppendGroups groups, float theta_scale, float freq_scale, float corr_low,
@@ -139,7 +138,6 @@ __global__ void append_groups(const float* raw, const int32_t* pos, int pos_stri
                      0, gamma, epsilon, g.buffers.tail, g.buffers.dead, g.buffers.pooled, g.buffers.block_pos,
                      (int) g.max_cells, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt);
 }
-#endif  // !__HIPCC__
 
 // engine-latency: the commit's appends of several QSA layers in one launch, one block per layer (blockIdx.x); each block
 // first restores its layer's tail from the window's snapshot (the commit's copy_from_mapped), then runs append's body
@@ -275,6 +273,91 @@ bool overlaps(Span a, Span b) {
     const auto x = reinterpret_cast<std::uintptr_t>(a.p), y = reinterpret_cast<std::uintptr_t>(b.p);
     return x < y + b.n && y < x + a.n;
 }
+__device__ __forceinline__ float tree_qsa_warp_sum_nc(float v) {
+#if defined(__HIPCC__)
+#pragma clang fp contract(off)
+#endif
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+
+template <bool TAB>
+__global__ void __launch_bounds__(128) tree_intra_block_scores_kernel(
+    const float* __restrict__ idx_tail, const float* __restrict__ idx_raw,
+    const float* __restrict__ gamma, float epsilon, const float* __restrict__ q_idx,
+    const int32_t* __restrict__ step_in, const int32_t* __restrict__ step_sel,
+    const uint32_t* __restrict__ d_anc_mask, int64_t max_blocks,
+    float theta_scale, float freq_scale, float corr_low, float corr_high, float ext_factor, float mscale,
+    const int32_t* __restrict__ mtab, RopeTab rt, float* __restrict__ scores) {
+    const int t = (int) blockIdx.x;
+    const int b_off = (int) blockIdx.y;
+    const int d = (int) threadIdx.x;  // 0..127
+    const int pos0 = step_in[kStepPos];
+    const int b0 = pos0 / R;
+    const int n_bid = step_sel[(size_t) t * kStepCount + kStepNBid];
+    const int b = b0 + b_off;
+    if (b >= n_bid || b >= max_blocks) return;
+
+    __shared__ __align__(16) float values[D];
+    __shared__ float partials[32];
+    __shared__ int32_t s_anc[32];
+
+    const uint32_t inc = d_anc_mask[t] | (1u << t);
+    if (d < 32) {
+        if ((inc >> d) & 1u) {
+            const int ord = __popc(inc & ((1u << d) - 1u));
+            s_anc[ord] = d;
+        }
+    }
+    __syncthreads();
+
+    float sum = 0.0f;
+#pragma unroll
+    for (int j = 0; j < R; ++j) {
+        const int p = b * R + j;
+        float v;
+        if (p < pos0) {
+            v = idx_tail[(p & (R - 1)) * D + d];
+        } else {
+            const int anc_node = s_anc[p - pos0];
+            v = __half2float(__float2half_rn(idx_raw[(size_t) anc_node * D + d]));
+        }
+        sum = (j == 0) ? v : __fadd_rn(sum, v);
+    }
+    const float mean = __fmaf_rn(0.25f, sum, 0.0f);
+    // 4-wave (128-thread) RMS reduction, 0-ULP bit-identical to norm_scale (warps 4..7 are 0.0f)
+    const float mean_sq = mean * mean;
+    float square_sum = tree_qsa_warp_sum_nc(mean_sq);
+    const int wlane = d & 31;
+    if (wlane == 0) partials[d >> 5] = square_sum;
+    __syncthreads();
+    square_sum = warp_sum(wlane < 4 ? partials[wlane] : 0.0f);
+    const float scale = rsqrtf(square_sum / D + epsilon);
+    values[d] = scale * mean * gamma[d];
+    __syncthreads();
+
+    const int rope_pos = R * b;
+    const float ky = pooled_value<TAB>(values, d, rope_pos, theta_scale, freq_scale, corr_low, corr_high,
+                                       ext_factor, mscale, mtab, false, rt);
+    __syncthreads();
+    values[d] = ky;
+    __syncthreads();
+
+    // 4 waves (1 per indexer head), bit-identical float4 dot + warp XOR reduce + ReLU + head sum to qsa_block_scores.
+    const int h = d >> 5;
+    const int lane = d & 31;
+    const float4 k4 = reinterpret_cast<const float4*>(values)[lane];
+    const float4 q4 = reinterpret_cast<const float4*>(q_idx + ((size_t) t * 4 + h) * D)[lane];
+    float dot = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
+    dot = tree_qsa_warp_sum_nc(dot);
+    if (lane == 0) partials[h] = dot > 0.0f ? dot : 0.0f;
+    __syncthreads();
+
+    if (d == 0) {
+        scores[(size_t) t * max_blocks + b] = ((partials[0] + partials[1]) + partials[2]) + partials[3];
+    }
+}
+
 } // namespace
 
 void native_qsa_indexer_set_enabled(bool value) { enabled.store(value, std::memory_order_relaxed); }
@@ -310,7 +393,6 @@ void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_p
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
 
-#if !defined(__HIPCC__)
 void native_qsa_indexer_append_groups(const float* raw, const int32_t* pos, int pos_stride,
                                       const float* gamma, float epsilon, const QsaIndexerAppendGroups& groups,
                                       const QsaShapes& s, const RopeScaling& scaling, void* stream) {
@@ -343,7 +425,6 @@ void native_qsa_indexer_append_groups(const float* raw, const int32_t* pos, int 
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
-#endif  // !__HIPCC__
 
 void native_qsa_indexer_append_steps_layers(const float* raw0, int64_t raw_stride, const int32_t* relative_pos_device,
                                             int pos_stride, int n_steps, int32_t pos_base, float epsilon,
@@ -426,4 +507,34 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
+void native_qsa_tree_intra_block_scores(const float* idx_tail, const float* idx_raw, const float* gamma,
+                                        float epsilon, const float* q_idx, const int32_t* step_in,
+                                        const int32_t* step_sel, const uint32_t* d_anc_mask, int T,
+                                        int64_t max_blocks, const QsaShapes& s, const RopeScaling& scaling,
+                                        float* scores, void* stream) {
+    if (T <= 0 || T > 32 || max_blocks <= 0) return;
+    if (s.idx_dim != D || s.idx_block != R || s.idx_n_head != 4 || s.n_rot != ROT)
+        throw std::invalid_argument("native_qsa_tree_intra_block_scores: unsupported QSA shape");
+    const float theta_scale = powf((float) scaling.freq_base, -2.0f / ROT);
+    const RopeKernelArgs k = scaling.kernel_args(ROT);
+    const RopeTab rt = rope_table_for(scaling);
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    // Max completed intra-window blocks across depth < T is ceil((3 + T) / 4).
+    const unsigned max_intra_b = (unsigned) ((3 + T + 3) / 4);
+    const dim3 grid((unsigned) T, max_intra_b, 1u);
+    if (rt.cos != nullptr) {
+        tree_intra_block_scores_kernel<true><<<grid, 128, 0, st>>>(
+            idx_tail, idx_raw, gamma, epsilon, q_idx, step_in, step_sel, d_anc_mask, max_blocks,
+            theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor,
+            mrope_table(), rt, scores);
+    } else {
+        tree_intra_block_scores_kernel<false><<<grid, 128, 0, st>>>(
+            idx_tail, idx_raw, gamma, epsilon, q_idx, step_in, step_sel, d_anc_mask, max_blocks,
+            theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor,
+            mrope_table(), rt, scores);
+    }
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+
 } // namespace strata::kernels

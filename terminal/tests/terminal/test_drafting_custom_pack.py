@@ -34,7 +34,7 @@ class Base(unittest.TestCase):
         (self.data / "mtp" / "rt" / "experts.bin").write_bytes(b"e" * 100)
         (self.data / "mtp" / "rt" / drafting.VOCAB_NAME).write_bytes(b"v" * 100)
         self.exe = self.root / "strata"
-        self.exe.write_bytes(b"--mtp-draft-vocab FILE (or --mtp DIR ... --draft-fallback ... selector codebooks: Q4_0 rows")
+        self.exe.write_bytes(b"--mtp-draft-vocab FILE (or --mtp DIR ... --draft-fallback ... --draft-tap ... selector codebooks: Q4_0 rows")
         self.args = ["--native", "m.gguf", "--pack", str(self.data / "packs" / "tag"), "--mtp", str(self.data / "mtp" / "rt"),
                      "--spec", "2", "--max-context", "65536"]
         patcher = mock.patch.object(drafting, "ENGINE_SERVES_DFLASH2", True)
@@ -141,7 +141,34 @@ class TheConfigsOwnPack(Base):
                 self.assertIn("--draft-tap", decision.flags)
         cfg = self.cfg(drafting="dflash2", dflash2={"pack": str(path), "tap": "output"})
         self.apply(cfg)
-        self.assertNotIn("--draft-tap", cfg["args"], "an explicit output tap is the pinned default: no flag")
+        self.assertEqual(self.flag(cfg["args"], "--draft-tap"), "output", "an explicit output tap holds: the engine would pick block-input for a Qwen4 pack (#8806)")
+
+    def test_an_explicit_output_tap_is_passed_through(self):
+        path = self.pack()
+        for extra in ({"dflash2": {"pack": str(path), "family": "qwen4", "tap": "output"}},
+                      {"draft_model": str(path), "draft_tap": "output"}):
+            with self.subTest(extra=sorted(extra)):
+                cfg = self.cfg(drafting="dflash2", **extra)
+                decision = self.apply(cfg)
+                self.assertEqual(decision.drafter, "dflash2")
+                self.assertEqual(self.flag(cfg["args"], "--draft-tap"), "output")
+        cfg = self.cfg(drafting="dflash2", draft_model=str(path), user_args=["--draft-tap", "output"])
+        user_args.apply(cfg)
+        self.apply(cfg)
+        self.assertEqual(self.flag(cfg["args"], "--draft-tap"), "output", "the person's own --draft-tap output holds")
+        cfg = self.cfg(drafting="dflash2", draft_model=str(path))
+        self.apply(cfg)
+        self.assertNotIn("--draft-tap", cfg["args"], "no tap named: no flag, the engine chooses")
+
+    def test_an_engine_without_the_tap_option_gets_no_output_flag(self):
+        old = self.root / "strata-old"
+        old.write_bytes(b"\x7fELF old engine --draft-model --draft-fallback")
+        new = self.root / "strata-new"
+        new.write_bytes(b"\x7fELF new engine --draft-model --draft-fallback --draft-tap")
+        self.assertEqual(drafting.engine_flags("/p", tap="output", engine=old)[-2:], ("--draft-conf", f"{drafting.DRAFT_CONF:g}"))
+        self.assertEqual(drafting.engine_flags("/p", tap="output", engine=new)[-2:], ("--draft-tap", "output"))
+        self.assertEqual(drafting.engine_flags("/p", tap="block-input", engine=old)[-2:], ("--draft-tap", "block-input"), "block-input is asked for: the engine says if it cannot")
+        self.assertEqual(drafting.engine_flags("/p", tap="output")[-2:], ("--draft-tap", "output"), "unknown engine: the flag goes")
 
     def test_a_user_args_tap_is_kept(self):
         path = self.pack()
