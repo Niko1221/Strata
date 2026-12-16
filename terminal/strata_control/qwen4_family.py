@@ -15,8 +15,6 @@ STRATA_QWEN4_SHOW=1.  Never the owner's R2 bucket: that one is internal.
 
 from __future__ import annotations
 
-from strata_control import qwen4_atomic
-
 import json
 import os
 import sys
@@ -272,7 +270,7 @@ def metal_ud_hidden(build, backend, ram_gb, components=None) -> bool:
     if str(backend or "").lower() != "metal" or build not in GGUF_BUILDS or not ram_gb or engine_has("metal_q5_q8", components):
         return False
     try:
-        files_gb = (qwen4_fit.gguf_trunk_bytes(build) + qwen4_fit.gguf_runtime_ple_bytes(build)) / 1e9
+        files_gb = (qwen4_fit.gguf_trunk_bytes(build) + qwen4_fit.gguf_ple_bytes(build)) / 1e9
         return float(ram_gb) < files_gb + METAL_STREAM_FREE_GB
     except Exception:                                        # noqa: BLE001 - not judged: offered
         return False
@@ -284,8 +282,11 @@ def gsq_hidden(build, backend=None, components=None, *, public: bool | None = No
     is not judged (the install fetches the current one).  UD-Q4_K_M is not a GSQ-RCO build but is hidden here too from an app whose tables do not name it (APP_FEATURE_MIN["ud_q4_k_m"])."""
     if build == "UD-Q4_K_M" and app_too_old("ud_q4_k_m"):
         return f"UD-Q4_K_M needs Strata app {APP_FEATURE_MIN['ud_q4_k_m']} or newer"
-    if GGUF_QUANTS.get(build, {}).get("backends") == ("cuda",) and str(backend or "cuda").lower() != "cuda":
-        return "AtomicChat Uncensored GGUF builds have been validated on CUDA only."
+    if build in ATOMIC_BUILDS:
+        if str(backend or "cuda").lower() != "cuda":
+            return "AtomicChat Uncensored GGUF builds have been validated on CUDA only."
+        if app_too_old("atomic"):
+            return f"{build} needs Strata app {APP_FEATURE_MIN['atomic']} or newer"
     if build not in GSQ_BUILDS:
         return None
     be = str(backend or "cuda").lower()
@@ -666,7 +667,7 @@ def engine_declares(flag: str, components=None) -> bool:
 #: APP FEATURES BY APP VERSION: the Strata app (STRATA_APP_VERSION, which the desktop shell passes to the host and through it to Control) that shows a feature right.  0.1.76 ships
 #: to the 0.2.28 app without an app update (owner 12-07: "GSQ-RCO via the Terminal now, in the app with the next app release"): that app lists GSQ-RCO under its raw name, shows
 #: Drafting "Off" while the draft layer runs and offers no Loop for it.  The next app shows them with no Control change.
-APP_FEATURE_MIN = {"gsq_rco": "0.2.29", "gsq_rco_q2kxl": "0.2.30", "ud_q4_k_m": "0.2.31", "gsq_abl": "0.2.31", "gsq_ukis": "0.2.31", "gsq_kq": "0.2.32", "ple_choice": "0.2.32"}          # gsq_rco_q2kxl: GSQ-RCO-Q2_K_XL (Intel Arc, Control 0.1.78) is in the app tables from 0.2.30; the 0.2.29 app never lists it, the Terminal does.  ud_q4_k_m: the same for UD-Q4_K_M, from 0.2.31 (the 0.2.30 app was built without it)
+APP_FEATURE_MIN = {"gsq_rco": "0.2.29", "gsq_rco_q2kxl": "0.2.30", "ud_q4_k_m": "0.2.31", "gsq_abl": "0.2.31", "gsq_ukis": "0.2.31", "gsq_kq": "0.2.32", "ple_choice": "0.2.32", "atomic": "0.2.33"}          # gsq_rco_q2kxl: GSQ-RCO-Q2_K_XL (Intel Arc, Control 0.1.78) is in the app tables from 0.2.30; the 0.2.29 app never lists it, the Terminal does.  ud_q4_k_m: the same for UD-Q4_K_M, from 0.2.31 (the 0.2.30 app was built without it)
 
 
 def app_too_old(feature: str, environ=None) -> str | None:
@@ -1352,7 +1353,15 @@ def v2_mark_state(text) -> str:
         return "none"
     return "v2" if any(f"sha256 {sha}" in t for _s, sha in FILES_V2.values()) else "other"
 BUILD_ABOUT = {
-    **{build: row["hint"] for build, row in qwen4_atomic.rows()},
+    "AD-Uncensored-IQ2_XXS": "AtomicChat Qwen4 Uncensored v6 IQ2_XXS GGUF with the IQ4_NL word table (CUDA)",
+    "AD-Uncensored-IQ2_XS": "AtomicChat Qwen4 Uncensored v6 IQ2_XS GGUF with the IQ4_NL word table (CUDA)",
+    "AD-Uncensored-IQ3_S": "AtomicChat Qwen4 Uncensored v6 IQ3_S GGUF with the IQ4_NL word table (CUDA)",
+    "AD-Uncensored-IQ4_XS": "AtomicChat Qwen4 Uncensored v6 IQ4_XS GGUF with the Q5_1 word table (CUDA)",
+    "AD-Uncensored-Q4_K_M": "AtomicChat Qwen4 Uncensored v6 Q4_K_M GGUF with the Q5_1 word table (CUDA)",
+    "AD-Uncensored-Q5_K_M": "AtomicChat Qwen4 Uncensored v6 Q5_K_M GGUF with the Q5_1 word table (CUDA)",
+    "AD-Uncensored-Q6_K": "AtomicChat Qwen4 Uncensored v6 Q6_K GGUF with the Q8_0 word table (CUDA)",
+    "AD-Uncensored-Q8_0": "AtomicChat Qwen4 Uncensored v6 Q8_0 GGUF with the Q8_0 word table (CUDA)",
+
     "UD-Q4_K_XL": "Unsloth's UD-Q4_K_XL GGUF of the model (community-supported); prepared for the engine at install",
     "UD-IQ4_XS": "Unsloth's UD-IQ4_XS GGUF of the model (community-supported): faster, fits fully on a 24 GB card; prepared for the engine at install",
     "UD-IQ3_XXS": "Unsloth's UD-IQ3_XXS GGUF of the model (community-supported): the smallest, for 12 to 16 GB cards; prepared for the engine at install",
@@ -1387,10 +1396,12 @@ BUILD_ABOUT = {
 GGUF_BUILDS = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL", "UD-Q4_K_M", "GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S",
                "GSQ-RCO-IQ3_XXS-abliterated", "GSQ-RCO-IQ2_S-abliterated",
                "UkisAI-GSQ-RCO-IQ2_S", "UkisAI-GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-IQ3_XXS", "UkisAI-GSQ-RCO-IQ3_S",
-               "GSQ-RCO-Q3_K_XXS", "GSQ-RCO-Q3_K", "GSQ-RCO-Q3_K_XL", "GSQ-RCO-Q4_K_S")      # Unsloth's seven quants, then ISTA-DASLab's four Dec-7 GSQ-RCO GGUFs, then SC117's two abliterated ones (ABL_BUILDS), UkisAI's four Swift builds (UKIS_BUILDS) and ISTA-DASLab's four K-quant builds (KQ_BUILDS): GSQ_BUILDS; the first is the default pick
+               "GSQ-RCO-Q3_K_XXS", "GSQ-RCO-Q3_K", "GSQ-RCO-Q3_K_XL", "GSQ-RCO-Q4_K_S",
+               "AD-Uncensored-IQ2_XXS", "AD-Uncensored-IQ2_XS", "AD-Uncensored-IQ3_S", "AD-Uncensored-IQ4_XS", "AD-Uncensored-Q4_K_M", "AD-Uncensored-Q5_K_M", "AD-Uncensored-Q6_K", "AD-Uncensored-Q8_0")      # Unsloth's seven quants, then ISTA-DASLab's four Dec-7 GSQ-RCO GGUFs, then SC117's two abliterated ones (ABL_BUILDS), UkisAI's four Swift builds (UKIS_BUILDS) and ISTA-DASLab's four K-quant builds (KQ_BUILDS): GSQ_BUILDS; the first is the default pick
 #: 0.1.76 (lane ISTA + Intel SYCL): ISTA-DASLab's Dec-7 GSQ-RCO GGUFs, appended after the six: their own repo (revision 57c1c9fe6aeb68330d48cbe970f17e514896ba88, the files with Qwen's new draft layer), the PLE table of Unsloth's Q8_0 shard (same bytes as ISTA's
 #: ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf), the updated Dec-7 MTP draft layer is block blk.40 inside the file.  Offered on NVIDIA, AMD and Intel Arc (SYCL) with an engine >= ENGINE_FEATURE_MIN["gsq_rco"].
-GSQ_BUILDS = GGUF_BUILDS[7:]                                  # the GSQ-RCO builds (ISTA's four, SC117's two abliterated, UkisAI's four Swift), appended after the seven
+ATOMIC_BUILDS = tuple(g for g in GGUF_BUILDS if g.startswith("AD-Uncensored-"))
+GSQ_BUILDS = tuple(g for g in GGUF_BUILDS if "GSQ-RCO-" in g)                                  # the GSQ-RCO builds (ISTA's four, SC117's two abliterated, UkisAI's four Swift), appended after the seven
 #: SC117's abliterated GSQ-RCO GGUFs (SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF, Apache-2.0): ISTA's IQ3_XXS / IQ2_S shard 1 with 78 middle-layer writers (L8-L33) changed to lower refusals and every other
 #: tensor, the Dec-7 draft layer blk.40 included, byte-identical to ISTA's (same size, same layout: the trunk view, the in-file drafter and the PLE table are ISTA's).  Opt-in only: never recommended by the fit rule.
 ABL_BUILDS = ("GSQ-RCO-IQ3_XXS-abliterated", "GSQ-RCO-IQ2_S-abliterated")
@@ -1410,7 +1421,6 @@ KQ_NOT_PUBLIC = "this build is not published yet; it is offered once its makers 
 #: The kquants' own picture reader (mmproj-Qwen4-35B-A3B-BF16.gguf in KQ_REPO): tensor-identical to the pinned Unsloth mmproj-BF16.gguf (same 334 tensors, types, offsets and data bytes; only general.name, the tags and
 #: two keys differ, 96 bytes of header).  Never downloaded (the pinned Unsloth file is); accepted where the person already has it (model_scan, --gguf-dir).
 KQ_MMPROJ_ALT = ("mmproj-Qwen4-35B-A3B-BF16.gguf", 902_822_048, "93d26db1c905ea7fe0635cd85ff7622c477b94dc5d6fbe3f9926a14ad123d69a")
-GGUF_BUILDS += qwen4_atomic.BUILDS
 GGUF_BUILD = "UD-Q4_K_XL"                                     # the default GGUF build (the old single name: every caller that names no quant means this one)
 GGUF_TITLE = "UD-Q4_K_XL (Unsloth GGUF)"
 ALL_BUILDS = BUILDS + GGUF_BUILDS
@@ -1420,7 +1430,38 @@ GGUF_REVISION = "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c"   # 2026-12-07 Unslot
 #: size of the prepared trunk view (qwen4_split_gguf) and `pack` the iq_pack output, `extra_gb` the disk the install writes beyond the download (trunk view + pack + the drafter runtime), `vram_min_gib` the
 #: card that holds the trunk (below it the rest streams from RAM: a warning, never a block), `top1`/`kl` the golden probe against BF16.  trunk_view for UD-IQ4_XS is an ESTIMATE (not run); every other number was measured.
 GGUF_QUANTS = {
-    **dict(qwen4_atomic.rows()),
+    "AD-Uncensored-IQ2_XXS": {"title": "AD-Uncensored-IQ2_XXS (AtomicChat GGUF)", "hint": BUILD_ABOUT["AD-Uncensored-IQ2_XXS"], "top1": None, "kl": None,
+        "vram_min_gib": 14.8, "extra_gb": 14.6, "ple": "IQ4_NL", "mtp_in_file": True, "backends": ("cuda",),
+        "repo": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", "revision": "c2fc3f679f1b67e461fb304a25985f73804dfbf5",
+        "shard1": ("Qwen4-35B-A3B-Uncensored-AD-IQ2_XXS-00001-of-00002.gguf", 11_619_170_592, "826c0e808837462bef133e96af5e3d32d36ad73d2b55aa73287af796e2ae1597"), "remote": "Qwen4-35B-A3B-Uncensored-AD-IQ2_XXS-00001-of-00002.gguf"},
+    "AD-Uncensored-IQ2_XS": {"title": "AD-Uncensored-IQ2_XS (AtomicChat GGUF)", "hint": BUILD_ABOUT["AD-Uncensored-IQ2_XS"], "top1": None, "kl": None,
+        "vram_min_gib": 15.8, "extra_gb": 15.7, "ple": "IQ4_NL", "mtp_in_file": True, "backends": ("cuda",),
+        "repo": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", "revision": "c2fc3f679f1b67e461fb304a25985f73804dfbf5",
+        "shard1": ("Qwen4-35B-A3B-Uncensored-AD-IQ2_XS-00001-of-00002.gguf", 12_709_689_632, "ea8aebb0039f5473b6c36191a45b71465df6c14935201aea24a77a38cac508ba"), "remote": "Qwen4-35B-A3B-Uncensored-AD-IQ2_XS-00001-of-00002.gguf"},
+    "AD-Uncensored-IQ3_S": {"title": "AD-Uncensored-IQ3_S (AtomicChat GGUF)", "hint": BUILD_ABOUT["AD-Uncensored-IQ3_S"], "top1": None, "kl": None,
+        "vram_min_gib": 22.2, "extra_gb": 22.6, "ple": "IQ4_NL", "mtp_in_file": True, "backends": ("cuda",),
+        "repo": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", "revision": "c2fc3f679f1b67e461fb304a25985f73804dfbf5",
+        "shard1": ("Qwen4-35B-A3B-Uncensored-AD-IQ3_S-00001-of-00002.gguf", 19_568_091_424, "62aff77b4b3e26b23c6e1e50c3e9eb6f185585a4b9d5f2361789377de966d0dc"), "remote": "Qwen4-35B-A3B-Uncensored-AD-IQ3_S-00001-of-00002.gguf"},
+    "AD-Uncensored-IQ4_XS": {"title": "AD-Uncensored-IQ4_XS (AtomicChat GGUF)", "hint": BUILD_ABOUT["AD-Uncensored-IQ4_XS"], "top1": None, "kl": None,
+        "vram_min_gib": 25.1, "extra_gb": 25.6, "ple": "Q5_1", "mtp_in_file": True, "backends": ("cuda",),
+        "repo": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", "revision": "c2fc3f679f1b67e461fb304a25985f73804dfbf5",
+        "shard1": ("Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf", 22_629_933_344, "75b95aff33b71cbe5d90eb971aa3e98864f77eb46bb27321ff096f10f5f51135"), "remote": "Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf"},
+    "AD-Uncensored-Q4_K_M": {"title": "AD-Uncensored-Q4_K_M (AtomicChat GGUF)", "hint": BUILD_ABOUT["AD-Uncensored-Q4_K_M"], "top1": None, "kl": None,
+        "vram_min_gib": 26.8, "extra_gb": 27.5, "ple": "Q5_1", "mtp_in_file": True, "backends": ("cuda",),
+        "repo": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", "revision": "c2fc3f679f1b67e461fb304a25985f73804dfbf5",
+        "shard1": ("Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf", 24_496_398_624, "0348b2cef11d8364a3c24da4ff85bcedda56e1d2bf32a8c6920f3045b107eb82"), "remote": "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf"},
+    "AD-Uncensored-Q5_K_M": {"title": "AD-Uncensored-Q5_K_M (AtomicChat GGUF)", "hint": BUILD_ABOUT["AD-Uncensored-Q5_K_M"], "top1": None, "kl": None,
+        "vram_min_gib": 30.3, "extra_gb": 31.3, "ple": "Q5_1", "mtp_in_file": True, "backends": ("cuda",),
+        "repo": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", "revision": "c2fc3f679f1b67e461fb304a25985f73804dfbf5",
+        "shard1": ("Qwen4-35B-A3B-Uncensored-AD-Q5_K_M-00001-of-00002.gguf", 28_292_243_744, "59f5ab174851114b90f556ecd40520cbaa04dd2053b5c89bf5bdc78f9cff57bc"), "remote": "Qwen4-35B-A3B-Uncensored-AD-Q5_K_M-00001-of-00002.gguf"},
+    "AD-Uncensored-Q6_K": {"title": "AD-Uncensored-Q6_K (AtomicChat GGUF)", "hint": BUILD_ABOUT["AD-Uncensored-Q6_K"], "top1": None, "kl": None,
+        "vram_min_gib": 34.2, "extra_gb": 35.4, "ple": "Q8_0", "mtp_in_file": True, "backends": ("cuda",),
+        "repo": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", "revision": "c2fc3f679f1b67e461fb304a25985f73804dfbf5",
+        "shard1": ("Qwen4-35B-A3B-Uncensored-AD-Q6_K-00001-of-00002.gguf", 32_381_690_144, "1567876b00be7705c993669d9df6244cf72d26de0f6803975e30d577c119768b"), "remote": "Qwen4-35B-A3B-Uncensored-AD-Q6_K-00001-of-00002.gguf"},
+    "AD-Uncensored-Q8_0": {"title": "AD-Uncensored-Q8_0 (AtomicChat GGUF)", "hint": BUILD_ABOUT["AD-Uncensored-Q8_0"], "top1": None, "kl": None,
+        "vram_min_gib": 39.6, "extra_gb": 41.2, "ple": "Q8_0", "mtp_in_file": True, "backends": ("cuda",),
+        "repo": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", "revision": "c2fc3f679f1b67e461fb304a25985f73804dfbf5",
+        "shard1": ("Qwen4-35B-A3B-Uncensored-Q8_0-00001-of-00002.gguf", 38_232_744_224, "66e3792b6bfccd284bc29cf8d59f436e01962caef4c3bb77940f2a4e09c14e98"), "remote": "Qwen4-35B-A3B-Uncensored-Q8_0-00001-of-00002.gguf"},
     "UD-Q4_K_XL": {"title": "UD-Q4_K_XL (Unsloth GGUF)", "hint": "the default Unsloth pick", "top1": 0.9769, "kl": 0.0153, "vram_min_gib": 22.0, "extra_gb": 27.0, "trunk_view": 24_125_226_112, "pack": 782_000_000,
                    "shard1": ("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", 24_719_106_144, "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6")},
     "UD-IQ4_XS": {"title": "UD-IQ4_XS (Unsloth GGUF)", "hint": "faster, fits fully on a 24 GB card", "top1": 0.9705, "kl": 0.0207, "vram_min_gib": 20.0, "extra_gb": 23.0, "trunk_view": 20_000_000_000, "pack": 800_000_000,
@@ -2198,8 +2239,6 @@ def gguf_files(build=None) -> dict:
     if q != GGUF_BUILD:
         out["shard1"] = GGUF_QUANTS[q]["shard1"]
     out["shard2"] = GGUF_PLE_SHARDS[gguf_ple_kind(q)][:3]          # the PLE table of this quant (IQ4_NL / Q5_1 / Q8_0: not the same file in every quant)
-    if "shard2" in GGUF_QUANTS[q]:
-        out["shard2"] = GGUF_QUANTS[q]["shard2"]
     for kind in gguf_ple_options(q):                                 # a table the person may choose in its place (the kquants, GSQ-RCO-IQ3_S: "ple_bf16")
         out[GGUF_PLE_OPTIONS[kind]["role"]] = GGUF_PLE_EXTRA[kind][:3]
     return out
@@ -2308,8 +2347,6 @@ def gguf_remote(build=None) -> dict:
     out = dict(GGUF_REMOTE)
     out["shard1"] = GGUF_QUANTS[q].get("remote") or q + "/" + gguf_files(q)["shard1"][0]          # a GSQ-RCO file is in the root of ISTA's repo, an Unsloth quant in its own folder
     out["shard2"] = GGUF_PLE_SHARDS[gguf_ple_kind(q)][3]
-    if "shard2" in GGUF_QUANTS[q]:
-        out["shard2"] = GGUF_QUANTS[q]["shard2"][0]
     for kind in gguf_ple_options(q):
         out[GGUF_PLE_OPTIONS[kind]["role"]] = GGUF_PLE_EXTRA[kind][3]
     return out
@@ -2319,7 +2356,7 @@ def gguf_source(build=None, role="shard1") -> tuple[str, str]:
     """(repo, revision) a file of a GGUF build is fetched from: a row's own for its shard 1 (the GSQ-RCO builds: ISTA-DASLab's repo), Unsloth's GGUF_REPO / GGUF_REVISION for everything else (the PLE table and the
     picture reader are Unsloth's files for every build)."""
     row = GGUF_QUANTS[_quant(build)]
-    if row.get("repo") and (role == "shard1" or (role == "shard2" and "shard2" in row)):
+    if role == "shard1" and row.get("repo"):
         return row["repo"], row.get("revision") or "main"
     for opt in GGUF_PLE_OPTIONS.values():                            # a PLE table chosen in place of the build's own (BF16: ISTA-DASLab's public repo)
         if role == opt["role"]:
@@ -2355,9 +2392,7 @@ RUN_ENV_KEYS = frozenset(k for _row in GGUF_QUANTS.values() for k in (_row.get("
 def gguf_ple_files_of(build=None) -> list[tuple]:
     """Every PLE table file the engine reads for this build, the pinned one first: [(name, bytes, sha256)] (the row's "ple" shard, then its "ple_extra" tables)."""
     q = _quant(build)
-    out = [gguf_files(q)["shard2"]]
-    if "shard2" in GGUF_QUANTS[q]:
-        out.extend(pin[:3] for pin in GGUF_PLE_SHARDS.values() if pin[1:3] == out[0][1:] and pin[0] != out[0][0])
+    out = [GGUF_PLE_SHARDS[gguf_ple_kind(q)][:3]]
     out += [GGUF_PLE_EXTRA[k][:3] for k in GGUF_QUANTS[q].get("ple_extra") or ()]
     return out
 
@@ -2372,62 +2407,16 @@ def gguf_trunk_view(build=None) -> str:
     return GGUF_TRUNK_VIEW if q == GGUF_BUILD else GGUF_TRUNK_VIEW.replace(".gguf", "-" + q + ".gguf")
 
 
-def published_pair(shards):
-    """Match both immutable release files, using size, cached checksums, and the published names of identical PLEs."""
-    from strata_control.model_scan import published_file_matches
-    if len(shards) != 2:
-        return None
-    for trunk, ple in (shards, reversed(shards)):
-        build = build_of_gguf_file(trunk.name)
-        row = GGUF_QUANTS.get(build, {})
-        if "shard2" not in row or trunk.name != row["shard1"][0]:
-            continue
-        pins = gguf_ple_files_of(build)
-        if any(ple.name == name and published_file_matches(ple, size, digest) for name, size, digest in pins):
-            if published_file_matches(trunk, *row["shard1"][1:], alternatives=row["local_shas"]["shard1"]):
-                return build
-    return None
-
-
-def local_ple(folder, build):
-    """Preferred published PLE or a byte-identical published alias."""
-    for name, _, _ in gguf_ple_files_of(build):
-        path = Path(folder) / name
-        if path.is_file():
-            return path
-    return Path(folder) / gguf_files(build)["shard2"][0]
-
-
-def runtime_ple(folder, build, source):
-    if GGUF_QUANTS[_quant(build)].get("ple_q5_1_bytes"):
-        return Path(folder) / "ple-q5_1.gguf"
-    return source
-
-
-def ple_ready(path, build, source):
-    from strata_control import prepared_files
-    size = GGUF_QUANTS[_quant(build)].get("ple_q5_1_bytes")
-    if not size:
-        return path.is_file()
-    return (path.is_file() and path.stat().st_size == size and prepared_files.version_of(path) == 1
-            and prepared_files.source_state(path, source) == "same")
-
-
-def ple_preparation_bytes(folder, build, source):
-    size = GGUF_QUANTS[_quant(build)].get("ple_q5_1_bytes", 0)
-    return size if size and not ple_ready(runtime_ple(folder, build, source), build, source) else 0
-
-
 def gguf_title(build=None) -> str:
     return GGUF_QUANTS[_quant(build)]["title"]
 
 
 def gguf_about(build=None, backend=None) -> str:
     q = _quant(build)
+    if q in ATOMIC_BUILDS:
+        return BUILD_ABOUT[q]
     if q in ABL_BUILDS:
         return mac_draft_words(f"SC117's abliterated (uncensored) {q[:-len('-abliterated')].replace('GSQ-RCO-', 'GSQ-RCO ')} GGUF of the model, {GGUF_QUANTS[q]['credit']}, community-made (the same engine reads it, with the draft layer that is in the file); setup prepares it for the engine, which takes a few minutes", q, backend)
-    if q in qwen4_atomic.BUILDS:
-        return GGUF_QUANTS[q]["hint"]
     if q in GSQ_BUILDS:
         return mac_draft_words(f"ISTA-DASLab's {q.replace('GSQ-RCO-', 'GSQ-RCO ')} GGUF of the model, {GGUF_QUANTS[q]['credit']}, community-supported (the same engine reads it, with the draft layer that is in the file); setup prepares it for the engine, which takes a few minutes", q, backend)
     return f"Unsloth's {q} GGUF of the model, community-supported (the same engine reads it); setup prepares it for the engine, which takes a few minutes"

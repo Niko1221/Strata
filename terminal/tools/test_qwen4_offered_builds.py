@@ -23,7 +23,7 @@ from strata_control import qwen4_family as F  # noqa: E402
 REPO = HERE.parents[1]
 BACKENDS = ("cuda", "hip", "metal", "sycl")
 #: the GGUF builds that can be offered: ISTA-DASLab's kquants (KQ_BUILDS) are never offered while their repo is not public (qwen4_family.KQ_PUBLIC; test_qwen4_kquants.py covers them)
-OFFERED_GGUF = tuple(g for g in F.GGUF_BUILDS if g not in F.qwen4_atomic.BUILDS and (g not in F.KQ_BUILDS or F.KQ_PUBLIC))
+OFFERED_GGUF = tuple(g for g in F.GGUF_BUILDS if g not in F.ATOMIC_BUILDS and (g not in F.KQ_BUILDS or F.KQ_PUBLIC))
 # the packaging scripts that make each backend's package of the shape component: a script builds the standalone host when it names the strata-q4-lite target or its project
 BUILDS_HOST = re.compile(r"(--target[\s\",']+strata-q4-lite|q4lite_bin|-S\s+engine/src/q4lite|\"-S\",\s*str\([^)]*q4lite)")
 SCRIPTS = {"cuda": ("build_cuda_linux.sh", "build_cuda_windows.py", "build_cuda_linux_aarch64.sh"), "hip": ("build_hip_linux.sh",), "sycl": ("build_sycl_linux.sh", "build_sycl_windows.py")}
@@ -61,6 +61,18 @@ class OfferedBuilds(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def test_atomic_builds_use_the_shared_word_tables_on_cuda_only(self):
+        self.assertEqual(len(F.ATOMIC_BUILDS), 8)
+        for build in F.ATOMIC_BUILDS:
+            self.assertEqual(F.gguf_source(build)[0], "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF")
+            self.assertEqual(F.gguf_source(build, "shard2"), (F.GGUF_REPO, F.GGUF_REVISION))
+            self.assertEqual(F.gguf_files(build)["shard2"], F.GGUF_PLE_SHARDS[F.gguf_ple_kind(build)][:3])
+            with mock.patch.dict("os.environ", {"STRATA_APP_VERSION": "0.2.32"}):
+                self.assertNotIn(build, F.offered_builds("cuda"))
+            with mock.patch.dict("os.environ", {"STRATA_APP_VERSION": F.APP_FEATURE_MIN["atomic"]}):
+                for backend in BACKENDS:
+                    self.assertEqual(build in F.offered_builds(backend), backend == "cuda")
+
     def test_every_offered_build_has_a_program_the_package_of_its_backend_holds(self):
         for backend in BACKENDS:
             offered = F.offered_builds(backend)
@@ -77,7 +89,7 @@ class OfferedBuilds(unittest.TestCase):
         with mock.patch.object(F, "installed_engine_version", lambda components=None: "0.1.74"):          # the released engines
             self.assertEqual(F.offered_builds("sycl"), UD + tuple(F.BUILDS))
             for backend in ("cuda", "hip"):
-                self.assertEqual(F.offered_builds(backend), tuple(F.BUILDS) + UD + (F.qwen4_atomic.BUILDS if backend == "cuda" else ()), backend)
+                self.assertEqual(F.offered_builds(backend), tuple(F.BUILDS) + UD + (F.ATOMIC_BUILDS if backend == "cuda" else ()), backend)
             self.assertEqual(F.offered_builds("metal"), tuple(F.BUILDS) + tuple(g for g in UD if g not in F.METAL_NEW_ENGINE_QUANTS))   # a Mac without the 0.1.74.1 package: no UD-Q5/Q6/Q8_K_XL
         with mock.patch.object(F, "installed_engine_version", lambda components=None: "0.1.74.1"):
             self.assertEqual(F.offered_builds("metal"), tuple(F.BUILDS) + UD)
@@ -96,7 +108,7 @@ class OfferedBuilds(unittest.TestCase):
             self.assertFalse(F.package_has_program(F.STRATA_PROGRAM, "cuda"))
         with mock.patch.object(F, "engine_has_program", return_value=False), mock.patch.object(F, "installed_engine_version", lambda components=None: None):  # an old engine without it on hip keeps the tiers listed (the page says it needs a newer engine)
             self.assertEqual(F.offered_builds("hip"), tuple(F.BUILDS) + tuple(g for g in OFFERED_GGUF if g not in ("GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-Q2_K_XL")))
-            self.assertEqual(F.offered_builds("cuda"), tuple(F.BUILDS) + tuple(g for g in OFFERED_GGUF + F.qwen4_atomic.BUILDS if g not in ("GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-Q2_K_XL")))
+            self.assertEqual(F.offered_builds("cuda"), tuple(F.BUILDS) + tuple(g for g in OFFERED_GGUF + F.ATOMIC_BUILDS if g not in ("GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-Q2_K_XL")))
 
     def test_the_table_is_what_the_packaging_scripts_build(self):
         # THE packaging switch of the one-engine decision (owner 2026-12-14): package_engine.Q4LITE_PACKAGE_BACKENDS, the Control's Q4LITE_BACKENDS and PACKAGE_PROGRAMS name the same backends (hip), and a script of another backend
@@ -133,7 +145,7 @@ class OfferedBuilds(unittest.TestCase):
                 if name == "intel":
                     self.assertEqual(models, list(OFFERED_GGUF) + list(F.BUILDS), "the GGUF builds, UD-Q4_K_XL first, then the tiers (they run on `strata` here too: one engine, owner 2026-12-14)")
                 elif rows:
-                    want = list(F.BUILDS) + [g for g in OFFERED_GGUF + (F.qwen4_atomic.BUILDS if name == "nvidia" else ()) if g not in ("GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-Q2_K_XL") and (name != "mac" or g not in F.GSQ_BUILDS or g in F.KQ_BUILDS)]          # (a Mac lists none of ISTA-DASLab's GSQ-RCO builds but the kquants: the 0.1.81 Metal engine reads them)
+                    want = list(F.BUILDS) + [g for g in OFFERED_GGUF + (F.ATOMIC_BUILDS if name == "nvidia" else ()) if g not in ("GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-Q2_K_XL") and (name != "mac" or g not in F.GSQ_BUILDS or g in F.KQ_BUILDS)]          # (a Mac lists none of ISTA-DASLab's GSQ-RCO builds but the kquants: the 0.1.81 Metal engine reads them)
                     self.assertEqual(models, want, name)
 
     def test_the_0_2_28_app_gets_no_gsq_rco_rows_and_the_next_app_does(self):
@@ -147,7 +159,7 @@ class OfferedBuilds(unittest.TestCase):
                     rows = [f for f in s.model_table(h) if f["family"] == F.FAMILY]
                 models = [size["model"] for f in rows for size in f["sizes"]]
                 self.assertTrue(models, app)
-                self.assertEqual(models, list(F.BUILDS) + [g for g in OFFERED_GGUF + F.qwen4_atomic.BUILDS if g not in ("GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-Q2_K_XL") and (gsq or g not in F.GSQ_BUILDS) and (q4km or g not in ("UD-Q4_K_M", *F.ABL_BUILDS, *F.UKIS_BUILDS)) and (kq or g not in F.KQ_BUILDS)], app)
+                self.assertEqual(models, list(F.BUILDS) + [g for g in OFFERED_GGUF + (F.ATOMIC_BUILDS if app is None else ()) if g not in ("GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-Q2_K_XL") and (gsq or g not in F.GSQ_BUILDS) and (q4km or g not in ("UD-Q4_K_M", *F.ABL_BUILDS, *F.UKIS_BUILDS)) and (kq or g not in F.KQ_BUILDS)], app)
 
 
 if __name__ == "__main__":

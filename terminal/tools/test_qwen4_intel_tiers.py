@@ -16,7 +16,7 @@ from strata_control import qwen4_family as F, qwen4_fit  # noqa: E402
 
 TIERS = tuple(F.BUILDS)
 UD = tuple(g for g in F.GGUF_BUILDS if g.startswith("UD-"))
-ALL_GGUFS = tuple(g for g in F.GGUF_BUILDS if g not in F.KQ_BUILDS + F.qwen4_atomic.BUILDS)          # the GGUF rows before the kquants (these are offered from engine 0.1.81: ggufs_for)
+ALL_GGUFS = tuple(g for g in F.GGUF_BUILDS if g not in F.KQ_BUILDS + F.ATOMIC_BUILDS)          # the GGUF rows before the kquants (these are offered from engine 0.1.81: ggufs_for)
 FLAG = F.ENGINE_CAPABILITY_FLAGS["sycl_tiers"]
 
 
@@ -70,7 +70,7 @@ class Offer(unittest.TestCase):
         for backend in ("cuda", "hip"):
             for kw in ({"declares": True}, {"declares": False}):
                 offered, default = self.offered(backend=backend, **kw)
-                self.assertEqual(offered, TIERS + UD + (F.qwen4_atomic.BUILDS if backend == "cuda" else ()), (backend, kw))
+                self.assertEqual(offered, TIERS + UD + (F.ATOMIC_BUILDS if backend == "cuda" else ()), (backend, kw))
                 self.assertEqual(default, "Compact", (backend, kw))
 
 

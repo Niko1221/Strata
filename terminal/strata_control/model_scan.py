@@ -223,16 +223,16 @@ def build_sets(setup=None) -> list[dict]:
             src = f"Hugging Face {q4.gguf_source(build)[0]}"
             def gp(role, opt=False, _f=files, _b=build, _s=src):
                 n, size, sha = _f[role]
-                return _pin(n, size, sha, fam, _b, role, opt, _s, alt_shas=q4.gguf_earlier_shas(_b, role) + q4.GGUF_QUANTS[_b].get("local_shas", {}).get(role, ()))
+                return _pin(n, size, sha, fam, _b, role, opt, _s, alt_shas=q4.gguf_earlier_shas(_b, role))
             quant = q4.GGUF_QUANTS[build]
             # a GSQ-RCO build also reads ISTA-DASLab's BF16 table (its model card's recommended one): a second pin of the same slot
             ple_pins = [gp("shard2")] + [_pin(n, size, sha, fam, build, "shard2", False, src) for n, size, sha in q4.gguf_ple_files_of(build)[1:]]
-            if build not in q4.GSQ_BUILDS and "shard2" not in quant:
+            if build not in q4.GSQ_BUILDS:
                 # Unsloth publishes its per-layer table in three precisions (IQ4_NL, Q5_1, Q8_0) that go with any quant: a Q4_K_XL folder with the Q8_0 table
                 # is complete, and setup takes the table the scan found (--gguf-file shard2=...). Only the first pin is what a missing table is downloaded as.
                 have = {p["name"] for p in ple_pins}
                 ple_pins += [_pin(v[0], v[1], v[2], fam, build, "shard2", False, src) for v in q4.GGUF_PLE_SHARDS.values() if v[0] not in have]
-            sets.append({"family": fam, "model": build, "title": f"Qwen4-35B-A3B {build}", "pinned_pair": "shard2" in quant, "slots": [
+            sets.append({"family": fam, "model": build, "title": f"Qwen4-35B-A3B {build}", "slots": [
                 {"role": "shard1", "pins": [gp("shard1")], "optional": False},
                 {"role": "shard2", "pins": ple_pins, "optional": False},
                 # the picture reader: the pinned Unsloth file, or the kquants' own copy (the same tensors under another header: qwen4_family.KQ_MMPROJ_ALT), never downloaded
@@ -356,27 +356,6 @@ def _cache_write(cache: dict) -> None:
         atomic.write_text(folder / "hashes.json", json.dumps(cache))
     except OSError:
         pass                                              # a cache that cannot be written only costs a re-hash
-
-
-def published_file_matches(path: Path, size: int, digest: str, *, alternatives=(), hash_file=None) -> bool:
-    """Preview uses size and any cached digest. Setup supplies its progress-reporting hasher."""
-    try:
-        st = path.stat()
-        if st.st_size != size:
-            return False
-        key = _key(path, st)
-        cache = _cache_read()
-        if key not in cache:
-            if hash_file is None:
-                return True
-            actual = hash_file(path, size)
-            if _key(path, path.stat()) != key:
-                return False
-            cache[key] = actual
-            _cache_write(cache)
-        return cache[key] in (digest, *alternatives)
-    except OSError:
-        return False
 
 
 def sha256_of(path: Path, progress: Callable[[int, int], None] | None = None, chunk: int = 8 << 20) -> str:
@@ -532,7 +511,7 @@ def scan(path, verify: str = "size", dest: str | None = None, *, setup=None, on_
             hit = None
             for pin in slot["pins"]:
                 r = by_pin.get((pin["family"], pin["name"].lower()))
-                if r is not None and not (s.get("pinned_pair") and r["verified"] == "mismatch"):
+                if r is not None:
                     hit = (pin, r)
                     break
             slots_found.append((slot, hit))
