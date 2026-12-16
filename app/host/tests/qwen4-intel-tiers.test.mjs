@@ -1,5 +1,4 @@
-// Intel Arc: the .strata tiers are an OPTION once the installed SYCL strata-q4-lite is 0.1.75 or newer (qwen4_family.ENGINE_FEATURE_MIN["sycl_tiers"]); UD-Q4_K_XL stays the recommendation.
-// Drafting, Loop and Read pictures are OFF for the tiers on Intel until the L32-SYCL gates say otherwise: one table (qwen4_family.STRATA_SYCL_READY), mirrored here and in src/lib/qwen4.ts.
+// Intel Arc: the .strata tiers are an OPTION (UD-Q4_K_XL stays the recommendation) and run on the main `strata` since the owner's one-engine decision of 2026-12-14 (no SYCL strata-q4-lite is packaged any more).// Drafting and Read pictures are ON (the package holds the CPU strata-vision, capability word strata_vision), Loop is OFF as on the main route there: one table (qwen4_family.STRATA_SYCL_READY), mirrored here and in src/lib/qwen4.ts.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
@@ -17,21 +16,21 @@ const bundle = async entry => {
 };
 const family = readFileSync(join(root, '..', '..', 'terminal', 'strata_control', 'qwen4_family.py'), 'utf8');
 
-test('the Intel tier table is one table: the Python, the server mirror and the screens say the same, all on', async () => {
+test('the Intel tier table is one table: the Python, the server mirror and the screens say the same (draft layer and pictures on, Loop off: the main route)', async () => {
   const python = /STRATA_SYCL_READY = \{([^}]*)\}/.exec(family)[1];
   const table = Object.fromEntries([...python.matchAll(/"(\w+)":\s*(True|False)/g)].map(m => [m[1], m[2] === 'True']));
   const screen = await bundle('./src/lib/qwen4');
   assert.deepEqual({ ...QWEN4_STRATA_SYCL_READY }, table, 'server/qwen4.mjs mirrors the Python table');
   assert.deepEqual({ ...screen.QWEN4_STRATA_SYCL_READY }, table, 'src/lib/qwen4.ts mirrors it');
-  assert.deepEqual(table, { mtp: true, vision: true, loop: true }, 'enabled for the serving SYCL strata-q4-lite port');
+  assert.deepEqual(table, { mtp: true, vision: true, loop: false }, 'the main route on Intel: the draft layer and the CPU picture reader, no Loop');
 });
 
-test('on Intel Arc a .strata tier has the draft layer, pictures and Loop; the UD build and the other backends keep theirs', async () => {
+test('on Intel Arc a .strata tier has the draft layer and pictures but not Loop; the UD build and the other backends keep theirs', async () => {
   const screen = await bundle('./src/lib/qwen4');
   for (const b of ['Compact', 'Balanced', 'Ultra']) {
     for (const f of [qwen4MtpReady, qwen4VisionReady, screen.qwen4MtpReady, screen.qwen4VisionReady]) assert.equal(f(b, undefined, 'sycl'), true, `${b} on Intel`);
-    assert.equal(qwen4LoopReady(b, 'sycl'), true, `${b} Loop on Intel`);
-    assert.equal(screen.qwen4LoopReady(b, 'sycl'), true);
+    assert.equal(qwen4LoopReady(b, 'sycl'), false, `${b} Loop on Intel: the main route has none`);
+    assert.equal(screen.qwen4LoopReady(b, 'sycl'), false);
     assert.equal(qwen4MtpReady(b, undefined, 'cuda'), true, `${b} on NVIDIA keeps the draft layer`);
     assert.equal(qwen4MtpReady(b, undefined, 'metal'), true, `${b} on a Mac keeps it`);
   }
