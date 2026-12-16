@@ -1028,6 +1028,21 @@ void kv_stage_from_host(const QsaAttnPools& stage, const KvHostPools& host, int 
                         const QsaShapes& s, void* stream) {
     if (n_blocks <= 0) return;
     const Runs r = runs_of(stage, host, fmt, s);
+    if (host.cpu_slabs != nullptr) {
+        const int64_t sb = 1ll << host.slab_blocks_shift;
+        for (int64_t b = 0; b < n_blocks;) {
+            const int64_t si = b >> host.slab_blocks_shift;
+            const int64_t lb = b & host.slab_blocks_mask;
+            const int64_t run = std::min<int64_t>(n_blocks - b, sb - lb);
+            const KvHostSlab& hs = host.cpu_slabs[si];
+            for (int a = 0; a < r.n; ++a)
+                if (cudaMemcpyAsync(r.dst[a] + b * r.len[a], hs.p[a] + lb * r.len[a], (size_t) (run * r.len[a]),
+                                    cudaMemcpyDefault, (cudaStream_t) stream) != cudaSuccess)
+                    check("stage slab");
+            b += run;
+        }
+        return;
+    }
     for (int a = 0; a < r.n; ++a)
         if (strata::core::copy_split_async(r.dst[a], r.src[a], (size_t) (n_blocks * r.len[a]),
                                            (cudaStream_t) stream) != cudaSuccess)
@@ -1038,6 +1053,21 @@ void kv_unstage_to_host(const QsaAttnPools& stage, const KvHostPools& host, int 
                         const QsaShapes& s, void* stream) {
     if (b1 <= b0) return;
     const Runs r = runs_of(stage, host, fmt, s);   // src: the host copy, dst: the staging pool (identity layout both)
+    if (host.cpu_slabs != nullptr) {
+        const int64_t sb = 1ll << host.slab_blocks_shift;
+        for (int64_t b = b0; b < b1;) {
+            const int64_t si = b >> host.slab_blocks_shift;
+            const int64_t lb = b & host.slab_blocks_mask;
+            const int64_t run = std::min<int64_t>(b1 - b, sb - lb);
+            const KvHostSlab& hs = host.cpu_slabs[si];
+            for (int a = 0; a < r.n; ++a)
+                if (cudaMemcpyAsync(hs.p[a] + lb * r.len[a], r.dst[a] + b * r.len[a], (size_t) (run * r.len[a]),
+                                    cudaMemcpyDefault, (cudaStream_t) stream) != cudaSuccess)
+                    check("unstage slab");
+            b += run;
+        }
+        return;
+    }
     for (int a = 0; a < r.n; ++a)
         if (strata::core::copy_split_async((void*) (r.src[a] + b0 * r.len[a]), r.dst[a] + b0 * r.len[a],
                                            (size_t) ((b1 - b0) * r.len[a]), (cudaStream_t) stream) != cudaSuccess)
