@@ -9642,15 +9642,28 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
     if (n_tok <= 64) {
         if (fused_gr_q8_wide(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0, &q8)) return q8;
     } else {
-        bool all_ok = true, all_q8 = true;
-        for (int c0 = 0; c0 < n_tok && all_ok; c0 += 64) {
-            const int ct = n_tok - c0 < 64 ? n_tok - c0 : 64;
-            bool q8_s = false;
-            all_ok = fused_gr_q8_wide(a + c0, ct, xn_scratch + (size_t) c0 * D, stream,
-                                      c0 == 0 ? stamp_buf : nullptr, stamp_i0, &q8_s);
-            all_q8 = all_q8 && q8_s;
+        // Chunk >64 tokens safely: if c0=0 runs fused_gr_q8_wide(64) (which may apply residual in-place),
+        // handle any remaining chunk (including a <= kFusedGrMaxT tail) without ever re-running c0=0.
+        bool q8_0 = false;
+        if (fused_gr_q8_wide(a, 64, xn_scratch, stream, stamp_buf, stamp_i0, &q8_0)) {
+            bool all_q8 = q8_0;
+            for (int c0 = 64; c0 < n_tok; c0 += 64) {
+                const int ct = n_tok - c0 < 64 ? n_tok - c0 : 64;
+                bool q8_s = false;
+                if (ct > kFusedGrMaxT && fused_gr_q8_wide(a + c0, ct, xn_scratch + (size_t) c0 * D, stream, nullptr, stamp_i0, &q8_s)) {
+                    all_q8 = all_q8 && q8_s;
+                } else {
+                    for (int k0 = 0; k0 < ct; k0 += kFusedGrMaxT) {
+                        const int kt = ct - k0 < kFusedGrMaxT ? ct - k0 : kFusedGrMaxT;
+                        FusedGrArgs s[kFusedGrMaxT];
+                        for (int k = 0; k < kt; ++k) s[k] = a[c0 + k0 + k];
+                        s[0].q8_cnt = a[0].q8_cnt;
+                        all_q8 = fused_gr_read_multi_slice(s, kt, xn_scratch + (size_t) (c0 + k0) * D, stream, nullptr, stamp_i0) && all_q8;
+                    }
+                }
+            }
+            return all_q8;
         }
-        if (all_ok) return all_q8;
     }
     for (int c0 = 0; c0 < n_tok; c0 += kFusedGrMaxT) {
         const int ct = n_tok - c0 < kFusedGrMaxT ? n_tok - c0 : kFusedGrMaxT;
