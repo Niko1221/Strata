@@ -8,7 +8,10 @@
 //   8   uint32   version (1)        12  uint32 n_layers       16  uint32 n_experts      20  uint32 topk
 //   24  uint32   max_rows           28  uint32 last_rows (rows of the last window)
 //   32  uint64   seq    - odd while a window is being written, even when the file is consistent
-//   40  uint64   windows            48  uint64 rows (rows of all windows)                 56  int64 last_pos (-1: no window yet)
+//   40  uint64   windows            48  uint64 rows (rows of all windows)                 56  int64 last_pos
+//       last_pos: the context position of the last window's first row (-1: no window yet).  A window of batch slots (--parallel)
+//       has one row for each of several sequences, each at its own position: last_pos is then the highest of them, and row r is
+//       the window's r-th slot, not a later token of one sequence.
 //   64  int32    last_ids[n_layers * max_rows * topk]   (-1: no id; row r of layer l at (l * max_rows + r) * topk)
 //   ..  uint64   counts[n_layers * n_experts]            (times the pair was routed: every row of every decode window)
 // A reader copies the file and takes the copy when seq was even before and is unchanged after; otherwise it copies again.
