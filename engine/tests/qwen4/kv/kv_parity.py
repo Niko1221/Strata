@@ -24,7 +24,9 @@ STRATA_KV_BENCH=1 enables KVSTATS between requests. Its stdout reply is one
 KV_BENCH stage=0 slot=-1 reads=10 misses=2 bytes=1024 evictions=0 overflow=0
 fallback=0 kv=kvarn4 resident=196608 layers=5 staged_bytes=0 affine_bytes=0
 direct_bytes=0 provisional_bytes=0 writeback_bytes=0 kernel_writeback_bytes=0
-prefetches=0 line per owner, then KV_END. Main is -1.
+prefetches=0 line per owner, then KV_END. Main is -1. Newer rows also
+carry stable target and draft backing gauges. Only the main row of each
+stage carries shared pf_ counters, differenced after warmup.
 bytes counts prefill and decode refills including affine_bytes. staged_bytes
 counts separate prompt uploads. direct_bytes estimates logical mapped reads
 including provisional_bytes, charging repeats. fallback counts unplaced
@@ -343,11 +345,19 @@ def check_info(case, kv, info, logs):
 COUNTERS = ("reads", "misses", "bytes", "evictions", "overflow", "fallback")
 TRANSFER_COUNTERS = ("staged_bytes", "affine_bytes", "direct_bytes", "provisional_bytes",
                      "writeback_bytes", "kernel_writeback_bytes", "prefetches")
+BACKING_GAUGES = ("target_cells", "target_streamed", "target_allocated", "target_registered",
+                  "target_fallback", "draft_cells", "draft_allocated", "draft_registered",
+                  "draft_fallback", "draft_retry")
+PREFILL_COUNTERS = ("pf_chunks", "pf_rows", "pf_rows_squared", "pf_ring_chunks", "pf_ring_width",
+                    "pf_ring_width_squared", "pf_ring_copies", "pf_staged_copies",
+                    "pf_layer_major_copies", "pf_peer_cache_rows", "pf_peer_stream_rows",
+                    "pf_dma_writes", "pf_kernel_writes", "pf_prefetch_eligible", "pf_prefetch_calls",
+                    "pf_prefetch_joined", "pf_hand_peer", "pf_hand_host", "pf_hand_piped", "pf_hand_pieces")
 
 
 def counter_delta(before, after):
     counters = list(COUNTERS)
-    for key in TRANSFER_COUNTERS:
+    for key in (*TRANSFER_COUNTERS, *PREFILL_COUNTERS):
         require((key in before) == (key in after), "KV counter schema changed")
         if key in before:
             counters.append(key)
@@ -359,13 +369,19 @@ def counter_delta(before, after):
             if subset in sample:
                 require(total in sample and sample[subset] <= sample[total], "invalid KV byte subset")
     require(delta["overflow"] == 0, "KV overflow")
-    return {key: delta.get(key) for key in (*COUNTERS, *TRANSFER_COUNTERS)}
+    for key in TRANSFER_COUNTERS:
+        delta.setdefault(key, None)
+    return delta
 
 
 def check_stats(case, kv, before, after):
     slots = range(-1, case.slots if case.slots > 1 else 0)
     owners = {(stage, slot) for stage in range(stages(case)) for slot in slots}
     require(set(before) == set(after) == owners, "missing KV owner")
+    # Older engines may emit draft_mode alone. Once any new field appears,
+    # require the complete serving schema across both barriers and every owner.
+    activity = any(key in row for snapshot in (before, after) for row in snapshot.values()
+                   for key in (*BACKING_GAUGES, *PREFILL_COUNTERS))
     deltas = []
     layers = [int(before[stage, -1]["layers"]) for stage in range(stages(case))]
     require(min(layers) >= 0 and sum(layers) > 0, "no QSA layers")
@@ -376,6 +392,26 @@ def check_stats(case, kv, before, after):
             require(int(row["layers"]) == layers[stage], "QSA ownership changed")
             require(row["kv"] == kv and int(row["resident"]) == window, "KV policy changed")
         delta = counter_delta(a, b)
+        if activity:
+            require(all((key in delta) == (slot == -1) for key in PREFILL_COUNTERS),
+                    "missing or misplaced stage prefill counters")
+            for key in (*BACKING_GAUGES, "draft_mode"):
+                require(key in a and key in b, "missing KV backing gauge")
+                value = int(a[key])
+                require(value == int(b[key]), "KV backing changed")
+                if key == "draft_mode":
+                    require(value in (-1, 0, 1, 2), "invalid draft mode")
+                else:
+                    require(value >= 0, "negative KV backing gauge")
+                delta[key] = value
+            require(delta["target_fallback"] <= delta["target_allocated"] + delta["target_registered"]
+                    <= layers[stage] and delta["target_streamed"] <= layers[stage],
+                    "invalid target backing counts")
+            require(delta["draft_fallback"] <= delta["draft_allocated"] + delta["draft_registered"]
+                    <= 1 and delta["draft_retry"] <= 1, "invalid draft backing flags")
+            if delta["draft_mode"] == -1:
+                require(not any(delta[key] for key in BACKING_GAUGES if key.startswith("draft_")),
+                        "backing reported for absent draft")
         if window and (slot >= 0 or case.slots == 1):
             require(delta["reads"] > 0, "no streamed reads on active owner")
             if case.prompt + case.decode >= window:

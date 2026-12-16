@@ -122,6 +122,65 @@ def test_misses_must_be_measured_after_warmup(prompt):
         bench.check_stats(c, "int8", before, after)
 
 
+def activity_samples():
+    before = {}
+    after = {}
+    for stage in range(2):
+        for slot in range(-1, 4):
+            row = dict.fromkeys((*bench.COUNTERS, *bench.BACKING_GAUGES), "0")
+            row.update(kv="int8", layers="5", resident="196608", target_cells="196608",
+                       target_streamed="5", target_allocated="3", target_registered="2",
+                       target_fallback="1", draft_mode="-1")
+            if stage == 1:
+                row.update(draft_cells="32768", draft_mode="2", draft_allocated="1")
+            if slot == -1:
+                row.update(dict.fromkeys(bench.PREFILL_COUNTERS, "10"))
+            before[stage, slot] = row
+            timed = after[stage, slot] = dict(row, reads="11")
+            if slot == -1:
+                timed.update(dict.fromkeys(bench.PREFILL_COUNTERS, str(12 + stage)))
+    return before, after
+
+
+def test_stage_prefill_deltas_and_owner_gauges():
+    rows = bench.check_stats(case(), "int8", *activity_samples())
+    assert len(bench.PREFILL_COUNTERS) == 20
+    for key in bench.PREFILL_COUNTERS:
+        assert [row[key] for row in rows if key in row] == [2, 3]
+    for row in rows:
+        assert (row["target_allocated"], row["target_registered"], row["target_fallback"]) == (3, 2, 1)
+        assert row["draft_mode"] == (2 if row["stage"] else -1)
+        assert row["draft_cells"] == (32768 if row["stage"] else 0)
+
+
+@pytest.mark.parametrize("owner,key,value,both", [
+    ((1, -1), "pf_hand_host", None, True),
+    ((1, -1), "pf_rows", None, False),
+    ((0, 2), "pf_chunks", "0", True),
+    ((1, -1), "pf_ring_copies", "9", False),
+    ((0, -1), "pf_dma_writes", "-1", True),
+    ((0, 3), "target_registered", None, True),
+    ((1, 1), "draft_mode", None, False),
+    ((1, 2), "draft_cells", "8192", False),
+    ((0, 0), "target_allocated", "-1", True),
+    ((1, 3), "draft_retry", "2", True),
+    ((0, 0), "draft_allocated", "1", True),
+    ((0, 0), "draft_registered", "1", True),
+    ((0, 0), "draft_retry", "1", True),
+    ((0, 0), "draft_cells", "4096", True),
+    ((1, 1), "target_fallback", "6", True),
+])
+def test_invalid_activity(owner, key, value, both):
+    before, after = activity_samples()
+    for snap in ((before, after) if both else (after,)):
+        if value is None:
+            del snap[owner][key]
+        else:
+            snap[owner][key] = value
+    with pytest.raises(bench.Invalid):
+        bench.check_stats(case(), "int8", before, after)
+
+
 def test_old_transfer_counters_and_mapped_reads():
     # Real split KVarN4 capture, 6144-token prompt, 4096-cell window.
     line = ("KV_BENCH stage=0 slot=-1 reads=157753 misses=13775 bytes=29655040 "
