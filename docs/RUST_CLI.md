@@ -13,7 +13,7 @@ so the feature set does not shrink while the migration is in progress.
 | `strata --native-status` | Native: what is ported, the application folder and the interpreter the fallback uses. |
 | `strata hub list` | Native: Hugging Face search by organisation, tag, search text or GGUF, with `--json`. |
 | `strata hub files REPO` | Native: the files of a repository with size and SHA-256. |
-| `strata hub download REPO` | Native: resumable, size- and SHA-256-checked download of model or adapter files. |
+| `strata hub download REPO` | Native: resumable, size- and SHA-256-checked download of model or adapter files; `--merged` leaves LoRA adapter files out so a merged harness-adapter GGUF can be picked with `--file`. |
 | `strata hub use PATH` | Native entry: starts the existing launch path with `--model-path PATH`. |
 | `strata complete --shell bash\|zsh\|fish` | Native: generated from the checked-in CLI grammar (`grammar.json`). |
 | `strata install [setup.py options]` | Native in a source checkout: the setup arguments and environment are handed to `setup.py`; bundle layouts, help and Windows use the Python path. |
@@ -67,6 +67,7 @@ strata hub list --tag harness-adapter --tag pi
 strata hub list --tag abliterated --search MiniCPM5
 strata hub files openbmb/MiniCPM5-15B-A2.5B-GGUF
 strata hub download openbmb/MiniCPM5-15B-A2.5B-GGUF --file '*Q4_K_M.gguf'
+strata hub download harness-hub/Inkling-2-Mini-pi-adapted-GGUF --merged --file '*Q8_0.gguf'
 strata hub use strata-hub/MiniCPM5-15B-A2.5B-GGUF
 ```
 

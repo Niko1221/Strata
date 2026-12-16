@@ -82,12 +82,14 @@ def _list_help() -> str:
 
 def _download_help() -> str:
     return (
-        "strata hub download REPO [--file GLOB]... [--dest DIR] [--revision REV] [--dry-run] [--json]\n\n"
+        "strata hub download REPO [--file GLOB]... [--merged] [--dest DIR] [--revision REV] [--dry-run] [--json]\n\n"
         "Downloads the model files of a repository (GGUF weights, or safetensors/configs, plus adapter files).  --file can be\n"
         "repeated to pick files (a pattern is matched against the path and the file name, e.g. --file '*.gguf' --file 'adapter/*').\n"
         "Without --file every .gguf is chosen; if there is none, the safetensors/config/tokenizer model files are.  Each file is\n"
         "written beside a .part while it comes, resumed on the next run, and checked against the repository's size and SHA-256.\n"
-        "The default folder is $STRATA_HUB_DIR or ./strata-hub/, under the repository's name."
+        "--merged keeps LoRA adapter files out (a name with 'lora', or a file under adapter/) and keeps the other selected\n"
+        "GGUF files.  Use it with --file to pick one quantization of a harness adapter's merged GGUF variant.  The default folder\n"
+        "is $STRATA_HUB_DIR or ./strata-hub/, under the repository's name."
     )
 
 
@@ -97,7 +99,7 @@ def _hub_help() -> str:
         "usage:\n"
         "  strata hub list [--org ORG]... [--tag TAG]... [--search TEXT] [--gguf] [--abliterated] [--limit N] [--json]\n"
         "  strata hub files REPO [--revision REV] [--json]\n"
-        "  strata hub download REPO [--file GLOB]... [--dest DIR] [--revision REV] [--dry-run] [--json]\n"
+        "  strata hub download REPO [--file GLOB]... [--merged] [--dest DIR] [--revision REV] [--dry-run] [--json]\n"
         "  strata hub use PATH [extra launch arguments]\n\n"
         "examples:\n"
         "  strata hub list --org openbmb --gguf\n"
@@ -106,10 +108,12 @@ def _hub_help() -> str:
         "  strata hub list --tag abliterated --search MiniCPM5\n"
         "  strata hub files openbmb/MiniCPM5-15B-A2.5B-GGUF\n"
         "  strata hub download openbmb/MiniCPM5-15B-A2.5B-GGUF --file '*Q4_K_M.gguf'\n"
+        "  strata hub download harness-hub/Inkling-2-Mini-pi-adapted-GGUF --merged --file '*Q8_0.gguf'\n"
         "  strata hub use strata-hub/MiniCPM5-15B-A2.5B-GGUF\n\n"
         "A model the Strata engine cannot run is still listed and downloadable; `hub use` reports that when it starts\n"
         "the launch, and a harness adapter's LoRA files are fetched for a runtime that can apply them (merged GGUF\n"
-        "variants are ordinary model files).  No network call is made until a hub command runs."
+        "variants are ordinary model files; --merged leaves the LoRA files out).  No network call is made until a hub\n"
+        "command runs."
     )
 
 
@@ -309,8 +313,20 @@ def _fetch(url: str, target: Path, f: dict, quiet: bool) -> bool:
     return True
 
 
+def _is_lora_adapter(path: str) -> bool:
+    """A LoRA adapter file, not an ordinary model weight: a lora name or a file under an adapter/ directory."""
+    parts = [part.lower() for part in path.replace("\\", "/").split("/") if part]
+    if not parts:
+        return False
+    if any("lora" in part for part in parts):
+        return True
+    if any(part in ("adapter", "adapters") for part in parts[:-1]):
+        return True
+    return "adapter" in parts[-1]
+
+
 def _download(args: list[str]) -> int:
-    repo, revision, dest, patterns, as_json, dry = None, "main", None, [], False, False
+    repo, revision, dest, patterns, as_json, dry, merged = None, "main", None, [], False, False, False
     i = 0
     while i < len(args):
         arg = args[i]
@@ -325,6 +341,9 @@ def _download(args: list[str]) -> int:
         elif arg == "--file":
             value, i = _flag_value(args, i, arg)
             patterns.append(value)
+        elif arg == "--merged":
+            merged = True
+            i += 1
         elif arg == "--json":
             as_json = True
             i += 1
@@ -341,6 +360,11 @@ def _download(args: list[str]) -> int:
     if repo is None:
         raise HubError("hub download needs a repository")
     files = _select(_files(repo, revision), patterns)
+    if merged:
+        files = [f for f in files if not _is_lora_adapter(str(f.get("path", "")))]
+        if not files:
+            raise HubError(f"no merged model GGUF of {repo} matched (only LoRA/adapter files were selected); "
+                           f"`strata hub files {repo}` lists them and `--file` can pick one")
     if not files:
         raise HubError(f"no file of {repo} matched; `strata hub files {repo}` lists them")
     total = sum(int(_size_of(f) or 0) for f in files)

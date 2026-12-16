@@ -66,6 +66,29 @@ class Reference(unittest.TestCase):
             self.assertIn("Would download 1 file(s)", out.getvalue())
             self.assertEqual(list(Path(folder).iterdir()), [])
 
+    def test_merged_download_leaves_lora_adapter_files_out(self):
+        import io
+        import tempfile
+        from contextlib import redirect_stdout
+        from strata_cli import hub as python_hub
+        files = [{"path": "model-Q8_0.gguf", "size": 10, "lfs": {"oid": "a" * 64, "size": 10}},
+                 {"path": "model-lora-F16.gguf", "size": 3, "lfs": {"oid": "b" * 64, "size": 3}},
+                 {"path": "adapter/adapter.gguf", "size": 4, "lfs": {"oid": "c" * 64, "size": 4}},
+                 {"path": "mmproj-model.gguf", "size": 2, "lfs": {"oid": "d" * 64, "size": 2}}]
+        with tempfile.TemporaryDirectory() as folder:
+            with mock.patch.object(python_hub, "_get_json", return_value=files):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    code = python_hub.run(["download", "org/repo", "--merged", "--dest", folder, "--dry-run"])
+            self.assertEqual(code, 0, out.getvalue())
+            shown = out.getvalue()
+            self.assertIn("Would download 2 file(s)", shown)
+            self.assertIn("model-Q8_0.gguf", shown)
+            self.assertIn("mmproj-model.gguf", shown)
+            self.assertNotIn("lora", shown)
+            self.assertNotIn("adapter/", shown)
+            self.assertEqual(list(Path(folder).iterdir()), [])
+
 
 class Bridge(unittest.TestCase):
     def test_the_binary_can_be_named_by_the_environment(self):

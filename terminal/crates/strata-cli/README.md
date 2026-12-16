@@ -18,6 +18,7 @@ cargo build --release
 ./target/release/strata hub list --org openbmb --gguf
 ./target/release/strata hub list --tag harness-adapter --tag pi
 ./target/release/strata hub files openbmb/MiniCPM5-15B-A2.5B-GGUF
+./target/release/strata hub download harness-hub/Inkling-2-Mini-pi-adapted-GGUF --merged --file '*Q8_0.gguf'
 ./target/release/strata doctor --help      # falls back to the Python CLI today
 ```
 

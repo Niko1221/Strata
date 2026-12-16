@@ -314,6 +314,7 @@ fn parse_download(args: &[OsString]) -> Result<ExitCode, String> {
     let mut patterns: Vec<String> = Vec::new();
     let mut json = false;
     let mut dry_run = false;
+    let mut merged = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].to_str().unwrap_or("") {
@@ -326,6 +327,7 @@ fn parse_download(args: &[OsString]) -> Result<ExitCode, String> {
                 dest = Some(PathBuf::from(take_value(args, &mut i, "--dest")?))
             }
             "--file" => patterns.push(take_value(args, &mut i, "--file")?),
+            "--merged" => merged = true,
             "--json" => json = true,
             "--dry-run" => dry_run = true,
             other if other.starts_with("--") => {
@@ -345,7 +347,15 @@ fn parse_download(args: &[OsString]) -> Result<ExitCode, String> {
     let mut files: Vec<FileRow> =
         serde_json::from_value(value).map_err(|e| format!("unexpected file list: {e}"))?;
     files.retain(|f| f.kind.as_deref() != Some("directory"));
-    let selected = select_files(&files, &patterns)?;
+    let mut selected = select_files(&files, &patterns)?;
+    if merged {
+        selected.retain(|file| !is_lora_adapter(&file.path));
+        if selected.is_empty() {
+            return Err(format!(
+                "no merged model GGUF of {repo} matched (only LoRA/adapter files were selected); `strata hub files {repo}` lists them and `--file` can pick one"
+            ));
+        }
+    }
     if selected.is_empty() {
         return Err(format!(
             "no file of {repo} matched; `strata hub files {repo}` lists them"
@@ -421,14 +431,38 @@ fn parse_download(args: &[OsString]) -> Result<ExitCode, String> {
 }
 
 fn download_help() -> String {
-    "strata hub download REPO [--file GLOB]... [--dest DIR] [--revision REV] [--dry-run] [--json]\n\
+    "strata hub download REPO [--file GLOB]... [--merged] [--dest DIR] [--revision REV] [--dry-run] [--json]\n\
      \n\
      Downloads the model files of a repository (GGUF weights, or safetensors/configs, plus adapter files).  --file can be\n\
      repeated to pick files (a pattern is matched against the path and the file name, e.g. --file '*.gguf' --file 'adapter/*').\n\
      Without --file every .gguf is chosen; if there is none, the safetensors/config/tokenizer model files are.  Each file is\n\
      written beside a .part while it comes, resumed on the next run, and checked against the repository's size and SHA-256.\n\
-     The default folder is $STRATA_HUB_DIR or ./strata-hub/, under the repository's name."
+     --merged keeps LoRA adapter files out (a name with 'lora', or a file under adapter/) and keeps the other selected\n\
+     GGUF files.  Use it with --file to pick one quantization of a harness adapter's merged GGUF variant.  The default folder\n\
+     is $STRATA_HUB_DIR or ./strata-hub/, under the repository's name."
         .to_string()
+}
+
+fn is_lora_adapter(path: &str) -> bool {
+    let parts: Vec<String> = path
+        .replace('\\', "/")
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .map(|part| part.to_ascii_lowercase())
+        .collect();
+    if parts.is_empty() {
+        return false;
+    }
+    if parts.iter().any(|part| part.contains("lora")) {
+        return true;
+    }
+    if parts[..parts.len() - 1]
+        .iter()
+        .any(|part| part == "adapter" || part == "adapters")
+    {
+        return true;
+    }
+    parts[parts.len() - 1].contains("adapter")
 }
 
 fn matches(pattern: &str, path: &str) -> bool {
@@ -710,7 +744,7 @@ fn hub_help() -> String {
      usage:\n\
        strata hub list [--org ORG]... [--tag TAG]... [--search TEXT] [--gguf] [--abliterated] [--limit N] [--json]\n\
        strata hub files REPO [--revision REV] [--json]\n\
-       strata hub download REPO [--file GLOB]... [--dest DIR] [--revision REV] [--dry-run] [--json]\n\
+       strata hub download REPO [--file GLOB]... [--merged] [--dest DIR] [--revision REV] [--dry-run] [--json]\n\
        strata hub use PATH [extra launch arguments]\n\
      \n\
      examples:\n\
@@ -720,11 +754,13 @@ fn hub_help() -> String {
        strata hub list --tag abliterated --search MiniCPM5\n\
        strata hub files openbmb/MiniCPM5-15B-A2.5B-GGUF\n\
        strata hub download openbmb/MiniCPM5-15B-A2.5B-GGUF --file '*Q4_K_M.gguf'\n\
+       strata hub download harness-hub/Inkling-2-Mini-pi-adapted-GGUF --merged --file '*Q8_0.gguf'\n\
        strata hub use strata-hub/MiniCPM5-15B-A2.5B-GGUF\n\
      \n\
      A model the Strata engine cannot run is still listed and downloadable; `hub use` reports that when it starts\n\
      the launch, and a harness adapter's LoRA files are fetched for a runtime that can apply them (merged GGUF\n\
-     variants are ordinary model files).  No network call is made until a hub command runs."
+     variants are ordinary model files; --merged leaves the LoRA files out).  No network call is made until a hub\n\
+     command runs."
         .to_string()
 }
 
@@ -789,6 +825,23 @@ mod tests {
                 "model.safetensors.index.json"
             ]
         );
+    }
+
+    #[test]
+    fn merged_download_keeps_model_files_and_leaves_lora_adapters_out() {
+        let files = vec![
+            file("model-Q8_0.gguf", 10, Some("aa")),
+            file("model-lora-F16.gguf", 3, Some("bb")),
+            file("adapter/adapter.gguf", 4, Some("cc")),
+            file("mmproj-model.gguf", 2, Some("dd")),
+        ];
+        let mut selected = select_files(&files, &[]).unwrap();
+        selected.retain(|file| !is_lora_adapter(&file.path));
+        let paths: Vec<_> = selected.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(paths, vec!["model-Q8_0.gguf", "mmproj-model.gguf"]);
+        assert!(!is_lora_adapter("model-adapted-Q8_0.gguf"));
+        assert!(is_lora_adapter("model-LoRA-F16.gguf"));
+        assert!(is_lora_adapter("adapter/adapter.gguf"));
     }
 
     #[test]
