@@ -138,7 +138,10 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                         "where they are and stay usable, and the new folder gets the new downloads")
     g.add_argument("--context", type=_context, metavar="SIZE", help="how much text it remembers at once: 32k, 64k, 128k, 256k or a number of tokens")
     g.add_argument("--kv", type=_choice("a memory format", S.KV_MODES), metavar="FORMAT", help="conversation memory format: int8 (default), q4_0 (half the memory), k8v4, fp16 (Inkling-2-Mini: fp16, fp8; CUDA also k8v8, k8v4). Experimental kvarn2 through kvarn8 require an installed Qwen4 GGUF CUDA engine with extended KV support.")
-    g.add_argument("--kv-resident", type=int, metavar="N", help="KVarN on Qwen4 GGUF CUDA. Keep N cache cells per layer on the GPU and stream older groups from RAM. Zero keeps the full cache on the GPU (default).")
+    g.add_argument("--kv-resident", type=int, metavar="N",
+                   help="KVarN on Qwen4 GGUF CUDA. Request N GPU cache cells per attention layer and stream other blocks from pinned RAM. "
+                        "Zero requests full residency (default). Automatic layer splitting can retry smaller windows even with zero. "
+                        "Use --parallel for multiple slots, --gpu 0,1 for a layer split, or both if the engine supports the combination.")
     g.add_argument("--kv-tail", type=int, metavar="N", help="Qwen4 GGUF CUDA only. Keep recent rows in FP16, zero or a multiple of 128. KVarN also keeps its open group.")
     g.add_argument("--kv-tail-tokens", type=int, metavar="N", help="alias for --kv-tail")
     g.add_argument("--kv-kvarn-iters", type=int, choices=(8, 16), help="KVarN fitting iterations (default 16)")
@@ -172,7 +175,8 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                    help="Qwen4-35B-A3B only: how hard it thinks before it answers. high is the default; low and xhigh think less and more, all show the thinking as reasoning_content; off answers at once. "
                         "--thinking on means high, --thinking off means off. A request can still ask for another level (reasoning_effort)")
     g.add_argument("--loop", type=_choice("a Loop setting", S.LOOP_MODES), metavar="on|off",
-                   help="Qwen4-35B-A3B only, Strata's own builds: Loop (2 steps). " + qwen4_family.LOOP_WORDS.replace("%", "%%"))
+                   help="Qwen4-35B-A3B only. Loop (2 steps) runs one request at a time with MTP off. "
+                        "KVarN requires a CUDA engine with Loop support and no pipelined windows. " + qwen4_family.LOOP_WORDS.replace("%", "%%"))
     g.add_argument("--ple", type=_choice("a PLE table", S.PLE_MODES), metavar="q4|q8",
                    help="Qwen4-35B-A3B only: the PLE n-gram table the model reads beside its weights. q4 (11.5 GB) is the default; q8 (21.8 GB) is more exact and is chosen by itself "
                         "when the RAM holds it. The build (Compact, Balanced, Ultra) is the model name: --model Balanced")

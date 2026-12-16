@@ -258,15 +258,52 @@ automatically); `0` forces `cudaHostAlloc` first.
 
 #### Experimental KVarN and FP16 tails
 
-These options need a Qwen4-35B-A3B (`q4_lite`) CUDA build with extended KV support.
-Run the native engine with `--kv-capabilities` alone to list the formats it includes.
-Every GPU holding the cache needs compute capability 7.5 or newer. Use one request at
-a time and keep the whole cache on the GPUs (`--kv-resident 0`). Layer splitting is
-supported. Turn off Loop, short attention, tree verification and pipelined windows.
+These options need a Qwen4-35B-A3B (`q4_lite`) CUDA engine with extended KV support.
+Every GPU holding the cache needs compute capability 7.5 or newer. For `strata launch`,
+choose a Qwen4 GGUF model. The launcher checks the installed engine before setup.
+Run the native engine with `--kv-capabilities` alone to see its formats and routes.
+For streaming, parallel requests, pipelined windows or Loop, look for **one** route
+that includes the format and all the features you want together.
 
-For example, add `--kv kvarn4 --kv-tail 128` to the native command or to `strata launch`.
-The launcher requires a Qwen4 GGUF model and checks the installed CUDA engine before
-setup. It sets full residency for you.
+For example, add `--kv kvarn4 --kv-resident 8192` to a launch with a 64K context.
+This keeps a window of compressed cache data on the GPU and reads other blocks
+from pinned RAM as needed. It does not change how the API streams replies.
+Add `--parallel 4` for four request slots, `--gpu 0,1` to split the layers across
+two cards, or both. Each slot needs its own cache. Check the startup report for
+the actual window, cards, slot count and drafters.
+
+- **Residency.** `--kv-resident 0` requests full GPU residency and resets a saved
+  window. A positive value counts cells per attention layer. CUDA normally rounds
+  up to at least 4096 cells and to a multiple of four. A window covering the context
+  also requests full residency. On discrete GPUs, if no automatic layer split fits,
+  the engine can retry smaller windows of 20480, 8192 and 4096 cells, even after
+  an explicit zero. Set `STRATA_SPILL_OFF=1` to disable automatic spill retries.
+- **Parallel requests.** KVarN slots can use resident or streamed KV on one GPU or
+  a [layer split](MULTI_GPU.md). The native server uses `--batch N`. To draft per
+  slot, supply the MTP layer, `--spec 2` or higher and `--batch-mtp`. For pipelined
+  groups on a split, also set `STRATA_PIPED_MTP=1`. For example,
+  `--batch 4 --batch-groups 2` schedules two groups of two.
+- **Pipelined windows.** These overlap work for a single request. They require
+  `--serve`, MTP with `--spec 2` or higher and a separate GPU for each stage.
+  `--pipeline-windows 1` needs exactly two stages. Mode 2 allows more, with
+  `--adapt-async` off above two stages. Leave peer devices, helper caches, Loop and
+  batch slots off. The native override `STRATA_PW_WITH_BATCH=1` keeps pipelined
+  windows only for the solo path. Batch windows still use their own schedule.
+- **Loop.** On a build advertising Loop, `--loop on` in the launcher uses the adapter
+  for one request at a time and turns off MTP. Omit native batch flags, even
+  `--batch 1`, and leave pipelined windows off.
+- **Tree verification.** `STRATA_UBTREE` modes 1 through 4 require the single-GPU
+  native CLI with `--greedy --draft dflash2 --draft-model PACK` and `--spec 2`
+  or higher. The build needs DFlash2 and the PLE table needs BF16 or native keys
+  and BF16 values. Omit `--serve`, batch flags, Loop and pipelined windows. The
+  verifier splits windows at 128-token boundaries and can take a linear step.
+
+The separate `--native-flash-attn-short` diagnostic requires 24 query heads and
+cannot run with this model's 16.
+
+For a positive FP16 tail on a **standard** format, use one request at a time and
+full GPU residency. Layer splitting is allowed. Leave Loop, pipelined windows
+and tree verification off.
 
 - `--kv kvarn2` through `--kv kvarn8` set the bit width for both keys and values.
   Fitting takes 16 iterations by default. The other choice is `--kv-kvarn-iters 8`.
