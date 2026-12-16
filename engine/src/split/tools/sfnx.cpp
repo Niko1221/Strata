@@ -106,7 +106,12 @@ Args parse_args(int argc, char** argv) {
     }
     if (!serve) throw std::runtime_error("sfnx runs as --serve");
     if (const char* e = std::getenv("FNX_DRAFT"); e && e[0]) a.draft = e;
-    if (a.draft != "mtp" && a.draft != "dflash2") throw std::runtime_error("--draft takes mtp or dflash2");
+    if (a.draft == "solospec") {   // issue #9903: the SoloSpec drafter - the two-pass chain here (the MTP layer
+        // proposes, the window verifies); the one-pass tree needs the MTP's per-step top-4 capture (CUDA / HIP main engine)
+        std::fprintf(stderr, "sfnx: --draft solospec: the two-pass chain runs (the MTP proposes, the window verifies); the one-pass tree is the CUDA / HIP main engine's\n");
+        a.draft = "mtp";
+    }
+    if (a.draft != "mtp" && a.draft != "dflash2") throw std::runtime_error("--draft takes mtp, dflash2 or solospec");
     if (a.draft == "dflash2") {
         if (a.gguf.empty() || a.draft_model.empty() || (a.draft_vocab.empty() && a.mtp_dir.empty()))
             throw std::runtime_error("--draft dflash2 needs --native, --draft-model PACK and --draft-vocab FILE (or --mtp DIR for DIR/draft_vocab.bin)");

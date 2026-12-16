@@ -1665,6 +1665,11 @@ int run_impl(int argc, char** argv) {
     int draft_max = 3;
     DflyWindow draft_window = DflyWindow::fixed;
     if (draft_kind != nullptr) {
+        if (std::string(draft_kind) == "solospec") {   // issue #9903: the SoloSpec drafter runs on the qwen
+            // families' generate path (the MTP's per-step candidates feed the LiteTree scorer there)
+            std::fprintf(stderr, "\nhy4_flash: --draft solospec runs on the qwen families (strata generate --draft solospec); this family drafts with dfly or its MTP\n");
+            return 2;
+        }
         if (std::string(draft_kind) != "dfly") {
             std::fprintf(stderr, "\nhy4_flash: --draft %s: only dfly is supported\n", draft_kind);
             return 2;

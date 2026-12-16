@@ -1173,6 +1173,11 @@ int main(int argc, char** argv) {
             cfg.bopts.kv_prealloc = true;
         } else if (a == "--draft") {
             cfg.draft_mode = next();
+            if (cfg.draft_mode == "solospec") {   // issue #9903: the Inkling drafters are DFlash2 / DSpark; the
+                // SoloSpec drafter needs a per-depth candidate source (the main engine's MTP path)
+                std::fprintf(stderr, "inkling: --draft solospec is not ported to this engine yet (its drafters are DFlash2 / DSpark; docs/SOLOSPEC.md)\n");
+                return 2;
+            }
             cfg.bopts.enable_dspark = (cfg.draft_mode != "off");
             cfg.bopts.draft_forced = (cfg.draft_mode == "on");
         } else if (a == "--draft-beam") {

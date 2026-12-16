@@ -95,6 +95,7 @@ namespace strata::prefill { bool set_ep_peer(Prefill& pf, int device, core::Expe
 #include "strata/program/conv_cache.hpp"
 #include "strata/program/message_boundary.hpp"
 #include "strata/spec/draft_policy.hpp"
+#include "strata/spec/solospec.hpp"
 #include "strata/spec/draft_source.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 #include "strata/kernels/cvec.hpp"
@@ -815,6 +816,9 @@ struct Options {
     /// loaded with it (--draft-fallback none, the only mode of this build; --mtp DIR still names DIR/draft_vocab.bin).  --draft-conf P ends the window where the
     /// product of the selector's probabilities falls below P; --draft-cap N caps the window.
     std::string draft, draft_model, draft_fallback = "none";
+    /// --solospec-mode (with --draft solospec, issue #9903): the Intel build runs the two-pass chain (its MTP has
+    /// no per-step top-4 capture yet, so the one-pass tree needs the CUDA / HIP build).
+    std::string solospec_mode = "twopass";
     bool draft_tap_block = false;
     double draft_conf = 0.6;   ///< Arc default 0.6 (A750 serve sweeps: 0.35 was the clear loser, 0.6 ties MTP); --draft-conf P changes it, 0 = the window of --spec-min-p
     int draft_cap = 0;
@@ -2179,7 +2183,20 @@ int main(int argc, char **argv) try {
             }
         }
         else if (a == "--mtp-draft-vocab") o.mtp_draft_vocab = next("--mtp-draft-vocab");
-        else if (a == "--draft") o.draft = next("--draft");
+        else if (a == "--draft") {
+            o.draft = next("--draft");
+            if (o.draft != "dflash2" && o.draft != "mtp" && o.draft != "solospec") {
+                std::fprintf(stderr, "strata generate: --draft takes mtp, dflash2, solospec or auto\n");
+                std::exit(2);
+            }
+        }
+        else if (a == "--solospec-mode") {
+            o.solospec_mode = next("--solospec-mode");
+            if (o.solospec_mode != "twopass" && o.solospec_mode != "onepass") {
+                std::fprintf(stderr, "strata generate: --solospec-mode takes twopass or onepass\n");
+                return 2;
+            }
+        }
         else if (a == "--draft-model") o.draft_model = next("--draft-model");
         else if (a == "--draft-tap") {
             strata::core::tap_plan::Style s = strata::core::tap_plan::Style::Output;
@@ -4634,6 +4651,19 @@ int main(int argc, char **argv) try {
     strata::core::Dflash2Drafter df2;
     bool use_df2 = false;
     std::string df2_vocab_file;
+    // --draft solospec (issue #9903): the MTP layer stays the proposal source; the SoloSpec drafter adds the
+    // reference's round accounting on the host.  The one-pass tree needs the MTP's per-step top-4 capture (CUDA / HIP).
+    const bool use_solo = o.draft == "solospec";
+    if (use_solo) {
+        if (o.mtp.empty()) {
+            std::fprintf(stderr, "strata generate: --draft solospec drafts from the MTP layer's per-step candidates and needs --mtp DIR\n");
+            return 2;
+        }
+        if (o.spec < 2) {
+            std::fprintf(stderr, "strata generate: --draft solospec needs --spec 2 or more\n");
+            return 2;
+        }
+    }
     if (o.draft == "dflash2") {
         if (o.spec < 2 || o.draft_model.empty()) {
             std::fprintf(stderr, "strata generate: --draft dflash2 needs --draft-model PACK and --spec 2 or more\n");
@@ -4651,6 +4681,7 @@ int main(int argc, char **argv) try {
         return 2;
     }
     strata::core::MtpDrafter mtp;
+    strata::spec::SolospecDrafter solo;   // --draft solospec (issue #9903)
     // the draft layer's geometry (the canonical model's MTP head), `static` because MtpDrafter keeps a reference; the batch
     // slots' draft-KV copies use this one too
     static const strata::core::ModelGeometry draft_geometry = strata::core::kCompiledGeometry;
@@ -4674,6 +4705,19 @@ int main(int argc, char **argv) try {
         if (o.pipeline_windows >= 2) mtp.set_force_capture(true);
         if (!o.mtp.empty() && !mtp.load(o.mtp, draft_geometry, last_st ? last_st->ss : ss, mtp_t, err, o.mtp_window)) { std::fprintf(stderr, "strata generate: %s%s\n", err.c_str(), vram_free_note().c_str()); return 1; }
         mtp.set_ple_session(&ss);
+        if (use_solo) {
+            std::string solo_err;
+            const int solo_depth = std::max(1, std::min<int>(o.spec, (int) strata::spec::SolospecConfig::kDepth) - 1);
+            if (!solo.load(o.draft_model, solo_depth, -1, solo_err)) {
+                std::fprintf(stderr, "strata generate: --draft solospec: %s\n", solo_err.c_str());
+                return 1;
+            }
+            solo.set_mode(strata::spec::SolospecDrafter::Mode::TwoPass);   // the MTP's per-step top-4 capture is CUDA / HIP
+            if (o.solospec_mode == "onepass")
+                std::fprintf(stderr, "strata generate: --solospec-mode onepass needs the MTP's per-step top-4 capture (CUDA / HIP); the two-pass chain runs\n");
+            std::fprintf(stderr, "strata generate: SoloSpec drafter on (two-pass chain, %s scorer, depth %d)\n",
+                         solo.has_pack() ? "LiteTree pack" : "raw log-p", solo_depth);
+        }
         if (batch_mtp) {
             for (int b = 0; b < o.batch; ++b) {
                 auto d = std::make_unique<strata::core::MtpDrafter>();
@@ -14961,6 +15005,7 @@ int main(int argc, char **argv) try {
             }
             int a = 0;
             while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+            if (use_solo) solo.note_round(T, a, a + 1, 0);   // SoloSpec's round accounting (issue #9903)
             if (std::getenv("STRATA_DBG_DRAFT") != nullptr) {   // the window the drafter built and what the target said
                 std::fprintf(stderr, "draftdbg: window"); for (int i = 0; i < T; ++i) std::fprintf(stderr, " %d", (int) window[(size_t) i]);
                 std::fprintf(stderr, " | target"); for (int i = 0; i < T; ++i) std::fprintf(stderr, " %d", (int) outv[(size_t) i]);

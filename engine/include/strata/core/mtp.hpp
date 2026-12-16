@@ -92,6 +92,9 @@ public:
     static bool top2_env();
     int32_t top2(int j) const { return j >= 0 && j < (int) top2_.size() ? top2_[(size_t) j] : -1; }
     static constexpr int kTop4MaxSteps = 8;
+    /// --draft solospec (issue #9903): the one-pass tree reads the per-step top-4 capture.  The capture runs
+    /// beside the R9700 Q4 drafter's own use; this asks for it on any CUDA / HIP card.
+    void set_top4_capture(bool on) { top4_requested_ = on; }
     void last_top4(int step, int32_t tok4[4], float prob4[4]) const {
         if (h_top4_tok_ == nullptr || h_top4_prob_ == nullptr || step < 0 || step >= kTop4MaxSteps) {
             for (int k = 0; k < 4; ++k) { tok4[k] = 0; prob4[k] = 0.0f; }
@@ -434,6 +437,7 @@ private:
     int32_t *h_top4_tok_ = nullptr, *m_top4_tok_ = nullptr;
     float *h_top4_prob_ = nullptr, *m_top4_prob_ = nullptr;
     void* top4_scratch_ = nullptr;
+    bool top4_requested_ = false;   ///< set_top4_capture(true): run the capture for --draft solospec
     // the draft head: the main head's rows for a token subset (rt/draft_vocab.bin), or the whole head
     uint8_t* dhead_ = nullptr;
     int32_t* dvocab_ = nullptr;
