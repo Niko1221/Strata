@@ -1,0 +1,111 @@
+// metal/src/engine/expert_tap.h - the expert tap's file (STRATA_EXPERT_TAP=<file>, off by default): which experts every layer of
+// the last decode window routed, and a running count per (layer, expert).  Host code only, no Metal, so it is tested without a
+// device (metal/tests/expert_tap_test.cpp).  The window copies each layer's routed ids into a log buffer on the GPU (q4m_xtap_ids)
+// and hands that buffer to publish() after the window; nothing the window computes with is touched.
+//
+// The file (little-endian, every field naturally aligned), mapped MAP_SHARED so a reader sees it without a call into the engine:
+//   0   char[8]  "STXTAP1\0"
+//   8   uint32   version (1)        12  uint32 n_layers       16  uint32 n_experts      20  uint32 topk
+//   24  uint32   max_rows           28  uint32 last_rows (rows of the last window)
+//   32  uint64   seq    - odd while a window is being written, even when the file is consistent
+//   40  uint64   windows            48  uint64 rows (rows of all windows)                 56  int64 last_pos (-1: no window yet)
+//   64  int32    last_ids[n_layers * max_rows * topk]   (-1: no id; row r of layer l at (l * max_rows + r) * topk)
+//   ..  uint64   counts[n_layers * n_experts]            (times the pair was routed: every row of every decode window)
+// A reader copies the file and takes the copy when seq was even before and is unchanged after; otherwise it copies again.
+// Decode windows only: a prompt is read by other kernels and is not counted.  The rows of a window include drafted rows that are
+// rejected afterwards, so the counts are "experts computed", a little more than "experts behind the final text".
+#pragma once
+
+#include <cstdint>
+#include <cstring>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+namespace strata::metal_engine {
+
+struct ExpertTapHead {
+    char magic[8];
+    uint32_t version, n_layers, n_experts, topk, max_rows, last_rows;
+    uint64_t seq, windows, rows;
+    int64_t last_pos;
+};
+static_assert(sizeof(ExpertTapHead) == 64, "the expert tap's header is 64 bytes");
+
+class ExpertTap {
+public:
+    ExpertTap() = default;
+    ExpertTap(const ExpertTap&) = delete;
+    ExpertTap& operator=(const ExpertTap&) = delete;
+    ~ExpertTap() { close(); }
+
+    static size_t file_bytes(int n_layers, int n_experts, int topk, int max_rows) {
+        return sizeof(ExpertTapHead) + (size_t) 4 * n_layers * max_rows * topk + (size_t) 8 * n_layers * n_experts;
+    }
+
+    // Creates (or truncates) the file and maps it.  False, with nothing left open, when the sizes are not positive or the file
+    // cannot be created or mapped.
+    bool open(const char* path, int n_layers, int n_experts, int topk, int max_rows) {
+        close();
+        if (path == nullptr || path[0] == 0 || n_layers < 1 || n_experts < 1 || topk < 1 || max_rows < 1) return false;
+        const size_t len = file_bytes(n_layers, n_experts, topk, max_rows);
+        const int fd = ::open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0) return false;
+        if (::ftruncate(fd, (off_t) len) != 0) { ::close(fd); return false; }
+        void* m = ::mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        ::close(fd);
+        if (m == MAP_FAILED) return false;
+        map_ = (uint8_t*) m; len_ = len;
+        nl_ = n_layers; ne_ = n_experts; topk_ = topk; rows_ = max_rows;
+        std::memset(map_, 0, len_);
+        ExpertTapHead h{};
+        std::memcpy(h.magic, "STXTAP1", 8);
+        h.version = 1; h.n_layers = (uint32_t) nl_; h.n_experts = (uint32_t) ne_; h.topk = (uint32_t) topk_; h.max_rows = (uint32_t) rows_;
+        h.last_pos = -1;
+        std::memcpy(map_, &h, sizeof h);
+        std::memset(map_ + sizeof h, 0xff, (size_t) 4 * n_ids());   // -1: no id yet
+        return true;
+    }
+
+    void close() {
+        if (map_ != nullptr) ::munmap(map_, len_);
+        map_ = nullptr; len_ = 0;
+    }
+
+    bool on() const { return map_ != nullptr; }
+    size_t bytes() const { return len_; }
+    size_t n_ids() const { return (size_t) nl_ * rows_ * topk_; }   // the ids of one window's log: what publish() reads
+
+    // One decode window of `rows` rows at context position `pos0`.  `ids` is the window's log, n_ids() values laid out as last_ids
+    // above; only the first rows * topk values of each layer are read.  An id outside [0, n_experts) is published as it is and not
+    // counted.  A window with no rows, or more than max_rows, is ignored.
+    void publish(const int32_t* ids, int rows, int64_t pos0) {
+        if (map_ == nullptr || ids == nullptr || rows < 1 || rows > rows_) return;
+        ExpertTapHead* h = (ExpertTapHead*) map_;
+        int32_t* last = (int32_t*) (map_ + sizeof(ExpertTapHead));
+        uint64_t* cnt = (uint64_t*) (map_ + sizeof(ExpertTapHead) + (size_t) 4 * n_ids());
+        const int per = rows_ * topk_, live = rows * topk_;
+        __atomic_store_n(&h->seq, h->seq + 1, __ATOMIC_RELEASE);   // odd: being written
+        for (int l = 0; l < nl_; ++l) {
+            const int32_t* s = ids + (size_t) l * per;
+            int32_t* d = last + (size_t) l * per;
+            for (int k = 0; k < per; ++k) {
+                const int32_t e = k < live ? s[k] : -1;
+                d[k] = e;
+                if (e >= 0 && e < ne_) ++cnt[(size_t) l * (size_t) ne_ + (size_t) e];
+            }
+        }
+        h->last_rows = (uint32_t) rows;
+        h->last_pos = pos0;
+        ++h->windows;
+        h->rows += (uint64_t) rows;
+        __atomic_store_n(&h->seq, h->seq + 1, __ATOMIC_RELEASE);   // even: consistent
+    }
+
+private:
+    uint8_t* map_ = nullptr;
+    size_t len_ = 0;
+    int nl_ = 0, ne_ = 0, topk_ = 0, rows_ = 0;
+};
+
+}   // namespace strata::metal_engine

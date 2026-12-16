@@ -13867,6 +13867,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_EXPERT_TAP",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 950,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "text",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:314"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/engine",
+   "note": "documented for users (docs/MAC.md:314); the value is the path of the tap file",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_EXPERT_V2",
    "backends": [
     "cuda-hip",
