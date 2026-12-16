@@ -1300,8 +1300,8 @@ void usage() {
                  "  --kv-tail N          FP16 tail for selected rows, zero or a multiple of 128 up to the context size\n"
                  "                       (alias --kv-tail-tokens). Legacy quantized caches keep the last N rows.\n"
                  "                       KVarN also keeps the open group, 1 to 128 rows including the query, even at N=0.\n"
-                 "                       CUDA Qwen4-35B only, one request without multi-slot or pipelined windows.\n"
-                 "                       KVarN can stream. Legacy caches with a positive tail need full residency.\n"
+                 "                       CUDA Qwen4-35B only. KVarN supports streaming, multiple slots and layer splits.\n"
+                 "                       Legacy tails require one resident slot. Pipelined solo windows are unsupported.\n"
                  "  --kv-capabilities    list this build's extended cache formats and routes as JSON and exit\n"
                  "  --kv-kvarn-iters 8|16  KVarN quantization iterations (default 16)\n"
                  "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (CUDA min 4096) and the\n"
@@ -3869,7 +3869,7 @@ int main(int argc, char** argv) {
                 std::printf("%s\"%.*s\"", first ? "" : ",", static_cast<int>(entry.name.size()), entry.name.data());
                 first = false;
             }
-            std::printf("],\"streaming\":true,\"batch\":false,\"split\":true,\"mtp\":true,"
+            std::printf("],\"streaming\":true,\"batch\":true,\"split\":true,\"mtp\":true,"
                         "\"pipeline_windows\":false}]}\n");
             return 0;
         }
@@ -14928,8 +14928,10 @@ int main(int argc, char** argv) {
                     return 1;
                 }
                 // STRATA_PIPED_MTP: the rows a group's commit replays after the verdict, one hand-off row each
-                if (piped_mtp && bslot_ss.size() > 1 &&
-                    !vk.init_deferred_commit(std::max<int>(strata::kernels::kVerifyNarrowT, pm_group_rows() * std::max(1, o.batch_groups)), err)) {
+                const bool split_commit = strata::core::qsa_kv_extended() && o.batch_groups > 1;
+                if ((piped_mtp || split_commit) && bslot_ss.size() > 1 &&
+                    !vk.init_deferred_commit(std::max<int>(strata::kernels::kVerifyNarrowT,
+                        piped_mtp ? pm_group_rows() * std::max(1, o.batch_groups) : o.batch), err)) {
                     std::fprintf(stderr, "strata serve: STRATA_PIPED_MTP, stage %zu: %s\n", k + 1, err.c_str());
                     return 1;
                 }
@@ -18560,7 +18562,20 @@ int main(int argc, char** argv) {
             return end != v && *end == '\0' && n > 0 ? (int) std::min<long>(n, std::numeric_limits<int>::max()) : 0;
         }();
         const char* self_commit_env = std::getenv("STRATA_BATCH_SELF_COMMIT");
-        const bool fixed_graph = fixed_graph_min > 0 && self_commit_env && *self_commit_env && *self_commit_env != '0';
+        const bool extended_slots = strata::core::qsa_kv_extended();
+        // Test only. Reject a single prepared window before publication and
+        // replay it, so the ordinary slot-isolation probe checks every token.
+        int fail_stage = -1;
+        if (extended_slots && strata::kernels::kv_bench_enabled()) {
+            if (const char* value = std::getenv("STRATA_KV_FAIL_STAGE")) {
+                char* end = nullptr;
+                const auto k = std::strtol(value, &end, 10);
+                if (end != value && !*end && k >= 0 && k < (long) bslot_ss.size()) fail_stage = (int) k;
+            }
+        }
+        const bool fail_before_queue = fail_stage >= 0 &&
+            strata::program::batch_groups::switch_on(std::getenv("STRATA_KV_FAIL_BEFORE_QUEUE"));
+        const bool fixed_graph = !extended_slots && fixed_graph_min > 0 && self_commit_env && *self_commit_env && *self_commit_env != '0';
         auto try_next_line = [&](std::string& out) -> bool {
             std::lock_guard<std::mutex> lk(in_mu);
             if (in_lines.empty()) return false;
@@ -18600,7 +18615,7 @@ int main(int argc, char** argv) {
                 strata::core::SessionState& to = into_slot ? slot_ss : main_ss;
                 const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
                 if (!strata::core::conversation_checkpoint_copy(from, to, ids, g, e, queued)) return failed();
-                for (int64_t j = 0; j < from.qsa_alloc; ++j)
+                for (int64_t j = 0; j < (extended_slots ? from.owned_qsa_count : from.qsa_alloc); ++j)
                     if (!strata::core::conversation_kv_copy(from.qsa_states[from.qsa_ord0 + j],
                                                             to.qsa_states[to.qsa_ord0 + j], g, upto, true, e, queued))
                         return failed();
@@ -18625,9 +18640,9 @@ int main(int argc, char** argv) {
                 strata::core::ConversationCheckpoint ck;
                 ck.ids = ids;
                 if (!strata::core::conversation_checkpoint_save(ck, from, g, e) ||
-                    !strata::core::conversation_checkpoint_restore(ck, to, g, e))
+                    (!extended_slots && !strata::core::conversation_checkpoint_restore(ck, to, g, e)))
                     return false;
-                for (int64_t j = 0; j < from.qsa_alloc; ++j) {
+                for (int64_t j = 0; j < (extended_slots ? from.owned_qsa_count : from.qsa_alloc); ++j) {
                     strata::core::ConversationKv img;
                     if (!strata::core::conversation_kv_save(img, from.qsa_states[from.qsa_ord0 + j], g, upto, true, e))
                         return false;
@@ -18635,6 +18650,9 @@ int main(int argc, char** argv) {
                     if (!strata::core::conversation_kv_restore(img, to.qsa_states[to.qsa_ord0 + j], g, upto, true, e))
                         return false;
                 }
+                // Restore the destination frontier before the checkpoint
+                // checks that its exact prefix is present in the new slot.
+                if (extended_slots && !strata::core::conversation_checkpoint_restore(ck, to, g, e)) return false;
                 if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch admission: device sync failed"; return false; }
             }
             if (batch_df2) {
@@ -18689,12 +18707,14 @@ int main(int argc, char** argv) {
                     strata::core::SessionState& to = k == 0 ? ss : stages[k - 1]->ss;
                     const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
                     if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch slot restore: device sync failed"; return false; }
-                    if (!strata::core::conversation_checkpoint_restore(k == 0 ? *at : at->stage_parts[k - 1], to, g, e))
+                    if (!extended_slots && !strata::core::conversation_checkpoint_restore(k == 0 ? *at : at->stage_parts[k - 1], to, g, e))
                         return false;
-                    for (int64_t j = 0; j < from.qsa_alloc; ++j)
+                    for (int64_t j = 0; j < (extended_slots ? from.owned_qsa_count : from.qsa_alloc); ++j)
                         if (!strata::core::conversation_kv_copy(from.qsa_states[from.qsa_ord0 + j],
                                                                 to.qsa_states[to.qsa_ord0 + j], g, upto, true, e, false))
                             return false;
+                    if (extended_slots && !strata::core::conversation_checkpoint_restore(
+                            k == 0 ? *at : at->stage_parts[k - 1], to, g, e)) return false;
                     if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch slot restore: device sync failed"; return false; }
                 }
             } else
@@ -18703,24 +18723,29 @@ int main(int argc, char** argv) {
                 strata::core::SessionState& to = k == 0 ? ss : stages[k - 1]->ss;
                 const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
                 if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch slot restore: device sync failed"; return false; }
+                strata::core::ConversationCheckpoint ck;
                 if (at != nullptr) {
-                    if (!strata::core::conversation_checkpoint_restore(k == 0 ? *at : at->stage_parts[k - 1], to, g, e))
+                    if (!extended_slots && !strata::core::conversation_checkpoint_restore(k == 0 ? *at : at->stage_parts[k - 1], to, g, e))
                         return false;
                 } else {
-                    strata::core::ConversationCheckpoint ck;
                     ck.ids = bs[(size_t) b].ids;
                     if (!strata::core::conversation_checkpoint_save(ck, from, g, e) ||
-                        !strata::core::conversation_checkpoint_restore(ck, to, g, e))
+                        (!extended_slots && !strata::core::conversation_checkpoint_restore(ck, to, g, e)))
                         return false;
                 }
-                for (int64_t j = 0; j < from.qsa_alloc; ++j) {
+                for (int64_t j = 0; j < (extended_slots ? from.owned_qsa_count : from.qsa_alloc); ++j) {
                     strata::core::ConversationKv img;
-                    if (!strata::core::conversation_kv_save(img, from.qsa_states[from.qsa_ord0 + j], g, upto, true, e))
+                    const int64_t captured = extended_slots ? (int64_t) bs[(size_t) b].ids.size() : upto;
+                    if (!strata::core::conversation_kv_save(img, from.qsa_states[from.qsa_ord0 + j], g, captured, true, e))
                         return false;
                     if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch slot restore: device sync failed"; return false; }
-                    if (!strata::core::conversation_kv_restore(img, to.qsa_states[to.qsa_ord0 + j], g, upto, true, e))
+                    const auto& dst = to.qsa_states[to.qsa_ord0 + j];
+                    if (captured == upto ? !strata::core::conversation_kv_restore(img, dst, g, upto, true, e)
+                                         : !strata::core::conversation_kv_restore_prefix(img, dst, g, captured, upto, true, e))
                         return false;
                 }
+                if (extended_slots && !strata::core::conversation_checkpoint_restore(
+                        at ? (k == 0 ? *at : at->stage_parts[k - 1]) : ck, to, g, e)) return false;
                 if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch slot restore: device sync failed"; return false; }
             }
             if (batch_df2) {
@@ -19061,6 +19086,23 @@ int main(int argc, char** argv) {
                 std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
                 return false;
             }
+            if (fail_stage >= 0) {
+                std::vector<int> proposed(bs.size());
+                for (int t = 0; t < S; ++t) ++proposed[(size_t) rows[t]];
+                if (!ver.commit_extended_slots(rows, S, 0, proposed.data(), tok, pos, false, fail_stage, err, fail_before_queue)) {
+                    std::printf("ERR %s\n", err.c_str());
+                    return false;
+                }
+                std::fprintf(stderr, "strata verify: injected stage %d rejection; rolled back %d serial rows on %zu stages%s\n",
+                             fail_stage, S, bslot_ss.size(), fail_before_queue ? " (before queue)" : "");
+                std::printf("KV_REJECT serial %d\n", S);
+                std::fflush(stdout);
+                fail_stage = -1;
+                if (!ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err) || drive.d.failed) {
+                    std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
+                    return false;
+                }
+            }
             const Clock::time_point w1 = Clock::now();
             // The adaptive VRAM tier, as the solo loop runs it: every --adapt-every windows, on a thread beside the commit and
             // the drafts.  Every stage's window has finished here (run_slot_rows synchronised each stage's stream), and
@@ -19099,7 +19141,7 @@ int main(int argc, char** argv) {
                 return v != nullptr ? v[0] != '0' : g_nv8211_main;
 #endif
             }();
-            const bool async_commit_active = batch_mtp && batch_async_commit;
+            const bool async_commit_active = !extended_slots && batch_mtp && batch_async_commit;
             if (!(async_commit_active ? ver.commit_slot_prefixes_async(keep.data(), err)
                                       : (batch_mtp ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err)))) {
                 std::printf("ERR %s\n", err.c_str());
@@ -19445,7 +19487,9 @@ int main(int argc, char** argv) {
         // has passed the stages.  A decode window waits for its verdict; prompt rows are known and all kept, so each
         // stage commits such a window as it launches it and the slot's state there is the next window's start.  A
         // slot that reads alone otherwise has one window in the pipeline and every stage idle half the time.
-        const bool slot_read_ahead = slot_read_wide && strata::program::batch_groups::switch_on(std::getenv("STRATA_SLOT_READ_AHEAD"));
+        // An extended slot has one provisional ring. Its next prompt window
+        // can start only after the preceding verdict on every stage.
+        const bool slot_read_ahead = !extended_slots && slot_read_wide && strata::program::batch_groups::switch_on(std::getenv("STRATA_SLOT_READ_AHEAD"));
         if (slot_read)
             std::fprintf(stderr, "strata generate: STRATA_SLOT_READ: an idle slot reads the next turn of the conversation it "
                                  "holds in its own windows, %d tokens a window%s, beside the other slots (turns of up to %lld "
@@ -19727,7 +19771,12 @@ int main(int argc, char** argv) {
                 }
             }
             // (STRATA_SLOT_READ_AHEAD: a window of prompt rows was committed by every stage as it launched it)
-            for (int k = 0; k < n_pipe && !G.forced; ++k)
+            if (extended_slots) {
+                if (!ver.commit_extended_slots(G.rows, G.S, G.hbase, keep.data(), G.tok, G.pos, true, -1, err)) {
+                    std::printf("ERR %s\n", err.c_str());
+                    return false;
+                }
+            } else for (int k = 0; k < n_pipe && !G.forced; ++k)
                 if (!stage_verifier(k).batch_commit_rows(G.rows, G.S, G.hbase, keep.data(), G.tok, G.pos, err)) {
                     std::printf("ERR %s\n", err.c_str());
                     return false;
@@ -19879,6 +19928,14 @@ int main(int argc, char** argv) {
                     std::printf("ERR a pipelined commit failed on stage %d\n", k + 1);
                     return false;
                 }
+                // Deferred verdicts run behind other groups. Read every slot's
+                // final commit status before transferring or reusing its state.
+                if (extended_slots) for (const auto& slot : bslot_ss[(size_t) k]) {
+                    if (!strata::core::session_extended_kv_ok(*slot, err)) {
+                        std::printf("ERR pipelined commit on stage %d: %s\n", k + 1, err.c_str());
+                        return false;
+                    }
+                }
             }
             return true;
         };
@@ -19958,17 +20015,40 @@ int main(int argc, char** argv) {
                 strata::core::Verifier& vk = stage_verifier(n_pipe - 1);
                 // the last stage: the group's picks
                 const int32_t* outb = deferred ? done_out.data() : vk.batch_out();
+                if (extended_slots && drive.d.failed) {
+                    std::printf("ERR %s\n", drive.d.fail ? drive.d.fail : "the expert pool failed");
+                    return false;
+                }
+                if (extended_slots && (!pmtp || fail_stage >= 0)) {
+                    std::fill(pm_all_kept.begin(), pm_all_kept.end(), 0);
+                    for (int t = 0; t < G.S; ++t) ++pm_all_kept[(size_t) G.rows[t]];
+                    if (!ver.commit_extended_slots(G.rows, G.S, G.hbase, pm_all_kept.data(), G.tok, G.pos,
+                                                   true, fail_stage, err, fail_before_queue)) {
+                        std::printf("ERR %s\n", err.c_str());
+                        return false;
+                    }
+                    if (fail_stage >= 0) {
+                        std::fprintf(stderr, "strata verify: injected stage %d rejection; rolled back %d piped rows on %d stages%s\n",
+                                     fail_stage, G.S, n_pipe, fail_before_queue ? " (before queue)" : "");
+                        std::printf("KV_REJECT piped %d\n", G.S);
+                        std::fflush(stdout);
+                        fail_stage = -1;
+                        G.inflight = false;
+                        return true;
+                    }
+                }
                 if (pmtp && !pmtp_verdict(G, vk, outb)) return false;
                 const strata::program::PipeProbe::VerdictScope p4_verdict(p4);
                 for (int t = 0; t < G.S && !pmtp; ++t) {
-                    BSlot& sl = bs[(size_t) (gi * GS + t)];
+                    const int slot = G.rows[t];
+                    BSlot& sl = bs[(size_t) slot];
                     if (!sl.active) continue;
                     if (deferred ? done_nonfinite[(size_t) t] : vk.nonfinite_in(t)) {   // #879: the slot ends, nothing emitted
                         std::fprintf(stderr, "strata batch: non-finite logits (#879) in slot %d at position %lld: it "
                                              "ends (BDONE nonfinite) and the next request reads its prompt from token 0\n",
-                                     gi * GS + t, (long long) sl.p);
+                                     slot, (long long) sl.p);
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-                        std::printf("BDONE %d %lld nonfinite %.1f\n", gi * GS + t, (long long) sl.produced, ms);
+                        std::printf("BDONE %d %lld nonfinite %.1f\n", slot, (long long) sl.produced, ms);
                         sl.active = false;
                         sl.cached = false;
                         sl.checks.clear();
@@ -19976,7 +20056,7 @@ int main(int argc, char** argv) {
                         continue;
                     }
                     const int32_t y = outb[t];
-                    std::printf("BT %d %d\n", gi * GS + t, (int) y);
+                    std::printf("BT %d %d\n", slot, (int) y);
                     ++sl.produced;
                     ++bt_rows;
                     ++pipe_rows;
@@ -19988,13 +20068,13 @@ int main(int argc, char** argv) {
                     sl.ids.push_back(sl.x);
                     if (fin != nullptr) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-                        std::printf("BDONE %d %lld %s %.1f%s\n", gi * GS + t, (long long) sl.produced, fin, ms, strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
+                        std::printf("BDONE %d %lld %s %.1f%s\n", slot, (long long) sl.produced, fin, ms, strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
                         sl.active = false;
                         // a pipelined slot is a cache again (#857: a request left alone in its slot goes back to the solo path with its
                         // drafts): its state is final once its last window has left the last stage.  A later group window whose pad
                         // row writes this slot clears the flag (below, where the group starts), so a stale state is never reused
                         sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
-                        prepare_finished_pad(gi * GS + t);
+                        prepare_finished_pad(slot);
                     } else {
                         sl.x = y;
                         sl.p += 1;
@@ -20196,12 +20276,21 @@ int main(int argc, char** argv) {
                             }
                             if (safe) { G.S = GS; G.fixed = true; }
                         }
+                        G.hbase = pick * GS;
+                        // KVarN cannot append a padding token at position zero
+                        // into an idle slot with an existing committed prefix.
+                        int count = 0;
                         for (int t = 0; t < G.S; ++t) {
-                            BSlot& sl = bs[(size_t) (pick * GS + t)];
-                            G.tok[t] = sl.active ? sl.x : 0;
-                            G.pos[t] = sl.active ? sl.p : 0;
-                            if (!sl.active) sl.cached = false;   // its pad row writes its state
+                            const int slot = pick * GS + t;
+                            BSlot& sl = bs[(size_t) slot];
+                            if (!sl.active && extended_slots) continue;
+                            G.rows[count] = slot;
+                            G.tok[count] = sl.active ? sl.x : 0;
+                            G.pos[count] = sl.active ? sl.p : 0;
+                            if (!sl.active) sl.cached = false;
+                            ++count;
                         }
+                        G.S = count;
                     }
                     G.inflight = true;
                     G.stage = 0;
@@ -20220,7 +20309,7 @@ int main(int argc, char** argv) {
                 if (batch_telemetry_enabled) stage_in_flight.launch(k, Clock::now());
                 if (k == 0) {   // the penalised slots' reply tails for the group's rows (the last stage draws them)
                     int grows[strata::kernels::kVerifyMaxT] = {};
-                    for (int t = 0; t < G.S && t < (int) strata::kernels::kVerifyMaxT; ++t) grows[t] = pmtp ? G.rows[t] : pick * GS + t;
+                    for (int t = 0; t < G.S && t < (int) strata::kernels::kVerifyMaxT; ++t) grows[t] = G.rows[t];
                     for (int t = 0; t < G.S && t < (int) strata::kernels::kVerifyMaxT; ++t) {
                         const BSlot& ps = bs[(size_t) grows[t]];
                         if (ps.pen_n <= 0 || (t > 0 && grows[t - 1] == grows[t])) continue;
@@ -20239,8 +20328,8 @@ int main(int argc, char** argv) {
                         idle_prev[(size_t) t] = {p[0], p[1]};
                     }
                 }
-                if (!(pmtp ? stage_verifier(k).batch_launch_rows(G.rows, G.S, G.hbase, G.tok, G.pos, err)
-                           : stage_verifier(k).batch_launch(pick * GS, G.S, G.tok, G.pos, err))) {
+                if (!((pmtp || extended_slots) ? stage_verifier(k).batch_launch_rows(G.rows, G.S, G.hbase, G.tok, G.pos, err)
+                                               : stage_verifier(k).batch_launch(pick * GS, G.S, G.tok, G.pos, err))) {
                     std::printf("ERR %s\n", err.c_str());
                     return false;
                 }
@@ -21526,6 +21615,20 @@ int main(int argc, char** argv) {
                             rd_ck = &c;
                             rd_from = resume;
                         }
+                }
+                if (extended_slots && rd_ck) {
+                    // A long reply may have recycled the exact tail of an older
+                    // turn. Let normal admission choose a replay in that case.
+                    if (!pmtp_settle()) return 1;
+                    strata::core::KvRewindBounds bounds;
+                    for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                        const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                        if (!bounds.collect(*bslot_ss[k][(size_t) b], err)) {
+                            std::printf("ERR checking slot checkpoint: %s\n", err.c_str());
+                            return 1;
+                        }
+                    }
+                    if (!bounds.available((uint32_t) rd_from)) rd_from = -1;
                 }
                 if (rd_from >= 1 && (int64_t) parked.tokens <= rd_from && n - rd_from <= slot_read_max &&
                     (rd_ck == nullptr || rd_ck->stage_parts.size() == stages.size())) {

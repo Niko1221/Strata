@@ -31,6 +31,7 @@ namespace strata::core {
 /// handoff between the GPU and the CPU expert pool.
 struct SessionState {
     int64_t max_cells = 0;
+    bool kv_commit_failed = false;   ///< irrecoverable split commit error, never reuse this session
 
     GdnBuffers gdn;                 ///< the 36 GDN layers share one set of scratch; their STATE is per layer
     float* gdn_state = nullptr;     ///< (n_gdn_layers, gdn_state_floats)
@@ -152,9 +153,13 @@ bool session_token(const WeightTable& tables, const ModelGeometry& g, int64_t po
 struct KvGraphKey {
     const strata::kernels::KvExtDesc* binding = nullptr;
     uint32_t format = 0, basis = 0, tail = 0, rewind = 0, iterations = 0;
+    int mode = 0;
+    int64_t slots = 0;
+    const int32_t* pages = nullptr;
     bool operator==(const KvGraphKey& other) const {
         return binding == other.binding && format == other.format && basis == other.basis &&
-               tail == other.tail && rewind == other.rewind && iterations == other.iterations;
+               tail == other.tail && rewind == other.rewind && iterations == other.iterations &&
+               mode == other.mode && slots == other.slots && pages == other.pages;
     }
 };
 KvGraphKey session_kv_graph_key(const SessionState& s);

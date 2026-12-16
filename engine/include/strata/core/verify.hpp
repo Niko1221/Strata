@@ -324,6 +324,7 @@ public:
     bool commit_slots(std::string& err);
     /// Commit an accepted prefix in each contiguous slot group of the last window. `keep` has
     /// one entry per slot (indexed by slot ID), each in 1..that slot's group length.
+    /// KVarN slots also accept zero to cancel a speculative group.
     bool commit_slot_prefixes(const int* keep, std::string& err);
     /// Asynchronous split of commit_slot_prefixes: launches the batch commit graph on cs_ (and updates
     /// host PLE history) without blocking the host so per-slot drafting (DFlash2/MTP) can overlap on its own stream.
@@ -360,6 +361,10 @@ public:
     /// behind it, and no commit (batch_commit_rows, after the verdict).  The PLE history advances at the commit.
     bool batch_launch_rows(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos,
                            std::string& err);
+    /// Publish one extended batch transaction across every linked stage, after every
+    /// stage has prepared its rows. A nonnegative test stage rejects the window.
+    bool commit_extended_slots(const int* rows, int count, int base, const int* keep, const int32_t* tokens,
+                               const int64_t* pos, bool deferred, int fail_stage, std::string& err, bool before_queue = false);
     /// Queue the commit of that window's accepted prefixes on this stage's stream (no host wait): `keep` per slot ID,
     /// 1..the slot's rows.  `rows`, `S`, `hbase`, `tokens` and `pos` are the window's, as batch_launch_rows got them.
     bool batch_commit_rows(const int* rows, int S, int hbase, const int* keep, const int32_t* tokens,
@@ -545,6 +550,8 @@ private:
     bool capture(int T, std::string& err);
     // batch windows (see init_slots)
     std::vector<SessionState*> slots_;
+    std::vector<KvGraphKey> slot_kv_keys_;
+    bool check_slot_status(std::string& err) const;
     bool batch_rec_ = false;               ///< record_window is capturing a batch window
     int row_base_ = 0;                     ///< ... its hand-off rows start here (a pipeline group's own rows)
     int brow_[strata::kernels::kWindowMaxT] = {};                     ///< ... and row t is slot brow_[t]
@@ -595,6 +602,8 @@ private:
     int slot_row_draw(int S, int t, strata::kernels::SamplerParams& sp, const int32_t*& hist, int& hlen, std::vector<int32_t>& hrows, std::string& err);   ///< the sampled slots' rows of the last batch window
     int32_t* h_commitb_ = nullptr; int32_t* m_commitb_ = nullptr;   // per slot [1, 0, pos, -1 ..], stride 2 + max_t
     int32_t* commitb_ = nullptr;
+    cudaStream_t slot_commit_stream_ = nullptr;   ///< piped commits run independently of another group's host doorbells
+    float* slot_ple_work_ = nullptr;      ///< speculative PLE history per extended slot
     float* tail_snap_b_ = nullptr;         ///< per (slot, QSA layer) indexer tail snapshot
     void* arena_b_ = nullptr;
     int64_t last_pos_b_[strata::kernels::kWindowMaxT] = {};

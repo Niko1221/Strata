@@ -646,7 +646,10 @@ bool copy_residency(const QsaState& from, const QsaState& to, const ModelGeometr
 bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelGeometry& g,
                           int64_t upto, bool index, std::string& error, bool queued) {
     if (from.extended || to.extended) {
-        error = "conversation snapshot: direct copy is unsupported for extended KV";
+#if defined(STRATA_HAS_KV_EXT)
+        if (from.extended && to.extended) return kv_ext_copy(from, to, g, upto, index, error);
+#endif
+        error = "conversation snapshot: direct copy is unsupported for extended KV with a legacy binding";
         return false;
     }
     Layout lf{}, lt{};

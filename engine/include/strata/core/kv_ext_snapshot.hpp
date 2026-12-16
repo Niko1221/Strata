@@ -69,6 +69,8 @@ void set_kv_ext_snapshot_config(SessionConfig& config, const kernels::KvExtPolic
 bool kv_ext_snapshot_capture(ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                              int64_t upto, bool index, std::string& error, int64_t unchanged_tokens = 0,
                              size_t* reused_bytes = nullptr);
+bool kv_ext_copy(const QsaState& src, const QsaState& dst, const ModelGeometry& g,
+                 int64_t upto, bool index, std::string& error);
 bool kv_ext_snapshot_source(SessionKvSource& out, const QsaState& st, const ModelGeometry& g,
                             int64_t upto, bool index, std::string& error);
 bool kv_ext_snapshot_hash(const QsaState& st, const ModelGeometry& g, int64_t upto,

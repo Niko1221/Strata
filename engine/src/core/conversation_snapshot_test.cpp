@@ -642,7 +642,7 @@ void extended_kv_capability() {
     check_gate(false, "multiple slots reject a precision tail");
     p.format = KvExtFormat::Kvarn4;
     p.streaming = true;
-    check_gate(false, "streaming does not enable multi-slot verification");
+    check_gate(true, "streaming supports multi-slot KVarN verification");
     route = {};
     p.format = KvExtFormat::K8V4;
     p.tail_tokens = 128;
@@ -890,6 +890,78 @@ void extended_kv_roundtrip(KvExtFormat format, bool stream = false) {
     const bool captured = conversation_kv_save(saved, st, g, end, true, error);
     if (!captured) std::fprintf(stderr, "%s\n", error.c_str());
     check(captured, "extended K/V capture");
+    if (records) {
+        QsaState slot;
+        void* storage = nullptr;
+        cuda_check(cudaMalloc(&storage, bytes));
+        const auto used = qsa_state_init(g, capacity, storage, slot, KvPoolRole::Target, &st);
+        check(used && used <= bytes && slot.extended && slot.extended->binding.state != d.state &&
+              (!stream || (slot.map.ctl != st.map.ctl && slot.page_table != st.page_table)),
+              "batch slot owns its state and streamed mapping");
+        SessionState slot_session{};
+        slot_session.qsa_states = &slot;
+        slot_session.qsa_alloc = slot_session.owned_qsa_count = 1;
+        const auto slot_key = session_kv_graph_key(slot_session);
+        slot.kv_mode ^= 1;
+        check(!(slot_key == session_kv_graph_key(slot_session)), "changing slot residency invalidates captured graphs");
+        slot.kv_mode ^= 1;
+        qsa_state_zero(slot, g, nullptr);
+        cuda_check(cudaDeviceSynchronize());
+        ConversationKv copy;
+        check(conversation_kv_copy(st, slot, g, end, true, error) &&
+              conversation_kv_save(copy, slot, g, end, true, error) && equal(copy, saved),
+              "slot admission copies the exact ring, authoritative records and pooled keys");
+        check(!conversation_kv_copy(st, slot, g, end - 165, true, error) &&
+              conversation_kv_save(copy, slot, g, end, true, error) && equal(copy, saved),
+              "a recycled checkpoint leaves the destination slot untouched");
+        int32_t* verdict = nullptr;
+        float* values = nullptr;
+        cuda_check(cudaMalloc(&verdict, 3 * sizeof(*verdict)));
+        cuda_check(cudaMalloc(&values, 2 * 512 * sizeof(float)));
+        cuda_check(cudaMemset(values, 0, 2 * 512 * sizeof(float)));
+        const int32_t steps[kStepCount]{int(end), int(end + 1), int(end / 4), 0};
+        cuda_check(cudaMemcpy(slot.step, steps, sizeof(steps), cudaMemcpyHostToDevice));
+        const auto& ext = *slot.extended;
+        const auto index_size = g.idx_key_dim * sizeof(float);
+        auto* spare = slot.idx_pooled + (end / g.idx_block) * g.idx_key_dim;
+        const int32_t block = int32_t(end / g.idx_block);
+        cuda_check(cudaMemset(ext.verify_dead, 0x36, index_size));
+        cuda_check(cudaMemcpy(ext.verify_block_pos, &block, sizeof(block), cudaMemcpyHostToDevice));
+        for (int keep : {0, 1, 2}) {
+            if (keep == 2) check(conversation_kv_copy(st, slot, g, end, true, error),
+                                 "reuse a slot after partial acceptance");
+            cuda_check(cudaMemset(spare, 0, index_size));
+            cuda_check(cudaMemset(slot.idx_dead, 0, index_size));
+            cuda_check(cudaMemset(slot.idx_block_pos, 0, sizeof(block)));
+            cuda_check(kv_ext_restore_slot_indexer(slot.idx_dead, slot.idx_pooled, slot.idx_block_pos,
+                ext.verify_dead, ext.verify_block_pos, g.idx_key_dim, ext.desc, nullptr));
+            std::vector<uint8_t> restored(2 * index_size);
+            int32_t restored_block = -1;
+            cuda_check(cudaMemcpy(restored.data(), spare, index_size, cudaMemcpyDeviceToHost));
+            cuda_check(cudaMemcpy(restored.data() + index_size, slot.idx_dead, index_size, cudaMemcpyDeviceToHost));
+            cuda_check(cudaMemcpy(&restored_block, slot.idx_block_pos, sizeof(block), cudaMemcpyDeviceToHost));
+            check(restored_block == block && std::all_of(restored.begin(), restored.end(),
+                  [](uint8_t byte) { return byte == 0x36; }), "restore the spare, dead key and indexer position");
+            const int32_t decision[3]{keep, keep - 1, keep ? int(end) : -1};
+            cuda_check(cudaMemcpy(verdict, decision, sizeof(decision), cudaMemcpyHostToDevice));
+            check(qsa_extended_prepare(slot, values, values, slot.step, 2, nullptr) &&
+                  qsa_extended_commit(slot, verdict + 2, 2, nullptr, verdict),
+                  "batch slot prepares two rows and commits its own verdict");
+            KvExtState local{}, source{};
+            cuda_check(cudaMemcpy(&local, slot.extended->binding.state, sizeof(local), cudaMemcpyDeviceToHost));
+            cuda_check(cudaMemcpy(&source, d.state, sizeof(source), cudaMemcpyDeviceToHost));
+            check(!local.status && local.committed_end == end + keep && local.pending_end == end + keep &&
+                  !source.status && source.committed_end == end && source.pending_end == end,
+                  "slot verdicts leave the source frontier unchanged");
+        }
+        check(conversation_kv_save(copy, st, g, end, true, error) && equal(copy, saved),
+              "slot writes leave the source K/V byte-exact");
+        cuda_check(cudaFree(values));
+        cuda_check(cudaFree(verdict));
+        cuda_check(cudaFreeHost(slot.host_step));
+        cuda_check(cudaFreeHost(slot.host_pos));
+        cuda_check(cudaFree(storage));
+    }
     QsaState legacy;
     check(!conversation_kv_copy(st, legacy, g, end, true, error) &&
           error.find("unsupported for extended KV") != std::string::npos,

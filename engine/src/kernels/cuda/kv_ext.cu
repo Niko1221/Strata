@@ -176,6 +176,13 @@ __device__ void commit_layer(const KvExtDesc* desc, KvExtCurrent current, const 
     if (state.status) return;
     const uint32_t pos = static_cast<uint32_t>(*steps);
     const uint32_t count = accepted_rows ? static_cast<uint32_t>(*accepted_rows) : max_rows;
+    if (accepted_rows && !count) {
+        if (threadIdx.x == 0) {
+            state.pending_end = state.committed_end;
+            state.pending_sealed_until = state.sealed_until;
+        }
+        return;
+    }
     const KvExtAppend append{pos, pos + count, state.epoch};
     ExactRange range;
     const auto error = exact_range(*desc, append, max_rows, range);
@@ -443,6 +450,25 @@ cudaError_t kv_ext_commit_layers(const KvExtCommitLayers& layers, const int32_t*
     for (int i = 0; i < layers.count; ++i)
         if (!layers.desc[i] || !layers.current[i].k || !layers.current[i].v) return cudaErrorInvalidValue;
     commit_layers<<<layers.count, max_rows == 1 ? 64 : 128, 0, stream>>>(layers, steps, max_rows, accepted_rows);
+    return cudaGetLastError();
+}
+
+// A proposed row may have completed the last open indexer block. Restore
+// that spare, the dead key and the block position before replaying the keep.
+__global__ void restore_slot_indexer(float* dead, float* pooled, int32_t* block, const float* dead_copy,
+                                     const int32_t* block_copy, uint32_t width, const KvExtDesc* desc) {
+    const auto pos = desc->state->committed_end;
+    for (uint32_t i = threadIdx.x; i < width; i += blockDim.x) {
+        dead[i] = dead_copy[i];
+        pooled[uint64_t{pos / kKvExtPageCells} * width + i] = dead_copy[i];
+    }
+    if (threadIdx.x == 0) *block = *block_copy;
+}
+
+cudaError_t kv_ext_restore_slot_indexer(float* dead, float* pooled, int32_t* block,
+                                        const float* dead_copy, const int32_t* block_copy, uint32_t width,
+                                        const KvExtDesc* desc, cudaStream_t stream) {
+    restore_slot_indexer<<<1, 128, 0, stream>>>(dead, pooled, block, dead_copy, block_copy, width, desc);
     return cudaGetLastError();
 }
 

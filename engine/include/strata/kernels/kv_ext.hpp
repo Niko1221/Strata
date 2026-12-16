@@ -291,6 +291,9 @@ cudaError_t kv_ext_prepare_window(const KvExtDesc* desc, KvExtAppend* append, Kv
 // copies the accepted exact rows to the aligned ring and increments the epoch.
 cudaError_t kv_ext_commit_window(const KvExtDesc* desc, KvExtCurrent current, const int32_t* steps,
                                  uint32_t max_rows, const int32_t* accepted_rows, cudaStream_t stream);
+cudaError_t kv_ext_restore_slot_indexer(float* dead, float* pooled, int32_t* block,
+                                        const float* dead_copy, const int32_t* block_copy, uint32_t width,
+                                        const KvExtDesc* desc, cudaStream_t stream);
 cudaError_t kv_ext_snapshot_indexer(float* tail_copy, const float* tail, uint32_t tail_count,
                                      float* dead_copy, const float* dead, uint32_t dead_count,
                                      int32_t* block_copy, const int32_t* block, cudaStream_t stream,

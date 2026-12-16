@@ -576,6 +576,45 @@ bool KvRewindBounds::collect(const SessionState& ss, std::string& error) {
     return true;
 }
 
+// Direction-independent main/slot transfer. Copy the authoritative
+// records and valid exact rows, never a transient physical page table.
+bool kv_ext_copy(const QsaState& src, const QsaState& dst, const ModelGeometry& g,
+                 int64_t upto, bool index, std::string& error) {
+    const auto& a = src.extended->binding;
+    const auto& b = dst.extended->binding;
+    if (!kv_ext_group_size(a) || a.format != b.format || a.record_bytes != b.record_bytes ||
+        a.tail_tokens != b.tail_tokens || a.iterations != b.iterations || a.basis_flags != b.basis_flags ||
+        a.rewind_horizon != b.rewind_horizon || a.ring_mask != b.ring_mask || a.state == b.state)
+        return extended_error(error, "incompatible slot bindings");
+    Layout from{}, to{};
+    KvExtState state{}, previous{};
+    ExtendedKvMetadata meta{};
+    if (!layout(src, g, upto, index, from, error) || !layout(dst, g, upto, index, to, error) ||
+        !valid(src, from, upto, error) || !valid(dst, to, upto, error) ||
+        !read_rewind_bounds(src, state, meta, error) ||
+        !transfer(&previous, b.state, sizeof(previous), error)) return false;
+    uint32_t lower = 0;
+    if (!extended_prefix(meta, (uint32_t) upto, lower) || previous.epoch == UINT32_MAX)
+        return extended_error(error, "slot prefix requires recycled rows or a fresh epoch");
+    const auto end = (uint32_t) upto;
+    const auto sealed = kv_ext_sealed_until(end, meta.tail, meta.group);
+    const auto bytes = sealed / meta.group * src.extended->layout.group_plane_bytes;
+    if (!invalidate_cache(dst, error)) return false;
+    if (bytes && (!transfer(b.k_records, a.k_records, bytes, error) ||
+                  !transfer(b.v_records, a.v_records, bytes, error))) return false;
+    for (uint32_t pos = lower; pos < end;) {
+        const uint32_t slot = pos & a.ring_mask;
+        const auto rows = std::min(end - pos, a.ring_mask + 1 - slot);
+        const auto offset = uint64_t{slot} * 512;
+        if (!transfer(b.k_ring + offset, a.k_ring + offset, size_t(rows) * 1024, error) ||
+            !transfer(b.v_ring + offset, a.v_ring + offset, size_t(rows) * 1024, error)) return false;
+        pos += rows;
+    }
+    if (from.pooled && !transfer(dst.idx_pooled, src.idx_pooled, from.pooled, error)) return false;
+    const KvExtState next{end, sealed, lower, previous.epoch + 1, end, sealed, 0, 0};
+    return transfer(b.state, &next, sizeof(next), error);
+}
+
 static bool rewind_extended_layer(const QsaState& st, uint32_t upto, bool publish, std::string& error) {
     KvExtState state{};
     ExtendedKvMetadata m{};

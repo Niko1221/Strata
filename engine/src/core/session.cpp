@@ -311,6 +311,7 @@ void stage_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionS
 bool session_extended_kv_ok(const SessionState& s, std::string& err) {
 #if defined(STRATA_HAS_KV_EXT)
     if (!qsa_kv_extended()) return true;
+    if (s.kv_commit_failed) { err = "extended KV session invalidated by split commit failure"; return false; }
     for (int64_t i = s.qsa_ord0; i < s.qsa_ord0 + s.owned_qsa_count; ++i) {
         if (!s.qsa_states || !s.qsa_states[i].extended || !s.qsa_states[i].host_step) {
             err = "extended KV binding is missing at QSA layer " + std::to_string(i);
@@ -332,11 +333,13 @@ bool session_extended_kv_ok(const SessionState& s, std::string& err) {
 
 KvGraphKey session_kv_graph_key(const SessionState& s) {
 #if defined(STRATA_HAS_KV_EXT)
-    if (!s.qsa_states || s.owned_qsa_count <= 0) return {};
-    const auto& x = s.qsa_states[s.qsa_primary()].extended;
+    if (s.kv_commit_failed || !s.qsa_states || s.owned_qsa_count <= 0) return {};
+    const auto& layer = s.qsa_states[s.qsa_primary()];
+    const auto& x = layer.extended;
     if (!x) return {};
     const auto& d = x->binding;
-    return {x->desc, d.format, d.basis_flags, d.tail_tokens, d.rewind_horizon, d.iterations};
+    return {x->desc, d.format, d.basis_flags, d.tail_tokens, d.rewind_horizon, d.iterations,
+            layer.kv_mode, layer.n_slots, layer.page_table};
 #else
     (void) s;
     return {};
