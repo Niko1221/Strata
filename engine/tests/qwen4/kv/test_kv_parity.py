@@ -87,6 +87,44 @@ def test_misses_must_be_measured_after_warmup(prompt):
         bench.check_stats(c, "int8", before, after)
 
 
+def test_old_transfer_counters_and_mapped_reads():
+    # Real split KVarN4 capture, 6144-token prompt, 4096-cell window.
+    line = ("KV_BENCH stage=0 slot=-1 reads=157753 misses=13775 bytes=29655040 "
+            "evictions=8655 overflow=0 fallback=0 kv=kvarn4 resident=4096 layers=5 "
+            "staged_bytes=189593600 affine_bytes=1443840")
+    after = bench.fields(line.split()[1:])
+    before = {key: "0" for key in after}
+    old = bench.counter_delta(before, after)
+    assert old["bytes"] == 29655040 and old["affine_bytes"] == 1443840
+    assert old["staged_bytes"] == 189593600
+    assert old["direct_bytes"] is old["provisional_bytes"] is None
+
+    # Synthetic mapped reads, including a nonzero snapshot before the timed call.
+    before.update(bytes=1000, affine_bytes=300, staged_bytes=100,
+                  direct_bytes=4000, provisional_bytes=3000, fallback=2)
+    after.update(direct_bytes=9200, provisional_bytes=5400, fallback=5)
+    delta = bench.counter_delta(before, after)
+    assert delta["bytes"] == 29654040 and delta["affine_bytes"] == 1443540
+    assert delta["staged_bytes"] == 189593500
+    assert delta["direct_bytes"] == 5200 and delta["provisional_bytes"] == 2400
+    assert delta["fallback"] == 3
+
+
+@pytest.mark.parametrize("edit", [
+    {"direct_bytes": 9}, {"provisional_bytes": 11}, {"staged_bytes": 1},
+    {"bytes": 29}, {"affine_bytes": 20}, {"overflow": 1},
+])
+def test_invalid_transfer_counters(edit):
+    before = dict.fromkeys((*bench.COUNTERS, *bench.TRANSFER_COUNTERS), 0)
+    before.update(direct_bytes=10, provisional_bytes=2, staged_bytes=12, bytes=30, affine_bytes=1)
+    after = dict(before, direct_bytes=18, provisional_bytes=3, staged_bytes=17, bytes=40, affine_bytes=4)
+    with pytest.raises(bench.Invalid):
+        bench.counter_delta(before, {**after, **edit})
+    del before["direct_bytes"]
+    with pytest.raises(bench.Invalid, match="schema"):
+        bench.counter_delta(before, after)
+
+
 class Stream:
     def __init__(self, lines):
         self.lines = iter(lines)
@@ -236,7 +274,9 @@ def test_gate_checks_each_control_and_preserves_missing_rounds():
              "--slots", "1", "--groups", "1")
     row = dict(slot=0, prompt_ms=10, decode_ms=10, tokens=[1, 2, 3], fresh=128, reused=384,
                dispatch=0, end=4)
-    records = {kv: [dict(status="measured", rows=[deepcopy(row)]) for _ in range(c.rounds)]
+    records = {kv: [dict(status="measured", rows=[deepcopy(row)],
+                         kv_delta=[dict.fromkeys(bench.TRANSFER_COUNTERS, 0) for _ in c.gpus])
+                    for _ in range(c.rounds)]
                for kv in bench.formats_for(c)}
     for r in records["fp16"]:
         r["rows"][0]["decode_ms"] = 7
@@ -244,6 +284,12 @@ def test_gate_checks_each_control_and_preserves_missing_rounds():
     assert report["status"] == "pass"
     assert "fp16" not in report["comparisons"]
     assert report["reference"]["fp16"]["slot0.decode_tps.p50"]["ratio"] == pytest.approx(.7)
+    last_stage = records["kvarn4"][-1]["kv_delta"][-1]
+    for key in bench.TRANSFER_COUNTERS:
+        last_stage[key] = None
+        incomplete = bench.qualify(c, records)
+        assert incomplete["status"] == "incomplete" and "missing KV transfer" in incomplete["error"]
+        last_stage[key] = 0
     excluded = case("--exclude", "k8v4", "--exclude", "fp8", "--mode", "reuse", "--suffix", "128",
                     "--slots", "1", "--groups", "1")
     partial = {k: records[k] for k in bench.formats_for(excluded)}

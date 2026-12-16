@@ -15,7 +15,13 @@ Reuse pins the desired prefix before a different two-token suffix. --arrival ser
 time, without making a concurrency claim. ITL uses native token line arrivals.
 STRATA_KV_BENCH=1 enables KVSTATS between requests. Its stdout reply is one
 KV_BENCH stage=0 slot=-1 reads=10 misses=2 bytes=1024 evictions=0 overflow=0
-fallback=0 kv=kvarn4 resident=196608 layers=5 line per owner, then KV_END. Main is -1.
+fallback=0 kv=kvarn4 resident=196608 layers=5 staged_bytes=0 affine_bytes=0
+direct_bytes=0 provisional_bytes=0 line per owner, then KV_END. Main is -1.
+bytes counts prefill and decode refills including affine_bytes. staged_bytes
+counts separate prompt uploads. direct_bytes estimates logical mapped reads
+including provisional_bytes, charging repeats. fallback counts unplaced
+committed pages once per resolve. None of these measures physical PCIe traffic.
+Older KVSTATS replies retain nulls for missing fields and cannot qualify.
 FP16 is reported as a reference only. Each quantized control gates performance.
 Use --legacy for smoke tests on engines without counters (never qualifies).
 """
@@ -141,6 +147,24 @@ def check_info(case, kv, info, logs):
 
 
 COUNTERS = ("reads", "misses", "bytes", "evictions", "overflow", "fallback")
+TRANSFER_COUNTERS = ("staged_bytes", "affine_bytes", "direct_bytes", "provisional_bytes")
+
+
+def counter_delta(before, after):
+    counters = list(COUNTERS)
+    for key in TRANSFER_COUNTERS:
+        require((key in before) == (key in after), "KV counter schema changed")
+        if key in before:
+            counters.append(key)
+    a, b = ({key: int(row[key]) for key in counters} for row in (before, after))
+    delta = {key: b[key] - a[key] for key in counters}
+    for sample in (a, b, delta):
+        require(min(sample.values()) >= 0, "negative or reset KV counter")
+        for subset, total in (("affine_bytes", "bytes"), ("provisional_bytes", "direct_bytes")):
+            if subset in sample:
+                require(total in sample and sample[subset] <= sample[total], "invalid KV byte subset")
+    require(delta["overflow"] == 0, "KV overflow")
+    return {key: delta.get(key) for key in (*COUNTERS, *TRANSFER_COUNTERS)}
 
 
 def check_stats(case, kv, before, after):
@@ -156,8 +180,7 @@ def check_stats(case, kv, before, after):
         for row in (a, b):
             require(int(row["layers"]) == layers[stage], "QSA ownership changed")
             require(row["kv"] == kv and int(row["resident"]) == window, "KV policy changed")
-        delta = {k: int(b[k]) - int(a[k]) for k in COUNTERS}
-        require(min(delta.values()) >= 0 and delta["overflow"] == 0, "counter reset or overflow")
+        delta = counter_delta(a, b)
         if window and (slot >= 0 or case.slots == 1):
             require(delta["reads"] > 0, "no streamed reads on active owner")
             if case.prompt + case.decode >= window:
@@ -248,6 +271,7 @@ class Engine:
                 return result
             require(words[0] == "KV_BENCH", "unexpected KVSTATS reply")
             row = fields(words[1:])
+            require(len(row) == len(words) - 1, "duplicate or malformed KV counter")
             key = int(row["stage"]), int(row["slot"])
             require(key not in result, "duplicate KV owner")
             result[key] = row
@@ -470,6 +494,11 @@ def qualify(case, records):
         return {"status": "incomplete"}
     if case.legacy or case.rounds < 40:
         return {"status": "smoke"}
+    for kv, group in records.items():
+        for i, record in enumerate(group):
+            deltas = record.get("kv_delta")
+            if not deltas or any(d.get(key) is None for d in deltas for key in TRANSFER_COUNTERS):
+                return dict(status="incomplete", error=f"missing KV transfer counters for {kv} in round {i}")
     draws = np.random.default_rng(42).integers(case.rounds, size=(2000, case.rounds))
     pairs = {}
     reference = {}
