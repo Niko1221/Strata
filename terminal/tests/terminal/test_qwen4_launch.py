@@ -533,6 +533,56 @@ class ExtendedKv(unittest.TestCase):
         with self.assertRaisesRegex(R.LaunchError, "adapter"):
             R._check_kv_route(caps, s, cfg)
 
+    def test_pipeline_windows_need_a_split_and_mtp_before_and_after_setup(self):
+        s = self.settings("--kv", "kvarn4").copy(extra={"--pipeline-windows": "1"})
+        row = {"formats": ["kvarn4"], "streaming": True, "batch": False, "split": True, "mtp": True, "pipeline_windows": True}
+        caps = {"version": 1, "formats": row["formats"], "routes": [row]}
+        R._check_kv_route(caps, s)  # the installed card order and draft layer are not known yet
+        for key in ("split", "mtp"):
+            with self.subTest(key=key), self.assertRaisesRegex(R.LaunchError, key):
+                R._check_kv_route(dict(caps, routes=[{**row, key: False}]), s)
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "dense.bin").touch()
+            for gpus in ([0], [0, 1]):
+                for mtp in ("off", "on"):
+                    explicit = s.copy(gpus=gpus, mtp=mtp)
+                    cfg = dict(self.base, gpu=gpus, qwen4_mtp=td if mtp == "on" else None, user_args=["--pipeline-windows", "1"])
+                    for settings, final in ((explicit, None), (s, cfg)):
+                        with self.subTest(gpus=gpus, mtp=mtp, final=bool(final)):
+                            if len(gpus) == 2 and mtp == "on":
+                                R._check_kv_route(caps, settings, final)
+                            else:
+                                with self.assertRaisesRegex(R.LaunchError, "pipeline-windows"):
+                                    R._check_kv_route(caps, settings, final)
+            cfg = R.derive_config(dict(self.base, qwen4_mtp=td), s, gpus=[0, 1], bool_flags=tune_knobs.BOOL_FLAGS)
+            R._check_kv_route(caps, s, cfg)
+            self.assertIn("--pipeline-windows", cfg["args"] + cfg.get("user_args", []))
+            for change in ({"qwen4_mtp_mode": "off"}, {"mtp": False}, {"qwen4_mtp_spec": 1}, {"gpu": [0, 1, 2]},
+                           {"gpu": []}, {"user_args": ["--pipeline-windows=1", "--peer-device", "1"]}):
+                with self.subTest(change=change), self.assertRaisesRegex(R.LaunchError, "pipeline-windows"):
+                    R._check_kv_route(caps, s, dict(cfg, **change))
+            R._check_kv_route(caps, s, dict(cfg, gpu=[0, 1, 2], user_args=["--pipeline-windows", "2"]))
+            with self.assertRaisesRegex(R.LaunchError, "batch"):
+                R._check_kv_route(caps, s, cfg, parallel=2)
+        with self.assertRaisesRegex(R.LaunchError, "MTP"):  # sidecar disappeared
+            R._check_kv_route(caps, s, cfg)
+
+    def test_pipeline_mode_and_stage_count(self):
+        s = self.settings("--kv", "kvarn4").copy(gpus=[0, 1, 2], mtp="on")
+        row = {"formats": ["kvarn4"], "split": True, "mtp": True, "pipeline_windows": True}
+        caps = {"formats": row["formats"], "routes": [row]}
+        R._check_kv_route({"formats": row["formats"]}, s.copy(extra={"--pipeline-windows": "0"}))
+        with self.assertRaisesRegex(R.LaunchError, "two stages"):
+            R._check_kv_route(caps, s.copy(extra={"--pipeline-windows": "1"}))
+        s = s.copy(extra={"--pipeline-windows": "2"})
+        R._check_kv_route(caps, s)
+        for extra in ({"--adapt-async": "1"}, {"--expert-cache-device1": "auto"}, {"--peer-device": "1"},
+                      {"--split-device": "0"}, {"--split-device": "1,1"}, {"--pipeline-windows": "3"}):
+            with self.subTest(extra=extra), self.assertRaisesRegex(R.LaunchError, "pipeline-windows"):
+                R._check_kv_route(caps, s.copy(extra={**s.extra, **extra}))
+        with self.assertRaisesRegex(R.LaunchError, "MTP"):
+            R._check_kv_route(caps, s.copy(mtp=None, drafting="off"))
+
     def test_final_route_checks_installed_gpu_list_mtp_and_user_options(self):
         s = self.settings("--kv", "kvarn4", "--kv-resident", "4096")
         stream = {"formats": ["kvarn4"], "streaming": True}

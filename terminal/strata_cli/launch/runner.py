@@ -333,6 +333,66 @@ def _extended_kv_args(cfg: dict, s: S.LaunchSettings) -> None:
     cfg.setdefault("args", []).extend(options)
 
 
+def _check_kv_pipeline(s: S.LaunchSettings, cfg: dict | None, options: dict) -> None:
+    """Check explicit CUDA window requests. Setup can still choose cards and fetch MTP."""
+    from strata_control import qwen4_family as q4
+    mode = options["--pipeline-windows"]
+    if mode not in ("1", "2"):
+        raise LaunchError("--pipeline-windows expects 0, 1 or 2.", code=2)
+    if cfg is None:
+        # Advanced "off" values remove flags when the config is built.
+        options = {k: v for k, v in options.items() if v not in ("off", "false", "no", "none")}
+        cards = s.gpus
+        if s.gpu_roles:
+            from strata_control import gpu_roles
+            cards = gpu_roles.engine_order({int(k): v for k, v in s.gpu_roles.items()})
+    else:
+        from serve.server_parts.engines import gpu_list
+        cards = gpu_list(cfg)
+    # No card selection before setup is unresolved. No cards in a finished
+    # config means no split unless an engine --layer-split is present.
+    single = len(cards) < 2 if cards else cfg is not None and "--layer-split" not in options
+    if single or (cards and len(set(cards)) != len(cards)) or "--peer-device" in options:
+        raise LaunchError("--pipeline-windows requires a layer split across distinct GPUs.", code=2)
+    stages = None
+    cuts = options.get("--layer-split", (cfg or {}).get("layer_split"))
+    if cuts and cuts != "auto":
+        stages = 1 + (len(cuts) if isinstance(cuts, list) else len(str(cuts).split(",")))
+    if "--split-device" in options:
+        devices = options["--split-device"].split(",")
+        if (any(not d.isdecimal() or int(d) == 0 or (cards and int(d) >= len(cards)) for d in devices)
+                or len(devices) != len(set(map(int, devices))) or (stages and stages != 1 + len(devices))):
+            raise LaunchError("--pipeline-windows requires each stage on its own GPU.", code=2)
+        stages = 1 + len(devices)
+    stages = stages or len(cards or [])
+    if cards and stages > len(cards):
+        raise LaunchError("--pipeline-windows requires each stage on its own GPU.", code=2)
+    if mode == "1" and stages > 2:
+        raise LaunchError("--pipeline-windows 1 requires exactly two stages.", "Use --pipeline-windows 2 for more stages.", 2)
+    if stages > 2 and options.get("--adapt-async", "0") != "0":
+        raise LaunchError("--pipeline-windows does not support --adapt-async on three or more stages.", code=2)
+    if any(options.get(f"--expert-cache-device{i}", "0") != "0" for i in (1, 2, 3)):
+        raise LaunchError("--pipeline-windows does not support helper caches.", code=2)
+
+    # Serve replaces the GGUF pack's plain --spec with the sidecar's K and
+    # drops the draft layer entirely if its runtime files have disappeared.
+    if cfg is None:
+        disabled = s.mtp == "off" or (s.mtp is None and s.drafting in ("off", "dflash2"))
+    else:
+        from serve.qwen4_kind import draft_layer_off
+        sidecar = cfg.get(q4.MTP_CONFIG_KEY)
+        disabled = draft_layer_off(cfg) or options.get("--draft") == "dflash2"
+        if sidecar:
+            k = cfg.get(q4.MTP_SPEC_CONFIG_KEY)
+            disabled = disabled or bool(q4.mtp_files_missing(sidecar, gguf=True)) or (type(k) is int and k != 0 and k < 2)
+        else:
+            spec = options.get("--spec", "")
+            disabled = (disabled or cfg.get("drafting") == "off" or not options.get("--mtp")
+                        or not spec.isdecimal() or int(spec) < 2)
+    if disabled:
+        raise LaunchError("--pipeline-windows requires the MTP drafter with --spec 2 or higher.", code=2)
+
+
 def _check_kv_route(caps: dict, s: S.LaunchSettings, cfg: dict | None = None, *, parallel: int | None = None) -> None:
     """A format-only v1 engine supports the original resident, single-request path.
     For new combinations, one route must cover every requested feature together."""
@@ -373,6 +433,9 @@ def _check_kv_route(caps: dict, s: S.LaunchSettings, cfg: dict | None = None, *,
             raise LaunchError("Loop with a positive KV tail requires KVarN.", code=2)
     if not required:
         return
+    if "pipeline_windows" in required and kv in S.KVARN_FORMATS:
+        _check_kv_pipeline(s, cfg, options)
+        split = mtp = True  # both are mandatory on the same route even before setup resolves Auto
     if split or "--layer-split" in options:
         required.append("split")
     if not loop and (mtp or "--mtp" in options or "--batch-mtp" in options):
