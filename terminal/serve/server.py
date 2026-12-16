@@ -4611,7 +4611,7 @@ class Service:
         self.inkling_cfg = {}                         # the run config (its inkling_image_max_mp and --vision-reader), for the cap that follows the engine's reader
         self.inkling_image_max_px = 0                # #7043: pictures for Inkling's CPU reader are scaled down to this many pixels (0: no cap; set at start-up from the config)
         self.reasoning_close_retry = False            # #1053 (opt-in): close the thinking once when a reply ends inside it
-        self.think_eos_ban = False                    # #5839/#9245 (opt-in): ban end tokens during thinking passes
+        self.think_eos_ban = False                    # #5839/#9245 (opt-in): reactively ban stop tokens for one step on mid-thinking EOS
         self.codex_compaction_cache = False           # #924 (opt-in): a Codex compaction is rendered with its conversation's tools
         self.codex_thread_titles = False              # #923 (opt-in): answer Codex's thread-title turns without the engine
         self.sampling_defaults = dict(sampling_defaults or {})   # the run config's `sampling` block
@@ -6720,13 +6720,17 @@ class Service:
                         te = self.tok.encode(THINK_END, parse_special=True)
                         hold_end = te[0] if len(te) == 1 else None
                     ban_ids = self._think_ban_ids()
+                    think_eos_retries = 0           # #5839/#9245: reactive 1-token banned steps used in this request
+                    ban_next_one = False            # next pass runs 1 token with stop_ids banned, then resumes unbiased
                     for ev in opening:
                         yield "event", ev
                     pass_n = 0      # (the passes of this request sent so far)
                     while True:
                         segment_before = getattr(self.engine, "last", None)
                         segments_before = len(segments)     # (#879: a pass sent again leaves no segment)
-                        held = hold_end is not None and budget is not None
+                        was_banned_step = ban_next_one
+                        ban_next_one = False
+                        held = hold_end is not None and budget is not None and not was_banned_step
                         if held:   # the reasoning tokens left before the budget (at least one: a cut not yet clean)
                             pass_sampling = {k: v for k, v in (sampling or {}).items() if k != HOLD_KEY}   # (a copy: the hold is this pass's own)
                             pass_sampling[HOLD_KEY] = (max(1, int(budget) - thought), int(hold_end))
@@ -6739,23 +6743,21 @@ class Service:
                             # keeps the checkpoint the first pass saved at the end of the prompt the client sends back next
                             # (STRATA_INKLING_PROMPT_CKPT=0: no pass saves one: for an exactness A/B against an engine that has none)
                             pass_sampling = {**(pass_sampling or {}), KEEP_CKPT_KEY: True}
-                        think_ban = bool(ban_ids and thinking and parser.state in ("reasoning", "rcall")
-                                         and parser.buf != THINK_END)
-                        if think_ban:
+                        if was_banned_step:
                             merged_bias = bias_api.normalize((pass_sampling or {}).get("logit_bias"))
                             for tid in ban_ids:
                                 merged_bias[tid] = -100.0
                             pass_sampling = {**(pass_sampling or {}), "logit_bias": merged_bias}
                         pass_n += 1
+                        pass_max = 1 if was_banned_step else (max_new - n)
                         if emb and self.inkling:
                             self.engine.picture_allow_s = float(getattr(self.embeddings, "inkling_allow", 0.0) or 0.0)   # #7043 (read once by generate)
-                        gen = self.engine.generate(prompt, max_new - n, pass_sampling, cancel, embeddings=emb) if emb \
-                            else self.engine.generate(prompt, max_new - n, pass_sampling, cancel)
+                        gen = self.engine.generate(prompt, pass_max, pass_sampling, cancel, embeddings=emb) if emb \
+                            else self.engine.generate(prompt, pass_max, pass_sampling, cancel)
                         recover_prompt = None
                         seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed
                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
                         opens = False                   # the thinking is over: write the forced call's opening
-                        think_done = False              # #5839/#9245: thinking ended under think_eos_ban; resume unbiased
                         try:
                             # A value the frontend holds back (a tool call's array or object argument is sent
                             # whole, once complete) can keep the stream silent for minutes while tokens are
@@ -6841,9 +6843,6 @@ class Service:
                                     elif parser.state == "content" and parser.clean and not detok.pending():
                                         opens = True
                                         break
-                                if think_ban and not force and parser.state not in ("reasoning", "rcall") and not detok.pending():
-                                    think_done = True
-                                    break
                         except EngineNonFinite:
                             nonfinite = True
                         except EngineDied as e:
@@ -6939,6 +6938,31 @@ class Service:
                                 prompt = prompt + seg + extra
                                 finish = "length"
                                 continue
+                        if (was_banned_step and seg and finish != "stop" and not (wrap or opens) and not cancel.is_set()
+                                and not repeated and not looped and (stops is None or stops.hit is None) and n < max_new):
+                            # #5839/#9245: the 1-token banned step cleared the EOS position; resume unbiased
+                            if parser.state not in ("reasoning", "rcall"):
+                                budget = st["thinking_budget"] = None
+                            prompt = prompt + seg
+                            finish = "length"
+                            continue
+                        if (ban_ids and thinking and finish == "stop" and not was_banned_step
+                                and think_eos_retries < 16 and not answered and not wrap and not opens
+                                and not repeated and not looped and parser.state == "reasoning"
+                                and not getattr(parser, "pending", None)
+                                and parser.buf != THINK_END         # #537: not after a held </think>, the end
+                                and (stops is None or stops.hit is None) and not cancel.is_set() and n < max_new):
+                            # #5839/#9245: stop token sampled mid-thinking with no pending tool call; step 1 token
+                            # with stop_ids banned so the model writes ordinary text instead of ending the turn
+                            think_eos_retries += 1
+                            if raw_ids and raw_ids[-1] in self.stop_ids:
+                                raw_ids.pop()
+                            print(f"[strata] end token inside thinking ({think_eos_retries}/16): stepping one token "
+                                  "with stop tokens banned (think_eos_ban)", flush=True)
+                            ban_next_one = True
+                            prompt = prompt + seg
+                            finish = "length"
+                            continue
                         if (self.reasoning_close_retry and thinking and finish == "stop" and not close_retried
                                 and not answered and not wrap and not opens and parser.state == "reasoning"
                                 and parser.buf != THINK_END         # #537: not after a held </think>, the end
@@ -6961,12 +6985,6 @@ class Service:
                                 prompt = prompt + seg + extra
                                 finish = "length"
                                 continue
-                        if think_done and not cancel.is_set() and not repeated and not looped and n < max_new:
-                            # #5839/#9245: thinking ended while end tokens were banned; continue the answer without the ban
-                            budget = st["thinking_budget"] = None
-                            prompt = prompt + seg
-                            finish = "length"
-                            continue
                         if (held and not (wrap or opens) and not cancel.is_set() and finish != "stop" and not repeated
                                 and not looped and n < max_new and segments and segments[-1].get("finish") == "hold"
                                 and len(segments) > segments_before):

@@ -1,4 +1,4 @@
-"""Tests for opt-in think_eos_ban (#5839, #9245): ban stop tokens during thinking passes."""
+"""Tests for opt-in reactive think_eos_ban (#5839, #9245): step 1 token with stop_ids banned on mid-thinking EOS."""
 import json
 import sys
 import unittest
@@ -19,9 +19,8 @@ class ThinkByteTokenizer(ByteTokenizer):
     SPECIALS = ByteTokenizer.SPECIALS + ["<think>", "</think>"]
 
 
-class ScriptedBiasEngine:
-    """Mock engine that records every pass's prompt and sampling dict, and emits
-    an EOS token mid-thinking unless that stop token is banned (-100) in logit_bias."""
+class ScriptedReactiveEngine:
+    """Mock engine that records every pass's prompt, max_new, and sampling dict."""
 
     def __init__(self, tok: ByteTokenizer, info=None, *, can_hold=False, batch=0, split_engine=False):
         self.tok = tok
@@ -37,7 +36,7 @@ class ScriptedBiasEngine:
         self.max_news = []
         self.last = None
         self.gen = 1
-        self.passes = None  # optional list of token-id lists per pass
+        self.passes = None
 
     def alive(self):
         return True
@@ -55,15 +54,16 @@ class ScriptedBiasEngine:
         else:
             bias = (sampling or {}).get("logit_bias") or {}
             if len(self.prompts) == 1:
-                if bias.get(self.im_end) == -100.0:
-                    # Banned: model spells the token out as ordinary text, then closes </think>
-                    toks = (self.tok.encode("Check <|im_end|> in ChatML.", parse_special=False)
-                            + self.tok.encode("</think>\n\nThe answer.", parse_special=True))
-                else:
-                    # Unbanned: model emits real EOS mid-reasoning
-                    toks = self.tok.encode("Check ", parse_special=False) + [self.im_end]
+                # Normal unbiased pass hits EOS mid-thinking while trying to write <|im_end|>
+                toks = self.tok.encode("Check ", parse_special=False) + [self.im_end]
+            elif isinstance(bias, dict) and bias.get(self.im_end) == -100.0:
+                # 1-token banned step cannot emit EOS; writes ordinary '<'
+                toks = self.tok.encode("<", parse_special=False)
             else:
-                toks = self.tok.encode("\n\nThe answer.", parse_special=False) + [self.im_end]
+                # Resumed unbiased pass finishes spelling |im_end|>, closes </think>, and answers
+                toks = (self.tok.encode("|im_end|> in ChatML.", parse_special=False)
+                        + self.tok.encode("</think>\n\nThe answer.", parse_special=True)
+                        + [self.im_end])
         emitted = 0
         for t in toks[:max_new]:
             if cancel.is_set():
@@ -78,7 +78,7 @@ class ThinkEosBanTests(unittest.TestCase):
         self.tok = ThinkByteTokenizer()
         self.im_end = self.tok.encode(IM_END, parse_special=True)[0]
         self.eot_id = self.tok.encode("<|endoftext|>", parse_special=True)[0]
-        self.engine = ScriptedBiasEngine(self.tok)
+        self.engine = ScriptedReactiveEngine(self.tok)
         self.svc = Service(self.engine, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
         self.svc.stop_ids = {self.im_end, self.eot_id}
         self.httpd = serve(self.svc, port=0)
@@ -103,51 +103,116 @@ class ThinkEosBanTests(unittest.TestCase):
         self.assertFalse(c["message"].get("content"))
         self.assertEqual(c["finish_reason"], "stop")
 
-    def test_on_bans_stop_ids_in_thinking_and_resumes_unbiased_for_answer(self):
+    def test_normal_thinking_turn_stays_single_pass_and_unbiased(self):
+        self.svc.think_eos_ban = True
+        self.engine.passes = [
+            self.tok.encode("Normal reasoning.</think>\n\nNormal answer.", parse_special=True) + [self.im_end]
+        ]
+        c = self.chat()
+        self.assertEqual(len(self.engine.prompts), 1)
+        self.assertNotIn("logit_bias", self.engine.samplings[0] or {})
+        self.assertEqual(c["message"]["reasoning_content"], "Normal reasoning.")
+        self.assertEqual(c["message"]["content"], "Normal answer.")
+        self.assertEqual(c["finish_reason"], "stop")
+
+    def test_mid_thinking_eos_triggers_one_token_ban_then_resumes_unbiased(self):
         self.svc.think_eos_ban = True
         c = self.chat()
-        self.assertEqual(len(self.engine.prompts), 2)
-        bias0 = self.engine.samplings[0].get("logit_bias")
-        self.assertEqual(bias0, {self.im_end: -100.0, self.eot_id: -100.0})
-        self.assertNotIn("logit_bias", self.engine.samplings[1] or {})
-        self.assertTrue(self.tok.decode(self.engine.prompts[1]).endswith("</think>"))
+        self.assertEqual(len(self.engine.prompts), 3)
+        # Pass 1: unbiased until EOS
+        self.assertNotIn("logit_bias", self.engine.samplings[0] or {})
+        # Pass 2: exactly 1 token with stop_ids banned
+        self.assertEqual(self.engine.max_news[1], 1)
+        self.assertEqual(self.engine.samplings[1]["logit_bias"], {self.im_end: -100.0, self.eot_id: -100.0})
+        self.assertTrue(self.tok.decode(self.engine.prompts[1]).endswith("Check "))
+        # Pass 3: resumed unbiased right after '<'
+        self.assertNotIn("logit_bias", self.engine.samplings[2] or {})
+        self.assertTrue(self.tok.decode(self.engine.prompts[2]).endswith("Check <"))
         self.assertEqual(c["message"]["reasoning_content"], "Check <|im_end|> in ChatML.")
         self.assertEqual(c["message"]["content"], "The answer.")
         self.assertEqual(c["finish_reason"], "stop")
 
-    def test_quoted_close_think_stays_in_thinking_pass(self):
+    def test_multiple_mid_thinking_eos_recoveries_in_one_turn(self):
         self.svc.think_eos_ban = True
         self.engine.passes = [
-            self.tok.encode("Quote `</think>` safely, then finish.</think>\n\nIgnored.", parse_special=True),
-            self.tok.encode("\n\nFinal.", parse_special=False) + [self.im_end],
+            self.tok.encode("First ", parse_special=False) + [self.im_end],
+            self.tok.encode("<", parse_special=False),
+            self.tok.encode("|im_end|> and second ", parse_special=False) + [self.eot_id],
+            self.tok.encode("<", parse_special=False),
+            self.tok.encode("|endoftext|>.</think>\n\nDone.", parse_special=True) + [self.im_end],
         ]
         c = self.chat()
-        self.assertEqual(len(self.engine.prompts), 2)
-        self.assertEqual(c["message"]["reasoning_content"], "Quote `</think>` safely, then finish.")
-        self.assertEqual(c["message"]["content"], "Final.")
+        self.assertEqual(len(self.engine.prompts), 5)
+        self.assertEqual(self.engine.max_news[1], 1)
+        self.assertEqual(self.engine.max_news[3], 1)
+        self.assertEqual(c["message"]["reasoning_content"], "First <|im_end|> and second <|endoftext|>.")
+        self.assertEqual(c["message"]["content"], "Done.")
         self.assertEqual(c["finish_reason"], "stop")
 
-    def test_client_logit_bias_merged_in_thinking_and_restored_in_answer(self):
+    def test_pending_tool_call_inside_thinking_still_promotes_on_stop(self):
+        # #4427/#1058: a tool call written inside <think> followed by EOS must still become tool_calls
         self.svc.think_eos_ban = True
-        c = self.chat(logit_bias={str(ord("x")): -5.0, str(self.im_end): 2.0})
-        self.assertEqual(len(self.engine.prompts), 2)
-        self.assertEqual(
-            self.engine.samplings[0]["logit_bias"],
-            {ord("x"): -5.0, self.im_end: -100.0, self.eot_id: -100.0},
-        )
-        self.assertEqual(
-            self.engine.samplings[1]["logit_bias"],
-            {str(ord("x")): -5.0, str(self.im_end): 2.0},
-        )
-        self.assertEqual(c["message"]["content"], "The answer.")
-
-    def test_non_thinking_request_is_not_banned_or_split(self):
-        self.svc.think_eos_ban = True
-        self.engine.passes = [self.tok.encode("Direct.", parse_special=False) + [self.im_end]]
-        c = self.chat(chat_template_kwargs={"enable_thinking": False})
+        tools = [{"type": "function", "function": {"name": "ping", "parameters": {"type": "object", "properties": {}}}}]
+        self.engine.passes = [
+            self.tok.encode("Need ping.\n<tool_call>\n<function=ping>\n</function>\n</tool_call>", parse_special=False)
+            + [self.im_end]
+        ]
+        c = self.chat(tools=tools)
         self.assertEqual(len(self.engine.prompts), 1)
-        self.assertNotIn("logit_bias", self.engine.samplings[0] or {})
-        self.assertEqual(c["message"]["content"], "Direct.")
+        self.assertEqual(c["finish_reason"], "tool_calls")
+        self.assertEqual(c["message"]["tool_calls"][0]["function"]["name"], "ping")
+
+    def test_client_logit_bias_dict_and_pair_list_preserved_across_banned_step(self):
+        self.svc.think_eos_ban = True
+        for name, client_bias, expected_restored in (
+            ("dict", {str(ord("x")): -5.0, str(self.im_end): 2.0}, {str(ord("x")): -5.0, str(self.im_end): 2.0}),
+            ("pair_list", [[ord("x"), -5.0], [self.im_end, 2.0]], [[ord("x"), -5.0], [self.im_end, 2.0]]),
+        ):
+            with self.subTest(name):
+                self.engine.prompts.clear()
+                self.engine.samplings.clear()
+                self.engine.max_news.clear()
+                c = self.chat(logit_bias=client_bias)
+                self.assertEqual(len(self.engine.prompts), 3)
+                self.assertEqual(self.engine.samplings[0]["logit_bias"], expected_restored)
+                self.assertEqual(
+                    self.engine.samplings[1]["logit_bias"],
+                    {ord("x"): -5.0, self.im_end: -100.0, self.eot_id: -100.0},
+                )
+                self.assertEqual(self.engine.samplings[2]["logit_bias"], expected_restored)
+                self.assertEqual(c["message"]["content"], "The answer.")
+
+    def test_banned_step_emitting_close_think_clears_budget_hold_for_answer(self):
+        self.svc.think_eos_ban = True
+        self.engine.can_hold = True
+        self.engine.passes = [
+            self.tok.encode("Done thinking", parse_special=False) + [self.im_end],
+            self.tok.encode("</think>", parse_special=True),
+            self.tok.encode("\n\nFinal answer.", parse_special=False) + [self.im_end],
+        ]
+        c = self.chat(reasoning_budget_tokens=100)
+        self.assertEqual(len(self.engine.prompts), 3)
+        self.assertIn(HOLD_KEY, self.engine.samplings[0])
+        self.assertNotIn(HOLD_KEY, self.engine.samplings[1])
+        self.assertEqual(self.engine.max_news[1], 1)
+        self.assertNotIn(HOLD_KEY, self.engine.samplings[2] or {})
+        self.assertNotIn("logit_bias", self.engine.samplings[2] or {})
+        self.assertEqual(c["message"]["content"], "Final answer.")
+
+    def test_falls_through_to_reasoning_close_retry_after_cap(self):
+        self.svc.think_eos_ban = True
+        self.svc.reasoning_close_retry = True
+        # Emit EOS 17 times in thinking; after 16 banned 1-token steps, 17th falls through to reasoning_close_retry
+        passes = []
+        for _ in range(16):
+            passes.append(self.tok.encode("a", parse_special=False) + [self.im_end])
+            passes.append(self.tok.encode("b", parse_special=False))
+        passes.append(self.tok.encode("c", parse_special=False) + [self.im_end])
+        passes.append(self.tok.encode("Fallback answer.", parse_special=False) + [self.im_end])
+        self.engine.passes = passes
+        c = self.chat()
+        self.assertEqual(c["message"]["content"], "Fallback answer.")
+        self.assertEqual(c["finish_reason"], "stop")
 
     def test_noop_when_engine_lacks_logit_bias_or_is_split_or_q4s_or_hy4_or_inkling(self):
         self.svc.think_eos_ban = True
@@ -168,73 +233,30 @@ class ThinkEosBanTests(unittest.TestCase):
     def test_works_on_batch_engine_with_logit_bias(self):
         self.svc.think_eos_ban = True
         self.engine.batch = 2
-        self.assertEqual(self.svc._think_ban_ids(), (self.im_end, self.eot_id))
         c = self.chat()
-        self.assertEqual(len(self.engine.prompts), 2)
-        self.assertEqual(self.engine.samplings[0]["logit_bias"], {self.im_end: -100.0, self.eot_id: -100.0})
-        self.assertNotIn("logit_bias", self.engine.samplings[1] or {})
+        self.assertEqual(len(self.engine.prompts), 3)
+        self.assertEqual(self.engine.max_news[1], 1)
+        self.assertEqual(self.engine.samplings[1]["logit_bias"], {self.im_end: -100.0, self.eot_id: -100.0})
+        self.assertNotIn("logit_bias", self.engine.samplings[2] or {})
         self.assertEqual(c["message"]["content"], "The answer.")
 
-    def test_clears_thinking_budget_hold_after_natural_close_think(self):
-        self.svc.think_eos_ban = True
-        self.engine.can_hold = True
-        c = self.chat(reasoning_budget_tokens=100)
-        self.assertEqual(len(self.engine.prompts), 2)
-        self.assertIn(HOLD_KEY, self.engine.samplings[0])
-        self.assertEqual(self.engine.samplings[0]["logit_bias"], {self.im_end: -100.0, self.eot_id: -100.0})
-        self.assertNotIn(HOLD_KEY, self.engine.samplings[1] or {})
-        self.assertNotIn("logit_bias", self.engine.samplings[1] or {})
-        self.assertEqual(c["message"]["content"], "The answer.")
-
-    def test_thinking_budget_wrap_up_resumes_unbiased(self):
+    def test_held_close_think_before_eos_is_not_retried(self):
+        # #537: quote + </think> + EOS means </think> was the real close, not mid-thinking EOS
         self.svc.think_eos_ban = True
         self.engine.passes = [
-            self.tok.encode("Long reasoning " * 10, parse_special=False),
-            self.tok.encode("Wrapped answer.", parse_special=False) + [self.im_end],
+            self.tok.encode('two plus two is "4"</think>', parse_special=True) + [self.im_end]
         ]
-        c = self.chat(reasoning_budget_tokens=20)
-        self.assertEqual(len(self.engine.prompts), 2)
-        self.assertEqual(self.engine.samplings[0]["logit_bias"], {self.im_end: -100.0, self.eot_id: -100.0})
-        self.assertNotIn("logit_bias", self.engine.samplings[1] or {})
-        self.assertEqual(c["message"]["content"], "Wrapped answer.")
-        self.assertEqual(c["finish_reason"], "stop")
+        c = self.chat()
+        self.assertEqual(len(self.engine.prompts), 1)
+        self.assertEqual(c["message"]["reasoning_content"], 'two plus two is "4"')
+        self.assertFalse(c["message"].get("content"))
 
-    def test_max_tokens_reached_at_close_think_does_not_start_empty_pass(self):
+    def test_max_tokens_reached_on_eos_does_not_retry(self):
         self.svc.think_eos_ban = True
-        # "ok</think>" is 3 tokens in ThinkByteTokenizer (o, k, </think>)
-        self.engine.passes = [self.tok.encode("ok</think>ignored", parse_special=True)]
+        self.engine.passes = [self.tok.encode("ab", parse_special=False) + [self.im_end]]
         c = self.chat(max_tokens=3)
         self.assertEqual(len(self.engine.prompts), 1)
-        self.assertEqual(c["message"]["reasoning_content"], "ok")
-        self.assertEqual(c["finish_reason"], "length")
-
-    def test_tool_call_after_close_think_continues_unbiased(self):
-        self.svc.think_eos_ban = True
-        tools = [{"type": "function", "function": {"name": "ping", "parameters": {"type": "object", "properties": {}}}}]
-        self.engine.passes = [
-            self.tok.encode("Need ping.</think>\n<tool_call>\n<function=ping>", parse_special=True),
-            self.tok.encode("\n<tool_call>\n<function=ping>\n</function>\n</tool_call>", parse_special=False) + [self.im_end],
-        ]
-        c = self.chat(tools=tools)
-        self.assertEqual(len(self.engine.prompts), 2)
-        self.assertEqual(self.engine.samplings[0]["logit_bias"], {self.im_end: -100.0, self.eot_id: -100.0})
-        self.assertNotIn("logit_bias", self.engine.samplings[1] or {})
-        self.assertEqual(c["finish_reason"], "tool_calls")
-        self.assertEqual(c["message"]["tool_calls"][0]["function"]["name"], "ping")
-
-    def test_forced_tool_choice_opens_call_and_resumes_unbiased(self):
-        self.svc.think_eos_ban = True
-        tools = [{"type": "function", "function": {"name": "ping", "parameters": {"type": "object", "properties": {}}}}]
-        self.engine.passes = [
-            self.tok.encode("Call ping.</think>\n\n", parse_special=True),
-            self.tok.encode("\n</function>\n</tool_call>", parse_special=False) + [self.im_end],
-        ]
-        c = self.chat(tools=tools, tool_choice={"type": "function", "function": {"name": "ping"}})
-        self.assertEqual(len(self.engine.prompts), 2)
-        self.assertEqual(self.engine.samplings[0]["logit_bias"], {self.im_end: -100.0, self.eot_id: -100.0})
-        self.assertNotIn("logit_bias", self.engine.samplings[1] or {})
-        self.assertEqual(c["finish_reason"], "tool_calls")
-        self.assertEqual(c["message"]["tool_calls"][0]["function"]["name"], "ping")
+        self.assertEqual(c["finish_reason"], "stop")
 
 
 if __name__ == "__main__":
