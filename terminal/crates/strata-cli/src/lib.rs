@@ -5,3 +5,4 @@ pub mod connection;
 pub mod hub;
 pub mod install;
 pub mod presets;
+pub mod topo;

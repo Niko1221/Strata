@@ -7,14 +7,15 @@
 //! path a command took to stderr.
 //!
 //! Native today: `--version`, `--native-status`, `complete`, `install`, `hub` (the Hugging Face model and harness-adapter
-//! browser and downloader), the connection/config family on POSIX, and `presets list|show|apply|rename|delete|undo|export`. Every other argument is
+//! browser and downloader), the connection/config family on POSIX, `topo` (with an explicit, environment or source-checkout
+//! `strata-topo`), and `presets list|show|apply|rename|delete|undo|export`. Every other argument is
 //! handed to the Python CLI until its command is ported; the migration list is in `docs/RUST_CLI.md`.
 
 use std::env;
 
 use std::ffi::OsString;
 use std::process::ExitCode;
-use strata_cli::{app, completion, connection, hub, install, presets};
+use strata_cli::{app, completion, connection, hub, install, presets, topo};
 
 const PRODUCT_VERSION: &str = env!("STRATA_PRODUCT_VERSION");
 const BUILD_VERSION: &str = env!("STRATA_BUILD_VERSION");
@@ -42,6 +43,7 @@ fn main() -> ExitCode {
         Some("connection") => connection::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
         Some("config") => connection::run(&args[..]).unwrap_or_else(|| app::fallback(&args)),
         Some("presets") => presets::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
+        Some("topo") => topo::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
         _ => app::fallback(&args),
     }
 }
