@@ -426,6 +426,10 @@ inline bool moe_sh9_type_ok(int ty) {
         || ty == 8;
 }
 
+inline bool moe_sh9_kqp_type_ok(int ty) {
+    return moe_sh9_type_ok(ty) || ty == 10 || ty == 11 || ty == 42;
+}
+
 inline bool moe_sh9_iq_type_ok(int ty) {
     return ty == 18 || ty == 21 || ty == 22 || ty == 23;
 }
