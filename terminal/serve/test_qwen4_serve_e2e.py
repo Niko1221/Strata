@@ -127,6 +127,7 @@ class Harness:
         env = os.environ.copy()
         env["PYTHONPATH"] = str(TERMINAL)
         env["STRATA_DATA_DIR"] = str(self.tmp / "data")
+        env["STRATA_COMPONENTS_DIR"] = str(self.tmp / "components")   # no installed engine: the start flags must not follow the engine this PC has (ENGINE_FEATURE_MIN gates --parallel, --ram-reserve-mib)
         env["Q4S_MOCK_END_IDS"] = f"{self.ids['<|im_end|>']},{self.ids['<|endoftext|>']}"
         env.update(self.env)
         server_cmd = [str(TERMINAL / "serve" / "server.py")]
@@ -166,6 +167,13 @@ class Harness:
             ids = [int(x) for x in parts[-1].split(",")]
             out.append((parts[2:-1], self.tok.decode(ids)))
         return out
+
+    def gen_ids(self):
+        """The prompt ids of every GEN line the engine got."""
+        if not self.record_path.exists():
+            return []
+        return [[int(x) for x in line.split()[-1].split(",")] for line in self.record_path.read_text(encoding="utf-8").splitlines()]
+
 
 
 def ask(h, content="hello", **extra):
@@ -309,6 +317,70 @@ class Serve(unittest.TestCase):
             ask(h, "x ~ y")
         self.assertGreaterEqual(cm.exception.code, 400)
         self.assertEqual(ask(h, "hello")["choices"][0]["message"]["content"], "ok")      # the engine is still up: the next request runs
+
+    REUSE = {"STRATA_QWEN4_REUSE": "1"}      # the reuse check is opt-in (serve.qwen4_reuse_on)
+
+    def two_turns(self, reuse=True, **second):
+        made = "I think.</think>ok<|im_end|>"
+        h = self.run_harness(scripts=(made, "Again.</think>fine<|im_end|>"), env=self.REUSE if reuse else None)
+        first = ask(h, "hello", reasoning_effort="high")
+        self.assertEqual(first["choices"][0]["message"]["content"], "ok")
+        history = [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "ok"}, {"role": "user", "content": "again"}]   # no reasoning_content, as DevMind sends it
+        out = post_json(h.base + "/v1/chat/completions", {"model": "qwen4-35b-a3b", "messages": history, "max_tokens": 16, "reasoning_effort": "high", **second})
+        self.assertEqual(out["choices"][0]["message"]["content"], "fine")
+        ids = h.gen_ids()
+        self.assertEqual(len(ids), 2)
+        return h, ids[0] + h.tok.encode(made, parse_special=True), ids[1], out["usage"]
+
+    def test_a_history_sent_back_without_reasoning_continues_what_the_engine_holds(self):
+        _, held, second, usage = self.two_turns()
+        self.assertEqual(second[:len(held)], held)                      # turn 2's prompt is turn 1's prompt + the ids the engine made, reasoning and all
+        self.assertEqual(usage["prompt_tokens_details"]["cached_tokens"], len(held) - 1)      # and the engine resumed (RESUME n): all but its last token, never fed
+
+    def test_without_the_switch_the_prompt_is_the_clients(self):
+        _, held, second, usage = self.two_turns(reuse=False)          # STRATA_QWEN4_REUSE unset: as before, the template's rendering goes to the engine
+        self.assertNotEqual(second[:len(held)], held)
+        self.assertEqual(usage["prompt_tokens_details"]["cached_tokens"], 0)
+
+    def test_a_scratchpad_the_client_moves_before_its_last_message_still_continues(self):
+        made = "I think.</think>ok<|im_end|>"
+        h = self.run_harness(scripts=(made, "Again.</think>fine<|im_end|>"), env=self.REUSE)
+        pad = {"role": "user", "content": "--- CURRENT SCRATCHPAD ---\nnotes\n---"}           # DevMind: right before the LAST message, on every request
+        body = {"model": "qwen4-35b-a3b", "max_tokens": 16, "reasoning_effort": "high"}
+        post_json(h.base + "/v1/chat/completions", {**body, "messages": [{"role": "user", "content": "the task"}, pad, {"role": "user", "content": "go"}]})
+        out = post_json(h.base + "/v1/chat/completions", {**body, "messages": [{"role": "user", "content": "the task"}, {"role": "user", "content": "go"},
+                                                                              {"role": "assistant", "content": "ok"}, pad, {"role": "user", "content": "more"}]})
+        first, second = h.gen_ids()
+        held = first + h.tok.encode(made, parse_special=True)
+        self.assertEqual(second[:len(held)], held)
+        self.assertEqual(out["usage"]["prompt_tokens_details"]["cached_tokens"], len(held) - 1)
+        self.assertEqual(h.tok.decode(second).count("CURRENT SCRATCHPAD"), 1)                # once: where the engine holds it
+
+    def test_a_call_the_model_closed_twice_sent_back_as_the_client_got_it_still_continues(self):
+        # today's log, 5 times: the engine held '<function=run_build></function></function></tool_call>' and the client sent the call it got back
+        made = "I build.</think><tool_call>\n<function=run_build>\n</function>\n</function>\n</tool_call><|im_end|>"
+        h = self.run_harness(scripts=(made, "Done.</think>built<|im_end|>"), env=self.REUSE)
+        tools = [{"type": "function", "function": {"name": "run_build", "description": "build the project", "parameters": {"type": "object", "properties": {}}}}]
+        body = {"model": "qwen4-35b-a3b", "max_tokens": 64, "reasoning_effort": "high", "tools": tools}
+        messages = [{"role": "user", "content": "build it"}]
+        first = post_json(h.base + "/v1/chat/completions", {**body, "messages": messages})["choices"][0]
+        self.assertEqual(first["finish_reason"], "tool_calls")
+        call = first["message"]["tool_calls"][0]
+        self.assertEqual((call["function"]["name"], json.loads(call["function"]["arguments"] or "{}")), ("run_build", {}))
+        reply = {k: v for k, v in first["message"].items() if k != "reasoning_content"}        # as DevMind sends it back: no reasoning
+        messages += [reply, {"role": "tool", "tool_call_id": call["id"], "content": "Build succeeded."}]
+        out = post_json(h.base + "/v1/chat/completions", {**body, "messages": messages})
+        self.assertEqual(out["choices"][0]["message"]["content"], "built")
+        first_ids, second = h.gen_ids()
+        held = first_ids + h.tok.encode(made, parse_special=True)
+        self.assertEqual(second[:len(held)], held)                       # the engine's own tokens, the second </function> and all
+        self.assertEqual(out["usage"]["prompt_tokens_details"]["cached_tokens"], len(held) - 1)      # RESUMEd, not read again
+
+    def test_preserve_thinking_false_from_chat_template_kwargs_is_the_clients_prompt(self):
+        h, held, second, usage = self.two_turns(chat_template_kwargs={"preserve_thinking": False})
+        self.assertNotEqual(second[:len(held)], held)
+        self.assertIn("<|im_start|>assistant\n<think></think>ok<|im_end|>", h.tok.decode(second))
+        self.assertEqual(usage["prompt_tokens_details"]["cached_tokens"], 0)
 
     def test_a_closed_stream_is_stopped_and_the_next_request_runs(self):
         long_script = "a" * 200 + "<|im_end|>"
