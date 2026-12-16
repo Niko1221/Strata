@@ -86,7 +86,10 @@ bool cpu_vnni_ok();
 /// Scattered pieces: the copy above is a declaration only (defined in expert.cpp, the AVX-512 TU, because it reads
 /// its STRATA_CPU_YMM switch): whether the 512-bit q2 row dot may run at all (VNNI and not the YMM env).
 bool q2_rows_512_ok();
-/// Whether this CPU runs AVX-512F + AVX-512BW + AVX-512VL + AVX-512DQ (e.g. Skylake-X i9-9920X) for iq_avx512.cpp.
+/// AVX-512F + DQ + BW + VL and NO VNNI (Skylake-X / Skylake-SP / Skylake-W, the first Core and Xeon CPUs with AVX-512), where the rows of
+/// iq_avx512bw.cpp run; bit for bit the AVX-2 rows.  A CPU this answers yes on used to run every expert through the AVX-2
+/// kernels.  OPT-IN: STRATA_AVX512BW_TIER=1; unset keeps the AVX-2 kernels, and a CPU with VNNI keeps the tiers above
+/// whatever the switch.  STRATA_FORCE_AVX2 and STRATA_FORCE_ISA still cap this probe.
 bool cpu_avx512bw_ok();
 /// Whether this CPU (and its OS) runs the AVX2 kernels (AVX, AVX2, FMA, F16C): the floor of every expert kernel
 /// (q2_avx2.cpp, iq_avx2.cpp, and ggml-cpu in the portable build).  STRATA_FORCE_AVX2 does not change it.

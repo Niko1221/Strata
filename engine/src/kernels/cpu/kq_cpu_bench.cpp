@@ -104,8 +104,8 @@ int main(int argc, char** argv) {
     }
     const bool do_gu = part != "down", do_down = part != "gu";
     ggml_cpu_init();
-    std::printf("kq_cpu_bench: %s (avx2 %d, avx512 %d), %d MB of blobs per format\n", cpu::cpu_name().c_str(),
-                (int) cpu::cpu_avx2_ok(), (int) cpu::cpu_avx512_ok(), mb);
+    std::printf("kq_cpu_bench: %s (avx2 %d, avx512bw %d, avx512 %d), %d MB of blobs per format\n", cpu::cpu_name().c_str(),
+                (int) cpu::cpu_avx2_ok(), (int) cpu::cpu_avx512bw_ok(), (int) cpu::cpu_avx512_ok(), mb);
     for (const std::string& pair : pairs) {
         const size_t slash = pair.find('/');
         const int gt = slash == std::string::npos ? -1 : type_of(pair.substr(0, slash));

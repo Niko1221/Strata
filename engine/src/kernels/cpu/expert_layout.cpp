@@ -112,8 +112,15 @@ bool cpu_avx512_ok() {
 }
 
 bool cpu_avx512bw_ok() {
+    // The AVX-512BW tier (iq_avx512bw.cpp): AVX-512 F/DQ/BW/VL and NO VNNI, the first Core and Xeon CPUs with AVX-512 (Skylake-X,
+    // Skylake-SP, Skylake-W of 2017-2018: the Xeon W-21xx, the first Xeon Scalable, the Core i9-7xxxXE).  They run every AVX-512
+    // instruction but VNNI's dot products, which iq_avx512.cpp is built on, so they ran the AVX-2 rows.  The tier is OPT-IN
+    // (STRATA_AVX512BW_TIER=1): its rows are bit for bit the AVX-2 ones, but they were measured on one CPU of the class.  A CPU with
+    // VNNI keeps the tiers it has (cpu_vnni_ok: iq_avx512.cpp, or STRATA_VNNI_TIER below VBMI).
     static const bool ok = [] {
-        if (const char* f = std::getenv("STRATA_FORCE_AVX2"); f != nullptr && f[0] == '1') return false;
+        if (!cpu_isa_free()) return false;
+        const char* e = std::getenv("STRATA_AVX512BW_TIER");
+        if (!(e != nullptr && e[0] == '1')) return false;   // as STRATA_VNNI_TIER: =1 opts in, unset keeps the AVX-2 kernels
         unsigned r[4] = {0, 0, 0, 0};
         auto cpuid = [&](unsigned leaf, unsigned sub) {
 #if defined(_MSC_VER)
@@ -139,8 +146,9 @@ bool cpu_avx512bw_ok() {
 #endif
         if ((xcr0 & 0xE6) != 0xE6) return false;          // the OS saves the AVX-512 state
         cpuid(7, 0);
-        const unsigned ebx = r[1];
-        return ((ebx >> 16) & 1u) && ((ebx >> 17) & 1u) && ((ebx >> 30) & 1u) && ((ebx >> 31) & 1u);
+        const unsigned ebx = r[1], ecx = r[2];
+        // F (EBX 16), DQ (17), BW (30), VL (31), and no VNNI (ECX 11)
+        return ((ebx >> 16) & 1u) && ((ebx >> 17) & 1u) && ((ebx >> 30) & 1u) && ((ebx >> 31) & 1u) && !((ecx >> 11) & 1u);
     }();
     return ok;
 }
