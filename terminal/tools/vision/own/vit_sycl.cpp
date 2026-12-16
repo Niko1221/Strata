@@ -598,4 +598,11 @@ bool VitGpu::encode(const PreparedImage& img, std::vector<float>& rows, int& nx,
     }
 }
 
+bool VitGpu::supports_encode_pair() const { return false; }
+
+bool VitGpu::encode_pair(const PreparedImage&, const PreparedImage&, std::vector<float>&, int&, int&, std::string& err) {
+    err = "native video pairs (ENCV) are not yet implemented on the SYCL GPU backend";
+    return false;
+}
+
 }  // namespace strata_vit

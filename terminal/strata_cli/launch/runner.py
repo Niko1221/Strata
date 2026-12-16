@@ -314,6 +314,10 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
     import copy
     cfg = copy.deepcopy(cfg)
     args = [str(a) for a in cfg.get("args") or []]
+    if isinstance(cfg.get("vision"), dict) and cfg["vision"].get("mmproj") and s.video:   # setup.with_video_choice
+        cfg["vision"].pop("video", None)
+        if s.video == "on":
+            cfg["vision"]["video"] = True
 
     def put(flag: str, value: str) -> None:
         if flag in args:
@@ -845,6 +849,10 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
         cfg["drafting"] = chosen
     if s.split_engine:                                       # strata_control/split_engine.py: read by apply_split_engine; "off" survives every update
         cfg["split_engine"] = s.split_engine
+    if s.video and isinstance(cfg.get("vision"), dict) and cfg["vision"].get("mmproj"):    # setup.with_video_choice: also for a model
+        cfg["vision"].pop("video", None)                     # already installed, where the launch does not run setup again
+        if s.video == "on":
+            cfg["vision"]["video"] = True
     cfg.setdefault("exe", "component:strata-engine")
     cfg["open_browser"] = False                              # strata launch never opens a browser by itself (only `--open` does, after the start)
     if isinstance(cfg.get("args"), list):
@@ -1641,6 +1649,8 @@ class Runner:
         if ctx:
             args += ["--context", str(ctx)]
         args += ["--vision", self.vision_word()]             # (Hy4-Flash: images are on by default; setup takes any word but no / none as "on")
+        if s.video:
+            args += ["--video", s.video]                     # setup writes the vision section's "video" key (serve: Vision.video)
         if s.kv and (not self.is_native_strata_family() or self.is_qwen4()):      # Qwen/Gyro KV formats, and Qwen4's (setup validates it per build: qwen4_family.KV_CHOICES)
             args += ["--kv", s.kv]
         elif s.kv and self.is_inkling():

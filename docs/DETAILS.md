@@ -704,7 +704,8 @@ applies at the next start. Network, key, MCP and program keys are not editable t
   left in the context.
 - The `model` field is not matched against the loaded model, because one server serves one model and OpenAI clients often
   send names of their own. Only `GET /v1/models` says what is loaded.
-- One request at a time unless `"parallel": N` is set. Images only when set up with them. No video.
+- One request at a time unless `"parallel": N` is set. Images only when set up with them. Videos only when turned on
+  ([Videos](#videos-opt-in)).
 
 ### Context beyond 262K (rope scaling, experimental, off unless you pick it)
 
@@ -1203,6 +1204,34 @@ ones are converted to PNG first). Chat apps with image upload work the same way.
 **How it works inside.** The encoder turns the picture into rows of the width of the model's word embeddings. Strata puts them
 where the prompt has `<|image_pad|>` tokens and gives each its 2-D position (row and column; interleaved M-RoPE). Answers
 match llama.cpp's multimodal implementation token for token on our test images.
+
+### Videos (opt-in)
+
+Off unless you turn it on: `strata launch --video on` (or setup's `--video on`) writes `"video": true` in the `"vision"`
+section. It needs Strata's own picture reader with video support (its ready line says `VIDEO_PAIR1`) and `ffmpeg`
+with `ffprobe` on the PATH. The CUDA and CPU readers were measured; HIP shares the CUDA code and was not measured; SYCL
+and Metal have no video yet. Qwen4-35B-A3B `.strata` builds and Hy4-Flash answer a video with a 400. With video off, a video is a 400 that says how to turn it on, and `/props` and `/v1/status`
+are unchanged. With it on, `/props` says `"video": true` and `/v1/models` lists `video`.
+
+Send a `video_url` part (OpenAI), an `input_video` or `video` part, or an Anthropic `video` block, with a `data:` URL, an
+`http(s)://` URL or a local path, as for a picture. `fps` (a number above 0) sets the sampling rate.
+
+```json
+{"type": "video_url", "video_url": {"url": "file:///C:/clips/demo.mp4", "fps": 2}}
+```
+
+The server samples 2 frames a second with ffmpeg, at most 32 frames (16 pairs) a video. A longer video is read at a lower
+rate: 180 s becomes one frame every 5.6 s. Each pair of frames becomes one group of tokens, dated by its frames' own time
+(`<5.2 seconds>`), as Qwen3-VL does.
+
+| Measured (Windows, RTX 4070 SUPER + RTX 3070 Ti, CUDA reader) | Tokens | Time |
+| --- | --- | --- |
+| 8 s of 640x360 (8 pairs) | about 1,860 (about 231 a second of video) | 2.3 s in all with Qwen4-35B-A3B on both cards |
+| 180 s of 1920x1080 (16 pairs, the cap) | about 16,300 | 28.9 s in all (Qwen4-35B-A3B, both cards); 215 s with the CPU reader |
+
+A video's tokens count against the context like any prompt. Before decoding, the server checks that the fewest tokens the
+videos can make (from their duration and frame size) leave room to answer; if not, the request is a 400 at once. The
+environment variables `STRATA_VIDEO_FPS`, `STRATA_VIDEO_MAX_FRAMES` and `STRATA_VIDEO_MAX_MB` (256) change the defaults.
 
 ---
 

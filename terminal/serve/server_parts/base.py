@@ -16,6 +16,7 @@ IM_END = "<|im_end|>"
 
 
 IMAGE_PAD = "<|image_pad|>"
+VIDEO_PAD = "<|video_pad|>"
 
 
 def rttime_limit_note() -> str:
@@ -87,6 +88,7 @@ EFFORT_TEXT = {"low": "Reasoning effort is set to low. Keep your thinking brief 
 
 
 VISION_START = "<|vision_start|>"
+VISION_END = "<|vision_end|>"
 
 
 # #606: a reply that repeats one token this many times in a row is ended there ("length"): a model in a loop, or a

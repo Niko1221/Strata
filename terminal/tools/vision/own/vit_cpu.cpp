@@ -40,7 +40,7 @@ struct VitCpu::Impl {
     const CpuOps* ops = nullptr;
     int act_round = 0;                  // STRATA_VIT_REF_ROUND: 0 none, 1 BF16, 2 F16 (the weight's type)
     std::vector<float> patch_b, pos, post_w, post_b, mm0_b, mm2_b;
-    Mat patch_w, mm0, mm2;
+    Mat patch_w, patch_w0, patch_w1, mm0, mm2;
     std::vector<Layer> layers;
     std::unique_ptr<Team> team;
     int team_threads = 0;
@@ -152,11 +152,19 @@ bool VitCpu::load(const Gguf& gg, const VitGeometry& g, std::string& err) {
         std::vector<float> w((size_t) t0->nelem());
         if (!gg.read_f32(*t0, w.data(), err)) return false;
         if (w.size() != (size_t) g.width * 3 * g.patch * g.patch) { err = "the patch embedding has an unexpected size"; return false; }
+        m.patch_w0.kind = 0;
+        m.patch_w0.rows = g.width;
+        m.patch_w0.cols = 3 * g.patch * g.patch;
+        m.patch_w0.f32 = w;
         if (g.patch_taps == 2) {
             const GgufTensorInfo* t1 = gg.tensor("v.patch_embd.weight.1");
             std::vector<float> w1(w.size());
             if (!t1 || !gg.read_f32(*t1, w1.data(), err)) { if (err.empty()) err = "the mmproj file lacks v.patch_embd.weight.1"; return false; }
             for (size_t i = 0; i < w.size(); ++i) w[i] += w1[i];
+            m.patch_w1.kind = 0;
+            m.patch_w1.rows = g.width;
+            m.patch_w1.cols = 3 * g.patch * g.patch;
+            m.patch_w1.f32 = std::move(w1);
         }
         m.patch_w.kind = 0;
         m.patch_w.rows = g.width;
@@ -191,13 +199,14 @@ int vit_cpu_round_kind(int weight_kind, const char* env) {
     return 0;
 }
 
-bool VitCpu::encode(const PreparedImage& img, int threads, std::vector<float>& rows, int& nx, int& ny, std::string& err) {
+bool VitCpu::encode_impl(const PreparedImage& img, const PreparedImage* img1, int threads, std::vector<float>& rows, int& nx, int& ny, std::string& err) {
     Impl& m = *impl_;
     const VitGeometry& g = m.g;
     if (m.layers.empty()) { err = "the tower is not loaded"; return false; }
     const int P = g.patch, D = g.width, H = g.heads, HD = g.head_dim, F = g.ffn;
     if (HD > 128 || HD % 4 != 0) { err = "this head size is not handled by the CPU tower"; return false; }
     if (img.w <= 0 || img.h <= 0 || img.w % g.align() != 0 || img.h % g.align() != 0) { err = "the picture size is not a multiple of patch * merge"; return false; }
+    if (img1 && (img1->w != img.w || img1->h != img.h)) { err = "video pair frames have different sizes"; return false; }
     int nth = threads > 0 ? threads : (int) std::max(1u, std::min(16u, std::thread::hardware_concurrency() / 2));
     if (!m.team || m.team_threads != nth) { m.team.reset(new Team(nth)); m.team_threads = nth; }
     const CpuOps& ops = *m.ops;
@@ -225,23 +234,33 @@ bool VitCpu::encode(const PreparedImage& img, int threads, std::vector<float>& r
     }
     std::vector<std::vector<float>> scratch((size_t) nth, std::vector<float>((size_t) kKC * 2 * ops.NR));
 
-    // ---- patch embedding: im2col of a chunk of rows in merge order, one product; then the position table (bilinear, align corners) ----
+    // ---- patch embedding: im2col of a chunk of rows in merge order, one product (or 2-tap temporal Conv3D pair); then the position table ----
     const int K0 = 3 * P * P;
     std::vector<float> x((size_t) N * D);
     {
         std::vector<float> A((size_t) R * K0);
         const size_t plane = (size_t) img.w * img.h;
-        for (int r0 = 0; r0 < N; r0 += R) {
-            const int rn = std::min(R, N - r0);
+        auto fill_im2col = [&](const PreparedImage& src, int r0, int rn) {
             m.rows_par(rn, [&](int i) {
                 const int t = r0 + i;
                 float* a = &A[(size_t) i * K0];
                 const int py = ty[(size_t) t], px = tx[(size_t) t];
                 for (int c = 0; c < 3; ++c)
                     for (int ky = 0; ky < P; ++ky)
-                        std::memcpy(a + (size_t) c * P * P + (size_t) ky * P, &img.chw[c * plane + (size_t) (py * P + ky) * img.w + (size_t) px * P], (size_t) P * sizeof(float));
+                        std::memcpy(a + (size_t) c * P * P + (size_t) ky * P, &src.chw[c * plane + (size_t) (py * P + ky) * src.w + (size_t) px * P], (size_t) P * sizeof(float));
             });
-            m.linear(m.patch_w, A.data(), (size_t) K0, rn, x.data() + (size_t) r0 * D, (size_t) D, 0, m.patch_b.data(), false, scratch);
+        };
+        for (int r0 = 0; r0 < N; r0 += R) {
+            const int rn = std::min(R, N - r0);
+            if (img1 && g.patch_taps == 2) {
+                fill_im2col(img, r0, rn);
+                m.linear(m.patch_w0, A.data(), (size_t) K0, rn, x.data() + (size_t) r0 * D, (size_t) D, 0, m.patch_b.data(), false, scratch);
+                fill_im2col(*img1, r0, rn);
+                m.linear(m.patch_w1, A.data(), (size_t) K0, rn, x.data() + (size_t) r0 * D, (size_t) D, 1, nullptr, false, scratch);
+            } else {
+                fill_im2col(img, r0, rn);
+                m.linear(m.patch_w, A.data(), (size_t) K0, rn, x.data() + (size_t) r0 * D, (size_t) D, 0, m.patch_b.data(), false, scratch);
+            }
         }
     }
     {
@@ -400,6 +419,14 @@ bool VitCpu::encode(const PreparedImage& img, int threads, std::vector<float>& r
                              "o-proj %.1f, ln+up+gelu %.1f, down %.1f, post+merger %.1f ms\n",
                      N, nth, ops.name, pt[0], pt[1], pt[2], pt[3], (int) pt[11], pt[8], pt[9], pt[10], pt[4], pt[5], pt[6], pt[7]);
     return true;
+}
+
+bool VitCpu::encode(const PreparedImage& img, int threads, std::vector<float>& rows, int& nx, int& ny, std::string& err) {
+    return encode_impl(img, nullptr, threads, rows, nx, ny, err);
+}
+
+bool VitCpu::encode_pair(const PreparedImage& img0, const PreparedImage& img1, int threads, std::vector<float>& rows, int& nx, int& ny, std::string& err) {
+    return encode_impl(img0, &img1, threads, rows, nx, ny, err);
 }
 
 }  // namespace strata_vit
