@@ -1,20 +1,43 @@
-﻿# Hakua / Strata 0.12.6
+﻿# Hakua / Strata 0.12.7
 
-![Hakua / Strata v0.12.6 Showcase — Cat-Eared Hakua (はくあ)](docs/assets/strata_hakua_v0_12_6_banner.jpg)
+> **Version candidate à l’intégration, non publiée. Aucun téléchargement ni résultat de mesure pour la 0.12.7 ici.**
 
-> Cette traduction est un résumé. Consultez le [README anglais](README.md) pour tous les détails.
+[English](README.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Español](README.es.md) · [Français](README.fr.md) · [Polski](README.pl.md) · [Português (Brasil)](README.pt-BR.md) · [简体中文](README.zh-CN.md)
 
-Fork Windows de Strata pour le chat local, l'analyse de fichiers et les tâches d'agents.
+![Hakua / はくあ · 0.12.6](docs/assets/strata_hakua_v0_12_6_banner.jpg)
 
-## Nouveautés de la version 0.12.6
+Bonjour, je suis Hakua (はくあ), votre guide aux oreilles de chat. Cette variante de Strata vise surtout Windows. Pour discuter en local ou connecter une aide à la programmation, choisissez d’abord un modèle adapté à la mémoire disponible.
 
-- **Recompilation portable de tous les moteurs en CUDA 13.5.37 + C++20 + AVX-512 + durcissement mémoire** : 8 architectures GPU (`sm_75..sm_120` + PTX `compute_120`), `/GS /guard:cf /CETCOMPAT` et dispatch dynamique `AVX-512 ⇔ AVX2 ⇔ Scalar`.
-- **Engram `Q8_0` natif (`fmt=4`) & vérification réelle sur 2 GPU de `DeepSeek-V4.1-Flash-1214` (332,28 GiB)** : zéro NaN, zéro OOM et seulement `20,38 ms/tok` d'attente Engram sur SATA (RTX 5060 Ti 16GB + RTX 3080 10GB).
-- **SDK matériel autonome ([`zapabob/hakua-hw-bridge`](https://github.com/zapabob/hakua-hw-bridge))** : `AVX-512 ⇔ AVX2` + `PCIe 3.0 ⇔ Pseudo-PCIe 4.0` (jusqu'à `3,34×`) et anneau N-GPU.
-- **Implémentations papier Qwen4, Lean 4.37.0 (15/15 théorèmes), suite 1M NIAH / Pagoda / Pelican et archive All-in-One officielle (`SHA256SUMS`)**.
+## Application ou terminal ?
 
-## Installation et mise à jour
+Sous Windows x64, suivez le guide Hakua de votre version. Avant la mise à jour, quittez l’application depuis la zone de notification et vérifiez la somme SHA-256 du programme d’installation. Téléchargez les poids séparément. Les paquets Windows, Linux et macOS du guide d’origine concernent Strata 0.2.32, pas Hakua.
 
-Terminez les requêtes en cours, quittez Strata depuis la zone de notification et vérifiez `SHA256SUMS`.
+[Hakua · Windows x64](docs/HAKUA_INSTALL.md) · [Projet d’origine · Strata 0.2.32](docs/INSTALL.md)
 
-[Release files](https://github.com/zapabob/Strata/releases/tag/v0.12.6) - [English](README.md) - [日本語](README.ja.md) - [Guide d'installation](docs/HAKUA_INSTALL.md)
+Si Strata Terminal est installé, consultez le plan avant tout téléchargement : GPU, espace libre et longueur du contexte. La dernière commande indique les connexions possibles sans démarrer le serveur.
+
+```sh
+strata launch --plan --family qwen --model q2_0
+strata connect
+```
+
+## Modèles et mémoire
+
+- [Projet d’origine](docs/MODELS.md): Qwen3.8-Flash-Next · Qwen3.6-35B-A3B
+- [GGUF](docs/AI_REFERENCE.md): ISTA-DASLab → Unsloth → Gyro
+
+Choisissez un paquet compatible. Pour un fichier GGUF local, vérifiez aussi le moteur. À chaque tour, Hakua distingue la lecture des notes de l’enregistrement du résumé. Pour un essai privé, désactivez les deux.
+
+[BasinKV](docs/BASINKV.md) · [Multi-GPU](docs/MULTI_GPU.md)
+
+## Résultats antérieurs
+
+L’illustration vient de la version 0.12.6, qui documentait CUDA 13.5 et la lecture en flux d’Engram Q8_0 pour DeepSeek. Le graphique à deux GPU concerne uniquement Qwen4. Rien de cela ne garantit les performances ni la compatibilité matérielle de cette version candidate.
+
+[Qwen4 · 2 GPU · **0.11.21**](docs/images/qwen4-v01121-2gpu-benchmark.jpg) · [Hakua](docs/HAKUA_RELEASE.md)
+
+## Aide et code source
+
+Pour les clients locaux compatibles avec OpenAI ou Anthropic, limitez le serveur à 127.0.0.1. Les modèles ont leurs propres licences.
+
+[Terminal](docs/TERMINAL_LAUNCH.md) · [FAQ](docs/TROUBLESHOOTING.md) · [Strata](docs/SOURCE_INSTALL.md) · [MIT](LICENSE)

@@ -344,9 +344,15 @@ def scan_engine():
                     sets[name].append({"file": rel, "line": i + 1})
                     continue
                 kind, dstate, dflt = _analyze(lines, i, name, fn, m.start())
+                backend = _backend_of(rel, states[i])[0]
+                # Shared generate.cpp wraps these getenv calls in numeric parsers.
+                # GreenPartition is a stub outside CUDA (green_ctx.hpp).
+                if name in ("STRATA_GREEN_PREFILL_SMS", "STRATA_GREEN_PREFILL_MIN_TOKENS"):
+                    backend, kind, dstate = "cuda", "int", None
+                    dflt = "0" if name == "STRATA_GREEN_PREFILL_SMS" else "512"
                 reads[name].append({
                     "file": rel, "line": i + 1,
-                    "backend": _backend_of(rel, states[i])[0],
+                    "backend": backend,
                     "fn": fn.strip().rstrip("(").strip().split("::")[-1],
                     "parse": kind, "default_state": dstate, "code_default": dflt,
                 })

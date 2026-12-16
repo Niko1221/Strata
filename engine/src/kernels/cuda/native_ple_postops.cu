@@ -211,17 +211,19 @@ __global__ void history_batch_snap_kernel(float* history, const float* normalize
     }
 }
 
+constexpr int kPleTreeMaxT = 32;
+
 __device__ __forceinline__ void ple_tree_anc_table(const int32_t* __restrict__ d_parent, int T,
-                                                   int s_anc[kTreeMaxT][kTreeMaxT],
-                                                   int s_depth[kTreeMaxT]) {
-    __shared__ int s_par[kTreeMaxT];
-    __shared__ int s_rev[kTreeMaxT];
+                                                   int s_anc[kPleTreeMaxT][kPleTreeMaxT],
+                                                   int s_depth[kPleTreeMaxT]) {
+    __shared__ int s_par[kPleTreeMaxT];
+    __shared__ int s_rev[kPleTreeMaxT];
     if (threadIdx.x == 0) {
         for (int u = 0; u < T; ++u) s_par[u] = d_parent[u];
         for (int u = 0; u < T; ++u) {
             int len = 0;
             int cur = u;
-            while (cur >= 0 && len < kTreeMaxT) {
+            while (cur >= 0 && len < kPleTreeMaxT) {
                 s_rev[len++] = cur;
                 cur = s_par[cur];
             }
@@ -238,8 +240,8 @@ __global__ void conv_residual_tree_kernel(const float* __restrict__ history,
                                           float* __restrict__ hidden,
                                           const float* __restrict__ gated, int T,
                                           const int32_t* __restrict__ d_parent) {
-    __shared__ int s_anc[kTreeMaxT][kTreeMaxT];
-    __shared__ int s_depth[kTreeMaxT];
+    __shared__ int s_anc[kPleTreeMaxT][kPleTreeMaxT];
+    __shared__ int s_depth[kPleTreeMaxT];
     ple_tree_anc_table(d_parent, T, s_anc, s_depth);
 
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -264,8 +266,8 @@ __global__ void history_tree_snap_kernel(const float* __restrict__ history,
                                          const float* __restrict__ normalized, int T,
                                          const int32_t* __restrict__ d_parent,
                                          float* __restrict__ snap) {
-    __shared__ int s_anc[kTreeMaxT][kTreeMaxT];
-    __shared__ int s_depth[kTreeMaxT];
+    __shared__ int s_anc[kPleTreeMaxT][kPleTreeMaxT];
+    __shared__ int s_depth[kPleTreeMaxT];
     ple_tree_anc_table(d_parent, T, s_anc, s_depth);
 
     const int c = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
@@ -409,7 +411,7 @@ void native_ple_postops_tree_snap(float* key, float* hidden, const float* value,
                                   const float* history, const PleWeights& w,
                                   float* query_norm, float* gated, float* gate,
                                   int T, const int32_t* d_parent, float* snap, void* stream) {
-    if (!stream || T <= 0 || T > kTreeMaxT || !key || !hidden || !value || !history ||
+    if (!stream || T <= 0 || T > kPleTreeMaxT || !key || !hidden || !value || !history ||
         !query_norm || !gated || !gate || !d_parent || !snap) {
         throw std::invalid_argument("native PLE postops tree (snapshots): invalid arguments");
     }

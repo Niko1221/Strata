@@ -21,11 +21,11 @@ def first(path, pattern):
 
 class VersionBump(unittest.TestCase):
     def test_product_control_and_engine_versions_are_consistent(self):
-        self.assertEqual(strata_cli.PRODUCT_VERSION, "0.9.0")
-        self.assertEqual(strata_cli.version(), "0.7.0")
-        self.assertEqual((ROOT.parent / "VERSION").read_text(encoding="utf-8").strip(), "0.9.0")
-        self.assertEqual(first("../engine/CMakeLists.txt", r"^project\(strata VERSION ([0-9.]+) "), "0.9.0")
-        self.assertIn('STRATA_VERSION="0.9.0-metal"',
+        self.assertEqual(strata_cli.PRODUCT_VERSION, "0.12.7")
+        self.assertEqual(strata_cli.version(), "0.8.2")
+        self.assertEqual((ROOT.parent / "VERSION").read_text(encoding="utf-8").strip(), "0.12.7")
+        self.assertEqual(first("../engine/CMakeLists.txt", r"^project\(strata VERSION ([0-9.]+) "), "0.1.82")
+        self.assertIn('set(STRATA_METAL_VERSION "0.1.81-metal"',
                       (ROOT.parent / "engine/metal/CMakeLists.txt").read_text(encoding="utf-8"))
 
     def test_app_manifests_share_the_product_version(self):

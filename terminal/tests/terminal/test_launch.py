@@ -154,14 +154,18 @@ class CatalogRules(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
             rows = {r.model: r for r in cat.rows()}
-            self.assertEqual(set(rows), {
-                "Q2_0", "IQ3_XXS", "IQ3_S", "Gyro-S", "Gyro-M",
-                "IST-DAS-2.00bpw", "IST-DAS-2.25bpw", "ISTA-DAS-Coder",
-                "UD-IQ1_S", "UD-IQ1_M", "UD-Q2_0", "UD-IQ2_XS", "UD-Q2_K_XL",
-                "UD-IQ3_XXS", "UD-Q3_K_XL", "UD-IQ4_XS-v31", "UD-Q4_K_XL",
-                "UD-Q5_K_XL", "UD-Q6_K_XL", "SQ-64", "SQ-96", "SQ-128",
-                "SQ-20", "SQ-15", "SQ-10", "GSQ-RCO-IQ3_S",
-            })
+            from strata_control import qwen4_family
+            kq = set(qwen4_family.KQ_BUILDS) if qwen4_family.KQ_PUBLIC else set()          # ISTA-DASLab's kquants, once their repo is public (they run on a Mac too)
+            self.assertEqual(set(rows) - kq, {
+                                "IST-DAS-2.00bpw", "IST-DAS-2.25bpw", "ISTA-DAS-Coder", "UD-IQ1_S",
+                                "Unbound-v3.1-IQ3_S", "Unbound-v3.1-IQ2_S", "Unbound-v3.1-Q2_K_XL", "Unbound-v3.1-IQ3_XXS",
+                                "Cyber-Q8_0", "Cyber-IQ4_NL", "Cyber-Q6_K", "Cyber-AP-Q3_K_XL",
+                                "Q2_0", "IQ3_XXS", "IQ3_S", "Gyro-S", "Gyro-M", "UD-IQ1_M",
+                                "UD-Q2_0", "UD-IQ2_XS", "UD-Q2_K_XL", "UD-IQ3_XXS", "UD-Q3_K_XL", "UD-IQ4_XS-v31", "UD-Q4_K_XL", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL",
+                                "SQ-64", "SQ-96", "SQ-128",
+                                "SQ-20", "SQ-15", "SQ-10", "GSQ-RCO-IQ3_S",
+                                "Compact", "Balanced", "Ultra", "UD-IQ4_XS", "UD-Q4_K_M"})   # 0.2.26: Qwen4-35B-A3B's tiers and its UD-IQ4_XS (released); UD-Q4_K_M (#7902) as UD-Q4_K_XL; Unsloth's sets + Hy4-Flash + Inkling-2-Mini's offered builds on Mac (UD-Q4_K_XL is both Qwen's Unsloth size and Inkling's); the other Inkling quants are not offered
+            self.assertLessEqual(kq, set(rows))
             self.assertEqual([r.model for r in rows.values() if r.recommended], ["Q2_0"])
             for name in ("IST-DAS-2.00bpw", "IST-DAS-2.25bpw"):            # a 32 GB Mac: said plainly (mostly read from the SSD), never refused
                 self.assertEqual(rows[name].family, "deepseek41")
