@@ -3180,8 +3180,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             return;
                         }
                         if (g_qsa_slots && !streamed) {
-                            for (int t0 = tb; t0 < te; t0 += 8) {
-                                const int m = std::min(te - t0, 8);
+                            const int chunk_m = strata::core::kqp_parallel_active() ? kQsaAttnMaxSlots : 8;
+                            for (int t0 = tb; t0 < te; t0 += chunk_m) {
+                                const int m = std::min(te - t0, chunk_m);
                                 const float* pooled[kQsaAttnMaxSlots];
                                 const float* dead[kQsaAttnMaxSlots];
                                 for (int i = 0; i < m; ++i) {
@@ -3195,9 +3196,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                         qsa_block_scores(pooled[t - t0], dead[t - t0], qidx_ + t * IQ * ID,
                                                          step_ + t * kStepCount, 1, max_blocks_, s,
                                                          scores_ + (size_t) t * max_blocks_, ns);
-                                qsa_block_topk(scores_ + (size_t) t0 * max_blocks_, step_ + t0 * kStepCount, m,
-                                               max_blocks_, cap_, s, sel_ + (size_t) t0 * cap_, ns);
+                                if (!strata::core::kqp_parallel_active())
+                                    qsa_block_topk(scores_ + (size_t) t0 * max_blocks_, step_ + t0 * kStepCount, m,
+                                                   max_blocks_, cap_, s, sel_ + (size_t) t0 * cap_, ns);
                             }
+                            if (strata::core::kqp_parallel_active())
+                                qsa_block_topk(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n_rows,
+                                               max_blocks_, cap_, s, sel_ + (size_t) tb * cap_, ns);
                             return;
                         }
                         for (int t = tb; t < te;) {
