@@ -19959,7 +19959,7 @@ int main(int argc, char** argv) {
             if (batch_df2) {
 #if defined(STRATA_HAVE_DFLASH2)
                 if (bs[(size_t) b].df2_skipped) {
-                    df2.reset();   // slot skipped DF2 taps during high-batch backoff: never copy a stale ring
+                    df2.discard_live();   // slot skipped DF2 taps during high-batch backoff: drop live ring, keep parked stash
                 } else if (!df2.copy_state_from(*slot_df2[(size_t) b], e)) {
                     return false;   // a returning solo request goes on from the slot's ring
                 }

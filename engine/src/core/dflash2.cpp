@@ -1583,7 +1583,21 @@ void Dflash2Drafter::reset() {
     invalidate_ring();
 }
 
+void Dflash2Drafter::discard_live() {
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+    spec_ctx_cancel();
+#endif
+    clear_deferred();
+    have_ctx_ = 0;
+    stash_push(std::move(cur_));
+    cur_ = Lineage{};
+    invalidate_ring();
+}
+
 void Dflash2Drafter::copy_log_state_from(const Dflash2Drafter& src) {
+    if (this != &src && log_on_ && !cur_.chunks.empty()) {
+        stash_push(std::move(cur_));
+    }
     cur_.hist = src.cur_.hist;
     cur_.chunks = src.cur_.chunks;
     std::memcpy(slot_pos_, src.slot_pos_, sizeof(slot_pos_));

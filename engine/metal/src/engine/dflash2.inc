@@ -1178,6 +1178,7 @@ void Dflash2Drafter::note_rows(const int32_t* toks, int64_t n, int64_t pos0) {
 // The ring log API of the CUDA drafter (src/core/dflash2.cpp: the host log of the activation rows and the stash of parked lineages): on Metal the token
 // history `cur_.hist` is all the Dflash2Drafter keeps, the rows are rebuilt by the window (df2_restore_lineage), so the log calls are small.
 void Dflash2Drafter::reset() { have_ctx_ = 0; cur_.hist.clear(); ++epoch_; ring_hi_ = 0; }
+void Dflash2Drafter::discard_live() { reset(); }
 void Dflash2Drafter::init_ring_log() {}
 void Dflash2Drafter::copy_log_state_from(const Dflash2Drafter& src) { cur_.hist = src.cur_.hist; epoch_ = src.epoch_; ring_hi_ = src.ring_hi_; }
 uint64_t Dflash2Drafter::ring_log_bytes() const { return 0; }
