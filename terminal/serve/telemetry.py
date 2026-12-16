@@ -391,6 +391,7 @@ class _AmdWin:
         self.data = None
         self._stall = 0
         self._sig = None
+        self._vram_total = None          # the registry's VRAM size, looked up once when ADL2 gives none
         if self.lib is not None:
             try:
                 self._setup(index)
@@ -531,12 +532,234 @@ class _AmdWin:
         if self._call("ADL2_Adapter_MemoryInfoX4_Get", self.ctx, ctypes.c_int(self.adapter), ctypes.byref(mi)) == 0 \
                 and mi.iMemorySize > 0:
             out["mem_total"] = int(mi.iMemorySize)
+        self._fill_gaps(out)
         # an integrated Radeon has no PCIe slot: Device Manager still records an internal x16 link for it (Strix Halo: Gen4 x16), which
         # is not a link the Monitor should show
         if not self.integrated:
             out.update(_adl_link(_dm_link_map().get(self.dev_code or ""), lanes))
         self._watch_stall(out)
         return out
+
+    def _fill_gaps(self, out):
+        """What ADL2 left None (an APU's PMLog / VRAM calls): load, VRAM in use and temperature from Windows' PDH counters
+        (win_gpu_counters, 2 s cache), the VRAM size from the driver's registry figure.  Power is never filled in."""
+        if all(out.get(k) is not None for k in ("util", "mem_used", "mem_total", "temp")):
+            return
+        pdh = win_gpu_counters()
+        if pdh is not None:
+            got = pdh.read()
+            for k in ("util", "mem_used"):
+                if out.get(k) is None and got.get(k) is not None:
+                    out[k] = got[k]
+            if out.get("temp") is None:
+                out["temp"] = pdh.temp()
+        if out.get("mem_total") is None:
+            if self._vram_total is None:
+                cards = [c for c in windows_amd_cards() if _norm_card(c["name"]) == _norm_card(self.display_name or "")]
+                self._vram_total = (cards[0]["vram_bytes"] if cards else None) or 0
+            if self._vram_total:
+                out["mem_total"] = self._vram_total
+
+
+# ------------------------------------------------------------------------------------------------ AMD (Windows PDH fallback)
+# An APU's ADL2 can leave a PMLog sensor or the VRAM calls unanswered.  The gaps are filled from Windows' own performance counters
+# (pdh.dll, the source Task Manager reads): GPU load from \GPU Engine(*)\Utilization Percentage (the busiest engine of the card,
+# its processes summed), VRAM in use from \GPU Adapter Memory(*)\Dedicated Usage, and the temperature from \Thermal Zone
+# Information(*)\Temperature (_TZ.THRM first, Kelvin) on its own 3 s thread.  ctypes only: no PowerShell, no subprocess, no pip
+# package; a reading is at most one PDH collect per 2 s.  The VRAM size is the driver's registry figure (DXGI's DedicatedVideoMemory).
+
+class _PdhItem(ctypes.Structure):
+    """PDH_FMT_COUNTERVALUE_ITEM_W with a PDH_FMT_DOUBLE value."""
+    _fields_ = [("szName", ctypes.c_wchar_p), ("CStatus", ctypes.c_uint32), ("doubleValue", ctypes.c_double)]
+
+
+class _PdhQuery:
+    """One PDH query over wildcard counters; read() -> {counter path: {instance: value}} (None when nothing can be read)."""
+    FMT_DOUBLE_NOCAP = 0x00000200 | 0x00008000
+    MORE_DATA = 0x800007D2
+
+    def __init__(self, paths):
+        self.lib = self.query = None
+        self.counters = {}
+        if os.name != "nt" or sys.platform != "win32":
+            return
+        try:
+            lib = ctypes.WinDLL("pdh.dll")
+            q = ctypes.c_void_p()
+            if lib.PdhOpenQueryW(None, None, ctypes.byref(q)) != 0:
+                return
+            for p in paths:
+                c = ctypes.c_void_p()
+                if lib.PdhAddEnglishCounterW(q, ctypes.c_wchar_p(p), None, ctypes.byref(c)) == 0:
+                    self.counters[p] = c
+            if not self.counters:
+                lib.PdhCloseQuery(q)
+                return
+            self.lib, self.query = lib, q
+            lib.PdhCollectQueryData(q)          # rate counters (engine load) need a first sample to diff against
+        except (OSError, AttributeError, ValueError):
+            self.lib = self.query = None
+
+    def read(self):
+        if self.query is None:
+            return None
+        try:
+            if self.lib.PdhCollectQueryData(self.query) != 0:
+                return None
+            out = {}
+            for p, c in self.counters.items():
+                size, count = ctypes.c_uint32(0), ctypes.c_uint32(0)
+                rc = self.lib.PdhGetFormattedCounterArrayW(c, self.FMT_DOUBLE_NOCAP, ctypes.byref(size), ctypes.byref(count), None)
+                if (rc & 0xFFFFFFFF) != self.MORE_DATA or not size.value:
+                    continue
+                buf = (ctypes.c_byte * size.value)()
+                if self.lib.PdhGetFormattedCounterArrayW(c, self.FMT_DOUBLE_NOCAP, ctypes.byref(size), ctypes.byref(count),
+                                                         buf) != 0:
+                    continue
+                items = ctypes.cast(buf, ctypes.POINTER(_PdhItem))
+                out[p] = {items[k].szName: items[k].doubleValue for k in range(count.value)
+                          if items[k].CStatus in (0, 1) and items[k].szName}      # PDH_CSTATUS_VALID_DATA / NEW_DATA
+            return out
+        except (OSError, ValueError, AttributeError):
+            return None
+
+    def close(self):
+        if self.query is not None:
+            try:
+                self.lib.PdhCloseQuery(self.query)
+            except OSError:
+                pass
+        self.query = None
+
+
+def _dx_amd_luids() -> set:
+    """The PDH instance tag ("luid_0x..._0x...") of each live AMD adapter in the DirectX adapter list."""
+    out = set()
+    if os.name != "nt":
+        return out
+    try:
+        import winreg
+        root = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _DX_ADAPTERS)
+    except OSError:
+        return out
+    i = 0
+    while True:
+        try:
+            sub = winreg.EnumKey(root, i)
+        except OSError:
+            break
+        i += 1
+        try:
+            k = winreg.OpenKey(root, sub)
+            vid = int(winreg.QueryValueEx(k, "VendorId")[0])
+            luid = winreg.QueryValueEx(k, "AdapterLuid")[0]
+        except (OSError, TypeError, ValueError):
+            continue
+        if isinstance(luid, (bytes, bytearray)):
+            luid = int.from_bytes(bytes(luid[:8]), "little")
+        if vid == 0x1002 and luid:
+            out.add(f"luid_0x{(luid >> 32) & 0xFFFFFFFF:08x}_0x{luid & 0xFFFFFFFF:08x}")
+    return out
+
+
+class _WinGpuCounters:
+    """The PDH readings of the AMD adapter: util (%), mem_used (bytes), temp (deg C); 2 s cache, temperature on a 3 s thread."""
+    CACHE_S = 2.0
+    THERMAL_S = 3.0
+    ENGINE = r"\GPU Engine(*)\Utilization Percentage"
+    DEDICATED = r"\GPU Adapter Memory(*)\Dedicated Usage"
+    THERMAL = r"\Thermal Zone Information(*)\Temperature"
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.pdh = _PdhQuery([self.ENGINE, self.DEDICATED])
+        self.luids = {s.lower() for s in _dx_amd_luids()}
+        self._at = 0.0
+        self._last = {}
+        self._temp = None
+        self._thermal = None
+        self._stop = threading.Event()
+
+    def ok(self):
+        return self.pdh.query is not None
+
+    def _mine(self, values):
+        """{luid tag: [values]} of the AMD adapter(s); every adapter when the DirectX list gave no AMD LUID."""
+        per = collections.defaultdict(list)
+        for inst, v in values.items():
+            m = re.search(r"luid_0x[0-9a-f]+_0x[0-9a-f]+", inst.lower())
+            if m and (not self.luids or m.group(0) in self.luids):
+                per[m.group(0)].append((inst.lower(), v))
+        return per
+
+    def read(self):
+        with self.lock:
+            now = time.monotonic()
+            if now - self._at < self.CACHE_S:
+                return dict(self._last)
+            self._at = now
+            data = self.pdh.read()
+            out = {}
+            if data:
+                mem = self._mine(data.get(self.DEDICATED, {}))
+                used = [max(v for _, v in rows) for rows in mem.values() if rows]
+                if used and max(used) > 0:
+                    out["mem_used"] = int(max(used))
+                eng = self._mine(data.get(self.ENGINE, {}))
+                loads = []
+                for rows in eng.values():          # Task Manager's rule: each engine's processes summed, the busiest engine
+                    by_engine = collections.defaultdict(float)
+                    for inst, v in rows:
+                        e = re.search(r"phys_\d+_eng_\d+", inst)
+                        by_engine[e.group(0) if e else inst] += v
+                    if by_engine:
+                        loads.append(max(by_engine.values()))
+                if loads:
+                    out["util"] = round(min(100.0, max(0.0, max(loads))), 1)
+            self._last = out
+            return dict(out)
+
+    def temp(self):
+        """The last thermal-zone reading (deg C) of the 3 s thread, which starts on the first call."""
+        if self._thermal is None:
+            self._thermal = threading.Thread(target=self._thermal_loop, name="strata-thermal-zone", daemon=True)
+            self._thermal.start()
+        return self._temp
+
+    def _thermal_loop(self):
+        q = _PdhQuery([self.THERMAL])
+        if q.query is None:
+            return
+        try:
+            while not self._stop.is_set():
+                zones = (q.read() or {}).get(self.THERMAL) or {}
+                k = next((z for z in zones if z.upper().endswith("_TZ.THRM")), None)
+                vals = [zones[k]] if k is not None else list(zones.values())
+                kelvin = max(vals) if vals else None
+                self._temp = round(kelvin - 273.15, 1) if kelvin and 200.0 < kelvin < 400.0 else None
+                self._stop.wait(self.THERMAL_S)
+        finally:
+            q.close()
+
+    def close(self):
+        self._stop.set()
+        with self.lock:
+            self.pdh.close()
+
+
+_WIN_GPU_COUNTERS = None
+_WIN_GPU_COUNTERS_LOCK = threading.Lock()
+
+
+def win_gpu_counters():
+    """The process's one _WinGpuCounters (None off Windows or when PDH has none of the GPU counters)."""
+    global _WIN_GPU_COUNTERS
+    if os.name != "nt" or sys.platform != "win32":
+        return None
+    with _WIN_GPU_COUNTERS_LOCK:
+        if _WIN_GPU_COUNTERS is None:
+            _WIN_GPU_COUNTERS = _WinGpuCounters()
+        return _WIN_GPU_COUNTERS if _WIN_GPU_COUNTERS.ok() else None
 
 
 def _pick_card(adl_names, index, hip_names):
