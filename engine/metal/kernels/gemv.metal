@@ -352,13 +352,16 @@ GVX_SET(T_IQ3_XXS) GVX_SET(T_IQ3_S) GVX_SET(T_Q2_K) GVX_SET(T_Q3_K) GVX_SET(T_Q4
 
 #ifdef STRATA_KQP_METAL_ON
 // Wide dense GEMV for NTOK = 9..16 batch windows ONLY (leaves stock gemv's [8] registers untouched for T=1..8).
-// Loops over tokens in chunks of 8 (zero register spill, exact same arithmetic & lane_sum order as gemv).
+// For NR == 1 (all standard dense GEMVs and output.weight), CHUNK = 16 reads weights ONCE per unit (halving DRAM
+// weight traffic at S = 9..16 with only 16 accumulator registers); for NR > 1, CHUNK = 8 caps registers at 16.
+// Exact same arithmetic and lane_sum order as gemv (bitwise identical per token).
 template <int F, int LPR, int NR, int SG, int KS>
 kernel void gemv_w16(device const uchar* W [[buffer(0)]], device const float* xp [[buffer(1)]],
                      device const float* s16 [[buffer(2)]], device float* y [[buffer(3)]], constant GemvArgs& a [[buffer(4)]],
                      uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
                      ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
     constexpr int UNIT = fmt<F>::UNIT, RS = SG / KS, RG = 32 / LPR;
+    constexpr int CHUNK = (NR == 1) ? 16 : 8;
     if (gemv_heads) {
         W += ulong(tg.y) * GEMV_HW;
         xp += ulong(tg.y) * GEMV_HX;
@@ -366,7 +369,7 @@ kernel void gemv_w16(device const uchar* W [[buffer(0)]], device const float* xp
         y += ulong(tg.y) * GEMV_HY;
     }
     threadgroup uint tab[fmt<F>::TAB];
-    threadgroup float red[KS > 1 ? KS * RS * RG * NR * 8 : 1];
+    threadgroup float red[KS > 1 ? KS * RS * RG * NR * CHUNK : 1];
     load_tab<F>(tab, tid, SG * 32);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const int ks = sg / RS, rs = sg % RS;
@@ -379,9 +382,9 @@ kernel void gemv_w16(device const uchar* W [[buffer(0)]], device const float* xp
     for (int r = 0; r < NR; ++r) rp[r] = W + (ulong)min(row0 + r, int(a.n_out) - 1) * a.row_bytes;
     const int s16n = int(a.n_in) / 16;
     constexpr int RPT = RS * RG * NR;
-    for (int t0 = 0; t0 < NTOK; t0 += 8) {
-        const int tn = min(8, NTOK - t0);
-        float acc[NR][8];
+    for (int t0 = 0; t0 < NTOK; t0 += CHUNK) {
+        const int tn = min(CHUNK, NTOK - t0);
+        float acc[NR][CHUNK];
         for (int r = 0; r < NR; ++r)
             for (int t = 0; t < tn; ++t) acc[r][t] = 0.0f;
         for (int u = u0 + li; u < u1; u += LPR) {
@@ -400,7 +403,7 @@ kernel void gemv_w16(device const uchar* W [[buffer(0)]], device const float* xp
                 if (KS == 1) {
                     if (li == 0 && row0 + r < int(a.n_out)) y[(t0 + t) * int(a.y_stride) + row0 + r] = v;
                 } else if (li == 0) {
-                    red[(ks * RPT + lrow0 + r) * 8 + t] = v;
+                    red[(ks * RPT + lrow0 + r) * CHUNK + t] = v;
                 }
             }
         if (KS > 1) {
@@ -409,7 +412,7 @@ kernel void gemv_w16(device const uchar* W [[buffer(0)]], device const float* xp
                 for (int r = 0; r < NR; ++r)
                     for (int t = 0; t < tn; ++t) {
                         float v = 0.0f;
-                        for (int k = 0; k < KS; ++k) v += red[(k * RPT + lrow0 + r) * 8 + t];
+                        for (int k = 0; k < KS; ++k) v += red[(k * RPT + lrow0 + r) * CHUNK + t];
                         if (row0 + r < int(a.n_out)) y[(t0 + t) * int(a.y_stride) + row0 + r] = v;
                     }
             threadgroup_barrier(mem_flags::mem_threadgroup);

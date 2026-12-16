@@ -9085,6 +9085,9 @@ int main(int argc, char** argv) {
 #if defined(STRATA_USE_HIP)
         if ((int) strata::kernels::kVerifyMaxT > 16 && !strata::core::r9700_q4_active()) return 16;
 #endif
+#if defined(STRATA_GPU_METAL)
+        if ((int) strata::kernels::kVerifyMaxT > 8 && !strata::core::kqp_metal_enabled()) return 8;
+#endif
         return (int) strata::kernels::kVerifyMaxT;
     }();
     auto slots_in_windows = [&](int n) {

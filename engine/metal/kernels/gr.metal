@@ -320,7 +320,7 @@ kernel void gr_downw_f(device const uchar* w_down [[buffer(0)]], device const uc
                        uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
                        ushort lane [[thread_index_in_simdgroup]]) {
     constexpr int RS = SG / KS;
-    threadgroup float red[KS * RS * 8];
+    threadgroup float red[KS * RS * 16];
     threadgroup uint notab[1];
     const int ks = sg / RS, rs = sg % RS;
     const int row = int(tg.x) * RS + rs;
@@ -328,22 +328,22 @@ kernel void gr_downw_f(device const uchar* w_down [[buffer(0)]], device const uc
     const int rr = min(row, nrows - 1);
     const int nin = int(a.hc * a.n_embd);
     const uint rb = uint(nin / fmt<F>::QK * fmt<F>::BB), rbi = uint(nin / fmt<FI>::QK * fmt<FI>::BB);
-    for (int t0 = 0; t0 < GR_NTOK; t0 += 8) {
-        const int nt = min(8, GR_NTOK - t0);
-        float acc[8];
-        for (int t = 0; t < 8; ++t) acc[t] = 0.0f;
+    for (int t0 = 0; t0 < GR_NTOK; t0 += 16) {
+        const int nt = min(16, GR_NTOK - t0);
+        float acc[16];
+        for (int t = 0; t < 16; ++t) acc[t] = 0.0f;
         device const float* x0 = xn + ulong(t0) * nin;
         if (rr < int(a.hc_lr)) grd_acc_w<F>(w_down + ulong(rr) * rb, nin, ks, KS, lane, x0, nt, acc, notab);
         else grd_acc_w<FI>(w_inject + ulong(rr - int(a.hc_lr)) * rbi, nin, ks, KS, lane, x0, nt, acc, notab);
         for (int t = 0; t < nt; ++t) {
             const float v = simd_sum(acc[t]);
-            if (lane == 0) red[(ks * RS + rs) * 8 + t] = v;
+            if (lane == 0) red[(ks * RS + rs) * 16 + t] = v;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (ks == 0 && lane < nt && row < nrows) {
             const int t = lane;
             float v = 0.0f;
-            for (int k = 0; k < KS; ++k) v += red[(k * RS + rs) * 8 + t];
+            for (int k = 0; k < KS; ++k) v += red[(k * RS + rs) * 16 + t];
             if (row < int(a.hc_lr)) {
                 const float z = v / float(a.hc);
                 lo[(t0 + t) * int(a.hc_lr) + row] = z / (1.0f + exp(-z));
@@ -361,18 +361,18 @@ kernel void gr_upw_f(device const uchar* w_up [[buffer(0)]], device const float*
                      constant GrArgs& a [[buffer(4)]],
                      uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
                      ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
-    threadgroup float gate[8][4][16];
-    threadgroup float msum[8][16];
+    threadgroup float gate[16][4][16];
+    threadgroup float msum[16][16];
     threadgroup uint notab[1];
     const int n = int(a.n_embd), c = sg >> 1, dl = 8 * (sg & 1) + lane / 4, li = lane & 3;
     const int d = int(tg.x) * 16 + dl;
     constexpr int UNIT = fmt<F>::UNIT;
     device const uchar* w = w_up + ulong(c * n + d) * (a.hc_lr / fmt<F>::QK * fmt<F>::BB);
     const int U = int(a.hc_lr) / UNIT;
-    for (int t0 = 0; t0 < GR_NTOK; t0 += 8) {
-        const int nt = min(8, GR_NTOK - t0);
-        float acc[8];
-        for (int t = 0; t < 8; ++t) acc[t] = 0.0f;
+    for (int t0 = 0; t0 < GR_NTOK; t0 += 16) {
+        const int nt = min(16, GR_NTOK - t0);
+        float acc[16];
+        for (int t = 0; t < 16; ++t) acc[t] = 0.0f;
         for (int u = li; u < U; u += 4) {
             float q[UNIT];
             float4 sc;
