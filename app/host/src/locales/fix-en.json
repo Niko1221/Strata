@@ -72,5 +72,11 @@
  "fx85": "Open Details to see why.",
  "fxec1": "A newer engine is available for this computer. Your models and settings stay as they are.",
  "fxec2": "Unload your running models first.",
-  "fx86": "Summarize the older messages so the chat is faster and has room again"
+  "fx86": "Summarize the older messages so the chat is faster and has room again",
+ "fx87": "Find in chat",
+ "fx88": "Highlight matches and jump between them",
+ "fx89": "Previous match",
+ "fx90": "Next match",
+ "fx91": "{0} of {1}",
+ "fx92": "No matches"
 }

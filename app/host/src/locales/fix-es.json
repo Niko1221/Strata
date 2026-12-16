@@ -72,5 +72,11 @@
  "fx85": "Abre «Detalles» para ver el motivo.",
  "fxec1": "Hay un motor más nuevo para este ordenador. Sus modelos y ajustes se conservan.",
  "fxec2": "Descargue primero los modelos en ejecución.",
-  "fx86": "Resume los mensajes anteriores para que la conversación vaya más rápido y vuelva a tener espacio"
+  "fx86": "Resume los mensajes anteriores para que la conversación vaya más rápido y vuelva a tener espacio",
+ "fx87": "Buscar en el chat",
+ "fx88": "Resalta las coincidencias y salta entre ellas",
+ "fx89": "Coincidencia anterior",
+ "fx90": "Coincidencia siguiente",
+ "fx91": "{0} de {1}",
+ "fx92": "Sin coincidencias"
 }

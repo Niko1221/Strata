@@ -56,6 +56,9 @@ import { addQuote, clearQuotes, removeQuote, createSubagentExample, getState, go
 import { CopyBtn } from '../components/CopyBtn';
 import { KEYS_UP, PILL_DISTANCE, distanceFromBottom, followAfterScroll, wheelLeavesBottom } from '../lib/follow-scroll';
 import { getSlashCommands } from '../lib/commands';
+import { FIND_EVENT, stepFind } from '../lib/find-in-chat';
+import { FindBar } from '../components/FindBar';
+import { FindHighlightProvider, HighlightedText } from '../components/FindHighlight';
 import { useLocation } from '../lib/router';
 import { composerSends } from '../lib/shortcut-bindings';
 import type { ChatMessage, Session, ToolCall } from '../lib/types';
@@ -357,6 +360,56 @@ export function ChatScreen() {
         onRequestBranch: (messageId: string) => latestHandlers.current.requestBranch(messageId),
     }), []);
     const scroller = useRef<HTMLDivElement>(null);
+    const [findOpen, setFindOpen] = useState(false);
+    const [findQuery, setFindQuery] = useState<string>('');
+    const [findCurrent, setFindCurrent] = useState(0);
+    const [findTotal, setFindTotal] = useState(0);
+    const findInputRef = useRef<HTMLInputElement>(null);
+    const findMarks = useCallback(() => Array.from(scroller.current?.querySelectorAll<HTMLElement>('mark.st-find-hit') ?? []), []);
+    const openFind = useCallback(() => {
+        setFindOpen(true);
+        requestAnimationFrame(() => {
+            findInputRef.current?.focus();
+            findInputRef.current?.select();
+        });
+    }, []);
+    useEffect(() => {
+        window.addEventListener(FIND_EVENT, openFind);
+        return () => window.removeEventListener(FIND_EVENT, openFind);
+    }, [openFind]);
+    useEffect(() => { setFindCurrent(0); }, [findQuery, session?.id]);
+    useEffect(() => {
+        if (!findOpen || !findQuery) {
+            setFindTotal(0);
+            return;
+        }
+        const marks = findMarks();
+        setFindTotal(marks.length);
+        setFindCurrent((current) => marks.length ? Math.min(current, marks.length - 1) : 0);
+    }, [findOpen, findQuery, session?.messages, session?.id, findMarks]);
+    useEffect(() => {
+        if (!findOpen || !findQuery)
+            return;
+        findMarks().forEach((mark, index) => {
+            if (index === findCurrent)
+                mark.setAttribute('data-find-current', '');
+            else
+                mark.removeAttribute('data-find-current');
+        });
+    }, [findOpen, findQuery, findCurrent, findTotal, session?.messages, findMarks]);
+    useEffect(() => {
+        if (!findOpen || !findQuery)
+            return;
+        findMarks()[findCurrent]?.scrollIntoView({ block: 'center', behavior: scrollBehavior() });
+    }, [findOpen, findQuery, findCurrent, findTotal, findMarks]);
+    const closeFind = useCallback(() => {
+        setFindOpen(false);
+        setFindQuery('');
+        setFindCurrent(0);
+        setFindTotal(0);
+    }, []);
+    const nextFind = useCallback(() => setFindCurrent((current) => stepFind(current, findTotal, 1)), [findTotal]);
+    const prevFind = useCallback(() => setFindCurrent((current) => stepFind(current, findTotal, -1)), [findTotal]);
     const focusMode = useStore((s) => s.focus);
     /** Per-conversation scroll offsets, so returning to one restores the view. */
     const scrollPositions = useRef<Map<string, number>>(new Map());
@@ -636,6 +689,7 @@ export function ChatScreen() {
         <ChatToolbar onPauseForUpdate={pauseForUpdate} onResumeAfterUpdate={resumeAfterUpdate} previewWidth={paneWidth} extraTabs={extraTabs} session={session} items={previews} onCloseTab={closeTab} selected={setupVisible ? null : resolvedPreview} onSelect={selectPreview} onClose={() => { setSelectedPreview(null); setExpanded(false); closePreviewPanel(); }} inline={inlinePreview} expanded={expanded} onExpand={() => setExpanded(v => !v)}/>
         <div className="chatsplit" style={splitStyle} data-timeskip={!!selectedRun || undefined} ref={splitRef} data-preview={!!resolvedPreview && inlinePreview || undefined} data-expanded={expanded && !!resolvedPreview && inlinePreview || undefined}>
          <DropZone className="chatcol">
+          <FindBar open={findOpen} query={findQuery} total={findTotal} current={findCurrent} inputRef={findInputRef} onQuery={(value) => { setFindQuery(value); setFindCurrent(0); }} onNext={nextFind} onPrev={prevFind} onClose={closeFind}/>
           <div className="main__body chat" ref={scroller}>
             {tr(awayFromBottom ? (<button type="button" className="jumplatest" data-finished={justFinished || undefined} aria-label={tr("Scroll to the latest message")} title={tr("Scroll to the latest message")} onClick={() => scrollToLatest()}>
                 <Icon name="chevron" size={18}/></button>) : null)}
@@ -659,6 +713,7 @@ export function ChatScreen() {
                 and drifted out of alignment with the transcript it belongs to. */}
       <div className="chatsplit" style={splitStyle} data-timeskip={!!selectedRun || undefined} ref={splitRef} data-preview={!!resolvedPreview && inlinePreview || undefined} data-expanded={expanded && !!resolvedPreview && inlinePreview || undefined}>
         <DropZone className="chatcol">
+          <FindBar open={findOpen} query={findQuery} total={findTotal} current={findCurrent} inputRef={findInputRef} onQuery={(value) => { setFindQuery(value); setFindCurrent(0); }} onNext={nextFind} onPrev={prevFind} onClose={closeFind}/>
           <div className="main__body chat" ref={scroller} onScroll={(e) => {
             const el = e.currentTarget;
             if (session)
@@ -682,8 +737,10 @@ export function ChatScreen() {
         }}>
 
             <div className="chat__inner">
+              <FindHighlightProvider query={findOpen ? findQuery : ''}>
               {tr(session.messages.length === 0 ? (session.statsAvailable === false ? <p className="small muted">{tr("Editing from an earlier message. Update the prompt below.")}</p> :
             <UsageDashboard loaded={!!loaded} onPickPrompt={(text) => { composerRef.current?.setDraft(text); requestAnimationFrame(() => textarea.current?.focus()); }}/>) : (session.messages.map((m, i) => (<Message key={m.id} message={m} isLast={i === session.messages.length - 1} onEditPrompt={messageHandlers.onEditPrompt} onPreview={messageHandlers.onPreview} onClosePreview={messageHandlers.onClosePreview} onOpenTimeSkip={messageHandlers.onOpenTimeSkip} timeSkipDone={!!allTimeSkipRuns.find(r => r.id === m.timeSkipId)?.completedAt} timeSkipReal={!!allTimeSkipRuns.find(r => r.id === m.timeSkipId)?.job} timeSkipRun={allTimeSkipRuns.find(r => r.id === m.timeSkipId)} onOpenLink={messageHandlers.onOpenLink} onOpenFile={messageHandlers.onOpenFile} onOpenFolder={messageHandlers.onOpenFolder} onRequestBranch={messageHandlers.onRequestBranch}/>))))}
+              </FindHighlightProvider>
               <QueuedMessages chatId={session.id}/>
             </div>
           </div>
@@ -1092,7 +1149,7 @@ function MessageView({ message: m, isLast, onEditPrompt, onPreview, onClosePrevi
     if (m.role === 'user') {
         const followUp = isLiveFollowUp(m);
         return (<div className={cx('st-msg st-msg--user', followUp && 'st-msg--follow-up')} data-message-id={m.id} onMouseEnter={() => setSentTime(relTime(m.at))} onFocus={() => setSentTime(relTime(m.at))}>
-        <div className="st-bubble">{tr(m.photos?.length ? <ChatPhotos photos={m.photos}/> : null)}{sentQuote ? <><SentQuotes quotes={sentQuote.quotes} numbered={sentQuote.numbered} sources={m.quotes} exists={id => { const i = m.quotes?.findIndex(q => q.messageId === id) ?? -1; return i >= 0 && quoteSourcesHere[i] === '1'; }}/><span className="st-bubble__text">{sentQuote.reply}</span></> : m.markdown ? <Markdown text={m.content} onOpenLink={onOpenLink} imageSession={activeSession} onOpenFile={handleOpenFile} onOpenFolder={onOpenFolder}/> : <span className="st-bubble__text">{m.content}</span>}</div>
+        <div className="st-bubble">{tr(m.photos?.length ? <ChatPhotos photos={m.photos}/> : null)}{sentQuote ? <><SentQuotes quotes={sentQuote.quotes} numbered={sentQuote.numbered} sources={m.quotes} exists={id => { const i = m.quotes?.findIndex(q => q.messageId === id) ?? -1; return i >= 0 && quoteSourcesHere[i] === '1'; }}/><span className="st-bubble__text"><HighlightedText text={sentQuote.reply}/></span></> : m.markdown ? <Markdown text={m.content} onOpenLink={onOpenLink} imageSession={activeSession} onOpenFile={handleOpenFile} onOpenFolder={onOpenFolder}/> : <span className="st-bubble__text"><HighlightedText text={m.content}/></span>}</div>
         <div className="st-msg__meta">
           <time dateTime={m.at} title={tr(new Date(m.at).toLocaleString(localeTag()))}>{followUp ? new Date(m.at).toLocaleTimeString(localeTag(), { timeStyle: 'medium' }) : tr(sentTime)}</time>
           <span className="st-msg__actions">
@@ -1160,9 +1217,9 @@ function SentQuotes({ quotes, numbered, sources, exists }: { quotes: string[]; n
         const n = numbered[i]?.n ?? i + 1, role = numbered[i]?.role ?? 'user', source = sources?.find(s => s.n === n);
         const label = tr(role === 'user' ? "Quote {0} · you" : "Quote {0} · the assistant", [n]);
         const canJump = !!source && !!exists?.(source.messageId);
-        return <div key={i} className="sent-quote sent-quote--numbered">{canJump ? <button type="button" className="sent-quote__label" title={tr("Go to the quoted message")} onClick={() => document.querySelector(`[data-message-id="${CSS.escape(source!.messageId)}"]`)?.scrollIntoView({ block: 'center', behavior: scrollBehavior() })}>{label}</button> : <span className="sent-quote__label xs muted">{label}</span>}<button type="button" className="sent-quote__text" aria-expanded={open} title={tr("Show or hide the rest of the quote")} onClick={() => setOpen(v => !v)}>{q}</button></div>;
+        return <div key={i} className="sent-quote sent-quote--numbered">{canJump ? <button type="button" className="sent-quote__label" title={tr("Go to the quoted message")} onClick={() => document.querySelector(`[data-message-id="${CSS.escape(source!.messageId)}"]`)?.scrollIntoView({ block: 'center', behavior: scrollBehavior() })}>{label}</button> : <span className="sent-quote__label xs muted">{label}</span>}<button type="button" className="sent-quote__text" aria-expanded={open} title={tr("Show or hide the rest of the quote")} onClick={() => setOpen(v => !v)}><HighlightedText text={q}/></button></div>;
     })}</div>;
-    return <div className="sent-quotes" data-open={open || undefined}>{quotes.map((q, i) => <button type="button" key={i} className="sent-quote" aria-expanded={open} title={tr("Show or hide the rest of the quote")} onClick={() => setOpen(v => !v)}><span className="xs muted">{tr("Quoted")}</span><span className="sent-quote__text">{q}</span></button>)}</div>;
+    return <div className="sent-quotes" data-open={open || undefined}>{quotes.map((q, i) => <button type="button" key={i} className="sent-quote" aria-expanded={open} title={tr("Show or hide the rest of the quote")} onClick={() => setOpen(v => !v)}><span className="xs muted">{tr("Quoted")}</span><span className="sent-quote__text"><HighlightedText text={q}/></span></button>)}</div>;
 }
 /**
  * A tool call, with the grant it needs. Approvals are per action and per turn —

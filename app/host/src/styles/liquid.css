@@ -7091,6 +7091,65 @@ input[type='checkbox']:checked,
   opacity: 1;
 }
 
+.findbar {
+  position: absolute;
+  top: 12px;
+  right: 20px;
+  z-index: 14;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: min(380px, calc(100% - 32px));
+  padding: 4px 6px 4px 10px;
+  border: 1px solid var(--st-glass-rim);
+  border-radius: var(--st-r-pill);
+  background: var(--st-glass-pop);
+  -webkit-backdrop-filter: var(--st-material-regular);
+  backdrop-filter: var(--st-material-regular);
+  box-shadow: var(--st-sh-pop), inset 0 1px 0 var(--st-specular);
+  color: var(--st-ink-muted);
+}
+@media (min-width: 768px) {
+  .app:not([data-focus='true']) .main:not(:has(> .connbar)):has(> .chat-toolbar) .chatcol > .findbar {
+    top: calc(var(--st-header-h) + 12px);
+  }
+}
+.findbar__input {
+  flex: 1 1 150px;
+  min-width: 60px;
+  height: 28px;
+  padding: 0 2px;
+  border: 0;
+  background: transparent;
+  font-size: var(--st-fs-sm);
+}
+.findbar__count {
+  flex: none;
+  min-width: 4.5em;
+  text-align: right;
+  font-size: var(--st-fs-xs);
+  white-space: nowrap;
+}
+.findbar > .st-btn--icon {
+  width: 26px;
+  height: 26px;
+  flex: none;
+}
+mark.st-find-hit {
+  background: color-mix(in srgb, var(--st-warn) 42%, transparent);
+  color: var(--st-code-bg);
+  border-radius: 3px;
+  padding: 0 0.06em;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+mark.st-find-hit[data-find-current] {
+  background: var(--st-focus);
+  color: #fff;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--st-focus) 30%, transparent);
+}
+
+
 
 
 
