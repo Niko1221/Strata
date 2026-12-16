@@ -360,6 +360,24 @@ void dot_q6_K_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTR
     *s = d2_::tree8(acc);
 }
 
+void dot_q6_K_q8_K_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w_base, size_t row_bytes, const void* STRATA_RESTRICT a) {
+    const uint8_t* y = (const uint8_t*)a;
+    const uint8_t* w0 = (const uint8_t*)w_base;
+    const int nb = n / 256;
+    __m256 acc[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* yb = y + (size_t)i * 292;
+        const float da = d2_::ldf(yb);
+        D2_UNROLL4
+        for (int r = 0; r < 4; ++r) {
+            const uint8_t* xb = w0 + r * row_bytes + (size_t)i * 210;
+            d2_::prefetch2(xb + 2 * 210);
+            acc[r] = d2_::acc_step(acc[r], h2f(d2_::ld16(xb + 208)) * da, d2_::q6_K_lanes(xb, yb));
+        }
+    }
+    for (int r = 0; r < 4; ++r) out[r] = d2_::tree8(acc[r]);
+}
+
 void dot_iq4_xs_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
     const uint8_t* x = (const uint8_t*)vx;
     const uint8_t* y = (const uint8_t*)vy;
@@ -460,6 +478,7 @@ const DotKernel kTable[] = {
 const DotX4Kernel kX4Table[] = {
     ENTRY_X4(Q8_0, Q8_0, q8_0_q8_0),
     ENTRY_X4(Q4_K, Q8_K, q4_K_q8_K),
+    ENTRY_X4(Q6_K, Q8_K, q6_K_q8_K),
     ENTRY_X4(IQ4_XS, Q8_K, iq4_xs_q8_K),
 };
 
