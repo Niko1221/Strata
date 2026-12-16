@@ -199,7 +199,9 @@ bool Window::df2_open(const std::string& path, std::string& err) {
     if (geti("hidden", 0) != N || d->NH < 4 || (d->NH % 4) != 0 || d->NKV < 1 || ((d->NH / 4) % d->NKV) != 0 ||
         geti("head_dim", 0) != 128 || d->rank != 256 || d->L > 8 || d->window + 16 > DF2_RING ||
         d->I <= 0 || (d->I % 512) != 0 || d->group <= 0 || (N % d->group) != 0 || d->taps.empty()) {
-        err = "dflash2: the pack's shape is not compatible with this Metal engine";
+        // The wording carries the capability marker the Control looks for in an engine binary (terminal/strata_control/drafting.py _MARK_QWEN4_GEOM): this
+        // engine reads the Qwen4 DF2P geometry (16 heads / 2 KV heads, hidden 2048) with 512-wide GEMM tiles.
+        err = "dflash2: unsupported DF2P geometry for this Metal engine (check attention heads, 512-wide GEMM tiles, convolution, block, window and selector)";
         return false;
     }
     df2_ = d.release();
@@ -1080,6 +1082,13 @@ bool Dflash2Drafter::load(const std::string& pack_path, int device, std::string&
     uint64_t total = 0, data_off = 0;
     if (!strata::metal_engine::df2_read_index(pack_path, taps, ten, total, data_off, cfg, err)) return false;
     taps_ = taps;
+    // The pack's own shape, as the CUDA loader (src/core/dflash2.cpp load) reads it: generate.cpp checks n_embd() against the target and the header's defaults are
+    // Flash-Next's (2560 / 32 heads / 8 KV / 7680), so a Qwen4 pack (2048 / 16 / 2 / 6144) was refused with "pack hidden=2560" before this.
+    auto geti = [&](const char* k, int def) { auto it = cfg.find(k); return it == cfg.end() ? def : std::atoi(it->second.c_str()); };
+    N_ = geti("hidden", N_); L_ = geti("layers", L_); NH_ = geti("heads", NH_); NKV_ = geti("kv_heads", NKV_); HD_ = geti("head_dim", HD_); I_ = geti("inter", I_);
+    window_ = geti("window", window_); group_ = geti("conv_group", group_); rank_ = geti("rank", rank_);
+    if (cfg.count("tap")) pack_tap_ = cfg["tap"];
+    if (cfg.count("source")) pack_source_ = cfg["source"];
     if (cfg.count("mask_token")) mask_token_ = std::atoi(cfg["mask_token"].c_str());
     g_df2_pack_path = pack_path;
     return true;

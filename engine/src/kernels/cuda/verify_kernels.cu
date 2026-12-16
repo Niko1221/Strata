@@ -10,6 +10,9 @@
 #include "strata/core/emulate.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/nv8211.hpp"
+#ifdef STRATA_RTX30_CUDA
+#include "strata/core/rtx30_q4.hpp"
+#endif  // STRATA_RTX30_CUDA
 #define STRATA_Q81_FASTMATH_DIV 1   // #3948: the q8_1 stores divide as native_mmvq.cu (--use_fast_math) does, see q8_1_finite.hpp
 #include "strata/kernels/q8_1_finite.hpp"   // #606: q8_1_ds
 #include "strata/kernels/window_start.hpp"  // KVA: the draft layer's window floor
@@ -2431,7 +2434,11 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
             }();
             if (env_mode == 0) return 0;
             if constexpr (kVerifyMaxT < 16) {
+#ifdef STRATA_RTX30_CUDA
+                if (env_mode < 0 && strata::core::rtx30_q4_request().mode == 0) return 0;
+#else  // not STRATA_RTX30_CUDA: the base text
                 if (env_mode < 0) return 0;
+#endif  // STRATA_RTX30_CUDA
             }
             static std::atomic<int> cache[64]{};   // 0 = uncached, otherwise (mode + 1)
             int dev = 0;
@@ -2451,6 +2458,11 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
                     (void) cudaGetLastError();
                 } else if (env_mode > 0) {
                     resolved = env_mode;
+#ifdef STRATA_RTX30_CUDA
+                } else if (strata::core::rtx30_q4_active(dev) &&
+                           strata::core::rtx30_q4_env_sub("STRATA_RTX30_Q4_GDN_PIPE", true)) {
+                    resolved = 14;
+#endif  // STRATA_RTX30_CUDA
                 } else if constexpr (kVerifyMaxT >= 16) {
                     if (!strata::qwen_defaults_026() && strata::sm120_series() &&
                         fa.binaryVersion >= 90 && fa.ptxVersion >= 90) {
@@ -2515,7 +2527,11 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
             }();
             if (env_min_t == 0) return 0;
             if constexpr (kVerifyMaxT < 16) {
+#ifdef STRATA_RTX30_CUDA
+                if (env_min_t < 0 && strata::core::rtx30_q4_request().mode == 0) return 0;
+#else  // not STRATA_RTX30_CUDA: the base text
                 if (env_min_t < 0) return 0;
+#endif  // STRATA_RTX30_CUDA
             }
             static std::atomic<int> cache[64]{};   // 0 = uncached, otherwise (min_t + 1)
             int dev = 0;
@@ -2533,6 +2549,11 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
                     (void) cudaGetLastError();
                 } else if (env_min_t > 0) {
                     resolved = env_min_t;
+#ifdef STRATA_RTX30_CUDA
+                } else if (strata::core::rtx30_q4_active(dev) &&
+                           strata::core::rtx30_q4_env_sub("STRATA_RTX30_Q4_GDN_BV8", false)) {
+                    resolved = 2;
+#endif  // STRATA_RTX30_CUDA
                 } else if constexpr (kVerifyMaxT >= 16) {
                     if (!strata::qwen_defaults_026() && strata::sm120_series() &&
                         fa.binaryVersion >= 90 && fa.ptxVersion >= 90) {

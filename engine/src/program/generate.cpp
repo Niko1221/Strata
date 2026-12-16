@@ -223,6 +223,12 @@
 
 #include <cuda_runtime.h>
 #include "strata/core/nv8211.hpp"
+#ifdef STRATA_RTX30_CUDA
+#include "strata/core/rtx30_q4.hpp"
+#include "strata/core/rtx30_firstuse.hpp"
+#include "strata/core/rtx30_q4_draft.hpp"
+#include "strata/core/rtx30_serving_policy.hpp"
+#endif  // STRATA_RTX30_CUDA
 // REVIEW-NV M3: the engine's main card takes the #8211 drafting / batching defaults (a CUDA card of the strata/core/nv8211.hpp table).  Set once at
 // start; false on HIP, Metal and SYCL, which keep the 0.1.75.1 defaults (STRATA_SUFFIX_SHADOW, STRATA_BATCH_WIDE_DF2, STRATA_BATCH_ASYNC_COMMIT,
 // STRATA_SOLO_DF2_DEFER, the pipelined-groups MTP rows and the suffix index; each switch still wins in both directions).
@@ -475,6 +481,73 @@ static bool q4s_layout() {
     return false;
 #endif
 }
+
+#if defined(STRATA_USE_HIP) && defined(STRATA_HAVE_Q4S)
+// AMD-ONE: the R9700 EXACT default (STRATA_R9700_Q4 unset, r9700_q4.hpp) gives the stock path's greedy ids and was measured
+// slower on the Q4S route (a .strata tier's experts: the pack's native_experts.txt has 'sk' lines): Ultra on the R9700, decode
+// x0.955 / 0.851 / 0.903 at 0 / 4K / 16K tokens of context, prompt even.  On that route the unset default is the stock path
+// (the same answers); a switch the user set (STRATA_R9700_Q4 or STRATA_R9700_Q4_EXACT) is kept.  Called before any engine
+// code reads the switch (r9700_q4_request caches it).
+static void r9700_exact_default_off_on_q4s(const std::string& pack) {
+    if (pack.empty()) return;
+    const char* q = std::getenv("STRATA_R9700_Q4");
+    const char* ex = std::getenv("STRATA_R9700_Q4_EXACT");
+    if ((q != nullptr && q[0] != '\0') || (ex != nullptr && ex[0] != '\0')) return;
+    std::ifstream in(std::filesystem::path(pack) / "native_experts.txt");
+    if (!in) return;
+    std::string line;
+    bool sk = false;
+    while (std::getline(in, line)) {
+        if (line.size() >= 3 && line[0] == 's' && line[1] == 'k' && (line[2] == ' ' || line[2] == '\t')) { sk = true; break; }
+    }
+    if (!sk) return;
+#if defined(_WIN32)
+    _putenv_s("STRATA_R9700_Q4", "0");
+#else
+    setenv("STRATA_R9700_Q4", "0", 0);
+#endif
+}
+
+// AMD-ONE: the Q4S prompt experts run on the gfx11 / gfx12 WMMA tile (q4s_expert_hip_wmma.inc), whose sums are not bit-identical
+// to the CPU pool's exact Q4S rows.  The CPU prefill share hands the CPU a timing-dependent part of the experts, so with the
+// share on, the same prompt can give different answers from run to run (RX 7900 XT: 34 of 36 prompts repeated, 36 of 36 with
+// the share off); with the tile on, the share was also worth nothing (7900 / R9700 / Strix Halo: prompt x0.98-1.01, decode
+// x1.00-1.02 with it off).  So on that route the share's "auto" (the Control's value) means off; an explicit value, or the
+// tile turned off (STRATA_Q4S_WMMA=0, STRATA_Q4S_EXACT=1), keeps the share as before.
+static bool q4s_pack_has_sk(const std::string& pack) {
+    if (pack.empty()) return false;
+    std::ifstream in(std::filesystem::path(pack) / "native_experts.txt");
+    if (!in) return false;
+    std::string line;
+    while (std::getline(in, line))
+        if (line.size() >= 3 && line[0] == 's' && line[1] == 'k' && (line[2] == ' ' || line[2] == '\t')) return true;
+    return false;
+}
+static void q4s_wmma_share_auto_off(const std::string& pack) {
+    const char* sh = std::getenv("STRATA_PREFILL_CPU_SHARE");
+    if (sh == nullptr || std::strcmp(sh, "auto") != 0) return;
+    const char* wm = std::getenv("STRATA_Q4S_WMMA");
+    const char* ex = std::getenv("STRATA_Q4S_EXACT");
+    if ((wm != nullptr && wm[0] == '0') || (ex != nullptr && ex[0] != '\0' && ex[0] != '0')) return;
+    if (!q4s_pack_has_sk(pack)) return;
+    int n = 0;
+    if (cudaGetDeviceCount(&n) != cudaSuccess) { (void) cudaGetLastError(); return; }
+    bool wmma = false;
+    for (int d = 0; d < n && !wmma; ++d) {
+        cudaDeviceProp p{};
+        if (cudaGetDeviceProperties(&p, d) != cudaSuccess) { (void) cudaGetLastError(); continue; }
+        wmma = strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName) || strata::kernels::gfx_arch_is_gfx12_wmma(p.gcnArchName);
+    }
+    if (!wmma) return;
+#if defined(_WIN32)
+    _putenv_s("STRATA_PREFILL_CPU_SHARE", "0");
+#else
+    setenv("STRATA_PREFILL_CPU_SHARE", "0", 1);
+#endif
+    std::fprintf(stderr, "strata: the Q4S prompt experts run on the WMMA tile: STRATA_PREFILL_CPU_SHARE=auto keeps the CPU prefill share "
+                         "off, so a prompt repeats its answer (an explicit value, or STRATA_Q4S_WMMA=0, keeps the share)\n");
+}
+#endif
 
 // May a start short of VRAM be moved off the GPU (strata/core/spill_gate.hpp)?  A discrete card only: not Metal, not an integrated GPU (Strix Halo and the other APUs share the host's RAM).
 static bool spill_discrete_gpu() {
@@ -4082,6 +4155,14 @@ int main(int argc, char** argv) {
         if (!kp.empty() && std::getenv("STRATA_TRACE") != nullptr) std::fprintf(stderr, "strata trace: ROCM_KPACK_PATH=%s\n", kp.c_str());
     }
 #endif
+#ifdef STRATA_RTX30_CUDA
+    // Opt-in sm_86 PR 2 (STRATA_RTX30_Q4=1 / _EXACT=1, off by default): use CUDA_MODULE_LOADING=LAZY before context
+    // creation to reclaim ~259-307 MiB of unused kernel VRAM (+127-151 resident experts on UD-Q4_K_XL).
+    const bool rtx30_lazy_mod = strata::core::rtx30_apply_lazy_module_loading();
+    if (rtx30_lazy_mod) {
+        std::fprintf(stderr, "strata: STRATA_RTX30_Q4: setting CUDA_MODULE_LOADING=LAZY (explicit CUDA_MODULE_LOADING or STRATA_RTX30_LAZY_MODULES=0 overrides)\n");
+    }
+#endif  // STRATA_RTX30_CUDA
     // Load every CUDA kernel when the context is created, before the expert cache takes the free VRAM — EXCEPT when
     // running on sm_70 (V100 / Titan V) through the volta-forever libcuda shim, where EAGER forces multi-minute JIT
     // translation of unused sm_80+/sm_90+/sm_120 kernels (volta_forever.hpp switches the default to LAZY).
@@ -4854,9 +4935,23 @@ int main(int argc, char** argv) {
                              "on Windows HIP (RX 7900 XTX: the commit charge jumped ~70 GB, exit code 0xC0000409, "
                              "#1630); 7500 and below were stable. Kept as asked; a bare --prefill auto stops at %lld\n",
                      o.prefill_cap_warn.c_str(), (long long) strata::platform::host_limits::kWinHipAutoChunkCap);
+#if defined(STRATA_USE_HIP) && defined(STRATA_HAVE_Q4S)
+    r9700_exact_default_off_on_q4s(o.pack);   // AMD-ONE: before the first read of STRATA_R9700_Q4 (the next line)
+    q4s_wmma_share_auto_off(o.pack);          // AMD-ONE: before the prefill reads STRATA_PREFILL_CPU_SHARE
+#endif
+#ifdef STRATA_RTX30_CUDA
+    strata::spec::SuffixDrafter::set_v2_default(strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_SUFFIX", true) ||
+                                                 strata::core::rtx30_q4_feature_fast("STRATA_RTX30_Q4_SUFFIX", true));   // REVIEW-NV M3: the released suffix index unless R9700 / RTX30 or the main card takes the #8211 defaults (below)
+#else  // not STRATA_RTX30_CUDA: the base text
     strata::spec::SuffixDrafter::set_v2_default(strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_SUFFIX", true));   // REVIEW-NV M3: the released suffix index unless R9700 or the main card takes the #8211 defaults (below)
+#endif  // STRATA_RTX30_CUDA
     strata::spec::SuffixDrafter::set_v3_default(false);
+#ifdef STRATA_RTX30_CUDA
+    strata::spec::SuffixDrafter::set_sam_default(strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_SAM", true) ||
+                                                 strata::core::rtx30_q4_feature_fast("STRATA_RTX30_Q4_SAM", true));     // 128K Incremental SAM (off unless STRATA_R9700_Q4=1 or STRATA_RTX30_Q4=1 fast)
+#else  // not STRATA_RTX30_CUDA: the base text
     strata::spec::SuffixDrafter::set_sam_default(strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_SAM", true));     // R9700 Addition 3: 128K Incremental SAM (off unless STRATA_R9700_Q4=1)
+#endif  // STRATA_RTX30_CUDA
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
     // the start-up line about K-quant experts: the default is set here (before any engine code reads its switches), the line is printed once the expert layout is
     // loaded and only when the loaded set has K-quant experts (strata::core::nv_kq_line_wanted), so a model without them says nothing untrue
@@ -6981,6 +7076,47 @@ int main(int argc, char** argv) {
         }
     } conc_worker;
     conc_worker.device = primary_device;
+#ifdef STRATA_RTX30_CUDA
+    // PR 12/13/14 (STRATA_RTX30_Q4 / _EXACT on discrete sm_86, OFF by default):
+    // Enable validated 0-ULP serving defaults (direct D2D slot copy + batchsync, slim slots, Shared KV CoW,
+    // concurrent read + disjoint Green Contexts with min_tokens=64, and DF2 active-slot cap >4) while honoring
+    // every explicit user environment override.
+    if (strata::core::rtx30_q4_active(primary_device) && o.serve && o.batch >= 2 && o.layer_split.empty()) {
+        auto set_rtx30_dflt = [](const char* k, const char* v) {
+#if defined(_WIN32)
+            if (std::getenv(k) == nullptr) _putenv_s(k, v);
+#else
+            setenv(k, v, 0);
+#endif
+        };
+        if (strata::core::rtx30_q4_feature_exact("STRATA_RTX30_Q4_SLOT_DIRECT", true)) {
+            set_rtx30_dflt("STRATA_SLOT_COPY_DIRECT", "1");
+            set_rtx30_dflt("STRATA_SLOT_COPY_BATCHSYNC", "1");
+            set_rtx30_dflt("STRATA_SLOT_SLIM", "1");
+        }
+        if (o.kv_resident <= 0 && strata::core::rtx30_q4_feature_exact("STRATA_RTX30_Q4_SHARED_KV", true)) {
+            set_rtx30_dflt("STRATA_SHARED_KV_POOL", "1");
+            set_rtx30_dflt("STRATA_PREFIX_COW", "1");
+        }
+        if (o.no_prefill_borrow && strata::core::rtx30_q4_feature_exact("STRATA_RTX30_Q4_GREEN_SERVE", true)) {
+            const auto card = strata::core::rtx30_q4_card_info(primary_device);
+            const int pf_sms = strata::core::rtx30_default_green_prefill_sms(card.sm_count, card.vram_bytes);
+            set_rtx30_dflt("STRATA_BATCH_CONCURRENT_READ", "1");
+            if (pf_sms > 0) {
+                char sm_buf[16];
+                std::snprintf(sm_buf, sizeof sm_buf, "%d", pf_sms);
+                set_rtx30_dflt("STRATA_GREEN_PREFILL_SMS", sm_buf);
+                set_rtx30_dflt("STRATA_GREEN_PREFILL_MIN_TOKENS", "64");
+            }
+        }
+        if (o.batch > 4 && strata::core::rtx30_q4_feature_exact("STRATA_RTX30_Q4_DF2_CAP", true)) {
+            set_rtx30_dflt("STRATA_DF2_MAX_ACTIVE_SLOTS", "4");
+        }
+        std::fprintf(stderr,
+                     "strata batch: STRATA_RTX30_Q4 serving policy active on CUDA%d (mode=%s, batch=%d, exact-safe PR12/13/14 defaults applied)\n",
+                     primary_device, strata::core::rtx30_q4_fast(primary_device) ? "fast" : "exact", o.batch);
+    }
+#endif  // STRATA_RTX30_CUDA
     const bool conc1 = [] {
         const char* v = std::getenv("STRATA_BATCH_CONCURRENT_READ");
         return v != nullptr && std::atoi(v) != 0;
@@ -7180,8 +7316,14 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_Q4S)
                 if (elay.sk) {
                     experts_ram = elay.total;
+#ifdef STRATA_RTX30_CUDA
+                    // Q4S (.strata): keep --ple-gguf pinned to SSD (--ple-io direct default) unless explicitly asked
+                    // or under STRATA_RTX30_Q4=1 (exact or fast: bit-identical, saves ~3s on 32K prefill when RAM fits).
+                    if (!(auto_ram && std::string(auto_ram) == "1") && !strata::core::rtx30_q4_active()) allowed = false;
+#else  // not STRATA_RTX30_CUDA: the base text
                     // Q4S (.strata): keep --ple-gguf pinned to SSD (--ple-io direct default) unless explicitly asked.
                     if (!(auto_ram && std::string(auto_ram) == "1")) allowed = false;
+#endif  // STRATA_RTX30_CUDA
                 } else {
                     for (int64_t l = 0; l < elay.n_layers; ++l)
                         experts_ram += elay.blob_bytes(l) * (uint64_t) elay.n_expert;
@@ -9952,7 +10094,19 @@ int main(int argc, char** argv) {
         }
         // Pre-warm cuBLAS BF16 & FP16 modules on a background thread while the expert arena loads
         // (eliminates ~210-490 ms of cold layer-0 cuBLAS load latency on the first prompt; STRATA_PREFILL_WARM=0 skips).
+#ifdef STRATA_RTX30_CUDA
+        // Under STRATA_RTX30_Q4 on validated sm_86, run synchronously BEFORE arena cudaHostRegister to avoid 9-19 s
+        // CUDA driver-lock contention between cublasCreate/GemmEx and 20 GiB host page pinning.
+        if (named) {
+            if (strata::core::rtx30_sync_gemm_warmup_on(dev)) {
+                strata::prefill::warm_gemm_libraries(dev);
+            } else {
+                g_warm_thr = std::thread([dev] { strata::prefill::warm_gemm_libraries(dev); });
+            }
+        }
+#else  // not STRATA_RTX30_CUDA: the base text
         if (named) g_warm_thr = std::thread([dev] { strata::prefill::warm_gemm_libraries(dev); });
+#endif  // STRATA_RTX30_CUDA
 #endif
 #endif
         const std::string e = strata::core::device_code_error();
@@ -10699,7 +10853,14 @@ int main(int argc, char** argv) {
         // verify buffers, CUDA graph captures) came out of the reserve, so a card ended under the reserve it was asked
         // to keep. On Windows WDDM discrete GPUs, price kWddmLateAllocMib (384 MiB) so post-load free VRAM stays above
         // the WDDM floor after all late allocations and graph captures.
+#ifdef STRATA_RTX30_CUDA
+        int rtx30_cur_dev = 0;
+        if (cudaGetDevice(&rtx30_cur_dev) != cudaSuccess) { (void) cudaGetLastError(); rtx30_cur_dev = 0; }
+        const int64_t rtx30_lazy_headroom = strata::core::rtx30_lazy_module_headroom_mib(rtx30_cur_dev, rtx30_lazy_mod);
+        const int64_t late_mib = strata::core::wddm_late_alloc_mib(wddm_discrete, strata::qwen_defaults_026(), strata::core::kLateAllocMib) + rtx30_lazy_headroom;
+#else  // not STRATA_RTX30_CUDA: the base text
         const int64_t late_mib = strata::core::wddm_late_alloc_mib(wddm_discrete, strata::qwen_defaults_026(), strata::core::kLateAllocMib);
+#endif  // STRATA_RTX30_CUDA
         strata::core::AutoCacheSlots auto_slots = strata::core::auto_cache_slots(
             (int64_t) free_b, reserve, blob, min_slots, late_mib);
         post_cache_late_b = auto_slots.late_priced ? (late_mib << 20) : 0;
@@ -14808,9 +14969,65 @@ int main(int argc, char** argv) {
                 const char* le = std::getenv("STRATA_PREFILL_LAYER_MAJOR");
                 // STRATA_PF_FUSED "set by the user": a build without MMQ puts STRATA_PF_FUSED=1 into the environment itself before main (prefill.cpp, own_only_switches.hpp),
                 // which is not a choice of the user's and must not switch the rule off; a value that was in the environment before that stays theirs
+#ifdef STRATA_RTX30_CUDA
+                const bool fe_user = strata::prefill::own_only_user_named("STRATA_PF_FUSED", fe);
+                const bool le_user = le != nullptr && le[0] != '\0';
+                const bool rtx30_fast_pf = !pf_small_hip && strata::core::rtx30_q4_fast() &&
+                                           strata::core::rtx30_q4_env_sub("STRATA_RTX30_Q4_LM", true);
+                // PR 8 (STRATA_RTX30_Q4=1 on sm_86): Blackwell's kSmallCardChunkBelow=8192 rule hurts 8 GB Ampere cards
+                // (3060 Ti / 3070 / 3070 Ti: chunk 5376..6912 drops 16K PPTS by -23%..-38%) because Ampere chunk-major
+                // fused + 512-slot ring already hides PCIe streaming behind compute (wait_copy <= 0.2%) at chunk >= 4096.
+                // On sm_86, keep chunk-major fused for chunk >= 4096 and enable our fixed borrow-tail R-in-VRAM layer-major
+                // ONLY below kRtx30SmallCardChunkBelow (default 4096, e.g., 6 GB RTX 3050 / heavy spill).
+                const int64_t rtx30_lm_below = std::max<int64_t>(512, strata::core::rtx30_q4_env_int("STRATA_RTX30_Q4_LM_BELOW", 4096));
+                const bool rtx30_keep_fused = rtx30_fast_pf && !strata::qwen_defaults_026() &&
+                                              strata::kernels::cpu::expert_layout().native && !fe_user && !le_user &&
+                                              chunk >= rtx30_lm_below && chunk < strata::kSmallCardChunkBelow;
+                const bool rtx30_spilling_lm = rtx30_fast_pf && !strata::qwen_defaults_026() &&
+                                               strata::kernels::cpu::expert_layout().native && !fe_user && !le_user &&
+                                               chunk < rtx30_lm_below;
+                if (rtx30_keep_fused) {
+                    // On 8 GB cards (e.g. 3070 XL), chunk==4096 splits a 4K+template prompt (~4102 tok) into
+                    // 2x2051 chunks (2x expert PCIe streaming). Relaxing the ring from 512 to 256 frees ~500 MiB
+                    // so 4608 tokens fit in 1 single chunk while keeping 100% PCIe overlap.
+                    if (chunk == 4096 && strata::prefill::Prefill::ring_bytes_enabled() &&
+                        !(std::getenv("STRATA_PREFILL_RING") && std::getenv("STRATA_PREFILL_RING")[0] != '\0')) {
+                        const int64_t r256_room = ring_room(4608, nullptr, 256);
+                        if (r256_room >= 256) {
+                            strata::prefill::Prefill::set_ring_budget((int) r256_room, 0);
+                            if (fits(4608, true, nullptr)) chunk = 4608;
+                            else strata::prefill::Prefill::set_ring_budget(0, 0);
+                        }
+                    }
+                    std::fprintf(stderr, "strata serve: rtx30_q4 prefill: chunk %lld >= %lld on sm_86 -> keeping chunk-major fused layout + ring "
+                                         "(skipping Blackwell <8192 small-card layer-major cliff)\n",
+                                 (long long) chunk, (long long) rtx30_lm_below);
+                } else if (rtx30_spilling_lm) {
+                    const int64_t chunk_default = chunk;
+                    strata::prefill::pf_fused_override().store(strata::prefill::kPfFusedKernelsOnly);
+                    strata::prefill::Prefill::set_rtx30_lm_auto(true);
+                    chunk = scan(nullptr);
+#if defined(STRATA_PREFILL_FUSED) && !defined(STRATA_PREFILL_MMQ)
+                    pf_small_taken = chunk > 0;
+#endif
+                    if (chunk <= 0) {
+                        strata::prefill::pf_fused_override().store(-1);
+                        strata::prefill::Prefill::set_rtx30_lm_auto(false);
+                        chunk = scan(nullptr);
+                    } else {
+                        std::fprintf(stderr, "strata serve: rtx30_q4 ultra-small prefill: default chunk %lld < %lld -> "
+                                             "kPfFusedKernelsOnly + auto layer-major (chunk %lld tokens, super-chunk R in borrow tail)\n",
+                                     (long long) chunk_default, (long long) rtx30_lm_below, (long long) chunk);
+                    }
+                } else {
+#endif  // STRATA_RTX30_CUDA
                 const strata::SmallCardPromptPath pp = strata::small_card_prompt_path(
                     chunk, pf_small_hip, 1, strata::kernels::cpu::expert_layout().native, strata::qwen_defaults_026(),
+#ifdef STRATA_RTX30_CUDA
+                    fe_user, le_user);
+#else  // not STRATA_RTX30_CUDA: the base text
                     strata::prefill::own_only_user_named("STRATA_PF_FUSED", fe), le != nullptr && le[0] != '\0');
+#endif  // STRATA_RTX30_CUDA
                 if (pp.any()) {
                     const int64_t chunk_default = chunk;
                     // MMQ's buffer layout (so the layer-major walk runs); the native fused kernels still run in the walk's groups and the streamed chunks
@@ -14846,6 +15063,9 @@ int main(int argc, char** argv) {
                                  (long long) chunk_default, (long long) strata::kSmallCardChunkBelow,
                                  pp.layer_major ? " and, from two chunks, the layer-major walk" : "", (long long) chunk);
                 }
+#ifdef STRATA_RTX30_CUDA
+                }
+#endif  // STRATA_RTX30_CUDA
             }
             // #448: a small card in a layer split caps every stage's chunk (an RTX 3080's 512-slot cache held a
             // 32 GB card's split to 512 tokens: prompts 6.2x slower, decode the same).  Named when it bites, so the
@@ -15926,14 +16146,32 @@ int main(int argc, char** argv) {
             const char* ue_srv = std::getenv("STRATA_UBTREE");
             const bool ubtree_want = (ue_srv != nullptr && ue_srv[0] != '\0')
                 ? (std::atoi(ue_srv) > 0)
+#ifdef STRATA_RTX30_CUDA
+                : (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_TREE", true) ||
+                   strata::core::rtx30_q4_feature_exact("STRATA_RTX30_Q4_TREE", false));
+#else  // not STRATA_RTX30_CUDA: the base text
                 : strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_TREE", true);
+#endif  // STRATA_RTX30_CUDA
             if (ubtree_want && !multi_gpu && n_stages == 1 && ple_tree_ok) {
+#ifdef STRATA_RTX30_CUDA
+                if ((strata::core::r9700_q4_draft_active() && o.spec > 8) ||
+                    strata::core::rtx30_q4_feature_exact("STRATA_RTX30_Q4_TREE", false)) {
+#else  // not STRATA_RTX30_CUDA: the base text
                 if (strata::core::r9700_q4_draft_active() && o.spec > 8) {
+#endif  // STRATA_RTX30_CUDA
                     df2.set_tree16_mode(true, true);
+#ifdef STRATA_RTX30_CUDA
+                    std::fprintf(stderr, "strata serve: Hybrid Tree%d active (Bayes-optimal T<=%d DFlash2 + multi-node spine suffix + 0-ULP QSA/GDN)\n", std::min<int>(strata::spec::TreePlan16::kMaxT, strata::kernels::kWindowMaxT), std::min<int>(strata::spec::TreePlan16::kMaxT, strata::kernels::kWindowMaxT));
+#else  // not STRATA_RTX30_CUDA: the base text
                     std::fprintf(stderr, "strata serve: R9700 Hybrid Tree%d active (Bayes-optimal T<=%d DFlash2 + multi-node spine suffix + 0-ULP QSA/GDN)\n", std::min<int>(strata::spec::TreePlan16::kMaxT, strata::kernels::kWindowMaxT), std::min<int>(strata::spec::TreePlan16::kMaxT, strata::kernels::kWindowMaxT));
+#endif  // STRATA_RTX30_CUDA
                 } else {
                     df2.set_tree_mode(true, true);
+#ifdef STRATA_RTX30_CUDA
+                    std::fprintf(stderr, "strata serve: UBTree active (zero-retrain T<=8 Bayes-optimal DFlash2 tree + 0-ULP DFS GDN)\n");
+#else  // not STRATA_RTX30_CUDA: the base text
                     std::fprintf(stderr, "strata serve: R9700 UBTree active (zero-retrain T<=8 Bayes-optimal DFlash2 tree + 0-ULP DFS GDN)\n");
+#endif  // STRATA_RTX30_CUDA
                 }
                 serve_ubtree_ready = true;
             }
@@ -17352,6 +17590,19 @@ int main(int argc, char** argv) {
         drive.d.pcie_num = std::max(0, std::min(256, (int) (o.pcie_frac * 256.0 + 0.5)));
         const bool all_experts_resident = !host_res.empty() &&
             std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; });
+#ifdef STRATA_RTX30_CUDA
+        if (!all_experts_resident && o.pcie_frac_auto && !pcie_given &&
+            strata::core::rtx30_q4_feature_fast("STRATA_RTX30_Q4_SPILL_PCIE_FLOOR", true) &&
+            !strata::core::rtx30_q4_resident_card()) {
+            const char* af_e = std::getenv("STRATA_ADAPT_FETCH");
+            const bool af2 = (af_e != nullptr && std::atoi(af_e) == 2);
+            if (af2 && o.pcie_frac < 0.50) {
+                std::fprintf(stderr, "strata serve: STRATA_RTX30_Q4 spilling PCIe floor %.2f -> 0.50 (accelerates STRATA_ADAPT_FETCH=2 VRAM admission)\n", o.pcie_frac);
+                o.pcie_frac = 0.50;
+                drive.d.pcie_num = std::max(0, std::min(256, (int) (o.pcie_frac * 256.0 + 0.5)));
+            }
+        }
+#endif  // STRATA_RTX30_CUDA
         // STRATA_ROUTE_TAIL_SKIP: OFF BY DEFAULT on every backend (owner decision 2026-11-19, engine 0.1.63; 0.1.42 to 0.1.62 set rank 7 here on CUDA and on
         // HIP gfx1200/gfx1201 where it applied, and users reported lower quality).  A missed expert that every token of a verify window routes at the rank or
         // lower is neither copied nor computed; STRATA_ROUTE_TAIL_SKIP=7 turns it on (KL 0.0126 against exact routing, decode x1.24 to x1.29 on UD-Q4_K_XL, RTX
@@ -19445,6 +19696,9 @@ int main(int argc, char** argv) {
             bool w_lk = false;
             int64_t rounds = 0;            ///< its windows since the admission (the first has no round time)
             Clock::time_point t_round;     ///< its last verdict
+#ifdef STRATA_RTX30_CUDA
+            Clock::time_point rtx30_last_pick{};  ///< STRATA_RTX30_Q4: last admitted decode window timestamp (oldest-ready fairness)
+#endif  // STRATA_RTX30_CUDA
             uint64_t caps = 0;             ///< Verifier::graphs_made() then (a round across a capture is not timed)
             int64_t p = 0;                 ///< its position
             int64_t produced = 0, max_new = 0;
@@ -20367,6 +20621,54 @@ int main(int argc, char** argv) {
             }
             // When all active slots fit in one window, always pack in canonical ascending slot order (0, 1, ...) so CUDA graphs are reused 100%!
             const size_t saved_next_slot = next_slot;
+#ifdef STRATA_RTX30_CUDA
+            static const bool rtx30_fair_on =
+                strata::core::rtx30_q4_active(primary_device) &&
+                strata::core::rtx30_q4_feature_exact("STRATA_RTX30_Q4_SERVE_FAIR", true);
+            if (rtx30_fair_on) {
+                static const double rtx30_gap_ms =
+                    (double) std::max(5, strata::core::rtx30_q4_env_int("STRATA_RTX30_Q4_GAP_BUDGET_MS", 35));
+                const auto now_tp = Clock::now();
+                const double now_ms = std::chrono::duration<double, std::milli>(now_tp.time_since_epoch()).count();
+                std::vector<strata::core::WriterSlotDemand> demands;
+                demands.reserve(bs.size());
+                for (size_t b = 0; b < bs.size(); ++b) {
+                    const BSlot& q = bs[b];
+                    if (!q.active) continue;
+                    const auto last_tp = (q.rtx30_last_pick > q.t0) ? q.rtx30_last_pick : q.t0;
+                    const double last_ms = std::chrono::duration<double, std::milli>(last_tp.time_since_epoch()).count();
+                    const int want = skv_no_drafts ? 0
+                        : batch_df2 ? (b < (size_t) (sizeof df2_extra / sizeof df2_extra[0]) ? df2_extra[b] : 0)
+                        : (batch_mtp && q.draft_ready) ? 1 : 0;
+                    demands.push_back({(int) b, true, last_ms, want});
+                }
+                const auto wplan = strata::core::plan_rtx30_writer_window(
+                    demands, win_cap, now_ms, rtx30_gap_ms, in_conc_prompt_read || in_prompt_read);
+                for (const auto& pk : wplan.picks) {
+                    const int b = pk.slot;
+                    const int extra = pk.extra_rows;
+                    BSlot& q = bs[(size_t) b];
+                    q.rtx30_last_pick = now_tp;
+                    if (extra && batch_mtp && !q.draft_ready && !batch_df2) {
+                        err = "batch MTP: a live slot has no draft";
+                        return false;
+                    }
+                    first[A] = S;
+                    nrow[A] = 1 + extra;
+                    active[A++] = b;
+                    rows[S] = b;
+                    tok[S] = q.x;
+                    pos[S] = q.p;
+                    ++S;
+                    for (int j = 0; j < extra; ++j) {
+                        rows[S] = b;
+                        tok[S] = q.draft[(size_t) j];
+                        pos[S] = q.p + 1 + j;
+                        ++S;
+                    }
+                }
+            } else {
+#endif  // STRATA_RTX30_CUDA
             const size_t start_slot = strata::program::batch_groups::df2_canonical_slot_order(
                 batch_df2, batch_wide_df2, df2_backoff, nact_all, win_cap) ? 0 : next_slot;
             for (size_t offset = 0; offset < bs.size(); ++offset) {
@@ -20396,6 +20698,9 @@ int main(int argc, char** argv) {
                 }
             }
             if ((batch_mtp || bs.size() > (size_t) win_cap) && A > 0) next_slot = ((size_t) active[A - 1] + 1) % bs.size();
+#ifdef STRATA_RTX30_CUDA
+            }
+#endif  // STRATA_RTX30_CUDA
             if (S == 0) return true;
             if (slot_kv_elastic && !in_prompt_read) {
                 for (int a = 0; a < A; ++a) {
@@ -25070,8 +25375,16 @@ int main(int argc, char** argv) {
                     if (!p.lent.empty()) {
                         // its current loan already covers this: the chunk, and (a fused layout) the tail the segment's last
                         // chunk needs when it is read in the loan's own chunks
+#ifdef STRATA_RTX30_CUDA
+                        const bool rtx30_need_relend = Prefill::rtx30_lm_auto() && p.cache == &xcache &&
+                                                       (tokens > p.lent_chunk || tokens >= 8192) &&
+                                                       !p.sp->lm_borrow_fits(std::min<int64_t>(32768, ((tokens + p.lent_chunk - 1) / std::max<int64_t>(p.lent_chunk, 1)) * p.lent_chunk), p.lent_chunk);
+                        if (!rtx30_need_relend && (tail_ok && !dbg_tail_noreuse ? lr::reuse_ok(want, tokens, p.lent_chunk, p.sp->tail_room(), floor_t)
+                                                                                : want <= p.lent_chunk)) continue;
+#else  // not STRATA_RTX30_CUDA: the base text
                         if (tail_ok && !dbg_tail_noreuse ? lr::reuse_ok(want, tokens, p.lent_chunk, p.sp->tail_room(), floor_t)
                                                          : want <= p.lent_chunk) continue;
+#endif  // STRATA_RTX30_CUDA
                         // ONLY this participant's loan goes back: `refill` would return the other participants'
                         // loans too, and their buffers are still laid out in their caches - marking those slots
                         // resident again would hand the next window a prompt buffer in place of an expert
@@ -25101,6 +25414,28 @@ int main(int argc, char** argv) {
                         const int64_t lendable = kvg.slot_borrow && p.cache == &xcache
                                                      ? (int64_t) p.cache->slots() - kvg.top
                                                      : (int64_t) p.cache->slots() - (int64_t) g_lend_keep;
+#ifdef STRATA_RTX30_CUDA
+                        // PR 8 (STRATA_RTX30_Q4=1): on spilling sm_86 cards, for multi-chunk prompts (tokens > want_p or >= 8192),
+                        // use a compact sub-chunk T (2048 -> 1024) and reserve the layer-major super-chunk S (with R in VRAM)
+                        // directly inside the lent expert-cache arena so expert streaming drops to 1 pass and R_host traffic = 0.
+                        if (Prefill::rtx30_lm_auto() && p.cache == &xcache && pf_parts.size() == 1 && (tokens > want_p || tokens >= 8192)) {
+                            const int lm_t_env = strata::core::rtx30_q4_env_int("STRATA_RTX30_Q4_LM_T", 2048);
+                            const int64_t lm_t_cap = std::min<int64_t>(std::max<int64_t>(512, lm_t_env), p.sp->chunk_max());
+                            for (int64_t try_t : {lm_t_cap, (int64_t) 2048, (int64_t) 1024}) {
+                                if (try_t <= 0 || try_t > p.sp->chunk_max() || tokens < 2 * try_t) continue;
+                                const int64_t try_s = std::min<int64_t>(32768, ((tokens + try_t - 1) / try_t) * try_t);
+                                const uint64_t base_b = Prefill::bytes_needed(g, *p.ses, try_t, srcp != nullptr, -1);
+                                const uint64_t lm_b = Prefill::lm_device_bytes(try_s, try_t, /*r_dev=*/true, /*fused_act=*/true);
+                                const int64_t need_lm = cache_slots_for(*p.cache, base_b + lm_b);
+                                if (need_lm > 0 && need_lm <= lendable) {
+                                    want_p = try_t;
+                                    tail_p = -1;
+                                    need_p = need_lm;
+                                    break;
+                                }
+                            }
+                        }
+#endif  // STRATA_RTX30_CUDA
                         int64_t want_cut = want;   // the chunk this request asked for (the equal one when keep_equal took it)
 #if defined(STRATA_PREFILL_FUSED) && !defined(STRATA_PREFILL_MMQ)
                         if (pf_declined_eq > 0 && want == want_full) {
@@ -27418,7 +27753,12 @@ int main(int argc, char** argv) {
             int sam_skip_fail_streak = 0;
             int sam_skip_cooldown = 0;
             const bool srv_sam_fast_skip_on = req_df2 && o.suffix_draft > 0 && sfx.sam_mode() &&
+#ifdef STRATA_RTX30_CUDA
+                (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_SAM_FAST_SKIP", true) ||
+                 strata::core::rtx30_q4_feature_fast("STRATA_RTX30_Q4_SAM_FAST_SKIP", true));
+#else  // not STRATA_RTX30_CUDA: the base text
                 strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_SAM_FAST_SKIP", true);
+#endif  // STRATA_RTX30_CUDA
             int dfr_n = 0;
             int64_t dfr_pos = 0;
             int32_t dfr_anchor = 0;
@@ -27457,7 +27797,12 @@ int main(int argc, char** argv) {
                 return false;
 #else
                 const char* e = std::getenv("STRATA_SOLO_DF2_DEFER");
+#ifdef STRATA_RTX30_CUDA
+                return e != nullptr ? e[0] != '0' : (g_nv8211_main || strata::core::r9700_q4_draft_active() ||
+                                                     strata::core::rtx30_q4_feature_exact("STRATA_RTX30_Q4_DF2_DEFER", true));
+#else  // not STRATA_RTX30_CUDA: the base text
                 return e != nullptr ? e[0] != '0' : (g_nv8211_main || strata::core::r9700_q4_draft_active());
+#endif  // STRATA_RTX30_CUDA
 #endif
             }();
             int64_t solo_dfr_cnt = 0;
@@ -27484,8 +27829,21 @@ int main(int argc, char** argv) {
                                      strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_2BR", false);
             double srv_ub_ema_rate = 0.0;
             static thread_local strata::core::R9700LinearDinkelbach srv_dink;
+#ifdef STRATA_RTX30_CUDA
+            static thread_local strata::core::Rtx30SpecSelector srv_rtx30_ev(!strata::core::rtx30_q4_resident_card());
+#endif  // STRATA_RTX30_CUDA
             static thread_local strata::core::R9700BigramSuffix srv_bigram;
             const bool srv_dink_on = (req_df2 || srv_mtp_tree) && strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_DINK", true) && !o.draft_conf_set;
+#ifdef STRATA_RTX30_CUDA
+            const bool srv_rtx30_ev_on = (req_df2 || use_mtp) &&
+                ((!o.draft_conf_set && strata::core::rtx30_q4_feature_fast("STRATA_RTX30_Q4_SPEC_EV", true)) ||
+                 (strata::core::rtx30_q4_active() && std::getenv("STRATA_RTX30_Q4_SPEC_EV") != nullptr &&
+                  std::getenv("STRATA_RTX30_Q4_SPEC_EV")[0] == '1'));
+            int64_t rtx30_prev_exp_misses = drive.d.experts;
+            if (srv_rtx30_ev_on) {
+                srv_rtx30_ev.begin_request((int64_t) n_prompt, req_df2, !all_experts_resident && !strata::core::rtx30_q4_resident_card());
+            }
+#endif  // STRATA_RTX30_CUDA
             static const bool r97_trace = [] { const char* e = std::getenv("STRATA_R9700_Q4_DRAFT_TRACE"); return e && e[0] == '1'; }();
             int64_t tr_chain1 = 0, tr_chain2 = 0, tr_b1_d7_hit = 0, tr_b2_tok_acc = 0, tr_sfx_root = 0, tr_sfx_spine = 0;
             int64_t tr_sam_skip = 0, tr_sam_skip_acc = 0;
@@ -28215,10 +28573,26 @@ int main(int argc, char** argv) {
                     const int sx = policy.explore_window(T, std::min<int>(S_mtp, (int) drafts.size() + 1));
                     if (sx > 0 && p + sx <= o.max_context) { T = sx; win_forced = true; }
                 }
+#ifdef STRATA_RTX30_CUDA
+                // Online Empirical Dinkelbach / Expected-Value linear window optimizer (100% lossless)
+                if ((srv_dink_on || srv_rtx30_ev_on) && draft_on && !first_window && !merged && !from_sfx && !gated_proposal && chain_n == 0 && !win_forced) {
+#else  // not STRATA_RTX30_CUDA: the base text
                 // R9700 Online Empirical Dinkelbach linear/chained window optimizer (100% lossless)
                 if (srv_dink_on && draft_on && !first_window && !merged && !from_sfx && !gated_proposal && chain_n == 0 && !win_forced) {
+#endif  // STRATA_RTX30_CUDA
                     const int room_lin = (int) std::min<int64_t>(std::min<int>(S_mtp, (int) drafts.size() + 1), o.max_context - p);
+#ifdef STRATA_RTX30_CUDA
+                    if (room_lin >= 2) {
+                        if (srv_rtx30_ev_on) {
+                            srv_rtx30_ev.set_context(p);
+                            T = srv_rtx30_ev.choose_linear_T(dprob.data(), room_lin);
+                        } else {
+                            T = srv_dink.choose_T(dprob.data(), room_lin);
+                        }
+                    }
+#else  // not STRATA_RTX30_CUDA: the base text
                     if (room_lin >= 2) T = srv_dink.choose_T(dprob.data(), room_lin);
+#endif  // STRATA_RTX30_CUDA
                 }
                 bool srv_round_tree = false;
 #if defined(STRATA_HAVE_DFLASH2)
@@ -28227,13 +28601,25 @@ int main(int argc, char** argv) {
                     const bool tree16_on = srv_mtp_tree || df2.tree16_mode();
                     const int max_t_tree = tree16_on ? strata::spec::TreePlan16::kMaxT : strata::spec::TreePlan::kMaxT;
                     const int room_t = (int) std::min<int64_t>(std::min<int>(max_t_tree, S_mtp), o.max_context - p);
+#ifdef STRATA_RTX30_CUDA
+                    // Intra-window QSA block scoring in verify.cpp is 0-ULP exact up to 128K under STRATA_R9700_Q4 / STRATA_RTX30_Q4!
+                    const bool ub_all_ctx = strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_UB_ALL_CTX", true) ||
+                                            strata::core::rtx30_q4_tree_exact();
+#else  // not STRATA_RTX30_CUDA: the base text
                     // Intra-window QSA block scoring in verify.cpp is now 0-ULP exact up to 128K under STRATA_R9700_Q4!
                     const bool ub_all_ctx = strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_UB_ALL_CTX", true);
+#endif  // STRATA_RTX30_CUDA
                     const int64_t qsa_cap_srv = ub_all_ctx ? 0 : (int64_t) (g.idx_top_k + g.idx_block - 1);
                     const int tree_cap = strata::spec::ubtree_exact_qsa_cap(p, qsa_cap_srv, room_t);
                     if (tree_cap >= 2) {
                         // Graft 128K Incremental SAM (or v2 SuffixDrafter) matches onto TreePlan16/32 at zero GPU cost
+#ifdef STRATA_RTX30_CUDA
+                        const bool rtx30_sfx_graft = strata::core::rtx30_q4_feature_exact("STRATA_RTX30_Q4_SUFFIX_GRAFT", true);
+                        if (!sam_fast_skip_round && o.suffix_draft > 0 && tree16_on &&
+                            (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_SUFFIX_GRAFT", true) || rtx30_sfx_graft)) {
+#else  // not STRATA_RTX30_CUDA: the base text
                         if (!sam_fast_skip_round && o.suffix_draft > 0 && tree16_on && strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_SUFFIX_GRAFT", true)) {
+#endif  // STRATA_RTX30_CUDA
                             const int sfx_cap = std::min(strata::spec::TreePlan16::kMaxT - 1, S_look - 1);
                             if (sfx.sam_mode()) {
                                 strata::spec::SamProposal root_sam{};
@@ -28256,7 +28642,11 @@ int main(int argc, char** argv) {
                                     }
                                 }
                                 // Multi-node neural spine & fork O(1) SAM propose_after_sam() across top-8 high-reach prefixes!
+#ifdef STRATA_RTX30_CUDA
+                                if (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_SPINE_SUFFIX", true) || rtx30_sfx_graft) {
+#else  // not STRATA_RTX30_CUDA: the base text
                                 if (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_SPINE_SUFFIX", true)) {
+#endif  // STRATA_RTX30_CUDA
                                     struct SpineProbe { int32_t toks[16]; int len; };
                                     SpineProbe probes[8];
                                     int n_probes = 0;
@@ -28358,9 +28748,21 @@ int main(int argc, char** argv) {
                                 }
                             }
                         }
+#ifdef STRATA_RTX30_CUDA
+                        const double tree_draft_saved = sam_fast_skip_round ? (df2.sparse_kv_enabled() ? 1.48 : 1.05) : 0.0;
+                        if (srv_rtx30_ev_on) srv_rtx30_ev.set_context(p);
+                        int T_tree = (!srv_rtx30_ev_on && o.draft_conf_set && o.draft_conf <= 0.0)
+#else  // not STRATA_RTX30_CUDA: the base text
                         int T_tree = (o.draft_conf_set && o.draft_conf <= 0.0)
+#endif  // STRATA_RTX30_CUDA
                             ? std::min(tree_cap, srv_tree16.T)
+#ifdef STRATA_RTX30_CUDA
+                            : (srv_rtx30_ev_on
+                                   ? srv_rtx30_ev.choose_tree16_T(srv_tree16, tree_cap, tree_draft_saved)
+                                   : srv_dink.choose_tree16_T(srv_tree16, tree_cap, sam_fast_skip_round ? (df2.sparse_kv_enabled() ? 1.48 : 1.25) : 0.0));
+#else  // not STRATA_RTX30_CUDA: the base text
                             : srv_dink.choose_tree16_T(srv_tree16, tree_cap, sam_fast_skip_round ? (df2.sparse_kv_enabled() ? 1.48 : 1.25) : 0.0);
+#endif  // STRATA_RTX30_CUDA
                         if (T_tree >= 2 && (!srv_tree16.is_linear_prefix(T_tree) || T_tree - 1 > (int) drafts.size())) {
                             T = T_tree;
                             srv_round_tree = true;
@@ -28947,8 +29349,22 @@ int main(int argc, char** argv) {
                         const double r_rate = (double) (a + 1) / r_ms;
                         srv_ub_ema_rate = (srv_ub_ema_rate <= 0.0) ? r_rate : (0.85 * srv_ub_ema_rate + 0.15 * r_rate);
                         if (req_df2 && !merged) srv_dink.observe(T, sam_fast_skip_round ? (r_ms + (df2.sparse_kv_enabled() ? 1.48 : 1.25)) : r_ms);
+#ifdef STRATA_RTX30_CUDA
+                        if (srv_rtx30_ev_on && !merged) {
+                            const double ev_ms = sam_fast_skip_round ? (r_ms + (df2.sparse_kv_enabled() ? 1.48 : 1.05)) : r_ms;
+                            const int64_t cur_exp_misses = drive.d.experts;
+                            const int64_t round_misses = std::max<int64_t>(0, cur_exp_misses - rtx30_prev_exp_misses);
+                            const double denom_e = (double) std::max<int64_t>(1, (int64_t) T * g.n_layers * g.n_expert_used);
+                            const double mfrac = std::min(1.0, (double) round_misses / denom_e);
+                            srv_rtx30_ev.set_context(p);
+                            srv_rtx30_ev.observe(T, ev_ms, a, srv_round_tree, mfrac);
+                        }
+#endif  // STRATA_RTX30_CUDA
                     }
                 }
+#ifdef STRATA_RTX30_CUDA
+                rtx30_prev_exp_misses = drive.d.experts;
+#endif  // STRATA_RTX30_CUDA
                 x = outv[(size_t) a];
                 p += a + 1;
             }

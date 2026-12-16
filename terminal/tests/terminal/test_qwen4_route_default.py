@@ -103,7 +103,8 @@ class RouteRule(unittest.TestCase):
         self.assertIsNone(F.saved_route_env({**cfg, "backend": "metal"}))
 
     def test_amd_keeps_q4_lite_and_a_mac_runs_strata(self):
-        with declares("strata_on_main"):
+        # an AMD card of no gated class (QWEN4_HIP_MAIN_CLASSES; the classes that moved are in test_amd_one_0233.py)
+        with declares("strata_on_main"), mock.patch.object(F, "_hip_archs_detected", return_value=["gfx906"]):
             for b in F.BUILDS:
                 for vram in (8.0, 12.0, 24.0, 96.0):
                     self.assertFalse(self.main(b, "hip", vram), (b, vram))
