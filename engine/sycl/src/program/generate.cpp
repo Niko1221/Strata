@@ -4696,6 +4696,11 @@ int main(int argc, char **argv) try {
                     u->ple.w = main_k.ple.w;
                     u->ple.table = main_k.ple.table;
                     u->ple.consts = main_k.ple.consts;
+                    u->ple.emb_dev = main_k.ple.emb_dev;
+                    u->ple.emb_host = main_k.ple.emb_host;
+                    u->ple.scratch = main_k.ple.scratch;
+                    u->ple.token = main_k.ple.token;
+                    u->ple.prev = u->ple_prev;
                 }
                 bslot_ss[k].push_back(std::move(u));
             }
@@ -10547,10 +10552,10 @@ int main(int argc, char **argv) try {
         };
         std::vector<BSlot> bs((size_t) std::max(o.batch, 0));
         static const bool b70_batch_sfx = [] {
+            // Opt-in STRATA_KQP_B70_BATCH_SFX=1 for code/structured repetitive batch workloads;
+            // default OFF so prose batches never pad into a larger power-of-2 bucket with 0 accepted drafts.
             const char* v = std::getenv("STRATA_KQP_B70_BATCH_SFX");
-            if (v != nullptr) return std::atoi(v) != 0;
-            const char* b = std::getenv("STRATA_KQP_B70");
-            return b != nullptr && b[0] == '1';
+            return v != nullptr && std::atoi(v) != 0;
         }();
         static const bool b70_burst_admit = [] {
             const char* v = std::getenv("STRATA_KQP_B70_BURST_ADMIT");
@@ -10625,7 +10630,7 @@ int main(int argc, char **argv) try {
                     if (!(from.shared_kv && to.shared_kv) && n_pages > 0) {
                         const size_t rows = (size_t) n_pages * (size_t) sh.n_head_kv * (size_t) sh.page_size;
                         if (fq.kv_int8 && !fq.kv_q4 && !fq.kv_hybrid) {
-                            const size_t sc_b = rows * (size_t) (sh.head_dim / strata::kernels::KV_Q8_GROUP) * 2;
+                            const size_t sc_b = rows * (size_t) (sh.head_dim / 64) * 2;
                             q.memcpy(tq.k_q, fq.k_q, rows * (size_t) sh.head_dim);
                             q.memcpy(tq.v_q, fq.v_q, rows * (size_t) sh.head_dim);
                             q.memcpy(tq.k_scale, fq.k_scale, sc_b);
@@ -11300,14 +11305,17 @@ int main(int argc, char **argv) try {
                         segs.reserve(burst.size());
                         for (const BurstItem& it : burst) {
                             park_slot(it.slot);
-                            strata::core::session_zero(*bslot_ss[0][(size_t) it.slot], g, nullptr, nullptr);
+                            auto& dst_ss = *bslot_ss[0][(size_t) it.slot];
+                            if (dst_ss.shared_kv) strata::core::shared_kv_truncate(dst_ss, 0, main_cs);
+                            strata::core::session_zero(dst_ss, g, nullptr, main_cs);
                             strata::prefill::Prefill::Seg sg;
                             sg.tokens = it.ids64.data();
                             sg.n = (int64_t) it.ids64.size() - 1;
                             sg.pos0 = 0;
-                            sg.stage_ss = { bslot_ss[0][(size_t) it.slot].get() };
+                            sg.stage_ss = { &dst_ss };
                             segs.push_back(std::move(sg));
                         }
+                        main_stream->wait();
                         const auto tpf0 = Clock::now();
                         b60_layouts.packed(false);
                         const bool pf_ok = sp.run_multi(segs, err);

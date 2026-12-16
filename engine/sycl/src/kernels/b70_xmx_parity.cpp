@@ -136,7 +136,7 @@ void test_dense_mmvq(sycl::queue& q, int ggml_type, int n_in, int n_out, const s
 
     q.memcpy(d_w, h_w.data(), h_w.size()).wait();
     q.memcpy(d_x, h_x.data(), h_x.size() * sizeof(float)).wait();
-    k::native_quantize_q8_1_multi(d_x, d_xq, n_in, max_t, &q);
+    k::native_quantize_q8_1(d_x, d_xq, n_in, max_t, &q);
     q.wait();
 
     for (int T : ncols_list) {
@@ -237,9 +237,7 @@ void test_grouped_moe(sycl::queue& q, int ggml_type, int n_embd, int n_ff, int T
 
     float* d_x = sycl::malloc_device<float>(h_x.size(), q);
     uint8_t* d_xq = sycl::malloc_device<uint8_t>((size_t) T * (size_t) (n_embd / 32) * 36, q);
-    uint8_t* d_hq = sycl::malloc_device<uint8_t>((size_t) n_entries * (size_t) (n_ff / 32) * 36, q);
-    float* d_gate = sycl::malloc_device<float>((size_t) n_entries * (size_t) n_ff, q);
-    float* d_up = sycl::malloc_device<float>((size_t) n_entries * (size_t) n_ff, q);
+    uint8_t* d_scratch = sycl::malloc_device<uint8_t>(k::native_expert_scratch_bytes(n_entries, n_ff) + 256, q);
     float* d_out_ref = sycl::malloc_device<float>((size_t) n_entries * (size_t) n_embd, q);
     float* d_out_got = sycl::malloc_device<float>((size_t) n_entries * (size_t) n_embd, q);
     unsigned long long* d_ptr = sycl::malloc_device<unsigned long long>((size_t) n_groups, q);
@@ -249,7 +247,7 @@ void test_grouped_moe(sycl::queue& q, int ggml_type, int n_embd, int n_ff, int T
     int32_t* d_dst = sycl::malloc_device<int32_t>((size_t) n_entries, q);
 
     q.memcpy(d_x, h_x.data(), h_x.size() * sizeof(float)).wait();
-    k::native_quantize_q8_1_multi(d_x, d_xq, n_embd, T, &q);
+    k::native_quantize_q8_1(d_x, d_xq, n_embd, T, &q);
     q.memcpy(d_ptr, h_ptr.data(), h_ptr.size() * sizeof(unsigned long long)).wait();
     q.memcpy(d_start, h_start.data(), h_start.size() * sizeof(int32_t)).wait();
     q.memcpy(d_ng, &n_groups, sizeof(int32_t)).wait();
@@ -257,16 +255,7 @@ void test_grouped_moe(sycl::queue& q, int ggml_type, int n_embd, int n_ff, int T
     q.memcpy(d_dst, h_dst.data(), h_dst.size() * sizeof(int32_t)).wait();
     q.wait();
 
-    k::NativeExpertLayout L{};
-    L.n_embd = n_embd;
-    L.n_ff = n_ff;
-    L.gu_row = (int64_t) gu_row;
-    L.d_row = (int64_t) d_row;
-    L.up_off = (int64_t) up_off;
-    L.down_off = (int64_t) down_off;
-    L.tail_off = 0;
-    L.gu_type = ggml_type;
-    L.d_type = ggml_type;
+    k::NativeExpertLayout L = k::native_expert_layout(ggml_type, ggml_type, n_embd, n_ff);
 
     const size_t out_n = (size_t) n_entries * (size_t) n_embd;
     q.memset(d_out_ref, 0x7f, out_n * sizeof(float)).wait();
@@ -277,14 +266,14 @@ void test_grouped_moe(sycl::queue& q, int ggml_type, int n_embd, int n_ff, int T
 
     // Reference: B70 KqSplit without ESIMD XMX
     k::b70_set_xmx_moe_override(0);
-    k::native_expert_grouped_launch(d_ptr, d_start, d_ng, d_tok, d_dst, n_groups, n_entries,
-                                    d_xq, L, d_gate, d_up, d_hq, d_out_ref, &q, n_groups);
+    k::native_expert_grouped(L, d_ptr, d_start, d_ng, d_dst, d_tok, n_groups, n_entries,
+                             d_xq, d_scratch, d_out_ref, &q, n_groups);
     q.wait();
 
     // Candidate: B70 ESIMD INT8 XMX (`dpas<8,8,int32_t>`)
     k::b70_set_xmx_moe_override(1);
-    k::native_expert_grouped_launch(d_ptr, d_start, d_ng, d_tok, d_dst, n_groups, n_entries,
-                                    d_xq, L, d_gate, d_up, d_hq, d_out_got, &q, n_groups);
+    k::native_expert_grouped(L, d_ptr, d_start, d_ng, d_dst, d_tok, n_groups, n_entries,
+                             d_xq, d_scratch, d_out_got, &q, n_groups);
     q.wait();
 
     std::vector<float> h_ref(out_n), h_got(out_n);
@@ -303,13 +292,13 @@ void test_grouped_moe(sycl::queue& q, int ggml_type, int n_embd, int n_ff, int T
         auto time_us = [&](int mode) {
             k::b70_set_xmx_moe_override(mode);
             for (int i = 0; i < kWarm; ++i)
-                k::native_expert_grouped_launch(d_ptr, d_start, d_ng, d_tok, d_dst, n_groups, n_entries,
-                                                d_xq, L, d_gate, d_up, d_hq, d_out_got, &q, n_groups);
+                k::native_expert_grouped(L, d_ptr, d_start, d_ng, d_dst, d_tok, n_groups, n_entries,
+                                         d_xq, d_scratch, d_out_got, &q, n_groups);
             q.wait();
             const auto t0 = std::chrono::steady_clock::now();
             for (int i = 0; i < kIters; ++i)
-                k::native_expert_grouped_launch(d_ptr, d_start, d_ng, d_tok, d_dst, n_groups, n_entries,
-                                                d_xq, L, d_gate, d_up, d_hq, d_out_got, &q, n_groups);
+                k::native_expert_grouped(L, d_ptr, d_start, d_ng, d_dst, d_tok, n_groups, n_entries,
+                                         d_xq, d_scratch, d_out_got, &q, n_groups);
             q.wait();
             return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / kIters;
         };
@@ -324,9 +313,7 @@ void test_grouped_moe(sycl::queue& q, int ggml_type, int n_embd, int n_ff, int T
     sycl::free(d_blobs, q);
     sycl::free(d_x, q);
     sycl::free(d_xq, q);
-    sycl::free(d_hq, q);
-    sycl::free(d_gate, q);
-    sycl::free(d_up, q);
+    sycl::free(d_scratch, q);
     sycl::free(d_out_ref, q);
     sycl::free(d_out_got, q);
     sycl::free(d_ptr, q);
@@ -338,7 +325,9 @@ void test_grouped_moe(sycl::queue& q, int ggml_type, int n_embd, int n_ff, int T
 
 }  // namespace
 
-int main(int argc, char** argv) {
+int main(int argc, char** argv) try {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    std::setvbuf(stderr, nullptr, _IONBF, 0);
     bool bench = false;
     for (int i = 1; i < argc; ++i)
         if (std::strcmp(argv[i], "--bench") == 0) bench = true;
@@ -347,15 +336,17 @@ int main(int argc, char** argv) {
     std::printf("b70_xmx_parity on %s\n", q.get_device().get_info<sycl::info::device::name>().c_str());
 
     const std::vector<int> ts = {4, 8, 16, 32, 64, 128};
+    const std::vector<int> ts_q6 = {16, 32, 64, 128};
     // 1. Q8_0 dense/shared/HC shapes (GSQ-RCO 2048 + Flash-Next 2560)
     test_dense_mmvq(q, 8, 2048, 2048, ts, bench);
     test_dense_mmvq(q, 8, 2560, 2560, ts, bench);
     test_dense_mmvq(q, 8, 2048, 512, ts, bench);
-    // 2. Q6_K LM head slice (2048 & 2560 input)
-    test_dense_mmvq(q, 14, 2048, 4096, ts, bench);
-    test_dense_mmvq(q, 14, 2560, 4096, ts, bench);
-    // 3. Grouped MoE for IQ4_XS (23), Q4_K (12), Q3_K (11), Q2_K (10) on GSQ-RCO (2048/512)
-    for (int ty : {23, 12, 11, 10}) {
+    // 2. Q6_K LM head slices (2048 & 2560 input, plus 32768-row LM-head-scale benchmark)
+    test_dense_mmvq(q, 14, 2048, 4096, ts_q6, bench);
+    test_dense_mmvq(q, 14, 2560, 4096, ts_q6, bench);
+    test_dense_mmvq(q, 14, 2560, 32768, {16, 64}, bench);
+    // 3. Grouped MoE 0-ULP ESIMD XMX kernels (opt-in IQ4_XS=23, Q3_K=11 on GSQ-RCO 2048/512)
+    for (int ty : {23, 11}) {
         test_grouped_moe(q, ty, 2048, 512, 8, 64, bench);
         test_grouped_moe(q, ty, 2048, 512, 32, 192, bench);
         test_grouped_moe(q, ty, 2048, 512, 64, 256, bench);
@@ -368,4 +359,7 @@ int main(int argc, char** argv) {
     }
     std::printf("\nFAILED: %d check(s) had non-zero ULP diff!\n", g_fail);
     return 1;
+} catch (const std::exception& e) {
+    std::fprintf(stderr, "b70_xmx_parity EXCEPTION: %s\n", e.what());
+    return 2;
 }

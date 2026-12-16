@@ -11,7 +11,7 @@ namespace strata::kernels {
 
 inline constexpr int kVerifyMaxT = kWindowMaxT;
 inline constexpr int kVerifyLongT = kVerifyMaxT > kVerifyNarrowT ? kVerifyMaxT : 2 * kVerifyMaxT;
-inline constexpr int kGdnGroupsMax = kVerifyMaxT > 64 ? 64 : kVerifyMaxT;
+inline constexpr int kGdnGroupsMax = kVerifyMaxT > 16 ? 16 : kVerifyMaxT;
 
 void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels,
                        int qk_heads, float eps, int n_tok, void* stream, int t_begin = 0, bool commit = false);

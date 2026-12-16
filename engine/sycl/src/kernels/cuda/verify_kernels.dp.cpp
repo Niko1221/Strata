@@ -2110,23 +2110,22 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
             });
     } break;
     default: {
-        // Chunk in slices of 8 rows so register pressure stays identical to W=8 (zero GRF spill) and bit-exact.
+        // Single 2D-grid launch over 8-token tiles: exact same per-token arithmetic and register budget,
+        // 1 launch instead of ceil(n_tok/8) serial launches, full Xe2 occupancy, L2-resident weights.
+        const unsigned t_tiles = (unsigned) ((n_tok + 7) / 8);
         auto exp_props = sycl::ext::oneapi::experimental::properties{};
-        for (int t0 = 0; t0 < n_tok; t0 += 8) {
-            const int cn = std::min(8, n_tok - t0);
-            strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class gdn_ab_multi_kernel_34dcce,
-                                              dpct_kernel_scalar<8>,
-                                              dpct_kernel_scalar<false>>>(
-                sycl::nd_range<3>(sycl::range(1, 1, blocks) * sycl::range(1, 1, 64),
-                                  sycl::range(1, 1, 64)),
-                exp_props,
-                [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
-                    gdn_ab_multi_kernel<8, false>(x + (size_t) t0 * (size_t) n_embd, w_alpha, w_beta, dt,
-                                                  ssm_a, gate + (size_t) t0 * (size_t) h_v,
-                                                  beta + (size_t) t0 * (size_t) h_v,
-                                                  n_embd, h_v, cn);
-                });
-        }
+        strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class gdn_ab_multi_wide_k>>(
+            sycl::nd_range<3>(sycl::range(1, t_tiles, blocks) * sycl::range(1, 1, 64),
+                              sycl::range(1, 1, 64)),
+            exp_props,
+            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+                const int t0 = (int) item_ct1.get_group(1) * 8;
+                const int cn = t0 + 8 <= n_tok ? 8 : (n_tok - t0);
+                gdn_ab_multi_kernel<8, false>(x + (size_t) t0 * (size_t) n_embd, w_alpha, w_beta, dt,
+                                              ssm_a, gate + (size_t) t0 * (size_t) h_v,
+                                              beta + (size_t) t0 * (size_t) h_v,
+                                              n_embd, h_v, cn);
+            });
     } break;
     }
     check("gdn_ab_multi");
@@ -3308,64 +3307,130 @@ void gdn_step_norm_batch_indirect(float* const* slot_gdn_base, int64_t gdn_layer
                                   const int32_t* commitb, int64_t commit_stride, void* stream) {
     if (max_groups <= 0) return;
     const dpct::dim3 g1((unsigned) h_v, (unsigned) max_groups), b1(S, RG);
-    auto exp_props = sycl::ext::oneapi::experimental::properties{sycl::ext::oneapi::experimental::use_root_sync};
+    // Match gdn_step_norm_multi's Battlemage fast path: QK_REG=true + GRF256 keeps s[32] in registers (0-ULP bit-exact).
+    const bool use_qk_reg = strata::intel_gpu_gen(strata::q_of(stream)->get_device()) == strata::IntelGpuGen::Battlemage;
+    auto grf_props = sycl::ext::oneapi::experimental::properties{
+        sycl::ext::intel::experimental::grf_size<256>};
+    auto plain_props = sycl::ext::oneapi::experimental::properties{};
     const SyclBatchMeta m = meta;
     if (commit_replay) {
-        strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
-            ->template parallel_for<dpct_kernel_name<class gdn_step_norm_batch_ind_commit_k>>(
-                sycl::nd_range<3>(g1 * b1, b1), exp_props,
-                [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
-                    const int gi = (int) item_ct1.get_group(1);
-                    if (gi >= *m.n_groups) return;
-                    const int slot = m.grp_slot[gi];
-                    const int first = m.grp_first[gi];
-                    const int ntok = m.grp_ntok[gi];
-                    if (slot < 0 || ntok <= 0) return;
-                    float* st = slot_gdn_base[slot] + gdn_layer_offset;
-                    const int32_t* keep = commitb + (size_t) slot * (size_t) commit_stride;
-                    gdn_step_norm_multi_kernel<false, false>(
-                        st, h + (size_t) first * (size_t) conv_channels, conv_channels,
-                        gate + (size_t) first * (size_t) h_v, beta + (size_t) first * (size_t) h_v,
-                        z + (size_t) first * (size_t) (S * h_v), gamma, eps,
-                        y + (size_t) first * (size_t) (S * h_v), h_k, h_v, ntok, keep, ntok, nullptr);
-                });
+        if (use_qk_reg) {
+            strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
+                ->template parallel_for<dpct_kernel_name<class gdn_step_norm_batch_ind_commit_qk_k>>(
+                    sycl::nd_range<3>(g1 * b1, b1), grf_props,
+                    [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+                        const int gi = (int) item_ct1.get_group(1);
+                        if (gi >= *m.n_groups) return;
+                        const int slot = m.grp_slot[gi];
+                        const int first = m.grp_first[gi];
+                        const int ntok = m.grp_ntok[gi];
+                        if (slot < 0 || ntok <= 0) return;
+                        float* st = slot_gdn_base[slot] + gdn_layer_offset;
+                        const int32_t* keep = commitb + (size_t) slot * (size_t) commit_stride;
+                        gdn_step_norm_multi_kernel<false, false, true>(
+                            st, h + (size_t) first * (size_t) conv_channels, conv_channels,
+                            gate + (size_t) first * (size_t) h_v, beta + (size_t) first * (size_t) h_v,
+                            z + (size_t) first * (size_t) (S * h_v), gamma, eps,
+                            y + (size_t) first * (size_t) (S * h_v), h_k, h_v, ntok, keep, ntok, nullptr);
+                    });
+        } else {
+            strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
+                ->template parallel_for<dpct_kernel_name<class gdn_step_norm_batch_ind_commit_k>>(
+                    sycl::nd_range<3>(g1 * b1, b1), plain_props,
+                    [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+                        const int gi = (int) item_ct1.get_group(1);
+                        if (gi >= *m.n_groups) return;
+                        const int slot = m.grp_slot[gi];
+                        const int first = m.grp_first[gi];
+                        const int ntok = m.grp_ntok[gi];
+                        if (slot < 0 || ntok <= 0) return;
+                        float* st = slot_gdn_base[slot] + gdn_layer_offset;
+                        const int32_t* keep = commitb + (size_t) slot * (size_t) commit_stride;
+                        gdn_step_norm_multi_kernel<false, false>(
+                            st, h + (size_t) first * (size_t) conv_channels, conv_channels,
+                            gate + (size_t) first * (size_t) h_v, beta + (size_t) first * (size_t) h_v,
+                            z + (size_t) first * (size_t) (S * h_v), gamma, eps,
+                            y + (size_t) first * (size_t) (S * h_v), h_k, h_v, ntok, keep, ntok, nullptr);
+                    });
+        }
     } else if (self_commit) {
-        strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
-            ->template parallel_for<dpct_kernel_name<class gdn_step_norm_batch_ind_self_k>>(
-                sycl::nd_range<3>(g1 * b1, b1), exp_props,
-                [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
-                    const int gi = (int) item_ct1.get_group(1);
-                    if (gi >= *m.n_groups) return;
-                    const int slot = m.grp_slot[gi];
-                    const int first = m.grp_first[gi];
-                    const int ntok = m.grp_ntok[gi];
-                    if (slot < 0 || ntok <= 0) return;
-                    float* st = slot_gdn_base[slot] + gdn_layer_offset;
-                    const int32_t keep_one = 1;
-                    gdn_step_norm_multi_kernel<false, false>(
-                        st, h + (size_t) first * (size_t) conv_channels, conv_channels,
-                        gate + (size_t) first * (size_t) h_v, beta + (size_t) first * (size_t) h_v,
-                        z + (size_t) first * (size_t) (S * h_v), gamma, eps,
-                        y + (size_t) first * (size_t) (S * h_v), h_k, h_v, ntok, &keep_one, 0, nullptr);
-                });
+        if (use_qk_reg) {
+            strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
+                ->template parallel_for<dpct_kernel_name<class gdn_step_norm_batch_ind_self_qk_k>>(
+                    sycl::nd_range<3>(g1 * b1, b1), grf_props,
+                    [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+                        const int gi = (int) item_ct1.get_group(1);
+                        if (gi >= *m.n_groups) return;
+                        const int slot = m.grp_slot[gi];
+                        const int first = m.grp_first[gi];
+                        const int ntok = m.grp_ntok[gi];
+                        if (slot < 0 || ntok <= 0) return;
+                        float* st = slot_gdn_base[slot] + gdn_layer_offset;
+                        const int32_t keep_one = 1;
+                        gdn_step_norm_multi_kernel<false, false, true>(
+                            st, h + (size_t) first * (size_t) conv_channels, conv_channels,
+                            gate + (size_t) first * (size_t) h_v, beta + (size_t) first * (size_t) h_v,
+                            z + (size_t) first * (size_t) (S * h_v), gamma, eps,
+                            y + (size_t) first * (size_t) (S * h_v), h_k, h_v, ntok, &keep_one, 0, nullptr);
+                    });
+        } else {
+            strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
+                ->template parallel_for<dpct_kernel_name<class gdn_step_norm_batch_ind_self_k>>(
+                    sycl::nd_range<3>(g1 * b1, b1), plain_props,
+                    [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+                        const int gi = (int) item_ct1.get_group(1);
+                        if (gi >= *m.n_groups) return;
+                        const int slot = m.grp_slot[gi];
+                        const int first = m.grp_first[gi];
+                        const int ntok = m.grp_ntok[gi];
+                        if (slot < 0 || ntok <= 0) return;
+                        float* st = slot_gdn_base[slot] + gdn_layer_offset;
+                        const int32_t keep_one = 1;
+                        gdn_step_norm_multi_kernel<false, false>(
+                            st, h + (size_t) first * (size_t) conv_channels, conv_channels,
+                            gate + (size_t) first * (size_t) h_v, beta + (size_t) first * (size_t) h_v,
+                            z + (size_t) first * (size_t) (S * h_v), gamma, eps,
+                            y + (size_t) first * (size_t) (S * h_v), h_k, h_v, ntok, &keep_one, 0, nullptr);
+                    });
+        }
     } else {
-        strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
-            ->template parallel_for<dpct_kernel_name<class gdn_step_norm_batch_ind_ver_k>>(
-                sycl::nd_range<3>(g1 * b1, b1), exp_props,
-                [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
-                    const int gi = (int) item_ct1.get_group(1);
-                    if (gi >= *m.n_groups) return;
-                    const int slot = m.grp_slot[gi];
-                    const int first = m.grp_first[gi];
-                    const int ntok = m.grp_ntok[gi];
-                    if (slot < 0 || ntok <= 0) return;
-                    float* st = slot_gdn_base[slot] + gdn_layer_offset;
-                    gdn_step_norm_multi_kernel<true, false>(
-                        st, h + (size_t) first * (size_t) conv_channels, conv_channels,
-                        gate + (size_t) first * (size_t) h_v, beta + (size_t) first * (size_t) h_v,
-                        z + (size_t) first * (size_t) (S * h_v), gamma, eps,
-                        y + (size_t) first * (size_t) (S * h_v), h_k, h_v, ntok, nullptr, 0, nullptr);
-                });
+        if (use_qk_reg) {
+            strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
+                ->template parallel_for<dpct_kernel_name<class gdn_step_norm_batch_ind_ver_qk_k>>(
+                    sycl::nd_range<3>(g1 * b1, b1), grf_props,
+                    [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+                        const int gi = (int) item_ct1.get_group(1);
+                        if (gi >= *m.n_groups) return;
+                        const int slot = m.grp_slot[gi];
+                        const int first = m.grp_first[gi];
+                        const int ntok = m.grp_ntok[gi];
+                        if (slot < 0 || ntok <= 0) return;
+                        float* st = slot_gdn_base[slot] + gdn_layer_offset;
+                        gdn_step_norm_multi_kernel<true, false, true>(
+                            st, h + (size_t) first * (size_t) conv_channels, conv_channels,
+                            gate + (size_t) first * (size_t) h_v, beta + (size_t) first * (size_t) h_v,
+                            z + (size_t) first * (size_t) (S * h_v), gamma, eps,
+                            y + (size_t) first * (size_t) (S * h_v), h_k, h_v, ntok, nullptr, 0, nullptr);
+                    });
+        } else {
+            strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
+                ->template parallel_for<dpct_kernel_name<class gdn_step_norm_batch_ind_ver_k>>(
+                    sycl::nd_range<3>(g1 * b1, b1), plain_props,
+                    [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+                        const int gi = (int) item_ct1.get_group(1);
+                        if (gi >= *m.n_groups) return;
+                        const int slot = m.grp_slot[gi];
+                        const int first = m.grp_first[gi];
+                        const int ntok = m.grp_ntok[gi];
+                        if (slot < 0 || ntok <= 0) return;
+                        float* st = slot_gdn_base[slot] + gdn_layer_offset;
+                        gdn_step_norm_multi_kernel<true, false>(
+                            st, h + (size_t) first * (size_t) conv_channels, conv_channels,
+                            gate + (size_t) first * (size_t) h_v, beta + (size_t) first * (size_t) h_v,
+                            z + (size_t) first * (size_t) (S * h_v), gamma, eps,
+                            y + (size_t) first * (size_t) (S * h_v), h_k, h_v, ntok, nullptr, 0, nullptr);
+                    });
+        }
     }
     check("gdn_step_norm_batch_indirect");
 }

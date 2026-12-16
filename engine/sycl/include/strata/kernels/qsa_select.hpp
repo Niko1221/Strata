@@ -47,7 +47,7 @@ bool qsa_block_scores_slots(const float* const* pooled, const float* const* dead
                             const int32_t* steps, int64_t nq, int64_t max_blocks, const QsaShapes& s, float* scores,
                             void* stream);
 
-inline constexpr int kScoreMaxGroups = (kWindowMaxT > 64 ? 64 : kWindowMaxT);
+inline constexpr int kScoreMaxGroups = (kWindowMaxT > 16 ? 16 : kWindowMaxT);
 struct QsaScoreGroups {
     const float* pooled[kScoreMaxGroups] = {};
     const float* dead[kScoreMaxGroups] = {};

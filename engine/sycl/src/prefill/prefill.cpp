@@ -3022,7 +3022,13 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
     const core::OnDevice on_device(m.device);
     const core::ModelGeometry& g = *m.g;
     core::SessionState& ss = *m.ss;
-    if (m.co_segs.empty() && ss.shared_kv && n > 0 && !core::shared_kv_prepare_write(ss, pos0, n, (void*) m.cs, err)) return false;
+    if (!m.co_segs.empty()) {
+        for (const auto& csg : m.co_segs) {
+            if (csg.ss->shared_kv && csg.len > 0 &&
+                !core::shared_kv_prepare_write(*csg.ss, csg.pos0, csg.len, (void*) m.cs, err))
+                return false;
+        }
+    } else if (ss.shared_kv && n > 0 && !core::shared_kv_prepare_write(ss, pos0, n, (void*) m.cs, err)) return false;
     const auto t_start = Clock::now();
     const int64_t LB = stage_lb_, LE = stage_le_;
     // The direct successor's future lives on the Prefill object. Intermediate

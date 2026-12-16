@@ -2700,6 +2700,12 @@ void validate_shape(int n_in, int ncols, int block_elems = Q8K) {
     }
     if (ncols < 1 || ncols > MAX_NCOLS) throw std::invalid_argument("native MMVQ requires 1 <= ncols <= 8");
 }
+void validate_shape_quant(int n_in, int ncols, int block_elems = Q8K) {
+    if (n_in <= 0 || n_in % block_elems != 0) {
+        throw std::invalid_argument("native MMVQ requires n_in > 0 and divisible by its block element count");
+    }
+    if (ncols < 1) throw std::invalid_argument("native MMVQ quantize requires ncols >= 1");
+}
 void validate_pointer(const void* p) {
     if (!p || reinterpret_cast<std::uintptr_t>(p) % 4 != 0) {
         throw std::invalid_argument("native MMVQ requires non-null 4-byte aligned device pointers");
@@ -3789,12 +3795,12 @@ void native_q6_k_mmvq_stride224(const void* weights, const void* x_q8_1, float* 
 bool native_mmvq_multi_exact() { return g_multi_exact; }
 
 std::size_t native_q8_1_bytes(int n_in, int ncols) {
-    validate_shape(n_in, ncols);
+    validate_shape_quant(n_in, ncols);
     return std::size_t(ncols) * std::size_t(n_in / Q8K) * sizeof(Q81Block);
 }
 
 void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, void* stream) {
-    validate_shape(n_in, ncols);
+    validate_shape_quant(n_in, ncols);
     validate_pointer(x);
     validate_pointer(x_q8_1);
     validate_stream(stream);
@@ -3820,7 +3826,7 @@ void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, voi
 
 void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_1,
                                  int n_in, int ncols, void* stream) {
-    validate_shape(n_in, ncols);
+    validate_shape_quant(n_in, ncols);
     validate_pointer(gate);
     validate_pointer(up);
     validate_pointer(x_q8_1);
@@ -4535,6 +4541,7 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
 }
 
 void b60_mtp_q8_multi_soa_probe(const void*,const void*,float*,int,int,int,void*);
+bool b60_mtp_q8_wide_soa_probe(const void*,const void*,float*,int,int,int,void*);
 void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
     if(b60_mtp_q8_cache_requested() && ncols >= 1 &&
@@ -4546,6 +4553,7 @@ void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                 b60_mtp_q8_multi_soa_probe(cached,x_q8_1,y,n_in,n_out,ncols,stream);return;
             }
         } else if (const void* cached=b60_cached_mtp_q8_weight(weights,n_out,n_in,8,device)) {
+            if (b60_mtp_q8_wide_soa_probe(cached, x_q8_1, y, n_in, n_out, ncols, stream)) return;
             const size_t x_col_bytes = (size_t) (n_in / 32) * sizeof(Q81Block);
             for (int c0 = 0; c0 < ncols; c0 += 8) {
                 const int m = std::min(8, ncols - c0);
@@ -4640,7 +4648,15 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
                                          return xmx_dense_on;
                                      }());
     if (ncols >= 4 && b70_dense_req) {
-        if (ggml_type == 8 && b70_q8_xmx_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;
+        if (ggml_type == 8) {
+            // For B60-cached Q8_0 matrices (already repacked in 16-row SoA), use the faster contiguous block_load
+            // SoA XMX path (0-ULP to stock off); for raw uncached Q8_0 matrices use direct ESIMD XMX.
+            if (b60_has_mtp_q8_cache(weights)) {
+                native_q8_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+                return;
+            }
+            if (b70_q8_xmx_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;
+        }
         if (ggml_type == 14 && b70_q6k_xmx_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;
     }
     if (ncols > MAX_NCOLS) {
@@ -6466,95 +6482,51 @@ void mtp_q8_multi_soa_launch(const uint8_t* weights,const Q81Block* acts,float* 
             }
         });
 }
-}
-
- void b60_mtp_q8_multi_soa_probe(const void*w,const void*x,float*y,int K,int N,int T,void*stream){
- if(T==1){b60_mtp_q8_soa_probe(w,x,y,K,N,stream);return;}
- if(T<2||T>8||N%16||N<=0)throw std::invalid_argument("MTP multi Q8 SoA shape");
- auto*q=strata::q_of(stream);const auto*weights=static_cast<const uint8_t*>(w);const auto*acts=static_cast<const Q81Block*>(x);
- if(K==2560){if(T<=4)mtp_q8_multi_soa_launch<4,80>(weights,acts,y,N,q,T);else mtp_q8_multi_soa_launch<8,80>(weights,acts,y,N,q,T);}
- else if(K==6144){if(T<=4)mtp_q8_multi_soa_launch<4,192>(weights,acts,y,N,q,T);else mtp_q8_multi_soa_launch<8,192>(weights,acts,y,N,q,T);}
- else if(K==640){if(T<=4)mtp_q8_multi_soa_launch<4,20>(weights,acts,y,N,q,T);else mtp_q8_multi_soa_launch<8,20>(weights,acts,y,N,q,T);}
- else if(K==2048){if(T<=4)mtp_q8_multi_soa_launch<4,64>(weights,acts,y,N,q,T);else mtp_q8_multi_soa_launch<8,64>(weights,acts,y,N,q,T);}
- else if(K==4096){if(T<=4)mtp_q8_multi_soa_launch<4,128>(weights,acts,y,N,q,T);else mtp_q8_multi_soa_launch<8,128>(weights,acts,y,N,q,T);}
- else if(K==512){if(T<=4)mtp_q8_multi_soa_launch<4,16>(weights,acts,y,N,q,T);else mtp_q8_multi_soa_launch<8,16>(weights,acts,y,N,q,T);}
- else throw std::invalid_argument("MTP multi Q8 SoA columns");
-}
-
-// ================================ STRATA_KQP_B70=1: 0-ULP Direct Raw-Weight ESIMD INT8 XMX ================================
-// Direct raw Q8_0 (Wide32Q8 exact) and Q6_K (native_mmvq_q6k_wide_kernel exact) ESIMD dpas<8,8,int32_t> kernels.
-// Zero extra VRAM (no SoA weight repacking); handles any ncols >= 4 (T=4..128) in ONE launch.
-namespace {
-template <int NT> class B70Q8XmxKernel;
-template <int NT>
-void b70_q8_xmx_launch(const uint8_t* weights, const Q81Block* acts, float* y,
-                       int KB, int N, int ncols, sycl::queue* q) {
+// STRATA_KQP_B70=1: Single-launch 2D-grid NT=16 WG=16 SoA INT8 XMX (block_load<uint64_t,64>, 0-ULP to mtp_q8_multi_soa_launch!)
+template<int KB> class MtpQ8WideSoaInt8;
+template<int KB>
+void mtp_q8_wide_soa_launch(const uint8_t* weights, const Q81Block* acts, float* y, int N, int ncols, sycl::queue* q) {
 #pragma clang fp contract(off)
-    static_assert(NT == 8 || NT == 16);
-    constexpr int WG = 16;
-    const uint32_t RB = uint32_t(KB) * 34u;
+    constexpr int NT = 16, WG = 16, RB = KB * 34;
     const size_t t_tiles = (size_t) ((ncols + NT - 1) / NT);
     const size_t n_tiles = (size_t) ((N + 15) / 16);
-    q->parallel_for<B70Q8XmxKernel<NT>>(
+    q->parallel_for<MtpQ8WideSoaInt8<KB>>(
         sycl::nd_range<2>({t_tiles, n_tiles * WG}, {1, WG}),
         [=](sycl::nd_item<2> it) [[intel::sycl_explicit_simd]] {
             i4e::slm_init<32 * NT * 16 * 4>();
             const int t0 = (int) it.get_group(0) * NT;
-            const int T_tile = (t0 + NT <= ncols) ? NT : (ncols - t0);
-            const int base = (int) it.get_group(1) * 16;
+            const int T_actual = (t0 + NT <= ncols) ? NT : (ncols - t0);
             const int sid = (int) it.get_local_id(1);
-            const uint32_t* w_u32 = reinterpret_cast<const uint32_t*>(weights);
+            const int base = (int) it.get_group(1) * 16;
             i4e::simd<uint32_t, 16> row(base, 1);
             auto valid = row < uint32_t(N);
-            i4e::simd<uint32_t, 16> safe_row = row;
-            safe_row.merge(uint32_t(N - 1), !valid);
-            i4e::simd<uint32_t, 16> row_off = safe_row * RB;
             i4e::simd<float, 16> acc[2][NT];
 #pragma unroll
             for (int half = 0; half < 2; ++half) {
 #pragma unroll
                 for (int e = 0; e < NT; ++e) acc[half][e] = 0.f;
             }
-            const bool odd_lane = (sid & 1) != 0;
             for (int kb = sid; kb < KB; kb += 16) {
-                const uint32_t blk_off = uint32_t(kb) * 34u;
-                i4e::simd<float, 16> d;
-                i4e::simd<uint32_t, 128> bw;
-                if (!odd_lane) {
-                    i4e::simd<uint32_t, 16> wv[9];
-#pragma unroll
-                    for (int k = 0; k < 9; ++k)
-                        wv[k] = i4e::gather<uint32_t, 16>(w_u32, row_off + (blk_off + uint32_t(k * 4)));
-                    i4e::simd<uint16_t, 16> dh = wv[0] & 0xffffu;
-                    d = dh.template bit_cast_view<sycl::half>().read();
-#pragma unroll
-                    for (int k = 0; k < 8; ++k)
-                        bw.template select<16, 1>(k * 16) = (wv[k] >> 16) | (wv[k + 1] << 16);
-                } else {
-                    auto dw0 = i4e::gather<uint32_t, 16>(w_u32, row_off + (blk_off - 2u));
-                    i4e::simd<uint16_t, 16> dh = dw0 >> 16;
-                    d = dh.template bit_cast_view<sycl::half>().read();
-#pragma unroll
-                    for (int k = 0; k < 8; ++k)
-                        bw.template select<16, 1>(k * 16) =
-                            i4e::gather<uint32_t, 16>(w_u32, row_off + (blk_off + 2u + uint32_t(k * 4)));
-                }
-                i4e::simd<int8_t, 512> B = bw.template bit_cast_view<int8_t>();
+                const uint8_t* block = weights + size_t(base) * RB + kb * 544;
+                auto dh = i4e::block_load<uint16_t, 16>(reinterpret_cast<const uint16_t*>(block));
+                i4e::simd<float, 16> d = dh.template bit_cast_view<sycl::half>().read();
+                auto bytes = i4e::block_load<uint64_t, 64>(reinterpret_cast<const uint64_t*>(block + 32));
+                i4e::simd<int8_t, 512> B = bytes.template bit_cast_view<int8_t>();
 #pragma unroll
                 for (int e0 = 0; e0 < NT; e0 += 4) {
                     i4e::simd<int32_t, 64> aw = 0;
-                    i4e::simd<float, 4> act_scale = 0.f;
+                    i4e::simd<float, 4> activation_scale = 0.f;
 #pragma unroll
                     for (int e = 0; e < 4; ++e) {
-                        if (e0 + e < T_tile) {
+                        if (e0 + e < T_actual) {
                             const uint8_t* raw = reinterpret_cast<const uint8_t*>(acts + (size_t) (t0 + e0 + e) * KB + kb);
                             i4e::simd<uint32_t, 8> offsets(4, 4);
                             auto u = i4e::gather<int32_t, 8>(reinterpret_cast<const int32_t*>(raw), offsets);
                             aw.template select<4, 1>(e * 16) = u.template select<4, 1>(0);
                             aw.template select<4, 1>(e * 16 + 12) = u.template select<4, 1>(4);
                             i4e::simd<uint16_t, 1> dsbits = reinterpret_cast<const uint16_t*>(raw)[0];
-                            i4e::simd<float, 1> dsval = dsbits.template bit_cast_view<sycl::half>().read();
-                            act_scale[e] = dsval[0];
+                            i4e::simd<float, 1> dsvalue = dsbits.template bit_cast_view<sycl::half>().read();
+                            activation_scale[e] = dsvalue[0];
                         }
                     }
                     i4e::simd<int8_t, 256> A = aw.template bit_cast_view<int8_t>();
@@ -6562,7 +6534,7 @@ void b70_q8_xmx_launch(const uint8_t* weights, const Q81Block* acts, float* y,
                     auto dots = i4e::xmx::dpas<8, 8, int32_t>(zero, B, A);
 #pragma unroll
                     for (int e = 0; e < 4; ++e) {
-                        const float ds = act_scale[e];
+                        const float ds = activation_scale[e];
                         const i4e::simd<float, 16> factor = d * ds;
 #pragma unroll
                         for (int half = 0; half < 2; ++half) {
@@ -6583,330 +6555,74 @@ void b70_q8_xmx_launch(const uint8_t* weights, const Q81Block* acts, float* y,
                     i4e::slm_block_store<float, 16>(((sid * 2 + half) * NT + e) * 64, acc[half][e]);
             }
             i4e::barrier();
-            if (sid < T_tile) {
-                i4e::simd<float, 16> p[16];
+            if (sid < T_actual) {
+                i4e::simd<float, 16> partial[16];
 #pragma unroll
                 for (int v = 0; v < 16; ++v)
-                    p[v] = i4e::slm_block_load<float, 16>((v * NT + sid) * 64) +
-                           i4e::slm_block_load<float, 16>(((v + 16) * NT + sid) * 64);
+                    partial[v] = i4e::slm_block_load<float, 16>((v * NT + sid) * 64) +
+                                 i4e::slm_block_load<float, 16>(((v + 16) * NT + sid) * 64);
 #pragma unroll
-                for (int off = 8; off; off >>= 1) {
+                for (int off = 8; off; off /= 2) {
 #pragma unroll
-                    for (int v = 0; v < off; ++v) p[v] += p[v + off];
+                    for (int v = 0; v < off; ++v) partial[v] += partial[v + off];
                 }
                 float* yt = y + (size_t) (t0 + sid) * (size_t) N;
-                i4e::scatter<float, 16>(yt, row * 4u, p[0], valid);
+                i4e::scatter<float, 16>(yt, row * 4u, partial[0], valid);
             }
         });
 }
-
-template <int NT> class B70Q6KXmxKernel;
-template <int NT>
-void b70_q6k_xmx_launch(const uint8_t* weights, const Q81Block* acts, float* y,
-                        int blocks_per_row, int N, int ncols, sycl::queue* q) {
-#pragma clang fp contract(off)
-    static_assert(NT == 8 || NT == 16);
-    constexpr int WG = 32;
-    const uint32_t RB = uint32_t(blocks_per_row) * 210u;
-    const int x_stride = blocks_per_row * 8;
-    const size_t t_tiles = (size_t) ((ncols + NT - 1) / NT);
-    const size_t n_tiles = (size_t) ((N + 15) / 16);
-    q->parallel_for<B70Q6KXmxKernel<NT>>(
-        sycl::nd_range<2>({t_tiles, n_tiles * WG}, {1, WG}),
-        [=](sycl::nd_item<2> it) [[intel::sycl_explicit_simd]] {
-            i4e::slm_init<32 * NT * 16 * 4>();
-            const int t0 = (int) it.get_group(0) * NT;
-            const int T_tile = (t0 + NT <= ncols) ? NT : (ncols - t0);
-            const int base = (int) it.get_group(1) * 16;
-            const int lane = (int) it.get_local_id(1);
-            const int g = lane & 7;
-            const int sub = lane >> 3;
-            const int vh_shift = 2 * ((g & 3) >> 1);
-            const int qh4_idx = 2 * (g >> 2) + (g & 1);
-            const int scale_offset = 8 * (g >> 2) + (g & 3);
-            const int bq8_offset = 4 * (g >> 2) + ((g & 3) >> 1);
-            const int u_int4 = g & 1;
-            const uint32_t* w_u32 = reinterpret_cast<const uint32_t*>(weights);
-            i4e::simd<uint32_t, 16> row(base, 1);
-            auto valid = row < uint32_t(N);
-            i4e::simd<uint32_t, 16> safe_row = row;
-            safe_row.merge(uint32_t(N - 1), !valid);
-            i4e::simd<uint32_t, 16> row_off = safe_row * RB;
-            i4e::simd<float, 16> acc[NT];
-#pragma unroll
-            for (int e = 0; e < NT; ++e) acc[e] = 0.f;
-            const bool odd_blk = (sub & 1) != 0;
-            for (int kbx = sub; kbx < blocks_per_row; kbx += 4) {
-                const uint32_t blk_off = uint32_t(kbx) * 210u;
-                const int kby = kbx * 8;
-                i4e::simd<uint32_t, 16> vl[4], vh[4];
-                if (!odd_blk) {
-#pragma unroll
-                    for (int p = 0; p < 4; ++p) {
-                        vl[p] = i4e::gather<uint32_t, 16>(w_u32, row_off + (blk_off + uint32_t(16 * g + 4 * p)));
-                        vh[p] = i4e::gather<uint32_t, 16>(w_u32, row_off + (blk_off + uint32_t(128 + 16 * qh4_idx + 4 * p)));
-                    }
-                } else {
-                    i4e::simd<uint32_t, 16> wl[5], wh[5];
-#pragma unroll
-                    for (int p = 0; p < 5; ++p) {
-                        wl[p] = i4e::gather<uint32_t, 16>(w_u32, row_off + (blk_off + uint32_t(16 * g + 4 * p) - 2u));
-                        wh[p] = i4e::gather<uint32_t, 16>(w_u32, row_off + (blk_off + uint32_t(128 + 16 * qh4_idx + 4 * p) - 2u));
-                    }
-#pragma unroll
-                    for (int p = 0; p < 4; ++p) {
-                        vl[p] = (wl[p] >> 16) | (wl[p + 1] << 16);
-                        vh[p] = (wh[p] >> 16) | (wh[p + 1] << 16);
-                    }
-                }
-                // Load d (half at blk_off + 208) using 4-byte aligned in-bounds word
-                i4e::simd<uint16_t, 16> dh;
-                if (!odd_blk) {
-                    dh = i4e::gather<uint32_t, 16>(w_u32, row_off + (blk_off + 208u)) & 0xffffu;
-                } else {
-                    dh = i4e::gather<uint32_t, 16>(w_u32, row_off + (blk_off + 206u)) >> 16;
-                }
-                i4e::simd<float, 16> d = dh.template bit_cast_view<sycl::half>().read();
-                // Load int8 scales[scale_offset] and scales[scale_offset + 4] via aligned 4-byte gather
-                const uint32_t sc0_b = blk_off + 192u + uint32_t(scale_offset);
-                const uint32_t sc1_b = sc0_b + 4u;
-                auto sw0 = i4e::gather<uint32_t, 16>(w_u32, row_off + (sc0_b & ~3u));
-                auto sw1 = i4e::gather<uint32_t, 16>(w_u32, row_off + (sc1_b & ~3u));
-                i4e::simd<uint32_t, 16> sb0 = (sw0 >> ((sc0_b & 3u) * 8u)) & 0xffu;
-                i4e::simd<uint32_t, 16> sb1 = (sw1 >> ((sc1_b & 3u) * 8u)) & 0xffu;
-                i4e::simd<int32_t, 16> sc0_i = i4e::simd<int32_t, 16>(sb0 ^ 0x80u) - 128;
-                i4e::simd<int32_t, 16> sc1_i = i4e::simd<int32_t, 16>(sb1 ^ 0x80u) - 128;
-                i4e::simd<float, 16> dsc0 = d * i4e::simd<float, 16>(sc0_i);
-                i4e::simd<float, 16> dsc1 = d * i4e::simd<float, 16>(sc1_i);
-
-                i4e::simd<uint32_t, 128> bw;
-#pragma unroll
-                for (int p = 0; p < 4; ++p) {
-                    const i4e::simd<uint32_t, 16> vhs = vh[p] >> vh_shift;
-                    i4e::simd<uint32_t, 16> r0 = (vl[p] & 0x0f0f0f0fu) | ((vhs << 4) & 0x30303030u);
-                    i4e::simd<uint32_t, 16> r1 = ((vl[p] >> 4) & 0x0f0f0f0fu) | (((vhs >> 4) << 4) & 0x30303030u);
-                    i4e::simd<int8_t, 64> b0 = r0.template bit_cast_view<int8_t>() - int8_t(32);
-                    i4e::simd<int8_t, 64> b1 = r1.template bit_cast_view<int8_t>() - int8_t(32);
-                    bw.template select<16, 1>(p * 16) = b0.template bit_cast_view<uint32_t>();
-                    bw.template select<16, 1>((4 + p) * 16) = b1.template bit_cast_view<uint32_t>();
-                }
-                i4e::simd<int8_t, 512> B = bw.template bit_cast_view<int8_t>();
-#pragma unroll
-                for (int e0 = 0; e0 < NT; e0 += 4) {
-                    i4e::simd<int32_t, 64> aw = 0;
-                    i4e::simd<float, 4> ds0 = 0.f, ds1 = 0.f;
-#pragma unroll
-                    for (int e = 0; e < 4; ++e) {
-                        if (e0 + e < T_tile) {
-                            const Q81Block* xb = acts + (size_t) (t0 + e0 + e) * x_stride + kby + bq8_offset;
-                            const uint8_t* raw0 = reinterpret_cast<const uint8_t*>(&xb[0]);
-                            const uint8_t* raw1 = reinterpret_cast<const uint8_t*>(&xb[2]);
-                            i4e::simd<uint32_t, 4> off4(uint32_t(4 + 16 * u_int4), 4);
-                            aw.template select<4, 1>(e * 16) =
-                                i4e::gather<int32_t, 4>(reinterpret_cast<const int32_t*>(raw0), off4);
-                            aw.template select<4, 1>(e * 16 + 12) =
-                                i4e::gather<int32_t, 4>(reinterpret_cast<const int32_t*>(raw1), off4);
-                            i4e::simd<uint16_t, 1> d0b = reinterpret_cast<const uint16_t*>(raw0)[0];
-                            i4e::simd<uint16_t, 1> d1b = reinterpret_cast<const uint16_t*>(raw1)[0];
-                            ds0[e] = d0b.template bit_cast_view<sycl::half>().read()[0];
-                            ds1[e] = d1b.template bit_cast_view<sycl::half>().read()[0];
-                        }
-                    }
-                    i4e::simd<int8_t, 256> A = aw.template bit_cast_view<int8_t>();
-                    i4e::simd<int32_t, 128> zero = 0;
-                    auto dots = i4e::xmx::dpas<8, 8, int32_t>(zero, B, A);
-#pragma unroll
-                    for (int e = 0; e < 4; ++e) {
-                        const i4e::simd<float, 16> s0 = dots.template select<16, 1>(e * 32);
-                        const i4e::simd<float, 16> s1 = dots.template select<16, 1>(e * 32 + 16);
-                        const i4e::simd<float, 16> p0 = (dsc0 * ds0[e]) * s0;
-                        const i4e::simd<float, 16> p1 = (dsc1 * ds1[e]) * s1;
-                        i4e::simd<float, 16> term = p0 + p1;
-                        term.merge(0.f, !valid);
-                        const i4e::simd<float, 16> next = acc[e0 + e] + term;
-                        acc[e0 + e].merge(next, valid);
-                    }
-                }
-            }
-#pragma unroll
-            for (int e = 0; e < NT; ++e)
-                i4e::slm_block_store<float, 16>((lane * NT + e) * 64, acc[e]);
-            i4e::barrier();
-            if (lane < T_tile) {
-                i4e::simd<float, 16> p[16];
-#pragma unroll
-                for (int v = 0; v < 16; ++v)
-                    p[v] = i4e::slm_block_load<float, 16>((v * NT + lane) * 64) +
-                           i4e::slm_block_load<float, 16>(((v + 16) * NT + lane) * 64);
-#pragma unroll
-                for (int off = 8; off; off >>= 1) {
-#pragma unroll
-                    for (int v = 0; v < off; ++v) p[v] += p[v + off];
-                }
-                float* yt = y + (size_t) (t0 + lane) * (size_t) N;
-                i4e::scatter<float, 16>(yt, row * 4u, p[0], valid);
-            }
-        });
 }
-template <int NT> class B70Q6KPlanarXmxKernel;
-template <int NT>
-void b70_q6k_planar_xmx_launch(const Q6Planar& wp, const Q81Block* acts, float* y, int ncols, sycl::queue* q) {
-#pragma clang fp contract(off)
-    static_assert(NT == 8 || NT == 16);
-    constexpr int WG = 32;
-    const int blocks_per_row = wp.n_in / 256;
-    const int N = wp.n_out;
-    const int x_stride = blocks_per_row * 8;
-    const uint32_t* ql_u32 = reinterpret_cast<const uint32_t*>(wp.ql);
-    const uint32_t* qh_u32 = reinterpret_cast<const uint32_t*>(wp.qh);
-    const uint32_t* sc_u32 = reinterpret_cast<const uint32_t*>(wp.sc);
-    const uint32_t* dp_u32 = reinterpret_cast<const uint32_t*>(wp.d);
-    const size_t t_tiles = (size_t) ((ncols + NT - 1) / NT);
-    const size_t n_tiles = (size_t) ((N + 15) / 16);
-    q->parallel_for<B70Q6KPlanarXmxKernel<NT>>(
-        sycl::nd_range<2>({t_tiles, n_tiles * WG}, {1, WG}),
-        [=](sycl::nd_item<2> it) [[intel::sycl_explicit_simd]] {
-            i4e::slm_init<32 * NT * 16 * 4>();
-            const int t0 = (int) it.get_group(0) * NT;
-            const int T_tile = (t0 + NT <= ncols) ? NT : (ncols - t0);
-            const int base = (int) it.get_group(1) * 16;
-            const int lane = (int) it.get_local_id(1);
-            const int g = lane & 7;
-            const int sub = lane >> 3;
-            const int vh_shift = 2 * ((g & 3) >> 1);
-            const int qh4_idx = 2 * (g >> 2) + (g & 1);
-            const int bq8_offset = 4 * (g >> 2) + ((g & 3) >> 1);
-            const int u_int4 = g & 1;
-            i4e::simd<uint32_t, 16> row(base, 1);
-            auto valid = row < uint32_t(N);
-            i4e::simd<uint32_t, 16> safe_row = row;
-            safe_row.merge(uint32_t(N - 1), !valid);
-            i4e::simd<uint32_t, 16> row_bi = safe_row * uint32_t(blocks_per_row);
-            i4e::simd<float, 16> acc[NT];
-#pragma unroll
-            for (int e = 0; e < NT; ++e) acc[e] = 0.f;
-            for (int kbx = sub; kbx < blocks_per_row; kbx += 4) {
-                const int kby = kbx * 8;
-                i4e::simd<uint32_t, 16> bi = row_bi + uint32_t(kbx);
-                i4e::simd<uint32_t, 16> ql_base = bi * 128u + uint32_t(16 * g);
-                i4e::simd<uint32_t, 16> qh_base = bi * 64u + uint32_t(16 * qh4_idx);
-                i4e::simd<uint32_t, 128> bw;
-#pragma unroll
-                for (int p = 0; p < 4; ++p) {
-                    auto vl = i4e::gather<uint32_t, 16>(ql_u32, ql_base + uint32_t(4 * p));
-                    auto vh = i4e::gather<uint32_t, 16>(qh_u32, qh_base + uint32_t(4 * p)) >> vh_shift;
-                    i4e::simd<uint32_t, 16> r0 = (vl & 0x0f0f0f0fu) | ((vh << 4) & 0x30303030u);
-                    i4e::simd<uint32_t, 16> r1 = ((vl >> 4) & 0x0f0f0f0fu) | (((vh >> 4) << 4) & 0x30303030u);
-                    i4e::simd<int8_t, 64> b0 = r0.template bit_cast_view<int8_t>() - int8_t(32);
-                    i4e::simd<int8_t, 64> b1 = r1.template bit_cast_view<int8_t>() - int8_t(32);
-                    bw.template select<16, 1>(p * 16) = b0.template bit_cast_view<uint32_t>();
-                    bw.template select<16, 1>((4 + p) * 16) = b1.template bit_cast_view<uint32_t>();
-                }
-                i4e::simd<int8_t, 512> B = bw.template bit_cast_view<int8_t>();
-                // Load d (half at bi * 2) and s2 (uint16 at bi * 16 + 2 * g) via aligned 4-byte gathers
-                i4e::simd<uint32_t, 16> d_boff = bi * 2u;
-                auto dw = i4e::gather<uint32_t, 16>(dp_u32, d_boff & ~3u);
-                i4e::simd<uint16_t, 16> dh = (dw >> ((d_boff & 2u) * 8u)) & 0xffffu;
-                i4e::simd<float, 16> d = dh.template bit_cast_view<sycl::half>().read();
-                const uint32_t sc_g_off = uint32_t(2 * g);
-                auto sw = i4e::gather<uint32_t, 16>(sc_u32, bi * 16u + (sc_g_off & ~3u));
-                i4e::simd<uint32_t, 16> s2 = (sw >> ((sc_g_off & 2u) * 8u)) & 0xffffu;
-                i4e::simd<int32_t, 16> sc0_i = i4e::simd<int32_t, 16>((s2 & 0xffu) ^ 0x80u) - 128;
-                i4e::simd<int32_t, 16> sc1_i = i4e::simd<int32_t, 16>(((s2 >> 8) & 0xffu) ^ 0x80u) - 128;
-                i4e::simd<float, 16> dsc0 = d * i4e::simd<float, 16>(sc0_i);
-                i4e::simd<float, 16> dsc1 = d * i4e::simd<float, 16>(sc1_i);
 
-#pragma unroll
-                for (int e0 = 0; e0 < NT; e0 += 4) {
-                    i4e::simd<int32_t, 64> aw = 0;
-                    i4e::simd<float, 4> ds0 = 0.f, ds1 = 0.f;
-#pragma unroll
-                    for (int e = 0; e < 4; ++e) {
-                        if (e0 + e < T_tile) {
-                            const Q81Block* xb = acts + (size_t) (t0 + e0 + e) * x_stride + kby + bq8_offset;
-                            const uint8_t* raw0 = reinterpret_cast<const uint8_t*>(&xb[0]);
-                            const uint8_t* raw1 = reinterpret_cast<const uint8_t*>(&xb[2]);
-                            i4e::simd<uint32_t, 4> off4(uint32_t(4 + 16 * u_int4), 4);
-                            aw.template select<4, 1>(e * 16) =
-                                i4e::gather<int32_t, 4>(reinterpret_cast<const int32_t*>(raw0), off4);
-                            aw.template select<4, 1>(e * 16 + 12) =
-                                i4e::gather<int32_t, 4>(reinterpret_cast<const int32_t*>(raw1), off4);
-                            i4e::simd<uint16_t, 1> d0b = reinterpret_cast<const uint16_t*>(raw0)[0];
-                            i4e::simd<uint16_t, 1> d1b = reinterpret_cast<const uint16_t*>(raw1)[0];
-                            ds0[e] = d0b.template bit_cast_view<sycl::half>().read()[0];
-                            ds1[e] = d1b.template bit_cast_view<sycl::half>().read()[0];
-                        }
-                    }
-                    i4e::simd<int8_t, 256> A = aw.template bit_cast_view<int8_t>();
-                    i4e::simd<int32_t, 128> zero = 0;
-                    auto dots = i4e::xmx::dpas<8, 8, int32_t>(zero, B, A);
-#pragma unroll
-                    for (int e = 0; e < 4; ++e) {
-                        const i4e::simd<float, 16> s0 = dots.template select<16, 1>(e * 32);
-                        const i4e::simd<float, 16> s1 = dots.template select<16, 1>(e * 32 + 16);
-                        const i4e::simd<float, 16> p0 = (dsc0 * ds0[e]) * s0;
-                        const i4e::simd<float, 16> p1 = (dsc1 * ds1[e]) * s1;
-                        i4e::simd<float, 16> term = p0 + p1;
-                        term.merge(0.f, !valid);
-                        const i4e::simd<float, 16> next = acc[e0 + e] + term;
-                        acc[e0 + e].merge(next, valid);
-                    }
-                }
-            }
-#pragma unroll
-            for (int e = 0; e < NT; ++e)
-                i4e::slm_block_store<float, 16>((lane * NT + e) * 64, acc[e]);
-            i4e::barrier();
-            if (lane < T_tile) {
-                i4e::simd<float, 16> p[16];
-#pragma unroll
-                for (int v = 0; v < 16; ++v)
-                    p[v] = i4e::slm_block_load<float, 16>((v * NT + lane) * 64) +
-                           i4e::slm_block_load<float, 16>(((v + 16) * NT + lane) * 64);
-#pragma unroll
-                for (int off = 8; off; off >>= 1) {
-#pragma unroll
-                    for (int v = 0; v < off; ++v) p[v] += p[v + off];
-                }
-                float* yt = y + (size_t) (t0 + lane) * (size_t) N;
-                i4e::scatter<float, 16>(yt, row * 4u, p[0], valid);
-            }
-        });
+bool b60_mtp_q8_wide_soa_probe(const void* w, const void* x, float* y, int K, int N, int T, void* stream) {
+    if (T <= 8 || N % 16 != 0 || N <= 0) return false;
+    auto* q = strata::q_of(stream);
+    const auto* weights = static_cast<const uint8_t*>(w);
+    const auto* acts = static_cast<const Q81Block*>(x);
+    if (K == 2560) { mtp_q8_wide_soa_launch<80>(weights, acts, y, N, T, q); return true; }
+    if (K == 6144) { mtp_q8_wide_soa_launch<192>(weights, acts, y, N, T, q); return true; }
+    if (K == 640)  { mtp_q8_wide_soa_launch<20>(weights, acts, y, N, T, q); return true; }
+    if (K == 2048) { mtp_q8_wide_soa_launch<64>(weights, acts, y, N, T, q); return true; }
+    if (K == 4096) { mtp_q8_wide_soa_launch<128>(weights, acts, y, N, T, q); return true; }
+    if (K == 512)  { mtp_q8_wide_soa_launch<16>(weights, acts, y, N, T, q); return true; }
+    return false;
 }
-}  // namespace
+
+ void b60_mtp_q8_multi_soa_probe(const void*w,const void*x,float*y,int K,int N,int T,void*stream){
+ if(T==1){b60_mtp_q8_soa_probe(w,x,y,K,N,stream);return;}
+ if(T<2||T>8||N%16||N<=0)throw std::invalid_argument("MTP multi Q8 SoA shape");
+ auto*q=strata::q_of(stream);const auto*weights=static_cast<const uint8_t*>(w);const auto*acts=static_cast<const Q81Block*>(x);
+ if(K==2560){if(T<=4)mtp_q8_multi_soa_launch<4,80>(weights,acts,y,N,q,T);else mtp_q8_multi_soa_launch<8,80>(weights,acts,y,N,q,T);}
+ else if(K==6144){if(T<=4)mtp_q8_multi_soa_launch<4,192>(weights,acts,y,N,q,T);else mtp_q8_multi_soa_launch<8,192>(weights,acts,y,N,q,T);}
+ else if(K==640){if(T<=4)mtp_q8_multi_soa_launch<4,20>(weights,acts,y,N,q,T);else mtp_q8_multi_soa_launch<8,20>(weights,acts,y,N,q,T);}
+ else if(K==2048){if(T<=4)mtp_q8_multi_soa_launch<4,64>(weights,acts,y,N,q,T);else mtp_q8_multi_soa_launch<8,64>(weights,acts,y,N,q,T);}
+ else if(K==4096){if(T<=4)mtp_q8_multi_soa_launch<4,128>(weights,acts,y,N,q,T);else mtp_q8_multi_soa_launch<8,128>(weights,acts,y,N,q,T);}
+ else if(K==512){if(T<=4)mtp_q8_multi_soa_launch<4,16>(weights,acts,y,N,q,T);else mtp_q8_multi_soa_launch<8,16>(weights,acts,y,N,q,T);}
+ else throw std::invalid_argument("MTP multi Q8 SoA columns");
+}
+
+// ================================ STRATA_KQP_B70=1: 0-ULP Direct Raw-Weight ESIMD INT8 XMX ================================
+// Implemented in pure-ESIMD TU src/kernels/cuda/b70_xmx_esimd.dp.cpp for clean Xe2 AOT SPIR-V splitting.
+bool b70_esimd_q8_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+bool b70_esimd_q6k_raw_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+bool b70_esimd_q6k_planar_mmvq(const uint8_t* ql, const uint8_t* qh, const uint8_t* sc, const void* d_half,
+                               int n_in, int n_out, const void* x_q8_1, float* y, int ncols, void* stream);
 
 bool b70_q8_xmx_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
-    if (ncols < 4 || n_out <= 0 || n_in <= 0 || (n_in % 64) != 0) return false;
-    if ((reinterpret_cast<uintptr_t>(weights) & 3u) != 0) return false;
-    const int KB = n_in / 32;
-    if (uint64_t(n_out) * uint64_t(KB) * 34ull >= (1ull << 31)) return false;
-    auto* q = strata::q_of(stream);
-    if (ncols <= 8) b70_q8_xmx_launch<8>(static_cast<const uint8_t*>(weights), static_cast<const Q81Block*>(x_q8_1), y, KB, n_out, ncols, q);
-    else b70_q8_xmx_launch<16>(static_cast<const uint8_t*>(weights), static_cast<const Q81Block*>(x_q8_1), y, KB, n_out, ncols, q);
-    return true;
+    return b70_esimd_q8_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
 
 bool b70_q6k_xmx_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
-    if (ncols < 4 || n_out <= 0 || n_in <= 0 || (n_in % 512) != 0) return false;
-    auto* q = strata::q_of(stream);
+    if (ncols <= 8 || n_out <= 0 || n_in <= 0 || (n_in % 512) != 0) return false;
     const auto& preg = q6_planar_registry();
     if (!preg.empty()) {
         const auto found = preg.find(weights);
         if (found != preg.end()) {
             if (found->second.n_in != n_in || found->second.n_out != n_out) return false;
-            const int blocks_per_row = n_in / 256;
-            if (uint64_t(n_out) * uint64_t(blocks_per_row) * 128ull >= (1ull << 31)) return false;
-            if (ncols <= 8) b70_q6k_planar_xmx_launch<8>(found->second, static_cast<const Q81Block*>(x_q8_1), y, ncols, q);
-            else b70_q6k_planar_xmx_launch<16>(found->second, static_cast<const Q81Block*>(x_q8_1), y, ncols, q);
-            return true;
+            return b70_esimd_q6k_planar_mmvq(found->second.ql, found->second.qh, found->second.sc, found->second.d,
+                                             n_in, n_out, x_q8_1, y, ncols, stream);
         }
     }
-    if ((reinterpret_cast<uintptr_t>(weights) & 3u) != 0) return false;
-    const int blocks_per_row = n_in / 256;
-    if (uint64_t(n_out) * uint64_t(blocks_per_row) * 210ull >= (1ull << 31)) return false;
-    if (ncols <= 8) b70_q6k_xmx_launch<8>(static_cast<const uint8_t*>(weights), static_cast<const Q81Block*>(x_q8_1), y, blocks_per_row, n_out, ncols, q);
-    else b70_q6k_xmx_launch<16>(static_cast<const uint8_t*>(weights), static_cast<const Q81Block*>(x_q8_1), y, blocks_per_row, n_out, ncols, q);
-    return true;
+    return b70_esimd_q6k_raw_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
 
 } // namespace strata::kernels
