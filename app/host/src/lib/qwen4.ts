@@ -38,6 +38,18 @@ export const qwen4KvChoices = (build?: string | null, backend?: string | null): 
 export const qwen4KvDefault = (build?: string | null): string => { const src = kvSource(build), word = QWEN4_KV_DEFAULT[src]; return kvReady(src, word) ? word : 'fp16'; };
 /** The format a start uses: the person's word when this build takes it, else the catalog row's own pick (`auto`: the default, stepped down int8 -> k8v4 -> q4_0 when the context does not fit), else the build's default. */
 export const qwen4KvPick = (build?: string | null, backend?: string | null, kv?: string | null, offered?: readonly string[] | null, auto?: string | null): string => { const list = offered?.length ? offered : qwen4KvChoices(build, backend); if (QWEN4_KV_BACKEND_CHOICES[String(backend || '').toLowerCase()]) return list[0]; return kv && list.includes(kv) ? kv : auto && list.includes(auto) ? auto : qwen4KvDefault(build); };
+// Extra choices from the installed engine, separate from the ordinary setup table.
+export interface KvarnOption {
+  kv: string;
+  routes: { streaming: boolean; batch: boolean; split: boolean; mtp: boolean; pipeline_windows: boolean }[];
+}
+export function kvarnControls(option: KvarnOption, split: boolean, mtp: boolean, streamed: boolean, parallel: number) {
+  const routes = option.routes.filter(row => (!split || row.split) && (!mtp || row.mtp));
+  return {
+    streaming: routes.some(row => row.streaming && (parallel === 1 || row.batch)),
+    batch: routes.some(row => row.batch && (!streamed || row.streaming)),
+  };
+}
 export const QWEN4_KV_LABELS: Readonly<Record<string, string>> = Object.freeze({ int8: 'INT8', fp16: 'FP16', k8v4: 'K8 / V4', q4_0: 'Q4', fp8: 'FP8' });
 /** What each format is for, in one line (qwen4_family.KV_WORDS): the strings q427 to q430. */
 export const QWEN4_KV_HINTS: Readonly<Record<string, string>> = Object.freeze({ int8: 'int8: same quality as fp16, faster prompt reading.', k8v4: 'k8v4 and q4_0: less memory for long context.', q4_0: 'k8v4 and q4_0: less memory for long context.', fp16: 'fp16: the reference, most memory.', fp8: 'fp8: like int8, slightly less exact; NVIDIA first.' });

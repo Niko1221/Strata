@@ -10,7 +10,8 @@
  */
 import { existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { capture as captureUserArgs, setFlag as setUserFlag, stamped as stampedUserArgs } from './native-user-args.mjs';
+import { parseSaved as parseRoles } from './gpu-roles.mjs';
+import { capture as captureUserArgs, setFlag as setUserFlag, stamped as stampedUserArgs, groups, flagOf } from './native-user-args.mjs';
 export const QWEN4_ARCH = 'qwen4exp_q4_lite';
 export const QWEN4_FAMILY = 'qwen4-35b-a3b';
 export const QWEN4_COMPONENT = 'strata-q4-lite';
@@ -75,6 +76,61 @@ export const QWEN4_STRATA_COMING_NOTE = 'Coming with the engine: the draft layer
 /** The K/V cache format (mirrors qwen4_family.py KV_CHOICES / KV_DEFAULT / KV_READY / KV_BACKENDS and src/lib/qwen4.ts; the host test pins the three): which formats a build takes and which it starts with. */
 export const QWEN4_KV_CHOICES = Object.freeze({ gguf: Object.freeze(['int8', 'fp16', 'k8v4', 'fp8', 'q4_0']), strata: Object.freeze(['int8', 'fp16', 'k8v4', 'fp8', 'q4_0']) });
 export const QWEN4_KV_DEFAULT = Object.freeze({ gguf: 'int8', strata: 'int8' });
+
+/** Optional formats are discovered on demand. A format-only v1 engine can run a single resident request. */
+export function qwen4KvarnOptions(caps) {
+  if (caps?.version !== 1 || !Array.isArray(caps.formats)) return [];
+  const routes = Array.isArray(caps.routes) ? caps.routes : [];
+  return Array.from({ length: 7 }, (_, i) => 'kvarn' + (i + 2)).filter(kv => caps.formats.includes(kv)).map(kv => ({
+    kv,
+    routes: routes.filter(row => Array.isArray(row?.formats) && row.formats.includes(kv)).map(row => ({
+      streaming: row.streaming === true, batch: row.batch === true, split: row.split === true,
+      mtp: row.mtp === true, pipeline_windows: row.pipeline_windows === true,
+    })),
+  }));
+}
+
+/** Apply an explicit Expert choice only to the launch copy, after user flags, GPU placement and drafting. */
+export function qwen4KvarnLaunch(cfg, choice, options) {
+  if (cfg.exe !== 'component:' + QWEN4_COMPONENT || cfg.arch !== QWEN4_ARCH || (cfg.backend ?? 'cuda') !== 'cuda'
+      || !isQwen4GgufBuild(qwen4BuildOfConfig(cfg)) || !/\.gguf$/i.test(qwen4ModelArg(cfg))) {
+    throw new Error('KVarN needs a Qwen4 GGUF model with the installed CUDA engine.');
+  }
+  if (qwen4LoopChoice(cfg) === 'on' || qwen4HasLoopFlags(cfg)) throw new Error('Turn off Loop to use KVarN.');
+  const { kv, context, resident, parallel } = choice ?? {};
+  const option = options.find(item => item.kv === kv);
+  if (!option) throw new Error('The installed engine does not offer this KVarN format.');
+  if (!Number.isInteger(context) || context < 1 || context > 1048576 || !Number.isInteger(resident) || resident < 0 || resident > context
+      || !Number.isInteger(parallel) || parallel < 1 || parallel > QWEN4_PARALLEL_MAX) {
+    throw new Error('Choose a valid resident window and number of concurrent requests.');
+  }
+  const flags = groups(cfg.args);
+  const flag = g => flagOf(g).split('=')[0];
+  const has = key => flags.some(g => flag(g) === key);
+  const ctx = flags.filter(g => ['--max-context', '--max-ctx'].includes(flag(g))).at(-1);
+  if (Number(ctx?.[1] ?? ctx?.[0].split('=')[1]) !== context) throw new Error('The prepared model context differs from the selected context. Apply the new context first.');
+  const required = [];
+  if (resident > 0 && resident < context) {
+    if (process.env.STRATA_KV_MAIN_OFF !== undefined || cfg.env?.STRATA_KV_MAIN_OFF !== undefined) throw new Error('STRATA_KV_MAIN_OFF disables the selected window.');
+    required.push('streaming');
+  }
+  if (parallel > 1) required.push('batch');
+  if (flags.some(g => flag(g) === '--pipeline-windows' && !['0', 'off', 'false', 'no', 'none'].includes(g[1] ?? g[0].split('=')[1]))) required.push('pipeline_windows');
+  if (required.length) {
+    // Mirror server_parts.engines.gpu_list. A nonempty GPU list wins over saved roles.
+    const cards = (Array.isArray(cfg.gpu) ? cfg.gpu : String(cfg.gpu ?? '').split(',')).filter(g => String(g).trim());
+    const count = cards.length || Object.values(parseRoles(cfg.gpu_roles) ?? {}).filter(role => role !== 'off').length;
+    if (has('--layer-split') || (count > 1 && !has('--peer-device'))) required.push('split');
+    if (cfg[QWEN4_MTP_KEY] || has('--mtp') || has('--batch-mtp')) required.push('mtp');
+    if (!option.routes.some(row => required.every(key => row[key] === true))) throw new Error('The engine does not support this KVarN combination (' + required.join(', ') + ').');
+  }
+  const replace = new Set(['--kv', '--kv-resident', '--kv-tail', '--kv-tail-tokens', '--kv-kvarn-iters', '--batch', '--parallel', '--slots', '--k', '--v']);
+  const strip = args => groups(args).filter(g => !replace.has(flag(g))).flat();
+  const next = { ...cfg, parallel, args: [...strip(cfg.args), '--kv', kv, '--kv-resident', String(resident)] };
+  if (cfg.user_args) next.user_args = strip(cfg.user_args);
+  if (cfg.args_written) next.args_written = [...next.args];
+  return next;
+}
 /** Per (source/format): does the engine take it today? Only a true is offered or written (every format is ready on both engines; the standalone host's crash is fixed by f-0226-q4-kvfix: qwen4_family.py KV_READY is the table, turn an entry off there and here together). */
 export const QWEN4_KV_READY = Object.freeze({ 'gguf/fp16': true, 'gguf/int8': true, 'gguf/k8v4': true, 'gguf/q4_0': true, 'gguf/fp8': true, 'strata/fp16': true, 'strata/int8': true, 'strata/k8v4': true, 'strata/q4_0': true, 'strata/fp8': true });
 export const QWEN4_KV_BACKENDS = Object.freeze({ fp8: Object.freeze(['cuda']) });

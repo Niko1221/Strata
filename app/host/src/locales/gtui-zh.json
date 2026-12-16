@@ -133,5 +133,11 @@
  "q474": "推理级别",
  "q475": "保留的空闲显存",
  "q476": "使用主 strata 引擎",
- "q477": "可选：一次性转换 Compact/Balanced/Ultra 的稠密部分，并在主 strata 引擎中原地运行路由专家及 CPU 池卸载（设置 STRATA_QWEN4_ON_MAIN=1）。"
+ "q477": "可选：一次性转换 Compact/Balanced/Ultra 的稠密部分，并在主 strata 引擎中原地运行路由专家及 CPU 池卸载（设置 STRATA_QWEN4_ON_MAIN=1）。",
+ "q478": "检查 KVarN 支持",
+ "q479": "此引擎不支持 KVarN。",
+ "q480": "仅用于本次加载。请关闭 Loop 以使用 KVarN。",
+ "q481": "常驻显存的词元数",
+ "q482": "设为零时，整个缓存都保留在 GPU 上。",
+ "q483": "请关闭 Loop 并选择支持的 KVarN 窗口大小和请求数。"
 }

@@ -352,6 +352,12 @@ export function createControl({ control = findControl(), env = process.env, run 
       if (result.json?.ok) return result.json;
       throw failure(result, 'The engine could not be deleted.');
     },
+    async kvCapabilities() {
+      // Only Control resolves and verifies the installed component. Never execute a path from a run config.
+      const result = await call(['components', 'kv-capabilities', '--output', 'json'], { timeoutMs: 30_000 });
+      if (result.code === 0 && result.json?.version === 1) return result.json;
+      throw new Error('This Strata installation could not report its Qwen4 CUDA cache formats.');
+    },
     async engine({ backend = null } = {}) {
       const result = await call(['components', 'engine', '--output', 'json', ...(backend ? ['--backend', backend] : [])], { timeoutMs: 30_000 });
       if (result.json) return result.json;                  // exit 5 still carries the report and the notice
