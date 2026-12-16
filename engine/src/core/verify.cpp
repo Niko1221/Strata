@@ -435,7 +435,7 @@ bool batch_side_mixer_on() {
     static const bool v = [] {
         const char* e = std::getenv("STRATA_BATCH_SIDE_MIXER");
         if (e != nullptr && e[0] != '\0') return e[0] != '0';
-        return strata::core::kqp_parallel_active();
+        return strata::core::kqp_parallel_or_amd_batch();
     }();
     return v;
 }

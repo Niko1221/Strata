@@ -23,6 +23,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#if defined(STRATA_USE_HIP)
+#include "strata/core/kqp_amd.hpp"
+#endif
 
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && \
     (defined(__CUDACC__) || defined(STRATA_ENABLE_CUDA) || defined(CUDART_VERSION) || __has_include(<cuda_runtime.h>))
@@ -207,8 +210,16 @@ inline int kqp_parallel_moe_tc_min() {
     return v < 1 ? 1 : v;
 }
 
+inline bool kqp_parallel_or_amd_batch() {
+#if defined(STRATA_USE_HIP)
+    return kqp_parallel_active() || kqp_amd_batch();
+#else
+    return kqp_parallel_active();
+#endif
+}
+
 inline int kqp_parallel_df2_lease_count() {
-    if (!kqp_parallel_active()) return 0;
+    if (!kqp_parallel_or_amd_batch()) return 0;
     const int v = kqp_parallel_env_int("STRATA_KQP_PARALLEL_DF2_LEASE", 4);
     return v < 0 ? 0 : (v > 32 ? 32 : v);
 }
@@ -218,12 +229,12 @@ inline bool kqp_parallel_gdn_r2_enabled() {
     return kqp_parallel_env_truthy(std::getenv("STRATA_KQP_PARALLEL_GDN_R2"));
 }
 
-/// Auto-coalesced multi-prompt BGEN admission + batched first-token verify (default ON under STRATA_KQP_PARALLEL=1).
+/// Auto-coalesced multi-prompt BGEN admission + batched first-token verify (default ON under STRATA_KQP_PARALLEL=1 or KQP AMD).
 /// In EXACT mode (default): runs each prompt at its exact single-prompt M directly into bslot_ss (0 copies, 0-ULP)
 /// followed by ONE batched K-row first-token verify. In FAST mode (or STRATA_KQP_COALESCE_BGEN=fast/2): stacks prompts
 /// into ONE layer-major Prefill::run_multi pass.
 inline bool kqp_parallel_coalesce_bgen() {
-    if (!kqp_parallel_active()) return false;
+    if (!kqp_parallel_or_amd_batch()) return false;
     const char* v = std::getenv("STRATA_KQP_COALESCE_BGEN");
     if (v != nullptr && v[0] != '\0') return kqp_parallel_env_truthy(v);
     return true;
@@ -236,21 +247,25 @@ inline bool kqp_parallel_coalesce_bgen_stacked() {
         if (v[0] == '2' || v[0] == 'f' || v[0] == 'F') return true;
         if (v[0] == 'e' || v[0] == 'E') return false;
     }
+#if defined(STRATA_USE_HIP)
+    return kqp_parallel_fast() || kqp_r9700_fast() || kqp_strix_fast();
+#else
     return kqp_parallel_fast();
+#endif
 }
 
-/// Power-of-two bucketed fixed graphs {8, 16, 32, 64, 128} under self-commit (default ON under STRATA_KQP_PARALLEL=1).
+/// Power-of-two bucketed fixed graphs {8, 16, 32, 64, 128} under self-commit (default ON under STRATA_KQP_PARALLEL=1 or KQP AMD).
 inline bool kqp_parallel_bucket_graph() {
-    if (!kqp_parallel_active()) return false;
+    if (!kqp_parallel_or_amd_batch()) return false;
     const char* v = std::getenv("STRATA_KQP_BUCKET_GRAPH");
     if (v != nullptr && v[0] != '\0') return kqp_parallel_env_truthy(v);
     return true;
 }
 
-/// Multi-slot lossless speculative batching (Suffix + Sliding-Ring Batch MTP) under STRATA_KQP_PARALLEL=1 (default ON).
+/// Multi-slot lossless speculative batching (Suffix + Sliding-Ring Batch MTP) under STRATA_KQP_PARALLEL=1 or KQP AMD (default ON).
 /// Set STRATA_KQP_SPEC_BATCH=2 (or =force) to bypass the online acceptance-rate auto-gate.
 inline bool kqp_parallel_spec_batch() {
-    if (!kqp_parallel_active()) return false;
+    if (!kqp_parallel_or_amd_batch()) return false;
     const char* v = std::getenv("STRATA_KQP_SPEC_BATCH");
     if (v != nullptr && v[0] != '\0') return kqp_parallel_env_truthy(v);
     return true;
@@ -262,9 +277,9 @@ inline bool kqp_parallel_spec_batch_force() {
     return v != nullptr && (v[0] == '2' || v[0] == 'f' || v[0] == 'F');
 }
 
-/// Sliding-ring KV window (in cells) for batch slot MTP drafters under STRATA_KQP_PARALLEL=1 (default 512 -> ~1.5 MiB/slot).
+/// Sliding-ring KV window (in cells) for batch slot MTP drafters under STRATA_KQP_PARALLEL=1 or KQP AMD (default 512 -> ~1.5 MiB/slot).
 inline int64_t kqp_parallel_mtp_ring() {
-    if (!kqp_parallel_active()) return 0;
+    if (!kqp_parallel_or_amd_batch()) return 0;
     const int v = kqp_parallel_env_int("STRATA_KQP_MTP_RING", 512);
     return v < 0 ? 0 : (int64_t) v;
 }

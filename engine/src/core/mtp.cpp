@@ -458,7 +458,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     max_t_ = max_t;
     rt_dir_ = rt_dir;
     // (the draft layer's kernels - the resident grouping, the grouped experts, the fused reads - are built for the narrow window)
-    const int max_t_lim = strata::core::kqp_parallel_active()
+    const int max_t_lim = strata::core::kqp_parallel_or_amd_batch()
                               ? strata::kernels::kQsaAttnMaxSlots
                               : strata::kernels::kVerifyNarrowT;
     if (max_t < 1 || max_t > max_t_lim) { err = "mtp: max_t out of range"; return false; }
@@ -3317,7 +3317,7 @@ bool MtpDrafter::can_draft_slots(const BatchSlotDraft* items, int n_items, int n
 
 bool MtpDrafter::ensure_batch_mtp_buffers(std::string& err, int64_t slot_cap_hint) {
     if (bm_ready_) return true;
-    const int max_m = strata::core::kqp_parallel_active()
+    const int max_m = strata::core::kqp_parallel_or_amd_batch()
                           ? strata::kernels::kQsaAttnMaxSlots
                           : (strata::core::r9700_q4_active() ? 32 : std::min(strata::kernels::kFusedGrMaxT, 8));
     const int cap_m = std::min(max_t_, std::min(strata::kernels::kQsaAttnMaxSlots, max_m));
@@ -3326,7 +3326,7 @@ bool MtpDrafter::ensure_batch_mtp_buffers(std::string& err, int64_t slot_cap_hin
     const uint64_t M = (uint64_t) cap_m, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc;
     const uint64_t NH = (uint64_t) g.n_head, NKV = (uint64_t) g.n_head_kv, FF = (uint64_t) g.n_ff;
     const uint64_t D = HC * N, LR = (uint64_t) g.hc_lr;
-    const bool want_hc_q8 = strata::core::kqp_parallel_active() && (D % 32) == 0 && (LR % 32) == 0 &&
+    const bool want_hc_q8 = strata::core::kqp_parallel_or_amd_batch() && (D % 32) == 0 && (LR % 32) == 0 &&
                             bf16("attn_hyper_connection.input_mix_weight_down.weight") != nullptr &&
                             bf16("attn_hyper_connection.input_mix_weight_up.weight") != nullptr &&
                             bf16("mlp_hyper_connection.input_mix_weight_down.weight") != nullptr &&
@@ -3343,7 +3343,7 @@ bool MtpDrafter::ensure_batch_mtp_buffers(std::string& err, int64_t slot_cap_hin
         const char* v = std::getenv("STRATA_BATCH_MTP_ATTN_SLOTS");
         return v == nullptr || v[0] == '\0' ? -1 : (std::atoi(v) != 0 ? 1 : 0);
     }();
-    const uint64_t attn_lim = strata::core::kqp_parallel_active()
+    const uint64_t attn_lim = strata::core::kqp_parallel_or_amd_batch()
                                   ? (192ull * 1024ull * 1024ull)
                                   : (strata::core::r9700_q4_active() ? (96ull * 1024ull * 1024ull) : (32ull * 1024ull * 1024ull));
     const bool want_attn_slots = attn_slots_env > 0 || (attn_slots_env < 0 && attn_bytes <= attn_lim);
@@ -3537,7 +3537,7 @@ bool MtpDrafter::record_front_slots(int T, const int32_t* tok_d, const int32_t* 
             fwht256_inplace_cuda(kcur_, (int64_t) T * NKV, cs);
             fwht256_inplace_cuda(vcur_, (int64_t) T * NKV, cs);
         }
-        bool all_q8_res = (T >= 2 && (strata::core::r9700_q4_active() || strata::core::kqp_parallel_active()));
+        bool all_q8_res = (T >= 2 && (strata::core::r9700_q4_active() || strata::core::kqp_parallel_or_amd_batch()));
         for (int t = 0; all_q8_res && t < T; ++t) {
             const QsaState& st = *states[t];
             if (st.kv_q4 || !st.kv_int8) all_q8_res = false;
@@ -3972,7 +3972,7 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
             }
         }
         const bool multi_mode = (n_drafts > 1) || (max_keep > 2) || (sl_win != window_) || (sl_cap != cap_) ||
-                                strata::core::kqp_parallel_active();
+                                strata::core::kqp_parallel_or_amd_batch();
         const bool use_direct = multi_mode || (strata::core::r9700_q4_active() && direct_r97);
         cudaGraphExec_t exec = nullptr;
         if (!use_direct) {

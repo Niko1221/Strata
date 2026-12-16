@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include "strata/kernels/dense_i8_tc.hpp"
 #include "strata/core/r9700_q4.hpp"
+#include "strata/core/kqp_amd.hpp"
 #include "strata/core/kqp_parallel.hpp"
 #if __has_include("strata/core/kqp_cuda.hpp")
 #include "strata/core/kqp_cuda.hpp"
@@ -8178,7 +8179,24 @@ struct GrContigR97 {
     bool has_inj;
     bool want_q8;
 };
-// The R9700 kernels below are for the Qwen4 q4_lite geometry only. In any other geometry (Flash-Next default build,
+
+__device__ __forceinline__ GrContigR97 gr_advance_tok(GrContigR97 g, int t0) {
+    constexpr size_t kQ8RowBytes = (size_t) (N / 32) * 36u;
+    g.a0.R     += (size_t) t0 * D;
+    g.a0.mixed += (size_t) t0 * N;
+    g.a0.lo    += (size_t) t0 * LR;
+    g.a0.rs    += (size_t) t0 * HC;
+    if (g.a0.apply) {
+        g.a0.R_out    += (size_t) t0 * D;
+        g.a0.bo_prev  += (size_t) t0 * N;
+        g.a0.inj_prev += (size_t) t0 * HC;
+    }
+    if (g.has_inj && g.a0.inject_out != nullptr) g.a0.inject_out += (size_t) t0 * HC;
+    if (g.want_q8 && g.a0.q8_mixed != nullptr)
+        g.a0.q8_mixed = reinterpret_cast<uint8_t*>(g.a0.q8_mixed) + (size_t) t0 * kQ8RowBytes;
+    return g;
+}
+// The kernels below are for the Qwen4 q4_lite geometry only. In any other geometry (Flash-Next default build,
 // HY4, ...) fused_gr_q8_r97_exact returns false before any launch, so they still compile there but never run.
 constexpr bool kR97GrGeom = (N == 2048 && HC == 4 && LR == 256);
 
@@ -8259,10 +8277,22 @@ __device__ __forceinline__ void gr_r97_ssp4(float* __restrict__ ssp, const GrCon
 #endif
 }
 
-template <int T>
+template <int T, bool WIDE = false>
 __global__ void __launch_bounds__(THREADS, 2) gr_down_q8_r97_kernel(GrContigR97 g,
                                                                     float* __restrict__ part,
-                                                                    float* __restrict__ ssg_w) {
+                                                                    float* __restrict__ ssg_w,
+                                                                    int n_chunks = 1) {
+    int rg = (int) blockIdx.x;
+    if constexpr (WIDE) {
+        rg = (int) blockIdx.x / n_chunks;
+        const int ch = (int) blockIdx.x - rg * n_chunks;
+        const int t0 = ch * 16;
+        g = gr_advance_tok(g, t0);
+        part  += (size_t) t0 * Q8_NKC * PR;
+        ssg_w += (size_t) t0 * Q8_NKC * WARPS;
+    } else {
+        (void) n_chunks;
+    }
     constexpr int P = pow2_ceil(T);
     constexpr int RPW = 2;                   // 2 rows/warp -> 16 rows/CTA -> 17 x 8 = 136 CTAs (~2.1 CTAs/CU, 2x less R+bo+xs traffic!)
     constexpr int RG_ = LR / (WARPS * RPW);  // 256 / 16 = 16 (+ 1 inj = 17)
@@ -8272,7 +8302,7 @@ __global__ void __launch_bounds__(THREADS, 2) gr_down_q8_r97_kernel(GrContigR97 
     __shared__ __align__(16) float xs[T][KTILE];
 
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
-    const int rg = blockIdx.x, kc = blockIdx.y, c = kc / Q8_CPS;
+    const int kc = blockIdx.y, c = kc / Q8_CPS;
     const bool inj = rg == RG_;
     const bool inj_bf16 = inj && g.a0.q8_inject == nullptr;
     const bool active_r0 = inj ? (g.has_inj && warp < HC) : true;
@@ -8412,8 +8442,8 @@ __global__ void __launch_bounds__(THREADS) gr_mid_q8_r97_kernel(GrContigR97 g,
     }
 }
 
-template <int T>
-__global__ void __launch_bounds__(512, 1) gr_up_q8_r97_kernel(GrContigR97 g) {
+template <int T, bool WIDE = false>
+__global__ void __launch_bounds__(512, 1) gr_up_q8_r97_kernel(GrContigR97 g, int n_chunks = 1) {
     constexpr int P = pow2_ceil(T);
     constexpr int U_THREADS = 512;
     constexpr int U_WARPS = 16;
@@ -8423,7 +8453,15 @@ __global__ void __launch_bounds__(512, 1) gr_up_q8_r97_kernel(GrContigR97 g) {
     __shared__ float rsS[T][HC];
     __shared__ float gout[T][HC][U_COLS];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
-    const int d0 = blockIdx.x * U_COLS;
+    int d_blk = (int) blockIdx.x;
+    if constexpr (WIDE) {
+        d_blk = (int) blockIdx.x / n_chunks;
+        const int ch = (int) blockIdx.x - d_blk * n_chunks;
+        g = gr_advance_tok(g, ch * 16);
+    } else {
+        (void) n_chunks;
+    }
+    const int d0 = d_blk * U_COLS;
     const int tk = tsum_token<P>(lane);
     const bool owner = lane == tsum_lane<P>(tk) && tk < T;
     if (t < T * HC) {
@@ -8494,7 +8532,7 @@ __global__ void __launch_bounds__(512, 1) gr_up_q8_r97_kernel(GrContigR97 g) {
             for (int o = 16; o > 0; o >>= 1) qsum += __shfl_xor_sync(0xffffffffu, qsum, o);
             const float d = q8_1_finite(q81_div(amax, 127.0f));
             const int8_t q = q8_1_quant(xi, d, amax);
-            GrQ81* y = reinterpret_cast<GrQ81*>(g.a0.q8_mixed) + (size_t) warp * (N / 32) + blockIdx.x;
+            GrQ81* y = reinterpret_cast<GrQ81*>(g.a0.q8_mixed) + (size_t) warp * (N / 32) + d_blk;
             y->qs[lane] = q;
             if (lane == 0) y->ds = q8_1_ds(d, qsum);
         }
@@ -8588,6 +8626,40 @@ static bool fused_gr_q8_r97_exact(const FusedGrArgs* a, int n_tok, void* stream,
     }
     if (out_q8) *out_q8 = want_q8;
     return true;
+}
+
+static bool fused_gr_q8_r97_exact_wide(const FusedGrArgs* a, int n_tok, void* stream,
+                                       unsigned long long* stamp_buf, int stamp_i0, bool* out_q8) {
+    if constexpr (!kR97GrGeom) {
+        (void) a; (void) n_tok; (void) stream; (void) stamp_buf; (void) stamp_i0; (void) out_q8;
+        return false;
+    }
+    if (n_tok <= 16 || n_tok > kFusedGrWideT || a == nullptr) return false;
+    if (!fused_gr_q8_r97_exact_can_run(a, n_tok, stream)) return false;
+    const bool has_inj = (a[0].q8_inject != nullptr || a[0].w_inject != nullptr) && a[0].inject_out != nullptr;
+    const bool want_q8 = a[0].q8_mixed != nullptr;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    cudaStream_t st = (cudaStream_t) stream;
+    WideGrScratch& scr = g_wide_gr_scr[dev];
+    if (scr.u_buf == nullptr) return false;
+    const int n_chunks = n_tok / 16;
+    const int T_full = n_chunks * 16;
+    const int rem = n_tok - T_full;
+    float* part  = scr.u_buf;
+    float* ssg_w = scr.u_buf + (size_t) T_full * Q8_NKC * PR;
+    GrContigR97 g{a[0], has_inj, want_q8};
+    if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
+    gr_down_q8_r97_kernel<16, true><<<dim3((unsigned) ((LR / (WARPS * 2) + 1) * n_chunks), (unsigned) Q8_NKC), THREADS, 0, st>>>(g, part, ssg_w, n_chunks);
+    gr_mid_q8_r97_kernel<16><<<(unsigned) T_full, THREADS, 0, st>>>(g, part, ssg_w);
+    if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
+    gr_up_q8_r97_kernel<16, true><<<(unsigned) ((N / 32) * n_chunks), 512, 0, st>>>(g, n_chunks);
+    if (rem > 0) {
+        bool q8_rem = false;
+        if (!fused_gr_q8_r97_exact(a + T_full, rem, stream, nullptr, 0, &q8_rem)) return false;
+    }
+    if (out_q8) *out_q8 = want_q8;
+    return cudaGetLastError() == cudaSuccess;
 }
 #endif
 
@@ -10063,7 +10135,7 @@ static bool fused_gr_q8_r97_coop_exact(const FusedGrArgs* a, int n_tok, void* st
         (void) a; (void) n_tok; (void) stream; (void) stamp_buf; (void) stamp_i0; (void) out_q8;
         return false;
     }
-    if (!strata::core::r9700_q4_exact()) return false;
+    if (!strata::core::r9700_q4_exact() && !strata::core::kqp_r9700_active()) return false;
     static const bool on = strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_HC_COOP_EXACT", true);
     if (!on) return false;
     if (n_tok < 1 || n_tok > 32 || a == nullptr) return false;
@@ -10206,15 +10278,26 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
             if (all_ok) return all_q8;
         }
     }
-    if (n_tok >= 1 && n_tok <= kFusedGrWideT && a != nullptr && strata::core::r9700_q4_hc_r97()) {
+    if (n_tok >= 1 && n_tok <= kFusedGrWideT && a != nullptr && (strata::core::r9700_q4_hc_r97() || strata::core::kqp_amd_dec())) {
         if (n_tok <= 32) {
             bool q8_r97 = false;
             if (fused_gr_q8_r97_coop_exact(a, n_tok, stream, stamp_buf, stamp_i0, &q8_r97)) return q8_r97;
+        } else if (strata::core::kqp_r9700_active()) {
+            bool all_ok = true, all_q8 = true;
+            for (int t0 = 0; t0 < n_tok && all_ok; t0 += 32) {
+                const int nt = (n_tok - t0 > 32) ? 32 : (n_tok - t0);
+                bool q8_s = false;
+                all_ok = fused_gr_q8_r97_coop_exact(a + t0, nt, stream, (t0 == 0) ? stamp_buf : nullptr, stamp_i0, &q8_s);
+                all_q8 = all_q8 && q8_s;
+            }
+            if (all_ok) return all_q8;
         }
         if (n_tok <= 16) {
             bool q8_r97 = false;
             if (fused_gr_q8_r97_exact(a, n_tok, stream, stamp_buf, stamp_i0, &q8_r97)) return q8_r97;
         } else {
+            bool q8_r97 = false;
+            if (fused_gr_q8_r97_exact_wide(a, n_tok, stream, stamp_buf, stamp_i0, &q8_r97)) return q8_r97;
             bool all_ok = true, all_q8 = true;
             for (int t0 = 0; t0 < n_tok && all_ok; t0 += 16) {
                 const int nt = (n_tok - t0 > 16) ? 16 : (n_tok - t0);
@@ -10784,7 +10867,8 @@ int fused_gr_variant() {
 
 void fused_gr_check() {
     if (kFusedGrWideT > kFusedGrMaxT && ((dense_i8_tc_supported() && dense_i8_tc_type_ok(8)) ||
-                                         strata::core::r9700_q4_hc_r97() || strata::core::kqp_parallel_exact()
+                                         strata::core::r9700_q4_hc_r97() || strata::core::kqp_amd_dec() ||
+                                         strata::core::kqp_parallel_exact()
 #if STRATA_FUSED_GR_HAS_KQP_CUDA
                                          || strata::core::kqp_cuda_exact()
 #endif
