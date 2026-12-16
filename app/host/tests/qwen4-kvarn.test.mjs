@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
 import { build } from 'esbuild';
 import { createControl } from '../server/control-runtime.mjs';
-import { qwen4KvarnOptions, qwen4KvarnLaunch } from '../server/qwen4.mjs';
+import { qwen4KvarnOptions, qwen4KvarnLaunch, qwen4KvarnPipeline } from '../server/qwen4.mjs';
 
 const cfg = {
   arch: 'qwen4exp_q4_lite', exe: 'component:strata-q4-lite', model_name: 'qwen4-35b-a3b-ud-q5_k_xl',
@@ -14,6 +14,115 @@ const choice = { kv: 'kvarn4', resident: 196608, parallel: 4, context: 524288 };
 const formats = ['int8', 'kvarn4', 'kvarn2', 'kvarn9'];
 const combined = { formats: ['kvarn4'], streaming: true, batch: true, split: true, mtp: true };
 const options = (...routes) => qwen4KvarnOptions({ version: 1, formats, routes });
+
+test('solo pipeline requires the effective split and MTP, even for resident KV', () => {
+  const row = { ...combined, batch: false, pipeline_windows: true };
+  const single = { ...choice, resident: 0, parallel: 1 };
+  const saved = { ...cfg, qwen4_mtp: undefined, user_args: ['--pipeline-windows', '1'] };
+  const launch = (extra, caps = options(row)) => qwen4KvarnLaunch({ ...saved, ...extra }, single, caps);
+  assert.equal(qwen4KvarnPipeline(saved, {}), true, 'setup may still choose cards and fetch MTP');
+  for (const setup of [{ mtp: 'auto', drafting: 'off' }, { mtp: 'OFF' }, { drafting: 'auto', drafter: 'Off' }]) {
+    assert.throws(() => qwen4KvarnPipeline(saved, setup), /MTP/);
+  }
+  assert.equal(qwen4KvarnPipeline(saved, { mtp: 'ON', drafting: 'off' }), true);
+  for (const gpu of [[0], [0, 1]]) for (const mtp of ['on', 'off']) {
+    const setup = () => qwen4KvarnPipeline(saved, { gpus: gpu, mtp });
+    const run = () => launch({ gpu, args: mtp === 'on' ? [...cfg.args, '--mtp', 'rt', '--spec', '3'] : cfg.args });
+    if (gpu.length > 1 && mtp === 'on') {
+      assert.equal(setup(), true);
+      assert.deepEqual(run().user_args, saved.user_args);
+    } else {
+      assert.throws(setup, /GPUs|MTP/);
+      assert.throws(run, /GPUs|MTP/);
+    }
+  }
+  const draft = { args: [...cfg.args, '--mtp', 'rt', '--spec', '2'] };
+  const three = { ...draft, gpu: [0, 1, 2], layer_split: '22' };
+  assert.throws(() => launch(three), /layer split/);
+  assert.throws(() => launch({ ...three, layer_split: [22], user_args: ['--pipeline-windows', '2'] }), /layer split/);
+  assert.doesNotThrow(() => launch({ ...three, args: [...draft.args, '--layer-split', '22'] }));
+  for (const extra of [{ gpu: [] }, { gpu: [1, 1] }, { mtp: false }, { qwen4_mtp_mode: 'off' },
+    { drafting: 'dflash2' }, { qwen4_mtp: 'missing' }, { args: [...cfg.args, '--batch-mtp', '1'] },
+    { args: [...cfg.args, '--mtp', 'rt', '--spec', '1'] }]) assert.throws(() => launch({ ...draft, ...extra }), /GPUs|MTP/);
+  for (const key of ['mtp', 'split']) assert.throws(() => launch(draft, options({ ...row, [key]: false }, combined)), /combination/);
+  assert.doesNotThrow(() => launch({ gpu: [0], user_args: ['--pipeline-windows', '0'] }, options()));
+});
+
+test('pipeline checks respect hand edits and removals since the last setup', () => {
+  const choice1 = { ...choice, parallel: 1, resident: 0 };
+  const edited = (old, current) => {
+    const user_args = ['--pipeline-windows', old];
+    return { ...cfg, gpu: 0, user_args, args_written: [...cfg.args, ...user_args],
+      args: current === null ? cfg.args : [...cfg.args, '--pipeline-windows', current] };
+  };
+  for (const current of ['0', null]) {
+    const saved = edited('1', current);
+    assert.equal(qwen4KvarnPipeline(saved, { gpu: 0 }), false);
+    const result = qwen4KvarnLaunch(saved, choice1, options());
+    assert.deepEqual(result.user_args, current === null ? [] : ['--pipeline-windows', '0']);
+    assert.deepEqual(saved.user_args, ['--pipeline-windows', '1']);
+  }
+  const on = edited('0', '1');
+  assert.throws(() => qwen4KvarnPipeline(on, { gpu: 0 }), /GPUs/);
+  assert.throws(() => qwen4KvarnLaunch(on, choice1, options()), /GPUs/);
+});
+
+test('pipeline modes distinguish two stages from larger splits and reject incompatible options', () => {
+  const saved = { ...cfg, qwen4_mtp: undefined, gpu: undefined, gpu_roles: { 0: 'helper', 1: 'helper', 2: 'main' },
+    layer_split: [12, 24], args: [...cfg.args, '--mtp', 'rt', '--spec', '2'] };
+  const launch = (mode, ...extra) => qwen4KvarnLaunch({ ...saved, user_args: ['--pipeline-windows=' + mode, ...extra] },
+    { ...choice, parallel: 1 }, options({ ...combined, batch: false, pipeline_windows: true }));
+  assert.throws(() => launch(1), /two stages/);
+  assert.deepEqual(launch(2).user_args, ['--pipeline-windows', '2']);
+  assert.throws(() => launch(3), /0, 1 or 2/);
+  for (const extra of [['--adapt-async', '1'], ['--expert-cache-device1', 'auto'], ['--peer-device', '1'],
+    ['--split-device', '0'], ['--split-device', '1,1'], ['--split-device', '1,3']]) assert.throws(() => launch(2, ...extra));
+});
+
+test('pipeline rejects nondecimal or out-of-range MTP and split values before native parsing', () => {
+  const saved = { ...cfg, qwen4_mtp: undefined, gpu: [0, 1, 2], layer_split: '12,24',
+    args: [...cfg.args, '--pipeline-windows', '2', '--mtp', 'rt', '--spec', '2'] };
+  const launch = (user_args, patch = {}) => qwen4KvarnLaunch({ ...saved, user_args, ...patch },
+    { ...choice, parallel: 1 }, options({ ...combined, batch: false, pipeline_windows: true }));
+  for (const spec of ['1e1', '0x2', '2.0', 'Infinity', '2147483648', '-2', '1', '9', '2abc']) {
+    assert.throws(() => launch(['--spec', spec]), /spec/);
+    assert.throws(() => launch(['--spec=' + spec]), /spec/);
+  }
+  for (const list of ['0x1,2', '1e0,2', '1, 2', '1,2.0', '+1,2', '1,', '1,,2', '1,01']) {
+    assert.throws(() => launch(['--split-device', list]), /split|GPUs/);
+  }
+  for (const list of ['0xA,22', '1e1,22', '10, 22', '1,22', '22,22', '30,22', '22,40', '10,,22', '2,3,4,5,6,7,8,9']) {
+    assert.throws(() => launch(['--layer-split', list], { gpu: undefined }), /split|stages/);
+  }
+  for (const layer_split of [[20, 19], '22,22', '1,30', '20,40', '2e1,30']) {
+    assert.throws(() => launch([], { layer_split }), /split/);
+  }
+  assert.throws(() => launch([], { gpu: ['0', '1', '0x2'] }), /GPU/);
+  assert.throws(() => launch(['--adapt-async', '0x1']), /adapt-async/);
+  assert.throws(() => launch(['--spec-min-p', 'NaN']), /spec-min-p/);
+  assert.throws(() => launch(['--spec', '2', 'extra']), /spec/);
+  assert.throws(() => launch(['--max-context=0x80000']), /max-context/);
+  assert.throws(() => launch(['--draft', 'invalid']), /MTP/);
+  assert.doesNotThrow(() => launch(['--spec', '08', '--split-device', '2,1', '--layer-split', '2,39']));
+  assert.doesNotThrow(() => launch([], { layer_split: ' 2, 39 ' }));
+});
+
+test('the pipeline launch copy passes native option and value tokens, including user overrides', () => {
+  const args = [...cfg.args, '--pipeline-windows=1', '--layer-split=22', '--split-device=1',
+    '--draft=mtp', '--mtp=path=rt', '--spec=2', '--spec-min-p=0.5', '--adapt-async=0', '--expert-cache-device1=0'];
+  const saved = { ...cfg, qwen4_mtp: undefined, args, user_args: ['--pipeline-windows=2', '--spec=3'], args_written: args };
+  const single = { ...choice, parallel: 1 };
+  const caps = options({ ...combined, batch: false, pipeline_windows: true });
+  const result = qwen4KvarnLaunch(saved, single, caps);
+  assert.deepEqual(result.args, [...cfg.args.slice(0, 4), '--pipeline-windows', '1', '--layer-split', '22', '--split-device', '1',
+    '--draft', 'mtp', '--mtp', 'path=rt', '--spec', '2', '--spec-min-p', '0.5', '--adapt-async', '0', '--expert-cache-device1', '0',
+    '--kv', 'kvarn4', '--kv-resident', '196608']);
+  assert.deepEqual(result.args_written, result.args);
+  assert.deepEqual(result.user_args, ['--pipeline-windows', '2', '--spec', '3']);
+  assert.deepEqual(saved.user_args, ['--pipeline-windows=2', '--spec=3']);
+  assert.throws(() => qwen4KvarnLaunch({ ...saved, user_args: ['--mtp=--draft'] }, single, caps));
+  assert.throws(() => qwen4KvarnLaunch({ ...saved, user_args: ['--batch-mtp=1'] }, single, caps), /takes no value/);
+});
 
 test('only Control probes the installed engine, with fixed arguments and a bounded timeout', async () => {
   const control = createControl({ control: {}, run: async (args, opts) => {

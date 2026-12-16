@@ -91,6 +91,68 @@ function fixture({ config = {}, needed = true, refresh = undefined, neededThrows
 // the Models screen's own Load: no downloadDrafter (the page never sends it), Auto
 const load = (f, args = {}) => f.native.operation('load', { model: 'qwen4-35b-a3b-ud-q4_k_xl', ...args });
 
+test('KVarN pipeline checks explicit setup choices before installer calls, and resolved MTP at load', async () => {
+  const f = fixture({ config: { user_args: ['--pipeline-windows=1'], gpu: [0, 1] }, needed: false });
+  try {
+    const formats = ['kvarn4'];
+    const row = { formats, streaming: true, split: true, mtp: true, pipeline_windows: true };
+    f.control.kvCapabilities = async () => ({ version: 1, formats, routes: [row] });
+    await f.native.refresh(true);
+    const kvarn = { kv: 'kvarn4', context: 131072, resident: 0, parallel: 1, loop: false };
+    const setup = { family: 'qwen4-35b-a3b', model: 'UD-Q4_K_XL', context: 131072, kvarn };
+    await assert.rejects(f.native.plan({ ...setup, gpu: 0 }), /GPUs/);
+    await assert.rejects(f.native.plan({ ...setup, mtp: 'off' }), /MTP/);
+    await assert.rejects(f.native.plan({ ...setup, mtp: 'auto', drafting: 'off' }), /MTP/);
+    await assert.rejects(f.native.plan({ ...setup, mtp: 'OFF' }), /MTP/);
+    const rejected = await finish(f.native, f.native.operation('install', { ...setup, gpus: '0,1,2' }).id);
+    assert.match(rejected.error, /two stages/);
+    row.split = false;
+    await assert.rejects(f.native.plan(setup), /combination/);
+    assert.equal(f.names().includes('plan'), false);
+    row.split = true;
+    await f.native.plan(setup);
+    assert.equal(f.names().includes('plan'), true);
+    const loaded = await finish(f.native, load(f, { kvarn }).id);
+    assert.equal(loaded.state, 'done', loaded.error);
+    assert.equal(f.saved.at(-1).qwen4_mtp, f.mtp);
+    const profile = f.saved.at(-1);
+    for (const tokens of [profile.args, profile.user_args]) {
+      assert.equal(tokens.includes('--pipeline-windows=1'), false);
+      const at = tokens.indexOf('--pipeline-windows');
+      assert.deepEqual(tokens.slice(at, at + 2), ['--pipeline-windows', '1']);
+    }
+    assert.deepEqual(JSON.parse(readFileSync(f.configPath, 'utf8')).user_args, ['--pipeline-windows=1']);
+    assert.match((await finish(f.native, load(f, { kvarn, values: { q4_mtp: 'off' } }).id)).error, /MTP/);
+    assert.notEqual(JSON.parse(readFileSync(f.configPath, 'utf8')).mtp, false);
+  } finally { await f.native.close(); f.cleanup(); }
+});
+
+test('KVarN setup and load agree when hand edits override saved pipeline flags', async () => {
+  const f = fixture({ config: { gpu: 0 }, needed: false });
+  try {
+    f.control.kvCapabilities = async () => ({ version: 1, formats: ['kvarn4'] });
+    const base = JSON.parse(readFileSync(f.configPath, 'utf8'));
+    const edit = (old, current) => {
+      const user_args = ['--pipeline-windows', old];
+      writeFileSync(f.configPath, JSON.stringify({ ...base, user_args, args_written: [...base.args, ...user_args],
+        args: [...base.args, '--pipeline-windows', current] }));
+    };
+    const kvarn = { kv: 'kvarn4', context: 131072, resident: 0, parallel: 1 };
+    const setup = { family: 'qwen4-35b-a3b', model: 'UD-Q4_K_XL', context: 131072, gpu: 0, kvarn };
+    edit('0', '1');
+    await f.native.refresh(true);
+    await assert.rejects(f.native.plan(setup), /GPUs/);
+    assert.match((await finish(f.native, load(f, { kvarn }).id)).error, /GPUs/);
+    assert.equal(f.names().includes('plan'), false);
+    edit('1', '0');
+    await f.native.plan(setup);
+    const loaded = await finish(f.native, load(f, { kvarn }).id);
+    assert.equal(loaded.state, 'done', loaded.error);
+    const tokens = f.saved.at(-1).user_args;
+    assert.equal(tokens[tokens.indexOf('--pipeline-windows') + 1], '0');
+  } finally { await f.native.close(); f.cleanup(); }
+});
+
 test('KVarN with Loop checks setup and load independently, without refreshing the draft layer', async () => {
   const f = fixture();
   try {
