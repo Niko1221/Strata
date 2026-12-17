@@ -87,6 +87,12 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
             // teacher-forced one token per request, 36 x 160 tokens: top-1 0.96042 / KL 0.044561 against 0.95937 / 0.045222 without it, a repeat of
             // the latter 0.95885 / 0.045756); GSQ decode at d0 / 4K / 16K 35.4 / 37.2 / 36.6 -> 37.5 / 38.6 / 37.8 tok/s.
             {"STRATA_HIP_FAST_DEC", "1"},
+            // PP890 (0.2.34): the prompt experts of the i-quant pairs on the 890M's fused decode -> LDS -> WMMA kernels (STRATA_PP890_MOE) with FP16 down
+            // rows (STRATA_PF_DM16).  Compiled only into a gfx1150 build (STRATA_HIP_GFX1150).  Measured on the 890M (GSQ-RCO-IQ3_S, the Control's fresh
+            // config, plain runs, 2 rotated rounds): prompt 4K / 16K 444 / 432 -> 613 / 611 tok/s; golden vs BF16 (36 probes, prompt path) top-1 0.95972 /
+            // KL 0.044790 against 0.95972 / 0.044398 without.  STRATA_PP890_MOE=0 / STRATA_PF_DM16=0 in the environment turn them off.
+            {"STRATA_PP890_MOE", "1"},
+            {"STRATA_PF_DM16", "1"},
         };
         return t;
     }

@@ -42,6 +42,11 @@ macro(strata_hip_pf_own)
     add_library(strata_pf_own STATIC ${_strata_pf_own_sources} src/prefill/mmq_absent.cpp src/prefill/moe_fp4_tc_absent.cpp src/prefill/dense_fp4_tc_absent.cpp src/prefill/moe_fp8_mxf_tc_absent.cpp)
     target_include_directories(strata_pf_own PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml" PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_compile_definitions(strata_pf_own PRIVATE GGML_USE_HIP=1)
+    # PP890: the fused prompt kernels' gfx1150 sections (moe_fused_iq.cu) were never compiled: the define reached strata_prefill through strata_hip_runtime but not this
+    # library.  A build without gfx1150 in its list compiles the same translation units as before.
+    if("gfx1150" IN_LIST STRATA_HIP_ARCH_LIST)
+      target_compile_definitions(strata_pf_own PRIVATE STRATA_HIP_GFX1150=1)
+    endif()
     target_link_libraries(strata_pf_own PUBLIC strata_quant hip::host roc::hipblas)
     target_link_libraries(strata_prefill PUBLIC strata_pf_own)
     target_compile_definitions(strata_prefill PUBLIC STRATA_PREFILL_FUSED=1)
