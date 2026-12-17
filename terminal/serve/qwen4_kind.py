@@ -394,7 +394,8 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
                 if args.count(flag) > 1:
                     i = len(args) - 1 - args[::-1].index(flag)
                     del args[i:i + 2]
-            if had_batch_mtp and "--batch-mtp" not in args and str(os.environ.get("STRATA_KQP_PARALLEL", "") or "").strip() not in ("", "0"):   # STRATA_KQP_PARALLEL only until the owner decides (vram_fit.kqp_parallel_requested)
+            from serve import kqp_default
+            if had_batch_mtp and "--batch-mtp" not in args and kqp_default.parallel_on(cfg, args):   # 0.2.34 X4: with STRATA_KQP_PARALLEL (the person's, any place they set it) or the Control's own KQP default on NVIDIA (serve/kqp_default.py)
                 args.append("--batch-mtp")
     loop = cfg.get(qwen4_family.LOOP_CONFIG_KEY)
     backend = cfg.get("backend") or "cuda"

@@ -854,7 +854,14 @@ def parallel_args(cfg: dict, args: list[str]) -> list[str]:
         return []
     # (on a layer split the pipelined groups each hold up to 8 slots - 16 in a HIP engine with wide windows - so more than 8 is
     # not a limit there: the engine says how many slots it runs, INFO batch_slots)
-    kqp_par = os.environ.get("STRATA_KQP_PARALLEL", "0") not in ("", "0")
+    from serve import kqp_default
+    have = kqp_default.effective_env(cfg)
+    kqp_par = str(have.get("STRATA_KQP_PARALLEL", "0") or "0").strip() not in ("", "0")          # the person's (the environment or the run config's env)
+    default_cap, default_batch, default_line = kqp_default.capped_batch(cfg, args, n, env=have)     # 0.2.34 X4: the Control's own KQP default (a card, an engine and a package that have it; the person set nothing)
+    if default_cap:
+        if default_line:                                                                            # "parallel" above the VRAM guard of the window graphs: fewer requests, said once
+            print(default_line, flush=True)
+        return ["--batch", str(default_batch)]
     eff_max = 64 if kqp_par else PARALLEL_MAX
     if (n > eff_max and "--batch-mtp" not in args and os.environ.get("STRATA_BATCH_MTP", "0") in ("", "0")
             and not layer_split_of(cfg)):

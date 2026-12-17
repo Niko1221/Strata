@@ -1,0 +1,387 @@
+"""0.2.34 X4: the KQP switches are on by default for parallel chats (serve/kqp_default.py).
+
+On: NVIDIA + a W=128 package (STRATA_KQP_PARALLEL=1 + STRATA_KQP_CUDA=1), Intel Arc Pro B70 + a W=128 SYCL package (STRATA_KQP_B70=1), Radeon AI PRO R9700 + a
+K-quant GGUF tier + "parallel" 2 or more (STRATA_KQP_R9700=1 + _EXACT=1).  Off: a W=8 package, a package without the key, an engine too old, a name of the person's
+(any value, 0 too), another card, another backend, a .strata tier on the R9700.  The VRAM guard: 24 GB -> at most 32 requests (with one line), 48 GB -> 64.
+"""
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from serve import kqp_default as kd
+from serve import qwen4_kind, server
+from serve.server_parts import engines
+from strata_control import qwen4_family
+
+REAL_ENGINE_HAS = qwen4_family.engine_has
+
+
+def engine_has_only_kqp(engine):
+    """qwen4_family.engine_has with the KQP features answered `engine` and every other feature as it is."""
+    def has(feature, components=None):
+        return engine if str(feature).startswith("kqp_") else REAL_ENGINE_HAS(feature, components)
+    return mock.patch.object(qwen4_family, "engine_has", has)
+
+
+RTX3090 = {"arch": "sm_86", "mib": 24576, "name": "NVIDIA GeForce RTX 3090"}
+A6000 = {"arch": "sm_86", "mib": 49140, "name": "NVIDIA RTX A6000"}
+RTX5090 = {"arch": "sm_120", "mib": 32607, "name": "NVIDIA GeForce RTX 5090"}
+B70 = {"arch": "bmg-g31", "mib": 32000, "name": "Intel Arc Pro B70"}
+R9700 = {"arch": "gfx1201", "mib": 32624}
+RX9070 = {"arch": "gfx1201", "mib": 16304}
+
+
+def cfg_cuda(**kw) -> dict:
+    return {"exe": "component:strata-q4-lite", "arch": "qwen4exp_q4_lite", "model_name": "qwen4-35b-a3b-gsq-rco-q4_k_s", "backend": "cuda", "parallel": 8,
+            "args": ["--kv", "int8", "--max-context", "131072"], **kw}
+
+
+def cfg_for(backend: str, model: str = "qwen4-35b-a3b-gsq-rco-q4_k_s", **kw) -> dict:
+    return cfg_cuda(backend=backend, model_name=model, **kw)
+
+
+def decide(cfg, env=None, *, cards, window=128, engine=True, args=None, vram=kd._READ):
+    """kd.decide with the PC and the package replaced: `cards`, the package's verify_max_t (`window`, None = no key) and whether the engine version has the feature."""
+    with engine_has_only_kqp(engine):
+        return kd.decide(cfg, {} if env is None else env, args=args, cards=cards, window=window, vram_mib=vram)
+
+
+@contextlib.contextmanager
+def pc(cards, window=128, engine=True):
+    """The whole PC for code that reaches decide() through the server (engines.parallel_args, qwen4_kind, child_env)."""
+    real = kd._decide
+
+    def fake(cfg, env, args, c, v, w):
+        return real(cfg, env, args, cards, v, window)
+    with engine_has_only_kqp(engine), mock.patch.object(kd, "_decide", fake):
+        yield
+
+
+class CleanEnv(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.dict(os.environ, {}, clear=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for name in sum((list(v) for v in kd.FAMILY_NAMES.values()), []) + ["STRATA_BATCH_MTP", "STRATA_KQP_B70_BURST_ADMIT"]:
+            os.environ.pop(name, None)
+
+
+class TestNvidia(CleanEnv):
+    def test_on_with_a_wide_package(self):
+        d = decide(cfg_cuda(), cards=[RTX3090])
+        self.assertIsNotNone(d)
+        self.assertEqual(d.family, "nvidia")
+        self.assertEqual(d.env, {"STRATA_KQP_PARALLEL": "1", "STRATA_KQP_CUDA": "1"})
+        self.assertEqual(decide(cfg_cuda(), cards=[RTX5090]).family, "nvidia")
+        self.assertIsNotNone(decide(cfg_cuda(), cards=[{"arch": "sm_89", "mib": 24564, "name": "RTX 4090"}], window=256))
+
+    def test_off_without_a_wide_package(self):
+        self.assertIsNone(decide(cfg_cuda(), cards=[RTX3090], window=8))          # the X2 package (W=8)
+        self.assertIsNone(decide(cfg_cuda(), cards=[RTX3090], window=64))
+        self.assertIsNone(decide(cfg_cuda(), cards=[RTX3090], window=None))      # a default build writes no key
+
+    def test_off_with_an_engine_too_old(self):
+        self.assertIsNone(decide(cfg_cuda(), cards=[RTX3090], engine=False))
+        with mock.patch.object(qwen4_family, "installed_engine_version", return_value="0.1.83"):
+            self.assertFalse(qwen4_family.engine_has("kqp_default"))
+        with mock.patch.object(qwen4_family, "installed_engine_version", return_value="0.1.84"):
+            self.assertTrue(qwen4_family.engine_has("kqp_default"))
+        with mock.patch.object(qwen4_family, "installed_engine_version", return_value=None):
+            self.assertFalse(qwen4_family.engine_has("kqp_default"))
+
+    def test_the_persons_value_wins(self):
+        for env in ({"STRATA_KQP_PARALLEL": "0"}, {"STRATA_KQP_PARALLEL": "1"}, {"STRATA_KQP_PARALLEL": ""}, {"STRATA_KQP_CUDA": "0"}, {"STRATA_KQP_CUDA": "1"},
+                    {"STRATA_KQP_PARALLEL_EXACT": "0"}, {"STRATA_KQP_CUDA_FAST": "1"}):
+            self.assertIsNone(decide(cfg_cuda(), env, cards=[RTX3090]), env)
+        # the run config's env counts the same (the process environment under it)
+        with engine_has_only_kqp(True):
+            self.assertIsNone(kd.decide(cfg_cuda(env={"STRATA_KQP_PARALLEL": "0"}), None, cards=[RTX3090], window=128))
+        os.environ["STRATA_KQP_CUDA"] = "0"
+        with engine_has_only_kqp(True):
+            self.assertIsNone(kd.decide(cfg_cuda(), None, cards=[RTX3090], window=128))
+
+    def test_other_cards_and_backends_get_nothing(self):
+        self.assertIsNone(decide(cfg_cuda(), cards=[{"arch": "sm_75", "mib": 11264, "name": "RTX 2080 Ti"}]))
+        self.assertIsNone(decide(cfg_cuda(), cards=[{"arch": "sm_80", "mib": 40960, "name": "A100"}]))
+        self.assertIsNone(decide(cfg_cuda(), cards=[{"arch": "sm_86", "mib": 0, "name": "memory unknown"}]))
+        self.assertIsNone(decide(cfg_cuda(), cards=[]))
+        self.assertIsNone(decide(cfg_cuda(), cards=[RTX3090, RTX3090]))                   # several cards and none named: which one is not known
+        self.assertIsNone(decide(cfg_cuda(gpu=[0, 1]), cards=[RTX3090, RTX3090]))        # a layer split: not measured
+        self.assertIsNotNone(decide(cfg_cuda(gpu=1), cards=[RTX3090, A6000]))
+        self.assertEqual(decide(cfg_cuda(gpu=1), cards=[RTX3090, A6000]).slot_cap, 64)
+        for backend in ("metal", "cpu", "vulkan"):
+            self.assertIsNone(decide(cfg_for(backend), cards=[RTX3090]), backend)
+        self.assertIsNone(decide({**cfg_cuda(), "arch": "other", "exe": "strata", "model_name": "qwen3-8b"}, cards=[RTX3090]))          # not a Qwen4 config
+
+    def test_the_vram_guard(self):
+        self.assertEqual(kd.slot_cap(24576), 32)
+        self.assertEqual(kd.slot_cap(16384), 32)
+        self.assertEqual(kd.slot_cap(49140), 64)
+        self.assertEqual(kd.slot_cap(32607), 64)
+        self.assertEqual(kd.slot_cap(None), 32)
+        self.assertEqual(decide(cfg_cuda(), cards=[RTX3090]).slot_cap, 32)
+        self.assertEqual(decide(cfg_cuda(), cards=[A6000]).slot_cap, 64)
+        self.assertEqual(decide(cfg_cuda(), cards=[RTX5090]).slot_cap, 64)
+
+
+class TestParallelArgs(CleanEnv):
+    def run_parallel(self, cfg, args=None):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            got = engines.parallel_args(cfg, list(args if args is not None else cfg.get("args") or []))
+        return got, out.getvalue()
+
+    def test_24gb_card_is_capped_at_32_with_one_line(self):
+        with pc([RTX3090]):
+            got, said = self.run_parallel(cfg_cuda(parallel=48))
+            self.assertEqual(got, ["--batch", "32"])
+            self.assertEqual(said.count("\n"), 1)
+            self.assertIn('"parallel": 48', said)
+            self.assertIn("24 GB", said)
+            self.assertIn("at most 32", said)
+            self.assertIn("STRATA_KQP_PARALLEL", said)
+            got, said = self.run_parallel(cfg_cuda(parallel=100))
+            self.assertEqual(got, ["--batch", "32"])
+            got, said = self.run_parallel(cfg_cuda(parallel=32))
+            self.assertEqual((got, said), (["--batch", "32"], ""))
+            got, said = self.run_parallel(cfg_cuda(parallel=16))
+            self.assertEqual((got, said), (["--batch", "16"], ""))
+
+    def test_48gb_card_gets_64(self):
+        with pc([A6000]):
+            got, said = self.run_parallel(cfg_cuda(parallel=48))
+            self.assertEqual((got, said), (["--batch", "48"], ""))
+            got, said = self.run_parallel(cfg_cuda(parallel=64))
+            self.assertEqual((got, said), (["--batch", "64"], ""))
+            got, said = self.run_parallel(cfg_cuda(parallel=90))
+            self.assertEqual(got, ["--batch", "64"])
+            self.assertIn("at most 64", said)
+
+    def test_the_persons_switch_is_not_capped(self):
+        os.environ["STRATA_KQP_PARALLEL"] = "1"
+        with pc([RTX3090]):
+            got, said = self.run_parallel(cfg_cuda(parallel=48))
+        self.assertEqual((got, said), (["--batch", "48"], ""))
+        with pc([RTX3090]):
+            got, said = self.run_parallel(cfg_cuda(parallel=48, env={"STRATA_KQP_PARALLEL": "1"}))
+        self.assertEqual((got, said), (["--batch", "48"], ""))
+
+    def test_nothing_changes_without_the_default(self):
+        with pc([RTX3090], window=8):
+            got, said = self.run_parallel(cfg_cuda(parallel=48))
+        self.assertEqual(got, ["--batch", "48"])
+        self.assertIn("at most 8", said)                              # the 0.2.33 line
+        self.assertEqual(engines.parallel_args({"parallel": 4}, []), ["--batch", "4"])
+        self.assertEqual(engines.parallel_args({"parallel": 1}, []), [])
+
+
+class TestChildEnv(CleanEnv):
+    def apply(self, cfg, cards, window=128, env=None, engine=True):
+        out = io.StringIO()
+        env = {} if env is None else env
+        with pc(cards, window, engine), contextlib.redirect_stdout(out):
+            kd.with_kqp_default_env(cfg, cfg["args"], env)
+        return env, out.getvalue()
+
+    def test_nvidia_on_says_so_once(self):
+        env, said = self.apply(cfg_cuda(), [RTX3090])
+        self.assertEqual(env, {"STRATA_KQP_PARALLEL": "1", "STRATA_KQP_CUDA": "1"})
+        self.assertEqual(said.count("\n"), 1)
+        self.assertIn("STRATA_KQP_PARALLEL=1", said)
+
+    def test_the_persons_value_is_kept(self):
+        env, said = self.apply(cfg_cuda(), [RTX3090], env={"STRATA_KQP_PARALLEL": "0"})
+        self.assertEqual(env, {"STRATA_KQP_PARALLEL": "0"})
+        self.assertEqual(said, "")
+
+    def test_w8_package_gets_no_switch(self):
+        env, said = self.apply(cfg_cuda(), [RTX3090], window=8)
+        self.assertEqual((env, said), ({}, ""))
+
+    def test_server_child_env_has_the_switches(self):
+        cfg = cfg_cuda()
+        with pc([RTX3090]), contextlib.redirect_stdout(io.StringIO()):
+            env = server.child_env(cfg)
+        self.assertEqual(env.get("STRATA_KQP_PARALLEL"), "1")
+        self.assertEqual(env.get("STRATA_KQP_CUDA"), "1")
+        with pc([RTX3090], window=8), contextlib.redirect_stdout(io.StringIO()):
+            env = server.child_env(cfg_cuda())
+        self.assertNotIn("STRATA_KQP_PARALLEL", env)
+        self.assertNotIn("STRATA_KQP_CUDA", env)
+        with pc([RTX3090]), contextlib.redirect_stdout(io.StringIO()):
+            env = server.child_env(cfg_cuda(env={"STRATA_KQP_PARALLEL": "0"}))
+        self.assertEqual(env.get("STRATA_KQP_PARALLEL"), "0")
+        self.assertNotIn("STRATA_KQP_CUDA", env)
+
+
+class TestIntelB70(CleanEnv):
+    def cfg(self, **kw):
+        return cfg_for("sycl", **kw)
+
+    def test_on_with_a_wide_sycl_package(self):
+        d = decide(self.cfg(), cards=[B70])
+        self.assertEqual(d.family, "b70")
+        self.assertEqual(d.env, {"STRATA_KQP_B70": "1"})
+        self.assertNotIn("STRATA_KQP_B70_BURST_ADMIT", d.env)             # the burst admission is never set here
+        self.assertEqual(d.slot_cap, 64)
+        env = {}
+        with pc([B70]), contextlib.redirect_stdout(io.StringIO()):
+            kd.with_kqp_default_env(self.cfg(), self.cfg()["args"], env)
+        self.assertEqual(env, {"STRATA_KQP_B70": "1"})
+
+    def test_off(self):
+        self.assertIsNone(decide(self.cfg(), cards=[B70], window=8))
+        self.assertIsNone(decide(self.cfg(), cards=[B70], window=None))
+        self.assertIsNone(decide(self.cfg(), cards=[B70], engine=False))
+        self.assertIsNone(decide(self.cfg(), cards=[{"arch": "bmg-g21", "mib": 12288, "name": "Arc B580"}]))
+        self.assertIsNone(decide(self.cfg(), cards=[{"arch": "acm-g10", "mib": 8192, "name": "Arc A750"}]))
+        self.assertIsNone(decide(self.cfg(), cards=[B70, B70]))
+        for env in ({"STRATA_KQP_B70": "0"}, {"STRATA_KQP_B70": "1"}, {"STRATA_KQP_B70_EXACT": "0"}):
+            self.assertIsNone(decide(self.cfg(), env, cards=[B70]), env)
+
+    def test_a_person_with_the_burst_admission_keeps_it_theirs(self):
+        d = decide(self.cfg(), {"STRATA_KQP_B70_BURST_ADMIT": "1"}, cards=[B70])
+        self.assertEqual(d.env, {"STRATA_KQP_B70": "1"})                  # not touched either way
+
+
+class TestR9700(CleanEnv):
+    def cfg(self, model="qwen4-35b-a3b-gsq-rco-q4_k_s", parallel=32, **kw):
+        return cfg_for("hip", model, parallel=parallel, **kw)
+
+    def test_on_for_gguf_with_parallel(self):
+        for n in (2, 32, 64):
+            d = decide(self.cfg(parallel=n), cards=[R9700], window=64)
+            self.assertIsNotNone(d, n)
+            self.assertEqual(d.env, {"STRATA_KQP_R9700": "1", "STRATA_KQP_R9700_EXACT": "1"})
+            self.assertEqual(d.slot_cap, 64)
+        self.assertIsNotNone(decide(self.cfg(), cards=[R9700, R9700], window=64))
+        self.assertIsNotNone(decide(self.cfg(model="qwen4-35b-a3b-ud-q4_k_xl"), cards=[R9700], window=64))
+        # the key absent: the rx9070 package is W=64 by itself, the engine version decides
+        self.assertIsNotNone(decide(self.cfg(), cards=[R9700], window=None))
+        self.assertIsNone(decide(self.cfg(), cards=[R9700], window=None, engine=False))
+        self.assertIsNotNone(decide(self.cfg(), cards=[R9700], window=128))
+
+    def test_off(self):
+        self.assertIsNone(decide(self.cfg(parallel=1), cards=[R9700], window=64))           # one request
+        self.assertIsNone(decide(self.cfg(parallel=None), cards=[R9700], window=64))
+        for tier in ("compact", "balanced", "ultra"):
+            for n in (1, 2, 32, 64):
+                self.assertIsNone(decide(self.cfg(model="qwen4-35b-a3b-" + tier, parallel=n), cards=[R9700], window=64), (tier, n))
+        self.assertIsNone(decide(self.cfg(), cards=[R9700], window=32))                      # a window narrower than 64
+        self.assertIsNone(decide(self.cfg(), cards=[RX9070], window=64))                     # 16 GB RX 9070
+        self.assertIsNone(decide(self.cfg(), cards=[{"arch": "gfx1100", "mib": 24576}], window=64))
+        self.assertIsNone(decide(self.cfg(), cards=[{"arch": "gfx1151", "mib": 65536}], window=64))
+        self.assertIsNone(decide(self.cfg(), cards=[R9700, {"arch": "gfx1100", "mib": 24576}], window=64))   # every card must be one
+        self.assertIsNone(decide(self.cfg(), cards=[], window=64))
+        self.assertIsNone(decide(self.cfg(gpu=[0, 1]), cards=[R9700, R9700], window=64))
+        for env in ({"STRATA_KQP_R9700": "0"}, {"STRATA_KQP_R9700": "1"}, {"STRATA_KQP_R9700_EXACT": "0"}):
+            self.assertIsNone(decide(self.cfg(), env, cards=[R9700], window=64), env)
+
+    def test_the_tier_list_is_one_constant(self):
+        self.assertEqual(kd.R9700_STRATA_TIERS_ON, ())
+        with mock.patch.object(kd, "R9700_STRATA_TIERS_ON", ("Compact",)):
+            self.assertIsNotNone(decide(self.cfg(model="qwen4-35b-a3b-compact"), cards=[R9700], window=64))
+            self.assertIsNone(decide(self.cfg(model="qwen4-35b-a3b-ultra"), cards=[R9700], window=64))
+
+    def test_nvidia_card_gets_nothing_of_it(self):
+        self.assertIsNone(decide(cfg_cuda(backend="hip"), cards=[RTX3090], window=64))
+
+
+class TestMetalAndCpu(CleanEnv):
+    def test_nothing(self):
+        for backend in ("metal", "cpu"):
+            self.assertIsNone(decide(cfg_for(backend), cards=[RTX3090, B70, R9700]), backend)
+        self.assertEqual(sorted(kd.BACKEND_FAMILY), ["cuda", "hip", "sycl"])
+
+
+class TestPackageField(CleanEnv):
+    def package(self, build=None, manifest=None):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        folder = Path(tmp.name)
+        exe = folder / "strata.exe"
+        exe.write_bytes(b"x")
+        if build is not None:
+            (folder / "BUILD.json").write_text(json.dumps(build), encoding="utf-8")
+        if manifest is not None:
+            (folder / "engine-component.json").write_text(json.dumps(manifest), encoding="utf-8")
+        return str(exe)
+
+    def test_build_json_says_the_window(self):
+        self.assertEqual(kd.verify_max_t(self.package(build={"version": "0.1.84", "verify_max_t": 128})), 128)
+        self.assertEqual(kd.verify_max_t(self.package(build={"verify_max_t": 64})), 64)
+
+    def test_no_key_or_a_default_build(self):
+        self.assertIsNone(kd.verify_max_t(self.package(build={"version": "0.1.84"})))
+        self.assertIsNone(kd.verify_max_t(self.package()))
+        self.assertIsNone(kd.verify_max_t(str(Path(tempfile.gettempdir()) / "no-such-folder-kqp" / "strata")))
+        self.assertIsNone(kd.verify_max_t(None))
+
+    def test_a_key_that_is_not_a_number_counts_as_none(self):
+        for bad in ("128", True, 0, -1, 128.0, None, [128]):
+            self.assertIsNone(kd.verify_max_t(self.package(build={"verify_max_t": bad})), bad)
+
+    def test_the_manifest_is_read_second(self):
+        self.assertEqual(kd.verify_max_t(self.package(manifest={"verify_max_t": 128})), 128)
+        self.assertEqual(kd.verify_max_t(self.package(build={"verify_max_t": 8}, manifest={"verify_max_t": 128})), 8)
+
+    def test_decide_reads_the_package_next_to_the_engine(self):
+        wide = self.package(build={"verify_max_t": 128})
+        narrow = self.package(build={"verify_max_t": 8})
+        none = self.package(build={})
+        with engine_has_only_kqp(True):
+            self.assertIsNotNone(kd.decide(cfg_cuda(exe=wide), {}, cards=[RTX3090]))
+            self.assertIsNone(kd.decide(cfg_cuda(exe=narrow), {}, cards=[RTX3090]))
+            self.assertIsNone(kd.decide(cfg_cuda(exe=none), {}, cards=[RTX3090]))
+
+
+class TestBatchMtpKeep(CleanEnv):
+    """--batch-mtp stays through a Qwen4 start's drafting with STRATA_KQP_PARALLEL, and now with the Control's own NVIDIA default."""
+
+    def engine_args(self, cfg, cards, window=128, engine=True):
+        with tempfile.TemporaryDirectory() as tmp:
+            mtp_dir = Path(tmp) / "mtp-rt-blk40"
+            mtp_dir.mkdir()
+            for name in ("experts.bin", "dense.bin"):
+                (mtp_dir / name).write_bytes(b"ok")
+            (mtp_dir / "index.txt").write_text("ok", encoding="utf-8")
+            cfg = {**cfg, "drafting": "off", qwen4_family.MTP_CONFIG_KEY: str(mtp_dir), qwen4_family.MTP_MODE_KEY: "auto", qwen4_family.MTP_SPEC_CONFIG_KEY: 3,
+                   "args": ["--pack", tmp, "--native", "trunk40-GSQ-RCO-Q4_K_S.gguf", "--kv", "int8", "--max-context", "131072", "--batch-mtp"]}
+            with pc(cards, window, engine), mock.patch("serve.qwen4_kind.probe", return_value=None), \
+                 mock.patch("strata_control.qwen4_family.mtp_files_missing", return_value=False), \
+                 mock.patch("serve.server.drafting_vram_mib", return_value=96 * 1024), contextlib.redirect_stdout(io.StringIO()):
+                return server.engine_args(cfg, announce=False)
+
+    def test_kept_with_the_default(self):
+        got = self.engine_args(cfg_cuda(parallel=4), [A6000])
+        self.assertIn("--mtp", got)
+        self.assertIn("--batch-mtp", got)
+        self.assertEqual(got[got.index("--batch") + 1], "4")
+
+    def test_not_kept_on_a_w8_package(self):
+        got = self.engine_args(cfg_cuda(parallel=4), [A6000], window=8)
+        self.assertIn("--mtp", got)
+        self.assertNotIn("--batch-mtp", got)
+
+    def test_not_kept_when_the_person_turned_the_switch_off(self):
+        got = self.engine_args(cfg_cuda(parallel=4, env={"STRATA_KQP_PARALLEL": "0"}), [A6000])
+        self.assertNotIn("--batch-mtp", got)
+
+    def test_kept_with_the_persons_switch_in_the_run_config(self):
+        got = self.engine_args(cfg_cuda(parallel=4, env={"STRATA_KQP_PARALLEL": "1"}), [A6000], window=8)
+        self.assertIn("--batch-mtp", got)
+
+    def test_not_kept_for_the_b70_default(self):
+        got = self.engine_args(cfg_for("sycl", parallel=4), [B70])
+        self.assertNotIn("--batch-mtp", got)
+
+
+if __name__ == "__main__":
+    unittest.main()
