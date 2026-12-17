@@ -12924,7 +12924,7 @@ def qwen4_card_keys(a, gpu) -> dict:
         rcards = getattr(a, "_roles_cards", None) or [gpu]
         return {**GR.mirror(GR.parse_saved(a._roles) or a._roles, rcards), "gpus_asked": True}
     if (gpu or {}).get("count", 1) > 1 or getattr(a, "gpu", None) is not None:
-        if getattr(a, "gpu", None) is None:
+        if not getattr(a, "_card_named", getattr(a, "gpu", None) is not None):
             picked = qwen4_hip_card_for_package(gpu)
             if picked is not None:
                 return picked
@@ -16134,6 +16134,9 @@ def main() -> int:
                     a.gpu = a.gpu if a.gpu is not None else ch.get("gpu")
                 a.yes = True
     global GPU_PICK, OLD_GPUS
+    # was a card named (by the person, or by the earlier copy's config just above)?  The card step below fills a.gpu with the main card on any PC with more than one card, so by the time the config keys
+    # are written a.gpu is set either way: qwen4_card_keys asks the engine package only when NOBODY named a card (QA0234 QA34-AMD-e, LITE-OUT's review)
+    a._card_named = a.gpu is not None or bool(a.gpus) or bool(getattr(a, "_roles", None))
     # starting an installed model: --gpus 0,2 (or all) saves those cards for it and starts on them (it used to start
     # on the first one alone unless given with --setup), --gpu N runs this start on one card; neither: the saved
     # choice, and asked once when the PC has cards that could share the model
