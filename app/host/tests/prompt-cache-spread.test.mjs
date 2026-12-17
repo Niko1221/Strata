@@ -95,13 +95,17 @@ test('#6469 desktop packaged mode enables --prompt-cache-spread by default for F
   t.after(() => native.close());
   await native.refresh(true);
 
+  // The suite runs many files at once: a fixed probe count is a guess about how fast the machine is.
+  // The wait is bounded by a deadline, and the error says what the job was doing when it ran out.
   const finish = async id => {
-    for (let i = 0; i < 300; i++) {
-      const job = native.state().jobs.find(j => j.id === id);
-      if (job.state !== 'running') return job;
+    const deadline = Date.now() + 60_000;
+    let job;
+    while (Date.now() < deadline) {
+      job = native.state().jobs.find(j => j.id === id);
+      if (job && job.state !== 'running') return job;
       await new Promise(r => setTimeout(r, 10));
     }
-    throw new Error('job did not finish');
+    throw new Error(`job ${id} did not finish within 60 s (state: ${job?.state ?? 'missing'})`);
   };
 
   assert.deepEqual(native.promptCacheSpread(), { enabled: true, customized: false });

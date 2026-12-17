@@ -97,6 +97,9 @@ test('two responses beat independently: ending one leaves the other beating', t 
 /* ---------------------------------------------------------------- the real route --- */
 
 const HOST = resolve(import.meta.dirname, '..', 'server', 'index.mjs');
+// The whole suite runs many files at once: under that load a host can take minutes to boot.
+// The wait is bounded by a deadline, not by a probe count.
+const STARTUP_LIMIT_MS = 180_000;
 const freePort = () => new Promise(r => { const s = createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const cleanup = dir => { try { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); } catch { /* best effort */ } };
@@ -117,20 +120,34 @@ async function setup(t, beatMs) {
   const child = spawn(process.execPath, [HOST], { env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
   let log = '';
   child.stdout.on('data', d => { log += d; }); child.stderr.on('data', d => { log += d; });
-  t.after(async () => {
-    if (child.exitCode === null) {
+  const exit = new Promise(r => child.once('exit', (code, signal) => r({ code, signal })));
+  // Kill and reap the host whatever happens: a child left behind keeps this file's process alive,
+  // and a finished or wedged child must not hang the wait for its exit.
+  const stop = async () => {
+    if (child.exitCode === null && child.signalCode === null) {
       if (process.platform === 'win32') spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true });
-      else child.kill('SIGTERM');
-      await new Promise(r => child.once('exit', r));
+      else child.kill('SIGKILL');
     }
-    await worker.close(); cleanup(home);
-  });
+    let timer;
+    const ended = await Promise.race([exit.then(() => true), new Promise(r => { timer = setTimeout(() => r(false), 10_000); })]);
+    clearTimeout(timer);
+    if (!ended) child.unref();   // a process that will not die must not hold the runner open
+  };
+  t.after(async () => { await stop(); await worker.close(); cleanup(home); });
   const base = `http://127.0.0.1:${port}`;
-  for (let i = 0; i < 100; i++) {
-    try { if ((await fetch(`${base}/api/health`)).ok) break; } catch { /* not up yet */ }
-    if (child.exitCode !== null) throw new Error(`the host exited: ${log.slice(-500)}`);
-    await sleep(100);
+  // Bounded retry with backoff; each probe has its own timeout, so a port that accepts but never
+  // answers HTTP cannot hang the wait, and an exited host is not waited for.
+  const deadline = Date.now() + STARTUP_LIMIT_MS;
+  let ready = false;
+  for (let wait = 250; !ready && Date.now() < deadline; wait = Math.min(wait * 2, 1000)) {
+    if (child.exitCode !== null || child.signalCode !== null) break;
+    try { ready = (await fetch(`${base}/api/health`, { signal: AbortSignal.timeout(2000) })).ok; } catch { /* not up yet */ }
+    if (!ready) await sleep(wait);
   }
+  const tail = log.slice(-4000);
+  assert.ok(ready, child.exitCode !== null || child.signalCode !== null
+    ? `the host exited before it answered (code ${child.exitCode}, signal ${child.signalCode}): ${tail}`
+    : `the host did not answer /api/health within ${STARTUP_LIMIT_MS / 1000} s: ${tail}`);
   const saved = await fetch(`${base}/api/model-providers`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ kind: 'custom', name: 'Scripted API', baseUrl: worker.url, protocol: 'openai-chat', apiKey: 'sk-host-test-0123456789', models: [{ id: 'cloud-model', name: 'Cloud model', contextMax: 64000 }] }) });
   assert.equal(saved.status, 200);
   const connectionId = (await saved.json()).connections[0].id;
@@ -159,7 +176,7 @@ async function setup(t, beatMs) {
 // failed now and then (0.2.16 INT runs). The limit only ends a test that would otherwise hang; the test's own timeout is longer.
 const until = async (fn, ms = 30_000) => { const end = Date.now() + ms; while (Date.now() < end) { if (fn()) return true; await sleep(25); } return false; };
 
-test('route: a silent API model gets beats; a client that leaves cancels the model request', { timeout: 90_000 }, async t => {
+test('route: a silent API model gets beats; a client that leaves cancels the model request', { timeout: STARTUP_LIMIT_MS + 60_000 }, async t => {
   const s = await setup(t, 300);
   const quiet = s.chat('chat-beat-a', 'SCRIPT:hang');
   assert.ok(await until(() => quiet.frames.filter(f => f.type === 'beat').length >= 2), 'two beats while the model says nothing');
@@ -175,7 +192,7 @@ test('route: a silent API model gets beats; a client that leaves cancels the mod
   assert.ok(s.alive(), 'the host is alive');
 });
 
-test('route: a client that leaves cancels the model request at once, not when the next beat finds the connection closed', { timeout: 90_000 }, async t => {
+test('route: a client that leaves cancels the model request at once, not when the next beat finds the connection closed', { timeout: STARTUP_LIMIT_MS + 60_000 }, async t => {
   // The beat is 20 s here and the wait below is shorter than that: no beat can reach the closed connection while the test waits, so a cancel can only come from the
   // connection's own close. (The version of this check that raced a 300 ms beat against a 1.5 s window failed on a loaded PC; this one has no clock in it.)
   const s = await setup(t, 20_000);
@@ -187,7 +204,7 @@ test('route: a client that leaves cancels the model request at once, not when th
   assert.equal(quiet.frames.filter(f => f.type === 'beat').length, 0, 'no beat had been sent: the cancel did not wait for one');
 });
 
-test('route: two chats at once are independent; leaving one does not touch the other', { timeout: 90_000 }, async t => {
+test('route: two chats at once are independent; leaving one does not touch the other', { timeout: STARTUP_LIMIT_MS + 60_000 }, async t => {
   const s = await setup(t, 250);
   const a = s.chat('chat-beat-1', 'SCRIPT:hang');
   const b = s.chat('chat-beat-2', 'SCRIPT:hang');
@@ -207,7 +224,7 @@ test('route: two chats at once are independent; leaving one does not touch the o
   assert.ok(s.alive());
 });
 
-test('route: a normal answer is unchanged (beats only fill silence) and the stream still ends', { timeout: 40_000 }, async t => {
+test('route: a normal answer is unchanged (beats only fill silence) and the stream still ends', { timeout: STARTUP_LIMIT_MS + 60_000 }, async t => {
   const s = await setup(t, 20_000);   // longer than the test: no beat should appear in a fast answer
   const frames = await s.chat('chat-beat-fast', 'SCRIPT:echo hello there').done;
   assert.equal(frames.filter(f => f.type === 'delta').map(f => f.text).join(''), 'hello there');

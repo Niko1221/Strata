@@ -4,6 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import net from 'node:net';
 import { EventEmitter } from 'node:events';
 import { Readable } from 'node:stream';
 
@@ -12,6 +13,16 @@ process.env.STRATA_SERVER_URL = 'http://127.0.0.1:8095/v1';
 const { chatModelId, detectBackend, streamChat } = await import('../server/inference.mjs');
 
 const OLLAMA = ['qwen3-embedding:8b', 'nimble-v3:latest', 'dengcao/Qwen3-Reranker-8B:Q8_0', 'bge-m3:latest', 'gemma4:31b'];
+
+/** Whether something answers on Ollama's port. The tests below fake fetch, so only a test whose fake did not take effect could probe a real server. */
+const ollamaListening = () => new Promise(resolve => {
+  const socket = net.connect({ host: '127.0.0.1', port: 11434 });
+  const done = value => { socket.destroy(); resolve(value); };
+  socket.setTimeout(1000);
+  socket.once('connect', () => done(true));
+  socket.once('timeout', () => done(false));
+  socket.once('error', () => done(false));
+});
 
 function fakeFetch(models) {
   const sent = [];
@@ -41,6 +52,9 @@ test('an adopted Ollama is asked for a model it listed, never "local"', async t 
   const f = fakeFetch(OLLAMA);
   globalThis.fetch = f.fetch;
   t.after(() => { globalThis.fetch = real; });
+  // The fake is what keeps this test off the network. If it could not be installed, the probe would
+  // reach for the real Ollama: skip, never fail, when nothing is listening there.
+  if (globalThis.fetch !== f.fetch && !(await ollamaListening())) return t.skip('Ollama is not listening on 127.0.0.1:11434');
   // The chat goes to a loopback address, which the host sends through inferenceFetch (node:http), not fetch.
   const engineChats = [];
   t.mock.method(http, 'request', (url, options, reply) => {
@@ -65,8 +79,11 @@ test('an adopted Ollama is asked for a model it listed, never "local"', async t 
 
 test('a server that lists no model is not adopted', async t => {
   const real = globalThis.fetch;
-  globalThis.fetch = fakeFetch([]).fetch;
+  const fake = fakeFetch([]);
+  globalThis.fetch = fake.fetch;
   t.after(() => { globalThis.fetch = real; });
+  // Same guard as above: only a lost fake would probe the real Ollama.
+  if (globalThis.fetch !== fake.fetch && !(await ollamaListening())) return t.skip('Ollama is not listening on 127.0.0.1:11434');
   const be = await detectBackend({ force: true });
   assert.notEqual(be.kind, 'openai-compatible');
 });

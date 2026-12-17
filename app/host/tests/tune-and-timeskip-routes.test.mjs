@@ -25,6 +25,9 @@ const HOST = fileURLToPath(new URL('../server/index.mjs',import.meta.url));
 const REPO = fileURLToPath(new URL('../../..',import.meta.url));
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+// The whole suite runs many files at once: under that load a host can take minutes to boot.
+// The wait is bounded by a deadline, not by a probe count.
+const STARTUP_LIMIT_MS = 180_000;
 
 async function listenFree() {
   const net = await import('node:net');
@@ -51,22 +54,39 @@ async function startHost({ python } = {}) {
       STRATA_REAL_ENGINE: '0',
       ...(python ? { STRATA_PYTHON: python } : {}),
     },
-    stdio: 'ignore',
+    stdio: ['ignore', 'ignore', 'pipe'],
   });
+  let stderr = ''; child.stderr.on('data', (d) => { stderr += d; });
+  const exit = new Promise((r) => child.once('exit', (code, signal) => r({ code, signal })));
+  // Kill and reap the host whatever happens: a child left behind keeps this file's process alive,
+  // and a finished or wedged child must not hang the wait for its exit.
+  const stop = async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    let timer;
+    const ended = await Promise.race([exit.then(() => true), new Promise((r) => { timer = setTimeout(() => r(false), 10_000); })]);
+    clearTimeout(timer);
+    if (!ended) child.unref();   // a process that will not die must not hold the runner open
+  };
   const base = `http://127.0.0.1:${port}`;
-  for (let i = 0; i < 100; i++) {
-    try {
-      const res = await fetch(`${base}/api/health`);
-      if (res.ok) return { child, base, home };
-    } catch { /* not up yet */ }
-    await wait(100);
+  // Bounded retry with backoff; each probe has its own timeout, so a port that accepts but never
+  // answers HTTP cannot hang the wait, and an exited host is not waited for.
+  const deadline = Date.now() + STARTUP_LIMIT_MS;
+  let up = false;
+  for (let backoff = 250; !up && Date.now() < deadline; backoff = Math.min(backoff * 2, 1000)) {
+    if (child.exitCode !== null || child.signalCode !== null) break;
+    try { up = (await fetch(`${base}/api/health`, { signal: AbortSignal.timeout(2000) })).ok; } catch { /* not up yet */ }
+    if (!up) await wait(backoff);
   }
-  child.kill('SIGKILL');
-  throw new Error('the host did not become healthy');
+  const tail = stderr.slice(-4000);
+  if (up) return { child, base, home, stop };
+  await stop();
+  throw new Error(child.exitCode !== null || child.signalCode !== null
+    ? `the host exited before it answered (code ${child.exitCode}, signal ${child.signalCode}): ${tail}`
+    : `the host did not answer /api/health within ${STARTUP_LIMIT_MS / 1000} s: ${tail}`);
 }
 
-test('an unconfigured engine is reported as unavailable rather than guessed at', { timeout: 30000 }, async () => {
-  const { child, base } = await startHost();
+test('an unconfigured engine is reported as unavailable rather than guessed at', { timeout: STARTUP_LIMIT_MS + 60_000 }, async () => {
+  const { base, stop } = await startHost();
   try {
     const r = await fetch(`${base}/api/tune/engine`);
     assert.equal(r.status, 200);
@@ -77,11 +97,11 @@ test('an unconfigured engine is reported as unavailable rather than guessed at',
     assert.ok('path' in body);
     if (!body.available) assert.equal(body.path, null);
   } finally {
-    child.kill('SIGKILL');
+    await stop();
   }
 });
 
-test('the tuning plan comes from the engine binary and excludes what it cannot accept', { timeout: 60000 }, async () => {
+test('the tuning plan comes from the engine binary and excludes what it cannot accept', { timeout: STARTUP_LIMIT_MS + 60_000 }, async () => {
   // A stub engine that accepts exactly two of the flags the static table knows about. The plan must
   // offer only those two, and must name each exclusion.
   const dir = await mkdtemp(join(tmpdir(), 'strata-tune-stub-'));
@@ -100,7 +120,7 @@ test('the tuning plan comes from the engine binary and excludes what it cannot a
     '',
   ].join('\n'));
 
-  const { child, base } = await startHost();
+  const { base, stop } = await startHost();
   try {
     const r = await fetch(`${base}/api/tune/plan`, {
       method: 'POST',
@@ -126,13 +146,13 @@ test('the tuning plan comes from the engine binary and excludes what it cannot a
     assert.equal(plan.repeats, 3);
     assert.ok(plan.max_trials > 0);
   } finally {
-    child.kill('SIGKILL');
+    await stop();
     await rm(dir, { recursive: true, force: true });
   }
 });
 
-test('a plan request without an engine or backend is refused with a typed error', { timeout: 30000 }, async () => {
-  const { child, base } = await startHost();
+test('a plan request without an engine or backend is refused with a typed error', { timeout: STARTUP_LIMIT_MS + 60_000 }, async () => {
+  const { base, stop } = await startHost();
   try {
     const r = await fetch(`${base}/api/tune/plan`, {
       method: 'POST',
@@ -143,12 +163,12 @@ test('a plan request without an engine or backend is refused with a typed error'
     const body = await r.json();
     assert.ok(body.error, 'a refusal must carry a reason');
   } finally {
-    child.kill('SIGKILL');
+    await stop();
   }
 });
 
-test('an unknown tuning job is a 404, and a malformed id cannot escape the store', { timeout: 30000 }, async () => {
-  const { child, base } = await startHost();
+test('an unknown tuning job is a 404, and a malformed id cannot escape the store', { timeout: STARTUP_LIMIT_MS + 60_000 }, async () => {
+  const { base, stop } = await startHost();
   try {
     for (const id of ['deadbeefdeadbeef', '../../etc/passwd', 'not-hex']) {
       const r = await fetch(`${base}/api/tune/job?id=${encodeURIComponent(id)}`);
@@ -157,12 +177,12 @@ test('an unknown tuning job is a 404, and a malformed id cannot escape the store
       assert.equal(r.status, 404, `id ${id} must not resolve`);
     }
   } finally {
-    child.kill('SIGKILL');
+    await stop();
   }
 });
 
-test('the Time-skip run list is empty and honest when nothing has run', { timeout: 30000 }, async () => {
-  const { child, base } = await startHost();
+test('the Time-skip run list is empty and honest when nothing has run', { timeout: STARTUP_LIMIT_MS + 60_000 }, async () => {
+  const { base, stop } = await startHost();
   try {
     const r = await fetch(`${base}/api/timeskip`);
     assert.equal(r.status, 200);
@@ -170,12 +190,12 @@ test('the Time-skip run list is empty and honest when nothing has run', { timeou
     assert.deepEqual(body.runs, []);
     assert.ok(body.stateDir, 'the store location is reported so a developer can inspect it');
   } finally {
-    child.kill('SIGKILL');
+    await stop();
   }
 });
 
-test('applying an unknown Time-skip run is refused, not silently accepted', { timeout: 30000 }, async () => {
-  const { child, base } = await startHost();
+test('applying an unknown Time-skip run is refused, not silently accepted', { timeout: STARTUP_LIMIT_MS + 60_000 }, async () => {
+  const { base, stop } = await startHost();
   try {
     const r = await fetch(`${base}/api/timeskip/apply`, {
       method: 'POST',
@@ -186,14 +206,14 @@ test('applying an unknown Time-skip run is refused, not silently accepted', { ti
     const body = await r.json();
     assert.ok(body.error !== undefined);
   } finally {
-    child.kill('SIGKILL');
+    await stop();
   }
 });
 
-test('an HTTP caller cannot supply an arbitrary revision command', { timeout: 30000 }, async () => {
+test('an HTTP caller cannot supply an arbitrary revision command', { timeout: STARTUP_LIMIT_MS + 60_000 }, async () => {
   // `reviseCommand` is configured, never requested: accepting one would hand a remote caller
   // command execution on the user's machine. The route must ignore the field.
-  const { child, base } = await startHost();
+  const { base, stop } = await startHost();
   try {
     const r = await fetch(`${base}/api/timeskip/start`, {
       method: 'POST',
@@ -205,7 +225,7 @@ test('an HTTP caller cannot supply an arbitrary revision command', { timeout: 30
     // reason, and the injected command is never run.
     assert.ok(r.status >= 400, 'a nonexistent workspace must not start a run');
   } finally {
-    child.kill('SIGKILL');
+    await stop();
     await rm('/tmp/strata-should-not-exist', { force: true });
   }
 });

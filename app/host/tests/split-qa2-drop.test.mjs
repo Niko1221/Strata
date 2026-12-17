@@ -10,6 +10,10 @@ import { transform } from 'esbuild';
 import { createNativeDrops, typeOfName, MAX_FILES } from '../server/native-drop.mjs';
 
 const root = resolve(import.meta.dirname, '..');
+// The whole suite runs many files at once: under that load a host can take minutes to boot.
+// The wait is bounded by a deadline, not by a probe count.
+const STARTUP_LIMIT_MS = 180_000;
+const delay = ms => new Promise(r => setTimeout(r, ms));
 async function loadTs(path) {
   const { code } = await transform(await readFile(new URL(path, import.meta.url), 'utf8'), { loader: 'ts', format: 'esm' });
   return import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
@@ -39,15 +43,38 @@ test('the host keeps only regular files it can read, each for one fetch, for a s
   } finally { await rm(dir, { recursive: true, force: true, maxRetries: 3 }); }
 });
 
-test('only the app shell can hand files over; the page fetches each file once', { timeout: 60000 }, async () => {
+test('only the app shell can hand files over; the page fetches each file once', { timeout: STARTUP_LIMIT_MS + 60_000 }, async () => {
   const home = await mkdtemp(join(tmpdir(), 'strata-drop-host-'));
   const socket = createServer(); await new Promise(r => socket.listen(0, '127.0.0.1', r));
   const port = socket.address().port; await new Promise(r => socket.close(r));
   const secret = 'a'.repeat(40);
-  const child = spawn(process.execPath, ['server/index.mjs'], { cwd: root, env: { ...process.env, STRATA_HOME: home, STRATA_MODELS_DIR: join(home, 'models'), STRATA_PORT: String(port), STRATA_REAL_ENGINE: '0', STRATA_WORKSPACE: join(home, 'work'), STRATA_SHUTDOWN_TOKEN: secret }, stdio: 'ignore', windowsHide: true });
+  const child = spawn(process.execPath, ['server/index.mjs'], { cwd: root, env: { ...process.env, STRATA_HOME: home, STRATA_MODELS_DIR: join(home, 'models'), STRATA_PORT: String(port), STRATA_REAL_ENGINE: '0', STRATA_WORKSPACE: join(home, 'work'), STRATA_SHUTDOWN_TOKEN: secret }, stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
+  let stderr = ''; child.stderr.on('data', d => { stderr += d; });
+  const exit = new Promise(r => child.once('exit', (code, signal) => r({ code, signal })));
+  // Kill and reap the host whatever happens: a child left behind keeps this file's process alive,
+  // and a finished or wedged child must not hang the wait for its exit.
+  const stop = async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    let timer;
+    const ended = await Promise.race([exit.then(() => true), new Promise(r => { timer = setTimeout(() => r(false), 10_000); })]);
+    clearTimeout(timer);
+    if (!ended) child.unref();   // a process that will not die must not hold the runner open
+  };
   const base = `http://127.0.0.1:${port}`;
   try {
-    for (let i = 0; i < 100; i++) { try { if ((await fetch(base + '/api/skills')).ok) break; } catch { /* not up */ } await new Promise(r => setTimeout(r, 100)); }
+    // Bounded retry with backoff; each probe has its own timeout, so a port that accepts but never
+    // answers HTTP cannot hang the wait, and an exited host is not waited for.
+    const deadline = Date.now() + STARTUP_LIMIT_MS;
+    let ready = false;
+    for (let wait = 250; !ready && Date.now() < deadline; wait = Math.min(wait * 2, 1000)) {
+      if (child.exitCode !== null || child.signalCode !== null) break;
+      try { ready = (await fetch(base + '/api/skills', { signal: AbortSignal.timeout(2000) })).ok; } catch { /* not up */ }
+      if (!ready) await delay(wait);
+    }
+    const tail = stderr.slice(-4000);
+    assert.ok(ready, child.exitCode !== null || child.signalCode !== null
+      ? `the host exited before it answered (code ${child.exitCode}, signal ${child.signalCode}): ${tail}`
+      : `the host did not answer /api/skills within ${STARTUP_LIMIT_MS / 1000} s: ${tail}`);
     const picture = join(home, 'qa.png'); await writeFile(picture, Buffer.from([137, 80, 78, 71]));
     const post = (headers) => fetch(base + '/api/app/drop', { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify({ paths: [picture] }) });
     assert.equal((await post({})).status, 403, 'a page cannot hand over paths');
@@ -61,7 +88,7 @@ test('only the app shell can hand files over; the page fetches each file once', 
     assert.deepEqual([...new Uint8Array(await first.arrayBuffer())], [137, 80, 78, 71]);
     assert.equal((await fetch(`${base}/api/app/drop/${file.id}`)).status, 404, 'once');
     assert.equal((await fetch(`${base}/api/app/drop/not-an-id`)).status, 404);
-  } finally { child.kill(); await new Promise(r => setTimeout(r, 300)); await rm(home, { recursive: true, force: true, maxRetries: 3 }).catch(() => {}); }
+  } finally { await stop(); await rm(home, { recursive: true, force: true, maxRetries: 3 }).catch(() => {}); }
 });
 
 test('the page reads what the shell announced and makes Files of it', async () => {

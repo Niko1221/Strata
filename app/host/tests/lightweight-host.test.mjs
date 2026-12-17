@@ -20,6 +20,17 @@ import { clearBrowserCache, findBrowser } from '../server/agent/browser-probe.mj
 import { sweepTempDirs } from '../server/visual-browser.mjs';
 import { finishJob } from './helpers/native-fixture.mjs';
 
+// The suite runs many files at once: a fixed sleep is a guess about how fast the machine is.
+// Wait for the condition instead, bounded by a deadline so a real hang still fails.
+const waitFor = async (condition, ms = 30_000) => {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    if (await condition()) return true;
+    await new Promise(r => setTimeout(r, 25));
+  }
+  return false;
+};
+
 test('EventHub.send short-circuits before JSON serialization when 0 clients are connected', () => {
   const hub = new EventHub();
   let serialized = 0;
@@ -186,8 +197,7 @@ test('native-control caches sourceMeta & diskSpace, throttles poll(), clears tim
     assert.ok(statfsCalls <= 1, `expected statfs to be cached across state() calls, got ${statfsCalls}`);
 
     // Wait for MCP idle reaper (60ms) to disconnect idle strata_mcp.py process
-    await new Promise(r => setTimeout(r, 110));
-    assert.equal(control.hasMcpClient(), false, 'idle strata_mcp.py client should be reaped');
+    assert.equal(await waitFor(() => control.hasMcpClient() === false), true, 'idle strata_mcp.py client should be reaped');
 
     // Reconnects transparently on next refresh(true)
     await control.refresh(true);
@@ -203,7 +213,7 @@ test('native-control caches sourceMeta & diskSpace, throttles poll(), clears tim
     assert.equal(control.hasActiveWork(), false, 'idle loaded model must not report active work');
 
     // Wait for initial ensurePoll() tick to settle
-    await new Promise(r => setTimeout(r, 40));
+    assert.equal(await waitFor(() => control.state().instances[0]?.metrics.requests.length === 200), true, 'the poll fetched and merged the metrics');
     const readyInst = control.state().instances[0];
     assert.equal(readyInst.metrics.requests.length, 200, 'merged metrics.requests capped at 200');
     assert.equal(readyInst.metrics.requests[0].time, 1249, 'newest requests retained');

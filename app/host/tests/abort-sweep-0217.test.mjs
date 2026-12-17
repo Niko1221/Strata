@@ -11,7 +11,15 @@ import { join } from 'node:path';
 import { nativeGateway } from '../server/native-gateway.mjs';
 import { createImageModels, IMAGE_CATALOG } from '../server/image-models.mjs';
 
-const within = (promise, ms, what) => Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error(`${what}: still waiting after ${ms} ms`)), ms))]);
+// The suite runs many files at once: on a loaded PC a local event can take far longer than it does alone.
+// This ceiling only turns a hang into a failure; every wait below is still for an event, never a delay.
+const LOAD_LIMIT_MS = 60_000;
+const within = (promise, ms, what) => {
+  let timer;
+  const limit = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${what}: still waiting after ${ms} ms`)), ms); });
+  return Promise.race([promise, limit]).finally(() => clearTimeout(timer));   // the ceiling must not keep the runner alive after the event
+};
+const settle = async (done, ms) => { const end = Date.now() + ms; while (Date.now() < end) { if (done()) return; await new Promise(r => setTimeout(r, 10)); } };
 const listen = server => new Promise(r => server.listen(0, '127.0.0.1', () => r(server.address().port)));
 const close = server => new Promise(r => { server.closeAllConnections(); server.close(r); });
 const enc = new TextEncoder();
@@ -27,7 +35,7 @@ function quietAnswer(first) {
   return { response, cancelled };
 }
 
-test('native gateway: a client that leaves a streamed answer closes the request to the engine, even when fetch does not hear the abort', { timeout: 30000 }, async () => {
+test('native gateway: a client that leaves a streamed answer closes the request to the engine, even when fetch does not hear the abort', { timeout: 180_000 }, async () => {
   const quiet = quietAnswer('data: {"choices":[{"index":0,"delta":{"content":"Hel"}}]}\n\n');
   const records = [];
   const serving = {
@@ -44,17 +52,17 @@ test('native gateway: a client that leaves a streamed answer closes the request 
     const result = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'x', stream: true, messages: [] }) });
     await requested;
     const reader = result.body.getReader();
-    const first = await within(reader.read(), 10000, 'the first piece');
+    const first = await within(reader.read(), LOAD_LIMIT_MS, 'the first piece');
     assert.match(new TextDecoder().decode(first.value), /Hel/);
     await reader.cancel();   // the client leaves
-    await within(quiet.cancelled, 10000, 'the request to the engine after the client left');
-    for (let n = 0; n < 500 && !['error', 'done'].includes(records[0].state); n++) await new Promise(r => setTimeout(r, 10));   // the log entry closes right after the cancel (a ceiling, not a delay)
+    await within(quiet.cancelled, LOAD_LIMIT_MS, 'the request to the engine after the client left');
+    await settle(() => ['error', 'done'].includes(records[0].state), LOAD_LIMIT_MS);   // the log entry closes right after the cancel (a ceiling, not a delay)
     assert.equal(records[0].state, 'error', 'the request log has it as cancelled');
     assert.equal(records[0].error, 'Request cancelled.');
   } finally { await close(gateway); }
 });
 
-test('image model download: a cancel closes the download when fetch does not hear the abort (the pipeline listens to the signal itself)', { timeout: 30000 }, async t => {
+test('image model download: a cancel closes the download when fetch does not hear the abort (the pipeline listens to the signal itself)', { timeout: 180_000 }, async t => {
   const home = mkdtempSync(join(tmpdir(), 'strata-image-abort-'));
   t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const data = Buffer.from('GGUFtest-image-weights');
@@ -63,8 +71,8 @@ test('image model download: a cancel closes the download when fetch does not hea
   let sent; const requested = new Promise(r => { sent = r; });
   const service = createImageModels({ dataDir: join(home, 'data'), modelsDir: join(home, 'models'), real: true, catalog, fetcher: async () => { sent(); return quiet.response(); } });
   service.select('q4'); service.install('q4');
-  await within(requested, 10000, 'the download request');
+  await within(requested, LOAD_LIMIT_MS, 'the download request');
   await service.cancel('q4');
-  await within(quiet.cancelled, 10000, 'the download after the cancel');
+  await within(quiet.cancelled, LOAD_LIMIT_MS, 'the download after the cancel');
   assert.equal(service.library().variants[0].state, 'available');
 });

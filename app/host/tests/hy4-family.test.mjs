@@ -233,13 +233,17 @@ test('behavioral: native-control tune() and load on-demand Vision fetch keep Hy4
       : Response.json({ status: 'ok' }),
     requests: () => [], modelsDirectory: () => join(root, 'data'),
   });
+  // The suite runs many files at once: a fixed probe count is a guess about how fast the machine is.
+  // The wait is bounded by a deadline, and the error says what the job was doing when it ran out.
   const finish = async id => {
-    for (let i = 0; i < 400; i++) {
-      const j = native.state().jobs.find(x => x.id === id);
+    const deadline = Date.now() + 60_000;
+    let j;
+    while (Date.now() < deadline) {
+      j = native.state().jobs.find(x => x.id === id);
       if (j && j.state !== 'running') return j;
       await new Promise(r => setTimeout(r, 10));
     }
-    throw new Error('job timeout');
+    throw new Error(`job ${id} did not finish within 60 s (state: ${j?.state ?? 'missing'})`);
   };
   try {
     await native.refresh(true);

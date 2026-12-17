@@ -57,4 +57,14 @@ export function nativeFixture({modelsDirectory,tuneHandler,engineStatus,q36Capab
   const control=createNativeControl({directory,defaultRepo:repo,spawnProcess,fetcher,modelsDirectory,observationProbe,beforeLoad:async()=>{effects.push('before-load');},requests:()=>requests,control:packagedControl,q36CapabilityProbe,refusalCapabilityProbe,resolveInklingScratch});
  return {control,repo,directory,catalog,installed,requests,calls,rpcCalls,children,packagedStarts,effects,launchConfigs,setMetricsStatus:value=>metricsStatus=value,setRuntimeStatus:value=>runtimeStatus=value,setStopError:value=>stopError=value,setExternal:value=>external=value,setHardware:value=>hardware=value,setBenchmarkWait:value=>benchmarkWait=value,setProgramWait:value=>programWait=value,setHealthStatus:value=>healthStatus=value,setHealthWait:value=>healthWait=value,setAnnouncedContext:value=>announcedContext=value,hasPendingHealth:()=>!!releaseHealth,releaseHealth:()=>{healthWait=false;releaseHealth?.();releaseHealth=null;},cleanup:async()=>{await control.close();rmSync(root,{recursive:true,force:true});}};
 }
-export async function finishJob(control,id){for(let n=0;n<400;n++){const job=control.state().jobs.find(j=>j.id===id);if(job.state!=='running')return job;await new Promise(r=>setTimeout(r,10));}throw new Error('Fixture operation timed out');}
+export async function finishJob(control,id){
+ // The suite runs many files at once: a fixed probe count is a guess about how fast the machine is.
+ // The wait is bounded by a deadline, and the error says what the job was doing when it ran out.
+ const deadline=Date.now()+60_000;let job;
+ while(Date.now()<deadline){
+  job=control.state().jobs.find(j=>j.id===id);
+  if(job&&job.state!=='running')return job;
+  await new Promise(r=>setTimeout(r,10));
+ }
+ throw new Error(`Fixture operation ${id} did not finish within 60 s (state: ${job?.state??'missing'})`);
+}

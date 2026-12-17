@@ -13,6 +13,9 @@ import { createConnectorInstaller } from '../server/cloudflared-install.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const spy = pathToFileURL(fileURLToPath(new URL('./helpers/acquire-spy.mjs', import.meta.url))).href;
+// The whole suite runs many files at once: under that load a host can take minutes to boot.
+// The wait is bounded by a deadline, not by a probe count.
+const STARTUP_LIMIT_MS = 180_000;
 const delay = ms => new Promise(r => setTimeout(r, ms));
 async function freePort() { const s = createServer(); await new Promise(r => s.listen(0, '127.0.0.1', r)); const p = s.address().port; await new Promise(r => s.close(r)); return p; }
 
@@ -64,24 +67,44 @@ async function runHost({ env, calls }) {
   await writeFile(log, '');
   const port = await freePort(), base = `http://127.0.0.1:${port}`;
   const host = spawn(process.execPath, ['--import', spy, 'server/index.mjs'], {
-    cwd: root, stdio: 'ignore',
+    cwd: root, stdio: ['ignore', 'ignore', 'pipe'],
     env: { ...process.env, STRATA_HOME: home, STRATA_MODELS_DIR: join(home, 'models'), STRATA_PORT: String(port), STRATA_SHARE_PORT: String(await freePort()), STRATA_TUNNEL_PORT: String(await freePort()), STRATA_REAL_ENGINE: '1', STRATA_CLOUDFLARED_SEARCH: 'own', ACQUIRE_SPY_LOG: log, ...env },
   });
-  const call = async (path, method = 'GET', body) => {
-    const response = await fetch(base + path, { method, headers: { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
+  let stderr = ''; host.stderr.on('data', d => { stderr += d; });
+  const exit = new Promise(r => host.once('exit', (code, signal) => r({ code, signal })));
+  // Kill and reap the host whatever happens: a child left behind keeps this file's process alive,
+  // and a finished or wedged child must not hang the wait for its exit.
+  const stop = async () => {
+    if (host.exitCode === null && host.signalCode === null) host.kill('SIGKILL');
+    let timer;
+    const ended = await Promise.race([exit.then(() => true), new Promise(r => { timer = setTimeout(() => r(false), 10_000); })]);
+    clearTimeout(timer);
+    if (!ended) host.unref();   // a process that will not die must not hold the runner open
+  };
+  const call = async (path, method = 'GET', body, signal) => {
+    const response = await fetch(base + path, { method, headers: { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body), signal });
     return { status: response.status, body: await response.json().catch(() => null) };
   };
   try {
+    // Bounded retry with backoff; each probe has its own timeout, so a port that accepts but never
+    // answers HTTP cannot hang the wait, and an exited host is not waited for.
+    const deadline = Date.now() + STARTUP_LIMIT_MS;
     let up = false;
-    for (let i = 0; i < 100 && !up; i++) { try { up = (await call('/api/health')).status === 200; } catch { await delay(100); } }
-    assert.ok(up, 'host started');
+    for (let wait = 250; !up && Date.now() < deadline; wait = Math.min(wait * 2, 1000)) {
+      if (host.exitCode !== null || host.signalCode !== null) break;
+      try { up = (await call('/api/health', 'GET', undefined, AbortSignal.timeout(2000))).status === 200; } catch { /* not up */ }
+      if (!up) await delay(wait);
+    }
+    const tail = stderr.slice(-4000);
+    assert.ok(up, host.exitCode !== null || host.signalCode !== null
+      ? `the host exited before it answered (code ${host.exitCode}, signal ${host.signalCode}): ${tail}`
+      : `the host did not answer /api/health within ${STARTUP_LIMIT_MS / 1000} s: ${tail}`);
     const results = await calls(call);
     await delay(300);
     const lines = (await readFile(log, 'utf8')).split('\n').filter(Boolean).map(l => JSON.parse(l));
     return { results, attempts: lines };
   } finally {
-    host.kill();
-    await new Promise(r => host.once('exit', r));
+    await stop();
     await rm(home, { recursive: true, force: true });
   }
 }
@@ -93,7 +116,7 @@ const probes = async call => ({
   control: await call('/api/control/status'),
 });
 
-test('the packaged host serves, and every download/install route is refused without one attempt', { timeout: 60000 }, async () => {
+test('the packaged host serves, and every download/install route is refused without one attempt', { timeout: STARTUP_LIMIT_MS + 60_000 }, async () => {
   const { results, attempts } = await runHost({ env: { STRATA_PACKAGED: '1', STRATA_NO_ACQUIRE: '1' }, calls: probes });
   assert.equal(results.health.status, 200);
   assert.equal(results.binary.status, 404);
@@ -103,7 +126,7 @@ test('the packaged host serves, and every download/install route is refused with
   assert.deepEqual(attempts, [], 'nothing tried to reach the internet or run an installer');
 });
 
-test('the spy is live: without the switch the same routes DO attempt to download (and are blocked)', { timeout: 60000 }, async () => {
+test('the spy is live: without the switch the same routes DO attempt to download (and are blocked)', { timeout: STARTUP_LIMIT_MS + 60_000 }, async () => {
   const { attempts } = await runHost({ env: { STRATA_PACKAGED: '', STRATA_NO_ACQUIRE: '' }, calls: async call => { await call('/api/serving/tunnel', 'POST', { action: 'prepare' }); } });
   assert.ok(attempts.some(a => a.kind === 'fetch' && /api\.github\.com\/repos\/cloudflare\/cloudflared/.test(a.detail)), JSON.stringify(attempts));
   assert.ok(!attempts.some(a => /ggml-org\/llama\.cpp/.test(a.detail ?? '')), 'nothing asks for a llama.cpp build');
