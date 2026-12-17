@@ -17,4 +17,13 @@ inline int64_t message_checkpoint_boundary(const std::vector<int64_t>& ids, int6
     return -1;
 }
 
+// A short final question over a shared tool list or source file. Do not spend a checkpoint
+// for a few new tokens after an existing hit, or duplicate the system root cut.
+inline int64_t short_prefix_boundary(const std::vector<int64_t>& ids, int64_t resume,
+        int64_t turn_at, int64_t turn_token, int64_t root_at) {
+    const auto at = message_checkpoint_boundary(ids, resume, turn_at, turn_token, 1024, 1024);
+    if (at < 0 || at == root_at || at - resume < 1024 || turn_at - at > (at - resume) / 4) return -1;
+    return at;
+}
+
 } // namespace strata::program
