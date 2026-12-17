@@ -289,7 +289,12 @@ int main() {
         // 0.2.8 / 0.2.19: Strix Halo (gfx1151, integrated) gets the matrix-core prompt + Wave32 decode set on Windows;
         // the 780M and the 890M stay opt-in there
         const bool win_on = m.expect_on && m.integrated && std::string(m.gcn).rfind("gfx1151", 0) == 0;
+#if defined(STRATA_HIP_GFX1150)
+        const bool win_890m = m.expect_on && m.integrated && std::string(m.gcn).rfind("gfx1150", 0) == 0;   // 0.2.34: the 890M's five-switch set
+        CHECK(igpu_default_env(m.gcn, m.integrated).size() == (win_on ? 12u : (win_890m ? 5u : 0u)));
+#else
         CHECK(igpu_default_env(m.gcn, m.integrated).size() == (win_on ? 12u : 0u));
+#endif
 #else
         CHECK(igpu_default_env(m.gcn, m.integrated).size() == (want ? 5u : 0u));
 #endif
@@ -406,7 +411,12 @@ int main() {
     CHECK(igpu_prompt_set_enabled("gfx1151", true));
     CHECK(igpu_prompt_set_enabled("gfx1151:sramecc-:xnack-", true));
     CHECK(!igpu_prompt_set_enabled("gfx1151", false));      // Linux gfx1151: still opt-in
+#if defined(STRATA_HIP_GFX1150)
+    CHECK(igpu_prompt_set_enabled("gfx1150", true));        // 0.2.34: Windows 890M on by default in a gfx1150 build
+    CHECK(!igpu_prompt_set_enabled("gfx1150", false));      // Linux 890M: unchanged
+#else
     CHECK(!igpu_prompt_set_enabled("gfx1150", true));
+#endif
     CHECK(!igpu_prompt_set_enabled("gfx1103", true));
     {
         const auto t = igpu_default_env("gfx1151", true);
@@ -419,7 +429,11 @@ int main() {
               has("STRATA_PF_FUSED") && has("STRATA_SELECT_WMMA") && has("STRATA_PF_F16", "2") && has("STRATA_PF_DM16") &&
               has("STRATA_PF_P1A") && has("STRATA_PF_P1A_L2") && has("STRATA_DFLASH_WMMA") && has("STRATA_HIP_FAST_DEC"));
         CHECK(igpu_default_env("gfx1151", false).empty());   // a gfx1151 reported as a discrete card
+#if defined(STRATA_HIP_GFX1150) && defined(_WIN32)
+        CHECK(igpu_default_env("gfx1150", true).size() == 5);  // 0.2.34: the Windows 890M gets the 780M's five-switch prompt set
+#else
         CHECK(igpu_default_env("gfx1150", true).empty());    // 890M: unchanged
+#endif
         CHECK(igpu_default_env("gfx1103", true).empty());    // 780M on Windows: unchanged
     }
     {

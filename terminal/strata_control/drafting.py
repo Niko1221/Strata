@@ -1084,7 +1084,7 @@ def installed_qwen4_engine_exe(model_name: str | None = None, backend: str | Non
 
 #: Per-SM support level for Qwen4 DFlash2 on NVIDIA (measured 5-pair interleaved A/Bs against MTP default across
 #: sm_120 RTX PRO 6000 / RTX 5090 / RTX 5080, sm_89 RTX 4090, and sm_86 RTX 3060 12 GB).
-QWEN4_TESTED_ARCHS = {"sm_120", "sm_89", "sm_86", "sm_70", "gfx1201", "gfx1100", "gfx1151"}      # sm_70 (V100, 0.2.33 KQV): +3% short, -8% at 16K; gfx1201 / gfx1100 / gfx1151: AMD-ONE (R9700 Ultra, RX 7900, Strix Halo)
+QWEN4_TESTED_ARCHS = {"sm_120", "sm_89", "sm_86", "sm_70", "gfx1201", "gfx1100", "gfx1150", "gfx1151"}      # sm_70 (V100, 0.2.33 KQV): +3% short, -8% at 16K; gfx1201 / gfx1100 / gfx1151: AMD-ONE (R9700 Ultra, RX 7900, Strix Halo); gfx1150: GFX1150 (Radeon 890M, GSQ DFlash2 window 5: the same greedy ids as the 0.1.80 local build at window 6, 3 of 3)
 QWEN4_SLOWER_ARCHS: set[str] = {"sm_60", "sm_61", "gfx1030", "gfx1031", "gfx1032"}                # Pascal (P40, 0.2.33 KQV): -16% after 4K, -24% at 16K against MTP; RDNA2 (AMD-ONE): slower than the MTP
 QWEN4_GGUF_WINDOW = 6
 QWEN4_GGUF_CONF = 0.35

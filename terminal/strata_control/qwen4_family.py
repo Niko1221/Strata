@@ -187,9 +187,13 @@ def saved_q4lite(env: dict | None) -> bool:
 #:          20 / 20 starts.
 #:   gfx11  RX 7900 XT Compact: prompt x1.15 / x1.40, decode x1.09 / x0.99 / x1.00; golden top-1 0.94549 / KL 0.077974 (0.2.32 engine 0.94531 / 0.076268); 20 / 20 starts.
 #:          Strix Halo Ultra (Windows): prompt x1.36 / x1.48, decode x1.03 / x1.08 / x0.98 (Compact x1.44 / x1.50, x0.93 / x1.05 / x0.92); golden 0.97656 / 0.014937 (0.97639 / 0.015229); 20 / 20 starts.
+#:   gfx1150 Radeon 890M (Windows, 0.2.34, owner 2026-12-16 "transition all from lite engine to the main one": the route rule sends no Qwen4 case to strata-q4-lite; q4-lite's
+#:          numbers are the target main has to reach).  GSQ-RCO-IQ3_S on main vs the owner's local 0.1.80: ids SAME x3, golden top-1 0.95868 / KL 0.046023 (0.1.80: 0.95972 / 0.045225),
+#:          prompt x0.98 / x0.99, decode x1.02 / x0.99 / x1.06.  Compact main vs q4-lite 0.1.83: prompt x0.70 / x0.71 (x1.48 / x1.55 with the iGPU prompt set), decode x0.79 / x0.97 / x0.89
+#:          (the open main-engine gap, notes-gfx1150.md).
 QWEN4_HIP_MAIN_CLASSES = {
     "gfx12": ("gfx1200", "gfx1201"),
-    "gfx11": ("gfx1100", "gfx1101", "gfx1102", "gfx1151"),           # the archs the rx7900 / halo / Windows rdna3 packages are built for
+    "gfx11": ("gfx1100", "gfx1101", "gfx1102", "gfx1150", "gfx1151"),           # the archs the rx7900 / halo / Windows rdna3 / strixpoint packages are built for
     "gfx103": ("gfx1030", "gfx1031", "gfx1032"),                     # the archs the rx6000 packages are built for
 }
 

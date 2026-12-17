@@ -2880,6 +2880,9 @@ int qsa_halo_mode() {
         const bool got = cudaGetDeviceProperties(&p, dev) == cudaSuccess && cudaDeviceGetAttribute(&integ, cudaDevAttrIntegrated, dev) == cudaSuccess;
         cudaGetLastError();
         ok[dev] = got && gfx_arch_is_gfx1151(p.gcnArchName) && (p.multiProcessorCount == 20 || p.multiProcessorCount == 40) && integ == 1 ? 1 : 2;
+#if defined(STRATA_HIP_GFX1150)
+        if (got && integ == 1 && strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1150")) ok[dev] = 1;   // Strix Point (890M / 880M)
+#endif
     }
     return ok[dev] == 1 ? env : 0;
 }

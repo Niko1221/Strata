@@ -113,7 +113,7 @@ class ExactArch(unittest.TestCase):
 # gfx1151 arch defaults that setup does not copy to gfx1103 / gfx1150: HCD_EXACT copies the gfx1151 hipBLASLt table's
 # solutions, TOPK_REG_MIN_BLOCKS (#1943: the top-k register-kernel line at 4096 blocks, the crossover with the
 # cooperative scan) was measured on gfx1151 only
-_NOT_COPIED = ("STRATA_HCD_EXACT", "STRATA_TOPK_REG_MIN_BLOCKS")
+_NOT_COPIED = ("STRATA_HCD_EXACT", "STRATA_TOPK_REG_MIN_BLOCKS", "STRATA_ATTN_LANECELL")      # 0.2.34: the lane-cell attention is retired from setup's set (setup.RETIRED_SWITCHES)
 
 
 
@@ -132,6 +132,21 @@ class Gfx1103Switches(unittest.TestCase):
         self.assertNotIn("STRATA_HCD_EXACT", setup.GFX1103_SWITCHES)
         for k in setup.GFX1103_SWITCHES:                                 # setup's own: a re-run refreshes them
             self.assertIn(k, setup.SETUP_ENV)
+
+
+class RetiredLaneCell(unittest.TestCase):
+    def test_lanecell_is_not_written_and_an_old_one_is_setups_own(self):
+        """0.2.34: STRATA_ATTN_LANECELL=1 slowed decode after a long prompt on the 890M (and prompts on the R9700); setup no longer writes it,
+        and it stays in SETUP_ENV so a setup run drops the one an older run wrote."""
+        for table in (setup.GFX1103_SWITCHES, setup.GFX1150_SWITCHES):
+            self.assertNotIn("STRATA_ATTN_LANECELL", table)
+        self.assertIn("STRATA_ATTN_LANECELL", setup.RETIRED_SWITCHES)
+        self.assertIn("STRATA_ATTN_LANECELL", setup.SETUP_ENV)
+        old = {"env": {**setup.GFX1150_SWITCHES, "STRATA_ATTN_LANECELL": "1", "STRATA_MINE": "7"}}
+        new = {"env": dict(setup.GFX1150_SWITCHES)}
+        setup.carry_over(old, new)
+        self.assertNotIn("STRATA_ATTN_LANECELL", new["env"])
+        self.assertEqual(new["env"]["STRATA_MINE"], "7")                   # the person's own entry is kept
 
 
 class Gfx1150Switches(unittest.TestCase):

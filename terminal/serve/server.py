@@ -4370,6 +4370,30 @@ def pre26_metal_defaults(env: dict, cfg: dict, *, platform_name: str | None = No
     return added
 
 
+#: 0.2.34 (GFX1150 / R9700-DEC): setup's switch set for an integrated Radeon 780M / 890M (setup.py GFX1103_SWITCHES / GFX1150_SWITCHES) no longer holds
+#: STRATA_ATTN_LANECELL=1 (setup.RETIRED_SWITCHES: the lane-cell decode attention is the slow part at long context; 890M decode at 4K / 16K +39 / +40 % without it).
+#: A config an older setup wrote still carries it: a hip config whose env holds that set (these entries, with these values) starts without it.  The same name in the
+#: person's own environment stays.
+SETUP_IGPU_SWITCH_MARKS = {"STRATA_GDN_HEAD": "1", "STRATA_GDN_PP": "2", "STRATA_GDN_CONVL2": "1", "STRATA_GDN_NOY": "1", "STRATA_EXPERT_V2": "1",
+                           "STRATA_GDN_SPLIT": "1", "STRATA_QFUSE": "1", "STRATA_PLE_BATCH": "1"}
+
+
+def setup_lanecell_dropped(cfg: dict, env: dict, environ=None) -> bool:
+    """Drop the STRATA_ATTN_LANECELL=1 an older setup wrote with its 780M / 890M switch set (SETUP_IGPU_SWITCH_MARKS) from the engine's env `env`.
+    True when it was dropped.  Nothing for another backend, a config without that set, or a value other than 1; the person's own environment wins."""
+    ce = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
+    if str(cfg.get("backend") or "").lower() != "hip" or str(ce.get("STRATA_ATTN_LANECELL", "")).strip() != "1":
+        return False
+    if not all(str(ce.get(k, "")).strip() == v for k, v in SETUP_IGPU_SWITCH_MARKS.items()):
+        return False
+    shell = (os.environ if environ is None else environ).get("STRATA_ATTN_LANECELL")
+    if shell is not None:
+        env["STRATA_ATTN_LANECELL"] = shell
+        return False
+    env.pop("STRATA_ATTN_LANECELL", None)
+    return True
+
+
 def child_env(cfg: dict, *, offline: bool = False) -> dict:
     """The engine's environment: the CUDA libraries setup installed (pip's nvidia packages, or the toolkit that
     compiled it) first on the library search path."""
@@ -4392,7 +4416,8 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in ordered_gpus(cfg))
     for k, v in (cfg.get("env") or {}).items():      # engine settings the config carries (AMD: the GEMM tuning table)
         env[str(k)] = str(v)
-    qwen4_kind.with_exact_default_env(cfg, env)      # a .strata build on a matched Strix Halo / a gfx1100: the engine's EXACT switches (a name of the person's in the environment or the config wins, =0 too)
+    setup_lanecell_dropped(cfg, env)                 # 0.2.34: an older setup's STRATA_ATTN_LANECELL=1 (780M / 890M switch set) is not passed on
+    qwen4_kind.with_exact_default_env(cfg, env)     # a .strata build on a matched Strix Halo / a gfx1100: the engine's EXACT switches (a name of the person's in the environment or the config wins, =0 too)
     if qwen4_kind.is_qwen4(cfg):                     # #8413: a Windows start of the GGUF build keeps RAM free for the system (STRATA_RAM_KEEP_GIB; a value of the person's stays)
         qwen4_kind.with_ram_keep_env(cfg, user_args.merge(list(cfg.get("args") or []), user_args.capture(cfg)), env)
         qwen4_kind.with_batch_slot_env(cfg, user_args.merge(list(cfg.get("args") or []), user_args.capture(cfg)), env)      # a main-route tier with several requests at once: the slots' K/V grows on demand (the engine reserves the whole context per slot otherwise)

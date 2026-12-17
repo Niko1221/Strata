@@ -132,6 +132,11 @@ class AmdOneEngineRoute(unittest.TestCase):
         with mock.patch.object(F, "_hip_archs_detected", return_value=list(archs)):
             return F.uses_main_converter(build, "hip", env=env if env is not None else {}, parallel=parallel)
 
+    def test_the_radeon_890m_moves(self):
+        self.assertIn("gfx1150", F.QWEN4_HIP_MAIN_CLASSES["gfx11"])                                  # 0.2.34: Strix Point on the main strata (owner 2026-12-16)
+        self.assertTrue(self.on_main(["gfx1150"]))
+        self.assertTrue(F.main_route_default("Compact", "hip", archs=["gfx1150"]))
+
     def test_every_amd_card_runs_a_tier_on_main(self):
         gated = [a for m in F.QWEN4_HIP_MAIN_CLASSES.values() for a in m]
         for a in gated + ["gfx906", "gfx90a", "gfx1010", "gfx1034", "gfx1103", "gfx1150", "gfx1152"]:
