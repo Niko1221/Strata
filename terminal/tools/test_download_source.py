@@ -413,6 +413,23 @@ class PinOnBothSources(unittest.TestCase):
                         self.assertFalse((Path(d) / base.NAME).exists())
                         self.assertTrue((Path(d) / (base.NAME + ".bad")).exists())            # kept for inspection, never used
 
+    def test_recover_kept_shard_with_caller_pin_before_requesting_a_new_copy(self):
+        good = base.pin_of(base.DATA)
+        earlier = bytes([base.DATA[0] ^ 1]) + base.DATA[1:]
+        earlier_sha = hashlib.sha256(earlier).hexdigest()
+        for data, accepted, expected_digest in ((base.DATA, (), good[1]), (earlier, (earlier_sha,), earlier_sha)):
+            with self.subTest(digest=expected_digest), base.small_pieces(), base.Server() as srv, tempfile.TemporaryDirectory() as d:
+                self.assertIsNone(setup.file_pin(srv.url))
+                dst = Path(d) / base.NAME
+                bad = dst.with_name(dst.name + ".bad")
+                bad.write_bytes(data)
+                code, out = self.pinned_run(srv, d, good, also=accepted)
+                self.assertIsNone(code, out)
+                self.assertEqual((srv.heads, srv.gets), (0, []))
+                self.assertEqual(dst.read_bytes(), data)
+                self.assertFalse(bad.exists())
+                self.assertEqual(setup.mark_text(dst), f"sha256 {expected_digest}")
+
     def test_a_size_that_is_not_the_pinned_one_stops_before_the_download(self):
         with base.small_pieces(), base.Server() as srv, tempfile.TemporaryDirectory() as d, mock.patch.object(setup, "file_pin", lambda u: None):
             code, out = self.pinned_run(srv, d, (len(base.DATA) + 5, hashlib.sha256(base.DATA).hexdigest()))

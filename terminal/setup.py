@@ -4032,11 +4032,15 @@ def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | Non
             ok(f"{what or dst.name} is already here (checked)")
             return
     bad = dst.with_name(dst.name + ".bad")
-    if pin_here and not dst.exists() and bad.is_file():
-        # an earlier run kept this file as .bad (keep_bad): hash it again before anything is downloaded; if it matches the pin now it is the file
-        if bad.stat().st_size == pin_here[0] and _hash_file(bad, pin_here[0]) == pin_here[1]:
+    recovery_pin = pin_here
+    if recovery_pin is None and expect and expect[0] and expect[1] and url.startswith(("http://", "https://")):
+        recovery_pin = int(expect[0]), str(expect[1])  # Qwen4 GGUF and explicit mirror pins have no REPO_PINS entry
+    if recovery_pin and not dst.exists() and bad.is_file() and bad.stat().st_size == recovery_pin[0]:
+        # A previous run kept the file. Check its pinned digest before requesting a replacement.
+        digest = _hash_file(bad, recovery_pin[0])
+        if digest == recovery_pin[1] or digest in also:
             os.replace(bad, dst)
-            mark(dst, f"sha256 {pin_here[1]}")
+            mark(dst, f"sha256 {digest}")
             ok(f"{what or dst.name} is already here (checked)")
             return
     acquisition.require(what or dst.name)
