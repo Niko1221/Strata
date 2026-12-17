@@ -1409,19 +1409,6 @@ struct NcEngine::Impl {
         }
 
         plan.cpu_async_started = false;
-        if (plan.n_peer_tasks > 0 && peer.active()) {
-            const int n_lat = T * L;
-            if (peer_direct_signal) {
-                nc_wait_flag_ge(peer.d_done_flag_main, plan.peer_wait_seq, g.stream);
-                nc_add_f32(g.d_latent_accum, peer.d_latent_out_main, (int64_t)n_lat, g.stream);
-            } else {
-                cudaEventSynchronize(peer.done_ev);
-                cudaMemcpyAsync(g.d_latent_cpu_in, peer.h_latent_out, (size_t)n_lat * sizeof(float),
-                                cudaMemcpyHostToDevice, g.stream);
-                nc_add_f32(g.d_latent_accum, g.d_latent_cpu_in, (int64_t)n_lat, g.stream);
-            }
-        }
-
         if (!plan.cpu_groups.empty()) {
             std::memset(g.h_latent_cpu, 0, (size_t)T * L * sizeof(float));
             if (overlap_cpu) {
