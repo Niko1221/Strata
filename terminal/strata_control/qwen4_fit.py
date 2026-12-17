@@ -296,8 +296,9 @@ def ple_for(build: str, ram_gib: float | None, vram_gib: float | None = None, *,
 
 
 def main_by_default(backend: str | None = None) -> bool:
-    """Does a .strata tier of this backend run on the main `strata` engine by default?  ONE ENGINE (owner decision 2026-12-14): on CUDA and SYCL always; AMD (hip) keeps strata-q4-lite and its own numbers; a Mac has its own pool rule (metal).  No backend means cuda."""
-    return str(backend or "cuda").strip().lower() in ("cuda", "sycl")
+    """Does a .strata tier of this backend run on the main `strata` engine by default?  ONE ENGINE (owner decision 2026-12-14, AMD 2026-12-16): on CUDA, HIP and SYCL always, so the fit numbers and hints are
+    the main route's there; a Mac has its own pool rule (metal).  No backend means cuda."""
+    return str(backend or "cuda").strip().lower() in ("cuda", "hip", "sycl")
 
 
 def mode_of(build: str, vram_gib: float | None, ram_gib: float, ple: str = "Q4", *, unified: bool = False, ctx: int | None = None, vision: bool = False, mtp: bool = False, loop: bool = False, kv: str | None = None,
@@ -739,10 +740,18 @@ def sycl_auto_mtp_need_gib(build) -> float | None:
 #: gguf_plan (GGUF builds), both at the default context with an int8 K/V cache.  An unknown card (no video memory read) keeps what it did before.
 QWEN4_DFLASH2_BYTES = 1_610_612_736       # the DFlash2 drafter on the card: its pack (0.4 GB, drafting.QWEN4_PACK_BYTES) + the tap and window buffers of the verify (1.1 GB, an ESTIMATE kept on the safe side: UD-Q6_K_XL on a 32 GB card must come out as "does not fit")
 SYCL_NOFIT_NOTE = "The draft layer is off for this build on this card: it does not fit in video memory, and on Intel Arc that changes the answers."
-#: AMD (hip): a .strata tier runs on strata-q4-lite (main_by_default), and where its experts spill out of the card's video memory (the card holds less than vram_need_gib at 128K, int8 K/V, with the draft
+#: AMD (hip): where the experts of a .strata tier spill out of the card's video memory (the card holds less than vram_need_gib at 128K, int8 K/V, with the draft
 #: layer) Auto starts it plain (MEASURED 2026-12-15, AMD-ONE, boxia RX 6700 XT 12 GB, Compact v3, the Control's own argv, 3 interleaved pairs, 200 tokens: no MTP 26.41 / MTP --spec 2 26.98 tok/s at a 127-token
 #: chat (x1.02), 25.71 / 24.94 at a 4K prompt (x0.97, 0 of 3 rounds faster), and the greedy ids at 4K differed from plain in 2 of 3 rounds).  Drafting MTP by name (or --mtp on) still starts it; a card that
 #: holds the whole tier, a unified pool (Strix Halo) and a card whose memory could not be read keep Auto on.
+#: 0.2.34: the rule was measured on strata-q4-lite; on the main route it is measured per card class (LITE-OUT, boxia, 0.1.83 main `strata`, the Control's argv, 3 interleaved rounds):
+#:   gfx103 RX 6700 XT 12 GB, Compact v3, plain vs MTP --spec 3 (job boxia-20261216-2102-7df8): p4k 450.7 / 458.6 x1.02, d0 31.7 / 45.1 x1.42, d4k 51.3 / 56.6 x1.10, d16k 43.8 / 47.3 x1.08 tok/s,
+#:          MTP faster 3 / 3 each, greedy ids MTP = plain 12 / 12: the rule is OFF for this class (HIP_SPILL_PLAIN_OFF_ARCHS), Auto starts the draft layer.
+#:   gfx11  RX 7900 XT 20 GB, Balanced v3 (spills), plain vs MTP --spec 4 (job boxia-20261216-2146-e95a): d0 x1.60, d4k x1.34, d16k x1.37, p4k x0.99, but the ids differ from plain at d1k 3 / 3,
+#:          d4k 3 / 3, d16k 1 / 3: the rule STAYS for this class until a control (plain vs plain, MTP vs MTP) says whether plain itself repeats there.
+#: HIP_SPILL_PLAIN False turns it off everywhere; an arch list that cannot be read keeps the rule.
+HIP_SPILL_PLAIN = True
+HIP_SPILL_PLAIN_OFF_ARCHS = ("gfx1030", "gfx1031", "gfx1032")
 HIP_SPILL_PLAIN_WHY = "its experts do not all fit this card, and on AMD the draft layer brought no speed there and can change the answer on long prompts"
 
 
@@ -764,17 +773,29 @@ def sycl_drafter_unfit(build, vram_gib, drafter: str = "mtp") -> bool:
     return need is not None and float(vram_gib) < need
 
 
-def mtp_auto_off_build(build, vram_gib, backend=None) -> str | None:
+def _hip_spill_plain_here(archs=None) -> bool:
+    """Is the AMD spill rule on for this PC's HIP cards (``archs`` for tests)?  Off when every card is of a class measured on the main route (HIP_SPILL_PLAIN_OFF_ARCHS); on otherwise, and when no card can be read."""
+    if not HIP_SPILL_PLAIN:
+        return False
+    try:
+        from strata_control import qwen4_family
+        found = qwen4_family._hip_archs_detected(archs)
+    except Exception:                                        # noqa: BLE001
+        found = []
+    return not (found and all(a in HIP_SPILL_PLAIN_OFF_ARCHS for a in found))
+
+
+def mtp_auto_off_build(build, vram_gib, backend=None, archs=None) -> str | None:
     """Why Auto leaves the draft layer off for this build on this CUDA card (the build's experts do not all fit the card's video memory: vram_need_gib at 128K with the drafter), or None.
     On Intel Arc (sycl): see SYCL_AUTO_PLAIN_WHY above (a card that cannot be read is treated as one that does not hold the build).
-    On AMD (hip, where a .strata tier runs on strata-q4-lite: main_by_default): see HIP_SPILL_PLAIN_WHY (a card that cannot be read keeps the draft layer, as before)."""
+    On AMD (hip): see HIP_SPILL_PLAIN_WHY (a card that cannot be read keeps the draft layer, as before)."""
     if str(backend or "").lower() == "sycl":
         need = sycl_auto_mtp_need_gib(build)
         if need is None or not vram_gib or float(vram_gib) < need:
             return SYCL_AUTO_PLAIN_WHY
         return None
     if str(backend or "").lower() == "hip":
-        if build in BUILD_BYTES and not main_by_default("hip") and vram_gib and float(vram_gib) < vram_need_gib(build, DEFAULT_CONTEXT, mtp=True, kv="int8"):
+        if build in BUILD_BYTES and vram_gib and float(vram_gib) < vram_need_gib(build, DEFAULT_CONTEXT, mtp=True, kv="int8") and _hip_spill_plain_here(archs):
             return HIP_SPILL_PLAIN_WHY
         return None
     why = MTP_AUTO_OFF_BUILDS.get(build or "")

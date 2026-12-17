@@ -92910,13 +92910,13 @@
    "name": "STRATA_QWEN4_ON_MAIN",
    "kind": "env",
    "family": "qwen4-35b-a3b",
-   "status": "default",
+   "status": "retired",
    "default": "",
-   "note": "ONE ENGINE (owner decision 2026-12-14, release 0.2.32): on NVIDIA (CUDA), Intel Arc (SYCL) and Mac (Metal) every Qwen4-35B-A3B .strata tier (Compact / Balanced / Ultra) runs on the main `strata` engine, always (the dense half is converted once and the routed experts run in place, the ones that do not fit the card in host RAM); the packages of those backends no longer hold strata-q4-lite, so this variable changes nothing there (0 cannot reach a program that is not in the package). Only AMD (HIP) keeps strata-q4-lite until the owner hands AMD over: there 1 puts a tier on the main engine and 0 (or unset, the default) keeps strata-q4-lite. A saved run config that still names strata-q4-lite keeps running as saved until the one-time move to the main engine (first Load, `strata models move-to-main`, or `strata update`) rewrites it. The host's switch sets it (qwen4.mjs QWEN4_ON_MAIN_SWITCH); no engine code reads the variable",
+   "note": "RETIRED in 0.2.34 (owner 2026-12-16: remove the lite engine). Every Qwen4-35B-A3B .strata tier (Compact / Balanced / Ultra) runs on the main `strata` engine on every backend, AMD too (every card class, one request or several); no package holds strata-q4-lite, so there is nothing for 0 to keep and nothing for 1 to choose. No code reads the variable: the Control dropped qwen4_on_main_forced and the app dropped its switch (qwen4.mjs / qwen4.ts QWEN4_ON_MAIN_SWITCH). A saved run config that still names strata-q4-lite is moved to the main engine once (first Load, `strata models move-to-main`, or `strata update`). Until 0.2.33: on AMD, 1 put a tier on the main engine and 0 kept strata-q4-lite; on NVIDIA, Intel Arc and Mac it changed nothing since 0.2.32.",
    "where": {
-    "app/host/server/qwen4.mjs": "QWEN4_ON_MAIN_ENV = 'STRATA_QWEN4_ON_MAIN'",
-    "app/host/src/lib/qwen4.ts": "QWEN4_ON_MAIN_ENV = 'STRATA_QWEN4_ON_MAIN'"
-   }
+    "terminal/strata_control/qwen4_family.py": "QWEN4_ON_MAIN_ENV = \"STRATA_QWEN4_ON_MAIN\""
+   },
+   "retired_in": "0.2.34"
   },
   {
    "name": "STRATA_QWEN4_STRP_PROFILE",

@@ -81,12 +81,12 @@ def _pc_backend() -> str | None:
 
 def label(shape: str, title: str | None = None, backend: str | None = None) -> str:
     """The plain name of the engine of `shape` for a person: the model's title when there is one, else (one engine, owner decision 2026-12-14) the model's own name from PROGRAM_TITLES, never the
-    geometry's name `q4_lite` or the component id `strata-q4-lite`; the id stays in the JSON and the details.  AMD (hip) keeps today's text: there `strata-q4-lite` is a real program (`backend`,
-    else this PC's)."""
+    geometry's name `q4_lite` or the component id `strata-q4-lite`; the id stays in the JSON and the details.  AMD too since 0.2.34 (no package holds the program `strata-q4-lite` any more; `backend` is
+    kept for the callers)."""
     if isinstance(title, str) and title.strip():
         return title.strip()
     name = PROGRAM_TITLES.get(shape)
-    if name and (backend or _pc_backend()) != "hip":
+    if name:
         return name
     return shape
 
@@ -429,7 +429,7 @@ def title_of(shape: str) -> str | None:
     if shape == INKLING_SHAPE:
         from strata_control import inkling_family
         return inkling_family.TITLE
-    return PROGRAM_TITLES.get(shape) if _pc_backend() != "hip" else None          # Qwen4-35B-A3B: its own name, not `q4_lite` (AMD keeps today's text)
+    return PROGRAM_TITLES.get(shape)          # Qwen4-35B-A3B: its own name, not `q4_lite` (on AMD too since 0.2.34)
 
 
 def install_staged(ctx, component: "ec.EngineComponent", folder: Path, archive: Path, fmt: str, total: int) -> dict:

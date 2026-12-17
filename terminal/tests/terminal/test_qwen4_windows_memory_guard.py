@@ -105,8 +105,8 @@ class WindowsStart(unittest.TestCase):
         for what, cfg, kw in (("linux", gguf_cfg(), dict(windows=False, discrete=True)),
                               ("an integrated GPU", gguf_cfg(), dict(windows=True, discrete=False)),
                               ("a Mac", gguf_cfg(backend="metal"), dict(windows=True, discrete=True)),
-                              ("a .strata build on the standalone host (AMD: the only backend that still has it)", {"exe": "component:strata-q4-lite/strata-q4-lite", "arch": F.ARCH, "backend": "hip", "model_name": F.model_key("Compact"),
-                                                   "args": list(ISSUE_ARGS)}, dict(windows=True, discrete=True)),
+                              ("a .strata build saved on the standalone host (not moved yet)", {"exe": "component:strata-q4-lite/strata-q4-lite", "arch": F.ARCH, "backend": "hip", "model_name": F.model_key("Compact"),
+                                                   "args": ["--model", "C:/m/Qwen4-35B-A3B-Compact.strata", "--ple-gguf", "C:/m/Qwen4-35B-A3B-PLE-Q4.gguf", "--max-ctx", "32768"]}, dict(windows=True, discrete=True)),
                               ("switched off in the config", gguf_cfg(memory_guard=False), dict(windows=True, discrete=True)),
                               ("not a Qwen4 model", {"exe": "x", "arch": "other", "backend": "hip", "args": list(ISSUE_ARGS)}, dict(windows=True, discrete=True))):
             self.assertEqual(K.with_windows_vram_rule(cfg, list(ISSUE_ARGS), announce=False, vram_gib=16.0, **kw), ISSUE_ARGS, what)
@@ -200,36 +200,6 @@ class RamKept(unittest.TestCase):
         self.assertEqual(K.ram_floor_args(gguf_cfg(), list(ISSUE_ARGS), takes_flag=lambda f: False, ram_gib=31.1, windows=True, discrete=True), ISSUE_ARGS)
         self.assertEqual(K.ram_floor_args(gguf_cfg(), list(ISSUE_ARGS), ram_gib=31.1, windows=False, discrete=True), ISSUE_ARGS)
         self.assertEqual(K.ram_floor_args(gguf_cfg(), [*ISSUE_ARGS, "--ram-keep-gib", "6"], ram_gib=31.1, windows=True, discrete=True), [*ISSUE_ARGS, "--ram-keep-gib", "6"])
-
-
-class StrataBuildsOnWindows(unittest.TestCase):
-    """The .strata builds: the engine's own RAM reserve is 2 GiB; a Windows start with an engine that takes `--ram-reserve-mib` (0.1.75) asks for a fifth of the RAM, as the app does."""
-    CFG = {"exe": "component:strata-q4-lite/strata-q4-lite", "arch": F.ARCH, "backend": "cuda", "model_name": F.model_key("Balanced"), "args": []}
-
-    def reserve(self, out=("--model", "m.strata"), ready=True, **kw):
-        kw.setdefault("windows", True)
-        kw.setdefault("discrete", True)
-        kw.setdefault("ram_gib", 31.1)
-        with mock.patch.object(F, "ram_reserve_flag_ready", lambda: ready):
-            return K._with_windows_ram_reserve(list(out), dict(self.CFG, **kw.pop("cfg", {})), "Balanced", announce=False, **kw)
-
-    def test_a_31_gb_pc_keeps_a_fifth(self):
-        out = self.reserve()
-        self.assertEqual(value(out, "--ram-reserve-mib"), str(F.qwen4_ram_reserve_mib("work", 31.1)))
-        self.assertEqual(out[:2], ["--model", "m.strata"])
-
-    def test_the_released_engine_linux_a_shared_pool_and_the_persons_own_number_are_as_they_were(self):
-        self.assertEqual(self.reserve(ready=False), ["--model", "m.strata"])
-        self.assertEqual(self.reserve(windows=False), ["--model", "m.strata"])
-        self.assertEqual(self.reserve(discrete=False), ["--model", "m.strata"])
-        self.assertEqual(self.reserve(cfg={"memory_guard": False}), ["--model", "m.strata"])
-        self.assertEqual(self.reserve(out=("--ram-reserve-mib", "2048")), ["--ram-reserve-mib", "2048"])
-        self.assertEqual(self.reserve(out=("--ram-budget-mib", "8000")), ["--ram-budget-mib", "8000"])
-        self.assertEqual(self.reserve(cfg={"backend": "metal"}), ["--model", "m.strata"])
-
-    def test_the_gguf_build_is_not_touched_here(self):
-        with mock.patch.object(F, "ram_reserve_flag_ready", lambda: True):
-            self.assertEqual(K._with_windows_ram_reserve(["--native", "t.gguf"], gguf_cfg(), None, windows=True, discrete=True, ram_gib=31.1, announce=False), ["--native", "t.gguf"])
 
 
 class ServerStart(unittest.TestCase):

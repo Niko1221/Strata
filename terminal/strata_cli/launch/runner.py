@@ -2416,8 +2416,29 @@ class Runner:
         self.emit("model", f"Used your prepared model files and wrote the run settings ({path.name}); this card is not one the built-in downloader sets up.", 100, level="warn")
         return path
 
+    def move_saved_tier(self, path) -> None:
+        """#10016 (0.2.34, owner 2026-12-16): the installed Qwen4-35B-A3B .strata config this launch starts (a preset saved by 0.2.32 / 0.2.33, or the model's own config) that still names strata-q4-lite is
+        moved to the main `strata` here, once (route_move_cmd.run_move: the same move as `strata update`, a Load and `strata models move-to-main`; made from the files on the disk, nothing downloaded),
+        before anything reads it.  No package holds strata-q4-lite any more, so a move that does not happen stops the launch with its one line: never a start that says "needs a newer engine"."""
+        from strata_control import qwen4_family
+        if self.s.family != qwen4_family.FAMILY or path is None:
+            return
+        cfg = read_config(path)
+        if not isinstance(cfg, dict) or qwen4_family.program_of(cfg.get("exe")) != qwen4_family.STRATA_PROGRAM or str(cfg.get("backend") or "").lower() == "metal":
+            return
+        from strata_cli import route_move_cmd
+        from strata_control import qwen4_move
+        build = qwen4_family.build_of_config(cfg) or "Compact"
+        self.emit("model", qwen4_move.preparing_line(build), 100)
+        got = route_move_cmd.run_move(Path(path), lambda ev: self.emit("model", str(ev.get("text") or ev.get("step") or ""), 100) if ev.get("text") else None) or {}
+        moved = read_config(path)
+        if not got.get("moved") or (isinstance(moved, dict) and qwen4_family.program_of(moved.get("exe")) == qwen4_family.STRATA_PROGRAM):
+            raise LaunchError(f"{self.s.family} {self.s.model}: this saved model still runs on strata-q4-lite, which this Strata no longer has, and the one-time move to the main engine did not work. "
+                              + str(got.get("note") or "Nothing was changed."), "Fix what the line says, then launch again (or run `strata models move-to-main`).", 6)
+        self.emit("model", "Moved to the main engine.", 100)
+
     def move_adopted_tier(self, path: Path, cfg: dict, backend: str | None) -> None:
-        """One engine (owner, 2026-12-14): a Qwen4 .strata tier adopted from the person's own folder is written in the shape of the standalone host (adopt.plan), and only AMD has that host.  On NVIDIA and Intel the config
+        """One engine (owner, 2026-12-14): a Qwen4 .strata tier adopted from the person's own folder is written in the shape of the standalone host (adopt.plan), and no package has that host (AMD neither, since 0.2.34).  On NVIDIA, AMD and Intel the config
         is converted to the main `strata` route right here (the same one-time move as `strata models move-to-main`, nothing downloaded), so the start that follows runs on the engine the package has.  A move that does
         not happen (short disk, no tokenizer) is said in one line and leaves the config as it is."""
         from strata_control import qwen4_family
@@ -2690,7 +2711,7 @@ class Runner:
             got = drafting_fetch.ensure_for(want["data_dir"], model_name=want["model_name"], backend=want["backend"], progress=show, cancel=self.cancel, throttle=True,
                                             archs=want["archs"], **sig)
             ready_now = (
-                drafting.qwen4_pack_ready(want["data_dir"], strata_tier=drafting.is_qwen4_strata_tier(want["model_name"], backend=want["backend"]))
+                drafting.qwen4_pack_ready(want["data_dir"])
                 if q4_df2 else drafting.drafter_ready(want["data_dir"], want["model_name"], want["backend"])
             )
             if ready_now:
@@ -4064,6 +4085,8 @@ class Runner:
                 self.stop_before_setup()
                 self.check_cancel()
             base = self.ensure_model()
+            self.check_cancel()
+            self.move_saved_tier(base)                       # #10016: a saved Qwen4 config that still names strata-q4-lite (no package holds it since 0.2.34) moves before anything reads it
             self.check_cancel()
             self.ensure_drafter(base)
             base = self.fetch_missing_drafter(base)

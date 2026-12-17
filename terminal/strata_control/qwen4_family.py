@@ -50,46 +50,40 @@ STRATA_EXE = program_file(STRATA_PROGRAM)
 #: THE program table: which program of the component a build runs on, by (source, backend).  The GGUF build and every Mac build run on `strata` (the qwen4exp engine at q4_lite: on a Mac the
 #: .strata tiers are converted to a dense GGUF plus the .strata experts, see METAL_* below); the .strata tiers on NVIDIA and AMD run on the standalone host `strata-q4-lite`.
 #: ONE ENGINE (owner decision 2026-12-14, release 0.2.32): on NVIDIA (cuda), Intel Arc (sycl) and Mac (metal) every .strata tier runs on `strata`; the packages of those backends no longer hold `strata-q4-lite`.
-#: Only AMD (hip) keeps the standalone host until the owner hands AMD over (Q4LITE_BACKENDS).
-PROGRAM_BY_SOURCE_BACKEND = {("strata", "cuda"): GGUF_PROGRAM, ("strata", "hip"): STRATA_PROGRAM, ("strata", "metal"): GGUF_PROGRAM, ("strata", "sycl"): GGUF_PROGRAM,
+#: AMD (hip) too since 0.2.34 (owner 2026-12-16: "remove the lite engine, transition all from lite engine to the main one"): strata-q4-lite is in no package.
+PROGRAM_BY_SOURCE_BACKEND = {("strata", "cuda"): GGUF_PROGRAM, ("strata", "hip"): GGUF_PROGRAM, ("strata", "metal"): GGUF_PROGRAM, ("strata", "sycl"): GGUF_PROGRAM,
                              ("gguf", "cuda"): GGUF_PROGRAM, ("gguf", "hip"): GGUF_PROGRAM, ("gguf", "metal"): GGUF_PROGRAM, ("gguf", "sycl"): GGUF_PROGRAM}
-#: THE backends whose package still holds `strata-q4-lite` and whose .strata tiers can still run on it: AMD only (owner, 2026-12-14).  Every other backend has no such program: no switch, saved config or
-#: failure path may pick it there (uses_main_converter answers True for a tier on CUDA / SYCL whatever STRATA_QWEN4_ON_MAIN says, and a Mac converts the tier and runs `strata` by uses_metal_converter).
-Q4LITE_BACKENDS = ("hip",)
+#: THE backends whose package still holds `strata-q4-lite` and whose .strata tiers can still run on it: none since 0.2.34 (AMD was the last one, owner 2026-12-16).  No switch, saved config or failure path may
+#: pick it (uses_main_converter answers True for every tier on CUDA / HIP / SYCL, and a Mac converts the tier and runs `strata` by uses_metal_converter).  Only a SAVED config that still names the program runs it
+#: until the one-time move rewrites it (saved_route_env).
+Q4LITE_BACKENDS: tuple = ()
 
 
 #: THE ROUTE of a Qwen4-35B-A3B `.strata` tier (Compact / Balanced / Ultra): the main `strata` engine (converting the small dense half to a GGUF while reading Section 4 experts in place from the `.strata` file) or the
 #: standalone `strata-q4-lite`.  ONE ENGINE (owner decision 2026-12-14, end state of release 0.2.32): on NVIDIA (cuda) and Intel Arc (sycl) every tier runs on the main `strata`, always: no fit rule, no RAM rule, no v2 / v3
-#: rule, no picture rule, no several-requests rule, and the packages of those backends no longer hold `strata-q4-lite`.  A Mac (metal) converts the tier and runs `strata` too (uses_metal_converter).  Only AMD (hip,
-#: Q4LITE_BACKENDS) keeps `strata-q4-lite`, for the card classes whose 0.2.33 gate has not passed (QWEN4_HIP_MAIN_CLASSES: the classes that run on the main route by default, owner 2026-12-15 "AMD one engine"),
-#: and STRATA_QWEN4_ON_MAIN=1 puts a tier on the main route, 0 on `strata-q4-lite` (the manual escape; ignored on every other backend, which has no q4-lite to fall back to).
+#: rule, no picture rule, no several-requests rule, and the packages of those backends no longer hold `strata-q4-lite`.  A Mac (metal) converts the tier and runs `strata` too (uses_metal_converter).  AMD (hip) since
+#: 0.2.34: every card class, one request or several (0.2.33 kept strata-q4-lite for the card classes outside its gate, for several requests at once and for STRATA_QWEN4_ON_MAIN=0; owner 2026-12-16: all of it to main).
+#: STRATA_QWEN4_ON_MAIN is RETIRED (0.2.34): no code reads it any more; the name stays here only so the settings register and old notes can point at it.
 QWEN4_ON_MAIN_ENV = "STRATA_QWEN4_ON_MAIN"
 MAIN_BACKENDS = ("cuda", "hip", "sycl")
-MAIN_DEFAULT_BACKENDS = ("cuda", "sycl")
+MAIN_DEFAULT_BACKENDS = ("cuda", "hip", "sycl")
 #: (until 0.2.31 an installed v2 Compact / Balanced kept strata-q4-lite and a tier that fitted the card did too; measured 2026-12-10 / 12-14 on the oneeng-0232 engine, tok/s, prompt 4K / 16K, decode short / 1K / 4K / 16K:
 #:   RTX 5070 12 GB, Windows, v2 Compact:  main 3311 / 3493, 117.7 / 127.2 / 161.3 / 175.6   q4-lite 1561 / 1521, 130.2 / 128.9 / 119.2 / 115.0
 #:   RTX 5090 whole card (fits), Linux:   v2 Compact main 11304 / 11033, 316.2 / 319.1 / 428.3 / 511.6   q4-lite 8365 / 7712, 318.2 / 299.7 / 308.8 / 314.7
 #:                                         v2 Balanced main 10783 / 10397, 319.7 / 320.2 / 383.3 / 360.8   q4-lite 7927 / 7316, 318.1 / 290.8 / 297.9 / 277.4
 #:   RTX 5090 held at 16 GB, v2 Compact (fits):  main 7855 / -, 340.0 / 328.2 / 443.1 / 504.2   q4-lite 8370 / 7685, 338.0 / 319.9 / 308.8 / 319.2
 #: The owner accepted the short-decode loss on a 12 GB card for the prompt and long-context gains.)
-#: Several requests at once (`"parallel": N`, the engine's `--batch N` batch slots, written by the generic server path, up to MAIN_PARALLEL_MAX): the OFFER of the choice stays on the backends of MAIN_PARALLEL_BACKENDS (NVIDIA;
-#: AMD and Intel Arc: no slots measured on the main route), the ROUTE no longer depends on it (a tier on Intel Arc with parallel > 1 runs on `strata`; the slot flags are withheld there, INTEL_TIER_WITHHELD_FLAGS).  ONE-ENG/PAR 2026-12-14, RTX 4090 24 GB, Linux, v3 Compact, the real server,
+#: Several requests at once (`"parallel": N`, the engine's `--batch N` batch slots, written by the generic server path, up to MAIN_PARALLEL_MAX): the OFFER of the choice stays on the backends of MAIN_PARALLEL_BACKENDS (NVIDIA,
+#: and AMD since 0.2.34, where strata-q4-lite's `--parallel` offered it before: the choice is kept, its default stays one request there, MAIN_PARALLEL_DEFAULT_ONE; Intel Arc: no slots measured on the main route), the ROUTE no longer depends on it (a tier on Intel Arc with parallel > 1 runs on `strata`; the slot flags are withheld there, INTEL_TIER_WITHHELD_FLAGS).  ONE-ENG/PAR 2026-12-14, RTX 4090 24 GB, Linux, v3 Compact, the real server,
 #: greedy, 200 tokens, N chats started together, engine 2375a58ced (the slots' K/V mapped on demand, the page-locked tier fixes of cf424a1c4b).  Aggregate tok/s with the prompt read (1K / 8K prompt), per-chat decode tok/s at 1K, N = 2 / 3 / 4:
 #:   whole card   main 182/89, 218/94, 239/95 ; 117, 96, 80      strata-q4-lite 170/84, 214/98, 245/103 ; 105, 88, 79
 #:   held to 16 GB  main 145/76, 163/62, 181/82 ; 95, 73, 64     strata-q4-lite 120/46, 123/40, 120/36 ; 80, 58, 45
 #:   held to 12 GB  main 106/63, 117/66, 122/66 ; 71, 54, 42     strata-q4-lite 51/15, 56/16, 43/13 ; 40, 28, 15
 #: (before the on-demand slot K/V the main route fell to 62 aggregate and 17 tok/s a chat at N = 4: docs/QWEN4_35B.md, "Several requests at once on the main route").
-MAIN_PARALLEL_BACKENDS = ("cuda",)
+MAIN_PARALLEL_BACKENDS = ("cuda", "hip")
+#: the backends where nobody's choice means ONE request on the main route (the released AMD default of strata-q4-lite, parallel_for): a person may still ask for more
+MAIN_PARALLEL_DEFAULT_ONE = ("hip",)
 MAIN_PARALLEL_MAX = 8      # the engine's batch window holds eight rows without a layer split (docs/BATCHING.md); a larger request is capped there, with its own line
-
-
-def qwen4_on_main_forced(env: dict | None = None) -> bool | None:
-    """What the switch STRATA_QWEN4_ON_MAIN says: True (1/true/on/yes), False (0/false/off/no), None (unset or empty: the rule decides)."""
-    src = os.environ if env is None else env
-    raw = src.get(QWEN4_ON_MAIN_ENV)
-    if raw is not None and str(raw).strip() != "":
-        return str(raw).strip().lower() not in ("0", "false", "off", "no")
-    return None
 
 
 _ARC_VRAM: dict = {}
@@ -170,12 +164,12 @@ def config_pictures(cfg, args=None) -> bool:
 
 
 def has_q4lite(backend=None) -> bool:
-    """Does this backend's package still hold `strata-q4-lite` (and may a tier still run on it)?  AMD only (Q4LITE_BACKENDS); an unknown backend counts as cuda."""
+    """Does this backend's package still hold `strata-q4-lite` (and may a tier still run on it)?  No backend since 0.2.34 (Q4LITE_BACKENDS is empty); kept for the callers."""
     return str(backend or "cuda").strip().lower() in Q4LITE_BACKENDS
 
 
-#: The marker saved_route_env puts next to STRATA_QWEN4_ON_MAIN=0 for a saved run config whose exe is still `strata-q4-lite`: only a dict that carries it can keep a tier on q4-lite on a backend that has none in its
-#: package (the person's own STRATA_QWEN4_ON_MAIN=0 never can).  The move to the main route (qwen4_move) removes the reason: it rewrites the config for `strata`.
+#: The marker saved_route_env puts on a saved run config whose exe is still `strata-q4-lite`: only a dict that carries it keeps a tier on that program (no package holds it since 0.2.34, so such a start
+#: runs only while an older engine folder still has it, or says it does not).  The move to the main route (qwen4_move) removes the reason: it rewrites the config for `strata`.
 SAVED_Q4LITE_ENV = "STRATA_QWEN4_SAVED_ROUTE_Q4LITE"
 
 
@@ -184,9 +178,9 @@ def saved_q4lite(env: dict | None) -> bool:
     return isinstance(env, dict) and str(env.get(SAVED_Q4LITE_ENV) or "") == "1"
 
 
-#: AMD, 0.2.33 (owner: "AMD one engine"): the HIP card classes whose .strata tiers run on the main `strata` by default.  A class is here only once its 0.2.33 AMD gate passed (the Control's own argv
-#: after the real move, ids, golden top-1 / KL vs BF16 within the owner's margin, speed vs strata-q4-lite 0.1.81, a picture, 20 starts without a fault; notes-amd-one.md "0.2.33 AMD gate"); a class that is
-#: not here (not measured, or failed: remove its line) keeps `strata-q4-lite`.  Every deciding HIP card must be of a listed class (an integrated chip beside a card with memory of its own does not count).
+#: AMD, 0.2.33 (owner: "AMD one engine"): the HIP card classes whose 0.2.33 gate passed on the main `strata` (the Control's own argv after the real move, ids, golden top-1 / KL vs BF16, speed vs strata-q4-lite 0.1.81,
+#: a picture, 20 starts without a fault; notes-amd-one.md "0.2.33 AMD gate").  Since 0.2.34 (owner 2026-12-16: no case stays on strata-q4-lite) it no longer decides a route: every AMD card runs a tier on the main
+#: `strata`.  It stays as the record of which classes were gated (the tests and the release notes read it).
 #:   gfx12  R9700 Ultra: prompt x1.13 / x1.29 vs q4-lite 0.1.81 (3326 / 3580 vs 2930 / 2778 tok/s at 4K / 16K), decode x0.94 / x1.03 / x0.90 (d0 / d4k / d16k: the no-kv-grow cost, next-update list);
 #:          golden vs BF16 top-1 0.97587 / KL 0.016016 (0.2.32 engine 0.97691 / 0.015002); 20 / 20 starts; owner 2026-12-15 "Move it, fast kernel on".
 #:   gfx103 RX 6700 XT Compact (the Control's plain argv, the spill rule): prompt x2.87 / x3.13, decode x1.27 / x2.02 / x2.29 vs q4-lite 0.1.81; greedy ids the 0.2.32 engine's (no WMMA tile on RDNA2);
@@ -200,61 +194,33 @@ QWEN4_HIP_MAIN_CLASSES = {
 }
 
 
-def hip_main_default(archs=None) -> bool:
-    """AMD: do this PC's HIP cards (``archs``, else the ones it shows) run a .strata tier on the main `strata` by default?  True when every deciding card is of a class in QWEN4_HIP_MAIN_CLASSES (integrated
-    chips beside a card with memory of its own are left out, as the MTP depth rule does); False when one is not, or none can be read."""
-    found = _hip_archs_detected(archs)
-    try:
-        from strata_control.engine_component import HIP_IGPU_ARCHS as igpu
-    except Exception:                                        # noqa: BLE001
-        igpu = ()
-    found = [a for a in found if a not in igpu] or found
-    members = {a for archs_of in QWEN4_HIP_MAIN_CLASSES.values() for a in archs_of}
-    return bool(found) and all(a in members for a in found)
-
-
 def main_route_default(build=None, backend=None, *, vram_gib=None, ctx=None, model_bytes=None, ram_gib=None, env: dict | None = None, components=None, pictures: bool | None = None, archs=None) -> bool:
-    """The default route rule (see QWEN4_ON_MAIN_ENV above), WITHOUT the switch: True for a .strata tier on CUDA and on SYCL (MAIN_DEFAULT_BACKENDS), always (owner decision 2026-12-14: one engine; no fit, RAM, v2 / v3,
-    picture or several-requests carve-out); on AMD (hip) True for the card classes whose gate passed (QWEN4_HIP_MAIN_CLASSES, hip_main_default; ``archs`` for tests), else False (`strata-q4-lite`); False for any
-    build that is not a tier.  The keyword arguments (`vram_gib` ... `pictures`) are the old rule's inputs and are kept so every caller still compiles; none of them is read any more."""
+    """The route rule: True for a .strata tier on CUDA, HIP and SYCL (MAIN_DEFAULT_BACKENDS), always (one engine: owner decision 2026-12-14, AMD 2026-12-16; no fit, RAM, v2 / v3, picture, card-class or
+    several-requests carve-out); False for any build that is not a tier and for any other backend.  The keyword arguments (`vram_gib` ... `archs`) are the old rule's inputs and are kept so every caller still
+    compiles; none of them is read any more."""
     if build not in BUILDS:
         return False
-    be = str(backend or "cuda").strip().lower()
-    if be == "hip":
-        return hip_main_default(archs)
-    return be in MAIN_DEFAULT_BACKENDS
+    return str(backend or "cuda").strip().lower() in MAIN_DEFAULT_BACKENDS
 
 
 def qwen4_on_main_enabled(env: dict | None = None, components=None, *, build=None, backend=None, vram_gib=None, ctx=None, model_bytes=None, ram_gib=None, pictures: bool | None = None) -> bool:
-    """Is the Qwen4 `.strata`-on-main-`strata` route active for this tier on this backend?  On a backend without a `strata-q4-lite` (everything but AMD: has_q4lite) always: STRATA_QWEN4_ON_MAIN=0 cannot
-    send a tier to a program that is not there.  On AMD STRATA_QWEN4_ON_MAIN says it when it is set (1/true/on/yes: yes, 0/false/off/no: no), unset the rule main_route_default decides (False: `strata-q4-lite`).
-    ONE exception, on a backend without q4-lite: a SAVED run config that still names `strata-q4-lite` (saved_route_env marks it, SAVED_Q4LITE_ENV) keeps running there as saved until the move to the main route
-    has been made (the engine of that PC still holds the program, or the start says it does not): that is a start that already has its route, not a pick.  Without a tier the switch alone speaks (no build: nothing else to judge, False)."""
-    if build in BUILDS and not has_q4lite(backend):
-        return not (saved_q4lite(env) and qwen4_on_main_forced(env) is False)
-    forced = qwen4_on_main_forced(env)
-    if forced is not None:
-        return forced
+    """Is the Qwen4 `.strata`-on-main-`strata` route active for this tier on this backend?  Always for a tier on CUDA / HIP / SYCL (main_route_default): no package holds `strata-q4-lite` and no switch sends a tier
+    there (STRATA_QWEN4_ON_MAIN is retired, 0.2.34).  ONE exception: a SAVED run config that still names `strata-q4-lite` (saved_route_env marks it, SAVED_Q4LITE_ENV) keeps running there as saved until the move to the
+    main route has been made (an older engine folder of that PC still holds the program, or the start says it does not): that is a start that already has its route, not a pick."""
+    if saved_q4lite(env):
+        return False
     return main_route_default(build, backend, env=env, components=components)
 
 
 def uses_main_converter(build=None, backend=None, *, env: dict | None = None, components=None, parallel: int = 1, vram_gib=None, ctx=None, model_bytes=None, ram_gib=None, pictures: bool | None = None) -> bool:
-    """Is this build a `.strata` tier running on the main `strata` engine on CUDA / HIP / SYCL (converted dense GGUF + in-place `.strata` experts)?  True for every tier on CUDA and SYCL (one engine, owner decision
-    2026-12-14: those packages hold no `strata-q4-lite`; the several-requests choice reaches the main route's batch slots there, or is withheld on Intel).  On AMD (hip) the switch STRATA_QWEN4_ON_MAIN=1 puts a tier on the main
-    route, otherwise `strata-q4-lite` keeps it; a run of several requests stays on `strata-q4-lite` there (not measured on the main route).  A Mac is not here: uses_metal_converter.
-    `vram_gib`, `ctx`, `model_bytes`, `ram_gib` and `pictures` are the old fit rule's inputs, kept for the callers; nothing reads them."""
+    """Is this build a `.strata` tier running on the main `strata` engine on CUDA / HIP / SYCL (converted dense GGUF + in-place `.strata` experts)?  True for every tier there (one engine, owner decision 2026-12-14,
+    AMD 2026-12-16: no package holds `strata-q4-lite`; the several-requests choice reaches the main route's batch slots on NVIDIA and AMD, and is withheld on Intel); False for a saved config that still names
+    `strata-q4-lite` (not moved yet).  A Mac is not here: uses_metal_converter.  `parallel`, `vram_gib`, `ctx`, `model_bytes`, `ram_gib` and `pictures` are the old rules' inputs, kept for the callers; nothing reads them."""
     if build not in BUILDS:
         return False
     be = str(backend or "cuda").strip().lower()
     if be not in MAIN_BACKENDS:
         return False
-    if has_q4lite(be):
-        try:
-            par = int(parallel if parallel is not None else 1)
-        except (TypeError, ValueError):
-            par = 1
-        if par > 1 and be not in MAIN_PARALLEL_BACKENDS:
-            return False
     return qwen4_on_main_enabled(env=env, components=components, build=build, backend=be)
 
 
@@ -269,10 +235,9 @@ def program_for(build=None, backend=None, *, env: dict | None = None, components
     return PROGRAM_BY_SOURCE_BACKEND.get((src, str(backend or "cuda").lower()), GGUF_PROGRAM)
 
 
-#: The engine programs the package of the shape component holds on each backend (tools/packaging: only the hip build makes strata-q4-lite next to `strata`; cuda, sycl and metal hold `strata` alone since the owner's
-#: one-engine decision of 2026-12-14, and every .strata tier runs on it there).  tools/test_qwen4_offered_builds.py pins this table to the packaging scripts.  A .strata tier is offered on a backend only when the package
-#: holds the program it runs on: on cuda / sycl / metal that program is `strata`, on hip `strata-q4-lite`.
-PACKAGE_PROGRAMS = {"cuda": (GGUF_PROGRAM,), "hip": (GGUF_PROGRAM, STRATA_PROGRAM), "metal": (GGUF_PROGRAM,), "sycl": (GGUF_PROGRAM,)}
+#: The engine programs the package of the shape component holds on each backend: `strata` alone everywhere (cuda, sycl and metal since the owner's one-engine decision of 2026-12-14, hip since 0.2.34), and every
+#: .strata tier runs on it.  tools/test_qwen4_offered_builds.py pins this table to the packaging scripts.  A .strata tier is offered on a backend only when the package holds the program it runs on (`strata`).
+PACKAGE_PROGRAMS = {"cuda": (GGUF_PROGRAM,), "hip": (GGUF_PROGRAM,), "metal": (GGUF_PROGRAM,), "sycl": (GGUF_PROGRAM,)}
 
 
 def sycl_tiers_platform() -> bool:
@@ -281,7 +246,7 @@ def sycl_tiers_platform() -> bool:
 
 
 def package_has_program(program: str, backend=None, components=None) -> bool:
-    """Does the engine package of this backend hold `program`?  `strata` is in every package.  `strata-q4-lite` only in the hip package: the installed engine says so itself when there is one (engine_has_program);
+    """Does the engine package of this backend hold `program`?  `strata` is in every package.  `strata-q4-lite` in none since 0.2.34 (Q4LITE_BACKENDS is empty): the installed engine would say so itself (engine_has_program);
     else the PACKAGE_PROGRAMS table of what the packaging builds.  (Until 0.2.31 an Intel Arc tier was listed only for an engine that declared ENGINE_CAPABILITY_FLAGS["sycl_tiers"]: no SYCL q4-lite port is built now.)"""
     if program != GGUF_PROGRAM and not has_q4lite(backend):
         return False                                          # cuda / sycl / metal packages hold no strata-q4-lite, whatever an old engine folder on the disk still has
@@ -399,7 +364,7 @@ def default_build_for(backend=None, components=None) -> str:
 
 
 def uses_standalone_host(build=None, backend=None, *, env: dict | None = None, components=None, parallel: int = 1) -> bool:
-    """Does this build run on the standalone `strata-q4-lite` (a .strata tier on AMD, the only backend that still has it: Q4LITE_BACKENDS)?  False for the GGUF build, for every build on cuda / sycl / metal, and for tiers running on main `strata`."""
+    """Does this build run on the standalone `strata-q4-lite` (only a SAVED .strata config that still names it and is not moved yet: no backend has it since 0.2.34)?  False for the GGUF build, for every build on cuda / hip / sycl / metal, and for tiers running on main `strata`."""
     return program_for(build, backend, env=env, components=components, parallel=parallel) == STRATA_PROGRAM
 
 
@@ -410,14 +375,14 @@ def uses_metal_converter(build=None, backend=None) -> bool:
 
 def exe_reference(build=None, backend=None, *, env: dict | None = None, components=None, parallel: int = 1) -> str:
     """The run config's `exe` of a build: "component:strata-q4-lite" for a build that runs on the component's own program `strata` (the GGUF build, every build on a Mac, and tiers on main `strata`: byte-identical to what
-    setup wrote before), "component:strata-q4-lite/strata-q4-lite" for a .strata tier on AMD (the same folder, the standalone host)."""
+    setup wrote before), "component:strata-q4-lite/strata-q4-lite" only for a saved config that still runs the standalone host (no route writes it since 0.2.34)."""
     from strata_control import engine_component as ec
     program = program_for(build, backend, env=env, components=components, parallel=parallel)
     return ec.program_reference(COMPONENT, "" if program == GGUF_PROGRAM else program)
 
 
 def q4lite_exe_reference() -> str:
-    """"component:strata-q4-lite/strata-q4-lite": the run config's exe of the standalone host, on any backend.  The AMD route writes it for a tier; on NVIDIA and Intel only the launcher's adoption of a folder of the
+    """"component:strata-q4-lite/strata-q4-lite": the run config's exe of the standalone host, on any backend.  No route writes it since 0.2.34; only the launcher's adoption of a folder of the
     person's own .strata files does, as the shape the move to the main engine reads (qwen4_move.of_config) and converts right after."""
     from strata_control import engine_component as ec
     return ec.program_reference(COMPONENT, STRATA_PROGRAM)
@@ -454,7 +419,7 @@ def engine_has_program(components=None, program: str = STRATA_PROGRAM) -> bool |
 
 
 def tier_engine_ready(build=None, backend=None, components=None, *, env: dict | None = None) -> bool | None:
-    """Does the installed q4_lite engine hold what a .strata tier needs on this backend?  AMD (hip) on `strata-q4-lite`: the program is in the folder (engine_has_program).  Every other backend (one engine, owner
+    """Does the installed q4_lite engine hold what a .strata tier needs on this backend?  A saved config not moved yet, on `strata-q4-lite`: the program is in the folder (engine_has_program).  Every tier on cuda / hip / sycl (one engine, owner
     2026-12-14): the engine declares ENGINE_CAPABILITY_FLAGS["strata_on_main"], the main route the tier runs on; an older engine does not, and the Models page says "needs a newer engine" and offers the update.
     None when the build is not a tier, the tier is on a Mac (the converted GGUF runs on any Metal engine) or no engine is installed yet (the install fetches the current one)."""
     try:
@@ -518,6 +483,12 @@ LOOP_HELP = LOOP_WORDS
 # ("strata", "hip"): runtime evidence is the R9700 (RDNA4) only; RDNA2 / RDNA3 / gfx1151 are compile-checked (Q4-HIP, rx6000 / rx7900 / halo / rx9070 builds of strata-q4-lite with q4_loop.cu), see INT-0226.md.
 LOOP_READY = {("strata", "cuda"): True, ("strata", "hip"): True, ("strata", "metal"): True,
               ("gguf", "cuda"): True, ("gguf", "hip"): False, ("gguf", "metal"): True}
+#: Loop for a .strata tier on the MAIN route, by backend, where it differs from the GGUF build's row (a main-route tier runs the same `strata` with --loop-adapter, so it reads ("gguf", backend) otherwise).
+#: AMD (hip), 0.2.34 (LITE-OUT; owner: retiring strata-q4-lite must not drop a feature; the 0.2.33 move had dropped Loop for the gated AMD classes): gated on Strix Halo (gfx1151, Windows, Radeon 8060S),
+#: 0.1.83 main `strata` with the Control's Loop argv (--loop-adapter --loop-passes 2 --loop-coda universal|compact, no --mtp) against strata-q4-lite 0.1.83 with its Loop, 3 rotated rounds (strix-20261216-2147-*):
+#:   Ultra   prompt x2.12 / x2.11 (4K / 16K), decode x0.94 / x0.91 / x1.38 / x1.24 (start / 1K / 4K / 16K); golden vs BF16 top-1 0.97743 / KL 0.014874 (q4-lite + Loop 0.97639 / 0.013866), repeatable;
+#:   Compact prompt x2.11 / x2.17, decode x0.95 / x0.90 / x1.52 / x1.19; golden 0.94618 / 0.074393 (q4-lite + Loop 0.94705 / 0.076110), repeatable.  The engine says "loop adapter loaded (T=2 ... mode=dual_coda)".  The GGUF builds on AMD keep ("gguf", "hip") False: not run.
+MAIN_TIER_LOOP_READY = {"hip": True}
 LOOP_MTP_NOTE = "The draft layer is off while Loop (2 steps) is on."
 LOOP_ONE_REQUEST_NOTE = "Loop (2 steps) runs one request at a time."
 LOOP_COMING_NOTE = "Loop (2 steps) is coming: its engine support is not in this release yet, so it stays off."
@@ -536,6 +507,8 @@ def loop_ready(build, backend=None, *, env: dict | None = None, components=None)
         return False
     be = str(backend or "cuda").lower()
     if uses_main_converter(build, be, env=env, components=components):
+        if be in MAIN_TIER_LOOP_READY:
+            return bool(MAIN_TIER_LOOP_READY[be])
         return bool(LOOP_READY.get(("gguf", be), False))
     if sycl_tier(build, backend):
         return bool(STRATA_SYCL_READY["loop"])
@@ -738,7 +711,6 @@ def engine_has(feature: str, components=None) -> bool:
 HALO_Q4_ENV = "STRATA_HALO_Q4"
 STRIX_HALO_ARCH = "gfx1151"
 CALIBRATED_PROFILE_FILE = Path(__file__).resolve().parents[1] / "data" / "qwen4_strp_ranks.bin"
-HALO_STRATA_SERVE_FLAGS = {"--ple-io": 1, "--mtp-screen": 0}
 
 
 def halo_env_truthy(value) -> bool:
@@ -779,6 +751,7 @@ def is_strix_halo(backend=None, *, env: dict | None = None, archs=None) -> bool:
             return False
     detected = _hip_archs_detected(archs)
     return bool(detected) and all(a == STRIX_HALO_ARCH for a in detected) and _strix_halo_cards_ok()
+
 
 
 #: EXACT BY DEFAULT for the .strata builds (owner, 2026-12-07): the Control sets the engine's EXACT switches in the engine's environment (serve/qwen4_kind.with_exact_default_env) on the two cards where
@@ -934,12 +907,11 @@ def strata_vision_ready() -> bool:
 
 
 def parallel_offered(build=None, backend=None, *, env: dict | None = None, archs=None) -> bool:
-    """Is the Parallel choice offered for this build on this backend?  A .strata tier whose several-requests start runs on the standalone host, once the engine takes the flag (AMD: a tier
-    on the main route by default - QWEN4_HIP_MAIN_CLASSES - still starts several requests on strata-q4-lite, uses_main_converter, so the choice stays where it was); or a tier on the main
-    route on NVIDIA (main_parallel_offered)."""
+    """Is the Parallel choice offered for this build on this backend?  A tier on the main route on NVIDIA and AMD (main_parallel_offered: its `--batch N` slots; AMD since 0.2.34, where the choice was
+    strata-q4-lite's `--parallel` before); or a saved .strata config that still runs on the standalone host (not moved yet), once that engine takes the flag."""
     if str(backend or "").lower() == "sycl":
         return False                                          # Intel Arc: no slots until a gate says so
-    return (uses_standalone_host(build, backend, parallel=2) and strata_parallel_ready(backend=backend, env=env, archs=archs)) or main_parallel_offered(build, backend, env=env)
+    return (uses_standalone_host(build, backend, env=env, parallel=2) and strata_parallel_ready(backend=backend, env=env, archs=archs)) or main_parallel_offered(build, backend, env=env)
 
 
 def main_parallel_offered(build=None, backend=None, *, env: dict | None = None, components=None) -> bool:
@@ -1015,6 +987,8 @@ def parallel_for(build=None, vram_gib=None, ctx=None, loop_on=False, backend=Non
     (an AMD card is not measured: 1 there, a person can still ask, also under `STRATA_HALO_Q4=1` on a Strix Halo; NVIDIA: the fitted number, at most MAIN_PARALLEL_MAX)."""
     if loop_on or not parallel_offered(build, backend, env=env, archs=archs):
         return 1
+    if str(backend or "cuda").strip().lower() in MAIN_PARALLEL_DEFAULT_ONE:
+        return 1   # AMD keeps the released one request (strata-q4-lite's default there; the main route's slots are offered, not chosen for the person); a person's N is honoured
     if main_parallel_offered(build, backend, env=env):
         # a tier on the main route (NVIDIA; owner 2026-12-14, one engine): the fitted default of the q4-lite rule, capped at what the engine's batch window holds (MAIN_PARALLEL_MAX).  ONE-ENG/PAR measured main --batch
         # at or above q4-lite at N = 2..4 (MAIN_PARALLEL_BACKENDS comment).  The rule's inputs are q4-lite's (experts resident on the card, one slot of K/V + GDN state), used as they are: they are the conservative
@@ -1138,95 +1112,11 @@ STRATA_METAL_READY = {"mtp": True, "vision": True, "loop": True}
 STRATA_SPEC_ARGS = ["--spec", "2"]            # with --mtp <MTP.strata> on a strata build: K = 2, what the lanes measured (Q4-CORE #53/#56: A6000 Compact 1.35x, R9700 1.59x, 3060 1.08-1.12x); the engine raises the VRAM reserve to 1000 MiB by itself
 STRATA_LOOP_ALIASES = ("--loop", "--loop-file")  # the engine's own short spelling (`--loop 2 --loop-file F`): accepted by it, never written by us, but stripped like the rest
 ALL_LOOP_FLAGS = ENGINE_LOOP_FLAGS + STRATA_LOOP_ALIASES        # every Loop flag of either spelling: stripped together when Loop is off or not ready
-class _HaloFlagDict(dict):
-    """`STRATA_SERVE_FLAGS` view: byte-identical to the base dict unless `STRATA_HALO_Q4=1` is active on HIP Strix Halo,
-    in which case `HALO_STRATA_SERVE_FLAGS` (`--ple-io`, `--mtp-screen`, both parsed by `q4_main.cpp`) are exposed."""
 
-    def _merged(self) -> dict[str, int]:
-        out = {k: dict.__getitem__(self, k) for k in dict.__iter__(self)}
-        if halo_q4_active():
-            out.update(HALO_STRATA_SERVE_FLAGS)
-        return out
-
-    def __contains__(self, key: object) -> bool:
-        if dict.__contains__(self, key):
-            return True
-        return key in HALO_STRATA_SERVE_FLAGS and halo_q4_active()
-
-    def __getitem__(self, key: str) -> int:
-        if dict.__contains__(self, key):
-            return dict.__getitem__(self, key)
-        if key in HALO_STRATA_SERVE_FLAGS and halo_q4_active():
-            return HALO_STRATA_SERVE_FLAGS[key]
-        raise KeyError(key)
-
-    def get(self, key: str, default=None):
-        try:
-            return self[key]
-        except KeyError:
-            return default
-
-    def items(self):
-        return self._merged().items()
-
-    def keys(self):
-        return self._merged().keys()
-
-    def values(self):
-        return self._merged().values()
-
-    def __iter__(self):
-        return iter(self._merged())
-
-    def __len__(self) -> int:
-        return len(self._merged())
-
-    def __eq__(self, other: object) -> bool:
-        return self._merged() == other
-
-    def copy(self) -> dict[str, int]:
-        return self._merged()
-
-
-class _HaloIgnoredSet(frozenset):
-    """`STRATA_SERVE_IGNORED` view: identical to the base frozenset unless `STRATA_HALO_Q4=1` is active on HIP Strix
-    Halo, in which case flags promoted into `HALO_STRATA_SERVE_FLAGS` (`--ple-io`) are no longer ignored."""
-
-    def _active(self) -> frozenset[str]:
-        base = frozenset(frozenset.__iter__(self))
-        return base - frozenset(HALO_STRATA_SERVE_FLAGS) if halo_q4_active() else base
-
-    def __contains__(self, key: object) -> bool:
-        if not frozenset.__contains__(self, key):
-            return False
-        return not (key in HALO_STRATA_SERVE_FLAGS and halo_q4_active())
-
-    def __iter__(self):
-        return iter(self._active())
-
-    def __len__(self) -> int:
-        return len(self._active())
-
-    def __eq__(self, other: object) -> bool:
-        return self._active() == other
 
 
 #: THE flags of `strata-q4-lite --serve` (SHIP, GATE-Q4-SERVE; any other flag exits 2): {flag: values taken}.  Aliases the engine accepts: --native = --model, --max-context = --max-ctx, --gpu = --device.
 STRATA_DFLASH2_FLAGS = ("--draft", "--draft-model", "--draft-fallback", "--draft-tap", "--draft-conf", "--draft-cap", "--mtp-draft-vocab")
-STRATA_SERVE_FLAGS = _HaloFlagDict({"--model": 1, "--native": 1, "--ple-gguf": 1, "--max-ctx": 1, "--max-context": 1, "--device": 1, "--gpu": 1, "--chunk": 1, "--max-tokens": 1, "--eos": 1,
-                      "--vision": 1, "--vision-device": 1, "--vision-max-pixels": 1,
-                      "--vram-budget": 1, "--vram-reserve": 1, "--embed-host": 1, "--mtp": 1, "--spec": 1, "--loop-adapter": 1, "--loop-passes": 1, "--loop": 1, "--loop-file": 1, "--loop-coda": 1, "--kv": 1, "--parallel": 1, "--batch": 1, "--slots": 1,
-                      **{k: 1 for k in STRATA_DFLASH2_FLAGS}})      # the Loop flags: only with a Loop ready for the build (serve strips them otherwise)
-#: `--kv` is in the table for when the host takes it, but passed ONLY when strata_kv_flag_ready() (KV_READY of the "strata" source); before that serve drops it with the usual one line (exit 2 otherwise)
-STRATA_SERVE_GATED = ("--kv", "--parallel", "--batch", "--slots", "--vision", "--vision-device", "--vision-max-pixels", *STRATA_DFLASH2_FLAGS)
-#: the picture flags of the standalone engine (0.2.28): passed only when the table says vision AND `strata-q4-lite --features` says vision=1 (serve/qwen4_kind.engine_reads_pictures)
-STRATA_VISION_FLAGS = ("--vision", "--vision-device", "--vision-max-pixels")
-#: flags the engine ACCEPTS AND IGNORES (it prints a stderr note): the launcher's and the GGUF build's spellings of options this engine does not have yet.  Serve leaves them out of the start, quietly.
-STRATA_SERVE_IGNORED = _HaloIgnoredSet({"--vision", "--vision-device", "--vision-max-pixels", "--loop-direct-t1", "--spec-min-p", "--conversation-cache-mib",
-                                  "--ple-io", "--threads", "--logits-rows", "--kv-init", "--tail-role-token", "--session-save-reclaim", "--no-mmap", "--ple-ram"})
-#: the GEN keys the engine takes (a request sends nothing else; hold=, logprobs=, image= and the loop keys are answered ERR): serve/server.py StrataEngine.sampling_keys(q4s=True)
-STRATA_GEN_KEYS = ("temperature", "top_p", "top_k", "min_p", "seed", "penalty_repeat", "penalty_freq", "penalty_present", "penalty_last_n", "pen_from", "thinking")
-STRATA_TOP_K_CAP = 64
 STRATA_COMING_NOTE = "Coming with the engine: the draft layer (MTP) and picture reading are not in the engine for this build yet. They stay off for now."
 
 
@@ -1241,7 +1131,6 @@ def coming_note(build=None, backend=None) -> str:
     return STRATA_COMING_NOTE
 
 
-STRATA_SERVE_NOTE = "The engine's server mode is not in this build yet: this build starts when the engine for it is updated."
 METAL_COMING_NOTE = "Picture reading is off for this build on this Mac: the tool that prepares it is not in this Strata, or it did not finish. Everything else works."
 
 
@@ -1322,7 +1211,7 @@ def dflash2_ready(build, backend=None, archs=None, components=None) -> bool:
         cand = ec.program_path(have[-1].exe, program)
         if not cand.is_file():
             return False
-        return drafting.engine_reads_qwen4_dflash2(cand, strata_tier=(program == STRATA_PROGRAM))
+        return drafting.engine_reads_qwen4_dflash2(cand)
     except Exception:                                        # noqa: BLE001
         return True
 
@@ -1385,10 +1274,6 @@ def vision_ready(build, backend=None, *, env: dict | None = None, components=Non
         return bool(STRATA_SYCL_READY["vision"])
     return True if build in GGUF_BUILDS else strata_vision_ready() if build in BUILDS else False
 
-
-def strata_serve_ready() -> bool:
-    """The table's word for the strata-q4-lite engine's `--serve` (serve/qwen4_kind.engine_serves also asks the engine itself).  False today."""
-    return bool(STRATA_BUILD_FLAG_READY["serve"])
 
 
 def model_arg(args) -> str | None:
@@ -1930,7 +1815,7 @@ def metal_vision_section(reader, paths: dict, max_tokens: int) -> dict:
     return {"exe": str(reader), "mmproj": str(paths["mmproj"]), "model": str(paths["gguf"]), "gpu": True, "max_tokens": int(max_tokens)}
 
 
-# ---- the main-engine (`strata`) route for `.strata` tiers on CUDA / HIP / SYCL (STRATA_QWEN4_ON_MAIN=1 or capability "strata_on_main") ----
+# ---- the main-engine (`strata`) route for `.strata` tiers on CUDA / HIP / SYCL (every tier since 0.2.34; the engine declares capability "strata_on_main") ----
 #: Everything is prepared once under D = <models>/qwen4-35b-a3b/main/<tier>/:
 #:   D/<Tier>.gguf            qwen4_strata_to_gguf.py (Q4S_ROT=0, un-rotated dense GGUF + qwen4exp.strata_experts pointing at <Tier>.strata)
 #:   D/pack/                  iq_pack.py --compat-bf16, then qwen4_strata_pack_fix.py D/pack --q4s --strata <Tier>.strata (native_experts.txt v6)
@@ -2849,12 +2734,12 @@ def tier_update(folder, build: str | None) -> dict | None:
 
 
 def tier_update_hint(build: str | None, backend=None, vram_gib=None, ctx=None, pictures: bool | None = None) -> str | None:
-    """The one plain line for AMD (HIP) and Intel Arc (SYCL) when the v3 file would not fit the card but the v2 one does AND the route stays on strata-q4-lite: v3 may run slower on this PC (AMD: the main route loses decode
-    there; Intel: the main route has no picture reader, so a tier that reads pictures stays on q4-lite).  None otherwise (an NVIDIA card, a fitting v3, or an Intel tier whose update goes to the main route: pictures off)."""
+    """The one plain line for AMD (HIP) and Intel Arc (SYCL) when the v3 file would not fit the card but the v2 one does AND the route stays on strata-q4-lite (a saved config that is not moved: the q4-lite fit
+    numbers).  None otherwise (an NVIDIA card, a fitting v3, or a tier whose update goes to the main route, which every AMD and Intel tier does since 0.2.34: there v3 runs faster, not slower)."""
     be = str(backend or "").lower()
     if build not in BUILDS or be not in ("hip", "sycl") or build not in qwen4_fit.BUILD_BYTES_V2:
         return None
-    if be == "sycl" and uses_main_converter(build, be, vram_gib=vram_gib, ctx=ctx, model_bytes=qwen4_fit.BUILD_BYTES[build], pictures=pictures):
+    if uses_main_converter(build, be, vram_gib=vram_gib, ctx=ctx, model_bytes=qwen4_fit.BUILD_BYTES[build], pictures=pictures):
         return None                                           # the v3 file runs on the main route there: faster, not slower
     new_fits = qwen4_fit.fits_card(build, vram_gib, ctx)
     old_fits = qwen4_fit.fits_card(build, vram_gib, ctx, model_bytes=qwen4_fit.BUILD_BYTES_V2[build])
@@ -2901,10 +2786,11 @@ def build_of_converted_file(path) -> str | None:
 
 
 def saved_route_env(cfg, args=None) -> dict | None:
-    """The route a SAVED run config is on, as the `env` argument of the route functions (uses_standalone_host, vision_ready, mtp_ready, loop_ready, ...; the process environment with STRATA_QWEN4_ON_MAIN set, because those functions read their other switches from the same dict): STRATA_QWEN4_ON_MAIN=1 for a config converted for the
-    main `strata` (--pack + <Tier>.gguf), {STRATA_QWEN4_ON_MAIN: "0"} for a .strata tier saved on `strata-q4-lite` (its exe is the standalone program, no --pack), None for everything else (a config of another build, an
-    unknown exe, and any process where STRATA_QWEN4_ON_MAIN is set: the switch speaks).  THE DEFAULT RULE (main_route_default) CHOOSES A ROUTE FOR A FRESH INSTALL OR AN UPDATE; IT IS NEVER APPLIED TO A START THAT
-    ALREADY HAS ITS ROUTE: a saved q4-lite config on a card where the rule would say main is still a q4-lite start (it reads pictures with `--vision <file>`, takes its own flags)."""
+    """The route a SAVED run config is on, as the `env` argument of the route functions (uses_standalone_host, vision_ready, mtp_ready, loop_ready, ...; the process environment plus a marker, because those
+    functions read their other switches from the same dict): the environment with STRATA_QWEN4_ON_MAIN=1 (a marker only: no code reads the retired switch) for a config converted for the main `strata`
+    (--pack + <Tier>.gguf), the environment with SAVED_Q4LITE_ENV for a .strata tier saved on `strata-q4-lite` (its exe is the standalone program, no --pack), None for everything else (a config of another build,
+    an unknown exe).  THE ROUTE RULE (main_route_default) CHOOSES A ROUTE FOR A FRESH INSTALL OR AN UPDATE; IT IS NEVER APPLIED TO A START THAT ALREADY HAS ITS ROUTE: a saved q4-lite config is a q4-lite start
+    until the one-time move (qwen4_move) rewrites it; no switch changes that any more (STRATA_QWEN4_ON_MAIN is retired, 0.2.34)."""
     if not isinstance(cfg, dict):
         return None
     if is_main_converted_config(cfg, args):
@@ -2912,9 +2798,7 @@ def saved_route_env(cfg, args=None) -> dict | None:
     arg_list = [str(a) for a in (args if args is not None else (cfg.get("args") or []))]
     be = str(cfg.get("backend") or "cuda").strip().lower()
     if be in MAIN_BACKENDS and "--pack" not in arg_list and build_of_config(cfg, arg_list) in BUILDS and program_of(cfg.get("exe")) == STRATA_PROGRAM:
-        if qwen4_on_main_forced() is True or (has_q4lite(be) and qwen4_on_main_forced() is not None):
-            return None                                         # the switch speaks: =1 anywhere (the person asked for the main route); =0 on AMD (a cuda / sycl config is never handed to =0: it has no q4-lite to go to)
-        return {**os.environ, QWEN4_ON_MAIN_ENV: "0", SAVED_Q4LITE_ENV: "1"}          # (SAVED_Q4LITE_ENV: the one thing that keeps a tier on q4-lite on cuda / sycl, which have none in their package)
+        return {**os.environ, SAVED_Q4LITE_ENV: "1"}          # the one thing that keeps a tier on q4-lite (no package holds it): the move rewrites the config
     return None
 
 
@@ -3230,11 +3114,7 @@ RAM_RESERVE_PROFILES = ("work", "performance")
 RAM_RESERVE_DEFAULT_PROFILE = "work"               # the app's own default of the Computer use choice
 #: Does the engine take the flag yet?  False until INT merges ELASTIC's commit: while False NOTHING is added to any engine argv (the engines end an unknown flag with exit 2).
 STRATA_BUILD_FLAG_READY["ram_reserve"] = False
-STRATA_SERVE_FLAGS["--ram-reserve-mib"] = 1
-STRATA_SERVE_GATED = (*STRATA_SERVE_GATED, "--ram-reserve-mib")
 VISION_RESERVE_FLAG = "--vision-reserve-mib"           # 0.1.75 and newer (ENGINE_FEATURE_MIN["vision"]): VRAM kept free of experts for the picture reader (-1 auto: its weights + one picture; 0 nothing, the reader goes to the card at the first picture if it fits, else the CPU encoder)
-STRATA_SERVE_FLAGS[VISION_RESERVE_FLAG] = 1
-STRATA_SERVE_GATED = (*STRATA_SERVE_GATED, VISION_RESERVE_FLAG)         # passed only on CUDA, with pictures usable and an engine that has them (qwen4_kind.strata_engine_args); on a Mac it stays what it was: unknown to the table
 #: the small text of the two Computer use buttons for a Qwen4 model (every other family keeps its own words)
 RAM_RESERVE_WORK_HINT = "Keeps 20% of memory free for other programs."
 RAM_RESERVE_PERFORMANCE_HINT = "Keeps 2 GB of memory free for the system."
