@@ -4,12 +4,15 @@
 //   3. switched off: R unchanged without a pending write; with one, R is BITWISE the write the fused read folds
 //      (fused_gr_read with apply), which is what keeps a loaded-but-off vector identical to the stock engine.
 //   4. a layer without a direction is untouched.
+//   5. rank 2 (--cvec-combine separate): two orthonormal directions per layer, applied in order, against double
+//      precision; a rank-2 table whose second rows are zero is bitwise the rank-1 result.
 
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/fused_gr.hpp"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -216,6 +219,74 @@ int main() {
                     same = same && got[i] == R[i] + dir[(size_t) (kLayer * N + j)];
                 }
         check(same, "add is h + d in every stream (bitwise)");
+    }
+
+    // ---- 5. rank 2
+    std::printf("rank 2\n");
+    {
+        std::vector<double> a((size_t) N), b((size_t) N);
+        double na = 0.0;
+        for (auto& x : a) { x = nd(rng); na += x * x; }
+        for (auto& x : a) x /= std::sqrt(na);
+        double ab = 0.0, nb = 0.0;
+        for (auto& x : b) x = nd(rng);
+        for (int64_t j = 0; j < N; ++j) ab += a[(size_t) j] * b[(size_t) j];
+        for (int64_t j = 0; j < N; ++j) { b[(size_t) j] -= ab * a[(size_t) j]; nb += b[(size_t) j] * b[(size_t) j]; }
+        for (auto& x : b) x /= std::sqrt(nb);
+        const double s1 = 1.75, s2 = 1.5;   // SC117's strengths
+        std::vector<float> dir2((size_t) (L * 2 * N), 0.0f), sk((size_t) (L * 2), 0.0f);
+        for (int64_t j = 0; j < N; ++j) {
+            dir2[(size_t) ((kLayer * 2 + 0) * N + j)] = (float) a[(size_t) j];
+            dir2[(size_t) ((kLayer * 2 + 1) * N + j)] = (float) b[(size_t) j];
+        }
+        sk[(size_t) (kLayer * 2)] = (float) s1;
+        sk[(size_t) (kLayer * 2 + 1)] = (float) s2;
+        if (!k::cvec_upload(dir2, sk, 0, 4, 44, N, HC, err, 2)) { std::fprintf(stderr, "%s\n", err.c_str()); return 2; }
+        check(k::cvec().rank == 2 && k::cvec().covers(kLayer) && !k::cvec().covers(kOff), "rank 2: covers() and rank");
+        std::string e2;
+        check(!k::cvec_upload(dir2, sk, /*add*/ 1, 4, 44, N, HC, e2, 2), "rank 2 is refused in add mode");
+        if (!k::cvec_upload(dir2, sk, 0, 4, 44, N, HC, err, 2)) return 2;
+        const float *td = nullptr, *ts = nullptr; const int* ton = nullptr;
+        check(!k::cvec_tables(&td, &ts, &ton), "rank 2: no tables for the fused one-direction callers");
+        up(dR, R);
+        k::cvec_apply(dR, kLayer, T, D, nullptr, 0, nullptr, 0, false, nullptr);
+        ck(cudaDeviceSynchronize(), "rank 2");
+        const auto got = down(dR, R.size());
+        double worst = 0.0;
+        for (int64_t t = 0; t < T; ++t)
+            for (int64_t c = 0; c < HC; ++c) {
+                const float* h = R.data() + t * D + c * N;
+                std::vector<double> x(h, h + N);
+                for (int q = 0; q < 2; ++q) {
+                    const std::vector<double>& v = q == 0 ? a : b;
+                    const double s = q == 0 ? s1 : s2;
+                    double dot = 0.0;
+                    for (int64_t j = 0; j < N; ++j) dot += x[(size_t) j] * v[(size_t) j];
+                    for (int64_t j = 0; j < N; ++j) x[(size_t) j] -= s * dot * v[(size_t) j];
+                }
+                for (int64_t j = 0; j < N; ++j)
+                    worst = std::fmax(worst, std::fabs(got[(size_t) (t * D + c * N + j)] - x[(size_t) j]));
+            }
+        std::printf("    max |err| %.3g\n", worst);
+        check(worst < 1e-4, "rank 2 matches the two projections in order (s = 1.75, 1.5)");
+
+        // the second rows zero: bitwise the rank-1 vector with the same first direction
+        std::fill(sk.begin(), sk.end(), 0.0f);
+        sk[(size_t) (kLayer * 2)] = (float) s1;
+        if (!k::cvec_upload(dir2, sk, 0, 4, 44, N, HC, err, 2)) return 2;
+        up(dR, R);
+        k::cvec_apply(dR, kLayer, T, D, nullptr, 0, nullptr, 0, false, nullptr);
+        ck(cudaDeviceSynchronize(), "rank 2, one row");
+        const auto two = down(dR, R.size());
+        std::vector<float> d1((size_t) (L * N), 0.0f), s1v((size_t) L, 0.0f);
+        for (int64_t j = 0; j < N; ++j) d1[(size_t) (kLayer * N + j)] = dir2[(size_t) ((kLayer * 2) * N + j)];
+        s1v[(size_t) kLayer] = (float) s1;
+        if (!k::cvec_upload(d1, s1v, 0, 4, 44, N, HC, err)) return 2;
+        up(dR, R);
+        k::cvec_apply(dR, kLayer, T, D, nullptr, 0, nullptr, 0, false, nullptr);
+        ck(cudaDeviceSynchronize(), "rank 1 reference");
+        const auto one = down(dR, R.size());
+        check(std::memcmp(one.data(), two.data(), one.size() * sizeof(float)) == 0, "rank 2 with zero second rows is bitwise rank 1");
     }
 
     std::printf(g_fail ? "cvec_parity: %d FAILED\n" : "cvec_parity: all passed\n", g_fail);
