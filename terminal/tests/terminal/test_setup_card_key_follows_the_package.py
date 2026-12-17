@@ -17,7 +17,7 @@ import setup  # noqa: E402
 from serve import hip_card_repair as H  # noqa: E402
 from strata_control import shape_engine  # noqa: E402
 
-GPU0 = {"index": 0, "count": 2}
+GPU0 = {"index": 0, "count": 2, "arch": "gfx1100"}
 
 
 def keys(cards, built, named=None, **a):
@@ -60,6 +60,11 @@ class CardKey(unittest.TestCase):
         self.assertEqual(keys(None, ["gfx1030"]), {"gpu": 0, "gpus_asked": True})
         self.assertEqual(keys({0: "gfx1100", 1: "gfx1031"}, []), {"gpu": 0, "gpus_asked": True})
         self.assertEqual(keys({0: "gfx1100"}, ["gfx1031"], main={"index": 0, "count": 1}), {})
+
+    def test_an_nvidia_card_beside_amd_cards_is_never_judged(self):
+        """LITE-OUT's review: a CUDA install on a PC that also has AMD cards (KFD lists them) writes the usual key, never none."""
+        nvidia = {"index": 0, "count": 2, "arch": "sm_86"}
+        self.assertEqual(keys({0: "gfx1100", 1: "gfx1031"}, ["sm_86"], named=False, gpu=0, main=nvidia), {"gpu": 0, "gpus_asked": True})
 
     def test_one_card_pc_writes_no_key(self):
         self.assertEqual(setup.qwen4_card_keys(SimpleNamespace(gpu=None), {"index": 0, "count": 1}), {})
