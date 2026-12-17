@@ -122,7 +122,7 @@ def audit_shared_kv_pool_sources(generate_src: str, *, require_all_sites: bool =
         ("pump_bdone", r"prepare_finished_pad\(b\);", 0, 3, False),
         (
             "fixed_graph_pad",
-            r"if \(bs\[b\]\.cached\)\s*\{\s*park_slot\(\(int\) b\);\s*bs\[b\]\.cached = false;",
+            r"if \(bs\[b\]\.cached(?: && !extended_slots)?\)\s*\{\s*park_slot\(\(int\) b\);\s*bs\[b\]\.cached = false;",
             0,
             3,
             False,
@@ -215,10 +215,11 @@ def audit_shared_kv_pool_sources(generate_src: str, *, require_all_sites: bool =
         pmtp_body = generate_src[m_pmtp_commit.end() : m_pmtp_settle.start()]
         if _has_truncate_or_helper(pmtp_body):
             errors.append("ASYNC_COMMIT_TRUNCATE_RACE:pmtp")
-        settle_body = generate_src[m_pmtp_settle.start() : m_pmtp_settle.start() + 1400]
+        # Stop at the lambda boundary, including the extended commit checks before the drain.
+        settle_body, terminator, _ = generate_src[m_pmtp_settle.end() :].partition("\n        };")
         m_sync = re.search(r"cudaStreamSynchronize\s*\(\s*vk\.stream\(\)\s*\)", settle_body)
         if not (
-            m_sync
+            terminator and m_sync
             and re.search(r"\bshared_kv_release_pending\b", settle_body[m_sync.end() :])
             and _has_truncate_or_helper(settle_body[m_sync.end() :])
         ):
@@ -360,8 +361,9 @@ def audit_shared_kv_pool_sources(generate_src: str, *, require_all_sites: bool =
                 and "batch_mtp && !skv_no_drafts &&" in before_pick
                 and "shared_kv_retry_without_drafts(S, A, deficit_before, force_victim)" in before_pick):
             errors.append("MTP_MISSING_BARE_RETRY")
-        for width, start in (("nrow[t]", "first[t]"), ("pm.nrow", "pm.first")):
-            if not (f"{width} * stride * sizeof(float), cudaMemcpyDeviceToDevice" in generate_src
+        # The eager and ordinary copies both consume first[t]. The pending fallback uses pm.first.
+        for width, start, copies in (("nrow[t]", "first[t]", 2), ("pm.nrow", "pm.first", 1)):
+            if not (generate_src.count(f"{width} * stride * sizeof(float), cudaMemcpyDeviceToDevice") == copies
                     and f"->draft({width}, outb + {start}," in generate_src
                     and "pending_mtp.push_back({b, first[t], keep[b], nrow[t]})" in generate_src):
                 errors.append("MTP_WRONG_ROW_COUNT")
@@ -482,8 +484,8 @@ class TestSharedKvPoolContract(unittest.TestCase):
             ),
             (
                 "remove_fixed_graph_pad_release",
-                "if (bs[b].cached) { park_slot((int) b); bs[b].cached = false; release_slot_shared_kv((int) b); }",
-                "if (bs[b].cached) { park_slot((int) b); bs[b].cached = false; }",
+                "if (bs[b].cached && !extended_slots) { park_slot((int) b); bs[b].cached = false; release_slot_shared_kv((int) b); }",
+                "if (bs[b].cached && !extended_slots) { park_slot((int) b); bs[b].cached = false; }",
                 "MISSING_SLOT_TRUNCATE:fixed_graph_pad",
             ),
             (
@@ -551,9 +553,14 @@ class TestSharedKvPoolContract(unittest.TestCase):
         for label, old, new, expected_err in mutations:
             with self.subTest(mutation=label):
                 self.assertIn(old, src, f"mutation target missing from generate.cpp: {label}")
-                mutated = src.replace(old, new, 1)
-                errs = audit_shared_kv_pool_sources(mutated, require_all_sites=True)
-                self.assertIn(expected_err, errs, f"mutation {label} was not caught! got: {errs}")
+                sites = [src.index(old)]
+                if label == "wide_copy":
+                    self.assertEqual(src.count(old), 2)
+                    sites.append(src.rindex(old))
+                for pos in sites:
+                    mutated = src[:pos] + new + src[pos + len(old):]
+                    errs = audit_shared_kv_pool_sources(mutated, require_all_sites=True)
+                    self.assertIn(expected_err, errs, f"mutation {label} at {pos} was not caught! got: {errs}")
 
 
 if __name__ == "__main__":
