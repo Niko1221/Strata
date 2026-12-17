@@ -6,7 +6,9 @@ ran on 3x V100-PCIE-16GB (GPUs 1-3, 48 GiB total), CUDA 12.6, engine 0.1.73.
 
 ## 0. One engine (release 0.2.32)
 
-Owner decision 2026-12-14: on NVIDIA (CUDA), Intel Arc (SYCL) and Mac (Metal) every Qwen4-35B-A3B case runs on the main `strata` engine, and `strata-q4-lite` is no longer in those packages.
+Since 0.2.32, Compact, Balanced and Ultra on NVIDIA (CUDA), Intel Arc (SYCL) and Mac (Metal) use the `strata` executable in the Qwen4 shape component. Those packages no longer include the separate `strata-q4-lite` executable.
+
+For a manual Qwen4 GGUF launch on CUDA, use `strata` from the `strata-q4-lite` component archive. Run `strata --geometry` on that executable and check for `q4_lite`. The generic `strata-engine` CUDA 13 archive in 0.2.33 also contains a `strata` executable, compiled for `flash_next`.
 
 | Backend | Compact / Balanced / Ultra (`.strata`) | UD and GSQ-RCO GGUF builds |
 |---|---|---|
