@@ -9263,7 +9263,13 @@ int main(int argc, char** argv) {
         // static slot sessions reserve the whole --max-context for every slot (1.55 GiB a slot at 128K), which on a 24 GB card at 3-4 slots takes the
         // expert cache from 10240 to 8138 slots and decode falls from 83 to 17 tok/s a chat (RTX 4090, v3 Compact).  STRATA_SLOT_KV_ELASTIC=0 keeps the
         // static sessions; the switch is quiet about a start that cannot use it (the rule below), as an unset one always was.
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+#if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && defined(STRATA_Q4_OPT) && defined(_WIN32)
+        // The HIP Qwen4-35B-A3B (q4_lite) build on Windows: the slots' K/V on demand as on NVIDIA (the HIP virtual memory works there: the solo elastic K/V grew and gave back in
+        // every start on a Windows R9700 and a Radeon 890M).  R9700 (Windows), Ultra, --batch 4: 8642 expert slots instead of 5194, aggregate 104-108 tok/s against
+        // 66-67; RX 7900 XT (Linux), Compact, --batch 4 (STRATA_SLOT_KV_ELASTIC=1): 10240 slots instead of 5386, x1.31 / x1.18 at 1K / 8K (LITE-OUT, KQP-AMD,
+        // R9700-DEC, 2026-12-17).  Linux keeps the static slots: the solo elastic K/V still faulted in 5 of 30 starts on the 7900 with 0.1.83.
+        const bool slot_kv_default = !asked && (slot_kv_env == nullptr || slot_kv_env[0] == '\0') && q4s_layout();
+#elif defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
         const bool slot_kv_default = false;     // the default is NVIDIA's (measured on an RTX 4090); the HIP engine keeps what it did
 #else
         const bool slot_kv_default = !asked && (slot_kv_env == nullptr || slot_kv_env[0] == '\0') && q4s_layout();
