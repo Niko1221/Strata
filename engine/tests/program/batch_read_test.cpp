@@ -6,6 +6,7 @@
 #include <iterator>
 
 using strata::program::batch_read_piece;
+using strata::program::busy_piece_cap;
 using strata::program::concurrent_read_off;
 using strata::program::ConcurrentReadSetup;
 using strata::program::piped_decode_budget_ms;
@@ -80,6 +81,22 @@ int main() {
     CHECK(!piped_read_lead_in(true, true, -1.0, 400.0));
     CHECK(!piped_read_lead_in(false, true, 0.0, 400.0));
     CHECK(!piped_read_lead_in(true, false, 0.0, 400.0));
+    // busy_piece_cap (STRATA_BATCH_ITL_TARGET_MS): off -> the chunk; target x rate, floored, aligned, at most the chunk
+    CHECK(busy_piece_cap(16384, 0.0, 18000.0, 512, 256) == 16384);    // no target: unchanged
+    CHECK(busy_piece_cap(16384, 100.0, 0.0, 512, 256) == 16384);      // no rate: unchanged
+    CHECK(busy_piece_cap(16384, 100.0, 18000.0, 512, 256) == 1792);   // 1800 rounded down to 256
+    CHECK(busy_piece_cap(8192, 100.0, 18000.0, 512, 256) == 1792);
+    CHECK(busy_piece_cap(16384, 10.0, 18000.0, 512, 256) == 512);     // the floor
+    CHECK(busy_piece_cap(16384, 10.0, 18000.0, 4096, 256) == 4096);   // a stream floor above 512
+    CHECK(busy_piece_cap(2048, 10.0, 18000.0, 4096, 256) == 2048);    // never above the chunk, even past the floor
+    CHECK(busy_piece_cap(16384, 5000.0, 18000.0, 512, 256) == 16384); // a long target: the chunk
+    CHECK(busy_piece_cap(0, 100.0, 18000.0, 512, 256) == 1);          // a degenerate chunk stays 1
+    CHECK(busy_piece_cap(16384, -1.0, 18000.0, 512, 256) == 16384);
+    for (double t : {20.0, 50.0, 100.0, 250.0})
+        for (int64_t c : {4096, 8192, 16384}) {
+            const int64_t x = busy_piece_cap(c, t, 18000.0, 512, 256);
+            CHECK(x >= 512 && x <= c && (x == c || x % 256 == 0));
+        }
     if (fails == 0) std::printf("batch_read_test: ok\n");
     return fails == 0 ? 0 : 1;
 }

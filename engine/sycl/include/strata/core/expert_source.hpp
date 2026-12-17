@@ -24,6 +24,9 @@
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/exchange_storage.hpp"
 #include "strata/core/hit_hook.hpp"
+#if defined(STRATA_HAVE_Q4S)
+#include "strata/core/q4s_header.hpp"
+#endif
 #include "strata/kernels/cpu/pool.hpp"
 
 #include <atomic>
@@ -169,9 +172,27 @@ public:
     /// - the pack's experts.bin, or every GGUF tensor native_experts.txt named, per layer and role
     /// ("expert blk.L.ffn_up").  Filled by open(); empty before.
     const std::vector<std::pair<std::string, std::string>>& model_inputs() const { return inputs_; }
+#if defined(STRATA_HAVE_Q4S)
+    /// The blob's bytes into `dst` (blob_bytes(layer, expert) of them). Safe from several threads for a source whose
+    /// `transient` can be true.
+    virtual bool copy_blob(int64_t layer, int64_t expert, uint8_t* dst);
+    /// Piece-wise host pointers for zero-copy H2D copies (e.g. Q4sExpertSource: Part 0 = 256-B Q4sBlobHeader, Part 1 = body).
+    /// Returns the number of parts written to `out` (at most 4), or 0 if not available.
+    virtual int blob_parts(int64_t layer, int64_t expert, BlobPart* out) {
+        (void) layer; (void) expert; (void) out; return 0;
+    }
+    /// Zero-copy Q4S metadata header and Section 4 body pointer for CPU pool dispatch (nullptr for non-Q4S sources).
+    virtual const Q4sBlobHeader* q4s_header(int64_t layer, int64_t expert) const {
+        (void) layer; (void) expert; return nullptr;
+    }
+    virtual const uint8_t* q4s_body(int64_t layer, int64_t expert) {
+        (void) layer; (void) expert; return nullptr;
+    }
+#else
     /// The blob's bytes into `dst` (blob_bytes(layer) of them).  Safe from several threads for a source whose
     /// `transient` can be true.
     virtual bool copy_blob(int64_t layer, int64_t expert, uint8_t* dst);
+#endif
     /// Asks the OS for these pairs' bytes ahead of the `blob` calls that read them.  False (nothing asked) by default.
     virtual bool advise_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) const {
         (void) pairs; (void) n; return false;
@@ -768,6 +789,71 @@ private:
     std::string gguf_;
 };
 
+#if defined(STRATA_HAVE_Q4S)
+/// Q4S (.strata v1.1/v1.2 Section 4) page-cache / mmap expert source.
+/// Maps Section 4 via OS page cache (no pinned host arena duplicate, no PCIe device_alias so misses run on the CPU pool).
+/// Exposes 2-part BlobPart {256-B Q4sBlobHeader, Section 4 body}, zero-copy q4s_header/q4s_body for ExpertPool,
+/// and contiguous copy_blob / staged blob() assembly.
+class Q4sExpertSource : public ExpertSource {
+public:
+    Q4sExpertSource() = default;
+    ~Q4sExpertSource() override;
+    Q4sExpertSource(const Q4sExpertSource&) = delete;
+    Q4sExpertSource& operator=(const Q4sExpertSource&) = delete;
+
+    bool open(const std::string& strata_path, const strata::kernels::cpu::ExpertLayout& lay, std::string& err);
+    void close();
+
+    bool mapped() const { return base_ != nullptr; }
+    const std::string& strata_path() const { return path_; }
+    uint64_t mapped_bytes() const { return mapped_bytes_; }
+
+    const uint8_t* blob(int64_t layer, int64_t expert) override;
+    bool copy_blob(int64_t layer, int64_t expert, uint8_t* dst) override;
+    int blob_parts(int64_t layer, int64_t expert, BlobPart* out) override;
+    const Q4sBlobHeader* q4s_header(int64_t layer, int64_t expert) const override;
+    const uint8_t* q4s_body(int64_t layer, int64_t expert) override;
+
+    int64_t reads() const override { return reads_.load(std::memory_order_relaxed); }
+    bool pinned(int64_t, int64_t) const override { return false; }
+    const uint8_t* device_alias(int64_t, int64_t) const override { return nullptr; }
+    bool pcie_layer(int64_t) const override { return false; }
+    bool transient(int64_t, int64_t) const override { return true; }
+    bool advise_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) const override;
+    void prefetch(int64_t layer, int64_t expert) override;
+    void prefetch(int64_t layer, const int64_t* experts, int64_t n) override;
+    void warm(int64_t layer, const int64_t* experts, int64_t n) override;
+    bool warms() const override { return base_ != nullptr; }
+
+private:
+    size_t idx_of(int64_t layer, int64_t expert) const;
+    std::string path_;
+    int64_t n_layers_ = 0;
+    int64_t n_expert_ = 0;
+    const uint8_t* base_ = nullptr;
+    uint64_t mapped_bytes_ = 0;
+    uint64_t sec4_off_ = 0;
+    uint64_t sec4_bytes_ = 0;
+    void* file_ = nullptr;
+    void* mapping_ = nullptr;
+    int fd_ = -1;
+    std::vector<Q4sBlobHeader> headers_;
+    std::vector<uint64_t> body_off_;
+    std::vector<uint32_t> body_bytes_;
+    static constexpr size_t kStageRing = 32;
+    std::mutex stage_mu_;
+    std::vector<std::vector<uint8_t>> stage_bufs_;
+    size_t stage_cursor_ = 0;
+    uint64_t max_blob_bytes_ = 0;
+    std::atomic<int64_t> reads_{0};
+};
+
+/// Reads `qwen4exp.strata_experts` from `gguf` if present.
+/// Returns true with `strata_path` populated when present; returns false with empty `err` when absent,
+/// or false with non-empty `err` if the file could not be opened or the key was malformed.
+bool q4s_strata_path_from_gguf(const std::string& gguf, std::string& strata_path, std::string& err);
+
+#endif
 /// Plan v0.3 P6: checks native_experts.txt's GGUF spans against the files, before anything is read: each layer's
 /// gate/up/down at its recorded (file, offset) must be that tensor (`blk.L.ffn_<role>_exps.weight`), of the
 /// layout's type and dimensions, and inside the file.  `native` is the --native shard (see set_gguf).

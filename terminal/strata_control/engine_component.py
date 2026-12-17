@@ -202,6 +202,12 @@ def newest_installed_version(root: Path | None = None) -> str | None:
     return max((item.version for item in found), key=_version_key, default=None)
 
 
+def _shape_label(shape: str) -> str:
+    """The plain name of a model shape's engine for a line a person reads (shape_engine.label: the model's own name off AMD, never `q4_lite`)."""
+    from strata_control import shape_engine
+    return shape_engine.label(shape)
+
+
 def cached_notice(root: Path | None = None) -> str | None:
     """"update available (x.y.z): run `strata update`" from the last explicit check, or None. Reads one small local file; it never
     touches the network, so showing it at a start does not break the rule that only an update step downloads.
@@ -210,7 +216,7 @@ def cached_notice(root: Path | None = None) -> str | None:
     recorded then (an app install, an update, a rollback), and an engine that is not newer than the installed one is never offered."""
     offers = cached_offers(root)
     parts = ([f"engine {offers['engine']}"] if offers.get("engine") else []) + \
-            [f"engine {row['version']} for {row.get('title') or shape}" for shape, row in (offers.get("shapes") or {}).items()] + \
+            [f"engine {row['version']} for {row.get('title') or _shape_label(shape)}" for shape, row in (offers.get("shapes") or {}).items()] + \
             ([f"app {offers['app']}"] if offers.get("app") else [])
     return f"update available ({', '.join(parts)}): run `strata update`" if parts else None
 
@@ -479,9 +485,11 @@ def _hash_settled(path: Path, digest: str) -> str | None:
 _HASHED_OK: set = set()
 
 
-def verify(component: EngineComponent, *, full: bool = False) -> None:
+def verify(component: EngineComponent, *, full: bool = False, structure_only: bool = False) -> None:
     """Raise IntegrityProblem unless the files are what the manifest says. `full` hashes every file; without it only
-    the entrypoint is hashed (sizes are always checked), once per file as it is on disk (see _HASHED_OK)."""
+    the entrypoint is hashed (sizes are always checked), once per file as it is on disk (see _HASHED_OK).
+    `structure_only` hashes nothing (every file is there, a regular file inside the folder, of the manifest's size; the entrypoint can run):
+    the first look `resolve(full=True)` takes at the copies before it hashes the one it picks (#7622)."""
     # extended-length paths: under a long user name an AMD engine's files pass 259 characters, which Windows (long paths off)
     # reports as "missing" for an ordinary path
     folder = longpath.long_path(component.root)
@@ -498,7 +506,7 @@ def verify(component: EngineComponent, *, full: bool = False) -> None:
             raise IntegrityProblem(f"{rel} resolves outside the component folder")
         if info.st_size != size:
             raise IntegrityProblem(f"{rel} is {info.st_size} bytes, the manifest says {size}")
-        if full or rel == component.entrypoint:
+        if (full or rel == component.entrypoint) and not structure_only:
             seen = (str(target), info.st_size, info.st_mtime_ns, digest)
             if not full and seen in _HASHED_OK:
                 continue                           # the quick check a listing makes: this very file was read and matched a moment ago (#6278)
@@ -716,7 +724,12 @@ def _drm_vendor_backend(root: str = "/sys/class/drm") -> str | None:
                 vendor = (card / "device" / "vendor").read_text().strip().lower()
             except OSError:
                 continue
-            cards.setdefault(vendor, []).append(_own_vram(card))
+            drv_link = card / "device" / "driver"
+            drv = os.path.basename(os.path.realpath(drv_link)) if drv_link.exists() else ""
+            # #7264: CUDA cannot run on Linux's nouveau display driver; treat a nouveau-bound NVIDIA card as non-decisive so an
+            # Intel Arc or AMD GPU beside it wins, while a PC whose only card is on nouveau still falls back to cuda below.
+            own = False if (vendor == "0x10de" and drv == "nouveau") else _own_vram(card)
+            cards.setdefault(vendor, []).append(own)
     except OSError:
         return None
     order = (("0x10de", "cuda"), ("0x1002", "hip"), ("0x8086", "sycl"))
@@ -928,6 +941,20 @@ def cuda_archs_present(environ=None) -> list[str]:
         if match:
             found.append(f"sm_{match.group(1)}{match.group(2)}")
     return found
+
+
+def cuda_cards_present() -> list[dict]:
+    """[{"arch": "sm_86", "mib": 24576, "name": "NVIDIA GeForce RTX 3090"}, ...] for each NVIDIA card nvidia-smi reports, in its order (the compute capability, the total memory in MiB and the name; mib 0 when the
+    memory field is not a number, e.g. a chip that shares the system memory).  Empty when nvidia-smi cannot say or its three answers do not line up.  Windows and Linux (the same nvidia-smi)."""
+    caps, mems, names = _smi_query("compute_cap"), _smi_query("memory.total"), _smi_query("name")
+    if not caps or not (len(caps) == len(mems) == len(names)):
+        return []
+    out = []
+    for cap, mem, name in zip(caps, mems, names):
+        match = re.fullmatch(r"(\d+)\.(\d+)", cap.strip())
+        size = re.match(r"\s*(\d+)\s*(MiB)?\s*$", mem)
+        out.append({"arch": f"sm_{match.group(1)}{match.group(2)}" if match else "", "mib": int(size.group(1)) if size else 0, "name": name.strip()})
+    return out
 
 
 def narrow_archs(archs: list[str], devices) -> list[str]:
@@ -1277,7 +1304,7 @@ def wrong_make_notice(built: str, archs: tuple[str, ...], here: str) -> str:
 def resolve(root: Path | None = None, *, backend: str | None = None, target: str | None = None,
             full: bool = False, runtime: str | None = None, component_id: str = COMPONENT_ID, cuda_devices=None) -> EngineComponent:
     """The engine to start on this machine, or `EngineMissing` / `EngineIntegrityError`. Never downloads, never creates
-    the folder. `full=True` hashes every file (a start does); the default is the quick check the listings use.
+    the folder. `full=True` hashes every file of the engine it returns (a start does; the copies it does not pick are only looked at, #7622); the default is the quick check the listings use.
     `cuda_devices`: the NVIDIA cards (nvidia-smi numbers) the model will run on, when the run config names them: the build must hold code for them, and of two builds that do the
     one for the newer driver wins; without them every card of the PC counts and a build with code for all of them goes first (#8520)."""
     base = root or components_dir()
@@ -1334,47 +1361,59 @@ def resolve(root: Path | None = None, *, backend: str | None = None, target: str
             continue
         try:
             verify_signature(item)
-            verify(item, full=full)
+            verify(item, full=full, structure_only=full)       # a start hashes the engine it picks, not every copy that fits (#7622)
         except ComponentProblem as exc:
             reasons.append(f"{label}: {exc}")
             broken.append(f"{label}: {exc}")
             continue
         usable.append(item)
-    if not usable:
-        everything = reasons + [p["folder"] + ": " + p["problem"] for p in problems]
-        if broken and len(broken) == len(reasons):       # every package that fits this PC failed its integrity check
-            raise EngineIntegrityError("; ".join(broken), base, problems=problems)
-        plain = None
-        if arch_blocked and len(arch_blocked) == compatible and not broken:      # every engine that fits this PC is built for other cards
-            plain = arch_notice(tuple(sorted({a for item in arch_blocked for a in item.hip_archs})), hip_here)
-        if plain is None and not compatible and not broken and wanted in MAKE_NAMES:       # every engine here is for another make of card
-            here_target = [item for item in found if item.platform == target]
-            other = [item for item in here_target if item.backend in MAKE_NAMES and item.backend != wanted]
-            if other and len(other) == len(here_target):
-                top = max(other, key=lambda item: _version_key(item.version))
-                plain = wrong_make_notice(top.backend, top.archs, wanted)
-        missing = EngineMissing("; ".join(everything) or "nothing matched", base, problems=problems, notice=plain)
-        if driver_blocked and len(driver_blocked) == compatible and not broken:
-            # the only thing in the way is the NVIDIA driver: one plain line that names the version to install
-            missing.driver_notice = driver_notice(driver_here, min(driver_blocked, key=_version_key))
-        raise missing
-    pin = pinned_folder(base)
-    if pin:                                   # a manual rollback: the pinned package wins while it is usable
-        for item in usable:
-            if item.root.name == pin:
-                return item
-    # (#5114) a local build is only ever the chosen engine (the pin above), never picked by itself
-    chosen_only = [item for item in usable if item.local]
-    usable = [item for item in usable if not item.local]
-    if not usable:
-        names = ", ".join(item.root.name for item in chosen_only)
-        raise EngineMissing(f"the only engine for this PC is a local build you haven't chosen ({names}): `strata components use {chosen_only[0].root.name}` uses it",
-                            base, problems=problems)
-    # newest version first; with equal versions the build for the newer driver (the CUDA 13 build beside the CUDA 12 one)
-    return max(usable, key=lambda item: (_version_key(item.version), arch_covers_every(item.cuda_archs, archs_here) if item.cuda_archs else True,
-                                         _version_key(item.min_driver.get("nvidia", "0")),
-                                         hip_covers_main(item.hip_archs, hip_main), hip_preference(item.hip_archs),
-                                         arch_native(item.cuda_archs, archs_here)))
+    while True:
+        if not usable:
+            everything = reasons + [p["folder"] + ": " + p["problem"] for p in problems]
+            if broken and len(broken) == len(reasons):       # every package that fits this PC failed its integrity check
+                raise EngineIntegrityError("; ".join(broken), base, problems=problems)
+            plain = None
+            if arch_blocked and len(arch_blocked) == compatible and not broken:      # every engine that fits this PC is built for other cards
+                plain = arch_notice(tuple(sorted({a for item in arch_blocked for a in item.hip_archs})), hip_here)
+            if plain is None and not compatible and not broken and wanted in MAKE_NAMES:       # every engine here is for another make of card
+                here_target = [item for item in found if item.platform == target]
+                other = [item for item in here_target if item.backend in MAKE_NAMES and item.backend != wanted]
+                if other and len(other) == len(here_target):
+                    top = max(other, key=lambda item: _version_key(item.version))
+                    plain = wrong_make_notice(top.backend, top.archs, wanted)
+            missing = EngineMissing("; ".join(everything) or "nothing matched", base, problems=problems, notice=plain)
+            if driver_blocked and len(driver_blocked) == compatible and not broken:
+                # the only thing in the way is the NVIDIA driver: one plain line that names the version to install
+                missing.driver_notice = driver_notice(driver_here, min(driver_blocked, key=_version_key))
+            raise missing
+        picked = None
+        pin = pinned_folder(base)
+        if pin:                                   # a manual rollback: the pinned package wins while it is usable
+            picked = next((item for item in usable if item.root.name == pin), None)
+        if picked is None:
+            # (#5114) a local build is only ever the chosen engine (the pin above), never picked by itself
+            chosen_only = [item for item in usable if item.local]
+            candidates = [item for item in usable if not item.local]
+            if not candidates:
+                names = ", ".join(item.root.name for item in chosen_only)
+                raise EngineMissing(f"the only engine for this PC is a local build you haven't chosen ({names}): `strata components use {chosen_only[0].root.name}` uses it",
+                                    base, problems=problems)
+            # newest version first; with equal versions the build for the newer driver (the CUDA 13 build beside the CUDA 12 one)
+            picked = max(candidates, key=lambda item: (_version_key(item.version), arch_covers_every(item.cuda_archs, archs_here) if item.cuda_archs else True,
+                                                       _version_key(item.min_driver.get("nvidia", "0")),
+                                                       hip_covers_main(item.hip_archs, hip_main), hip_preference(item.hip_archs),
+                                                       arch_native(item.cuda_archs, archs_here)))
+        if not full:
+            return picked
+        try:                                      # every file of the engine that will run is hashed, once; the copies that were not picked are not (#7622: 13 copies took 13 s per start)
+            verify(picked, full=True)
+        except ComponentProblem as exc:
+            label = f"{picked.version} {picked.platform}-{picked.backend}"
+            reasons.append(f"{label}: {exc}")
+            broken.append(f"{label}: {exc}")
+            usable.remove(picked)                 # the next best copy is picked and checked the same way
+            continue
+        return picked
 
 
 #: A run config can name its engine as "component:strata-engine" instead of a path: the server then asks the

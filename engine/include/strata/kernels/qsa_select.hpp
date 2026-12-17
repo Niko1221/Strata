@@ -35,6 +35,32 @@ struct QsaScoreRows {
 /// keys; the same arithmetic in the same order: bit-identical scores).
 void qsa_block_scores_rows(const QsaScoreRows& rows, const float* q_idx, const int32_t* steps, int64_t nq,
                            int64_t max_blocks, const QsaShapes& s, float* scores, void* stream);
+
+struct QsaScoreKeys {
+    const float* pooled;
+    const float* dead;
+};
+
+/// A wide attention window can exceed the score kernel's fixed argument capacity.
+/// Keep the row indices absolute for split windows and run top-k once after all chunks.
+template <class Keys>
+inline void qsa_block_scores_window(int begin, int end, Keys keys, const float* q_idx, const int32_t* steps,
+                                    int64_t max_blocks, const QsaShapes& s, float* scores, void* stream) {
+    for (int first = begin; first < end; ) {
+        QsaScoreRows rows;
+        constexpr int capacity = sizeof(rows.pooled) / sizeof(rows.pooled[0]);
+        rows.n = end - first < capacity ? end - first : capacity;
+        for (int i = 0; i < rows.n; ++i) {
+            const auto key = keys(first + i);
+            rows.pooled[i] = key.pooled;
+            rows.dead[i] = key.dead;
+        }
+        qsa_block_scores_rows(rows, q_idx + first * s.idx_n_head * s.idx_dim, steps + first * kStepCount,
+                              rows.n, max_blocks, s, scores + first * max_blocks, stream);
+        first += rows.n;
+    }
+}
+
 void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                       int64_t max_blocks, const QsaShapes& s, float* scores, void* stream,
                       int64_t active_blocks = -1);   ///< perf-review C-1: > 0 launches only this many blocks (the
@@ -139,5 +165,52 @@ void qsa_two_pass_check(const float* scores, const int32_t* ids, const float* re
                         void* scratch, void* stream);
 /// The counters (two_pass::kStatCount of them, this device), read on `stream` (synchronized); reset: zeroed after.
 bool qsa_two_pass_stats(unsigned long long* out, bool reset, void* stream);
+
+/// PR 3.2 (STRATA_QSA_LSA_SCAN): LSA (arXiv:2610.42147) Zero-Materialization 3-Pass QSA Indexer.
+///   Pass 1 (k_qsa_sample_threshold): Floyd-Rivest stride-24 register/SMEM histogram (0 HBM score writes -> theta_i).
+///   Pass 2 (k_qsa_tc_shortlist / k_qsa_fp32_shortlist): Tiled scan filtering score >= theta_i - 1e-4 in registers,
+///          compacting surviving (score, block_id) pairs to global shortlist (40 GiB -> ~250 MiB HBM writes at 1M!).
+///   Pass 3 (k_qsa_radix64_expand): 4-pass 8-bit radix cutoff on (ordered_fp32(score) << 32) | (~block_id) emitting
+///          <= 2,051 cell indices without full sort, with automatic on-GPU fallback on shortlist overflow/underflow.
+bool qsa_lsa_scan_enabled();
+bool qsa_lsa_exact_mode();
+int64_t qsa_lsa_min_blocks();
+int64_t qsa_lsa_bucket_blocks(int64_t n_kv, int64_t max_blocks);
+uint64_t qsa_lsa_scratch_bytes(int64_t nq);
+bool qsa_block_select_lsa(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
+                          int64_t nq, int64_t max_blocks, int64_t cap, const QsaShapes& s, int32_t* ids,
+                          void* stream, int64_t active_blocks, void* scratch = nullptr, uint64_t scratch_bytes = 0,
+                          int64_t pooled_prep_blocks = 0);
+
+/// PR 3.3 (--qsa-lsa / STRATA_QSA_WARD_LSA): Opt-in Semantic Mutual-NN Ward Clustering.
+/// Explicitly opt-in ONLY (default OFF even under STRATA_Q4_ARCH=1; disabled in EXACT mode).
+/// Every completed 512-token window (128 4-token blocks) merges mutual-NN blocks via parallel Ward clustering
+/// into 64 BF16 semantic centroids (max 8 blocks/centroid), keeping the first 4 sink blocks and most recent
+/// 512 tokens (128 blocks) exact.
+inline constexpr int kWardWinBlocks = 128;      // 512 tokens per completed window
+inline constexpr int kWardCentroids = 64;       // 64 BF16 semantic centroids per window
+inline constexpr int kWardMaxMembers = 8;       // max 8 blocks per centroid
+inline constexpr int kWardSinkBlocks = 4;       // first 4 blocks kept exact (never merged)
+inline constexpr int kWardExactTailBlocks = 128; // most recent 512 tokens kept exact
+
+struct QsaWardState {
+    uint16_t* centroids = nullptr;     // BF16 [max_wins * 64][128]
+    int32_t* members = nullptr;        // [max_wins * 64][8] member block IDs (-1 unused)
+    uint8_t* member_cnt = nullptr;     // [max_wins * 64] count 1..8
+    int32_t* clustered_wins = nullptr; // [1] device count of clustered windows
+    int max_wins = 0;
+};
+
+bool qsa_ward_lsa_enabled();
+void qsa_ward_lsa_set(bool on);
+uint64_t qsa_ward_state_bytes(int max_ctx);
+bool qsa_ward_state_assign(int max_ctx, void* base, QsaWardState& out);
+void qsa_ward_state_reset(const QsaWardState& st, void* stream);
+void qsa_ward_cluster_range(const float* ix_pooled, int n_blocks_completed, const QsaWardState& st, void* stream);
+void qsa_ward_cluster_dev_step(const float* ix_pooled, const int32_t* d_step, const QsaWardState& st, void* stream);
+bool qsa_block_select_ward_lsa(const QsaWardState& ward, const float* ix_pooled, const float* dead,
+                               const float* q_idx, const int32_t* steps, int64_t nq, int64_t max_blocks,
+                               int64_t cap, const QsaShapes& s, int32_t* ids, void* stream,
+                               int64_t active_blocks = -1);
 
 }  // namespace strata::kernels

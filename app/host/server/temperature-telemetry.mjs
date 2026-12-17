@@ -152,12 +152,15 @@ let windowsReader = null;
 let linuxCache = { at: 0, value: { cpuTempC: null, ssdTempC: null } };
 
 /** The temperatures this PC can give now: { cpuTempC, ssdTempC } (null where unreadable). Cheap to call every few seconds. */
-export async function readTemperatures({ platform = process.platform, now = Date.now } = {}) {
+export async function readTemperatures({ platform = process.platform, now = Date.now, env = process.env } = {}) {
   if (platform === 'linux') {
     if (now() - linuxCache.at > 10_000) linuxCache = { at: now(), value: await readLinuxTemperatures() };
     return linuxCache.value;
   }
   if (platform === 'win32') {
+    /* #7682: a PC bugchecked (0xEF) in the storage stack while this probe asked the drives (Get-StorageReliabilityCounter, then a raw ATA pass-through). The drive temperature
+       is a convenience: on Windows it is off unless STRATA_DRIVE_TEMP=1 says otherwise, and then no PowerShell is started and no drive is asked. */
+    if (String(env?.STRATA_DRIVE_TEMP ?? '') !== '1') return { cpuTempC: null, ssdTempC: null };
     windowsReader ??= endWithHost(createWindowsSsdReader({ sentinel: fileSentinel() }));
     return { cpuTempC: null, ssdTempC: windowsReader.read() };
   }

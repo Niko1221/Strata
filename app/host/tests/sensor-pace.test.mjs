@@ -59,6 +59,17 @@ test('the drive-temperature reader starts only while the Monitor is watched and 
   assert.deepEqual(await readTemperatures({ platform: 'darwin' }), { cpuTempC: null, ssdTempC: null });
 });
 
+test('#7682: on Windows no drive is asked for its temperature (no PowerShell, no marker) unless STRATA_DRIVE_TEMP=1', async () => {
+  const { readTemperatures, stopTemperatures } = await import('../server/temperature-telemetry.mjs');
+  stopTemperatures();
+  for (const env of [{}, { STRATA_DRIVE_TEMP: '' }, { STRATA_DRIVE_TEMP: '0' }, { STRATA_DRIVE_TEMP: 'true' }]) {
+    assert.deepEqual(await readTemperatures({ platform: 'win32', env }), { cpuTempC: null, ssdTempC: null }, JSON.stringify(env));
+  }
+  const source = await readFile(new URL('../server/temperature-telemetry.mjs', import.meta.url), 'utf8');
+  assert.match(source, /STRATA_DRIVE_TEMP \?\? ''\) !== '1'\) return \{ cpuTempC: null, ssdTempC: null \}/);
+  stopTemperatures();
+});
+
 test('#4661: the drive reader asks NVMe drives only, leaves a marker across a crash, and gives up a stuck first pass', async () => {
   const { readFile } = await import('node:fs/promises');
   const { EventEmitter } = await import('node:events');

@@ -369,11 +369,11 @@ class SyntheticSets(unittest.TestCase):
             for f in files:
                 for t in f["tensors"]:
                     if t[0] == "blk.5.attn_qkv.weight":
-                        t[2] = 10                     # Q2_K as a dense projection: not in any native_mmvq_supported list
-        r = analyse(files_for("fn_unsloth_ud_q4_k_xl", "q2k", retype))
+                        t[2] = 15                     # Q8_K as a dense projection: not in any native_mmvq_supported list (Q2_K, type 10, has a SYCL one since 0.1.78)
+        r = analyse(files_for("fn_unsloth_ud_q4_k_xl", "q8k", retype))
         v = r["verdict"]
         self.assertEqual(v["case"], "C")
-        self.assertTrue(any("Q2_K" in b for b in v["blockers"]), v["blockers"])
+        self.assertTrue(any("Q8_K" in b for b in v["blockers"]), v["blockers"])
 
     def test_an_unknown_pre_tokenizer_is_case_c(self):
         r = analyse(files_for("fn_unsloth_ud_q4_k_xl", "pre", lambda fs: fs[0]["metadata"].__setitem__("tokenizer.ggml.pre", "qwen5")),
@@ -721,7 +721,17 @@ class TablesMatchTheSources(unittest.TestCase):
         self.assertEqual(_ints(_func(text, "int gu_qk(int t)"), r"case (\d+):"), L["gu"])
         self.assertEqual(_ints(_func(text, "int d_qk(int t)"), r"case (\d+):"), L["down"])
         self.assertEqual(_is_iq_ints(text) | _ints(_func(text, "bool is_tq(int t)"), r"t == (\d+)"), L["is_iq"])
+        self.assertEqual(_ints(_func(text, "bool expert_only(int t)"), r"t == (\d+)"), L["expert_only"])
+        self.assertIn("expert_only(gu_type)", _func(text, "bool native_expert_supported"))
         self.assertEqual(_ints(_func(text, "bool embed_type_supported"), r"t == (\d+)"), L["embed_extra"])
+
+    def test_metal_kquants_pairs(self):
+        # the GSQ-RCO k-quant builds of Qwen4-35B-A3B (n_embd 2048, n_ff 512): Q2_K / Q3_K gate/up, Q2_K down on Metal
+        for gu, dn in ((10, 10), (10, 11), (10, 23), (42, 10), (11, 11), (11, 10), (11, 12), (11, 23), (11, 42), (13, 10)):
+            with self.subTest((gu, dn)):
+                self.assertTrue(Q.expert_pair_ok("metal", gu, dn, 2048, 512))
+        # Q2_K stays out of Metal's dense / embedding list (is_iq): expert-only
+        self.assertNotIn(10, Q.BACKEND_LISTS["metal"]["is_iq"])
 
     def test_block_sizes_known_for_every_expert_type(self):
         for be, L in Q.BACKEND_LISTS.items():

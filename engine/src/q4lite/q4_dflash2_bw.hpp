@@ -12,12 +12,16 @@
 
 #include "q4_engine.hpp"
 #include "q4_model.hpp"
+#include "q4_mtp.hpp"
 #include "q4_tree_bw.hpp"
 #include "q4_vhead_bw.hpp"
+#include "ling32_kernels.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <functional>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -35,10 +39,13 @@ public:
     Q4Dflash2(const Q4Dflash2&) = delete;
     Q4Dflash2& operator=(const Q4Dflash2&) = delete;
 
-    // Load DF2P v1 .pack onto `device` (gated on bw::df2_on(device)).
+    // Load DF2P v1 .pack onto `device` (NVIDIA sm_75+ Turing or newer; STRATA_BW_Q4_DF2=0 disables).
     bool load(const std::string& pack_path, int device, std::string& err);
 
-    // Bind target Ultra.strata model (reuses target.embed + target.vhead_bp -> 0 MiB extra draft head VRAM!).
+    // Override tap style after load ("block-input" or "output"; Qwen4 DFlash2 packs default to block-input).
+    void set_tap_style(const std::string& style);
+
+    // Bind target .strata model (reuses target.embed / h_embed + optional target.vhead_bp).
     bool init(const GpuModel& target, cudaStream_t stream, std::string& err);
 
     void destroy();
@@ -139,6 +146,7 @@ private:
     std::vector<Tensor> tensors_;
 
     const GpuModel* target_ = nullptr;
+    const uint8_t* d_embed_ = nullptr;
     uint8_t* blob_ = nullptr;
     uint64_t vram_ = 0;
 
@@ -192,10 +200,15 @@ private:
     float*   fn_rot_ = nullptr;         // [8 * N_] (FWHT-128 rotated draft head input)
     float*   hsel_= nullptr;            // [8 * rank_]
 
-    // Draft head scratch: either compact vhead_bp scratch (~2 MiB) or fallback logits+topscratch
+    // Draft head scratch: either compact vhead_bp scratch (~2 MiB), R9700 Q4_G64 BPE+special shortlist, or fallback full S8_K
     gpu::BwVheadScratch vhead_sc_;
-    float*    logits_     = nullptr;    // fallback only when !target.vhead_bp.valid()
-    uint32_t* topscratch_ = nullptr;    // fallback only
+    uint32_t*   sl_q4_      = nullptr;  // R9700 GPU-quantized Q4_G64 shortlist [sl_rows_, N_/8] (~51 MiB)
+    float*      sl_sc_      = nullptr;  // R9700 Q4_G64 group scales [sl_rows_, N_/64]
+    int32_t*    sl_id_map_  = nullptr;  // R9700 shortlist row -> true vocab ID map [sl_rows_]
+    strata::ling32::gpu::Q8Blk* sl_xq_ = nullptr;  // R9700 Q8_1 quantized fn_rot_ [kDrafts, N_/64]
+    int         sl_rows_    = 0;
+    float*      logits_     = nullptr;  // [kDrafts, sl_rows_ or vocab_]
+    uint32_t*   topscratch_ = nullptr;  // df2_topk scratch
     float*    topval_     = nullptr;    // [8 * 16]
     int32_t*  toptok_     = nullptr;    // [8 * 16]
 
@@ -241,9 +254,20 @@ public:
 
     // Greedy speculative decoding (m=16 Hybrid Tree + 2-block chained DFlash2 + BwGpuSuffixIndex + Single-Graph / Conditional WHILE Loop).
     // Note: `out` receives ALL generated tokens starting with `first_tok` (matching q4_main.cpp / SpecDecoder convention).
+    // In `--serve`, `on_token` streams newly accepted tokens (excluding `first_tok`) after each verify round and `should_stop` cancels within one round.
     bool decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok, int max_new,
                        const std::vector<int>& stops, int tree_n, float draft_conf,
-                       std::vector<int>& out, Stats& stats, std::string& err);
+                       std::vector<int>& out, Stats& stats, std::string& err,
+                       const std::function<bool(int)>& on_token = nullptr,
+                       const std::function<bool()>& should_stop = nullptr,
+                       bool* out_need_plain = nullptr);
+
+    // Lossless speculative sampling (temperature > 0 or repetition/presence/frequency penalties) over DFlash2 drafts.
+    bool decode_sampled(Q4Engine& eng, Q4Dflash2& df2, std::vector<int>& seq, int& made, int limit,
+                        const SpecSampling& sp, std::mt19937_64& rng, int tree_n, float draft_conf,
+                        const std::function<bool(int)>& on_token,
+                        const std::function<bool()>& should_stop,
+                        Stats& stats, bool& out_need_plain, std::string& err);
 
 private:
     gpu::BwTree16Dev tree_;

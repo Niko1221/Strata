@@ -67,13 +67,14 @@ async function list(path) {try{return await readdir(path);}catch{return [];}}
 /** A server's remote-console chip (ASPEED), a virtual display or a framebuffer is not a graphics card: no maker we know and no memory of its own. */
 export function isComputeAdapter(vendor,vramBytes) { return vendor!=='unknown'||vramBytes>0; }
 /**
- * The temperature of an amdgpu card from its hwmon inputs [{label, milli}]: the edge sensor (what nvtop and rocm-smi show), else the
- * junction, else the first one that has a plausible value. Cards such as the Instinct line have no edge sensor. 0 is no reading.
+ * The temperature of an amdgpu card from its hwmon inputs [{label, milli}]: the junction (hotspot) sensor, which is the one that throttles the card and the one
+ * the vendor tools quote as the temperature that matters (#7198), else the edge sensor, else the first one that has a plausible value. Cards such as the
+ * Instinct line have no edge sensor. 0 is no reading.
  */
 export function pickGpuTemperature(inputs) {
   const ok=inputs.filter(i=>i.milli!==null&&i.milli>0&&i.milli<=150000);
   const first=re=>ok.find(i=>re.test(i.label??''));
-  const chosen=first(/edge|^gpu/i)??ok.find(i=>!i.label)??first(/junction|hotspot/i)??ok.find(i=>!/mem/i.test(i.label??''));
+  const chosen=first(/junction|hotspot/i)??first(/edge|^gpu/i)??ok.find(i=>!i.label)??ok.find(i=>!/mem/i.test(i.label??''));
   return chosen?chosen.milli/1000:null;
 }
 export async function detectDrmGpus() {

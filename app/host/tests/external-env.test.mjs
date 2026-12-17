@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { externalEnvironment, recordedOriginal, withoutAppImage } from '../server/external-env.mjs';
 import { chooseFolder, chooserUnavailable, portalFolder } from '../server/folder-dialog.mjs';
-import { agentEnvironment } from '../server/agent/harness-runtime.mjs';
+import { agentEnvironment, proxyHasCredentials } from '../server/agent/harness-runtime.mjs';
 
 const APPDIR = '/tmp/.mount_StrataAbc';
 const leaky = {
@@ -54,6 +54,22 @@ test('the coding assistant\'s shell does not inherit the AppImage\'s settings ei
   assert.ok(!/\.mount_/.test(JSON.stringify(env)), JSON.stringify(env));
   assert.equal(env.DSH_HOME, '/h');
   assert.equal(env.SOME_TOKEN, undefined);
+});
+
+test('the person\'s proxy settings reach the agent and its shell, so outside requests can leave by them', () => {
+  const proxy = { HTTP_PROXY: 'http://127.0.0.1:10808', HTTPS_PROXY: 'http://127.0.0.1:10808', NO_PROXY: 'localhost', NODE_USE_ENV_PROXY: '1' };
+  const env = agentEnvironment({ PATH: '/usr/bin', HOME: '/h', ...proxy }, {});
+  assert.deepEqual(Object.fromEntries(Object.keys(proxy).map(k => [k, env[k]])), proxy);
+});
+
+test('a proxy address that carries a user name or password stays out of the agent environment (#6358)', () => {
+  const env = agentEnvironment({ PATH: '/usr/bin', HOME: '/h', HTTP_PROXY: 'http://alice:s3cret@proxy.example:3128', HTTPS_PROXY: 'http://token@proxy.example:3128', NO_PROXY: 'localhost' }, {});
+  assert.equal(env.HTTP_PROXY, undefined);
+  assert.equal(env.HTTPS_PROXY, undefined);
+  assert.equal(env.NO_PROXY, 'localhost');
+  assert.ok(!JSON.stringify(env).includes('s3cret'));
+  assert.equal(proxyHasCredentials('http://127.0.0.1:10808'), false);
+  assert.equal(proxyHasCredentials('socks5://u:p@10.0.0.1:1080'), true);
 });
 
 const failure = (code, stderr = '') => Object.assign(new Error(`exit ${code}`), { code, stderr });
