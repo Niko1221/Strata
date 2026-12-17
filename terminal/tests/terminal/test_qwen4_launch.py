@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -39,6 +40,102 @@ def derive(base=None, **kw) -> dict:
 
 def value(args, flag):
     return args[args.index(flag) + 1] if flag in args and args.index(flag) + 1 < len(args) else None
+
+
+@unittest.skipIf(sys.platform == "darwin", "Mac launch setup does not forward the PLE choice")
+class InstalledTierPle(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        self.folder = self.root / "models" / FAM
+        self.folder.mkdir(parents=True)
+        self.model = self.folder / F.build_file("Compact")
+        self.model.touch()
+        self.config_path = self.root / "strata-qwen4-35b-a3b-compact.json"
+        self.catalog = R.Catalog(root=self.root)
+
+    def config(self, word, *, main=False):
+        ple = self.folder / F.ple_file(word.upper())
+        ple.touch()
+        if main:
+            paths = F.main_paths(self.folder, "Compact")
+            paths["pack"].mkdir(parents=True, exist_ok=True)
+            paths["gguf"].touch()
+            args = F.main_engine_args(paths, ple, ctx=32768, backend="cuda")
+        else:
+            args = F.engine_args(self.model, ple=ple, ctx=32768, backend="hip")
+        cfg = {"exe": sys.executable, "arch": F.ARCH, "backend": "cuda" if main else "hip",
+               "model_name": "qwen4-35b-a3b-compact", "args": args}
+        self.config_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+    def runner(self, ple):
+        settings = S.LaunchSettings(family=FAM, model="Compact", context=32768, vision="off", mtp="off",
+                                    data_dir=str(self.root), ple=ple, port=8095)
+        return R.Runner(settings, catalog=self.catalog, assume_yes=True)
+
+    def test_explicit_table_change_runs_setup_with_the_requested_word(self):
+        for installed, requested, main in (("q8", "q4", False), ("q4", "q8", False), ("q8", "q4", True)):
+            with self.subTest(installed=installed, requested=requested, main=main):
+                self.config(installed, main=main)
+                original = self.config_path.read_bytes()
+                r = self.runner(requested)
+                with (mock.patch.object(r, "intel_chosen", return_value=False),
+                      mock.patch.object(r, "_spawn", side_effect=RuntimeError("setup dispatched")) as spawn):
+                    with self.assertRaisesRegex(RuntimeError, "setup dispatched"):
+                        r.ensure_model()
+                self.assertEqual(value(spawn.call_args.args[0], "--ple"), requested)
+                self.assertEqual(self.config_path.read_bytes(), original)
+
+    def test_matching_and_implicit_choices_reuse_the_config(self):
+        self.config("q8")
+        for word in ("q8", None):
+            with self.subTest(word=word):
+                r = self.runner(word)
+                with mock.patch.object(r, "_spawn") as spawn:
+                    self.assertEqual(r.ensure_model(), self.config_path)
+                spawn.assert_not_called()
+
+    def test_running_config_must_actually_use_the_saved_choice(self):
+        self.config("q8")
+        r = self.runner("q4")
+        running = {"profile": r.profile, "name": r.name, "port": r.s.port, "choices": r.choices()}
+        effective_config = self.root / f"{r.name}.json"
+        effective_config.write_bytes(self.config_path.read_bytes())
+        with (mock.patch.object(R, "launch_dir", return_value=self.root),
+              mock.patch.object(r, "serving_launches", return_value=[running]),
+              mock.patch.object(r, "engine_alive", return_value=True)):
+            with self.assertRaises(R.LaunchError):
+                r.check_serving()
+            self.config("q4")
+            effective_config.write_bytes(self.config_path.read_bytes())
+            self.assertTrue(r.check_serving().reused)
+
+    def test_an_explicit_table_must_reach_the_effective_config(self):
+        r = self.runner("q4")
+        effective_config = self.root / "launches" / f"{r.name}.json"
+        with mock.patch.object(R, "launch_dir", return_value=effective_config.parent):
+            self.config("q8")
+            with self.assertRaisesRegex(R.LaunchError, "could not apply --ple q4"):
+                r.build_config(self.config_path)
+            self.assertFalse(effective_config.exists())
+            self.config("q4")
+            self.assertEqual(r.build_config(self.config_path), effective_config)
+        self.assertEqual(Path(value(json.loads(effective_config.read_text())["args"], "--ple-gguf")).name, F.ple_file("Q4"))
+
+    def test_plan_names_only_the_missing_requested_table(self):
+        self.config("q8")
+        name = F.ple_file("Q4")
+        expected = round(F.FILES[name][0] / 1e9, 1)
+        r = self.runner("q4")
+        st = r.model_state()
+        self.assertTrue(st.installed)
+        self.assertEqual([(part.kind, part.gb) for part in st.parts], [("ple", expected)])
+        with mock.patch.dict(F.FILES, {name: (1, F.FILES[name][1])}):
+            (self.folder / name).write_bytes(b"x")
+            self.assertEqual(r.model_state().parts, [])
+            (self.folder / (name + ".part")).touch()
+            self.assertEqual([part.kind for part in r.model_state().parts], ["ple"])
 
 
 class Which(unittest.TestCase):
