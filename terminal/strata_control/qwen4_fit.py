@@ -264,6 +264,41 @@ def metal_pool_gib(build: str, ctx: int | None = None, mtp: bool = False, kv: st
     return n / GIB + kv_gib(ctx, kv=kv) + WORK_GIB
 
 
+#: ---- parallel slots on a Mac (KQP-MAC 2026-12-17, M5 Max, W=64 build, GSQ-RCO-Q4_K_S, Control server, 8K context): the engine's footprint went from 26 GB at 8 slots to 49 GB at 64, so a slot costs 0.41 GB
+#: at 8K (the model's file 20.9 GB + WORK_GIB 1.5 + 8 slots of 0.41 = 25.8 GB: the same sum as the measured 26).  A longer context scales the slot with the Control's K/V price (kv_gib): Compact at 128K int8 was measured at 4.6 GB a slot (QA-MAC, 78 GB at 16 slots).
+#: The slots a Mac is offered: clamp(1 + floor((0.70 * RAM - footprint at one slot) / price of a slot), 1, 64).
+MAC_SLOT_GB = 0.41
+MAC_SLOT_CTX = 8192            # the context the 0.41 GB was measured at; a longer one adds its own K/V (kv_gib) per slot
+MAC_SLOT_SAFETY = 1.15         # the 2.7x-of-kv_gib price gave 4.14 GB at 128K where QA-MAC measured 4.57 (78 GB at 16 slots, 9.5 at one): 15 % over keeps the rule's total at the measured point above the measurement
+MAC_RAM_SHARE = 0.70
+MAC_SLOTS_MIN = 1
+MAC_SLOTS_MAX = 64
+
+
+def mac_slot_gb(ctx: int | None = None, kv: str | None = None) -> float:
+    """What one batch slot costs on a Mac (GB): the measured 0.41 at 8K, scaled with the Control's own K/V price of the context (kv_gib(ctx) / kv_gib(8K)).  The engine's slot is about 2.7 times kv_gib (its prompt workspace and
+    state grow with the context too): QA-MAC measured Compact at 128K, int8, 4.6 GB a slot (this gives 4.1); adding kv_gib once (the first rule) gave 1.9 and let a 64-slot start run past 100 GB."""
+    c = int(ctx or DEFAULT_CONTEXT)
+    return MAC_SLOT_GB * MAC_SLOT_SAFETY * max(1.0, kv_gib(c, kv=kv) / kv_gib(MAC_SLOT_CTX, kv=kv))
+
+
+def mac_footprint_gb(model_gb: float, slots: int = 1, ctx: int | None = None, kv: str | None = None) -> float:
+    """The engine's footprint with N batch slots (GB): the model's installed size, the work memory and the slots."""
+    return float(model_gb) + WORK_GIB * GIB_TO_GB + max(1, int(slots)) * mac_slot_gb(ctx, kv)
+
+
+def mac_slots_max(ram_gb: float | None, model_gb: float | None, ctx: int | None = None, kv: str | None = None) -> int | None:
+    """The most batch slots a Mac with ram_gb of memory holds: clamp(1 + floor((0.70 * RAM - footprint at one slot) / price of a slot), 1, 64).  None where the memory or the model's size is not known."""
+    try:
+        ram, model = float(ram_gb or 0.0), float(model_gb or 0.0)
+    except (TypeError, ValueError):
+        return None
+    if ram <= 0 or model <= 0:
+        return None
+    spare = MAC_RAM_SHARE * ram - mac_footprint_gb(model, 1, ctx, kv)
+    return max(MAC_SLOTS_MIN, min(MAC_SLOTS_MAX, 1 + int(spare // mac_slot_gb(ctx, kv))))
+
+
 def build_for_pool(pool_gib: float | None, ctx: int | None = None, metal: bool = False, *, gpu_cap_gib: float | None = None, ple_on_ssd: bool = False) -> str:
     """The build of a unified-memory pool (Mac, DGX Spark, Strix Halo): the largest whose model plus its PLE table (Q4, unless read from SSD) plus the work and K/V memory fit what the pool keeps
     after UMA_RESERVE_GIB (or `strix_card_budget_gib` when `--probe-cap` measured a Windows iGPU allocation cap).  `metal`: the Mac's .strata tiers (metal_pool_gib: the PLE table is read from the disk)."""

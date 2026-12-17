@@ -823,7 +823,19 @@ def parallel_flag_conflicts(cfg: dict) -> bool:
     return ("--batch" in args or "--slots" in args) and not cfg.get("split_engine_note")
 
 
-def parallel_args(cfg: dict, args: list[str]) -> list[str]:
+def mac_parallel_cap(cfg: dict, args: list[str], *, ram_gb: float | None = None, platform_name: str | None = None) -> int | None:
+    """The batch slots this Mac's memory holds for a Qwen4 start on Metal, whatever the engine's switches or the package's window (the W=64 engine with the switch off already holds 43 GB at 8 slots at 128K): the RAM rule of
+    qwen4_fit.mac_slots_max (1 to 64, the Control's own price of a slot at this start's context and K/V format).  None when it is not a Qwen4 start on a Mac or the memory / the model's size is not known."""
+    try:
+        from strata_control import qwen4_family
+        if not qwen4_family.mac_qwen4_start(cfg, platform_name=platform_name):
+            return None
+        return qwen4_family.mac_slots_max(cfg, args, ram_gb=ram_gb)
+    except Exception:                                        # noqa: BLE001 - a rule that fails changes nothing
+        return None
+
+
+def parallel_args(cfg: dict, args: list[str], *, ram_gb: float | None = None, platform_name: str | None = None) -> list[str]:
     """#465 (opt-in): "parallel": N in the config - up to N requests decode together in the engine's batch slots
     (--batch N); more wait their turn.  1 or absent: one request at a time, as before.  A value the engine cannot use
     is said and passed on: the engine warns and adjusts (recommend, never force)."""
@@ -856,6 +868,21 @@ def parallel_args(cfg: dict, args: list[str]) -> list[str]:
     # not a limit there: the engine says how many slots it runs, INFO batch_slots)
     kqp_par = os.environ.get("STRATA_KQP_PARALLEL", "0") not in ("", "0")
     eff_max = 64 if kqp_par else PARALLEL_MAX
+    mac_cap = mac_parallel_cap(cfg, args, ram_gb=ram_gb, platform_name=platform_name)
+    if mac_cap is not None:                                  # a Qwen4 start on a Mac: the RAM rule always wins, whatever the engine's switches or the package's window (a slot costs several GB at a long context: 8 of them do not fit a 36 GB Mac); coordinator 2026-12-17
+        waved = "--batch-mtp" in args or os.environ.get("STRATA_BATCH_MTP", "0") not in ("", "0")      # per-chat MTP waves more requests through the window: the old line says nothing then either
+        limit = mac_cap if waved else min(mac_cap, eff_max)                                         # the engine's own window runs eff_max rows at most (the cap alone never lifts it)
+        if n > limit:                                        # (it only lowers the count; ONE line, naming the lower of the two)
+            if mac_cap < eff_max or waved:
+                print(f'[strata] "parallel": {n} - this Mac\'s memory holds about {mac_cap} requests together with this model (70 % of it); it will use '
+                      f"{limit}", flush=True)
+            else:
+                print(f'[strata] "parallel": {n} - the engine runs at most {eff_max} requests together; it will use '
+                      f"{eff_max}", flush=True)
+            n = limit
+        if n <= 1:
+            return []                                        # one request at a time: no slots
+        return ["--batch", str(n)]
     if (n > eff_max and "--batch-mtp" not in args and os.environ.get("STRATA_BATCH_MTP", "0") in ("", "0")
             and not layer_split_of(cfg)):
         print(f'[strata] "parallel": {n} - the engine runs at most {eff_max} requests together; it will use '

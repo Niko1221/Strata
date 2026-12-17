@@ -735,6 +735,61 @@ def engine_has(feature: str, components=None) -> bool:
         return False
 
 
+#: ---- a Mac's parallel chats are capped by its memory (KQP-MAC / QA-MAC 2026-12-17, m1002, int8 K/V): the slot price and the rule are qwen4_fit.mac_slots_max; every Qwen4 start on Metal gets the cap.
+def mac_qwen4_start(cfg=None, *, platform_name: str | None = None) -> bool:
+    """A Qwen4 start on the Metal engine of a Mac (the model the slot price was measured on)."""
+    if (platform_name or sys.platform) != "darwin" or not isinstance(cfg, dict):
+        return False
+    if str(cfg.get("backend") or "").strip().lower() != "metal":
+        return False
+    ref = cfg.get("exe")
+    return cfg.get("arch") == ARCH or (isinstance(ref, str) and ref.startswith(f"component:{COMPONENT}"))
+
+
+def mac_model_gb(cfg=None, args=None) -> float | None:
+    """The installed size (GB) of what a Qwen4 Mac start keeps in memory: the model file its arguments name (the GGUF's trunk view or the converted tier), else the build's pinned size, plus the draft layer when --mtp is on; None when the build is not known."""
+    a = [str(x) for x in (args if args is not None else (cfg or {}).get("args") or [])]
+    build = build_of_config(cfg, a)
+    n = None
+    if build in BUILDS:
+        n = mac_build_bytes(build)                           # a .strata tier on a Mac: `--native <Tier>.gguf` is only the converted dense half (a few GB); its experts are mapped from the .strata: the pinned size counts both (QA-MAC 2026-12-17: the file size priced Compact at 5 GB, 4 slots at 36 GB)
+    else:
+        path = model_arg(a)
+        try:
+            if path and Path(path).is_file():
+                n = Path(path).stat().st_size                # a GGUF quant: the file (its trunk view) is what the engine maps
+        except OSError:
+            n = None
+        if n is None:
+            n = mac_build_bytes(build)
+    if not n:
+        return None
+    return n / 1e9 + (qwen4_fit.MTP_BYTES / 1e9 if "--mtp" in a else 0.0)
+
+
+def mac_build_bytes(build) -> int | None:
+    """The bytes a build keeps in a Mac's memory (the pinned sizes): a .strata tier = its experts + the converted dense GGUF (metal_pool_gib without its K/V and work memory), a GGUF quant = its trunk view; None for an unknown build."""
+    if build in BUILDS:
+        return qwen4_fit.BUILD_BYTES[build] - qwen4_fit.STRATA_TRUNK_BYTES + qwen4_fit.METAL_DENSE_BYTES[build]
+    if build in GGUF_QUANTS:
+        return GGUF_QUANTS[build].get("trunk_view") or GGUF_QUANTS[build]["shard1"][1]
+    return None
+
+
+def mac_slots_max(cfg=None, args=None, *, ram_gb: float | None = None) -> int | None:
+    """The batch slots this Mac holds (qwen4_fit.mac_slots_max: 1 to 64, None when the memory or the model is not known), from its memory (mac_fit.mac_info) and this start's model, context and K/V format."""
+    a = [str(x) for x in (args if args is not None else (cfg or {}).get("args") or [])]
+    if ram_gb is None:
+        try:
+            from strata_control import mac_fit
+            ram_gb = mac_fit.mac_info().get("ram_gb")
+        except Exception:                                    # noqa: BLE001
+            ram_gb = None
+    ctx = int(a[a.index("--max-context") + 1]) if "--max-context" in a and a.index("--max-context") + 1 < len(a) and a[a.index("--max-context") + 1].isdigit() else None
+    kv = a[a.index("--kv") + 1] if "--kv" in a and a.index("--kv") + 1 < len(a) else KV_DEFAULT["gguf"]
+    return qwen4_fit.mac_slots_max(ram_gb, mac_model_gb(cfg, a), ctx, kv)
+
+
 #: Opt-in Strix Halo (HIP `gfx1151` integrated) switch: OFF by default (unset = byte-identical behavior everywhere).
 HALO_Q4_ENV = "STRATA_HALO_Q4"
 STRIX_HALO_ARCH = "gfx1151"
