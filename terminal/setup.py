@@ -13695,7 +13695,51 @@ def qwen4_main_vision(paths: dict, vision_strata: Path | None) -> bool:
 def qwen4_main_gguf_current(gguf: Path, strata: Path, ple: Path) -> bool:
     """Is the converted dense GGUF of a tier on the main route made from THIS .strata file (its size and a digest of its ends, prepared_files.current: not the order of two file times) and not older than the PLE table?
     A conversion of another .strata (v2 -> v3, a file put back by hand with an old time) is never taken for current."""
-    return prepared_files.current(gguf, strata, "qwen4_main_gguf") and qwen4_fresh(gguf, ple)
+    return (prepared_files.current(gguf, strata, "qwen4_main_gguf") and qwen4_fresh(gguf, ple)
+            and qwen4_gguf_names_this_strata(gguf, strata))
+
+
+def gguf_strata_experts_path(gguf: Path, scan_bytes: int = 192 << 20) -> str | None:
+    """The path the converted dense GGUF names for its experts (`qwen4exp.strata_experts`, the .strata it was made from): read from the GGUF header, which holds it as a length-prefixed string after the
+    key. None when the key is not found (an older conversion, a file that cannot be read): nothing is judged then."""
+    key = b"qwen4exp.strata_experts"
+    try:
+        with open(gguf, "rb") as f:
+            head = b""
+            read = 0
+            while read < scan_bytes:
+                chunk = f.read(8 << 20)
+                if not chunk:
+                    return None
+                head += chunk
+                read += len(chunk)
+                at = head.find(key)
+                if at >= 0:
+                    p = at + len(key)
+                    if len(head) < p + 12 + 4096:
+                        head += f.read(8192)
+                    vtype = int.from_bytes(head[p:p + 4], "little")
+                    n = int.from_bytes(head[p + 4:p + 12], "little")
+                    if vtype != 8 or not 0 < n < 8192:
+                        return None
+                    return head[p + 12:p + 12 + n].decode("utf-8", "replace")
+                head = head[-len(key):]
+    except OSError:
+        return None
+    return None
+
+
+def qwen4_gguf_names_this_strata(gguf: Path, strata: Path) -> bool:
+    """The converted dense GGUF and the engine pack name the .strata by ABSOLUTE path. When the models folder moves (a copy to another drive, the folder chosen in Settings, hard links in a new folder) the
+    prepared files still point at the old place and the engine fails with "Failed to open .strata file" (QA0234 QA-WIN-NV). A GGUF that names another path than the .strata used now is made again
+    (30 seconds, no download), also when the old file still exists: the engine would read that one. Unreadable or no key: judged current, as before."""
+    named = gguf_strata_experts_path(gguf)
+    if not named:
+        return True
+    try:
+        return os.path.normcase(os.path.abspath(named)) == os.path.normcase(os.path.abspath(str(strata)))
+    except (OSError, ValueError):
+        return True
 
 
 def qwen4_main_prepare(
