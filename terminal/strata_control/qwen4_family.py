@@ -597,7 +597,9 @@ PARALLEL_FLAGS = ("--parallel", "--batch", "--slots")      # the engine's spelli
 #: offered (the install brings the current one).  None would hide them on every Mac.
 METAL_KQ_ENGINE = "0.1.81"
 ENGINE_FEATURE_MIN = {"parallel": "0.1.75", "ram_reserve": "0.1.75", "context_1m": "0.1.75", "vision": "0.1.75", "metal_q5_q8": "0.1.74.1", "gsq_rco": "0.1.76", "exact_defaults": "0.1.76",
-                      "gsq_kq": "0.1.81", "metal_kquants": METAL_KQ_ENGINE, "rtx30_exact": "0.1.83", "hip_linux_kv_grow": "0.1.84"}
+                      "gsq_kq": "0.1.81", "metal_kquants": METAL_KQ_ENGINE, "rtx30_exact": "0.1.83", "hip_linux_kv_grow": "0.1.84", "metal_kqp": "0.1.84"}
+#: metal_kqp: the Mac engine of 0.2.34 (components 0.1.84) is the first with STRATA_KQP_METAL (joint multi-slot prefill, the wide verify / batch window of a W>=16 build); the Control turns it on by default only with that engine AND a package
+#: whose BUILD.json / manifest says "verify_max_t" >= KQP_METAL_MIN_WINDOW (kqp_metal_engine_ready).
 #: hip_linux_kv_grow: the engine of 0.2.34 (components 0.1.84) is the first with the Linux HIP elastic K/V grow order; the Control adds --kv-grow on the Linux hip main route (hip_linux_main_kv_grow) only from here on.
 #: rtx30_exact: the engine of 0.2.33 (components 0.1.83) is the first one with the RTX 30 (sm_86) switches (STRATA_RTX30_Q4_EXACT); an older engine ignores the name, so the Control adds it only from here on.
 #: gsq_kq: the kquants (KQ_BUILDS) run on the engine of 0.2.32 (components 0.1.81) or newer: its Q2_K / Q3_K / Q2_0 expert pairs on CUDA, HIP and SYCL are the ones the kquants were tested with (an older engine is not offered them).
@@ -735,7 +737,42 @@ def engine_has(feature: str, components=None) -> bool:
         return False
 
 
-#: ---- a Mac's parallel chats are capped by its memory (KQP-MAC / QA-MAC 2026-12-17, m1002, int8 K/V): the slot price and the rule are qwen4_fit.mac_slots_max; every Qwen4 start on Metal gets the cap.
+#: ---- STRATA_KQP_METAL on by default on a Mac (owner 2026-12-17; KQP-MAC, M5, W=64 build, GSQ-RCO-Q4_K_S, Control server, 251 + 128 tokens: off --parallel 8 -> on --parallel 64: C16 x1.27, C64 x1.89, C64 TTFT 18.0 -> 4.3 s;
+#: ids equal off / on; footprint 26 -> 49 GB).  Qwen4 starts on the Metal engine only (the measured model); the person's own value of the name (the environment or the config's env, 0 included) always wins.
+KQP_METAL_ENV = "STRATA_KQP_METAL"
+KQP_METAL_MIN_WINDOW = 64            # the package's compiled verify / batch window (BUILD.json "verify_max_t", engine/metal/CMakeLists.txt STRATA_WINDOW_MAX_T); the release packages are 8
+KQP_METAL_OFF_WORDS = ("", "0", "false", "off", "no")
+
+
+def engine_verify_max_t(components=None) -> int:
+    """The compiled verify / batch window of the newest installed q4_lite engine: "verify_max_t" in its manifest, else in the BUILD.json beside its binary.  0 when neither says (a build without the key is W=8)."""
+    try:
+        from strata_control import shape_engine
+        have = shape_engine.installed(SHAPE, components)
+        if not have:
+            return 0
+        newest = have[-1]
+        value = (getattr(newest, "raw", None) or {}).get("verify_max_t")
+        if value is None:
+            value = json.loads((Path(newest.root) / "BUILD.json").read_text(encoding="utf-8-sig")).get("verify_max_t")
+        return max(0, int(value))
+    except Exception:                                        # noqa: BLE001 - not readable: not wide
+        return 0
+
+
+def kqp_metal_engine_ready(components=None) -> bool:
+    """Does the installed Mac engine have STRATA_KQP_METAL's wide path: its version (ENGINE_FEATURE_MIN["metal_kqp"]) AND a window of KQP_METAL_MIN_WINDOW or more (engine_verify_max_t)?"""
+    return engine_has("metal_kqp", components) and engine_verify_max_t(components) >= KQP_METAL_MIN_WINDOW
+
+
+def kqp_metal_person_value(cfg=None, env: dict | None = None) -> str | None:
+    """The person's own STRATA_KQP_METAL: the config's env (it overrides the process's in the engine's start), else the process environment; None when neither names it."""
+    ce = (cfg or {}).get("env") if isinstance((cfg or {}).get("env"), dict) else {}
+    have = os.environ if env is None else env
+    value = ce.get(KQP_METAL_ENV, have.get(KQP_METAL_ENV))
+    return None if value is None else str(value)
+
+
 def mac_qwen4_start(cfg=None, *, platform_name: str | None = None) -> bool:
     """A Qwen4 start on the Metal engine of a Mac (the model the slot price was measured on)."""
     if (platform_name or sys.platform) != "darwin" or not isinstance(cfg, dict):
@@ -744,6 +781,24 @@ def mac_qwen4_start(cfg=None, *, platform_name: str | None = None) -> bool:
         return False
     ref = cfg.get("exe")
     return cfg.get("arch") == ARCH or (isinstance(ref, str) and ref.startswith(f"component:{COMPONENT}"))
+
+
+def kqp_metal_state(cfg=None, *, env: dict | None = None, components=None, platform_name: str | None = None) -> str:
+    """"off" (not a Qwen4 Mac start, or the person said 0), "person" (the person said 1: their value is passed as it is), "default" (unset, and the engine has the feature AND a wide window: the Control sets it), "unset" (nothing sets it)."""
+    if not mac_qwen4_start(cfg, platform_name=platform_name):
+        return "off"
+    value = kqp_metal_person_value(cfg, env)
+    if value is not None:
+        return "off" if value.strip().lower() in KQP_METAL_OFF_WORDS else "person"
+    return "default" if kqp_metal_engine_ready(components) else "unset"
+
+
+def kqp_metal_default_env(cfg=None, *, env: dict | None = None, components=None, platform_name: str | None = None) -> dict[str, str]:
+    """{STRATA_KQP_METAL: "1"} for a Qwen4 Mac start whose engine has it and a wide window, the person naming nothing; {} otherwise.  Never raises."""
+    try:
+        return {KQP_METAL_ENV: "1"} if kqp_metal_state(cfg, env=env, components=components, platform_name=platform_name) == "default" else {}
+    except Exception:                                        # noqa: BLE001
+        return {}
 
 
 def mac_model_gb(cfg=None, args=None) -> float | None:

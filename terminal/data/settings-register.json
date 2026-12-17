@@ -832,7 +832,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 2385,
+     "line": 2395,
      "value": "\"1\""
     }
    ],
@@ -995,7 +995,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 2386,
+     "line": 2396,
      "value": "\"copy\""
     }
    ],
@@ -5869,7 +5869,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4981,
+     "line": 4991,
      "value": "\"1\""
     }
    ],
@@ -6494,7 +6494,7 @@
    "launch_reads": [
     {
      "file": "terminal/setup.py",
-     "line": 9739
+     "line": 9749
     }
    ],
    "doc_mentions": [
@@ -11268,7 +11268,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4984,
+     "line": 4994,
      "value": "\"1\""
     }
    ],
@@ -12955,7 +12955,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4980,
+     "line": 4990,
      "value": "\"1\""
     }
    ],
@@ -13152,7 +13152,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4980,
+     "line": 4990,
      "value": "\"1\""
     }
    ],
@@ -13297,7 +13297,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4980,
+     "line": 4990,
      "value": "\"1\""
     }
    ],
@@ -13477,7 +13477,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4980,
+     "line": 4990,
      "value": "\"2\""
     }
    ],
@@ -13682,7 +13682,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4984,
+     "line": 4994,
      "value": "\"1\""
     }
    ],
@@ -38593,9 +38593,9 @@
    "since": null,
    "last_commit": "185ac0c0da",
    "last_date": "2026-12-16",
-   "status": "opt-in",
-   "owner": "metal",
-   "note": "Opt-in Apple Metal M-series kquant MoE (moe_hprep + NE=1..8 grouped dispatch + wide 16-row / 64-slot batching); OFF by default",
+   "status": "default",
+   "owner": "kqp-default",
+   "note": "On by default for a Qwen4 start on the Metal engine of a Mac (the Control sets STRATA_KQP_METAL=1; the engine itself reads it as off unless set): the installed engine is 0.1.84 or newer AND its BUILD.json / manifest says verify_max_t >= 64 (a W=8 package stays off). The person's value wins, 0 too. Turns on the joint multi-slot prefill (coalesce 64) and lets the Control's parallel count go past 8, up to what the Mac's memory holds (qwen4_fit.mac_slots_max; the RAM cap itself applies to every Qwen4 start on Metal, whatever this switch says). M5 GSQ, Control server: C16 x1.27, C64 x1.89, ids equal off/on.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -44087,7 +44087,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4984,
+     "line": 4994,
      "value": "\"1\""
     }
    ],
@@ -47538,7 +47538,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 15471,
+     "line": 15600,
      "value": "\"1\" if stream else \"0\""
     }
    ],
@@ -48254,7 +48254,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 5269,
+     "line": 5279,
      "value": "\"1\""
     }
    ],
@@ -48502,7 +48502,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4983,
+     "line": 4993,
      "value": "\"1\""
     }
    ],
@@ -52421,7 +52421,7 @@
    "launch_reads": [
     {
      "file": "terminal/setup.py",
-     "line": 9738
+     "line": 9748
     }
    ],
    "doc_mentions": [
@@ -54020,7 +54020,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 2383,
+     "line": 2393,
      "value": "\"1\""
     }
    ],
@@ -54174,7 +54174,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 2382,
+     "line": 2392,
      "value": "\"1\""
     }
    ],
@@ -54260,7 +54260,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 2384,
+     "line": 2394,
      "value": "\"0.0\""
     }
    ],
@@ -57034,7 +57034,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4981,
+     "line": 4991,
      "value": "\"1\""
     }
    ],
@@ -59809,7 +59809,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4985,
+     "line": 4995,
      "value": "\"1\""
     }
    ],
@@ -69552,7 +69552,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4983,
+     "line": 4993,
      "value": "\"1\""
     }
    ],
@@ -69860,7 +69860,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4983,
+     "line": 4993,
      "value": "\"1\""
     }
    ],
@@ -70145,7 +70145,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4985,
+     "line": 4995,
      "value": "\"1\""
     }
    ],
@@ -76950,7 +76950,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4555,
+     "line": 4565,
      "value": "base.get(\"ramKeep\""
     }
    ],
@@ -78357,7 +78357,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 9713,
+     "line": 9723,
      "value": "6"
     },
     {
@@ -78448,7 +78448,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 8100,
+     "line": 8110,
      "value": "frozenset({\"0\""
     }
    ],
@@ -79307,12 +79307,12 @@
     },
     {
      "file": "terminal/setup.py",
-     "line": 2426,
+     "line": 2436,
      "value": "7"
     },
     {
      "file": "terminal/setup.py",
-     "line": 5270,
+     "line": 5280,
      "value": "\"0\""
     },
     {
@@ -81903,7 +81903,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4985,
+     "line": 4995,
      "value": "\"1\""
     }
    ],
@@ -83799,7 +83799,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 13088,
+     "line": 13137,
      "value": "1"
     }
    ],
@@ -89850,7 +89850,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4984,
+     "line": 4994,
      "value": "\"1\""
     }
    ],

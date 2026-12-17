@@ -644,6 +644,21 @@ def with_rtx30_exact_env(cfg: dict, args: list, env: dict, *, cards=None, compon
     return env
 
 
+KQP_METAL_NOTE = "this Mac runs the engine's joint multi-slot prefill and wide batch window by default (STRATA_KQP_METAL=1; the same answers, many chats at once faster); set STRATA_KQP_METAL=0 in the config's env (or the environment) to turn it off"
+
+
+def with_kqp_metal_env(cfg: dict, args: list, env: dict, *, components=None, platform_name: str | None = None, announce: bool = True) -> dict:
+    """env for a Qwen4 start on a Mac (Metal): STRATA_KQP_METAL=1 (qwen4_family.kqp_metal_default_env) when the installed engine has it AND was built with a wide window (BUILD.json verify_max_t >= 64).
+    Called after the config's own env went into env: the name there (the shell or the config, 0 too) is the person's and is left alone.  Nothing for another backend or platform, or an older / narrow engine."""
+    from strata_control import qwen4_family
+    add = qwen4_family.kqp_metal_default_env(cfg, env=env, components=components, platform_name=platform_name)
+    if add:
+        if announce:
+            print(f"[strata] Qwen4-35B-A3B: {KQP_METAL_NOTE}", flush=True)
+        env.update(add)
+    return env
+
+
 SLOT_KV_ENV = "STRATA_SLOT_KV_ELASTIC"
 SLOT_KV_ENV_NAMES = (SLOT_KV_ENV, "STRATA_SHARED_KV_POOL")
 
