@@ -51,6 +51,9 @@ struct ConversationCheckpoint {
     // STRATA_CKPT_VRAM_SLOTS: the tag of the device copy of `gdn` (0: none).  Set by conversation_checkpoint_save, the
     // only writer of a checkpoint's GDN bytes besides a whole copy (which keeps them equal, so it keeps the tag).
     uint64_t dev_tag = 0;
+    // STRATA_CKPT_GDN_BF16=1 (opt-in): `gdn` holds packed BF16 (z.gdn / 2 bytes) instead of FP32, halving host
+    // checkpoint RAM footprint (62.8 MiB -> 31.4 MiB per checkpoint on q4_lite).
+    bool gdn_bf16 = false;
     // A shared-prefix pin (the request key pin=N): this checkpoint is the read-only prefix many suffix queries branch
     // from, so retention never evicts it (conv_cache.hpp) and a parked conversation holding it stays parked.  A run-time
     // mark only: it is not in the session file, a request that pins the same prefix again sets it.

@@ -175,7 +175,9 @@ bool conversation_checkpoint_validate(const ConversationCheckpoint& c, const Ses
     ConversationStateSizes z;
     if (!checkpoint_targets(ss, g, c.ids.size(), z, error)) return false;
     const size_t layers = owned_qsa(ss);
-    if (c.gdn.size() != z.gdn || c.ple.size() != (ss.ple_hist ? z.ple : 0) ||
+    const size_t want_gdn = c.gdn_bf16 ? (z.gdn / 2) : z.gdn;
+    if (c.gdn.size() != want_gdn || (c.gdn_bf16 && (z.gdn % 4) != 0) ||
+        c.ple.size() != (ss.ple_hist ? z.ple : 0) ||
         c.tails.size() != layers * z.tail || c.dead.size() != layers * z.dead ||
         c.block_pos.size() != layers * z.block_pos || !image_keys(c.imgs, c.ids.size()))
         return fail(error, "invalid checkpoint running-state payload");
@@ -302,6 +304,31 @@ void join_locked(CkptAsync& a, const void* only) {
         if (e != cudaSuccess) std::fprintf(stderr, "strata: STRATA_CKPT_ASYNC: a checkpoint copy failed (%s)\n", cudaGetErrorString(e));
     }
 }
+bool ckpt_gdn_bf16_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_CKPT_GDN_BF16");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return on;
+}
+struct Bf16Bounce {
+    std::mutex mu;
+    std::vector<uint32_t> f32;
+};
+Bf16Bounce& bf16_bounce() { static Bf16Bounce b; return b; }
+void pack_f32_to_bf16(const uint32_t* src, uint16_t* dst, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t u = src[i];
+        if ((u & 0x7f800000u) == 0x7f800000u) {
+            dst[i] = (uint16_t) ((u >> 16) | ((u & 0xffffu) ? 1u : 0u));
+        } else {
+            dst[i] = (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+        }
+    }
+}
+void unpack_bf16_to_f32(const uint16_t* src, uint32_t* dst, size_t n) {
+    for (size_t i = 0; i < n; ++i) dst[i] = (uint32_t) src[i] << 16;
+}
 }  // namespace
 
 void conversation_checkpoint_test_hook(void (*hook)(int point)) { ckpt_test_hook.store(hook, std::memory_order_release); }
@@ -330,16 +357,27 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
     if (!checkpoint_targets(ss, g, c.ids.size(), z, error)) return false;
     if (!prepare_deferred(&ss, nullptr, error)) return false;
     const size_t layers = owned_qsa(ss);
+    const bool use_bf16 = ckpt_gdn_bf16_on() && z.gdn > 0 && (z.gdn % 4) == 0;
+    const size_t want_gdn = use_bf16 ? (z.gdn / 2) : z.gdn;
+    c.gdn_bf16 = use_bf16;
     static const bool atr = std::getenv("STRATA_PARK_TRACE") != nullptr;
-    const bool ready = c.gdn.size() == z.gdn;   // (a pooled checkpoint's pages are in; a fresh vector faults them all)
+    const bool ready = c.gdn.size() == want_gdn;   // (a pooled checkpoint's pages are in; a fresh vector faults them all)
     const auto r0 = std::chrono::steady_clock::now();
     const long rf0 = atr ? conversation_trace::thread_minflt() : 0;
-    c.gdn.resize(z.gdn); c.ple.resize(ss.ple_hist ? z.ple : 0);
+    c.gdn.resize(want_gdn); c.ple.resize(ss.ple_hist ? z.ple : 0);
     c.tails.resize(layers * z.tail); c.dead.resize(layers * z.dead); c.block_pos.resize(layers * z.block_pos);
-    if (atr) std::fprintf(stderr, "strata parktrace: save vectors %s, resize %.2f ms, %ld faults, gdn %zu MB at %p (%s)\n", ready ? "ready" : "fresh",
+    if (atr) std::fprintf(stderr, "strata parktrace: save vectors %s, resize %.2f ms, %ld faults, gdn %zu MB%s at %p (%s)\n", ready ? "ready" : "fresh",
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - r0).count(),
-        conversation_trace::thread_minflt() - rf0, c.gdn.size() >> 20, (const void*) c.gdn.data(), conversation_trace::where(c.gdn.data()));
-    if (ckpt_async_on() && c.gdn.size() >= ((size_t) 1 << 20)) {
+        conversation_trace::thread_minflt() - rf0, c.gdn.size() >> 20, use_bf16 ? " (bf16)" : "", (const void*) c.gdn.data(), conversation_trace::where(c.gdn.data()));
+    if (use_bf16) {
+        c.dev_tag = 0;
+        Bf16Bounce& bb = bf16_bounce();
+        std::lock_guard<std::mutex> lk(bb.mu);
+        const size_t nf = z.gdn / 4;
+        if (bb.f32.size() < nf) bb.f32.resize(nf);
+        if (!copy(bb.f32.data(), ss.gdn_state, z.gdn, error)) return false;
+        pack_f32_to_bf16(bb.f32.data(), reinterpret_cast<uint16_t*>(c.gdn.data()), nf);
+    } else if (ckpt_async_on() && c.gdn.size() >= ((size_t) 1 << 20)) {
         CkptAsync& a = ckpt_async();
         // #6075: one owner from here to the launch.  The staging buffer, its pinned twin, the stream and the VRAM slots
         // are one set for the process, and a layer split saves its stages' parts on several threads: a save that resized
@@ -408,7 +446,7 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
             staged = true;
         }
     }
-    if (!staged && !copy(c.gdn.data(), ss.gdn_state, c.gdn.size(), error)) return false;
+    if (!use_bf16 && !staged && !copy(c.gdn.data(), ss.gdn_state, c.gdn.size(), error)) return false;
     const auto s0 = std::chrono::steady_clock::now();
     const bool ok = [&] {
         // STRATA_CKPT_GATHER=1: the small vectors through one device gather and one copy (else one copy each)
@@ -469,7 +507,16 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
     }
     if (!from_slot) {
         conversation_checkpoint_join(c.gdn.data());
-        if (!copy(ss.gdn_state, c.gdn.data(), c.gdn.size(), error)) return false;
+        if (c.gdn_bf16) {
+            Bf16Bounce& bb = bf16_bounce();
+            std::lock_guard<std::mutex> lk(bb.mu);
+            const size_t nf = z.gdn / 4;
+            if (bb.f32.size() < nf) bb.f32.resize(nf);
+            unpack_bf16_to_f32(reinterpret_cast<const uint16_t*>(c.gdn.data()), bb.f32.data(), nf);
+            if (!copy(ss.gdn_state, bb.f32.data(), z.gdn, error)) return false;
+        } else {
+            if (!copy(ss.gdn_state, c.gdn.data(), c.gdn.size(), error)) return false;
+        }
     }
     if (!copy(ss.ple_hist, c.ple.data(), c.ple.size(), error)) return false;
     for (size_t j = 0; j < owned_qsa(ss); ++j) {
