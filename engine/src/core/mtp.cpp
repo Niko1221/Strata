@@ -2219,7 +2219,10 @@ bool finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char*
 }
 }  // namespace
 
+static_assert(strata::kernels::kQsaAttnMaxSlots < strata::core::kMtpGraphT, "the drafter graph arrays must cover every window width the KQP switches allow");
+
 bool MtpDrafter::capture_prefill(int T, std::string& err) {
+    if (T < 1 || T >= kMtpGraphT) { err = "mtp: prefill window out of range"; return false; }
     if (prefill_exec_[T]) return true;
     using namespace strata::kernels;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
@@ -2231,6 +2234,7 @@ bool MtpDrafter::capture_prefill(int T, std::string& err) {
 }
 
 bool MtpDrafter::capture_prefill_dev(int T, std::string& err) {
+    if (T < 1 || T >= kMtpGraphT) { err = "mtp: prefill window out of range"; return false; }
     if (prefill_dev_exec_[T]) return true;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
     const bool ok = record_forward(T, -1, cs_, err);   // K/V only, rows [0, T); tok_/step_/pos_ filled before launch
@@ -2355,6 +2359,7 @@ bool MtpDrafter::record_step_body(int j, bool coupled, cudaStream_t cs, std::str
 }
 
 bool MtpDrafter::capture_round(int T, bool coupled, int tier, std::string& err) {
+    if (T < 1 || T >= kMtpGraphT || tier < 0 || tier > 1) { err = "mtp: round window out of range"; return false; }
     cudaGraphExec_t& exec = coupled ? round_exec_c_[tier][T] : round_exec_[tier][T];
     if (exec) return true;
     g_mp.init();   // (its allocation before the capture)
@@ -2376,6 +2381,7 @@ bool MtpDrafter::capture_round(int T, bool coupled, int tier, std::string& err) 
 // Chain step j (1..max_t-2): one row at the cell staged in step row `max_t + j - 1`, from the previous step's
 // residual and token (left in Rin_[0] / tok_[0] by mtp_select); draft j and its probability to the mapped outputs.
 bool MtpDrafter::capture_step(int j, bool coupled, int tier, std::string& err) {
+    if (j < 1 || j >= kMtpGraphT || tier < 0 || tier > 1) { err = "mtp: step out of range"; return false; }
     cudaGraphExec_t& exec = coupled ? step_exec_c_[tier][j] : step_exec_[tier][j];
     if (exec) return true;
     g_mp.init();
