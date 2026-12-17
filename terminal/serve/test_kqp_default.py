@@ -275,6 +275,67 @@ class TestParallelArgs(CleanEnv):
             self.assertIn("at most 64", said)
 
 
+class TestMessageMatchesSlots(CleanEnv):
+    """The number a person reads (the server's line and the Terminal's launch notice) is the number of requests the engine runs together, whether KQP is on by rule, set by the
+    person or off (16 / 32 / 64 / 8).  0.2.34 X4 QA (RTX 5070, a fixed W=128 package, STRATA_KQP_PARALLEL=1): the launch notice said "keeps 8" while the engine made 16 slot sessions."""
+    RTX5070 = {"arch": "sm_120", "mib": 12227, "name": "NVIDIA GeForce RTX 5070"}
+
+    def plan(self, cfg, cards, window=128, fix=1):
+        with pc(list(cards), window, fix=fix), mock.patch.object(kd, "verify_max_t", return_value=window):
+            return engines.parallel_plan(cfg, list(cfg.get("args") or []), cfg["parallel"])
+
+    def said(self, line):
+        import re
+        m = re.search(r"at most (\d+) requests together; it will use (\d+)", line)
+        if m:
+            self.assertEqual(m.group(1), m.group(2), line)
+            return int(m.group(2))
+        m = re.search(r"runs at most (\d+) requests together with the wide windows .*it will use (\d+)", line)
+        self.assertIsNotNone(m, line)
+        self.assertEqual(m.group(1), m.group(2), line)
+        return int(m.group(2))
+
+    def test_the_kqp_default_line_is_the_batch_and_the_slots(self):
+        for card, n, want in ((RTX3090, 48, 32), (RTX3090, 33, 32), (self.RTX5070, 64, 32), (A6000, 90, 64), (RTX5090, 65, 64)):
+            batch, slots, line = self.plan(cfg_cuda(parallel=n), [card])
+            self.assertEqual((batch, slots), (want, want), (card["name"], n))
+            self.assertEqual(self.said(line), want, (card["name"], n))
+        for card, n in ((RTX3090, 32), (self.RTX5070, 16), (A6000, 64)):
+            self.assertEqual(self.plan(cfg_cuda(parallel=n), [card]), (n, n, ""), (card["name"], n))
+
+    def test_the_persons_switch_line_says_64(self):
+        os.environ["STRATA_KQP_PARALLEL"] = "1"
+        for n in (16, 48, 64):
+            self.assertEqual(self.plan(cfg_cuda(parallel=n), [self.RTX5070]), (n, n, ""), n)    # the QA case: 16 run, nothing said
+        batch, slots, line = self.plan(cfg_cuda(parallel=80), [self.RTX5070])
+        self.assertEqual((slots, self.said(line)), (64, 64))
+
+    def test_kqp_off_lines_say_what_the_engine_runs(self):
+        for window, fix, n, want in ((128, None, 20, 16), (128, None, 48, 16), (8, 1, 12, 8), (None, None, 12, 8)):
+            batch, slots, line = self.plan(cfg_cuda(parallel=n), [RTX3090], window=window, fix=fix)
+            self.assertEqual((batch, slots), (n, want), (window, fix, n))                      # --batch N is passed on (the engine adjusts and says so); the line names its number
+            self.assertEqual(self.said(line), want, (window, fix, n))
+        self.assertEqual(self.plan(cfg_cuda(parallel=16), [RTX3090], fix=None), (16, 16, ""))
+
+    def test_the_launch_notice_uses_the_same_number(self):
+        from strata_cli.launch import settings as S
+
+        def notice(n, window, env=None, cards=(RTX3090,), fix=1):
+            s = S.LaunchSettings(family="qwen4-35b-a3b", model="GSQ-RCO-Q4_K_S", parallel=n)
+            with mock.patch.dict(os.environ, env or {}), pc(list(cards), window, fix=fix), mock.patch.object(kd, "verify_max_t", return_value=window), \
+                    mock.patch("strata_control.qwen4_family.parallel_offered", return_value=True), mock.patch("strata_control.qwen4_family.main_parallel_offered", return_value=True):
+                return " ".join(x.line() for x in S.qwen4_parallel_notices(s, vram_gb=None, ram_gb=None, vendor="nvidia"))
+
+        self.assertEqual(notice(16, 128, {"STRATA_KQP_PARALLEL": "1"}, cards=(self.RTX5070,)), "")          # the QA case: no "keeps 8"
+        self.assertIn("keeps 64", notice(80, 128, {"STRATA_KQP_PARALLEL": "1"}, cards=(self.RTX5070,)))
+        self.assertEqual(notice(32, 128), "")                                                           # the KQP default on a marked package: 32 on a 24 GB card
+        self.assertIn("keeps 32", notice(48, 128))
+        self.assertIn("keeps 16", notice(20, 128, fix=None))                                            # an unmarked wide package: the engine's 16
+        self.assertEqual(notice(16, 128, fix=None), "")
+        self.assertIn("keeps 8", notice(12, 8))                                                         # the 8-row package: as before
+        self.assertIn("keeps 8", notice(12, None))
+
+
 class TestChildEnv(CleanEnv):
     def apply(self, cfg, cards, window=128, env=None, engine=True):
         out = io.StringIO()

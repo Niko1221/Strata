@@ -854,21 +854,30 @@ def parallel_args(cfg: dict, args: list[str]) -> list[str]:
         return []
     # (on a layer split the pipelined groups each hold up to 8 slots - 16 in a HIP engine with wide windows - so more than 8 is
     # not a limit there: the engine says how many slots it runs, INFO batch_slots)
+    batch, _slots, line = parallel_plan(cfg, args, n)
+    if line:
+        print(line, flush=True)
+    return ["--batch", str(batch)]
+
+
+def parallel_plan(cfg: dict, args: list[str], n: int) -> tuple[int, int, str]:
+    """(--batch value, the requests the engine runs together, the one line that says it is fewer than asked or "") for "parallel" n of a start (n >= 2) on the generic --batch path.
+    One rule for the server's own line (parallel_args) and the Terminal's launch notice (strata_cli/launch/settings.py qwen4_parallel_notices), so the number a person reads is the
+    number of slot sessions the engine makes: the Control's KQP default (its VRAM cap: 32 / 64), the person's STRATA_KQP_PARALLEL (64), a wide-window package (16), else PARALLEL_MAX (8);
+    with --batch-mtp, STRATA_BATCH_MTP or a layer split the engine runs n (waves / groups) and nothing is said."""
     from serve import kqp_default
     have = kqp_default.effective_env(cfg)
     kqp_par = str(have.get("STRATA_KQP_PARALLEL", "0") or "0").strip() not in ("", "0")          # the person's (the environment or the run config's env)
     default_cap, default_batch, default_line = kqp_default.capped_batch(cfg, args, n, env=have)     # 0.2.34 X4: the Control's own KQP default (a card, an engine and a package that have it; the person set nothing)
     if default_cap:
-        if default_line:                                                                            # "parallel" above the VRAM guard of the window graphs: fewer requests, said once
-            print(default_line, flush=True)
-        return ["--batch", str(default_batch)]
+        return default_batch, default_batch, default_line                                           # "parallel" above the VRAM guard of the window graphs: fewer requests, said once
     wide = kqp_default.verify_max_t(cfg.get("exe"), cfg)                                            # a wide-window package (BUILD.json verify_max_t >= 16) runs 16 requests together without KQP, not 8
     eff_max = 64 if kqp_par else (16 if wide is not None and wide >= 16 else PARALLEL_MAX)
     if (n > eff_max and "--batch-mtp" not in args and os.environ.get("STRATA_BATCH_MTP", "0") in ("", "0")
             and not layer_split_of(cfg)):
-        print(f'[strata] "parallel": {n} - the engine runs at most {eff_max} requests together; it will use '
-              f"{eff_max}", flush=True)
-    return ["--batch", str(n)]
+        return n, eff_max, (f'[strata] "parallel": {n} - the engine runs at most {eff_max} requests together; it will use '
+                            f"{eff_max}")
+    return n, n, ""
 
 
 _POOL_CORES_OK = re.compile(r"^[0-9]+(-[0-9]+(:[0-9]+)?)?(,[0-9]+(-[0-9]+(:[0-9]+)?)?)*$")
