@@ -12894,6 +12894,20 @@ def qwen4_gguf_metal_mtp(a, prep: Path, folder: Path, own: bool, trunk, extra_di
     return rt if ready else None
 
 
+def qwen4_card_keys(a, gpu) -> dict:
+    """The card keys of a Qwen4 run config, the same for the GGUF builds and the .strata tiers on the main route: the roles of the cards (the Cards
+    step), else `"gpu": N` + `"gpus_asked"` when the PC has more than one card or the person named one (--gpu N), else none (one card: the engine's
+    own).  0.2.34: the main-route tier config was written without them, so `--gpu 1` on a PC with two cards started on card 0 (on AMD with an engine
+    built for the other card: "not an architecture this Strata engine was compiled for")."""
+    if isinstance(getattr(a, "_roles", None), dict):
+        from strata_control import gpu_roles as GR
+        rcards = getattr(a, "_roles_cards", None) or [gpu]
+        return {**GR.mirror(GR.parse_saved(a._roles) or a._roles, rcards), "gpus_asked": True}
+    if (gpu or {}).get("count", 1) > 1 or getattr(a, "gpu", None) is not None:
+        return {"gpu": gpu["index"], "gpus_asked": True}
+    return {}
+
+
 def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *, model, ctx, tag, folder, own, backend, vram_gib, ram_gib, unified, vision, mtp_mode, effort, loop_on, ple_asked, kv=None):
     """Steps 2-7 for a GGUF build of Qwen4-35B-A3B (`model`: UD-Q4_K_XL, UD-IQ4_XS or UD-IQ3_XXS, Unsloth's quants, community-supported), run by the same engine of the shape q4_lite: the two shards (shard 2 holds
     the PLE table, the same file for every quant: no separate PLE download), the picture reader and the MTP drafter when wanted, the trunk view and the pack prepared at install, the engine arguments from
@@ -13109,14 +13123,7 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         cfg[qwen4_family.MTP_SPEC_CONFIG_KEY] = spec_k
         if sidecar_path is not None:
             cfg[qwen4_family.MTP_SIDECAR_CONFIG_KEY] = str(sidecar_path)
-    if isinstance(getattr(a, "_roles", None), dict):
-        from strata_control import gpu_roles as GR
-        rcards = getattr(a, "_roles_cards", None) or [gpu]
-        cfg.update(GR.mirror(GR.parse_saved(a._roles) or a._roles, rcards))
-        cfg["gpus_asked"] = True
-    elif gpu.get("count", 1) > 1 or a.gpu is not None:
-        cfg["gpu"] = gpu["index"]
-        cfg["gpus_asked"] = True
+    cfg.update(qwen4_card_keys(a, gpu))
     if a.host:
         cfg["host"] = a.host
     if a.api_key:
@@ -13998,6 +14005,7 @@ def install_qwen4_main(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     if vision_ok:
         rkind = qwen4_family.main_reader_kind(backend)
         cfg["vision"] = qwen4_family.main_vision_section(reader, mp, qwen4_main_vision_tokens(getattr(a, "vision_tokens", None), qwen4_saved_vision(tag, adopted), rkind), gpu=rkind == "gpu")
+    cfg.update(qwen4_card_keys(a, gpu))                   # the card the person chose (--gpu N): without it a mixed-card PC started on card 0
     if a.host:
         cfg["host"] = a.host
     if a.api_key:

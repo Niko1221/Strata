@@ -10035,6 +10035,11 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         qwen4_kind.move_before_start(a.config, cfg)
         config_bytes = Path(a.config).read_bytes()
         cfg = parse_config_text(config_bytes.decode("utf-8-sig"), a.config)
+    if a.config and str(cfg.get("backend") or "").lower() == "hip" and "gpu" not in cfg:    # 0.2.34: an AMD config that lost its card: the engine package says which card can run it (serve/hip_card_repair.py)
+        from serve import hip_card_repair
+        if hip_card_repair.repair_at_start(a.config, cfg):
+            config_bytes = Path(a.config).read_bytes()
+            cfg = parse_config_text(config_bytes.decode("utf-8-sig"), a.config)
     split_joined_args(cfg)
     from strata_control import retired
     _ds = retired.config_reason(cfg) if a.config else None
