@@ -641,15 +641,20 @@ ENGINE_PICK = (
     {"key": "hopper", "label": "H100 (Hopper)", "backend": "cuda", "arch": (90,), "cuda": 13, "level": "compiled"},
     #: Blackwell (sm_100 / 103 / 120 / 121) runs ONLY the CUDA 13 engine: a CUDA 12.8 build measured 28 tok/s on an RTX 5090 against 249 on CUDA 13 (Q4-SMALL), so `cuda12_allowed` is False: no
     #: setting and no old driver picks the CUDA 12 package for these (setup.cuda_choice says "update the NVIDIA driver").  Only an explicit `--cuda 12` still wins, with the speed warning.
-    {"key": "rtx50", "label": "RTX 50 / Blackwell", "backend": "cuda", "arch": (100, 103, 120), "cuda": 13, "cuda12_allowed": False, "level": "compiled"},
+    #: tested (QA0234, 0.2.34): QA-WIN-NV on an RTX 5070 (Windows, cuda13: Compact load, chat, picture, MTP; phaseA-tests/qa0234/win-nv.md), RC-Q36 golden on the 5070, QA-LINUX-NV on an RTX 5070 Ti (Linux; phaseA-tests/qa0234/linux-nv.md).
+    {"key": "rtx50", "label": "RTX 50 / Blackwell", "backend": "cuda", "arch": (100, 103, 120), "cuda": 13, "cuda12_allowed": False, "level": "tested"},
     {"key": "spark", "label": "DGX Spark (GB10)", "backend": "cuda", "arch": (121,), "cuda": 13, "cuda12_allowed": False, "level": "compiled", "unified": True},
-    {"key": "rdna2", "label": "Radeon RX 6000 (RDNA 2)", "backend": "hip", "gfx": ("gfx1030", "gfx1031", "gfx1032", "gfx1034"), "level": "compiled"},
-    {"key": "rdna3", "label": "Radeon RX 7000 / Pro W7000 (RDNA 3)", "backend": "hip", "gfx": ("gfx1100", "gfx1101", "gfx1102"), "level": "compiled"},
+    #: tested (QA0234, 0.2.34): LITE-OUT: Qwen4 tiers on the main engine on an RX 6700 XT (boxia); QA-LINUX-AMD G2 / launch / chat / picture on the 6700 XT (phaseA-tests/lite-out/notes-lite-out.md, qa0234/linux-amd.md).
+    {"key": "rdna2", "label": "Radeon RX 6000 (RDNA 2)", "backend": "hip", "gfx": ("gfx1030", "gfx1031", "gfx1032", "gfx1034"), "level": "tested"},
+    #: tested (QA0234, 0.2.34): LITE-OUT: RX 7900 XT (boxia), quality checked against BF16 (phaseA-tests/lite-out/notes-lite-out.md); QA-LINUX-AMD flows A-E on the 7900 XT (qa0234/linux-amd.md).
+    {"key": "rdna3", "label": "Radeon RX 7000 / Pro W7000 (RDNA 3)", "backend": "hip", "gfx": ("gfx1100", "gfx1101", "gfx1102"), "level": "tested"},
     {"key": "strix", "label": "AMD Ryzen AI Max+ / Radeon 8060S (Strix Halo)", "backend": "hip", "gfx": ("gfx1151",), "level": "tested", "unified": True},
     {"key": "strix_point", "label": "AMD Ryzen AI 300 / Radeon 890M / 880M (Strix Point)", "backend": "hip", "gfx": ("gfx1150",), "level": "tested", "unified": True},
-    {"key": "rdna4", "label": "Radeon RX 9000 / AI PRO R9700 (RDNA 4)", "backend": "hip", "gfx": ("gfx1200", "gfx1201"), "level": "compiled"},
+    #: tested (QA0234, 0.2.34): QA-WIN-AMD: Radeon AI PRO R9700 on theompc, install / update / start / chat / picture / elastic K/V (phaseA-tests/qa0234/win-amd.md); RC-AMD golden top-1 / KL on the R9700 (rel0234/notes-rc0234.md).
+    {"key": "rdna4", "label": "Radeon RX 9000 / AI PRO R9700 (RDNA 4)", "backend": "hip", "gfx": ("gfx1200", "gfx1201"), "level": "tested"},
     {"key": "intel", "label": "Intel Arc / Battlemage (SYCL)", "backend": "sycl", "level": "tested"},
-    {"key": "metal", "label": "Apple silicon (Metal)", "backend": "metal", "level": "compiled", "unified": True},
+    #: tested (QA0234, 0.2.34): QA-MAC: Compact, Ultra and GSQ-RCO-Q4_K_S loaded, chatted, drafted (MTP, DFlash2) and ran parallel chats on an M5 Max; RC-MAC Balanced golden + ids gates (phaseA-tests/qa0234/mac.md, rel0234/notes-rc0234.md). Not run on M1-M4.
+    {"key": "metal", "label": "Apple silicon (Metal)", "backend": "metal", "level": "tested", "unified": True},
 )
 #: not offered: the smaller 780M / 860M class iGPUs (gfx1103 / gfx1152); Strix Halo (gfx1151) and Strix Point (gfx1150: the Windows strixpoint package, 0.2.34) are in ENGINE_PICK above
 NOT_OFFERED_GFX = ("gfx1103", "gfx1152")
@@ -661,7 +666,7 @@ def engine_pick(backend: str | None, arch=None) -> dict:
     be = str(backend or "").lower()
     if be == "metal":
         row = next(r for r in ENGINE_PICK if r["key"] == "metal")
-        return {**row, "supported": True, "words": f"{row['label']}: the engine is built for it, not run with this model yet"}
+        return {**row, "supported": True, "words": _level_words(row, "M-series") if row["level"] == "tested" else f"{row['label']}: the engine is built for it, not run with this model yet"}
     if be == "sycl":
         row = next(r for r in ENGINE_PICK if r["backend"] == "sycl")
         return {**row, "supported": True, "words": _level_words(row, str(arch or "sycl"))}

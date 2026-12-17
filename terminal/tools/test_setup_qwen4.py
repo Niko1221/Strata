@@ -247,15 +247,14 @@ class Choices(unittest.TestCase):
         self.assertTrue(setup.qwen4_vision_wanted(ns()))
 
     def test_the_engine_pick_says_how_far_the_card_was_run_and_offers_strix_and_intel_while_blocking_small_igpus(self):
-        for backend, arch, ok in (("cuda", "61", True), ("cuda", "70", True), ("cuda", "75", True), ("cuda", "86", True), ("cuda", "89", True), ("cuda", "120", True),
-                                  ("hip", "gfx1030", True), ("hip", "gfx1100", True), ("hip", "gfx1201:sramecc-:xnack-", True), ("metal", "apple-gpu", True)):
+        for backend, arch, ok in (("cuda", "61", True), ("cuda", "70", True), ("cuda", "75", True), ("cuda", "86", True), ("cuda", "89", True)):
             with mock.patch.object(setup, "warn") as warn:
                 setup.qwen4_pick_engine(ns(), {"arch": arch}, backend == "hip", backend)
-            self.assertTrue(warn.called or backend == "x", (backend, arch))             # compiled / experimental rows warn once
-        for backend, arch in (("hip", "gfx1151"), ("sycl", "")):
+            self.assertTrue(warn.called or backend == "x", (backend, arch))             # compiled / experimental rows warn once (Turing, Ampere, Ada, Pascal, Volta)
+        for backend, arch in (("hip", "gfx1151"), ("sycl", ""), ("cuda", "120"), ("hip", "gfx1030"), ("hip", "gfx1100"), ("hip", "gfx1201:sramecc-:xnack-"), ("metal", "apple-gpu")):
             with mock.patch.object(setup, "warn") as warn, mock.patch.object(setup, "fail") as fail:
                 setup.qwen4_pick_engine(ns(backend="sycl" if backend == "sycl" else None), {"arch": arch}, backend == "hip", backend)
-            self.assertFalse(warn.called, (backend, arch))                              # Strix Halo & Intel SYCL are level="tested": no warn, no fail
+            self.assertFalse(warn.called, (backend, arch))                              # Strix Halo, Intel SYCL and (0.2.34, QA0234 evidence) Blackwell, RDNA 2 / 3 / 4 and Metal are level="tested": no warn, no fail
             self.assertFalse(fail.called, (backend, arch))
         with mock.patch.object(setup, "fail", side_effect=SystemExit(1)) as fail:
             with self.assertRaises(SystemExit):
