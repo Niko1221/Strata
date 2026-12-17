@@ -1,6 +1,6 @@
 ﻿# Hakua / Strata 0.12.7
 
-> **Integration candidate, not a release. No 0.12.7 downloads or benchmark results are announced here.**
+> **Integration candidate, not a release. The 0.12.7 installer is not published; no downloads or benchmark results are announced here.**
 
 [English](README.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Español](README.es.md) · [Français](README.fr.md) · [Polski](README.pl.md) · [Português (Brasil)](README.pt-BR.md) · [简体中文](README.zh-CN.md)
 
@@ -11,6 +11,14 @@ Hi, I’m Hakua (はくあ), the cat-eared guide in this Windows-focused fork of
 ## Windows x64 · manual installation only (unsigned)
 
 **Hakua 0.12.7 is unpublished.** Do not install it now. The linked Hakua guide covers older versions. Do not use their installers, the upstream Strata updater or an automatic update feed for this candidate.
+
+What this candidate carries so far:
+
+- Control 0.8.2 with hakua-memory 0.5.1, the latest PyPI release (Memory45 scopes and the Ebbinghaus schema the harness reads are unchanged from 0.4.0).
+- Irodori TTS for Windows v0.2.0, built from source at `208be31a` with clang 22.1.8 (the worker answers JSONL protocol 4).
+- A native certified-KV planner in `strata::plan`: integer plans are accepted only when `2 * joint bound` is below the margin observed on the recomputed table (the hypotheses of the Lean `KVReload` proofs). The production Qwen4 path still fetches every selected page.
+- Opt-in Qwen4 routing variants from `research/moe-routing`: `moe_topk_select` and `moe_topk_denom` in the model config select more experts and may divide by the first N. The default stays 8 selected, divided by 8.
+- A CUDA 13.5 Windows engine built without ggml. llama.cpp is used only as an external oracle in tests, never linked or copied into the engine.
 
 If a manual release is published:
 
