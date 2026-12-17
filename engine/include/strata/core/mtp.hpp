@@ -37,6 +37,11 @@
 
 namespace strata::core {
 
+// The drafter keeps one captured graph per window width T (1..max_t_), per draft step j and per tier.  max_t_ is at most
+// kQsaAttnMaxSlots (64) under the KQP switches (the solo drafter of a --batch 16 run has 16 rows), so these arrays hold
+// 65 entries; they were 9 wide, and a row count past 8 wrote past them into the members that follow.
+constexpr int kMtpGraphT = 65;
+
 class NativeHead;
 
 class MtpDrafter {
@@ -326,7 +331,7 @@ private:
     void drain_pending_const() const;
     bool dual_stream_active() const;
     int64_t active_dvocab(int tier) const { return vocab_tier_.enabled() ? vocab_tier_.rows_for_tier(tier) : n_dvocab_; }
-    cudaGraphExec_t step_exec_[2][9] = {};
+    cudaGraphExec_t step_exec_[2][kMtpGraphT] = {};
     // STRATA_MTP_COND_GRAPH=1 (CUDA 12.4+, opt-in): lazily captured single-graph conditional draft chains
     std::map<int, cudaGraphExec_t> cond_exec_;
     float *h_gate_ = nullptr, *m_gate_ = nullptr, *d_cum_ = nullptr;
@@ -349,8 +354,8 @@ private:
     // coupled draft sampling: its own round/step graphs (the argmax ones stay as they were), the request's
     // parameters and the penalty ring (mapped staging + device copies), the split scratch, token id -> subset index
     bool setup_coupled(std::string& err);
-    cudaGraphExec_t round_exec_c_[2][9] = {};
-    cudaGraphExec_t step_exec_c_[2][9] = {};
+    cudaGraphExec_t round_exec_c_[2][kMtpGraphT] = {};
+    cudaGraphExec_t step_exec_c_[2][kMtpGraphT] = {};
     bool coupled_ok_ = false, coupled_active_ = false;
     bool coupled_rec_ = false;   ///< record_forward: the full layer ends in the coupled sampler (draft coupled_j_)
     int coupled_j_ = 0;
@@ -400,14 +405,14 @@ private:
     int64_t n_vocab_ = 0;
     uint64_t vram_ = 0;
     cudaStream_t cs_ = nullptr;
-    cudaGraphExec_t prefill_exec_[9] = {};
-    cudaGraphExec_t prefill_dev_exec_[9] = {};
+    cudaGraphExec_t prefill_exec_[kMtpGraphT] = {};
+    cudaGraphExec_t prefill_dev_exec_[kMtpGraphT] = {};
     PinnedRing pf_ring_;          ///< #1996: the records above go up from a pinned slot, not from the pageable vector they are built in
     int32_t* pf_dev_ = nullptr;   ///< E-4: a prompt's rows' token / step / position records, uploaded at once
     int64_t pf_cap_ = 0;          ///< its capacity in ints
     cudaStream_t side_ = nullptr;                    // the shared expert's branch of the draft graphs (CUDA)
     cudaEvent_t sh_fork_ = nullptr, sh_join_ = nullptr;
-    cudaGraphExec_t round_exec_[2][9] = {};
+    cudaGraphExec_t round_exec_[2][kMtpGraphT] = {};
 
     struct Tensor { std::string name, kind; int64_t rows = 0, cols = 0; uint64_t off = 0, bytes = 0; };
     std::vector<Tensor> tensors_;
