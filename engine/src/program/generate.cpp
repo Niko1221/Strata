@@ -4053,7 +4053,9 @@ static bool g_deterministic = false;
 // between rounds).  Freezing the adaptive tier was measured and dropped: it does not fix that, and it costs decode (R9700 8% at 4K,
 // RTX 5070 about half the short decode, --batch 4 -11..-17%).  Measured: RTX 5070 (Qwen4 GSQ-RCO-Q4_K_S, 4K prompt, 128 ids), pinned
 // budgets 1 and 8 GiB give byte-identical logits, short decode 205 vs 197 tok/s default; R9700 (Ultra) 3 of 3 starts the same, d4k
-// 148.0 vs 149.7 tok/s; the numbers are in phaseA-tests\kqp-take.  It wins over --deterministic's --pcie-frac 1.
+// 148.0 vs 149.7 tok/s; the numbers are in phaseA-tests\kqp-take.  It wins over --deterministic's --pcie-frac 1.  Measured per request:
+// over several requests in one process the adaptive tier's swap history can still move an answer (R9700 Ultra, 1.2K -> 4K -> 16K, the
+// tier on); with the tier frozen (--adapt-every 100000 --adapt-swaps 0) those runs were bit-equal.
 static bool g_repeatable = false;
 
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
