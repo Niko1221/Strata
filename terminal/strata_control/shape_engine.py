@@ -180,7 +180,8 @@ def exe_name(shape: str | None = None, *, target: str | None = None) -> str:
 
 
 #: Programs a shape's component holds besides its own `exe_name` (the manifest's exe): q4_lite carries `strata` (the qwen4exp engine at the q4_lite geometry: the Unsloth GGUF builds) and
-#: `strata-q4-lite` (the standalone host of the owner's .strata builds). A package without the second one still installs and runs the GGUF build; a .strata build then says "needs a newer engine".
+#: `strata-q4-lite` (the standalone host of the owner's .strata builds). A package without the second one still installs and runs the GGUF build; a .strata run config that names it is refused
+#: with missing_program_words (the newest packages no longer ship it).
 EXTRA_PROGRAMS = {"q4_lite": ("strata-q4-lite",)}
 #: The model a person reads in the "needs a newer engine" line of a shape whose run config carries no title (Qwen4-35B-A3B is the only one with extra programs; NemoChonk has its own name here too, so no list or line shows the geometry key).
 PROGRAM_TITLES = {"q4_lite": "Qwen4-35B-A3B", NEMOCHONK_SHAPE: "NemoChonk-Nano-95B-A7B", GLIMMER_SHAPE: "Muse-Glimmer 1.5 30B", DSV41_SHAPE: "DeepSeek-V4.1-Flash-1214"}          # NemoChonk: nemochonk_family.MODEL_NAME (a test pins the two)
@@ -191,6 +192,17 @@ NEEDS_NEWER = ("{model} needs a newer engine than the one installed. Run `strata
 def needs_newer_words(shape: str, title: str | None = None) -> str:
     """The plain sentence for an installed engine package that lacks a program the model needs (the same words as qwen4_fit.ENGINE_TOO_OLD)."""
     return NEEDS_NEWER.format(model=PROGRAM_TITLES.get(shape) or shown(shape, title))
+
+
+MISSING_PROGRAM = ("{model}: the engine installed here does not have the {program} program that the saved run settings ask for. "
+                   "The newer engine packages run .strata tiers on the main Strata engine and no longer ship {program}. "
+                   "Run `strata update` to move the model to the main engine, or `strata components use <version>` to pick an engine that has {program}.")
+
+
+def missing_program_words(shape: str, title: str | None = None, program: str = "") -> str:
+    """The plain sentence for an installed engine that has no `program` the saved run config names (it is not a too-old engine: the newest packages no longer ship it)."""
+    model = PROGRAM_TITLES.get(shape) or shown(shape, title)
+    return MISSING_PROGRAM.format(model=model, program=program or (extra_programs(shape) or ("",))[0])
 
 
 def extra_programs(shape: str | None) -> tuple[str, ...]:
