@@ -1505,7 +1505,15 @@ class Runner:
         self.emit("engine", shape_engine.WORDS["checking"].format(model=name))
         source = update_cmd._feed_source(argparse.Namespace(feed=self.feed or os.environ.get("STRATA_UPDATE_FEED")), root or ec.components_dir())
         said: list[str] = []
-        exe = shape_engine.ensure(shape, source, components=root, emit=lambda m: (said.append(m), self.emit("engine", m, 0)), title=title,
+        hardware = None
+        if self.s.gpus:
+            # the cards this launch runs on pick the engine package on a PC with AMD cards of different families (the package choice follows HIP_VISIBLE_DEVICES, QA0234 QA34-AMD-d: `--gpu 1` got the other card's package)
+            try:
+                from strata_control import updater
+                hardware = updater.detect_hardware({**os.environ, "HIP_VISIBLE_DEVICES": ",".join(str(int(g)) for g in self.s.gpus)})
+            except Exception:                                # noqa: BLE001 - no better answer than the whole PC's
+                hardware = None
+        exe = shape_engine.ensure(shape, source, components=root, emit=lambda m: (said.append(m), self.emit("engine", m, 0)), title=title, hardware=hardware,
                                   progress=lambda pct: self.emit("engine", f"Downloading the engine for {name}… {pct}%", float(pct)),     # the bar moves with the download (it stayed at 0%)
                                   automatic=True)     # with an engine installed, a check nobody asked for (netpolicy rule 4b)
         if exe is None:
