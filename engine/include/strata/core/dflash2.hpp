@@ -171,6 +171,23 @@ public:
     bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err);
     bool draft_finish(int32_t* drafts, float* probs, std::string& err);
 
+    /// Batched multi-slot DFlash2 drafting: runs `n_items` (2..8) slot drafters through ONE batched context pass and ONE batched
+    /// block/head/topk pass (reading the shared pack weights once instead of n_items times), while writing/reading each slot's private KV ring.
+    struct BatchSlotItem {
+        Dflash2Drafter* slot = nullptr;
+        const float* taps_dev = nullptr;  ///< optional per-slot device taps [n_new][n_taps * N] when taps_in_batch == false
+        int n_new = 0;                    ///< committed rows for this slot in this round (>= 1)
+        int64_t pos0 = 0;                 ///< position of first committed row
+        int32_t anchor = 0;               ///< last committed token (anchor at pos0 + n_new)
+        int32_t* out_drafts = nullptr;    ///< receives kDrafts entries (first nd populated, rest 0)
+        float* out_probs = nullptr;       ///< optional; receives kDrafts probabilities
+        bool taps_in_batch = false;       ///< true when caller already gathered this slot's taps into batch_taps() at its contiguous offset
+    };
+    static constexpr int kMaxBatchSlots = 8;
+    float* batch_taps(std::string& err);
+    bool can_draft_slots(const BatchSlotItem* items, int n_items) const;
+    bool draft_slots(const BatchSlotItem* items, int n_items, int max_drafts, std::string& err);
+
     /// Captures the eight round graphs (n_new = 1..8) on `taps` now, so no round pays for a capture.
     bool prepare(const float* taps_dev, std::string& err);
 
@@ -219,7 +236,9 @@ public:
     bool debug_ring(std::vector<float>& kv, std::vector<int64_t>& tags, std::string& err);
 
     double ms_draft = 0, ms_gpu = 0, ms_ctx = 0, ms_capture = 0;
+    double ms_batch_slots = 0;
     int64_t rounds = 0;
+    int64_t batch_slot_rounds = 0;
 
 private:
     struct Tensor { std::string name, dtype; int64_t rows = 0, cols = 0; uint64_t off = 0, bytes = 0; };
@@ -423,6 +442,11 @@ private:
     CtxBatch* ctx_batch_ = nullptr;
     bool ensure_ctx_batch(std::string& err);
     void free_ctx_batch();
+    // Lazy batched multi-slot drafting workspace (up to kMaxBatchSlots = 8 slots = 64 block rows, ~27 MiB)
+    struct BatchSlotsWork;
+    BatchSlotsWork* batch_work_ = nullptr;
+    bool ensure_batch_work(std::string& err);
+    void free_batch_work();
 };
 
 }  // namespace strata::core

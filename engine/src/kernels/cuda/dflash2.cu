@@ -4582,6 +4582,21 @@ void df2_gather_2br_rows(const float* fn, int n_prefix, int m, int N, float* out
     check("gather_2br_rows");
 }
 
+__global__ void gather_slot_rows_kernel(const float* __restrict__ fn, int slot_stride, int row0, int m, int N, float* __restrict__ out) {
+    const int dst_r = (int) blockIdx.x;
+    const int s = dst_r / m;
+    const int k = dst_r - s * m;
+    const float* src = fn + (size_t) (s * slot_stride + row0 + k) * (size_t) N;
+    float* dst = out + (size_t) dst_r * (size_t) N;
+    for (int i = (int) threadIdx.x; i < N; i += (int) blockDim.x) dst[i] = src[i];
+}
+
+void df2_gather_slot_rows(const float* fn, int n_slots, int slot_stride, int row0, int m, int N, float* out, void* stream) {
+    if (n_slots <= 0 || m <= 0) return;
+    gather_slot_rows_kernel<<<dim3((unsigned) (n_slots * m)), 256, 0, (cudaStream_t) stream>>>(fn, slot_stride, row0, m, N, out);
+    check("gather_slot_rows");
+}
+
 void df2_mtp_qsa_sparse_ids(int32_t* steps, int n, const int32_t* qsa_sel_row, int sel_cap,
                             int max_sparse, int local_win, int32_t* ids, int64_t ids_stride,
                             const int32_t* floor_cell, void* stream) {
