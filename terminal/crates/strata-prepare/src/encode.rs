@@ -25,7 +25,7 @@ impl Rounding {
 
 /// `value` rounded to the nearest integer, ties to even (numpy's `rint`), without a call into the C library: past 2^23 every
 /// float32 is an integer already.
-fn rint(value: f32) -> f32 {
+pub fn rint(value: f32) -> f32 {
     const TWO_23: f32 = 8_388_608.0;
     if value.abs() < TWO_23 {
         ((value.abs() + TWO_23) - TWO_23).copysign(value)

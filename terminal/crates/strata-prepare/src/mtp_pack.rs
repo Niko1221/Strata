@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -13,7 +12,7 @@ use strata_helper::json::dumps;
 
 use crate::Failure;
 use crate::encode::{Rounding, iq4_nl, q2_0, q4_0, q8_0, sum};
-use crate::files::{failed, read_range, remove, rename, tidy, write_file};
+use crate::files::{failed, read_range, remove, rename, tidy, with_suffix, write_file};
 use crate::quants::{BF16, F32, IQ4_NL, Q2_0, Q4_0, Q8_0, dequantize};
 
 const EXPERTS: [&str; 2] = [
@@ -205,9 +204,7 @@ pub fn pack(src: &Path, format: Format, out: &Path, check: u64) -> Result<u8, Fa
             )
             .map_err(|why| Failure(why.to_string()))?;
     }
-    let mut part = OsString::from(out);
-    part.push(".part");
-    let part = PathBuf::from(part);
+    let part = with_suffix(out, ".part");
     let mut output = writer
         .create(&part)
         .map_err(|why| Failure(why.to_string()))?;
@@ -227,10 +224,8 @@ pub fn pack(src: &Path, format: Format, out: &Path, check: u64) -> Result<u8, Fa
         .iter()
         .filter_map(|entry| entry["bytes"].as_u64())
         .sum();
-    let mut name = OsString::from(out);
-    name.push(".report.json");
     write_file(
-        Path::new(&name),
+        &with_suffix(out, ".report.json"),
         dumps(
             &json!({"total_bytes": total, "tensors": report}),
             Some(1),

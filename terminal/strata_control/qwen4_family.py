@@ -1007,7 +1007,6 @@ def coming_note(build=None, backend=None) -> str:
 
 
 STRATA_SERVE_NOTE = "The engine's server mode is not in this build yet: this build starts when the engine for it is updated."
-METAL_COMING_NOTE = "Picture reading is off for this build on this Mac: the tool that prepares it is not in this Strata, or it did not finish. Everything else works."
 
 
 #: Drafting (MTP), Loop and Read pictures for the .strata tiers on Intel Arc: enabled for the serving SYCL strata-q4-lite port.  The host mirrors it (QWEN4_STRATA_SYCL_READY, the host test pins them).
@@ -1391,15 +1390,13 @@ GGUF_ABOUT = "Unsloth's UD-Q4_K_XL GGUF of the model, community-supported (the s
 
 # ---- the Mac install of the .strata tiers (Q4-METAL, INT #36): the tier's dense half is converted to a qwen4exp GGUF, the routed experts stay in the .strata (read through the key qwen4exp.strata_experts),
 #: and the engine is `strata` (Metal).  Everything is made once, under the tier's own folder D = <models>/qwen4-35b-a3b/metal/<tier>/:
-#:   D/<Tier>.gguf            qwen4_strata_to_gguf.py --strata <Tier>.strata --hf-dir D/hf --ple-gguf <PLE> --out D/<Tier>.gguf   (the .strata must stay where it is: its path is in the GGUF)
-#:   D/mtp/mtp-q2_0.gguf      qwen4_mtp_strata_to_gguf.py --strata MTP.strata --out D/mtp/mtp-q2_0.gguf   and the folder D/mtp/rt (the engine reads the GGUF next to the rt folder it is given)
-#:   D/pack/                  strata-prepare iq-pack --gguf D/<Tier>.gguf --out D/pack --compat-bf16, then qwen4_strata_pack_fix.py D/pack
+#:   D/<Tier>.gguf            strata-prepare qwen4-strata-gguf --strata <Tier>.strata --hf-dir D/hf --ple-gguf <PLE> --out D/<Tier>.gguf   (the .strata must stay where it is: its path is in the GGUF)
+#:   D/mtp/mtp-q2_0.gguf      strata-prepare qwen4-mtp-strata-gguf --strata MTP.strata --out D/mtp/mtp-q2_0.gguf   and the folder D/mtp/rt (the engine reads the GGUF next to the rt folder it is given)
+#:   D/pack/                  strata-prepare iq-pack --gguf D/<Tier>.gguf --out D/pack --compat-bf16, then strata-prepare qwen4-pack-fix D/pack
 #:   D/profile.bin            the neutral 40 x 256 expert profile (the same STRP bytes as write_uniform_profile)
 #:   D/hf/                    the layout the converter reads: tokenizer-compat/{tokenizer.json, tokenizer_config.json, chat_template.jinja} and generation_config.json
-#:   D/vision/mmproj-Qwen4-35B-A3B-Vision.gguf   qwen4_vision_strata_to_gguf.py --strata Qwen4-35B-A3B-Vision.strata --out <that file> (about 1 s, 0.9 GB, tensor-identical to Unsloth's mmproj-BF16.gguf, so the
+#:   D/vision/mmproj-Qwen4-35B-A3B-Vision.gguf   strata-prepare qwen4-vision-gguf --strata Qwen4-35B-A3B-Vision.strata --out <that file> (about 1 s, 0.9 GB, tensor-identical to Unsloth's mmproj-BF16.gguf, so the
 #:                            existing picture reader takes it: the config's "vision" section {exe: strata-vision, mmproj, model: D/<Tier>.gguf, gpu: true} and a bare --vision in the engine args)
-METAL_TOOLS = {"to_gguf": "tools/qwen4_strata_to_gguf.py", "mtp_to_gguf": "tools/qwen4_mtp_strata_to_gguf.py", "pack_fix": "tools/qwen4_strata_pack_fix.py",
-               "vision_to_gguf": "tools/qwen4_vision_strata_to_gguf.py"}
 METAL_VISION_GGUF = "mmproj-Qwen4-35B-A3B-Vision.gguf"
 METAL_SUBDIR = "metal"                                       # <models>/qwen4-35b-a3b/metal/<tier>/
 METAL_MTP_GGUF = "mtp-q2_0.gguf"
@@ -1444,13 +1441,12 @@ def metal_vision_section(reader, paths: dict, max_tokens: int) -> dict:
 
 # ---- the main-engine (`strata`) route for `.strata` tiers on CUDA / HIP / SYCL (STRATA_QWEN4_ON_MAIN=1 or capability "strata_on_main") ----
 #: Everything is prepared once under D = <models>/qwen4-35b-a3b/main/<tier>/:
-#:   D/<Tier>.gguf            qwen4_strata_to_gguf.py (Q4S_ROT=0, un-rotated dense GGUF + qwen4exp.strata_experts pointing at <Tier>.strata)
-#:   D/pack/                  strata-prepare iq-pack --compat-bf16, then qwen4_strata_pack_fix.py D/pack --q4s --strata <Tier>.strata (native_experts.txt v6)
+#:   D/<Tier>.gguf            strata-prepare qwen4-strata-gguf (Q4S_ROT=0, un-rotated dense GGUF + qwen4exp.strata_experts pointing at <Tier>.strata)
+#:   D/pack/                  strata-prepare iq-pack --compat-bf16, then strata-prepare qwen4-pack-fix D/pack --q4s --strata <Tier>.strata (native_experts.txt v6)
 #:   D/profile.bin            calibrated hot-expert STRP v1 profile (CALIBRATED_PROFILE_FILE or .strata expert_hot_order, uniform fallback)
-#:   D/mtp/rt/                qwen4_mtp_strata_rt.py --strata MTP.strata --out D/mtp/rt (dense.bin/dense.txt + experts.txt format=q4s, zero experts.bin copy)
-#:   D/vision/mmproj-...gguf  qwen4_vision_strata_to_gguf.py --strata Vision.strata --out D/vision/mmproj-Qwen4-35B-A3B-Vision.gguf
+#:   D/mtp/rt/                strata-prepare qwen4-mtp-strata-rt --strata MTP.strata --out D/mtp/rt (dense.bin/dense.txt + experts.txt format=q4s, zero experts.bin copy)
+#:   D/vision/mmproj-...gguf  strata-prepare qwen4-vision-gguf --strata Vision.strata --out D/vision/mmproj-Qwen4-35B-A3B-Vision.gguf
 MAIN_SUBDIR = "main"
-MAIN_TOOLS = {**METAL_TOOLS, "mtp_rt": "tools/qwen4_mtp_strata_rt.py"}
 MAIN_ENV = {"STRATA_PREFILL_CPU_SHARE": "auto"}
 MAIN_RUN_ARGS = ["--ple-io", "direct", "--expert-cache", "auto", "--kv-grow", "--prefill", "4096"]
 MAIN_SPEC_ARGS = ["--spec", "2"]
@@ -1511,22 +1507,8 @@ def _profile_from_strata_hot_order(strata_path, n_layer: int = 40, n_expert: int
     """Extract `expert_hot_order` from a `.strata` manifest (if present) and encode as STRP v1 bytes, or None."""
     import struct
     try:
-        tools_dir = str(Path(__file__).resolve().parents[1] / "tools")
-        if tools_dir not in sys.path:
-            sys.path.insert(0, tools_dir)
-        import qwen4_strata_reader as q4s
-        s = q4s.Strata(str(strata_path))
-        try:
-            order = s.manifest.get("expert_hot_order")
-        finally:
-            try:
-                s.mm.close()
-            except Exception:
-                pass
-            try:
-                s.f.close()
-            except Exception:
-                pass
+        from strata_control import strata_manifest
+        order = strata_manifest.read_manifest(Path(strata_path)).get("expert_hot_order")
         if not isinstance(order, list) or len(order) != n_layer * n_expert:
             return None
         ranked: list[tuple[int, int]] = []

@@ -4871,7 +4871,7 @@ int main(int argc, char **argv) try {
             if (!lay_q4s.sk) {
                 std::fprintf(stderr,
                              "strata generate: %s declares qwen4exp.strata_experts (%s), but native_experts.txt is "
-                             "not v6 Q4S (sk) format - re-run qwen4_strata_pack_fix.py --q4s\n",
+                             "not v6 Q4S (sk) format - re-run strata-prepare qwen4-pack-fix --q4s\n",
                              o.native_preset.c_str(), q4s_path.c_str());
                 return 1;
             }

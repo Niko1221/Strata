@@ -18,6 +18,7 @@ anything reaching for the internet fails loudly. It then checks, through the bun
     strata-prepare iq-pack        bin/strata-prepare must write the pack of a tiny model: its index, expert table and tokenizer (setup's step 6)
     strata-prepare mtp-pack       bin/strata-prepare must pack the fetched tensors of a tiny draft layer and write its runtime (setup's MTP step)
     strata-prepare pack-index     bin/strata-prepare must write the index of a one-tensor canonical pack (setup's step 6 on the canonical route)
+    strata-prepare qwen4-pack-fix bin/strata-prepare must write the expert table of a tiny .strata (setup's preparation of the Qwen4 .strata tiers)
     strata doctor                 read-only inventory
     strata profile list           saved profiles (none in a clean profile)
     strata serve --engine mock    the server on the scripted engine: /health, /v1/models and a chat answer
@@ -265,6 +266,21 @@ def main() -> int:
                                                                                       "values": {"offset": 0, "bytes": 32}}}}), encoding="utf-8")
         r = run([str(prepare), "pack-index", "--pack", str(canonical)], env, root)
         check("bin/strata-prepare writes a pack index", r["rc"] == 0 and "1 tensors, engine pool 64 B" in r["stdout"] and (canonical / "index.txt").is_file(),
+              rc=r["rc"], output=r["stdout"].strip()[-300:], stderr=r["stderr"].strip()[-300:])
+
+        # a .strata whose section 3 lists one layer of two experts: native_experts.txt v6 for the main engine
+        tiny_strata = sandbox / "tiny.strata"
+        head = bytearray(4096)
+        head[:8] = b"STRATA\x00\x01"
+        struct.pack_into("<H", head, 14, 4)
+        for sid in range(4):
+            struct.pack_into("<QQ", head, 0x20 + sid * 64, 4096 if sid == 3 else 0, 64 if sid == 3 else 0)
+            struct.pack_into("<I", head, 0x20 + sid * 64 + 48, sid)
+        tiny_strata.write_bytes(bytes(head) + b"".join(struct.pack("<HBBHHQIIII", e, 4, 3, 0, 0, 64 * e, 4096, 2048, 0, 0) for e in range(2)))
+        q4s_pack = sandbox / "tiny-q4s"
+        r = run([str(prepare), "qwen4-pack-fix", str(q4s_pack), "--q4s", "--strata", str(tiny_strata), "--n-expert", "2"], env, root)
+        table = (q4s_pack / "native_experts.txt").read_text(encoding="utf-8") if (q4s_pack / "native_experts.txt").is_file() else ""
+        check("bin/strata-prepare writes the expert table of a .strata", r["rc"] == 0 and "v6 Q4S 1 layers x 2 experts (2 entries)" in r["stdout"] and "sk 0 1 4 3 2048 4096 0" in table,
               rc=r["rc"], output=r["stdout"].strip()[-300:], stderr=r["stderr"].strip()[-300:])
 
         r = run([*strata, "doctor"], env, root)

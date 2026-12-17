@@ -18,7 +18,7 @@ struct PcEpiArgs { uint32_t n_tok, n_embd, hc, hc_lr; };
 struct PcGdnPArgs { uint32_t n_tok, h_k, h_v, channels; float eps; uint32_t f32; };
 struct PcMmPlanArgs { uint32_t n_ent, topk, n_expert, tm, n_blocks, gu_gx, dn_gx; };   // moe_mm.metal's MmPlanArgs
 struct PcMmArgs { uint64_t gate_off, up_off, down_off, gu_stride, d_stride; uint32_t gu_row, d_row, n_embd, n_ff; };
-// the dense tensors the converter writes in the rotated domain with qwen4exp.dense_rot (qwen4_strata_to_gguf.py ROT_NAMES)
+// the dense tensors the converter writes in the rotated domain with qwen4exp.dense_rot (strata-prepare qwen4-strata-gguf with Q4S_ROT=1)
 bool pc_rotated(const std::string& name) {
     static const char* const k[] = {"attn_qkv.weight", "attn_gate.weight", "ssm_out.weight", "ssm_alpha.weight", "ssm_beta.weight", "attn_q.weight", "attn_k.weight",
                                     "attn_v.weight", "attn_output.weight", "indexer.q_proj.weight", "indexer.k_proj.weight", "ffn_gate_inp.weight",

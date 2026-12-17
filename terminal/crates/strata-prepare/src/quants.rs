@@ -99,6 +99,7 @@ pub const F32: u32 = 0;
 pub const F16: u32 = 1;
 pub const Q4_0: u32 = 2;
 pub const Q8_0: u32 = 8;
+pub const Q4_K: u32 = 12;
 pub const IQ3_XXS: u32 = 18;
 pub const IQ1_S: u32 = 19;
 pub const IQ4_NL: u32 = 20;

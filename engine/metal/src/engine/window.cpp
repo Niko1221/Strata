@@ -496,7 +496,7 @@ private:
     bool bigs_ok_ = false;
     std::vector<mtl::Buffer> gstBig_, hbBig_, kqBig_, vqBig_, kscBig_, vscBig_, tailBig_, deadBig_, pooledBig_;
     mtl::Buffer pleBig_, rinfo_;
-    // Qwen4-35B-A3B .strata (GGUF key qwen4exp.strata_experts): the dense half is in the GGUF (tools: strata_to_gguf.py), the routed experts are read
+    // Qwen4-35B-A3B .strata (GGUF key qwen4exp.strata_experts): the dense half is in the GGUF (strata-prepare qwen4-strata-gguf), the routed experts are read
     // from the owner's file by q4m_moe.metal (per-expert S_K codes 1..8, FWHT-128 convention); sx_on_ replaces the window's expert dispatches
     bool sx_on_ = false;
     bool rot_ = false;   // qwen4exp.dense_rot: the dense weights are in the .strata's rotated domain (W H128 on K); every prepared activation they read is FWHT-128 rotated (q4m_act_rot)

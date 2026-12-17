@@ -43,6 +43,13 @@ pub fn read_range(path: &Path, start: u64, length: u64) -> Result<Vec<u8>, Failu
     Ok(bytes)
 }
 
+/// `path` with `suffix` added to its file name.
+pub fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
 /// Writes a whole file.
 pub fn write_file(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
     fs::write(path, bytes).map_err(|error| failed(path, &error))
@@ -64,4 +71,22 @@ pub fn remove(path: &Path) -> Result<(), Failure> {
 /// A JSON file, or None for one that is missing or not JSON.
 pub fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+/// A path made absolute against the working folder and tidied as Python's `os.path.abspath` does (`..` taken back lexically).
+pub fn absolute(path: &Path) -> Result<PathBuf, Failure> {
+    let whole = std::path::absolute(path).map_err(|error| failed(path, &error))?;
+    let mut out = PathBuf::new();
+    for part in whole.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    Ok(out)
 }

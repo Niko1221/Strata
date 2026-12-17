@@ -8,9 +8,14 @@ mod pack_index;
 mod parent;
 mod quants;
 mod qwen4;
+mod qwen4_dense;
+mod qwen4_meta;
 mod qwen4_mtp;
+mod qwen4_strata;
 mod runtime;
+mod strata;
 mod tokenizer;
+mod values;
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -112,6 +117,66 @@ enum Command {
         /// Added to every RMSNorm weight of a safetensors head, whose norms are stored zero-centred.
         #[arg(long, default_value_t = 1.0, allow_negative_numbers = true)]
         norm_offset: f64,
+    },
+    /// The dense half of a Qwen4-35B-A3B .strata tier as a qwen4exp GGUF (the routed experts stay in the .strata), for the Metal
+    /// window and the main engine.
+    Qwen4StrataGguf(qwen4_dense::Conversion),
+    /// The engine pack of a converted Qwen4 .strata GGUF made to pass the engine's layout check: the Mac's expert blob sizes, or with
+    /// `--q4s` native_experts.txt v6 from the .strata's expert directory for the main engine.
+    Qwen4PackFix {
+        /// The pack folder.
+        pack: PathBuf,
+        /// Writes native_experts.txt v6 from `--strata`.
+        #[arg(long, requires = "strata")]
+        q4s: bool,
+        /// The .strata file of the model.
+        #[arg(long)]
+        strata: Option<PathBuf>,
+        /// Experts per layer.
+        #[arg(long, default_value_t = 256, value_parser = clap::value_parser!(u64).range(1..))]
+        n_expert: u64,
+    },
+    /// The Metal engine's draft-layer GGUF from Qwen4-35B-A3B-MTP.strata, the routed experts left in the .strata.
+    Qwen4MtpStrataGguf {
+        /// MTP.strata.
+        #[arg(long)]
+        strata: PathBuf,
+        /// The GGUF to write.
+        #[arg(long)]
+        out: PathBuf,
+        /// A manifest JSON to read in place of the file's own.
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+    },
+    /// The main engine's draft-layer runtime folder from Qwen4-35B-A3B-MTP.strata, the routed experts read from the .strata.
+    Qwen4MtpStrataRt {
+        /// MTP.strata.
+        #[arg(long)]
+        strata: PathBuf,
+        /// The runtime folder.
+        #[arg(long)]
+        out: PathBuf,
+        /// A manifest JSON to read in place of the file's own.
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        /// Added to every RMSNorm weight, which MTP.strata stores zero-centred.
+        #[arg(long, default_value_t = 1.0, allow_negative_numbers = true)]
+        norm_offset: f64,
+    },
+    /// The picture reader's mmproj GGUF from Qwen4-35B-A3B-Vision.strata.
+    Qwen4VisionGguf {
+        /// Vision.strata.
+        #[arg(long)]
+        strata: PathBuf,
+        /// The GGUF to write.
+        #[arg(long)]
+        out: PathBuf,
+        /// A manifest JSON to read in place of the file's own.
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        /// Another mmproj to compare the result with, key by key and tensor by tensor.
+        #[arg(long)]
+        check_template: Option<PathBuf>,
     },
     /// The flat index of a canonical pack's dense tensors (its manifest.json) for the engine's loader.
     PackIndex {
@@ -264,6 +329,35 @@ fn main() -> ExitCode {
             &out,
             experts,
             norm_offset,
+        ),
+        Command::Qwen4StrataGguf(conversion) => qwen4_dense::strata_gguf(&conversion),
+        Command::Qwen4PackFix {
+            pack,
+            q4s,
+            strata,
+            n_expert,
+        } => qwen4_strata::pack_fix(&pack, strata.as_deref().filter(|_| q4s), n_expert),
+        Command::Qwen4MtpStrataGguf {
+            strata,
+            out,
+            manifest,
+        } => qwen4_strata::mtp_gguf(&strata, &out, manifest.as_deref()),
+        Command::Qwen4MtpStrataRt {
+            strata,
+            out,
+            manifest,
+            norm_offset,
+        } => qwen4_strata::mtp_runtime(&strata, &out, manifest.as_deref(), norm_offset),
+        Command::Qwen4VisionGguf {
+            strata,
+            out,
+            manifest,
+            check_template,
+        } => qwen4_strata::vision_gguf(
+            &strata,
+            &out,
+            manifest.as_deref(),
+            check_template.as_deref(),
         ),
         Command::Tokenizer { gguf, out } => Gguf::read(&gguf)
             .map_err(|why| Failure(format!("{}: {why}", gguf.display())))

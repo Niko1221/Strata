@@ -6437,7 +6437,7 @@ bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::Exp
         if (!strata_path.empty()) {
             if (!lay.sk) {
                 err = "the GGUF declares qwen4exp.strata_experts (" + strata_path +
-                      "), but the pack's native_experts.txt is not a v6 Q4S layout (repack with qwen4_strata_pack_fix.py --q4s)";
+                      "), but the pack's native_experts.txt is not a v6 Q4S layout (repack with strata-prepare qwen4-pack-fix --q4s)";
                 return false;
             }
             strata::artifact::StrataFileReader rd;

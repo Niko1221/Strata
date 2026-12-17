@@ -8,7 +8,8 @@ use strata_gguf::model::{Gguf, Meta, Tensor, block, type_name};
 use crate::encode::{Rounding, bf16_bytes, iq4_nl, q4_0, q8_0};
 use crate::files::{failed, file_name, read_range};
 use crate::quants::{BF16, F16, F32, IQ4_NL, Q4_0, Q8_0, dequantize};
-use crate::runtime::{Dense, Sink, native_experts};
+use crate::runtime::{Dense, Sink, native_experts, write_dense};
+use crate::values::tuple;
 use crate::{Failure, shown};
 
 const LAYER: &str = "mtp.layers.0.";
@@ -48,18 +49,7 @@ fn quantize(kind: u32, values: &[f32]) -> Vec<u8> {
     }
 }
 
-/// A shape as Python writes a tuple.
-fn tuple(dims: &[u64]) -> String {
-    match dims {
-        [one] => format!("({one},)"),
-        _ => {
-            let parts: Vec<String> = dims.iter().map(u64::to_string).collect();
-            format!("({})", parts.join(", "))
-        }
-    }
-}
-
-fn finite(name: &str, values: &[f32]) -> Result<(), Failure> {
+pub fn finite(name: &str, values: &[f32]) -> Result<(), Failure> {
     if values.iter().all(|value| value.is_finite()) {
         Ok(())
     } else {
@@ -78,7 +68,7 @@ fn split_rows<T: Copy>(data: &[T], row: usize, at: usize) -> (Vec<T>, Vec<T>) {
     (left, right)
 }
 
-fn f32_bytes(values: &[f32]) -> Vec<u8> {
+pub fn f32_bytes(values: &[f32]) -> Vec<u8> {
     values
         .iter()
         .flat_map(|value| value.to_le_bytes())
@@ -624,6 +614,262 @@ impl<'a> Checkpoint<'a> {
     }
 }
 
+/// The dimensions of a Hugging Face MTP head, read from its tensors' shapes.
+pub struct Head {
+    n: u64,
+    hc: u64,
+    hc_dim: u64,
+    lr: u64,
+    /// The routed experts.
+    pub ne: u64,
+    ff_shared: u64,
+    head_dim: u64,
+    heads: u64,
+    kv_heads: u64,
+    /// The rows of the indexer's projection and the size of its norms, when the head has an indexer.
+    indexer: Option<(u64, u64)>,
+}
+
+/// A dense tensor of a runtime: its name, kind, rows, columns and bytes.
+pub type Entry = (String, &'static str, u64, u64, Vec<u8>);
+
+/// Reads a tensor by key and shape as f32 values.
+pub type Values<'a> = &'a dyn Fn(&str, &[u64]) -> Result<Vec<f32>, Failure>;
+
+impl Head {
+    /// The dimensions of a head of width `n` and hyper-connection width `hc_dim`; `first(key)` is the first dimension of a tensor,
+    /// `has(key)` whether the head has it.
+    pub fn read(
+        n: u64,
+        hc_dim: u64,
+        first: &dyn Fn(&str) -> Result<u64, Failure>,
+        has: &dyn Fn(&str) -> bool,
+    ) -> Result<Self, Failure> {
+        if n == 0 || !hc_dim.is_multiple_of(n) {
+            return Err(Failure(format!(
+                "HC_DIM ({hc_dim}) is not a multiple of N ({n})"
+            )));
+        }
+        let head_dim = first(&format!("{LAYER}self_attn.q_norm.weight"))?;
+        let q_out = first(&format!("{LAYER}self_attn.q_proj.weight"))?;
+        let kv_out = first(&format!("{LAYER}self_attn.k_proj.weight"))?;
+        let (Some(heads), Some(kv_heads)) = (
+            q_out.checked_div(2 * head_dim),
+            kv_out.checked_div(head_dim),
+        ) else {
+            return Err(Failure(format!(
+                "{LAYER}self_attn.q_norm.weight: a head of no dimensions"
+            )));
+        };
+        let indexer = format!("{LAYER}self_attn.indexer.index_qk_proj.weight");
+        Ok(Self {
+            n,
+            hc: hc_dim / n,
+            hc_dim,
+            lr: first("mtp.hyper_connection_mixer.input_mix_weight_down.weight")?,
+            ne: first(&format!("{LAYER}mlp.gate.weight"))?,
+            ff_shared: first(&format!("{LAYER}mlp.shared_expert.gate_proj.weight"))?,
+            head_dim,
+            heads,
+            kv_heads,
+            indexer: if has(&indexer) {
+                Some((
+                    first(&indexer)?,
+                    first(&format!("{LAYER}self_attn.indexer.q_layernorm.weight"))?,
+                ))
+            } else {
+                None
+            },
+        })
+    }
+
+    /// The dense tensors in name order: Q8_0 projections, BF16 mixers, router and shared gate, F32 RMSNorm weights moved by
+    /// `offset`; `values(key, shape)` reads a tensor.
+    pub fn dense(
+        &self,
+        fc_embedding: &[f32],
+        offset: f32,
+        values: Values,
+    ) -> Result<Vec<Entry>, Failure> {
+        let (n, hc_dim, lr, head_dim) = (self.n, self.hc_dim, self.lr, self.head_dim);
+        let mut entries: Vec<Entry> = Vec::new();
+        let mut norms = vec![
+            (
+                "pre_fc_norm_embedding.weight".to_owned(),
+                "mtp.pre_fc_norm_embedding.weight".to_owned(),
+                n,
+            ),
+            (
+                "pre_fc_norm_hidden.weight".to_owned(),
+                "mtp.pre_fc_norm_hidden.weight".to_owned(),
+                hc_dim,
+            ),
+            (
+                "hyper_connection_mixer.hc_norm.weight".to_owned(),
+                "mtp.hyper_connection_mixer.hc_norm.weight".to_owned(),
+                hc_dim,
+            ),
+        ];
+        for name in ["attn_hyper_connection", "mlp_hyper_connection"] {
+            norms.push((
+                format!("{name}.hc_norm.weight"),
+                format!("{LAYER}{name}.hc_norm.weight"),
+                hc_dim,
+            ));
+        }
+        for name in ["q_norm", "k_norm"] {
+            norms.push((
+                format!("self_attn.{name}.weight"),
+                format!("{LAYER}self_attn.{name}.weight"),
+                head_dim,
+            ));
+        }
+        let mut q8 = vec![
+            (
+                "fc_hidden.weight".to_owned(),
+                "mtp.fc_hidden.weight".to_owned(),
+                n,
+                n,
+            ),
+            (
+                "self_attn.q_proj.weight".to_owned(),
+                format!("{LAYER}self_attn.q_proj.weight"),
+                self.heads * 2 * head_dim,
+                n,
+            ),
+            (
+                "self_attn.k_proj.weight".to_owned(),
+                format!("{LAYER}self_attn.k_proj.weight"),
+                self.kv_heads * head_dim,
+                n,
+            ),
+            (
+                "self_attn.v_proj.weight".to_owned(),
+                format!("{LAYER}self_attn.v_proj.weight"),
+                self.kv_heads * head_dim,
+                n,
+            ),
+            (
+                "self_attn.o_proj.weight".to_owned(),
+                format!("{LAYER}self_attn.o_proj.weight"),
+                n,
+                self.heads * head_dim,
+            ),
+        ];
+        if let Some((rows, dim)) = self.indexer {
+            q8.push((
+                "self_attn.indexer.index_qk_proj.weight".to_owned(),
+                format!("{LAYER}self_attn.indexer.index_qk_proj.weight"),
+                rows,
+                n,
+            ));
+            for name in ["q_layernorm", "k_layernorm"] {
+                norms.push((
+                    format!("self_attn.indexer.{name}.weight"),
+                    format!("{LAYER}self_attn.indexer.{name}.weight"),
+                    dim,
+                ));
+            }
+        }
+        for (name, rows, cols) in [
+            ("gate_proj", self.ff_shared, n),
+            ("up_proj", self.ff_shared, n),
+            ("down_proj", n, self.ff_shared),
+        ] {
+            q8.push((
+                format!("mlp.shared_expert.{name}.weight"),
+                format!("{LAYER}mlp.shared_expert.{name}.weight"),
+                rows,
+                cols,
+            ));
+        }
+        let mut bf16 = vec![
+            (
+                "hyper_connection_mixer.input_mix_weight_down.weight".to_owned(),
+                "mtp.hyper_connection_mixer.input_mix_weight_down.weight".to_owned(),
+                lr,
+                hc_dim,
+            ),
+            (
+                "hyper_connection_mixer.input_mix_weight_up.weight".to_owned(),
+                "mtp.hyper_connection_mixer.input_mix_weight_up.weight".to_owned(),
+                hc_dim,
+                lr,
+            ),
+            (
+                "mlp.gate.weight".to_owned(),
+                format!("{LAYER}mlp.gate.weight"),
+                self.ne,
+                n,
+            ),
+            (
+                "mlp.shared_expert_gate.weight".to_owned(),
+                format!("{LAYER}mlp.shared_expert_gate.weight"),
+                1,
+                n,
+            ),
+        ];
+        for name in ["attn_hyper_connection", "mlp_hyper_connection"] {
+            for (part, rows, cols) in [
+                ("input_mix_weight_down", lr, hc_dim),
+                ("block_inject_weight", self.hc, hc_dim),
+                ("input_mix_weight_up", hc_dim, lr),
+            ] {
+                bf16.push((
+                    format!("{name}.{part}.weight"),
+                    format!("{LAYER}{name}.{part}.weight"),
+                    rows,
+                    cols,
+                ));
+            }
+        }
+        for (name, key, size) in norms {
+            let moved: Vec<f32> = values(&key, &[size])?
+                .iter()
+                .map(|value| value + offset)
+                .collect();
+            entries.push((name, "f32", 1, size, f32_bytes(&moved)));
+        }
+        if !n.is_multiple_of(32) {
+            return Err(Failure(format!(
+                "mtp.fc_embedding.weight: Q8_0 requires cols % 32 == 0, got {n}"
+            )));
+        }
+        entries.push((
+            "fc_embedding.weight".to_owned(),
+            "q8_0",
+            n,
+            n,
+            q8_0(fc_embedding, Rounding::Away),
+        ));
+        for (name, key, rows, cols) in q8 {
+            if !cols.is_multiple_of(32) {
+                return Err(Failure(format!(
+                    "{key}: Q8_0 requires cols % 32 == 0, got {cols}"
+                )));
+            }
+            entries.push((
+                name,
+                "q8_0",
+                rows,
+                cols,
+                q8_0(&values(&key, &[rows, cols])?, Rounding::Away),
+            ));
+        }
+        for (name, key, rows, cols) in bf16 {
+            entries.push((
+                name,
+                "bf16",
+                rows,
+                cols,
+                bf16_bytes(&values(&key, &[rows, cols])?),
+            ));
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(entries)
+    }
+}
+
 /// The runtime of a Hugging Face MTP head (CodeMTP's mtp-coding-head.safetensors): its geometry read from the shapes, RMSNorm
 /// weights stored zero-centred moved by `offset`, the dense tensors in name order.
 fn from_safetensors(
@@ -648,220 +894,28 @@ fn from_safetensors(
             )));
         }
     };
-    let hc_dim = st.first("mtp.pre_fc_norm_hidden.weight")?;
-    if !hc_dim.is_multiple_of(n) {
-        return Err(Failure(format!(
-            "HC_DIM ({hc_dim}) is not a multiple of N ({n})"
-        )));
-    }
-    let hc = hc_dim / n;
-    let lr = st.first("mtp.hyper_connection_mixer.input_mix_weight_down.weight")?;
-    let ne = st.first(&format!("{LAYER}mlp.gate.weight"))?;
-    let ff_shared = st.first(&format!("{LAYER}mlp.shared_expert.gate_proj.weight"))?;
+    let head = Head::read(
+        n,
+        st.first("mtp.pre_fc_norm_hidden.weight")?,
+        &|key| st.first(key),
+        &|key| st.has(key),
+    )?;
     let down_shape = st.shape(&format!("{LAYER}mlp.experts.down_proj"))?;
     let ff = match down_shape[..] {
-        [experts, rows, width, ..] if experts == ne && rows == n => width,
+        [experts, rows, width, ..] if experts == head.ne && rows == n => width,
         _ => {
             return Err(Failure(format!(
-                "down_proj shape {} inconsistent with NE={ne}, N={n}",
-                tuple(&down_shape)
+                "down_proj shape {} inconsistent with NE={}, N={n}",
+                tuple(&down_shape),
+                head.ne
             )));
         }
-    };
-    let head_dim = st.first(&format!("{LAYER}self_attn.q_norm.weight"))?;
-    let q_out = st.first(&format!("{LAYER}self_attn.q_proj.weight"))?;
-    let kv_out = st.first(&format!("{LAYER}self_attn.k_proj.weight"))?;
-    let (Some(heads), Some(kv_heads)) = (
-        q_out.checked_div(2 * head_dim),
-        kv_out.checked_div(head_dim),
-    ) else {
-        return Err(Failure(format!(
-            "{LAYER}self_attn.q_norm.weight: a head of no dimensions"
-        )));
     };
     fs::create_dir_all(out).map_err(|error| failed(out, &error))?;
+    let entries = head.dense(&fc_embedding, offset, &|key, shape| st.values(key, shape))?;
+    let (dense_bytes, dense_tensors) = write_dense(out, &entries)?;
 
-    let mut entries: Vec<(String, &str, u64, u64, Vec<u8>)> = Vec::new();
-    let mut norm = |name: &str, key: &str, size: u64| -> Result<(), Failure> {
-        let values: Vec<f32> = st
-            .values(key, &[size])?
-            .iter()
-            .map(|value| value + offset)
-            .collect();
-        entries.push((name.to_owned(), "f32", 1, size, f32_bytes(&values)));
-        Ok(())
-    };
-    norm(
-        "pre_fc_norm_embedding.weight",
-        "mtp.pre_fc_norm_embedding.weight",
-        n,
-    )?;
-    norm(
-        "pre_fc_norm_hidden.weight",
-        "mtp.pre_fc_norm_hidden.weight",
-        hc_dim,
-    )?;
-    norm(
-        "hyper_connection_mixer.hc_norm.weight",
-        "mtp.hyper_connection_mixer.hc_norm.weight",
-        hc_dim,
-    )?;
-    for name in ["attn_hyper_connection", "mlp_hyper_connection"] {
-        norm(
-            &format!("{name}.hc_norm.weight"),
-            &format!("{LAYER}{name}.hc_norm.weight"),
-            hc_dim,
-        )?;
-    }
-    for name in ["q_norm", "k_norm"] {
-        norm(
-            &format!("self_attn.{name}.weight"),
-            &format!("{LAYER}self_attn.{name}.weight"),
-            head_dim,
-        )?;
-    }
-    let indexer = format!("{LAYER}self_attn.indexer.index_qk_proj.weight");
-    let index_rows = if st.has(&indexer) {
-        let index_dim = st.first(&format!("{LAYER}self_attn.indexer.q_layernorm.weight"))?;
-        for name in ["q_layernorm", "k_layernorm"] {
-            norm(
-                &format!("self_attn.indexer.{name}.weight"),
-                &format!("{LAYER}self_attn.indexer.{name}.weight"),
-                index_dim,
-            )?;
-        }
-        Some(st.first(&indexer)?)
-    } else {
-        None
-    };
-
-    if !n.is_multiple_of(32) {
-        return Err(Failure(format!(
-            "Can't quantize tensor with shape {} to Q8_0",
-            tuple(&[n, n])
-        )));
-    }
-    entries.push((
-        "fc_embedding.weight".to_owned(),
-        "q8_0",
-        n,
-        n,
-        q8_0(&fc_embedding, Rounding::Away),
-    ));
-    let mut q8 = vec![
-        (
-            "fc_hidden.weight".to_owned(),
-            "mtp.fc_hidden.weight".to_owned(),
-            n,
-            n,
-        ),
-        (
-            "self_attn.q_proj.weight".to_owned(),
-            format!("{LAYER}self_attn.q_proj.weight"),
-            heads * 2 * head_dim,
-            n,
-        ),
-        (
-            "self_attn.k_proj.weight".to_owned(),
-            format!("{LAYER}self_attn.k_proj.weight"),
-            kv_heads * head_dim,
-            n,
-        ),
-        (
-            "self_attn.v_proj.weight".to_owned(),
-            format!("{LAYER}self_attn.v_proj.weight"),
-            kv_heads * head_dim,
-            n,
-        ),
-        (
-            "self_attn.o_proj.weight".to_owned(),
-            format!("{LAYER}self_attn.o_proj.weight"),
-            n,
-            heads * head_dim,
-        ),
-    ];
-    if let Some(rows) = index_rows {
-        q8.push((
-            "self_attn.indexer.index_qk_proj.weight".to_owned(),
-            indexer,
-            rows,
-            n,
-        ));
-    }
-    for (name, rows, cols) in [
-        ("gate_proj", ff_shared, n),
-        ("up_proj", ff_shared, n),
-        ("down_proj", n, ff_shared),
-    ] {
-        q8.push((
-            format!("mlp.shared_expert.{name}.weight"),
-            format!("{LAYER}mlp.shared_expert.{name}.weight"),
-            rows,
-            cols,
-        ));
-    }
-    for (name, key, rows, cols) in q8 {
-        if !cols.is_multiple_of(32) {
-            return Err(Failure(format!(
-                "{key}: Q8_0 requires cols % 32 == 0, got {cols}"
-            )));
-        }
-        let values = st.values(&key, &[rows, cols])?;
-        entries.push((name, "q8_0", rows, cols, q8_0(&values, Rounding::Away)));
-    }
-
-    let mut bf16 = vec![
-        (
-            "hyper_connection_mixer.input_mix_weight_down.weight".to_owned(),
-            "mtp.hyper_connection_mixer.input_mix_weight_down.weight".to_owned(),
-            lr,
-            hc_dim,
-        ),
-        (
-            "hyper_connection_mixer.input_mix_weight_up.weight".to_owned(),
-            "mtp.hyper_connection_mixer.input_mix_weight_up.weight".to_owned(),
-            hc_dim,
-            lr,
-        ),
-        (
-            "mlp.gate.weight".to_owned(),
-            format!("{LAYER}mlp.gate.weight"),
-            ne,
-            n,
-        ),
-        (
-            "mlp.shared_expert_gate.weight".to_owned(),
-            format!("{LAYER}mlp.shared_expert_gate.weight"),
-            1,
-            n,
-        ),
-    ];
-    for name in ["attn_hyper_connection", "mlp_hyper_connection"] {
-        for (part, rows, cols) in [
-            ("input_mix_weight_down", lr, hc_dim),
-            ("block_inject_weight", hc, hc_dim),
-            ("input_mix_weight_up", hc_dim, lr),
-        ] {
-            bf16.push((
-                format!("{name}.{part}.weight"),
-                format!("{LAYER}{name}.{part}.weight"),
-                rows,
-                cols,
-            ));
-        }
-    }
-    for (name, key, rows, cols) in bf16 {
-        let values = st.values(&key, &[rows, cols])?;
-        entries.push((name, "bf16", rows, cols, bf16_bytes(&values)));
-    }
-
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut dense = Dense::create(out)?;
-    for (name, kind, rows, cols, bytes) in &entries {
-        dense.add(name, kind, *rows, *cols, bytes)?;
-    }
-    let (dense_bytes, lines) = dense.finish()?;
-
+    let ne = head.ne;
     let [values, bytes] = block(kind).map_err(|why| Failure(why.to_string()))?;
     if !n.is_multiple_of(values) || !ff.is_multiple_of(values) {
         return Err(Failure(format!(
@@ -891,7 +945,7 @@ fn from_safetensors(
         experts_bytes: ne * blob,
         experts: format!("native {0}/{0}", type_name(kind)),
         dense_bytes,
-        dense_tensors: lines.len(),
+        dense_tensors,
     })
 }
 

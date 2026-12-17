@@ -1,6 +1,6 @@
 """A .strata tier (Compact / Balanced / Ultra) of Qwen Qwen4-35B-A3B on a Mac: Q4-METAL's converter chain run by setup (the HF directory, the dense GGUF, the pack and its fix, the neutral profile, the draft
 layer), the run config for the Metal engine `strata`, the program table by backend, serve's start of such a config, the fit rows of the one memory pool and the launcher's adopt.  The outside world
-(downloads, pip, the tools themselves) is replaced: no engine, no Mac, nothing real is converted.
+(downloads, pip, the strata-prepare commands) is replaced: no engine, no Mac, nothing real is converted.
 
     python -m pytest tools/test_setup_qwen4_mac.py
 """
@@ -26,14 +26,14 @@ from test_setup_qwen4 import BLOB, TINY, ns  # noqa: E402
 
 
 def fake_tools(ran: list, fail: str | None = None):
-    """A `run` that records each tool's command line and writes what the real tool would: the dense GGUF, the pack folder, the draft layer's GGUF.  `fail`: the tool file name that stops."""
+    """A `run` that records each strata-prepare command line and writes what the real command would: the dense GGUF, the pack folder, the draft layer's GGUF.  `fail`: the command that stops."""
     def run(cmd, *a, **k):
         cmd = [str(c) for c in cmd]
         ran.append(cmd)
-        tool = Path(cmd[1]).name
+        tool = cmd[1]
         if tool == fail:
             raise SystemExit(1)
-        if tool in ("qwen4_strata_to_gguf.py", "qwen4_mtp_strata_to_gguf.py", "qwen4_vision_strata_to_gguf.py"):
+        if tool in ("qwen4-strata-gguf", "qwen4-mtp-strata-gguf", "qwen4-vision-gguf"):
             out = Path(cmd[cmd.index("--out") + 1])
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_bytes(b"gguf")
@@ -116,10 +116,10 @@ class Chain(unittest.TestCase):
             strata, ple, mtp = self.inputs(root)
             paths = F.metal_paths(root, "Compact")
             ran: list = []
-            with mock.patch.multiple(setup, run=fake_tools(ran), qwen4_ensure_zstd=lambda: None, say=lambda *x, **y: None):
+            with mock.patch.multiple(setup, run=fake_tools(ran), say=lambda *x, **y: None):
                 mtp_ok = setup.qwen4_metal_prepare(paths, strata, ple, tok_files(root), mtp)
             self.assertTrue(mtp_ok)
-            self.assertEqual([Path(c[1]).name for c in ran], ["qwen4_strata_to_gguf.py", "iq-pack", "qwen4_strata_pack_fix.py", "qwen4_mtp_strata_to_gguf.py"])
+            self.assertEqual([c[1] for c in ran], ["qwen4-strata-gguf", "iq-pack", "qwen4-pack-fix", "qwen4-mtp-strata-gguf"])
             self.assertEqual(ran[0][2:], ["--strata", str(strata), "--hf-dir", str(paths["hf"]), "--ple-gguf", str(ple), "--out", str(paths["gguf"])])
             self.assertEqual(ran[1][2:], ["--gguf", str(paths["gguf"]), "--out", str(paths["pack"]), "--compat-bf16"])
             self.assertEqual(ran[2][2:], [str(paths["pack"])])
@@ -135,15 +135,15 @@ class Chain(unittest.TestCase):
             strata, ple, mtp = self.inputs(root)
             paths = F.metal_paths(root, "Balanced")
             ran: list = []
-            with mock.patch.multiple(setup, run=fake_tools(ran), qwen4_ensure_zstd=lambda: None, say=lambda *x, **y: None):
+            with mock.patch.multiple(setup, run=fake_tools(ran), say=lambda *x, **y: None):
                 setup.qwen4_metal_prepare(paths, strata, ple, tok_files(root), mtp)
                 first = len(ran)
                 self.assertEqual(setup.qwen4_metal_prepare(paths, strata, ple, tok_files(root), mtp), True)
             self.assertEqual((first, len(ran)), (4, 4))                                               # nothing ran the second time
-            with mock.patch.multiple(setup, run=fake_tools(ran), qwen4_ensure_zstd=lambda: None, say=lambda *x, **y: None):
+            with mock.patch.multiple(setup, run=fake_tools(ran), say=lambda *x, **y: None):
                 os.utime(strata, None)                                                                # a newer .strata: the conversion and what depends on it run again, not the draft layer
                 setup.qwen4_metal_prepare(paths, strata, ple, tok_files(root), mtp)
-            self.assertEqual([Path(c[1]).name for c in ran[4:]], ["qwen4_strata_to_gguf.py", "iq-pack", "qwen4_strata_pack_fix.py"])
+            self.assertEqual([c[1] for c in ran[4:]], ["qwen4-strata-gguf", "iq-pack", "qwen4-pack-fix"])
 
     def test_a_failing_draft_layer_step_is_one_warning_and_mtp_off(self):
         with tempfile.TemporaryDirectory() as d:
@@ -151,7 +151,7 @@ class Chain(unittest.TestCase):
             strata, ple, mtp = self.inputs(root)
             paths = F.metal_paths(root, "Compact")
             warned: list = []
-            with mock.patch.multiple(setup, run=fake_tools([], fail="qwen4_mtp_strata_to_gguf.py"), qwen4_ensure_zstd=lambda: None, say=lambda *x, **y: None, warn=lambda t="", *x: warned.append(t)):
+            with mock.patch.multiple(setup, run=fake_tools([], fail="qwen4-mtp-strata-gguf"), say=lambda *x, **y: None, warn=lambda t="", *x: warned.append(t)):
                 self.assertFalse(setup.qwen4_metal_prepare(paths, strata, ple, tok_files(root), mtp))
             self.assertEqual(len(warned), 1)
             self.assertIn("MTP is off", warned[0])
@@ -162,24 +162,18 @@ class Chain(unittest.TestCase):
             root = Path(d)
             strata, ple, _mtp = self.inputs(root)
             ran: list = []
-            with mock.patch.multiple(setup, run=fake_tools(ran), qwen4_ensure_zstd=lambda: None, say=lambda *x, **y: None):
+            with mock.patch.multiple(setup, run=fake_tools(ran), say=lambda *x, **y: None):
                 self.assertFalse(setup.qwen4_metal_prepare(F.metal_paths(root, "Compact"), strata, ple, tok_files(root), None))
-            self.assertNotIn("qwen4_mtp_strata_to_gguf.py", [Path(c[1]).name for c in ran])
+            self.assertNotIn("qwen4-mtp-strata-gguf", [c[1] for c in ran])
 
     def test_a_failing_required_step_stops(self):
-        for tool in ("qwen4_strata_to_gguf.py", "iq-pack", "qwen4_strata_pack_fix.py"):
+        for tool in ("qwen4-strata-gguf", "iq-pack", "qwen4-pack-fix"):
             with self.subTest(tool=tool), tempfile.TemporaryDirectory() as d:
                 root = Path(d)
                 strata, ple, mtp = self.inputs(root)
-                with mock.patch.multiple(setup, run=fake_tools([], fail=tool), qwen4_ensure_zstd=lambda: None, say=lambda *x, **y: None):
+                with mock.patch.multiple(setup, run=fake_tools([], fail=tool), say=lambda *x, **y: None):
                     with self.assertRaises(SystemExit):
                         setup.qwen4_metal_prepare(F.metal_paths(root, "Compact"), strata, ple, tok_files(root), mtp)
-
-    def test_a_missing_tool_is_one_plain_sentence(self):
-        with mock.patch.object(setup, "ROOT", Path(tempfile.gettempdir()) / "no-such-strata-tree"), mock.patch.object(setup, "fail", side_effect=SystemExit(1)) as fail:
-            with self.assertRaises(SystemExit):
-                setup.qwen4_metal_tool("to_gguf", "converts the model")
-        self.assertIn("tools/qwen4_strata_to_gguf.py", fail.call_args[0][0])
 
 
 class Install(unittest.TestCase):
@@ -213,7 +207,7 @@ class Install(unittest.TestCase):
             def fake_optional(a_, name, folder, own, model, extra=(), what=""):
                 return fake_fetch(a_, name, folder, own) if mtp_file else None
             patches = dict(say=lambda *x, **y: says.append(" ".join(map(str, x))), ok=lambda t="": says.append("ok " + t), warn=lambda t="", *x: says.append("warn " + t), step=lambda *x: None,
-                           pip_install=lambda *x, **y: None, runtime_packages=lambda: [], own_strata_check=lambda p: None, qwen4_ensure_zstd=lambda: None,
+                           pip_install=lambda *x, **y: None, runtime_packages=lambda: [], own_strata_check=lambda p: None,
                            engine_step=lambda *x, **y: (None, eng, {"version": "9"}, [], gpu, "none"), data_folder_for=lambda a: (root / "data", False), home=lambda: root,
                            write_setup_config=lambda path, cfg, *x, **y: written.update(path=path, cfg=cfg), write_run_script=lambda *x, **y: Path("run.sh"),
                            engine_exe=lambda e: "component:strata-q4-lite", run_tag=lambda a, family, fam, model: fam["tag"] + model.lower(),
@@ -228,7 +222,7 @@ class Install(unittest.TestCase):
         rc, w, says, fetched, ran, root = self.run_install(model="Compact", seed=seed)
         self.assertEqual(rc, 0)
         self.assertNotIn(F.MTP_FILE, fetched)
-        self.assertNotIn("qwen4_mtp_strata_to_gguf.py", [Path(c[1]).name for c in ran])            # no draft-layer conversion either
+        self.assertNotIn("qwen4-mtp-strata-gguf", [c[1] for c in ran])            # no draft-layer conversion either
         self.assertNotIn(F.MTP_CONFIG_KEY, w["cfg"])
         self.assertTrue(any("Draft layer not downloaded; turn Drafting to MTP to download it" in s for s in says), says)
         rc, w, says, fetched, ran, root = self.run_install(model="Compact", seed=seed, mtp="on")    # named: fetched and converted
@@ -261,7 +255,7 @@ class Install(unittest.TestCase):
             self.assertNotIn(flag, cfg["args"])
         for f in ("--model", "--max-ctx", "--mtp"):                                                               # the standalone host's spellings are not here
             self.assertNotIn(f, cfg["args"])
-        self.assertEqual([Path(c[1]).name for c in ran], ["qwen4_strata_to_gguf.py", "iq-pack", "qwen4_strata_pack_fix.py", "qwen4_mtp_strata_to_gguf.py", "qwen4_vision_strata_to_gguf.py"])
+        self.assertEqual([c[1] for c in ran], ["qwen4-strata-gguf", "iq-pack", "qwen4-pack-fix", "qwen4-mtp-strata-gguf", "qwen4-vision-gguf"])
         self.assertEqual(ran[-1][2:], ["--strata", str(folder / F.VISION_FILE), "--out", str(paths["mmproj"])])
         self.assertFalse(any("Memory plan" in s or "never wrong" in s or "share the one memory pool" in s for s in says), says)
 
@@ -293,11 +287,11 @@ class Install(unittest.TestCase):
         cfg = w["cfg"]
         self.assertNotIn(F.MTP_FILE, fetched)
         self.assertNotIn(F.MTP_CONFIG_KEY, cfg)
-        self.assertNotIn("qwen4_mtp_strata_to_gguf.py", [Path(c[1]).name for c in ran])
+        self.assertNotIn("qwen4-mtp-strata-gguf", [c[1] for c in ran])
         self.assertEqual(cfg["exe"], "component:strata-q4-lite")
 
     def test_a_failing_draft_layer_still_installs(self):
-        rc, w, says, fetched, ran, root = self.run_install(model="Compact", fail="qwen4_mtp_strata_to_gguf.py")
+        rc, w, says, fetched, ran, root = self.run_install(model="Compact", fail="qwen4-mtp-strata-gguf")
         self.assertEqual(rc, 0)
         self.assertNotIn(F.MTP_CONFIG_KEY, w["cfg"])
         self.assertTrue(any(s.startswith("warn") and "MTP is off" in s for s in says), says)
@@ -308,31 +302,15 @@ class Install(unittest.TestCase):
         self.assertIn(F.VISION_FILE, fetched, "0.2.28 (owner): the picture file comes with the model; the box only decides use")
         self.assertNotIn("--vision", cfg["args"])
         self.assertNotIn("vision", cfg)
-        self.assertNotIn("qwen4_vision_strata_to_gguf.py", [Path(c[1]).name for c in ran])
+        self.assertNotIn("qwen4-vision-gguf", [c[1] for c in ran])
 
     def test_a_failing_picture_conversion_is_one_warning_and_pictures_off(self):
-        rc, w, says, fetched, ran, root = self.run_install(model="Compact", fail="qwen4_vision_strata_to_gguf.py")
+        rc, w, says, fetched, ran, root = self.run_install(model="Compact", fail="qwen4-vision-gguf")
         self.assertEqual(rc, 0)
         self.assertNotIn("vision", w["cfg"])
         self.assertNotIn("--vision", w["cfg"]["args"])
         self.assertEqual(len([s for s in says if s.startswith("warn") and "picture reader" in s]), 1, says)
         self.assertIn(F.MTP_CONFIG_KEY, w["cfg"])                                                         # the draft layer is not touched by it
-
-    def test_a_missing_picture_tool_is_one_sentence_and_pictures_off(self):
-        real_root = setup.ROOT
-        with tempfile.TemporaryDirectory() as d:
-            fake_root = Path(d)
-            for rel in F.METAL_TOOLS.values():
-                if "vision" not in rel:
-                    (fake_root / rel).parent.mkdir(parents=True, exist_ok=True)
-                    (fake_root / rel).write_text("# fake", encoding="utf-8")
-            (fake_root / "tests" / "data").mkdir(parents=True)
-            with mock.patch.object(setup, "ROOT", fake_root):
-                rc, w, says, fetched, ran, root = self.run_install(model="Compact")
-        self.assertEqual(rc, 0)
-        self.assertNotIn("vision", w["cfg"])
-        self.assertTrue(any(s == "warn " + F.METAL_COMING_NOTE for s in says), says)
-        self.assertEqual(real_root, setup.ROOT)
 
     def test_no_reader_program_in_the_engine_package_means_pictures_off(self):
         rc, w, says, fetched, ran, root = self.run_install(model="Compact", reader=False)
@@ -342,7 +320,7 @@ class Install(unittest.TestCase):
 
     def test_a_failing_conversion_stops_before_a_config_is_written(self):
         with self.assertRaises(SystemExit):
-            self.run_install(model="Compact", fail="qwen4_strata_to_gguf.py")
+            self.run_install(model="Compact", fail="qwen4-strata-gguf")
 
     def test_no_kv_flag_is_ever_written_on_a_mac(self):
         for word in (None, "fp16", "int8", "q4_0"):
@@ -491,8 +469,9 @@ class Catalog(unittest.TestCase):
             self.assertEqual(any(level == "warn" and "needs a newer engine" in text for text, level in events), warned, (backend, events))
 
 
-class ZstandardForTheConverters(unittest.TestCase):
-    """The Mac converters read the .strata manifest (zstd).  The app's install mode never runs pip, so the package has to be IN the hash-locked bundle, and setup must say so plainly when it is not."""
+class ZstandardForTheManifest(unittest.TestCase):
+    """The model scan and the main route's expert profile read the .strata manifest (zstd).  The app's install mode never runs pip, so the package has to be IN the hash-locked bundle, and setup must
+    say so plainly when it is not."""
 
     def test_every_runtime_lock_names_zstandard_with_a_hash(self):
         import re

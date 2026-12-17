@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::Failure;
 use crate::files::{failed, write_file};
+use crate::qwen4_mtp::Entry;
 
 const DENSE_ALIGN: u64 = 256;
 
@@ -106,4 +107,14 @@ pub fn native_experts(
         )
         .as_bytes(),
     )
+}
+
+/// dense.bin and dense.txt of the runtime folder `out` from its dense tensors in order; dense.bin's size and how many tensors.
+pub fn write_dense(out: &Path, entries: &[Entry]) -> Result<(u64, usize), Failure> {
+    let mut dense = Dense::create(out)?;
+    for (name, kind, rows, cols, bytes) in entries {
+        dense.add(name, kind, *rows, *cols, bytes)?;
+    }
+    let (size, lines) = dense.finish()?;
+    Ok((size, lines.len()))
 }

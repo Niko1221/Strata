@@ -3154,7 +3154,7 @@ bool validate_q4s_strata_against_layout(const std::string& strata_path, const st
                                         strata::q4lite::Q4File& qf, std::string& err) {
     if (!lay.sk) {
         err = "GGUF declares qwen4exp.strata_experts (" + strata_path +
-              "), but the pack's native_experts.txt is not v6 Q4S (sk) format - re-run qwen4_strata_pack_fix.py --q4s";
+              "), but the pack's native_experts.txt is not v6 Q4S (sk) format - re-run strata-prepare qwen4-pack-fix --q4s";
         return false;
     }
     if (!qf.open(strata_path, err)) {

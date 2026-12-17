@@ -4,7 +4,7 @@
 #   q4_vision_gate.sh <worktree> <Qwen4-35B-A3B-Vision.strata> <out dir> [gpu|cpu]
 #
 # Needs in <worktree>: build/strata-q4-lite (cmake -S engine/src/q4lite -B build), bv/bin/strata-vision and bv/own/strata-vision-own-compare (cmake -S terminal/tools/vision -B bv -DSTRATA_VISION_CUDA=ON
-# [-DSTRATA_VISION_HIP=ON ...] and the two targets), and a Python with numpy, Pillow and the gguf package (terminal/tools/qwen4_vision_strata_to_gguf.py).  Per picture it writes the reference
+# [-DSTRATA_VISION_HIP=ON ...] and the two targets), terminal/bin/strata-prepare (its qwen4-vision-gguf command writes the mmproj) and a Python with Pillow (the test pictures).  Per picture it writes the reference
 # embeddings (strata-vision on the mmproj converted from the same Vision.strata) and ours (strata-q4-lite --encode-image) and prints the comparison line of strata-vision-own-compare:
 # global cosine, the smallest and the mean per-token cosine, max |a - b|.  The gate is global >= 0.999 and tokmean >= 0.999 for every picture (tokmin, the worst single token, is reported).
 set -u
@@ -13,7 +13,7 @@ ENG="$W/build/strata-q4-lite"; VIS="$W/bv/bin/strata-vision"; CMP="$W/bv/own/str
 mkdir -p "$OUT/pics"
 PY="${PYTHON:-python3}"
 if [ ! -f "$OUT/mmproj.gguf" ]; then
-  "$PY" "$W/terminal/tools/qwen4_vision_strata_to_gguf.py" --strata "$V" --out "$OUT/mmproj.gguf" ${MANIFEST:+--manifest "$MANIFEST"} || { echo "GATE-VISION convert failed"; exit 2; }
+  "$W/terminal/bin/strata-prepare" qwen4-vision-gguf --strata "$V" --out "$OUT/mmproj.gguf" ${MANIFEST:+--manifest "$MANIFEST"} || { echo "GATE-VISION convert failed"; exit 2; }
 fi
 if [ ! -f "$OUT/pics/made" ]; then
   "$PY" "$W/terminal/tools/vision/own/make_test_images.py" "$OUT/pics" > "$OUT/pics/made" || { echo "GATE-VISION make images failed"; exit 2; }

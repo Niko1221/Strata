@@ -11344,7 +11344,7 @@ def _shard_is_pinned(shard1: Path, build: str) -> bool:
 
 def qwen4_gguf_metal_mtp(a, prep: Path, folder: Path, own: bool, trunk, extra_dirs, defer: bool) -> Path | None:
     """The draft layer of a UD build on a Mac (Q4-METAL2, M5 Max, released engine 0.1.74: greedy-identical to no drafting, 1.45-1.8x faster): the .strata tiers' Metal layout.  MTP.strata (0.38 GB, fetched with
-    a fresh download or when the person names the layer; an installed model with Auto only uses one that is already there) -> qwen4_mtp_strata_to_gguf.py -> <prep>/mtp/mtp-q2_0.gguf, and <prep>/mtp/rt holding the
+    a fresh download or when the person names the layer; an installed model with Auto only uses one that is already there) -> strata-prepare qwen4-mtp-strata-gguf -> <prep>/mtp/mtp-q2_0.gguf, and <prep>/mtp/rt holding the
     draft vocab; the start passes `--mtp <prep>/mtp/rt --spec 3`.  The GGUF reads the MTP experts from the .strata it was made from, so the path is recorded beside it (mtp-source.txt) and the start
     checks it.  None (one plain line) when it cannot be made: the model runs without drafting."""
     if defer:
@@ -11361,10 +11361,9 @@ def qwen4_gguf_metal_mtp(a, prep: Path, folder: Path, own: bool, trunk, extra_di
     try:
         source = mdir / qwen4_family.METAL_MTP_SOURCE_FILE
         if not qwen4_fresh(gguf, strata) or not source.is_file() or source.read_text(encoding="utf-8").strip() != str(strata):
-            qwen4_ensure_zstd()
             mdir.mkdir(parents=True, exist_ok=True)
             say("  Converting the draft layer ...")
-            run([sys.executable, str(qwen4_metal_tool("mtp_to_gguf", "converts the draft layer")), "--strata", str(strata), "--out", str(gguf)])
+            run(prepare_command("qwen4-mtp-strata-gguf", "--strata", str(strata), "--out", str(gguf)))
             source.write_text(str(strata), encoding="utf-8")
         rt.mkdir(parents=True, exist_ok=True)
         vocab = ROOT / "data" / "draft_vocab.bin"
@@ -11692,22 +11691,13 @@ def qwen4_tokenizer_raw(model: Path | None, out: Path, folder: Path | None = Non
 
 
 def qwen4_ensure_zstd() -> None:
-    """The Mac converter reads the .strata's manifest (zstd): `zstandard` is installed into setup's Python when it is not there (the Mac setup Python has none)."""
+    """The main route's expert profile reads the hot order in the .strata's manifest (zstd): `zstandard` is installed into setup's Python when it is not there."""
     try:
         import zstandard  # noqa: F401
     except ImportError:
         if CONTROL:                                    # the app's install mode never runs pip (its packages are hash-locked): it either has the module or it does not
             fail("this copy of Strata lacks the zstandard package, which reads the manifest of the Qwen4-35B-A3B .strata file", "reinstall the Strata app")
         pip_install(["zstandard"], "zstandard (reads the manifest of the .strata file)")
-
-
-def qwen4_metal_tool(key: str, what: str) -> Path:
-    """One of the Mac conversion tools (qwen4_family.METAL_TOOLS): its path, or one plain sentence and a stop when this Strata does not have it."""
-    rel = qwen4_family.METAL_TOOLS[key]
-    p = ROOT / rel
-    if not p.is_file():
-        fail(f"the tool that {what} ({rel}) is not in this Strata, so the Mac install of the Qwen4-35B-A3B builds cannot go on", "update Strata and run this again")
-    return p
 
 
 def qwen4_fresh(out: Path, *inputs) -> bool:
@@ -11722,19 +11712,15 @@ def qwen4_fresh(out: Path, *inputs) -> bool:
 
 
 def qwen4_metal_vision(paths: dict, vision_strata: Path | None) -> bool:
-    """The picture reader of a .strata tier on a Mac: qwen4_vision_strata_to_gguf.py writes the mmproj GGUF from Vision.strata (about 1 s, 0.9 GB; tensor-identical to Unsloth's mmproj-BF16.gguf, so the existing
-    picture reader takes it).  Optional: a missing tool or any failure is one warning and False (pictures off), never a failed install."""
+    """The picture reader of a .strata tier on a Mac: strata-prepare qwen4-vision-gguf writes the mmproj GGUF from Vision.strata (about 1 s, 0.9 GB; tensor-identical to Unsloth's mmproj-BF16.gguf, so the
+    existing picture reader takes it).  Optional: any failure is one warning and False (pictures off), never a failed install."""
     if vision_strata is None:
-        return False
-    tool = ROOT / qwen4_family.METAL_TOOLS["vision_to_gguf"]
-    if not tool.is_file():
-        warn(qwen4_family.METAL_COMING_NOTE)
         return False
     try:
         if not qwen4_fresh(paths["mmproj"], vision_strata):
             paths["vision_dir"].mkdir(parents=True, exist_ok=True)
             say("  Converting the picture reader ...")
-            run([sys.executable, str(tool), "--strata", str(vision_strata), "--out", str(paths["mmproj"])])
+            run(prepare_command("qwen4-vision-gguf", "--strata", str(vision_strata), "--out", str(paths["mmproj"])))
     except (SystemExit, subprocess.SubprocessError, OSError) as e:
         warn(f"the picture reader could not be prepared ({e}): pictures are off for this build")
         return False
@@ -11744,24 +11730,23 @@ def qwen4_metal_vision(paths: dict, vision_strata: Path | None) -> bool:
 def qwen4_metal_prepare(paths: dict, strata: Path, ple: Path, tok: dict, mtp_strata: Path | None) -> bool:
     """Step 6 of a .strata tier on a Mac (Q4-METAL's chain, once per model, each step skipped when its output is newer than its inputs):
     1) the HF directory the converter reads (tokenizer-compat/ and generation_config.json from the flat tokenizer files),
-    2) qwen4_strata_to_gguf.py: the dense half as a qwen4exp GGUF (the experts stay in the .strata: its path is in the GGUF),
-    3) strata-prepare iq-pack --compat-bf16 and qwen4_strata_pack_fix.py: the engine pack, then the layout fix for the placeholder expert tensors,
+    2) strata-prepare qwen4-strata-gguf: the dense half as a qwen4exp GGUF (the experts stay in the .strata: its path is in the GGUF),
+    3) strata-prepare iq-pack --compat-bf16 and qwen4-pack-fix: the engine pack, then the layout fix for the placeholder expert tensors,
     4) the neutral expert profile,
-    5) the draft layer: qwen4_mtp_strata_to_gguf.py and the empty rt folder (optional: any failure is one warning and False, MTP off).
+    5) the draft layer: strata-prepare qwen4-mtp-strata-gguf and the empty rt folder (optional: any failure is one warning and False, MTP off).
     A failing required step stops with one plain sentence.  Returns whether the draft layer is ready."""
     d = paths["dir"]
     d.mkdir(parents=True, exist_ok=True)
-    qwen4_ensure_zstd()
     qwen4_family.build_hf_dir(tok, paths["hf"])
     gguf = paths["gguf"]
     if not qwen4_fresh(gguf, strata, ple):
         say("  Converting the model for the Mac engine (about 30 seconds, one time) ...")
-        run([sys.executable, str(qwen4_metal_tool("to_gguf", "converts the model")), "--strata", str(strata), "--hf-dir", str(paths["hf"]), "--ple-gguf", str(ple), "--out", str(gguf)])
+        run(prepare_command("qwen4-strata-gguf", "--strata", str(strata), "--hf-dir", str(paths["hf"]), "--ple-gguf", str(ple), "--out", str(gguf)))
     pack, mark = paths["pack"], paths["pack"] / ".strata-pack-fixed"
     if not (qwen4_fresh(mark, gguf) and (pack / "native_experts.txt").is_file() and (pack / "tokenizer" / "vocab.json").is_file()):
         say("  Making the engine pack ...")
         run(prepare_command("iq-pack", "--gguf", str(gguf), "--out", str(pack), "--compat-bf16"))
-        run([sys.executable, str(qwen4_metal_tool("pack_fix", "fixes the engine pack")), str(pack)])
+        run(prepare_command("qwen4-pack-fix", str(pack)))
         mark.write_text("fixed after the conversion of " + gguf.name + "\n", encoding="utf-8")
     if not paths["profile"].is_file():
         qwen4_family.write_uniform_profile(paths["profile"])                  # the neutral 40 x 256 profile: the same bytes as qwen4_neutral_profile.py
@@ -11771,7 +11756,7 @@ def qwen4_metal_prepare(paths: dict, strata: Path, ple: Path, tok: dict, mtp_str
         if not qwen4_fresh(paths["mtp_gguf"], mtp_strata):
             paths["mtp_dir"].mkdir(parents=True, exist_ok=True)
             say("  Converting the draft layer ...")
-            run([sys.executable, str(qwen4_metal_tool("mtp_to_gguf", "converts the draft layer")), "--strata", str(mtp_strata), "--out", str(paths["mtp_gguf"])])
+            run(prepare_command("qwen4-mtp-strata-gguf", "--strata", str(mtp_strata), "--out", str(paths["mtp_gguf"])))
         paths["mtp_rt"].mkdir(parents=True, exist_ok=True)
     except (SystemExit, subprocess.SubprocessError, OSError) as e:
         warn(f"the draft layer could not be prepared ({e}): MTP is off for this build")
@@ -11813,7 +11798,6 @@ def install_qwen4_metal(a, family, fam, gpu, port, adopted, *, model, ctx, tag, 
 
     step(3, "Python packages")
     pip_install(runtime_packages(), "numpy, jinja2, regex, pyyaml, tqdm, requests, cmake, ninja, pillow, psutil, textual (the screens)")
-    qwen4_ensure_zstd()
 
     step(4, "the Qwen4-35B-A3B engine")
     SHAPE_ENGINE.clear()
@@ -11890,29 +11874,16 @@ def install_qwen4_metal(a, family, fam, gpu, port, adopted, *, model, ctx, tag, 
     return start(cfg_path, port)
 
 
-def qwen4_main_tool(key: str, what: str) -> Path:
-    """One of the main-engine conversion tools (qwen4_family.MAIN_TOOLS): its path, or one plain sentence and a stop when this Strata does not have it."""
-    rel = qwen4_family.MAIN_TOOLS[key]
-    p = ROOT / rel
-    if not p.is_file():
-        fail(f"the tool that {what} ({rel}) is not in this Strata, so preparing Qwen4-35B-A3B for the main engine cannot go on", "update Strata and run this again")
-    return p
-
-
 def qwen4_main_vision(paths: dict, vision_strata: Path | None) -> bool:
     """Convert Qwen4-35B-A3B-Vision.strata to mmproj GGUF for the main `strata` engine (`strata-vision --mmproj`).
     Optional: any failure is one warning and False (pictures off), never a failed install."""
     if vision_strata is None:
         return False
-    tool = ROOT / qwen4_family.MAIN_TOOLS["vision_to_gguf"]
-    if not tool.is_file():
-        warn(f"the picture converter ({qwen4_family.MAIN_TOOLS['vision_to_gguf']}) is missing: pictures are off for this build")
-        return False
     try:
         if not qwen4_fresh(paths["mmproj"], vision_strata):
             paths["vision_dir"].mkdir(parents=True, exist_ok=True)
             say("  Converting the picture reader ...")
-            run([sys.executable, str(tool), "--strata", str(vision_strata), "--out", str(paths["mmproj"])])
+            run(prepare_command("qwen4-vision-gguf", "--strata", str(vision_strata), "--out", str(paths["mmproj"])))
     except (SystemExit, subprocess.SubprocessError, OSError) as e:
         warn(f"the picture reader could not be prepared ({e}): pictures are off for this build")
         return False
@@ -11941,11 +11912,11 @@ def qwen4_main_prepare(
     0) free-disk check first (`need + 5 GB`): if short, prints one plain sentence and returns `{"ok": False, "reason": "disk", ...}`
        so the caller stays cleanly on `strata-q4-lite`;
     1) HF tokenizer dir (`build_hf_dir`);
-    2) `qwen4_strata_to_gguf.py` with `Q4S_ROT=0` (un-rotated dense GGUF + `qwen4exp.strata_experts` pointing at `<strata>`);
-    3) `strata-prepare iq-pack --compat-bf16` + `qwen4_strata_pack_fix.py <pack> --q4s --strata <strata>` (`native_experts.txt` v6);
+    2) `strata-prepare qwen4-strata-gguf` with `Q4S_ROT=0` (un-rotated dense GGUF + `qwen4exp.strata_experts` pointing at `<strata>`);
+    3) `strata-prepare iq-pack --compat-bf16` + `strata-prepare qwen4-pack-fix <pack> --q4s --strata <strata>` (`native_experts.txt` v6);
     4) `write_main_profile` (calibrated STRP hot-expert ranks, or `.strata` hot order, or uniform fallback);
-    5) optional MTP draft layer: `qwen4_mtp_strata_rt.py --strata <mtp_strata> --out <D>/mtp/rt` (zero 240 MB `experts.bin` duplication);
-    6) optional Vision mmproj: `qwen4_vision_strata_to_gguf.py --strata <vision_strata> --out <D>/vision/mmproj-...gguf`.
+    5) optional MTP draft layer: `strata-prepare qwen4-mtp-strata-rt --strata <mtp_strata> --out <D>/mtp/rt` (zero 240 MB `experts.bin` duplication);
+    6) optional Vision mmproj: `strata-prepare qwen4-vision-gguf --strata <vision_strata> --out <D>/vision/mmproj-...gguf`.
     Returns `{"ok": bool, "reason": str | None, "message": str | None, "mtp_ok": bool, "vision_ok": bool}`."""
     tier = build or qwen4_family.build_of_file(strata) or qwen4_family.DEFAULT_BUILD
     gguf = paths["gguf"]
@@ -11970,8 +11941,7 @@ def qwen4_main_prepare(
         conv_env = {**os.environ, "Q4S_ROT": "0"}
         paths["profile"].unlink(missing_ok=True)                 # the expert profile is read from the .strata too: made again with the new conversion (never one of another file)
         run(
-            [sys.executable, str(qwen4_main_tool("to_gguf", "converts the model")),
-             "--strata", str(strata), "--hf-dir", str(paths["hf"]), "--ple-gguf", str(ple), "--out", str(gguf)],
+            prepare_command("qwen4-strata-gguf", "--strata", str(strata), "--hf-dir", str(paths["hf"]), "--ple-gguf", str(ple), "--out", str(gguf)),
             env=conv_env,
         )
         prepared_files.stamp(gguf, "qwen4_main_gguf", version=1, source=prepared_files.source_identity(strata))      # made from THIS .strata: another file (v2 -> v3) makes it again, whatever the file times say
@@ -11980,7 +11950,7 @@ def qwen4_main_prepare(
     if not (qwen4_fresh(mark, gguf, strata) and (pack / "native_experts.txt").is_file() and (pack / "tokenizer" / "vocab.json").is_file()):
         say("  Making the engine pack (Q4S v6) ...")
         run(prepare_command("iq-pack", "--gguf", str(gguf), "--out", str(pack), "--compat-bf16"))
-        run([sys.executable, str(qwen4_main_tool("pack_fix", "fixes the engine pack")), str(pack), "--q4s", "--strata", str(strata)])
+        run(prepare_command("qwen4-pack-fix", str(pack), "--q4s", "--strata", str(strata)))
         mark.write_text("q4s-v6 after " + gguf.name + "\n", encoding="utf-8")
 
     if not paths["profile"].is_file():
@@ -11993,7 +11963,7 @@ def qwen4_main_prepare(
             if not (qwen4_fresh(rt / "dense.bin", mtp_strata) and (rt / "dense.txt").is_file() and (rt / "experts.txt").is_file()):
                 paths["mtp_dir"].mkdir(parents=True, exist_ok=True)
                 say("  Converting the draft layer for the main engine ...")
-                run([sys.executable, str(qwen4_main_tool("mtp_rt", "converts the draft layer")), "--strata", str(mtp_strata), "--out", str(rt)])
+                run(prepare_command("qwen4-mtp-strata-rt", "--strata", str(mtp_strata), "--out", str(rt)))
             mtp_ok = (rt / "dense.bin").is_file() and (rt / "experts.txt").is_file()
         except (SystemExit, subprocess.SubprocessError, OSError) as e:
             warn(f"the draft layer could not be prepared ({e}): MTP is off for this build")

@@ -646,7 +646,7 @@ class GgufBuild(unittest.TestCase):
                     (out / "tokenizer").mkdir(parents=True, exist_ok=True)
                     (out / "tokenizer" / "vocab.json").write_text("{}", encoding="utf-8")
                     (out / "native_experts.txt").write_text("x", encoding="utf-8")
-                elif tool == "qwen4_mtp_strata_to_gguf.py":
+                elif tool == "qwen4-mtp-strata-gguf":
                     out.parent.mkdir(parents=True, exist_ok=True)
                     out.write_bytes(b"mtp-gguf")
                 elif tool == "mtp_fetch.py":
@@ -678,8 +678,6 @@ class GgufBuild(unittest.TestCase):
                         p.write_bytes(BLOB)
                         return p
                     patches["qwen4_optional"] = fake_optional
-                    patches["qwen4_ensure_zstd"] = lambda: None
-                    patches["qwen4_metal_tool"] = lambda key, what: fake_root / "tools" / (qwen4_family.METAL_TOOLS[key].rsplit("/", 1)[-1])
                     if mtp_here:
                         mtp_file.parent.mkdir(parents=True, exist_ok=True)
                         with open(mtp_file, "wb") as fh:
@@ -739,7 +737,7 @@ class GgufBuild(unittest.TestCase):
         self.assertFalse(any("Draft layer not downloaded" in s for s in says))                  # off is off: nothing to offer
 
     def test_a_ud_build_on_a_mac_gets_the_metal_draft_layer_of_the_tiers(self):
-        """Q4-METAL2 (M5 Max, released engine 0.1.74): MTP.strata -> qwen4_mtp_strata_to_gguf.py -> <prepared>/mtp/mtp-q2_0.gguf + <prepared>/mtp/rt, run with --mtp <rt> --spec 3; never the CUDA-style
+        """Q4-METAL2 (M5 Max, released engine 0.1.74): MTP.strata -> qwen4-mtp-strata-gguf -> <prepared>/mtp/mtp-q2_0.gguf + <prepared>/mtp/rt, run with --mtp <rt> --spec 3; never the CUDA-style
         mtp-rt (mtp_fetch / strata-prepare mtp-pack / mtp-rt) that the Metal engine cannot read.  Fresh download and a named layer fetch MTP.strata; an installed model with Auto fetches nothing; Off makes none."""
         def tools_of(ran):
             return [tool_of(c) for c in ran]
@@ -747,12 +745,12 @@ class GgufBuild(unittest.TestCase):
             with self.subTest(seed=seed, kw=kw):
                 rc, w, says, ran, downloaded, root = self.run_install(seed=seed, backend_name="metal", **kw)
                 self.assertEqual(rc, 0)
-                self.assertEqual(tools_of(ran).count("qwen4_mtp_strata_to_gguf.py"), 1, tools_of(ran))
+                self.assertEqual(tools_of(ran).count("qwen4-mtp-strata-gguf"), 1, tools_of(ran))
                 self.assertFalse([t for t in tools_of(ran) if t.startswith("mtp")], tools_of(ran))              # none of the CUDA-style chain
                 self.assertIn("optional:" + qwen4_family.MTP_FILE, downloaded)
                 rt = Path(w["cfg"][qwen4_family.MTP_CONFIG_KEY])
                 self.assertEqual(rt.name, "rt")
-                conv = next(c for c in ran if c[1].endswith("qwen4_mtp_strata_to_gguf.py"))
+                conv = next(c for c in ran if c[1] == "qwen4-mtp-strata-gguf")
                 self.assertEqual(conv[conv.index("--out") + 1], str(rt.parent / qwen4_family.METAL_MTP_GGUF))                  # the GGUF beside the rt folder
                 self.assertEqual(conv[conv.index("--strata") + 1], str(root / "models" / "qwen4-35b-a3b" / qwen4_family.MTP_FILE))   # made from the .strata that stays where it is
                 self.assertEqual(w["cfg"][qwen4_family.MTP_SPEC_CONFIG_KEY], 3)

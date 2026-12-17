@@ -7,8 +7,8 @@ Verifies:
 3. Parallel > 1 rule (§8 Q1) keeps multi-request `.strata` runs on `strata-q4-lite`.
 4. Disk-space check (`need + 5 GB` headroom) refuses with one plain sentence and stays cleanly on `strata-q4-lite`.
 5. `setup.qwen4_main_prepare` and lazy `qwen4_main_prepare_if_needed` invoke the exact conversion chain (`Q4S_ROT=0`,
-   `strata-prepare iq-pack --compat-bf16`, `qwen4_strata_pack_fix --q4s --strata`, `write_main_profile`, `qwen4_mtp_strata_rt`,
-   `qwen4_vision_strata_to_gguf`) and skip fresh outputs.
+   `strata-prepare iq-pack --compat-bf16`, `qwen4-pack-fix --q4s --strata`, `write_main_profile`, `qwen4-mtp-strata-rt`,
+   `qwen4-vision-gguf`, all commands of `strata-prepare`) and skip fresh outputs.
 6. `serve/qwen4_kind.py` routes converted `.strata` tiers via the `strata` main dialect: `/health` reports `images: true`
    when `vision` (`mmproj`) is present, MTP points at `<D>/mtp/rt` (and degrades if `MTP.strata` is deleted), and Loop
    passes `--loop-adapter ... --loop-passes 2 --loop-coda compact|universal` + `loop_direct_default`.
@@ -199,7 +199,7 @@ class TestSetupMainPrepare(unittest.TestCase):
                 tool = Path(cmd[1]).name
                 ran.append((tool, list(cmd)))
                 envs.append(env)
-                if tool == "qwen4_strata_to_gguf.py":
+                if tool == "qwen4-strata-gguf":
                     out = Path(cmd[cmd.index("--out") + 1])
                     out.parent.mkdir(parents=True, exist_ok=True)
                     out.write_bytes(b"GGUF")
@@ -208,16 +208,16 @@ class TestSetupMainPrepare(unittest.TestCase):
                     (out / "tokenizer").mkdir(parents=True, exist_ok=True)
                     (out / "tokenizer" / "vocab.json").write_text("{}", encoding="utf-8")
                     (out / "native_experts.txt").write_text("# v4\n", encoding="utf-8")
-                elif tool == "qwen4_strata_pack_fix.py":
+                elif tool == "qwen4-pack-fix":
                     pack = Path(cmd[2])
                     (pack / "native_experts.txt").write_text("# strata native experts v6 (n_expert 256)\n", encoding="utf-8")
-                elif tool == "qwen4_mtp_strata_rt.py":
+                elif tool == "qwen4-mtp-strata-rt":
                     out = Path(cmd[cmd.index("--out") + 1])
                     out.mkdir(parents=True, exist_ok=True)
                     (out / "dense.bin").write_bytes(b"d")
                     (out / "dense.txt").write_text("t f32 1 1 0 4\n", encoding="utf-8")
                     (out / "experts.txt").write_text(f"format q4s\nstrata_file {mtp}\n", encoding="utf-8")
-                elif tool == "qwen4_vision_strata_to_gguf.py":
+                elif tool == "qwen4-vision-gguf":
                     out = Path(cmd[cmd.index("--out") + 1])
                     out.parent.mkdir(parents=True, exist_ok=True)
                     out.write_bytes(b"MMPROJ")
@@ -248,11 +248,11 @@ class TestSetupMainPrepare(unittest.TestCase):
 
             self.assertEqual(
                 [t for t, _ in ran],
-                ["qwen4_strata_to_gguf.py", "iq-pack", "qwen4_strata_pack_fix.py", "qwen4_mtp_strata_rt.py", "qwen4_vision_strata_to_gguf.py"],
+                ["qwen4-strata-gguf", "iq-pack", "qwen4-pack-fix", "qwen4-mtp-strata-rt", "qwen4-vision-gguf"],
             )
             # Q4S_ROT=0 explicitly set for dense GGUF conversion
             self.assertEqual(envs[0]["Q4S_ROT"], "0")
-            # pack_fix invoked with --q4s --strata <strata>
+            # qwen4-pack-fix invoked with --q4s --strata <strata>
             pf_cmd = ran[2][1]
             self.assertIn("--q4s", pf_cmd)
             self.assertEqual(pf_cmd[pf_cmd.index("--strata") + 1], str(strata))
@@ -278,21 +278,21 @@ class TestPictureBudgetIsKept(unittest.TestCase):
             def fake_run(cmd, cwd=None, env=None, check=True, quiet=False):
                 tool = Path(cmd[1]).name
                 out = Path(cmd[cmd.index("--out") + 1]) if "--out" in cmd else None
-                if tool == "qwen4_strata_to_gguf.py":
+                if tool == "qwen4-strata-gguf":
                     out.parent.mkdir(parents=True, exist_ok=True)
                     out.write_bytes(b"GGUF")
                 elif tool == "iq-pack":
                     (out / "tokenizer").mkdir(parents=True, exist_ok=True)
                     (out / "tokenizer" / "vocab.json").write_text("{}", encoding="utf-8")
                     (out / "native_experts.txt").write_text("# v4\n", encoding="utf-8")
-                elif tool == "qwen4_strata_pack_fix.py":
+                elif tool == "qwen4-pack-fix":
                     (Path(cmd[2]) / "native_experts.txt").write_text("# strata native experts v6 (n_expert 256)\n", encoding="utf-8")
-                elif tool == "qwen4_mtp_strata_rt.py":
+                elif tool == "qwen4-mtp-strata-rt":
                     out.mkdir(parents=True, exist_ok=True)
                     (out / "dense.bin").write_bytes(b"d")
                     (out / "dense.txt").write_text("t f32 1 1 0 4\n", encoding="utf-8")
                     (out / "experts.txt").write_text(f"format q4s\nstrata_file {mtp}\n", encoding="utf-8")
-                elif tool == "qwen4_vision_strata_to_gguf.py":
+                elif tool == "qwen4-vision-gguf":
                     out.parent.mkdir(parents=True, exist_ok=True)
                     out.write_bytes(b"MMPROJ")
             old = {"exe": "component:strata-q4-lite/strata-q4-lite", "arch": F.ARCH, "model_name": "qwen4-35b-a3b-compact", "backend": "cuda",
