@@ -1192,7 +1192,7 @@ BUILD_ABOUT = {
 # ---- the fourth build: Unsloth's UD-Q4_K_XL GGUF (owner, 2026-12-04), run by the SAME strata-q4-lite engine through community PR #7774's path ----
 #: ALL VALUES HERE ARE PROVISIONAL until lane Q4-GGUF sends the exact repo, revision, sizes and sha256 (a size or sha of None = not pinned yet: any size is taken, nothing is verified by hash).
 #: ONE table.  The files: the model in two shards (shard 2 holds the PLE table, per_layer_token_embd 11.5 GB IQ4_NL, which the engine reads with --ple-gguf), the MTP sidecar
-#: MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf (setup builds the engine's rt file from it with tools/mtp_qwen4_rt.py) and mmproj-BF16.gguf for pictures.  Install runs bin/strata-prepare qwen4-trunk (it writes a
+#: MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf (optional: setup builds the drafter from Qwen's own tensors, see GGUF_MTP_FETCH) and mmproj-BF16.gguf for pictures.  Install runs bin/strata-prepare qwen4-trunk (it writes a
 #: 40-block trunk view, trunk40.gguf) and then bin/strata-prepare iq-pack.  Engine argv: --native trunk40.gguf --native-dense-gguf trunk40.gguf --ple-gguf <shard 2>, plus --mtp <rt> --spec 4.
 GGUF_BUILDS = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL", "UD-Q4_K_M", "GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S",
                "GSQ-RCO-IQ3_XXS-abliterated", "GSQ-RCO-IQ2_S-abliterated",
@@ -1365,7 +1365,6 @@ GGUF_MTP_WORKDIR = "mtp-bf16"                                # the fetched tenso
 GGUF_MTP_PACKED = "mtp-q8_0.gguf"
 MTP_SPEC_CONFIG_KEY = "qwen4_mtp_spec"                       # the run config's K of `--spec K` (an int; setup and the launcher write it from the card, serve uses it, default 3)
 GGUF_SPLIT_COMMAND = ("prepare", "qwen4-trunk")              # the trunk view, by the program bin/strata-prepare (terminal/crates/strata-prepare)
-GGUF_MTP_TOOL = "tools/mtp_qwen4_rt.py"
 GGUF_PACK_NAME = "pack-UD-Q4_K_XL"                           # the iq-pack output folder of the default build (data/packs/<tag>), the engine's --pack; gguf_pack_name(build) for the others
 GGUF_PROFILE_FILE = "expert-profile-40x256.bin"              # a uniform 40-layer x 256-expert STRP profile (write_uniform_profile): tools/make_profile.py is hard-wired to 48 layers
 #: the engine's start flags that Q4-GGUF ran the real model with (strata --serve --pack P --native T --native-dense-gguf T --ple-gguf SHARD2 --expert-profile F --expert-cache auto --prefill 4096

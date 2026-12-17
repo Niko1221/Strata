@@ -170,17 +170,19 @@ timer outside it.  No engine change for this is shipped here; the measurements a
 ## 9. MTP draft layer (the published sidecar)
 
 The published `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` is a full `blk.40` + `nextn.*` block, not Flash-Next's `fc_*`
-layout.  `tools/mtp_qwen4_rt.py` converts it into a drafter runtime without engine changes:
+layout.  `strata-prepare qwen4-mtp-rt` converts it into a drafter runtime without engine changes:
 
 - `nextn.eh_proj` `[2N, N]` is split into `fc_embedding` (columns 0..N-1, applied to `enorm(e)`) and `fc_hidden`
-  (columns N..2N-1, per hc stream): `eh_proj·[e;h] = E·e + H·h`, which is what the runtime already computes.
+  (columns N..2N-1, per hc stream), byte for byte from its Q8_0 rows: `eh_proj·[e;h] = E·e + H·h`, which is what the
+  runtime already computes.
 - `hc_attn_*` / `hc_ffn_*` become `attn_hyper_connection.*` / `mlp_hyper_connection.*`; the sidecar's fused
   `down_inject` `[hc_dim, hc_lr+hc]` is split into the down matrix and the 4-row inject.
 - `nextn.hc_head_*` becomes `hyper_connection_mixer.*`; `ffn_*_shexp` becomes `mlp.shared_expert.*`; the 256 Q8_0
-  gate/up/down experts are sliced into the native `[gate | up | down]` blob (0.86 GB).
+  gate/up/down experts are sliced into the native `[gate | up | down]` blob (0.86 GB, `--experts native`; `iq4_nl`,
+  `q4_0` and `q8_0` requantize them instead).  The token embedding and the output head are read from the main model.
 
-Run: `python terminal/tools/mtp_qwen4_rt.py --gguf MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf --out mtp/rt`, then
-`--mtp mtp/rt --spec 4`.  The drafter is 1.96 GB of VRAM; with `STRATA_MTP_STAGE0=1` it sits on the first card.
+Run: `terminal/bin/strata-prepare qwen4-mtp-rt --gguf MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf --out mtp/rt --experts native`,
+then `--mtp mtp/rt --spec 4`.  With `STRATA_MTP_STAGE0=1` the drafter sits on the first card.
 
 Measured (standard suite, c=1, 256K ctx, int8; MTP vs no MTP):
 
