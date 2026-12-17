@@ -1285,6 +1285,10 @@ class StrataEngine:
                     "programs or choosing a smaller model will not help. Please report it at github.com/Niko1221/Strata/issues with the engine log"
                     + (" and the Application error entry of Windows Event Viewer (Windows Logs, Application: the faulting module and offset)."
                        if windows else "."))
+        if not windows and rc == -int(signal.SIGABRT) and not ram_in_log:  # an abort without memory evidence does not explain the cause
+            return ("The engine aborted (" + engine_exit_words(rc) + "). Check the engine log "
+                    "for the cause. If it repeats, please report it at "
+                    "github.com/Niko1221/Strata/issues with the engine log.")
         if windows and not ram_in_log:
             return ("The engine ended and Windows gave no exit status, so the cause is not known. It is not known to be a memory problem: "
                     "Windows slows down when it runs short of memory, it does not end programs. If it repeats, please report it at "
@@ -3709,16 +3713,24 @@ class Vision:
 
 
     @contextlib.contextmanager
-    def batch(self):
-        """Keep encoded files until a request has copied them.  Acquire the service FIFO before this lock."""
+    def retain_cache(self):
+        """Keep cached images across preparation phases without holding the encoder lock."""
         with self.lock:
             self.cache_batches += 1
-            try:
-                yield
-            finally:
+        try:
+            yield
+        finally:
+            with self.lock:
                 self.cache_batches -= 1
                 if not self.cache_batches:
                     self._trim_cache()
+
+
+    @contextlib.contextmanager
+    def batch(self):
+        """Keep encoded files until a request has copied them.  Acquire the service FIFO before this lock."""
+        with self.lock, self.retain_cache():
+            yield
 
 
     def encode_all(self, sources: list, cancel=None) -> list[tuple[Path, int]]:
@@ -3808,7 +3820,10 @@ class Vision:
                 pass
         for pipe in (proc.stdin, proc.stdout):
             if pipe is not None:
-                pipe.close()
+                try:
+                    pipe.close()
+                except OSError:                         # the reader died first: its pipe is already broken, and a stop is not a failure
+                    pass
         self.stopped = True
 
     def shutdown(self):
@@ -4017,7 +4032,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     # has it, on one card and on a layer split over several cards. A choice that cannot be applied (no drafter file yet, several requests at once) starts the other one if it is on this computer,
     # else none, and says why in the engine's /metrics ("drafting_note"). The start never downloads.
     shaped = {**cfg, "args": args, **({"user_args": mine} if mine else {})}
-    backend, archs = drafting.hardware_for(cfg.get("backend"))   # #5109: the config's engine family, not an idle card of another vendor
+    backend, archs = drafting.hardware_of_config(cfg)   # #5109: the config's engine family, not an idle card of another vendor; and the cards it runs on
     parallel_n = cfg.get("parallel")
     binary = engine_binary(exe, cfg) if exe else None
     decision = drafting.apply(shaped, klass=drafting.card_class(archs) if archs else drafting_card_class(), data_dir=drafting.data_dir_of(args), backend=backend, archs=archs,
@@ -4392,6 +4407,20 @@ def setup_lanecell_dropped(cfg: dict, env: dict, environ=None) -> bool:
         return False
     env.pop("STRATA_ATTN_LANECELL", None)
     return True
+
+
+def monitor_backend(cfg: dict, env: dict | None) -> str | None:
+    """The monitor uses the configured backend, falling back to the engine environment's hint, then (#9990) to the engine family the
+    person chose with `strata launch --backend` (the saved choice that also picks the engine package when the config names none): on a
+    PC with an NVIDIA and an AMD card, an engine serving on the AMD card was reported (Monitor, /v1/status, the bench report) as the NVIDIA one."""
+    backend = cfg.get("backend")
+    if backend or not env:
+        return backend
+    family, _ = engine_component.split_backend(env.get(engine_component.ENV_BACKEND))
+    if family in engine_component.BACKEND_MATRIX:
+        return family
+    saved = engine_component.saved_backend()
+    return saved if saved in engine_component.BACKEND_MATRIX else backend
 
 
 def child_env(cfg: dict, *, offline: bool = False) -> dict:
@@ -5990,12 +6019,12 @@ class Service:
         finally:
             self.fifo.release()
 
-    def _note_unreadable_tool_images(self, messages, cancel=None):
+    def _note_unreadable_tool_images(self, messages, cancel=None, retained=None):
         """A picture a tool returned (Claude Code's Read of an image file) that this server cannot read - it has no
         image encoder, or the encoder refuses that picture - becomes a short note in its place instead of a 400.
         Clients resend the whole history every turn, so one unreadable tool picture would fail every later request of
-        the conversation; a picture the user sends keeps the 400.  A picture that encodes stays in the cache, so the
-        prompt's own encode below finds it."""
+        the conversation; a picture the user sends keeps the 400. During prepare(), retained files carry the
+        successful encodes forward to the prompt's image pass."""
         fetched = {}                     # a URL's bytes, so prepare() does not download the same picture again
         for m in messages:
             content = m.get("content")
@@ -6016,6 +6045,10 @@ class Service:
                             src = fetched[item["source"]] = Vision.download(src)   # outside the FIFO, as in prepare()
                         if self.vision is not None:
                             with self._turn(cancel):  # the encoder takes its turn with the requests (see below)
+                                if retained is not None and isinstance(self.vision, Vision):
+                                    # Begin retention in FIFO order without holding the encoder lock between phases.
+                                    retained.enter_context(self.vision.retain_cache())
+                                    retained = None
                                 self._vision_up()         # an elastic encoder is not running until a picture needs it
                                 self.vision.encode(src)
                         else:
@@ -6037,6 +6070,10 @@ class Service:
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
         the rest of the context.  `force` (forced_call): without thinking the reply starts with it, so it ends the
         prompt; with thinking, Service.run writes it once the thinking is over."""
+        with contextlib.ExitStack() as retained:
+            return self._prepare(messages, tools, kwargs, max_new, force, req, cancel, retained)
+
+    def _prepare(self, messages, tools, kwargs, max_new, force, req, cancel, retained):
         # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
         # between pictures and raise ClientGone
         # Cached tool images are references in browser history, never arbitrary file paths or huge base64 strings.
@@ -6059,7 +6096,7 @@ class Service:
                         part["source"] = str(image)
         if getattr(self, "ling32", False):   # the thinking switch is always explicit (the template's own default is ON): the request's, else the config's `thinking`
             kwargs = {**kwargs, "enable_thinking": ling32_dialect.wants_thinking(kwargs)}
-        fetched = self._note_unreadable_tool_images(messages, cancel)
+        fetched = self._note_unreadable_tool_images(messages, cancel, retained)
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
         if force and (not thinking_enabled(kwargs) or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
             ids = ids + self.tok.encode(force, parse_special=True)
@@ -10451,7 +10488,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         raise SystemExit("[strata] config \"reasoning_loop_recovery\" must be false, \"stop\" or \"recover\", "
                          f"not {recovery!r}")
     svc.reasoning_loop_recovery = recovery
-    svc.gpu_index = monitored_gpu(gpu_list(cfg), env if a.engine == "strata" else None, cfg.get("backend"))   # the card the engine runs on (#51, #4640)
+    monitor_env = env if a.engine == "strata" else None
+    telemetry_backend = monitor_backend(cfg, monitor_env)
+    svc.gpu_index = monitored_gpu(gpu_list(cfg), monitor_env, telemetry_backend)   # the card the engine runs on (#51, #4640)
     svc.gpu_indices = gpu_list(cfg)                     # ... or every card of a layer split (issue #112)
     if a.engine == "strata" and groups:                 # replicas: every card of every group
         svc.gpu_indices = [c for g in groups for c in g]
@@ -10471,14 +10510,14 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             svc.gpu_indices = base
             print("[strata] Monitor: watching " + ", ".join(
                 f"GPU {c} ({roles.get(c, 'main')})" for c in base) + " (as nvidia-smi numbers them)", flush=True)
-    svc.terminal_visibility_order = visible_device_order(env, cfg.get("backend")) if a.engine == "strata" else []
+    svc.terminal_visibility_order = visible_device_order(monitor_env, telemetry_backend)
     svc.terminal_topology_mode = ("replicas (configured)" if a.engine == "strata" and groups
                                   else "split serve (configured)" if a.engine == "strata" and split
                                   else "layer split (configured)" if a.engine == "strata" and layer_split_of(cfg)
                                   else "single GPU or CPU" if a.engine == "strata" else "mock")
     svc.terminal_configured_split = (layer_split_value(cfg) if a.engine == "strata" and layer_split_of(cfg)
                                      else None)
-    svc.backend = cfg.get("backend")                    # "hip": the AMD cards' readings come from sysfs (#301)
+    svc.backend = telemetry_backend
     if a.config:
         svc.config_path = a.config                      # #564: the web page's Settings view
     if a.config:                                        # the Chat settings shared with other apps, from last time

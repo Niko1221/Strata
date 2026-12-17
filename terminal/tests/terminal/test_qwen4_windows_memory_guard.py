@@ -243,5 +243,82 @@ class ServerStart(unittest.TestCase):
         self.assertEqual(value(args, F.RAM_KEEP_FLOOR_FLAG), str(7 * 1024))
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"), "Linux KFD GPU ordinals")
+class LinuxHipHybridGuard(unittest.TestCase):
+    def setUp(self):
+        import os
+        import tempfile
+
+        from serve import server
+        from strata_control import engine_component
+
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        topology = Path(td.name)
+        for node, version, units in ((0, 0, 0), (1, 110000, 96), (2, 100306, 2), (3, 120001, 64)):
+            folder = topology / str(node)
+            folder.mkdir()
+            (folder / "properties").write_text(f"gfx_target_version {version}\nsimd_count {units}\n", encoding="utf-8")
+        read_archs = server.hip_gpu_archs
+        read_all_archs = engine_component.hip_archs_present
+        for patch in (
+            mock.patch.object(server, "hip_gpu_archs", lambda: read_archs(str(topology))),
+            mock.patch.object(engine_component, "hip_archs_present", lambda: read_all_archs(str(topology))),
+            mock.patch.object(server, "engine_has_text", return_value=True),
+            mock.patch("strata_control.conversation_cache_size.host_ram_mib", return_value=(128 * 1024, 20 * 1024)),
+            mock.patch.dict(os.environ, {}, clear=False),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+        for key in ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL", "CUDA_VISIBLE_DEVICES",
+                    "STRATA_NO_QWEN4_MEMORY_GUARD", "STRATA_QWEN4_MEMORY_GUARD", "STRATA_RAM_KEEP_GIB"):
+            os.environ.pop(key, None)
+        self.server = server
+
+    def test_selected_discrete_card_keeps_ram_in_env_and_args(self):
+        cfg = gguf_cfg(memory_guard=True, gpu=0)
+        env = self.server.child_env(cfg)
+        self.assertEqual(env["HIP_VISIBLE_DEVICES"], "0")
+        self.assertEqual(env.get("STRATA_RAM_KEEP_GIB"), "8")
+        argv = self.server.engine_args(cfg, announce=False)
+        self.assertEqual(value(argv, F.RAM_KEEP_FLOOR_FLAG), "8192")
+
+    def test_shared_unknown_and_remapped_devices_keep_the_guard_off(self):
+        for opts in ({"gpu": 1}, {"gpu": [0, 1], "gpu_order": "as_given"}, {"gpu": 7}, {},
+                     {"gpu": 0, "env": {"HIP_VISIBLE_DEVICES": "1"}},
+                     {"gpu": 0, "env": {"HIP_VISIBLE_DEVICES": ""}},
+                     {"gpu": 0, "env": {"HIP_VISIBLE_DEVICES": "broken"}},
+                     {"gpu": 0, "env": {"ROCR_VISIBLE_DEVICES": "1,0"}}):
+            with self.subTest(opts=opts):
+                cfg = gguf_cfg(memory_guard=True, **opts)
+                self.assertEqual(K.ram_floor_args(cfg, list(ISSUE_ARGS), ram_gib=128, windows=False), ISSUE_ARGS)
+
+    def test_selecting_two_discrete_cards_needs_no_stage_order_probe(self):
+        selected = gguf_cfg(memory_guard=True, gpu=[0, 2])
+        with mock.patch.object(self.server, "ordered_gpus", side_effect=AssertionError("order is irrelevant")):
+            args = K.ram_floor_args(selected, list(ISSUE_ARGS), ram_gib=128, windows=False)
+        self.assertEqual(value(args, F.RAM_KEEP_FLOOR_FLAG), "8192")
+
+    def test_profile_ordinal_wins_over_the_gpu_index_and_shell_mask(self):
+        cfg = gguf_cfg(memory_guard=True, gpu=1, hip_ordinal=0)
+        with mock.patch.dict("os.environ", {"HIP_VISIBLE_DEVICES": "1"}):
+            argv = self.server.engine_args(cfg, announce=False)
+            self.assertEqual(value(argv, F.RAM_KEEP_FLOOR_FLAG), "8192")
+            self.assertEqual(self.server.child_env(cfg)["HIP_VISIBLE_DEVICES"], "0")
+
+    def test_inherited_mask_applies_without_a_profile_selection(self):
+        cfg = gguf_cfg(memory_guard=True)
+        with mock.patch.dict("os.environ", {"HIP_VISIBLE_DEVICES": "0"}):
+            argv = self.server.engine_args(cfg, announce=False)
+        self.assertEqual(value(argv, F.RAM_KEEP_FLOOR_FLAG), "8192")
+
+    def test_launch_selector_precedence_and_opt_in(self):
+        selected = gguf_cfg(memory_guard=True, gpu=1, env={"HIP_VISIBLE_DEVICES": "0", "STRATA_RAM_KEEP_GIB": "8"})
+        argv = self.server.engine_args(selected, announce=False)
+        self.assertEqual(value(argv, F.RAM_KEEP_FLOOR_FLAG), "8192")
+        selected["memory_guard"] = False
+        self.assertIsNone(value(self.server.engine_args(selected, announce=False), F.RAM_KEEP_FLOOR_FLAG))
+
+
 if __name__ == "__main__":
     unittest.main()

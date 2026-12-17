@@ -553,6 +553,44 @@ class GgufBuild(unittest.TestCase):
             off = modelstate.assess(cat, FAM, "UD-Q4_K_XL", vision="off", data_dir=td, rows=[], mtp="off", use_installed=False, loop="on")
             self.assertEqual([p.kind for p in off.parts], ["loop"])
 
+    def test_the_plan_counts_missing_gsq_shards_independently_of_the_installed_table(self):
+        build = "GSQ-RCO-Q3_K_XXS"
+        files = F.gguf_files(build)
+        cases = (
+            ("default", ("shard2",), [("weights", 14.5)]),
+            ("bf16", ("ple_bf16",), [("weights", 14.5)]),
+            ("default", ("ple_bf16",), [("weights", 36.2)]),
+            ("default", ("shard1",), [("weights", 21.8)]),
+            ("default", (), [("weights", 36.2)]),
+            ("default", ("shard1", "shard2"), []),
+            ("bf16", ("shard1", "shard2"), [("ple", 41.0)]),
+        )
+        row = mock.Mock(family=FAM, model=build, custom=False, download_gb=37.1)
+        path_stat = Path.stat
+        for choice, present, expected in cases:
+            with self.subTest(choice=choice, present=present), tempfile.TemporaryDirectory() as td:
+                folder = Path(td)
+                cat = mock.Mock()
+                cat.model_folder.return_value = folder
+                sizes = {}
+                for role in present:
+                    name, size = files[role][:2]
+                    path = folder / name
+                    path.touch()
+                    sizes[path] = size
+
+                def pinned_stat(path, *args, **kwargs):
+                    info = path_stat(path, *args, **kwargs)
+                    if path not in sizes:
+                        return info
+                    fields = list(info)
+                    fields[6] = sizes[path]
+                    return os.stat_result(fields)
+
+                with mock.patch.object(Path, "stat", pinned_stat):
+                    state = modelstate.assess(cat, FAM, build, data_dir=folder, rows=[row], mtp="off", ple=choice, use_installed=False)
+                self.assertEqual([(p.kind, p.gb) for p in state.parts], expected)
+
     def test_discovery_reads_the_gguf_footprint(self):
         from strata_control import discovery
         cfg = {"arch": "qwen4exp_q4_lite", "args": ["--native", "C:/m/trunk40.gguf", "--native-dense-gguf", "C:/m/trunk40.gguf", "--ple-gguf", "C:/m/shard2.gguf",

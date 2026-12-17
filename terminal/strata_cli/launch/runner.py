@@ -21,7 +21,7 @@ import sys
 import tempfile
 import threading
 import time
-from strata_control import vram_fit
+from strata_control import own_path_fit, vram_fit
 from strata_control.childenv import quiet_crash_env
 from strata_control import reader_room
 from strata_control import atomic as _atomic_mod
@@ -260,14 +260,19 @@ def read_config(path: Path) -> dict:
     return json.loads(Path(path).read_text(encoding="utf-8-sig"))
 
 
-def desc_matches(desc: dict, s: S.LaunchSettings) -> bool:
+def desc_matches(desc: dict, s: S.LaunchSettings, *, arch: str | None = None) -> bool:
     """Does the installed model's config already carry the context, memory format and picture choice of these settings?
     (The graphics cards are not part of it: they go into each launch's own config, see apply_cards.)"""
     if s.context and desc.get("context") != s.context:
         return False
     if s.family in ("ling-3.2-air", "qwen4-35b-a3b") and s.mtp in ("on", "off") and desc.get("mtp") not in (None, s.mtp):
         return False                                         # the installed config has (or lacks) the MTP sidecar the other way round: setup runs again
-    if s.family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b"):
+    q36 = arch == "qwen35moe" or s.family in ("qwen36", "ornith")
+    q36_kv = own_path_fit.kv_format(s.kv) if q36 else None
+    if q36_kv is not None:
+        if own_path_fit.kv_format(desc.get("kv")) != q36_kv:
+            return False
+    elif s.family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b"):
         want_kv = s.kv or ("int8" if (s.context or 32768) > 8192 else "fp16")
         if desc.get("kv") not in (None, want_kv) and (s.context or 32768) > 8192:
             return False
@@ -377,10 +382,11 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
                 put("--draft", "off")
         cfg["args"] = args
         return cfg
-    q36 = str(cfg.get("arch") or "").lower() == "qwen35moe"     # its own --kv widths (fp32 default, fp16/fp8/fp4), not Flash-Next's int8/q4_0/k8v4
+    q36 = str(cfg.get("arch") or "").lower() == "qwen35moe"
     if q36:
-        if s.kv in ("fp32", "fp16", "fp8", "fp4"):
-            put("--kv", s.kv)
+        kv = own_path_fit.kv_format(s.kv)
+        if kv is not None:
+            put("--kv", kv)
         cfg["args"] = args
         return cfg
     kv = s.kv or ("int8" if (s.context or 32768) > 8192 else "fp16")
@@ -438,7 +444,7 @@ def auto_signals(catalog, s: S.LaunchSettings, family: str | None) -> dict:
         from strata_control import drafting
         path = catalog.installed_config(catalog.tag_of(s.family, s.model, getattr(s, "custom_id", None)))
         cfg = apply_choices(read_config(path) if path is not None else {}, s)
-        backend, archs = drafting.hardware_for(cfg.get("backend"))   # #5109: the config's card family on a mixed NVIDIA + AMD computer
+        backend, archs = drafting.hardware_of_config(cfg, s.gpus)   # #5109: the config's card family on a mixed NVIDIA + AMD computer; this launch's cards
         return {"model_name": (catalog.model_name_of(family, s.model) if getattr(s, "custom_id", None) else None) or cfg.get("model_name") or catalog.model_name_of(family, s.model), "engine_backend": cfg.get("backend"),
                 **card_signals(cfg, s.gpus, {"backend": backend, "archs": archs})}
     except Exception:                                    # noqa: BLE001 - no signal: Auto as before
@@ -2068,8 +2074,13 @@ class Runner:
         if not (s.family and s.model):
             raise LaunchError("No model was chosen.", "Choose a model, or use --model NAME (strata launch --help lists them).", 2)
         path, desc = self.installed_state()
-        if path is not None and desc is not None and desc_matches(desc, s) and not files_present(read_config(path)) and not self.layer_back(path) \
-                and not getattr(self, "_layer_fetch", False) and not getattr(self, "_qwen4_mtp_repair", False):     # (the draft-layer repair runs setup again: repair_qwen4_mtp)
+        try:
+            installed = read_config(path) if path is not None and desc is not None else None
+        except (OSError, ValueError):
+            installed = None                                    # setup can recreate an unreadable saved config
+        if (path is not None and desc is not None and isinstance(installed, dict) and desc_matches(desc, s, arch=installed.get("arch"))
+                and not files_present(installed) and not self.layer_back(path) and not getattr(self, "_layer_fetch", False)
+                and not getattr(self, "_qwen4_mtp_repair", False)):     # (the draft-layer repair runs setup again: repair_qwen4_mtp)
             if self.installed_serves_request(path):
                 self.refresh_old_drafter(path)
                 self.emit("model", f"{s.family} {s.model} is already installed with these choices.", 100)
@@ -2625,7 +2636,7 @@ class Runner:
     def drafting_inputs(self, cfg: dict) -> dict:
         """What strata_control/drafting.py needs to decide for this launch: the choice, the card class, the model and the data folder."""
         from strata_control import drafting
-        backend, archs = drafting.hardware_for(cfg.get("backend"))   # #5109: the config's card family on a mixed NVIDIA + AMD computer
+        backend, archs = drafting.hardware_of_config(cfg, self.s.gpus)   # #5109: the config's card family on a mixed NVIDIA + AMD computer; this launch's cards
         mode = self.s.drafting if self.s.drafting is not None else cfg.get("drafting")
         args = cfg.get("args") or []
         if cfg.get("mtp") is False and drafting.normalize(mode) == "auto":
