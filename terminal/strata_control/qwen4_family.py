@@ -597,7 +597,8 @@ PARALLEL_FLAGS = ("--parallel", "--batch", "--slots")      # the engine's spelli
 #: offered (the install brings the current one).  None would hide them on every Mac.
 METAL_KQ_ENGINE = "0.1.81"
 ENGINE_FEATURE_MIN = {"parallel": "0.1.75", "ram_reserve": "0.1.75", "context_1m": "0.1.75", "vision": "0.1.75", "metal_q5_q8": "0.1.74.1", "gsq_rco": "0.1.76", "exact_defaults": "0.1.76",
-                      "gsq_kq": "0.1.81", "metal_kquants": METAL_KQ_ENGINE, "rtx30_exact": "0.1.83"}
+                      "gsq_kq": "0.1.81", "metal_kquants": METAL_KQ_ENGINE, "rtx30_exact": "0.1.83", "hip_linux_kv_grow": "0.1.84"}
+#: hip_linux_kv_grow: the engine of 0.2.34 (components 0.1.84) is the first with the Linux HIP elastic K/V grow order; the Control adds --kv-grow on the Linux hip main route (hip_linux_main_kv_grow) only from here on.
 #: rtx30_exact: the engine of 0.2.33 (components 0.1.83) is the first one with the RTX 30 (sm_86) switches (STRATA_RTX30_Q4_EXACT); an older engine ignores the name, so the Control adds it only from here on.
 #: gsq_kq: the kquants (KQ_BUILDS) run on the engine of 0.2.32 (components 0.1.81) or newer: its Q2_K / Q3_K / Q2_0 expert pairs on CUDA, HIP and SYCL are the ones the kquants were tested with (an older engine is not offered them).
 #: metal_kquants: METAL_KQ_ENGINE (the kquants rows list "metal"; kq_backends drops it on a Mac whose installed engine is older).
@@ -1951,21 +1952,47 @@ HIP_MAIN_NO_KV_GROW = True
 #: R9700-DEC (0.2.34): Windows keeps --kv-grow on the hip main route.  On a Windows R9700 (driver 32.0.31044.16, the desktop on the card) the elastic K/V grew and gave its
 #: slots back in 16 of 16 fresh starts (short -> 16K -> short -> 32K -> short -> 4K, Ultra, also with STRATA_KV_GROW_INIT=1024 STEP=512), and in 10 of 10 on a Radeon 890M
 #: (GFX1150, up to 30K), no fault; Ultra decode d0 / d4k 162.6 / 166.9 against 150.8 / 154.8 tok/s (9011 against 8262 expert slots), golden within margins (top-1 0.97760
-#: against 0.97726, KL 0.015011 against 0.015325).  Linux keeps it off: re-checked with 0.1.83 on the RX 7900 XT, 5 of 30 starts still faulted.
-#: Every Windows hip main-route card gets it (no per-arch rule).
+#: against 0.97726, KL 0.015011 against 0.015325).  Every Windows hip main-route card gets it (no per-arch rule).
 HIP_MAIN_KV_GROW_PLATFORMS = ("win32",)
+#: R9700-DEC (0.2.34): Linux gets it back on the TESTED class only, and only with an engine that has the Linux HIP grow order (components 0.1.84: layer.cpp pool_grow zeroes only the
+#: arrays that must start at zero; generate.cpp kvg_ensure syncs and uploads the expert residency table before the expert chunks are unmapped).  RX 7900 XT (gfx1100), Balanced, AMD-ONE
+#: argv, fresh starts of p4k x4 + p16k x4: the 0.1.83 engine faulted in 5 of 30 starts, the fixed engine in 0 of 30 (three blocks of 10, the real gfx1100 build).  Speed, the
+#: same card and tier, 3 interleaved rounds, the K/V up front (as Linux ran before) against --kv-grow: 4K prompt 1839.3 -> 1925.4 tok/s (x1.047), decode at the start of a chat
+#: 73.1 -> 81.6 (x1.116), at 16K 99.2 -> 97.9 (x0.987: the grown K/V has taken expert slots back, the owner's "when the K/V rises the experts decrease").
+#: Discrete RDNA3 (gfx1100 / gfx1101 / gfx1102) only: Strix Halo on Linux (gfx1151, hipMemUnmap #7884), the R9700 on Linux (gfx1200 / gfx1201) and RDNA2 stay without --kv-grow
+#: until they are tested.  A 0.1.83 engine never gets it (the fault is in that engine).
+HIP_LINUX_KV_GROW_ARCHS = ("gfx1100", "gfx1101", "gfx1102")
 MAIN_SPEC_ARGS = ["--spec", "2"]
 
 
 def hip_main_kv_grow(platform=None) -> bool:
-    """True where the hip main route starts with --kv-grow (HIP_MAIN_KV_GROW_PLATFORMS; `platform` is sys.platform when not given)."""
+    """True where the hip main route starts with --kv-grow on every card (HIP_MAIN_KV_GROW_PLATFORMS; `platform` is sys.platform when not given)."""
     return (platform or sys.platform) in HIP_MAIN_KV_GROW_PLATFORMS
 
 
-def main_run_args(backend=None, platform=None) -> list[str]:
-    """The main route's fixed run arguments for this backend: MAIN_RUN_ARGS, without --kv-grow on hip (HIP_MAIN_NO_KV_GROW) except where hip_main_kv_grow says so."""
+def hip_linux_main_kv_grow(platform=None, *, archs=None, components=None) -> bool:
+    """Linux: does the hip main route start with --kv-grow?  True only when every deciding HIP card (integrated chips beside a card with memory of its own left out, as
+    hip_main_default does) is of HIP_LINUX_KV_GROW_ARCHS and the installed engine has the Linux HIP grow order (ENGINE_FEATURE_MIN["hip_linux_kv_grow"]); an engine whose
+    version cannot be read, or no card read, gives False.  Never raises."""
+    if not str(platform or sys.platform).startswith("linux"):
+        return False
+    try:
+        found = _hip_archs_detected(archs)
+        try:
+            from strata_control.engine_component import HIP_IGPU_ARCHS as igpu
+        except Exception:                                    # noqa: BLE001
+            igpu = ()
+        found = [a for a in found if a not in igpu] or found
+        return bool(found) and all(a in HIP_LINUX_KV_GROW_ARCHS for a in found) and engine_has("hip_linux_kv_grow", components)
+    except Exception:                                        # noqa: BLE001
+        return False
+
+
+def main_run_args(backend=None, platform=None, *, archs=None, components=None) -> list[str]:
+    """The main route's fixed run arguments for this backend: MAIN_RUN_ARGS, without --kv-grow on hip (HIP_MAIN_NO_KV_GROW) except where hip_main_kv_grow or
+    hip_linux_main_kv_grow says so."""
     be = str(backend or "cuda").strip().lower()
-    if be == "hip" and HIP_MAIN_NO_KV_GROW and not hip_main_kv_grow(platform):
+    if be == "hip" and HIP_MAIN_NO_KV_GROW and not (hip_main_kv_grow(platform) or hip_linux_main_kv_grow(platform, archs=archs, components=components)):
         return [a for a in MAIN_RUN_ARGS if a != "--kv-grow"]
     return list(MAIN_RUN_ARGS)
 #: ONE-ENG: the MTP depth of the main route on these backends when the engine declares ENGINE_CAPABILITY_FLAGS["spec_long_ctx"]: --spec 3 (two drafts) below a prompt of
