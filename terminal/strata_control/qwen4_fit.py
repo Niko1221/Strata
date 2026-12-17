@@ -748,10 +748,13 @@ SYCL_NOFIT_NOTE = "The draft layer is off for this build on this card: it does n
 #:   gfx103 RX 6700 XT 12 GB, Compact v3, plain vs MTP --spec 3 (job boxia-20261216-2102-7df8): p4k 450.7 / 458.6 x1.02, d0 31.7 / 45.1 x1.42, d4k 51.3 / 56.6 x1.10, d16k 43.8 / 47.3 x1.08 tok/s,
 #:          MTP faster 3 / 3 each, greedy ids MTP = plain 12 / 12: the rule is OFF for this class (HIP_SPILL_PLAIN_OFF_ARCHS), Auto starts the draft layer.
 #:   gfx11  RX 7900 XT 20 GB, Balanced v3 (spills), plain vs MTP --spec 4 (job boxia-20261216-2146-e95a): d0 x1.60, d4k x1.34, d16k x1.37, p4k x0.99, but the ids differ from plain at d1k 3 / 3,
-#:          d4k 3 / 3, d16k 1 / 3: the rule STAYS for this class until a control (plain vs plain, MTP vs MTP) says whether plain itself repeats there.
-#: HIP_SPILL_PLAIN False turns it off everywhere; an arch list that cannot be read keeps the rule.
+#:          d4k 3 / 3, d16k 1 / 3.  MTP repeats 8 / 8 run to run.  Golden against BF16 (36 probes, 5760 tokens, job boxia-20261217-0027-358f, the Control's argv):
+#:          plain top-1 0.97656 / KL 0.015502, MTP 0.97483 / 0.015729 (plain vs MTP KL_sym 0.0033, about what plain differs from itself under another argv form):
+#:          the same quality.  Owner 2026-12-17 06:40: changed ids are fine, quality is the gate: the rule is OFF for the RDNA3 class too (gfx1101 / gfx1102,
+#:          RX 7800 / 7700 / 7600, come with the measured gfx1100 as one class).
+#: HIP_SPILL_PLAIN False turns it off everywhere; an arch list that cannot be read keeps the rule.  Still on: RDNA4 (gfx1200 / gfx1201), not measured on the main route.
 HIP_SPILL_PLAIN = True
-HIP_SPILL_PLAIN_OFF_ARCHS = ("gfx1030", "gfx1031", "gfx1032")
+HIP_SPILL_PLAIN_OFF_ARCHS = ("gfx1030", "gfx1031", "gfx1032", "gfx1100", "gfx1101", "gfx1102")
 HIP_SPILL_PLAIN_WHY = "its experts do not all fit this card, and on AMD the draft layer brought no speed there and can change the answer on long prompts"
 
 

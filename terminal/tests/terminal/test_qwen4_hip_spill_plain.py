@@ -95,14 +95,16 @@ class StartDecision(unittest.TestCase):
 
 class Rdna2OnTheMainRoute(unittest.TestCase):
     """0.2.34: the rule is off for the RX 6000 class (HIP_SPILL_PLAIN_OFF_ARCHS), measured on the main route (boxia RX 6700 XT 12 GB, Compact v3, 0.1.83, plain vs MTP --spec 3, 3 rounds): d0 x1.42,
-    d4k x1.10, d16k x1.08, p4k x1.02, ids the same 12 / 12.  An RX 7900 XT with Balanced (spills) was faster with MTP but its ids differed from plain: that class keeps the rule until a control says why."""
+    d4k x1.10, d16k x1.08, p4k x1.02, ids the same 12 / 12.  RDNA3 too (owner 2026-12-17: quality is the gate): an RX 7900 XT with Balanced (spills) was faster with MTP (d0 x1.60,
+    d4k x1.34, d16k x1.37) and its golden against BF16 equals plain's (top-1 0.97483 / KL 0.015729 vs 0.97656 / 0.015502), although its ids differ from plain.  RDNA4 keeps the rule."""
 
-    def test_a_spilled_tier_keeps_the_draft_layer_on_an_rx_6000_card(self):
+    def test_a_spilled_tier_keeps_the_draft_layer_on_an_rx_6000_and_an_rx_7000_card(self):
         self.assertTrue(qwen4_fit.HIP_SPILL_PLAIN)
         for b in TIERS:
             for gib in (8.0, 12.0, need(b) - 0.5):
-                self.assertIsNone(qwen4_fit.mtp_auto_off_build(b, gib, "hip", archs=["gfx1031"]), (b, gib))
-                self.assertEqual(qwen4_fit.mtp_auto_off_build(b, gib, "hip", archs=["gfx1100"]), qwen4_fit.HIP_SPILL_PLAIN_WHY, (b, gib))
+                for arch in ("gfx1031", "gfx1100", "gfx1101", "gfx1102"):
+                    self.assertIsNone(qwen4_fit.mtp_auto_off_build(b, gib, "hip", archs=[arch]), (b, gib, arch))
+                self.assertEqual(qwen4_fit.mtp_auto_off_build(b, gib, "hip", archs=["gfx1201"]), qwen4_fit.HIP_SPILL_PLAIN_WHY, (b, gib))
 
     def test_auto_starts_the_drafter_on_a_12_gb_rx_6700_xt(self):
         from strata_control import qwen4_family
