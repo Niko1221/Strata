@@ -34,6 +34,7 @@ class OptionalFilesAreChecked(unittest.TestCase):
             with mock.patch.object(setup, "qwen4_fetch", side_effect=lambda a, name, fld, own: (fetched.append(name), fld / name)[1]), \
                     contextlib.redirect_stdout(io.StringIO()):
                 got = setup.qwen4_optional(T.ns(), F.VISION_FILE, folder, False, None, (), "pictures")
+            self.marked = setup.done(f)                       # read before the temp folder goes
             return got, fetched, f
 
     def test_a_copy_of_the_right_size_and_wrong_bytes_is_not_taken(self):
@@ -48,7 +49,7 @@ class OptionalFilesAreChecked(unittest.TestCase):
         """QA0234 AMD-c (boxia re-test): the truncated Vision.strata kept its finish mark; the download step said "already downloaded" and the converter stopped. The mark does not outlive a wrong size."""
         got, fetched, f = self.run_optional(T.BLOB[:20], mark=True)
         self.assertEqual(fetched, [F.VISION_FILE])
-        self.assertFalse(setup.done(f), "the stale mark is gone")
+        self.assertFalse(self.marked, "the stale mark is gone")
 
     def test_qwen4_have_does_not_trust_a_mark_on_a_wrong_size(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.dict(F.FILES, T.TINY):
@@ -67,7 +68,7 @@ class OptionalFilesAreChecked(unittest.TestCase):
         got, fetched, f = self.run_optional(T.BLOB, mark=False)
         self.assertEqual(fetched, [])
         self.assertEqual(got, f)
-        self.assertTrue(setup.done(f))
+        self.assertTrue(self.marked, "the checked copy is marked")
 
 
 if __name__ == "__main__":
