@@ -229,6 +229,12 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
   target_include_directories(park_pool_policy_test PRIVATE include)
   target_compile_features(park_pool_policy_test PRIVATE cxx_std_17)
   add_test(NAME park_pool_policy_test COMMAND park_pool_policy_test)
+  # the certified-KV planner (header-only): integer plans whose 2 * joint bound stays under the margin,
+  # with the hypotheses of photon-reset-certificates extensions/kv-reload KVReload.lean
+  add_executable(certified_kv_test src/plan/certified_kv_test.cpp)
+  target_include_directories(certified_kv_test PRIVATE include)
+  target_compile_features(certified_kv_test PRIVATE cxx_std_20)
+  add_test(NAME certified_kv_test COMMAND certified_kv_test)
   # the conversation cache's SSD tier: one folder per engine process (a lock), dead ones cleaned, and its budget (header-only)
   add_executable(conversation_spill_test src/core/conversation_spill_test.cpp src/core/conversation_file.cpp)
   target_include_directories(conversation_spill_test PRIVATE include)
