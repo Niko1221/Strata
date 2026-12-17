@@ -76,10 +76,15 @@ fn open_helper_window(app: &tauri::AppHandle, port: u16, session_id: &str, helpe
         .append_pair("helperWindow", "1")
         .append_pair("sessionId", session_id)
         .append_pair("helperId", helper_id);
-    WebviewWindowBuilder::new(app, label, WebviewUrl::External(url))
+    let builder = WebviewWindowBuilder::new(app, label, WebviewUrl::External(url))
         .title(title)
         .inner_size(680.0, 760.0)
-        .min_inner_size(420.0, 360.0)
+        .min_inner_size(420.0, 360.0);
+    // Same browser arguments as the main window (see WEBVIEW_BROWSER_ARGS): the helper shows the same page, so its
+    // microphone has to work the same way, and webviews that share a data directory must share their arguments.
+    #[cfg(windows)]
+    let builder = builder.additional_browser_args(WEBVIEW_BROWSER_ARGS);
+    builder
         .build()
         .map_err(|e| e.to_string())?;
     Ok(())
@@ -1134,6 +1139,20 @@ fn devtools_wanted(value: Option<&str>) -> bool {
     value.map(str::trim) == Some("1")
 }
 
+/// The browser arguments every Strata webview is created with on Windows.
+///
+/// msSpeechRecognitionServiceUseCetoService (#9312): the WebView2 runtime's new speech service connects to
+/// wss://api.msedgeservices.com and is answered with 403 inside this shell, so the page's SpeechRecognition ends with
+/// a "network" error and dictation never starts. Disabling the feature sends recognition to the legacy Bing speech
+/// service, which works (measured in this shell on 0.2.30 with WebView2 159: recognition reaches onspeechstart and
+/// returns results, where before it died with the network error). The msWebOOUI, msPdfOOUI and msSmartScreenProtection
+/// entries are wry's own defaults: setting additional arguments replaces them instead of extending them, so they are
+/// repeated here. Every webview gets the same set, because webviews that share a data directory must share their
+/// browser arguments.
+#[cfg(windows)]
+const WEBVIEW_BROWSER_ARGS: &str =
+    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,msSpeechRecognitionServiceUseCetoService";
+
 /// The one window, on the host's own origin so the page and its API share an origin exactly as the browser build does.
 #[cfg_attr(windows, allow(unused_variables))]
 fn open_window(app: &tauri::App, port: u16, shell_token: &str) -> Result<(), Box<dyn std::error::Error>> {
@@ -1147,6 +1166,9 @@ fn open_window(app: &tauri::App, port: u16, shell_token: &str) -> Result<(), Box
     // drop on (see drop_script and hand_over_drop below).
     #[cfg(windows)]
     let builder = builder.disable_drag_drop_handler();
+    // Windows: the Ceto speech service fix (#9312) and wry's own defaults, see WEBVIEW_BROWSER_ARGS above.
+    #[cfg(windows)]
+    let builder = builder.additional_browser_args(WEBVIEW_BROWSER_ARGS);
     // WebKitGTK (2.50 to 2.52 at least) dereferences a null pointer in AcceleratedBackingStore::update in its UI process when a page calls
     // document.startViewTransition (the web process asks the UI process to enter accelerated compositing, and the backing store is not
     // there). The page itself does not call it on that engine (app/host/src/lib/router.ts), and this line keeps any other script from doing
