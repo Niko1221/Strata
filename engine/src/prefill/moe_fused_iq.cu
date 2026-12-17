@@ -3155,8 +3155,10 @@ const DevInfo& dev_info() {
         d.w12 = props && strata::kernels::gfx_arch_is_gfx12_wmma(prop.gcnArchName);
         d.g1151 = props && strata::kernels::gfx_arch_is_gfx1151(prop.gcnArchName);
 #if defined(STRATA_HIP_GFX1150)
+#if defined(STRATA_PP890_G1151_ON_890M)   // (this line never compiled into the engine: the define did not reach this library; kept off so the 0.2.34 prompt path stays what it was measured as)
         d.g1151 = d.g1151 || (props && strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1150"));   // Strix Point: the gfx1151 prompt-expert paths
-        d.g1150 = props && strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1150");
+#endif
+        d.g1150 =props && strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1150");
 #if defined(PP890_ALLOW_GFX1151)   // (only the microbench's objects on a Strix Halo: correctness runs of this path off the 890M; no engine build defines it)
         d.g1150 = d.g1150 || (props && strata::kernels::gfx_arch_is_gfx1151(prop.gcnArchName));
 #endif
