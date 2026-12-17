@@ -62,6 +62,15 @@ int main() {
     CHECK(automatic == "strata: the automatic RAM copy of 47.07 GiB does not fit the available RAM (49.49 GiB minus 4 GiB "
                        "headroom and a 0.25 GiB margin); using 45.24 GiB\n");
 
+    const auto strict_q4s = q4s_resident_request(false, 0);
+    CHECK(!strict_q4s.fallback && std::string(strict_q4s.flag) == "--resident-cpu-experts");
+    const auto soft_q4s = q4s_resident_request(true, 0);
+    CHECK(soft_q4s.fallback && std::string(soft_q4s.flag) == "--resident-experts");
+    const auto bounded_q4s = q4s_resident_request(false, budget);
+    CHECK(bounded_q4s.fallback && std::string(bounded_q4s.flag) == "--resident-budget-gib");
+    const auto soft_bounded_q4s = q4s_resident_request(true, budget);
+    CHECK(soft_bounded_q4s.fallback && std::string(soft_bounded_q4s.flag) == "--resident-budget-gib");
+
     if (failed) { std::fprintf(stderr, "resident_ram_copy_test: %d FAILED\n", failed); return 1; }
     std::printf("resident_ram_copy_test: ok\n");
     return 0;
