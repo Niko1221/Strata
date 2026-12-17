@@ -2240,7 +2240,7 @@ bool MtpDrafter::record_round_body(int T, bool coupled, cudaStream_t cs, std::st
         coupled_rec_ = false;
         select_j_ = -1;
     }
-    if (ok && m_top4_tok_ != nullptr && !coupled && strata::core::r9700_q4_draft_active()) {
+    if (ok && m_top4_tok_ != nullptr && !coupled && (strata::core::r9700_q4_draft_active() || top4_requested_)) {
         const bool sub_t4 = dhead_ != nullptr;
         mtp_top4_prob(head_logits_, (int) (sub_t4 ? n_dvocab_ : n_vocab_), sub_t4 ? dvocab_ : nullptr,
                       m_top4_tok_, m_top4_prob_, cs, top4_scratch_);
@@ -2286,7 +2286,8 @@ bool MtpDrafter::record_step_body(int j, bool coupled, cudaStream_t cs, std::str
     kv_defer_rec_ = false;
     coupled_rec_ = false;
     select_j_ = -1;
-    if (ok && m_top4_tok_ != nullptr && !coupled && j >= 0 && j < kTop4MaxSteps && strata::core::r9700_q4_draft_active()) {
+    if (ok && m_top4_tok_ != nullptr && !coupled && j >= 0 && j < kTop4MaxSteps &&
+        (strata::core::r9700_q4_draft_active() || top4_requested_)) {
         const bool sub_t4 = dhead_ != nullptr;
         mtp_top4_prob(head_logits_, (int) (sub_t4 ? n_dvocab_ : n_vocab_), sub_t4 ? dvocab_ : nullptr,
                       m_top4_tok_ + j * 4, m_top4_prob_ + j * 4, cs, top4_scratch_);

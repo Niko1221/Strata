@@ -163,6 +163,7 @@
 #include "strata/program/reply_branch.hpp"
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/draft_vocab.hpp"
+#include "strata/spec/solospec.hpp"
 #include "strata/spec/window_rule.hpp"
 #include "strata/spec/ubtree.hpp"
 #include "strata/spec/draft_source.hpp"
@@ -1428,6 +1429,11 @@ struct Options {
     /// --draft dflash2 --draft-model PACK (opt-in, CUDA / HIP): the DFlash2 block drafter for Qwen3.8-Flash-Next (tools/dflash2_pack.py) drafts instead
     /// of the MTP layer, which is not loaded (--draft-fallback mtp loads it too, as the fallback).  Needs --mtp DIR (its draft_vocab.bin), --spec, --draft-model and a native pack; DFlash2 that cannot start is an error unless the fallback is mtp.
     std::string draft, draft_model;
+    /// --solospec-mode twopass|onepass (with --draft solospec, issue #9903): twopass = the reference's chain shape
+    /// (the MTP proposes a linear window, the window verifies, the unverified tail is accounted); onepass = the
+    /// LiteTree tree (the MTP's per-step top-4 candidates, scored and walked best-first into the next window's
+    /// tree).  Needs the MTP layer; a --draft-model SSPK pack adds the learned scorer.
+    std::string solospec_mode = "twopass";
     /// --draft-tap output|block-input (with --draft dflash2; CUDA / HIP): which tensor of each target layer the pack reads (core/tap_plan.hpp).
     /// output (the default) is the layer's completed output, the mean of the hc streams - every pinned pack (incoai/Flash-Next).  block-input is the
     /// NEXT layer's input, after its hyper-connection mix and per-stream norm and before attention - the RadixArk/Qwen4-DFlash2 and SGLang taps.
@@ -1631,7 +1637,12 @@ void usage() {
                  "                       16..31 run --loop-passes times (default 2); no --batch, no conversation cache, prompts read in windows\n"
                  "  --loop-passes T      the core's passes with --loop-adapter (2..8)\n"
 #endif
-                 "  --draft mtp|dflash2  the draft source (default mtp); dflash2 needs --draft-model PACK (tools/dflash2_pack.py)\n"
+                 "  --draft mtp|dflash2|solospec  the draft source (default mtp); dflash2 needs --draft-model PACK (tools/dflash2_pack.py)\n"
+                 "                       solospec (issue #9903): the Nvidia SoloSpec drafter - the MTP layer's per-step candidates\n"
+                 "                       scored into the next window's tree by the LiteTree scorer (one-pass) or the reference's\n"
+                 "                       chain accounting (two-pass); --solospec-mode twopass|onepass (default twopass), --draft-model\n"
+                 "                       PACK (tools/solospec_pack.py, optional) adds the learned scorer; STRATA_UBTREE=1 turns the\n"
+                 "                       one-pass tree on (CUDA / HIP)\n"
                  "                       and loads no MTP layer (--draft-fallback mtp keeps it as the fallback) (opt-in, Flash-Next, CUDA / HIP)\n"
                  "  --draft-tap output|block-input  which tensor of each target layer PACK reads (default auto: block-input\n"
                  "                       for Qwen4 / cfg tap block-input packs, output for Flash-Next and other packs;\n"
@@ -4591,9 +4602,16 @@ int main(int argc, char** argv) {
         else if (a == "--draft") {
             o.draft = next("--draft");
             if (o.draft == "auto") { o.draft = "dflash2"; o.draft_auto = true; }
-            if (o.draft != "dflash2" && o.draft != "mtp") {
-                std::fprintf(stderr, "strata generate: --draft takes mtp, dflash2 or auto\n");
+            if (o.draft != "dflash2" && o.draft != "mtp" && o.draft != "solospec") {
+                std::fprintf(stderr, "strata generate: --draft takes mtp, dflash2, solospec or auto\n");
                 std::exit(2);
+            }
+        }
+        else if (a == "--solospec-mode") {
+            o.solospec_mode = next("--solospec-mode");
+            if (o.solospec_mode != "twopass" && o.solospec_mode != "onepass") {
+                std::fprintf(stderr, "strata generate: --solospec-mode takes twopass or onepass\n");
+                return 2;
             }
         }
         else if (a == "--draft-rule") o.draft_rule = next("--draft-rule");
@@ -7611,6 +7629,25 @@ int main(int argc, char** argv) {
         o.mtp.clear();
         df2_solo = true;
     }
+    // --draft solospec (issue #9903): the SoloSpec drafter.  The MTP layer stays loaded - its per-step top-4 capture
+    // is the candidate source the LiteTree scorer turns into the next window's tree.  A --draft-model SSPK pack
+    // (tools/solospec_pack.py) swaps the raw log-p scorer for the learned one.  No extra VRAM: the drafter runs on
+    // the host over the capture's read-back.
+    const bool use_solo = o.draft == "solospec";
+    if (use_solo) {
+        if (o.serve) {
+            std::fprintf(stderr, "strata generate: --draft solospec runs in the generate CLI for now (the serve path drafts mtp|dflash2)\n");
+            return 2;
+        }
+        if (o.mtp.empty()) {
+            std::fprintf(stderr, "strata generate: --draft solospec drafts from the MTP layer's per-step candidates and needs --mtp DIR\n");
+            return 2;
+        }
+        if (o.spec < 2) {
+            std::fprintf(stderr, "strata generate: --draft solospec needs --spec 2 or more (its tree hangs off the window's anchor)\n");
+            return 2;
+        }
+    }
     // --pipeline-windows (opt-in): one conversation's windows with the two stages of a layer split overlapped.  Decided
     // here, before any stage sizes its expert cache (the second verifier per stage and the snapshots are allocated
     // after the caches, so their room is kept out of them).  What it does not support turns it off, said once.
@@ -9578,6 +9615,7 @@ int main(int argc, char** argv) {
     // Secure MTP's CUDA0 allocations before the large host arena is registered with both CUDA contexts.
     // In particular WDDM can refuse the draft weights after mapping tens of GiB of host pages.
     strata::core::MtpDrafter mtp;
+    strata::spec::SolospecDrafter solo;   // --draft solospec (issue #9903): host-side, every backend compiles it
 #if defined(STRATA_HAVE_DFLASH2)
     strata::core::Dflash2Drafter df2;   // --draft dflash2
     bool use_df2 = false;
@@ -9701,6 +9739,26 @@ int main(int argc, char** argv) {
         }
         if (!o.mtp.empty() && !mtp.load(o.mtp, draft_geometry, last_st && !mtp_first ? last_st->ss : ss, mtp_t, err, o.mtp_window)) { std::fprintf(stderr, "strata generate: %s%s%s\n", err.c_str(), vram_free_note().c_str(), vram_batch_hint(err, o.batch).c_str()); return 1; }
         if (!o.mtp.empty()) mtp.set_ple_session(&ss);
+        if (use_solo) {
+            std::string solo_err;
+            const int solo_depth = std::max(1, std::min<int>(o.spec, (int) strata::spec::SolospecConfig::kDepth) - 1);
+            if (!solo.load(o.draft_model, solo_depth, -1, solo_err)) {
+                std::fprintf(stderr, "strata generate: --draft solospec: %s\n", solo_err.c_str());
+                return 1;
+            }
+            solo.set_mode(o.solospec_mode == "onepass" ? strata::spec::SolospecDrafter::Mode::OnePass
+                                                       : strata::spec::SolospecDrafter::Mode::TwoPass);
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL)
+            if (solo.tree_mode()) {   // the one-pass tree reads the MTP's per-step top-4 capture (CUDA / HIP)
+                std::fprintf(stderr, "strata generate: --solospec-mode onepass needs the MTP's per-step top-4 capture (CUDA / HIP); the two-pass chain runs\n");
+                solo.set_mode(strata::spec::SolospecDrafter::Mode::TwoPass);
+            }
+#endif
+            if (solo.tree_mode()) mtp.set_top4_capture(true);
+            std::fprintf(stderr, "strata generate: SoloSpec drafter on (%s, %s scorer, depth %d)\n",
+                         solo.tree_mode() ? "one-pass tree" : "two-pass chain",
+                         solo.has_pack() ? "LiteTree pack" : "raw log-p", solo_depth);
+        }
 #if defined(STRATA_HAVE_DFLASH2)
         if (o.draft == "dflash2") {
             const char* why = o.mtp.empty() && !df2_solo ? "it needs --mtp (the fallback) and --spec 2 or more"
@@ -31459,6 +31517,10 @@ int main(int argc, char** argv) {
         int32_t dfr_anchor = 0;
         strata::spec::TreePlan cur_tree{};
         bool have_tree = false;
+        const bool ss_ubtree = [] {   // --draft solospec's tree windows ride the STRATA_UBTREE opt-in
+            const char* ue = std::getenv("STRATA_UBTREE");
+            return ue != nullptr && ue[0] != '\0' && std::atoi(ue) > 0 && std::atoi(ue) != 4;
+        }();
         strata::spec::UbTreeRegimeGate ub_gate{};
         int64_t ub_tree_rounds = 0, ub_fork_rounds = 0, ub_branch_hits = 0, ub_lin_rounds = 0, ub_tree_T_sum = 0;
         const int64_t ubtree_qsa_cap = g.idx_top_k > 0 ? ((int64_t) g.idx_top_k + (int64_t) g.idx_block - 1) : 0;
@@ -31551,6 +31613,41 @@ int main(int argc, char** argv) {
                 return true;
             }
 #endif
+            if (use_solo) {   // the MTP stays the proposal source; the capture feeds the SoloSpec tree (issue #9903)
+                if (!mtp.draft_long(T_, outv.data(), p, a_, drafts.data(), err, dprob.data(), (float) o.spec_min_p,
+                                    nullptr, gated_proposal ? &generation : nullptr)) return false;
+                have_tree = false;
+                if (solo.tree_mode()) {
+                    const int ss_depth = std::max(0, std::min(T_ - 1, (int) strata::spec::SolospecConfig::kDepth));
+                    if (ss_depth > 0) {
+                        int32_t tok4[4];
+                        float prob4[4];
+                        std::vector<int32_t> ss_toks((size_t) ss_depth * 4);
+                        std::vector<float> ss_ps((size_t) ss_depth * 4);
+                        bool captured = true;
+                        for (int d = 0; d < ss_depth && captured; ++d) {
+                            mtp.last_top4(d, tok4, prob4);
+                            if (prob4[0] <= 0.0f) captured = false;   // the capture did not run this round
+                            for (int c = 0; c < 4; ++c) {
+                                ss_toks[(size_t) d * 4 + (size_t) c] = tok4[c];
+                                ss_ps[(size_t) d * 4 + (size_t) c] = prob4[c];
+                            }
+                        }
+                        if (captured) {
+                            strata::spec::TreePlan tp{};
+                            std::string ss_err;
+                            if (!solo.draft_tree(ss_depth, outv[(size_t) a_], ss_toks.data(), ss_ps.data(), 4,
+                                                 (int) strata::spec::TreePlan::kMaxT, tp, nullptr, nullptr, nullptr, ss_err)) {
+                                std::fprintf(stderr, "strata generate: --draft solospec: %s\n", ss_err.c_str());
+                            } else if (tp.T >= 2 && ss_ubtree) {
+                                cur_tree = tp;
+                                have_tree = true;
+                            }
+                        }
+                    }
+                }
+                return true;
+            }
             return mtp.draft_long(T_, outv.data(), p, a_, drafts.data(), err, dprob.data(), (float) o.spec_min_p,
                                   nullptr, gated_proposal ? &generation : nullptr);
         };
@@ -31670,6 +31767,15 @@ int main(int argc, char** argv) {
                         cur_tree.reach[i] = 1.0f;
                     }
                     T = tree_cap;
+                    round_is_tree = true;
+                    use_tree_tokens = true;
+                }
+            } else if (use_solo && solo.tree_mode() && have_tree && t_cycle.empty() && !first_window && !from_sfx && chain_n == 0 && !gated_proposal && cur_tree.tok[0] == x) {
+                // the SoloSpec tree (issue #9903): the plan the drafter built this round, clipped to what fits
+                const int tree_cap = strata::spec::ubtree_exact_qsa_cap(
+                    p, ubtree_qsa_cap, std::min<int>({strata::spec::TreePlan::kMaxT, cur_tree.T, room}));
+                if (tree_cap >= 2) {
+                    T = std::min(cur_tree.T, tree_cap);
                     round_is_tree = true;
                     use_tree_tokens = true;
                 }
@@ -31807,6 +31913,10 @@ int main(int argc, char** argv) {
             } else {
                 while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
                 if (ubtree_mode > 0 && !first_window && !from_sfx) ++ub_lin_rounds;
+            }
+            if (use_solo) {   // SoloSpec's round accounting (issue #9903): the reference's proposed/accepted/emitted
+                solo.note_round(T_mtp, a, a + 1, 0);
+                if (solo.tree_mode()) solo.shift_tree(a + 1, outv[(size_t) a]);
             }
             const bool initial_round = first_window;   // a single-row window: no proposal to learn from
             if (first_window) {
