@@ -20,7 +20,9 @@ NVIDIA or B70, so they keep KQP off (interim, until measured; STRATA_TIERS_ON is
   the W=8 SYCL packages and the switch stays off there, whatever the package says; a later Linux W=128 package needs a deliberate change here.  Same W=128 package rule.
   STRATA_KQP_B70_BURST_ADMIT is never set here (the engine
   has it off unless a person sets it).
-* Radeon AI PRO R9700 (HIP, every card gfx1201, discrete, 30 GiB or more): STRATA_KQP_R9700=1 + STRATA_KQP_R9700_EXACT=1, only for a K-quant GGUF tier
+* Radeon AI PRO R9700 (HIP, every card gfx1201, discrete, 30 GiB or more) - DORMANT in 0.2.34 (R9700_DEFAULT_ON = False; the person's own STRATA_KQP_R9700 passes through as opt-in): the
+  3090 C16 crash is a stale MtpDrafter prefill graph-exec handle in host code under the slim batch-MTP drafter that kqp_parallel_or_amd_batch() enables (generate.cpp), and
+  STRATA_KQP_R9700 reaches the same path; investigation is a 0.2.35 item.  When on: STRATA_KQP_R9700=1 + STRATA_KQP_R9700_EXACT=1, only for a K-quant GGUF tier
   (GGUF_TIERS_ON) and only with "parallel" 2 or more; the .strata tiers are listed in STRATA_TIERS_ON["r9700"], empty until KQP-AMD
   measures them (Ultra C1 was 12-27% slower).  The release rx9070 package is W=64 already: "verify_max_t" 64 or more when the key is there, else the engine version
   (ENGINE_FEATURE_MIN["kqp_r9700"]).
@@ -88,6 +90,9 @@ def on_windows() -> bool:
     return sys.platform.startswith("win")
 
 
+#: The R9700 default is OFF for 0.2.34 X4 (coordinator): a draining-batch drafter-graph crash (stale MtpDrafter prefill graph-exec handle, host code, under the slim batch-MTP drafter of
+#: kqp_parallel_or_amd_batch(), seen at C16 on the RTX 3090) is reachable with STRATA_KQP_R9700 too.  Flip this one constant (0.2.35) when it is fixed.
+R9700_DEFAULT_ON = False
 R9700_ARCH = "gfx1201"
 R9700_MIN_MIB = 30 * 1024          # a 32 GB card reports a little less than its name
 #: KQP by tier, for EVERY family: the K-quant GGUF tiers (GSQ-RCO-*, UD-*, a GGUF of the person's own) are on; of the .strata tiers (Compact / Balanced / Ultra, which run on the same
@@ -283,6 +288,8 @@ def _decide(cfg: dict, env, args, cards, vram_mib, window) -> Decision | None:
     if family is None:
         return None
     if family == "b70" and B70_WINDOWS_ONLY and not on_windows():
+        return None
+    if family == "r9700" and not R9700_DEFAULT_ON:
         return None
     have = effective_env(cfg, env)
     if person_set(family, have):

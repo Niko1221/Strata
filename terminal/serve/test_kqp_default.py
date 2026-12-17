@@ -237,7 +237,7 @@ class TestParallelArgs(CleanEnv):
             self.assertIn("at most 32", said)
             got, said = self.run_parallel(cfg_for("sycl", parallel=32))
             self.assertEqual((got, said), (["--batch", "32"], ""))
-        with pc([R9700], window=64):
+        with mock.patch.object(kd, "R9700_DEFAULT_ON", True), pc([R9700], window=64):
             got, said = self.run_parallel(cfg_for("hip", parallel=48))
             self.assertEqual((got, said), (["--batch", "48"], ""))
             got, said = self.run_parallel(cfg_for("hip", parallel=90))
@@ -351,7 +351,46 @@ class TestIntelB70(CleanEnv):
         self.assertEqual(d.env, {"STRATA_KQP_B70": "1"})                  # not touched either way
 
 
+class TestR9700Dormant(CleanEnv):
+    """0.2.34: the R9700 default is OFF (a draining-batch drafter-graph crash, 0.2.35); the person's own STRATA_KQP_R9700 passes through as opt-in."""
+
+    def test_no_kqp_env_at_any_parallel(self):
+        self.assertIs(kd.R9700_DEFAULT_ON, False)
+        for model in ("qwen4-35b-a3b-gsq-rco-q4_k_s", "qwen4-35b-a3b-ud-q4_k_xl", "qwen4-35b-a3b-compact"):
+            for n in (1, 2, 16, 64):
+                cfg = cfg_for("hip", model, parallel=n)
+                self.assertIsNone(decide(cfg, cards=[R9700], window=64), (model, n))
+                self.assertIsNone(decide(cfg, cards=[R9700], window=None), (model, n))
+                env = {}
+                with pc([R9700], 64), contextlib.redirect_stdout(io.StringIO()):
+                    kd.with_kqp_default_env(cfg, cfg["args"], env)
+                self.assertEqual(env, {}, (model, n))
+
+    def test_the_persons_own_switch_is_untouched(self):
+        env = {"STRATA_KQP_R9700": "1"}
+        cfg = cfg_for("hip", parallel=32)
+        with pc([R9700], 64), contextlib.redirect_stdout(io.StringIO()):
+            kd.with_kqp_default_env(cfg, cfg["args"], env)
+        self.assertEqual(env, {"STRATA_KQP_R9700": "1"})
+        server_env = server.child_env({**cfg, "env": {"STRATA_KQP_R9700": "1", "STRATA_KQP_R9700_EXACT": "0"}})
+        self.assertEqual((server_env.get("STRATA_KQP_R9700"), server_env.get("STRATA_KQP_R9700_EXACT")), ("1", "0"))
+
+    def test_parallel_args_is_the_old_path(self):
+        out = io.StringIO()
+        with pc([R9700], 64), contextlib.redirect_stdout(out):
+            got = engines.parallel_args(cfg_for("hip", parallel=48), [])
+        self.assertEqual(got, ["--batch", "48"])
+
+
 class TestR9700(CleanEnv):
+    """The R9700 rules for when the constant is flipped (0.2.35): the tier / parallel / card / package logic stays tested."""
+
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.object(kd, "R9700_DEFAULT_ON", True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def cfg(self, model="qwen4-35b-a3b-gsq-rco-q4_k_s", parallel=32, **kw):
         return cfg_for("hip", model, parallel=parallel, **kw)
 
