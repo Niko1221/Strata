@@ -26537,7 +26537,8 @@ int main(int argc, char** argv) {
             }();
             // Use the ordinary evictable message checkpoint. A client switching projects must
             // not consume a pinned conversation slot for every distinct system prompt.
-            if (short_prefix && message_at < 0 && !multi_gpu && req_ckpt && req_pin == 0 &&
+            // Splitting prefill can change rounding and the greedy result even at a fixed seed.
+            if (short_prefix && !g_deterministic && message_at < 0 && !multi_gpu && req_ckpt && req_pin == 0 &&
                 o.prompt_cache >= 3 && req_imgs.empty() && reread_to <= 0)
                 message_at = strata::program::short_prefix_boundary(ids, resume, turn_at, o.turn_token, root_at);
             // pin=N (opt-in): one more place the prompt is read to and checkpointed.  One pinned prefix at a time: a

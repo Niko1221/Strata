@@ -36,6 +36,8 @@ explicit prefix pin or checkpointing disabled skip the extra cut. The
 checkpoint can be evicted when other conversations need the space.
 Check the reused token count and total latency on follow-ups. A cold
 request can take longer because it saves an additional snapshot.
+Splitting prefill can change numerical rounding and the resulting answer,
+even at temperature zero. Deterministic mode skips this extra checkpoint.
 
 To check the effect on a local test server, run the following command
 with your port and model ID. Restart with the option enabled and repeat
