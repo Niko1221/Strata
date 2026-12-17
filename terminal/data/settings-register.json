@@ -26118,6 +26118,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_ATTN_PIPE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/cuda/ink_attn.cuh",
+     "line": 643,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "inkling2/cuda",
+   "note": "strata-inkling CUDA: decode attention for global visits with FP8 K/V (no host tail) runs a second split-K kernel, k_ink_flash_gqa_splitk_pipe, that keeps the next 4 keys' K/V words and scales in registers. Bit-identical to the default kernel (same split count, key map, shuffle order and merge; the float operations are pinned). SWA visits, other K/V formats and host-tail visits keep the original kernel. Off by default.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_ATTN_PROBE",
    "backends": [
     "cuda-hip"
