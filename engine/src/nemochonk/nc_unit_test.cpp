@@ -544,7 +544,133 @@ static bool test_parallel_moe_router() {
     return ok;
 }
 
+static bool test_peer_direct_signal_mxfp4() {
+    int dev_count = 0;
+    if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count < 2) {
+        std::printf("[SKIP] Peer Direct Signal MXFP4: <2 CUDA devices\n");
+        return true;
+    }
+
+    std::mt19937 rng(424242);
+    const int L = 768, I = 4096;
+    const size_t w1p = (size_t)I * (L / 2), w1s = (size_t)I * (L / 32);
+    const size_t w2p = (size_t)L * (I / 2), w2s = (size_t)L * (I / 32);
+
+    std::vector<uint8_t> h_w1p(w1p), h_w1s(w1s), h_w2p(w2p), h_w2s(w2s);
+    for (auto& b : h_w1p) b = (uint8_t)(rng() & 0xFF);
+    for (auto& b : h_w1s) b = (uint8_t)(120 + (rng() % 10));
+    for (auto& b : h_w2p) b = (uint8_t)(rng() & 0xFF);
+    for (auto& b : h_w2s) b = (uint8_t)(120 + (rng() % 10));
+
+    std::normal_distribution<float> nd(0.0f, 0.25f);
+    std::vector<float> h_x_f32(L);
+    std::vector<uint16_t> h_x_bf16(L);
+    for (int i = 0; i < L; ++i) {
+        h_x_bf16[i] = f32_to_bf16(nd(rng));
+        h_x_f32[i]  = bf16_to_f32(h_x_bf16[i]);
+    }
+
+    // CPU AVX2 reference
+    CpuMxfp4Pool pool(4);
+    CpuExpertTask task{h_w1p.data(), h_w1s.data(), h_w2p.data(), h_w2s.data(), h_x_f32.data(), 1.5f, 0};
+    std::vector<float> cpu_out(L, 0.0f);
+    pool.run_tasks(&task, 1, cpu_out.data(), 1, L, I, 16.0f);
+
+    // Portable mapped host memory (zero-P2P WDDM hardware handoff)
+    float* h_mapped_out = nullptr;
+    volatile uint32_t* h_flag = nullptr;
+    cudaHostAlloc((void**)&h_mapped_out, (size_t)L * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped);
+    cudaHostAlloc((void**)&h_flag, sizeof(uint32_t), cudaHostAllocPortable | cudaHostAllocMapped);
+    std::memset(h_mapped_out, 0, (size_t)L * sizeof(float));
+    *h_flag = 0;
+
+    // Peer GPU (device 1): compute MXFP4 expert + nc_peer_copy_and_signal
+    cudaSetDevice(1);
+    cudaStream_t peer_stream = nullptr, main_stream = nullptr;
+    cudaStreamCreateWithFlags(&peer_stream, cudaStreamNonBlocking);
+
+    __nv_bfloat16 *p_x, *p_inter;
+    uint8_t *p_w1p, *p_w1s, *p_w2p, *p_w2s;
+    const uint8_t **p_p1, **p_ps1, **p_p2, **p_ps2;
+    int32_t* p_tok; float *p_wt, *p_accum;
+    int* p_blk_fin;
+    cudaMalloc(&p_x, L * 2); cudaMalloc(&p_inter, I * 2);
+    cudaMalloc(&p_w1p, w1p); cudaMalloc(&p_w1s, w1s);
+    cudaMalloc(&p_w2p, w2p); cudaMalloc(&p_w2s, w2s);
+    cudaMalloc(&p_p1, 8); cudaMalloc(&p_ps1, 8); cudaMalloc(&p_p2, 8); cudaMalloc(&p_ps2, 8);
+    cudaMalloc(&p_tok, 4); cudaMalloc(&p_wt, 4); cudaMalloc(&p_accum, L * 4);
+    cudaMalloc(&p_blk_fin, sizeof(int));
+    cudaMemset(p_blk_fin, 0, sizeof(int));
+    cudaMemset(p_accum, 0, L * 4);
+
+    cudaMemcpy(p_x, h_x_bf16.data(), L * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(p_w1p, h_w1p.data(), w1p, cudaMemcpyHostToDevice);
+    cudaMemcpy(p_w1s, h_w1s.data(), w1s, cudaMemcpyHostToDevice);
+    cudaMemcpy(p_w2p, h_w2p.data(), w2p, cudaMemcpyHostToDevice);
+    cudaMemcpy(p_w2s, h_w2s.data(), w2s, cudaMemcpyHostToDevice);
+    const uint8_t *pp1 = p_w1p, *pps1 = p_w1s, *pp2 = p_w2p, *pps2 = p_w2s;
+    int32_t tok0 = 0; float wt0 = 1.5f;
+    cudaMemcpy(p_p1, &pp1, 8, cudaMemcpyHostToDevice);
+    cudaMemcpy(p_ps1, &pps1, 8, cudaMemcpyHostToDevice);
+    cudaMemcpy(p_p2, &pp2, 8, cudaMemcpyHostToDevice);
+    cudaMemcpy(p_ps2, &pps2, 8, cudaMemcpyHostToDevice);
+    cudaMemcpy(p_tok, &tok0, 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(p_wt, &wt0, 4, cudaMemcpyHostToDevice);
+
+    float* d_out_peer = nullptr; uint32_t* d_flag_peer = nullptr;
+    cudaHostGetDevicePointer(&d_out_peer, h_mapped_out, 0);
+    cudaHostGetDevicePointer(&d_flag_peer, (void*)h_flag, 0);
+
+    // Primary GPU (device 0): wait in hardware via nc_wait_flag_ge + nc_add_f32
+    cudaSetDevice(0);
+    cudaStreamCreateWithFlags(&main_stream, cudaStreamNonBlocking);
+    float* d_main_accum = nullptr;
+    cudaMalloc(&d_main_accum, L * 4);
+    cudaMemset(d_main_accum, 0, L * 4);
+    float* d_out_main = nullptr; uint32_t* d_flag_main = nullptr;
+    cudaHostGetDevicePointer(&d_out_main, h_mapped_out, 0);
+    cudaHostGetDevicePointer(&d_flag_main, (void*)h_flag, 0);
+
+    // Launch GPU 0 waiter FIRST, then GPU 1 producer (tests real cross-GPU hardware sync!)
+    nc_wait_flag_ge(d_flag_main, 1u, main_stream);
+    nc_add_f32(d_main_accum, d_out_main, L, main_stream);
+
+    cudaSetDevice(1);
+    nc_mxfp4_experts_gpu_batched(p_x, p_p1, p_ps1, p_p2, p_ps2, p_tok, p_wt, p_inter, p_accum, 1, L, I, 16.0f, peer_stream);
+    nc_peer_copy_and_signal(p_accum, d_out_peer, L, p_blk_fin, d_flag_peer, 1u, peer_stream);
+
+    cudaSetDevice(0);
+    cudaStreamSynchronize(main_stream);
+    std::vector<float> main_out(L);
+    cudaMemcpy(main_out.data(), d_main_accum, L * 4, cudaMemcpyDeviceToHost);
+
+    double dot = 0, na = 0, nb = 0, max_diff = 0;
+    for (int i = 0; i < L; ++i) {
+        double a = cpu_out[i], b = main_out[i];
+        dot += a * b; na += a * a; nb += b * b;
+        max_diff = std::max(max_diff, std::abs(a - b));
+    }
+    double cos_sim = dot / (std::sqrt(na * nb) + 1e-12);
+    const uint32_t final_flag = *h_flag;
+    std::printf("[PASS/CHECK] Peer Direct Signal MXFP4 (GPU1->GPU0): cos=%.7f max_abs=%.6f flag=%u\n",
+                cos_sim, max_diff, (unsigned)final_flag);
+
+    cudaFree(d_main_accum);
+    cudaStreamDestroy(main_stream);
+    cudaSetDevice(1);
+    cudaStreamSynchronize(peer_stream);
+    cudaStreamDestroy(peer_stream);
+    cudaFree(p_x); cudaFree(p_inter); cudaFree(p_w1p); cudaFree(p_w1s); cudaFree(p_w2p); cudaFree(p_w2s);
+    cudaFree(p_p1); cudaFree(p_ps1); cudaFree(p_p2); cudaFree(p_ps2);
+    cudaFree(p_tok); cudaFree(p_wt); cudaFree(p_accum); cudaFree(p_blk_fin);
+    cudaFreeHost(h_mapped_out);
+    cudaFreeHost((void*)h_flag);
+    cudaSetDevice(0);
+    return cos_sim > 0.99999 && final_flag == 1u;
+}
+
 int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
     ok &= test_mxfp4_cpu_gpu_parity();
     ok &= test_grouped_gpu_vs_cpu_mxfp4();
@@ -554,6 +680,7 @@ int main() {
     ok &= test_grouped_cpu_mxfp4();
     ok &= test_sk_gpu_vs_cpu_parity();
     ok &= test_parallel_moe_router();
+    ok &= test_peer_direct_signal_mxfp4();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

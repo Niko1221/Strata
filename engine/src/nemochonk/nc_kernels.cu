@@ -2037,4 +2037,68 @@ void nc_argmax_f32(const float* logits, int V, int32_t* d_out_id, float* d_out_v
     k_argmax_f32_p2<<<1, 32, 0, stream>>>(d_out_val + 1, d_out_id + 1, blocks, d_out_id, d_out_val);
 }
 
+// ---- Asymmetric Peer Experts Direct Hardware Signaling (PR #7310) ----
+__global__ void __launch_bounds__(256, 4) k_peer_copy_and_signal(
+    const float* __restrict__ src,
+    float* __restrict__ dst_mapped,
+    int n_floats,
+    int* __restrict__ d_blocks_finished,
+    uint32_t* __restrict__ d_flag_dev,
+    uint32_t val) {
+
+    const int n4 = n_floats >> 2;
+    const float4* src4 = reinterpret_cast<const float4*>(src);
+    float4* dst4 = reinterpret_cast<float4*>(dst_mapped);
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+    for (int i = tid; i < n4; i += stride) {
+        dst4[i] = src4[i];
+    }
+    const int tail_start = n4 << 2;
+    for (int i = tail_start + tid; i < n_floats; i += stride) {
+        dst_mapped[i] = src[i];
+    }
+
+    __syncthreads();
+    __shared__ bool is_last_block;
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        int ticket = atomicAdd(d_blocks_finished, 1);
+        is_last_block = (ticket == (int)gridDim.x - 1);
+    }
+    __syncthreads();
+    if (is_last_block && threadIdx.x == 0) {
+        *d_blocks_finished = 0;
+        *(volatile uint32_t*)d_flag_dev = val;
+        __threadfence_system();
+    }
+}
+
+__global__ void __launch_bounds__(1, 1) k_wait_flag_ge(
+    const volatile uint32_t* __restrict__ d_flag_dev,
+    uint32_t want_val) {
+    while (*d_flag_dev < want_val) {
+#if __CUDA_ARCH__ >= 700
+        __nanosleep(64);
+#endif
+    }
+    __threadfence_system();
+}
+
+void nc_peer_copy_and_signal(const float* src, float* dst_mapped, int n_floats,
+                             int* d_blocks_finished, uint32_t* d_flag_dev, uint32_t val,
+                             cudaStream_t stream) {
+    const int n4 = n_floats >> 2;
+    const int work = (n4 > 0) ? n4 : n_floats;
+    int blocks = (work + 255) / 256;
+    if (blocks < 1) blocks = 1;
+    if (blocks > 32) blocks = 32;
+    k_peer_copy_and_signal<<<blocks, 256, 0, stream>>>(
+        src, dst_mapped, n_floats, d_blocks_finished, d_flag_dev, val);
+}
+
+void nc_wait_flag_ge(const volatile uint32_t* d_flag_dev, uint32_t want_val, cudaStream_t stream) {
+    k_wait_flag_ge<<<1, 1, 0, stream>>>(d_flag_dev, want_val);
+}
+
 }  // namespace strata::nemochonk
