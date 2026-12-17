@@ -1360,16 +1360,16 @@ def resolve(root: Path | None = None, *, backend: str | None = None, target: str
             reasons.append(f"{label} needs NVIDIA driver {need} or newer, this PC has {driver_here}")
             driver_blocked.append(need)
             continue
-        if program and not program_path(item.exe, program).is_file():       # a run config that names a sibling program: only a package that holds it can start that config
-            reasons.append(f"{label} has no {program} program")
-            program_blocked.append(item)
-            continue
         try:
             verify_signature(item)
             verify(item, full=full, structure_only=full)       # a start hashes the engine it picks, not every copy that fits (#7622)
         except ComponentProblem as exc:
             reasons.append(f"{label}: {exc}")
             broken.append(f"{label}: {exc}")
+            continue
+        if program and not program_path(item.exe, program).is_file():       # a run config that names a sibling program: only a package that holds it can start that config.
+            reasons.append(f"{label} has no {program} program")            # After the checks: a package the manifest says holds it and no longer does is damage, not a missing program.
+            program_blocked.append(item)
             continue
         usable.append(item)
     while True:

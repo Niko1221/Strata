@@ -95,6 +95,18 @@ class Expand(Installed):
             ec.expand(PLAIN, CUDA)                                                             # the manifest covers the file, whichever program is asked for
         self.assertEqual(Path(ec.expand(HOST, CUDA, full=False)), host)                       # the quick look checks sizes only
 
+    def test_a_package_damaged_after_install_reports_the_integrity_error_for_both_references(self):
+        folder = self.put()
+        (folder / SECOND_FILE).unlink()                                                       # the manifest still lists the program: the install is damaged
+        for ref in (PLAIN, HOST):
+            with self.assertRaises(ec.EngineIntegrityError, msg=ref):
+                ec.expand(ref, CUDA)
+        shutil.rmtree(folder)
+        self.put(second=False, version="0.2.31")                                              # a healthy package that never held the program: the missing-program refusal
+        with self.assertRaises(shape_engine.ShapeEngineMissing) as caught:
+            ec.expand(HOST, CUDA)
+        self.assertIn("does not have the strata-q4-lite program", str(caught.exception))
+
     def test_a_package_without_the_second_program_names_the_missing_program(self):
         self.put(second=False)
         self.assertTrue(Path(ec.expand(PLAIN, CUDA)).is_file())                                # the GGUF build keeps working
