@@ -4,13 +4,13 @@ Owner, 2026-12-17: "every KQP path that is faster with quality within noise and 
 (engine/include/strata/core/kqp_parallel.hpp, kqp_cuda.hpp, kqp_amd.hpp; engine/sycl/include/strata/kqp_b70.hpp); this module decides whether the Control
 adds them to the engine's environment, as serve/hip_graph_env.py does for its switch.  Three families:
 
-TIERS (GGUF_TIERS_ON / STRATA_TIERS_ON, every family): the K-quant GGUF tiers everywhere; the .strata tiers (Compact / Balanced / Ultra, one engine with the GGUF tiers) on NVIDIA
-only (X5, coordinator: KQP on + the lookup 12 is the W=128 arm with the 0.2.33 numbers), not on B70 / R9700 (STRATA_TIERS_ON is the one place to grow).  A single NVIDIA chat on a
-.strata tier gets --lookup-max-t 12 (lookup_args) whenever the lookup conditions hold, with or without KQP, which keeps 0.2.33's rewrite / agent speed.
+TIERS (GGUF_TIERS_ON / STRATA_TIERS_ON, every family): the K-quant GGUF tiers only (native experts); NEVER a .strata tier (Compact / Balanced / Ultra, one engine with the GGUF
+tiers): KQP on with their Q4S draft layer makes the engine exit at the first parallel admission (STRATA_TIERS_ON).  A single NVIDIA chat on a .strata tier gets --lookup-max-t 12
+(lookup_args) whenever the lookup conditions hold, without KQP, which keeps 0.2.33's rewrite / agent speed.
 X5 PACKAGE MARKER (KQP_FIX_KEY / KQP_FIX_MIN): every family's default also needs the package's "kqp_fix" (the MtpDrafter drafter-graph fix); a package without it gets none.
 NVIDIA CARD CLASSES (NV_KQP_DEFAULT_ON / NV_KQP_MIN_MIB): one line per class (sm_120 / sm_89 / sm_86) and its smallest card; all on, floors 0.
 
-* NVIDIA (CUDA): STRATA_KQP_PARALLEL=1 + STRATA_KQP_CUDA=1 (on these two "=1" is the exact mode) for EVERY Qwen4 start of a GGUF tier or a .strata tier on a marked W=128 package (kqp_fix), single chats AND parallel ones with the VRAM slot cap (X5,
+* NVIDIA (CUDA): STRATA_KQP_PARALLEL=1 + STRATA_KQP_CUDA=1 (on these two "=1" is the exact mode) for EVERY Qwen4 start of a K-quant GGUF tier (never a .strata tier) on a marked W=128 package (kqp_fix), single chats AND parallel ones with the VRAM slot cap (X5,
   coordinator 2026-12-17: the kqp_fix packages carry the drafter-graph fix of the C16 crash, so SINGLE_ONLY["nvidia"] is False again).  X4 history (owner /
   coordinator, 2026-12-17, after the 5070 / 3090 controls: W=128 + KQP on + --lookup-max-t 12 is bit-identical to the 0.2.33 engine, and KQP on is not slower at C1).  A single chat
   also gets --lookup-max-t 12 where the lookup conditions hold (lookup_args; the engine's own default of 12 exists only in the 8-row build, so a W=128 package ran 5-row windows);
@@ -19,14 +19,14 @@ NVIDIA CARD CLASSES (NV_KQP_DEFAULT_ON / NV_KQP_MIN_MIB): one line per class (sm
   off 0 of 4; the drafter-graph fix that kqp_fix marks): it kept the 0.2.33 path (--batch N, eff_max 16 on a wide package) and a person's own STRATA_KQP_PARALLEL=1 is still honoured.  The wide windows need the W=128 package: the
   package's BUILD.json (next to the engine program; the build scripts write it since rc-0234 9ea17bd063) says "verify_max_t": 128 or more.  The X2 packages (W=8) and a
   default build carry no such key: nothing is switched on for them.
-* Intel Arc Pro B70 (SYCL, bmg-g31) - DORMANT in 0.2.34 (B70_DEFAULT_ON = False; the person's own STRATA_KQP_B70 passes through as opt-in): on devcloud2 KQP on with the default draft
-  layer makes the engine exit at the first request ("fused_gr_read_multi: invalid arguments"); a 0.2.35 item.  When on: STRATA_KQP_B70=1 (exact by default).  WINDOWS ONLY (B70_WINDOWS_ONLY): no Linux Intel card was available to test, so Linux Intel keeps
+* Intel Arc Pro B70 (SYCL, bmg-g31) - ON from 0.2.34 X5 with a kqp_fix package (B70_DEFAULT_ON; X4: dormant, on devcloud2 KQP on with the default draft layer made the engine exit
+  at the first request, "fused_gr_read_multi: invalid arguments").  When on: STRATA_KQP_B70=1 (exact by default).  WINDOWS ONLY (B70_WINDOWS_ONLY): no Linux Intel card was available to test, so Linux Intel keeps
   the W=8 SYCL packages and the switch stays off there, whatever the package says; a later Linux W=128 package needs a deliberate change here.  Same W=128 package rule.
   STRATA_KQP_B70_BURST_ADMIT is never set here (the engine
   has it off unless a person sets it).
-* Radeon AI PRO R9700 (HIP, every card gfx1201, discrete, 30 GiB or more) - DORMANT in 0.2.34 (R9700_DEFAULT_ON = False; the person's own STRATA_KQP_R9700 passes through as opt-in): the
-  3090 C16 crash is a stale MtpDrafter prefill graph-exec handle in host code under the slim batch-MTP drafter that kqp_parallel_or_amd_batch() enables (generate.cpp), and
-  STRATA_KQP_R9700 reaches the same path; investigation is a 0.2.35 item.  When on: STRATA_KQP_R9700=1 + STRATA_KQP_R9700_EXACT=1, only for a K-quant GGUF tier
+* Radeon AI PRO R9700 (HIP, every card gfx1201, discrete, 30 GiB or more) - ON from 0.2.34 X5 with a kqp_fix package (R9700_DEFAULT_ON; X4: dormant, the 3090 C16 crash is a
+  stale MtpDrafter prefill graph-exec handle in host code under the slim batch-MTP drafter that kqp_parallel_or_amd_batch() enables (generate.cpp), and STRATA_KQP_R9700 reaches the
+  same path; the kqp_fix packages carry the fix).  When on: STRATA_KQP_R9700=1 + STRATA_KQP_R9700_EXACT=1, only for a K-quant GGUF tier
   (GGUF_TIERS_ON) and only with "parallel" 2 or more; the .strata tiers are listed in STRATA_TIERS_ON["r9700"], empty until KQP-AMD
   measures them (Ultra C1 was 12-27% slower).  The release rx9070 package is W=64 already: "verify_max_t" 64 or more when the key is there, else the engine version
   (ENGINE_FEATURE_MIN["kqp_r9700"]).
@@ -122,21 +122,24 @@ def on_windows() -> bool:
     return sys.platform.startswith("win")
 
 
-#: The R9700 default is OFF for 0.2.34 X4 (coordinator): a draining-batch drafter-graph crash (stale MtpDrafter prefill graph-exec handle, host code, under the slim batch-MTP drafter of
-#: kqp_parallel_or_amd_batch(), seen at C16 on the RTX 3090) is reachable with STRATA_KQP_R9700 too.  Flip this one constant (0.2.35) when it is fixed.
-R9700_DEFAULT_ON = False
-#: The B70 default is OFF for 0.2.34 X4 too (coordinator, 2026-12-17): on devcloud2, KQP on with the Control's default draft layer makes the engine exit at the first request
-#: ("fused_gr_read_multi: invalid arguments"; phaseA-tests/kqp-take/def/b70/out/cap2/r1).  A person's own STRATA_KQP_B70 passes through as opt-in.  Flip this one constant (0.2.35) when fixed.
-B70_DEFAULT_ON = False
+#: The R9700 default: ON from 0.2.34 X5 (owner / coordinator, 2026-12-17), only with a kqp_fix package (KQP_FIX_MIN).  X4 had it OFF: a draining-batch drafter-graph crash (stale
+#: MtpDrafter prefill graph-exec handle, host code, under the slim batch-MTP drafter of kqp_parallel_or_amd_batch(), seen at C16 on the RTX 3090) is reachable with STRATA_KQP_R9700 too;
+#: the kqp_fix packages carry the fix.  False: the X4 rule (a person's own STRATA_KQP_R9700 passes through as opt-in).
+R9700_DEFAULT_ON = False                # (0.2.34 X5 fallback: the release checks for this card did not pass)
+#: The B70 default: ON from 0.2.34 X5 too, only with a kqp_fix package.  X4 had it OFF (coordinator, 2026-12-17): on devcloud2, KQP on with the Control's default draft layer made the
+#: engine exit at the first request ("fused_gr_read_multi: invalid arguments"; phaseA-tests/kqp-take/def/b70/out/cap2/r1).  False: the X4 rule (opt-in only).
+B70_DEFAULT_ON = True
 R9700_ARCH = "gfx1201"
 R9700_MIN_MIB = 30 * 1024          # a 32 GB card reports a little less than its name
 #: KQP by tier, for EVERY family: the K-quant GGUF tiers (GSQ-RCO-*, UD-*, a GGUF of the person's own) are on; of the .strata tiers (Compact / Balanced / Ultra, which run on the same
-#: W=128 packages: one engine) only the ones named per family in STRATA_TIERS_ON (B70: not measured; R9700: KQP-AMD measures Compact / Balanced, Ultra C1 is -12..-27%).  One place to
-#: grow.  A .strata tier not named keeps KQP off; a single NVIDIA chat on one gets --lookup-max-t 12 either way (lookup_args).
-#: X5 (coordinator, 2026-12-17): NVIDIA runs every .strata tier (spilling or not) with KQP on, on a marked W=128 package (kqp_fix): KQP on + the 12 is the only W=128 arm with the 0.2.33
-#: numbers (KQP off differs).  The names are qwen4_family.BUILDS (a test holds them equal).
+#: W=128 packages: one engine) only the ones named per family in STRATA_TIERS_ON (R9700: Ultra C1 is -12..-27%).  One place to grow.  A .strata tier not named keeps KQP off; a single
+#: NVIDIA chat on one gets --lookup-max-t 12 either way (lookup_args).
+#: NO .strata tier on any family (coordinator, 2026-12-17, REQUIRED): FIX-GRAPH found that KQP on + a .strata tier (its draft layer is Q4S) makes the engine EXIT at the first parallel
+#: admission - generate.cpp:31311 calls mtp.draft_slots without can_draft_slots, which is always false for a q4s solo drafter (mtp.cpp:3285), and the failure path returns 1 (2 of 2 on
+#: the RTX 5070, Compact --batch 16; it predates the drafter-graph fix; no engine change for 0.2.34).  A .strata tier keeps the X4 path on a marked W=128 package: KQP off, the 16-slot
+#: limit, --lookup-max-t 12 for a single chat (lookup_args).  Naming a tier here needs that engine fix first.
 GGUF_TIERS_ON = {"nvidia": True, "b70": True, "r9700": True}
-STRATA_TIERS_ON = {"nvidia": ("Compact", "Balanced", "Ultra"), "b70": (), "r9700": ()}
+STRATA_TIERS_ON = {"nvidia": (), "b70": (), "r9700": ()}
 
 #: the VRAM guard of the window graphs (module text).  Under SLOT_CAP_BIG_MIB: at most SLOT_CAP_SMALL requests; from it: SLOT_CAP_BIG.
 SLOT_CAP_SMALL = 32
