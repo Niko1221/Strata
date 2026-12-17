@@ -30,6 +30,7 @@ MISSING_MTP_NOTE = "the draft layer is not complete on this computer (a file is 
 MAC_NO_DRAFT_NOTE = "Drafting is not available for this build on a Mac yet; the model runs without it."
 MISSING_MMPROJ_NOTE = "the picture reader's file is missing, so the model runs without picture reading; turn Read pictures on to download it again"
 MISSING_REQUIRED_NOTE = "a prepared file ({}) is missing: the model cannot start until it is prepared again (Load the model from the Models page, or run `strata install --model <build>`)"
+STALE_MAX_CTX_FLAG = "--max-ctx"                            # strata-q4-lite's spelling of the context; the main `strata` takes `--max-context`
 STALE_VRAM_RESERVE_FLAG = "--vram-reserve"                  # strata-q4-lite's spelling; the main `strata` takes `--vram-reserve-mib` only
 STALE_VRAM_RESERVE_NOTE = ("--vram-reserve (the earlier engine's video-memory reserve) is left out: this engine does not take it. "
                            "To keep video memory free for other programs, set vram-reserve-mib (strata launch --set vram-reserve-mib=2048).")
@@ -325,6 +326,12 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
         args = _without(args, (STALE_VRAM_RESERVE_FLAG,))
         if announce:
             print(f"[strata] Qwen4-35B-A3B: {STALE_VRAM_RESERVE_NOTE}", flush=True)
+    if on_strata and STALE_MAX_CTX_FLAG in args:
+        # strata-q4-lite's `--max-ctx N` (a hand-written config, a custom build's old preview): the main `strata` takes `--max-context N` and ends the start with "unknown argument" (QA0234 GHV-N-9766)
+        if "--max-context" in args:
+            args = _without(args, (STALE_MAX_CTX_FLAG,))
+        else:
+            args = [("--max-context" if a == STALE_MAX_CTX_FLAG else a) for a in args]
     if on_strata and has_vision_block(cfg) and mmproj_gone(cfg):        # the picture file is gone (deleted, moved): the model starts without the picture reader
         if announce:
             print(f"[strata] Qwen4-35B-A3B: {MISSING_MMPROJ_NOTE}", flush=True)

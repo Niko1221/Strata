@@ -41,6 +41,24 @@ export function isBigUma(card: Pick<FirstRunCard, 'name' | 'vramGb' | 'arch' | '
     return /gfx1151|strix\s*halo|\b80[456]0s\b/i.test(`${name} ${arch}`) && (mem === 0 || mem >= 32);
 }
 
+/**
+ * ", 12 GB" after the card's name, or nothing when the memory is under 1 GB: a processor's graphics reports 128 MiB of memory of its own, and "0 GB" said
+ * the card has none (QA0234 GHV-N-10030).
+ */
+export function memoryWords(vramGb: number | null | undefined): string {
+    const gb = Number(vramGb) || 0;
+    return gb >= 1 ? `, ${Math.round(gb)} GB` : '';
+}
+
+/**
+ * The card the engine would be for is Intel graphics built into the processor (UHD / Iris Xe / "Arc(TM) Graphics"): the Windows Intel engine is built for Arc Pro B70 / B65 only, so
+ * no package of the update list fits it. One sentence says so; the raw package-by-package reasons stay out of the card (QA0234 GHV-N-10030).
+ */
+export function intelProcessorGraphics(gpus: FirstRunCard[]): boolean {
+    const first = firstRunCard(gpus);
+    return !!first && /intel/i.test(first.name) && builtIntoProcessor(first.name);
+}
+
 export function firstRunCard(gpus: FirstRunCard[]): FirstRunCard | undefined {
     if (!gpus.length) return undefined;
     const usable = gpus.filter(g => g.usable !== false);

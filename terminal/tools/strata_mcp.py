@@ -907,14 +907,31 @@ class Strata:
         return qwen4_fit.strata_install_names(build, backend=pc["backend"], vram_gib=pc["vram_gib"], ram_gib=pc["ram_gib"], unified=pc["unified"], ctx=qwen4_family.DEFAULT_CONTEXT, ple=ple,
                                               vision=vision, mtp_mode=mtp_mode, loop=loop, card_name=pc["card_name"])
 
-    def qwen4_download_gb(self, build, ram, usable, default_gb, *, vision=True, mtp_mode="auto", loop=False, ple=None, data_dir=None) -> float:
+    def qwen4_models_base(self, target) -> "Path | None":
+        """The models folder the install of Qwen4-35B-A3B must use instead of <target>/models, or None when <target>/models is the one.  The Models page says "Model files on disk" for files
+        in <models folder>/qwen4-35b-a3b, where the models folder is the one the app was told (STRATA_MODELS_DIR, the folder chosen in Settings: `_candidate_models_dirs`); setup writes
+        <data>/models/qwen4-35b-a3b, so with a models folder that is not <data>/models the "Set up" fetched the whole model again into <models folder>/models/... (QA0234, QA-WIN-NV: 38 GB twice).
+        The folder that already holds the family's files wins; <target>/models first when it has them too."""
+        from strata_control import qwen4_family
+        own = {norm(Path(target) / "models"), norm(Path(target) / "Models")}
+        if any(qwen4_family.local_files(Path(target) / sub / qwen4_family.FAMILY) for sub in ("models", "Models")):
+            return None
+        for base in self._candidate_models_dirs():
+            if norm(base) in own:
+                continue
+            if qwen4_family.local_files(Path(base) / qwen4_family.FAMILY):
+                return Path(base)
+        return None
+
+    def qwen4_download_gb(self, build, ram, usable, default_gb, *, vision=True, mtp_mode="auto", loop=False, ple=None, data_dir=None, models_dir=None) -> float:
         """The GB the install of `build` fetches on THIS PC, minus what is already in the models folder: the list is qwen4_fit.strata_install_names for a .strata build (the PLE table the rule picks, the files the engine
         takes) and the shards, the picture reader and the drafter's tensors for a UD GGUF build.  The catalog label, the fit row and the install plan all say this figure.  `default_gb` when the PC is not known."""
         if ram is None or not usable:
             return default_gb
         from strata_control import qwen4_family, qwen4_fit
         pc = self.qwen4_pc(ram, usable)
-        folder = Path(data_dir or self.data_dir()) / "models" / qwen4_family.FAMILY
+        models_dir = models_dir or self.qwen4_models_base(Path(data_dir or self.data_dir()))        # the label, the plan and setup all look in the one folder that holds the files
+        folder = (Path(models_dir) if models_dir else Path(data_dir or self.data_dir()) / "models") / qwen4_family.FAMILY
         if qwen4_family.is_gguf_build(build):
             gfiles = qwen4_family.gguf_files(build)
             S = self.setup_module()
@@ -1198,6 +1215,8 @@ class Strata:
         env_models = (os.environ.get("STRATA_MODELS_DIR") or "").strip()
         if env_models:
             add(Path(env_models))
+            add(Path(env_models) / "models")        # the app hands the models folder to setup as the data folder: setup then writes <models folder>/models/<family> (QA0234 QA34-WIN-01, the reverse case)
+            add(Path(env_models) / "Models")
         data = self.data_dir()
         add(data / "models")
         add(data / "Models")
@@ -1205,11 +1224,11 @@ class Strata:
             add(data)
         return out
 
-    def _local_build_status(self, S, family: str, model: str, d: dict, fd: dict) -> tuple[bool, float | None]:
+    def _local_build_found(self, S, family: str, model: str, d: dict, fd: dict, bases=None) -> "tuple[Path | None, float | None]":
         """(files_on_disk, remaining_download_gb) when a build's primary file(s) already sit in the models folder without a run config yet."""
         if d.get("inkling"):
             from strata_control import inkling_family
-            for base in self._candidate_models_dirs():
+            for base in (bases if bases is not None else self._candidate_models_dirs()):
                 folder = base / inkling_family.FAMILY
                 if not folder.is_dir():
                     continue
@@ -1231,38 +1250,59 @@ class Strata:
                     rem_bytes += inkling_family.size_of(inkling_family.VISION_FILE) or 0
                 if not has_dflash2:
                     rem_bytes += inkling_family.size_of(inkling_family.DFLASH2_FILE) or 0
-                return True, round(rem_bytes / 1e9, 1)
-            return False, None
+                return base, round(rem_bytes / 1e9, 1)
+            return None, None
         if d.get("hy4") and d.get("gguf"):               # AngelSlim's GGUF build: both shards in <models>/hy4-flash
             from strata_control import hy4_gguf
-            for base in self._candidate_models_dirs():
+            for base in (bases if bases is not None else self._candidate_models_dirs()):
                 folder = base / hy4_gguf.FAMILY
                 if not folder.is_dir():
                     continue
                 have = hy4_gguf.local_files(folder, model)
                 if hy4_gguf.first_shard_name(model) in have:
                     rem = sum((hy4_gguf.size_of(n) or 0) for n in hy4_gguf.files_of(model, True) if n not in have)
-                    return True, round(rem / 1e9, 1)
-            return False, None
+                    return base, round(rem / 1e9, 1)
+            return None, None
         if d.get("hy4"):
             from strata_control import hy4_family
-            for base in self._candidate_models_dirs():
+            for base in (bases if bases is not None else self._candidate_models_dirs()):
                 folder = base / hy4_family.FAMILY
                 if not folder.is_dir():
                     continue
                 have = hy4_family.local_files(folder)
                 if hy4_family.build_file(model) in have:
                     rem = sum((hy4_family.size_of(n) or 0) for n in hy4_family.files_of(model, True) if n not in have)
-                    return True, round(rem / 1e9, 1)
-            return False, None
-        for base in self._candidate_models_dirs():
+                    return base, round(rem / 1e9, 1)
+            return None, None
+        for base in (bases if bases is not None else self._candidate_models_dirs()):
             if not base.is_dir():
                 continue
             no_vis = files_here(S, family, model, base, vision=False)
             if no_vis and no_vis.get("complete"):
                 with_vis = files_here(S, family, model, base, vision=True, backend=getattr(self, "_q4_row_backend", None))
-                return True, (with_vis.get("left_gb") if with_vis else 0.0)
-        return False, None
+                return base, (with_vis.get("left_gb") if with_vis else 0.0)
+        return None, None
+
+    def _local_build_status(self, S, family: str, model: str, d: dict, fd: dict) -> tuple[bool, float | None]:
+        """(files_on_disk, remaining_download_gb): see _local_build_found."""
+        base, rem = self._local_build_found(S, family, model, d, fd)
+        return base is not None, rem
+
+    def models_base(self, S, family: str, model: str, d: dict, fd: dict, target) -> "Path | None":
+        """See models_base_found."""
+        return self.models_base_found(S, family, model, d, fd, target)[0]
+
+    def models_base_found(self, S, family: str, model: str, d: dict, fd: dict, target) -> "tuple[Path | None, float | None]":
+        """The models folder an install of this build must use instead of <target>/models, or None when <target>/models is the one: the folder that already holds the build's files when it is not
+        <target>/models (or Models). The Models page finds files in the models folder the app was told (STRATA_MODELS_DIR, a folder chosen in Settings: `_candidate_models_dirs`), while setup writes
+        <data>/models/<family>: a card that said "Model files on disk" then fetched the whole model again into <models folder>/models/... (QA0234, QA-WIN-NV; every family, 0.2.33 too).
+        The ONE rule for Qwen4, Flash-Next and the other GGUF sizes, Hy4-Flash, Ling and Inkling: setup takes the folder as --models-dir."""
+        own = {norm(Path(target) / "models"), norm(Path(target) / "Models")}
+        here, _rem = self._local_build_found(S, family, model, d, fd, bases=[Path(target) / "models", Path(target) / "Models"])      # is it already in <target>/models?
+        if here is not None:
+            return None, None
+        base, rem = self._local_build_found(S, family, model, d, fd)
+        return (Path(base), rem) if base is not None and norm(base) not in own else (None, None)
 
     def allowed_roots(self) -> list[Path]:
         return [norm(self.root), norm(self.data_dir())]
@@ -3581,6 +3621,16 @@ class Tools:
                 ink_dir = next((d / inkling_family.FAMILY for d in (target / "models", target / "Models") if (d / inkling_family.FAMILY).is_dir()), target / "models" / inkling_family.FAMILY)
                 have_files = inkling_family.local_files(ink_dir)
                 md = {**md, "download_gb": round(sum(inkling_family.size_of(n) / 1e9 for n in inkling_family.files_of(model, vision != "no", drafter=True) if n not in have_files), 1)}
+        # the models folder that already holds this build's files when it is not <data>/models: setup takes it as --models-dir, so nothing is fetched twice (every family: one rule, `models_base`)
+        found_base, found_rem = (None, None)
+        if not gguf_dir:
+            if md.get("qwen4"):
+                found_base = s.qwen4_models_base(target)
+            else:
+                found_base, found_rem = s.models_base_found(s.setup_module(), family, model, md, families[family], target)
+                if found_base is not None and found_rem is not None:
+                    md = {**md, "download_gb": found_rem}
+        qwen4_base = found_base
         partly = (have_dir.is_dir() and any(have_dir.glob("*.gguf*"))) or bool(gguf_dir) \
             or (ready_dir is not None and ready_dir.is_dir() and any(ready_dir.glob("*.gguf*")))   # a local folder: nothing to download
         repack_gb = 0 if (md.get("hy4") or md.get("inkling") or md.get("ling32") or md.get("qwen4")) else (s.mac().repacked_gb(model) if mac and s.mac() else 0)
@@ -3599,7 +3649,8 @@ class Tools:
             args += ["--experimental-speed-projection", "off"]
         own = bool(s.own_families().get(family))
         for flag, v in (("--kv", kv), ("--gpu", gpu), ("--gpus", gpus), ("--low-ram", low_ram), ("--port", port),
-                        ("--data-dir", str(target) if data_dir else None)):
+                        ("--data-dir", str(target) if data_dir else None),
+                        ("--models-dir", str(qwen4_base) if qwen4_base else None)):
             if own and flag in ("--kv", "--low-ram") and not (md.get("gguf") and flag == "--kv"):      # Flash-Next settings: Qwen3.6's engine path does not use them (setup would warn)
                 continue
             if v is not None:

@@ -420,7 +420,7 @@ def decide_one(feed, ctx, shape: str, title: str | None = None) -> dict:
         row.update(note=WORDS["not_in_feed"].format(model=name), reasons=reasons)
         return row
     row["offered"] = pkg.version
-    if have and feedmod.version_key(pkg.version) <= feedmod.version_key(have):
+    if not newer_or_other_build(shape, ctx.components, pkg, have):
         row["status"] = "current"
         return row
     row.update(status="available", download_bytes=pkg.size)
@@ -495,6 +495,31 @@ def install_staged(ctx, component: "ec.EngineComponent", folder: Path, archive: 
     return result
 
 
+def same_build_installed(shape: str, components: Path | None, pkg) -> bool:
+    """Is a package of the SAME version, backend, variant and archs as the feed's `pkg` installed? An engine is the right one for a PC by its card family, not only by its
+    version: a PC whose first install saw only its RX 6000 card holds 0.1.84 rdna2, and when the feed now picks 0.1.84 rx9070 for the R9700 the versions are equal but the package
+    is not the one installed (QA0234 GHV-N-9290a)."""
+    from strata_control import feed as feedmod
+    want = feedmod.version_key(pkg.version)
+    for item in installed(shape, components):
+        if (feedmod.version_key(item.version) == want and item.backend == pkg.backend and (item.variant or "") == (pkg.variant or "")
+                and set(item.archs) == set(pkg.archs)):
+            return True
+    return False
+
+
+def newer_or_other_build(shape: str, components: Path | None, pkg, have: str | None) -> bool:
+    """The feed's package is to be installed when nothing is installed, when it is newer, or when it is the same version but another build (card family) than any installed one."""
+    from strata_control import feed as feedmod
+    if not have:
+        return True
+    if feedmod.version_key(pkg.version) > feedmod.version_key(have):
+        return True
+    if feedmod.version_key(pkg.version) < feedmod.version_key(have):
+        return False
+    return not same_build_installed(shape, components, pkg)
+
+
 def update_one(ctx, feed, shape: str, *, install_missing: bool = True, title: str | None = None) -> dict:
     """Bring the engine of `shape` up to the feed's: fetch the newest package that fits this PC (resumable download, archive SHA-256, the manifest hash the signed feed names,
     the package signature, every file's hash, the shape named in the manifest), put it NEXT TO the older ones, start it once (`--version`) and only then keep it. The Strata engine is
@@ -511,7 +536,7 @@ def update_one(ctx, feed, shape: str, *, install_missing: bool = True, title: st
     if pkg is None:
         result.update(status="none-for-this-pc", note=WORDS["not_in_feed"].format(model=name), reasons=reasons)
         return result
-    if have and feedmod.version_key(pkg.version) <= feedmod.version_key(have):
+    if not newer_or_other_build(shape, ctx.components, pkg, have):
         result["note"] = WORDS["current"].format(model=name)
         return result
     place = root(shape, ctx.components)
@@ -542,8 +567,10 @@ def update_one(ctx, feed, shape: str, *, install_missing: bool = True, title: st
             raise refused
         removed = _prune(place, shape, target.name)
         archive.unlink(missing_ok=True)
+        same_version = bool(have) and feedmod.version_key(have) == feedmod.version_key(pkg.version)
         result.update(status="updated" if have else "installed", changed=True, installed_after=pkg.version, folder=target.name, removed=removed,
-                      note=(WORDS["updated"].format(model=name, old=have, new=pkg.version) if have
+                      note=(f"Engine for {name} {pkg.version}: the build for this computer's graphics card ({pkg.backend}{'-' + pkg.variant if pkg.variant else ''}) is installed." if same_version
+                            else WORDS["updated"].format(model=name, old=have, new=pkg.version) if have
                             else WORDS["installed"].format(model=name, version=pkg.version, backend=pkg.backend)))
         return result
     finally:

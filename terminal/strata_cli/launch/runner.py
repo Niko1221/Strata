@@ -336,7 +336,10 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
             q4b = _q4.build_of_model_name(cfg.get("model_name")) or _q4.build_of_file(_q4.model_arg(args))
             if s.context:
                 from strata_control import qwen4_fit as _q4f
-                put("--max-context" if _q4.is_gguf_build(q4b) else "--max-ctx", str(_q4f.clamp_context(q4b, s.context)))      # one maximum per source: 512K for the .strata builds, 1M for the GGUF builds
+                # The main `strata` engine, which every Qwen4 build runs on since 0.2.34, takes --max-context and exits 2 on --max-ctx ("unknown argument"; QA0234 GHV-N-9766: a custom GGUF build, whose build the
+                # lookup above cannot name, got --max-ctx beside setup's --max-context). --max-ctx stays only for a saved config that already spells it that way (the retired strata-q4-lite program).
+                ctx_flag = "--max-ctx" if ("--max-ctx" in args and "--max-context" not in args) else "--max-context"
+                put(ctx_flag, str(_q4f.clamp_context(q4b, s.context)))      # one maximum per source: 512K for the .strata builds, 1M for the GGUF builds
             installed_kv = next((str(args[i + 1]) for i, a in enumerate(args[:-1]) if a == "--kv"), None)      # what setup wrote (possibly stepped down for the context): kept unless this launch names a format
             while "--kv" in args:
                 at = args.index("--kv")

@@ -1431,6 +1431,24 @@ def done(path: Path) -> bool:
     return mark_text(path) is not None
 
 
+def unmark(path: Path) -> None:
+    """Take the finish mark of `path` away (beside it and the kept one), so the step is done again."""
+    for m in (path.with_name(path.name + ".done"), _kept_mark(path)):
+        try:
+            if m is not None:
+                m.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def pinned_size(url: str, expect: tuple | None = None) -> int:
+    """The size a file must have (its pin in REPO_PINS, else the `expect` pair of the Qwen4 files), or 0 when nothing is pinned for it."""
+    pin = file_pin(url) if url.startswith(("http://", "https://")) else None
+    if pin:
+        return int(pin[0])
+    return int(expect[0]) if expect and expect[0] and expect[1] else 0
+
+
 def mark(path: Path, text=""):
     """Write the finish mark.  A folder that cannot be written (--gguf-dir on a read-only share, #570, a read-only model disk) keeps the mark
     in Strata's own folder instead (marks/), so a 110 GB Engram is hashed once, not on every launch; only when that cannot be written either
@@ -4020,8 +4038,15 @@ def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | Non
     stream gave 1.7 MB/s where 5 pieces side by side gave 16: the Qwen4 repo files ask for REPO_MIN_PARALLEL)."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     if dst.exists() and done(dst):
-        ok(f"{what or dst.name} already downloaded")
-        return
+        want = pinned_size(url, expect)
+        have = dst.stat().st_size
+        if not want or have == want:
+            ok(f"{what or dst.name} already downloaded")
+            return
+        # the finish mark outlived the file: it was cut short or replaced after it was checked.  A mark is not a reason to trust a wrong size:
+        # the mark goes and the file is downloaded again below (QA0234 boxia: a truncated Vision.strata kept its mark and stopped the picture reader).
+        say(f"  {what or dst.name} is {have:,} bytes on disk, not the {want:,} it should be: downloading it again.")
+        unmark(dst)
     pin_here = file_pin(url) if url.startswith(("http://", "https://")) else None
     if pin_here and dst.is_file() and dst.stat().st_size == pin_here[0] and not dst.with_name(dst.name + ".part").exists():
         # a file copied in by hand (or whose mark was lost) that is the pinned size: check it here, no network, so a PC with every file
@@ -13318,6 +13343,25 @@ def qwen4_metal_tool(key: str, what: str) -> Path:
     return p
 
 
+PLE_HEADER_KEYS = ("qwen4exp.ple.head_offsets", "qwen4exp.ple.head_vocab_sizes", "qwen4exp.ple.layer_multipliers")
+
+
+def qwen4_ple_header_check(ple: Path, scan_bytes: int = 64 << 20) -> None:
+    """Stop in plain words, before the conversion runs, when the PLE table file is not Strata's: a third-party GGUF has no `qwen4exp.ple.*` keys and the converter ended with a Python traceback
+    and "command failed (exit 1)" (QA0234 GHV-N-10023). The keys sit in the GGUF header, in front of the tensors, as length-prefixed names: they are looked for in the first `scan_bytes` of the file."""
+    try:
+        with open(ple, "rb") as f:
+            head = f.read(scan_bytes)
+    except OSError:
+        return                                            # a file that cannot be read is reported by the conversion itself
+    if head[:4] != b"GGUF":
+        return                                            # not a GGUF at all (a cut or odd file): the conversion names that itself
+    missing = [k for k in PLE_HEADER_KEYS if k.encode("ascii") not in head]
+    if missing:
+        fail(f"{Path(ple).name} is not Strata's n-gram (PLE) table: its header has no {', '.join(m.split('.', 1)[1] for m in missing[:3])} entries, so the model cannot be prepared with it",
+             "delete it (or move it away) and run setup again: it downloads the official Qwen4-35B-A3B-PLE-Q4.gguf (Qwen4-35B-A3B-PLE-Q8_0.gguf for --ple q8)")
+
+
 def qwen4_fresh(out: Path, *inputs) -> bool:
     """Is `out` there, not empty and not older than every input (an input that is missing counts as old)?"""
     try:
@@ -13442,6 +13486,7 @@ def qwen4_metal_prepare(paths: dict, strata: Path, ple: Path, tok: dict, mtp_str
     qwen4_family.build_hf_dir(tok, paths["hf"])
     gguf = paths["gguf"]
     if not qwen4_fresh(gguf, strata, ple):
+        qwen4_ple_header_check(ple)
         say("  Converting the model for the Mac engine (about 30 seconds, one time) ...")
         run([sys.executable, str(qwen4_metal_tool("to_gguf", "converts the model")), "--strata", str(strata), "--hf-dir", str(paths["hf"]), "--ple-gguf", str(ple), "--out", str(gguf)])
     pack, mark = paths["pack"], paths["pack"] / ".strata-pack-fixed"
@@ -13615,9 +13660,14 @@ def qwen4_main_vision(paths: dict, vision_strata: Path | None) -> bool:
         if not qwen4_fresh(paths["mmproj"], vision_strata):
             paths["vision_dir"].mkdir(parents=True, exist_ok=True)
             say("  Converting the picture reader ...")
-            run([sys.executable, str(tool), "--strata", str(vision_strata), "--out", str(paths["mmproj"])])
+            with fail_carries_on():                    # the [X] line is said, no "Setup stopped": setup goes on without pictures
+                run([sys.executable, str(tool), "--strata", str(vision_strata), "--out", str(paths["mmproj"])])
     except (SystemExit, subprocess.SubprocessError, OSError) as e:
-        warn(f"the picture reader could not be prepared ({e}): pictures are off for this build")
+        if isinstance(e, SystemExit):                  # the converter could not read the file: its finish mark is no longer believed, so the next run checks it against the pin and downloads it again
+            unmark(vision_strata)
+            warn(f"the picture reader could not be prepared: {vision_strata.name} looks damaged. Run setup again: it is checked and downloaded again. Pictures are off until then")
+        else:
+            warn(f"the picture reader could not be prepared ({e}): pictures are off for this build")
         return False
     return paths["mmproj"].is_file()
 
@@ -13669,6 +13719,7 @@ def qwen4_main_prepare(
     qwen4_family.build_hf_dir(tok, paths["hf"])
 
     if not qwen4_main_gguf_current(gguf, strata, ple):
+        qwen4_ple_header_check(ple)
         say("  Converting the model for the main engine (about 30 seconds, one time) ...")
         conv_env = {**os.environ, "Q4S_ROT": "0"}
         paths["profile"].unlink(missing_ok=True)                 # the expert profile is read from the .strata too: made again with the new conversion (never one of another file)
