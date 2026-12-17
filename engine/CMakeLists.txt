@@ -11,6 +11,16 @@
 # the worst of both outcomes.
 cmake_minimum_required(VERSION 3.24)
 project(strata VERSION 0.1.83 LANGUAGES CXX)
+
+# __tls_get_addr) GCC 16 hoists the GOT address of a TLS block out of r3 into another register inside loops, and the
+# linker (binutils 2.47), relaxing the sequence to local-exec for the executable, writes "addis r3,r13,0" in its place,
+# so the hoisted register is never set: FileExpertSource::read_direct (the O_DIRECT file tier) jumped through a null
+# address (file_expert_source_test), and io_worker, RemotePrefillSource::copy_blobs, ExpertPool::prefetch_task,
+# tq_rows/tq_gu_rows and the remote-error path of expert_pool_dispatch had the same broken sites.  Everything here is
+# linked into executables, so initial-exec is always valid, needs no __tls_get_addr, and leaves nothing to relax.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(ppc64|ppc64le|powerpc64|powerpc64le)$")
+  add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-ftls-model=initial-exec>)
+endif()
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_geometry.cmake)   # -DSTRATA_GEOMETRY=<name>: the model shape the kernels are compiled for (default flash_next, no flag added)
 # The build is cut by backend (cleanup 5.4): each file below only DEFINES macros (strata_<part>()), which run here, in this scope, at the place their
 # block used to be - so this file reads in the order the old single CMakeLists.txt evaluated.
@@ -866,6 +876,32 @@ if(STRATA_NATIVE_EXPERTS)
     # Optional real-model diagnostic: pass the GGUF shard containing the native PLE key.
     add_executable(hip_ple_iq4 tests/hip/ple_iq4.cpp)
     target_link_libraries(hip_ple_iq4 PRIVATE strata_kernels strata_hip_runtime ggml-base)
+  endif()
+  if(STRATA_ENABLE_HIP AND TARGET ggml-base AND STRATA_BUILD_TESTS)
+    # STRATA_DENSE_I8 (gfx1030): the int8 dense prompt route against the FP16 route on a model's real dense matrices (argument or
+    # STRATA_DENSE_I8_GGUF: the GGUF holding them; 77 without one or without a gfx1030)
+    add_executable(hip_prefill_dense_i8_parity tests/hip/prefill_dense_i8_parity.cpp)
+    target_link_libraries(hip_prefill_dense_i8_parity PRIVATE strata_prefill strata_hip_runtime ggml-base)
+    add_test(NAME hip_prefill_dense_i8_parity COMMAND hip_prefill_dense_i8_parity)
+    set_tests_properties(hip_prefill_dense_i8_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800)
+    # STRATA_DENSE_I8 microbenchmark (gfx1030): the dense int8 kernels against each other and the FP16 path on a GGUF's real matrices (not a ctest)
+    set_source_files_properties(tests/hip/dense_i8_bench.cpp PROPERTIES LANGUAGE HIP)
+    add_executable(hip_dense_i8_bench tests/hip/dense_i8_bench.cpp)
+    target_link_libraries(hip_dense_i8_bench PRIVATE strata_prefill strata_hip_runtime ggml-base)
+    # STRATA_EXPERT_I8E (gfx1030): native_expert_i8 on the second-generation expert kernel, bitwise against the current int8 expert kernels (synthetic blobs)
+    add_executable(hip_expert_i8e_parity tests/hip/expert_i8e_parity.cpp)
+    target_link_libraries(hip_expert_i8e_parity PRIVATE strata_kernels strata_hip_runtime)
+    add_test(NAME hip_expert_i8e_parity COMMAND hip_expert_i8e_parity)
+    set_tests_properties(hip_expert_i8e_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+    add_executable(hip_expert_i8_bench tests/hip/expert_i8_bench.cpp)
+    target_link_libraries(hip_expert_i8_bench PRIVATE strata_prefill strata_kernels strata_hip_runtime)
+    # STRATA_HC_*_DOT2 (gfx103x): the hyper-connection read's v_dot2 kernels against the default FP16 prompt path and FP64 on one layer's
+    # real matrices (argument or STRATA_HC_DOT2_GGUF: a GGUF of the compiled geometry; 77 without one or without a gfx103x)
+    set_source_files_properties(tests/hip/hc_dot2_parity.cpp PROPERTIES LANGUAGE HIP)
+    add_executable(hip_hc_dot2_parity tests/hip/hc_dot2_parity.cpp)
+    target_link_libraries(hip_hc_dot2_parity PRIVATE strata_prefill strata_hip_runtime ggml-base)
+    add_test(NAME hip_hc_dot2_parity COMMAND hip_hc_dot2_parity)
+    set_tests_properties(hip_hc_dot2_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800)
   endif()
   if(TARGET ggml-cpu)   # (the programs against ggml, to the matching endif: only in a build that has ggml)
   # the NVFP4 AVX-512 and AVX2 rows vs ggml-cpu's vec_dot, and their speed (CPU only; optional arg: a pack's experts.bin)

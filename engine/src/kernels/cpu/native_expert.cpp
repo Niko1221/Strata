@@ -32,6 +32,9 @@
 #include <vector>
 
 namespace strata::kernels::cpu {
+#if defined(STRATA_IQ_VSX)
+int iq_vsx_max_n() noexcept;   // iq_vsx.cpp
+#endif
 namespace {
 
 using namespace pq;   // Tr, traits(), row_size_of(), blck_size_of(), flavour_*(), layer_init(), kTQ8_0 ... (pool_quant.hpp)
@@ -259,6 +262,25 @@ int row_pf_prologue() {
         return e != nullptr && e[0] != '\0' ? std::atoi(e) : 1;
     }();
     return v;
+}
+
+// The POWER8 VSX multi-token kernels (iq_vsx.cpp, built into this library on ppc64le as STRATA_IQ_VSX): a
+// compile-time fact of the host, with STRATA_NO_IQVSX as the run-time opt-out (ggml-cpu's per-token dot then).
+bool vsx_iq_kernels() {
+#if defined(STRATA_IQ_VSX) && defined(__powerpc64__) && defined(__VSX__)
+    static const bool on = std::getenv("STRATA_NO_IQVSX") == nullptr;
+    return on;
+#else
+    return false;
+#endif
+}
+// the VSX kernels bias the activations into a fixed stack buffer: rows longer than this stay on ggml-cpu
+int vsx_max_n() {
+#if defined(STRATA_IQ_VSX) && defined(__powerpc64__) && defined(__VSX__)
+    return iq_vsx_max_n();
+#else
+    return 0;
+#endif
 }
 
 }  // namespace
@@ -796,6 +818,13 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
     // it, as before (its rows would round differently).  Each kernel only for the formats it implements: falling
     // through an empty switch would leave ff unwritten instead of falling back to ggml-cpu.
     static const bool cpu512 = cpu_vnni_ok();
+    // POWER8 (ppc64le): iq_vsx.cpp's multi-token IQ4_XS kernel stands where the AVX-2 one does on x86, under the
+    // same STRATA_IQ_MT_MIN rule (nt == 1 stays on ggml-cpu's VSX dot) and, like it, not in the window-invariant
+    // arithmetic (singleton_iq).  It holds at most 8 tokens a call (MAXT).  STRATA_NO_IQVSX drops it.
+    if (!singleton_iq && vsx_iq_kernels() && f.gu_type == 23 && f.n_embd <= vsx_max_n() && nt >= mt_min && nt <= 8) {
+        iq256_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
+        return;
+    }
     if (nt >= mt_min && (iq512_supported(f.gu_type) || (!cpu512 && iq256_supported(f.gu_type)))) {
         if (singleton_iq) {
 #if defined(__x86_64__) || defined(_M_X64)
@@ -954,7 +983,8 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
         q50_512_down_rows(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }
-    if (cpu_avx2_ok() && nt >= mt_min && f.d_type == 20 && iq4nl_mt) {   // #152: the same rule as the gate/up rows
+    // #152: the same rule as the gate/up rows; on ppc64le the kernel is iq_vsx.cpp's (vsx_iq_kernels)
+    if ((cpu_avx2_ok() || (vsx_iq_kernels() && f.n_ff <= vsx_max_n())) && nt >= mt_min && f.d_type == 20 && iq4nl_mt) {
         if (Arithmetic == NativeArithmetic::Default || mt_min <= 1) {
             iq4nl256_down_rows(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
             return;

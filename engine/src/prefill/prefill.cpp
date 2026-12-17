@@ -26,6 +26,7 @@
 #include "strata/quant/types.hpp"
 #include "strata/prefill/fewrows.hpp"
 #include "strata/prefill/gp100_prompt_default.hpp"
+#include "strata/prefill/hc_dot2.hpp"
 #if defined(STRATA_HAVE_DFLASH2)
 #include "strata/kernels/dflash2.hpp"
 #endif
@@ -57,6 +58,7 @@
 #include "strata/core/on_device.hpp"
 #include "strata/core/stream_watch.hpp"
 #include "strata/platform/aux_cpus.hpp"
+#include "strata/platform/home_cpus.hpp"
 
 #include "strata/core/layout.hpp"
 #include "strata/kernels/cpu/expert.hpp"
@@ -1352,7 +1354,13 @@ struct Stager {
                 strata::platform::name_this_thread("strata-stage");
                 static const bool keep = [] { const char* v = std::getenv("STRATA_AUX_STAGER"); return v != nullptr && std::atoi(v) == 0; }();
                 if (keep) strata::aux_cpus::note_owned_thread();
-                else strata::aux_cpus::pin_current_thread();
+                else {
+#if defined(__linux__)
+                    // the card's node (home_cpus.hpp), not the host thread's one CPU they would inherit
+                    if (strata::platform::home_cpus_detail::home().set) strata::platform::widen_to_home();
+#endif
+                    strata::aux_cpus::pin_current_thread();
+                }
                 work();
             });
         return true;
@@ -4349,6 +4357,17 @@ void Prefill::arm_cpu_share(bool applies, bool by_default) {
                                      "takes some of the experts the GPU would stream; answers can differ slightly: first-token KL ~0.01-0.02 below 3K tokens). "
                                      "STRATA_PREFILL_CPU_SHARE=0 or STRATA_GFX11_DEFAULTS=0 turns it off, "
                                      "STRATA_PREFILL_CPU_SHARE_MAX=1024 keeps a 1,024 limit.\n", (long long) cpu_share_max());
+            } else if (!prop.integrated && std::strncmp(prop.gcnArchName, "gfx1030", 7) == 0 && [] {
+                           const char* v = std::getenv("STRATA_GFX1030_SHARE");
+                           return v == nullptr || v[0] != '0';
+                       }()) {
+                // POWER8 + V620 (PCIe at ~12 GB/s, 18 idle pool workers): Flash-Next IQ4XS on HIP device 0, 581 tokens
+                // 3,030-3,121 -> 1,653-1,707 ms, 2,157 tokens 4,680-4,750 -> 3,508-3,576 ms, 8,126 tokens unchanged
+                g_share_default = true;
+                g_share_limit_arch = strata::prefill::share_rules::default_share_limit();
+                std::fprintf(stderr, "prefill: the CPU share is ON by default for prompt chunks up to %lld tokens on this gfx1030 card (the idle "
+                                     "CPU takes the experts few tokens route to instead of streaming them; answers can differ slightly). "
+                                     "STRATA_PREFILL_CPU_SHARE=0 or STRATA_GFX1030_SHARE=0 turns it off.\n", (long long) cpu_share_max());
             }
         }
     }
@@ -4384,6 +4403,12 @@ bool Prefill::arm_cpu_share_split(bool applies, double floor_ms, int pool_worker
     (void) applies; (void) floor_ms; (void) pool_workers; (void) all_cc120;
     return false;
 #endif
+}
+
+bool Prefill::set_default_share_nt(int nt) {
+    if (!g_share_default || cpu_share_explicit() != -2.0) return false;
+    g_share_nt_arch = std::clamp(nt, 0, 256);
+    return true;
 }
 
 void Prefill::disarm_default_cpu_share() {
@@ -6017,6 +6042,22 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (!hcd && !hdown && !bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
                     gr_silu(m.lo, m.lo16, T, m.cs, m.lo16_lo);
                 }
+                // gfx103x on the FP16 prompt path (STRATA_HC_DOWN_DOT2 / _UPMIX_DOT2 / _INJ_DOT2, include/strata/prefill/hc_dot2.hpp):
+                // the read's projections on v_dot2 tiles, the weight converted to FP16 in the GEMM's scratch as Gemm::bf16 would
+                const bool d2_ok = m.f16_io && !gr_unfused() && !m.xn16_lo && T >= pf_switch_min_t() &&
+                                   (hc_down_dot2_mode() > 0 || hc_upmix_dot2_mode() > 0 || hc_inj_dot2_on()) && hc_dot2_device_ok();
+                auto d2_w16 = [&](const core::WeightRef* w, int64_t rows, int64_t cols) -> const uint16_t* {
+                    if (w->q8_scale != nullptr || w->kind != core::WeightKind::Bf16InF32 || !w->data || w->ne0 != cols ||
+                        w->ne1 != rows || m.gemm.scratch() == nullptr || m.gemm.scratch_elems() < rows * cols) return nullptr;
+                    return hc_dot2_w16((const uint16_t*) w->data, m.gemm.scratch(), rows * cols, m.cs) ? m.gemm.scratch() : nullptr;
+                };
+                bool d2down = false;
+                if (!hcd && !hdown && d2_ok && hc_down_dot2_mode() > 0 && !m.lo16_lo) {
+                    const uint16_t* w16 = d2_w16(wd, LR, D);
+                    d2down = w16 && hc_dot2_down_silu(m.xn16, ldx, w16, m.lo16, T, LR, D, hc_down_dot2_mode(), m.cs);
+                }
+                if (!hcd && !hdown && !d2down && !bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
+                if (!d2down) gr_silu(m.lo, m.lo16, T, m.cs, m.lo16_lo);
                 pt.mark(kPfHcUp, cs);
                 // On half == 0 (GDN / QSA) without a looped adapter or DFlash2 hidden-state tap on this layer, every
                 // consumer reads m.mixed_h or m.mixed_bf; skipping the dead FP32 m.mixed write is 100% bit-exact
@@ -6106,6 +6147,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                            m.grs, (const float*) wn->data, mixed_out, m.mixed_bf, mixed_h_out, T, m.cs, use_r16);
                     }
                 }
+                if (!upmixed && d2_ok && hc_upmix_dot2_mode() > 0 && !m.lo16_lo && !m.mixed_bf_lo) {
+                    const uint16_t* w16 = d2_w16(wu, D, LR);
+                    upmixed = w16 && hc_dot2_upmix(m.lo16, w16, m.R, m.grs, (const float*) wn->data, m.mixed, m.mixed_bf, m.mixed_h, T, N,
+                                                   LR, hc_upmix_dot2_mode(), m.cs);
+                }
                 if (!upmixed && !bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, m.cs)) return false;
                 pt.mark(kPfHcInj, cs);
 #if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
@@ -6132,7 +6178,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                 }
 #endif
-                if (!hcd && !inj_ready && !bf16_proj(m.gemm, wi, m.xn16, inj_cur, T, si, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
+                bool d2inj = false;
+                if (!hcd && !inj_ready && d2_ok && hc_inj_dot2_on()) {
+                    const uint16_t* w16 = d2_w16(wi, HC, D);
+                    d2inj = w16 && hc_dot2_inject(m.xn16, ldx, w16, inj_cur, T, D, m.cs);
+                }
+                if (!hcd && !inj_ready && !d2inj && !bf16_proj(m.gemm, wi, m.xn16, inj_cur, T, si, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
                 inj_ready = false;
                 pt.mark(kPfHcMix, cs);
                 if (upmixed) {
@@ -6724,8 +6775,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // STRATA_PATTN_SM60=1 (qsa_pattn.hpp, sm_6x, int8 K/V): the decode kernels' output bit for bit from a
                     // score kernel and a value kernel that merges as it folds (no partials, no merge kernel), ~100
                     // queries a batch in the same scratch; any refusal or launch failure runs the loop below
-                    if (!gated && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
-                                                                                        m.attn, T, m.cs)))
+                    // RDNA2 (gfx103x, int8 KV; STRATA_QSA_PROMPT_RDNA2=0 off): the packed-FP16 kernel, q in FP16 staged in
+                    // m.attn_h (written only by gate_attn below)
+                    const bool rdna2_attn = !gated && !old_attn &&
+                                            strata::kernels::qsa_prompt_attn_rdna2(m.q, m.attn_h, pools, m.sel_ids, m.steps_dev,
+                                                                                   m.cap, s, m.attn, T, m.cs);
+                    if (!gated && !rdna2_attn &&
+                        (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
+                                                                             m.attn, T, m.cs)))
 #if !defined(STRATA_GPU_METAL)   // qsa_pattn.cu is in the CUDA / HIP kernel library only
                         if (!(strata::kernels::pattn_mode() != 0 &&
                               strata::kernels::qsa_pattn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn_scratch,
@@ -6739,6 +6796,34 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                    m.steps_dev + t0 * strata::kernels::kStepCount, m.cap,
                                                                    s, m.attn_scratch, m.attn + t0 * kQW, nb, m.cs);
                         }
+                    // STRATA_QSA_RDNA2_CHECK (debug, syncs): the old kernel again on the chunk's last 256 queries, and how far
+                    // the RDNA2 kernel's output is from it, per QSA layer
+                    if (static const bool r2chk = std::getenv("STRATA_QSA_RDNA2_CHECK") != nullptr; r2chk && rdna2_attn) {
+                        static float* ref = nullptr;
+                        const int64_t nchk = std::min<int64_t>(256, T), c0 = T - nchk;
+                        if (ref == nullptr && cudaMalloc((void**) &ref, (size_t) (256 * kQW) * 4) != cudaSuccess) {
+                            err = "STRATA_QSA_RDNA2_CHECK: no room for its buffer";
+                            return false;
+                        }
+                        for (int64_t b0 = 0; b0 < nchk; b0 += m.attn_batch)
+                            strata::kernels::qsa_decode_attn_batch(m.q + (c0 + b0) * kQW, pools, m.sel_ids + (c0 + b0) * m.cap,
+                                                                   m.steps_dev + (c0 + b0) * strata::kernels::kStepCount, m.cap,
+                                                                   s, m.attn_scratch, ref + b0 * kQW,
+                                                                   std::min(m.attn_batch, nchk - b0), m.cs);
+                        std::vector<float> a((size_t) (nchk * kQW)), r(a.size());
+                        cudaMemcpyAsync(a.data(), m.attn + c0 * kQW, a.size() * 4, cudaMemcpyDeviceToHost, m.cs);
+                        cudaMemcpyAsync(r.data(), ref, r.size() * 4, cudaMemcpyDeviceToHost, m.cs);
+                        cudaStreamSynchronize(m.cs);
+                        double d2 = 0, r2 = 0, dmax = 0, rmax = 0;
+                        for (size_t i = 0; i < a.size(); ++i) {
+                            const double d = (double) a[i] - r[i];
+                            d2 += d * d; r2 += (double) r[i] * r[i];
+                            dmax = std::max(dmax, std::fabs(d)); rmax = std::max(rmax, (double) std::fabs(r[i]));
+                        }
+                        std::fprintf(stderr, "strata prefill: RDNA2 attention check, QSA layer %lld, positions %lld..%lld: "
+                                             "max abs %.3g (output max %.3g), rel L2 %.3g\n", (long long) qsa_index,
+                                     (long long) (p0 + c0), (long long) (p0 + T - 1), dmax, rmax, r2 > 0 ? std::sqrt(d2 / r2) : 0.0);
+                    }
                     if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, m.cs);
                     pt.mark(kPfQsa, cs);
                     if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, ld_a);
@@ -7781,6 +7866,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         strata::kernels::NativeExpertLayout i8_L{};
                         bool i8_l = false;
                         bool i8_few = false;   // the few-rows route: the layer's groups run on native_expert_grouped, the activations as quantize_q8_1_rows makes them
+                        int i8_gs = strata::prefill::i8grp::group_size();   // experts per local launch (STRATA_EXPERT_GROUP; the peer's groups keep MMQ_GROUP; the route decisions below use MMQ_GROUP)
+                        if (i8_gs > MMQ_GROUP && (int64_t) rows_local < strata::prefill::i8grp::group_min_rows()) i8_gs = MMQ_GROUP;
                         // (a build without MMQ has no use_mmq layer: the layers the fused kernels do not take come here too, as long as the buffers below exist)
                         const bool i8_peer_ok = on_peer.empty()
                                                     ? (!m.pp || (m.pp->compact && m.pp->fr_xq != nullptr && m.pp->i8_rec != nullptr))
@@ -7809,12 +7896,28 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             // kernel.  A pair the grouped kernels do not have, or a group whose scratch would not fit the layer's GU rows, keeps the floor.
                             const int i8_fr = i8_same ? strata::kernels::native_expert_i8_few_rows_limit() : 0;
                             i8_l = i8_same && strata::kernels::native_expert_i8_prompt(i8_L, i8_fr > 0 ? strata::kernels::kI8MinGroupEntries : i8_rows / i8_groups);
-                            if (i8_l && i8_fr > 0 && strata::kernels::i8_fewrows_takes(i8_fr, i8_rows, i8_experts)) {
-                                int64_t max_rows = 0;   // the most rows one group of the walk launches with
-                                for (size_t j = 0; j < order.size(); j += (size_t) MMQ_GROUP) {
-                                    const size_t je = std::min(order.size(), j + (size_t) MMQ_GROUP) - 1;
-                                    max_rows = std::max<int64_t>(max_rows, (int64_t) m.off[(size_t) order[je]] + m.cnt[(size_t) order[je]] - m.off[(size_t) order[j]]);
+                            // STRATA_I8_FEWROWS_FMT=1: the crossing of the layer's format pair at the walk's group size (i8_fewrows_fmt_limit10), the card's limit for a pair it has none for
+                            static const bool fr_fmt = [] { const char* v = std::getenv("STRATA_I8_FEWROWS_FMT"); return v != nullptr && v[0] == '1'; }();
+                            auto fr_takes = [&](int gs) {
+                                const int l10 = fr_fmt && i8_fr > 0 ? strata::kernels::i8_fewrows_fmt_limit10(f.gu_type, f.d_type, gs) : 0;
+                                return l10 > 0 ? strata::kernels::i8_fewrows_takes10(l10, i8_rows, i8_experts) : strata::kernels::i8_fewrows_takes(i8_fr, i8_rows, i8_experts);
+                            };
+                            if (i8_l && i8_fr > 0 && fr_takes(i8_gs)) {
+                                auto group_rows = [&](int gs) {   // the most rows one group of the walk launches with
+                                    int64_t mr = 0;
+                                    for (size_t j = 0; j < order.size(); j += (size_t) gs) {
+                                        const size_t je = std::min(order.size(), j + (size_t) gs) - 1;
+                                        mr = std::max<int64_t>(mr, (int64_t) m.off[(size_t) order[je]] + m.cnt[(size_t) order[je]] - m.off[(size_t) order[j]]);
+                                    }
+                                    return mr;
+                                };
+                                const size_t fr_room = (size_t) rows_local * (size_t) kFF2 * sizeof(float);
+                                int64_t max_rows = group_rows(i8_gs);
+                                if (i8_gs > MMQ_GROUP && strata::kernels::native_expert_scratch_bytes(max_rows, kFF) > fr_room) {   // a larger group's scratch does not fit: this layer keeps MMQ_GROUP (same route as by default)
+                                    i8_gs = MMQ_GROUP;
+                                    max_rows = group_rows(i8_gs);
                                 }
+                                const bool fr_still = fr_takes(i8_gs);   // (the crossing at the group size the layer keeps)
                                 int64_t peer_max_rows = 0;
                                 for (size_t j = 0; j < order_peer.size(); j += (size_t) MMQ_GROUP) {
                                     const size_t je = std::min(order_peer.size(), j + (size_t) MMQ_GROUP) - 1;
@@ -7823,9 +7926,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 const bool peer_fit = order_peer.empty() ||
                                                       (m.pp && strata::kernels::native_expert_scratch_bytes(peer_max_rows, kFF) <= (size_t) m.pp->G * (size_t) kFF2 * sizeof(float));
                                 if (strata::kernels::native_expert_supported(f.gu_type, f.d_type, f.n_embd, f.n_ff) &&
-                                    (order.empty() || strata::kernels::native_expert_scratch_bytes(max_rows, kFF) <= (size_t) rows_local * (size_t) kFF2 * sizeof(float)) &&
+                                    (order.empty() || strata::kernels::native_expert_scratch_bytes(max_rows, kFF) <= fr_room) &&
                                     peer_fit)
-                                    i8_few = true;
+                                    i8_few = fr_still;   // (not under the crossing of the group size the layer keeps: the int8 side, as above it)
                                 else
                                     i8_l = strata::kernels::native_expert_i8_prompt(i8_L, i8_rows / i8_groups);
                             }
@@ -8588,6 +8691,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                         } q4g;
 #endif
+
+                        g8.gs = i8_gs;
                         // P4-SMALL (fz_staged): the open group's expert pointers and the layer's native geometry
                         // The layer's tables are built once (fused::group_bounds over every routed expert's rows, below); the experts then
                         // launch in batches: the open batch (fz_b, local experts [fz_j0, ..)) closes at kMaxBatch experts, at MMQ_GROUP experts
@@ -8786,7 +8891,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             if (i8_l) {   // OWN-I8: the expert joins the int8 kernels' open group; the group's products run in the flush
                                 g8.add(j, blob_dev);
                                 if (slot >= 0) { gg_ents[gg_nslots] = cur_entry; gg_slots[gg_nslots++] = slot; }
-                                if (!strata::prefill::i8grp::Group::last(j, order.size())) return true;
+                                if (!g8.last(j, order.size())) {
+                                    // a group of more than MMQ_GROUP experts (STRATA_EXPERT_GROUP) launches what it holds once it holds MMQ_GROUP staged or
+                                    // streamed blobs: the rings' lookahead counts on the open group holding at most MMQ_GROUP slots
+                                    if (gg_nslots >= MMQ_GROUP) flush(0);
+                                    return true;
+                                }
                                 flush(0);
                                 g8.reset();
                                 return true;
@@ -9976,6 +10086,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         std::fprintf(stderr, "strata prefill timing: host: chunk setup (PLE rows, the expert stream plan) %.0f ms, "
                              "waiting for each chunk %.0f ms, after each chunk (the draft layer, progress) %.0f ms, "
                              "PLE %.0f ms\n", host_setup_ms, host_sync_ms, host_chunk_ms, stats_.ms_ple);
+        std::fprintf(stderr, "strata prefill timing: experts (since the start): streamed %lld (%lld by DMA from the pinned arena), resident %lld; "
+                             "stream_all_min %lld tokens\n", (long long) stats_.experts_streamed, (long long) stats_.experts_dma,
+                     (long long) stats_.experts_resident, (long long) stream_all_min());
         if (pe.on) {
             int pd = 0; cudaGetDevice(&pd); cudaSetDevice(pe.dev); cudaStreamSynchronize(m.pp->s); pe.fold(); cudaSetDevice(pd);
             std::string pl;
@@ -11582,8 +11695,13 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         const bool gated = !old_attn && !st.kv_rot && !st.kv_hybrid && qsa_fuse_gate() &&
                                            strata::kernels::qsa_prompt_attn_batch_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
                                                                                         m.Qf, m.attn_h, ZV, T, cs, &qsa_o_bf16);
-                        if (!gated && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
-                                                                                            m.attn, T, cs)))
+                        // RDNA2 (gfx103x, int8 KV; STRATA_QSA_PROMPT_RDNA2=0 off): as in run_impl, q in FP16 staged in m.attn_h
+                        const bool rdna2_attn = !gated && !old_attn &&
+                                                strata::kernels::qsa_prompt_attn_rdna2(m.q, m.attn_h, pools, m.sel_ids, m.steps_dev,
+                                                                                       m.cap, s, m.attn, T, cs);
+                        if (!gated && !rdna2_attn &&
+                            (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
+                                                                                 m.attn, T, cs)))
                             for (int64_t q0 = 0; q0 < T; q0 += m.attn_batch) {
                                 const int64_t nb = std::min(m.attn_batch, T - q0);
                                 strata::kernels::qsa_decode_attn_batch(m.q + q0 * kQW, pools, m.sel_ids + q0 * m.cap,

@@ -3571,7 +3571,7 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
                     router_top10(logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, ids_ + t * K, w_ + t * K, cs);
             }
         }
-        if (native_experts_) {
+        if (native_experts_) {   // the draft layer's native experts (Q8_0 blobs, no f32 scales): as record_rest
             moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) expert_layout_.bytes, grp_ptr_,
                                grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
             native_quantize_q8_1(mixed_, hit_xq_, (int) N, T, cs);

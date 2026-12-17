@@ -270,6 +270,9 @@ private:
 #endif
     int64_t slot_end(int64_t n) const { return off_.empty() ? n * blob_ : (int64_t) off_[(size_t) n]; }
     bool open_segmented(uint64_t want, std::string& err);
+    /// HIP: the arena as 2 MiB chunks behind one address range (when one cudaMalloc of it fails; STRATA_EC_CHUNKED)
+    bool open_chunked(uint64_t want);
+    static int chunked_mode();
     void release_segmented();
     uint8_t* base_ = nullptr;
     int64_t live_slots_ = 0;            ///< #533: slots() - all of them unless shrunk

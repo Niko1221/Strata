@@ -144,18 +144,22 @@ void iq256_gu_rows_v(int, int, const uint8_t*, size_t, size_t, int, const void* 
 void iq256_rows_v(int, int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
     unsupported("the AVX-2 i-quant kernel");
 }
+#ifndef STRATA_IQ_VSX   // ppc64le: iq_vsx.cpp has the IQ4_XS gate/up, IQ4_XS rows and IQ4_NL down kernels
 void iq256_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
     unsupported("the AVX-2 i-quant kernel");
 }
 void iq256_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
     unsupported("the AVX-2 i-quant kernel");
 }
+#endif
 void iq4nl256_down_rows_v(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
     unsupported("the AVX-2 IQ4_NL kernel");
 }
+#ifndef STRATA_IQ_VSX
 void iq4nl256_down_rows(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
     unsupported("the AVX-2 IQ4_NL kernel");
 }
+#endif
 void q8k_quant_avx2(const float*, void*, int64_t) { unsupported("the AVX-2 Q8_K quantizer"); }
 void kq256_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
     unsupported("the AVX-2 k-quant kernel");

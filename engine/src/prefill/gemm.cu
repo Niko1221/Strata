@@ -166,6 +166,28 @@ bool gemm_f16_range_read(float max_abs[2], unsigned long long over[2], bool rese
 
 namespace {
 
+// cublasCreate, and on HIP when it fails for memory (rocBLAS allocates 32 MiB of device memory per handle, one buffer: VRAM split
+// into holes under 16 MiB cannot hold it, #ec-keep) once more with ROCBLAS_DEVICE_MEMORY_SIZE at 2 MiB - the handle's own memory
+// is not used anyway, every Gemm gives rocBLAS its workspace (cublasSetWorkspace) - rather than end the start.
+cublasStatus_t create_handle(cublasHandle_t* h) {
+    cublasStatus_t s = cublasCreate(h);
+#if defined(__HIPCC__)
+    if (s == HIPBLAS_STATUS_ALLOC_FAILED) {
+        (void) cudaGetLastError();
+        int dev = 0;
+        size_t fb = 0, tb = 0;
+        (void) cudaGetDevice(&dev);
+        (void) cudaMemGetInfo(&fb, &tb);
+        setenv("ROCBLAS_DEVICE_MEMORY_SIZE", "2097152", 1);
+        s = cublasCreate(h);
+        std::fprintf(stderr, "prefill gemm: GPU %d: the rocBLAS handle could not allocate its 32 MiB in one buffer (%zu MiB free, in holes); "
+                             "%s with ROCBLAS_DEVICE_MEMORY_SIZE=2 MiB (it uses the workspace the engine gives it)\n",
+                     dev, fb >> 20, s == CUBLAS_STATUS_SUCCESS ? "created" : "not created either");
+    }
+#endif
+    return s;
+}
+
 void ck(cublasStatus_t s, const char* what) {
     if (s != CUBLAS_STATUS_SUCCESS) {
         std::fprintf(stderr, "prefill gemm: %s: cuBLAS status %d\n", what, (int) s);
@@ -898,7 +920,7 @@ Gemm::~Gemm() {
 bool Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes,
                          std::string& err) {
     cublasHandle_t h = nullptr;
-    if (const cublasStatus_t s = cublasCreate(&h); s != CUBLAS_STATUS_SUCCESS) {
+    if (const cublasStatus_t s = create_handle(&h); s != CUBLAS_STATUS_SUCCESS) {
         err = "prefill gemm: cublasCreate: cuBLAS status " + std::to_string((int) s);
         return false;
     }
@@ -1012,7 +1034,7 @@ bool Gemm::set_dequant_side(uint16_t* scratch2, std::string& err) {
 bool Gemm::init(void* stream, int64_t scratch_elems, std::string& err) {
     // #240: every failure names the call and the real status, so "no VRAM" can be told from a broken install
     cublasHandle_t h = nullptr;
-    if (const cublasStatus_t s = cublasCreate(&h); s != CUBLAS_STATUS_SUCCESS) {
+    if (const cublasStatus_t s = create_handle(&h); s != CUBLAS_STATUS_SUCCESS) {
         err = "prefill gemm: cublasCreate: cuBLAS status " + std::to_string((int) s);
         return false;
     }
@@ -1787,6 +1809,9 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                              "copied unpadded (no device memory)\n", (long long) ldx, (long long) K);
         std::exit(1);
     }
+#if defined(__HIPCC__)
+    if (native_i8(X, ggml_type, W_blocks, Y, T, N, K, ldy, beta, ldx)) return;   // STRATA_DENSE_I8 (gemm_dense_i8.cu): off -> false, nothing done
+#endif
 #if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
     if (beta == 0.0f && (ldx == 0 || ldx == K) && native_mmq(X, ggml_type, W_blocks, Y, T, N, K, ldy)) return;
 #endif

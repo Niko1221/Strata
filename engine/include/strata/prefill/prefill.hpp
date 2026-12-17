@@ -355,6 +355,10 @@ public:
     /// Disarms a default-armed CPU share when the post-complement host-memory check refuses it (an explicit
     /// STRATA_PREFILL_CPU_SHARE set by the user is kept).
     static void disarm_default_cpu_share();
+    /// The default-armed share's expert width (share_rules' link rule sets it on CUDA): a chunk's experts of up to `nt` tokens may go
+    /// to the CPU (STRATA_PREFILL_CPU_SHARE_NT, when set, still wins).  Call after arm_cpu_share; does nothing when the share is not
+    /// default-armed.  Returns whether it took.
+    static bool set_default_share_nt(int nt);
     /// STRATA_PREFILL_CPU_SHARE_BATCH=1 (batch slots beside the pool): set before each read - true while a slot decodes
     /// (its windows use the pool), so no chunk of that read takes the share; false lets the read's chunks take it.
     static void set_share_blocked(bool blocked);

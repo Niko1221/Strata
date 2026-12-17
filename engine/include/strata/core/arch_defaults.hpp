@@ -156,6 +156,12 @@ std::vector<std::string> apply_gdn_chunked_default(bool linux_host, bool all_gfx
 /// Empty for every other architecture / platform and with STRATA_GFX1151_DEFAULTS=0.  A switch the user set is kept.
 std::vector<std::pair<std::string, std::string>> launch_default_env(const char* gcn_arch, bool windows);
 
+/// gfx103x (RDNA2: gfx1030, the V620): the measured prompt set (int8 dense route kernel 3, the GDN tile recurrence, the dot2 HC
+/// kernels, the i8l expert kernel with its table, 64-expert groups and the per-format few-rows limit).  Empty for every other
+/// architecture and with STRATA_GFX1030_DEFAULTS=0.  apply_arch_defaults sets them (a switch the user set is kept) and prints one line;
+/// they are not in its returned list.
+std::vector<std::pair<std::string, std::string>> gfx1030_default_env(const char* gcn_arch);
+
 /// Sets `arch_default_env(gcn_arch)` and, when `integrated`, `igpu_default_env(gcn_arch, true)` in this process's
 /// environment where the user has not set the variable, prints one line to stderr per table when it set anything, and
 /// returns the names it set.  `integrated` is true when every visible GPU is an integrated one.  Call once, before any

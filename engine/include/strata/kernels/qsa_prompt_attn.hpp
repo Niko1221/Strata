@@ -63,4 +63,11 @@ bool qsa_prompt_attn_matrix_cores_requested();
 /// has the matrix-core attention on by default on Windows) keeps the 96-slot ring of 0.2.10.
 bool qsa_prompt_attn_matrix_cores_gfx12();
 
+/// RDNA2 (gfx103x, HIP): the int8-KV prompt attention on packed FP16 dot products (v_dot2_f32_f16), one wave32 per
+/// (query, KV head) with an online softmax - see the kernel's comment. q, p and v take one FP16 rounding each, the sums
+/// are FP32. `q16` is caller scratch of n_q * n_head * head_dim halves (overwritten with q in FP16). Returns false
+/// (nothing launched) on another target, another KV format or geometry, or with STRATA_QSA_PROMPT_RDNA2=0.
+bool qsa_prompt_attn_rdna2(const float* q, uint16_t* q16, const QsaAttnPools& pools, const int32_t* ids,
+                           const int32_t* steps, int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream);
+
 }  // namespace strata::kernels

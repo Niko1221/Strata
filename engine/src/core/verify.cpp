@@ -413,6 +413,11 @@ bool env_on(const char* name) {
 #if defined(STRATA_USE_HIP)
 const bool g_coherent = env_on("STRATA_VERIFY_COHERENT");
 const bool g_doorbell_store = env_on("STRATA_DOORBELL_STORE");
+// Batch windows (several slots) carry no PCIe stage: the pool plans no PCIe share for them, and their graph has no
+// flag-B wait, no staging copy and no PCIe group launch.  With the adaptive tier the slots' routed entries are ~99.5%
+// VRAM and the PCIe share took 0.6-1.1 of ~2,500 a window (0.0%), its stage costing a spin and an empty launch per
+// layer.  STRATA_BATCH_PCIE=1 keeps the stage (as before).
+const bool g_batch_no_pcie = [] { const char* v = std::getenv("STRATA_BATCH_PCIE"); return v == nullptr || v[0] != '1'; }();
 #endif
 const bool g_trace = env_on("STRATA_VERIFY_TRACE");
 // STRATA_LAUNCH_PROBE (STRIX-TDR): process start, and the first windows' launch timing
@@ -4398,7 +4403,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #else
                 wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 1, nullptr, cs);
 #endif
-            else wait_flag_ge(m_flagB_, ring, cs);                 // the PCIe share is in staging (DMA) or mapped
+            else if (!(batch_rec_ && g_batch_no_pcie)) wait_flag_ge(m_flagB_, ring, cs);   // the PCIe share is in staging (DMA) or mapped
+            if (batch_rec_ && g_batch_no_pcie) {
+                // a batch window: no PCIe share (sink_.no_pcie), so no stage
+            } else {
             if (sink_.pcie_mode == 2) {                            // stage it with a copy kernel, then point at staging
                 const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
                 uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
@@ -4411,6 +4419,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             // pcie_frac 0), so its launch is kPcieGroupRows block rows striding over the groups, not cap of them
             grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRows, hit_out, false);
             stamp(l, 22, grp);
+            }
             if (!l2pf.empty() && !device_plan_ && l + 1 < le_ && l2pf[(size_t) (l + 1)].n > 0 && sh_stream_on() && sh_cs_ != nullptr &&
                 ev_fork_ != nullptr && ev_join_ != nullptr) {
                 // BW-5: the wait for the CPU's rows starts here: pull the next layer's dense weights into L2 meanwhile (the join
@@ -6260,6 +6269,7 @@ void Verifier::set_plan_slot(int grp) {
     const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
     sink_.staging = (unsigned long long) (staging_ + (size_t) (grp * per) * strata::kernels::cpu::expert_layout().max_blob);
     sink_.device_hits_only = !last_batch_ && device_hits_active();
+    sink_.no_pcie = last_batch_ && g_batch_no_pcie;
     sink_.staging_cap = per;
     const int tb = G == 2 && grp == 1 ? (last_t_ + 1) / 2 : 0;
     // STRATA_P2P_DECODE_SCATTER=1 (opt-in; #6023 had it always on): the decode peer writes its experts' outputs straight into this

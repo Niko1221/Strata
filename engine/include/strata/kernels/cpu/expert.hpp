@@ -25,6 +25,8 @@
 // per weight block is the natural-looking mistake.
 #pragma once
 
+#include "strata/platform/cache_line.hpp"
+
 #include "strata/core/geometry.hpp"
 
 #include <cstdint>
@@ -66,7 +68,7 @@ inline constexpr size_t O_D_SCALES = O_GU_SCALES + 2ull * FF * SC_GU * 2;
 /// (`sum (c-1) d_w xhat d_x = d_w (d_x*sum(c*xhat) - d_x*sum(xhat))`), precomputed once per layer rather than
 /// once per row: 640 rows would otherwise recompute it 640 times.
 struct ActQ {
-    alignas(64) int8_t q[H];
+    alignas(STRATA_CACHE_LINE) int8_t q[H];
     float scale[MAXC];
     int32_t sum[MAXC];
     float hx[MAXC];
@@ -86,7 +88,7 @@ struct ActQ {
 struct ExpertScratch {
     ActQ a1;
     ActQ a2;
-    alignas(64) float ff[FF];
+    alignas(STRATA_CACHE_LINE) float ff[FF];
 };
 
 /// Runtime CPU feature check.  The kernel uses AVX512-VNNI + AVX512-VBMI + AVX512VL, and code compiled with
@@ -158,7 +160,7 @@ void s2_expert_down_rows_multi(const uint8_t* blob, const ActQ* const* a2, int n
 
 struct ExpertScratchMulti {
     ActQ a2[MAXT];
-    alignas(64) float ff[MAXT][FF];
+    alignas(STRATA_CACHE_LINE) float ff[MAXT][FF];
     ExpertScratch single;                 // the oracle-contract fallback
 };
 void s2_expert_vnni_multi(const uint8_t* blob, const ActQ* const* a1, int n_tokens, float* const* out,

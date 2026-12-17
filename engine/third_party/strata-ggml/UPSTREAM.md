@@ -39,6 +39,13 @@ folder (a test-oracle option).
    every declaration token for token). `third_party/ggml/ggml-common.h` forwards to the new header, so every `#include "ggml-common.h"` is unchanged. The dpct-migrated SYCL-mode copy
    (`sycl/third_party/ggml`) was deleted in 0.2.15: the SYCL build includes the shared header, and nothing read that copy.
 
+4. **POWER8 (ppc64le), added by the owner's port (prep-update-2026-12-05; not upstream Strata):** `ggml/src/ggml-cpu/arch/powerpc/`
+   (`quants.c`, `cpu-feats.cpp`) copied from the pin, because the POWER8 build uses the ggml-cpu pool (-DSTRATA_OWN_CPU_QUANT=OFF) and
+   this tree's ggml-cpu CMake already lists `arch/powerpc/quants.c`. On top, the POWER8 VSX patch that the strata-hip-git package applied
+   to the pinned llama.cpp (`~/AUR/strata-hip-git/ggml-power8-vsx.patch`, its CPU half): the POWER9-gated VSX quant kernels un-gated to
+   `__VSX__` and a `vec_xl_len()` emulation for POWER8, in `arch/powerpc/quants.c`, `ggml-cpu-impl.h`, `ggml-cpu.c`, `ops.h`,
+   `simd-mappings.h` and `vec.cpp`. The files are byte-identical to the ones the installed engine (0.1.60.1) was built from.
+
 ## Updating
 
 There is no routine update: the pin is the commit the packs, the oracle tests and the release builds were verified against. A move to a newer
@@ -82,26 +89,26 @@ upstream 2df261aadce36a20f5e3bf6961d4ca27b8c2d461afc41488361ee6ad09c1730d 2df261
 upstream 5915519c4e2227db28239b2a5d3b8a5f9022730cc0ddb7880b24748ee78cd1f9 5915519c4e2227db28239b2a5d3b8a5f9022730cc0ddb7880b24748ee78cd1f9 ggml/src/ggml-cpu/binary-ops.h
 upstream c36807121bb1452dfb1ab39a7b366bd49f454c49b43b1df4b7c54f038c824d49 c36807121bb1452dfb1ab39a7b366bd49f454c49b43b1df4b7c54f038c824d49 ggml/src/ggml-cpu/cmake/FindSIMD.cmake
 upstream db7c19747a28c819d18922aa43b91b224df3730e424e6d8a4cf4fd16bfb1db14 db7c19747a28c819d18922aa43b91b224df3730e424e6d8a4cf4fd16bfb1db14 ggml/src/ggml-cpu/common.h
-upstream 785a19aac84bd35671d34b1986b920baadccdf61cd8b81e787028f6ac24cae60 785a19aac84bd35671d34b1986b920baadccdf61cd8b81e787028f6ac24cae60 ggml/src/ggml-cpu/ggml-cpu-impl.h
-upstream 7b451e6528cec3bc27bfd812a1314859c92d22a00c2db371d543cde5b7d5ca94 7b451e6528cec3bc27bfd812a1314859c92d22a00c2db371d543cde5b7d5ca94 ggml/src/ggml-cpu/ggml-cpu.c
+edited 0f07057b277d4eabbde63a61386b8e713e4e19971e60a916e447e810807e9839 785a19aac84bd35671d34b1986b920baadccdf61cd8b81e787028f6ac24cae60 ggml/src/ggml-cpu/ggml-cpu-impl.h
+edited 2dc5825e21a961a085245462409ce903f18909a5a4fb352cc22419dc138387ba 7b451e6528cec3bc27bfd812a1314859c92d22a00c2db371d543cde5b7d5ca94 ggml/src/ggml-cpu/ggml-cpu.c
 upstream 7a850fc98efd2dfb94647ad3617c226cd87291f6eef4a2ec8cd58cc2ffc52725 7a850fc98efd2dfb94647ad3617c226cd87291f6eef4a2ec8cd58cc2ffc52725 ggml/src/ggml-cpu/ggml-cpu.cpp
 upstream 3c75b5aaf9b51d17060ecfb93cb5f8b22ce3974d7eff3d76dec2156d2f194b80 3c75b5aaf9b51d17060ecfb93cb5f8b22ce3974d7eff3d76dec2156d2f194b80 ggml/src/ggml-cpu/hbm.cpp
 upstream 340c84ac6a1c83d2218a15d6d71c1efb6ba1a5517162c2fde4baa0a9204af26b 340c84ac6a1c83d2218a15d6d71c1efb6ba1a5517162c2fde4baa0a9204af26b ggml/src/ggml-cpu/hbm.h
 upstream 0e2ab5a4be4bea1dbce740a5ff436ddeac0bcfdaff6fd9edfa367dc75c069126 0e2ab5a4be4bea1dbce740a5ff436ddeac0bcfdaff6fd9edfa367dc75c069126 ggml/src/ggml-cpu/iqp.cpp
 upstream 3b30f9968e3264fd611a6ff14148af296e95b7b442443c54c830958d2da89f69 3b30f9968e3264fd611a6ff14148af296e95b7b442443c54c830958d2da89f69 ggml/src/ggml-cpu/iqp.h
 upstream 3ad6c159f0e9c2e8cef589be2f41f8ca7221a4e465488ad13ae5bff55669158c 3ad6c159f0e9c2e8cef589be2f41f8ca7221a4e465488ad13ae5bff55669158c ggml/src/ggml-cpu/ops.cpp
-upstream 2727d0414c23f1d06ade33d277c3ca1f0726c7902642c0e36d839c20781b1694 2727d0414c23f1d06ade33d277c3ca1f0726c7902642c0e36d839c20781b1694 ggml/src/ggml-cpu/ops.h
+edited ef173adb994990427ade3cf59da1fcd7045a3fd84feb66472c12b19f03de8378 2727d0414c23f1d06ade33d277c3ca1f0726c7902642c0e36d839c20781b1694 ggml/src/ggml-cpu/ops.h
 upstream a61f1011e49d05b5f99d352b158d5b8e36cf008294bb0db309f72bdd7f1d4e35 a61f1011e49d05b5f99d352b158d5b8e36cf008294bb0db309f72bdd7f1d4e35 ggml/src/ggml-cpu/quants.c
 upstream 918d6755b3e601ec7bb83c7dbf1d73304490651ccbb4072b0d31a2b45df751da 918d6755b3e601ec7bb83c7dbf1d73304490651ccbb4072b0d31a2b45df751da ggml/src/ggml-cpu/quants.h
 upstream 61982d6d4b5843a933fb5814d0a2e0bc328a321cc9ffb37b14463fd8312e8c67 61982d6d4b5843a933fb5814d0a2e0bc328a321cc9ffb37b14463fd8312e8c67 ggml/src/ggml-cpu/repack.cpp
 upstream fe472315b4106400d7890fca308659c74bcdedad1b011a9ba60c02dcd5bef57b fe472315b4106400d7890fca308659c74bcdedad1b011a9ba60c02dcd5bef57b ggml/src/ggml-cpu/repack.h
 upstream ce613195325cea048ede4c7a86c382ac6abf4c701c91eee640bd3cc78b39ce5e ce613195325cea048ede4c7a86c382ac6abf4c701c91eee640bd3cc78b39ce5e ggml/src/ggml-cpu/simd-gemm.h
-upstream d1ca849419a643d4304d82d3921d11b02722ccf69d607a86c2c579b864f700b2 d1ca849419a643d4304d82d3921d11b02722ccf69d607a86c2c579b864f700b2 ggml/src/ggml-cpu/simd-mappings.h
+edited 480f985f2f626b2b59215cf457d88207ebe56cab053aeab7eabf5f1a56e0e2a7 d1ca849419a643d4304d82d3921d11b02722ccf69d607a86c2c579b864f700b2 ggml/src/ggml-cpu/simd-mappings.h
 upstream a85bd3ff50c91cb67d14221988544664dfe5975db0811b330dc4a2f385239de4 a85bd3ff50c91cb67d14221988544664dfe5975db0811b330dc4a2f385239de4 ggml/src/ggml-cpu/traits.cpp
 upstream 26e1b41879091a663325848aa82a4023b459fd1e688b3b0e2a9bde3e72a3a764 26e1b41879091a663325848aa82a4023b459fd1e688b3b0e2a9bde3e72a3a764 ggml/src/ggml-cpu/traits.h
 upstream e63b382766f1b8c5ded1577be9704e85cb4e9cd24584f3e1474911a40146df33 e63b382766f1b8c5ded1577be9704e85cb4e9cd24584f3e1474911a40146df33 ggml/src/ggml-cpu/unary-ops.cpp
 upstream 280b7979055079d43bdde7790a7290bf04f75640481c59abc2364c46d6ac6d8e 280b7979055079d43bdde7790a7290bf04f75640481c59abc2364c46d6ac6d8e ggml/src/ggml-cpu/unary-ops.h
-upstream cda0babb53f9c8ff1faa7459b2c49019d15e5970dfe0c613d58e2659e919f524 cda0babb53f9c8ff1faa7459b2c49019d15e5970dfe0c613d58e2659e919f524 ggml/src/ggml-cpu/vec.cpp
+edited 03dc152b0137749965592b2faa77337682c98e77a10d78253d5e8f5d25c23aca cda0babb53f9c8ff1faa7459b2c49019d15e5970dfe0c613d58e2659e919f524 ggml/src/ggml-cpu/vec.cpp
 upstream 926330bae1c5d003bd654035426e31381fafcdca23ffcc23201d219dbb97cbeb 926330bae1c5d003bd654035426e31381fafcdca23ffcc23201d219dbb97cbeb ggml/src/ggml-cpu/vec.h
 upstream 43564db0238aebb7ed68501e346c194866b5dac218d1d37b26baff9f458c00d3 43564db0238aebb7ed68501e346c194866b5dac218d1d37b26baff9f458c00d3 ggml/src/ggml-impl.h
 upstream e35fd27856e37f3611d3bc6f17ee963be51bfe92bec96fad0a9fa2c7ebbe9c46 e35fd27856e37f3611d3bc6f17ee963be51bfe92bec96fad0a9fa2c7ebbe9c46 ggml/src/ggml-opt.cpp
@@ -113,5 +120,7 @@ upstream 2b6f26259bfc6768229c90b127fee770f60271e74f4513d7abecb5900fa0b112 2b6f26
 upstream 1a634ca1df25db2fbd526cba9bfe11fccd5aa9b31f819c3cac6b630be03f9f51 1a634ca1df25db2fbd526cba9bfe11fccd5aa9b31f819c3cac6b630be03f9f51 ggml/src/ggml.c
 upstream 64e6b5c8d716ae8697e45481a7153540be01f721be2dc7e753aa47b36a69c753 64e6b5c8d716ae8697e45481a7153540be01f721be2dc7e753aa47b36a69c753 ggml/src/ggml.cpp
 upstream 2293c7bd9009154da9de075c8ea49be291a9086a5d1a06984b80b80bf7a9cea9 2293c7bd9009154da9de075c8ea49be291a9086a5d1a06984b80b80bf7a9cea9 ggml/src/gguf.cpp
+upstream cbee31db1ec3b93278f6b4724d26fa07c8641359c25a40ffc464617632859c47 cbee31db1ec3b93278f6b4724d26fa07c8641359c25a40ffc464617632859c47 ggml/src/ggml-cpu/arch/powerpc/cpu-feats.cpp
+edited afc0e4f51f40cb51db65d4bbfec0532bb975e28891e26c4b0925491b4e7e1679 5a7d65d4cae3cb46adac6cb151349e1a18d571f15306bc46bc9a65eddc8f1c2d ggml/src/ggml-cpu/arch/powerpc/quants.c
 ```
 <!-- vendored-files:end -->

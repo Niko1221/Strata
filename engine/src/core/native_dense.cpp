@@ -8,6 +8,7 @@
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/dense_i8.hpp"   // STRATA_DENSE_I8 start-up line
 #include "strata/platform/memory.hpp"
 
 #include <cuda_runtime.h>
@@ -795,6 +796,11 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 if (item.packed) weights_.push_back(item.packed.release());
             }
             if (item.data) weights_.push_back(item.data.release());
+        }
+        {   // STRATA_DENSE_I8 (gfx1030): the start-up line of the dense int8 prompt route, per format (nothing when the route is off)
+            std::vector<strata::kernels::NativeDenseI8Item> d8;
+            for (const auto& item : pending) d8.push_back({(int) item.type, item.ref->ne1, item.ref->ne0});
+            strata::kernels::native_dense_i8_plan(d8.data(), d8.size());
         }
         if (packed_count)
             std::fprintf(stderr, "native dense: STRATA_Q8_PACKED=1 packed %zu Q8_0 matrices for decode (+%.1f MiB)\n",

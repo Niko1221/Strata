@@ -107,15 +107,148 @@ __device__ __forceinline__ void syncwarp(uint32_t mask = 0xffffffffu) {
 }
 #endif
 
+// RDNA2 (gfx103x): a shuffle with a constant lane mask moves its 32-bit value in registers instead of through the
+// LDS crossbar.  __shfl_xor is ds_bpermute (index self ^ lane_mask, kept inside the width segment): every step is an
+// LDS round trip waited on with lgkmcnt, and a 32-lane butterfly is five of them in a dependent chain.  The same
+// lane read is one VALU instruction:
+//  - lane_mask 1..15: DPP row_xmask:M (dpp_ctrl 0x160 | M), lane l reads (l & ~15) | ((l & 15) ^ M) = l ^ M;
+//  - lane_mask 16: v_permlanex16_b32 with the identity selectors (0x76543210, 0xfedcba98): lane l of one 16-lane
+//    row reads lane l of the other row = l ^ 16.
+// It reads the lane the bpermute reads: for lane_mask < width (width a power of two <= 32) self ^ lane_mask stays in
+// the width segment, so HIP's range check never fires.  The bits are moved, never converted.  A source lane that is
+// inactive: ds_bpermute returns 0 for it (ISA: a src_lane that selects a disabled thread returns zero); DPP with FI = 0
+// (update_dpp has no FI bit) and v_permlanex16 with fi = false treat it as invalid and, bound_ctrl off, keep `old`,
+// which is 0 here - the same 0 for a caller in divergent code.  float / int / unsigned move in one exchange; double and
+// the 64-bit integers as two 32-bit halves, as HIP splits them into two ds_bpermutes (a 0 from an inactive source is
+// then 0 in both halves, as before); struct and 16-bit shuffles keep HIP's code.  Only when lane_mask and width are
+// compile-time constants after inlining and unrolling (__builtin_constant_p becomes llvm.is.constant, folded after the
+// unroller); everything else, and every other target, is HIP's __shfl_xor unchanged.  The caller's arithmetic on the
+// moved value is its own code, so pairing order and operand order stay as written.
+#if defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1033__) || \
+    defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__)
+#define STRATA_HIP_XOR_IN_REGISTERS 1
+template <typename T>
+constexpr bool kRegisterShuffle = __is_same(T, float) || __is_same(T, int) || __is_same(T, unsigned) ||
+                                  __is_same(T, double) || __is_same(T, long) || __is_same(T, unsigned long) ||
+                                  __is_same(T, long long) || __is_same(T, unsigned long long);
+// `move` applied to each 32-bit word of `value` (HIP's own word split for 64-bit types: low word, then high word)
+template <typename T, typename Move>
+__device__ __forceinline__ T move_words(T value, Move move) {
+    if constexpr (sizeof(T) == 4) {
+        return __builtin_bit_cast(T, move(__builtin_bit_cast(int, value)));
+    } else {
+        static_assert(sizeof(T) == 8, "32- and 64-bit types only");
+        struct Words {
+            int lo, hi;
+        };
+        Words w = __builtin_bit_cast(Words, value);
+        w.lo = move(w.lo);
+        w.hi = move(w.hi);
+        return __builtin_bit_cast(T, w);
+    }
+}
+
+template <int M>
+__device__ __forceinline__ int xor_lane_rdna2(int x) {
+    static_assert(M >= 1 && M <= 16, "row_xmask covers 1..15, permlanex16 covers 16");
+    if constexpr (M == 16) return __builtin_amdgcn_permlanex16(0, x, 0x76543210, 0xfedcba98, false, false);
+    else return __builtin_amdgcn_update_dpp(0, x, 0x160 | M, 0xf, 0xf, false);
+}
+
+// The register exchange for a lane mask known at the call site; false (and `out` untouched) where it does not apply.
+// Separate from shfl_xor_sync so the HIP intrinsics test can compare it lane for lane with the ds_bpermute shuffle.
+template <typename T>
+__device__ __forceinline__ bool xor_in_registers(T value, int lane_mask, int width, T& out) {
+    if constexpr (kRegisterShuffle<T>) {
+        if (__builtin_constant_p(lane_mask) && __builtin_constant_p(width) && width >= 2 && width <= 32 &&
+            (width & (width - 1)) == 0 && lane_mask >= 1 && lane_mask < width) {
+            switch (lane_mask) {
+#define STRATA_XOR_CASE(m) \
+    case m: out = move_words(value, [](int x) { return xor_lane_rdna2<m>(x); }); return true;
+                STRATA_XOR_CASE(1) STRATA_XOR_CASE(2) STRATA_XOR_CASE(3) STRATA_XOR_CASE(4)
+                STRATA_XOR_CASE(5) STRATA_XOR_CASE(6) STRATA_XOR_CASE(7) STRATA_XOR_CASE(8)
+                STRATA_XOR_CASE(9) STRATA_XOR_CASE(10) STRATA_XOR_CASE(11) STRATA_XOR_CASE(12)
+                STRATA_XOR_CASE(13) STRATA_XOR_CASE(14) STRATA_XOR_CASE(15) STRATA_XOR_CASE(16)
+#undef STRATA_XOR_CASE
+                default: return false;
+            }
+        }
+    }
+    return false;
+}
+#endif
+
 template <typename T>
 __device__ __forceinline__ T shfl_xor_sync(uint32_t mask, T value, int lane_mask, int width = 32) {
     require_full_wave_mask(mask);
+#if defined(STRATA_HIP_XOR_IN_REGISTERS)
+    T moved;
+    if (xor_in_registers(value, lane_mask, width, moved)) return moved;
+#endif
     return __shfl_xor(value, lane_mask, width);
 }
+
+#if defined(STRATA_HIP_XOR_IN_REGISTERS)
+// __shfl_down in registers (gfx103x), for a delta and width known at the call site.  HIP's rule: lane l reads lane
+// l + delta when (l mod width) + delta < width, else its own value (ds_bpermute of its own index).  The register
+// form computes every candidate in full EXEC, then selects per lane (v_cndmask, no branch around the exchanges):
+//  - in_row: DPP row_shl:D (dpp_ctrl 0x100 | D), lane l reads l + D when (l & 15) + D < 16, else old = 0;
+//  - cross (width 32 only): v_permlanex16 with selector nibble i = (i + D) & 15, lane l of row 0 reads lane
+//    (l + D) - 16 of row 1 = l + D; used for the lanes 16 - D .. 15, the reads that cross into row 1;
+//  - the lane's own value where (l mod width) + D >= width.
+// For a power-of-two width <= 16, (l mod width) + D < width implies (l & 15) + D < 16, so in_row covers every read.
+// Inactive source lanes: both exchanges keep old = 0, the ds_bpermute value; the own-value lanes read themselves.
+// The same types as above (64-bit ones as two halves), under the same compile-time condition.
+constexpr uint32_t down_x16_selector(int delta, int first) {
+    uint32_t s = 0;
+    for (int i = 0; i < 8; ++i) s |= static_cast<uint32_t>((first + i + delta) & 15) << (4 * i);
+    return s;
+}
+template <int D>
+__device__ __forceinline__ int down_lane_rdna2(int x, int width) {
+    static_assert(D >= 1 && D <= 16, "row_shl covers 1..15, permlanex16 covers 16");
+    const int lane = static_cast<int>(__lane_id());
+    const bool own = (lane & (width - 1)) + D >= width;
+    if constexpr (D == 16) {
+        const int cross = __builtin_amdgcn_permlanex16(0, x, 0x76543210, 0xfedcba98, false, false);
+        return own ? x : cross;   // width 32: lanes 0..15 read l + 16, lanes 16..31 themselves
+    } else {
+        const int in_row = __builtin_amdgcn_update_dpp(0, x, 0x100 | D, 0xf, 0xf, false);
+        if (width <= 16) return own ? x : in_row;
+        const int cross = __builtin_amdgcn_permlanex16(0, x, static_cast<int>(down_x16_selector(D, 0)),
+                                                       static_cast<int>(down_x16_selector(D, 8)), false, false);
+        return own ? x : ((lane & 15) + D >= 16 ? cross : in_row);
+    }
+}
+
+template <typename T>
+__device__ __forceinline__ bool down_in_registers(T value, unsigned delta, int width, T& out) {
+    if constexpr (kRegisterShuffle<T>) {
+        if (__builtin_constant_p(delta) && __builtin_constant_p(width) && width >= 2 && width <= 32 &&
+            (width & (width - 1)) == 0 && delta >= 1u && delta < static_cast<unsigned>(width)) {
+            switch (delta) {
+#define STRATA_DOWN_CASE(d) \
+    case d: out = move_words(value, [width](int x) { return down_lane_rdna2<d>(x, width); }); return true;
+                STRATA_DOWN_CASE(1) STRATA_DOWN_CASE(2) STRATA_DOWN_CASE(3) STRATA_DOWN_CASE(4)
+                STRATA_DOWN_CASE(5) STRATA_DOWN_CASE(6) STRATA_DOWN_CASE(7) STRATA_DOWN_CASE(8)
+                STRATA_DOWN_CASE(9) STRATA_DOWN_CASE(10) STRATA_DOWN_CASE(11) STRATA_DOWN_CASE(12)
+                STRATA_DOWN_CASE(13) STRATA_DOWN_CASE(14) STRATA_DOWN_CASE(15) STRATA_DOWN_CASE(16)
+#undef STRATA_DOWN_CASE
+                default: return false;
+            }
+        }
+    }
+    return false;
+}
+#endif
 
 template <typename T>
 __device__ __forceinline__ T shfl_down_sync(uint32_t mask, T value, unsigned delta, int width = 32) {
     require_full_wave_mask(mask);
+#if defined(STRATA_HIP_XOR_IN_REGISTERS)
+    T moved;
+    if (down_in_registers(value, delta, width, moved)) return moved;
+#endif
     return __shfl_down(value, delta, width);
 }
 
