@@ -721,6 +721,11 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(slot_drafter_fit_test PRIVATE include)
   add_test(NAME slot_drafter_fit_test COMMAND slot_drafter_fit_test)
 
+  # The SYCL engine's B70 burst co-read admission: off unless STRATA_KQP_B70_BURST_ADMIT is set (strata/core/kqp_b70_burst.hpp, header-only, no GPU)
+  add_executable(kqp_b70_burst_test tests/core/kqp_b70_burst_test.cpp)
+  target_include_directories(kqp_b70_burst_test PRIVATE include)
+  add_test(NAME kqp_b70_burst_test COMMAND kqp_b70_burst_test)
+
   # Value-checked env-flag helpers (strata/core/env_flag.hpp): explicit "=0" must parse as OFF (header-only, no GPU)
   add_executable(env_flag_test tests/core/env_flag_test.cpp)
   target_include_directories(env_flag_test PRIVATE include)
