@@ -644,6 +644,27 @@ def with_rtx30_exact_env(cfg: dict, args: list, env: dict, *, cards=None, compon
     return env
 
 
+NV_FAST_NOTE = "{switch}=1 on this {name} ({arch}) for the {build} build: measured faster with the same quality (set {switch}=0 in the config's env or the environment to turn it off)"
+
+
+def with_nv_fast_env(cfg: dict, args: list, env: dict, *, cards=None, components=None, announce: bool = True) -> dict:
+    """env for a Qwen4 start whose build and one NVIDIA card match a row of qwen4_family.NV_FAST_DEFAULTS (a speed switch measured faster with the golden inside the noise on that build and card,
+    owner 2026-12-17): that switch =1.  Called after the config's own env went into env: any #8211 switch there (qwen4_family.NV_FAST_NAMES, from the person's shell or the config, =0 too) leaves it alone.
+    Only the main `strata` engine reads them: nothing for a .strata tier still on strata-q4-lite, another backend, another card or build, several cards, or an engine older than 0.1.84."""
+    from strata_control import qwen4_family
+    if not is_qwen4(cfg) or str(cfg.get("backend") or "cuda").lower() != "cuda" or (is_strata_build(cfg) and not qwen4_family.is_main_converted_config(cfg, args)):
+        return env
+    add = qwen4_family.nv_fast_default_env(cfg, args, env=env, components=components, cards=cards)
+    if add:
+        if announce:
+            card = qwen4_family.nv_fast_card(cfg, cards=cards) or {}
+            build = qwen4_family.build_of_config(cfg, args) or "?"
+            for switch in sorted(add):
+                print(f"[strata] Qwen4-35B-A3B: {NV_FAST_NOTE.format(switch=switch, name=card.get('name') or 'NVIDIA card', arch=card.get('arch') or '?', build=build)}", flush=True)
+        env.update(add)
+    return env
+
+
 SLOT_KV_ENV = "STRATA_SLOT_KV_ELASTIC"
 SLOT_KV_ENV_NAMES = (SLOT_KV_ENV, "STRATA_SHARED_KV_POOL")
 
