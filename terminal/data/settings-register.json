@@ -78199,7 +78199,7 @@
    "last_date": "2026-12-17",
    "status": "opt-in",
    "owner": "kqp-take",
-   "note": "Prepared for the owner's decision on a repeatable default (0.2.34): same answer for a single chat on the same card, whatever the RAM state; parallel chats can still differ, because batched arithmetic depends on how the chats overlap. Sets every non-resident miss on the CPU (--pcie-frac 0), prefill CPU share 0, fixed window table and no adaptive overlap, each only when not given; the adaptive swaps stay on. Off by default.",
+   "note": "Opt-in (owner 2026-12-17: stays opt-in): same answer for a single chat on the same card, whatever the RAM state; parallel chats can still differ, because batched arithmetic depends on how the chats overlap. Sets every non-resident miss on the CPU (--pcie-frac 0), prefill CPU share 0, fixed window table and no adaptive overlap, each only when not given; the adaptive swaps stay on. Measured per request: over several requests in one process the adaptive tier's swap history can still move an answer (R9700); --adapt-every 100000 --adapt-swaps 0 freezes it. Off by default.",
    "retire_after": "",
    "retired_in": ""
   },
