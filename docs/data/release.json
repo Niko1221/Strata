@@ -1,5 +1,5 @@
 {
- "_about": "Unpublished Hakua Windows source target. The tag is planned; no fork artifacts are declared. Upstream and historical records are independent.",
+ "_about": "Hakua 0.12.7 unsigned Windows x64 manual release. Upstream and historical records are independent.",
  "tag": "v0.12.7",
  "product_version": "0.12.7",
  "control_version": "0.8.2",
@@ -7,8 +7,16 @@
  "planned_families": [
   "ling32"
  ],
- "installer_names": [],
- "assets": [],
+ "distribution": "unsigned-manual",
+ "windows_qualified": true,
+ "installer_names": [
+  "Strata-0.12.7-windows-x64-setup.exe"
+ ],
+ "assets": [
+  "Strata-0.12.7-windows-x64-setup.exe",
+  "Strata-0.12.7-windows-x64-portable.zip",
+  "SHA256SUMS"
+ ],
  "upstream": {
   "_about": "The release the current docs describe. tools/release_manifest.py --write puts these values into the version lines and installer file names of the current pages; --check fails when a page or a version source disagrees. Historical pages (release notes, measurements, history/) keep their own versions.",
   "tag": "v0.2.32",
