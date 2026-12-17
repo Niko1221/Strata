@@ -687,8 +687,39 @@ class Assembler:
         self.seq += 1
         return e
 
+    @staticmethod
+    def _clone_part(part: dict) -> dict:
+        cloned = dict(part)
+        if "annotations" in cloned:
+            cloned["annotations"] = list(cloned["annotations"])
+        if "logprobs" in cloned:
+            cloned["logprobs"] = list(cloned["logprobs"])
+        return cloned
+
+    @classmethod
+    def _clone_item(cls, item: dict) -> dict:
+        cloned = dict(item)
+        if "content" in cloned:
+            cloned["content"] = [cls._clone_part(p) for p in cloned["content"]]
+        if "summary" in cloned:
+            cloned["summary"] = list(cloned["summary"])
+        if isinstance(cloned.get("arguments"), dict):
+            cloned["arguments"] = copy.deepcopy(cloned["arguments"])
+        return cloned
+
     def snapshot(self) -> dict:
-        return copy.deepcopy(self.response)
+        # Static request-echo fields (`tools`, `text`, `metadata`, `tool_choice`) are never mutated by Assembler;
+        # clone only the mutable response fields so each snapshot avoids deep-copying large tool schema lists.
+        snap = dict(self.response)
+        snap["output"] = [self._clone_item(it) for it in self.response["output"]]
+        snap["reasoning"] = dict(self.response["reasoning"])
+        err = self.response["error"]
+        snap["error"] = dict(err) if isinstance(err, dict) else err
+        inc = self.response["incomplete_details"]
+        snap["incomplete_details"] = dict(inc) if isinstance(inc, dict) else inc
+        usage = self.response["usage"]
+        snap["usage"] = copy.deepcopy(usage) if usage is not None else None
+        return snap
 
     def start(self) -> list[dict]:
         return [self.event("response.created", response=self.snapshot()),
@@ -701,12 +732,12 @@ class Assembler:
     def _open(self, item) -> list[dict]:
         self.response["output"].append(item)
         self.item = item
-        out = [self.event("response.output_item.added", output_index=self.index, item=copy.deepcopy(item))]
+        out = [self.event("response.output_item.added", output_index=self.index, item=self._clone_item(item))]
         if item["type"] == "message":
             part = {"type": "output_text", "text": "", "annotations": [], "logprobs": []}
             item["content"].append(part)
             out.append(self.event("response.content_part.added", item_id=item["id"], output_index=self.index,
-                                  content_index=0, part=copy.deepcopy(part)))
+                                  content_index=0, part=self._clone_part(part)))
         return out
 
     @property
@@ -724,7 +755,7 @@ class Assembler:
             out += [self.event("response.output_text.done", item_id=item["id"], output_index=at, content_index=0,
                                text=part["text"], logprobs=[]),
                     self.event("response.content_part.done", item_id=item["id"], output_index=at, content_index=0,
-                               part=copy.deepcopy(part))]
+                               part=self._clone_part(part))]
         elif item["type"] == "reasoning":
             text = item["content"][0]["text"]
             out.append(self.event("response.reasoning_text.done", item_id=item["id"], output_index=at,
@@ -738,7 +769,7 @@ class Assembler:
         elif item["type"] == "custom_tool_call":
             out.append(self.event("response.custom_tool_call_input.done", item_id=item["id"], output_index=at,
                                   input=item["input"]))
-        out.append(self.event("response.output_item.done", output_index=at, item=copy.deepcopy(item)))
+        out.append(self.event("response.output_item.done", output_index=at, item=self._clone_item(item)))
         return out
 
     def feed(self, ev: Event) -> list[dict]:
