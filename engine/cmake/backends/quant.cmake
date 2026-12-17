@@ -109,6 +109,10 @@ macro(strata_quant_layer)
     add_executable(quant_selftest ${_sq}/tests/quant/quant_selftest.cpp)
     target_link_libraries(quant_selftest PRIVATE strata_quant)
     add_test(NAME quant_selftest COMMAND quant_selftest)
+    # Inkling GGUF dequantization against the CPU reference for eight formats.
+    add_executable(ink_gguf_quant_cross_test ${_sq}/src/inkling2/cuda/ink_gguf_quant_cross_test.cpp)
+    target_link_libraries(ink_gguf_quant_cross_test PRIVATE strata_quant)
+    add_test(NAME ink_gguf_quant_cross_test COMMAND ink_gguf_quant_cross_test)
     if(STRATA_CPU_X86)
       # the run-time ISA tiers of the S_K / SF4 / MX8 codecs against each other: S_K bit-identical (no GPU); run it under qemu -cpu EPYC-Genoa for the avx512 tier
       add_executable(sk_tier_test ${_sq}/tests/quant/sk_tier_test.cpp)
