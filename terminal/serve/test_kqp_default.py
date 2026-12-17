@@ -70,7 +70,7 @@ class CleanEnv(unittest.TestCase):
         patcher = mock.patch.dict(os.environ, {}, clear=False)
         patcher.start()
         self.addCleanup(patcher.stop)
-        for name in sum((list(v) for v in kd.FAMILY_NAMES.values()), []) + ["STRATA_BATCH_MTP", "STRATA_KQP_B70_BURST_ADMIT"]:
+        for name in sum((list(v) for v in kd.FAMILY_NAMES.values()), []) + ["STRATA_BATCH_MTP", "STRATA_KQP_B70_BURST_ADMIT", "STRATA_LOOKUP_MAX_T"]:
             os.environ.pop(name, None)
 
 
@@ -323,7 +323,8 @@ class TestIntelB70(CleanEnv):
     def test_windows_only_does_not_touch_the_other_families(self):
         with mock.patch.object(kd, "on_windows", return_value=False):
             self.assertIsNotNone(decide(cfg_cuda(), cards=[RTX3090]))
-            self.assertIsNotNone(decide(cfg_for("hip", parallel=8), cards=[R9700], window=64))
+            with mock.patch.object(kd, "R9700_DEFAULT_ON", True):                    # (dormant in 0.2.34: the rule is tested with the constant on)
+                self.assertIsNotNone(decide(cfg_for("hip", parallel=8), cards=[R9700], window=64))
 
     def test_on_with_a_wide_sycl_package(self):
         d = decide(self.cfg(), cards=[B70])
@@ -640,7 +641,7 @@ class TestLookup12(CleanEnv):
         cfg = cfg if cfg is not None else cfg_cuda(parallel=1)
         args = list(self.ARGS if args is None else args)
         with pc(list(cards), window), contextlib.redirect_stdout(io.StringIO()):
-            return kd.lookup_args(cfg, args, {} if env is None else env, window=window, announce=False)
+            return kd.lookup_args(cfg, args, env, window=window, announce=False)                # env None: the process environment with the run config's env over it, as the server calls it
 
     def kqp(self, cfg=None, args=None, env=None, window=128, cards=(RTX3090,)):
         cfg = cfg if cfg is not None else cfg_cuda(parallel=1)
@@ -759,6 +760,18 @@ class TestLookup12(CleanEnv):
         self.assertIn("--batch-mtp", argv)                                               # the person's opt-in at parallel is honoured: --batch-mtp kept, env theirs
         self.assertEqual(env.get("STRATA_KQP_PARALLEL"), "1")
         self.assertNotIn("--lookup-max-t", argv)
+
+    def test_the_run_configs_env_is_read_by_the_server_path(self):
+        # a person who sets STRATA_LOOKUP_MAX_T=0 in the run config's env gets no flag; the same through the process environment
+        argv, env = self.start({**cfg_cuda(parallel=1), "env": {"STRATA_LOOKUP_MAX_T": "0"}})
+        self.assertNotIn("--lookup-max-t", argv)
+        self.assertEqual(env.get("STRATA_KQP_PARALLEL"), "1")                           # the lookup opt-out leaves the KQP default alone
+        os.environ["STRATA_LOOKUP_MAX_T"] = "0"
+        argv, env = self.start(cfg_cuda(parallel=1))
+        self.assertNotIn("--lookup-max-t", argv)
+        del os.environ["STRATA_LOOKUP_MAX_T"]
+        argv, env = self.start({**cfg_cuda(parallel=1), "env": {"STRATA_LOOKUP_MAX_T": "12"}})
+        self.assertEqual(argv[argv.index("--lookup-max-t") + 1], "12")
 
     def test_engine_args_reach_the_flag(self):
         argv, env = self.start(cfg_cuda(parallel=1))
