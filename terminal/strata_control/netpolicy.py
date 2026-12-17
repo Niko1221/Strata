@@ -46,7 +46,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import Any, Callable, Iterable
 
 FIRST_CONNECT_S = 12.0      # first try: measured, one github.com request in 25 hung while the next answered in 0.5 s
 RETRY_CONNECT_S = 30.0      # the one retry
@@ -455,8 +455,15 @@ class _ReuseResponse:
         if self._released:
             return
         self._released = True
-        # length == 0 means the body was consumed; the socket being open means the server kept it
-        if getattr(self._resp, "length", None) == 0 and getattr(self._conn, "sock", None) is not None:
+        # Drain the response body: http.client leaves the connection in _CS_REQ_SENT until the
+        # body is consumed, so a socket reused without this raises CannotSendRequest on the next
+        # request. For a fully-read download this is a no-op; for a short error response it
+        # discards the body and returns the connection to the idle state.
+        try:
+            self._resp.read()
+        except Exception:
+            pass
+        if getattr(self._conn, "sock", None) is not None:
             self._pool[self._host] = self._conn
         else:
             self._pool.pop(self._host, None)
@@ -470,7 +477,7 @@ class _ReuseMixin:
     """do_open that reuses a per-thread, per-host connection rather than opening one per request
     and closing it after the response (urllib's default)."""
 
-    def do_open(self, http_class, req, **http_conn_args):
+    def do_open(self, http_class, req, **http_conn_args) -> Any:
         host = req.host
         if not host:
             raise urllib.error.URLError("no host given")
@@ -487,34 +494,33 @@ class _ReuseMixin:
                 del headers[proxy_auth]
 
         conn = pool.get(host)
-        for attempt in (0, 1):
-            if conn is None:
-                conn = http_class(host, timeout=req.timeout, **http_conn_args)
-                conn.set_debuglevel(self._debuglevel)
-                pool[host] = conn
-            else:
-                conn.timeout = req.timeout
-                if conn.sock is not None:                       # bound send + header wait like a connect phase
-                    try:
-                        conn.sock.settimeout(req.timeout if req.timeout else None)
-                    except Exception:
-                        pass
-            if tunnel is not None:
-                conn.set_tunnel(tunnel[0], headers=tunnel[1])
-            try:
-                conn.request(req.get_method(), req.selector, req.data, headers,
-                             encode_chunked=req.has_header("Transfer-encoding"))
-                resp = conn.getresponse()
-                break
-            except (OSError, http.client.HTTPException) as exc:
-                pool.pop(host, None)                             # a reused socket may have gone stale: drop and retry once
+        if conn is None:
+            conn = http_class(host, timeout=req.timeout, **http_conn_args)
+            conn.set_debuglevel(self._debuglevel)
+            pool[host] = conn
+        else:
+            conn.timeout = req.timeout
+            if conn.sock is not None:                       # bound send + header wait like a connect phase
                 try:
-                    conn.close()
+                    conn.sock.settimeout(req.timeout if req.timeout else None)
                 except Exception:
                     pass
-                conn = None
-                if attempt:
-                    raise urllib.error.URLError(exc) from exc
+        if tunnel is not None:
+            conn.set_tunnel(tunnel[0], headers=tunnel[1])
+        try:
+            conn.request(req.get_method(), req.selector, req.data, headers,
+                         encode_chunked=req.has_header("Transfer-encoding"))
+            resp = conn.getresponse()
+        except (OSError, http.client.HTTPException) as exc:
+            # A reused socket may have gone stale (the server closed it). Drop it so the next attempt
+            # opens a fresh connection, and let netpolicy's own retry (its urlopen) drive the retry:
+            # an extra retry here would double-count against netpolicy's connection budget.
+            pool.pop(host, None)
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise urllib.error.URLError(exc) from exc
         resp.url = req.get_full_url()
         resp.msg = resp.reason
         return _ReuseResponse(resp, conn, host, pool)
