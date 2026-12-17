@@ -86,7 +86,7 @@ class RuleWithAnInstalledEngine(unittest.TestCase):
     def test_the_reader_of_the_main_route_runs_on_the_cpu_on_intel(self):
         self.assertEqual(F.main_reader_kind("sycl"), "cpu")
         self.assertEqual(F.main_reader_kind("cuda"), "gpu")
-        self.assertEqual(F.main_reader_kind("hip"), "gpu")
+        self.assertEqual(F.main_reader_kind("hip"), "cpu")              # 0.2.34 X3: AMD reads on the CPU on the main route (test_amd_main_cpu_reader)
         self.assertEqual(F.main_reader_kind(None), "gpu")
 
     def test_the_update_hint_is_for_amd_only(self):
