@@ -38,7 +38,7 @@ def engine(version):
 class Rows(unittest.TestCase):
     def test_the_four_are_appended_last_and_are_gsq_rco_builds(self):
         self.assertEqual(F.KQ_BUILDS, KQ)
-        self.assertEqual(F.GGUF_BUILDS[-4:], KQ)
+        self.assertEqual(F.GGUF_BUILDS[-5:-1], KQ)          # Huihui's UD-Q4_K_XL-abliterated is appended after them
         self.assertEqual(F.GSQ_BUILDS[-4:], KQ)
         self.assertEqual(qwen4_fit.GGUF_QUANT_NAMES, F.GGUF_BUILDS)
         for b in KQ:

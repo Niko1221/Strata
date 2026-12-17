@@ -29,6 +29,7 @@ GSQ_OLD = tuple(b for b in GSQ if b != "GSQ-RCO-Q2_K_XL")          # the three G
 UKIS = ("UkisAI-GSQ-RCO-IQ2_S", "UkisAI-GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-IQ3_XXS", "UkisAI-GSQ-RCO-IQ3_S")                # UkisAI's Swift builds on ISTA's allocation (#9455); the Q2_K_XL one is Intel Arc only like ISTA's
 UKIS_OLD = tuple(b for b in UKIS if not b.endswith("Q2_K_XL"))
 KQ = ("GSQ-RCO-Q3_K_XXS", "GSQ-RCO-Q3_K", "GSQ-RCO-Q3_K_XL", "GSQ-RCO-Q4_K_S")                # ISTA-DASLab's kquants (0.2.32), appended last; never offered while their repo is not public (test_qwen4_kquants.py)
+HUI = ("UD-Q4_K_XL-abliterated",)                # Huihui's abliterated UD-Q4_K_XL, appended after the kquants: an Unsloth-layout build, NOT a GSQ one (no engine gate, offered where UD-Q4_K_XL is; app 0.2.34)
 ABL = ("GSQ-RCO-IQ3_XXS-abliterated", "GSQ-RCO-IQ2_S-abliterated")                # SC117's abliterated GSQ-RCO files, appended after ISTA's four: GSQ builds too (same engine rule, same backends)
 HEX64, HEX40 = re.compile(r"^[0-9a-f]{64}$"), re.compile(r"^[0-9a-f]{40}$")
 
@@ -56,12 +57,12 @@ def engine(version):
 
 class Rows(unittest.TestCase):
     def test_the_builds_are_appended_after_the_six_and_nothing_before_them_moved(self):
-        self.assertEqual(F.GGUF_BUILDS, UD + GSQ + ABL + UKIS + KQ)
+        self.assertEqual(F.GGUF_BUILDS, UD + GSQ + ABL + UKIS + KQ + HUI)
         self.assertEqual(F.GSQ_BUILDS, GSQ + ABL + UKIS + KQ)
         self.assertEqual(F.UKIS_BUILDS, UKIS)
         self.assertEqual(F.ABL_BUILDS, ABL)
         self.assertEqual((F.GGUF_BUILD, F.DEFAULT_BUILD), ("UD-Q4_K_XL", "Compact"))
-        self.assertEqual(F.ALL_BUILDS, F.BUILDS + UD + GSQ + ABL + UKIS + KQ)
+        self.assertEqual(F.ALL_BUILDS, F.BUILDS + UD + GSQ + ABL + UKIS + KQ + HUI)
         self.assertEqual(qwen4_fit.GGUF_QUANT_NAMES, F.GGUF_BUILDS)
 
     def test_every_row_is_pinned(self):
@@ -162,14 +163,14 @@ class Offering(unittest.TestCase):
             with engine(version):
                 kq = F.KQ_BUILDS if version in (None, "0.2.0") else ()                     # the kquants (public) need engine 0.1.81
                 for be in ("cuda", "hip", None):
-                    self.assertEqual(F.offered_builds(be), F.BUILDS + UD + GSQ_OLD + ABL + UKIS_OLD + kq, (version, be))
+                    self.assertEqual(F.offered_builds(be), F.BUILDS + UD + GSQ_OLD + ABL + UKIS_OLD + kq + HUI, (version, be))
                     self.assertIsNone(F.gsq_hidden("GSQ-RCO-IQ2_S", be))
 
     def test_the_released_engines_do_not_have_the_kernels_so_the_builds_are_hidden_and_the_rest_is_what_it_was(self):
         for version in ("0.1.74", "0.1.75", "0.1.75.2"):
             with engine(version):
                 for be in ("cuda", "hip"):
-                    self.assertEqual(F.offered_builds(be), F.BUILDS + UD, (version, be))
+                    self.assertEqual(F.offered_builds(be), F.BUILDS + UD + HUI, (version, be))          # Huihui's UD build has no engine gate, like Unsloth's
                     why = F.gsq_hidden("GSQ-RCO-IQ3_XXS", be)
                     self.assertIn("needs engine 0.1.76", why)
                     self.assertEqual(why, "This build needs engine 0.1.76 or newer; update Strata first")          # F.ENGINE_TOO_OLD: the same line in the list and in setup
@@ -177,12 +178,12 @@ class Offering(unittest.TestCase):
     def test_mac_never_offers_them_and_intel_arc_offers_them_from_0_1_76(self):
         # one engine (owner 2026-12-14, 0.2.32): Intel Arc also lists the .strata tiers (they run on `strata`), after the GGUF builds
         with engine("0.1.74"):
-            self.assertEqual(F.offered_builds("sycl"), UD + F.BUILDS)
-            self.assertEqual(F.offered_builds("metal"), F.BUILDS + tuple(g for g in UD if g not in F.METAL_NEW_ENGINE_QUANTS))
+            self.assertEqual(F.offered_builds("sycl"), UD + HUI + F.BUILDS)
+            self.assertEqual(F.offered_builds("metal"), F.BUILDS + tuple(g for g in UD + HUI if g not in F.METAL_NEW_ENGINE_QUANTS))          # Huihui's UD-Q4_K_XL follows Unsloth's Q4 rule: on the released Mac engine too
         with engine("0.1.74.1"):
-            self.assertEqual(F.offered_builds("metal"), F.BUILDS + UD)
+            self.assertEqual(F.offered_builds("metal"), F.BUILDS + UD + HUI)
         with engine(None):
-            self.assertEqual(F.offered_builds("sycl"), UD + GSQ + ABL + UKIS + F.KQ_BUILDS + F.BUILDS)
+            self.assertEqual(F.offered_builds("sycl"), UD + GSQ + ABL + UKIS + F.KQ_BUILDS + HUI + F.BUILDS)
             self.assertIn("not offered on a Mac", F.gsq_hidden("GSQ-RCO-IQ2_S", "metal"))
             self.assertIsNone(F.gsq_hidden("GSQ-RCO-IQ3_XXS", "sycl"))
 
@@ -221,7 +222,8 @@ class Offering(unittest.TestCase):
                 with mock.patch.dict("os.environ", {"STRATA_APP_VERSION": app}):
                     self.assertIsNone(F.gsq_hidden("GSQ-RCO-IQ3_S", "cuda"), app)
                     old = app.strip().startswith(("0.2.29", "0.2.30"))          # the 0.2.29 and 0.2.30 apps' tables name neither UD-Q4_K_M nor the abliterated builds (0.2.31)
-                    self.assertEqual(F.offered_builds("hip"), F.BUILDS + (UD_029 if old else UD) + GSQ_OLD + (() if old else ABL + UKIS_OLD + F.KQ_BUILDS), app)    # the kquants need app 0.2.32
+                    hui = HUI if app.strip() in ("0.3.0", "") else ()          # Huihui's build: the Terminal (no app) and an app from 0.2.34
+                    self.assertEqual(F.offered_builds("hip"), F.BUILDS + (UD_029 if old else UD) + GSQ_OLD + (() if old else ABL + UKIS_OLD + F.KQ_BUILDS) + hui, app)    # the kquants need app 0.2.32
             with mock.patch.dict("os.environ", {}):
                 os.environ.pop("STRATA_APP_VERSION", None)
                 self.assertIsNone(F.app_too_old("gsq_rco"))

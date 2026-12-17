@@ -506,6 +506,31 @@ strata launch --family qwen4-35b-a3b --model GSQ-RCO-IQ3_XXS-abliterated
 **Measured** by a community tester, not by us (issue #9237, RTX 4080 SUPER, IQ3_XXS, set up as a custom build): refusals on 24 gray-area
 prompts went from 14 to 1 with thinking off, a 45-task quality check scored 135/135 like ISTA's file, and the speed was the same.
 
+### Abliterated (uncensored) UD-Q4_K_XL by Huihui
+
+[huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF](https://huggingface.co/huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF) (Apache-2.0)
+keeps Unsloth's UD quants with fewer refusals in its folder `unsloth/`. Strata offers its UD-Q4_K_XL, the uncensored choice for a 24 GB card.
+We compared its first file with Unsloth's. The header is byte-identical: the metadata, and every tensor's name, type and place in the file.
+We then read three pieces of every tensor (start, middle and end, 64 KiB each) from both files: 87 tensors in layers 3 to 31 differ (the
+expert and shared-expert down projections, and the attention and DeltaNet outputs). In every other tensor, the draft layer `blk.40`
+included, the pieces we read are the same. We did not compare the whole files byte by byte. Its second file (the PLE table) is Unsloth's own,
+with the same hash. So Strata prepares and runs it exactly like Unsloth's UD-Q4_K_XL.
+
+| Build | File | Size |
+| --- | --- | ---: |
+| `UD-Q4_K_XL-abliterated` | `Qwen4-35B-A3B-UD-Q4_K_XL-abliterated-00001-of-00002.gguf` | 24.72 GB |
+
+Huihui publishes the file under Unsloth's name. Strata keeps it as `...-UD-Q4_K_XL-abliterated-...` so that it never replaces Unsloth's file
+in the same folder. The PLE table (11.52 GB) and the picture reader are Unsloth's files, shared with Unsloth's UD-Q4_K_XL: if that build is
+installed, they are not downloaded again. The app lists it as "UD-Q4_K_XL uncensored (Huihui GGUF)" from app 0.2.34; the Terminal has it now.
+Pick it by name; Strata never recommends it by itself:
+
+```sh
+strata launch --family qwen4-35b-a3b --model UD-Q4_K_XL-abliterated
+```
+
+Not measured yet: its speed, how often it refuses, and the quality of its answers.
+
 ## 15. EXACT by default on a Strix Halo and an RX 7900 (the .strata builds)
 
 The Compact, Balanced and Ultra builds (strata-q4-lite, HIP, engine 0.1.76 or newer) start with the engine's EXACT form on two cards. The Control sets the switches in the engine's environment at every start; the engine itself stays opt-in for a bare command line.
