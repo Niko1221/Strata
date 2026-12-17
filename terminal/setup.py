@@ -11740,9 +11740,12 @@ def qwen4_offered(a=None) -> bool:
 def qwen4_have(a, dst: Path) -> bool:
     if not dst.is_file():
         return False
+    pin = qwen4_family.FILES.get(dst.name)
+    if done(dst) and not getattr(a, "gguf_dir", None) and pin and not qwen4_family.size_matches(dst.name, dst.stat().st_size):
+        unmark(dst)                                          # a finish mark does not outlive a wrong size: the file was cut short or replaced after it was checked (QA0234 AMD-c: a truncated Vision.strata kept "already downloaded")
+        return False
     if done(dst) or bool(getattr(a, "gguf_dir", None)):
         return True
-    pin = qwen4_family.FILES.get(dst.name)
     return bool(pin and qwen4_family.size_matches(dst.name, dst.stat().st_size) and not dst.with_name(dst.name + ".part").exists())       # the earlier v2 file of a tier is an install too
 
 

@@ -44,6 +44,25 @@ class OptionalFilesAreChecked(unittest.TestCase):
         self.assertFalse(f.exists(), "the damaged copy is set aside")
         self.assertEqual(got, f)
 
+    def test_a_cut_short_copy_with_its_mark_kept_is_fetched_again(self):
+        """QA0234 AMD-c (boxia re-test): the truncated Vision.strata kept its finish mark; the download step said "already downloaded" and the converter stopped. The mark does not outlive a wrong size."""
+        got, fetched, f = self.run_optional(T.BLOB[:20], mark=True)
+        self.assertEqual(fetched, [F.VISION_FILE])
+        self.assertFalse(setup.done(f), "the stale mark is gone")
+
+    def test_qwen4_have_does_not_trust_a_mark_on_a_wrong_size(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(F.FILES, T.TINY):
+            f = Path(d) / F.VISION_FILE
+            f.write_bytes(T.BLOB)
+            setup.mark(f, "sha256 x")
+            self.assertTrue(setup.qwen4_have(T.ns(), f))
+            f.write_bytes(T.BLOB[:20])
+            self.assertFalse(setup.qwen4_have(T.ns(), f))
+            self.assertFalse(setup.done(f))
+            f.write_bytes(T.BLOB[:20])
+            setup.mark(f, "sha256 x")
+            self.assertTrue(setup.qwen4_have(T.ns(gguf_dir="/mine"), f), "a folder of the person's own files is never judged")
+
     def test_a_right_copy_is_used_and_marked_without_a_fetch(self):
         got, fetched, f = self.run_optional(T.BLOB, mark=False)
         self.assertEqual(fetched, [])
