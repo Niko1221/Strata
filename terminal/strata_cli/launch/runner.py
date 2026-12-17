@@ -4070,6 +4070,12 @@ class Runner:
         if not (missing_stock or drafting.needs_tuned(**want, **sig)):
             return None                                      # a drafter is here: nothing to list
         label = "the DFlash2 drafter"
+        if drafting.is_qwen4_model(want["model_name"], want.get("family")):
+            if not missing_stock:
+                return None
+            # Qwen4-35B-A3B's own drafter (RadixArk, drafting.QWEN4_FILES): 0.79 GB downloaded, packed here and the download removed (drafting_fetch.ensure_qwen4); not the Flash-Next drafter's 1.2 GB
+            disk = (drafting.QWEN4_PACK_BYTES + drafting.QWEN4_CONVERTED_BYTES) / 1e9
+            return {"kind": "dflash2", "label": label, "gb": drafting.QWEN4_DOWNLOAD_GB, "disk_gb": round(disk, 2), "tuned": False, "reads_q4": True, "data_dir": str(want["data_dir"])}
         offered = None
         variant = None
         if drafting.tuned_applies(want["backend"], want["model_name"], want["archs"], **sig):
