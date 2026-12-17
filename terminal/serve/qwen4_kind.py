@@ -736,6 +736,38 @@ def with_verify_async_env(cfg: dict | None, env: dict, *, windows: bool | None =
     return env
 
 
+#: 0.2.34 X3 (R9700-DEC): a Loop (2 steps) start on Windows AMD runs rocBLAS without its hipBLASLt backend.  The Loop adapter's FP32 GEMMs (hipblasSgemm,
+#: engine/src/kernels/cuda/loop_adapter.cu) reach rocBLAS's hipBLASLt route, whose solution lookup faults in the Windows package's libtensilelite-host.dll
+#: (0xC0000005 at the first prompt of 1,314 tokens or more; R9700, engine 0.1.84 rx9070, Compact).  With ROCBLAS_USE_HIPBLASLT=0 the same start answered prompts of
+#: 1.3K to 22.7K tokens; its prompt reads at about a third of the speed without Loop (a faster path, the adapter's own kernels on HIP, is an engine item).  Only Loop-on
+#: starts get it; a value of the person's (the environment or the run config's env, 1 included) wins.
+LOOP_HIPBLASLT_ENV = "ROCBLAS_USE_HIPBLASLT"
+LOOP_HIPBLASLT_NOTE = ("Loop (2 steps) on an AMD card under Windows runs the GPU math library without hipBLASLt (ROCBLAS_USE_HIPBLASLT=0), because long prompts "
+                       "stopped the engine otherwise; with Loop on, prompts are read more slowly")
+
+
+def loop_on_in_start(cfg: dict | None, args: list) -> bool:
+    """Does this Qwen4 start run Loop (2 steps)?  As extra_args decides it: the config's Loop key (the one switch: without it no Loop flag reaches the engine, whoever wrote
+    it) with Loop ready for its build and card."""
+    from strata_control import qwen4_family
+    if not (cfg or {}).get(qwen4_family.LOOP_CONFIG_KEY):
+        return False
+    build = qwen4_family.build_of_config(cfg, list(args or []))
+    return bool(build) and qwen4_family.loop_ready(build, (cfg or {}).get("backend") or "cuda")
+
+
+def with_loop_hipblaslt_env(cfg: dict | None, args: list, env: dict, *, windows: bool | None = None, announce: bool = True) -> dict:
+    """`env` with ROCBLAS_USE_HIPBLASLT=0 for a Loop-on Qwen4 start of the HIP engine on Windows (every AMD arch) when nothing names it; any other start: env as it is."""
+    if not is_qwen4(cfg) or LOOP_HIPBLASLT_ENV in env or str((cfg or {}).get("backend") or "").lower() != "hip":
+        return env
+    if not (_is_windows() if windows is None else windows) or not loop_on_in_start(cfg, args):
+        return env
+    env[LOOP_HIPBLASLT_ENV] = "0"
+    if announce:
+        print(f"[strata] Qwen4-35B-A3B: {LOOP_HIPBLASLT_NOTE}", flush=True)
+    return env
+
+
 def _is_windows() -> bool:
     return os.name == "nt"
 
