@@ -602,6 +602,9 @@ ENGINE_FEATURE_MIN = {"parallel": "0.1.75", "ram_reserve": "0.1.75", "context_1m
 #: whose BUILD.json / manifest says "verify_max_t" >= KQP_METAL_MIN_WINDOW (kqp_metal_engine_ready).
 #: kqp_default / kqp_r9700: the engine of 0.2.34 (components 0.1.84) is the first with the KQP switches (int-0234).  The X2 packages are 0.1.84 too, so the version alone does not turn them on: serve/kqp_default.py also needs the
 #: package's BUILD.json "verify_max_t" (128 for NVIDIA and Intel B70; R9700: 64 or no key = the rx9070 package's own W=64, then this version decides).  A newer X4 version number only moves this line.
+#: nv_fast: the per-tier NVIDIA speed defaults (NV_FAST_DEFAULTS) were measured on the engine of 0.2.34 (components 0.1.84); an older engine keeps the released behaviour.
+#: (its own statement, so a branch that adds another key to the table above merges without touching this line)
+ENGINE_FEATURE_MIN["nv_fast"] = "0.1.84"
 #: hip_linux_kv_grow: the engine of 0.2.34 (components 0.1.84) is the first with the Linux HIP elastic K/V grow order; the Control adds --kv-grow on the Linux hip main route (hip_linux_main_kv_grow) only from here on.
 #: rtx30_exact: the engine of 0.2.33 (components 0.1.83) is the first one with the RTX 30 (sm_86) switches (STRATA_RTX30_Q4_EXACT); an older engine ignores the name, so the Control adds it only from here on.
 #: gsq_kq: the kquants (KQ_BUILDS) run on the engine of 0.2.32 (components 0.1.81) or newer: its Q2_K / Q3_K / Q2_0 expert pairs on CUDA, HIP and SYCL are the ones the kquants were tested with (an older engine is not offered them).
@@ -990,6 +993,69 @@ def rtx30_exact_default_env(cfg=None, *, env: dict | None = None, components=Non
         if any(k in have for k in RTX30_EXACT_NAMES):
             return {}
         return dict(RTX30_EXACT_ENV) if rtx30_exact_card(cfg, cards=cards) else {}
+    except Exception:                                        # noqa: BLE001
+        return {}
+
+
+#: FASTER BY DEFAULT where measured (owner, 2026-12-17: "an optimization that is faster with quality within noise and stable goes ON by default"; and only where it helps: per tier, not per card).
+#: One row per (switch, card architecture, builds it was measured on).  The Control sets the switch in the engine's environment for a Qwen4 start of one of those builds on ONE NVIDIA card of that architecture;
+#: every other build, card, split or backend gets nothing, and a name of NV_FAST_NAMES in the environment (the person's shell or the config's env, =0 included) leaves the start alone.
+#:   STRATA_SM120_PERF / sm_120 / Compact: lane FASTSET, RTX 5080, rc-0234 engine 0.1.84, 3 interleaved rounds: prompt 4K +1.7 %, writing +0.2..+6.3 %; 36-probe golden vs BF16 top-1 0.94549 / KL 0.074973
+#:     against 0.94462 / 0.075058 and 0.94444 / 0.074653 for the default run twice (inside the band).  Only on the engine's measured desktop SKUs (strata/core/nv8211.hpp sm120_sku: RTX PRO 6000 / 5090 / 5080):
+#:     on any other 12.0 card (5070, 5070 Ti, 5060, laptops) the engine ignores STRATA_SM120_PERF=1 anyway, so the Control does not set it there and their start environment stays exactly as before.
+#: Row: (switch, architecture, builds, card name words: the card's nvidia-smi name must hold one of them and no "Laptop" / "Mobile"; () = any card of the architecture)
+NV_FAST_DEFAULTS = (
+    ("STRATA_SM120_PERF", "sm_120", ("Compact",), ("RTX 5080", "RTX 5090", "RTX PRO 6000")),
+)
+#: the engine's switches of the #8211 parts (strata/core/nv8211.hpp): any of them set by the person means the Control adds none
+NV_FAST_NAMES = ("STRATA_NV8211", "STRATA_SM120_PERF", "STRATA_SM120_5070", "STRATA_SM120_UNMEASURED", "STRATA_SM121_PERF", "STRATA_SM89_PERF", "STRATA_SM86_PERF")
+
+
+def nv_fast_card(cfg=None, *, cards=None) -> dict | None:
+    """The ONE NVIDIA card a start of this run config uses: {"index", "arch", "name", "mib"}; None for several cards (a split is not measured), no card named while the PC has several, a card nvidia-smi
+    cannot read.  cards: [{"arch": "sm_120", "mib": 16303, "name": "..."}] in nvidia-smi order (tests); None reads nvidia-smi.  Never raises."""
+    try:
+        from strata_control import engine_component as ec
+        present = ec.cuda_cards_present() if cards is None else list(cards)
+        if not present:
+            return None
+        named = ec.cuda_devices_of_config(cfg) if isinstance(cfg, dict) else None
+        if named:
+            if len(named) != 1 or not (0 <= named[0] < len(present)):
+                return None
+            index = named[0]
+        elif len(present) == 1:
+            index = 0
+        else:
+            return None
+        card = present[index]
+        arch = str(card.get("arch") or "")
+        return {"index": index, "arch": arch, "name": str(card.get("name") or ""), "mib": int(card.get("mib") or 0)} if arch else None
+    except Exception:                                        # noqa: BLE001
+        return None
+
+
+def nv_fast_default_env(cfg=None, args=None, *, env: dict | None = None, components=None, cards=None) -> dict[str, str]:
+    """{switch: "1"} of the NV_FAST_DEFAULTS row that matches this Qwen4 start (its build and its one NVIDIA card's architecture) with an engine that has it (ENGINE_FEATURE_MIN["nv_fast"]); {} everywhere else.
+    env is the environment the start already has: a name of NV_FAST_NAMES in it, whatever its value, is the person's choice and nothing is added.  Never raises."""
+    try:
+        if str((cfg or {}).get("backend") or "cuda").strip().lower() != "cuda" or not engine_has("nv_fast", components):
+            return {}
+        have = os.environ if env is None else env
+        if any(k in have for k in NV_FAST_NAMES):
+            return {}
+        # a K-quant parallel switch in force (STRATA_KQP_*, any value but empty / 0): the two were not measured together, so nothing is added (KQP-TAKE keeps the mirror guard)
+        if any(str(k).startswith("STRATA_KQP_") and str(v).strip() not in ("", "0") for k, v in have.items()):
+            return {}
+        build = build_of_config(cfg, args)
+        card = nv_fast_card(cfg, cards=cards)
+        if not build or not card:
+            return {}
+        cname = card["name"].lower()
+
+        def named(words):
+            return not words or (any(w.lower() in cname for w in words) and "laptop" not in cname and "mobile" not in cname)
+        return {name: "1" for name, arch, builds, words in NV_FAST_DEFAULTS if arch == card["arch"] and build in builds and named(words)}
     except Exception:                                        # noqa: BLE001
         return {}
 

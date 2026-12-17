@@ -4477,6 +4477,7 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
             qwen4_kind.with_kqp_metal_env(cfg, [], env, announce="kqp_metal" not in _KQP_METAL_SAID)    # a Mac, an engine with STRATA_KQP_METAL and a wide window: on (the person's value, 0 too, wins); said once
             _KQP_METAL_SAID.add("kqp_metal")
             kqp_metal_coalesce(env)                          # ... and its joint multi-slot prefill in this server
+        qwen4_kind.with_nv_fast_env(cfg, user_args.merge(list(cfg.get("args") or []), user_args.capture(cfg)), env)          # a build + one NVIDIA card measured faster with the same quality (qwen4_family.NV_FAST_DEFAULTS; a #8211 name of the person's, =0 too, wins)
     # #6497: honor an explicit CPU thread cap (`--pool-workers N` or `threads`) in OpenMP/BLAS runtimes too unless
     # the user already set OMP_NUM_THREADS explicitly.
     pw = _configured_pool_workers(cfg)

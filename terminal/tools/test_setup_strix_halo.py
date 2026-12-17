@@ -568,6 +568,52 @@ class IgpuTextIsArchExact(unittest.TestCase):
         self.assertIn("890M", strix_pt)
         self.assertNotIn("gfx1151", strix_pt)
 
+    def test_gfx1150_windows_engine_line_follows_the_package(self):
+        """QA34-890-01: the "build one yourself, experimental" line only when the PC's verified feed has no Windows package for gfx1150."""
+        g = self.gpu("gfx1150", "AMD Radeon 890M Graphics")
+        with mock.patch.object(setup, "WIN", True):
+            for pkg in ("installed", "feed", "unknown"):
+                with mock.patch.object(setup, "gfx1150_windows_package", return_value=pkg):
+                    text = chr(10).join(setup.igpu_notes(g, 64.0))
+                self.assertIn("hip-strixpoint", text, pkg)
+                for bad in ("no ready-made engine", "build_windows.bat", "experimental", "unvalidated"):
+                    self.assertNotIn(bad, text, pkg)
+            with mock.patch.object(setup, "gfx1150_windows_package", return_value="none"):
+                text = chr(10).join(setup.igpu_notes(g, 64.0))
+            self.assertIn("Windows has no ready-made engine for gfx1150", text)
+            self.assertIn("STRATA_EXPERIMENTAL_GFX1150=1", text)
+        with mock.patch.object(setup, "WIN", False):
+            text = chr(10).join(setup.igpu_notes(g, 64.0))
+        self.assertIn("compiled here for gfx1150", text)
+        self.assertNotIn("hip-strixpoint", text)
+
+    def test_gfx1150_windows_package_reads_components_and_cached_feed(self):
+        from types import SimpleNamespace
+        from strata_control import feed_models
+
+        def row(platform, backend, archs):
+            return SimpleNamespace(platform=platform, backend=backend, archs=tuple(archs))
+
+        with tempfile.TemporaryDirectory() as d:
+            comp = Path(d)
+            with mock.patch.object(feed_models, "cached_feed", return_value=None):
+                self.assertEqual(setup.gfx1150_windows_package(comp), "unknown")
+            rdna3 = SimpleNamespace(engine=(row("windows-x86_64", "hip", ["gfx1100", "gfx1101", "gfx1102", "gfx1151"]),), shape_engines=())
+            with mock.patch.object(feed_models, "cached_feed", return_value=rdna3):
+                self.assertEqual(setup.gfx1150_windows_package(comp), "none")
+            sp = SimpleNamespace(engine=rdna3.engine, shape_engines=(row("windows-x86_64", "hip", ["gfx1150"]),))
+            with mock.patch.object(feed_models, "cached_feed", return_value=sp):
+                self.assertEqual(setup.gfx1150_windows_package(comp), "feed")
+            linux = SimpleNamespace(engine=(row("linux-x86_64", "hip", ["gfx1150", "gfx1151"]),), shape_engines=())
+            with mock.patch.object(feed_models, "cached_feed", return_value=linux):
+                self.assertEqual(setup.gfx1150_windows_package(comp), "none")
+            pkg = comp / "shapes" / "q4_lite" / "engine" / "0.1.84-windows-x86_64-hip-strixpoint"
+            pkg.mkdir(parents=True)
+            (pkg / "engine-component.json").write_text(json.dumps({"name": "strata-q4-lite", "version": "0.1.84", "platform": "windows-x86_64",
+                                                                   "backend": "hip", "variant": "strixpoint", "archs": ["gfx1150"]}), encoding="utf-8")
+            with mock.patch.object(feed_models, "cached_feed", return_value=rdna3):
+                self.assertEqual(setup.gfx1150_windows_package(comp), "installed")
+
     def test_no_strix_halo_model_recommendation_for_gfx1103(self):
         g = self.gpu("gfx1103", "AMD Radeon 780M Graphics")
         self.assertFalse(setup.strix_halo_recommends(g, 128.0))

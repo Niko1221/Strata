@@ -82713,7 +82713,7 @@
    "last_date": "2026-12-16",
    "status": "rollback",
    "owner": "core/nv8211",
-   "note": "0 = compute capability 12.0 turns off the released sm_120 bundle of nv_defaults (as in 0.1.75.1: this is NOT the 0.1.75.1 path, which keeps the bundle on) and keeps the #8211 parts off. 1 =1 also turns on the #8211 parts (engine/include/strata/core/nv8211.hpp, opt-in) on the measured desktop RTX PRO 6000 Blackwell / RTX 5090 / RTX 5080 (other 12.0 cards: STRATA_SM120_5070 / STRATA_SM120_UNMEASURED); =0 keeps them off even with STRATA_NV8211=1. REVIEW-NV 2026-12-07.",
+   "note": "0 = compute capability 12.0 turns off the released sm_120 bundle of nv_defaults (as in 0.1.75.1: this is NOT the 0.1.75.1 path, which keeps the bundle on) and keeps the #8211 parts off. 1 =1 also turns on the #8211 parts (engine/include/strata/core/nv8211.hpp, opt-in) on the measured desktop RTX PRO 6000 Blackwell / RTX 5090 / RTX 5080 (other 12.0 cards: STRATA_SM120_5070 / STRATA_SM120_UNMEASURED); =0 keeps them off even with STRATA_NV8211=1. REVIEW-NV 2026-12-07. Control 0.2.34 (FASTSET, owner 2026-12-17): =1 is set in the engine environment for a Qwen4 Compact start on one sm_120 card (strata_control/qwen4_family.py NV_FAST_DEFAULTS; RTX 5080: prompt +1.7 %, writing +0..6 %, 36-probe golden inside the default's band); a STRATA_SM120_PERF / #8211 name of the person's wins.",
    "retire_after": "",
    "retired_in": ""
   },

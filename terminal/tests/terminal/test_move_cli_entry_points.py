@@ -101,6 +101,38 @@ class StrataServe(Base):
             self.assertEqual(cli.main(["serve", "--config", str(self.path), "--plan", "--output", "json"]), 0)
         self.assertEqual(self.moves, [self.path])
 
+    def serve_plan(self, output):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = cli.main(["serve", "--config", str(self.path), "--plan", "--output", output])
+        self.assertEqual(rc, 0, out.getvalue() + err.getvalue())
+        return out.getvalue(), err.getvalue()
+
+    def test_text_mode_says_the_move_before_the_work_and_when_it_is_done(self):
+        """X3 Strix recheck: `strata serve` in text mode said nothing during the ~2 minutes of the move.  The lines are printed as they happen, the
+        preparing line before the conversion starts."""
+        real = route_move_cmd.run_move.side_effect
+        err = io.StringIO()
+        say_at_work = []
+
+        def run_move(path, on_event):
+            say_at_work.append(err.getvalue())                                                 # what the person had seen when the conversion began
+            return real(path, on_event)
+        with mock.patch.object(route_move_cmd, "run_move", side_effect=run_move), contextlib.redirect_stderr(err), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main(["serve", "--config", str(self.path), "--plan", "--output", "human"]), 0)
+        self.assertEqual(len(say_at_work), 1)
+        self.assertIn("Preparing the model for the faster engine", say_at_work[0])            # said BEFORE the conversion
+        self.assertIn("moved to the main engine", err.getvalue())                             # and when it is done
+        _, err2 = self.serve_plan("human")
+        self.assertNotIn("Preparing the model", err2)                                         # the second start: nothing moved, nothing said
+
+    def test_machine_output_keeps_stdout_for_json_and_says_the_move_on_stderr(self):
+        out, err = self.serve_plan("json")
+        plan = json.loads(out)["plan"]                                                        # stdout is the JSON alone
+        self.assertIn("Preparing the model for the faster engine", err)
+        self.assertTrue(any("Preparing the model for the faster engine" in n for n in plan["notes"]))   # and the plan still carries it
+
     def test_a_move_that_does_not_happen_stops_with_its_line_and_changes_nothing(self):
         before = self.path.read_bytes()
         with mock.patch.object(route_move_cmd, "run_move", return_value={"needed": True, "moved": False, "failed": True, "note": "Free 9 GB on C:."}):
