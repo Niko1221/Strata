@@ -77,6 +77,8 @@ public:
     /// run again - with a smaller chunk when the first one did not fit.  The stage range (`set_stage`) and the
     /// callbacks stay.  The device `init` ran on must be current.
     void reset();
+    /// Redirect the prompt compute stream (and optional dequant side stream) between idle runs (#8962).
+    void set_compute_stream(void* stream, void* side_stream = nullptr);
 
     /// `host_res`: the static residency table (n_layers x n_expert, slot or -1) or null; `cache` its slots.
     /// `borrow`/`borrow_bytes`: device memory to carve every buffer from (the top slots of the expert cache,
@@ -92,6 +94,16 @@ public:
     /// (loan_rules.hpp: a lent layout is sized for its segment's own short last chunk, not for floor - 1); -1: floor - 1.
     bool relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err, int64_t tail = -1);
     int64_t chunk() const;
+#ifdef STRATA_RTX30_CUDA
+    int64_t chunk_max() const;
+    /// Opt-in RTX 30 (STRATA_RTX30_Q4=1) spilling-card layer-major prefill auto mode (off by default).
+    static void set_rtx30_lm_auto(bool on);
+    static bool rtx30_lm_auto();
+    /// Extra device bytes needed for layer-major super-chunk `S` (matching lm_prepare::dev_bytes + slack).
+    static uint64_t lm_device_bytes(int64_t S, int64_t T, bool r_dev, bool fused_act = true);
+    /// True if current borrowed tail can hold layer-major buffers for `S` tokens with R in VRAM.
+    bool lm_borrow_fits(int64_t S, int64_t T) const;
+#endif  // STRATA_RTX30_CUDA
     /// The tail the layout in place was carved with (-1: the default, floor - 1), and the MMQ tokens a chunk below the
     /// floor may bring into it (a layout that is not fused takes any chunk it has: INT64_MAX).
     int64_t layout_tail() const;
@@ -249,6 +261,9 @@ public:
     void set_taps(const std::vector<int>& layers, int64_t first_pos, int64_t cap_rows, bool block_input = false) {
         tap_layers_ = layers; tap_first_ = first_pos; tap_cap_ = cap_rows; tap_block_ = block_input;
     }
+    /// R9700 QSA-sparse drafter: also tap strided prompt landmarks in [0, end_pos) at every `stride`-th token.
+    void set_landmark_taps(int64_t end_pos, int stride) { tap_land_end_ = end_pos; tap_land_stride_ = stride; }
+    std::function<bool(const float* taps, int64_t rows, int64_t pos0, int stride, std::string& err)> on_landmark_taps;
     void clear_taps();
     /// Allocate the staging now (serve: so a request never fails on it): `cap_rows` rows of `layers` x `n_embd` floats.  False: the card has no room.
     bool reserve_taps(const std::vector<int>& layers, int64_t cap_rows, int64_t n_embd, std::string& err, bool block_input = false);
@@ -403,6 +418,10 @@ private:
     std::vector<int> tap_local_;                  ///< the tapped layers this stage runs (run)
     int64_t tap_first_ = 0, tap_cap_ = 0;
     float* tap_dev_ = nullptr;
+    int64_t tap_land_end_ = 0;
+    int tap_land_stride_ = 0;
+    float* tap_land_dev_ = nullptr;
+    int64_t tap_land_cap_ = 0;
     Prefill* next_ = nullptr;
     Prefill* helper_ = nullptr;         ///< set_stage_helper
     bool single_chunk_ = false;         ///< a later stage: the prompt is one chunk (set by the stage before)

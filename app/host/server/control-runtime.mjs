@@ -191,6 +191,8 @@ export function runCli(control, args, { env = process.env, timeoutMs = 60_000, s
   });
 }
 
+/** The most time the one-time move of a model to the main engine may take (the conversion of the biggest tier on a slow disk): its own limit, never the 300 s an engine start waits. */
+export const MOVE_TIMEOUT_MS = 60 * 60_000;
 /** Control's exit 7 means two things: an engine is serving, or another update holds the update lock (strata_control/updater.py update_lock). The lock is told by its text. */
 export const UPDATE_LOCK_HELD = /another update is already running/i;
 const failure = (result, fallback) => {
@@ -475,6 +477,37 @@ export function createControl({ control = findControl(), env = process.env, run 
       const result = await call(['drafting', 'refresh', '--config', configPath, '--output', 'jsonl'], { timeoutMs: 3 * 3600_000, acquire: true, onLine: onEvent ?? (() => {}), signal });
       if (result.json?.ok) return result.json;
       throw Object.assign(new ControlError(result.json?.error?.message ?? (result.stderr.split(/\r?\n/).filter(Boolean).pop() || 'The draft layer could not be updated.'), { exitCode: result.code, output: result.json }), { code: 'refresh_failed' });
+    },
+    /**
+     * An installed Qwen4-35B-A3B Compact or Balanced that is still the v2 file is offered the v3 file (`strata models update --check`): resolves { name, from, to, old_bytes, new_bytes, converted } or null (nothing to update,
+     * an older Control without the command, or any failure: no offer). The v2 file is a valid install; nothing changes or downloads here.
+     */
+    async modelUpdateAvailable({ configPath } = {}) {
+      try {
+        const result = await call(['models', 'update', '--config', configPath, '--check', '--output', 'json'], { timeoutMs: 30_000 });
+        return result.json?.ok === true ? (result.json.update ?? null) : null;
+      } catch { return null; }
+    },
+    /**
+     * The v2 -> v3 update of that model (`strata models update`): the new file is downloaded beside the old one, checked, swapped in, the main-route conversion made again for it, and only then the old file is deleted; any failure
+     * leaves the old file running (a result with updated false and the reason in `note`, not an error). `onEvent` gets {event: 'progress', step, done, total} and {event: 'line', text}. An abort (the person's Stop) rejects;
+     * the half-way state is put back at the next call. Resolves { updated, needed, failed, rebuilt, route_changed, note }.
+     */
+    async modelUpdate({ configPath, onEvent = null, signal = null } = {}) {
+      const result = await call(['models', 'update', '--config', configPath, '--output', 'jsonl'], { timeoutMs: 3 * 3600_000, acquire: true, onLine: onEvent ?? (() => {}), signal });
+      if (result.json?.ok) return result.json;
+      throw Object.assign(new ControlError(result.json?.error?.message ?? (result.stderr.split(/\r?\n/).filter(Boolean).pop() || 'The model could not be updated.'), { exitCode: result.code, output: result.json }), { code: 'update_failed' });
+    },
+    /**
+     * The one-time move of an installed Qwen4-35B-A3B .strata model from strata-q4-lite to the main engine (`strata models move-to-main`, owner 2026-12-14: one engine): the model is prepared once from the files that are on this PC
+     * (nothing is downloaded: Control forbids it for the whole move), then its run config is written whole. The call has its OWN time limit (MOVE_TIMEOUT_MS), not the engine start's 300 s. `onEvent` gets {event: 'line', text}
+     * and {event: 'progress', step, done, total}. Resolves { moved, needed, failed, reason, note, minutes, seconds }: a move that did not happen (short disk, a conversion that failed) is moved false with the reason in `note`,
+     * not an error, and the run config is as it was. An abort (the person's Stop) rejects; the half-way work is redone by the next call.
+     */
+    async moveToMain({ configPath, onEvent = null, signal = null } = {}) {
+      const result = await call(['models', 'move-to-main', '--config', configPath, '--output', 'jsonl'], { timeoutMs: MOVE_TIMEOUT_MS, onLine: onEvent ?? (() => {}), signal });
+      if (result.json?.ok) return result.json;
+      throw Object.assign(new ControlError(result.json?.error?.message ?? (result.stderr.split(/\r?\n/).filter(Boolean).pop() || 'The model could not be prepared for the faster engine.'), { exitCode: result.code, output: result.json }), { code: 'move_failed' });
     },
     /** Fetch and pack the drafter when the choice would use it and it is not here (`strata drafting fetch --if-needed`); `onEvent` gets {step, done, total}. */
     async draftingFetch({ configPath, mode = null, noSplit = false, unloading = false, throttle = false, onEvent = null, signal = null } = {}) {
