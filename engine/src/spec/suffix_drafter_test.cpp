@@ -885,6 +885,180 @@ void unit_tests() {
             check(exact, "Stage 3A LineNumPieceScanner decodes GPT-2 âĨĴ arrow pieces and triggers line_sam");
         }
     }
+    // Sparse vs dense reset parity: multi-round append -> propose -> reset matches a fresh drafter bit-for-bit,
+    // across v2=true/false, sparse (<12.5%) vs dense (>=12.5%) fallback, duplicate-trigram churn, and SAM -> hash fallback.
+    {
+        const bool saved_v2 = SuffixDrafter::v2_default();
+        const bool saved_sam = SuffixDrafter::sam_default();
+        auto check_parity = [](SuffixDrafter& reused, const std::vector<int32_t>& seq, size_t cap, const char* label) {
+            SuffixDrafter fresh(3, 32, cap);
+            reused.append(seq.data(), seq.size());
+            fresh.append(seq.data(), seq.size());
+            int32_t out_r[32] = {}, out_f[32] = {};
+            const int kr = reused.propose(16, out_r);
+            const int kf = fresh.propose(16, out_f);
+            bool same = (kr == kf && reused.last_match() == fresh.last_match() && reused.last_source() == fresh.last_source());
+            for (int i = 0; same && i < kr; ++i) {
+                if (out_r[i] != out_f[i]) same = false;
+            }
+            check(same, label);
+        };
+
+        for (bool v2_mode : {true, false}) {
+            SuffixDrafter::set_sam_default(false);
+            SuffixDrafter::set_v2_default(v2_mode);
+
+            // (a) Sparse rounds (<12.5% load on 4096-token / 8192-slot tables) + stale-slot leak check
+            SuffixDrafter sparse(3, 32, 4096);
+            std::vector<std::vector<int32_t>> rounds;
+            for (int r = 0; r < 4; ++r) {
+                std::vector<int32_t> seq;
+                const int32_t base = 1000 + r * 500;
+                for (int i = 0; i < 200; ++i) seq.push_back(base + i);
+                for (int i = 20; i < 28; ++i) seq.push_back(base + i);
+                rounds.push_back(seq);
+                check_parity(sparse, seq, 4096, v2_mode ? "sparse reset parity (v2=true)" : "sparse reset parity (v2=false)");
+                sparse.reset();
+                check(sparse.occupied_slots() == 0,
+                      v2_mode ? "sparse reset leaves 0 occupied slots (v2=true)" : "sparse reset leaves 0 occupied slots (v2=false)");
+                // Probing the previous round's suffix after reset must produce no stale hit
+                std::vector<int32_t> probe(seq.begin() + 20, seq.begin() + 28);
+                sparse.append(probe.data(), probe.size());
+                int32_t out[16] = {};
+                check(sparse.propose(16, out) == 0,
+                      v2_mode ? "sparse reset leaks no stale slots (v2=true)" : "sparse reset leaks no stale slots (v2=false)");
+                sparse.reset();
+                check(sparse.occupied_slots() == 0,
+                      v2_mode ? "post-probe sparse reset leaves 0 occupied slots (v2=true)" : "post-probe sparse reset leaves 0 occupied slots (v2=false)");
+            }
+
+            // (b) Dense fallback (>=12.5% load on 512-token / 1024-slot tables) then return to sparse
+            SuffixDrafter dense(3, 32, 512);
+            std::vector<int32_t> heavy;
+            heavy.reserve(420);
+            for (int i = 0; i < 400; ++i) heavy.push_back(5000 + i);
+            for (int i = 50; i < 58; ++i) heavy.push_back(5000 + i);
+            check_parity(dense, heavy, 512, v2_mode ? "dense round parity (v2=true)" : "dense round parity (v2=false)");
+            dense.reset();
+            check(dense.occupied_slots() == 0,
+                  v2_mode ? "dense reset leaves 0 occupied slots (v2=true)" : "dense reset leaves 0 occupied slots (v2=false)");
+            std::vector<int32_t> heavy_probe(heavy.begin() + 50, heavy.begin() + 58);
+            dense.append(heavy_probe.data(), heavy_probe.size());
+            int32_t out[16] = {};
+            check(dense.propose(16, out) == 0,
+                  v2_mode ? "dense reset leaks no stale slots (v2=true)" : "dense reset leaks no stale slots (v2=false)");
+            dense.reset();
+            check(dense.occupied_slots() == 0,
+                  v2_mode ? "post-probe dense reset leaves 0 occupied slots (v2=true)" : "post-probe dense reset leaves 0 occupied slots (v2=false)");
+            std::vector<int32_t> light;
+            for (int i = 0; i < 60; ++i) light.push_back(9000 + i);
+            for (int i = 10; i < 16; ++i) light.push_back(9000 + i);
+            check_parity(dense, light, 512,
+                         v2_mode ? "sparse round after dense reset parity (v2=true)" : "sparse round after dense reset parity (v2=false)");
+            dense.reset();
+            check(dense.occupied_slots() == 0,
+                  v2_mode ? "sparse-after-dense reset leaves 0 occupied slots (v2=true)" : "sparse-after-dense reset leaves 0 occupied slots (v2=false)");
+
+            // (c) Duplicate-trigram/6-gram churn (repeated updates to same slot must not leak after reset)
+            std::vector<int32_t> churn;
+            for (int rep = 0; rep < 32; ++rep) {
+                for (int t = 0; t < 8; ++t) churn.push_back(7700 + t);
+                churn.push_back(8800 + rep);
+            }
+            for (int t = 0; t < 6; ++t) churn.push_back(7700 + t);
+            check_parity(sparse, churn, 4096, v2_mode ? "duplicate-key churn parity (v2=true)" : "duplicate-key churn parity (v2=false)");
+            sparse.reset();
+            check(sparse.occupied_slots() == 0,
+                  v2_mode ? "churn reset leaves 0 occupied slots (v2=true)" : "churn reset leaves 0 occupied slots (v2=false)");
+            std::vector<int32_t> churn_probe = {7700, 7701, 7702, 7703, 7704, 7705};
+            sparse.append(churn_probe.data(), churn_probe.size());
+            check(sparse.propose(16, out) == 0,
+                  v2_mode ? "duplicate-key churn reset leaks no stale slots (v2=true)" : "duplicate-key churn reset leaks no stale slots (v2=false)");
+            sparse.reset();
+            check(sparse.occupied_slots() == 0,
+                  v2_mode ? "post-churn-probe reset leaves 0 occupied slots (v2=true)" : "post-churn-probe reset leaves 0 occupied slots (v2=false)");
+
+            // (d) Overlapping-history parity: round 2 has a longer history so any stale round-1 position falls strictly
+            // inside round 2's length (catching stale table6_/table_ slots even via propose() alone).
+            {
+                SuffixDrafter ov(3, 32, 4096);
+                std::vector<int32_t> r1;
+                for (int i = 0; i < 40; ++i) r1.push_back(12000 + i);
+                // Put 6-gram {100,101,102,103,104,105} ending at index 45 in round 1
+                const int32_t g6[6] = {100, 101, 102, 103, 104, 105};
+                r1.insert(r1.end(), g6, g6 + 6);
+                r1.push_back(999);
+                ov.append(r1.data(), r1.size());
+                ov.reset();
+                check(ov.occupied_slots() == 0,
+                      v2_mode ? "overlapping round-1 reset leaves 0 occupied slots (v2=true)"
+                              : "overlapping round-1 reset leaves 0 occupied slots (v2=false)");
+                // Round 2 puts a 5-token suffix match {900,101,102,103,104,105} at the SAME index 45 (followed by 999),
+                // then repeats {103,104,105} WAYS+1 times so table_ evicts index 45, then ends with g6.
+                // A stale table6_[g6] entry pointing at 45 would match 5 tokens and propose 999 instead of fresh's 200.
+                std::vector<int32_t> r2;
+                for (int i = 0; i < 40; ++i) r2.push_back(15000 + i);
+                const int32_t near_g6[6] = {900, 101, 102, 103, 104, 105};
+                r2.insert(r2.end(), near_g6, near_g6 + 6);
+                r2.push_back(999);
+                for (int rep = 0; rep < SuffixDrafter::WAYS + 2; ++rep) {
+                    r2.push_back(16000 + rep * 4);
+                    r2.push_back(103);
+                    r2.push_back(104);
+                    r2.push_back(105);
+                    r2.push_back(200);
+                }
+                r2.push_back(17000);
+                r2.insert(r2.end(), g6, g6 + 6);
+                SuffixDrafter fresh_ov(3, 32, 4096);
+                ov.append(r2.data(), r2.size());
+                fresh_ov.append(r2.data(), r2.size());
+                int32_t out_o[16] = {}, out_f[16] = {};
+                const int ko = ov.propose(16, out_o);
+                const int kf = fresh_ov.propose(16, out_f);
+                bool same = (ko == kf && ov.last_match() == fresh_ov.last_match() && ov.last_source() == fresh_ov.last_source());
+                for (int j = 0; same && j < ko; ++j) if (out_o[j] != out_f[j]) same = false;
+                check(same, v2_mode ? "overlapping-history propose parity (v2=true)" : "overlapping-history propose parity (v2=false)");
+                ov.reset();
+                check(ov.occupied_slots() == 0,
+                      v2_mode ? "overlapping round-2 reset leaves 0 occupied slots (v2=true)"
+                              : "overlapping round-2 reset leaves 0 occupied slots (v2=false)");
+            }
+        }
+
+        // (e) SAM -> hash fallback transition populates touched lists so subsequent reset() clears all migrated slots
+        SuffixDrafter::set_v2_default(true);
+        SuffixDrafter::set_sam_default(true);
+        {
+            SuffixDrafter sam_to_hash(3, 32, 4096);
+            std::vector<int32_t> seq;
+            for (int i = 0; i < 180; ++i) seq.push_back(3000 + i);
+            for (int i = 40; i < 48; ++i) seq.push_back(3000 + i);
+            sam_to_hash.append(seq.data(), seq.size());
+            sam_to_hash.set_sam_mode(false);
+            check(sam_to_hash.occupied_slots() > 0, "set_sam_mode(false) populates hash table slots");
+            int32_t out[16] = {};
+            check(sam_to_hash.propose(16, out) > 0 && out[0] == 3048,
+                  "set_sam_mode(false) rebuilds hash tables and proposes expected continuation");
+            sam_to_hash.reset();
+            check(sam_to_hash.occupied_slots() == 0,
+                  "reset() after set_sam_mode(false) leaves 0 occupied hash table slots");
+            // Longer round-2 prefix so stale migrated positions from round 1 fall strictly inside round 2's history
+            std::vector<int32_t> probe;
+            for (int i = 0; i < 220; ++i) probe.push_back(21000 + i);
+            probe.insert(probe.end(), seq.begin() + 40, seq.begin() + 48);
+            sam_to_hash.append(probe.data(), probe.size());
+            check(sam_to_hash.propose(16, out) == 0,
+                  "reset() after set_sam_mode(false) clears migrated hash table slots");
+            sam_to_hash.reset();
+            check(sam_to_hash.occupied_slots() == 0,
+                  "post-probe SAM-fallback reset leaves 0 occupied hash table slots");
+            SuffixDrafter::set_sam_default(false);
+            check_parity(sam_to_hash, seq, 4096, "post-SAM-fallback reset round matches fresh drafter");
+        }
+        SuffixDrafter::set_v2_default(saved_v2);
+        SuffixDrafter::set_sam_default(saved_sam);
+    }
     std::printf("suffix_drafter unit tests: %s\n", g_fail ? "FAILED" : "OK");
 }
 
