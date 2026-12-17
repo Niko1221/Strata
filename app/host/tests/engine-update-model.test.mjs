@@ -160,6 +160,20 @@ test('"Not now" forgets the offer; with nothing stopped there is nothing to star
   } finally { await f.native.close(); f.cleanup(); }
 });
 
+test('a model reported by Control with none loaded in the app cannot be unloaded in Models', async () => {
+  const reason = 'Qwen is running, and the update needs it stopped, so nothing was changed.';
+  const f = fixture({ updateScript: async () => { throw Object.assign(new Error(reason), { exitCode: 7 }); } });
+  try {
+    await f.native.refresh(true);
+    const job = await finish(f.native, f.native.operation('update-engine', {}).id);
+    assert.equal(job.state, 'error');
+    assert.match(job.error, /not started from this app/);
+    assert.equal(job.details, reason);
+    assert.deepEqual(f.calls.filter(c => c[0] === 'update'), [['update', true, false]]);
+    assert.equal(f.native.state().stoppedForUpdate, null);
+  } finally { await f.native.close(); f.cleanup(); }
+});
+
 test('with no model loaded the update behaves as before: no stop flag, no offer', async () => {
   const f = fixture();
   try {
