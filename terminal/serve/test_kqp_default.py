@@ -83,6 +83,21 @@ class TestNvidia(CleanEnv):
         self.assertEqual(decide(cfg_cuda(), cards=[RTX5090]).family, "nvidia")
         self.assertIsNotNone(decide(cfg_cuda(), cards=[{"arch": "sm_89", "mib": 24564, "name": "RTX 4090"}], window=256))
 
+    def test_a_single_chat_gets_nothing(self):
+        # RTX 5070, GSQ, W=128: KQP on is slower for one chat (d0 160 against 189 tok/s), so the default is for parallel 2 or more
+        self.assertIsNone(decide(cfg_cuda(parallel=1), cards=[RTX3090]))
+        self.assertIsNone(decide(cfg_cuda(parallel=None), cards=[RTX3090]))
+        self.assertIsNone(decide(cfg_cuda(parallel=1, args=["--batch", "1"]), cards=[RTX3090]))
+        self.assertIsNotNone(decide(cfg_cuda(parallel=2), cards=[RTX3090]))
+        self.assertIsNotNone(decide(cfg_cuda(parallel=1, args=["--batch", "4"]), cards=[RTX3090]))
+        self.assertTrue(kd.NEEDS_PARALLEL["nvidia"])
+        self.assertFalse(kd.NEEDS_PARALLEL["b70"])
+        env = {}
+        with pc([RTX3090]), contextlib.redirect_stdout(io.StringIO()):
+            kd.with_kqp_default_env(cfg_cuda(parallel=1), cfg_cuda(parallel=1)["args"], env)
+        self.assertEqual(env, {})
+        self.assertFalse(kd.parallel_on(cfg_cuda(parallel=1)))
+
     def test_off_without_a_wide_package(self):
         self.assertIsNone(decide(cfg_cuda(), cards=[RTX3090], window=8))          # the X2 package (W=8)
         self.assertIsNone(decide(cfg_cuda(), cards=[RTX3090], window=64))
@@ -243,6 +258,10 @@ class TestIntelB70(CleanEnv):
                 kd.with_kqp_default_env(self.cfg(), self.cfg()["args"], env)
             self.assertEqual(env, {})
             self.assertFalse(kd.parallel_on(self.cfg()))
+
+    def test_a_single_chat_is_on_too(self):
+        self.assertIsNotNone(decide(self.cfg(parallel=1), cards=[B70]))           # its C1 was measured faster (prefill +8.9%, decode +4.2%)
+        self.assertIsNotNone(decide(self.cfg(parallel=None), cards=[B70]))
 
     def test_windows_needs_the_key(self):
         self.assertIsNotNone(decide(self.cfg(), cards=[B70], window=128))        # Windows SYCL, 128: on
@@ -466,8 +485,9 @@ class TestLookup12(CleanEnv):
 
     def test_the_kqp_constant_false(self):
         with mock.patch.object(kd, "LOOKUP12_WITH_KQP", False):
-            self.assertEqual(self.look(kqp_window=128), [])                            # the Control's KQP default is on for this start
-            self.assertEqual(self.look(kqp_window=8), ["--lookup-max-t", "12"])        # the KQP default is not in force (decide() sees a W=8 package here)
+            self.assertEqual(self.look(kqp_window=128), ["--lookup-max-t", "12"])      # the Control's NVIDIA default is parallel-only: a single chat has no KQP, so the 12 goes
+            self.assertEqual(self.look(kqp_window=8), ["--lookup-max-t", "12"])
+            self.assertEqual(self.look(env={"STRATA_KQP_PARALLEL": "1"}, kqp_window=128), [])    # the person's own switch on a single chat: the constant decides
             self.assertEqual(self.look(env={"STRATA_KQP_PARALLEL": "1"}, kqp_window=8), [])
             self.assertEqual(self.look(env={"STRATA_KQP_CUDA": "1"}, kqp_window=8), [])
             self.assertEqual(self.look(env={"STRATA_KQP_PARALLEL": "0"}, kqp_window=8), ["--lookup-max-t", "12"])
@@ -504,7 +524,7 @@ class TestLookup12(CleanEnv):
             self.assertIn("--spec", got)
             self.assertEqual(got[got.index("--lookup-max-t") + 1], "12")
             self.assertNotIn("--lookup-max-t", run(8, True))
-            self.assertNotIn("--lookup-max-t", run(128, False))                      # the Control's KQP default is in force (cards: 3090, W=128)
+            self.assertIn("--lookup-max-t", run(128, False))                       # a single chat: the Control's KQP default is off (parallel-only), so the 12 goes either way
 
 
 if __name__ == "__main__":

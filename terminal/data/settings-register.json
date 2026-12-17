@@ -38496,7 +38496,7 @@
    "last_date": "2026-12-16",
    "status": "rollback",
    "owner": "kqp-take",
-   "note": "On by default together with STRATA_KQP_PARALLEL=1 on the same NVIDIA starts (serve/kqp_default.py; exact mode, 0-ULP C1 / verify kernels); the same conditions, the same off switch: STRATA_KQP_CUDA=0 or STRATA_KQP_PARALLEL=0 in the environment or the run config's env keeps the whole pair out of the default.",
+   "note": "On by default together with STRATA_KQP_PARALLEL=1 on the same NVIDIA starts (serve/kqp_default.py; parallel 2 or more only; exact mode, 0-ULP C1 / verify kernels); the same conditions, the same off switch: STRATA_KQP_CUDA=0 or STRATA_KQP_PARALLEL=0 in the environment or the run config's env keeps the whole pair out of the default.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -38727,7 +38727,7 @@
    "last_date": "2026-12-16",
    "status": "rollback",
    "owner": "kqp-take",
-   "note": "On by default for a Qwen4 start on one NVIDIA sm_86 / sm_89 / sm_120 card (exact mode, with STRATA_KQP_CUDA=1) from 0.2.34 X4: the Control (serve/kqp_default.py) adds it to the engine environment only when the engine package has the wide windows (BUILD.json verify_max_t >= 128; the X2 W=8 packages and a default build do not), the engine is 0.1.84 or newer, and the person set none of the STRATA_KQP_PARALLEL / STRATA_KQP_CUDA names (any value, 0 too: their value wins). VRAM guard: a card under 32 GB runs at most 32 requests together (one line says so when 'parallel' asks for more), 32 GB or more 64; a person's own STRATA_KQP_PARALLEL=1 is not capped. STRATA_KQP_PARALLEL=0 in the environment or the run config's env turns it off. Measured on a 3090 Control server: C32 x1.155, C48 x1.117, C1 x1.003. Batched answers differ from off (exact is repeatable); single requests equal.",
+   "note": "On by default for a Qwen4 start with 'parallel' 2 or more on one NVIDIA sm_86 / sm_89 / sm_120 card (exact mode, with STRATA_KQP_CUDA=1) from 0.2.34 X4; a single chat gets nothing (RTX 5070, GSQ, W=128: KQP on d0 160 against 189 tok/s, d4k 149 against 182). The Control (serve/kqp_default.py) adds it to the engine environment only when the engine package has the wide windows (BUILD.json verify_max_t >= 128; the X2 W=8 packages and a default build do not), the engine is 0.1.84 or newer, and the person set none of the STRATA_KQP_PARALLEL / STRATA_KQP_CUDA names (any value, 0 too: their value wins). VRAM guard: a card under 32 GB runs at most 32 requests together (one line says so when 'parallel' asks for more), 32 GB or more 64; a person's own STRATA_KQP_PARALLEL=1 is not capped. STRATA_KQP_PARALLEL=0 in the environment or the run config's env turns it off. Measured on a 3090 Control server: C32 x1.155, C48 x1.117. Batched answers differ from off (exact is repeatable); single requests equal.",
    "retire_after": "",
    "retired_in": ""
   },

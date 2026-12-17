@@ -4,7 +4,8 @@ Owner, 2026-12-17: "every KQP path that is faster with quality within noise and 
 (engine/include/strata/core/kqp_parallel.hpp, kqp_cuda.hpp, kqp_amd.hpp; engine/sycl/include/strata/kqp_b70.hpp); this module decides whether the Control
 adds them to the engine's environment, as serve/hip_graph_env.py does for its switch.  Three families:
 
-* NVIDIA (CUDA): STRATA_KQP_PARALLEL=1 + STRATA_KQP_CUDA=1 (on these two "=1" is the exact mode).  The wide batch windows need the W=128 package: the
+* NVIDIA (CUDA): STRATA_KQP_PARALLEL=1 + STRATA_KQP_CUDA=1 (on these two "=1" is the exact mode), ONLY for a start with "parallel" 2 or more: a single chat is slower with
+  them (RTX 5070, GSQ, W=128, 3 interleaved rounds: d0 160 against 189, d4k 149 against 182 tok/s), so parallel 1 gets nothing.  The wide batch windows need the W=128 package: the
   package's BUILD.json (next to the engine program; the build scripts write it since rc-0234 9ea17bd063) says "verify_max_t": 128 or more.  The X2 packages (W=8) and a
   default build carry no such key: nothing is switched on for them.
 * Intel Arc Pro B70 (SYCL, bmg-g31): STRATA_KQP_B70=1 (exact by default).  WINDOWS ONLY (B70_WINDOWS_ONLY): no Linux Intel card was available to test, so Linux Intel keeps
@@ -54,8 +55,9 @@ FAMILY_NAMES = {
     "r9700": ("STRATA_KQP_R9700", "STRATA_KQP_R9700_EXACT"),
 }
 BACKEND_FAMILY = {"cuda": "nvidia", "sycl": "b70", "hip": "r9700"}
-#: does the family need "parallel" 2 or more?  (NVIDIA / B70: no, their single-request path is exact and measured; R9700: its gain is the batch, Ultra C1 is slower.)
-NEEDS_PARALLEL = {"nvidia": False, "b70": False, "r9700": True}
+#: does the family need "parallel" 2 or more?  (NVIDIA: yes, a single chat is slower with KQP on - 5070 d0 160 against 189 tok/s; R9700: its gain is the batch, Ultra C1 is slower;
+#: B70: no, its C1 was measured faster.)
+NEEDS_PARALLEL = {"nvidia": True, "b70": False, "r9700": True}
 
 #: NVIDIA cards the switches were measured on and the engine's header lists (kqp_cuda.hpp)
 CUDA_ARCHS = ("sm_86", "sm_89", "sm_120")
@@ -309,6 +311,8 @@ LOOKUP_FLAG = "--lookup-max-t"
 LOOKUP_VALUE = "12"
 LOOKUP_ENV = "STRATA_LOOKUP_MAX_T"
 #: also pass the 12 when the KQP switches are in force for the start (the Control's default, or the person's STRATA_KQP_PARALLEL / STRATA_KQP_CUDA)?  Set once the KQP-on arm is measured.
+#: In effect today: the Control's NVIDIA default is parallel-only (NEEDS_PARALLEL) and the lookup flag goes only to single chats, so this decides only for a person who set
+#: STRATA_KQP_PARALLEL / STRATA_KQP_CUDA themselves on a single-chat start.
 LOOKUP12_WITH_KQP = False
 LOOKUP_NOTE = "this single-chat start runs lookup windows of up to 12 tokens ({flag} {value}, the 8-row build's default) on the wide-window engine package; set STRATA_LOOKUP_MAX_T=0 in the run config's env (or the environment) to turn it off"
 
