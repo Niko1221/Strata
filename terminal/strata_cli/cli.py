@@ -920,11 +920,16 @@ def _move_saved_q4lite(path: Path, cfg: dict, notes) -> dict:
     server.main's; nothing downloaded; the earlier file kept as .bak).  Every CLI entry point plans through _launch_plan (`strata serve`, `strata
     runtime start --profile`, profile validate, doctor, bench), and the plan's engine_args refuses an unmoved config: without the move here, such a
     config could not be started at all from the CLI (X2, Strix: "the one-time move ... did not work", no move run).  The move's lines go to `notes`
-    (stdout stays the machine output).  A move that does not happen is the SystemExit of move_before_start."""
+    and, as they happen, to stderr: the conversion takes about two minutes, and `strata serve` in text mode said nothing meanwhile (X3 Strix
+    recheck).  stdout stays the machine output for --output json / jsonl.  A move that does not happen is the SystemExit of move_before_start."""
     from serve import qwen4_kind
     if not qwen4_kind.needs_move_before_start(cfg):
         return cfg
-    return qwen4_kind.move_before_start(path, cfg, say=lambda text: print(text, file=notes))
+
+    def say(text: str) -> None:
+        print(text, file=notes)
+        print(text, file=sys.stderr, flush=True)
+    return qwen4_kind.move_before_start(path, cfg, say=say)
 
 
 def _launch_plan(ref: str, cli: argparse.Namespace | None = None) -> tuple[dict, list[str]]:
