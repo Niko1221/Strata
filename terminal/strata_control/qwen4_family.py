@@ -1977,11 +1977,51 @@ GGUF_RUN_ARGS = ["--expert-cache", "auto", "--prefill", "4096", "--vram-reserve-
 HALO_GGUF_RUN_ARGS = ["--expert-cache", "auto", "--prefill", "auto", "--vram-reserve-mib", "512"]
 
 
-def gguf_run_args(backend=None, *, env: dict | None = None, archs=None) -> list[str]:
-    """The GGUF build's run flags: `GGUF_RUN_ARGS` everywhere; under `STRATA_HALO_Q4=1` on HIP Strix Halo (`gfx1151`), `--prefill auto` replaces `--prefill 4096`."""
-    if halo_q4_active(backend or "cuda", env=env, archs=archs):
-        return list(HALO_GGUF_RUN_ARGS)
-    return list(GGUF_RUN_ARGS)
+#: R9700-DEC (0.2.34): the GGUF builds (GSQ-RCO, the K-quants, Unsloth UD) grow their K/V with the chat (--kv-grow) on HIP where the main route's .strata tiers do
+#: (hip_main_kv_grow: Windows), without --kv-resident N (which turns --kv-grow off).  CUDA keeps the streamed K/V (--kv-resident at 64K+) for now: on an RTX 5070 Ti the
+#: elastic or the whole 128K K/V decoded 14-24 % slower than --kv-resident 32768 at 0-16K (an engine item for 0.2.35); on an R9700 the elastic K/V is the fastest.  Before, no GGUF start had it on any backend, so the K/V took the whole --max-context up front (890M, GSQ-RCO-IQ3_S: 131072 against
+#: 32768 cost prompt -7 %, writing -8 to -17 %).  The engine keeps it off by itself where it cannot run (no expert profile, --kv-resident N at 64K+, a layer split, --batch).
+GGUF_KV_GROW_BACKENDS: tuple = ()
+#: ... and on HIP only the TESTED card class: the Radeon 890M (gfx1150, UMA, Windows), GSQ-RCO-IQ3_S at 131072: prompt x1.15 / x1.37 at 4K / 16K, writing x1.11 / x1.14 / x1.13
+#: at 0 / 4K / 16K against the 0.2.33 start.  A discrete R9700 (gfx1201, Windows), GSQ-RCO-Q4_K_S (fits, 10240 slots): writing x0.77 (0.1.83 engine) / x0.83 (lane-cell
+#: scorer off) at 16K against --kv-resident 32768, prompt x1.05 (an engine item for 0.2.35: the GGUF route's elastic K/V at depth; the .strata main route on the same card
+#: has no such cost), so discrete cards keep the 0.2.33 start.  Strix Halo (gfx1151) and the other integrated chips keep it too until each has its own A/B.
+GGUF_KV_GROW_HIP_ARCHS = ("gfx1150",)
+
+
+def gguf_kv_grow(backend=None, platform=None, *, archs=None) -> bool:
+    """True where a GGUF build starts with --kv-grow: GGUF_KV_GROW_BACKENDS, and hip where hip_main_kv_grow says so (Windows) and every deciding HIP card (integrated chips
+    beside a card with memory of its own left out, as hip_main_default does) is of GGUF_KV_GROW_HIP_ARCHS.  No card read: False.  Never raises."""
+    be = str(backend or "cuda").strip().lower()
+    if be in GGUF_KV_GROW_BACKENDS:
+        return True
+    if be != "hip" or not hip_main_kv_grow(platform):
+        return False
+    try:
+        found = _hip_archs_detected(archs)
+        try:
+            from strata_control.engine_component import HIP_IGPU_ARCHS as igpu
+        except Exception:                                    # noqa: BLE001
+            igpu = ()
+        found = [a for a in found if a not in igpu] or found
+        return bool(found) and all(a in GGUF_KV_GROW_HIP_ARCHS for a in found)
+    except Exception:                                        # noqa: BLE001
+        return False
+
+
+def _with_kv_grow(args: list[str]) -> list[str]:
+    """`args` with --kv-grow before --prefill (appended when there is none); unchanged when it is there."""
+    if "--kv-grow" in args:
+        return list(args)
+    i = args.index("--prefill") if "--prefill" in args else len(args)
+    return list(args[:i]) + ["--kv-grow"] + list(args[i:])
+
+
+def gguf_run_args(backend=None, *, env: dict | None = None, archs=None, platform=None) -> list[str]:
+    """The GGUF build's run flags: `GGUF_RUN_ARGS` everywhere; under `STRATA_HALO_Q4=1` on HIP Strix Halo (`gfx1151`), `--prefill auto` replaces `--prefill 4096`;
+    --kv-grow where gguf_kv_grow says so."""
+    base = list(HALO_GGUF_RUN_ARGS) if halo_q4_active(backend or "cuda", env=env, archs=archs) else list(GGUF_RUN_ARGS)
+    return _with_kv_grow(base) if gguf_kv_grow(backend, platform, archs=archs) else base
 GGUF_PLAIN_SPEC = ["--spec", "2"]
 GGUF_SPEC_MIN_P = "0.5"                                      # `--spec-min-p` with --mtp <rt>; K is qwen4_fit.mtp_spec_k(card) and the config's qwen4_mtp_spec (default 3)
 GGUF_SPEC_DEFAULT_K = 3
@@ -2922,7 +2962,8 @@ def gguf_engine_args(trunk, ple_shard, *, pack=None, profile=None, mtp_rt=None, 
     out += (([ENGINE_FILE_FLAGS["mtp"], str(mtp_rt)] + gguf_spec_args(spec_k)) if mtp_rt and not loop_drops_mtp(GGUF_BUILD, backend, loop) else GGUF_PLAIN_SPEC)      # Loop on: no --mtp (loop_drops_mtp)
     if ctx:
         out += ["--max-context", str(int(ctx))]
-        out += kv_resident_args(vram_gb, ram_gb, ctx, unified=unified, kv=kv if kv in KV_CHOICES["gguf"] else KV_DEFAULT["gguf"], backend=backend)
+        if not gguf_kv_grow(backend):          # R9700-DEC: where the K/V grows on the card (--kv-grow), it is not streamed to RAM: the engine turns --kv-grow off beside --kv-resident N
+            out += kv_resident_args(vram_gb, ram_gb, ctx, unified=unified, kv=kv if kv in KV_CHOICES["gguf"] else KV_DEFAULT["gguf"], backend=backend)
     return out
 
 #: every file the family knows (any build, the PLE tables, the sidecar, the Vision shard, the Loop file)
