@@ -185,7 +185,10 @@ The result goes to `docs/bench-results/<date>-community-<gpu>-<model>/` (or `--o
 
 - `README.md` in the format below, with the GPU, VRAM, CPU, RAM, OS, driver, Strata and engine versions, model and
   quantization, context and your settings filled in from the machine and the server
-- `results.json` with every request (tokens, timings, errors) and the machine facts
+- `results.json` with every request (tokens, timings, errors, and the `finish` reason the engine reported) and the machine facts.
+  A stage whose `all_at_max_tokens` flag is set ended every request at `max_tokens` (`finish_reason=length`); before its decode
+  numbers go into a report, compare generated tokens and draft acceptance with a known-good run — a degenerate never-stop
+  decode produces good-looking throughput.
 - `engine-log-excerpt.txt` with the engine's start-up lines (when the benchmark started the server)
 
 Home folders, user and host names, local network addresses and API keys are replaced by placeholders before anything is
