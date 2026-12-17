@@ -83,6 +83,30 @@ class TestNvidia(CleanEnv):
         self.assertEqual(decide(cfg_cuda(), cards=[RTX5090]).family, "nvidia")
         self.assertIsNotNone(decide(cfg_cuda(), cards=[{"arch": "sm_89", "mib": 24564, "name": "RTX 4090"}], window=256))
 
+    def test_an_nv8211_default_in_force_keeps_kqp_off(self):
+        # the FASTSET default (STRATA_SM120_PERF=1, main-route Compact on a 5080 / 5090 / PRO 6000) and the other #8211 names: no unmeasured combination
+        for name in kd.NV8211_NAMES:
+            self.assertIsNone(decide(cfg_cuda(), {name: "1"}, cards=[RTX5090]), name)
+            self.assertIsNotNone(decide(cfg_cuda(), {name: "0"}, cards=[RTX5090]), name)       # =0 is the released path
+        self.assertEqual(set(kd.NV8211_NAMES), {"STRATA_NV8211", "STRATA_SM120_PERF", "STRATA_SM120_5070", "STRATA_SM120_UNMEASURED", "STRATA_SM121_PERF", "STRATA_SM89_PERF",
+                                                "STRATA_SM86_PERF"})
+        with engine_has_only_kqp(True):
+            self.assertIsNone(kd.decide(cfg_cuda(env={"STRATA_SM120_PERF": "1"}), None, cards=[RTX5090], window=128))
+        env = {"STRATA_SM120_PERF": "1"}
+        with pc([RTX5090]), contextlib.redirect_stdout(io.StringIO()):
+            kd.with_kqp_default_env(cfg_cuda(), cfg_cuda()["args"], env)
+        self.assertEqual(env, {"STRATA_SM120_PERF": "1"})
+        with mock.patch.object(kd, "on_windows", return_value=True):
+            self.assertIsNotNone(decide(cfg_for("sycl"), {"STRATA_SM120_PERF": "1"}, cards=[B70]))       # only the NVIDIA family looks at them
+        self.assertIsNotNone(decide(cfg_cuda(), {}, cards=[RTX5090]))
+
+    def test_main_route_compact_on_a_w8_engine_never_gets_kqp(self):
+        compact = cfg_cuda(model_name="qwen4-35b-a3b-compact", args=["--model", "Qwen4-35B-A3B-Compact.strata", "--kv", "int8"], parallel=16)
+        for window in (8, None):
+            for env in ({}, {"STRATA_SM120_PERF": "1"}):
+                for card in (RTX5090, RTX3090):
+                    self.assertIsNone(decide(compact, env, cards=[card], window=window), (window, env, card["arch"]))
+
     def test_a_single_chat_gets_nothing(self):
         # RTX 5070, GSQ, W=128: KQP on is slower for one chat (d0 160 against 189 tok/s), so the default is for parallel 2 or more
         self.assertIsNone(decide(cfg_cuda(parallel=1), cards=[RTX3090]))

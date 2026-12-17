@@ -22,6 +22,8 @@ A family is switched on ONLY when all of these hold:
 1. the run config is a Qwen4 one (the family the switches were measured on) on one card, not a layer split;
 2. the engine is new enough (ENGINE_FEATURE_MIN["kqp_default"]) and its package has the window (above);
 3. the person set none of the family's names (the shell or the run config's "env", any value, =0 included): the whole family is then theirs, nothing is added;
+3b. NVIDIA only: none of the #8211 per-architecture switches (NV8211_NAMES: STRATA_SM120_PERF ...) is in force in that environment, the Control's own FASTSET default included
+   (the hook in child_env must run after the one that sets them);
 4. the card is a measured one (NVIDIA sm_86 / sm_89 / sm_120; bmg-g31; gfx1201 of 30 GiB or more) and its memory is known.
 The VRAM guard of the window graphs: STRATA_KQP_PARALLEL exact at 48 chats on a 24 GB RTX 3090 ran out of VRAM for window graphs ("no VRAM for a new window graph", -6%),
 so a card under SLOT_CAP_BIG_MIB (32 GB) runs at most SLOT_CAP_SMALL (32) requests together, a bigger one 64 (slot_cap).  When "parallel" asks for more, parallel_args
@@ -54,6 +56,10 @@ FAMILY_NAMES = {
     "b70": ("STRATA_KQP_B70", "STRATA_KQP_B70_EXACT"),
     "r9700": ("STRATA_KQP_R9700", "STRATA_KQP_R9700_EXACT"),
 }
+#: The NVIDIA per-architecture default sets of #8211 (engine/include/strata/core/nv8211.hpp; docs/DETAILS.md) that the Control may turn on for a start (the FASTSET default of
+#: STRATA_SM120_PERF=1 on a main-route Compact 5080 / 5090 / PRO 6000, or the person's own).  No combination of two defaults that was not measured together: with any of them in
+#: force (in the environment or the run config's env, not 0) the KQP default stays off.  SM70 / SM60 are cards the KQP switches do not run on.
+NV8211_NAMES = ("STRATA_NV8211", "STRATA_SM120_PERF", "STRATA_SM120_5070", "STRATA_SM120_UNMEASURED", "STRATA_SM121_PERF", "STRATA_SM89_PERF", "STRATA_SM86_PERF")
 BACKEND_FAMILY = {"cuda": "nvidia", "sycl": "b70", "hip": "r9700"}
 #: does the family need "parallel" 2 or more?  (NVIDIA: yes, a single chat is slower with KQP on - 5070 d0 160 against 189 tok/s; R9700: its gain is the batch, Ultra C1 is slower;
 #: B70: no, its C1 was measured faster.)
@@ -114,6 +120,11 @@ def effective_env(cfg: dict | None, env: dict | None = None) -> dict:
     for k, v in ((cfg or {}).get("env") or {}).items():
         out[str(k)] = str(v)
     return out
+
+
+def nv8211_in_force(env: dict) -> bool:
+    """One of the #8211 per-architecture switches is on in `env` (set and not 0; =0 is the released path)."""
+    return any(str(env.get(name, "") or "").strip() not in ("", "0") for name in NV8211_NAMES)
 
 
 def person_set(family: str, env: dict) -> bool:
@@ -252,6 +263,8 @@ def _decide(cfg: dict, env, args, cards, vram_mib, window) -> Decision | None:
         return None
     have = effective_env(cfg, env)
     if person_set(family, have):
+        return None
+    if family == "nvidia" and nv8211_in_force(have):
         return None
     if args is None:
         args = list(cfg.get("args") or [])
