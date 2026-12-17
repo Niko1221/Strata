@@ -117,6 +117,8 @@ void print_usage() {
         "  --gen N                Max tokens to generate (default: 128)\n"
         "  --gpus N               Number of GPUs (1 or 2, default: 1)\n"
         "  --gpu-ids CSV          Explicit CUDA device IDs (e.g. 0 or 0,1)\n"
+        "  --peer-device ID       Asymmetric Peer Experts GPU (keeps all dense/KV on GPU0, MoE tier on ID)\n"
+        "  --peer-direct 0|1      Direct PCIe mapped-flag signal for --peer-device (default: env STRATA_PEER_DIRECT_SIGNAL)\n"
         "  --split B              Block split index for 2-GPU pipeline (default: auto=21)\n"
         "  --ctx N                Max KV context length (default: 8192)\n"
         "  --chunk N              Prefill chunk size (default: 256)\n"
@@ -307,6 +309,8 @@ int main(int argc, char** argv) {
         else if (a == "--gen") gen_n = std::atoi(nx().c_str());
         else if (a == "--gpus") num_gpus_flag = std::atoi(nx().c_str());
         else if (a == "--gpu-ids") opts.gpu_ids = parse_csv_ints(nx());
+        else if (a == "--peer-device") opts.peer_device = std::atoi(nx().c_str());
+        else if (a == "--peer-direct") opts.peer_direct_signal = std::atoi(nx().c_str());
         else if (a == "--split") opts.split_block = std::atoi(nx().c_str());
         else if (a == "--ctx") opts.max_ctx = std::atoi(nx().c_str());
         else if (a == "--chunk") opts.max_chunk = std::atoi(nx().c_str());

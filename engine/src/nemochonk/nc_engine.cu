@@ -92,6 +92,12 @@ struct MoeLayerWeights {
     uint8_t* d_expert_pool = nullptr;
     int vram_slots = 0;
 
+    // Asymmetric Peer GPU VRAM resident pool (when --peer-device >= 0)
+    uint8_t* d_peer_expert_pool = nullptr;
+    int peer_vram_slots = 0;
+    std::vector<int> peer_expert_to_slot;
+    std::vector<int> peer_slot_to_expert;
+
     std::vector<int> expert_to_slot;
     std::vector<int> slot_to_expert;
     std::vector<uint64_t> slot_last_use;
@@ -114,6 +120,12 @@ struct MoeLayerWeights {
     const uint8_t* gpu_w1_s(int slot, const ExpertBytes& eb) const { return gpu_w1_p(slot, eb) + eb.w1_packed; }
     const uint8_t* gpu_w2_p(int slot, const ExpertBytes& eb) const { return gpu_w1_s(slot, eb) + eb.w1_scale; }
     const uint8_t* gpu_w2_s(int slot, const ExpertBytes& eb) const { return gpu_w2_p(slot, eb) + eb.w2_packed; }
+
+    uint8_t* peer_slot_base(int slot, const ExpertBytes& eb) const { return d_peer_expert_pool + (size_t)slot * eb.total(); }
+    const uint8_t* peer_w1_p(int slot, const ExpertBytes& eb) const { return peer_slot_base(slot, eb); }
+    const uint8_t* peer_w1_s(int slot, const ExpertBytes& eb) const { return peer_w1_p(slot, eb) + eb.w1_packed; }
+    const uint8_t* peer_w2_p(int slot, const ExpertBytes& eb) const { return peer_w1_s(slot, eb) + eb.w1_scale; }
+    const uint8_t* peer_w2_s(int slot, const ExpertBytes& eb) const { return peer_w2_p(slot, eb) + eb.w2_packed; }
 };
 
 struct BlockWeights {
@@ -304,10 +316,90 @@ struct GpuCtx {
     }
 };
 
+struct PeerCtx {
+    int dev_id = -1;
+    int sm_version = 80;
+    std::string dev_name;
+    cudaStream_t stream = nullptr;
+    cudaEvent_t done_ev = nullptr;
+    std::vector<void*> allocs;
+
+    __nv_bfloat16* d_latent_in = nullptr;
+    __nv_bfloat16* d_moe_inter = nullptr;
+    float* d_latent_accum = nullptr;
+    const uint8_t** d_w1_ptrs = nullptr;
+    const uint8_t** d_s1_ptrs = nullptr;
+    const uint8_t** d_w2_ptrs = nullptr;
+    const uint8_t** d_s2_ptrs = nullptr;
+    int32_t* d_task_tok = nullptr;
+    float* d_task_wt = nullptr;
+    GpuExpertGroup* d_groups = nullptr;
+    int* d_blocks_finished = nullptr;
+
+    // Pinned staging for peer inputs
+    __nv_bfloat16* h_latent_in_bf16 = nullptr;
+    const uint8_t** h_w1_ptrs = nullptr;
+    const uint8_t** h_s1_ptrs = nullptr;
+    const uint8_t** h_w2_ptrs = nullptr;
+    const uint8_t** h_s2_ptrs = nullptr;
+    int32_t* h_task_tok = nullptr;
+    float* h_task_wt = nullptr;
+    GpuExpertGroup* h_groups = nullptr;
+
+    // Portable mapped host memory for zero-P2P direct hardware signaling (PR #7310)
+    float* h_latent_out = nullptr;
+    float* d_latent_out_peer = nullptr;
+    float* d_latent_out_main = nullptr;
+    volatile uint32_t* h_done_flag = nullptr;
+    uint32_t* d_done_flag_peer = nullptr;
+    uint32_t* d_done_flag_main = nullptr;
+    uint32_t seq = 0;
+
+    bool active() const { return dev_id >= 0; }
+
+    template <typename T>
+    T* dev_alloc(size_t count, std::string& err) {
+        void* p = nullptr;
+        cudaError_t e = cudaMalloc(&p, count * sizeof(T));
+        if (e != cudaSuccess) {
+            err = std::string("Peer cudaMalloc(") + std::to_string(count * sizeof(T) / (1024 * 1024)) +
+                  " MiB) failed on GPU " + std::to_string(dev_id) + ": " + cudaGetErrorString(e);
+            return nullptr;
+        }
+        allocs.push_back(p);
+        return static_cast<T*>(p);
+    }
+
+    void free_all() {
+        if (dev_id >= 0) {
+            cudaSetDevice(dev_id);
+            if (stream) cudaStreamSynchronize(stream);
+            for (void* p : allocs) cudaFree(p);
+            allocs.clear();
+            if (done_ev) { cudaEventDestroy(done_ev); done_ev = nullptr; }
+            if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
+        }
+        auto free_host = [](auto*& p) { if (p) { cudaFreeHost((void*)p); p = nullptr; } };
+        free_host(h_latent_in_bf16);
+        free_host(h_w1_ptrs); free_host(h_s1_ptrs);
+        free_host(h_w2_ptrs); free_host(h_s2_ptrs);
+        free_host(h_task_tok); free_host(h_task_wt);
+        free_host(h_groups);
+        free_host(h_latent_out);
+        free_host(h_done_flag);
+        d_latent_out_peer = d_latent_out_main = nullptr;
+        d_done_flag_peer = d_done_flag_main = nullptr;
+        seq = 0;
+        dev_id = -1;
+    }
+};
+
 struct NcEngine::Impl {
     SafetensorsDir st;
     ExpertBytes eb;
     std::vector<GpuCtx> gpus;
+    PeerCtx peer;
+    bool peer_direct_signal = false;
     std::vector<BlockWeights> blocks;
     std::vector<GdpState> gdp_states;
     std::vector<DsaCache> dsa_caches;
@@ -325,6 +417,7 @@ struct NcEngine::Impl {
 
     // Reusable prefill expert buckets (zero per-layer heap allocs!)
     std::vector<std::vector<std::pair<int, float>>> gpu_buckets;
+    std::vector<std::vector<std::pair<int, float>>> peer_buckets;
     std::vector<std::vector<std::pair<int, float>>> cpu_buckets;
 
     std::unique_ptr<CpuMxfp4Pool> cpu_pool;
@@ -616,7 +709,8 @@ struct NcEngine::Impl {
     //   (Saves 22+ GiB DDR4 RAM on Flash-422B Q148 and 35+ GiB on Nano-95B static!)
     // - Non-VRAM experts (and all MXFP4 experts when dynamic LRU eviction can occur) live in `m.host_arena`.
     bool load_moe_experts_placed(GpuCtx& g, MoeLayerWeights& m, const NcConfig& cfg,
-                                 int slots, int promote_thresh, std::string& err) {
+                                 int slots, int promote_thresh, std::string& err,
+                                 PeerCtx* peer = nullptr, int peer_slots = 0) {
         const int E = cfg.num_experts;
         const int L = cfg.expert_latent_dim;
         const int I = cfg.expert_hidden_dim;
@@ -630,11 +724,17 @@ struct NcEngine::Impl {
         m.slot_to_expert.assign((size_t)m.vram_slots, -1);
         m.slot_last_use.assign((size_t)m.vram_slots, 0);
 
-        // Permanently pinned if either ALL MXFP4 experts fit in VRAM or LRU promotion is disabled
-        const bool skip_host_for_vram = (m.vram_slots >= (int)mxfp4_ids.size()) || (promote_thresh <= 0);
+        const int avail_for_peer = std::max(0, (int)mxfp4_ids.size() - m.vram_slots);
+        m.peer_vram_slots = (peer && peer->active()) ? std::min(peer_slots, avail_for_peer) : 0;
+        m.peer_expert_to_slot.assign((size_t)E, -1);
+        m.peer_slot_to_expert.assign((size_t)m.peer_vram_slots, -1);
+
+        // Permanently pinned if either ALL MXFP4 experts fit in GPU0+Peer VRAM or LRU promotion is disabled
+        const bool skip_host_for_vram = (m.vram_slots + m.peer_vram_slots >= (int)mxfp4_ids.size()) || (promote_thresh <= 0);
         m.pinned_mxfp4_no_host = skip_host_for_vram;
 
         std::vector<bool> in_vram((size_t)E, false);
+        std::vector<bool> in_peer((size_t)E, false);
         for (int s = 0; s < m.vram_slots; ++s) {
             int e = mxfp4_ids[(size_t)s];
             in_vram[(size_t)e] = true;
@@ -642,20 +742,32 @@ struct NcEngine::Impl {
             m.slot_to_expert[(size_t)s] = e;
             m.slot_last_use[(size_t)s] = 1;
         }
+        for (int s = 0; s < m.peer_vram_slots; ++s) {
+            int e = mxfp4_ids[(size_t)(m.vram_slots + s)];
+            in_peer[(size_t)e] = true;
+            m.peer_expert_to_slot[(size_t)e] = s;
+            m.peer_slot_to_expert[(size_t)s] = e;
+        }
         m.lru_clock = 1;
 
-        // Allocate VRAM expert pool
+        // Allocate VRAM expert pool on Primary GPU
         if (m.vram_slots > 0) {
             cudaSetDevice(g.dev_id);
             m.d_expert_pool = g.dev_alloc<uint8_t>((size_t)m.vram_slots * eb.total(), err);
             if (!m.d_expert_pool) return false;
+        }
+        // Allocate VRAM expert pool on Peer GPU (always pinned on peer, never needs host duplicate!)
+        if (m.peer_vram_slots > 0 && peer && peer->active()) {
+            cudaSetDevice(peer->dev_id);
+            m.d_peer_expert_pool = peer->dev_alloc<uint8_t>((size_t)m.peer_vram_slots * eb.total(), err);
+            if (!m.d_peer_expert_pool) return false;
         }
 
         // Size host RAM arena ONLY for experts that need a host copy!
         size_t cur_off = 0;
         for (int e = 0; e < E; ++e) {
             auto& sl = m.slices[(size_t)e];
-            if (in_vram[(size_t)e] && skip_host_for_vram) {
+            if (in_peer[(size_t)e] || (in_vram[(size_t)e] && skip_host_for_vram)) {
                 sl.w1_off = sl.s1_off = sl.w2_off = sl.s2_off = 0;
                 continue;
             }
@@ -684,7 +796,7 @@ struct NcEngine::Impl {
         for (int t = 0; t < n_thr; ++t) {
             threads.emplace_back([&, t]() {
                 for (int e = t; e < E; e += n_thr) {
-                    if (in_vram[(size_t)e] && skip_host_for_vram) continue;
+                    if (in_peer[(size_t)e] || (in_vram[(size_t)e] && skip_host_for_vram)) continue;
                     std::string ep = m.ckpt_prefix + ".experts." + std::to_string(e);
                     const auto& sl = m.slices[(size_t)e];
                     std::string lerr;
@@ -747,6 +859,38 @@ struct NcEngine::Impl {
                                              (size_t)cnt * eb.total(), cudaMemcpyHostToDevice));
                 }
             }
+        }
+
+        // Stream Peer-resident MXFP4 experts straight to Peer GPU VRAM (0 duplicate host RAM!)
+        if (m.peer_vram_slots > 0 && peer && peer->active()) {
+            cudaSetDevice(peer->dev_id);
+            constexpr int BATCH = 16;
+            std::vector<uint8_t> stage((size_t)BATCH * eb.total());
+            for (int s0 = 0; s0 < m.peer_vram_slots; s0 += BATCH) {
+                int cnt = std::min(BATCH, m.peer_vram_slots - s0);
+                std::vector<std::string> berrs((size_t)cnt);
+                std::vector<std::thread> bths;
+                bths.reserve((size_t)cnt);
+                for (int j = 0; j < cnt; ++j) {
+                    bths.emplace_back([&, j]() {
+                        int e = mxfp4_ids[(size_t)(m.vram_slots + s0 + j)];
+                        std::string ep = m.ckpt_prefix + ".experts." + std::to_string(e);
+                        uint8_t* dst = stage.data() + (size_t)j * eb.total();
+                        std::string lerr;
+                        if (!st.read_named_raw(ep + ".w1.weight",       dst,                                           eb.w1_packed, lerr) ||
+                            !st.read_named_raw(ep + ".w1.weight_scale", dst + eb.w1_packed,                            eb.w1_scale,  lerr) ||
+                            !st.read_named_raw(ep + ".w2.weight",       dst + eb.w1_packed + eb.w1_scale,              eb.w2_packed, lerr) ||
+                            !st.read_named_raw(ep + ".w2.weight_scale", dst + eb.w1_packed + eb.w1_scale + eb.w2_packed, eb.w2_scale, lerr)) {
+                            berrs[(size_t)j] = lerr;
+                        }
+                    });
+                }
+                for (auto& th : bths) th.join();
+                for (const auto& be : berrs) if (!be.empty()) { err = be; return false; }
+                NC_CUDA_CHECK(cudaMemcpy(m.peer_slot_base(s0, eb), stage.data(),
+                                         (size_t)cnt * eb.total(), cudaMemcpyHostToDevice));
+            }
+            cudaSetDevice(g.dev_id);
         }
         return true;
     }
@@ -866,11 +1010,22 @@ struct NcEngine::Impl {
     struct MoeDispatchPlan {
         int n_gpu_tasks = 0;
         int n_gpu_groups = 0;
+        int n_peer_tasks = 0;
+        int n_peer_groups = 0;
+        uint32_t peer_wait_seq = 0;
         bool use_grouped_gpu = false;
         bool cpu_async_started = false;
         std::vector<CpuExpertGroup> cpu_groups;
         std::vector<int> promote_candidates;
     };
+
+    static inline uint16_t host_f32_to_bf16(float x) noexcept {
+        uint32_t u;
+        std::memcpy(&u, &x, sizeof(float));
+        uint32_t lsb = (u >> 16) & 1u;
+        u += 0x7FFFu + lsb;
+        return static_cast<uint16_t>(u >> 16);
+    }
 
     void begin_moe_routed(GpuCtx& g, MoeLayerWeights& m, const NcConfig& cfg,
                           const __nv_bfloat16* shortcut_in, int T,
@@ -907,16 +1062,21 @@ struct NcEngine::Impl {
         plan.promote_candidates.clear();
         plan.n_gpu_tasks = 0;
         plan.n_gpu_groups = 0;
+        plan.n_peer_tasks = 0;
+        plan.n_peer_groups = 0;
+        plan.peer_wait_seq = 0;
         plan.use_grouped_gpu = (T > 1);
 
         if (!plan.use_grouped_gpu) {
             int gcnt = 0;
+            int pcnt = 0;
             for (int k = 0; k < K; ++k) {
                 int e = g.h_topk_ids[k];
                 float wt = g.h_topk_wts[k];
                 stats.total_expert_lookups++;
                 m.expert_hits[(size_t)e]++;
                 int slot = m.expert_to_slot[(size_t)e];
+                int pslot = (slot < 0 && peer.active() && !m.peer_expert_to_slot.empty()) ? m.peer_expert_to_slot[(size_t)e] : -1;
                 if (slot >= 0) {
                     stats.vram_expert_hits++;
                     m.slot_last_use[(size_t)slot] = ++m.lru_clock;
@@ -927,6 +1087,15 @@ struct NcEngine::Impl {
                     g.h_task_tok[gcnt] = 0;
                     g.h_task_wt[gcnt]  = wt;
                     ++gcnt;
+                } else if (pslot >= 0) {
+                    stats.peer_expert_hits++;
+                    peer.h_w1_ptrs[pcnt] = m.peer_w1_p(pslot, eb);
+                    peer.h_s1_ptrs[pcnt] = m.peer_w1_s(pslot, eb);
+                    peer.h_w2_ptrs[pcnt] = m.peer_w2_p(pslot, eb);
+                    peer.h_s2_ptrs[pcnt] = m.peer_w2_s(pslot, eb);
+                    peer.h_task_tok[pcnt] = 0;
+                    peer.h_task_wt[pcnt]  = wt;
+                    ++pcnt;
                 } else {
                     stats.cpu_expert_misses++;
                     CpuExpertGroup cg;
@@ -947,6 +1116,7 @@ struct NcEngine::Impl {
                 }
             }
             plan.n_gpu_tasks = gcnt;
+            plan.n_peer_tasks = pcnt;
             if (gcnt > 0) {
                 cudaMemcpyAsync(g.d_w1_ptrs, g.h_w1_ptrs, (size_t)gcnt * sizeof(void*), cudaMemcpyHostToDevice, g.stream);
                 cudaMemcpyAsync(g.d_s1_ptrs, g.h_s1_ptrs, (size_t)gcnt * sizeof(void*), cudaMemcpyHostToDevice, g.stream);
@@ -956,9 +1126,10 @@ struct NcEngine::Impl {
                 cudaMemcpyAsync(g.d_task_wt, g.h_task_wt, (size_t)gcnt * sizeof(float), cudaMemcpyHostToDevice, g.stream);
             }
         } else {
-            // Prefill T>1: bucket BOTH GPU and CPU tokens by expert ID (reads each cold expert ONCE for up to 8 tokens!)
+            // Prefill T>1: bucket GPU0, Peer GPU, and CPU tokens by expert ID
             for (int e = 0; e < E; ++e) {
                 gpu_buckets[(size_t)e].clear();
+                if (peer.active()) peer_buckets[(size_t)e].clear();
                 cpu_buckets[(size_t)e].clear();
             }
             for (int t = 0; t < T; ++t) {
@@ -967,10 +1138,14 @@ struct NcEngine::Impl {
                     float wt = g.h_topk_wts[t * K + k];
                     stats.total_expert_lookups++;
                     int slot = m.expert_to_slot[(size_t)e];
+                    int pslot = (slot < 0 && peer.active() && !m.peer_expert_to_slot.empty()) ? m.peer_expert_to_slot[(size_t)e] : -1;
                     if (slot >= 0) {
                         stats.vram_expert_hits++;
                         m.slot_last_use[(size_t)slot] = ++m.lru_clock;
                         gpu_buckets[(size_t)e].push_back({t, wt});
+                    } else if (pslot >= 0) {
+                        stats.peer_expert_hits++;
+                        peer_buckets[(size_t)e].push_back({t, wt});
                     } else {
                         stats.cpu_expert_misses++;
                         cpu_buckets[(size_t)e].push_back({t, wt});
@@ -984,6 +1159,7 @@ struct NcEngine::Impl {
             }
             const size_t max_gpu_g = (cfg.expert_latent_dim > 1024) ? 4 : 8;
             int tok_off = 0, grp_cnt = 0;
+            int p_tok_off = 0, p_grp_cnt = 0;
             for (int e = 0; e < E; ++e) {
                 const auto& gb = gpu_buckets[(size_t)e];
                 if (!gb.empty()) {
@@ -1003,6 +1179,28 @@ struct NcEngine::Impl {
                             g.h_task_wt[tok_off + j]  = gb[i + j].second;
                         }
                         tok_off += c;
+                    }
+                }
+                if (peer.active()) {
+                    const auto& pb = peer_buckets[(size_t)e];
+                    if (!pb.empty()) {
+                        int pslot = m.peer_expert_to_slot[(size_t)e];
+                        for (size_t i = 0; i < pb.size(); i += max_gpu_g) {
+                            int c = (int)std::min<size_t>(max_gpu_g, pb.size() - i);
+                            GpuExpertGroup grp;
+                            grp.w1_packed  = m.peer_w1_p(pslot, eb);
+                            grp.w1_scale   = m.peer_w1_s(pslot, eb);
+                            grp.w2_packed  = m.peer_w2_p(pslot, eb);
+                            grp.w2_scale   = m.peer_w2_s(pslot, eb);
+                            grp.tok_offset = p_tok_off;
+                            grp.count      = c;
+                            peer.h_groups[p_grp_cnt++] = grp;
+                            for (int j = 0; j < c; ++j) {
+                                peer.h_task_tok[p_tok_off + j] = pb[i + j].first;
+                                peer.h_task_wt[p_tok_off + j]  = pb[i + j].second;
+                            }
+                            p_tok_off += c;
+                        }
                     }
                 }
                 const auto& cb = cpu_buckets[(size_t)e];
@@ -1026,6 +1224,8 @@ struct NcEngine::Impl {
             }
             plan.n_gpu_tasks = tok_off;
             plan.n_gpu_groups = grp_cnt;
+            plan.n_peer_tasks = p_tok_off;
+            plan.n_peer_groups = p_grp_cnt;
             if (grp_cnt > 0) {
                 cudaMemcpyAsync(g.d_groups, g.h_groups, (size_t)grp_cnt * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice, g.stream);
                 cudaMemcpyAsync(g.d_task_tok, g.h_task_tok, (size_t)tok_off * sizeof(int32_t), cudaMemcpyHostToDevice, g.stream);
@@ -1033,7 +1233,64 @@ struct NcEngine::Impl {
             }
         }
 
+        // Launch Peer GPU experts asynchronously in parallel with GPU0 mixer + shared + hot experts + CPU pool!
+        if (plan.n_peer_tasks > 0 && peer.active()) {
+            const int n_lat = T * L;
+            uint16_t* dst_bf16 = reinterpret_cast<uint16_t*>(peer.h_latent_in_bf16);
+            for (int i = 0; i < n_lat; ++i) dst_bf16[i] = host_f32_to_bf16(g.h_latent_in[i]);
+
+            cudaSetDevice(peer.dev_id);
+            cudaMemsetAsync(peer.d_latent_accum, 0, (size_t)n_lat * sizeof(float), peer.stream);
+            cudaMemcpyAsync(peer.d_latent_in, peer.h_latent_in_bf16, (size_t)n_lat * sizeof(__nv_bfloat16),
+                            cudaMemcpyHostToDevice, peer.stream);
+            if (!plan.use_grouped_gpu) {
+                int pcnt = plan.n_peer_tasks;
+                cudaMemcpyAsync(peer.d_w1_ptrs, peer.h_w1_ptrs, (size_t)pcnt * sizeof(void*), cudaMemcpyHostToDevice, peer.stream);
+                cudaMemcpyAsync(peer.d_s1_ptrs, peer.h_s1_ptrs, (size_t)pcnt * sizeof(void*), cudaMemcpyHostToDevice, peer.stream);
+                cudaMemcpyAsync(peer.d_w2_ptrs, peer.h_w2_ptrs, (size_t)pcnt * sizeof(void*), cudaMemcpyHostToDevice, peer.stream);
+                cudaMemcpyAsync(peer.d_s2_ptrs, peer.h_s2_ptrs, (size_t)pcnt * sizeof(void*), cudaMemcpyHostToDevice, peer.stream);
+                cudaMemcpyAsync(peer.d_task_tok, peer.h_task_tok, (size_t)pcnt * sizeof(int32_t), cudaMemcpyHostToDevice, peer.stream);
+                cudaMemcpyAsync(peer.d_task_wt, peer.h_task_wt, (size_t)pcnt * sizeof(float), cudaMemcpyHostToDevice, peer.stream);
+                nc_mxfp4_experts_gpu_batched(
+                    peer.d_latent_in, peer.d_w1_ptrs, peer.d_s1_ptrs, peer.d_w2_ptrs, peer.d_s2_ptrs,
+                    peer.d_task_tok, peer.d_task_wt, peer.d_moe_inter, peer.d_latent_accum,
+                    pcnt, L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream);
+            } else {
+                cudaMemcpyAsync(peer.d_groups, peer.h_groups, (size_t)plan.n_peer_groups * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice, peer.stream);
+                cudaMemcpyAsync(peer.d_task_tok, peer.h_task_tok, (size_t)plan.n_peer_tasks * sizeof(int32_t), cudaMemcpyHostToDevice, peer.stream);
+                cudaMemcpyAsync(peer.d_task_wt, peer.h_task_wt, (size_t)plan.n_peer_tasks * sizeof(float), cudaMemcpyHostToDevice, peer.stream);
+                nc_mxfp4_experts_gpu_grouped(
+                    peer.d_latent_in, peer.d_groups, plan.n_peer_groups,
+                    peer.d_task_tok, peer.d_task_wt, peer.d_moe_inter, peer.d_latent_accum,
+                    L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream);
+            }
+            if (peer_direct_signal) {
+                plan.peer_wait_seq = ++peer.seq;
+                nc_peer_copy_and_signal(peer.d_latent_accum, peer.d_latent_out_peer, n_lat,
+                                        peer.d_blocks_finished, peer.d_done_flag_peer, plan.peer_wait_seq,
+                                        peer.stream);
+            } else {
+                cudaMemcpyAsync(peer.h_latent_out, peer.d_latent_accum, (size_t)n_lat * sizeof(float),
+                                cudaMemcpyDeviceToHost, peer.stream);
+                cudaEventRecord(peer.done_ev, peer.stream);
+            }
+            cudaSetDevice(g.dev_id);
+        }
+
         plan.cpu_async_started = false;
+        if (plan.n_peer_tasks > 0 && peer.active()) {
+            const int n_lat = T * L;
+            if (peer_direct_signal) {
+                nc_wait_flag_ge(peer.d_done_flag_main, plan.peer_wait_seq, g.stream);
+                nc_add_f32(g.d_latent_accum, peer.d_latent_out_main, (int64_t)n_lat, g.stream);
+            } else {
+                cudaEventSynchronize(peer.done_ev);
+                cudaMemcpyAsync(g.d_latent_cpu_in, peer.h_latent_out, (size_t)n_lat * sizeof(float),
+                                cudaMemcpyHostToDevice, g.stream);
+                nc_add_f32(g.d_latent_accum, g.d_latent_cpu_in, (int64_t)n_lat, g.stream);
+            }
+        }
+
         if (!plan.cpu_groups.empty()) {
             std::memset(g.h_latent_cpu, 0, (size_t)T * L * sizeof(float));
             if (overlap_cpu) {
@@ -1067,6 +1324,19 @@ struct NcEngine::Impl {
                     g.d_latent_in, g.d_groups, plan.n_gpu_groups,
                     g.d_task_tok, g.d_task_wt, g.d_moe_inter, g.d_latent_accum,
                     L, I, cfg.clamp_scale, g.stream);
+            }
+        }
+
+        if (plan.n_peer_tasks > 0 && peer.active()) {
+            const int n_lat = T * L;
+            if (peer_direct_signal) {
+                nc_wait_flag_ge(peer.d_done_flag_main, plan.peer_wait_seq, g.stream);
+                nc_add_f32(g.d_latent_accum, peer.d_latent_out_main, (int64_t)n_lat, g.stream);
+            } else {
+                cudaEventSynchronize(peer.done_ev);
+                cudaMemcpyAsync(g.d_latent_cpu_in, peer.h_latent_out, (size_t)n_lat * sizeof(float),
+                                cudaMemcpyHostToDevice, g.stream);
+                nc_add_f32(g.d_latent_accum, g.d_latent_cpu_in, (int64_t)n_lat, g.stream);
             }
         }
 
@@ -1195,6 +1465,7 @@ void NcEngine::unload() {
         cudaEventDestroy(impl_->mtp.moe.promo_ev);
         impl_->mtp.moe.promo_ev = nullptr;
     }
+    impl_->peer.free_all();
     for (auto& g : impl_->gpus) g.free_all();
     impl_->gpus.clear();
     impl_->blocks.clear();
@@ -1222,7 +1493,14 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     impl_->eb.w2_packed = (size_t)cfg_.expert_latent_dim * (size_t)(cfg_.expert_hidden_dim / 2);
     impl_->eb.w2_scale  = (size_t)cfg_.expert_latent_dim * (size_t)(cfg_.expert_hidden_dim / 32);
     impl_->gpu_buckets.resize((size_t)cfg_.num_experts);
+    impl_->peer_buckets.resize((size_t)cfg_.num_experts);
     impl_->cpu_buckets.resize((size_t)cfg_.num_experts);
+    if (opts.peer_direct_signal >= 0) {
+        impl_->peer_direct_signal = (opts.peer_direct_signal != 0);
+    } else {
+        const char* env_ds = std::getenv("STRATA_PEER_DIRECT_SIGNAL");
+        impl_->peer_direct_signal = (env_ds != nullptr && std::atoi(env_ds) != 0);
+    }
     impl_->taps_dumped = false;
     impl_->fp8_linear_count = 0;
     impl_->sk_expert_count = 0;
@@ -1585,7 +1863,81 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         }
     }
 
+    int peer_slots_per_layer = 0;
+    if (opts.peer_device >= 0) {
+        if (n_gpus != 1 || opts.peer_device == opts.gpu_ids[0]) {
+            err = "Asymmetric --peer-device requires --gpus 1 and peer_device != primary gpu_id";
+            return false;
+        }
+        int dev_count = 0;
+        NC_CUDA_CHECK(cudaGetDeviceCount(&dev_count));
+        if (opts.peer_device >= dev_count) {
+            err = "Invalid --peer-device " + std::to_string(opts.peer_device) + " (only " + std::to_string(dev_count) + " CUDA devices)";
+            return false;
+        }
+        auto& p = impl_->peer;
+        p.dev_id = opts.peer_device;
+        p.sm_version = nc_device_sm_version(p.dev_id);
+        cudaDeviceProp prop{};
+        NC_CUDA_CHECK(cudaGetDeviceProperties(&prop, p.dev_id));
+        p.dev_name = prop.name;
+        NC_CUDA_CHECK(cudaSetDevice(p.dev_id));
+        NC_CUDA_CHECK(cudaStreamCreateWithFlags(&p.stream, cudaStreamNonBlocking));
+        NC_CUDA_CHECK(cudaEventCreateWithFlags(&p.done_ev, cudaEventDisableTiming));
+
+        const size_t max_tasks = (size_t)Tmax * (size_t)K;
+        if (!(p.d_latent_in       = p.dev_alloc<__nv_bfloat16>((size_t)Tmax * L, err))) return false;
+        if (!(p.d_moe_inter       = p.dev_alloc<__nv_bfloat16>(max_tasks * I, err))) return false;
+        if (!(p.d_latent_accum    = p.dev_alloc<float>((size_t)Tmax * L, err))) return false;
+        if (!(p.d_w1_ptrs         = p.dev_alloc<const uint8_t*>(max_tasks, err))) return false;
+        if (!(p.d_s1_ptrs         = p.dev_alloc<const uint8_t*>(max_tasks, err))) return false;
+        if (!(p.d_w2_ptrs         = p.dev_alloc<const uint8_t*>(max_tasks, err))) return false;
+        if (!(p.d_s2_ptrs         = p.dev_alloc<const uint8_t*>(max_tasks, err))) return false;
+        if (!(p.d_task_tok        = p.dev_alloc<int32_t>(max_tasks, err))) return false;
+        if (!(p.d_task_wt         = p.dev_alloc<float>(max_tasks, err))) return false;
+        if (!(p.d_groups          = p.dev_alloc<GpuExpertGroup>(max_tasks, err))) return false;
+        if (!(p.d_blocks_finished = p.dev_alloc<int>(1, err))) return false;
+        NC_CUDA_CHECK(cudaMemset(p.d_blocks_finished, 0, sizeof(int)));
+
+        NC_CUDA_CHECK(cudaMallocHost(&p.h_latent_in_bf16, (size_t)Tmax * L * sizeof(__nv_bfloat16)));
+        NC_CUDA_CHECK(cudaMallocHost(&p.h_w1_ptrs, max_tasks * sizeof(void*)));
+        NC_CUDA_CHECK(cudaMallocHost(&p.h_s1_ptrs, max_tasks * sizeof(void*)));
+        NC_CUDA_CHECK(cudaMallocHost(&p.h_w2_ptrs, max_tasks * sizeof(void*)));
+        NC_CUDA_CHECK(cudaMallocHost(&p.h_s2_ptrs, max_tasks * sizeof(void*)));
+        NC_CUDA_CHECK(cudaMallocHost(&p.h_task_tok, max_tasks * sizeof(int32_t)));
+        NC_CUDA_CHECK(cudaMallocHost(&p.h_task_wt, max_tasks * sizeof(float)));
+        NC_CUDA_CHECK(cudaMallocHost(&p.h_groups, max_tasks * sizeof(GpuExpertGroup)));
+
+        // Portable mapped host memory accessible from BOTH Peer GPU and Primary GPU (zero-P2P WDDM safe!)
+        NC_CUDA_CHECK(cudaHostAlloc((void**)&p.h_latent_out, (size_t)Tmax * L * sizeof(float),
+                                    cudaHostAllocPortable | cudaHostAllocMapped));
+        NC_CUDA_CHECK(cudaHostAlloc((void**)&p.h_done_flag, sizeof(uint32_t),
+                                    cudaHostAllocPortable | cudaHostAllocMapped));
+        *p.h_done_flag = 0;
+        p.seq = 0;
+        NC_CUDA_CHECK(cudaHostGetDevicePointer(&p.d_latent_out_peer, (void*)p.h_latent_out, 0));
+        NC_CUDA_CHECK(cudaHostGetDevicePointer(&p.d_done_flag_peer, (void*)p.h_done_flag, 0));
+        NC_CUDA_CHECK(cudaSetDevice(impl_->gpus[0].dev_id));
+        NC_CUDA_CHECK(cudaHostGetDevicePointer(&p.d_latent_out_main, (void*)p.h_latent_out, 0));
+        NC_CUDA_CHECK(cudaHostGetDevicePointer(&p.d_done_flag_main, (void*)p.h_done_flag, 0));
+
+        NC_CUDA_CHECK(cudaSetDevice(p.dev_id));
+        size_t p_free = 0, p_tot = 0;
+        cudaMemGetInfo(&p_free, &p_tot);
+        size_t p_reserve = (size_t)(opts.vram_reserve_gib * 1024.0 * 1024.0 * 1024.0);
+        size_t p_avail = (p_free > p_reserve) ? (p_free - p_reserve) : 0;
+        int n_moe_total = cfg_.num_moe_layers + (impl_->mtp.loaded ? 1 : 0);
+        if (n_moe_total > 0) {
+            peer_slots_per_layer = (int)(p_avail / ((size_t)n_moe_total * impl_->eb.total()));
+            peer_slots_per_layer = std::min(peer_slots_per_layer, cfg_.num_experts);
+        }
+        placement_.peer_device = p.dev_id;
+        placement_.peer_slots_per_moe = peer_slots_per_layer;
+        placement_.peer_direct_signal = impl_->peer_direct_signal;
+    }
+
     int total_vram_exp = 0;
+    int total_peer_exp = 0;
     int total_moe_exp = cfg_.num_moe_layers * cfg_.num_experts + (impl_->mtp.loaded ? cfg_.num_experts : 0);
     for (int gi = 0; gi < n_gpus; ++gi) {
         auto& g = impl_->gpus[(size_t)gi];
@@ -1612,16 +1964,23 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         }
         placement_.vram_slots_per_moe[(size_t)gi] = slots_per_layer;
         for (auto* mp : gpu_moes) {
-            if (!impl_->load_moe_experts_placed(g, *mp, cfg_, slots_per_layer, opts.promote_thresh, err)) return false;
+            if (!impl_->load_moe_experts_placed(g, *mp, cfg_, slots_per_layer, opts.promote_thresh, err,
+                                                (gi == 0 && impl_->peer.active()) ? &impl_->peer : nullptr,
+                                                (gi == 0 && impl_->peer.active()) ? peer_slots_per_layer : 0)) {
+                return false;
+            }
             if (opts.promote_thresh > 0 && !mp->pinned_mxfp4_no_host) {
                 NC_CUDA_CHECK(cudaEventCreateWithFlags(&mp->promo_ev, cudaEventDisableTiming));
             }
             total_vram_exp += mp->vram_slots;
+            total_peer_exp += mp->peer_vram_slots;
             total_ram_bytes += mp->host_arena_bytes;
             placement_.expert_vram_gib[(size_t)gi] += (double)((size_t)mp->vram_slots * impl_->eb.total()) / (1024.0 * 1024.0 * 1024.0);
+            placement_.peer_expert_vram_gib += (double)((size_t)mp->peer_vram_slots * impl_->eb.total()) / (1024.0 * 1024.0 * 1024.0);
         }
     }
     placement_.total_vram_experts = total_vram_exp;
+    placement_.total_peer_experts = total_peer_exp;
     placement_.total_moe_experts = total_moe_exp;
     placement_.expert_ram_gib = (double)total_ram_bytes / (1024.0 * 1024.0 * 1024.0);
 
@@ -1644,9 +2003,17 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                          placement_.vram_slots_per_moe[(size_t)gi], cfg_.num_experts,
                          100.0 * placement_.vram_slots_per_moe[(size_t)gi] / cfg_.num_experts);
         }
-        std::fprintf(stderr, "[nc]   Total VRAM experts: %d/%d (%.1f%%) | Host RAM experts: %.2f GiB\n",
-                     total_vram_exp, total_moe_exp, 100.0 * total_vram_exp / total_moe_exp,
-                     placement_.expert_ram_gib);
+        if (impl_->peer.active()) {
+            std::fprintf(stderr, "[nc]   Peer GPU %d (%s, sm_%d, direct_signal=%d): experts=%.2f GiB (%d/%d slots/MoE = %.1f%%)\n",
+                         impl_->peer.dev_id, impl_->peer.dev_name.c_str(), impl_->peer.sm_version,
+                         (int)impl_->peer_direct_signal, placement_.peer_expert_vram_gib,
+                         placement_.peer_slots_per_moe, cfg_.num_experts,
+                         100.0 * placement_.peer_slots_per_moe / cfg_.num_experts);
+        }
+        std::fprintf(stderr, "[nc]   Total VRAM experts: %d/%d (%.1f%%, peer=%d) | Host RAM experts: %.2f GiB\n",
+                     total_vram_exp + total_peer_exp, total_moe_exp,
+                     100.0 * (total_vram_exp + total_peer_exp) / total_moe_exp,
+                     total_peer_exp, placement_.expert_ram_gib);
     }
     return true;
 }

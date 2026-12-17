@@ -195,4 +195,15 @@ void nc_sk_gemv_gpu(const uint8_t* weights, int sk_bits,
 // Fast GPU argmax for greedy decoding
 void nc_argmax_f32(const float* logits, int V, int32_t* d_out_id, float* d_out_val, cudaStream_t stream);
 
+// ---- Asymmetric Peer Experts Direct Hardware Signaling (PR #7310) ----
+// Copies `n_floats` from peer device `src` into mapped portable host buffer `dst_mapped`,
+// issues `__threadfence_system()`, and atomically publishes `val` to `d_flag_dev` on the last block.
+void nc_peer_copy_and_signal(const float* src, float* dst_mapped, int n_floats,
+                             int* d_blocks_finished, uint32_t* d_flag_dev, uint32_t val,
+                             cudaStream_t stream);
+
+// Polls mapped portable host flag `*d_flag_dev >= want_val` in hardware on the primary GPU,
+// then issues `__threadfence_system()` before subsequent reads of `dst_mapped`.
+void nc_wait_flag_ge(const volatile uint32_t* d_flag_dev, uint32_t want_val, cudaStream_t stream);
+
 }  // namespace strata::nemochonk
