@@ -9,7 +9,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-SHA256 = "cb95d735f811741568864b3f2e67fff3b60e43c6e337b66684dfc2f7725ec866"
+SHA256 = "ee706dccb4173dc5fb9f09cc8a52dde87f2f0a1b680aaf12bf82a4caaa6df620"
 
 
 def add_parser(sub):

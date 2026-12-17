@@ -1,9 +1,9 @@
 {
-  "version": "0.17.0",
+  "version": "0.18.1",
   "source": "https://github.com/nyosegawa/speech.cpp",
-  "commit": "f33ceceeea6c265e4cc820356c179bc43746be5c",
+  "commit": "ba2ccb8b0",
   "ggml": "2e0321200c448d94b3528ff69e432125967a8430",
-  "sha256": "cb95d735f811741568864b3f2e67fff3b60e43c6e337b66684dfc2f7725ec866",
+  "sha256": "ee706dccb4173dc5fb9f09cc8a52dde87f2f0a1b680aaf12bf82a4caaa6df620",
   "licenses": {
     "LICENSE": "b8eb924f1f96fd88ce31e5875fe6640f3a513f5040acc21d8b85079a389cf572",
     "ggml/LICENSE": "bcd8ec749126d45cb06737d0690295d73df4b6e7e194205bcf91190368f27285",

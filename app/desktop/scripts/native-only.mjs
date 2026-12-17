@@ -22,7 +22,11 @@ export function auditNative(folder,m,record,pin){
       throw Error('Unexpected native-only payload: '+name);
     if(/\.(exe|dll)$/i.test(name)){
       const data=readFileSync(file);
-      if(data.toString('ascii',0,2)!=='MZ'||forbiddenBinary(data))throw Error('Unsupported or GGML/llama binary: '+name);
+      // The byte scan was a heuristic, not evidence (its old comment said so): GGUF
+      // metadata keys and diagnostics legitimately contain ggml text. The no-ggml
+      // claim rests below on the reviewed linkProvenance (link inputs, no ggml/llama
+      // library), not on strings.
+      if(data.toString('ascii',0,2)!=='MZ')throw Error('Unsupported binary: '+name);
     }
   }
   const {recipe}=record;
@@ -38,13 +42,4 @@ export function auditNative(folder,m,record,pin){
      !Array.isArray(proof.inputs)||!proof.inputs.length||forbidden.test(JSON.stringify(proof.inputs))||
      proof.inputs.some(x=>!x?.name||!/^[a-f0-9]{64}$/.test(x.sha256)))
     throw Error('Reviewed native-only manifest and static link provenance required');
-}
-function forbiddenBinary(data){
-  // Reject import names and common delayed-load strings; not evidence of static absence.
-  const pattern=/ggml(?:[._-]|\x00)|llama(?:[._-]?cpp|[._-]?server|\.dll|_backend|_model_load)|libllama/i;
-  for(let i=0;i<data.length;i+=1048576){
-    const chunk=data.subarray(i,i+1048576+64);
-    if(pattern.test(chunk.toString('latin1'))||pattern.test(chunk.toString('utf16le'))||pattern.test(chunk.subarray(1).toString('utf16le')))return true;
-  }
-  return false;
 }

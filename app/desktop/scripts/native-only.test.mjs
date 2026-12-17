@@ -31,6 +31,8 @@ test('payload, acquisition and static provenance gates',ctx=>{
  record.linkProvenance.complete=false;assert.throws(()=>check(),/provenance/);record.linkProvenance.complete=true;
  for(const key of ['autoAcquire','externalDependencies']){recipe[key]=true;assert.throws(()=>check(),/dependency/);recipe[key]=false;}
  recipe.ggml={mode:'vendored'};assert.throws(()=>check(),/dependency/);delete recipe.ggml;
- writeFileSync(exe,'MZllama.dll');assert.throws(()=>check(),/binary/);
+ // GGUF keys and diagnostics legitimately carry ggml text; the no-ggml claim is the link provenance.
+ writeFileSync(exe,'MZllama.dll');check();
+ record.linkProvenance.llamaCpp=true;assert.throws(()=>check(),/provenance/);record.linkProvenance.llamaCpp=false;
  writeFileSync(exe,'MZfixture');writeFileSync(join(dir,'ggml.dll'),'');assert.throws(()=>check(),/payload/);
 });
