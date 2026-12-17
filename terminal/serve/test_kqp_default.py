@@ -96,7 +96,7 @@ class TestNvidia(CleanEnv):
         with pc([RTX5090]), contextlib.redirect_stdout(io.StringIO()):
             kd.with_kqp_default_env(cfg_cuda(), cfg_cuda()["args"], env)
         self.assertEqual(env, {"STRATA_SM120_PERF": "1"})
-        with mock.patch.object(kd, "on_windows", return_value=True):
+        with mock.patch.object(kd, "on_windows", return_value=True), mock.patch.object(kd, "B70_DEFAULT_ON", True):       # (the B70 default is dormant in 0.2.34: the rule is tested with the constant on)
             self.assertIsNotNone(decide(cfg_for("sycl"), {"STRATA_SM120_PERF": "1"}, cards=[B70]))       # only the NVIDIA family looks at them
         self.assertIsNotNone(decide(cfg_cuda(), {}, cards=[RTX5090]))
 
