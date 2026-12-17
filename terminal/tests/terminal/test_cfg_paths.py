@@ -176,6 +176,47 @@ class StaleConfigPaths(UpdaterCase):
         self.assertEqual(Path(cfg["exe"]), self.engine_exe(new_engine))
         self.assertEqual(path.read_bytes(), before)
 
+    def test_removed_shape_engine_paths_follow_the_same_shape_and_package_kind(self):
+        from unittest import mock
+        from strata_cli import cli
+
+        shape_root = self.components / "shapes" / "q4_lite" / "engine"
+        old = shape_root / f"0.1.74-{self.engine_kind}"
+        current = self.make_engine_folder(shape_root, "0.1.83")
+        newest_other_variant = shape_root / f"0.1.90-{PLATFORM}-cuda-cuda12"
+        other_shape = self.components / "shapes" / "q4_mid" / "engine" / old.name
+        for other in (newest_other_variant, other_shape):
+            other.mkdir(parents=True)
+        path = self.qwen_config("qwen4", exe="component:strata-q4-lite", cwd=str(old), lib_dirs=[str(old)])
+        path.write_text(json.dumps({**self.cfg_of(path), "vision": {"exe": str(old / "strata-vision")}}),
+                        encoding="utf-8")
+        before = path.read_bytes()
+
+        read = profiles.read_run_config(path)
+        self.assertEqual(read["exe"], "component:strata-q4-lite")
+        self.assertEqual(Path(read["cwd"]), current)
+        self.assertEqual(read["lib_dirs"], [str(current)])
+        self.assertEqual(Path(read["vision"]["exe"]), current / "strata-vision")
+        self.assertEqual(path.read_bytes(), before)
+        def check_start(*args, **kwargs):
+            self.assertEqual(self.cfg_of(path), read)
+            return 0
+        with mock.patch("serve.server.main", side_effect=check_start) as start:
+            self.assertEqual(cli.main(["serve", "--profile", "qwen4"]), 0)
+        start.assert_called_once()
+        self.assertEqual(cfg_paths.repair([path]), ([], []))
+
+    def test_shape_engine_only_repairs_paths_with_a_counterpart(self):
+        shape_root = self.components / "shapes" / "q4_lite" / "engine"
+        old = shape_root / f"0.1.74-{self.engine_kind}"
+        current = self.make_engine_folder(shape_root, "0.1.83")
+        missing = old / "not-installed"
+        other_shape = self.components / "shapes" / "q4_mid" / "engine" / old.name
+        self.assertIsNone(cfg_paths.resolve_path(str(current)))
+        self.assertIsNone(cfg_paths.resolve_path(str(self.root / "external" / old.name)))
+        self.assertEqual(cfg_paths.resolve_path(str(missing)), (str(missing), False))
+        self.assertEqual(cfg_paths.resolve_path(str(other_shape)), (str(other_shape), False))
+
     def test_the_paths_the_person_typed_and_the_data_are_left_alone(self):
         path = self.qwen_config("qwen")
         self.two_updates()
