@@ -149,6 +149,9 @@ void native_expert_i8_quantize(const float* x, int64_t n_rows, int64_t n_cols, v
 /// no host-to-device copy, so the write does not queue behind other copies in the copy engine (the prompt path's streamed experts).  False: too many bytes, or the launch failed.
 constexpr size_t kI8PutRecordMax = 512;
 bool native_expert_i8_put_record(void* dst, const void* src, size_t bytes, void* stream);
+/// The down form of the int8 tile kernels as a dense product; Q8_0 only.
+void native_i8_dense_down(int d_type, int64_t n_in, int64_t n_out, int tm, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
+                          const int32_t* ent_dst, int64_t n_rows, const void* x_img, int32_t* tile_off, float* out, void* stream);
 void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
                       const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x_q8_1,
                       void* scratch, float* out, void* stream);

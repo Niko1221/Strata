@@ -428,6 +428,21 @@ private:
     PinnedRing pf_ring_;          ///< #1996: the records above go up from a pinned slot, not from the pageable vector they are built in
     int32_t* pf_dev_ = nullptr;   ///< E-4: a prompt's rows' token / step / position records, uploaded at once
     int64_t pf_cap_ = 0;          ///< its capacity in ints
+    // STRATA_MTP_PREFILL_WIDE=<rows> (opt-in, HIP/CUDA): the prompt pass in groups of that many rows, its four Q8_0
+    // projections on the int8 tile kernels (native_i8_dense_down); see MtpDrafter::prefill_wide
+    struct Wide {
+        int w = 0;                 ///< rows a group; 0: not set up (or declined: `off`)
+        bool off = false;
+        uint8_t* mem = nullptr;    ///< one allocation, carved below
+        int32_t *tok = nullptr, *step = nullptr, *pos = nullptr, *gs_t = nullptr, *gs_th = nullptr, *ng = nullptr, *ed = nullptr, *to = nullptr;
+        unsigned long long* gp = nullptr;   ///< fc_embedding, fc_hidden, k_proj, v_proj
+        float *emb = nullptr, *en = nullptr, *e2 = nullptr, *hn = nullptr, *h2 = nullptr, *R = nullptr, *mixed = nullptr, *lo = nullptr, *rs = nullptr,
+              *inj = nullptr, *kc = nullptr, *vc = nullptr;
+        uint8_t* img = nullptr;
+        int64_t rows_done = 0, groups_done = 0;
+    } wide_;
+    bool prefill_wide(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, int64_t first_needed, int64_t* done,
+                      std::string& err);
     cudaStream_t side_ = nullptr;                    // the shared expert's branch of the draft graphs (CUDA)
     cudaEvent_t sh_fork_ = nullptr, sh_join_ = nullptr;
     cudaGraphExec_t round_exec_[2][kMtpGraphT] = {};

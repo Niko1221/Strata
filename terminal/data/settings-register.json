@@ -55941,6 +55941,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MTP_PREFILL_WIDE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/mtp.cpp",
+     "line": 2786,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "40aa3f557e",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "40aa3f557e",
+   "last_date": "2026-12-16",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Opt-in (HIP/CUDA): the MTP draft layer's prompt pass builds its K/V in groups of this many rows (32..512, a multiple of 8; measured at 128) with the four Q8_0 projections on the int8 tile kernels. Declines (one stderr line) when a projection is not Q8_0 at a covered shape or the buffers do not fit. Target tokens are unchanged; drafts can differ at rounding level.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MTP_PREFILL_WIDE_TM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/mtp.cpp",
+     "line": 2633,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "40aa3f557e",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "40aa3f557e",
+   "last_date": "2026-12-16",
+   "status": "research",
+   "owner": "core",
+   "note": "Debug: force the int8 tile width (2, 3, 4 or 8) of STRATA_MTP_PREFILL_WIDE's projections; unset = by the group's rows.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MTP_PRIORITY",
    "backends": [
     "cuda",

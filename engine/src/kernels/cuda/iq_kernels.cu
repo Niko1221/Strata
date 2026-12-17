@@ -8958,6 +8958,25 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     check("native_expert_i8/down");
 }
 
+// STRATA_MTP_PREFILL_WIDE (core/mtp.cpp): the DOWN form of the int8 tile kernels alone, as a dense product.  One group of `n_rows` entries; the
+// weights are plain GGUF rows [n_out][n_in] of `d_type` behind grp_ptr[0]; `x_img` is native_expert_i8_quantize's image of the [n_rows][n_in] activations;
+// out[ent_dst[r]] (row stride n_out) is written, not added.  grp_start = {0, n_rows}, n_groups = {1}, tile_off = 2 ints of device scratch.  tm: 2..4 or 8.
+void native_i8_dense_down(int d_type, int64_t n_in, int64_t n_out, int tm, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
+                          const int32_t* ent_dst, int64_t n_rows, const void* x_img, int32_t* tile_off, float* out, void* stream) {
+    if (d_type != 8 || n_in % 64 != 0 || n_out % 128 != 0 || n_rows <= 0) { std::fprintf(stderr, "native_i8_dense_down: shape not covered\n"); std::exit(1); }
+    cudaStream_t s = (cudaStream_t) stream;
+    NativeExpertLayout L;
+    L.gu_type = 8; L.d_type = 8; L.n_embd = n_out; L.n_ff = n_in; L.d_row = (size_t) (n_in / 32) * 34; L.gu_row = L.d_row; L.down_off = 0; L.up_off = 0;
+    L.bytes = L.d_row * (size_t) n_out;
+    tm = tm >= 8 ? 8 : tm <= 2 ? 2 : tm == 3 ? 3 : 4;
+    const int bm = tm == 8 ? 128 : 16 * tm;
+    i8_tiles_kernel<<<1, 256, 0, s>>>(grp_start, n_groups, bm, tile_off);
+    I8Args a{grp_ptr, grp_start, n_groups, tile_off, ent_dst, ent_dst, (const block_q8_1*) x_img, (block_q8_1*) x_img, out, L,
+             n_rows / bm + 1, 0, i8_n8_takes(i8_switch_parse(std::getenv("STRATA_I8_N8")), tm), false};
+    i8_launch<8, false>(tm, a, s);
+    check("native_i8_dense_down");
+}
+
 void native_expert_set_expdec(int on) { g_expdec = on < 0 ? -1 : (on ? 1 : 0); }
 int native_expert_expdec() { return expdec_mode(); }
 void native_expert_set_expdec_params(const NativeExpertExpdecParams& p) {

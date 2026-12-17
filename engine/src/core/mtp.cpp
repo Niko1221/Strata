@@ -39,6 +39,7 @@
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_qsa.hpp"
+#include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/native_router.hpp"
 #include "strata/core/halo_q4.hpp"
@@ -290,6 +291,7 @@ MtpDrafter::~MtpDrafter() {
     flush_mtp_profile_and_timing();
     for (auto& e : prefill_exec_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : prefill_dev_exec_) if (e) cudaGraphExecDestroy(e);
+    if (wide_.mem) cudaFree(wide_.mem);
     if (pf_dev_) cudaFree(pf_dev_);
     if (dense4_) cudaFree(dense4_);
     for (int tr = 0; tr < 2; ++tr) {
@@ -2762,6 +2764,198 @@ bool MtpDrafter::reserve_prefill(int64_t n, std::string& err) {
     return true;
 }
 
+// STRATA_MTP_PREFILL_WIDE=<rows> (opt-in; 32..512, a multiple of 8): the prompt pass's K/V for whole groups of that many
+// rows.  The same layer front as record_front(T, row0 < 0) - the same norms, hyper-connection read (in slices of 8), rope and K/V
+// append - but the four Q8_0 projections (fc_embedding, fc_hidden, k_proj, v_proj) run on the int8 tile kernels (native_i8_dense_down:
+// the activations staged once a tile and reused by its weight rows) instead of native_mmvq, whose multi-column kernel reads every
+// column's activations again for every output row (8 columns a pass: 9 x the weight bytes; measured: 2.0 us a row against 0.39 at
+// 256 rows).  Same quantization grid (Q8_0 weights, 32-value activation blocks at +-127), the activation scale in FP32 instead of
+// FP16 and one float step per 32 values instead of per 8: the K/V differ from the narrow pass at rounding level (measured: rel. rms
+// 2.1e-4 per projection), so drafts can differ; the target tokens do not depend on the drafts.  No graph: a group is ~25 launches.
+// Rows it does not take (before the first whole group it needs: none; the tail short of a group) are left to the narrow pass:
+// *done = the rows from the front this call covered (skipped ones included).  Declines (returns true, *done = 0) for --mtp-q4, a
+// shape the tile kernels do not cover, or when its buffers do not fit.
+bool MtpDrafter::prefill_wide(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, int64_t first_needed, int64_t* done,
+                              std::string& err) {
+    using namespace strata::kernels;
+    *done = 0;
+    static const int want = [] {
+#if defined(STRATA_GPU_METAL)
+        return 0;   // no int8 tile kernels in the Metal build (metal/src/engine/stubs_i8.cpp)
+#else
+        const char* v = std::getenv("STRATA_MTP_PREFILL_WIDE");
+        int w = v != nullptr ? std::atoi(v) : 0;
+        if (w <= 0) return 0;
+        w = std::max(32, std::min(512, w)) / 8 * 8;
+        return w;
+#endif
+    }();
+    if (want <= 0 || wide_.off) return true;
+    const ModelGeometry& g = *g_;
+    const int64_t N = g.n_embd, HC = g.hc, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv, KVN = NKV * HD;
+    const QsaShapes s = shapes_of(g);
+    int wt[4];
+    const void* wp[4] = {wq("fc_embedding.weight", wt[0]), wq("fc_hidden.weight", wt[1]), wq("self_attn.k_proj.weight", wt[2]),
+                         wq("self_attn.v_proj.weight", wt[3])};
+    const int W = want;
+    if (wide_.w == 0) {
+        const bool shape_ok = N % 128 == 0 && KVN % 128 == 0 && wt[0] == GGML_Q8_0 && wt[1] == GGML_Q8_0 && wt[2] == GGML_Q8_0 &&
+                              wt[3] == GGML_Q8_0 && wp[0] && wp[1] && wp[2] && wp[3];
+        const uint64_t Wu = (uint64_t) W, fl = Wu * N * 4 + Wu * HC * N * 3 + Wu * (uint64_t) g.hc_lr + Wu * HC * 2 + Wu * KVN * 2;
+        const uint64_t ints = Wu + Wu * 4 + Wu * NH + 2 + 2 + 2 + Wu * HC + 4;
+        const uint64_t imgb = Wu * HC * (uint64_t) (N / 32) * 36 + 256;
+        const uint64_t total = fl * 4 + ints * 4 + 64 + imgb + 4096;
+        if (!shape_ok || cudaMalloc((void**) &wide_.mem, (size_t) total) != cudaSuccess) {
+            (void) cudaGetLastError();
+            wide_.mem = nullptr;
+            wide_.off = true;
+            std::fprintf(stderr, "strata mtp: STRATA_MTP_PREFILL_WIDE=%d not taken (%s); the prompt pass stays on the narrow groups\n", W,
+                         shape_ok ? "its buffers do not fit" : "the projections are not Q8_0 at a covered shape");
+            return true;
+        }
+        uint8_t* q = wide_.mem;
+        auto take = [&](uint64_t bytes) { uint8_t* r = q; q += (bytes + 63) & ~63ull; return r; };
+        wide_.gp = (unsigned long long*) take(4 * 8);
+        wide_.emb = (float*) take(Wu * N * 4); wide_.en = (float*) take(Wu * N * 4); wide_.e2 = (float*) take(Wu * N * 4);
+        wide_.mixed = (float*) take(Wu * N * 4);
+        wide_.hn = (float*) take(Wu * HC * N * 4); wide_.h2 = (float*) take(Wu * HC * N * 4); wide_.R = (float*) take(Wu * HC * N * 4);
+        wide_.lo = (float*) take(Wu * (uint64_t) g.hc_lr * 4); wide_.rs = (float*) take(Wu * HC * 4); wide_.inj = (float*) take(Wu * HC * 4);
+        wide_.kc = (float*) take(Wu * KVN * 4); wide_.vc = (float*) take(Wu * KVN * 4);
+        wide_.tok = (int32_t*) take(Wu * 4); wide_.step = (int32_t*) take(Wu * 16); wide_.pos = (int32_t*) take(Wu * NH * 4);
+        wide_.gs_t = (int32_t*) take(8); wide_.gs_th = (int32_t*) take(8); wide_.ng = (int32_t*) take(8); wide_.to = (int32_t*) take(16);
+        wide_.ed = (int32_t*) take(Wu * HC * 4);
+        wide_.img = take(imgb);
+        const unsigned long long gp[4] = {(unsigned long long) (uintptr_t) wp[0], (unsigned long long) (uintptr_t) wp[1],
+                                          (unsigned long long) (uintptr_t) wp[2], (unsigned long long) (uintptr_t) wp[3]};
+        const int32_t gs_t[2] = {0, W}, gs_th[2] = {0, (int32_t) (W * HC)}, one = 1;
+        std::vector<int32_t> ed((size_t) (W * HC));
+        for (size_t i = 0; i < ed.size(); ++i) ed[i] = (int32_t) i;
+        if (cudaMemcpy(wide_.gp, gp, sizeof gp, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(wide_.gs_t, gs_t, 8, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(wide_.gs_th, gs_th, 8, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(wide_.ng, &one, 4, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(wide_.ed, ed.data(), ed.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "mtp prefill (wide): the group tables did not upload";
+            return false;
+        }
+        wide_.w = W;
+        std::fprintf(stderr, "strata mtp: STRATA_MTP_PREFILL_WIDE=%d: the prompt pass builds its K/V in groups of %d rows, the Q8_0 projections on "
+                             "the int8 tile kernels (%.1f MiB of buffers on CUDA%d; drafts are not bit-identical to the narrow pass)\n",
+                     W, W, (double) total / 1048576.0, device_);
+    }
+    // the rows: skip what the window never reaches, then whole groups; the tail is the narrow pass's
+    const int64_t a = std::min<int64_t>(n, std::max<int64_t>(0, first_needed - cell0));
+    const int64_t groups = (n - a) / W;
+    if (groups <= 0) { *done = a >= n ? n : 0; return true; }
+    static const int tm_env = [] { const char* v = std::getenv("STRATA_MTP_PREFILL_WIDE_TM"); return v != nullptr ? std::atoi(v) : 0; }();
+    const int tm_t = tm_env > 0 ? tm_env : (W >= 512 ? 8 : 4), tm_th = tm_env > 0 ? tm_env : (W * HC >= 512 ? 8 : 4);
+    // every group's records, alive until the sync below (a pageable async copy may read them late)
+    const int64_t rows = groups * W, per_row = 1 + 4 + NH;
+    std::vector<int32_t> rec((size_t) (rows * per_row));
+    int32_t* tk = rec.data();
+    int32_t* stp = tk + rows;
+    int32_t* ps = stp + 4 * rows;
+    for (int64_t i = 0; i < rows; ++i) {
+        const int64_t cell = cell0 + a + i;
+        tk[i] = next_tokens[a + i];
+        stp[i * 4 + 0] = (int32_t) cell;
+        stp[i * 4 + 1] = (int32_t) (cell + 1);
+        stp[i * 4 + 2] = (int32_t) ((cell + 1) / 4);
+        stp[i * 4 + 3] = (int32_t) (cell + 1);
+        for (int64_t h = 0; h < NH; ++h) ps[i * NH + h] = (int32_t) cell;
+    }
+    const WeightRef* we = wt_->find("token_embd.weight");
+    if (!we) { err = "mtp: token_embd.weight is missing"; return false; }
+    const int64_t HCN = HC * N;
+    cudaStream_t cs = cs_;
+    try {
+        for (int64_t gi = 0; gi < groups; ++gi) {
+            const int64_t r0 = gi * W;
+            const float* Rin = R_rows + (size_t) (a + r0) * HCN;
+            if (cudaMemcpyAsync(wide_.tok, tk + r0, (size_t) W * 4, cudaMemcpyHostToDevice, cs) != cudaSuccess ||
+                cudaMemcpyAsync(wide_.step, stp + r0 * 4, (size_t) W * 16, cudaMemcpyHostToDevice, cs) != cudaSuccess ||
+                cudaMemcpyAsync(wide_.pos, ps + r0 * NH, (size_t) (W * NH) * 4, cudaMemcpyHostToDevice, cs) != cudaSuccess) {
+                err = std::string("mtp prefill (wide): ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            // ---- the two input branches
+            if (const NativeEmbed* ne = native_embed()) {
+                ne->gather_dev(wide_.tok, W, wide_.emb, cs);
+            } else {
+                const auto* codes = (const uint8_t*) we->data;
+                const auto* scales = (const float*) (codes + we->codes_bytes);
+                const auto* offsets = we->has_offset ? (const float*) (codes + we->codes_bytes + we->scales_bytes) : nullptr;
+                embedding_gather_dev(codes, scales, offsets, wide_.tok, W, we->ne0, we->code_bits, we->code_bias, we->group_elems,
+                                     (uint64_t) (we->ne0 / (8 / we->code_bits)), (uint64_t) (we->ne0 / we->group_elems), wide_.emb, cs);
+            }
+            native_qsa_rms_norm_weighted(wide_.emb, f32("pre_fc_norm_embedding.weight"), wide_.en, (int) N, W, EPS, cs);
+            native_expert_i8_quantize(wide_.en, W, N, wide_.img, cs);
+            native_i8_dense_down(8, N, N, tm_t, wide_.gp + 0, wide_.gs_t, wide_.ng, wide_.ed, W, wide_.img, wide_.to, wide_.e2, cs);
+            if (hnorm_stream_)
+                native_qsa_rms_norm_grouped(Rin, f32("pre_fc_norm_hidden.weight"), wide_.hn, (int) N, (int) HC, (int) (W * HC), EPS, cs);
+            else
+                native_qsa_rms_norm_weighted(Rin, f32("pre_fc_norm_hidden.weight"), wide_.hn, (int) (HC * N), W, EPS, cs);
+            native_expert_i8_quantize(wide_.hn, W * HC, N, wide_.img, cs);
+            native_i8_dense_down(8, N, N, tm_th, wide_.gp + 1, wide_.gs_th, wide_.ng, wide_.ed, W * HC, wide_.img, wide_.to, wide_.h2, cs);
+            add_streams_broadcast(wide_.h2, wide_.e2, wide_.R, N, (int) HC, W, cs);
+            // ---- the attention hyper-connection, in slices of 8 rows (every row's outputs are its own)
+            for (int t0 = 0; t0 < W; t0 += 8) {
+                FusedGrArgs fa[kFusedGrMaxT];
+                const int nt = std::min(8, W - t0);
+                for (int j = 0; j < nt; ++j) {
+                    const int t = t0 + j;
+                    fa[j].R = wide_.R + (size_t) t * HC * N; fa[j].R_out = wide_.R + (size_t) t * HC * N; fa[j].apply = false;
+                    fa[j].w_norm = f32("attn_hyper_connection.hc_norm.weight");
+                    fa[j].w_down = bf16("attn_hyper_connection.input_mix_weight_down.weight");
+                    fa[j].w_up = bf16("attn_hyper_connection.input_mix_weight_up.weight");
+                    fa[j].w_inject = bf16("attn_hyper_connection.block_inject_weight.weight");
+                    fa[j].eps = EPS; fa[j].lo = wide_.lo + t * g.hc_lr; fa[j].rs = wide_.rs + t * HC;
+                    fa[j].inject_out = wide_.inj + t * HC; fa[j].mixed = wide_.mixed + (size_t) t * N;
+                }
+                (void) fused_gr_read_multi(fa, nt, xn_, cs);
+            }
+            // ---- attention: K/V into the layer's own cache
+            native_expert_i8_quantize(wide_.mixed, W, N, wide_.img, cs);
+            native_i8_dense_down(8, N, KVN, tm_t, wide_.gp + 2, wide_.gs_t, wide_.ng, wide_.ed, W, wide_.img, wide_.to, wide_.kc, cs);
+            native_i8_dense_down(8, N, KVN, tm_t, wide_.gp + 3, wide_.gs_t, wide_.ng, wide_.ed, W, wide_.img, wide_.to, wide_.vc, cs);
+            native_qsa_rms_norm_weighted(wide_.kc, f32("self_attn.k_norm.weight"), wide_.kc, (int) HD, (int) (W * NKV), EPS, cs);
+            for (int t = 0; t < W; ++t) {
+                float* kc = wide_.kc + (size_t) t * KVN;
+                if (native_rope_enabled()) native_rope_apply(kc, kc, (int) NKV, (int) HD, (int) s.n_rot, rope_scaling(), wide_.pos + t * NH, cs);
+                else rope_neox_apply(kc, kc, (int) NKV, (int) HD, (int) s.n_rot, st_.cos_tab, st_.sin_tab, wide_.pos + t * NH, cs);
+            }
+            if (st_.kv_rot) {
+                fwht256_inplace_cuda(wide_.kc, (int64_t) W * NKV, cs);
+                fwht256_inplace_cuda(wide_.vc, (int64_t) W * NKV, cs);
+            }
+            for (int t0 = 0; t0 < W; t0 += 8) {   // (the batched appends were written for a window of up to 8)
+                const int nt = std::min(8, W - t0);
+                const int32_t* step = wide_.step + t0 * 4;
+                const float* kc = wide_.kc + (size_t) t0 * KVN;
+                const float* vc = wide_.vc + (size_t) t0 * KVN;
+                if (st_.kv_q4)
+                    kv_append_q4_steps(st_.k_q4, st_.v_q4, st_.page_table, step, 4, nt, kc, vc, s, cs, &st_.host);
+                else if (st_.kv_int8)
+                    kv_append_q8_steps(st_.k_q, st_.v_q, st_.k_scale, st_.v_scale, st_.page_table, step, 4, kc, vc, (int) KVN, nt, s, cs, &st_.host);
+                else
+                    for (int j = 0; j < nt; ++j)
+                        kv_append_step(st_.k_pool, st_.v_pool, st_.page_table, step + j * 4, kc + (size_t) j * KVN, vc + (size_t) j * KVN, s, cs, &st_.host);
+            }
+        }
+    } catch (const std::exception& e) {
+        err = std::string("mtp prefill (wide): ") + e.what();
+        return false;
+    }
+    if (cudaStreamSynchronize(cs) != cudaSuccess) {
+        err = std::string("mtp prefill (wide): ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    wide_.rows_done += rows;
+    wide_.groups_done += groups;
+    *done = a + rows;
+    return true;
+}
+
 bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err,
                          bool sync) {
     if (kv_skipped_) { err = "mtp: this drafter owns shared weights only (no private K/V)"; return false; }
@@ -2779,6 +2973,14 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     const int64_t HCN = g_->hc * g_->n_embd;
     // cells the window can never reach again need no K/V
     const int64_t first_needed = this->first_needed();
+    if (n > 0) {   // STRATA_MTP_PREFILL_WIDE: whole wide groups first, the rest below as before
+        int64_t wdone = 0;
+        if (!prefill_wide(R_rows, next_tokens, n, cell0, first_needed, &wdone, err)) return false;
+        if (wdone > 0) {
+            R_rows += (size_t) wdone * HCN; next_tokens += wdone; n -= wdone; cell0 += wdone;
+            if (n <= 0) { ms_prefill += ms_since(t0); return true; }
+        }
+    }
     // E-4: every group's token / step / position records uploaded at once; each group is then device copies and a
     // graph on the one stream, with a single sync at the end (a group of <= max_t rows used to be staged in mapped
     // memory and synced before the next: ~5,500 host round trips on a 32K prompt).  The same work in the same
