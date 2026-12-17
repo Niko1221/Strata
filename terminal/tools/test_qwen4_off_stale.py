@@ -50,8 +50,8 @@ def run_setup_over(old: dict, run_install, **kw) -> dict:
     cleaners = []
     real = setup.qwen4_off_cleaner
 
-    def spy(a, loop_on):
-        cleaners.append(real(a, loop_on))
+    def spy(a, loop_on, **kw):
+        cleaners.append(real(a, loop_on, **kw))
         return cleaners[-1]
     with mock.patch.object(setup, "qwen4_off_cleaner", side_effect=spy):
         rc, written, *_ = run_install(**kw)
@@ -71,6 +71,7 @@ class SetupOff(unittest.TestCase):
     """Off in setup, for the .strata build (standalone host) and the GGUF build, from every earlier state."""
 
     def strata(self, old, **kw):
+        kw.setdefault("vram_gb", 32.0)          # an AMD card that holds Balanced: Auto keeps the draft layer (a spilled tier is plain under Auto, qwen4_fit.HIP_SPILL_PLAIN_WHY)
         return run_setup_over(old, T.Install().run_install, model="Balanced", ple="q4", **kw)
 
     def gguf(self, old, **kw):

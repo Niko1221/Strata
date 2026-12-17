@@ -703,6 +703,11 @@ html[data-motion='reduced'] .task-tree-row[data-leaving] { opacity: 0; }
 .native-download-size { margin-right:auto; font-variant-numeric:tabular-nums; }
 /* a short note under a control (SSD streaming, Doesn't fit, a long context, the drafter download): the icon sits beside the words */
 .native-spill-note { display:flex; align-items:center; gap:8px; margin:0; }
+.native-v3-update { display:flex; flex-wrap:wrap; align-items:center; gap:8px 14px; margin:8px 0; padding:10px 14px; border:1px solid var(--line, rgba(128,128,128,.35)); border-radius:10px; }
+.native-v3-update[data-later="true"] { padding:4px 10px; border-style:dashed; }
+.native-v3-update p { margin:0; flex:1 1 320px; }
+.native-v3-mark { display:inline-block; font-size:12px; font-weight:600; padding:2px 8px; border-radius:999px; border:1px solid currentColor; opacity:.85; }
+.native-v3-actions { display:flex; gap:8px; }
 .native-spill-note > svg { flex:none; }
 .native-path { display:block; font-size:11px; line-height:1.8; overflow-wrap:anywhere; margin:16px 0; }
 .native-settings { margin-top:0; border-top:1px solid var(--st-line-soft); padding-top:15px; }

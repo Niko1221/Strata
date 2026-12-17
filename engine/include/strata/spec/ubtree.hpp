@@ -274,6 +274,97 @@ inline int pack_tree_dfs_ops(const int32_t* parent, int T, int32_t* ops_out) {
     return max_sp;
 }
 
+/// Additive T<=16 rooted token-tree plan for R9700 (STRATA_R9700_Q4=1), leaving TreePlan::kMaxT == 8 untouched.
+struct TreePlan16 {
+    static constexpr int kMaxT = 32;
+    int T = 1;
+    int32_t tok[kMaxT] = {};
+    int32_t parent[kMaxT] = {};
+    int32_t depth[kMaxT] = {};
+    uint32_t anc_mask[kMaxT] = {};
+    float reach[kMaxT] = {};
+    float draft_p[kMaxT] = {};          ///< optional conditional draft prob for Leviathan multi-branch walk
+    const float* d_draft_p = nullptr;   ///< optional device-resident draft prob buffer (nullable for greedy)
+
+    bool is_linear_prefix(int n) const {
+        const int lim = std::clamp(n, 1, T);
+        if (parent[0] != -1) return false;
+        for (int u = 1; u < lim; ++u) if (parent[u] != u - 1) return false;
+        return true;
+    }
+};
+
+inline int walk_tree16_greedy(const TreePlan16& plan, int active_T, const int32_t* ver_out,
+                              int32_t* path_out, int32_t* emitted_out) {
+    const int T = std::clamp(active_T, 1, plan.T);
+    int u = 0, a = 0;
+    path_out[0] = 0;
+    emitted_out[0] = ver_out[0];
+    while (true) {
+        const int32_t target = ver_out[u];
+        int match = -1;
+        for (int v = u + 1; v < T; ++v) {
+            if (plan.parent[v] == u && plan.tok[v] == target) { match = v; break; }
+        }
+        if (match < 0) break;
+        ++a;
+        path_out[a] = match;
+        emitted_out[a] = ver_out[match];
+        u = match;
+    }
+    return a;
+}
+
+/// Heavy-child-last DFS op packer for arbitrary rooted trees up to T=16 (provably bounds stack depth <= 3).
+inline int pack_tree16_dfs_ops(const int32_t* parent, int T, int32_t* ops_out) {
+    const int n = std::clamp(T, 1, TreePlan16::kMaxT);
+    bool linear = (parent[0] == -1);
+    for (int u = 1; u < n; ++u) if (parent[u] != u - 1) linear = false;
+    uint32_t child_mask[TreePlan16::kMaxT] = {};
+    uint8_t sz[TreePlan16::kMaxT] = {};
+    for (int u = 0; u < n; ++u) sz[u] = 1;
+    for (int u = n - 1; u >= 1; --u) {
+        const int p = parent[u];
+        if (p >= 0 && p < u) { child_mask[p] |= (1u << u); sz[p] += sz[u]; }
+    }
+    int dfs_u[TreePlan16::kMaxT], dfs_r[TreePlan16::kMaxT], dfs_pop[TreePlan16::kMaxT];
+    int top = 0, sp = 0, max_sp = 0, n_out = 0;
+    dfs_u[top] = 0; dfs_r[top] = -1; dfs_pop[top] = 0; ++top;
+    while (top > 0) {
+        --top;
+        const int u = dfs_u[top], rslot = dfs_r[top], do_pop = dfs_pop[top];
+        if (do_pop) --sp;
+        int sslot = -1;
+        const uint32_t m = child_mask[u];
+        if (m == 0u) {
+        } else if ((m & (m - 1u)) == 0u) {
+            int c = 0; while (((m >> c) & 1u) == 0u) ++c;
+            dfs_u[top] = c; dfs_r[top] = -1; dfs_pop[top] = 0; ++top;
+        } else {
+            int heavy = -1, hsz = -1;
+            for (int c = 1; c < n; ++c)
+                if (((m >> c) & 1u) && (int) sz[c] > hsz) { hsz = (int) sz[c]; heavy = c; }
+            sslot = sp++;
+            if (sp > max_sp) max_sp = sp;
+            dfs_u[top] = heavy; dfs_r[top] = sslot; dfs_pop[top] = 1; ++top;
+            int first_light = -1;
+            for (int c = 1; c < n; ++c) if (((m >> c) & 1u) && c != heavy) { first_light = c; break; }
+            for (int c = n - 1; c >= 1; --c) {
+                if (((m >> c) & 1u) && c != heavy) {
+                    dfs_u[top] = c; dfs_r[top] = (c == first_light) ? -1 : sslot; dfs_pop[top] = 0; ++top;
+                }
+            }
+        }
+        ops_out[n_out++] = (u & 31) | (((rslot + 1) & 15) << 5) | (((sslot + 1) & 15) << 9);
+    }
+    for (int i = n_out; i < TreePlan16::kMaxT; ++i) ops_out[i] = 0;
+    if (n_out > 0) {
+        ops_out[0] |= (1 << 17);   // 5-bit node id encoding for T<=32
+        if (linear) ops_out[0] |= (1 << 16);
+    }
+    return max_sp;
+}
+
 /// Purely deterministic acceptance-regime gate for UBTree speculation.
 /// Activates tree speculation only in the low-acceptance regime (e.g., hard prose/reasoning
 /// where tree branching adds +0.15..+0.25 tok/rd, far exceeding the ~0.10 ms/rd tree cost),

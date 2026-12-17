@@ -17,5 +17,8 @@
  "upd16": "Puedes cargarlo de nuevo desde Modelos.",
  "upd17": "Hay un modelo en ejecución que no se inició desde esta aplicación, así que no se cambió nada. Deténlo y vuelve a actualizar el motor.",
  "upd18": "Strata descarga la actualización, detiene el modelo cargado si hay uno, instala la actualización y se reinicia. Se conservan tus modelos, chats y ajustes, y después el modelo se vuelve a cargar.",
- "upd19": "Otra actualización sigue en curso. Espera a que termine."
+ "upd19": "Otra actualización sigue en curso. Espera a que termine.",
+ "upd20": "Preparando el modelo para el motor más rápido (una sola vez, unos {0} min)",
+ "upd21": "El motor más rápido necesita {0} GB de espacio libre en disco una sola vez y en {2} hay {1} GB libres. No se ha cambiado nada; libere espacio y vuelva a pulsar «Cargar».",
+ "upd22": "El motor más rápido necesita el lector de imágenes y el archivo de imágenes, y falta uno de los dos. No se ha cambiado nada; actualice el motor en «Ajustes» y vuelva a pulsar «Cargar»."
 }

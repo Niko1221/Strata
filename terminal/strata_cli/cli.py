@@ -210,6 +210,10 @@ def parser() -> argparse.ArgumentParser:
     models_move.add_argument("--plan", action="store_true", help="say what would happen and change nothing")
     models_move.add_argument("--cancel-file", metavar="PATH", help="stop (safely) when this file appears")
     models_move.add_argument("--output", choices=("human", "json", "jsonl"), default="human")
+    from strata_cli import tier_update_cmd
+    tier_update_cmd.add_parser(models_sp)
+    from strata_cli import route_move_cmd
+    route_move_cmd.add_parser(models_sp)
     from strata_cli import drafting_cmd
     drafting_cmd.add_parser(sp)
     from strata_cli import split_cmd
@@ -616,6 +620,12 @@ def _models(a: argparse.Namespace) -> int:
         return _success({"plan": result}, machine=a.output == "json", human=_import_words(result))
     if a.models_command == "move":
         return _models_move(a)
+    if a.models_command == "update":
+        from strata_cli import tier_update_cmd
+        return tier_update_cmd.run(a)
+    if a.models_command == "move-to-main":
+        from strata_cli import route_move_cmd
+        return route_move_cmd.run(a)
     if a.models_command == "remove":
         return _models_remove(a)
     if a.models_command == "reset":
@@ -2184,7 +2194,7 @@ def _components_plan(a: argparse.Namespace) -> int:
 def _components_engine(a: argparse.Namespace) -> int:
     """Which engine package the local component folder offers this PC. Read-only; a missing engine is a notice with a
     non-zero exit (5), never a fetch."""
-    from strata_control import engine_component
+    from strata_control import engine_component, shape_engine
     root = Path(a.components_dir) if a.components_dir else None
     try:
         report = engine_component.status(root, backend=a.backend, full=a.full)
@@ -2205,7 +2215,7 @@ def _components_engine(a: argparse.Namespace) -> int:
     else:
         print(report["notice"], file=sys.stderr)
     for row in report.get("shapes") or []:             # the engines of model shapes, only on a PC that has one (strata_control/shape_engine.py)
-        print(f"engine for {row['shape']}  " + (f"{row['engine']['exe']}  (version {row['engine']['version']})" if row["usable"] else str(row.get("notice"))))
+        print(f"engine for {shape_engine.label(row['shape'])}  " + (f"{row['engine']['exe']}  (version {row['engine']['version']})" if row["usable"] else str(row.get("notice"))))
     notice = engine_component.cached_notice(root)
     if notice:
         print(notice)

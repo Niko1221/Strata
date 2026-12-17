@@ -7,8 +7,8 @@ import type { UpdateCheckResult } from './types';
  */
 const KEY = 'strata.update-check.v1';
 
-interface Stored { result: UpdateCheckResult; appVersion: string | null; engineVersion: string | null; controlVersion?: string | null }
-export interface InstalledVersions { appVersion?: string | null; engineVersion?: string | null; controlVersion?: string | null }
+interface Stored { result: UpdateCheckResult; appVersion: string | null; engineVersion: string | null; controlVersion?: string | null; shapeVersions?: string | null }
+export interface InstalledVersions { appVersion?: string | null; engineVersion?: string | null; controlVersion?: string | null; shapeVersions?: string | null }
 
 const same = (a: string | null | undefined, b: string | null | undefined) => (a ?? null) === (b ?? null);
 
@@ -18,13 +18,13 @@ export function readUpdateCache(now: InstalledVersions): UpdateCheckResult | nul
     if (!stored?.result?.strata?.status || !stored.result.engine?.status || !stored.result.checkedAt) return null;
     // Still loading (no app version yet): show nothing rather than a result that may belong to the version before an update.
     if (!now.appVersion) return null;
-    if (!same(stored.appVersion, now.appVersion) || !same(stored.engineVersion, now.engineVersion) || !same(stored.controlVersion, now.controlVersion)) return null;
+    if (!same(stored.appVersion, now.appVersion) || !same(stored.engineVersion, now.engineVersion) || !same(stored.controlVersion, now.controlVersion) || !same(stored.shapeVersions, now.shapeVersions)) return null;
     return stored.result;
   } catch { return null; }
 }
 
 export function saveUpdateCache(result: UpdateCheckResult, now: InstalledVersions) {
-  try { localStorage.setItem(KEY, JSON.stringify({ result, appVersion: now.appVersion ?? null, engineVersion: now.engineVersion ?? null, controlVersion: now.controlVersion ?? null } satisfies Stored)); } catch { /* Not remembering a result is harmless. */ }
+  try { localStorage.setItem(KEY, JSON.stringify({ result, appVersion: now.appVersion ?? null, engineVersion: now.engineVersion ?? null, controlVersion: now.controlVersion ?? null, shapeVersions: now.shapeVersions ?? null } satisfies Stored)); } catch { /* Not remembering a result is harmless. */ }
 }
 
 export function clearUpdateCache() {

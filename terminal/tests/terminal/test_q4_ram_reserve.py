@@ -57,7 +57,7 @@ class Argv(unittest.TestCase):
 
     def test_ready_strata_q4_lite_gets_the_flag_and_the_qwen4exp_engine_nothing(self):
         with mock.patch.dict(F.STRATA_BUILD_FLAG_READY, {"ram_reserve": True}):
-            self.assertEqual(F.ram_reserve_args("Compact", "cuda", 2048), ["--ram-reserve-mib", "2048"])
+            self.assertEqual(F.ram_reserve_args("Compact", "hip", 2048), ["--ram-reserve-mib", "2048"])          # AMD: the standalone host (NVIDIA's tier is the main route: no such flag)
             self.assertEqual(F.ram_reserve_args("Balanced", "hip", 13107), ["--ram-reserve-mib", "13107"])
             self.assertEqual(F.ram_reserve_args("Compact", "metal", 2048), [])          # a Mac tier runs the qwen4exp strata
             self.assertEqual(F.ram_reserve_args("UD-Q4_K_XL", "cuda", 2048), [])         # the GGUF build too: no such flag there
