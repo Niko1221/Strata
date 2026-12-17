@@ -174,7 +174,7 @@ int main(int argc, char** argv) {
     }
     cudaStream_t stream;
     ck(cudaStreamCreate(&stream), "cudaStreamCreate");
-    ck(cudaFuncSetAttribute(gdn_tc_prep_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcPrepSmem), "attr prep");
+    ck(cudaFuncSetAttribute(gdn_tc_prep_kernel<3>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcPrepSmem), "attr prep");
     ck(cudaFuncSetAttribute(gdn_tc_scan_sm75_kernel<3, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSm75<4>), "attr scan");
     std::printf("sm_75 plan: %d blocks of %d threads, %zu B shared memory a block\n", HV * 4, (GTC_CW8 / 4) * 32,
                 kTcScanSmemSm75<4>);
@@ -216,7 +216,7 @@ int main(int argc, char** argv) {
         }
         for (size_t i = 0; i < ntok * HV; ++i) {
             gate[i] = std::log(0.5f + 0.499f * rng.u());   // g = exp(gate) in (0.5, 0.999)
-            beta[i] = sigm(2.0f * rng.n());
+            beta[i] = 1.0f / (1.0f + std::exp(-2.0f * rng.n()));
         }
         for (size_t i = 0; i < ny; ++i) z[i] = 0.5f * rng.n();
         for (int i = 0; i < S; ++i) gamma[i] = 1.0f + 0.1f * rng.n();
