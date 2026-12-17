@@ -292,6 +292,11 @@ def fit_start(cfg: dict, args: list, vram_mib: float | None, backend: str | None
     def flag(name):
         return args[args.index(name) + 1] if name in args and args.index(name) + 1 < len(args) else None
 
+    # Extended caches have a different layout. Even a custom name containing
+    # "flash-next" must not let the 13-layer heuristic rewrite their window.
+    if "--kv-tail" in args or "--kv-tail-tokens" in args or str(flag("--kv")).lower().startswith("kvarn"):
+        return args, None, ""
+
     res_s = flag("--kv-resident")
     kv_resident = int(res_s) if res_s and str(res_s).isdigit() else 0
     ctx_s = flag("--max-context")

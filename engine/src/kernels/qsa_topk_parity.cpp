@@ -29,6 +29,87 @@ void ck(cudaError_t e, const char* w) {
     if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", w, cudaGetErrorString(e)); std::exit(2); }
 }
 
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+bool check_long_select(int nq, bool request_compact) {
+    const auto s = k::qsa_real_shapes();
+    const int64_t blocks = 262144 / s.idx_block + 2, cap = k::qsa_selection_width(k::kTopkMaxCells, s);
+    std::mt19937 rng(987);
+    std::normal_distribution<float> nd;
+    std::vector<float> keys((blocks + 1 + nq * s.idx_n_head) * s.idx_dim);
+    for (float& value : keys) value = nd(rng);
+    float *pooled, *scores, *reference;
+    int32_t *steps, *ids, *expected, *scratch;
+    ck(cudaMalloc(&pooled, keys.size() * sizeof(float)), "keys");
+    ck(cudaMalloc(&scores, nq * blocks * sizeof(float)), "scores");
+    ck(cudaMalloc(&reference, nq * blocks * sizeof(float)), "reference");
+    ck(cudaMalloc(&steps, nq * k::kStepCount * sizeof(int32_t)), "steps");
+    ck(cudaMalloc(&ids, nq * cap * sizeof(int32_t)), "ids");
+    ck(cudaMalloc(&expected, nq * cap * sizeof(int32_t)), "expected");
+    ck(cudaMalloc(&scratch, k::qsa_topk_multi_scratch_ints(nq) * sizeof(int32_t)), "scratch");
+    float* dead = pooled + blocks * s.idx_dim;
+    float* q = dead + s.idx_dim;
+    cudaStream_t stream;
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    ck(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
+    ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "capture");
+    const bool compact = k::qsa_block_select_long(pooled, dead, q, steps, nq, blocks, cap, s, scores, ids, stream,
+                                                   scratch, request_compact);
+    ck(cudaStreamEndCapture(stream, &graph), "end capture");
+    ck(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate");
+    bool ok = true;
+    for (int ctx : {113, 65536, 262005, 262006, 262007, 262008, 262144}) {
+        if (ctx == 262008) std::fill(keys.begin(), keys.end(), 0.f);  // all full blocks tied
+        std::vector<int32_t> st(nq * k::kStepCount);
+        for (int i = 0; i < nq; ++i) {
+            const int n = ctx - nq + i + 1;
+            int32_t* row = st.data() + i * k::kStepCount;
+            row[k::kStepPos] = n - 1;
+            row[k::kStepNKv] = n;
+            row[k::kStepNBid] = n / (int) s.idx_block;
+            row[k::kStepWidth] = (int32_t) k::qsa_selection_width(n, s);
+        }
+        ck(cudaMemcpyAsync(pooled, keys.data(), keys.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "keys");
+        ck(cudaMemcpyAsync(steps, st.data(), st.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "steps");
+        k::qsa_block_scores(pooled, dead, q, steps, nq, blocks, s, reference, stream);
+        k::qsa_block_topk_ref(reference, steps, nq, blocks, cap, s, expected, stream);
+        ck(cudaGraphLaunch(exec, stream), "replay");
+        ck(cudaStreamSynchronize(stream), "sync");
+        std::vector<float> a(nq * blocks), b(nq * blocks);
+        std::vector<int32_t> x(nq * cap), y(nq * cap);
+        ck(cudaMemcpy(a.data(), reference, a.size() * sizeof(float), cudaMemcpyDeviceToHost), "reference");
+        ck(cudaMemcpy(b.data(), scores, b.size() * sizeof(float), cudaMemcpyDeviceToHost), "scores");
+        ck(cudaMemcpy(x.data(), expected, x.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "expected");
+        ck(cudaMemcpy(y.data(), ids, y.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "ids");
+        for (int i = 0; i < nq; ++i) {
+            const int32_t* row = st.data() + i * k::kStepCount;
+            if (compact) {
+                const int32_t* runs = y.data() + i * cap;
+                const int gap = runs[0];
+                if (gap < 0 || gap > 4 * cap + 3) return false;
+                std::vector<int32_t> expanded(row[k::kStepWidth]);
+                for (int t = 0; t < row[k::kStepWidth]; ++t) {
+                    const int j = t + (t >= gap / 4 ? gap % 4 : 0);
+                    expanded[t] = runs[1 + j / 4] + j % 4;
+                }
+                std::copy(expanded.begin(), expanded.end(), y.begin() + i * cap);
+            }
+            if (std::memcmp(a.data() + i * blocks, b.data() + i * blocks, (row[k::kStepNBid] + 1) * sizeof(float)) ||
+                std::memcmp(x.data() + i * cap, y.data() + i * cap, row[k::kStepWidth] * sizeof(int32_t))) {
+                std::fprintf(stderr, "FAIL long selection ctx=%d nq=%d row=%d\n", ctx, nq, i);
+                ok = false;
+            }
+        }
+    }
+    cudaGraphExecDestroy(exec);
+    cudaGraphDestroy(graph);
+    cudaStreamDestroy(stream);
+    cudaFree(pooled); cudaFree(scores); cudaFree(reference);
+    cudaFree(steps); cudaFree(ids); cudaFree(expected); cudaFree(scratch);
+    return ok;
+}
+#endif
+
 bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted) {
     const k::QsaShapes s = k::qsa_real_shapes();
     const int64_t max_blocks = capacity / s.idx_block + 2, cap = k::qsa_selection_width(k::kTopkMaxCells, s);
@@ -115,6 +196,10 @@ int main(int argc, char** argv) {
                                     {9000, 262144},  {32768, 262144},  {262144, 262144}, {300001, 524288},
                                     {524288, 524288}};
         bool ok = true;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+        for (int nq : {1, 2})
+            for (bool compact : {false, true}) ok = check_long_select(nq, compact) && ok;
+#endif
         for (const auto& c : cases) {
             ok = run_case(c[0], 8, 3, c[1], false) && ok;     // a decode window's call
             ok = run_case(c[0], 64, 3, c[1], true) && ok;     // the prompt path's

@@ -142,8 +142,8 @@ void attention(Shape s, int anchor, int window, int slots, bool tc, bool causal)
 
 // A sparse, nonzero Q8 matrix in every projection. Each output row reads a different input
 // element, so a wrong width or row stride changes the residuals, logits or logged context.
-void make_pack(const std::filesystem::path& path, Shape s) {
-    constexpr int vocab = 1024, rank = 256;
+void make_pack(const std::filesystem::path& path, Shape s, int vocab = 1024) {
+    constexpr int rank = 256;
     const int H = s.hidden, Q = s.heads * hd, K = s.kv * hd;
     std::ofstream f(path, std::ios::binary | std::ios::trunc);
     constexpr uint32_t data_off = 16384;
@@ -152,7 +152,7 @@ void make_pack(const std::filesystem::path& path, Shape s) {
     const char* taps = s.hidden == qwen4.hidden ? "19,23,27,31,35" : "5,15,25,35,45";
     index << "cfg hidden " << H << "\ncfg heads " << s.heads << "\ncfg kv_heads " << s.kv
           << "\ncfg inter " << s.inter << "\ncfg taps " << taps << "\ncfg layers 5\ncfg head_dim 128\ncfg window 2048\ncfg conv_group 16\n"
-          << "cfg block 8\ncfg conv_kernel 2\ncfg rank 256\ncfg top_k 16\ncfg mask_token 1\ncfg vocab 1024\n";
+          << "cfg block 8\ncfg conv_kernel 2\ncfg rank 256\ncfg top_k 16\ncfg mask_token 1\ncfg vocab " << vocab << "\n";
     auto tensor = [&](const std::string& name, const char* type, int r, int c, size_t bytes) {
         offset = (offset + 255) & ~uint64_t(255);
         index << "t " << name << " " << type << " " << r << " " << c << " " << offset << " " << bytes << "\n";
@@ -277,6 +277,13 @@ void graph(const std::filesystem::path& dir, Shape s) {
 
 int main(int argc, char** argv) {
     try {
+        // Optional full-vocabulary fixture for CLI tree verification against
+        // a real q4_lite target. This synthetic drafter has no quality value.
+        if (argc == 3 && std::string(argv[1]) == "--synthetic-qwen4") {
+            require(!std::filesystem::exists(argv[2]), "refusing to overwrite a pack");
+            make_pack(argv[2], qwen4, 248320);
+            return 0;
+        }
         const char* env = std::getenv("STRATA_DF2_ATTN_TC");
         const bool tc = !env || env[0] != '0';
         for (Shape s : {flash, qwen4}) {

@@ -716,6 +716,7 @@ class ModelScreen(Base):
                     s.parallel = None
                 s.tune = "skip"
                 s.kv = None
+                s.kv_tail = s.kv_kvarn_iters = s.kv_resident = None
                 s.extra = {}
             r = next(x for x in self.rows if row_key(x) == cur.key)
             if r.verdict == "no":
@@ -779,6 +780,7 @@ class ModelScreen(Base):
                     s.parallel = None
                 s.tune = "skip"
                 s.kv = None
+                s.kv_tail = s.kv_kvarn_iters = s.kv_resident = None
                 s.extra = {}
             self.ctx.picked_in_list = False
             self._own_plan = (plan, sel)
@@ -1142,6 +1144,9 @@ class ContextScreen(Base):
         if s.family == "inkling-2-mini":
             from strata_control import inkling_fit
             return tokens * inkling_fit.KV_GB_PER_TOKEN
+        if s.family == S.QWEN4_FAMILY and S.extended_kv(s):
+            return cat.kv_gb(tokens, self.kv(), s.family, tail=s.kv_tail,
+                             resident=(s.kv_resident or 0) if S.kvarn_sides(s.kv) else 0, env=S.kv_window_env(s))
         return cat.kv_gb(tokens, self.kv())
 
     def on_mount(self) -> None:
@@ -1159,8 +1164,18 @@ class ContextScreen(Base):
         items = []
         sel = 0
         sizes = cat.contexts_for(s.family, s.model)
+
+        def memory(tokens):
+            if s.family == S.QWEN4_FAMILY and S.extended_kv(s) and (s.kv_tail or 0) > tokens:
+                return "tail too long"
+            try:
+                return f"+{self._kv_gb(tokens):.1f} GB"
+            except ValueError:
+                if not S.extended_kv(s):
+                    raise
+                return "invalid KV"
+
         for i, c in enumerate(sizes):
-            kvgb = self._kv_gb(c)
             note, style = "", ""
             if c == self.rec:
                 note = "recommended"
@@ -1168,11 +1183,11 @@ class ContextScreen(Base):
                 note, style = "tight on this computer", WARN
             elif c > 262144:
                 note, style = "experimental: rope scaling", WARN
-            items.append(Item([S.context_label(c), S.words_for(c), f"+{kvgb:.1f} GB", Cell(note, style)], key=c))
+            items.append(Item([S.context_label(c), S.words_for(c), memory(c), Cell(note, style)], key=c))
             if c == s.context:
                 sel = i
         if s.context and s.context not in sizes:
-            items.append(Item([S.context_label(s.context), S.words_for(s.context), f"+{self._kv_gb(s.context):.1f} GB",
+            items.append(Item([S.context_label(s.context), S.words_for(s.context), memory(s.context),
                                Cell("your own size", "")], key=s.context))
             sel = len(items) - 1
         items.append(Item(["Custom…"], key="custom"))
@@ -1214,15 +1229,19 @@ class ContextScreen(Base):
         label = {"int8": "8-bit (recommended: what the published numbers were measured with)",
                  "q4_0": "4-bit (half the memory, a little less precise on long documents)",
                  "k8v4": "mixed 8-bit and 4-bit", "fp16": "full precision"}.get(kv, kv)
-        small = (s.context or 0) <= 8192
+        small = (s.context or 0) <= 8192 and not S.extended_kv(s)
         self.query_one("#kvline", Static).update(Text(
             f"Conversation memory: {label}" + ("" if not small else " (small contexts always use full precision)") + "   press m to change",
             style=MUTE))
 
     def explain(self) -> Text:
         cur = self.menu().current if self.menu() else None
-        out = Text("More context lets agents read bigger projects. It uses more memory and the first reply of a long chat is slower. "
-                   "The memory shown is only the extra for the conversation itself.", style=MUTE)
+        if S.kvarn_sides(self.ctx.settings.kv):
+            out = Text("The figures show GPU cache and exact ring per session across all cards. "
+                       "Streaming also needs pinned RAM. Each extra slot has its own cache.", style=MUTE)
+        else:
+            out = Text("More context lets agents read bigger projects. It uses more memory and the first reply of a long chat is slower. "
+                       "The memory shown is only the extra for the conversation itself.", style=MUTE)
         if cur is not None and isinstance(cur.key, int) and cur.key > 262144:
             out.append("\nThis is past what the model was trained on; setup adds rope scaling and answers may get less reliable.", style=WARN)
         return out
@@ -1241,6 +1260,7 @@ class ContextScreen(Base):
         order = ["int8", "q4_0"]
         cur = s.kv or "int8"
         s.kv = order[(order.index(cur) + 1) % len(order)] if cur in order else "int8"
+        s.kv_kvarn_iters = s.kv_resident = None
         self.build()
         self.paint()
 
@@ -1504,11 +1524,14 @@ class ParallelScreen(Base):
             self.fit = 8 if (vram or 0) >= 22 else (4 if (vram or 0) >= 15 else 1)
             choices = (1, 4, 8, 32, 64)
         else:
-            self.fit = S.fit_parallel(vram) if vram else 1
+            self.fit = S.fit_parallel(vram) if vram and not S.extended_kv(s) else 1
             choices = (1, 2, 3, 4)
         shared = not vram and bool(self.ctx.computer.usable_gpus)
-        room = self.shared_room() if shared else None
-        items = [Item([f"Fit to this computer ({self.fit})" if shared else f"Fit to my graphics card ({self.fit})", Cell("recommended", "")], key=None)]
+        room = self.shared_room() if shared and not S.extended_kv(s) else None
+        label = f"Fit to this computer ({self.fit})" if shared else f"Fit to my graphics card ({self.fit})"
+        if S.extended_kv(s):
+            label = "Default (1 request)"
+        items = [Item([label, Cell("recommended", "")], key=None)]
         for n in choices:
             note, style = "", ""
             if room is not None and n > 1:
@@ -1532,6 +1555,14 @@ class ParallelScreen(Base):
 
     def explain(self) -> Text:
         vram = self.ctx.computer.main_vram_gb
+        s = self.ctx.settings
+        if S.kvarn_sides(s.kv):
+            current = self.menu().current
+            try:
+                S.extended_kv_bytes(s)
+            except ValueError as exc:
+                return Text(str(exc), style=WARN)
+            return Text(S.kvarn_memory(s, parallel=(current.key or 1) if current else None), style=MUTE)
         if not vram and self.ctx.computer.usable_gpus:      # T3: a Mac or a Strix Halo PC has a chip whose memory is the computer's own, not a card with a size
             room = self.shared_room()
             if room is not None:                            # S3: a figure from the shared memory
@@ -2131,6 +2162,8 @@ class SaveScreen(Base):
         r = pick_row(self.ctx.rows, s)
         cards = self.ctx.cards_line()
         ctx_kv = (f", memory {s.kv or 'fp16'}" if is_inkling else "" if is_hy4 else f", memory {s.kv or 'int8'}")
+        if s.kv_resident:
+            ctx_kv += f", requested window of {s.kv_resident} cells per layer"
         lines = [("Model", (r.title if r else (s.model or "?")) + (" (your files)" if s.model_path else "")),
                  *([("Cards", cards)] if cards else []),                       # T8: Main / Helper / Off of each card
                  ("Context", S.context_label(s.context) + ctx_kv),

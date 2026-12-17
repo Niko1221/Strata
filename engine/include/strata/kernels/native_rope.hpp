@@ -24,6 +24,13 @@ void native_rope_apply(const float* x, float* out, int rows, int head_dim,
 void native_qsa_rms_norm_rope(const float* x, int in_stride, const float* gamma, float* out,
                               int rows, int head_dim, int n_rot, float epsilon,
                               const RopeScaling& scaling, const int* positions, void* stream);
+#if defined(STRATA_HAS_KV_EXT)
+// Extended KV only, full 256-channel heads.
+void native_qsa_rms_norm_rope_rotated(const float* x, int in_stride, const float* gamma, float* out,
+                              int rows, int head_dim, int n_rot, float epsilon,
+                              const RopeScaling& scaling, const int* positions, void* stream);
+void native_qsa_rotated_gate(const float* attn, const float* q_full, float* out, int rows, void* stream);
+#endif
 /// Whether callers should take the fused kernel (and the in-place rope's 32-thread launch) for this geometry. On the
 /// CUDA build it is on unless STRATA_NO_NORM_ROPE=1; on the HIP build it is off until the AMD parity check passes there
 /// (rope_parity check 6) and only STRATA_NORM_ROPE=1 turns it on.

@@ -107,6 +107,16 @@ void gdn_deferred_flush(float* state, GdnDeferredHead* deferred, int h_v, void* 
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
                          const int32_t* n_keep, void* stream, int t_out_begin = 0, void* xq_out = nullptr);
+#if defined(STRATA_HAS_KV_EXT)
+/// One-row extended verification only. h must have at least two reserved
+/// rows per layer. The second row stages the rank-one correction until commit.
+void gdn_stage_one(float* state, float* h, int conv_channels, const float* gate, const float* beta,
+                   const float* z, const float* gamma, float eps, float* y, int h_k, int h_v,
+                   void* stream, void* xq_out);
+bool gdn_commit_staged_layers(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
+                       const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
+                       int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream);
+#endif
 /// Addition 2 Stage 3B: 64-CTA Cooperative GDN Mixer Mega-Kernel (conv + ab WMMA + 64-CU split-8 rec + out_norm+q8).
 void gdn_mixer_coop_init_r97();
 bool gdn_mixer_coop_r97(float* state, const float* conv_hist, const float* qkv, const float* conv_w,

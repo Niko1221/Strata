@@ -32,11 +32,15 @@
 // `s_gemv_q8k_parity` and `bf16_gemv_parity`.
 #pragma once
 
+#include "strata/core/kv_ext_runtime.hpp"
+
 #include "strata/core/layout.hpp"
 #include "strata/core/weights.hpp"
 
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/kv_stream.hpp"
+#include "strata/kernels/kv_ext.hpp"
+#include "strata/kernels/kv_kvarn_stream.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/ple.hpp"
 
@@ -48,6 +52,7 @@
 #include <cstdlib>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 
 namespace strata::core {
@@ -208,7 +213,23 @@ bool layer_shared_early();
 /// `max_cells` is the sequence capacity the arena was sized for, and it fixes the rope table's length: a table
 /// shorter than the sequence would have `rope_neox_apply` read past it, which is a wrong rotation rather than a
 /// fault.
+struct QsaExtendedKv {
+    strata::kernels::KvarnCache cache{};
+    mutable uint64_t staged_bytes = 0, writeback_bytes = 0, prefetches = 0;
+    strata::kernels::KvExtDesc binding{};
+    strata::kernels::KvExtDesc* desc = nullptr;
+    strata::kernels::KvExtQuerySrc* query = nullptr;
+    strata::kernels::KvExtAppend* append = nullptr;
+    uint16_t* k_current = nullptr;
+    uint16_t* v_current = nullptr;
+    float* verify_dead = nullptr;
+    int32_t* verify_block_pos = nullptr;
+    int32_t* mapped_status = nullptr;
+    strata::kernels::KvExtLayout layout{};
+};
+
 struct QsaState {
+    std::unique_ptr<QsaExtendedKv> extended;
     uint16_t* k_pool = nullptr;      ///< [page][kv_head][page_size][head_dim] fp16 (null in INT8 mode)
     uint16_t* v_pool = nullptr;
     /// Plan v0.3 P7: INT8 KV (qsa_set_kv_int8). Codes [page][kv_head][page_size][head_dim], one FP16 scale per 64.
@@ -262,6 +283,9 @@ struct QsaState {
 
     float* cos_tab = nullptr;        ///< (max_cells, n_rot/2), built on the HOST in float64
     bool owns_rope = false;          ///< built the table above (not borrowed with share_rope): it releases it
+    bool host_registered = false;   ///< host_cpu_base came from cudaHostRegister, not cudaHostAlloc
+    bool host_fallback = false;     ///< the first allocator failed and the other supplied the backing
+    bool draft_retry = false;       ///< MTP retried a failed streamed allocation with full residency
     float* sin_tab = nullptr;
 
     /// THE PER-TOKEN COUNTS, IN DEVICE MEMORY - the whole reason this layer can be a graph.  `qsa_step_fill`
@@ -285,13 +309,40 @@ struct QsaState {
     int32_t* host_pos = nullptr;     ///< (n_head,) pinned
 };
 
+/// Startup rollback on a synchronized device, before destroying a partial draft or slot state.
+/// Only slots owning their RoPE table restore the main registration. Drafts borrow their table.
+bool qsa_discard_unpublished(QsaState& state, const QsaState* main, const ModelGeometry& g, int64_t max_cells);
+
+/// Physical page capacity and backing of one published state. Sum allocator
+/// counts across layers per owner so mixed fallback remains observable.
+struct QsaBacking {
+    int mode;                  ///< QsaState::kv_mode (2 is the MTP ring)
+    int64_t slot_cells;        ///< page-rounded capacity, including any guard cells
+    uint64_t host_bytes;
+    bool allocated, registered, fallback, draft_retry;
+};
+QsaBacking qsa_backing(const QsaState& st, const ModelGeometry& g);
+
 /// Plan v0.3 P7: the RoPE cos/sin table (max_cells x n_rot/2 x 2 floats, 64 MiB at 262K) is identical in every
 /// QSA layer. `with_rope = false` sizes a state that borrows it; `share_rope` points `st` at another state's table
 /// instead of building a copy (the session builds it once, in the first QSA layer).
-uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope = true, int64_t ring_cells = 0,
+uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, KvPoolRole role, bool with_rope = true, int64_t ring_cells = 0,
                          bool external_kv_pool = false, bool with_page_table = true);
 int qsa_kv_format_configured();
 bool qsa_kv_rot_configured();
+void qsa_set_kv_extended(const strata::kernels::KvExtPolicy& policy);
+bool qsa_kv_extended();
+/// Authoritative backing of an MTP layer. Uses the same ring override and draft format as qsa_state_init.
+uint64_t qsa_draft_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t ring_cells);
+bool qsa_kv_streams(const ModelGeometry& g, int64_t max_cells);
+void qsa_extended_allocation(const QsaState& st, const ModelGeometry& g, uint64_t& mapped, uint64_t& reserved);
+// The readback is captured with the layer. Read the pinned result after the stream completes.
+bool qsa_extended_copy_status(const QsaState& st, void* stream);
+bool qsa_extended_restore_indexer(const QsaState& st, const ModelGeometry& g, int64_t pos, void* stream);
+bool qsa_extended_prepare(const QsaState& st, const float* k, const float* v, const int32_t* steps,
+                          uint32_t rows, void* stream, uint32_t offset = 0, bool rotate = false);
+bool qsa_extended_commit(const QsaState& st, const int32_t* steps, uint32_t rows, void* stream,
+                         const int32_t* accepted_rows = nullptr);
 /// KV streaming: keep `cells` cells of each QSA layer in VRAM and the rest in pinned host memory (0: all in VRAM,
 /// the default). Set before sizing and initializing the session; a context that fits in `cells` is not streamed.
 /// Also puts the MTP drafter's K/V in a ring of its window (`ring_cells` of qsa_state_bytes/init; -1 forces a fully
@@ -377,7 +428,7 @@ inline int qsa_kv_format(const QsaState& st) {
     if (st.kv_hybrid) return strata::kernels::kKvHybrid;   // K8V4: its own three runs (kv_stream.cu)
     return st.kv_q4 ? strata::kernels::kKvQ4 : st.kv_int8 ? strata::kernels::kKvInt8 : strata::kernels::kKvF16;
 }
-uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
+uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st, KvPoolRole role,
                         const QsaState* share_rope = nullptr, int64_t ring_cells = 0,
                         const std::shared_ptr<SharedKvArena>& shared_arena = nullptr,
                         std::shared_ptr<SharedKvBinding>* shared_binding = nullptr,
@@ -438,6 +489,7 @@ struct QsaBuffers {
 };
 
 uint64_t qsa_buffers_bytes(const ModelGeometry& g, int64_t max_cells);
+uint64_t qsa_layer_attn_scratch_floats(int64_t cap, const strata::kernels::QsaShapes& s);
 uint64_t qsa_buffers_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaBuffers& b);
 
 /// `x` (n_embd f32) through one QSA layer to `out` (n_embd f32) at sequence position `pos`.
@@ -584,7 +636,7 @@ bool lm_head(const WeightTable& tables, const ModelGeometry& g, const BlockBuffe
 bool lm_head_mix(const WeightTable& tables, const ModelGeometry& g, const BlockBuffers& bb,
                  void* stream, std::string& err);
 
-/// THE PER-LAYER OP ORDER of `phases/phase-2-correct-engine.md` P2.S5, architecture Ă„â€šĂ˘â‚¬ĹľÄ‚ËĂ˘â€šÂ¬ÄąË‡Ă„â€šĂ‹ÂÄ‚ËĂ˘â‚¬ĹˇĂ‚Â¬Ă„Ä…Ă‹â€ˇÄ‚â€žĂ˘â‚¬ĹˇÄ‚ËĂ˘â€šÂ¬ÄąË‡Ă„â€šĂ˘â‚¬ĹˇÄ‚â€šĂ‚Â§6.1, for ONE layer:
+/// THE PER-LAYER OP ORDER of `phases/phase-2-correct-engine.md` P2.S5, architecture Ä‚â€žÃ¢â‚¬Å¡Ä‚Ë˜Ã¢â€šÂ¬Ä¹Ä¾Ã„â€šÃ‹Â˜Ä‚Ë˜Ã¢â‚¬Å¡Ã‚Â¬Ã„Ä…Ã‹â€¡Ä‚â€žÃ¢â‚¬Å¡Ä‚â€¹Ã‚Â˜Ã„â€šÃ‹Â˜Ä‚Ë˜Ã¢â€šÂ¬Ä¹Ë‡Ä‚â€šÃ‚Â¬Ä‚â€žÃ„â€¦Ä‚â€¹Ã¢â‚¬Ë‡Ã„â€šÃ¢â‚¬Å¾Ä‚Ë˜Ã¢â€šÂ¬Ä¹Ë‡Ã„â€šÃ‹Â˜Ä‚Ë˜Ã¢â‚¬Å¡Ã‚Â¬Ã„Ä…Ã‹â€¡Ä‚â€žÃ¢â‚¬Å¡Ä‚Ë˜Ã¢â€šÂ¬Ä¹Ë‡Ã„â€šÃ¢â‚¬Å¡Ä‚â€šÃ‚Â§6.1, for ONE layer:
 ///
 ///     gr_read (attn)  ->  mixer  ->  gr_write (attn)
 ///     gr_read (ffn)   ->  MoE    ->  gr_write (ffn)

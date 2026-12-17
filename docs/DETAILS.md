@@ -253,8 +253,84 @@ New fields may be added to an event; a reader should ignore fields it does not k
 | `--kv-streaming on\|off\|auto` | Keeps the context's KV cache in RAM and only the part attention reads in VRAM (`--kv-resident 32768`), so more experts fit on the GPU. Costs about 13.7 KB of RAM per context token (1.7 GB at 128K). Setup turns it on from 64K when the RAM has room; `on` overrides the RAM test with a note. Never under WSL. |
 | `--kv-grow` (or `STRATA_KV_GROW=1`; `--no-kv-grow` turns it off) | The KV takes VRAM only for the cells the requests reach; the expert cache holds the rest and gives slots back as the context grows. Needs one GPU, an expert profile, the whole KV in VRAM and every expert in RAM. Otherwise the engine says so and stays off. On HIP it uses virtual memory management (`STRATA_HIP_VMM=0` turns that off). It pays on cards of about 24 GB or less with contexts of 128K and more. |
 
-`STRATA_KV_HOST_REGISTER=1` forces the KV host copy to be pinned with `cudaHostRegister` (the order WSL2 uses
-automatically); `0` forces `cudaHostAlloc` first.
+#### Experimental KVarN and FP16 tails
+
+These options need a Qwen4-35B-A3B (`q4_lite`) CUDA engine with extended KV support.
+Every GPU holding the cache needs compute capability 7.5 or newer. For `strata launch`,
+choose a Qwen4 GGUF model. The launcher checks the installed engine before setup.
+
+Use `--kv kvarn2` through `--kv kvarn8` to set both widths, or choose keys and values
+independently. For example, `--kv kvarn6 --v kvarn4` and `--k kvarn6 --v kvarn4` both
+give six-bit keys and four-bit values. Each side overrides `--kv` regardless of order.
+For the standard cache, `--k int8 --v q4_0` is equivalent to `--kv k8v4`.
+
+The default CUDA build has 17 KVarN pairs. Widths 8 and 7 share a tier, widths 6 and 5 share another,
+and 4, 3, and 2 each have their own tier.
+The key width must be at least the value width, and the two widths must be in the same tier or
+neighboring tiers. This includes all seven symmetric pairs plus `8/7`, `8/6`, `8/5`, `7/6`,
+`7/5`, `6/5`, `6/4`, `5/4`, `4/3`, and `3/2` (key bits / value bits). At CMake configure time,
+`-DSTRATA_KVARN_K_GE_V=ON` builds all 28 pairs with key width at least value width.
+`-DSTRATA_KVARN_ALL_PAIRS=ON` builds all 49 ordered pairs and takes precedence when both options are enabled.
+
+Run the native engine with `--kv-capabilities` alone. Check `pairs` for the exact
+key/value order. For example, the default includes `6/4`, but `4/6` needs the all-pairs
+build. Check that **one** route includes both formats and every feature requested
+together, including streaming, parallel requests, layer splitting or pipelined windows.
+KVarN uses Q4_0 draft storage for key widths 2–4 and INT8 for 5–8.
+
+For example, add `--kv kvarn4 --kv-resident 8192` to a launch with a 64K context.
+This keeps a window of compressed cache data on the GPU and reads other blocks
+from pinned RAM as needed. It does not change how the API streams replies.
+Add `--parallel 4` for four request slots, `--gpu 0,1` to split the layers across
+two cards, or both. Each slot needs its own cache. Check the startup report for
+the actual window, cards, slot count and drafters.
+
+- **Residency.** `--kv-resident 0` requests full GPU residency and resets a saved
+  window. A positive value counts cells per attention layer. CUDA normally rounds
+  up to at least 4096 cells and to a multiple of four. A window covering the context
+  also requests full residency. On discrete GPUs, if no automatic layer split fits,
+  the engine can retry smaller windows of 20480, 8192 and 4096 cells, even after
+  an explicit zero. Set `STRATA_SPILL_OFF=1` to disable automatic spill retries.
+  `STRATA_KV_HOST_REGISTER=1` tries `cudaHostRegister` first, as on WSL2.
+  Use `0` to try `cudaHostAlloc` first.
+- **Parallel requests.** KVarN slots can use resident or streamed KV on one GPU or
+  a [layer split](MULTI_GPU.md). The native server uses `--batch N`. To draft per
+  slot, supply the MTP layer, `--spec 2` or higher and `--batch-mtp`. For pipelined
+  groups on a split, also set `STRATA_PIPED_MTP=1`. For example,
+  `--batch 4 --batch-groups 2` schedules two groups of two.
+- **Pipelined windows.** These overlap work for a single request. They require
+  `--serve`, MTP with `--spec 2` or higher and a separate GPU for each stage.
+  `--pipeline-windows 1` needs exactly two stages. Mode 2 allows more, with
+  `--adapt-async` off above two stages. Leave peer devices, helper caches, Loop and
+  batch slots off. The native override `STRATA_PW_WITH_BATCH=1` keeps pipelined
+  windows only for the solo path. Batch windows still use their own schedule.
+- **Loop.** On a build advertising Loop, `--loop on` in the launcher uses the adapter
+  for one request at a time and turns off MTP. Omit native batch flags, even
+  `--batch 1`, and leave pipelined windows off.
+- **Tree verification.** `STRATA_UBTREE` modes 1 through 4 require the single-GPU
+  native CLI with `--greedy --draft dflash2 --draft-model PACK` and `--spec 2`
+  or higher. The build needs DFlash2 and the PLE table needs BF16 or native keys
+  and BF16 values. Omit `--serve`, batch flags, Loop and pipelined windows. The
+  verifier splits windows at 128-token boundaries and can take a linear step.
+
+The separate `--native-flash-attn-short` diagnostic requires 24 query heads and
+cannot run with this model's 16.
+
+For a positive FP16 tail on a **standard** format, use one request at a time and
+full GPU residency. Layer splitting is allowed. Leave Loop, pipelined windows
+and tree verification off.
+
+- KVarN fitting takes 16 iterations by default. The other choice is `--kv-kvarn-iters 8`.
+- `--kv-tail N` (also `--kv-tail-tokens N`) takes zero or a multiple of 128 up to the
+  context limit. For `int8`, `k8v4`, `q4_0` and supported `fp8` builds, the last N rows
+  use FP16. The default is zero. KVarN defaults to 128 and also keeps the open group
+  in FP16, adding 1 to 128 rows including the current token even at `--kv-tail 0`.
+  This changes the precision of rows attention selects. It does not force their selection.
+
+Allow extra VRAM for the FP16 buffer. It includes rewind history and rounds up to a
+power of two. Long rewinds can require processing the prompt again. Extended caches
+use version 2 conversation files. Keep the same model and cache settings, including
+the order of key and value widths, tail length and fitting iterations, to resume a saved conversation.
 
 ### Low-RAM modes (chosen by setup)
 

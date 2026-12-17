@@ -4,6 +4,13 @@
 #include <cstring>
 
 namespace strata::core {
+// Only a STOP observed between serial extended KV windows is a cancellation.
+// A concurrent STOP cannot turn a verifier or commit failure into a reusable
+// prompt prefix. Other prompt readers retain their existing STOP handling.
+inline bool serve_prompt_cancelled(bool extended_windows, bool stopped_between_windows, bool stop_seen) {
+    return extended_windows ? stopped_between_windows : stop_seen;
+}
+
 // A committed input row must correspond to an output the caller can expose.
 // The last exposed output remains the next unconsumed token, as in the scalar loop.
 template<class Token, class IsEos>

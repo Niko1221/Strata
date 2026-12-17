@@ -108,6 +108,15 @@ inline int pipe_adapt_every(const char* value) {
 /// An opt-in switch of the slot read (STRATA_SLOT_READ, STRATA_SLOT_READ_WIDE, STRATA_SLOT_READ_AHEAD): on only when set to something
 /// that is not "0" (unset and empty are off).  The PRs #5866 / #5868 had the wide and ahead reads on unless "0".
 inline bool switch_on(const char* value) { return value != nullptr && value[0] != '\0' && value[0] != '0'; }
+
+// Private MTP submissions were measured on the two-stage SM86 KVarN4 path.
+// Lookup, prompt reads and non-ordinary windows keep their existing order.
+inline bool overlap_draft(bool sm86, bool kvarn4, bool piped_mtp, bool lookup, int stages, int slots,
+                          int groups, int drafts, const char* setting, const char* perf) {
+    return sm86 && kvarn4 && piped_mtp && !lookup && stages == 2 && slots == 4 && groups == 2 && drafts == 1 &&
+           (!setting || switch_on(setting)) && (!perf || perf[0] != '0');
+}
+
 /// Preserve an explicit self-commit setting; otherwise an explicit pipeline request takes precedence over defaults.
 inline bool disable_default_self_commit(const char* piped, const char* self_commit) {
     return switch_on(piped) && self_commit == nullptr;

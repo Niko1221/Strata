@@ -87,11 +87,249 @@ def clamp_context(build: str | None, ctx: int | None) -> int | None:
 #: k8v4 8,160, q4_0 5,760 (at 32K: 0.67 / 0.35 / 0.27 / 0.19 GB).  ONE table; the 30 GDN layers keep a fixed state (GDN_STATE_BYTES) whatever the format.
 KV_BYTES_PER_TOKEN = {"fp16": 20_480, "int8": 10_560, "fp8": 10_560, "k8v4": 8_160, "q4_0": 5_760}
 DEFAULT_KV = "fp16"                # the format of the .strata builds and of every caller that names none (the GGUF build's default is qwen4_family.KV_DEFAULT["gguf"])
+KVARN_FORMATS = tuple(f"kvarn{bits}" for bits in range(2, 9))
+
+
+def kvarn_sides(kv: str | None) -> tuple[str, str] | None:
+    """The two formats in the engine's reporting name, e.g. kvarn6/kvarn4."""
+    k, sep, v = str(kv).lower().partition("/")
+    if not sep:
+        return (k, k) if k in KVARN_FORMATS else None
+    if k not in KVARN_FORMATS or v not in KVARN_FORMATS:
+        raise ValueError("A mixed KVarN cache requires two KVarN formats.")
+    return k, v
 
 
 def kv_bytes_per_token(kv: str | None = None) -> int:
-    """The K/V bytes per token of a format; an unknown or missing word counts as fp16."""
-    return KV_BYTES_PER_TOKEN.get(str(kv or DEFAULT_KV).lower(), KV_BYTES_PER_TOKEN[DEFAULT_KV])
+    """Body bytes per token. Use kv_cache_bytes for a context including the exact ring."""
+    word = str(kv or DEFAULT_KV).lower()
+    sides = kvarn_sides(word)
+    if sides:
+        # Ten layers × four 128-channel records per plane and 128 tokens.
+        return 10 * 4 * sum(2048 * int(side[-1]) + 768 for side in sides) // 128
+    return KV_BYTES_PER_TOKEN.get(word, KV_BYTES_PER_TOKEN[DEFAULT_KV])
+
+
+def _align(n: int, size: int) -> int:
+    return (n + size - 1) // size * size
+
+
+def _kvarn_layout(ctx, kv, tail, resident, env):
+    """Per-QSA cache sizes, draft selector and combined K/V strides."""
+    sides = kvarn_sides(kv)
+    if not sides or not 0 < ctx <= MAX_CONTEXT or resident < 0:
+        raise ValueError("Expected a KVarN format, a supported context and a nonnegative resident window.")
+    tail = 128 if tail is None else tail
+    if tail < 0 or tail > ctx or tail % 128:
+        raise ValueError("--kv-tail must be zero or a multiple of 128 within the context.")
+    # core/layer.cpp kv_plan rounds both quantities to four-cell pages.
+    try:
+        minimum = int(env.get("STRATA_KV_RESIDENT_MIN", 0))
+    except ValueError:
+        minimum = 0
+    cells = _align(max(resident, minimum if minimum >= 1024 else 4096), 4)
+    if not resident or cells >= _align(ctx, 4) or "STRATA_KV_MAIN_OFF" in env:
+        cells = 0
+    groups = (ctx - tail) // 128
+    k_bits, v_bits = (int(side[-1]) for side in sides)
+    group_bytes = 128 * kv_bytes_per_token(kv) // 10
+    page_bytes = 256 * (k_bits + v_bits)  # 4 records per plane, 4 cells per page
+    records = groups * group_bytes
+    # kv_kvarn_stream.hpp keeps packed codes per page, eight affine records
+    # and one validity word per logical group, plus four uint64 traffic counters.
+    pool = cells // 4 * page_bytes + groups * (8 * 768 + 4) + 32 if cells else records
+    rows = min(ctx, tail + 128 + 128)  # rewind horizon and open group
+    ring = (1 << (rows - 1).bit_length()) * KV_BYTES_PER_TOKEN["fp16"] // 10
+    return cells, records, pool, ring, k_bits, group_bytes, page_bytes
+
+
+def kv_cache_bytes(ctx: int, kv: str | None = None, tail: int | None = None, *, resident: int = 0, env: dict | None = None) -> int:
+    """Target GPU K/V body and exact ring. Excludes scratch, drafts and the indexer."""
+    grouped = kvarn_sides(kv) is not None
+    if grouped:
+        _, _, pool, ring, _, _, _ = _kvarn_layout(ctx, str(kv).lower(), tail, resident, env or {})
+        return 10 * (pool + ring)
+    if resident:
+        raise ValueError("The resident window estimate requires KVarN.")
+    if tail is None:
+        tail = 0
+    if tail < 0 or tail > ctx or tail % 128:
+        raise ValueError("--kv-tail must be zero or a multiple of 128 within the context.")
+    body = ctx * kv_bytes_per_token(kv)
+    if not tail:
+        return body
+    # Match kv_ext_ring_capacity, including rewind history and the open group.
+    rows = min(ctx, tail + 128)
+    return body + (1 << (rows - 1).bit_length()) * KV_BYTES_PER_TOKEN["fp16"]
+
+
+def _kvarn_batch_bytes(batch, max_t, groups, piped_group_rows, ple):
+    """Verifier::init_slots and init_deferred_commit, per stage (core/verify.cpp)."""
+    if not batch:
+        return 0, 0, 0, 0
+    commit = 4 * batch * (max_t + 2)
+    mapped = commit + 16
+    # The snapshot stride uses the model's full QSA count on every stage.
+    slots = _align(commit, 256) + batch * 10 * 3 * 128 * 4
+    history = 9 * 4 * 2048  # NG_HIST * NG_HC_DIM floats for q4_lite
+    shadow = batch * history * 4 if ple else 0
+    deferred = 0
+    if groups > 1:
+        rows = max(8, piped_group_rows * groups if piped_group_rows else batch)
+        # The deferred arena reserves all six arrays even off the PLE stage.
+        deferred = (_align(commit, 256) + 2 * _align(4 * 30 * rows * 8192, 256)
+                    + 2 * _align(4 * 30 * rows * 32, 256) + _align(4 * 10 * rows * 128, 256)
+                    + _align(4 * rows * history, 256))
+        mapped += commit + 16
+    return slots, shadow, deferred, mapped
+
+
+def _attention_scratch(cap: int) -> int:
+    # Both CUDA decode kernels use CHUNK=64, 16 heads, HD=256.
+    return 4 * (((cap + 63) // 64) * 16 * (256 + 2) + 64)
+
+
+def _session_work_bytes(ctx: int, state: int) -> int:
+    """session.cpp session_bytes minus the already counted QSA and recurrent states."""
+    # layer.cpp, q4_lite (2048 hidden, 8 experts selected, 4 residual streams).
+    q8k, q8 = 8 * 292, 64 * 34
+    gdn = (q8k + q8 + 2048 * 2 + 3 * 8192 * 4 + 3 * 32 * 4 + 3 * 4096 * 4
+           + 2 * (q8k + q8) + (32 * 128 * 128 + 8192 * 3) * 4)
+    shared = 2 * 512 * 4 + 16 * 34 + _align(2 * 292, 16) + 32
+    moe = 2 * 2048 * 2 + 256 * 4 + 2 * 8 * 4 + 2048 * 4 + shared + q8 + q8k
+    cap = 2048 + 4 - 1  # indexer top-k plus partial block
+    qsa = (q8k + q8 + 2048 * 2 + (3 * 4096 + 2 * 512 + 5 * 128 + ctx) * 4
+           + cap * (4 + 2048) + 4096 * (4 + 2 + 4) + 2 * q8k + _attention_scratch(cap) + 16)
+    gr = 8192 * (4 + 2 + 4) + 256 * (2 + 4)
+    block = (8192 + 2 * 2048) * 4 + 3 * 4 * 4 + 32 + q8k + gr
+    total = state + gdn + moe + _align(qsa, 16) + 256 + _align(block, 16) + 256 + 9 * 8192 * 4
+    return _align(total, 256) + 4096 - state
+
+
+def _draft_work_bytes(ctx: int, window: int, rows: tuple[int, ...]) -> tuple[int, int]:
+    """Fixed MTP workspace excluding backend-specific expert, head and sampler buffers."""
+    cap = _align(window if 0 < window < ctx else ctx, 64)
+    device = pinned = 0
+    for i, t in enumerate(rows):
+        # mtp.cpp Bump aligns every carve separately. Each slot also gets a
+        # residual buffer in generate.cpp. The solo drafter borrows its input.
+        # (number of arrays, elements per row) through sample_ in carve().
+        parts = ((1, 1), (1, 8), (1, 32), (1, cap), (5, 8192), (8, 2048),
+                 (3, 4), (1, 256), (1, 8192), (3, 4096), (2, 512),
+                 (1, 256), (2, 8), (1, 8 * 2048))
+        device += 256 + sum(count * _align(t * width * 4, 256) for count, width in parts)
+        device += _attention_scratch(cap) + 8 * 128 * 36
+        if i:
+            device += t * 8192 * 4
+        pinned += 6 * 64 + (3 + 8 + 32) * t * 4  # optional floor and force arrays excluded
+    return device, pinned
+
+
+def kvarn_stage_bytes(ctx: int, kv: str, tail: int | None = None, *, resident: int = 0,
+                       layer_lo: int = 0, layer_hi: int = 40, batch: int = 0,
+                       batch_groups: int = 1, batch_max_t: int | None = None, piped_group_rows: int = 0,
+                       ple_ready: bool = True,
+                       draft_rows: tuple[int, ...] = (), mtp_window: int = 32768, verify_max_t: int = 8,
+                       prefill_rows: int = 4096, env: dict | None = None) -> dict[str, int]:
+    """Estimate q4_lite cache allocations on one CUDA stage, excluding VMM and Loop.
+
+    Use the engine's [layer_lo, layer_hi) cut and --batch (0 for solo). On the
+    draft owner, pass the allocation width of each drafter, including the solo
+    one. Pass effective split batch groups and the runtime batch_max_t (defaults
+    to the compiled verify_max_t). For pipelined MTP pass pm_group_rows() on
+    every stage, including stages with no drafter. Use the actual allocated
+    prefill rows (GGUF default 4096) and pass
+    effective environment overrides explicitly. Staging can overlap borrowed
+    expert memory unless STRATA_KV_STAGE_OWN is set. The device total includes
+    staging once either way. session_bytes and backing_bytes are per session,
+    matching the KV_BENCH owner fields. Other byte counts are stage totals.
+    device and pinned are cache subtotals. known_device
+    and known_pinned also include fixed session and draft work. Weights, verifier
+    graphs, optional draft buffers, other prefill work and transient copies
+    still require runtime measurements.
+    """
+    if not 0 <= layer_lo < layer_hi <= 40 or batch < 0 or verify_max_t not in (8, 12, 16, 32, 64):
+        raise ValueError("Invalid Qwen4 stage, batch or verification width.")
+    if batch_max_t is None:
+        batch_max_t = verify_max_t
+    if batch_groups < 1 or (batch_groups > 1 and (not batch or batch % batch_groups or layer_hi - layer_lo == 40)):
+        raise ValueError("Pipelined batch groups require a layer split and equally sized groups of slots.")
+    if batch_max_t < 1 or piped_group_rows < 0 or (piped_group_rows and batch_groups == 1):
+        raise ValueError("Invalid batch verifier or pipelined group width.")
+    if len(draft_rows) > 1 + batch or any(t <= 0 for t in draft_rows):
+        raise ValueError("Specify one positive width per allocated drafter.")
+    if type(prefill_rows) is not int or prefill_rows < 0:
+        raise ValueError("Expected a nonnegative prefill row count.")
+    env = env or {}
+    kv = kv.lower()
+    cells, records, pool, ring, k_bits, group_bytes, page_bytes = _kvarn_layout(ctx, kv, tail, resident, env)
+    pages = (ctx + 3) // 4
+    owners = layer_hi // 4 - layer_lo // 4
+    sessions = 1 + batch
+    # qsa_state_bytes in core/layer.cpp. Each session shares one RoPE table.
+    # The draft ring needs only two pooled rows, even at long contexts.
+    def state_bytes(storage, *, clock=False, draft_ring=False):
+        n = storage + pages * 4
+        if clock:
+            n += cells // 4 * 5 * 4 + 16 * 4 + 6 * 16
+        pooled = 2 if draft_ring else ctx // 4 + 2
+        n += (3 + 1 + pooled) * 128 * 4 + 16  # indexer tail, dead, pooled, block position
+        n += 16 + 16 + 16 * 4  # step, attention status, head positions
+        return _align(n, 16) + 256
+
+    legacy = KV_BYTES_PER_TOKEN["q4_0" if k_bits <= 4 else "int8"] // 10
+    if owners:
+        current = 2048 * (16 if verify_max_t == 8 else verify_max_t)
+        descriptors = 96 + 64 + 32 + 32 + 128 * 4
+        storage = pool + ring + current + descriptors + (4 * 16 if cells else 0)
+        qsa = owners * state_bytes(storage, clock=bool(cells))
+        host = owners * max(256, records) if cells else 0
+    else:
+        # session.cpp allocates a legacy placeholder for the shared RoPE table.
+        qsa = state_bytes((cells or pages * 4) * legacy + 64 + 4 * 16, clock=bool(cells))
+        host = pages * 4 * legacy + 1024 if cells else 0
+    qsa += ctx * 64 * 4
+    recurrent = (layer_hi - layer_lo - owners) * (32 * 128 * 128 + 8192 * 3) * 4
+    # core/mtp.cpp uses an independent ring even when MAIN_OFF is present.
+    draft, draft_host = 0, 0
+    for width in draft_rows:
+        window = _align(mtp_window + 4 * width + 64, 4)
+        bounded = resident > 0 and 0 < mtp_window < ctx and window < pages * 4 and "STRATA_KV_RING_OFF" not in env
+        draft += state_bytes((window if bounded else pages * 4) * legacy + 64 + 4 * 16, draft_ring=bounded)
+        if bounded:
+            draft_host += pages * 4 * legacy + 1024
+    # prefill.cpp take_stage shares one bounded prompt tile across layers
+    # and slots. Only groups sealed by the current chunk need both planes.
+    stage = identity = 0
+    if cells and prefill_rows:
+        provisional = ((prefill_rows + 127) // 128) * group_bytes
+        tile = 8192 * (4 + page_bytes) + 16  # page IDs, codes and count
+        stage = _align(provisional + tile + 256, 256)
+        identity = pages * 4
+    # host_step and host_pos are pinned even for fully resident states.
+    control = (sessions * max(1, owners) + len(draft_rows)) * (16 + 4 + 16 * 4)
+    slots, shadow, deferred, mapped = _kvarn_batch_bytes(
+        batch, batch_max_t, batch_groups, piped_group_rows, ple_ready and layer_lo <= 1 < layer_hi)
+    device = (qsa + recurrent) * sessions + draft + stage + identity + slots + shadow + deferred
+    pinned = host * sessions + draft_host + control + mapped
+    session_work = _session_work_bytes(ctx, qsa + recurrent)
+    work = sessions * session_work
+    draft_work, draft_mapped = _draft_work_bytes(ctx, mtp_window, draft_rows)
+    # GdnDeferredHead stores a count, eight gates and eight key/delta pairs.
+    if str(env.get("STRATA_GDN_DEFERRED", ""))[:1] not in ("", "0"):
+        work += batch * (layer_hi - layer_lo - owners) * 32 * (1 + 8 + 2 * 8 * 128) * 4
+    return dict(resident=cells, qsa_layers=owners, sessions=sessions,
+                qsa=qsa * sessions, recurrent=recurrent * sessions, draft=draft,
+                staging=stage, staging_owned=stage if "STRATA_KV_STAGE_OWN" in env else 0,
+                identity=identity, backing=host * sessions,
+                slot_buffers=slots, ple_shadow=shadow, deferred=deferred, batch_mapped=mapped,
+                draft_backing=draft_host, pinned=pinned, device=device,
+                session_bytes=qsa + recurrent + session_work, backing_bytes=host, session_work=work,
+                draft_residual_bytes=sum(draft_rows[1:]) * 8192 * 4,  # included in draft_work
+                draft_work=draft_work, draft_mapped=draft_mapped,
+                known_device=device + work + draft_work, known_pinned=pinned + draft_mapped)
+
+
 GDN_STATE_BYTES = 30 * 32 * 128 * 128 * 4
 INDEXER_BYTES_PER_TOKEN = 1280      # the sparse-attention indexer's cache: 1.25 GiB at 1M tokens (Q4-1M), whatever the K/V format; warn-only like every fit number
 WORK_GIB = 1.5                    # CUDA / HIP / Metal context, activations and the engine's buffers beside the weights
@@ -114,10 +352,10 @@ def gib(nbytes: float) -> float:
     return float(nbytes) / GIB
 
 
-def kv_gib(ctx: int | None = None, parallel: int = 1, kv: str | None = None) -> float:
+def kv_gib(ctx: int | None = None, parallel: int = 1, kv: str | None = None, *, tail: int | None = None) -> float:
     """The K/V and state memory of `ctx` tokens (GiB); `parallel` sequences keep their own."""
     c = int(ctx or DEFAULT_CONTEXT)
-    return (c * (kv_bytes_per_token(kv) + INDEXER_BYTES_PER_TOKEN) + GDN_STATE_BYTES) * max(1, int(parallel)) / GIB
+    return (kv_cache_bytes(c, kv, tail) + c * INDEXER_BYTES_PER_TOKEN + GDN_STATE_BYTES) * max(1, int(parallel)) / GIB
 
 
 def weights_gib(build: str, vision: bool = False, mtp: bool = False, loop: bool = False) -> float:

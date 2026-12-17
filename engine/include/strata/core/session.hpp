@@ -31,6 +31,7 @@ namespace strata::core {
 /// handoff between the GPU and the CPU expert pool.
 struct SessionState {
     int64_t max_cells = 0;
+    bool kv_commit_failed = false;   ///< irrecoverable split commit error, never reuse this session
 
     GdnBuffers gdn;                 ///< the 36 GDN layers share one set of scratch; their STATE is per layer
     float* gdn_state = nullptr;     ///< (n_gdn_layers, gdn_state_floats)
@@ -70,6 +71,16 @@ struct SessionState {
     // A range with no QSA layer still carves ONE primary state so those model-level uses stay valid.
     int64_t layer_lo = 0, layer_hi = 0;   ///< resolved by `session_init` (hi = n_layers for the full range)
     int64_t qsa_ord0 = 0;                 ///< global QSA ordinal of the first allocated state
+    int64_t owned_qsa_count = 0;          ///< active QSA states, including recurrent passes
+    // Extra passes have distinct target pools directly after the owner's
+    // physical ordinals. A one-pass request never reads or parks those pools.
+    int64_t loop_qsa_extra = 0;
+    int64_t loop_qsa_count(bool bypass) const {
+        return loop_qsa_extra ? qsa_alloc - (bypass ? loop_qsa_extra : 0) : owned_qsa_count;
+    }
+    int64_t verify_qsa_count(int64_t lo, int64_t hi, int64_t interval) const {
+        return loop_qsa_extra ? owned_qsa_count : hi / interval - lo / interval;
+    }
     int64_t qsa_alloc = 0;                ///< allocated QSA states (>= 1 whenever the model has any)
     int64_t gdn_ord0 = 0;                 ///< global GDN ordinal of `gdn_state` row 0
     int64_t gdn_alloc = 0;                ///< allocated GDN rows
@@ -153,7 +164,24 @@ bool session_token(const WeightTable& tables, const ModelGeometry& g, int64_t po
 /// cannot execute for 28 us.  That is what a null-stream launch costs on this driver, and `gdn_layer` makes ~19
 /// of them while a block makes ~45.  Replaying the 43-node block graph measured **1.585 ms against 2.393 ms**
 /// for the same work as direct launches - a 1.51x that is pure launch overhead.
+struct KvGraphKey {
+    const strata::kernels::KvExtDesc* binding = nullptr;
+    uint32_t format = 0, basis = 0, tail = 0, rewind = 0, iterations = 0;
+    int mode = 0;
+    int64_t slots = 0;
+    const int32_t* pages = nullptr;
+    bool operator==(const KvGraphKey& other) const {
+        return binding == other.binding && format == other.format && basis == other.basis &&
+               tail == other.tail && rewind == other.rewind && iterations == other.iterations &&
+               mode == other.mode && slots == other.slots && pages == other.pages;
+    }
+};
+KvGraphKey session_kv_graph_key(const SessionState& s);
+// Consume the extended KV status copies after synchronizing the producing stream.
+bool session_extended_kv_ok(const SessionState& s, std::string& err);
+
 struct SessionGraphs {
+    KvGraphKey kv_key{};
     cudaGraphExec_t* execs = nullptr;   ///< one per layer, in layer order
     int64_t n = 0;
     /// **THE SECOND GRAPH PER LAYER: `moe_finish` + `gr_write`, launched AFTER the host has run the pool.**
@@ -416,6 +444,7 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
 // Same kernels, same order per layer as `session_loop`, so the token is bitwise the same.  No VRAM expert tier
 // yet (the hit decision is a host step between ring and post); the caller falls back to `session_loop` then.
 struct TokenGraph {
+    KvGraphKey kv_key{};
     cudaGraphExec_t exec = nullptr;
     bool captured = false;
     int64_t n_layers = 0;

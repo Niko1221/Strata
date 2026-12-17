@@ -157,6 +157,8 @@ def parser() -> argparse.ArgumentParser:
                                    help="the component folder (default: STRATA_COMPONENTS_DIR or the per-user folder)")
     components_engine.add_argument("--full", action="store_true", help="hash every file, not only the entrypoint")
     components_engine.add_argument("--output", choices=("human", "json"), default="human")
+    components_kv = components_sp.add_parser("kv-capabilities", help="query the installed Qwen4 GGUF CUDA engine's KV formats and routes")
+    components_kv.add_argument("--output", choices=("human", "json"), default="human")
     from strata_cli import update_cmd
     update_parsers = update_cmd.add_parsers(sp, components_sp)
     from strata_cli import scan_cmd
@@ -2223,6 +2225,17 @@ def _components_engine(a: argparse.Namespace) -> int:
     return code
 
 
+def _components_kv_capabilities(a: argparse.Namespace) -> int:
+    from strata_control import shape_engine
+    try:
+        caps = shape_engine.qwen4_kv_capabilities()
+    except ValueError as exc:
+        return _error(str(exc), 5, a.output == "json")
+    # The app consumes the same versioned JSON that the native engine returns.
+    print(json.dumps(caps, indent=None if a.output == "json" else 2))
+    return 0
+
+
 def _components_backends(a: argparse.Namespace) -> int:
     """The committed OS and backend matrix, so an unsupported combination is visible up front."""
     from strata_control import components
@@ -2318,6 +2331,8 @@ def _run(a: argparse.Namespace) -> int:
             return _components_backends(a)
         if a.command == "components" and a.components_command == "engine":
             return _components_engine(a)
+        if a.command == "components" and a.components_command == "kv-capabilities":
+            return _components_kv_capabilities(a)
         if a.command == "update" or (a.command == "components" and a.components_command in ("update", "rollback", "install-file", "engines", "use", "remove", "add-build")):
             from strata_cli import update_cmd
             return update_cmd.run(a)

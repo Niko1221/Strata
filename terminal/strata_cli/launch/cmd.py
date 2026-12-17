@@ -137,7 +137,17 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                    help="with --data-dir: move the models you already have into the new folder. Without it nothing is moved: your models stay "
                         "where they are and stay usable, and the new folder gets the new downloads")
     g.add_argument("--context", type=_context, metavar="SIZE", help="how much text it remembers at once: 32k, 64k, 128k, 256k or a number of tokens")
-    g.add_argument("--kv", type=_choice("a memory format", S.KV_MODES), metavar="FORMAT", help="conversation memory format: int8 (default), q4_0 (half the memory), k8v4, fp16 (Inkling-2-Mini: fp16, fp8; CUDA also k8v8, k8v4)")
+    g.add_argument("--kv", type=_choice("a memory format", S.KV_MODES), metavar="FORMAT", help="conversation memory format: int8 (default), q4_0 (half the memory), k8v4, fp16 (Inkling-2-Mini: fp16, fp8; CUDA also k8v8, k8v4). Experimental kvarn2 through kvarn8 require an installed Qwen4 GGUF CUDA engine with extended KV support.")
+    for flag, side in (("--k", "key"), ("--v", "value")):
+        g.add_argument(flag, type=_choice("a cache format", S.KV_SIDE_MODES), metavar="FORMAT",
+                       help=f"override the {side} format of --kv. Use matching formats, int8/q4_0, or two KVarN formats.")
+    g.add_argument("--kv-resident", type=int, metavar="N",
+                   help="KVarN on Qwen4 GGUF CUDA. Request N GPU cache cells per attention layer and stream other blocks from pinned RAM. "
+                        "Zero requests full residency (default). Automatic layer splitting can retry smaller windows even with zero. "
+                        "Use --parallel for multiple slots, --gpu 0,1 for a layer split, or both if the engine supports the combination.")
+    g.add_argument("--kv-tail", type=int, metavar="N", help="Qwen4 GGUF CUDA only. Keep recent rows in FP16, zero or a multiple of 128. KVarN also keeps its open group.")
+    g.add_argument("--kv-tail-tokens", type=int, metavar="N", help="alias for --kv-tail")
+    g.add_argument("--kv-kvarn-iters", type=int, choices=(8, 16), help="KVarN fitting iterations (default 16)")
     g.add_argument("--vision", type=_choice("a picture setting", S.VISION_MODES), metavar="off|on|gpu|cpu",
                    help="let the model read pictures. Default: on when the model can read pictures and the engine has the picture reader. "
                         "'on' picks the reader by your graphics memory: the CPU reader under 24 GB, the GPU reader from 24 GB (any make); "
@@ -168,7 +178,8 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                    help="Qwen4-35B-A3B only: how hard it thinks before it answers. high is the default; low and xhigh think less and more, all show the thinking as reasoning_content; off answers at once. "
                         "--thinking on means high, --thinking off means off. A request can still ask for another level (reasoning_effort)")
     g.add_argument("--loop", type=_choice("a Loop setting", S.LOOP_MODES), metavar="on|off",
-                   help="Qwen4-35B-A3B only, Strata's own builds: Loop (2 steps). " + qwen4_family.LOOP_WORDS.replace("%", "%%"))
+                   help="Qwen4-35B-A3B only. Loop (2 steps) runs one request at a time with MTP off. "
+                        "KVarN requires a CUDA engine with Loop support and no pipelined windows. " + qwen4_family.LOOP_WORDS.replace("%", "%%"))
     g.add_argument("--ple", type=_choice("a PLE table", S.PLE_MODES), metavar="q4|q8|default|bf16",
                    help="Qwen4-35B-A3B only: the PLE n-gram table the model reads beside its weights. Compact / Balanced / Ultra: q4 (11.5 GB) is the default; q8 (21.8 GB) is more exact and is chosen by itself "
                         "when the RAM holds it. The kquants builds and GSQ-RCO-IQ3_S: default (their own table) or bf16 (full precision, 41 GB more download; kept for later runs). "
@@ -369,7 +380,19 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
     if a.context:
         s.context = a.context
     if a.kv:
-        s.kv = a.kv
+        s.kv = "q4_0" if a.kv == "q4" else a.kv
+    k, v = getattr(a, "k", None), getattr(a, "v", None)
+    if k or v:
+        s.kv = S.resolve_kv(s.kv, k, v)
+    if getattr(a, "kv_resident", None) is not None:
+        s.kv_resident = a.kv_resident
+    tail, alias = getattr(a, "kv_tail", None), getattr(a, "kv_tail_tokens", None)
+    if tail is not None and alias is not None and tail != alias:
+        raise ValueError("--kv-tail and --kv-tail-tokens disagree.")
+    if tail is not None or alias is not None:
+        s.kv_tail = tail if tail is not None else alias
+    if getattr(a, "kv_kvarn_iters", None) is not None:
+        s.kv_kvarn_iters = a.kv_kvarn_iters
     if a.vision:
         s.vision = a.vision
     if a.parallel:
@@ -485,6 +508,8 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
 
 def _parallel_word(plan: dict, s: S.LaunchSettings) -> str:
     """The plan's parallel word: fit to the card unless a number was given (1 for Hy4-Flash)."""
+    if S.extended_kv(s):
+        return str(s.parallel or 1)
     if s.family == "hy4-flash":
         return "1"
     return str(s.parallel or "fit to your card")
@@ -1082,7 +1107,7 @@ def run_launch(a: argparse.Namespace) -> int:
             notices.append(S.Notice("warn", backend_note, ""))
         if not machine:
             _interrupted_move_notice()
-        have_choices = bool(a.preset or a.family or a.model or a.model_path or a.context or a.vision or a.parallel or a.access or a.tune or a.drafting or a.draft_vocab or
+        have_choices = bool(a.preset or a.family or a.model or a.model_path or a.context or a.vision or a.parallel or a.access or a.tune or a.drafting or a.draft_vocab or S.extended_kv(s) or
                             getattr(a, "split_engine", None))
         interactive = sys.stdin.isatty() and sys.stdout.isatty() and not a.no_tui and not machine and not a.plan
         plain_questions = False

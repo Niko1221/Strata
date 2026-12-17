@@ -172,7 +172,6 @@ bool run(int fmt, bool graphs) {
     m.ctl = dalloc<int32_t>(k::kKvCtlInts);
     m.n_blocks = n_blocks; m.n_slots = n_slots;
     k::kv_stream_reset(m, nullptr);
-    ck(cudaDeviceSynchronize(), "setup");
 
     float* kc = dalloc<float>(kMaxWin * H * D);
     float* vc = dalloc<float>(kMaxWin * H * D);
@@ -188,6 +187,8 @@ bool run(int fmt, bool graphs) {
     float* scratch2 = dalloc<float>(scr);
     float* out_rref = dalloc<float>(NH * D);
     float* out_rng = dalloc<float>(NH * D);
+    // Finish every dalloc's default-stream memset before the nonblocking stream uses the buffers.
+    ck(cudaDeviceSynchronize(), "setup");
     const k::KvHostPools* hp = &host.p;
     const k::KvHostPools* rhp = &ring_host.p;
 

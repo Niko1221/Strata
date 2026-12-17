@@ -54,6 +54,15 @@ public:
     /// Flash-Next's 512 S2 experts (~675 MiB) plus dense/KV overhead, and scales up only when `experts.bin` exceeds
     /// that baseline (so smaller 256-expert q4_lite packs are not over-reserved).
     static int64_t reserve_mib(const std::string& rt_dir, int64_t base_mib = 1000);
+    // KVarN preflight. Device includes a private state and arena, logits and residual rows.
+    // Shared weights and the subset head are charged separately on the drafter's stage.
+    static MtpPackBytes pack_bytes(const std::string& dir, bool q4);
+    struct PrivateBytes {
+        uint64_t device = 0, pinned = 0, temporary = 0;
+        uint64_t late_device = 0, runtime_scratch = 0;
+    };
+    static PrivateBytes private_bytes(const ModelGeometry& g, int64_t cells, int64_t k, int rows,
+                                      int64_t window, bool force, int64_t prompt = 0, bool fused = false);
     bool native_experts() const { return native_experts_; }
     int expert_gu_type() const { return expert_layout_.gu_type; }
     int expert_d_type() const { return expert_layout_.d_type; }
@@ -103,7 +112,7 @@ public:
         }
     }
     int max_t() const { return max_t_; }
-    uint64_t vram_bytes() const { return vram_; }
+    uint64_t vram_bytes() const { return vram_ + (uint64_t) pf_cap_ * sizeof(int32_t); }
 
     /// THE PROMPT ROOM (STRATA_MTP_ROOM_MIN).  The layer's 512 routed experts (708 MB) are read by the DECODE alone:
     /// `record_rest` is their only reader, and every prompt pass - the capture's K/V (record_front) and the prompt
@@ -128,6 +137,8 @@ public:
     /// KV streaming: refill the ring of the drafter's window from its host copy for a sequence that continues at
     /// `upto` (a conversation-cache resume). No-op unless the drafter's K/V is a ring.
     void kv_restore(int64_t upto);
+    /// One draft subset (rows and IDs), also needed temporarily on the head's device for a peer gather.
+    static uint64_t subset_bytes(const std::string& vocab, uint64_t row_bytes);
     /// The VRAM bind() will allocate for a native head of `head_row_bytes` per vocabulary row: the draft logits and
     /// the draft head over rt/draft_vocab.bin's subset.  The expert cache is sized before bind(), so it reserves this.
     uint64_t bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const;
@@ -228,8 +239,11 @@ public:
     /// The catch-up over T cells from `p` (as draft()), then `n_out` outputs from row `a`: output j is the chain's
     /// own pick, and step j (1 <= j <= n_force) takes force[j - 1] as its input token instead of output j - 1.
     /// `n_early`: an event after each of the first `n_early` outputs (chain_outputs_ready).
+    /// A private launch defers timing and round publication until the target commit succeeds.
+    /// inject_failure tests a partial submission before the completion event exists.
     bool chain_launch(int T, const int32_t* tokens, int64_t p, int a, const int32_t* force, int n_force, int n_out,
-                      int n_early, std::string& err);
+                      int n_early, std::string& err, double* private_ms = nullptr, bool inject_failure = false);
+    bool drain_failed_chain();
     /// More outputs of the last chain, up to `n_out` in all: its next steps queued behind the ones already launched (a
     /// step is a graph of its own and every step's cell was staged by chain_launch), each with its event.  The chain
     /// may still be running or have ended; nothing else may have run on the drafter since.  Needs the chain launched
@@ -263,6 +277,12 @@ public:
         const int64_t w = (window_ > 0 && prompt_len_ > 0) ? prompt_len_ - window_ - 64 : 0;
         return std::max<int64_t>(w, cell_floor_);
     }
+    // Preserve each retained group's original shape, including a short final group.
+    int64_t prefill_skip(int64_t cell0, int64_t n) const {
+        const int64_t obsolete = first_needed() - cell0;
+        if (obsolete >= n) return n;
+        return obsolete > 0 ? obsolete / max_t_ * max_t_ : 0;
+    }
     /// The cells the draft layer attends to (0 = every cell), as load() settled it.
     int64_t window() const { return window_; }
     /// KVA: call before load().  The draft layer's attention then reads its cell range through a floor, which stays 0
@@ -285,6 +305,7 @@ public:
     }
 
 private:
+    uint64_t carve_buffers(const ModelGeometry& g, int64_t k, int rows, uint8_t* base);
     bool record_forward(int T, int step_row0, cudaStream_t cs, std::string& err);
     /// False (with `err`) while the experts are lent to a prompt: the prompt path's ring is pointed at their bytes
     /// (STRATA_MTP_ROOM_MIN), so a decode pass would read the prompt's staged blobs as experts.  Every decode entry
@@ -295,12 +316,13 @@ private:
     }
     /// The layer's front for T rows at step rows [row0, +T): the embedding, the fc projections, the attention
     /// hyper-connection read (R_, inj_, mixed_) and the K/V appended.
-    bool record_front(int T, int row0, cudaStream_t cs, std::string& err);
+    bool record_front(int T, int row0, cudaStream_t cs, std::string& err,
+                      const int32_t* group = nullptr, const float* residual = nullptr);
     /// The rest for row 0 at step row `step_row`: the attention from the q projection, the MLP, the final mixer,
     /// the head, the draft and its probability.  Needs row 0's R_, inj_ and mixed_ (its q8_1 rows in xq_).
     bool record_rest(int step_row, cudaStream_t cs, std::string& err);
     // STRATA_BATCH_MTP_FUSED=1: lazy staging, multi-slot front/rest recording, and LRU graph cache
-    bool ensure_batch_mtp_buffers(std::string& err);
+    bool ensure_batch_mtp_buffers(std::string& err, PrivateBytes* estimate = nullptr);
     bool record_front_slots(int T, const int32_t* tok_d, const int32_t* step_d, const int32_t* pos_d,
                             const float* Rin_d, QsaState* const* states, cudaStream_t cs, std::string& err);
     bool record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d, QsaState* const* states, cudaStream_t cs,
@@ -395,6 +417,9 @@ private:
     cudaStream_t cs_ = nullptr;
     cudaGraphExec_t prefill_exec_[9] = {};
     cudaGraphExec_t prefill_dev_exec_[9] = {};
+    static constexpr int kPromptGroups = 4;
+    cudaGraphExec_t prefill_groups_ = nullptr;
+    bool capture_prefill_groups(std::string& err);
     PinnedRing pf_ring_;          ///< #1996: the records above go up from a pinned slot, not from the pageable vector they are built in
     int32_t* pf_dev_ = nullptr;   ///< E-4: a prompt's rows' token / step / position records, uploaded at once
     int64_t pf_cap_ = 0;          ///< its capacity in ints

@@ -572,6 +572,17 @@ int run(int argc, char** argv) {
 
 namespace {
 int run_impl(int argc, char** argv) {
+    constexpr std::string_view value_options[] = {
+        "--conversation-cache-mib", "--conversation-cache-slots", "--dfly-check", "--dfly-depth",
+        "--dfly-k", "--dfly-negative-control", "--dfly-steps", "--draft", "--draft-max", "--draft-model",
+        "--draft-window", "--dump-logits", "--expert-vram", "--hy4-device", "--hy4-peer-device", "--max-new",
+        "--prefill-repeat", "--prefix-tokens", "--stop-ids", "--tokens", "--tokens-file", "--verify-bench",
+        "--verify-depth", "--verify-offsets", "--verify-probe", "--verify-reps",
+    };
+    if (const char* flag = unsupported_kv_option(argc, argv, value_options)) {
+        std::fprintf(stderr, "hy4_flash: %s is unavailable for this model\n", flag);
+        return 2;
+    }
     const char* path = model_path(argc, argv);
     if (path == nullptr) {
         std::fprintf(stderr, "hy4_flash: no --model / --native; this path is only reached with one\n");

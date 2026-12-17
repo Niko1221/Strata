@@ -47,7 +47,7 @@ test('a chosen table on the disk takes the own table out of the download, never 
 
 test('the Models card uses the adjusted figures for the download line and the memory line', () => {
   const page = readFileSync(join(root, 'src/components/NativeModels.tsx'), 'utf8');
-  assert.match(page, /const q4Figures = withWordTable\(\{ downloadGb: selectedSize\?\.download_gb \?\? null, remainingGb: selectedSize\?\.remaining_download_gb \?\? null, fit: selectedSize \? fitOn\(selectedSize, labelHardware, true, \{ context, kv \}\) : null \}, q4PleOptions, q4Ple\);/);
+  assert.match(page, /const q4Figures = withWordTable\(\{ downloadGb: selectedSize\?\.download_gb \?\? null, remainingGb: selectedSize\?\.remaining_download_gb \?\? null, fit: selectedSize && !selectedCache \? fitOn\(selectedSize, labelHardware, true, \{ context, kv \}\) : null \}, q4PleOptions, q4Ple\);/);
   assert.match(page, /sizeGb\(q4Figures\.downloadGb \?\? selectedSize\.download_gb\)/);
   assert.match(page, /sizeGb\(q4Figures\.remainingGb!\)/);
   assert.match(page, /fit=\{q4Figures\.fit \?\? null\}/);

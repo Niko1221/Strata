@@ -89,16 +89,18 @@ test('helper agents: at least as many as the engine slots, and extra ones wait f
 
 // ---------------------------------------------------------------------------------------- the installed app's load
 
-function fixture({ failStarts = 0, config = {} } = {}) {
+function fixture({ failStarts = 0, config = {}, kvCapabilities } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'strata-par-test-'));
   const install = join(root, 'install'), data = join(root, 'data');
   mkdirSync(install, { recursive: true });
   process.env.STRATA_INSTALL_DIR = install;      // the app's own install folder: the host always names it to Control
   const path = join(install, 'strata-iq3_s.json');
+  if (typeof config === 'function') config = config(install);
   writeFileSync(path, JSON.stringify({ exe: 'component:strata-engine', tokenizer: join(install, 'tok'), args: ['--max-context', '32768', '--mtp', '/m', '--spec', '4'], model_name: 'Qwen iq3_s', port: 8080, ...config }));
   const saved = []; const calls = [];
   let starts = 0;
   const control = {
+    kvCapabilities,
     control: { dir: join(root, 'control') }, version: '0.1.45',
     async installedModels() { return { install_dir: install, models: [{ id: 'iq3_s', name: 'Qwen iq3_s', source_config: path, component_status: 'present', context_tokens: 32768 }] }; },
     async engine() { return { usable: true, backend: 'cuda', components_dir: 'E:\\c', engine: { version: '0.1.45', platform: 'windows-x86_64', backend: 'cuda', exe: 'E:\\e\\strata.exe', root: 'E:\\e' } }; },
@@ -122,6 +124,39 @@ test('the installed app loads with 4 request slots by default', async () => {
     assert.equal(f.saved[0].parallel, 4);
     assert.ok(f.saved[0].args.includes('--batch-mtp'), 'a 32 GB card: MTP per request is on automatically');
     assert.equal(f.native.state().instances[0].parallel, 4, 'the agent reads the slot count from here');
+  } finally { await f.native.close(); f.cleanup(); }
+});
+
+test('an explicit KVarN load probes again and never retries with fewer slots', async () => {
+  let probes = 0;
+  const f = fixture({
+    failStarts: 1,
+    config(dir) {
+      const trunk = join(dir, 'trunk40.gguf');
+      writeFileSync(trunk, '');
+      return { exe: 'component:strata-q4-lite', arch: 'qwen4exp_q4_lite', model_name: 'qwen4-35b-a3b-ud-q4_k_xl',
+        args: ['--native', trunk, '--kv', 'int8', '--max-context', '32768', '--kv-resident', '4096'] };
+    },
+    async kvCapabilities() {
+      probes++;
+      return { version: 1, formats: ['kvarn4'], routes: [{ formats: ['kvarn4'], streaming: true, batch: probes <= 2 }] };
+    },
+  });
+  try {
+    await f.native.refresh(true);
+    const options = await f.native.kvarnOptions();
+    assert.equal(options[0].kv, 'kvarn4');
+    const load = () => finish(f.native, f.native.operation('load', { model: 'iq3_s',
+      kvarn: { kv: 'kvarn4', context: 32768, resident: 8192, parallel: 4 } }).id);
+    const failed = await load();
+    assert.equal(failed.state, 'error', failed.error);
+    assert.equal(f.saved.length, 1, failed.error);
+    assert.equal(f.saved[0].parallel, 4);
+    assert.deepEqual(f.saved[0].args.slice(-4), ['--kv', 'kvarn4', '--kv-resident', '8192']);
+    const stale = await load();
+    assert.match(stale.error, /combination/);
+    assert.equal(probes, 3);
+    assert.equal(f.saved.length, 1);
   } finally { await f.native.close(); f.cleanup(); }
 });
 

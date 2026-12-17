@@ -145,5 +145,12 @@
  "q486": "Tabela de palavras padrão",
  "q487": "Tabela de palavras de precisão total",
  "q488": "Um pouco mais próxima do modelo original nas versões maiores (até alguns por cento no Q4_K_S), sem mudança na menor.",
- "q489": "Neste PC ela é lida do disco: as respostas começam um pouco mais tarde."
+ "q489": "Neste PC ela é lida do disco: as respostas começam um pouco mais tarde.",
+ "q490": "Verificar suporte a KVarN",
+ "q491": "Este motor não oferece KVarN.",
+ "q492": "Somente para este carregamento. O Loop requer um adaptador instalado e processa uma solicitação por vez.",
+ "q493": "Tokens residentes",
+ "q494": "Com zero, todo o cache fica na GPU.",
+ "q495": "Este mecanismo não aceita as configurações do KVarN selecionadas.",
+ "q496": "Não há estimativas de memória disponíveis para o KVarN."
 }

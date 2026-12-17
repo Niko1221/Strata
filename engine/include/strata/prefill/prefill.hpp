@@ -32,6 +32,42 @@ namespace strata::kernels { struct LoopVisit; }
 
 namespace strata::prefill {
 
+// STRATA_KV_BENCH only. Take differences at idle fences bracketing successful
+// requests. One writer per stage. Issued copies and joined prefetch waits
+// imply completion only after the enclosing run and pipeline drain succeed.
+struct PrefillActivity {
+    uint64_t chunks = 0, rows = 0, rows_squared = 0;
+    uint64_t ring_chunks = 0, ring_width = 0, ring_width_squared = 0;
+    uint64_t ring_copies = 0, staged_copies = 0, layer_major_copies = 0;
+    uint64_t peer_cache_rows = 0, peer_stream_rows = 0;
+    uint64_t dma_writes = 0, kernel_writes = 0;  // layer appends reaching host
+    uint64_t prefetch_eligible = 0, prefetch_calls = 0, prefetch_joined = 0;
+    uint64_t hand_peer = 0, hand_host = 0, hand_piped = 0, hand_pieces = 0;
+
+    // First and second moments allow exact uniform width checks across a
+    // timed interval without retaining per-chunk traces or warm-up extrema.
+    // A cyclic stage can visit one physical chunk several times. Its
+    // first visit with transfers supplies the width for this chunk.
+    void chunk(uint64_t n, uint64_t copies = 0, uint64_t width = 0, bool first = true) {
+        if (first) {
+            ++chunks;
+            rows += n;
+            rows_squared += n * n;
+            counted_ring_ = false;
+        }
+        ring_copies += copies;
+        if (copies && !counted_ring_) {
+            counted_ring_ = true;
+            ++ring_chunks;
+            ring_width += width;
+            ring_width_squared += width * width;
+        }
+    }
+
+private:
+    bool counted_ring_ = false;
+};
+
 struct PrefillStats {
     int64_t tokens = 0;
     int64_t chunks = 0;
@@ -243,6 +279,7 @@ public:
                            int64_t next_checkpoint, int64_t checkpoint_interval, int64_t prompt_end,
                            int64_t short_read, bool save_tail);
 
+    const PrefillActivity& activity() const { return activity_; }
     const PrefillStats& stats() const { return stats_; }
 
     /// multi-GPU: the experts the peer GPU holds are computed THERE for every prompt chunk (up to `cap_rows` routed
@@ -254,6 +291,9 @@ public:
     /// T x hc*n_embd, valid until the next chunk) and the chunk's first position; the MTP draft layer builds its
     /// K/V from them.  The prefill stream is synchronized before the call.
     std::function<bool(const float* R_rows, int64_t T, int64_t pos0, std::string& err)> on_chunk;
+    /// Optional host-only preparation on the final stage, before the fence.
+    /// The chunk can still fail or be cancelled. No state may be published here.
+    std::function<void(int64_t T, int64_t pos0)> prepare_chunk;
     /// DFlash2 prompt taps (CUDA / HIP, single stage): before `run`, ask for the completed output of each layer in `layers` (zero-based; the
     /// mean of the hc streams) for the prompt rows at positions >= `first_pos`, at most `cap_rows` rows per chunk (a staging buffer of
     /// cap_rows x layers x n_embd floats is allocated at the first chunk).  After each chunk that has such rows, on_taps(taps
@@ -463,6 +503,7 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
     PrefillStats stats_;
+    PrefillActivity activity_;
 };
 
 }  // namespace strata::prefill

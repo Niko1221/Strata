@@ -7,8 +7,43 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <vector>
 
 namespace strata::spec {
+
+// Defer the adaptive cache's routing histogram until the verifier chooses a
+// path. Groups of the same layer arrive in row order, including split windows.
+class CommittedRoutes {
+    std::vector<std::vector<int32_t>> ids_;
+public:
+    static constexpr const char* fetch_exclusion(bool committed, int fetch_mode) {
+        return committed && fetch_mode > 0 ? "KVarN greedy DFlash2 admits experts only after acceptance" : nullptr;
+    }
+    explicit CommittedRoutes(int64_t layers) : ids_(layers) {}
+    void reset() { for (auto& rows : ids_) rows.clear(); }
+    void append(int64_t layer, const int32_t* ids, int64_t count) {
+        auto& rows = ids_[layer];
+        rows.insert(rows.end(), ids, ids + count);
+    }
+    bool credit(std::vector<float>& usage, int64_t experts, int64_t k,
+                int width, const int32_t* path, int keep) const {
+        if (keep < 0 || keep > width || usage.size() != ids_.size() * experts) return false;
+        for (int i = 0; path && i < keep; ++i)
+            if (path[i] < 0 || path[i] >= width || (i && path[i] <= path[i - 1])) return false;
+        for (const auto& rows : ids_)
+            if (!rows.empty() && rows.size() != (size_t) (width * k)) return false;
+        for (size_t layer = 0; layer < ids_.size(); ++layer) {
+            const auto& rows = ids_[layer];
+            if (rows.empty()) continue;  // device-only layers have no host routing
+            for (int i = 0; i < keep; ++i)
+                for (int64_t j = 0; j < k; ++j) {
+                    const int32_t e = rows[(path ? path[i] : i) * k + j];
+                    if (e >= 0 && e < experts) usage[layer * experts + e] += 1.0f;
+                }
+        }
+        return true;
+    }
+};
 
 struct TreePlan {
     static constexpr int kMaxT = 8;
@@ -18,6 +53,23 @@ struct TreePlan {
     int32_t depth[kMaxT] = {};             ///< depth[0] = 0; depth[u] = depth[parent[u]] + 1
     uint32_t anc_mask[kMaxT] = {};         ///< strict ancestor bitmask (bit p set iff p is strict ancestor of u)
     float reach[kMaxT] = {};               ///< reach[0] = 1.0; reach[u] = prod of conditional probs along root->u
+
+    bool valid_ancestry(int n) const {
+        if (n < 1 || n > T || n > kMaxT || parent[0] != -1 || depth[0] != 0 || anc_mask[0]) return false;
+        for (int u = 1; u < n; ++u) {
+            const int p = parent[u];
+            if (p < 0 || p >= u || depth[u] != depth[p] + 1 ||
+                anc_mask[u] != (anc_mask[p] | (1u << p))) return false;
+        }
+        return true;
+    }
+
+    static bool valid_path(const int32_t* parents, int n, const int32_t* path, int keep) {
+        if (!parents || !path || keep < 1 || keep > n || n > kMaxT || path[0] != 0) return false;
+        for (int i = 1; i < keep; ++i)
+            if (path[i] <= path[i - 1] || path[i] >= n || parents[path[i]] != path[i - 1]) return false;
+        return true;
+    }
 
     /// True iff prefix [0..n-1] is a plain linear chain parent[u] == u - 1.
     bool is_linear_prefix(int n) const {

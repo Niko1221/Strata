@@ -63,7 +63,7 @@ bool copy(void* dst, const void* src, size_t bytes, std::string& error, bool que
 
 // The session's carve (#216): `qsa_states` keeps global ordinals and holds the owned ones
 // [qsa_ord0, qsa_ord0 + qsa_alloc); `gdn_state` holds `gdn_alloc` rows. A whole-model session owns every layer.
-size_t owned_qsa(const SessionState& ss) { return (size_t) std::max<int64_t>(ss.qsa_alloc, 0); }
+size_t owned_qsa(const SessionState& ss) { return (size_t) std::max<int64_t>(qsa_kv_extended() ? ss.owned_qsa_count : ss.qsa_alloc, 0); }
 const QsaState& owned(const SessionState& ss, size_t j) { return ss.qsa_states[(size_t) ss.qsa_ord0 + j]; }
 
 bool image_keys(const std::vector<ConversationImageKey>& images, size_t tokens) {
@@ -82,6 +82,7 @@ bool checkpoint_targets(const SessionState& ss, const ModelGeometry& g, size_t t
         (owned_qsa(ss) && !ss.qsa_states)) return fail(error, "invalid session running-state targets");
     for (size_t j = 0; j < owned_qsa(ss); ++j) {
         const auto& st = owned(ss, j);
+        if (qsa_kv_extended() && !st.extended) return fail(error, "missing extended K/V layer binding");
         const auto block = strata::kernels::qsa_real_shapes().idx_block;
         size_t pooled_bytes = 0;
         if (!st.idx_tail || !st.idx_dead || !st.idx_block_pos || !st.idx_pooled ||
@@ -452,6 +453,9 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
     if (!conversation_session_sizes(g, ss, z, error)) return false;
     if (!sync(error)) return false;   // the copies below no longer ride the legacy stream's implicit ordering
     if (!prepare_deferred(nullptr, &ss, error)) return false;
+#if defined(STRATA_HAS_KV_EXT)
+    if (!conversation_kv_rewind_session(ss, (uint32_t) c.ids.size(), false, error)) return false;
+#endif
     bool from_slot = false;
     if (c.dev_tag != 0) {
         // STRATA_CKPT_VRAM_SLOTS (#6075): looked up and read under the lock a save holds while it takes or refills a slot
@@ -483,6 +487,9 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
         }
     }
     const size_t tokens = c.ids.size();
+#if defined(STRATA_HAS_KV_EXT)
+    if (!conversation_kv_rewind_session(ss, (uint32_t) tokens, true, error)) return false;
+#endif
     ss.ple_prev[0] = tokens >= 2 ? c.ids[tokens - 2] : -1;
     ss.ple_prev[1] = tokens >= 1 ? c.ids[tokens - 1] : -1;
     return sync(error);
@@ -655,6 +662,13 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     // only part 4 (idx_pooled, or 0 for the draft layer) is device-resident, avoiding ~9x VRAM over-reservation.
     size_t kv_need = 0;
     auto stage_bytes = [&](const QsaState& q, bool idx) -> size_t {
+        if (q.extended) {
+            std::array<size_t, 5> parts{};
+            std::string ignore;
+            if (!kv_ext_snapshot_totals(q, g, upto, idx, parts, ignore)) return 0;
+            return parts[4] + (q.kv_mode == 0 && strata::kernels::kv_ext_group_size(q.extended->binding)
+                                ? parts[0] + parts[1] : 0);
+        }
         if (q.kv_mode == 0) return conversation_kv_bytes(q, g, upto, idx);
         std::array<uint64_t, 5> parts{};
         std::string ignore;
@@ -708,8 +722,6 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     // reached. Refresh that page even when the main prefix continued unchanged.
     if (draft && !conversation_kv_save(captured.kv.back(), *draft, g, upto, false, error,
                                        std::max<int64_t>(0, unchanged - 1), reused_bytes)) return false;
-    abandon.on = false;
-    if (staged && !conversation_park_async_launch(error)) return false;
     if (staged) {
         // STRATA_PARK_VRAM_MIB: the image's slot goes with the image, after the copy that reads it; each K/V layer
         // carries a token of its own too (the layers outlive the image when they are retained for the next park, and
@@ -725,6 +737,10 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
         captured.pending = token();
         if (slot != 0)
             for (auto& k : captured.kv) k.pending = token();
+        // Allocate every lifetime token before the worker receives raw
+        // buffer pointers. Allocation failure can still abandon the stage.
+        if (!conversation_park_async_launch(error)) return false;
+        abandon.on = false;
     }
     image = std::move(captured);
     return true;
@@ -765,8 +781,10 @@ bool conversation_session_read_limits(SessionReadLimits& limits, const SessionSt
     if (!conversation_session_sizes(g, ss, z, error)) return false;
     if (ss.max_cells < 0) return fail(error, "invalid session cells");
     const uint64_t tokens = std::min<uint64_t>(max_tokens, (uint64_t) ss.max_cells);
-    const size_t layers = owned_qsa(ss);
-    if ((owned_qsa(ss) && !ss.qsa_states)) return fail(error, "invalid session running-state targets");
+    // The file can have been saved with either pass count, independently
+    // of the request whose state is live when the file is opened.
+    const size_t layers = ss.loop_qsa_extra ? (size_t) ss.loop_qsa_count(false) : owned_qsa(ss);
+    if (layers && !ss.qsa_states) return fail(error, "invalid session running-state targets");
     size_t tails = 0, dead = 0, block_pos = 0;
     if (!product(tails, {layers, z.tail}) || !product(dead, {layers, z.dead}) ||
         !product(block_pos, {layers, z.block_pos})) return fail(error, "indexer byte count overflow");
@@ -774,6 +792,8 @@ bool conversation_session_read_limits(SessionReadLimits& limits, const SessionSt
     l.max_tokens = tokens;
     l.max_checkpoints = max_checkpoints;
     l.max_kv_layers = layers + (draft ? 1 : 0);
+    l.loop_bypass_draft.reset();
+    if (draft && ss.loop_qsa_extra) l.loop_bypass_draft = (size_t) ss.loop_qsa_count(true);
     l.geometry = geometry_key(g);
     l.layer_range = std::make_pair(ss.layer_lo, ss.layer_hi);
     l.max_state_bytes = {z.gdn, ss.ple_hist ? z.ple : 0, tails, dead, block_pos};
@@ -782,6 +802,9 @@ bool conversation_session_read_limits(SessionReadLimits& limits, const SessionSt
         const auto& st = owned(ss, j);
         const int64_t upto = (int64_t) std::min<uint64_t>(tokens, (uint64_t) std::max<int64_t>(st.max_cells, 0));
         if (!conversation_kv_part_sizes(st, g, upto, true, l.max_kv_bytes[j], error)) return false;
+#if defined(STRATA_HAS_KV_EXT)
+        kv_ext_snapshot_read_limit(l, j, st);
+#endif
     }
     if (draft) {
         const int64_t dupto = (int64_t) std::min<uint64_t>(tokens, (uint64_t) std::max<int64_t>(draft->max_cells, 0));
@@ -800,6 +823,13 @@ bool conversation_snapshot_validate(const SavedConversation& image, const Sessio
     if (image.layer_lo != ss.layer_lo || image.layer_hi != ss.layer_hi)
         return fail(error, "snapshot from another session layer range");
 #ifdef STRATA_WITH_LOOP
+    // The outgoing session remains live until preflight succeeds. Validate
+    // against the incoming pass count without mutating its bindings.
+    if (ss.loop_qsa_extra && ss.owned_qsa_count != ss.loop_qsa_count(image.loop_key == 1)) {
+        SessionState target = ss;
+        target.owned_qsa_count = ss.loop_qsa_count(image.loop_key == 1);
+        return conversation_snapshot_validate(image, target, g, draft, error);
+    }
     const ConversationView view{image.live.ids, image.live.imgs, image.checkpoints, image.cvec, image.loop_key};
 #else
     const ConversationView view{image.live.ids, image.live.imgs, image.checkpoints, image.cvec};
@@ -846,10 +876,14 @@ bool conversation_snapshot_swap_prepare(ConversationSwapPlan& plan, SavedConvers
         image_bytes -= fresh;
         const std::array<ConversationBuffer*, 4> buffers = {
             &layer.image->k, &layer.image->v, &layer.image->k_scale, &layer.image->v_scale};
-        for (size_t i = 0; i < buffers.size(); ++i) {
+        for (size_t i = 0; i < layer.mapped_parts(); ++i) {
             const size_t peak = buffers[i]->allocation_peak(std::max(layer.active_bytes[i], layer.incoming_bytes[i]));
             if (peak == SIZE_MAX || !add(image_bytes, peak) || !add(shared, buffers[i]->bytes()))
                 return fail(error, "swap K/V byte count overflow");
+        }
+        for (size_t i = 0; i < 2 && layer.state->extended; ++i) {
+            const size_t peak = layer.exact[i].allocation_peak(layer.exact_limit[i]);
+            if (peak == SIZE_MAX || !add(image_bytes, peak)) return fail(error, "swap history byte count overflow");
         }
         const size_t pooled = layer.pooled.allocation_peak(layer.active_bytes[4]);
         if (pooled == SIZE_MAX || !add(image_bytes, pooled)) return fail(error, "swap index byte count overflow");
@@ -892,7 +926,7 @@ ConversationSwap conversation_snapshot_swap(ConversationSwapPlan& plan, SavedCon
         }
         std::unique_ptr<uint8_t[]> scratch(new uint8_t[block_bytes]);
         bool transfer_failed = false;
-        if (!conversation_kv_swap_reserve(plan, scratch.get(), block_bytes, transfer_failed, error)) {
+        if (!conversation_kv_swap_reserve(plan, g, scratch.get(), block_bytes, transfer_failed, error)) {
             conversation_kv_swap_rollback(plan);
             return transfer_failed ? ConversationSwap::transfer_failed : ConversationSwap::unavailable;
         }
@@ -902,13 +936,15 @@ ConversationSwap conversation_snapshot_swap(ConversationSwapPlan& plan, SavedCon
             return ConversationSwap::unavailable;
         }
         for (const auto& layer : plan.layers) {
-            for (const ConversationBuffer* b : {&layer.image->k, &layer.image->v,
-                                                 &layer.image->k_scale, &layer.image->v_scale})
-                if (!add(shared, b->bytes())) {
+            const ConversationBuffer* buffers[] = {&layer.image->k, &layer.image->v,
+                                                    &layer.image->k_scale, &layer.image->v_scale};
+            for (size_t i = 0; i < layer.mapped_parts(); ++i)
+                if (!add(shared, buffers[i]->bytes())) {
                     conversation_kv_swap_rollback(plan);
                     return ConversationSwap::unavailable;
                 }
-            if (!add(actual, layer.pooled.bytes())) {
+            if (!add(actual, layer.pooled.bytes()) || !add(actual, layer.exact[0].bytes()) ||
+                !add(actual, layer.exact[1].bytes())) {
                 conversation_kv_swap_rollback(plan);
                 return ConversationSwap::unavailable;
             }
@@ -945,6 +981,9 @@ ConversationRestore conversation_snapshot_restore(const SavedConversation& image
     for (const auto& c : image.checkpoints) conversation_checkpoint_join(c.gdn.data());
     conversation_park_join_for(image);   // (STRATA_PARK_VRAM_MIB: no wait when the K/V comes from its slot)
     if (!conversation_snapshot_validate(image, ss, g, draft, error)) return ConversationRestore::invalid;
+#ifdef STRATA_WITH_LOOP
+    if (ss.loop_qsa_extra) ss.owned_qsa_count = ss.loop_qsa_count(image.loop_key == 1);
+#endif
     if (!sync(error)) return ConversationRestore::transfer_failed;
     const int64_t upto = (int64_t) image.live.ids.size();
     for (size_t j = 0; j < owned_qsa(ss); ++j)
@@ -1014,17 +1053,27 @@ ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation
         return ConversationRestore::invalid;
     }
     if (!conversation_snapshot_validate(image, ss, g, draft, error)) return ConversationRestore::invalid;
+    size_t layers = owned_qsa(ss);
+#ifdef STRATA_WITH_LOOP
+    if (ss.loop_qsa_extra) layers = (size_t) ss.loop_qsa_count(image.loop_key == 1);
+#endif
     const int64_t captured = (int64_t) image.live.ids.size();
     if (upto < 1 || upto > captured) {
         fail(error, "the borrowed prefix is not inside the parked conversation");
         return ConversationRestore::invalid;
     }
+    for (size_t j = 0; j < layers; ++j)
+        if (!conversation_kv_can_restore_prefix(image.kv[j], (uint32_t) upto)) {
+            fail(error, "borrowed prefix requires recycled exact rows");
+            return ConversationRestore::invalid;
+        }
     if (!sync(error)) return ConversationRestore::transfer_failed;
-    for (size_t j = 0; j < owned_qsa(ss); ++j)
+    for (size_t j = 0; j < layers; ++j)
         if (!conversation_kv_restore_prefix(image.kv[j], owned(ss, j), g, captured, upto, true, error))
             return ConversationRestore::transfer_failed;
     if (draft && !conversation_kv_restore_prefix(image.kv.back(), *draft, g, captured, upto, false, error))
         return ConversationRestore::transfer_failed;
+    if (ss.loop_qsa_extra) ss.owned_qsa_count = (int64_t) layers;
     return ConversationRestore::restored;
 }
 } // namespace strata::core

@@ -1,3 +1,5 @@
+include("${CMAKE_CURRENT_LIST_DIR}/strata_kv_ext.cmake")
+
 # cmake/strata_gpu_engine.cmake - the GPU engine shared by the CUDA and HIP builds.
 #
 # Every block below is a macro: it runs in the scope of the caller (CMakeLists.txt calls it where the block used to be), so variables, targets and
@@ -5,6 +7,13 @@
 
 # the GPU engine of the CUDA and HIP builds (strata_core, strata_kernels, strata_prefill, strata_engine, strata, the Qwen3.6 engine and their tests): shared by both backends
 macro(strata_gpu_engine)
+if(STRATA_BUILD_TESTS)
+  strata_add_kv_ext_host_tests()
+endif()
+if(NOT STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP)
+  target_sources(strata-plan PRIVATE src/core/kv_ext_runtime.cpp)
+  target_compile_definitions(strata-plan PRIVATE STRATA_KV_EXT_HOST_ONLY=1)
+endif()
 if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_library(strata_core STATIC src/core/device.cu src/core/pinned.cu src/platform/memory.cpp src/platform/io_priority.cpp src/core/graph.cpp src/core/weights.cpp
                                src/core/layout.cpp)
@@ -111,6 +120,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   if(STRATA_HAVE_Q4S_BUILD)   # the Qwen4 .strata (Q4S) experts' kernels: the q4_lite shape only (cmake/strata_geometry.cmake)
     target_sources(strata_kernels PRIVATE src/kernels/cuda/q4s_expert.cu)
   endif()
+  strata_add_kv_ext_sources(strata_kernels)
   if(STRATA_ENABLE_HIP)
     target_sources(strata_kernels PRIVATE
       src/kernels/cuda/nvfp4_decode_sm120_absent.cpp
@@ -349,7 +359,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     src/core/remote_expert_opt.cu
     src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/dflash2.cpp
     src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp src/core/peer_experts.cpp
-    src/core/arch_defaults.cpp src/core/nv_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp src/core/shared_kv_pool.cpp)
+    src/core/arch_defaults.cpp src/core/nv_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp src/core/kv_ext_runtime.cpp src/core/kv_ext_snapshot.cpp src/core/shared_kv_pool.cpp)
   target_include_directories(strata_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
   if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
@@ -1078,6 +1088,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(fused_gr_bench PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(fused_gr_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
+    if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite")
+      add_executable(fused_gr_pair_test src/kernels/fused_gr_pair_test.cpp)
+      target_include_directories(fused_gr_pair_test PRIVATE ${_strata_gpu_include_directories})
+      target_link_libraries(fused_gr_pair_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+      add_test(NAME fused_gr_pair_test COMMAND fused_gr_pair_test)
+      set_tests_properties(fused_gr_pair_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    endif()
     # #6714 / #6713: the Q8_0 hyper-connection Tensor Core reads (sm_80+) on a real card; a trapping kernel or a wrong read fails the test
     # (it also runs clean under compute-sanitizer --tool memcheck). 1 iteration, T = 1..8.
     foreach(_mode "1;0" "2;0" "0;1" "0;2")
@@ -1348,6 +1365,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(kv_q4_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(kv_q4_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME kv_q4_parity COMMAND kv_q4_parity)
+  if(STRATA_BUILD_TESTS)
+    strata_add_kv_ext_tests(strata_kernels ${_strata_gpu_runtime_target} "${_strata_gpu_include_directories}")
+  endif()
   # the verify window's one-launch forms (hyper-connection write, PLE post-ops with the commit's
   # history snapshots) vs the per-token launches they replace, bitwise (GPU, synthetic, no model)
   add_executable(verify_batch_parity src/kernels/verify_batch_parity.cpp)

@@ -145,5 +145,12 @@
  "q486": "Standard word table",
  "q487": "Full-precision word table",
  "q488": "Slightly closer to the original model on the larger builds (up to a few percent on Q4_K_S), no change on the smallest.",
- "q489": "On this PC it is read from the disk: replies start a little slower."
+ "q489": "On this PC it is read from the disk: replies start a little slower.",
+ "q490": "Check KVarN support",
+ "q491": "This engine does not offer KVarN.",
+ "q492": "For this load only. Loop needs an installed adapter and runs one request at a time.",
+ "q493": "Resident tokens",
+ "q494": "Zero keeps the entire cache on the GPU.",
+ "q495": "This engine does not support the selected KVarN settings.",
+ "q496": "Memory estimates are unavailable for KVarN."
 }

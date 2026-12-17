@@ -116,7 +116,10 @@ double ms_since(Clock::time_point t) { return std::chrono::duration<double, std:
 bool mapped(size_t bytes, void** h, void** d) {
     if (cudaHostAlloc(h, bytes, cudaHostAllocMapped) != cudaSuccess) return false;
     std::memset(*h, 0, bytes);
-    return cudaHostGetDevicePointer(d, *h, 0) == cudaSuccess;
+    if (cudaHostGetDevicePointer(d, *h, 0) == cudaSuccess) return true;
+    cudaFreeHost(*h);
+    *h = nullptr;
+    return false;
 }
 
 constexpr int GGML_Q4_0 = 2;
@@ -225,6 +228,19 @@ struct Dflash2Drafter::CtxBatch {
     cudaEvent_t ev[2] = {};
 };
 
+uint64_t Dflash2Drafter::pinned_bytes() const {
+    uint64_t bytes = (h_meta_ ? 32 * sizeof(int32_t) : 0) + (h_out_ ? 128 * sizeof(int32_t) : 0);
+#ifdef STRATA_RTX30_CUDA
+    if (dpend_ && dpend_pinned_) bytes += dpend_bytes_;
+#else
+    if (dpend_) bytes += deferred_bytes();
+#endif
+    if (h_logq_) bytes += kRows * N_;
+    if (h_logd_) bytes += kRows * (N_ / 32) * sizeof(float);
+    if (ctx_batch_ && ctx_batch_->h_logq[0]) bytes += 2 * ctx_batch_->batch_b * (N_ + (N_ / 32) * sizeof(float));
+    return bytes;
+}
+
 void Dflash2Drafter::free_ctx_batch() {
     if (!ctx_batch_) return;
     auto* cb = ctx_batch_;
@@ -239,23 +255,31 @@ void Dflash2Drafter::free_ctx_batch() {
     delete cb;
 }
 
-bool Dflash2Drafter::ensure_ctx_batch(std::string& err) {
+bool Dflash2Drafter::ensure_ctx_batch(std::string& err, CloneBytes* count) {
     if (ctx_batch_) return true;
     const int try_b[2] = { r9700_q4_draft_active() ? 1024 : CtxBatch::kB, CtxBatch::kB };
     const int n_try = (try_b[0] != try_b[1]) ? 2 : 1;
     const size_t tap_n = taps_.size() * (size_t) N_;
     for (int t = 0; t < n_try; ++t) {
         const int B = try_b[t];
-        auto* cb = new CtxBatch();
+        CtxBatch layout;
+        auto* cb = count ? &layout : new CtxBatch();
+        uint64_t device = 0;
         cb->batch_b = B;
         auto dev = [&](auto** p, size_t n) {
             using T = std::remove_pointer_t<std::remove_reference_t<decltype(*p)>>;
-            return cudaMalloc((void**) p, n * sizeof(T)) == cudaSuccess;
+            device += n * sizeof(T);
+            return count || cudaMalloc((void**) p, n * sizeof(T)) == cudaSuccess;
         };
         bool ok = dev(&cb->pos, B) && dev(&cb->rt, (size_t) B * 128) &&
                   dev(&cb->xqc, (size_t) B * tap_n + 4096) && dev(&cb->xdc, (size_t) B * (tap_n / 32) + 64) &&
                   dev(&cb->fcy, (size_t) B * N_) && dev(&cb->kc, (size_t) B * NKV_ * HD_) &&
                   dev(&cb->vc, (size_t) B * NKV_ * HD_);
+        if (count) {
+            count->context_device += device;
+            if (log_on_) count->context_pinned = 2 * B * (N_ + (N_ / 32) * sizeof(float));
+            return true;
+        }
         for (int i = 0; ok && i < 2; ++i) {
             ok = cudaEventCreateWithFlags(&cb->ev[i], cudaEventDisableTiming) == cudaSuccess;
             if (ok && log_on_) {
@@ -265,6 +289,7 @@ bool Dflash2Drafter::ensure_ctx_batch(std::string& err) {
         }
         if (ok) {
             ctx_batch_ = cb;
+            vram_ += device;
             return true;
         }
         (void) cudaGetLastError();
@@ -333,19 +358,15 @@ const Dflash2Drafter::Tensor& Dflash2Drafter::find(const std::string& name) cons
     throw std::runtime_error("dflash2: tensor " + name + " is missing from the pack");
 }
 
-bool Dflash2Drafter::load(const std::string& path, int device, std::string& err) {
-    device_ = device;
-    const OnDevice on_device(device_);
-    std::FILE* f = std::fopen(path.c_str(), "rb");
-    if (f == nullptr) { err = "dflash2: cannot open " + path; return false; }
-    struct Closer { std::FILE* f; ~Closer() { std::fclose(f); } } closer{f};
+bool Dflash2Drafter::read_index(std::FILE* f, const std::string& path, long& data_off, uint64_t& total,
+                                std::string& err) {
     uint32_t hdr[3];
     if (std::fread(hdr, 4, 3, f) != 3 || std::memcmp(hdr, "DF2P", 4) != 0 || hdr[1] != 1) { err = "dflash2: " + path + " is not a DF2P v1 pack"; return false; }
     std::string index(hdr[2], ' ');
     if (std::fread(index.data(), 1, hdr[2], f) != hdr[2]) { err = "dflash2: the pack's index is cut short"; return false; }
-    const long data_off = 12 + (long) hdr[2];
+    data_off = 12 + (long) hdr[2];
     int block = kRows, conv_kernel = 2, top_k = kernels::kDf2TopK;
-    uint64_t total = 0;
+    total = 0;
     for (size_t i = 0; i < index.size();) {
         const size_t j = index.find('\n', i);
         if (j == std::string::npos) break;
@@ -468,6 +489,44 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
         err = e.what();
         return false;
     }
+    return true;
+}
+
+bool Dflash2Drafter::clone_bytes(const std::string& path, bool bf16, uint64_t vocab, CloneBytes& out,
+                                 std::string& err) {
+    out = {};
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> f(std::fopen(path.c_str(), "rb"), &std::fclose);
+    if (!f) { err = "dflash2: cannot open the pack for sizing"; return false; }
+    Dflash2Drafter plan;
+    long offset = 0;
+    uint64_t total = 0;
+    if (!plan.read_index(f.get(), path, offset, total, err)) return false;
+    out.pack = total;
+    plan.ring_bf16_ = bf16;
+    for (const auto& t : plan.tensors_) out.upload = std::max(out.upload, t.bytes);
+    out.logits = kDrafts * vocab * sizeof(float);
+    out.deferred = plan.deferred_bytes();
+    out.taps = plan.taps_;
+    // A resumed prefix can keep both the ring-log rebuild arena and the
+    // batched context scratch live until this drafter is destroyed.
+    const char* log = std::getenv("STRATA_DF2_RING_LOG");
+    plan.log_on_ = !(log && *log == '0');
+    if (plan.log_on_) out.context_device = (kRing + kRows) *
+        (plan.N_ + (plan.N_ / 32) * sizeof(float) + sizeof(int32_t));
+    const char* batch = std::getenv("STRATA_DF2_CTX_BATCH");
+    if (!(batch && *batch == '0')) plan.ensure_ctx_batch(err, &out);
+    return plan.alloc(err, &out);
+}
+
+bool Dflash2Drafter::load(const std::string& path, int device, std::string& err) {
+    device_ = device;
+    const OnDevice on_device(device_);
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (f == nullptr) { err = "dflash2: cannot open " + path; return false; }
+    struct Closer { std::FILE* f; ~Closer() { std::fclose(f); } } closer{f};
+    long data_off = 0;
+    uint64_t total = 0;
+    if (!read_index(f, path, data_off, total, err)) return false;
     if (cudaMalloc((void**) &blob_, total) != cudaSuccess) { err = "dflash2: the pack does not fit in VRAM (" + std::to_string(total >> 20) + " MiB)"; return false; }
     vram_ += total;
     uint64_t max_bytes = 0;
@@ -549,9 +608,10 @@ bool Dflash2Drafter::make_streams(std::string& err) {
     return true;
 }
 
-bool Dflash2Drafter::alloc(std::string& err) {
+bool Dflash2Drafter::alloc(std::string& err, CloneBytes* count) {
     auto dev = [&](auto** p, size_t n) {
         using T = std::remove_pointer_t<std::remove_reference_t<decltype(*p)>>;
+        if (count) { count->device += n * sizeof(T); return true; }
         if (cudaMalloc((void**) p, n * sizeof(T)) != cudaSuccess) return false;
         vram_ += n * sizeof(T);
         return true;
@@ -573,11 +633,20 @@ bool Dflash2Drafter::alloc(std::string& err) {
               dev(&hsel_, D_blk * rank_) && dev(&topscratch_, D_blk * kernels::kDf2TopBlocks * kernels::kDf2TopK * 2);
     if (ok && r97_2br) ok = dev(&fn_2br_, D_blk * N_);
     ok = ok && dev(&landing_, (size_t) std::max<int>(kRows, strata::kernels::kVerifyLongT) * std::max<size_t>(taps_.size(), 1) * (size_t) N_);
-    ring_bf16_ = kernels::df2_bf16_ring_supported() || r9700_q4_draft_part("STRATA_R9700_Q4_DF2_SPARSE_KV", true);
+    if (!count) ring_bf16_ = kernels::df2_bf16_ring_supported() || r9700_q4_draft_part("STRATA_R9700_Q4_DF2_SPARSE_KV", true);
     const size_t ring_bytes = (size_t) kRing * (size_t) NKV_ * (size_t) HD_ * (ring_bf16_ ? sizeof(uint16_t) : sizeof(float));
+    if (count) {
+        count->device += 2 * (uint64_t) L_ * ring_bytes + (uint64_t) kRing * 8;
+        count->pinned = (32 + 128) * sizeof(int32_t);
+        const char* off = std::getenv("STRATA_DF2_RING_LOG");
+        if (!(off && off[0] == '0')) count->pinned += kRows * (N_ + (N_ / 32) * sizeof(float));
+        return ok;
+    }
     for (int l = 0; ok && l < L_; ++l) {
-        ok = cudaMalloc(&kring_[l], ring_bytes) == cudaSuccess && cudaMalloc(&vring_[l], ring_bytes) == cudaSuccess;
-        if (ok) vram_ += 2 * (uint64_t) ring_bytes;
+        for (void** ring : {&kring_[l], &vring_[l]}) {
+            if (cudaMalloc(ring, ring_bytes) != cudaSuccess) { ok = false; break; }
+            vram_ += ring_bytes;
+        }
     }
     if (!ok) { err = "dflash2: the drafter's buffers do not fit in VRAM"; return false; }
     void* hd = nullptr;
@@ -731,8 +800,10 @@ bool Dflash2Drafter::bind_raw(EmbedFn embed, const void* head_w, int head_type, 
     }
     if ((n_dvocab_ + kernels::kDf2TopBlocks - 1) / kernels::kDf2TopBlocks > 4096) { err = "dflash2: the head has too many rows for the top-k"; return false; }
     const size_t logits_rows = r9700_q4_draft_active() ? (size_t) (2 * kDrafts) : (size_t) kDrafts;
-    if (!logits_ && cudaMalloc((void**) &logits_, logits_rows * (size_t) n_dvocab_ * 4) != cudaSuccess) { err = "dflash2: the draft logits do not fit"; return false; }
-    vram_ += (uint64_t) kDrafts * (uint64_t) n_dvocab_ * 4;
+    if (!logits_) {
+        if (cudaMalloc((void**) &logits_, (size_t) logits_rows * (size_t) n_dvocab_ * 4) != cudaSuccess) { err = "dflash2: the draft logits do not fit"; return false; }
+        vram_ += (uint64_t) logits_rows * (uint64_t) n_dvocab_ * 4;
+    }
     bound_ = true;
     return true;
 }
@@ -824,10 +895,10 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
             err = "dflash2: the draft vocabulary's head rows do not fit";
             return false;
         }
+        vram_ += bytes;  // the allocation remains live even if the peer copy fails
         const cudaError_t pe = cudaMemcpyPeer(dhead_, device_, tmp, head_device, bytes);
         { const OnDevice on_head(head_device); cudaFree(tmp); }
         if (pe != cudaSuccess) { err = std::string("dflash2: the head rows' copy to the drafter's card: ") + cudaGetErrorString(pe); return false; }
-        vram_ += bytes;
         hw = dhead_;
         head_rows = (int64_t) vocab.size();
     } else if (!vocab.empty() && head->is_split()) {
@@ -1662,6 +1733,45 @@ void Dflash2Drafter::Lineage::truncate(int64_t keep, int width) {
     }
 }
 
+uint64_t Dflash2Drafter::stash_limit() {
+    const auto* e = std::getenv("STRATA_DF2_LOG_MIB");
+    if (!e || !*e) return kDefaultStashBytes;
+    return (uint64_t) std::clamp<long long>(std::strtoll(e, nullptr, 10), 0, INT_MAX) << 20;
+}
+
+Dflash2Drafter::LineageBytes Dflash2Drafter::planned_lineage(uint64_t positions, uint64_t width, bool serve) {
+    // A full context can touch every chunk even when the K/V ring is short.
+    // Histories are copied by value in serve, even with ring logging off.
+    LineageBytes result;
+    // note_rows grows the vector by appending tokens. Allow for up to
+    // double the live length in retained capacity on the supported STLs.
+    if (serve) result.history = 2 * positions * sizeof(int32_t);
+    const char* off = std::getenv("STRATA_DF2_RING_LOG");
+    if (off && *off == '0') return result;
+    const uint64_t chunks = (positions + kLogChunk - 1) / kLogChunk;
+    const uint64_t chunk = kLogChunk * (width + (width / 32) * sizeof(float) + 1);
+    result.log = chunks * chunk;
+    // stash_push counts a parked history in its budget and rejects
+    // histories shorter than 128 positions or without any log chunks.
+    const uint64_t limit = stash_limit();
+    if (serve && positions >= 128 && limit >= chunk + 128 * sizeof(int32_t)) result.stash = limit;
+    return result;
+}
+
+Dflash2Drafter::LineageBytes Dflash2Drafter::lineage_bytes(SeenChunks& seen) const {
+    auto chunks = [&](const Lineage& l) {
+        uint64_t bytes = 0;
+        for (const auto& c : l.chunks) {
+            if (!c || !seen.insert(c.get()).second) continue;
+            bytes += c->q.capacity() + c->d.capacity() * sizeof(float) + c->ok.capacity();
+        }
+        return bytes;
+    };
+    LineageBytes result{chunks(cur_), cur_.hist.capacity() * sizeof(int32_t), 0};
+    for (const auto& l : stash_) result.stash += chunks(l) + l.hist.capacity() * sizeof(int32_t);
+    return result;
+}
+
 uint64_t Dflash2Drafter::ring_log_bytes() const { return cur_.bytes(); }
 uint64_t Dflash2Drafter::ring_stash_bytes() const {
     uint64_t b = 0;
@@ -1676,7 +1786,7 @@ void Dflash2Drafter::init_ring_log() {
     for (int64_t& t : slot_pos_) t = -1;
     const char* off = std::getenv("STRATA_DF2_RING_LOG");
     if (off && off[0] == '0') { log_on_ = false; return; }
-    if (const char* e = std::getenv("STRATA_DF2_LOG_MIB"); e && e[0]) stash_budget_ = (uint64_t) std::max(0, std::atoi(e)) << 20;
+    stash_budget_ = stash_limit();
     if (h_logq_ == nullptr && cudaHostAlloc((void**) &h_logq_, (size_t) kRows * N_, cudaHostAllocDefault) != cudaSuccess) h_logq_ = nullptr;
     if (h_logd_ == nullptr && cudaHostAlloc((void**) &h_logd_, (size_t) kRows * (N_ / 32) * 4, cudaHostAllocDefault) != cudaSuccess) h_logd_ = nullptr;
     log_on_ = h_logq_ != nullptr && h_logd_ != nullptr;

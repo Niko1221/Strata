@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { qwen4MtpChoice } from '../server/qwen4.mjs';
 
 const src = readFileSync(fileURLToPath(new URL('../server/native-control.mjs', import.meta.url)), 'utf8');
-const loadBlock = src.slice(src.indexOf('let drafts=await draftPlan(args,configFile),noSplit=false;'), src.indexOf('const drafterOffer=drafterOfferOf(drafts,config,args)'));
+const loadBlock = src.slice(src.indexOf('let drafts=kvarnLoop?null:await draftPlan(args,configFile),noSplit=false;'), src.indexOf('const drafterOffer=drafterOfferOf(drafts,config,args)'));
 const repairFn = src.slice(src.indexOf('async function repairMtpLayer('), src.indexOf('/* Qwen replaced the draft layer of Qwen4-35B-A3B on 2026-12-07.'));
 
 const loadSaysAutoSrc = src.slice(src.indexOf('const loadSaysAuto='), src.indexOf(';', src.indexOf('const loadSaysAuto=')) + 1);
@@ -22,7 +22,7 @@ const draftPlanFn = src.slice(src.indexOf('async function draftPlan('), src.inde
 
 test('the Load repairs a missing draft layer when Control says mtp_repair, whatever button started it', () => {
   assert.ok(loadBlock.length > 0 && repairFn.length > 0 && repairPlanFn.length > 0);
-  assert.match(loadBlock, /const q4RepairAsked=packaged&&isQwen4\(config\)&&qwen4MtpChoice\(config\)==='auto'&&loadSaysAuto\(args\.values\?\.q4_mtp\)&&loadSaysAuto\(args\.values\?\.drafting\);/);
+  assert.match(loadBlock, /const q4RepairAsked=!kvarnLoop&&packaged&&isQwen4\(config\)&&qwen4MtpChoice\(config\)==='auto'&&loadSaysAuto\(args\.values\?\.q4_mtp\)&&loadSaysAuto\(args\.values\?\.drafting\);/);
   assert.match(loadBlock, /if\(q4Repair\?\.mtp_repair===true&&q4Repair\?\.mtp_needed===true\)\{/);
   assert.doesNotMatch(loadBlock.split('q4RepairAsked=')[1].split('{')[0], /downloadDrafter/, 'the repair is not limited to the Models screen\'s own Load');
   const repairAt = loadBlock.indexOf('await repairMtpLayer(job,args,config,q4Repair?.mtp_gb===0)'), mtpAt = loadBlock.indexOf('if(args.downloadDrafter===true&&drafts?.mtp_needed===true');

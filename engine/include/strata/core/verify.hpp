@@ -335,9 +335,10 @@ public:
     bool commit_slots(std::string& err);
     /// Commit an accepted prefix in each contiguous slot group of the last window. `keep` has
     /// one entry per slot (indexed by slot ID), each in 1..that slot's group length.
+    /// KVarN slots also accept zero to cancel a speculative group.
     bool commit_slot_prefixes(const int* keep, std::string& err);
-    /// Asynchronous split of commit_slot_prefixes: launches the batch commit graph on cs_ (and updates
-    /// host PLE history) without blocking the host so per-slot drafting (DFlash2/MTP) can overlap on its own stream.
+    /// Launches the batch commit graph on cs_. Extended slots publish host PLE
+    /// history only at the split-wide wait, so overlap only independent work.
     /// Must be paired with commit_slot_prefixes_wait() before the next batch window or state read.
     bool commit_slot_prefixes_async(const int* keep, std::string& err);
     bool commit_slot_prefixes_wait(std::string& err);
@@ -377,10 +378,17 @@ public:
     /// behind it, and no commit (batch_commit_rows, after the verdict).  The PLE history advances at the commit.
     bool batch_launch_rows(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos,
                            std::string& err);
+    /// Publish one extended batch transaction across every linked stage, after every
+    /// stage has prepared its rows. A nonnegative test stage rejects the window.
+    bool commit_extended_slots(const int* rows, int count, int base, const int* keep, const int32_t* tokens,
+                               const int64_t* pos, bool deferred, int fail_stage, std::string& err, bool before_queue = false,
+                               bool async = false, const std::function<bool()>& private_work = {});
     /// Queue the commit of that window's accepted prefixes on this stage's stream (no host wait): `keep` per slot ID,
     /// 1..the slot's rows.  `rows`, `S`, `hbase`, `tokens` and `pos` are the window's, as batch_launch_rows got them.
+    /// Extended prompt rows are known before launch. Only after batch_poll reports
+    /// completion may they commit locally and synchronously, before a dependent read.
     bool batch_commit_rows(const int* rows, int S, int hbase, const int* keep, const int32_t* tokens,
-                           const int64_t* pos, std::string& err);
+                           const int64_t* pos, std::string& err, bool prompt = false);
     /// Serves the layers of this stage's window that have rung (the CPU pool and the flags), with no CUDA call: 1 once
     /// every layer is served (or the window raises no host doorbells), 0 while one is still to ring.  batch_poll
     /// calls it, unless set_external_serve(true) moved it to a thread of its own (STRATA_PIPED_CONCURRENT: a CUDA
@@ -453,7 +461,10 @@ public:
     cudaStream_t stream() const { return cs_; }
     int device() const { return device_; }
     /// Capture every window size and the commit graph now (a capture syncs the stream: never with a window in flight).
-    bool capture_all(std::string& err);
+    bool capture_all(std::string& err, bool speculative_front = false);
+    bool pl_checkpoint_kv(bool restore, std::string& err);
+    bool pl_wait_kv(std::string& err);
+    bool pl_drop_kv(std::string& err);
     bool pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string& err);
     /// Stage a window ahead of its launch (positions, and the PLE rows from `ple_prev` = the two tokens before the
     /// window as they WILL be, their pages prefetched).  A later `pl_launch` of the same window (T, pos0, tokens, and
@@ -572,6 +583,10 @@ private:
     bool capture(int T, std::string& err);
     // batch windows (see init_slots)
     std::vector<SessionState*> slots_;
+    std::vector<KvGraphKey> slot_kv_keys_;
+    bool check_slot_status(std::string& err) const;
+    bool finish_extended_slots(const int* rows, int count, const int32_t* tokens, bool deferred,
+                               cudaError_t status, bool valid, bool reject, std::string& err, bool private_ok = true);
     bool batch_rec_ = false;               ///< record_window is capturing a batch window
     int row_base_ = 0;                     ///< ... its hand-off rows start here (a pipeline group's own rows)
     int brow_[strata::kernels::kWindowMaxT] = {};                     ///< ... and row t is slot brow_[t]
@@ -622,6 +637,8 @@ private:
     int slot_row_draw(int S, int t, strata::kernels::SamplerParams& sp, const int32_t*& hist, int& hlen, std::vector<int32_t>& hrows, std::string& err);   ///< the sampled slots' rows of the last batch window
     int32_t* h_commitb_ = nullptr; int32_t* m_commitb_ = nullptr;   // per slot [1, 0, pos, -1 ..], stride 2 + max_t
     int32_t* commitb_ = nullptr;
+    cudaStream_t slot_commit_stream_ = nullptr;   ///< piped commits run independently of another group's host doorbells
+    float* slot_ple_work_ = nullptr;      ///< speculative PLE history per extended slot
     float* tail_snap_b_ = nullptr;         ///< per (slot, QSA layer) indexer tail snapshot
     void* arena_b_ = nullptr;
     int64_t last_pos_b_[strata::kernels::kWindowMaxT] = {};
@@ -671,6 +688,8 @@ private:
     AdaptGate* adapt_gate_ = nullptr;     ///< 0.1.43: STRATA_ADAPT_OVERLAP's gate (null: off)
     void pl_stage(int T, const int32_t* tokens, int64_t pos0, const int32_t ple_prev[2]);
     cudaEvent_t ev_done_ = nullptr, ev_commit_ = nullptr;
+    strata::kernels::KvExtPipelineJournal* pl_kv_ = nullptr;
+    float* pl_ple_before_ = nullptr;
     unsigned long long* prof_pin_ = nullptr;   ///< pinned host copy of the stamps (pipelined windows)
     bool fl_active_ = false, fl_prof_ = false, fl_ple_ = false, commit_live_ = false, pl_prestaged_ = false;
     int fl_T_ = 0;
@@ -713,6 +732,9 @@ private:
     bool ar_on() const { return all_resident_ && !ar_off_; }
     void refresh_ar();
     uint32_t* h_plan_err_ = nullptr; uint32_t* m_plan_err_ = nullptr;   // set by resident_plan on a -1 (all-resident graph)
+    int32_t* h_kv_status_ = nullptr;
+    int32_t* m_kv_status_ = nullptr;
+    bool check_kv_status(std::string& err) const;
     const int32_t* h_res_ = nullptr;      ///< the host residency table (VerifyHits::h_res)
     bool device_plan_ = false;            ///< E-6: resident-only layers planned on the device (STRATA_VERIFY_DEVICE_PLAN)
     bool device_hits_ = false;            ///< STRATA_VERIFY_DEVICE_HITS: partial-VRAM hit groups planned on the device
@@ -768,6 +790,7 @@ private:
     // Per-request loop_passes == 1 stock single-pass bypass graph bank (lazily captured on first T=1 request)
     CycGraphs bypass_graphs_;
     cudaGraphExec_t bypass_commit_exec_ = nullptr;
+    cudaGraphExec_t bypass_one_commit_exec_ = nullptr;
     bool bypass_loaded_ = false;
     void select_loop_bypass(bool bypass);
     // Per-request LoopCD-Hidden state (read via mapped staging h_cd_omega_/m_cd_omega_ inside captured graphs)
@@ -779,10 +802,12 @@ private:
     float* m_cd_omega_ = nullptr;
 #endif
     bool ple_stage() const { return lb_ <= 1 && 1 < le_; }   ///< holds layer 1, where the PLE block runs
-    void stage_inputs(int T, const int32_t* tokens, int64_t pos0);
+    void fill_linear_inputs(int T, const int32_t* tokens, int64_t pos0);
+    void stage_inputs(int T, const int32_t* tokens, int64_t pos0, bool rows_ready = false);
+    bool handoff_rows_ready_ = false;
     bool staged_ = false;
     bool copy_used_ = false;
-    bool capture_commit(std::string& err);
+    bool capture_commit(std::string& err, bool one = false);
     bool capture_commit_tree(std::string& err);
     bool record_window(int T, cudaStream_t cs, std::string& err);
     // #649: STRATA_VERIFY_TRACE=1 - a host event ring (trace_ev) and GPU breadcrumbs: the profiler's stamp points,
@@ -807,6 +832,7 @@ private:
     const WeightTable* wt_ = nullptr;
     const ModelGeometry* g_ = nullptr;
     SessionState* ss_ = nullptr;
+    KvGraphKey kv_graph_key_{};
     VerifyHits hits_;
     const NativeHead* head_ = nullptr;
     mutable bool split_logits_materialized_ = false;
@@ -835,6 +861,7 @@ private:
     const strata::spec::TreePlan16* active_tree16_ = nullptr;
     bool has_active_tree() const { return active_tree_ != nullptr || active_tree16_ != nullptr; }
     bool tree_rec_ = false;
+    bool extended_tree_pending_ = false;
     bool tree_seq_gdn_ = false;
     static constexpr int kTreeCap = strata::spec::TreePlan16::kMaxT;
     cudaGraphExec_t exec_tree_[2][kTreeCap + 1] = {};
@@ -858,6 +885,7 @@ private:
     cudaEvent_t pfork_ = nullptr, pjoin_ = nullptr;
     bool capture_oom_ = false;          // the last capture's instantiate found no VRAM (prepare)
     cudaGraphExec_t commit_exec_ = nullptr;
+    cudaGraphExec_t one_commit_exec_ = nullptr;
 
     // mapped staging (host pointer, device alias)
     int32_t* h_tok_ = nullptr;   int32_t* m_tok_ = nullptr;     // T

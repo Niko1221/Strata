@@ -167,8 +167,9 @@ class Launch(unittest.TestCase):
 
     def runner(self, families):
         from strata_cli.launch import runner as R
+        from strata_cli.launch.settings import LaunchSettings
         fake = mock.Mock()
-        fake.s.family = "q4lite-test"
+        fake.s = LaunchSettings(family="q4lite-test")
         fake.catalog.strata.setup_module.return_value = mock.Mock(FAMILIES=families)
         fake.multi_file.return_value = False
         return R, fake

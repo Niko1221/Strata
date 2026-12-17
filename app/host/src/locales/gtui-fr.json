@@ -145,5 +145,12 @@
  "q486": "Table des mots standard",
  "q487": "Table des mots en pleine précision",
  "q488": "Un peu plus proche du modèle d'origine sur les versions les plus grandes (jusqu'à quelques pour cent sur Q4_K_S), aucun changement sur la plus petite.",
- "q489": "Sur ce PC, elle est lue depuis le disque : les réponses commencent un peu plus tard."
+ "q489": "Sur ce PC, elle est lue depuis le disque : les réponses commencent un peu plus tard.",
+ "q490": "Vérifier la prise en charge de KVarN",
+ "q491": "Ce moteur ne propose pas KVarN.",
+ "q492": "Pour ce chargement uniquement. Loop nécessite un adaptateur installé et traite une seule requête à la fois.",
+ "q493": "Jetons en mémoire graphique",
+ "q494": "Avec zéro, le cache reste entièrement sur le GPU.",
+ "q495": "Ce moteur ne prend pas en charge les réglages KVarN choisis.",
+ "q496": "Aucune estimation de mémoire disponible pour KVarN."
 }

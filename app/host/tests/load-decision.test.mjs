@@ -73,7 +73,7 @@ test('defect D: a Qwen4 model with no picture setting is not loaded as it is whe
 test('the page decides with loadsAsIs and the condition is not repeated there; Control reports the context from --max-ctx', () => {
   const page = readFileSync(join(root, 'src/components/NativeModels.tsx'), 'utf8');
   assert.match(page, /import \{ loadsAsIs, moveNote, movesOnly \} from '\.\.\/lib\/load-decision';/);
-  assert.match(page, /if \(installed && loadsAsIs\(installed, \{ context, vision, kv, lowRam, lingMtp, q4Loop, imagesOffered: !!selectedSize\?\.images, picturesByLoad, isLingSelected, isQ4Selected, q4Own, tunedKv: tunedNow\?\.fields\.kv, tunedLowRam: tunedNow\?\.fields\.lowRam, \.\.\.\(q4PleOptions\.length \? \{ q4Ple \} : \{\}\) \}\)\) \{/);
+  assert.match(page, /if \(installed && loadsAsIs\(installed, \{ context, vision, kv, lowRam, lingMtp: selectedCache && cacheLoop \? 'off' : lingMtp, q4Loop: selectedCache \? 'off' : q4Loop, imagesOffered: !!selectedSize\?\.images, picturesByLoad, isLingSelected, isQ4Selected, q4Own, tunedKv: tunedNow\?\.fields\.kv, tunedLowRam: tunedNow\?\.fields\.lowRam, \.\.\.\(q4PleOptions\.length \? \{ q4Ple \} : \{\}\) \}\)\) \{/);
   assert.doesNotMatch(page, /context === installed\.context/);
   const models = readFileSync(join(root, '../../terminal/strata_control/models.py'), 'utf8');
   assert.match(models, /"qwen4exp_q4_lite"[\s\S]{0,40}return \("--max-ctx", "--max-context", "--ctx"\)/);

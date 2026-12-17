@@ -420,6 +420,79 @@ class Rx6000Package(unittest.TestCase):
         self.assertIn("Ask for the RX 6000 build.", str(caught.exception))
 
 
+class KvCapabilities(unittest.TestCase):
+    def setUp(self):
+        from strata_control import shape_engine
+        self.exe = Path(EXE).resolve()
+
+        def patched(target, name):
+            patch = mock.patch.object(target, name)
+            self.addCleanup(patch.stop)
+            return patch.start()
+
+        self.find = patched(shape_engine, "find")
+        self.ensure = patched(shape_engine, "ensure")
+        self.probe = patched(subprocess, "run")
+        self.find.return_value = mock.Mock(backend="cuda", exe=self.exe)
+
+    def command(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = cli.main(["components", "kv-capabilities", "--output", "json"])
+        self.ensure.assert_not_called()
+        return code, json.loads(out.getvalue())
+
+    def test_verified_program_and_native_response(self):
+        from strata_control import qwen4_family
+        caps = {"version": 1, "formats": ["kvarn4", "kvarn6"], "pairs": ["6/4"],
+                "routes": [{"formats": ["kvarn4"], "streaming": True, "batch": False}]}
+        self.probe.return_value.stdout = json.dumps(caps)
+        self.assertEqual(self.command(), (0, caps))
+        self.find.assert_called_once_with(qwen4_family.SHAPE, None, full=True)
+        self.probe.assert_called_once()
+        self.assertEqual(self.probe.call_args.args, ([str(self.exe), "--kv-capabilities"],))
+        options = self.probe.call_args.kwargs
+        self.assertEqual((options["cwd"], options["timeout"], options["check"]), (self.exe.parent, 10, True))
+        key = "PATH" if WINDOWS else ("DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH")
+        self.assertEqual(options["env"][key].split(os.pathsep)[0], str(self.exe.parent))
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            cli.main(["components", "kv-capabilities", "--exe", "another"])
+        self.probe.assert_called_once()
+
+    def test_missing_unverified_or_non_cuda_never_runs(self):
+        for error in (ec.EngineMissing("missing"), ec.EngineIntegrityError("unverified"), None):
+            self.find.side_effect = error
+            self.find.return_value.backend = "hip"
+            code, data = self.command()
+            self.assertEqual(code, 5)
+            self.assertFalse(data["ok"])
+            self.probe.assert_not_called()
+
+    def test_probe_errors_do_not_echo_process_output(self):
+        for error in (subprocess.TimeoutExpired("probe", 10), subprocess.CalledProcessError(3, "probe"), OSError("private diagnostic")):
+            self.probe.side_effect = error
+            code, data = self.command()
+            self.assertEqual(code, 5)
+            self.assertFalse(data["ok"])
+            self.assertNotIn("private diagnostic", data["error"]["message"])
+
+    def test_invalid_payloads_are_not_capabilities(self):
+        base = {"version": 1, "formats": ["kvarn4"]}
+        self.probe.return_value.stdout = json.dumps(base)
+        self.assertEqual(self.command(), (0, base))    # format-only engines
+        for payload in (None, [], {}, dict(base, version=True), dict(base, version=2), dict(base, formats="kvarn4"),
+                        dict(base, formats=[]), dict(base, pairs=[4]), dict(base, routes={}),
+                        dict(base, routes=[{"formats": ["kvarn4"], "loop": "true"}]),
+                        dict(base, routes=[{"formats": ["kvarn4"], "batch": 1}]), dict(base, routes=[{"formats": ["unknown"]}])):
+            with self.subTest(payload=payload):
+                self.probe.return_value.stdout = json.dumps(payload)
+                code, data = self.command()
+                self.assertEqual(code, 5)
+                self.assertFalse(data["ok"])
+        self.probe.return_value.stdout = "not JSON"
+        self.assertEqual(self.command()[0], 5)
+
+
 class NeverAcquires(unittest.TestCase):
     """The lookup, the status report and the CLI work with the network and process creation unavailable."""
 

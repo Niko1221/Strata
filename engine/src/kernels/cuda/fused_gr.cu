@@ -11,6 +11,9 @@
 #include "strata/core/geometry.hpp"
 #include "strata/core/bw_dense_defaults.hpp"
 #include "strata/kernels/fused_gr.hpp"
+#if defined(STRATA_HAS_KV_EXT) && defined(STRATA_Q4_OPT)
+#include "strata/kernels/kv_ext.hpp"
+#endif
 #include <stdexcept>
 #include "strata/kernels/dense_i8_tc.hpp"
 #include "strata/core/r9700_q4.hpp"
@@ -2576,8 +2579,13 @@ using s26ts::tsum_token;
 using s26ts::tsum_lane;
 using s26ts::pow2_ceil;
 // gr_down_q8_kernel / gr_up_q8_kernel with every per-token warp sum done as one transposed butterfly per row (tsum)
-template <int T, int RPW = Q8_RPW, bool PFS = false>
+template <int T, int RPW = Q8_RPW, bool PFS = false, bool Pair = false, bool Stable = false>
 __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ssg) {
+    // The second slot gets its own token arguments and scratch. Keep T local to
+    // one slot so the reduction tree is identical to two separate launches.
+    const int first = Pair ? blockIdx.z * T : 0;
+    part += first * D;
+    ssg += first * D;
     constexpr int P = pow2_ceil(T);
     constexpr int RG_ = LR / (WARPS * RPW);
     __shared__ __align__(16) float xs[T][Q8_KC];
@@ -2619,7 +2627,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, flo
             float gwk[T];
 #pragma unroll
             for (int k = 0; k < T; ++k) {
-                const FusedGrArgs& a = m.a[k];
+                const FusedGrArgs& a = m.a[first + k];
                 rr[k] = *reinterpret_cast<const float4*>(a.R + col);
                 gn[k] = *reinterpret_cast<const float4*>(a.w_norm + col);
                 gwk[k] = 0.0f;
@@ -2631,12 +2639,19 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, flo
 #pragma unroll
             for (int k = 0; k < T; ++k) {
                 float4 r = rr[k];
-                if (m.a[k].apply) {
+                if (m.a[first + k].apply) {
                     const float4 b = bb[k];
                     r.x = fmaf(b.x, gwk[k], r.x); r.y = fmaf(b.y, gwk[k], r.y);
                     r.z = fmaf(b.z, gwk[k], r.z); r.w = fmaf(b.w, gwk[k], r.w);
                 }
                 const float4 g = gn[k];
+#if defined(STRATA_HAS_KV_EXT) && defined(STRATA_Q4_OPT)
+                if constexpr (Stable) {
+                    // Preserve the single-row rounding. CUDA contracts x*x + y*y in
+                    // different orders at different speculative widths.
+                    ssp[k] += fmaf(r.w, r.w, fmaf(r.z, r.z, fmaf(r.y, r.y, __fmul_rn(r.x, r.x))));
+                } else
+#endif
 #if STRATA_GR_FAST_SSP_LOCKED
                 ssp[k] = gr_ssp4_locked(r);   // locked FMA order: NVVM must not re-contract or re-fold ssp[k] into the chain across CUDA toolkits; this runs once per thread (Q8_KC / 4 <= THREADS), so = matches the q4 and soa128 down kernels
 #else
@@ -2648,7 +2663,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, flo
     } else {
 #pragma unroll
     for (int k = 0; k < T; ++k) {
-        const FusedGrArgs& a = m.a[k];
+        const FusedGrArgs& a = m.a[first + k];
         const float gw = a.apply ? 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC) : 0.0f;
         for (int i = t; i < Q8_KC / 4; i += THREADS) {
             const int col = kc * Q8_KC + 4 * i;
@@ -3931,10 +3946,15 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_tc_kernel(GrMulti m, float
 constexpr int UP8_COLS = 8;
 constexpr int UP8_BLOCKS = N / UP8_COLS;   // 320 CTAs (full wave saturation on 110-SM Blackwell & 82-SM 3090!)
 
-template <int T>
+template <int T, bool Pair = false>
 __global__ void __launch_bounds__(THREADS) gr_up_q8_tc_kernel(GrMulti m, const float* __restrict__ part,
                                                               const float* __restrict__ ssg) {
 #if STRATA_GR_Q8_TC_SM80
+    // The second slot gets its own token arguments and scratch. Keep T local to
+    // one slot so the reduction tree is identical to two separate launches.
+    const int first = Pair ? blockIdx.z * T : 0;
+    part += first * D;
+    ssg += first * D;
     constexpr int NB_UP = LR / 32;                          // 10 Q8_0 blocks for LR=320
     constexpr int STREAM_BYTES = UP8_COLS * NB_UP * Q8B;    // 8 * 340 = 2,720 contiguous bytes per stream (% 16 == 0!)
     constexpr int STREAM_U4 = STREAM_BYTES / 16;            // 170 uint4s per stream (3 loads/thread!)
@@ -3953,9 +3973,9 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_tc_kernel(GrMulti m, const f
         float ss = 0.0f;
 #pragma unroll
         for (int j = 0; j < Q8_CPS; ++j) ss += ssg[k * Q8_NKC + c * Q8_CPS + j];
-        const float r = rsqrtf(fmaf(ss, 1.0f / (float) N, m.a[k].eps));
+        const float r = rsqrtf(fmaf(ss, 1.0f / (float) N, m.a[first + k].eps));
         rsS[k][c] = r;
-        if (blockIdx.x == 0) m.a[k].rs[c] = r;
+        if (blockIdx.x == 0) m.a[first + k].rs[c] = r;
     }
 
     // Overlap 100% 16-byte aligned uint4 weight loads (all 4 streams) with rsS computation before first sync!
@@ -4002,7 +4022,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_tc_kernel(GrMulti m, const f
             for (int j = 0; j < Q8_CPS; ++j) p += part[((size_t) k * Q8_NKC + c * Q8_CPS + j) * PR + LR + ir];
             sum = fmaf(rsS[k][c], p, sum);
         }
-        m.a[k].inject_out[ir] = sum;
+        m.a[first + k].inject_out[ir] = sum;
     }
     __syncthreads();
 
@@ -4059,7 +4079,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_tc_kernel(GrMulti m, const f
         const int r_idx = sc * N + d0 + dd;
         const float dot = (p_acc[0][sc][tk][dd] + p_acc[1][sc][tk][dd]) +
                           (p_acc[2][sc][tk][dd] + p_acc[3][sc][tk][dd]);
-        const FusedGrArgs& a = m.a[tk];
+        const FusedGrArgs& a = m.a[first + tk];
         float rv = a.R[r_idx];
         if (a.apply) {
             const float gw = 2.0f * sigmoidf_(a.inj_prev[sc] / (float) HC);
@@ -4076,9 +4096,11 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_tc_kernel(GrMulti m, const f
         float sum = 0.0f;
 #pragma unroll
         for (int sc = 0; sc < HC; ++sc) sum += g_out[k][sc][col];
-        m.a[k].mixed[d0 + col] = sum / (float) HC;
+        m.a[first + k].mixed[d0 + col] = sum / (float) HC;
     }
-    if (m.a[0].q8_mixed != nullptr) gr_q8_tail_n<4>(m, d0);   // S26 STRATA_QFUSE (4 blocks per 32-col group)
+    // One counter per 32 columns. In a pair, the last of both slots' eight
+    // blocks sees all 2*T rows and quantizes one row per warp.
+    if (m.a[0].q8_mixed != nullptr) gr_q8_tail_n<Pair ? 8 : 4>(m, d0);
 #else
     (void) m; (void) part; (void) ssg;
 #endif
@@ -6041,10 +6063,60 @@ static bool gr_up_pf_dispatch(int pf, int n_tok, const GrMulti& m, const float* 
     }
 }
 
+#if defined(STRATA_HAS_KV_EXT) && defined(STRATA_Q4_OPT)
+template <int T, bool Pair>
+static void launch_gr_kv(const GrMulti& m, float* scratch, cudaStream_t st, bool kvarn,
+                         unsigned long long* stamp = nullptr, int index = 0) {
+    // Same default down shape as launch_down_fast_pfs. A run occupies T*D floats.
+    constexpr int rpw = T == 1 ? 1 : 4;
+    constexpr int runs = Pair ? 2 : 1;
+    static_assert(Q8_NKC * (PR + 1) <= D && runs * T <= WARPS);
+    float* ssg = scratch + T * Q8_NKC * PR;
+    if (stamp) gpu_stamp(stamp, index, st);
+    const dim3 grid(LR / (WARPS * rpw) + 1, Q8_NKC, runs);
+    if (!Pair || kvarn)
+        gr_down_q8_fast_kernel<T, rpw, true, Pair, true><<<grid, THREADS, 0, st>>>(m, scratch, ssg);
+    else
+        gr_down_q8_fast_kernel<T, rpw, true, true><<<grid, THREADS, 0, st>>>(m, scratch, ssg);
+    if (stamp) gpu_stamp(stamp, index + 1, st);
+    gr_up_q8_tc_kernel<T, Pair><<<dim3(UP8_BLOCKS, 1, runs), THREADS, 0, st>>>(m, scratch, ssg);
+}
+
+bool fused_gr_read_pair(const KvExtPolicy& policy, const FusedGrArgs* a, int left, int right, float* scratch, void* stream) {
+    if (left != right || left < 1 || left > 4 || !a || !scratch || !a->q8_cnt || !a->q8_down || !a->q8_up ||
+        !a->q8_mixed || !strata::core::q4_opt_enabled() || hc_q8_tc_mode() != 1 ||
+        hc_q8_fast_mode() > 0 || hc_q8_sm120_q4_opt() || std::getenv("STRATA_GR_DOWN_RPW")) return false;
+    GrMulti m{};
+    m.T = left + right;
+    for (int i = 0; i < m.T; ++i) {
+        const auto& x = a[i];
+        if (!x.R || !x.w_norm || !x.lo || !x.rs || !x.mixed || !x.q8_mixed || x.q8_cnt != a->q8_cnt ||
+            (x.apply && (!x.bo_prev || !x.inj_prev || !x.R_out)) || ((x.q8_inject || x.w_inject) && !x.inject_out) ||
+            x.q8_down != a->q8_down || x.q8_up != a->q8_up || x.q8_inject != a->q8_inject ||
+            x.w_norm != a->w_norm || x.w_inject != a->w_inject) return false;
+        m.a[i] = x;
+    }
+    auto st = static_cast<cudaStream_t>(stream);
+    const bool kvarn = kv_ext_is_kvarn(static_cast<uint32_t>(policy.format));
+    switch (left) {
+        case 1: launch_gr_kv<1, true>(m, scratch, st, kvarn); break;
+        case 2: launch_gr_kv<2, true>(m, scratch, st, kvarn); break;
+        case 3: launch_gr_kv<3, true>(m, scratch, st, kvarn); break;
+        case 4: launch_gr_kv<4, true>(m, scratch, st, kvarn); break;
+    }
+    const auto e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "fused_gr_read_pair: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
+    return true;
+}
+#endif
+
 // One read of at most kFusedGrMaxT tokens: the kernels below are built for that many (the instantiations, the shared
 // memory, the by-value launch argument), whatever the window is.
 static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
-                                      unsigned long long* stamp_buf, int stamp_i0) {
+                                      unsigned long long* stamp_buf, int stamp_i0, [[maybe_unused]] bool stable = false) {
     if (n_tok < 1 || n_tok > kFusedGrMaxT || xn_scratch == nullptr) {
         std::fprintf(stderr, "fused_gr_read_multi: invalid arguments\n");
         std::exit(1);
@@ -6076,6 +6148,21 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
     m.T = n_tok;
     cudaStream_t st = (cudaStream_t) stream;
     if (a[0].q8_down != nullptr && a[0].q8_up != nullptr) {   // inject: Q8_0 copy, or the BF16 rows
+#if defined(STRATA_HAS_KV_EXT) && defined(STRATA_Q4_OPT)
+        if (stable && strata::core::q4_opt_enabled() && hc_q8_tc_mode() == 1 &&
+            hc_q8_fast_mode() <= 0 && !hc_q8_sm120_q4_opt() && !std::getenv("STRATA_GR_DOWN_RPW")) {
+            switch (m.T) {
+                case 1: launch_gr_kv<1, false>(m, xn_scratch, st, true, stamp_buf, stamp_i0); break;
+                case 2: launch_gr_kv<2, false>(m, xn_scratch, st, true, stamp_buf, stamp_i0); break;
+                case 3: launch_gr_kv<3, false>(m, xn_scratch, st, true, stamp_buf, stamp_i0); break;
+                case 4: launch_gr_kv<4, false>(m, xn_scratch, st, true, stamp_buf, stamp_i0); break;
+                case 5: launch_gr_kv<5, false>(m, xn_scratch, st, true, stamp_buf, stamp_i0); break;
+                case 6: launch_gr_kv<6, false>(m, xn_scratch, st, true, stamp_buf, stamp_i0); break;
+                case 7: launch_gr_kv<7, false>(m, xn_scratch, st, true, stamp_buf, stamp_i0); break;
+                case 8: launch_gr_kv<8, false>(m, xn_scratch, st, true, stamp_buf, stamp_i0); break;
+            }
+        } else
+#endif
         launch_q8(m, xn_scratch, st, stamp_buf, stamp_i0);   // S23 experiment: STRATA_HC_Q8=1
         const cudaError_t eq = cudaGetLastError();
         if (eq != cudaSuccess) {
@@ -7585,6 +7672,18 @@ static bool fused_gr_q8_wide(const FusedGrArgs* a, int n_tok, float* xn_scratch,
     return true;
 }
 }  // namespace
+
+#if defined(STRATA_HAS_KV_EXT) && defined(STRATA_Q4_OPT)
+static bool fused_gr_read_kv(const FusedGrArgs* a, int n, float* scratch, void* stream,
+                      unsigned long long* stamp, int index) {
+    if (n > kFusedGrMaxT) return fused_gr_read_multi(a, n, scratch, stream, stamp, index);
+    return fused_gr_read_multi_slice(a, n, scratch, stream, stamp, index, true);
+}
+
+decltype(&fused_gr_read_multi) fused_gr_reader_for_kv(const KvExtPolicy& policy) {
+    return kv_ext_is_kvarn(static_cast<uint32_t>(policy.format)) ? fused_gr_read_kv : fused_gr_read_multi;
+}
+#endif
 
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
 // ---- R9700 (gfx1201, wave32) 0-ULP single-pass T = 1..16 exact-FP32 Q8_0 Hyper-Connections ----

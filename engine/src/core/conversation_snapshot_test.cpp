@@ -1,8 +1,17 @@
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/conversation_file.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_fp8.hpp"
+#include "strata/kernels/qsa.hpp"
+#include "strata/kernels/verify_kernels.hpp"
+#include "strata/kernels/mrope.hpp"
 #include <cuda_runtime.h>
+#if defined(STRATA_HAS_KV_EXT)
+#include "kv_ext_rollback.hpp"
+#include "strata/kernels/native_qsa_indexer.hpp"
+#endif
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdio>
@@ -46,6 +55,7 @@ template <class... A> bool ckpt_save(A&&... a) {
 template <class... A> bool snap_save(A&&... a) {
     const bool ok = conversation_snapshot_save(std::forward<A>(a)...);
     conversation_checkpoint_join(nullptr);
+    conversation_park_join();
     return ok;
 }
 }  // namespace
@@ -581,9 +591,902 @@ void full_session(int fmt, int mode, int experts) {
 }
 }
 
+#if defined(STRATA_HAS_KV_EXT)
+void extended_kv_capability() {
+    auto g = kCompiledGeometry;
+    g.family = strata::ModelFamily::Qwen4Exp;
+    g.n_head = 16; g.n_head_kv = 2; g.head_dim = 256;
+    g.n_layers = 40; g.qsa_interval = 4; g.idx_q_heads = 4; g.idx_key_dim = 128;
+    g.idx_block = 4; g.idx_top_k = 2048;
+    auto shape = qsa_shapes(g);
+    KvExtPolicy p{};
+    p.cuda_sm = 75;
+    KvExtRoutes route{};
+    auto check_gate = [&](bool accepted, const char* message, std::string_view architecture = "q4_lite") {
+        check((validate_kv_ext_capability(architecture, g, shape, p, route) == nullptr) == accepted, message);
+    };
+    check_gate(true, "Qwen4 q4_lite capability");
+    check_gate(false, "unregistered same-shaped architecture", "unregistered");
+    g.family = strata::ModelFamily::Unknown;
+    check_gate(false, "unregistered same-shaped model family");
+    g.family = strata::ModelFamily::Qwen4Exp;
+    g.qsa_interval = 2;
+    check_gate(false, "wrong QSA periodic layout");
+    g.qsa_interval = 4;
+    shape.page_size = 8;
+    check_gate(false, "wrong page size");
+    shape.page_size = 4; shape.idx_dim = 64;
+    check_gate(false, "wrong indexer width");
+    shape.idx_dim = 128; shape.idx_block = 8;
+    check_gate(false, "wrong indexer block");
+    shape.idx_block = 4;
+    for (auto denied : {KvExtRoutes{2}, KvExtRoutes{0, 1}, KvExtRoutes{0, 0, true},
+                        KvExtRoutes{0, 0, false, true}, KvExtRoutes{0, 0, false, false, true}}) {
+        route = denied;
+        check_gate(false, "unsupported execution route");
+    }
+    route = {};
+    p.cuda_sm = 74;
+    check_gate(false, "pre-SM75 owner");
+    p.cuda_sm = 75; p.streaming = true;
+    check_gate(false, "streamed target");
+    p.format = KvExtFormat::Kvarn4;
+    check_gate(true, "streamed KVarN target");
+    route.short_attention = true;
+    check_gate(false, "short attention requires 24 query heads");
+    route = {};
+    route.loop_adapter = true;
+#ifdef STRATA_WITH_LOOP
+    check_gate(true, "streamed KVarN Loop");
+    p.streaming = false;
+    check_gate(true, "resident KVarN Loop");
+    p.streaming = true;
+    route.batch = 1;
+    check_gate(false, "Loop rejects even one explicit batch slot");
+    route.batch = 2;
+    check_gate(false, "Loop rejects multiple slots");
+    route.batch = 0;
+    route.pipeline_windows = 1;
+    check_gate(false, "Loop excludes pipelined windows");
+#else
+    check_gate(false, "Loop requires build support");
+#endif
+    route = {};
+    route.tree_verify = true;
+    check_gate(true, "streamed KVarN tree");
+    p.streaming = false;
+    check_gate(true, "resident KVarN tree");
+    route.loop_adapter = true;
+    check_gate(false, "tree rejects recurrent layers");
+    route.loop_adapter = false;
+    route.batch = 2;
+    check_gate(false, "tree rejects batch");
+    route.batch = 0;
+    route.pipeline_windows = 1;
+    check_gate(false, "tree rejects pipelined windows");
+    p.streaming = true;
+    route = {};
+    for (int mode : {1, 2}) {
+        route.pipeline_windows = mode;
+        check_gate(true, "streamed KVarN pipeline");
+        p.streaming = false;
+        check_gate(true, "resident KVarN pipeline");
+        p.format = KvExtFormat::K8V4;
+        p.tail_tokens = 128;
+        check_gate(false, "resident precision tails cannot use the pipeline");
+        p.format = KvExtFormat::Kvarn4;
+        p.streaming = true;
+    }
+    route = {};
+    route.batch = 1;
+    check_gate(true, "one explicit slot uses the single-request verifier");
+    p.streaming = false;
+    check_gate(true, "one explicit slot permits resident KVarN");
+    p.format = KvExtFormat::K8V4;
+    p.tail_tokens = 128;
+    check_gate(true, "one explicit slot permits a resident precision tail");
+    route.batch = 2;
+    check_gate(false, "multiple slots reject a precision tail");
+    p.format = KvExtFormat::Kvarn4;
+    p.streaming = true;
+    check_gate(true, "streaming supports multi-slot KVarN verification");
+    route = {};
+    p.format = KvExtFormat::K8V4;
+    p.tail_tokens = 128;
+    check_gate(false, "streaming with a legacy tail remains unsupported");
+    check(!kv_ext_traits(static_cast<KvExtFormat>(99)) && !kv_ext_wire_traits(99),
+          "unregistered formats have no fallback traits");
+}
+
+void extended_kv_zero_qsa_stage() {
+    const auto& g = kCompiledGeometry;
+    if (g.n_head != 16 || g.n_head_kv != 2 || g.head_dim != 256) return;
+    constexpr int64_t capacity = 256;
+    KvExtPolicy policy{};
+    policy.format = KvExtFormat::Kvarn4;
+    policy.tail_tokens = 128; policy.rewind_horizon = 128; policy.max_context = capacity; policy.iterations = 16;
+    qsa_set_kv_extended(policy);
+    qsa_set_kv_q4(true);
+    SessionState ss;
+    void* arena = nullptr;
+    const auto bytes = session_bytes(g, capacity, g.n_expert_used, 0, 2);
+    cuda_check(cudaMalloc(&arena, bytes));
+    const auto used = session_init(g, capacity, g.n_expert_used, arena, ss, 0, 2);
+    check(used && used <= bytes && ss.qsa_alloc == 1 && ss.owned_qsa_count == 0 &&
+          !ss.qsa_states[ss.qsa_primary()].extended, "zero-QSA split stage has only its legacy placeholder");
+    session_zero(ss, g, nullptr, nullptr);
+    cuda_check(cudaDeviceSynchronize());
+    std::string err;
+    check(session_extended_kv_ok(ss, err), "zero-QSA stage has no extended completion status");
+    check(conversation_kv_rewind_session(ss, 3, false, err), "zero-QSA stage can rewind a nonempty live prefix");
+    KvRewindBounds bounds;
+    check(bounds.collect(ss, err) && bounds.available(3), "zero-QSA stage adds no rewind restriction");
+    const std::vector<int32_t> ids{1, 2, 3, 4};
+    const std::vector<ConversationImageKey> images;
+    const std::vector<ConversationCheckpoint> checkpoints;
+    const ConversationView view{ids, images, checkpoints, false};
+    SavedConversation parked;
+    check(conversation_snapshot_save(parked, view, ss, g, nullptr, err) && parked.live.ids == ids && parked.kv.empty(),
+          "zero-QSA stage parks nonempty RAM state without a placeholder image");
+    check(conversation_snapshot_restore(parked, ss, g, nullptr, err) == ConversationRestore::restored,
+          "zero-QSA stage restores its running state");
+    ss.owned_qsa_count = 1;
+    check(!bounds.collect(ss, err), "missing real binding is a rewind error, not a cache miss");
+    check(!session_extended_kv_ok(ss, err) && !conversation_kv_rewind_session(ss, 3, false, err),
+          "real QSA layer with no binding fails closed");
+    ss.owned_qsa_count = 0;
+    auto& placeholder = ss.qsa_states[ss.qsa_primary()];
+    cuda_check(cudaFreeHost(placeholder.host_step));
+    cuda_check(cudaFreeHost(placeholder.host_pos));
+    session_release(ss);
+    delete[] ss.qsa_states;
+    cuda_check(cudaFree(arena));
+    qsa_set_kv_q4(false);
+    qsa_set_kv_extended({});
+}
+
+#ifdef STRATA_WITH_LOOP
+void extended_loop_roundtrip() {
+    const auto& g = kCompiledGeometry;
+    if (g.n_head != 16 || g.n_head_kv != 2 || g.head_dim != 256) return;
+    constexpr int64_t capacity = 256;
+    KvExtPolicy policy{};
+    policy.format = KvExtFormat::Kvarn4;
+    policy.tail_tokens = 128; policy.rewind_horizon = 128; policy.max_context = capacity; policy.iterations = 16;
+    qsa_set_kv_extended(policy);
+    qsa_set_kv_q4(true);
+    // Exercise a physical slot and its recurrent slot without requiring
+    // trained adapter weights. Each pass owns a distinct exact row.
+    SessionState ss{};
+    ss.max_cells = capacity;
+    ss.layer_hi = g.qsa_interval;
+    ss.qsa_alloc = ss.owned_qsa_count = 2;
+    ss.loop_qsa_extra = 1;
+    QsaState layers[2]{};
+    ss.qsa_states = layers;
+    void* storage[2]{};
+    const auto bytes = qsa_state_bytes(g, capacity, KvPoolRole::Target);
+    for (int i = 0; i < 2; ++i) {
+        cuda_check(cudaMalloc(&storage[i], bytes));
+        check(qsa_state_init(g, capacity, storage[i], layers[i], KvPoolRole::Target) != 0, "Loop target");
+        qsa_state_zero(layers[i], g, nullptr);
+        const auto& d = layers[i].extended->binding;
+        const KvExtState state{1, 0, 0, 1, 1, 0, 0, 0};
+        cuda_check(cudaMemcpy(d.state, &state, sizeof(state), cudaMemcpyHostToDevice));
+        cuda_check(cudaMemset(d.k_ring, 0x10 + i, 1024));
+        cuda_check(cudaMemset(d.v_ring, 0x20 + i, 1024));
+    }
+    const std::vector<int32_t> ids{1};
+    const std::vector<ConversationImageKey> images;
+    const std::vector<ConversationCheckpoint> checkpoints;
+    std::string err;
+    SavedConversation full, bypass;
+    check(ss.verify_qsa_count(0, ss.layer_hi, g.qsa_interval) == 2 &&
+          snap_save(full, ConversationView{ids, images, checkpoints, false, 2}, ss, g, nullptr, err) &&
+          full.kv.size() == 2 && !equal(full.kv[0], full.kv[1]), "Loop saves distinct pass rows");
+    ss.owned_qsa_count = ss.loop_qsa_count(true);
+    check(ss.verify_qsa_count(0, ss.layer_hi, g.qsa_interval) == 1 &&
+          snap_save(bypass, ConversationView{ids, images, checkpoints, false, 1}, ss, g, nullptr, err) &&
+          bypass.kv.size() == 1 && equal(full.kv[0], bypass.kv[0]), "one-pass image omits inactive rows");
+    check(conversation_snapshot_validate(full, ss, g, nullptr, err) && ss.owned_qsa_count == 1,
+          "Loop preflight preserves the live pass count");
+    check(conversation_snapshot_restore_prefix(full, 2, ss, g, nullptr, err) == ConversationRestore::invalid &&
+          ss.owned_qsa_count == 1, "invalid borrowed prefix preserves live pass count");
+    SessionReadLimits limits;
+    check(conversation_session_read_limits(limits, ss, g, nullptr, capacity, 0, err) &&
+          limits.max_kv_layers == 2, "Loop reader accepts either pass count");
+    qsa_state_zero(layers[1], g, nullptr);
+    check(conversation_snapshot_restore(full, ss, g, nullptr, err) == ConversationRestore::restored &&
+          ss.owned_qsa_count == 2, "restore recurrent rows after bypass");
+    check(conversation_snapshot_restore(bypass, ss, g, nullptr, err) == ConversationRestore::restored &&
+          ss.owned_qsa_count == 1, "restore bypass after recurrent request");
+    session_release(ss);
+    for (int i = 0; i < 2; ++i) {
+        cuda_check(cudaFreeHost(layers[i].host_step));
+        cuda_check(cudaFreeHost(layers[i].host_pos));
+        cuda_check(cudaFree(storage[i]));
+    }
+    qsa_set_kv_q4(false);
+    qsa_set_kv_extended({});
+}
+#endif
+
+void cancel_one_row_indexer(QsaState& st, const ModelGeometry& g) {
+    constexpr int dim = 128, tail = 3 * dim;
+    const auto shape = qsa_shapes(g);
+    check(shape.idx_block == 4 && shape.idx_dim == dim, "one-row indexer geometry");
+    const auto& ext = *st.extended;
+    SessionState session{};
+    session.qsa_states = &st;
+    session.qsa_alloc = session.owned_qsa_count = 1;
+    float* snapshot = nullptr;
+    cuda_check(cudaMalloc(&snapshot, (tail + 2 * dim) * sizeof(float)));
+    float* raw = snapshot + tail;
+    float* gamma = raw + dim;
+    std::array<float, tail> original{};
+    std::array<float, dim> dead{}, incoming{}, weights{};
+    for (int i = 0; i < tail; ++i) original[i] = float(i + 1);
+    for (int i = 0; i < dim; ++i) {
+        dead[i] = float(-i - 1);
+        incoming[i] = float(1000 + i);
+        weights[i] = 1.0f;
+    }
+    cuda_check(cudaMemcpy(raw, incoming.data(), sizeof(incoming), cudaMemcpyHostToDevice));
+    cuda_check(cudaMemcpy(gamma, weights.data(), sizeof(weights), cudaMemcpyHostToDevice));
+    cudaStream_t stream{};
+    cuda_check(cudaStreamCreate(&stream));
+    cudaGraph_t graph{};
+    cudaGraphExec_t exec{};
+    cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    cuda_check(kv_ext_snapshot_indexer(snapshot, st.idx_tail, tail, ext.verify_dead, st.idx_dead, dim,
+                                       ext.verify_block_pos, st.idx_block_pos, stream, st.step));
+    const QsaIndexerBuffers buffers{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+    native_qsa_indexer_append(raw, st.step, 0, gamma, 1e-6f, buffers, shape, st.max_cells, {}, stream);
+    cuda_check(cudaStreamEndCapture(stream, &graph));
+    cuda_check(cudaGraphInstantiate(&exec, graph, 0));
+
+    // Replay the same graph for each tail slot, block completion, and
+    // cell zero (the one append that also replaces the dead key).
+    for (const int32_t pos : {8, 9, 10, 11, 0}) {
+        const int32_t block = pos ? 4 : 0;
+        float* spare = st.idx_pooled + (pos / 4) * dim;
+        cuda_check(cudaMemcpy(st.step, &pos, sizeof(pos), cudaMemcpyHostToDevice));
+        cuda_check(cudaMemcpy(st.idx_tail, original.data(), sizeof(original), cudaMemcpyHostToDevice));
+        cuda_check(cudaMemcpy(st.idx_dead, dead.data(), sizeof(dead), cudaMemcpyHostToDevice));
+        cuda_check(cudaMemcpy(spare, dead.data(), sizeof(dead), cudaMemcpyHostToDevice));
+        cuda_check(cudaMemcpy(st.idx_block_pos, &block, sizeof(block), cudaMemcpyHostToDevice));
+        cuda_check(cudaMemsetAsync(snapshot, 0xff, sizeof(original), stream));
+        cuda_check(cudaMemsetAsync(ext.verify_dead, 0xff, sizeof(dead), stream));
+        cuda_check(cudaMemsetAsync(ext.verify_block_pos, 0xff, sizeof(block), stream));
+        cuda_check(cudaGraphLaunch(exec, stream));
+        cuda_check(cudaStreamSynchronize(stream));
+        std::array<float, tail> got_tail{};
+        std::array<float, dim> got_dead{}, got_spare{};
+        int32_t got_block = -1;
+        auto read = [&] {
+            cuda_check(cudaMemcpy(got_tail.data(), st.idx_tail, sizeof(got_tail), cudaMemcpyDeviceToHost));
+            cuda_check(cudaMemcpy(got_dead.data(), st.idx_dead, sizeof(got_dead), cudaMemcpyDeviceToHost));
+            cuda_check(cudaMemcpy(got_spare.data(), spare, sizeof(got_spare), cudaMemcpyDeviceToHost));
+            cuda_check(cudaMemcpy(&got_block, st.idx_block_pos, sizeof(block), cudaMemcpyDeviceToHost));
+        };
+        read();
+        if (pos % 4 == 3)
+            check(got_spare != dead && got_block == 8, "one-row append completes the open block");
+        else
+            check(std::equal(incoming.begin(), incoming.end(), got_tail.begin() + (pos % 4) * dim),
+                  "one-row append overwrites the selected tail slot");
+        if (pos == 0) check(got_dead != dead && got_spare == got_dead, "cell zero replaces the dead and spare keys");
+        std::string error;
+        check(rollback_extended_indexer(session, g, 0, g.qsa_interval, snapshot, pos, true, stream, error),
+              "zero acceptance restores the one-row indexer");
+        read();
+        check(got_tail == original && got_dead == dead && got_spare == dead && got_block == block,
+              "one-row cancellation restores all tail slots, dead key, pooled spare and block position");
+    }
+    cuda_check(cudaGraphExecDestroy(exec));
+    cuda_check(cudaGraphDestroy(graph));
+    cuda_check(cudaStreamDestroy(stream));
+    cuda_check(cudaFree(snapshot));
+}
+
+void extended_storage(QsaState& st, const ModelGeometry& g, uint32_t end, const ConversationKv& saved) {
+    SessionState ss{};
+    ss.max_cells = st.max_cells;
+    ss.layer_hi = g.qsa_interval;
+    ss.qsa_alloc = ss.owned_qsa_count = 1;
+    ss.qsa_states = &st;
+    const std::vector<int32_t> ids(end, 17), shorter(end - 27, 17);
+    const std::vector<ConversationImageKey> images;
+    const std::vector<ConversationCheckpoint> checkpoints;
+    const ConversationView view{ids, images, checkpoints, false};
+    const ConversationView prefix{shorter, images, checkpoints, false};
+    std::string err;
+    SavedConversation image;
+    check(conversation_snapshot_save(image, view, ss, g, nullptr, err), "park KVarN session");
+    auto& kv = image.kv.front();
+    const char* async = std::getenv("STRATA_PARK_ASYNC");
+    const char* budget = std::getenv("STRATA_PARK_VRAM_MIB");
+    if (async && *async == '1') {
+        check(image.pending && kv.landing, "extended park launched a background copy");
+        if (budget && std::atoll(budget) >= 64)
+            check(kv.dev_tag && kv.pending && conversation_detail::extended_slot(kv, 4, kv.pooled.size()) &&
+                  (st.kv_mode || conversation_detail::extended_slot(kv, 0, kv.k.size())),
+                  "retained slot contains index and resident records");
+    }
+    check(conversation_snapshot_restore(image, ss, g, nullptr, err) == ConversationRestore::restored,
+          "restore immediately after park");
+    conversation_park_join();
+    check((!kv.landing || kv.landing->load() == ConversationKv::Landing::ready) && equal(kv, saved),
+          "background copy lands every committed plane");
+    if (kv.dev_tag) {
+        // Distinguish a device hit from a transparent host fallback.
+        auto original = kv.pooled;
+        kv.pooled.visit(0, kv.pooled.size(), [](uint8_t* p, size_t n, size_t) {
+            for (size_t i = 0; i < n; ++i) p[i] ^= 0xff;
+            return true;
+        });
+        ConversationKv actual;
+        check(conversation_kv_restore(kv, st, g, end, true, err) &&
+              conversation_kv_save(actual, st, g, end, true, err) && equal(actual, saved),
+              "retained slot restored without reading stale host index");
+        kv.pooled = std::move(original);
+        check(conversation_park_vram_release_all() && !conversation_detail::extended_slot(kv, 4, 1) &&
+              conversation_kv_restore(kv, st, g, end, true, err), "eviction falls back to completed host bytes");
+    }
+    SessionReadLimits limits;
+    SavedConversation loaded;
+    const auto path = std::filesystem::temp_directory_path() /
+        ("strata-kvarn-park-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".bin");
+    size_t bytes = 0;
+    const SessionFileIdentity id{1, 2};
+    // The RAM-floor path writes a fresh park immediately, with neither a
+    // restore nor a join between the background launch and serialization.
+    SavedConversation fresh;
+    check(conversation_session_read_limits(limits, ss, g, nullptr, end, 0, err) &&
+          conversation_snapshot_save(fresh, view, ss, g, nullptr, err) &&
+          session_file_write(path.string(), fresh, id, bytes, err) &&
+          (!fresh.kv.front().landing || fresh.kv.front().landing->load() == ConversationKv::Landing::ready),
+          "immediate spill waits for host copies");
+    check(session_file_read(path.string(), id, loaded, bytes, err, limits) && equal(loaded.kv.front(), saved) &&
+          conversation_snapshot_restore(loaded, ss, g, nullptr, err) == ConversationRestore::restored,
+          "spill, read and restore extended v2 session");
+    std::filesystem::remove(path);
+    kv.landing = std::make_shared<std::atomic<ConversationKv::Landing>>(ConversationKv::Landing::failed);
+    check(!conversation_snapshot_validate(image, ss, g, nullptr, err) &&
+          !session_file_write(path.string(), image, id, bytes, err) && !std::filesystem::exists(path) &&
+          !write_kv_ext(kv, end, [](const auto&) {}, [](const auto&, size_t, size_t, bool) {}),
+          "failed async copy cannot be restored or spilled");
+    if (st.kv_mode == 1 && !async && !std::getenv("STRATA_CKPT_ASYNC") &&
+        !std::getenv("STRATA_SNAPSHOT_VERIFY") && !std::getenv("STRATA_SNAPSHOT_FULL_CAPTURE") &&
+        !std::getenv("STRATA_CKPT_REREAD")) {
+        check(conversation_kv_restore_prefix(saved, st, g, end, shorter.size(), true, err), "prepare shorter active session");
+        const auto& d = st.extended->binding;
+        cuda_check(cudaMemset(d.k_records, 0x39, 128));
+        cuda_check(cudaMemset(d.v_ring, 0x25, st.extended->layout.ring_bytes / 2));
+        cuda_check(cudaDeviceSynchronize());
+        ConversationKv expected, actual;
+        check(conversation_kv_save(expected, st, g, shorter.size(), true, err), "capture expected outgoing image");
+        ConversationSwapPlan plan;
+        SavedConversation outgoing;
+        constexpr size_t block = 4096;
+        auto exchange = [&](SavedConversation& in, SavedConversation& out, const ConversationView& active, bool allow) {
+            check(conversation_snapshot_swap_prepare(plan, in, active, ss, g, nullptr, block, err),
+                  "prepare mapped record exchange");
+            return conversation_snapshot_swap(plan, in, out, active, ss, g, block,
+                [&](size_t actual_bytes, size_t held) {
+                    return allow && actual_bytes <= plan.image_bytes && held <= plan.held_bytes;
+                }, err);
+        };
+        check(exchange(loaded, outgoing, prefix, false) == ConversationSwap::unavailable &&
+              equal(loaded.kv.front(), saved), "denied swap preserves the incoming image");
+        check(exchange(loaded, outgoing, prefix, true) == ConversationSwap::swapped &&
+              equal(outgoing.kv.front(), expected) && conversation_kv_save(actual, st, g, end, true, err) &&
+              equal(actual, saved), "swap restores longer records and exact history");
+        check(exchange(outgoing, loaded, view, true) == ConversationSwap::swapped &&
+              equal(loaded.kv.front(), saved) && conversation_kv_save(actual, st, g, shorter.size(), true, err) &&
+              equal(actual, expected), "reverse swap restores shorter records and exact history");
+        check(conversation_kv_restore(saved, st, g, end, true, err), "restore fixture after swap");
+    }
+}
+
+void extended_kv_roundtrip(KvExtFormat format, uint32_t tail_tokens = 128, bool stream = false) {
+    const auto id = static_cast<uint32_t>(format);
+    const auto k_bits = kv_ext_kvarn_k_bits(id), v_bits = kv_ext_kvarn_v_bits(id);
+    const bool records = k_bits != 0;
+    const uint32_t end = stream ? 4096 + 665 : records ? 665 : 2713;
+    const uint32_t capacity = stream ? 16384 : end + 512;
+    const uint32_t prefix_end = end - 27;
+    const auto g = kCompiledGeometry;
+    if (g.n_head != 16 || g.n_head_kv != 2 || g.head_dim != 256) return;
+    KvExtPolicy policy;
+    policy.format = format;
+    policy.max_context = capacity;
+    policy.tail_tokens = records ? tail_tokens : 2048;
+    policy.rewind_horizon = 128;
+    policy.iterations = records ? 16 : 0;
+    policy.streaming = stream;
+    qsa_set_kv_resident(stream ? 4097 : 0);
+    const auto storage = records ? kv_ext_traits(format)->draft_format : format;
+    qsa_set_kv_q4(storage == KvExtFormat::Q4_0);
+    qsa_set_kv_int8(storage == KvExtFormat::Int8 || storage == KvExtFormat::Fp8);
+    qsa_set_kv_hybrid(format == KvExtFormat::K8V4);
+    kv_set_fp8(format == KvExtFormat::Fp8);
+    qsa_set_kv_extended(policy);
+    if (std::string_view(kGeometryName) == "q4_lite" && (records || format == KvExtFormat::K8V4)) {
+        int device = 0;
+        cuda_check(cudaGetDevice(&device));
+        KvExtOptions opts;
+        check(opts.parse("--k", records ? "kvarn" + std::to_string(k_bits) : "int8") &&
+              opts.parse("--v", records ? "kvarn" + std::to_string(v_bits) : "q4_0") &&
+              opts.parse("--kv-tail", std::to_string(policy.tail_tokens)), "parse both cache sides and tail");
+        std::string base = "fp16";
+        KvExtPolicy configured{};
+        check(!configure_kv_ext(base, opts, capacity, stream ? 4097 : 0, device, {}, {}, configured) &&
+              base == kv_ext_traits(format)->name && configured.format == format &&
+              configured.tail_tokens == policy.tail_tokens && configured.iterations == policy.iterations &&
+              qsa_kv_extended() && qsa_kv_hybrid() == (format == KvExtFormat::K8V4) &&
+              qsa_kv_q4() == (storage == KvExtFormat::Q4_0) && qsa_kv_int8() == (storage == KvExtFormat::Int8),
+              "configured target and draft flags match the selected pair");
+    }
+    QsaState st;
+    void* arena = nullptr;
+    const auto bytes = qsa_state_bytes(g, capacity, KvPoolRole::Target);
+    cuda_check(cudaMalloc(&arena, bytes));
+    const auto allocated = qsa_state_init(g, capacity, arena, st, KvPoolRole::Target);
+    check(allocated && allocated <= bytes && st.extended,
+          "extended state fits its session byte estimate");
+    if (stream) {
+        check(st.kv_mode == 1 && st.n_slots == 1025 && st.extended->cache.pages == st.page_table,
+              "streamed state rounds its resident capacity up to a whole page");
+        check(st.host_allocation_bytes == st.extended->layout.k_plane_bytes + st.extended->layout.v_plane_bytes,
+              "streamed backing covers both logical planes");
+    }
+    if (format == KvExtFormat::K8V4) {
+        // The tail changes only the target. The draft must still qualify
+        // for the same batched prompt path and use identically sized pools.
+        uint64_t plain_bytes = 0;
+        for (bool tail : {false, true}) {
+            qsa_set_kv_extended(tail ? policy : KvExtPolicy{});
+            QsaState draft;
+            const auto size = qsa_state_bytes(g, capacity, KvPoolRole::Draft, false);
+            if (!tail) plain_bytes = size;
+            check(size == plain_bytes && size > 0, "tail preserves the draft memory estimate");
+            void* storage = nullptr;
+            cuda_check(cudaMalloc(&storage, size));
+            const auto used = qsa_state_init(g, capacity, storage, draft, KvPoolRole::Draft, &st);
+            check(used && used <= size && draft.kv_int8 && !draft.kv_hybrid && !draft.kv_q4 &&
+                  !draft.extended && draft.k_q && draft.v_q && draft.k_scale && draft.v_scale &&
+                  st.kv_hybrid && qsa_kv_hybrid() && !qsa_kv_int8(), "K8V4 target keeps a plain INT8 draft");
+            cuda_check(cudaFreeHost(draft.host_step));
+            cuda_check(cudaFreeHost(draft.host_pos));
+            cuda_check(cudaFree(storage));
+        }
+    }
+    qsa_state_zero(st, g, nullptr);
+    const auto& x = *st.extended;
+    const auto& d = x.binding;
+    const uint32_t group = kv_ext_group_size(d);
+    check(d.format == (uint32_t) policy.format && d.record_bytes == kv_ext_kvarn_record_bytes(k_bits),
+          "descriptor carries the exact width and stride");
+    check(x.layout.k_group_bytes == 4 * d.record_bytes &&
+          x.layout.v_group_bytes == 4 * kv_ext_kvarn_record_bytes(v_bits),
+          "record sizing per group and side");
+    const uint32_t from = kv_ext_retained_lower_bound(end, d.tail_tokens, d.rewind_horizon, group);
+    const uint32_t sealed = kv_ext_sealed_until(end, d.tail_tokens, group);
+    const KvExtState state{end, sealed, from, 100, end, sealed, 0, 0};
+    constexpr int window_rows = std::max(kWindowMaxT, kVerifyLongT);
+    check(d.v_ring - d.k_ring == x.layout.ring_capacity * 512u &&
+          x.v_current - x.k_current == (int64_t) window_rows * 512,
+          "exact ring and current planes have one FP16 row per head and side");
+    cuda_check(cudaMemset(d.k_ring, 0x14, x.layout.ring_bytes / 2));
+    cuda_check(cudaMemset(d.v_ring, 0x15, x.layout.ring_bytes / 2));
+    if (records) {
+        cuda_check(cudaMemset(d.k_records, 0x16, x.layout.k_plane_bytes));
+        cuda_check(cudaMemset(d.v_records, 0x17, x.layout.v_plane_bytes));
+        if (st.k_q4 || st.v_q4 || st.k_q || st.v_q || st.k_pool || st.v_pool)
+            std::fprintf(stderr, "KVarN%u has legacy body storage (format=%u, stride=%u)\n", k_bits, d.format, d.record_bytes);
+        check(!st.k_q4 && !st.v_q4 && !st.k_q && !st.v_q && !st.k_pool && !st.v_pool,
+              "KVarN state has no legacy body allocation");
+    }
+    if (!records) {
+        if (st.k_q4) cuda_check(cudaMemset(st.k_q4, 0x28, uint64_t(st.n_pages) * 4 * 288));
+        if (st.v_q4) cuda_check(cudaMemset(st.v_q4, 0x29, uint64_t(st.n_pages) * 4 * 288));
+        if (st.k_q) cuda_check(cudaMemset(st.k_q, 0x2a, uint64_t(st.n_pages) * 4 * 512));
+        if (st.v_q) cuda_check(cudaMemset(st.v_q, 0x2b, uint64_t(st.n_pages) * 4 * 512));
+        if (st.k_scale) cuda_check(cudaMemset(st.k_scale, 0x2c, uint64_t(st.n_pages) * 4 * 16));
+        if (st.v_scale) cuda_check(cudaMemset(st.v_scale, 0x2d, uint64_t(st.n_pages) * 4 * 16));
+    }
+    cuda_check(cudaMemcpy(d.state, &state, sizeof(state), cudaMemcpyHostToDevice));
+    cuda_check(cudaDeviceSynchronize());
+    if (stream) {
+        // Read every committed group through a smaller CLOCK cache. The
+        // subsequent snapshot must still contain even the evicted pages.
+        int32_t* ids = nullptr;
+        std::vector<int32_t> selected(2048);
+        cuda_check(cudaMalloc(&ids, selected.size() * sizeof(int32_t)));
+        for (uint32_t pos = 0; pos < sealed; pos += 2048) {
+            const int width = std::min(2048, int(sealed - pos));
+            for (int i = 0; i < width; ++i) selected[i] = pos + i;
+            const int32_t steps[kStepCount]{int(end), int(end + 1), int(end / 4), width};
+            cuda_check(cudaMemcpy(ids, selected.data(), width * sizeof(int32_t), cudaMemcpyHostToDevice));
+            cuda_check(cudaMemcpy(st.step, steps, sizeof(steps), cudaMemcpyHostToDevice));
+            qsa_kv_resolve(st, g, ids, st.step, 1, width, nullptr);
+        }
+        cuda_check(cudaDeviceSynchronize());
+        cuda_check(cudaFree(ids));
+        const auto stats = kv_stream_counters(st.map);
+        check(stats.misses == sealed / 4 && stats.misses > st.n_slots && !stats.overflow,
+              "streamed round trip begins after eviction");
+    }
+    std::string error;
+    ConversationKv saved, restored;
+    const bool captured = conversation_kv_save(saved, st, g, end, true, error);
+    if (!captured) std::fprintf(stderr, "%s\n", error.c_str());
+    check(captured, "extended K/V capture");
+    if (format == KvExtFormat::Kvarn4) extended_storage(st, g, end, saved);
+    if (records) {
+        QsaState slot;
+        void* storage = nullptr;
+        cuda_check(cudaMalloc(&storage, bytes));
+        const auto used = qsa_state_init(g, capacity, storage, slot, KvPoolRole::Target, &st);
+        check(used && used <= bytes && slot.extended && slot.extended->binding.state != d.state &&
+              (!stream || (slot.map.ctl != st.map.ctl && slot.page_table != st.page_table)),
+              "batch slot owns its state and streamed mapping");
+        SessionState slot_session{};
+        slot_session.qsa_states = &slot;
+        slot_session.qsa_alloc = slot_session.owned_qsa_count = 1;
+        const auto slot_key = session_kv_graph_key(slot_session);
+        slot.kv_mode ^= 1;
+        check(!(slot_key == session_kv_graph_key(slot_session)), "changing slot residency invalidates captured graphs");
+        slot.kv_mode ^= 1;
+        qsa_state_zero(slot, g, nullptr);
+        cuda_check(cudaDeviceSynchronize());
+        ConversationKv copy;
+        check(conversation_kv_copy(st, slot, g, end, true, error) &&
+              conversation_kv_save(copy, slot, g, end, true, error) && equal(copy, saved),
+              "slot admission copies the exact ring, authoritative records and pooled keys");
+        check(!conversation_kv_copy(st, slot, g, end - 165, true, error) &&
+              conversation_kv_save(copy, slot, g, end, true, error) && equal(copy, saved),
+              "a recycled checkpoint leaves the destination slot untouched");
+        int32_t* verdict = nullptr;
+        float* values = nullptr;
+        cuda_check(cudaMalloc(&verdict, 3 * sizeof(*verdict)));
+        cuda_check(cudaMalloc(&values, 2 * 512 * sizeof(float)));
+        cuda_check(cudaMemset(values, 0, 2 * 512 * sizeof(float)));
+        const int32_t steps[kStepCount]{int(end), int(end + 1), int(end / 4), 0};
+        cuda_check(cudaMemcpy(slot.step, steps, sizeof(steps), cudaMemcpyHostToDevice));
+        const auto& ext = *slot.extended;
+        const auto index_size = g.idx_key_dim * sizeof(float);
+        auto* spare = slot.idx_pooled + (end / g.idx_block) * g.idx_key_dim;
+        const int32_t block = int32_t(end / g.idx_block);
+        cuda_check(cudaMemset(ext.verify_dead, 0x36, index_size));
+        cuda_check(cudaMemcpy(ext.verify_block_pos, &block, sizeof(block), cudaMemcpyHostToDevice));
+        for (int keep : {0, 1, 2}) {
+            if (keep == 2) check(conversation_kv_copy(st, slot, g, end, true, error),
+                                 "reuse a slot after partial acceptance");
+            cuda_check(cudaMemset(spare, 0, index_size));
+            cuda_check(cudaMemset(slot.idx_dead, 0, index_size));
+            cuda_check(cudaMemset(slot.idx_block_pos, 0, sizeof(block)));
+            cuda_check(kv_ext_restore_slot_indexer(slot.idx_dead, slot.idx_pooled, slot.idx_block_pos,
+                ext.verify_dead, ext.verify_block_pos, g.idx_key_dim, ext.desc, nullptr));
+            std::vector<uint8_t> restored(2 * index_size);
+            int32_t restored_block = -1;
+            cuda_check(cudaMemcpy(restored.data(), spare, index_size, cudaMemcpyDeviceToHost));
+            cuda_check(cudaMemcpy(restored.data() + index_size, slot.idx_dead, index_size, cudaMemcpyDeviceToHost));
+            cuda_check(cudaMemcpy(&restored_block, slot.idx_block_pos, sizeof(block), cudaMemcpyDeviceToHost));
+            check(restored_block == block && std::all_of(restored.begin(), restored.end(),
+                  [](uint8_t byte) { return byte == 0x36; }), "restore the spare, dead key and indexer position");
+            const int32_t decision[3]{keep, keep - 1, keep ? int(end) : -1};
+            cuda_check(cudaMemcpy(verdict, decision, sizeof(decision), cudaMemcpyHostToDevice));
+            check(qsa_extended_prepare(slot, values, values, slot.step, 2, nullptr) &&
+                  qsa_extended_commit(slot, verdict + 2, 2, nullptr, verdict),
+                  "batch slot prepares two rows and commits its own verdict");
+            KvExtState local{}, source{};
+            cuda_check(cudaMemcpy(&local, slot.extended->binding.state, sizeof(local), cudaMemcpyDeviceToHost));
+            cuda_check(cudaMemcpy(&source, d.state, sizeof(source), cudaMemcpyDeviceToHost));
+            check(!local.status && local.committed_end == end + keep && local.pending_end == end + keep &&
+                  !source.status && source.committed_end == end && source.pending_end == end,
+                  "slot verdicts leave the source frontier unchanged");
+        }
+        check(conversation_kv_save(copy, st, g, end, true, error) && equal(copy, saved),
+              "slot writes leave the source K/V byte-exact");
+        cuda_check(cudaFree(values));
+        cuda_check(cudaFree(verdict));
+        check(qsa_discard_unpublished(slot, &st, g, capacity), "release scratch slot backing");
+        cuda_check(cudaFree(storage));
+    }
+    QsaState legacy;
+    check(!conversation_kv_copy(st, legacy, g, end, true, error) &&
+          error.find("unsupported for extended KV") != std::string::npos,
+          "direct K/V copy refuses an extended source before touching its planes");
+    check(!conversation_kv_copy(legacy, st, g, end, true, error) &&
+          error.find("unsupported for extended KV") != std::string::npos,
+          "direct K/V copy refuses an extended destination before touching its planes");
+    uint64_t fingerprint = 0;
+    check(!conversation_kv_verify(saved, legacy, g, end, true, fingerprint, error) &&
+          error.find("unsupported for extended KV") != std::string::npos,
+          "legacy K/V verification refuses an extended image");
+    check(!conversation_kv_verify(ConversationKv{}, st, g, end, true, fingerprint, error) &&
+          error.find("unsupported for extended KV") != std::string::npos,
+          "legacy K/V verification refuses an extended state");
+    ExtendedKvView view;
+    check(view.bind(saved, end) && view.metadata.valid_from == from, "extended exact history is chronological and bounded");
+    SessionState owner{};
+    owner.qsa_states = &st;
+    owner.qsa_alloc = owner.owned_qsa_count = 1;
+    KvRewindBounds bounds;
+    check(bounds.collect(owner, error) && bounds.available(end) && bounds.available(prefix_end) &&
+          !bounds.available(end - 165) && !bounds.available(end + 1), "cached rewind bounds match the retained history");
+    std::array<uint8_t, 65536> scratch;
+    auto kv_hash = [&] {
+        uint64_t hash = 0;
+        check(kv_ext_snapshot_hash(st, g, end, scratch, hash, error), "hash logical K/V planes");
+        return hash;
+    };
+    const auto original_hash = kv_hash();
+    if (k_bits != v_bits) {
+        auto reversed = saved;
+        auto meta = view.metadata;
+        meta.format = static_cast<uint32_t>(kv_ext_kvarn_format_for_pair(v_bits, k_bits));
+        std::swap(meta.k_body, meta.v_body);
+        std::swap(reversed.k, reversed.v);
+        check(reversed.k_scale.visit(0, sizeof(meta), [&](uint8_t* bytes, size_t n, size_t at) {
+            std::memcpy(bytes, reinterpret_cast<const uint8_t*>(&meta) + at, n);
+            return true;
+        }), "reverse the snapshot widths");
+        ExtendedKvView other;
+        check(other.bind(reversed, end) && !conversation_kv_restore(reversed, st, g, end, true, error) &&
+              error.find("image policy differs") != std::string::npos &&
+              !conversation_kv_restore_prefix(reversed, st, g, end, prefix_end, true, error) &&
+              error.find("image policy differs") != std::string::npos && kv_hash() == original_hash,
+              "a valid reversed pair cannot replace full or prefix state");
+    }
+    // The next free slot and the first live slot lie on opposite sides of a
+    // ring wrap in the grouped fixture. Only the live slot changes the hash.
+    if (end - from < x.layout.ring_capacity) {
+        cuda_check(cudaMemset(d.v_ring + (end & d.ring_mask) * 512, 0x21, 2));
+        cuda_check(cudaDeviceSynchronize());
+        check(kv_hash() == original_hash, "recycled exact storage is outside the state hash");
+    }
+    cuda_check(cudaMemset(d.k_ring + (from & d.ring_mask) * 512, 0x22, 2));
+    cuda_check(cudaDeviceSynchronize());
+    check(kv_hash() != original_hash, "a retained exact row changes the state hash");
+    size_t reused = 0;
+    auto incremental = saved;
+    check(conversation_kv_save(incremental, st, g, end, true, error, prefix_end, &reused) &&
+          reused > saved.pooled.size() && conversation_kv_save(restored, st, g, end, true, error) &&
+          equal(incremental, restored) && !equal(saved, restored),
+          "incremental capture keeps body prefixes and refreshes exact rows");
+    for (size_t part : {2u, 3u}) {
+        const auto [b, offset] = view.part(incremental, part);
+        check(b->visit(offset, 2, [](uint8_t* p, size_t n, size_t) {
+            std::memset(p, 0xff, n);
+            return true;
+        }), "write nonfinite retained row");
+        check(!conversation_kv_validate(incremental, st, g, end, true, error) &&
+              !conversation_kv_restore(incremental, st, g, end, true, error) &&
+              !conversation_kv_restore_prefix(incremental, st, g, end, prefix_end, true, error) &&
+              error.find("nonfinite exact row") != std::string::npos, "refuse nonfinite RAM rows for full and prefix restore");
+        incremental = saved;
+    }
+    qsa_state_zero(st, g, nullptr);
+    cuda_check(cudaDeviceSynchronize());
+    // A reset need not erase inaccessible data. Overwrite the previous image
+    // so the byte comparison exercises every restored plane.
+    cuda_check(cudaMemset(d.k_ring, 0, x.layout.ring_bytes / 2));
+    cuda_check(cudaMemset(d.v_ring, 0, x.layout.ring_bytes / 2));
+    if (records) {
+        cuda_check(cudaMemset(d.k_records, 0, x.layout.k_plane_bytes));
+        cuda_check(cudaMemset(d.v_records, 0, x.layout.v_plane_bytes));
+    } else {
+        if (st.k_q4) cuda_check(cudaMemset(st.k_q4, 0x3d, uint64_t(st.n_pages) * 4 * 288));
+        if (st.v_q4) cuda_check(cudaMemset(st.v_q4, 0x3e, uint64_t(st.n_pages) * 4 * 288));
+        if (st.k_q) cuda_check(cudaMemset(st.k_q, 0x3d, uint64_t(st.n_pages) * 4 * 512));
+        if (st.v_q) cuda_check(cudaMemset(st.v_q, 0x3e, uint64_t(st.n_pages) * 4 * 512));
+        if (st.k_scale) cuda_check(cudaMemset(st.k_scale, 0x3d, uint64_t(st.n_pages) * 4 * 16));
+        if (st.v_scale) cuda_check(cudaMemset(st.v_scale, 0x3e, uint64_t(st.n_pages) * 4 * 16));
+    }
+    cuda_check(cudaDeviceSynchronize());
+    if (stream) {
+        cuda_check(cudaMemset(st.page_table, 0, 4));
+        cuda_check(cudaMemset(x.cache.valid, 1, 4));
+    }
+    check(conversation_kv_restore(saved, st, g, end, true, error), "extended K/V restore");
+    if (stream) {
+        int32_t page = 0, tag = 1;
+        cuda_check(cudaMemcpy(&page, st.page_table, 4, cudaMemcpyDeviceToHost));
+        cuda_check(cudaMemcpy(&tag, x.cache.valid, 4, cudaMemcpyDeviceToHost));
+        check(page == -1 && !tag, "restore invalidates stale code and affine cache entries");
+    }
+    check(kv_hash() == original_hash, "restore reproduces the logical K/V hash across epochs");
+    check(conversation_kv_save(restored, st, g, end, true, error) && equal(saved, restored),
+          "extended K/V round trip is byte exact");
+    check(!conversation_kv_can_restore_prefix(saved, end - 165), "extended K/V cannot invent recycled originals");
+    check(!conversation_kv_restore_prefix(saved, st, g, end, end - 165, true, error), "recycled prefix refused before restore");
+    check(conversation_kv_can_restore_prefix(saved, prefix_end), "nearby prefix has exact originals");
+    check(conversation_kv_restore_prefix(saved, st, g, end, prefix_end, true, error), "extended prefix restore across a seal");
+    KvExtState prefix{};
+    cuda_check(cudaMemcpy(&prefix, d.state, sizeof(prefix), cudaMemcpyDeviceToHost));
+    check(prefix.committed_end == prefix_end && prefix.sealed_until ==
+          kv_ext_sealed_until(prefix_end, d.tail_tokens, group) && prefix.status == 0,
+          "extended prefix publishes the prefix frontier");
+    check(conversation_kv_save(incremental, st, g, prefix_end, true, error, prefix_end) &&
+          conversation_kv_save(restored, st, g, prefix_end, true, error) && equal(incremental, restored),
+          "reused planes shrink across a group or partial page");
+    check(conversation_kv_restore(saved, st, g, end, true, error) &&
+          conversation_kv_save(incremental, st, g, end, true, error, prefix_end) && equal(incremental, saved),
+          "reused planes grow without leaving scales at stale offsets");
+    check(conversation_kv_restore_prefix(saved, st, g, end, prefix_end, true, error),
+          "resume the prefix before provisional sealing");
+    void* projected = nullptr;
+    cuda_check(cudaMalloc(&projected, window_rows * 512 * sizeof(float)));
+    cuda_check(cudaMemset(projected, 0, window_rows * 512 * sizeof(float)));
+    const int32_t step[kStepCount]{(int32_t) prefix_end, (int32_t) prefix_end + 1, (int32_t) prefix_end / 4, 0};
+    cuda_check(cudaMemcpy(st.step, step, sizeof(step), cudaMemcpyHostToDevice));
+    cuda_check(cudaDeviceSynchronize());
+    const auto* rows = static_cast<const float*>(projected);
+    check(qsa_extended_prepare(st, rows, rows, st.step, window_rows, nullptr), "prepare the widest speculative window");
+    cuda_check(cudaDeviceSynchronize());
+    KvExtState pending{};
+    cuda_check(cudaMemcpy(&pending, d.state, sizeof(pending), cudaMemcpyDeviceToHost));
+    check(pending.committed_end == prefix.committed_end && pending.sealed_until == prefix.sealed_until &&
+          pending.pending_end == prefix_end + window_rows && pending.pending_sealed_until ==
+              kv_ext_sealed_until(prefix_end + window_rows, d.tail_tokens, group) && pending.status == 0,
+          "verification exposes the provisional seal without committing");
+    check(qsa_extended_commit(st, st.step, 0, nullptr), "zero-row commit");
+    cuda_check(cudaDeviceSynchronize());
+    KvExtState aborted{};
+    cuda_check(cudaMemcpy(&aborted, d.state, sizeof(aborted), cudaMemcpyDeviceToHost));
+    check(aborted.committed_end == prefix.committed_end && aborted.sealed_until == prefix.sealed_until,
+          "zero-row commit leaves the frontier untouched");
+    if (stream) {
+        // A rejected provisional seal may leave bytes in backing, but
+        // replay must rewrite them and count both mapped host stores.
+        const auto offset = (prefix.sealed_until / group) * x.layout.k_group_bytes;
+        const auto groups = (pending.pending_sealed_until - prefix.sealed_until) / group;
+        const auto bytes = groups * x.layout.k_group_bytes;
+        const auto vbytes = groups * x.layout.v_group_bytes;
+        check(bytes > 0, "the streamed test window crosses a seal");
+        std::vector<uint8_t> before(bytes), after(bytes);
+        auto* mapped = static_cast<uint8_t*>(d.k_records) + offset;
+        const auto voffset = (prefix.sealed_until / group) * x.layout.v_group_bytes;
+        auto* vmapped = static_cast<uint8_t*>(d.v_records) + voffset;
+        std::vector<uint8_t> vbefore(vbytes), vafter(vbytes);
+        cuda_check(cudaMemcpy(vbefore.data(), vmapped, vbytes, cudaMemcpyDefault));
+        cuda_check(cudaMemset(vmapped, 0xfe, vbytes));
+        cuda_check(cudaMemcpy(before.data(), mapped, bytes, cudaMemcpyDefault));
+        cuda_check(cudaMemset(mapped, 0xfe, bytes));
+        check(qsa_extended_prepare(st, rows, rows, st.step, window_rows, nullptr), "replay the rejected seal");
+        cuda_check(cudaDeviceSynchronize());
+        cuda_check(cudaMemcpy(after.data(), mapped, bytes, cudaMemcpyDefault));
+        KvarnTraffic traffic{};
+        cuda_check(cudaMemcpy(&traffic, x.cache.traffic, sizeof(traffic), cudaMemcpyDeviceToHost));
+        cuda_check(cudaMemcpy(vafter.data(), vmapped, vbytes, cudaMemcpyDefault));
+        check(before == after && vbefore == vafter && traffic.writeback == 2 * (bytes + vbytes),
+              "replay regenerates the provisional group and charges both planes twice");
+    }
+    if (records) {
+        // Front stage A commits two rows across a seal. B can now cache
+        // the seal and overwrite A's per-layer scratch before rejection.
+        KvExtPipelineJournal* journal = nullptr;
+        cuda_check(cudaMalloc(&journal, sizeof(*journal)));
+        const KvExtPipelineLayer layer{x.desc, x.k_current, x.v_current, x.verify_dead, x.verify_block_pos,
+                                       x.cache.pages, st.map.slot_block, x.cache.valid};
+        cuda_check(cudaMemset(x.verify_dead, 0, g.idx_key_dim * sizeof(float)));
+        cuda_check(cudaMemset(x.verify_block_pos, 0, sizeof(int32_t)));
+        check(qsa_extended_prepare(st, rows, rows, st.step, 2, nullptr), "prepare pipeline seal boundary");
+        cuda_check(kv_ext_pipeline_checkpoint(layer, journal, prefix_end, 2, false, nullptr));
+        check(qsa_extended_commit(st, st.step, 2, nullptr), "speculative pipeline commit");
+        const unsigned page = prefix.sealed_until / kKvExtPageCells;
+        if (stream) {
+            const int slot = 0, logical = (int) page;
+            cuda_check(cudaMemcpy(x.cache.pages + page, &slot, sizeof(slot), cudaMemcpyHostToDevice));
+            cuda_check(cudaMemcpy(st.map.slot_block, &logical, sizeof(logical), cudaMemcpyHostToDevice));
+            cuda_check(cudaMemset(x.cache.valid + prefix.sealed_until / group, 1, sizeof(uint32_t)));
+        }
+        cuda_check(cudaMemset(x.k_current, 1, 2 * 512 * sizeof(uint16_t)));
+        cuda_check(cudaMemset(x.verify_dead, 1, g.idx_key_dim * sizeof(float)));
+        cuda_check(kv_ext_pipeline_checkpoint(layer, journal, prefix_end, 2, true, nullptr));
+        KvExtState back{};
+        cuda_check(cudaMemcpy(&back, d.state, sizeof(back), cudaMemcpyDeviceToHost));
+        check(!back.status && back.committed_end == prefix_end && back.sealed_until == prefix.sealed_until &&
+              back.pending_end == prefix_end + 2 && back.epoch > pending.epoch,
+              "pipeline undo restores the original frontier under a fresh epoch");
+        uint16_t first = 1;
+        uint32_t dead = 1;
+        cuda_check(cudaMemcpy(&first, x.k_current, sizeof(first), cudaMemcpyDeviceToHost));
+        cuda_check(cudaMemcpy(&dead, x.verify_dead, sizeof(dead), cudaMemcpyDeviceToHost));
+        check(!first && !dead, "pipeline undo restores the proposed row and indexer checkpoint");
+        if (stream) {
+            int slot = 0, logical = 0;
+            uint32_t valid = 1;
+            cuda_check(cudaMemcpy(&slot, x.cache.pages + page, sizeof(slot), cudaMemcpyDeviceToHost));
+            cuda_check(cudaMemcpy(&logical, st.map.slot_block, sizeof(logical), cudaMemcpyDeviceToHost));
+            cuda_check(cudaMemcpy(&valid, x.cache.valid + prefix.sealed_until / group, sizeof(valid), cudaMemcpyDeviceToHost));
+            check(slot == -1 && logical == -1 && !valid, "pipeline undo invalidates both page directions and affine data");
+        }
+        cuda_check(cudaFree(journal));
+        check(qsa_extended_prepare(st, rows, rows, st.step, window_rows, nullptr), "reprepare widest window after undo");
+    }
+    int32_t* accepted_rows = nullptr;
+    cuda_check(cudaMalloc(&accepted_rows, sizeof(*accepted_rows)));
+    const int32_t one = 1;
+    cuda_check(cudaMemcpy(accepted_rows, &one, sizeof(one), cudaMemcpyHostToDevice));
+    check(qsa_extended_commit(st, st.step, window_rows, nullptr, accepted_rows),
+          "accept only the first row of the widest speculative window");
+    cuda_check(cudaFree(accepted_rows));
+    cuda_check(cudaDeviceSynchronize());
+    KvExtState accepted{};
+    cuda_check(cudaMemcpy(&accepted, d.state, sizeof(accepted), cudaMemcpyDeviceToHost));
+    check(accepted.committed_end == prefix_end + 1 && accepted.sealed_until == prefix.sealed_until && !accepted.status,
+          "rejected row cannot publish the provisional seal");
+    // Simulate a rejected window replacing the partial block's pooled key.
+    const auto shape = qsa_shapes(g);
+    float* pooled = st.idx_pooled + (prefix_end / shape.idx_block) * g.idx_key_dim;
+    const size_t index_bytes = g.idx_key_dim * sizeof(float);
+    cuda_check(cudaMemset(x.verify_dead, 0x3f, index_bytes));
+    cuda_check(cudaMemset(pooled, 0, index_bytes));
+    cuda_check(cudaMemset(pooled + g.idx_key_dim, 0x01, index_bytes));
+    check(qsa_extended_restore_indexer(st, g, prefix_end, nullptr), "restore the cancelled window's indexer");
+    std::vector<uint8_t> restored_pool(2 * index_bytes);
+    cuda_check(cudaMemcpy(restored_pool.data(), pooled, restored_pool.size(), cudaMemcpyDeviceToHost));
+    check(std::all_of(restored_pool.begin(), restored_pool.begin() + index_bytes, [](uint8_t b) { return b == 0x3f; }) &&
+          std::all_of(restored_pool.begin() + index_bytes, restored_pool.end(), [](uint8_t b) { return b == 0x01; }),
+          "cancel restores only the committed partial block's pooled key");
+
+    if (format == KvExtFormat::Kvarn4) cancel_one_row_indexer(st, g);
+
+    const float nonfinite = std::numeric_limits<float>::infinity();
+    cuda_check(cudaMemcpy(projected, &nonfinite, sizeof(nonfinite), cudaMemcpyHostToDevice));
+    const int32_t next_step[kStepCount]{(int32_t) prefix_end + 1, (int32_t) prefix_end + 2, ((int32_t) prefix_end + 2) / 4, 0};
+    cuda_check(cudaMemcpy(st.step, next_step, sizeof(next_step), cudaMemcpyHostToDevice));
+    check(qsa_extended_prepare(st, rows, rows, st.step, 1, nullptr) &&
+          qsa_extended_commit(st, st.step, 1, nullptr) && qsa_extended_copy_status(st, nullptr),
+          "queue extended KV status readback for a nonfinite row");
+    cuda_check(cudaDeviceSynchronize());
+    SessionState session{};
+    session.qsa_states = &st;
+    session.qsa_alloc = session.owned_qsa_count = 1;
+    check(!session_extended_kv_ok(session, error), "nonfinite extended KV fails at the host completion boundary");
+    KvRewindBounds bad;
+    check(!bad.collect(session, error) && error.find("asynchronous error") != std::string::npos,
+          "a sticky failure cannot be downgraded to a replay from zero");
+    KvExtState failed{};
+    cuda_check(cudaMemcpy(&failed, d.state, sizeof(failed), cudaMemcpyDeviceToHost));
+    check(failed.committed_end == accepted.committed_end && failed.status == (uint32_t) KvExtStatus::NonFinite,
+          "nonfinite extended KV cannot advance the frontier");
+    cuda_check(cudaFree(projected));
+    check(qsa_discard_unpublished(st, nullptr, g, capacity), "release scratch target backing");
+    cuda_check(cudaFree(arena));
+    qsa_set_kv_extended({});
+    qsa_set_kv_resident(0);
+    qsa_set_kv_q4(false);
+    qsa_set_kv_int8(false);
+    qsa_set_kv_hybrid(false);
+    kv_set_fp8(false);
+}
+#endif
+
 int main() {
     int devices=0;
     if (cudaGetDeviceCount(&devices)!=cudaSuccess || !devices) return 77;
+#if defined(STRATA_HAS_KV_EXT)
+    extended_kv_capability();
+    extended_kv_zero_qsa_stage();
+#ifdef STRATA_WITH_LOOP
+    extended_loop_roundtrip();
+#endif
+    for (uint32_t bits = 2; bits <= 8; ++bits) extended_kv_roundtrip(kv_ext_kvarn_format_for_bits(bits));
+    for (auto [k, v] : {std::pair{6u, 4u}, std::pair{7u, 5u}, std::pair{8u, 6u}, std::pair{4u, 6u},
+                        std::pair{8u, 2u}, std::pair{2u, 8u}}) {
+        if (!kv_ext_kvarn_pair_compiled(k, v)) continue;
+        for (uint32_t tail : {0u, 128u}) extended_kv_roundtrip(kv_ext_kvarn_format_for_pair(k, v), tail);
+        extended_kv_roundtrip(kv_ext_kvarn_format_for_pair(k, v), 128, true);
+    }
+    extended_kv_roundtrip(KvExtFormat::Kvarn4, 128, true);
+    for (auto format : {KvExtFormat::Q4_0, KvExtFormat::Int8, KvExtFormat::Fp8, KvExtFormat::K8V4})
+        extended_kv_roundtrip(format);
+#endif
     for (int fmt : std::array<int,4>{kKvF16,kKvInt8,kKvQ4,3}) for (int mode : {0,1,2}) {
         if (fmt==3 && mode!=0) continue;
         Fixture f(fmt,mode);

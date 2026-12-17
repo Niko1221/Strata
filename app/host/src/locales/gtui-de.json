@@ -145,5 +145,12 @@
  "q486": "Standard-Worttabelle",
  "q487": "Worttabelle in voller Genauigkeit",
  "q488": "Bei den größeren Versionen etwas näher am Originalmodell (bis zu einige Prozent bei Q4_K_S), bei der kleinsten kein Unterschied.",
- "q489": "Auf diesem PC wird sie von der Festplatte gelesen: Antworten beginnen etwas später."
+ "q489": "Auf diesem PC wird sie von der Festplatte gelesen: Antworten beginnen etwas später.",
+ "q490": "KVarN-Unterstützung prüfen",
+ "q491": "Diese Engine bietet kein KVarN an.",
+ "q492": "Nur für diesen Start. Loop benötigt einen installierten Adapter und verarbeitet jeweils eine Anfrage.",
+ "q493": "Tokens im Grafikspeicher",
+ "q494": "Bei null bleibt der gesamte Cache auf der GPU.",
+ "q495": "Diese Engine unterstützt die gewählten KVarN-Einstellungen nicht.",
+ "q496": "Für KVarN ist keine Schätzung des Speicherbedarfs verfügbar."
 }
