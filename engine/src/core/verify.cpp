@@ -6573,21 +6573,28 @@ bool Verifier::run_tree(int T, const strata::spec::TreePlan& tree, int64_t pos0,
         err = "verify: run_tree T out of range [2, 8]";
         return false;
     }
-    if (next_ != nullptr || lb_ > 0) {
-        err = "verify: run_tree requires a single-GPU verifier";
-        return false;
-    }
-    if (ss_->ple.ready() &&
-        ((ss_->ple.w.key_bf16 == nullptr && ss_->ple.w.key_native_data == nullptr) ||
-         ss_->ple.w.value_bf16 == nullptr)) {
-        err = "verify: run_tree requires BF16 or native PLE key and BF16 value weights";
-        return false;
+    // A layer split is legal for a tree: every stage allocates its own tree buffers (init(): d_tree_parent_,
+    // d_tree_anc_, step_tree_attn_) and record_window fills each stage's from that stage's active_tree_. So the
+    // plan has to be installed on EVERY stage of the chain before run() recurses into it - installing it on the
+    // first stage only would leave the later stages recording the LINEAR masks, i.e. silently wrong rows on the
+    // half of the layers that sits on the second card (which is why this used to refuse a split outright).
+    Verifier* chain[8];
+    int nchain = 0;
+    for (Verifier* v = this; v != nullptr && nchain < 8; v = v->next_) chain[nchain++] = v;
+    for (int i = 0; i < nchain; ++i) {
+        const SessionState& s = *chain[i]->ss_;
+        if (s.ple.ready() &&
+            ((s.ple.w.key_bf16 == nullptr && s.ple.w.key_native_data == nullptr) || s.ple.w.value_bf16 == nullptr)) {
+            err = "verify: run_tree requires BF16 or native PLE key and BF16 value weights";
+            return false;
+        }
     }
     struct Guard {
-        const strata::spec::TreePlan*& slot;
-        ~Guard() { slot = nullptr; }
-    } g{active_tree_};
-    active_tree_ = &tree;
+        Verifier** c;
+        int n;
+        ~Guard() { for (int i = 0; i < n; ++i) c[i]->active_tree_ = nullptr; }
+    } g{chain, nchain};
+    for (int i = 0; i < nchain; ++i) chain[i]->active_tree_ = &tree;
     return run(T, tree.tok, pos0, pool, user, out, err);
 #endif
 }
