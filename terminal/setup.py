@@ -5363,16 +5363,58 @@ def gfx1103_notes(gpu, ram) -> list[str]:
     return notes
 
 
-def gfx1150_notes(gpu, ram) -> list[str]:
+def gfx1150_windows_package(root=None) -> str:
+    """Is there a ready-made Windows engine for gfx1150 (the hip-strixpoint packages, 0.2.34)?  "installed": an engine or model-shape engine
+    in the component folder declares gfx1150; "feed": the last verified feed this PC kept lists a Windows hip package for it; "none": that
+    feed lists none; "unknown": no such package installed and no feed read yet (a fresh install prints this note before the engine step
+    reads the feed; the release feed carries the strixpoint rows since 0.2.34).  Local reads only, never the network."""
+    def covers(archs) -> bool:
+        return any(str(a).split(":", 1)[0].lower() == "gfx1150" for a in (archs or ()))
+    try:
+        from strata_control import engine_component
+        comp = Path(root) if root else engine_component.components_dir()
+        for p in list(comp.glob("engine/*/engine-component.json")) + list(comp.glob("shapes/*/engine/*/engine-component.json")):
+            try:
+                j = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if str(j.get("platform", "")).startswith("windows") and str(j.get("backend", "")).lower() == "hip" and covers(j.get("archs")):
+                return "installed"
+    except Exception:                                    # noqa: BLE001 - a note, never part of the install
+        pass
+    try:
+        from strata_control import feed_models
+        feed = feed_models.cached_feed(root)
+    except Exception:                                    # noqa: BLE001
+        feed = None
+    if feed is None:
+        return "unknown"
+    for pkg in tuple(feed.engine) + tuple(feed.shape_engines):
+        if str(pkg.platform).startswith("windows") and str(pkg.backend).lower() == "hip" and covers(pkg.archs):
+            return "feed"
+    return "none"
+
+
+def gfx1150_notes(gpu, ram, package: str | None = None) -> list[str]:
     """What setup tells the owner of a Radeon 890M / 880M (Ryzen AI 300, Strix Point, gfx1150, unified memory): never
-    the Strix Halo text, which is about another chip (gfx1151).  Opt-in only (STRATA_EXPERIMENTAL_GFX1150=1)."""
+    the Strix Halo text, which is about another chip (gfx1151).  On Windows the line about the engine follows
+    gfx1150_windows_package(): the "build one yourself, experimental" text only when the PC's verified feed has no package for it
+    (QA34-890-01: a fresh 0.2.34 install printed it and then installed the official hip-strixpoint package)."""
     notes = [f"  Radeon 890M / 880M class (gfx1150, Strix Point): the CPU and the GPU share one memory pool ({ram:.0f} GB "
              f"seen by the OS + a {gpu.get('dedicated_gb', 0.0):.1f} GB BIOS carve-out), so the model's experts live in "
              "that pool and the expert cache is sized from the memory the OS can give back."]
-    notes.append("  " + ("The engine is compiled here for gfx1150" if not WIN else
-                         "Windows has no ready-made engine for gfx1150: build one with STRATA_HIP_ARCHS=gfx1150 "
-                         "tools\\hip\\build_windows.bat and start setup with --prebuilt dist\\")
-                 + " (experimental opt-in, STRATA_EXPERIMENTAL_GFX1150=1, unvalidated: docs/AMD_HIP.md).")
+    if not WIN:
+        notes.append("  The engine is compiled here for gfx1150 (experimental opt-in, STRATA_EXPERIMENTAL_GFX1150=1, unvalidated: docs/AMD_HIP.md).")
+    else:
+        package = package or gfx1150_windows_package()
+        if package == "none":
+            notes.append("  Windows has no ready-made engine for gfx1150: build one with STRATA_HIP_ARCHS=gfx1150 "
+                         "tools\\hip\\build_windows.bat and start setup with --prebuilt dist\\"
+                         " (experimental opt-in, STRATA_EXPERIMENTAL_GFX1150=1, unvalidated: docs/AMD_HIP.md).")
+        elif package == "installed":
+            notes.append("  The Windows engine for gfx1150 (the hip-strixpoint package) is installed.")
+        else:
+            notes.append("  The Windows engine for gfx1150 (the hip-strixpoint package) comes signed from the update feed with the model's engine step.")
     if not WIN and gpu.get("shared_gb", 0) < 0.75 * ram - 1:
         notes.append(f"!the GPU can reach {gpu.get('shared_gb', 0):.0f} GB of shared memory (the GTT pool; the kernel's "
                      "default is about half of the RAM). The kernel option ttm.pages_limit raises it; setup changes no "
