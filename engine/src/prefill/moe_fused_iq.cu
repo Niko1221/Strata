@@ -3967,7 +3967,10 @@ static bool pp890_moe_on() {
 // the pair the PP890 kernels (moe_pp890.cuh) take themselves, and the pairs the engine's own FP16 WMMA kernel (native_h11p_kernel, which exists for every i-quant
 // gate/up and i-quant down) takes under the same switch: the whole GSQ-RCO pack (IQ1_M / IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S gate/up, IQ3_XXS / IQ3_S / IQ2_S down)
 // is covered, so fused_ring() (which wants every layer covered) and the staged fused entry see a pack of fused layers
-static bool pp890_own_pair(int gu_type, int d_type) { return gu_type == T_IQ3_S && d_type == T_IQ3_S; }
+static bool pp890_own_pair(int gu_type, int d_type) {
+    if (const char* e = std::getenv("STRATA_PP890_OWN"); e != nullptr && e[0] == '0') return false;   // (A/B: the IQ3_S pair on native_h11p_kernel too)
+    return gu_type == T_IQ3_S && d_type == T_IQ3_S;
+}
 static bool pp890_takes_pair(int gu_type, int d_type) {
     if (!pp890_moe_on()) return false;
     const bool gu_ok = gu_type == T_IQ1_M || gu_type == T_IQ2_XXS || gu_type == T_IQ2_XS || gu_type == T_IQ2_S || gu_type == T_IQ3_XXS || gu_type == T_IQ3_S || gu_type == T_IQ4_XS;

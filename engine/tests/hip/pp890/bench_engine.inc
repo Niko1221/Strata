@@ -45,6 +45,16 @@
             tm[2] += ev.stop();
             fu::p1a_input(nullptr, 0);
         };
+        // with STRATA_PP890_MOE=1 a second pass puts the IQ3_S pair on the engine's own native_h11p_kernel (STRATA_PP890_OWN=0, read per call) for the A/B
+        const bool pp890_env = std::getenv("STRATA_PP890_MOE") != nullptr;
+        for (int pass = 0; pass < (pp890_env ? 2 : 1); ++pass) {
+        if (pass == 1) {
+#ifdef _WIN32
+            _putenv_s("STRATA_PP890_OWN", "0");
+#else
+            setenv("STRATA_PP890_OWN", "0", 1);
+#endif
+        }
         float tw[3] = {0, 0, 0};
         run_e(tw);
         CK(hipDeviceSynchronize());
@@ -52,9 +62,9 @@
         float te[3] = {0, 0, 0};
         for (int i = 0; i < iters; ++i) run_e(te);
         for (float& v : te) v /= iters;
-        std::printf("engine experts_native (env: PF_FUSED=%s PF_F16=%s PP890_MOE=%s), ms per layer: group %.2f  quantize act %.2f  experts %.2f | total %.2f  eff(experts) %.2f TFLOPS  (down rows %s)\n",
+        std::printf("engine experts_native (env: PF_FUSED=%s PF_F16=%s PP890_MOE=%s PP890_OWN=%s), ms per layer: group %.2f  quantize act %.2f  experts %.2f | total %.2f  eff(experts) %.2f TFLOPS  (down rows %s)\n",
                     std::getenv("STRATA_PF_FUSED") ? std::getenv("STRATA_PF_FUSED") : "-", std::getenv("STRATA_PF_F16") ? std::getenv("STRATA_PF_F16") : "-",
-                    std::getenv("STRATA_PP890_MOE") ? std::getenv("STRATA_PP890_MOE") : "-", te[0], te[1], te[2], te[0] + te[1] + te[2], flop / (te[2] * 1e9), used16 ? "FP16" : "FP32");
+                    std::getenv("STRATA_PP890_MOE") ? std::getenv("STRATA_PP890_MOE") : "-", pass == 1 ? "0" : "1", te[0], te[1], te[2], te[0] + te[1] + te[2], flop / (te[2] * 1e9), used16 ? "FP16" : "FP32");
         // end-to-end Dm of the picked experts' pairs against the naive FP32 chain (reference H rounded to FP16 -> naive down)
         {
             std::vector<int32_t> hslot(n);
@@ -81,5 +91,6 @@
             }
             print_err("engine Dm vs naive FP32 chain", eD);
         }
+        }   // pass
     }
 #endif
