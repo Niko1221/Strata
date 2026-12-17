@@ -260,6 +260,19 @@ class FitStart(unittest.TestCase):
         self.assertEqual(V.fit_start(self.cfg(), list(self.ARGS), 8192, "metal"), (self.ARGS, None, ""))
         self.assertEqual(V.fit_start(self.cfg(layer_split="auto"), list(self.ARGS), 8192, "sycl"), (self.ARGS, None, ""))
 
+    def test_flash_next_name_cannot_change_an_extended_cache_window(self):
+        for slots in (1, 4):
+            cfg = self.cfg(model_name="custom-flash-next", parallel=slots)
+            args = ["--max-context", "524288", "--kv-resident", "196608", "--kv"]
+            standard, _, _ = V.fit_start(cfg, args + ["int8"], 8192, "cuda")
+            self.assertLess(int(standard[standard.index("--kv-resident") + 1]), 196608)
+            for bits in range(2, 9):
+                full = args + [f"kvarn{bits}"]
+                self.assertEqual(V.fit_start(cfg, list(full), 8192, "cuda"), (full, None, ""))
+            for tail in ("--kv-tail", "--kv-tail-tokens"):
+                full = ["--max-context", "524288", "--kv-resident", "0", "--kv", "int8", tail, "128"]
+                self.assertEqual(V.fit_start(cfg, list(full), 8192, "cuda"), (full, None, ""))
+
     def test_a_start_that_cannot_fit_keeps_its_requests_and_its_context(self):
         tight = [a if a != "1024" else "1500" for a in self.ARGS]
         args, par, note = V.fit_start(self.cfg(), tight, 8192, "sycl")

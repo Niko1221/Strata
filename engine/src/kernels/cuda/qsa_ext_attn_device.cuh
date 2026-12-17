@@ -127,6 +127,39 @@ __device__ __forceinline__ const KvarnRecord<Bits>& record(const KvExtDesc& d, b
     return static_cast<const KvarnRecord<Bits>*>(value ? d.v_records : d.k_records)[group * kKvExtRecordsPerGroup + head * kKvExtSlicesPerHead + slice];
 }
 
+struct RecordRow {
+    const uint8_t* codes;
+    const uint16_t *scale, *zp, *other;
+};
+
+// A provisional group or a selection larger than the cache reads exactly
+// the requested rows from the mapped backing. No attention IDs are dropped.
+template<int Bits, bool Streamed>
+__device__ __forceinline__ RecordRow load_row(const KvExtDesc& d, const KvarnCache& cache,
+                                             bool value, Cell cell, int head, int slice) {
+    constexpr int row_bytes = Bits * kKvExtKvarnWidth / 8;
+    if constexpr (Streamed) {
+        const auto& stage = cache.stage;
+        if (stage.k && cell.row >= stage.first && cell.row - stage.first < stage.groups) {
+            const auto* records = static_cast<const KvarnRecord<Bits>*>(value ? stage.v : stage.k);
+            const auto& r = records[(cell.row - stage.first) * kKvExtRecordsPerGroup +
+                                    head * kKvExtSlicesPerHead + slice];
+            return {r.codes + cell.token * row_bytes, r.scale, r.zp, r.other};
+        }
+        const int page = cache.pages[cell.row * (kKvExtGroupTokens / kKvExtPageCells) + cell.token / kKvExtPageCells];
+        if (page >= 0 || (stage.codes && page <= -3)) {
+            const int r = value * kKvExtRecordsPerGroup + head * kKvExtSlicesPerHead + slice;
+            const auto& a = cache.affine[cell.row * 2 * kKvExtRecordsPerGroup + r];
+            const auto slot = static_cast<long long>(page >= 0 ? page : -3 - page);
+            const auto offset = kvarn_code_offset(d, slot, r);
+            const auto* codes = page >= 0 ? cache.codes : stage.codes;
+            return {codes + offset + (cell.token % kKvExtPageCells) * row_bytes, a.scale, a.zp, a.other};
+        }
+    }
+    const auto& r = record<Bits>(d, value, cell.row, head, slice);
+    return {r.codes + cell.token * row_bytes, r.scale, r.zp, r.other};
+}
+
 __device__ __forceinline__ const uint16_t* exact_row(const KvExtQuerySrc& src, const Cell& c, bool value, int head) {
     const KvExtDesc& d = *src.desc;
     const auto* base = c.kind == Kind::Ring ? (value ? d.v_ring : d.k_ring) : (value ? src.v_cur : src.k_cur);

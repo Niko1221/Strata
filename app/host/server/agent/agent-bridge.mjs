@@ -21,7 +21,7 @@ import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import { saveCheckpoint, workspaceState } from './update-checkpoint.mjs';
 import { GatewayClient } from './gateway-client.mjs';
-import { HarnessProcess, resolveHarness, redact, stopStaleAgent } from './harness-runtime.mjs';
+import { HarnessProcess, resolveHarness, redact, stopStaleAgent, settleStaleAgent } from './harness-runtime.mjs';
 import { StatusReporter } from './status.mjs';
 import { buildProfile, routeFor, MODE_PRESETS, modeOf, effortOf, localOutputBudget, compactionThreshold } from './profile.mjs';
 import { TurnProjector, parseArguments as parseArgs, baselineItems } from './events.mjs';
@@ -2264,7 +2264,10 @@ ${note.text}
       }
       const harness = rt?.hp;
       await close();
-      if (harness?.running || existsSync(join(root, 'harness.pid'))) throw new Error('The Harness process has no confirmed exit.');
+      // A record left by an app that was killed has no running Harness of this host behind it: it is cleared as the next start would clear it, and only a Harness of ours that is really still there refuses the update.
+      const stale = harness?.running ? { live: true } : await settleStaleAgent(join(root, 'harness.pid'));
+      if (stale.live || existsSync(join(root, 'harness.pid'))) throw new Error('The Harness process has no confirmed exit.');
+      if (stale.pid) log(`agent · stopped a leftover Harness process (pid ${stale.pid}) before the update`);
       const checkpoint = await saveCheckpoint(checkpointDir, 'ready', { at: new Date().toISOString(), chats: snapshot(), workspaces: await gitState(), receipts });
       return { checkpoint, receipts };
     } catch (error) {

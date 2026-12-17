@@ -7,6 +7,10 @@
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/verify_kernels.hpp"
+#include "strata/kernels/tree_verify_kernels.hpp"
+#include "strata/kernels/kv_stream.hpp"
+#include "strata/kernels/kv_kvarn_stream.hpp"
+#include "strata/kernels/qsa_ext_attn.hpp"
 #endif
 
 #include <cuda_runtime.h>
@@ -355,6 +359,179 @@ static void eager_append(Cache& cache, KvExtAppend append, KvExtCurrent current,
     CUDA(kv_ext_commit_exact_host(cache.desc.ptr, append, current, stride, stream, cache.ring_rows));
     CUDA(kv_ext_publish_host(cache.desc.ptr, append, stream));
 }
+
+#if defined(STRATA_HAS_KV_EXT) && !defined(STRATA_KV_EXT_STANDALONE_TEST)
+static void tree_window_parity(const Stream& stream, uint32_t tail, uint32_t end,
+                               KvExtFormat format = KvExtFormat::Kvarn4) {
+    constexpr int T = 8, Q = 16 * 256;
+    constexpr int32_t parent[T]{-1, 0, 0, 1, 2, 1, 4, 6};
+    constexpr int32_t path[]{0, 2, 4, 6, 7}; // reject siblings 1, 3, 5
+    constexpr int32_t keep = 5;
+    const uint32_t base = end - T;
+    CHECK(kv_ext_tree_cap(base, T, tail) == T);
+    Cache cache(end, tail, 128, 16, stream, format);
+    auto k = input(end, true), v = input(end, false);
+    for (int i = 0; i < T; ++i) {
+        for (unsigned j = 0; j < stride; ++j) {
+            k[(base + i) * stride + j] = f16_from_f32(float(i + 1) / 32);
+            v[(base + i) * stride + j] = f16_from_f32(float(i + 1));
+        }
+    }
+    Buffer<uint16_t> kc(k.size()), vc(v.size());
+    kc.put(k.data(), k.size());
+    vc.put(v.data(), v.size());
+    eager_append(cache, {0, base, 1}, {kc.ptr, vc.ptr}, stream);
+    const KvExtCurrent current{kc.ptr + base * stride, vc.ptr + base * stride};
+    const KvExtAppend append{base, end, 2};
+    auto prepare = [&] {
+        CUDA(kv_ext_prepare_host(cache.desc.ptr, append, stream));
+        CUDA(kvarn_seal_eligible_host(cache.desc.ptr, append, current, heads, dim, tail, stream, format));
+    };
+    prepare();
+    stream.sync();
+
+    // Compare every node's result with an independent linear decode of
+    // its ancestry. Give each sibling distinct K and V so leakage is visible.
+    std::vector<int32_t> ids(T * end, -1), steps(T * kStepCount);
+    uint32_t ancestors[T]{};
+    for (int u = 0; u < T; ++u) {
+        if (u) ancestors[u] = ancestors[parent[u]] | (1u << parent[u]);
+        for (uint32_t p = 0; p < base; ++p) ids[u * end + p] = p;
+        steps[u * kStepCount + kStepPos] = base + u;
+        steps[u * kStepCount + kStepWidth] = base;
+        steps[u * kStepCount + kStepNKv] = base;
+        steps[u * kStepCount + kStepNBid] = base / 4;
+    }
+    Buffer<int32_t> d_ids(ids.size()), d_steps(steps.size()), attn(steps.size());
+    Buffer<uint32_t> masks(T);
+    Buffer<KvExtQuerySrc> src(1);
+    Buffer<float> q(T * Q), out(T * Q), linear(Q);
+    Buffer<float> scratch(T * qsa_ext_decode_attn_scratch_floats(end, 16));
+    const std::vector<float> query(T * Q, 0.03125f);
+    q.put(query.data(), query.size());
+    d_ids.put(ids.data(), ids.size());
+    d_steps.put(steps.data(), steps.size());
+    masks.put(ancestors, T);
+    const KvExtQuerySrc bound{cache.desc.ptr, current.k, current.v, d_steps.ptr, nullptr, base, T, nullptr, 2, 0};
+    src.put(&bound, 1);
+    qsa_tree_append_ancestors(d_ids.ptr, d_steps.ptr, attn.ptr, masks.ptr, T, end, stream);
+    CUDA(kv_ext_set_query_steps(src.ptr, attn.ptr, stream));
+    const auto shapes = qsa_real_shapes();
+    qsa_ext_decode_batch(q.ptr, src.ptr, d_ids.ptr, end, shapes, out.ptr, scratch.ptr, T, stream, format);
+    stream.sync();
+    const auto got = out.get();
+    if (tail == 0) {
+        // The exact QSA window refers to every historical page, so its
+        // repeated visits alone can only overflow. Prime two disjoint hot
+        // sets to exercise a tree after eviction as well as direct reads.
+        constexpr int slots = 8, groups = 16;
+        Buffer<int32_t> pages(end / 4), blocks(slots), stamps(slots), refs(slots), ctl(kKvCtlInts),
+            misses(slots), victims(slots), hot_ids(slots * 4), hot_step(kStepCount);
+        KvStreamMap stream_map{pages.ptr, blocks.ptr, stamps.ptr, refs.ptr, ctl.ptr, misses.ptr, victims.ptr,
+                               int(end / 4), slots};
+        Buffer<uint8_t> codes(slots * kvarn_page_bytes(cache.host));
+        Buffer<KvarnAffine> affine(8 * groups);
+        Buffer<uint32_t> valid(groups);
+        Buffer<KvarnTraffic> traffic(1);
+        KvarnCache hot{pages.ptr, codes.ptr, affine.ptr, valid.ptr, traffic.ptr};
+        kv_stream_reset(stream_map, stream);
+        CUDA(cudaMemsetAsync(valid.ptr, 0, groups * sizeof(uint32_t), stream));
+        CUDA(cudaMemsetAsync(traffic.ptr, 0, sizeof(KvarnTraffic), stream));
+        int32_t step[kStepCount]{};
+        step[kStepPos] = base;
+        step[kStepWidth] = slots * 4;
+        hot_step.put(step, kStepCount);
+        for (int start : {0, 128}) {
+            int32_t hot_set[slots * 4]{};
+            for (int j = 0; j < slots * 4; ++j) hot_set[j] = start + j;
+            hot_ids.put(hot_set, slots * 4);
+            kvarn_resolve(stream_map, hot, cache.desc.ptr, hot_ids.ptr, hot_step.ptr, 1, slots * 4, stream);
+            stream.sync();
+        }
+        CHECK(ctl.get()[10] == slots);
+        kvarn_resolve(stream_map, hot, cache.desc.ptr, d_ids.ptr, attn.ptr, T, end, stream);
+        qsa_ext_decode_batch(q.ptr, src.ptr, d_ids.ptr, end, shapes, out.ptr, scratch.ptr, T, stream,
+                             format, false, &hot);
+        stream.sync();
+        CHECK(cache.state.get_one().status == 0 && got == out.get() && traffic.get_one().direct > 0);
+        std::printf("tree: tail=0 evictions=%d direct_bytes=%llu streamed=resident\n",
+                    ctl.get()[10], (unsigned long long) traffic.get_one().direct);
+    }
+    Buffer<int32_t> map(T);
+    for (int u = 0; u < T; ++u) {
+        int32_t chain[T]{};
+        int count = 0;
+        for (int j = 0; j <= u; ++j)
+            if (j == u || (ancestors[u] & (1u << j))) chain[count++] = j;
+        for (uint32_t j = 0; j < base + count; ++j) ids[j] = j;
+        d_ids.put(ids.data(), end);
+        map.put(chain, T);
+        int32_t step[kStepCount]{};
+        qsa_step_fill(step, base + count - 1, shapes);
+        attn.put(step, kStepCount);
+        auto ref = bound;
+        ref.step = attn.ptr;
+        ref.pos_to_cur_row = map.ptr;
+        src.put(&ref, 1);
+        qsa_ext_decode_step(q.ptr, src.ptr, d_ids.ptr, end, shapes, linear.ptr, scratch.ptr, stream, format);
+        stream.sync();
+        const auto expected = linear.get();
+        CHECK(std::equal(expected.begin(), expected.end(), got.begin() + u * Q));
+    }
+
+    KvExtCommitLayers layers{};
+    layers.count = 1;
+    layers.desc[0] = cache.desc.ptr;
+    layers.current[0] = current;
+    Buffer<int32_t> accepted(1), selected(T);
+    selected.put(path, keep);
+    const int32_t cancel = 0;
+    accepted.put(&cancel, 1);
+    CUDA(kv_ext_commit_layers(layers, d_steps.ptr, T, accepted.ptr, stream));
+    stream.sync();
+    verify_exact(cache, k, v, base, 2);
+    accepted.put(&keep, 1);
+    prepare();
+    stream.sync();
+    // An out-of-bounds path must leave the committed frontier intact.
+    const auto staged = cache.state.get_one();
+    const int32_t bad[]{0, 2, 4, 6, T};
+    selected.put(bad, keep);
+    CUDA(kv_ext_commit_layers(layers, d_steps.ptr, T, accepted.ptr, stream, selected.ptr));
+    stream.sync();
+    const auto rejected = cache.state.get_one();
+    CHECK(rejected.status == static_cast<uint32_t>(KvExtStatus::InvalidAppend) &&
+          rejected.committed_end == base && rejected.epoch == staged.epoch);
+    cache.state.put(&staged, 1);
+    selected.put(path, keep);
+    CUDA(kv_ext_commit_layers(layers, d_steps.ptr, T, accepted.ptr, stream, selected.ptr));
+    stream.sync();
+    for (int i = 0; i < keep; ++i) {
+        if (path[i] == i) continue;
+        for (auto* plane : {&k, &v})
+            std::copy_n(plane->begin() + (base + path[i]) * stride, stride,
+                        plane->begin() + (base + i) * stride);
+    }
+    verify_exact(cache, k, v, base + keep, 3);
+
+    // Refill the rejected suffix, reseal, and compare with a fresh canonical
+    // append. In particular, zero-tail seals must not retain rejected siblings.
+    kc.put(k.data(), k.size());
+    vc.put(v.data(), v.size());
+    const auto offset = (base + keep) * stride;
+    eager_append(cache, {base + keep, end, 3}, {kc.ptr + offset, vc.ptr + offset}, stream);
+    Cache fresh(end, tail, 128, 16, stream, format);
+    eager_append(fresh, {0, end, 1}, {kc.ptr, vc.ptr}, stream);
+    stream.sync();
+    verify_exact(cache, k, v, end, 4);
+    const size_t records = size_t{kv_ext_sealed_until(end, tail, 128) / 128} * records_per_group;
+    if (records) {
+        CHECK(!std::memcmp(cache.kr.get().data(), fresh.kr.get().data(), records * cache.host.record_bytes));
+        CHECK(!std::memcmp(cache.vr.get().data(), fresh.vr.get().data(), records * kvarn_v_record_bytes(cache.host)));
+    }
+    std::printf("tree: tail=%u end=%u ancestors=%d cancel=ok keep=%d reseal=ok\n", tail, end, T, keep);
+}
+#endif
 
 static void stage_commit_parity(const Stream& stream) {
     // A context-sized tail needs only one physical row per position. Commit
@@ -1002,6 +1179,13 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAS_KV_EXT) && !defined(STRATA_KV_EXT_STANDALONE_TEST)
     fused_query_parity(stream);
     staged_gdn_parity(stream);
+    for (uint32_t tail : {0u, 128u, 512u, 1920u, 2048u}) tree_window_parity(stream, tail, 2048);
+    tree_window_parity(stream, 128, 136);
+    for (unsigned k : {4u, 6u}) {
+        const unsigned v = 10 - k;
+        if (kv_ext_kvarn_pair_compiled(k, v))
+            tree_window_parity(stream, 0, 2048, kv_ext_kvarn_format_for_pair(k, v));
+    }
 #endif
     prompt_position_parity(stream);
     stage_commit_parity(stream);

@@ -40,6 +40,7 @@
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/kv_ext.hpp"
+#include "strata/kernels/kv_kvarn_stream.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/ple.hpp"
 
@@ -47,6 +48,7 @@
 #include <functional>
 
 #include "strata/core/vmm.hpp"
+#include "strata/core/shared_kv_pool.hpp"
 #include <cstdlib>
 #include <cstddef>
 #include <cstdint>
@@ -212,6 +214,8 @@ bool layer_shared_early();
 /// shorter than the sequence would have `rope_neox_apply` read past it, which is a wrong rotation rather than a
 /// fault.
 struct QsaExtendedKv {
+    strata::kernels::KvarnCache cache{};
+    mutable uint64_t staged_bytes = 0, writeback_bytes = 0, prefetches = 0;
     strata::kernels::KvExtDesc binding{};
     strata::kernels::KvExtDesc* desc = nullptr;
     strata::kernels::KvExtQuerySrc* query = nullptr;
@@ -258,6 +262,9 @@ struct QsaState {
     /// The elastic K/V (qsa_set_kv_elastic): this state's pools are in a VMM range mapped only as far as the
     /// context needs - its index in layer.cpp's registry; -1: carved from the arena as before.
     int32_t kv_elastic = -1;
+    /// S10 Shared Paged KV Pool (#9057): non-null when this state shares physical pages from a SharedKvArena.
+    std::shared_ptr<SharedKvBinding> shared_kv;
+    int32_t shared_kv_layer_idx = -1;
     strata::kernels::KvHostPools host;
     // The device aliases in `host` are not necessarily CPU addresses.  These
     // bounds identify the allocation from which those aliases were carved.
@@ -276,6 +283,9 @@ struct QsaState {
 
     float* cos_tab = nullptr;        ///< (max_cells, n_rot/2), built on the HOST in float64
     bool owns_rope = false;          ///< built the table above (not borrowed with share_rope): it releases it
+    bool host_registered = false;   ///< host_cpu_base came from cudaHostRegister, not cudaHostAlloc
+    bool host_fallback = false;     ///< the first allocator failed and the other supplied the backing
+    bool draft_retry = false;       ///< MTP retried a failed streamed allocation with full residency
     float* sin_tab = nullptr;
 
     /// THE PER-TOKEN COUNTS, IN DEVICE MEMORY - the whole reason this layer can be a graph.  `qsa_step_fill`
@@ -299,13 +309,31 @@ struct QsaState {
     int32_t* host_pos = nullptr;     ///< (n_head,) pinned
 };
 
+/// Startup rollback on a synchronized device, before destroying a partial draft or slot state.
+/// Only slots owning their RoPE table restore the main registration. Drafts borrow their table.
+bool qsa_discard_unpublished(QsaState& state, const QsaState* main, const ModelGeometry& g, int64_t max_cells);
+
+/// Physical page capacity and backing of one published state. Sum allocator
+/// counts across layers per owner so mixed fallback remains observable.
+struct QsaBacking {
+    int mode;                  ///< QsaState::kv_mode (2 is the MTP ring)
+    int64_t slot_cells;        ///< page-rounded capacity, including any guard cells
+    uint64_t host_bytes;
+    bool allocated, registered, fallback, draft_retry;
+};
+QsaBacking qsa_backing(const QsaState& st, const ModelGeometry& g);
+
 /// Plan v0.3 P7: the RoPE cos/sin table (max_cells x n_rot/2 x 2 floats, 64 MiB at 262K) is identical in every
 /// QSA layer. `with_rope = false` sizes a state that borrows it; `share_rope` points `st` at another state's table
 /// instead of building a copy (the session builds it once, in the first QSA layer).
-uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, KvPoolRole role,
-                         bool with_rope = true, int64_t ring_cells = 0);
+uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, KvPoolRole role, bool with_rope = true, int64_t ring_cells = 0,
+                         bool external_kv_pool = false, bool with_page_table = true);
+int qsa_kv_format_configured();
+bool qsa_kv_rot_configured();
 void qsa_set_kv_extended(const strata::kernels::KvExtPolicy& policy);
 bool qsa_kv_extended();
+/// Authoritative backing of an MTP layer. Uses the same ring override and draft format as qsa_state_init.
+uint64_t qsa_draft_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t ring_cells);
 bool qsa_kv_streams(const ModelGeometry& g, int64_t max_cells);
 void qsa_extended_allocation(const QsaState& st, const ModelGeometry& g, uint64_t& mapped, uint64_t& reserved);
 // The readback is captured with the layer. Read the pinned result after the stream completes.
@@ -338,12 +366,51 @@ int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(VmmChunk)>
 /// Physical bytes the elastic pools hold, and what all of them would at the full context.
 uint64_t qsa_kv_elastic_mapped_bytes();
 uint64_t qsa_kv_elastic_full_bytes();
+/// Per-slot elastic VMM K/V (STRATA_SLOT_KV_ELASTIC + #8782 expert-cache borrow/return): scoped around
+/// batch slot creation; keeps tiny scale tables non-VMM and allows 0 physical chunks when idle.
+void qsa_set_slot_kv_elastic(bool enabled, int64_t init_cells);
+bool qsa_slot_kv_elastic();
+/// Mapped cell capacity of one elastic QsaState (0 when idle/unmapped, st.max_cells when non-elastic).
+int64_t qsa_state_elastic_cells(const QsaState& st);
+/// Unmapped physical 2 MiB VMM chunks needed for one elastic QsaState to cover `cells` cells.
+int64_t qsa_state_elastic_need(const QsaState& st, int64_t cells);
+/// Ensure one elastic QsaState has physical chunks mapped (and zeroed) for at least `cells` cells.
+/// Optional `take` hands in pre-allocated/borrowed VmmChunks before falling back to new VRAM.
+bool qsa_state_elastic_ensure(QsaState& st, const ModelGeometry& g, int64_t cells,
+                              const std::function<VmmChunk()>& take = {}, bool sync = true);
+/// Unmap and release chunks past `cells` cells (cells == 0 unmaps all chunks). Returns chunks freed.
+/// Optional `give` receives unmapped chunks (e.g., to return to expert cache); otherwise chunks are freed.
+int64_t qsa_state_elastic_shrink(QsaState& st, const ModelGeometry& g, int64_t cells,
+                                 const std::function<void(VmmChunk)>& give = {});
+/// Release the ElasticPool owned by one QsaState when its session is discarded.
+void qsa_state_elastic_release(QsaState& st);
+/// Physical VMM bytes currently mapped by one QsaState (0 when non-elastic or idle).
+uint64_t qsa_state_elastic_mapped_bytes(const QsaState& st);
+/// Total physical VMM bytes currently mapped across all per-slot elastic pools.
+uint64_t qsa_slot_kv_elastic_mapped_bytes();
 int64_t qsa_kv_resident();
 /// The fewest resident cells a streamed layer may have: one verify window's selections (8 queries x 2,051 cells
 /// in whole blocks) must fit at once, with room to spare.
 int64_t qsa_kv_resident_min();
 /// Pinned host bytes the streamed states hold (their host copies).
 uint64_t qsa_kv_host_bytes();
+/// Currently pinned host bytes across lazy streamed states (0 when STRATA_KV_HOST_LAZY is off).
+uint64_t qsa_kv_host_lazy_pinned_bytes();
+/// STRATA_KV_HOST_LAZY=1 (opt-in, Linux): pin the streamed states' host copies up to `cells` (whole steps, grows only).
+bool qsa_kv_host_ensure(int64_t cells);
+/// True when at least one streamed state's host copy is pinned lazily.
+bool qsa_kv_host_lazy();
+/// Minimum cells currently pinned across all lazy host copies (INT64_MAX when none are lazy): O(1) decode hot-loop guard.
+int64_t qsa_kv_host_pinned_cells();
+/// Release a single QsaState's lazy host copy (unpin all ranges, forget host_ranges, munmap, remove from registry).
+void qsa_kv_host_release(QsaState& st);
+/// STRATA_KV_HOST_SHRINK=1 (opt-in, Linux, requires STRATA_KV_HOST_LAZY=1): reclaim steps past a shorter conversation.
+bool qsa_kv_host_shrink_on();
+/// Pinned host bytes that shrinking lazy host copies to `cells` would reclaim (0 if below the two-step hysteresis).
+uint64_t qsa_kv_host_shrinkable(int64_t cells);
+/// Unregisters and remaps host KV pages past `cells` on all lazy states. Every device reading them must be quiet.
+/// Returns reclaimed bytes (>= 0), or -1 if re-pinning a split head failed (caller must abort cleanly).
+int64_t qsa_kv_host_shrink(int64_t cells);
 /// Plan v0.3 P7: store K/V as INT8 with FP16 scales per 64 values (half the VRAM of FP16). Set before sizing and
 /// initializing the session; default off until gate G-C accepts it.
 void qsa_set_kv_int8(bool enabled);
@@ -362,7 +429,10 @@ inline int qsa_kv_format(const QsaState& st) {
     return st.kv_q4 ? strata::kernels::kKvQ4 : st.kv_int8 ? strata::kernels::kKvInt8 : strata::kernels::kKvF16;
 }
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st, KvPoolRole role,
-                        const QsaState* share_rope = nullptr, int64_t ring_cells = 0);
+                        const QsaState* share_rope = nullptr, int64_t ring_cells = 0,
+                        const std::shared_ptr<SharedKvArena>& shared_arena = nullptr,
+                        std::shared_ptr<SharedKvBinding>* shared_binding = nullptr,
+                        int32_t shared_layer_idx = -1);
 /// KV streaming: the pools a reader sees (the VRAM slots) and, when streamed, make the selection's blocks resident.
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st);
 void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,
@@ -566,7 +636,7 @@ bool lm_head(const WeightTable& tables, const ModelGeometry& g, const BlockBuffe
 bool lm_head_mix(const WeightTable& tables, const ModelGeometry& g, const BlockBuffers& bb,
                  void* stream, std::string& err);
 
-/// THE PER-LAYER OP ORDER of `phases/phase-2-correct-engine.md` P2.S5, architecture Ă„â€šĂ˘â‚¬ĹľÄ‚ËĂ˘â€šÂ¬ÄąË‡Ă„â€šĂ‹ÂÄ‚ËĂ˘â‚¬ĹˇĂ‚Â¬Ă„Ä…Ă‹â€ˇÄ‚â€žĂ˘â‚¬ĹˇÄ‚ËĂ˘â€šÂ¬ÄąË‡Ă„â€šĂ˘â‚¬ĹˇÄ‚â€šĂ‚Â§6.1, for ONE layer:
+/// THE PER-LAYER OP ORDER of `phases/phase-2-correct-engine.md` P2.S5, architecture Ä‚â€žÃ¢â‚¬Å¡Ä‚Ë˜Ã¢â€šÂ¬Ä¹Ä¾Ã„â€šÃ‹Â˜Ä‚Ë˜Ã¢â‚¬Å¡Ã‚Â¬Ã„Ä…Ã‹â€¡Ä‚â€žÃ¢â‚¬Å¡Ä‚â€¹Ã‚Â˜Ã„â€šÃ‹Â˜Ä‚Ë˜Ã¢â€šÂ¬Ä¹Ë‡Ä‚â€šÃ‚Â¬Ä‚â€žÃ„â€¦Ä‚â€¹Ã¢â‚¬Ë‡Ã„â€šÃ¢â‚¬Å¾Ä‚Ë˜Ã¢â€šÂ¬Ä¹Ë‡Ã„â€šÃ‹Â˜Ä‚Ë˜Ã¢â‚¬Å¡Ã‚Â¬Ã„Ä…Ã‹â€¡Ä‚â€žÃ¢â‚¬Å¡Ä‚Ë˜Ã¢â€šÂ¬Ä¹Ë‡Ã„â€šÃ¢â‚¬Å¡Ä‚â€šÃ‚Â§6.1, for ONE layer:
 ///
 ///     gr_read (attn)  ->  mixer  ->  gr_write (attn)
 ///     gr_read (ffn)   ->  MoE    ->  gr_write (ffn)

@@ -113,7 +113,7 @@ class Harness:
         model_file.write_bytes(b"STRATA\x00\x01")
         ple = tmp / "Qwen4-35B-A3B-PLE-Q4.gguf"
         ple.write_bytes(b"GGUF")
-        cfg = {"exe": str(self.exe), "arch": "qwen4exp_q4_lite", "tokenizer": str(self.tok_dir), "model_name": "qwen4-35b-a3b-compact",
+        cfg = {"exe": str(self.exe), "arch": "qwen4exp_q4_lite", "backend": "hip", "tokenizer": str(self.tok_dir), "model_name": "qwen4-35b-a3b-compact",
                "args": ["--model", str(model_file), "--ple-gguf", str(ple), "--max-ctx", "32768", *(extra_args or [])],
                "host": "127.0.0.1", "port": self.port, "open_browser": False}
         cfg.update(cfg_extra or {})

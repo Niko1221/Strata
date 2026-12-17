@@ -51,10 +51,10 @@ __device__ __forceinline__ void ext_dot(const float (&sq)[Heads][HD], float (&sp
     }
 }
 
-template<int Mode, int VMode>
+template<int Mode, int VMode, bool Streamed = false>
 __global__ void __launch_bounds__(THREADS) attn_ext_chunk_kernel(
     const float* q, const KvExtQuerySrc* src, const int32_t* ids, int cap, int page_size,
-    int first, size_t stride, float* scratch, bool compact) {
+    int first, size_t stride, float* scratch, bool compact, KvarnCache cache) {
     constexpr int KBits = Mode > 0 ? Mode : 4, VBits = VMode > 0 ? VMode : 4;
     constexpr int VTile = 16;
     __shared__ union {
@@ -133,7 +133,7 @@ __global__ void __launch_bounds__(THREADS) attn_ext_chunk_kernel(
             continue;
         }
         if (Mode >= 0 && cell.kind == Kind::Sealed) {
-            const auto& r = record<KBits>(desc, false, cell.row, kvh, kd / kKvExtKvarnWidth);
+            const auto r = load_row<KBits, Streamed>(desc, cache, false, cell, kvh, kd / kKvExtKvarnWidth);
             if (last_group != cell.row) {
                 sc = __ldg(reinterpret_cast<const uint4*>(r.scale) + f / 8);
                 zp = __ldg(reinterpret_cast<const uint4*>(r.zp) + f / 8);
@@ -141,12 +141,13 @@ __global__ void __launch_bounds__(THREADS) attn_ext_chunk_kernel(
             }
             const auto* scales = reinterpret_cast<const uint16_t*>(&sc);
             const auto* zeros = reinterpret_cast<const uint16_t*>(&zp);
-            const uint2 packed = v_codes8<KBits>(r.codes, cell.token, f);
+            const uint2 packed = v_codes8<KBits>(r.codes, 0, f);
             const float other = half_float(__ldg(&r.other[cell.token]));
             const Cell next = c + 1 < (warp + 1) * 8 ? cells[c + 1] : Cell{0, Kind::Mask, 0};
             if (Mode > 0 && next.kind == Kind::Sealed && next.row == cell.row) {
-                const uint2 second = v_codes8<KBits>(r.codes, next.token, f);
-                const float other2 = half_float(__ldg(&r.other[next.token]));
+                const auto r2 = load_row<KBits, Streamed>(desc, cache, false, next, kvh, kd / kKvExtKvarnWidth);
+                const uint2 second = v_codes8<KBits>(r2.codes, 0, f);
+                const float other2 = half_float(__ldg(&r2.other[next.token]));
                 float pair[2][8];
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
@@ -207,8 +208,8 @@ __global__ void __launch_bounds__(THREADS) attn_ext_chunk_kernel(
 #pragma unroll
                 for (int j = 0; j < 8; ++j) v[j] = 0.f;
             } else if (Mode >= 0 && cell.kind == Kind::Sealed) {
-                const auto& r = record<VBits>(desc, true, cell.row, kvh, kd / kKvExtKvarnWidth);
-                const uint2 packed = v_codes8<VBits>(r.codes, cell.token, f);
+                const auto r = load_row<VBits, Streamed>(desc, cache, true, cell, kvh, kd / kKvExtKvarnWidth);
+                const uint2 packed = v_codes8<VBits>(r.codes, 0, f);
                 const float vs = half_float(__ldg(&r.scale[cell.token])), vz = half_float(__ldg(&r.zp[cell.token]));
                 if (last_group != cell.row) {
                     other = __ldg(reinterpret_cast<const uint4*>(r.other) + f / 8);
@@ -358,7 +359,8 @@ uint64_t qsa_ext_decode_attn_scratch_floats(int cap, int n_head) {
 }
 
 void qsa_ext_decode_batch(const float* q, const KvExtQuerySrc* src, const int32_t* ids, int64_t cap,
-                          const QsaShapes& s, float* out, float* scratch, int64_t n_q, void* stream, KvExtFormat format, bool compact) {
+                          const QsaShapes& s, float* out, float* scratch, int64_t n_q, void* stream, KvExtFormat format,
+                          bool compact, const KvarnCache* cache) {
     if (n_q <= 0) return;
     if (s.n_head != Heads * KvHeads || s.n_head_kv != KvHeads || s.head_dim != HD ||
         s.page_size != kKvExtPageCells || cap <= 0 || cap > INT32_MAX || n_q > INT32_MAX ||
@@ -372,8 +374,16 @@ void qsa_ext_decode_batch(const float* q, const KvExtQuerySrc* src, const int32_
     ext_cuda_check(dispatch(format, [&](auto mode, auto v_mode) {
         for (int64_t first = 0; first < n_q; first += 65535) {
             const auto count = static_cast<unsigned>(n_q - first > 65535 ? 65535 : n_q - first);
+            if constexpr (mode.value > 0) {
+                if (cache) {
+                    attn_ext_chunk_kernel<mode.value, v_mode.value, true><<<dim3(chunks, KvHeads, count), THREADS, 0, st>>>(
+                        q, src, ids, static_cast<int>(cap), static_cast<int>(s.page_size), static_cast<int>(first),
+                        stride, scratch, compact, *cache);
+                    continue;
+                }
+            }
             attn_ext_chunk_kernel<mode.value, v_mode.value><<<dim3(chunks, KvHeads, count), THREADS, 0, st>>>(
-                q, src, ids, static_cast<int>(cap), static_cast<int>(s.page_size), static_cast<int>(first), stride, scratch, compact);
+                q, src, ids, static_cast<int>(cap), static_cast<int>(s.page_size), static_cast<int>(first), stride, scratch, compact, {});
         }
         return cudaGetLastError();
     }));

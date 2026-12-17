@@ -5,6 +5,8 @@
 
 # CUDA: runtime library, architectures (enable_language), the architecture checks, the gpu target variables
 macro(strata_cuda_toolchain)
+  # the RTX 30 (sm_86) code of the shared sources is fenced by #ifdef STRATA_RTX30_CUDA: only this (NVIDIA) toolchain defines it, so HIP, SYCL and Metal builds preprocess to the text they had before
+  add_compile_definitions(STRATA_RTX30_CUDA=1)
   # #585: CMake links CUDA code with the STATIC runtime (cudart_static.lib) by default, while the targets below
   # (strata, strata-inkling, strata-hy4, tests) also link CUDA::cudart (cudart.lib, the DLL import library).
   # On MSVC this produces LNK2005 / LNK1169 duplicate cudart symbols across both CUDA 12.x and CUDA 13.x builds
@@ -141,6 +143,10 @@ macro(strata_cuda_pf_own)
                 src/prefill/moe_fused_iq_q36.cu src/prefill/mmq_absent.cpp)
     target_include_directories(strata_pf_own PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_compile_options(strata_pf_own PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda -use_fast_math>)
+    option(STRATA_CUDA_IQ_CUR_SLOT "Use the sm_120 IQ prefill ring on sm_80 through sm_119" OFF)
+    if(STRATA_CUDA_IQ_CUR_SLOT)
+      target_compile_definitions(strata_pf_own PRIVATE STRATA_CUDA_IQ_CUR_SLOT=1)
+    endif()
     if(MSVC)
       target_compile_options(strata_pf_own PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/bigobj>)
     endif()
@@ -293,6 +299,9 @@ macro(strata_cuda_prompt_tests)
       target_link_libraries(dense_i8_tc_test PRIVATE strata_prefill strata_kernels ${_strata_gpu_runtime_target})
       add_test(NAME dense_i8_tc_test COMMAND dense_i8_tc_test)
       set_tests_properties(dense_i8_tc_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+      add_test(NAME dense_i8_tc_inplace_q8 COMMAND dense_i8_tc_test --inplace-q8)
+      set_tests_properties(dense_i8_tc_inplace_q8 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60
+        ENVIRONMENT "STRATA_Q8_INPLACE=1;STRATA_Q8_INPLACE_MIN_OUT=640;STRATA_DENSE_I8_TC=1;STRATA_DENSE_I8_TC_MIN_T=1")
       add_executable(moe_w64_tc_test tests/cuda/moe_w64_tc_test.cpp)
       target_link_libraries(moe_w64_tc_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
       add_test(NAME moe_w64_tc_test COMMAND moe_w64_tc_test)

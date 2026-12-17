@@ -31,6 +31,7 @@ namespace strata::core {
 /// handoff between the GPU and the CPU expert pool.
 struct SessionState {
     int64_t max_cells = 0;
+    bool kv_commit_failed = false;   ///< irrecoverable split commit error, never reuse this session
 
     GdnBuffers gdn;                 ///< the 36 GDN layers share one set of scratch; their STATE is per layer
     float* gdn_state = nullptr;     ///< (n_gdn_layers, gdn_state_floats)
@@ -70,7 +71,16 @@ struct SessionState {
     // A range with no QSA layer still carves ONE primary state so those model-level uses stay valid.
     int64_t layer_lo = 0, layer_hi = 0;   ///< resolved by `session_init` (hi = n_layers for the full range)
     int64_t qsa_ord0 = 0;                 ///< global QSA ordinal of the first allocated state
-    int64_t owned_qsa_count = 0;          ///< real QSA layers in the stage
+    int64_t owned_qsa_count = 0;          ///< active QSA states, including recurrent passes
+    // Extra passes have distinct target pools directly after the owner's
+    // physical ordinals. A one-pass request never reads or parks those pools.
+    int64_t loop_qsa_extra = 0;
+    int64_t loop_qsa_count(bool bypass) const {
+        return loop_qsa_extra ? qsa_alloc - (bypass ? loop_qsa_extra : 0) : owned_qsa_count;
+    }
+    int64_t verify_qsa_count(int64_t lo, int64_t hi, int64_t interval) const {
+        return loop_qsa_extra ? owned_qsa_count : hi / interval - lo / interval;
+    }
     int64_t qsa_alloc = 0;                ///< allocated QSA states (>= 1 whenever the model has any)
     int64_t gdn_ord0 = 0;                 ///< global GDN ordinal of `gdn_state` row 0
     int64_t gdn_alloc = 0;                ///< allocated GDN rows
@@ -101,6 +111,9 @@ struct SessionState {
     /// `session_capture`/`session_loop`/`session_token` need no new parameter to reach it.  A `PleRun` whose
     /// `ready()` is false is skipped, which is what every caller had before LEDGER L123.
     PleRun ple;
+    /// S10 Shared Paged KV Pool (#9057): binding shared across all QSA layers of this session.
+    std::shared_ptr<SharedKvBinding> shared_kv;
+    bool borrowed_scratch = false;
 };
 
 /// Bytes for a whole session at `max_cells` of context.  Every layer's state is sized at once, because P2.T10
@@ -111,10 +124,12 @@ struct SessionState {
 /// the default full range is byte-identical to the old whole-model carve.  Pure arithmetic - safe to call for
 /// a candidate range before anything is allocated, which is how the layer-split search prices a placement.
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo = 0,
-                       int64_t layer_hi = -1);
+                       int64_t layer_hi = -1, const SharedKvSessionConfig* shared_kv = nullptr);
 /// Carves `base` (DEVICE memory) into `s`.  Returns the bytes used.  Same range convention as `session_bytes`.
+/// Supports optional shared paged KV (`shared_kv->arena != nullptr`) and/or slim batch slots
+/// (`shared_kv->borrow_scratch == true`, borrowing `share_rope_from` and omitting single-token scratch).
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                      int64_t layer_lo = 0, int64_t layer_hi = -1);
+                      int64_t layer_lo = 0, int64_t layer_hi = -1, const SharedKvSessionConfig* shared_kv = nullptr);
 /// Before the memory `session_init` carved is freed: forgets what points into it from outside the session (the
 /// rope kernels' registered angle table, #280), so a later session never rotates by freed memory.
 void session_release(SessionState& s);
@@ -152,9 +167,13 @@ bool session_token(const WeightTable& tables, const ModelGeometry& g, int64_t po
 struct KvGraphKey {
     const strata::kernels::KvExtDesc* binding = nullptr;
     uint32_t format = 0, basis = 0, tail = 0, rewind = 0, iterations = 0;
+    int mode = 0;
+    int64_t slots = 0;
+    const int32_t* pages = nullptr;
     bool operator==(const KvGraphKey& other) const {
         return binding == other.binding && format == other.format && basis == other.basis &&
-               tail == other.tail && rewind == other.rewind && iterations == other.iterations;
+               tail == other.tail && rewind == other.rewind && iterations == other.iterations &&
+               mode == other.mode && slots == other.slots && pages == other.pages;
     }
 };
 KvGraphKey session_kv_graph_key(const SessionState& s);

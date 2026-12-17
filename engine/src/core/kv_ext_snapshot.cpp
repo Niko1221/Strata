@@ -1,4 +1,5 @@
 #include "strata/core/kv_ext_snapshot.hpp"
+#include "strata/kernels/kv_bench.hpp"
 
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/kv_ext_runtime.hpp"
@@ -53,7 +54,8 @@ bool session_extended_kv_sizes(const ExtendedKvMetadata& m, uint64_t expected_en
 }
 
 bool ExtendedKvView::bind(const ConversationKv& layer, uint64_t expected_end) {
-    return layer.format == kExtendedConversationKv &&
+    return (!layer.landing || layer.landing->load() != ConversationKv::Landing::failed) &&
+           layer.format == kExtendedConversationKv &&
            layer.k_scale.read(&metadata, 0, sizeof(metadata)) &&
            session_extended_kv_sizes(metadata, expected_end, sizes) &&
            layer.k.size() == sizes[0] && layer.v.size() == sizes[1] &&
@@ -92,6 +94,7 @@ std::pair<ConversationBuffer*, size_t> ExtendedKvView::part(ConversationKv& l, s
 
 bool write_kv_ext(const ConversationKv& layer, uint64_t end, const KvExtWriteHeader& header,
                   const std::function<void(const ConversationBuffer&, size_t, size_t, bool)>& part) {
+    if (layer.landing && layer.landing->load() != ConversationKv::Landing::ready) return false;
     ExtendedKvView view;
     if (!view.bind(layer, end)) return false;
     header(view.metadata);
@@ -418,11 +421,26 @@ bool kv_ext_snapshot_source(SessionKvSource& out, const QsaState& st, const Mode
     return true;
 }
 
+// The image carries canonical records only. Rewinding can later reseal
+// the same logical group with a different suffix, so retire both caches.
+static bool invalidate_cache(const QsaState& st, std::string& error) {
+    const auto& ext = *st.extended;
+    if (!ext.cache.pages) return true;
+    strata::kernels::kv_stream_invalidate(st.map, nullptr);
+    if ((ext.layout.groups && cudaMemset(ext.cache.valid, 0, ext.layout.groups * sizeof(uint32_t)) != cudaSuccess) ||
+        cudaStreamSynchronize(nullptr) != cudaSuccess)
+        return extended_error(error, "cannot invalidate streaming cache");
+    return true;
+}
+
 bool kv_ext_snapshot_restore(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
-                      int64_t captured, int64_t upto, bool index, std::string& error) {
+                      int64_t captured, int64_t upto, bool index, std::string& error, const ExtendedKvView* exchanged) {
     ExtendedKvView view;
     uint32_t from = 0;
-    if (!extended_validate(image, st, g, captured, index, view, error)) return false;
+    // Host swap validated the original image before reserving or exchanging
+    // its segmented bodies. Their sizes can now differ from the wire header.
+    if (exchanged) view = *exchanged;
+    else if (!extended_validate(image, st, g, captured, index, view, error)) return false;
     const auto& m = view.metadata;
     if (!extended_prefix(m, (uint32_t) upto, from))
         return extended_error(error, "prefix originals were recycled");
@@ -434,6 +452,13 @@ bool kv_ext_snapshot_restore(const ConversationKv& image, const QsaState& st, co
         return extended_error(error, "cannot restore the destination epoch");
     auto to_device = [&](size_t part, size_t offset, void* dst, size_t bytes) {
         if (!bytes) return true;
+        if (image.landing && (image.staged_parts & (1u << part))) {
+            if (const auto* slot = conversation_detail::extended_slot(image, part, offset + bytes))
+                return transfer(dst, slot + offset, bytes, error);
+            if (image.landing->load() == ConversationKv::Landing::pending) conversation_park_join();
+            if (image.landing->load() != ConversationKv::Landing::ready)
+                return extended_error(error, "asynchronous park failed");
+        }
         const auto [buffer, base] = view.part(image, part);
         return buffer->visit(base + offset, bytes, [&](const uint8_t* p, size_t n, size_t at) {
             return transfer(static_cast<uint8_t*>(dst) + (at - base - offset), p, n, error);
@@ -442,10 +467,11 @@ bool kv_ext_snapshot_restore(const ConversationKv& image, const QsaState& st, co
     const auto end = (uint32_t) upto;
     const uint32_t sealed = kv_ext_sealed_until(end, m.tail, m.group);
     if (m.group) {
+        if (!invalidate_cache(st, error)) return false;
         const auto& layout = st.extended->layout;
         const uint64_t groups = sealed / m.group;
-        if (!to_device(0, 0, d.k_records, groups * layout.k_group_bytes) ||
-            !to_device(1, 0, d.v_records, groups * layout.v_group_bytes)) return false;
+        if (!exchanged && (!to_device(0, 0, d.k_records, groups * layout.k_group_bytes) ||
+                           !to_device(1, 0, d.v_records, groups * layout.v_group_bytes))) return false;
     } else {
         const auto body = pools(st);
         if (!to_device(0, 0, body[0], l.data) || !to_device(1, 0, body[1], l.value_data) ||
@@ -475,6 +501,8 @@ bool kv_ext_snapshot_capture(ConversationKv& image, const QsaState& st, const Mo
     if (!kv_ext_snapshot_source(source, st, g, upto, index, error)) return false;
     std::array<size_t, 5> keep{};
     if (unchanged_tokens) {
+        if (image.landing && image.landing->load() != ConversationKv::Landing::ready)
+            return extended_error(error, "reused asynchronous park is incomplete");
         ExtendedKvView previous;
         if (unchanged_tokens < 0 || unchanged_tokens > upto ||
             !image.k_scale.read(&previous.metadata, 0, sizeof(previous.metadata)) ||
@@ -503,7 +531,12 @@ bool kv_ext_snapshot_capture(ConversationKv& image, const QsaState& st, const Mo
     ExtendedKvView view{*source.extended, {}};
     std::copy_n(source.sizes.begin(), view.sizes.size(), view.sizes.begin());
     ExtendedKvView::allocate(image, view.metadata, view.sizes, source.sizes[4]);
+    if (!conversation_detail::park_extended(image, st, keep, error)) return false;
     for (size_t part = 0; part < source.sizes.size(); ++part) {
+        if (image.staged_parts & (1u << part)) {
+            if (reused_bytes) *reused_bytes += keep[part];
+            continue;
+        }
         const auto [buffer, offset] = view.part(image, part);
         if (!buffer->visit(offset + keep[part], source.sizes[part] - keep[part],
                 [&](uint8_t* p, size_t n, size_t at) { return source.read(part, at - offset, p, n); })) {
@@ -515,8 +548,8 @@ bool kv_ext_snapshot_capture(ConversationKv& image, const QsaState& st, const Mo
     return true;
 }
 
-bool kv_ext_snapshot_bytes(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
-                           int64_t upto, bool index, size_t& bytes, std::string& error) {
+bool kv_ext_snapshot_totals(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index,
+                            std::array<size_t, 5>& totals, std::string& error) {
     Layout l{};
     if (!layout(st, g, upto, index, l, error) || !valid(st, l, upto, error)) return false;
     const auto& d = st.extended->binding;
@@ -525,8 +558,14 @@ bool kv_ext_snapshot_bytes(const ConversationKv& image, const QsaState& st, cons
                                      d.tail_tokens, d.rewind_horizon, kv_ext_group_size(d)));
     std::array<uint64_t, 4> parts{};
     if (!session_extended_kv_sizes(m, end, parts)) return extended_error(error, "byte estimate is invalid");
-    const std::array<size_t, 5> totals{parts[0], parts[1], sizeof(m) + parts[2],
-                                      parts[3], l.pooled};
+    totals = {parts[0], parts[1], sizeof(m) + parts[2], parts[3], l.pooled};
+    return true;
+}
+
+bool kv_ext_snapshot_bytes(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
+                           int64_t upto, bool index, size_t& bytes, std::string& error) {
+    std::array<size_t, 5> totals{};
+    if (!kv_ext_snapshot_totals(st, g, upto, index, totals, error)) return false;
     const std::array<const ConversationBuffer*, 5> buffers{&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     bytes = 0;
     for (size_t i = 0; i < totals.size(); ++i) {
@@ -571,6 +610,46 @@ bool KvRewindBounds::collect(const SessionState& ss, std::string& error) {
     return true;
 }
 
+// Direction-independent main/slot transfer. Copy the authoritative
+// records and valid exact rows, never a transient physical page table.
+bool kv_ext_copy(const QsaState& src, const QsaState& dst, const ModelGeometry& g,
+                 int64_t upto, bool index, std::string& error) {
+    const auto& a = src.extended->binding;
+    const auto& b = dst.extended->binding;
+    if (!kv_ext_group_size(a) || a.format != b.format || a.record_bytes != b.record_bytes ||
+        a.tail_tokens != b.tail_tokens || a.iterations != b.iterations || a.basis_flags != b.basis_flags ||
+        a.rewind_horizon != b.rewind_horizon || a.ring_mask != b.ring_mask || a.state == b.state)
+        return extended_error(error, "incompatible slot bindings");
+    Layout from{}, to{};
+    KvExtState state{}, previous{};
+    ExtendedKvMetadata meta{};
+    if (!layout(src, g, upto, index, from, error) || !layout(dst, g, upto, index, to, error) ||
+        !valid(src, from, upto, error) || !valid(dst, to, upto, error) ||
+        !read_rewind_bounds(src, state, meta, error) ||
+        !transfer(&previous, b.state, sizeof(previous), error)) return false;
+    uint32_t lower = 0;
+    if (!extended_prefix(meta, (uint32_t) upto, lower) || previous.epoch == UINT32_MAX)
+        return extended_error(error, "slot prefix requires recycled rows or a fresh epoch");
+    const auto end = (uint32_t) upto;
+    const auto sealed = kv_ext_sealed_until(end, meta.tail, meta.group);
+    const auto groups = sealed / meta.group;
+    const auto& layout = src.extended->layout;
+    if (!invalidate_cache(dst, error)) return false;
+    if (groups && (!transfer(b.k_records, a.k_records, groups * layout.k_group_bytes, error) ||
+                   !transfer(b.v_records, a.v_records, groups * layout.v_group_bytes, error))) return false;
+    for (uint32_t pos = lower; pos < end;) {
+        const uint32_t slot = pos & a.ring_mask;
+        const auto rows = std::min(end - pos, a.ring_mask + 1 - slot);
+        const auto offset = uint64_t{slot} * 512;
+        if (!transfer(b.k_ring + offset, a.k_ring + offset, size_t(rows) * 1024, error) ||
+            !transfer(b.v_ring + offset, a.v_ring + offset, size_t(rows) * 1024, error)) return false;
+        pos += rows;
+    }
+    if (from.pooled && !transfer(dst.idx_pooled, src.idx_pooled, from.pooled, error)) return false;
+    const KvExtState next{end, sealed, lower, previous.epoch + 1, end, sealed, 0, 0};
+    return transfer(b.state, &next, sizeof(next), error);
+}
+
 static bool rewind_extended_layer(const QsaState& st, uint32_t upto, bool publish, std::string& error) {
     KvExtState state{};
     ExtendedKvMetadata m{};
@@ -580,6 +659,7 @@ static bool rewind_extended_layer(const QsaState& st, uint32_t upto, bool publis
     if (!extended_prefix(m, upto, from))
         return extended_error(error, "checkpoint requires recycled exact rows");
     if (!publish) return true;
+    if (!invalidate_cache(st, error)) return false;
     const auto sealed = kv_ext_sealed_until(upto, m.tail, m.group);
     const KvExtState next{upto, sealed, from, state.epoch + 1, upto, sealed, 0, 0};
     return transfer(st.extended->binding.state, &next, sizeof(next), error);
@@ -660,7 +740,11 @@ bool kv_ext_snapshot_validate(const ConversationKv&, const QsaState&, const Mode
     return extended_error(error, "requires CUDA");
 }
 bool kv_ext_snapshot_restore(const ConversationKv&, const QsaState&, const ModelGeometry&,
-                             int64_t, int64_t, bool, std::string& error) {
+                             int64_t, int64_t, bool, std::string& error, const ExtendedKvView*) {
+    return extended_error(error, "requires CUDA");
+}
+bool kv_ext_snapshot_totals(const QsaState&, const ModelGeometry&, int64_t, bool,
+                            std::array<size_t, 5>&, std::string& error) {
     return extended_error(error, "requires CUDA");
 }
 bool kv_ext_snapshot_bytes(const ConversationKv&, const QsaState&, const ModelGeometry&,

@@ -170,16 +170,34 @@ __global__ void prepare_window(const KvExtDesc* desc, KvExtAppend* append_out, K
     }
 }
 
+template<bool Tree = false>
 __device__ void commit_layer(const KvExtDesc* desc, KvExtCurrent current, const int32_t* steps,
-                             uint32_t max_rows, const int32_t* accepted_rows) {
+                             uint32_t max_rows, const int32_t* accepted_rows, const int32_t* path = nullptr) {
     auto& state = *desc->state;
     if (state.status) return;
     const uint32_t pos = static_cast<uint32_t>(*steps);
     const uint32_t count = accepted_rows ? static_cast<uint32_t>(*accepted_rows) : max_rows;
+    if (accepted_rows && !count) {
+        if (threadIdx.x == 0) {
+            state.pending_end = state.committed_end;
+            state.pending_sealed_until = state.sealed_until;
+        }
+        return;
+    }
     const KvExtAppend append{pos, pos + count, state.epoch};
     ExactRange range;
     const auto error = exact_range(*desc, append, max_rows, range);
-    if (error != KvExtStatus::Ok || count == 0 || append.end > state.pending_end ||
+    bool invalid_path = false;
+    if constexpr (Tree) {
+        // Host acceptance verifies the parent relation. Check the gather
+        // indices against the actual pending window, not the graph capacity.
+        invalid_path = count > max_rows || count > 8 || path[0] != 0;
+        for (uint32_t i = 0; !invalid_path && i < count; ++i)
+            invalid_path = (i && path[i] <= path[i - 1]) ||
+                static_cast<uint32_t>(path[i]) >= max_rows ||
+                static_cast<uint32_t>(path[i]) >= state.pending_end - pos;
+    }
+    if (error != KvExtStatus::Ok || count == 0 || append.end > state.pending_end || invalid_path ||
         range.sealed_until > state.pending_sealed_until) {
         // The failure path is CTA-uniform. Every lane makes the decision before
         // the designated writer updates status.
@@ -193,7 +211,8 @@ __device__ void commit_layer(const KvExtDesc* desc, KvExtCurrent current, const 
     for (uint32_t i = threadIdx.x; i < copy_rows * vectors; i += blockDim.x) {
         const uint32_t row = i / vectors;
         const uint32_t logical = range.ring_begin + row;
-        const uint64_t source = uint64_t{logical - pos} * vectors + i % vectors;
+        const uint32_t src = Tree ? static_cast<uint32_t>(path[logical - pos]) : logical - pos;
+        const uint64_t source = uint64_t{src} * vectors + i % vectors;
         const uint64_t dest = uint64_t{logical & desc->ring_mask} * vectors + i % vectors;
         reinterpret_cast<uint4*>(desc->k_ring)[dest] =
             reinterpret_cast<const uint4*>(current.k)[source];
@@ -211,9 +230,10 @@ __global__ void commit_window(const KvExtDesc* desc, KvExtCurrent current, const
     commit_layer(desc, current, steps, max_rows, accepted_rows);
 }
 
+template<bool Tree>
 __global__ void commit_layers(const KvExtCommitLayers layers, const int32_t* steps,
-                              uint32_t max_rows, const int32_t* accepted_rows) {
-    commit_layer(layers.desc[blockIdx.x], layers.current[blockIdx.x], steps, max_rows, accepted_rows);
+                              uint32_t max_rows, const int32_t* accepted_rows, const int32_t* path) {
+    commit_layer<Tree>(layers.desc[blockIdx.x], layers.current[blockIdx.x], steps, max_rows, accepted_rows, path);
 }
 
 __global__ void snapshot_indexer(float* tail_copy, const float* tail, uint32_t tail_count,
@@ -436,13 +456,116 @@ cudaError_t kv_ext_commit_window(const KvExtDesc* desc, KvExtCurrent current, co
 }
 
 cudaError_t kv_ext_commit_layers(const KvExtCommitLayers& layers, const int32_t* steps,
-                                 uint32_t max_rows, const int32_t* accepted_rows, cudaStream_t stream) {
+                                 uint32_t max_rows, const int32_t* accepted_rows, cudaStream_t stream,
+                                 const int32_t* tree_path) {
     if (layers.count < 0 || layers.count > KvExtStatusSources::capacity) return cudaErrorInvalidValue;
     if (!layers.count) return cudaSuccess;  // a split with no QSA layers
     if (!steps || !max_rows) return cudaErrorInvalidValue;
     for (int i = 0; i < layers.count; ++i)
         if (!layers.desc[i] || !layers.current[i].k || !layers.current[i].v) return cudaErrorInvalidValue;
-    commit_layers<<<layers.count, max_rows == 1 ? 64 : 128, 0, stream>>>(layers, steps, max_rows, accepted_rows);
+    if (tree_path) {
+        if (!accepted_rows) return cudaErrorInvalidValue;
+        commit_layers<true><<<layers.count, 128, 0, stream>>>(layers, steps, max_rows, accepted_rows, tree_path);
+    } else {
+        commit_layers<false><<<layers.count, max_rows == 1 ? 64 : 128, 0, stream>>>(layers, steps, max_rows, accepted_rows, nullptr);
+    }
+    return cudaGetLastError();
+}
+
+// A proposed row may have completed the last open indexer block. Restore
+// that spare, the dead key and the block position before replaying the keep.
+// Run on the same stream as both parities. In particular the successor
+// cannot refill a newly sealed group while rollback removes its tags.
+template<bool Restore>
+__global__ void pipeline_checkpoint(KvExtPipelineLayer layer, KvExtPipelineJournal* journal,
+                                    uint32_t pos, uint32_t rows) {
+    const auto& desc = *layer.desc;
+    auto& state = *desc.state;
+    const KvExtState prepared = Restore ? journal->prepared : state;
+    const auto i = threadIdx.x;
+    if (state.status) return;
+    if (prepared.committed_end != pos || prepared.pending_end != pos + rows ||
+        (Restore && (state.committed_end != prepared.pending_end || state.epoch != prepared.epoch + 1))) {
+        __syncthreads();
+        if (!i) state.status = static_cast<uint32_t>(KvExtStatus::InvalidAppend);
+        return;
+    }
+    constexpr unsigned vectors = window_stride * sizeof(uint16_t) / sizeof(uint4);
+    for (unsigned j = i; j < rows * vectors; j += blockDim.x) {
+        const unsigned p = pos + j / vectors;
+        const uint64_t ring = uint64_t{p & desc.ring_mask} * vectors + j % vectors;
+        // A previously unused ring row has no contents to preserve.
+        const bool live = p - prepared.tail_valid_from > desc.ring_mask;
+        if constexpr (Restore) {
+            reinterpret_cast<uint4*>(layer.k)[j] = reinterpret_cast<uint4*>(journal->k)[j];
+            reinterpret_cast<uint4*>(layer.v)[j] = reinterpret_cast<uint4*>(journal->v)[j];
+            if (live) {
+                reinterpret_cast<uint4*>(desc.k_ring)[ring] = reinterpret_cast<uint4*>(journal->old_k)[j];
+                reinterpret_cast<uint4*>(desc.v_ring)[ring] = reinterpret_cast<uint4*>(journal->old_v)[j];
+            }
+        } else {
+            reinterpret_cast<uint4*>(journal->k)[j] = reinterpret_cast<uint4*>(layer.k)[j];
+            reinterpret_cast<uint4*>(journal->v)[j] = reinterpret_cast<uint4*>(layer.v)[j];
+            if (live) {
+                reinterpret_cast<uint4*>(journal->old_k)[j] = reinterpret_cast<uint4*>(desc.k_ring)[ring];
+                reinterpret_cast<uint4*>(journal->old_v)[j] = reinterpret_cast<uint4*>(desc.v_ring)[ring];
+            }
+        }
+    }
+    if constexpr (Restore) {
+        if (i < 128) layer.dead[i] = journal->dead[i];
+        if (!i) *layer.block = journal->block;
+        // Only fully committed groups enter CLOCK. A successor can have
+        // cached the one seal crossed by the speculative commit. Backing
+        // past sealed_until is invisible until a subsequent reseal.
+        if (layer.pages && prepared.pending_sealed_until > prepared.sealed_until) {
+            if (!i) layer.affine_valid[prepared.sealed_until / kKvExtGroupTokens] = 0;
+            if (i < kKvExtGroupTokens / kKvExtPageCells) {
+                const unsigned page = prepared.sealed_until / kKvExtPageCells + i;
+                const int slot = layer.pages[page];
+                if (slot >= 0) layer.slots[slot] = -1;
+                layer.pages[page] = -1;
+            }
+        }
+        __syncthreads();
+        if (!i) {
+            const auto epoch = state.epoch;
+            state = prepared;
+            state.epoch = epoch;  // never reuse the epoch of a discarded proposal
+        }
+    } else {
+        if (i < 128) journal->dead[i] = layer.dead[i];
+        if (!i) {
+            journal->block = *layer.block;
+            journal->prepared = prepared;
+        }
+    }
+}
+
+cudaError_t kv_ext_pipeline_checkpoint(KvExtPipelineLayer layer, KvExtPipelineJournal* journal,
+                                       uint32_t pos, uint32_t rows, bool restore, cudaStream_t stream) {
+    if (!journal || !layer.desc || !layer.k || !layer.v || !layer.dead || !layer.block ||
+        (layer.pages && (!layer.slots || !layer.affine_valid)) || !rows || rows > KvExtPipelineJournal::rows)
+        return cudaErrorInvalidValue;
+    if (restore) pipeline_checkpoint<true><<<1, threads, 0, stream>>>(layer, journal, pos, rows);
+    else pipeline_checkpoint<false><<<1, threads, 0, stream>>>(layer, journal, pos, rows);
+    return cudaGetLastError();
+}
+
+__global__ void restore_slot_indexer(float* dead, float* pooled, int32_t* block, const float* dead_copy,
+                                     const int32_t* block_copy, uint32_t width, const KvExtDesc* desc) {
+    const auto pos = desc->state->committed_end;
+    for (uint32_t i = threadIdx.x; i < width; i += blockDim.x) {
+        dead[i] = dead_copy[i];
+        pooled[uint64_t{pos / kKvExtPageCells} * width + i] = dead_copy[i];
+    }
+    if (threadIdx.x == 0) *block = *block_copy;
+}
+
+cudaError_t kv_ext_restore_slot_indexer(float* dead, float* pooled, int32_t* block,
+                                        const float* dead_copy, const int32_t* block_copy, uint32_t width,
+                                        const KvExtDesc* desc, cudaStream_t stream) {
+    restore_slot_indexer<<<1, 128, 0, stream>>>(dead, pooled, block, dead_copy, block_copy, width, desc);
     return cudaGetLastError();
 }
 

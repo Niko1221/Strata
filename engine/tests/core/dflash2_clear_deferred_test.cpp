@@ -1,6 +1,8 @@
 // Regression test for Dflash2Drafter::copy_state_from() and reset() clearing deferred tap ranges.
 // Uses a minimal synthetic DF2P v1 pack; skips with exit code 77 when no CUDA/HIP device is present.
 #include "strata/core/dflash2.hpp"
+#include "strata/kernels/dflash2.hpp"
+#include "strata/program/stage_reserve.hpp"
 
 #include <cuda_runtime.h>
 
@@ -17,6 +19,60 @@
 
 static int g_fail = 0;
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); ++g_fail; } } while (0)
+
+namespace strata::core {
+// Exercise the actual chunk allocation, copy-on-write and eviction code
+// without allocating a stream, device arena or pinned memory.
+struct Dflash2LineageTest {
+    static void run() {
+        using Drafter = Dflash2Drafter;
+        const auto* off = std::getenv("STRATA_DF2_RING_LOG");
+        const bool enabled = !(off && *off == '0');
+        const auto* env = std::getenv("STRATA_DF2_LOG_MIB");
+        const auto limit = (uint64_t) ((!env || !*env) ? 256 : std::max(0, std::atoi(env))) << 20;
+        const auto budget = Drafter::planned_lineage(131072, 2048, true);
+        CHECK(budget.log == (enabled ? 302120960ull : 0));
+        CHECK(budget.history == 2 * 524288);
+        Drafter growing;
+        const int32_t token = 1;
+        for (int i = 0; i < 131072; ++i) growing.note_rows(&token, 1, i);
+        Drafter::SeenChunks empty;
+        CHECK(growing.lineage_bytes(empty).history <= budget.history);
+        CHECK(budget.stash == (enabled ? limit : 0));
+        CHECK(Drafter::planned_lineage(257, 2048, true).log == (enabled ? 512 * 2305 : 0));
+        CHECK(!Drafter::planned_lineage(127, 2048, true).stash);
+        const auto cli = Drafter::planned_lineage(131072, 2048, false);
+        CHECK(!cli.history && !cli.stash && cli.log == budget.log);
+        std::printf("lineage log=%llu history=%llu stash=%llu total=%llu\n",
+                    (unsigned long long) budget.log, (unsigned long long) budget.history,
+                    (unsigned long long) budget.stash, (unsigned long long) budget.total());
+
+        Drafter main, slot;
+        main.N_ = slot.N_ = 512;
+        main.log_on_ = slot.log_on_ = true;
+        main.cur_.hist.assign(256, 17);
+        main.cur_.writable(0, 512).ok[0] = 1;
+        slot.copy_log_state_from(main);
+        auto parked = main.cur_;
+        main.stash_push(std::move(parked));
+        Drafter::SeenChunks seen;
+        const auto a = main.lineage_bytes(seen), b = slot.lineage_bytes(seen);
+        CHECK(a.log == 256 * (512 + 16*4 + 1));
+        CHECK(a.stash == main.stash_.front().hist.capacity() * sizeof(int32_t));
+        CHECK(b.log == 0 && b.history == slot.cur_.hist.capacity() * sizeof(int32_t));
+        CHECK(seen.size() == 1);
+        slot.cur_.writable(0, 512).ok[0] = 0;
+        main.cur_.writable(0, 512).ok[0] = 0;
+        seen.clear();
+        const auto c = main.lineage_bytes(seen), d = slot.lineage_bytes(seen);
+        CHECK(seen.size() == 3 && c.stash == a.stash + a.log && d.log == a.log);
+        CHECK(c.total() + d.total() == a.total() + b.total() + 2 * a.log);
+        main.stash_budget_ = a.log;
+        main.stash_push(std::move(slot.cur_));
+        CHECK(main.stash_.empty() && main.ring_stats.stash_evictions == 2);
+    }
+};
+}  // namespace strata::core
 
 namespace {
 
@@ -95,9 +151,11 @@ struct TempFileGuard {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    strata::core::Dflash2LineageTest::run();
+    const bool sizing = argc == 2 && std::strcmp(argv[1], "--sizing-only") == 0;
     int n_dev = 0;
-    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) {
+    if (!sizing && (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0)) {
         (void) cudaGetLastError();
         std::printf("dflash2_clear_deferred_test: no device, skipped\n");
         return 77;
@@ -116,6 +174,40 @@ int main() {
     }
 
     std::string err;
+    using Drafter = strata::core::Dflash2Drafter;
+    Drafter::CloneBytes fp32, bf16;
+    CHECK(!Drafter::clone_bytes("", false, 1, fp32, err));
+    CHECK(fp32.device == 0 && fp32.pinned == 0);
+    CHECK(Drafter::clone_bytes(pack_path.string(), false, 1, fp32, err));
+    CHECK(Drafter::clone_bytes(pack_path.string(), true, 1, bf16, err));
+    const auto log = std::getenv("STRATA_DF2_RING_LOG");
+    CHECK(fp32.pinned == 640 + ((log && *log == '0') ? 0 : 8 * (512 + 16 * 4)));
+    CHECK(fp32.pinned == bf16.pinned && fp32.logits == 7 * sizeof(float));
+    CHECK(fp32.deferred == 2048 * 512 * sizeof(float) && fp32.deferred == bf16.deferred);
+    const auto batch = std::getenv("STRATA_DF2_CTX_BATCH");
+    const bool use_batch = !(batch && *batch == '0');
+    const bool use_log = !(log && *log == '0');
+    const uint64_t context = 64 * (4 * (1 + 128 + 512 + 2 * 128) + 512 + 4 * 16) + 4096 + 4 * 64;
+    CHECK(fp32.context_device == (use_batch ? context : 0) +
+          (use_log ? (Drafter::kRing + 8) * (512 + 4 * 16 + 4) : 0));
+    CHECK(fp32.context_pinned == (use_batch && use_log ? 2 * 64 * (512 + 4 * 16) : 0));
+    std::printf("deferred=%llu context_device=%llu context_pinned=%llu\n",
+                (unsigned long long) fp32.deferred, (unsigned long long) fp32.context_device,
+                (unsigned long long) fp32.context_pinned);
+    CHECK(fp32.upload == 512 * 512 / 32 * 18);
+    CHECK(fp32.pack > fp32.upload && fp32.pack == bf16.pack);
+    const auto solo = strata::program::stage_reserve::df2_budget(fp32.pack, fp32.device, fp32.pinned,
+                                                                  fp32.upload, fp32.logits, 0, false);
+    CHECK(solo.main_host == fp32.pinned && solo.main_device == fp32.pack + fp32.device);
+    CHECK(!solo.slot_device && !solo.slot_host);
+    CHECK(fp32.device == bf16.device + 2 * Drafter::kRing * 128 * sizeof(uint16_t));
+    const auto both = strata::program::stage_reserve::sessions(1024, 2, fp32.device + fp32.logits);
+    CHECK(both == 3 * 1024 + 2 * (fp32.device + 7 * sizeof(float)));
+    std::printf("DFlash2 clone FP32=%llu BF16=%llu pinned=%llu logits=%llu upload=%llu two-slot=%lld\n",
+                (unsigned long long) fp32.device, (unsigned long long) bf16.device, (unsigned long long) fp32.pinned,
+                (unsigned long long) fp32.logits, (unsigned long long) fp32.upload, (long long) both);
+    if (sizing) return g_fail ? 1 : 0;
+
     strata::core::Dflash2Drafter src;
     strata::core::Dflash2Drafter dst;
     if (!src.load(pack_path.string(), 0, err)) {
@@ -127,17 +219,24 @@ int main() {
         return 1;
     }
 
+    CHECK(src.vram_bytes() == fp32.pack + dst.vram_bytes());
+    CHECK(dst.vram_bytes() == (strata::kernels::df2_bf16_ring_supported() ? bf16.device : fp32.device));
+
+    CHECK(src.pinned_bytes() == fp32.pinned && dst.pinned_bytes() == fp32.pinned);
+
     // 1. reset() clears held deferred rows.
     CHECK(src.defer_rows(100, 3, err) != nullptr);
     CHECK(src.has_deferred());
     CHECK(src.deferred_hi() == 103);
     src.reset();
+    CHECK(src.pinned_bytes() == fp32.pinned + fp32.deferred);
     CHECK(!src.has_deferred());
     CHECK(src.deferred_hi() == 0);
 
     // 2. copy_state_from() clears destination stale deferred rows.
     CHECK(dst.defer_rows(200, 4, err) != nullptr);
     CHECK(dst.has_deferred());
+    CHECK(dst.pinned_bytes() == fp32.pinned + fp32.deferred);
     CHECK(dst.deferred_hi() == 204);
     CHECK(dst.copy_state_from(src, err));
     CHECK(!dst.has_deferred());

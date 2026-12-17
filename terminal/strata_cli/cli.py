@@ -157,6 +157,8 @@ def parser() -> argparse.ArgumentParser:
                                    help="the component folder (default: STRATA_COMPONENTS_DIR or the per-user folder)")
     components_engine.add_argument("--full", action="store_true", help="hash every file, not only the entrypoint")
     components_engine.add_argument("--output", choices=("human", "json"), default="human")
+    components_kv = components_sp.add_parser("kv-capabilities", help="query the installed Qwen4 GGUF CUDA engine's KV formats and routes")
+    components_kv.add_argument("--output", choices=("human", "json"), default="human")
     from strata_cli import update_cmd
     update_parsers = update_cmd.add_parsers(sp, components_sp)
     from strata_cli import scan_cmd
@@ -210,6 +212,10 @@ def parser() -> argparse.ArgumentParser:
     models_move.add_argument("--plan", action="store_true", help="say what would happen and change nothing")
     models_move.add_argument("--cancel-file", metavar="PATH", help="stop (safely) when this file appears")
     models_move.add_argument("--output", choices=("human", "json", "jsonl"), default="human")
+    from strata_cli import tier_update_cmd
+    tier_update_cmd.add_parser(models_sp)
+    from strata_cli import route_move_cmd
+    route_move_cmd.add_parser(models_sp)
     from strata_cli import drafting_cmd
     drafting_cmd.add_parser(sp)
     from strata_cli import split_cmd
@@ -616,6 +622,12 @@ def _models(a: argparse.Namespace) -> int:
         return _success({"plan": result}, machine=a.output == "json", human=_import_words(result))
     if a.models_command == "move":
         return _models_move(a)
+    if a.models_command == "update":
+        from strata_cli import tier_update_cmd
+        return tier_update_cmd.run(a)
+    if a.models_command == "move-to-main":
+        from strata_cli import route_move_cmd
+        return route_move_cmd.run(a)
     if a.models_command == "remove":
         return _models_remove(a)
     if a.models_command == "reset":
@@ -2184,7 +2196,7 @@ def _components_plan(a: argparse.Namespace) -> int:
 def _components_engine(a: argparse.Namespace) -> int:
     """Which engine package the local component folder offers this PC. Read-only; a missing engine is a notice with a
     non-zero exit (5), never a fetch."""
-    from strata_control import engine_component
+    from strata_control import engine_component, shape_engine
     root = Path(a.components_dir) if a.components_dir else None
     try:
         report = engine_component.status(root, backend=a.backend, full=a.full)
@@ -2205,12 +2217,23 @@ def _components_engine(a: argparse.Namespace) -> int:
     else:
         print(report["notice"], file=sys.stderr)
     for row in report.get("shapes") or []:             # the engines of model shapes, only on a PC that has one (strata_control/shape_engine.py)
-        print(f"engine for {row['shape']}  " + (f"{row['engine']['exe']}  (version {row['engine']['version']})" if row["usable"] else str(row.get("notice"))))
+        print(f"engine for {shape_engine.label(row['shape'])}  " + (f"{row['engine']['exe']}  (version {row['engine']['version']})" if row["usable"] else str(row.get("notice"))))
     notice = engine_component.cached_notice(root)
     if notice:
         print(notice)
     print("nothing was downloaded or changed")
     return code
+
+
+def _components_kv_capabilities(a: argparse.Namespace) -> int:
+    from strata_control import shape_engine
+    try:
+        caps = shape_engine.qwen4_kv_capabilities()
+    except ValueError as exc:
+        return _error(str(exc), 5, a.output == "json")
+    # The app consumes the same versioned JSON that the native engine returns.
+    print(json.dumps(caps, indent=None if a.output == "json" else 2))
+    return 0
 
 
 def _components_backends(a: argparse.Namespace) -> int:
@@ -2308,6 +2331,8 @@ def _run(a: argparse.Namespace) -> int:
             return _components_backends(a)
         if a.command == "components" and a.components_command == "engine":
             return _components_engine(a)
+        if a.command == "components" and a.components_command == "kv-capabilities":
+            return _components_kv_capabilities(a)
         if a.command == "update" or (a.command == "components" and a.components_command in ("update", "rollback", "install-file", "engines", "use", "remove", "add-build")):
             from strata_cli import update_cmd
             return update_cmd.run(a)

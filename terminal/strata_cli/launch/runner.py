@@ -307,25 +307,244 @@ def files_present(cfg: dict) -> list[str]:
     return missing
 
 
+def _legacy_qwen4_kv_args(cfg: dict, s: S.LaunchSettings) -> None:
+    """A saved side flag overrides even a later --kv, so clear both argument layers."""
+    from strata_control import qwen4_family as q4, user_args
+    if not s.kv:
+        return
+    build = q4.build_of_config(cfg)
+    if not q4.is_gguf_build(build):
+        return
+    replaced = {"--k", "--v"}
+    if "--kv" not in s.extra:
+        replaced.add("--kv")
+    for key in ("args", user_args.USER_KEY):
+        if key in cfg:
+            cfg[key] = user_args.flat([g for g in user_args.groups(cfg[key]) if user_args.flag_of(g).split("=")[0] not in replaced])
+    if "--kv" in replaced and q4.kv_flag_wanted(cfg.get("backend")):
+        cfg.setdefault("args", []).extend(["--kv", q4.kv_word(s.kv, build, cfg.get("backend"))[0]])
+
+
 def _extended_kv_args(cfg: dict, s: S.LaunchSettings) -> None:
     """Apply the explicit request only to this launch, after setup and saved overrides."""
     from strata_control import qwen4_family as q4, user_args
+    loop = s.loop == "on" or (s.loop is None and cfg.get(q4.LOOP_CONFIG_KEY))
     try:
-        S.extended_kv_bytes(s)
+        S.extended_kv_bytes(s.copy(loop="on") if loop else s)
     except ValueError as exc:
         raise LaunchError(str(exc), code=2) from None
-    if cfg.get(q4.LOOP_CONFIG_KEY):
-        raise LaunchError("Extended KV cannot run with Loop.", "Use --loop off.", 2)
-    options = ["--max-context", str(s.context), *S.kv_args(s.kv or "int8"), "--kv-resident", "0"]
+    options = ["--max-context", str(s.context), *S.kv_args(s.kv or "int8"), "--kv-resident", str(s.kv_resident or 0)]
     if s.kv_tail is not None:
         options += ["--kv-tail", str(s.kv_tail)]
     if s.kv_kvarn_iters is not None:
         options += ["--kv-kvarn-iters", str(s.kv_kvarn_iters)]
-    replaced = {"--max-context", "--max-ctx", "--kv", "--k", "--v", "--kv-resident", "--kv-tail", "--kv-tail-tokens", "--kv-kvarn-iters"}
+    # A profile turns parallel into --batch at server start. Old engine flags would mask it.
+    cfg["parallel"] = s.parallel or 1
+    replaced = {"--max-context", "--max-ctx", "--kv", "--k", "--v", "--kv-resident", "--kv-tail", "--kv-tail-tokens", "--kv-kvarn-iters",
+                "--batch", "--slots", "--parallel", q4.ENGINE_FILE_FLAGS["loop"], "--loop-file"}
+    if loop:
+        # GGUF Loop uses plain speculation. Serve supplies --spec and the adapter from the config.
+        replaced.update(("--mtp", "--batch-mtp", "--spec", "--spec-min-p"))
     for key in ("args", user_args.USER_KEY):
         if key in cfg:
             cfg[key] = user_args.flat([g for g in user_args.groups(cfg[key]) if user_args.flag_of(g).split("=")[0] not in replaced])
     cfg.setdefault("args", []).extend(options)
+
+
+def _pipeline_number(value, flag: str, low: int, high: int = 2147483647) -> int:
+    """Native integer flags take ASCII digits and must fit a signed int."""
+    if type(value) is int:
+        number = value
+    elif isinstance(value, str) and value.isascii() and value.isdecimal() and len(value.lstrip("0")) <= 10:
+        number = int(value.lstrip("0") or "0")
+    else:
+        number = -1
+    if not low <= number <= high:
+        raise LaunchError(f"--pipeline-windows needs {flag} values from {low} to {high} in ASCII decimal.", code=2)
+    return number
+
+
+def _check_kv_pipeline(s: S.LaunchSettings, cfg: dict | None, options: dict) -> None:
+    """Check explicit CUDA window requests. Setup can still choose cards and fetch MTP."""
+    from strata_control import qwen4_family as q4
+    mode = options["--pipeline-windows"]
+    if mode not in ("1", "2"):
+        raise LaunchError("--pipeline-windows expects 0, 1 or 2.", code=2)
+    if cfg is None:
+        # Advanced "off" values remove flags when the config is built.
+        options = {k: v for k, v in options.items() if v not in ("off", "false", "no", "none")}
+        cards = s.gpus
+        if s.gpu_roles:
+            from strata_control import gpu_roles
+            cards = gpu_roles.engine_order({int(k): v for k, v in s.gpu_roles.items()})
+    else:
+        from serve.server_parts.engines import gpu_list
+        cards = gpu_list(cfg)
+    # No card selection before setup is unresolved. No cards in a finished
+    # config means no split unless an engine --layer-split is present.
+    single = len(cards) < 2 if cards else cfg is not None and "--layer-split" not in options
+    if single or (cards and len(set(cards)) != len(cards)) or "--peer-device" in options:
+        raise LaunchError("--pipeline-windows requires a layer split across distinct GPUs.", code=2)
+    stages = None
+    cuts = options.get("--layer-split")
+    if cfg is not None and cuts is None:
+        from serve.server_parts.engines import layer_split_of, layer_split_value
+        if layer_split_of(cfg):
+            try:
+                cuts = layer_split_value(cfg)
+            except ValueError as exc:
+                raise LaunchError(str(exc), code=2) from None
+    if cuts is not None and cuts != "auto":
+        # The registered extended KV geometry has 40 layers. A cut names
+        # the first layer of the next stage, starting at layer 2.
+        layers = [_pipeline_number(v, "--layer-split", 2, 39) for v in cuts.split(",")]
+        if not layers or any(a >= b for a, b in zip(layers, layers[1:])):
+            raise LaunchError("--pipeline-windows needs strictly increasing --layer-split values.", code=2)
+        stages = 1 + len(layers)
+    if "--split-device" in options:
+        devices = [_pipeline_number(d, "--split-device", 1) for d in options["--split-device"].split(",")]
+        if ((cards and max(devices) >= len(cards)) or len(devices) != len(set(devices))
+                or (stages and stages != 1 + len(devices))):
+            raise LaunchError("--pipeline-windows requires each stage on its own GPU.", code=2)
+        stages = 1 + len(devices)
+    stages = stages or len(cards or [])
+    if stages > 8:  # SplitDrive::kMax includes the first device.
+        raise LaunchError("--pipeline-windows supports at most 8 stages.", code=2)
+    if cards and stages > len(cards):
+        raise LaunchError("--pipeline-windows requires each stage on its own GPU.", code=2)
+    if mode == "1" and stages > 2:
+        raise LaunchError("--pipeline-windows 1 requires exactly two stages.", "Use --pipeline-windows 2 for more stages.", 2)
+    if stages > 2 and options.get("--adapt-async", "0") != "0":
+        raise LaunchError("--pipeline-windows does not support --adapt-async on three or more stages.", code=2)
+    if any(options.get(f"--expert-cache-device{i}", "0") != "0" for i in (1, 2, 3)):
+        raise LaunchError("--pipeline-windows does not support helper caches.", code=2)
+
+    # Native --draft auto keeps MTP available on a split. DFlash2 alone
+    # cannot draft the next window while the previous one is still running.
+    for flag, choices in (("--draft", ("mtp", "auto")), ("--draft-fallback", ("mtp", "none")),
+                          ("--draft-tap", ("output", "block-input", "block_input", "block")),
+                          ("--mtp-hnorm", ("pooled", "stream")), ("--mtp-q4", ("all", "proj", "head"))):
+        if flag in options and options[flag] not in choices:
+            raise LaunchError(f"--pipeline-windows requires {flag} to be one of {', '.join(choices)}.", code=2)
+    if options.get("--draft") == "auto" and options.get("--draft-fallback") == "none":
+        raise LaunchError("--draft auto requires MTP. Remove --draft-fallback none.", code=2)
+
+    # Serve replaces the GGUF pack's plain --spec with the sidecar's K and
+    # drops the draft layer entirely if its runtime files have disappeared.
+    # The split handoff always clamps to kVerifyNarrowT, even with an
+    # explicit --lookup-max-t on a build that supports wider solo windows.
+    # Check syntax immediately. Only the resolved config tells us which K reaches the engine.
+    spec = _pipeline_number(options["--spec"], "--spec", 0) if "--spec" in options else None
+    if cfg is None:
+        disabled = s.mtp == "off" or (s.mtp is None and s.drafting in ("off", "dflash2"))
+    else:
+        from serve.qwen4_kind import draft_layer_off
+        sidecar = cfg.get(q4.MTP_CONFIG_KEY)
+        disabled = draft_layer_off(cfg)
+        if sidecar:
+            k = cfg.get(q4.MTP_SPEC_CONFIG_KEY)
+            spec = k if type(k) is int and k != 0 else q4.GGUF_SPEC_DEFAULT_K
+            disabled = disabled or bool(q4.mtp_files_missing(sidecar, gguf=True))
+        else:
+            disabled = disabled or cfg.get("drafting") == "off" or not options.get("--mtp") or spec is None
+        if spec is not None:
+            _pipeline_number(spec, "--spec", 2, 8)
+    if disabled:
+        raise LaunchError("--pipeline-windows requires the MTP drafter with --spec 2 or higher.", code=2)
+
+
+def _check_kv_route(caps: dict, s: S.LaunchSettings, cfg: dict | None = None, *, parallel: int | None = None) -> None:
+    """A format-only v1 engine supports the original resident, single-request path.
+    For new combinations, one route must cover every requested feature together."""
+    from strata_control import qwen4_family, user_args
+    kv = s.kv or "int8"
+    sides = S.kvarn_sides(kv)
+    if any(side not in caps["formats"] for side in (sides or (kv,))):
+        raise LaunchError(f"This engine did not advertise extended KV support for {kv}.", code=2)
+    pair = f"{sides[0][-1]}/{sides[1][-1]}" if sides and sides[0] != sides[1] else None
+    if pair and (not isinstance(caps.get("pairs"), list) or pair not in caps["pairs"]):
+        raise LaunchError(f"This engine did not advertise KVarN pair {pair}.", code=2)
+    required = []
+    if S.kv_streaming(s):
+        if "STRATA_KV_MAIN_OFF" in os.environ or (cfg is not None and "STRATA_KV_MAIN_OFF" in (cfg.get("env") or {})):
+            raise LaunchError("STRATA_KV_MAIN_OFF disables the requested KV streaming window.", code=2)
+        required.append("streaming")
+    slots = parallel if parallel is not None else ((cfg or {}).get("parallel") or s.parallel or 1)
+    if slots > 1:
+        required.append("batch")
+    if cfg is None:
+        options = s.extra
+        split = len(s.gpus or []) > 1 and "--peer-device" not in options
+        mtp = s.mtp == "on" or (s.mtp is None and s.drafting == "mtp")
+        loop = s.loop == "on"
+    else:
+        from serve.server_parts.engines import layer_split_of
+        argv = user_args.merge(cfg["args"], cfg.get(user_args.USER_KEY))
+        # Validate each group before _pairs collapses duplicate flags. Native
+        # next() would consume the following flag as a missing value.
+        valued = {"--mtp", "--spec", "--spec-min-p", "--pipeline-windows", "--layer-split", "--split-device",
+                  "--peer-device", "--adapt-async", "--expert-cache-device1", "--expert-cache-device2",
+                  "--expert-cache-device3", "--draft", "--lookup-max-t", "--mtp-max-t", "--suffix-draft"}
+        if sides and "--pipeline-windows" in argv:
+            from strata_control import drafting
+            for flags in (drafting.DRAFT_FLAGS, drafting.MTP_ONLY_FLAGS):
+                valued.update(flag for flag, takes_value in flags.items() if takes_value)
+            valued.update(("--spec-oracle", "--spec-corrupt", "--spec-follow",
+                           "--lookup-sizes", "--lookup-chain", "--lookup-chain-min"))
+        seen = set()
+        for group in user_args.groups(argv):
+            flag = user_args.flag_of(group)
+            if flag in valued:
+                if len(group) != 2 or not group[1].strip():
+                    raise LaunchError(f"{flag} requires exactly one value.", code=2)
+                if flag in seen:
+                    raise LaunchError(f"Duplicate {flag} in the engine command.", code=2)
+                seen.add(flag)
+        options = _pairs(argv)
+        split = layer_split_of(cfg)
+        mtp = bool(cfg.get(qwen4_family.MTP_CONFIG_KEY))
+        if mtp and "--mtp" in options:
+            raise LaunchError("The Qwen4 sidecar already supplies --mtp.", "Remove --mtp from the saved engine arguments.", 2)
+        loop = cfg.get(qwen4_family.LOOP_CONFIG_KEY)
+        if (loop or s.loop == "on") and not (loop and Path(str(loop)).is_file()):
+            raise LaunchError("The Qwen4 Loop adapter is missing.", "Install the adapter or use --loop off.", 2)
+    # Native generate consumes two argv tokens per valued option. An inline
+    # spelling in the saved config is an unknown flag, even if we can parse it.
+    for key in options:
+        if key.startswith("--") and "=" in key:
+            flag = key.partition("=")[0]
+            feature = "Loop" if loop else "Extended KV"
+            raise LaunchError(f"{feature} requires separate {flag} and value arguments in the saved engine command.", code=2)
+    if options.get("--pipeline-windows", "0") not in ("0", "off", "false", "no", "none"):
+        required.append("pipeline_windows")
+    if loop:
+        if slots > 1 or "pipeline_windows" in required or any(k in options for k in ("--batch", "--parallel", "--slots")):
+            raise LaunchError("Loop requires one request at a time without batch slots or pipelined windows.", code=2)
+        if sides:
+            required.append("loop")
+        elif s.kv_tail:
+            raise LaunchError("Loop with a positive KV tail requires KVarN.", code=2)
+    if not required and not pair:
+        return
+    if "pipeline_windows" in required and sides:
+        _check_kv_pipeline(s, cfg, options)
+        split = mtp = True  # both are mandatory on the same route even before setup resolves Auto
+    if split or "--layer-split" in options:
+        required.append("split")
+    if not loop and (mtp or "--mtp" in options or "--batch-mtp" in options):
+        required.append("mtp")
+    # Early matrix engines advertised pairs without routes for plain resident use.
+    if not required and "routes" not in caps:
+        return
+    routes = caps.get("routes")
+    if not sides or not isinstance(routes, list) or not any(
+            isinstance(row, dict) and isinstance(row.get("formats"), list) and all(side in row["formats"] for side in sides)
+            and (not pair or "pairs" not in row or (isinstance(row["pairs"], list) and pair in row["pairs"]))
+            and all(row.get(feature) is True for feature in required) for row in routes):
+        features = ", ".join(required) or "both cache formats"
+        raise LaunchError(f"This engine did not advertise {kv} with {features} together.",
+                          "Use --loop off or install a Loop-compatible engine." if loop else
+                          "Use one request at a time with --kv-resident 0 and no pipelined windows, or install a compatible engine.", 2)
 
 
 def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
@@ -376,6 +595,8 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
         cfg["args"] = args
         if S.extended_kv(s):
             _extended_kv_args(cfg, s)
+        elif s.family == S.QWEN4_FAMILY or str(cfg.get("arch") or "").lower() == "qwen4exp_q4_lite":
+            _legacy_qwen4_kv_args(cfg, s)
         return cfg
     if s.context:
         put("--context" if cfg.get("arch") == "hy4-flash" else "--max-context", str(int(s.context)))
@@ -556,6 +777,8 @@ def fit_parallel_for(catalog, s: S.LaunchSettings, vram_gb: float | None, backen
     engine refuses to start when the slots' sessions do not fit (#5239: 3 slots planned at 128K on a 24 GB card, 5.56 GiB each, the start
     failed after the download): there setup's own rule for that model and context decides (own_path_parallel_recommend; 0 = one at a time),
     never more than the table's number."""
+    if S.extended_kv(s):
+        return 1                                             # the generic VRAM table has no KVarN or exact ring budget
     table = S.fit_parallel(vram_gb)
     if s.family == "qwen4-35b-a3b":
         if str(backend or "").lower() == "sycl":
@@ -986,8 +1209,10 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
             cfg.update(qwen4_family.effort_keys(effort))                  # the level, the plain switch beside it and the word that says the switch is this launch's own (serve/qwen4_kind.py _config_level)
         cfg.pop("mtp", None)
         q4_build = qwen4_family.build_of_model_name(cfg.get("model_name")) or qwen4_family.build_of_file(qwen4_family.model_arg(cfg.get("args")))
+        if q4_build is None and S.extended_kv(s):
+            q4_build = qwen4_family.build_of_config(cfg)       # a custom GGUF can have an arbitrary file and display name
         asked_mtp = s.mtp or {"off": "off", "mtp": "on"}.get(str(s.drafting or ""))       # `--drafting off|mtp` (the Docker image's DRAFTING, the launcher's drafter choice) is the same question for Qwen4: its drafter IS the MTP layer, so off clears the key and the mode word too (it used to leave the stale sidecar key to start `--mtp ... --spec 3`)
-        mtp_word = asked_mtp if qwen4_family.mtp_ready(q4_build, cfg.get("backend")) else "off"       # a .strata build on the standalone host: the engine takes no MTP yet, so no key (STRATA_BUILD_FLAG_READY); on a Mac it does
+        mtp_word = asked_mtp if qwen4_family.mtp_ready(qwen4_family.build_of_config(cfg), cfg.get("backend")) else "off"       # a .strata build on the standalone host: the engine takes no MTP yet, so no key (STRATA_BUILD_FLAG_READY); on a Mac it does
         if mtp_word == "off":
             cfg.pop(qwen4_family.MTP_CONFIG_KEY, None)
             cfg.pop(qwen4_family.MTP_MODE_KEY, None)
@@ -1056,6 +1281,8 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
                 or cfg.get("arch") != q4.ARCH or not q4.is_gguf_build(q4.build_of_config(cfg))):
             raise LaunchError("Extended KV requires the installed CUDA Qwen4 GGUF engine.", code=2)
         _extended_kv_args(cfg, s)
+    elif is_qwen4:
+        _legacy_qwen4_kv_args(cfg, s)
     return cfg
 
 
@@ -1519,36 +1746,21 @@ class Runner:
 
     def check_extended_kv_engine(self) -> None:
         """A released engine can have the same version but no extended cache kernels."""
-        from strata_control import engine_component as ec, qwen4_family as q4, shape_engine
+        from strata_control import shape_engine
         try:
             S.extended_kv_bytes(self.s)
         except ValueError as exc:
             raise LaunchError(str(exc), code=2) from None
-        root = Path(self.components_dir) if self.components_dir else None
         try:
-            engine = shape_engine.find(q4.SHAPE, root, full=True)
-            if engine.backend != "cuda":
-                raise LaunchError("Extended KV requires the CUDA Qwen4 GGUF engine.", code=2)
-            exe = engine.exe.resolve()
-            env = os.environ.copy()
-            key = "PATH" if WINDOWS else "LD_LIBRARY_PATH"
-            env[key] = os.pathsep.join(ec.package_lib_dirs(exe.parent) + ([env[key]] if env.get(key) else []))
-            result = subprocess.run([str(exe), "--kv-capabilities"], cwd=exe.parent, env=env, timeout=10,
-                                    text=True, errors="replace", capture_output=True, check=True)
-            caps = json.loads(result.stdout)
-        except (ec.EngineMissing, OSError, subprocess.SubprocessError, ValueError):
-            raise LaunchError("Could not verify extended KV support.",
-                              "Install a Qwen4 GGUF CUDA engine with --kv-capabilities support.", 2) from None
-        kv = self.s.kv or "int8"
-        sides = S.kvarn_sides(kv)
-        if (not isinstance(caps, dict) or caps.get("version") != 1
-                or not isinstance(caps.get("formats"), list) or any(side not in caps["formats"] for side in (sides or (kv,)))):
-            raise LaunchError(f"This engine did not advertise extended KV support for {kv}.", code=2)
-        if sides and sides[0] != sides[1]:
-            pair = f"{sides[0][-1]}/{sides[1][-1]}"
-            if not isinstance(caps.get("pairs"), list) or pair not in caps["pairs"]:
-                raise LaunchError(f"This engine did not advertise KVarN pair {pair}.", code=2)
-        self.emit("engine", f"Installed Qwen4 CUDA engine supports {kv}.", 100)
+            caps = shape_engine.qwen4_kv_capabilities(Path(self.components_dir) if self.components_dir else None)
+        except ValueError as exc:
+            sides = S.kvarn_sides(self.s.kv)
+            if sides and sides[0] != sides[1]:
+                raise LaunchError(f"Cannot verify KVarN pair {sides[0][-1]}/{sides[1][-1]}. {exc}", code=2) from None
+            raise LaunchError(str(exc), code=2) from None
+        _check_kv_route(caps, self.s)
+        self._extended_kv_caps = caps
+        self.emit("engine", f"Installed Qwen4 CUDA engine supports {self.s.kv or 'int8'}.", 100)
 
     def ensure_shape_engine(self, shape: str) -> None:
         """Step 1 for a model of its own shape: the engine of that shape is installed (and the feed's newer one fetched), next to the Strata engine, which is not touched."""
@@ -1572,7 +1784,7 @@ class Runner:
         from strata_control import qwen4_family
         if self.is_qwen4() and getattr(self.s, "model", None) in qwen4_family.BUILDS:       # a .strata build on NVIDIA / AMD needs the second program of the component: an older package has only `strata`
             # (a Mac runs the .strata tiers on `strata` through the converted file: no second program, so no line there)
-            if qwen4_family.uses_standalone_host(self.s.model, self.loop_backend() or ("metal" if sys.platform == "darwin" else None)) and qwen4_family.engine_has_program(root) is False:
+            if qwen4_family.tier_engine_ready(self.s.model, self.loop_backend() or ("metal" if sys.platform == "darwin" else None), root) is False:
                 self.emit("engine", shape_engine.needs_newer_words(shape, title), 100, level="warn")
 
     def needed_engine(self) -> tuple[int, ...] | None:
@@ -1742,6 +1954,12 @@ class Runner:
             mtp_word = "on"                                  # a drafter chosen again after Off: the "mtp": false that Off's "--mtp off" left goes (REAL-USE-1)
         if self.is_ling32() or self.is_qwen4():              # Ling-3.2-Air and Qwen4-35B-A3B: --mtp on|off is the sidecar (serve's own key, not Flash-Next's draft layer), whatever the drafting word says
             mtp_word = s.mtp
+            if self.is_qwen4() and mtp_word is None and (layer_fetch or self.qwen4_first_install()):
+                # Qwen4's drafter IS its MTP layer, so at a FIRST install `--drafting off|mtp` (the Docker image's DRAFTING, the launcher's drafter choice) is setup's --mtp
+                # question, the same mapping derive_config uses for the run config. Without it setup got no word, read "auto", and a model whose main files were already on
+                # the disk deferred the draft layer: the start said "Drafting: MTP" and ran with no drafter. An installed model is left alone here (a named layer that is
+                # gone is mac_qwen4_layer_needed's case below; one that is present must not send setup a new word, or every start would run setup again).
+                mtp_word = "on" if layer_fetch else {"off": "off", "mtp": "on", "on": "on"}.get(str(s.drafting or "").strip().lower())
             if self.is_qwen4() and self.mac_qwen4_layer_needed():
                 mtp_word = "on"                              # a UD build on a Mac whose Metal draft layer was named: setup fetches MTP.strata and converts it
         if self.is_qwen4() and s.ple:
@@ -1765,6 +1983,8 @@ class Runner:
                 args += ["--gguf-dir", str(p)]                # a custom build names its one file (the folder may hold the official build too)
             else:
                 args += ["--gguf-dir", str(p if p.is_dir() else p.parent)]
+        elif self.is_qwen4():
+            args += self.installed_gguf_args(model)
         if s.custom_label:                                # the person's own files, named: setup writes a run config of its own (strata-<family>custom-<name>.json), never the official one
             args += ["--custom-label", s.custom_label]
         if self.feed:                                     # --feed / STRATA_UPDATE_FEED: setup reads the signed feed from there too
@@ -1777,7 +1997,7 @@ class Runner:
             args += self.installed_card_args()
         if sys.platform == "darwin":
             # a Mac's setup (Control mode, strata_control/mac_fit.py) takes fewer options (no --kv, --gpu, speed projection)
-            keep = {"--yes", "--no-start", "--family", "--model", "--context", "--vision", "--data-dir", "--gguf-dir", "--move-data",
+            keep = {"--yes", "--no-start", "--family", "--model", "--context", "--vision", "--data-dir", "--gguf-dir", "--gguf-file", "--move-data",
                     "--set-default-data-dir", "--feed", "--drafter", "--mtp", "--draft-vocab", "--custom-label"}     # --drafter / --mtp: setup.py's Mac step fetches the draft layer only where the
                                                                                   # start runs the MTP, and not after a Drafting Off (`--mtp off`)
             flags = ("--yes", "--no-start", "--move-data", "--set-default-data-dir")
@@ -1792,6 +2012,30 @@ class Runner:
                     i += 2 if i + 1 < len(args) and not args[i + 1].startswith("--") else 1
             args = out
         return args
+
+    def installed_gguf_args(self, model: str | None) -> list[str]:
+        """A Qwen4 GGUF install can keep the prepared view and pack in Strata's data folder while the original shards live elsewhere.
+        When setup runs again, give it the source folder and file names it recorded, just as on the first install."""
+        from strata_control import qwen4_family
+        if not qwen4_family.is_gguf_build(model):
+            return []
+        try:
+            path = self.catalog.installed_config(self.catalog.tag_of(self.s.family, model, self.s.custom_id))
+            if path is None or not self.installed_serves_request(path):
+                return []
+            cfg = read_config(path)
+            folder = cfg.get("own_gguf_dir")
+            if not isinstance(folder, str) or not folder or not Path(folder).is_dir() or qwen4_family.build_of_config(cfg) != model:
+                return []
+            args = ["--gguf-dir", folder]
+            files = cfg.get("own_gguf_files")
+            if isinstance(files, dict):
+                for role in ("shard1", "shard2", "mmproj", "mtp"):
+                    if isinstance(files.get(role), str) and files[role]:
+                        args += ["--gguf-file", f"{role}={files[role]}"]
+            return args
+        except (OSError, ValueError, TypeError, AttributeError, KeyError):
+            return []
 
     def installed_card_args(self) -> list[str]:
         """--gpu-roles / --gpus of the installed config when the launch names no cards itself. A change of context or pictures runs setup again;
@@ -1823,6 +2067,14 @@ class Runner:
             return None, None
         desc = self.catalog.strata.describe_config(path)
         return path, desc
+
+    def qwen4_first_install(self) -> bool:
+        """No run config of this Qwen4 model yet: the start that follows is its first install (setup decides what to fetch and build from the words it is given)."""
+        s = self.s
+        try:
+            return self.catalog.installed_config(self.catalog.tag_of(s.family, s.model, getattr(s, "custom_id", None))) is None
+        except Exception:                                    # noqa: BLE001 - an unreadable catalog is setup's to report; nothing changes here
+            return False
 
     def mac_qwen4_layer_needed(self, path: Path | None = None) -> bool:
         """A UD GGUF build (any backend) whose person NAMED the draft layer (`--mtp on`, `--drafting mtp|on`) while the installed model has none for this backend (no key; on CUDA / HIP its mtp-rt / dense.bin is
@@ -2094,7 +2346,7 @@ class Runner:
             raise LaunchError("No model was chosen.", "Choose a model, or use --model NAME (strata launch --help lists them).", 2)
         path, desc = self.installed_state()
         if path is not None and desc is not None and desc_matches(desc, s) and not files_present(read_config(path)) and not self.layer_back(path) \
-                and not getattr(self, "_layer_fetch", False):
+                and not getattr(self, "_layer_fetch", False) and not getattr(self, "_qwen4_mtp_repair", False):     # (the draft-layer repair runs setup again: repair_qwen4_mtp)
             if self.installed_serves_request(path):
                 self.refresh_old_drafter(path)
                 self.emit("model", f"{s.family} {s.model} is already installed with these choices.", 100)
@@ -2435,10 +2687,29 @@ class Runner:
             from strata_cli.launch import custom
             cfg.update(custom.run_config_keys(s, model_dir))
         adopt.write(path, cfg)
+        self.move_adopted_tier(path, cfg, backend)
         self.notices.append("The downloader built into this Terminal sets up NVIDIA and AMD cards only (Intel Arc cards have a separate installer), so Strata wrote the "
                             f"run settings itself from the prepared model files already on this computer ({path.name}). No model files were downloaded.")
         self.emit("model", f"Used your prepared model files and wrote the run settings ({path.name}); this card is not one the built-in downloader sets up.", 100, level="warn")
         return path
+
+    def move_adopted_tier(self, path: Path, cfg: dict, backend: str | None) -> None:
+        """One engine (owner, 2026-12-14): a Qwen4 .strata tier adopted from the person's own folder is written in the shape of the standalone host (adopt.plan), and only AMD has that host.  On NVIDIA and Intel the config
+        is converted to the main `strata` route right here (the same one-time move as `strata models move-to-main`, nothing downloaded), so the start that follows runs on the engine the package has.  A move that does
+        not happen (short disk, no tokenizer) is said in one line and leaves the config as it is."""
+        from strata_control import qwen4_family
+        try:
+            if self.s.family != qwen4_family.FAMILY or qwen4_family.has_q4lite(backend) or str(backend or "").lower() == "metal":
+                return
+            if qwen4_family.program_of(cfg.get("exe")) != qwen4_family.STRATA_PROGRAM:
+                return
+            from strata_cli import route_move_cmd
+            self.emit("model", "Preparing your Qwen4-35B-A3B files for the engine (one time) ...", 100)
+            got = route_move_cmd.run_move(path, lambda ev: self.emit("model", str(ev.get("text") or ev.get("step") or ""), 100) if ev.get("text") else None)
+            if not got.get("moved"):
+                self.emit("model", str(got.get("note") or "The model could not be prepared for the engine."), 100, level="warn")
+        except Exception as e:                                # noqa: BLE001 - the adoption itself worked; the start says what is missing
+            self.emit("model", f"The model could not be prepared for the engine ({e}).", 100, level="warn")
 
     def check_own_files(self) -> None:
         """The person's own model files, looked at once: a path that is not there or holds no model is said in plain words first, and the
@@ -2793,6 +3064,8 @@ class Runner:
         self.say_remembered_cards(base)
         self.apply_four_card(cfg)
         self.apply_split_engine(cfg)
+        if S.extended_kv(self.s):
+            _check_kv_route(self._extended_kv_caps, self.s, cfg)
         wait = self.start_wait()
         if wait > 600 and not cfg.get("engine_ready_s"):     # the server's own wait for the engine (900 s) must not end before the start's
             cfg["engine_ready_s"] = wait + 60
@@ -2889,7 +3162,10 @@ class Runner:
     def ensure_profile(self, config: Path) -> None:
         from strata_control import profiles
         name = self.profile
-        parallel = self.s.parallel if self.s.parallel else (getattr(self, "four_card_parallel", None) or self.catalog_parallel(config))
+        if S.extended_kv(self.s):
+            parallel = self.s.parallel or 1
+        else:
+            parallel = self.s.parallel if self.s.parallel else (getattr(self, "four_card_parallel", None) or self.catalog_parallel(config))
         if self.is_hy4() or self.is_ling32():
             parallel = None                                  # one request at a time (the engine has no slots)
         if self.is_qwen4():
@@ -2922,6 +3198,28 @@ class Runner:
                                     f"To change it, run: strata profile set {name} {key}=<value>", level="warn")
             want[key] = saved[key]
         keep = profiles.hand_set_keys(cur)
+        if S.extended_kv(self.s):
+            cfg = read_config(config)
+            if "parallel" in keep:
+                _check_kv_route(self._extended_kv_caps, self.s, cfg, parallel=want["parallel"])
+            if S.kvarn_sides(self.s.kv):
+                from serve.qwen4_kind import draft_layer_off
+                from serve.server_parts.engines import layer_split_of, layer_split_value
+                from strata_control import qwen4_family as q4, user_args
+                slots = want.get("parallel", cfg.get("parallel", 1))
+                env = cfg.get("env") or {}
+                options = _pairs(user_args.merge(cfg["args"], cfg.get(user_args.USER_KEY)))
+                if layer_split_of(cfg):
+                    try:
+                        options["--layer-split"] = layer_split_value(cfg)
+                    except ValueError as exc:
+                        raise LaunchError(str(exc), code=2) from exc
+                else:
+                    options.setdefault("--layer-split", "")
+                mtp = bool(cfg.get(q4.MTP_CONFIG_KEY) or "--mtp" in options) and not draft_layer_off(cfg)
+                if mtp and cfg.get(q4.MTP_CONFIG_KEY):
+                    options["--spec"] = cfg.get(q4.MTP_SPEC_CONFIG_KEY) or q4.GGUF_SPEC_DEFAULT_K
+                self.emit("config", S.kvarn_memory(self.s, parallel=slots, env=env, options=options, mtp=mtp))
         if saved != want or cur.get("hand_set", []) != keep:
             proposed = {k: v for k, v in cur.items() if k != "hand_set"}
             proposed["overrides"] = want
@@ -3859,7 +4157,7 @@ class Runner:
         lines, then the start decides again. Offline (setup goes on without the layer) or a server that does not answer: the start goes on without, with
         the start's own line. Never stops the launch."""
         if self.is_native_strata_family():                   # no MTP layer to fetch: drafter is embedded in the .strata file
-            return base_path
+            return self.repair_qwen4_mtp(base_path) if self.is_qwen4() else base_path
         from strata_control import drafting
         try:
             cfg = read_config(base_path)
@@ -3881,6 +4179,37 @@ class Runner:
             return base_path
         finally:
             self._layer_fetch = False
+
+    def repair_qwen4_mtp(self, base_path: Path) -> Path:
+        """0.2.32, the owner's "Auto-repair on Load": a Qwen4 .strata tier on the main engine whose draft layer is missing while Drafting Auto means the MTP on this card
+        (strata_control/qwen4_mtp_repair.needed) runs setup again with Drafting still Auto; setup fetches the pinned layer, checks it, converts it and writes the run config's
+        draft-layer keys (install_qwen4_main, qwen4_main_repairs_drafter).  It never stops the start: offline, no room or an error leave the model starting without it."""
+        from strata_control import drafting, qwen4_mtp_repair
+        try:
+            cfg = read_config(base_path)
+            want = self.drafting_inputs(cfg)
+            vram = drafting.card_vram_mib(cfg, want.get("backend"), want.get("archs"))
+            if not qwen4_mtp_repair.needed(cfg, vram_gib=(float(vram) / 1024.0) if vram else None):
+                return base_path
+        except Exception:                                    # noqa: BLE001 - a question asked early is never a reason to stop a launch
+            return base_path
+        self.emit("model", qwen4_mtp_repair.repair_line(cfg), None)
+        self._qwen4_mtp_repair = True
+        try:
+            got = self.ensure_model()
+        except Cancelled:
+            raise
+        except LaunchError:                                  # the layer could not be had: the start goes on without it and says so
+            self.emit("model", qwen4_mtp_repair.FAILED_LINE, None, level="warn")
+            return base_path
+        finally:
+            self._qwen4_mtp_repair = False
+        try:
+            if not qwen4_mtp_repair.layer_present(read_config(got)):
+                self.emit("model", qwen4_mtp_repair.FAILED_LINE, None, level="warn")
+        except Exception:                                    # noqa: BLE001
+            pass
+        return got
 
     def note_setup_lines(self, lines: list[str]) -> None:
         """Remember that setup could not fetch the draft layer because this computer is offline: tools/mtp_fetch.py's own line (netpolicy "offline"),

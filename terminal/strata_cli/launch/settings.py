@@ -11,6 +11,7 @@ a value that cannot be run at all (a port that is not a number, an unknown acces
 from __future__ import annotations
 
 import difflib
+import os
 import re
 import sys
 from pathlib import Path
@@ -33,8 +34,9 @@ ACCESS_WORDS = {"local": "This computer only", "lan": "My local network", "addre
 TUNE_MODES = ("quick", "thorough", "skip")
 VISION_MODES = ("off", "on", "gpu", "cpu")
 MTP_MODES = ("on", "off", "auto")             # auto: Ling-3.2-Air and Qwen4-35B-A3B only (the engine decides at start; the default there); the other models take it as nothing said
-#: Qwen4-35B-A3B (strata_control/qwen4_family.py PLE_KINDS; tests/terminal/test_qwen4_launch.py keeps them the same): the PLE n-gram table, Q4 (the default) or Q8_0 (when the RAM holds it)
-PLE_MODES = ("q4", "q8")
+#: Qwen4-35B-A3B (strata_control/qwen4_family.py PLE_KINDS + PLE_CHOICES; tests/terminal/test_qwen4_launch.py keeps them the same): the PLE n-gram table, Q4 (the default) or Q8_0 (when the RAM holds it) for
+#: Compact / Balanced / Ultra; default (the build's own) or bf16 (full precision, 41 GB) for the kquants builds and GSQ-RCO-IQ3_S (qwen4_family.gguf_ple_options)
+PLE_MODES = ("q4", "q8", "default", "bf16")
 #: Qwen4-35B-A3B thinking effort (strata_control/qwen4_family.py EFFORTS; the test keeps them the same): `--effort off|low|high|xhigh`; `--thinking on|off` is the alias (on = high)
 EFFORT_MODES = ("off", "low", "high", "xhigh")
 #: Qwen4-35B-A3B Loop adapter (qwen4_family.LOOP_*): `--loop on|off`, off unless asked
@@ -182,6 +184,7 @@ class LaunchSettings:
     kv: str | None = None                      # None = int8 above 8K, as setup
     kv_tail: int | None = None
     kv_kvarn_iters: int | None = None
+    kv_resident: int | None = None
     vision: str | None = None                  # None = the default (on when the model can read pictures and the engine has the reader), off | on | gpu | cpu
     parallel: int | None = None                # None = fit to the card
     drafting: str | None = None                # None = Auto (recommended): the table in strata_control/drafting.py; mtp | dflash2 | off choose one. Saved in the launch config
@@ -220,7 +223,7 @@ class LaunchSettings:
     def to_dict(self, *, with_key: bool = True) -> dict[str, Any]:
         d = {"schema": SCHEMA, **asdict(self)}
         # Keep the identity of existing presets and already running servers.
-        for key in ("kv_tail", "kv_kvarn_iters"):
+        for key in ("kv_tail", "kv_kvarn_iters", "kv_resident"):
             if d[key] is None:
                 d.pop(key)
         if not with_key:
@@ -401,6 +404,9 @@ def qwen4_parallel_notices(s: LaunchSettings, *, vram_gb: float | None, ram_gb: 
         return out
     build = str(s.model) if str(s.model) in qwen4_family.ALL_BUILDS else qwen4_family.DEFAULT_BUILD
     backend = {"amd": "hip", "apple": "metal"}.get(str(vendor or "").lower(), "cuda")
+    if kvarn_sides(s.kv) and qwen4_family.is_gguf_build(build) and backend == "cuda":
+        return [Notice("warn", f"{n} parallel requests require an installed CUDA engine with KVarN slot support.",
+                       "Each slot needs its own cache. The engine checks available memory at startup.")]
     if not qwen4_family.parallel_offered(build, backend):
         out.append(Notice("warn", f"Qwen4-35B-A3B answers one request at a time here, so --parallel {n} is not used.",
                           "Other requests wait their turn."))
@@ -408,8 +414,9 @@ def qwen4_parallel_notices(s: LaunchSettings, *, vram_gb: float | None, ram_gb: 
     if str(s.loop or "").lower() == "on":
         out.append(Notice("warn", qwen4_family.LOOP_ONE_REQUEST_NOTE, f"--parallel {n} is not used while Loop is on."))
         return out
-    if n > qwen4_family.PARALLEL_MAX:
-        out.append(Notice("warn", f"{n} requests at once is more than this engine runs for Qwen4-35B-A3B: it keeps {qwen4_family.PARALLEL_MAX}.", "The others wait their turn."))
+    top = qwen4_family.MAIN_PARALLEL_MAX if qwen4_family.main_parallel_offered(build, backend) else qwen4_family.PARALLEL_MAX      # the main route's batch window holds eight rows
+    if n > top:
+        out.append(Notice("warn", f"{n} requests at once is more than this engine runs for Qwen4-35B-A3B: it keeps {top}.", "The others wait their turn."))
         return out
     if vram_gb and ram_gb:
         fits = qwen4_fit.max_parallel(build, float(vram_gb), float(ram_gb), int(s.context or qwen4_fit.DEFAULT_CONTEXT), choices=qwen4_family.PARALLEL_CHOICES, backend=backend)
@@ -559,8 +566,31 @@ def kv_args(kv: str) -> list[str]:
 
 def extended_kv(s: LaunchSettings) -> bool:
     kv = getattr(s, "kv", None)
-    return (kv in KVARN_FORMATS or "/" in str(kv) or getattr(s, "kv_tail", None) is not None
-            or getattr(s, "kv_kvarn_iters", None) is not None)
+    if kv in KVARN_FORMATS or "/" in str(kv) or any(getattr(s, k, None) is not None for k in ("kv_tail", "kv_kvarn_iters", "kv_resident")):
+        return True
+    # Advanced overrides cannot bypass the launcher's engine probe.
+    extra = getattr(s, "extra", None) or {}
+    return str(extra.get("--kv", "")).lower() in KVARN_FORMATS or any(
+        k.partition("=")[0] in ("--k", "--v", "--kv-tail", "--kv-tail-tokens", "--kv-kvarn-iters") for k in extra)
+
+
+def kv_streaming(s: LaunchSettings) -> bool:
+    """The requested window. Only the engine knows the final floor and page rounding."""
+    return 0 < (s.kv_resident or 0) < (s.context or 0)
+
+
+def kv_window_env(s: LaunchSettings, env: dict | None = None) -> dict:
+    """Mirror launch overrides. Native presence switches also take effect for '0'."""
+    result = {}
+    for key in ("STRATA_KV_RESIDENT_MIN", "STRATA_KV_MAIN_OFF", "STRATA_KV_RING_OFF",
+                "STRATA_KV_STAGE_OWN", "STRATA_GDN_DEFERRED", "STRATA_BATCH_MTP",
+                "STRATA_PIPED_MTP", "STRATA_PIPED_LOOKUP", "STRATA_SLOT_READ", "STRATA_SLOT_READ_WIDE"):
+        value = (s.extra if env is None else env).get(key)
+        if value is None or (env is None and str(value).lower() in ("off", "unset", "none")):
+            value = os.environ.get(key)
+        if value is not None:
+            result[key] = str(value)
+    return result
 
 
 def extended_kv_bytes(s: LaunchSettings) -> int:
@@ -568,20 +598,132 @@ def extended_kv_bytes(s: LaunchSettings) -> int:
     from strata_control import qwen4_family, qwen4_fit
     if s.family != QWEN4_FAMILY or not qwen4_family.is_gguf_build(s.model):
         raise ValueError("Extended KV requires a Qwen4-35B-A3B GGUF build on CUDA.")
-    if (s.parallel or 1) > 1 or s.loop == "on":
-        raise ValueError("Extended KV requires one request at a time and Loop off.")
     sides = kvarn_sides(s.kv)
+    if s.parallel is not None and (type(s.parallel) is not int or not 1 <= s.parallel <= qwen4_family.PARALLEL_MAX):
+        raise ValueError(f"--parallel requires a number from 1 to {qwen4_family.PARALLEL_MAX}.")
+    if s.loop == "on":
+        if not sides and s.kv_tail:
+            raise ValueError("Loop with a positive KV tail requires KVarN.")
+        if (s.parallel or 1) > 1:
+            raise ValueError(qwen4_family.LOOP_ONE_REQUEST_NOTE)
+    if (s.parallel or 1) > 1 and not sides:
+        raise ValueError("An explicit KV tail without KVarN requires one request at a time.")
+    if s.kv_resident is not None and (not sides or type(s.kv_resident) is not int or not 0 <= s.kv_resident <= qwen4_fit.max_context_for(s.model)):
+        raise ValueError("--kv-resident requires KVarN and a number of cells from zero to the model's maximum context.")
     if s.kv_kvarn_iters is not None and (not sides or s.kv_kvarn_iters not in (8, 16)):
         raise ValueError("--kv-kvarn-iters requires KVarN and a value of 8 or 16.")
     if s.kv_tail is not None and type(s.kv_tail) is not int:
         raise ValueError("--kv-tail requires an integer.")
     if not sides and s.kv not in (None, "int8", "fp8", "q4_0", "k8v4"):
         raise ValueError("Use --kv int8, fp8, q4_0, k8v4 or kvarn2 through kvarn8 with --kv-tail.")
-    if not s.context or s.context > qwen4_fit.max_context_for(s.model):
+    if type(s.context) is not int or not 0 < s.context <= qwen4_fit.max_context_for(s.model):
         raise ValueError("Extended KV requires a context within the model's supported range.")
-    if any(k in s.extra for k in ("--kv", "--k", "--v", "--kv-tail", "--kv-tail-tokens", "--kv-kvarn-iters", "--kv-resident", "--max-context")):
-        raise ValueError("Use the launch memory and context options without duplicate --set overrides.")
-    return qwen4_fit.kv_cache_bytes(s.context, s.kv or "int8", s.kv_tail)
+    if any(k.split("=")[0] in qwen4_family.ALL_LOOP_FLAGS for k in s.extra):
+        raise ValueError("Use --loop on or --loop off instead of a Loop flag in --set.")
+    if any(k.split("=")[0] in ("--kv", "--k", "--v", "--kv-tail", "--kv-tail-tokens", "--kv-kvarn-iters", "--kv-resident",
+                             "--max-context", "--max-ctx", "--batch", "--slots", "--parallel") for k in s.extra):
+        raise ValueError("Use the launch memory, context and parallel options without duplicate --set overrides.")
+    return qwen4_fit.kv_cache_bytes(s.context, s.kv or "int8", s.kv_tail,
+                                    resident=s.kv_resident or 0, env=kv_window_env(s))
+
+
+def _kvarn_working_memory(s, batch, window, options, mtp):
+    """Size an explicit CUDA layout. Automatic cuts and runtime peaks need engine telemetry."""
+    from strata_control import qwen4_family, qwen4_fit
+
+    def enabled(key):
+        return window.get(key, "")[:1] not in ("", "0")
+
+    cuts = options.get("--layer-split", "" if s.gpus and len(s.gpus) == 1 else "auto")
+    if (s.loop == "on" or options.get("--draft") in ("dflash2", "auto")
+            or options.get("--pipeline-windows", "0") != "0"):
+        return " Extra model and pipeline memory depends on the selected engine route."
+    try:
+        prefill = int(options.get("--prefill", 4096))
+        mtp_window = int(options.get("--mtp-window", 32768))
+        spec = int(options.get("--spec", qwen4_family.GGUF_SPEC_DEFAULT_K if mtp else 2))
+        if int(options.get("--suffix-draft", 3)) > 0 and spec >= 2 and not int(options.get("--mtp-max-t", 0)):
+            spec = min(spec + 2, 8)
+        if not 1 <= spec <= 8 or mtp_window < 0 or prefill < 0:
+            raise ValueError
+    except (ValueError, TypeError):
+        return " Draft and scratch estimates need the effective prefill and verification widths."
+    requested = options.get("--batch-mtp") not in (None, "off", "false", "no", "none") or enabled("STRATA_BATCH_MTP")
+    slot_mtp = batch and requested and mtp and spec >= 2
+    try:
+        bounds = [0] + ([int(v) for v in str(cuts).split(",")] if cuts else []) + [40]
+        groups = int(options.get("--batch-groups", "auto")) if cuts and batch else 1
+        if any(lo >= hi for lo, hi in zip(bounds, bounds[1:])) or groups < 1 or (groups > 1 and (
+                len(bounds) == 2 or not batch or batch % groups)):
+            raise ValueError
+    except (ValueError, TypeError):
+        bounds = []  # Auto placement or unresolved batch groups
+        groups = 1
+    piped = slot_mtp and groups > 1 and enabled("STRATA_PIPED_MTP")
+    if groups > 1 and not piped:
+        slot_mtp = False
+    wide = piped and enabled("STRATA_SLOT_READ") and enabled("STRATA_SLOT_READ_WIDE")
+    group_rows = 0
+    if piped:
+        proposals = window["STRATA_PIPED_MTP"]
+        per_slot = 1 + min(spec - 1, max(1, int(proposals) if proposals.isdecimal() and len(proposals) < 10 else 1))
+        if enabled("STRATA_PIPED_LOOKUP"):
+            per_slot = max(per_slot, min(spec, 8 // (batch // groups)))
+        group_rows = max(8 if wide else 0, per_slot * (batch // groups))
+    widths = (spec,) if mtp else ()
+    if slot_mtp:
+        widths += (8 if wide else spec,) * batch
+    max_t = 8 if slot_mtp and not piped else max(spec, min(8, batch), min(8, group_rows))
+    mib = 1 << 20
+    text = ""
+    # Without cuts we can still size the requested draft backing. Do not
+    # present the one-stage calculation as a per-device estimate.
+    ranges = list(zip(bounds, bounds[1:])) or [(0, 40)]
+    for lo, hi in ranges:
+        stage = qwen4_fit.kvarn_stage_bytes(
+            s.context, s.kv, s.kv_tail, resident=s.kv_resident or 0, layer_lo=lo, layer_hi=hi,
+            batch=batch, batch_groups=groups, batch_max_t=max_t, piped_group_rows=group_rows,
+            draft_rows=widths if hi == 40 else (), mtp_window=mtp_window, prefill_rows=prefill, env=window)
+        if bounds:
+            text += (f" Layers {lo}–{hi - 1} including fixed scratch use about {stage['known_device'] / mib:,.1f} MiB"
+                     f" on GPU and {stage['known_pinned'] / mib:,.1f} MiB pinned.")
+        if hi == 40 and widths:
+            draft_label = "1 requested MTP drafter" if len(widths) == 1 else f"{len(widths)} requested MTP drafters"
+            text += (f" Allow for {draft_label} with {stage['draft'] / mib:,.2f} MiB of GPU cache"
+                     f" and {stage['draft_backing'] / mib:,.2f} MiB of pinned backing before any pin fallback.")
+    if not bounds:
+        text += " Automatic placement leaves per-stage totals and active slot drafts unknown."
+    if mtp is None:
+        text += " Automatic drafting is excluded until resolved."
+    if stage["staging"]:
+        policy = "allocated separately" if stage["staging_owned"] else "potentially borrowed from experts"
+        text += f" Staging uses {stage['staging'] / mib:,.2f} MiB per stage, {policy}."
+    return text + " Weights, graph buffers, optional workspaces and temporary copies need runtime peak measurements."
+
+
+def kvarn_memory(s: LaunchSettings, *, parallel: int | None = None, env: dict | None = None,
+                 options: dict | None = None, mtp: bool | None = None) -> str:
+    """Report target payloads across all ten attention layers, independent of the layer cut."""
+    from strata_control import qwen4_fit
+    slots = (s.parallel if parallel is None else parallel) or 1
+    window = kv_window_env(s, env)
+    stage = qwen4_fit.kvarn_stage_bytes(s.context, s.kv, s.kv_tail, resident=s.kv_resident or 0,
+                                        batch=slots if slots > 1 else 0, env=window)
+    payload = qwen4_fit.kv_cache_bytes(s.context, s.kv, s.kv_tail, resident=s.kv_resident or 0, env=window)
+    mib = 1 << 20
+    sessions = stage["sessions"]
+    placement = f"{stage['resident']:,} GPU cells per layer" if stage["resident"] else "fully resident"
+    text = f"At {s.context:,} tokens, the estimated {s.kv} cache and exact ring ({placement}) use {payload / mib:,.2f} MiB on GPU per session."
+    if sessions > 1:
+        text += f" Main session plus {slots} slots total {payload * sessions / mib:,.2f} MiB across GPUs."
+    if stage["backing"]:
+        text += f" Cache backing adds {stage['backing'] / mib:,.2f} MiB of pinned RAM in total."
+    text += " Excludes other state, drafts and staging."
+    if options is None:
+        options = s.extra
+        if s.mtp in ("on", "off") or s.drafting in ("mtp", "off") or "--mtp" in options:
+            mtp = s.mtp == "on" or (s.mtp is None and (s.drafting == "mtp" or "--mtp" in options))
+    return text + _kvarn_working_memory(s, sessions - 1, window, options, mtp)
 
 
 def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | None, disk_free_gb: float | None = None, unified: bool = False, vendor: str | None = None,
@@ -594,7 +736,9 @@ def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | Non
             size = extended_kv_bytes(s)
         except ValueError as exc:
             return [Notice("error", str(exc))]
-        out.append(Notice("warn", f"Experimental {s.kv or 'int8'} cache and exact ring need {size / (1 << 20):,.2f} MiB on the GPU before scratch and draft memory.",
+        detail = kvarn_memory(s) if kvarn_sides(s.kv) else (
+            f"At full residency the {s.kv or 'int8'} cache and exact ring need {size / (1 << 20):,.2f} MiB per session before scratch and draft memory.")
+        out.append(Notice("warn", detail,
                           "Requires an installed Qwen4 GGUF CUDA engine with extended KV support on SM 7.5 or newer."))
     if s.family != QWEN4_FAMILY:
         chose4 = [n for n, v in (("--ple", s.ple), ("--effort", s.effort), ("--loop", s.loop if s.loop == "on" else None)) if v]
@@ -665,6 +809,33 @@ def _qwen4_download_left_gb(model_path: str, files: list[str]) -> float:
         return 0.0
 
 
+def _qwen4_standard_download_bytes(build) -> int:
+    """The download of `build` with its own word table, as setup counts it (shard 1, the table, the picture reader, the drafter's tensors): the total the full-precision extra is shown against."""
+    from strata_control import qwen4_family
+    from strata_control import qwen4_fit
+    files = qwen4_family.gguf_files(build)
+    return int(files["shard1"][1] or 0) + int(files["shard2"][1] or 0) + int(files["mmproj"][1] or 0) + int(qwen4_fit.gguf_mtp_fetch_bytes(build))
+
+
+def _qwen4_model_dirs(s: LaunchSettings) -> list:
+    """Where this launch's Qwen4 GGUF files are or go: the person's own folder, --data-dir's and the default data folder's models/qwen4-35b-a3b (for ple_have_in)."""
+    from strata_control import qwen4_family
+    out = []
+    if s.model_path:
+        p = Path(s.model_path).expanduser()
+        out.append(p if p.is_dir() else p.parent)
+    if s.data_dir:
+        out.append(Path(s.data_dir).expanduser() / "models" / qwen4_family.FAMILY)
+    try:
+        from strata_control.drafting import default_data_dir
+        d = default_data_dir()
+        if d:
+            out.append(Path(d) / "models" / qwen4_family.FAMILY)
+    except Exception:                                        # noqa: BLE001 - a notice never fails on this
+        pass
+    return out
+
+
 def _check_qwen4_gguf(s: LaunchSettings, *, vram_gb, ram_gb, disk_free_gb=None, unified=False, vendor=None, cards=None) -> list[Notice]:
     """Qwen4-35B-A3B's GGUF builds (Unsloth's UD-* and ISTA-DASLab's GSQ-RCO-*; community-supported; the same engine, one rule for all three): the card's engine row (no memory paragraph: the owner's rule), the K/V word,
     the --ple word that does not apply, and the Loop help."""
@@ -692,7 +863,16 @@ def _check_qwen4_gguf(s: LaunchSettings, *, vram_gb, ram_gb, disk_free_gb=None, 
             row = qwen4_fit.engine_pick("hip" if v == "amd" else "sycl" if v == "intel" else "cuda", c.get("arch") or c.get("gfx") or c.get("cc"))
             if not row.get("supported"):
                 out.append(Notice("warn", f"{row['words']}.", "It may not start on this card."))
-    if s.ple:
+    if s.ple in ("default", "bf16") and qwen4_family.gguf_ple_options(build):          # the word table choice of the kquants builds and GSQ-RCO-IQ3_S: what it costs, and the one line when this PC streams it
+        if s.ple == "bf16":
+            have = qwen4_family.ple_have_in(build, _qwen4_model_dirs(s))
+            extra = qwen4_family.ple_download_extra_bytes(build, "bf16", have)          # THE figure (the app's option and total, setup's question use the same function)
+            note = qwen4_fit.ple_stream_note(build, "bf16", None if unified else vram_gb, ram_gb, unified=bool(unified), mac=v == "apple", ctx=s.context, kv=kv)
+            total = _qwen4_standard_download_bytes(build)
+            out.append(Notice("warn", f"{qwen4_family.PLE_CHOICE_LABELS['bf16']}. {qwen4_family.PLE_BF16_LINE} {qwen4_family.ple_extra_words(extra, total)}.", note or ""))
+    elif s.ple in ("default", "bf16"):
+        out.append(Notice("warn", f"--ple {s.ple} is not offered for {title}: it runs with its own PLE table.", ""))
+    elif s.ple:
         out.append(Notice("warn", f"--ple is not used with {title}: its PLE table is in the second file.", ""))
     if s.loop == "on":
         gbe = {"amd": "hip", "apple": "metal", "intel": "sycl"}.get(str(vendor or "").lower()) or "cuda"
@@ -813,6 +993,8 @@ def flags_text(s: LaunchSettings, *, preset: str | None = None) -> str:
             parts.append(f"--kv-tail {s.kv_tail}")
         if s.kv_kvarn_iters is not None:
             parts.append(f"--kv-kvarn-iters {s.kv_kvarn_iters}")
+        if s.kv_resident is not None:
+            parts.append(f"--kv-resident {s.kv_resident}")
         if s.vision:
             parts.append(f"--vision {s.vision}")
         if s.parallel:

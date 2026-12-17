@@ -156,6 +156,17 @@ STRATA_KV_HD constexpr uint32_t kv_ext_sealed_until(uint32_t end, uint32_t tail,
     return group ? (kv_ext_sub(end, tail) / group) * group : 0;
 }
 
+// Tree nodes use distinct temporary cells pos0 + node and RoPE positions
+// pos0 + depth. Keep all queries within one seal interval so classifying
+// by either position sees exactly the same historical records. Recompute
+// this bound after every acceptance, independently of the draft policy.
+constexpr int kv_ext_tree_cap(int64_t pos0, int available, uint32_t tail) {
+    if (pos0 < 0 || available < 1) return 0;
+    const int64_t room = pos0 < tail ? int64_t{tail} - pos0 + kKvExtGroupTokens :
+        kKvExtGroupTokens - (pos0 - tail) % kKvExtGroupTokens;
+    return room < available ? static_cast<int>(room) : available;
+}
+
 STRATA_KV_HD constexpr uint32_t kv_ext_retained_lower_bound(uint32_t end, uint32_t tail,
                                                            uint32_t rewind, uint32_t group) {
     if (group) return kv_ext_sealed_until(kv_ext_sub(end, rewind), tail, group);
@@ -278,7 +289,7 @@ STRATA_KV_HD constexpr KvExtPolicyError kv_ext_validate_policy(KvExtPolicy raw, 
     if (kvarn || raw.tail_tokens) {
         if (raw.format == KvExtFormat::Fp16 || raw.format == KvExtFormat::SealKv) return KvExtPolicyError::Format;
         if (raw.cuda_sm < 75) return KvExtPolicyError::Architecture;
-        if (raw.streaming) return KvExtPolicyError::Streaming;
+        if (raw.streaming && !kvarn) return KvExtPolicyError::Streaming;
     }
     if ((kvarn && raw.iterations != 8 && raw.iterations != 16) || (!kvarn && raw.iterations))
         return KvExtPolicyError::Iterations;
@@ -292,6 +303,29 @@ STRATA_KV_HD constexpr KvExtPolicyError kv_ext_validate_policy(KvExtPolicy raw, 
 // An append covers [pos0, end); max_rows bounds device-driven work at graph capture.
 struct KvExtAppend { uint32_t pos0, end, expected_epoch; };
 struct KvExtCurrent { const uint16_t* k; const uint16_t* v; };
+// q4_lite's speculative front stage can publish one narrow window
+// before the last stage returns its verdict. Save only the exact rows
+// overwritten by that commit and the rows needed to replay its prefix.
+struct KvExtPipelineJournal {
+    static constexpr uint32_t rows = 8;
+    static constexpr uint32_t width = kKvExtKvHeads * kKvExtHeadDim;
+    KvExtState prepared;
+    uint16_t k[rows * width], v[rows * width], old_k[rows * width], old_v[rows * width];
+    float dead[128];
+    int32_t block;
+};
+
+struct KvExtPipelineLayer {
+    const KvExtDesc* desc;
+    uint16_t* k;
+    uint16_t* v;
+    float* dead;
+    int32_t* block;
+    int32_t* pages;
+    int32_t* slots;
+    uint32_t* affine_valid;
+};
+
 struct KvExtJournal { uint16_t* k; uint16_t* v; uint32_t capacity_rows; };
 
 }  // namespace strata::kernels
@@ -338,6 +372,11 @@ cudaError_t kv_ext_prepare_window(const KvExtDesc* desc, KvExtAppend* append, Kv
 // copies the accepted exact rows to the aligned ring and increments the epoch.
 cudaError_t kv_ext_commit_window(const KvExtDesc* desc, KvExtCurrent current, const int32_t* steps,
                                  uint32_t max_rows, const int32_t* accepted_rows, cudaStream_t stream);
+cudaError_t kv_ext_pipeline_checkpoint(KvExtPipelineLayer layer, KvExtPipelineJournal* journal,
+                                       uint32_t pos, uint32_t rows, bool restore, cudaStream_t stream);
+cudaError_t kv_ext_restore_slot_indexer(float* dead, float* pooled, int32_t* block,
+                                        const float* dead_copy, const int32_t* block_copy, uint32_t width,
+                                        const KvExtDesc* desc, cudaStream_t stream);
 cudaError_t kv_ext_snapshot_indexer(float* tail_copy, const float* tail, uint32_t tail_count,
                                      float* dead_copy, const float* dead, uint32_t dead_count,
                                      int32_t* block_copy, const int32_t* block, cudaStream_t stream,
@@ -356,8 +395,11 @@ struct KvExtCommitLayers {
     KvExtCurrent current[KvExtStatusSources::capacity]{};
     int count = 0;
 };
+// An optional validated tree path selects the provisional rows to publish
+// in chronological order. A zero accepted count cancels the whole window.
 cudaError_t kv_ext_commit_layers(const KvExtCommitLayers& layers, const int32_t* steps,
-                                 uint32_t max_rows, const int32_t* accepted_rows, cudaStream_t stream);
+                                 uint32_t max_rows, const int32_t* accepted_rows, cudaStream_t stream,
+                                 const int32_t* tree_path = nullptr);
 // ring_capacity is a launch bound only. The validated range on device remains
 // authoritative and the copy loop strides across any remaining rows.
 cudaError_t kv_ext_commit_exact_host(const KvExtDesc* desc, KvExtAppend append, KvExtCurrent current,

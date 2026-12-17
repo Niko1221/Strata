@@ -1,6 +1,7 @@
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/kv_fp8.hpp"
 #include "strata/kernels/kv_kvarn.hpp"
+#include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/qsa_ext_attn.hpp"
@@ -702,6 +703,100 @@ void compact_decode_parity(Fixture& f) {
     }
 }
 
+// Exercise a deliberately tiny cache. The same group can supply both
+// resident and uncached pages, and the second query crosses a seal.
+void streamed_rows(bool has_tc) {
+    constexpr int context = 4096, slots = 8, groups = context / 128, cap = 65;
+    Fixture f(context, 2);
+    Device<int32_t> page(context / 4), block(slots), stamp(slots), ref(slots), ctl(kKvCtlInts),
+        misses(slots), victims(slots);
+    KvStreamMap map{page.ptr, block.ptr, stamp.ptr, ref.ptr, ctl.ptr, misses.ptr, victims.ptr, context / 4, slots};
+    Device<uint8_t> codes(slots * kvarn_page_bytes(kv_ext_kvarn_record_bytes(8)));
+    Device<KvarnAffine> affine(8 * groups);
+    Device<uint32_t> valid(groups);
+    Device<KvarnTraffic> traffic(1);
+    KvarnCache cache{page.ptr, codes.ptr, affine.ptr, valid.ptr, traffic.ptr};
+    for (unsigned kb = 2; kb <= 8; ++kb) for (unsigned vb = 2; vb <= 8; ++vb) {
+        if (!kv_ext_kvarn_pair_compiled(kb, vb)) continue;
+        const auto fmt = kv_ext_kvarn_format_for_pair(kb, vb);
+        const size_t k_size = 4 * kv_ext_kvarn_record_bytes(kb);
+        const size_t v_size = 4 * kv_ext_kvarn_record_bytes(vb);
+        f.prepare(fmt, 128, 2047, 2);
+        kv_stream_reset(map, nullptr);
+        CUDA(cudaMemset(valid.ptr, 0, groups * sizeof(uint32_t)));
+        traffic.put(KvarnTraffic{});
+        for (int shift : {0, 1, 0}) {
+            f.selections({2047, 2048}, cap, cap, false);
+            for (int row = 0; row < 2; ++row) {
+                for (int i = 0; i < 60; ++i) {
+                    // Disjoint four-cell pages, repeated pages and multiple groups.
+                    f.selected[row * cap + i] = (i / 8) * 128 + shift * 8 + (i % 8);
+                }
+                for (int i = 60; i < 64; ++i) f.selected[row * cap + i] = 1792 + i - 60;
+            }
+            f.ids.put(f.selected);
+            qsa_ext_decode_batch(f.q.ptr, f.src.ptr, f.ids.ptr, cap, f.shapes, f.simt.ptr,
+                                 f.scratch.ptr, 2, nullptr, fmt);
+            kvarn_resolve(map, cache, f.desc.ptr, f.ids.ptr, f.step.ptr, 2, cap, nullptr);
+            qsa_ext_decode_batch(f.q.ptr, f.src.ptr, f.ids.ptr, cap, f.shapes, f.tc.ptr,
+                                 f.scratch.ptr, 2, nullptr, fmt, false, &cache);
+            std::array<float, 2 * Q> resident{}, streamed{};
+            f.simt.get(resident.data(), resident.size());
+            f.tc.get(streamed.data(), streamed.size());
+            CHECK(f.status.get().status == 0);
+            CHECK(std::memcmp(resident.data(), streamed.data(), sizeof(resident)) == 0);
+        }
+        std::array<int32_t, kKvCtlInts> counters{};
+        ctl.get(counters.data(), counters.size());
+        CHECK(counters[3] == 0 && counters[10] == 16 && counters[14] == 21);
+        const auto measured = traffic.get();
+        CHECK(measured.affine > 0 && measured.affine <= 8 * 8 * sizeof(KvarnAffine));
+        const uint64_t per_cell = (k_size + v_size) / 128;
+        CHECK(measured.provisional == 3 * 4 * per_cell);
+        CHECK(measured.direct == measured.provisional + 21 * 2 * 4 * per_cell);
+        int32_t pending = 0;
+        CUDA(cudaMemcpy(&pending, page.ptr + 1792 / 4, sizeof(pending), cudaMemcpyDeviceToHost));
+        CHECK(pending == -1);
+        if (has_tc) {
+            // Stage only the last group, then poison its canonical record.
+            // This also exercises the KVarN8 asynchronous V gather.
+            Device<uint8_t> stage(k_size + v_size);
+            constexpr int first = 1792 / 128;
+            auto* k = static_cast<uint8_t*>(f.desc.get().k_records) + first * k_size;
+            auto* v = static_cast<uint8_t*>(f.desc.get().v_records) + first * v_size;
+            CUDA(cudaMemcpy(stage.ptr, k, k_size, cudaMemcpyDeviceToDevice));
+            CUDA(cudaMemcpy(stage.ptr + k_size, v, v_size, cudaMemcpyDeviceToDevice));
+            CHECK(qsa_ext_prompt_batch(f.q.ptr, f.src.ptr, f.ids.ptr, cap, f.shapes, f.simt.ptr,
+                                      2, nullptr, fmt) == KvExtPromptResult::Launched);
+            CUDA(cudaMemset(k, 0xff, k_size));
+            CUDA(cudaMemset(v, 0xff, v_size));
+            constexpr int temporary = 3;
+            Device<uint8_t> tmp(temporary * kvarn_page_bytes(f.desc.get()));
+            Device<int32_t> overflow(temporary + 1);
+            cache.stage = {stage.ptr, stage.ptr + k_size, first, 1, tmp.ptr, overflow.ptr,
+                           overflow.ptr + temporary, temporary};
+            kvarn_resolve(map, cache, f.desc.ptr, f.ids.ptr, f.step.ptr, 2, cap, nullptr);
+            CHECK(qsa_ext_prompt_batch(f.q.ptr, f.src.ptr, f.ids.ptr, cap, f.shapes, f.tc.ptr,
+                                      2, nullptr, fmt, &cache) == KvExtPromptResult::Launched);
+            std::array<float, 2 * Q> resident{}, streamed{};
+            f.simt.get(resident.data(), resident.size());
+            f.tc.get(streamed.data(), streamed.size());
+            CHECK(f.status.get().status == 0);
+            CHECK(std::memcmp(resident.data(), streamed.data(), sizeof(resident)) == 0);
+            CHECK(traffic.get().provisional == measured.provisional);
+            CHECK(traffic.get().direct - measured.direct == (7 - temporary) * 2 * 4 * per_cell);
+            std::array<int32_t, context / 4> pages{};
+            page.get(pages.data(), pages.size());
+            CHECK(std::count_if(pages.begin(), pages.end(), [](int p) { return p <= -3; }) == temporary);
+            kvarn_release_stage(map, cache.stage, nullptr);
+            page.get(pages.data(), pages.size());
+            CHECK(std::all_of(pages.begin(), pages.end(), [](int p) { return p >= -1; }));
+            CHECK(std::count_if(pages.begin(), pages.end(), [](int p) { return p >= 0; }) == slots);
+            cache.stage = {};
+        }
+    }
+}
+
 void parity(bool sanitizer, bool has_tc) {
     std::vector<KvExtFormat> formats = {KvExtFormat::Kvarn4, KvExtFormat::Q4_0, KvExtFormat::Int8,
         KvExtFormat::Fp8, KvExtFormat::K8V4, kv_ext_kvarn_format_for_bits(2), kv_ext_kvarn_format_for_bits(3),
@@ -717,6 +812,7 @@ void parity(bool sanitizer, bool has_tc) {
     Fixture f(wrap_base + pair_rows, sanitizer ? pair_rows : 2048);
     Stats all_simt, all_mma;
     kv_ext_attn_counters_reset();
+    streamed_rows(has_tc);
     prompt_narrowing(f, has_tc);
     production_writer_parity(has_tc);
     for (const auto fmt : formats) {

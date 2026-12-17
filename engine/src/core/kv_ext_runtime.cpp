@@ -7,6 +7,7 @@
 #endif
 #if defined(STRATA_HAS_KV_EXT)
 #include "strata/core/on_device.hpp"
+#include "strata/core/kv_host_dma.hpp"
 #include "strata/core/session.hpp"
 #include "strata/kernels/kv_kvarn.hpp"
 #include "strata/kernels/qsa_ext_attn.hpp"
@@ -74,12 +75,23 @@ const char* validate_kv_ext_capability(std::string_view architecture, const Mode
         s.idx_dim != 128 || s.idx_block != 4)
         return "extended KV requires q4_lite head, page and indexer geometry";
     if (policy.cuda_sm < 75) return "extended KV requires CUDA SM 75 or newer on every owner";
-    if (policy.streaming) return "extended KV requires full GPU residency (--kv-resident 0)";
-    if (routes.batch > 1 || routes.pipeline_windows > 0)
+    if (policy.streaming && !kv_ext_is_kvarn(static_cast<uint32_t>(policy.format)))
+        return "extended KV requires full GPU residency (--kv-resident 0)";
+    if ((routes.batch > 1 || routes.pipeline_windows > 0) && !kv_ext_is_kvarn(static_cast<uint32_t>(policy.format)))
         return "extended KV requires single-slot, non-pipelined verification";
-    if (routes.short_attention || routes.loop_adapter)
-        return "extended KV does not support the requested attention or loop adapter";
-    if (routes.tree_verify) return "extended KV does not support tree verification (STRATA_UBTREE)";
+    if (routes.short_attention)
+        return "extended KV does not support native short attention (requires 24 query heads)";
+    if (routes.loop_adapter) {
+#ifdef STRATA_WITH_LOOP
+        if (!kv_ext_is_kvarn(static_cast<uint32_t>(policy.format)) || routes.batch > 0 || routes.pipeline_windows > 0)
+            return "extended Loop requires KVarN without batch slots or pipelined windows";
+#else
+        return "this build does not support Loop";
+#endif
+    }
+    if (routes.tree_verify && (!kv_ext_is_kvarn(static_cast<uint32_t>(policy.format)) || routes.batch > 0 ||
+                               routes.pipeline_windows > 0 || routes.loop_adapter))
+        return "extended tree verification requires solo KVarN without Loop or pipelined windows";
     return nullptr;
 #else
     (void) architecture; (void) g; (void) s; (void) policy; (void) routes;
@@ -290,7 +302,8 @@ void report_kv_ext_prefill_attention(bool timing) {
 #if defined(STRATA_HAS_KV_EXT)
 bool prepare_extended_prompt(const QsaExtendedKv& ext, const float* k, const float* v,
                              uint16_t* k_exact, uint16_t* v_exact, const int32_t* steps,
-                             uint32_t pos, uint32_t rows, cudaStream_t stream, bool rotate, std::string& err) {
+                             uint32_t pos, uint32_t rows, cudaStream_t stream, bool rotate, std::string& err,
+                             uint8_t* scratch, kernels::KvarnStage& stage) {
     using namespace strata::kernels;
     const auto& d = ext.binding;
     if (pos > d.max_context || !rows || rows > d.max_context - pos) {
@@ -300,30 +313,83 @@ bool prepare_extended_prompt(const QsaExtendedKv& ext, const float* k, const flo
     // Bind the live epoch, validate the expected prompt position and stage
     // current rows on one stream. No host readback between layers.
     const KvExtCurrent current{k_exact, v_exact};
+    static const bool dma = kv_host_dma_on(std::getenv("STRATA_KV_HOST_DMA"), true);
+    stage = {};
+    size_t k_bytes = 0, v_bytes = 0;
+    if (ext.cache.pages) {
+        const auto first = kv_ext_sealed_until(pos, d.tail_tokens, kKvExtGroupTokens) / kKvExtGroupTokens;
+        const auto end = kv_ext_sealed_until(pos + rows, d.tail_tokens, kKvExtGroupTokens) / kKvExtGroupTokens;
+        k_bytes = (end - first) * ext.layout.k_group_bytes;
+        v_bytes = (end - first) * ext.layout.v_group_bytes;
+        if (!scratch || end > ext.layout.groups ||
+            k_bytes + v_bytes > kvarn_stage_bytes(rows, ext.layout.k_group_bytes, ext.layout.v_group_bytes)) {
+            err = "prefill: invalid KVarN staging range";
+            return false;
+        }
+        if (k_bytes) stage = {scratch, scratch + k_bytes, first, end - first};
+        stage.codes = scratch + k_bytes + v_bytes;
+        stage.ids = reinterpret_cast<int32_t*>(stage.codes + kKvarnPromptPages * kvarn_page_bytes(d));
+        stage.count = stage.ids + kKvarnPromptPages;
+        stage.capacity = kKvarnPromptPages;
+    }
+    KvarnStage seal = dma ? stage : KvarnStage{};
+    if (!dma && ext.cache.traffic) seal.mapped_writeback = &ext.cache.traffic->writeback;
     if (kv_ext_prepare_window(ext.desc, ext.append, ext.query, current, steps, rows, 0,
                               k, v, stream, rotate, pos) != cudaSuccess ||
         (kv_ext_group_size(d) &&
          kvarn_seal_eligible_dev(ext.desc, ext.append, current, kKvExtKvHeads, kKvExtHeadDim, rows, stream,
-                                 static_cast<KvExtFormat>(d.format)) != cudaSuccess)) {
+                                 static_cast<KvExtFormat>(d.format), 0, seal) != cudaSuccess)) {
         err = "prefill: extended KV append failed";
         return false;
+    }
+    // Only the newly sealed groups cross PCIe here. The selected committed
+    // pages are resolved after the indexer has produced this chunk's IDs.
+    if (k_bytes) {
+        for (int plane = 0; plane < 2; ++plane) {
+            const auto offset = stage.first * (plane ? ext.layout.v_group_bytes : ext.layout.k_group_bytes);
+            const auto bytes = plane ? v_bytes : k_bytes;
+            auto* host = static_cast<uint8_t*>(plane ? d.v_records : d.k_records) + offset;
+            void* gpu = plane ? stage.v : stage.k;
+            if (cudaMemcpyAsync(dma ? host : gpu, dma ? gpu : host, bytes, cudaMemcpyDefault, stream) != cudaSuccess) {
+                err = "prefill: KVarN staging transfer failed";
+                return false;
+            }
+        }
+        if (dma) ext.writeback_bytes += k_bytes + v_bytes;
+        else ext.staged_bytes += k_bytes + v_bytes;
     }
     return true;
 }
 
-bool attend_extended_prompt(const QsaExtendedKv& ext, const float* q, const int32_t* ids, const int32_t* steps,
+bool attend_extended_prompt(const QsaState& st, const kernels::KvarnStage& stage, bool prefetched,
+                            const float* q, const int32_t* ids, const int32_t* steps,
                             float* output, float* scratch, const strata::kernels::QsaShapes& shape,
                             int64_t cap, int64_t batch, int64_t rows, cudaStream_t stream) {
     using namespace strata::kernels;
+    const auto& ext = *st.extended;
     const auto format = static_cast<KvExtFormat>(ext.binding.format);
-    const auto result = qsa_ext_prompt_batch(q, ext.query, ids, cap, shape, output, rows, stream, format);
+    auto cache = ext.cache;
+    cache.stage = stage;
+    if (cache.pages && !prefetched)
+        kvarn_resolve(st.map, cache, ext.desc, ids, steps, static_cast<int>(rows), static_cast<int>(cap), stream);
+    // Unpublish every transient page on all exits, also when a later
+    // attention launch fails and the caller retries or rolls back.
+    struct ReleaseStage {
+        const QsaState& st;
+        KvarnStage stage;
+        cudaStream_t stream;
+        ~ReleaseStage() { if (stage.capacity) kvarn_release_stage(st.map, stage, stream); }
+    } release{st, stage, stream};
+    const auto result = qsa_ext_prompt_batch(q, ext.query, ids, cap, shape, output, rows, stream, format,
+                                             cache.pages ? &cache : nullptr);
     if (result != KvExtPromptResult::Disabled && result != KvExtPromptResult::Unsupported)
         return result == KvExtPromptResult::Launched;
     const int64_t width = shape.n_head * shape.head_dim;
     for (int64_t first = 0; first < rows; first += batch) {
         if (kv_ext_set_query_steps(ext.query, steps + first * kStepCount, stream) != cudaSuccess) return false;
         qsa_ext_decode_batch(q + first * width, ext.query, ids + first * cap, cap, shape,
-                             output + first * width, scratch, std::min(batch, rows - first), stream, format);
+                             output + first * width, scratch, std::min(batch, rows - first), stream, format, false,
+                             cache.pages ? &cache : nullptr);
     }
     return true;
 }

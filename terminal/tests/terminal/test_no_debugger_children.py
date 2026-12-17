@@ -105,6 +105,18 @@ class SpawnEnvironments(unittest.TestCase):
         r.components_dir = "/components"
         self.assertEqual(r._env()[NO_BACKTRACE], "1")
 
+    def test_kv_capabilities_probe(self):
+        from strata_control import shape_engine
+        engine = mock.Mock(backend="cuda", exe=ROOT / "strata")
+        with mock.patch.object(shape_engine, "find", return_value=engine), mock.patch("subprocess.run") as run:
+            run.return_value.stdout = '{"version":1,"formats":["kvarn4"]}'
+            shape_engine.qwen4_kv_capabilities()
+            self.assertEqual(run.call_args.kwargs["env"][NO_BACKTRACE], "1")
+            self.assertNotIn(NO_BACKTRACE, os.environ)
+            with mock.patch.dict(os.environ, {DEVELOPER_SWITCH: "1"}):
+                shape_engine.qwen4_kv_capabilities()
+                self.assertNotIn(NO_BACKTRACE, run.call_args.kwargs["env"])
+
     def test_the_tuning_engine_environment(self):
         from strata_control import engine_component, tuning
         with tempfile.TemporaryDirectory() as d:
@@ -174,7 +186,7 @@ STRATA_PROGRAMS = {
     "strata_control/tune_engine.py": 2,  # tuning engine (wrapped) + ps
     "strata_control/tune_session.py": 1,  # tuning worker (quiet_crash_env)
     "strata_control/tuning.py": 2,     # engine --help and the bare-flag probe of an undocumented flag (#4652), both engine_env
-    "strata_control/shape_engine.py": 3,  # engine --version / --geometry, and a shape's second program's --version (strata-q4-lite); all three run with the environment _test_start builds through quiet_crash_env
+    "strata_control/shape_engine.py": 4,  # engine --version / --geometry / --kv-capabilities and strata-q4-lite --version, all through quiet_crash_env
     "serve/hy4_kind.py": 1,            # `strata-hy4 --info <model>` before a Hy4-Flash start (what the engine can do: drafter, images); env through quiet_crash_env
     "serve/inkling_kind.py": 1,        # `strata-inkling --info <model>` before an Inkling-2-Mini start (drafter, images); env through quiet_crash_env
     "strata_control/ling32_fit.py": 1,   # `strata-ling32 --probe-cap` (how much one process can allocate for a Windows integrated GPU; setup asks it once); env through quiet_crash_env
@@ -189,6 +201,8 @@ STRATA_PROGRAMS = {
     "strata_cli/launch/params.py": 2,     # engine --help (inherits)
     "strata_cli/cli.py": 2,               # setup.py, the revise command
     "strata_cli/drafting_cmd.py": 1,      # setup.py --refresh-draft-layer (main sets the quiet env)
+    "strata_cli/tier_update_cmd.py": 1,   # setup.py --update-tier (main sets the quiet env)
+    "strata_cli/route_move_cmd.py": 1,    # setup.py --move-to-main (main sets the quiet env, like --update-tier)
     "setup.py": 21,                      # builds, engine probes, the helpers it runs (main sets it); the update's git calls (P6: symbolic-ref) and the
                                           # re-run of the pulled setup.py (it inherits main's environment, Q6); vm_stat on macOS (free RAM for the
                                           # Inkling planner, #6662: read-only, nothing of ours)

@@ -12,7 +12,7 @@
 #include <string_view>
 #include <vector>
 
-namespace strata::kernels { struct QsaShapes; }
+namespace strata::kernels { struct QsaShapes; struct KvarnStage; }
 
 namespace strata::core {
 struct ModelGeometry;
@@ -140,8 +140,10 @@ void report_kv_ext_prefill_attention(bool timing);
 #if defined(STRATA_HAS_KV_EXT)
 bool prepare_extended_prompt(const QsaExtendedKv& ext, const float* k, const float* v,
                              uint16_t* k_exact, uint16_t* v_exact, const int32_t* steps,
-                             uint32_t pos, uint32_t rows, cudaStream_t stream, bool rotate, std::string& err);
-bool attend_extended_prompt(const QsaExtendedKv& ext, const float* q, const int32_t* ids,
+                             uint32_t pos, uint32_t rows, cudaStream_t stream, bool rotate, std::string& err,
+                             uint8_t* scratch, kernels::KvarnStage& stage);
+bool attend_extended_prompt(const QsaState& st, const kernels::KvarnStage& stage, bool prefetched,
+                            const float* q, const int32_t* ids,
                             const int32_t* steps, float* output, float* scratch, const kernels::QsaShapes& shape,
                             int64_t cap, int64_t batch, int64_t rows, cudaStream_t stream);
 bool commit_extended_prompt(const QsaState& st, uint32_t pos, uint32_t rows,

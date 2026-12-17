@@ -62,15 +62,17 @@ __device__ __forceinline__ uint8_t* ext_v_bytes(ExtPromptTile& tile, int c) {
     return reinterpret_cast<uint8_t*>(tile.v[c]) + HD;
 }
 
-__device__ __forceinline__ void ext_issue_value(ExtPromptTile& tile, const KvExtDesc& desc, int head) {
+template<bool Streamed>
+__device__ __forceinline__ void ext_issue_value(ExtPromptTile& tile, const KvExtDesc& desc, int head,
+                                                 const KvarnCache& cache) {
     const int lane = threadIdx.x & 31, warp = threadIdx.x / 32;
     if (lane < 16) {
         for (int c = warp * CellsPerWarp; c < (warp + 1) * CellsPerWarp; ++c) {
             const Cell cell = tile.cells[c];
             if (cell.kind != Kind::Sealed) continue;
             constexpr int copies_per_slice = kKvExtKvarnWidth / 16;
-            const auto& r = record<8>(desc, true, cell.row, head, lane / copies_per_slice);
-            const void* source = r.codes + cell.token * kKvExtKvarnWidth + (lane % copies_per_slice) * 16;
+            const auto r = load_row<8, Streamed>(desc, cache, true, cell, head, lane / copies_per_slice);
+            const void* source = r.codes + (lane % copies_per_slice) * 16;
             cp_async16_ca(shared_address(ext_v_bytes(tile, c) + lane * 16), source, true);
         }
     }
@@ -83,8 +85,8 @@ __device__ __forceinline__ uint32_t ext_half_flags(uint32_t pair) {
     return (pair & 0x7fff7fffu) + 0x04000400u;
 }
 
-template<int Mode, bool Value>
-__device__ __forceinline__ void ext_gather(ExtPromptTile& sm, const KvExtQuerySrc& src, int head) {
+template<int Mode, bool Value, bool Streamed>
+__device__ __forceinline__ void ext_gather(ExtPromptTile& sm, const KvExtQuerySrc& src, int head, const KvarnCache& cache) {
     const int t = threadIdx.x;
     const auto& desc = *src.desc;
     const int lane = t & 31, warp = t / 32;
@@ -98,7 +100,6 @@ __device__ __forceinline__ void ext_gather(ExtPromptTile& sm, const KvExtQuerySr
     // K uses per-feature scale and zero point, V uses per-feature factors.
     // Keep that vector and its record base until the group changes.
     long long last_group = -1;
-    const KvarnRecord<Bits>* cached = nullptr;
     uint4 scale{}, zero{}, factors{};
     for (int c = first_cell; c < end_cell; c += cell_stride) {
         const Cell cell = sm.cells[c];
@@ -107,19 +108,18 @@ __device__ __forceinline__ void ext_gather(ExtPromptTile& sm, const KvExtQuerySr
         if (Mode >= 0 && cell.kind == Kind::Sealed) {
             constexpr int lanes_per_slice = kKvExtKvarnWidth / 8;
             const int slice = lane / lanes_per_slice, word = lane % lanes_per_slice;
+            const auto r = load_row<Bits, Streamed>(desc, cache, Value, cell, head, slice);
             if (last_group != cell.row) {
-                cached = &record<Bits>(desc, Value, cell.row, head, slice);
                 if constexpr (Value) {
-                    factors = __ldg(reinterpret_cast<const uint4*>(cached->other) + word);
+                    factors = __ldg(reinterpret_cast<const uint4*>(r.other) + word);
                 } else {
-                    scale = __ldg(reinterpret_cast<const uint4*>(cached->scale) + word);
-                    zero = __ldg(reinterpret_cast<const uint4*>(cached->zp) + word);
+                    scale = __ldg(reinterpret_cast<const uint4*>(r.scale) + word);
+                    zero = __ldg(reinterpret_cast<const uint4*>(r.zp) + word);
                 }
                 last_group = cell.row;
             }
-            const auto& r = *cached;
             const uint2 codes = Mode == 8 && Value ? reinterpret_cast<const uint2*>(ext_v_bytes(sm, c))[lane]
-                                                   : v_codes8<Bits, false>(r.codes, cell.token, word * 8);
+                                                   : v_codes8<Bits, false>(r.codes, 0, word * 8);
             auto* dest = reinterpret_cast<__half2*>(&staged);
             if constexpr (Value) {
                 const float sc = half_float(__ldg(&r.scale[cell.token])), zp = half_float(__ldg(&r.zp[cell.token]));
@@ -288,9 +288,9 @@ __device__ __forceinline__ void ext_write_query(const ExtPromptQuery& sm, const 
 }
 #endif
 
-template<int Mode, int VMode>
+template<int Mode, int VMode, bool Streamed>
 __global__ void __launch_bounds__(THREADS, 4) prompt_attn_ext_kernel(
-    const float* q, const KvExtQuerySrc* src, const int32_t* ids, int cap, int page_size, float* out) {
+    const float* q, const KvExtQuerySrc* src, const int32_t* ids, int cap, int page_size, float* out, KvarnCache cache) {
 #if STRATA_QSA_EXT_SM80
     extern __shared__ __align__(16) unsigned char ext_raw[];
     auto& sm = *reinterpret_cast<ExtPromptSmem*>(ext_raw);
@@ -340,20 +340,20 @@ __global__ void __launch_bounds__(THREADS, 4) prompt_attn_ext_kernel(
         }
         if constexpr (Mode > 0) __syncwarp();
         else __syncthreads();
-        ext_gather<Mode, false>(tile, *src, head);
+        ext_gather<Mode, false, Streamed>(tile, *src, head, cache);
         if constexpr (Mode > 0) __syncwarp();
         else __syncthreads();
         ext_score_tile(tile, sm.query, down, t);
         __syncthreads();
 
         if constexpr (VMode == 8) {
-            ext_issue_value(tile, desc, head);
+            ext_issue_value<Streamed>(tile, desc, head, cache);
             ext_softmax_tile(sm.query, t);
             cp_async_wait0_v3();
             __syncwarp();
-            ext_gather<VMode, true>(tile, *src, head);
+            ext_gather<VMode, true, Streamed>(tile, *src, head, cache);
         } else {
-            ext_gather<VMode, true>(tile, *src, head);
+            ext_gather<VMode, true, Streamed>(tile, *src, head, cache);
             ext_softmax_tile(sm.query, t);
         }
         __syncthreads();
@@ -378,7 +378,7 @@ __global__ void clear_ext_prompt_error(const KvExtQuerySrc* src, float* out, siz
 }
 
 // Zero bytes on success means this device or image needs the SIMT path.
-template<int Mode, int VMode>
+template<int Mode, int VMode, bool Streamed>
 cudaError_t ext_prompt_smem(size_t& bytes) {
     bytes = 0;
     int dev = -1;
@@ -394,11 +394,11 @@ cudaError_t ext_prompt_smem(size_t& bytes) {
     if (auto e = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev); e != cudaSuccess) return e;
     if (major < 8) return cudaSuccess;
     if (auto e = cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev); e != cudaSuccess) return e;
-    if (auto e = cudaFuncGetAttributes(&attributes, prompt_attn_ext_kernel<Mode, VMode>); e != cudaSuccess) return e;
+    if (auto e = cudaFuncGetAttributes(&attributes, prompt_attn_ext_kernel<Mode, VMode, Streamed>); e != cudaSuccess) return e;
     if (attributes.binaryVersion < 80 || attributes.ptxVersion < 80 ||
         need + attributes.sharedSizeBytes > static_cast<size_t>(limit)) return cudaSuccess;
     if (need + attributes.sharedSizeBytes > 48 * 1024) {
-        const auto e = cudaFuncSetAttribute(prompt_attn_ext_kernel<Mode, VMode>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        const auto e = cudaFuncSetAttribute(prompt_attn_ext_kernel<Mode, VMode, Streamed>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                             static_cast<int>(need));
         if (e != cudaSuccess) return e;
     }
@@ -415,7 +415,7 @@ cudaError_t qsa_ext_prompt_counter(unsigned long long* value) {
 }
 
 KvExtPromptResult qsa_ext_prompt_batch(const float* q, const KvExtQuerySrc* src, const int32_t* ids, int64_t cap,
-                                       const QsaShapes& s, float* out, int64_t n_q, void* stream, KvExtFormat format) {
+                                       const QsaShapes& s, float* out, int64_t n_q, void* stream, KvExtFormat format, const KvarnCache* cache) {
     if (s.n_head != Heads * KvHeads || s.n_head_kv != KvHeads || s.head_dim != HD || s.page_size != kKvExtPageCells ||
         cap <= 0 || cap > INT32_MAX || n_q <= 0 || n_q > INT32_MAX || !q || !src || !ids || !out)
         return KvExtPromptResult::Error;
@@ -424,10 +424,19 @@ KvExtPromptResult qsa_ext_prompt_batch(const float* q, const KvExtQuerySrc* src,
     const auto st = static_cast<cudaStream_t>(stream);
     size_t bytes = 0;
     const auto status = dispatch(format, [&](auto mode, auto v_mode) {
-        const auto e = ext_prompt_smem<mode.value, v_mode.value>(bytes);
+        if constexpr (mode.value > 0) {
+            if (cache) {
+                const auto e = ext_prompt_smem<mode.value, v_mode.value, true>(bytes);
+                if (e != cudaSuccess || !bytes) return e;
+                prompt_attn_ext_kernel<mode.value, v_mode.value, true><<<dim3(static_cast<unsigned>(n_q), KvHeads), THREADS, bytes, st>>>(
+                    q, src, ids, static_cast<int>(cap), static_cast<int>(s.page_size), out, *cache);
+                return cudaGetLastError();
+            }
+        }
+        const auto e = ext_prompt_smem<mode.value, v_mode.value, false>(bytes);
         if (e != cudaSuccess || !bytes) return e;
-        prompt_attn_ext_kernel<mode.value, v_mode.value><<<dim3(static_cast<unsigned>(n_q), KvHeads), THREADS, bytes, st>>>(
-            q, src, ids, static_cast<int>(cap), static_cast<int>(s.page_size), out);
+        prompt_attn_ext_kernel<mode.value, v_mode.value, false><<<dim3(static_cast<unsigned>(n_q), KvHeads), THREADS, bytes, st>>>(
+            q, src, ids, static_cast<int>(cap), static_cast<int>(s.page_size), out, KvarnCache{});
         return cudaGetLastError();
     });
     if (status != cudaSuccess) {

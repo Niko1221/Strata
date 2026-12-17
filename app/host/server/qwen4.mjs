@@ -8,9 +8,10 @@
  *  - no Expert skip, and no tiers: the Models page shows the build, the PLE table and where the model lives;
  *  - thinking has four effort levels (Off, Low, High, X-High: QWEN4_EFFORTS), off unless asked for; the run config's key is `effort`, a request's `reasoning_effort` carries the level word.
  */
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { capture as captureUserArgs, setFlag as setUserFlag, stamped as stampedUserArgs } from './native-user-args.mjs';
+import { parseSaved as parseRoles } from './gpu-roles.mjs';
+import { capture as captureUserArgs, setFlag as setUserFlag, stamped as stampedUserArgs, groups, flagOf, merge } from './native-user-args.mjs';
 export const QWEN4_ARCH = 'qwen4exp_q4_lite';
 export const QWEN4_FAMILY = 'qwen4-35b-a3b';
 export const QWEN4_COMPONENT = 'strata-q4-lite';
@@ -19,9 +20,9 @@ export const QWEN4_MODELS = ['Compact', 'Balanced', 'Ultra'];
 /** Unsloth's GGUF builds (owner, 2026-12-04: "all quants able to be picked"; qwen4_family.GGUF_BUILDS, the first is the default pick GGUF_BUILD), run by the same engine with the same flow for every quant. Never the recommended
  *  build, no PLE file of their own (shard 2 holds the table), the picture reader is mmproj-BF16.gguf; the host reads `--vision` and `--loop` from the args exactly as for the other builds. The model's name in a run config is
  *  qwen4-35b-a3b-ud-q4_k_xl / -ud-iq4_xs / -ud-iq3_xxs. */
-export const QWEN4_GGUF_BUILDS = Object.freeze(['UD-Q4_K_XL', 'UD-IQ4_XS', 'UD-IQ3_XXS', 'UD-Q5_K_XL', 'UD-Q6_K_XL', 'UD-Q8_K_XL', 'GSQ-RCO-IQ2_S', 'GSQ-RCO-Q2_K_XL', 'GSQ-RCO-IQ3_XXS', 'GSQ-RCO-IQ3_S']);
+export const QWEN4_GGUF_BUILDS = Object.freeze(['UD-Q4_K_XL', 'UD-IQ4_XS', 'UD-IQ3_XXS', 'UD-Q5_K_XL', 'UD-Q6_K_XL', 'UD-Q8_K_XL', 'UD-Q4_K_M', 'GSQ-RCO-IQ2_S', 'GSQ-RCO-Q2_K_XL', 'GSQ-RCO-IQ3_XXS', 'GSQ-RCO-IQ3_S', 'GSQ-RCO-IQ3_XXS-abliterated', 'GSQ-RCO-IQ2_S-abliterated', 'UkisAI-GSQ-RCO-IQ2_S', 'UkisAI-GSQ-RCO-Q2_K_XL', 'UkisAI-GSQ-RCO-IQ3_XXS', 'UkisAI-GSQ-RCO-IQ3_S', 'GSQ-RCO-Q3_K_XXS', 'GSQ-RCO-Q3_K', 'GSQ-RCO-Q3_K_XL', 'GSQ-RCO-Q4_K_S']);
 export const QWEN4_GGUF_BUILD = QWEN4_GGUF_BUILDS[0];
-export const QWEN4_GGUF_TITLES = Object.freeze({ 'UD-Q4_K_XL': 'UD-Q4_K_XL (Unsloth GGUF)', 'UD-IQ4_XS': 'UD-IQ4_XS (Unsloth GGUF)', 'UD-IQ3_XXS': 'UD-IQ3_XXS (Unsloth GGUF)', 'UD-Q5_K_XL': 'UD-Q5_K_XL (Unsloth GGUF)', 'UD-Q6_K_XL': 'UD-Q6_K_XL (Unsloth GGUF)', 'UD-Q8_K_XL': 'UD-Q8_K_XL (Unsloth GGUF)', 'GSQ-RCO-IQ2_S': 'GSQ-RCO-IQ2_S (ISTA-DASLab GGUF)', 'GSQ-RCO-Q2_K_XL': 'GSQ-RCO-Q2_K_XL (ISTA-DASLab GGUF)', 'GSQ-RCO-IQ3_XXS': 'GSQ-RCO-IQ3_XXS (ISTA-DASLab GGUF)', 'GSQ-RCO-IQ3_S': 'GSQ-RCO-IQ3_S (ISTA-DASLab GGUF)' });
+export const QWEN4_GGUF_TITLES = Object.freeze({ 'UD-Q4_K_XL': 'UD-Q4_K_XL (Unsloth GGUF)', 'UD-IQ4_XS': 'UD-IQ4_XS (Unsloth GGUF)', 'UD-IQ3_XXS': 'UD-IQ3_XXS (Unsloth GGUF)', 'UD-Q5_K_XL': 'UD-Q5_K_XL (Unsloth GGUF)', 'UD-Q6_K_XL': 'UD-Q6_K_XL (Unsloth GGUF)', 'UD-Q8_K_XL': 'UD-Q8_K_XL (Unsloth GGUF)', 'UD-Q4_K_M': 'UD-Q4_K_M (Unsloth GGUF)', 'GSQ-RCO-IQ2_S': 'GSQ-RCO-IQ2_S (ISTA-DASLab GGUF)', 'GSQ-RCO-Q2_K_XL': 'GSQ-RCO-Q2_K_XL (ISTA-DASLab GGUF)', 'GSQ-RCO-IQ3_XXS': 'GSQ-RCO-IQ3_XXS (ISTA-DASLab GGUF)', 'GSQ-RCO-IQ3_S': 'GSQ-RCO-IQ3_S (ISTA-DASLab GGUF)', 'GSQ-RCO-IQ3_XXS-abliterated': 'GSQ-RCO-IQ3_XXS uncensored (SC117 GGUF)', 'GSQ-RCO-IQ2_S-abliterated': 'GSQ-RCO-IQ2_S uncensored (SC117 GGUF)', 'UkisAI-GSQ-RCO-IQ2_S': 'UkisAI-GSQ-RCO-IQ2_S (Swift, UkisAI GGUF)', 'UkisAI-GSQ-RCO-Q2_K_XL': 'UkisAI-GSQ-RCO-Q2_K_XL (Swift, UkisAI GGUF)', 'UkisAI-GSQ-RCO-IQ3_XXS': 'UkisAI-GSQ-RCO-IQ3_XXS (Swift, UkisAI GGUF)', 'UkisAI-GSQ-RCO-IQ3_S': 'UkisAI-GSQ-RCO-IQ3_S (Swift, UkisAI GGUF)', 'GSQ-RCO-Q3_K_XXS': 'GSQ-RCO-Q3_K_XXS (ISTA-DASLab GGUF)', 'GSQ-RCO-Q3_K': 'GSQ-RCO-Q3_K (ISTA-DASLab GGUF)', 'GSQ-RCO-Q3_K_XL': 'GSQ-RCO-Q3_K_XL (ISTA-DASLab GGUF)', 'GSQ-RCO-Q4_K_S': 'GSQ-RCO-Q4_K_S (ISTA-DASLab GGUF)' });
 export const QWEN4_GGUF_TITLE = QWEN4_GGUF_TITLES[QWEN4_GGUF_BUILD];
 export const QWEN4_ALL_BUILDS = [...QWEN4_MODELS, ...QWEN4_GGUF_BUILDS];
 /** The canonical GGUF build a model name means ("qwen4-35b-a3b-ud-iq4_xs" or "UD-IQ4_XS" -> "UD-IQ4_XS"), else null. */
@@ -60,8 +61,8 @@ export const QWEN4_STRATA_READY = Object.freeze({ mtp: true, vision: false, loop
 /** What a .strata tier takes on a Mac (Metal): converted at install and run on `strata`, so the draft layer and pictures work; Loop is coming. Mirrors qwen4_family.py STRATA_METAL_READY (the host test pins the Python, this and src/lib/qwen4.ts). */
 export const QWEN4_STRATA_METAL_READY = Object.freeze({ mtp: true, vision: true, loop: true });
 /** The draft layer / pictures for a build on a backend: the GGUF build yes everywhere; a .strata tier by the standalone host's table (QWEN4_STRATA_READY), or on Metal by QWEN4_STRATA_METAL_READY. */
-/** A .strata tier on Intel Arc (offered once the installed SYCL strata-q4-lite declares strata_tiers, UD-Q4_K_XL stays the recommendation): Drafting, Loop and pictures are ON. Mirrors qwen4_family.py STRATA_SYCL_READY (the host test pins the Python, this and src/lib/qwen4.ts). */
-export const QWEN4_STRATA_SYCL_READY = Object.freeze({ mtp: true, vision: true, loop: true });
+/** A .strata tier on Intel Arc runs on the main `strata` (one engine, owner 2026-12-14; UD-Q4_K_XL stays the recommendation): the draft layer and pictures are ON (the package holds the CPU picture reader; Control's own word, the catalog row's images, still wins), Loop is OFF as on the main route there. Mirrors qwen4_family.py STRATA_SYCL_READY (the host test pins the Python, this and src/lib/qwen4.ts). */
+export const QWEN4_STRATA_SYCL_READY = Object.freeze({ mtp: true, vision: true, loop: false });
 const qwen4StrataTable = (backend, table, metalTable) => String(backend ?? '').toLowerCase() === 'metal' ? metalTable : String(backend ?? '').toLowerCase() === 'sycl' ? QWEN4_STRATA_SYCL_READY : table;
 export const qwen4MtpReady = (build, table = QWEN4_STRATA_READY, backend = undefined, metalTable = QWEN4_STRATA_METAL_READY) => isQwen4GgufBuild(build) ? true : ['compact', 'balanced', 'ultra'].includes(String(build ?? '').toLowerCase()) && qwen4StrataTable(backend, table, metalTable).mtp === true;
 /** Where a .strata tier READS pictures on the standalone host AND the app turns it on (0.2.29): CUDA only. CUDA was measured (RTX 5070, strata-q4-lite 0.1.76, Compact: pictures answered, decode unchanged until a picture is read; Control passes
@@ -75,6 +76,176 @@ export const QWEN4_STRATA_COMING_NOTE = 'Coming with the engine: the draft layer
 /** The K/V cache format (mirrors qwen4_family.py KV_CHOICES / KV_DEFAULT / KV_READY / KV_BACKENDS and src/lib/qwen4.ts; the host test pins the three): which formats a build takes and which it starts with. */
 export const QWEN4_KV_CHOICES = Object.freeze({ gguf: Object.freeze(['int8', 'fp16', 'k8v4', 'fp8', 'q4_0']), strata: Object.freeze(['int8', 'fp16', 'k8v4', 'fp8', 'q4_0']) });
 export const QWEN4_KV_DEFAULT = Object.freeze({ gguf: 'int8', strata: 'int8' });
+
+/** Optional formats are discovered on demand. A format-only v1 engine can run a single resident request. */
+export function qwen4KvarnOptions(caps) {
+  if (caps?.version !== 1 || !Array.isArray(caps.formats)) return [];
+  const routes = Array.isArray(caps.routes) ? caps.routes : [];
+  return Array.from({ length: 7 }, (_, i) => 'kvarn' + (i + 2)).filter(kv => caps.formats.includes(kv)).map(kv => ({
+    kv,
+    routes: routes.filter(row => Array.isArray(row?.formats) && row.formats.includes(kv)).map(row => ({
+      streaming: row.streaming === true, batch: row.batch === true, split: row.split === true,
+      mtp: row.mtp === true, loop: row.loop === true, pipeline_windows: row.pipeline_windows === true,
+    })),
+  }));
+}
+
+// A nonempty GPU list wins over saved roles (server_parts.engines.gpu_list).
+function kvarnCards(cfg) {
+  const cards = (Array.isArray(cfg.gpu) ? cfg.gpu : String(cfg.gpu ?? '').split(',')).filter(g => String(g).trim());
+  return cards.length ? cards.map(id => String(id).trim()) : Object.entries(parseRoles(cfg.gpu_roles) ?? {}).filter(([, role]) => role !== 'off').map(([id]) => id);
+}
+
+/** The first explicit MTP choice sent to setup. Auto leaves the next setting in charge. */
+export function installMtpChoice(args) {
+  const word = [args.mtp, args.drafting, args.drafter].map(v => String(v ?? '').toLowerCase()).find(v => ['on', 'off', 'mtp'].includes(v));
+  return word === 'off' ? 'off' : word ? 'on' : undefined;
+}
+
+// The native parser consumes these values as a separate token. Normalize before merging user overrides
+// so both spellings of a flag have the same precedence in the checks and in Serve.
+const KVARN_VALUE_FLAGS = new Set(['--pipeline-windows', '--layer-split', '--split-device', '--peer-device',
+  '--adapt-async', '--expert-cache-device1', '--expert-cache-device2', '--expert-cache-device3',
+  '--draft', '--mtp', '--spec', '--spec-min-p', '--max-context']);
+function kvarnTokens(args) {
+  return groups(args).flatMap(group => {
+    const raw = flagOf(group), at = raw.indexOf('=');
+    if (at < 0 || !KVARN_VALUE_FLAGS.has(raw.slice(0, at))) return group;
+    const value = raw.slice(at + 1);
+    if (!value || value.startsWith('--') || group.length !== 1) throw new Error('Expected one value for ' + raw.slice(0, at) + '.');
+    return [raw.slice(0, at), value];
+  });
+}
+
+// Capture edits against the original args_written before converting spellings, as buildConfig does on load.
+function kvarnArgs(cfg) {
+  const args = kvarnTokens(cfg.args), user = kvarnTokens(captureUserArgs(cfg));
+  return { args, user, flags: groups(merge(args, user)) };
+}
+
+/** A pipeline route advertises capabilities, not the actual split or drafter. Setup may still choose both. */
+export function qwen4KvarnPipeline(cfg, setup = null, baseDir = '.') {
+  return checkKvarnPipeline(cfg, setup, baseDir, kvarnArgs(cfg).flags);
+}
+// Native split lists require ASCII digits. Number() alone would accept hex and exponents.
+const decimal = value => /^\d+$/.test(value) && Number(value) <= 2147483647;
+function pipelineList(value, key) {
+  const items = value.split(',');
+  if (!items.every(decimal)) throw new Error(key + ' needs a comma-separated list of decimal integers.');
+  return items.map(Number);
+}
+function checkKvarnPipeline(cfg, setup, baseDir, flags) {
+  const get = key => {
+    const g = flags.findLast(g => flagOf(g) === key);
+    return g && (g[1] ?? '');
+  };
+  const enabled = key => !['0', 'off', 'false', 'no', 'none'].includes(get(key) ?? '0');
+  if (!enabled('--pipeline-windows')) return false;
+  const mode = get('--pipeline-windows');
+  if (!['1', '2'].includes(mode)) throw new Error('Choose --pipeline-windows 0, 1 or 2.');
+  if (setup ? setup.loop === 'on' : qwen4LoopChoice(cfg) === 'on') throw new Error('Loop requires one request at a time without pipelined windows.');
+  for (const g of flags) {
+    if (KVARN_VALUE_FLAGS.has(flagOf(g)) && (g.length !== 2 || !g[1])) throw new Error('Expected one value for ' + flagOf(g) + '.');
+  }
+  if (get('--max-ctx') !== undefined || (get('--max-context') !== undefined && !decimal(get('--max-context')))) throw new Error('Use --max-context with a decimal token count.');
+  if (flags.some(g => flagOf(g).startsWith('--batch-mtp='))) throw new Error('--batch-mtp takes no value.');
+  const placement = setup ? { gpu: setup.gpuRoles ? undefined : setup.gpus ?? setup.gpu, gpu_roles: setup.gpuRoles } : cfg;
+  const cards = kvarnCards(placement);
+  const explicit = get('--layer-split');
+  const splitDevice = get('--split-device');
+  const devices = splitDevice === undefined ? undefined : pipelineList(splitDevice, '--split-device');
+  const single = cards.length ? cards.length < 2 : placement.gpu_roles || (!setup && !explicit);
+  if (single || get('--peer-device') !== undefined || !cards.every(decimal) || new Set(cards.map(Number)).size !== cards.length
+      || devices?.some((id, i) => id < 1 || (cards.length && id >= cards.length) || devices.indexOf(id) !== i)) {
+    throw new Error('Pipelined windows need a layer split across distinct GPUs.');
+  }
+  // Serve requires a saved cut for each later card. Only a raw --layer-split may use fewer visible cards.
+  const cuts = explicit ?? (setup ? '' : String(cfg.layer_split ?? '').toLowerCase().split(',').map(s => s.trim()).join(','));
+  const points = cuts && cuts !== 'auto' ? pipelineList(cuts, '--layer-split') : [];
+  // q4_lite has 40 layers. SplitDrive holds up to eight stages.
+  if (points.some((n, i) => n < 2 || n >= 40 || (i && n <= points[i - 1]))) throw new Error('The layer split must rise from 2 through 39.');
+  const stages = points.length ? points.length + 1 : devices ? devices.length + 1 : cards.length;
+  if (stages > 8) throw new Error('Pipelined windows support up to eight stages.');
+  if (points.length && explicit === undefined && cards.length !== stages) throw new Error('The saved layer split needs one cut per GPU after the first.');
+  if ((devices && devices.length + 1 !== stages) || (cards.length && stages > cards.length)) throw new Error('The pipeline layer split does not match the selected GPUs.');
+  if (mode === '1' && stages > 2) throw new Error('--pipeline-windows 1 needs exactly two stages.');
+  if (!['0', '1'].includes(get('--adapt-async') ?? '0')) throw new Error('Choose --adapt-async 0 or 1.');
+  if (stages > 2 && enabled('--adapt-async')) throw new Error('Pipelined windows on three or more stages do not support --adapt-async.');
+  if ([1, 2, 3].some(i => enabled('--expert-cache-device' + i))) throw new Error('Pipelined windows do not support remote expert caches.');
+  // Serve replaces plain speculation with the sidecar's K. Native MTP uses kVerifyNarrowT (8), independently of lookup windows.
+  const sidecar = cfg[QWEN4_MTP_KEY], k = cfg.qwen4_mtp_spec;
+  const spec = sidecar ? (Number.isInteger(k) && k !== 0 ? k : 3) : get('--spec');
+  const minP = get('--spec-min-p');
+  if (!sidecar && minP !== undefined && (!/^(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(minP) || !Number.isFinite(Number(minP)))) throw new Error('Choose a finite nonnegative --spec-min-p.');
+  const disabled = setup ? installMtpChoice(setup) === 'off' || setup.drafting === 'dflash2'
+    : cfg.mtp === false || String(cfg[QWEN4_MTP_MODE_KEY]).toLowerCase() === 'off' || cfg.drafting === 'dflash2'
+      || !decimal(spec) || Number(spec) < 2 || Number(spec) > 8
+      || (sidecar ? !statSync(resolve(baseDir, sidecar, 'dense.bin'), { throwIfNoEntry: false })?.isFile()
+        : cfg.drafting === 'off' || !get('--mtp'));
+  if (disabled || !['mtp', 'auto'].includes(get('--draft') ?? 'mtp')) throw new Error('Pipelined windows need MTP with --spec 2 through 8.');
+  return true;
+}
+
+/** Validate both the requested setup and the eventual launch against one installed route. */
+export function checkQwen4Kvarn(cfg, choice, options, baseDir = '.', setup = null) {
+  if (cfg.exe !== 'component:' + QWEN4_COMPONENT || cfg.arch !== QWEN4_ARCH || (cfg.backend ?? 'cuda') !== 'cuda'
+      || !isQwen4GgufBuild(qwen4BuildOfConfig(cfg)) || !/\.gguf$/i.test(qwen4ModelArg(cfg))) {
+    throw new Error('KVarN needs a Qwen4 GGUF model with the installed CUDA engine.');
+  }
+  const loop = qwen4LoopChoice(cfg) === 'on';
+  if (choice?.loop !== undefined && choice.loop !== loop) throw new Error('The prepared Loop setting differs from the chosen setting.');
+  const adapter = loop && resolve(baseDir, cfg[QWEN4_LOOP_KEY]);
+  if (loop && (!qwen4LoopReadyFor(cfg) || !statSync(adapter, { throwIfNoEntry: false })?.isFile())) throw new Error(QWEN4_LOOP_MISSING);
+  const { kv, context, resident, parallel } = choice ?? {};
+  const option = options.find(item => item.kv === kv);
+  if (!option) throw new Error('The installed engine does not offer this KVarN format.');
+  if (!Number.isInteger(context) || context < 1 || context > 1048576 || !Number.isInteger(resident) || resident < 0 || resident > context
+      || !Number.isInteger(parallel) || parallel < 1 || parallel > QWEN4_PARALLEL_MAX) {
+    throw new Error('Choose a valid resident window and number of concurrent requests.');
+  }
+  const { args, user, flags } = kvarnArgs(cfg);
+  const flag = g => flagOf(g).split('=')[0];
+  if (!loop && flags.some(g => QWEN4_ALL_LOOP_FLAGS.includes(flag(g)))) throw new Error(QWEN4_LOOP_MISSING);
+  const has = key => flags.some(g => flag(g) === key);
+  const ctx = flags.filter(g => ['--max-context', '--max-ctx'].includes(flag(g))).at(-1);
+  if (Number(ctx?.[1] ?? ctx?.[0].split('=')[1]) !== context) throw new Error('The prepared model context differs from the selected context. Apply the new context first.');
+  const required = [];
+  if (resident > 0 && resident < context) {
+    if (process.env.STRATA_KV_MAIN_OFF !== undefined || cfg.env?.STRATA_KV_MAIN_OFF !== undefined) throw new Error('STRATA_KV_MAIN_OFF disables the selected window.');
+    required.push('streaming');
+  }
+  if (parallel > 1) required.push('batch');
+  const pipeline = checkKvarnPipeline(cfg, setup, baseDir, flags);
+  if (pipeline) required.push('pipeline_windows');
+  if (loop) {
+    if (parallel !== 1) throw new Error('Loop requires one request at a time without pipelined windows.');
+    required.push('loop');
+  }
+  if (required.length) {
+    const count = kvarnCards(cfg).length;
+    if (pipeline || has('--layer-split') || (count > 1 && !has('--peer-device'))) required.push('split');
+    const requested = setup && installMtpChoice(setup);
+    const saved = cfg.mtp !== false && cfg[QWEN4_MTP_MODE_KEY] !== 'off' && (cfg[QWEN4_MTP_KEY] || has('--mtp') || has('--batch-mtp'));
+    if (!loop && (pipeline || requested === 'on' || (requested !== 'off' && saved))) required.push('mtp');
+    if (!option.routes.some(row => required.every(key => row[key] === true))) throw new Error('The engine does not support this KVarN combination (' + required.join(', ') + ').');
+  }
+  return { args, user, loop, adapter };
+}
+
+/** Apply an explicit Expert choice only to the launch copy, after user flags, GPU placement and drafting. */
+export function qwen4KvarnLaunch(cfg, choice, options, baseDir = '.') {
+  const { args, user, loop, adapter } = checkQwen4Kvarn(cfg, choice, options, baseDir);
+  const { kv, resident, parallel } = choice;
+  const replace = new Set(['--kv', '--kv-resident', '--kv-tail', '--kv-tail-tokens', '--kv-kvarn-iters', '--batch', '--parallel', '--slots', '--k', '--v']);
+  // Serve supplies the adapter and plain speculation from the Loop key. Keep saved draft settings intact.
+  if (loop) for (const key of [...QWEN4_ALL_LOOP_FLAGS, '--mtp', '--batch-mtp', '--spec', '--spec-min-p']) replace.add(key);
+  const strip = args => groups(args).filter(g => !replace.has(flagOf(g).split('=')[0])).flat();
+  const next = { ...cfg, parallel, args: [...strip(args), '--kv', kv, '--kv-resident', String(resident)] };
+  if (loop) Object.assign(next, { [QWEN4_LOOP_KEY]: adapter, [QWEN4_MTP_KEY]: undefined, [QWEN4_MTP_MODE_KEY]: undefined, mtp: false, drafting: 'off' });
+  if (cfg.user_args) next.user_args = strip(user);
+  if (cfg.args_written) next.args_written = [...next.args];
+  return next;
+}
 /** Per (source/format): does the engine take it today? Only a true is offered or written (every format is ready on both engines; the standalone host's crash is fixed by f-0226-q4-kvfix: qwen4_family.py KV_READY is the table, turn an entry off there and here together). */
 export const QWEN4_KV_READY = Object.freeze({ 'gguf/fp16': true, 'gguf/int8': true, 'gguf/k8v4': true, 'gguf/q4_0': true, 'gguf/fp8': true, 'strata/fp16': true, 'strata/int8': true, 'strata/k8v4': true, 'strata/q4_0': true, 'strata/fp8': true });
 export const QWEN4_KV_BACKENDS = Object.freeze({ fp8: Object.freeze(['cuda']) });
@@ -97,18 +268,23 @@ export const qwen4LoopReady = (build, backend, table = QWEN4_LOOP_READY) => {
 };
 /** The build name of a saved run config: from its model name (qwen4-35b-a3b-<build>), else from the model file it names (Qwen4-35B-A3B-<Build>.strata, or a .gguf trunk = UD-Q4_K_XL), else null. */
 export function qwen4BuildOfConfig(config) {
-  const named = /^qwen4-35b-a3b-(compact|balanced|ultra|ud-q4_k_xl|ud-iq4_xs|ud-iq3_xxs|ud-q5_k_xl|ud-q6_k_xl|ud-q8_k_xl|gsq-rco-iq2_s|gsq-rco-q2_k_xl|gsq-rco-iq3_xxs|gsq-rco-iq3_s)$/i.exec(String(config?.model_name ?? ''));
+  const named = /^qwen4-35b-a3b-(compact|balanced|ultra|ud-q4_k_xl|ud-iq4_xs|ud-iq3_xxs|ud-q5_k_xl|ud-q6_k_xl|ud-q8_k_xl|ud-q4_k_m|gsq-rco-iq2_s|gsq-rco-q2_k_xl|gsq-rco-iq3_xxs|gsq-rco-iq3_s|gsq-rco-iq3_xxs-abliterated|gsq-rco-iq2_s-abliterated|ukisai-gsq-rco-iq2_s|ukisai-gsq-rco-q2_k_xl|ukisai-gsq-rco-iq3_xxs|ukisai-gsq-rco-iq3_s|gsq-rco-q3_k_xxs|gsq-rco-q3_k|gsq-rco-q3_k_xl|gsq-rco-q4_k_s)$/i.exec(String(config?.model_name ?? ''));
   if (named) return { compact: 'Compact', balanced: 'Balanced', ultra: 'Ultra' }[named[1].toLowerCase()] ?? qwen4GgufBuildOf(named[1]);
   const file = String(qwen4ModelArg(config) ?? ''), strata = /Qwen4-35B-A3B-(Compact|Balanced|Ultra)\.strata$/i.exec(file);
   if (strata) return strata[1][0].toUpperCase() + strata[1].slice(1).toLowerCase();
-  const trunk = /trunk40-(UD-IQ4_XS|UD-IQ3_XXS|UD-Q5_K_XL|UD-Q6_K_XL|UD-Q8_K_XL|GSQ-RCO-IQ2_S|GSQ-RCO-Q2_K_XL|GSQ-RCO-IQ3_XXS|GSQ-RCO-IQ3_S)\.gguf$/i.exec(file);       // the trunk view of a quant other than the default (qwen4_family.gguf_trunk_view)
+  const trunk = /trunk40-(UD-IQ4_XS|UD-IQ3_XXS|UD-Q5_K_XL|UD-Q6_K_XL|UD-Q8_K_XL|UD-Q4_K_M|GSQ-RCO-IQ2_S|GSQ-RCO-Q2_K_XL|GSQ-RCO-IQ3_XXS|GSQ-RCO-IQ3_S|GSQ-RCO-IQ3_XXS-abliterated|GSQ-RCO-IQ2_S-abliterated|UkisAI-GSQ-RCO-IQ2_S|UkisAI-GSQ-RCO-Q2_K_XL|UkisAI-GSQ-RCO-IQ3_XXS|UkisAI-GSQ-RCO-IQ3_S|GSQ-RCO-Q3_K_XXS|GSQ-RCO-Q3_K|GSQ-RCO-Q3_K_XL|GSQ-RCO-Q4_K_S)\.gguf$/i.exec(file);       // the trunk view of a quant other than the default (qwen4_family.gguf_trunk_view)
   return /\.gguf$/i.test(file) ? (trunk ? qwen4GgufBuildOf(trunk[1]) : QWEN4_GGUF_BUILD) : null;
 }
 /** Loop is supported for the build and backend this run config names. */
 export const qwen4LoopReadyFor = (config, table = QWEN4_LOOP_READY) => qwen4LoopReady(qwen4BuildOfConfig(config), config?.backend, table);
 /** The sidecar and the picture reader are supported for the build this run config names. */
 export const qwen4MtpReadyFor = (config, table = QWEN4_STRATA_READY) => qwen4MtpReady(qwen4BuildOfConfig(config), table, config?.backend);
-export const qwen4VisionReadyFor = (config, table = QWEN4_STRATA_READY, engineReady = undefined) => qwen4VisionReady(qwen4BuildOfConfig(config), table, config?.backend, QWEN4_STRATA_METAL_READY, engineReady);
+/** AMD-ONE 0.2.33 (one engine on AMD): a .strata tier whose run config the move to the main engine converted (`--native <Tier>.gguf` and `--pack`) runs on the main `strata`, which reads pictures with the
+ *  package's reader and reserves no card memory for it at start (the 0.2.33 AMD gate: code4217 read on the RX 7900 XT, RX 6700 XT, R9700 and Strix Halo; decode with pictures on = off).  A tier still on
+ *  strata-q4-lite (`--model <Tier>.strata`: a card of no gated class, several requests at once, STRATA_QWEN4_ON_MAIN=0) keeps QWEN4_STRATA_VISION_BACKENDS.hip = false (the start-time reserve). */
+export const qwen4MainRouteConfig = config => { const a = Array.isArray(config?.args) ? config.args.map(String) : []; return a.includes('--native') && a.includes('--pack'); };
+export const qwen4VisionReadyFor = (config, table = QWEN4_STRATA_READY, engineReady = undefined) => qwen4VisionReady(qwen4BuildOfConfig(config), table, config?.backend, QWEN4_STRATA_METAL_READY, engineReady)
+  || (engineReady === true && String(config?.backend ?? '').toLowerCase() === 'hip' && ['compact', 'balanced', 'ultra'].includes(String(qwen4BuildOfConfig(config) ?? '').toLowerCase()) && qwen4MainRouteConfig(config));
 export const QWEN4_LOOP_COMING_LABEL = 'Loop (2 steps) - coming soon';
 export const QWEN4_LOOP_COMING_NOTE = 'Coming soon: Loop (2 steps) needs engine support that is not in this release yet. It stays off for now.';
 /** The Loop choice of a saved run config as the menu says it: on when the key names a file, else off. */
@@ -128,17 +304,18 @@ export function withoutQwen4Loop(args) {
 /** A model file or name that is one of the owner's .strata builds (Compact, Balanced, Ultra: they run on the standalone strata-q4-lite), not the Unsloth GGUF and not unknown. */
 export const qwen4StrataModel = model => { const b = qwen4BuildOfConfig({ args: ['--model', String(model ?? '')], model_name: String(model ?? '') }); return !!b && qwen4LoopSource(b) === 'strata'; };
 /** A .strata tier on a Mac runs the qwen4exp `strata` (the GGUF spelling with the tier's coda), not the standalone strata-q4-lite (cuda / hip: the two flags only). */
-/** Opt-in switch to run Qwen4 `.strata` tiers on the main `strata` engine on CUDA/HIP/SYCL (mirrors qwen4_family.py QWEN4_ON_MAIN_ENV and ENGINE_CAPABILITY_FLAGS["strata_on_main"]). Off by default. */
+/** Opt-in switch to run Qwen4 `.strata` tiers on the main `strata` engine on CUDA/HIP/SYCL (mirrors qwen4_family.py QWEN4_ON_MAIN_ENV and ENGINE_CAPABILITY_FLAGS["strata_on_main"]). Unset: NVIDIA and Intel always run the tiers on the main engine (one engine, owner 2026-12-14; 0 changes nothing there), AMD keeps strata-q4-lite; 1 puts an AMD tier on the main engine, 0 keeps strata-q4-lite. */
 export const QWEN4_ON_MAIN_ENV = 'STRATA_QWEN4_ON_MAIN';
 export const QWEN4_ON_MAIN_CAPABILITY = 'strata_on_main';
 export const QWEN4_ON_MAIN_SWITCH = Object.freeze({
   id: 'qwen4_on_main',
   label: 'Use main strata engine',
   group: 'Serving',
-  hint: 'Opt-in: converts the dense half of Compact/Balanced/Ultra once and runs routed experts in place on the main strata engine with CPU pool offload (sets STRATA_QWEN4_ON_MAIN=1).',
+  hint: 'Always use the main strata engine for Compact/Balanced/Ultra (sets STRATA_QWEN4_ON_MAIN=1). Only AMD needs it: on NVIDIA, Intel and Mac every tier runs on the main strata engine (one engine, 0.2.32).',
   default: 'off',
   env: Object.freeze({ [QWEN4_ON_MAIN_ENV]: '1' }),
 });
+/** Is the main engine on for this env / these engine capabilities?  The switch says it when it is set; with a declared capability and no switch this only says the engine CAN run it: whether a given tier does is the Control's rule (qwen4_family.main_route_default). */
 export function qwen4OnMainEnabled(env = process.env, capabilities = null) {
   const raw = env?.[QWEN4_ON_MAIN_ENV];
   if (raw !== undefined && raw !== null && String(raw).trim() !== '') {

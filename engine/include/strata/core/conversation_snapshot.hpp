@@ -9,6 +9,13 @@
 
 namespace strata::core {
 
+namespace conversation_detail {
+// Extended records and index rows are contiguous. Exact history remains
+// synchronous so whole-session validation never races its host copy.
+bool park_extended(ConversationKv& image, const QsaState& st, const std::array<size_t, 5>& keep, std::string& error);
+const uint8_t* extended_slot(const ConversationKv& image, size_t part, size_t bytes);
+}
+
 // Caller synchronizes the device before saving, and after restoring all layers.
 // include_index is false for the draft layer (its attention has no indexer).
 size_t conversation_kv_bytes(const QsaState& state, const ModelGeometry& g, int64_t upto, bool include_index);
@@ -165,6 +172,13 @@ struct ConversationKvSwapLayer {
     int format = 0;
     int64_t cells = 0, pooled_rows = 0, page_size = 0;
     ConversationBuffer pooled;
+    // Extended layers exchange only mapped records in place. The exact
+    // history lives in a device ring and is saved separately like the index.
+    ConversationBuffer exact[2];
+    std::array<size_t, 2> exact_limit{};
+    ExtendedKvView incoming_view;
+    int64_t active_tokens = 0;
+    size_t mapped_parts() const { return state->extended ? 2 : 4; }
 };
 struct ConversationSwapPlan {
     std::vector<ConversationKvSwapLayer> layers;
@@ -193,7 +207,7 @@ ConversationSwap conversation_snapshot_swap(ConversationSwapPlan& plan, SavedCon
 bool conversation_kv_swap_prepare(ConversationSwapPlan& plan, SavedConversation& incoming,
                                   const SessionState& session, const ModelGeometry& g,
                                   const QsaState* draft, int64_t active_tokens, std::string& error);
-bool conversation_kv_swap_reserve(ConversationSwapPlan& plan, uint8_t* scratch, size_t block_bytes,
+bool conversation_kv_swap_reserve(ConversationSwapPlan& plan, const ModelGeometry& g, uint8_t* scratch, size_t block_bytes,
                                   bool& transfer_failed, std::string& error);
 void conversation_kv_swap_rollback(ConversationSwapPlan& plan);
 bool conversation_kv_swap_exchange(ConversationSwapPlan& plan, const ModelGeometry& g,

@@ -2,6 +2,7 @@
 """Split serving (serve/split.py): the exactness check and the speed comparison, run on a test box with the real engine.
 
   python3 tools/split_serve_check.py exact CONFIG.json OUT.json [--tokens N]
+  python3 tools/split_serve_check.py handoff CONFIG.json OUT.json [--prompt 4096] [--tokens 64]
   python3 tools/split_serve_check.py bench CONFIG.json OUT.json --arm layer|single|split [--reps 3]
 
 Run it from the repository root (it imports serve.server and serve.split).  CONFIG.json:
@@ -18,6 +19,9 @@ then the prefill engine reads the same prompt, saves the session, a fresh decode
 the state fingerprint (STRATA_STATE_HASH) of the prefill engine and of the decode engine right after the restore, then the
 answer's token ids and the fingerprint after the answer.
 
+handoff: compare two cold continuations with a decode-only engine. Require a full SplitEngine transfer on the
+first prompt and a real restore refusal on a missing file on the second. Use deterministic settings as for exact.
+
 bench: one arm per call (run it in its own job so the engines start fresh):
   layer  one engine over both cards (--layer-split auto), the normal two-card setup
   single one engine on the decode card
@@ -32,10 +36,13 @@ import re
 import sys
 import threading
 import time
+from contextlib import closing
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from serve import server as srv          # noqa: E402
 from serve import split as split_mod     # noqa: E402
+from strata_control.split_engine import ram_gib  # noqa: E402
 
 
 def read_ids(path):
@@ -55,10 +62,7 @@ def session_dir(cfg):
 
 
 def mem_available_gib():
-    for line in open("/proc/meminfo"):
-        if line.startswith("MemAvailable"):
-            return int(line.split()[1]) / 1048576.0
-    return 0.0
+    return ram_gib()[1]
 
 
 def make_engine(cfg, gpus, tag, extra_args=(), arena=None, min_free_gib=8.0, state_hash=False):
@@ -208,6 +212,74 @@ def cmd_exact(a, cfg):
     return 0 if ok else 1
 
 
+def handoff_trial(engine, ids, tokens, reference, *, force_failure):
+    """Observe the native RESTORED reply and RESUME count before SplitEngine folds the two engines' timings together."""
+    decoder = engine.decode
+    restore = decoder.session_file
+    before = engine.split_view()
+    row = {}
+
+    def observed_restore(action, path):
+        if action != "restore":
+            raise ValueError("expected a decoder restore")
+        row["file_bytes"] = os.path.getsize(path)
+        if force_failure:
+            path += ".missing"
+            if os.path.lexists(path):
+                raise FileExistsError(path)
+        try:
+            result = restore(action, path)
+        except srv.SessionRefused as exc:
+            row["refusal"] = exc.kind
+            raise
+        row["restored"] = result
+        return result
+
+    with patch.object(decoder, "session_file", observed_restore):
+        run = run_gen(engine, ids, tokens)
+    after = engine.split_view()
+    delta = {key: after[key] - before[key] for key in ("requests", "handed_over", "fallbacks", "short", "bytes")}
+    # SplitEngine replaces last["reused"] with the prefill card's count. RESUME stays on the decoder.
+    row.update(delta=delta, resumed=decoder.reused, generated=len(run["tokens"]),
+               continuation_equal=bool(run["tokens"]) and run["tokens"] == reference["tokens"] and
+               run["last"].get("finish") == reference["last"].get("finish"))
+    size = row.get("file_bytes", 0)
+    if force_failure:
+        expected = dict(requests=1, handed_over=0, fallbacks=1, short=0, bytes=0)
+        route = row.get("refusal") == "io" and row["resumed"] == 0
+    else:
+        expected = dict(requests=1, handed_over=1, fallbacks=0, short=0, bytes=size)
+        restored = row.get("restored", {})
+        route = restored.get("tokens") == row["resumed"] == len(ids) - 1 and restored.get("bytes") == size
+    row["ok"] = size > 0 and delta == expected and route and row["continuation_equal"]
+    return row
+
+
+def cmd_handoff(a, cfg):
+    keys = ("prefill_gpu", "decode_gpu", "min_prompt_tokens", "prefill_args", "decode_args")
+    spec = split_mod.split_spec({"split_serve": {k: cfg[k] for k in keys if k in cfg}})
+    split_mod.check_cfg(cfg, spec)
+    ids = read_ids(os.path.join(cfg["prompts"], f"pp_{a.prompt}.txt"))[:a.prompt]
+    if len(ids) != a.prompt or len(ids) - 1 < max(1, spec["min_prompt_tokens"]) or a.tokens < 1:
+        raise SystemExit("handoff needs a full prompt above min_prompt_tokens and positive --tokens")
+    # A distinct first token keeps the second request cold on both the reference and the split decoder.
+    prompts = [ids, [1 if ids[0] != 1 else 2] + ids[1:]]
+
+    def start(role, tag):
+        return make_engine(cfg, spec[role + "_gpu"], tag, extra_args=spec[role + "_args"], arena=cfg.get("arena"))
+
+    with closing(start("decode", "reference")) as ref:
+        refs = [run_gen(ref, prompt, a.tokens) for prompt in prompts]
+    with closing(start("prefill", "prefill")) as pe, closing(start("decode", "decode")) as de:
+        eng = split_mod.SplitEngine(pe, de, min_tokens=spec["min_prompt_tokens"], work_dir=os.path.abspath(session_dir(cfg)))
+        rows = {name: handoff_trial(eng, prompts[i], a.tokens, refs[i], force_failure=i == 1)
+                for i, name in enumerate(("transfer", "fallback"))}
+    with open(a.out, "w") as out:
+        json.dump({"prompt_tokens": len(ids), **rows}, out, indent=1)
+    print(json.dumps(rows, indent=1), flush=True)
+    return 0 if all(row["ok"] for row in rows.values()) else 1
+
+
 WORKLOADS = [
     ("p8k", {"prompt": 8192, "gen": 256}),
     ("p32k", {"prompt": 32768, "gen": 256}),
@@ -301,7 +373,7 @@ def cmd_bench(a, cfg):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["exact", "bench"])
+    ap.add_argument("mode", choices=["exact", "handoff", "bench"])
     ap.add_argument("config")
     ap.add_argument("out")
     ap.add_argument("--tokens", type=int, default=64)
@@ -312,7 +384,7 @@ def main():
     a = ap.parse_args()
     cfg = json.load(open(a.config))
     os.makedirs(cfg["dir"], exist_ok=True)
-    return cmd_exact(a, cfg) if a.mode == "exact" else cmd_bench(a, cfg)
+    return {"exact": cmd_exact, "handoff": cmd_handoff, "bench": cmd_bench}[a.mode](a, cfg)
 
 
 if __name__ == "__main__":

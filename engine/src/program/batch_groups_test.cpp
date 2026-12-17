@@ -32,6 +32,22 @@ bg::Input in(int batch, int stages) {
 }  // namespace
 
 int main() {
+    check(bg::overlap_draft(true, true, true, false, 2, 4, 2, 1, nullptr, nullptr),
+          "SM86 KVarN4: overlap ordinary piped drafts by default");
+    check(!bg::overlap_draft(true, true, true, false, 2, 4, 2, 1, "0", nullptr) &&
+          !bg::overlap_draft(true, true, true, false, 2, 4, 2, 1, nullptr, "0"),
+          "either overlap or SM86 performance disable keeps serial draft submission");
+    check(!bg::overlap_draft(false, true, true, false, 2, 4, 2, 1, "1", nullptr) &&
+          !bg::overlap_draft(true, false, true, false, 2, 4, 2, 1, "1", nullptr) &&
+          !bg::overlap_draft(true, true, false, false, 2, 4, 2, 1, "1", nullptr) &&
+          !bg::overlap_draft(true, true, true, true, 2, 4, 2, 1, "1", nullptr),
+          "overlap cannot force other hardware, formats, draft-off or lookup");
+    check(!bg::overlap_draft(true, true, true, false, 3, 4, 2, 1, "1", nullptr) &&
+          !bg::overlap_draft(true, true, true, false, 2, 2, 2, 1, "1", nullptr) &&
+          !bg::overlap_draft(true, true, true, false, 2, 4, 1, 1, "1", nullptr) &&
+          !bg::overlap_draft(true, true, true, false, 2, 4, 2, 2, "1", nullptr),
+          "overlap cannot force an unmeasured pipeline shape");
+
     std::printf("batch_groups_test\n");
     check(bg::disable_default_self_commit("1", nullptr) && !bg::disable_default_self_commit("1", "1") &&
           !bg::disable_default_self_commit("1", "0") && !bg::disable_default_self_commit("0", nullptr),
@@ -291,6 +307,48 @@ int main() {
     check(!bg::slot_read_ahead_on("1", "1", nullptr) && !bg::slot_read_ahead_on("1", nullptr, "1") && !bg::slot_read_ahead_on(nullptr, "1", "1") &&
           !bg::slot_read_ahead_on("1", "1", "0") && bg::slot_read_ahead_on("1", "1", "1"),
           "slot read ahead: only with the slot read, the wide read and its own switch");
+
+    // STRATA_DF2_MAX_ACTIVE_SLOTS / STRATA_DF2_BATCH_AUTO (#8956): opt-in batch DFlash2 backoff
+    check(bg::df2_max_active_slots(nullptr, nullptr, true) == 0 &&
+          bg::df2_max_active_slots("", "", true) == 0 &&
+          bg::df2_max_active_slots(nullptr, "0", true) == 0,
+          "df2 backoff: unset defaults stay off");
+    check(bg::df2_max_active_slots(nullptr, "1", true) == bg::kDf2AutoMaxActiveSlots,
+          "df2 backoff: STRATA_DF2_BATCH_AUTO=1 defaults to 4 active slots on native GGUF");
+    check(bg::df2_max_active_slots(nullptr, "1", false) == 0,
+          "df2 backoff: STRATA_DF2_BATCH_AUTO=1 stays off on non-native packs unless explicit threshold set");
+    check(bg::df2_max_active_slots("6", nullptr, false) == 6 &&
+          bg::df2_max_active_slots("4", "1", true) == 4 &&
+          bg::df2_max_active_slots("8", "1", true) == 8,
+          "df2 backoff: explicit STRATA_DF2_MAX_ACTIVE_SLOTS sets threshold");
+    check(bg::df2_max_active_slots("0", "1", true) == 0 &&
+          bg::df2_max_active_slots("-2", "1", true) == 0,
+          "df2 backoff: explicit <=0 disables STRATA_DF2_BATCH_AUTO=1");
+    check(!bg::df2_batch_backoff(16, 0) && !bg::df2_batch_backoff(1, 4) && !bg::df2_batch_backoff(4, 4),
+          "df2 backoff: active <= threshold or disabled keeps DFlash2 active");
+    check(bg::df2_batch_backoff(5, 4) && bg::df2_batch_backoff(16, 4) && bg::df2_batch_backoff(32, 4),
+          "df2 backoff: active > threshold engages backoff");
+    {
+        struct Drafter {
+            int resets = 0;
+            void reset() { ++resets; }
+        } d;
+        bool skipped = false;
+        auto collect = [&](int active) {
+            return bg::df2_collect_taps(bg::df2_batch_backoff(active, 4), skipped, d);
+        };
+        check(collect(2) && !skipped && d.resets == 0, "df2: ordinary windows keep the ring");
+        check(!collect(5) && !collect(5) && skipped && d.resets == 0, "df2: high concurrency skips taps");
+        check(collect(2) && !skipped && d.resets == 1, "df2: 5 to 2 resets stale taps before collecting fresh rows");
+        check(collect(2) && d.resets == 1, "df2: subsequent windows retain fresh taps");
+        skipped = true;   // admitted during backoff
+        check(collect(4) && !skipped && d.resets == 2, "df2: skipped admission recovers at the threshold");
+    }
+    check(bg::df2_canonical_slot_order(true, false, true, 8, 8) &&
+          bg::df2_canonical_slot_order(true, true, false, 4, 64) &&
+          !bg::df2_canonical_slot_order(true, false, true, 16, 8) &&
+          !bg::df2_canonical_slot_order(false, false, true, 4, 8),
+          "df2 backoff: canonical ascending slot order when all active slots fit in one window");
 
     std::printf("%s\n", g_fail == 0 ? "batch_groups_test: all passed" : "batch_groups_test: FAILED");
     return g_fail == 0 ? 0 : 1;

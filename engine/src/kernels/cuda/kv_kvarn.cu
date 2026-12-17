@@ -392,7 +392,7 @@ __device__ void pack_tile(SealScratch& scratch, KvarnRecord<Bits>& record, KvExt
 
 template<int KBits, int VBits>
 __global__ void kvarn_seal_group_kernel(const KvExtDesc* desc, KvExtAppend host, const KvExtAppend* device,
-                                        KvExtCurrent current, uint32_t heads, uint32_t dim, uint32_t prepared_rows) {
+                                        KvExtCurrent current, uint32_t heads, uint32_t dim, uint32_t prepared_rows, KvarnStage stage) {
     auto& state = *desc->state;
     // Read status once per CTA. A failing CTA can stop other provisional work,
     // but the decision must be uniform before any CTA-wide barrier.
@@ -433,7 +433,13 @@ __global__ void kvarn_seal_group_kernel(const KvExtDesc* desc, KvExtAppend host,
     const bool key = (blockIdx.x & 1) == 0;
     const uint64_t head_slice = tile % plane_tiles;
     const uint64_t channel = head_slice * width;
-    const uint64_t record_index = (start / width) * plane_tiles + head_slice;
+    const uint64_t index = start / width;
+    if (stage.k && (!stage.v || index < stage.first || index - stage.first >= stage.groups)) {
+        if (threadIdx.x == 0) atomicCAS(&state.status, 0u, static_cast<uint32_t>(KvExtStatus::InvalidAppend));
+        return;
+    }
+    const uint64_t record_index = (stage.k ? index - stage.first : index) * plane_tiles + head_slice;
+    void* base = stage.k ? (key ? stage.k : stage.v) : (key ? desc->k_records : desc->v_records);
     __shared__ SealScratch scratch;
     if (load_tile(scratch, key ? desc->k_ring : desc->v_ring, key ? current.k : current.v,
                   static_cast<uint32_t>(start), append.pos0, desc->ring_mask, uint64_t{heads} * dim, channel, key)) {
@@ -455,13 +461,16 @@ __global__ void kvarn_seal_group_kernel(const KvExtDesc* desc, KvExtAppend host,
         select_best(scratch, best, pass + 1 < desc->iterations);
     }
     if constexpr (KBits == VBits) {
-        auto* records = static_cast<KvarnRecord<KBits>*>(key ? desc->k_records : desc->v_records);
+        auto* records = static_cast<KvarnRecord<KBits>*>(base);
         pack_tile(scratch, records[record_index], state, key);
     } else if (key) {
-        pack_tile(scratch, static_cast<KvarnRecord<KBits>*>(desc->k_records)[record_index], state, true);
+        pack_tile(scratch, static_cast<KvarnRecord<KBits>*>(base)[record_index], state, true);
     } else {
-        pack_tile(scratch, static_cast<KvarnRecord<VBits>*>(desc->v_records)[record_index], state, false);
+        pack_tile(scratch, static_cast<KvarnRecord<VBits>*>(base)[record_index], state, false);
     }
+    if (stage.mapped_writeback && threadIdx.x == 0)
+        atomicAdd(reinterpret_cast<unsigned long long*>(stage.mapped_writeback),
+                  static_cast<unsigned long long>(key ? sizeof(KvarnRecord<KBits>) : sizeof(KvarnRecord<VBits>)));
 }
 
 template<int Bits>
@@ -481,7 +490,7 @@ __global__ void unpack_records(const KvarnRecord<Bits>* records, float* tiles, b
 
 cudaError_t launch_seal(const KvExtDesc* desc, KvExtAppend host, const KvExtAppend* device,
                         KvExtCurrent current, uint32_t heads, uint32_t dim, uint32_t groups, cudaStream_t stream,
-                        KvExtFormat format, uint32_t prepared_rows = 0) {
+                        KvExtFormat format, uint32_t prepared_rows = 0, KvarnStage stage = {}) {
     const auto id = static_cast<uint32_t>(format);
     const auto k_bits = kv_ext_kvarn_k_bits(id), v_bits = kv_ext_kvarn_v_bits(id);
     if (!desc || !heads || !dim || dim % width || !kv_ext_kvarn_pair_compiled(k_bits, v_bits))
@@ -494,7 +503,7 @@ cudaError_t launch_seal(const KvExtDesc* desc, KvExtAppend host, const KvExtAppe
         return cudaErrorInvalidValue;
     return kvarn_dispatch_pair(format, [&](auto k, auto v) {
         kvarn_seal_group_kernel<k.value, v.value><<<static_cast<unsigned>(grid), threads, 0, stream>>>(
-            desc, host, device, current, heads, dim, prepared_rows);
+            desc, host, device, current, heads, dim, prepared_rows, stage);
         return cudaGetLastError();
     });
 }
@@ -568,11 +577,11 @@ cudaError_t kvarn_seal_eligible_host(const KvExtDesc* desc, KvExtAppend append, 
 
 cudaError_t kvarn_seal_eligible_dev(const KvExtDesc* desc, const KvExtAppend* append, KvExtCurrent current,
                                    uint32_t heads, uint32_t head_dim, uint32_t max_rows, cudaStream_t stream,
-                                   KvExtFormat format, uint32_t prepared_rows) {
+                                   KvExtFormat format, uint32_t prepared_rows, KvarnStage stage) {
     if (!append || prepared_rows > max_rows) return cudaErrorInvalidValue;
     const auto groups = static_cast<uint32_t>((uint64_t{max_rows - prepared_rows} + width - 1) / width);
     return launch_seal(desc, {}, append, current, heads, head_dim, groups, stream,
-                       format, prepared_rows);
+                       format, prepared_rows, stage);
 }
 
 cudaError_t kvarn_unpack_records_cuda(const void* records, uint32_t count, float* tiles,

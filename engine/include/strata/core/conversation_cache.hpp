@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
@@ -87,6 +88,11 @@ struct ConversationKv {
     // STRATA_PARK_VRAM_MIB: the tag this layer's parts were recorded under in the park's VRAM slot (0: none).  Set by
     // conversation_kv_save; a restore that finds the slot copies from it instead of from the buffers above.
     uint64_t dev_tag = 0;
+    enum class Landing { pending, ready, failed };
+    // Shared by all extended layers in one park. A failed DMA must never
+    // publish incomplete host records to reuse, restore or disk spill.
+    std::shared_ptr<std::atomic<Landing>> landing;
+    uint8_t staged_parts = 0;
     // STRATA_PARK_VRAM_MIB: set while a background copy fills the buffers above from the slot; its deleter waits for
     // that copy and releases the slot.  This layer's own token (not shared): the layers outlive their image when they
     // are retained for the next park (ConversationCache::retain), and go in any order.  Last member: it goes before
