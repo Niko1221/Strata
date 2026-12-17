@@ -5019,7 +5019,13 @@ void Verifier::refresh_ar() {
 
 bool Verifier::capture(int T, std::string& err) {
     const auto cap_t0 = std::chrono::steady_clock::now();
-    const bool is_tree = has_active_tree();
+    // A CHAIN-SHAPED plan is not a tree: parent[t] = t-1 and the causal masks are the linear window's, so the
+    // window must be RECORDED as the linear one (same steps, same GDN route, same graph) and only the accept /
+    // commit bookkeeping differs (walk_tree_greedy / commit_tree). Recording a chain through the tree kernels is
+    // what increment 1 measured as broken: their step fill sets kStepNKv = pos0 (a chain needs pos0 + t + 1, as
+    // qsa_step_fill derives) and qsa_tree_append_ancestors then double-counts the window's own rows. Real trees
+    // (a fork) still take the tree path.
+    const bool is_tree = as_tree(T);
     cudaGraphExec_t& exec_t = is_tree
         ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
         : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
@@ -5416,19 +5422,28 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
             for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = pos_t;
             for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = pos_t;
         }
-    } else if (active_tree_ != nullptr) {
+    } else if (as_tree(T)) {
+        // A CHAIN-SHAPED plan is the linear window: its steps come from the one writer that derives all four
+        // fields (qsa_step_fill, n_kv = pos+1, width from n_kv) instead of the tree's hand-rolled fill, which
+        // sets kStepNKv = pos0 and is only meaningful for a fork (where the window's own rows arrive through
+        // qsa_tree_append_ancestors). Recording a chain with the tree's steps is what made the launch of the
+        // first tree window fail ("verify: launch: invalid argument") and, before that, the output degenerate.
+        const bool chain = active_tree_->is_linear_prefix(T);
         strata::spec::pack_tree_dfs_ops(active_tree_->parent, T, h_tree_parent_ + kTreeCap);
         for (int t = 0; t < T; ++t) {
             h_tok_[t] = tokens[t];
             h_tree_parent_[t] = active_tree_->parent[t];
             h_tree_anc_[t] = active_tree_->anc_mask[t];
             int32_t* const st = h_step_ + t * kStepCount;
+            if (chain) qsa_step_fill(st, pos0 + t, s);
+            else {
             st[kStepPos] = (int32_t) (pos0 + t);
             st[kStepNKv] = (int32_t) pos0;
             st[kStepNBid] = (int32_t) (pos0 / s.idx_block);
             const int64_t wh = std::min<int64_t>(qsa_selection_width(pos0, s),
                                                  cap_ - (int64_t) (active_tree_->depth[t] + 1));
             st[kStepWidth] = (int32_t) std::max<int64_t>(0, wh);
+            }
             const int32_t pos_t = (int32_t) (pos0 + active_tree_->depth[t]);
             for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = pos_t;
             for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = pos_t;
@@ -5738,7 +5753,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // STRATA_SELECT_LONG: the select kernels this window's context pays off with (the same on every stage)
     sel_long_ = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;
     if (!capture(T, err)) return false;
-    if (has_active_tree()) {
+    if (as_tree(T)) {
         if (!capture_commit_tree(err)) return false;
     } else {
         if (!capture_commit(err)) return false;
@@ -5761,8 +5776,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #endif
     uint32_t ple_rows[kVerifyLongT * PLE_N_HEADS];
     if (do_ple) {
-        if (has_active_tree()) {
-            const int32_t* tpar = active_tree16_ ? active_tree16_->parent : active_tree_->parent;
+        if (as_tree(T)) {
             for (int u = 0; u < T; ++u) {
                 const int p1 = tpar[u];
                 int32_t prev[2];
@@ -5792,7 +5806,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #endif
     const bool test_stall = g_test_stall > 0 && windows + 1 == g_test_stall;   // #267 test hook (off: false)
     bool flag_raised = false;   // the PLE flag went up before the launch (early_ple_flag_mode)
-    bool& graph_launched = has_active_tree()
+    bool& graph_launched = as_tree(T)
         ? (ar_off_ ? launched_tree_nr_[sel_long_][T] : launched_tree_[sel_long_][T])
         : (ar_off_ ? launched_nr_[sel_long_][T] : launched_[sel_long_][T]);
     if (!pre && ar_on() && !test_stall && (early_ple_flag_mode() == 1 || (early_ple_flag_mode() == 2 && !graph_launched))) {
@@ -5859,14 +5873,14 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 }
             });
         }
-        const int G_launch = has_active_tree() ? 1 : (groups_[T] > 0 ? groups_[T] : 1);
+        const int G_launch = as_tree(T) ? 1 : (groups_[T] > 0 ? groups_[T] : 1);
         if (peer_ != nullptr && peer_->valid() && peer_autonomous_) {
             if (!peer_->launch_window(parity_, lb_, le_, T, (int) ss_->k, 1, G_launch)) {
                 err = "verify: peer autonomous window launch failed";
                 return false;
             }
         }
-        cudaGraphExec_t run_exec = has_active_tree()
+        cudaGraphExec_t run_exec = as_tree(T)
             ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
             : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
         launch_o.emplace(run_exec, cs_, device_, threaded_launch,
@@ -5881,14 +5895,14 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
 #else
         strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
-        const int G_launch = has_active_tree() ? 1 : (groups_[T] > 0 ? groups_[T] : 1);
+        const int G_launch = as_tree(T) ? 1 : (groups_[T] > 0 ? groups_[T] : 1);
         if (peer_ != nullptr && peer_->valid() && peer_autonomous_) {
             if (!peer_->launch_window(parity_, lb_, le_, T, (int) ss_->k, 1, G_launch)) {
                 err = "verify: peer autonomous window launch failed";
                 return false;
             }
         }
-        cudaGraphExec_t run_exec = has_active_tree()
+        cudaGraphExec_t run_exec = as_tree(T)
             ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
             : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
         const cudaError_t le = cudaGraphLaunch(run_exec, cs_);
@@ -5938,7 +5952,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
     volatile uint32_t* const seq = h_seq_;
     volatile uint32_t* const flag = h_flag_;
-    const int G = has_active_tree() ? 1 : (groups_[T] > 0 ? groups_[T] : 1);
+    const int G = as_tree(T) ? 1 : (groups_[T] > 0 ? groups_[T] : 1);
     const int gtb[2] = {0, (T + 1) / 2}, gte[2] = {G == 2 ? (T + 1) / 2 : T, T};
 #ifdef STRATA_WITH_LOOP
     const auto run_plan = cvis != nullptr ? cvis->steps
