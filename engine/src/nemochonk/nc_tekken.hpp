@@ -1,0 +1,446 @@
+// engine/src/nemochonk/nc_tekken.hpp - Native Tekken v15 (n4-v6, 262144 vocab) BPE tokenizer & Mistral v15 chat formatter.
+#pragma once
+
+#include <algorithm>
+#include <climits>
+#include <cstdint>
+#include <cstdio>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace strata::nemochonk {
+
+struct TekkenTokenizer {
+    int vocab_size = 262144;
+    int num_special_tokens = 1000;
+
+    static constexpr int ID_UNK = 0;
+    static constexpr int ID_BOS = 1;           // <s>
+    static constexpr int ID_EOS = 2;           // </s>
+    static constexpr int ID_INST = 3;          // [INST]
+    static constexpr int ID_INST_END = 4;      // [/INST]
+    static constexpr int ID_SYS = 17;          // [SYSTEM_PROMPT]
+    static constexpr int ID_SYS_END = 18;      // [/SYSTEM_PROMPT]
+    static constexpr int ID_THINK = 34;        // [THINK]
+    static constexpr int ID_THINK_END = 35;    // [/THINK]
+    static constexpr int ID_SETTINGS = 36;     // [MODEL_SETTINGS]
+    static constexpr int ID_SETTINGS_END = 37; // [/MODEL_SETTINGS]
+
+    std::vector<std::string> id_to_bytes;
+    std::vector<bool> is_control;
+    std::unordered_map<std::string, int> bytes_to_rank;
+    std::unordered_map<std::string, int> special_to_id;
+
+    static std::string base64_decode(const std::string& in) {
+        static const int8_t T[256] = {
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+            52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+            -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+            15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+            -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+            41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        };
+        std::string out;
+        out.reserve((in.size() * 3) / 4);
+        int val = 0, valb = -8;
+        for (unsigned char c : in) {
+            int d = T[c];
+            if (d == -1) {
+                if (c == '=') break;
+                continue;
+            }
+            val = (val << 6) + d;
+            valb += 6;
+            if (valb >= 0) {
+                out.push_back((char)((val >> valb) & 0xFF));
+                valb -= 8;
+            }
+        }
+        return out;
+    }
+
+    bool load(const std::string& path, std::string& err) {
+        std::ifstream ifs(path, std::ios::binary);
+        if (!ifs) { err = "cannot open tekken.json: " + path; return false; }
+        std::string data((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+
+        id_to_bytes.assign((size_t)vocab_size, "");
+        is_control.assign((size_t)vocab_size, false);
+        bytes_to_rank.clear();
+        bytes_to_rank.reserve(280000);
+        special_to_id.clear();
+
+        auto skip_ws = [&](size_t& p) {
+            while (p < data.size() && (data[p] == ' ' || data[p] == '\n' || data[p] == '\r' || data[p] == '\t')) ++p;
+        };
+        auto parse_str = [&](size_t& p, std::string& out) -> bool {
+            skip_ws(p);
+            if (p >= data.size() || data[p] != '"') return false;
+            ++p;
+            out.clear();
+            while (p < data.size() && data[p] != '"') {
+                if (data[p] == '\\' && p + 1 < data.size()) {
+                    char c = data[++p];
+                    if (c == 'n') out.push_back('\n');
+                    else if (c == 'r') out.push_back('\r');
+                    else if (c == 't') out.push_back('\t');
+                    else if (c == 'u' && p + 4 < data.size()) {
+                        unsigned cp = 0;
+                        for (int j = 1; j <= 4; ++j) {
+                            char h = data[p + j];
+                            cp <<= 4;
+                            if (h >= '0' && h <= '9') cp |= (h - '0');
+                            else if (h >= 'a' && h <= 'f') cp |= (h - 'a' + 10);
+                            else if (h >= 'A' && h <= 'F') cp |= (h - 'A' + 10);
+                        }
+                        p += 4;
+                        if (cp < 0x80) out.push_back((char)cp);
+                        else if (cp < 0x800) {
+                            out.push_back((char)(0xC0 | (cp >> 6)));
+                            out.push_back((char)(0x80 | (cp & 0x3F)));
+                        } else {
+                            out.push_back((char)(0xE0 | (cp >> 12)));
+                            out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+                            out.push_back((char)(0x80 | (cp & 0x3F)));
+                        }
+                    } else {
+                        out.push_back(c);
+                    }
+                    ++p;
+                } else {
+                    out.push_back(data[p++]);
+                }
+            }
+            if (p >= data.size()) return false;
+            ++p;
+            return true;
+        };
+        auto parse_int = [&](size_t& p, int& out) -> bool {
+            skip_ws(p);
+            size_t s = p;
+            if (p < data.size() && data[p] == '-') ++p;
+            while (p < data.size() && data[p] >= '0' && data[p] <= '9') ++p;
+            if (p == s) return false;
+            out = std::stoi(data.substr(s, p - s));
+            return true;
+        };
+        auto skip_val = [&](size_t& p) -> bool {
+            skip_ws(p);
+            if (p >= data.size()) return false;
+            char c = data[p];
+            if (c == '"') { std::string tmp; return parse_str(p, tmp); }
+            if (c == '{' || c == '[') {
+                char open = c, close = (c == '{') ? '}' : ']';
+                int d = 0; bool in_s = false;
+                while (p < data.size()) {
+                    char ch = data[p++];
+                    if (in_s) {
+                        if (ch == '\\' && p < data.size()) { ++p; continue; }
+                        if (ch == '"') in_s = false;
+                    } else {
+                        if (ch == '"') in_s = true;
+                        else if (ch == open) ++d;
+                        else if (ch == close && --d == 0) return true;
+                    }
+                }
+                return false;
+            }
+            while (p < data.size() && data[p] != ',' && data[p] != '}' && data[p] != ']' && data[p] != ' ' && data[p] != '\n' && data[p] != '\r') ++p;
+            return true;
+        };
+
+        size_t pos = 0;
+        skip_ws(pos);
+        if (pos >= data.size() || data[pos++] != '{') { err = "bad tekken.json root"; return false; }
+
+        while (pos < data.size()) {
+            skip_ws(pos);
+            if (pos < data.size() && data[pos] == '}') break;
+            std::string key;
+            if (!parse_str(pos, key)) { err = "bad key in tekken.json"; return false; }
+            skip_ws(pos);
+            if (pos >= data.size() || data[pos++] != ':') { err = "missing : in tekken.json"; return false; }
+            skip_ws(pos);
+
+            if (key == "config" && data[pos] == '{') {
+                ++pos;
+                while (pos < data.size()) {
+                    skip_ws(pos);
+                    if (data[pos] == '}') { ++pos; break; }
+                    std::string ck;
+                    if (!parse_str(pos, ck)) return false;
+                    skip_ws(pos); if (data[pos++] != ':') return false;
+                    if (ck == "default_num_special_tokens") parse_int(pos, num_special_tokens);
+                    else if (ck == "default_vocab_size") parse_int(pos, vocab_size);
+                    else skip_val(pos);
+                    skip_ws(pos);
+                    if (pos < data.size() && data[pos] == ',') ++pos;
+                }
+                if ((int)id_to_bytes.size() < vocab_size) {
+                    id_to_bytes.resize((size_t)vocab_size);
+                    is_control.resize((size_t)vocab_size, false);
+                }
+            } else if (key == "special_tokens" && data[pos] == '[') {
+                ++pos;
+                while (pos < data.size()) {
+                    skip_ws(pos);
+                    if (data[pos] == ']') { ++pos; break; }
+                    if (data[pos++] != '{') { err = "bad special_tokens entry"; return false; }
+                    int rank = -1;
+                    std::string tstr;
+                    bool ctrl = true;
+                    while (pos < data.size()) {
+                        skip_ws(pos);
+                        if (data[pos] == '}') { ++pos; break; }
+                        std::string fk;
+                        if (!parse_str(pos, fk)) return false;
+                        skip_ws(pos); if (data[pos++] != ':') return false;
+                        if (fk == "rank") parse_int(pos, rank);
+                        else if (fk == "token_str") parse_str(pos, tstr);
+                        else if (fk == "is_control") {
+                            skip_ws(pos);
+                            if (data.compare(pos, 4, "true") == 0) { ctrl = true; pos += 4; }
+                            else if (data.compare(pos, 5, "false") == 0) { ctrl = false; pos += 5; }
+                            else skip_val(pos);
+                        } else skip_val(pos);
+                        skip_ws(pos);
+                        if (pos < data.size() && data[pos] == ',') ++pos;
+                    }
+                    if (rank >= 0 && rank < (int)id_to_bytes.size()) {
+                        id_to_bytes[(size_t)rank] = tstr;
+                        is_control[(size_t)rank] = ctrl;
+                        special_to_id[tstr] = rank;
+                    }
+                    skip_ws(pos);
+                    if (pos < data.size() && data[pos] == ',') ++pos;
+                }
+            } else if (key == "vocab" && data[pos] == '[') {
+                ++pos;
+                while (pos < data.size()) {
+                    skip_ws(pos);
+                    if (data[pos] == ']') { ++pos; break; }
+                    if (data[pos++] != '{') { err = "bad vocab entry"; return false; }
+                    int rank = -1;
+                    std::string b64;
+                    while (pos < data.size()) {
+                        skip_ws(pos);
+                        if (data[pos] == '}') { ++pos; break; }
+                        std::string fk;
+                        if (!parse_str(pos, fk)) return false;
+                        skip_ws(pos); if (data[pos++] != ':') return false;
+                        if (fk == "rank") parse_int(pos, rank);
+                        else if (fk == "token_bytes") parse_str(pos, b64);
+                        else skip_val(pos);
+                        skip_ws(pos);
+                        if (pos < data.size() && data[pos] == ',') ++pos;
+                    }
+                    if (rank >= 0) {
+                        int tid = num_special_tokens + rank;
+                        if (tid < (int)id_to_bytes.size()) {
+                            std::string raw = base64_decode(b64);
+                            bytes_to_rank[raw] = rank;
+                            id_to_bytes[(size_t)tid] = std::move(raw);
+                        }
+                    }
+                    skip_ws(pos);
+                    if (pos < data.size() && data[pos] == ',') ++pos;
+                }
+            } else {
+                skip_val(pos);
+            }
+            skip_ws(pos);
+            if (pos < data.size() && data[pos] == ',') ++pos;
+        }
+        return !bytes_to_rank.empty();
+    }
+
+    static bool is_ascii_letter(unsigned char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
+    static bool is_ascii_digit(unsigned char c) { return (c >= '0' && c <= '9'); }
+
+    static int next_utf8_class(const std::string& s, size_t pos, size_t& len) {
+        unsigned char c = (unsigned char)s[pos];
+        if (c < 0x80) {
+            len = 1;
+            if (is_ascii_letter(c)) return 1;
+            if (is_ascii_digit(c)) return 2;
+            if (c == '\r' || c == '\n') return 3;
+            if (c == ' ' || c == '\t') return 4;
+            return 5;
+        }
+        if ((c & 0xE0) == 0xC0) len = std::min<size_t>(2, s.size() - pos);
+        else if ((c & 0xF0) == 0xE0) len = std::min<size_t>(3, s.size() - pos);
+        else if ((c & 0xF8) == 0xF0) len = std::min<size_t>(4, s.size() - pos);
+        else len = 1;
+        return 1;
+    }
+
+    void bpe_encode_piece(const std::string& piece, std::vector<int>& out) const {
+        if (piece.empty()) return;
+        auto direct = bytes_to_rank.find(piece);
+        if (direct != bytes_to_rank.end()) {
+            out.push_back(num_special_tokens + direct->second);
+            return;
+        }
+        struct Part { size_t start; size_t len; int rank; };
+        std::vector<Part> parts;
+        parts.reserve(piece.size() + 1);
+        for (size_t i = 0; i < piece.size(); ++i) {
+            parts.push_back({i, 1, INT_MAX});
+        }
+        auto pair_rank = [&](size_t idx) -> int {
+            if (idx + 1 >= parts.size()) return INT_MAX;
+            std::string merged = piece.substr(parts[idx].start, parts[idx].len + parts[idx + 1].len);
+            auto it = bytes_to_rank.find(merged);
+            return it == bytes_to_rank.end() ? INT_MAX : it->second;
+        };
+        for (size_t i = 0; i + 1 < parts.size(); ++i) parts[i].rank = pair_rank(i);
+
+        while (parts.size() > 1) {
+            int best_rank = INT_MAX;
+            size_t best_idx = 0;
+            for (size_t i = 0; i + 1 < parts.size(); ++i) {
+                if (parts[i].rank < best_rank) {
+                    best_rank = parts[i].rank;
+                    best_idx = i;
+                }
+            }
+            if (best_rank == INT_MAX) break;
+            parts[best_idx].len += parts[best_idx + 1].len;
+            parts.erase(parts.begin() + (ptrdiff_t)(best_idx + 1));
+            if (best_idx > 0) parts[best_idx - 1].rank = pair_rank(best_idx - 1);
+            parts[best_idx].rank = pair_rank(best_idx);
+        }
+        for (const auto& pt : parts) {
+            std::string sub = piece.substr(pt.start, pt.len);
+            auto it = bytes_to_rank.find(sub);
+            if (it != bytes_to_rank.end()) {
+                out.push_back(num_special_tokens + it->second);
+            } else {
+                for (unsigned char b : sub) {
+                    std::string sb(1, (char)b);
+                    auto bit = bytes_to_rank.find(sb);
+                    out.push_back(bit != bytes_to_rank.end() ? (num_special_tokens + bit->second) : ID_UNK);
+                }
+            }
+        }
+    }
+
+    std::vector<int> encode_plain(const std::string& text) const {
+        std::vector<int> out;
+        size_t i = 0;
+        const size_t n = text.size();
+        while (i < n) {
+            size_t clen = 0;
+            int cls = next_utf8_class(text, i, clen);
+            size_t start = i;
+
+            if ((cls == 4 || cls == 5) && i + clen < n) {
+                size_t nlen = 0;
+                int ncls = next_utf8_class(text, i + clen, nlen);
+                if (ncls == 1 && (cls == 4 || text[i] != '\n')) {
+                    i += clen;
+                    while (i < n) {
+                        size_t tlen = 0;
+                        if (next_utf8_class(text, i, tlen) != 1) break;
+                        i += tlen;
+                    }
+                    bpe_encode_piece(text.substr(start, i - start), out);
+                    continue;
+                }
+            }
+            if (cls == 1) {
+                while (i < n) {
+                    size_t tlen = 0;
+                    if (next_utf8_class(text, i, tlen) != 1) break;
+                    i += tlen;
+                }
+            } else if (cls == 2) {
+                size_t j = i;
+                while (j < n && is_ascii_digit((unsigned char)text[j])) ++j;
+                size_t total_d = j - i;
+                size_t first = total_d % 3;
+                if (first == 0) first = 3;
+                i += first;
+            } else if (cls == 3) {
+                while (i < n && (text[i] == '\r' || text[i] == '\n')) ++i;
+            } else if (cls == 4) {
+                size_t j = i;
+                while (j < n && (text[j] == ' ' || text[j] == '\t')) ++j;
+                if (j < n && (text[j] == '\r' || text[j] == '\n')) {
+                    while (j < n && (text[j] == '\r' || text[j] == '\n')) ++j;
+                    i = j;
+                } else if (j - i > 1 && j < n) {
+                    i = j - 1;
+                } else {
+                    i = j;
+                }
+            } else {
+                while (i < n) {
+                    size_t tlen = 0;
+                    int tc = next_utf8_class(text, i, tlen);
+                    if (tc != 5) break;
+                    i += tlen;
+                }
+                while (i < n && (text[i] == '\r' || text[i] == '\n')) ++i;
+            }
+            bpe_encode_piece(text.substr(start, i - start), out);
+        }
+        return out;
+    }
+
+    std::vector<int> encode_chat_v15(const std::string& user_msg,
+                                     const std::string& system_msg = "",
+                                     const std::string& reasoning_effort = "low") const {
+        std::vector<int> ids;
+        ids.push_back(ID_BOS);
+        if (!system_msg.empty()) {
+            ids.push_back(ID_SYS);
+            auto sids = encode_plain(system_msg);
+            ids.insert(ids.end(), sids.begin(), sids.end());
+            ids.push_back(ID_SYS_END);
+        }
+        if (!reasoning_effort.empty() && reasoning_effort != "none") {
+            ids.push_back(ID_SETTINGS);
+            std::string js = "{\"reasoning_effort\": \"" + reasoning_effort + "\"}";
+            auto jids = encode_plain(js);
+            ids.insert(ids.end(), jids.begin(), jids.end());
+            ids.push_back(ID_SETTINGS_END);
+        }
+        ids.push_back(ID_INST);
+        auto uids = encode_plain(user_msg);
+        ids.insert(ids.end(), uids.begin(), uids.end());
+        ids.push_back(ID_INST_END);
+        return ids;
+    }
+
+    std::string decode_token(int id, bool show_special = false) const {
+        if (id < 0 || id >= (int)id_to_bytes.size()) return "";
+        if (id < num_special_tokens) {
+            if (id == ID_THINK) return "[THINK]";
+            if (id == ID_THINK_END) return "[/THINK]";
+            return show_special ? id_to_bytes[(size_t)id] : "";
+        }
+        return id_to_bytes[(size_t)id];
+    }
+
+    std::string decode(const std::vector<int>& ids, bool show_special = false) const {
+        std::string out;
+        for (int id : ids) out += decode_token(id, show_special);
+        return out;
+    }
+};
+
+}  // namespace strata::nemochonk
