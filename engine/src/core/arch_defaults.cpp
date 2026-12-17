@@ -62,6 +62,26 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
         t.push_back({"STRATA_GR_Q8_PFS", "1"});
         return t;
     }
+#if defined(STRATA_HIP_GFX1150)
+    if (strata::kernels::gfx_arch_is(gcn_arch, "gfx1150")) {
+        // 0.2.34 (GFX1150, builds with gfx1150 only): the Radeon 890M's own table, so a fresh install needs no environment.  It is the
+        // switch set setup used to write into a gfx1150 config (setup.py GFX1150_SWITCHES: the gfx1151 table less HCD_EXACT, which needs
+        // the gfx1151 hipBLASLt table) less ATTN_LANECELL (slow at long context: 890M decode after 4K / 16K +43 / +40 % without it), plus
+        // HIP_PROMPT_F16 (the prompt's 16-bit GEMMs in FP16).  Measured on the 890M (Qwen4 GSQ-RCO-IQ3_S, the Control's fresh config, the
+        // iGPU prompt set on, 2 rotated rounds): prompt 4K / 16K 364 / 352 -> 412 / 417 tok/s with HIP_PROMPT_F16, -> 440 / 428 with the
+        // switches too (notes-gfx1150.md).  STRATA_IGPU_DEFAULTS=0 turns the table off with the prompt set; a value in the environment wins.
+        const char* off1150 = std::getenv("STRATA_IGPU_DEFAULTS");
+        if (!windows || (off1150 != nullptr && off1150[0] == '0') || defaults026) return t;   // measured on Windows only: Linux keeps the empty table
+        t = {
+            {"STRATA_GDN_HEAD", "1"}, {"STRATA_GDN_PP", "2"}, {"STRATA_GDN_CONVL2", "1"}, {"STRATA_GDN_NOY", "1"},
+            {"STRATA_CVEC_FUSE", "1"}, {"STRATA_PF_PAD", "1"}, {"STRATA_HIP_PROMPT_F16", "1"},
+            {"STRATA_Q8_PACKED", "1"}, {"STRATA_Q6_PACKED", "1"}, {"STRATA_MMVF_ROWS", "1"}, {"STRATA_EXPERT_V2", "1"},
+            {"STRATA_TSUM", "1"}, {"STRATA_LFUSE", "1"}, {"STRATA_GDN_SPLIT", "1"}, {"STRATA_QFUSE", "1"},
+            {"STRATA_PLE_BATCH", "1"}, {"STRATA_SH_STREAM", "1"},
+        };
+        return t;
+    }
+#endif
     if (!strata::kernels::gfx_arch_is_gfx1151(gcn_arch)) return t;
     const char* off = std::getenv("STRATA_GFX1151_DEFAULTS");
     if (off != nullptr && off[0] == '0') return t;

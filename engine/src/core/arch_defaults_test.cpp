@@ -110,7 +110,20 @@ int main() {
     unset("STRATA_GFX12_DEFAULTS");
     // other architectures (and CUDA, which passes an empty name): nothing
     CHECK(arch_default_env("gfx1100").empty());
+#if defined(STRATA_HIP_GFX1150) && defined(_WIN32)
+    {   // 0.2.34: the 890M's own table in a gfx1150 build: setup's old set less ATTN_LANECELL, plus HIP_PROMPT_F16
+        const auto t1150 = arch_default_env("gfx1150");
+        CHECK(t1150.size() == 17);
+        bool lane = false, f16 = false;
+        for (const auto& kv : t1150) { lane = lane || kv.first == "STRATA_ATTN_LANECELL"; f16 = f16 || (kv.first == "STRATA_HIP_PROMPT_F16" && kv.second == "1"); }
+        CHECK(!lane && f16);
+        put("STRATA_IGPU_DEFAULTS", "0");
+        CHECK(arch_default_env("gfx1150").empty());
+        unset("STRATA_IGPU_DEFAULTS");
+    }
+#else
     CHECK(arch_default_env("gfx1150").empty());
+#endif
     CHECK(arch_default_env("gfx1152").empty());
     CHECK(arch_default_env("gfx11510").empty());   // not a prefix match
     CHECK(arch_default_env("").empty());
