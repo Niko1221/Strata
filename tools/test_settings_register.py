@@ -66,13 +66,15 @@ class SettingsRegister(unittest.TestCase):
         self.assertEqual(bad, [], "retired entries need retired_in: " + ", ".join(bad))
 
     def test_the_kqp_parallel_switches_are_labelled_experimental(self):
-        # 0.2.34: a draining-batch drafter-graph crash (stale MtpDrafter prefill graph-exec handle) can stop the engine when many parallel chats finish together; fix planned (0.2.35)
+        # 0.2.34 X4: a draining-batch drafter-graph crash (stale MtpDrafter prefill graph-exec handle) can stop the engine when many parallel chats finish together; X5 packages
+        # marked kqp_fix carry the fix, so the NVIDIA names say where it is fixed and stay experimental on older packages
         label = "experimental: can stop the engine when many parallel chats finish together (fix planned)"
+        fixed = "fixed in engine packages marked kqp_fix (0.2.34 X5); experimental on older packages: can stop the engine when many parallel chats finish together"
         names = ("STRATA_KQP_PARALLEL", "STRATA_KQP_PARALLEL_EXACT", "STRATA_KQP_R9700", "STRATA_KQP_R9700_EXACT")
         found = {e["name"]: e for e in _register() if e["name"] in names}
         self.assertEqual(sorted(found), sorted(names))
         for name, entry in found.items():
-            self.assertTrue(str(entry.get("note", "")).startswith(label), name)
+            self.assertTrue(str(entry.get("note", "")).startswith(fixed if name.startswith("STRATA_KQP_PARALLEL") else label), name)
         self.assertEqual(found["STRATA_KQP_R9700"]["status"], "opt-in")                     # opt-in still works; the Control's default is dormant
         self.assertEqual(found["STRATA_KQP_R9700_EXACT"]["status"], "opt-in")
 

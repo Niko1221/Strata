@@ -38496,7 +38496,7 @@
    "last_date": "2026-12-16",
    "status": "rollback",
    "owner": "kqp-take",
-   "note": "On by default together with STRATA_KQP_PARALLEL=1 on the same NVIDIA starts (serve/kqp_default.py): single chats of the K-quant GGUF tiers only, exact mode, 0-ULP C1 / verify kernels; parallel 2 or more is opt-in (a crash at 16 slots on the 3090 is under investigation for 0.2.35). The same conditions, the same off switch: STRATA_KQP_CUDA=0 or STRATA_KQP_PARALLEL=0 in the environment or the run config's env keeps the whole pair out of the default: an explicit opt-out to the KQP-off wide-package path, which differs numerically from 0.2.33 at 12-row windows.",
+   "note": "On by default together with STRATA_KQP_PARALLEL=1 on the same NVIDIA starts (serve/kqp_default.py): from 0.2.34 X5 the K-quant GGUF tiers and the .strata tiers, single chats and parallel ones, on an engine package marked kqp_fix 1 or more, exact mode, 0-ULP C1 / verify kernels. The same conditions, the same off switch: STRATA_KQP_CUDA=0 or STRATA_KQP_PARALLEL=0 in the environment or the run config's env keeps the whole pair out of the default: an explicit opt-out to the KQP-off wide-package path, which differs numerically from 0.2.33 at 12-row windows.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -38727,7 +38727,7 @@
    "last_date": "2026-12-16",
    "status": "rollback",
    "owner": "kqp-take",
-   "note": "experimental: can stop the engine when many parallel chats finish together (fix planned). On by default for SINGLE CHATS only on NVIDIA (0.2.34 X4): the K-quant GGUF tiers (GSQ-RCO-*, UD-*) of Qwen4 on one sm_86 / sm_89 / sm_120 card whose engine package has the wide windows (BUILD.json verify_max_t >= 128), 'parallel' 1 or unset (exact mode, with STRATA_KQP_CUDA=1). Several chats at once (parallel 2 or more) get no default: parallel is opt-in (STRATA_KQP_PARALLEL=1 in the environment or the run config's env is honoured, 64 slots); on the RTX 3090 KQP on crashed silently at C16 (2 of 2 starts, KQP off 0 of 4), under investigation for 0.2.35. The .strata tiers (Compact / Balanced / Ultra) keep KQP off (single chats get the 12-token lookup window) until measured. 5070 / 3090 controls: W=128 + KQP on + --lookup-max-t 12 is bit-identical to the 0.2.33 engine, and KQP on is not slower at C1. The Control (serve/kqp_default.py) adds it only when the engine is 0.1.84 or newer and the person set none of the STRATA_KQP_PARALLEL / STRATA_KQP_CUDA names (any value, 0 too: their value wins and nothing is added) and no #8211 per-architecture switch (STRATA_SM120_PERF ...) is in force. A single chat also gets --lookup-max-t 12 where the lookup conditions hold (see STRATA_LOOKUP_MAX_T). KQP OFF on a wide package (STRATA_KQP_PARALLEL=0 or STRATA_KQP_CUDA=0) is an explicit opt-out: it differs numerically from 0.2.33 at 12-row windows. The X2 W=8 packages and a default build do not get it. Measured on a 3090 Control server: C32 x1.155, C48 x1.117 (opt-in).",
+   "note": "fixed in engine packages marked kqp_fix (0.2.34 X5); experimental on older packages: can stop the engine when many parallel chats finish together. On by default on NVIDIA from 0.2.34 X5: the K-quant GGUF tiers (GSQ-RCO-*, UD-*) and the .strata tiers (Compact / Balanced / Ultra) of Qwen4 on one sm_86 / sm_89 / sm_120 card (one setting per card class in the Control, all on) whose engine package has the wide windows (BUILD.json verify_max_t >= 128) and the drafter-graph fix (BUILD.json kqp_fix >= 1), single chats and parallel ones (exact mode, with STRATA_KQP_CUDA=1). Parallel starts run at most 32 requests together on a card under 32 GB and 64 from 32 GB (more ran it out of VRAM for window graphs); STRATA_KQP_PARALLEL=1 of your own is honoured with 64 slots. X4 had the default for single chats only (on the RTX 3090 KQP on crashed silently at C16, 2 of 2 starts, KQP off 0 of 4: the drafter-graph crash that kqp_fix marks as fixed). 5070 / 3090 controls: W=128 + KQP on + --lookup-max-t 12 is bit-identical to the 0.2.33 engine, and KQP on is not slower at C1. The Control (serve/kqp_default.py) adds it only when the engine is 0.1.84 or newer and the person set none of the STRATA_KQP_PARALLEL / STRATA_KQP_CUDA names (any value, 0 too: their value wins and nothing is added) and no #8211 per-architecture switch (STRATA_SM120_PERF ...) is in force. A single chat also gets --lookup-max-t 12 where the lookup conditions hold (see STRATA_LOOKUP_MAX_T). KQP OFF on a wide package (STRATA_KQP_PARALLEL=0 or STRATA_KQP_CUDA=0) is an explicit opt-out: it differs numerically from 0.2.33 at 12-row windows. The X2 W=8 packages and a default build do not get it. Measured on a 3090 Control server: C32 x1.155, C48 x1.117 (opt-in).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -38793,7 +38793,7 @@
    "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "kqp",
-   "note": "experimental: can stop the engine when many parallel chats finish together (fix planned). opt-in GSQ-RCO k-quants parallel / scalar optimization switch (off by default)",
+   "note": "fixed in engine packages marked kqp_fix (0.2.34 X5); experimental on older packages: can stop the engine when many parallel chats finish together. opt-in GSQ-RCO k-quants parallel / scalar optimization switch (off by default)",
    "retire_after": "",
    "retired_in": ""
   },

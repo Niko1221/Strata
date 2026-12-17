@@ -595,7 +595,7 @@ def render_page(entries):
     out += [
         "",
         "The K-quant parallel switches (`STRATA_KQP_PARALLEL` and `STRATA_KQP_CUDA` on NVIDIA) are on by default from 0.2.34 for the K-quant GGUF tiers of Qwen4 on an engine package built with the wide windows (its BUILD.json says `verify_max_t` 128 or",
-        "more); on NVIDIA they are for single chats only (several chats at once: opt-in, a crash at 16 slots is under investigation for 0.2.35) and a single chat also gets `--lookup-max-t 12`. The .strata tiers (Compact / Balanced / Ultra) keep KQP off until measured (a single chat still gets the 12-token lookup window). Setting any of their",
+        "more) and with the engine fix they wait for (its BUILD.json says `kqp_fix` 1 or more; a package without it gets no default). On NVIDIA they are for single chats and several chats at once (at most 32 requests together on a card under 32 GB, 64 from 32 GB) on an RTX 30, RTX 40 or RTX 50 class card (one setting per class in the Control), the .strata tiers (Compact / Balanced / Ultra) included, and a single chat also gets `--lookup-max-t 12`. Setting any of their",
         "names yourself, `=0` included, keeps the default out and nothing is added. Switching them off on a wide package is an explicit opt-out: the answers then differ numerically",
         "from 0.2.33 at 12-row windows. `STRATA_LOOKUP_MAX_T=0` leaves out the lookup windows.",
         "`STRATA_KQP_R9700` stays a switch you turn on: off by default in 0.2.34 (a draining-batch drafter-graph crash is under investigation, 0.2.35).",

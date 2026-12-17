@@ -4,16 +4,19 @@ Owner, 2026-12-17: "every KQP path that is faster with quality within noise and 
 (engine/include/strata/core/kqp_parallel.hpp, kqp_cuda.hpp, kqp_amd.hpp; engine/sycl/include/strata/kqp_b70.hpp); this module decides whether the Control
 adds them to the engine's environment, as serve/hip_graph_env.py does for its switch.  Three families:
 
-K-quant GGUF TIERS ONLY (GGUF_TIERS_ON / STRATA_TIERS_ON, every family): the .strata tiers (Compact / Balanced / Ultra) also run on the W=128 packages (one engine) but are not measured on
-NVIDIA or B70, so they keep KQP off (interim, until measured; STRATA_TIERS_ON is the one place to grow); a single NVIDIA chat on one still gets --lookup-max-t 12 (lookup_args), which keeps
-0.2.33's rewrite / agent speed.
+TIERS (GGUF_TIERS_ON / STRATA_TIERS_ON, every family): the K-quant GGUF tiers everywhere; the .strata tiers (Compact / Balanced / Ultra, one engine with the GGUF tiers) on NVIDIA
+only (X5, coordinator: KQP on + the lookup 12 is the W=128 arm with the 0.2.33 numbers), not on B70 / R9700 (STRATA_TIERS_ON is the one place to grow).  A single NVIDIA chat on a
+.strata tier gets --lookup-max-t 12 (lookup_args) whenever the lookup conditions hold, with or without KQP, which keeps 0.2.33's rewrite / agent speed.
+X5 PACKAGE MARKER (KQP_FIX_KEY / KQP_FIX_MIN): every family's default also needs the package's "kqp_fix" (the MtpDrafter drafter-graph fix); a package without it gets none.
+NVIDIA CARD CLASSES (NV_KQP_DEFAULT_ON / NV_KQP_MIN_MIB): one line per class (sm_120 / sm_89 / sm_86) and its smallest card; all on, floors 0.
 
-* NVIDIA (CUDA): STRATA_KQP_PARALLEL=1 + STRATA_KQP_CUDA=1 (on these two "=1" is the exact mode) for a GGUF-tier Qwen4 SINGLE CHAT on a W=128 package (SINGLE_ONLY; owner /
+* NVIDIA (CUDA): STRATA_KQP_PARALLEL=1 + STRATA_KQP_CUDA=1 (on these two "=1" is the exact mode) for EVERY Qwen4 start of a GGUF tier or a .strata tier on a marked W=128 package (kqp_fix), single chats AND parallel ones with the VRAM slot cap (X5,
+  coordinator 2026-12-17: the kqp_fix packages carry the drafter-graph fix of the C16 crash, so SINGLE_ONLY["nvidia"] is False again).  X4 history (owner /
   coordinator, 2026-12-17, after the 5070 / 3090 controls: W=128 + KQP on + --lookup-max-t 12 is bit-identical to the 0.2.33 engine, and KQP on is not slower at C1).  A single chat
   also gets --lookup-max-t 12 where the lookup conditions hold (lookup_args; the engine's own default of 12 exists only in the 8-row build, so a W=128 package ran 5-row windows);
   where they do not hold it gets the KQP switches and no lookup flag.  KQP OFF on a wide package (the person's STRATA_KQP_PARALLEL=0 / STRATA_KQP_CUDA=0) is an explicit opt-out: it
-  differs numerically from 0.2.33 at 12-row windows.  "parallel" 2 or more on NVIDIA gets NO KQP default (RTX 3090: KQP on crashed silently at C16, 2 of 2, off 0 of 4; under
-  investigation for 0.2.35): it keeps the 0.2.33 path (--batch N, eff_max 16 on a wide package) and a person's own STRATA_KQP_PARALLEL=1 is still honoured.  The wide windows need the W=128 package: the
+  differs numerically from 0.2.33 at 12-row windows.  X4 (SINGLE_ONLY True): "parallel" 2 or more on NVIDIA got NO KQP default (RTX 3090: KQP on crashed silently at C16, 2 of 2,
+  off 0 of 4; the drafter-graph fix that kqp_fix marks): it kept the 0.2.33 path (--batch N, eff_max 16 on a wide package) and a person's own STRATA_KQP_PARALLEL=1 is still honoured.  The wide windows need the W=128 package: the
   package's BUILD.json (next to the engine program; the build scripts write it since rc-0234 9ea17bd063) says "verify_max_t": 128 or more.  The X2 packages (W=8) and a
   default build carry no such key: nothing is switched on for them.
 * Intel Arc Pro B70 (SYCL, bmg-g31) - DORMANT in 0.2.34 (B70_DEFAULT_ON = False; the person's own STRATA_KQP_B70 passes through as opt-in): on devcloud2 KQP on with the default draft
@@ -32,10 +35,12 @@ NVIDIA or B70, so they keep KQP off (interim, until measured; STRATA_TIERS_ON is
 A family is switched on ONLY when all of these hold:
 1. the run config is a Qwen4 one (the family the switches were measured on), a K-quant GGUF tier (tier_on), on one card, not a layer split;
 2. the engine is new enough (ENGINE_FEATURE_MIN["kqp_default"]) and its package has the window (above);
+2b. the package says it carries the engine fix the defaults wait for: BUILD.json "kqp_fix" of KQP_FIX_MIN[family] or more (X5 builders write "kqp_fix": 1; no key: off);
 3. the person set none of the family's names (the shell or the run config's "env", any value, =0 included): the whole family is then theirs, nothing is added;
 3b. NVIDIA only: none of the #8211 per-architecture switches (NV8211_NAMES: STRATA_SM120_PERF ...) is in force in that environment, the Control's own FASTSET default included
    (the hook in child_env must run after the one that sets them);
-4. the card is a measured one (NVIDIA sm_86 / sm_89 / sm_120; bmg-g31; gfx1201 of 30 GiB or more) and its memory is known.
+4. the card is a measured one (NVIDIA sm_86 / sm_89 / sm_120; bmg-g31; gfx1201 of 30 GiB or more) and its memory is known;
+4b. NVIDIA only: the card's class is on in NV_KQP_DEFAULT_ON and the card is at or above NV_KQP_MIN_MIB of its class (one line per class).
 The VRAM guard of the window graphs: STRATA_KQP_PARALLEL exact at 48 chats on a 24 GB RTX 3090 ran out of VRAM for window graphs ("no VRAM for a new window graph", -6%),
 so a card under SLOT_CAP_BIG_MIB (32 GB) runs at most SLOT_CAP_SMALL (32) requests together, a bigger one 64 (slot_cap).  When "parallel" asks for more, parallel_args
 passes the cap and says so in one line.  The cap belongs to the Control's own default: a person who sets STRATA_KQP_PARALLEL has chosen and gets the 64 they ask for.
@@ -75,12 +80,38 @@ BACKEND_FAMILY = {"cuda": "nvidia", "sycl": "b70", "hip": "r9700"}
 #: does the family need "parallel" 2 or more?  (NVIDIA: no, a W=128 start is KQP-on at any parallel count - the 5070 / 3090 controls: bit-identical to 0.2.33 with the lookup 12, not
 #: slower at C1 over 5 rounds; R9700: its gain is the batch, Ultra C1 is slower; B70: no, its C1 was measured faster.)
 NEEDS_PARALLEL = {"nvidia": False, "b70": False, "r9700": True}
-#: does the family's default apply to single chats only?  NVIDIA: yes (2026-12-17: on the RTX 3090 KQP on crashed silently at C16, 2 of 2 starts, KQP off 0 of 4; under investigation for 0.2.35):
-#: parallel 2 or more gets no KQP default and keeps the 0.2.33 path (eff_max 16 on a wide package); a person's own STRATA_KQP_PARALLEL=1 is still honoured (opt-in).
-SINGLE_ONLY = {"nvidia": True}
+#: does the family's default apply to single chats only?  NVIDIA: X4 yes (2026-12-17: on the RTX 3090 KQP on crashed silently at C16, 2 of 2 starts, KQP off 0 of 4); X5 no (coordinator:
+#: the default needs a kqp_fix package, which carries the drafter-graph fix; parallel starts get KQP with the VRAM slot cap).  True again: parallel 2 or more gets no KQP default and keeps
+#: the 0.2.33 path (eff_max 16 on a wide package); a person's own STRATA_KQP_PARALLEL=1 is honoured either way.
+SINGLE_ONLY = {"nvidia": False}
 
 #: NVIDIA cards the switches were measured on and the engine's header lists (kqp_cuda.hpp)
 CUDA_ARCHS = ("sm_86", "sm_89", "sm_120")
+#: The NVIDIA default PER CARD CLASS (the "arch" of engine_component.cuda_cards_present(): sm_120 = RTX 50 / RTX PRO 6000, sm_89 = RTX 40, sm_86 = RTX 30 / RTX A-series), and the
+#: smallest card of the class it is on for (the total memory the driver reports, MiB: a 12 GB card reports about 12 282, so "12 GB and up" is 11 * 1024).  A class that is False,
+#: or a card under its floor, gets no KQP switch; a single chat on it still gets the lookup window of 12 (NV_OFF_CLASS_LOOKUP12, lookup_args).  One line per class to flip
+#: (X5: NV-STAB's 4090 / 3060 12 GB / 3090 runs decide them).  A class missing here is off.
+NV_KQP_DEFAULT_ON = {"sm_120": True, "sm_89": True, "sm_86": True}
+NV_KQP_MIN_MIB = {"sm_120": 0, "sm_89": 0, "sm_86": 0}
+#: True: a single chat on a class switched off above (or a card under its floor) still gets --lookup-max-t 12 (the 0.2.33 speed of the 8-row build's lookup window), with KQP off.
+#: NOTE: on the X4/X5 engines, W=128 with KQP off is NOT the 0.2.33 output (RTX 5070 controls, 2026-12-17: ids differ at 2/42/1); only KQP on + the 12 is.  Off here is "no KQP",
+#: not "the 0.2.33 numbers" - that needs the engine fix (a KQP-off narrow window on the 8-row path) or a W=8 package.
+NV_OFF_CLASS_LOOKUP12 = True
+
+
+def nv_class_on(arch: str, mib) -> bool:
+    """The NVIDIA KQP default is on for this card class (NV_KQP_DEFAULT_ON) and the card is at or above the class's floor (NV_KQP_MIN_MIB)."""
+    try:
+        return bool(NV_KQP_DEFAULT_ON.get(str(arch))) and int(mib or 0) >= int(NV_KQP_MIN_MIB.get(str(arch), 0) or 0)
+    except (TypeError, ValueError):
+        return False
+
+
+#: The package marker of the engine fix the defaults wait for (X5: the MtpDrafter drafter-graph fix of the C16 crash): BUILD.json (then engine-component.json) "kqp_fix", a whole number.
+#: Every family's default needs kqp_fix >= KQP_FIX_MIN[family]; a package without the key (X, X2, X4 and every older one) or with a smaller number gets no KQP default, whatever
+#: its window or engine version.  A later fix that must be required raises the number here and in the builders.  Mac Metal (STRATA_KQP_METAL) is not decided here.
+KQP_FIX_KEY = "kqp_fix"
+KQP_FIX_MIN = {"nvidia": 1, "b70": 1, "r9700": 1}
 B70_ARCH = "bmg-g31"
 #: the B70 default is for Windows only (module text); flip this one constant, with a Linux Arc test behind it, to change that
 B70_WINDOWS_ONLY = True
@@ -100,10 +131,12 @@ B70_DEFAULT_ON = False
 R9700_ARCH = "gfx1201"
 R9700_MIN_MIB = 30 * 1024          # a 32 GB card reports a little less than its name
 #: KQP by tier, for EVERY family: the K-quant GGUF tiers (GSQ-RCO-*, UD-*, a GGUF of the person's own) are on; of the .strata tiers (Compact / Balanced / Ultra, which run on the same
-#: W=128 packages: one engine) only the ones named per family in STRATA_TIERS_ON, none yet (not measured on NVIDIA or B70; R9700: KQP-AMD measures Compact / Balanced, Ultra C1 is
-#: -12..-27%).  One place to grow.  A .strata tier keeps KQP off; a single NVIDIA chat on one still gets --lookup-max-t 12 (lookup_args).
+#: W=128 packages: one engine) only the ones named per family in STRATA_TIERS_ON (B70: not measured; R9700: KQP-AMD measures Compact / Balanced, Ultra C1 is -12..-27%).  One place to
+#: grow.  A .strata tier not named keeps KQP off; a single NVIDIA chat on one gets --lookup-max-t 12 either way (lookup_args).
+#: X5 (coordinator, 2026-12-17): NVIDIA runs every .strata tier (spilling or not) with KQP on, on a marked W=128 package (kqp_fix): KQP on + the 12 is the only W=128 arm with the 0.2.33
+#: numbers (KQP off differs).  The names are qwen4_family.BUILDS (a test holds them equal).
 GGUF_TIERS_ON = {"nvidia": True, "b70": True, "r9700": True}
-STRATA_TIERS_ON = {"nvidia": (), "b70": (), "r9700": ()}
+STRATA_TIERS_ON = {"nvidia": ("Compact", "Balanced", "Ultra"), "b70": (), "r9700": ()}
 
 #: the VRAM guard of the window graphs (module text).  Under SLOT_CAP_BIG_MIB: at most SLOT_CAP_SMALL requests; from it: SLOT_CAP_BIG.
 SLOT_CAP_SMALL = 32
@@ -179,6 +212,17 @@ def verify_max_t(exe, cfg: dict | None = None) -> int | None:
     """The package's "verify_max_t" as a whole number, None when the key is absent or is not one (a text, a bool, a negative number)."""
     value = package_field(exe, cfg, VERIFY_MAX_T_KEY)
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+
+def kqp_fix(exe, cfg: dict | None = None) -> int | None:
+    """The package's "kqp_fix" as a whole number, None when the key is absent or is not one (a text, a bool, a negative number)."""
+    value = package_field(exe, cfg, KQP_FIX_KEY)
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def _fix_ok(family: str, cfg: dict, fix) -> bool:
+    v = kqp_fix(cfg.get("exe"), cfg) if fix is _READ else fix
+    return isinstance(v, int) and not isinstance(v, bool) and v >= KQP_FIX_MIN[family]
 
 
 def _package_ok(family: str, cfg: dict, window) -> bool:
@@ -275,16 +319,17 @@ def requested_parallel(cfg: dict, args) -> int:
     return qwen4_kind._requested_parallel([str(a) for a in (args if args is not None else cfg.get("args") or [])], cfg) or 1
 
 
-def decide(cfg: dict | None, env: dict | None = None, *, args=None, cards=_READ, vram_mib=_READ, window=_READ) -> Decision | None:
+def decide(cfg: dict | None, env: dict | None = None, *, args=None, cards=_READ, vram_mib=_READ, window=_READ, fix=_READ, classes: bool = True) -> Decision | None:
     """The default for this start, or None (nothing is switched on).  `env`: the environment the start has (None: the process's with the run config's "env" over it).
-    cards / vram_mib / window: what a test says instead of reading the PC and the package.  Never raises."""
+    cards / vram_mib / window / fix: what a test says instead of reading the PC and the package.  classes=False: the NVIDIA card-class table (NV_KQP_DEFAULT_ON / NV_KQP_MIN_MIB)
+    is not asked (lookup_args: a class switched off keeps the lookup window).  Never raises."""
     try:
-        return _decide(cfg or {}, env, args, cards, vram_mib, window)
+        return _decide(cfg or {}, env, args, cards, vram_mib, window, fix, classes)
     except Exception:                                    # noqa: BLE001 - nothing can be read: nothing changes
         return None
 
 
-def _decide(cfg: dict, env, args, cards, vram_mib, window) -> Decision | None:
+def _decide(cfg: dict, env, args, cards, vram_mib, window, fix=_READ, classes=True) -> Decision | None:
     from serve import qwen4_kind
     if not qwen4_kind.is_qwen4(cfg):
         return None
@@ -314,10 +359,14 @@ def _decide(cfg: dict, env, args, cards, vram_mib, window) -> Decision | None:
         return None
     if not _package_ok(family, cfg, window):
         return None
+    if not _fix_ok(family, cfg, fix):
+        return None
     card_name = ""
     if family == "nvidia":
         card = _cuda_card(cfg, None if cards is _READ else cards)
         if not card or str(card.get("arch") or "") not in CUDA_ARCHS or int(card.get("mib") or 0) <= 0:
+            return None
+        if classes and not nv_class_on(str(card.get("arch") or ""), card.get("mib")):
             return None
         mib, card_name = int(card["mib"]), str(card.get("name") or "")
     elif family == "b70":
@@ -367,8 +416,8 @@ def with_kqp_default_env(cfg: dict, args, env: dict, *, announce: bool = True, *
 #: numerically from 0.2.33 at 12-row windows.  So the Control passes the 12 itself, with the engine default's other conditions (lookup_conditions: serve, one card, no layer split, no
 #: --batch above 1, no DFlash2, no --lookup-chain, --suffix-draft above 0 (the engine's own default is 3), --spec 2 or more, the person gave no --lookup-max-t, STRATA_LOOKUP_MAX_T does
 #: not start with 0), when the NVIDIA KQP default is in force for the start (one decision: decide()).  Where the conditions do not hold, the single chat still gets the KQP switches and
-#: no lookup flag.  A .strata tier (Compact / Balanced / Ultra) on the wide package has no KQP (STRATA_TIERS_ON, interim) and still gets the 12 whenever the conditions hold: it keeps
-#: 0.2.33's rewrite / agent speed.  A name of the person's (any KQP name, =0 included; STRATA_LOOKUP_MAX_T=0) wins and nothing is added: KQP off on a wide package is an explicit opt-out.
+#: no lookup flag.  A .strata tier (Compact / Balanced / Ultra) on the wide package gets the 12 whenever the conditions hold, with or without KQP (STRATA_TIERS_ON): it keeps
+#: 0.2.33's rewrite / agent speed.  A card class switched off (NV_KQP_DEFAULT_ON / NV_KQP_MIN_MIB) keeps the 12 too, with KQP off (NV_OFF_CLASS_LOOKUP12).  For a GGUF tier, a name of the person's (any KQP name, =0 included; STRATA_LOOKUP_MAX_T=0) wins and nothing is added: KQP off on a wide package is an explicit opt-out.
 LOOKUP_FLAG = "--lookup-max-t"
 LOOKUP_VALUE = "12"
 LOOKUP_ENV = "STRATA_LOOKUP_MAX_T"
@@ -377,6 +426,8 @@ LOOKUP12_WITH_KQP = True
 LOOKUP_NOTE = ("this single-chat start runs lookup windows of up to 12 tokens ({flag} {value}, the 8-row build's default) on the wide-window engine package, with the KQP switches "
                "(the same answers as the 8-row engine); set STRATA_LOOKUP_MAX_T=0 or STRATA_KQP_PARALLEL=0 in the run config's env (or the environment) to leave it out "
                "(KQP off on a wide package differs numerically from 0.2.33)")
+LOOKUP_NOTE_OFF = ("this single-chat start runs lookup windows of up to 12 tokens ({flag} {value}, the 8-row build's default) on the wide-window engine package; the KQP switches "
+                   "stay off on this card; set STRATA_LOOKUP_MAX_T=0 in the run config's env (or the environment) to leave it out")
 
 
 def _flag_value(args, name):
@@ -432,11 +483,18 @@ def lookup_args(cfg: dict | None, args, env: dict | None = None, *, window=_READ
         if not lookup_conditions(cfg, a, have, window):
             return []
         kind = tier_kind(cfg, a)
-        if kind == "strata" and not tier_on("nvidia", cfg, a):
-            ok = True                                    # a .strata tier on a wide package: no KQP (interim, until measured), but the 12-token lookup window of 0.2.33 (rewrite / agent speed)
+        if kind == "strata":
+            ok = True                                    # a .strata tier on a wide package: the 12-token lookup window of 0.2.33 (rewrite / agent speed) whenever the conditions hold, with or without KQP
         elif kind and LOOKUP12_WITH_KQP:
             dec = decide(cfg, have, args=a, window=window, **given)
             ok = dec is not None and dec.family == "nvidia"
+            if not ok and NV_OFF_CLASS_LOOKUP12:
+                # the card class is switched off (NV_KQP_DEFAULT_ON / NV_KQP_MIN_MIB) and everything else says yes: no KQP, but the 12-token window
+                off = decide(cfg, have, args=a, window=window, classes=False, **given)
+                if off is not None and off.family == "nvidia":
+                    if announce:
+                        print(f"[strata] Qwen4-35B-A3B: {LOOKUP_NOTE_OFF.format(flag=LOOKUP_FLAG, value=LOOKUP_VALUE)}", flush=True)
+                    return [LOOKUP_FLAG, LOOKUP_VALUE]
         elif kind:
             ok = not kqp_in_force(cfg, a, have)
         else:
