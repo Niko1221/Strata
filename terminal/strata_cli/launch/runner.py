@@ -4238,6 +4238,9 @@ KNOWN_CAUSES = (
      "This engine is too old for this model. Update it with `strata update` and start again."),
     (re.compile(r"dll|libcu|cannot open shared object|0xc0000135", re.I),
      "A library the engine needs is missing. Update the engine (`strata update`) or install the graphics driver again."),
+    # the prepared files name the .strata by absolute path; the models folder was moved (QA0234 QA-WIN-NV): setup makes them again for the folder in use
+    (re.compile(r"failed to open \.strata file", re.I),
+     "This model's files were moved. Use Set up & load once to fix it (in the Terminal: run strata launch again with --data-dir pointing at the folder the model files are in now)."),
     # a Strix Halo with --batch N: the engine's own line after a failed start (src/program/generate.cpp); it must stay the LAST entry (explain_engine_exit reads KNOWN_CAUSES[-1])
     (re.compile(r"requests at once do not fit", re.I),
      "This PC's memory cannot hold that many requests at once. Lower Concurrent requests in the app (or `--parallel` in the Terminal) by one and start again."),
