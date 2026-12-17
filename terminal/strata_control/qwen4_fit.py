@@ -636,8 +636,10 @@ ENGINE_PICK = (
     {"key": "gtx10", "label": "GTX 10 / P100 (Pascal)", "backend": "cuda", "arch": (60, 61, 62), "cuda": 12, "level": "experimental"},
     {"key": "v100", "label": "V100 (Volta)", "backend": "cuda", "arch": (70, 72), "cuda": 12, "level": "experimental"},
     {"key": "rtx16_20", "label": "RTX 16 / 20 (Turing)", "backend": "cuda", "arch": (75,), "cuda": 13, "level": "compiled"},
-    {"key": "rtx30", "label": "RTX 30 / A-series (Ampere)", "backend": "cuda", "arch": (80, 86, 87), "cuda": 13, "level": "compiled"},
-    {"key": "rtx40", "label": "RTX 40 (Ada)", "backend": "cuda", "arch": (89,), "cuda": 13, "level": "compiled"},
+    #: tested (QA0234, 0.2.34): RTX 3090 golden + speed on lin-3 (KQP-TAKE / KQP-DEF-GATE, kd_rtx30; phaseA-tests/notes-kqp-def-gate.md, phaseA-tests/kqp-take/DEFAULTS.md), FASTSET 3090 runs (phaseA-tests/fastset/DEFAULTS.md), and an RTX 3060 (coordinator, 2026-12-17).
+    {"key": "rtx30", "label": "RTX 30 / A-series (Ampere)", "backend": "cuda", "arch": (80, 86, 87), "cuda": 13, "level": "tested"},
+    #: tested (QA0234, 0.2.34): FASTSET RTX 4090 Compact / GGUF golden (phaseA-tests/fastset/DEFAULTS.md); QA-LINUX-NV RTX 4090 pass: install, MTP / DFlash2, chat, picture, kill / restart (phaseA-tests/qa0234/linux-nv.md).
+    {"key": "rtx40", "label": "RTX 40 (Ada)", "backend": "cuda", "arch": (89,), "cuda": 13, "level": "tested"},
     {"key": "hopper", "label": "H100 (Hopper)", "backend": "cuda", "arch": (90,), "cuda": 13, "level": "compiled"},
     #: Blackwell (sm_100 / 103 / 120 / 121) runs ONLY the CUDA 13 engine: a CUDA 12.8 build measured 28 tok/s on an RTX 5090 against 249 on CUDA 13 (Q4-SMALL), so `cuda12_allowed` is False: no
     #: setting and no old driver picks the CUDA 12 package for these (setup.cuda_choice says "update the NVIDIA driver").  Only an explicit `--cuda 12` still wins, with the speed warning.
