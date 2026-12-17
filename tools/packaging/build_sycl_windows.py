@@ -52,6 +52,19 @@ def keep_symbols() -> bool:
     return os.environ.get("STRATA_KEEP_SYMBOLS", "1") != "0"
 
 
+def window_rows(extra: list[str]) -> int | None:
+    """The verify / batch window rows a configure line names (-DSTRATA_WINDOW_MAX_T=128 -> 128); None for the default 8.
+    BUILD.json records it as "verify_max_t": the Control turns batched KQP on only for a package that says so."""
+    rows = None
+    for x in extra:
+        m = re.fullmatch(r"-DSTRATA_WINDOW_MAX_T(?::STRING)?=(\d+)", x)
+        if m:
+            rows = int(m.group(1))
+        elif re.fullmatch(r"-DSTRATA_WINDOW_MAX_T(?::STRING)?=\S*", x):
+            rows = None
+    return rows
+
+
 def configure_flags(aot: str, extra: list[str], symbols: bool) -> list[str]:
     """The release's engine configure flags (CMake defaults for everything not named).  `symbols` adds -DSTRATA_KEEP_SYMBOLS=ON as the LAST flag of the release line: engine/cmake/strata_symbols.cmake
     then gives the host compile `/clang:-Xarch_host /clang:-g1` and the linker /DEBUG /OPT:REF /OPT:ICF /INCREMENTAL:NO /PDBALTPATH:%_PDB%; no optimisation level, no define, no device flag."""
@@ -174,8 +187,9 @@ def main(argv=None) -> int:
         if reader_exe is not None:
             shutil.copy2(reader_exe, stage / "strata-vision.exe")
         (stage / "BUILD.json").write_text(
-            '{"version": "%s", "source": "tools/packaging/build_sycl_windows.py", "backend": "sycl", "sycl": "oneAPI DPC++ (AOT %s)", "portable": false%s}\n'
-            % (ver, a.aot, ', "vision": "cpu", "vision_cpu": "strata-vision"' if reader_exe is not None else ""), encoding="utf-8")
+            '{"version": "%s", "source": "tools/packaging/build_sycl_windows.py", "backend": "sycl", "sycl": "oneAPI DPC++ (AOT %s)", "portable": false%s%s}\n'
+            % (ver, a.aot, ', "vision": "cpu", "vision_cpu": "strata-vision"' if reader_exe is not None else "",
+               ', "verify_max_t": %d' % window_rows(extra) if window_rows(extra) is not None else ""), encoding="utf-8")
         (stage / "licenses").mkdir()
         lic = REPO / "LICENSE"
         if lic.is_file():
