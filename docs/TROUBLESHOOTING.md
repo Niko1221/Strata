@@ -85,6 +85,17 @@ It is a read-only check of the installed engine parts (it changes nothing): whic
 needs, and whether they are there. `strata doctor --live` also asks the computer which graphics cards it sees and compares
 them with the cards the model is set to use; `--output json` prints the same as data. Put its output into a bug report.
 
+**A copied or archived skill is missing from the Skills library.**
+The chat assistant can read a skill placed directly in `data/agent/skills-live` under the
+[Strata data folder](INSTALL.md#where-things-are-stored). Copying it there does not add it to the desktop
+library. To register it, open **Skills → Add skill** on the computer running Strata and select the folder
+containing `SKILL.md`. Strata copies it into the workspace's `skills` folder and lists it under **Added skills**.
+
+Leave `.strata-skills.json` in `skills-live` to Strata. The file records folders Strata manages. Adding a name
+by hand tells Strata it owns that folder, so a refresh can move it aside if the skill is missing from the library.
+To recover the folder, look in `data/agent/skills-removed` beside `skills-live` and select the archived folder
+using **Add skill**.
+
 ## While installing or starting
 
 **My PC froze, or got very slow, the first time Strata started.**
