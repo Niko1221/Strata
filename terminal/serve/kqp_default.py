@@ -125,7 +125,7 @@ def on_windows() -> bool:
 #: The R9700 default: ON from 0.2.34 X5 (owner / coordinator, 2026-12-17), only with a kqp_fix package (KQP_FIX_MIN).  X4 had it OFF: a draining-batch drafter-graph crash (stale
 #: MtpDrafter prefill graph-exec handle, host code, under the slim batch-MTP drafter of kqp_parallel_or_amd_batch(), seen at C16 on the RTX 3090) is reachable with STRATA_KQP_R9700 too;
 #: the kqp_fix packages carry the fix.  False: the X4 rule (a person's own STRATA_KQP_R9700 passes through as opt-in).
-R9700_DEFAULT_ON = True
+R9700_DEFAULT_ON = False                # (0.2.34 X5 fallback: the release checks for this card did not pass)
 #: The B70 default: ON from 0.2.34 X5 too, only with a kqp_fix package.  X4 had it OFF (coordinator, 2026-12-17): on devcloud2, KQP on with the Control's default draft layer made the
 #: engine exit at the first request ("fused_gr_read_multi: invalid arguments"; phaseA-tests/kqp-take/def/b70/out/cap2/r1).  False: the X4 rule (opt-in only).
 B70_DEFAULT_ON = True

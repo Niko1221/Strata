@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (723)
+## Switches you can turn on (725)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -357,6 +357,8 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_KQP_PARALLEL_KV` | on / off | NVIDIA and AMD | - |
 | `STRATA_KQP_PARALLEL_MOE` | text | NVIDIA and AMD | - |
 | `STRATA_KQP_PARALLEL_MOE_TC_MIN` | on / off | NVIDIA and AMD | - |
+| `STRATA_KQP_R9700` | on / off | NVIDIA and AMD | - |
+| `STRATA_KQP_R9700_EXACT` | text | NVIDIA and AMD | - |
 | `STRATA_KQP_SPEC_BATCH` | on / off | NVIDIA and AMD | - |
 | `STRATA_KQP_SPILL` | text | NVIDIA and AMD | - |
 | `STRATA_KQP_SPILL_EXACT` | on / off | NVIDIA and AMD | - |
@@ -740,7 +742,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WATCHDOG_S` | text | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (283)
+## Switches that go back to earlier behaviour (281)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -872,8 +874,6 @@ version made it the default.
 | `STRATA_KQP_B70` | on / off | Intel Arc | - | - |
 | `STRATA_KQP_CUDA` | text | NVIDIA and AMD | - | - |
 | `STRATA_KQP_PARALLEL` | text | NVIDIA and AMD | - | - |
-| `STRATA_KQP_R9700` | on / off | NVIDIA and AMD | - | - |
-| `STRATA_KQP_R9700_EXACT` | text | NVIDIA and AMD | - | - |
 | `STRATA_KV_HOST_DMA` | on / off | NVIDIA and AMD, Intel Arc | v0.2.16 | [TROUBLESHOOTING.md](TROUBLESHOOTING.md) |
 | `STRATA_L32_BIGSLOTS` | on / off | NVIDIA and AMD | v0.2.25 | - |
 | `STRATA_L32_BUFFERED` | on / off | NVIDIA and AMD | v0.2.25 | - |
@@ -1035,8 +1035,8 @@ The K-quant parallel switches (`STRATA_KQP_PARALLEL` and `STRATA_KQP_CUDA` on NV
 more) and with the engine fix they wait for (its BUILD.json says `kqp_fix` 1 or more; a package without it gets no default). On NVIDIA they are for single chats and several chats at once (at most 32 requests together on a card under 32 GB, 64 from 32 GB) on an RTX 30, RTX 40 or RTX 50 class card (one setting per class in the Control), for the K-quant GGUF tiers only (turning them on yourself for a Compact / Balanced / Ultra tier can stop the engine when parallel chats start, fix planned), and a single chat also gets `--lookup-max-t 12`. Setting any of their
 names yourself, `=0` included, keeps the default out and nothing is added. Switching them off on a wide package is an explicit opt-out: the answers then differ numerically
 from 0.2.33 at 12-row windows. `STRATA_LOOKUP_MAX_T=0` leaves out the lookup windows.
-`STRATA_KQP_R9700` (with `STRATA_KQP_R9700_EXACT`) is on by default on a Radeon AI PRO R9700 for the K-quant GGUF tiers with several chats at once, and `STRATA_KQP_B70` on a Windows Intel Arc Pro B70
-for the K-quant GGUF tiers, both only with an engine package that has the fix (`kqp_fix`); X4 had them off (a drafter-graph crash on the R9700, a stop at the first request on the B70).
+`STRATA_KQP_R9700` stays a switch you turn on: off by default in 0.2.34 (the release checks on the R9700 did not pass).
+`STRATA_KQP_B70` is on by default on a Windows Intel Arc Pro B70 for the K-quant GGUF tiers, only with an engine package that has the fix (`kqp_fix`).
 
 ## Ling-3.2-Air options (29)
 

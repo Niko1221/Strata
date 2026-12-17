@@ -491,8 +491,19 @@ class TestB70X5(CleanEnv):
 class TestR9700X5(CleanEnv):
     """X5: the R9700 default is ON (R9700_DEFAULT_ON) with a kqp_fix package, a K-quant GGUF tier, parallel 2 or more; an unmarked package (X4: the drafter-graph crash) gets none."""
 
+    def test_the_shipped_value_is_off(self):
+        self.assertIs(kd.R9700_DEFAULT_ON, False)                                     # 0.2.34 X5 fallback
+        for n in (2, 16, 64):
+            cfg = cfg_for("hip", parallel=n)
+            self.assertIsNone(decide(cfg, cards=[R9700], window=64), n)             # a marked package too
+            env = {}
+            with pc([R9700], 64), contextlib.redirect_stdout(io.StringIO()):
+                kd.with_kqp_default_env(cfg, cfg["args"], env)
+            self.assertEqual(env, {}, n)
+
+    @mock.patch.object(kd, "R9700_DEFAULT_ON", True)
     def test_on_with_a_marked_package_off_without(self):
-        self.assertIs(kd.R9700_DEFAULT_ON, True)
+        self.assertIs(kd.R9700_DEFAULT_ON, True)                                      # the rule, with the constant on
         on = {"STRATA_KQP_R9700": "1", "STRATA_KQP_R9700_EXACT": "1"}
         for model in ("qwen4-35b-a3b-gsq-rco-q4_k_s", "qwen4-35b-a3b-ud-q4_k_xl", "qwen4-35b-a3b-compact"):
             for n in (1, 2, 16, 64):
@@ -615,7 +626,8 @@ class TestTiers(CleanEnv):
                     for n in (1, 2, 16):
                         self.assertIsNone(decide(self.cfg("qwen4-35b-a3b-" + tier.lower(), parallel=n, backend=backend), {}, cards=[card], window=128), (tier, backend, n))
         with mock.patch.object(kd, "on_windows", return_value=True):
-            self.assertEqual(decide(self.cfg(self.GGUF[0], parallel=16, backend="hip"), {}, cards=[R9700], window=64).env, {"STRATA_KQP_R9700": "1", "STRATA_KQP_R9700_EXACT": "1"})
+            with mock.patch.object(kd, "R9700_DEFAULT_ON", True):
+                self.assertEqual(decide(self.cfg(self.GGUF[0], parallel=16, backend="hip"), {}, cards=[R9700], window=64).env, {"STRATA_KQP_R9700": "1", "STRATA_KQP_R9700_EXACT": "1"})
             self.assertEqual(decide(self.cfg(self.GGUF[0], parallel=1, backend="sycl"), {}, cards=[B70], window=128).env, {"STRATA_KQP_B70": "1"})
 
     def test_strata_tiers_single_chat_lookup_12_without_kqp(self):
