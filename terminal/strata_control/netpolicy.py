@@ -505,7 +505,10 @@ class _ReuseMixin:
                     conn.sock.settimeout(req.timeout if req.timeout else None)
                 except Exception:
                     pass
-        if tunnel is not None:
+        # set_tunnel only on a connection whose socket is not yet established: a reused,
+        # already-connected socket already carries its tunnel, and HTTPSConnection.set_tunnel
+        # raises RuntimeError("Can't set up tunnel for established connection") on one.
+        if tunnel is not None and conn.sock is None:
             conn.set_tunnel(tunnel[0], headers=tunnel[1])
         try:
             conn.request(req.get_method(), req.selector, req.data, headers,
