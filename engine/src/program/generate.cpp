@@ -91,6 +91,7 @@
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/kernels/cpu/card_node.hpp"
+#include "strata/kernels/cpu/p8_place.hpp"
 #include "strata/kernels/cpu/numa_pool.hpp"
 #include "strata/platform/home_cpus.hpp"
 #include "strata/platform/aux_cpus.hpp"
@@ -854,7 +855,8 @@ int pin_blobs(std::vector<std::pair<uintptr_t, uintptr_t>> r, std::vector<void*>
     int failed = 0;   // ranges left pageable (a copy from them still works, through the driver's staging)
 #if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && !defined(_WIN32)
     if (!pin_blobs_on() || r.empty()) return 0;
-    for (auto& [a, e] : r) { a &= ~(uintptr_t) 4095; e = (e + 4095) & ~(uintptr_t) 4095; }
+    const uintptr_t pm = (uintptr_t) strata::core::host_page_bytes() - 1;   // hipHostRegister wants page-rounded ranges
+    for (auto& [a, e] : r) { a &= ~pm; e = (e + pm) & ~pm; }
     std::sort(r.begin(), r.end());
     size_t k = 0;
     for (size_t i = 1; i < r.size(); ++i) {
@@ -5233,9 +5235,27 @@ int main(int argc, char** argv) {
                                                    : (std::min)(kc::plan_pool_workers(pin).workers,
                                                                 (std::max)(1, (int) topo.worker_cores.size()));
         }
-        const kc::CardNodeDecision cd = kc::decide_card_node(ci);
+        kc::CardNodeDecision cd = kc::decide_card_node(ci);
         int moved = 0, refused = 0;
-        if (cd.on) moved = kc::restrict_process_cpus(cd.cpus, refused);
+        // POWER8 (p8_place.hpp): the card's node only, an SMT slot of its cores per engine, the pool on that slot
+        const kc::P8Place p8 = (!ci.switch_off && ci.user_placed.empty() && ci.nodes_with_cpus >= 2)
+                                   ? kc::p8_place("/sys", node_cpus, ci.card_nodes) : kc::P8Place{};
+        if (p8.on) {
+            moved = kc::restrict_process_cpus(p8.cpus, refused);
+            kc::set_pool_cores(p8.pool_cpus);
+            cd.on = true;
+            cd.cpus = p8.cpus;
+            std::string pc;
+            for (size_t i = 0; i < p8.pool_cpus.size(); ++i) pc += (i ? "," : "") + std::to_string(p8.pool_cpus[i]);
+            std::string ns;
+            for (size_t i = 0; i < p8.nodes.size(); ++i)
+                ns += (i ? " and " : "") + std::string("node ") + std::to_string(p8.nodes[i]) + " SMT slot " + std::to_string(p8.slots[i]);
+            std::fprintf(stderr, "strata generate: POWER8 placement: %s (%d thread%s a core): %zu CPUs, the host on %d, "
+                                 "%zu pool workers on %s (STRATA_P8_PLACE=0 turns it off; STRATA_P8_SMT / STRATA_P8_POOL_SMT set the widths)\n",
+                         ns.c_str(), p8.width, p8.width == 1 ? "" : "s", p8.cpus.size(), p8.host_cpu, p8.pool_cpus.size(), pc.c_str());
+        } else if (cd.on) {
+            moved = kc::restrict_process_cpus(cd.cpus, refused);
+        }
         // the threads that widen their mask later (background copies, checkpoint helpers) widen to the process's CPU set
         // as it is now: the card's node, or the set the process was started with (a taskset is kept); the switch off:
         // every CPU, as before
@@ -6422,11 +6442,18 @@ int main(int argc, char** argv) {
 #endif
 #else
         std::fprintf(stderr, "strata generate: CPU expert kernels: %s\n",
+#if defined(__powerpc64__) && defined(__VSX__)
+                     // ppc64le: iq_vsx.cpp's IQ4_XS gate/up + IQ4_NL down kernels (native_expert.cpp, STRATA_NO_IQVSX)
+                     std::getenv("STRATA_NO_IQVSX") == nullptr
+                         ? "POWER8 VSX for IQ4_XS gate/up + IQ4_NL down, ggml-cpu vec_dot for the other formats"
+                         : "ggml-cpu vec_dot (STRATA_NO_IQVSX set)");
+#else
                      !strata::kernels::cpu::cpu_avx2_ok()
                          ? (strata::kernels::cpu::cpu_avx1_ok() && std::getenv("STRATA_NO_IQ128") == nullptr
                             ? "AVX1 (older-CPU build)"
                             : "ggml-cpu (older-CPU build)")
                      : std::getenv("STRATA_NO_IQ256") == nullptr ? "AVX-2" : "ggml-cpu (STRATA_NO_IQ256 set)");
+#endif
 #endif
     // the compiled shape; a native model's file replaces it below with its own metadata (read_geometry), which a
     // pruned variant (GSQ-RCO Coder, fewer than 512 experts) differs from
@@ -14117,10 +14144,11 @@ int main(int argc, char** argv) {
 #else
     constexpr bool serve_share_cuda_build = true;
 #endif
+    // HIP: the split's share follows STRATA_SPLIT_CPU_SHARE=1 only (measured on two V620s, gfx1030: arm_cpu_share's gfx1030 default then
+    // arms it; one stage at a time takes the pool, g_cpu_pool_busy); unset or 0 keeps it off, as before
+    const int serve_split_env = strata::prefill::share_rules::split_share_env_of(std::getenv("STRATA_SPLIT_CPU_SHARE"));
     const bool serve_share_layout = strata::prefill::share_rules::default_share_layout(
-        (int) stages.size(), multi_gpu,
-        strata::prefill::share_rules::split_share_env_of(std::getenv("STRATA_SPLIT_CPU_SHARE")),
-        serve_share_cuda_build);
+        (int) stages.size(), multi_gpu, serve_split_env, serve_share_cuda_build || serve_split_env == 1);
     if (o.serve) {
         if (stages.empty() && !multi_gpu && o.batch <= 0)   // STRATA_SWITCH_POINT: before any bytes_needed
             strata::prefill::Prefill::set_card_expert_share(
@@ -14144,6 +14172,16 @@ int main(int argc, char** argv) {
         }
         strata::prefill::Prefill::arm_cpu_share(serve_share_pool,
                                                 serve_share_pool && serve_share_layout && serve_share_has_work);
+        // STRATA_SPLIT_SHARE_NT=N (HIP, with STRATA_SPLIT_CPU_SHARE=1): the split's share also takes a chunk's experts of up to N
+        // tokens, not only the pool's 8 (unc-q8 on two V620s, N = 64, A B A B: 2,157 tokens 4.92-4.99 -> 4.29-4.40 s, 588 tokens
+        // 2.30-3.50 -> 2.05-2.70 s, 8K / 16K and decode unchanged); STRATA_PREFILL_CPU_SHARE_NT still wins
+        if (!stages.empty() && serve_split_env == 1) {
+            const char* v = std::getenv("STRATA_SPLIT_SHARE_NT");
+            const int nt = v != nullptr ? std::atoi(v) : 0;
+            if (nt > 8 && strata::prefill::Prefill::set_default_share_nt(nt))
+                std::fprintf(stderr, "strata serve: layer split: the CPU share takes experts of up to %d tokens a chunk (STRATA_SPLIT_SHARE_NT)\n",
+                             std::min(nt, 256));
+        }
     }
     if (o.resident_cpu_experts) {
         int64_t lend_from = -1;

@@ -83,6 +83,26 @@ inline int i8_fewrows_class_default(int cc_major, int cc_minor) { return cc_majo
 /// Does a layer with `rows` routed rows over `experts` experts (those with at least one row) take the grouped kernels?  limit 0 = the route is off.
 inline bool i8_fewrows_takes(int limit, int64_t rows, int64_t experts) { return limit > 0 && experts > 0 && rows < (int64_t) limit * experts; }
 
+/// STRATA_I8_FEWROWS_FMT=1 (gfx1030, off by default): the crossing per (gate/up, down) pair and experts per launch, in tenths of rows per expert; 0 = no entry (the
+/// card's limit stays).  hip_expert_i8_bench on device 0 (V620), real experts and routing (uniform and zipf), the grouped kernels against the faster of the int8
+/// kernel and i8l (STRATA_EXPERT_I8L_TABLE=1), interleaved, min of 9, T = 32 .. 896: where the two take equal time -
+///   Qwen4    IQ4_XS / Q4_K    5.5 (16-expert launches; 6.0 rows: 0.95)   5.0 (64; 5.1: 0.97)
+///   Qwen4    Q4_K / Q5_K      3.0 (3.2: 0.97, 4.0: 0.83, 6.0: 0.61)      2.9 (3.2: 0.93)
+///   Flash    IQ4_XS / Q5_1    4.0 (4.7: 0.94)                            4.2 (4.7: 0.91)
+///   Flash    IQ4_XS / IQ4_NL  12.5 (10.0: 1.15, 13.8: 0.98)              10.0 (11.3: 0.95)
+/// against the single limit of 7: for IQ4_XS / IQ4_NL the int8 side takes 1.15 - 1.3 times the grouped kernels' time at 7 - 12 rows; for the other three pairs
+/// the int8 side takes 0.6 - 0.95 times their time between the crossing and 7.  `group` > 16 takes the 64-expert column.
+inline int i8_fewrows_fmt_limit10(int gu_type, int d_type, int group) {
+    const bool big = group > 16;
+    if (gu_type == 23 && d_type == 12) return big ? 50 : 55;    // IQ4_XS / Q4_K
+    if (gu_type == 12 && d_type == 13) return big ? 29 : 30;    // Q4_K / Q5_K
+    if (gu_type == 23 && d_type == 7) return big ? 42 : 40;     // IQ4_XS / Q5_1
+    if (gu_type == 23 && d_type == 20) return big ? 100 : 125;  // IQ4_XS / IQ4_NL
+    return 0;
+}
+/// i8_fewrows_takes with a limit in tenths of rows per expert.
+inline bool i8_fewrows_takes10(int limit10, int64_t rows, int64_t experts) { return limit10 > 0 && experts > 0 && rows * 10 < (int64_t) limit10 * experts; }
+
 // The 8-entry slices of the tile-2..4 int8 kernel (N8: two weight rows and one entry of each 8-entry slice per thread; bit-identical output).  Measured on the A4000, the P100 and
 // the R9700 (par/RESULTS-I8-MMQOFF.md, I8 column of the expert-paths bench, Flash-Next's shape, IQ2_XXS / Q2_0 and IQ3_S / IQ4_NL): tile 2 (up to 39 entries per expert on average, about
 // 1,950 tokens) 23 - 33 % faster at 100 - 300 tokens, 12 - 17 % at 1,000 and 6 - 13 % at 1,500 on all three; tile 3 (2,048 tokens) 3 - 6 % faster on the A4000 and the P100 but

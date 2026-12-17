@@ -147,8 +147,20 @@ size_t native_expert_i8_scratch_bytes(int64_t cap_entries, int64_t cap_groups, i
 void native_expert_i8_quantize(const float* x, int64_t n_rows, int64_t n_cols, void* y, void* stream);
 /// A launch record of at most kI8PutRecordMax bytes (a multiple of 4) written to `dst` (device) on `stream` by a one-block kernel that takes the bytes as its argument:
 /// no host-to-device copy, so the write does not queue behind other copies in the copy engine (the prompt path's streamed experts).  False: too many bytes, or the launch failed.
-constexpr size_t kI8PutRecordMax = 512;
+constexpr size_t kI8PutRecordMax = 1024;
 bool native_expert_i8_put_record(void* dst, const void* src, size_t bytes, void* stream);
+/// STRATA_EXPERT_I8E=1 (off by default; gfx1030): native_expert_i8's two launches on the second-generation expert kernel (i8_expert2.cuh: activations-only
+/// shared memory, weights from the expert's rows straight into registers), bitwise the output of i8_kernel / i8b_kernel.  Gate/up IQ4_XS / Q4_K / Q5_K / Q8_0 /
+/// IQ4_NL, down IQ4_NL / Q5_1 / Q4_K / Q5_K / Q8_0; other layouts keep i8_kernel.  `takes`: this layout would run on it (switch aside).
+/// Research only: 12-31% slower than i8_kernel / i8b_kernel in the engine's 16-expert calls (hip_expert_i8_bench, device 0).
+bool native_expert_i8e_takes(const NativeExpertLayout& L) noexcept;
+/// Tests: -1 = the environment, 0 = off, 1 = on.
+void native_expert_i8e_set_mode(int mode) noexcept;
+/// STRATA_EXPERT_I8L=1 (off by default; gfx1030): native_expert_i8's launches on the third expert kernel (i8_expert3.cuh: dense kernel 1's structure, weights
+/// decoded once per stage into shared memory, 8 rows x 8 entries per lane), bitwise the output of i8_kernel / i8b_kernel; the layouts of i8e's `takes`.
+bool native_expert_i8l_takes(const NativeExpertLayout& L) noexcept;
+/// Tests: -1 = the environment, 0 = off, 1 = on (STRATA_EXPERT_I8L wins over STRATA_EXPERT_I8E when both are on).
+void native_expert_i8l_set_mode(int mode) noexcept;
 void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
                       const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x_q8_1,
                       void* scratch, float* out, void* stream);

@@ -60,6 +60,16 @@ macro(strata_ggml_configure_root)
   else()
     set(GGML_NATIVE ON CACHE BOOL "" FORCE)
   endif()
+  # ggml-cpu's PowerPC code spells VSX types with the AltiVec `vector` keyword, which GCC accepts in C++ only under the
+  # GNU dialect (-std=gnu++NN); Strata's own targets keep CMAKE_CXX_EXTENSIONS OFF
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(ppc64|ppc64le|powerpc64|powerpc64le)$")
+    set(_strata_cxx_ext_saved ${CMAKE_CXX_EXTENSIONS})
+    set(CMAKE_CXX_EXTENSIONS ON)
+  endif()
   add_subdirectory(${_strata_ggml_root}/ggml ${CMAKE_BINARY_DIR}/ggml EXCLUDE_FROM_ALL)
+  if(DEFINED _strata_cxx_ext_saved)
+    set(CMAKE_CXX_EXTENSIONS ${_strata_cxx_ext_saved})
+    unset(_strata_cxx_ext_saved)
+  endif()
 endmacro()
 

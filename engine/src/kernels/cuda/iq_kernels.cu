@@ -31,6 +31,10 @@
 #include "strata/kernels/pdl.hpp"
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
 #include "strata/kernels/hip_unsloth_wmma.hpp"
+#include "strata/kernels/dense_i8.hpp"   // STRATA_DENSE_I8 (i8_dense.cuh)
+#include <climits>
+#include <set>
+#include <string>
 #endif
 #include "s26_tsum.cuh"
 
@@ -8196,6 +8200,11 @@ namespace {
 bool g_grouped_v1 = env_on("STRATA_GROUPED_V1");
 #include "i8_expert.cuh"   // OWN-I8: our own int8 dot-product kernels (native_expert_i8 below)
 #include "moe_sh9_q4.cuh"   // w4-moe-shared-9th: 9th-route Q8_0 shared expert in q4_lite MoE
+
+#include "i8_dense.cuh"    // STRATA_DENSE_I8: the dense prompt projections on the same decoders (gfx1030)
+#include "i8_dense2.cuh"   // STRATA_DENSE_I8=2: the second kernel (activations-only shared memory, weights global -> registers)
+#include "i8_expert2.cuh"  // STRATA_EXPERT_I8E=1: the routed experts on the same layout (gfx1030)
+#include "i8_expert3.cuh"  // STRATA_EXPERT_I8L=1: the routed experts on dense kernel 1's structure (gfx1030)
 // OWN-I8: STRATA_EXPERT_I8, read once: 1 = on, 0 = off, -1 = not set (then the card class decides: i8_expert_rule.hpp)
 std::atomic<bool> g_i8_mmq_free{false};   // set before main by a build without MMQ (native_expert_i8_set_mmq_free)
 int i8_switch_raw() {
@@ -8383,6 +8392,18 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     block_q8_1* hq = (block_q8_1*) scratch;
     const size_t hqb = ((size_t) cap_entries * (size_t) (L.n_ff / 32) * sizeof(block_q8_1) + 255) & ~(size_t) 255;
     int32_t* tile_off = (int32_t*) ((uint8_t*) scratch + hqb);
+    // STRATA_EXPERT_I8L=1 (i8_expert3.cuh) / STRATA_EXPERT_I8E=1 (i8_expert2.cuh): the same call on another kernel, the same bits, for the launches xph names
+    // (bit 0 gate/up, bit 1 down; the other launch stays on i8_kernel / i8b_kernel: the H blocks are the same bits either way)
+    const I8Args ax{grp_ptr, grp_start, n_groups, tile_off, ent_tok, ent_dst, (const block_q8_1*) x_q8_1, hq, out, L, 0, 0};
+    int xph = 0, alt = 0;
+    if (i8l_on() && i8l_takes(L) && (xph = i8l_phases(L, cap_entries / std::max<int64_t>(cap_groups, 1), cap_groups)) != 0) alt = 2;
+    else if (i8x_on() && i8x_takes(L)) { xph = i8x_phases(L); alt = 1; }
+    auto alt_run = [&](int ph) {
+        if (alt == 2) i8l_run(ax, cap_groups, cap_entries, s, ph);
+        else i8x_run(ax, cap_groups, cap_entries, s, ph);
+    };
+    if (xph == 3) { alt_run(3); return; }
+    if (xph & 1) alt_run(1);
     int tm = i8_env_int("STRATA_I8_TM", 0);   // research: the tile code (2, 3 or 4 rows of 16 entries per thread -> 32, 48 or 64 entries; 8 = variant B, 128 entries)
     const int64_t avg = cap_entries / cap_groups;
     const bool b_ok = L.n_embd % 128 == 0 && L.n_ff % 64 == 0;
@@ -8429,7 +8450,7 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     i8_tiles_kernel<<<1, 256, 0, s>>>(grp_start, n_groups, bm, tile_off);
     I8Args a{grp_ptr, grp_start, n_groups, tile_off, ent_tok, ent_dst, (const block_q8_1*) x_q8_1, hq, out, L,
              cap_entries / bm + cap_groups, i8_env_int("STRATA_I8_BISECT", 0), i8_n8_takes(i8_switch_parse(std::getenv("STRATA_I8_N8")), tm), gg};   // 8-entry slices: tile 2 by default, 2-4 with STRATA_I8_N8=1, none with 0
-    switch (L.gu_type) {
+    if (!(xph & 1)) switch (L.gu_type) {
         case 16: i8_launch<16, true>(tm, a, s); break;
         case 17: i8_launch<17, true>(tm, a, s); break;
         case 18: i8_launch<18, true>(tm, a, s); break;
@@ -8445,6 +8466,7 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
         default: i8_launch<22, true>(tm, a, s); break;
     }
     check("native_expert_i8/gu");
+    if (xph & 2) { alt_run(2); return; }
     if (L.d_type == 20) i8_launch<20, false>(tm, a, s);
     else if (L.d_type == 6) i8_launch<6, false>(tm, a, s);
     else if (L.d_type == 8) i8_launch<8, false>(tm, a, s);
@@ -8457,6 +8479,11 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     else i8_launch<42, false>(tm, a, s);
     check("native_expert_i8/down");
 }
+
+bool native_expert_i8e_takes(const NativeExpertLayout& L) noexcept { return native_expert_i8_supported(L) && i8x_takes(L); }
+bool native_expert_i8l_takes(const NativeExpertLayout& L) noexcept { return native_expert_i8_supported(L) && i8l_takes(L); }
+void native_expert_i8l_set_mode(int mode) noexcept { g_i8l_force.store(mode < 0 ? -1 : (mode ? 1 : 0), std::memory_order_relaxed); }
+void native_expert_i8e_set_mode(int mode) noexcept { g_i8x_force.store(mode < 0 ? -1 : (mode ? 1 : 0), std::memory_order_relaxed); }
 
 void native_expert_set_expdec(int on) { g_expdec = on < 0 ? -1 : (on ? 1 : 0); }
 int native_expert_expdec() { return expdec_mode(); }

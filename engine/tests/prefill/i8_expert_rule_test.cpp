@@ -127,6 +127,14 @@ int main() {
     CHECK(i8_fewrows_class_default(0, 0) == 7);
     // the decision: rows strictly under limit x experts go to the grouped kernels (512 experts: 5,119 rows is under 10 per expert, 5,120 is 10)
     CHECK(i8_fewrows_takes(10, 5119, 512));
+    // the per-pair crossings (STRATA_I8_FEWROWS_FMT): tenths of rows per expert, 16- and 64-expert launches; a pair with no entry gives 0
+    CHECK(i8_fewrows_fmt_limit10(23, 12, 16) == 55 && i8_fewrows_fmt_limit10(23, 12, 64) == 50);
+    CHECK(i8_fewrows_fmt_limit10(12, 13, 16) == 30 && i8_fewrows_fmt_limit10(23, 20, 16) == 125 && i8_fewrows_fmt_limit10(23, 20, 64) == 100);
+    CHECK(i8_fewrows_fmt_limit10(23, 7, 17) == 42);
+    CHECK(i8_fewrows_fmt_limit10(8, 8, 16) == 0);
+    CHECK(i8_fewrows_takes10(55, 1407, 256));    // 5.496 per expert: under 5.5
+    CHECK(!i8_fewrows_takes10(55, 1408, 256));   // 5.5: the int8 side
+    CHECK(!i8_fewrows_takes10(0, 1, 256));
     CHECK(!i8_fewrows_takes(10, 5120, 512));
     CHECK(!i8_fewrows_takes(10, 20480, 512));
     CHECK(i8_fewrows_takes(8, 4095, 512));

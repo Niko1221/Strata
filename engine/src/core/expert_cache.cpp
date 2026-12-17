@@ -598,9 +598,80 @@ bool ExpertCache::ensure_blocking_staging(std::size_t bytes, std::string& err) {
 
 namespace {
 bool g_cache_vmm = false;   // set_vmm
+
+// HIP (amdgpu with 64 KiB pages): a buffer object is placed in blocks of 16 MiB, so free VRAM in smaller holes counts in the
+// free figure but holds no buffer of 16 MiB or more.  The cache is sized to leave the reserve free, and the buffers the start
+// allocates after it (each prompt path's rocBLAS handle and its 32 MiB workspace, the verify windows' 119 MiB, the draft head)
+// then came out of whatever the cache left: on the Q8_0 pack on two cards that was sometimes all holes (the dense weights a
+// layer split trims are freed matrix by matrix, 2 - 9 MiB each), and the start ended in "prefill gemm: cublasCreate: cuBLAS
+// status 2" with 958 MiB free.  So what the cache leaves free is taken as one buffer first (whole 16 MiB blocks), the cache is
+// allocated (in the holes, as 2 MiB chunks, when one buffer of it no longer fits: STRATA_EC_CHUNKED), and that buffer is given
+// back: the late buffers find whole blocks.  STRATA_EC_KEEP_MIB=0 turns it off, =N keeps N MiB (default: what the cache leaves less
+// 384 MiB, at most 512).
+struct LateKeep {
+    void* p = nullptr;
+    uint64_t bytes = 0;
+    LateKeep(uint64_t want, uint64_t free_b) {
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+        const char* e = std::getenv("STRATA_EC_KEEP_MIB");
+        constexpr uint64_t MiB = 1ull << 20;
+        // what the start allocates after the cache in buffers of 16 MiB or more: the prompt paths' workspaces and scratch, the
+        // verify windows (119 MiB on Flash-Next), a draft head (276 MiB): 512 MiB, and at least 384 MiB left beside it for the
+        // cache's own placement (the chunks' page tables when it is mapped in pieces)
+        if (want == 0) return;
+        uint64_t k = free_b > want + 384 * MiB ? free_b - want - 384 * MiB : 0;
+        k = std::min<uint64_t>(k, 512 * MiB);
+        if (e != nullptr && e[0] != '\0') k = std::min<uint64_t>((uint64_t) std::max(0, std::atoi(e)) * MiB, free_b > want ? free_b - want : 0);
+        k &= ~(16 * MiB - 1);
+        for (; k >= 32 * MiB; k = (k / 2) & ~(16 * MiB - 1))   // the largest that fits in whole blocks
+            if (cudaMalloc(&p, (size_t) k) == cudaSuccess) { bytes = k; break; }
+        if (p == nullptr) (void) cudaGetLastError();
+#else
+        (void) want; (void) free_b;
+#endif
+    }
+    void report() {
+        if (p != nullptr) {
+            cudaFree(p);
+            p = nullptr;
+            std::fprintf(stderr, "ExpertCache: %llu MiB of what the cache leaves free were held as one buffer while it was allocated, so the "
+                                 "buffers allocated after it find whole 16 MiB blocks (STRATA_EC_KEEP_MIB=0 turns this off)\n",
+                         (unsigned long long) (bytes >> 20));
+        }
+    }
+    ~LateKeep() { if (p != nullptr) cudaFree(p); }
+    LateKeep(const LateKeep&) = delete;
+    LateKeep& operator=(const LateKeep&) = delete;
+};
 }  // namespace
 
 void ExpertCache::set_vmm(bool enabled) { g_cache_vmm = enabled; }
+
+// STRATA_EC_CHUNKED: 0 = one cudaMalloc only (the old behaviour), unset = chunks when it fails (HIP), 1 = chunks first
+int ExpertCache::chunked_mode() {
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    static const int m = [] {
+        const char* e = std::getenv("STRATA_EC_CHUNKED");
+        if (e == nullptr || e[0] == '\0') return 1;
+        return e[0] == '0' ? 0 : 2;
+    }();
+    return m;
+#else
+    return 0;
+#endif
+}
+
+bool ExpertCache::open_chunked(uint64_t want) {
+    if (!vmm_available()) return false;
+    auto r = std::make_unique<VmmRange>();
+    if (!r->reserve(want) || !r->map_range(0, r->chunks(), [] { return (VmmChunk) 0; })) {
+        (void) cudaGetLastError();
+        return false;   // the range releases what it mapped
+    }
+    base_ = r->base();
+    vmm_ = std::move(r);
+    return true;
+}
 
 bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int64_t blob_bytes,
                        std::string& err) {
@@ -659,13 +730,39 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
         }
         base_ = r->base();
         vmm_ = std::move(r);
-    } else if (cudaMalloc((void**) &base_, (size_t) want) != cudaSuccess) {
-        base_ = nullptr;
-        char buf[256];
-        std::snprintf(buf, sizeof buf, "ExpertCache: cudaMalloc(%.2f GiB) failed: %s",
-                      (double) want / 1073741824.0, cudaGetErrorString(cudaGetLastError()));
-        err = buf;
-        return false;
+    } else {
+        // the late buffers' whole blocks held first (LateKeep); if the cache then fits neither as one buffer nor as chunks,
+        // the hold is given back and the cache tried again as before - never a smaller cache because of the hold
+        std::string buf;
+        auto place = [&](bool keep_on) -> bool {
+            LateKeep keep(keep_on ? want : 0, keep_on ? (uint64_t) free_b : 0);
+            if (chunked_mode() == 2 && open_chunked(want)) {
+                // STRATA_EC_CHUNKED=1: the 2 MiB chunks first (A/B of the kernels' reads from a chunked arena)
+                std::fprintf(stderr, "ExpertCache: %.2f GiB mapped as %lld chunks of %llu KiB (STRATA_EC_CHUNKED=1)\n",
+                             (double) want / 1073741824.0, (long long) vmm_->chunks(), (unsigned long long) (vmm_granularity() >> 10));
+                keep.report();
+                return true;
+            }
+            if (cudaMalloc((void**) &base_, (size_t) want) == cudaSuccess) { keep.report(); return true; }
+            base_ = nullptr;
+            char b[256];
+            std::snprintf(b, sizeof b, "ExpertCache: cudaMalloc(%.2f GiB) failed: %s",
+                          (double) want / 1073741824.0, cudaGetErrorString(cudaGetLastError()));
+            buf = b;
+            // HIP: one buffer object this big is placed by amdgpu in blocks of the kernel's PMD size (16 MiB with 64 KiB
+            // pages), so free VRAM split into smaller holes counts in the free figure but cannot hold it.  The same bytes
+            // as 2 MiB chunks behind one address range (hipMemCreate / hipMemMap, the --kv-grow range) fit in those holes.
+            if (chunked_mode() == 0 || !open_chunked(want)) return false;
+            std::fprintf(stderr, "%s; mapped as %lld chunks of %llu KiB instead (free VRAM in holes smaller than one block; "
+                                 "STRATA_EC_CHUNKED=0 turns this off)\n",
+                         buf.c_str(), (long long) vmm_->chunks(), (unsigned long long) (vmm_granularity() >> 10));
+            keep.report();
+            return true;
+        };
+        if (!place(true) && !place(false)) {
+            err = buf;
+            return false;
+        }
     }
     // Zeroed so a slot read before it is filled is a DETERMINISTIC wrong answer rather than whatever the
     // allocator handed back.  A stale block of a previous process's memory would still sum to finite floats.

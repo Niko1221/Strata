@@ -456,6 +456,14 @@ macro(strata_cpu_native_experts)
     # the trellis dispatcher alone (the DeepSeek engine's CPU lane and Gyro): tq_cpu.cpp runs its scalar rows when the x86 units are
     # not compiled (the Metal build does the same)
     target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/tq_cpu.cpp)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(ppc64le|powerpc64le)$")
+      # POWER8 VSX multi-token kernels for the production pack's formats (IQ4_XS gate/up, IQ4_NL down); they take
+      # over the iq256 / iq4nl256 entry points from portable.cpp and native_expert.cpp dispatches to them
+      target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/iq_vsx.cpp)
+      set_source_files_properties(src/kernels/cpu/iq_vsx.cpp PROPERTIES COMPILE_OPTIONS "-mcpu=power8;-mvsx")
+      target_compile_definitions(strata_kernels_cpu PRIVATE STRATA_IQ_VSX=1)
+      set(STRATA_IQ_VSX ON)
+    endif()
   endif()
   target_include_directories(strata_kernels_cpu PRIVATE third_party/ggml)
   if(MSVC)
@@ -624,6 +632,16 @@ macro(strata_cpu_native_experts)
   endif()
   endif()   # TARGET ggml-cpu
   endif()   # STRATA_CPU_X86
+  if(STRATA_IQ_VSX)
+    # the VSX kernels against ggml-cpu's per-token dot (synthetic rows, exact block sums; --gguf for real rows, --bench)
+    add_executable(iq_vsx_parity src/kernels/iq_vsx_parity.cpp)
+    target_include_directories(iq_vsx_parity PRIVATE third_party/ggml)
+    target_link_libraries(iq_vsx_parity PRIVATE strata_kernels_cpu)
+    if(STRATA_BUILD_TESTS)
+      add_test(NAME iq_vsx_parity COMMAND iq_vsx_parity)
+      add_test(NAME iq_vsx_parity_dispatch COMMAND iq_vsx_parity --dispatch)
+    endif()
+  endif()
 endmacro()
 
 # the CPU-only test programs (pool, affinity, placement, ISA guard, SDE runs)

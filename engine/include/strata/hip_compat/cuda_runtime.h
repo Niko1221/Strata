@@ -114,7 +114,11 @@ hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes);
 #define cudaRuntimeGetVersion hipRuntimeGetVersion
 #define cudaSetDevice hipSetDevice
 #define cudaStreamBeginCapture hipStreamBeginCapture
-#define cudaStreamCaptureModeThreadLocal hipStreamCaptureModeThreadLocal
+// CUDA's thread-local capture lets OTHER threads keep using the legacy stream (the layer split's checkpoint copy on one
+// stage while another stage captures); HIP's thread-local mode behaves like global and fails that copy with
+// "operation would make the legacy stream depend on a capturing blocking stream" (seen on ROCm 7.2, two gfx1030).
+// Relaxed is the HIP mode with CUDA thread-local's cross-thread permissiveness.
+#define cudaStreamCaptureModeThreadLocal hipStreamCaptureModeRelaxed
 #define cudaStreamCaptureModeGlobal hipStreamCaptureModeGlobal
 #define cudaErrorInvalidValue hipErrorInvalidValue
 #ifndef CUDART_CB

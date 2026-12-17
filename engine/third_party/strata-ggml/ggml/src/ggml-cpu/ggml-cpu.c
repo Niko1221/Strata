@@ -3793,7 +3793,7 @@ int ggml_cpu_has_ssse3(void) {
 }
 
 int ggml_cpu_has_vsx(void) {
-#if defined(__POWER9_VECTOR__)
+#if defined(__VSX__)
     return 1;
 #else
     return 0;

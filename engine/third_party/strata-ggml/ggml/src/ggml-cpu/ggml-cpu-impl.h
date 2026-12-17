@@ -335,7 +335,7 @@ static inline int32x4_t ggml_nvfp4_dot8(const int8x8_t q4_lo, const int8x8_t q8_
 #include <wasm_simd128.h>
 #endif
 
-#ifdef __POWER9_VECTOR__
+#ifdef __VSX__
 #include <altivec.h>
 #endif
 

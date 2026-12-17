@@ -4,6 +4,7 @@
 // the doorbell the GPU polls).  aarch64: `yield` and `dmb oshst` - the outer-shareable store barrier is what
 // makes host stores visible to a coherent device (GB10 / Grace NVLink-C2C) before a later store.  Apple silicon (the
 // Metal build) keeps `dmb ishst`, the barrier its compat header (metal/include/metal_compat/immintrin.h) has always used.
+// ppc64le (POWER8): `or 27,27,27` and `lwsync`.
 // Local port of the approach in https://github.com/Niko1221/Strata/pull/1077 onto main e8ca9af.
 #pragma once
 
@@ -27,6 +28,13 @@ inline void strata_store_fence() { __asm__ __volatile__("dmb oshst" ::: "memory"
 // may otherwise load that data early.  `dmb ishld` is the load barrier.
 inline void strata_load_fence() { __asm__ __volatile__("dmb ishld" ::: "memory"); }
 #endif
+#elif defined(__powerpc64__)
+// ppc64le (POWER8+): the ISA 2.07 low thread-priority hint ("or 27,27,27") is the spin-loop analogue of PAUSE, and
+// lwsync orders this thread's earlier stores (pinned host memory is ordinary cacheable memory here) before the
+// doorbell store, and a load of the flag before the loads of what the GPU wrote ahead of it.
+inline void strata_cpu_pause() { __asm__ __volatile__("or 27,27,27" ::: "memory"); }
+inline void strata_store_fence() { __asm__ __volatile__("lwsync" ::: "memory"); }
+inline void strata_load_fence() { __asm__ __volatile__("lwsync" ::: "memory"); }
 #else
 #include <atomic>
 inline void strata_cpu_pause() {}

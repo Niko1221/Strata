@@ -187,6 +187,10 @@ private:
     const uint16_t* unpad_x(const uint16_t* X, int64_t T, int64_t K, int64_t ldx);
     uint16_t* unpadded_x_ = nullptr;
     int64_t unpadded_x_elems_ = 0;
+    /// STRATA_DENSE_I8 (gfx1030, src/prefill/gemm_dense_i8.cu): native() as an int8 dot-product GEMM on the weight's own blocks; false (nothing
+    /// launched, the FP16 path runs) when the route is off or does not take this product.
+    bool native_i8(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
+                   float beta, int64_t ldx);
     void* mmq_ctx_ = nullptr;
     void* mmq_buf_ = nullptr;
     bool mmq_failed_ = false;

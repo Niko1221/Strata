@@ -51,14 +51,82 @@
 #endif
 #include <unistd.h>
 #include <linux/mman.h>
-#ifndef MAP_HUGE_2MB
-#define MAP_HUGE_2MB (21 << 26)
+#include <sys/syscall.h>
+#if __has_include(<numaif.h>)
+#include <numaif.h>
+#else
+#define MPOL_INTERLEAVE 3
 #endif
 #endif
 
 namespace strata::core {
 
 namespace {
+
+#ifndef _WIN32
+// The kernel's huge page sizes are not 2 MiB everywhere: ppc64le with 64K base pages has 16 MiB hugetlb pages
+// and a 16 MiB THP, aarch64 with 64K pages 512 MiB.  Both the hugetlb mapping and the THP alignment below take
+// the sizes the running kernel reports, with 2 MiB as the fallback when neither file can be read.
+uint64_t default_hugetlb_bytes() {
+    static const uint64_t v = [] {
+        uint64_t kb = 0;
+        if (std::FILE* f = std::fopen("/proc/meminfo", "r")) {
+            char line[256];
+            while (std::fgets(line, sizeof line, f))
+                if (std::sscanf(line, "Hugepagesize: %llu kB", (unsigned long long*) &kb) == 1) break;
+            std::fclose(f);
+        }
+        return kb ? kb << 10 : (2ull << 20);
+    }();
+    return v;
+}
+uint64_t thp_bytes() {
+    static const uint64_t v = [] {
+        unsigned long long b = 0;
+        if (std::FILE* f = std::fopen("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size", "r")) {
+            if (std::fscanf(f, "%llu", &b) != 1) b = 0;
+            std::fclose(f);
+        }
+        return b ? (uint64_t) b : (2ull << 20);
+    }();
+    return v;
+}
+
+// On a machine with more than one memory node, interleave the arena over all of them BEFORE any page is touched
+// (cudaHostRegister right after this faults the whole range in).  First-touch would otherwise put the arena on
+// the loader threads' node, and with the kernel's automatic NUMA balancing off (which hipHostRegister'd memory
+// needs: every balancing migration revokes the GPU's mapping of that page) it would stay there, serving every
+// worker on the other node across the inter-node bus.  The expert pool runs one worker per core on every node,
+// so interleave is the right policy; STRATA_ARENA_NUMA=0 skips this (numactl then decides, as before).
+void interleave_nodes(void* p, uint64_t bytes, std::string& note) {
+    const char* env = std::getenv("STRATA_ARENA_NUMA");
+    if (env != nullptr && std::string(env) == "0") return;
+    std::vector<int> nodes;
+    if (std::FILE* f = std::fopen("/sys/devices/system/node/has_memory", "r")) {   // "0,8" / "0-3"
+        char buf[256] = {};
+        if (std::fgets(buf, sizeof buf, f)) {
+            char* save = nullptr;
+            for (char* t = strtok_r(buf, ",\n", &save); t; t = strtok_r(nullptr, ",\n", &save)) {
+                int a = 0, b = 0;
+                const int n = std::sscanf(t, "%d-%d", &a, &b);
+                if (n == 1) nodes.push_back(a);
+                else if (n == 2) for (int i = a; i <= b; ++i) nodes.push_back(i);
+            }
+        }
+        std::fclose(f);
+    }
+    if (nodes.size() < 2) return;
+    const int maxnode = *std::max_element(nodes.begin(), nodes.end());
+    std::vector<unsigned long> mask((size_t) maxnode / (8 * sizeof(unsigned long)) + 1, 0ul);
+    for (int n : nodes) mask[(size_t) n / (8 * sizeof(unsigned long))] |= 1ul << ((size_t) n % (8 * sizeof(unsigned long)));
+    if (syscall(SYS_mbind, p, (unsigned long) bytes, MPOL_INTERLEAVE, mask.data(),
+                (unsigned long) (mask.size() * 8 * sizeof(unsigned long) + 1), 0u) == 0) {
+        note += "; interleaved over " + std::to_string(nodes.size()) + " memory nodes (STRATA_ARENA_NUMA=0 skips)";
+    } else {
+        note += std::string("; mbind(MPOL_INTERLEAVE) failed: ") + std::strerror(errno);
+    }
+}
+#endif
 
 constexpr uint64_t kSharedArenaHeaderBytes = 4096;
 constexpr char kSharedArenaMagic[16] = "STRATA-ARENA-V1";
@@ -119,9 +187,13 @@ uint64_t free_ram_room() {
 #endif
 
 #ifndef _WIN32
-// bytes in free blocks of 2 MiB or more (/proc/buddyinfo, order >= 9): what MADV_HUGEPAGE can get without compaction
+// bytes in free blocks of a THP or more (/proc/buddyinfo, order >= log2(THP / base page): 9 on x86, 8 on ppc64le/64K):
+// what MADV_HUGEPAGE can get without compaction
 uint64_t free_huge_bytes() {
     uint64_t total = 0;
+    const uint64_t base = host_page_bytes();
+    int order0 = 0;
+    while ((base << order0) < thp_bytes() && order0 < 20) ++order0;
     if (std::FILE* f = std::fopen("/proc/buddyinfo", "r")) {
         char line[512];
         while (std::fgets(line, sizeof line, f) != nullptr) {
@@ -139,7 +211,7 @@ uint64_t free_huge_bytes() {
                 c[n] = v;
                 q = e;
             }
-            for (int o = 9; o < n; ++o) total += c[o] * (4096ull << o);
+            for (int o = order0; o < n; ++o) total += c[o] * (base << o);
         }
         std::fclose(f);
     }
@@ -153,7 +225,7 @@ uint64_t free_huge_bytes() {
 bool numa_arena_usable(uint64_t bytes);
 #endif
 
-// A 2 MB-aligned reservation.  Large pages first, then the largest alignment the OS will give us for free.
+// A huge-page-aligned reservation.  Large pages first, then the largest alignment the OS will give us for free.
 // A non-empty shared_file instead maps one file whose first 4 KiB identify the pack and whose remaining bytes
 // are the resident arena.  This shared-file layout is intended for tmpfs (/dev/shm); hugetlbfs would need
 // hugepage-aligned file size and arena offset rather than the 4 KiB header layout used here.
@@ -458,36 +530,47 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
 
     // STRATA_NO_LARGEPAGES=1 is the same-run A/B switch the Windows branch documents; honor it
     // here too, so the large-page path can be compared without changing the pool or rebooting.
+    const uint64_t huge = default_hugetlb_bytes();   // the kernel's default hugetlb page: 2 MiB x86, 16 MiB ppc64le
+    const unsigned long long huge_mib = (unsigned long long) (huge >> 20);
     // STRATA_NUMA_ARENA=1 also uses 4 KB pages (MADV_NOHUGEPAGE) so per-role NUMA slices can be placed on separate sockets.
     const bool numa_arena = numa_placeable && [] { const char* v = std::getenv("STRATA_NUMA_ARENA"); return v != nullptr && v[0] == '1'; }();
     if (std::getenv("STRATA_NO_LARGEPAGES") != nullptr || numa_arena) {
         note = numa_arena ? "large pages skipped (STRATA_NUMA_ARENA=1); using 4 KB pages"
                           : "large pages skipped (STRATA_NO_LARGEPAGES); using 4 KB pages";
     } else {
-        void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
-                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_HUGE_2MB, -1, 0);
+        // No MAP_HUGE_* size flag: the pool's default size, whatever it is on this kernel (a hardcoded 2 MiB flag
+        // fails outright where that size does not exist).  A hugetlb mapping must be a whole number of pages, so
+        // the mapping is rounded up and released by its own size; the arena keeps using `bytes` of it.
+        const uint64_t rounded = (bytes + huge - 1) / huge * huge;
+        void* p = mmap(nullptr, (size_t) rounded, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB, -1, 0);
         if (p != MAP_FAILED) {
             got = PageBacking::LargePages;
-            note = "hugetlb 2 MB pages";
+            mapping_base = p;
+            mapping_bytes = rounded;
+            note = "hugetlb " + std::to_string(huge_mib) + " MiB pages (" + std::to_string(rounded / huge) + " pages)";
+            interleave_nodes(p, rounded, note);
             return p;
         }
         // MAP_HUGETLB is all-or-nothing: a pool smaller than the mapping fails exactly like an absent
         // one, and the old message guessed "no hugetlb pool configured" either way. Name the shortfall:
-        // how many 2 MiB pages the mapping needs against what vm.nr_hugepages actually holds.
-        const unsigned long long need = ((unsigned long long) bytes + (1ull << 21) - 1) / (1ull << 21);
+        // how many pages the mapping needs against what vm.nr_hugepages actually holds.
+        const unsigned long long need = rounded / huge;
         unsigned long long pool = 0;
         bool have_pool = false;
         if (std::FILE* f = std::fopen("/proc/sys/vm/nr_hugepages", "r")) {
             have_pool = std::fscanf(f, "%llu", &pool) == 1;
             std::fclose(f);
         }
-        note = "MAP_HUGETLB unavailable (needed " + std::to_string(need) + " 2 MiB pages, vm.nr_hugepages=" +
+        note = "MAP_HUGETLB unavailable (needed " + std::to_string(need) + " " + std::to_string(huge_mib) + " MiB pages, vm.nr_hugepages=" +
                (have_pool ? std::to_string(pool) : std::string("?")) + "); using 4 KB pages";
     }
-    // No hugetlb mapping: a 2 MiB-aligned anonymous mapping with MADV_HUGEPAGE, so transparent huge pages back
+    // No hugetlb mapping: a THP-aligned anonymous mapping with MADV_HUGEPAGE, so transparent huge pages back
     // it where THP is "madvise" (the common distro default). The CPU expert pool streams whole experts out of
-    // this arena; with 4 KB pages every 3 MB expert costs ~750 TLB misses.
-    constexpr uint64_t kAlign = 2ull << 20;
+    // this arena; with 4 KB pages every 3 MB expert costs ~750 TLB misses.  The alignment is the kernel's PMD
+    // size (2 MiB on x86, 16 MiB on ppc64le/64K): a 2 MiB-aligned start on a 16 MiB-THP kernel leaves the first
+    // and last huge pages of the arena backed by base pages.
+    const uint64_t kAlign = thp_bytes();
     const uint64_t padded = bytes + kAlign;
     void* raw = mmap(nullptr, padded, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     got = PageBacking::NormalPages;
@@ -542,15 +625,16 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
         if (note.size() >= four_k.size() && note.compare(note.size() - four_k.size(), four_k.size(), four_k) == 0)
             note.resize(note.size() - four_k.size());
         note += "; transparent huge pages NOT requested: only " + std::to_string(free_huge_bytes() >> 30) +
-                " GiB of free 2 MiB blocks for a " + std::to_string(bytes >> 30) +
+                " GiB of free " + std::to_string(thp_bytes() >> 20) + " MiB blocks for a " + std::to_string(bytes >> 30) +
                 " GiB arena, compaction would stall the load (STRATA_ARENA_THP=1 requests them anyway) (#2126)";
         std::fprintf(stderr, "strata: expert arena: %s\n", note.c_str());   // said now: the load that follows can take minutes
     } else if (std::getenv("STRATA_NO_LARGEPAGES") == nullptr && madvise(p, bytes, MADV_HUGEPAGE) == 0) {
         const std::string four_k = "; using 4 KB pages";
         if (note.size() >= four_k.size() && note.compare(note.size() - four_k.size(), four_k.size(), four_k) == 0)
             note.resize(note.size() - four_k.size());
-        note += "; transparent huge pages requested (MADV_HUGEPAGE)";
+        note += "; transparent huge pages requested (MADV_HUGEPAGE, " + std::to_string(kAlign >> 20) + " MiB aligned)";
     }
+    interleave_nodes(p, bytes, note);
     return p;
 #endif
 }
@@ -628,6 +712,15 @@ int arena_pin_cap_gib() {
     if (std::string(e) == "auto") return -2;   // #243: the Windows shared-memory budget sets the sliced pin's cap
     const int v = std::atoi(e);
     return v < 0 ? -1 : v;
+}
+
+uint64_t host_page_bytes() {
+#ifdef _WIN32
+    return 4096;
+#else
+    static const uint64_t v = [] { const long p = sysconf(_SC_PAGESIZE); return p > 0 ? (uint64_t) p : 4096ull; }();
+    return v;
+#endif
 }
 
 namespace {
@@ -1261,7 +1354,7 @@ PinnedArena::PinnedArena(uint64_t bytes, ByNeed, const std::vector<std::pair<uin
         cap = env_gib == -2 && sliced_pin_limit(lim, why) && lim > 0 ? lim : (29ull << 30);
     }
 #endif
-    constexpr uint64_t kPage = 4096;
+    const uint64_t kPage = host_page_bytes();   // 64 KiB on ppc64le: a 4 KiB-rounded range is refused there
     std::map<uint64_t, uint64_t> done;   // registered [start, end), by start: ranges never overlap
     uint64_t total = 0;
     int refused = 0;

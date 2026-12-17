@@ -682,11 +682,11 @@ static inline void __avx_f32cx8_store(ggml_fp16_t *x, __m256 y) {
 #define GGML_F16_VEC_MUL            GGML_F32Cx8_MUL
 #define GGML_F16_VEC_REDUCE         GGML_F32Cx8_REDUCE
 
-#elif defined(__POWER9_VECTOR__)
+#elif defined(__VSX__)
 
 #define GGML_SIMD
 
-// F32 POWER9
+// F32 VSX (POWER8 and later)
 
 #define GGML_F32_STEP 32
 #define GGML_F32_EPR  4
@@ -737,7 +737,7 @@ static inline void __avx_f32cx8_store(ggml_fp16_t *x, __m256 y) {
 #define GGML_F32_VEC_MUL    GGML_F32x4_MUL
 #define GGML_F32_VEC_REDUCE GGML_F32x4_REDUCE
 
-// F16 POWER9
+// F16 VSX
 #define GGML_F16_STEP       GGML_F32_STEP
 #define GGML_F16_EPR        GGML_F32_EPR
 #define GGML_F16_VEC        GGML_F32x4
@@ -747,6 +747,7 @@ static inline void __avx_f32cx8_store(ggml_fp16_t *x, __m256 y) {
 #define GGML_F16_VEC_ADD    GGML_F32x4_ADD
 #define GGML_F16_VEC_MUL    GGML_F32x4_MUL
 #define GGML_F16_VEC_REDUCE GGML_F32x4_REDUCE
+#if defined(__POWER9_VECTOR__)
 // Use vec_xl, not vec_ld, in case the load address is not aligned.
 #define GGML_F16_VEC_LOAD(p, i) (i & 0x1) ?                   \
   vec_extract_fp32_from_shorth(vec_xl(0, p - GGML_F16_EPR)) : \
@@ -761,8 +762,68 @@ static inline unsigned char ggml_endian_byte(int i) {
     vec_xst(vec_pack_to_short_fp32(r[i - GGML_ENDIAN_BYTE(1)],  \
                                    r[i - GGML_ENDIAN_BYTE(0)]), \
             0, p - GGML_F16_EPR)
+#else
+// POWER8 has no fp16 conversion instructions - vec_extract_fp32_from_short*()
+// and vec_pack_to_short_fp32() map to xvcvhpsp/xvcvsphp, which are ISA 3.0.
+// Widen four halves at a time with VSX integer ops instead; that beats four
+// dependent lookups into the 256 KiB ggml_table_f32_f16, which does not stay
+// resident in POWER8's 512 KiB L2 alongside the weights being streamed.
+// Verified bit-identical to GGML_CPU_COMPUTE_FP16_TO_FP32 for all 65536 halves.
+static inline vector float ggml_vsx_cvt_f16_f32(vector unsigned int h) {
+    const vector unsigned int c_mask   = vec_splats(0x00007fffu);
+    const vector unsigned int c_sexp   = vec_splats((unsigned)(0x7c00u << 13));
+    const vector unsigned int c_adj    = vec_splats((unsigned)((127u - 15u) << 23));
+    const vector unsigned int c_infadj = vec_splats((unsigned)((128u - 16u) << 23));
+    const vector unsigned int c_zero   = vec_splats(0u);
+    const vector float        c_magic  = (vector float) vec_splats((unsigned)(113u << 23));
 
-//BF16 POWER9
+    vector unsigned int o   = vec_sl(vec_and(h, c_mask), vec_splats(13u));
+    vector unsigned int exp = vec_and(c_sexp, o);
+    vector unsigned int mnt = vec_and(o, vec_splats(0x007fffffu));
+
+    o = vec_add(o, c_adj);
+
+    const vector bool int is_inf  = vec_cmpeq(exp, c_sexp);
+    const vector bool int is_zero = vec_cmpeq(exp, c_zero);
+
+    // the scalar reference converts via a float multiply, which quiets
+    // signalling NaNs - force the quiet bit so the results stay bit-identical
+    const vector unsigned int o_inf = vec_or(vec_add(o, c_infadj),
+                                             vec_sel(c_zero, vec_splats(0x00400000u),
+                                                     vec_cmpgt(mnt, c_zero)));
+    // denormals: add one to the exponent and subtract the renormalising magic
+    const vector float o_den = vec_sub((vector float) vec_add(o, vec_splats((unsigned)(1u << 23))),
+                                       c_magic);
+
+    o = vec_sel(o, o_inf, is_inf);
+    o = vec_sel(o, (vector unsigned int) o_den, is_zero);
+    o = vec_or(o, vec_sl(vec_and(h, vec_splats(0x00008000u)), vec_splats(16u)));
+
+    return (vector float) o;
+}
+
+static inline vector float ggml_vsx_f16_load(const ggml_fp16_t * p) {
+    uint64_t t;
+    memcpy(&t, p, sizeof(t));  // exactly GGML_F16_EPR halves, no over-read
+    const vector unsigned short v = (vector unsigned short) vec_splats(t);
+    const vector unsigned short z = vec_splats((unsigned short) 0);
+    return ggml_vsx_cvt_f16_f32((vector unsigned int) vec_mergeh(v, z));
+}
+
+// narrowing is rare on the decode path, so keep it scalar and exact
+static inline void ggml_vsx_f16_store(ggml_fp16_t * p, vector float y) {
+    float a[GGML_F16_EPR];
+    vec_xst(y, 0, a);
+    for (int i = 0; i < GGML_F16_EPR; i++) {
+        p[i] = GGML_CPU_FP32_TO_FP16(a[i]);
+    }
+}
+
+#define GGML_F16_VEC_LOAD(p, i)     ggml_vsx_f16_load(p)
+#define GGML_F16_VEC_STORE(p, r, i) ggml_vsx_f16_store(p, r[i])
+#endif
+
+//BF16 VSX
 #define GGML_BF16_STEP 16
 #define GGML_BF16_EPR  8
 

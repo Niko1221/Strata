@@ -18,39 +18,65 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace strata::prefill::i8grp {
 
-/// Experts per launch.  The prompt path's MMQ group has the same size (prefill.cpp checks both constants against each other).
+/// Experts per launch by default.  The prompt path's MMQ group has the same size (prefill.cpp checks both constants against each other).
 constexpr int kGroupMax = 16;
+/// The most experts one launch can take (STRATA_EXPERT_GROUP, group_size): the record and the open group are sized for it.
+constexpr int kGroupCap = 64;
 /// Layout of the device record (bytes).
-constexpr size_t kRecStart = 8 * (size_t) kGroupMax;   ///< the bounds, after the blob pointers
-constexpr size_t kRecN = kRecStart + 80;               ///< the group count
+constexpr size_t kRecStart = 8 * (size_t) kGroupCap;                                ///< the bounds, after the blob pointers
+constexpr size_t kRecN = kRecStart + ((4 * (size_t) (kGroupCap + 1) + 15) & ~(size_t) 15);   ///< the group count
 constexpr size_t kRecBytes = kRecN + 16;
-static_assert(4 * (size_t) (kGroupMax + 1) <= 80, "the bounds of a full group fit their 80 bytes");
+static_assert(kGroupMax <= kGroupCap, "the default group fits the record");
+
+/// STRATA_EXPERT_GROUP=N: experts per launch of the local int8 / few-rows group walk (1..kGroupCap; 0 or more = kGroupCap; unset = kGroupMax).  A group that
+/// holds more than kGroupMax staged or streamed blobs launches what it holds when the kGroupMax-th arrives (prefill.cpp), so the staging rings' invariants
+/// (at most kGroupMax slots held by the open group) stay those of the 16-expert group; resident experts take no slot, so a group of resident experts launches whole.
+inline int group_size() {
+    static const int g = [] {
+        const char* v = std::getenv("STRATA_EXPERT_GROUP");
+        if (v == nullptr || v[0] == '\0') return kGroupMax;
+        const int n = std::atoi(v);
+        return n <= 0 || n > kGroupCap ? kGroupCap : n;
+    }();
+    return g;
+}
+/// STRATA_EXPERT_GROUP_MIN_ROWS=R (default 0): a layer chunk with fewer than R routed rows keeps kGroupMax experts per launch whatever STRATA_EXPERT_GROUP says
+/// (a short prompt's layers: the engine measured the 78-token Qwen4 prompt 2 % slower with 64-expert groups while 600 tokens and up gained).
+inline int64_t group_min_rows() {
+    static const int64_t r = [] {
+        const char* v = std::getenv("STRATA_EXPERT_GROUP_MIN_ROWS");
+        return v == nullptr ? (int64_t) 0 : (int64_t) std::atoll(v);
+    }();
+    return r;
+}
 static_assert(kRecBytes <= strata::kernels::kI8PutRecordMax && kRecBytes % 4 == 0, "the record goes down as native_expert_i8_put_record's argument");
 
 /// The open group: experts [first, n) of the group are held and not launched yet.  `j0` is the position in the layer's `order` of the group's first
 /// expert (expert i of the group is order[j0 + i]).  A launch in the middle of a group (the walk skipped a ring entry) runs [first, n) as a group of its
 /// own and moves `first` up; the group is `reset` when its last expert has gone.
 struct Group {
-    const uint8_t* blob[kGroupMax] = {};
+    const uint8_t* blob[kGroupCap] = {};
     int first = 0, n = 0;
     size_t j0 = 0;
+    int gs = kGroupMax;   ///< experts per group (group_size(), set by the walk; kept by reset)
 
     bool open() const { return n > first; }
-    /// expert `j` of the layer's order takes position q = j % kGroupMax of the group.
+    /// expert `j` of the layer's order takes position q = j % gs of the group.
     void add(size_t j, const uint8_t* b) {
-        const size_t q = j % (size_t) kGroupMax;
+        const size_t q = j % (size_t) gs;
         blob[q] = b;
         n = (int) q + 1;
         j0 = j - q;
     }
     /// the group has its last expert: a full group, or the layer's last expert.
-    static bool last(size_t j, size_t n_order) { return j % (size_t) kGroupMax + 1 == (size_t) kGroupMax || j + 1 == n_order; }
+    bool last(size_t j, size_t n_order) const { return j % (size_t) gs + 1 == (size_t) gs || j + 1 == n_order; }
     void launched() { first = n; }
-    void reset() { *this = Group{}; }
+    void reset() { const int s = gs; *this = Group{}; gs = s; }
 };
 
 /// Launches the open group's experts [first, n) of one layer: one record (blob pointers, bounds relative to the first row, count) goes up through

@@ -1110,22 +1110,24 @@ namespace {
 uint64_t resident_in(const uint8_t* p, uint64_t n) {
     if (n == 0) return 0;
     static thread_local std::vector<unsigned char> vec;
-    const uintptr_t a = (uintptr_t) p & ~(uintptr_t) 4095, e = ((uintptr_t) p + (uintptr_t) n + 4095) & ~(uintptr_t) 4095;
-    vec.resize((size_t) ((e - a) / 4096));
+    const uintptr_t pg = (uintptr_t) host_page_bytes(), pm = pg - 1;   // mincore wants a base-page-aligned start (64 KiB on ppc64le)
+    const uintptr_t a = (uintptr_t) p & ~pm, e = ((uintptr_t) p + (uintptr_t) n + pm) & ~pm;
+    vec.resize((size_t) ((e - a) / pg));
     if (mincore((void*) a, (size_t) (e - a), vec.data()) != 0) return 0;
     uint64_t pages = 0;
     for (unsigned char c : vec) pages += c & 1;
-    return std::min<uint64_t>(n, pages * 4096);
+    return std::min<uint64_t>(n, pages * pg);
 }
 /// A cheap residency probe: the first, last and two inner pages; the bytes of the range when all four are cached, else 0.
 uint64_t resident_sampled(const uint8_t* p, uint64_t n) {
     if (n == 0) return 0;
-    const uintptr_t a = (uintptr_t) p & ~(uintptr_t) 4095, e = ((uintptr_t) p + (uintptr_t) n - 1) & ~(uintptr_t) 4095;
-    const uintptr_t pages = (e - a) / 4096;
-    const uintptr_t at[4] = {a, a + (pages / 3) * 4096, a + (pages * 2 / 3) * 4096, e};
+    const uintptr_t pg = (uintptr_t) host_page_bytes(), pm = pg - 1;
+    const uintptr_t a = (uintptr_t) p & ~pm, e = ((uintptr_t) p + (uintptr_t) n - 1) & ~pm;
+    const uintptr_t pages = (e - a) / pg;
+    const uintptr_t at[4] = {a, a + (pages / 3) * pg, a + (pages * 2 / 3) * pg, e};
     for (uintptr_t x : at) {
         unsigned char v = 0;
-        if (mincore((void*) x, 4096, &v) != 0 || (v & 1) == 0) return 0;
+        if (mincore((void*) x, (size_t) pg, &v) != 0 || (v & 1) == 0) return 0;
     }
     return n;
 }
@@ -3615,7 +3617,7 @@ void FileExpertSource::warm(int64_t layer, const int64_t* experts, int64_t n) {
 #if defined(_WIN32)
             ranges.push_back({(PVOID) p, (SIZE_T) role_bytes_[i]});
 #else
-            const uintptr_t pg = 4096, a = (uintptr_t) p & ~(pg - 1);
+            const uintptr_t pg = (uintptr_t) host_page_bytes(), a = (uintptr_t) p & ~(pg - 1);
             (void) madvise((void*) a, (size_t) ((uintptr_t) p + role_bytes_[i] - a), MADV_WILLNEED);
 #endif
         }
@@ -3965,7 +3967,7 @@ double FileExpertSource::cached_share(int64_t samples) const {
             const size_t i = (size_t) (3 * layer + r);
             if (role_ptr_[i] == nullptr || role_bytes_[i] == 0) continue;
             const uint8_t* p = role_ptr_[i] + (size_t) ((uint64_t) expert * role_bytes_[i]);
-            const uintptr_t pg = 4096, a = (uintptr_t) p & ~(pg - 1);
+            const uintptr_t pg = (uintptr_t) host_page_bytes(), a = (uintptr_t) p & ~(pg - 1);
             const size_t len = (size_t) ((uintptr_t) p + role_bytes_[i] - a), np = (len + pg - 1) / pg;
             vec.assign(np, 0);
             if (mincore((void*) a, len, vec.data()) != 0) return -1.0;
@@ -4566,7 +4568,7 @@ bool FileExpertSource::pin_cache_complement(
             if (paced) {   // page-aligned: the steps are registered on page boundaries
 #if !defined(_WIN32)
                 void* aligned = nullptr;
-                const uint64_t page = 4096;
+                const uint64_t page = host_page_bytes();
                 if (posix_memalign(&aligned, (size_t) page, (size_t) ((bytes + page - 1) / page * page)) == 0) arena = aligned;
 #endif
 #if defined(__linux__)
@@ -5442,8 +5444,7 @@ bool q4s_layout() {
 }  // namespace
 
 bool ExpertDispatch::fetch_can(int64_t layer) const {
-    // (not for a Q4S layout: its cache slots are sized per expert, while the admission copies the layer's largest blob into the victim slot)
-    return fetch_admit > 0 && res_mut != nullptr && !usage.empty() && plan != nullptr && plan->pcie_mode == 2 &&
+    return fetch_admit > 0 && res_mut != nullptr && !usage.empty() && plan != nullptr && !plan->no_pcie && plan->pcie_mode == 2 &&
            plan->dst2 != nullptr && peer == nullptr && remote_count == 0 && fs == nullptr && pcie_num > 0 &&
            src != nullptr && src->pcie_layer(layer) && !q4s_layout();
 }
@@ -5715,7 +5716,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             std::fputc(10, route_dump);
         }
         // STRATA_PCIE_BALANCE (opt-in, #1548): the count comes from the measured CPU and GPU costs instead of the share
-        const bool pcie_ok = (d.pcie_num > 0 || d.pcie_model.on) && d.src->pcie_layer(d.layers);
+        const bool pcie_ok = !d.plan->no_pcie && (d.pcie_num > 0 || d.pcie_model.on) && d.src->pcie_layer(d.layers);
         int m = pcie_ok ? d.pcie_model.pick(nmiss, (nmiss * d.pcie_num) >> 8) : 0;
         // STRATA_PCIE_MIN1 (opt-in): the share rounds to 0 for 1-2 misses per layer, so the PCIe lane idles on the typical
         // decode step; with >= 2 misses give it at least one (the last in routing order).  It only flies if its blob is
@@ -7038,7 +7039,8 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         padded_ = true;
         uint64_t at = 0;
         for (int64_t l = 0; l < n_layers; ++l) {
-            const uint64_t b = lay.blob_bytes(l), s = (b + 4095) & ~(uint64_t) 4095;
+            const uint64_t pm = host_page_bytes() - 1;   // each blob starts on its own base page (64 KiB on ppc64le)
+            const uint64_t b = lay.blob_bytes(l), s = (b + pm) & ~pm;
             pad_.dst_off.push_back(at);
             pad_.blob.push_back(b);
             pad_.stride.push_back(s);
@@ -7304,7 +7306,8 @@ void ArenaExpertSource::prefetch(int64_t layer, int64_t expert) {
 #else
     if (map_ == nullptr || layer < 0 || expert < 0 || expert >= n_expert_) return;
     const auto& lay = strata::kernels::cpu::expert_layout();
-    const uint64_t off = lay.blob_offset(layer, expert) & ~(uint64_t) 4095;
+    const uint64_t pm = host_page_bytes() - 1;
+    const uint64_t off = lay.blob_offset(layer, expert) & ~pm;
     const uint64_t end = lay.blob_offset(layer, expert) + lay.blob_bytes(layer);
     madvise((uint8_t*) map_ + off, (size_t) (end - off), MADV_WILLNEED);
 #endif
@@ -7323,8 +7326,9 @@ uint64_t ArenaExpertSource::release(int64_t layer, int64_t expert) {
 #else
     if (map_ == nullptr || layer < 0 || expert < 0 || expert >= n_expert_) return 0;
     const auto& lay = strata::kernels::cpu::expert_layout();
-    const uint64_t off = (lay.blob_offset(layer, expert) + 4095) & ~(uint64_t) 4095;
-    const uint64_t end = (lay.blob_offset(layer, expert) + lay.blob_bytes(layer)) & ~(uint64_t) 4095;
+    const uint64_t pm = host_page_bytes() - 1;   // 64 KiB pages on ppc64le: a 4 KiB-rounded range is EINVAL to madvise
+    const uint64_t off = (lay.blob_offset(layer, expert) + pm) & ~pm;
+    const uint64_t end = (lay.blob_offset(layer, expert) + lay.blob_bytes(layer)) & ~pm;
     if (end <= off) return 0;
     if (madvise((uint8_t*) map_ + off, (size_t) (end - off), MADV_DONTNEED) != 0) return 0;
     return end - off;

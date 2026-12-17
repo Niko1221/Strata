@@ -31,6 +31,7 @@
 #include "strata/core/q4s_header.hpp"
 #endif
 #include "strata/kernels/cpu/expert.hpp"
+#include "strata/platform/cache_line.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/pool_plan.hpp"
 
@@ -375,7 +376,7 @@ private:
     // very threads waiting for it.  That is contention the pool imposes on itself.
     //
     // The counter was diagnostic only - `pauses()` was read in one place, to print a number nothing branched on
-    // - so it is deleted rather than amortised.  `alignas(64)` then stops the remaining four sharing.
+    // - so it is deleted rather than amortised.  `alignas(STRATA_CACHE_LINE)` then stops the remaining four sharing.
     // issue #31 diagnostics: each worker's state (kParked, kSleeping, kBetween, or the job it runs) and the host's
     // (kIdle, kWaitParked, kWaitDone, or its job), printed by the serve watchdog through `diag`
     static constexpr int32_t kParked = -1, kSleeping = -2, kBetween = -3, kIdle = -10, kWaitParked = -11,
@@ -383,14 +384,14 @@ private:
     std::unique_ptr<std::atomic<int32_t>[]> wstate_;
     std::atomic<int32_t> hstate_{kIdle};
     std::atomic<int64_t> hstate_ms_{0};
-    alignas(64) std::atomic<uint64_t> head_{0};   // epoch << 32 | njobs << 16 | next index (issue #29)
-    alignas(64) std::atomic<uint32_t> done_{0};
-    alignas(64) std::atomic<uint32_t> parked_{0};
-    alignas(64) std::atomic<uint32_t> epoch_{0};
-    alignas(64) std::atomic<bool> stop_{false};
+    alignas(STRATA_CACHE_LINE) std::atomic<uint64_t> head_{0};   // epoch << 32 | njobs << 16 | next index (issue #29)
+    alignas(STRATA_CACHE_LINE) std::atomic<uint32_t> done_{0};
+    alignas(STRATA_CACHE_LINE) std::atomic<uint32_t> parked_{0};
+    alignas(STRATA_CACHE_LINE) std::atomic<uint32_t> epoch_{0};
+    alignas(STRATA_CACHE_LINE) std::atomic<bool> stop_{false};
     // The sleep after `kSpinBeforeSleep`.  `sleepers_` is how `publish` knows whether anyone needs waking, so the
     // token path pays one uncontended load per publish and never takes the mutex while the workers spin.
-    alignas(64) std::atomic<uint32_t> sleepers_{0};
+    alignas(STRATA_CACHE_LINE) std::atomic<uint32_t> sleepers_{0};
     std::mutex sleep_mu_;
     std::condition_variable sleep_cv_;
     std::chrono::microseconds spin_before_sleep_{kSpinBeforeSleep};
@@ -402,7 +403,7 @@ private:
     void* range_ctx_ = nullptr;
     int parts_a_ = 1, parts_b_ = 1;
     struct SplitBuf {
-        alignas(64) float ff[FF];
+        alignas(STRATA_CACHE_LINE) float ff[FF];
         ActQ a2;
     };
     std::vector<SplitBuf> split_;
@@ -411,9 +412,9 @@ private:
     int64_t mrows_ = 0;     // rows of the current multi phase across all its experts (n * FF, then n * H)
     int mtasks_ = 1;        // equal row ranges the phase is cut into
     struct SplitBufMulti {
-        alignas(64) float ff[MAXT][FF];
+        alignas(STRATA_CACHE_LINE) float ff[MAXT][FF];
         ActQ a2[MAXT];
-        alignas(64) uint8_t hq[MAXT][kNativeHBytes];   // plan v0.3 P6: native down activations
+        alignas(STRATA_CACHE_LINE) uint8_t hq[MAXT][kNativeHBytes];   // plan v0.3 P6: native down activations
     };
     const NativeFmt* nfmt_ = nullptr;
     NativeArithmetic narithmetic_ = NativeArithmetic::Default;
@@ -431,12 +432,12 @@ private:
     // never reads `mode_` to pick a counter: it tries its slice head, then `head_`, and the epoch tag makes the wrong
     // one fail - as it makes a late worker's claim fail.
     struct NodeSync {
-        alignas(64) std::atomic<uint64_t> head{0};       // as `head_`, for this slice of the phase
-        alignas(64) std::atomic<uint32_t> done{0};       // as `done_`
-        alignas(64) std::atomic<uint32_t> parked{0};     // as `parked_`, this slice's workers only
-        alignas(64) std::atomic<int64_t> drained_ns{0};  // steady_clock ns when `done` reached `tasks` (0: not yet)
+        alignas(STRATA_CACHE_LINE) std::atomic<uint64_t> head{0};       // as `head_`, for this slice of the phase
+        alignas(STRATA_CACHE_LINE) std::atomic<uint32_t> done{0};       // as `done_`
+        alignas(STRATA_CACHE_LINE) std::atomic<uint32_t> parked{0};     // as `parked_`, this slice's workers only
+        alignas(STRATA_CACHE_LINE) std::atomic<int64_t> drained_ns{0};  // steady_clock ns when `done` reached `tasks` (0: not yet)
         // the batch's description, written by the host before the head's release store, read after a claim
-        alignas(64) int base = 0;   // the slice's first task index in the phase (task ids are global for `diag`)
+        alignas(STRATA_CACHE_LINE) int base = 0;   // the slice's first task index in the phase (task ids are global for `diag`)
         int tasks = 0;              // T: the slice's task count
         int h = 0;                  // rows of each expert in the slice
         int row0 = 0;               // the slice's first matrix row (per*k/2)

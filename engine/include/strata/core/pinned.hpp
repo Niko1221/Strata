@@ -29,6 +29,10 @@ enum class PageBacking { LargePages, NormalPages, PinnedByCuda };
 /// -2 for "auto" (Windows: the sliced pin stays below the GPU's shared-memory budget).
 int arena_pin_cap_gib();
 
+/// The host's base page size in bytes (sysconf on Linux: 4 KiB on x86, 64 KiB on ppc64le/aarch64-64K kernels;
+/// 4 KiB on Windows).  Every page-rounding of a host address goes through this, never a literal 4095.
+uint64_t host_page_bytes();
+
 /// 153-igpu, UMA mode: the engine sets this on an integrated GPU whose firmware cannot survive a KFD queue eviction (the Radeon
 /// 780M, gfx1103).  The expert arena is then NOT registered with the GPU driver: a registered range is a userptr that the
 /// kernel's page migration (compaction, reclaim) invalidates, and every invalidation evicts the process's GPU queues (MES
