@@ -3980,7 +3980,12 @@ static bool pp890_takes_pair(int gu_type, int d_type) {
     return gu_ok && d_ok && D_ROWS_K % 256 == 0;
 }
 // once per distinct pair: which kernels STRATA_PP890_MOE puts a layer's experts on (stderr)
+static bool pp890_log_flag() {
+    static const bool on = [] { const char* a = std::getenv("STRATA_PP890_LOG"); const char* b = std::getenv("STRATA_PREFILL_TIMING"); return (a != nullptr && a[0] == '1') || (b != nullptr && b[0] != 0 && b[0] != '0'); }();   // quiet by default: STRATA_PP890_LOG=1 or STRATA_PREFILL_TIMING turns the proof lines on
+    return on;
+}
 static void pp890_note(int gu_type, int d_type, bool own) {
+    if (!pp890_log_flag()) return;
     static std::mutex mu;
     static std::vector<int> seen;
     const int key = gu_type * 256 + d_type;
@@ -4289,6 +4294,7 @@ bool h11p_wanted() {
 }
 #if defined(STRATA_HIP_GFX1150) && !defined(STRATA_FUSED_GEO_N_EMBD)
 bool pp890_moe_active() { return pp890_moe_on(); }
+bool pp890_log_on() { return pp890_log_flag(); }
 #endif
 bool h11p_takes_pair(int gu_type, int d_type) {
 #if defined(__HIPCC__)

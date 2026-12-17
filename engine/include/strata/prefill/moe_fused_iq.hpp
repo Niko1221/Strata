@@ -62,6 +62,8 @@ bool h11p_takes_pair(int gu_type, int d_type);
 #if defined(STRATA_HIP_GFX1150)
 /// STRATA_PP890_MOE=1 on a gfx1150 (Radeon 890M): the prompt experts of the i-quant pairs run on the PP890 / native_h11p kernels (moe_pp890.cuh); false everywhere else.
 bool pp890_moe_active();
+/// the proof lines of STRATA_PP890_MOE (the kernel pair a layer takes, prefill.cpp's per-layer line) print only with STRATA_PP890_LOG=1 or STRATA_PREFILL_TIMING
+bool pp890_log_on();
 #endif
 /// (CUDA, STRATA_PF_FUSED_TQ=1) a Hadamard-folded down for the next experts_native calls of a trellis pair: the gate/up writes H as FP32
 /// into the first n_ff floats of each row's own down-output row in `dm` (no other buffer), which is rotated there (y = H_128 (signs * h) /
