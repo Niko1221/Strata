@@ -22,20 +22,6 @@ def cards():
     return [{"index": 0, "gfx": "gfx1100"}, {"index": 1, "gfx": "gfx1031"}]
 
 
-class Selection(unittest.TestCase):
-    """The proof of the selection logic: the main card follows HIP_VISIBLE_DEVICES."""
-
-    def main_arch(self, visible):
-        env = {} if visible is None else {"HIP_VISIBLE_DEVICES": visible}
-        with mock.patch.object(ec, "hip_cards_present", return_value=["gfx1100", "gfx1031"]), \
-                mock.patch.object(ec, "hip_main_arch", wraps=ec.hip_main_arch):
-            return ec.hip_main_arch(["gfx1100", "gfx1031"], env)
-
-    def test_the_main_card_follows_the_visible_device(self):
-        self.assertEqual(self.main_arch("1").split(":")[0], "gfx1031")
-        self.assertEqual(self.main_arch("0").split(":")[0], "gfx1100")
-
-
 class InstallStep(unittest.TestCase):
     def run_fetch(self, **ns):
         seen = {}

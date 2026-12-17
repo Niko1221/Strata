@@ -39,13 +39,14 @@ class Case:
         (d / "strata.exe").write_bytes(b"x")
         return d
 
-    def control(self, version, with_profile=True):
+    def control(self, version, with_profile=True, active=False):
         d = self.comps / "control" / version
         (d / "data").mkdir(parents=True)
         (d / "strata.py").write_text("x")
         if with_profile:
             (d / "data" / "expert-profile.bin").write_bytes(b"p")
-        (self.comps / "control" / "active.json").write_text(json.dumps({"folder": version}))
+        if active:
+            (self.comps / "control" / "active.json").write_text(json.dumps({"folder": version}))
         return d
 
 
@@ -90,7 +91,7 @@ class ShapeEngineFolders(unittest.TestCase):
 class LostFileInAFolderThatStays(unittest.TestCase):
     def test_a_path_whose_file_is_gone_from_a_kept_folder_follows_the_current_version(self):
         with Case() as c:
-            c.control("0.1.83")
+            c.control("0.1.83", active=True)
             old = c.control("0.1.80", with_profile=False)               # the folder is there, the file is not
             lost_file = old / "data" / "expert-profile.bin"
             cfg, found, lost = cfg_paths.resolve_config({"cwd": str(old), "args": ["--expert-profile", str(lost_file)]})
@@ -100,7 +101,7 @@ class LostFileInAFolderThatStays(unittest.TestCase):
 
     def test_when_the_current_version_has_no_such_file_nothing_is_guessed(self):
         with Case() as c:
-            c.control("0.1.83", with_profile=False)
+            c.control("0.1.83", with_profile=False, active=True)
             old = c.control("0.1.80", with_profile=False)
             lost_file = old / "data" / "expert-profile.bin"
             cfg, found, lost = cfg_paths.resolve_config({"args": ["--expert-profile", str(lost_file)]})
@@ -109,7 +110,7 @@ class LostFileInAFolderThatStays(unittest.TestCase):
 
     def test_a_path_whose_file_exists_is_left_alone(self):
         with Case() as c:
-            c.control("0.1.83")
+            c.control("0.1.83", active=True)
             old = c.control("0.1.80")
             f = old / "data" / "expert-profile.bin"
             cfg, found, lost = cfg_paths.resolve_config({"args": ["--expert-profile", str(f)]})

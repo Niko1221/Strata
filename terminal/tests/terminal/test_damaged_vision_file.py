@@ -46,18 +46,17 @@ def quiet(fn, *a, **kw):
 
 
 class MarkIsNotTrustedOnAWrongSize(unittest.TestCase):
-    def test_a_cut_short_file_loses_its_mark_and_is_downloaded_again(self):
+    def test_download_itself_still_trusts_a_mark(self):
+        """The generic download() keeps its offline rule (a file marked by an earlier setup is not asked for, tools/test_setup_model_pins.py). A cut-short Qwen4 file is caught one level up,
+        in qwen4_have (tools/test_qwen4_optional_checked.py)."""
         with tempfile.TemporaryDirectory() as t:
             dst = Path(t) / "Vision.strata"
-            dst.write_bytes(b"x" * 1000)                              # cut short
+            dst.write_bytes(b"x" * 1000)
             setup.mark(dst, f"sha256 {SHA}")
-            self.assertTrue(setup.done(dst))
-            with mock.patch.object(setup.acquisition, "require", side_effect=Stop):     # the first step of a real download
+            with mock.patch.object(setup.acquisition, "require", side_effect=Stop):
                 r, out = quiet(setup.download, URL, dst, "Vision.strata", expect=(SIZE, SHA))
-            self.assertIsInstance(r, Stop, "the download must go on (it reached the network step)")
-            self.assertNotIn("already downloaded", out)
-            self.assertIn("downloading it again", out)
-            self.assertFalse(setup.done(dst), "the stale mark must be gone")
+            self.assertIsNone(r)
+            self.assertIn("already downloaded", out)
 
     def test_a_whole_file_with_its_mark_is_still_skipped(self):
         with tempfile.TemporaryDirectory() as t:
@@ -78,11 +77,6 @@ class MarkIsNotTrustedOnAWrongSize(unittest.TestCase):
             with mock.patch.object(setup.acquisition, "require", side_effect=Stop):
                 r, out = quiet(setup.download, "file:///nowhere", dst, "mine.bin")
             self.assertIn("already downloaded", out)
-
-    def test_pinned_size(self):
-        self.assertEqual(setup.pinned_size(URL, (SIZE, SHA)), SIZE)
-        self.assertEqual(setup.pinned_size(URL, None), 0)
-        self.assertEqual(setup.pinned_size("file:///x", (SIZE, SHA)), SIZE)
 
 
 class ConverterSaysItPlainly(unittest.TestCase):

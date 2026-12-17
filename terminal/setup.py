@@ -1441,14 +1441,6 @@ def unmark(path: Path) -> None:
             pass
 
 
-def pinned_size(url: str, expect: tuple | None = None) -> int:
-    """The size a file must have (its pin in REPO_PINS, else the `expect` pair of the Qwen4 files), or 0 when nothing is pinned for it."""
-    pin = file_pin(url) if url.startswith(("http://", "https://")) else None
-    if pin:
-        return int(pin[0])
-    return int(expect[0]) if expect and expect[0] and expect[1] else 0
-
-
 def mark(path: Path, text=""):
     """Write the finish mark.  A folder that cannot be written (--gguf-dir on a read-only share, #570, a read-only model disk) keeps the mark
     in Strata's own folder instead (marks/), so a 110 GB Engram is hashed once, not on every launch; only when that cannot be written either
@@ -4038,15 +4030,8 @@ def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | Non
     stream gave 1.7 MB/s where 5 pieces side by side gave 16: the Qwen4 repo files ask for REPO_MIN_PARALLEL)."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     if dst.exists() and done(dst):
-        want = pinned_size(url, expect)
-        have = dst.stat().st_size
-        if not want or have == want:
-            ok(f"{what or dst.name} already downloaded")
-            return
-        # the finish mark outlived the file: it was cut short or replaced after it was checked.  A mark is not a reason to trust a wrong size:
-        # the mark goes and the file is downloaded again below (QA0234 boxia: a truncated Vision.strata kept its mark and stopped the picture reader).
-        say(f"  {what or dst.name} is {have:,} bytes on disk, not the {want:,} it should be: downloading it again.")
-        unmark(dst)
+        ok(f"{what or dst.name} already downloaded")
+        return
     pin_here = file_pin(url) if url.startswith(("http://", "https://")) else None
     if pin_here and dst.is_file() and dst.stat().st_size == pin_here[0] and not dst.with_name(dst.name + ".part").exists():
         # a file copied in by hand (or whose mark was lost) that is the pinned size: check it here, no network, so a PC with every file

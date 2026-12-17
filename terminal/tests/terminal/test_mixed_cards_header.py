@@ -41,7 +41,7 @@ class Header(unittest.TestCase):
     def test_one_card(self):
         line = self.line([amd(0, XT, 20.0)])
         self.assertIn("RX 7900 series (gfx1100) 20 GB", line)
-        self.assertNotIn("x1", line)
+        self.assertNotIn(" x1", line)
 
 
 class DiskNoticeWhenNothingToDownload(unittest.TestCase):
