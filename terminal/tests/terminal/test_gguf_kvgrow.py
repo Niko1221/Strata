@@ -39,19 +39,19 @@ class GgufKvGrow(unittest.TestCase):
         self.assertEqual(F.gguf_run_args("sycl"), list(F.GGUF_RUN_ARGS))
 
     def test_engine_args_on_the_890m_grow_and_do_not_stream(self):
-        with mock.patch.object(F.sys, "platform", "win32"), mock.patch.object(F, "_hip_archs_detected", lambda archs=None: list(M890)):
+        with mock.patch.object(F, "hip_main_kv_grow", lambda platform=None: True), mock.patch.object(F, "_hip_archs_detected", lambda archs=None: list(M890)):
             a = F.gguf_engine_args("/m/trunk40.gguf", "/m/ple.gguf", profile="/m/profile.bin", ctx=131072, kv="int8", vram_gb=32.0, ram_gb=128.0, unified=True, backend="hip")
         self.assertIn("--kv-grow", a)
         self.assertNotIn("--kv-resident", a)                           # the engine turns --kv-grow off beside --kv-resident N
 
     def test_engine_args_on_a_discrete_windows_card_keep_the_stream(self):
-        with mock.patch.object(F.sys, "platform", "win32"), mock.patch.object(F, "_hip_archs_detected", lambda archs=None: ["gfx1201"]):
+        with mock.patch.object(F, "hip_main_kv_grow", lambda platform=None: True), mock.patch.object(F, "_hip_archs_detected", lambda archs=None: ["gfx1201"]):
             a = F.gguf_engine_args("/m/trunk40.gguf", "/m/ple.gguf", profile="/m/profile.bin", ctx=131072, kv="int8", vram_gb=32.0, ram_gb=128.0, backend="hip")
         self.assertNotIn("--kv-grow", a)
         self.assertEqual(a[a.index("--max-context"):], ["--max-context", "131072"] + F.kv_resident_args(32.0, 128.0, 131072, kv="int8", backend="hip"))
 
     def test_engine_args_elsewhere_are_unchanged(self):
-        with mock.patch.object(F.sys, "platform", "linux"):
+        with mock.patch.object(F, "hip_main_kv_grow", lambda platform=None: False):
             hip = F.gguf_engine_args("/m/trunk40.gguf", "/m/ple.gguf", profile="/m/profile.bin", ctx=131072, kv="int8", vram_gb=20.0, ram_gb=64.0, backend="hip")
         self.assertNotIn("--kv-grow", hip)
         cuda = F.gguf_engine_args("/m/trunk40.gguf", "/m/ple.gguf", profile="/m/profile.bin", ctx=131072, kv="int8", vram_gb=16.0, ram_gb=64.0, backend="cuda")
