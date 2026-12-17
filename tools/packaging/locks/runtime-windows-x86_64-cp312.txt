@@ -8,8 +8,8 @@ charset-normalizer==3.5.1 \
     --hash=sha256:3617ac3cfd8b9888f145ad89dd6e692285834b0201c6074a5eeaad3fd4d668c2
 colorama==0.4.6 \
     --hash=sha256:4f1d9991f5acc0ca119f9d443620b77f9d6b33703e51011c16baf57afb285fc6
-hakua-memory==0.4.0 \
-    --hash=sha256:1346910301f5a309f3ad6fb9075ab860da808eeea471b0a447f769399e3d1b9e
+hakua-memory==0.5.1 \
+    --hash=sha256:05fb5c4da6bb1223cbb05e41bda9173c13a426a72b95690ce114547b7e91f0d8
 idna==3.20 \
     --hash=sha256:ab7ae7122974553370f0bdb919e1a960b2cd1bc1ef0276416d896db81c14582c
 jinja2==3.1.6 \
