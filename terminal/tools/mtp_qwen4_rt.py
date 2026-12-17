@@ -14,7 +14,7 @@ are the same computation written differently:
   mlp.shared_expert.*                 <- ffn_*_shexp
 
 Dense tensors are Q8_0 (or F32/1-D norms, BF16 for the hyper-connection projections), matching what
-tools/mtp_rt.py writes.  The routed experts are the sidecar's Q8_0 gate/up/down, sliced per expert into the native
+strata-prepare mtp-rt writes.  The routed experts are the sidecar's Q8_0 gate/up/down, sliced per expert into the native
 `[gate rows | up rows | down rows]` blob - the engine's native expert kernels take Q8_0 unchanged.
 
     python tools/mtp_qwen4_rt.py --gguf mtp-Qwen4-35B-A3B-Q8_0.gguf --out mtp/rt

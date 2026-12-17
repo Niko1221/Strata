@@ -84,7 +84,7 @@ class StepWords(unittest.TestCase):
         lines = HEAD + STEP5 + STEP6 + ["  Converting the Q2_0 experts for the AVX-512 kernel (one time, ~40 GB written, 2-5 min) ...",
                                         "  > python tools/strata_pack.py build --gguf x --out y --skip-hash --force"]
         self.assertEqual(prog(lines)[1:], ("Packing the model's experts for your processor (one time, a few minutes)", "pack"))
-        self.assertEqual(prog(lines + ["  > python tools/pack_index.py --pack y"])[1], "Indexing the packed experts")
+        self.assertEqual(prog(lines + ["  > /x/bin/strata-prepare pack-index --pack y"])[1], "Indexing the packed experts")
         self.assertEqual(prog(lines + ["  > /x/bin/strata-prepare tokenizer --gguf x --out y"])[1], "Preparing the tokenizer")
 
     def test_step_six_the_draft_layer_download_then_its_preparation(self):
@@ -97,7 +97,7 @@ class StepWords(unittest.TestCase):
         # the download is over: the numbers it printed are stale, the next tool is running
         p, label, phase = prog(HEAD + STEP5 + STEP6 + fetch + ["  MTP draft layer:   5.21 / 5.21 GB (100%)", "  > python tools/mtp_pack.py --src z"])
         self.assertEqual((label, phase), ("Preparing the draft layer", "draft"))
-        p, label, phase = prog(HEAD + STEP5 + STEP6 + fetch + ["  > python tools/mtp_rt.py --gguf g --out rt"])
+        p, label, phase = prog(HEAD + STEP5 + STEP6 + fetch + ["  > /x/bin/strata-prepare mtp-rt --gguf g --out rt"])
         self.assertEqual(phase, "draft")
 
     def test_step_six_without_a_draft_layer_step_is_not_the_draft_layer(self):

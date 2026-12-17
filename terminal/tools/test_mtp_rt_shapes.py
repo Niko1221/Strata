@@ -1,8 +1,8 @@
-"""tools/mtp_rt.py takes the draft layer's sizes from its tensors, not Flash-Next's 2560 / 640 / 512.
+"""bin/strata-prepare mtp-rt takes the draft layer's sizes from its tensors, not Flash-Next's 2560 / 640 / 512.
 
-A model of another shape (Qwen4-35B-A3B: hidden 2048, expert width 512, 256 experts) failed in mtp_rt.py on the
-Flash-Next constants, so its BF16 MTP head could not become runtime files.  A tiny fake checkpoint of yet another
-shape (hidden 128, width 64, 4 experts) goes through mtp_pack.py (Q8_0 and Q2_0 experts) and mtp_rt.py; the runtime
+A model of another shape (Qwen4-35B-A3B: hidden 2048, expert width 512, 256 experts) once failed on the Flash-Next
+constants, so its BF16 MTP head could not become runtime files.  A tiny fake checkpoint of yet another shape (hidden
+128, width 64, 4 experts) goes through mtp_pack.py (Q8_0 and Q2_0 experts) and strata-prepare mtp-rt; the runtime
 files must describe and hold that shape.  No GPU, no download.
 
     python -m unittest tools.test_mtp_rt_shapes
@@ -21,6 +21,8 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOLS = ROOT / "tools"
+sys.path.insert(0, str(ROOT))
+from strata_control import native_helpers  # noqa: E402
 H, FF, NE = 128, 64, 4
 
 
@@ -47,15 +49,15 @@ def fake_fetch(d: Path) -> None:
 
 
 def run(*args: str) -> None:
-    subprocess.run([sys.executable, *args], check=True, capture_output=True, text=True, cwd=ROOT)
+    subprocess.run(list(args), check=True, capture_output=True, text=True, cwd=ROOT)
 
 
 class MtpRtShapes(unittest.TestCase):
     def pack_and_rt(self, experts: str, d: Path) -> Path:
         gguf = d / f"mtp-{experts}.gguf"
         rt = d / f"rt-{experts}"
-        run(str(TOOLS / "mtp_pack.py"), "--src", str(d), "--experts", experts, "--out", str(gguf))
-        run(str(TOOLS / "mtp_rt.py"), "--gguf", str(gguf), "--out", str(rt))
+        run(sys.executable, str(TOOLS / "mtp_pack.py"), "--src", str(d), "--experts", experts, "--out", str(gguf))
+        run(str(native_helpers.program("prepare")), "mtp-rt", "--gguf", str(gguf), "--out", str(rt))
         return rt
 
     def test_native_q8_0_experts_take_the_files_shape(self):

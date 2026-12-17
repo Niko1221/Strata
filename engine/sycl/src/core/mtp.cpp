@@ -442,7 +442,7 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
     // ---- the index and the dense weights
     if (shared == nullptr) {
         std::ifstream idx(rt_dir + "/dense.txt");
-        if (!idx) { err = "mtp: cannot open " + rt_dir + "/dense.txt (run tools/mtp_rt.py)"; return false; }
+        if (!idx) { err = "mtp: cannot open " + rt_dir + "/dense.txt (run strata-prepare mtp-rt)"; return false; }
         std::string line;
         while (std::getline(idx, line)) {
             if (line.empty()) continue;

@@ -1,14 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::{Component, Path, PathBuf};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use strata_gguf::model::{Gguf, Meta, type_name};
 use strata_helper::json::{dumps, general};
-use strata_helper::reason;
 
+use crate::files::{failed, file_name, read_json, read_range, remove, rename, tidy, write_file};
 use crate::nvfp4::Checkpoint;
 use crate::quants::{bf16, dequantize, from_bf16, to_f16};
 use crate::{Failure, shown, tokenizer};
@@ -93,10 +93,6 @@ fn refuse<T>(why: impl Into<String>) -> Step<T> {
     Err(Stop::Refused(why.into()))
 }
 
-fn failed(path: &Path, error: &std::io::Error) -> Failure {
-    Failure(format!("{}: {}", path.display(), reason(error)))
-}
-
 fn is_float(kind: u32) -> bool {
     matches!(kind, F32 | F16 | BF16)
 }
@@ -121,54 +117,6 @@ fn form_of(name: &str) -> Option<u32> {
 
 fn lower(kind: u32) -> String {
     type_name(kind).to_lowercase()
-}
-
-/// A path as Python's `pathlib` shows it: no `.` component, no doubled or trailing separator.
-fn tidy(path: &Path) -> PathBuf {
-    let parts: Vec<Component> = path
-        .components()
-        .filter(|part| *part != Component::CurDir)
-        .collect();
-    if parts.is_empty() {
-        PathBuf::from(".")
-    } else {
-        parts.iter().collect()
-    }
-}
-
-fn file_name(path: &Path) -> String {
-    path.file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default()
-}
-
-fn read_range(path: &Path, start: u64, length: u64) -> Result<Vec<u8>, Failure> {
-    let mut file = File::open(path).map_err(|error| failed(path, &error))?;
-    file.seek(SeekFrom::Start(start))
-        .map_err(|error| failed(path, &error))?;
-    let mut bytes = vec![0; length as usize];
-    file.read_exact(&mut bytes)
-        .map_err(|error| failed(path, &error))?;
-    Ok(bytes)
-}
-
-fn write_file(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
-    fs::write(path, bytes).map_err(|error| failed(path, &error))
-}
-
-fn rename(from: &Path, to: &Path) -> Result<(), Failure> {
-    fs::rename(from, to).map_err(|error| failed(from, &error))
-}
-
-fn remove(path: &Path) -> Result<(), Failure> {
-    match fs::remove_file(path) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(failed(path, &error)),
-        _ => Ok(()),
-    }
-}
-
-fn read_json(path: &Path) -> Option<Value> {
-    serde_json::from_slice(&fs::read(path).ok()?).ok()
 }
 
 /// Where the bytes of a tensor are.

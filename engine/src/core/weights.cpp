@@ -242,7 +242,7 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                        const std::set<std::string>* skip) {
     const std::string path = pack_dir + "/index.txt";
     std::FILE* idx = std::fopen(path.c_str(), "rb");
-    if (!idx) { err = "cannot open " + path + " (run tools/pack_index.py)"; return false; }
+    if (!idx) { err = "cannot open " + path + " (run strata-prepare pack-index)"; return false; }
 
     uint64_t pool = 0;
     int align = 0;
@@ -271,7 +271,7 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
         IndexRow r;
         char name[256] = {0};
         int kind = 0;
-        // The format is written by tools/pack_index.py and is space-separated with no quoting; a name with a
+        // The format is written by strata-prepare pack-index and is space-separated with no quoting; a name with a
         // space in it would break the parse, which is why the parser REFUSES rather than taking what it got.
         const int want = version >= 4 ? 20 : 19;
         const int n = version >= 4
@@ -415,7 +415,7 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
         uint64_t sum_src = 0, sum_dst = 0;
         if (r.codes_bytes != 0) {
             // A quantized tensor: codes, then scales, then the optional offset plane, each contiguous in the
-            // source span in that order (pack_index.py verifies the contiguity and refuses otherwise).
+            // source span in that order (strata-prepare pack-index verifies the contiguity and refuses otherwise).
             segs[n_segs++] = Seg{0, r.codes_bytes, 0, r.codes_bytes, Conv::Copy};
             if (r.scales_bytes) {
                 const uint64_t src_scale_bytes = r.scales_fp16 ? r.scales_bytes / 2 : r.scales_bytes;

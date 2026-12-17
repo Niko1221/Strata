@@ -975,7 +975,7 @@ std::vector<SessionModelFile> session_mtp_pack_files(const std::string& mtp, con
         return f;
     }
     // a directory.  The CUDA/HIP loader (mtp.cpp) reads dense.txt + dense.bin + experts.bin from it; when those are
-    // absent it is an rt directory (tools/mtp_rt.py, draft_vocab.bin only) and the Metal engine (window.cpp) opens the
+    // absent it is an rt directory (strata-prepare mtp-rt, draft_vocab.bin only) and the Metal engine (window.cpp) opens the
     // GGUF beside it instead - STRATA_METAL_MTP_GGUF, else <parent>/mtp-q2_0.gguf.  Hash what is opened, nothing else.
     const bool pack_dir = std::filesystem::is_regular_file(mtp + "/dense.bin", ec) ||
                           std::filesystem::is_regular_file(mtp + "/experts.bin", ec);

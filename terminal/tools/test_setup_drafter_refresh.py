@@ -72,7 +72,7 @@ class UnslothDrafter(unittest.TestCase):
                 return R(fetch_code)
             if boom_at == tool:
                 raise SystemExit(1)
-            if tool == "mtp_rt.py":
+            if tool == "mtp-rt":
                 out = Path(cmd[cmd.index("--out") + 1])
                 out.mkdir(parents=True, exist_ok=True)
                 (out / "dense.bin").write_bytes(b"NEW")
@@ -92,7 +92,7 @@ class UnslothDrafter(unittest.TestCase):
             self.assertEqual(DS.state(rt, UD), "old")
             calls = []
             self.assertEqual(self.go(folder, self.fake_run(calls)), rt)
-            self.assertEqual([c[0] for c in calls], ["mtp_fetch.py", "mtp_pack.py", "mtp_rt.py"])
+            self.assertEqual([c[0] for c in calls], ["mtp_fetch.py", "mtp_pack.py", "mtp-rt"])
             self.assertEqual(calls[0][1][calls[0][1].index("--repo") + 1], HF)               # the pinned new revision
             self.assertEqual((rt / "dense.bin").read_bytes(), b"NEW")
             self.assertEqual((rt / "draft_vocab.bin").read_bytes(), b"my subset")             # the person's subset is carried over
@@ -108,12 +108,12 @@ class UnslothDrafter(unittest.TestCase):
             old_rt(folder)
             calls = []
             self.go(folder, self.fake_run(calls))
-            out = [Path(c[1][c[1].index("--out") + 1]) for c in calls if c[0] == "mtp_rt.py"][0]
+            out = [Path(c[1][c[1].index("--out") + 1]) for c in calls if c[0] == "mtp-rt"][0]
             self.assertEqual(out.name, "mtp-rt.new")
 
     def test_a_failed_rebuild_keeps_the_old_runtime_for_every_kind_of_failure(self):
         for label, kw in (("offline", {"fetch_code": 5}), ("too slow", {"fetch_code": 6}), ("fetch crashed", {"fetch_code": 1}), ("pack failed", {"boom_at": "mtp_pack.py"}),
-                          ("runtime step failed", {"boom_at": "mtp_rt.py"})):
+                          ("runtime step failed", {"boom_at": "mtp-rt"})):
             with self.subTest(label), tempfile.TemporaryDirectory() as d:
                 folder = Path(d)
                 rt = old_rt(folder)
@@ -357,7 +357,7 @@ class EngineSeesNothingNew(unittest.TestCase):
         # the engine reads the same folder (dense.bin, experts.bin, draft_vocab.bin) made by the same tools; --mtp / --spec flags are the ones of 0.1.76
         a = F.gguf_engine_args("/t/trunk", "/t/s2", mtp_rt="/t/rt", backend="cuda")
         self.assertEqual(a[a.index("--mtp"):a.index("--mtp") + 6], ["--mtp", "/t/rt", "--spec", "3", "--spec-min-p", "0.5"])
-        self.assertEqual(F.GGUF_MTP_CHAIN, ("tools/mtp_fetch.py", "tools/mtp_pack.py", "tools/mtp_rt.py"))
+        self.assertEqual(F.GGUF_MTP_CHAIN, ("tools/mtp_fetch.py", "tools/mtp_pack.py"))
         self.assertEqual(F.GGUF_MTP_FILE_TOOL, "tools/qwen4_mtp_rt.py")
         self.assertEqual((F.GGUF_MTP_RT, F.GGUF_MTP_RT_FILE), ("mtp-rt", "mtp-rt-blk40"))
 

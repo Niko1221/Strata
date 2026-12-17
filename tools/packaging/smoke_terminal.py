@@ -16,6 +16,8 @@ anything reaching for the internet fails loudly. It then checks, through the bun
     fetch.single(...)             bin/strata-fetch must download a file from this computer (setup's and the updater's downloads)
     strata-prepare qwen4-trunk    bin/strata-prepare must write the trunk view of a tiny qwen4exp file (setup's preparation of the Qwen4 GGUF builds)
     strata-prepare iq-pack        bin/strata-prepare must write the pack of a tiny model: its index, expert table and tokenizer (setup's step 6)
+    strata-prepare mtp-rt         bin/strata-prepare must write the runtime of a tiny draft layer (setup's MTP step)
+    strata-prepare pack-index     bin/strata-prepare must write the index of a one-tensor canonical pack (setup's step 6 on the canonical route)
     strata doctor                 read-only inventory
     strata profile list           saved profiles (none in a clean profile)
     strata serve --engine mock    the server on the scripted engine: /health, /v1/models and a chat answer
@@ -237,6 +239,29 @@ def main() -> int:
         r = run([str(prepare), "iq-pack", "--gguf", str(model), "--out", str(pack)], env, root) if r["rc"] == 0 else r
         check("bin/strata-prepare writes a pack", r["rc"] == 0 and "tokenizer/: vocab 3, merges 1" in r["stdout"]
               and (pack / "native_experts.txt").is_file() and (pack / "tokenizer" / "vocab.json").is_file(),
+              rc=r["rc"], output=r["stdout"].strip()[-300:], stderr=r["stderr"].strip()[-300:])
+
+        # a draft layer with two I8 experts and one norm: the runtime's expert blob, its table and the dense file
+        tiny = ("import sys, numpy as np\nsys.path.insert(0, 'tools')\nimport strata_gguf as g\n"
+                "w = g.GGUFWriter(sys.argv[1], arch='qwen35moe')\n"
+                "w.add_tensor('mtp.layers.0.mlp.experts.gate_up_proj', np.ones((2, 4, 4), np.int8))\n"
+                "w.add_tensor('mtp.layers.0.mlp.experts.down_proj', np.ones((2, 4, 2), np.int8))\n"
+                "w.add_tensor('mtp.layers.0.input_layernorm.weight', np.zeros(4, np.float32))\n"
+                "w.write_header_to_file(); w.write_kv_data_to_file(); w.write_tensors_to_file(); w.close()\n")
+        model, rt = sandbox / "tiny-mtp.gguf", sandbox / "tiny-rt"
+        r = run([str(python), "-c", tiny, str(model)], env, root)
+        r = run([str(prepare), "mtp-rt", "--gguf", str(model), "--out", str(rt)], env, root) if r["rc"] == 0 else r
+        check("bin/strata-prepare writes a draft layer's runtime", r["rc"] == 0 and "experts.bin 48 B [native I8/I8], dense.bin 16 B, 1 tensors" in r["stdout"]
+              and (rt / "experts.txt").is_file() and (rt / "dense.txt").is_file(),
+              rc=r["rc"], output=r["stdout"].strip()[-300:], stderr=r["stderr"].strip()[-300:])
+
+        # a canonical pack of one F32 tensor: its index
+        canonical = sandbox / "tiny-canonical"
+        canonical.mkdir()
+        (canonical / "manifest.json").write_text(json.dumps({"tensors": {"x.weight": {"file": "dense.bin", "shape": [4, 2], "elements": 8, "source_type": "F32",
+                                                                                      "values": {"offset": 0, "bytes": 32}}}}), encoding="utf-8")
+        r = run([str(prepare), "pack-index", "--pack", str(canonical)], env, root)
+        check("bin/strata-prepare writes a pack index", r["rc"] == 0 and "1 tensors, engine pool 64 B" in r["stdout"] and (canonical / "index.txt").is_file(),
               rc=r["rc"], output=r["stdout"].strip()[-300:], stderr=r["stderr"].strip()[-300:])
 
         r = run([*strata, "doctor"], env, root)

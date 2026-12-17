@@ -1,5 +1,8 @@
+mod files;
+mod mtp;
 mod nvfp4;
 mod pack;
+mod pack_index;
 mod parent;
 mod quants;
 mod qwen4;
@@ -58,6 +61,24 @@ enum Command {
         /// The pack folder.
         #[arg(long)]
         out: PathBuf,
+    },
+    /// The draft layer's runtime folder (experts.bin, dense.bin, dense.txt) from the packed MTP GGUF.
+    MtpRt {
+        /// The packed MTP GGUF (tools/mtp_pack.py).
+        #[arg(long)]
+        gguf: PathBuf,
+        /// The runtime folder.
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// The flat index of a canonical pack's dense tensors (its manifest.json) for the engine's loader.
+    PackIndex {
+        /// The pack folder (tools/strata_pack.py build).
+        #[arg(long, default_value = "pack/full")]
+        pack: PathBuf,
+        /// The index to write (by default `<pack>/index.txt`).
+        #[arg(short, long)]
+        out: Option<PathBuf>,
     },
     /// The tokenizer of a GGUF as `<out>/tokenizer/`, so the engine never opens the weights for it.
     Tokenizer {
@@ -181,6 +202,8 @@ fn main() -> ExitCode {
                 )
             })
         }
+        Command::MtpRt { gguf, out } => mtp::runtime(&gguf, &out),
+        Command::PackIndex { pack, out } => pack_index::index(&pack, out),
         Command::Tokenizer { gguf, out } => Gguf::read(&gguf)
             .map_err(|why| Failure(format!("{}: {why}", gguf.display())))
             .and_then(|file| tokenizer::extract(&file, &out))

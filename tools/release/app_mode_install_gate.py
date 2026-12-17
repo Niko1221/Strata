@@ -263,7 +263,7 @@ def _mac_tools_in_a_control_folder(S, guard: Guard) -> None:
         root = Path(tmp) / "Control"
         for sub in ("tools", "metal/tools"):
             (root / sub).mkdir(parents=True)
-        names = {"metal/tools": ("metal_repack.py", "stream_experts.py"), "tools": ("mtp_fetch.py", "mtp_pack.py", "mtp_rt.py")}
+        names = {"metal/tools": ("metal_repack.py", "stream_experts.py"), "tools": ("mtp_fetch.py", "mtp_pack.py")}
         for sub, files in names.items():
             for f in files:
                 (root / sub / f).write_text("# stand-in", encoding="utf-8")
@@ -273,7 +273,7 @@ def _mac_tools_in_a_control_folder(S, guard: Guard) -> None:
                 for f in files:
                     path = (tools_dir / f) if sub == "metal/tools" else (root / "tools" / f)
                     guard.check([sys.executable, str(path), "--check"], "recorder", " (a Control-shaped folder)")
-            for command in ("iq-pack", "tokenizer", "qwen4-trunk"):
+            for command in ("iq-pack", "tokenizer", "qwen4-trunk", "pack-index", "mtp-rt"):
                 guard.check([str(S.native_helpers.program("prepare")), command, "--help"], "recorder", " (bin/strata-prepare)")
 
 

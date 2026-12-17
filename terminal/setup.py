@@ -10829,7 +10829,7 @@ def qwen4_gguf_tool(what: str, build: str | None = None, *args) -> list[str]:
 
 def prepare_command(command: str, *args) -> list[str]:
     """The argv of a command of bin/strata-prepare (terminal/crates/strata-prepare): `iq-pack` writes a model's native pack, `tokenizer` its
-    tokenizer/ folder (both what the engine reads beside the GGUF)."""
+    tokenizer/ folder (both what the engine reads beside the GGUF), `pack-index` the index of a canonical pack, `mtp-rt` the draft layer's runtime."""
     return [str(native_helpers.program("prepare")), command, *args]
 
 
@@ -10900,7 +10900,7 @@ def qwen4_mtp_repos(probe: bool = True) -> list:
 
 def qwen4_gguf_mtp_rt(folder: Path, build: str | None = None) -> Path | None:
     """The drafter of the UD-Q4_K_XL build, built at install the BF16 way (#7779): tools/mtp_fetch.py fetches only the `mtp.*` tensors of the PINNED Qwen revision by range requests (resumable, public Hugging Face),
-    tools/mtp_pack.py packs them with q8_0 experts, tools/mtp_rt.py makes the runtime folder <folder>/mtp-rt (923 MiB).  An existing runtime is reused when it was built from the pinned revision's weights (strata_control/drafter_source.py:
+    tools/mtp_pack.py packs them with q8_0 experts, bin/strata-prepare mtp-rt makes the runtime folder <folder>/mtp-rt (923 MiB).  An existing runtime is reused when it was built from the pinned revision's weights (strata_control/drafter_source.py:
     Qwen replaced the draft layer on 2026-12-07; a runtime of the earlier weights is made again ONCE, into mtp-rt.new, and put in place only when whole, so a rebuild that fails leaves the old, working one).  Any step that fails or whose
     tool this Strata does not have gives one warning and None (a first build) or the old runtime (a rebuild): MTP is off or old for this build, the install goes on (MTP is optional and never stops it)."""
     build = build or qwen4_family.GGUF_BUILD
@@ -10911,8 +10911,8 @@ def qwen4_gguf_mtp_rt(folder: Path, build: str | None = None) -> Path | None:
     if have in ("current", "own"):
         return rt
     older = have == "old"
-    fetch, pack, make = (ROOT / t for t in qwen4_family.GGUF_MTP_CHAIN)
-    missing = [t for t, p in zip(qwen4_family.GGUF_MTP_CHAIN, (fetch, pack, make)) if not p.is_file()]
+    fetch, pack = (ROOT / t for t in qwen4_family.GGUF_MTP_CHAIN)
+    missing = [t for t, p in zip(qwen4_family.GGUF_MTP_CHAIN, (fetch, pack)) if not p.is_file()]
     if missing:
         warn(f"the tool that prepares the draft layer ({missing[0]}) is not in this Strata yet: " + ("the earlier draft layer is used" if older else "MTP is off for this build"))
         return rt if older else None
@@ -10939,7 +10939,7 @@ def qwen4_gguf_mtp_rt(folder: Path, build: str | None = None) -> Path | None:
     repos = qwen4_mtp_repos()
     steps = (("fetching the draft layer's tensors", [sys.executable, str(fetch), "fetch", "--out", str(work), "--repo", repos[0]]),
              ("packing the draft layer", [sys.executable, str(pack), "--src", str(work), "--experts", "q8_0", "--out", str(packed)]),
-             ("making the draft layer's runtime", [sys.executable, str(make), "--gguf", str(packed), "--out", str(out)]))
+             ("making the draft layer's runtime", prepare_command("mtp-rt", "--gguf", str(packed), "--out", str(out))))
     try:
         work.mkdir(parents=True, exist_ok=True)
         for what, cmd in steps:
@@ -15059,7 +15059,7 @@ def main() -> int:
             say("  Converting the Q2_0 experts for the AVX-512 kernel (one time, ~40 GB written, 2-5 min) ...")
             run([sys.executable, str(ROOT / "tools" / "strata_pack.py"), "build", "--gguf", str(shards[0]),
                  "--out", str(pack), "--skip-hash", "--force"], env=env)   # --force: #634 refuses an occupied pack
-            run([sys.executable, str(ROOT / "tools" / "pack_index.py"), "--pack", str(pack)], env=env)
+            run(prepare_command("pack-index", "--pack", str(pack)), env=env)
         if not (pack / "tokenizer" / "vocab.json").exists():
             run(prepare_command("tokenizer", "--gguf", str(shards[0]), "--out", str(pack)), env=env)   # writes <pack>/tokenizer/
     else:
@@ -15096,8 +15096,7 @@ def main() -> int:
         if fetch_mtp(mtp, env) is not False:               # (False: offline, nothing to pack)
             run([sys.executable, str(ROOT / "tools" / "mtp_pack.py"), "--src", str(mtp), "--experts", "q2_0",
                  "--out", str(mtp / "mtp-q2_0.gguf")], env=env)
-            run([sys.executable, str(ROOT / "tools" / "mtp_rt.py"), "--gguf", str(mtp / "mtp-q2_0.gguf"), "--out", str(rt)],
-                env=env)
+            run(prepare_command("mtp-rt", "--gguf", str(mtp / "mtp-q2_0.gguf"), "--out", str(rt)), env=env)
     # a setup run again without --draft-vocab keeps the subset this model's config chose before (cyrillic, fr, en)
     draft_vocab = a.draft_vocab or saved_draft_vocab(home() / f"strata-{tag.lower()}.json")
     if (rt / "experts.bin").exists():

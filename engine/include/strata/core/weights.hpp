@@ -18,7 +18,7 @@
 //     engine    4.067 GiB dense + 0.444 GiB embd + 10.88 MiB widened scales = 4.522 GiB
 //
 // WHAT THE LOADER DOES NOT DO: it does not know what any tensor MEANS.  It reads a flat index
-// (`<pack>/index.txt`, written by `tools/pack_index.py`), copies each tensor into one arena at a recorded
+// (`<pack>/index.txt`, written by `strata-prepare pack-index`), copies each tensor into one arena at a recorded
 // offset - as a list of PLANE SEGMENTS, because a scale plane can change width and the rest cannot - and hands
 // back a name -> WeightRef map.  Geometry, forms and semantics belong to the caller.
 //
@@ -35,7 +35,7 @@
 
 namespace strata::core {
 
-/// What the loader had to DO for a tensor, decided by `tools/pack_index.py` and written into the index
+/// What the loader had to DO for a tensor, decided by `strata-prepare pack-index` and written into the index
 /// rather than inferred here.  The four cases are distinguishable in the manifest only by combining
 /// `source_type` with `values_fp16`, and getting that combination wrong yields a plausible tensor.
 /// Pack format v4 adds ne2 for three-dimensional tensors. Earlier versions omit it.
@@ -83,7 +83,7 @@ struct WeightRef {
     int file_id = 0;
     bool scales_fp16 = false;     ///< the PACK's width, before the loader widened it
 
-    /// WHICH ACTIVATION THIS WEIGHT WANTS - 0 for Q8_0, 1 for Q8_K.  Decided by 	ools/pack_index.py from
+    /// WHICH ACTIVATION THIS WEIGHT WANTS - 0 for Q8_0, 1 for Q8_K.  Decided by strata-prepare pack-index from
     /// source_type and carried here, because **the S-form CANNOT express it**: Q5_0 and Q5_K are both 8-bit
     /// with bias -16, and IQ4_NL and IQ4_XS differ in nothing the S-form holds.  docs/activation-contract.md.
     int act_kind = 0;

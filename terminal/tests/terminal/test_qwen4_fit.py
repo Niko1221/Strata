@@ -494,7 +494,7 @@ class MtpSpecK(unittest.TestCase):
         self.assertEqual(F.MTP_SPEC_CONFIG_KEY, "qwen4_mtp_spec")
         self.assertEqual(F.MTP_REPO, "Qwen/Qwen4-35B-A3B")                                       # the host name is only in setup.py
         self.assertEqual(F.HF_REVISION, "e45bb9529f2e6c3f4c2c91984926a3e1619f296d")
-        self.assertEqual(F.GGUF_MTP_CHAIN, ("tools/mtp_fetch.py", "tools/mtp_pack.py", "tools/mtp_rt.py"))
+        self.assertEqual(F.GGUF_MTP_CHAIN, ("tools/mtp_fetch.py", "tools/mtp_pack.py"))
         self.assertEqual(QF.MTP_AUTO_MIN_VRAM_GIB, 6.0)
 
 

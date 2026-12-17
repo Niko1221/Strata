@@ -72,11 +72,11 @@ return true;}
 //
 // The loader now widens fp16 scales to f32 on the way into the arena and records the resulting plane sizes in
 /// the `WeightRef`, so this function has nothing left to derive - it reads what was loaded.  The redundancy is
-/// deliberate: the sizes come from ONE place (the index, checked against the manifest by `pack_index.py` and
+/// deliberate: the sizes come from ONE place (the index, checked against the manifest by `strata-prepare pack-index` and
 /// against the span by the loader), and this function only checks that they describe the tensor it was given.
 //
 //
-// **THE PLANE KEY IS `offsets`, NOT `mins`, AND THAT COST 136 MiB.**  `tools/pack_index.py` and
+// **THE PLANE KEY IS `offsets`, NOT `mins`, AND THAT COST 136 MiB.**  `strata-prepare pack-index` and
 /// `tools/pack_budget.py` both looked for `mins` and both therefore omitted the offset plane of 54 Q4_K/Q5_K
 /// tensors - so the arena was sized without it AND the bytes were never copied.  Two tools agreeing is only
 /// evidence when they do not share the assumption that is wrong.  This function refuses rather than guessing,

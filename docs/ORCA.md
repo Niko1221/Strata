@@ -39,7 +39,7 @@ The persistent server can use the MTP runtime. It is optional: without `--mtp` t
 ```sh
 terminal/.venv/bin/python terminal/tools/mtp_fetch.py fetch --out mtp
 terminal/.venv/bin/python terminal/tools/mtp_pack.py --src mtp --experts q2_0 --out mtp/mtp-q2_0.gguf
-terminal/.venv/bin/python terminal/tools/mtp_rt.py --gguf mtp/mtp-q2_0.gguf --out mtp/rt
+terminal/bin/strata-prepare mtp-rt --gguf mtp/mtp-q2_0.gguf --out mtp/rt
 cp terminal/data/draft_vocab.bin mtp/rt/draft_vocab.bin
 ```
 

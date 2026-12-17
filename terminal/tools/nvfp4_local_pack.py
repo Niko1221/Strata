@@ -2,7 +2,7 @@
 
     python tools/nvfp4_local_pack.py convert --model <nvidia/Qwen3.8-Flash-Next-FP4-Local dir> --outfile <model.gguf>
     python tools/nvfp4_local_pack.py ple     --model <same dir> --out <ple-nvfp4.gguf>
-    python tools/nvfp4_local_pack.py mtp     --model <same dir> --out <mtp src dir>   (then tools/mtp_pack.py, tools/mtp_rt.py)
+    python tools/nvfp4_local_pack.py mtp     --model <same dir> --out <mtp src dir>   (then tools/mtp_pack.py, bin/strata-prepare mtp-rt)
     bin/strata-prepare nvfp4-pack            --model <same dir> --dense-gguf <dense.gguf> --out <pack dir>   (the pack, without a full GGUF)
     python tools/nvfp4_local_pack.py verify  --model <same dir> --gguf <model.gguf> [--experts 6]
     bin/strata-prepare iq-pack --gguf <model.gguf> --out <pack dir>
@@ -409,7 +409,7 @@ def f32_to_bf16_bits(x: np.ndarray) -> np.ndarray:
 
 def cmd_mtp(a) -> int:
     """The MTP head in tools/mtp_fetch.py's folder form (raw BF16 files + mtp-manifest.json), so tools/mtp_pack.py and
-    tools/mtp_rt.py take it as they take Qwen's own: the 31 tensors, experts fused as gate_up_proj / down_proj."""
+    bin/strata-prepare mtp-rt take it as they take Qwen's own: the 31 tensors, experts fused as gate_up_proj / down_proj."""
     import hashlib
     ck = Checkpoint(a.model, partial_ok=True)
     out = pathlib.Path(a.out)
@@ -534,7 +534,7 @@ def cmd_prepare(a) -> int:
         run(me + ["mtp", "--model", str(model), "--out", str(src)])
         run([sys.executable, str(tools / "mtp_pack.py"), "--src", str(src), "--experts", "q2_0",
              "--out", str(mtp / "mtp-q2_0.gguf")])
-        run([sys.executable, str(tools / "mtp_rt.py"), "--gguf", str(mtp / "mtp-q2_0.gguf"), "--out", str(mtp / "rt")])
+        run([str(native_helpers.program("prepare")), "mtp-rt", "--gguf", str(mtp / "mtp-q2_0.gguf"), "--out", str(mtp / "rt")])
         import shutil
         shutil.rmtree(src, ignore_errors=True)
     step("the draft layer", out / "draft.done", draft_layer)

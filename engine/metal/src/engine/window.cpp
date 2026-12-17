@@ -2826,7 +2826,7 @@ bool Window::mtp_load(const std::string& gguf_path, int max_t, std::string& err)
     madvise(fm_.map, fm_.map_bytes, MADV_WILLNEED);
     Wm_ = cx_->wrap(fm_.map, fm_.map_bytes);
     if (Wm_.handle == nullptr) { err = "metal mtp: cannot wrap " + gguf_path; return false; }
-    // vLLM's GemmaRMSNorm scales by (1 + w): the F32 norms folded once (tools/mtp_rt.py does the same for CUDA)
+    // vLLM's GemmaRMSNorm scales by (1 + w): the F32 norms folded once (strata-prepare mtp-rt does the same for CUDA)
     size_t tot = 0;
     for (const auto& kv : fm_.tensors)
         if (kv.second.type == 0) { mnorm_off_[kv.first] = tot; tot += (kv.second.bytes + 255) / 256 * 256; }
