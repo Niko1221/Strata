@@ -29,6 +29,7 @@
 #include "strata/sycl_queue.hpp"
 #include "strata/kqp_b70.hpp"
 #include "strata/runtime_files.hpp"
+#include "strata/core/kqp_b70_burst.hpp"
 #include "strata/core/verify_env.hpp"
 #include "strata/uc_probe.hpp"
 #include "strata/pipeline_auto.hpp"
@@ -10562,12 +10563,8 @@ int main(int argc, char **argv) try {
             const char* v = std::getenv("STRATA_KQP_B70_BATCH_SFX");
             return v != nullptr && std::atoi(v) != 0;
         }();
-        static const bool b70_burst_admit = [] {
-            const char* v = std::getenv("STRATA_KQP_B70_BURST_ADMIT");
-            if (v != nullptr) return std::atoi(v) != 0;
-            const char* b = std::getenv("STRATA_KQP_B70");
-            return b != nullptr && b[0] == '1';
-        }();
+        // Off unless STRATA_KQP_B70_BURST_ADMIT is set (owner 2026-12-17; no longer follows STRATA_KQP_B70): kqp_b70_burst.hpp
+        static const bool b70_burst_admit = strata::core::kqp_b70_burst_admit_from(std::getenv("STRATA_KQP_B70_BURST_ADMIT"));
         auto init_slot_sfx = [&](BSlot& sl, int32_t first_tok) {
             if (!b70_batch_sfx || batch_mtp || o.suffix_draft <= 0) { sl.sfx.reset(); return; }
             if (!sl.sfx) {
