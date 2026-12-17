@@ -598,8 +598,8 @@ def render_page(entries):
         "more) and with the engine fix they wait for (its BUILD.json says `kqp_fix` 1 or more; a package without it gets no default). On NVIDIA they are for single chats and several chats at once (at most 32 requests together on a card under 32 GB, 64 from 32 GB) on an RTX 30, RTX 40 or RTX 50 class card (one setting per class in the Control), the .strata tiers (Compact / Balanced / Ultra) included, and a single chat also gets `--lookup-max-t 12`. Setting any of their",
         "names yourself, `=0` included, keeps the default out and nothing is added. Switching them off on a wide package is an explicit opt-out: the answers then differ numerically",
         "from 0.2.33 at 12-row windows. `STRATA_LOOKUP_MAX_T=0` leaves out the lookup windows.",
-        "`STRATA_KQP_R9700` stays a switch you turn on: off by default in 0.2.34 (a draining-batch drafter-graph crash is under investigation, 0.2.35).",
-        "`STRATA_KQP_B70` stays a switch you turn on too: off by default in 0.2.34 (on an Intel Arc Pro B70 the engine stops at the first request with the draft layer on, a fix is planned).",
+        "`STRATA_KQP_R9700` (with `STRATA_KQP_R9700_EXACT`) is on by default on a Radeon AI PRO R9700 for the K-quant GGUF tiers with several chats at once, and `STRATA_KQP_B70` on a Windows Intel Arc Pro B70",
+        "for the K-quant GGUF tiers, both only with an engine package that has the fix (`kqp_fix`); X4 had them off (a drafter-graph crash on the R9700, a stop at the first request on the B70).",
     ]
     ling = [e for e in launch_settings() if e.get("family") == "ling-3.2-air"]
     if ling:

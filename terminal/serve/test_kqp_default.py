@@ -382,53 +382,70 @@ class TestIntelB70(CleanEnv):
         self.assertEqual(d.env, {"STRATA_KQP_B70": "1"})                  # not touched either way
 
 
-class TestB70Dormant(CleanEnv):
-    """0.2.34: the B70 default is OFF (devcloud2: KQP on with the default draft layer exits at the first request, fused_gr_read_multi: invalid arguments; 0.2.35); the person's own STRATA_KQP_B70 passes through."""
+class TestB70X5(CleanEnv):
+    """X5: the B70 default is ON (B70_DEFAULT_ON) with a kqp_fix package, Windows, K-quant GGUF tiers; an unmarked package (X4: the first-request stop with the draft layer) gets none."""
 
-    def test_no_kqp_env_on_a_windows_b70(self):
-        self.assertIs(kd.B70_DEFAULT_ON, False)
+    def test_on_with_a_marked_package_off_without(self):
+        self.assertIs(kd.B70_DEFAULT_ON, True)
         with mock.patch.object(kd, "on_windows", return_value=True):
             for model in ("qwen4-35b-a3b-gsq-rco-q4_k_s", "qwen4-35b-a3b-ud-q4_k_xl", "qwen4-35b-a3b-compact"):
                 for n in (1, 2, 16):
                     cfg = cfg_for("sycl", model, parallel=n)
-                    self.assertIsNone(decide(cfg, cards=[B70], window=128), (model, n))
-                    env = {}
-                    with pc([B70], 128), contextlib.redirect_stdout(io.StringIO()):
-                        kd.with_kqp_default_env(cfg, cfg["args"], env)
-                    self.assertEqual(env, {}, (model, n))
-                    child = None
-                    with pc([B70], 128), contextlib.redirect_stdout(io.StringIO()):
-                        child = server.child_env(cfg)
-                    self.assertNotIn("STRATA_KQP_B70", child, (model, n))
+                    want = {} if model.endswith("compact") else {"STRATA_KQP_B70": "1"}
+                    d = decide(cfg, cards=[B70], window=128)
+                    self.assertEqual(d.env if d else {}, want, (model, n))
+                    self.assertIsNone(decide(cfg, cards=[B70], window=128, fix=None), (model, n))
+                    for fix, expect in ((1, want), (None, {})):
+                        env = {}
+                        with pc([B70], 128, fix=fix), contextlib.redirect_stdout(io.StringIO()):
+                            kd.with_kqp_default_env(cfg, cfg["args"], env)
+                        self.assertEqual(env, expect, (model, n, fix))
+                        with pc([B70], 128, fix=fix), contextlib.redirect_stdout(io.StringIO()):
+                            child = server.child_env(cfg)
+                        self.assertEqual(child.get("STRATA_KQP_B70"), expect.get("STRATA_KQP_B70"), (model, n, fix))
+                        self.assertNotIn("STRATA_KQP_B70_BURST_ADMIT", child, (model, n, fix))
+        with mock.patch.object(kd, "on_windows", return_value=False):
+            self.assertIsNone(decide(cfg_for("sycl"), cards=[B70], window=128))                  # Linux: off (B70_WINDOWS_ONLY)
+        with mock.patch.object(kd, "on_windows", return_value=True), mock.patch.object(kd, "B70_DEFAULT_ON", False):
+            self.assertIsNone(decide(cfg_for("sycl"), cards=[B70], window=128))                  # the X4 rule is one constant away
 
     def test_the_persons_own_switch_is_untouched(self):
-        cfg = cfg_for("sycl", parallel=1, env={"STRATA_KQP_B70": "1"})
-        with mock.patch.object(kd, "on_windows", return_value=True), pc([B70], 128), contextlib.redirect_stdout(io.StringIO()):
-            child = server.child_env(cfg)
-        self.assertEqual(child.get("STRATA_KQP_B70"), "1")
-        self.assertNotIn("STRATA_KQP_B70_BURST_ADMIT", child)
+        for value in ("1", "0"):
+            cfg = cfg_for("sycl", parallel=1, env={"STRATA_KQP_B70": value})
+            with mock.patch.object(kd, "on_windows", return_value=True), pc([B70], 128), contextlib.redirect_stdout(io.StringIO()):
+                child = server.child_env(cfg)
+            self.assertEqual(child.get("STRATA_KQP_B70"), value)
+            self.assertNotIn("STRATA_KQP_B70_BURST_ADMIT", child)
 
-    def test_parallel_args_is_the_old_path(self):
-        out = io.StringIO()
-        with mock.patch.object(kd, "on_windows", return_value=True), pc([B70], 128), contextlib.redirect_stdout(out):
-            got = engines.parallel_args(cfg_for("sycl", parallel=48), [])
-        self.assertEqual(got, ["--batch", "48"])
+    def test_parallel_args(self):
+        with mock.patch.object(kd, "on_windows", return_value=True):
+            with pc([B70], 128, fix=None), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(engines.parallel_args(cfg_for("sycl", parallel=48), []), ["--batch", "48"])     # unmarked: the old path
+            with pc([B70], 128), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(engines.parallel_args(cfg_for("sycl", parallel=48), []), ["--batch", "48"])     # marked, 32 GB card: cap 64
 
 
-class TestR9700Dormant(CleanEnv):
-    """0.2.34: the R9700 default is OFF (a draining-batch drafter-graph crash, 0.2.35); the person's own STRATA_KQP_R9700 passes through as opt-in."""
+class TestR9700X5(CleanEnv):
+    """X5: the R9700 default is ON (R9700_DEFAULT_ON) with a kqp_fix package, a K-quant GGUF tier, parallel 2 or more; an unmarked package (X4: the drafter-graph crash) gets none."""
 
-    def test_no_kqp_env_at_any_parallel(self):
-        self.assertIs(kd.R9700_DEFAULT_ON, False)
+    def test_on_with_a_marked_package_off_without(self):
+        self.assertIs(kd.R9700_DEFAULT_ON, True)
+        on = {"STRATA_KQP_R9700": "1", "STRATA_KQP_R9700_EXACT": "1"}
         for model in ("qwen4-35b-a3b-gsq-rco-q4_k_s", "qwen4-35b-a3b-ud-q4_k_xl", "qwen4-35b-a3b-compact"):
             for n in (1, 2, 16, 64):
                 cfg = cfg_for("hip", model, parallel=n)
-                self.assertIsNone(decide(cfg, cards=[R9700], window=64), (model, n))
-                self.assertIsNone(decide(cfg, cards=[R9700], window=None), (model, n))
-                env = {}
-                with pc([R9700], 64), contextlib.redirect_stdout(io.StringIO()):
-                    kd.with_kqp_default_env(cfg, cfg["args"], env)
-                self.assertEqual(env, {}, (model, n))
+                want = on if (n >= 2 and not model.endswith("compact")) else {}
+                for window in (64, None):
+                    d = decide(cfg, cards=[R9700], window=window)
+                    self.assertEqual(d.env if d else {}, want, (model, n, window))
+                    self.assertIsNone(decide(cfg, cards=[R9700], window=window, fix=None), (model, n, window))
+                for fix, expect in ((1, want), (None, {})):
+                    env = {}
+                    with pc([R9700], 64, fix=fix), contextlib.redirect_stdout(io.StringIO()):
+                        kd.with_kqp_default_env(cfg, cfg["args"], env)
+                    self.assertEqual(env, expect, (model, n, fix))
+        with mock.patch.object(kd, "R9700_DEFAULT_ON", False):
+            self.assertIsNone(decide(cfg_for("hip", parallel=16), cards=[R9700], window=64))      # the X4 rule is one constant away
 
     def test_the_persons_own_switch_is_untouched(self):
         env = {"STRATA_KQP_R9700": "1"}
@@ -730,14 +747,15 @@ class TestX5Marker(CleanEnv):
             self.assertIsNotNone(self.on({**hip, "exe": self.package(build={"version": "0.1.85", "kqp_fix": 1})}, [R9700]))   # no window key: the engine version, as before
             self.assertIsNone(self.on({**hip, "exe": self.package(build={"verify_max_t": 64})}, [R9700]))       # the X rx9070 package (0.1.84, the unfixed arrays)
             self.assertIsNone(self.on({**hip, "exe": self.package(build={"version": "0.1.84"})}, [R9700]))
-        self.assertIsNone(self.on({**hip, "exe": self.package(build={"verify_max_t": 64, "kqp_fix": 1})}, [R9700]))   # R9700_DEFAULT_ON is still the switch
+        with mock.patch.object(kd, "R9700_DEFAULT_ON", False):
+            self.assertIsNone(self.on({**hip, "exe": self.package(build={"verify_max_t": 64, "kqp_fix": 1})}, [R9700]))   # R9700_DEFAULT_ON is still the switch
 
     def test_b70_w128_with_the_key_is_on_and_w8_off(self):
         with mock.patch.object(kd, "on_windows", return_value=True), mock.patch.object(kd, "B70_DEFAULT_ON", True):
             self.assertEqual(self.on(cfg_for("sycl", exe=self.package(build={"verify_max_t": 128, "kqp_fix": 1})), [B70]).env, {"STRATA_KQP_B70": "1"})
             self.assertIsNone(self.on(cfg_for("sycl", exe=self.package(build={"verify_max_t": 8, "kqp_fix": 1})), [B70]))   # SYCL W=8 + the key: below the rule
             self.assertIsNone(self.on(cfg_for("sycl", exe=self.package(build={"kqp_fix": 1})), [B70]))
-        with mock.patch.object(kd, "on_windows", return_value=True):
+        with mock.patch.object(kd, "on_windows", return_value=True), mock.patch.object(kd, "B70_DEFAULT_ON", False):
             self.assertIsNone(self.on(cfg_for("sycl", exe=self.package(build={"verify_max_t": 128, "kqp_fix": 1})), [B70]))   # B70_DEFAULT_ON is still the switch
 
 
