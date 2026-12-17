@@ -21,6 +21,7 @@ from serve.server_parts import engines
 from strata_control import qwen4_family
 
 REAL_ENGINE_HAS = qwen4_family.engine_has
+REAL_ON_WINDOWS = kd.on_windows
 
 
 def engine_has_only_kqp(engine):
@@ -250,7 +251,7 @@ class TestIntelB70(CleanEnv):
     def test_the_platform_helper(self):
         for plat, want in (("win32", True), ("linux", False), ("darwin", False)):
             with mock.patch.object(kd.sys, "platform", plat):
-                self.assertEqual(kd.on_windows(), want, plat)
+                self.assertEqual(REAL_ON_WINDOWS(), want, plat)         # the real helper (setUp patches kd.on_windows)
         self.assertTrue(kd.B70_WINDOWS_ONLY)
 
     def test_windows_only_does_not_touch_the_other_families(self):
