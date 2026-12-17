@@ -188,7 +188,8 @@ class TerminalStart(unittest.TestCase):
     def test_the_start_calls_it_for_qwen4_and_setup_does_not_skip_the_model(self):
         src = (HERE.parent / "strata_cli" / "launch" / "runner.py").read_text(encoding="utf-8")
         self.assertIn("return self.repair_qwen4_mtp(base_path) if self.is_qwen4() else base_path", src)
-        self.assertIn('and not getattr(self, "_layer_fetch", False) and not getattr(self, "_qwen4_mtp_repair", False):', src)
+        flat = " ".join(src.split())                                   # the condition may wrap over lines (#9303 split it)
+        self.assertIn('and not getattr(self, "_layer_fetch", False) and not getattr(self, "_qwen4_mtp_repair", False)', flat)
 
 
 class RepairedStart(unittest.TestCase):
