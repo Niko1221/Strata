@@ -137,6 +137,72 @@ class AddBuild(UpdaterCase):
                 self.assertEqual(ec._version_key(out["version"]) >= ec._version_key(gate), passes)
 
 
+def geometry_script(version: str, geometry: str, tiers: str = "unsupported") -> str:
+    """A stub engine that names its version, its compiled geometry to `--geometry` (engine 0.2.13 and later) and `tiers` to `--expert-support`."""
+    return (f"#!/bin/sh\nif [ \"$1\" = --geometry ]; then echo {geometry}; exit 0; fi\n"
+            f"if [ \"$1\" = --expert-support ]; then echo {tiers}; [ {tiers} = supported ]; exit $?; fi\necho 'strata {version}'\n")
+
+
+@unittest.skipUnless(POSIX, "the stub engines are shell scripts")
+class ShapeBuild(UpdaterCase):
+    """A build of another model geometry (`strata --geometry` names a shape: q4_lite, Qwen4-35B-A3B) is that shape's engine: it is added in the shape's own folder with the shape's
+    component id, switched there, and the Strata engine is not touched.  The Strata engine's own geometry, and a build that cannot answer the flag, are added as before."""
+
+    def build(self, name: str, geometry: str, tiers: str = "unsupported"):
+        archs = [a.removeprefix("sm_") for a in self.family["archs"] if not a.startswith("compute_")] or ["x"]
+        return make_build(self.root / name, backend=self.family["backend"], archs=archs, script=geometry_script("0.1.83", geometry, tiers))
+
+    def test_a_q4_lite_build_is_the_engine_of_its_shape(self):
+        from strata_control import shape_engine
+        self.install_current()
+        before = sorted(p.name for p in (self.components / "engine").iterdir())
+        out = local_engine.add_build(self.components, self.build("q4", "q4_lite"), detected=self.family["backend"])
+        self.assertEqual(out["shape"], "q4_lite")
+        where = shape_engine.root("q4_lite", self.components) / "engine" / out["folder"]
+        pkg = ec.read_manifest(where, shape_engine.component_id("q4_lite"))
+        self.assertTrue(pkg.local)
+        self.assertEqual(pkg.shape, "q4_lite")
+        self.assertEqual(pkg.id, "strata-q4-lite")
+        self.assertEqual([p.root.name for p in shape_engine.installed("q4_lite", self.components)], [out["folder"]])
+        self.assertEqual(sorted(p.name for p in (self.components / "engine").iterdir()), before, "the Strata engine's folder is unchanged")
+
+    def test_the_command_switches_the_shape_engine_only(self):
+        from tests.terminal.launch_support import run_cli
+        from strata_control import shape_engine
+        self.install_current()
+        strata_before = ec.resolve(self.components, backend=self.family["backend"]).root.name
+        code, out, err = run_cli(["components", "add-build", str(self.build("q4c", "q4_lite")), "--components-dir", str(self.components), "--output", "json"])
+        self.assertEqual(code, 0, err + out)
+        folder = json.loads(out)["added"]["folder"]
+        self.assertEqual(ec.pinned_folder(shape_engine.root("q4_lite", self.components)), folder)
+        self.assertEqual(shape_engine.find("q4_lite", self.components, backend=self.family["backend"]).root.name, folder)
+        self.assertEqual(ec.resolve(self.components, backend=self.family["backend"]).root.name, strata_before, "the Strata engine in use is unchanged")
+
+    def test_a_q4_lite_build_that_reads_the_strata_files_says_so_as_a_released_one(self):
+        """Setup installs a .strata tier only for an engine that declares "strata_on_main" (setup.qwen4_main_engine_gate); a released package has the word, a build is asked."""
+        for backend, geometry, tiers, want in (("hip", "q4_lite", "supported", ["strata_on_main"]), ("cuda", "q4_lite", "supported", ["strata_on_main"]),
+                                               ("hip", "q4_lite", "unsupported", None), ("hip", "flash_next", "supported", None)):
+            with self.subTest(backend=backend, geometry=geometry, tiers=tiers):
+                root = self.root / f"c-{backend}-{geometry}-{tiers}"
+                folder = make_build(self.root / f"b-{backend}-{geometry}-{tiers}", backend=backend, archs=["gfx1100"] if backend == "hip" else ["89"],
+                                    script=geometry_script("0.1.94", geometry, tiers))
+                out = local_engine.add_build(root, folder, backend=backend)
+                data = json.loads((Path(out["path"]) / ec.MANIFEST).read_text(encoding="utf-8"))
+                self.assertEqual(data.get("features"), want)
+                self.assertEqual("shape" in out, geometry == "q4_lite")
+
+    def test_the_strata_geometry_and_no_answer_are_the_strata_engine(self):
+        self.install_current()
+        out = local_engine.add_build(self.components, self.build("fn", "flash_next"), detected=self.family["backend"])
+        self.assertNotIn("shape", out)
+        self.assertTrue((self.components / "engine" / out["folder"]).is_dir())
+        folder = self.build("old", "x")
+        (folder / "strata").write_text("#!/bin/sh\necho 'strata 0.1.60'\n", encoding="utf-8")   # answers every flag with its version (an engine from before --geometry)
+        out = local_engine.add_build(self.components, folder, detected=self.family["backend"])
+        self.assertNotIn("shape", out)
+        self.assertTrue((self.components / "engine" / out["folder"]).is_dir())
+
+
 class BuildRecord(unittest.TestCase):
     def test_the_family_and_cards_from_build_json(self):
         self.assertEqual(local_engine.backend_of({"cuda": "13.0", "archs": [75, 86]}), "cuda")
