@@ -20,6 +20,7 @@
 #pragma once
 
 #include "strata/core/layer.hpp"
+#include "strata/core/mtp_head_rule.hpp"
 #include "strata/core/pinned_ring.hpp"
 #include "strata/core/session.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -58,6 +59,9 @@ public:
     int expert_d_type() const { return expert_layout_.d_type; }
     /// The prompt's length: prefill() skips the cells the attention window can never reach again.
     void set_prompt_len(int64_t n) { prompt_len_ = n; }
+    /// R9700 Phase-3 Breakthrough B: feed Target Layer 39 QSA selected cell IDs so blk.40 attends to
+    /// <= 512 cells (top-K sparse + local window) constant from 4K to 128K instead of scanning 32K dense KV.
+    void set_qsa_sel(const int32_t* sel_row_dev, int sel_cap) { qsa_sel_row_ = sel_row_dev; qsa_sel_cap_ = sel_cap; }
     /// STRATA_ROUTE_RESIDENT_MTP=1 (EXPERIMENTAL, opt-in, changes the output): the draft layer's router is biased like
     /// the verifier's STRATA_ROUTE_RESIDENT, with `res_row` (a device residency row of 512 experts: slot or -1) as the
     /// table.  nullptr switches it off.
@@ -87,6 +91,17 @@ public:
     /// STRATA_MTP_TOP2=1 (diagnostic): draft j's runner-up token in the last draft() (-1 = unknown)
     static bool top2_env();
     int32_t top2(int j) const { return j >= 0 && j < (int) top2_.size() ? top2_[(size_t) j] : -1; }
+    static constexpr int kTop4MaxSteps = 8;
+    void last_top4(int step, int32_t tok4[4], float prob4[4]) const {
+        if (h_top4_tok_ == nullptr || h_top4_prob_ == nullptr || step < 0 || step >= kTop4MaxSteps) {
+            for (int k = 0; k < 4; ++k) { tok4[k] = 0; prob4[k] = 0.0f; }
+            return;
+        }
+        for (int k = 0; k < 4; ++k) {
+            tok4[k] = ((const volatile int32_t*) h_top4_tok_)[step * 4 + k];
+            prob4[k] = ((const volatile float*) h_top4_prob_)[step * 4 + k];
+        }
+    }
     int max_t() const { return max_t_; }
     uint64_t vram_bytes() const { return vram_; }
 
@@ -109,7 +124,7 @@ public:
     bool experts_reclaim(std::string& err);   ///< the snapshot back into the block, at the address it never left
 
     /// The draft layer's K/V state (read-only: --serve's STRATA_STATE_HASH check hashes it)
-    const QsaState& kv_state() const { return st_; }
+    const QsaState& kv_state() const { drain_pending_const(); return st_; }
     /// KV streaming: refill the ring of the drafter's window from its host copy for a sequence that continues at
     /// `upto` (a conversation-cache resume). No-op unless the drafter's K/V is a ring.
     void kv_restore(int64_t upto);
@@ -126,6 +141,10 @@ public:
     /// for the drafter's stream (the caller orders on it: `stream()`).
     bool prefill(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err,
                  bool sync = true);
+    /// Notify the 2-tier draft-vocab controller of prompt tokens processed by batched Prefill::draft_kv (E-9).
+    void note_prefill_tokens(const int32_t* next_tokens, int64_t n, int64_t cell0) {
+        vocab_tier_.note_prefill(next_tokens, n, cell0);
+    }
     /// --pipeline-windows: capture the prefill graphs and size its input records for windows of up to max_t rows now,
     /// so a later prefill(sync = false) of a window neither captures nor allocates (both wait for the device).
     bool prepare_prefill(std::string& err);
@@ -237,7 +256,7 @@ public:
     const float* tensor_f32(const char* name) const { return f32(name); }
     const uint16_t* tensor_bf16(const char* name) const { return bf16(name); }
     const void* tensor_q8(const char* name) const { return q8(name); }
-    QsaState& kv_state_rw() { return st_; }
+    QsaState& kv_state_rw() { drain_pending_const(); return st_; }
     /// The first cell whose K/V the draft layer can still read: the window's start for this prompt, and never below
     /// the KVA floor (cells built from approximated rows are not read, so they are not built either).
     int64_t first_needed() const {
@@ -253,6 +272,7 @@ public:
     /// KVA: the first draft cell that holds a K/V built from a real (not approximated) row.  The attention starts no
     /// lower; draft_kv / prefill build no cell below it.  Between requests (the drafter idle).  0 = every cell is real.
     void set_cell_floor(int64_t cell) {
+        drain_pending_const();
         cell_floor_ = std::max<int64_t>(0, cell);
         if (m_floor_ != nullptr) *(volatile int32_t*) h_floor_ = (int32_t) std::min<int64_t>(cell_floor_, 0x7fffffff);
     }
@@ -260,6 +280,7 @@ public:
     int device() const { return device_; }
     bool idle(std::string& err) {
         if (cs_ && cudaStreamSynchronize(cs_) != cudaSuccess) { err = "mtp: its stream failed"; return false; }
+        cs_busy_ = false;
         return true;
     }
 
@@ -289,14 +310,40 @@ private:
     void norm_rope(float* data, const float* gamma, int rows, int cols, const int32_t* p, cudaStream_t cs);
     bool capture_prefill(int T, std::string& err);
     bool capture_prefill_dev(int T, std::string& err);   ///< E-4: without the mapped staging (inputs copied on device)
-    bool capture_round(int T, bool coupled, std::string& err);
-    bool capture_step(int j, bool coupled, std::string& err);
-    cudaGraphExec_t step_exec_[9] = {};
+    bool record_round_body(int T, bool coupled, cudaStream_t cs, std::string& err);
+    bool record_step_body(int j, bool coupled, cudaStream_t cs, std::string& err);
+    bool capture_round(int T, bool coupled, int tier, std::string& err);
+    bool capture_step(int j, bool coupled, int tier, std::string& err);
+    bool capture_cond_chain(int T, int max_steps, bool coupled, int tier, cudaGraphExec_t& out_exec, std::string& err);
+    bool drain_pending(std::string& err);
+    void drain_pending_const() const;
+    bool dual_stream_active() const;
+    int64_t active_dvocab(int tier) const { return vocab_tier_.enabled() ? vocab_tier_.rows_for_tier(tier) : n_dvocab_; }
+    cudaGraphExec_t step_exec_[2][9] = {};
+    // STRATA_MTP_COND_GRAPH=1 (CUDA 12.4+, opt-in): lazily captured single-graph conditional draft chains
+    std::map<int, cudaGraphExec_t> cond_exec_;
+    float *h_gate_ = nullptr, *m_gate_ = nullptr, *d_cum_ = nullptr;
+    bool cond_disabled_ = false;
+    mutable bool cs_busy_ = false;
+    // STRATA_MTP_2TIER_VOCAB=1 (opt-in): per-slot 2-tier base/full draft-vocab controller (0 extra VRAM)
+    MtpVocabTierState vocab_tier_;
+    bool dhead_packed_in_place_ = false;
+    int tier_rec_ = 0;
+    // Transient graph-capture flags (always cleared after each capture via RAII guard)
+    bool have_pre_rec_ = false;
+    bool pre_next_rec_ = false;
+    bool kv_defer_rec_ = false;
+    bool kv_pending_ = false;
+    bool q_in_xq2_ = false;
+    bool cond_all_rows_ = false;
+    bool cond_copy_records_ = true;
+    strata::kernels::MtpCondTail cond_tail_{};
+    bool cond_gate_fused_ = false;
     // coupled draft sampling: its own round/step graphs (the argmax ones stay as they were), the request's
     // parameters and the penalty ring (mapped staging + device copies), the split scratch, token id -> subset index
     bool setup_coupled(std::string& err);
-    cudaGraphExec_t round_exec_c_[9] = {};
-    cudaGraphExec_t step_exec_c_[9] = {};
+    cudaGraphExec_t round_exec_c_[2][9] = {};
+    cudaGraphExec_t step_exec_c_[2][9] = {};
     bool coupled_ok_ = false, coupled_active_ = false;
     bool coupled_rec_ = false;   ///< record_forward: the full layer ends in the coupled sampler (draft coupled_j_)
     int coupled_j_ = 0;
@@ -340,7 +387,7 @@ private:
     int32_t *h_force_ = nullptr, *m_force_ = nullptr;   ///< the forced tokens (mapped), -1 = the step's own pick
     cudaEvent_t ev_chain_ = nullptr;
     cudaEvent_t ev_step_[8] = {};                       ///< after each of the first n_early outputs
-    int steps_seen_ = 0, chain_n_ = 0, chain_early_ = 0;
+    int steps_seen_ = 0, chain_n_ = 0, chain_early_ = 0, chain_tier_ = 0;
     int32_t chain_tok_[8] = {};
     float chain_prob_[8] = {};
     int64_t n_vocab_ = 0;
@@ -353,7 +400,7 @@ private:
     int64_t pf_cap_ = 0;          ///< its capacity in ints
     cudaStream_t side_ = nullptr;                    // the shared expert's branch of the draft graphs (CUDA)
     cudaEvent_t sh_fork_ = nullptr, sh_join_ = nullptr;
-    cudaGraphExec_t round_exec_[9] = {};
+    cudaGraphExec_t round_exec_[2][9] = {};
 
     struct Tensor { std::string name, kind; int64_t rows = 0, cols = 0; uint64_t off = 0, bytes = 0; };
     std::vector<Tensor> tensors_;
@@ -384,6 +431,9 @@ private:
     int32_t *h_pos_ = nullptr, *m_pos_ = nullptr, *h_row_ = nullptr, *m_row_ = nullptr;
     int32_t *h_out_ = nullptr, *m_out_ = nullptr;
     float *h_prob_ = nullptr, *m_prob_ = nullptr;   // each draft's probability under the draft layer
+    int32_t *h_top4_tok_ = nullptr, *m_top4_tok_ = nullptr;
+    float *h_top4_prob_ = nullptr, *m_top4_prob_ = nullptr;
+    void* top4_scratch_ = nullptr;
     // the draft head: the main head's rows for a token subset (rt/draft_vocab.bin), or the whole head
     uint8_t* dhead_ = nullptr;
     int32_t* dvocab_ = nullptr;
@@ -393,6 +443,13 @@ private:
     int64_t cell_floor_ = 0;    // KVA: no draft cell below this one is read or built (set_cell_floor)
     bool floor_on_ = false;     // enable_cell_floor: the attention goes through window_ids_floor
     int32_t *h_floor_ = nullptr, *m_floor_ = nullptr;   // the floor, mapped: the kernel reads it when it runs
+    const int32_t* qsa_sel_row_ = nullptr;
+    int qsa_sel_cap_ = 0;
+    int32_t* d_qsa_sel_ = nullptr;
+    int32_t *h_qsa_floor_ = nullptr, *m_qsa_floor_ = nullptr;
+    bool mtp_sparse_kv_on_ = false;
+    int mtp_sparse_k_ = 256;
+    int mtp_local_win_ = 256;
     int64_t prompt_len_ = 0;
     const int32_t* rr_res_ = nullptr;
     float rr_margin_ = 0.0f;
@@ -409,6 +466,7 @@ private:
     /// and with --pipeline-windows a chain and that stage's window can run on the card at once)
     strata::kernels::GrWorkspace own_gr_;
     uint8_t* xq_ = nullptr;
+    uint8_t* xq2_ = nullptr;   // STRATA_MTP_DUAL_STREAM=1 (opt-in): second Q8_1 staging buffer for side_ stream overlap
     float *qfull_ = nullptr, *qcur_ = nullptr, *kcur_ = nullptr, *vcur_ = nullptr, *attn_ = nullptr, *attn32_ = nullptr;
     float* attn_scratch_ = nullptr;
     float *logits_ = nullptr, *w_ = nullptr, *shared_ = nullptr, *parts_ = nullptr, *y_ = nullptr, *sample_ = nullptr;
@@ -437,6 +495,7 @@ private:
     uint16_t* bm_x_bf16_ = nullptr;
     float* bm_dummy_inj_ = nullptr;
     float* bm_attn_scratch_ = nullptr;   // optional (<= 32 MiB or STRATA_BATCH_MTP_ATTN_SLOTS=1)
+    uint8_t* bm_xq_ = nullptr;           // batch-sized Q8_1 staging for M > 8 (R9700 fused batch MTP)
     int32_t *h_bm_tok_ = nullptr, *m_bm_tok_ = nullptr;
     int32_t *h_bm_step_ = nullptr, *m_bm_step_ = nullptr;
     int32_t *h_bm_pos_ = nullptr, *m_bm_pos_ = nullptr;

@@ -19,5 +19,7 @@ void gemv_bf16(const uint16_t* W, int rows, int D, const float* x, int N, float*
 void gemv_bf16_pair(const uint16_t* A, const uint16_t* B, int rows_each, int D, const float* x, int N, float* out_a, float* out_b, cudaStream_t s);
 // out_a = A . x, out_b = B . x for two fp32 [rows_each, D] matrices (one token).
 void gemv_f32_pair(const float* A, const float* B, int rows_each, int D, const float* x, int N, float* out_a, float* out_b, cudaStream_t s);
+// STRATA_R9700_Q4 (gfx1201, fast mode): BF16 WMMA GEMM for FP32 weights [rows, D] x [N, D] (router e.gate & GDN W.a/W.b).
+bool gemv_f32_r9700(const float* W, int rows, int D, const float* x, int N, float* out, cudaStream_t s);
 
 }  // namespace strata::q4lite::gpu
