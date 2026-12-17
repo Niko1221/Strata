@@ -95,6 +95,19 @@ fn grid<const N: usize>(text: &str, count: usize) -> Vec<[f32; N]> {
     rows
 }
 
+pub const F32: u32 = 0;
+pub const F16: u32 = 1;
+pub const Q4_0: u32 = 2;
+pub const Q8_0: u32 = 8;
+pub const IQ3_XXS: u32 = 18;
+pub const IQ1_S: u32 = 19;
+pub const IQ4_NL: u32 = 20;
+pub const IQ4_XS: u32 = 23;
+pub const IQ1_M: u32 = 29;
+pub const BF16: u32 = 30;
+pub const NVFP4: u32 = 40;
+pub const Q2_0: u32 = 42;
+
 type Decode = fn(&[u8], &mut [f32]);
 
 fn half(bytes: &[u8], at: usize) -> f32 {
@@ -524,6 +537,11 @@ pub fn bf16(value: f32) -> u16 {
 /// The float32 a BF16 stands for.
 pub fn from_bf16(value: u16) -> f32 {
     f32::from_bits(u32::from(value) << 16)
+}
+
+/// The 16 levels of IQ4_NL codes, lowest first.
+pub fn iq4nl_levels() -> &'static [f32] {
+    &CODEBOOK.iq4nl
 }
 
 /// `value` as F16, rounded to the nearest even as numpy rounds it (too large a value becomes an infinity).

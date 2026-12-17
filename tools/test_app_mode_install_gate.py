@@ -11,7 +11,7 @@ import app_mode_install_gate as G  # noqa: E402
 
 SOURCE = '''
 def tool_step():
-    run([sys.executable, str(ROOT / "tools" / "mtp_pack.py"), "--src", "x"])
+    run([sys.executable, str(ROOT / "tools" / "strata_pack.py"), "--src", "x"])
 def isolated_step():
     run([sys.executable, "-I", "-B", str(ROOT / "tools" / "mtp_fetch.py")])
 def module_step():

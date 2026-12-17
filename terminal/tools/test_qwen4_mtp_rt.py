@@ -1,8 +1,10 @@
-"""tools/test_qwen4_mtp_rt.py - unit tests for Qwen4-35B-A3B MTP runtime packing."""
+"""tools/test_qwen4_mtp_rt.py - Qwen4-35B-A3B MTP runtime packing by bin/strata-prepare qwen4-mtp-rt."""
 from __future__ import annotations
 
 import json
+import re
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -12,10 +14,31 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent))
 from _paths import gguf_lib  # noqa: E402
 gguf = gguf_lib()
 import strata_quants as quants  # noqa: E402
-import qwen4_mtp_rt as MTP_RT  # noqa: E402
+from strata_control import native_helpers  # noqa: E402
+
+Q8_0_ID, IQ4_NL_ID = 8, 20
+
+
+def build(source: str, path: Path, out: Path, experts: str) -> subprocess.CompletedProcess:
+    """bin/strata-prepare qwen4-mtp-rt on `path` (`source` is gguf or safetensors)."""
+    return subprocess.run([str(native_helpers.program("prepare")), "qwen4-mtp-rt", f"--{source}", str(path), "--out", str(out),
+                           "--experts", experts], capture_output=True, text=True)
+
+
+def made(run: subprocess.CompletedProcess, out: Path) -> dict:
+    """What the runtime holds: the closing line's figures and experts.txt."""
+    assert run.returncode == 0, run.stderr
+    m = re.fullmatch(r"wrote .*: (\S+) -> experts\.bin (\d+) B \[(.*)\], dense\.bin (\d+) B \((\d+) tensors\)\n", run.stdout)
+    assert m, run.stdout
+    info = {"source": m[1], "experts_bytes": int(m[2]), "experts_desc": m[3], "dense_bytes": int(m[4]), "dense_tensors": int(m[5])}
+    for line in (out / "experts.txt").read_text(encoding="utf-8").splitlines()[1:]:
+        key, value = line.split()
+        info[key] = int(value)
+    return info
 
 
 # Small valid qwen4exp geometry divisible by 32 (Q8_0 / IQ4_NL / Q4_0 block size)
@@ -186,11 +209,11 @@ class Qwen4MtpRtTest(unittest.TestCase):
             out = Path(td) / "rt-native"
             refs = write_synthetic_qwen4_mtp(src)
 
-            info = MTP_RT.build_mtp_rt(src, out, experts_fmt="native")
-            self.assertEqual(info["trunk"], TRUNK)
+            info = made(build("gguf", src, out, "native"), out)
+            self.assertEqual(info["source"], f"blk.{TRUNK}")
             self.assertEqual(info["dense_tensors"], 26)
-            self.assertEqual(info["gu_type"], MTP_RT.Q8_0_ID)
-            self.assertEqual(info["d_type"], MTP_RT.Q8_0_ID)
+            self.assertEqual(info["gu_type"], Q8_0_ID)
+            self.assertEqual(info["d_type"], Q8_0_ID)
 
             idx = self._parse_dense_txt(out / "dense.txt")
             blob = (out / "dense.bin").read_bytes()
@@ -243,9 +266,9 @@ class Qwen4MtpRtTest(unittest.TestCase):
             out = Path(td) / "rt-iq4nl"
             write_synthetic_qwen4_mtp(src)
 
-            info = MTP_RT.build_mtp_rt(src, out, experts_fmt="iq4_nl")
-            self.assertEqual(info["gu_type"], MTP_RT.IQ4_NL_ID)
-            self.assertEqual(info["d_type"], MTP_RT.IQ4_NL_ID)
+            info = made(build("gguf", src, out, "iq4_nl"), out)
+            self.assertEqual(info["gu_type"], IQ4_NL_ID)
+            self.assertEqual(info["d_type"], IQ4_NL_ID)
             gu_row = (N // 32) * 18
             d_row = (FF // 32) * 18
             expected_blob = 2 * FF * gu_row + N * d_row
@@ -253,7 +276,7 @@ class Qwen4MtpRtTest(unittest.TestCase):
             self.assertEqual((out / "experts.bin").stat().st_size, NE * expected_blob)
             meta_txt = (out / "experts.txt").read_text(encoding="utf-8")
             self.assertIn("format native\n", meta_txt)
-            self.assertIn(f"gu_type {MTP_RT.IQ4_NL_ID}\n", meta_txt)
+            self.assertIn(f"gu_type {IQ4_NL_ID}\n", meta_txt)
             self.assertIn(f"n_expert {NE}\n", meta_txt)
             self.assertIn(f"n_embd {N}\n", meta_txt)
             self.assertIn(f"n_ff {FF}\n", meta_txt)
@@ -266,13 +289,15 @@ class Qwen4MtpRtTest(unittest.TestCase):
             out = Path(td) / "rt-sf-q8"
             refs = _write_synthetic_qwen4_safetensors(src)
 
-            with self.assertRaises(ValueError):
-                MTP_RT.build_mtp_rt_from_safetensors(src, out, experts_fmt="native")
+            refused = build("safetensors", src, out, "native")
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn("--experts native is only supported for GGUF inputs", refused.stderr)
 
-            info = MTP_RT.build_mtp_rt_from_safetensors(src, out, experts_fmt="q8_0")
+            info = made(build("safetensors", src, out, "q8_0"), out)
+            self.assertEqual(info["source"], "mtp.safetensors")
             self.assertEqual(info["dense_tensors"], 29)
-            self.assertEqual(info["gu_type"], MTP_RT.Q8_0_ID)
-            self.assertEqual(info["d_type"], MTP_RT.Q8_0_ID)
+            self.assertEqual(info["gu_type"], Q8_0_ID)
+            self.assertEqual(info["d_type"], Q8_0_ID)
 
             idx = self._parse_dense_txt(out / "dense.txt")
             blob = (out / "dense.bin").read_bytes()

@@ -1,11 +1,15 @@
+mod encode;
 mod files;
 mod mtp;
+mod mtp_pack;
 mod nvfp4;
 mod pack;
 mod pack_index;
 mod parent;
 mod quants;
 mod qwen4;
+mod qwen4_mtp;
+mod runtime;
 mod tokenizer;
 
 use std::fs::File;
@@ -62,14 +66,52 @@ enum Command {
         #[arg(long)]
         out: PathBuf,
     },
+    /// The draft layer's GGUF from its `mtp.*` tensors fetched by tools/mtp_fetch.py: the routed experts quantized, the rest kept.
+    MtpPack {
+        /// The folder tools/mtp_fetch.py fetched into.
+        #[arg(long)]
+        src: PathBuf,
+        /// The format of the routed experts.
+        #[arg(long, value_enum, default_value = "q2_0")]
+        experts: mtp_pack::Format,
+        /// The GGUF to write.
+        #[arg(long)]
+        out: PathBuf,
+        /// Experts per tensor used for the error report.
+        #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u64).range(1..))]
+        check_experts: u64,
+    },
     /// The draft layer's runtime folder (experts.bin, dense.bin, dense.txt) from the packed MTP GGUF.
     MtpRt {
-        /// The packed MTP GGUF (tools/mtp_pack.py).
+        /// The packed MTP GGUF (strata-prepare mtp-pack).
         #[arg(long)]
         gguf: PathBuf,
         /// The runtime folder.
         #[arg(long)]
         out: PathBuf,
+    },
+    /// The draft layer's runtime folder from a Qwen4 MTP block: `blk.<trunk>` of a qwen4exp GGUF (the MTP sidecar, or shard 1 of a
+    /// model that carries it), or a Hugging Face MTP head in safetensors.
+    Qwen4MtpRt {
+        /// The qwen4exp GGUF.
+        #[arg(
+            long,
+            required_unless_present = "safetensors",
+            conflicts_with = "safetensors"
+        )]
+        gguf: Option<PathBuf>,
+        /// The MTP head in safetensors (CodeMTP's mtp-coding-head.safetensors).
+        #[arg(long)]
+        safetensors: Option<PathBuf>,
+        /// The runtime folder.
+        #[arg(long)]
+        out: PathBuf,
+        /// The format of the routed experts in experts.bin.
+        #[arg(long, value_enum, default_value = "iq4_nl")]
+        experts: qwen4_mtp::Experts,
+        /// Added to every RMSNorm weight of a safetensors head, whose norms are stored zero-centred.
+        #[arg(long, default_value_t = 1.0, allow_negative_numbers = true)]
+        norm_offset: f64,
     },
     /// The flat index of a canonical pack's dense tensors (its manifest.json) for the engine's loader.
     PackIndex {
@@ -202,8 +244,27 @@ fn main() -> ExitCode {
                 )
             })
         }
+        Command::MtpPack {
+            src,
+            experts,
+            out,
+            check_experts,
+        } => mtp_pack::pack(&src, experts, &out, check_experts),
         Command::MtpRt { gguf, out } => mtp::runtime(&gguf, &out),
         Command::PackIndex { pack, out } => pack_index::index(&pack, out),
+        Command::Qwen4MtpRt {
+            gguf,
+            safetensors,
+            out,
+            experts,
+            norm_offset,
+        } => qwen4_mtp::runtime(
+            gguf.as_deref(),
+            safetensors.as_deref(),
+            &out,
+            experts,
+            norm_offset,
+        ),
         Command::Tokenizer { gguf, out } => Gguf::read(&gguf)
             .map_err(|why| Failure(format!("{}: {why}", gguf.display())))
             .and_then(|file| tokenizer::extract(&file, &out))

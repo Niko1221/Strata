@@ -10829,7 +10829,8 @@ def qwen4_gguf_tool(what: str, build: str | None = None, *args) -> list[str]:
 
 def prepare_command(command: str, *args) -> list[str]:
     """The argv of a command of bin/strata-prepare (terminal/crates/strata-prepare): `iq-pack` writes a model's native pack, `tokenizer` its
-    tokenizer/ folder (both what the engine reads beside the GGUF), `pack-index` the index of a canonical pack, `mtp-rt` the draft layer's runtime."""
+    tokenizer/ folder (both what the engine reads beside the GGUF), `pack-index` the index of a canonical pack, `mtp-pack` the draft layer's GGUF
+    from its fetched tensors, `mtp-rt` and `qwen4-mtp-rt` the draft layer's runtime."""
     return [str(native_helpers.program("prepare")), command, *args]
 
 
@@ -10900,7 +10901,7 @@ def qwen4_mtp_repos(probe: bool = True) -> list:
 
 def qwen4_gguf_mtp_rt(folder: Path, build: str | None = None) -> Path | None:
     """The drafter of the UD-Q4_K_XL build, built at install the BF16 way (#7779): tools/mtp_fetch.py fetches only the `mtp.*` tensors of the PINNED Qwen revision by range requests (resumable, public Hugging Face),
-    tools/mtp_pack.py packs them with q8_0 experts, bin/strata-prepare mtp-rt makes the runtime folder <folder>/mtp-rt (923 MiB).  An existing runtime is reused when it was built from the pinned revision's weights (strata_control/drafter_source.py:
+    bin/strata-prepare mtp-pack packs them with q8_0 experts and mtp-rt makes the runtime folder <folder>/mtp-rt (923 MiB).  An existing runtime is reused when it was built from the pinned revision's weights (strata_control/drafter_source.py:
     Qwen replaced the draft layer on 2026-12-07; a runtime of the earlier weights is made again ONCE, into mtp-rt.new, and put in place only when whole, so a rebuild that fails leaves the old, working one).  Any step that fails or whose
     tool this Strata does not have gives one warning and None (a first build) or the old runtime (a rebuild): MTP is off or old for this build, the install goes on (MTP is optional and never stops it)."""
     build = build or qwen4_family.GGUF_BUILD
@@ -10911,10 +10912,9 @@ def qwen4_gguf_mtp_rt(folder: Path, build: str | None = None) -> Path | None:
     if have in ("current", "own"):
         return rt
     older = have == "old"
-    fetch, pack = (ROOT / t for t in qwen4_family.GGUF_MTP_CHAIN)
-    missing = [t for t, p in zip(qwen4_family.GGUF_MTP_CHAIN, (fetch, pack)) if not p.is_file()]
-    if missing:
-        warn(f"the tool that prepares the draft layer ({missing[0]}) is not in this Strata yet: " + ("the earlier draft layer is used" if older else "MTP is off for this build"))
+    fetch = ROOT / qwen4_family.GGUF_MTP_FETCH
+    if not fetch.is_file():
+        warn(f"the tool that prepares the draft layer ({qwen4_family.GGUF_MTP_FETCH}) is not in this Strata yet: " + ("the earlier draft layer is used" if older else "MTP is off for this build"))
         return rt if older else None
     work = folder / qwen4_family.GGUF_MTP_WORKDIR
     packed = work / qwen4_family.GGUF_MTP_PACKED
@@ -10938,7 +10938,7 @@ def qwen4_gguf_mtp_rt(folder: Path, build: str | None = None) -> Path | None:
         return None
     repos = qwen4_mtp_repos()
     steps = (("fetching the draft layer's tensors", [sys.executable, str(fetch), "fetch", "--out", str(work), "--repo", repos[0]]),
-             ("packing the draft layer", [sys.executable, str(pack), "--src", str(work), "--experts", "q8_0", "--out", str(packed)]),
+             ("packing the draft layer", prepare_command("mtp-pack", "--src", str(work), "--experts", "q8_0", "--out", str(packed))),
              ("making the draft layer's runtime", prepare_command("mtp-rt", "--gguf", str(packed), "--out", str(out))))
     try:
         work.mkdir(parents=True, exist_ok=True)
@@ -11048,7 +11048,7 @@ def qwen4_gguf_upgrade_shard1(a, dst: Path, build: str | None, own: bool = False
 
 
 def qwen4_gguf_file_mtp_rt(folder: Path, build: str, shard1: Path, own: bool = False) -> Path | None:
-    """The drafter of a GSQ-RCO build (ISTA-DASLab's files): the MTP block blk.40 is inside shard 1 (Q4_K), so there is nothing to download: tools/qwen4_mtp_rt.py packs it as it is (`--experts native`, 576 MiB on
+    """The drafter of a GSQ-RCO build (ISTA-DASLab's files): the MTP block blk.40 is inside shard 1 (Q4_K), so there is nothing to download: bin/strata-prepare qwen4-mtp-rt packs it as it is (`--experts native`, 576 MiB on
     the card) into <folder>/mtp-rt-blk40, and the draft vocabulary is put beside it (refresh_draft_vocab, as for every other draft layer).  An existing runtime is reused when it was made from the pinned file (the new
     draft layer of 2026-12-07; strata_control/drafter_source.py): one made from the earlier file is made again once, beside the old one, and swapped in only when whole.  Any step that fails or whose tool this
     Strata does not have gives one warning and None (a first build) or the old runtime (a rebuild): MTP is off or old for this build, the install goes on (MTP is optional and never stops it)."""
@@ -11058,10 +11058,6 @@ def qwen4_gguf_file_mtp_rt(folder: Path, build: str, shard1: Path, own: bool = F
     have = drafter_source.state(rt, build)
     older = have == "old" and not own                                          # the person's own file: whatever it holds is what is used
     if have == "missing" or older:
-        tool = ROOT / qwen4_family.GGUF_MTP_FILE_TOOL
-        if not tool.is_file():
-            warn(f"the tool that prepares the draft layer ({qwen4_family.GGUF_MTP_FILE_TOOL}) is not in this Strata yet: " + ("the earlier draft layer is used" if older else "MTP is off for this build"))
-            return rt if older else None
         if not Path(shard1).is_file():
             warn("the draft layer is read from the model file, which is not there: " + ("the earlier one is used" if older else "MTP is off for this build"))
             return rt if older else None
@@ -11079,7 +11075,7 @@ def qwen4_gguf_file_mtp_rt(folder: Path, build: str, shard1: Path, own: bool = F
         try:
             say("  Updating the draft layer to Qwen's new version (made from the model file: nothing more to download) ..." if older else
                 "  making the draft layer's runtime from the model file (it is inside it, nothing to download) ...")
-            run([sys.executable, str(tool), "--gguf", str(shard1), "--out", str(out), "--experts", "native"])
+            run(prepare_command("qwen4-mtp-rt", "--gguf", str(shard1), "--out", str(out), "--experts", "native"))
         except (SystemExit, subprocess.SubprocessError, OSError) as e:      # the optional drafter never stops an install
             shutil.rmtree(out, ignore_errors=True)                           # what a stopped run left (our own output folder)
             if older:
@@ -13787,8 +13783,7 @@ def mac_control_setup(a) -> int:
         if fetch_mtp(mtp, env) is False:                   # offline: the model starts without the layer
             use_mtp = False
         else:
-            run([sys.executable, str(ROOT / "tools" / "mtp_pack.py"), "--src", str(mtp), "--experts", "q2_0",
-                 "--out", str(mtp / "mtp-q2_0.gguf")], env=env)
+            run(prepare_command("mtp-pack", "--src", str(mtp), "--experts", "q2_0", "--out", str(mtp / "mtp-q2_0.gguf")), env=env)
     if use_mtp:
         rt.mkdir(parents=True, exist_ok=True)          # the Metal engine reads mtp-q2_0.gguf beside it (no rt pack)
         refresh_draft_vocab(rt, a.draft_vocab or "cjk")
@@ -15094,8 +15089,7 @@ def main() -> int:
         say("  The MTP draft layer (speculative decoding, ~2x faster output) comes from the original Qwen checkpoint:")
         say("  only its ~5 GB of MTP tensors are downloaded.")
         if fetch_mtp(mtp, env) is not False:               # (False: offline, nothing to pack)
-            run([sys.executable, str(ROOT / "tools" / "mtp_pack.py"), "--src", str(mtp), "--experts", "q2_0",
-                 "--out", str(mtp / "mtp-q2_0.gguf")], env=env)
+            run(prepare_command("mtp-pack", "--src", str(mtp), "--experts", "q2_0", "--out", str(mtp / "mtp-q2_0.gguf")), env=env)
             run(prepare_command("mtp-rt", "--gguf", str(mtp / "mtp-q2_0.gguf"), "--out", str(rt)), env=env)
     # a setup run again without --draft-vocab keeps the subset this model's config chose before (cyrillic, fr, en)
     draft_vocab = a.draft_vocab or saved_draft_vocab(home() / f"strata-{tag.lower()}.json")

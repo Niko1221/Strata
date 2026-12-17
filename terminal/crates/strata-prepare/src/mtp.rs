@@ -1,16 +1,14 @@
-use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::fs;
 use std::path::Path;
 
-use half::f16;
 use strata_gguf::model::{Gguf, Tensor, block, type_name};
 
 use crate::Failure;
-use crate::files::{failed, read_range, remove, tidy, write_file};
+use crate::encode::{Rounding, q8_0};
+use crate::files::{failed, read_range, remove, tidy};
+use crate::quants::{BF16, F32, Q2_0, dequantize};
+use crate::runtime::{Dense, Sink, native_experts};
 
-const F32: u32 = 0;
-const BF16: u32 = 30;
-const Q2_0: u32 = 42;
 const GATE_UP: &str = "mtp.layers.0.mlp.experts.gate_up_proj";
 const DOWN: &str = "mtp.layers.0.mlp.experts.down_proj";
 /// The large projections the engine runs as Q8_0 (its multi-column MMVQ); the other matrices stay BF16.
@@ -26,23 +24,6 @@ const Q8: [&str; 10] = [
     "mlp.shared_expert.up_proj.weight",
     "mlp.shared_expert.down_proj.weight",
 ];
-const DENSE_ALIGN: u64 = 256;
-
-/// ggml's reference Q8_0 over rows of float32 values: 32-value blocks, an fp16 scale amax / 127, codes rounded half away from zero.
-fn q8_0(values: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(values.len() / 32 * 34);
-    for block in values.chunks_exact(32) {
-        let amax = block.iter().fold(0f32, |most, value| most.max(value.abs()));
-        let d = amax / 127.0;
-        let inverse = if d > 0.0 { 1.0 / d } else { 0.0 };
-        out.extend_from_slice(&f16::from_f32(d).to_bits().to_le_bytes());
-        out.extend(block.iter().map(|value| {
-            let v = value * inverse;
-            (v.signum() * (v.abs() + 0.5).floor()) as i8 as u8
-        }));
-    }
-    out
-}
 
 fn tensor<'a>(file: &'a Gguf, name: &str) -> Result<&'a Tensor, Failure> {
     file.tensors
@@ -99,11 +80,7 @@ pub fn runtime(gguf: &Path, out: &Path) -> Result<u8, Failure> {
     let shapes_hold =
         gate_up.dims == [hidden, 2 * width, experts] && down.dims == [width, hidden, experts];
     let shapes = format!("{:?}, {:?}", gate_up.dims, down.dims);
-    let manifest = out.join("experts.txt");
-    let mut writer = BufWriter::with_capacity(
-        8 << 20,
-        File::create(out.join("experts.bin")).map_err(|error| failed(&out, &error))?,
-    );
+    let mut sink = Sink::create(out.join("experts.bin"))?;
     let (written, described) = if gate_up.kind == Q2_0 && down.kind == Q2_0 {
         if !shapes_hold || !hidden.is_multiple_of(64) || !width.is_multiple_of(64) {
             return Err(Failure(format!("unexpected Q2_0 expert shapes {shapes}")));
@@ -115,11 +92,9 @@ pub fn runtime(gguf: &Path, out: &Path) -> Result<u8, Failure> {
                 hidden as usize,
                 width as usize,
             );
-            writer
-                .write_all(&blob)
-                .map_err(|error| failed(&out, &error))?;
+            sink.write(&blob)?;
         }
-        remove(&manifest)?;
+        remove(&out.join("experts.txt"))?;
         (
             experts * 3 * (hidden * width * 18 / 64),
             "q2_0 (s2)".to_owned(),
@@ -155,30 +130,13 @@ pub fn runtime(gguf: &Path, out: &Path) -> Result<u8, Failure> {
                 expert(gguf, down, at, experts)?,
             ]
             .concat();
-            writer
-                .write_all(&blob)
-                .map_err(|error| failed(&out, &error))?;
+            sink.write(&blob)?;
         }
-        write_file(
-            &manifest,
-            format!(
-                "format native\ngu_type {}\nd_type {}\nn_expert {experts}\nn_embd {hidden}\nn_ff {width}\nblob_bytes {blob}\n",
-                gate_up.kind, down.kind
-            )
-            .as_bytes(),
-        )?;
+        native_experts(&out, gate_up.kind, down.kind, experts, hidden, width, blob)?;
         (experts * blob, format!("native {}/{}", names.0, names.1))
     };
-    writer
-        .into_inner()
-        .map_err(|error| failed(&out, error.error()))?;
-    let dense = out.join("dense.bin");
-    let mut writer = BufWriter::with_capacity(
-        8 << 20,
-        File::create(&dense).map_err(|error| failed(&dense, &error))?,
-    );
-    let mut lines = Vec::new();
-    let mut at = 0u64;
+    sink.close()?;
+    let mut dense = Dense::create(&out)?;
     for tensor in file
         .tensors
         .iter()
@@ -208,13 +166,8 @@ pub fn runtime(gguf: &Path, out: &Path) -> Result<u8, Failure> {
                             tensor.name
                         )));
                     }
-                    let values: Vec<f32> = raw
-                        .chunks_exact(2)
-                        .map(|two| {
-                            f32::from_bits(u32::from(u16::from_le_bytes([two[0], two[1]])) << 16)
-                        })
-                        .collect();
-                    (q8_0(&values), "q8_0", rows, count / rows)
+                    let values = dequantize(BF16, &raw).map_err(Failure)?;
+                    (q8_0(&values, Rounding::AddHalf), "q8_0", rows, count / rows)
                 } else {
                     (raw, "bf16", rows, count / rows)
                 }
@@ -228,19 +181,9 @@ pub fn runtime(gguf: &Path, out: &Path) -> Result<u8, Failure> {
                 )));
             }
         };
-        let pad = at.next_multiple_of(DENSE_ALIGN) - at;
-        writer
-            .write_all(&vec![0; pad as usize])
-            .and_then(|()| writer.write_all(&bytes))
-            .map_err(|error| failed(&dense, &error))?;
-        at += pad;
-        lines.push(format!("{short} {kind} {rows} {cols} {at} {}", bytes.len()));
-        at += bytes.len() as u64;
+        dense.add(&short, kind, rows, cols, &bytes)?;
     }
-    writer
-        .into_inner()
-        .map_err(|error| failed(&dense, error.error()))?;
-    write_file(&out.join("dense.txt"), (lines.join("\n") + "\n").as_bytes())?;
+    let (at, lines) = dense.finish()?;
     println!(
         "experts.bin {written} B [{described}], dense.bin {at} B, {} tensors -> {}",
         lines.len(),
@@ -255,19 +198,6 @@ pub fn runtime(gguf: &Path, out: &Path) -> Result<u8, Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn q8_0_rounds_half_away_from_zero() {
-        let mut values = vec![0f32; 32];
-        values[0] = 127.0;
-        values[1] = -0.5;
-        values[2] = 0.5;
-        values[3] = 1.5;
-        let block = q8_0(&values);
-        assert_eq!(&block[..2], &f16::from_f32(1.0).to_bits().to_le_bytes());
-        assert_eq!(&block[2..6], &[127, 0xFF, 1, 2]);
-        assert_eq!(q8_0(&[0.0; 32])[2..], [0; 32]);
-    }
 
     #[test]
     fn s2_interleaves_gate_and_up_and_puts_the_codes_first() {

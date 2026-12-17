@@ -54,7 +54,7 @@ class ControlModeTests(unittest.TestCase):
 
     def test_only_this_python_running_a_bundled_tool_may_run(self):
         S = self.S
-        tool = ROOT / "tools" / "mtp_pack.py"
+        tool = ROOT / "tools" / "mtp_fetch.py"
         for refused in (
             [sys.executable, "-m", "pip", "install", "numpy"],
             ["pip", "install", "numpy"],
@@ -195,7 +195,7 @@ class ControlModeTests(unittest.TestCase):
             self.assertTrue((out / name).is_file(), name)
         self.assertIn("tools/strata_pack.py", record["files"])
         # every module setup.py's preparation steps run exists in the bundle
-        for tool in ("strata_pack", "strata_tokenizer", "mtp_fetch", "mtp_pack"):
+        for tool in ("strata_pack", "strata_tokenizer", "mtp_fetch"):
             self.assertTrue((out / "tools" / f"{tool}.py").is_file(), tool)
 
 

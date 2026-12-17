@@ -378,7 +378,7 @@ IQ1_M with the same values (opt-in, #8498; the shipped engine needs no flag).
 the uniform 40 x 256 expert profile.  Control does this at install for the builds `GSQ-RCO-IQ2_S`, `GSQ-RCO-IQ3_XXS` and `GSQ-RCO-IQ3_S` (and the abliterated versions below).
 
 **The draft layer is in the file.**  `blk.40` (Q4_K matrices, F32 norms, 0.49 GB) is the MTP block of the base model and is the same in all three files.
-Control packs it with `python terminal/tools/qwen4_mtp_rt.py --gguf <file> --out mtp-rt-blk40 --experts native` and copies `terminal/data/draft_vocab.bin`
+Control packs it with `terminal/bin/strata-prepare qwen4-mtp-rt --gguf <file> --out mtp-rt-blk40 --experts native` and copies `terminal/data/draft_vocab.bin`
 beside it: no sidecar download, about 0.5 GB on disk and 545 to 576 MiB of VRAM.  The start line is `--mtp mtp-rt-blk40 --spec 3 --spec-min-p 0.5`.
 
 **Measured** (R9700 32 GB, gfx1201, all 10,240 experts in VRAM, `--kv fp16`, `--spec 3`; community report

@@ -92,7 +92,7 @@ class UnslothDrafter(unittest.TestCase):
             self.assertEqual(DS.state(rt, UD), "old")
             calls = []
             self.assertEqual(self.go(folder, self.fake_run(calls)), rt)
-            self.assertEqual([c[0] for c in calls], ["mtp_fetch.py", "mtp_pack.py", "mtp-rt"])
+            self.assertEqual([c[0] for c in calls], ["mtp_fetch.py", "mtp-pack", "mtp-rt"])
             self.assertEqual(calls[0][1][calls[0][1].index("--repo") + 1], HF)               # the pinned new revision
             self.assertEqual((rt / "dense.bin").read_bytes(), b"NEW")
             self.assertEqual((rt / "draft_vocab.bin").read_bytes(), b"my subset")             # the person's subset is carried over
@@ -112,7 +112,7 @@ class UnslothDrafter(unittest.TestCase):
             self.assertEqual(out.name, "mtp-rt.new")
 
     def test_a_failed_rebuild_keeps_the_old_runtime_for_every_kind_of_failure(self):
-        for label, kw in (("offline", {"fetch_code": 5}), ("too slow", {"fetch_code": 6}), ("fetch crashed", {"fetch_code": 1}), ("pack failed", {"boom_at": "mtp_pack.py"}),
+        for label, kw in (("offline", {"fetch_code": 5}), ("too slow", {"fetch_code": 6}), ("fetch crashed", {"fetch_code": 1}), ("pack failed", {"boom_at": "mtp-pack"}),
                           ("runtime step failed", {"boom_at": "mtp-rt"})):
             with self.subTest(label), tempfile.TemporaryDirectory() as d:
                 folder = Path(d)
@@ -193,7 +193,7 @@ class GsqDrafter(unittest.TestCase):
         if tool == "gsq_mtp_patch.py":
             with mock.patch.object(mtp_fetch, "get", self.serve), mock.patch.object(G, "say", lambda *a: None):
                 return R(G.main(cmd[2:]))
-        out = Path(cmd[cmd.index("--out") + 1])                                    # qwen4_mtp_rt.py: reads the shard's draft layer
+        out = Path(cmd[cmd.index("--out") + 1])                                    # strata-prepare qwen4-mtp-rt: reads the shard's draft layer
         out.mkdir(parents=True, exist_ok=True)
         tail = Path(cmd[cmd.index("--gguf") + 1]).read_bytes()[Shard.OFFSET:]
         (out / "dense.bin").write_bytes(hashlib.sha256(tail).digest())              # "the runtime" is a function of the draft layer's bytes
@@ -223,7 +223,7 @@ class GsqDrafter(unittest.TestCase):
         self.assertEqual(hashlib.sha256(shard.read_bytes()).hexdigest(), Shard.NEW_SHA, "the whole file is the new one")
         self.assertTrue(self.ranges and all(s >= Shard.OFFSET for s, _e in self.ranges), self.ranges)
         self.assertEqual(sum(e - s + 1 for s, e in self.ranges), Shard.SIZE - Shard.OFFSET)     # 0.7 of 3.7 MB: here, 464 MiB of 13 to 16 GB
-        self.assertEqual(self.tools, ["gsq_mtp_patch.py", "qwen4_mtp_rt.py"])
+        self.assertEqual(self.tools, ["gsq_mtp_patch.py", "qwen4-mtp-rt"])
         self.assertEqual((rt / "dense.bin").read_bytes(), hashlib.sha256(Shard.NEW_TAIL).digest())
         self.assertEqual(DS.state(rt, GSQ), "current")
         self.assertEqual(shard.stat().st_mtime_ns, before, "the file keeps its time: the trunk view and the pack are not taken for out of date")
@@ -244,7 +244,7 @@ class GsqDrafter(unittest.TestCase):
         with a, b, c, mock.patch.object(setup, "run", self.fake_cmd), mock.patch.object(setup, "qwen4_gguf_urls", lambda role, build=None: ["https://huggingface.co/x/m.gguf"]):
             self.assertEqual(setup.refresh_stale_drafter(cfg), 0)
         self.assertEqual(shard.read_bytes(), Shard.OLD)
-        self.assertNotIn("qwen4_mtp_rt.py", self.tools, "no rebuild from the old file")
+        self.assertNotIn("qwen4-mtp-rt", self.tools, "no rebuild from the old file")
         self.assertEqual((rt / "dense.bin").read_bytes(), hashlib.sha256(Shard.OLD_TAIL).digest())
         self.assertEqual(prepared_files.source_state(trunk, shard, []), "same")
         self.assertEqual(DS.state(rt, GSQ), "old")
@@ -271,7 +271,7 @@ class GsqDrafter(unittest.TestCase):
         with a, b, c, mock.patch.object(setup, "run", self.fake_cmd):
             rt = setup.qwen4_gguf_file_mtp_rt(self.folder, GSQ, shard)
         self.assertEqual(DS.state(rt, GSQ), "current")
-        self.assertEqual(self.tools, ["qwen4_mtp_rt.py"])
+        self.assertEqual(self.tools, ["qwen4-mtp-rt"])
 
     def test_a_runtime_built_from_a_file_that_is_not_yet_the_pinned_one_is_made_again_later(self):
         shard = self.folder / Shard.NAME
@@ -285,7 +285,7 @@ class GsqDrafter(unittest.TestCase):
             setup.mark(shard, f"sha256 {Shard.NEW_SHA}")
             setup.qwen4_gguf_file_mtp_rt(self.folder, GSQ, shard)
         self.assertEqual(DS.state(rt, GSQ), "current")
-        self.assertEqual(self.tools, ["qwen4_mtp_rt.py", "qwen4_mtp_rt.py"])
+        self.assertEqual(self.tools, ["qwen4-mtp-rt", "qwen4-mtp-rt"])
 
 
 class Launcher(unittest.TestCase):
@@ -357,8 +357,7 @@ class EngineSeesNothingNew(unittest.TestCase):
         # the engine reads the same folder (dense.bin, experts.bin, draft_vocab.bin) made by the same tools; --mtp / --spec flags are the ones of 0.1.76
         a = F.gguf_engine_args("/t/trunk", "/t/s2", mtp_rt="/t/rt", backend="cuda")
         self.assertEqual(a[a.index("--mtp"):a.index("--mtp") + 6], ["--mtp", "/t/rt", "--spec", "3", "--spec-min-p", "0.5"])
-        self.assertEqual(F.GGUF_MTP_CHAIN, ("tools/mtp_fetch.py", "tools/mtp_pack.py"))
-        self.assertEqual(F.GGUF_MTP_FILE_TOOL, "tools/qwen4_mtp_rt.py")
+        self.assertEqual(F.GGUF_MTP_FETCH, "tools/mtp_fetch.py")
         self.assertEqual((F.GGUF_MTP_RT, F.GGUF_MTP_RT_FILE), ("mtp-rt", "mtp-rt-blk40"))
 
 

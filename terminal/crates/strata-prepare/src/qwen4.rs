@@ -5,13 +5,12 @@ use std::path::Path;
 use strata_gguf::GgufError;
 use strata_gguf::model::{Gguf, Meta, Output, Writer, block};
 
+use crate::quants::{IQ1_M, IQ1_S};
 use crate::{Failure, copy, shown};
 
 const ARCHITECTURE: &str = "qwen4exp";
 const PREFIX: &str = "qwen4exp.";
 const PLE: &str = "per_layer_token_embd.weight";
-const IQ1_S: u32 = 19;
-const IQ1_M: u32 = 29;
 const IQ1_S_BYTES: usize = 50;
 const IQ1_M_BYTES: usize = 56;
 const BLOCKS: usize = 1 << 16;

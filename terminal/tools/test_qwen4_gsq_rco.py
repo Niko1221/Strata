@@ -475,7 +475,7 @@ class Drafter(unittest.TestCase):
                 rt = setup.qwen4_gguf_file_mtp_rt(folder, "GSQ-RCO-IQ2_S", shard1)
             self.assertEqual(rt, folder / "mtp-rt-blk40")
             self.assertEqual(calls[0][2:], ["--gguf", str(shard1), "--out", str(rt), "--experts", "native"])
-            self.assertTrue(calls[0][1].replace("\\", "/").endswith("tools/qwen4_mtp_rt.py"))
+            self.assertEqual(calls[0][:2], [str(setup.native_helpers.program("prepare")), "qwen4-mtp-rt"])
             self.assertTrue((rt / "draft_vocab.bin").is_file())
             self.assertEqual(prepared_files.version_of(rt), 1)
             with mock.patch.object(setup, "run", side_effect=AssertionError("an existing runtime is reused")):
@@ -497,9 +497,7 @@ class Drafter(unittest.TestCase):
             with mock.patch.object(setup, "warn"):
                 self.assertIsNone(setup.qwen4_gguf_file_mtp_rt(folder, "GSQ-RCO-IQ3_XXS", folder / "missing.gguf"))
 
-    def test_the_tool_is_in_the_bundle_and_the_start_keeps_spec_3(self):
-        src = (HERE.parent.parent / "tools" / "packaging" / "package_terminal.py").read_text(encoding="utf-8")
-        self.assertIn('"qwen4_mtp_rt"', src)
+    def test_the_start_keeps_spec_3(self):
         args = F.gguf_engine_args("t.gguf", "ple.gguf", mtp_rt=Path("rt"), backend="cuda")
         self.assertEqual(args[args.index("--mtp"):args.index("--mtp") + 6], ["--mtp", "rt", "--spec", "3", "--spec-min-p", "0.5"])
 

@@ -19,7 +19,7 @@ Strata's engine needs. The converter already repacks ModelOpt NVFP4 experts into
     so the engine is pointed at ISTA-DASLab's IQ4_NL shard 2 with --ple-gguf. The PLE hash constants and the
     row width still come from this checkpoint and are written into the metadata.
 
-The MTP head is dropped here as llama.cpp does; tools/mtp_pack.py packs it separately.
+The MTP head is dropped here as llama.cpp does; bin/strata-prepare mtp-pack packs it separately.
 """
 from __future__ import annotations
 
@@ -127,7 +127,7 @@ def main() -> int:
                    "default_2d": "Q8_0", "experts": "NVFP4 (lossless repack) + per-expert F32 .scale"},
         "ple_table": {"written": False, "shards_dropped": len(dropped_ple),
                       "use": "--ple-gguf with an IQ4_NL per_layer_token_embd (ISTA-DASLab shard 2)"},
-        "mtp": "dropped here; pack with tools/mtp_pack.py",
+        "mtp": "dropped here; pack with strata-prepare mtp-pack",
         "seconds": round(took, 1),
     }
     if not a.dry_run:

@@ -1237,7 +1237,7 @@ GGUF_QUANTS = {
                   "shard1": ("Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf", 23_664_328_800, "e726deb276e49404c7f4c9f9b095755f658504fc7a2debd81c23f50be45f7d76")},
     # ISTA-DASLab's GSQ-RCO files (lane ISTA, 0.1.76; PR #8499's R9700 numbers: engine VRAM with all 10,240 experts 13.2 / 15.2 GiB without the drafter, +0.7 GiB with it).  Row keys the six UD rows do not have:
     #   repo / revision / remote  where shard 1 is (ISTA's repo, the file in its root); shard 2, the picture reader stay Unsloth's (same bytes: the Q8_0 table, mmproj-BF16)
-    #   mtp_in_file               the draft layer is blk.40 of shard 1 (tools/qwen4_mtp_rt.py --experts native), no download; mtp_bytes is its runtime on the card (576 MiB)
+    #   mtp_in_file               the draft layer is blk.40 of shard 1 (bin/strata-prepare qwen4-mtp-rt --experts native), no download; mtp_bytes is its runtime on the card (576 MiB)
     #   mtp_patch                 2026-12-07: ISTA-DASLab put Qwen's new draft layer into the files (revision 57c1c9fe; shard1 above is the NEW file).  The draft layer, blk.40, is the last stretch of shard 1, from "offset" to the end of the file, and nothing else changed:
     #                             a file downloaded before (SHA-256 "old_sha256") is brought to the new one by fetching only that stretch (tools/gsq_mtp_patch.py, setup.qwen4_gguf_upgrade_shard1), the whole file checked by its new SHA-256
     #   run_env                   run config "env" entries setup writes for this build only (gguf_run_env): STRATA_SPEC_COST=1 on the IQ2_S and IQ3_S rows (positive on both; mixed on IQ3_XXS: R9700 code -0.8%, 1K prompt -1.6%, 16K prompt -0.9%, so that row has none) (the cost-aware MTP window; serve/server.py applies the config's env over the process environment)
@@ -1340,7 +1340,7 @@ def gguf_ple_kind(build=None) -> str:
     """The PLE table type of a quant (a key of GGUF_PLE_SHARDS): IQ4_NL unless the row says otherwise."""
     return GGUF_QUANTS.get(build if build in GGUF_QUANTS else GGUF_BUILD, {}).get("ple", GGUF_DEFAULT_PLE)
 #: the files every quant shares, by role -> (local name, bytes, sha256).  Shard 2 (the PLE / n-gram table, IQ4_NL) is BYTE-IDENTICAL in all three quants: ONE local name and one download per folder (it keeps the
-#: name it always had, so an existing UD-Q4_K_XL install is already complete); the picture reader is one file at the repo root; `mtp` is Unsloth's optional sidecar (the drafter is built, see GGUF_MTP_CHAIN).
+#: name it always had, so an existing UD-Q4_K_XL install is already complete); the picture reader is one file at the repo root; `mtp` is Unsloth's optional sidecar (the drafter is built, see GGUF_MTP_FETCH).
 #: `shard1` here is the DEFAULT build's (the old single-build name; gguf_files(build) swaps in another quant's).
 GGUF_FILES = {
     "shard1": GGUF_QUANTS[GGUF_BUILD]["shard1"],
@@ -1355,13 +1355,12 @@ GGUF_INSTALL_EXTRA_GB = GGUF_QUANTS[GGUF_BUILD]["extra_gb"]
 GGUF_TRUNK_VIEW = "trunk40.gguf"                             # written by bin/strata-prepare qwen4-trunk beside the shards
 GGUF_MTP_RT = "mtp-rt"                                       # the drafter runtime the engine reads (built at install by the BF16 route below)
 #: THE drafter of the GGUF build (#7779's BF16 route, owner 2026-12-04): built at install from the public Qwen repo at the PINNED revision (HF_REVISION), only the `mtp.*` tensors by range requests (resumable, never
-#: R2): tools/mtp_fetch.py fetch -> tools/mtp_pack.py --experts q8_0 -> bin/strata-prepare mtp-rt -> <folder>/mtp-rt (923 MiB).  K of `--spec K` is 3 on every card (qwen4_fit.MTP_SPEC_DEFAULT).  Unsloth's 1.95 GB MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf is no longer downloaded.
+#: R2): tools/mtp_fetch.py fetch -> bin/strata-prepare mtp-pack --experts q8_0 -> bin/strata-prepare mtp-rt -> <folder>/mtp-rt (923 MiB).  K of `--spec K` is 3 on every card (qwen4_fit.MTP_SPEC_DEFAULT).  Unsloth's 1.95 GB MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf is no longer downloaded.
 MTP_REPO = "Qwen/Qwen4-35B-A3B"                              # the public repo (setup.py makes the URL: <host>/<repo>/resolve/<HF_REVISION>/)
-GGUF_MTP_CHAIN = ("tools/mtp_fetch.py", "tools/mtp_pack.py")            # then bin/strata-prepare mtp-rt
-#: the GSQ-RCO builds' drafter (GGUF_QUANTS[...]["mtp_in_file"]): blk.40 of shard 1, packed as it is (Q4_K, 576 MiB on the card): tools/qwen4_mtp_rt.py --gguf <shard 1> --out <folder>/mtp-rt-blk40 --experts native, then the
+GGUF_MTP_FETCH = "tools/mtp_fetch.py"                       # then bin/strata-prepare mtp-pack and mtp-rt
+#: the GSQ-RCO builds' drafter (GGUF_QUANTS[...]["mtp_in_file"]): blk.40 of shard 1, packed as it is (Q4_K, 576 MiB on the card): bin/strata-prepare qwen4-mtp-rt --gguf <shard 1> --out <folder>/mtp-rt-blk40 --experts native, then the
 #: draft vocabulary (setup.refresh_draft_vocab).  Its own folder name: the BF16-route runtime of the Unsloth builds (mtp-rt) is another drafter and stays what it is.
 GGUF_MTP_RT_FILE = "mtp-rt-blk40"
-GGUF_MTP_FILE_TOOL = "tools/qwen4_mtp_rt.py"
 GGUF_MTP_WORKDIR = "mtp-bf16"                                # the fetched tensors and the packed GGUF: temporary, removed once the runtime is built
 GGUF_MTP_PACKED = "mtp-q8_0.gguf"
 MTP_SPEC_CONFIG_KEY = "qwen4_mtp_spec"                       # the run config's K of `--spec K` (an int; setup and the launcher write it from the card, serve uses it, default 3)
@@ -1855,7 +1854,7 @@ def gguf_source(build=None, role="shard1") -> tuple[str, str]:
 
 
 def gguf_mtp_in_file(build=None) -> bool:
-    """Is the draft layer of this build the block blk.40 inside shard 1 (the GSQ-RCO files: tools/qwen4_mtp_rt.py --experts native, no download) and not the BF16 route (GGUF_MTP_CHAIN)?"""
+    """Is the draft layer of this build the block blk.40 inside shard 1 (the GSQ-RCO files: bin/strata-prepare qwen4-mtp-rt --experts native, no download) and not the BF16 route (GGUF_MTP_FETCH)?"""
     return bool(GGUF_QUANTS[_quant(build)].get("mtp_in_file"))
 
 
@@ -1921,7 +1920,7 @@ def build_of_gguf_file(path) -> str | None:
 
 def gguf_files_of(vision: bool = DEFAULT_VISION, mtp: bool = False, build=None) -> list[str]:
     """The file names of the GGUF build, in download order: shard 1, shard 2 (the PLE table), then the picture reader.  The drafter is NOT a download any more (it is built at install from the Qwen repo,
-    GGUF_MTP_CHAIN): `mtp=True` adds Unsloth's own 1.95 GB sidecar GGUF, an optional role kept defined for a person who wants that file."""
+    GGUF_MTP_FETCH): `mtp=True` adds Unsloth's own 1.95 GB sidecar GGUF, an optional role kept defined for a person who wants that file."""
     order = ["shard1", "shard2"] + (["mmproj"] if vision else []) + (["mtp"] if mtp else [])
     files = gguf_files(build)
     return [files[r][0] for r in order]

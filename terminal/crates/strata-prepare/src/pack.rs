@@ -10,17 +10,11 @@ use strata_helper::json::{dumps, general};
 
 use crate::files::{failed, file_name, read_json, read_range, remove, rename, tidy, write_file};
 use crate::nvfp4::Checkpoint;
-use crate::quants::{bf16, dequantize, from_bf16, to_f16};
+use crate::quants::{
+    BF16, F16, F32, IQ3_XXS, IQ4_XS, NVFP4, Q2_0, Q8_0, bf16, dequantize, from_bf16, to_f16,
+};
 use crate::{Failure, shown, tokenizer};
 
-const F32: u32 = 0;
-const F16: u32 = 1;
-const Q8_0: u32 = 8;
-const IQ3_XXS: u32 = 18;
-const IQ4_XS: u32 = 23;
-const BF16: u32 = 30;
-const NVFP4: u32 = 40;
-const Q2_0: u32 = 42;
 const ROLES: [&str; 3] = ["gate", "up", "down"];
 const ALIGN: u64 = 64;
 const NVFP4_TAIL: u64 = 16;

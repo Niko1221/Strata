@@ -837,7 +837,7 @@ def drafter_report(files: list[FileInfo]) -> dict:
             "block_indices": blks, "types": types, "general": general_report(md),
             "verdict": {"case": "-", "reading": "a separate MTP drafter file, not a model", "path": None, "backends": [], "blockers": [],
                         "warnings": [], "shape_fields_that_differ": [],
-                        "notes": ["drafter blocks %s of arch '%s': the Flash-Next drafter is packed by tools/mtp_pack.py (not checked here)" % (blks, _arch_of(md))]}}
+                        "notes": ["drafter blocks %s of arch '%s': the Flash-Next drafter is packed by strata-prepare mtp-pack (not checked here)" % (blks, _arch_of(md))]}}
 
 
 def _shard_published_apart(others: list[FileInfo], sc: int, total, names: dict) -> FileInfo | None:

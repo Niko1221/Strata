@@ -305,7 +305,7 @@ public:
     bool slot_copy(bool into_slot, int b, int64_t upto, bool kv_only, std::string& err);
     void activate(int set);
     void set_max_t(int t) { max_t_ = std::min(t, MAXT); }
-    // ---- the MTP draft layer (mtp.hpp's math on mac-kern's kernels; the MTP GGUF from tools/mtp_pack.py)
+    // ---- the MTP draft layer (mtp.hpp's math on mac-kern's kernels; the MTP GGUF from strata-prepare mtp-pack)
     bool mtp_load(const std::string& gguf, int max_t, std::string& err);
     bool mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err);
     bool mtp_draft(int T, const int32_t* tokens, int64_t p, int a, int max_steps, int32_t* drafts, float* probs,
@@ -4066,7 +4066,7 @@ std::string g_mtp_path;
 int g_mtp_max_t = 0;
 bool mtp_load(const std::string& rt_dir, int max_t, std::string& err) {
     (void) err;
-    // the MTP model in GGUF form (tools/mtp_pack.py) beside the rt directory: STRATA_METAL_MTP_GGUF, else
+    // the MTP model in GGUF form (strata-prepare mtp-pack) beside the rt directory: STRATA_METAL_MTP_GGUF, else
     // <rt>/../mtp-q2_0.gguf
     std::string path;
     if (const char* e = std::getenv("STRATA_METAL_MTP_GGUF")) path = e;

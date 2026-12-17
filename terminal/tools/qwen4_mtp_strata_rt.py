@@ -201,7 +201,7 @@ def build_mtp_strata_rt(
         add_bf16("hyper_connection_mixer.input_mix_weight_down.weight", "mtp.hyper_connection_mixer.input_mix_weight_down.weight", LR, HC_DIM)
         add_bf16("hyper_connection_mixer.input_mix_weight_up.weight", "mtp.hyper_connection_mixer.input_mix_weight_up.weight", HC_DIM, LR)
 
-        # Deterministic sorted tensor ordering (matches qwen4_mtp_rt.py)
+        # Deterministic sorted tensor ordering (matches strata-prepare qwen4-mtp-rt)
         entries.sort(key=lambda e: e[0])
 
         dense_buf = bytearray()

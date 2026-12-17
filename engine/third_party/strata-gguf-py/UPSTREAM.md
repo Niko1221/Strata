@@ -1,6 +1,6 @@
 # third_party/strata-gguf-py: gguf-py and llama.cpp's HF converter, frozen
 
-The model preparation tools (`mtp_pack.py`, `strata_tokenizer.py`, `embd_bf16_pack.py`, `nvfp4_local_pack.py`,
+The model preparation tools (`strata_tokenizer.py`, `embd_bf16_pack.py`, `nvfp4_local_pack.py`,
 `nvfp4_convert.py`, ...) read and write GGUF files with llama.cpp's `gguf-py` package, and the NVFP4-local preparation runs llama.cpp's own
 Hugging Face converter. This folder holds exactly those Python files, copied unchanged from llama.cpp, so setup, the Terminal and the tests need no
 llama.cpp download. Phase 2 of the own-stack plan replaces gguf-py with Strata's own reader/writer; the converter goes with the NVFP4-local tool.

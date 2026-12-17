@@ -208,7 +208,7 @@ def stage_recorder(S) -> None:
                 shard1 = folder / "shard-1.gguf"
                 shard1.write_bytes(b"x")
                 before = len(recorded)
-                in_file = qwen4_family.gguf_mtp_in_file(build)          # a GSQ-RCO build's draft layer is inside its model file: one step (tools/qwen4_mtp_rt.py), not the three of the BF16 chain
+                in_file = qwen4_family.gguf_mtp_in_file(build)          # a GSQ-RCO build's draft layer is inside its model file: one step (bin/strata-prepare qwen4-mtp-rt), not the three of the BF16 chain
                 drafter = (lambda: S.qwen4_gguf_file_mtp_rt(folder, build, shard1)) if in_file else (lambda: S.qwen4_gguf_mtp_rt(folder))
                 for what, fn in (("qwen4_gguf_mtp_rt", drafter), ("qwen4_gguf_prepare", lambda: S.qwen4_gguf_prepare(folder, shard1, folder / "pack", build))):
                     n0 = len(recorded)
@@ -263,7 +263,7 @@ def _mac_tools_in_a_control_folder(S, guard: Guard) -> None:
         root = Path(tmp) / "Control"
         for sub in ("tools", "metal/tools"):
             (root / sub).mkdir(parents=True)
-        names = {"metal/tools": ("metal_repack.py", "stream_experts.py"), "tools": ("mtp_fetch.py", "mtp_pack.py")}
+        names = {"metal/tools": ("metal_repack.py", "stream_experts.py"), "tools": ("mtp_fetch.py",)}
         for sub, files in names.items():
             for f in files:
                 (root / sub / f).write_text("# stand-in", encoding="utf-8")
@@ -273,7 +273,7 @@ def _mac_tools_in_a_control_folder(S, guard: Guard) -> None:
                 for f in files:
                     path = (tools_dir / f) if sub == "metal/tools" else (root / "tools" / f)
                     guard.check([sys.executable, str(path), "--check"], "recorder", " (a Control-shaped folder)")
-            for command in ("iq-pack", "tokenizer", "qwen4-trunk", "pack-index", "mtp-rt"):
+            for command in ("iq-pack", "tokenizer", "qwen4-trunk", "pack-index", "mtp-pack", "mtp-rt", "qwen4-mtp-rt"):
                 guard.check([str(S.native_helpers.program("prepare")), command, "--help"], "recorder", " (bin/strata-prepare)")
 
 

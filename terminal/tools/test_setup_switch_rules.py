@@ -413,7 +413,7 @@ class Rule6_NeverUnderARunningEngine(unittest.TestCase):
                 self.assertEqual(setup.refresh_stale_drafter(cfg), 0)
             self.assertEqual(shard.read_bytes(), D.Shard.OLD)
             self.assertNotIn("gsq_mtp_patch.py", t.tools)
-            self.assertNotIn("qwen4_mtp_rt.py", t.tools)
+            self.assertNotIn("qwen4-mtp-rt", t.tools)
             self.assertEqual(DS.state(rt, D.GSQ), "old")
         finally:
             t.doCleanups()

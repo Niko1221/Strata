@@ -2,7 +2,7 @@
 
 A model of another shape (Qwen4-35B-A3B: hidden 2048, expert width 512, 256 experts) once failed on the Flash-Next
 constants, so its BF16 MTP head could not become runtime files.  A tiny fake checkpoint of yet another shape (hidden
-128, width 64, 4 experts) goes through mtp_pack.py (Q8_0 and Q2_0 experts) and strata-prepare mtp-rt; the runtime
+128, width 64, 4 experts) goes through strata-prepare mtp-pack (Q8_0 and Q2_0 experts) and mtp-rt; the runtime
 files must describe and hold that shape.  No GPU, no download.
 
     python -m unittest tools.test_mtp_rt_shapes
@@ -20,7 +20,6 @@ from pathlib import Path
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
-TOOLS = ROOT / "tools"
 sys.path.insert(0, str(ROOT))
 from strata_control import native_helpers  # noqa: E402
 H, FF, NE = 128, 64, 4
@@ -56,7 +55,7 @@ class MtpRtShapes(unittest.TestCase):
     def pack_and_rt(self, experts: str, d: Path) -> Path:
         gguf = d / f"mtp-{experts}.gguf"
         rt = d / f"rt-{experts}"
-        run(sys.executable, str(TOOLS / "mtp_pack.py"), "--src", str(d), "--experts", experts, "--out", str(gguf))
+        run(str(native_helpers.program("prepare")), "mtp-pack", "--src", str(d), "--experts", experts, "--out", str(gguf))
         run(str(native_helpers.program("prepare")), "mtp-rt", "--gguf", str(gguf), "--out", str(rt))
         return rt
 

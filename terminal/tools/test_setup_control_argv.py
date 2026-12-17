@@ -52,11 +52,11 @@ class TheDrafterNeverStopsAnInstall(unittest.TestCase):
     def test_in_app_mode_the_three_steps_run_without_a_refusal(self):
         rt, calls, warnings = self.run_chain()
         self.assertEqual(len(calls), 3, calls)                                                  # fetch, pack, make: each one run() accepted
-        for argv in calls[:2]:
-            self.assertEqual(Path(argv[0]), Path(sys.executable))
-            self.assertEqual(Path(argv[1]).resolve().parent, (setup.ROOT / "tools").resolve(), argv)       # a bundled tool, not a flag
-        self.assertEqual(calls[2][0], str(setup.native_helpers.program("prepare")))                       # then this Strata's bin/strata-prepare
-        self.assertEqual([Path(a[1]).name for a in calls], ["mtp_fetch.py", "mtp_pack.py", "mtp-rt"])
+        self.assertEqual(Path(calls[0][0]), Path(sys.executable))
+        self.assertEqual(Path(calls[0][1]).resolve().parent, (setup.ROOT / "tools").resolve(), calls[0])   # a bundled tool, not a flag
+        for argv in calls[1:]:
+            self.assertEqual(argv[0], str(setup.native_helpers.program("prepare")))                     # then this Strata's bin/strata-prepare
+        self.assertEqual([Path(a[1]).name for a in calls], ["mtp_fetch.py", "mtp-pack", "mtp-rt"])
         self.assertIsNone(rt)                                                                    # nothing was written (the processes are mocked): MTP off, said once, the install goes on
         self.assertTrue(any("runtime was not written" in w for w in warnings), warnings)
 

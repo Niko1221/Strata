@@ -90,7 +90,7 @@ def describe(step: int | None, lines: list[str], download: dict | None = None) -
             return Words("verify", "The model files are on this computer; checking them")
         return Words("download", "Getting the model files")
     if step == 6:
-        marker = _last_matching(recent, "mtp-rt --gguf", "mtp_pack.py", "mtp_fetch.py", "mtp draft layer:", "strata_pack.py", "pack-index --pack",
+        marker = _last_matching(recent, "mtp-rt --gguf", "mtp-pack --src", "mtp_fetch.py", "mtp draft layer:", "strata_pack.py", "pack-index --pack",
                                 "tokenizer --gguf", "iq-pack --gguf", "nvfp4_local_pack.py", "converting the q2_0 experts",
                                 "writing the experts into one file", "of mtp tensors", "[ok] model prepared")
         low = (marker or "").lower()
@@ -100,7 +100,7 @@ def describe(step: int | None, lines: list[str], download: dict | None = None) -
             return Words("draft", "Preparing the draft layer")
         if "mtp_fetch.py" in low or "mtp draft layer:" in low or "of mtp tensors" in low:
             return Words("draft_download", "Downloading the draft layer (about 5 GB; it makes answers about twice as fast)")
-        if "mtp-rt --gguf" in low or "mtp_pack.py" in low:
+        if "mtp-rt --gguf" in low or "mtp-pack --src" in low:
             return Words("draft", "Preparing the draft layer")
         if "[ok] model prepared" in low or not marker:      # nothing is being prepared (the model is prepared, or step 6 has only begun) and no draft-layer step runs:
             return Words("verify", "The model files are on this computer; checking them")    # words that claim no preparation (0.2.14.1 check: no "(one time)" on every launch)

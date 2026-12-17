@@ -9,7 +9,7 @@ What it does, each step skipped when it is already done:
   3. installs the Python packages into .venv (cmake and ninja come from pip, just before step 4: no Homebrew, no sudo)
   4. builds the Metal engine from source: metal-cpp (Apple's headers) and the vendored ggml (third_party/strata-ggml)
   5. downloads the model (setup.py's downloader: resumable, the pinned revision)
-  6. prepares the model: the native pack (bin/strata-prepare iq-pack) and the MTP draft layer (tools/mtp_fetch.py, mtp_pack.py)
+  6. prepares the model: the native pack (bin/strata-prepare iq-pack) and the MTP draft layer (tools/mtp_fetch.py, bin/strata-prepare mtp-pack)
   7. writes strata-<model>.json and run-<model>.sh with the Metal defaults (--spec 2, the Q8_0 hyper-connection
      read) and starts the server (serve/server.py), the same as on a PC
 
@@ -581,8 +581,7 @@ def main(argv=None) -> int:
         S.say("  MTP tensors are downloaded.")
         S.run([sys.executable, str(ROOT.parent / "terminal" / "tools" / "mtp_fetch.py"), "fetch", "--out", str(mtp)],
               env={**env, "STRATA_SOURCE": S.model_source()})
-        S.run([sys.executable, str(ROOT.parent / "terminal" / "tools" / "mtp_pack.py"), "--src", str(mtp), "--experts", "q2_0",
-               "--out", str(mtp / "mtp-q2_0.gguf")], env=env)
+        S.run(S.prepare_command("mtp-pack", "--src", str(mtp), "--experts", "q2_0", "--out", str(mtp / "mtp-q2_0.gguf")), env=env)
     if use_mtp:
         rt.mkdir(parents=True, exist_ok=True)          # the Metal engine reads mtp-q2_0.gguf beside it (no rt pack)
         S.refresh_draft_vocab(rt, a.draft_vocab or "cjk")

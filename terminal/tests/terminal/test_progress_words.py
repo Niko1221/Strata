@@ -95,7 +95,7 @@ class StepWords(unittest.TestCase):
         self.assertEqual(phase, "draft_download")
         self.assertIn("Downloading the draft layer", label)
         # the download is over: the numbers it printed are stale, the next tool is running
-        p, label, phase = prog(HEAD + STEP5 + STEP6 + fetch + ["  MTP draft layer:   5.21 / 5.21 GB (100%)", "  > python tools/mtp_pack.py --src z"])
+        p, label, phase = prog(HEAD + STEP5 + STEP6 + fetch + ["  MTP draft layer:   5.21 / 5.21 GB (100%)", "  > /x/bin/strata-prepare mtp-pack --src z"])
         self.assertEqual((label, phase), ("Preparing the draft layer", "draft"))
         p, label, phase = prog(HEAD + STEP5 + STEP6 + fetch + ["  > /x/bin/strata-prepare mtp-rt --gguf g --out rt"])
         self.assertEqual(phase, "draft")
