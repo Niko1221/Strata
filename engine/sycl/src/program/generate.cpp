@@ -4776,7 +4776,12 @@ int main(int argc, char **argv) try {
         const strata::core::OnDevice on_mtp(last_st ? last_st->dev : -1);
         // --pipeline-windows 2: 8 rows (the chain runs on past the window in flight: its drafts, its bonus token and
         // the next window's drafts), and the round/step graphs carry the forcing kernel
-        const int mtp_t = o.pipeline_windows >= 2 ? strata::kernels::kVerifyNarrowT : o.spec;
+        // The drafter's graphs, scratch and hyper-connection argument arrays are built for at most kVerifyNarrowT rows
+        // (as on CUDA): a wider window (STRATA_KQP_B70=1 lengthens the lookup windows to 11 rows) is caught up by
+        // MtpDrafter::draft_long.  Loaded with o.spec rows, an 11-row drafter overran the 8-entry argument arrays on
+        // its first graph capture (the engine ended with "fused_gr_read_multi: invalid arguments").
+        const int mtp_t = o.pipeline_windows >= 2 ? strata::kernels::kVerifyNarrowT
+                                                  : std::min(o.spec, (int) strata::kernels::kVerifyNarrowT);
         if (o.pipeline_windows >= 2) mtp.set_force_capture(true);
         if (!o.mtp.empty() && !mtp.load(o.mtp, draft_geometry, last_st ? last_st->ss : ss, mtp_t, err, o.mtp_window)) { std::fprintf(stderr, "strata generate: %s%s\n", err.c_str(), vram_free_note().c_str()); return 1; }
         mtp.set_ple_session(&ss);
@@ -4788,7 +4793,7 @@ int main(int argc, char **argv) try {
                 // LAST stage's slot-b session (bslot_ss.back(): stage 0's on one GPU): it borrows that session's context
                 // length and RoPE table, which are on that device.  Its PLE history is the first stage's slot session: PLE
                 // runs on the first stage, as for the solo drafter (`mtp.set_ple_session(&ss)` above).  (port of 48f2c47d)
-                if (!d->load(o.mtp, draft_geometry, *bslot_ss.back()[(size_t) b], o.spec, err, b70_mtp_win, &mtp)) {
+                if (!d->load(o.mtp, draft_geometry, *bslot_ss.back()[(size_t) b], std::min(o.spec, (int) strata::kernels::kVerifyNarrowT), err, b70_mtp_win, &mtp)) {
                     std::fprintf(stderr, "strata generate: batch MTP slot %d: %s%s\n", b, err.c_str(),
                                  vram_free_note().c_str());
                     return 1;
@@ -14071,7 +14076,7 @@ int main(int argc, char **argv) try {
                     if (ctx_timing) std::fprintf(stderr, "strata serve: DFlash2: the request-end context update (%d rows) took %.1f ms\n", a + 1, std::chrono::duration<double, std::milli>(Clock::now() - tctx).count());
                 }
                 const bool drafted = !draft_on || eos || produced_n >= max_new ||
-                                     (use_df2 ? (defer_df2(a) || draft_df2(a)) : mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p));
+                                     (use_df2 ? (defer_df2(a) || draft_df2(a)) : mtp.draft_long(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p));
                 draft_trace.finish();
                 {
                     const Clock::time_point tw3 = Clock::now();
@@ -15460,7 +15465,7 @@ int main(int argc, char **argv) try {
                 break;
             }
             const bool drafted = !draft_on || (int64_t) produced.size() >= max_new ||
-                                 (use_df2 ? (defer_df2(a) || draft_df2(a)) : mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) o.spec_min_p));
+                                 (use_df2 ? (defer_df2(a) || draft_df2(a)) : mtp.draft_long(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) o.spec_min_p));
             if (adapt_thr.joinable()) adapt_thr.join();
             if (!adapt_ok) return 1;
             if (!drafted) {
