@@ -4,7 +4,7 @@
 
 #include <cstring>
 
-#if defined(__AVX2__) && defined(__FMA__)
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
 #include <immintrin.h>
 #endif
 
@@ -18,7 +18,7 @@ static inline float e8m0_to_f32_avx2(uint8_t e) noexcept {
     return v;
 }
 
-#if defined(__AVX2__) && defined(__FMA__)
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
 static inline float hsum256_ps_avx2(__m256 v) noexcept {
     __m128 h = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
     __m128 s = _mm_add_ps(h, _mm_movehdup_ps(h));
@@ -30,7 +30,7 @@ static inline float hsum256_ps_avx2(__m256 v) noexcept {
 float nc_mxfp4_dot_f32_avx2_impl(const uint8_t* packed_row, const uint8_t* scale_row,
                                  const float* x, int K) noexcept {
     const int n_blocks = K >> 5;
-#if defined(__AVX2__) && defined(__FMA__)
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
     const __m128i lut_2x = _mm_setr_epi8(
         0, 1, 2, 3, 4, 6, 8, 12,
         0, -1, -2, -3, -4, -6, -8, -12);
@@ -63,7 +63,7 @@ float nc_mxfp4_dot_f32_avx2_impl(const uint8_t* packed_row, const uint8_t* scale
 void nc_mxfp4_gemv_4rows_avx2_impl(const uint8_t* packed_base, size_t packed_stride,
                                    const uint8_t* scale_base,  size_t scale_stride,
                                    const float* x, int K, float out4[4]) noexcept {
-#if defined(__AVX2__) && defined(__FMA__)
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
     const int n_blocks = K >> 5;
     const __m128i lut_2x = _mm_setr_epi8(
         0, 1, 2, 3, 4, 6, 8, 12,
@@ -105,7 +105,7 @@ void nc_mxfp4_gemv_4rows_avx2_impl(const uint8_t* packed_base, size_t packed_str
 
 void nc_mxfp4_row_multi_tok_avx2_impl(const uint8_t* packed_row, const uint8_t* scale_row,
                                       const float* const* x_ptrs, int cnt, int K, float* out_m) noexcept {
-#if defined(__AVX2__) && defined(__FMA__)
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
     const int n_blocks = K >> 5;
     const __m128i lut_2x = _mm_setr_epi8(
         0, 1, 2, 3, 4, 6, 8, 12,
