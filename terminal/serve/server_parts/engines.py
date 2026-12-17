@@ -875,13 +875,16 @@ def parallel_args(cfg: dict, args: list[str], *, components=None, ram_gb: float 
         return []
     # (on a layer split the pipelined groups each hold up to 8 slots - 16 in a HIP engine with wide windows - so more than 8 is
     # not a limit there: the engine says how many slots it runs, INFO batch_slots)
-    batch, _slots, line = parallel_plan(cfg, args, n)
+    batch, _slots, line = parallel_plan(cfg, args, n, components=components, ram_gb=ram_gb, platform_name=platform_name)
     if line:
         print(line, flush=True)
+    if batch <= 1:
+        return []                                            # one request at a time: no slots (a Mac whose memory holds one)
     return ["--batch", str(batch)]
 
 
-def parallel_plan(cfg: dict, args: list[str], n: int) -> tuple[int, int, str]:
+def parallel_plan(cfg: dict, args: list[str], n: int, *, components=None, ram_gb: float | None = None,
+                  platform_name: str | None = None) -> tuple[int, int, str]:
     """(--batch value, the requests the engine runs together, the one line that says it is fewer than asked or "") for "parallel" n of a start (n >= 2) on the generic --batch path.
     One rule for the server's own line (parallel_args) and the Terminal's launch notice (strata_cli/launch/settings.py qwen4_parallel_notices), so the number a person reads is the
     number of slot sessions the engine makes: the Control's KQP default (its VRAM cap: 32 / 64), the person's STRATA_KQP_PARALLEL (64), a wide-window package (16), else PARALLEL_MAX (8);
@@ -895,17 +898,16 @@ def parallel_plan(cfg: dict, args: list[str], n: int) -> tuple[int, int, str]:
         waved = "--batch-mtp" in args or os.environ.get("STRATA_BATCH_MTP", "0") not in ("", "0")      # per-chat MTP waves more requests through the window: the old line says nothing then either
         waved = waved or kqp_metal_switch_on(cfg, components=components, platform_name=platform_name)   # the switch is on: the wide window runs up to 64 (the RAM cap is the limit)
         limit = mac_cap if waved else min(mac_cap, eff_max)                                         # the engine's own window runs eff_max rows at most (the cap alone never lifts it)
+        line = ""
         if n > limit:                                        # (it only lowers the count; ONE line, naming the lower of the two)
             if mac_cap < eff_max or waved:
-                print(f'[strata] "parallel": {n} - this Mac\'s memory holds about {mac_cap} requests together with this model (70 % of it); it will use '
-                      f"{limit}", flush=True)
+                line = (f'[strata] "parallel": {n} - this Mac\'s memory holds about {mac_cap} requests together with this model (70 % of it); it will use '
+                        f"{limit}")
             else:
-                print(f'[strata] "parallel": {n} - the engine runs at most {eff_max} requests together; it will use '
-                      f"{eff_max}", flush=True)
+                line = (f'[strata] "parallel": {n} - the engine runs at most {eff_max} requests together; it will use '
+                        f"{eff_max}")
             n = limit
-        if n <= 1:
-            return []                                        # one request at a time: no slots
-        return ["--batch", str(n)]
+        return n, n, line                                    # (n <= 1: parallel_args passes no --batch)
     default_cap, default_batch, default_line = kqp_default.capped_batch(cfg, args, n, env=have)     # 0.2.34 X4: the Control's own KQP default (a card, an engine and a package that have it; the person set nothing)
     if default_cap:
         return default_batch, default_batch, default_line                                           # "parallel" above the VRAM guard of the window graphs: fewer requests, said once
