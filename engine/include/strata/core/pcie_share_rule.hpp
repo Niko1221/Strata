@@ -9,6 +9,8 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "strata/kernels/gfx_arch.hpp"
+
 namespace strata {
 
 /// The shipped ceiling and the 0.95 of the rule that follows the pool.
@@ -46,18 +48,41 @@ inline bool pcie_k_rule_default(bool discrete, bool v026, const char* env) {
 
 /// PcieAuto on a HIP part outside gfx12 (gfx12 has it through the decode defaults).  `env` is STRATA_PCIE_FRAC_DEFAULT (nullptr unset): "auto"
 /// turns it on for any HIP part; any other value (for example "old", which the caller also reads to keep the start-up rule) leaves it off.
-/// Unset: on for a discrete gfx103x card (RX 6000), off for every other part, for an integrated GPU (gfx1035 / gfx1036 APUs share the host's RAM)
-/// and under the master switch 026.  Measured on 0.2.13, unset against auto, ten interleaved pairs each (#4007): RX 6900 XT on Windows decode
-/// +13.3% at 32K / +15.1% at 4K (10/10), on Linux +1.0% / +4.9% (10/10); RX 6700 XT (gfx1031, Linux) +3.4% / +4.9% (10/10, 9/10); prompts unchanged.
+/// Unset: on for discrete gfx103x (RX 6000) and discrete RDNA3 (gfx1100 / gfx1101 / gfx1102: RX 7000 / W7000), off for every other part,
+/// for an integrated GPU (gfx1035 / gfx1036 / gfx1103 / gfx115x APUs share the host's RAM) and under the master switch 026.
 inline bool pcie_auto_hip_default(const char* gcn_arch, bool discrete, bool v026, const char* env) {
     if (env != nullptr && env[0] != 0) return std::strcmp(env, "auto") == 0;
-    return discrete && !v026 && gcn_arch != nullptr && std::strncmp(gcn_arch, "gfx103", 6) == 0;
+    return discrete && !v026 && gcn_arch != nullptr &&
+           (std::strncmp(gcn_arch, "gfx103", 6) == 0 || strata::kernels::gfx_arch_is_discrete_rdna3(gcn_arch));
 }
 
 /// The ceiling.  STRATA_PCIE_SHARE_MAX (nullptr unset) wins (clamped 0.10..1.0); unset: 0.95 on a discrete card, 0.60 otherwise.
 inline double pcie_share_ceiling(bool discrete, bool v026, const char* env) {
     if (env != nullptr && env[0] != 0) return std::min(1.0, std::max(0.10, std::atof(env)));
     return discrete && !v026 ? kPcieCeilingFollow : kPcieCeilingShipped;
+}
+
+/// Opt-in STRATA_PCIE_FAST_LINK=1: on a discrete GPU with a fast PCIe link (>= 20 GB/s H2D),
+/// allow PcieAuto and the start-up rule to jump to pcie_frac = 1.0 (0 CPU experts) instead of
+/// stopping at kPcieCeilingFollow (0.95) or splitting misses across the CPU pool (which pays a
+/// per-layer CPU barrier/dispatch stall on partial-VRAM MoE packs like IQ3_S and UD-Q4_K_XL).
+/// Slow links (e.g. PCIe x4/x2 < 20 GB/s), integrated GPUs, and STRATA_DEFAULTS=026 stay unchanged.
+inline constexpr double kPcieFastLinkMinGbps = 20.0;
+inline constexpr double kPcieFastLinkRatio   = 0.75;
+
+inline bool pcie_fast_link_on(bool discrete, bool v026, const char* env) {
+    return discrete && !v026 && env != nullptr && env[0] != 0 && std::atoi(env) != 0;
+}
+
+inline double pcie_share_for_fast(double link, double r, double ceiling, bool k_rule, bool fast_link) {
+    if (fast_link && link >= kPcieFastLinkMinGbps && (r <= 0.0 || link >= kPcieFastLinkRatio * r))
+        return 1.0;
+    return pcie_share_for(link, r, ceiling, k_rule);
+}
+
+inline double pcie_start_frac_fast(double gbps, double base, bool fast_link) {
+    if (fast_link && gbps >= kPcieFastLinkMinGbps) return 1.0;
+    return gbps <= 0.0 ? base : base * std::min(1.0, gbps / 20.0);
 }
 
 }  // namespace strata

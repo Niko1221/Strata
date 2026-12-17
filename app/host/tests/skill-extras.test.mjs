@@ -8,10 +8,34 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { copySkillExtras, materializeSkills } from '../server/skill-files.mjs';
+import { skillInfoFrom } from '../server/agent/skills-used.mjs';
 
 const scratch = () => mkdtempSync(join(tmpdir(), 'strata-skill-extras-'));
 const cleanup = dir => { try { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); } catch { /* best effort */ } };
 const put = (file, text) => { mkdirSync(join(file, '..'), { recursive: true }); writeFileSync(file, text); };
+
+test('workspace skills with non-Latin folder names reach the agent and keep stable distinct names', () => {
+  const dir = scratch();
+  try {
+    const live = join(dir, 'live');
+    const skills = ['挨拶', '你好'].map(name => ({ id: `ws-${name}`, name, description: 'A greeting', body: 'Say hello.', enabled: true }));
+    const folders = new Map(skills.map(s => {
+      const source = join(dir, s.name);
+      put(join(source, 'SKILL.md'), `---\nname: demo\ndescription: A greeting\n---\nSay hello.`);
+      put(join(source, 'reference.txt'), s.name);
+      return [s.id, source];
+    }));
+    const names = materializeSkills(live, skills, folders);
+    assert.equal(new Set(names).size, 2);
+    for (const [i, name] of names.entries()) {
+      assert.match(name, /^skill-[a-f0-9]{16}$/);
+      assert.match(readFileSync(join(live, name, 'SKILL.md'), 'utf8'), /Say hello\./);
+      assert.equal(readFileSync(join(live, name, 'reference.txt'), 'utf8'), skills[i].name);
+      assert.deepEqual(skillInfoFrom(live)(name), { name: skills[i].name, description: 'A greeting' });
+    }
+    assert.deepEqual(materializeSkills(live, skills, folders), names);
+  } finally { cleanup(dir); }
+});
 
 test('the files beside a workspace skill reach the agent folder in the same places', () => {
   const dir = scratch();

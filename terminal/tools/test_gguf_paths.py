@@ -30,18 +30,20 @@ class GgufPyLookup(unittest.TestCase):
             self.assertTrue((Path(_paths.converter_dir()) / "convert_hf_to_gguf.py").is_file())
             self.assertTrue((Path(_paths.converter_dir()) / "conversion" / "qwen4exp.py").is_file())
 
-    def test_env_wins_and_message_names_it(self):
+    def test_the_environment_no_longer_selects_a_gguf_py(self):
+        """The two-release override STRATA_GGUF_PY is gone: a folder named there is not looked at."""
         with tempfile.TemporaryDirectory() as d:
             (Path(d) / "gguf").mkdir()
-            with mock.patch.dict(os.environ, {"STRATA_GGUF_PY": d}):
-                self.assertEqual(_paths.gguf_py(), d)
+            with mock.patch.dict(os.environ, {"STRATA_GGUF_PY": d}), mock.patch.object(_paths, "_install_dirs", return_value=[]):
+                self.assertEqual(Path(_paths.gguf_py()), _paths.VENDORED)
         env = {k: v for k, v in os.environ.items() if k not in ("STRATA_GGUF_PY", "STRATA_INSTALL_DIR")}
         with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, env, clear=True), \
-                mock.patch.object(_paths, "ENGINE", Path(d) / "a" / "b"), \
+                mock.patch.object(_paths, "ENGINE", Path(d) / "a" / "b"), mock.patch.object(_paths, "_vendored", return_value=Path(d) / "none"), \
                 mock.patch.object(_paths, "_install_dirs", return_value=[]):
             with self.assertRaises(SystemExit) as cm:
                 _paths.gguf_py()
-            self.assertIn("STRATA_GGUF_PY", str(cm.exception))
+            self.assertIn("third_party/strata-gguf-py", str(cm.exception))
+            self.assertNotIn("STRATA_GGUF_PY", str(cm.exception))
 
 
 if __name__ == "__main__":

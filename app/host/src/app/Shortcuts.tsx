@@ -33,8 +33,9 @@ export function ShortcutsDialog() {
         setRecording(null);
         setError('');
     }
+    const inDesktop = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
     return <Dialog open={open} title={tr("Keyboard shortcuts")} onClose={() => { setRecording(null); setShortcuts(false); }} actions={<><Btn onClick={() => { resetBindings(); setRecording(null); setError(''); }}>{tr("Restore defaults")}</Btn><Btn variant="primary" onClick={() => { setRecording(null); setError(''); setShortcuts(false); }}>{tr("Done")}</Btn></>}>
-    <p className="small muted">{tr("Click a shortcut, then press your preferred keys. Changes are saved in this browser. Escape cancels recording.")}</p>
+    <p className="small muted">{tr(inDesktop ? "Click a shortcut, then press your preferred keys. Changes are saved on this device. Escape cancels recording." : "Click a shortcut, then press your preferred keys. Changes are saved in this browser. Escape cancels recording.")}</p>
     {tr(error ? <p className="inline-error" role="alert">{tr(error)}</p> : null)}
     <div className="shortcut-editor">{tr([...new Set(rows.map(r => r.group))].map(group => <section key={group}><h3 className="modal__group">{tr(group)}</h3>{tr(rows.filter(r => r.group === group).map(r => <div className="shortcutrow" key={r.id}><span className="shortcutrow__label">{tr(r.label)}</span><button className="shortcut-capture" aria-label={tr("Change shortcut for {0}", [tr(r.label)])} data-recording={recording === r.id || undefined} onClick={() => { setRecording(r.id); setError(''); }} onKeyDown={e => {
                     if (recording === r.id)

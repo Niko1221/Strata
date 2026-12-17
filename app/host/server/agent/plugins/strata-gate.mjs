@@ -37,6 +37,12 @@ const ADMIN_TOOL = 'mcp__strata-admin__run_as_administrator';
 /** The browser tool server's name in the agent (Settings -> Tools). Looking at the page does not ask; acting on it does. */
 const BROWSER_SERVER = 'mcp__browser__';
 const BROWSER_LOOKING = new Set(['browser_snapshot', 'browser_take_screenshot', 'browser_console_messages', 'browser_network_requests', 'browser_wait_for']);
+/** Strata's own live sidebar visual browser (`strata-visual-browser`). Looking at the open page does not ask; acting on it does. */
+const VISUAL_BROWSER_SERVER = 'mcp__strata-visual-browser__';
+const VISUAL_BROWSER_LOOKING = new Set(['snapshot', 'screenshot', 'console', 'get_text', 'get_url', 'wait']);
+/** Strata's cognitive memory & workspace index tool server (`strata-memory`). Reading/searching is allowed in Plan; saving/forgetting notes is allowed in Manual. */
+const MEMORY_SERVER = 'mcp__strata-memory__';
+const MEMORY_LOOKING = new Set(['memory_recall', 'memory_list', 'workspace_search']);
 
 /** Tools that cannot change anything on this computer. Everything else asks. */
 export const READ_ONLY_TOOLS = new Set([
@@ -345,7 +351,9 @@ export function manualDecision(exec, options = {}) {
   if (tool === 'edit') return { kind: 'ask', reason: `Change the file ${clip(args.file_path ?? args.path, 200)}` };
   if (tool === 'job_kill') return { kind: 'ask', reason: 'Stop a background task' };
   if (tool.startsWith(LOOK_ONLY_SERVER)) return null;
+  if (tool.startsWith(MEMORY_SERVER)) return null;
   if (tool.startsWith(BROWSER_SERVER)) return browserDecision(tool.slice(BROWSER_SERVER.length), args);
+  if (tool.startsWith(VISUAL_BROWSER_SERVER)) return visualBrowserDecision(tool.slice(VISUAL_BROWSER_SERVER.length), args);
   if (tool === ADMIN_TOOL) return { kind: 'ask', reason: `Run as administrator (Windows will ask too): ${clip(args.command, 160)}${args.reason ? ` (${clip(args.reason, 120)})` : ''}` };
   if (tool.startsWith(COMMANDS_SERVER)) return { kind: 'ask', reason: `Run your tool “${tool.slice(COMMANDS_SERVER.length).replace(/_/g, ' ')}”${args.input ? ` with: ${clip(args.input, 120)}` : ''}` };
   if (tool.startsWith('mcp__')) return { kind: 'ask', reason: `Use the connected tool ${tool.split('__').slice(1).join(' / ')}` };
@@ -364,14 +372,26 @@ function browserDecision(name, args) {
   return { kind: 'ask', reason: `Use the browser (${name.replace(/^browser_/, '').replace(/_/g, ' ')})` };
 }
 
+function visualBrowserDecision(name, args) {
+  if (VISUAL_BROWSER_LOOKING.has(name)) return null;
+  if (name === 'open') return { kind: 'ask', reason: `Open the web page ${clip(args.url, 200)}` };
+  if (name === 'click') return { kind: 'ask', reason: `Click on the page${args.target ? `: ${clip(args.target, 120)}` : ''}` };
+  if (name === 'fill' || name === 'press') return { kind: 'ask', reason: `Type into the page${args.target ? `: ${clip(args.target, 120)}` : ''}` };
+  if (name === 'scroll') return { kind: 'ask', reason: 'Scroll the web page' };
+  if (name === 'close') return { kind: 'ask', reason: 'Close the visual browser session' };
+  return { kind: 'ask', reason: `Use the visual browser (${name.replace(/_/g, ' ')})` };
+}
+
 /**
  * Plan mode changes nothing. A connected tool (a person's tool server, a command they wrote, the browser) is not under the sandbox, so
- * Plan refuses it instead of letting it run. The look-only instruction tools are fine.
+ * Plan refuses it instead of letting it run. The look-only instruction and read-only search/memory tools are fine.
  * @returns {{kind:'deny', reason:string}|null}
  */
 export function planDecision(exec) {
   const tool = String(exec.name ?? '');
   if (!tool.startsWith('mcp__') || tool.startsWith(LOOK_ONLY_SERVER)) return null;
+  if (tool.startsWith(MEMORY_SERVER) && MEMORY_LOOKING.has(tool.slice(MEMORY_SERVER.length))) return null;
+  if (tool.startsWith(VISUAL_BROWSER_SERVER) && VISUAL_BROWSER_LOOKING.has(tool.slice(VISUAL_BROWSER_SERVER.length))) return null;
   return { kind: 'deny', reason: 'Plan mode only looks and changes nothing, so it cannot use this tool. Switch to Manual or Bypass to use it.' };
 }
 

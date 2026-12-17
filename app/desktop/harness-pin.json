@@ -1,0 +1,26 @@
+{
+  "component": "deepseek-harness",
+  "version": "0.2.1-alpha.3",
+  "commit": "571902028a75c64c1d767f4ae5fd099485f0ddf0",
+  "patches": [
+    {
+      "id": "strata-pi-ai-context-safety-v2",
+      "package": "@earendil-works/pi-ai",
+      "file": "node_modules/@earendil-works/pi-ai/dist/api/simple-options.js",
+      "afterSha256": "fe657e357bdf1f32c686da1b7f06dc4dc91a2ad5e55d13a6850e63fb12b0d1fb"
+    },
+    {
+      "id": "strata-fs-search-partial-v1",
+      "package": "@deepseek-ai/dsh-tool-fs-search",
+      "file": "node_modules/@deepseek-ai/dsh-tool-fs-search/lib/index.js",
+      "afterSha256": "548d2aba902a8328645bd241d64db93ccc701c475c82d0fdb45563f121a04571"
+    },
+    {
+      "id": "strata-mcp-session-reconnect-v1",
+      "package": "@deepseek-ai/dsh-mcp-client",
+      "file": "node_modules/@deepseek-ai/dsh-mcp-client/lib/index.js",
+      "afterSha256": "aa69595ead5b857adf9f506bb2c85f691282fb46c630b43b72414977ff38e6fa"
+    }
+  ],
+  "note": "The Harness every installer ships (Windows, Linux AppImage, macOS DMG). stage-harness.mjs refuses another commit or patch set; tools/packaging/check_harness_bundle.py checks a finished installer against this file. Change it only together with a new Harness pin, and in the same commit as the scripts that stage it."
+}

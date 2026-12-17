@@ -14,5 +14,6 @@
  "pic13": "Não foi possível baixar os arquivos de imagens. Tente novamente.",
  "pic14": "Arquivos de imagens prontos",
  "pic15": "Carregue o modelo novamente para ler imagens.",
- "pic16": "A leitura de imagens está pronta."
+ "pic16": "A leitura de imagens está pronta.",
+ "pic17": "O modelo não iniciou com leitura de imagens neste computador, então iniciou sem ela. As imagens ficam desativadas até você carregá-lo de novo com mais memória livre."
 }

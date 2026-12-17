@@ -25,7 +25,7 @@ void check(const char* what) {
     const dpct::err0 e = 0;
 }
 
-constexpr int RT = 1024;   // the resolve block
+constexpr int RT = 512;    // the resolve block (#7105: 16 SG32 warps fits every Intel Xe/Xe2 work-group limit)
 
 // The per-block byte runs of the (up to four) pool arrays: block b of array i is bytes [b * len, (b + 1) * len).
 struct Runs {
@@ -91,7 +91,7 @@ inline int block_scan(int v, int *warp_sums, int &total) {
     */
     item_ct1.barrier();
     if (w == 0) {
-        int t = warp_sums[lane];
+        int t = lane < (RT / 32) ? warp_sums[lane] : 0;
         for (int o = 1; o < 32; o <<= 1) {
             /*
             DPCT1108: '__shfl_up_sync' was migrated with the experimental
@@ -320,8 +320,7 @@ uint64_t kv_block_bytes(const QsaShapes& s, int fmt) {
 
 void kv_stream_reset(const KvStreamMap& m, void* stream) {
     {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
         strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
             ->template parallel_for<dpct_kernel_name<class reset_kernel_f02a82>>(
@@ -351,14 +350,8 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
                              "slot twice\n", (long long) m.n_slots, RT);
         std::exit(1);
     }
-    /*
-    DPCT1049: The work-group size passed to the SYCL kernel may exceed the
-    limit. To get the device limit, query info::device::max_work_group_size.
-    Adjust the work-group size if needed.
-    */
     {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
         strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
             ->template parallel_for<dpct_kernel_name<class resolve_kernel_148a81>>(
@@ -372,8 +365,7 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
     }
     check("resolve");
     {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
         strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
             ->submit([&](sycl::handler &cgh) {
@@ -394,8 +386,7 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
 
 void kv_ring_table(int32_t* page_table, int64_t n_blocks, int64_t n_slots, void* stream) {
     {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
         strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
             ->template parallel_for<dpct_kernel_name<class ring_kernel_f9df1d>>(

@@ -46,6 +46,8 @@ ROOT = REPO / "terminal"          # the Terminal's source tree: the same layout 
 sys.path.insert(0, str(ROOT))
 
 from strata_control import engine_component as ec, feed as feedmod, signing  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import elf_check  # noqa: E402
 
 
 def _inside_git(path: Path) -> bool:
@@ -227,6 +229,11 @@ def pack_engine(folder: Path, out: Path, fmt: str = "tar.gz", *, url_prefix: str
     name = f"{prefix}-{folder.name}.{fmt}"
     archive = Path(out) / name
     _write_archive(files, archive, fmt, component.entrypoint)
+    if component.platform.startswith(("linux", "macos")) and fmt != "zip":
+        bad = elf_check.archive_problems(archive, component.entrypoint)
+        if bad:                                                       # a program without its execute bit would be "Permission denied" on the user's PC
+            archive.unlink(missing_ok=True)
+            raise SystemExit(f"refusing to pack {name}: " + "; ".join(bad))
     entry = {"version": component.version, "platform": component.platform, "backend": component.backend,
              "variant": component.variant, "archs": list(component.archs), "min_driver": dict(component.min_driver),
              "min_runtime": component.min_runtime, "build_id": component.build_id, "format": fmt,
@@ -234,6 +241,9 @@ def pack_engine(folder: Path, out: Path, fmt: str = "tar.gz", *, url_prefix: str
              "manifest_sha256": _sha256(folder / ec.MANIFEST), "installed_bytes": installed, "notes": component.notes}
     if component.shape:
         entry["shape"] = component.shape
+    words = (getattr(component, "raw", None) or {}).get("features")
+    if isinstance(words, (list, tuple)) and words:
+        entry["features"] = sorted(str(w) for w in words)           # what the package declares (strata_on_main, strata_tiers): a PC judges the engine it is about to install from the signed feed
     (Path(out) / (name + ".entry.json")).write_text(json.dumps(entry, indent=1) + "\n", encoding="utf-8")
     return entry
 
@@ -370,6 +380,10 @@ def build_feed(out: Path, *, key: dict, sequence: int, channel: str = "stable", 
     (Path(out) / feedmod.FEED_NAME).write_bytes(payload)
     signature = signing.sign_bytes(key, payload)
     (Path(out) / (feedmod.FEED_NAME + feedmod.SIGNATURE_SUFFIX)).write_text(json.dumps(signature) + "\n", encoding="utf-8")
+    arm = Path(out) / feedmod.AARCH64_FEED_NAME
+    if arm.exists():                            # a feed folder that already carries its Linux ARM64 copy (make_local_feed.py writes one after its own pass): a later pass
+        arm.write_bytes(payload)                # (the shape engines, say) must not leave that copy behind, or the ARM64 Terminal finds a feed without the engines
+        (Path(out) / (feedmod.AARCH64_FEED_NAME + feedmod.SIGNATURE_SUFFIX)).write_text(json.dumps(signature) + "\n", encoding="utf-8")
     if install_manifest:                        # what install.sh / install.ps1 read: platform version url sha256 size, one line per Terminal (Control) package
         (Path(out) / "install-manifest.txt").write_text(install_manifest, encoding="utf-8", newline="\n")
     if "app" in document:                       # the file the Tauri updater plugin reads

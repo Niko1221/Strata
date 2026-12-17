@@ -10,9 +10,9 @@ endif()
 # same LDS limit and wave32 but an older dot4 instruction (v_dot4_i32_i8, hip_compat/intrinsics.hpp); a community
 # report ran it (#311), the maintainers have not. gfx1151 (Ryzen AI Max / Strix Halo, Radeon 8060S, RDNA3.5) is the
 # same wave32 / 64 KiB LDS / sudot4 family as gfx1100, on a unified-memory APU; experimental.
-set(_strata_hip_validated gfx1100 gfx1201)
-set(_strata_hip_community gfx1101 gfx1200)
-set(_strata_hip_unvalidated gfx1010 gfx1011 gfx1012 gfx1102 gfx1103 gfx1030 gfx1031 gfx1032 gfx1034 gfx1150 gfx1151 gfx1152)   # gfx1103: Radeon 780M iGPU, opt-in, WMMA kernels like gfx1100; gfx1152: Krackan, Radeon 860M / 840M (#1625), builds with the portable kernels, no card report yet
+set(_strata_hip_validated gfx1100 gfx1103 gfx1151 gfx1201)
+set(_strata_hip_community gfx1101 gfx1150 gfx1200)
+set(_strata_hip_unvalidated gfx1010 gfx1011 gfx1012 gfx1102 gfx1030 gfx1031 gfx1032 gfx1034 gfx1152 gfx1153 gfx1170 gfx1171 gfx1172 gfx1250)   # gfx1103: Radeon 780M iGPU; gfx1150: Strix Point 890M/880M; gfx1151: Strix Halo; gfx1152: Krackan, Radeon 860M / 840M (#1625); ROCm 10.2 adds gfx1153 (Ryzen AI 400), gfx1170/1171/1172 (RDNA3.5+/Medusa), and gfx1250 (wave32/matrix preview)
 # CMake hands HIP a ';' list, but a -DCMAKE_HIP_ARCHITECTURES typed by hand (or ROCm's own Windows tooling) may use
 # spaces, which foreach(IN LISTS) would otherwise treat as one element.
 string(REPLACE " " ";" _strata_hip_norm "${CMAKE_HIP_ARCHITECTURES}")
@@ -110,6 +110,20 @@ target_compile_definitions(strata_hip_runtime INTERFACE STRATA_USE_HIP=1 "STRATA
 option(STRATA_GFX1012_PORTABLE_DOT "Use the portable signed-byte dot control on gfx1012" OFF)
 if(STRATA_GFX1012_PORTABLE_DOT)
   target_compile_definitions(strata_hip_runtime INTERFACE STRATA_GFX1012_PORTABLE_DOT=1)
+endif()
+# (opt-in) wave32 HIP variants of the IQ2/IQ3 expert decode kernels for RDNA (gfx11 / gfx12 / gfx103x): the sign math, the DPP
+# reductions, the LDS-only barriers and the smaller LDS staging of iq_kernels.cu (STRATA_IQ_W32 there).  OFF = the kernels of upstream.
+# The variants are written to give the same integers; they are NOT yet proven bitwise equal on every card.
+option(STRATA_HIP_WAVE32_KERNELS "HIP wave32: use the rewritten RDNA IQ2/IQ3 decode kernels (opt-in; OFF keeps upstream's kernels)" OFF)
+if(STRATA_HIP_WAVE32_KERNELS)
+  target_compile_definitions(strata_hip_runtime INTERFACE STRATA_HIP_WAVE32_KERNELS=1)
+  message(STATUS "Strata: HIP wave32 kernel variants ON (STRATA_HIP_WAVE32_KERNELS)")
+endif()
+# The same IQ2/IQ3 variants are the default in the RDNA2 device code (gfx1030 / gfx1031 / gfx1032; iq_kernels.cu, measured on an RX 6700 XT:
+# identical tokens, decode +1.0-1.4 %).  OFF keeps upstream's kernels there too.  Other targets are not affected by this switch.
+option(STRATA_HIP_WAVE32_GFX103 "HIP: the wave32 IQ2/IQ3 decode variants in the RDNA2 (gfx103x) device code (default ON)" ON)
+if(NOT STRATA_HIP_WAVE32_GFX103)
+  target_compile_definitions(strata_hip_runtime INTERFACE STRATA_HIP_WAVE32_GFX103_OFF=1)
 endif()
 # #313: the RDNA3 WMMA GEMM's intrinsics only compile for gfx11 targets and the host pass does not define
 # __gfx11xx__, so the build supplies the macro for gfx11 configs (the kernels also gate on the device at runtime)

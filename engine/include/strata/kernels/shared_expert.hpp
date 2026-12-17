@@ -24,7 +24,43 @@ namespace strata::kernels {
 /// Configure before session capture; captured graphs retain their selected kernels.
 /// In this mode shared_expert requires its optional unrounded x_f32 input.
 void shared_expert_set_native_bf16(bool enabled);
+
+/// Pre-allocate scratch + barrier for R9700 64-CTA cooperative Router+Shared mega-kernel (call outside graph capture).
+void shared_expert_coop_init_r97();
+
+/// R9700 (gfx1201) 64-CTA cooperative persistent Router + SharedScalarGate + VRAM-Sorted RoutePlan +
+/// SharedGU + SwiGLU+Q8 + SharedDown(scaled) mega-kernel (T=4..32, replaces 5 launches with 1!).
+struct RouterSharedCoopArgsR97 {
+    const float* x = nullptr;                  // [n_tok, 2048] FP32
+    const void* x_q8_1 = nullptr;              // [n_tok, 64] Q8_1 (already produced by HC1)
+    const uint16_t* w_router = nullptr;        // [256, 2048] BF16
+    const uint16_t* w_sgi = nullptr;           // [1, 2048] BF16
+    const void* w_sh_gate = nullptr;           // [512, 2048] Q8_0
+    const void* w_sh_up = nullptr;             // [512, 2048] Q8_0
+    const void* w_sh_down = nullptr;           // [2048, 512] Q8_0
+    float* logits = nullptr;                   // [n_tok, 256]
+    int32_t* ids = nullptr;                    // [n_tok, 8]
+    float* weights = nullptr;                  // [n_tok, 8]
+    const int32_t* res_layer = nullptr;        // [256]
+    const uint8_t* cache_base = nullptr;
+    const unsigned long long* slot_off = nullptr;
+    long long blob = 0;
+    int32_t* plan = nullptr;
+    long long capx = 0;
+    uint32_t* plan_err = nullptr;
+    float* sh_g = nullptr;                     // [n_tok]
+    float* sh_gate = nullptr;                  // [n_tok, 512]
+    float* sh_up = nullptr;                    // [n_tok, 512]
+    void* sh_hq = nullptr;                     // [n_tok, 16] Q8_1 scratch
+    float* sh_out = nullptr;                   // [n_tok, 2048] (already scaled by sigmoid(sh_g))
+};
+bool router_shared_coop_r97(const RouterSharedCoopArgsR97& a, int n_tok, void* stream);
 bool shared_expert_native_bf16_enabled();
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+/// Whether the wide-window (T>=9) fused Q8_0 INT8-TC shared expert path is enabled on the active device.
+bool shared_expert_w64_tc_enabled();
+#endif
 
 /// Optional native GGUF projections. Each supported type with nonnull data
 /// replaces only that canonical projection; absent or unsupported entries fall
@@ -39,6 +75,7 @@ struct NativeSharedWeights {
     const void* down_data = nullptr;
     void* q8_1 = nullptr;
     const void* x_q8_1 = nullptr;   // optional pre-quantized Q8_1 input for gate/up in shared_expert_multi
+    void* q8_1_il = nullptr;        // optional interleaved Q8_1 scratch for native_mmvq_il (bit-exact!)
 };
 
 /// Bytes of caller-owned scratch `shared_expert` needs.  **THE KERNEL USED TO `cudaMalloc` FOUR BUFFERS ON
@@ -80,7 +117,11 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
 void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, const NativeSharedWeights& nw,
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
                          int64_t n_ff, void* stream, const void* x_q8_1_ready = nullptr,
+#ifdef STRATA_WITH_LOOP
+                         int lfuse = 0, int loop_pass = -1, int64_t loop_layer = -1);   // S26 STRATA_LFUSE + Looped adapter LoRA
+#else
                          int lfuse = 0);   // S26 STRATA_LFUSE: bit 0 gate computed + applied by the caller, bit 1 gate/up pair
+#endif
 
 /// The MoE block's final combination, `ref/moe.py::moe` L156:
 ///

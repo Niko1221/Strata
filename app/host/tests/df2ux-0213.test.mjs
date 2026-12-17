@@ -87,7 +87,7 @@ function fixture({ fetchResult = { ok: true, event: 'result', pack: 'C:/d/dflash
     cleanup: () => { if (earlier === undefined) delete process.env.STRATA_INSTALL_DIR; else process.env.STRATA_INSTALL_DIR = earlier; rmSync(root, { recursive: true, force: true }); } };
 }
 const finish = async (native, id) => { for (let i = 0; i < 1500; i++) { const job = native.state().jobs.find(j => j.id === id); if (job.state !== 'running') return job; await new Promise(r => setTimeout(r, 10)); } throw new Error('job did not finish'); };
-const load = (f, args = {}) => f.native.operation('load', { model: 'ud_q4_k_xl', ...args });
+const load = (f, args = {}) => f.native.operation('load', { model: 'ud_q4_k_xl', downloadDrafter: true, ...args });
 
 /** The split engine's answer: the layer config with the split's engine and a lane count (Control's split_config, in miniature), written where the host asked. */
 const splitAnswer = (options) => {
@@ -197,8 +197,8 @@ test('a fetch that fails for a real reason never stops the load and the job says
   } finally { await f.native.close(); f.cleanup(); }
 });
 
-test('a tuning run fetches it first, and not for a saved MTP', async () => {
-  for (const [drafting, calls] of [[undefined, 1], ['mtp', 0]]) {
+test('#7918: a tuning run never downloads a drafter (Auto or a saved choice)', async () => {
+  for (const [drafting, calls] of [[undefined, 0], ['mtp', 0]]) {
     const f = fixture({ plan: TUNED_PLAN, config: drafting ? { drafting } : {} });
     try {
       await f.native.refresh(true);
@@ -248,13 +248,14 @@ test('control passes the model, the family and --throttle to Control and not --m
   assert.deepEqual(calls[2], ['drafting', 'fetch', '--config', 'C:/w/c.json', '--mode', 'auto', '--if-needed', '--throttle', '--output', 'jsonl']);
 });
 
-test('a restart of the stopped models fetches it before the start, and so does every path through the one helper', async () => {
+test('#7918: a restart of the stopped models and a tuning run go through the one helper, which fetches nothing; a plain load only with downloadDrafter', async () => {
   const { readFileSync: read } = await import('node:fs');
   const source = read(new URL('../server/native-control.mjs', import.meta.url), 'utf8');
   const restart = source.slice(source.indexOf('async function restartStopped'), source.indexOf('function dismissRestart'));
   assert.match(restart, /await autoDrafterFor\(job,instance\.model,[^)]*\);[\s\S]*await control\.start\(instance\.profile/, 'before the engine starts again');
   const tune = source.slice(source.indexOf('async function autotune'), source.indexOf('function operation'));
   assert.match(tune, /await autoDrafterFor\(job,args\.model,/);
-  assert.match(source, /if\(args\.values\?\.drafting===undefined&&drafts\?\.needed===true\)\{const got=await fetchAutoDrafter\(/, 'a plain load');
+  assert.match(source, /async function autoDrafterFor\(job,model,after\)\{\s*return false;/, 'the helper fetches nothing');
+  assert.match(source, /if\(args\.downloadDrafter===true&&args\.values\?\.drafting===undefined&&drafts\?\.needed===true\)\{const got=await fetchAutoDrafter\(/, 'a plain load: only when asked');
   assert.match(source, /!autoChoice\(readJson\(configFile\)\.drafting\)\)return false/, 'a saved choice wins');
 });

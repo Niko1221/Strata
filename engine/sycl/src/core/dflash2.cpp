@@ -119,8 +119,24 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
             total = std::max(total, t.off + t.bytes);
         }
     }
-    if (tensors_.empty() || NH_ != 32 || NKV_ != 8 || HD_ != 128 || rank_ != 256 || N_ != 2560 || L_ > 8 || window_ + 16 > kRing) {
-        err = "dflash2: the pack's shape is not the Flash-Next drafter this engine was written for";
+    if (tensors_.empty() || taps_.empty() || L_ < 1 || L_ > 8 ||
+        HD_ != 128 || NH_ < 4 || NH_ % 4 != 0 ||
+        NKV_ < 1 || (NH_ / 4) % NKV_ != 0 || (int64_t) NH_ + NKV_ > 65535 ||
+        N_ < 512 || N_ > 3072 || N_ % 512 != 0 ||
+        I_ <= 0 || I_ % 512 != 0 || group_ <= 0 || N_ % group_ != 0 || conv_stride() % 16 != 0 ||
+        rank_ != 256 || window_ < 1 || window_ + 16 > kRing || vocab_ <= 0) {
+        err = "dflash2: unsupported DF2P geometry (check attention heads, 512-wide GEMM tiles, convolution, block, window and selector)";
+        return false;
+    }
+    try {
+        const auto& pred = find("candidate_selector.predecessor_codebook");
+        const auto& succ = find("candidate_selector.successor_codebook");
+        if ((pred.dtype != "bf16" && pred.dtype != "q4_0") || pred.dtype != succ.dtype ||
+            pred.rows != vocab_ || succ.rows != vocab_ || pred.cols != rank_ || succ.cols != rank_)
+            throw std::runtime_error("dflash2: selector codebooks disagree with the pack geometry");
+        cb_q4_ = (pred.dtype == "q4_0");
+    } catch (const std::exception& e) {
+        err = e.what();
         return false;
     }
     if (cs_ == nullptr) cs_ = dpct::get_current_device().create_queue(true);
@@ -141,19 +157,16 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
 #endif
         if (std::fread(stage.data(), 1, t.bytes, f) != t.bytes) { err = "dflash2: the pack is shorter than its index"; return false; }
         if (t.dtype == "q4_0" && t.name.find("_codebook") != std::string::npos) {
-            // The pack with the selector as Q4_0 rows (tools/dflash2_pack.py --q4_0-selector; strata_control/drafting.py CONVERTED_NAME) is for engines that print
-            // "selector codebooks: Q4_0 rows" (CUDA, HIP, Metal). This build's select kernel reads bf16 rows only, so it says so instead of reading garbage; the app
-            // never hands it that pack (it looks for that text in the engine program and this file does not have it).
-            err = "dflash2: this build reads bf16 selector codebooks only; " + path + " has them as Q4_0 (use the pack without --q4_0-selector)";
-            return false;
-        }
-        if (t.dtype == "q4_0") {   // GGML Q4_0 blocks -> the tiled nibble plane at the tensor's offset, then the d plane (same total bytes)
+            // Selector codebooks as Q4_0 rows stay in row-major block order (read row-by-row by df2_select).
+            cs_->memcpy(blob_ + t.off, stage.data(), t.bytes).wait();
+        } else if (t.dtype == "q4_0") {   // GGML Q4_0 blocks -> the tiled nibble plane at the tensor's offset, then the d plane (same total bytes)
             cs_->memcpy(tmp, stage.data(), t.bytes).wait();
             kernels::df2_q4_tile(tmp, blob_ + t.off, blob_ + t.off + (uint64_t) t.rows * (uint64_t) t.cols / 2, (int) t.cols, t.rows * t.cols / 32, cs_);
             cs_->wait();
         } else if (t.dtype == "q8_0") {
-            err = "dflash2: this build runs the Q4_0 pack only (tools/dflash2_pack.py --q4_0); " + path + " holds Q8_0 matrices";
-            return false;
+            cs_->memcpy(tmp, stage.data(), t.bytes).wait();
+            kernels::df2_q8_tile(tmp, blob_ + t.off, blob_ + t.off + (uint64_t) t.rows * (uint64_t) t.cols, (int) t.cols, t.rows * t.cols / 32, cs_);
+            cs_->wait();
         } else {
             cs_->memcpy(blob_ + t.off, stage.data(), t.bytes).wait();
         }
@@ -180,16 +193,19 @@ bool Dflash2Drafter::alloc(std::string& err) try {
     };
     const size_t B = kRows;
     const size_t rb_cap = (size_t) kRing + kRows;
+    const size_t max_in = std::max<size_t>(taps_.size() * (size_t) N_, (size_t) std::max(I_, NH_ * HD_));
+    const size_t cstride = (size_t) conv_stride();
+    const size_t n_hgroups = (size_t) (NH_ / 4);
     auto carve = [&]() {
         bool ok = dev(&d_meta_, (size_t) kMetaInts + kTableFloats) && dev(&d_out_, 64) && dev(&xq_, kernels::native_q8_1_bytes(N_, kRows) + 4096) &&
-              dev(&xqp_, (size_t) 5 * N_ * 8 + 4096) && dev(&xdp_, (size_t) 5 * N_ / 32 * 8 + 64) && dev(&xqc_, (size_t) 5 * N_ * 8 + 4096) && dev(&xdc_, (size_t) 5 * N_ / 32 * 8 + 64) &&
+              dev(&xqp_, max_in * 8 + 4096) && dev(&xdp_, (max_in / 32) * 8 + 64) && dev(&xqc_, max_in * 8 + 4096) && dev(&xdc_, (max_in / 32) * 8 + 64) &&
               dev(&fcy_, B * N_) && dev(&kc_, B * NKV_ * HD_) && dev(&vc_, B * NKV_ * HD_) && dev(&h_, B * N_) && dev(&xn_, B * N_) &&
-              dev(&dyn_, B * 640) && dev(&q_, B * NH_ * HD_) && dev(&qn_, B * NH_ * HD_) && dev(&k_, B * NKV_ * HD_) && dev(&v_, B * NKV_ * HD_) &&
+              dev(&dyn_, B * cstride) && dev(&q_, B * NH_ * HD_) && dev(&qn_, B * NH_ * HD_) && dev(&k_, B * NKV_ * HD_) && dev(&v_, B * NKV_ * HD_) &&
               dev(&kblk_, B * NKV_ * HD_) && dev(&o_, B * N_) && dev(&gate_, B * I_) && dev(&up_, B * I_) && dev(&mlp_, B * N_) &&
-              dev(&part_, (size_t) kernels::kDf2PartChunks * 8 * 32 * 130) && dev(&fn_, B * N_) && dev(&topval_, kDrafts * 16) && dev(&toptok_, kDrafts * 16) &&
+              dev(&part_, (size_t) kernels::kDf2PartChunks * n_hgroups * 32 * 130) && dev(&fn_, B * N_) && dev(&topval_, kDrafts * 16) && dev(&toptok_, kDrafts * 16) &&
               dev(&hsel_, kDrafts * rank_) && dev(&topscratch_, (size_t) kDrafts * kernels::kDf2TopBlocks * kernels::kDf2TopK * 2) && dev(&tag_, (size_t) kRing);
     for (int l = 0; ok && l < L_; ++l) ok = dev(&kring_[l], (size_t) kRing * NKV_ * HD_) && dev(&vring_[l], (size_t) kRing * NKV_ * HD_);
-        ok = ok && dev(&rb_q_, rb_cap * 2560) && dev(&rb_d_, rb_cap * 80) && dev(&rb_pos_, rb_cap);
+        ok = ok && dev(&rb_q_, rb_cap * (size_t) N_) && dev(&rb_d_, rb_cap * (size_t) (N_ / 32)) && dev(&rb_pos_, rb_cap);
         return ok;
     };
     carve();
@@ -200,7 +216,7 @@ bool Dflash2Drafter::alloc(std::string& err) try {
     slab_bytes = 0;
     const bool ok = carve();
     vram_ += slab_total;
-    rb_bytes_ = rb_cap * (2560 + 80 * sizeof(float) + sizeof(int32_t));
+    rb_bytes_ = rb_cap * ((size_t) N_ + (size_t) (N_ / 32) * sizeof(float) + sizeof(int32_t));
     if (!ok) { err = "dflash2: the drafter's buffers do not fit in VRAM"; return false; }
     h_meta_ = (int32_t*) strata::host_malloc_polled(kMetaBytes, *cs_);
     h_out_ = (int32_t*) strata::host_malloc_polled(64 * 4, *cs_);
@@ -224,10 +240,10 @@ bool Dflash2Drafter::alloc(std::string& err) try {
             std::fprintf(stderr, "strata dflash2: the ring log's staging does not fit in host memory: the log is off\n");
         }
     }
-    cs_->memset(xqp_, 0, (size_t) 5 * N_ * 8 + 4096);
-    cs_->memset(xdp_, 0, ((size_t) 5 * N_ / 32 * 8 + 64) * 4);
-    cs_->memset(xqc_, 0, (size_t) 5 * N_ * 8 + 4096);
-    cs_->memset(xdc_, 0, ((size_t) 5 * N_ / 32 * 8 + 64) * 4);
+    cs_->memset(xqp_, 0, max_in * 8 + 4096);
+    cs_->memset(xdp_, 0, ((max_in / 32) * 8 + 64) * 4);
+    cs_->memset(xqc_, 0, max_in * 8 + 4096);
+    cs_->memset(xdc_, 0, ((max_in / 32) * 8 + 64) * 4);
     for (int l = 0; l < L_; ++l) { cs_->memset(kring_[l], 0, (size_t) kRing * NKV_ * HD_ * 4); cs_->memset(vring_[l], 0, (size_t) kRing * NKV_ * HD_ * 4); }
     cs_->wait();
     return true;
@@ -328,8 +344,9 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
         head_rows = (int64_t) vocab.size();
     }
     if (!bind_raw(embed, hw, head->type(), head_rows, vocab, err)) return false;
-    std::fprintf(stderr, "strata dflash2: %lld-token draft head (%.1f MiB), drafter %.0f MiB of VRAM (Q4_0 weights)\n", (long long) n_dvocab_,
-                 (double) (n_dvocab_ * row_bytes) / 1048576.0, (double) vram_ / 1048576.0);
+    std::fprintf(stderr, "strata dflash2: %lld-token draft head (%.1f MiB), drafter %.0f MiB of VRAM (Q4_0 weights, %s)\n", (long long) n_dvocab_,
+                 (double) (n_dvocab_ * row_bytes) / 1048576.0, (double) vram_ / 1048576.0,
+                 cb_q4_ ? "selector codebooks: Q4_0 rows" : "selector codebooks: bf16 rows");
     return true;
 } catch (const std::exception& e) {
     err = std::string("dflash2: ") + e.what();
@@ -400,6 +417,8 @@ bool Dflash2Drafter::record_block(std::string& err) {
     using namespace kernels;
     try {
         const int B = kRows;
+        const int cstride = conv_stride();
+        const int chalf = cstride / 2;
         embed_(d_meta_ + 24, B, h_, cs_);
         df2_rms_quant(h_, f32("layers.0.input_layernorm.weight"), xn_, B, N_, eps_, xqp_, xdp_, cs_);
         for (int l = 0; l < L_; ++l) {
@@ -412,29 +431,30 @@ bool Dflash2Drafter::record_block(std::string& err) {
             const std::string op = p + "self_attn.o_proj.weight";
             const std::string dp = p + "mlp.down_proj.weight";
             gemm({akp.c_str()}, {dyn_}, B, xqp_, xdp_);
-            df2_conv_quant(xn_, dyn_, 640, base_a, B, N_, group_, xqp_, xdp_, cs_);
+            df2_conv_quant(xn_, dyn_, cstride, base_a, B, N_, group_, xqp_, xdp_, cs_);
             gemm({qp.c_str(), kp.c_str(), vp.c_str()}, {q_, k_, v_}, B, xqp_, xdp_);
             df2_norm_rope_qk(q_, k_, f32(p + "self_attn.q_norm.weight"), f32(p + "self_attn.k_norm.weight"), rt_blk_, qn_, kblk_, B, NH_, NKV_, eps_, cs_);
-            df2_attention(qn_, kring_[l], vring_[l], kblk_, v_, d_meta_ + 17, kRing, window_, part_, xqp_, xdp_, cs_, tag_, d_meta_ + 18);
+            df2_attention(qn_, kring_[l], vring_[l], kblk_, v_, d_meta_ + 17, kRing, window_, NH_, NKV_, part_, xqp_, xdp_, cs_, tag_, d_meta_ + 18);
             gemm({op.c_str()}, {o_}, B, xqp_, xdp_);
-            df2_conv_rms_quant(o_, dyn_ + 320, 640, base_a + 2 * N_, h_, f32(p + "post_attention_layernorm.weight"), xn_, B, N_, group_, eps_, xqp_, xdp_, cs_);
+            df2_conv_rms_quant(o_, dyn_ + chalf, cstride, base_a + 2 * N_, h_, f32(p + "post_attention_layernorm.weight"), xn_, B, N_, group_, eps_, xqp_, xdp_, cs_);
             gemm({mkp.c_str()}, {dyn_}, B, xqp_, xdp_);
-            df2_conv_quant(xn_, dyn_, 640, base_m, B, N_, group_, xqp_, xdp_, cs_);
+            df2_conv_quant(xn_, dyn_, cstride, base_m, B, N_, group_, xqp_, xdp_, cs_);
             gemm({gp.c_str(), up.c_str()}, {gate_, up_}, B, xqp_, xdp_);
             df2_swiglu_quant(gate_, up_, B, I_, xqp_, xdp_, cs_);
             gemm({dp.c_str()}, {mlp_}, B, xqp_, xdp_);
             // the next layer's input norm, or after the last layer the final norm (-> fn_, the rows the head and the selector read)
             const std::string next_gamma = l + 1 < L_ ? "layers." + std::to_string(l + 1) + ".input_layernorm.weight" : std::string("norm.weight");
-            df2_conv_rms_quant(mlp_, dyn_ + 320, 640, base_m + 2 * N_, h_, f32(next_gamma), l + 1 < L_ ? xn_ : fn_, B, N_, group_, eps_, xqp_, xdp_, cs_);
+            df2_conv_rms_quant(mlp_, dyn_ + chalf, cstride, base_m + 2 * N_, h_, f32(next_gamma), l + 1 < L_ ? xn_ : fn_, B, N_, group_, eps_, xqp_, xdp_, cs_);
         }
         native_quantize_q8_1(fn_ + N_, xq_, N_, ndraft_, cs_);   // rows 1..ndraft, the head's format
         df2_quant_rows(fn_ + N_, N_, ndraft_, xqp_, xdp_, cs_);   // and the selector projection's
         gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, ndraft_, xqp_, xdp_);
         native_mmvq(head_type_, head_w_, xq_, logits_, N_, (int) n_dvocab_, ndraft_, cs_);
         df2_topk(logits_, (int) n_dvocab_, dvocab_, ndraft_, topscratch_, topval_, toptok_, cs_);
-        df2_select(hsel_, topval_, toptok_, reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.predecessor_codebook").off),
-                   reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.successor_codebook").off), rank_, ndraft_, d_meta_ + 16, d_out_,
-                   reinterpret_cast<float*>(d_out_) + 16, cs_);
+        df2_select(hsel_, topval_, toptok_,
+                   reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.predecessor_codebook").off),
+                   reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.successor_codebook").off),
+                   rank_, ndraft_, d_meta_ + 16, d_out_, reinterpret_cast<float*>(d_out_) + 16, cs_, cb_q4_);
     } catch (const std::exception& e) {
         err = e.what();
         return false;
@@ -477,11 +497,6 @@ bool Dflash2Drafter::prepare(const float* taps, std::string& err) try {
 }
 
 // ---- ring log -----------------------------------------------------------------------------------------------------------------------------------------
-// The ring holds the last 2064 positions of the lineage it was filled for.  Resuming a prompt below the highest position written (a repeated or rewound prefix,
-// a parked conversation brought back) leaves the part of the first draft's window [n - 2047, resume) either overwritten by the later positions (the slots are
-// position % 2064) or never written for this lineage.  The K/V rows are a function of the quantized hidden rows (codes and block scales after hidden_norm) alone,
-// so those rows are logged as the updates make them (2.9 KB a position), per lineage, and a rebuild runs record_kv over them: the same kernels on the same bytes,
-// so the rebuilt K/V rows are bitwise those of the original update.  (Port of the CUDA drafter's ring log, DF2-NV's f-0291-df2-ring.)
 bool Dflash2Drafter::Lineage::logged(int64_t pos) const {
     const size_t c = (size_t) (pos / kLogChunk);
     return pos >= 0 && c < chunks.size() && chunks[c] && chunks[c]->ok[(size_t) (pos % kLogChunk)] != 0;
@@ -494,12 +509,12 @@ uint64_t Dflash2Drafter::Lineage::bytes() const {
     return b;
 }
 
-Dflash2Drafter::LogChunk& Dflash2Drafter::Lineage::writable(size_t chunk) {
+Dflash2Drafter::LogChunk& Dflash2Drafter::Lineage::writable(size_t chunk, int n_embd) {
     if (chunks.size() <= chunk) chunks.resize(chunk + 1);
     if (!chunks[chunk]) {
         auto c = std::make_shared<LogChunk>();
-        c->q.assign((size_t) kLogChunk * 2560, 0);
-        c->d.assign((size_t) kLogChunk * 80, 0.0f);
+        c->q.assign((size_t) kLogChunk * (size_t) n_embd, 0);
+        c->d.assign((size_t) kLogChunk * (size_t) (n_embd / 32), 0.0f);
         c->ok.assign((size_t) kLogChunk, 0);
         chunks[chunk] = std::move(c);
     } else if (chunks[chunk].use_count() > 1) {
@@ -508,7 +523,7 @@ Dflash2Drafter::LogChunk& Dflash2Drafter::Lineage::writable(size_t chunk) {
     return *chunks[chunk];
 }
 
-void Dflash2Drafter::Lineage::truncate(int64_t keep) {
+void Dflash2Drafter::Lineage::truncate(int64_t keep, int n_embd) {
     keep = std::max<int64_t>(0, keep);
     const size_t c0 = (size_t) (keep / kLogChunk);
     for (size_t c = c0 + 1; c < chunks.size(); ++c) chunks[c].reset();
@@ -517,7 +532,7 @@ void Dflash2Drafter::Lineage::truncate(int64_t keep) {
         if (keep % kLogChunk == 0) {
             chunks[c0].reset();
         } else {
-            LogChunk& ch = writable(c0);
+            LogChunk& ch = writable(c0, n_embd);
             for (int i = (int) (keep % kLogChunk); i < kLogChunk; ++i) ch.ok[(size_t) i] = 0;
         }
     }
@@ -571,12 +586,13 @@ void Dflash2Drafter::log_fetch(int n) {
 
 void Dflash2Drafter::log_flush() {
     if (!log_on_ || pend_pos0_ < 0) return;
+    const size_t nq = (size_t) N_, nd = (size_t) (N_ / 32);
     for (int i = 0; i < pend_n_; ++i) {
         const int64_t pos = pend_pos0_ + i;
-        LogChunk& ch = cur_.writable((size_t) (pos / kLogChunk));
+        LogChunk& ch = cur_.writable((size_t) (pos / kLogChunk), N_);
         const size_t r = (size_t) (pos % kLogChunk);
-        std::memcpy(&ch.q[r * 2560], h_logq_ + (size_t) i * 2560, 2560);
-        std::memcpy(&ch.d[r * 80], h_logd_ + (size_t) i * 80, 80 * sizeof(float));
+        std::memcpy(&ch.q[r * nq], h_logq_ + (size_t) i * nq, nq);
+        std::memcpy(&ch.d[r * nd], h_logd_ + (size_t) i * nd, nd * sizeof(float));
         ch.ok[r] = 1;
     }
     pend_pos0_ = -1;
@@ -596,16 +612,16 @@ bool Dflash2Drafter::rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* 
     if (pos.empty()) return true;
     const OnDevice on_device(device_);
     const size_t rows = pos.size();
-    const size_t cap = (size_t) kRing;   // a window is at most 2048 rows
-    std::vector<int8_t> q(rows * 2560);
-    std::vector<float> d(rows * 80);
+    const size_t nq = (size_t) N_, nd = (size_t) (N_ / 32);
+    std::vector<int8_t> q(rows * nq);
+    std::vector<float> d(rows * nd);
     std::vector<float> tab(rows * 128);   // the rope tables of the rows, two floats [64] each, computed on the host (no device FP64)
     for (size_t i = 0; i < rows; ++i) {
         const int64_t p = pos[i];
         const LogChunk& ch = *cur_.chunks[(size_t) (p / kLogChunk)];
         const size_t r = (size_t) (p % kLogChunk);
-        std::memcpy(&q[i * 2560], &ch.q[r * 2560], 2560);
-        std::memcpy(&d[i * 80], &ch.d[r * 80], 80 * sizeof(float));
+        std::memcpy(&q[i * nq], &ch.q[r * nq], nq);
+        std::memcpy(&d[i * nd], &ch.d[r * nd], nd * sizeof(float));
     }
     for (size_t r0 = 0; r0 < rows; r0 += kRows)
         kernels::df2_rope_table_cpu(pos.data() + r0, (int) std::min<size_t>(kRows, rows - r0), theta_, tab.data() + r0 * 128);
@@ -618,7 +634,7 @@ bool Dflash2Drafter::rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* 
     for (size_t r0 = 0; ok && r0 < rows; r0 += kRows) {
         const int m = (int) std::min<size_t>(kRows, rows - r0);
         cs_->memcpy(rt_ctx_, tab.data() + r0 * 128, (size_t) m * 128 * 4);   // this batch's table before its kernels (an in-order queue)
-        ok = record_kv(m, rb_q_ + r0 * 2560, rb_d_ + r0 * 80, rb_pos_ + r0, err);
+        ok = record_kv(m, rb_q_ + r0 * nq, rb_d_ + r0 * nd, rb_pos_ + r0, err);
     }
     cs_->wait();   // (the host vectors die with this scope)
     if (!ok) return false;
@@ -680,7 +696,7 @@ bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume
         copy.chunks = cur_.chunks;
         stash_push(std::move(copy));
     }
-    if ((int64_t) cur_.hist.size() > resume) { cur_.hist.resize((size_t) resume); cur_.truncate(resume); }
+    if ((int64_t) cur_.hist.size() > resume) { cur_.hist.resize((size_t) resume); cur_.truncate(resume, N_); }
     if (!covered) cur_.hist.assign(ids, ids + resume);
     // the window the first draft reads, below `resume` (the prompt's own taps cover [resume, n)): every slot that does not hold its row is rebuilt from the log
     int64_t rebuilt = 0, missing = 0;
@@ -714,7 +730,7 @@ bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume
 
 void Dflash2Drafter::note_rows(const int32_t* toks, int64_t n, int64_t pos0) {
     if (pos0 < 0) return;
-    if ((int64_t) cur_.hist.size() > pos0) { cur_.hist.resize((size_t) pos0); if (log_on_) cur_.truncate(pos0); }
+    if ((int64_t) cur_.hist.size() > pos0) { cur_.hist.resize((size_t) pos0); if (log_on_) cur_.truncate(pos0, N_); }
     if ((int64_t) cur_.hist.size() < pos0) return;   // a gap: the history stops being a prefix, so it stays where it is (the next begin_request starts over)
     cur_.hist.insert(cur_.hist.end(), toks, toks + n);
 }

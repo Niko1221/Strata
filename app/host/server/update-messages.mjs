@@ -20,6 +20,8 @@ export const UPDATE_WAITING_FOR_LOCK = 'Waiting for the update check to finishâ€
 export const APP_UPDATER_NOT_READY = 'The app updater is not ready yet. Try again in a moment.';
 /** The shell's own check for a new app version did not work (feed unreachable...). Same rule; Settings shows the same sentence after every finished update. */
 export const APP_CHECK_FAILED = "Strata couldn't check for a new version of the app itself. Try again later.";
+/** A Control update was installed. The host keeps running the Control it started with until it starts again (it only switches without a restart on the first-run card), so say how to get the new one. */
+export const CONTROL_UPDATED = 'Strata is updated. The new version is used the next time Strata starts: quit Strata completely (also from the tray icon, if it runs there), then open it again.';
 
 /** True when the failure looks like a computer with no internet (no DNS, no route, refused), not a slow or broken server. */
 export function looksOffline(error) {
@@ -43,8 +45,13 @@ export function plainUpdateError(error, subject = 'engine', retry = undefined) {
     message = 'An update is already running.';
     next = `Wait a moment, then press ${button} in Settings.`;
   } else if (code === 'engine_serving' || exit === 7 || /is serving/i.test(raw)) {
-    message = 'A model is running, so nothing was changed.';
-    next = `Unload the model in Models, then press ${button} in Settings.`;
+    if (retry) {
+      message = 'A model is running, so nothing was changed.';
+      next = `Unload the model in Models, then press ${button} in Settings.`;
+    } else {
+      message = 'A model is running.';
+      next = 'Unload it in Models first, then try again.';
+    }
   } else if (/test start|did not start correctly|did not answer a one-token|did not become ready/i.test(raw)) {
     message = `The new ${subject} didn't start correctly, so nothing was changed. ${keep}`;
   } else if (looksOffline(error) || looksOffline(raw)) {

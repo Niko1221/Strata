@@ -67,7 +67,11 @@ export async function checkComponentUpdates({ control, appUpdater = null, appVer
   const installedEngine = engine.installed?.version ?? null;
   const offered = engine.offered?.version ?? null;
   const engineView = { installedVersion: installedEngine, latestVersion: offered ?? undefined, canInstall: engine.status === 'available' || engine.status === 'install' };
-  if (engine.status === 'available' && engine.installed_locally) Object.assign(engineView, { status: 'available', message: 'A newer engine is already on this computer. Update switches to it; nothing is downloaded.' });
+  // The same Update engine action also updates every installed model engine. Control gives these versions as strings.
+  const shapes = Array.isArray(report.shape_engines) ? report.shape_engines.filter(row => row?.shape && row.installed) : [];
+  const offers = shapes.filter(row => row.status === 'available' && row.offered)
+    .map(row => `${row.title || row.shape} ${row.installed} → ${row.offered} (${mib(row.download_bytes)})`);
+  if (engine.status === 'available' && engine.installed_locally) Object.assign(engineView, { status: 'available', message: offers.length ? 'A newer engine is already on this computer. Update switches to it.' : 'A newer engine is already on this computer. Update switches to it; nothing is downloaded.' });
   else if (engine.status === 'available') Object.assign(engineView, { status: 'available', message: `A new engine is available (${mib(engine.download_bytes)}).` });
   else if (engine.status === 'install') Object.assign(engineView, { status: 'available', message: `This PC needs an engine to run models. Press Update engine to download it (${mib(engine.download_bytes)}).` });
   // A version that failed its test start here is held back by Control for a day (status failed-before). It is not 'up to date': the row says what happened and
@@ -77,17 +81,28 @@ export async function checkComponentUpdates({ control, appUpdater = null, appVer
   else if (engine.status === 'wrong-make') Object.assign(engineView, { status: 'unavailable', message: engine.note ?? 'Nothing was changed: the update was for another make of graphics card.', details: (engine.reasons ?? []).join('\n') || undefined });
   else if (engine.status === 'not-in-feed') Object.assign(engineView, { status: 'current', message: 'No engine update is listed right now.' });
   else Object.assign(engineView, { status: 'unavailable', message: "There isn't an engine for this PC's graphics card yet.", details: (engine.reasons ?? []).join('\n') || undefined });
+  // Keep the generic refusal and skip intact: this shared action passes --force.
+  if (offers.length && engine.status !== 'skipped' && engine.status !== 'wrong-make') {
+    if (engineView.canInstall) offers.unshift(engineView.message);
+    Object.assign(engineView, { status: 'available', canInstall: true, message: offers.join(' · ') });
+  } else if (engine.status === 'not-used' && shapes.length && shapes.every(row => row.status === 'current')) {
+    Object.assign(engineView, { status: 'current', message: 'The engine is up to date.' });
+  }
   const control_ = report.control ?? {};
   const app = report.app ?? {};
+  // The signed feed can publish a release for other platforms while keeping this app on its current version.
+  const noAppRelease = app.status === 'none-for-this-pc';
   let appNew = app.status === 'available' ? app.offered : null;
   let appNotes = app.notes ?? '';
   let appCheckFailed = null;   // the shell's own (Tauri) check threw: before this, the Settings check hid it and showed only Control's text
   let appCannot = null;   // browser mode: the app window's updater is not running, so the app itself cannot be updated from here
-  if (appUpdater) {
+  let installPathWarning = null;
+  if (appUpdater && !noAppRelease) {
     try {
       const verdict = await appUpdater.check();
       appNew = verdict.available ? verdict.version : null;
       appNotes = verdict.notes ?? appNotes;
+      installPathWarning = formatInstallPathWarning(verdict);
     } catch (error) {
       if (error?.code === 'app-update-unavailable' && appUpdater.unavailable) appCannot = appUpdater.unavailable;
       else appCheckFailed = String(error?.message ?? error ?? 'The app update check failed.');   // the app's own check did not work: say so, raw text behind Details
@@ -98,9 +113,28 @@ export async function checkComponentUpdates({ control, appUpdater = null, appVer
   const appCheckLine = "Strata couldn't check for a new version of the app itself. Try again later.";
   if (appNew || controlNew) Object.assign(strata, { status: 'available', latestVersion: appNew ?? controlNew, message: `A new version of Strata is available.${appNotes ? ` ${appNotes}` : ''}${appNew && appCannot ? ` ${appCannot}` : ''}${appCheckFailed ? ` ${appCheckLine}` : ''}` });
   else if (appCheckFailed) Object.assign(strata, { status: 'error', message: appCheckLine });
+  else if (noAppRelease) Object.assign(strata, { status: 'no-releases', message: 'No Strata app update is listed for this platform.' });
   else Object.assign(strata, { status: 'current', message: 'Strata is up to date.' });
   if (appCheckFailed) strata.details = appCheckFailed;
+  if (installPathWarning) strata.installPathWarning = installPathWarning;
   return { checkedAt, feed: report.feed, strata, engine: engineView, serving: report.serving ?? [] };
+}
+
+/**
+ * Plain-English warning for #6573 when the running Windows executable lives in a different folder than the Windows
+ * installer registry entry (manual relocation) and/or when custom launcher profile env vars are active.
+ */
+export function formatInstallPathWarning(verdict) {
+  if (!verdict || typeof verdict !== 'object') return null;
+  const parts = [];
+  if (verdict.installPathMismatch && verdict.installDir && verdict.registeredInstallDir) {
+    parts.push(`Strata is running from ${verdict.installDir}, while Windows has ${verdict.registeredInstallDir} registered. Updating will install into ${verdict.installDir} and update the Windows registration.`);
+  }
+  const customEnv = Array.isArray(verdict.customProfileEnv) ? verdict.customProfileEnv.filter(Boolean) : [];
+  if (customEnv.length) {
+    parts.push(`This session uses custom profile paths (${customEnv.join(', ')}). Reopen Strata through that launcher after updating to keep the same profile.`);
+  }
+  return parts.length ? parts.join(' ') : null;
 }
 
 /**
@@ -109,7 +143,15 @@ export async function checkComponentUpdates({ control, appUpdater = null, appVer
  * read), installed (an engine is already here), wrong-make (an engine for another make of card is installed).
  */
 export async function engineFirstRun({ control, gpus = [] }) {
-  const cards = gpus.map(g => ({ name: g.name ?? 'Graphics card', vramGb: g.vramGb ?? null }));
+  const cards = gpus.map(g => ({
+    name: g.name ?? 'Graphics card',
+    vramGb: g.vramGb ?? null,
+    ...(g.arch != null ? { arch: g.arch } : {}),
+    ...(g.uma != null ? { uma: g.uma } : {}),
+    ...(g.integrated != null ? { integrated: g.integrated } : {}),
+    ...(g.unified_gb != null ? { unified_gb: g.unified_gb } : {}),
+    ...(g.usable != null ? { usable: g.usable } : {}),
+  }));
   let report;
   try {
     report = await control.updateCheck({});

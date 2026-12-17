@@ -23,6 +23,14 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+static void set_env_var(const char* name, const char* val) { _putenv_s(name, val); }
+static void unset_env_var(const char* name) { _putenv_s(name, ""); }
+#else
+static void set_env_var(const char* name, const char* val) { setenv(name, val, 1); }
+static void unset_env_var(const char* name) { unsetenv(name); }
+#endif
+
 using strata::core::Dflash2Drafter;
 
 namespace {
@@ -32,7 +40,7 @@ void check(bool ok, const char* what) {
     if (!ok) ++g_fail;
 }
 
-constexpr int kTap = 12800;   // 5 taps x 2560
+// Tap width and KV geometry come from the loaded pack (n_taps * n_embd, n_layers, n_kv_heads).
 
 float tap_value(uint32_t lineage, int64_t pos, int i) {
     uint32_t x = (uint32_t) pos * 2654435761u ^ (uint32_t) i * 40503u ^ lineage * 97531u;
@@ -44,12 +52,13 @@ float tap_value(uint32_t lineage, int64_t pos, int i) {
 int32_t token_of(uint32_t lineage, int64_t pos) { return (int32_t) (1000 + ((uint32_t) pos * 7919u + lineage * 104729u) % 50000u); }
 
 bool feed(Dflash2Drafter& d, float* dev, uint32_t lineage, int64_t from, int64_t to, std::string& err) {
-    std::vector<float> h((size_t) 256 * kTap);
+    const int tap_w = d.n_taps() * d.n_embd();
+    std::vector<float> h((size_t) 256 * (size_t) tap_w);
     for (int64_t p0 = from; p0 < to; p0 += 256) {
         const int64_t n = std::min<int64_t>(256, to - p0);
         for (int64_t r = 0; r < n; ++r)
-            for (int i = 0; i < kTap; ++i) h[(size_t) r * kTap + (size_t) i] = tap_value(lineage, p0 + r, i);
-        if (cudaMemcpy(dev, h.data(), (size_t) n * kTap * 4, cudaMemcpyHostToDevice) != cudaSuccess) { err = "upload"; return false; }
+            for (int i = 0; i < tap_w; ++i) h[(size_t) r * (size_t) tap_w + (size_t) i] = tap_value(lineage, p0 + r, i);
+        if (cudaMemcpy(dev, h.data(), (size_t) n * (size_t) tap_w * 4, cudaMemcpyHostToDevice) != cudaSuccess) { err = "upload"; return false; }
         if (!d.context(dev, n, p0, err)) return false;
         std::vector<int32_t> tk((size_t) n);
         for (int64_t r = 0; r < n; ++r) tk[(size_t) r] = token_of(lineage, p0 + r);
@@ -64,12 +73,13 @@ std::vector<int32_t> ids_of(uint32_t lineage, int64_t n) {
     return v;
 }
 
-// bytes of slot s of layer l: K and V, 8 heads x 128 floats
-bool slot_equal(const std::vector<float>& a, const std::vector<float>& b, int slot) {
-    const size_t per = (size_t) Dflash2Drafter::kRing * 8 * 128;
-    for (int l = 0; l < 5; ++l)
+// bytes of slot s of layer l: K and V, n_kv_heads x 128 floats
+bool slot_equal(const Dflash2Drafter& d, const std::vector<float>& a, const std::vector<float>& b, int slot) {
+    const int nkv = d.n_kv_heads(), nl = d.n_layers();
+    const size_t per = (size_t) Dflash2Drafter::kRing * (size_t) nkv * 128;
+    for (int l = 0; l < nl; ++l)
         for (int kv = 0; kv < 2; ++kv)
-            for (int h = 0; h < 8; ++h) {
+            for (int h = 0; h < nkv; ++h) {
                 const size_t off = ((size_t) l * 2 + (size_t) kv) * per + ((size_t) h * Dflash2Drafter::kRing + (size_t) slot) * 128;
                 if (std::memcmp(&a[off], &b[off], 128 * 4) != 0) return false;
             }
@@ -87,7 +97,7 @@ int count_bad(Dflash2Drafter& d, const std::vector<float>& ref, int64_t lo, int6
     for (int64_t p = lo; p < hi; ++p) {
         const int slot = (int) (p % Dflash2Drafter::kRing);
         if ((tags[(size_t) slot] & 0xFFFFFFFFll) != p || tags[(size_t) slot] < 0) { ++*wrong_tag; ++bad; continue; }
-        if (!slot_equal(now, ref, slot)) ++bad;
+        if (!slot_equal(d, now, ref, slot)) ++bad;
     }
     return bad;
 }
@@ -101,11 +111,13 @@ int main(int argc, char** argv) {
     std::string err;
     const int64_t P = 4227, N = 4232;   // the resumed prefix and the prompt (the agent prompt's numbers)
     float* dev = nullptr;
-    cudaMalloc((void**) &dev, (size_t) 256 * kTap * 4);
     std::printf("dflash2_ring_test%s\n", log_off_run ? " (STRATA_DF2_RING_LOG=0)" : "");
 
     auto fresh = [&](Dflash2Drafter& d) -> bool {
         if (!d.load(argv[1], device, err)) { std::printf("load: %s\n", err.c_str()); return false; }
+        if (dev == nullptr && cudaMalloc((void**) &dev, (size_t) 256 * (size_t) d.n_taps() * (size_t) d.n_embd() * 4) != cudaSuccess) {
+            std::printf("cudaMalloc dev failed\n"); return false;
+        }
         return true;
     };
     std::vector<float> ref;
@@ -187,10 +199,10 @@ int main(int argc, char** argv) {
     }
     {   // ---- 5 evicted
         std::printf("5 evicted (stash budget 0)\n");
-        setenv("STRATA_DF2_LOG_MIB", "0", 1);
+        set_env_var("STRATA_DF2_LOG_MIB", "0");
         Dflash2Drafter d;
         if (!fresh(d)) return 2;
-        unsetenv("STRATA_DF2_LOG_MIB");
+        unset_env_var("STRATA_DF2_LOG_MIB");
         if (!feed(d, dev, 1, 0, P, err)) return 2;
         const std::vector<int32_t> idsB = ids_of(2, 3000);
         bool cold = false;

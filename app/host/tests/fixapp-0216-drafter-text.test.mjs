@@ -88,7 +88,7 @@ test('a load that fetches the drafter says so at once, with the size, and keeps 
     { event: 'progress', step: 'Making the drafter ready for this engine…', done: 0, total: 0 }] });
   try {
     await f.native.refresh(true);
-    const job = await finish(f.native, f.native.operation('load', { model: 'ud_q4_k_xl' }).id);
+    const job = await finish(f.native, f.native.operation('load', { model: 'ud_q4_k_xl', downloadDrafter: true }).id);
     assert.equal(job.state, 'done', job.error);
     assert.equal(f.state.fetches, 1);
     assert.deepEqual(f.seen[0], { summary: DRAFTER_DOWNLOAD_SUMMARY, details: '1.2 GB' }, 'before the first figure');
@@ -102,7 +102,7 @@ test('no size in the plan: the line is still there, without a figure', async () 
   const f = fixture({ plan: needs(undefined) });
   try {
     await f.native.refresh(true);
-    const job = await finish(f.native, f.native.operation('load', { model: 'ud_q4_k_xl' }).id);
+    const job = await finish(f.native, f.native.operation('load', { model: 'ud_q4_k_xl', downloadDrafter: true }).id);
     assert.equal(job.state, 'done', job.error);
     assert.deepEqual(f.seen[0], { summary: DRAFTER_DOWNLOAD_SUMMARY, details: undefined });
   } finally { await f.native.close(); f.cleanup(); }
@@ -122,7 +122,7 @@ test('a load with the drafter already here never says it is downloading', async 
   const f = fixture({ plan: options => options.configPath ? { ok: true, serves: true, split: false, choice: 'dflash2', drafter: 'dflash2', needed: false, gb: 0, mtp_needed: false, line: 'Drafting: DFlash2' } : { ok: true, serves: true, choice: 'dflash2', split: false } });
   try {
     await f.native.refresh(true);
-    const job = await finish(f.native, f.native.operation('load', { model: 'ud_q4_k_xl' }).id);
+    const job = await finish(f.native, f.native.operation('load', { model: 'ud_q4_k_xl', downloadDrafter: true }).id);
     assert.equal(job.state, 'done', job.error);
     assert.equal(f.state.fetches, 0);
     assert.notEqual(job.summary, DRAFTER_DOWNLOAD_SUMMARY);

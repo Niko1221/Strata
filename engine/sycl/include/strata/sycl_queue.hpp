@@ -7,6 +7,7 @@
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
 #include <cstdlib>
+#include "strata/core/device_lost.hpp"
 
 namespace strata {
 inline sycl::queue* q_of(const void* stream) {
@@ -45,48 +46,61 @@ inline void big_fill_zero(sycl::queue& q, void* p, size_t bytes, size_t chunk = 
 // from zeMemAllocHost with ZE_HOST_MEM_ALLOC_FLAG_BIAS_UNCACHED does work there (sycl/probe/doorbell.cpp mode 2,
 // "HANDSHAKE OK"), so those buffers come from it when the Level Zero headers are present (libze-dev), else from
 // sycl::malloc_host. STRATA_HOST_UNCACHED=0 turns it off.
-#if defined(__has_include)
-#if __has_include(<level_zero/ze_api.h>) && __has_include(<sycl/ext/oneapi/backend/level_zero.hpp>)
-#include <level_zero/ze_api.h>
-#include <sycl/ext/oneapi/backend/level_zero.hpp>
-#define STRATA_HAVE_ZE 1
-#endif
-#endif
+#include "strata/ze_abi.hpp"
 #include <cstdlib>
 #include <mutex>
 #include <unordered_set>
 namespace strata {
+// Early Level Zero / Unified Runtime environment defaults (before the first SYCL platform / device call):
+// ensures Level Zero v2 immediate command lists, >4 GiB single allocations, flat device hierarchy, Sysman VRAM
+// queries, and disabled persistent IGC disk cache (avoids stale-cache hangs across driver updates) on both
+// Windows and Linux whenever the caller has not overridden them.
+inline void ensure_sycl_env_init() {
+    auto set_default = [](const char* k, const char* v) {
+        if (std::getenv(k) != nullptr) return;
+#if defined(_WIN32)
+        _putenv_s(k, v);
+#else
+        setenv(k, v, 0);
+#endif
+    };
+    set_default("SYCL_UR_USE_LEVEL_ZERO_V2", "1");
+    set_default("UR_LOADER_USE_LEVEL_ZERO_V2", "1");
+    set_default("UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS", "1");
+    set_default("ZE_FLAT_DEVICE_HIERARCHY", "FLAT");
+    set_default("SYCL_CACHE_PERSISTENT", "0");
+    set_default("ZES_ENABLE_SYSMAN", "1");
+}
+
 namespace detail {
 inline std::unordered_set<void*>& uncached_set() { static std::unordered_set<void*> s; return s; }
 inline std::mutex& uncached_mu() { static std::mutex m; return m; }
 }  // namespace detail
 inline void* host_malloc_polled(size_t bytes, sycl::queue& q) {
-#ifdef STRATA_HAVE_ZE
     static const bool on = [] { const char* v = std::getenv("STRATA_HOST_UNCACHED"); return !(v && v[0] == '0'); }();
-    if (on && q.get_backend() == sycl::backend::ext_oneapi_level_zero) {
+    const auto& z = strata::ze::api();
+    if (on && z.loaded && q.get_backend() == sycl::backend::ext_oneapi_level_zero) {
         auto ctx = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q.get_context());
         ze_host_mem_alloc_desc_t d{ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC, nullptr, ZE_HOST_MEM_ALLOC_FLAG_BIAS_UNCACHED};
         void* p = nullptr;
-        if (zeMemAllocHost(ctx, &d, bytes, 64, &p) == ZE_RESULT_SUCCESS && p != nullptr) {
+        if (z.memAllocHost(ctx, &d, bytes, 64, &p) == ZE_RESULT_SUCCESS && p != nullptr) {
             std::lock_guard<std::mutex> lk(detail::uncached_mu());
             detail::uncached_set().insert(p);
             return p;
         }
     }
-#endif
     return sycl::malloc_host(bytes, q);
 }
 inline void host_free_polled(void* p, sycl::queue& q) {
     if (p == nullptr) return;
-#ifdef STRATA_HAVE_ZE
-    {
+    const auto& z = strata::ze::api();
+    if (z.loaded) {
         std::lock_guard<std::mutex> lk(detail::uncached_mu());
         if (detail::uncached_set().erase(p)) {
-            zeMemFree(sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q.get_context()), p);
+            z.memFree(sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q.get_context()), p);
             return;
         }
     }
-#endif
     sycl::free(p, q);
 }
 }  // namespace strata
@@ -121,13 +135,44 @@ namespace strata {
 // intel_gpu_driver() has no sysfs to read): the architecture enum when the runtime knows it, else the marketing name
 // ("Intel(R) Arc(TM) Pro B70", "... A750 ..."). Battlemage = Arc B-series / Pro B-series (B570 B580 B50 B60 B65 B70).
 enum class IntelGpuGen { Unknown, Alchemist, Battlemage };
+// Is this GPU an Xe3 (Panther Lake, built into the processor)?  It has the Battlemage cards' matrix (DPAS) units,
+// 16- and 32-lane sub-groups and 256-register threads.  By the architecture id: compute runtime 26.35 names an Arc Pro
+// B390 "Intel(R) Graphics [0xb086]", which the name rule below does not take for Battlemage, and reports it as
+// intel_gpu_ptl_h.  Other Xe3 parts (Wildcat Lake) and the Xe2 GPUs built into Lunar Lake are not matched.
+inline bool intel_gpu_xe3(const sycl::device& d) {
+    if (!d.is_gpu()) return false;
+    try {
+        namespace exp = sycl::ext::oneapi::experimental;
+        const auto a = d.get_info<exp::info::device::architecture>();
+        return a == exp::architecture::intel_gpu_ptl_h || a == exp::architecture::intel_gpu_ptl_u;
+    } catch (...) {
+    }
+    return false;
+}
+// What STRATA_INTEL_GEN asks for (battlemage | alchemist | unknown), or -1 when it is unset: a way to measure a GPU on
+// another generation's kernels, and to take one back off them.
+inline int intel_gpu_gen_override() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_INTEL_GEN");
+        if (e == nullptr || e[0] == '\0') return -1;
+        const std::string s(e);
+        if (s == "battlemage") return (int) IntelGpuGen::Battlemage;
+        if (s == "alchemist") return (int) IntelGpuGen::Alchemist;
+        if (s == "unknown") return (int) IntelGpuGen::Unknown;
+        std::fprintf(stderr, "strata: STRATA_INTEL_GEN=%s is not battlemage, alchemist or unknown; ignored\n", e);
+        return -1;
+    }();
+    return v;
+}
 inline IntelGpuGen intel_gpu_gen(const sycl::device& d) {
     if (!d.is_gpu()) return IntelGpuGen::Unknown;
+    if (const int o = intel_gpu_gen_override(); o >= 0) return (IntelGpuGen) o;
     try {
         {
             namespace exp = sycl::ext::oneapi::experimental;
             const auto a = d.get_info<exp::info::device::architecture>();
-            if (a == exp::architecture::intel_gpu_bmg_g21 || a == exp::architecture::intel_gpu_bmg_g31)
+            if (a == exp::architecture::intel_gpu_bmg_g21 || a == exp::architecture::intel_gpu_bmg_g31 ||
+                a == exp::architecture::intel_gpu_lnl_m)
                 return IntelGpuGen::Battlemage;
             if (a == exp::architecture::intel_gpu_acm_g10 || a == exp::architecture::intel_gpu_acm_g11 ||
                 a == exp::architecture::intel_gpu_acm_g12)
@@ -135,16 +180,22 @@ inline IntelGpuGen intel_gpu_gen(const sycl::device& d) {
         }
     } catch (...) {
     }
+    // #6448: an Xe3 GPU runs the Battlemage kernels and gets their defaults.  STRATA_INTEL_GEN=unknown takes it back
+    // off them.
+    if (intel_gpu_xe3(d)) return IntelGpuGen::Battlemage;
     std::string n;
     try { n = d.get_info<sycl::info::device::name>(); } catch (...) { return IntelGpuGen::Unknown; }
     if (n.find("Intel") == std::string::npos) return IntelGpuGen::Unknown;
     // "Intel(R) Graphics [0xe223]": drivers that print the PCI id instead of a marketing name (the B70 on Linux)
     if (const size_t b = n.find("[0x"); b != std::string::npos) {
         const unsigned long id = std::strtoul(n.c_str() + b + 1, nullptr, 16);
-        if (id >= 0xE200 && id <= 0xE2FF) return IntelGpuGen::Battlemage;                 // BMG-G21 / G31
+        if ((id >= 0xE200 && id <= 0xE2FF) || (id >= 0x6400 && id <= 0x64FF))
+            return IntelGpuGen::Battlemage;                                              // BMG-G21 / G31 + Lunar Lake Xe2
         if ((id >= 0x5690 && id <= 0x56BF) || id == 0x56C0 || id == 0x56C1) return IntelGpuGen::Alchemist;   // DG2
     }
-    if (n.find("Battlemage") != std::string::npos) return IntelGpuGen::Battlemage;
+    if (n.find("Battlemage") != std::string::npos || n.find("Lunar Lake") != std::string::npos ||
+        n.find("140V") != std::string::npos || n.find("130V") != std::string::npos)
+        return IntelGpuGen::Battlemage;
     if (n.find("Alchemist") != std::string::npos) return IntelGpuGen::Alchemist;
     // "Arc(TM) Pro B70", "Arc(TM) B580", "Arc(TM) A750": a letter and 2-3 digits, as a whole word
     for (size_t i = 0; i + 2 < n.size(); ++i) {
@@ -155,6 +206,32 @@ inline IntelGpuGen intel_gpu_gen(const sycl::device& d) {
         return n[i] == 'B' ? IntelGpuGen::Battlemage : IntelGpuGen::Alchemist;
     }
     return IntelGpuGen::Unknown;
+}
+
+// #7135: BMG-G21 (Arc B580 / B570 / Pro B50, PCI 0xE200..0xE21F) and integrated Xe2/Xe3 GPUs vs discrete BMG-G31 (Arc Pro B60 / B65 / B70, 0xE220+).
+inline bool intel_gpu_bmg_g21(const sycl::device& d) {
+    if (!d.is_gpu()) return false;
+    if (d.has(sycl::aspect::ext_oneapi_is_integrated_gpu)) return true;
+    try {
+        namespace exp = sycl::ext::oneapi::experimental;
+        const auto a = d.get_info<exp::info::device::architecture>();
+        if (a == exp::architecture::intel_gpu_bmg_g21 || a == exp::architecture::intel_gpu_lnl_m) return true;
+        if (a == exp::architecture::intel_gpu_bmg_g31) return false;
+    } catch (...) {
+    }
+    std::string n;
+    try { n = d.get_info<sycl::info::device::name>(); } catch (...) { return false; }
+    if (const size_t b = n.find("[0x"); b != std::string::npos) {
+        const unsigned long id = std::strtoul(n.c_str() + b + 1, nullptr, 16);
+        if ((id >= 0xE200 && id <= 0xE21F) || (id >= 0x6400 && id <= 0x64FF)) return true;
+    }
+    for (const char* tag : {" B50", " B570", " B580"}) {
+        if (const size_t p = n.find(tag); p != std::string::npos) {
+            const size_t e = p + std::strlen(tag);
+            if (e == n.size() || n[e] == ' ' || n[e] == '(') return true;
+        }
+    }
+    return false;
 }
 // The Battlemage decode controls of PR #4185 (glorysdj): unset = `bm_default` for a Battlemage device and off for every other
 // device (Arc A-series included); a set value turns the control on ("1") or off ("0") whatever the device, as before. The

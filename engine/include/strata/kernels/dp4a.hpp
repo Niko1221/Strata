@@ -1,55 +1,43 @@
-// include/strata/kernels/dp4a.hpp - the two instructions the kernels use that Pascal (sm_60) does not have.
+// STRATA_DP4A(a, b, c): the signed four-lane byte dot product with an int32 accumulator, for device code, plus strata_spin_pause().
 //
-// The engine is written for compute capability 7.5 and newer and refuses older cards at CMake configure time
-// (a Pascal build passes -DSTRATA_EXPERIMENTAL_SM60=ON).  A GP100-class card is compute capability 6.0, which is
-// missing exactly two things the i-quant kernels rely on:
+//   STRATA_DP4A(a, b, c) == c + sum over k = 0..3 of (signed byte k of a) * (signed byte k of b), modulo 2^32.
 //
-//   * `__dp4a`, a byte-wise dot product, available from 6.1 (Pascal GP10x/GV11x).  The reference for its
-//     fallback is llama.cpp's own (`ggml/src/ggml-cuda/common.cuh`), since the kernels in this directory are
-//     transcribed from llama.cpp's vecdotq.cuh and that wrapper's operands are the same sites: it reinterprets
-//     the operands as SIGNED bytes and accumulates in int32, which is what `__dp4a` does for these calls.  The
-//     fallback below computes exactly that with four PTX `vmad` byte-select instructions, so it is bit-exact
-//     rather than merely close (tools/sm60_dp4a_check.cu checks it against the byte-wise form).
-//   * `__nanosleep`, available from 7.0 (Volta).  It only paces single-thread doorbell waits, so a loop that
-//     spins without it is correct, merely busier.
+// Where the hardware has the instruction (CUDA compute capability >= 6.1, and HIP through hip_compat) it is __dp4a.  Below 6.1 the
+// same value is formed in registers: each operand byte is sign-extended, multiplied, and the four products are added to c.  The
+// operands are plain values, so a and b may be the same register and c may share a register with either of them.
 //
-// Both are compile-time selections on `__CUDA_ARCH__`, so one source tree builds for Pascal and for RTX
-// 20/30/40/50 without a #define at the call sites.  A HIP build never takes either fallback: `__CUDA_ARCH__` is
-// undefined there, so `STRATA_DP4A` is `__dp4a` (which `hip_compat/intrinsics.hpp` provides) and the pause is
-// HIP's own `__nanosleep`.
 #pragma once
 
 #include <cstdint>
+
 #if defined(STRATA_HIP_GFX906)
-#include <cuda_runtime.h>   // gfx906: the compat layer (__forceinline__, __nanosleep, __dp4a)
+#include <cuda_runtime.h>   // the HIP compat layer: __dp4a, __nanosleep
 #endif
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 610
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 610)
+
+// Software form for sm_60 and older: four chained PTX `vmad` instructions, one per byte lane.  vmad with the .s32 types and a byte
+// selector (.b0 .. .b3) sign-extends the selected bytes of both sources, multiplies, and adds the third operand modulo 2^32 (no .sat).
+// Each lane is its own single-instruction asm statement, so an output register may share a register with any input without harm.
 __device__ __forceinline__ int strata_dp4a(const int a, const int b, const int c) {
-    // PTX vmad with byte selectors: compiles to four VMAD.S8.S8 (cuobjdump -sass), no byte extraction.
-    // Bit-exact with the byte-wise form it replaces: 1.07e9 cases (edge bytes, every per-lane byte pair, random),
-    // 0 mismatches, ~2.2x faster in isolation on a Tesla P100 (tools/sm60_dp4a_check.cu).
-    int r = c;
-    asm("vmad.s32.s32.s32 %0, %1.b0, %2.b0, %0;\n\t"
-        "vmad.s32.s32.s32 %0, %1.b1, %2.b1, %0;\n\t"
-        "vmad.s32.s32.s32 %0, %1.b2, %2.b2, %0;\n\t"
-        "vmad.s32.s32.s32 %0, %1.b3, %2.b3, %0;"
-        // The first instruction writes r before the remaining instructions
-        // have read a/b. Equal-valued operands must not share its register.
-        : "+&r"(r) : "r"(a), "r"(b));
+    int r;
+    asm("vmad.s32.s32.s32 %0, %1.b0, %2.b0, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c));
+    asm("vmad.s32.s32.s32 %0, %1.b1, %2.b1, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(r));
+    asm("vmad.s32.s32.s32 %0, %1.b2, %2.b2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(r));
+    asm("vmad.s32.s32.s32 %0, %1.b3, %2.b3, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(r));
     return r;
 }
 #define STRATA_DP4A(a, b, c) strata_dp4a((a), (b), (c))
+
 #else
+
 #define STRATA_DP4A(a, b, c) __dp4a((a), (b), (c))
+
 #endif
 
-/// Yield the thread while a doorbell flag is being polled.  The length of the pause is a backoff hint, not a
-/// contract, and only pre-Volta CUDA has no `__nanosleep` at all.
+// Yield the thread while a flag is polled.  Below compute capability 7.0 there is no sleep instruction and a plain spin is correct.
 __device__ __forceinline__ void strata_spin_pause() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
-    // sm_6x: the loop spins.  Every call site is a single-thread doorbell wait, so nothing else is delayed.
-#else
-    __nanosleep(100);
+#if !(defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700))
+    __nanosleep(100);   // every target but CUDA below 7.0 (HIP's compat layer has __nanosleep too)
 #endif
 }

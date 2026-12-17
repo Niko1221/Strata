@@ -127,7 +127,7 @@ export interface HostChatEntry { id: string; rev: number; createdAt?: string | n
 export interface ChatTransport {
   list(): Promise<{ chats: HostChatEntry[]; damaged?: string[]; newer?: string[] }>;
   get(id: string): Promise<{ rev: number; session: Session } | null>;
-  put(id: string, text: string, baseRev: number | null): Promise<{ rev: number; conflict: boolean }>;
+  put(id: string, text: string, baseRev: number | null, opts?: { durable?: boolean }): Promise<{ rev: number; conflict: boolean }>;
   remove(id: string): Promise<void>;
   importMany(sessions: Session[]): Promise<{ imported: string[]; skipped: string[]; failed: { id: string; error: string; code?: string }[] }>;
 }
@@ -151,7 +151,7 @@ export interface SaveResult {
 export function failureReason(error: unknown): FailureReason {
   const e = error as Partial<TransportError> | null;
   if (e && e.name === 'TransportError') {
-    if (e.network) return 'offline';
+    if (e.network || e.status === 0 || e.status === 502 || e.status === 503 || e.status === 504) return 'offline';
     if (e.code === 'disk-full' || e.status === 507) return 'disk-full';
     if (e.code === 'permission' || e.status === 403) return 'permission';
   }
@@ -179,6 +179,54 @@ export interface SessionWriterOptions {
   enabled?: boolean;
 }
 
+export interface SessionFingerprint {
+  fp: string;
+  chars: number;
+}
+
+/** Fast deterministic 128-bit content fingerprint + UTF-16 character length, so multi-MB session JSON strings are never pinned in RAM. */
+export function sessionFingerprint(text: string): SessionFingerprint {
+  let h1 = 0xdeadbeef ^ text.length;
+  let h2 = 0x41c6ce57 ^ text.length;
+  let h3 = 0x811c9dc5;
+  let h4 = 0x9e3779b9;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+    h3 = Math.imul(h3 ^ ch, 16777619);
+    h4 = Math.imul(h4 + ch, 2246822519) ^ (h4 >>> 13);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  h3 = Math.imul(h3 ^ (h3 >>> 16), 0x85ebca6b);
+  h4 = Math.imul(h4 ^ (h4 >>> 15), 0xc2b2ae35);
+  const hex = (n: number) => (n >>> 0).toString(16).padStart(8, '0');
+  return { fp: `${hex(h1)}${hex(h2)}${hex(h3)}${hex(h4)}`, chars: text.length };
+}
+
+function sameFingerprint(a: SessionFingerprint | undefined, b: SessionFingerprint): boolean {
+  return !!a && a.chars === b.chars && a.fp === b.fp;
+}
+
+/** Remove migrated v1/v2 browser-storage chat entries once host file ownership (HOST_FLAG_KEY === '1') is confirmed. */
+export function purgeMigratedBrowserSessions(storage: StorageLike): number {
+  try {
+    if (storage.getItem(HOST_FLAG_KEY) !== '1') return 0;
+    const keys: string[] = [];
+    if (storage.getItem(LEGACY_SESSIONS_KEY) !== null) keys.push(LEGACY_SESSIONS_KEY);
+    if (storage.getItem(SESSION_INDEX_KEY) !== null) keys.push(SESSION_INDEX_KEY);
+    for (let i = 0; i < storage.length; i++) {
+      const key = storage.key(i);
+      if (key && key.startsWith(SESSION_KEY_PREFIX)) keys.push(key);
+    }
+    for (const key of keys) storage.removeItem(key);
+    return keys.length;
+  } catch {
+    return 0;
+  }
+}
+
 export function createSessionWriter(options: SessionWriterOptions) {
   const transport = options.transport;
   const delayMs = options.delayMs ?? 1_000;
@@ -193,27 +241,28 @@ export function createSessionWriter(options: SessionWriterOptions) {
   let lastSessions: Session[] = [];
   let running: Promise<SaveResult> | null = null;
   let rerun = false;
+  let rerunDurable = false;
   let lastResult: SaveResult = { ok: true, failed: [], written: 0, deleted: 0 };
   let failures = 0;
-  // Chat object -> its JSON. WeakMap: a replaced chat is forgotten with its object.
-  const cache = new WeakMap<Session, string>();
-  // The JSON of each chat as the host last confirmed it (or as it was read from the host).
-  const sent = new Map<string, string>();
+  // Chat object -> compact fingerprint metadata. WeakMap: forgotten with its object, zero multi-MB JSON strings pinned.
+  const cache = new WeakMap<Session, SessionFingerprint>();
+  // Compact fingerprint of each chat as the host last confirmed it (or as it was read from the host).
+  const sent = new Map<string, SessionFingerprint>();
   const revs = new Map<string, number>(options.known ?? []);
   const known = new Set<string>(revs.keys());
   const failedIds = new Set<string>();
 
-  const textOf = (s: Session): string => {
-    let text = cache.get(s);
-    if (text === undefined) {
+  const metaOf = (s: Session): SessionFingerprint => {
+    let meta = cache.get(s);
+    if (meta === undefined) {
       options.onSerialize?.(s);
-      text = serializeSession(s);
-      cache.set(s, text);
+      meta = sessionFingerprint(serializeSession(s));
+      cache.set(s, meta);
     }
-    return text;
+    return meta;
   };
 
-  async function pass(): Promise<SaveResult> {
+  async function pass(durable = true): Promise<SaveResult> {
     const sessions = pending;
     pending = null;
     if (!sessions) return lastResult;
@@ -229,11 +278,19 @@ export function createSessionWriter(options: SessionWriterOptions) {
       catch (error) { failed.push({ id, reason: failureReason(error), message: error instanceof Error ? error.message : String(error) }); }
     }
     for (const s of sessions) {
-      const text = textOf(s);
-      if (sent.get(s.id) === text) { failedIds.delete(s.id); continue; }
+      let meta = cache.get(s);
+      let text: string | undefined;
+      if (meta === undefined) {
+        options.onSerialize?.(s);
+        text = serializeSession(s);
+        meta = sessionFingerprint(text);
+        cache.set(s, meta);
+      }
+      if (sameFingerprint(sent.get(s.id), meta)) { failedIds.delete(s.id); continue; }
+      text ??= serializeSession(s);
       try {
-        const saved = await transport.put(s.id, text, revs.get(s.id) ?? null);
-        revs.set(s.id, saved.rev); known.add(s.id); sent.set(s.id, text); failedIds.delete(s.id);
+        const saved = await transport.put(s.id, text, revs.get(s.id) ?? null, durable ? undefined : { durable: false });
+        revs.set(s.id, saved.rev); known.add(s.id); sent.set(s.id, meta); cache.set(s, meta); failedIds.delete(s.id);
         written++;
       } catch (error) {
         // The host keeps the last good file of this chat; the chat stays whole in memory and is tried again.
@@ -253,15 +310,22 @@ export function createSessionWriter(options: SessionWriterOptions) {
     return lastResult;
   }
 
-  const flush = (): Promise<SaveResult> => {
+  const flush = ({ durable = true }: { durable?: boolean } = {}): Promise<SaveResult> => {
     if (timer !== null) { clearTimeout(timer); timer = null; }
     if (!enabled) return Promise.resolve(lastResult);
-    // Nothing new, but a chat the host refused earlier: a flush (a turn ended, the page is going away) tries it again.
+    // Nothing new, but a chat the host refused earlier: a flush tries it again.
     if (pending === null && failedIds.size) pending = lastSessions;
-    if (running) { rerun = true; return running; }
+    if (running) { rerun = true; rerunDurable = rerunDurable || durable; return running; }
     running = (async () => {
       let result = lastResult;
-      do { rerun = false; result = await pass(); } while (rerun || pending !== null);
+      let nextDurable = durable;
+      do {
+        const runDurable = nextDurable || rerunDurable;
+        rerun = false;
+        rerunDurable = false;
+        nextDurable = false;
+        result = await pass(runDurable);
+      } while (rerun || pending !== null || rerunDurable);
       return result;
     })().finally(() => { running = null; });
     return running;
@@ -275,14 +339,14 @@ export function createSessionWriter(options: SessionWriterOptions) {
   const delayFor = (sessions: Session[]): number => {
     const before = new Map(scheduled.map(s => [s.id, s] as const));
     let bytes = 0;
-    for (const s of sessions) if (before.get(s.id) !== s) bytes += sent.get(s.id)?.length ?? 0;
+    for (const s of sessions) if (before.get(s.id) !== s) bytes += sent.get(s.id)?.chars ?? 0;
     return Math.max(delayMs, Math.min(maxDelayMs, Math.round((bytes / bytesPerSecond) * 1000)));
   };
   const schedule = (sessions: Session[]) => {
     const wait = timer === null ? delayFor(sessions) : 0;
     scheduled = sessions;
     pending = sessions;
-    if (enabled && timer === null) timer = setTimeout(() => { timer = null; void flush(); }, wait);
+    if (enabled && timer === null) timer = setTimeout(() => { timer = null; void flush({ durable: false }); }, wait);
   };
 
   return {
@@ -293,17 +357,25 @@ export function createSessionWriter(options: SessionWriterOptions) {
     enable() { enabled = true; if (pending !== null) void flush(); },
     /** The chats whose newest state is not on the host. */
     unsaved: (): Session[] => lastSessions.filter(s => failedIds.has(s.id)),
-    /** A chat that was read from the host (or arrived from another window): its JSON and revision are what the host has. */
-    adopt(session: Session, rev: number | null) { known.add(session.id); if (rev === null) revs.delete(session.id); else revs.set(session.id, rev); sent.set(session.id, serializeSession(session)); failedIds.delete(session.id); },
+    /** A chat that was read from the host (or arrived from another window): its fingerprint and revision are what the host has. */
+    adopt(session: Session, rev: number | null) {
+      const meta = metaOf(session);
+      known.add(session.id);
+      if (rev === null) revs.delete(session.id); else revs.set(session.id, rev);
+      sent.set(session.id, meta);
+      failedIds.delete(session.id);
+    },
     /** A chat the host no longer has (removed from another window). */
     forget(id: string) { known.delete(id); revs.delete(id); sent.delete(id); failedIds.delete(id); },
     rev: (id: string) => revs.get(id) ?? 0,
+    /** Compact fingerprint metadata currently recorded for a confirmed chat id (never retains full JSON). */
+    sentInfo: (id: string): SessionFingerprint | null => sent.get(id) ?? null,
     /** True when the page holds a newer state of this chat than the host has (scheduled, in flight or refused). */
-    dirty(session: Session) { return sent.get(session.id) !== textOf(session); },
+    dirty(session: Session) { return !sameFingerprint(sent.get(session.id), metaOf(session)); },
     /** The chats not confirmed by the host right now: what to keep if the page goes away this instant. */
     notOnHost(): Session[] {
       const list = pending ?? lastSessions;
-      return list.filter(s => sent.get(s.id) !== textOf(s));
+      return list.filter(s => !sameFingerprint(sent.get(s.id), metaOf(s)));
     },
   };
 }

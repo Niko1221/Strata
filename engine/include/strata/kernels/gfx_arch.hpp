@@ -19,6 +19,12 @@ inline bool gfx_arch_is(const char* gcn, const char* name) {
     return std::strncmp(gcn, name, n) == 0 && (gcn[n] == '\0' || gcn[n] == ':');
 }
 
+/// Discrete RDNA3 desktop / workstation GPUs (RX 7900 XTX / XT / GRE / W7900 = gfx1100,
+/// RX 7800 XT / 7700 XT = gfx1101, RX 7600 / 7600 XT = gfx1102).
+inline bool gfx_arch_is_discrete_rdna3(const char* gcn) {
+    return gfx_arch_is(gcn, "gfx1100") || gfx_arch_is(gcn, "gfx1101") || gfx_arch_is(gcn, "gfx1102");
+}
+
 /// The gfx11 targets the matrix-core kernels (prompt GEMM / attention / scorer / fused experts) are compiled for.
 inline bool gfx_arch_is_gfx11_wmma(const char* gcn) {
     return gfx_arch_is(gcn, "gfx1100") || gfx_arch_is(gcn, "gfx1101") || gfx_arch_is(gcn, "gfx1102") || gfx_arch_is(gcn, "gfx1103") ||
@@ -31,6 +37,10 @@ inline bool gfx_arch_is_gfx12_wmma(const char* gcn) { return gfx_arch_is(gcn, "g
 
 /// Strix Halo (Ryzen AI Max, RDNA3.5): the part the gfx1151 defaults (docs/STRIX_HALO.md) are measured on.
 inline bool gfx_arch_is_gfx1151(const char* gcn) { return gfx_arch_is(gcn, "gfx1151"); }
+
+/// RDNA2 (RX 6800 / 6900 = gfx1030, RX 6700 XT = gfx1031, RX 6600 = gfx1032, ... gfx1036): the gfx103x defaults
+/// measured on an RX 6700 XT (gfx1031).
+inline bool gfx_arch_is_gfx103x(const char* gcn) { return gcn != nullptr && std::strncmp(gcn, "gfx103", 6) == 0; }
 
 /// RDNA4 (Radeon AI PRO R9700 = gfx1201, RX 9070 / 9070 XT = gfx1201, RX 9060 = gfx1200).
 inline bool gfx_arch_is_gfx12(const char* gcn) { return gfx_arch_is(gcn, "gfx1200") || gfx_arch_is(gcn, "gfx1201"); }

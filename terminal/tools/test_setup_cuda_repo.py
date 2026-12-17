@@ -38,7 +38,7 @@ class AptRepo(unittest.TestCase):
             installed.append(cmd[-1])
             return types.SimpleNamespace(returncode=100 if cmd[-1] == "cuda-toolkit-13-0" else 0)
 
-        with mock.patch.object(setup, "WIN", False), \
+        with mock.patch.object(setup, "WIN", False), mock.patch.object(setup, "is_arm64", lambda: False), \
                 mock.patch.object(setup, "find_nvcc", side_effect=[(None, (0, 0)), ("/usr/local/cuda-13.1/bin/nvcc", (13, 1))]), \
                 mock.patch.object(setup.shutil, "which", lambda n: "/usr/bin/" + n), \
                 mock.patch("builtins.open", mock.mock_open(read_data='ID=debian\nVERSION_ID="13"\n')), \

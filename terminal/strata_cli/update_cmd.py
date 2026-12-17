@@ -63,6 +63,7 @@ def add_parsers(sp, components_sp) -> list:
     update.add_argument("--app", action="store_true", help="also download and verify the desktop app's installer")
     update.add_argument("--app-version", default=None, help=f"the installed app's version (default: ${ENV_APP_VERSION})")
     update.add_argument("--no-engine", action="store_true")
+    update.add_argument("--want-engine", action="store_true", help="the Strata engine is wanted even on a PC that has only a model shape's engine (a Qwen launch passes this)")
     update.add_argument("--no-control", action="store_true")
     update.add_argument("--yes", action="store_true", help="ask nothing (a script); a loaded model is not stopped by this alone, see --stop-model")
     update.add_argument("--stop-model", action="store_true", help="let the update stop a loaded model first (the script's yes to the question a terminal asks)")
@@ -73,6 +74,7 @@ def add_parsers(sp, components_sp) -> list:
     comp_update.add_argument("--app", action="store_true")
     comp_update.add_argument("--app-version", default=None)
     comp_update.add_argument("--no-engine", action="store_true")
+    comp_update.add_argument("--want-engine", action="store_true", help="the Strata engine is wanted even on a PC that has only a model shape's engine (a Qwen launch passes this)")
     comp_update.add_argument("--no-control", action="store_true")
     comp_update.add_argument("--yes", action="store_true", help="ask nothing (a script); a loaded model is not stopped by this alone, see --stop-model")
     comp_update.add_argument("--stop-model", action="store_true", help="let the update stop a loaded model first (the script's yes to the question a terminal asks)")
@@ -187,7 +189,9 @@ def _line(name: str, result: dict) -> str:
             return f"{name:<8}{before}   up to date"
         if status == "failed":
             return f"{name:<8}{before or 'none'}   NOT changed: {result.get('error')}"
-        return f"{name:<8}{before or 'none'}   {result.get('note') or status}"
+        return f"{name:<8}{before or 'none installed (the Strata engine, which runs the Qwen models)'}   {result.get('note') or status}"
+    if result.get("component") == "model-move":          # the one-time move of an installed Qwen4 model to the main engine (updater._move_steps)
+        return f"{'Models':<8}{result.get('note') or status}"
     if result.get("shape"):                              # the engine of a model shape (strata_control/shape_engine.py)
         from strata_control import shape_engine
         if status == "failed":
@@ -195,7 +199,11 @@ def _line(name: str, result: dict) -> str:
         return f"{shape_engine.WORDS['update_label']}  {result.get('note') or status}"
     if result.get("component") == "control":
         if status == "updated":
-            return f"{name:<8}{result.get('installed_before') or '?'} -> {result.get('installed_after')}   updated. The next `strata` command already runs it; the app switches on its next start"
+            if not result.get('installed_before'):          # run from a source folder: no Control component was installed before (it used to print '?')
+                src = _source_version()
+                return (f"{name:<8}{result.get('installed_after')} installed as a component (until now this terminal ran from a source folder" + (f", version {src}" if src else "") +
+                        "). The next `strata` command already runs it; the app switches on its next start")
+            return f"{name:<8}{result.get('installed_before')} -> {result.get('installed_after')}   updated. The next `strata` command already runs it; the app switches on its next start"
         if status == "current":
             return f"{name:<8}{result.get('installed_before')}   up to date"
         if status == "not-in-feed":
@@ -211,6 +219,7 @@ def _line(name: str, result: dict) -> str:
 
 
 def _print_check(report: dict) -> None:
+    from strata_control import shape_engine
     feed, eng, ctl, app = report["feed"], report["engine"], report["control"], report["app"]
     print(f"Update feed  sequence {feed['sequence']}, {feed['channel']} channel, signed by {feed['key_id']} ({feed['trusted_by']})")
     installed = (eng["installed"] or {}).get("version")
@@ -219,8 +228,14 @@ def _print_check(report: dict) -> None:
                           if eng.get("installed_locally") else f"update available: {installed} -> {offered} ({_mib(eng['download_bytes'])})"),
             "install": f"no engine installed yet; {offered} is the one for this PC ({_mib(eng['download_bytes'])})",
             "current": f"{installed} is up to date", "none-for-this-pc": eng.get("note") or "the feed has no engine for this PC", "wrong-make": eng.get("note") or "nothing was changed",
-            "not-in-feed": "the feed lists no engines"}.get(eng["status"], eng.get("note") or eng["status"])
+            "not-in-feed": "the feed lists no engines", "not-used": eng.get("note") or "not needed on this PC"}.get(eng["status"], eng.get("note") or eng["status"])
     print(f"  Engine   {text}")
+    shapes = report.get("shape_engines") or []
+    for row in shapes:                                   # the engine of a model of its own (Inkling-2-Mini's), installed beside the Strata engine
+        have, new = row.get("installed"), row.get("offered")
+        what = {"available": f"update available: {have} -> {new} ({_mib(row.get('download_bytes'))})", "current": f"{have} is up to date"}.get(
+            row["status"], row.get("note") or row["status"])
+        print(f"  Engine for {row.get('title') or shape_engine.label(row['shape'])}   {what}")
     pick = eng.get("offered")
     if pick and eng["status"] in ("available", "install", "current"):
         # round 8, N9: the list below names only the packages that were NOT chosen; say which one was
@@ -245,7 +260,7 @@ def _print_check(report: dict) -> None:
         from strata_control import engine_update
         names = ", ".join(m.label for m in engine_update.running_models(report["serving"]))
         print(f"  {names} is running. An update asks before it stops it, downloads while it keeps serving, and asks whether to start it again.")
-    if eng.get("status") in ("available", "install") and not report.get("serving"):
+    if (eng.get("status") in ("available", "install") or any(r.get("status") == "available" for r in shapes)) and not report.get("serving"):
         print("  To update: strata update")
 
 
@@ -355,7 +370,7 @@ def run(a) -> int:
         if signing.extra_keys_in_effect() and not machine:
             print(f"note: trusting the extra keys in {os.environ.get(signing.ENV_EXTRA_KEYS)} (a test setup)", file=sys.stderr)
         if a.check:
-            report = updater.check(ctx)
+            report = updater.check(ctx, want_engine=bool(getattr(a, "want_engine", False)))
             if machine:
                 print(json.dumps({"schema_version": 1, "ok": True, **report}, ensure_ascii=False))
             else:
@@ -365,7 +380,8 @@ def run(a) -> int:
             print(f"Strata update ({ctx.source})")
         from strata_control import engine_update
         out = engine_update.update_with_models(ctx, _gate_for(a, ctx, machine), show=None if machine else _show_results,
-                                               engine=not a.no_engine, control=not a.no_control, app=a.app)
+                                               engine=not a.no_engine, control=not a.no_control, app=a.app,
+                                               want_engine=bool(getattr(a, "want_engine", False)))
         if machine:
             print(json.dumps({"schema_version": 1, "ok": out["exit_code"] == 0, **out}, ensure_ascii=False))
         elif out["exit_code"] == engine_update.EXIT_NOT_RESTARTED:
@@ -444,7 +460,7 @@ def _add_build_command(a, ctx, machine: bool, root: Path) -> int:
 
 def _engines_command(a, ctx, machine: bool, fail) -> int:
     """`strata components engines | use | remove`: the same list and the same switch / delete the app's Settings > Engine uses (strata_control/engine_library.py)."""
-    from strata_control import engine_library as lib, updater
+    from strata_control import engine_library as lib, shape_engine, updater
     ctx.serving = updater.serving_now
     command = a.components_command
     if command == "engines":
@@ -454,7 +470,7 @@ def _engines_command(a, ctx, machine: bool, fail) -> int:
             return 0
         print(f"Engines on this computer ({_gb(listing['total_bytes'])} in total)")
         for family in listing["families"]:
-            print(f"\n{family['title'] or family.get('shape') or family['family']}")      # a model shape's engine: its shape's name, as shape_engine.py names it here
+            print(f"\n{family['title'] or (shape_engine.label(family['shape']) if family.get('shape') else family['family'])}")      # a model shape's engine: the model's own name, never the geometry's (shape_engine.label; AMD keeps the shape)
             for e in family["engines"]:
                 tags = ["in use" if e["active"] else "", "newest" if e["newest"] else "", "local build, not signed" if e.get("local") else "",
                         "" if e["fits"] else "not for this computer"]
@@ -478,6 +494,8 @@ def _engines_command(a, ctx, machine: bool, fail) -> int:
             print(f"Engine {out['to']} is now in use. Models you start from now on run on it.")
             print(f"The engine for {ec.MAKE_NAMES[out['backend_saved']]} cards is used, now and next time. "
                   "`strata launch --backend auto` goes back to the PC's own choice.")
+        elif out.get("from") == out["to"]:               # the pin sat on the newest engine itself (after `components rollback` twice): no switch, the pin is gone
+            print(f"Engine {out['to']} was pinned; it is the newest, so it is chosen by itself now and follows updates again.")
         else:
             print(f"Engine {out['to']} is now in use (was {out.get('from') or 'none'}). Models you start from now on run on it.")
             if out.get("backend_saved"):
