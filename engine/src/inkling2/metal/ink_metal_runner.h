@@ -2816,7 +2816,7 @@ struct InkMetalRunner {
                     ds.push_back(std::move(dr));
                 } else {
                     // For M=5..8 S6_K unembed, use mm8 (1.56 ms vs 2.60 ms mv!); for M=9..16 S6_K, split into two mm8 calls (3.1 ms vs 5.25 ms!)
-                    if (uti.fmt == FMT_S6 && n_lg >= 5 && n_lg <= 16) {
+                    if (!verify_m1_match && uti.fmt == FMT_S6 && n_lg >= 5 && n_lg <= 16) {
                         for (int m0 = 0; m0 < n_lg; m0 += 8) {
                             const int mm = std::min(8, n_lg - m0);
                             mtl::Dispatch du;
