@@ -17,13 +17,13 @@ export interface FirstRunCard {
 /**
  * Graphics built into the processor, by the name Windows and the drivers report: AMD's "Radeon(TM) Graphics", "Radeon 780M / 890M /
  * 8060S Graphics" and Intel's "UHD / Iris Xe / Arc(TM) Graphics" carry no model number of a card. A discrete card names one: "Radeon
- * RX 9070", "Radeon PRO W7900", "Radeon AI PRO R9700", "Arc(TM) A750 Graphics", "Arc B580". NVIDIA names are always discrete here.
+ * RX 9070", "Radeon PRO W7900", "Radeon AI PRO R9700", "Arc(TM) A750 Graphics", "Arc B580", "Arc(TM) Pro B70". NVIDIA names are always discrete here.
  */
 export function builtIntoProcessor(name: string): boolean {
     const n = String(name ?? '');
     if (/nvidia|geforce|quadro|tesla/i.test(n)) return false;
     if (/amd|radeon/i.test(n)) return /graphics\s*$/i.test(n) && !/\b(RX|PRO|FirePro|Instinct)\b/i.test(n);
-    if (/intel/i.test(n)) return !/\bArc\b[^A-Za-z0-9]*(\(TM\)\s*)?[AB]\d{3}/i.test(n);
+    if (/intel/i.test(n)) return !/\bArc\b[^A-Za-z0-9]*(\(TM\)\s*)?(Pro\s+)?[AB]\d{2,3}\b/i.test(n);      // "Arc(TM) A750", "Arc B580", "Arc(TM) Pro B70" / "Pro B65" (0.2.34: the Pro cards have two digits and a "Pro")
     return false;
 }
 

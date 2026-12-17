@@ -2802,6 +2802,7 @@ class Runner:
     def build_config(self, base_path: Path) -> Path:
         from strata_control import tune_knobs
         base = read_config(base_path)
+        self.repair_hip_card(base_path, base)                # an AMD config that lost its card: the engine package says which one runs it, before anything is saved (f-gpukey's rule, for the launch too)
         if base.get("arch") == "hy4-flash":
             from strata_control import hy4_flash
             hy4_flash.defaults(self.s, self.catalog.computer(), self.catalog.src)
@@ -2884,11 +2885,41 @@ class Runner:
         self.notices.append(line)
         self.emit("config", line, None)
 
+    def repair_hip_card(self, base_path: Path, base: dict) -> None:
+        """QA0234 (boxia G2): an old AMD run config WITHOUT a "gpu" key, started with `strata launch` and no --gpu, on a PC with two AMD cards of different families: GPU 0 (RX 7900 XT) is not a card the
+        engine package of the model (rx6000) was built for, and the launch saved "card 0" and started an engine that stopped. The start-time repair of serve (serve/hip_card_repair.py, f-gpukey) never ran
+        on this path. The same rule, before anything is written: exactly one other card the package was built for -> that card, said in one line and kept in the model's settings; none or several -> one
+        plain sentence and the launch stops (nothing was saved). A launch that names cards (--gpu, roles), a config that has one, one card, and every non-AMD model are not touched."""
+        s = self.s
+        if s.gpus or s.gpu_roles or str(base.get("backend") or "").lower() != "hip" or "gpu" in base:
+            return
+        try:
+            from serve import hip_card_repair as H
+            cards = H.card_archs()
+            built = H.package_archs(base.get("exe"), base)
+            what, index, line = H.decide(base, cards, built)
+        except Exception:                                    # noqa: BLE001 - cannot tell: the launch goes on as before
+            return
+        if what == "keep":
+            return
+        text = line.removeprefix("[strata] ")
+        if what == "stop":
+            raise LaunchError(text.split(" Pick the card for this model in the app (Cards), or start it with --gpu N.")[0], "Name the card: strata launch --gpu N.", 2)
+        try:
+            H.write_card(base_path, index)
+        except (OSError, ValueError):
+            pass                                             # this launch still uses the card; the next one asks the package again
+        base.update({"gpu": int(index), "gpus_asked": True, "gpus_by": H.GPUS_BY})
+        self.notices.append(text)
+        self.emit("config", text, None)
+
     def say_remembered_cards(self, base: dict) -> None:
         """A launch that names no cards keeps the cards the person chose earlier (`--gpu 0` is remembered by the model's settings).  On a PC with more
         cards than that, one line says so and how to use them all, so a one-card start is never a surprise (AMD says the same when the card is named)."""
         s = self.s
         if s.gpus or s.gpu_roles:
+            return
+        if base.get("gpus_by") == "start":                   # the start picked the card (repair_hip_card said so in its own line): it was not "chosen earlier"
             return
         try:
             usable = [int(g.get("index", 0)) for g in self.catalog.computer().usable_gpus]
@@ -2898,7 +2929,7 @@ class Runner:
         if not kept or len(usable) <= len(set(kept) & set(usable)):
             return
         where = f"card {kept[0]}" if len(kept) == 1 else "cards " + ", ".join(str(k) for k in kept)
-        text = (f"This model stays on {where}, the {'card' if len(kept) == 1 else 'cards'} you chose earlier; this PC has {len(usable)} usable cards. "
+        text = (f"This model stays on {where}, the {'card' if len(kept) == 1 else 'cards'} you chose earlier; this PC has {len(usable)} usable {'card' if len(usable) == 1 else 'cards'}. "
                 f"To use them all: strata launch --gpu {','.join(str(u) for u in sorted(usable))} (it is remembered from then on).")
         self.notices.append(text)
         self.emit("config", text, None)
