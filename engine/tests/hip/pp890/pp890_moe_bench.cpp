@@ -25,6 +25,9 @@
 #include <vector>
 
 #include "../../../src/prefill/wmma_gemm.h"
+#ifdef PP890_WITH_ENGINE   // the engine's own fused experts (moe_fused.cu / moe_fused_iq.cu objects linked in): the reference arm
+#include "strata/prefill/moe_fused_iq.hpp"
+#endif
 
 #ifndef GRID_PER_WGP
 #define GRID_PER_WGP 2   // blocks per WGP of the persistent launches (-DGRID_PER_WGP=n)
@@ -149,7 +152,8 @@ int main(int argc, char** argv) {
     int T = 4096, K = 8, E = 256, iters = 5, nverify = 6, dm16 = 0;
     double skew = 0.6;
     unsigned seed = 1;
-    int only = 0;   // 0 both, 1 path A only, 2 path B only
+    bool synthetic = false;   // random valid IQ3_S blocks (scale d ~ 3e-4: weights ~ 0.03) instead of a GGUF layer
+    int only = 7;   // bitmask: 1 path A timing, 2 the PP890 kernel variants, 4 the engine experts_native arm
     for (int i = 1; i < argc; ++i) {
         auto is = [&](const char* s) { return std::strcmp(argv[i], s) == 0; };
         if (is("--gguf")) gguf = argv[++i];
@@ -163,6 +167,7 @@ int main(int argc, char** argv) {
         else if (is("--verify")) nverify = std::atoi(argv[++i]);
         else if (is("--dm16")) dm16 = std::atoi(argv[++i]);
         else if (is("--only")) only = std::atoi(argv[++i]);
+        else if (is("--synthetic")) synthetic = true;
         else { std::fprintf(stderr, "unknown arg %s\n", argv[i]); return 1; }
     }
     hipDeviceProp_t prop{};
@@ -175,7 +180,15 @@ int main(int argc, char** argv) {
     const size_t BLOB = 3 * GATE_BYTES;
     std::printf("loading %d experts x %zu bytes from %s\n", E, BLOB, gguf.c_str());
     std::vector<uint8_t> hblob((size_t) E * BLOB);
-    {
+    if (synthetic) {
+        std::mt19937 wr(seed * 7919u + 11u);
+        for (auto& b : hblob) b = (uint8_t) wr();
+        for (size_t blk = 0; blk < hblob.size() / 110; ++blk) {   // every slice is a whole number of 110-byte IQ3_S blocks; d = a small half
+            const float d = 3e-4f * (0.5f + (float) (wr() & 1023) / 1023.0f);
+            __half h = __float2half(d);
+            std::memcpy(&hblob[blk * 110], &h, 2);
+        }
+    } else {
         auto g = read_at(gguf, gate_off, (size_t) E * GATE_BYTES);
         auto u = read_at(gguf, up_off, (size_t) E * GATE_BYTES);
         auto d = read_at(gguf, down_off, (size_t) E * DOWN_BYTES);
@@ -195,12 +208,13 @@ int main(int argc, char** argv) {
     std::vector<double> logit(E);
     for (auto& z : logit) z = skew * nd(rng);
     std::vector<std::vector<int>> rows_of(E);
+    std::vector<int32_t> hids((size_t) T * K);   // the expert of every (token, k) pair, as the router writes them
     std::uniform_real_distribution<double> ud(1e-12, 1.0);
     for (int t = 0; t < T; ++t) {
         std::vector<std::pair<double, int>> sc(E);
         for (int e = 0; e < E; ++e) sc[e] = {logit[e] - std::log(-std::log(ud(rng))), e};
         std::partial_sort(sc.begin(), sc.begin() + K, sc.end(), [](auto& a, auto& b) { return a.first > b.first; });
-        for (int k = 0; k < K; ++k) rows_of[sc[k].second].push_back(t);
+        for (int k = 0; k < K; ++k) { rows_of[sc[k].second].push_back(t); hids[(size_t) t * K + k] = sc[k].second; }
     }
     std::vector<int32_t> off(E + 1, 0), cnt(E), hsrc;
     for (int e = 0; e < E; ++e) { cnt[e] = (int) rows_of[e].size(); off[e + 1] = off[e] + cnt[e]; for (int t : rows_of[e]) hsrc.push_back(t); }
@@ -310,12 +324,12 @@ int main(int argc, char** argv) {
         t = ev.stop(); if (timed) tA[5] += t;
     };
     const double flop = 2.0 * (double) NR * ((double) 2 * kMoeFF * kMoeEmbd + (double) kMoeEmbd * kMoeFF);
-    if (only != 2) {
+    {
         run_a(false);
-        for (int i = 0; i < iters; ++i) run_a(true);
+        if (only & 1) for (int i = 0; i < iters; ++i) run_a(true);
         for (float& v : tA) v /= iters;
         tA[6] = tA[0] + tA[1] + tA[2] + tA[3] + tA[4] + tA[5];
-        std::printf("path A (dequant f16 + pf_gemm), ms per layer: gather %.2f  dq_gu %.2f  dq_d %.2f  gemm_gu %.2f  swiglu %.2f  gemm_d %.2f  | total %.2f  (GEMM only %.2f)  eff %.2f TFLOPS\n",
+        if (only & 1) std::printf("path A (dequant f16 + pf_gemm), ms per layer: gather %.2f  dq_gu %.2f  dq_d %.2f  gemm_gu %.2f  swiglu %.2f  gemm_d %.2f  | total %.2f  (GEMM only %.2f)  eff %.2f TFLOPS\n",
                     tA[0], tA[1], tA[2], tA[3], tA[4], tA[5], tA[6], tA[3] + tA[5], flop / (tA[6] * 1e9));
     }
 

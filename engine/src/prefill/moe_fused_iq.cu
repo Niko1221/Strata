@@ -3966,7 +3966,7 @@ static bool pp890_takes_pair(int gu_type, int d_type) { return pp890_moe_on() &&
 
 bool native_supported(int gu_type, int d_type) {
 #if defined(STRATA_HIP_GFX1150) && !defined(STRATA_FUSED_GEO_N_EMBD)
-    if (pp890_moe_on()) return pp890_takes_pair(gu_type, d_type);   // the PP890 pairs only: the layers of any other pair keep the dequantize + GEMM path
+    if (pp890_takes_pair(gu_type, d_type)) return true;   // the PP890 pairs; every other pair goes on to the rules below (the Control's STRATA_PF_FUSED=1: the int8 kernels)
 #endif
     static const bool off = [] {   // STRATA_PF_FUSED_NATIVE=0: the native packs keep MMQ under STRATA_PF_FUSED=1 (A/B)
         const char* v = std::getenv("STRATA_PF_FUSED_NATIVE");

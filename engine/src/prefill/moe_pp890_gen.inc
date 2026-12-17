@@ -106,12 +106,12 @@ __global__ void __launch_bounds__(C::NT) gen_kernel(const Batch b, const NativeG
     Dec::setup(stab, tid, NT);
     const int ne = b.e1 - b.e0;
     for (int i = tid; i < ne; i += NT) spp[i + 1] = (tb.ts[b.e0 + i + 1] - tb.ts[b.e0 + i] + C::TPI - 1) / C::TPI;
-    __syncthreads();
+    bar();
     if (tid == 0) {
         spp[0] = 0;
         for (int i = 1; i <= ne; ++i) spp[i] += spp[i - 1];
     }
-    __syncthreads();
+    bar();
     const int nwork = spp[ne] * NFB;
     // the decode units of this thread
     const int upos = tid / C::SPLIT, part = tid % C::SPLIT;
@@ -126,12 +126,12 @@ __global__ void __launch_bounds__(C::NT) gen_kernel(const Batch b, const NativeG
         const int2 tl = tb.tiles[t];
         const int e = tl.x, row0 = tl.y, nrows = min(TP_, tb.off[e + 1] - row0);
         const uint8_t* blob = b.blob[e - b.e0];
-        __syncthreads();
+        bar();
         for (int i = tid; i < TP_; i += NT) {
             const int r = row0 + min(i, nrows - 1);
             srow[i] = GU ? src[r] : r;
         }
-        __syncthreads();
+        bar();
         // weight rows of this thread's units
         const uint8_t* wrow[C::UPT];
         int usub[C::UPT], urow[C::UPT];
@@ -219,22 +219,22 @@ __global__ void __launch_bounds__(C::NT) gen_kernel(const Batch b, const NativeG
         issue(0);
         commit(0);
         if constexpr (NBUF == 2) {
-            __syncthreads();
+            bar();
 #pragma unroll 1
             for (int s = 0; s < NS; ++s) {
                 if (s + 1 < NS) issue(s + 1);
                 compute(s & 1);
                 if (s + 1 < NS) commit((s + 1) & 1);
-                __syncthreads();
+                bar();
             }
         } else {
             if (NS > 1) issue(1);
 #pragma unroll 1
             for (int s = 0; s < NS; ++s) {
-                __syncthreads();
+                bar();
                 compute(0);
                 if (s + 1 < NS) {
-                    __syncthreads();
+                    bar();
                     commit(0);
                     if (s + 2 < NS) issue(s + 2);
                 }

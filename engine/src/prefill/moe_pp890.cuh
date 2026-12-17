@@ -39,6 +39,17 @@ constexpr int LD = 72;              // halves per LDS row: 64 + 8 pad
 constexpr int IQ3S_BYTES = 110;
 constexpr int GU_ROWS = 2 * kMoeFF, D_ROWS = kMoeEmbd;
 
+// Workgroup barrier that waits for LDS only (lgkmcnt 0), as the engine's nw_barrier (moe_fused_iq.cu: libstrix's barrier, MIT, with the WGP-mode LLVM
+// s_waitcnt issue): __syncthreads() would also wait for every outstanding global load, which serializes the next stage's weight / activation prefetch.
+__device__ __forceinline__ void bar() {
+#if PP890_W11
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#endif
+}
+
 __device__ __forceinline__ uint32_t ld16(const uint8_t* p) { return *reinterpret_cast<const uint16_t*>(p); }
 __device__ __forceinline__ uint32_t ld32(const uint8_t* p) { return ld16(p) | (ld16(p + 2) << 16); }
 
@@ -117,12 +128,12 @@ __global__ void __launch_bounds__(THREADS) iq3s_kernel(const Batch b, const Nati
     }
     const int ne = b.e1 - b.e0;
     if (tid < ne) spp[tid + 1] = (tb.ts[b.e0 + tid + 1] - tb.ts[b.e0 + tid] + 1) >> 1;
-    __syncthreads();
+    bar();
     if (tid == 0) {
         spp[0] = 0;
         for (int i = 1; i <= ne; ++i) spp[i] += spp[i - 1];
     }
-    __syncthreads();
+    bar();
     const int ur = tid >> 1, uj = tid & 1;
     const int nwork = spp[ne] * NFB;
     for (int w = blockIdx.x; w < nwork; w += gridDim.x) {
@@ -148,12 +159,12 @@ __global__ void __launch_bounds__(THREADS) iq3s_kernel(const Batch b, const Nati
 #pragma unroll
             for (int k = 0; k < 4; ++k) d[k] = make_uint4(hw[4 * k], hw[4 * k + 1], hw[4 * k + 2], hw[4 * k + 3]);
         };
-        __syncthreads();
+        bar();
         if (tid < TP) {
             const int r = row0 + min(tid, nrows - 1);
             srow[tid] = GU ? src[r] : r;
         }
-        __syncthreads();
+        bar();
         const uint4* bsrc = reinterpret_cast<const uint4*>(act + (size_t) srow[ur] * KD + 32 * uj);
         uint4 b0 = bsrc[0], b1 = bsrc[1], b2 = bsrc[2], b3 = bsrc[3];
         uint4* bdst = reinterpret_cast<uint4*>(&bt[ur][32 * uj]);
@@ -168,7 +179,7 @@ __global__ void __launch_bounds__(THREADS) iq3s_kernel(const Batch b, const Nati
             for (int nt = 0; nt < 4; ++nt) acc[mt][nt] = f8{0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll 1
         for (int s = 0; s < NS; ++s) {
-            __syncthreads();
+            bar();
             if (on) {
                 const int ncol = min(4, (nrows - 64 * wn + 15) >> 4);
                 if (ncol == 4) {
@@ -202,7 +213,7 @@ __global__ void __launch_bounds__(THREADS) iq3s_kernel(const Batch b, const Nati
                 }
             }
             if (s + 1 < NS) {
-                __syncthreads();
+                bar();
                 put(s + 1);
                 bdst[0] = b0; bdst[1] = b1; bdst[2] = b2; bdst[3] = b3;
                 if (s + 2 < NS) { b0 = bsrc[8 * (s + 2)]; b1 = bsrc[8 * (s + 2) + 1]; b2 = bsrc[8 * (s + 2) + 2]; b3 = bsrc[8 * (s + 2) + 3]; }

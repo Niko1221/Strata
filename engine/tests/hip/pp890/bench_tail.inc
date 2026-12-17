@@ -37,7 +37,7 @@
             CK(hipMemcpy(dref_h[pi].data(), d_f2, dref_h[pi].size() * 4, hipMemcpyDeviceToHost));
         }
         // path A's own result against the same references
-        if (only != 2) {
+        if (only & 1) {
             Err eH, eD;
             for (size_t pi = 0; pi < pick.size(); ++pi) {
                 const int e = pick[pi], nr = (int) (href_h[pi].size() / kMoeFF);
@@ -62,7 +62,7 @@
     }
 
     // ======== path B variants ========
-    if (only != 1) {
+    if (only & 2) {
         const int64_t tiles_n = (NR + kTileRows - 1) / kTileRows + E;
         const std::vector<int> gpws = {1, 2, 3};
         std::printf("path B variants (ms per layer; eff = effective TFLOPS of the layer's useful FLOPs; dm16 %d):\n", dm16);
@@ -87,7 +87,7 @@
                 }
                 tg /= iters; td /= iters;
                 std::printf("  %-52s gpw %d: gate/up %.2f  down %.2f  total %.2f ms  eff %.2f TFLOPS", var.name.c_str(), gpw, tg, td, tg + td, flop / ((tg + td) * 1e9));
-                if (only == 0) std::printf("  x%.2f vs A", tA[6] / (tg + td));
+                if (only & 1) std::printf("  x%.2f vs A", tA[6] / (tg + td));
                 if (gpw == 2 && var.check && !pick.empty()) {
                     // correctness: H of the last gate/up run, then the down kernel on the reference H
                     Err eH, eD;
@@ -120,5 +120,6 @@
             }
         }
     }
+#include "bench_engine.inc"
     return 0;
 }
