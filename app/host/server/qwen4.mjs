@@ -300,34 +300,33 @@ export function qwen4RamReserveArgs(config, profile, ramGib, userGib = null, rea
   return [...out, QWEN4_RAM_RESERVE_FLAG, String(mib)];
 }
 
-/** The video memory the system keeps while a Qwen4 model runs (0.2.28, the VRAM side of the Computer use choice): "Leave room for my work" keeps QWEN4_VRAM_RESERVE_WORK_MIB free for the person's other programs,
- *  "Full performance" leaves the engine's own default (640 MB; the Windows display-card rule of serve adds its 1536 on top of nothing). The person's own number (the settings field "GPU memory for other apps")
- *  wins over both. strata-q4-lite (the .strata builds, cuda / hip): `--vram-reserve MB`; the qwen4exp `strata` (the UD GGUF builds): its `--vram-reserve-mib`, whose value is raised when it is smaller; a Mac: none.
- *  Mirrors qwen4_family.py VRAM_RESERVE_WORK_MIB (the host test parses the Python and pins the number). */
-export const QWEN4_VRAM_RESERVE_WORK_MIB = 2048;
-export const QWEN4_VRAM_RESERVE_FLAGS = Object.freeze({ strata: '--vram-reserve', gguf: '--vram-reserve-mib' });
+/** The video memory of the Computer use choice for Qwen4. Owner rule (2026-12-17 06:40): "Leave room for my work" is RAM only (the shared reserve, STRATA_RAM_KEEP_GIB: withRamReserve) and frees
+ *  no video memory on any route; "Full performance" keeps the engine's defaults. So the choice adds no VRAM flag. Only the person's own number (the settings field "GPU memory for other apps") is passed,
+ *  as the one spelling every Qwen4 route's engine takes: the main `strata`'s `--vram-reserve-mib` (engine/src/program/generate.cpp; a Mac's Metal engine gets none, as before).
+ *  strata-q4-lite's `--vram-reserve MB` (0.2.28 to 0.2.33, a .strata tier not yet moved) is taken out of the launch copy: no package has that program in 0.2.34, and the main `strata` ends its start on it
+ *  with "unknown argument". Mirrors qwen4_family.py VRAM_RESERVE_WORK_MIB = 0 (the host test parses the Python and pins the number). */
+export const QWEN4_VRAM_RESERVE_WORK_MIB = 0;
+export const QWEN4_VRAM_RESERVE_FLAG = '--vram-reserve-mib';
+export const QWEN4_STALE_VRAM_RESERVE_FLAG = '--vram-reserve';
 export const qwen4VramReserveMib = (profile, userMib = null) => {
   const user = Number(userMib);
-  if (userMib !== null && userMib !== undefined && Number.isFinite(user) && user > 0) return Math.round(user);
-  return String(profile ?? '').toLowerCase() === 'work' ? QWEN4_VRAM_RESERVE_WORK_MIB : 0;
+  return userMib !== null && userMib !== undefined && Number.isFinite(user) && user > 0 ? Math.round(user) : 0;
 };
-/** The args of a Qwen4 run config for a Load with the video-memory reserve of the Computer use choice (userMib: the settings field, MiB). A flag already in the args that asks for at least as much stays. */
+/** The args of a Qwen4 run config for a Load (userMib: the settings field, MiB): the q4-lite `--vram-reserve` out, and the person's own number as `--vram-reserve-mib` (it replaces one already there). */
 export function qwen4VramReserveArgs(config, profile, userMib = null) {
-  const list = (Array.isArray(config?.args) ? config.args : []).map(String);
-  const backend = String(config?.backend ?? '').toLowerCase();
+  const list = [];
+  const args = (Array.isArray(config?.args) ? config.args : []).map(String);
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === QWEN4_STALE_VRAM_RESERVE_FLAG) { if (i + 1 < args.length && !args[i + 1].startsWith('--')) i++; continue; }
+    list.push(args[i]);
+  }
   const mib = qwen4VramReserveMib(profile, userMib);
-  if (!(mib > 0) || backend === 'metal') return list;
-  const gguf = isQwen4GgufBuild(qwen4BuildOfConfig(config));
-  if (!gguf && !qwen4StandaloneHost(qwen4ModelArg(config) ?? config?.model_name, backend)) return list;
-  const flag = gguf ? QWEN4_VRAM_RESERVE_FLAGS.gguf : QWEN4_VRAM_RESERVE_FLAGS.strata;
-  const at = list.findIndex(a => a === flag || a === '--vram-reserve' || a === '--vram-reserve-mib');
-  if (at >= 0) {
-    const have = Number(list[at + 1]);
-    if (Number.isFinite(have) && have >= mib && !(userMib > 0)) return list;               // the config already keeps at least this much: unchanged
+  if (!(mib > 0) || String(config?.backend ?? '').toLowerCase() === 'metal') return list;
+  const at = list.indexOf(QWEN4_VRAM_RESERVE_FLAG);
+  if (at >= 0 && at + 1 < list.length && !list[at + 1].startsWith('--')) {
     const out = list.slice();
-    out[at] = flag;
     out[at + 1] = String(mib);
     return out;
   }
-  return [...list, flag, String(mib)];
+  return [...(at >= 0 ? list.filter((_, i) => i !== at) : list), QWEN4_VRAM_RESERVE_FLAG, String(mib)];
 }
