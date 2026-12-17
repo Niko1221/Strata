@@ -2757,6 +2757,13 @@ int nh_blocks_wgp() {
 
 #include "moe_h12p_r9700.inc"
 
+#if defined(STRATA_HIP_GFX1150) && !defined(STRATA_FUSED_GEO_N_EMBD)
+// PP890-MOE (STRATA_PP890_MOE=1 on a gfx1150, the Radeon 890M): the IQ3_S / IQ3_S prompt experts as one fused decode -> LDS -> WMMA grouped
+// GEMM per product (moe_pp890.cuh); every other pair keeps the dequantize + GEMM path.
+#define PP890_IQ3S_GRID ((const uint32_t*) grid_src<T_IQ3_S>())
+#include "moe_pp890.cuh"
+#endif
+
 // STRATA_PF_F16=1 (gfx11): the other native formats on the F16 matrix cores - moe_f16_common.cuh's work item,
 // staged activations and epilogues.  load_unit / convert decode each sub-block once into the weight tile in LDS (int8
 // codes, the scales as half2), and each wave turns its own 16 rows into F16 before its products.  Gate/up rows 0..63
@@ -2892,6 +2899,9 @@ unsigned blocks(int64_t n, int per) { return (unsigned) ((n + per - 1) / per); }
 struct DevInfo {
     bool done = false, ok = false;
     bool g1151 = false; // gfx1151 (Strix Halo): Q8_0 down layers on the F16 kernel by default (q8d_f16_default)
+#if defined(STRATA_HIP_GFX1150)
+    bool g1150 = false; // gfx1150 (Radeon 890M, Strix Point): STRATA_PP890_MOE
+#endif
     bool g11_wmma = false; // gfx1100..gfx1151 (incl. gfx1103 780M & gfx1150 Strix Point): RDNA3/3.5 matrix-core targets
     bool w12 = false;   // gfx12 (RDNA4): the native kernels only - the Q2_0 pack's (moe_fused.cu) are not ported there
     bool g11 = false;   // gfx1100 / gfx1101 / gfx1102 (RDNA3 cards): the trellis pairs by fused_tq_hip::g11_on (#6067)
@@ -3146,6 +3156,10 @@ const DevInfo& dev_info() {
         d.g1151 = props && strata::kernels::gfx_arch_is_gfx1151(prop.gcnArchName);
 #if defined(STRATA_HIP_GFX1150)
         d.g1151 = d.g1151 || (props && strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1150"));   // Strix Point: the gfx1151 prompt-expert paths
+        d.g1150 = props && strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1150");
+#if defined(PP890_ALLOW_GFX1151)   // (only the microbench's objects on a Strix Halo: correctness runs of this path off the 890M; no engine build defines it)
+        d.g1150 = d.g1150 || (props && strata::kernels::gfx_arch_is_gfx1151(prop.gcnArchName));
+#endif
 #endif
         d.g11_wmma = props && strata::kernels::gfx_arch_is_gfx11_wmma(prop.gcnArchName);
         d.g11 = props && strata::kernels::gfx_arch_is_discrete_rdna3(prop.gcnArchName);
@@ -3940,7 +3954,46 @@ static bool gfx12_iq2x_default() {
 }
 #endif
 
+#if defined(STRATA_HIP_GFX1150) && !defined(STRATA_FUSED_GEO_N_EMBD)
+// STRATA_PP890_MOE=1 on a gfx1150: the PP890 expert kernels (moe_pp890.cuh) for the pairs below.  It stands in for STRATA_PF_FUSED=1 + STRATA_PF_F16=2
+// for those layers (native_supported / h11p_wanted / h11p_takes_pair answer for it), so the grouping, the FP16 layer input, the FP16 H and the
+// FP16 down rows are the h11p path's; the layers of any other pair keep the dequantize + GEMM path.
+static bool pp890_moe_on() {
+    static const bool env = [] { const char* v = std::getenv("STRATA_PP890_MOE"); return v != nullptr && v[0] == '1' && v[1] == '\0'; }();
+    if (!env) return false;
+    const DevInfo& d = dev_info();
+    return d.ok && d.g1150 && d.g11_wmma && !d.w12;
+}
+// the pair the PP890 kernels (moe_pp890.cuh) take themselves, and the pairs the engine's own FP16 WMMA kernel (native_h11p_kernel, which exists for every i-quant
+// gate/up and i-quant down) takes under the same switch: the whole GSQ-RCO pack (IQ1_M / IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S gate/up, IQ3_XXS / IQ3_S / IQ2_S down)
+// is covered, so fused_ring() (which wants every layer covered) and the staged fused entry see a pack of fused layers
+static bool pp890_own_pair(int gu_type, int d_type) {
+    if (const char* e = std::getenv("STRATA_PP890_OWN"); e != nullptr && e[0] == '0') return false;   // (A/B: the IQ3_S pair on native_h11p_kernel too)
+    return gu_type == T_IQ3_S && d_type == T_IQ3_S;
+}
+static bool pp890_takes_pair(int gu_type, int d_type) {
+    if (!pp890_moe_on()) return false;
+    const bool gu_ok = gu_type == T_IQ1_M || gu_type == T_IQ2_XXS || gu_type == T_IQ2_XS || gu_type == T_IQ2_S || gu_type == T_IQ3_XXS || gu_type == T_IQ3_S || gu_type == T_IQ4_XS;
+    const bool d_ok = d_type == T_IQ1_M || d_type == T_IQ2_XXS || d_type == T_IQ2_XS || d_type == T_IQ2_S || d_type == T_IQ3_XXS || d_type == T_IQ3_S || d_type == T_IQ4_XS || d_type == T_IQ4_NL;
+    return gu_ok && d_ok && D_ROWS_K % 256 == 0;
+}
+// once per distinct pair: which kernels STRATA_PP890_MOE puts a layer's experts on (stderr)
+static void pp890_note(int gu_type, int d_type, bool own) {
+    static std::mutex mu;
+    static std::vector<int> seen;
+    const int key = gu_type * 256 + d_type;
+    std::lock_guard<std::mutex> lk(mu);
+    for (int k : seen) if (k == key) return;
+    seen.push_back(key);
+    std::fprintf(stderr, "strata: STRATA_PP890_MOE: prompt experts of gate/up type %d + down type %d on %s\n", gu_type, d_type,
+                 own ? "the PP890 kernels (decode -> LDS -> WMMA, SwiGLU in the gate/up epilogue)" : "the FP16 WMMA kernels (native_h11p_kernel)");
+}
+#endif
+
 bool native_supported(int gu_type, int d_type) {
+#if defined(STRATA_HIP_GFX1150) && !defined(STRATA_FUSED_GEO_N_EMBD)
+    if (pp890_takes_pair(gu_type, d_type)) return true;   // the PP890 pairs; every other pair goes on to the rules below (the Control's STRATA_PF_FUSED=1: the int8 kernels)
+#endif
     static const bool off = [] {   // STRATA_PF_FUSED_NATIVE=0: the native packs keep MMQ under STRATA_PF_FUSED=1 (A/B)
         const char* v = std::getenv("STRATA_PF_FUSED_NATIVE");
         return v != nullptr && v[0] == '0';
@@ -4217,6 +4270,9 @@ bool p1a_wanted() {
 }
 bool h11p_wanted() {
 #if defined(__HIPCC__)
+#if defined(STRATA_HIP_GFX1150) && !defined(STRATA_FUSED_GEO_N_EMBD)
+    if (pp890_moe_on()) return true;
+#endif
     static const bool on = [] {
         const char* v = std::getenv("STRATA_PF_F16");
         return v != nullptr && v[0] == '2';
@@ -4229,9 +4285,15 @@ bool h11p_wanted() {
     return false;
 #endif
 }
+#if defined(STRATA_HIP_GFX1150) && !defined(STRATA_FUSED_GEO_N_EMBD)
+bool pp890_moe_active() { return pp890_moe_on(); }
+#endif
 bool h11p_takes_pair(int gu_type, int d_type) {
 #if defined(__HIPCC__)
     if (!h11p_wanted()) return false;
+#if defined(STRATA_HIP_GFX1150) && !defined(STRATA_FUSED_GEO_N_EMBD)
+    if (pp890_moe_on()) return pp890_takes_pair(gu_type, d_type);
+#endif
     if (dev_info().w12 && kqp_r9700_h12p_wanted()) return kqp_takes_pair(gu_type, d_type);
     if (dev_info().w12 && r9700_h12p_wanted()) return r9700_takes_pair(gu_type, d_type);
     if (dev_info().g1151 && !dev_info().w12 && kqp_strix_h11p_wanted()) return kqp_takes_pair(gu_type, d_type);
@@ -4310,6 +4372,24 @@ __attribute__((noinline)) static void hip_launch_h11p(unsigned grid, const Batch
         const Tables& tb, const _Float16* act, const int32_t* src, _Float16* out, float* dm, cudaStream_t s) {
     native_h11p_kernel<T, GU, DM16><<<grid, NW_THREADS, 0, s>>>(b, g, tb, act, src, out, dm);
 }
+#if defined(STRATA_HIP_GFX1150) && !defined(STRATA_FUSED_GEO_N_EMBD)
+struct Pp890Cfg { static constexpr int TPI = 2, BMr = 128, NT = pp890::THREADS; };   // iq3s_kernel: 128 weight rows x 128 routed rows, BK 64 (the best shape of the microbench: phaseA-tests/pp890/moe.md)
+template <class C, bool GU, bool D16>
+__attribute__((noinline)) static void hip_launch_pp890(unsigned grid, const Batch& b, const NativeGeom& g,
+        const Tables& tb, const _Float16* act, const int32_t* src, _Float16* out, float* dm, cudaStream_t s) {
+    pp890::iq3s_kernel<GU, D16><<<grid, C::NT, 0, s>>>(b, g, tb, act, src, out, dm);
+}
+template <class C, bool GU, bool D16>
+static int pp890_blocks() {
+    static const int v = [] {
+        int o = 0;
+        if (hipOccupancyMaxActiveBlocksPerMultiprocessor(&o, pp890::iq3s_kernel<GU, D16>, C::NT, 0) != hipSuccess || o < 1) { (void) hipGetLastError(); o = 1; }
+        if (const char* e = std::getenv("STRATA_PP890_GPW")) { const int n = std::atoi(e); if (n >= 1 && n <= 8) o = n; }   // (tuning: blocks per WGP of the persistent grid)
+        return o;
+    }();
+    return v;
+}
+#endif
 template<int T, bool GU, bool OCC = false>
 __attribute__((noinline)) static void hip_launch_w11(unsigned grid, const Batch& b, const NativeGeom& g,
         const Tables& tb, const uint8_t* act, const int32_t* src, uint8_t* out, float* dm, cudaStream_t s) {
@@ -4350,7 +4430,12 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                         || (d.w12 && r9700_fused_moe_on()) || (d.w12 && kqp_r9700_pf_on()) || (d.g1151 && kqp_strix_pf_on())
 #endif
                        );
+#if defined(STRATA_HIP_GFX1150) && !defined(STRATA_FUSED_GEO_N_EMBD)
+    // (STRATA_PP890_MOE: the PP890 kernels take their pair whatever d_covered_on says of an IQ3_S down)
+    if (!d.ok || (!gu_ok && !pp890_takes_pair(g.gu_type, g.d_type)) || (!d_covered_on(g.d_type, d) && !kqd_pair && !pp890_takes_pair(g.gu_type, g.d_type)) || t75_missing) {
+#else
     if (!d.ok || !gu_ok || (!d_covered_on(g.d_type, d) && !kqd_pair) || t75_missing) {
+#endif
         std::fprintf(stderr, "prefill fused experts (native): types %d / %d are not covered here\n", g.gu_type, g.d_type);
         std::exit(1);
     }
@@ -4505,6 +4590,24 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             ck(cudaGetLastError(), "experts_native (h12p)");
             return;
         }
+#if defined(STRATA_HIP_GFX1150) && !defined(STRATA_FUSED_GEO_N_EMBD)
+        // STRATA_PP890_MOE=1 (gfx1150): the PP890 decode -> LDS -> WMMA kernels (moe_pp890.cuh) on the FP16 layer input (m.mixed_h), FP16 H, FP32 / FP16 down rows
+        if (pp890_takes_pair(g.gu_type, g.d_type)) pp890_note(g.gu_type, g.d_type, pp890_own_pair(g.gu_type, g.d_type) && g_p1a_x16 != nullptr);
+        if (g_p1a_x16 != nullptr && !g_rot_on && pp890_own_pair(g.gu_type, g.d_type) && pp890_takes_pair(g.gu_type, g.d_type) && (size_t) n * kMoeFF * 2 <= g_p1a_h_bytes) {
+            using PC = Pp890Cfg;
+            const int64_t items_gu = (tiles / PC::TPI + (b.e1 - b.e0)) * (GU_ROWS_N / PC::BMr);
+            const int64_t items_d = (tiles / PC::TPI + (b.e1 - b.e0)) * (D_ROWS_N / PC::BMr);
+            const _Float16* x16 = (const _Float16*) g_p1a_x16;
+            _Float16* h16 = (_Float16*) ha;
+            const bool d16_h = g_dm16_want;
+            g_dm16_used = d16_h;
+            hip_launch_pp890<PC, true, false>((unsigned) std::min<int64_t>(items_gu, (int64_t) d.sms * pp890_blocks<PC, true, false>()), b, g, tb, x16, src, h16, nullptr, s);
+            if (d16_h) hip_launch_pp890<PC, false, true>((unsigned) std::min<int64_t>(items_d, (int64_t) d.sms * pp890_blocks<PC, false, true>()), b, g, tb, h16, src, nullptr, dm, s);
+            else hip_launch_pp890<PC, false, false>((unsigned) std::min<int64_t>(items_d, (int64_t) d.sms * pp890_blocks<PC, false, false>()), b, g, tb, h16, src, nullptr, dm, s);
+            ck(cudaGetLastError(), "experts_native (pp890)");
+            return;
+        }
+#endif
         // STRATA_PF_F16=2 / STRATA_KQP_STRIX=1 (gfx11 WMMA): 128-token pair FP16 WMMA kernel (native_h11p_kernel) on FP16 layer input (m.mixed_h)
         if (h11p_wanted() && g_p1a_x16 != nullptr && !g_rot_on && d.g11_wmma && !d.w12 && h11p_takes_pair(g.gu_type, g.d_type) &&
             (size_t) n * kMoeFF * 2 <= g_p1a_h_bytes) {
