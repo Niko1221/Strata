@@ -30,13 +30,15 @@ test('the KV choice applies to the Qwen3.8-Flash-Next group (Swift included), no
 });
 
 test('the select is drawn only where the choice applies, and is the same select as before', () => {
-  assert.match(screen, /\{tr\(hasKvChoice\(selectedFamily\?\.family\) \? <label className="input-field"><span>\{tr\("Context memory"\)\}<\/span><Select ariaLabel=\{tr\("Native KV format"\)\} value=\{kv\} options=\{KV_CHOICES\.map\(c => \(\{ value: c\.value, label: c\.label, title: c\.hint \}\)\)\} onChange=\{setKv\}\/>/);
+  // The merged Models page lists only the formats the loaded engine supports (native.servingPolicies); the
+  // select itself is the same: gated by hasKvChoice, value kv, onChange setKv, labels and hints from KV_CHOICES.
+  assert.match(screen, /\{tr\(hasKvChoice\(selectedFamily\?\.family\) \? \(ordinaryKv\.length \? <label className="input-field"><span>\{tr\("Context memory"\)\}<\/span><Select ariaLabel=\{tr\("Native KV format"\)\} value=\{kv\} options=\{\[[\s\S]*?KV_CHOICES\.filter\(c => ordinaryKv\.includes\(c\.value\)\)\.map\(c => \(\{ value: c\.value, label: c\.label, title: c\.hint \}\)\)[\s\S]*?\]\} onChange=\{setKv\}\/>/);
   assert.equal(screen.split('ariaLabel={tr("Native KV format")}').length, 2, 'one KV select');
 });
 
 test('a saved --kv of a Qwen3.8 model still comes back to the page and goes to setup', () => {
-  assert.match(screen, /setKv\(installed\.kv \?\? 'int8'\);/, 'the saved format is shown when the model opens');
-  assert.match(screen, /const values = useMemo\(\(\) => \(\{[^}]*\bkv,/, 'the chosen format goes to the plan / setup');
+  assert.match(screen, /setKv\(installed\.kv \?\? ''\);/, 'the saved format is shown when the model opens (an unknown one is not silently replaced)');
+  assert.match(screen, /const values = useMemo\(\(\) => \(\{[\s\S]*?ordinaryKv\.length \|\| isGgufSelected \? \{ kv \}/, 'the chosen format goes to the plan / setup');
   const control = read('../../../terminal/tools/strata_mcp.py');
   assert.match(control, /"kv": val\("--kv"\)/, 'the installed model reports the --kv of its run config');
 });

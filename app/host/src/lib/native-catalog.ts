@@ -59,7 +59,7 @@ export function nativeCatalogModels(families:NativeFamily[],installed?:readonly 
   const id=`inkling-2-mini-sc117-sq-${quant}`,profile=state.installed?.models?.find(model=>model.model===id),original=inkling.sizes.find(size=>size.model===`SQ-${quant}`);
   if(!profile||!original||state.servingPolicies?.[id]?.id!=='inkling2_loop')continue;
   const row=profile as CustomRow&{visionEnabled?:boolean;visionPrepared?:boolean};
-  inkling.sizes.push({...original,id,model:`SC117 SQ-${quant}`,edition:'SC117',installed:row.ready,images:row.visionEnabled===true,imagesCapable:row.visionPrepared===true,needsNewerEngine:false,localProfile:true});
+  inkling.sizes.push({...original,id,model:`SC117 SQ-${quant}`,edition:'SC117',installed:row.ready===true,images:row.visionEnabled===true,imagesCapable:row.visionPrepared===true,needsNewerEngine:false,localProfile:true});
  }
  return official.length && Array.isArray(rows)?withCustomBuilds(official,rows):official;
 }

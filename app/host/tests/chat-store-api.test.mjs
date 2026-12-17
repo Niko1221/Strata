@@ -23,19 +23,37 @@ async function startHost(home) {
   };
   const host = spawn(process.execPath, ['server/index.mjs'], { cwd: root, stdio: 'ignore', env });
   const exit = new Promise(r => host.once('exit', (code, signal) => r({ code, signal })));
-  let up = false;
-  for (let i = 0; i < 150 && !up; i++) { try { up = (await fetch(`http://127.0.0.1:${port}/api/health`)).ok; } catch { await delay(100); } }
-  assert.ok(up, 'host started');
-  const base = `http://127.0.0.1:${port}`;
-  return { base, stop: async () => { host.kill('SIGKILL'); await exit; } };
+  // Kill and reap the host whatever happens: a start that fails must not leave the child behind,
+  // because its handle keeps this file's process alive and the runner's per-test timeout cannot free it.
+  const stop = async () => {
+    if (host.exitCode === null && host.signalCode === null) host.kill('SIGKILL');
+    let timer;
+    const ended = await Promise.race([exit.then(() => true), new Promise(r => { timer = setTimeout(() => r(false), 10_000); })]);
+    clearTimeout(timer);
+    if (!ended) host.unref();   // a process that will not die must not hold the runner open
+  };
+  try {
+    let up = false;
+    // Each probe is bounded, and a host that has already exited is not waited for: a port held by a
+    // program that accepts but never answers HTTP must not hang the wait forever.
+    for (let i = 0; i < 150 && !up && host.exitCode === null; i++) {
+      try { up = (await fetch(`http://127.0.0.1:${port}/api/health`, { signal: AbortSignal.timeout(1000) })).ok; } catch { await delay(100); }
+    }
+    assert.ok(up, `host started (exit ${host.exitCode})`);
+    return { base: `http://127.0.0.1:${port}`, stop };
+  } catch (error) {
+    await stop();
+    throw error;
+  }
 }
 const named = (window, extra = {}) => ({ 'x-strata-client': 'ui', 'x-strata-window': window, ...extra });
 const chat = (id, n, len) => ({ id, title: `Chat ${id}`, createdAt: '2026-11-04T10:00:00.000Z', updatedAt: '2026-11-04T10:00:01.000Z', messages: Array.from({ length: n }, (_, i) => ({ id: `${id}-${i}`, role: i % 2 ? 'assistant' : 'user', content: String.fromCharCode(97 + (i % 26)).repeat(len) })) });
 
 test('the chat routes: named page only, other sites refused, save / read / list / delete, a 12 MB chat, and two hosts one after the other see the same files', async () => {
   const home = await mkdtemp(join(tmpdir(), 'strata-chats-api-'));
-  let h = await startHost(home);
+  let h = null;
   try {
+    h = await startHost(home);
     // The page must name itself; a bare request (what another site's page can send without asking first) is refused.
     assert.equal((await fetch(`${h.base}/api/chats`)).status, 403);
     assert.equal((await fetch(`${h.base}/api/chats`, { headers: { 'x-strata-client': 'ui', origin: 'https://example.com' } })).status, 403, 'a page from another site is refused');
@@ -76,7 +94,7 @@ test('the chat routes: named page only, other sites refused, save / read / list 
     // import: the browser's chats, the host keeps what it has
     const imp = await (await fetch(`${h.base}/api/chats/import`, { method: 'POST', headers: named('w1'), body: JSON.stringify({ sessions: [chat('s_big', 1, 1), chat('s_old', 3, 10)] }) })).json();
     assert.deepEqual([imp.imported, imp.skipped], [['s_old'], ['s_big']]);
-  } finally { await h.stop(); await rm(home, { recursive: true, force: true }).catch(() => {}); }
+  } finally { await h?.stop(); await rm(home, { recursive: true, force: true }).catch(() => {}); }
 });
 
 test('a save in one window is announced to the others on the event stream, with the name of the window that made it', async () => {
@@ -95,7 +113,7 @@ test('a save in one window is announced to the others on the event stream, with 
     const frame = /event: chats\ndata: (.*)\n/.exec(seen);
     assert.ok(frame, 'a chats event arrived');
     assert.deepEqual(JSON.parse(frame[1]), { id: 's_ev', rev: 1, from: 'window-A' });
-  } finally { await h.stop(); await rm(home, { recursive: true, force: true }).catch(() => {}); }
+  } finally { await h?.stop(); await rm(home, { recursive: true, force: true }).catch(() => {}); }
 });
 
 test('a page that comes back asks which chats have a turn running; with none, the answer is an empty list and "nothing to take over"', async () => {
@@ -107,13 +125,14 @@ test('a page that comes back asks which chats have a turn running; with none, th
     assert.equal(none.status, 404);
     assert.equal((await none.json()).code, 'no-turn');
     assert.equal((await fetch(`${h.base}/api/chat/attach`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })).status, 400);
-  } finally { await h.stop(); await rm(home, { recursive: true, force: true }).catch(() => {}); }
+  } finally { await h?.stop(); await rm(home, { recursive: true, force: true }).catch(() => {}); }
 });
 
 test('a chat file the host cannot read is listed over HTTP, and its delete clears the list without a restart (#5421)', async () => {
   const home = await mkdtemp(join(tmpdir(), 'strata-chats-damaged-'));
-  let h = await startHost(home);
+  let h = null;
   try {
+    h = await startHost(home);
     await fetch(`${h.base}/api/chats/s_ok`, { method: 'PUT', headers: named('w1', { 'content-type': 'application/json' }), body: JSON.stringify(chat('s_ok', 2, 10)) });
     // a hand-edited, truncated file, and one written by a later release: the damaged set is built when the host starts
     await writeFile(join(home, 'data', 'chats', 's_bad.json'), '{"v":1,"rev":1,"savedAt":"2026-11-04T10:00:00.000Z","session":{"id":"s_bad","mess');
@@ -138,5 +157,5 @@ test('a chat file the host cannot read is listed over HTTP, and its delete clear
     assert.deepEqual(after.newer, ['s_next']);
     assert.deepEqual(after.chats.map(c => c.id), ['s_ok'], 'the healthy chat is untouched');
     assert.deepEqual(await readdir(join(home, 'data', 'chats')), ['index.json', 's_next.json', 's_ok.json'], 'the file is unlinked');
-  } finally { await h.stop(); await rm(home, { recursive: true, force: true }).catch(() => {}); }
+  } finally { await h?.stop(); await rm(home, { recursive: true, force: true }).catch(() => {}); }
 });

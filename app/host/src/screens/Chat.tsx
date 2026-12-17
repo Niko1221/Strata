@@ -1,6 +1,4 @@
 import {useReadAloud} from '../lib/read-aloud';
-import { FloatingMenu } from '../components/FloatingMenu';
-import { ChatTelemetry } from '../components/TelemetryPopover';
 import { WebSearchDialog } from '../components/WebSearchDialog';
 import { BtwReplies } from '../components/BtwReplies';
 import {localeTag} from '../lib/i18n';
@@ -58,7 +56,7 @@ import { composerCap, scrollBehavior } from '../lib/responsive';
 import { relTime, cx, duration, tokens, tps } from '../lib/format';
 import { chosenRemote, hasModelToChat, showNoModelHint } from '../lib/composer-model';
 import { getState, newSession, addQuote, clearQuotes, removeQuote, createSubagentExample, parkMessage, takeParked, pushToast, setPreviewTabClosed, branchFrom, continueLast, markRead, retryLast, selectSession, rewindTo, sendMessage, stopStreaming, useStore, go, setPreviewPanelClosed, steerMessage } from '../lib/store';
-import { CopyBtn, CopyMenuItem, MenuCloseContext } from '../components/CopyBtn';
+import { CopyBtn } from '../components/CopyBtn';
 import { KEYS_UP, PILL_DISTANCE, distanceFromBottom, followAfterScroll, wheelLeavesBottom } from '../lib/follow-scroll';
 import { getSlashCommands } from '../lib/commands';
 import { navigate, useLocation } from '../lib/router';
@@ -529,7 +527,7 @@ export function ChatScreen() {
         // The reader's own scrolling decides (#4014): a wheel notch is about 100 px and used to land inside a 120 px band that pulled
         // the view back on every token. `pinned` is set by the scroller's wheel, touch, key and scroll handlers below.
         const count = session?.messages.length ?? 0;
-        const sent = count > seenMessages.current && session?.messages.at(-1)?.role === 'user';
+        const sent = count > seenMessages.current && session?.messages.slice(seenMessages.current).some(message => message.role === 'user');
         seenMessages.current = count;
         // Sending a message always brings the reader to it, as it did before; only the answer's growth waits for the reader.
         if (pinned.current && !sent && readerHasSelection(el)) {
@@ -1120,7 +1118,6 @@ function Composer({ onSearch, searchControls, composerRef, loaded, streaming, on
         {streaming && /^\/btw(?:\s|$)/i.test(draft.trim()) ? <p className="xs muted composer__busy-hint" role="status">{tr('Interrupt the running agent. In plain chat, ask a side question.')}</p> : null}
         {tr(streaming && draft.trim() && !/^\/btw(?:\s|$)/i.test(draft.trim()) && whileBusy !== 'wait' ? <p className="xs muted composer__busy-hint" role="status">{tr(whileBusy === 'queue' ? "Enter sends it when the answer is done." : "Enter sends it at the next step, or after the answer if needed.")}</p> : null)}
         {tr(showNoModelHint({ streaming, canChat, hasText: !!draft.trim(), hasPhotos: photos.length > 0, bareSlash: draft.trim() === '/', isTimeSkip: timeSkipPrompt(draft) !== null }) ? <p className="xs muted composer__busy-hint" role="status">{tr("No model is loaded. Load one in Models to send this message.")} <button type="button" className="composer__hint-action" onClick={() => go('models')}>{tr("Models")}</button></p> : null)}
-        <ChatTelemetry session={session}/>
         </div>
       </div>
       {/* Outside the composer's glass on purpose: a material sampling another
@@ -1188,7 +1185,8 @@ function MessageView({ message: m, isLast, onEditPrompt, onPreview, onClosePrevi
                 if (prompt !== null)
                     onEditPrompt(prompt);
             }}/>
-            <MessageMenu label={tr("More message actions")}><button role="menuitem" className="menu__item" onClick={() => activeSession && addQuote(activeSession, m.content, m.id, 'user')}>{tr("Quote")}</button><button role="menuitem" className="menu__item" onClick={() => onRequestBranch(m.id)}><Icon name="branch"/>{tr("Branch from here")}</button></MessageMenu>
+            <IconBtn name="quote" title={tr("Quote")} onClick={() => activeSession && addQuote(activeSession, m.content, m.id, 'user')}/>
+            <IconBtn name="branch" title={tr("Branch from here")} onClick={() => onRequestBranch(m.id)}/>
           </span>
         </div>
       </div>);
@@ -1231,13 +1229,9 @@ function MessageView({ message: m, isLast, onEditPrompt, onPreview, onClosePrevi
           <span className="st-msg__actions">
             <CopyBtn text={m.content} label="Response" title="Copy response" size={16}/>
             <IconBtn name="refresh" title={tr("Ask again")} size={16} onClick={() => void retryLast(m.id)}/>
-            <MessageMenu label={tr("More response actions")}>
-              {tr(!isLast ? <><CopyMenuItem text={m.content} label="Response">Copy response</CopyMenuItem><button role="menuitem" className="menu__item" onClick={() => void retryLast(m.id)}>{tr("Ask again")}</button></> : null)}
-              {tr(isLast ? <button role="menuitem" className="menu__item" onClick={() => void continueLast()}>{tr("Continue")}</button> : null)}
-              <button role="menuitem" className="menu__item" onClick={() => activeSession && addQuote(activeSession, m.content, m.id, 'assistant')}>{tr("Quote")}</button>
-              <button role="menuitem" className="menu__item" onClick={() => onRequestBranch(m.id)}>{tr("Branch from here")}</button>
-              {tr(m.tokens || m.tps || m.durationMs ? <p className="xs muted response-stats">{tr(m.tokens ? `${tokens(m.tokens)} tokens` : '')}{tr(m.tps ? ` · ${tps(m.tps)} tok/s` : '')}{tr(m.durationMs ? ` · ${duration(m.durationMs)}` : '')}{tr(m.demo ? ' · Example' : '')}</p> : null)}
-            </MessageMenu>
+            <IconBtn name="quote" title={tr("Quote")} size={16} onClick={() => activeSession && addQuote(activeSession, m.content, m.id, 'assistant')}/>
+            <IconBtn name="branch" title={tr("Branch from here")} size={16} onClick={() => onRequestBranch(m.id)}/>
+            {tr(isLast ? <button type="button" className="st-btn" onClick={() => void continueLast()}>{tr("Continue")}</button> : null)}
           </span>
           {tr(m.tokens || m.tps || m.durationMs ? <span className="xs muted response-stats">{tr(m.tokens ? `${tokens(m.tokens)} tokens` : '')}{tr(m.tps ? ` · ${tps(m.tps)} tok/s` : '')}{tr(m.durationMs ? ` · ${duration(m.durationMs)}` : '')}{tr(m.demo ? ' · Example' : '')}</span> : null)}
         </div>) : null)}
@@ -1259,14 +1253,6 @@ function SentQuotes({ quotes, numbered, sources, exists }: { quotes: string[]; n
  * A tool call, with the grant it needs. Approvals are per action and per turn —
  * the model never gets standing permission.
  */
-function MessageMenu({ label, children }: {
-    label: string;
-    children: React.ReactNode;
-}) {
-    const [open, setOpen] = useState(false);
-    const trigger = useRef<HTMLButtonElement>(null);
-    return <><button ref={trigger} className="st-btn st-btn--icon" aria-label={tr(label)} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(v => !v)}><Icon name="ellipsis" size={16}/></button>{tr(open ? <FloatingMenu anchor={trigger.current} title={tr(label)} onClose={() => setOpen(false)}><MenuCloseContext.Provider value={() => setOpen(false)}><div onClick={() => setOpen(false)}>{tr(children)}</div></MenuCloseContext.Provider></FloatingMenu> : null)}</>;
-}
 function ToolCard({ tool: t }: {
     tool: ToolCall;
 }) {

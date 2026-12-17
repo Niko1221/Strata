@@ -93,7 +93,8 @@
    "backend": "cuda",
    "card": "rtx4090",
    "shows": [
-    "faster_long_prompts"
+    "faster_long_prompts",
+    "route_tail_skip"
    ]
   },
   {
@@ -102,7 +103,8 @@
    "card": "rtx3060",
    "shows": [
     "faster_12gb_nvidia",
-    "faster_long_prompts"
+    "faster_long_prompts",
+    "route_tail_skip"
    ]
   },
   {
@@ -110,7 +112,8 @@
    "backend": "cuda",
    "card": "rtx4060ti16",
    "shows": [
-    "faster_long_prompts"
+    "faster_long_prompts",
+    "route_tail_skip"
    ]
   },
   {
@@ -118,7 +121,8 @@
    "backend": "cuda",
    "card": "spark",
    "shows": [
-    "faster_long_prompts"
+    "faster_long_prompts",
+    "route_tail_skip"
    ]
   },
   {
@@ -126,7 +130,8 @@
    "backend": "cuda",
    "card": "r9700",
    "shows": [
-    "faster_long_prompts"
+    "faster_long_prompts",
+    "route_tail_skip"
    ]
   },
   {
@@ -134,7 +139,8 @@
    "backend": "cuda",
    "card": "rx7900",
    "shows": [
-    "faster_long_prompts"
+    "faster_long_prompts",
+    "route_tail_skip"
    ]
   },
   {
@@ -142,7 +148,8 @@
    "backend": "cuda",
    "card": "rx9070",
    "shows": [
-    "faster_long_prompts"
+    "faster_long_prompts",
+    "route_tail_skip"
    ]
   },
   {
@@ -150,7 +157,8 @@
    "backend": "cuda",
    "card": "strix",
    "shows": [
-    "faster_long_prompts"
+    "faster_long_prompts",
+    "route_tail_skip"
    ]
   },
   {
@@ -158,7 +166,8 @@
    "backend": "cuda",
    "card": "arc",
    "shows": [
-    "faster_long_prompts"
+    "faster_long_prompts",
+    "route_tail_skip"
    ]
   },
   {
@@ -167,7 +176,8 @@
    "card": "nameonly3060",
    "shows": [
     "faster_12gb_nvidia",
-    "faster_long_prompts"
+    "faster_long_prompts",
+    "route_tail_skip"
    ]
   },
   {
@@ -208,7 +218,8 @@
    "card": "r9700",
    "shows": [
     "faster_long_prompts",
-    "faster_radeon_9000"
+    "faster_radeon_9000",
+    "route_tail_skip"
    ]
   },
   {
@@ -225,7 +236,8 @@
    "card": "rx9070",
    "shows": [
     "faster_long_prompts",
-    "faster_radeon_9000"
+    "faster_radeon_9000",
+    "route_tail_skip"
    ]
   },
   {
@@ -496,61 +508,81 @@
    "model": "qwen36",
    "backend": "cuda",
    "card": "rtx4090",
-   "shows": []
+   "shows": [
+    "route_tail_skip"
+   ]
   },
   {
    "model": "qwen36",
    "backend": "cuda",
    "card": "rtx3060",
-   "shows": []
+   "shows": [
+    "route_tail_skip"
+   ]
   },
   {
    "model": "qwen36",
    "backend": "cuda",
    "card": "rtx4060ti16",
-   "shows": []
+   "shows": [
+    "route_tail_skip"
+   ]
   },
   {
    "model": "qwen36",
    "backend": "cuda",
    "card": "spark",
-   "shows": []
+   "shows": [
+    "route_tail_skip"
+   ]
   },
   {
    "model": "qwen36",
    "backend": "cuda",
    "card": "r9700",
-   "shows": []
+   "shows": [
+    "route_tail_skip"
+   ]
   },
   {
    "model": "qwen36",
    "backend": "cuda",
    "card": "rx7900",
-   "shows": []
+   "shows": [
+    "route_tail_skip"
+   ]
   },
   {
    "model": "qwen36",
    "backend": "cuda",
    "card": "rx9070",
-   "shows": []
+   "shows": [
+    "route_tail_skip"
+   ]
   },
   {
    "model": "qwen36",
    "backend": "cuda",
    "card": "strix",
-   "shows": []
+   "shows": [
+    "route_tail_skip"
+   ]
   },
   {
    "model": "qwen36",
    "backend": "cuda",
    "card": "arc",
-   "shows": []
+   "shows": [
+    "route_tail_skip"
+   ]
   },
   {
    "model": "qwen36",
    "backend": "cuda",
    "card": "nameonly3060",
-   "shows": []
+   "shows": [
+    "route_tail_skip"
+   ]
   },
   {
    "model": "qwen36",
@@ -581,7 +613,8 @@
    "backend": "hip",
    "card": "r9700",
    "shows": [
-    "faster_radeon_9000"
+    "faster_radeon_9000",
+    "route_tail_skip"
    ]
   },
   {
@@ -595,7 +628,8 @@
    "backend": "hip",
    "card": "rx9070",
    "shows": [
-    "faster_radeon_9000"
+    "faster_radeon_9000",
+    "route_tail_skip"
    ]
   },
   {
@@ -1822,7 +1856,7 @@
    "card": "rtx4090",
    "shows": [
     "faster_long_prompts",
-    "picture_reader"
+    "route_tail_skip"
    ]
   },
   {
@@ -1832,7 +1866,7 @@
    "shows": [
     "faster_12gb_nvidia",
     "faster_long_prompts",
-    "picture_reader"
+    "route_tail_skip"
    ]
   },
   {
@@ -1841,7 +1875,7 @@
    "card": "rtx4060ti16",
    "shows": [
     "faster_long_prompts",
-    "picture_reader"
+    "route_tail_skip"
    ]
   },
   {
@@ -1850,7 +1884,7 @@
    "card": "spark",
    "shows": [
     "faster_long_prompts",
-    "picture_reader"
+    "route_tail_skip"
    ]
   },
   {
@@ -1859,7 +1893,7 @@
    "card": "r9700",
    "shows": [
     "faster_long_prompts",
-    "picture_reader"
+    "route_tail_skip"
    ]
   },
   {
@@ -1868,7 +1902,7 @@
    "card": "rx7900",
    "shows": [
     "faster_long_prompts",
-    "picture_reader"
+    "route_tail_skip"
    ]
   },
   {
@@ -1877,7 +1911,7 @@
    "card": "rx9070",
    "shows": [
     "faster_long_prompts",
-    "picture_reader"
+    "route_tail_skip"
    ]
   },
   {
@@ -1886,7 +1920,7 @@
    "card": "strix",
    "shows": [
     "faster_long_prompts",
-    "picture_reader"
+    "route_tail_skip"
    ]
   },
   {
@@ -1895,7 +1929,7 @@
    "card": "arc",
    "shows": [
     "faster_long_prompts",
-    "picture_reader"
+    "route_tail_skip"
    ]
   },
   {
@@ -1905,7 +1939,7 @@
    "shows": [
     "faster_12gb_nvidia",
     "faster_long_prompts",
-    "picture_reader"
+    "route_tail_skip"
    ]
   },
   {
@@ -1913,8 +1947,7 @@
    "backend": "hip",
    "card": "rtx4090",
    "shows": [
-    "faster_long_prompts",
-    "picture_reader"
+    "faster_long_prompts"
    ]
   },
   {
@@ -1922,8 +1955,7 @@
    "backend": "hip",
    "card": "rtx3060",
    "shows": [
-    "faster_long_prompts",
-    "picture_reader"
+    "faster_long_prompts"
    ]
   },
   {
@@ -1931,8 +1963,7 @@
    "backend": "hip",
    "card": "rtx4060ti16",
    "shows": [
-    "faster_long_prompts",
-    "picture_reader"
+    "faster_long_prompts"
    ]
   },
   {
@@ -1940,8 +1971,7 @@
    "backend": "hip",
    "card": "spark",
    "shows": [
-    "faster_long_prompts",
-    "picture_reader"
+    "faster_long_prompts"
    ]
   },
   {
@@ -1951,7 +1981,7 @@
    "shows": [
     "faster_long_prompts",
     "faster_radeon_9000",
-    "picture_reader"
+    "route_tail_skip"
    ]
   },
   {
@@ -1959,8 +1989,7 @@
    "backend": "hip",
    "card": "rx7900",
    "shows": [
-    "faster_long_prompts",
-    "picture_reader"
+    "faster_long_prompts"
    ]
   },
   {
@@ -1970,7 +1999,7 @@
    "shows": [
     "faster_long_prompts",
     "faster_radeon_9000",
-    "picture_reader"
+    "route_tail_skip"
    ]
   },
   {
@@ -1978,8 +2007,7 @@
    "backend": "hip",
    "card": "strix",
    "shows": [
-    "faster_long_prompts",
-    "picture_reader"
+    "faster_long_prompts"
    ]
   },
   {
@@ -1987,8 +2015,7 @@
    "backend": "hip",
    "card": "arc",
    "shows": [
-    "faster_long_prompts",
-    "picture_reader"
+    "faster_long_prompts"
    ]
   },
   {
@@ -1996,336 +2023,255 @@
    "backend": "hip",
    "card": "nameonly3060",
    "shows": [
-    "faster_long_prompts",
-    "picture_reader"
+    "faster_long_prompts"
    ]
   },
   {
    "model": "qwen_pictures",
    "backend": "sycl",
    "card": "rtx4090",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen_pictures",
    "backend": "sycl",
    "card": "rtx3060",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen_pictures",
    "backend": "sycl",
    "card": "rtx4060ti16",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen_pictures",
    "backend": "sycl",
    "card": "spark",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen_pictures",
    "backend": "sycl",
    "card": "r9700",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen_pictures",
    "backend": "sycl",
    "card": "rx7900",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen_pictures",
    "backend": "sycl",
    "card": "rx9070",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen_pictures",
    "backend": "sycl",
    "card": "strix",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen_pictures",
    "backend": "sycl",
    "card": "arc",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen_pictures",
    "backend": "sycl",
    "card": "nameonly3060",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen_pictures",
    "backend": "metal",
    "card": "rtx4090",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen_pictures",
    "backend": "metal",
    "card": "rtx3060",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen_pictures",
    "backend": "metal",
    "card": "rtx4060ti16",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen_pictures",
    "backend": "metal",
    "card": "spark",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen_pictures",
    "backend": "metal",
    "card": "r9700",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen_pictures",
    "backend": "metal",
    "card": "rx7900",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen_pictures",
    "backend": "metal",
    "card": "rx9070",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen_pictures",
    "backend": "metal",
    "card": "strix",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen_pictures",
    "backend": "metal",
    "card": "arc",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen_pictures",
    "backend": "metal",
    "card": "nameonly3060",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen_pictures",
    "backend": "cpu",
    "card": "rtx4090",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen_pictures",
    "backend": "cpu",
    "card": "rtx3060",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen_pictures",
    "backend": "cpu",
    "card": "rtx4060ti16",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen_pictures",
    "backend": "cpu",
    "card": "spark",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen_pictures",
    "backend": "cpu",
    "card": "r9700",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen_pictures",
    "backend": "cpu",
    "card": "rx7900",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen_pictures",
    "backend": "cpu",
    "card": "rx9070",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen_pictures",
    "backend": "cpu",
    "card": "strix",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen_pictures",
    "backend": "cpu",
    "card": "arc",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen_pictures",
    "backend": "cpu",
    "card": "nameonly3060",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen_pictures",
    "backend": null,
    "card": "rtx4090",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen_pictures",
    "backend": null,
    "card": "rtx3060",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen_pictures",
    "backend": null,
    "card": "rtx4060ti16",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen_pictures",
    "backend": null,
    "card": "spark",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen_pictures",
    "backend": null,
    "card": "r9700",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen_pictures",
    "backend": null,
    "card": "rx7900",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen_pictures",
    "backend": null,
    "card": "rx9070",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen_pictures",
    "backend": null,
    "card": "strix",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen_pictures",
    "backend": null,
    "card": "arc",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen_pictures",
    "backend": null,
    "card": "nameonly3060",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": "cuda",
    "card": "rtx4090",
    "shows": [
-    "picture_reader"
+    "route_tail_skip"
    ]
   },
   {
@@ -2333,7 +2279,7 @@
    "backend": "cuda",
    "card": "rtx3060",
    "shows": [
-    "picture_reader"
+    "route_tail_skip"
    ]
   },
   {
@@ -2341,7 +2287,7 @@
    "backend": "cuda",
    "card": "rtx4060ti16",
    "shows": [
-    "picture_reader"
+    "route_tail_skip"
    ]
   },
   {
@@ -2349,7 +2295,7 @@
    "backend": "cuda",
    "card": "spark",
    "shows": [
-    "picture_reader"
+    "route_tail_skip"
    ]
   },
   {
@@ -2357,7 +2303,7 @@
    "backend": "cuda",
    "card": "r9700",
    "shows": [
-    "picture_reader"
+    "route_tail_skip"
    ]
   },
   {
@@ -2365,7 +2311,7 @@
    "backend": "cuda",
    "card": "rx7900",
    "shows": [
-    "picture_reader"
+    "route_tail_skip"
    ]
   },
   {
@@ -2373,7 +2319,7 @@
    "backend": "cuda",
    "card": "rx9070",
    "shows": [
-    "picture_reader"
+    "route_tail_skip"
    ]
   },
   {
@@ -2381,7 +2327,7 @@
    "backend": "cuda",
    "card": "strix",
    "shows": [
-    "picture_reader"
+    "route_tail_skip"
    ]
   },
   {
@@ -2389,7 +2335,7 @@
    "backend": "cuda",
    "card": "arc",
    "shows": [
-    "picture_reader"
+    "route_tail_skip"
    ]
   },
   {
@@ -2397,40 +2343,32 @@
    "backend": "cuda",
    "card": "nameonly3060",
    "shows": [
-    "picture_reader"
+    "route_tail_skip"
    ]
   },
   {
    "model": "qwen36_pictures",
    "backend": "hip",
    "card": "rtx4090",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": "hip",
    "card": "rtx3060",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": "hip",
    "card": "rtx4060ti16",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": "hip",
    "card": "spark",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
@@ -2438,16 +2376,14 @@
    "card": "r9700",
    "shows": [
     "faster_radeon_9000",
-    "picture_reader"
+    "route_tail_skip"
    ]
   },
   {
    "model": "qwen36_pictures",
    "backend": "hip",
    "card": "rx7900",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
@@ -2455,352 +2391,266 @@
    "card": "rx9070",
    "shows": [
     "faster_radeon_9000",
-    "picture_reader"
+    "route_tail_skip"
    ]
   },
   {
    "model": "qwen36_pictures",
    "backend": "hip",
    "card": "strix",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": "hip",
    "card": "arc",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": "hip",
    "card": "nameonly3060",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": "sycl",
    "card": "rtx4090",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": "sycl",
    "card": "rtx3060",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": "sycl",
    "card": "rtx4060ti16",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": "sycl",
    "card": "spark",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": "sycl",
    "card": "r9700",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": "sycl",
    "card": "rx7900",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": "sycl",
    "card": "rx9070",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": "sycl",
    "card": "strix",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": "sycl",
    "card": "arc",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": "sycl",
    "card": "nameonly3060",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": "metal",
    "card": "rtx4090",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": "metal",
    "card": "rtx3060",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": "metal",
    "card": "rtx4060ti16",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": "metal",
    "card": "spark",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": "metal",
    "card": "r9700",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": "metal",
    "card": "rx7900",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": "metal",
    "card": "rx9070",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": "metal",
    "card": "strix",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": "metal",
    "card": "arc",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": "metal",
    "card": "nameonly3060",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": "cpu",
    "card": "rtx4090",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": "cpu",
    "card": "rtx3060",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": "cpu",
    "card": "rtx4060ti16",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": "cpu",
    "card": "spark",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": "cpu",
    "card": "r9700",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": "cpu",
    "card": "rx7900",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": "cpu",
    "card": "rx9070",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": "cpu",
    "card": "strix",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": "cpu",
    "card": "arc",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": "cpu",
    "card": "nameonly3060",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": null,
    "card": "rtx4090",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": null,
    "card": "rtx3060",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": null,
    "card": "rtx4060ti16",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": null,
    "card": "spark",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": null,
    "card": "r9700",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": null,
    "card": "rx7900",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": null,
    "card": "rx9070",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": null,
    "card": "strix",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": null,
    "card": "arc",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "qwen36_pictures",
    "backend": null,
    "card": "nameonly3060",
-   "shows": [
-    "picture_reader"
-   ]
+   "shows": []
   },
   {
    "model": "deepseek_pictures",

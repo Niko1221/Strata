@@ -435,7 +435,8 @@ test('Loop (2 steps) is "coming" per model source and backend: one table, the Py
   assert.match(models, /q4LoopReady && q4Loop !== \(installed\?\.q4Loop \?\? 'off'\)/);
   const settings = src('src/components/NativeSettings.tsx');
   assert.match(settings, /q4LoopReady = ownQuant4 && qwen4LoopReady\(q4Size\?\.model, q4Size\?\.qwen4\?\.backend\)/);
-  assert.match(settings, /disabled=\{field\.supported === false \|\| !loopReady\}/);
+  assert.match(settings, /if \(field\.supported === false\)\s*return <span>/, 'an unsupported field shows its value or Unavailable, never a live select');
+  assert.match(settings, /disabled=\{!loopReady\}/);
   assert.match(src('server/native-control.mjs'), /qwen4LoopReadyFor\(config\)\?args\.values\?\.q4_loop:/);
   assert.equal(qwen4Screen.nativeFieldShown('q4_loop', { isLing: false, isQwen4: true, ownQuant4: true }), true, 'visible, not hidden');
 });
@@ -674,7 +675,7 @@ test('the app\'s table offers 512K and 1M context and Loop (2 steps) for the .st
   for (const b of ['Compact', 'Balanced', 'Ultra']) assert.deepEqual(screen.qwen4Contexts(b), python.slice(0, -1), `${b}: up to 512K with the released engines`);
   for (const b of ['UD-Q4_K_XL', 'UD-IQ4_XS', 'UD-IQ3_XXS', 'GSQ-RCO-IQ2_S', 'GSQ-RCO-IQ3_XXS', 'GSQ-RCO-IQ3_S']) assert.deepEqual(screen.qwen4Contexts(b), python, `${b}: up to 1M`);
   const models = src('src/components/NativeModels.tsx');
-  assert.match(models, /const contextList = \(isQ4Selected \? \(q4\?\.contexts\?\.length \? q4\.contexts : qwen4Contexts\(selectedSize\?\.model\)\) : null\)/, 'a Qwen4 build shows its own menu (the catalog row\'s, whichever build it is)');
+  assert.match(models, /const contextList = \(isQ4Selected \? \(q4\?\.contexts\?\.length \? q4\.contexts : qwen4Contexts\(selectedSize\?\.model\)\) : /, 'a Qwen4 build shows its own menu (the catalog row\'s, whichever build it is)');
   assert.match(models, /if \(top && context > top\) setContext\(top\)/, 'a build with a smaller maximum takes the largest context it has');
   assert.match(models, /n >= 1048576 && n % 1048576 === 0 \? `\$\{n \/ 1048576\}M`/, 'the 1M label');
   // the Loop row is shown for every build of the family that is not a person's own file (q4Own), and its ready state is the table's per build and backend

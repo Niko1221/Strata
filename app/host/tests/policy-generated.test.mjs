@@ -10,8 +10,8 @@ import * as S from '../server/native-settings.mjs';
 test('the speed switches of the settings are the generated table, with the Speed group added where the table names none', () => {
   assert.deepEqual(S.SPEED_SWITCHES.map(({ group, ...rest }) => rest), SPEED_SWITCH_TABLE.map(({ group, ...rest }) => rest));
   assert.ok(S.SPEED_SWITCHES.every(s => s.group === (SPEED_SWITCH_TABLE.find(t => t.id === s.id).group ?? 'Speed')));
-  assert.deepEqual(SPEED_SWITCH_TABLE.map(s => s.id), ['faster_long_prompts', 'faster_12gb_nvidia', 'faster_radeon_9000', 'deepseek_speedups', 'picture_reader']);
-  assert.equal(S.SPEED_SWITCHES.find(s => s.id === 'picture_reader').group, 'Image reading');
+  assert.deepEqual(SPEED_SWITCH_TABLE.map(s => s.id), ['deepseek_speedups', 'faster_long_prompts', 'faster_12gb_nvidia', 'faster_radeon_9000', 'route_tail_skip']);
+  assert.deepEqual(S.SPEED_SWITCHES.find(s => s.id === 'route_tail_skip').choices, [['7', 'On'], ['1', '1'], ['2', '2'], ['3', '3'], ['4', '4'], ['5', '5'], ['6', '6'], ['8', '8'], ['9', '9']], 'the value choices reach the host');
 });
 
 test('the drafting families and the model-name rule are the generated ones', () => {

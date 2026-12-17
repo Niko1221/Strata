@@ -117,6 +117,14 @@ test('native-control caches sourceMeta & diskSpace, throttles poll(), clears tim
           queueMicrotask(() => child.stdout.emit('data', Buffer.from(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result })}\n`)));
         },
       };
+    } else if (args.some((a, i) => String(a).endsWith('strata.py') && args[i + 1] === 'presets' && args[i + 2] === 'effective')) {
+      // The auto-steering preset read of a load: a short-lived CLI query, answered with "nothing applied".
+      queueMicrotask(() => {
+        child.stdout.emit('data', Buffer.from(JSON.stringify({ ok: true, applied: false }) + '\n'));
+        child.exitCode = 0;
+        child.emit('exit', 0);
+        child.emit('close', 0);
+      });
     } else if (command === 'git' || args[0] === '-c') {
       queueMicrotask(() => {
         if (command === 'git') child.stdout.emit('data', Buffer.from('v0.1.70\n'));

@@ -232,6 +232,6 @@ test('ordinary and agent requests propagate explicit ON and OFF; defaults retain
   update({ expert: {} });
   assert.equal(samplingFromExpert({}), null);
   await proxyCompletion({ baseUrl: `http://127.0.0.1:${server.address().port}/v1`, message: 'hello', onFrame: () => {} });
-  assert.equal(seen.at(-1).experimental_speed_projection, true, 'existing ordinary default stays byte-identical');
+  assert.equal(Object.hasOwn(seen.at(-1), 'experimental_speed_projection'), false, 'existing ordinary default stays byte-identical: nothing is injected at the default Expert settings');
   expert = {}; await agentRequest(); assert.deepEqual(seen.at(-1), { messages: [] }, 'unconfigured agent payload is unchanged');
 });

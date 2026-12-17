@@ -16,7 +16,7 @@ import { openLoopbackUrl } from './open-loopback.mjs';
 import {missingFilesError,missingNames} from './missing-files.mjs';
 import { createJobStore } from './native-job-store.mjs';
 import { isHy4, isHy4Family, isHy4Gguf, isHy4GgufModel, hy4VisionShard, withoutHy4Vision, withoutHy4GgufDrafting } from './hy4.mjs';
-import { isInkling, isInklingFamily, inklingVisionShard, withoutInklingVision, resolveInklingExpertCacheDir } from './inkling.mjs';
+import { INKLING_ARCH, isInkling, isInklingFamily, inklingVisionShard, withoutInklingVision, resolveInklingExpertCacheDir, sc117RunContext, withInklingContext } from './inkling.mjs';
 import { configContextLimit } from './dsv41-context.mjs';
 import { ling32ReserveArgs, isLing32, isLing32Family, ling32VisionShard, LING32_ARCH, LING32_MTP_KEY, LING32_MTP_FILE, LING32_MTP_MODE_KEY, ling32MtpChoice, ling32MtpPatch, ling32SkipChoice, ling32WithSkip, withoutLing32Skip, LING32_SKIP_FLAG, LING32_SKIP_MEDIUM, LING32_SKIP_CHOICES, LING32_READY_S, LING32_DRAIN_S } from './ling32.mjs';
 import { isQwen4, isQwen4Family, QWEN4_ARCH, QWEN4_MTP_KEY, QWEN4_MTP_FILE, QWEN4_MTP_MODE_KEY, qwen4MtpChoice, qwen4MtpPatch, qwen4EffortChoice, qwen4EffortPatch, qwen4LoopChoice, qwen4LoopPath, qwen4WithLoop, qwen4WithoutStaleLoop, QWEN4_LOOP_CHOICES, qwen4LoopReadyFor, qwen4ParallelFor, qwen4MtpReadyFor, qwen4VisionReadyFor, withoutQwen4Vision, QWEN4_LOOP_MISSING, QWEN4_READY_S, QWEN4_DRAIN_S, qwen4RamReserveArgs, qwen4VramReserveArgs } from './qwen4.mjs';
@@ -177,6 +177,11 @@ export function createNativeControl({directory,engineLogPollMs,observationProbe,
  mkdirSync(directory,{recursive:true});
  const settingsPath=join(directory,'native-host.json');
  let preferences=readJson(settingsPath,{repo:defaultRepo});
+ /* SC117 contexts chosen in the app, kept across Host restarts: a run-only context must not rewrite the model's run config, so it is remembered here. */
+ const sc117ContextsPath=join(directory,'native-sc117-contexts.json');
+ let sc117Contexts=Object.fromEntries(Object.entries(readJson(sc117ContextsPath)).flatMap(([model,context])=>{
+  try{return sc117RunContext(model,INKLING_ARCH,context)===undefined?[]:[[model,context]];}catch{return [];}
+ }));
  function ramReserve(){
   const value=preferences.ramReserveGiB;
   return {gib:validRamReserve(value)?value:null};
@@ -404,7 +409,7 @@ export function createNativeControl({directory,engineLogPollMs,observationProbe,
   const modelPath=modelIndex>=0?resolve(cfg.cwd??repo(),nativeArgs[modelIndex+1]??''):undefined;
   void capture.identify({...identity,modelPath});void capture.sampleGpu();return capture;
  }
- function state(){const checking=!everRead&&failedReads<READ_TRIES;const folder=preferences.downloadDirectory??(modelsDirectory?modelsDirectory():snapshot.installed?.data_folder),space=folder?diskSpace(folder):null;const meta=sourceMeta();return {...snapshot,served:preferences.served??[],forgotten:preferences.forgotten??[],checking,downloadDirectory:folder,downloadFreeBytes:space?.free??null,downloadTotalBytes:space?.total??null,fields:meta.fields.map(f=>({...f})),instances:[...instances.values(),...providerMetrics.values()].map(({key,configPath,fingerprint,mcpServers,loadArgs,lastFullRequestsTotal,lastMcp,pollTicks,...i})=>structuredClone(i)),defaultId,stoppedForUpdate:stoppedForUpdate?{updated:stoppedForUpdate.updated,at:stoppedForUpdate.at,models:stoppedForUpdate.instances.map(i=>({id:i.id,label:i.label}))}:null,jobs:[...jobs.values()].slice(-12).map(({process,abort,engineAbort,rawResult,...j})=>j),capabilities:{hakuaChatbot,responses:meta.responses,updates:!!snapshot.available,rollback:previousEngine(),componentUpdates:packaged&&typeof control.update==='function',calibration:packaged?false:snapshot.hardware?.gpus?.some(g=>/nvidia/i.test(g.name??''))??false,dflash2:dflash2Served===true,dflash2Support,dflash2Selq4,dflash2Split}};}
+ function state(){const checking=!everRead&&failedReads<READ_TRIES;const folder=preferences.downloadDirectory??(modelsDirectory?modelsDirectory():snapshot.installed?.data_folder),space=folder?diskSpace(folder):null;const meta=sourceMeta();return {...snapshot,sc117Contexts:{...sc117Contexts},served:preferences.served??[],forgotten:preferences.forgotten??[],checking,downloadDirectory:folder,downloadFreeBytes:space?.free??null,downloadTotalBytes:space?.total??null,fields:meta.fields.map(f=>({...f})),instances:[...instances.values(),...providerMetrics.values()].map(({key,configPath,fingerprint,mcpServers,loadArgs,lastFullRequestsTotal,lastMcp,pollTicks,...i})=>structuredClone(i)),defaultId,stoppedForUpdate:stoppedForUpdate?{updated:stoppedForUpdate.updated,at:stoppedForUpdate.at,models:stoppedForUpdate.instances.map(i=>({id:i.id,label:i.label}))}:null,jobs:[...jobs.values()].slice(-12).map(({process,abort,engineAbort,rawResult,...j})=>j),capabilities:{hakuaChatbot,responses:meta.responses,updates:!!snapshot.available,rollback:previousEngine(),componentUpdates:packaged&&typeof control.update==='function',calibration:packaged?false:snapshot.hardware?.gpus?.some(g=>/nvidia/i.test(g.name??''))??false,dflash2:dflash2Served===true,dflash2Support,dflash2Selq4,dflash2Split}};}
  /* Control's word on pictures for a model: the catalog row's `images` (setup/strata_mcp: the installed engine has the reader; the page's own Read pictures box reads the same row). undefined = the catalog has no such row (the frozen table stands). A .strata tier on the standalone host reads pictures with the engine that has the reader (qwen4.mjs QWEN4_STRATA_VISION_BACKENDS says where that is measured). */
  const controlPictures=id=>{const row=(snapshot.catalog?.families??[]).flatMap(f=>f.sizes??[]).find(x=>x.id===id);return row===undefined?undefined:row.images===true;};
  const modelArena=id=>({arenaGb:(snapshot.catalog?.families??[]).flatMap(f=>f.sizes??[]).find(s=>s.id===id)?.experts_gb,engineVersion:snapshot.engine?.version??snapshot.installed?.engine?.version??null});
@@ -644,7 +649,7 @@ function deepSeekPictures(cfg){
    let stalled=0,lastStep=null;
    let noInstall=0;
    for(;;){
-    if(job.state!=='running')return;
+  if(job.state!=='running')return;
     await new Promise(resolve=>setTimeout(resolve,INSTALL_POLL_MS));
     result=await tool('strata_install');
     /* The Control has no install job (its state was not there, the job never began): the poll used to fall through to a default PLAN (no `install` key) and this loop waited for ever (QA: "Plan: install Qwen3.8-Flash-Next IQ3_S ... Nothing was done yet" for 10+ minutes). Three such answers in a row end the job with a plain error the person can retry. */
@@ -853,6 +858,11 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
     cfg[USER_KEY]=setUserFlag(cfg[USER_KEY],'--expert-cache-dir',scratch.redirectedTo);
    }
   }
+    const inklingContext=sc117RunContext(args.model,cfg.arch,args.context);
+ if(inklingContext!==undefined){
+  cfg.args=withInklingContext(cfg.args,inklingContext);
+  if(cfg[USER_KEY])cfg[USER_KEY]=setUserFlag(setUserFlag(cfg[USER_KEY],'--ctx',null),'--max-context',null);
+ }
   if(cfg.vision){if(cfg.vision_tokens!=null)cfg.vision={...cfg.vision,max_tokens:cfg.vision_tokens};if(cfg.vision_min_tokens!=null)cfg.vision={...cfg.vision,min_tokens:cfg.vision_min_tokens};}cfg.mcp={...(cfg.mcp??{}),...(cfg.mcp_timeout_s!=null?{timeout_s:cfg.mcp_timeout_s}:{}),...(cfg.mcp_max_rounds!=null?{max_rounds:cfg.mcp_max_rounds}:{}),...(cfg.mcp_max_result_chars!=null?{max_result_chars:cfg.mcp_max_result_chars}:{})};
   /* The model's own choices win over what setup wrote into the arguments: "Draft layer (MTP)" off leaves --mtp out of every start, and a picture reading that is off leaves --vision out (setup writes both again whenever it runs; the saved settings are applied here, on every load). */
   if((cfg.mtp===false||cfg.drafting==='off')&&Array.isArray(cfg.args))cfg.args=withoutDraftLayer(cfg.args);
@@ -910,6 +920,11 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   if(args.resourceProfile&&Array.isArray(launch.args))launch.args=launchBudgetArgs(launch,args.resourceProfile);
   /* #6469: keep prompt cache checkpoints spaced geometrically back through long agent chats on Flash-Next/Gyro models so compaction resumes near the cut. */
   if(deepSeek){
+   /* DeepSeek's Speed choice: the engine decides by itself (--experts auto: 5 when the cards total 16 GB or less, else 6), so nothing is passed unless the person chose 5 or 6. */
+   const list=[],old=Array.isArray(launch.args)?launch.args:[];
+   for(let i=0;i<old.length;i++){if(old[i]==='--experts'){i++;continue;}list.push(old[i]);}
+   if(launch.ds_experts==='5'||launch.ds_experts==='6')list.push('--experts',launch.ds_experts);
+   launch.args=list;delete launch.ds_experts;
    launch.args=dsEngineArgs(launch.args).args;
    if(Array.isArray(launch[USER_KEY]))launch[USER_KEY]=dsUserArgs(launch[USER_KEY]);
   }
@@ -1289,7 +1304,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   if(job.state!=='running')return;
   await refreshDraftLayer(job,args,configFile,config);if(job.state!=='running')return;   /* the engines this load replaces are stopped now: Qwen's new draft layer goes in before this model starts (never while its engine runs) */
   writeFileSync(configPath,JSON.stringify(cfg,null,2),{mode:0o600});
-  const instance={id,apiModelId,fingerprint,autoSteeringMode:autoSteering.mode,autoSteeringNote:autoSteering.note,servingPolicy:serving.id,...(drafterOffer?{drafterOffer}:{}),...(drafterMissing?{drafterMissing}:{}),loadArgs:normalizeLoadArgs(args,cfg.port),context:entry.context??0,aliases:cfg.aliases??[],arch:isHy4(cfg)?'hy4flash':isInkling(cfg)?'inkling2_loop':isLing32(cfg)?LING32_ARCH:isQwen4(cfg)?QWEN4_ARCH:(cfg.arch??null),vision:isNativeStrata(cfg)&&!qwen4ReadsWithASection(cfg)?!!nativeStrataVisionShard(cfg):!!cfg.vision,...(isQwen4(cfg)?{visionReady:qwen4VisionReadyFor(cfg,undefined,controlPictures(args.model))}:{}),resourceProfile:cfg.ui_resource_profile??null,model:args.model,...(entry.custom===true?{custom:true}:{}),label:(entry.display_name||(entry.custom===true&&entry.model_name)||friendlyModelName(snapshot.catalog,args.model))??entry.model_name??args.model,port:cfg.port,gpus:Array.isArray(cfg.gpu)?cfg.gpu:cfg.gpu===undefined?[]:[cfg.gpu],status:'loading',phase:'loading',parallel:cfg.parallel??1,mcpServers:cfg.mcp_servers??cfg.mcpServers??{},mcpTimeoutS:cfg.mcp_timeout_s??null,key,configPath,loadedAt:new Date().toISOString(),metrics:null,error:null,...(picturesNote?{picturesNote}:{})};
+  const instance={id,apiModelId,fingerprint,autoSteeringMode:autoSteering.mode,autoSteeringNote:autoSteering.note,servingPolicy:serving.id,...(drafterOffer?{drafterOffer}:{}),...(drafterMissing?{drafterMissing}:{}),loadArgs:normalizeLoadArgs(args,cfg.port),context:sc117RunContext(args.model,cfg.arch,args.context)??entry.context??0,aliases:cfg.aliases??[],arch:isHy4(cfg)?'hy4flash':isInkling(cfg)?'inkling2_loop':isLing32(cfg)?LING32_ARCH:isQwen4(cfg)?QWEN4_ARCH:(cfg.arch??null),vision:isNativeStrata(cfg)&&!qwen4ReadsWithASection(cfg)?!!nativeStrataVisionShard(cfg):!!cfg.vision,...(isQwen4(cfg)?{visionReady:qwen4VisionReadyFor(cfg,undefined,controlPictures(args.model))}:{}),resourceProfile:cfg.ui_resource_profile??null,model:args.model,...(entry.custom===true?{custom:true}:{}),label:(entry.display_name||(entry.custom===true&&entry.model_name)||friendlyModelName(snapshot.catalog,args.model))??entry.model_name??args.model,port:cfg.port,gpus:Array.isArray(cfg.gpu)?cfg.gpu:cfg.gpu===undefined?[]:[cfg.gpu],status:'loading',phase:'loading',parallel:cfg.parallel??1,mcpServers:cfg.mcp_servers??cfg.mcpServers??{},mcpTimeoutS:cfg.mcp_timeout_s??null,key,configPath,loadedAt:new Date().toISOString(),metrics:null,error:null,...(picturesNote?{picturesNote}:{})};
   if(preset)instance.refusalProjection={vectorVerified:true};
   if(memoryAccess)desktopMemoryAccess.set(instance,{...memoryAccess,runtimeId:randomUUID()});
   const capture=(args.runObservation===true||observationEnabled())?beginObservation(instance,job,cfg,observedIdentity):null;
@@ -1397,7 +1412,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
       writeModelConfig(configFile,selected);
       instance.configSave={status:'saved'};
      }catch{instance.configSave={status:'failed'};}
-    }else if((serving.id==='q38'&&args.kv!==undefined)||resources||rolePatch||args.vision!==undefined||args.contextChosen===true||JSON.stringify(cfg[USER_KEY]??null)!==JSON.stringify(config[USER_KEY]??null)){
+    }else if(sc117RunContext(args.model,cfg.arch,args.context)===undefined&&((serving.id==='q38'&&args.kv!==undefined)||resources||rolePatch||args.vision!==undefined||args.contextChosen===true||JSON.stringify(cfg[USER_KEY]??null)!==JSON.stringify(config[USER_KEY]??null))){
      // READY is a runtime fact. A failed settings write must not retry health or undo it.
      try{
       const path=configFile;
@@ -1883,6 +1898,12 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
    if(kind==='load'){
     const {path}=recordFile(args.model);
     captured={path,config:checkedSettingsConfig(readFileSync(path,'utf8'))};
+    /* A context this model cannot take is refused before a job starts; a saved SC117 context is used when this Load names none. */
+    sc117RunContext(args.model,policyFor(args.model,captured.config).runtimeArch,args.context);
+    if(args.context===undefined){
+     const context=sc117RunContext(args.model,policyFor(args.model,captured.config).runtimeArch,sc117Contexts[args.model]);
+     if(context!==undefined)args={...args,context};
+    }
    }
    if(captured&&args.kv!==undefined){
     const policy=policyFor(args.model,captured.config);
@@ -2013,6 +2034,20 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   jobStore.close();disconnect();}
  // Remove nonserializable process references from public jobs.
  const publicState=()=>{const value=state();value.jobs=value.jobs.map(({process,engineAbort,rawResult,...job})=>job);return value;};
+ /* Remember a context chosen for an installed SC117 model across Host restarts (run-only: the model's run config is not rewritten). */
+ function saveSc117Context({model,context}){
+  const {config}=record(model);
+  const chosen=sc117RunContext(model,policyFor(model,config).runtimeArch,context);
+  if(chosen===undefined)throw new Error('Choose a conversation context for an installed SC117 model.');
+  if(sc117Contexts[model]===chosen)return publicState();
+  const next={...sc117Contexts,[model]:chosen};
+  const temporary=sc117ContextsPath+'.tmp';
+  writeFileSync(temporary,JSON.stringify(next,null,2)+'\n',{mode:0o600});
+  renameSync(temporary,sc117ContextsPath);
+  sc117Contexts=next;
+  emit();
+  return publicState();
+ }
  async function localPreview(path){if(!packaged)throw new Error('Checking local model files is part of the Strata app.');if(typeof path!=='string'||!path.trim()||[...path].some(c=>c.charCodeAt(0)<32))throw new Error('Choose a folder.');return control.importPlan(path.trim());}
  function hakuaMemoryTarget(instanceId){
   if(!hakuaChatbot)throw new Error('Hakua memory chat is off.');
@@ -2037,7 +2072,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   const opened=opener(`http://127.0.0.1:${port}/`);
   return {...opened,...(access?{profileKey:access.profileKey,profileRoot:access.profileRoot}:{})};
  }
-  return {state:publicState,runObservations,forgetServed,hakuaMemoryTarget,openHakuaChat,downloadSource,saveDownloadSource,hasPendingResume:()=>existsSync(resumePath),writeUpdateResume,ramReserve,saveRamReserve,modelPort,saveModelPort,promptCacheSpread,savePromptCacheSpread,autoLoad,saveAutoLoad,settingsHints,tuneStatus,tuneEffective,tuneOff,tunePresets:{list:()=>autotuner.list(),action:(kind,id,extra)=>autotuner.action(kind,id,extra),undoFor:async args=>withTuneConfig(directory,tuneConfig(args),path=>autotuner.undoFor(path))},refresh,localPreview,configure,setDownloadDirectory,planModelsFolder,startModelsFolder,interruptedMove,finishInterruptedMove,leaveInterruptedMove,plan,settings,settingsKv,save,saveChecked,settingsFile,openSettingsFile,operation,resetPlan,dismissRestart,cancel,unload,resolveInstance,poll,hasPollTimer:()=>timer!==null,hasMcpClient:()=>child!==null,logs:()=>logs.slice(),benchmarkReport:()=>readJson(join(directory,'native-benchmark.json'),null),setDefault(id){defaultId=resolveInstance(id).id;emit();return publicState();},hasLive:()=>[...instances.values()].some(i=>i.status==='ready'),hasActiveWork:()=>[...instances.values()].some(i=>i.status==='loading'||(i.status==='ready'&&i.phase&&i.phase!=='idle'&&i.phase!=='unavailable'))||busy(requests().filter(r=>instances.has(r.instanceId))),readyInstances:()=>[...instances.values()].filter(i=>i.status==='ready'),defaultInstanceId:()=>defaultId,close};
+  return {state:publicState,saveSc117Context,runObservations,forgetServed,hakuaMemoryTarget,openHakuaChat,downloadSource,saveDownloadSource,hasPendingResume:()=>existsSync(resumePath),writeUpdateResume,ramReserve,saveRamReserve,modelPort,saveModelPort,promptCacheSpread,savePromptCacheSpread,autoLoad,saveAutoLoad,settingsHints,tuneStatus,tuneEffective,tuneOff,tunePresets:{list:()=>autotuner.list(),action:(kind,id,extra)=>autotuner.action(kind,id,extra),undoFor:async args=>withTuneConfig(directory,tuneConfig(args),path=>autotuner.undoFor(path))},refresh,localPreview,configure,setDownloadDirectory,planModelsFolder,startModelsFolder,interruptedMove,finishInterruptedMove,leaveInterruptedMove,plan,settings,settingsKv,save,saveChecked,settingsFile,openSettingsFile,operation,resetPlan,dismissRestart,cancel,unload,resolveInstance,poll,hasPollTimer:()=>timer!==null,hasMcpClient:()=>child!==null,logs:()=>logs.slice(),benchmarkReport:()=>readJson(join(directory,'native-benchmark.json'),null),setDefault(id){defaultId=resolveInstance(id).id;emit();return publicState();},hasLive:()=>[...instances.values()].some(i=>i.status==='ready'),hasActiveWork:()=>[...instances.values()].some(i=>i.status==='loading'||(i.status==='ready'&&i.phase&&i.phase!=='idle'&&i.phase!=='unavailable'))||busy(requests().filter(r=>instances.has(r.instanceId))),readyInstances:()=>[...instances.values()].filter(i=>i.status==='ready'),defaultInstanceId:()=>defaultId,close};
 }
 
 /* A DeepSeek config on AMD written by setup 0.2.8 or earlier names ONE card and marks it "asked", though setup picked it itself (strata_control/gpu_pick.py): it must not stop the app's recommended cards from applying. A card setup named for itself is the first of the usable cards, largest memory first; another card number was the person's. Roles and a "gpus_by" marker are always honoured. */

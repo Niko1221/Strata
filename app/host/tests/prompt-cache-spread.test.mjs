@@ -44,10 +44,15 @@ test('#6469 desktop packaged mode enables --prompt-cache-spread by default for F
   writeFileSync(hy4Path, JSON.stringify({ exe: 'component:strata-hy4', arch: 'hy4flash', tokenizer: 't', args: [] }));
 
   const launchedConfigs = [];
-  const spawnFakeMcp = () => {
+  const spawnFakeMcp = (command, args) => {
     const child = new EventEmitter();
     child.stdout = new EventEmitter();
     child.stderr = new EventEmitter();
+    if (args.some((a, i) => a === 'presets' && args[i + 1] === 'effective')) {
+      // The auto-steering preset read of a load: a short-lived CLI query, answered with "nothing applied".
+      queueMicrotask(() => { child.stdout.emit('data', JSON.stringify({ ok: true, applied: false }) + '\n'); child.exitCode = 0; child.emit('exit', 0); child.emit('close', 0); });
+      return child;
+    }
     child.stdin = {
       write(chunk) {
         for (const line of String(chunk).split('\n').filter(Boolean)) {

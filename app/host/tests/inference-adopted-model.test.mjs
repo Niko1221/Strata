@@ -3,6 +3,9 @@
 // (the first chat model: not an embedding, reranker or speech model), and a server that lists none is not adopted.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
+import { EventEmitter } from 'node:events';
+import { Readable } from 'node:stream';
 
 process.env.STRATA_REAL_ENGINE = '1';
 process.env.STRATA_SERVER_URL = 'http://127.0.0.1:8095/v1';
@@ -38,12 +41,26 @@ test('an adopted Ollama is asked for a model it listed, never "local"', async t 
   const f = fakeFetch(OLLAMA);
   globalThis.fetch = f.fetch;
   t.after(() => { globalThis.fetch = real; });
+  // The chat goes to a loopback address, which the host sends through inferenceFetch (node:http), not fetch.
+  const engineChats = [];
+  t.mock.method(http, 'request', (url, options, reply) => {
+    const req = new EventEmitter();
+    req.destroy = () => {};
+    req.end = body => {
+      engineChats.push(JSON.parse(String(body)));
+      const res = Readable.from([Buffer.from('data: {"choices":[{"delta":{"content":"Hi"}}]}\n\ndata: [DONE]\n\n')]);
+      res.statusCode = 200;
+      res.rawHeaders = ['content-type', 'text/event-stream'];
+      reply(res);
+    };
+    return req;
+  });
   const be = await detectBackend({ force: true });
   assert.equal(be.kind, 'openai-compatible');
   assert.equal(be.name, 'Ollama');
   await streamChat({ message: 'Say hi in one word.', onFrame() {} });
-  assert.equal(f.sent.length, 1);
-  assert.equal(f.sent[0].model, 'nimble-v3:latest');
+  assert.equal(f.sent.length + engineChats.length, 1);
+  assert.equal((engineChats[0] ?? f.sent[0]).model, 'nimble-v3:latest');
 });
 
 test('a server that lists no model is not adopted', async t => {

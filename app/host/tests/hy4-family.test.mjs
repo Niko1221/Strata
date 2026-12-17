@@ -205,9 +205,14 @@ test('behavioral: native-control tune() and load on-demand Vision fetch keep Hy4
     families: [{ family: 'hy4-flash', title: 'Tencent Hy4-Flash', about: 'x', images: true, sizes: [size('SQ-64', 'ram_vram_zero_ssd')] }],
     contexts: [131072], recommendation: { family: 'hy4-flash', model: 'SQ-64', context: 131072 }, context_note: '',
   };
-  const spawnProcess = () => {
+  const spawnProcess = (command, args) => {
     const child = new EventEmitter(); child.stdout = new EventEmitter(); child.stderr = new EventEmitter(); child.exitCode = null;
     child.kill = () => { child.exitCode = 0; queueMicrotask(() => child.emit('exit', 0)); return true; };
+    if (args.some((a, i) => a === 'presets' && args[i + 1] === 'effective')) {
+      // The auto-steering preset read of a load: a short-lived CLI query, answered with "nothing applied".
+      queueMicrotask(() => { child.stdout.emit('data', Buffer.from(JSON.stringify({ ok: true, applied: false }) + '\n')); child.exitCode = 0; child.emit('exit', 0); child.emit('close', 0); });
+      return child;
+    }
     child.stdin = {
       write(line) {
         const msg = JSON.parse(line); if (!msg.id) return;

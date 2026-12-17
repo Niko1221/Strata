@@ -14,6 +14,9 @@
 
 import http from 'node:http';
 import https from 'node:https';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { inklingOsCompletion } from '../inkling-os.mjs';
 
 /** The thinking budgets the composer offers (0 = no limit is not a budget). */
 export const BUDGETS = Object.freeze([2048, 8192, 32768]);
@@ -285,7 +288,7 @@ export function createLlmProxy({ targetOf, samplingNow, onMarker = null, policyO
     const chunks = [];
     req.on('data', c => chunks.push(c));
     req.on('error', () => res.destroy());
-    req.on('end', () => {
+    req.on('end', async () => {
       let body = Buffer.concat(chunks);
       const sent = body;
       const budget = nearestBudget(req.headers['x-strata-budget']);
@@ -299,6 +302,41 @@ export function createLlmProxy({ targetOf, samplingNow, onMarker = null, policyO
       const target = new URL(base.replace(/\/+$/, '') + rest.replace(/^\/v1(?=\/|$|\?)/, ''));
       const headers = {};
       for (const [k, v] of Object.entries(req.headers)) if (!HOP.has(k) && !k.startsWith('x-strata-')) headers[k] = v;
+      // The resident Inkling2 CUDA Engine is reached through its guarded route (server/inkling-os.mjs):
+      // only a chat completion or the model list goes to it, and the guard, not this proxy, decides
+      // how the request is shaped (resident status first, then a capacity-bounded POST).
+      if (route?.kind === 'inkling-os') {
+        const completion = req.method === 'POST' && /^(?:\/v1)?\/chat\/completions\/?$/.test(rest);
+        const list = req.method === 'GET' && /^(?:\/v1)?\/models\/?$/.test(rest);
+        if (!completion && !list) {
+          res.writeHead(404, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Unsupported Inkling2 CUDA Engine path.' }));
+          return;
+        }
+        if (completion) {
+          const controller = new AbortController();
+          res.once('close', () => { if (!res.writableEnded) controller.abort(); });
+          try {
+            let payload;
+            try { payload = JSON.parse(body.toString('utf8')); } catch { /* rejected by inklingOsCompletion */ }
+            const reply = await inklingOsCompletion(base, payload, {
+              headers: { 'content-type': 'application/json', ...(headers.authorization ? { authorization: headers.authorization } : {}) },
+              signal: controller.signal,
+            });
+            res.writeHead(reply.status, { 'content-type': reply.headers.get('content-type') ?? 'application/json' });
+            if (reply.body) await pipeline(Readable.fromWeb(reply.body), res);
+            else res.end();
+          } catch {
+            if (res.destroyed) return;
+            if (res.headersSent) res.destroy();
+            else {
+              res.writeHead(502, { 'content-type': 'application/json' });
+              res.end(JSON.stringify({ error: 'Strata could not reach the resident Inkling2 CUDA Engine.' }));
+            }
+          }
+          return;
+        }
+      }
       headers['content-length'] = String(body.length);
       const lib = target.protocol === 'https:' ? https : http;
       const upstream = lib.request(target, { method: req.method, headers }, reply => {

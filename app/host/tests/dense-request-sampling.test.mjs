@@ -78,7 +78,10 @@ test('loaded dense architecture adapts ordinary and agent sampling without chang
   for (policy of [null, 'q38', 'q36', 'deepseek41']) {
     expert = {};
     const defaults = await ordinary();
-    assert.equal(defaults.experimental_speed_projection, true); assert.equal(defaults.seed, -1);
+    // Since "Honor model sampling defaults in Direct Chat" (635f3a1f3) the host injects nothing while the
+    // Expert settings are at their defaults: the model's own sampling stands. A dense policy only strips
+    // fields the host did inject.
+    assert.equal(Object.hasOwn(defaults, 'experimental_speed_projection'), false); assert.equal(Object.hasOwn(defaults, 'seed'), false);
     assert.deepEqual(await agent(), { messages: [] });
     for (const projection of [true, false]) {
       expert = { 'sample.speedProjection': projection };
