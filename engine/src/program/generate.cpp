@@ -26529,8 +26529,18 @@ int main(int argc, char** argv) {
             }();
             // Only add a snapshot; the existing token and image checks still decide reuse.
             // #6533: allow final turns up to 16384 tokens so branching follow-ups still find the message boundary.
-            const int64_t message_at = message_checkpoint && !multi_gpu && o.prompt_cache > 0
+            int64_t message_at = message_checkpoint && !multi_gpu && o.prompt_cache > 0
                 ? strata::program::message_checkpoint_boundary(ids, resume, turn_at, o.turn_token, 8192, 16384) : -1;
+            static const bool short_prefix = [] {
+                const char* e = std::getenv("STRATA_CACHE_SHORT_PREFIX");
+                return e && std::strcmp(e, "1") == 0;
+            }();
+            // Use the ordinary evictable message checkpoint. A client switching projects must
+            // not consume a pinned conversation slot for every distinct system prompt.
+            // Splitting prefill can change rounding and the greedy result even at a fixed seed.
+            if (short_prefix && !g_deterministic && message_at < 0 && !multi_gpu && req_ckpt && req_pin == 0 &&
+                o.prompt_cache >= 3 && req_imgs.empty() && reread_to <= 0)
+                message_at = strata::program::short_prefix_boundary(ids, resume, turn_at, o.turn_token, root_at);
             // pin=N (opt-in): one more place the prompt is read to and checkpointed.  One pinned prefix at a time: a
             // new pin replaces the old; it needs room for the root, the pin and a rotating checkpoint
             int64_t pin_at = -1;

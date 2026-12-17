@@ -18,6 +18,36 @@ only selects prefixes of at least 8,192 tokens with a tail of at most 1,024.
 Layer-split execution is excluded (`multi_gpu`); helper-expert GPUs still work.
 It can split prefill chunks and add snapshot cost to a fresh request.
 
+### Short questions over a shared document
+
+On the CUDA or HIP single-stage engine, try `STRATA_CACHE_SHORT_PREFIX=1`
+when a client sends the same system instructions or tool list followed by
+different short user messages. Leave it unset to keep the default behavior.
+This option works independently of the long-history setting above.
+
+The engine can save a checkpoint before the last message when it has read
+at least 1,024 new tokens before that boundary. The last message must be
+at most 1,024 tokens and at most a quarter of that new prefix. Keep the
+document and question in separate messages. A changing timestamp at the
+start prevents reuse.
+
+This needs at least three prompt checkpoints. Requests with images, an
+explicit prefix pin or checkpointing disabled skip the extra cut. The
+checkpoint can be evicted when other conversations need the space.
+Check the reused token count and total latency on follow-ups. A cold
+request can take longer because it saves an additional snapshot.
+Splitting prefill can change numerical rounding and the resulting answer,
+even at temperature zero. Deterministic mode skips this extra checkpoint.
+
+To check the effect on a local test server, run the following command
+with your port and model ID. Restart with the option enabled and repeat
+with `--expect-reuse`. The probe checks the requested path after the
+registry changes and never executes the model's calls.
+
+```sh
+python terminal/tools/check_short_prefix.py --url http://127.0.0.1:8000/v1 --model MODEL_ID
+```
+
 ## Validation environment
 
 - Two modified RTX 3080 20 GB cards; CUDA SM86, CUDA 13.1, Linux.

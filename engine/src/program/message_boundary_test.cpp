@@ -29,5 +29,16 @@ int main() {
         message_checkpoint_boundary(ids, 0, 33000, token, 8192, 0) != -1 ||
         message_checkpoint_boundary(ids, 0, 33000, token, -1) != -1) return 1;
     checks += 4;
+    auto short_check = [&](int prefix, int tail, int resume, int root, int expected) {
+        ++checks;
+        std::vector<int64_t> prompt(prefix + tail + 2, 9);
+        prompt[0] = prompt[12] = prompt[prefix] = prompt[prefix + tail] = token;
+        return strata::program::short_prefix_boundary(prompt, resume, prefix + tail, token, root) == expected;
+    };
+    if (!short_check(2019, 17, 0, -1, 2019) || !short_check(5629, 18, 4096, -1, 5629) ||
+        !short_check(1023, 10, 0, -1, -1) || !short_check(1024, 256, 0, -1, 1024) ||
+        !short_check(1024, 257, 0, -1, -1) || !short_check(6000, 1025, 0, -1, -1) ||
+        !short_check(2019, 17, 2019, -1, -1) || !short_check(2019, 17, 1990, -1, -1) ||
+        !short_check(2019, 17, 0, 2019, -1) || !short_check(2019, 17, -1, -1, -1)) return 1;
     std::printf("message_boundary_test OK (%d checks)\n", checks);
 }
