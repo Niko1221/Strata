@@ -13,10 +13,14 @@
 #include "strata/spec/solospec.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <random>
 #include <string>
+#include <system_error>
 #include <vector>
 
 using strata::spec::SolospecChain;
@@ -631,7 +635,13 @@ int main() {
         file.push_back((uint8_t) ((index_len >> 24) & 0xff));
         file.insert(file.end(), idx.begin(), idx.end());
         file.insert(file.end(), all.begin(), all.end());
-        const std::string path = "/tmp/solospec_test_pack.sspk";
+        // the fixture lives in the platform temp directory under a unique name: parallel ctest instances and
+        // repeated runs must not share one file (a shared path races the truncation check below); removed at the
+        // end of the block, so the run leaves no trace behind
+        const std::string path = (std::filesystem::temp_directory_path() /
+                                  ("strata_solospec_test_pack_" + std::to_string(std::random_device{}()) + "_" +
+                                   std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
+                                   ".sspk")).string();
         std::FILE* f = std::fopen(path.c_str(), "wb");
         check(f != nullptr, "the test pack opens for writing");
         if (f != nullptr) {
@@ -658,21 +668,9 @@ int main() {
         float un[2];
         pack.gather_unary(toks, 2, un);
         check(near(un[0], 0.75f, 1e-6f), "gather_unary");
-        // a truncated pack fails with a named error
+        // a truncated pack fails with a named error (the cut is the in-memory file's first half: no read-back)
         {
-            std::FILE* fr = std::fopen(path.c_str(), "rb");
-            std::vector<uint8_t> half;
-            if (fr != nullptr) {
-                uint8_t buf[4096];
-                size_t got;
-                size_t total = 0;
-                while ((got = std::fread(buf, 1, sizeof buf, fr)) > 0) {
-                    half.insert(half.end(), buf, buf + got);
-                    total += got;
-                }
-                std::fclose(fr);
-                half.resize(total / 2);
-            }
+            std::vector<uint8_t> half(file.begin(), file.begin() + (std::ptrdiff_t) (file.size() / 2));
             std::FILE* fw = std::fopen(path.c_str(), "wb");
             if (fw != nullptr) {
                 std::fwrite(half.data(), 1, half.size(), fw);
@@ -682,6 +680,12 @@ int main() {
         SspkPack pack2;
         std::string err2;
         check(!pack2.load(path, err2), "a cut-short pack refuses to load");
+        // a failed load leaves the pack inert (no tensors, no head): a half-parsed pack must not hand out
+        // tensor() pointers whose blobs were never decoded (the parallel-run SIGSEGV root cause)
+        check(pack2.tensors().empty() && pack2.head() == nullptr, "a failed load leaves the pack inert");
+        // the fixture leaves no trace behind (even the truncated copy is gone)
+        std::error_code rm;
+        std::filesystem::remove(path, rm);
     }
 
 

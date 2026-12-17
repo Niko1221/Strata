@@ -710,6 +710,24 @@ const SspkTensor* SspkPack::tensor(const char* name) const {
 }
 
 bool SspkPack::load(const std::string& path, std::string& err) {
+    // a failed load leaves nothing behind: the index parse fills tensors_ before any data read can fail, and a
+    // half-loaded pack (tensors_ set, blobs_ empty) turns later tensor()/data()/gather_* calls into out-of-bounds
+    // reads. The inert default state is the only thing a false return may leave.
+    if (!load_impl(path, err)) {
+        tensors_.clear();
+        blobs_.clear();
+        cfg_.clear();
+        lora_.clear();
+        head_.reset();
+        config = SolospecConfig{};
+        lora_rank_ = 0;
+        lora_alpha_ = 0;
+        return false;
+    }
+    return true;
+}
+
+bool SspkPack::load_impl(const std::string& path, std::string& err) {
     std::FILE* f = std::fopen(path.c_str(), "rb");
     if (f == nullptr) {
         err = "solospec: cannot open " + path;

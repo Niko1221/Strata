@@ -275,7 +275,8 @@ struct SspkTensor {
 class SspkPack {
 public:
     SspkPack() = default;
-    /// Reads `path`; on failure returns false and fills `err` (the message names the file and the problem).
+    /// Reads `path`; on failure returns false, fills `err` (the message names the file and the problem) and
+    /// leaves the pack empty (no tensors, no blobs, no head), so a failed load is safe to probe and to retry.
     bool load(const std::string& path, std::string& err);
     /// The cfg table (unknown keys are kept verbatim; see tools/solospec_pack.py for the keys the engine reads).
     const std::string* cfg(const char* key) const;
@@ -310,6 +311,7 @@ public:
     void gather_unary(const int32_t* ids, int n, float* out) const;
 
 private:
+    bool load_impl(const std::string& path, std::string& err);
     std::vector<SspkTensor> tensors_;
     std::vector<std::vector<float>> blobs_;
     std::vector<std::pair<std::string, std::string>> cfg_;
