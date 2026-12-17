@@ -10765,7 +10765,19 @@ int main(int argc, char** argv) {
             cudaDeviceProp fl_prop{};
             int fl_dev = 0;
             const bool fl_integrated = cudaGetDevice(&fl_dev) == cudaSuccess && cudaGetDeviceProperties(&fl_prop, fl_dev) == cudaSuccess && fl_prop.integrated != 0;
+#if defined(STRATA_Q4_OPT)
+            // The Qwen4-35B-A3B (q4_lite) build on a discrete card of 28 GiB or more (Radeon AI PRO R9700): the WDDM floor above (1280 MiB) stays, the
+            // 2560 MiB on top of it goes.  Measured on a Windows R9700 driving a 4K desktop (1.1 GB of the card), Ultra, the elastic K/V: 9011 slots and
+            // 2634 MiB idle with the 2560 floor, 9580 / 1610 MiB with 1536, 9854 / 1098 MiB with 1024 (start-of-chat decode +4 %, 3 rounds, no paging);
+            // 512 left 510 MiB at the first request and Windows paged (decode 15-20 tok/s), as #1376 did (R9700-DEC, 2026-12-16).
+            const bool q4_big_card = !fl_integrated && cudaMemGetInfo(&fb_now, &tb_now) == cudaSuccess && tb_now >= (28ull << 30);
+            if (q4_big_card)
+                std::fprintf(stderr, "strata generate: expert cache auto: Windows keeps %d MiB free after the cache on this %.0f GiB card (the "
+                                     "WDDM floor; --vram-reserve-mib N sets it)\n", o.vram_reserve_mib, (double) tb_now / 1073741824.0);
+            if (!q4_big_card && cudaMemGetInfo(&fb_now, &tb_now) == cudaSuccess &&
+#else
             if (cudaMemGetInfo(&fb_now, &tb_now) == cudaSuccess &&
+#endif
                 strata::core::wddm_auto_reserve_mib(fl_integrated, (uint64_t) tb_now, o.vram_reserve_mib, kWddmAutoReserveMib) == kWddmAutoReserveMib) {
                 std::fprintf(stderr, "strata generate: expert cache auto: Windows keeps %d MiB free after the cache on a card "
                                      "this size (the default %d MiB left 323 MiB on a 20 GB card and Windows paged, #1376); "
