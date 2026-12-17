@@ -12924,8 +12924,37 @@ def qwen4_card_keys(a, gpu) -> dict:
         rcards = getattr(a, "_roles_cards", None) or [gpu]
         return {**GR.mirror(GR.parse_saved(a._roles) or a._roles, rcards), "gpus_asked": True}
     if (gpu or {}).get("count", 1) > 1 or getattr(a, "gpu", None) is not None:
+        if getattr(a, "gpu", None) is None:
+            picked = qwen4_hip_card_for_package(gpu)
+            if picked is not None:
+                return picked
         return {"gpu": gpu["index"], "gpus_asked": True}
     return {}
+
+
+def qwen4_hip_card_for_package(gpu) -> dict | None:
+    """QA0234 (boxia G2, QA34-AMD-e): no card was named and the PC has AMD cards of different families (a 7900 XT as GPU 0 beside a 6700 XT): the main card (GPU 0) may be one the installed engine
+    package was not built for, and writing "gpu": 0 here made every later start fail ("not an architecture this engine was compiled for") and hid it from the start-time repair (which only fills a
+    MISSING key). The same rule as serve/hip_card_repair.decide: GPU 0 is covered -> None (the usual key); exactly one other card is -> that card, kept as chosen by the start; none or several -> {}
+    (no key: the start says what to do, with --gpu N). Anything unreadable -> None (as before)."""
+    try:
+        from serve import hip_card_repair as H
+        from strata_control import shape_engine
+        cards = H.card_archs()
+        found = shape_engine.find(qwen4_family.SHAPE, full=False)
+        built = [str(x) for x in (found.archs or ())]
+        if not cards or len(cards) < 2 or not built:
+            return None
+        main = int((gpu or {}).get("index", 0))
+        if cards.get(main) in built or main not in cards:
+            return None
+        match = [i for i in sorted(cards) if i != main and cards[i] in built]
+        if len(match) == 1:
+            say(f"  GPU {main} ({cards[main]}) is not a card this engine package was built for ({', '.join(built)}); this model uses GPU {match[0]} ({cards[match[0]]}).")
+            return {"gpu": match[0], "gpus_asked": True, "gpus_by": "start"}
+        return {}
+    except Exception:                                    # noqa: BLE001 - cannot tell: the usual key
+        return None
 
 
 def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *, model, ctx, tag, folder, own, backend, vram_gib, ram_gib, unified, vision, mtp_mode, effort, loop_on, ple_asked, kv=None):
