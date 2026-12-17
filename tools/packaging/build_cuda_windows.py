@@ -66,6 +66,19 @@ def parse_archs(text: str) -> tuple[int, ...]:
     return archs
 
 
+def window_rows(extra: list[str]) -> int | None:
+    """The verify / batch window rows a configure line names (-DSTRATA_WINDOW_MAX_T=128 -> 128); None for the default
+    (unset or auto).  BUILD.json records it as "verify_max_t": the Control turns batched KQP on only for a package that says so."""
+    rows = None
+    for x in extra:
+        m = re.fullmatch(r"-DSTRATA_WINDOW_MAX_T(?::STRING)?=(\d+)", x)
+        if m:
+            rows = int(m.group(1))
+        elif re.fullmatch(r"-DSTRATA_WINDOW_MAX_T(?::STRING)?=\S*", x):
+            rows = None
+    return rows
+
+
 def configure_args(src: Path, build: Path, variant: str, cuda: Path, extra: list[str],
                    archs: tuple[int, ...] | None = None) -> list[str]:
     """The release's engine configure line (CMake defaults for everything it does not name)."""
@@ -210,9 +223,11 @@ def main(argv: list[str]) -> int:
                 shutil.copy2(build / name, stage / name)
             elif name in targets or name == "strata.exe":
                 fail("the build made no %s" % name)
-        (stage / "BUILD.json").write_text(json.dumps({"version": version, "source": "packaging/build_cuda_windows.py", "commit": commit[:12],
-                                                      "archs": list(archs), "ptx": True, "cuda": cu, "vision": "gpu-cuda" + cu.split(".")[0],
-                                                      "portable": True}, indent=1), encoding="utf-8")
+        build_info = {"version": version, "source": "packaging/build_cuda_windows.py", "commit": commit[:12],
+                      "archs": list(archs), "ptx": True, "cuda": cu, "vision": "gpu-cuda" + cu.split(".")[0], "portable": True}
+        if window_rows(extra) is not None:              # a wide-window build (release 0.2.34 X4: q4_lite W=128): the Control's KQP default needs it
+            build_info["verify_max_t"] = window_rows(extra)
+        (stage / "BUILD.json").write_text(json.dumps(build_info, indent=1), encoding="utf-8")
         venv = dict(env, VISION_BUILD_DIR=str(vision_dir), BUILD_JOBS=jobs, VISION_ARCHS=";".join(str(a) for a in archs))
         if keep_symbols():
             venv["STRATA_SYM_CMAKE"] = "-DSTRATA_KEEP_SYMBOLS=ON"

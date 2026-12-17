@@ -422,7 +422,8 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
                 if args.count(flag) > 1:
                     i = len(args) - 1 - args[::-1].index(flag)
                     del args[i:i + 2]
-            if had_batch_mtp and "--batch-mtp" not in args and str(os.environ.get("STRATA_KQP_PARALLEL", "") or "").strip() not in ("", "0"):   # STRATA_KQP_PARALLEL only until the owner decides (vram_fit.kqp_parallel_requested)
+            from serve import kqp_default
+            if had_batch_mtp and "--batch-mtp" not in args and kqp_default.parallel_on(cfg, args):   # 0.2.34 X4: with STRATA_KQP_PARALLEL (the person's, any place they set it) or the Control's own KQP default on NVIDIA (serve/kqp_default.py)
                 args.append("--batch-mtp")
     loop = cfg.get(qwen4_family.LOOP_CONFIG_KEY)
     backend = cfg.get("backend") or "cuda"
@@ -446,6 +447,8 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
                 args += pair
         if announce:
             print(f"[strata] Qwen4-35B-A3B: {qwen4_family.LOOP_WORDS}", flush=True)
+    from serve import kqp_default
+    args = args + kqp_default.lookup_args(cfg, args, announce=announce)       # a single chat on a wide-window (W>8) CUDA package gets the 8-row build's --lookup-max-t 12 (serve/kqp_default.py)
     return with_windows_vram_rule(cfg, args, announce=announce)
 
 
