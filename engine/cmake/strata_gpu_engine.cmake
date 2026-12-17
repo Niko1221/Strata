@@ -23,28 +23,33 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(strata-device src/core/device_main.cpp)
   target_link_libraries(strata-device PRIVATE strata_core)
 
-  # strata_core (src/core/pinned.cu, STRATA_NUMA_ARENA since ad4c565e8) calls kernels::cpu::expert_layout(), which is in strata_kernels_cpu:
-  # the programs below that pull pinned.cu.o out of the static library need it on the link line (they failed to link otherwise).
-  add_executable(strata-load src/core/load_main.cpp)
-  target_link_libraries(strata-load PRIVATE strata_core strata_kernels strata_kernels_cpu)
+  # #6731: these are test programs, so they are added under STRATA_BUILD_TESTS like the rest of the suite - an ungated
+  # add_executable is built by the ALL target whatever the switch says, and the release builds and the CI compile steps
+  # (the cuda-compile and hip-compile presets) say OFF.  strata_core (src/core/pinned.cu, STRATA_NUMA_ARENA since
+  # ad4c565e8) calls kernels::cpu::expert_layout(), which is in strata_kernels_cpu: the programs below that pull
+  # pinned.cu.o out of the static library need it on the link line (they failed to link otherwise).
+  if(STRATA_BUILD_TESTS)
+    add_executable(strata-load src/core/load_main.cpp)
+    target_link_libraries(strata-load PRIVATE strata_core strata_kernels strata_kernels_cpu)
 
-  add_executable(strata-concurrent src/core/concurrent_main.cpp)
-  target_include_directories(strata-concurrent PRIVATE ${_strata_gpu_include_directories})
-  target_link_libraries(strata-concurrent PRIVATE strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
+    add_executable(strata-concurrent src/core/concurrent_main.cpp)
+    target_include_directories(strata-concurrent PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(strata-concurrent PRIVATE strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
 
-  add_executable(strata-overlap src/core/overlap_main.cpp)
-  # a .cpp that calls cudaMemcpyAsync itself needs the toolkit headers and cudart explicitly
-  target_include_directories(strata-overlap PRIVATE ${_strata_gpu_include_directories})
-  target_link_libraries(strata-overlap PRIVATE strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
+    add_executable(strata-overlap src/core/overlap_main.cpp)
+    # a .cpp that calls cudaMemcpyAsync itself needs the toolkit headers and cudart explicitly
+    target_include_directories(strata-overlap PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(strata-overlap PRIVATE strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
 
-  # The load test needs the 34 GB artifact, so it is registered ONLY where that artifact exists.  A test that
-  # silently skips is a test that stops running; an absent registration is visible in the configure output.
-  if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/pack/full/experts.bin)
-    add_test(NAME expert_arena_load
-             COMMAND strata-load --file ${CMAKE_CURRENT_SOURCE_DIR}/pack/full/experts.bin --layers 1)
-    set_tests_properties(expert_arena_load PROPERTIES PASS_REGULAR_EXPRESSION "per-layer checksums")
-  else()
-    message(STATUS "strata: pack/full/experts.bin absent - the expert arena load test is NOT registered")
+    # The load test needs the 34 GB artifact, so it is registered ONLY where that artifact exists.  A test that
+    # silently skips is a test that stops running; an absent registration is visible in the configure output.
+    if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/pack/full/experts.bin)
+      add_test(NAME expert_arena_load
+               COMMAND strata-load --file ${CMAKE_CURRENT_SOURCE_DIR}/pack/full/experts.bin --layers 1)
+      set_tests_properties(expert_arena_load PROPERTIES PASS_REGULAR_EXPRESSION "per-layer checksums")
+    else()
+      message(STATUS "strata: pack/full/experts.bin absent - the expert arena load test is NOT registered")
+    endif()
   endif()
 
   # ---- strata_kernels (P2.S2) ----
@@ -1403,17 +1408,19 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_test(NAME conversation_copy_streams_test COMMAND conversation_copy_streams_test)
   set_tests_properties(conversation_copy_streams_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 
-  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    add_executable(pinned_shared_test src/core/pinned_shared_test.cpp)
-    target_link_libraries(pinned_shared_test PRIVATE strata_core strata_kernels_cpu ${_strata_gpu_runtime_target})
-    add_test(NAME pinned_shared_test COMMAND pinned_shared_test)
-  endif()
-  if(WIN32)   # the replicas' shared expert arena as a named section (src/core/pinned.cu): two arenas, a child process, the last handle
-    add_executable(pinned_shared_win_test src/core/pinned_shared_win_test.cpp)
-    target_include_directories(pinned_shared_win_test PRIVATE include)
-    target_link_libraries(pinned_shared_win_test PRIVATE strata_core strata_kernels_cpu ${_strata_gpu_runtime_target})
-    add_test(NAME pinned_shared_win_test COMMAND pinned_shared_win_test)
-    set_tests_properties(pinned_shared_win_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+  if(STRATA_BUILD_TESTS)   # #6731: test programs, not part of the engine the release builds ship
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+      add_executable(pinned_shared_test src/core/pinned_shared_test.cpp)
+      target_link_libraries(pinned_shared_test PRIVATE strata_core strata_kernels_cpu ${_strata_gpu_runtime_target})
+      add_test(NAME pinned_shared_test COMMAND pinned_shared_test)
+    endif()
+    if(WIN32)   # the replicas' shared expert arena as a named section (src/core/pinned.cu): two arenas, a child process, the last handle
+      add_executable(pinned_shared_win_test src/core/pinned_shared_win_test.cpp)
+      target_include_directories(pinned_shared_win_test PRIVATE include)
+      target_link_libraries(pinned_shared_win_test PRIVATE strata_core strata_kernels_cpu ${_strata_gpu_runtime_target})
+      add_test(NAME pinned_shared_win_test COMMAND pinned_shared_win_test)
+      set_tests_properties(pinned_shared_win_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+    endif()
   endif()
 
   # Plan v0.3 P2: the n-gram table read straight from the SSD. The selftest needs only the CPU and a temp file.
