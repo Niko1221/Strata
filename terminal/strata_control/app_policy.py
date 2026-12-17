@@ -89,7 +89,7 @@ def vectors() -> dict:
                 row = {"model": model, "backend": backend, "card": card,
                        "shows": sorted(s.id for s in speed_switches.applicable(cfg, [g], backend) if not s.terminal_only)}
                 switches.append(row)
-    names = [{"name": n, "supported": bool(drafting.supported_model(n, None))} for n in _NAMES]
+    names = [{"name": n, "supported": bool(drafting.supported_model(n, None, named=True))} for n in _NAMES]
     families = [{"family": f, "supported": bool(drafting.supported_model(None, f))} for f in ("qwen", "gyro", "unsloth", "swift", "coder", "nvfp4", "deepseek41")]
     return {"cards": _CARDS, "models": _MODELS, "switches": switches, "names": names, "families": families}
 

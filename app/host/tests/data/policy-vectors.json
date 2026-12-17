@@ -3160,7 +3160,7 @@
   },
   {
    "name": "qwen3.8-flash-next-coder-iq1_m",
-   "supported": false
+   "supported": true
   },
   {
    "name": "qwen3.8-flash-next-swift-iq3_s",
