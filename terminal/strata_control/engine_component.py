@@ -1295,6 +1295,20 @@ def hip_main_arch(cards: list[dict], environ=None) -> str:
     return _gfx_base(best["arch"])
 
 
+def hip_environ(devices, environ=None):
+    """The environment `hip_main_arch` reads for a start whose run config names its cards (`devices`, the config's "gpu"): the first named card as
+    HIP_VISIBLE_DEVICES, the same way the install's and the launch's package step tell the package choice which card (QA34-AMD-d).  A person's own
+    HIP_VISIBLE_DEVICES / ROCR_VISIBLE_DEVICES still wins; None (= os.environ) when the config names no card (RC34-X5-03: with the RX 6000 and
+    the RX 7000 build of one version installed, a start on the 6700 XT ran the 7900 XT's build)."""
+    env = os.environ if environ is None else environ
+    if any(str(env.get(name) or "").strip() for name in ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES")):
+        return None if environ is None else environ
+    first = next(iter(devices or ()), None)
+    if first is None or not str(first).strip().isdigit():
+        return None if environ is None else environ
+    return {**env, "HIP_VISIBLE_DEVICES": str(int(str(first).strip()))}
+
+
 def arch_notice(built: tuple[str, ...], here: list[str]) -> str:
     """The plain sentence for an AMD engine that has code for other cards than this computer's (a tester build for another card)."""
     if here and all(a in NO_PACKAGE_HIP for a in here):      # asking for "the RX 6000 build" would send the person to one that does not exist
@@ -1345,7 +1359,7 @@ def resolve(root: Path | None = None, *, backend: str | None = None, target: str
     if wanted == "hip" and not hip_here and os.name != "nt":
         hip_here = hip_archs_from_pci()
     hip_here_base = set(hip_counted(hip_here))            # the discrete cards; the iGPU only when it is the only one (#6650)
-    hip_main = hip_main_arch(hip_cards_present()) if (wanted == "hip" and len(hip_here_base) > 1) else ""
+    hip_main = hip_main_arch(hip_cards_present(), hip_environ(cuda_devices)) if (wanted == "hip" and len(hip_here_base) > 1) else ""
     have_runtime = runtime if runtime is not None else runtime_version()
     for item in found:
         label = f"{item.version} {item.platform}-{item.backend}"
