@@ -400,6 +400,12 @@ def qwen4_parallel_notices(s: LaunchSettings, *, vram_gb: float | None, ram_gb: 
     if str(s.loop or "").lower() == "on":
         out.append(Notice("warn", qwen4_family.LOOP_ONE_REQUEST_NOTE, f"--parallel {n} is not used while Loop is on."))
         return out
+    if backend == "metal":                                    # a Mac with STRATA_KQP_METAL's wide engine: as many requests as its memory holds with this model at this context (the server's cap, serve/server_parts/engines.py)
+        held = qwen4_family.metal_parallel_cap(build, ram_gb, int(s.context or qwen4_fit.DEFAULT_CONTEXT))
+        if n > held:
+            out.append(Notice("warn", f"{n} requests at once is more than this Mac's memory holds with {build} at this context: it keeps {held}.",
+                              "The others wait their turn; a shorter context or a smaller model holds more."))
+        return out
     top = qwen4_family.MAIN_PARALLEL_MAX if qwen4_family.main_parallel_offered(build, backend) else qwen4_family.PARALLEL_MAX      # the main route's batch window holds eight rows
     if n > top:
         out.append(Notice("warn", f"{n} requests at once is more than this engine runs for Qwen4-35B-A3B: it keeps {top}.", "The others wait their turn."))

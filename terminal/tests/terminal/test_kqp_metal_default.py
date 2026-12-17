@@ -316,5 +316,56 @@ class TestParallelArgs(Clean):
             self.assertEqual(engines.parallel_args(cfg, [*cfg["args"], "--batch", "3"], ram_gb=128), [])
 
 
+class TestParallelOffered(Clean):
+    """The Parallel choice on a Mac (launch notices, the MCP menu): offered only with the same gate as the default, up to the RAM cap."""
+
+    def test_offered_with_the_gate_only(self):
+        for build in ("Compact", "Balanced", "Ultra", "GSQ-RCO-Q4_K_S", "UD-Q4_K_XL"):
+            with Engine("0.1.84", 64):
+                self.assertTrue(F.parallel_offered(build, "metal"), build)
+            for version, verify in (("0.1.84", 8), ("0.1.84", None), ("0.1.83", 64)):
+                with Engine(version, verify):
+                    self.assertFalse(F.parallel_offered(build, "metal"), (build, version, verify))
+        with Engine("0.1.84", 64):
+            self.assertFalse(F.parallel_offered("not-a-build", "metal"))
+            os.environ[ENV_NAME] = "0"
+            self.assertFalse(F.parallel_offered("Compact", "metal"))                # the person's 0
+            os.environ[ENV_NAME] = "1"
+            self.assertTrue(F.parallel_offered("Compact", "metal"))
+
+    def test_other_backends_unchanged(self):
+        with Engine("0.1.84", 64):
+            self.assertFalse(F.parallel_offered("Compact", "sycl"))
+
+    def test_default_stays_one_and_no_standalone_flag(self):
+        with Engine("0.1.84", 64):
+            self.assertEqual(F.parallel_for("Compact", None, 8192, False, backend="metal"), 1)
+            self.assertEqual(F.parallel_args(16, "Compact", "metal"), [])                # the server's `--batch N` carries the slots, never the standalone host's `--parallel N`
+
+    def test_menu_stops_at_the_ram_cap(self):
+        compact_128k = {16: [1], 24: [1], 36: [1], 48: [1, 2], 64: [1, 2, 4], 96: [1, 2, 4, 8], 128: [1, 2, 4, 8]}
+        for ram, menu in compact_128k.items():
+            self.assertEqual(F.metal_parallel_choices("Compact", ram, 131072, "int8"), menu, ram)
+        self.assertEqual(F.metal_parallel_choices("Compact", 128, 8192, "int8"), [1, 2, 4, 8, 16, 32, 64])
+        self.assertEqual(F.metal_parallel_choices("Compact", 36, 8192, "int8"), [1, 2, 4, 8])
+        self.assertEqual(F.metal_parallel_choices("Compact", None, 8192, "int8"), [1])
+        self.assertEqual(F.metal_parallel_cap("Ultra", 36, 131072, "int8"), 1)
+
+    def test_launch_notice_keeps_to_the_cap(self):
+        from strata_cli.launch import settings as S
+        def notes(parallel, ram, ctx=131072):
+            s = S.LaunchSettings(family="qwen4-35b-a3b", model="Compact", parallel=parallel, context=ctx)
+            return S.qwen4_parallel_notices(s, vram_gb=None, ram_gb=ram, vendor="apple")
+        with Engine("0.1.84", 64):
+            self.assertEqual(notes(1, 36), [])
+            self.assertEqual(notes(2, 48), [])
+            warn = notes(16, 48)
+            self.assertEqual(len(warn), 1)
+            self.assertIn("it keeps 3", warn[0].line())
+            self.assertEqual(notes(64, 128, 8192), [])
+        with Engine("0.1.84", 8):
+            self.assertIn("one request at a time", notes(8, 128, 8192)[0].line())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1003,7 +1003,10 @@ class Strata:
                                 for w in (qwen4_family.ple_choice_words(build) if qwen4_family.is_gguf_build(build) else [])],
                 "ple_hint": qwen4_family.PLE_CHOICE_HINT if qwen4_family.ple_choice_words(build) else None,
                 # parallel requests (the .strata builds on strata-q4-lite; READY-TO-FILL: parallel_ready stays False until Q4-CORE's batching is merged)
-                "parallel_ready": qwen4_family.parallel_offered(build, backend), "parallel_choices": list(qwen4_family.PARALLEL_CHOICES), "parallel_max": qwen4_family.PARALLEL_MAX,
+                "parallel_ready": qwen4_family.parallel_offered(build, backend),
+                # a Mac (STRATA_KQP_METAL's engine, offered only then): the menu stops at what its memory holds with this build at this context (qwen4_family.metal_parallel_choices)
+                "parallel_choices": qwen4_family.metal_parallel_choices(build, ram_gib, ctx, kv_eff) if backend == "metal" and qwen4_family.parallel_offered(build, backend) else list(qwen4_family.PARALLEL_CHOICES),
+                "parallel_max": qwen4_family.metal_parallel_cap(build, ram_gib, ctx, kv_eff) if backend == "metal" and qwen4_family.parallel_offered(build, backend) else qwen4_family.PARALLEL_MAX,
                 "parallel_default": qwen4_family.parallel_for(build, None if unified else vram_gib, ctx, loop, backend=backend),
                 "notes": [*self._qwen4_notes(cards, backend, pick), *([qwen4_family.INTEL_TIER_NOTE] if qwen4_family.sycl_tier(build, backend) else [])]}
 

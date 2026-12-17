@@ -831,6 +831,27 @@ def mac_build_bytes(build) -> int | None:
     return None
 
 
+def metal_parallel_offered(build=None, *, env: dict | None = None, components=None) -> bool:
+    """Is the Parallel choice offered for this build on a Mac?  The same gate as the Control's default (kqp_metal_engine_ready: engine 0.1.84 or newer AND verify_max_t >= 64), the person's STRATA_KQP_METAL=0 (the environment) turns it off."""
+    if build not in ALL_BUILDS:
+        return False
+    value = kqp_metal_person_value(None, env)
+    if value is not None and value.strip().lower() in KQP_METAL_OFF_WORDS:
+        return False
+    return kqp_metal_engine_ready(components)
+
+
+def metal_parallel_cap(build, ram_gb, ctx=None, kv=None) -> int:
+    """The requests a Mac holds with this build at this context (qwen4_fit.mac_slots_max, 1 to 64); 1 when the memory or the build is not known."""
+    return qwen4_fit.mac_slots_max(ram_gb, (mac_build_bytes(build) or 0) / 1e9, ctx, kv or KV_DEFAULT["gguf"]) or 1
+
+
+def metal_parallel_choices(build, ram_gb, ctx=None, kv=None) -> list[int]:
+    """The Parallel menu of a Mac: PARALLEL_CHOICES up to what its memory holds (metal_parallel_cap); [1] when that is one."""
+    cap = metal_parallel_cap(build, ram_gb, ctx, kv)
+    return [c for c in PARALLEL_CHOICES if c <= cap] or [1]
+
+
 def mac_slots_max(cfg=None, args=None, *, ram_gb: float | None = None) -> int | None:
     """The batch slots this Mac holds (qwen4_fit.mac_slots_max: 1 to 64, None when the memory or the model is not known), from its memory (mac_fit.mac_info) and this start's model, context and K/V format."""
     a = [str(x) for x in (args if args is not None else (cfg or {}).get("args") or [])]
@@ -1049,6 +1070,8 @@ def parallel_offered(build=None, backend=None, *, env: dict | None = None, archs
     strata-q4-lite's `--parallel` before); or a saved .strata config that still runs on the standalone host (not moved yet), once that engine takes the flag."""
     if str(backend or "").lower() == "sycl":
         return False                                          # Intel Arc: no slots until a gate says so
+    if str(backend or "").lower() == "metal":
+        return metal_parallel_offered(build, env=env)          # a Mac: STRATA_KQP_METAL's engine gate (0.1.84+, verify_max_t >= 64); the slots are the server's `--batch N` (serve/server_parts/engines.parallel_args), never `--parallel N`
     return (uses_standalone_host(build, backend, env=env, parallel=2) and strata_parallel_ready(backend=backend, env=env, archs=archs)) or main_parallel_offered(build, backend, env=env)
 
 
@@ -1159,6 +1182,8 @@ def parallel_args(n, build=None, backend=None, loop_on=False, *, env: dict | Non
         n = int(n)
     except (TypeError, ValueError):
         return []
+    if str(backend or "").lower() == "metal":
+        return []                                             # a Mac's slots are the server's generic `--batch N`, never the standalone host's `--parallel N`
     if loop_on or n <= 1 or not parallel_offered(build, backend, env=env, archs=archs) or main_parallel_offered(build, backend, env=env):
         return []                                             # (a tier on the main route gets its slots from the server's generic `--batch N`, serve/server_parts/engines.py parallel_args: never `--parallel N` of the standalone host)
     return [STRATA_BUILD_FLAGS["parallel"], str(min(n, PARALLEL_MAX))]
