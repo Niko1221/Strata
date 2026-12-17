@@ -268,6 +268,24 @@ class TestParallelArgs(unittest.TestCase):
             ultra = mac_cfg(model_name="qwen4-35b-a3b-ultra", args=["--pack", tmp, "--native", str(Path(tmp) / "Ultra.gguf"), "--kv", "int8", "--max-context", "131072"])
             self.assertEqual(F.mac_slots_max(ultra, ram_gb=64), 2)
 
+    def test_another_backend_never_reaches_the_mac_rule(self):
+        # CUDA, HIP, SYCL (and a platform that is not a Mac): mac_parallel_cap answers None before it reads the Mac's memory or prices anything
+        class Reached(BaseException):                                                                # not an Exception: mac_parallel_cap's own `except Exception` cannot hide it
+            pass
+        boom = Reached("the Mac rule ran for a start that is not a Qwen4 start on Metal")
+        with mock.patch("strata_control.mac_fit.mac_info", side_effect=boom), mock.patch.object(F, "mac_slots_max", side_effect=boom), mock.patch.object(qwen4_fit, "mac_slots_max", side_effect=boom):
+            for backend in ("cuda", "hip", "sycl", None, ""):
+                cfg = mac_cfg(parallel=64, backend=backend)
+                self.assertIsNone(engines.mac_parallel_cap(cfg, cfg["args"], ram_gb=16), backend)
+                out, said = self.run_args(cfg, None)
+                self.assertEqual(out, ["--batch", "64"], backend)                                   # the old path: the engine's own 8 and its line
+                self.assertIn("at most 8 requests", said)
+            with mock.patch("sys.platform", "linux"):
+                cfg = mac_cfg(parallel=64)
+                self.assertIsNone(engines.mac_parallel_cap(cfg, cfg["args"], ram_gb=16))
+            cfg = mac_cfg(parallel=64, arch="flash_next", exe="component:strata")                    # a Mac, another model
+            self.assertIsNone(engines.mac_parallel_cap(cfg, cfg["args"], ram_gb=16))
+
     def test_the_args_own_batch_still_wins(self):
         cfg = mac_cfg(parallel=64)
         self.assertEqual(engines.parallel_args(cfg, [*cfg["args"], "--batch", "3"], ram_gb=128), [])
