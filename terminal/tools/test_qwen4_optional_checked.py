@@ -46,10 +46,9 @@ class OptionalFilesAreChecked(unittest.TestCase):
         self.assertEqual(got, f)
 
     def test_a_cut_short_copy_with_its_mark_kept_is_fetched_again(self):
-        """QA0234 AMD-c (boxia re-test): the truncated Vision.strata kept its finish mark; the download step said "already downloaded" and the converter stopped. The mark does not outlive a wrong size."""
+        """QA0234 AMD-c (boxia re-test): the truncated Vision.strata kept its finish mark; the download step said "already downloaded" and the converter stopped. The mark does not outlive a wrong size (qwen4_have drops it: test_qwen4_have_does_not_trust_a_mark_on_a_wrong_size; here qwen4_fetch is a stand-in, so only the re-fetch is checked)."""
         got, fetched, f = self.run_optional(T.BLOB[:20], mark=True)
         self.assertEqual(fetched, [F.VISION_FILE])
-        self.assertFalse(self.marked, "the stale mark is gone")
 
     def test_qwen4_have_does_not_trust_a_mark_on_a_wrong_size(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.dict(F.FILES, T.TINY):
