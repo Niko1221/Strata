@@ -91,8 +91,11 @@ chk $? "gpu reader built"
 [ -n "${VISION_ONLY:-}" ] && { st "VISION-DONE"; exit 0; }
 STAGE=$OUT/stage; rm -rf "$STAGE"; mkdir -p "$STAGE"
 ARCHJSON=$(for a in $ARCHLIST; do printf '"%s", ' "$a"; done | sed 's/, $//')
+# the KQP fixes the source carries (tools/packaging/kqp_fix.py, found in the code): the Control's KQP default needs "kqp_fix" too
+KQPFIX=$(python3 tools/packaging/kqp_fix.py hip --repo "$SRC"); chk $? "kqp_fix read"
+FIXJSON=""; [ -z "$KQPFIX" ] || FIXJSON=", \"kqp_fix\": $KQPFIX"
 cat > "$STAGE/BUILD.json" <<EOJ
-{"version": "$PKGVER", "source": "f-amd-vision $COMMIT", "variant": "$V", "archs": [$ARCHJSON], "portable": true, "vision": "gpu", "vision_cpu": "strata-vision", "vision_gpu": "strata-vision-hip", "vision_archs": [$ARCHJSON]}
+{"version": "$PKGVER", "source": "f-amd-vision $COMMIT", "variant": "$V", "archs": [$ARCHJSON], "portable": true, "vision": "gpu", "vision_cpu": "strata-vision", "vision_gpu": "strata-vision-hip", "vision_archs": [$ARCHJSON]$FIXJSON}
 EOJ
 # the libraries the engine and the GPU reader load (the CPU reader needs only the system's), collected from the build outputs
 DATA=(--data "$LIBW/lib/rocblas/library=rocblas/library" --data "$LIBW/lib/hipblaslt/library=hipblaslt/library" --data-arch "$DATAARCH")

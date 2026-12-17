@@ -37,6 +37,7 @@ REPO = Path(__file__).resolve().parents[2]
 PACK = REPO / "tools" / "packaging"
 sys.path.insert(0, str(PACK))
 import vision_cpu  # noqa: E402  (the CPU picture reader of a q4_lite package)
+import kqp_fix  # noqa: E402  (the "kqp_fix" mark of BUILD.json)
 
 
 def engine_version() -> str:
@@ -187,9 +188,11 @@ def main(argv=None) -> int:
         if reader_exe is not None:
             shutil.copy2(reader_exe, stage / "strata-vision.exe")
         (stage / "BUILD.json").write_text(
-            '{"version": "%s", "source": "tools/packaging/build_sycl_windows.py", "backend": "sycl", "sycl": "oneAPI DPC++ (AOT %s)", "portable": false%s%s}\n'
+            '{"version": "%s", "source": "tools/packaging/build_sycl_windows.py", "backend": "sycl", "sycl": "oneAPI DPC++ (AOT %s)", "portable": false%s%s%s}\n'
             % (ver, a.aot, ', "vision": "cpu", "vision_cpu": "strata-vision"' if reader_exe is not None else "",
-               ', "verify_max_t": %d' % window_rows(extra) if window_rows(extra) is not None else ""), encoding="utf-8")
+               ', "verify_max_t": %d' % window_rows(extra) if window_rows(extra) is not None else "",
+               ', "%s": %d' % (kqp_fix.KEY, kqp_fix.level("sycl", REPO)) if kqp_fix.level("sycl", REPO) is not None else ""),
+            encoding="utf-8")
         (stage / "licenses").mkdir()
         lic = REPO / "LICENSE"
         if lic.is_file():

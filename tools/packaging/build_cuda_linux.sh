@@ -79,6 +79,9 @@ fi
 wmax=$(printf '%s\n' ${STRATA_CMAKE_EXTRA:-} | sed -n 's/^-DSTRATA_WINDOW_MAX_T\(:STRING\)\{0,1\}=\([0-9][0-9]*\)$/\2/p' | tail -1)
 window_json=""
 [ -z "$wmax" ] || window_json=", \"verify_max_t\": $wmax"
+# the KQP fixes the source carries (tools/packaging/kqp_fix.py, found in the code): the Control's KQP default needs "kqp_fix" too
+fix=$("$py" tools/packaging/kqp_fix.py cuda --repo "$repo") || { echo "build_cuda_linux.sh: kqp_fix.py failed" >&2; exit 1; }
+[ -z "$fix" ] || window_json="$window_json, \"kqp_fix\": $fix"
 echo "{\"version\": \"$ver\", \"source\": \"tools/packaging/build_cuda_linux.sh\", \"archs\": \"$archs\", \"cuda\": \"$cudafull\", \"portable\": true$vision_json$window_json}" > "$stage/BUILD.json"
 # the symbol files (owner decision 2026-11-25): split off the stage copies, before package_engine.py hashes them; stored outside the package
 symbols_keep elf "$repo" "$(if [ -n "${SHAPE:-}" ]; then echo "strata-$(echo "$SHAPE" | tr _ -)"; else echo strata-engine; fi)-$ver-linux-x86_64-cuda-$variant" "$stage/strata" $( [ -f "$stage/strata-vision" ] && echo "$stage/strata-vision" )

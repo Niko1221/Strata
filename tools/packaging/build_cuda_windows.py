@@ -35,6 +35,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 ENGINE_SRC = REPO / "engine"                      # the engine's sources: CMakeLists.txt is here since the 0.2.16 layout (the repository root has none)
 PACKAGING = REPO / "tools" / "packaging"          # the scripts this one runs: build_vision_windows.bat, package_engine.py, binary_deps.py
+sys.path.insert(0, str(PACKAGING))
+import kqp_fix  # noqa: E402  (the "kqp_fix" mark of BUILD.json)
 VARIANTS = {
     # variant: (CUDA version, archs, min driver, extra configure arguments)
     "cuda13": ("13.0", (75, 86, 89, 120), "580.65", []),
@@ -227,6 +229,8 @@ def main(argv: list[str]) -> int:
                       "archs": list(archs), "ptx": True, "cuda": cu, "vision": "gpu-cuda" + cu.split(".")[0], "portable": True}
         if window_rows(extra) is not None:              # a wide-window build (release 0.2.34 X4: q4_lite W=128): the Control's KQP default needs it
             build_info["verify_max_t"] = window_rows(extra)
+        if kqp_fix.level("cuda", REPO) is not None:    # the source carries the KQP fixes (kqp_fix.py): the Control's KQP default needs the mark too
+            build_info[kqp_fix.KEY] = kqp_fix.level("cuda", REPO)
         (stage / "BUILD.json").write_text(json.dumps(build_info, indent=1), encoding="utf-8")
         venv = dict(env, VISION_BUILD_DIR=str(vision_dir), BUILD_JOBS=jobs, VISION_ARCHS=";".join(str(a) for a in archs))
         if keep_symbols():
