@@ -2098,6 +2098,7 @@ class Runner:
                 return path
             self.emit("model", "The model already installed here is somewhere else than the folder you gave, so Strata uses the folder you gave "
                                "and points this launch at it.", 0)
+        self._installing = path is None or desc is None      # a model that is not installed yet is INSTALLED by this launch: its drafter comes with it (fresh_install); a re-setup of an installed one is not
         title = f"{s.family} {s.model}"
         try:                                                 # the name on screen
             title = getattr(pick_row(self.catalog.rows(), s), "title", title)
@@ -3585,6 +3586,8 @@ class Runner:
         (0217 item 3: the plan used the installed model's summary, which has no arguments, so it looked for the drafter in another folder and listed one that was installed; and on a feed
         without the tuned file it said 0.34 GB where the launch fetched 1.21 GB.)"""
         from strata_control import drafting, drafting_fetch
+        if not self.drafter_fetch_allowed():
+            return None                                      # a START of an installed model fetches no drafter (#7918): the plan lists nothing it will not download (the offer line says how to get it)
         _b, _cfg = self.installed_state()
         if _b is not None and self.other_copy() is not None:
             _cfg = None                                      # another data folder's copy: its drafter is not the one this launch uses
@@ -3869,7 +3872,19 @@ class Runner:
         """#7918: starting a model never downloads a drafter.  Only a drafter the person NAMED in this launch is fetched (--drafting mtp | dflash2, --mtp on: Docker's DRAFTING=mtp, the Terminal's explicit
         choice); Auto, a saved choice and a plain start only use what is on the disk, and offer the rest (offer_drafter)."""
         s = self.s
-        return str(s.drafting or "").lower() in ("mtp", "dflash2") or s.mtp == "on"
+        return str(s.drafting or "").lower() in ("mtp", "dflash2") or s.mtp == "on" or self.fresh_install()
+
+    def fresh_install(self) -> bool:
+        """Owner decision 2026-12-17 ("fetch at install"): installing a model (this launch downloads it) also downloads its drafter as part of the same download; a START of a model that is
+        installed already never does (#7918 stays for starts). True from the moment ensure_model sees no installed model (and stays true for the rest of this launch), also in the plan."""
+        known = getattr(self, "_installing", None)
+        if known is not None:
+            return known
+        try:
+            path, desc = self.installed_state()
+            return path is None or desc is None
+        except Exception:                                    # noqa: BLE001 - not knowing counts as a start: nothing is downloaded
+            return False
 
     def offer_drafter(self, kind: str, *, gb: float | None = None) -> None:
         """One line, once per launch, with the exact command: the model starts without the drafter and says how to get it (never blocks the start)."""
@@ -4080,8 +4095,11 @@ class Runner:
                 from strata_control import split_engine as SE
                 return SE.split_plan_line(MTP_FETCH_GB)
             sig = self.drafting_signals(cfg or {}, want)
-            if drafting.needs_pack(**want, **sig) or drafting.needs_tuned(**want, **sig):            # the launch fetches the drafter first (ensure_drafter), so that is what will run
-                return "Drafting: DFlash2 (its drafter is downloaded first)"
+            if drafting.needs_pack(**want, **sig) or drafting.needs_tuned(**want, **sig):
+                if self.drafter_fetch_allowed():             # the launch fetches the drafter first (ensure_drafter): the install of a model brings it, or the person named it
+                    return "Drafting: DFlash2 (its drafter is downloaded first)" if not self.fresh_install() else "Drafting: DFlash2 (its drafter is downloaded with the model)"
+                # a start of an installed model downloads nothing nobody named (#7918): what runs is what is on the disk, and the way to the drafter is said once
+                return drafting.summary_line(drafting.decide(**want, **sig)) + " - to get the DFlash2 drafter: strata drafting fetch" + (f" --family {self.s.family}" if self.s.family else "") + (f" --model {self.s.model}" if self.s.model else "")
             return drafting.summary_line(drafting.decide(**want, **sig))
         except Exception:                                    # noqa: BLE001
             return ""
