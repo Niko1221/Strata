@@ -6,7 +6,7 @@ TERMINAL_DIR = Path(__file__).resolve().parents[1]
 if str(TERMINAL_DIR) not in sys.path:
     sys.path.insert(0, str(TERMINAL_DIR))
 
-from serve import nemochonk_kind
+from serve import frontend, nemochonk_dialect, nemochonk_kind
 from strata_control import nemochonk_family, nemochonk_fit, shape_engine
 
 
@@ -51,6 +51,41 @@ class TestNemochonkTui(unittest.TestCase):
         self.assertFalse(cfg["mtp"])
         self.assertTrue(nemochonk_kind.is_nemochonk(cfg))
         self.assertIn("--serve", nemochonk_kind.engine_args(cfg))
+
+    def test_nemochonk_dialect_streaming_think_and_tool_call(self):
+        d = nemochonk_dialect.NemochonkDialect()
+        # Split [THINK] and [CALLS] across multiple deltas
+        chunks = [
+            "[THI",
+            "NK]2+2=4[/TH",
+            "INK]Answer: [CAL",
+            "LS]get_weather[AR",
+            "GS]{\"city\": \"Paris\", \"unit\": \"c\"}",
+            " done",
+        ]
+        out = "".join(d.feed(c) for c in chunks) + d.feed("", final=True)
+        self.assertEqual(
+            out,
+            "<think>2+2=4</think>Answer: <tool_call>\n<function=get_weather>\n"
+            "<parameter=city>\nParis\n</parameter>\n<parameter=unit>\nc\n</parameter>\n"
+            "</function>\n</tool_call> done",
+        )
+
+    def test_nemochonk_output_parser_events(self):
+        p = frontend.NemochonkOutputParser()
+        evs = p.feed("[THINK]plan[/THINK]ok") + p.finish("stop")
+        types = [(e.kind, e.text) for e in evs if e.kind in ("reasoning", "content")]
+        self.assertIn(("reasoning", "plan"), types)
+        self.assertIn(("content", "ok"), types)
+
+    def test_render_v15_prompt(self):
+        s = nemochonk_dialect.render_v15_prompt(
+            [{"role": "system", "content": "Be brief"}, {"role": "user", "content": "Hi"}],
+            reasoning_effort="low",
+        )
+        self.assertTrue(s.startswith("<s>[MODEL_SETTINGS]"))
+        self.assertIn("[SYSTEM_PROMPT]Be brief[/SYSTEM_PROMPT]", s)
+        self.assertTrue(s.endswith("[INST]Hi[/INST]"))
 
 
 if __name__ == "__main__":
