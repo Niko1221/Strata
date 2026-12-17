@@ -113,7 +113,7 @@ int main() {
 #if defined(STRATA_HIP_GFX1150) && defined(_WIN32)
     {   // 0.2.34: the 890M's own table in a gfx1150 build: setup's old set less ATTN_LANECELL, plus HIP_PROMPT_F16
         const auto t1150 = arch_default_env("gfx1150");
-        CHECK(t1150.size() == 17);
+        CHECK(t1150.size() == 18);
         bool lane = false, f16 = false;
         for (const auto& kv : t1150) { lane = lane || kv.first == "STRATA_ATTN_LANECELL"; f16 = f16 || (kv.first == "STRATA_HIP_PROMPT_F16" && kv.second == "1"); }
         CHECK(!lane && f16);

@@ -83,6 +83,10 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
             {"STRATA_Q8_PACKED", "1"}, {"STRATA_Q6_PACKED", "1"}, {"STRATA_MMVF_ROWS", "1"}, {"STRATA_EXPERT_V2", "1"},
             {"STRATA_TSUM", "1"}, {"STRATA_LFUSE", "1"}, {"STRATA_GDN_SPLIT", "1"}, {"STRATA_QFUSE", "1"},
             {"STRATA_PLE_BATCH", "1"}, {"STRATA_SH_STREAM", "1"},
+            // the Wave32 decode GEMVs (rdna_gr / rdna_mmvq).  Not bit-identical; decode-path quality vs BF16 measured the same (golden probes
+            // teacher-forced one token per request, 36 x 160 tokens: top-1 0.96042 / KL 0.044561 against 0.95937 / 0.045222 without it, a repeat of
+            // the latter 0.95885 / 0.045756); GSQ decode at d0 / 4K / 16K 35.4 / 37.2 / 36.6 -> 37.5 / 38.6 / 37.8 tok/s.
+            {"STRATA_HIP_FAST_DEC", "1"},
         };
         return t;
     }
