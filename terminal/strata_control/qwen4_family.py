@@ -136,7 +136,30 @@ MAIN_ROUTE_PICTURES = {"cuda": True, "hip": True, "sycl": True}
 MAIN_ROUTE_PICTURES_NEEDS_FLAG = ("sycl",)
 #: the picture reader of the main route on these backends runs on the CPU (the package holds the CPU `strata-vision`; the run config's "vision" section has no "gpu"), as Intel's reader rule has it
 #: (vision_reader.default_mode: an Arc stays on the CPU reader) and as the AMD / NVIDIA cards under 24 GB read.
-MAIN_ROUTE_CPU_READER = ("sycl",)
+#: AMD (hip), 0.2.34 X3: the main route wrote the package's plain `strata-vision` with "gpu": true, but on AMD that program has no GPU tower (the GPU reader is
+#: `strata-vision-hip`): every start tried `strata-vision --gpu` ("ERR this build has no GPU backend for the own tower") and fell back to the CPU with a note that the
+#: reader "could not start on graphics card 0".  Until the GPU reader beside the main engine is tested on cards of 24 GB and more (the reserve order drafter -> reader
+#: -> experts), every AMD card reads on the CPU from the start: the same reading as before, without the failed start and the note.  serve re-applies it to a saved config
+#: (serve/qwen4_kind.amd_main_cpu_reader).
+MAIN_ROUTE_CPU_READER = ("sycl", "hip")
+#: the AMD GPU reader of an engine package and the CPU reader beside it (the same program without a GPU runtime); Intel's are left as they were
+GPU_TO_CPU_READER = {"strata-vision-hip": "strata-vision"}
+
+
+def cpu_reader_of(exe):
+    """The CPU picture reader for a reader path or "component:..." reference: a GPU reader (GPU_TO_CPU_READER) becomes the `strata-vision` beside it, with the same
+    extension and folder; anything else is returned as it is (str when it was given as str)."""
+    if exe is None:
+        return None
+    text = str(exe)
+    cut = max(text.rfind("/"), text.rfind("\\"), text.rfind(":"))
+    head, name = text[:cut + 1], text[cut + 1:]
+    stem, ext = (name[:-4], name[-4:]) if name.lower().endswith(".exe") else (name, "")
+    cpu = GPU_TO_CPU_READER.get(stem.lower())
+    if cpu is None:
+        return exe
+    out = head + cpu + ext
+    return Path(out) if isinstance(exe, Path) else out
 
 
 def main_route_reads_pictures(backend=None, components=None) -> bool:
@@ -2067,8 +2090,10 @@ def main_engine_args(
 
 def main_vision_section(reader, paths: dict, max_tokens: int, *, gpu: bool = True) -> dict:
     """The run config's "vision" section of a `.strata` tier on the main `strata` engine:
-    `strata-vision` with the converted `mmproj-Qwen4-35B-A3B-Vision.gguf` and the converted dense GGUF."""
-    return {"exe": str(reader), "mmproj": str(paths["mmproj"]), "model": str(paths["gguf"]), "gpu": bool(gpu), "max_tokens": int(max_tokens)}
+    `strata-vision` with the converted `mmproj-Qwen4-35B-A3B-Vision.gguf` and the converted dense GGUF.  A CPU section (gpu False) names the CPU reader even when it was
+    given a GPU reader (a q4-lite config's `strata-vision-hip` moved to the main route: cpu_reader_of)."""
+    exe = reader if gpu else cpu_reader_of(reader)
+    return {"exe": str(exe), "mmproj": str(paths["mmproj"]), "model": str(paths["gguf"]), "gpu": bool(gpu), "max_tokens": int(max_tokens)}
 
 
 def build_hf_dir(found: dict, hf) -> Path:

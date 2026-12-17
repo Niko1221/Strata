@@ -290,6 +290,27 @@ def auto_plain_cfg(cfg: dict, announce: bool = True) -> dict:
     return {**cfg, "mtp": False, "drafting": "off", qwen4_family.MTP_MODE_KEY: "off"}
 
 
+def amd_main_cpu_reader(cfg: dict, announce: bool = False) -> dict:
+    """AMD (hip), 0.2.34 X3: a saved Qwen4 `.strata` tier on the main `strata` route whose "vision" section asks for the GPU reader ("gpu": true) reads on the CPU
+    (qwen4_family.MAIN_ROUTE_CPU_READER): "gpu" false and the CPU `strata-vision` (cpu_reader_of; a "cpu_exe" setup wrote is dropped).  Before, the plain
+    `strata-vision --gpu` failed at every start ("no GPU backend for the own tower") and the server fell back to the CPU with a note.  Any other config: cfg itself."""
+    if not isinstance(cfg, dict) or not is_qwen4(cfg):
+        return cfg
+    from strata_control import qwen4_family
+    vis = cfg.get("vision")
+    be = str(cfg.get("backend") or "cuda").strip().lower()
+    if be != "hip" or not isinstance(vis, dict) or vis.get("gpu") is not True or qwen4_family.main_reader_kind(be) != "cpu":
+        return cfg
+    if not qwen4_family.is_main_converted_config(cfg, list(cfg.get("args") or [])):
+        return cfg
+    new = {k: v for k, v in vis.items() if k not in ("gpu", "cpu_exe", "elastic")}
+    new["exe"] = qwen4_family.cpu_reader_of(vis.get("exe"))
+    new["gpu"] = False
+    if announce:
+        print("[strata] Qwen4-35B-A3B: pictures are read on the processor on AMD for now (the picture reader on the card comes with a later update)", flush=True)
+    return {**cfg, "vision": new}
+
+
 def _route(env: dict | None) -> dict:
     """The `env=` keyword for the route functions of qwen4_family, only when a saved config has its own route to say (qwen4_family.saved_route_env): nothing otherwise, so a caller or a test that replaces a
     function by a plain one still works."""
