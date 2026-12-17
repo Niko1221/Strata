@@ -222,8 +222,41 @@ class TestChildEnv(CleanEnv):
 
 
 class TestIntelB70(CleanEnv):
+    """Windows only (0.2.34: no Linux Arc card to test on; Linux Intel keeps the W=8 SYCL packages and the switch off)."""
+
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.object(kd, "on_windows", return_value=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def cfg(self, **kw):
         return cfg_for("sycl", **kw)
+
+    def test_linux_is_off_with_or_without_the_key(self):
+        with mock.patch.object(kd, "on_windows", return_value=False):
+            self.assertIsNone(decide(self.cfg(), cards=[B70], window=None))      # Linux SYCL, no verify_max_t
+            self.assertIsNone(decide(self.cfg(), cards=[B70], window=128))       # Linux SYCL, verify_max_t 128: still off
+            env = {}
+            with pc([B70], 128), contextlib.redirect_stdout(io.StringIO()):
+                kd.with_kqp_default_env(self.cfg(), self.cfg()["args"], env)
+            self.assertEqual(env, {})
+            self.assertFalse(kd.parallel_on(self.cfg()))
+
+    def test_windows_needs_the_key(self):
+        self.assertIsNotNone(decide(self.cfg(), cards=[B70], window=128))        # Windows SYCL, 128: on
+        self.assertIsNone(decide(self.cfg(), cards=[B70], window=None))          # Windows SYCL, key missing: off
+
+    def test_the_platform_helper(self):
+        for plat, want in (("win32", True), ("linux", False), ("darwin", False)):
+            with mock.patch.object(kd.sys, "platform", plat):
+                self.assertEqual(kd.on_windows(), want, plat)
+        self.assertTrue(kd.B70_WINDOWS_ONLY)
+
+    def test_windows_only_does_not_touch_the_other_families(self):
+        with mock.patch.object(kd, "on_windows", return_value=False):
+            self.assertIsNotNone(decide(cfg_cuda(), cards=[RTX3090]))
+            self.assertIsNotNone(decide(cfg_for("hip", parallel=8), cards=[R9700], window=64))
 
     def test_on_with_a_wide_sycl_package(self):
         d = decide(self.cfg(), cards=[B70])
@@ -379,7 +412,8 @@ class TestBatchMtpKeep(CleanEnv):
         self.assertIn("--batch-mtp", got)
 
     def test_not_kept_for_the_b70_default(self):
-        got = self.engine_args(cfg_for("sycl", parallel=4), [B70])
+        with mock.patch.object(kd, "on_windows", return_value=True):          # the B70 default is on (Windows), and still keeps no --batch-mtp: that follows the NVIDIA default only
+            got = self.engine_args(cfg_for("sycl", parallel=4), [B70])
         self.assertNotIn("--batch-mtp", got)
 
 

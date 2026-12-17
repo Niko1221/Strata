@@ -38121,7 +38121,7 @@
    "last_date": "2026-12-17",
    "status": "rollback",
    "owner": "kqp-take",
-   "note": "On by default (exact) for a Qwen4 start on one Intel Arc Pro B70 (bmg-g31, 28 GiB or more) from 0.2.34 X4: the Control adds it only with a SYCL package that has the wide windows (BUILD.json verify_max_t >= 128), engine 0.1.84 or newer, and none of STRATA_KQP_B70 / STRATA_KQP_B70_EXACT set by the person (any value, 0 too). STRATA_KQP_B70_BURST_ADMIT is never set by the Control (off unless a person sets it). STRATA_KQP_B70=0 turns it off. Measured: C1 8K prefill +8.9%, decode +4.2%, C64 1K/128 wall x1.26, TTFT p95 50 -> 17 s.",
+   "note": "On by default (exact) for a Qwen4 start on one Intel Arc Pro B70 (bmg-g31, 28 GiB or more) on WINDOWS ONLY, from 0.2.34 X4 (no Linux Arc card was available to test: Linux Intel keeps the W=8 SYCL packages and the switch stays off there, also with a package that says verify_max_t 128; serve/kqp_default.py B70_WINDOWS_ONLY). The Control adds it only with a SYCL package that has the wide windows (BUILD.json verify_max_t >= 128), engine 0.1.84 or newer, and none of STRATA_KQP_B70 / STRATA_KQP_B70_EXACT set by the person (any value, 0 too). STRATA_KQP_B70_BURST_ADMIT is never set by the Control (off unless a person sets it). STRATA_KQP_B70=0 turns it off. Measured (Windows B70): C1 8K prefill +8.9%, decode +4.2%, C64 1K/128 wall x1.26, TTFT p95 50 -> 17 s.",
    "retire_after": "",
    "retired_in": ""
   },

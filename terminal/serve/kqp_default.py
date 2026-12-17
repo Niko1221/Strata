@@ -7,7 +7,9 @@ adds them to the engine's environment, as serve/hip_graph_env.py does for its sw
 * NVIDIA (CUDA): STRATA_KQP_PARALLEL=1 + STRATA_KQP_CUDA=1 (on these two "=1" is the exact mode).  The wide batch windows need the W=128 package: the
   package's BUILD.json (next to the engine program; the build scripts write it since rc-0234 9ea17bd063) says "verify_max_t": 128 or more.  The X2 packages (W=8) and a
   default build carry no such key: nothing is switched on for them.
-* Intel Arc Pro B70 (SYCL, bmg-g31): STRATA_KQP_B70=1 (exact by default).  Same W=128 package rule.  STRATA_KQP_B70_BURST_ADMIT is never set here (the engine
+* Intel Arc Pro B70 (SYCL, bmg-g31): STRATA_KQP_B70=1 (exact by default).  WINDOWS ONLY (B70_WINDOWS_ONLY): no Linux Intel card was available to test, so Linux Intel keeps
+  the W=8 SYCL packages and the switch stays off there, whatever the package says; a later Linux W=128 package needs a deliberate change here.  Same W=128 package rule.
+  STRATA_KQP_B70_BURST_ADMIT is never set here (the engine
   has it off unless a person sets it).
 * Radeon AI PRO R9700 (HIP, every card gfx1201, discrete, 30 GiB or more): STRATA_KQP_R9700=1 + STRATA_KQP_R9700_EXACT=1, only for a K-quant GGUF tier
   (R9700_GGUF_TIERS_ON) and only with "parallel" 2 or more; the .strata tiers (Compact / Balanced / Ultra) are listed in R9700_STRATA_TIERS_ON, empty until KQP-AMD
@@ -28,6 +30,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -57,6 +60,13 @@ NEEDS_PARALLEL = {"nvidia": False, "b70": False, "r9700": True}
 #: NVIDIA cards the switches were measured on and the engine's header lists (kqp_cuda.hpp)
 CUDA_ARCHS = ("sm_86", "sm_89", "sm_120")
 B70_ARCH = "bmg-g31"
+#: the B70 default is for Windows only (module text); flip this one constant, with a Linux Arc test behind it, to change that
+B70_WINDOWS_ONLY = True
+
+
+def on_windows() -> bool:
+    """This Control runs on Windows (tests patch this)."""
+    return sys.platform.startswith("win")
 R9700_ARCH = "gfx1201"
 R9700_MIN_MIB = 30 * 1024          # a 32 GB card reports a little less than its name
 #: R9700 by tier: the K-quant GGUF tiers (GSQ-RCO-*, UD-*, a GGUF of the person's own) are on; of the .strata tiers (Compact / Balanced / Ultra) the ones named here
@@ -235,6 +245,8 @@ def _decide(cfg: dict, env, args, cards, vram_mib, window) -> Decision | None:
         return None
     family = BACKEND_FAMILY.get(str(cfg.get("backend") or "cuda").strip().lower())
     if family is None:
+        return None
+    if family == "b70" and B70_WINDOWS_ONLY and not on_windows():
         return None
     have = effective_env(cfg, env)
     if person_set(family, have):
