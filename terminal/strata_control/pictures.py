@@ -452,7 +452,7 @@ def _fetch_qwen4(config: Path, cfg: dict, foot: "discovery.Footprint", *, data_d
     """Qwen4-35B-A3B's picture reader (Qwen4-35B-A3B-Vision.strata, beside the model; the run config names the model with the engine's model flag)."""
     from strata_control import qwen4_family
     build = qwen4_family.build_of_model_name(cfg.get("model_name")) or qwen4_family.build_of_file(qwen4_family.model_arg(cfg.get("args")))
-    if not qwen4_family.uses_standalone_host(build, cfg.get("backend")):
+    if not qwen4_family.uses_standalone_host(build, cfg.get("backend"), **({"env": qwen4_family.saved_route_env(cfg)} if qwen4_family.saved_route_env(cfg) else {})):         # the saved config's own route
         # the program `strata` (the UD GGUF builds, a .strata tier on a Mac): the reader is the "vision" section's mmproj, which came with the install: answer with it, download nothing
         section = cfg.get("vision") if isinstance(cfg.get("vision"), dict) else {}
         mmproj = str(section.get("mmproj") or "")

@@ -40,7 +40,7 @@ A package folder is immutable: a new build is a new folder.
 Example (shortened):
 
 ```json
-{"schema_version": 2, "id": "strata-engine", "name": "strata-engine", "version": "0.1.74",
+{"schema_version": 2, "id": "strata-engine", "name": "strata-engine", "version": "0.1.83",
  "platform": "linux-x86_64", "backend": "cuda", "archs": ["sm_86"], "min_driver": {"nvidia": "580.65"},
  "build_id": "be885026f96a-cuda13.0", "entrypoint": "strata",
  "files": [{"path": "strata", "sha256": "<64 hex>", "bytes": 191000000}], "signature": null}
@@ -83,7 +83,7 @@ UTF-8). It contains every file hash, so one signature covers the whole package. 
 
 ## Building a package
 
-    python packaging/package_engine.py --src <build folder> --backend cuda --version 0.1.74 \
+    python packaging/package_engine.py --src <build folder> --backend cuda --version 0.1.83 \
         --out <components>/engine --arch sm_86 --arch compute_89 --min-driver nvidia=580.65 \
         [--build-id <id>] [--variant cuda13] [--platform linux-x86_64] [--include 'rocm/**' --include strata-vision.exe | --tree]
     python packaging/package_engine.py --verify <package folder>       # full hash check
@@ -141,6 +141,15 @@ with the package). `packaging/stage_tuning.py` does it for the Linux build scrip
 
 `python packaging/package_engine.py --stamp-vision <stage> --vision-archs "60;61;70;75;80;86;89"` writes the record for a reader built by hand.
 At run time a reader that still cannot start tells why (stderr tail, exit status, and for a kernel-image error the card hint).
+
+## Picture reader in an Intel Arc (SYCL) q4_lite package
+
+The `strata-q4-lite` package of Intel Arc (`build_sycl_port_windows.py`, `build_sycl_port_linux.sh`, and `build_sycl_windows.py` / `build_sycl_linux.sh` with `SHAPE=q4_lite`) carries
+the CPU picture reader `strata-vision[.exe]` beside `strata` (built by `packaging/vision_cpu.py`: Strata's own reader, portable, no GPU runtime; `--no-reader` / `READER=0` leave it out).
+`package_engine.py` then writes the capability word `strata_vision` into the manifest's `features` (a package without the reader writes none), `feed_tool.py` copies it into the feed
+entry, and the Control moves a Qwen4 tier that spills the card to the main `strata` route with pictures on only for a package that declares it
+(`qwen4_family.ENGINE_CAPABILITY_FLAGS["main_pictures"]`). The package of 0.1.79 / 0.1.80 has no reader and keeps pictures on `strata-q4-lite`. No other SYCL package (Flash-Next,
+Ling, Inkling, Hy4) gets the program or the word.
 
 ## Picture readers in an AMD package
 

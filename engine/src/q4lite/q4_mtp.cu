@@ -14,6 +14,7 @@
 #include "q4_rdna23.hpp"
 #include "q4_specmoeoff.hpp"
 #include "q4_halo.hpp"
+#include "q4_r9700_draft.hpp"
 #include "q4_mtp_q4math.hpp"
 #include "ling32_kernels.hpp"
 #include "strata/core/q4_arch_switch.hpp"
@@ -204,6 +205,110 @@ __global__ void __launch_bounds__(128) k_s8f_to_q4g64(const uint8_t* __restrict_
     }
     q4_out[row * (K >> 3) + sb * 32 + lane] = pack;
     if ((lane & 7) == 0) sc_out[row * (K >> 6) + sb * 4 + g] = eff * (static_cast<float>(am) / 7.0f);
+}
+
+// Indexed GPU load-time quantization of file-form S8_K [V, K] -> Q4_G64 [rows, K/8] for arbitrary vocab ID list `id_map`.
+// Used by STRATA_R9700_Q4 to pack BPE prefix (0..32767) + Qwen4 special tokens (151640..151679, 248040..248319) = 33,088 rows (~35.5 MiB)
+// so MTP trunk (28.5 MiB) + draft head (35.5 MiB) = 64.0 MiB fits 100% inside R9700's 64 MB L3 Infinity Cache!
+__global__ void __launch_bounds__(128) k_s8f_to_q4g64_indexed(const uint8_t* __restrict__ W, const int* __restrict__ id_map, int rows, int K, uint32_t* __restrict__ q4_out, float* __restrict__ sc_out) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const size_t sb_idx = static_cast<size_t>(blockIdx.x) * 4 + warp;
+    const int nsb = K >> 8;
+    const size_t total_sb = static_cast<size_t>(rows) * nsb;
+    if (sb_idx >= total_sb) return;
+    const size_t out_row = sb_idx / nsb;
+    const int sb = static_cast<int>(sb_idx % nsb);
+    const size_t src_row = id_map ? static_cast<size_t>(id_map[out_row]) : out_row;
+    const size_t src_sb = src_row * nsb + sb;
+    const int g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
+    const uint8_t* sbp = W + src_sb * 262;
+    const float Dh = __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(sbp)));
+    const float eff = Dh * mtp_div255(sbp[2 + g]);
+    const uintptr_t a = reinterpret_cast<uintptr_t>(sbp + 6 + idx0);
+    const uint32_t* wp = reinterpret_cast<const uint32_t*>(a & ~static_cast<uintptr_t>(3));
+    uint32_t w0, w1;
+    if (a & 2) {
+        const uint32_t t0 = wp[0], t1 = wp[1], t2 = wp[2];
+        w0 = __funnelshift_r(t0, t1, 16);
+        w1 = __funnelshift_r(t1, t2, 16);
+    } else {
+        w0 = wp[0];
+        w1 = wp[1];
+    }
+    int v[8];
+    int am = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        v[j] = static_cast<int>(static_cast<int8_t>((w0 >> (8 * j)) & 0xFFu));
+        v[j + 4] = static_cast<int>(static_cast<int8_t>((w1 >> (8 * j)) & 0xFFu));
+        am = max(am, max(abs(v[j]), abs(v[j + 4])));
+    }
+#pragma unroll
+    for (int off = 4; off >= 1; off >>= 1) am = max(am, __shfl_xor_sync(0xFFFFFFFFu, am, off));
+    const float inv = am > 0 ? 7.0f / static_cast<float>(am) : 0.0f;
+    uint32_t pack = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int qa = max(-7, min(7, __float2int_rn(static_cast<float>(v[j]) * inv)));
+        const int qb = max(-7, min(7, __float2int_rn(static_cast<float>(v[j + 4]) * inv)));
+        pack |= (static_cast<uint32_t>(qa + 8) | (static_cast<uint32_t>(qb + 8) << 4)) << (8 * j);
+    }
+    q4_out[out_row * (K >> 3) + sb * 32 + lane] = pack;
+    if ((lane & 7) == 0) sc_out[out_row * (K >> 6) + sb * 4 + g] = eff * (static_cast<float>(am) / 7.0f);
+}
+
+// Gather winning tree path residuals R_win[i] = R_in[d_win_slots[i]] and refresh tokens ids_out[i] = d_accepted_toks[i]
+// for i < *d_keep (optional tail truncation to last T rows). 100% HIP-Graph safe!
+__global__ void k_gather_tree_R_ids(const float* __restrict__ R_in, const int32_t* __restrict__ d_win_slots,
+                                    const int32_t* __restrict__ d_accepted_toks, const int32_t* __restrict__ d_keep,
+                                    const int32_t* __restrict__ d_p0, int N, int T_out, int HD,
+                                    float* __restrict__ R_out, int32_t* __restrict__ ids_out, int32_t* __restrict__ aux_out) {
+    const int k = max(1, min(N, *d_keep));
+    const int s = (T_out > 0 && k > T_out) ? (k - T_out) : 0;
+    const int rows = (T_out > 0) ? T_out : N;
+    const int i = static_cast<int>(blockIdx.y);
+    if (i >= rows) return;
+    const int idx = s + i;
+    const int slot = (idx < k) ? max(0, min(N - 1, d_win_slots[idx])) : max(0, min(N - 1, d_win_slots[k - 1]));
+    const int hd4 = HD >> 2;
+    const float4* src = reinterpret_cast<const float4*>(R_in + static_cast<size_t>(slot) * HD);
+    float4* dst = reinterpret_cast<float4*>(R_out + static_cast<size_t>(i) * HD);
+    for (int c = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x; c < hd4; c += static_cast<int>(gridDim.x) * blockDim.x) {
+        dst[c] = src[c];
+    }
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        ids_out[i] = (idx < k) ? d_accepted_toks[idx] : 0;
+        if (i == 0 && aux_out) {
+            aux_out[0] = *d_p0 + s;
+            aux_out[1] = k - s;
+        }
+    }
+}
+
+__global__ void k_mtp_tree_pack_rb(const int32_t* __restrict__ d_keep, const int32_t* __restrict__ d_next_anchor,
+                                   const int32_t* __restrict__ d_accepted, const int32_t* __restrict__ d_next_toks,
+                                   const int32_t* __restrict__ d_next_par, const int32_t* __restrict__ d_suf_len,
+                                   const int32_t* __restrict__ d_suf_ctx, const float* __restrict__ d_conf, int K_mtp,
+                                   int32_t* __restrict__ rb) {
+    const int tid = threadIdx.x;
+    if (tid == 0) {
+        rb[0] = *d_keep;
+        rb[1] = *d_next_anchor;
+        rb[50] = d_suf_len ? *d_suf_len : 0;
+        rb[51] = d_suf_ctx ? *d_suf_ctx : 0;
+        float sum = 0.0f;
+        const int kc = max(1, min(8, K_mtp));
+        for (int j = 0; j < kc; ++j) sum += d_conf ? d_conf[j] : 0.5f;
+        const float avg = sum / static_cast<float>(kc);
+        int32_t bits = 0;
+        memcpy(&bits, &avg, 4);
+        rb[52] = bits;
+    }
+    if (tid < 16) {
+        rb[2 + tid]  = d_accepted[tid];
+        rb[18 + tid] = d_next_toks[tid];
+        rb[34 + tid] = d_next_par[tid];
+    }
 }
 
 void quantize_mtp_q4_host(const float* src, int rows, int K, uint32_t* q4_out, float* sc_out) {
@@ -644,7 +749,8 @@ struct Q4Mtp::Impl {
     Q4Cfg c;
     int device = 0;
     int halo = 0;
-    int mtp_bits = 32;          // 32 = stock fp32, 4 = Q4_G64 (~28.5 MiB MALL), 8 = Q8_G64 (~54 MiB)
+    int r9700 = 0;
+    int mtp_bits = 32;          // 32 = stock fp32, 4 = Q4_G64 (~28.5 MiB L3/MALL), 8 = Q8_G64 (~54 MiB)
     // weights (fp32 + optional STRATA_HALO_Q4 quantized MALL arena)
     float* warena = nullptr;
     size_t warena_bytes = 0;
@@ -714,9 +820,13 @@ struct Q4Mtp::Impl {
     int* h_report = nullptr;        // pinned
     gpu::Q8Blk *q8x = nullptr, *q8a = nullptr, *q8tmp = nullptr;   // STRATA_HALO_Q4: Q8_1 routed-expert & trunk/head activations (1..16 rows)
     int q8_max = 0;
-    MtpMat head_q4;                 // STRATA_HALO_Q4: GPU-quantized Q4_G64 draft head from tgt->head[0..head_rows-1]
+    MtpMat head_q4;                 // STRATA_HALO_Q4 / STRATA_R9700_Q4: GPU-quantized Q4_G64 draft head from tgt->head
     uint32_t* head_q4_buf = nullptr;
     float* head_q4_sc = nullptr;
+    int* head_q4_id_map = nullptr;  // optional [head_q4.rows] BPE+special vocab ID map
+    float* d_Rwin = nullptr;        // [16 * hc * D] gathered winning tree residuals for MTP KV refresh
+    float* Rsel0 = nullptr;         // [hc * D] saved post-refresh residual for depth-1 runner-up fork beam expansion
+    int*   d_fork_cont = nullptr;   // [4] depth-2/3 continuation tokens of depth-1 runner-up fork d_dr2[0]
     cudaGraphExec_t gstep[9] = {nullptr}, gref[17] = {nullptr}, gref_t[17] = {nullptr};
     cudaGraphExec_t ground[17] = {nullptr}, ground_t[17] = {nullptr};   // Blackwell 1-graph Zero-Doorbell MTP round (refresh + draft_steps 1..K-1 + pack_report)
     int gstate_ref_t[17] = {0}, gstate_round[17] = {0}, gstate_round_t[17] = {0};
@@ -741,7 +851,7 @@ struct Q4Mtp::Impl {
     }
     void moe_routed(int n) {
         const int P = n * c.top_k;
-        const int grp_min = gpu::rdna23_mtp_on(device) ? 2 : 16;
+        const int grp_min = (gpu::rdna23_mtp_on(device) || r9700) ? 2 : 16;
         if ((n >= grp_min || (n >= 2 && bw::win_group_on(device))) && have_gw) {
             gpu::grouped_route(gw, ridx, P, s);
             gpu::grouped_gu(gw, sec4, d_experts, 0, slab_tab, P, c.top_k, c.D, c.I_moe, xr, gu, s);
@@ -782,10 +892,14 @@ bool Q4Mtp::load(const Q4File& f, int device, std::string& err) {
     I.c = f.cfg();
     I.device = device;
     I.halo = halo_q4_mode(device);
+    I.r9700 = r9700_draft_mode(device);
     I.mtp_bits = 32;
     if (I.halo) {
         const int req = halo_q4_env_sub_int("STRATA_HALO_Q4_MTP_BITS", 8);
         I.mtp_bits = (req == 4) ? 4 : (req == 32 ? 32 : 8);
+    } else if (I.r9700) {
+        const int req = r9700_mtp_bits(device);
+        I.mtp_bits = (req == 8) ? 8 : (req == 32 ? 32 : 4);
     } else if (!I.use_q8_trunk) {
         const bool force_f32 = strata::core::q4_arch_env_on("STRATA_Q4_MTP_F32");
         if (!force_f32 && strata::core::q4_arch_flag("STRATA_Q4_MTP_BF16")) I.mtp_bits = 16;
@@ -1033,9 +1147,15 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
             return false;
         I.q8_max = qm;
     }
-    if (I.halo && halo_q4_env_sub("STRATA_HALO_Q4_MTP_Q8", true)) {
+    if ((I.halo && halo_q4_env_sub("STRATA_HALO_Q4_MTP_Q8", true)) || I.r9700) {
         const size_t max_k = static_cast<size_t>(std::max<int>(c.hcD(), 8192));
         if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.q8tmp), static_cast<size_t>(16) * (max_k / 64) * sizeof(gpu::Q8Blk)), "MTP q8tmp", err)) return false;
+    }
+    if (I.r9700) {
+        if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_Rwin), static_cast<size_t>(16) * HD * sizeof(float)), "MTP d_Rwin", err) ||
+            !cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.Rsel0), static_cast<size_t>(HD) * sizeof(float)), "MTP Rsel0", err) ||
+            !cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_fork_cont), 4 * sizeof(int)), "MTP d_fork_cont", err)) return false;
+        cudaMemset(I.d_fork_cont, 0xFF, 4 * sizeof(int));
     }
     if (!I.h_report && !cu_ok(cudaMallocHost(reinterpret_cast<void**>(&I.h_report), 40 * sizeof(int)), "MTP pinned report", err)) return false;
     if (!target.embed.p) {
@@ -1076,6 +1196,10 @@ void Q4Mtp::destroy() {
     for (int& v : I.gstate_ref) v = 0;
     if (I.head_q4_buf) { cudaFree(I.head_q4_buf); I.head_q4_buf = nullptr; }
     if (I.head_q4_sc) { cudaFree(I.head_q4_sc); I.head_q4_sc = nullptr; }
+    if (I.head_q4_id_map) { cudaFree(I.head_q4_id_map); I.head_q4_id_map = nullptr; }
+    if (I.d_Rwin) { cudaFree(I.d_Rwin); I.d_Rwin = nullptr; }
+    if (I.Rsel0) { cudaFree(I.Rsel0); I.Rsel0 = nullptr; }
+    if (I.d_fork_cont) { cudaFree(I.d_fork_cont); I.d_fork_cont = nullptr; }
     I.head_q4 = MtpMat{};
     if (I.h_report) { cudaFreeHost(I.h_report); I.h_report = nullptr; }
     if (I.screen_buf) { cudaFree(I.screen_buf); I.screen_buf = nullptr; }
@@ -1225,11 +1349,15 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
             } else {
                 gpu::argmax_rows_q4(lg, 1, shortlist_q4.rows, d_tok_out, 2048, s);
             }
-        } else if (halo && head_q4.q4 && head_q4.rows > 0) {
-            // STRATA_HALO_Q4: GPU-quantized Q4_G64 draft head from tgt->head[0..head_q4.rows-1] (2x-4x smaller than S8_K, exact tgt->head distribution, WPR=1 v_dot4)
+        } else if ((halo || r9700) && head_q4.q4 && head_q4.rows > 0) {
+            // STRATA_HALO_Q4 / STRATA_R9700_Q4: L3-resident GPU-quantized Q4_G64 draft head + single-launch Wave32 Top-1/Top-2/conf
             gemv_mtp(head_q4, head_q4.rows, D, xlast, 1, lg, s, q8tmp);
-            if (conf_dst) gpu::top1_prob(lg, head_q4.rows, conf_dst, s);
-            gpu::argmax_rows_q4(lg, 1, head_q4.rows, d_tok_out, 2048, s);
+            if (r9700) {
+                gpu::screen_top2_minp_gate(lg, head_q4_id_map, head_q4.rows, 0.0f, d_tok_out, tok2_dst, conf_dst, nullptr, s);
+            } else {
+                if (conf_dst) gpu::top1_prob(lg, head_q4.rows, conf_dst, s);
+                gpu::argmax_rows_q4(lg, 1, head_q4.rows, d_tok_out, 2048, s);
+            }
         } else if (head_rows > 0 && head_rows < c.V && tgt->head.qp && tgt->head.ep) {
             // draft head over the first head_rows token ids only (the packed S8_K rows are contiguous): the lm_head read is the biggest part of a drafter pass
             gpu::gemv_s8_split(tgt->head.qp, tgt->head.ep, head_rows, tgt->head.cols, xlast, 1, lg, head_rows, s);
@@ -1284,12 +1412,29 @@ void Q4Mtp::set_graphs(bool on) { p_->use_graphs = on; }
 void Q4Mtp::Impl::build_head_q4(int rows) {
     if (head_q4_buf) { cudaFree(head_q4_buf); head_q4_buf = nullptr; }
     if (head_q4_sc) { cudaFree(head_q4_sc); head_q4_sc = nullptr; }
+    if (head_q4_id_map) { cudaFree(head_q4_id_map); head_q4_id_map = nullptr; }
     head_q4 = MtpMat{};
-    if (!halo || !tgt || !tgt->head.p || tgt->head.code != 8 || (tgt->head.cols & 255) != 0) return;
-    if (!halo_q4_env_sub("STRATA_HALO_Q4_MTP_HEAD_Q4", true)) return;
+    const bool want_halo = halo && halo_q4_env_sub("STRATA_HALO_Q4_MTP_HEAD_Q4", true);
+    const bool want_r9700 = r9700 && r9700_mtp_head_q4(device);
+    if ((!want_halo && !want_r9700) || !tgt || !tgt->head.p || tgt->head.code != 8 || (tgt->head.cols & 255) != 0) return;
     int eff = rows > 0 ? std::min<int>(rows, c.V) : c.V;
-    const int ov = halo_q4_env_sub_int("STRATA_HALO_Q4_MTP_VOCAB", 0);
-    if (ov > 0) eff = std::min<int>(ov, c.V);
+    std::vector<int> id_vec;
+    if (want_r9700) {
+        const int req_v = r9700_mtp_vocab(device);
+        const int base_v = (req_v > 0 && req_v < c.V) ? req_v : ((rows > 0 && rows < c.V) ? rows : c.V);
+        if (base_v < c.V && c.V == 248320) {
+            id_vec.reserve(static_cast<size_t>(base_v) + 320);
+            for (int id = 0; id < base_v; ++id) id_vec.push_back(id);
+            for (int id = 151640; id < 151680; ++id) if (id >= base_v) id_vec.push_back(id);
+            for (int id = 248040; id < 248320; ++id) if (id >= base_v) id_vec.push_back(id);
+            eff = static_cast<int>(id_vec.size());
+        } else {
+            eff = std::min<int>(base_v, c.V);
+        }
+    } else {
+        const int ov = halo_q4_env_sub_int("STRATA_HALO_Q4_MTP_VOCAB", 0);
+        if (ov > 0) eff = std::min<int>(ov, c.V);
+    }
     if (eff <= 0 || eff > tgt->head.rows) return;
     const int K = tgt->head.cols;
     const size_t nq = static_cast<size_t>(eff) * static_cast<size_t>(K >> 3);
@@ -1301,14 +1446,32 @@ void Q4Mtp::Impl::build_head_q4(int rows) {
         (void)cudaGetLastError();
         return;
     }
+    if (!id_vec.empty()) {
+        if (cudaMalloc(reinterpret_cast<void**>(&head_q4_id_map), static_cast<size_t>(eff) * sizeof(int)) != cudaSuccess ||
+            cudaMemcpy(head_q4_id_map, id_vec.data(), static_cast<size_t>(eff) * sizeof(int), cudaMemcpyHostToDevice) != cudaSuccess) {
+            cudaFree(head_q4_buf); head_q4_buf = nullptr;
+            cudaFree(head_q4_sc); head_q4_sc = nullptr;
+            if (head_q4_id_map) { cudaFree(head_q4_id_map); head_q4_id_map = nullptr; }
+            (void)cudaGetLastError();
+            return;
+        }
+    }
     const size_t total_sb = static_cast<size_t>(eff) * static_cast<size_t>(K >> 8);
-    k_s8f_to_q4g64<<<static_cast<unsigned>((total_sb + 3) / 4), 128, 0, s>>>(tgt->head.p, eff, K, head_q4_buf, head_q4_sc);
+    if (head_q4_id_map) {
+        k_s8f_to_q4g64_indexed<<<static_cast<unsigned>((total_sb + 3) / 4), 128, 0, s>>>(tgt->head.p, head_q4_id_map, eff, K, head_q4_buf, head_q4_sc);
+    } else {
+        k_s8f_to_q4g64<<<static_cast<unsigned>((total_sb + 3) / 4), 128, 0, s>>>(tgt->head.p, eff, K, head_q4_buf, head_q4_sc);
+    }
     cudaStreamSynchronize(s);
     head_q4.q4 = head_q4_buf;
     head_q4.sc = head_q4_sc;
     head_q4.rows = eff;
     head_q4.cols = K;
     head_q4.bits = 4;
+    if (want_r9700) {
+        std::fprintf(stderr, "q4lite: R9700 MTP Q4_G64 draft head: %d rows (%.1f MiB, %s)\n",
+                     eff, (nq * 4.0 + ns * 4.0) / 1048576.0, head_q4_id_map ? "BPE+specials" : "prefix");
+    }
 }
 
 void Q4Mtp::set_head_rows(int n) {
@@ -1404,7 +1567,9 @@ bool Q4Mtp::spec_prime(int pn, int d1, int* drafts, std::string& err) {
     cudaStream_t s = I.s;
     const int hp[2] = {pn, d1};
     const float one = 1.0f;   // the first draft's confidence is not computed by the eager step that made it
-    if (!cu_ok(cudaMemcpyAsync(I.d_conf, &one, sizeof(float), cudaMemcpyHostToDevice, s), "conf H2D", err)) return false;
+    const int neg1 = -1;
+    if (!cu_ok(cudaMemcpyAsync(I.d_conf, &one, sizeof(float), cudaMemcpyHostToDevice, s), "conf H2D", err) ||
+        !cu_ok(cudaMemcpyAsync(I.d_dr2, &neg1, sizeof(int), cudaMemcpyHostToDevice, s), "dr2 H2D", err)) return false;
     if (!cu_ok(cudaMemcpyAsync(I.d_pn, &hp[0], sizeof(int), cudaMemcpyHostToDevice, s), "pn H2D", err) || !cu_ok(cudaMemcpyAsync(I.d_dr, &hp[1], sizeof(int), cudaMemcpyHostToDevice, s), "d1 H2D", err))
         return false;
     for (int j = 1; j < I.K; ++j)
@@ -1420,7 +1585,7 @@ bool Q4Mtp::Impl::draft_step_body(int j, cudaStream_t st, std::string& err) {
     gpu::scalar_sum(d_pos, d_pn, nullptr, j - 1, st);
     attn_win_set_pos_dev(as, win, d_pos, 0, 1, st);
     const std::function<void(const char*)> nosec = [](const char*) {};
-    conf_dst = (need_conf || halo) ? d_conf + j : nullptr;
+    conf_dst = (need_conf || halo || r9700) ? d_conf + j : nullptr;
     tok2_dst = d_dr2 ? d_dr2 + j : nullptr;
     return body(1, Rsel, d_dr + (j - 1), 1, 0, nullptr, d_dr + j, nosec, err);
 }
@@ -1469,7 +1634,7 @@ bool Q4Mtp::spec_enqueue_wait(const Q4Engine::SpecDev& sd, int N, int* rep, std:
         gpu::build_refresh_ids(sd.ids, sd.am, sd.keep, N, I.d_ids, st);
         attn_win_set_pos_dev(I.as, I.win, sd.p0, 0, N, st);
         const std::function<void(const char*)> nosec = [](const char*) {};
-        I.conf_dst = (I.need_conf || I.halo) ? I.d_conf : nullptr;
+        I.conf_dst = (I.need_conf || I.halo || I.r9700) ? I.d_conf : nullptr;
         I.tok2_dst = I.d_dr2;
         if (!I.body(N, sd.R, I.d_ids, 2, 0, sd.keep, I.d_dr, nosec, err)) return false;
         gpu::scalar_sum(I.d_pn, sd.p0, sd.keep, 0, st);   // the next window starts here
@@ -1481,7 +1646,7 @@ bool Q4Mtp::spec_enqueue_wait(const Q4Engine::SpecDev& sd, int N, int* rep, std:
         gpu::tail_prep(sd.ids, sd.am, sd.keep, sd.R, N, I.tail, HD, sd.p0, I.d_ids, I.d_Rtail, I.d_aux, st);
         attn_win_set_pos_dev(I.as, I.win, I.d_aux, 0, I.tail, st);
         const std::function<void(const char*)> nosec = [](const char*) {};
-        I.conf_dst = (I.need_conf || I.halo) ? I.d_conf : nullptr;
+        I.conf_dst = (I.need_conf || I.halo || I.r9700) ? I.d_conf : nullptr;
         I.tok2_dst = I.d_dr2;
         if (!I.body(I.tail, I.d_Rtail, I.d_ids, 2, 0, I.d_aux + 1, I.d_dr, nosec, err)) return false;
         gpu::scalar_sum(I.d_pn, sd.p0, sd.keep, 0, st);   // the next window starts here
@@ -1505,7 +1670,7 @@ bool Q4Mtp::spec_enqueue_wait(const Q4Engine::SpecDev& sd, int N, int* rep, std:
         cudaGraphExec_t& gr = use_tail ? I.ground_t[N] : I.ground[N];
         int& gst = use_tail ? I.gstate_round_t[N] : I.gstate_round[N];
         if (!I.run_graph(gr, gst, full_round, err)) return false;
-    } else if (I.halo && !profile && I.use_graphs) {
+    } else if ((I.halo || (I.r9700 && r9700_mtp_graph_on(I.device))) && !profile && I.use_graphs) {
         // STRATA_HALO_Q4: fuse refresh + all K-1 draft steps + pack_report into 1 single hipGraph per window size N!
         auto round_body = [&](cudaStream_t st) -> bool {
             if (I.tail > 0 && N > I.tail) {
@@ -1534,6 +1699,54 @@ bool Q4Mtp::spec_enqueue_wait(const Q4Engine::SpecDev& sd, int N, int* rep, std:
     if (!cu_ok(cudaMemcpyAsync(I.h_report, I.d_report, 40 * sizeof(int), cudaMemcpyDeviceToHost, s), "report D2H", err) || !cu_ok(cudaStreamSynchronize(s), "spec round", err)) return false;
     std::memcpy(rep, I.h_report, 40 * sizeof(int));
     return true;
+}
+
+const int*   Q4Mtp::d_drafts() const     { return p_ ? p_->d_dr : nullptr; }
+const int*   Q4Mtp::d_drafts_alt() const { return p_ ? p_->d_dr2 : nullptr; }
+const float* Q4Mtp::d_draft_conf() const { return p_ ? p_->d_conf : nullptr; }
+const int*   Q4Mtp::d_fork0_cont() const { return p_ ? p_->d_fork_cont : nullptr; }
+
+bool Q4Mtp::record_tree_round_dev(const Q4Engine::SpecDev& sd, const gpu::BwTree16Dev& tr, int N, cudaStream_t st, std::string& err) {
+    Impl& I = *p_;
+    if (!I.arena || !I.d_Rwin || N < 2 || N > 16) { err = "MTP tree round: invalid state"; return false; }
+    const cudaStream_t old_s = I.s;
+    I.s = st;
+    const int HD = I.c.hcD();
+    const int use_tail = (I.tail > 0 && N > I.tail) ? I.tail : 0;
+    const int rows = use_tail > 0 ? use_tail : N;
+    const int hd4 = HD >> 2;
+    k_gather_tree_R_ids<<<dim3(static_cast<unsigned>((hd4 + 255) / 256), static_cast<unsigned>(rows)), 256, 0, st>>>(
+        sd.R, tr.d_win_slots, tr.d_accepted_toks, tr.d_keep, sd.p0, N, use_tail, HD, I.d_Rwin, I.d_ids, I.d_aux);
+    attn_win_set_pos_dev(I.as, I.win, use_tail > 0 ? I.d_aux : sd.p0, 0, rows, st);
+    const std::function<void(const char*)> nosec = [](const char*) {};
+    I.conf_dst = I.d_conf;
+    I.tok2_dst = I.d_dr2;
+    bool ok = I.body(rows, I.d_Rwin, I.d_ids, 2, 0, use_tail > 0 ? (I.d_aux + 1) : tr.d_keep, I.d_dr, nosec, err);
+    if (ok) {
+        const bool do_beam = I.Rsel0 && I.d_fork_cont && r9700_draft_env_sub("STRATA_R9700_Q4_MTP_BEAM", true);
+        if (do_beam) {
+            cudaMemcpyAsync(I.Rsel0, I.Rsel, static_cast<size_t>(HD) * sizeof(float), cudaMemcpyDeviceToDevice, st);
+        }
+        gpu::scalar_sum(I.d_pn, sd.p0, tr.d_keep, 0, st);
+        for (int j = 1; j < I.K && ok; ++j) {
+            ok = I.draft_step_body(j, st, err);
+        }
+        // Depth-1 runner-up fork beam continuation (uses ephemeral KV slots pn, pn+1 overwritten next round -> 0 KV pollution!)
+        if (ok && do_beam) {
+            gpu::scalar_sum(I.d_pos, I.d_pn, nullptr, 0, st);
+            attn_win_set_pos_dev(I.as, I.win, I.d_pos, 0, 1, st);
+            I.conf_dst = nullptr;
+            I.tok2_dst = nullptr;
+            ok = I.body(1, I.Rsel0, I.d_dr2, 1, 0, nullptr, I.d_fork_cont, nosec, err);
+            if (ok) {
+                gpu::scalar_sum(I.d_pos, I.d_pn, nullptr, 1, st);
+                attn_win_set_pos_dev(I.as, I.win, I.d_pos, 0, 1, st);
+                ok = I.body(1, I.Rsel, I.d_fork_cont, 1, 0, nullptr, I.d_fork_cont + 1, nosec, err);
+            }
+        }
+    }
+    I.s = old_s;
+    return ok;
 }
 
 // ------------------------------------------------------------------------------------------------ speculative SAMPLING helpers
@@ -1731,6 +1944,133 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
     if (!use_graph && !use_eager) { end = DecodeEnd::NeedPlain; return true; }
     const bool host_src = hd_ != nullptr;
     mtp_.set_need_conf(lk_.mtp_tau > 0.0f);
+    // R9700 Hybrid Tree16 MTP + Confidence Forks + 6-gram GPU SuffixIndex + Adaptive Budget Controller (100% lossless greedy!)
+    if (!host_src && !sampled && use_graph && r9700_mtp_tree_on(eng_.opt.device) && eng_.window_ok(8)) {
+        cudaStream_t st_s = eng_.stream();
+        gpu::BwTree16Dev tr;
+        gpu::BwGpuSuffixIndex suf;
+        int32_t* d_rb = nullptr;
+        int32_t* h_rb = nullptr;
+        struct TreeGuard {
+            gpu::BwTree16Dev& tr;
+            gpu::BwGpuSuffixIndex& suf;
+            int32_t*& d_rb;
+            int32_t*& h_rb;
+            ~TreeGuard() {
+                if (d_rb) cudaFree(d_rb);
+                if (h_rb) cudaFreeHost(h_rb);
+                suf.destroy();
+                tr.destroy();
+            }
+        } tg{tr, suf, d_rb, h_rb};
+
+        const int max_tree_n = eng_.window_ok(16) ? 16 : (eng_.window_ok(12) ? 12 : 8);
+        const bool suf_ok = r9700_suffix_on(eng_.opt.device) && suf.init(eng_.opt.max_ctx, st_s);
+        if (tr.alloc() &&
+            cudaMalloc(reinterpret_cast<void**>(&d_rb), 64 * sizeof(int32_t)) == cudaSuccess &&
+            cudaMallocHost(reinterpret_cast<void**>(&h_rb), 64 * sizeof(int32_t)) == cudaSuccess) {
+            if (suf_ok) {
+                suf.ingest_host(seq.data(), static_cast<int>(seq.size()), st_s);
+                suf.propose_dev_dyn(15, st_s);
+            }
+            const bool adapt_on = r9700_adapt_n_on(eng_.opt.device);
+            R9700AdaptiveBudget adapt;
+            adapt.reset(max_tree_n);
+
+            int cur_N = std::min(max_tree_n, std::max(K + 1, adapt_on ? 12 : max_tree_n));
+            while (cur_N > 2 && !eng_.window_ok(cur_N)) --cur_N;
+            int32_t anchor0 = seq.back();
+            cudaMemcpyAsync(tr.d_next_anchor, &anchor0, sizeof(int32_t), cudaMemcpyHostToDevice, st_s);
+            gpu::bw_tree16_build_mtp_hybrid_dev(
+                tr, cur_N, tr.d_next_anchor,
+                mtp_.d_drafts(), mtp_.d_draft_conf(), mtp_.d_drafts_alt(), K,
+                suf_ok ? suf.d_out_toks : nullptr, suf_ok ? suf.d_out_len : nullptr, suf_ok ? suf.d_out_ctx_len : nullptr, st_s);
+            int32_t h_ids[16] = {}, h_par[16] = {};
+            cudaMemcpyAsync(h_ids, tr.d_tokens, static_cast<size_t>(cur_N) * sizeof(int32_t), cudaMemcpyDeviceToHost, st_s);
+            cudaMemcpyAsync(h_par, tr.d_parent, static_cast<size_t>(cur_N) * sizeof(int32_t), cudaMemcpyDeviceToHost, st_s);
+            if (cudaStreamSynchronize(st_s) != cudaSuccess) { err = "R9700 MTP tree init sync failed"; return false; }
+
+            int built_N = cur_N;
+            while (made < limit) {
+                if (cancelled && cancelled()) { end = DecodeEnd::Cancel; return true; }
+                const int room = std::min<int>(std::min<int>(max_tree_n, limit - made), eng_.opt.max_ctx - eng_.pos());
+                if (room < 2 || !eng_.window_ok(std::min(cur_N, room))) { end = DecodeEnd::NeedPlain; return true; }
+                int run_N = std::min(cur_N, room);
+                while (run_N > 2 && !eng_.window_ok(run_N)) --run_N;
+                if (run_N != built_N) {
+                    gpu::bw_tree16_build_mtp_hybrid_dev(
+                        tr, run_N, tr.d_next_anchor,
+                        mtp_.d_drafts(), mtp_.d_draft_conf(), mtp_.d_drafts_alt(), K,
+                        suf_ok ? suf.d_out_toks : nullptr, suf_ok ? suf.d_out_len : nullptr, suf_ok ? suf.d_out_ctx_len : nullptr, st_s);
+                    cudaMemcpyAsync(h_ids, tr.d_tokens, static_cast<size_t>(run_N) * sizeof(int32_t), cudaMemcpyDeviceToHost, st_s);
+                    cudaMemcpyAsync(h_par, tr.d_parent, static_cast<size_t>(run_N) * sizeof(int32_t), cudaMemcpyDeviceToHost, st_s);
+                    if (cudaStreamSynchronize(st_s) != cudaSuccess) { err = "R9700 MTP tree resize sync failed"; return false; }
+                    built_N = run_N;
+                }
+                const auto t0 = clk::now();
+                auto post_commit = [&](cudaStream_t cs, std::string& perr) -> bool {
+                    if (suf_ok) {
+                        suf.ingest_dev_keep(tr.d_accepted_toks, tr.d_keep, run_N, cs);
+                        suf.propose_dev_dyn(15, cs);
+                    }
+                    if (!mtp_.record_tree_round_dev(eng_.spec_dev(), tr, run_N, cs, perr)) return false;
+                    gpu::bw_tree16_build_mtp_hybrid_dev(
+                        tr, run_N, tr.d_next_anchor,
+                        mtp_.d_drafts(), mtp_.d_draft_conf(), mtp_.d_drafts_alt(), K,
+                        suf_ok ? suf.d_out_toks : nullptr, suf_ok ? suf.d_out_len : nullptr, suf_ok ? suf.d_out_ctx_len : nullptr, cs,
+                        mtp_.d_fork0_cont());
+                    k_mtp_tree_pack_rb<<<1, 64, 0, cs>>>(
+                        tr.d_keep, tr.d_next_anchor, tr.d_accepted_toks, tr.d_tokens, tr.d_parent,
+                        suf_ok ? suf.d_out_len : nullptr, suf_ok ? suf.d_out_ctx_len : nullptr,
+                        mtp_.d_draft_conf(), K, d_rb);
+                    return true;
+                };
+                if (!eng_.spec_launch_tree(tr, run_N, eng_.has_ple() ? h_ids : nullptr, eng_.has_ple() ? h_par : nullptr, post_commit, err, 2)) {
+                    return false;
+                }
+                if (cudaMemcpyAsync(h_rb, d_rb, 64 * sizeof(int32_t), cudaMemcpyDeviceToHost, st_s) != cudaSuccess ||
+                    cudaStreamSynchronize(st_s) != cudaSuccess) {
+                    err = "R9700 MTP tree round D2H failed";
+                    return false;
+                }
+                const int keep = std::max(1, std::min(run_N, static_cast<int>(h_rb[0])));
+                const int32_t* acc = h_rb + 2;
+                eng_.spec_tree_finish(keep, acc);
+                mtp_pos_ = eng_.pos();
+                for (int i = 0; i < run_N; ++i) { h_ids[i] = h_rb[18 + i]; h_par[i] = h_rb[34 + i]; }
+                built_N = run_N;
+
+                const double round_ms = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+                if (adapt_on) {
+                    adapt.observe(run_N, keep, round_ms);
+                    float avg_conf = 0.5f;
+                    std::memcpy(&avg_conf, &h_rb[52], 4);
+                    const int next_room = std::min<int>(std::min<int>(max_tree_n, limit - made - keep), eng_.opt.max_ctx - eng_.pos());
+                    cur_N = adapt.choose_n(eng_.pos(), std::max(2, next_room), h_rb[50], h_rb[51], false, avg_conf);
+                }
+                if (st) {
+                    ++st->rounds;
+                    st->verify_ms += round_ms;
+                    st->tokens += keep;
+                    st->width_sum += run_N;
+                    st->src_rounds[kSrcMtp]++;
+                    st->src_drafted[kSrcMtp] += run_N - 1;
+                    st->src_accepted[kSrcMtp] += keep - 1;
+                }
+                for (int i = 0; i < keep; ++i) seq.push_back(acc[i]);
+                bool stop = false;
+                for (int i = 0; i < keep; ++i) {
+                    if (!stop && made < limit) {
+                        ++made;
+                        if (!emit(acc[i])) stop = true;
+                    }
+                }
+                if (stop) { end = DecodeEnd::Stopped; return true; }
+            }
+            return true;
+        }
+    }
+
     // Blackwell Stage 9: enable BwGpuSuffixIndex for MTP + Suffix hybrid m=12..16 windows when m16n8k32 verify TC is active!
     const bool gpu_suf_on = !host_src && !sampled && bw::tree16_on(eng_.opt.device) && bw::win_tc_on(eng_.opt.device) && eng_.window_ok(12);
     gpu::BwGpuSuffixIndex gpu_suf;
@@ -1986,7 +2326,7 @@ bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, i
     using clk = std::chrono::steady_clock;
     auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
     // K up to 8 with the NVIDIA MTP tree (owner/gpu-rtxpro6000), STRATA_RDNA23 MTP (owner/gpu-rdna23), Halo, or STRATA_Q4_DYN_DRAFT_K; 3 otherwise, as before
-    const int max_k = (bw::mtp_tree_on(eng.opt.device) || gpu::rdna23_mtp_on(eng.opt.device) || eng.halo_mode() != 0 || specmoeoff::dyn_draft_k_on() || specmoeoff::specmoeoff_on()) ? 8 : 3;
+    const int max_k = (bw::mtp_tree_on(eng.opt.device) || gpu::rdna23_mtp_on(eng.opt.device) || eng.halo_mode() != 0 || r9700_draft_on(eng.opt.device) || specmoeoff::dyn_draft_k_on() || specmoeoff::specmoeoff_on()) ? 8 : 3;
     if (P < 1 || K < 1 || K > max_k) { err = "spec: P >= 1 and 1 <= K <= " + std::to_string(max_k); return false; }
     // Blackwell adaptive confidence-gated MTP boost: when user didn't force --spec 1, expand K -> 4
     // with cumulative confidence threshold tau=0.25 (stops early on hard tokens, hits 4-5 tok/rd on confident spans;
@@ -2117,7 +2457,7 @@ bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, i
 bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, const SpecSampling& sp, std::vector<int>& out, SpecStats& st, std::string& err, bool force_host) {
     using clk = std::chrono::steady_clock;
     auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
-    const int max_k = (bw::mtp_tree_on(eng.opt.device) || gpu::rdna23_mtp_on(eng.opt.device) || eng.halo_mode() != 0) ? 8 : 3;
+    const int max_k = (bw::mtp_tree_on(eng.opt.device) || gpu::rdna23_mtp_on(eng.opt.device) || eng.halo_mode() != 0 || r9700_draft_on(eng.opt.device)) ? 8 : 3;
     if (P < 1 || K < 1 || K > max_k) { err = "spec: P >= 1 and 1 <= K <= " + std::to_string(max_k); return false; }
     if (!eng.window_ok(K + 1) && !(gpu::rdna23_mtp_on(eng.opt.device) && eng.eager_spec_ok(K + 1))) { err = "spec sampling needs the window graphs"; return false; }
     st = SpecStats();

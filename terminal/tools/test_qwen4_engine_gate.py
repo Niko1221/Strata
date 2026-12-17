@@ -1,3 +1,4 @@
+# One engine (owner decision 2026-12-14): the standalone strata-q4-lite is AMD's only, so the flag-gate cases of its tiers name hip (a tier on NVIDIA is on the main route).
 """0.2.28 ships with the RELEASED engines (strata-q4-lite 0.1.74 and its `strata` program).  A feature that is new in the engine head is gated on the INSTALLED engine's version
 (qwen4_family.ENGINE_FEATURE_MIN): the released engine gets exactly the 0.2.27 flag set (strata-q4-lite ends a start with exit 2 on a flag it does not know), the same Control
 switches the features on when the feed delivers a newer engine."""
@@ -26,7 +27,7 @@ class ReleasedEngine(unittest.TestCase):
         for version in RELEASED + (None,):
             with on_engine(version):
                 for build in q4.BUILDS:
-                    for backend in ("cuda", "hip"):
+                    for backend in ("hip", "hip"):
                         self.assertEqual(q4.parallel_args(16, build, backend), [], (version, build, backend))
                         self.assertEqual(q4.ram_reserve_args(build, backend, 4096), [], (version, build, backend))
                         self.assertFalse(q4.parallel_offered(build, backend))
@@ -36,7 +37,7 @@ class ReleasedEngine(unittest.TestCase):
         from serve import qwen4_kind
         for version in RELEASED:
             with on_engine(version):
-                cfg = {"model_name": q4.model_key("Compact"), "backend": "cuda",
+                cfg = {"model_name": q4.model_key("Compact"), "backend": "hip",
                        "args": ["--model", "m.strata", "--parallel", "8", "--ram-reserve-mib", "4096", "--max-ctx", "131072"]}
                 out = qwen4_kind.strata_engine_args(cfg, announce=False)
                 for flag in NEW_FLAGS:
@@ -101,7 +102,7 @@ class FourPartVersions(unittest.TestCase):
             for quant in q4.METAL_NEW_ENGINE_QUANTS:
                 self.assertIn(quant, q4.offered_builds("metal"))
             for build in q4.BUILDS:
-                for backend in ("cuda", "hip"):
+                for backend in ("hip", "hip"):
                     self.assertEqual(q4.parallel_args(8, build, backend), [])
                     self.assertEqual(q4.ram_reserve_args(build, backend, 4096), [])
             self.assertEqual(qwen4_fit.max_context_for("Compact"), 524288)
@@ -121,35 +122,35 @@ class FourPartVersions(unittest.TestCase):
 class NewEngine(unittest.TestCase):
     def test_the_features_switch_on_by_the_version(self):
         with on_engine(NEW):
-            self.assertTrue(q4.parallel_offered("Compact", "cuda"))
-            self.assertEqual(q4.parallel_args(4, "Compact", "cuda"), ["--parallel", "4"])
-            self.assertEqual(q4.ram_reserve_args("Compact", "cuda", 4096), ["--ram-reserve-mib", "4096"])
+            self.assertTrue(q4.parallel_offered("Compact", "hip"))
+            self.assertEqual(q4.parallel_args(4, "Compact", "hip"), ["--parallel", "4"])
+            self.assertEqual(q4.ram_reserve_args("Compact", "hip", 4096), ["--ram-reserve-mib", "4096"])
             self.assertEqual(qwen4_fit.max_context_for("Compact"), 1048576)
             for quant in q4.METAL_NEW_ENGINE_QUANTS:
                 self.assertIn(quant, q4.offered_builds("metal"))
         with on_engine("0.2.0"):
             self.assertTrue(q4.engine_has("parallel"))
 
-    def test_the_default_start_gets_the_measured_slots_only_with_the_new_engine(self):
+    def test_an_explicit_number_gets_slots_only_with_the_new_engine(self):          # (the fitted default N0 belonged to q4-lite on NVIDIA; AMD is not measured: one request unless asked)
         from serve import qwen4_kind
-        cfg = {"model_name": q4.model_key("Compact"), "backend": "cuda", "args": q4.engine_args("/m/Qwen4-Compact.strata", ple="/m/ple.gguf", ctx=32768, device=0, backend="cuda")}
+        cfg = {"model_name": q4.model_key("Compact"), "backend": "hip", "parallel": 4, "args": q4.engine_args("/m/Qwen4-Compact.strata", ple="/m/ple.gguf", ctx=32768, device=0, backend="hip")}
         with mock.patch.object(q4, "card_vram_gib", lambda device=None, *, models=None: 24.0):
             with on_engine("0.1.74"):
                 self.assertNotIn("--parallel", qwen4_kind.strata_engine_args(cfg, announce=False))     # REL's real start: "unknown option --parallel" on the released engine
             with on_engine(NEW):
                 out = qwen4_kind.strata_engine_args(cfg, announce=False)
-                self.assertEqual(out[out.index("--parallel") + 1], "16")                                # Compact on a 24 GB card at 32K: the cap
+                self.assertEqual(out[out.index("--parallel") + 1], "4")
 
     def test_gguf_builds_and_the_mac_never_take_the_standalone_flags(self):
         with on_engine(NEW):
-            self.assertEqual(q4.parallel_args(4, "UD-Q4_K_XL", "cuda"), [])
+            self.assertEqual(q4.parallel_args(4, "UD-Q4_K_XL", "hip"), [])
             self.assertEqual(q4.parallel_args(4, "Compact", "metal"), [])
-            self.assertEqual(q4.ram_reserve_args("UD-Q4_K_XL", "cuda", 4096), [])
+            self.assertEqual(q4.ram_reserve_args("UD-Q4_K_XL", "hip", 4096), [])
 
     def test_a_table_flag_still_turns_a_feature_on_for_a_development_engine(self):
         with on_engine("0.1.74"), mock.patch.dict(q4.STRATA_BUILD_FLAG_READY, {"parallel": True, "ram_reserve": True}):
-            self.assertEqual(q4.parallel_args(4, "Compact", "cuda"), ["--parallel", "4"])
-            self.assertEqual(q4.ram_reserve_args("Compact", "cuda", 4096), ["--ram-reserve-mib", "4096"])
+            self.assertEqual(q4.parallel_args(4, "Compact", "hip"), ["--parallel", "4"])
+            self.assertEqual(q4.ram_reserve_args("Compact", "hip", 4096), ["--ram-reserve-mib", "4096"])
 
     def test_the_tables_are_off_for_the_released_engines(self):
         self.assertFalse(q4.STRATA_BUILD_FLAG_READY["parallel"])
