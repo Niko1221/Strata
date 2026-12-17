@@ -145,6 +145,10 @@ STRATA_TIERS_ON = {"nvidia": (), "b70": (), "r9700": ()}
 SLOT_CAP_SMALL = 32
 SLOT_CAP_BIG = 64
 SLOT_CAP_BIG_MIB = 30 * 1024       # "32 GB or more": a 32 GB card reports 31.2 - 32 GiB; a 24 GB one 24 GiB
+#: 0.2.34 X5 (coordinator 2026-12-17): the B70 default runs at most this many requests together.  KQP-DEF-GATE tested N=16 with KQP on (+53%, clean);
+#: N=64 never completed (private memory 50.5 GB on the 33.8 GB box, 1 GB of RAM left in both rounds), so only the tested 16 is the default's cap
+#: (min(slot_cap, B70_SLOT_CAP)); a person's own STRATA_KQP_B70 keeps its own rule.  NVIDIA and R9700 are unchanged.
+B70_SLOT_CAP = 16
 
 DEFAULT_NOTE = ("{what} runs the wide-window kernels for parallel chats by default ({names}; the exact mode); set {first}=0 in the run config's env "
                 "(or the environment) to turn it off")
@@ -382,7 +386,10 @@ def _decide(cfg: dict, env, args, cards, vram_mib, window, fix=_READ, classes=Tr
         if not found or any(str(c.get("arch") or "") != R9700_ARCH or int(c.get("mib") or 0) < R9700_MIN_MIB for c in found):
             return None
         mib = min(int(c["mib"]) for c in found)
-    return Decision(family=family, env=dict(FAMILY_ENV[family]), slot_cap=slot_cap(mib), vram_mib=mib, card=card_name)
+    cap = slot_cap(mib)
+    if family == "b70":
+        cap = min(cap, B70_SLOT_CAP)                         # only the tested count (B70_SLOT_CAP)
+    return Decision(family=family, env=dict(FAMILY_ENV[family]), slot_cap=cap, vram_mib=mib, card=card_name)
 
 
 def parallel_on(cfg: dict | None, args=None, env: dict | None = None) -> bool:

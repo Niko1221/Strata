@@ -262,13 +262,13 @@ class TestParallelArgs(CleanEnv):
         small_b70 = {"arch": "bmg-g31", "mib": 24576, "name": "Intel Arc Pro B70 (24 GB, a test card)"}
         with mock.patch.object(kd, "on_windows", return_value=True), mock.patch.object(kd, "B70_DEFAULT_ON", True), pc([small_b70]):
             got, said = self.run_parallel(cfg_for("sycl", parallel=48))
-            self.assertEqual(got, ["--batch", "32"])
+            self.assertEqual(got, ["--batch", "16"])                             # the B70 cap (16) is below the 24 GB VRAM guard (32)
             self.assertEqual(said.count("\n"), 1)
             self.assertIn('"parallel": 48', said)
             self.assertIn("24 GB", said)
-            self.assertIn("at most 32", said)
-            got, said = self.run_parallel(cfg_for("sycl", parallel=32))
-            self.assertEqual((got, said), (["--batch", "32"], ""))
+            self.assertIn("at most 16", said)
+            got, said = self.run_parallel(cfg_for("sycl", parallel=16))
+            self.assertEqual((got, said), (["--batch", "16"], ""))
         with mock.patch.object(kd, "R9700_DEFAULT_ON", True), pc([R9700], window=64):
             got, said = self.run_parallel(cfg_for("hip", parallel=48))
             self.assertEqual((got, said), (["--batch", "48"], ""))
@@ -424,7 +424,7 @@ class TestIntelB70(CleanEnv):
         self.assertEqual(d.family, "b70")
         self.assertEqual(d.env, {"STRATA_KQP_B70": "1"})
         self.assertNotIn("STRATA_KQP_B70_BURST_ADMIT", d.env)             # the burst admission is never set here
-        self.assertEqual(d.slot_cap, 64)
+        self.assertEqual(d.slot_cap, 16)                                  # 0.2.34 X5: the B70 cap (B70_SLOT_CAP; a 32 GB card would get 64 from slot_cap)
         env = {}
         with pc([B70]), contextlib.redirect_stdout(io.StringIO()):
             kd.with_kqp_default_env(self.cfg(), self.cfg()["args"], env)
@@ -485,7 +485,43 @@ class TestB70X5(CleanEnv):
             with pc([B70], 128, fix=None), contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(engines.parallel_args(cfg_for("sycl", parallel=48), []), ["--batch", "48"])     # unmarked: the old path
             with pc([B70], 128), contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(engines.parallel_args(cfg_for("sycl", parallel=48), []), ["--batch", "48"])     # marked, 32 GB card: cap 64
+                self.assertEqual(engines.parallel_args(cfg_for("sycl", parallel=48), []), ["--batch", "16"])     # marked: the B70 cap of 16 (B70_SLOT_CAP)
+
+    def test_the_b70_default_runs_at_most_16(self):
+        # 0.2.34 X5: only N=16 was tested with the B70 default on (N=64 ran the 33.8 GB box out of RAM); parallel 8 / 16 / 32 / 64 -> 8 / 16 / 16 / 16, one line above 16
+        self.assertEqual(kd.B70_SLOT_CAP, 16)
+        with mock.patch.object(kd, "on_windows", return_value=True):
+            for n, want in ((8, 8), (16, 16), (32, 16), (64, 16)):
+                cfg = cfg_for("sycl", parallel=n)
+                with pc([B70], 128), mock.patch.object(kd, "verify_max_t", return_value=128):
+                    plan = engines.parallel_plan(cfg, [], n)
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        out = engines.parallel_args(cfg, [])
+                    from strata_cli.launch import settings as S
+                    planned = S.qwen4_planned_slots("GSQ-RCO-Q4_K_S", "sycl", n)
+                self.assertEqual(plan[:2], (want, want), n)
+                self.assertEqual(out, ["--batch", str(want)], n)
+                self.assertEqual(planned, want, n)                                       # the Terminal's notice: the same number
+                said = buf.getvalue().strip()
+                if n > 16:
+                    self.assertEqual(said, "[strata] " + kd.CAP_NOTE.format(n=n, gb=B70["mib"] / 1024.0, cap=16), n)
+                    self.assertEqual(plan[2], said, n)
+                else:
+                    self.assertEqual((said, plan[2]), ("", ""), n)
+            # the person's own switch: the B70 cap does not apply (their 64)
+            with pc([B70], 128), mock.patch.object(kd, "verify_max_t", return_value=128), mock.patch.dict(os.environ, {"STRATA_KQP_B70": "1", "STRATA_KQP_PARALLEL": "1"}), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(engines.parallel_args(cfg_for("sycl", parallel=64), []), ["--batch", "64"])
+
+    def test_nvidia_and_r9700_caps_are_unchanged(self):
+        self.assertEqual((kd.slot_cap(RTX3090["mib"]), kd.slot_cap(A6000["mib"]), kd.slot_cap(RTX5090["mib"])), (32, 64, 64))
+        self.assertEqual(decide(cfg_cuda(parallel=64), cards=[RTX3090], window=128).slot_cap, 32)
+        self.assertEqual(decide(cfg_cuda(parallel=64), cards=[A6000], window=128).slot_cap, 64)
+        with mock.patch.object(kd, "R9700_DEFAULT_ON", True):
+            d = decide(cfg_for("hip", parallel=64), cards=[R9700], window=64)
+            self.assertIsNotNone(d)
+            self.assertEqual(d.slot_cap, kd.slot_cap(R9700["mib"]))
 
 
 class TestR9700X5(CleanEnv):
