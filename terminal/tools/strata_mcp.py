@@ -3629,7 +3629,7 @@ class Tools:
             else:
                 found_base, found_rem = s.models_base_found(s.setup_module(), family, model, md, families[family], target)
                 if found_base is not None and found_rem is not None:
-                    md = {**md, "download_gb": found_rem}
+                    md = {**md, "download_gb": found_rem if vision != "no" else 0.0}      # (found_rem counts the picture reader the files are missing; with pictures off nothing is left)
         qwen4_base = found_base
         partly = (have_dir.is_dir() and any(have_dir.glob("*.gguf*"))) or bool(gguf_dir) \
             or (ready_dir is not None and ready_dir.is_dir() and any(ready_dir.glob("*.gguf*")))   # a local folder: nothing to download
