@@ -6,6 +6,7 @@
 //   native_expert_i8_floor_gated                           false: no P100 class rule without the kernels
 //   native_expert_i8_scratch_bytes                         the size formula of iq_kernels.cu (keep in step)
 //   native_expert_i8                                       stops the engine with its name, like stubs.cpp, if it is ever reached
+//   native_i8_dense_down                                   the same (MtpDrafter::prefill_wide declines on Metal before it calls it)
 
 #include <cstddef>
 #include <cstdint>
@@ -27,6 +28,10 @@ size_t native_expert_i8_scratch_bytes(int64_t cap_entries, int64_t cap_groups, i
 }
 void native_expert_i8_quantize(const float*, int64_t, int64_t, void*, void*) {
     strata::metal_engine::missing("strata::kernels::native_expert_i8_quantize");
+}
+void native_i8_dense_down(int, int64_t, int64_t, int, const unsigned long long*, const int32_t*, const int32_t*, const int32_t*, int64_t, const void*,
+                          int32_t*, float*, void*) {
+    strata::metal_engine::missing("strata::kernels::native_i8_dense_down");
 }
 bool native_expert_i8_put_record(void*, const void*, size_t, void*) {
     strata::metal_engine::missing("strata::kernels::native_expert_i8_put_record");
