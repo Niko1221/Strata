@@ -237,10 +237,10 @@ class Config(unittest.TestCase):
 
     def test_apply_choices_uses_ctx_and_the_vision_flag(self):
         cfg = R.apply_choices(BASE, S.LaunchSettings(family=FAM, context=65536, vision="off"))
-        self.assertEqual(value(cfg["args"], "--max-ctx"), "65536")                  # a .strata build: the standalone engine's own flag
+        self.assertEqual(value(cfg["args"], "--max-context"), "65536")              # 0.2.34: every Qwen4 build runs on the main engine, which takes --max-context and exits 2 on --max-ctx (QA0234 GHV-N-9766)
         self.assertEqual(value(cfg["args"], "--kv"), "int8")                         # the engine's own default is fp16: int8 is passed on both engines
         self.assertNotIn("--vision", cfg["args"])
-        self.assertNotIn("--max-context", cfg["args"])
+        self.assertNotIn("--max-ctx", cfg["args"])
 
     def test_other_families_ignore_the_qwen4_choices(self):
         base = {"exe": "component:strata-hy4", "arch": "hy4flash", "model_name": "hy4-flash-sq-64", "port": 8095, "drafting": "off", "args": ["--native", "a.strata"]}
@@ -674,7 +674,7 @@ class Quants(unittest.TestCase):
                 base = {**BASE, "model_name": F.model_key(b), "args": ["--native", str(model), "--ctx", "32768"]}
                 for ctx in (524288, 1048576):                   # one maximum per source: the .strata tiers stop at 512K with the released engines (qwen4_fit.max_context_for)
                     chosen = S.LaunchSettings(family=FAM, model=b, port=8123, context=ctx, loop="on")
-                    self.assertEqual(value(R.apply_choices(base, chosen)["args"], "--max-ctx"), str(min(ctx, qwen4_fit.max_context_for(b))), b)
+                    self.assertEqual(value(R.apply_choices(base, chosen)["args"], "--max-context"), str(min(ctx, qwen4_fit.max_context_for(b))), b)
                     cfg = R.derive_config(base, chosen, bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
                     self.assertEqual(cfg[F.LOOP_CONFIG_KEY], str(td / F.LOOP_FILE), b)
 

@@ -1431,6 +1431,16 @@ def done(path: Path) -> bool:
     return mark_text(path) is not None
 
 
+def unmark(path: Path) -> None:
+    """Take the finish mark of `path` away (beside it and the kept one), so the step is done again."""
+    for m in (path.with_name(path.name + ".done"), _kept_mark(path)):
+        try:
+            if m is not None:
+                m.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def mark(path: Path, text=""):
     """Write the finish mark.  A folder that cannot be written (--gguf-dir on a read-only share, #570, a read-only model disk) keeps the mark
     in Strata's own folder instead (marks/), so a 110 GB Engram is hashed once, not on every launch; only when that cannot be written either
@@ -10301,7 +10311,14 @@ def shape_engine_fetch(a):
         lines.append(str(m))
         say("  " + m)
 
-    exe = shape_engine.ensure(shape, source, emit=emit, title=title)
+    hardware = None
+    chosen = getattr(a, "gpu", None)
+    if chosen is not None and str(chosen).strip().isdigit():
+        # `--gpu N` names the card the model runs on: on a PC with AMD cards of different families the engine package is the one for THAT card (the package choice follows HIP_VISIBLE_DEVICES, which
+        # the install did not set: `--gpu 1` on a 7900 XT + 6700 XT fetched the RX 7000 package, QA0234 QA34-AMD-d). Only the choice of the package reads it; nothing else in this process changes.
+        from strata_control import updater
+        hardware = updater.detect_hardware({**os.environ, "HIP_VISIBLE_DEVICES": str(int(chosen))})
+    exe = shape_engine.ensure(shape, source, emit=emit, title=title, hardware=hardware)
     if exe is None:
         if os.environ.get("STRATA_ALLOW_NO_ENGINE") == "1":
             warn(shape_engine.WORDS["setup_skip"].format(model=name))
@@ -11708,9 +11725,12 @@ def qwen4_offered(a=None) -> bool:
 def qwen4_have(a, dst: Path) -> bool:
     if not dst.is_file():
         return False
+    pin = qwen4_family.FILES.get(dst.name)
+    if done(dst) and not getattr(a, "gguf_dir", None) and pin and not qwen4_family.size_matches(dst.name, dst.stat().st_size):
+        unmark(dst)                                          # a finish mark does not outlive a wrong size: the file was cut short or replaced after it was checked (QA0234 AMD-c: a truncated Vision.strata kept "already downloaded")
+        return False
     if done(dst) or bool(getattr(a, "gguf_dir", None)):
         return True
-    pin = qwen4_family.FILES.get(dst.name)
     return bool(pin and qwen4_family.size_matches(dst.name, dst.stat().st_size) and not dst.with_name(dst.name + ".part").exists())       # the earlier v2 file of a tier is an install too
 
 
@@ -12904,8 +12924,39 @@ def qwen4_card_keys(a, gpu) -> dict:
         rcards = getattr(a, "_roles_cards", None) or [gpu]
         return {**GR.mirror(GR.parse_saved(a._roles) or a._roles, rcards), "gpus_asked": True}
     if (gpu or {}).get("count", 1) > 1 or getattr(a, "gpu", None) is not None:
+        if not getattr(a, "_card_named", getattr(a, "gpu", None) is not None):
+            picked = qwen4_hip_card_for_package(gpu)
+            if picked is not None:
+                return picked
         return {"gpu": gpu["index"], "gpus_asked": True}
     return {}
+
+
+def qwen4_hip_card_for_package(gpu) -> dict | None:
+    """QA0234 (boxia G2, QA34-AMD-e): no card was named and the PC has AMD cards of different families (a 7900 XT as GPU 0 beside a 6700 XT): the main card (GPU 0) may be one the installed engine
+    package was not built for, and writing "gpu": 0 here made every later start fail ("not an architecture this engine was compiled for") and hid it from the start-time repair (which only fills a
+    MISSING key). The same rule as serve/hip_card_repair.decide: GPU 0 is covered -> None (the usual key); exactly one other card is -> that card, kept as chosen by the start; none or several -> {}
+    (no key: the start says what to do, with --gpu N). Anything unreadable -> None (as before)."""
+    if not str((gpu or {}).get("arch") or "").startswith("gfx"):
+        return None                                      # an NVIDIA / Intel / Apple card: never judged here (a PC with an NVIDIA card beside AMD cards writes the usual key)
+    try:
+        from serve import hip_card_repair as H
+        from strata_control import shape_engine
+        cards = H.card_archs()
+        found = shape_engine.find(qwen4_family.SHAPE, full=False)
+        built = [str(x) for x in (found.archs or ())]
+        if not cards or len(cards) < 2 or not built:
+            return None
+        main = int((gpu or {}).get("index", 0))
+        if cards.get(main) in built or main not in cards:
+            return None
+        match = [i for i in sorted(cards) if i != main and cards[i] in built]
+        if len(match) == 1:
+            say(f"  GPU {main} ({cards[main]}) is not a card this engine package was built for ({', '.join(built)}); this model uses GPU {match[0]} ({cards[match[0]]}).")
+            return {"gpu": match[0], "gpus_asked": True, "gpus_by": "start"}
+        return {}
+    except Exception:                                    # noqa: BLE001 - cannot tell: the usual key
+        return None
 
 
 def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *, model, ctx, tag, folder, own, backend, vram_gib, ram_gib, unified, vision, mtp_mode, effort, loop_on, ple_asked, kv=None):
@@ -13198,7 +13249,17 @@ def qwen4_optional(a, name: str, folder: Path, own: bool, model: Path | None, ex
     warning) when it is nowhere and cannot be fetched: a missing optional file never stops the install."""
     found = qwen4_family.find_file(name, model, [folder, *extra_dirs])
     if found is not None and (own or qwen4_have(a, found)):
-        return found
+        if own:
+            return found
+        # Strata's own copy: the pinned size is not enough, the SHA-256 is checked once (a finish mark that holds it makes this free). A damaged copy (QA0234 QA34-MAC-05: Vision.strata with one byte
+        # changed, its mark gone, installed in 6 s and was converted) is deleted by verify_sha256 and downloaded again below.
+        try:
+            with fail_carries_on():
+                qwen4_verify(found, name, False)
+            return found
+        except SystemExit:
+            if found.exists():                               # verify_sha256 deletes a wrong file; if it could not, it is not used
+                return None
     if own:
         warn(f"{name} is not beside your file: going on without {what or name} (put it in {folder} to use it)")
         return None
@@ -13316,6 +13377,25 @@ def qwen4_metal_tool(key: str, what: str) -> Path:
     if not p.is_file():
         fail(f"the tool that {what} ({rel}) is not in this Strata, so the Mac install of the Qwen4-35B-A3B builds cannot go on", "update Strata and run this again")
     return p
+
+
+PLE_HEADER_KEYS = ("qwen4exp.ple.head_offsets", "qwen4exp.ple.head_vocab_sizes", "qwen4exp.ple.layer_multipliers")
+
+
+def qwen4_ple_header_check(ple: Path, scan_bytes: int = 64 << 20) -> None:
+    """Stop in plain words, before the conversion runs, when the PLE table file is not Strata's: a third-party GGUF has no `qwen4exp.ple.*` keys and the converter ended with a Python traceback
+    and "command failed (exit 1)" (QA0234 GHV-N-10023). The keys sit in the GGUF header, in front of the tensors, as length-prefixed names: they are looked for in the first `scan_bytes` of the file."""
+    try:
+        with open(ple, "rb") as f:
+            head = f.read(scan_bytes)
+    except OSError:
+        return                                            # a file that cannot be read is reported by the conversion itself
+    if head[:4] != b"GGUF":
+        return                                            # not a GGUF at all (a cut or odd file): the conversion names that itself
+    missing = [k for k in PLE_HEADER_KEYS if k.encode("ascii") not in head]
+    if missing:
+        fail(f"{Path(ple).name} is not Strata's n-gram (PLE) table: its header has no {', '.join(m.split('.', 1)[1] for m in missing[:3])} entries, so the model cannot be prepared with it",
+             "delete it (or move it away) and run setup again: it downloads the official Qwen4-35B-A3B-PLE-Q4.gguf (Qwen4-35B-A3B-PLE-Q8_0.gguf for --ple q8)")
 
 
 def qwen4_fresh(out: Path, *inputs) -> bool:
@@ -13442,6 +13522,7 @@ def qwen4_metal_prepare(paths: dict, strata: Path, ple: Path, tok: dict, mtp_str
     qwen4_family.build_hf_dir(tok, paths["hf"])
     gguf = paths["gguf"]
     if not qwen4_fresh(gguf, strata, ple):
+        qwen4_ple_header_check(ple)
         say("  Converting the model for the Mac engine (about 30 seconds, one time) ...")
         run([sys.executable, str(qwen4_metal_tool("to_gguf", "converts the model")), "--strata", str(strata), "--hf-dir", str(paths["hf"]), "--ple-gguf", str(ple), "--out", str(gguf)])
     pack, mark = paths["pack"], paths["pack"] / ".strata-pack-fixed"
@@ -13615,9 +13696,14 @@ def qwen4_main_vision(paths: dict, vision_strata: Path | None) -> bool:
         if not qwen4_fresh(paths["mmproj"], vision_strata):
             paths["vision_dir"].mkdir(parents=True, exist_ok=True)
             say("  Converting the picture reader ...")
-            run([sys.executable, str(tool), "--strata", str(vision_strata), "--out", str(paths["mmproj"])])
+            with fail_carries_on():                    # the [X] line is said, no "Setup stopped": setup goes on without pictures
+                run([sys.executable, str(tool), "--strata", str(vision_strata), "--out", str(paths["mmproj"])])
     except (SystemExit, subprocess.SubprocessError, OSError) as e:
-        warn(f"the picture reader could not be prepared ({e}): pictures are off for this build")
+        if isinstance(e, SystemExit):                  # the converter could not read the file: its finish mark is no longer believed, so the next run checks it against the pin and downloads it again
+            unmark(vision_strata)
+            warn(f"the picture reader could not be prepared: {vision_strata.name} looks damaged. Run setup again: it is checked and downloaded again. Pictures are off until then")
+        else:
+            warn(f"the picture reader could not be prepared ({e}): pictures are off for this build")
         return False
     return paths["mmproj"].is_file()
 
@@ -13625,7 +13711,51 @@ def qwen4_main_vision(paths: dict, vision_strata: Path | None) -> bool:
 def qwen4_main_gguf_current(gguf: Path, strata: Path, ple: Path) -> bool:
     """Is the converted dense GGUF of a tier on the main route made from THIS .strata file (its size and a digest of its ends, prepared_files.current: not the order of two file times) and not older than the PLE table?
     A conversion of another .strata (v2 -> v3, a file put back by hand with an old time) is never taken for current."""
-    return prepared_files.current(gguf, strata, "qwen4_main_gguf") and qwen4_fresh(gguf, ple)
+    return (prepared_files.current(gguf, strata, "qwen4_main_gguf") and qwen4_fresh(gguf, ple)
+            and qwen4_gguf_names_this_strata(gguf, strata))
+
+
+def gguf_strata_experts_path(gguf: Path, scan_bytes: int = 192 << 20) -> str | None:
+    """The path the converted dense GGUF names for its experts (`qwen4exp.strata_experts`, the .strata it was made from): read from the GGUF header, which holds it as a length-prefixed string after the
+    key. None when the key is not found (an older conversion, a file that cannot be read): nothing is judged then."""
+    key = b"qwen4exp.strata_experts"
+    try:
+        with open(gguf, "rb") as f:
+            head = b""
+            read = 0
+            while read < scan_bytes:
+                chunk = f.read(8 << 20)
+                if not chunk:
+                    return None
+                head += chunk
+                read += len(chunk)
+                at = head.find(key)
+                if at >= 0:
+                    p = at + len(key)
+                    if len(head) < p + 12 + 4096:
+                        head += f.read(8192)
+                    vtype = int.from_bytes(head[p:p + 4], "little")
+                    n = int.from_bytes(head[p + 4:p + 12], "little")
+                    if vtype != 8 or not 0 < n < 8192:
+                        return None
+                    return head[p + 12:p + 12 + n].decode("utf-8", "replace")
+                head = head[-len(key):]
+    except OSError:
+        return None
+    return None
+
+
+def qwen4_gguf_names_this_strata(gguf: Path, strata: Path) -> bool:
+    """The converted dense GGUF and the engine pack name the .strata by ABSOLUTE path. When the models folder moves (a copy to another drive, the folder chosen in Settings, hard links in a new folder) the
+    prepared files still point at the old place and the engine fails with "Failed to open .strata file" (QA0234 QA-WIN-NV). A GGUF that names another path than the .strata used now is made again
+    (30 seconds, no download), also when the old file still exists: the engine would read that one. Unreadable or no key: judged current, as before."""
+    named = gguf_strata_experts_path(gguf)
+    if not named:
+        return True
+    try:
+        return os.path.normcase(os.path.abspath(named)) == os.path.normcase(os.path.abspath(str(strata)))
+    except (OSError, ValueError):
+        return True
 
 
 def qwen4_main_prepare(
@@ -13669,6 +13799,7 @@ def qwen4_main_prepare(
     qwen4_family.build_hf_dir(tok, paths["hf"])
 
     if not qwen4_main_gguf_current(gguf, strata, ple):
+        qwen4_ple_header_check(ple)
         say("  Converting the model for the main engine (about 30 seconds, one time) ...")
         conv_env = {**os.environ, "Q4S_ROT": "0"}
         paths["profile"].unlink(missing_ok=True)                 # the expert profile is read from the .strata too: made again with the new conversion (never one of another file)
@@ -16005,6 +16136,9 @@ def main() -> int:
                     a.gpu = a.gpu if a.gpu is not None else ch.get("gpu")
                 a.yes = True
     global GPU_PICK, OLD_GPUS
+    # was a card named (by the person, or by the earlier copy's config just above)?  The card step below fills a.gpu with the main card on any PC with more than one card, so by the time the config keys
+    # are written a.gpu is set either way: qwen4_card_keys asks the engine package only when NOBODY named a card (QA0234 QA34-AMD-e, LITE-OUT's review)
+    a._card_named = a.gpu is not None or bool(a.gpus) or bool(getattr(a, "_roles", None))
     # starting an installed model: --gpus 0,2 (or all) saves those cards for it and starts on them (it used to start
     # on the first one alone unless given with --setup), --gpu N runs this start on one card; neither: the saved
     # choice, and asked once when the PC has cards that could share the model

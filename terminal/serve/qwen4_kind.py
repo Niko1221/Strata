@@ -30,6 +30,7 @@ MISSING_MTP_NOTE = "the draft layer is not complete on this computer (a file is 
 MAC_NO_DRAFT_NOTE = "Drafting is not available for this build on a Mac yet; the model runs without it."
 MISSING_MMPROJ_NOTE = "the picture reader's file is missing, so the model runs without picture reading; turn Read pictures on to download it again"
 MISSING_REQUIRED_NOTE = "a prepared file ({}) is missing: the model cannot start until it is prepared again (Load the model from the Models page, or run `strata install --model <build>`)"
+STALE_MAX_CTX_FLAG = "--max-ctx"                            # strata-q4-lite's spelling of the context; the main `strata` takes `--max-context`
 STALE_VRAM_RESERVE_FLAG = "--vram-reserve"                  # strata-q4-lite's spelling; the main `strata` takes `--vram-reserve-mib` only
 STALE_VRAM_RESERVE_NOTE = ("--vram-reserve (the earlier engine's video-memory reserve) is left out: this engine does not take it. "
                            "To keep video memory free for other programs, set vram-reserve-mib (strata launch --set vram-reserve-mib=2048).")
@@ -289,6 +290,27 @@ def auto_plain_cfg(cfg: dict, announce: bool = True) -> dict:
     return {**cfg, "mtp": False, "drafting": "off", qwen4_family.MTP_MODE_KEY: "off"}
 
 
+def amd_main_cpu_reader(cfg: dict, announce: bool = False) -> dict:
+    """AMD (hip), 0.2.34 X3: a saved Qwen4 `.strata` tier on the main `strata` route whose "vision" section asks for the GPU reader ("gpu": true) reads on the CPU
+    (qwen4_family.MAIN_ROUTE_CPU_READER): "gpu" false and the CPU `strata-vision` (cpu_reader_of; a "cpu_exe" setup wrote is dropped).  Before, the plain
+    `strata-vision --gpu` failed at every start ("no GPU backend for the own tower") and the server fell back to the CPU with a note.  Any other config: cfg itself."""
+    if not isinstance(cfg, dict) or not is_qwen4(cfg):
+        return cfg
+    from strata_control import qwen4_family
+    vis = cfg.get("vision")
+    be = str(cfg.get("backend") or "cuda").strip().lower()
+    if be != "hip" or not isinstance(vis, dict) or vis.get("gpu") is not True or qwen4_family.main_reader_kind(be) != "cpu":
+        return cfg
+    if not qwen4_family.is_main_converted_config(cfg, list(cfg.get("args") or [])):
+        return cfg
+    new = {k: v for k, v in vis.items() if k not in ("gpu", "cpu_exe", "elastic")}
+    new["exe"] = qwen4_family.cpu_reader_of(vis.get("exe"))
+    new["gpu"] = False
+    if announce:
+        print("[strata] Qwen4-35B-A3B: pictures are read on the processor on AMD for now (the picture reader on the card comes with a later update)", flush=True)
+    return {**cfg, "vision": new}
+
+
 def _route(env: dict | None) -> dict:
     """The `env=` keyword for the route functions of qwen4_family, only when a saved config has its own route to say (qwen4_family.saved_route_env): nothing otherwise, so a caller or a test that replaces a
     function by a plain one still works."""
@@ -325,6 +347,12 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
         args = _without(args, (STALE_VRAM_RESERVE_FLAG,))
         if announce:
             print(f"[strata] Qwen4-35B-A3B: {STALE_VRAM_RESERVE_NOTE}", flush=True)
+    if on_strata and STALE_MAX_CTX_FLAG in args:
+        # strata-q4-lite's `--max-ctx N` (a hand-written config, a custom build's old preview): the main `strata` takes `--max-context N` and ends the start with "unknown argument" (QA0234 GHV-N-9766)
+        if "--max-context" in args:
+            args = _without(args, (STALE_MAX_CTX_FLAG,))
+        else:
+            args = [("--max-context" if a == STALE_MAX_CTX_FLAG else a) for a in args]
     if on_strata and has_vision_block(cfg) and mmproj_gone(cfg):        # the picture file is gone (deleted, moved): the model starts without the picture reader
         if announce:
             print(f"[strata] Qwen4-35B-A3B: {MISSING_MMPROJ_NOTE}", flush=True)
@@ -705,6 +733,38 @@ def with_verify_async_env(cfg: dict | None, env: dict, *, windows: bool | None =
     env[VERIFY_ASYNC_ENV] = "1"
     if announce:
         print(f"[strata] Qwen4-35B-A3B: {VERIFY_ASYNC_NOTE}", flush=True)
+    return env
+
+
+#: 0.2.34 X3 (R9700-DEC): a Loop (2 steps) start on Windows AMD runs rocBLAS without its hipBLASLt backend.  The Loop adapter's FP32 GEMMs (hipblasSgemm,
+#: engine/src/kernels/cuda/loop_adapter.cu) reach rocBLAS's hipBLASLt route, whose solution lookup faults in the Windows package's libtensilelite-host.dll
+#: (0xC0000005 at the first prompt of 1,314 tokens or more; R9700, engine 0.1.84 rx9070, Compact).  With ROCBLAS_USE_HIPBLASLT=0 the same start answered prompts of
+#: 1.3K to 22.7K tokens; its prompt reads at about a third of the speed without Loop (a faster path, the adapter's own kernels on HIP, is an engine item).  Only Loop-on
+#: starts get it; a value of the person's (the environment or the run config's env, 1 included) wins.
+LOOP_HIPBLASLT_ENV = "ROCBLAS_USE_HIPBLASLT"
+LOOP_HIPBLASLT_NOTE = ("Loop (2 steps) on an AMD card under Windows runs the GPU math library without hipBLASLt (ROCBLAS_USE_HIPBLASLT=0), because long prompts "
+                       "stopped the engine otherwise; with Loop on, prompts are read more slowly")
+
+
+def loop_on_in_start(cfg: dict | None, args: list) -> bool:
+    """Does this Qwen4 start run Loop (2 steps)?  As extra_args decides it: the config's Loop key (the one switch: without it no Loop flag reaches the engine, whoever wrote
+    it) with Loop ready for its build and card."""
+    from strata_control import qwen4_family
+    if not (cfg or {}).get(qwen4_family.LOOP_CONFIG_KEY):
+        return False
+    build = qwen4_family.build_of_config(cfg, list(args or []))
+    return bool(build) and qwen4_family.loop_ready(build, (cfg or {}).get("backend") or "cuda")
+
+
+def with_loop_hipblaslt_env(cfg: dict | None, args: list, env: dict, *, windows: bool | None = None, announce: bool = True) -> dict:
+    """`env` with ROCBLAS_USE_HIPBLASLT=0 for a Loop-on Qwen4 start of the HIP engine on Windows (every AMD arch) when nothing names it; any other start: env as it is."""
+    if not is_qwen4(cfg) or LOOP_HIPBLASLT_ENV in env or str((cfg or {}).get("backend") or "").lower() != "hip":
+        return env
+    if not (_is_windows() if windows is None else windows) or not loop_on_in_start(cfg, args):
+        return env
+    env[LOOP_HIPBLASLT_ENV] = "0"
+    if announce:
+        print(f"[strata] Qwen4-35B-A3B: {LOOP_HIPBLASLT_NOTE}", flush=True)
     return env
 
 

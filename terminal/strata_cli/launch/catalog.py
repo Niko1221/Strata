@@ -230,6 +230,16 @@ class Computer:
             return " · ".join((self._fit_name(g[0].get("name", "Apple silicon"), "", rest, width), rest))
         name = g[0].get('name', 'GPU').replace('NVIDIA GeForce ', '').replace('AMD Radeon ', '') if g else "no usable graphics card found"
         tail = (f" {g[0].get('vram_gb', 0):.0f} GB" + (f" x{len(g)}" if len(g) > 1 else "")) if g else ""
+        def short(c):
+            return str(c.get("name", "GPU")).replace('NVIDIA GeForce ', '').replace('AMD Radeon ', '')
+        if len(g) > 1 and len({(short(c), round(float(c.get("vram_gb") or 0))) for c in g}) > 1:
+            # cards that are not alike (a 7900 XT beside a 6700 XT): each kind by its own name and memory, not "<first card> x2" (QA0234 boxia)
+            kinds: dict[tuple, int] = {}
+            for c in g:
+                key = (short(c), round(float(c.get("vram_gb") or 0)))
+                kinds[key] = kinds.get(key, 0) + 1
+            name = " + ".join(f"{n} {v:.0f} GB" + (f" x{k}" if k > 1 else "") for (n, v), k in kinds.items())
+            tail = ""
         ram = f"{self.ram_gb:.0f} GB RAM" if self.ram_gb else "RAM unknown"
         disk = f"{self.disk_free_gb:,.0f} GB free" if self.disk_free_gb is not None else ""
         rest = " · ".join(x for x in (ram, disk) if x)

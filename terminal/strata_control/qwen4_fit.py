@@ -684,6 +684,42 @@ def engine_pick(backend: str | None, arch=None) -> dict:
     return {"key": "", "backend": "cuda", "level": "unsupported", "supported": False, "words": f"sm_{cc}: no engine build for a card older than Pascal" if cc is not None else "this card is not known to the engine table"}
 
 
+#: AMD cards by the engine build that runs them: an engine package holds machine code for one family (RDNA 2 = the rx6000 / rdna2 packages, RDNA 3 and the Strix chips = rx7900 / halo / rdna3,
+#: RDNA 4 = rx9070). One package covers every card of its family and none of another, so a split across families dies at the engine's start (QA0234 GHV-N-9290b: gfx1201 + gfx1030).
+HIP_FAMILY_OF_KEY = {"rdna2": "RDNA 2 (RX 6000)", "rdna3": "RDNA 3 (RX 7000)", "strix": "RDNA 3 (RX 7000)", "strix_point": "RDNA 3 (RX 7000)", "rdna4": "RDNA 4 (RX 9000)"}
+
+
+def hip_family(arch) -> str | None:
+    """The engine family of an AMD card by its gfx name ("gfx1201:sramecc-" ...), or None when it is none of the three."""
+    return HIP_FAMILY_OF_KEY.get(engine_pick("hip", arch).get("key"))
+
+
+def split_across_families(cards: list[dict]) -> dict | None:
+    """For cards each given as {"index", "name", "arch"/"gfx", "vram_gb"}: None when one engine package can run all of them, else {"families": {index: family}, "best": the card with the most memory}."""
+    fam = {}
+    for c in cards:
+        f = hip_family(c.get("arch") or c.get("gfx"))
+        if f:
+            fam[int(c["index"])] = f
+    if len(fam) < 2 or len(set(fam.values())) < 2:
+        return None
+    best = max(fam, key=lambda i: float(next(c for c in cards if int(c["index"]) == i).get("vram_gb") or 0))
+    return {"families": fam, "best": best}
+
+
+def split_refusal_words(cards: list[dict]) -> tuple[str, str] | None:
+    """(what, what to do) in plain words when `cards` cannot be split because they need different engine builds, else None."""
+    d = split_across_families(cards)
+    if d is None:
+        return None
+    by_idx = {int(c["index"]): c for c in cards}
+    short = lambda c: str(c.get("name", "GPU")).replace("AMD Radeon ", "")           # noqa: E731
+    shown = " and ".join(f"card {i} ({short(by_idx[i])}, {d['families'][i]})" for i in sorted(d["families"]))
+    best = by_idx[d["best"]]
+    return (f"{shown[0].upper() + shown[1:]} need different engine builds, and no single engine package covers both, so a model cannot be split across them.",
+            f"Use one card: --gpu {d['best']} (the {short(best)}, {float(best.get('vram_gb') or 0):.0f} GB) is the larger.")
+
+
 def _level_words(row: dict, name: str) -> str:
     lvl = row["level"]
     if lvl == "tested":
