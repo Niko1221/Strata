@@ -801,6 +801,77 @@ __global__ void k_group_hy(const int32_t* ids, int n_ent, int K_, int n_expert, 
         }
     }
 }
+/// k_group / k_group_hy for a prompt chunk, as a 3-pass counting sort: the same groups, entry order kept inside each.  The one-block kernels
+/// scatter on one thread, ~1 ms per 2048-token chunk alone and ~5 ms in the prompt path on an RX 6900 XT; these take ~0.03 ms.  Tiles of 256
+/// entries: C[tile * 512 + x] = expert x's count in the tile, then its first position; R[e] = entry e's rank among the tile's entries of its
+/// expert.  slot_of: k_group_hy's filter (nullptr = every entry).  kg_scan: one block, a thread per expert, block-wide scans.
+__global__ void kg_count(const int32_t* ids, int n_ent, const int32_t* slot_of, int32_t* C, int32_t* R) {
+    __shared__ int tx[256];
+    __shared__ int cnt[512];
+    const int tile = blockIdx.x, e = tile * 256 + threadIdx.x;
+    cnt[threadIdx.x] = 0;
+    cnt[threadIdx.x + 256] = 0;
+    int x = e < n_ent ? ids[e] : -1;
+    if (x >= 0 && slot_of && slot_of[x] < 0) x = -1;
+    tx[threadIdx.x] = x;
+    __syncthreads();
+    if (x >= 0) {
+        int r = 0;
+        for (int j = 0; j < (int) threadIdx.x; ++j) r += tx[j] == x;
+        R[e] = r;
+        atomicAdd(&cnt[x], 1);
+    }
+    __syncthreads();
+    C[(size_t) tile * 512 + threadIdx.x] = cnt[threadIdx.x];
+    C[(size_t) tile * 512 + threadIdx.x + 256] = cnt[threadIdx.x + 256];
+}
+__global__ void __launch_bounds__(512) kg_scan(int n_expert, int nt, int32_t* C, const int32_t* slot_of, const uint8_t* blobs,
+                                               unsigned long long blob, unsigned long long* grp_ptr, int32_t* grp_start, int32_t* n_groups) {
+    __shared__ int st[512], sg[512];
+    const int x = threadIdx.x;
+    int tot = 0;
+    if (x < n_expert)
+        for (int t = 0; t < nt; ++t) tot += C[(size_t) t * 512 + x];
+    const int fl = tot > 0;
+    st[x] = tot;
+    sg[x] = fl;
+    __syncthreads();
+    for (int o = 1; o < 512; o <<= 1) {   // inclusive scans of the counts and of the used-expert flags
+        const int a = x >= o ? st[x - o] : 0, b = x >= o ? sg[x - o] : 0;
+        __syncthreads();
+        st[x] += a;
+        sg[x] += b;
+        __syncthreads();
+    }
+    const int base = st[x] - tot, g = sg[x] - fl;
+    if (fl) {
+        grp_ptr[g] = (unsigned long long) (blobs + (size_t) (slot_of ? slot_of[x] : x) * blob);
+        grp_start[g] = base;
+    }
+    if (x == 511) {
+        grp_start[sg[511]] = st[511];
+        *n_groups = sg[511];
+    }
+    if (x < n_expert) {
+        int run = base;
+        for (int t = 0; t < nt; ++t) {
+            const size_t i = (size_t) t * 512 + x;
+            const int c = C[i];
+            C[i] = run;
+            run += c;
+        }
+    }
+}
+__global__ void kg_scatter(const int32_t* ids, int n_ent, int K_, const int32_t* slot_of, const int32_t* C, const int32_t* R,
+                           int32_t* ent_dst, int32_t* ent_tok) {
+    const int e = blockIdx.x * 256 + threadIdx.x;
+    if (e >= n_ent) return;
+    const int x = ids[e];
+    if (slot_of && slot_of[x] < 0) return;
+    const int p = C[(size_t) blockIdx.x * 512 + x] + R[e];
+    ent_dst[p] = e;
+    ent_tok[p] = e / K_;
+}
 /// The CPU pool's expert rows into the entries' rows: parts[e] = cpu[e] where miss[e].  grid (n_ent), block 256.
 __global__ void k_merge_cpu(float* parts, const float* cpu, const int32_t* miss, int n) {
     const int e = blockIdx.x;
@@ -1629,6 +1700,7 @@ struct Engine {
     float* hlast = nullptr;   // [N] that of the last processed position (zeros before the first): the current session's
     void *q8, *xq, *escr;
     int32_t *ids, *grp_start, *n_groups, *ent_dst, *ent_tok, *tok, *pos0, *pick;
+    int32_t *kg_c = nullptr, *kg_r = nullptr;   // group_old's counting-sort scratch (kg_count / kg_scan / kg_scatter), for T * top_k entries
     int32_t* hpin = nullptr;   // pinned staging: [0] decode token, [1] position, [2..9] picks, [10] max rows, [16..] tokens
     unsigned long long* grp_ptr;
     float *pacc, *pm, *pl, *amv;
@@ -2013,6 +2085,7 @@ struct Engine {
         // STRATA_EXPERT_I8 as 1 (the standalone engine does not link prefill.cpp's start-up list, so it tells the kernel library itself).
         const bool mmq_free = !MMQ::built();
         if (mmq_free) K::native_expert_i8_set_mmq_free();
+        K::native_dense_i8_engine_default();   // the dense prompt projections on int8 where the int8 experts are (native_dense_i8)
         const int i8_raw = K::i8_switch_parse(std::getenv("STRATA_EXPERT_I8"));
         i8_on.assign(n_state, 0);
         i8_few = K::native_expert_i8_few_rows_limit();
@@ -2103,6 +2176,8 @@ struct Engine {
         }
         CK(cudaMalloc(&escr, K::native_expert_scratch_bytes((int64_t) (T * Kp), (int64_t) FF)));
         ids = dalloc_t<int32_t>(T * Kp);
+        kg_c = dalloc_t<int32_t>((size_t) 512 * ((T * Kp + 255) / 256));
+        kg_r = dalloc_t<int32_t>(T * Kp);
         grp_ptr = dalloc_t<unsigned long long>(std::min<size_t>(T * Kp, (size_t) g.n_expert) + 1);
         grp_start = dalloc_t<int32_t>(std::min<size_t>(T * Kp, (size_t) g.n_expert) + 1);
         n_groups = dalloc_t<int32_t>(1);
@@ -2576,6 +2651,15 @@ struct Engine {
                    int32_t* o_dst, int32_t* o_tok, const uint8_t* wb = nullptr) {
         const int Kp = (int) m->top_k, n_ent = T * Kp;
         const uint8_t* bl = wb ? wb : L.blobs;
+        // prompt-sized calls take the counting sort (kg_count / kg_scan / kg_scatter, 3 launches); decode-sized ones (where one launch
+        // matters) and models with more than 512 experts keep the one-block kernels below.  The 1024-entry threshold is not tuned.
+        if (m->g.n_expert <= 512 && n_ent >= 1024) {
+            const int nt = (n_ent + 255) / 256;
+            kg_count<<<nt, 256, 0, st>>>(ids, n_ent, slot_of, kg_c, kg_r);
+            kg_scan<<<1, 512, 0, st>>>((int) m->g.n_expert, nt, kg_c, slot_of, bl, L.stride, o_ptr, o_start, o_ng);
+            kg_scatter<<<nt, 256, 0, st>>>(ids, n_ent, Kp, slot_of, kg_c, kg_r, o_dst, o_tok);
+            return;
+        }
         if (slot_of)
             k_group_hy<<<1, kThreads, 0, st>>>(ids, n_ent, Kp, (int) m->g.n_expert, slot_of, bl, L.stride, o_ptr, o_start,
                                                o_ng, o_dst, o_tok);
