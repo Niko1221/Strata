@@ -41,7 +41,7 @@ export function samplingFromExpert(expert) {
     const v = expert?.[id];
     if (typeof v === 'number' && Number.isFinite(v) && v !== recommended) out[field] = v;
   }
-  if (expert?.['sample.speedProjection'] === false) out.experimental_speed_projection = false;
+  if (typeof expert?.['sample.speedProjection'] === 'boolean') out.experimental_speed_projection = expert['sample.speedProjection'];
   const cap = Number(expert?.['sample.maxTokens']);
   if (Number.isFinite(cap) && cap > 0) out.max_tokens = Math.floor(cap);
   return Object.keys(out).length ? out : null;
@@ -274,7 +274,8 @@ export class MarkerTap {
  * `onMarker({key, at, users, declared, rejected, unread})` hears of a reply whose tool call could not run (the agent bridge turns it into a tool
  * error for the model, TOOLCALL-B). The reply's bytes are passed on unchanged either way.
  */
-export function createLlmProxy({ targetOf, samplingNow, onMarker = null }) {
+import { samplingForPolicy } from '../request-sampling.mjs';
+export function createLlmProxy({ targetOf, samplingNow, onMarker = null, policyOf = () => null }) {
   return function handle(req, res, key, rest) {
     const remote = req.socket?.remoteAddress ?? '';
     if (!/^(::1|127\.|::ffff:127\.)/.test(remote)) { res.writeHead(403, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: 'This endpoint is for the assistant on this computer only.' })); return; }
@@ -287,7 +288,7 @@ export function createLlmProxy({ targetOf, samplingNow, onMarker = null }) {
       let body = Buffer.concat(chunks);
       const sent = body;
       const budget = nearestBudget(req.headers['x-strata-budget']);
-      const sampling = samplingNow();
+      const sampling = samplingForPolicy(samplingNow(), policyOf(base));
       const nativeAgent = /^strata-local(?:-|~|$)/.test(key);
       // Only the app's native routes advertise the completion floor. A user's compatible API keeps its own contract.
       if (req.method === 'POST' && /\/chat\/completions\/?$/.test(rest) && body.length && (budget || sampling || nativeAgent || /hy4-flash/i.test(body.toString('utf8', 0, Math.min(body.length, 512))))) {

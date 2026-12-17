@@ -750,17 +750,20 @@ size_t PrefillGemmWorkspace::estimate_bytes(int max_tokens, int max_k, size_t ti
     const bool use_fp8 = fp8_prefill_requested();
     const size_t act_elems = static_cast<size_t>(max_tokens) * static_cast<size_t>(max_k);
     const size_t act_fp16_bytes = act_elems * sizeof(half);
+    // Both paths reserve Q8_1 activation scratch for short batches in init().
+    const size_t q8_bytes = max_tokens < 2 ? 0 :
+        static_cast<size_t>(std::min(max_tokens, 16)) * (max_k / 32) * sizeof(BlockQ8_1);
     const size_t act_scales_bytes = static_cast<size_t>(max_tokens) * sizeof(float);
     if (!use_fp8) {
         // The FP16 output tile needs at most tile_buf_bytes/(min_K*sizeof(half)) rows;
         // every admitted projection has K >= 5120. Using 512 here overallocates 20x.
         const size_t max_tile_rows = std::max<size_t>(16, tile_buf_bytes / (5120u * sizeof(half)));
-        return tile_buf_bytes + act_fp16_bytes + static_cast<size_t>(max_tokens) * max_tile_rows * sizeof(half) + act_scales_bytes;
+        return tile_buf_bytes + act_fp16_bytes + static_cast<size_t>(max_tokens) * max_tile_rows * sizeof(half) + q8_bytes + act_scales_bytes;
     }
     const size_t max_tile_rows_est = (tile_buf_bytes / 2) / 512 + 1024;
     constexpr size_t lt_workspace_bytes = 4ull * 1024 * 1024;
     return tile_buf_bytes * 2 + act_fp16_bytes + act_elems * sizeof(__nv_fp8_e4m3)
-         + (tile_buf_bytes / 2) + lt_workspace_bytes + act_scales_bytes + max_tile_rows_est * sizeof(float);
+         + (tile_buf_bytes / 2) + lt_workspace_bytes + q8_bytes + act_scales_bytes + max_tile_rows_est * sizeof(float);
 }
 
 int PrefillGemmWorkspace::cublas_version() {
@@ -947,6 +950,7 @@ void PrefillGemmWorkspace::matmul_batch_prepared(const StrataQuantTensor& weight
             : ((wtype == 14) ? ((K % 256) == 0)
                              : (((K % 256) == 0) && ((reinterpret_cast<uintptr_t>(weight.d_data) & 15u) == 0u) && ((weight.row_bytes & 15u) == 0u)));
         if (aligned_ok) {
+            ++impl_->stats.q8_batch_calls;
             matvec_q8_1_batch(wtype, weight.d_data, impl_->act_q8, y_fp32, K, N, n_tokens, stream);
             return;
         }

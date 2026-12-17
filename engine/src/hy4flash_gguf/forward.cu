@@ -1,3 +1,4 @@
+#include "strata/kernels/trunk_project.hpp"
 #include "pgemm/prompt_gemm.hpp"
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -5431,6 +5432,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         probe("the MoE half (latent_moe)");
         hc_post(ffn_out.as<float>(), state.as<float>(), post.as<float>(), n_embd, hc, nt, next.as<float>(),
                 stream);
+        strata::trunk_project::gpu(il, next.as<float>(), nt * hc, stream);
         probe("the MoE hc_post - the whole block");
         }  // !replay
         if (capturing && !partial_attn_graph) {

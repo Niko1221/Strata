@@ -43,6 +43,97 @@ def preview(metadata: dict, files: int) -> tuple[dict | None, str | None]:
             "expected_expert_types": [], "expected_tensor_count": metadata.get("tensor_count_scanned"),
             "native_load": "unverified"}, None
 
+def _check(ok):
+    if not ok:
+        raise ValueError("invalid dense steering arguments or GGUF")
+
+
+def _vector(data, width, last, start, end, scale):
+    import math
+    import struct
+    pos = 0
+
+    def take(n):
+        nonlocal pos
+        _check(pos + n <= len(data))
+        pos += n
+        return data[pos-n:pos]
+
+    def num(n=4):
+        return int.from_bytes(take(n), 'little')
+
+    def text():
+        n = num(8)
+        _check(n <= 4096)
+        return take(n).decode('utf8')
+
+    _check(take(4) == b'GGUF' and num() in (2, 3))
+    count, keys = num(8), num(8)
+    _check(1 <= count <= last and keys <= 256)
+    meta = {}
+    sizes = {0:1, 1:1, 2:2, 3:2, 6:4, 7:1, 10:8, 11:8, 12:8}
+    for _ in range(keys):
+        key, kind = text(), num()
+        _check(key not in meta and (kind in sizes or kind in (4, 5, 8)))
+        meta[key] = text() if kind == 8 else num() if kind in (4, 5) else take(sizes[kind])
+    _check(meta.get('general.architecture') == 'controlvector')
+    align = meta.get('general.alignment', 32)
+    _check(type(align) is int and 8 <= align <= 4096 and not align & (align-1))
+    rows = {}
+    allowed = {f'direction.{i}' for i in range(1, last+1)}
+    for _ in range(count):
+        key = text()
+        _check(key in allowed and key not in rows and num() == 1 and num(8) == width and num() == 0)
+        rows[key] = num(8)
+    _check(all(f'direction.{i}' in rows for i in range(start, end+1)))
+    base = (pos+align-1) // align * align
+    previous = 0
+    for offset in sorted(rows.values()):
+        previous_end = offset + width*4
+        _check(offset >= previous and offset % align == 0 and base + previous_end <= len(data))
+        previous = previous_end
+        norm = sum(x*x for x in struct.unpack_from(f'<{width}f', data, base+offset))
+        _check(0 < norm <= 3.4028234663852886e38 and math.sqrt(norm)*abs(scale) <= 3.4028234663852886e38)
+
+
+def _steering(cfg, model, tail):
+    import re
+    import struct
+    from strata_control import models
+    v = cfg.get('activation_steering')
+    _check(isinstance(v, dict) and set(v) == {'enabled','path','mode','scale','start','end'} and v['enabled'] is True)
+    _check(cfg.get('arch') == ARCH and cfg.get('native_runner') == ARCH and cfg.get('backend') == 'cuda' and not cfg.get('refusal_projection'))
+    _check(len(tail) == 9 and tail[0] == '--control-vector-scaled' and tail[2] == '--control-vector-layer-range'
+           and tail[5:] == ['--cvec-mode', v['mode'], '--cvec-dir', 'per-layer'] and v['mode'] in ('project', 'add'))
+    raw, _, token = tail[1].rpartition(':')
+    _check(re.fullmatch(r'-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?', token))
+    scale = float(token)
+    _check(type(v['scale']) in (float, int) and scale == v['scale'] and 0 < abs(scale) <= 3.4028234663852886e38)
+    _check(struct.unpack('<f', struct.pack('<f', scale))[0] != 0)
+    start, end = v['start'], v['end']
+    _check(type(start) is type(end) is int and 1 <= start <= end <= 64 and tail[3:5] == [str(start),str(end)])
+    _check(isinstance(v['path'], str) and Path(v['path']) == Path(raw))
+    try:
+        for name in (raw, model):
+            path = Path(name)
+            _check(path.is_absolute() and path.suffix.lower() == '.gguf' and len(name) <= 4096
+                   and not re.search(r'^[\\/]{2}|[,\x00-\x1f\x7f]', name) and ':' not in name[len(path.drive):]
+                   and not path.is_symlink() and path.resolve(strict=True) == path and path.is_file())
+        plan = models.plan_import(model)
+        profile = (plan.get('candidate_selection') or {}).get('geometry')
+        _check(not plan.get('issues') and profile in ('q38-9b', 'q38-27b'))
+        width, last = (4096, 32) if profile == 'q38-9b' else (5120, 64)
+        _check(end <= last)
+        with Path(raw).open('rb') as stream:
+            data = stream.read(8*1024*1024+1)
+        _check(len(data) <= 8*1024*1024)
+        if 'ui_steering_sha256' in cfg:
+            _check(hashlib.sha256(data).hexdigest() == cfg['ui_steering_sha256'])
+        _vector(data, width, last, start, end, scale)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError('cannot validate dense steering GGUF') from exc
+
+
 def arguments(cfg: dict) -> list[str]:
     """Validate argv and reconcile effective scalar reports after user-owned options.
 
@@ -57,9 +148,30 @@ def arguments(cfg: dict) -> list[str]:
     for key in unsupported:
         if cfg.get(key) not in (None, "", False):
             raise ValueError(f"dense native does not support {key}")
-    owned = (user_args.capture(cfg) if isinstance(cfg.get("args_written"), list)
-             else user_args.merge(cfg.get("args", []), cfg.get("user_args", [])))
-    args = user_args.merge(cfg.get("args", []), owned)
+    for key in ('args', 'args_written', 'user_args'):
+        tokens = cfg.get(key, [])
+        _check(isinstance(tokens, list) and all(isinstance(t, str) and t and not any(ord(c) < 32 or ord(c) == 127 for c in t) for t in tokens))
+    # Host appends a generated bundle. Never capture it as a persistent user override.
+    raw = cfg.get('args', [])
+    from strata_control import control_vector as cv
+    generated = 'ui_steering_sha256' in cfg or 'activation_steering' in cfg
+    tail = raw[raw.index(cv.SCALED):] if generated and cv.SCALED in raw else []
+    if not generated:
+        cv.split(raw, dense=True)
+        cv.split(cfg.get('user_args', []), dense=True)
+    base = dict(cfg)
+    if tail:
+        base['args'] = raw[:-len(tail)]
+        if 'args_written' in cfg:
+            _check(cfg['args_written'] == raw)
+            base['args_written'] = base['args']
+    elif cfg.get('ui_steering_sha256'):
+        raise ValueError('missing dense steering arguments')
+    owned = (user_args.capture(base) if isinstance(base.get("args_written"), list)
+             else user_args.merge(base.get("args", []), base.get("user_args", [])))
+    args = user_args.merge(base.get("args", []), owned)
+    args, manual = cv.split(args, dense=True)
+    _check(not manual or not generated)
     explicit = {user_args.flag_of(group) for group in user_args.groups(owned)}
     accepted = {"--model", "--ctx-size", "--kv", "--spin8-view", "--spin8-profile", "--output-language"}
     values = {}
@@ -85,10 +197,23 @@ def arguments(cfg: dict) -> list[str]:
         raise ValueError("invalid dense native Spin8 view")
     if cfg.get("parallel", 1) != 1 or cfg.get("vision") or cfg.get("drafting", "off") != "off" or cfg.get("mtp", False):
         raise ValueError("dense native supports one text session with drafting off")
+    if tail:
+        _steering(cfg, values['--model'], tail)
+    elif manual:
+        # Keep explicit CLI ownership, but validate with the same GGUF and model checks as Host.
+        _check(cv.RANGE in manual)
+        path, _, scale = manual[manual.index(cv.SCALED)+1].rpartition(':')
+        i = manual.index(cv.RANGE)
+        mode = manual[manual.index(cv.MODE)+1] if cv.MODE in manual else 'add'
+        v = dict(enabled=True, path=path, mode=mode, scale=float(scale),
+                 start=int(manual[i+1]), end=int(manual[i+2]))
+        canonical = [cv.SCALED, manual[manual.index(cv.SCALED)+1], *manual[i:i+3], cv.MODE, mode, cv.DIR, 'per-layer']
+        _steering(dict(cfg, activation_steering=v), values['--model'], canonical)
+        tail = manual
     cfg.update(max_context=int(context), dense_kv=values["--kv"], output_language=values["--output-language"])
     if owned:
         cfg["user_args"] = owned
-    return [part for pair in values.items() for part in pair]
+    return [part for pair in values.items() for part in pair] + tail
 
 def register(path: str, *, directory: Path | None = None, context: int | None = None, kv: str | None = None, language: str | None = None) -> dict:
     from strata_control import models

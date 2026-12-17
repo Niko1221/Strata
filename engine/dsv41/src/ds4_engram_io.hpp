@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -34,6 +35,23 @@ inline int64_t now_ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
         .count();
 }
+
+// A chunk owns one completion, even if several layers consume it. Keep a ready
+// producer moving; only defer blocking when independent work can run first.
+class EgChunkJoin {
+    bool pending_;
+public:
+    EgChunkJoin(std::future<void>& rows, bool overlap)
+        : pending_(rows.valid() && overlap &&
+                   rows.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {}
+    bool deferred() const { return pending_; }
+    template<class Join> void consume(bool needs_rows, Join&& join) {
+        if (pending_ && needs_rows) {
+            join();
+            pending_ = false;
+        }
+    }
+};
 
 /// Rows already fetched: key -> `bytes` of payload, at most `cap` rows (grown on demand in blocks), clock eviction.
 /// Not thread-safe (the caller locks).

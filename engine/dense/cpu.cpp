@@ -91,6 +91,11 @@ class Host final : public Backend {
             }
         }
     }
+    void remove_component(float *x, const float *u, int n, float alpha) override {
+        double dot = 0;
+        for (int i = 0; i < n; ++i) dot += double(u[i]) * x[i];
+        for (int i = 0; i < n; ++i) x[i] -= alpha * dot * u[i];
+    }
     void swiglu(float *gate, const float *up, int n) override {
         for (int i = 0; i < n; ++i) gate[i] = gate[i] / (1 + std::exp(-gate[i])) * up[i];
     }

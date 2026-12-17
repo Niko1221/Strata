@@ -1,5 +1,6 @@
 /** Only an explicitly selected local TTS file can be loaded. No model acquisition or shared server. */
 import { createHash, randomUUID } from 'node:crypto';
+import {runPdd} from './irodori-pdd.mjs';
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync, unlinkSync } from 'node:fs';
 import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
@@ -17,9 +18,11 @@ function localFile(value, suffix) {
   if (/^[\\/]{2}/.test(path) || !statSync(path).isFile() || !suffix.test(path)) throw new Error('Choose a local file.');
   return path;
 }
-export function speechInput({model, text, voice, language, voiceFile}) {
+export function speechInput({engine, model, text, voice, language, voiceFile}) {
   if (typeof text !== 'string' || !text.trim() || text.includes('\0') || text.length > 2000)
     throw new Error('Enter 1 to 2000 characters.');
+  if (engine==='pdd') return {pdd:true,args:[localFile(model,/\.gguf$/i)],text:text.trim()};
+  if (engine && engine!=='speech') throw new Error('Unknown speech engine.');
   if (typeof voice !== 'string' || !/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/.test(voice)) throw new Error('Invalid speaker name.');
   const args = ['tts',localFile(model,/\.gguf$/i),'--device','cpu','--threads','4','--voice',voice];
   if (voiceFile) args.push('--add-voice', voice + '=' + localFile(voiceFile,/\.(voice\.gguf|wav)$/i));
@@ -35,17 +38,17 @@ export function readAloudSettings(directory) {
   const path = join(directory, 'read-aloud.json');
   function get() {
     if (!existsSync(path)) return {enabled:false};
-    const {enabled,model,voice,language,voiceFile} = JSON.parse(readFileSync(path,'utf8'));
-    return {enabled:enabled===true,model,voice,language,voiceFile};
+    const {engine,enabled,model,voice,language,voiceFile} = JSON.parse(readFileSync(path,'utf8'));
+    return {...(engine==='pdd'?{engine}:{}),enabled:enabled===true,model,voice,language,voiceFile};
   }
   function save(input) {
     const enabled = input.enabled === true;
     // Turning the feature off must still work if a removable model drive is missing.
     let next = {...get(),enabled:false};
     if (enabled) {
-      const {model,voice,language='',voiceFile=''} = input;
-      speechInput({model,voice,language,voiceFile,text:'check'});
-      next = {enabled,model,voice,language,voiceFile};
+      const {engine,model,voice,language='',voiceFile=''} = input;
+      speechInput({engine,model,voice,language,voiceFile,text:'check'});
+      next = engine==='pdd' ? {enabled,engine,model,voice:'none',language:'',voiceFile:''} : {enabled,model,voice,language,voiceFile};
     }
     const temp = path + '.' + randomUUID() + '.tmp';
     writeFileSync(temp, JSON.stringify(next), {flag:'wx',mode:0o600});
@@ -59,15 +62,16 @@ export function createSpeech() {
   let running;
   async function synthesize(input, signal) {
     if (running) throw new Error('Another speech request is running.');
-    const {args,text} = speechInput(input);
-    const binary = findSpeech();
-    if (!binary || createHash('sha256').update(readFileSync(binary)).digest('hex') !== SPEECH_SHA256)
+    const {args,text,pdd} = speechInput(input);
+    const binary = pdd ? undefined : findSpeech();
+    if (!pdd && (!binary || createHash('sha256').update(readFileSync(binary)).digest('hex') !== SPEECH_SHA256))
       throw new Error('Reinstall the Windows speech.cpp bundle.');
     const controller = new AbortController();
     const stop = AbortSignal.any([controller.signal,signal,AbortSignal.timeout(600_000)]);
     running = controller;
     let dir;
     try {
+      if (pdd) return await runPdd(args[0],text,stop);
       dir = await mkdtemp(join(tmpdir(),'strata-tts-'));
       const wav = join(dir,'speech.wav');
       stop.throwIfAborted();

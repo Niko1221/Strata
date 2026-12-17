@@ -1,3 +1,4 @@
+#include "strata/kernels/trunk_project.hpp"
 // hy4-flash model loading, inference and verification benchmarks.
 #include "strata/hy4flash_gguf/engine.hpp"
 
@@ -643,6 +644,12 @@ int run_impl(int argc, char** argv) {
         return 2;
     }
 
+    strata::trunk_project::Session projection;
+    if (!projection.parse(argc, argv)) return 2;
+    if (!projection.path.empty() && (has_flag(argc, argv, "--serve") ||
+        (!flag_value(argc, argv, "--tokens") && !flag_value(argc, argv, "--tokens-file")))) {
+        std::fprintf(stderr, "control-vector: token CLI only; --serve KV reuse unsupported\n"); return 2;
+    }
     std::string guard, shape;
     Geometry g;
     try {
@@ -657,6 +664,7 @@ int run_impl(int argc, char** argv) {
                 std::fprintf(stderr, "\nhy4_flash: %s: %s\n", path, err.c_str());
                 return 2;
             }
+            if (!projection.load(g.hidden_dim, g.trunk_blocks, true)) return 2;
             shape = describe(g);
         }
     } catch (const std::exception& e) {

@@ -44,3 +44,19 @@ test('HTTP200 without the exact ready status remains unhealthy',async t=>{
   await assert.rejects(f.supervisor.start(f.options),/Engine did not become healthy in time/);
   assert.equal(f.supervisor.status().running,false);
 });
+
+test('an exited backend interrupts a pending health probe after stderr drains',async t=>{
+  const f=await fixture(t,()=>{throw new Error('unexpected probe');});
+  let aborted=false;
+  t.mock.method(globalThis,'fetch',(_url,{signal})=>new Promise((resolve,reject)=>{
+    const fallback=setTimeout(()=>reject(new Error('probe not interrupted')),500);
+    signal.addEventListener('abort',()=>{aborted=true;clearTimeout(fallback);reject(signal.reason);},{once:true});
+    setImmediate(()=>{
+      f.proc.exitCode=1;f.proc.emit('exit',1,null);
+      f.proc.stderr.write('bad option: -m\n');f.proc.emit('close',1,null);
+    });
+  }));
+  await assert.rejects(f.supervisor.start({...f.options,timeoutMs:5000}),/Engine exited early with code 1.*bad option: -m/);
+  assert.equal(aborted,true);
+  assert.equal(f.proc.listenerCount('close'),0);
+});

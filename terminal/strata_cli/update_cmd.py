@@ -148,7 +148,10 @@ def _feed_source(a, root: Path) -> str:
     if os.environ.get(ENV_FEED):
         return os.environ[ENV_FEED]
     remembered = (updater.State(root).data.get("feed") or {}).get("source")
-    if remembered in (DEFAULT_FEED, LEGACY_DEFAULT_FEED):  # Migrate the old implicit upstream default; explicit --feed/env already won above.
+    # Only exact remembered defaults migrate; explicit sources already won above.
+    from strata_control import feed as feedmod
+    legacy_arm = LEGACY_DEFAULT_FEED.rsplit("/", 1)[0] + "/" + feedmod.AARCH64_FEED_NAME
+    if remembered in (DEFAULT_FEED, LEGACY_DEFAULT_FEED, legacy_arm):
         return default_feed()
     return remembered if _may_be_remembered(remembered) else default_feed()
 
@@ -190,6 +193,8 @@ def _line(name: str, result: dict) -> str:
         if status == "failed":
             return f"{name:<8}{before or 'none'}   NOT changed: {result.get('error')}"
         return f"{name:<8}{before or 'none installed (the Strata engine, which runs the Qwen models)'}   {result.get('note') or status}"
+    if result.get("component") == "model-move":          # the one-time move of an installed Qwen4 model to the main engine (updater._move_steps)
+        return f"{'Models':<8}{result.get('note') or status}"
     if result.get("shape"):                              # the engine of a model shape (strata_control/shape_engine.py)
         from strata_control import shape_engine
         if status == "failed":
@@ -217,6 +222,7 @@ def _line(name: str, result: dict) -> str:
 
 
 def _print_check(report: dict) -> None:
+    from strata_control import shape_engine
     feed, eng, ctl, app = report["feed"], report["engine"], report["control"], report["app"]
     print(f"Update feed  sequence {feed['sequence']}, {feed['channel']} channel, signed by {feed['key_id']} ({feed['trusted_by']})")
     installed = (eng["installed"] or {}).get("version")
@@ -232,7 +238,7 @@ def _print_check(report: dict) -> None:
         have, new = row.get("installed"), row.get("offered")
         what = {"available": f"update available: {have} -> {new} ({_mib(row.get('download_bytes'))})", "current": f"{have} is up to date"}.get(
             row["status"], row.get("note") or row["status"])
-        print(f"  Engine for {row.get('title') or row['shape']}   {what}")
+        print(f"  Engine for {row.get('title') or shape_engine.label(row['shape'])}   {what}")
     pick = eng.get("offered")
     if pick and eng["status"] in ("available", "install", "current"):
         # round 8, N9: the list below names only the packages that were NOT chosen; say which one was
@@ -460,7 +466,7 @@ def _add_build_command(a, ctx, machine: bool, root: Path) -> int:
 
 def _engines_command(a, ctx, machine: bool, fail) -> int:
     """`strata components engines | use | remove`: the same list and the same switch / delete the app's Settings > Engine uses (strata_control/engine_library.py)."""
-    from strata_control import engine_library as lib, updater
+    from strata_control import engine_library as lib, shape_engine, updater
     ctx.serving = updater.serving_now
     command = a.components_command
     if command == "engines":
@@ -470,7 +476,7 @@ def _engines_command(a, ctx, machine: bool, fail) -> int:
             return 0
         print(f"Engines on this computer ({_gb(listing['total_bytes'])} in total)")
         for family in listing["families"]:
-            print(f"\n{family['title'] or family.get('shape') or family['family']}")      # a model shape's engine: its shape's name, as shape_engine.py names it here
+            print(f"\n{family['title'] or (shape_engine.label(family['shape']) if family.get('shape') else family['family'])}")      # a model shape's engine: the model's own name, never the geometry's (shape_engine.label; AMD keeps the shape)
             for e in family["engines"]:
                 tags = ["in use" if e["active"] else "", "newest" if e["newest"] else "", "local build, not signed" if e.get("local") else "",
                         "" if e["fits"] else "not for this computer"]

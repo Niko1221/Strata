@@ -1,12 +1,13 @@
 [package]
 name = "strata-desktop"
-version = "0.12.6"
+version = "0.12.7"
 description = "Strata Desktop — local AI, tuned to one model."
 edition = "2021"
 rust-version = "1.77"
 license = "MIT"
 
 [features]
+native-only = []
 public-full-package = []
 
 # Linux: the drop of a file on the window is read straight from the GTK drag signals (see hook_linux_drops in main.rs); the versions are the ones Tauri itself uses.

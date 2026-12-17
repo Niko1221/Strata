@@ -1,4 +1,6 @@
 {
+ "skills_demand_01": "Skills bei Bedarf suchen",
+ "skills_demand_02": "Die vollständige Liste bleibt aus Agentenchats ausgeblendet. Bei automatischer Anwendung werden nur Skills mit passendem Namen oder Auslöser hinzugefügt.",
  "tl01": "Verwenden Sie einen einfachen Servernamen mit höchstens 32 Zeichen: Buchstaben, Zahlen, Bindestriche oder Unterstriche.",
  "tl02": "Diese Tool-Server wurden weggelassen, weil ihre Namen nicht erlaubt sind: {0}. Ein Name darf bis zu 32 Buchstaben, Zahlen, Bindestriche oder Unterstriche enthalten.",
  "tl03": "Diese Tool-Server wurden weggelassen, weil sie kein Programm und keine Webadresse haben: {0}.",

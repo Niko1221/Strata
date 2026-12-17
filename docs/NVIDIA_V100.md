@@ -1,7 +1,8 @@
 # NVIDIA Tesla V100 / Titan V (Volta, sm_70)
 
 This page is for people running Strata on a V100 or Titan V. Volta uses the experimental CUDA 12 engine, which current releases
-provide as an engine component through the app installer or the Terminal ([INSTALL.md](INSTALL.md)). CUDA 13 cannot run Volta.
+provide as an engine component through the app installer or the Terminal ([INSTALL.md](INSTALL.md)).
+That is the stock route, not a restriction on an existing compatibility stack.
 How setup selects the CUDA 12 engine and the driver requirements are in [OLDER_GPUS.md](OLDER_GPUS.md). Speeds below were
 reported on the named machines. They are not a guarantee for another V100 setup.
 
@@ -16,7 +17,52 @@ reported on the named machines. They are not a guarantee for another V100 setup.
 
 ### Build from source
 
-CUDA 13 dropped Volta, so the build needs a CUDA 12.x toolkit (12.8 was used) and a host GCC that toolkit accepts.
+[NVIDIA removed offline compilation below CC 7.5 in CUDA 13](https://developer.nvidia.com/blog/navigating-gpu-architecture-support-a-guide-for-nvidia-cuda-developers/).
+For direct `sm_70` generation with stock nvcc use CUDA 12.x (12.8 was used) and a compatible GCC.
+Ubuntu packaging keeps `volta` (12.8 with 70) and `modern` (13.5 without 70) separate.
+
+### Inspect an existing Ubuntu compatibility run
+
+The user reports successful V100 operation with CUDA 13.5, volta-forever, Rust nvdriver and a custom kernel.
+This is not an independent reproduction or a claim that stock nvcc 13.5 emits `sm_70`.
+Keep the working environment intact. From the checkout, use existing stderr from one run:
+
+```sh
+python3.12 -B tools/packaging/ubuntu/volta_report.py "$ENGINE_LOG"
+# Optional: same live Linux engine, known artifact and independently recorded build identifiers
+python3.12 -B tools/packaging/ubuntu/volta_report.py "$ENGINE_LOG" --pid "$ENGINE_PID" \
+  --rust-nvdriver "$DRIVER_FILE" "$EXPECTED_SHA256" --custom-kernel-release "$EXPECTED_RELEASE"
+```
+
+The JSON separates engine ordinals, reported and effective CC, and the engine's volta-forever remap marker.
+Only matching Volta names with effective 7.0 are candidates; a real T4 may also be remapped by the engine.
+Test emulation is excluded. No marker does not rule out a proxy. See `engine/src/program/generate.cpp` and
+`engine/include/strata/core/emulate.hpp`. Do not join CUDA ordinals to physical indices by position.
+
+`/proc/PID/maps` provides process-wide evidence only. A mapped `libcudart.so.13.5.*` name is a hint,
+not a version API result. Static runtimes, unversioned libraries and kernel-only drivers may be invisible.
+Rust nvdriver matching requires a mapped executable file with the same device/inode and expected SHA-256;
+the digest's provenance matters. Kernel release equality checks the current host label, not kernel contents.
+For custom GPU kernels, compare the existing per-device launch trace against the known build separately.
+Missing evidence never blocks a build or launch. Verify log/PID identity, runtime version and successful
+request output on the same host separately; this reader never launches inference or changes settings.
+
+### Mixed V100 and physical Turing under volta-forever
+
+**Do not rely on automatic architecture selection when both are visible in one VF process.**
+A V100 presented as 7.5 and a physical Turing GPU at 7.5 can both be remapped to 7.0 by
+Strata's process-wide marker check. This affects kernel selection, not just the startup message.
+Keep a working V100-only run separate from Turing workloads until per-device physical capability
+can be verified independently. This limitation does not change the single-V100 path.
+
+Even a unique CUDA UUID to NVML UUID match identifies the device, not the authenticity of its CC.
+The [VF audit library](https://github.com/nbald/volta-forever/blob/184a917916a72271dc6fb358d9211096e6c4b3bc/crates/vf-audit/src/lib.rs#L401-L421)
+can intercept `nvmlDeviceGetCudaComputeCapability` and replace a successful 7.0 result with 7.5
+by default under the launcher, leaving physical 7.5 unchanged. See the
+[upstream NVML test](https://github.com/nbald/volta-forever/blob/184a917916a72271dc6fb358d9211096e6c4b3bc/tests/proxy/nvml_capability.py#L1-L12).
+Neither in-process agreement between these APIs nor a GPU name or enumeration order proves physical CC.
+
+### Native build commands
 
 ```sh
 cmake -S engine -B build -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF \

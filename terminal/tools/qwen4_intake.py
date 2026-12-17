@@ -107,7 +107,7 @@ COMPILED = Geometry()
 
 # include/strata/core/geometries/*.hpp: named compiled geometry targets (shape -> component strata-<shape>)
 KNOWN_SHAPES = {
-    "q4_lite": Geometry(n_embd=2048, n_layers=40, n_head=16, n_head_kv=2, ssm_v_heads=32, ssm_conv_channels=8192,
+    "q4_lite": Geometry(n_embd=2048, n_layers=40, n_mtp_layers=1, n_head=16, n_head_kv=2, ssm_v_heads=32, ssm_conv_channels=8192,
                         ssm_value_dim=4096, hc_lr=256, n_expert=256, n_expert_used=8, n_ff=512, n_ff_shexp=512),
     "q4_mid": Geometry(n_embd=3072, n_layers=48, n_head=32, n_head_kv=2, ssm_v_heads=64, ssm_conv_channels=12288,
                        ssm_value_dim=8192, hc_lr=384, n_expert=256, n_expert_used=8, n_ff=1024, n_ff_shexp=1024),
@@ -127,6 +127,9 @@ def match_known_shape(g: Geometry) -> str | None:
     if g.family != "qwen4exp":
         return None
     for name, ref in KNOWN_SHAPES.items():
+        # A split trunk can omit the tail; a full file needs an MTP-capable target.
+        if g.n_mtp_layers not in (0, ref.n_mtp_layers):
+            continue
         if all(getattr(g, f) == getattr(ref, f) for f in SHAPE_FIELDS) and abs(g.rms_eps - ref.rms_eps) <= 1e-6 * ref.rms_eps:
             return name
     return None
@@ -134,11 +137,12 @@ def match_known_shape(g: Geometry) -> str | None:
 # include/strata/artifact/model_family.hpp
 FAMILY_ARCH = {"qwen4exp": "qwen4exp", "qwen35moe": "qwen35moe"}
 FAMILY_TITLE = {"qwen4exp": "Qwen3.8-Flash-Next", "qwen35moe": "Qwen3.6-35B-A3B"}
-# model_family_runs() is true for qwen4exp only; qwen35moe has the src/qwen35 path the CUDA and HIP builds switch to.  The SYCL
+# model_family_runs() also admits qwen35 (fork CUDA dense), not a MoE candidate. qwen35moe has the src/qwen35 path. The SYCL
 # build refuses it (model_family_not_supported); Metal has no such path (docs: "Metal and Intel Arc have no such path").
 FAMILY_BACKENDS = {"qwen4exp": ["cuda", "hip", "sycl", "metal"], "qwen35moe": ["cuda", "hip"]}
 # Other architectures Strata runs with an engine of its own: never a Qwen4 path.
-OTHER_ENGINES = {"deepseek41": "strata-dsv41 (setup.py MULTI_FILE_FAMILIES): a separate engine, not the Qwen3.8 / Qwen3.6 paths"}
+OTHER_ENGINES = {"qwen35": "Qwen38Dense (fork CUDA dense path), not a Qwen4 MoE build",
+                 "deepseek41": "strata-dsv41 (setup.py MULTI_FILE_FAMILIES): a separate engine, not the Qwen3.8 / Qwen3.6 paths"}
 
 # read_geometry() (gguf_reader.hpp): key -> (field, required), under "<arch>."
 QWEN4_KEYS = [
@@ -155,7 +159,8 @@ QWEN4_KEYS = [
 ]
 # geometry_unsupported() pins + compiled_geometry_mismatch(): the fields the kernels are compiled for, with the GGUF key they come from
 PINNED = [
-    ("block_count", "n_layers"), ("embedding_length", "n_embd"), ("full_attention_interval", "qsa_interval"),
+    ("block_count", "n_layers"), ("nextn_predict_layers", "n_mtp_layers"),
+    ("embedding_length", "n_embd"), ("full_attention_interval", "qsa_interval"),
     ("ssm.state_size", "ssm_state_size"), ("ssm.group_count", "ssm_k_heads"), ("ssm.time_step_rank", "ssm_v_heads"),
     ("ssm.conv_kernel", "ssm_d_conv"), ("ssm.inner_size", "ssm_value_dim"), ("attention.head_count", "n_head"),
     ("attention.head_count_kv", "n_head_kv"), ("attention.key_length", "head_dim"), ("rope.dimension_count", "n_rot"),
@@ -458,8 +463,9 @@ BACKEND_LISTS = {
              "is_iq": {144, 145, 146, 147, 148, 149, 16, 17, 18, 19, 20, 21, 22, 23, 29, 42, 10, 11, 12, 13, 14, 7, 6, 2, 3, 8, 40},
              "mmvq": MMVQ | {3, 10, 19, 40, 144, 145, 146, 147, 148, 149}, "embed_extra": {30}},
     # metal/src/engine/iq_host.cpp (host helpers; the kernels are mac-kern's, metal/src/engine/window.cpp: not audited)
-    "metal": {"gu": {16, 17, 18, 21, 22, 23, 29, 12, 13, 14, 42, 144, 145, 147, 148, 149, 8},
-              "down": {23, 42, 144, 146, 147, 148, 149, 20, 7, 6, 8, 11, 12, 13, 14, 21},
+    # expert_only: types native_expert_supported takes for routed experts only (iq_host.cpp expert_only: Q2_K), not in is_iq
+    "metal": {"gu": {16, 17, 18, 21, 22, 23, 29, 12, 13, 14, 42, 144, 145, 147, 148, 149, 8, 10, 11}, "expert_only": {10},
+              "down": {23, 42, 144, 146, 147, 148, 149, 20, 7, 6, 8, 11, 12, 13, 14, 21, 10},
               "is_iq": {16, 17, 18, 20, 21, 22, 23, 29, 42, 11, 12, 13, 14, 7, 6, 2, 3, 8, 144, 145, 146, 147, 148, 149},
               "mmvq": MMVQ, "embed_extra": {30}},
 }
@@ -486,7 +492,8 @@ def expert_pair_ok(be: str, gu: int, down: int, n_embd: int, n_ff: int) -> bool:
     L = BACKEND_LISTS[be]
     qg = block_elems(gu) if gu in L["gu"] else 0
     qd = block_elems(down) if down in L["down"] else 0
-    return bool(qg > 0 and qd > 0 and gu in L["is_iq"] and down in L["is_iq"] and n_embd % qg == 0 and n_ff % qd == 0 and
+    ok_types = L["is_iq"] | L.get("expert_only", set())
+    return bool(qg > 0 and qd > 0 and gu in ok_types and down in ok_types and n_embd % qg == 0 and n_ff % qd == 0 and
                 n_embd % 256 == 0 and (n_ff * n_embd) % 256 == 0)
 
 
@@ -880,6 +887,25 @@ def analyse_set(files: list[FileInfo], siblings: list[str] | None = None, build_
         total = md.get("split.tensors.count")
         apart = None if (nos == list(range(sc)) and (not isinstance(total, int) or total == len(names))) \
             else _shard_published_apart(others or [], sc, total, names)
+        # Official GSQ distributions share a PLE table. Counts alone do not
+        # distinguish the two precisions or even identify a PLE tensor.
+        prefix = "Qwen4-35B-A3B-GSQ-RCO-"
+        base = os.path.basename(files[0].name)
+        if apart is not None and base.startswith(prefix):
+            builds = ("IQ2_S", "Q2_K_XL", "IQ3_XXS", "IQ3_S", "Q3_K_XXS", "Q3_K", "Q3_K_XL", "Q4_K_S")
+            apart = None
+            if sc == 2 and nos == [0] and base in {f"{prefix}{b}-00001-of-00002.gguf" for b in builds}:
+                # Prefer the card's BF16 recommendation regardless of scan order.
+                for precision, type_id in (("BF16", 30), ("Q8_0", 8)):
+                    candidates = [o for o in others or []
+                                  if os.path.basename(o.name) == f"Qwen4-35B-A3B-ngram-{precision}.gguf"
+                                  and o.md.get("split.no") == 1 and len(o.tensors) == 1
+                                  and o.tensors[0].name == "per_layer_token_embd.weight"
+                                  and o.tensors[0].type_id == type_id and total == len(names) + 1
+                                  and _shard_published_apart([o], sc, total, names) is not None]
+                    if candidates:
+                        apart = candidates[0] if len(candidates) == 1 else None
+                        break
         if apart is not None:            # the shard is there, only under its own name: the set is complete, one file of it just stands beside the model
             split["published_apart"] = {"file": os.path.basename(apart.name), "shard": (apart.md.get("split.no") or 0) + 1,
                                         "tensors": len(apart.tensors), "size": apart.size}

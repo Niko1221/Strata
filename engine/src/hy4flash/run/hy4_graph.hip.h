@@ -2,6 +2,9 @@
 // Built from: skgemm (linear_h / linear_f32), skmoe (moe_experts), mla_attn (mla_*), hy4_kernels (norms, iHC, router, engram), hy4_engram (hash + page reads).
 #pragma once
 #include "hy4_gpu.h"
+#if HY4_CUDA
+#include "strata/kernels/trunk_project.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -1755,6 +1758,10 @@ public:
             // so default off (opt-in via HY4_HIP_GRAPH=1 / HY4_GPU_GRAPH=1).
             const bool def_graph = HY4_CUDA ? !vf_block : false;
             cuda_graph_on = cg_env ? atoi(cg_env) != 0 : def_graph;
+#if HY4_CUDA
+            // Hybrid graph tails bypass mlp_layer; use the common eager path.
+            if (strata::trunk_project::active) cuda_graph_on = false;
+#endif
             if (vf_block && !cuda_graph_on) {
                 fprintf(stderr, "[runner] sm_70 under volta-forever: disabling 1024-thread CUDA Graph capture by default (HY4_CUDA_GRAPH=1 overrides)\n");
             }
@@ -3465,6 +3472,9 @@ public:
             maybe_dump("x_L" + std::to_string(il) + "_attn", T, 4 * HID, x, 4);
             if (prof) { HCK(hipStreamSynchronize(st)); double tb = now_s(); (c.is_swa[il] ? p_attn_swa : p_attn_sp) += tb - ta; ta = tb; }
             mlp_layer(il, T);
+#if HY4_CUDA
+            strata::trunk_project::gpu(il, x, T * 4, st);
+#endif
             maybe_dump("x_L" + std::to_string(il) + "_mlp", T, 4 * HID, x, 4);
             if (prof) { HCK(hipStreamSynchronize(st)); double tb = now_s(); (il == 0 ? p_mlp0 : p_moe) += tb - ta; }
         }

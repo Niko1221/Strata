@@ -406,10 +406,20 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
     return cfg
 
 
+def as_started(cfg: dict) -> dict:
+    """Use the server's vision reserve when sizing a drafter, without changing the installed config."""
+    try:
+        from serve import server
+        return server.apply_vision_defaults(json.loads(json.dumps(cfg)))
+    except Exception:  # A standalone launcher may not have the server installed.
+        return cfg
+
+
 def card_signals(cfg: dict, gpus: Any, want: dict) -> dict:
     """Runner.drafting_signals for a run config and the launch's cards ``gpus``: the arguments with the person's own options over them, and the ONE card's memory."""
     try:
         from strata_control import drafting, user_args
+        cfg = as_started(cfg)
         args = [str(a) for a in cfg.get("args") or []]
         if cfg.get("user_args"):
             args = user_args.merge(args, cfg["user_args"])
@@ -1113,7 +1123,8 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
         else:
             cfg[key] = value
     apply_experts(cfg, experts)
-    return cfg
+    from strata_control.control_vector import configure
+    return configure(cfg, getattr(s, "control_vector", None))
 
 
 def write_private(path: Path, data: dict) -> None:
@@ -1591,7 +1602,7 @@ class Runner:
         from strata_control import qwen4_family
         if self.is_qwen4() and getattr(self.s, "model", None) in qwen4_family.BUILDS:       # a .strata build on NVIDIA / AMD needs the second program of the component: an older package has only `strata`
             # (a Mac runs the .strata tiers on `strata` through the converted file: no second program, so no line there)
-            if qwen4_family.uses_standalone_host(self.s.model, self.loop_backend() or ("metal" if sys.platform == "darwin" else None)) and qwen4_family.engine_has_program(root) is False:
+            if qwen4_family.tier_engine_ready(self.s.model, self.loop_backend() or ("metal" if sys.platform == "darwin" else None), root) is False:
                 self.emit("engine", shape_engine.needs_newer_words(shape, title), 100, level="warn")
 
     def needed_engine(self) -> tuple[int, ...] | None:
@@ -1678,7 +1689,7 @@ class Runner:
         if s.vision is None:
             row = pick_row(self.catalog.rows(), s)
             images = bool(row.images) if row is not None else False
-            s.vision = ("on" if images else "off") if self.is_native_strata_family() else self.catalog.picture_default(images)
+            s.vision = ("on" if images else "off") if self.is_native_strata_family() or s.family == "deepseek41" else self.catalog.picture_default(images)
         return s.vision
 
     def vision_word(self) -> str:
@@ -1759,6 +1770,12 @@ class Runner:
             mtp_word = "on"                                  # a drafter chosen again after Off: the "mtp": false that Off's "--mtp off" left goes (REAL-USE-1)
         if self.is_ling32() or self.is_qwen4():              # Ling-3.2-Air and Qwen4-35B-A3B: --mtp on|off is the sidecar (serve's own key, not Flash-Next's draft layer), whatever the drafting word says
             mtp_word = s.mtp
+            if self.is_qwen4() and mtp_word is None and (layer_fetch or self.qwen4_first_install()):
+                # Qwen4's drafter IS its MTP layer, so at a FIRST install `--drafting off|mtp` (the Docker image's DRAFTING, the launcher's drafter choice) is setup's --mtp
+                # question, the same mapping derive_config uses for the run config. Without it setup got no word, read "auto", and a model whose main files were already on
+                # the disk deferred the draft layer: the start said "Drafting: MTP" and ran with no drafter. An installed model is left alone here (a named layer that is
+                # gone is mac_qwen4_layer_needed's case below; one that is present must not send setup a new word, or every start would run setup again).
+                mtp_word = "on" if layer_fetch else {"off": "off", "mtp": "on", "on": "on"}.get(str(s.drafting or "").strip().lower())
             if self.is_qwen4() and self.mac_qwen4_layer_needed():
                 mtp_word = "on"                              # a UD build on a Mac whose Metal draft layer was named: setup fetches MTP.strata and converts it
         if self.is_qwen4() and s.ple:
@@ -1782,6 +1799,8 @@ class Runner:
                 args += ["--gguf-dir", str(p)]                # a custom build names its one file (the folder may hold the official build too)
             else:
                 args += ["--gguf-dir", str(p if p.is_dir() else p.parent)]
+        elif self.is_qwen4():
+            args += self.installed_gguf_args(model)
         if s.custom_label:                                # the person's own files, named: setup writes a run config of its own (strata-<family>custom-<name>.json), never the official one
             args += ["--custom-label", s.custom_label]
         if s.dsv41_package and s.family == "deepseek41":
@@ -1842,6 +1861,38 @@ class Runner:
             return None, None
         desc = self.catalog.strata.describe_config(path)
         return path, desc
+
+    def installed_gguf_args(self, model: str | None) -> list[str]:
+        """A Qwen4 GGUF install can keep the prepared view and pack in Strata's data folder while the original shards live elsewhere.
+        When setup runs again, give it the source folder and file names it recorded, just as on the first install."""
+        from strata_control import qwen4_family
+        if not qwen4_family.is_gguf_build(model):
+            return []
+        try:
+            path = self.catalog.installed_config(self.catalog.tag_of(self.s.family, model, self.s.custom_id))
+            if path is None or not self.installed_serves_request(path):
+                return []
+            cfg = read_config(path)
+            folder = cfg.get("own_gguf_dir")
+            if not isinstance(folder, str) or not folder or not Path(folder).is_dir() or qwen4_family.build_of_config(cfg) != model:
+                return []
+            args = ["--gguf-dir", folder]
+            files = cfg.get("own_gguf_files")
+            if isinstance(files, dict):
+                for role in ("shard1", "shard2", "mmproj", "mtp"):
+                    if isinstance(files.get(role), str) and files[role]:
+                        args += ["--gguf-file", f"{role}={files[role]}"]
+            return args
+        except (OSError, ValueError, TypeError, AttributeError, KeyError):
+            return []
+
+    def qwen4_first_install(self) -> bool:
+        """No run config of this Qwen4 model yet: the start that follows is its first install (setup decides what to fetch and build from the words it is given)."""
+        s = self.s
+        try:
+            return self.catalog.installed_config(self.catalog.tag_of(s.family, s.model, getattr(s, "custom_id", None))) is None
+        except Exception:                                    # noqa: BLE001 - an unreadable catalog is setup's to report; nothing changes here
+            return False
 
     def mac_qwen4_layer_needed(self, path: Path | None = None) -> bool:
         """A UD GGUF build (any backend) whose person NAMED the draft layer (`--mtp on`, `--drafting mtp|on`) while the installed model has none for this backend (no key; on CUDA / HIP its mtp-rt / dense.bin is
@@ -2115,7 +2166,8 @@ class Runner:
             raise LaunchError("No model was chosen.", "Choose a model, or use --model NAME (strata launch --help lists them).", 2)
         path, desc = self.installed_state()
         if path is not None and desc is not None and desc_matches(desc, s) and not files_present(read_config(path)) and not self.layer_back(path) \
-                and not getattr(self, "_layer_fetch", False) and not self.dsv41_engine_missing(read_config(path)):
+                and not getattr(self, "_layer_fetch", False) and not self.dsv41_engine_missing(read_config(path)) \
+                and not getattr(self, "_qwen4_mtp_repair", False):     # (the draft-layer repair runs setup again: repair_qwen4_mtp)
             if self.installed_serves_request(path):
                 self.refresh_old_drafter(path)
                 self.emit("model", f"{s.family} {s.model} is already installed with these choices.", 100)
@@ -2455,6 +2507,7 @@ class Runner:
             from strata_cli.launch import custom
             cfg.update(custom.run_config_keys(s, model_dir))
         adopt.write(path, cfg)
+        self.move_adopted_tier(path, cfg, backend)
         self.notices.append("The downloader built into this Terminal sets up NVIDIA and AMD cards only (Intel Arc cards have a separate installer), so Strata wrote the "
                             f"run settings itself from the prepared model files already on this computer ({path.name}). No model files were downloaded.")
         self.emit("model", f"Used your prepared model files and wrote the run settings ({path.name}); this card is not one the built-in downloader sets up.", 100, level="warn")
@@ -2522,6 +2575,24 @@ class Runner:
         s.family, s.model, s.model_path = "deepseek41", model, str(folder)
         self.emit("model", f"These files are DeepSeek-V4.1-Flash {d.get('label', model)}; they are used where they are.", None)
         return True
+
+    def move_adopted_tier(self, path: Path, cfg: dict, backend: str | None) -> None:
+        """One engine (owner, 2026-12-14): a Qwen4 .strata tier adopted from the person's own folder is written in the shape of the standalone host (adopt.plan), and only AMD has that host.  On NVIDIA and Intel the config
+        is converted to the main `strata` route right here (the same one-time move as `strata models move-to-main`, nothing downloaded), so the start that follows runs on the engine the package has.  A move that does
+        not happen (short disk, no tokenizer) is said in one line and leaves the config as it is."""
+        from strata_control import qwen4_family
+        try:
+            if self.s.family != qwen4_family.FAMILY or qwen4_family.has_q4lite(backend) or str(backend or "").lower() == "metal":
+                return
+            if qwen4_family.program_of(cfg.get("exe")) != qwen4_family.STRATA_PROGRAM:
+                return
+            from strata_cli import route_move_cmd
+            self.emit("model", "Preparing your Qwen4-35B-A3B files for the engine (one time) ...", 100)
+            got = route_move_cmd.run_move(path, lambda ev: self.emit("model", str(ev.get("text") or ev.get("step") or ""), 100) if ev.get("text") else None)
+            if not got.get("moved"):
+                self.emit("model", str(got.get("note") or "The model could not be prepared for the engine."), 100, level="warn")
+        except Exception as e:                                # noqa: BLE001 - the adoption itself worked; the start says what is missing
+            self.emit("model", f"The model could not be prepared for the engine ({e}).", 100, level="warn")
 
     def check_own_files(self) -> None:
         """The person's own model files, looked at once: a path that is not there or holds no model is said in plain words first, and the
@@ -2721,7 +2792,8 @@ class Runner:
                 "backend": backend, "archs": archs, "mtp_here": drafting.mtp_ready(args) if cfg else None,
                 "pack": drafting.custom_pack(cfg), "tap": drafting.custom_tap(cfg),     # the config's own DFlash2 drafter (dflash2.pack / draft_model) and its tap style
                 "blocked": drafting.blocked_by(args, split=split, slots=int(self.s.parallel or 0), named=drafting.normalize(mode) == "dflash2", backend=backend, slot_drafts=slot_drafts),
-                "slots_none": drafting.slots_draft_nothing(drafting.merged_args(cfg), int(self.s.parallel or 0))}
+                "slots_none": drafting.slots_draft_nothing(drafting.merged_args(cfg), int(self.s.parallel or 0)),
+                "mtp_dropped": drafting.batch_mtp_dropped(drafting.merged_args(cfg), int(self.s.parallel or 0), len(self.s.gpus) if split else 1)}
 
     def drafting_signals(self, cfg: dict, want: dict) -> dict:
         """The two signals drafting.tuned_applies reads besides the backend and the card: the arguments (--expert-cache and the others the confidence reads, with the person's own
@@ -2838,7 +2910,8 @@ class Runner:
         base = read_config(base_path)
         if base.get("arch") == "qwen38_dense":
             from strata_control.qwen38_dense import arguments
-            cfg = dict(base)
+            from strata_control.control_vector import configure
+            cfg = configure(dict(base), getattr(self.s, "control_vector", None))
             cfg.update(host=acc.host_for(self.s.access), port=int(self.s.port), open_browser=False)
             if self.s.api_key:
                 cfg["api_key"] = self.s.api_key
@@ -4001,6 +4074,8 @@ class Runner:
         a card near a class line where setup and the start read the context differently): setup runs again and fetches the layer with its own download
         lines, then the start decides again. Offline (setup goes on without the layer) or a server that does not answer: the start goes on without, with
         the start's own line. Never stops the launch."""
+        if self.is_native_strata_family():                   # no MTP layer to fetch: drafter is embedded in the .strata file
+            return self.repair_qwen4_mtp(base_path) if self.is_qwen4() else base_path
         from strata_control import drafting
         try:
             cfg = read_config(base_path)
@@ -4022,6 +4097,37 @@ class Runner:
             return base_path
         finally:
             self._layer_fetch = False
+
+    def repair_qwen4_mtp(self, base_path: Path) -> Path:
+        """0.2.32, the owner's "Auto-repair on Load": a Qwen4 .strata tier on the main engine whose draft layer is missing while Drafting Auto means the MTP on this card
+        (strata_control/qwen4_mtp_repair.needed) runs setup again with Drafting still Auto; setup fetches the pinned layer, checks it, converts it and writes the run config's
+        draft-layer keys (install_qwen4_main, qwen4_main_repairs_drafter).  It never stops the start: offline, no room or an error leave the model starting without it."""
+        from strata_control import drafting, qwen4_mtp_repair
+        try:
+            cfg = read_config(base_path)
+            want = self.drafting_inputs(cfg)
+            vram = drafting.card_vram_mib(cfg, want.get("backend"), want.get("archs"))
+            if not qwen4_mtp_repair.needed(cfg, vram_gib=(float(vram) / 1024.0) if vram else None):
+                return base_path
+        except Exception:                                    # noqa: BLE001 - a question asked early is never a reason to stop a launch
+            return base_path
+        self.emit("model", qwen4_mtp_repair.repair_line(cfg), None)
+        self._qwen4_mtp_repair = True
+        try:
+            got = self.ensure_model()
+        except Cancelled:
+            raise
+        except LaunchError:                                  # the layer could not be had: the start goes on without it and says so
+            self.emit("model", qwen4_mtp_repair.FAILED_LINE, None, level="warn")
+            return base_path
+        finally:
+            self._qwen4_mtp_repair = False
+        try:
+            if not qwen4_mtp_repair.layer_present(read_config(got)):
+                self.emit("model", qwen4_mtp_repair.FAILED_LINE, None, level="warn")
+        except Exception:                                    # noqa: BLE001
+            pass
+        return got
 
     def note_setup_lines(self, lines: list[str]) -> None:
         """Remember that setup could not fetch the draft layer because this computer is offline: tools/mtp_fetch.py's own line (netpolicy "offline"),

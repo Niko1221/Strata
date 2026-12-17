@@ -27,6 +27,9 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#if defined(__CUDACC__) && !defined(__HIPCC__) && __CUDACC_VER_MAJOR__ >= 13
+#include "native_fa4_decode.cuh"
+#endif
 
 namespace strata::kernels {
 namespace {
@@ -203,7 +206,18 @@ void native_flash_attn_short_step(const float* q, const uint16_t* k, const uint1
                           {step, kStepCount * 4, 4}, {output, 24 * 256 * 4, 4},
                           {status, 4, 4}, {mask, 256 * 2, 2}};
     validate_spans(spans, mask ? 7 : 6);
-    attend<<<24, dim3(32, 4), 0, static_cast<cudaStream_t>(stream)>>>(q, reinterpret_cast<const half*>(k),
+#if defined(__CUDACC__) && !defined(__HIPCC__) && __CUDACC_VER_MAJOR__ >= 13
+    const int tile = fa4_decode::tile();
+    if (tile) {
+        auto launch = [&]<int N>() {
+            fa4_decode::decode<N><<<2, 256, 0, static_cast<cudaStream_t>(stream)>>>(q,
+                reinterpret_cast<const half*>(k), reinterpret_cast<const half*>(v), step,
+                max_context, output, status, reinterpret_cast<const half*>(mask));
+        };
+        if (tile == 32) launch.operator()<32>(); else launch.operator()<16>();
+    } else
+#endif
+        attend<<<24, dim3(32, 4), 0, static_cast<cudaStream_t>(stream)>>>(q, reinterpret_cast<const half*>(k),
         reinterpret_cast<const half*>(v), step, max_context, 256, 0.0625f, output, status, reinterpret_cast<const half*>(mask));
     const auto result = cudaGetLastError();
     if (result != cudaSuccess)

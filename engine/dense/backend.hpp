@@ -38,6 +38,7 @@ struct Backend {
     virtual void rope(float *x, int heads, int width, int pos, float base) = 0;
     virtual void attend(sd_config cfg, const float *q, const float *k, const float *v,
                         int length, float *scores, float *out) = 0;
+    virtual void remove_component(float *x, const float *u, int n, float alpha) = 0;
     virtual void swiglu(float *gate, const float *up, int n) = 0;
 };
 std::unique_ptr<Backend> cpu();

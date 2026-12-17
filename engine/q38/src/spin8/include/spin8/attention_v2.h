@@ -1,6 +1,7 @@
 #ifndef SPIN8_ATTENTION_V2_H
 #define SPIN8_ATTENTION_V2_H
 #include "spin8/spin8.h"
+#include "spin8/query_v3.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -78,6 +79,10 @@ void spin8_attention_v2_plan_free(spin8_attention_v2_plan *);
 spin8_status spin8_attention_v2_execute(const spin8_attention_v2_plan *,
                                         const spin8_attention_v2_request *,
                                         size_t request_bytes);
+/* Opt-in FP64 CPU path: v3 on positioned Q only, before shared basis. */
+spin8_status spin8_attention_v2_execute_query_v3(
+    const spin8_attention_v2_plan *, const spin8_attention_v2_request *,
+    size_t request_bytes, const spin8_query_v3_controller *);
 #ifdef __cplusplus
 }
 #endif

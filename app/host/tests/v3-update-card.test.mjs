@@ -73,7 +73,7 @@ test('the buttons are off while another operation runs; a running update shows n
 
 test('a failed update shows Control\'s sentence with Try again, and the Update button stays', () => {
   updateLater.clear();
-  const out = html(props({ job: { state: 'error', kind: 'update-model', error: 'Not enough free disk space for the update. The model keeps running as it is.' } }));
+  const out = html(props({ job: { state: 'error', kind: 'update-model', error: 'Not enough free disk space for the update. Nothing was changed.' } }));
   assert.match(out, /Not enough free disk space for the update/);
   assert.match(out, />Try again</);
   assert.match(out, />Update</);

@@ -116,6 +116,9 @@ for (const mismatch of ['q36', 'deepseek', 'prism', 'turboquant', 'swift', 'wron
 test('custom vectors/user_args survive OFF, default and rejected ON, even with the same basename elsewhere', async () => {
   const f = fixture();
   try {
+    // Launch fingerprints include the bytes of explicit vector files.
+    mkdirSync(join(f.repo, 'my vectors'), { recursive: true });
+    cpSync(projectionVectorPath(f.repo), join(f.repo, 'my vectors', VECTOR_FILE));
     const custom = projectionArgs(join(f.repo, 'my vectors', VECTOR_FILE));
     write(f, { ...read(f), args: ['--max-context', '32768', ...custom], user_args: custom, args_written: ['--max-context', '32768'] });
     await f.control.refresh(true);

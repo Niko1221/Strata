@@ -558,6 +558,13 @@ def overlay(cfg: dict[str, Any], *, now: dict[str, Any] | None = None, use: str 
             sampling = dict(out.get("sampling") or {})
             sampling.setdefault("strata_tune", {k: v for k, v in s["per_request"].items() if v is not None})
             out["sampling"] = sampling
+        # Use the preset actually applied (including a concurrency stand-in), not the last job.
+        saved = preset.get("choices") or {}
+        mode = saved.get("steering_mode")
+        if (digest and stale["state"] == "fresh" and saved.get("model") == choices["model"]
+                and saved.get("model_file") == choices["model_file"]
+                and (saved.get("use"), mode) in (("chat", "text"), ("coding", "code"))):
+            info.update(steering_mode=mode, steering_model=digest)
         info.update({"applied": True, "args": s.get("args"), "env": s.get("env"), "per_request": s.get("per_request"),
                      "answers": preset.get("answers"), "notice": notice(preset)})
         return out, info

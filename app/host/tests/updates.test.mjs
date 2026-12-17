@@ -1,18 +1,34 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { checkUpdates } from '../server/updates.mjs';
+import { assertUpdateOrigin } from '../server/native-control.mjs';
+import { checkComponentUpdates } from '../server/updates.mjs';
+test('native update requires a single exact fork origin', () => {
+ const url = 'https://github.com/zapabob/Strata';
+ for (const value of [url, url+'.git\r\n']) assertUpdateOrigin(value);
+ for (const value of ['', undefined, url+'/other', url+'\n'+url, 'https://github.com/Niko1221/Strata']) assert.throws(()=>assertUpdateOrigin(value));
+});
+test('a missing or failed shell updater cannot authorize an app install', async () => {
+ const control = { updateCheck: async () => ({ok:true,app:{status:'available',offered:'0.12.5'}}) };
+ for (const appUpdater of [null,{check:async()=>{throw Error('missing signature')}}]) {
+  assert.equal((await checkComponentUpdates({control,appUpdater})).strata.canInstall,false);
+ }
+});
 const installed = { appVersion: '0.1.0', engineVersion: 'strata-engine 0.1.0' };
 const response = releases => async () => ({ ok: true, json: async () => releases });
 const release = (tag, extra = {}) => ({ tag_name: tag, html_url: `https://github.com/zapabob/Strata/releases/tag/${tag}`, ...extra });
 
 test('release checks use the Hakua fork and retain only its release links',async()=>{
- const result=await checkUpdates(installed,async url=>{
+ const result=await checkUpdates(installed,async (url,options)=>{
+  assert.equal(options.redirect,'error');
   assert.equal(url,'https://api.github.com/repos/zapabob/Strata/releases?per_page=30');
   return {ok:true,json:async()=>[release('v0.2.0')]};
  });
  assert.equal(result.strata.releaseUrl,'https://github.com/zapabob/Strata/releases/tag/v0.2.0');
  const upstream=await checkUpdates(installed,response([release('v0.2.0',{html_url:'https://github.com/Niko1221/Strata/releases/tag/v0.2.0'})]));
  assert.equal(upstream.strata.releaseUrl,undefined);
+ const wrong=await checkUpdates(installed,response([release('v0.2.0',{html_url:release('v0.1.0').html_url})]));
+ assert.equal(wrong.strata.releaseUrl,undefined);
 });
 
 test('release checks compare stable versions and preserve installer capability truth', async () => {

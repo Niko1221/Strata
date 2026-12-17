@@ -1,3 +1,4 @@
+#include "strata/kernels/trunk_project.hpp"
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Strata Contributors
 //
@@ -430,7 +431,7 @@ bool ErgoCudaEngine::forward_token(int token_id, int pos, std::vector<float>& lo
     const int NKV = cfg.num_key_value_heads;
     const int GRP = cfg.num_kv_groups();
     const int E   = cfg.num_experts;
-    const int K   = cfg.num_experts_per_tok;
+    const auto [K_sel, K_den] = moe_topk_plan(cfg);
     const bool is_fp8 = (d.opts.kv_dtype == KvDtype::FP8_E4M3);
     cudaStream_t cs = d.compute_stream;
 
@@ -529,15 +530,16 @@ bool ErgoCudaEngine::forward_token(int token_id, int pos, std::vector<float>& lo
             std::iota(idx.begin(), idx.end(), 0);
             for (int e = 0; e < E; ++e) rscores[e] = 1.0f / (1.0f + std::exp(-rlogits_h[e]));
             const auto& rbias = trunk_h[buf].router_bias;
-            std::partial_sort(idx.begin(), idx.begin() + K, idx.end(), [&](int a, int b) {
+            std::partial_sort(idx.begin(), idx.begin() + K_sel, idx.end(), [&](int a, int b) {
                 return (rscores[a] + rbias[a]) > (rscores[b] + rbias[b]);
             });
 
             float w_sum = 0.0f;
-            std::vector<float> topw(K);
-            for (int k = 0; k < K; ++k) { topw[k] = rscores[idx[k]]; w_sum += topw[k]; }
+            std::vector<float> topw(K_sel);
+            for (int k = 0; k < K_sel; ++k) topw[k] = rscores[idx[k]];
+            for (int k = 0; k < K_den; ++k) w_sum += topw[k];
             const float norm_sc = (w_sum > 0.0f) ? (cfg.moe_routed_scaling_factor / w_sum) : 0.0f;
-            for (int k = 0; k < K; ++k) topw[k] *= norm_sc;
+            for (int k = 0; k < K_sel; ++k) topw[k] *= norm_sc;
 
             // 8b. Shared expert (already in trunk_dev!)
             const int SH = cfg.shared_intermediate_size;
@@ -548,7 +550,7 @@ bool ErgoCudaEngine::forward_token(int token_id, int pos, std::vector<float>& lo
 
             // 8c. Top-K routed experts (Tier-0 VRAM LRU -> Tier-1 Host RAM LRU -> Tier-2 Disk)
             const int I_moe = cfg.moe_intermediate_size;
-            for (int k = 0; k < K; ++k) {
+            for (int k = 0; k < K_sel; ++k) {
                 const int eid = idx[k];
                 const ErgoExpertHost* exp_h = nullptr;
                 if (!d.store->get_expert(il, eid, exp_h, err)) return false;
@@ -580,6 +582,7 @@ bool ErgoCudaEngine::forward_token(int token_id, int pos, std::vector<float>& lo
         // 9. Folded post-FFN norm + residual gate
         cuda::k_post_norm_resid_gate_f32<<<1, 256, 0, cs>>>(
             d.d_ffn_out, tb.post_ffn_norm, d.d_ffn_inp, tb.ffn_resid_scale, d.d_x, H, cfg.rms_norm_eps);
+        strata::trunk_project::gpu(il, d.d_x, 1, cs);
     }
 
     // 10. Final RMSNorm + Chunked LM Head

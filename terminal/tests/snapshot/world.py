@@ -272,6 +272,12 @@ class World:
             as_machine = _SysAs({"windows": "win32", "linux": "linux", "macos": "darwin"}[m.os])
             st.enter_context(mock.patch.object(childenv, "sys", as_machine))
             st.enter_context(mock.patch.object(launch_catalog, "sys", as_machine))
+            # The Arc setup route also consults a platform flag cached at import time.
+            from strata_cli.launch import runner as launch_runner
+            from strata_control import intel_app
+            st.enter_context(mock.patch.object(intel_app, "sys", as_machine))
+            st.enter_context(mock.patch.object(launch_runner, "sys", as_machine))
+            st.enter_context(mock.patch.object(launch_runner, "WINDOWS", m.os == "windows"))
             yield self
         os.environ.clear()
         os.environ.update(saved_env)

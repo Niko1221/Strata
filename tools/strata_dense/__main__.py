@@ -10,6 +10,39 @@ from time import perf_counter
 from . import Engine, inspect
 
 
+def _q38(args) -> int:
+    import math
+    import subprocess
+    from .model import _Header
+
+    if args.library is not None or args.device is not None or args.prompt_ids is None:
+        raise ValueError("--q38-engine requires --prompt-ids without --library or --device")
+    ids = [int(i) for i in args.prompt_ids.split(",")]
+    if min(ids) < 0 or args.max_tokens < 1 or len(ids) + args.max_tokens > args.context:
+        raise ValueError("Invalid prompt IDs or context budget")
+    cmd = [str(args.q38_engine.resolve()), "--model", str(args.model), "--ctx-size", str(args.context),
+           "--tokens", ",".join(map(str, ids)), "--n", str(args.max_tokens)]
+    spec = args.control_vector_scaled
+    if spec is not None:
+        path, sep, scale = spec.rpartition(":")
+        if not path or not sep or not math.isfinite(float(scale)) or not float(scale) or "_" in scale:
+            raise ValueError("Expected FILE:SCALE with finite nonzero scale")
+        cmd.extend(["--control-vector-scaled", spec])
+        if args.control_vector_layer_range:
+            first, last = args.control_vector_layer_range
+            meta = _Header(args.model).metadata
+            trunk = meta["qwen35.block_count"] - meta.get("qwen35.nextn_predict_layers", 0)
+            if not 1 <= first <= last <= trunk:
+                raise ValueError(f"Expected inclusive trunk layers 1..{trunk} (MTP excluded)")
+            cmd.extend(["--control-vector-layer-range", str(first), str(last)])
+        if args.cvec_mode:
+            cmd.extend(["--cvec-mode", args.cvec_mode])
+    elif args.control_vector_layer_range or args.cvec_mode:
+        raise ValueError("Layer range and mode require --control-vector-scaled")
+    # Control vectors belong to the native session, never a shared KV cache.
+    return subprocess.run(cmd, check=False).returncode
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
@@ -19,13 +52,23 @@ def main(argv=None) -> int:
     action.add_argument("--prompt", help="raw text completion")
     action.add_argument("--chat", help="one Qwen3 user message, thinking disabled")
     parser.add_argument("--library", type=Path, help="path to a trusted Strata dense shared library")
-    parser.add_argument("--device", default="cpu", help="cpu (default) or cuda:N")
+    parser.add_argument("--device", help="cpu (default) or cuda:N")
     parser.add_argument("--context", type=int, default=512)
     parser.add_argument("--max-tokens", type=int, default=32)
+    parser.add_argument("--q38-engine", type=Path, help="trusted Q38 CUDA executable (token IDs only)")
+    parser.add_argument("--control-vector-scaled", metavar="FILE:SCALE")
+    parser.add_argument("--control-vector-layer-range", type=int, nargs=2, metavar=("START", "END"))
+    parser.add_argument("--cvec-mode", choices=("project", "add"))
     args = parser.parse_args(argv)
-    if not args.inspect and args.library is None:
-        parser.error("generation requires --library")
     try:
+        if args.q38_engine is not None:
+            return _q38(args)
+        if args.control_vector_scaled is not None or args.control_vector_layer_range or args.cvec_mode:
+            parser.error("control vectors require --q38-engine; Dense DLL is not wired")
+        if not args.inspect and args.library is None:
+            parser.error("generation requires --library")
+        if args.device is None:
+            args.device = "cpu"
         model = inspect(args.model)
         if args.inspect:
             print(json.dumps(model.summary()))

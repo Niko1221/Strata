@@ -90,9 +90,9 @@ export function verifyTree(source, staged, {pythonOnly=false}={}) {
   }
 }
 /** Check the package against its manifest before probing the actual executable. */
-export function verifyEngine(folder, version) {
+export function verifyEngine(folder, version, expectedId='strata-engine') {
   const manifest=JSON.parse(readFileSync(join(folder,'engine-component.json'),'utf8'));
-  if(manifest.id!=='strata-engine' || manifest.version!==version || !Array.isArray(manifest.files) || !manifest.files.length) throw new Error('Stale or invalid bundled engine');
+  if(!['strata-engine','strata-q4-lite'].includes(expectedId) || manifest.id!==expectedId || (expectedId==='strata-q4-lite' && manifest.shape!=='q4_lite') || manifest.version!==version || !Array.isArray(manifest.files) || !manifest.files.length) throw new Error('Stale or invalid bundled engine');
   if(!manifest.files.some(entry=>entry.path===manifest.entrypoint)) throw new Error('Engine entrypoint is not in the manifest');
   for(const entry of manifest.files) {
     if(typeof entry.path!=='string' || isAbsolute(entry.path) || entry.path.split(/[\\\\/]/).some(part=>!part || part==='..' || part==='.')) throw new Error('Unsafe engine manifest path');

@@ -380,6 +380,10 @@ int main(int argc, char** argv) {
     bool det_flag = true, want_margins = false;
     int ab_rounds = 0, trace_m = 0, trace_off = 0, trace_mut = -1, dump_layer_arg = -1;
     bool ab_sab = false, alloc_only = false, knobs16 = false, dfly_warm = false;
+#if HY4_CUDA
+    strata::trunk_project::Session projection;
+    if (!projection.parse(argc, argv)) return 2;
+#endif
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto nxt = [&]() {
@@ -512,6 +516,11 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
+#if HY4_CUDA
+    if (!projection.path.empty() && (serve || session_reuse || !cc_dir.empty() || !info_file.empty() || alloc_only || !dump_dfly_batch.empty())) {
+        std::fprintf(stderr, "control-vector: requires fresh token CLI, no KV reuse\n"); return 2;
+    }
+#endif
     if (!info_file.empty()) return print_info(info_file, vision_path);
 #ifdef STRATA_HY4_DISTRIBUTED
     if (mpi_experts && (!serve || !gpus_csv.empty() || gpu > 0)) {
@@ -722,6 +731,9 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (max_ctx <= 0) max_ctx = dump_dfly_batch.empty() ? (T0 + gen + 16) : (dump_dfly_gen + 512);
+#if HY4_CUDA
+    if (!projection.load(g.man.c.hidden, g.man.c.n_layers, true)) return 2;
+#endif
     Runner r(g, max_ctx, std::max(chunk, 1));
     r.dump = dump;
     r.dump_dir = out_dir;

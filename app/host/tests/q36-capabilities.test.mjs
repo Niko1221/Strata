@@ -9,7 +9,7 @@ import { Q36_CAPABILITY_REVISION, Q36_SUPPORTED_FLAGS, isQwen36Config } from '..
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 
 test('the capability table matches the flags strata-q36 actually reads', () => {
-  const source = readFileSync(join(root, 'src', 'qwen35', 'q36_engine.cu'), 'utf8');
+  const source = readFileSync(join(root, 'engine', 'src', 'qwen35', 'q36_engine.cu'), 'utf8');
   const start = source.indexOf('int strata::qwen35::run');
   const run = source.slice(start, source.indexOf('if (model.empty())', start));
   const found = [...run.matchAll(/a == "(--[^"]+)"/g)].map(match => match[1]);

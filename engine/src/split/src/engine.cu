@@ -28,6 +28,7 @@
 #include "hip/rccl.h"
 #endif
 
+#include "projection.cuh"
 namespace fnx {
 
 
@@ -172,6 +173,11 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         ck(cudaEventCreate(&b->ev1), "event");
         own_event(b->ev1);
         const int P = MAXT * TOPK, ffs = w.ff1 - w.ff0;
+        if (!projection().rows.empty()) {
+            const auto& v = projection().rows;
+            b->directions = dalloc<float>(v.size());
+            ck(cudaMemcpy(b->directions, v.data(), v.size() * sizeof(float), cudaMemcpyHostToDevice), "directions");
+        }
         b->R = dalloc<float>((size_t) MAXT * D);
         b->mixed = dalloc<float>((size_t) MAXT * N);
         b->bo_a = dalloc<float>((size_t) MAXT * N);
@@ -1035,7 +1041,10 @@ void Engine::enqueue(int T, bool dumps) {
         dd("hc_mixed", l, cb_[0]->mixed, N);
         dd("mixer_out", l, cb_[0]->bo_a, N);
         // ---- FFN half
-        each([&](int, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl); });
+        each([&](int, CardBuf& b, const CardW& w) {
+            ffn_half(T, call, b, w, w.L[l], b.R, b.ctl);
+            project_ffn(l, T, b.R, b.bo_f, b.inj_f, b.directions, b.st);
+        });
         df2_tap_window(l, T);
         ++call;
         dd("ffn_mixed", l, cb_[0]->mixed, N);
@@ -1119,7 +1128,10 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
             ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.ctl + 1), call, b.st);
         });
         ++call;
-        each([&](int, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl); });
+        each([&](int, CardBuf& b, const CardW& w) {
+            ffn_half(T, call, b, w, w.L[l], b.R, b.ctl);
+            project_ffn(l, T, b.R, b.bo_f, b.inj_f, b.directions, b.st);
+        });
         ++call;
     }
     each([&](int, CardBuf& b, const CardW& w) {
@@ -1204,7 +1216,10 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
             ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.ctl + 1), call, b.st);
         });
         ++call;
-        each([&](int, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl); });
+        each([&](int, CardBuf& b, const CardW& w) {
+            ffn_half(T, call, b, w, w.L[l], b.R, b.ctl);
+            project_ffn(l, T, b.R, b.bo_f, b.inj_f, b.directions, b.st);
+        });
         df2_tap_window(l, T);
         ++call;
     }

@@ -47,10 +47,12 @@ export const isDsv41Family=(family:{family?:string;title?:string})=>/^(?:dsv41|d
 /** The groups that run on their own native `.strata` program (host: server/native-strata.mjs): Hy4-Flash, Inkling-2-Mini, Ling-3.2-Air, Qwen4-35B-A3B. */
 export const isNativeStrataFamily=(group?:string)=>group===HY4_FAMILY||group===INKLING_FAMILY||group===LING_FAMILY||group===QWEN4_FAMILY;
 /** Display groups are distinct from the engine's installation family IDs. */
-export function nativeCatalogModels(families:NativeFamily[],installed?:readonly CustomRow[]|null):CatalogModel[]{
+export function nativeCatalogModels(families:NativeFamily[],installed?:readonly CustomRow[]|{installed?:{models?:readonly CustomRow[]|null}|null}|null):CatalogModel[]{
  // The person's own builds (installed rows with custom:true) are versions of their parent model, listed after the official ones.
  const official=officialCatalogModels(families);
- return official.length?withCustomBuilds(official,installed):official;
+ // Older callers pass the host snapshot; current screens pass its model rows directly.
+ const rows=installed && 'installed' in installed ? installed.installed?.models : installed;
+ return official.length && Array.isArray(rows)?withCustomBuilds(official,rows):official;
 }
 function officialCatalogModels(families:NativeFamily[]):CatalogModel[]{
  if(!families.length)return[];

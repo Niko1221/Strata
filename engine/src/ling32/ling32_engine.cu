@@ -12,6 +12,11 @@
 #include <memory>
 #include <set>
 
+#ifdef STRATA_L32_PROJECT_CUDA
+#include "../ink_l32_project.hpp"
+#include "../../q38/src/cvec_kernels.cuh"
+#endif
+
 namespace strata::ling32 {
 
 namespace {
@@ -565,6 +570,9 @@ struct Ling32Engine::StageCtx {
     }
 
 
+#ifdef STRATA_L32_PROJECT_CUDA
+    qwen38::CvecRuntime projection;
+#endif
     bool init(std::string& err) {
         const EngineOptions& o = E.opt;
         if (!cu(cudaSetDevice(device), "cudaSetDevice", err)) return false;
@@ -577,6 +585,18 @@ struct Ling32Engine::StageCtx {
         Nmax = o.max_tokens;
         lrows_full = o.logits_rows > 0 ? std::min<int>(o.logits_rows, Nmax) : Nmax;
         D = c.D;
+#ifdef STRATA_L32_PROJECT_CUDA
+        const auto& cv = inkling_l32::options;
+        if (!cv.path.empty()) {
+            if (layer_first != 0 || layer_last != c.n_layers) {
+                err = "control vector requires single-stage CUDA";
+                return false;
+            }
+            try {
+                qwen38::cvec_load(projection, cv.path, cv.scale, cv.first, cv.last, 0, D, c.n_layers);
+            } catch (const std::exception& ex) { err = ex.what(); return false; }
+        }
+#endif
         C = c.kda_channels();
         Kmax = std::max({D, C, c.I_dense, c.I_shared, c.H * c.vhead});
         if (!cu(cudaMalloc(reinterpret_cast<void**>(&ecnt), 32 * sizeof(int)), "cudaMalloc", err) || !cu(cudaMemset(ecnt, 0, 32 * sizeof(int)), "cudaMemset", err)) return false;
@@ -1159,6 +1179,12 @@ struct Ling32Engine::StageCtx {
         const bool fr = L.is_moe && N <= 16 && E.opt.fuse_router && gpu::router_fused_ok(D, c.n_exp, c.n_group, c.top_k, c.topk_group);   // decode: post_ln rmsnorm + gate + routing in one kernel
         if (!fr) gpu::rmsnorm(x, L.post_ln, c.eps, cur, N, D, st);
         if (L.is_moe) moe_ffn(il, N, fr); else dense_ffn(il, N);
+#ifdef STRATA_L32_PROJECT_CUDA
+        if (projection.d_dir && il >= projection.first - 1 && il < projection.last) {
+            projection.apply(x, N, D, il, st);
+            h_ready = false; // Fused combine normalized the unprojected residual.
+        }
+#endif
     }
 
     // ---- layer-major prefill of a whole prompt span (L32-PREFILL): the residual of every token of the span lives in xs; layer il runs over all sub-chunks before layer il + 1 starts

@@ -1,4 +1,4 @@
-"""The release app configuration: the engine travels inside every installer, the updater signs, the Mac minimum matches the Metal engine."""
+"""Separate runtime distribution, tester bundle, updater signing and Metal minimum."""
 from __future__ import annotations
 
 import json
@@ -26,9 +26,16 @@ def merge_patch(base, patch):
 
 
 class ReleaseConfig(unittest.TestCase):
-    def test_every_installer_bundles_the_engine(self):
-        self.assertEqual(load("tauri.conf.json")["bundle"]["resources"]["resources/engine-bundle"], "engine-bundle")
-        self.assertEqual(load("tauri.tester.conf.json")["bundle"]["resources"]["resources/engine-bundle"], "engine-bundle")   # the same place
+    def test_release_uses_separate_runtime_and_tester_bundles_engine(self):
+        base = load("tauri.conf.json")
+        for config in (base, merge_patch(base, load("tauri.release.conf.json"))):
+            resources = config["bundle"]["resources"]
+            self.assertEqual(resources["resources/control"], "control")
+            for runtime in ("engine-bundle", "local-backends"):
+                self.assertNotIn("resources/" + runtime, resources)
+                self.assertNotIn(runtime, resources.values())
+        tester = merge_patch(base, load("tauri.tester.conf.json"))
+        self.assertEqual(tester["bundle"]["resources"]["resources/engine-bundle"], "engine-bundle")
 
     def test_the_release_overlay_makes_signed_updater_artifacts(self):
         self.assertIs(load("tauri.release.conf.json")["bundle"]["createUpdaterArtifacts"], True)
@@ -39,13 +46,14 @@ class ReleaseConfig(unittest.TestCase):
 
     def test_the_updater_points_at_github_releases(self):
         up = load("tauri.conf.json")["plugins"]["updater"]
-        self.assertEqual(up["endpoints"], ["https://github.com/Niko1221/Strata/releases/latest/download/latest.json"])
+        self.assertEqual(up["endpoints"], ["https://github.com/zapabob/Strata/releases/latest/download/latest.json"])
         self.assertNotIn("REPLACE", up["pubkey"])
 
     def test_the_update_overlay_drops_only_the_engine(self):
         """The app update (latest.json) is built with tauri.update.conf.json: the same app without engine-bundle, so one update
         fits every installer variant (CUDA 13, CUDA 12, AMD) and downloads 0 engine bytes. Engines come per card from the feed."""
-        full = load("tauri.conf.json")
+        full = merge_patch(load("tauri.conf.json"), load("tauri.tester.conf.json"))
+        self.assertIn("resources/engine-bundle", full["bundle"]["resources"])
         update = merge_patch(full, load("tauri.update.conf.json"))
         self.assertNotIn("resources/engine-bundle", update["bundle"]["resources"])
         self.assertEqual({k: v for k, v in full["bundle"]["resources"].items() if k != "resources/engine-bundle"}, update["bundle"]["resources"])

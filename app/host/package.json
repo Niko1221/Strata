@@ -1,7 +1,7 @@
 {
   "name": "strata",
   "private": true,
-  "version": "0.12.6",
+  "version": "0.12.7",
   "type": "module",
   "description": "Strata \u2014 local AI, tuned to one model. Web shell + engine host.",
   "scripts": {
@@ -41,7 +41,7 @@
     "@vitejs/plugin-react": "^4.3.4",
     "playwright-core": "^1.63.0",
     "typescript": "^5.7.3",
-    "vite": "^6.0.7"
+    "vite": "^6.4.6"
   },
   "engines": {
     "node": ">=24.22.3"

@@ -6,8 +6,8 @@ certifi==2026.10.19 \
     --hash=sha256:42d35340cc5b9ba78e818ddbff0c5b1c2b779de448a340fd1b989f5fa8670e1b
 charset-normalizer==3.5.1 \
     --hash=sha256:b9af956078716df40d985fb0dfeb2c2120c5ca92ba4ff4b388acfd01cdc14d08
-hakua-memory==0.4.0 \
-    --hash=sha256:1346910301f5a309f3ad6fb9075ab860da808eeea471b0a447f769399e3d1b9e
+hakua-memory==0.5.1 \
+    --hash=sha256:05fb5c4da6bb1223cbb05e41bda9173c13a426a72b95690ce114547b7e91f0d8
 idna==3.20 \
     --hash=sha256:ab7ae7122974553370f0bdb919e1a960b2cd1bc1ef0276416d896db81c14582c
 jinja2==3.1.6 \

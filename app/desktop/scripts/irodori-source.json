@@ -1,0 +1,11 @@
+{
+  "source": "https://github.com/zapabob/irodori-CPU-windows",
+  "commit": "208be31a30e2c0e45b40513e82bf048ded735386",
+  "build": "Windows x64 Clang 22.1.8 Ninja Release static CRT",
+  "sha256": {
+    "bin/irodori-cpu-say.exe": "da6b07bb7aa799622ec6b28a9141714b189f0de7ef014e63a33bf433b3e8ca9e",
+    "bin/irodori-cpu-worker.exe": "e256d1a39b6b6d70771ed74c9164e6be6a5549473f1d817ece89a0cc9e861096",
+    "LICENSE": "6aff0b9ff4a341dd7cccd11103147a598085be21a240102f8a75719f374e97d8",
+    "NOTICE.md": "513d4d8a6ef5bc35b71262298cffcb9e5a6d853a5eed2ad586847d7d4054a8f7"
+  }
+}

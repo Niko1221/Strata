@@ -282,7 +282,14 @@ class ThePackagingLists(unittest.TestCase):
         stage = (ROOT.parent / "app" / "desktop" / "scripts" / "stage-control.py").read_text(encoding="utf-8")
         self.assertIn("pt.INSTALLER_DATA", stage)
         source = (ROOT.parent / "tools" / "packaging" / "package_terminal.py").read_text(encoding="utf-8")
-        self.assertIn("shutil.copytree(source / INSTALLER_DATA, folder / INSTALLER_DATA", source)
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            staged = Path(tmp)
+            pt.add_installer(staged)
+            def contents(folder):
+                return {p.relative_to(folder): p.read_bytes() for p in folder.rglob("*")
+                        if p.is_file() and "__pycache__" not in p.parts}
+            self.assertEqual(contents(staged / pt.INSTALLER_DATA), contents(ROOT / pt.INSTALLER_DATA))
         self.assertNotIn("draft_vocab_", source.replace("draft_vocab\"", ""), "a per-file list would need every registered file named: none exists, the folder is copied")
         for name in drafting.VOCAB_FILES.values():
             self.assertTrue((ROOT / pt.INSTALLER_DATA / name).is_file(), name)

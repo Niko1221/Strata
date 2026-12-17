@@ -172,6 +172,7 @@ from strata_control import draft_layer  # noqa: E402
 from strata_control import drafting  # noqa: E402
 from strata_control import vram_fit  # noqa: E402
 from strata_control import ram_fit  # noqa: E402
+from strata_control import control_vector  # noqa: E402
 from strata_control import user_args  # noqa: E402
 from strata_control import gpu_roles  # noqa: E402
 from serve import ready as ready_file  # noqa: E402
@@ -1503,12 +1504,18 @@ class StrataEngine:
                 raise OSError("Qwen3.6 engine binary changed after KV capability negotiation")
             if memory_cap and q36_binary_sha256(exe) != memory_cap["binarySha256"]:
                 raise OSError("Qwen3.6 engine binary changed after memory capability negotiation")
+            _, vector = control_vector.split(args)
+            if vector:
+                probe = q36_probe_capabilities(exe, vector_help=True)
+                control_vector.require_support(vector, probe.get("help", ""))
+                if probe["sha256"] != q36_binary_sha256(exe):
+                    raise ValueError("control vector engine changed after capability check")
             proc = popen("the Strata engine", [exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=self.log, text=True, encoding="utf-8", errors="replace",
                               bufsize=1, env=child_env, **pin)    # (#5044: a byte that is not UTF-8 killed the reader thread)
             with self.__dict__.setdefault("_process_guard_lock", threading.RLock()):
                 self.proc = proc
-        except OSError:                                  # nothing started: the narrator stops, the log handle goes back
+        except (OSError, ValueError):                    # nothing started: the narrator stops, the log handle goes back
             loading.set()
             if log:
                 self.log.close()
@@ -1623,6 +1630,17 @@ class StrataEngine:
                 tail += "\n  (those are the launcher's own lines: the engine itself wrote nothing)"
             raise EngineDied(why + (f" (see {log})" if log else "") + note +
                              start_failure_hint(log, log_start) + tail)
+        if vector and not dense_reset_required:
+            try:
+                control_vector.confirm_loaded(vector, self.info.get("cvec"))
+            except ValueError as exc:
+                self.proc.kill()
+                self.proc.wait(timeout=5)
+                self.proc.stdin.close()
+                self.proc.stdout.close()
+                if log:
+                    self.log.close()
+                raise EngineDied(str(exc)) from exc
         if dense_reset_required and not (self.info.get("engine") == "qwen38_dense" and self.info.get("session_reset") == "every_request" and self.info.get("prefix") == 0 and self.info.get("private_kv") == "unsupported"):
             self.proc.kill()
             self.proc.wait(timeout=5)
@@ -2124,6 +2142,8 @@ class StrataEngine:
 
     @staticmethod
     def sampling_keys(sampling: dict, *, hy4: bool = False, inkling: bool = False, ling32: bool = False, split: bool = False, q4s: bool = False) -> str:
+        if (q4s or hy4 or inkling or ling32 or split) and "experimental_speed_projection" in sampling:
+            raise ValueError("request control vector switch unsupported by selected adapter")
         if q4s:
             # Qwen4's standalone engine (serve/qwen4_kind.py, qwen4_family.STRATA_GEN_KEYS): temperature, top_p, top_k (at most 64), min_p, the three penalties and their window, seed.  Never hold=, logprobs=, image=, the 
             # loop keys or any other: the engine answers `ERR unsupported key` (pen_from is added per continued leg by pen_from_key; thinking= is not needed: the template carries the level)
@@ -2321,12 +2341,22 @@ class StrataEngine:
         return ((" marks=" + ",".join(str(p) for p in marks) if marks else "") +
                 (f" tail={tail}" if pos(tail) else "") + (f" shared={shared}" if pos(shared) else ""))
 
+    def _vector_sampling(self, sampling):
+        # Older hosts inject a default true even on engines with no vector.
+        if sampling and "experimental_speed_projection" in sampling and str((getattr(self, "info", None) or {}).get("cvec", 0)) in ("0", "", "None"):
+            return {k: v for k, v in sampling.items() if k != "experimental_speed_projection"}
+        return sampling
+
     @staticmethod
     def projection_key(sampling: dict) -> str:
         """`cvec=0|1`: the experimental-speed-projection control vector for this request, when the engine was
         started with one (--control-vector-scaled; an engine without one ignores the key).  Absent = on."""
-        # Hakua fork: strata-inkling rejects cvec= as an unsupported key. Projection stays off here.
-        return ""
+        enabled = sampling.get("experimental_speed_projection")
+        if enabled is None:
+            return ""
+        if type(enabled) is not bool:
+            raise ValueError("experimental_speed_projection must be boolean")
+        return f" cvec={int(enabled)}"
 
     def _send(self, text: str):
         btrace("send>", text[:60])
@@ -2901,6 +2931,7 @@ class StrataEngine:
         self.progress, self.progress_ms, self.reused = None, 0, 0
         born = self.gen                                 # the engine process this request is sent to
         hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
+        sampling = self._vector_sampling(sampling)
         keys0 = self.sampling_keys({k: v for k, v in (sampling or {}).items() if k != HOLD_KEY},
                                    hy4=getattr(self, "hy4_engine", False),
                                    inkling=getattr(self, "inkling_engine", False),
@@ -3582,8 +3613,11 @@ class StrataEngine:
             from serve.output_language import dense_sampling_keys
             if embeddings or prefill_only:
                 raise ValueError("dense native does not support image input or reusable prefill")
+            if "experimental_speed_projection" in (sampling or {}):
+                raise ValueError("dense control vector is launch-only; request switching unsupported")
             keys = dense_sampling_keys(sampling or {})
         else:
+            sampling = self._vector_sampling(sampling)
             keys = self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False))
         head = f"GENI {int(max_new)}{keys}{rid_key} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}{rid_key}"
         if getattr(self, "output_language", "model-default") == "ja":
@@ -5027,6 +5061,21 @@ _PRE26_SAID: set = set()
 
 
 def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
+    raw = user_args.merge(cfg.get("args", []), user_args.capture(cfg))
+    _, requested = control_vector.split(raw, dense=cfg.get("arch") == "qwen38_dense")
+    if cfg.get("refusal_direction_removal") and not requested:
+        raise ValueError("projection requested without a verified control vector")
+    if requested and (cfg.get("split_fallback") or cfg.get("replicas") or cfg.get("arch") not in
+                      (None, "", "qwen4exp", "qwen38_dense") or hy4_kind.is_hy4(cfg) or
+                      inkling_kind.is_inkling(cfg) or ling32_kind.is_ling32(cfg) or qwen4_kind.is_qwen4(cfg)):
+        raise ValueError("control vector unsupported for selected adapter or fallback")
+    argv = _adapter_args(cfg, exe, announce=announce)
+    if control_vector.split(argv)[1] != requested:
+        raise ValueError("selected adapter changed control vector arguments")
+    return argv
+
+
+def _adapter_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
     """The engine's arguments: the config's, and with several GPUs the layer split across them ("layer_split" in the
     config: "auto" by default, or the first layer of each later GPU's share, e.g. "18" or "16,32"; see
     layer_split_value). `exe` is the engine program that will start: the drafter's flags follow what that program takes
@@ -5279,7 +5328,7 @@ def q36_parse_memory_capabilities(text: str) -> dict | None:
         return None
 
 
-def q36_probe_capabilities(exe: str) -> dict:
+def q36_probe_capabilities(exe: str, *, vector_help=False) -> dict:
     """Bounded no-model help query. Legacy help has no marker and remains unknown."""
     unknown = {"kvCapability": None, "memoryCapability": None}
     before = q36_binary_sha256(exe)
@@ -5313,6 +5362,8 @@ def q36_probe_capabilities(exe: str) -> dict:
         if q36_binary_sha256(exe) != before:
             return unknown
         text = chunks[0].decode("utf-8", errors="replace")
+        if vector_help:
+            return {"help": text, "sha256": before}
         return {key: {**cap, "binarySha256": before} if cap else None
                 for key, cap in (("kvCapability", q36_parse_kv_capabilities(text)),
                                  ("memoryCapability", q36_parse_memory_capabilities(text)))}
@@ -6010,6 +6061,8 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
     qwen4_kind.with_exact_default_env(cfg, env)      # a .strata build on a matched Strix Halo / a gfx1100: the engine's EXACT switches (a name of the person's in the environment or the config wins, =0 too)
     if qwen4_kind.is_qwen4(cfg):                     # #8413: a Windows start of the GGUF build keeps RAM free for the system (STRATA_RAM_KEEP_GIB; a value of the person's stays)
         qwen4_kind.with_ram_keep_env(cfg, user_args.merge(list(cfg.get("args") or []), user_args.capture(cfg)), env)
+        qwen4_kind.with_batch_slot_env(cfg, user_args.merge(list(cfg.get("args") or []), user_args.capture(cfg)), env)      # a main-route tier with several requests at once: the slots' K/V grows on demand (the engine reserves the whole context per slot otherwise)
+        qwen4_kind.with_dense_arena_env(cfg, user_args.merge(list(cfg.get("args") or []), user_args.capture(cfg)), env)     # a main-route tier on NVIDIA: the dense projections in one VRAM slab (more expert slots)
     # #6497: honor an explicit CPU thread cap (`--pool-workers N` or `threads`) in OpenMP/BLAS runtimes too unless
     # the user already set OMP_NUM_THREADS explicitly.
     pw = _configured_pool_workers(cfg)
@@ -12198,6 +12251,8 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
     """Start the run config's engine. A config written for the all-cards split engine (strata_control/split_engine.py) carries the
     normal layer-split config under "split_fallback": if that engine refuses or fails to come up, say so in one plain line and start the
     normal one instead, so a start never fails because of the option. Any other config starts exactly as before."""
+    if cfg.get("split_fallback") and (cfg.get("refusal_direction_removal") or control_vector.split(native_merged_args(cfg))[1]):
+        raise ValueError("control vectors cannot be carried through split fallback")
     fb = cfg.get("split_fallback")
     extra = [*(effort_end or []), *loop_think_id_args(cfg, exe, tok)]
     try:
@@ -12815,6 +12870,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             event_sink = None
 
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--control-vector-scaled", metavar="FILE:SCALE")
+    ap.add_argument("--control-vector-layer-range", nargs=2, metavar=("START", "END"))
+    ap.add_argument("--cvec-mode", choices=("add", "project"))
     ap.add_argument("--engine", choices=["mock", "strata"], default="mock")
     ap.add_argument("--config", help="strata engine config (JSON: exe, args, cwd, tokenizer, model_name), "
                                      "written by setup.py")
@@ -12939,7 +12997,13 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         ap.error("--shutdown-timeout must be in 0..300 seconds")
     config_bytes = Path(a.config).read_bytes() if a.config else b""
     cfg = parse_config_text(config_bytes.decode("utf-8-sig"), a.config) if a.config else {}   # Notepad adds a BOM
+    if vector := control_vector.cli_vector(a):
+        if a.engine != "strata" or not a.config or a.owner_fd is not None:
+            ap.error("control vector requires a standalone Strata run config")
+        cfg = control_vector.configure(cfg, vector)
     split_joined_args(cfg)
+    if control_vector.split(native_merged_args(cfg))[1] and (a.engine != "strata" or a.slot_save_path or cfg.get("slot_save_path")):
+        ap.error("control vectors require native execution without external slot save/restore")
     if a.config and a.engine == "strata" and not hy4_kind.is_hy4(cfg) and not inkling_kind.is_inkling(cfg) and not ling32_kind.is_ling32(cfg):     # (custom shape engines have no Flash-Next tuning knobs)
         cfg = apply_saved_tuning(cfg)
     attestation_key = os.environ.pop("STRATA_OWNER_ATTEST_KEY", None)

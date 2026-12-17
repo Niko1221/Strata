@@ -94,8 +94,10 @@
     ],
     "env_set": {
      "GGML_NO_BACKTRACE": "1",
+     "STRATA_HP_LIGHTCONE": "1",
      "STRATA_REQUIRE_Q36_KV": "0",
-     "STRATA_REQUIRE_Q36_PRIVATE_CACHE": "0"
+     "STRATA_REQUIRE_Q36_PRIVATE_CACHE": "0",
+     "STRATA_ROUTE_TAIL_SKIP": "0"
     },
     "notes": []
    }
@@ -183,7 +185,8 @@
     },
     "effort_position": "end",
     "aliases": [
-     "iq3_s"
+     "iq3_s",
+     "qwen IQ3_S"
     ],
     "api_key": "<KEY>",
     "engine_ready_s": 946
@@ -221,8 +224,10 @@
     ],
     "env_set": {
      "GGML_NO_BACKTRACE": "1",
+     "STRATA_HP_LIGHTCONE": "1",
      "STRATA_REQUIRE_Q36_KV": "0",
-     "STRATA_REQUIRE_Q36_PRIVATE_CACHE": "0"
+     "STRATA_REQUIRE_Q36_PRIVATE_CACHE": "0",
+     "STRATA_ROUTE_TAIL_SKIP": "0"
     },
     "notes": []
    }
@@ -311,7 +316,8 @@
     },
     "effort_position": "end",
     "aliases": [
-     "iq3_s"
+     "iq3_s",
+     "qwen IQ3_S"
     ],
     "api_key": "<KEY>",
     "engine_ready_s": 946
@@ -349,8 +355,10 @@
     ],
     "env_set": {
      "GGML_NO_BACKTRACE": "1",
+     "STRATA_HP_LIGHTCONE": "1",
      "STRATA_REQUIRE_Q36_KV": "0",
-     "STRATA_REQUIRE_Q36_PRIVATE_CACHE": "0"
+     "STRATA_REQUIRE_Q36_PRIVATE_CACHE": "0",
+     "STRATA_ROUTE_TAIL_SKIP": "0"
     },
     "notes": []
    }

@@ -27,6 +27,7 @@ struct LaneDev {
 };
 
 struct CardBuf {
+    float* directions = nullptr;
     int dev;
     cudaStream_t st;
     cudaStream_t st2;                 // the shared expert, beside the routed ones

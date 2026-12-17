@@ -1,3 +1,4 @@
+#include "adapters/upstream/native_attention_bridge.hpp"
 #include "kv.hpp"
 #include "spin8/spin8.h"
 #include "reference_profile.hpp"
@@ -24,9 +25,7 @@ KvConfig KvConfig::admit(const std::string& mode,const std::string& view,const s
     KvConfig c;
     if(mode=="auto"){c.mode=KvMode::f16;c.automatic=true;}else if(mode=="f16")c.mode=KvMode::f16;else if(mode=="k8v4")c.mode=KvMode::k8v4;
     else if(mode=="spin8_k8v4")c.mode=KvMode::spin8_k8v4;
-    else if(mode=="f16_turbo2")c.mode=KvMode::f16_turbo2;
-    else if(mode=="f16_turbo3")c.mode=KvMode::f16_turbo3;
-    else if(mode=="f16_turbo4")c.mode=KvMode::f16_turbo4;
+    else if(auto turbo=strata::adapters::native_turbo_mode(mode))c.mode=*turbo;
     else throw std::runtime_error("unsupported KV mode (Turbo K is not qualified)");
     if(c.mode!=KvMode::spin8_k8v4){demand(view.empty()&&path.empty(),"Spin8 profile/view requires spin8_k8v4");return c;}
     if(view.empty()||view=="vector")c.view=0;else if(view=="plus")c.view=1;else if(view=="minus")c.view=2;

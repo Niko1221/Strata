@@ -26,7 +26,7 @@ def urls_for(setup, spec: dict, f: dict) -> list[str]:
     try:
         from strata_control import qwen4_family
         if family == qwen4_family.FAMILY:
-            if model in qwen4_family.GGUF_BUILDS and role in ("shard1", "shard2", "mmproj", "mtp"):
+            if model in qwen4_family.GGUF_BUILDS and role in ("shard1", "shard2", "mmproj", "mtp", *(o["role"] for o in qwen4_family.GGUF_PLE_OPTIONS.values())):
                 return list(setup.qwen4_gguf_urls(role, model))
             out: list[str] = []
             for src in qwen4_family.sources():
@@ -81,8 +81,10 @@ def main(spec_path: str) -> int:
         if last is not None:
             return 1
         if f.get("sha256") and f.get("bytes"):
+            alt = tuple(str(x) for x in (f.get("alt_sha256") or ()))
+            note = f"  {f['name']} is an earlier published revision (identical trunk); it is used as it is" if alt else None
             try:
-                setup.verify_sha256(dest, int(f["bytes"]), str(f["sha256"]), own=False)
+                setup.verify_sha256(dest, int(f["bytes"]), str(f["sha256"]), own=False, also=alt, also_note=note)
             except SystemExit:
                 return 1
         setup.event("file", name=f["name"], state="done")

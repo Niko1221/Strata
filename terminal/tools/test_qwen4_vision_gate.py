@@ -30,10 +30,9 @@ class VisionGate(unittest.TestCase):
             with on_engine(version):
                 self.assertFalse(q4.strata_vision_ready(), version)
                 for build in q4.BUILDS:
-                    self.assertFalse(q4.vision_ready(build), (version, build))
-                    self.assertFalse(q4.vision_ready(build, "cuda"), (version, build))
-                    self.assertFalse(q4.vision_ready(build, "hip"), (version, build))
-                args = q4.engine_args("/m/Compact.strata", ple="/m/ple.gguf", vision="/m/Vision.strata", ctx=32768)
+                    self.assertFalse(q4.vision_ready(build, "hip"), (version, build))          # AMD: the standalone host (one engine, owner 2026-12-14: the only backend that still has it)
+                    self.assertTrue(q4.vision_ready(build, "cuda"), (version, build))          # NVIDIA: the main route reads pictures with strata-vision, whatever the old engine says
+                args = q4.engine_args("/m/Compact.strata", ple="/m/ple.gguf", vision="/m/Vision.strata", ctx=32768, backend="hip")
                 self.assertNotIn("--vision", args, version)
 
     def test_new_engine_reads_pictures_and_the_flag_comes_with_the_model(self):

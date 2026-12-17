@@ -107,6 +107,13 @@ void gdn_deferred_flush(float* state, GdnDeferredHead* deferred, int h_v, void* 
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
                          const int32_t* n_keep, void* stream, int t_out_begin = 0, void* xq_out = nullptr);
+/// Addition 2 Stage 3B: 64-CTA Cooperative GDN Mixer Mega-Kernel (conv + ab WMMA + 64-CU split-8 rec + out_norm+q8).
+void gdn_mixer_coop_init_r97();
+bool gdn_mixer_coop_r97(float* state, const float* conv_hist, const float* qkv, const float* conv_w,
+                        float* h_out, const float* xm, const uint16_t* wa, const uint16_t* wb,
+                        const float* dt, const float* ssm_a, float* gate_out, float* beta_out,
+                        const float* z, const float* gamma, float eps, float* y_out,
+                        int conv_channels, int h_k, int h_v, int n_tok, void* xq_out, void* stream);
 /// The commit of `n_layers` GDN layers in two launches (engine-latency): layer i's conv history is
 /// `state + i * state_stride + conv_off` and its qkv rows `qkv + i * qkv_stride`, as gdn_conv_commit; its recurrence
 /// state `state + i * state_stride` over the first *n_keep rows of `h + i * h_stride` / `gate|beta + i * gb_stride`, as
@@ -190,6 +197,16 @@ void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int
                           const int32_t* res_layer, const uint8_t* cache_base,
                           const unsigned long long* slot_off, long long blob, int32_t* plan,
                           long long capx, void* stream, uint32_t* plan_err = nullptr);
+/// Opt-in single-launch 65-CTA fused BF16 router GEMV (+ optional shared-expert gate aux CTA) + top-8 (+ optional
+/// all-resident deterministic plan) for N=2048, NE=256, K=8, n_tok in {1, 5, 6, 7, 8} (STRATA_ROUTER_FUSED=1).
+/// `ctr` is a zero-initialized device word (reset to 0 by the last CTA on every launch). CUDA sm_70+ only.
+bool router_gemv_and_plan_256x8_enabled();
+bool router_gemv_and_plan_256x8(const float* x, int64_t ldx, const uint16_t* w, float* logits, int64_t ldy,
+                                const uint16_t* w_aux, float* y_aux, int64_t ldy_aux,
+                                int32_t* ids, float* weights, int n_tok, bool do_plan,
+                                const int32_t* res_layer, const uint8_t* cache_base,
+                                const unsigned long long* slot_off, long long blob, int32_t* plan,
+                                long long capx, uint32_t* plan_err, uint32_t* ctr, void* stream);
 /// Fused single-row MTP greedy argmax + top-1 softmax probability + optional dvocab map + R_src->R_dst select.
 void mtp_greedy_select_prob(const float* logits, int n_vocab, const int32_t* dvocab,
                             const float* R_src, int64_t R_stride, const int32_t* row_dev,

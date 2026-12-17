@@ -72,6 +72,7 @@ const localizedTemplateSlots:Record<string,number[]>={s1242:[0],s2473:[1,2],s082
 /** Translate interface copy only. Non-string React children pass through unchanged. */
 export function tr<T>(value:T,values?:readonly unknown[]):T{
  if(typeof value!=='string')return value;
+ if(language==='en'&&ids?.get(value)==='gf12'&&english?.gf12)return english.gf12 as T;
  if(language==='en'||!english||!ids||!catalogs[language]){
   if(!values)return decode(value) as T;
   const leading=value.match(/^\s*/)?.[0]??'',trailing=value.match(/\s*$/)?.[0]??'';

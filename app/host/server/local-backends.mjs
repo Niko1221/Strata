@@ -31,7 +31,8 @@ const PRISM_041=Object.freeze({
 // The Windows companion keeps the reviewed source but has different binaries.
 export const PRISM_DUAL_SHA256='1d8ceda5e6085d2898e66a0926d1ce6fdc984e1d921cb85cd2ed2e0757c2ada4';
 const PRISM_DUAL=Object.freeze({...PRISM_041,manifestSHA256:PRISM_DUAL_SHA256});
-export const LOCAL_BACKENDS=Object.freeze({
+const nativeOnly = process.env.STRATA_NATIVE_ONLY === '1';
+const compatibleBackends=Object.freeze({
  PrismML:Object.freeze({id:'prism',packageVersion:'0.4.1',repository:'https://github.com/PrismML-Eng/llama.cpp.git',commit:PRISM_041.commit,
   versions:Object.freeze({'0.4.0':Object.freeze({commit:PRISM_BASE,patchSHA256:PRISM_PATCH}),'0.4.1':PRISM_041})}),
  TurboQuant:Object.freeze({id:'turboquant',packageVersion:'0.4.0',repository:'https://github.com/TheTom/llama-cpp-turboquant.git',commit:'643956891dfdf51aecdbd05ca508dd21e21e8195',
@@ -40,10 +41,16 @@ export const LOCAL_BACKENDS=Object.freeze({
   commit:BASINKV.commit,versions:Object.freeze({'0.1.1':BASINKV})}),
 });
 
+export const LOCAL_BACKENDS = nativeOnly ? Object.freeze({}) : compatibleBackends;
 export const isLocalBackend = choice => Object.hasOwn(LOCAL_BACKENDS, choice);
+
+function requireExternalRuntime(choice) {
+ if(nativeOnly)throw new Error(`External llama-server backend ${choice} is unsupported in the native-only profile.`);
+}
 
 /** Version-specific provenance. Integrity approval is not general model/release qualification. */
 export function verifyLocalBackendSource(manifest,choice) {
+ requireExternalRuntime(choice);
  const expected=Object.hasOwn(LOCAL_BACKENDS,choice)?LOCAL_BACKENDS[choice]:null,source=manifest?.source;
  const approved=expected&&typeof manifest?.version==='string'&&Object.hasOwn(expected.versions,manifest.version)?expected.versions[manifest.version]:null;
  if(!approved)throw new Error('The selected local runtime version is not approved.');
@@ -81,8 +88,10 @@ export function verifyLocalBackendSource(manifest,choice) {
 }
 export function localBackendChoice(expert=[]) {
  const selected=expert.find(item=>item.id==='runtime.backend')?.value??'Automatic';
- if(selected!=='Automatic'&&!Object.hasOwn(LOCAL_BACKENDS,selected))throw new Error('Unknown local llama-server backend: '+selected);
- return selected;
+ if(selected!=='Automatic'&&!Object.hasOwn(compatibleBackends,selected))throw new Error('Unknown local llama-server backend: '+selected);
+ // Automatic lets the import route persist PrismML. Keep this policy marker
+ // out of the saved settings and let native previews check actual support.
+ return nativeOnly ? 'NativeOnly' : selected;
 }
 /** Installed signed engine components may carry the separate llama-server runtimes. */
 function componentBackendRoots(componentsDir,definition,platform) {
@@ -110,6 +119,7 @@ function componentBackendRoots(componentsDir,definition,platform) {
  return roots.sort((a,b)=>b.componentVersion.localeCompare(a.componentVersion,undefined,{numeric:true}));
 }
 export function findLocalBackend(choice,{componentsDir,installRoot=resolve(dirname(fileURLToPath(import.meta.url)),'../..'),platform=process.platform}={}) {
+ requireExternalRuntime(choice);
  const definition=Object.hasOwn(LOCAL_BACKENDS,choice)?LOCAL_BACKENDS[choice]:null;
  if(!definition)throw new Error('Choose a supported local llama-server adapter explicitly.');
  if(choice===BASINKV_BACKEND&&platform!=='win32')return null;
@@ -135,8 +145,14 @@ export function findLocalBackend(choice,{componentsDir,installRoot=resolve(dirna
  candidates.sort((a,b)=>{const left=a.version.split('.').map(Number),right=b.version.split('.').map(Number);for(let i=0;i<3;i++)if(left[i]!==right[i])return right[i]-left[i];return 0;});
  return candidates[0]??null;
 }
-async function hash(path) {const digest=createHash('sha256');for await(const chunk of createReadStream(path))digest.update(chunk);return digest.digest('hex');}
+async function hash(path) {
+ // Bound memory while reducing per-read scheduling overhead for large runtime payloads.
+ const digest=createHash('sha256');
+ for await(const chunk of createReadStream(path,{highWaterMark:1024*1024}))digest.update(chunk);
+ return digest.digest('hex');
+}
 export async function verifyLocalBackend(binary,choice) {
+ requireExternalRuntime(choice);
  const expected=Object.hasOwn(LOCAL_BACKENDS,choice)?LOCAL_BACKENDS[choice]:null;
  if(!expected||!binary?.manifestPath)throw new Error('A verified local '+choice+' runtime is required.');
  const root=dirname(resolve(binary.manifestPath));

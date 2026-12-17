@@ -216,7 +216,8 @@ spin8_status create(const spin8_attention_v2_config *c, size_t bytes,
 }
 
 spin8_status execute(const spin8_attention_v2_plan *p,
-                     const spin8_attention_v2_request *r, size_t bytes) {
+                     const spin8_attention_v2_request *r, size_t bytes,
+                     const spin8_query_v3_controller *ctl = nullptr) {
   object(p);
   object(r, bytes);
   header(*r);
@@ -261,6 +262,13 @@ spin8_status execute(const spin8_attention_v2_plan *p,
       has_bias ? pack(r->bias, nq, nh, nk) : std::vector<double>{};
   const auto gate =
       has_gate ? pack(r->gate, nq, nh, dv) : std::vector<double>{};
+  if (ctl) {
+    require(spin8_query_v3_width(ctl) == dq);
+    const size_t capacity = multiply(q.size(), sizeof(double));
+    const auto status = spin8_query_v3_controller_apply(
+        ctl, SPIN8_F64, q.data(), capacity, dq, q.data(), capacity, dq, q.size()/dq);
+    if (status != SPIN8_OK) return status;
+  }
   transform(*p, q, dq, false);
   transform(*p, k, dq, false);
   transform(*p, v, dv, false);
@@ -354,4 +362,10 @@ extern "C" spin8_status
 spin8_attention_v2_execute(const spin8_attention_v2_plan *p,
                            const spin8_attention_v2_request *r, size_t bytes) {
   return boundary([&] { return execute(p, r, bytes); });
+}
+extern "C" spin8_status spin8_attention_v2_execute_query_v3(
+    const spin8_attention_v2_plan *p, const spin8_attention_v2_request *r,
+    size_t bytes, const spin8_query_v3_controller *ctl) {
+  if (!ctl) return SPIN8_INVALID_ARGUMENT;
+  return boundary([&] { return execute(p, r, bytes, ctl); });
 }

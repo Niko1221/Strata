@@ -43,6 +43,7 @@
 
 #include "../src/batch.hpp"
 #include "../src/engine.hpp"
+#include "../src/projection.hpp"
 #include "../src/env.hpp"
 #include "../src/session.hpp"
 #include "sfnx_input.hpp"
@@ -286,7 +287,9 @@ GenReq parse_gen(const std::string& line, int vocab, int pad, bool batch, bool i
             if (!said) std::fprintf(stderr, "sfnx: pin= (a client's strata_prefix) is not supported: such requests go on without it\n");
             said = true;
         }
-        // Strata's per-request engine tuning (strata_tune) and its control vector: nothing in sFNX to set
+        else if (k == "cvec" && !fnx::projection().rows.empty()) {
+            if (v != "1") throw std::runtime_error("projection fixed at startup; use a separate process for cvec=0");
+        }
         else if (k == "pcie_frac" || k == "spec_min_p" || k == "pipe" || k == "aux_cpus" || k == "cvec") {
             static std::set<std::string> said;
             if (said.insert(k).second)
@@ -1107,6 +1110,7 @@ void load_dflash2(fnx::df2::Bridge& br, const fnx::Model& m, const Args& a) {
 int main(int argc, char** argv) {
     Args a;
     try {
+        fnx::parse_projection(argc, argv);
         a = parse_args(argc, argv);
         check_route_env();
         check_test_prompt();

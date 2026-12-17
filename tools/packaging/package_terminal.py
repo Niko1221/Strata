@@ -21,7 +21,8 @@ What goes in
 * the read-only tooling under `tools/` that the terminal paths import. Everything else under `tools/` is engine
   installation and preparation work and is deliberately excluded: the serving import graph must not pull it in
   (tests/terminal/test_no_acquisition.py checks that);
-* launchers: `bin/strata.cmd` and `bin/strata.ps1` (Windows), `bin/strata` (Linux, macOS).
+* launchers: `bin/strata.cmd` and `bin/strata-direct.ps1` (Windows), `bin/strata` (Linux, macOS).
+  The direct launcher must not shadow strata.cmd under PowerShell's Restricted policy.
 
 What does NOT go in
 -------------------
@@ -357,8 +358,8 @@ def install_locked(py: Path, lock: Path, root: Path, wheelhouse: Path | None = N
     source = ["--no-index", "--find-links", str(wheelhouse)] if wheelhouse else []
     # Select the reviewed repository wheel explicitly: PyPI may have another
     # build of the same version. --find-links alone does not prefer local bytes.
-    vendor = PKG / "vendor/hakua-memory/hakua_memory-0.4.0-py3-none-any.whl"
-    resolved = re.sub(r"^hakua-memory==0[.]4[.]0(?=\s)",
+    vendor = PKG / "vendor/hakua-memory/hakua_memory-0.5.1-py3-none-any.whl"
+    resolved = re.sub(r"^hakua-memory==0[.]5[.]1(?=\s)",
                       lambda _match: f"hakua-memory @ {vendor.resolve().as_uri()}",
                       lock.read_text(encoding="utf-8"), flags=re.M)
     with tempfile.TemporaryDirectory(prefix="strata-runtime-lock-") as work:
@@ -597,7 +598,7 @@ def main() -> int:
 
         bin_dir = root / "bin"
         bin_dir.mkdir(exist_ok=True)
-        launchers = ["strata.cmd", "strata.ps1"] if target.startswith("windows") else ["strata"]
+        launchers = ["strata.cmd", "strata-direct.ps1"] if target.startswith("windows") else ["strata"]
         for launcher in launchers:
             shutil.copy2(app_path("bin", launcher), bin_dir / launcher)
             if launcher == "strata":

@@ -1,3 +1,4 @@
+#include "strata/kernels/trunk_project.hpp"
 // src/qwen35/q36_engine.cu - strata-q36: the engine path for Qwen3.6-35B-A3B (GGUF architecture qwen35moe),
 // NEW-MODELS-PLAN.md T1.  A driver of its own beside Flash-Next's (generate/verify/prefill stay untouched, so the
 // Flash-Next identity gate cannot move), built from Strata's kernels:
@@ -2399,6 +2400,13 @@ struct Engine {
         if (hy_rows) moe_hybrid_cpu(li, T);   // the CPU pool's experts (while the GPU runs the rest), merged
         // the combine, the shared expert's gate, the residual add and the next norm in one launch
         moe_end(T, prow, sy, ext ? logits_r + g.n_expert : sgate, wn, hout, ext ? (int) g.n_expert + 1 : 1);
+#ifndef STRATA_USE_HIP
+        // Fused MoE cached both RMS and q8 from the pre-projection residual.
+        if (li < m->layers.size() && strata::trunk_project::gpu((int)li, x, T, st)) {
+            xq_ready = false;
+            if (wn) k_rms<<<T, kThreads, 0, st>>>(x, wn, hout, N, m->eps);
+        }
+#endif
     }
 
     /// The main model over T rows (device `tok`, positions p0 .. p0 + T - 1, also at *pos0): hmain gets every row's
@@ -4517,6 +4525,8 @@ const char* strata::qwen35::memory_capabilities() {
 }
 
 int strata::qwen35::run(int argc, char** argv) {
+    strata::trunk_project::Session projection;
+    if (!projection.parse(argc, argv)) return 2;
     if (argc == 2 && std::strcmp(argv[1], "--help") == 0) {
         std::puts("strata-q36: --cache-type-k f32|f16 --cache-type-v f32|f16 (default f32)");
         std::puts(strata::qwen35::q36_kv_capabilities);
@@ -4689,6 +4699,9 @@ int strata::qwen35::run(int argc, char** argv) {
     if (mtp_d < 0 || mtp_d > 7) { std::fprintf(stderr, "strata-q36: --mtp takes 0 .. 7 drafts\n"); return 2; }
     if (chunk < 0 || chunk > 4096 || ctx < 256) { std::fprintf(stderr, "strata-q36: bad --chunk / --max-context\n"); return 2; }
     strata::qwen35::Q36PhaseTrace load_phase(strata::qwen35::Q36Phase::load);
+    if (!projection.path.empty() && serve_mode) {
+        std::fprintf(stderr, "control-vector: --serve KV reuse unsupported\n"); return 2;
+    }
     Model m;
     m.bounded_experts = bounded_experts;
     std::string err;
@@ -4699,6 +4712,7 @@ int strata::qwen35::run(int argc, char** argv) {
         std::fprintf(stderr, "strata-q36: %s\n", e.what());
         return 1;
     }
+    if (!projection.load((int)m.g.n_embd, (int)m.layers.size(), true)) return 2;
     Engine E;
     E.kv_k_f16 = cache_type_k == "f16";
     E.kv_v_f16 = cache_type_v == "f16";

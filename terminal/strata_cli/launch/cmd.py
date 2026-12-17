@@ -146,6 +146,9 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                    help="use the CUDA PHOTON KV selector on supported Q4 Lite paths. "
                         "auto leaves STRATA_PHOTON_KV unchanged. This is separate from --hp-lightcone.")
     g.add_argument("--kv", type=_choice("a memory format", S.KV_MODES), metavar="FORMAT", help="conversation memory format: int8 (default), q4_0, k8v4, fp16 (Inkling-2-Mini: fp16, fp8, k8v8, k8v4; dense native: auto, f16, spin8_k8v4, f16_turbo2/3/4)")
+    g.add_argument("--control-vector-scaled", metavar="FILE:SCALE")
+    g.add_argument("--control-vector-layer-range", nargs=2, metavar=("START", "END"), help="1-based inclusive trunk layers")
+    g.add_argument("--cvec-mode", choices=("project", "add"))
     g.add_argument("--output-language", choices=("ja", "model-default"), help="owned dense native output language preference")
     g.add_argument("--vision", type=_choice("a picture setting", S.VISION_MODES), metavar="off|on|gpu|cpu",
                    help="let the model read pictures. Default: on when the model can read pictures and the engine has the picture reader. "
@@ -178,9 +181,10 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                         "--thinking on means high, --thinking off means off. A request can still ask for another level (reasoning_effort)")
     g.add_argument("--loop", type=_choice("a Loop setting", S.LOOP_MODES), metavar="on|off",
                    help="Qwen4-35B-A3B only, Strata's own builds: Loop (2 steps). " + qwen4_family.LOOP_WORDS.replace("%", "%%"))
-    g.add_argument("--ple", type=_choice("a PLE table", S.PLE_MODES), metavar="q4|q8",
-                   help="Qwen4-35B-A3B only: the PLE n-gram table the model reads beside its weights. q4 (11.5 GB) is the default; q8 (21.8 GB) is more exact and is chosen by itself "
-                        "when the RAM holds it. The build (Compact, Balanced, Ultra) is the model name: --model Balanced")
+    g.add_argument("--ple", type=_choice("a PLE table", S.PLE_MODES), metavar="q4|q8|default|bf16",
+                   help="Qwen4-35B-A3B only: the PLE n-gram table the model reads beside its weights. Compact / Balanced / Ultra: q4 (11.5 GB) is the default; q8 (21.8 GB) is more exact and is chosen by itself "
+                        "when the RAM holds it. The kquants builds and GSQ-RCO-IQ3_S: default (their own table) or bf16 (full precision, 41 GB more download; kept for later runs). "
+                        "The build (Compact, Balanced, Ultra) is the model name: --model Balanced")
     g.add_argument("--tier", type=_tier, metavar="auto|A|B|C",
                    help="Ling-3.2-Air only: where its experts live. auto (the default) lets Strata choose from your video memory, RAM and disk; A = all in video memory, "
                         "B = the hot ones in video memory and the rest in RAM, C = the rest read from the SSD (slow)")
@@ -264,7 +268,7 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description="Shows the settings file and environment an app needs to talk to the Strata server that `strata launch` started. "
                     "Without a name it lists the apps. With --write it writes the file after asking, keeping a backup of any file it replaces.")
-    c.add_argument("harness", nargs="?", help="opencode, codex, claude-code, omp, pi, hermes, openclaw, deepseek-harness")
+    c.add_argument("harness", nargs="?", help="opencode, codex, claude-code, cline, omp, pi, hermes, openclaw, deepseek-harness")
     c.add_argument("--url", metavar="URL", help="the server address (default: the running launch, else http://127.0.0.1:8080)")
     c.add_argument("--key", metavar="KEY", help="the API key (default: the running launch's)")
     c.add_argument("--key-env", metavar="NAME", help="read the key from this environment variable")
@@ -273,6 +277,9 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
     c.add_argument("--preset", metavar="NAME", help="take the address, key and model from this saved preset")
     c.add_argument("--check", action="store_true", help="send one prompt and one tool call to the running server the way this app would, and say if each worked")
     c.add_argument("--write", action="store_true", help="write the file(s), after asking; a replaced file is backed up first")
+    c.add_argument("--dry-run", action="store_true", help="with --write: preview what would be written or backed up without changing any file on disk")
+    c.add_argument("--if-unchanged", action="store_true",
+                   help="with --write: a file that already holds exactly the rendered content is left alone - no write, no backup (reported as unchanged)")
     c.add_argument("--yes", action="store_true", help="do not ask before --write")
     c.add_argument("--show-key", action="store_true", help="print the real key instead of a masked one")
     c.add_argument("--output", choices=("human", "json"), default="human")
@@ -313,6 +320,9 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
     from strata_cli.launch import store
     notices: list[str] = []
     s = store.load(a.preset) if a.preset else S.LaunchSettings()
+    from strata_control.control_vector import cli_vector
+    if vector := cli_vector(a):
+        s.control_vector = vector
     if getattr(a, "output_language", None) is not None:
         s.output_language = a.output_language
     if getattr(a, "hp_lightcone", None) is not None:
@@ -648,8 +658,10 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
                 notices.append(S.Notice("warn", f"{r.title} cannot read pictures yet, so pictures are off.", ""))
                 s.vision = "off"
             if s.vision is None:                             # nobody chose: on when the model and the engine can, silently off otherwise
-                s.vision = ("on" if r.images else "off") if s.family in ("hy4-flash", "ling-3.2-air", S.QWEN4_FAMILY) else catalog.picture_default(r.images)
-                if s.vision == "off" and r.images and s.family not in ("hy4-flash", "ling-3.2-air", S.QWEN4_FAMILY) and catalog.reader_state() == "missing":
+                # DeepSeek's vision tower does not require the separate strata-vision reader.
+                native_pictures = s.family in ("deepseek41", "hy4-flash", "ling-3.2-air", S.QWEN4_FAMILY)
+                s.vision = ("on" if r.images else "off") if native_pictures else catalog.picture_default(r.images)
+                if s.vision == "off" and r.images and not native_pictures and catalog.reader_state() == "missing":
                     notices.append(S.Notice("warn", "The engine installed here has no picture reader, so pictures are off.",
                                             "Update the engine to read pictures, or add --vision off to silence this."))
         if catalog.strata.multi_family(s.family):           # DeepSeek-V4.1-Flash: one request at a time unless --parallel N, no tuning
@@ -1346,6 +1358,40 @@ def run_launch(a: argparse.Namespace) -> int:
 
 # ------------------------------------------------------------------------------------------------ connect
 
+def _connect_write(harness, out, a, machine: bool):
+    """Run the --write block for either output mode. Returns (results, exit_code, message);
+    message is set only when nothing was written or the ask could not happen."""
+    if not out["files"]:
+        return [], 0, "Nothing to write for this app."
+    dry_run = bool(getattr(a, "dry_run", False))
+    if not a.yes and not dry_run:
+        if not sys.stdin.isatty():
+            return [], 2, "--write asks first; run it in a terminal or add --yes."
+        ask = "\nWrite these files now? A file that exists is copied to a backup first. [y/N] "
+        if machine:                                   # stdout stays one JSON object
+            print(ask, file=sys.stderr)
+            ans = sys.stdin.readline().strip().lower()
+        else:
+            try:
+                ans = input(ask).strip().lower()
+            except EOFError:                         # the input ended: that is a no
+                ans = ""
+        if ans not in ("y", "yes"):
+            return [], 0, "Nothing was written."
+    # The files are written in order. One that cannot be written ends the write there: it is reported with its error, the ones after it with
+    # "not_written", and the exit code is 1 (before, an OSError ended the command with a traceback and the JSON path said nothing).
+    results: list[dict] = []
+    for n, f in enumerate(out["files"]):
+        try:
+            results.append(harness.write_file(f, if_unchanged=bool(getattr(a, "if_unchanged", False)), dry_run=dry_run))
+        except OSError as exc:
+            path = str(harness.expand(f["path"]))
+            results.append({"path": path, "backup": None, "action": "failed", "error": exc.strerror or str(exc)})
+            results += [{"path": str(harness.expand(g["path"])), "backup": None, "action": "not_written"} for g in out["files"][n + 1:]]
+            return results, 1, f"Could not write {path}: {exc.strerror or exc}."
+    return results, 0, ("Dry run: nothing was written." if dry_run else None)
+
+
 def run_connect(a: argparse.Namespace) -> int:
     from strata_cli.launch import harness
     machine = a.output == "json"
@@ -1381,26 +1427,39 @@ def run_connect(a: argparse.Namespace) -> int:
                                                        if k != "files"},
                    "files": [{**f, "text": harness.mask(f["text"], key)} for f in out["files"]],
                    "vendor_tested": h.tested or None}
-        if not a.check:
-            print(json.dumps(payload))
-            return 0
-        # --check runs the same two checks as the plain-words output (one prompt, one tool call, the way this app sends them) and the answer
-        # says what they found: "ok" is true only when both worked, and the exit code is 1 when one failed or the server cannot be reached.
-        from strata_cli.launch import check
-        results = check.run_checks(h.id if not h.built_in else "opencode", tgt.url, key, tgt.model)
-        passed = all(r.ok for r in results)
-        payload["checks"] = [{"name": r.name, "ok": r.ok, "detail": r.detail, "seconds": round(r.seconds, 1)} for r in results]
-        payload["checked_server"] = tgt.url
-        payload["ok"] = passed
-        if not passed:
-            reached = any(r.ok for r in results)
-            payload["error"] = {"code": 1, "message": ("The server answered, but the app's prompt or tool call did not work: "
-                                                       + "; ".join(f"{r.name}: {r.detail}" for r in results if not r.ok))
-                                if reached else
-                                "The server could not be reached or did not answer the check: "
-                                + "; ".join(f"{r.name}: {r.detail}" for r in results if not r.ok)}
+        # The same order as the plain-words output: --check first, and a failed check writes nothing (exit 1); then --write (#5955).
+        if a.check:
+            # --check runs the same two checks as the plain-words output (one prompt, one tool call, the way this app sends them) and the answer
+            # says what they found: "ok" is true only when both worked, and the exit code is 1 when one failed or the server cannot be reached.
+            from strata_cli.launch import check
+            results = check.run_checks(h.id if not h.built_in else "opencode", tgt.url, key, tgt.model)
+            passed = all(r.ok for r in results)
+            payload["checks"] = [{"name": r.name, "ok": r.ok, "detail": r.detail, "seconds": round(r.seconds, 1)} for r in results]
+            payload["checked_server"] = tgt.url
+            payload["ok"] = passed
+            if not passed:
+                reached = any(r.ok for r in results)
+                payload["error"] = {"code": 1, "message": ("The server answered, but the app's prompt or tool call did not work: "
+                                                           + "; ".join(f"{r.name}: {r.detail}" for r in results if not r.ok))
+                                    if reached else
+                                    "The server could not be reached or did not answer the check: "
+                                    + "; ".join(f"{r.name}: {r.detail}" for r in results if not r.ok)}
+                if a.write:
+                    payload["write"] = {"written": []}
+                print(json.dumps(payload))
+                return 1
+        if a.write or getattr(a, "dry_run", False):   # the JSON path writes too (or previews with --dry-run), and reports each file
+            written, code, message = _connect_write(harness, out, a, True)
+            payload["write"] = {"written": written, **({"dry_run": True} if getattr(a, "dry_run", False) else {})}
+            if code:
+                payload["ok"] = False
+                payload["error"] = {"code": code, "message": message}
+                print(json.dumps(payload))
+                return code
+            if message:
+                payload["write"]["note"] = message
         print(json.dumps(payload))
-        return 0 if passed else 1
+        return 0
     _say(f"{h.title}  ({h.speaks}; {h.status})")
     if not info.get("running") and not a.url:
         _say("[!] No running Strata server was found, so this uses the default address. Start one with: strata launch")
@@ -1415,6 +1474,9 @@ def run_connect(a: argparse.Namespace) -> int:
         for k, v in out["env"].items():
             _say((f"  {k}={v}" if os.name != "nt" else f"  set {k}={v}") if shown_key or v == key and not key else
                  (f"  {k}={harness.mask(v, key)}" if os.name != "nt" else f"  set {k}={harness.mask(v, key)}"))
+    if key and not shown_key and (any(key in f["text"] for f in out["files"]) or any(key in str(v) for v in out["env"].values())):
+        _say("")
+        _say("The key is hidden here; add --show-key to print it.")      # #5948: a masked key copied as it is fails with "invalid API key"
     if out["limits"]:
         _say("")
         _say("Good to know:")
@@ -1434,22 +1496,16 @@ def run_connect(a: argparse.Namespace) -> int:
             _say(f"{'PASS' if r.ok else 'FAIL'} {r.name}: {r.detail} ({r.seconds:.0f} s)")
         if not all(r.ok for r in results):
             return 1
-    if a.write:
-        if not out["files"]:
-            _say("Nothing to write for this app.")
-            return 0
-        if not a.yes:
-            if not sys.stdin.isatty():
-                print("strata: --write asks first; run it in a terminal or add --yes.", file=sys.stderr)
-                return 2
-            try:
-                ans = input("\nWrite these files now? A file that exists is copied to a backup first. [y/N] ").strip().lower()
-            except EOFError:                                 # the input ended: that is a no
-                ans = ""
-            if ans not in ("y", "yes"):
-                _say("Nothing was written.")
-                return 0
-        for f in out["files"]:
-            r = harness.write_file(f)
-            _say(f"{r['action'].capitalize()} {r['path']}" + (f" (backup: {r['backup']})" if r["backup"] else ""))
+    if a.write or getattr(a, "dry_run", False):
+        written, code, message = _connect_write(harness, out, a, False)
+        for r in written:
+            if r["action"] not in ("failed", "not_written"):
+                label = r["action"].replace("_", " ").capitalize()
+                _say(f"{label} {r['path']}" + (f" (backup: {r['backup']})" if r["backup"] else ""))
+        if message:
+            if code:
+                print(f"strata: {message}", file=sys.stderr)
+            else:
+                _say(message)
+            return code
     return 0

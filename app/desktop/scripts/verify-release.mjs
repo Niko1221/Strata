@@ -1,3 +1,4 @@
+import {nativeProfile,auditNative} from './native-only.mjs';
 /** Refuse to package a current shell around stale GUI, Control or engine payloads. */
 import {createHash} from 'node:crypto';
 import {existsSync,lstatSync,readFileSync,readdirSync,realpathSync} from 'node:fs';
@@ -10,6 +11,7 @@ import {HARNESS_MCP_SESSION_PATCH} from './harness-mcp-session.mjs';
 import {missingHarnessImports} from './harness-prune.mjs';
 import {LOCAL_BACKENDS,PRISM_DUAL_SHA256,findLocalBackend,verifyLocalBackend} from '../../host/server/local-backends.mjs';
 import {SPEECH_SHA256} from '../../host/server/speech.mjs';
+import {verifyIrodori} from './stage-irodori.mjs';
 import {RUSTXNG_VERSION,RUSTXNG_SHA256} from '../../host/server/rustxng-runtime.mjs';
 const root=resolve(import.meta.dirname,'../../..');
 const resources=join(root,'app/desktop/src-tauri/resources');
@@ -20,9 +22,22 @@ const product=read(join(root,'VERSION')).trim();
 // The shipped engine component is 0.6.3; engine/CMakeLists.txt now carries the
 // independent upstream engine version (0.1.62), so read the component's own
 // manifest version instead of the CMake project version.
+const args=process.argv.slice(2);
+if(args.some(x=>x!=='--native-only'))throw Error('Unknown verification profile');
+const nativeOnly=nativeProfile(args);
+const candidate=process.env.STRATA_NATIVE_COMPONENT_DIR;
+if(nativeOnly){
+ if(!candidate||process.platform!=='win32'||process.env.STRATA_Q38_PREVIEW_COMPONENT_DIR)throw Error('native-only requires explicit Windows STRATA_NATIVE_COMPONENT_DIR without previews');
+ const manifest=json(join(candidate,'engine-component.json'));
+ const version=/project\(strata VERSION ([\d.]+)/.exec(read(join(root,'engine/CMakeLists.txt')))?.[1];
+ verifyEngine(candidate,version,manifest.id);
+ auditNative(candidate,manifest,json(join(candidate,'native-build.json')),process.env.STRATA_NATIVE_MANIFEST_SHA256);
+ verifyNativeBuild(candidate,join(root,'engine'),manifest);
+}
 const denseComponent=process.env.STRATA_Q38_DENSE_COMPONENT_DIR;
 const engine=denseComponent ? 'Q38 Dense '+json(join(denseComponent,'engine-component.json')).version : json(engineManifestPath()).version;
 function engineManifestPath(){
+ if(nativeOnly)return join(candidate,'engine-component.json');
  const dir=join(root,'app/desktop/src-tauri/resources/engine-bundle');
  const folder=readdirSync(dir).filter(n=>existsSync(join(dir,n,'engine-component.json')));
  if(folder.length!==1)throw new Error('Stage exactly one Windows engine package');
@@ -101,14 +116,14 @@ if(JSON.stringify(noticeRecord.qwenSource)!==JSON.stringify(vectorProvenance.lic
 if(sha256(join(notices,'README.md'))!==sha256(join(root,'tools/packaging/hakua-third-party-notices.md')))throw new Error('Stale third-party notice index');
 const bundle=json(join(control,'BUNDLE.json'));
 if(bundle.version!==controlVersion || read(join(control,'VERSION')).trim()!==controlVersion) throw new Error('Stale Control package version');
-if(bundle.installed?.['hakua-memory']!=='0.4.0') throw new Error('Missing locked Hakua-memory runtime');
+if(bundle.installed?.['hakua-memory']!=='0.5.1') throw new Error('Missing locked Hakua-memory runtime');
 const py=process.platform==='win32'?join(control,'python/python.exe'):join(control,'python/bin/python3');
 const probe=spawnSync(py,['-I','-B','-c',[
   'from importlib.metadata import version',
   'from importlib.resources import files',
   'from hakua_memory.composite import CompositeMemory',
   'from hakua_memory.ebbinghaus.store import EbbinghausMemoryStore',
-  "assert version('hakua-memory') == '0.4.0'",
+  "assert version('hakua-memory') == '0.5.1'",
   'assert callable(EbbinghausMemoryStore.remember) and callable(CompositeMemory.for_identity)',
   "assert files('hakua_memory').joinpath('data', 'memory45_scopes.json').is_file()",
 ].join('\n')],{encoding:'utf8',timeout:30000,windowsHide:true});
@@ -125,6 +140,7 @@ for(const specification of [HARNESS_SEARCH_PATCH,HARNESS_MCP_SESSION_PATCH]) {
 }
 if(missingHarnessImports(harness).length)throw new Error('Missing Harness runtime dependencies');
 if(process.platform==='win32') {
+ verifyIrodori(join(harness,'irodori-cpu'));
  const speech=join(harness,'speech'),source=json(join(import.meta.dirname,'speech-source.json'));
  if(source.sha256!==SPEECH_SHA256 || sha256(join(speech,'speech.exe'))!==SPEECH_SHA256 ||
     JSON.stringify(json(join(speech,'SOURCE.json')))!==JSON.stringify(source) ||
@@ -143,7 +159,7 @@ if(process.platform==='win32') {
  const nodeProbe=spawnSync(node,['--version'],{encoding:'utf8',timeout:15000,windowsHide:true});
  if(nodeProbe.status!==0||nodeProbe.stdout.trim()!=='v24.22.3')throw new Error('Bundled Node runtime version mismatch');
  const release=json(join(root,'docs/data/release.json'));
- if(product==='0.11.19'||release.assets?.some(name=>name.startsWith('Strata-Dense-'))){
+ if(nativeOnly||product==='0.11.19'||release.assets?.some(name=>name.startsWith('Strata-Dense-'))){
   verifySeparateWindowsRuntimes(release);
  } else {
  const runtimes=Object.keys(LOCAL_BACKENDS).map(choice=>({choice}));
@@ -205,8 +221,8 @@ if(process.platform==='win32') {
   } else {
   // The staging recipe may link this one package root; payload members remain strict and digest-bound below.
   const folder=realpathSync(resolve(engineManifestPath(),'..'));
- const manifest=verifyEngine(folder,engine);
- const nativeSource=verifyNativeBuild(folder,join(root,'engine'),manifest,{
+ const manifest=verifyEngine(folder,engine,nativeOnly?json(engineManifestPath()).id:undefined);
+ const nativeSource=verifyNativeBuild(folder,join(root,'engine'),manifest,nativeOnly?{}:{
   sourceRoot:process.env.STRATA_NATIVE_SOURCE_ROOT,
   sourceCommit:process.env.STRATA_NATIVE_SOURCE_COMMIT,
   manifestSHA256:process.env.STRATA_NATIVE_MANIFEST_SHA256,
@@ -221,4 +237,6 @@ if(process.platform==='win32') {
   if(run.error || run.status!==0 || !run.stdout.includes(engine)) throw new Error('Bundled executable version does not match engine manifest');
   }
 }
+// The component launcher does not start the Tauri Host. Do not qualify by inherited environment.
+if(nativeOnly)throw Error('native-only release unsupported: packaged Host startup lock and feature qualification not established');
 console.log(`Release payload verified: Hakua ${product}, engine ${engine}, Control ${controlVersion}`);

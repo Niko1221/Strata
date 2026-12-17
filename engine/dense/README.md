@@ -8,7 +8,7 @@ tokenization and sampling. The library has no external inference backend.
 
 ## Build and check
 
-Use a 64-bit C++17 and C11 toolchain with CMake 3.24 or newer. For Windows,
+Use a 64-bit C++20 and C11 toolchain with CMake 3.24 or newer. For Windows,
 run these commands in a Visual Studio x64 Developer PowerShell.
 
 ```powershell

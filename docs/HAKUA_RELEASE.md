@@ -1,3 +1,8 @@
+## Hakua 0.12.7 Windows (unpublished source target)
+
+Current upstream documentation reference (app and Terminal 0.2.32, Control 0.1.82, engines 0.1.81).
+These are upstream versions, not Hakua build or installer versions.
+
 ## 0.12.1 Windows
 
 [Hakua 0.12.1](https://github.com/zapabob/Strata/releases/tag/v0.12.1) restores

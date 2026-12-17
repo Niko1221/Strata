@@ -20,9 +20,7 @@
 #include "strata/kernels/cpu/kq_avx512.hpp"
 #include "strata/kernels/cpu/kq_avx2.hpp"
 
-#define GGML_COMMON_DECL_CPP
-#define GGML_COMMON_IMPL_CPP
-#include "ggml-common.h"
+#include "kq_wire.hpp"
 
 #include <immintrin.h>
 
@@ -57,13 +55,13 @@ template <typename T> struct Scratch {
     T* data() const { return p; }
 };
 
-inline float h2f(ggml_half h) {
+inline float h2f(uint16_t h) {
     uint16_t u;
     std::memcpy(&u, &h, 2);
     return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) u)));
 }
 inline float half_at(const void* block, int i) {
-    ggml_half h;
+    uint16_t h;
     std::memcpy(&h, (const uint8_t*) block + 2 * i, 2);
     return h2f(h);
 }
@@ -100,13 +98,13 @@ struct alignas(64) Q4KExp {
     float xd, xdmin;
 };
 
-inline void q4k_decode_blk(const block_q4_K& src, Q4KExp& dst) {
+inline void q4k_decode_blk(wire::Q4K src, Q4KExp& dst) {
     static const uint32_t kmask1 = 0x3f3f3f3f, kmask2 = 0x0f0f0f0f, kmask3 = 0x03030303;
     const __m256i m4 = _mm256_set1_epi8(0xF);
-    dst.xd = half_at(&src, 0);
-    dst.xdmin = half_at(&src, 1);
+    dst.xd = half_at(src.p, 0);
+    dst.xdmin = half_at(src.p, 1);
     uint32_t utmp[4];
-    std::memcpy(utmp, src.scales, 12);
+    std::memcpy(utmp, src.scales(), 12);
     utmp[3] = ((utmp[2] >> 4) & kmask2) | (((utmp[1] >> 6) & kmask3) << 4);
     const uint32_t uaux = utmp[1] & kmask1;
     utmp[1] = (utmp[2] & kmask2) | (((utmp[0] >> 6) & kmask3) << 4);
@@ -117,13 +115,13 @@ inline void q4k_decode_blk(const block_q4_K& src, Q4KExp& dst) {
     dst.mins = _mm_cvtepu8_epi16(_mm_loadl_epi64((const __m128i*) (sc + 8)));
     for (int j = 0; j < 4; ++j) {
         dst.s[j] = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_set1_epi32(sc[2 * j])), _mm256_set1_epi32(sc[2 * j + 1]), 1);
-        const __m256i q4bits = _mm256_loadu_si256((const __m256i*) (src.qs + 32 * j));
+        const __m256i q4bits = _mm256_loadu_si256((const __m256i*) (src.qs() + 32 * j));
         dst.w[j] = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_and_si256(q4bits, m4)),
                                       _mm256_and_si256(_mm256_srli_epi16(q4bits, 4), m4), 1);
     }
 }
 
-inline void q4k_expand(const block_q4_K* x, int nb, Q4KExp* e) {
+inline void q4k_expand(wire::Row<wire::Q4K> x, int nb, Q4KExp* e) {
     for (int i = 0; i < nb; ++i) q4k_decode_blk(x[i], e[i]);
 }
 
@@ -150,7 +148,7 @@ inline float q4k_finish(__m256 acc, __m128 m) {
 }
 
 template <int NT>
-inline void q4k_gu_direct(const block_q4_K* wg, const block_q4_K* wu, int nb, const void* const* act,
+inline void q4k_gu_direct(wire::Row<wire::Q4K> wg, wire::Row<wire::Q4K> wu, int nb, const void* const* act,
                           const __m128i* q8s_all, float* g_out, float* u_out) {
     __m256 acc_g[NT], acc_u[NT];
     __m128 acc_mg[NT], acc_mu[NT];
@@ -165,13 +163,13 @@ inline void q4k_gu_direct(const block_q4_K* wg, const block_q4_K* wu, int nb, co
         q4k_decode_blk(wg[i], bg);
         q4k_decode_blk(wu[i], bu);
         for (int t = 0; t < NT; ++t) {
-            const block_q8_K* y = (const block_q8_K*) act[t] + i;
-            const float yd = y->d;
+            const auto y = wire::Row<wire::Q8K>(act[t])[i];
+            const float yd = y.d();
             const __m128i q8s = q8s_all[(size_t) t * (size_t) nb + (size_t) i];
-            const __m512i y0 = _mm512_loadu_si512((const void*) (y->qs));
-            const __m512i y1 = _mm512_loadu_si512((const void*) (y->qs + 64));
-            const __m512i y2 = _mm512_loadu_si512((const void*) (y->qs + 128));
-            const __m512i y3 = _mm512_loadu_si512((const void*) (y->qs + 192));
+            const __m512i y0 = _mm512_loadu_si512((const void*) (y.qs()));
+            const __m512i y1 = _mm512_loadu_si512((const void*) (y.qs() + 64));
+            const __m512i y2 = _mm512_loadu_si512((const void*) (y.qs() + 128));
+            const __m512i y3 = _mm512_loadu_si512((const void*) (y.qs() + 192));
             q4k_accum_loaded(bg, yd, q8s, y0, y1, y2, y3, acc_g[t], acc_mg[t]);
             q4k_accum_loaded(bu, yd, q8s, y0, y1, y2, y3, acc_u[t], acc_mu[t]);
         }
@@ -183,7 +181,7 @@ inline void q4k_gu_direct(const block_q4_K* wg, const block_q4_K* wu, int nb, co
 }
 
 template <int NT>
-inline void q4k_rows_direct(const block_q4_K* w, int nb, const void* const* act, const __m128i* q8s_all, float* out) {
+inline void q4k_rows_direct(wire::Row<wire::Q4K> w, int nb, const void* const* act, const __m128i* q8s_all, float* out) {
     __m256 acc[NT];
     __m128 acc_m[NT];
     for (int t = 0; t < NT; ++t) { acc[t] = _mm256_setzero_ps(); acc_m[t] = _mm_setzero_ps(); }
@@ -191,13 +189,13 @@ inline void q4k_rows_direct(const block_q4_K* w, int nb, const void* const* act,
         Q4KExp b;
         q4k_decode_blk(w[i], b);
         for (int t = 0; t < NT; ++t) {
-            const block_q8_K* y = (const block_q8_K*) act[t] + i;
+            const auto y = wire::Row<wire::Q8K>(act[t])[i];
             const __m128i q8s = q8s_all[(size_t) t * (size_t) nb + (size_t) i];
-            const __m512i y0 = _mm512_loadu_si512((const void*) (y->qs));
-            const __m512i y1 = _mm512_loadu_si512((const void*) (y->qs + 64));
-            const __m512i y2 = _mm512_loadu_si512((const void*) (y->qs + 128));
-            const __m512i y3 = _mm512_loadu_si512((const void*) (y->qs + 192));
-            q4k_accum_loaded(b, y->d, q8s, y0, y1, y2, y3, acc[t], acc_m[t]);
+            const __m512i y0 = _mm512_loadu_si512((const void*) (y.qs()));
+            const __m512i y1 = _mm512_loadu_si512((const void*) (y.qs() + 64));
+            const __m512i y2 = _mm512_loadu_si512((const void*) (y.qs() + 128));
+            const __m512i y3 = _mm512_loadu_si512((const void*) (y.qs() + 192));
+            q4k_accum_loaded(b, y.d(), q8s, y0, y1, y2, y3, acc[t], acc_m[t]);
         }
     }
     for (int t = 0; t < NT; ++t) out[t] = q4k_finish(acc[t], acc_m[t]);
@@ -212,16 +210,16 @@ inline void q4k_tile(const Q4KExp* e, int nb, const void* const* act, const __m1
     for (int i = 0; i < nb; ++i) {
         const Q4KExp& b = e[i];
         for (int t = 0; t < NT; ++t) {
-            const block_q8_K* y = (const block_q8_K*) act[t] + i;
-            const float d = y->d * b.xd;
-            const float dmin = -y->d * b.xdmin;
+            const auto y = wire::Row<wire::Q8K>(act[t])[i];
+            const float d = y.d() * b.xd;
+            const float dmin = -y.d() * b.xdmin;
             const __m128i q8s = q8s_all[(size_t) t * (size_t) nb + (size_t) i];   // ggml's hadd of the 16 bsums, once a call (q8s_prep)
             const __m128i prod = _mm_madd_epi16(b.mins, q8s);
             acc_m[t] = _mm_fmadd_ps(_mm_set1_ps(dmin), _mm_cvtepi32_ps(prod), acc_m[t]);
-            const __m512i y0 = _mm512_loadu_si512((const void*) (y->qs));
-            const __m512i y1 = _mm512_loadu_si512((const void*) (y->qs + 64));
-            const __m512i y2 = _mm512_loadu_si512((const void*) (y->qs + 128));
-            const __m512i y3 = _mm512_loadu_si512((const void*) (y->qs + 192));
+            const __m512i y0 = _mm512_loadu_si512((const void*) (y.qs()));
+            const __m512i y1 = _mm512_loadu_si512((const void*) (y.qs() + 64));
+            const __m512i y2 = _mm512_loadu_si512((const void*) (y.qs() + 128));
+            const __m512i y3 = _mm512_loadu_si512((const void*) (y.qs() + 192));
             __m512i a16 = _mm512_dpwssd_epi32(zero, b.s[0], _mm512_dpbusd_epi32(zero, b.w[0], y0));
             a16 = _mm512_dpwssd_epi32(a16, b.s[1], _mm512_dpbusd_epi32(zero, b.w[1], y1));
             a16 = _mm512_dpwssd_epi32(a16, b.s[2], _mm512_dpbusd_epi32(zero, b.w[2], y2));
@@ -264,16 +262,16 @@ inline __m512i q5k_hbit_mask_zmm(int j) {
     return _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
 }
 
-inline void q5k_expand(const block_q5_K* x, int nb, Q5KExp* e) {
+inline void q5k_expand(wire::Row<wire::Q5K> x, int nb, Q5KExp* e) {
     static constexpr uint32_t kmask1 = 0x3f3f3f3f, kmask2 = 0x0f0f0f0f, kmask3 = 0x03030303;
     const __m256i m4 = _mm256_set1_epi8(0xF);
     const __m512i m16 = _mm512_set1_epi8(16);
     const __m512i hm[4] = {q5k_hbit_mask_zmm(0), q5k_hbit_mask_zmm(1), q5k_hbit_mask_zmm(2), q5k_hbit_mask_zmm(3)};
     for (int i = 0; i < nb; ++i) {
-        e[i].xd = half_at(&x[i], 0);
-        e[i].xdmin = half_at(&x[i], 1);
+        e[i].xd = half_at(x[i].p, 0);
+        e[i].xdmin = half_at(x[i].p, 1);
         uint32_t utmp[4];
-        std::memcpy(utmp, x[i].scales, 12);
+        std::memcpy(utmp, x[i].scales(), 12);
         utmp[3] = ((utmp[2] >> 4) & kmask2) | (((utmp[1] >> 6) & kmask3) << 4);
         const uint32_t uaux = utmp[1] & kmask1;
         utmp[1] = (utmp[2] & kmask2) | (((utmp[0] >> 6) & kmask3) << 4);
@@ -282,11 +280,11 @@ inline void q5k_expand(const block_q5_K* x, int nb, Q5KExp* e) {
         uint8_t sc[16];
         std::memcpy(sc, utmp, 16);
         e[i].mins = _mm_cvtepu8_epi16(_mm_loadl_epi64((const __m128i*) (sc + 8)));
-        const __m512i hbits512 = _mm512_broadcast_i64x4(_mm256_loadu_si256((const __m256i*) x[i].qh));
+        const __m512i hbits512 = _mm512_broadcast_i64x4(_mm256_loadu_si256((const __m256i*) x[i].qh()));
         for (int j = 0; j < 4; ++j) {
             e[i].s[j] = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_set1_epi32(sc[2 * j])),
                                            _mm256_set1_epi32(sc[2 * j + 1]), 1);
-            const __m256i q5bits = _mm256_loadu_si256((const __m256i*) (x[i].qs + 32 * j));
+            const __m256i q5bits = _mm256_loadu_si256((const __m256i*) (x[i].qs() + 32 * j));
             const __m512i q5_lo = _mm512_inserti64x4(
                 _mm512_castsi256_si512(_mm256_and_si256(q5bits, m4)),
                 _mm256_and_si256(_mm256_srli_epi16(q5bits, 4), m4), 1);
@@ -306,9 +304,9 @@ inline void q5k_tile(const Q5KExp* e, int nb, const void* const* act, const __m1
     for (int i = 0; i < nb; ++i) {
         const Q5KExp& b = e[i];
         for (int t = 0; t < NT; ++t) {
-            const block_q8_K* y = (const block_q8_K*) act[t] + i;
-            const float d = y->d * b.xd;
-            const float dmin = -y->d * b.xdmin;
+            const auto y = wire::Row<wire::Q8K>(act[t])[i];
+            const float d = y.d() * b.xd;
+            const float dmin = -y.d() * b.xdmin;
             const __m128i q8s = q8s_all[(size_t) t * (size_t) nb + (size_t) i];
             const __m128i prod = _mm_madd_epi16(b.mins, q8s);
             const __m128i hsum = _mm_hadd_epi32(_mm_hadd_epi32(prod, mzero), mzero);
@@ -318,10 +316,10 @@ inline void q5k_tile(const Q5KExp* e, int nb, const void* const* act, const __m1
 #else
             summs[t] = _mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(dmin), _mm_cvtsi32_ss(_mm_setzero_ps(), mtot), _mm_set_ss(summs[t])));
 #endif
-            const __m512i y0 = _mm512_loadu_si512((const void*) (y->qs));
-            const __m512i y1 = _mm512_loadu_si512((const void*) (y->qs + 64));
-            const __m512i y2 = _mm512_loadu_si512((const void*) (y->qs + 128));
-            const __m512i y3 = _mm512_loadu_si512((const void*) (y->qs + 192));
+            const __m512i y0 = _mm512_loadu_si512((const void*) (y.qs()));
+            const __m512i y1 = _mm512_loadu_si512((const void*) (y.qs() + 64));
+            const __m512i y2 = _mm512_loadu_si512((const void*) (y.qs() + 128));
+            const __m512i y3 = _mm512_loadu_si512((const void*) (y.qs() + 192));
             __m512i sumi0 = _mm512_dpwssd_epi32(zero, b.s[0], _mm512_dpbusd_epi32(zero, b.w[0], y0));
             __m512i sumi1 = _mm512_dpwssd_epi32(zero, b.s[1], _mm512_dpbusd_epi32(zero, b.w[1], y1));
             sumi0 = _mm512_dpwssd_epi32(sumi0, b.s[2], _mm512_dpbusd_epi32(zero, b.w[2], y2));
@@ -367,17 +365,17 @@ inline __m128i q6k_scale_shuffle(int i) {
     return _mm_loadu_si128((const __m128i*) k_shuffle + i);
 }
 
-inline void q6k_decode_blk(const block_q6_K& src, Q6KExp& dst) {
+inline void q6k_decode_blk(wire::Q6K src, Q6KExp& dst) {
     const __m512i m15 = _mm512_set1_epi8(15);
     const __m256i m3 = _mm256_set1_epi8(3);
     const __m256i m12 = _mm256_set1_epi8(12);
     const __m256i m48 = _mm256_set1_epi8(48);
     const __m256i m192 = _mm256_set1_epi8((char) 0xC0);
-    dst.xd = h2f(src.d);
-    const __m128i scales = _mm_loadu_si128((const __m128i*) src.scales);
+    dst.xd = h2f(src.d());
+    const __m128i scales = _mm_loadu_si128((const __m128i*) src.scales());
     dst.scales_16 = _mm256_cvtepi8_epi16(scales);
-    const uint8_t* q4 = src.ql;
-    const uint8_t* qh = src.qh;
+    const uint8_t* q4 = src.ql();
+    const uint8_t* qh = src.qh();
     int is = 0;
     for (int j = 0; j < 2; ++j) {
         const __m512i q4bits12 = _mm512_loadu_si512((const __m512i*) q4);
@@ -404,7 +402,7 @@ inline void q6k_decode_blk(const block_q6_K& src, Q6KExp& dst) {
     }
 }
 
-inline void q6k_expand(const block_q6_K* x, int nb, Q6KExp* e) {
+inline void q6k_expand(wire::Row<wire::Q6K> x, int nb, Q6KExp* e) {
     for (int i = 0; i < nb; ++i) q6k_decode_blk(x[i], e[i]);
 }
 
@@ -424,7 +422,7 @@ inline void q6k_accum_loaded(const Q6KExp& b, float yd, __m256i q8sums,
 }
 
 template <int NT>
-inline void q6k_gu_direct(const block_q6_K* wg, const block_q6_K* wu, int nb, const void* const* act,
+inline void q6k_gu_direct(wire::Row<wire::Q6K> wg, wire::Row<wire::Q6K> wu, int nb, const void* const* act,
                           float* g_out, float* u_out) {
     __m256 acc_g[NT], acc_u[NT];
     for (int t = 0; t < NT; ++t) { acc_g[t] = _mm256_setzero_ps(); acc_u[t] = _mm256_setzero_ps(); }
@@ -433,13 +431,13 @@ inline void q6k_gu_direct(const block_q6_K* wg, const block_q6_K* wu, int nb, co
         q6k_decode_blk(wg[i], bg);
         q6k_decode_blk(wu[i], bu);
         for (int t = 0; t < NT; ++t) {
-            const block_q8_K* y = (const block_q8_K*) act[t] + i;
-            const float yd = y->d;
-            const __m256i q8sums = _mm256_loadu_si256((const __m256i*) y->bsums);
-            const __m512i y0 = _mm512_loadu_si512((const void*) (y->qs));
-            const __m512i y1 = _mm512_loadu_si512((const void*) (y->qs + 64));
-            const __m512i y2 = _mm512_loadu_si512((const void*) (y->qs + 128));
-            const __m512i y3 = _mm512_loadu_si512((const void*) (y->qs + 192));
+            const auto y = wire::Row<wire::Q8K>(act[t])[i];
+            const float yd = y.d();
+            const __m256i q8sums = _mm256_loadu_si256((const __m256i*) y.bsums());
+            const __m512i y0 = _mm512_loadu_si512((const void*) (y.qs()));
+            const __m512i y1 = _mm512_loadu_si512((const void*) (y.qs() + 64));
+            const __m512i y2 = _mm512_loadu_si512((const void*) (y.qs() + 128));
+            const __m512i y3 = _mm512_loadu_si512((const void*) (y.qs() + 192));
             q6k_accum_loaded(bg, yd, q8sums, y0, y1, y2, y3, acc_g[t]);
             q6k_accum_loaded(bu, yd, q8sums, y0, y1, y2, y3, acc_u[t]);
         }
@@ -451,20 +449,20 @@ inline void q6k_gu_direct(const block_q6_K* wg, const block_q6_K* wu, int nb, co
 }
 
 template <int NT>
-inline void q6k_rows_direct(const block_q6_K* w, int nb, const void* const* act, float* out) {
+inline void q6k_rows_direct(wire::Row<wire::Q6K> w, int nb, const void* const* act, float* out) {
     __m256 acc[NT];
     for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
     for (int i = 0; i < nb; ++i) {
         Q6KExp b;
         q6k_decode_blk(w[i], b);
         for (int t = 0; t < NT; ++t) {
-            const block_q8_K* y = (const block_q8_K*) act[t] + i;
-            const __m256i q8sums = _mm256_loadu_si256((const __m256i*) y->bsums);
-            const __m512i y0 = _mm512_loadu_si512((const void*) (y->qs));
-            const __m512i y1 = _mm512_loadu_si512((const void*) (y->qs + 64));
-            const __m512i y2 = _mm512_loadu_si512((const void*) (y->qs + 128));
-            const __m512i y3 = _mm512_loadu_si512((const void*) (y->qs + 192));
-            q6k_accum_loaded(b, y->d, q8sums, y0, y1, y2, y3, acc[t]);
+            const auto y = wire::Row<wire::Q8K>(act[t])[i];
+            const __m256i q8sums = _mm256_loadu_si256((const __m256i*) y.bsums());
+            const __m512i y0 = _mm512_loadu_si512((const void*) (y.qs()));
+            const __m512i y1 = _mm512_loadu_si512((const void*) (y.qs() + 64));
+            const __m512i y2 = _mm512_loadu_si512((const void*) (y.qs() + 128));
+            const __m512i y3 = _mm512_loadu_si512((const void*) (y.qs() + 192));
+            q6k_accum_loaded(b, y.d(), q8sums, y0, y1, y2, y3, acc[t]);
         }
     }
     for (int t = 0; t < NT; ++t) out[t] = hsum_float_8(acc[t]);
@@ -478,14 +476,14 @@ inline void q6k_tile(const Q6KExp* e, int nb, const void* const* act, float* res
     for (int i = 0; i < nb; ++i) {
         const Q6KExp& b = e[i];
         for (int t = 0; t < NT; ++t) {
-            const block_q8_K* y = (const block_q8_K*) act[t] + i;
-            const float d = y->d * b.xd;
-            const __m256i q8sums = _mm256_loadu_si256((const __m256i*) y->bsums);
+            const auto y = wire::Row<wire::Q8K>(act[t])[i];
+            const float d = y.d() * b.xd;
+            const __m256i q8sums = _mm256_loadu_si256((const __m256i*) y.bsums());
             const __m256i q8sclsub = _mm256_slli_epi32(_mm256_madd_epi16(q8sums, b.scales_16), 5);
-            const __m512i y0 = _mm512_loadu_si512((const void*) (y->qs));
-            const __m512i y1 = _mm512_loadu_si512((const void*) (y->qs + 64));
-            const __m512i y2 = _mm512_loadu_si512((const void*) (y->qs + 128));
-            const __m512i y3 = _mm512_loadu_si512((const void*) (y->qs + 192));
+            const __m512i y0 = _mm512_loadu_si512((const void*) (y.qs()));
+            const __m512i y1 = _mm512_loadu_si512((const void*) (y.qs() + 64));
+            const __m512i y2 = _mm512_loadu_si512((const void*) (y.qs() + 128));
+            const __m512i y3 = _mm512_loadu_si512((const void*) (y.qs() + 192));
             __m512i sumi0 = _mm512_dpwssd_epi32(zero, b.s[0], _mm512_maddubs_epi16(b.w[0], y0));
             __m512i sumi1 = _mm512_dpwssd_epi32(zero, b.s[1], _mm512_maddubs_epi16(b.w[1], y1));
             sumi0 = _mm512_dpwssd_epi32(sumi0, b.s[2], _mm512_maddubs_epi16(b.w[2], y2));
@@ -516,12 +514,12 @@ struct Q51Exp {
     float dx, xm;
 };
 
-inline void q51_expand(const block_q5_1* x, int nb, Q51Exp* e) {
+inline void q51_expand(wire::Row<wire::Q51> x, int nb, Q51Exp* e) {
     for (int ib = 0; ib < nb; ++ib) {
-        e[ib].dx = half_at(&x[ib], 0);
-        e[ib].xm = half_at(&x[ib], 1);
-        __m256i qx = bytes_from_nibbles_32(x[ib].qs);
-        __m256i bxhi = bytes_from_bits_32(x[ib].qh);
+        e[ib].dx = half_at(x[ib].p, 0);
+        e[ib].xm = half_at(x[ib].p, 1);
+        __m256i qx = bytes_from_nibbles_32(x[ib].qs());
+        __m256i bxhi = bytes_from_bits_32(x[ib].qh());
         bxhi = _mm256_and_si256(bxhi, _mm256_set1_epi8(0x10));
         e[ib].qx = _mm256_or_si256(qx, bxhi);
     }
@@ -538,11 +536,11 @@ inline void q51_tile(const Q51Exp* e, int nb, const void* const* act, const floa
         const float xm = e[ib].xm;
         const __m256i qx = e[ib].qx;
         for (int t = 0; t < NT; ++t) {
-            const block_q8_1* y = (const block_q8_1*) act[t] + ib;
+            const auto y = wire::Row<wire::Q81>(act[t])[ib];
             const float* yv = yt + 2 * ((size_t) t * (size_t) nb + (size_t) ib);   // d and s of the activation block, converted once a call (q51_prep)
             summs[t] += xm * yv[1];
             const __m256 dy = _mm256_set1_ps(yv[0]);
-            const __m256i qy = _mm256_loadu_si256((const __m256i*) y->qs);
+            const __m256i qy = _mm256_loadu_si256((const __m256i*) y.qs());
             const __m256 q = _mm256_cvtepi32_ps(_mm256_dpbusd_epi32(zero, qx, qy));
             acc[t] = _mm256_fmadd_ps(q, _mm256_mul_ps(dx, dy), acc[t]);
         }
@@ -567,10 +565,10 @@ struct Q80Exp {
     float xd;
 };
 
-inline void q80_expand(const block_q8_0* x, int nb, Q80Exp* e) {
+inline void q80_expand(wire::Row<wire::Q80> x, int nb, Q80Exp* e) {
     for (int ib = 0; ib < nb; ++ib) {
-        e[ib].xd = h2f(x[ib].d);
-        e[ib].qx = _mm256_loadu_si256((const __m256i*) x[ib].qs);
+        e[ib].xd = h2f(x[ib].d());
+        e[ib].qx = _mm256_loadu_si256((const __m256i*) x[ib].qs());
         e[ib].ax = _mm256_sign_epi8(e[ib].qx, e[ib].qx);
     }
 }
@@ -584,9 +582,9 @@ inline void q80_tile(const Q80Exp* e, int nb, const void* const* act, const floa
         const float xd = e[ib].xd;
         const __m256i qx = e[ib].qx, ax = e[ib].ax;
         for (int t = 0; t < NT; ++t) {
-            const block_q8_0* y = (const block_q8_0*) act[t] + ib;
+            const auto y = wire::Row<wire::Q80>(act[t])[ib];
             const __m256 d = _mm256_set1_ps(xd * yd[(size_t) t * (size_t) nb + (size_t) ib]);
-            const __m256i qy = _mm256_loadu_si256((const __m256i*) y->qs);
+            const __m256i qy = _mm256_loadu_si256((const __m256i*) y.qs());
             const __m256i sy = _mm256_sign_epi8(qy, qx);
             const __m256 q = _mm256_cvtepi32_ps(_mm256_dpbusd_epi32(zero, ax, sy));
             acc[t] = _mm256_fmadd_ps(d, q, acc[t]);
@@ -607,24 +605,24 @@ inline void q80_tile_n(int k, const Q80Exp* e, int nb, const void* const* act, c
 }
 
 template <int NT>
-inline void q80_gu_direct(const block_q8_0* wg, const block_q8_0* wu, int nb, const void* const* act,
+inline void q80_gu_direct(wire::Row<wire::Q80> wg, wire::Row<wire::Q80> wu, int nb, const void* const* act,
                           const float* yd, float* g_out, float* u_out) {
     __m256 acc_g[NT], acc_u[NT];
     for (int t = 0; t < NT; ++t) { acc_g[t] = _mm256_setzero_ps(); acc_u[t] = _mm256_setzero_ps(); }
     const __m256i zero = _mm256_setzero_si256();
     for (int ib = 0; ib < nb; ++ib) {
-        const float xdg = h2f(wg[ib].d);
-        const float xdu = h2f(wu[ib].d);
-        const __m256i qxg = _mm256_loadu_si256((const __m256i*) wg[ib].qs);
+        const float xdg = h2f(wg[ib].d());
+        const float xdu = h2f(wu[ib].d());
+        const __m256i qxg = _mm256_loadu_si256((const __m256i*) wg[ib].qs());
         const __m256i axg = _mm256_sign_epi8(qxg, qxg);
-        const __m256i qxu = _mm256_loadu_si256((const __m256i*) wu[ib].qs);
+        const __m256i qxu = _mm256_loadu_si256((const __m256i*) wu[ib].qs());
         const __m256i axu = _mm256_sign_epi8(qxu, qxu);
         for (int t = 0; t < NT; ++t) {
-            const block_q8_0* y = (const block_q8_0*) act[t] + ib;
+            const auto y = wire::Row<wire::Q80>(act[t])[ib];
             const float ydf = yd[(size_t) t * (size_t) nb + (size_t) ib];
             const __m256 dg = _mm256_set1_ps(xdg * ydf);
             const __m256 du = _mm256_set1_ps(xdu * ydf);
-            const __m256i qy = _mm256_loadu_si256((const __m256i*) y->qs);
+            const __m256i qy = _mm256_loadu_si256((const __m256i*) y.qs());
             const __m256i syg = _mm256_sign_epi8(qy, qxg);
             const __m256i syu = _mm256_sign_epi8(qy, qxu);
             const __m256 qg = _mm256_cvtepi32_ps(_mm256_dpbusd_epi32(zero, axg, syg));
@@ -639,7 +637,7 @@ inline void q80_gu_direct(const block_q8_0* wg, const block_q8_0* wu, int nb, co
     }
 }
 
-inline void q80_gu_direct_n(int k, const block_q8_0* wg, const block_q8_0* wu, int nb, const void* const* act,
+inline void q80_gu_direct_n(int k, wire::Row<wire::Q80> wg, wire::Row<wire::Q80> wu, int nb, const void* const* act,
                             const float* yd, float* g_out, float* u_out) {
     switch (k) {
         case 1: q80_gu_direct<1>(wg, wu, nb, act, yd, g_out, u_out); break;
@@ -652,18 +650,18 @@ inline void q80_gu_direct_n(int k, const block_q8_0* wg, const block_q8_0* wu, i
 }
 
 template <int NT>
-inline void q80_rows_direct(const block_q8_0* w, int nb, const void* const* act, const float* yd, float* res) {
+inline void q80_rows_direct(wire::Row<wire::Q80> w, int nb, const void* const* act, const float* yd, float* res) {
     __m256 acc[NT];
     for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
     const __m256i zero = _mm256_setzero_si256();
     for (int ib = 0; ib < nb; ++ib) {
-        const float xd = h2f(w[ib].d);
-        const __m256i qx = _mm256_loadu_si256((const __m256i*) w[ib].qs);
+        const float xd = h2f(w[ib].d());
+        const __m256i qx = _mm256_loadu_si256((const __m256i*) w[ib].qs());
         const __m256i ax = _mm256_sign_epi8(qx, qx);
         for (int t = 0; t < NT; ++t) {
-            const block_q8_0* y = (const block_q8_0*) act[t] + ib;
+            const auto y = wire::Row<wire::Q80>(act[t])[ib];
             const __m256 d = _mm256_set1_ps(xd * yd[(size_t) t * (size_t) nb + (size_t) ib]);
-            const __m256i qy = _mm256_loadu_si256((const __m256i*) y->qs);
+            const __m256i qy = _mm256_loadu_si256((const __m256i*) y.qs());
             const __m256i sy = _mm256_sign_epi8(qy, qx);
             const __m256 q = _mm256_cvtepi32_ps(_mm256_dpbusd_epi32(zero, ax, sy));
             acc[t] = _mm256_fmadd_ps(d, q, acc[t]);
@@ -678,8 +676,8 @@ constexpr size_t kQ8sStack = 256;
 inline void q8s_prep(const void* const* act, int nt, int nb, __m128i* q8s) {
     for (int t = 0; t < nt; ++t)
         for (int i = 0; i < nb; ++i) {
-            const block_q8_K* y = (const block_q8_K*) act[t] + i;
-            const __m256i q8sums = _mm256_loadu_si256((const __m256i*) y->bsums);
+            const auto y = wire::Row<wire::Q8K>(act[t])[i];
+            const __m256i q8sums = _mm256_loadu_si256((const __m256i*) y.bsums());
             q8s[(size_t) t * (size_t) nb + (size_t) i] = _mm_hadd_epi16(_mm256_extracti128_si256(q8sums, 0), _mm256_extracti128_si256(q8sums, 1));
         }
 }
@@ -689,14 +687,14 @@ constexpr size_t kYStack = 1024;
 inline void q51_prep(const void* const* act, int nt, int nb, float* yt) {
     for (int t = 0; t < nt; ++t)
         for (int ib = 0; ib < nb; ++ib) {
-            const block_q8_1* y = (const block_q8_1*) act[t] + ib;
-            yt[2 * ((size_t) t * (size_t) nb + (size_t) ib)] = half_at(y, 0);
-            yt[2 * ((size_t) t * (size_t) nb + (size_t) ib) + 1] = half_at(y, 1);
+            const auto y = wire::Row<wire::Q81>(act[t])[ib];
+            yt[2 * ((size_t) t * (size_t) nb + (size_t) ib)] = half_at(y.p, 0);
+            yt[2 * ((size_t) t * (size_t) nb + (size_t) ib) + 1] = half_at(y.p, 1);
         }
 }
 inline void q80_prep(const void* const* act, int nt, int nb, float* yd) {
     for (int t = 0; t < nt; ++t)
-        for (int ib = 0; ib < nb; ++ib) yd[(size_t) t * (size_t) nb + (size_t) ib] = h2f(((const block_q8_0*) act[t] + ib)->d);
+        for (int ib = 0; ib < nb; ++ib) yd[(size_t) t * (size_t) nb + (size_t) ib] = h2f(wire::Row<wire::Q80>(act[t])[ib].d());
 }
 
 }  // namespace
@@ -713,8 +711,8 @@ void kq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
             float* yd = need <= kYStack ? yd_stack : (float*) std::malloc(need * sizeof(float));
             q80_prep(act, nt, nb, yd);
             for (int r = r0; r < r1; ++r) {
-                const auto* wg = (const block_q8_0*) (blob + (size_t) r * gu_row);
-                const auto* wu = (const block_q8_0*) (blob + up_off + (size_t) r * gu_row);
+                const wire::Row<wire::Q80> wg(blob + (size_t) r * gu_row);
+                const wire::Row<wire::Q80> wu(blob + up_off + (size_t) r * gu_row);
                 for (int t0 = 0; t0 < nt; t0 += kTile) {
                     const int k = nt - t0 < kTile ? nt - t0 : kTile;
                     float g[kTile], u[kTile];
@@ -735,8 +733,8 @@ void kq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
         float* yd = need <= kYStack ? yd_stack : (float*) std::malloc(need * sizeof(float));
         q80_prep(act, nt, nb, yd);
         for (int r = r0; r < r1; ++r) {
-            q80_expand((const block_q8_0*) (blob + (size_t) r * gu_row), nb, eg);
-            q80_expand((const block_q8_0*) (blob + up_off + (size_t) r * gu_row), nb, eu);
+            q80_expand(wire::Row<wire::Q80>(blob + (size_t) r * gu_row), nb, eg);
+            q80_expand(wire::Row<wire::Q80>(blob + up_off + (size_t) r * gu_row), nb, eu);
             for (int t0 = 0; t0 < nt; t0 += kTile) {
                 const int k = nt - t0 < kTile ? nt - t0 : kTile;
                 float g[kTile], u[kTile];
@@ -748,7 +746,7 @@ void kq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
         if (yd != yd_stack) std::free(yd);
         return;
     }
-    const int nb = n / QK_K;
+    const int nb = n / wire::super;
     if (type == 12 && (nb <= kMaxNbK || direct)) {
         __m128i q8s_stack[kQ8sStack];
         const size_t need = (size_t) nt * (size_t) nb;
@@ -756,8 +754,8 @@ void kq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
         q8s_prep(act, nt, nb, q8s);
         if (direct && (nt == 1 || nt == 2)) {
             for (int r = r0; r < r1; ++r) {
-                const auto* wg = (const block_q4_K*) (blob + (size_t) r * gu_row);
-                const auto* wu = (const block_q4_K*) (blob + up_off + (size_t) r * gu_row);
+                const wire::Row<wire::Q4K> wg(blob + (size_t) r * gu_row);
+                const wire::Row<wire::Q4K> wu(blob + up_off + (size_t) r * gu_row);
                 float g[2], u[2];
                 if (nt == 1) q4k_gu_direct<1>(wg, wu, nb, act, q8s, g, u);
                 else q4k_gu_direct<2>(wg, wu, nb, act, q8s, g, u);
@@ -773,8 +771,8 @@ void kq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
         }
         Q4KExp eg[kMaxNbK], eu[kMaxNbK];
         for (int r = r0; r < r1; ++r) {
-            q4k_expand((const block_q4_K*) (blob + (size_t) r * gu_row), nb, eg);
-            q4k_expand((const block_q4_K*) (blob + up_off + (size_t) r * gu_row), nb, eu);
+            q4k_expand(wire::Row<wire::Q4K>(blob + (size_t) r * gu_row), nb, eg);
+            q4k_expand(wire::Row<wire::Q4K>(blob + up_off + (size_t) r * gu_row), nb, eu);
             for (int t0 = 0; t0 < nt; t0 += kTile) {
                 const int k = nt - t0 < kTile ? nt - t0 : kTile;
                 float g[kTile], u[kTile];
@@ -803,8 +801,8 @@ void kq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
         __m128i* q8s = need <= kQ8sStack ? q8s_stack : (__m128i*) std::malloc(need * sizeof(__m128i));
         q8s_prep(act, nt, nb, q8s);
         for (int r = r0; r < r1; ++r) {
-            q5k_expand((const block_q5_K*) (blob + (size_t) r * gu_row), nb, eg);
-            q5k_expand((const block_q5_K*) (blob + up_off + (size_t) r * gu_row), nb, eu);
+            q5k_expand(wire::Row<wire::Q5K>(blob + (size_t) r * gu_row), nb, eg);
+            q5k_expand(wire::Row<wire::Q5K>(blob + up_off + (size_t) r * gu_row), nb, eu);
             for (int t0 = 0; t0 < nt; t0 += kTile) {
                 const int k = nt - t0 < kTile ? nt - t0 : kTile;
                 float g[kTile], u[kTile];
@@ -819,8 +817,8 @@ void kq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
     if (type == 14) {
         if (direct && (nt == 1 || nt == 2)) {
             for (int r = r0; r < r1; ++r) {
-                const auto* wg = (const block_q6_K*) (blob + (size_t) r * gu_row);
-                const auto* wu = (const block_q6_K*) (blob + up_off + (size_t) r * gu_row);
+                const wire::Row<wire::Q6K> wg(blob + (size_t) r * gu_row);
+                const wire::Row<wire::Q6K> wu(blob + up_off + (size_t) r * gu_row);
                 float g[2], u[2];
                 if (nt == 1) q6k_gu_direct<1>(wg, wu, nb, act, g, u);
                 else q6k_gu_direct<2>(wg, wu, nb, act, g, u);
@@ -839,8 +837,8 @@ void kq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
             eu = eu_heap.data();
         }
         for (int r = r0; r < r1; ++r) {
-            q6k_expand((const block_q6_K*) (blob + (size_t) r * gu_row), nb, eg);
-            q6k_expand((const block_q6_K*) (blob + up_off + (size_t) r * gu_row), nb, eu);
+            q6k_expand(wire::Row<wire::Q6K>(blob + (size_t) r * gu_row), nb, eg);
+            q6k_expand(wire::Row<wire::Q6K>(blob + up_off + (size_t) r * gu_row), nb, eu);
             for (int t0 = 0; t0 < nt; t0 += kTile) {
                 const int k = nt - t0 < kTile ? nt - t0 : kTile;
                 float g[kTile], u[kTile];
@@ -857,14 +855,14 @@ void kq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
 void kq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                 int r0, int r1, bool direct) {
     if (type == 12) {
-        const int nb = n / QK_K;
+        const int nb = n / wire::super;
         if (direct && (nt == 1 || nt == 2)) {
             __m128i q8s_stack[kQ8sStack];
             const size_t need = (size_t) nt * (size_t) nb;
             __m128i* q8s = need <= kQ8sStack ? q8s_stack : (__m128i*) std::malloc(need * sizeof(__m128i));
             q8s_prep(act, nt, nb, q8s);
             for (int r = r0; r < r1; ++r) {
-                const auto* row = (const block_q4_K*) (w + (size_t) r * row_bytes);
+                const wire::Row<wire::Q4K> row(w + (size_t) r * row_bytes);
                 float s[2];
                 if (nt == 1) q4k_rows_direct<1>(row, nb, act, q8s, s);
                 else q4k_rows_direct<2>(row, nb, act, q8s, s);
@@ -880,7 +878,7 @@ void kq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
         __m128i* q8s = need <= kQ8sStack ? q8s_stack : (__m128i*) std::malloc(need * sizeof(__m128i));
         q8s_prep(act, nt, nb, q8s);
         for (int r = r0; r < r1; ++r) {
-            q4k_expand((const block_q4_K*) (w + (size_t) r * row_bytes), nb, e);
+            q4k_expand(wire::Row<wire::Q4K>(w + (size_t) r * row_bytes), nb, e);
             for (int t0 = 0; t0 < nt; t0 += kTile) {
                 const int k = nt - t0 < kTile ? nt - t0 : kTile;
                 float s[kTile];
@@ -892,7 +890,7 @@ void kq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
         return;
     }
     if (type == 13) {
-        const int nb = n / QK_K;
+        const int nb = n / wire::super;
         Q5KExp e_stack[kMaxNbK];
         Scratch<Q5KExp> e_heap;
         Q5KExp* e = e_stack;
@@ -905,7 +903,7 @@ void kq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
         __m128i* q8s = need <= kQ8sStack ? q8s_stack : (__m128i*) std::malloc(need * sizeof(__m128i));
         q8s_prep(act, nt, nb, q8s);
         for (int r = r0; r < r1; ++r) {
-            q5k_expand((const block_q5_K*) (w + (size_t) r * row_bytes), nb, e);
+            q5k_expand(wire::Row<wire::Q5K>(w + (size_t) r * row_bytes), nb, e);
             for (int t0 = 0; t0 < nt; t0 += kTile) {
                 const int k = nt - t0 < kTile ? nt - t0 : kTile;
                 float s[kTile];
@@ -917,10 +915,10 @@ void kq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
         return;
     }
     if (type == 14) {
-        const int nb = n / QK_K;
+        const int nb = n / wire::super;
         if (direct && (nt == 1 || nt == 2)) {
             for (int r = r0; r < r1; ++r) {
-                const auto* row = (const block_q6_K*) (w + (size_t) r * row_bytes);
+                const wire::Row<wire::Q6K> row(w + (size_t) r * row_bytes);
                 float s[2];
                 if (nt == 1) q6k_rows_direct<1>(row, nb, act, s);
                 else q6k_rows_direct<2>(row, nb, act, s);
@@ -936,7 +934,7 @@ void kq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
             e = e_heap.data();
         }
         for (int r = r0; r < r1; ++r) {
-            q6k_expand((const block_q6_K*) (w + (size_t) r * row_bytes), nb, e);
+            q6k_expand(wire::Row<wire::Q6K>(w + (size_t) r * row_bytes), nb, e);
             for (int t0 = 0; t0 < nt; t0 += kTile) {
                 const int k = nt - t0 < kTile ? nt - t0 : kTile;
                 float s[kTile];
@@ -953,7 +951,7 @@ void kq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
         float* yd = need <= kYStack ? yd_stack : (float*) std::malloc(need * sizeof(float));
         q80_prep(act, nt, nb, yd);
         for (int r = r0; r < r1; ++r) {
-            const auto* row = (const block_q8_0*) (w + (size_t) r * row_bytes);
+            const wire::Row<wire::Q80> row(w + (size_t) r * row_bytes);
             float s[2];
             if (nt == 1) q80_rows_direct<1>(row, nb, act, yd, s);
             else q80_rows_direct<2>(row, nb, act, yd, s);
@@ -973,7 +971,7 @@ void kq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
         float* yt = need <= kYStack ? yt_stack : (float*) std::malloc(need * sizeof(float));
         q51_prep(act, nt, nb, yt);
         for (int r = r0; r < r1; ++r) {
-            q51_expand((const block_q5_1*) (w + (size_t) r * row_bytes), nb, e);
+            q51_expand(wire::Row<wire::Q51>(w + (size_t) r * row_bytes), nb, e);
             for (int t0 = 0; t0 < nt; t0 += kTile) {
                 const int k = nt - t0 < kTile ? nt - t0 : kTile;
                 float s[kTile];
@@ -989,7 +987,7 @@ void kq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
         float* yd = need <= kYStack ? yd_stack : (float*) std::malloc(need * sizeof(float));
         q80_prep(act, nt, nb, yd);
         for (int r = r0; r < r1; ++r) {
-            q80_expand((const block_q8_0*) (w + (size_t) r * row_bytes), nb, e);
+            q80_expand(wire::Row<wire::Q80>(w + (size_t) r * row_bytes), nb, e);
             for (int t0 = 0; t0 < nt; t0 += kTile) {
                 const int k = nt - t0 < kTile ? nt - t0 : kTile;
                 float s[kTile];
@@ -1061,7 +1059,7 @@ inline void i8_unpack_16rows(const uint8_t* w_base, size_t row_bytes, int r0, in
                 wcols[j][i] = dw ^ 0x80808080u;
             }
         } else if constexpr (T == 12 || T == 13) {
-            constexpr size_t BB = T == 12 ? sizeof(block_q4_K) : sizeof(block_q5_K);
+            constexpr size_t BB = T == 12 ? wire::Q4K::stride : wire::Q5K::stride;
             const uint8_t* blk = row + (size_t) bi * BB;
             wbase[i] = half_at(blk, 0);
             const uint8_t* sc_ptr = blk + 4;
@@ -1093,13 +1091,13 @@ inline void i8_unpack_16rows(const uint8_t* w_base, size_t row_bytes, int r0, in
                 }
             }
         } else if constexpr (T == 14) {
-            const block_q6_K* blk = (const block_q6_K*) row + bi;
+            const auto blk = wire::Row<wire::Q6K>(row)[bi];
             const int h = ib >> 2, k4 = ib & 3;
-            wbase[i] = h2f(blk->d);
-            wm0[i] = (int32_t) blk->scales[2 * ib];
-            wm1[i] = (int32_t) blk->scales[2 * ib + 1];
-            const uint8_t* ql = blk->ql + 64 * h + 32 * (k4 & 1);
-            const uint8_t* qh = blk->qh + 32 * h;
+            wbase[i] = h2f(blk.d());
+            wm0[i] = (int32_t) blk.scales()[2 * ib];
+            wm1[i] = (int32_t) blk.scales()[2 * ib + 1];
+            const uint8_t* ql = blk.ql() + 64 * h + 32 * (k4 & 1);
+            const uint8_t* qh = blk.qh() + 32 * h;
             const int lshift = 4 * (k4 >> 1);
             const int hshift = 2 * k4;
             for (int j = 0; j < 8; ++j) {

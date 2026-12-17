@@ -424,6 +424,10 @@ spin8_status spin8_query_v3_controller_create(
   }
 }
 void spin8_query_v3_controller_free(spin8_query_v3_controller *p) { delete p; }
+size_t spin8_query_v3_width(const spin8_query_v3_controller *p) {
+  return p ? p->width : 0;
+}
+
 uint32_t spin8_query_v3_controller_version(const spin8_query_v3_controller *p) {
   return p ? SPIN8_QUERY_V3_VERSION : 0u;
 }

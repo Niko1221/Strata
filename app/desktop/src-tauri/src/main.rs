@@ -294,6 +294,21 @@ fn control_dir(res: &Path) -> Option<PathBuf> {
 /// What every host start gets, packaged or self-test: acquiring is forbidden, Control is where the bundle put it.
 fn apply_runtime_policy(cmd: &mut Command, res: &Path) {
     nodeenv::configure(cmd);
+    // Distribution policy is compiled in. Preserve shell-supplied arguments, not
+    // inherited backend selectors, Node preloads or external worker overrides.
+    #[cfg(feature = "native-only")]
+    {
+        for (key, _) in std::env::vars_os() {
+            let upper = key.to_string_lossy().to_ascii_uppercase();
+            if ["STRATA_", "LLAMA_", "GGML_", "NODE_", "PYTHON", "HAKUA_"]
+                .iter().any(|prefix| upper.starts_with(prefix))
+                && !cmd.get_envs().any(|(name, _)| name == key)
+            {
+                cmd.env_remove(key);
+            }
+        }
+        cmd.env("STRATA_NATIVE_ONLY", "1");
+    }
     cmd.env("STRATA_NO_ACQUIRE", "1");
     if let Some(dir) = control_dir(res) {
         cmd.env("STRATA_CONTROL_DIR", dir);
@@ -633,6 +648,7 @@ fn host_command(res: &Path, port: u16, shutdown_token: &str) -> Result<Command, 
     }
     // A user with the Strata API worker on a different port sets this; unset means the worker's
     // documented loopback default.
+    #[cfg(not(feature = "native-only"))]
     if let Ok(url) = std::env::var("STRATA_SERVER_URL") {
         cmd.env("STRATA_SERVER_URL", url);
     }
@@ -1697,6 +1713,58 @@ mod tests {
             assert_eq!(packaged_resource_dir(&exe), Some(res), "{exe_rel}");
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[ignore = "requires STRATA_TEST_NODE and a local Host checkout"]
+    fn host_profile_real_process() {
+        // Re-enter in a separate Rust process so environment changes cannot race other tests.
+        if std::env::var_os("PROFILE_TEST_CHILD").is_none() {
+            for hostile in [false, true] {
+                let mut child = Command::new(std::env::current_exe().unwrap());
+                child.args(["--ignored", "--exact", "tests::host_profile_real_process", "--nocapture"])
+                    .env("PROFILE_TEST_CHILD", "1").env_remove("STRATA_NATIVE_ONLY")
+                    .env_remove("NODE_OPTIONS").env_remove("STRATA_SERVER_URL");
+                if hostile {
+                    child.env("STRATA_NATIVE_ONLY", "0").env("STRATA_NO_ACQUIRE", "0")
+                        .env("STRATA_SERVER_URL", "http://invalid.invalid")
+                        .env("STRATA_LLAMA_SERVER", "external.exe");
+                    if cfg!(feature = "native-only") {
+                        child.env("NODE_OPTIONS", "--require=missing-preload.cjs");
+                    }
+                }
+                assert!(child.status().unwrap().success());
+            }
+            return;
+        }
+        let res = scratch("host-profile");
+        for name in ["node", "host/server", "host/dist"] {
+            std::fs::create_dir_all(res.join(name)).unwrap();
+        }
+        std::fs::copy(std::env::var_os("STRATA_TEST_NODE").unwrap(), res.join("node").join(NODE_EXE)).unwrap();
+        std::fs::write(res.join("host/server/index.mjs"), r#"
+            import {pathToFileURL} from 'node:url';
+            import assert from 'node:assert/strict';
+            const {LOCAL_BACKENDS,findLocalBackend}=await import(pathToFileURL(process.argv[2]));
+            const env=process.env;
+            assert.equal(env.STRATA_NO_ACQUIRE,'1');
+            assert.equal(env.STRATA_BIND,'127.0.0.1');
+            if(process.argv[3]==='native') {
+                assert.equal(env.STRATA_NATIVE_ONLY,'1');
+                for(const key of ['NODE_OPTIONS','STRATA_LLAMA_SERVER','STRATA_SERVER_URL']) assert.equal(env[key],undefined);
+                assert.deepEqual(Object.keys(LOCAL_BACKENDS),[]);
+                assert.throws(()=>findLocalBackend('PrismML'),/unsupported.*native-only/i);
+            } else {
+                assert.ok(Object.keys(LOCAL_BACKENDS).length>0);
+                if(env.STRATA_NATIVE_ONLY==='0') assert.equal(env.STRATA_SERVER_URL,'http://invalid.invalid');
+            }
+        "#).unwrap();
+        let status = host_command(&res, 47831, "test-only").unwrap()
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../host/server/local-backends.mjs"))
+            .arg(if cfg!(feature = "native-only") { "native" } else { "compat" })
+            .status().unwrap();
+        std::fs::remove_dir_all(res).unwrap();
+        assert!(status.success());
     }
 
     #[test]

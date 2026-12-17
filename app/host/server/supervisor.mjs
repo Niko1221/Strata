@@ -8,6 +8,7 @@ import { CONTEXT_TOKENS } from './catalog.mjs';
 import { randomBytes } from 'node:crypto';
 import { privateLlamaArgs } from './llama-memory-policy.mjs';
 import { spawn } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
 import { existsSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { MODELS_DIR } from './store.mjs';
@@ -206,6 +207,20 @@ function earlyExitError(proc, spawnError, diagnostics) {
 }
 
 async function waitForHealth(port, timeoutMs = 90_000, proc, getSpawnError = () => null, diagnostics) {
+  // Close follows stderr drainage. Wake both the HTTP request and retry delay without losing diagnostics.
+  const ended = new AbortController();
+  const wake = () => ended.abort();
+  proc.once('close', wake);
+  proc.once('error', wake);
+  try {
+    return await probeHealth(port, timeoutMs, proc, getSpawnError, diagnostics, ended.signal);
+  } finally {
+    proc.off('close', wake);
+    proc.off('error', wake);
+  }
+}
+
+async function probeHealth(port, timeoutMs, proc, getSpawnError, diagnostics, ended) {
   const deadline = Date.now() + timeoutMs;
   let attempts = 0, lastProbe = 'no response', reported = '';
   while (Date.now() < deadline) {
@@ -214,7 +229,7 @@ async function waitForHealth(port, timeoutMs = 90_000, proc, getSpawnError = () 
     let healthy = false;
     try {
       attempts++;
-      const res = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(1500) });
+      const res = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.any([ended, AbortSignal.timeout(1500)]) });
       const body = await res.json().catch(() => ({}));
       healthy = res.ok && body.status === 'ok';
       // Whitelist phase labels, not arbitrary backend response/error text.
@@ -227,7 +242,8 @@ async function waitForHealth(port, timeoutMs = 90_000, proc, getSpawnError = () 
     if (stoppedAfterProbe) throw stoppedAfterProbe;
     if (healthy) return true;
     if (lastProbe !== reported) { log('supervisor', `engine health: ${lastProbe}`); reported = lastProbe; }
-    await new Promise((r) => setTimeout(r, 700));
+    try { await delay(700, undefined, { signal: ended }); }
+    catch (error) { throw earlyExitError(proc, getSpawnError(), diagnostics) ?? error; }
   }
   throw new Error(`Engine did not become healthy in time (budget ${timeoutMs} ms; ${attempts} probes; last: ${lastProbe})`);
 }

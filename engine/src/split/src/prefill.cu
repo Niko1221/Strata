@@ -39,6 +39,7 @@
 #include <tuple>
 #include <vector>
 
+#include "projection.cuh"
 namespace fnx {
 
 namespace {
@@ -1434,7 +1435,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     // the chunk that runs: its rows, groups and buffers
     int C = 0, ng = 0, set = 0;
     // FNX_PF_HCSPLIT: this pass's hyper-connection reads are split between the cards (every chunk of the pass long enough to be worth it)
-    bool hs = pf_[0]->hcs;
+    bool hs = pf_[0]->hcs && projection().rows.empty();
     static const int hs_full = (int) env_int("FNX_PF_HCSPLIT_FULL", 0);   // 1: every card reads all rows in one call; 2: all rows in two halves (the split's GEMM shapes)
       // debugging: every card reads all the rows (the swap still runs): the answers must equal the unsplit path's
     // fewer than hcs_min chunks in the pass (default 3): the swap and the sum have nothing to hide behind, and the split read is slower than the plain one (6.4K prompt: 1.8 -> 2.3 s)
@@ -1767,6 +1768,10 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 if (p.ring_sm) ring_sum(p.ring, p.bo_f, C, (const unsigned*) (p.ctl + 1), 2 * l + 1, b.st, m);
                 else if (p.overlap) ring_async(c, b, p, p.bo_f, &m, j, p.ev_rf[j], C, hs && l >= PLE_LAYER);
                 else pf_ring(p, c, p.bo_f, C, &m, b.ring.err, b.st);
+                if (projection().selected(l)) {
+                    if (p.overlap && !p.ring_sm) ckc(cudaStreamWaitEvent(b.st, p.ev_rf[j], 0), "projection sum");
+                    project_ffn(l, C, p.R, p.bo_f, p.inj_f, b.directions, b.st);
+                }
             });
         }
     }

@@ -1,3 +1,4 @@
+#include "strata/kernels/trunk_project.hpp"
 // src/qwen35/q36ref.cu - NEW-MODELS-PLAN.md phase T1: the reference path for Qwen3.6-35B-A3B (GGUF architecture
 // qwen35moe), exactness first.  One GPU, the whole model resident in VRAM (UD-Q4_K_XL: 21.3 GiB on a 32 GB card),
 // one token at a time (the prompt too), fp32 activations, every weight read in its GGUF form.  Two kernel sets:
@@ -696,6 +697,9 @@ void forward(const Model& m, State& s, int tok, float* layers) {
             gemv(gs, s.h, s.sgate);
         }
         k_moe_sum<<<(N + B - 1) / B, B>>>(s.x, s.ey, s.wts, K, s.sy, s.sgate, N);
+#ifndef STRATA_USE_HIP
+        strata::trunk_project::gpu((int)l, s.x, 1, nullptr);
+#endif
         CK(cudaGetLastError());
         if (layers) CK(cudaMemcpy(layers + (size_t) l * N, s.x, (size_t) N * 4, cudaMemcpyDeviceToHost));
     }
@@ -720,6 +724,8 @@ std::vector<int> parse_ids(const std::string& s) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    strata::trunk_project::Session projection;
+    if (!projection.parse(argc, argv)) return 2;
     std::string model, tokens, dump_layers, dump_logits, force, dump_full;
     int n_gen = 64, ctx = 4096;
     for (int i = 1; i < argc; ++i) {
@@ -783,6 +789,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "q36ref: %s\n", e.what());
         return 1;
     }
+    if (!projection.load((int)m.g.n_embd, (int)m.g.n_layers, true)) return 2;
     State s;
     s.ctx = ctx;
     init_state(m, s);

@@ -16,7 +16,7 @@ function compare(a, b) {
 export async function checkUpdates({ appVersion, engineVersion }, fetcher = fetch) {
   let strata;
   try {
-    const response = await fetcher(RELEASES, { headers: { accept: 'application/vnd.github+json' }, signal: AbortSignal.timeout(10000) });
+    const response = await fetcher(RELEASES, { redirect: 'error', headers: { accept: 'application/vnd.github+json' }, signal: AbortSignal.timeout(10000) });
     if (!response.ok) throw new Error(response.status === 403 || response.status === 429 ? 'The release service is busy. Try again later.' : 'Could not reach the Strata release feed. Try again.');
     const releases = await response.json();
     if (!Array.isArray(releases)) throw new Error('The release service returned an invalid response.');
@@ -29,7 +29,7 @@ export async function checkUpdates({ appVersion, engineVersion }, fetcher = fetc
     else {
       const newer = compare(versionParts(latest.tag_name), installed) > 0;
       // Release content is untrusted. Only link back to the known repository.
-      const releaseUrl = typeof latest.html_url === 'string' && latest.html_url.startsWith(RELEASE_PREFIX) ? latest.html_url : undefined;
+      const releaseUrl = latest.html_url === `${RELEASE_PREFIX}tag/${latest.tag_name}` ? latest.html_url : undefined;
       strata = { status: newer ? 'available' : 'current', latestVersion: latest.tag_name, releaseUrl, message: newer ? `Strata ${latest.tag_name} is available.` : 'Strata is up to date.' };
     }
   } catch (error) {
@@ -98,7 +98,7 @@ export async function checkComponentUpdates({ control, appUpdater = null, appVer
     }
   }
   const controlNew = control_.status === 'available' ? control_.offered : null;
-  const strata = { installedVersion: appVersion ?? control_.installed ?? control.version ?? null, canInstall: !!((appNew && !appCannot) || controlNew) };
+  const strata = { installedVersion: appVersion ?? control_.installed ?? control.version ?? null, canInstall: !!((appNew && appUpdater && !appCannot && !appCheckFailed) || controlNew) };
   const appCheckLine = "Strata couldn't check for a new version of the app itself. Try again later.";
   if (appNew || controlNew) Object.assign(strata, { status: 'available', latestVersion: appNew ?? controlNew, message: `A new version of Strata is available.${appNotes ? ` ${appNotes}` : ''}${appNew && appCannot ? ` ${appCannot}` : ''}${appCheckFailed ? ` ${appCheckLine}` : ''}` });
   else if (appCheckFailed) Object.assign(strata, { status: 'error', message: appCheckLine });

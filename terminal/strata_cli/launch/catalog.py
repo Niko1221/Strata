@@ -843,7 +843,7 @@ class Catalog:
         if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b"):
             return "on" if images else "off"
         from strata_control import vision_reader as VR
-        if not images or self.reader_state() == "missing":
+        if not images or self.reader_state() == "missing" or self.pictures_not_on_card(family):
             return "off"
         if self.is_mac():
             return VR.default_mode(None, unified=True)           # a Mac (unified memory): the Metal reader, nothing to keep free for a card

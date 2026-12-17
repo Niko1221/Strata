@@ -86,8 +86,9 @@ class HaloQ4OffAndNonStrixIdenticalTests(unittest.TestCase):
             self.assertFalse(F.halo_q4_active(backend))
             self.assertIs(F.STRATA_BUILD_FLAG_READY["parallel"], False)
             self.assertFalse(F.strata_parallel_ready(backend))
-            self.assertFalse(F.parallel_offered("Ultra", backend))
-            self.assertEqual(F.parallel_for("Ultra", 96.0, 32768, False, backend=backend), 1)
+            main_cuda = (backend or "cuda") == "cuda"          # one engine (owner 2026-12-14): a tier on NVIDIA is on the main route, whose several-requests choice is its own (never Halo's, never --parallel)
+            self.assertEqual(F.parallel_offered("Ultra", backend), main_cuda)
+            self.assertEqual(F.parallel_for("Ultra", 96.0, 32768, False, backend=backend), F.MAIN_PARALLEL_MAX if main_cuda else 1)
             self.assertEqual(F.parallel_args(32, "Ultra", backend), [])
             self.assertNotIn("--ple-io", F.STRATA_SERVE_FLAGS)
             self.assertNotIn("--mtp-screen", F.STRATA_SERVE_FLAGS)
@@ -206,7 +207,7 @@ class HaloQ4ActiveOnStrixHaloTests(unittest.TestCase):
 
         for tier in F.BUILDS:
             self.assertTrue(F.parallel_offered(tier, "hip"), tier)
-            self.assertFalse(F.parallel_offered(tier, "cuda"), tier)
+            self.assertTrue(F.parallel_offered(tier, "cuda"), tier)          # NVIDIA: the main route's batch slots (owner 2026-12-14, one engine); the standalone host's --parallel stays Halo's (strata_parallel_ready("cuda") is False above)
             self.assertFalse(F.parallel_offered(tier, "metal"), tier)
         for gguf in F.GGUF_BUILDS:
             self.assertFalse(F.parallel_offered(gguf, "hip"), gguf)
