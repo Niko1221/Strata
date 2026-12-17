@@ -30,6 +30,9 @@ MISSING_MTP_NOTE = "the draft layer is not complete on this computer (a file is 
 MAC_NO_DRAFT_NOTE = "Drafting is not available for this build on a Mac yet; the model runs without it."
 MISSING_MMPROJ_NOTE = "the picture reader's file is missing, so the model runs without picture reading; turn Read pictures on to download it again"
 MISSING_REQUIRED_NOTE = "a prepared file ({}) is missing: the model cannot start until it is prepared again (Load the model from the Models page, or run `strata install --model <build>`)"
+STALE_VRAM_RESERVE_FLAG = "--vram-reserve"                  # strata-q4-lite's spelling; the main `strata` takes `--vram-reserve-mib` only
+STALE_VRAM_RESERVE_NOTE = ("--vram-reserve (the earlier engine's video-memory reserve) is left out: this engine does not take it. "
+                           "To keep video memory free for other programs, set vram-reserve-mib (strata launch --set vram-reserve-mib=2048).")
 LOOP_OFF_NOTE = ("Loop (2 steps) is off for this run config: its model is none of the Qwen4-35B-A3B builds (its model_name and its model file name no build), so the Loop flags are left out. "
                  "Keep the model_name as qwen4-35b-a3b-<build>, or the model file name setup made")
 NO_MTP_NOTE = "Qwen4-35B-A3B: this engine does not take the MTP sidecar (mtp=0 in its --info --kv line), so it starts without it"
@@ -316,6 +319,12 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
     on_strata = main_conv or not qwen4_family.uses_standalone_host(build or qwen4_family.build_of_file(qwen4_family.model_arg(args)), be, **_route(renv))        # the program `strata` (the GGUF builds, Mac tiers, and CUDA/HIP/SYCL main-route tiers): `--vision` is a bare switch there and the reader is the config's "vision" section
     if on_strata and "--vision" in args:
         args = bare_vision(args)                                          # an older Load wrote `--vision <Vision.strata>` (issue 7905): the engine would stop at "unknown argument"
+    if on_strata and STALE_VRAM_RESERVE_FLAG in args:
+        # strata-q4-lite's `--vram-reserve MB` (the app's "Leave room for my work" sent it from 0.2.28; the one-time move carries it as a hand-set option): the main `strata` takes only
+        # `--vram-reserve-mib` and would end the start with "unknown argument".  Leave room frees no VRAM (owner rule, 2026-12-17), so it is left out, said once.
+        args = _without(args, (STALE_VRAM_RESERVE_FLAG,))
+        if announce:
+            print(f"[strata] Qwen4-35B-A3B: {STALE_VRAM_RESERVE_NOTE}", flush=True)
     if on_strata and has_vision_block(cfg) and mmproj_gone(cfg):        # the picture file is gone (deleted, moved): the model starts without the picture reader
         if announce:
             print(f"[strata] Qwen4-35B-A3B: {MISSING_MMPROJ_NOTE}", flush=True)
