@@ -4,7 +4,11 @@ Owner, 2026-12-17: "every KQP path that is faster with quality within noise and 
 (engine/include/strata/core/kqp_parallel.hpp, kqp_cuda.hpp, kqp_amd.hpp; engine/sycl/include/strata/kqp_b70.hpp); this module decides whether the Control
 adds them to the engine's environment, as serve/hip_graph_env.py does for its switch.  Three families:
 
-* NVIDIA (CUDA): STRATA_KQP_PARALLEL=1 + STRATA_KQP_CUDA=1 (on these two "=1" is the exact mode) for EVERY Qwen4 start on a W=128 package, at any "parallel" count (owner /
+K-quant GGUF TIERS ONLY (GGUF_TIERS_ON / STRATA_TIERS_ON, every family): the .strata tiers (Compact / Balanced / Ultra) also run on the W=128 packages (one engine) but are not measured on
+NVIDIA or B70, so they keep KQP off (interim, until measured; STRATA_TIERS_ON is the one place to grow); a single NVIDIA chat on one still gets --lookup-max-t 12 (lookup_args), which keeps
+0.2.33's rewrite / agent speed.
+
+* NVIDIA (CUDA): STRATA_KQP_PARALLEL=1 + STRATA_KQP_CUDA=1 (on these two "=1" is the exact mode) for EVERY GGUF-tier Qwen4 start on a W=128 package, at any "parallel" count (owner /
   coordinator, 2026-12-17, after the 5070 / 3090 controls: W=128 + KQP on + --lookup-max-t 12 is bit-identical to the 0.2.33 engine, and KQP on is not slower at C1).  A single chat
   also gets --lookup-max-t 12 where the lookup conditions hold (lookup_args; the engine's own default of 12 exists only in the 8-row build, so a W=128 package ran 5-row windows);
   where they do not hold it gets the KQP switches and no lookup flag.  KQP OFF on a wide package (the person's STRATA_KQP_PARALLEL=0 / STRATA_KQP_CUDA=0) is an explicit opt-out: it
@@ -16,13 +20,13 @@ adds them to the engine's environment, as serve/hip_graph_env.py does for its sw
   STRATA_KQP_B70_BURST_ADMIT is never set here (the engine
   has it off unless a person sets it).
 * Radeon AI PRO R9700 (HIP, every card gfx1201, discrete, 30 GiB or more): STRATA_KQP_R9700=1 + STRATA_KQP_R9700_EXACT=1, only for a K-quant GGUF tier
-  (R9700_GGUF_TIERS_ON) and only with "parallel" 2 or more; the .strata tiers (Compact / Balanced / Ultra) are listed in R9700_STRATA_TIERS_ON, empty until KQP-AMD
+  (GGUF_TIERS_ON) and only with "parallel" 2 or more; the .strata tiers are listed in STRATA_TIERS_ON["r9700"], empty until KQP-AMD
   measures them (Ultra C1 was 12-27% slower).  The release rx9070 package is W=64 already: "verify_max_t" 64 or more when the key is there, else the engine version
   (ENGINE_FEATURE_MIN["kqp_r9700"]).
 * Not here: Strix Halo, any other AMD card, Mac (Metal), the spill-side STRATA_KQP_SPILL.
 
 A family is switched on ONLY when all of these hold:
-1. the run config is a Qwen4 one (the family the switches were measured on) on one card, not a layer split;
+1. the run config is a Qwen4 one (the family the switches were measured on), a K-quant GGUF tier (tier_on), on one card, not a layer split;
 2. the engine is new enough (ENGINE_FEATURE_MIN["kqp_default"]) and its package has the window (above);
 3. the person set none of the family's names (the shell or the run config's "env", any value, =0 included): the whole family is then theirs, nothing is added;
 3b. NVIDIA only: none of the #8211 per-architecture switches (NV8211_NAMES: STRATA_SM120_PERF ...) is in force in that environment, the Control's own FASTSET default included
@@ -78,12 +82,15 @@ B70_WINDOWS_ONLY = True
 def on_windows() -> bool:
     """This Control runs on Windows (tests patch this)."""
     return sys.platform.startswith("win")
+
+
 R9700_ARCH = "gfx1201"
 R9700_MIN_MIB = 30 * 1024          # a 32 GB card reports a little less than its name
-#: R9700 by tier: the K-quant GGUF tiers (GSQ-RCO-*, UD-*, a GGUF of the person's own) are on; of the .strata tiers (Compact / Balanced / Ultra) the ones named here
-#: (none yet: KQP-AMD measures Compact / Balanced; Ultra C1 is -12..-27%).  One place to grow.
-R9700_GGUF_TIERS_ON = True
-R9700_STRATA_TIERS_ON: tuple = ()
+#: KQP by tier, for EVERY family: the K-quant GGUF tiers (GSQ-RCO-*, UD-*, a GGUF of the person's own) are on; of the .strata tiers (Compact / Balanced / Ultra, which run on the same
+#: W=128 packages: one engine) only the ones named per family in STRATA_TIERS_ON, none yet (not measured on NVIDIA or B70; R9700: KQP-AMD measures Compact / Balanced, Ultra C1 is
+#: -12..-27%).  One place to grow.  A .strata tier keeps KQP off; a single NVIDIA chat on one still gets --lookup-max-t 12 (lookup_args).
+GGUF_TIERS_ON = {"nvidia": True, "b70": True, "r9700": True}
+STRATA_TIERS_ON = {"nvidia": (), "b70": (), "r9700": ()}
 
 #: the VRAM guard of the window graphs (module text).  Under SLOT_CAP_BIG_MIB: at most SLOT_CAP_SMALL requests; from it: SLOT_CAP_BIG.
 SLOT_CAP_SMALL = 32
@@ -231,13 +238,22 @@ def _hip_cards(cfg: dict, cards) -> list[dict] | None:
     return [{"arch": archs[o], "mib": int((mibs or {}).get(o) or 0)} for o in ordinals]
 
 
-def r9700_tier_on(cfg: dict, args) -> bool:
-    """The tier of this start may run the R9700 switches: a K-quant GGUF tier (R9700_GGUF_TIERS_ON), or a .strata tier named in R9700_STRATA_TIERS_ON."""
+def tier_kind(cfg: dict, args) -> str:
+    """"gguf" (a K-quant GGUF tier), "strata" (Compact / Balanced / Ultra) or "" (no tier can be named)."""
     from strata_control import qwen4_family
     build = qwen4_family.build_of_config(cfg, args)
     if build in qwen4_family.GGUF_BUILDS:
-        return bool(R9700_GGUF_TIERS_ON)
-    return build in R9700_STRATA_TIERS_ON
+        return "gguf"
+    return "strata" if build in qwen4_family.BUILDS else ""
+
+
+def tier_on(family: str, cfg: dict, args) -> bool:
+    """The tier of this start may run the family's KQP switches: a K-quant GGUF tier (GGUF_TIERS_ON), or a .strata tier named in STRATA_TIERS_ON[family]."""
+    from strata_control import qwen4_family
+    kind = tier_kind(cfg, args)
+    if kind == "gguf":
+        return bool(GGUF_TIERS_ON.get(family))
+    return kind == "strata" and qwen4_family.build_of_config(cfg, args) in STRATA_TIERS_ON.get(family, ())
 
 
 def requested_parallel(cfg: dict, args) -> int:
@@ -273,7 +289,7 @@ def _decide(cfg: dict, env, args, cards, vram_mib, window) -> Decision | None:
         args = list(cfg.get("args") or [])
     if NEEDS_PARALLEL[family] and requested_parallel(cfg, args) < 2:
         return None
-    if family == "r9700" and not r9700_tier_on(cfg, args):
+    if not tier_on(family, cfg, args):
         return None
     if family != "r9700" and not _engine_ok(family):
         return None
@@ -326,7 +342,8 @@ def with_kqp_default_env(cfg: dict, args, env: dict, *, announce: bool = True, *
 #: numerically from 0.2.33 at 12-row windows.  So the Control passes the 12 itself, with the engine default's other conditions (lookup_conditions: serve, one card, no layer split, no
 #: --batch above 1, no DFlash2, no --lookup-chain, --suffix-draft above 0 (the engine's own default is 3), --spec 2 or more, the person gave no --lookup-max-t, STRATA_LOOKUP_MAX_T does
 #: not start with 0), when the NVIDIA KQP default is in force for the start (one decision: decide()).  Where the conditions do not hold, the single chat still gets the KQP switches and
-#: no lookup flag.  A name of the person's (any KQP name, =0 included; STRATA_LOOKUP_MAX_T=0) wins and nothing is added: KQP off on a wide package is an explicit opt-out.
+#: no lookup flag.  A .strata tier (Compact / Balanced / Ultra) on the wide package has no KQP (STRATA_TIERS_ON, interim) and still gets the 12 whenever the conditions hold: it keeps
+#: 0.2.33's rewrite / agent speed.  A name of the person's (any KQP name, =0 included; STRATA_LOOKUP_MAX_T=0) wins and nothing is added: KQP off on a wide package is an explicit opt-out.
 LOOKUP_FLAG = "--lookup-max-t"
 LOOKUP_VALUE = "12"
 LOOKUP_ENV = "STRATA_LOOKUP_MAX_T"
@@ -379,7 +396,7 @@ def kqp_in_force(cfg: dict | None, args=None, env: dict | None = None) -> bool:
 
 def lookup_args(cfg: dict | None, args, env: dict | None = None, *, window=_READ, announce: bool = True, **given) -> list:
     """["--lookup-max-t", "12"] for this Qwen4 start's FINAL argument list, or [].  With LOOKUP12_WITH_KQP (True): the lookup conditions hold and decide() gives the start the NVIDIA KQP default
-    (a person's KQP name or STRATA_LOOKUP_MAX_T=0 keeps both out).  With it False: backend cuda, the lookup conditions hold and no KQP switch is in force.  Never raises."""
+    (a person's KQP name or STRATA_LOOKUP_MAX_T=0 keeps both out); a .strata tier (no KQP) gets it whenever the lookup conditions hold.  With it False: backend cuda, the lookup conditions hold and no KQP switch is in force.  Never raises."""
     try:
         cfg = cfg or {}
         a = [str(x) for x in (args if args is not None else cfg.get("args") or [])]
@@ -389,11 +406,16 @@ def lookup_args(cfg: dict | None, args, env: dict | None = None, *, window=_READ
         have = effective_env(cfg, env)
         if not lookup_conditions(cfg, a, have, window):
             return []
-        if LOOKUP12_WITH_KQP:
+        kind = tier_kind(cfg, a)
+        if kind == "strata" and not tier_on("nvidia", cfg, a):
+            ok = True                                    # a .strata tier on a wide package: no KQP (interim, until measured), but the 12-token lookup window of 0.2.33 (rewrite / agent speed)
+        elif kind and LOOKUP12_WITH_KQP:
             dec = decide(cfg, have, args=a, window=window, **given)
             ok = dec is not None and dec.family == "nvidia"
-        else:
+        elif kind:
             ok = not kqp_in_force(cfg, a, have)
+        else:
+            ok = False
         if not ok:
             return []
         if announce:

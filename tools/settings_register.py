@@ -595,8 +595,8 @@ def render_page(entries):
     out += [
         "",
         "The K-quant parallel switches (`STRATA_KQP_PARALLEL` and `STRATA_KQP_CUDA` on NVIDIA, `STRATA_KQP_B70` on a Windows Intel Arc Pro B70, `STRATA_KQP_R9700` on a Radeon AI PRO R9700 with several chats and a",
-        "K-quant GGUF tier) are on by default from 0.2.34 for Qwen4 starts on an engine package built with the wide windows (NVIDIA and B70: its BUILD.json says `verify_max_t` 128 or",
-        "more); a single NVIDIA chat also gets `--lookup-max-t 12`. Setting any of their",
+        "K-quant GGUF tier) are on by default from 0.2.34 for the K-quant GGUF tiers of Qwen4 on an engine package built with the wide windows (NVIDIA and B70: its BUILD.json says `verify_max_t` 128 or",
+        "more); a single NVIDIA chat also gets `--lookup-max-t 12`. The .strata tiers (Compact / Balanced / Ultra) keep KQP off until measured (a single chat still gets the 12-token lookup window). Setting any of their",
         "names yourself, `=0` included, keeps the default out and nothing is added. Switching them off on a wide package is an explicit opt-out: the answers then differ numerically",
         "from 0.2.33 at 12-row windows. `STRATA_LOOKUP_MAX_T=0` leaves out the lookup windows.",
     ]
