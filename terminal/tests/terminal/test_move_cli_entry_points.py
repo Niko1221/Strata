@@ -115,7 +115,7 @@ class RuntimeStartProfile(Base):
     """`strata runtime start --profile NAME` (and profile validate / doctor / bench): a saved profile names the config; the plan is the same _launch_plan."""
 
     def test_a_profile_name_moves_its_source_config_once(self):
-        profile = {"id": "compact", "source_config": str(self.path)}
+        profile = {"id": "compact", "source_config": str(self.path), "overrides": {}}
         with mock.patch.object(profiles, "load", return_value=(profile, "r1")):
             plan, _ = cli._launch_plan("compact")
             self.check_moved(plan)
