@@ -393,12 +393,13 @@ that reads this line must accept `ms/window = adapt wait` for a serial run.
 When the start stops with "the draft head does not fit" (a 12 GB card with a long context), the engine says how much it needs
 and which smaller subset fits. Setup suggests `--draft-vocab en` on cards under 14 GB and does not set it.
 
-**A CUDA Qwen4 run without speculation.** `--lookup-max-t 0` turns off extended lookup windows. The ordinary suffix
-lookup can still propose tokens because `--suffix-draft` defaults to 3. For an ordinary-decode comparison using a
-copied direct-serve config, set `"drafting": "off"` and `"qwen4_mtp_mode": "off"`. Replace the existing `--spec` in
-`args` and use `--spec 0 --suffix-draft 0 --lookup-max-t 0 --lookup-chain 0`. In the startup command, check that
-those four flags appear with the requested values and neither `--draft` nor `--mtp` is present. If the response
-includes `timings.draft_n` and `timings.draft_n_accepted`, both should be zero.
+**A CUDA Qwen4 run without speculation.** For a copied direct-serve config, set `"drafting": "off"` and
+`"qwen4_mtp_mode": "off"`. Keep the existing supported `--spec` value in `args`. Native IQ packs require
+`--spec T` with `T >= 2` even with no drafter. Use `--suffix-draft 0 --lookup-max-t 0 --lookup-chain 0`:
+`--suffix-draft 0` stops ordinary suffix lookup, `--lookup-max-t 0` turns off extended lookup windows,
+and `--lookup-chain 0` keeps lookup chaining off. Check the startup command for these settings and the
+absence of `--draft` and `--mtp`. If the response includes `timings.draft_n` and
+`timings.draft_n_accepted`, both should be zero.
 
 **Reproducible output.** With the IQ models the CPU rounds one-token expert groups and multi-token groups differently, so the
 same prompt at temperature 0 can end in a different, equally good answer when drafting, cache state or a resumed conversation
