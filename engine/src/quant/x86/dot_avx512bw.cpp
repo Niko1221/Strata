@@ -44,14 +44,15 @@ namespace {
 
 // _mm512_sign_epi8 does not exist in AVX-512; this reproduces AVX2's sign(y, x):
 //   x < 0 -> -y,  x == 0 -> 0,  x > 0 -> y
+// AVX2's psignb (sign(y, x): x<0 -> -y, x==0 -> 0, x>0 -> y). AVX-512 has no psignb;
+// this is the 3-op form (cmpgt, sub, mask_mov). The x==0 case is left as y: the caller
+// multiplies |x| by this, so a zero x gives 0 either way (|x| * y == 0). Measured: the
+// full 5-op form (with a cmpeq and a second mask_mov) cost Q8_0 20% (0.81x of AVX2);
+// this form gives 1.09x.
 static inline __m512i sign_epi8_512(__m512i y, __m512i x) {
     const __m512i zero = _mm512_setzero_si512();
     const __mmask64 neg = _mm512_cmpgt_epi8_mask(zero, x);
-    const __mmask64 z   = _mm512_cmpeq_epi8_mask(x, zero);
-    __m512i r = _mm512_sub_epi8(zero, y);
-    r = _mm512_mask_mov_epi8(y, neg, r);
-    r = _mm512_mask_mov_epi8(r, z, zero);
-    return r;
+    return _mm512_mask_mov_epi8(y, neg, _mm512_sub_epi8(zero, y));
 }
 
 static inline float hsum_f32_16(__m512 v) {
@@ -159,41 +160,54 @@ void dot_q8_0_q8_0_bw(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRI
     const int nb = n / QK8_0;
     const __m512i ones = _mm512_set1_epi16(1);
 
-    __m512 acc = _mm512_setzero_ps();
-    // Two blocks (2 x 32 values) per ZMM, one per 256-bit half.
-    int i = 0;
-    for (; i + 2 <= nb; i += 2) {
-        const __m512i xq = _mm512_inserti64x4(
-            _mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*) x[i].qs)),
-            _mm256_loadu_si256((const __m256i*) x[i + 1].qs), 1);
-        const __m512i yq = _mm512_inserti64x4(
-            _mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*) y[i].qs)),
-            _mm256_loadu_si256((const __m256i*) y[i + 1].qs), 1);
-        // |x| and sign(y, x): makes the pair (unsigned, signed) as maddubs needs.
-        const __m512i ax = _mm512_abs_epi8(xq);
-        const __m512i sy = sign_epi8_512(yq, xq);
-        const __m512i p16 = _mm512_maddubs_epi16(ax, sy);
-        const __m512i p32 = _mm512_madd_epi16(p16, ones);
-        // Two blocks have two different scale products: fold each half separately.
-        const float d0 = h2f(x[i].d) * h2f(y[i].d);
-        const float d1 = h2f(x[i + 1].d) * h2f(y[i + 1].d);
-        const __m512i lo = _mm512_zextsi256_si512(_mm512_castsi512_si256(p32));
-        const __m512i hi = _mm512_zextsi256_si512(_mm512_extracti64x4_epi64(p32, 1));
-        acc = _mm512_fmadd_ps(_mm512_set1_ps(d0), _mm512_cvtepi32_ps(lo), acc);
-        acc = _mm512_fmadd_ps(_mm512_set1_ps(d1), _mm512_cvtepi32_ps(hi), acc);
+    __m512 accum = _mm512_setzero_ps();
+    int ib = 0;
+    // Four blocks per iteration: two ZMMs, each holding two blocks' 32-byte rows side by
+    // side. AVX2 handles one block per __m256i (8 float lanes); here one ZMM carries two
+    // blocks (16 int32 lanes), so the per-block scale is a per-lane constant.
+    for (; ib + 4 <= nb; ib += 4) {
+        const __m512i xa = _mm512_inserti64x4(
+            _mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*) x[ib].qs)),
+            _mm256_loadu_si256((const __m256i*) x[ib + 1].qs), 1);
+        const __m512i ya = _mm512_inserti64x4(
+            _mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*) y[ib].qs)),
+            _mm256_loadu_si256((const __m256i*) y[ib + 1].qs), 1);
+        const __m512i xb = _mm512_inserti64x4(
+            _mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*) x[ib + 2].qs)),
+            _mm256_loadu_si256((const __m256i*) x[ib + 3].qs), 1);
+        const __m512i yb = _mm512_inserti64x4(
+            _mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*) y[ib + 2].qs)),
+            _mm256_loadu_si256((const __m256i*) y[ib + 3].qs), 1);
+
+        const __m512i axa = _mm512_abs_epi8(xa), sya = sign_epi8_512(ya, xa);
+        const __m512i axb = _mm512_abs_epi8(xb), syb = sign_epi8_512(yb, xb);
+        const __m512i pa = _mm512_madd_epi16(_mm512_maddubs_epi16(axa, sya), ones);
+        const __m512i pb = _mm512_madd_epi16(_mm512_maddubs_epi16(axb, syb), ones);
+
+        const float d0 = h2f(x[ib].d)     * h2f(y[ib].d);
+        const float d1 = h2f(x[ib + 1].d) * h2f(y[ib + 1].d);
+        const float d2 = h2f(x[ib + 2].d) * h2f(y[ib + 2].d);
+        const float d3 = h2f(x[ib + 3].d) * h2f(y[ib + 3].d);
+        const __m512 sc = _mm512_insertf32x8(
+            _mm512_castps256_ps512(_mm256_setr_ps(d0,d0,d0,d0,d0,d0,d0,d0)),
+            _mm256_setr_ps(d1,d1,d1,d1,d1,d1,d1,d1), 1);
+        const __m512 sc2 = _mm512_insertf32x8(
+            _mm512_castps256_ps512(_mm256_setr_ps(d2,d2,d2,d2,d2,d2,d2,d2)),
+            _mm256_setr_ps(d3,d3,d3,d3,d3,d3,d3,d3), 1);
+        accum = _mm512_fmadd_ps(sc,  _mm512_cvtepi32_ps(pa), accum);
+        accum = _mm512_fmadd_ps(sc2, _mm512_cvtepi32_ps(pb), accum);
     }
-    for (; i < nb; ++i) {   // odd tail
-        const __m256i xq = _mm256_loadu_si256((const __m256i*) x[i].qs);
-        const __m256i yq = _mm256_loadu_si256((const __m256i*) y[i].qs);
-        const __m256i ax = _mm256_abs_epi8(xq);
-        const __m256i sy = _mm256_sign_epi8(yq, xq);
+    for (; ib < nb; ++ib) {   // tail: same as AVX2
+        const __m256i xq = _mm256_loadu_si256((const __m256i*) x[ib].qs);
+        const __m256i yq = _mm256_loadu_si256((const __m256i*) y[ib].qs);
+        const __m256i ax = _mm256_abs_epi8(xq), sy = _mm256_sign_epi8(yq, xq);
         const __m256i p16 = _mm256_maddubs_epi16(ax, sy);
         const __m256i p32 = _mm256_madd_epi16(p16, _mm256_set1_epi16(1));
-        const __m512i w = _mm512_zextsi256_si512(p32);
-        acc = _mm512_fmadd_ps(_mm512_set1_ps(h2f(x[i].d) * h2f(y[i].d)),
-                              _mm512_cvtepi32_ps(w), acc);
+        const float d = h2f(x[ib].d) * h2f(y[ib].d);
+        accum = _mm512_add_ps(accum, _mm512_castps256_ps512(
+            _mm256_mul_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(p32))));
     }
-    *s = hsum_f32_16(acc);
+    *s = hsum_f32_16(accum);
 }
 
 }  // namespace
