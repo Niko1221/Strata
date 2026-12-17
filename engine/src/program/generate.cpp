@@ -16231,13 +16231,16 @@ int main(int argc, char** argv) {
             return df2.landing();
         };
         if (batch_df2 && use_df2) {   // the slot drafters bind to the solo drafter's head and embedding and capture their graphs on their own landing
+            const int df2_maxx_env = [] { const char* e = std::getenv("STRATA_BATCH_DF2_MAXX"); return e != nullptr && e[0] != '\0' ? std::max(1, std::atoi(e)) : 99; }();
+            const int slot_nd = std::max(1, std::min((o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1, df2_maxx_env));
             for (size_t b = 0; b < slot_df2.size(); ++b) {
                 auto& d = *slot_df2[b];
                 if (!d.clone_bind(df2, err)) { std::fprintf(stderr, "strata serve: STRATA_BATCH_DF2: slot %zu: %s\n", b, err.c_str()); return 1; }
-                d.set_max_drafts((o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1);
+                d.set_max_drafts(slot_nd);
                 if (!d.prepare(d.landing(), err)) { std::fprintf(stderr, "strata serve: STRATA_BATCH_DF2: slot %zu: %s\n", b, err.c_str()); return 1; }
             }
-            std::fprintf(stderr, "strata serve: STRATA_BATCH_DF2: %zu slot drafters ready (batch windows carry each slot's token and its spare-row drafts)\n", slot_df2.size());
+            std::fprintf(stderr, "strata serve: STRATA_BATCH_DF2: %zu slot drafters ready (max_drafts=%d; batch windows carry each slot's token and its spare-row drafts)\n",
+                         slot_df2.size(), slot_nd);
         } else if (batch_df2) {   // the solo drafter did not start (a fallback is loaded): the slots decode without drafts
             std::fprintf(stderr, "strata serve: STRATA_BATCH_DF2 is off: DFlash2 did not start\n");
             batch_df2 = false;
@@ -21027,6 +21030,23 @@ int main(int argc, char** argv) {
                 }
             }
             std::vector<int> df2_launched;   // batch DFlash2: slots whose draft graph is queued
+#if defined(STRATA_HAVE_DFLASH2)
+            static const bool batch_df2_fused = [] {
+                const char* v = std::getenv("STRATA_BATCH_DF2_FUSED");
+                if (v != nullptr && v[0] != '\0') return v[0] != '0';
+                return strata::core::r9700_q4_active();
+            }();
+            const bool try_fused_df2 = batch_df2_fused && batch_df2;
+            struct PendingSlotDf2 {
+                int b = -1;
+                int first = 0;
+                int kp = 1;
+                int64_t pos0 = 0;
+                int32_t anchor = 0;
+            };
+            std::vector<PendingSlotDf2> pending_df2;
+            if (try_fused_df2) pending_df2.reserve((size_t) A);
+#endif
             // STRATA_BATCH_MTP_FUSED=1 (opt-in, default off): batch all active slots' MTP drafting into one
             // multi-slot forward pass on solo `mtp` (1x MTP + draft-head weight read instead of A separate passes).
             static const bool batch_mtp_fused = [] {
@@ -21123,12 +21143,16 @@ int main(int argc, char** argv) {
                             return false;
                         }
                         d.clear_deferred();
-                        if (!ver.gather_taps(d.landing(), d.device(), first[t], kp, 0, d.stream(), err) ||
-                            !d.draft_launch(d.landing(), kp, pos[first[t]], outb[first[t] + kp - 1], err)) {
-                            std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
-                            return false;
+                        if (try_fused_df2) {
+                            pending_df2.push_back({b, first[t], kp, pos[first[t]], outb[first[t] + kp - 1]});
+                        } else {
+                            if (!ver.gather_taps(d.landing(), d.device(), first[t], kp, 0, d.stream(), err) ||
+                                !d.draft_launch(d.landing(), kp, pos[first[t]], outb[first[t] + kp - 1], err)) {
+                                std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
+                                return false;
+                            }
+                            df2_launched.push_back(b);   // finished after the loop: the slots' graphs run at the same time
                         }
-                        df2_launched.push_back(b);   // finished after the loop: the slots' graphs run at the same time
                         (void) dd; (void) pp;
                     } else {
                         // Flush before exceeding DFlash2's 2048-row host ring so consecutive suffix commits never overwrite unlogged rows.
@@ -21182,6 +21206,75 @@ int main(int argc, char** argv) {
                 }
             }
 #if defined(STRATA_HAVE_DFLASH2)
+            if (try_fused_df2 && !pending_df2.empty()) {
+                std::fflush(stdout);   // stream BT/BDONE tokens to clients before drafting runs
+                bool ran_fused = false;
+                if (pending_df2.size() >= 2 && (int) pending_df2.size() <= strata::core::Dflash2Drafter::kMaxBatchSlots) {
+                    std::vector<strata::core::Dflash2Drafter::BatchSlotItem> items(pending_df2.size());
+                    std::vector<std::array<int32_t, strata::core::Dflash2Drafter::kDrafts>> dd_all(pending_df2.size());
+                    std::vector<std::array<float, strata::core::Dflash2Drafter::kDrafts>> pp_all(pending_df2.size());
+                    for (size_t i = 0; i < pending_df2.size(); ++i) {
+                        const PendingSlotDf2& pd = pending_df2[i];
+                        items[i].slot = slot_df2[(size_t) pd.b].get();
+                        items[i].n_new = pd.kp;
+                        items[i].pos0 = pd.pos0;
+                        items[i].anchor = pd.anchor;
+                        items[i].out_drafts = dd_all[i].data();
+                        items[i].out_probs = pp_all[i].data();
+                    }
+                    if (df2.can_draft_slots(items.data(), (int) items.size())) {
+                        float* btaps = df2.batch_taps(err);
+                        if (btaps == nullptr) {
+                            std::printf("ERR batch DFlash2 fused alloc: %s\n", err.c_str());
+                            return false;
+                        }
+                        int ctx_off = 0;
+                        for (size_t i = 0; i < pending_df2.size(); ++i) {
+                            const PendingSlotDf2& pd = pending_df2[i];
+                            if (pd.kp <= strata::core::Dflash2Drafter::kRows) {
+                                if (!ver.gather_taps(btaps, df2.device(), pd.first, pd.kp, ctx_off, df2.stream(), err)) {
+                                    std::printf("ERR batch DFlash2 fused gather: %s\n", err.c_str());
+                                    return false;
+                                }
+                                items[i].taps_in_batch = true;
+                                ctx_off += pd.kp;
+                            } else {
+                                auto& d = *slot_df2[(size_t) pd.b];
+                                if (!ver.gather_taps(d.landing(), d.device(), pd.first, pd.kp, 0, df2.stream(), err)) {
+                                    std::printf("ERR batch DFlash2 fused wide gather: %s\n", err.c_str());
+                                    return false;
+                                }
+                                items[i].taps_dev = d.landing();
+                                items[i].taps_in_batch = false;
+                            }
+                        }
+                        if (!df2.draft_slots(items.data(), (int) items.size(), df2_cap, err)) {
+                            std::printf("ERR batch DFlash2 fused: %s\n", err.c_str());
+                            return false;
+                        }
+                        for (size_t i = 0; i < pending_df2.size(); ++i) {
+                            BSlot& sl = bs[(size_t) pending_df2[i].b];
+                            for (int j = 0; j < strata::core::Dflash2Drafter::kDrafts && j < (int) sl.draft.size(); ++j) {
+                                sl.draft[(size_t) j] = dd_all[i][(size_t) j];
+                                sl.dprob[(size_t) j] = pp_all[i][(size_t) j];
+                            }
+                            sl.draft_ready = true;
+                        }
+                        ran_fused = true;
+                    }
+                }
+                if (!ran_fused) {
+                    for (const PendingSlotDf2& pd : pending_df2) {
+                        auto& d = *slot_df2[(size_t) pd.b];
+                        if (!ver.gather_taps(d.landing(), d.device(), pd.first, pd.kp, 0, d.stream(), err) ||
+                            !d.draft_launch(d.landing(), pd.kp, pd.pos0, pd.anchor, err)) {
+                            std::printf("ERR batch DFlash2 slot %d: %s\n", pd.b, err.c_str());
+                            return false;
+                        }
+                        df2_launched.push_back(pd.b);
+                    }
+                }
+            }
             for (const int b : df2_launched) {
                 int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                 float pp[strata::core::Dflash2Drafter::kDrafts];
