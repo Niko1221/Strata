@@ -21,7 +21,7 @@ struct NcEngineOpts {
     std::string model_dir;
     std::vector<int> gpu_ids = {0};     // e.g. {0} for 1x3090, {0, 1} for 2x3090
     int peer_device = -1;               // >=0: asymmetric Peer Experts GPU (all dense/KV on gpu_ids[0], cold MoE tier on peer_device)
-    int peer_direct_signal = -1;        // -1 = read STRATA_PEER_DIRECT_SIGNAL env (default 0), 0 = off, 1 = hardware PCIe mapped flag handoff
+    int peer_direct_signal = -1;        // -1 = read STRATA_PEER_DIRECT_SIGNAL env (default 0), 0 = off, 1 = hardware mapped-flag handoff
     int split_block = -1;               // -1 = auto balanced split across gpu_ids
     int max_ctx = 8192;                 // max KV context length
     int max_chunk = 256;                // max prefill chunk size
@@ -31,7 +31,8 @@ struct NcEngineOpts {
     int promote_thresh = 3;             // dynamic LRU promote threshold during decode (0 = off/static)
     bool shortcut_overlap = true;       // overlap CPU cold experts with GPU mixer + shared + hot experts
     bool load_mtp = false;              // load mtp_layers.0 + mtp_linear for speculative drafting
-    int mtp_depth = 3;                  // 1..3 draft steps when load_mtp=true
+    std::string mtp_dir;                // optional Safetensors dir supplying MTP head for GGUF models
+    int mtp_depth = 3;                  // 1..5 draft steps when load_mtp=true
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
     bool quiet = false;
 };

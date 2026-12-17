@@ -77,6 +77,7 @@ endif()
 set(_nc_core_srcs
   nc_cpu_mxfp4.cpp
   nc_kernels.cu
+  nc_kquant_kernels.cu
   nc_engine.cu
 )
 if(_nc_is_x86)
@@ -127,6 +128,9 @@ endif()
 add_executable(strata-nemochonk nc_main.cpp)
 target_compile_definitions(strata-nemochonk PRIVATE NEMOCHONK_VERSION="${NEMOCHONK_VERSION}")
 target_link_libraries(strata-nemochonk PRIVATE nemochonk_core)
+if(WIN32)
+  target_link_libraries(strata-nemochonk PRIVATE ws2_32)
+endif()
 if(_nc_target_cuda_archs)
   set_target_properties(strata-nemochonk PROPERTIES CUDA_ARCHITECTURES "${_nc_target_cuda_archs}")
 endif()

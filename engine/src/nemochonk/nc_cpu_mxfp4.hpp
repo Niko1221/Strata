@@ -1,6 +1,7 @@
-// engine/src/nemochonk/nc_cpu_mxfp4.hpp - Runtime-dispatched AVX2+FMA / ARM64 NEON / scalar MXFP4 + Strata S_K CPU expert engine.
+// engine/src/nemochonk/nc_cpu_mxfp4.hpp - Runtime-dispatched AVX2+FMA / ARM64 NEON / scalar MXFP4 + K-quant + Strata S_K CPU expert engine.
 #pragma once
 
+#include "nc_gguf.hpp"
 #include "strata/quant/sk_codecs.hpp"
 
 #include <atomic>
@@ -15,15 +16,25 @@ enum class ExpertFmt : uint8_t {
     S4_K  = 1, // Strata S4_K (134 B / 256w, fwht64)
     S3_K  = 2, // Strata S3_K (102 B / 256w, fwht64)
     S2_K  = 3, // Strata S2_K (70  B / 256w, fwht64)
+    KQUANT = 4, // Native GGUF K-quant / Q8_0 (see w1_qtype / w2_qtype)
+};
+
+// 40-byte CPU activation Q8_1 block (32 signed int8 quants + float scale d + exact float sum s = d * sum(qs))
+struct NcCpuActQ8_1 {
+    float d;
+    float s;
+    int8_t qs[32];
 };
 
 // A grouped CPU expert job: ONE expert evaluated across `count` (1..8) tokens in one pass over weight bytes!
 struct CpuExpertGroup {
     ExpertFmt fmt = ExpertFmt::MXFP4;
-    const uint8_t* w1_packed = nullptr;  // MXFP4 w1 or S_K w1 bytes
-    const uint8_t* w1_scale  = nullptr;  // MXFP4 w1 UE8M0 scales (null for S_K)
-    const uint8_t* w2_packed = nullptr;  // MXFP4 w2 or S_K w2 bytes
-    const uint8_t* w2_scale  = nullptr;  // MXFP4 w2 UE8M0 scales (null for S_K)
+    NcQuantType w1_qtype = NcQuantType::MXFP4_OCP;
+    NcQuantType w2_qtype = NcQuantType::MXFP4_OCP;
+    const uint8_t* w1_packed = nullptr;  // MXFP4 w1, K-quant w1, or S_K w1 bytes
+    const uint8_t* w1_scale  = nullptr;  // MXFP4 w1 UE8M0 scales (null for K-quant / S_K)
+    const uint8_t* w2_packed = nullptr;  // MXFP4 w2, K-quant w2, or S_K w2 bytes
+    const uint8_t* w2_scale  = nullptr;  // MXFP4 w2 UE8M0 scales (null for K-quant / S_K)
     int count = 0;                       // 1..8 tokens hitting this expert
     int token_idx[8] = {};
     float weight[8]  = {};
@@ -40,9 +51,15 @@ struct CpuExpertTask {
     int            token_idx = 0;
 };
 
-// Active CPU MXFP4 ISA name ("avx2-fma", "neon", or "scalar")
+// Active CPU ISA name ("avx2-fma", "neon", or "scalar")
 const char* active_mxfp4_cpu_isa() noexcept;
 bool nc_cpu_has_avx2() noexcept;
+
+// Runtime-dispatched K-quant CPU activation quantizer & dot products (used by CpuMxfp4Pool & unit tests)
+void nc_quant_f32_to_q8_1_cpu(const float* x, NcCpuActQ8_1* out, int K) noexcept;
+float nc_kquant_dot_q8_1_cpu(NcQuantType qt, const uint8_t* row, const NcCpuActQ8_1* act, int K) noexcept;
+void nc_kquant_row_multi_tok_cpu(NcQuantType qt, const uint8_t* row,
+                                 const NcCpuActQ8_1* const* act_ptrs, int cnt, int K, float* out_m) noexcept;
 
 class CpuMxfp4Pool {
 public:
@@ -54,14 +71,12 @@ public:
 
     int num_threads() const { return num_threads_; }
 
-    // Fast grouped execution (1..8 tokens per expert read): supports MXFP4 + S4_K + S3_K + S2_K!
-    // latent_in_all: [n_tokens, latent_dim] FP32
-    // out_accum:     [n_tokens, latent_dim] FP32 (caller zeroes before call)
+    // Fast grouped execution (1..8 tokens per expert read): supports MXFP4 + K-quants + S4_K + S3_K + S2_K!
     void run_groups(const CpuExpertGroup* groups, int n_groups,
                     const float* latent_in_all, float* out_accum, int n_tokens,
                     int latent_dim, int inter_dim, float clamp_scale);
 
-    // Zero-syscall async dispatch on persistent coordinator thread (avoids pthread_create per MoE layer)
+    // Zero-syscall async dispatch on persistent coordinator thread
     void start_groups_async(const CpuExpertGroup* groups, int n_groups,
                             const float* latent_in_all, float* out_accum, int n_tokens,
                             int latent_dim, int inter_dim, float clamp_scale);
@@ -93,12 +108,16 @@ private:
     int cur_inter_dim_ = 4096;
     float cur_clamp_ = 16.0f;
 
-    // Pre-transformed Q8_1_G64 fwht64 activations for S_K experts [n_tokens * (latent_dim/64)]
+    // Pre-transformed activation caches
     bool has_sk_groups_ = false;
+    bool has_kq_groups_ = false;
+    int  cur_total_group_toks_ = 0;
     std::vector<strata::quant::sk::BlockQ8_1_G64> sk_x_q8_;
-    std::vector<int> grp_inter_off_; // starting slot in inter_buf_ per group
-    std::vector<float> inter_buf_;   // [total_group_toks * inter_dim]
-    std::vector<float> tls_out_;     // [num_threads * n_tokens * latent_dim]
+    std::vector<NcCpuActQ8_1> kq_x_q8_;
+    std::vector<NcCpuActQ8_1> kq_inter_q8_;
+    std::vector<int> grp_inter_off_;
+    std::vector<float> inter_buf_;
+    std::vector<float> tls_out_;
     std::atomic<int> phase_{0};
     std::atomic<int> next_work_{0};
 
@@ -118,9 +137,9 @@ private:
 
 // Runtime-dispatched single-row MXFP4 dot product (AVX2+FMA -> ARM64 NEON -> scalar)
 float mxfp4_dot_f32_avx2(const uint8_t* packed_row, const uint8_t* scale_row,
-                         const float* x, int K);
+                         const float* x, int K) noexcept;
 
-// Internal AVX2+FMA TU entry points (ONLY called when nc_cpu_has_avx2() is true; zero static initializers)
+// Internal AVX2+FMA hooks (compiled in nc_cpu_mxfp4_avx2.cpp, called only when nc_cpu_has_avx2())
 #if defined(NC_HAVE_AVX2_TU)
 float nc_mxfp4_dot_f32_avx2_impl(const uint8_t* packed_row, const uint8_t* scale_row,
                                  const float* x, int K) noexcept;
@@ -129,6 +148,18 @@ void nc_mxfp4_gemv_4rows_avx2_impl(const uint8_t* packed_base, size_t packed_str
                                    const float* x, int K, float out4[4]) noexcept;
 void nc_mxfp4_row_multi_tok_avx2_impl(const uint8_t* packed_row, const uint8_t* scale_row,
                                       const float* const* x_ptrs, int cnt, int K, float* out_m) noexcept;
+
+void nc_quant_f32_to_q8_1_avx2_impl(const float* x, NcCpuActQ8_1* out, int K) noexcept;
+void nc_q4k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                    int cnt, int K, float* out_m) noexcept;
+void nc_q6k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                    int cnt, int K, float* out_m) noexcept;
+void nc_q5k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                    int cnt, int K, float* out_m) noexcept;
+void nc_q3k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                    int cnt, int K, float* out_m) noexcept;
+void nc_q8_0_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                     int cnt, int K, float* out_m) noexcept;
 #endif
 
 }  // namespace strata::nemochonk

@@ -1,6 +1,8 @@
 // engine/src/nemochonk/nc_config.hpp - NemoChonk (Mistral Large 5 Nano) configuration and 72-sublayer -> 40-block spec.
 #pragma once
 
+#include "nc_gguf.hpp"
+
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -67,6 +69,8 @@ struct NcConfig {
     int gdp_num_householder = 3;
     bool has_gdp_decay_lower_bound = false;
     float gdp_decay_lower_bound = -1e30f;
+    bool gdp_hh_outer = false;  // false: Safetensors [H, n_hh, dim]; true: GGUF [n_hh, H, dim]
+    bool is_gguf = false;
 
     // Wide residual
     int num_residuals = 3;
@@ -410,6 +414,165 @@ inline bool parse_nc_config(const std::string& params_json_path, NcConfig& cfg, 
             return false;
         }
     }
+    return true;
+}
+
+
+inline bool parse_nc_config_from_gguf(const NcGgufDir& gguf, NcConfig& cfg, std::string& err) {
+    cfg = NcConfig();
+    cfg.is_gguf = true;
+    cfg.gdp_hh_outer = true;
+    cfg.has_mtp = false;
+
+    const auto* arch = gguf.get_meta("general.architecture");
+    if (!arch || arch->str != "nemochonk") {
+        err = "GGUF general.architecture is not nemochonk (got: " + (arch ? arch->str : "<missing>") + ")";
+        return false;
+    }
+
+    auto get_i = [&](const char* k, int def) -> int {
+        const auto* v = gguf.get_meta(k);
+        return v ? (int)v->as_i64(def) : def;
+    };
+    auto get_f = [&](const char* k, float def) -> float {
+        const auto* v = gguf.get_meta(k);
+        return v ? (float)v->as_f64(def) : def;
+    };
+
+    const int n_blocks = get_i("nemochonk.block_count", 0);
+    if (n_blocks <= 0) {
+        err = "missing or invalid nemochonk.block_count in GGUF metadata";
+        return false;
+    }
+
+    cfg.dim = get_i("nemochonk.embedding_length", 3072);
+    cfg.max_position_embeddings = get_i("nemochonk.context_length", 1048576);
+    cfg.norm_eps = get_f("nemochonk.attention.layer_norm_rms_epsilon", 1e-5f);
+    cfg.n_heads = get_i("nemochonk.attention.head_count", 16);
+    cfg.head_dim = get_i("nemochonk.attention.key_length", 256);
+    cfg.dsa_n_heads = get_i("nemochonk.attention.indexer.head_count", 4);
+    cfg.dsa_head_dim = get_i("nemochonk.attention.indexer.key_length", 128);
+    cfg.dsa_topk = get_i("nemochonk.attention.indexer.top_k", 2048);
+    cfg.dsa_norm_eps = get_f("nemochonk.attention.layer_norm_epsilon", 1e-6f);
+
+    cfg.gdp_conv_kernel = get_i("nemochonk.ssm.conv_kernel", 4);
+    cfg.gdp_n_qk_heads = get_i("nemochonk.ssm.group_count", 24);
+    cfg.gdp_qk_head_dim = get_i("nemochonk.ssm.state_size", 128);
+    cfg.gdp_n_v_heads = get_i("nemochonk.ssm.time_step_rank", 24);
+    int ssm_inner = get_i("nemochonk.ssm.inner_size", 1536);
+    cfg.gdp_v_head_dim = (cfg.gdp_n_v_heads > 0) ? (ssm_inner / cfg.gdp_n_v_heads) : 64;
+
+    // Optional GDP decay lower bound (e.g. -20.0 on NemoChonk-Flash-422B)
+    if (const auto* lb = gguf.get_meta("nemochonk.ssm.decay_lower_bound")) {
+        cfg.has_gdp_decay_lower_bound = true;
+        cfg.gdp_decay_lower_bound = (float)lb->as_f64(-20.0);
+    }
+
+    cfg.num_residuals = get_i("nemochonk.hyper_connection.count", 3);
+    cfg.num_experts = get_i("nemochonk.expert_count", 512);
+    cfg.num_experts_per_tok = get_i("nemochonk.expert_used_count", 10);
+    cfg.num_shared_experts = get_i("nemochonk.expert_shared_count", 1);
+    cfg.routed_scale = get_f("nemochonk.expert_weights_scale", 3.16f);
+    cfg.expert_latent_dim = get_i("nemochonk.moe_latent_size", 768);
+    cfg.clamp_scale = get_f("nemochonk.squared_relu_clamp_scale", 16.0f);
+    if (const auto* rbs = gguf.get_meta("nemochonk.router_bias_space")) {
+        cfg.router_bias_in_score_space = (rbs->str == "score");
+    }
+
+    if (const auto* vs = gguf.get_meta("nemochonk.vocab_size")) {
+        cfg.vocab_size = (int)vs->as_i64(262144);
+    } else if (const auto* toks = gguf.get_meta("tokenizer.ggml.tokens")) {
+        cfg.vocab_size = (int)toks->arr_str.size();
+    }
+
+    const auto* ffn_lens = gguf.get_meta("nemochonk.feed_forward_length");
+    const auto* kv_heads = gguf.get_meta("nemochonk.attention.head_count_kv");
+    const auto* exp_lens = gguf.get_meta("nemochonk.expert_feed_forward_length");
+
+    cfg.hidden_dim = 0;
+    if (ffn_lens) {
+        if (!ffn_lens->arr_i64.empty()) {
+            for (int64_t v : ffn_lens->arr_i64) if (v > 0) { cfg.hidden_dim = (int)v; break; }
+        } else {
+            cfg.hidden_dim = (int)ffn_lens->as_i64(12288);
+        }
+    }
+    if (cfg.hidden_dim <= 0) cfg.hidden_dim = 12288;
+
+    cfg.expert_hidden_dim = 0;
+    if (exp_lens) {
+        if (!exp_lens->arr_i64.empty()) {
+            for (int64_t v : exp_lens->arr_i64) if (v > 0) { cfg.expert_hidden_dim = (int)v; break; }
+        } else {
+            cfg.expert_hidden_dim = (int)exp_lens->as_i64(4096);
+        }
+    }
+    if (cfg.expert_hidden_dim <= 0) cfg.expert_hidden_dim = 4096;
+
+    cfg.n_kv_heads = 1;
+    if (kv_heads && !kv_heads->arr_i64.empty()) {
+        for (int64_t v : kv_heads->arr_i64) if (v > 0) { cfg.n_kv_heads = (int)v; break; }
+    }
+
+    // Derive gdp_num_householder directly from first GDP block attn_k.weight dims[1]
+    cfg.gdp_num_householder = 3;
+    for (int b = 0; b < n_blocks; ++b) {
+        const auto* tk = gguf.find("blk." + std::to_string(b) + ".attn_k.weight");
+        const auto* tc = gguf.find("blk." + std::to_string(b) + ".ssm_conv1d.weight");
+        if (tk && tc && tk->dims.size() >= 2) {
+            int64_t k_out = tk->dims[1];
+            int64_t base = (int64_t)cfg.gdp_n_qk_heads * cfg.gdp_qk_head_dim;
+            if (base > 0 && (k_out % base) == 0) {
+                cfg.gdp_num_householder = (int)(k_out / base);
+                break;
+            }
+        }
+    }
+
+    cfg.blocks.clear();
+    cfg.blocks.reserve((size_t)n_blocks);
+    cfg.num_gdp_layers = 0;
+    cfg.num_dsa_layers = 0;
+    cfg.num_moe_layers = 0;
+    cfg.num_dense_layers = 0;
+    cfg.hybrid_layer_pattern.clear();
+
+    for (int b = 0; b < n_blocks; ++b) {
+        BlockSpec bs;
+        bs.block_idx = b;
+        bs.mixer_sublayer = b;
+        bs.ffn_sublayer = b;
+
+        int64_t kv_b = (kv_heads && b < (int)kv_heads->arr_i64.size()) ? kv_heads->arr_i64[(size_t)b] : 0;
+        if (kv_b > 0) {
+            bs.mixer = MixerKind::DSA_MQA;
+            bs.dsa_idx = cfg.num_dsa_layers++;
+            bs.has_dsa_indexer = gguf.has("blk." + std::to_string(b) + ".indexer.attn_k.weight");
+            cfg.hybrid_layer_pattern.push_back('*');
+        } else {
+            bs.mixer = MixerKind::GDP;
+            bs.gdp_idx = cfg.num_gdp_layers++;
+            cfg.hybrid_layer_pattern.push_back('M');
+        }
+
+        int64_t exp_b = (exp_lens && b < (int)exp_lens->arr_i64.size()) ? exp_lens->arr_i64[(size_t)b] : 0;
+        int64_t ffn_b = (ffn_lens && b < (int)ffn_lens->arr_i64.size()) ? ffn_lens->arr_i64[(size_t)b] : 0;
+        if (exp_b > 0) {
+            bs.ffn = FfnKind::MOE;
+            bs.moe_idx = cfg.num_moe_layers++;
+            cfg.hybrid_layer_pattern.push_back('E');
+        } else if (ffn_b > 0) {
+            bs.ffn = FfnKind::DENSE;
+            cfg.num_dense_layers++;
+            cfg.hybrid_layer_pattern.push_back('-');
+        } else {
+            bs.ffn = FfnKind::NONE;
+        }
+        cfg.blocks.push_back(bs);
+    }
+
+    cfg.n_sublayers = (int)cfg.hybrid_layer_pattern.size();
+    cfg.has_mtp = gguf.has("mtp.0.attn_norm.weight") || gguf.has("mtp_layers.0.attention_norm.weight");
     return true;
 }
 

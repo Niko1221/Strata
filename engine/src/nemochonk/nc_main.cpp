@@ -1,8 +1,8 @@
 // engine/src/nemochonk/nc_main.cpp - `strata-nemochonk` native Strata CLI, benchmark runner, and --serve protocol.
 #include "nc_config.hpp"
 #include "nc_engine.hpp"
-#include "nc_gguf.hpp"
 #include "nc_tekken.hpp"
+#include "nc_http_server.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -107,9 +107,10 @@ void print_usage() {
         "  strata-nemochonk --info --model DIR\n"
         "  strata-nemochonk --model DIR (--chat TEXT | --prompt TEXT | --ids 1,2,3) [--gen N] [options]\n"
         "  strata-nemochonk --model DIR --bench [--pp 512,2048,4096] [--tg 128] [--repeats 1] [options]\n"
-        "  strata-nemochonk --model DIR --serve [options]\n\n"
+        "  strata-nemochonk --model DIR --serve [options]\n"
+        "  strata-nemochonk --model DIR --port 8080 [--host 127.0.0.1] [options]\n\n"
         "Options:\n"
-        "  --model DIR            HF checkpoint directory (params.json, tekken.json, consolidated-*.safetensors)\n"
+        "  --model PATH           HF safetensors directory OR GGUF file/directory (auto-detected, native Strata)\n"
         "  --chat TEXT            User message formatted with Mistral v15 chat + reasoning template\n"
         "  --system TEXT          Optional system prompt for --chat\n"
         "  --reasoning EFFORT     low | high | max | none (default: low)\n"
@@ -118,8 +119,8 @@ void print_usage() {
         "  --gen N                Max tokens to generate (default: 128)\n"
         "  --gpus N               Number of GPUs (1 or 2, default: 1)\n"
         "  --gpu-ids CSV          Explicit CUDA device IDs (e.g. 0 or 0,1)\n"
-        "  --peer-device ID       Asymmetric Peer Experts GPU (keeps all dense/KV on GPU0, MoE tier on ID)\n"
-        "  --peer-direct 0|1      Direct PCIe mapped-flag signal for --peer-device (default: env STRATA_PEER_DIRECT_SIGNAL)\n"
+        "  --peer-device ID       Asymmetric Peer Experts GPU (requires --gpus 1)\n"
+        "  --peer-direct 0|1      Direct hardware PCIe flag signaling for --peer-device (or STRATA_PEER_DIRECT_SIGNAL=1)\n"
         "  --split B              Block split index for 2-GPU pipeline (default: auto=21)\n"
         "  --ctx N                Max KV context length (default: 8192)\n"
         "  --chunk N              Prefill chunk size (default: 256)\n"
@@ -134,13 +135,17 @@ void print_usage() {
         "  --top-k N              Top-k cutoff (default: 0 = off)\n"
         "  --seed N               RNG seed (default: 42)\n"
         "  --mtp 0|1              Enable MTP speculative head (default: 0)\n"
-        "  --mtp-depth K          MTP draft depth 1..3 (default: 3)\n"
+        "  --mtp-dir PATH         External Safetensors dir supplying MTP head (e.g. for GGUF)\n"
+        "  --mtp-depth K          MTP draft depth 1..5 (default: 3)\n"
         "  --dump-taps DIR        Dump FP32 layer taps & top-32 logits for parity verification\n"
         "  --bench                Run official pp/tg benchmark sweep\n"
         "  --pp CSV               Prefill lengths for --bench (default: 512,2048)\n"
         "  --tg N                 Decode tokens for --bench (default: 128)\n"
         "  --repeats N            Benchmark repeats (default: 1)\n"
         "  --serve                Run Strata engine line protocol (stdin/stdout)\n"
+        "  --port N               Run OpenAI-compatible HTTP+SSE server on port N (Strata Web UI & bench)\n"
+        "  --host ADDR            Bind address for --port server (default: 127.0.0.1)\n"
+        "  --served-model-name S  Model ID advertised by /v1/models (default: basename of --model)\n"
         "  --version              Print version\n",
         NEMOCHONK_VERSION);
 }
@@ -148,17 +153,16 @@ void print_usage() {
 int run_info(const std::string& model_dir) {
     NcConfig cfg;
     std::string err;
-    const bool is_gguf = GgufDir::is_gguf_path(model_dir);
     size_t n_shards = 0, n_tensors = 0;
+    const bool is_gguf = NcGgufDir::is_gguf_path(model_dir);
     if (is_gguf) {
-        GgufDir gd;
-        if (!gd.open(model_dir, err)) {
+        NcGgufDir gguf;
+        if (!gguf.open(model_dir, err) || !parse_nc_config_from_gguf(gguf, cfg, err)) {
             std::fprintf(stderr, "ERROR: %s\n", err.c_str());
             return 1;
         }
-        cfg = gd.cfg;
-        n_shards = gd.shard_paths.size();
-        n_tensors = gd.tensors.size();
+        n_shards = gguf.shard_paths().size();
+        n_tensors = gguf.tensors().size();
     } else {
         if (!parse_nc_config(model_dir + "/params.json", cfg, err)) {
             std::fprintf(stderr, "ERROR: %s\n", err.c_str());
@@ -172,7 +176,9 @@ int run_info(const std::string& model_dir) {
         n_shards = st.shard_paths.size();
         n_tensors = st.tensors.size();
     }
-    std::printf("architecture:       MistralLarge5 / NemoChonk-Nano-95B-A7B\n");
+    std::printf("architecture:       MistralLarge5 / NemoChonk\n");
+    std::printf("format:             %s (%zu shard(s), %zu tensors)\n",
+                is_gguf ? "Native GGUF (native Strata)" : "Safetensors", n_shards, n_tensors);
     std::printf("sublayers:          %d -> %d fused blocks (%d GDP, %d DSA, %d MoE, %d Dense)\n",
                 cfg.n_sublayers, cfg.num_blocks(), cfg.num_gdp_layers, cfg.num_dsa_layers,
                 cfg.num_moe_layers, cfg.num_dense_layers);
@@ -182,12 +188,11 @@ int run_info(const std::string& model_dir) {
                 cfg.gdp_n_v_heads, cfg.gdp_qk_head_dim, cfg.gdp_v_head_dim, cfg.gdp_conv_kernel, cfg.gdp_num_householder);
     std::printf("dsa_mqa:            q_heads=%d, kv_heads=%d, head_dim=%d, NoPE, topk=%d, idx_heads=%d, idx_dim=%d\n",
                 cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, cfg.dsa_topk, cfg.dsa_n_heads, cfg.dsa_head_dim);
-    std::printf("latent_shortcut_moe: experts=%d, topk=%d, latent=%d, inter=%d, scale=%.2f, clamp=%.1f, MXFP4\n",
+    std::printf("latent_shortcut_moe: experts=%d, topk=%d, latent=%d, inter=%d, scale=%.2f, clamp=%.1f\n",
                 cfg.num_experts, cfg.num_experts_per_tok, cfg.expert_latent_dim, cfg.expert_hidden_dim,
                 cfg.routed_scale, cfg.clamp_scale);
     std::printf("mtp:                %s (depth=%d, layers=%d, is_moe=%d, shortcut=%d)\n",
                 cfg.has_mtp ? "present" : "none", cfg.mtp_depth, cfg.mtp_n_layers, (int)cfg.mtp_is_moe, (int)cfg.mtp_shortcut_moe);
-    std::printf("%s:        %zu shards, %zu tensors\n", is_gguf ? "gguf" : "safetensors", n_shards, n_tensors);
     return 0;
 }
 
@@ -219,7 +224,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 else if (tok.rfind("min_p=", 0) == 0) min_p = std::stof(tok.substr(6));
                 else if (tok.rfind("top_k=", 0) == 0) top_k = std::stoi(tok.substr(6));
                 else if (tok.rfind("seed=", 0) == 0) seed = std::stoull(tok.substr(5));
-                else tok_csv = tok;
+                else if (tok.find('=') == std::string::npos) tok_csv = tok;
             }
             auto ids = parse_csv_ints(tok_csv);
             if (ids.empty()) { std::printf("ERR empty_prompt\n"); std::fflush(stdout); continue; }
@@ -304,6 +309,8 @@ int main(int argc, char** argv) {
     int top_k = 0;
     uint64_t seed = 42;
     bool do_info = false, do_bench = false, do_serve = false;
+    NcHttpServerConfig http_cfg;
+    int http_port = 0;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -316,6 +323,9 @@ int main(int argc, char** argv) {
         else if (a == "--info") do_info = true;
         else if (a == "--bench") do_bench = true;
         else if (a == "--serve") do_serve = true;
+        else if (a == "--port") http_port = std::atoi(nx().c_str());
+        else if (a == "--host") http_cfg.host = nx();
+        else if (a == "--served-model-name") http_cfg.served_model_name = nx();
         else if (a == "--model") opts.model_dir = nx();
         else if (a == "--chat") chat_msg = nx();
         else if (a == "--system") system_msg = nx();
@@ -341,6 +351,7 @@ int main(int argc, char** argv) {
         else if (a == "--top-k") top_k = std::atoi(nx().c_str());
         else if (a == "--seed") seed = std::stoull(nx().c_str());
         else if (a == "--mtp") opts.load_mtp = (std::atoi(nx().c_str()) != 0);
+        else if (a == "--mtp-dir") { opts.mtp_dir = nx(); opts.load_mtp = true; }
         else if (a == "--mtp-depth") opts.mtp_depth = std::atoi(nx().c_str());
         else if (a == "--dump-taps") opts.dump_taps_dir = nx();
         else if (a == "--pp") pp_csv = nx();
@@ -364,19 +375,11 @@ int main(int argc, char** argv) {
     // Load tokenizer when needed
     TekkenTokenizer tok;
     std::string err;
-    if (!do_serve && (do_bench || !chat_msg.empty() || !prompt_txt.empty() || gen_n > 0)) {
+    if (!do_serve && (http_port > 0 || do_bench || !chat_msg.empty() || !prompt_txt.empty() || gen_n > 0)) {
         auto tt0 = std::chrono::steady_clock::now();
-        if (GgufDir::is_gguf_path(opts.model_dir)) {
-            GgufDir gd;
-            if (!gd.open(opts.model_dir, err) || !tok.load_from_gguf(gd.tok_tokens, gd.tok_types, err)) {
-                std::fprintf(stderr, "ERROR loading GGUF tokenizer: %s\n", err.c_str());
-                return 1;
-            }
-        } else {
-            if (!tok.load(opts.model_dir + "/tekken.json", err)) {
-                std::fprintf(stderr, "ERROR loading tekken.json: %s\n", err.c_str());
-                return 1;
-            }
+        if (!tok.load_auto(opts.model_dir, err)) {
+            std::fprintf(stderr, "ERROR loading tokenizer: %s\n", err.c_str());
+            return 1;
         }
         double ts = std::chrono::duration<double>(std::chrono::steady_clock::now() - tt0).count();
         std::fprintf(stderr, "[nc] Tekken v15 tokenizer loaded (%d vocab) in %.2fs\n", tok.vocab_size, ts);
@@ -389,6 +392,17 @@ int main(int argc, char** argv) {
     }
 
     if (do_serve) return run_serve(eng, opts);
+    if (http_port > 0) {
+        http_cfg.port = http_port;
+        http_cfg.default_reasoning_effort = reasoning_effort;
+        http_cfg.default_temp = temp;
+        http_cfg.default_top_p = top_p;
+        http_cfg.default_min_p = min_p;
+        http_cfg.default_top_k = top_k;
+        http_cfg.default_seed = seed;
+        http_cfg.default_max_tokens = (gen_n > 128) ? gen_n : 2048;
+        return run_openai_http_server(eng, tok, opts, http_cfg, sample_logits);
+    }
 
     if (do_bench) {
         auto pp_lens = parse_csv_ints(pp_csv);
@@ -471,7 +485,7 @@ int main(int argc, char** argv) {
 
                 const auto& st = eng.stats();
                 double hit_pct = st.total_expert_lookups > 0
-                    ? (100.0 * (double)st.vram_expert_hits / (double)st.total_expert_lookups) : 0.0;
+                    ? (100.0 * (double)(st.vram_expert_hits + st.peer_expert_hits) / (double)st.total_expert_lookups) : 0.0;
                 std::printf("| %s | %d | %d | %d | %.2f | %.2f | %.1f%% | %llu |\n",
                             opts.load_mtp ? "MTP" : "Base",
                             eng.placement().num_gpus, pp_n, generated, pp_tps, tg_tps, hit_pct,
@@ -584,11 +598,11 @@ int main(int argc, char** argv) {
 
     const auto& st = eng.stats();
     double hit_pct = st.total_expert_lookups > 0
-        ? (100.0 * (double)st.vram_expert_hits / (double)st.total_expert_lookups) : 0.0;
+        ? (100.0 * (double)(st.vram_expert_hits + st.peer_expert_hits) / (double)st.total_expert_lookups) : 0.0;
     std::fprintf(stderr, "\n[nc] pp: %zu tok in %.3fs (%.2f tok/s) | tg: %d tok in %.3fs (%.2f tok/s) | VRAM expert hits: %.1f%% (%llu/%llu, promos=%llu)\n",
                  prompt_ids.size(), pp_s, (double)prompt_ids.size() / std::max(pp_s, 1e-9),
                  gen_cnt, tg_s, (double)std::max(0, gen_cnt - 1) / std::max(tg_s, 1e-9),
-                 hit_pct, (unsigned long long)st.vram_expert_hits,
+                 hit_pct, (unsigned long long)(st.vram_expert_hits + st.peer_expert_hits),
                  (unsigned long long)st.total_expert_lookups,
                  (unsigned long long)st.lru_promotions);
     if (st.mtp_steps > 0) {
