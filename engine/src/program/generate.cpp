@@ -21147,8 +21147,9 @@ int main(int argc, char** argv) {
                         sl.stage_read_pair();
                     } else {
                         sl.rd_on = false;
+                        std::vector<int32_t>().swap(sl.rd);   // (the read's tokens are the slot's now: it does not keep them, as the pipelined read does not)
                         sl.t0 = Clock::now();
-                        sl.rd_ms = std::chrono::duration<double, std::milli>(sl.t0 - sl.rd_t0).count();
+                        sl.rd_ms = std::max(0.1, std::chrono::duration<double, std::milli>(sl.t0 - sl.rd_t0).count());
                         ++bt_rows;
                         std::fprintf(stderr, "strata batch: slot %d read %lld tokens in %lld MTP windows (%.1f ms)\n",
                                      b, (long long) sl.rd_n, (long long) sl.rd_w, sl.rd_ms);
@@ -21256,7 +21257,13 @@ int main(int argc, char** argv) {
                             sl.active = sl.rd_on = false;
                             sl.cached = o.prompt_cache > 0 && !sl.tainted;
                             if (sl.cached) sl.cached_tick = ++slot_cache_clock;
-                            std::printf("BDONE %d 0 cancel 0.0\n", b);
+                            // the same line as the batch window's BDONE and the pipelined read's cancel: the slot's own
+                            // time, and the read's time when it has one
+                            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
+                            char read_time[48] = {};
+                            if (sl.rd_ms > 0.0) std::snprintf(read_time, sizeof read_time, " read=%.1f", sl.rd_ms);
+                            std::printf("BDONE %d %lld cancel %.1f%s%s\n", b, (long long) sl.produced, ms, read_time,
+                                        strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
                         }
                     } else if (try_fused_mtp) {
                         pending_mtp.push_back({b, first[t], keep[b], nrow[t]});
