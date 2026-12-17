@@ -136,7 +136,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 9427,
+     "line": 9432,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -1551,13 +1551,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 7095,
+     "line": 7100,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 7095,
+     "line": 7100,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -1914,7 +1914,7 @@
     },
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 113,
+     "line": 119,
      "value": "1",
      "arch": "gfx12"
     }
@@ -2493,7 +2493,7 @@
    "engine_defaults": [
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 282,
+     "line": 288,
      "value": "1",
      "arch": "gfx1151"
     }
@@ -2572,7 +2572,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12612,
+     "line": 12617,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -2805,7 +2805,7 @@
    "engine_defaults": [
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 281,
+     "line": 287,
      "value": "1",
      "arch": "gfx1151"
     }
@@ -3033,7 +3033,7 @@
    "reads": [
     {
      "file": "engine/src/core/mtp.cpp",
-     "line": 3343,
+     "line": 3349,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -3099,13 +3099,13 @@
    "reads": [
     {
      "file": "engine/src/core/mtp.cpp",
-     "line": 3955,
+     "line": 3961,
      "backend": "cuda-hip",
      "fn": "r9700_q4_env_sub"
     },
     {
      "file": "engine/src/core/mtp.cpp",
-     "line": 4056,
+     "line": 4062,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -3360,7 +3360,7 @@
    "engine_defaults": [
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 283,
+     "line": 289,
      "value": "1",
      "arch": "gfx1151"
     }
@@ -4399,7 +4399,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12781,
+     "line": 12786,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -4474,7 +4474,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 15552,
+     "line": 15557,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -4637,7 +4637,7 @@
    "engine_defaults": [
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 276,
+     "line": 282,
      "value": "1",
      "arch": "gfx1151"
     }
@@ -4681,7 +4681,7 @@
    "engine_defaults": [
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 277,
+     "line": 283,
      "value": "4",
      "arch": "gfx1151"
     }
@@ -4737,13 +4737,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12197,
+     "line": 12202,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12277,
+     "line": 12282,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -5858,7 +5858,7 @@
     },
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 104,
+     "line": 110,
      "value": "1",
      "arch": "gfx1151"
     }
@@ -5898,7 +5898,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 9426,
+     "line": 9435,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -5937,7 +5937,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 7289,
+     "line": 7298,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -5970,7 +5970,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 15409,
+     "line": 15414,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -6009,7 +6009,7 @@
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 10236,
+     "line": 10245,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -6076,7 +6076,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 6986,
+     "line": 6995,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -6170,19 +6170,19 @@
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 7980,
+     "line": 7989,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 9275,
+     "line": 9284,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 9903,
+     "line": 9912,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -6277,7 +6277,7 @@
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 10236,
+     "line": 10245,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -6350,7 +6350,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12890,
+     "line": 12895,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -6494,7 +6494,7 @@
    "launch_reads": [
     {
      "file": "terminal/setup.py",
-     "line": 9749
+     "line": 9791
     }
    ],
    "doc_mentions": [
@@ -8292,7 +8292,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 8612,
+     "line": 8617,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -8917,13 +8917,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 8613,
+     "line": 8618,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 14070,
+     "line": 14075,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -9001,7 +9001,7 @@
    "engine_defaults": [
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 259,
+     "line": 265,
      "value": "1",
      "arch": "gfx1151"
     }
@@ -9234,7 +9234,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 6354,
+     "line": 6359,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -9678,7 +9678,7 @@
    "reads": [
     {
      "file": "engine/src/core/mtp.cpp",
-     "line": 2726,
+     "line": 2732,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -9769,7 +9769,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 15420,
+     "line": 15425,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -9804,7 +9804,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 7512,
+     "line": 7521,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -9840,19 +9840,19 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 7516,
+     "line": 7525,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 7519,
+     "line": 7528,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 7519,
+     "line": 7528,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -9951,7 +9951,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 15372,
+     "line": 15377,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -10128,7 +10128,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5926,
+     "line": 5931,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -10164,7 +10164,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 8299,
+     "line": 8304,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -11257,7 +11257,7 @@
     },
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 115,
+     "line": 121,
      "value": "1",
      "arch": "gfx12"
     }
@@ -11466,7 +11466,7 @@
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 9965,
+     "line": 9974,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -11550,7 +11550,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5031,
+     "line": 5036,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -11783,7 +11783,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5757,
+     "line": 5762,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -11818,7 +11818,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5649,
+     "line": 5654,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -11860,7 +11860,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12908,
+     "line": 12913,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -11935,7 +11935,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12917,
+     "line": 12922,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -12460,7 +12460,7 @@
     },
     {
      "file": "engine/sycl/src/core/mtp.cpp",
-     "line": 1395,
+     "line": 1396,
      "backend": "sycl",
      "fn": "getenv"
     },
@@ -12688,7 +12688,7 @@
    "reads": [
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 441,
+     "line": 447,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -12754,7 +12754,7 @@
    "engine_defaults": [
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 328,
+     "line": 334,
      "value": "1",
      "arch": "gfx12"
     }
@@ -12938,13 +12938,13 @@
     },
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 102,
+     "line": 108,
      "value": "1",
      "arch": "gfx1151"
     },
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 313,
+     "line": 319,
      "value": "2",
      "arch": "?"
     }
@@ -13141,7 +13141,7 @@
     },
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 100,
+     "line": 106,
      "value": "1",
      "arch": "gfx1151"
     }
@@ -13286,7 +13286,7 @@
     },
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 103,
+     "line": 109,
      "value": "1",
      "arch": "gfx1151"
     }
@@ -13466,7 +13466,7 @@
     },
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 101,
+     "line": 107,
      "value": "2",
      "arch": "gfx1151"
     }
@@ -13665,7 +13665,7 @@
     },
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 118,
+     "line": 124,
      "value": "1",
      "arch": "gfx12"
     },
@@ -13737,7 +13737,7 @@
    "engine_defaults": [
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 313,
+     "line": 319,
      "value": "1",
      "arch": "?"
     }
@@ -14168,37 +14168,37 @@
    "reads": [
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 95,
+     "line": 101,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 291,
+     "line": 297,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 345,
+     "line": 351,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3402,
+     "line": 3418,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3560,
+     "line": 3576,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3594,
+     "line": 3610,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -14351,13 +14351,13 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3530,
+     "line": 3546,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3556,
+     "line": 3572,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -14511,19 +14511,19 @@
     },
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 152,
+     "line": 158,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 345,
+     "line": 351,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 442,
+     "line": 448,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -15764,7 +15764,7 @@
     },
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 136,
+     "line": 142,
      "value": "1",
      "arch": "gfx12"
     }
@@ -18004,7 +18004,7 @@
    "engine_defaults": [
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 105,
+     "line": 111,
      "value": "1",
      "arch": "gfx1151"
     }
@@ -18726,13 +18726,13 @@
    "engine_defaults": [
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 236,
+     "line": 242,
      "value": "1",
      "arch": "?"
     },
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 246,
+     "line": 252,
      "value": "1",
      "arch": "gfx1151"
     },
@@ -19175,7 +19175,7 @@
     },
     {
      "file": "engine/sycl/src/core/mtp.cpp",
-     "line": 1402,
+     "line": 1403,
      "backend": "sycl",
      "fn": "getenv"
     },
@@ -19815,7 +19815,7 @@
     },
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 260,
+     "line": 266,
      "value": "1",
      "arch": "gfx1151"
     }
@@ -20590,13 +20590,13 @@
    "engine_defaults": [
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 232,
+     "line": 238,
      "value": "1",
      "arch": "?"
     },
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 243,
+     "line": 249,
      "value": "1",
      "arch": "gfx1151"
     }
@@ -25208,7 +25208,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 9197,
+     "line": 9206,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -25682,7 +25682,7 @@
     },
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 166,
+     "line": 172,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -25717,7 +25717,7 @@
    "reads": [
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 168,
+     "line": 174,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -25798,7 +25798,7 @@
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 11575,
+     "line": 11584,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -38117,7 +38117,7 @@
    "first_commit": "d38ee7c4d9",
    "first_date": "2026-12-15",
    "since": null,
-   "last_commit": "4b485f2f62",
+   "last_commit": "1fc845f275",
    "last_date": "2026-12-17",
    "status": "opt-in",
    "owner": "kqp-intel",
@@ -38133,13 +38133,13 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 8582,
+     "line": 8587,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 10563,
+     "line": 10568,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -38172,7 +38172,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 10567,
+     "line": 10572,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -40013,7 +40013,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 7424,
+     "line": 7429,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -40126,7 +40126,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 7422,
+     "line": 7427,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -40173,13 +40173,13 @@
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 11522,
+     "line": 11531,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 11524,
+     "line": 11533,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -40508,7 +40508,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 8898,
+     "line": 8903,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -43958,7 +43958,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5954,
+     "line": 5959,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -44028,7 +44028,7 @@
     },
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 117,
+     "line": 123,
      "value": "1",
      "arch": "gfx12"
     },
@@ -44205,7 +44205,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 10203,
+     "line": 10212,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -44238,7 +44238,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 10702,
+     "line": 10711,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -44347,13 +44347,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12415,
+     "line": 12420,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12443,
+     "line": 12448,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -44402,7 +44402,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12447,
+     "line": 12452,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -44489,7 +44489,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 6374,
+     "line": 6379,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -44535,7 +44535,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 6388,
+     "line": 6393,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -44620,13 +44620,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12875,
+     "line": 12880,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 15330,
+     "line": 15335,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -46249,7 +46249,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 8875,
+     "line": 8880,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -47538,7 +47538,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 15602,
+     "line": 15644,
      "value": "\"1\" if stream else \"0\""
     }
    ],
@@ -47905,13 +47905,13 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5543,
+     "line": 5548,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5969,
+     "line": 5974,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -47954,7 +47954,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 6050,
+     "line": 6055,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -48126,7 +48126,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 12050,
+     "line": 12059,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -48491,7 +48491,7 @@
     },
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 111,
+     "line": 117,
      "value": "1",
      "arch": "gfx1151"
     }
@@ -49925,7 +49925,7 @@
     },
     {
      "file": "engine/sycl/src/core/mtp.cpp",
-     "line": 916,
+     "line": 917,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -50165,13 +50165,13 @@
    "reads": [
     {
      "file": "engine/src/core/mtp.cpp",
-     "line": 2567,
+     "line": 2573,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/mtp.cpp",
-     "line": 1784,
+     "line": 1785,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -50211,7 +50211,7 @@
     },
     {
      "file": "engine/sycl/src/core/mtp.cpp",
-     "line": 844,
+     "line": 845,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -50366,7 +50366,7 @@
     },
     {
      "file": "engine/src/core/mtp.cpp",
-     "line": 3682,
+     "line": 3688,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -50527,7 +50527,7 @@
     },
     {
      "file": "engine/sycl/src/core/mtp.cpp",
-     "line": 922,
+     "line": 923,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -50925,7 +50925,7 @@
     },
     {
      "file": "engine/sycl/src/core/mtp.cpp",
-     "line": 1261,
+     "line": 1262,
      "backend": "sycl",
      "fn": "getenv"
     },
@@ -51475,7 +51475,7 @@
     },
     {
      "file": "engine/src/core/mtp.cpp",
-     "line": 3749,
+     "line": 3755,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -51499,7 +51499,7 @@
     },
     {
      "file": "engine/sycl/src/core/mtp.cpp",
-     "line": 1491,
+     "line": 1492,
      "backend": "sycl",
      "fn": "getenv"
     },
@@ -52421,7 +52421,7 @@
    "launch_reads": [
     {
      "file": "terminal/setup.py",
-     "line": 9748
+     "line": 9790
     }
    ],
    "doc_mentions": [
@@ -52797,7 +52797,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5146,
+     "line": 5151,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -53470,13 +53470,13 @@
    "engine_defaults": [
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 234,
+     "line": 240,
      "value": "1",
      "arch": "?"
     },
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 245,
+     "line": 251,
      "value": "1",
      "arch": "gfx1151"
     }
@@ -54405,13 +54405,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11211,
+     "line": 11216,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12743,
+     "line": 12748,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -54479,7 +54479,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 7068,
+     "line": 7077,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -54628,7 +54628,13 @@
    "engine_defaults": [
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 255,
+     "line": 95,
+     "value": "1",
+     "arch": "gfx1103/gfx1150 (Windows)"
+    },
+    {
+     "file": "engine/src/core/arch_defaults.cpp",
+     "line": 261,
      "value": "1",
      "arch": "gfx1151"
     }
@@ -54640,8 +54646,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "c14c976c62",
-   "last_date": "2026-12-13",
+   "last_commit": "e7fd446eda",
+   "last_date": "2026-12-17",
    "status": "default",
    "owner": "prefill",
    "note": "[auto] on by default for some GPU architectures only (gfx1151 (Windows) src/core/arch_defaults.cpp:189=1); opt-in elsewhere; the variable overrides it",
@@ -54743,7 +54749,7 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 4221,
+     "line": 4284,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -54755,7 +54761,7 @@
    "engine_defaults": [
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 253,
+     "line": 259,
      "value": "2",
      "arch": "gfx1151"
     }
@@ -54771,8 +54777,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "65db967ea3",
-   "last_date": "2026-12-16",
+   "last_commit": "f3d6a1968b",
+   "last_date": "2026-12-17",
    "status": "default",
    "owner": "prefill",
    "note": "[auto] on by default for some GPU architectures only (gfx1151 (Windows) src/core/arch_defaults.cpp:185=1); opt-in elsewhere; the variable overrides it",
@@ -54820,7 +54826,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 8714,
+     "line": 8723,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -54855,7 +54861,7 @@
    "reads": [
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 480,
+     "line": 486,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -54945,19 +54951,19 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3920,
+     "line": 3936,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3936,
+     "line": 3952,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3954,
+     "line": 4014,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -55002,13 +55008,13 @@
    "engine_defaults": [
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 247,
+     "line": 253,
      "value": "1",
      "arch": "gfx1151"
     },
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 481,
+     "line": 487,
      "value": "1",
      "arch": "gfx12"
     },
@@ -55086,8 +55092,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "f5b018b2ec",
-   "last_date": "2026-12-16",
+   "last_commit": "2753551765",
+   "last_date": "2026-12-17",
    "status": "default",
    "owner": "core",
    "note": "[auto] on by default for some GPU architectures only (gfx1151 (Windows) src/core/arch_defaults.cpp:196=1; gfx1103 / gfx1150 / gfx1151 (Linux, integrated) src/core/arch_defaults.cpp:376=1; sm_121 src/core/nv_defaults.cpp:66=1); opt-in elsewhere; the variable overrides it; =0 keeps MMQ",
@@ -55102,7 +55108,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3057,
+     "line": 3067,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -55138,7 +55144,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3919,
+     "line": 3935,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -55173,7 +55179,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3935,
+     "line": 3951,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -55213,19 +55219,19 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3212,
+     "line": 3228,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3264,
+     "line": 3280,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3387,
+     "line": 3403,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -55299,7 +55305,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3271,
+     "line": 3287,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -55332,7 +55338,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3945,
+     "line": 4005,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -55368,7 +55374,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3061,
+     "line": 3071,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -55404,7 +55410,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3240,
+     "line": 3256,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -55443,13 +55449,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2971,
+     "line": 2981,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3552,
+     "line": 3568,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -55483,13 +55489,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2989,
+     "line": 2999,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3634,
+     "line": 3650,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -55523,13 +55529,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2977,
+     "line": 2987,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3576,
+     "line": 3592,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -55563,13 +55569,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2983,
+     "line": 2993,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3625,
+     "line": 3641,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -55609,13 +55615,13 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3265,
+     "line": 3281,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 4095,
+     "line": 4155,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -55660,7 +55666,7 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3192,
+     "line": 3208,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -55695,7 +55701,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3199,
+     "line": 3215,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -55728,7 +55734,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3210,
+     "line": 3226,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -55761,7 +55767,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3178,
+     "line": 3194,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -55794,7 +55800,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3782,
+     "line": 3798,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -55832,7 +55838,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3583,
+     "line": 3599,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -55871,7 +55877,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3065,
+     "line": 3075,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56011,13 +56017,13 @@
    "engine_defaults": [
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 233,
+     "line": 239,
      "value": "1",
      "arch": "?"
     },
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 244,
+     "line": 250,
      "value": "1",
      "arch": "gfx1151"
     }
@@ -56316,7 +56322,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 4602,
+     "line": 4713,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -56666,7 +56672,7 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3098,
+     "line": 3108,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -56699,7 +56705,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3111,
+     "line": 3121,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -56838,7 +56844,7 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 4202,
+     "line": 4262,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -56850,7 +56856,7 @@
    "engine_defaults": [
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 257,
+     "line": 263,
      "value": "1",
      "arch": "gfx1151"
     }
@@ -56918,7 +56924,7 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 4212,
+     "line": 4272,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -56930,7 +56936,7 @@
    "engine_defaults": [
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 258,
+     "line": 264,
      "value": "1",
      "arch": "gfx1151"
     }
@@ -57023,7 +57029,7 @@
     },
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 106,
+     "line": 112,
      "value": "1",
      "arch": "gfx1151"
     }
@@ -57459,7 +57465,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3533,
+     "line": 3549,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -57531,7 +57537,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3184,
+     "line": 3200,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -57905,7 +57911,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3797,
+     "line": 3813,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -57938,7 +57944,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3605,
+     "line": 3621,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -57971,7 +57977,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3590,
+     "line": 3606,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -58853,7 +58859,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 13282,
+     "line": 13287,
      "backend": "sycl",
      "fn": "pipe_dbg_env"
     }
@@ -59010,7 +59016,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 13073,
+     "line": 13078,
      "backend": "sycl",
      "fn": "pipe_dbg_env"
     }
@@ -59049,13 +59055,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 13592,
+     "line": 13597,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 13974,
+     "line": 13979,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -59095,7 +59101,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12295,
+     "line": 12300,
      "backend": "sycl",
      "fn": "pipe_dbg_env"
     }
@@ -59201,7 +59207,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12970,
+     "line": 12975,
      "backend": "sycl",
      "fn": "pipe_dbg_env"
     }
@@ -59241,7 +59247,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 13231,
+     "line": 13236,
      "backend": "sycl",
      "fn": "pipe_dbg_env"
     }
@@ -59314,7 +59320,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 13278,
+     "line": 13283,
      "backend": "sycl",
      "fn": "pipe_dbg_env"
     }
@@ -59354,7 +59360,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 8717,
+     "line": 8722,
      "backend": "sycl",
      "fn": "pipe_dbg_env"
     }
@@ -59427,7 +59433,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12298,
+     "line": 12303,
      "backend": "sycl",
      "fn": "pipe_dbg_env"
     }
@@ -59467,7 +59473,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12291,
+     "line": 12296,
      "backend": "sycl",
      "fn": "pipe_dbg_env"
     }
@@ -59507,7 +59513,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 13057,
+     "line": 13062,
      "backend": "sycl",
      "fn": "pipe_dbg_env"
     }
@@ -59798,7 +59804,7 @@
     },
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 120,
+     "line": 126,
      "value": "1",
      "arch": "gfx12"
     }
@@ -60513,6 +60519,145 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PP890_GPW",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/moe_fused_iq.cu",
+     "line": 4395,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "5f9824a7e8",
+   "first_date": "2026-12-17",
+   "since": null,
+   "last_commit": "5f9824a7e8",
+   "last_date": "2026-12-17",
+   "status": "research",
+   "owner": "prefill",
+   "note": "1-8: blocks per WGP of the PP890 persistent expert grid (tuning only, not for users)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PP890_LOG",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/moe_fused_iq.cu",
+     "line": 3984,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "21bbba1a64",
+   "first_date": "2026-12-17",
+   "since": null,
+   "last_commit": "21bbba1a64",
+   "last_date": "2026-12-17",
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "=1 prints the PP890 proof lines (the expert pair and per-layer lines) on the first prompt; also on with STRATA_PREFILL_TIMING; quiet by default; diagnostics only",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PP890_MOE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/moe_fused_iq.cu",
+     "line": 3964,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [
+    {
+     "file": "engine/src/core/arch_defaults.cpp",
+     "line": 94,
+     "value": "1",
+     "arch": "gfx1103/gfx1150 (Windows)"
+    }
+   ],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "f3d6a1968b",
+   "first_date": "2026-12-17",
+   "since": null,
+   "last_commit": "e7fd446eda",
+   "last_date": "2026-12-17",
+   "status": "default",
+   "owner": "prefill",
+   "note": "on by default on Windows gfx1150 (the Radeon 890M) through the arch-default table (src/core/arch_defaults.cpp); the fused IQ-quant prompt experts (decode -> LDS -> WMMA, src/prefill/moe_pp890.cuh); =0 turns it off; nothing on other devices; a gfx1150 build only (STRATA_HIP_GFX1150)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PP890_OWN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/moe_fused_iq.cu",
+     "line": 3973,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "f9b41e46cc",
+   "first_date": "2026-12-17",
+   "since": null,
+   "last_commit": "f9b41e46cc",
+   "last_date": "2026-12-17",
+   "status": "research",
+   "owner": "prefill",
+   "note": "=0 also runs the IQ3_S expert pair on native_h11p_kernel under STRATA_PP890_MOE (A/B runs only, not for users); not in the 0.2.34 arch-default table",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PREFILL_ALWAYS_BORROW",
    "backends": [
     "cuda-hip"
@@ -61115,13 +61260,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 9833,
+     "line": 9842,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 11317,
+     "line": 11326,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -61167,13 +61312,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 9846,
+     "line": 9855,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 10236,
+     "line": 10245,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -61237,7 +61382,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 7279,
+     "line": 7284,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -61324,19 +61469,19 @@
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 7787,
+     "line": 7796,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 8455,
+     "line": 8464,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 10913,
+     "line": 10922,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -61584,7 +61729,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 10079,
+     "line": 10088,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -61661,7 +61806,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 7300,
+     "line": 7305,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -61694,7 +61839,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 10090,
+     "line": 10099,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -61727,7 +61872,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 10085,
+     "line": 10094,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -61760,7 +61905,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 10111,
+     "line": 10120,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -61793,7 +61938,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 10100,
+     "line": 10109,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -61826,7 +61971,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 10095,
+     "line": 10104,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -61911,7 +62056,7 @@
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 8714,
+     "line": 8723,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -62001,13 +62146,13 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 4027,
+     "line": 4087,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 4129,
+     "line": 4189,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -62511,6 +62656,12 @@
    ],
    "reads": [
     {
+     "file": "engine/src/prefill/moe_fused_iq.cu",
+     "line": 3984,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/src/prefill/prefill.cpp",
      "line": 4521,
      "backend": "cuda-hip",
@@ -62557,8 +62708,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "4058aa782b",
-   "last_date": "2026-11-17",
+   "last_commit": "21bbba1a64",
+   "last_date": "2026-12-17",
    "status": "research",
    "owner": "prefill",
    "note": "[reviewed] Prompt timing lines for diagnosis. [gh-sweep-1031b/REPLIES-SPEED.md:19]",
@@ -63552,7 +63703,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 13287,
+     "line": 13292,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -63585,7 +63736,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 13418,
+     "line": 13423,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -63618,7 +63769,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 13705,
+     "line": 13710,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -63657,13 +63808,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4849,
+     "line": 4854,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 8761,
+     "line": 8766,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -63696,7 +63847,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 10129,
+     "line": 10134,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -63805,7 +63956,7 @@
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 11606,
+     "line": 11615,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -69541,7 +69692,7 @@
     },
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 110,
+     "line": 116,
      "value": "1",
      "arch": "gfx1151"
     }
@@ -69849,7 +70000,7 @@
     },
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 109,
+     "line": 115,
      "value": "1",
      "arch": "gfx1151"
     }
@@ -70092,7 +70243,7 @@
     },
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 119,
+     "line": 125,
      "value": "1",
      "arch": "gfx12"
     },
@@ -71091,7 +71242,7 @@
    "engine_defaults": [
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 284,
+     "line": 290,
      "value": "1",
      "arch": "gfx1151"
     }
@@ -71128,7 +71279,7 @@
     },
     {
      "file": "engine/src/core/mtp.cpp",
-     "line": 3626,
+     "line": 3632,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -77334,13 +77485,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 7163,
+     "line": 7172,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 7582,
+     "line": 7591,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -77943,7 +78094,7 @@
    "engine_defaults": [
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 145,
+     "line": 151,
      "value": "1",
      "arch": "gfx12"
     }
@@ -78156,7 +78307,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12529,
+     "line": 12534,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -78357,7 +78508,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 9723,
+     "line": 9765,
      "value": "6"
     },
     {
@@ -78448,7 +78599,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 8110,
+     "line": 8152,
      "value": "frozenset({\"0\""
     }
    ],
@@ -81033,7 +81184,7 @@
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 11594,
+     "line": 11603,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -81194,13 +81345,13 @@
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 11949,
+     "line": 11958,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 12010,
+     "line": 12019,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -81322,7 +81473,7 @@
    "reads": [
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 436,
+     "line": 442,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -81394,13 +81545,13 @@
    "engine_defaults": [
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 235,
+     "line": 241,
      "value": "1",
      "arch": "?"
     },
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 248,
+     "line": 254,
      "value": "1",
      "arch": "gfx1151"
     }
@@ -81886,7 +82037,7 @@
     },
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 121,
+     "line": 127,
      "value": "1",
      "arch": "gfx12"
     },
@@ -82192,7 +82343,7 @@
    "engine_defaults": [
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 278,
+     "line": 284,
      "value": "1",
      "arch": "gfx1151"
     }
@@ -82234,7 +82385,7 @@
    "engine_defaults": [
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 280,
+     "line": 286,
      "value": "1",
      "arch": "gfx1151"
     }
@@ -82276,7 +82427,7 @@
    "engine_defaults": [
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 279,
+     "line": 285,
      "value": "1",
      "arch": "gfx1151"
     }
@@ -83290,7 +83441,7 @@
     },
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 135,
+     "line": 141,
      "value": "3",
      "arch": "gfx12"
     },
@@ -83390,7 +83541,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12150,
+     "line": 12155,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -83451,13 +83602,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 9341,
+     "line": 9346,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12123,
+     "line": 12128,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -83799,7 +83950,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 13139,
+     "line": 13181,
      "value": "1"
     }
    ],
@@ -85086,7 +85237,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 8085,
+     "line": 8090,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -85166,7 +85317,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 7911,
+     "line": 7916,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -85210,7 +85361,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 8330,
+     "line": 8335,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -85250,7 +85401,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 8328,
+     "line": 8333,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -85323,7 +85474,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 14400,
+     "line": 14405,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -86022,7 +86173,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 14136,
+     "line": 14141,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -86091,7 +86242,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 10042,
+     "line": 10051,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -86109,7 +86260,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 14190,
+     "line": 14195,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -87449,7 +87600,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 6540,
+     "line": 6545,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -88282,13 +88433,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5455,
+     "line": 5460,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5455,
+     "line": 5460,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -89118,7 +89269,7 @@
    "engine_defaults": [
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 107,
+     "line": 113,
      "value": "4096",
      "arch": "gfx1151"
     }
@@ -89493,7 +89644,7 @@
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 9684,
+     "line": 9693,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -89643,7 +89794,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 10233,
+     "line": 10238,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -89696,13 +89847,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 15027,
+     "line": 15032,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 15065,
+     "line": 15070,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -89833,7 +89984,7 @@
     },
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 116,
+     "line": 122,
      "value": "1",
      "arch": "gfx12"
     },
@@ -90151,7 +90302,7 @@
    "reads": [
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 190,
+     "line": 196,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -90271,7 +90422,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5050,
+     "line": 5055,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -90424,7 +90575,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 14946,
+     "line": 14951,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -90565,7 +90716,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5705,
+     "line": 5710,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -90658,7 +90809,7 @@
    "engine_defaults": [
     {
      "file": "engine/src/core/arch_defaults.cpp",
-     "line": 347,
+     "line": 353,
      "value": "1",
      "arch": "gfx1151 (Windows)"
     }
@@ -91003,7 +91154,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4848,
+     "line": 4853,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -91053,7 +91204,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5736,
+     "line": 5741,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -91161,7 +91312,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5723,
+     "line": 5728,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -91358,31 +91509,31 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4847,
+     "line": 4852,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5528,
+     "line": 5533,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5542,
+     "line": 5547,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 6011,
+     "line": 6016,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 6223,
+     "line": 6228,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -91920,7 +92071,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 15211,
+     "line": 15216,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -91997,7 +92148,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 10319,
+     "line": 10324,
      "backend": "sycl",
      "fn": "getenv"
     }
