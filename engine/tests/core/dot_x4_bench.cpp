@@ -74,8 +74,9 @@ static void bench_type(Type wt, Type at, int n, size_t total_bytes, const char* 
 
 int main() {
     const int n = 2560;   // Qwen3.8's hidden size: a gate/up row (a down row has the 512-wide ff)
-    const struct { Type w, a; } types[] = {{Type::Q4_0, Type::Q8_0}, {Type::Q8_0, Type::Q8_0}, {Type::Q4_K, Type::Q8_K}, {Type::Q5_K, Type::Q8_K},
-                                           {Type::Q6_K, Type::Q8_K}, {Type::IQ4_XS, Type::Q8_K}, {Type::IQ3_XXS, Type::Q8_K}, {Type::IQ3_S, Type::Q8_K}};
+    const struct { Type w, a; } types[] = {{Type::Q4_0, Type::Q8_0}, {Type::Q8_0, Type::Q8_0}, {Type::Q2_K, Type::Q8_K}, {Type::Q3_K, Type::Q8_K},
+                                           {Type::Q4_K, Type::Q8_K}, {Type::Q5_K, Type::Q8_K}, {Type::Q6_K, Type::Q8_K}, {Type::IQ4_XS, Type::Q8_K},
+                                           {Type::IQ3_XXS, Type::Q8_K}, {Type::IQ3_S, Type::Q8_K}};
     for (const auto& t : types) {
         bench_type(t.w, t.a, n, 4u << 20, "cache");
         bench_type(t.w, t.a, n, 512u << 20, "dram");
