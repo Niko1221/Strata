@@ -291,6 +291,8 @@ When the RAM cannot hold them beside the system (the experts plus about 10 GB), 
 - Windows, opt-in: `STRATA_FILE_RELEASE=1` trims the file-backed pages of experts after their GPU uploads. It is a
   working-set hint, not an unmap, and it does not reduce committed memory or SSD reads
   ([measurements and limits](bench-results/2026-10-04-windows-mapped-release/README.md)).
+  The same switch enables release of mapped Qwen4 `.strata` expert pages on Windows and with SYCL on Linux.
+  Linux CUDA and HIP retain their existing Q4S release behavior.
 - Windows, opt-in: `STRATA_PIN_BY_NEED=1` (arena on one GPU) registers the profile's non-GPU-resident experts by rank up to
   `STRATA_ARENA_PIN_GIB` (29 by default on Windows) instead of the first ~30 GiB.
 - Windows CUDA keeps 640 MiB then 160 MiB of page-lockable memory free while the arena pins (`STRATA_PIN_RESERVE_MIB=N`, `0`
