@@ -26,7 +26,7 @@ MAC_MODELS = {
     "IQ3_XXS": {"shard1_gb": 47.0, "tested": True},
     "IQ3_S": {"shard1_gb": 54.8, "tested": True},
     # Unsloth's ~4-6-bit files (family "unsloth", 4-6 shards cutting through layers): setup repacks the experts and
-    # dense tensors into one GGUF for the GPU (metal/tools/metal_repack.py); shard1_gb is that file, the n-gram
+    # dense tensors into one GGUF for the GPU (strata-prepare metal-repack); shard1_gb is that file, the n-gram
     # table stays in its shard on the SSD
     # (the sets below are the v3.1 files: shard1_gb = their download less the 28.8 GB n-gram table; nothing of them was run on a Mac yet)
     "UD-IQ1_M": {"shard1_gb": 39.2, "tested": False, "family": "unsloth", "shards": 3},
@@ -218,7 +218,7 @@ def gpu_budget_gb(ram_gb: float) -> float:
 
 
 # The families the Mac app (setup.py's mac_control_setup and the app's model list) installs: the GSQ-RCO Qwen files, Unsloth's sets (several shards:
-# metal/tools/metal_repack.py writes one GGUF for the GPU) and Gyro.  A set with "missing" is left out (METAL_Q5_0_DOWN above).
+# strata-prepare metal-repack writes one GGUF for the GPU) and Gyro.  A set with "missing" is left out (METAL_Q5_0_DOWN above).
 APP_FAMILIES = ("qwen", "unsloth", "gyro")
 #: the signed feed's models that run on a Mac (strata_control/feed_models.py adds them; empty without a feed list)
 FEED_FAMILIES: list = []

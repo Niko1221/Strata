@@ -119,6 +119,14 @@ impl Meta {
         })
     }
 
+    /// Whether it is, or holds, an array of no items (which gguf-py refuses to write).
+    fn has_empty_array(&self) -> bool {
+        match self {
+            Self::Array(_, items) => items.is_empty() || items.iter().any(Self::has_empty_array),
+            _ => false,
+        }
+    }
+
     fn write(&self, out: &mut Vec<u8>) -> Result<(), GgufError> {
         match self {
             Self::U8(v) => out.extend(v.to_le_bytes()),
@@ -134,11 +142,6 @@ impl Meta {
                 out.extend(text.as_bytes());
             }
             Self::Array(element, items) => {
-                if items.is_empty() {
-                    return Err(GgufError::new(
-                        "an empty GGUF metadata array cannot be written",
-                    ));
-                }
                 if items.iter().any(|item| item.kind() != *element) {
                     return Err(GgufError::new(
                         "the items of a GGUF metadata array must all be of its type",
@@ -312,6 +315,7 @@ impl Gguf {
 /// the order they were given, then each tensor's data padded to the alignment.
 pub struct Writer {
     alignment: u64,
+    copied: bool,
     fields: Vec<(String, Meta)>,
     tensors: Vec<(String, Vec<u64>, u32, u64)>,
 }
@@ -321,10 +325,22 @@ impl Writer {
     pub fn new(architecture: &str) -> Self {
         Self {
             alignment: DEFAULT_ALIGNMENT,
+            copied: false,
             fields: vec![(
                 "general.architecture".to_owned(),
                 Meta::Text(architecture.to_owned()),
             )],
+            tensors: Vec::new(),
+        }
+    }
+
+    /// A file whose metadata are `fields`, in their order (another file's, copied as they are, empty arrays included), with the
+    /// default alignment.
+    pub fn with_fields(fields: Vec<(String, Meta)>) -> Self {
+        Self {
+            alignment: DEFAULT_ALIGNMENT,
+            copied: true,
+            fields,
             tensors: Vec::new(),
         }
     }
@@ -355,6 +371,11 @@ impl Writer {
 
     /// Creates the file at `path` and writes everything before the tensor data; the data follows through the returned output.
     pub fn create(self, path: &Path) -> Result<Output, GgufError> {
+        if !self.copied && self.fields.iter().any(|(_, value)| value.has_empty_array()) {
+            return Err(GgufError::new(
+                "an empty GGUF metadata array cannot be written",
+            ));
+        }
         let mut head = Vec::new();
         head.extend(b"GGUF");
         head.extend(VERSION.to_le_bytes());
@@ -446,6 +467,12 @@ impl Output {
         self.next += 1;
         self.written = 0;
         Ok(())
+    }
+
+    /// The file itself, everything written so far flushed to it (to sync it to the disk, or to change how it is cached).
+    pub fn file(&mut self) -> io::Result<&File> {
+        self.file.flush()?;
+        Ok(self.file.get_ref())
     }
 
     /// Ends the file: every tensor must be whole.

@@ -195,17 +195,10 @@ def build_vision(llama: Path) -> Path:
 
 def ple_shard(files: list) -> Path:
     """The shard that holds the n-gram table (per_layer_token_embd)."""
-    sys.path.insert(0, str(ROOT / "metal" / "tools"))
-    import metal_repack as R
-    for f in files:
-        rd = R.Reader(f)
-        rd.f.close()
-        if any(t["name"] == R.PLE for t in rd.tensors):
-            return f
-    S.fail(f"no shard of {files[0].name} holds the n-gram table (per_layer_token_embd)")
+    return S.mac_ple_shard(files)
 
 
-# the experts' streaming copy (metal/tools/stream_experts.py): what stays free on the disk after it is written
+# the experts' streaming copy (strata-prepare stream-experts): what stays free on the disk after it is written
 EXPERTS_MARGIN_GB = 10.0
 
 
@@ -221,9 +214,7 @@ def experts_file(native: Path) -> None:
     if out.exists() and S.done(out):
         S.ok(f"the experts' streaming copy: {out.name}")
         return
-    sys.path.insert(0, str(ROOT / "metal" / "tools"))
-    import stream_experts as X
-    need = X.size_bytes(native) / 1e9
+    need = S.mac_experts_bytes(native) / 1e9
     free = S.free_gb(native.parent)
     if not os.access(native.parent, os.W_OK):
         S.warn(f"{native.parent} cannot be written: the experts' streaming copy ({need:.0f} GB) is not written; the "
@@ -235,7 +226,7 @@ def experts_file(native: Path) -> None:
                f"slower). Free some space and run ./setup.sh --setup again to add it")
         return
     S.say(f"  Writing the experts in SSD-read order (one time, {need:.0f} GB; each expert is read with one request) ...")
-    S.run([sys.executable, str(ROOT / "metal" / "tools" / "stream_experts.py"), "--gguf", str(native), "--verify"])
+    S.run(S.prepare_command("stream-experts", "--gguf", str(native), "--verify"))
     S.mark(out)
     S.ok(f"the experts' streaming copy: {out.name}")
 
@@ -257,7 +248,7 @@ def mac_configs() -> list[Path]:
     return out
 
 
-REPACK_LOCK = ".repack.lock"       # metal_repack.py: <out>.repack.lock holds the repack's pid while it runs
+REPACK_LOCK = ".repack.lock"       # strata-prepare metal-repack: <out>.repack.lock holds the repack's pid while it runs
 PREPARE_LOCK = ".preparing.lock"   # setup: beside the repacked file, holds setup's pid from the repack to the end of the pack
 
 
@@ -272,7 +263,7 @@ def _pid_alive(pid: int) -> bool:
 
 
 def repack_running(folder: Path) -> list[int]:
-    """Pids of repacks (metal_repack.py) or setup's own model preparation (repack + pack) still running for the files in
+    """Pids of repacks (strata-prepare metal-repack) or setup's own model preparation (repack + pack) still running for the files in
     `folder`.  A stale lock (its process gone) is removed.  The repack and the pack move 100+ GB through the disk and one
     holds up to 20 GB of memory: an engine with a 70-90 GB footprint beside them is what froze the 128 GB M5 Max twice
     (watchdog panics, 2026-10-13)."""
@@ -550,8 +541,7 @@ def main(argv=None) -> int:
         if not (native.exists() and S.done(native)):
             S.say(f"  Writing the model's experts and weights into one file for the GPU (one time, "
                   f"{MAC_MODELS[model]['shard1_gb']:.0f} GB) ...")
-            S.run([sys.executable, str(ROOT / "metal" / "tools" / "metal_repack.py"), "--shard1", str(files[0]),
-                   "--out", str(native), "--verify"])
+            S.run(S.prepare_command("metal-repack", "--shard1", str(files[0]), "--out", str(native), "--verify"))
             S.mark(native)
         ple = ple_shard(files)
         shards = [native, ple]

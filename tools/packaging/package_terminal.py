@@ -156,8 +156,6 @@ INSTALLER_DATA = "data"           # draft vocabularies, expert profiles: 2 MB
 #: gguf-py and llama.cpp's HF converter at the llama.cpp pin (third_party/strata-gguf-py, 1.8 MB, MIT): the preparation tools import them, so
 #: no llama.cpp download is needed to prepare a model (before 0.2.15 the installed Terminal fetched the 170 MB zip for this)
 INSTALLER_THIRD_PARTY = ("third_party/strata-gguf-py",)
-#: the Mac install's tools (setup.py's mac_control_setup runs them by path): Unsloth's many-shard sets become ONE GGUF for the Metal engine (stdlib only, 15 KB)
-INSTALLER_METAL_TOOLS = ("metal_repack", "stream_experts")
 
 #: packages the bundle must import after the install (the API server's and the CLI's).
 PROBE = "import jinja2, yaml, regex, psutil, requests, numpy, PIL, tqdm; print('deps ok')"
@@ -480,7 +478,7 @@ def setup_tool_imports(source: Path = ROOT) -> list[str]:
 
 
 def engine_part(source: Path) -> Path:
-    """Where the engine-side installer files (metal/tools, third_party/strata-gguf-py) are: engine/ of the checkout, or a tree in the
+    """Where the engine-side installer files (third_party/strata-gguf-py) are: engine/ of the checkout, or a tree in the
     archive's layout (a test's fake tree, a staged Terminal)."""
     return REPO / "engine" if Path(source).resolve() == ROOT.resolve() else source
 
@@ -503,10 +501,6 @@ def add_installer(folder: Path, source: Path = ROOT) -> dict:
         (folder / "tools" / f"{name}.py").parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source / "tools" / f"{name}.py", folder / "tools" / f"{name}.py")
         copied.append(f"tools/{name}.py")
-    (folder / "metal" / "tools").mkdir(parents=True, exist_ok=True)
-    for name in INSTALLER_METAL_TOOLS:
-        shutil.copy2(engine_part(source) / "metal" / "tools" / f"{name}.py", folder / "metal" / "tools" / f"{name}.py")
-        copied.append(f"metal/tools/{name}.py")
     if (folder / INSTALLER_DATA).exists():
         shutil.rmtree(folder / INSTALLER_DATA)
     shutil.copytree(source / INSTALLER_DATA, folder / INSTALLER_DATA, ignore=shutil.ignore_patterns("__pycache__"))

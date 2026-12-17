@@ -54,10 +54,6 @@ ALLOWED_TEST_REFUSALS = {
     ("AcquisitionRefused", "cmake -G Ninja"): "a CMake build test (cmake_build): not an app path",
     ("AcquisitionRefused", "python.exe -m pip"): "pip_install tests: it returns first in CONTROL mode",
     ("AcquisitionRefused", "python -m pip"): "pip_install tests: it returns first in CONTROL mode",
-    ("AcquisitionRefused", "python.exe metal_repack.py --shard1"): "the Mac tools of a test run from a source checkout, where engine_src() is engine/ (stage `recorder` checks them in a Control-shaped folder)",
-    ("AcquisitionRefused", "python metal_repack.py --shard1"): "the Mac tools of a test run from a source checkout (stage `recorder` checks them in a Control-shaped folder)",
-    ("AcquisitionRefused", "python.exe stream_experts.py --gguf"): "the Mac tools of a test run from a source checkout (stage `recorder` checks them in a Control-shaped folder)",
-    ("AcquisitionRefused", "python stream_experts.py --gguf"): "the Mac tools of a test run from a source checkout (stage `recorder` checks them in a Control-shaped folder)",
 }
 #: the install tests the install-tests stage runs under the guard (relative to terminal/)
 INSTALL_TESTS = ("tools/test_setup_qwen4.py", "tools/test_setup_qwen4_mac.py", "tools/test_setup_ling32.py", "tools/test_setup_hy4.py", "tools/test_setup_qwen36.py",
@@ -230,7 +226,7 @@ def stage_recorder(S) -> None:
         guard.check([str(Path(tempfile.gettempdir()) / mod.EXE), "--export-tokenizer", "model.strata", "out"], "recorder", f" ({label} program {mod.EXE})")
     if not recorded_tokenizer:
         print("RECORD-NOTE: no tokenizer export was recorded from the real functions (the program names are checked above)", file=sys.stderr)
-    _mac_tools_in_a_control_folder(S, guard)
+    _tools_in_a_control_folder(S, guard)
 
 
 def _record_tokenizer_exports(S, tmp: Path, recorder) -> int:
@@ -257,23 +253,17 @@ def _record_tokenizer_exports(S, tmp: Path, recorder) -> int:
     return got
 
 
-def _mac_tools_in_a_control_folder(S, guard: Guard) -> None:
-    """The Mac install runs metal/tools/*.py of the app's Control folder: with ROOT being that folder (no engine/ beside it) the guard must let them through."""
+def _tools_in_a_control_folder(S, guard: Guard) -> None:
+    """The install runs tools/*.py of the app's Control folder and the commands of its bin/strata-prepare (the Mac's repack and streaming copy among
+    them): with ROOT being that folder the guard must let them through."""
     with tempfile.TemporaryDirectory(prefix="gate-ctl-") as tmp:
         root = Path(tmp) / "Control"
-        for sub in ("tools", "metal/tools"):
-            (root / sub).mkdir(parents=True)
-        names = {"metal/tools": ("metal_repack.py", "stream_experts.py"), "tools": ("mtp_fetch.py",)}
-        for sub, files in names.items():
-            for f in files:
-                (root / sub / f).write_text("# stand-in", encoding="utf-8")
+        (root / "tools").mkdir(parents=True)
+        (root / "tools" / "mtp_fetch.py").write_text("# stand-in", encoding="utf-8")
         with mock.patch.object(S, "ROOT", root):
-            tools_dir = S.mac_tools_dir()
-            for sub, files in names.items():
-                for f in files:
-                    path = (tools_dir / f) if sub == "metal/tools" else (root / "tools" / f)
-                    guard.check([sys.executable, str(path), "--check"], "recorder", " (a Control-shaped folder)")
-            for command in ("iq-pack", "tokenizer", "qwen4-trunk", "pack-index", "mtp-pack", "mtp-rt", "qwen4-mtp-rt"):
+            guard.check([sys.executable, str(root / "tools" / "mtp_fetch.py"), "--check"], "recorder", " (a Control-shaped folder)")
+            for command in ("iq-pack", "tokenizer", "qwen4-trunk", "pack-index", "mtp-pack", "mtp-rt", "qwen4-mtp-rt", "qwen4-strata-gguf", "qwen4-pack-fix",
+                            "qwen4-mtp-strata-gguf", "qwen4-mtp-strata-rt", "qwen4-vision-gguf", "metal-repack", "stream-experts"):
                 guard.check([str(S.native_helpers.program("prepare")), command, "--help"], "recorder", " (bin/strata-prepare)")
 
 

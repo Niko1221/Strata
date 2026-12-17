@@ -1876,7 +1876,7 @@ class Strata:
     def _mac_sizes(self, models: dict, family: str = "qwen") -> list:
         """The sizes the app offers on a Mac: the GSQ-RCO files of the Qwen family (two shards, no repack), agentionai's Gyro files (one
         file, no repack) and, since round 0214, Unsloth's sets (many shards: setup.py's Mac install repacks them with
-        metal/tools/metal_repack.py, as the Terminal's setup does); a set the Metal engine cannot run yet is left out (mac_fit.MAC_MODELS "missing")."""
+        strata-prepare metal-repack, as the Terminal's setup does); a set the Metal engine cannot run yet is left out (mac_fit.MAC_MODELS "missing")."""
         mf = self.mac()
         return [m for m in mf.app_sizes(family) if m in models] if mf else []
 

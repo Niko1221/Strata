@@ -20,6 +20,7 @@ anything reaching for the internet fails loudly. It then checks, through the bun
     strata-prepare pack-index     bin/strata-prepare must write the index of a one-tensor canonical pack (setup's step 6 on the canonical route)
     strata-prepare qwen4-pack-fix bin/strata-prepare must write the expert table of a tiny .strata (setup's preparation of the Qwen4 .strata tiers)
     strata-prepare dflash2-pack   bin/strata-prepare must pack a tiny DFlash2 checkpoint (the drafter's download is packed this way)
+    strata-prepare metal-repack   bin/strata-prepare must repack a tiny GGUF for the Metal engine, its n-gram table left out (the Mac install of Unsloth's sets)
     strata doctor                 read-only inventory
     strata profile list           saved profiles (none in a clean profile)
     strata serve --engine mock    the server on the scripted engine: /health, /v1/models and a chat answer
@@ -302,6 +303,20 @@ def main() -> int:
                                                                                             "selector_rank": 32, "selector_top_k": 2, "target_layer_ids": [1]}}), encoding="utf-8")
         r = run([str(prepare), "dflash2-pack", str(drafter / "model.safetensors"), str(drafter / "config.json"), str(drafter / "drafter.pack"), "--q4_0"], env, root)
         check("bin/strata-prepare packs a DFlash2 drafter", r["rc"] == 0 and "6 tensors, 0.0 MB" in r["stdout"] and (drafter / "drafter.pack").stat().st_size == 7680,
+              rc=r["rc"], output=r["stdout"].strip()[-300:], stderr=r["stderr"].strip()[-300:])
+
+        # a one-file GGUF of two F32 tensors, one of them the n-gram table: the repack keeps the other and names the table's file
+        def text(value: str) -> bytes:
+            return struct.pack("<Q", len(value)) + value.encode()
+        head = struct.pack("<4sIQQ", b"GGUF", 3, 2, 1) + text("general.architecture") + struct.pack("<I", 8) + text("qwen35moe")
+        for name, offset in (("token_embd.weight", 0), ("per_layer_token_embd.weight", 32)):
+            head += text(name) + struct.pack("<IQIQ", 1, 4, 0, offset)
+        head += bytes(-len(head) % 32)
+        tiny_gguf = sandbox / "tiny-mac.gguf"
+        tiny_gguf.write_bytes(head + struct.pack("<4f", 1, 2, 3, 4) + bytes(16) + struct.pack("<4f", 5, 6, 7, 8))
+        r = run([str(prepare), "metal-repack", "--shard1", str(tiny_gguf), "--out", str(sandbox / "tiny-metal.gguf"), "--verify"], env, root)
+        check("bin/strata-prepare repacks a GGUF for the Metal engine", r["rc"] == 0 and "1 tensors (1 dense, 0 expert)" in r["stdout"]
+              and "verify: 1 tensors, SHA-256 identical" in r["stdout"] and "n-gram table: " in r["stdout"] and (sandbox / "tiny-metal.gguf").stat().st_size == 32768,
               rc=r["rc"], output=r["stdout"].strip()[-300:], stderr=r["stderr"].strip()[-300:])
 
         r = run([*strata, "doctor"], env, root)

@@ -1345,6 +1345,7 @@ dependencies = [
  "flate2",
  "half",
  "nix 0.29.0",
+ "rustix 1.1.6",
  "ruzstd",
  "serde",
  "serde_json",

@@ -1,6 +1,7 @@
 mod dflash2;
 mod encode;
 mod files;
+mod metal;
 mod mtp;
 mod mtp_pack;
 mod nvfp4;
@@ -203,6 +204,34 @@ enum Command {
         /// The pack to write.
         out: PathBuf,
     },
+    /// Unsloth's multi-shard GGUF as one file for the Metal engine: shard 1's metadata, every tensor but the n-gram table (the dense
+    /// ones first, then each layer's experts), each on a 16 KiB boundary.
+    MetalRepack {
+        /// The set's first shard (`<name>-00001-of-0000N.gguf`).
+        #[arg(long)]
+        shard1: PathBuf,
+        /// The GGUF to write.
+        #[arg(long)]
+        out: PathBuf,
+        /// Hashes every tensor of the output against its source shard.
+        #[arg(long)]
+        verify: bool,
+    },
+    /// The routed experts of a 48-layer, 512-expert GGUF re-laid for SSD streaming: each expert's gate, up and down slices together.
+    StreamExperts {
+        /// The model's GGUF (shard 1 or the repacked file).
+        #[arg(long)]
+        gguf: PathBuf,
+        /// The file to write (by default `<gguf>.experts`).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Compares every expert of the result with the GGUF.
+        #[arg(long)]
+        verify: bool,
+        /// Prints the size the file will have, in bytes, and writes nothing.
+        #[arg(long, conflicts_with_all = ["out", "verify"])]
+        size: bool,
+    },
     /// The flat index of a canonical pack's dense tensors (its manifest.json) for the engine's loader.
     PackIndex {
         /// The pack folder (tools/strata_pack.py build).
@@ -370,6 +399,17 @@ fn main() -> ExitCode {
             q4_0_selector,
         } => dflash2::pack(&model, &config, &out, q4_0, q4_0_selector),
         Command::Dflash2Selector { pack, out } => dflash2::convert_selector(&pack, &out),
+        Command::MetalRepack {
+            shard1,
+            out,
+            verify,
+        } => metal::repack(&shard1, &out, verify),
+        Command::StreamExperts {
+            gguf,
+            out,
+            verify,
+            size,
+        } => metal::stream_experts(&gguf, out.as_deref(), verify, size),
         Command::Tokenizer { gguf, out } => Gguf::read(&gguf)
             .map_err(|why| Failure(format!("{}: {why}", gguf.display())))
             .and_then(|file| tokenizer::extract(&file, &out))

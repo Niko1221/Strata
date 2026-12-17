@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Prepares downloaded model files for the engine: the native pack of a model, its tokenizer, the index of a canonical pack, the draft layer's GGUF and runtime, the trunk view of a Qwen4 GGUF, the GGUFs and runtimes made from the Qwen4 .strata files, and the DFlash2 drafter's pack."
+description = "Prepares downloaded model files for the engine: the native pack of a model, its tokenizer, the index of a canonical pack, the draft layer's GGUF and runtime, the trunk view of a Qwen4 GGUF, the GGUFs and runtimes made from the Qwen4 .strata files, the DFlash2 drafter's pack, and the Metal engine's repacked GGUF and experts' streaming copy."
 
 [dependencies]
 clap = { version = "4.5", default-features = false, features = ["derive", "error-context", "help", "std", "suggestions", "usage"] }
@@ -18,6 +18,7 @@ strata-helper = { path = "../strata-helper" }
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.29", default-features = false, features = ["signal"] }
+rustix = { version = "1.1", default-features = false, features = ["fs", "std"] }
 
 [target.'cfg(windows)'.dependencies]
 sysinfo = { version = "0.36", default-features = false, features = ["system"] }

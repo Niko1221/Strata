@@ -73,35 +73,23 @@ class ControlModeTests(unittest.TestCase):
             S.run([sys.executable, str(tool), "--help"], check=False)
         runner.assert_called_once()
 
-    def test_the_folder_mac_repack_runs_its_tools_from_is_the_folder_the_app_allows(self):
-        S = self.S
-        folder = S.mac_tools_dir()
-        self.assertEqual(folder.resolve(), (S.engine_src() / "metal" / "tools").resolve())
-        for tool in ("metal_repack.py", "stream_experts.py"):
-            self.assertTrue((folder / tool).is_file(), folder / tool)       # the file the install runs exists in this layout
-            with mock.patch.object(S.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as runner:
-                S.run([sys.executable, str(folder / tool), "--verify"], check=False)    # and the app's own allow-list takes exactly that path
-                runner.assert_called_once()
-
-    def test_the_mac_preparation_tools_in_metal_tools_may_run_and_nothing_else_beside_them(self):
-        # mac_repack() and mac_stream run metal/tools/metal_repack.py and stream_experts.py (mac_tools_dir() = engine_src()/metal/tools: ROOT/metal/tools in the bundle, engine/metal/tools in a checkout): the bundled Mac tools, like tools/*.py
+    def test_the_mac_preparation_runs_through_strata_prepare_and_no_engine_side_script_may_run(self):
+        # mac_repack() and mac_experts_file() run bin/strata-prepare metal-repack and stream-experts: the app's allow-list takes this Terminal's program
         S = self.S
         done = subprocess.CompletedProcess([], 0)
-        for tool in ("metal_repack.py", "stream_experts.py"):
-            with self.subTest(allowed=tool), mock.patch.object(S.subprocess, "run", return_value=done) as runner:
-                S.run([sys.executable, str(ROOT.parent / "engine" / "metal" / "tools" / tool), "--help"], check=False)
+        for command in (S.prepare_command("metal-repack", "--shard1", "a.gguf", "--out", "b.gguf", "--verify"),
+                        S.prepare_command("stream-experts", "--gguf", "b.gguf", "--verify")):
+            with self.subTest(allowed=command[1]), mock.patch.object(S.subprocess, "run", return_value=done) as runner:
+                S.run(command, check=False)
                 runner.assert_called_once()
-        # a ".." climb out of metal/tools to a REAL setup.py (the Terminal's, since the 0.2.16 layout): refused for the climb, not for a missing file
-        escape = ROOT.parent / "engine" / "metal" / "tools" / ".." / ".." / ".." / "terminal" / "setup.py"
+        # a ".." climb out of tools/ to a REAL setup.py: refused for the climb, not for a missing file
+        escape = ROOT / "tools" / ".." / "setup.py"
         self.assertTrue(escape.resolve().is_file(), escape)
         for refused in (
-            [sys.executable, "-m", "metal.tools.metal_repack"],                      # -m is never allowed
-            ["python3", str(ROOT.parent / "engine" / "metal" / "tools" / "metal_repack.py")],          # another interpreter
-            [sys.executable, str(ROOT.parent / "engine" / "metal" / "kernels" / "evil.py")],           # another folder of the bundle
-            [sys.executable, str(ROOT.parent / "engine" / "metal" / "evil.py")],                       # metal/ itself
-            [sys.executable, str(self.home / "metal" / "tools" / "metal_repack.py")],  # a copy in the install folder
+            [sys.executable, str(ROOT.parent / "engine" / "metal" / "setup_mac.py")],                  # the engine's own scripts are not the app's
+            [sys.executable, str(ROOT.parent / "engine" / "metal" / "tools" / "metal_repack.py")],     # the Python repack's old folder
+            [sys.executable, str(self.home / "metal" / "tools" / "metal_repack.py")],                  # a copy in the install folder
             [sys.executable, str(escape)],
-            [sys.executable],
         ):
             with self.subTest(refused=refused), mock.patch.object(S.subprocess, "run", side_effect=AssertionError("ran")):
                 with self.assertRaises(S.acquisition.AcquisitionRefused):

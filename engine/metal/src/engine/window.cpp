@@ -755,7 +755,7 @@ private:
 };
 
 namespace {
-// A repack (metal_repack.py: <file>.repack.lock) or setup's model preparation (.preparing.lock) beside the GPU's file holds a lock
+// A repack (strata-prepare metal-repack: <file>.repack.lock) or setup's model preparation (.preparing.lock) beside the GPU's file holds a lock
 // with its pid.  The repack and the pack move 100+ GB through the disk and one holds up to 20 GB of memory: an engine of 70-90 GB
 // beside them is what froze the 128 GB M5 Max twice (watchdog panics, 2026-10-13).  Returns the pid of a live one, else 0.
 // STRATA_METAL_IGNORE_REPACK=1 starts anyway (your choice).

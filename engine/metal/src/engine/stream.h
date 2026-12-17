@@ -207,7 +207,7 @@ private:
     uint8_t* standalone_region(uint64_t bytes);   // the prompt's buffers as their own allocation, when no region of the arena's slots takes them
 
     int fd_ = -1;
-    // <gguf>.experts (metal/tools/stream_experts.py): each expert's gate, up and down rows together, read with one
+    // <gguf>.experts (strata-prepare stream-experts): each expert's gate, up and down rows together, read with one
     // request (cfd_ >= 0); else the GGUF's three slices.  STRATA_METAL_CONTIG=0: the GGUF always.
     int cfd_ = -1;
     std::vector<uint64_t> coff_;

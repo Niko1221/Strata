@@ -172,15 +172,13 @@ class ExpertsFile(unittest.TestCase):
 
     def run_it(self, free_gb, done=False):
         import tempfile
-        sys.path.insert(0, str(ROOT.parent / "engine" / "metal" / "tools"))
-        import stream_experts
         d = Path(tempfile.mkdtemp())
         native = d / "m.gguf"
         native.write_bytes(b"")
         if done:
             (d / "m.gguf.experts").write_bytes(b"")
             (d / "m.gguf.experts.done").write_text("x")
-        with mock.patch.object(stream_experts, "size_bytes", return_value=40e9), \
+        with mock.patch.object(M.S, "mac_experts_bytes", return_value=40e9), \
                 mock.patch.object(M.S, "free_gb", return_value=free_gb), \
                 mock.patch.object(M.S, "run") as run, mock.patch.object(M.S, "warn") as warn, \
                 mock.patch.object(M.S, "mark") as mark, mock.patch.object(M.S, "say"), mock.patch.object(M.S, "ok"):
@@ -194,7 +192,7 @@ class ExpertsFile(unittest.TestCase):
     def test_written_and_verified_with_room(self):
         run, warn, mark = self.run_it(100)
         self.assertIn("--verify", run.call_args[0][0])
-        self.assertTrue(str(run.call_args[0][0][1]).endswith("stream_experts.py"))
+        self.assertEqual(run.call_args[0][0][1], "stream-experts")
         mark.assert_called_once()
         warn.assert_not_called()
 
@@ -336,10 +334,9 @@ class RepackGuard(unittest.TestCase):
         self.assertEqual(M.engine_pids(lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, "", "")), [])
 
     def test_the_repack_writes_in_bounded_pieces(self):
-        src = (ROOT.parent / "engine" / "metal" / "tools" / "metal_repack.py").read_text(encoding="utf-8")
-        self.assertIn("SYNC_EVERY = 1 << 30", src)                  # flushed every GiB
-        self.assertIn("nocache(o)", src)                            # F_NOCACHE on the output
-        self.assertIn("buffering=0", src)                           # write() is a write
+        src = (ROOT / "crates" / "strata-prepare" / "src" / "metal.rs").read_text(encoding="utf-8")
+        self.assertIn("const SYNC_EVERY: u64 = 1 << 30;", src)     # synced every GiB
+        self.assertIn("fcntl_nocache", src)                         # F_NOCACHE on the output and the shards
         self.assertNotIn("mmap", src)                               # no dirty mapping of the output
 
 
@@ -510,7 +507,7 @@ class ControlMode(unittest.TestCase):
 
 
 class MacAppUnsloth(unittest.TestCase):
-    """Round 0214: the Mac app installs Unsloth's sets as the Terminal's setup_mac does: the shards -> ONE GGUF for the GPU (metal_repack.py --verify, the n-gram table
+    """Round 0214: the Mac app installs Unsloth's sets as the Terminal's setup_mac does: the shards -> ONE GGUF for the GPU (strata-prepare metal-repack --verify, the n-gram table
     left out), the pack from that file, --native the repacked file, --ple-gguf the table's shard, --mmap-experts.  Header-only fixtures (tests/fixtures/unsloth_v31): no
     Mac, no weights; the repack and the pack tools are recorded, not run."""
     setUp = ControlMode.setUp
@@ -536,7 +533,7 @@ class MacAppUnsloth(unittest.TestCase):
     def tool(self, ran):
         def fake(cmd, **kw):
             ran.append([str(x) for x in cmd])
-            if cmd[1].endswith("metal_repack.py"):
+            if cmd[1] == "metal-repack":
                 Path(cmd[cmd.index("--out") + 1]).write_bytes(b"x")
             else:
                 pack = Path(cmd[cmd.index("--out") + 1])
@@ -565,7 +562,7 @@ class MacAppUnsloth(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 self.assertEqual(len(ran), 2, ran)
                 repack, pack = ran
-                self.assertTrue(repack[1].endswith("metal_repack.py"))
+                self.assertEqual(repack[1], "metal-repack")
                 self.assertEqual(repack[repack.index("--shard1") + 1], str(files[0]))
                 self.assertEqual(repack[repack.index("--out") + 1], str(shutil_native))
                 self.assertIn("--verify", repack)
@@ -628,16 +625,13 @@ class MacAppUnsloth(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 self.install("UD-Q3_K_XL")
 
-    def test_the_bundle_carries_the_repack_tools(self):
+    def test_the_repack_tools_are_commands_of_the_bundled_program(self):
         sys.path.insert(0, str(ROOT.parent / "tools" / "packaging"))
         import package_terminal as pt
-        self.assertEqual(pt.INSTALLER_METAL_TOOLS, ("metal_repack", "stream_experts"))
-        for n in pt.INSTALLER_METAL_TOOLS:
-            self.assertTrue((ROOT.parent / "engine" / "metal" / "tools" / f"{n}.py").is_file())
         with tempfile.TemporaryDirectory() as t:
             out = pt.add_installer(Path(t))
-            self.assertIn("metal/tools/metal_repack.py", out["files"])
-            self.assertTrue((Path(t) / "metal" / "tools" / "stream_experts.py").is_file())
+            self.assertFalse([f for f in out["files"] if f.startswith("metal/")])          # no engine-side script: bin/strata-prepare does it
+        self.assertEqual(setup.prepare_command("metal-repack")[1:], ["metal-repack"])
 
 
 class UpdateFlow(unittest.TestCase):
@@ -714,27 +708,6 @@ class Source(unittest.TestCase):
         self.assertEqual(os.environ.get("STRATA_SOURCE"), "modelscope")
         self.assertFalse([w for w in warnings if "--source" in w],
                          f"--source was not used: {warnings}")
-
-
-class RepackTypeSizes(unittest.TestCase):
-    """#5167: metal_repack.py's TYPE_SIZE (bytes per block, values per block) knows every type a Mac pack can carry,
-    and agrees with the Terminal's GGUF reader (tools/gguf_reader.py); a type missing from it stops a repack with a KeyError."""
-
-    def test_sizes_match_the_reader(self):
-        sys.path.insert(0, str(ROOT.parent / "engine" / "metal" / "tools"))
-        sys.path.insert(0, str(ROOT / "tools"))
-        import gguf_reader
-        import metal_repack
-        for type_id, (nbytes, nvals) in metal_repack.TYPE_SIZE.items():
-            name = gguf_reader.GGML_TYPES.get(type_id)
-            if name in gguf_reader.BLOCK_GEOMETRY:
-                self.assertEqual(gguf_reader.BLOCK_GEOMETRY[name], (nvals, nbytes), f"type {type_id} ({name})")
-
-    def test_trellis_types_are_known(self):
-        sys.path.insert(0, str(ROOT.parent / "engine" / "metal" / "tools"))
-        import metal_repack
-        for type_id in (143, 144, 145, 146):   # PTQ1_0, TQ2_T, TQK6, TQK7 (agentionai's Gyro trellis blocks)
-            self.assertIn(type_id, metal_repack.TYPE_SIZE)
 
 
 if __name__ == "__main__":

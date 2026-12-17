@@ -92,8 +92,8 @@ import download_source          # noqa: E402  tools/download_source.py: the Down
 
 def engine_src() -> Path:
     """The engine's sources: ../engine in a source checkout (0.2.16 layout); ROOT itself in a tree that has them there (an
-    older checkout, a test's tree) or has none (an installed Terminal keeps its few engine-side files, metal/tools and
-    third_party/strata-gguf-py, in ROOT).  A function, like home(): ROOT is the one thing a caller can point elsewhere."""
+    older checkout, a test's tree) or has none (an installed Terminal keeps its engine-side files, third_party/strata-gguf-py,
+    in ROOT).  A function, like home(): ROOT is the one thing a caller can point elsewhere."""
     if (ROOT / "CMakeLists.txt").is_file() or not (ROOT.parent / "engine" / "CMakeLists.txt").is_file():
         return ROOT
     return ROOT.parent / "engine"
@@ -1225,7 +1225,7 @@ def run(cmd, cwd=None, env=None, check=True, quiet=False):
         hy4_tok = len(argv) >= 2 and Path(argv[0]).name.lower() in ("strata-hy4", "strata-hy4.exe", "strata-inkling", "strata-inkling.exe", "strata-ling32", "strata-ling32.exe") and argv[1] == "--export-tokenizer"
         prepare = os.path.normcase(argv[0]) == os.path.normcase(str(native_helpers.program("prepare")))
         if not hy4_tok and not prepare and (len(argv) < 2 or os.path.normcase(argv[0]) != os.path.normcase(sys.executable) or argv[1] == "-m" or
-                Path(argv[1]).resolve().parent not in ((ROOT / "tools").resolve(), (engine_src() / "metal" / "tools").resolve())):
+                Path(argv[1]).resolve().parent != (ROOT / "tools").resolve()):
             raise acquisition.AcquisitionRefused("the desktop app's installer only runs its bundled preparation tools; "
                                                  + " ".join(argv[:2]))
     say("  > " + " ".join(str(c) for c in cmd))
@@ -13507,20 +13507,16 @@ MAC_PREPARE_LOCK = ".preparing.lock"        # beside the repacked file, holds se
 MAC_EXPERTS_MARGIN_GB = 10.0                # what stays free on the disk after the experts' streaming copy (metal/setup_mac.py EXPERTS_MARGIN_GB)
 
 
-def mac_tools_dir() -> Path:
-    """metal/tools: metal_repack.py (many Unsloth shards -> one GGUF for the GPU) and stream_experts.py.  They ship in the installer's bundle (ROOT/metal/tools, where engine_src() is ROOT)
-    and live in engine/metal/tools in a source checkout: engine_src() names both, and it is the folder run()'s app-mode allow-list accepts, so the two cannot disagree."""
-    return Path(engine_src(), "metal", "tools")
-
-
 def mac_ple_shard(files: list) -> Path:
     """The shard that holds the n-gram table (per_layer_token_embd): the repacked file leaves it out and the engine reads it from there (--ple-gguf)."""
-    sys.path.insert(0, str(mac_tools_dir()))
-    import metal_repack as R
+    from strata_control import gguf_preflight
+    from strata_control.profiles import ProfileError
     for f in files:
-        rd = R.Reader(f)
-        rd.f.close()
-        if any(t["name"] == R.PLE for t in rd.tensors):
+        try:
+            names = gguf_preflight.header_identity(Path(f))["tensor_names"]
+        except ProfileError as e:
+            fail(f"{Path(f).name} cannot be read: {e}")
+        if "per_layer_token_embd.weight" in names:
             return f
     fail(f"no shard of {files[0].name} holds the n-gram table (per_layer_token_embd)")
 
@@ -13537,16 +13533,23 @@ def mac_engine_pids() -> list[int]:
     return [int(x) for x in out.split() if x.isdigit() and int(x) != os.getpid()]
 
 
+def mac_experts_bytes(native: Path) -> int:
+    """The size the experts' streaming copy of `native` will have (strata-prepare stream-experts --size, which writes nothing)."""
+    r = subprocess.run(prepare_command("stream-experts", "--gguf", str(native), "--size"), capture_output=True, text=True, errors="replace",
+                       stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if r.returncode != 0 or not r.stdout.strip().isdigit():
+        fail(f"the experts' streaming copy of {native.name} cannot be planned: {r.stderr.strip() or 'no size'}")
+    return int(r.stdout)
+
+
 def mac_experts_file(native: Path) -> None:
-    """A streaming Mac: <model>.experts beside the GPU's GGUF (metal/tools/stream_experts.py), written only when the disk has room (metal/setup_mac.py experts_file)."""
+    """A streaming Mac: <model>.experts beside the GPU's GGUF (strata-prepare stream-experts), written only when the disk has room (metal/setup_mac.py experts_file)."""
     from strata_control import mac_fit as MF
     out = native.with_name(native.name + ".experts")
     if out.exists() and done(out):
         ok(f"the experts' streaming copy: {out.name}")
         return
-    sys.path.insert(0, str(mac_tools_dir()))
-    import stream_experts as X
-    need = X.size_bytes(native) / 1e9
+    need = mac_experts_bytes(native) / 1e9
     free = free_gb(native.parent)
     if not os.access(native.parent, os.W_OK):
         warn(f"{native.parent} cannot be written: the experts' streaming copy ({need:.0f} GB) is not written; the "
@@ -13558,7 +13561,7 @@ def mac_experts_file(native: Path) -> None:
              f"slower). Free some space and run ./setup.sh --setup again to add it")
         return
     say(f"  Writing the experts in SSD-read order (one time, {need:.0f} GB; each expert is read with one request) ...")
-    run([sys.executable, str(mac_tools_dir() / "stream_experts.py"), "--gguf", str(native), "--verify"])
+    run(prepare_command("stream-experts", "--gguf", str(native), "--verify"))
     mark(out)
     ok(f"the experts' streaming copy: {out.name}")
 
@@ -13577,12 +13580,12 @@ def mac_prepare_lock(native: Path) -> Path:
 
 
 def mac_repack(files: list, model: str, native: Path) -> None:
-    """Unsloth's many-shard set as ONE GGUF for the GPU (metal/tools/metal_repack.py --verify: every tensor hashed against its shard; the n-gram table stays
+    """Unsloth's many-shard set as ONE GGUF for the GPU (strata-prepare metal-repack --verify: every tensor hashed against its shard; the n-gram table stays
     in its shard); the same step as metal/setup_mac.py."""
     from strata_control import mac_fit as MF
     say(f"  Writing the model's experts and weights into one file for the GPU (one time, "
         f"{MF.MAC_MODELS[model]['shard1_gb']:.0f} GB) ...")
-    run([sys.executable, str(mac_tools_dir() / "metal_repack.py"), "--shard1", str(files[0]), "--out", str(native), "--verify"])
+    run(prepare_command("metal-repack", "--shard1", str(files[0]), "--out", str(native), "--verify"))
     mark(native)
 
 
