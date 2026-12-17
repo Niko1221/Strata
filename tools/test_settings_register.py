@@ -65,6 +65,17 @@ class SettingsRegister(unittest.TestCase):
         bad = [e["name"] for e in self.entries if e.get("status") == "retired" and not e.get("retired_in")]
         self.assertEqual(bad, [], "retired entries need retired_in: " + ", ".join(bad))
 
+    def test_the_kqp_parallel_switches_are_labelled_experimental(self):
+        # 0.2.34: a draining-batch drafter-graph crash (stale MtpDrafter prefill graph-exec handle) can stop the engine when many parallel chats finish together; fix planned (0.2.35)
+        label = "experimental: can stop the engine when many parallel chats finish together (fix planned)"
+        names = ("STRATA_KQP_PARALLEL", "STRATA_KQP_PARALLEL_EXACT", "STRATA_KQP_R9700", "STRATA_KQP_R9700_EXACT")
+        found = {e["name"]: e for e in _register() if e["name"] in names}
+        self.assertEqual(sorted(found), sorted(names))
+        for name, entry in found.items():
+            self.assertTrue(str(entry.get("note", "")).startswith(label), name)
+        self.assertEqual(found["STRATA_KQP_R9700"]["status"], "opt-in")                     # opt-in still works; the Control's default is dormant
+        self.assertEqual(found["STRATA_KQP_R9700_EXACT"]["status"], "opt-in")
+
     def test_green_context_numbers(self):
         reads, _ = sr.scan_engine()
         for name, default in (("STRATA_GREEN_PREFILL_SMS", "0"), ("STRATA_GREEN_PREFILL_MIN_TOKENS", "512")):
