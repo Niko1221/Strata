@@ -74,6 +74,11 @@ class SettingsRegister(unittest.TestCase):
         self.assertEqual(sorted(found), sorted(names))
         for name, entry in found.items():
             self.assertTrue(str(entry.get("note", "")).startswith(fixed), name)
+        strata = "turning it on yourself for a Compact / Balanced / Ultra tier can stop the engine when parallel chats start"     # the Q4S drafter exit (FIX-GRAPH, 2026-12-17)
+        nvidia = {e["name"]: e for e in _register() if e["name"] in ("STRATA_KQP_PARALLEL", "STRATA_KQP_CUDA")}
+        for name, entry in nvidia.items():
+            self.assertIn(strata, str(entry.get("note", "")), name)
+            self.assertIn("K-quant GGUF tiers", str(entry.get("note", "")), name)
         self.assertEqual(found["STRATA_KQP_R9700"]["status"], "rollback")                   # X5: the Control's default is on (kqp_fix packages); =0 turns it off
         self.assertEqual(found["STRATA_KQP_R9700_EXACT"]["status"], "rollback")
 

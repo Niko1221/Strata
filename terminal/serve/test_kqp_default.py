@@ -175,8 +175,10 @@ class TestNvidia(CleanEnv):
             for card, cap in ((RTX3090, 32), (RTX4090, 32), (RTX3060, 32), (A6000, 64), (RTX5090, 64)):
                 d = decide(cfg_cuda(parallel=n), cards=[card])
                 self.assertEqual((d.env, d.slot_cap), (kqp, cap), (n, card["name"]))
-            for model in ("qwen4-35b-a3b-compact", "qwen4-35b-a3b-balanced", "qwen4-35b-a3b-ultra", "qwen4-35b-a3b-ud-q4_k_xl"):
+            for model in ("qwen4-35b-a3b-ud-q4_k_xl", "qwen4-35b-a3b-gsq-rco-iq3_s"):
                 self.assertEqual(decide(cfg_cuda(parallel=n, model_name=model), cards=[RTX3090]).env, kqp, (n, model))
+            for model in ("qwen4-35b-a3b-compact", "qwen4-35b-a3b-balanced", "qwen4-35b-a3b-ultra"):          # never a .strata tier (the Q4S drafter exits at the first parallel admission)
+                self.assertIsNone(decide(cfg_cuda(parallel=n, model_name=model), cards=[RTX3090]), (n, model))
         for args in (["--batch", "2"], ["--parallel", "16"], ["--slots", "64"], ["--batch", "1"]):
             self.assertEqual(decide(cfg_cuda(parallel=1, args=args), cards=[RTX3090]).env, kqp, args)
         self.assertFalse(kd.SINGLE_ONLY["nvidia"])
@@ -566,7 +568,7 @@ class TestR9700(CleanEnv):
             self.assertIsNone(decide(self.cfg(), env, cards=[R9700], window=64), env)
 
     def test_the_tier_list_is_one_constant(self):
-        self.assertEqual(kd.STRATA_TIERS_ON, {"nvidia": ("Compact", "Balanced", "Ultra"), "b70": (), "r9700": ()})      # X5: NVIDIA runs the .strata tiers with KQP
+        self.assertEqual(kd.STRATA_TIERS_ON, {"nvidia": (), "b70": (), "r9700": ()})      # never a .strata tier (the Q4S drafter exits at the first parallel admission)
         with mock.patch.object(kd, "STRATA_TIERS_ON", {**kd.STRATA_TIERS_ON, "r9700": ("Compact",)}):
             self.assertIsNotNone(decide(self.cfg(model="qwen4-35b-a3b-compact"), cards=[R9700], window=64))
             self.assertIsNone(decide(self.cfg(model="qwen4-35b-a3b-ultra"), cards=[R9700], window=64))
@@ -576,8 +578,8 @@ class TestR9700(CleanEnv):
 
 
 class TestTiers(CleanEnv):
-    """KQP for the K-quant GGUF tiers everywhere; the .strata tiers (Compact / Balanced / Ultra) on NVIDIA only (X5: KQP on + the lookup 12 is the W=128 arm with the 0.2.33 numbers),
-    and a single NVIDIA chat on one gets the lookup 12 whenever the lookup conditions hold, with or without KQP."""
+    """KQP for the K-quant GGUF tiers only; never a .strata tier (Compact / Balanced / Ultra: KQP on with their Q4S draft layer exits at the first parallel admission, FIX-GRAPH
+    2026-12-17), on any family; a single NVIDIA chat on one gets the lookup 12 whenever the lookup conditions hold, without KQP."""
     KQP = {"STRATA_KQP_PARALLEL": "1", "STRATA_KQP_CUDA": "1"}
     ON = ["--lookup-max-t", "12"]
     STRATA = ("Compact", "Balanced", "Ultra")
@@ -590,17 +592,42 @@ class TestTiers(CleanEnv):
         with pc(list(cards), window), contextlib.redirect_stdout(io.StringIO()):
             return kd.lookup_args(cfg, list(args), {} if env is None else env, window=window, announce=False)
 
-    def test_strata_tiers_single_chat_kqp_and_lookup_12_on_nvidia(self):
-        self.assertEqual(set(kd.STRATA_TIERS_ON["nvidia"]), set(qwen4_family.BUILDS))
+    def test_strata_tiers_never_get_kqp_on_any_class_or_count(self):
+        # the required rule (coordinator, 2026-12-17): every .strata tier x single / parallel x every NVIDIA class -> no KQP env; a single chat keeps the lookup 12
+        self.assertEqual(set(self.STRATA), set(qwen4_family.BUILDS))
+        rtx3070 = {"arch": "sm_86", "mib": 8192, "name": "NVIDIA GeForce RTX 3070"}
+        for tier in self.STRATA:
+            for n in (1, None, 2, 8, 16, 32, 64):
+                cfg = self.cfg("qwen4-35b-a3b-" + tier.lower(), parallel=n)
+                for card in (RTX3060, rtx3070, RTX3090, A6000, RTX4090, RTX5090):
+                    self.assertIsNone(decide(cfg, {}, cards=[card], window=128), (tier, n, card["name"]))
+                    env = {}
+                    with pc([card]), contextlib.redirect_stdout(io.StringIO()):
+                        kd.with_kqp_default_env(cfg, cfg["args"], env)
+                        self.assertFalse(kd.parallel_on(cfg, None, {}), (tier, n, card["name"]))
+                        child = server.child_env(cfg)
+                    self.assertEqual(env, {}, (tier, n, card["name"]))
+                    self.assertNotIn("STRATA_KQP_PARALLEL", child, (tier, n, card["name"]))
+                    self.assertNotIn("STRATA_KQP_CUDA", child, (tier, n, card["name"]))
+                    self.assertEqual(self.look(cfg, cards=(card,)), self.ON if (n or 1) == 1 else [], (tier, n, card["name"]))
+            for backend, card in (("hip", R9700), ("sycl", B70)):                         # R9700 and B70 stay GGUF-only too
+                with mock.patch.object(kd, "on_windows", return_value=True):
+                    for n in (1, 2, 16):
+                        self.assertIsNone(decide(self.cfg("qwen4-35b-a3b-" + tier.lower(), parallel=n, backend=backend), {}, cards=[card], window=128), (tier, backend, n))
+        with mock.patch.object(kd, "on_windows", return_value=True):
+            self.assertEqual(decide(self.cfg(self.GGUF[0], parallel=16, backend="hip"), {}, cards=[R9700], window=64).env, {"STRATA_KQP_R9700": "1", "STRATA_KQP_R9700_EXACT": "1"})
+            self.assertEqual(decide(self.cfg(self.GGUF[0], parallel=1, backend="sycl"), {}, cards=[B70], window=128).env, {"STRATA_KQP_B70": "1"})
+
+    def test_strata_tiers_single_chat_lookup_12_without_kqp(self):
         for tier in self.STRATA:
             cfg = self.cfg("qwen4-35b-a3b-" + tier.lower())
             for card in (RTX3090, RTX5090, A6000):
-                self.assertEqual(decide(cfg, {}, cards=[card], window=128).env, self.KQP, (tier, card["name"]))
+                self.assertIsNone(decide(cfg, {}, cards=[card], window=128), (tier, card["name"]))
             self.assertEqual(self.look(cfg), self.ON, tier)
             env = {}
             with pc([RTX3090]), contextlib.redirect_stdout(io.StringIO()):
                 kd.with_kqp_default_env(cfg, cfg["args"], env)
-            self.assertEqual(env, self.KQP, tier)
+            self.assertEqual(env, {}, tier)
             self.assertEqual(self.look(cfg, cards=(RTX5090,)), self.ON, tier)
             for fix in (None, 0):                                                        # an unmarked package (X, X4's unfixed W=128 test builds): no KQP, the 12 as before
                 self.assertIsNone(decide(cfg, {}, cards=[RTX3090], window=128, fix=fix), (tier, fix))
@@ -609,10 +636,10 @@ class TestTiers(CleanEnv):
             self.assertEqual(self.look(cfg, env={"STRATA_SM120_PERF": "1"}, cards=(RTX5090,)), self.ON, tier)     # the lookup does not depend on the KQP default
             self.assertEqual(self.look(cfg, env={"STRATA_KQP_PARALLEL": "1"}), self.ON, tier)                       # a person's own KQP name is theirs: the flag is a separate thing
 
-    def test_strata_tiers_at_parallel_3_kqp_no_lookup(self):
+    def test_strata_tiers_at_parallel_3_no_kqp_no_lookup(self):
         for tier in self.STRATA:
             cfg = self.cfg("qwen4-35b-a3b-" + tier.lower(), parallel=3)
-            self.assertEqual(decide(cfg, {}, cards=[RTX3090], window=128).env, self.KQP, tier)
+            self.assertIsNone(decide(cfg, {}, cards=[RTX3090], window=128), tier)
             self.assertIsNone(decide(cfg, {}, cards=[RTX3090], window=128, fix=None), tier)
             self.assertEqual(self.look(cfg), [], tier)                                    # a batch: no lookup flag
             self.assertEqual(self.look(cfg, args=("--kv", "int8", "--spec", "2", "--batch", "3")), [], tier)
@@ -631,7 +658,7 @@ class TestTiers(CleanEnv):
     def test_main_route_converted_tier_files_are_strata_tiers_too(self):
         cfg = {**cfg_cuda(parallel=1), "model_name": "my-copy", "args": ["--pack", "x", "--native", "Compact.gguf", "--kv", "int8"]}
         self.assertEqual(kd.tier_kind(cfg, None), "strata")
-        self.assertEqual(decide(cfg, {}, cards=[RTX3090], window=128).env, self.KQP)
+        self.assertIsNone(decide(cfg, {}, cards=[RTX3090], window=128))
         self.assertEqual(self.look(cfg, args=("--native", "Compact.gguf", "--kv", "int8", "--spec", "2")), self.ON)
 
     def test_gguf_tiers_single_chat_kqp_and_lookup(self):
@@ -773,28 +800,37 @@ class TestX5Marker(CleanEnv):
     def test_x5_w128_with_the_key_is_on_per_the_class_table(self):
         fixed = self.package(build={"version": "0.1.85", "verify_max_t": 128, "kqp_fix": 1})
         for card in (RTX3090, RTX5090, A6000, RTX4090, RTX3060):
-            for model in ("qwen4-35b-a3b-gsq-rco-q4_k_s", "qwen4-35b-a3b-compact", "qwen4-35b-a3b-balanced", "qwen4-35b-a3b-ultra"):
+            for model in ("qwen4-35b-a3b-gsq-rco-q4_k_s", "qwen4-35b-a3b-ud-q4_k_xl"):
                 d = self.on(cfg_cuda(exe=fixed, model_name=model), [card])
                 self.assertEqual(d.env, {"STRATA_KQP_PARALLEL": "1", "STRATA_KQP_CUDA": "1"}, (card["name"], model))
+            for model in ("qwen4-35b-a3b-compact", "qwen4-35b-a3b-balanced", "qwen4-35b-a3b-ultra"):                # never a .strata tier
+                self.assertIsNone(self.on(cfg_cuda(exe=fixed, model_name=model), [card]), (card["name"], model))
         with mock.patch.object(kd, "NV_KQP_DEFAULT_ON", {**kd.NV_KQP_DEFAULT_ON, "sm_89": False}):
             self.assertIsNone(self.on(cfg_cuda(exe=fixed), [RTX4090]))
             self.assertIsNotNone(self.on(cfg_cuda(exe=fixed), [RTX3090]))
         self.assertEqual(self.on(cfg_cuda(exe=fixed, parallel=4), [RTX3090]).env, {"STRATA_KQP_PARALLEL": "1", "STRATA_KQP_CUDA": "1"})   # parallel starts too (X5)
-        self.assertEqual(self.on(cfg_cuda(exe=fixed, parallel=48, model_name="qwen4-35b-a3b-compact"), [RTX3090]).slot_cap, 32)
+        self.assertEqual(self.on(cfg_cuda(exe=fixed, parallel=48), [RTX3090]).slot_cap, 32)
+        self.assertIsNone(self.on(cfg_cuda(exe=fixed, parallel=16, model_name="qwen4-35b-a3b-compact"), [RTX3090]))   # Compact --batch 16: the FIX-GRAPH exit case
         self.assertIsNone(self.on(cfg_cuda(exe=self.package(build={"verify_max_t": 8, "kqp_fix": 1})), [RTX3090]))   # the X W=8 packages: below the rule
 
-    def test_compact_single_chat_on_a_marked_w128_package_gets_kqp_and_the_12(self):
-        # RC-0234's X5 check, through the real package reading: marked -> KQP_PARALLEL + KQP_CUDA + --lookup-max-t 12; the same package without the key -> the 12 only
+    def test_compact_single_chat_on_a_marked_w128_package_gets_the_12_without_kqp(self):
+        # RC-0234's X5 check, through the real package reading: a .strata tier never gets KQP (the Q4S drafter exits at the first parallel admission); marked or not -> the 12 only;
+        # a GGUF tier on the marked package -> KQP_PARALLEL + KQP_CUDA + the 12
         cfg_of = lambda exe: cfg_cuda(exe=exe, model_name="qwen4-35b-a3b-compact", parallel=1, args=["--model", "Qwen4-35B-A3B-Compact.strata", "--kv", "int8"])
         args = ["--model", "Qwen4-35B-A3B-Compact.strata", "--kv", "int8", "--spec", "2"]
         marked = cfg_of(self.package(build={"version": "0.1.85", "verify_max_t": 128, "kqp_fix": 1}))
         unmarked = cfg_of(self.package(build={"version": "0.1.84", "verify_max_t": 128}))
+        gguf = cfg_cuda(exe=marked["exe"], parallel=1)
         for card in (RTX3090, RTX4090, RTX5090):
             with engine_has_only_kqp(True), contextlib.redirect_stdout(io.StringIO()):
                 env = {}
                 kd.with_kqp_default_env(marked, args, env, cards=[card])
-                self.assertEqual(env, {"STRATA_KQP_PARALLEL": "1", "STRATA_KQP_CUDA": "1"}, card["name"])
+                self.assertEqual(env, {}, card["name"])
                 self.assertEqual(kd.lookup_args(marked, args, {}, cards=[card], announce=False), ["--lookup-max-t", "12"], card["name"])
+                env = {}
+                kd.with_kqp_default_env(gguf, ["--kv", "int8", "--spec", "2"], env, cards=[card])
+                self.assertEqual(env, {"STRATA_KQP_PARALLEL": "1", "STRATA_KQP_CUDA": "1"}, card["name"])
+                self.assertEqual(kd.lookup_args(gguf, ["--kv", "int8", "--spec", "2"], {}, cards=[card], announce=False), ["--lookup-max-t", "12"], card["name"])
                 env = {}
                 kd.with_kqp_default_env(unmarked, args, env, cards=[card])
                 self.assertEqual(env, {}, card["name"])
@@ -841,7 +877,7 @@ class TestNvClasses(CleanEnv):
     def test_a_class_off_has_no_kqp_and_keeps_the_lookup_12(self):
         for arch, card, other in (("sm_89", RTX4090, RTX3090), ("sm_86", RTX3060, RTX5090), ("sm_120", RTX5090, RTX4090)):
             with mock.patch.object(kd, "NV_KQP_DEFAULT_ON", {**kd.NV_KQP_DEFAULT_ON, arch: False}):
-                for model in ("qwen4-35b-a3b-gsq-rco-q4_k_s", "qwen4-35b-a3b-compact"):
+                for model in ("qwen4-35b-a3b-gsq-rco-q4_k_s", "qwen4-35b-a3b-ud-q4_k_xl"):
                     cfg = cfg_for("cuda", model)
                     self.assertIsNone(decide(cfg, cards=[card]), (arch, model))
                     env = {}
