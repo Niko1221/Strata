@@ -254,16 +254,18 @@ class FitHintsFollowTheRoute(unittest.TestCase):
         self.assertEqual([r["mode"] for r in rows], [FIT.mode_of(r["build"], 12.0, 32.0, r["ple"], backend="cuda", on_main=True) for r in rows])
 
     def test_the_amd_auto_plain_rule_is_per_class_on_the_main_route(self):
-        """0.2.34: the AMD 'Auto plain' rule for a tier that spills (HIP_SPILL_PLAIN) is off for the RX 6000 class (measured on the main route: faster, the same answers) and stays elsewhere until measured
+        """0.2.34: the AMD 'Auto plain' rule for a tier that spills (HIP_SPILL_PLAIN) is off for the RX 6000 class (measured on the main route: faster, the same answers) and for the
+        RDNA3 class (RX 7900 XT Balanced: faster, golden equal to plain; owner 2026-12-17: quality is the gate), and stays for RDNA4 until measured
         (tests/terminal/test_qwen4_hip_spill_plain.py)."""
         self.assertTrue(FIT.HIP_SPILL_PLAIN)
-        self.assertIsNone(FIT.mtp_auto_off_build("Compact", 12.0, "hip", archs=["gfx1031"]))
-        for archs in (["gfx1100"], ["gfx1201"], ["gfx1031", "gfx1100"], []):
+        for archs in (["gfx1031"], ["gfx1100"], ["gfx1101"], ["gfx1102"], ["gfx1031", "gfx1100"]):
+            self.assertIsNone(FIT.mtp_auto_off_build("Compact", 12.0, "hip", archs=archs), archs)
+        for archs in (["gfx1201"], ["gfx1200"], ["gfx1100", "gfx1201"], []):
             self.assertEqual(FIT.mtp_auto_off_build("Compact", 12.0, "hip", archs=archs), FIT.HIP_SPILL_PLAIN_WHY, archs)
-        self.assertIsNone(FIT.mtp_auto_off_build("Compact", 48.0, "hip", archs=["gfx1100"]))
-        self.assertIsNone(FIT.mtp_auto_off_build("Compact", None, "hip", archs=["gfx1100"]))
+        self.assertIsNone(FIT.mtp_auto_off_build("Compact", 48.0, "hip", archs=["gfx1201"]))
+        self.assertIsNone(FIT.mtp_auto_off_build("Compact", None, "hip", archs=["gfx1201"]))
         with mock.patch.object(FIT, "HIP_SPILL_PLAIN", False):
-            self.assertIsNone(FIT.mtp_auto_off_build("Compact", 12.0, "hip", archs=["gfx1100"]))
+            self.assertIsNone(FIT.mtp_auto_off_build("Compact", 12.0, "hip", archs=["gfx1201"]))
 
 
 class EngineDeclares(unittest.TestCase):
