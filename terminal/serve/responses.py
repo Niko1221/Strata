@@ -25,9 +25,11 @@ Based on #630 by CC-David-CC (the item/event assembler, namespace tools, call_id
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
 import copy
 import json
 import re
+import threading
 import time
 import uuid
 
@@ -552,10 +554,30 @@ def thread_title_events(req: dict, model: str):
 # client_metadata["x-codex-turn-metadata"] (a JSON string, Codex 0.140 and later): `request_kind` and the
 # conversation's `session_id` and `thread_id` (a sub-agent shares its parent's session, not its thread; a fork gets
 # its own).  `prompt_cache_key` is not used: it groups requests for caching, and Codex gives sub-agents and ephemeral
-# forks their parent's.  A request without that metadata is rendered as sent and changes nothing.  One entry, replaced
-# by each prompt of a Codex conversation: nothing grows, and a compaction of any other conversation finds a different
-# (session_id, thread_id) and renders its request as sent.  Lost (a restart): the prompt is read again, as without it.
-_kept_prompt_tools = (None, None)                    # ((session_id, thread_id), its prompt's tools as JSON or None)
+# forks their parent's.  A request without that metadata is rendered as sent and changes nothing.  Up to
+# _KEPT_PROMPT_TOOLS_MAX conversations (and _KEPT_PROMPT_TOOLS_MAX_BYTES total serialized JSON) are kept in a
+# thread-safe LRU keyed by (session_id, thread_id), so parallel Codex sessions (--parallel >= 2) do not evict each
+# other's compaction tools while memory stays strictly bounded and any unknown conversation renders as sent.  Lost
+# (a restart): the prompt is read again, as without it.
+_KEPT_PROMPT_TOOLS_MAX = 64
+_KEPT_PROMPT_TOOLS_MAX_BYTES = 16 * 1024 * 1024
+_kept_prompt_tools = (None, None)                    # latest ((session_id, thread_id), its prompt's tools as JSON or None)
+_kept_prompt_tools_lru: OrderedDict[tuple[str, str], str | None] = OrderedDict()
+_kept_prompt_tools_bytes = 0
+_kept_prompt_tools_lock = threading.Lock()
+
+
+def _kept_entry_bytes(kept: str | None) -> int:
+    return len(kept.encode("utf-8")) if kept is not None else 0
+
+
+def _reset_kept_prompt_tools():
+    """Clear the cached compaction prompt tools across all conversations (used by tests)."""
+    global _kept_prompt_tools, _kept_prompt_tools_bytes
+    with _kept_prompt_tools_lock:
+        _kept_prompt_tools_lru.clear()
+        _kept_prompt_tools_bytes = 0
+        _kept_prompt_tools = (None, None)
 
 
 def _codex_turn(req: dict):
@@ -576,8 +598,14 @@ def prompt_tools(req: dict, tools):
     """-> the tools the prompt is rendered with: request_tools' `tools`, or for a Codex compaction request without
     tools the ones its own conversation's last prompt was rendered with (so its prompt starts as that one did)."""
     kind, conversation = _codex_turn(req)
-    owner, kept = _kept_prompt_tools
-    if kind != "compaction" or conversation is None or owner != conversation or kept is None or req.get("tools"):
+    if kind != "compaction" or conversation is None or req.get("tools"):
+        return tools
+    with _kept_prompt_tools_lock:
+        if conversation not in _kept_prompt_tools_lru:
+            return tools
+        kept = _kept_prompt_tools_lru[conversation]
+        _kept_prompt_tools_lru.move_to_end(conversation)
+    if kept is None:
         return tools
     return json.loads(kept)                          # a fresh copy: the kept one is nobody's to change
 
@@ -586,12 +614,26 @@ def prompt_made(req: dict, tools):
     """The prompt of `req` was rendered with `tools` and goes to the engine: a Codex request that is not a compaction
     leaves its conversation and those tools for that conversation's compaction. A thread-title turn is another
     session Codex sends beside the real one, and it does not replace this entry."""
-    global _kept_prompt_tools
+    global _kept_prompt_tools, _kept_prompt_tools_bytes
     if (_turn_body(req) or {}).get("thread_source") == "thread_title":
         return
     kind, conversation = _codex_turn(req)
     if conversation is not None and kind != "compaction":
-        _kept_prompt_tools = (conversation, json.dumps(tools) if tools else None)
+        kept = json.dumps(tools) if tools else None
+        entry_bytes = _kept_entry_bytes(kept)
+        with _kept_prompt_tools_lock:
+            prev = _kept_prompt_tools_lru.pop(conversation, None)
+            _kept_prompt_tools_bytes -= _kept_entry_bytes(prev)
+            if entry_bytes > _KEPT_PROMPT_TOOLS_MAX_BYTES:
+                _kept_prompt_tools = (conversation, None)
+                return
+            _kept_prompt_tools_lru[conversation] = kept
+            _kept_prompt_tools_bytes += entry_bytes
+            while (len(_kept_prompt_tools_lru) > _KEPT_PROMPT_TOOLS_MAX or
+                   _kept_prompt_tools_bytes > _KEPT_PROMPT_TOOLS_MAX_BYTES):
+                _, evicted = _kept_prompt_tools_lru.popitem(last=False)
+                _kept_prompt_tools_bytes -= _kept_entry_bytes(evicted)
+            _kept_prompt_tools = (conversation, kept)
 
 
 def text_format(req: dict):

@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -257,7 +258,7 @@ def tools_of(req):
 
 class CodexCompaction(unittest.TestCase):
     def setUp(self):
-        responses._kept_prompt_tools = (None, None)
+        responses._reset_kept_prompt_tools()
 
     def test_a_compaction_prompt_starts_as_its_conversations_last_prompt(self):
         turn = codex_request("turn", tools=TOOLS)
@@ -273,17 +274,21 @@ class CodexCompaction(unittest.TestCase):
         self.assertEqual(tools_of(req)[1], request_tools(turn)[0])   # a compaction leaves the entry as it was
 
     def test_another_conversation_never_gets_these_tools(self):
-        tools_of(codex_request("turn", A, TOOLS))
+        a = tools_of(codex_request("turn", A, TOOLS))[1]
         b = tools_of(codex_request("turn", B, OTHER_TOOLS))[1]
-        self.assertIsNone(tools_of(codex_request("compaction", A))[1])    # one entry, B's: A reads again
+        self.assertEqual(tools_of(codex_request("compaction", A))[1], a)  # parallel conversations keep their own tools
         self.assertEqual(tools_of(codex_request("compaction", B))[1], b)
         for other in (("019a-b", "019a-sub"),            # a sub-agent: the root's session, its own thread
                       ("019a-fork", "019a-fork")):        # a fork, or an ephemeral fork (same prompt_cache_key)
             self.assertIsNone(tools_of(codex_request("compaction", other))[1])
-        self.assertEqual(tools_of(codex_request("compaction", B))[1], b)  # and they changed nothing
-        tools_of(codex_request("turn", A, TOOLS))
-        self.assertIsNone(tools_of(codex_request("compaction", B))[1])    # A's turn came last: B reads again
-        self.assertEqual(tools_of(codex_request("compaction", A))[1], request_tools({"tools": TOOLS})[0])
+        self.assertEqual(tools_of(codex_request("compaction", A))[1], a)  # and they changed nothing
+        self.assertEqual(tools_of(codex_request("compaction", B))[1], b)
+        tools_of(codex_request("turn", A, OTHER_TOOLS))
+        self.assertEqual(tools_of(codex_request("compaction", A))[1], b)  # A updated its own tools ...
+        self.assertEqual(tools_of(codex_request("compaction", B))[1], b)  # ... without disturbing B
+        tools_of(codex_request("turn", A))
+        self.assertIsNone(tools_of(codex_request("compaction", A))[1])    # A's no-tools turn clears only A's entry
+        self.assertEqual(tools_of(codex_request("compaction", B))[1], b)
 
     def test_requests_that_are_not_a_codex_compaction_are_rendered_as_sent(self):
         tools_of(codex_request("turn", tools=TOOLS))
@@ -350,6 +355,102 @@ class CodexCompaction(unittest.TestCase):
         odd = {"x-codex-turn-metadata": json.dumps({"request_kind": ["compaction"], "session_id": "019a-a",
                                                     "thread_id": "019a-a"})}
         self.assertEqual(tools_of(codex_request("compaction", meta=odd)), (None, None))   # not a compaction: as sent
+
+    def test_compaction_cache_evicts_oldest_beyond_limit(self):
+        limit = responses._KEPT_PROMPT_TOOLS_MAX
+        expected = {}
+        for i in range(limit):
+            conv = (f"019a-lru-{i}", f"019a-lru-{i}")
+            t = [{"type": "function", "name": f"tool_{i}", "description": f"Tool {i}.", "strict": False,
+                  "parameters": {"type": "object", "properties": {}}}]
+            expected[conv] = tools_of(codex_request("turn", conv, t))[1]
+        first = ("019a-lru-0", "019a-lru-0")
+        second = ("019a-lru-1", "019a-lru-1")
+        # Touching the oldest entry promotes it so the second-oldest is evicted instead.
+        self.assertEqual(tools_of(codex_request("compaction", first))[1], expected[first])
+        extra = (f"019a-lru-{limit}", f"019a-lru-{limit}")
+        extra_t = [{"type": "function", "name": f"tool_{limit}", "description": "Extra.", "strict": False,
+                    "parameters": {"type": "object", "properties": {}}}]
+        expected[extra] = tools_of(codex_request("turn", extra, extra_t))[1]
+        self.assertEqual(len(responses._kept_prompt_tools_lru), limit)
+        self.assertIsNone(tools_of(codex_request("compaction", second))[1])
+        self.assertEqual(tools_of(codex_request("compaction", first))[1], expected[first])
+        self.assertEqual(tools_of(codex_request("compaction", extra))[1], expected[extra])
+        for i in range(2, limit):
+            conv = (f"019a-lru-{i}", f"019a-lru-{i}")
+            self.assertEqual(tools_of(codex_request("compaction", conv))[1], expected[conv])
+
+    def test_compaction_cache_evicts_oldest_when_byte_budget_exceeded(self):
+        c0 = ("019a-bytes-0", "019a-bytes-0")
+        c1 = ("019a-bytes-1", "019a-bytes-1")
+        c2 = ("019a-bytes-2", "019a-bytes-2")
+        make_tools = lambda i: [{"type": "function", "name": f"btool_{i}", "description": "x" * 120, "strict": False,
+                                 "parameters": {"type": "object", "properties": {}}}]
+        sample_bytes = len(json.dumps(request_tools({"tools": make_tools(0)})[0]).encode("utf-8"))
+        # Budget fits 2 entries, not 3.
+        with mock.patch.object(responses, "_KEPT_PROMPT_TOOLS_MAX_BYTES", sample_bytes * 2 + 16):
+            t0 = tools_of(codex_request("turn", c0, make_tools(0)))[1]
+            t1 = tools_of(codex_request("turn", c1, make_tools(1)))[1]
+            # Touch c0 so c1 becomes the LRU entry before inserting c2.
+            self.assertEqual(tools_of(codex_request("compaction", c0))[1], t0)
+            t2 = tools_of(codex_request("turn", c2, make_tools(2)))[1]
+            self.assertIsNone(tools_of(codex_request("compaction", c1))[1])
+            self.assertEqual(tools_of(codex_request("compaction", c0))[1], t0)
+            self.assertEqual(tools_of(codex_request("compaction", c2))[1], t2)
+            self.assertLessEqual(responses._kept_prompt_tools_bytes, sample_bytes * 2 + 16)
+            self.assertEqual(len(responses._kept_prompt_tools_lru), 2)
+
+    def test_compaction_cache_skips_oversized_entry_without_evicting_others(self):
+        small_a = [{"type": "function", "name": "small_a", "description": "ok", "strict": False,
+                    "parameters": {"type": "object", "properties": {}}}]
+        small_b = [{"type": "function", "name": "small_b", "description": "ok", "strict": False,
+                    "parameters": {"type": "object", "properties": {}}}]
+        huge = [{"type": "function", "name": "huge", "description": "z" * 1024, "strict": False,
+                 "parameters": {"type": "object", "properties": {}}}]
+        c = ("019a-c", "019a-c")
+        small_bytes = len(json.dumps(request_tools({"tools": small_a})[0]).encode("utf-8"))
+        with mock.patch.object(responses, "_KEPT_PROMPT_TOOLS_MAX_BYTES", small_bytes * 3):
+            tools_of(codex_request("turn", A, small_a))
+            want_b = tools_of(codex_request("turn", B, small_b))[1]
+            # Oversized entry for C is skipped without evicting A or B.
+            tools_of(codex_request("turn", c, huge))
+            self.assertIsNone(tools_of(codex_request("compaction", c))[1])
+            self.assertEqual(tools_of(codex_request("compaction", B))[1], want_b)
+            # Oversized update for A drops A's stale entry without evicting B.
+            tools_of(codex_request("turn", A, huge))
+            self.assertIsNone(tools_of(codex_request("compaction", A))[1])
+            self.assertEqual(tools_of(codex_request("compaction", B))[1], want_b)
+            self.assertEqual(responses._kept_prompt_tools_bytes, len(json.dumps(want_b).encode("utf-8")))
+
+    def test_compaction_cache_concurrent_access_preserves_isolation(self):
+        """Concurrent prompt_made/prompt_tools calls across distinct conversations stay consistent and isolated."""
+        n_threads = 8
+        barrier = threading.Barrier(n_threads)
+        errors = []
+
+        def worker(idx):
+            conv = (f"019a-mt-{idx}", f"019a-mt-{idx}")
+            t = [{"type": "function", "name": f"mt_tool_{idx}", "description": f"Thread {idx}.", "strict": False,
+                  "parameters": {"type": "object", "properties": {}}}]
+            want = request_tools({"tools": t})[0]
+            try:
+                barrier.wait(timeout=5.0)
+                for _ in range(100):
+                    prompt_made(codex_request("turn", conv, t), want)
+                    got = prompt_tools(codex_request("compaction", conv), None)
+                    if got != want:
+                        errors.append((idx, got, want))
+                        return
+            except Exception as exc:
+                errors.append((idx, repr(exc)))
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(n_threads)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(timeout=10.0)
+            self.assertFalse(th.is_alive())
+        self.assertEqual(errors, [])
 
 
 class NoLeakedSampler(unittest.TestCase):
@@ -1129,7 +1230,7 @@ class CodexCompactionOverHttp(Server):
 
     def setUp(self):
         super().setUp()
-        responses._kept_prompt_tools = (None, None)
+        responses._reset_kept_prompt_tools()
         self.svc.codex_compaction_cache = True       # opt-in (#924)
         self.parser_tools = []
         run = self.svc.run
