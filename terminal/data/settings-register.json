@@ -38119,9 +38119,9 @@
    "since": null,
    "last_commit": "4b485f2f62",
    "last_date": "2026-12-17",
-   "status": "rollback",
-   "owner": "kqp-take",
-   "note": "On by default (exact) for the K-quant GGUF tiers of Qwen4 on one Intel Arc Pro B70 (bmg-g31, 28 GiB or more) on WINDOWS ONLY, from 0.2.34 X4; the .strata tiers (Compact / Balanced / Ultra) keep it off until measured (no Linux Arc card was available to test: Linux Intel keeps the W=8 SYCL packages and the switch stays off there, also with a package that says verify_max_t 128; serve/kqp_default.py B70_WINDOWS_ONLY). The Control adds it only with a SYCL package that has the wide windows (BUILD.json verify_max_t >= 128), engine 0.1.84 or newer, and none of STRATA_KQP_B70 / STRATA_KQP_B70_EXACT set by the person (any value, 0 too). STRATA_KQP_B70_BURST_ADMIT is never set by the Control (off unless a person sets it). STRATA_KQP_B70=0 turns it off. Measured (Windows B70): C1 8K prefill +8.9%, decode +4.2%, C64 1K/128 wall x1.26, TTFT p95 50 -> 17 s.",
+   "status": "opt-in",
+   "owner": "kqp-intel",
+   "note": "experimental: with the draft layer on, the engine stops at the first request (fix planned). Opt-in Intel Arc Pro B70 (Xe2 BMG-G31, >=28 GiB VRAM) K-Quant Parallel optimizations (KqSplit<10/11> Q2_K/Q3_K, SG16 E4/E2 fused GU+SwiGLU+Q8_1 and Down, paired HV=32 GDN prefill, zero-wait verify staging, multi-slot batching); per-device matched. Off by default in 0.2.34: on devcloud2, KQP on with the Control's default draft layer makes the engine exit at the first request (\"fused_gr_read_multi: invalid arguments\"), a 0.2.35 item. The Control's default for it is built (serve/kqp_default.py, B70_DEFAULT_ON = False, Windows only, K-quant GGUF tiers, BUILD.json verify_max_t >= 128) but not switched on: it never sets STRATA_KQP_B70; a person's own value passes through. STRATA_KQP_B70_BURST_ADMIT stays off unless set. Measured when set (Windows B70, W=128): C1 8K prefill +8.9%, decode +4.2%, C64 1K/128 wall x1.26, TTFT p95 50 -> 17 s.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -38259,7 +38259,7 @@
    "last_date": "2026-12-15",
    "status": "opt-in",
    "owner": "kqp-intel",
-   "note": "Exactness guard paired with STRATA_KQP_B70=1: forces strictly bit-exact / 0-ULP kernel paths on Intel Arc Pro B70.",
+   "note": "experimental: with the draft layer on, the engine stops at the first request (fix planned). Exactness guard paired with STRATA_KQP_B70=1: forces strictly bit-exact / 0-ULP kernel paths on Intel Arc Pro B70.",
    "retire_after": "",
    "retired_in": ""
   },

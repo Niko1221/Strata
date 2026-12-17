@@ -228,7 +228,7 @@ class TestParallelArgs(CleanEnv):
 
     def test_the_vram_guard_still_caps_b70_and_r9700_defaults(self):
         small_b70 = {"arch": "bmg-g31", "mib": 24576, "name": "Intel Arc Pro B70 (24 GB, a test card)"}
-        with mock.patch.object(kd, "on_windows", return_value=True), pc([small_b70]):
+        with mock.patch.object(kd, "on_windows", return_value=True), mock.patch.object(kd, "B70_DEFAULT_ON", True), pc([small_b70]):
             got, said = self.run_parallel(cfg_for("sycl", parallel=48))
             self.assertEqual(got, ["--batch", "32"])
             self.assertEqual(said.count("\n"), 1)
@@ -289,9 +289,9 @@ class TestIntelB70(CleanEnv):
 
     def setUp(self):
         super().setUp()
-        patcher = mock.patch.object(kd, "on_windows", return_value=True)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        for patcher in (mock.patch.object(kd, "on_windows", return_value=True), mock.patch.object(kd, "B70_DEFAULT_ON", True)):       # (the default is dormant in 0.2.34: the rule is tested with the constant on)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def cfg(self, **kw):
         return cfg_for("sycl", **kw)
@@ -350,6 +350,39 @@ class TestIntelB70(CleanEnv):
     def test_a_person_with_the_burst_admission_keeps_it_theirs(self):
         d = decide(self.cfg(), {"STRATA_KQP_B70_BURST_ADMIT": "1"}, cards=[B70])
         self.assertEqual(d.env, {"STRATA_KQP_B70": "1"})                  # not touched either way
+
+
+class TestB70Dormant(CleanEnv):
+    """0.2.34: the B70 default is OFF (devcloud2: KQP on with the default draft layer exits at the first request, fused_gr_read_multi: invalid arguments; 0.2.35); the person's own STRATA_KQP_B70 passes through."""
+
+    def test_no_kqp_env_on_a_windows_b70(self):
+        self.assertIs(kd.B70_DEFAULT_ON, False)
+        with mock.patch.object(kd, "on_windows", return_value=True):
+            for model in ("qwen4-35b-a3b-gsq-rco-q4_k_s", "qwen4-35b-a3b-ud-q4_k_xl", "qwen4-35b-a3b-compact"):
+                for n in (1, 2, 16):
+                    cfg = cfg_for("sycl", model, parallel=n)
+                    self.assertIsNone(decide(cfg, cards=[B70], window=128), (model, n))
+                    env = {}
+                    with pc([B70], 128), contextlib.redirect_stdout(io.StringIO()):
+                        kd.with_kqp_default_env(cfg, cfg["args"], env)
+                    self.assertEqual(env, {}, (model, n))
+                    child = None
+                    with pc([B70], 128), contextlib.redirect_stdout(io.StringIO()):
+                        child = server.child_env(cfg)
+                    self.assertNotIn("STRATA_KQP_B70", child, (model, n))
+
+    def test_the_persons_own_switch_is_untouched(self):
+        cfg = cfg_for("sycl", parallel=1, env={"STRATA_KQP_B70": "1"})
+        with mock.patch.object(kd, "on_windows", return_value=True), pc([B70], 128), contextlib.redirect_stdout(io.StringIO()):
+            child = server.child_env(cfg)
+        self.assertEqual(child.get("STRATA_KQP_B70"), "1")
+        self.assertNotIn("STRATA_KQP_B70_BURST_ADMIT", child)
+
+    def test_parallel_args_is_the_old_path(self):
+        out = io.StringIO()
+        with mock.patch.object(kd, "on_windows", return_value=True), pc([B70], 128), contextlib.redirect_stdout(out):
+            got = engines.parallel_args(cfg_for("sycl", parallel=48), [])
+        self.assertEqual(got, ["--batch", "48"])
 
 
 class TestR9700Dormant(CleanEnv):
@@ -498,7 +531,7 @@ class TestTiers(CleanEnv):
                 self.assertEqual(self.look(cfg), [], (model, n))                       # a batch: no lookup flag either
 
     def test_b70_by_tier(self):
-        with mock.patch.object(kd, "on_windows", return_value=True):
+        with mock.patch.object(kd, "on_windows", return_value=True), mock.patch.object(kd, "B70_DEFAULT_ON", True):
             for tier in self.STRATA:
                 for n in (1, 8):
                     self.assertIsNone(decide(self.cfg("qwen4-35b-a3b-" + tier.lower(), parallel=n, backend="sycl"), {}, cards=[B70], window=128), (tier, n))
@@ -625,7 +658,7 @@ class TestBatchMtpKeep(CleanEnv):
         self.assertIn("--batch-mtp", got)
 
     def test_not_kept_for_the_b70_default(self):
-        with mock.patch.object(kd, "on_windows", return_value=True):          # the B70 default is on (Windows), and still keeps no --batch-mtp: that follows the NVIDIA default only
+        with mock.patch.object(kd, "on_windows", return_value=True), mock.patch.object(kd, "B70_DEFAULT_ON", True):          # the B70 default is on (Windows), and still keeps no --batch-mtp: that follows the NVIDIA default only
             got = self.engine_args(cfg_for("sycl", parallel=4), [B70])
         self.assertNotIn("--batch-mtp", got)
 
