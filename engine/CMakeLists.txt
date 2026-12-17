@@ -721,6 +721,11 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(slot_drafter_fit_test PRIVATE include)
   add_test(NAME slot_drafter_fit_test COMMAND slot_drafter_fit_test)
 
+  # STRATA_REPEATABLE: every miss on the CPU, the adaptive swaps kept, given values win (strata/core/repeatable_mode.hpp, header-only, no GPU)
+  add_executable(repeatable_mode_test tests/core/repeatable_mode_test.cpp)
+  target_include_directories(repeatable_mode_test PRIVATE include)
+  add_test(NAME repeatable_mode_test COMMAND repeatable_mode_test)
+
   # Value-checked env-flag helpers (strata/core/env_flag.hpp): explicit "=0" must parse as OFF (header-only, no GPU)
   add_executable(env_flag_test tests/core/env_flag_test.cpp)
   target_include_directories(env_flag_test PRIVATE include)
