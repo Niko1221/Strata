@@ -9419,7 +9419,13 @@ int main(int argc, char** argv) {
         // static slot sessions reserve the whole --max-context for every slot (1.55 GiB a slot at 128K), which on a 24 GB card at 3-4 slots takes the
         // expert cache from 10240 to 8138 slots and decode falls from 83 to 17 tok/s a chat (RTX 4090, v3 Compact).  STRATA_SLOT_KV_ELASTIC=0 keeps the
         // static sessions; the switch is quiet about a start that cannot use it (the rule below), as an unset one always was.
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+#if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && defined(STRATA_Q4_OPT) && defined(_WIN32)
+        // The HIP Qwen4-35B-A3B (q4_lite) build on Windows: the slots' K/V on demand as on NVIDIA (the HIP virtual memory works there: the solo elastic K/V grew and gave back in
+        // every start on a Windows R9700 and a Radeon 890M).  R9700 (Windows), Ultra, --batch 4: 8642 expert slots instead of 5194, aggregate 104-108 tok/s against
+        // 66-67; RX 7900 XT (Linux), Compact, --batch 4 (STRATA_SLOT_KV_ELASTIC=1): 10240 slots instead of 5386, x1.31 / x1.18 at 1K / 8K (LITE-OUT, KQP-AMD,
+        // R9700-DEC, 2026-12-17).  Linux keeps the static slots: the solo elastic K/V still faulted in 5 of 30 starts on the 7900 with 0.1.83.
+        const bool slot_kv_default = !asked && (slot_kv_env == nullptr || slot_kv_env[0] == '\0') && q4s_layout();
+#elif defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
         const bool slot_kv_default = false;     // the default is NVIDIA's (measured on an RTX 4090); the HIP engine keeps what it did
 #else
         const bool kqp_kv_elastic = strata::core::kqp_parallel_active() &&
@@ -11038,7 +11044,19 @@ int main(int argc, char** argv) {
             cudaDeviceProp fl_prop{};
             int fl_dev = 0;
             const bool fl_integrated = cudaGetDevice(&fl_dev) == cudaSuccess && cudaGetDeviceProperties(&fl_prop, fl_dev) == cudaSuccess && fl_prop.integrated != 0;
+#if defined(STRATA_Q4_OPT)
+            // The Qwen4-35B-A3B (q4_lite) build on a discrete card of 28 GiB or more (Radeon AI PRO R9700): the WDDM floor above (1280 MiB) stays, the
+            // 2560 MiB on top of it goes.  Measured on a Windows R9700 driving a 4K desktop (1.1 GB of the card), Ultra, the elastic K/V: 9011 slots and
+            // 2634 MiB idle with the 2560 floor, 9580 / 1610 MiB with 1536, 9854 / 1098 MiB with 1024 (start-of-chat decode +4 %, 3 rounds, no paging);
+            // 512 left 510 MiB at the first request and Windows paged (decode 15-20 tok/s), as #1376 did (R9700-DEC, 2026-12-16).
+            const bool q4_big_card = !fl_integrated && cudaMemGetInfo(&fb_now, &tb_now) == cudaSuccess && tb_now >= (28ull << 30);
+            if (q4_big_card)
+                std::fprintf(stderr, "strata generate: expert cache auto: Windows keeps %d MiB free after the cache on this %.0f GiB card (the "
+                                     "WDDM floor; --vram-reserve-mib N sets it)\n", o.vram_reserve_mib, (double) tb_now / 1073741824.0);
+            if (!q4_big_card && cudaMemGetInfo(&fb_now, &tb_now) == cudaSuccess &&
+#else
             if (cudaMemGetInfo(&fb_now, &tb_now) == cudaSuccess &&
+#endif
                 strata::core::wddm_auto_reserve_mib(fl_integrated, (uint64_t) tb_now, o.vram_reserve_mib, kWddmAutoReserveMib) == kWddmAutoReserveMib) {
                 std::fprintf(stderr, "strata generate: expert cache auto: Windows keeps %d MiB free after the cache on a card "
                                      "this size (the default %d MiB left 323 MiB on a 20 GB card and Windows paged, #1376); "

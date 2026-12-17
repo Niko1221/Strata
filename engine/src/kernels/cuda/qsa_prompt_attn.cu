@@ -35,6 +35,16 @@
 #include <cstring>
 #include <type_traits>
 
+// The gfx12 matrix-core prompt attention (STRATA_HIP_WMMA) with nothing set: on in a Linux build (kGfx12PromptDefaultsOn), and on Windows too in the
+// HIP Qwen4-35B-A3B (q4_lite) build.  Measured on a Windows R9700, b1 tree, 3 rounds: Ultra 4K / 16K prompts 2,099 / 2,257 -> 2,501 / 3,039 tok/s,
+// Balanced 2,264 / 2,407 -> 2,681 / 3,190, decode unchanged; golden (36 probes, 5,760 tokens vs BF16) within the WMMA margins (R9700-DEC, 2026-12-16).
+// STRATA_HIP_WMMA=0 still turns it off.  Every other build reads kGfx12PromptDefaultsOn as before.
+#if defined(STRATA_Q4_OPT) && defined(STRATA_USE_HIP)
+#define STRATA_PA_GFX12_DEFAULT true
+#else
+#define STRATA_PA_GFX12_DEFAULT strata::core::kGfx12PromptDefaultsOn
+#endif
+
 // The Volta (sm_70) prompt-attention kernels (m8n8k4, further down) are compiled into the experimental CUDA build
 // (STRATA_EXPERIMENTAL_SM60) and into strata-q4-lite's packages that carry an sm_70 image (its CMake defines
 // STRATA_PA_VOLTA_KERNELS for this file alone).  Without them an sm_70 card has no kernel here: m16n8k8 / m16n8k16 are
@@ -5381,11 +5391,11 @@ int hip_wmma_arch(int dev) {
         static bool told = false;
         if (!told && (mode >= 1 || arch[dev] == 2 || (arch_fast && arch[dev] == 1))) {
             told = true;
-            const bool on = (arch[dev] == 2 && (mode >= 1 || strata::core::kGfx12PromptDefaultsOn || (mode < 0 && arch_fast))) ||
+            const bool on = (arch[dev] == 2 && (mode >= 1 || STRATA_PA_GFX12_DEFAULT || (mode < 0 && arch_fast))) ||
                             (arch[dev] == 1 && (mode >= 1 || (mode < 0 && arch_fast)));
             if (mode >= 1 || on)
                 std::fprintf(stderr, "strata: %sthe prompt attention on matrix cores %s (%s)%s\n", mode >= 1 ? "STRATA_HIP_WMMA: " : "",
-                             !on ? "unavailable" : ((mode == 2 || (mode < 0 && arch_fast && !(arch[dev] == 2 && strata::core::kGfx12PromptDefaultsOn))) ? "chosen per call" : "on"),
+                             !on ? "unavailable" : ((mode == 2 || (mode < 0 && arch_fast && !(arch[dev] == 2 && STRATA_PA_GFX12_DEFAULT))) ? "chosen per call" : "on"),
                              prop.gcnArchName,
                              mode >= 1 ? "" : " by default; STRATA_HIP_WMMA=0 turns it off");
             else
@@ -5413,7 +5423,7 @@ bool hip_wmma_usable(int64_t n_q, int64_t cap) {
     if (mode == 1) return true;
     if (mode == 2) return hip_wmma_auto_pick(arch, n_q, cap);
     if (arch == 1 && pa_halo_mode(dev) == 2) return true;   // STRATA_HALO_Q4 fast form, Strix Halo only (switch off: false, the old rule below)
-    if (arch == 2 && strata::core::kGfx12PromptDefaultsOn) return true;   // unset: the gfx12 default (Linux; Windows is opt-in until tested there)
+    if (arch == 2 && STRATA_PA_GFX12_DEFAULT) return true;   // unset: the gfx12 default (Linux; Windows is opt-in until tested there)
     if (strata::core::q4_arch_fast()) return hip_wmma_auto_pick(arch, n_q, cap);   // STRATA_Q4_ARCH=1 fast: auto-pick on gfx11 / gfx1151 and Windows gfx12
     return false;
 }
@@ -6129,7 +6139,7 @@ bool qsa_prompt_attn_matrix_cores_requested() {
     if (hipGetDevice(&dev) != hipSuccess) { (void) hipGetLastError(); return false; }
     const int mode = hip_wmma_mode_env(), arch = hip_wmma_arch(dev);
     return mode != 0 && arch != 3 && !g_wmma_failed.load(std::memory_order_relaxed) &&
-           (mode >= 1 || (arch == 2 && strata::core::kGfx12PromptDefaultsOn) || (arch == 1 && pa_halo_mode(dev) == 2) ||
+           (mode >= 1 || (arch == 2 && STRATA_PA_GFX12_DEFAULT) || (arch == 1 && pa_halo_mode(dev) == 2) ||
             (mode < 0 && strata::core::q4_arch_fast()));
 #else
     return false;

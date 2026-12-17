@@ -1833,13 +1833,24 @@ MAIN_RUN_ARGS = ["--ple-io", "direct", "--expert-cache", "auto", "--kv-grow", "-
 #: set access again, device syncs): a ROCm virtual-memory issue.  Without --kv-grow: 0 faults in 27 runs.  The price (the K/V is allocated for the whole context up front, so
 #: the expert cache is smaller): R9700 Ultra decode x0.934, prompt x0.92 (10079 against 10240 expert slots); Strix Halo Ultra decode x1.011, 4K prompt x0.961; RX 7900 XT Compact equal.
 HIP_MAIN_NO_KV_GROW = True
+#: R9700-DEC (0.2.34): Windows keeps --kv-grow on the hip main route.  On a Windows R9700 (driver 32.0.31044.16, the desktop on the card) the elastic K/V grew and gave its
+#: slots back in 16 of 16 fresh starts (short -> 16K -> short -> 32K -> short -> 4K, Ultra, also with STRATA_KV_GROW_INIT=1024 STEP=512), and in 10 of 10 on a Radeon 890M
+#: (GFX1150, up to 30K), no fault; Ultra decode d0 / d4k 162.6 / 166.9 against 150.8 / 154.8 tok/s (9011 against 8262 expert slots), golden within margins (top-1 0.97760
+#: against 0.97726, KL 0.015011 against 0.015325).  Linux keeps it off: re-checked with 0.1.83 on the RX 7900 XT, 5 of 30 starts still faulted.
+#: Every Windows hip main-route card gets it (no per-arch rule).
+HIP_MAIN_KV_GROW_PLATFORMS = ("win32",)
 MAIN_SPEC_ARGS = ["--spec", "2"]
 
 
-def main_run_args(backend=None) -> list[str]:
-    """The main route's fixed run arguments for this backend: MAIN_RUN_ARGS, without --kv-grow on hip (HIP_MAIN_NO_KV_GROW)."""
+def hip_main_kv_grow(platform=None) -> bool:
+    """True where the hip main route starts with --kv-grow (HIP_MAIN_KV_GROW_PLATFORMS; `platform` is sys.platform when not given)."""
+    return (platform or sys.platform) in HIP_MAIN_KV_GROW_PLATFORMS
+
+
+def main_run_args(backend=None, platform=None) -> list[str]:
+    """The main route's fixed run arguments for this backend: MAIN_RUN_ARGS, without --kv-grow on hip (HIP_MAIN_NO_KV_GROW) except where hip_main_kv_grow says so."""
     be = str(backend or "cuda").strip().lower()
-    if be == "hip" and HIP_MAIN_NO_KV_GROW:
+    if be == "hip" and HIP_MAIN_NO_KV_GROW and not hip_main_kv_grow(platform):
         return [a for a in MAIN_RUN_ARGS if a != "--kv-grow"]
     return list(MAIN_RUN_ARGS)
 #: ONE-ENG: the MTP depth of the main route on these backends when the engine declares ENGINE_CAPABILITY_FLAGS["spec_long_ctx"]: --spec 3 (two drafts) below a prompt of

@@ -309,6 +309,10 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
     main_conv = qwen4_family.is_main_converted_config(cfg, args)
     if main_conv and "--kv-grow" not in qwen4_family.main_run_args(be):
         args = _without(args, ("--kv-grow",))                           # AMD-ONE item 6: a config written before 0.2.33 still names --kv-grow on the hip main route (HIP_MAIN_NO_KV_GROW)
+    elif main_conv and be == "hip" and "--kv-grow" not in args:
+        # R9700-DEC: a hip main config 0.2.33 wrote without --kv-grow, started where the hip route keeps it (qwen4_family.hip_main_kv_grow): the flag comes back
+        i = args.index("--prefill") if "--prefill" in args else len(args)
+        args = args[:i] + ["--kv-grow"] + args[i:]
     on_strata = main_conv or not qwen4_family.uses_standalone_host(build or qwen4_family.build_of_file(qwen4_family.model_arg(args)), be, **_route(renv))        # the program `strata` (the GGUF builds, Mac tiers, and CUDA/HIP/SYCL main-route tiers): `--vision` is a bare switch there and the reader is the config's "vision" section
     if on_strata and "--vision" in args:
         args = bare_vision(args)                                          # an older Load wrote `--vision <Vision.strata>` (issue 7905): the engine would stop at "unknown argument"

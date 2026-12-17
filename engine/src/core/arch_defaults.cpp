@@ -50,7 +50,12 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
         };
         if (defaults026) return t;   // STRATA_DEFAULTS=026: v0.2.6's table, the prompt half only
         // decode (bit-identical on the R9700 measurement above)
+#if !(defined(STRATA_Q4_OPT) && defined(STRATA_USE_HIP))
+        // Not in the Qwen4-35B-A3B (q4_lite shape) build: its verify windows read the QSA top-2048 cells with 8 query heads a KV head, and there the
+        // lane-cell scorer is the slow one: Ultra on a Windows R9700, the same ids (200 of 200, start and 16K), decode at 16K 161 tok/s without it
+        // against 135 with it (+19 %), the 890M (gfx1150) +39 % / +40 % at 4K / 16K (R9700-DEC, GFX1150, 2026-12-16).  STRATA_ATTN_LANECELL=1 still turns it on.
         t.push_back({"STRATA_ATTN_LANECELL", "1"});
+#endif
         t.push_back({"STRATA_ATTN_MERGE_V2", "1"});
         t.push_back({"STRATA_TSUM", "1"});
         t.push_back({"STRATA_EXPDEC", "1"});
@@ -80,7 +85,9 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
         {"STRATA_Q8_PACKED", "1"},       // the packed Q8_0 decode layout: +2.3% (S26)
         {"STRATA_Q6_PACKED", "1"},       // the packed Q6_K heads (S26)
         {"STRATA_MMVF_ROWS", "1"},       // bf16 multi-row GEMV, 4 rows per block (S25)
-        {"STRATA_ATTN_LANECELL", "1"},   // decode attention scores, one cell per thread (S25)
+#if !(defined(STRATA_Q4_OPT) && defined(STRATA_USE_HIP))
+        {"STRATA_ATTN_LANECELL", "1"},   // decode attention scores, one cell per thread (S25); not in the HIP Qwen4 (q4_lite) build: see the gfx12 table above
+#endif
         {"STRATA_EXPERT_V2", "1"},       // the grouped decode experts, IQ3_S gate/up + IQ4_NL down (S26)
         {"STRATA_TSUM", "1"},            // several warp sums as one transposed butterfly (S26)
         {"STRATA_LFUSE", "1"},           // fewer launches around the shared expert and the KV append (S26)
