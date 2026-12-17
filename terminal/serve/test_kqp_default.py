@@ -699,10 +699,14 @@ class TestLookup12(CleanEnv):
         for env in ({"STRATA_KQP_PARALLEL": "0"}, {"STRATA_KQP_PARALLEL": "1"}, {"STRATA_KQP_CUDA": "0"}, {"STRATA_KQP_CUDA": "1"}, {"STRATA_KQP_PARALLEL_EXACT": "0"}):
             self.assertEqual(self.look(env=env), [], env)                              # a person's KQP name: nothing added, the flag neither (KQP=0 is the opt-out)
             self.assertIsNone(self.kqp(env=env), env)
-        env = {}
+        env = {"STRATA_KQP_PARALLEL": "0"}                                                  # child_env has put the run config's env into the environment before this call
         with pc([RTX3090]), contextlib.redirect_stdout(io.StringIO()):
             kd.with_kqp_default_env(cfg_cuda(parallel=1, env={"STRATA_KQP_PARALLEL": "0"}), ["--kv", "int8"], env)
-        self.assertEqual(env, {})
+        self.assertEqual(env, {"STRATA_KQP_PARALLEL": "0"})
+        with pc([RTX3090]), contextlib.redirect_stdout(io.StringIO()):
+            child = server.child_env(cfg_cuda(parallel=1, env={"STRATA_KQP_PARALLEL": "0"}))
+        self.assertEqual(child.get("STRATA_KQP_PARALLEL"), "0")
+        self.assertNotIn("STRATA_KQP_CUDA", child)
 
     def test_nv8211_default_keeps_both_out(self):
         self.assertEqual(self.look(env={"STRATA_SM120_PERF": "1"}, cards=(RTX5090,)), [])
