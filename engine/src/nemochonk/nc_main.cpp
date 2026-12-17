@@ -1,6 +1,7 @@
 // engine/src/nemochonk/nc_main.cpp - `strata-nemochonk` native Strata CLI, benchmark runner, and --serve protocol.
 #include "nc_config.hpp"
 #include "nc_engine.hpp"
+#include "nc_gguf.hpp"
 #include "nc_tekken.hpp"
 
 #include <algorithm>
@@ -147,14 +148,29 @@ void print_usage() {
 int run_info(const std::string& model_dir) {
     NcConfig cfg;
     std::string err;
-    if (!parse_nc_config(model_dir + "/params.json", cfg, err)) {
-        std::fprintf(stderr, "ERROR: %s\n", err.c_str());
-        return 1;
-    }
-    SafetensorsDir st;
-    if (!st.open(model_dir, err)) {
-        std::fprintf(stderr, "ERROR: %s\n", err.c_str());
-        return 1;
+    const bool is_gguf = GgufDir::is_gguf_path(model_dir);
+    size_t n_shards = 0, n_tensors = 0;
+    if (is_gguf) {
+        GgufDir gd;
+        if (!gd.open(model_dir, err)) {
+            std::fprintf(stderr, "ERROR: %s\n", err.c_str());
+            return 1;
+        }
+        cfg = gd.cfg;
+        n_shards = gd.shard_paths.size();
+        n_tensors = gd.tensors.size();
+    } else {
+        if (!parse_nc_config(model_dir + "/params.json", cfg, err)) {
+            std::fprintf(stderr, "ERROR: %s\n", err.c_str());
+            return 1;
+        }
+        SafetensorsDir st;
+        if (!st.open(model_dir, err)) {
+            std::fprintf(stderr, "ERROR: %s\n", err.c_str());
+            return 1;
+        }
+        n_shards = st.shard_paths.size();
+        n_tensors = st.tensors.size();
     }
     std::printf("architecture:       MistralLarge5 / NemoChonk-Nano-95B-A7B\n");
     std::printf("sublayers:          %d -> %d fused blocks (%d GDP, %d DSA, %d MoE, %d Dense)\n",
@@ -171,7 +187,7 @@ int run_info(const std::string& model_dir) {
                 cfg.routed_scale, cfg.clamp_scale);
     std::printf("mtp:                %s (depth=%d, layers=%d, is_moe=%d, shortcut=%d)\n",
                 cfg.has_mtp ? "present" : "none", cfg.mtp_depth, cfg.mtp_n_layers, (int)cfg.mtp_is_moe, (int)cfg.mtp_shortcut_moe);
-    std::printf("safetensors:        %zu shards, %zu tensors\n", st.shard_paths.size(), st.tensors.size());
+    std::printf("%s:        %zu shards, %zu tensors\n", is_gguf ? "gguf" : "safetensors", n_shards, n_tensors);
     return 0;
 }
 
@@ -350,9 +366,17 @@ int main(int argc, char** argv) {
     std::string err;
     if (!do_serve && (do_bench || !chat_msg.empty() || !prompt_txt.empty() || gen_n > 0)) {
         auto tt0 = std::chrono::steady_clock::now();
-        if (!tok.load(opts.model_dir + "/tekken.json", err)) {
-            std::fprintf(stderr, "ERROR loading tekken.json: %s\n", err.c_str());
-            return 1;
+        if (GgufDir::is_gguf_path(opts.model_dir)) {
+            GgufDir gd;
+            if (!gd.open(opts.model_dir, err) || !tok.load_from_gguf(gd.tok_tokens, gd.tok_types, err)) {
+                std::fprintf(stderr, "ERROR loading GGUF tokenizer: %s\n", err.c_str());
+                return 1;
+            }
+        } else {
+            if (!tok.load(opts.model_dir + "/tekken.json", err)) {
+                std::fprintf(stderr, "ERROR loading tekken.json: %s\n", err.c_str());
+                return 1;
+            }
         }
         double ts = std::chrono::duration<double>(std::chrono::steady_clock::now() - tt0).count();
         std::fprintf(stderr, "[nc] Tekken v15 tokenizer loaded (%d vocab) in %.2fs\n", tok.vocab_size, ts);

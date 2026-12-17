@@ -338,6 +338,71 @@ struct TekkenTokenizer {
         }
     }
 
+    bool load_from_gguf(const std::vector<std::string>& tokens,
+                        const std::vector<int32_t>& token_types,
+                        std::string& err) {
+        if (tokens.empty()) { err = "GGUF has no tokenizer.ggml.tokens"; return false; }
+        vocab_size = (int)tokens.size();
+        id_to_bytes.assign((size_t)vocab_size, "");
+        is_control.assign((size_t)vocab_size, false);
+        bytes_to_rank.clear();
+        bytes_to_rank.reserve((size_t)vocab_size);
+        special_to_id.clear();
+
+        // Build GPT-2 unicode codepoint -> byte inverse table
+        int u2b[512];
+        for (int i = 0; i < 512; ++i) u2b[i] = -1;
+        for (int b = 33; b <= 126; ++b) u2b[b] = b;
+        for (int b = 161; b <= 172; ++b) u2b[b] = b;
+        for (int b = 174; b <= 255; ++b) u2b[b] = b;
+        int n_extra = 0;
+        for (int b = 0; b < 256; ++b) {
+            if (u2b[b] < 0) { u2b[256 + n_extra] = b; ++n_extra; }
+        }
+
+        auto decode_gpt2_token = [&](const std::string& s) -> std::string {
+            std::string out;
+            out.reserve(s.size());
+            size_t i = 0;
+            while (i < s.size()) {
+                uint32_t cp = 0;
+                unsigned char c = (unsigned char)s[i];
+                if (c < 0x80) { cp = c; i += 1; }
+                else if ((c & 0xE0) == 0xC0 && i + 1 < s.size()) {
+                    cp = ((uint32_t)(c & 0x1F) << 6) | ((uint32_t)((unsigned char)s[i + 1] & 0x3F));
+                    i += 2;
+                } else if ((c & 0xF0) == 0xE0 && i + 2 < s.size()) {
+                    cp = ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)((unsigned char)s[i + 1] & 0x3F) << 6) | ((uint32_t)((unsigned char)s[i + 2] & 0x3F));
+                    i += 3;
+                } else {
+                    out.push_back((char)c);
+                    i += 1;
+                    continue;
+                }
+                if (cp < 512 && u2b[cp] >= 0) out.push_back((char)(uint8_t)u2b[cp]);
+                else out.append(s.substr(i - 1, 1));
+            }
+            return out;
+        };
+
+        for (int id = 0; id < vocab_size; ++id) {
+            const std::string& tok = tokens[(size_t)id];
+            bool ctrl = (id < num_special_tokens) || (!token_types.empty() && (size_t)id < token_types.size() && token_types[(size_t)id] == 3);
+            if (ctrl) {
+                is_control[(size_t)id] = true;
+                id_to_bytes[(size_t)id] = tok;
+                special_to_id[tok] = id;
+            } else {
+                std::string raw = decode_gpt2_token(tok);
+                id_to_bytes[(size_t)id] = raw;
+                if (bytes_to_rank.find(raw) == bytes_to_rank.end()) {
+                    bytes_to_rank.emplace(raw, id - num_special_tokens);
+                }
+            }
+        }
+        return true;
+    }
+
     std::vector<int> encode_plain(const std::string& text) const {
         std::vector<int> out;
         size_t i = 0;

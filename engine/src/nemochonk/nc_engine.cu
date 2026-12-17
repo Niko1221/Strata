@@ -2,6 +2,7 @@
 // Supports Mistral 5 NemoChonk-Nano-95B AND NemoChonk-Flash-422B (BF16 + FP8-E4M3 block-32 dense,
 // MXFP4 + Strata S4_K/S3_K/S2_K routed experts, GDP, DSA MQA, Wide Residual, MTP).
 #include "nc_engine.hpp"
+#include "nc_gguf.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -396,6 +397,8 @@ struct PeerCtx {
 
 struct NcEngine::Impl {
     SafetensorsDir st;
+    GgufDir gguf;
+    bool is_gguf = false;
     ExpertBytes eb;
     std::vector<GpuCtx> gpus;
     PeerCtx peer;
@@ -456,7 +459,11 @@ struct NcEngine::Impl {
         dst = g.dev_alloc<__nv_bfloat16>(elems, err);
         if (!dst) return false;
         std::vector<uint16_t> tmp(elems);
-        if (!st.read_bf16(name, tmp.data(), elems, err)) return false;
+        if (is_gguf) {
+            if (!gguf.read_bf16(name, tmp.data(), elems, err)) return false;
+        } else {
+            if (!st.read_bf16(name, tmp.data(), elems, err)) return false;
+        }
         NC_CUDA_CHECK(cudaMemcpy(dst, tmp.data(), elems * 2, cudaMemcpyHostToDevice));
         return true;
     }
@@ -465,7 +472,12 @@ struct NcEngine::Impl {
         dst = g.dev_alloc<float>(elems, err);
         if (!dst) return false;
         std::vector<float> tmp;
-        if (!st.read_as_f32(name, tmp, elems, err)) return false;
+        if (is_gguf) {
+            tmp.resize(elems);
+            if (!gguf.read_f32(name, tmp.data(), elems, err)) return false;
+        } else {
+            if (!st.read_as_f32(name, tmp, elems, err)) return false;
+        }
         NC_CUDA_CHECK(cudaMemcpy(dst, tmp.data(), elems * sizeof(float), cudaMemcpyHostToDevice));
         return true;
     }
@@ -477,6 +489,10 @@ struct NcEngine::Impl {
         out.K = K;
         g.max_linear_elems = std::max(g.max_linear_elems, (size_t)N * (size_t)K);
         g.max_linear_io    = std::max(g.max_linear_io, (size_t)(N + K));
+        if (is_gguf) {
+            out.is_fp8 = false;
+            return upload_bf16(g, weight_name, (size_t)N * K, out.bf16, err);
+        }
         const TensorLoc* loc = st.find(weight_name);
         if (!loc) { err = "missing linear weight: " + weight_name; return false; }
 
@@ -534,6 +550,31 @@ struct NcEngine::Impl {
                                    int K, NcLinearWeight& out, bool& stacked, std::string& err) {
         stacked = false;
         if (items.empty()) return true;
+        if (is_gguf) {
+            int total_N = 0;
+            for (const auto& it : items) {
+                if (!gguf.has_tensor(it.first)) { err = "missing GGUF linear weight: " + it.first; return false; }
+                total_N += it.second;
+            }
+            out = NcLinearWeight{};
+            out.N = total_N;
+            out.K = K;
+            out.is_fp8 = false;
+            g.max_linear_elems = std::max(g.max_linear_elems, (size_t)total_N * (size_t)K);
+            g.max_linear_io    = std::max(g.max_linear_io, (size_t)(total_N + K));
+            std::vector<uint16_t> buf((size_t)total_N * (size_t)K);
+            size_t row_off = 0;
+            for (const auto& it : items) {
+                size_t elems = (size_t)it.second * (size_t)K;
+                if (!gguf.read_bf16(it.first, buf.data() + row_off * (size_t)K, elems, err)) return false;
+                row_off += (size_t)it.second;
+            }
+            out.bf16 = g.dev_alloc<__nv_bfloat16>((size_t)total_N * (size_t)K, err);
+            if (!out.bf16) return false;
+            NC_CUDA_CHECK(cudaMemcpy(out.bf16, buf.data(), (size_t)total_N * (size_t)K * 2, cudaMemcpyHostToDevice));
+            stacked = true;
+            return true;
+        }
         const TensorLoc* loc0 = st.find(items[0].first);
         if (!loc0) { err = "missing linear weight: " + items[0].first; return false; }
         const bool is_bf16 = (loc0->dtype == "BF16");
@@ -623,6 +664,37 @@ struct NcEngine::Impl {
         return true;
     }
 
+    bool upload_f32_inv_sigmoid(GpuCtx& g, const std::string& name, size_t elems, float*& dst, std::string& err, float pre_scale = 1.0f) {
+        dst = g.dev_alloc<float>(elems, err);
+        if (!dst) return false;
+        std::vector<float> tmp(elems);
+        if (!gguf.read_f32(name, tmp.data(), elems, err)) return false;
+        for (size_t i = 0; i < elems; ++i) {
+            float p = std::min(1.0f - 1e-7f, std::max(1e-7f, tmp[i] * pre_scale));
+            tmp[i] = std::log(p / (1.0f - p));
+        }
+        NC_CUDA_CHECK(cudaMemcpy(dst, tmp.data(), elems * sizeof(float), cudaMemcpyHostToDevice));
+        return true;
+    }
+
+    bool load_wide_conn_gguf(GpuCtx& g, const std::string& blk_prefix, const std::string& kind,
+                             float max_forget, WideConnWeights& w, std::string& err) {
+        if (!upload_f32_inv_sigmoid(g, blk_prefix + ".hc_" + kind + "_read.weight", 3, w.d_read_logit, err, 1.0f)) return false;
+        if (!upload_f32_inv_sigmoid(g, blk_prefix + ".hc_" + kind + "_write.weight", 3, w.d_write_logit, err, 0.5f)) return false;
+        std::vector<float> mix(9, 0.0f);
+        if (!gguf.read_f32(blk_prefix + ".hc_" + kind + "_mix.weight", mix.data(), 9, err)) return false;
+        float ret_logit[3];
+        for (int i = 0; i < 3; ++i) {
+            float d = mix[(size_t)(i * 3 + i)];
+            float p = std::min(1.0f - 1e-6f, std::max(1e-6f, (d - (1.0f - max_forget)) / max_forget));
+            ret_logit[i] = std::log(p / (1.0f - p));
+        }
+        w.d_ret_logit = g.dev_alloc<float>(3, err);
+        if (!w.d_ret_logit) return false;
+        NC_CUDA_CHECK(cudaMemcpy(w.d_ret_logit, ret_logit, 3 * sizeof(float), cudaMemcpyHostToDevice));
+        return true;
+    }
+
     bool load_dsa(GpuCtx& g, const std::string& prefix, const NcConfig& cfg, DsaWeights& d, std::string& err) {
         const int H = cfg.dim;
         const int q_dim = cfg.n_heads * cfg.head_dim;
@@ -630,7 +702,13 @@ struct NcEngine::Impl {
         const int idx_q_dim = cfg.dsa_n_heads * cfg.dsa_head_dim;
         const int idx_k_dim = cfg.dsa_head_dim;
 
-        std::vector<std::pair<std::string, int>> fused_items = {
+        std::vector<std::pair<std::string, int>> fused_items = is_gguf ? std::vector<std::pair<std::string, int>>{
+            {prefix + ".attn_q.weight", q_dim},
+            {prefix + ".attn_k.weight", kv_dim},
+            {prefix + ".attn_v.weight", kv_dim},
+            {prefix + ".indexer.attn_k.weight", idx_k_dim},
+            {prefix + ".indexer.proj.weight", cfg.dsa_n_heads},
+        } : std::vector<std::pair<std::string, int>>{
             {prefix + ".wq.weight", q_dim},
             {prefix + ".wk.weight", kv_dim},
             {prefix + ".wv.weight", kv_dim},
@@ -639,16 +717,16 @@ struct NcEngine::Impl {
         };
         if (!try_upload_linear_stacked(g, fused_items, H, d.w_fused_in, d.has_fused_in, err)) return false;
         if (!d.has_fused_in) {
-            if (!upload_linear(g, prefix + ".wq.weight", q_dim, H, d.wq, err)) return false;
-            if (!upload_linear(g, prefix + ".wk.weight", kv_dim, H, d.wk, err)) return false;
-            if (!upload_linear(g, prefix + ".wv.weight", kv_dim, H, d.wv, err)) return false;
-            if (!upload_linear(g, prefix + ".indexer.wk.weight", idx_k_dim, H, d.idx_wk, err)) return false;
-            if (!upload_linear(g, prefix + ".indexer.weights_proj.weight", cfg.dsa_n_heads, H, d.idx_w_proj, err)) return false;
+            if (!upload_linear(g, is_gguf ? (prefix + ".attn_q.weight") : (prefix + ".wq.weight"), q_dim, H, d.wq, err)) return false;
+            if (!upload_linear(g, is_gguf ? (prefix + ".attn_k.weight") : (prefix + ".wk.weight"), kv_dim, H, d.wk, err)) return false;
+            if (!upload_linear(g, is_gguf ? (prefix + ".attn_v.weight") : (prefix + ".wv.weight"), kv_dim, H, d.wv, err)) return false;
+            if (!upload_linear(g, is_gguf ? (prefix + ".indexer.attn_k.weight") : (prefix + ".indexer.wk.weight"), idx_k_dim, H, d.idx_wk, err)) return false;
+            if (!upload_linear(g, is_gguf ? (prefix + ".indexer.proj.weight") : (prefix + ".indexer.weights_proj.weight"), cfg.dsa_n_heads, H, d.idx_w_proj, err)) return false;
         }
-        if (!upload_linear(g, prefix + ".wo.weight", H, q_dim, d.wo, err)) return false;
-        if (!upload_bf16(g, prefix + ".indexer.q_input_norm.weight", H, d.idx_q_norm_w, err)) return false;
-        if (!upload_bf16(g, prefix + ".indexer.q_input_norm.bias", H, d.idx_q_norm_b, err)) return false;
-        if (!upload_linear(g, prefix + ".indexer.wq_b.weight", idx_q_dim, H, d.idx_wq_b, err)) return false;
+        if (!upload_linear(g, is_gguf ? (prefix + ".attn_output.weight") : (prefix + ".wo.weight"), H, q_dim, d.wo, err)) return false;
+        if (!upload_bf16(g, is_gguf ? (prefix + ".indexer.q_norm.weight") : (prefix + ".indexer.q_input_norm.weight"), H, d.idx_q_norm_w, err)) return false;
+        if (!upload_bf16(g, is_gguf ? (prefix + ".indexer.q_norm.bias") : (prefix + ".indexer.q_input_norm.bias"), H, d.idx_q_norm_b, err)) return false;
+        if (!upload_linear(g, is_gguf ? (prefix + ".indexer.attn_q_b.weight") : (prefix + ".indexer.wq_b.weight"), idx_q_dim, H, d.idx_wq_b, err)) return false;
         if (!upload_bf16(g, prefix + ".indexer.k_norm.weight", idx_k_dim, d.idx_k_norm_w, err)) return false;
         if (!upload_bf16(g, prefix + ".indexer.k_norm.bias", idx_k_dim, d.idx_k_norm_b, err)) return false;
         return true;
@@ -661,6 +739,32 @@ struct NcEngine::Impl {
         const int I = cfg.expert_hidden_dim;
         const int E = cfg.num_experts;
         m.ckpt_prefix = prefix;
+
+        if (is_gguf) {
+            if (has_wide_shortcut) {
+                if (!upload_f32_inv_sigmoid(g, prefix + ".hc_moe_read.weight", 3, m.d_shortcut_read_logit, err)) return false;
+            }
+            if (gguf.has_tensor(prefix + ".ffn_pre_exp_norm.weight")) {
+                if (!upload_bf16(g, prefix + ".ffn_pre_exp_norm.weight", H, m.shortcut_pre_norm, err)) return false;
+            }
+            if (!upload_linear(g, prefix + ".ffn_gate_inp.weight", E, H, m.gate, err)) return false;
+            if (cfg.use_load_balancing_bias) {
+                if (!upload_f32(g, prefix + ".exp_probs_b.bias", E, m.router_biases, err)) return false;
+            }
+            if (!upload_linear(g, prefix + ".ffn_latent_down.weight", L, H, m.down_proj, err)) return false;
+            if (!upload_bf16(g, prefix + ".ffn_routed_norm.weight", L, m.latent_norm, err)) return false;
+            if (!upload_linear(g, prefix + ".ffn_latent_up.weight", H, L, m.up_proj, err)) return false;
+            if (!upload_linear(g, prefix + ".ffn_up_shexp.weight", I, H, m.shared_w1, err)) return false;
+            if (!upload_linear(g, prefix + ".ffn_down_shexp.weight", H, I, m.shared_w2, err)) return false;
+            m.slices.resize((size_t)E);
+            for (int e = 0; e < E; ++e) {
+                m.slices[(size_t)e].fmt = ExpertFmt::MXFP4;
+                m.slices[(size_t)e].nbytes = eb.total();
+            }
+            m.expert_to_slot.assign((size_t)E, -1);
+            m.expert_hits.assign((size_t)E, 0);
+            return true;
+        }
 
         if (has_wide_shortcut) {
             if (!upload_f32(g, prefix + ".shortcut_moe_reader.read_logit", 3, m.d_shortcut_read_logit, err)) return false;
@@ -800,7 +904,14 @@ struct NcEngine::Impl {
                     std::string ep = m.ckpt_prefix + ".experts." + std::to_string(e);
                     const auto& sl = m.slices[(size_t)e];
                     std::string lerr;
-                    if (sl.fmt == ExpertFmt::MXFP4) {
+                    if (is_gguf) {
+                        if (!gguf.read_expert_mxfp4(m.ckpt_prefix + ".ffn_up_exps.weight", e, (int64_t)I * L,
+                                                    m.host_arena.get() + sl.w1_off, m.host_arena.get() + sl.s1_off, lerr) ||
+                            !gguf.read_expert_mxfp4(m.ckpt_prefix + ".ffn_down_exps.weight", e, (int64_t)L * I,
+                                                    m.host_arena.get() + sl.w2_off, m.host_arena.get() + sl.s2_off, lerr)) {
+                            terrs[(size_t)t] = lerr; return;
+                        }
+                    } else if (sl.fmt == ExpertFmt::MXFP4) {
                         if (!st.read_named_raw(ep + ".w1.weight",       m.host_arena.get() + sl.w1_off, eb.w1_packed, lerr) ||
                             !st.read_named_raw(ep + ".w1.weight_scale", m.host_arena.get() + sl.s1_off, eb.w1_scale,  lerr) ||
                             !st.read_named_raw(ep + ".w2.weight",       m.host_arena.get() + sl.w2_off, eb.w2_packed, lerr) ||
@@ -842,14 +953,24 @@ struct NcEngine::Impl {
                     for (int j = 0; j < cnt; ++j) {
                         bths.emplace_back([&, j]() {
                             int e = mxfp4_ids[(size_t)(s0 + j)];
-                            std::string ep = m.ckpt_prefix + ".experts." + std::to_string(e);
                             uint8_t* dst = stage.data() + (size_t)j * eb.total();
                             std::string lerr;
-                            if (!st.read_named_raw(ep + ".w1.weight",       dst,                                           eb.w1_packed, lerr) ||
-                                !st.read_named_raw(ep + ".w1.weight_scale", dst + eb.w1_packed,                            eb.w1_scale,  lerr) ||
-                                !st.read_named_raw(ep + ".w2.weight",       dst + eb.w1_packed + eb.w1_scale,              eb.w2_packed, lerr) ||
-                                !st.read_named_raw(ep + ".w2.weight_scale", dst + eb.w1_packed + eb.w1_scale + eb.w2_packed, eb.w2_scale, lerr)) {
-                                berrs[(size_t)j] = lerr;
+                            if (is_gguf) {
+                                if (!gguf.read_expert_mxfp4(m.ckpt_prefix + ".ffn_up_exps.weight", e, (int64_t)I * L,
+                                                            dst, dst + eb.w1_packed, lerr) ||
+                                    !gguf.read_expert_mxfp4(m.ckpt_prefix + ".ffn_down_exps.weight", e, (int64_t)L * I,
+                                                            dst + eb.w1_packed + eb.w1_scale,
+                                                            dst + eb.w1_packed + eb.w1_scale + eb.w2_packed, lerr)) {
+                                    berrs[(size_t)j] = lerr;
+                                }
+                            } else {
+                                std::string ep = m.ckpt_prefix + ".experts." + std::to_string(e);
+                                if (!st.read_named_raw(ep + ".w1.weight",       dst,                                           eb.w1_packed, lerr) ||
+                                    !st.read_named_raw(ep + ".w1.weight_scale", dst + eb.w1_packed,                            eb.w1_scale,  lerr) ||
+                                    !st.read_named_raw(ep + ".w2.weight",       dst + eb.w1_packed + eb.w1_scale,              eb.w2_packed, lerr) ||
+                                    !st.read_named_raw(ep + ".w2.weight_scale", dst + eb.w1_packed + eb.w1_scale + eb.w2_packed, eb.w2_scale, lerr)) {
+                                    berrs[(size_t)j] = lerr;
+                                }
                             }
                         });
                     }
@@ -874,14 +995,24 @@ struct NcEngine::Impl {
                 for (int j = 0; j < cnt; ++j) {
                     bths.emplace_back([&, j]() {
                         int e = mxfp4_ids[(size_t)(m.vram_slots + s0 + j)];
-                        std::string ep = m.ckpt_prefix + ".experts." + std::to_string(e);
                         uint8_t* dst = stage.data() + (size_t)j * eb.total();
                         std::string lerr;
-                        if (!st.read_named_raw(ep + ".w1.weight",       dst,                                           eb.w1_packed, lerr) ||
-                            !st.read_named_raw(ep + ".w1.weight_scale", dst + eb.w1_packed,                            eb.w1_scale,  lerr) ||
-                            !st.read_named_raw(ep + ".w2.weight",       dst + eb.w1_packed + eb.w1_scale,              eb.w2_packed, lerr) ||
-                            !st.read_named_raw(ep + ".w2.weight_scale", dst + eb.w1_packed + eb.w1_scale + eb.w2_packed, eb.w2_scale, lerr)) {
-                            berrs[(size_t)j] = lerr;
+                        if (is_gguf) {
+                            if (!gguf.read_expert_mxfp4(m.ckpt_prefix + ".ffn_up_exps.weight", e, (int64_t)I * L,
+                                                        dst, dst + eb.w1_packed, lerr) ||
+                                !gguf.read_expert_mxfp4(m.ckpt_prefix + ".ffn_down_exps.weight", e, (int64_t)L * I,
+                                                        dst + eb.w1_packed + eb.w1_scale,
+                                                        dst + eb.w1_packed + eb.w1_scale + eb.w2_packed, lerr)) {
+                                berrs[(size_t)j] = lerr;
+                            }
+                        } else {
+                            std::string ep = m.ckpt_prefix + ".experts." + std::to_string(e);
+                            if (!st.read_named_raw(ep + ".w1.weight",       dst,                                           eb.w1_packed, lerr) ||
+                                !st.read_named_raw(ep + ".w1.weight_scale", dst + eb.w1_packed,                            eb.w1_scale,  lerr) ||
+                                !st.read_named_raw(ep + ".w2.weight",       dst + eb.w1_packed + eb.w1_scale,              eb.w2_packed, lerr) ||
+                                !st.read_named_raw(ep + ".w2.weight_scale", dst + eb.w1_packed + eb.w1_scale + eb.w2_packed, eb.w2_scale, lerr)) {
+                                berrs[(size_t)j] = lerr;
+                            }
                         }
                     });
                 }
@@ -1485,8 +1616,14 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     opts_ = opts;
     auto t0 = std::chrono::steady_clock::now();
 
-    if (!parse_nc_config(opts.model_dir + "/params.json", cfg_, err)) return false;
-    if (!impl_->st.open(opts.model_dir, err)) return false;
+    impl_->is_gguf = GgufDir::is_gguf_path(opts.model_dir);
+    if (impl_->is_gguf) {
+        if (!impl_->gguf.open(opts.model_dir, err)) return false;
+        cfg_ = impl_->gguf.cfg;
+    } else {
+        if (!parse_nc_config(opts.model_dir + "/params.json", cfg_, err)) return false;
+        if (!impl_->st.open(opts.model_dir, err)) return false;
+    }
 
     impl_->eb.w1_packed = (size_t)cfg_.expert_hidden_dim * (size_t)(cfg_.expert_latent_dim / 2);
     impl_->eb.w1_scale  = (size_t)cfg_.expert_hidden_dim * (size_t)(cfg_.expert_latent_dim / 32);
@@ -1625,7 +1762,11 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
 
     const size_t emb_elems = (size_t)cfg_.vocab_size * (size_t)cfg_.dim;
     impl_->tok_embeddings.reset(new uint16_t[emb_elems]);
-    if (!impl_->st.read_bf16("tok_embeddings.weight", impl_->tok_embeddings.get(), emb_elems, err)) return false;
+    if (impl_->is_gguf) {
+        if (!impl_->gguf.read_bf16("token_embd.weight", impl_->tok_embeddings.get(), emb_elems, err)) return false;
+    } else {
+        if (!impl_->st.read_bf16("tok_embeddings.weight", impl_->tok_embeddings.get(), emb_elems, err)) return false;
+    }
 
     const int Tmax = opts.max_chunk;
     const int H = cfg_.dim;
@@ -1738,68 +1879,183 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         auto& bw = impl_->blocks[(size_t)b];
         bw.gpu_slot = gi;
         bw.spec = spec;
-        std::string mpref = "layers." + std::to_string(spec.mixer_sublayer);
+        if (impl_->is_gguf) {
+            std::string bp = "blk." + std::to_string(b);
+            if (!impl_->upload_bf16(g, bp + ".attn_norm.weight", H, bw.attn_norm, err)) return false;
+            if (!impl_->load_wide_conn_gguf(g, bp, "attn", cfg_.wide_max_forget, bw.attn_conn, err)) return false;
 
-        if (!impl_->upload_bf16(g, mpref + ".attention_norm.weight", H, bw.attn_norm, err)) return false;
-        if (!impl_->load_wide_conn(g, mpref + ".attention_connection", bw.attn_conn, err)) return false;
+            if (spec.mixer == MixerKind::GDP) {
+                const int hh = cfg_.gdp_num_householder;
+                const int nh = cfg_.gdp_n_v_heads;
+                const int nkh = cfg_.gdp_n_qk_heads;
+                auto unpermute_uhd = [&](uint16_t* dst_buf, const uint16_t* src_buf, int d_per_head, int n_h, int row_width) {
+                    const size_t block_elems = (size_t)d_per_head * (size_t)row_width;
+                    for (int h = 0; h < n_h; ++h) {
+                        for (int u = 0; u < hh; ++u) {
+                            const size_t src_idx = ((size_t)u * n_h + h) * block_elems;
+                            const size_t dst_idx = ((size_t)h * hh + u) * block_elems;
+                            std::memcpy(dst_buf + dst_idx, src_buf + src_idx, block_elems * sizeof(uint16_t));
+                        }
+                    }
+                };
+                {
+                    const int total_N = cfg_.gdp_q_dim() + cfg_.gdp_k_dim() + cfg_.gdp_v_dim()
+                                      + cfg_.gdp_o_dim() + nh + nh * hh;
+                    std::vector<uint16_t> buf((size_t)total_N * (size_t)H);
+                    size_t off = 0;
+                    auto load_row_chunk = [&](const std::string& tname, int nrows) -> bool {
+                        if (!impl_->gguf.read_bf16(tname, buf.data() + off * (size_t)H, (size_t)nrows * (size_t)H, err)) return false;
+                        off += (size_t)nrows;
+                        return true;
+                    };
+                    auto load_unperm_chunk = [&](const std::string& tname, int nrows, int n_h, int d_per_h) -> bool {
+                        std::vector<uint16_t> raw_u((size_t)nrows * (size_t)H);
+                        if (!impl_->gguf.read_bf16(tname, raw_u.data(), (size_t)nrows * (size_t)H, err)) return false;
+                        unpermute_uhd(buf.data() + off * (size_t)H, raw_u.data(), d_per_h, n_h, H);
+                        off += (size_t)nrows;
+                        return true;
+                    };
+                    if (!load_row_chunk(bp + ".attn_q.weight", cfg_.gdp_q_dim())) return false;
+                    if (!load_unperm_chunk(bp + ".attn_k.weight", cfg_.gdp_k_dim(), nkh, cfg_.gdp_qk_head_dim)) return false;
+                    if (!load_unperm_chunk(bp + ".attn_v.weight", cfg_.gdp_v_dim(), nh, cfg_.gdp_v_head_dim)) return false;
+                    if (!load_row_chunk(bp + ".attn_gate.weight", cfg_.gdp_o_dim())) return false;
+                    if (!load_row_chunk(bp + ".ssm_alpha.weight", nh)) return false;
+                    if (!load_unperm_chunk(bp + ".ssm_beta.weight", nh * hh, nh, 1)) return false;
 
-        if (spec.mixer == MixerKind::GDP) {
-            std::string ap = mpref + ".attention";
-            std::vector<std::pair<std::string, int>> gdp_items = {
-                {ap + ".wq.weight", cfg_.gdp_q_dim()},
-                {ap + ".wk.weight", cfg_.gdp_k_dim()},
-                {ap + ".wv.weight", cfg_.gdp_v_dim()},
-                {ap + ".wo_gate.weight", cfg_.gdp_o_dim()},
-                {ap + ".w_decay.weight", cfg_.gdp_n_v_heads},
-                {ap + ".w_beta.weight", cfg_.gdp_n_v_heads * cfg_.gdp_num_householder},
-            };
-            if (!impl_->try_upload_linear_stacked(g, gdp_items, H, bw.gdp.w_fused_in, bw.gdp.has_fused_in, err)) return false;
-            if (!bw.gdp.has_fused_in) {
-                if (!impl_->upload_linear(g, ap + ".wq.weight", cfg_.gdp_q_dim(), H, bw.gdp.wq, err)) return false;
-                if (!impl_->upload_linear(g, ap + ".wk.weight", cfg_.gdp_k_dim(), H, bw.gdp.wk, err)) return false;
-                if (!impl_->upload_linear(g, ap + ".wv.weight", cfg_.gdp_v_dim(), H, bw.gdp.wv, err)) return false;
-                if (!impl_->upload_linear(g, ap + ".wo_gate.weight", cfg_.gdp_o_dim(), H, bw.gdp.wo_gate, err)) return false;
-                if (!impl_->upload_linear(g, ap + ".w_decay.weight", cfg_.gdp_n_v_heads, H, bw.gdp.w_decay, err)) return false;
-                if (!impl_->upload_linear(g, ap + ".w_beta.weight", cfg_.gdp_n_v_heads * cfg_.gdp_num_householder, H, bw.gdp.w_beta, err)) return false;
+                    bw.gdp.w_fused_in = NcLinearWeight{};
+                    bw.gdp.w_fused_in.N = total_N;
+                    bw.gdp.w_fused_in.K = H;
+                    bw.gdp.w_fused_in.is_fp8 = false;
+                    g.max_linear_elems = std::max(g.max_linear_elems, (size_t)total_N * (size_t)H);
+                    g.max_linear_io    = std::max(g.max_linear_io, (size_t)(total_N + H));
+                    bw.gdp.w_fused_in.bf16 = g.dev_alloc<__nv_bfloat16>((size_t)total_N * (size_t)H, err);
+                    if (!bw.gdp.w_fused_in.bf16) return false;
+                    NC_CUDA_CHECK(cudaMemcpy(bw.gdp.w_fused_in.bf16, buf.data(), (size_t)total_N * (size_t)H * 2, cudaMemcpyHostToDevice));
+                    bw.gdp.has_fused_in = true;
+                }
+                const size_t dq4 = (size_t)cfg_.gdp_q_dim() * 4;
+                const size_t dk4 = (size_t)cfg_.gdp_k_dim() * 4;
+                const size_t dv4 = (size_t)cfg_.gdp_v_dim() * 4;
+                std::vector<float> conv_f32(dq4 + dk4 + dv4);
+                if (!impl_->gguf.read_f32(bp + ".ssm_conv1d.weight", conv_f32.data(), conv_f32.size(), err)) return false;
+                auto upload_conv_slice = [&](size_t off, size_t cnt, int n_h, int d_per_h, bool unperm, __nv_bfloat16*& dst) -> bool {
+                    dst = g.dev_alloc<__nv_bfloat16>(cnt, err);
+                    if (!dst) return false;
+                    std::vector<uint16_t> bf(cnt);
+                    for (size_t i = 0; i < cnt; ++i) bf[i] = GgufDir::f32_to_bf16(conv_f32[off + i]);
+                    if (unperm) {
+                        std::vector<uint16_t> bf_unperm(cnt);
+                        unpermute_uhd(bf_unperm.data(), bf.data(), d_per_h, n_h, 4);
+                        NC_CUDA_CHECK(cudaMemcpy(dst, bf_unperm.data(), cnt * 2, cudaMemcpyHostToDevice));
+                    } else {
+                        NC_CUDA_CHECK(cudaMemcpy(dst, bf.data(), cnt * 2, cudaMemcpyHostToDevice));
+                    }
+                    return true;
+                };
+                if (!upload_conv_slice(0, dq4, nkh, cfg_.gdp_qk_head_dim, false, bw.gdp.q_conv1d)) return false;
+                if (!upload_conv_slice(dq4, dk4, nkh, cfg_.gdp_qk_head_dim, true, bw.gdp.k_conv1d)) return false;
+                if (!upload_conv_slice(dq4 + dk4, dv4, nh, cfg_.gdp_v_head_dim, true, bw.gdp.v_conv1d)) return false;
+                {
+                    std::vector<float> a_neg(cfg_.gdp_n_v_heads);
+                    if (!impl_->gguf.read_f32(bp + ".ssm_a.weight", a_neg.data(), cfg_.gdp_n_v_heads, err)) return false;
+                    for (int h = 0; h < cfg_.gdp_n_v_heads; ++h) {
+                        a_neg[(size_t)h] = std::log(std::max(1e-30f, -a_neg[(size_t)h]));
+                    }
+                    bw.gdp.A_log = g.dev_alloc<float>(cfg_.gdp_n_v_heads, err);
+                    if (!bw.gdp.A_log) return false;
+                    NC_CUDA_CHECK(cudaMemcpy(bw.gdp.A_log, a_neg.data(), (size_t)cfg_.gdp_n_v_heads * sizeof(float), cudaMemcpyHostToDevice));
+                }
+                if (!impl_->upload_f32(g, bp + ".ssm_dt.bias", cfg_.gdp_n_v_heads, bw.gdp.dt_bias, err)) return false;
+                if (!impl_->upload_bf16(g, bp + ".ssm_norm.weight", cfg_.gdp_o_dim(), bw.gdp.o_norm, err)) return false;
+                if (!impl_->upload_linear(g, bp + ".attn_output.weight", H, cfg_.gdp_o_dim(), bw.gdp.wo, err)) return false;
+
+                auto& gs = impl_->gdp_states[(size_t)spec.gdp_idx];
+                if (!(gs.q_conv = g.dev_alloc<__nv_bfloat16>((size_t)cfg_.gdp_q_dim() * 3, err))) return false;
+                if (!(gs.k_conv = g.dev_alloc<__nv_bfloat16>((size_t)cfg_.gdp_k_dim() * 3, err))) return false;
+                if (!(gs.v_conv = g.dev_alloc<__nv_bfloat16>((size_t)cfg_.gdp_v_dim() * 3, err))) return false;
+                if (!(gs.ssm    = g.dev_alloc<float>((size_t)cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim, err))) return false;
+            } else {
+                if (!impl_->load_dsa(g, bp, cfg_, bw.dsa, err)) return false;
+                auto& dc = impl_->dsa_caches[(size_t)spec.dsa_idx];
+                if (!(dc.k_cache     = g.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg_.head_dim, err))) return false;
+                if (!(dc.v_cache     = g.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg_.head_dim, err))) return false;
+                if (!(dc.idx_k_cache = g.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg_.dsa_head_dim, err))) return false;
             }
-            if (!impl_->upload_bf16(g, ap + ".q_conv1d.weight", (size_t)cfg_.gdp_q_dim() * 4, bw.gdp.q_conv1d, err)) return false;
-            if (!impl_->upload_bf16(g, ap + ".k_conv1d.weight", (size_t)cfg_.gdp_k_dim() * 4, bw.gdp.k_conv1d, err)) return false;
-            if (!impl_->upload_bf16(g, ap + ".v_conv1d.weight", (size_t)cfg_.gdp_v_dim() * 4, bw.gdp.v_conv1d, err)) return false;
-            if (!impl_->upload_f32(g, ap + ".decay.A_log", cfg_.gdp_n_v_heads, bw.gdp.A_log, err)) return false;
-            if (!impl_->upload_f32(g, ap + ".decay.dt_bias", cfg_.gdp_n_v_heads, bw.gdp.dt_bias, err)) return false;
-            if (!impl_->upload_bf16(g, ap + ".o_norm.weight", cfg_.gdp_o_dim(), bw.gdp.o_norm, err)) return false;
-            if (!impl_->upload_linear(g, ap + ".wo.weight", H, cfg_.gdp_o_dim(), bw.gdp.wo, err)) return false;
 
-            auto& gs = impl_->gdp_states[(size_t)spec.gdp_idx];
-            if (!(gs.q_conv = g.dev_alloc<__nv_bfloat16>((size_t)cfg_.gdp_q_dim() * 3, err))) return false;
-            if (!(gs.k_conv = g.dev_alloc<__nv_bfloat16>((size_t)cfg_.gdp_k_dim() * 3, err))) return false;
-            if (!(gs.v_conv = g.dev_alloc<__nv_bfloat16>((size_t)cfg_.gdp_v_dim() * 3, err))) return false;
-            if (!(gs.ssm    = g.dev_alloc<float>((size_t)cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim, err))) return false;
-            if (opts.load_mtp) {
-                if (!(gs.q_conv_hist = g.dev_alloc<__nv_bfloat16>((size_t)4 * cfg_.gdp_q_dim() * 3, err))) return false;
-                if (!(gs.k_conv_hist = g.dev_alloc<__nv_bfloat16>((size_t)4 * cfg_.gdp_k_dim() * 3, err))) return false;
-                if (!(gs.v_conv_hist = g.dev_alloc<__nv_bfloat16>((size_t)4 * cfg_.gdp_v_dim() * 3, err))) return false;
-                if (!(gs.ssm_hist    = g.dev_alloc<float>((size_t)4 * cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim, err))) return false;
+            if (spec.ffn == FfnKind::DENSE) {
+                if (!impl_->upload_bf16(g, bp + ".ffn_norm.weight", H, bw.ffn_norm, err)) return false;
+                if (!impl_->load_wide_conn_gguf(g, bp, "ffn", cfg_.wide_max_forget, bw.ffn_conn, err)) return false;
+                if (!impl_->upload_linear(g, bp + ".ffn_up.weight", cfg_.hidden_dim, H, bw.dense.w1, err)) return false;
+                if (!impl_->upload_linear(g, bp + ".ffn_down.weight", H, cfg_.hidden_dim, bw.dense.w2, err)) return false;
+            } else if (spec.ffn == FfnKind::MOE) {
+                if (!impl_->upload_bf16(g, bp + ".ffn_norm.weight", H, bw.ffn_norm, err)) return false;
+                if (!impl_->load_wide_conn_gguf(g, bp, "ffn", cfg_.wide_max_forget, bw.ffn_conn, err)) return false;
+                if (!impl_->load_moe_dense_only(g, bp, cfg_, true, bw.moe, err)) return false;
             }
         } else {
-            if (!impl_->load_dsa(g, mpref + ".attention", cfg_, bw.dsa, err)) return false;
-            auto& dc = impl_->dsa_caches[(size_t)spec.dsa_idx];
-            if (!(dc.k_cache     = g.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg_.head_dim, err))) return false;
-            if (!(dc.v_cache     = g.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg_.head_dim, err))) return false;
-            if (!(dc.idx_k_cache = g.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg_.dsa_head_dim, err))) return false;
-        }
+            std::string mpref = "layers." + std::to_string(spec.mixer_sublayer);
 
-        if (spec.ffn == FfnKind::DENSE) {
-            std::string fpref = "layers." + std::to_string(spec.ffn_sublayer);
-            if (!impl_->upload_bf16(g, fpref + ".ffn_norm.weight", H, bw.ffn_norm, err)) return false;
-            if (!impl_->load_wide_conn(g, fpref + ".ffn_connection", bw.ffn_conn, err)) return false;
-            if (!impl_->upload_linear(g, fpref + ".ffn.ffn.w1.weight", cfg_.hidden_dim, H, bw.dense.w1, err)) return false;
-            if (!impl_->upload_linear(g, fpref + ".ffn.ffn.w2.weight", H, cfg_.hidden_dim, bw.dense.w2, err)) return false;
-        } else if (spec.ffn == FfnKind::MOE) {
-            std::string fpref = "layers." + std::to_string(spec.ffn_sublayer);
-            if (!impl_->upload_bf16(g, fpref + ".ffn_norm.weight", H, bw.ffn_norm, err)) return false;
-            if (!impl_->load_wide_conn(g, fpref + ".ffn_connection", bw.ffn_conn, err)) return false;
-            if (!impl_->load_moe_dense_only(g, fpref, cfg_, true, bw.moe, err)) return false;
+            if (!impl_->upload_bf16(g, mpref + ".attention_norm.weight", H, bw.attn_norm, err)) return false;
+            if (!impl_->load_wide_conn(g, mpref + ".attention_connection", bw.attn_conn, err)) return false;
+
+            if (spec.mixer == MixerKind::GDP) {
+                std::string ap = mpref + ".attention";
+                std::vector<std::pair<std::string, int>> gdp_items = {
+                    {ap + ".wq.weight", cfg_.gdp_q_dim()},
+                    {ap + ".wk.weight", cfg_.gdp_k_dim()},
+                    {ap + ".wv.weight", cfg_.gdp_v_dim()},
+                    {ap + ".wo_gate.weight", cfg_.gdp_o_dim()},
+                    {ap + ".w_decay.weight", cfg_.gdp_n_v_heads},
+                    {ap + ".w_beta.weight", cfg_.gdp_n_v_heads * cfg_.gdp_num_householder},
+                };
+                if (!impl_->try_upload_linear_stacked(g, gdp_items, H, bw.gdp.w_fused_in, bw.gdp.has_fused_in, err)) return false;
+                if (!bw.gdp.has_fused_in) {
+                    if (!impl_->upload_linear(g, ap + ".wq.weight", cfg_.gdp_q_dim(), H, bw.gdp.wq, err)) return false;
+                    if (!impl_->upload_linear(g, ap + ".wk.weight", cfg_.gdp_k_dim(), H, bw.gdp.wk, err)) return false;
+                    if (!impl_->upload_linear(g, ap + ".wv.weight", cfg_.gdp_v_dim(), H, bw.gdp.wv, err)) return false;
+                    if (!impl_->upload_linear(g, ap + ".wo_gate.weight", cfg_.gdp_o_dim(), H, bw.gdp.wo_gate, err)) return false;
+                    if (!impl_->upload_linear(g, ap + ".w_decay.weight", cfg_.gdp_n_v_heads, H, bw.gdp.w_decay, err)) return false;
+                    if (!impl_->upload_linear(g, ap + ".w_beta.weight", cfg_.gdp_n_v_heads * cfg_.gdp_num_householder, H, bw.gdp.w_beta, err)) return false;
+                }
+                if (!impl_->upload_bf16(g, ap + ".q_conv1d.weight", (size_t)cfg_.gdp_q_dim() * 4, bw.gdp.q_conv1d, err)) return false;
+                if (!impl_->upload_bf16(g, ap + ".k_conv1d.weight", (size_t)cfg_.gdp_k_dim() * 4, bw.gdp.k_conv1d, err)) return false;
+                if (!impl_->upload_bf16(g, ap + ".v_conv1d.weight", (size_t)cfg_.gdp_v_dim() * 4, bw.gdp.v_conv1d, err)) return false;
+                if (!impl_->upload_f32(g, ap + ".decay.A_log", cfg_.gdp_n_v_heads, bw.gdp.A_log, err)) return false;
+                if (!impl_->upload_f32(g, ap + ".decay.dt_bias", cfg_.gdp_n_v_heads, bw.gdp.dt_bias, err)) return false;
+                if (!impl_->upload_bf16(g, ap + ".o_norm.weight", cfg_.gdp_o_dim(), bw.gdp.o_norm, err)) return false;
+                if (!impl_->upload_linear(g, ap + ".wo.weight", H, cfg_.gdp_o_dim(), bw.gdp.wo, err)) return false;
+
+                auto& gs = impl_->gdp_states[(size_t)spec.gdp_idx];
+                if (!(gs.q_conv = g.dev_alloc<__nv_bfloat16>((size_t)cfg_.gdp_q_dim() * 3, err))) return false;
+                if (!(gs.k_conv = g.dev_alloc<__nv_bfloat16>((size_t)cfg_.gdp_k_dim() * 3, err))) return false;
+                if (!(gs.v_conv = g.dev_alloc<__nv_bfloat16>((size_t)cfg_.gdp_v_dim() * 3, err))) return false;
+                if (!(gs.ssm    = g.dev_alloc<float>((size_t)cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim, err))) return false;
+                if (opts.load_mtp) {
+                    if (!(gs.q_conv_hist = g.dev_alloc<__nv_bfloat16>((size_t)4 * cfg_.gdp_q_dim() * 3, err))) return false;
+                    if (!(gs.k_conv_hist = g.dev_alloc<__nv_bfloat16>((size_t)4 * cfg_.gdp_k_dim() * 3, err))) return false;
+                    if (!(gs.v_conv_hist = g.dev_alloc<__nv_bfloat16>((size_t)4 * cfg_.gdp_v_dim() * 3, err))) return false;
+                    if (!(gs.ssm_hist    = g.dev_alloc<float>((size_t)4 * cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim, err))) return false;
+                }
+            } else {
+                if (!impl_->load_dsa(g, mpref + ".attention", cfg_, bw.dsa, err)) return false;
+                auto& dc = impl_->dsa_caches[(size_t)spec.dsa_idx];
+                if (!(dc.k_cache     = g.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg_.head_dim, err))) return false;
+                if (!(dc.v_cache     = g.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg_.head_dim, err))) return false;
+                if (!(dc.idx_k_cache = g.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg_.dsa_head_dim, err))) return false;
+            }
+
+            if (spec.ffn == FfnKind::DENSE) {
+                std::string fpref = "layers." + std::to_string(spec.ffn_sublayer);
+                if (!impl_->upload_bf16(g, fpref + ".ffn_norm.weight", H, bw.ffn_norm, err)) return false;
+                if (!impl_->load_wide_conn(g, fpref + ".ffn_connection", bw.ffn_conn, err)) return false;
+                if (!impl_->upload_linear(g, fpref + ".ffn.ffn.w1.weight", cfg_.hidden_dim, H, bw.dense.w1, err)) return false;
+                if (!impl_->upload_linear(g, fpref + ".ffn.ffn.w2.weight", H, cfg_.hidden_dim, bw.dense.w2, err)) return false;
+            } else if (spec.ffn == FfnKind::MOE) {
+                std::string fpref = "layers." + std::to_string(spec.ffn_sublayer);
+                if (!impl_->upload_bf16(g, fpref + ".ffn_norm.weight", H, bw.ffn_norm, err)) return false;
+                if (!impl_->load_wide_conn(g, fpref + ".ffn_connection", bw.ffn_conn, err)) return false;
+                if (!impl_->load_moe_dense_only(g, fpref, cfg_, true, bw.moe, err)) return false;
+            }
         }
 
         size_t fb1 = 0;
@@ -1813,8 +2069,13 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         size_t fb0 = 0, tb = 0;
         cudaMemGetInfo(&fb0, &tb);
 
-        if (!impl_->upload_f32(gl, "wide_residual_readout.read_logit", 3, gl.d_readout_logit, err)) return false;
-        if (!impl_->upload_bf16(gl, "norm.weight", H, gl.d_final_norm_w, err)) return false;
+        if (impl_->is_gguf) {
+            if (!impl_->upload_f32_inv_sigmoid(gl, "hc_head_read.weight", 3, gl.d_readout_logit, err)) return false;
+            if (!impl_->upload_bf16(gl, "output_norm.weight", H, gl.d_final_norm_w, err)) return false;
+        } else {
+            if (!impl_->upload_f32(gl, "wide_residual_readout.read_logit", 3, gl.d_readout_logit, err)) return false;
+            if (!impl_->upload_bf16(gl, "norm.weight", H, gl.d_final_norm_w, err)) return false;
+        }
         if (!impl_->upload_linear(gl, "output.weight", cfg_.vocab_size, H, gl.output_w, err)) return false;
         if (!(gl.d_final_h      = gl.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
         if (!(gl.d_saved_last_h = gl.dev_alloc<__nv_bfloat16>(H, err))) return false;
@@ -1822,7 +2083,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!(gl.d_argmax_id    = gl.dev_alloc<int32_t>(64, err))) return false;
         if (!(gl.d_argmax_val   = gl.dev_alloc<float>(64, err))) return false;
 
-        if (opts.load_mtp && cfg_.has_mtp && impl_->st.find("mtp_linear.weight")) {
+        if (opts.load_mtp && cfg_.has_mtp && !impl_->is_gguf && impl_->st.find("mtp_linear.weight")) {
             auto& m = impl_->mtp;
             m.gpu_slot = n_gpus - 1;
             if (!impl_->upload_bf16(gl, "mtp_norm_e.weight", H, m.norm_e, err)) return false;
