@@ -832,7 +832,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 2385,
+     "line": 2395,
      "value": "\"1\""
     }
    ],
@@ -995,7 +995,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 2386,
+     "line": 2396,
      "value": "\"copy\""
     }
    ],
@@ -5869,7 +5869,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4981,
+     "line": 4991,
      "value": "\"1\""
     }
    ],
@@ -6494,7 +6494,7 @@
    "launch_reads": [
     {
      "file": "terminal/setup.py",
-     "line": 9739
+     "line": 9749
     }
    ],
    "doc_mentions": [
@@ -11268,7 +11268,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4984,
+     "line": 4994,
      "value": "\"1\""
     }
    ],
@@ -12955,7 +12955,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4980,
+     "line": 4990,
      "value": "\"1\""
     }
    ],
@@ -13152,7 +13152,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4980,
+     "line": 4990,
      "value": "\"1\""
     }
    ],
@@ -13297,7 +13297,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4980,
+     "line": 4990,
      "value": "\"1\""
     }
    ],
@@ -13477,7 +13477,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4980,
+     "line": 4990,
      "value": "\"2\""
     }
    ],
@@ -13682,7 +13682,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4984,
+     "line": 4994,
      "value": "\"1\""
     }
    ],
@@ -38121,7 +38121,7 @@
    "last_date": "2026-12-17",
    "status": "opt-in",
    "owner": "kqp-intel",
-   "note": "Opt-in Intel Arc Pro B70 (Xe2 BMG-G31, >=28 GiB VRAM) K-Quant Parallel optimizations (KqSplit<10/11> Q2_K/Q3_K, SG16 E4/E2 fused GU+SwiGLU+Q8_1 and Down, paired HV=32 GDN prefill, zero-wait verify staging, multi-slot batching). Per-device matched; off by default.",
+   "note": "experimental: with the draft layer on, the engine stops at the first request (fix planned). Opt-in Intel Arc Pro B70 (Xe2 BMG-G31, >=28 GiB VRAM) K-Quant Parallel optimizations (KqSplit<10/11> Q2_K/Q3_K, SG16 E4/E2 fused GU+SwiGLU+Q8_1 and Down, paired HV=32 GDN prefill, zero-wait verify staging, multi-slot batching); per-device matched. Off by default in 0.2.34: on devcloud2, KQP on with the Control's default draft layer makes the engine exit at the first request (\"fused_gr_read_multi: invalid arguments\"), a 0.2.35 item. The Control's default for it is built (serve/kqp_default.py, B70_DEFAULT_ON = False, Windows only, K-quant GGUF tiers, BUILD.json verify_max_t >= 128) but not switched on: it never sets STRATA_KQP_B70; a person's own value passes through. STRATA_KQP_B70_BURST_ADMIT stays off unless set. Measured when set (Windows B70, W=128): C1 8K prefill +8.9%, decode +4.2%, C64 1K/128 wall x1.26, TTFT p95 50 -> 17 s.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -38259,7 +38259,7 @@
    "last_date": "2026-12-15",
    "status": "opt-in",
    "owner": "kqp-intel",
-   "note": "Exactness guard paired with STRATA_KQP_B70=1: forces strictly bit-exact / 0-ULP kernel paths on Intel Arc Pro B70.",
+   "note": "experimental: with the draft layer on, the engine stops at the first request (fix planned). Exactness guard paired with STRATA_KQP_B70=1: forces strictly bit-exact / 0-ULP kernel paths on Intel Arc Pro B70.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -38494,9 +38494,9 @@
    "since": null,
    "last_commit": "896f87424b",
    "last_date": "2026-12-16",
-   "status": "opt-in",
-   "owner": "kqp-scalar",
-   "note": "Master opt-in gate for K-quants parallel CUDA speedups (OFF by default; defaults to exact mode on sm_86/sm_89/sm_120).",
+   "status": "rollback",
+   "owner": "kqp-take",
+   "note": "On by default together with STRATA_KQP_PARALLEL=1 on the same NVIDIA starts (serve/kqp_default.py): single chats of the K-quant GGUF tiers only, exact mode, 0-ULP C1 / verify kernels; parallel 2 or more is opt-in (a crash at 16 slots on the 3090 is under investigation for 0.2.35). The same conditions, the same off switch: STRATA_KQP_CUDA=0 or STRATA_KQP_PARALLEL=0 in the environment or the run config's env keeps the whole pair out of the default: an explicit opt-out to the KQP-off wide-package path, which differs numerically from 0.2.33 at 12-row windows.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -38593,9 +38593,9 @@
    "since": null,
    "last_commit": "185ac0c0da",
    "last_date": "2026-12-16",
-   "status": "opt-in",
-   "owner": "metal",
-   "note": "Opt-in Apple Metal M-series kquant MoE (moe_hprep + NE=1..8 grouped dispatch + wide 16-row / 64-slot batching); OFF by default",
+   "status": "default",
+   "owner": "kqp-default",
+   "note": "On by default for a Qwen4 start on the Metal engine of a Mac (the Control sets STRATA_KQP_METAL=1; the engine itself reads it as off unless set): the installed engine is 0.1.84 or newer AND its BUILD.json / manifest says verify_max_t >= 64 (a W=8 package stays off). The person's value wins, 0 too. Turns on the joint multi-slot prefill (coalesce 64) and lets the Control's parallel count go past 8, up to what the Mac's memory holds (qwen4_fit.mac_slots_max; the RAM cap itself applies to every Qwen4 start on Metal, whatever this switch says). M5 GSQ, Control server: C16 x1.27, C64 x1.89, ids equal off/on.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -38725,9 +38725,9 @@
    "since": null,
    "last_commit": "931fa1bfe7",
    "last_date": "2026-12-16",
-   "status": "opt-in",
-   "owner": "kqp",
-   "note": "opt-in GSQ-RCO k-quants parallel / scalar optimization switch (off by default)",
+   "status": "rollback",
+   "owner": "kqp-take",
+   "note": "experimental: can stop the engine when many parallel chats finish together (fix planned). On by default for SINGLE CHATS only on NVIDIA (0.2.34 X4): the K-quant GGUF tiers (GSQ-RCO-*, UD-*) of Qwen4 on one sm_86 / sm_89 / sm_120 card whose engine package has the wide windows (BUILD.json verify_max_t >= 128), 'parallel' 1 or unset (exact mode, with STRATA_KQP_CUDA=1). Several chats at once (parallel 2 or more) get no default: parallel is opt-in (STRATA_KQP_PARALLEL=1 in the environment or the run config's env is honoured, 64 slots); on the RTX 3090 KQP on crashed silently at C16 (2 of 2 starts, KQP off 0 of 4), under investigation for 0.2.35. The .strata tiers (Compact / Balanced / Ultra) keep KQP off (single chats get the 12-token lookup window) until measured. 5070 / 3090 controls: W=128 + KQP on + --lookup-max-t 12 is bit-identical to the 0.2.33 engine, and KQP on is not slower at C1. The Control (serve/kqp_default.py) adds it only when the engine is 0.1.84 or newer and the person set none of the STRATA_KQP_PARALLEL / STRATA_KQP_CUDA names (any value, 0 too: their value wins and nothing is added) and no #8211 per-architecture switch (STRATA_SM120_PERF ...) is in force. A single chat also gets --lookup-max-t 12 where the lookup conditions hold (see STRATA_LOOKUP_MAX_T). KQP OFF on a wide package (STRATA_KQP_PARALLEL=0 or STRATA_KQP_CUDA=0) is an explicit opt-out: it differs numerically from 0.2.33 at 12-row windows. The X2 W=8 packages and a default build do not get it. Measured on a 3090 Control server: C32 x1.155, C48 x1.117 (opt-in).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -38793,7 +38793,7 @@
    "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "kqp",
-   "note": "opt-in GSQ-RCO k-quants parallel / scalar optimization switch (off by default)",
+   "note": "experimental: can stop the engine when many parallel chats finish together (fix planned). opt-in GSQ-RCO k-quants parallel / scalar optimization switch (off by default)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -39015,7 +39015,7 @@
    "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "kqp",
-   "note": "opt-in GSQ-RCO k-quants parallel / scalar optimization switch (off by default)",
+   "note": "experimental: can stop the engine when many parallel chats finish together (fix planned). Opt-in K-quant parallel path for the Radeon AI PRO R9700 (gfx1201, 30 GiB or more); off by default in 0.2.34: a draining-batch drafter-graph crash (a stale MtpDrafter prefill graph-exec handle in host code, under the slim batch-MTP drafter this switch also enables) is under investigation (0.2.35). The Control's default for it is built (serve/kqp_default.py, R9700_DEFAULT_ON = False) but not switched on: it never sets STRATA_KQP_R9700 / STRATA_KQP_R9700_EXACT; a person's own value passes through. Measured when set: GSQ C32 +8.1%, C64 +8.3%, TTFT -8..-10%; answers differ from off.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -39048,7 +39048,7 @@
    "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "kqp",
-   "note": "opt-in GSQ-RCO k-quants parallel / scalar optimization switch (off by default)",
+   "note": "experimental: can stop the engine when many parallel chats finish together (fix planned). Exact mode of STRATA_KQP_R9700=1 (the Control does not set it by default in 0.2.34; see STRATA_KQP_R9700).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -44087,7 +44087,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4984,
+     "line": 4994,
      "value": "\"1\""
     }
    ],
@@ -44680,9 +44680,9 @@
    "since": "v0.2.16",
    "last_commit": "4058aa782b",
    "last_date": "2026-11-17",
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "program",
-   "note": "[auto] documented for users (docs/DETAILS.md:1091)",
+   "note": "The engine's default of --lookup-max-t is 12 in the 8-row build for a single serve chat (suffix draft on, --spec 2 or more); STRATA_LOOKUP_MAX_T=0 turns it off. 0.2.34 X4: a wide-window CUDA package (BUILD.json verify_max_t above 8) has no such engine default (5-row windows: RTX 5070 107 against 161 tok/s), so for a Qwen4 single-chat start with the same conditions the Control passes --lookup-max-t 12 itself (serve/kqp_default.py lookup_args): for the K-quant GGUF tiers together with the NVIDIA KQP default (W=128 + KQP on + lookup 12 is bit-identical to the 0.2.33 engine), and for the .strata tiers (Compact / Balanced / Ultra, KQP off until measured) alone, which keeps 0.2.33's rewrite / agent speed. Not passed when the person gave --lookup-max-t or STRATA_LOOKUP_MAX_T=0 (then nothing is added), nor for a batch, a layer split, DFlash2, --lookup-chain. [auto] documented for users (docs/DETAILS.md:1091)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -47538,7 +47538,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 15471,
+     "line": 15602,
      "value": "\"1\" if stream else \"0\""
     }
    ],
@@ -48254,7 +48254,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 5269,
+     "line": 5279,
      "value": "\"1\""
     }
    ],
@@ -48502,7 +48502,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4983,
+     "line": 4993,
      "value": "\"1\""
     }
    ],
@@ -52421,7 +52421,7 @@
    "launch_reads": [
     {
      "file": "terminal/setup.py",
-     "line": 9738
+     "line": 9748
     }
    ],
    "doc_mentions": [
@@ -54020,7 +54020,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 2383,
+     "line": 2393,
      "value": "\"1\""
     }
    ],
@@ -54174,7 +54174,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 2382,
+     "line": 2392,
      "value": "\"1\""
     }
    ],
@@ -54260,7 +54260,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 2384,
+     "line": 2394,
      "value": "\"0.0\""
     }
    ],
@@ -57034,7 +57034,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4981,
+     "line": 4991,
      "value": "\"1\""
     }
    ],
@@ -59809,7 +59809,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4985,
+     "line": 4995,
      "value": "\"1\""
     }
    ],
@@ -69552,7 +69552,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4983,
+     "line": 4993,
      "value": "\"1\""
     }
    ],
@@ -69860,7 +69860,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4983,
+     "line": 4993,
      "value": "\"1\""
     }
    ],
@@ -70145,7 +70145,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4985,
+     "line": 4995,
      "value": "\"1\""
     }
    ],
@@ -76950,7 +76950,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4555,
+     "line": 4565,
      "value": "base.get(\"ramKeep\""
     }
    ],
@@ -78357,7 +78357,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 9713,
+     "line": 9723,
      "value": "6"
     },
     {
@@ -78448,7 +78448,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 8100,
+     "line": 8110,
      "value": "frozenset({\"0\""
     }
    ],
@@ -79307,12 +79307,12 @@
     },
     {
      "file": "terminal/setup.py",
-     "line": 2426,
+     "line": 2436,
      "value": "7"
     },
     {
      "file": "terminal/setup.py",
-     "line": 5270,
+     "line": 5280,
      "value": "\"0\""
     },
     {
@@ -81903,7 +81903,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4985,
+     "line": 4995,
      "value": "\"1\""
     }
    ],
@@ -83799,7 +83799,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 13088,
+     "line": 13139,
      "value": "1"
     }
    ],
@@ -89850,7 +89850,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4984,
+     "line": 4994,
      "value": "\"1\""
     }
    ],

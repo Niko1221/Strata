@@ -289,8 +289,9 @@ def _qwen4_slot_mib(ctx: int, kv: str = "int8", kv_resident: int = 0) -> tuple[f
 
 
 def kqp_parallel_requested(env: dict | None = None) -> bool:
-    """STRATA_KQP_PARALLEL is set (and not 0).  The kquants-parallel Control change still waiting for the owner (--batch-mtp kept
-    through drafting, serve/qwen4_kind.py) applies only then; unset = 0.2.33 behaviour."""
+    """STRATA_KQP_PARALLEL is set (and not 0) in `env`.  The kquants-parallel Control change (--batch-mtp kept through drafting, serve/qwen4_kind.py) applies then, and
+    since 0.2.34 X4 also where the Control turns the switch on by default for the start (serve/kqp_default.py parallel_on: that needs the run config, the card and the
+    package, so the start asks it; this reads the environment alone)."""
     have = os.environ if env is None else env
     return str(have.get("STRATA_KQP_PARALLEL", "") or "").strip() not in ("", "0")
 

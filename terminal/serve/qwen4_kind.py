@@ -422,7 +422,8 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
                 if args.count(flag) > 1:
                     i = len(args) - 1 - args[::-1].index(flag)
                     del args[i:i + 2]
-            if had_batch_mtp and "--batch-mtp" not in args and str(os.environ.get("STRATA_KQP_PARALLEL", "") or "").strip() not in ("", "0"):   # STRATA_KQP_PARALLEL only until the owner decides (vram_fit.kqp_parallel_requested)
+            from serve import kqp_default
+            if had_batch_mtp and "--batch-mtp" not in args and kqp_default.batch_mtp_keep(cfg, args):   # 0.2.34 X4: parallel 2 or more with STRATA_KQP_PARALLEL (the person's, any place they set it); a single chat never goes through the batch code (serve/kqp_default.py)
                 args.append("--batch-mtp")
     loop = cfg.get(qwen4_family.LOOP_CONFIG_KEY)
     backend = cfg.get("backend") or "cuda"
@@ -446,6 +447,8 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
                 args += pair
         if announce:
             print(f"[strata] Qwen4-35B-A3B: {qwen4_family.LOOP_WORDS}", flush=True)
+    from serve import kqp_default
+    args = args + kqp_default.lookup_args(cfg, args, announce=announce)       # a single chat on a wide-window (W>8) CUDA package gets the 8-row build's --lookup-max-t 12 (serve/kqp_default.py)
     return with_windows_vram_rule(cfg, args, announce=announce)
 
 
@@ -640,6 +643,21 @@ def with_rtx30_exact_env(cfg: dict, args: list, env: dict, *, cards=None, compon
         if announce:
             card = qwen4_family.rtx30_exact_card(cfg, cards=cards) or {}
             print(f"[strata] Qwen4-35B-A3B: {RTX30_EXACT_NOTE.format(name=card.get('name') or 'sm_86', gb=float(card.get('mib') or 0) / 1024.0)}", flush=True)
+        env.update(add)
+    return env
+
+
+KQP_METAL_NOTE = "this Mac runs the engine's joint multi-slot prefill and wide batch window by default (STRATA_KQP_METAL=1; the same answers, many chats at once faster); set STRATA_KQP_METAL=0 in the config's env (or the environment) to turn it off"
+
+
+def with_kqp_metal_env(cfg: dict, args: list, env: dict, *, components=None, platform_name: str | None = None, announce: bool = True) -> dict:
+    """env for a Qwen4 start on a Mac (Metal): STRATA_KQP_METAL=1 (qwen4_family.kqp_metal_default_env) when the installed engine has it AND was built with a wide window (BUILD.json verify_max_t >= 64).
+    Called after the config's own env went into env: the name there (the shell or the config, 0 too) is the person's and is left alone.  Nothing for another backend or platform, or an older / narrow engine."""
+    from strata_control import qwen4_family
+    add = qwen4_family.kqp_metal_default_env(cfg, env=env, components=components, platform_name=platform_name)
+    if add:
+        if announce:
+            print(f"[strata] Qwen4-35B-A3B: {KQP_METAL_NOTE}", flush=True)
         env.update(add)
     return env
 

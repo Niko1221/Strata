@@ -136,6 +136,23 @@ if COALESCE_PREFILL == 0 and sys.platform == "darwin" and not os.environ.get("ST
     COALESCE_PREFILL = 64
     if not os.environ.get("STRATA_COALESCE_WAIT_MS"):
         COALESCE_WAIT_MS = 20
+_KQP_METAL_SAID: set = set()
+
+
+def kqp_metal_coalesce(env: dict, *, platform_name: str | None = None) -> bool:
+    """A Qwen4 Mac start whose engine env has STRATA_KQP_METAL on (the Control's default or the person's value): BCO joint multi-slot prefill (coalesce 64, wait 20 ms), unless STRATA_COALESCE_PREFILL names a value
+    (0 too) or the process already coalesces.  True when it was turned on."""
+    global COALESCE_PREFILL, COALESCE_WAIT_MS
+    if (platform_name or sys.platform) != "darwin" or COALESCE_PREFILL or env.get("STRATA_COALESCE_PREFILL") not in (None, ""):
+        return False
+    if str(env.get("STRATA_KQP_METAL") or "").strip().lower() in ("", "0", "false", "off", "no"):
+        return False
+    COALESCE_PREFILL = 64
+    if not env.get("STRATA_COALESCE_WAIT_MS"):
+        COALESCE_WAIT_MS = 20
+    return True
+
+
 from serve.server_parts.core import (  # noqa: F401  (moved unchanged, file split)
     Detokenizer,
     NO_LINE,
@@ -354,6 +371,7 @@ from serve import ling32_kind  # noqa: E402
 from serve import ling32_dialect  # noqa: E402
 from serve import qwen4_kind  # noqa: E402
 from serve import hip_graph_env  # noqa: E402
+from serve import kqp_default  # noqa: E402
 from serve import qwen4_dialect  # noqa: E402
 from serve.webfiles import subtree_file as web_subtree_file  # noqa: E402
 from strata_control import engine_component  # noqa: E402
@@ -4454,6 +4472,11 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
         qwen4_kind.with_batch_slot_env(cfg, user_args.merge(list(cfg.get("args") or []), user_args.capture(cfg)), env)      # a main-route tier with several requests at once: the slots' K/V grows on demand (the engine reserves the whole context per slot otherwise)
         qwen4_kind.with_dense_arena_env(cfg, user_args.merge(list(cfg.get("args") or []), user_args.capture(cfg)), env)     # a main-route tier on NVIDIA: the dense projections in one VRAM slab (more expert slots)
         qwen4_kind.with_rtx30_exact_env(cfg, user_args.merge(list(cfg.get("args") or []), user_args.capture(cfg)), env)      # one discrete RTX 30 (sm_86) card of 20 GiB or more: the engine's bit-exact kernels (STRATA_RTX30_Q4_EXACT=1; a name of the person's, =0 too, wins)
+        kqp_default.with_kqp_default_env(cfg, user_args.merge(list(cfg.get("args") or []), user_args.capture(cfg)), env)     # 0.2.34 X4: the KQP switches for parallel chats on a measured card with a W=128 package (serve/kqp_default.py; a name of the person's wins, =0 too)
+        if sys.platform == "darwin" and cfg.get("backend") == "metal":
+            qwen4_kind.with_kqp_metal_env(cfg, [], env, announce="kqp_metal" not in _KQP_METAL_SAID)    # a Mac, an engine with STRATA_KQP_METAL and a wide window: on (the person's value, 0 too, wins); said once
+            _KQP_METAL_SAID.add("kqp_metal")
+            kqp_metal_coalesce(env)                          # ... and its joint multi-slot prefill in this server
     # #6497: honor an explicit CPU thread cap (`--pool-workers N` or `threads`) in OpenMP/BLAS runtimes too unless
     # the user already set OMP_NUM_THREADS explicitly.
     pw = _configured_pool_workers(cfg)

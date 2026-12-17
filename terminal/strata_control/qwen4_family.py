@@ -597,7 +597,11 @@ PARALLEL_FLAGS = ("--parallel", "--batch", "--slots")      # the engine's spelli
 #: offered (the install brings the current one).  None would hide them on every Mac.
 METAL_KQ_ENGINE = "0.1.81"
 ENGINE_FEATURE_MIN = {"parallel": "0.1.75", "ram_reserve": "0.1.75", "context_1m": "0.1.75", "vision": "0.1.75", "metal_q5_q8": "0.1.74.1", "gsq_rco": "0.1.76", "exact_defaults": "0.1.76",
-                      "gsq_kq": "0.1.81", "metal_kquants": METAL_KQ_ENGINE, "rtx30_exact": "0.1.83", "hip_linux_kv_grow": "0.1.84"}
+                      "gsq_kq": "0.1.81", "metal_kquants": METAL_KQ_ENGINE, "rtx30_exact": "0.1.83", "hip_linux_kv_grow": "0.1.84", "metal_kqp": "0.1.84", "kqp_default": "0.1.84", "kqp_r9700": "0.1.84"}
+#: metal_kqp: the Mac engine of 0.2.34 (components 0.1.84) is the first with STRATA_KQP_METAL (joint multi-slot prefill, the wide verify / batch window of a W>=16 build); the Control turns it on by default only with that engine AND a package
+#: whose BUILD.json / manifest says "verify_max_t" >= KQP_METAL_MIN_WINDOW (kqp_metal_engine_ready).
+#: kqp_default / kqp_r9700: the engine of 0.2.34 (components 0.1.84) is the first with the KQP switches (int-0234).  The X2 packages are 0.1.84 too, so the version alone does not turn them on: serve/kqp_default.py also needs the
+#: package's BUILD.json "verify_max_t" (128 for NVIDIA and Intel B70; R9700: 64 or no key = the rx9070 package's own W=64, then this version decides).  A newer X4 version number only moves this line.
 #: hip_linux_kv_grow: the engine of 0.2.34 (components 0.1.84) is the first with the Linux HIP elastic K/V grow order; the Control adds --kv-grow on the Linux hip main route (hip_linux_main_kv_grow) only from here on.
 #: rtx30_exact: the engine of 0.2.33 (components 0.1.83) is the first one with the RTX 30 (sm_86) switches (STRATA_RTX30_Q4_EXACT); an older engine ignores the name, so the Control adds it only from here on.
 #: gsq_kq: the kquants (KQ_BUILDS) run on the engine of 0.2.32 (components 0.1.81) or newer: its Q2_K / Q3_K / Q2_0 expert pairs on CUDA, HIP and SYCL are the ones the kquants were tested with (an older engine is not offered them).
@@ -733,6 +737,135 @@ def engine_has(feature: str, components=None) -> bool:
         return bool(version) and ec._version_key(version) >= ec._version_key(ENGINE_FEATURE_MIN[feature])
     except Exception:                                        # noqa: BLE001
         return False
+
+
+#: ---- STRATA_KQP_METAL on by default on a Mac (owner 2026-12-17; KQP-MAC, M5, W=64 build, GSQ-RCO-Q4_K_S, Control server, 251 + 128 tokens: off --parallel 8 -> on --parallel 64: C16 x1.27, C64 x1.89, C64 TTFT 18.0 -> 4.3 s;
+#: ids equal off / on; footprint 26 -> 49 GB).  Qwen4 starts on the Metal engine only (the measured model); the person's own value of the name (the environment or the config's env, 0 included) always wins.
+KQP_METAL_ENV = "STRATA_KQP_METAL"
+KQP_METAL_MIN_WINDOW = 64            # the package's compiled verify / batch window (BUILD.json "verify_max_t", engine/metal/CMakeLists.txt STRATA_WINDOW_MAX_T); the release packages are 8
+KQP_METAL_OFF_WORDS = ("", "0", "false", "off", "no")
+
+
+def engine_verify_max_t(components=None) -> int:
+    """The compiled verify / batch window of the newest installed q4_lite engine: "verify_max_t" in its manifest, else in the BUILD.json beside its binary.  0 when neither says (a build without the key is W=8)."""
+    try:
+        from strata_control import shape_engine
+        have = shape_engine.installed(SHAPE, components)
+        if not have:
+            return 0
+        newest = have[-1]
+        value = (getattr(newest, "raw", None) or {}).get("verify_max_t")
+        if value is None:
+            value = json.loads((Path(newest.root) / "BUILD.json").read_text(encoding="utf-8-sig")).get("verify_max_t")
+        return max(0, int(value))
+    except Exception:                                        # noqa: BLE001 - not readable: not wide
+        return 0
+
+
+def kqp_metal_engine_ready(components=None) -> bool:
+    """Does the installed Mac engine have STRATA_KQP_METAL's wide path: its version (ENGINE_FEATURE_MIN["metal_kqp"]) AND a window of KQP_METAL_MIN_WINDOW or more (engine_verify_max_t)?"""
+    return engine_has("metal_kqp", components) and engine_verify_max_t(components) >= KQP_METAL_MIN_WINDOW
+
+
+def kqp_metal_person_value(cfg=None, env: dict | None = None) -> str | None:
+    """The person's own STRATA_KQP_METAL: the config's env (it overrides the process's in the engine's start), else the process environment; None when neither names it."""
+    ce = (cfg or {}).get("env") if isinstance((cfg or {}).get("env"), dict) else {}
+    have = os.environ if env is None else env
+    value = ce.get(KQP_METAL_ENV, have.get(KQP_METAL_ENV))
+    return None if value is None else str(value)
+
+
+def mac_qwen4_start(cfg=None, *, platform_name: str | None = None) -> bool:
+    """A Qwen4 start on the Metal engine of a Mac (the model the slot price was measured on)."""
+    if (platform_name or sys.platform) != "darwin" or not isinstance(cfg, dict):
+        return False
+    if str(cfg.get("backend") or "").strip().lower() != "metal":
+        return False
+    ref = cfg.get("exe")
+    return cfg.get("arch") == ARCH or (isinstance(ref, str) and ref.startswith(f"component:{COMPONENT}"))
+
+
+def kqp_metal_state(cfg=None, *, env: dict | None = None, components=None, platform_name: str | None = None) -> str:
+    """"off" (not a Qwen4 Mac start, or the person said 0), "person" (the person said 1: their value is passed as it is), "default" (unset, and the engine has the feature AND a wide window: the Control sets it), "unset" (nothing sets it)."""
+    if not mac_qwen4_start(cfg, platform_name=platform_name):
+        return "off"
+    value = kqp_metal_person_value(cfg, env)
+    if value is not None:
+        return "off" if value.strip().lower() in KQP_METAL_OFF_WORDS else "person"
+    return "default" if kqp_metal_engine_ready(components) else "unset"
+
+
+def kqp_metal_default_env(cfg=None, *, env: dict | None = None, components=None, platform_name: str | None = None) -> dict[str, str]:
+    """{STRATA_KQP_METAL: "1"} for a Qwen4 Mac start whose engine has it and a wide window, the person naming nothing; {} otherwise.  Never raises."""
+    try:
+        return {KQP_METAL_ENV: "1"} if kqp_metal_state(cfg, env=env, components=components, platform_name=platform_name) == "default" else {}
+    except Exception:                                        # noqa: BLE001
+        return {}
+
+
+def mac_model_gb(cfg=None, args=None) -> float | None:
+    """The installed size (GB) of what a Qwen4 Mac start keeps in memory: the model file its arguments name (the GGUF's trunk view or the converted tier), else the build's pinned size, plus the draft layer when --mtp is on; None when the build is not known."""
+    a = [str(x) for x in (args if args is not None else (cfg or {}).get("args") or [])]
+    build = build_of_config(cfg, a)
+    n = None
+    if build in BUILDS:
+        n = mac_build_bytes(build)                           # a .strata tier on a Mac: `--native <Tier>.gguf` is only the converted dense half (a few GB); its experts are mapped from the .strata: the pinned size counts both (QA-MAC 2026-12-17: the file size priced Compact at 5 GB, 4 slots at 36 GB)
+    else:
+        path = model_arg(a)
+        try:
+            if path and Path(path).is_file():
+                n = Path(path).stat().st_size                # a GGUF quant: the file (its trunk view) is what the engine maps
+        except OSError:
+            n = None
+        if n is None:
+            n = mac_build_bytes(build)
+    if not n:
+        return None
+    return n / 1e9 + (qwen4_fit.MTP_BYTES / 1e9 if "--mtp" in a else 0.0)
+
+
+def mac_build_bytes(build) -> int | None:
+    """The bytes a build keeps in a Mac's memory (the pinned sizes): a .strata tier = its experts + the converted dense GGUF (metal_pool_gib without its K/V and work memory), a GGUF quant = its trunk view; None for an unknown build."""
+    if build in BUILDS:
+        return qwen4_fit.BUILD_BYTES[build] - qwen4_fit.STRATA_TRUNK_BYTES + qwen4_fit.METAL_DENSE_BYTES[build]
+    if build in GGUF_QUANTS:
+        return GGUF_QUANTS[build].get("trunk_view") or GGUF_QUANTS[build]["shard1"][1]
+    return None
+
+
+def metal_parallel_offered(build=None, *, env: dict | None = None, components=None) -> bool:
+    """Is the Parallel choice offered for this build on a Mac?  The same gate as the Control's default (kqp_metal_engine_ready: engine 0.1.84 or newer AND verify_max_t >= 64), the person's STRATA_KQP_METAL=0 (the environment) turns it off."""
+    if build not in ALL_BUILDS:
+        return False
+    value = kqp_metal_person_value(None, env)
+    if value is not None and value.strip().lower() in KQP_METAL_OFF_WORDS:
+        return False
+    return kqp_metal_engine_ready(components)
+
+
+def metal_parallel_cap(build, ram_gb, ctx=None, kv=None) -> int:
+    """The requests a Mac holds with this build at this context (qwen4_fit.mac_slots_max, 1 to 64); 1 when the memory or the build is not known."""
+    return qwen4_fit.mac_slots_max(ram_gb, (mac_build_bytes(build) or 0) / 1e9, ctx, kv or KV_DEFAULT["gguf"]) or 1
+
+
+def metal_parallel_choices(build, ram_gb, ctx=None, kv=None) -> list[int]:
+    """The Parallel menu of a Mac: PARALLEL_CHOICES up to what its memory holds (metal_parallel_cap); [1] when that is one."""
+    cap = metal_parallel_cap(build, ram_gb, ctx, kv)
+    return [c for c in PARALLEL_CHOICES if c <= cap] or [1]
+
+
+def mac_slots_max(cfg=None, args=None, *, ram_gb: float | None = None) -> int | None:
+    """The batch slots this Mac holds (qwen4_fit.mac_slots_max: 1 to 64, None when the memory or the model is not known), from its memory (mac_fit.mac_info) and this start's model, context and K/V format."""
+    a = [str(x) for x in (args if args is not None else (cfg or {}).get("args") or [])]
+    if ram_gb is None:
+        try:
+            from strata_control import mac_fit
+            ram_gb = mac_fit.mac_info().get("ram_gb")
+        except Exception:                                    # noqa: BLE001
+            ram_gb = None
+    ctx = int(a[a.index("--max-context") + 1]) if "--max-context" in a and a.index("--max-context") + 1 < len(a) and a[a.index("--max-context") + 1].isdigit() else None
+    kv = a[a.index("--kv") + 1] if "--kv" in a and a.index("--kv") + 1 < len(a) else KV_DEFAULT["gguf"]
+    return qwen4_fit.mac_slots_max(ram_gb, mac_model_gb(cfg, a), ctx, kv)
 
 
 #: Opt-in Strix Halo (HIP `gfx1151` integrated) switch: OFF by default (unset = byte-identical behavior everywhere).
@@ -939,6 +1072,8 @@ def parallel_offered(build=None, backend=None, *, env: dict | None = None, archs
     strata-q4-lite's `--parallel` before); or a saved .strata config that still runs on the standalone host (not moved yet), once that engine takes the flag."""
     if str(backend or "").lower() == "sycl":
         return False                                          # Intel Arc: no slots until a gate says so
+    if str(backend or "").lower() == "metal":
+        return metal_parallel_offered(build, env=env)          # a Mac: STRATA_KQP_METAL's engine gate (0.1.84+, verify_max_t >= 64); the slots are the server's `--batch N` (serve/server_parts/engines.parallel_args), never `--parallel N`
     return (uses_standalone_host(build, backend, env=env, parallel=2) and strata_parallel_ready(backend=backend, env=env, archs=archs)) or main_parallel_offered(build, backend, env=env)
 
 
@@ -1049,6 +1184,8 @@ def parallel_args(n, build=None, backend=None, loop_on=False, *, env: dict | Non
         n = int(n)
     except (TypeError, ValueError):
         return []
+    if str(backend or "").lower() == "metal":
+        return []                                             # a Mac's slots are the server's generic `--batch N`, never the standalone host's `--parallel N`
     if loop_on or n <= 1 or not parallel_offered(build, backend, env=env, archs=archs) or main_parallel_offered(build, backend, env=env):
         return []                                             # (a tier on the main route gets its slots from the server's generic `--batch N`, serve/server_parts/engines.py parallel_args: never `--parallel N` of the standalone host)
     return [STRATA_BUILD_FLAGS["parallel"], str(min(n, PARALLEL_MAX))]
