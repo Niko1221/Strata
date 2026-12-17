@@ -8,18 +8,21 @@ K-quant GGUF TIERS ONLY (GGUF_TIERS_ON / STRATA_TIERS_ON, every family): the .st
 NVIDIA or B70, so they keep KQP off (interim, until measured; STRATA_TIERS_ON is the one place to grow); a single NVIDIA chat on one still gets --lookup-max-t 12 (lookup_args), which keeps
 0.2.33's rewrite / agent speed.
 
-* NVIDIA (CUDA): STRATA_KQP_PARALLEL=1 + STRATA_KQP_CUDA=1 (on these two "=1" is the exact mode) for EVERY GGUF-tier Qwen4 start on a W=128 package, at any "parallel" count (owner /
+* NVIDIA (CUDA): STRATA_KQP_PARALLEL=1 + STRATA_KQP_CUDA=1 (on these two "=1" is the exact mode) for a GGUF-tier Qwen4 SINGLE CHAT on a W=128 package (SINGLE_ONLY; owner /
   coordinator, 2026-12-17, after the 5070 / 3090 controls: W=128 + KQP on + --lookup-max-t 12 is bit-identical to the 0.2.33 engine, and KQP on is not slower at C1).  A single chat
   also gets --lookup-max-t 12 where the lookup conditions hold (lookup_args; the engine's own default of 12 exists only in the 8-row build, so a W=128 package ran 5-row windows);
   where they do not hold it gets the KQP switches and no lookup flag.  KQP OFF on a wide package (the person's STRATA_KQP_PARALLEL=0 / STRATA_KQP_CUDA=0) is an explicit opt-out: it
-  differs numerically from 0.2.33 at 12-row windows.  The wide windows need the W=128 package: the
+  differs numerically from 0.2.33 at 12-row windows.  "parallel" 2 or more on NVIDIA gets NO KQP default (RTX 3090: KQP on crashed silently at C16, 2 of 2, off 0 of 4; under
+  investigation for 0.2.35): it keeps the 0.2.33 path (--batch N, eff_max 16 on a wide package) and a person's own STRATA_KQP_PARALLEL=1 is still honoured.  The wide windows need the W=128 package: the
   package's BUILD.json (next to the engine program; the build scripts write it since rc-0234 9ea17bd063) says "verify_max_t": 128 or more.  The X2 packages (W=8) and a
   default build carry no such key: nothing is switched on for them.
 * Intel Arc Pro B70 (SYCL, bmg-g31): STRATA_KQP_B70=1 (exact by default).  WINDOWS ONLY (B70_WINDOWS_ONLY): no Linux Intel card was available to test, so Linux Intel keeps
   the W=8 SYCL packages and the switch stays off there, whatever the package says; a later Linux W=128 package needs a deliberate change here.  Same W=128 package rule.
   STRATA_KQP_B70_BURST_ADMIT is never set here (the engine
   has it off unless a person sets it).
-* Radeon AI PRO R9700 (HIP, every card gfx1201, discrete, 30 GiB or more): STRATA_KQP_R9700=1 + STRATA_KQP_R9700_EXACT=1, only for a K-quant GGUF tier
+* Radeon AI PRO R9700 (HIP, every card gfx1201, discrete, 30 GiB or more) - DORMANT in 0.2.34 (R9700_DEFAULT_ON = False; the person's own STRATA_KQP_R9700 passes through as opt-in): the
+  3090 C16 crash is a stale MtpDrafter prefill graph-exec handle in host code under the slim batch-MTP drafter that kqp_parallel_or_amd_batch() enables (generate.cpp), and
+  STRATA_KQP_R9700 reaches the same path; investigation is a 0.2.35 item.  When on: STRATA_KQP_R9700=1 + STRATA_KQP_R9700_EXACT=1, only for a K-quant GGUF tier
   (GGUF_TIERS_ON) and only with "parallel" 2 or more; the .strata tiers are listed in STRATA_TIERS_ON["r9700"], empty until KQP-AMD
   measures them (Ultra C1 was 12-27% slower).  The release rx9070 package is W=64 already: "verify_max_t" 64 or more when the key is there, else the engine version
   (ENGINE_FEATURE_MIN["kqp_r9700"]).
@@ -71,6 +74,9 @@ BACKEND_FAMILY = {"cuda": "nvidia", "sycl": "b70", "hip": "r9700"}
 #: does the family need "parallel" 2 or more?  (NVIDIA: no, a W=128 start is KQP-on at any parallel count - the 5070 / 3090 controls: bit-identical to 0.2.33 with the lookup 12, not
 #: slower at C1 over 5 rounds; R9700: its gain is the batch, Ultra C1 is slower; B70: no, its C1 was measured faster.)
 NEEDS_PARALLEL = {"nvidia": False, "b70": False, "r9700": True}
+#: does the family's default apply to single chats only?  NVIDIA: yes (2026-12-17: on the RTX 3090 KQP on crashed silently at C16, 2 of 2 starts, KQP off 0 of 4; under investigation for 0.2.35):
+#: parallel 2 or more gets no KQP default and keeps the 0.2.33 path (eff_max 16 on a wide package); a person's own STRATA_KQP_PARALLEL=1 is still honoured (opt-in).
+SINGLE_ONLY = {"nvidia": True}
 
 #: NVIDIA cards the switches were measured on and the engine's header lists (kqp_cuda.hpp)
 CUDA_ARCHS = ("sm_86", "sm_89", "sm_120")
@@ -84,6 +90,9 @@ def on_windows() -> bool:
     return sys.platform.startswith("win")
 
 
+#: The R9700 default is OFF for 0.2.34 X4 (coordinator): a draining-batch drafter-graph crash (stale MtpDrafter prefill graph-exec handle, host code, under the slim batch-MTP drafter of
+#: kqp_parallel_or_amd_batch(), seen at C16 on the RTX 3090) is reachable with STRATA_KQP_R9700 too.  Flip this one constant (0.2.35) when it is fixed.
+R9700_DEFAULT_ON = False
 R9700_ARCH = "gfx1201"
 R9700_MIN_MIB = 30 * 1024          # a 32 GB card reports a little less than its name
 #: KQP by tier, for EVERY family: the K-quant GGUF tiers (GSQ-RCO-*, UD-*, a GGUF of the person's own) are on; of the .strata tiers (Compact / Balanced / Ultra, which run on the same
@@ -280,6 +289,8 @@ def _decide(cfg: dict, env, args, cards, vram_mib, window) -> Decision | None:
         return None
     if family == "b70" and B70_WINDOWS_ONLY and not on_windows():
         return None
+    if family == "r9700" and not R9700_DEFAULT_ON:
+        return None
     have = effective_env(cfg, env)
     if person_set(family, have):
         return None
@@ -288,6 +299,8 @@ def _decide(cfg: dict, env, args, cards, vram_mib, window) -> Decision | None:
     if args is None:
         args = list(cfg.get("args") or [])
     if NEEDS_PARALLEL[family] and requested_parallel(cfg, args) < 2:
+        return None
+    if SINGLE_ONLY.get(family) and requested_parallel(cfg, args) >= 2:
         return None
     if not tier_on(family, cfg, args):
         return None
@@ -321,6 +334,12 @@ def parallel_on(cfg: dict | None, args=None, env: dict | None = None) -> bool:
         return str(have.get("STRATA_KQP_PARALLEL") or "").strip() not in ("", "0")
     dec = decide(cfg, have, args=args)
     return dec is not None and dec.family == "nvidia"
+
+
+def batch_mtp_keep(cfg: dict | None, args=None) -> bool:
+    """--batch-mtp stays through a Qwen4 start's drafting: only for "parallel" 2 or more (a single chat never goes through the batch code) with STRATA_KQP_PARALLEL in force (the person's)."""
+    cfg = cfg or {}
+    return requested_parallel(cfg, args if args is not None else list(cfg.get("args") or [])) >= 2 and parallel_on(cfg, args)
 
 
 def with_kqp_default_env(cfg: dict, args, env: dict, *, announce: bool = True, **given) -> dict:
