@@ -76,6 +76,16 @@ class SettingsRegister(unittest.TestCase):
         self.assertEqual(found["STRATA_KQP_R9700"]["status"], "opt-in")                     # opt-in still works; the Control's default is dormant
         self.assertEqual(found["STRATA_KQP_R9700_EXACT"]["status"], "opt-in")
 
+    def test_the_b70_kqp_switches_are_labelled_experimental_and_opt_in(self):
+        # 0.2.34: on devcloud2 KQP on with the Control's default draft layer makes the engine exit at the first request (fused_gr_read_multi: invalid arguments); the default is dormant
+        label = "experimental: with the draft layer on, the engine stops at the first request (fix planned)"
+        names = ("STRATA_KQP_B70", "STRATA_KQP_B70_EXACT")
+        found = {e["name"]: e for e in _register() if e["name"] in names}
+        self.assertEqual(sorted(found), sorted(names))
+        for name, entry in found.items():
+            self.assertTrue(str(entry.get("note", "")).startswith(label), name)
+            self.assertEqual(entry["status"], "opt-in", name)
+
     def test_green_context_numbers(self):
         reads, _ = sr.scan_engine()
         for name, default in (("STRATA_GREEN_PREFILL_SMS", "0"), ("STRATA_GREEN_PREFILL_MIN_TOKENS", "512")):

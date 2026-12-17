@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (724)
+## Switches you can turn on (725)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -334,6 +334,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_KQP_AMD_WMMA_DENSE` | text | NVIDIA and AMD | - |
 | `STRATA_KQP_AMD_WMMA_MOE` | text | NVIDIA and AMD | - |
 | `STRATA_KQP_AMD_WMMA_MOE_MIN` | number | NVIDIA and AMD | - |
+| `STRATA_KQP_B70` | on / off | Intel Arc | - |
 | `STRATA_KQP_B70_BATCH_SFX` | number | Intel Arc | - |
 | `STRATA_KQP_B70_BURST_ADMIT` | on / off | Intel Arc | - |
 | `STRATA_KQP_B70_COREAD` | number | Intel Arc | - |
@@ -741,7 +742,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WATCHDOG_S` | text | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (281)
+## Switches that go back to earlier behaviour (280)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -870,7 +871,6 @@ version made it the default.
 | `STRATA_INK_VRAM_GUARD` | on / off | NVIDIA and AMD | v0.2.25 | [INKLING_KV.md](INKLING_KV.md) |
 | `STRATA_IQ_MT_MIN` | on / off | NVIDIA and AMD, CPU | v0.2.16 | [BATCHING.md](BATCHING.md), [DETAILS.md](DETAILS.md), [OLDER_GPUS.md](OLDER_GPUS.md) |
 | `STRATA_KEEP_MAPPING` | on / off | NVIDIA and AMD | v0.2.16 | - |
-| `STRATA_KQP_B70` | on / off | Intel Arc | - | - |
 | `STRATA_KQP_CUDA` | text | NVIDIA and AMD | - | - |
 | `STRATA_KQP_PARALLEL` | text | NVIDIA and AMD | - | - |
 | `STRATA_KV_HOST_DMA` | on / off | NVIDIA and AMD, Intel Arc | v0.2.16 | [TROUBLESHOOTING.md](TROUBLESHOOTING.md) |
@@ -1030,11 +1030,12 @@ version made it the default.
 | `STRATA_WIN_L0_DIRECT_COPY` | on / off | Intel Arc | v0.2.30 | [INTEL.md](INTEL.md) |
 | `STRATA_XN_F16` | on / off | NVIDIA and AMD | v0.2.16 | [DETAILS.md](DETAILS.md) |
 
-The K-quant parallel switches (`STRATA_KQP_PARALLEL` and `STRATA_KQP_CUDA` on NVIDIA, `STRATA_KQP_B70` on a Windows Intel Arc Pro B70) are on by default from 0.2.34 for the K-quant GGUF tiers of Qwen4 on an engine package built with the wide windows (NVIDIA and B70: its BUILD.json says `verify_max_t` 128 or
+The K-quant parallel switches (`STRATA_KQP_PARALLEL` and `STRATA_KQP_CUDA` on NVIDIA) are on by default from 0.2.34 for the K-quant GGUF tiers of Qwen4 on an engine package built with the wide windows (its BUILD.json says `verify_max_t` 128 or
 more); on NVIDIA they are for single chats only (several chats at once: opt-in, a crash at 16 slots is under investigation for 0.2.35) and a single chat also gets `--lookup-max-t 12`. The .strata tiers (Compact / Balanced / Ultra) keep KQP off until measured (a single chat still gets the 12-token lookup window). Setting any of their
 names yourself, `=0` included, keeps the default out and nothing is added. Switching them off on a wide package is an explicit opt-out: the answers then differ numerically
 from 0.2.33 at 12-row windows. `STRATA_LOOKUP_MAX_T=0` leaves out the lookup windows.
 `STRATA_KQP_R9700` stays a switch you turn on: off by default in 0.2.34 (a draining-batch drafter-graph crash is under investigation, 0.2.35).
+`STRATA_KQP_B70` stays a switch you turn on too: off by default in 0.2.34 (on an Intel Arc Pro B70 the engine stops at the first request with the draft layer on, a fix is planned).
 
 ## Ling-3.2-Air options (29)
 
