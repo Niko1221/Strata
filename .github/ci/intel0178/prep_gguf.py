@@ -3,7 +3,7 @@
 usage: prep_gguf.py <repo> <cache> <ud|gsq|df2>
   ud   UD-Q4_K_XL        (draft layer by the BF16 route: tools/mtp_fetch.py -> bin/strata-prepare mtp-pack -> mtp-rt, "mtp-rt")
   gsq  GSQ-RCO-IQ3_S     (draft layer in the file: bin/strata-prepare qwen4-mtp-rt, "mtp-rt-blk40")
-  df2  the Qwen4 DFlash2 pack (tools/dflash2_pack.py --q4_0 from the pinned safetensors, size and SHA-256 checked against drafting.QWEN4_PACK_*)
+  df2  the Qwen4 DFlash2 pack (bin/strata-prepare dflash2-pack --q4_0 from the pinned safetensors, size and SHA-256 checked against drafting.QWEN4_PACK_*)
 Run with the venv python; HOME and the Strata home point into the cache so nothing is written to the runner user's own folders.
 """
 from __future__ import annotations
@@ -28,14 +28,14 @@ def main() -> int:
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
     sys.path.insert(0, str(repo / "terminal"))
     sys.path.insert(1, str(repo / "terminal" / "tools"))
-    from strata_control import qwen4_family as F, drafting
+    from strata_control import qwen4_family as F, drafting, native_helpers
 
     if which == "df2":
         src = cache / "dl" / "df2"
         out = data / drafting.FOLDER / drafting.QWEN4_PACK_NAME
         out.parent.mkdir(parents=True, exist_ok=True)
         if not (out.is_file() and out.stat().st_size == drafting.QWEN4_PACK_BYTES):
-            subprocess.check_call([sys.executable, str(repo / "terminal" / "tools" / "dflash2_pack.py"), str(src / "model.safetensors"), str(src / "config.json"), str(out), "--q4_0"])
+            subprocess.check_call([str(native_helpers.program("prepare")), "dflash2-pack", str(src / "model.safetensors"), str(src / "config.json"), str(out), "--q4_0"])
         h = hashlib.sha256(out.read_bytes()).hexdigest()
         ok = out.stat().st_size == drafting.QWEN4_PACK_BYTES and h == drafting.QWEN4_PACK_SHA256
         print(f"DF2_PACK {out} size={out.stat().st_size} sha256={h} pinned_ok={ok}")

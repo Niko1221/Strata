@@ -2,7 +2,7 @@
 //
 //     dflash2_q4_parity
 //
-// Random float matrices are quantized to ggml Q4_0 blocks on the CPU (the reference of tools/dflash2_pack.py quant_q4_0), tiled on the device, and multiplied by
+// Random float matrices are quantized to ggml Q4_0 blocks on the CPU (the reference Q4_0 of strata-prepare dflash2-pack), tiled on the device, and multiplied by
 // random planar-int8 activations (df2_quant_rows).  The reference reads the same blocks and the same activation codes back and sums per block in integers,
 // so the only difference to the kernel is the float order of the sum over blocks.  Shapes: the drafter's (n_in 2560, 4096, 7680, 12800), one, two and three
 // matrices to a launch, 1..8 columns.  Exit 0 when every output is within 2e-5 of the largest value (relative), 1 otherwise.

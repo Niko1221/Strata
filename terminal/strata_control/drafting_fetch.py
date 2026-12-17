@@ -5,15 +5,14 @@
 
 Only an explicit command reaches the network (strata_control/acquisition.py): a start never downloads. The drafter is
 incoai/Qwen3.8-Flash-Next-DFlash2 at one revision (strata_control/drafting.py has the revision, the file sizes and hashes). The 1.2 GB
-safetensors file is packed (tools/dflash2_pack.py --q4_0, numpy only) into the engine's 0.52 GB runtime file, which is checked against its pinned size and
+safetensors file is packed (strata-prepare dflash2-pack --q4_0) into the engine's 0.52 GB runtime file, which is checked against its pinned size and
 SHA-256, and the download is then removed. A Q8 pack from an earlier Strata is used as it is.
 """
 
 from __future__ import annotations
 
-import importlib.util
 import os
-import sys
+import subprocess
 import threading
 import time
 import urllib.error
@@ -21,7 +20,7 @@ import urllib.request
 from pathlib import Path
 from typing import Callable
 
-from strata_control import acquisition, drafting, fetch, transfer
+from strata_control import acquisition, drafting, fetch, native_helpers, transfer
 from strata_control import feed as feedmod
 
 Progress = Callable[[str, int, int], None]    # (step in plain words, bytes done, bytes total)
@@ -110,16 +109,12 @@ def plan(data_dir: str | Path, engine: str | os.PathLike[str] | None = None, *, 
             "vram_gb": drafting.vram_gb(data_dir, engine), "selq4": drafting.uses_selector_q4(data_dir, engine), "pack": str(drafting.pack_path(data_dir, model_name=model_name, backend=backend)), "repo": drafting.REPO, "revision": drafting.REVISION, "text": text}
 
 
-def _packer():
-    """tools/dflash2_pack.py as a module: beside strata_control in a source checkout and in the packaged Control (TOOLS_SUBSET)."""
-    path = Path(__file__).resolve().parents[1] / "tools" / "dflash2_pack.py"
-    if not path.is_file():
-        raise DraftingError("The packing tool is missing from this installation. Update Strata, then try again.")
-    spec = importlib.util.spec_from_file_location("strata_dflash2_pack", path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules.setdefault("strata_dflash2_pack", module)
-    spec.loader.exec_module(module)
-    return module
+def _prepare(command: str, *args) -> None:
+    """One DFlash2 command of bin/strata-prepare (dflash2-pack or dflash2-selector): an exception with the program's own sentence when it fails."""
+    done = subprocess.run([str(native_helpers.program("prepare")), command, *map(str, args)], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                          stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if done.returncode != 0:
+        raise RuntimeError(done.stderr.strip() or f"strata-prepare {command} ended with code {done.returncode}")
 
 
 REACH_SECONDS = 6.0
@@ -201,7 +196,7 @@ def convert_selector(data_dir: str | Path, *, progress: Progress | None = None, 
         if src.stat().st_size != pinned_bytes or fetch.sha256_hex(src) != pinned_sha:
             return None                                  # not the pack we measured: leave it as it is
         report("Preparing the DFlash2 drafter's smaller selector…", 0, 1)
-        _packer().convert_selector_q4(str(src), str(tmp), say=lambda *_: None)
+        _prepare("dflash2-selector", src, tmp)
         if tmp.stat().st_size != want_size or fetch.sha256_hex(tmp) != want_sha:
             tmp.unlink(missing_ok=True)
             return None
@@ -404,7 +399,7 @@ def convert_qwen4_selector(data_dir: str | Path, *, progress: Progress | None = 
         if src.stat().st_size != drafting.QWEN4_PACK_BYTES or fetch.sha256_hex(src) != drafting.QWEN4_PACK_SHA256:
             return None
         report("Preparing the DFlash2 drafter's smaller selector…", 0, 1)
-        _packer().convert_selector_q4(str(src), str(tmp), say=lambda *_: None)
+        _prepare("dflash2-selector", src, tmp)
         if tmp.stat().st_size != drafting.QWEN4_CONVERTED_BYTES or fetch.sha256_hex(tmp) != drafting.QWEN4_CONVERTED_SHA256:
             tmp.unlink(missing_ok=True)
             return None
@@ -474,7 +469,7 @@ def ensure_qwen4(data_dir: str | Path, *, progress: Progress | None = None, canc
     report("Packing the DFlash2 drafter for the engine…", total, total)
     tmp = out.with_suffix(".tmp")
     try:
-        _packer().pack(str(have["model.safetensors"]), str(have["config.json"]), str(tmp), say=lambda *_: None, q4=True)
+        _prepare("dflash2-pack", have["model.safetensors"], have["config.json"], tmp, "--q4_0")
         if files is None:
             if tmp.stat().st_size != drafting.QWEN4_PACK_BYTES or fetch.sha256_hex(tmp) != drafting.QWEN4_PACK_SHA256:
                 tmp.unlink(missing_ok=True)
@@ -581,7 +576,7 @@ def ensure(data_dir: str | Path, *, progress: Progress | None = None, cancel: th
     report("Packing the DFlash2 drafter for the engine…", total, total)
     tmp = out.with_suffix(".tmp")
     try:
-        _packer().pack(str(have["model.safetensors"]), str(have["config.json"]), str(tmp), say=lambda *_: None, q4=True)
+        _prepare("dflash2-pack", have["model.safetensors"], have["config.json"], tmp, "--q4_0")
         if files is None:                                # the real pinned files: the pack must be the exact bytes we measured (tests pack a small synthetic file)
             if tmp.stat().st_size != drafting.PACK_BYTES or fetch.sha256_hex(tmp) != drafting.PACK_SHA256:
                 tmp.unlink(missing_ok=True)

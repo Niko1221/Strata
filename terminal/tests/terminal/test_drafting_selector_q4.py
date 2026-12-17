@@ -1,7 +1,7 @@
 """The DFlash2 pack with the Q4_0 selector (174 MiB less graphics memory): made on this computer from the checked Q4_0 pack, used only when it verifies and the engine reads it.
 
 The idea and the bytes are nazeshinjite's (https://huggingface.co/nazeshinjite/Qwen3.8-Flash-Next-DFlash2-GGUF, Apache-2.0): the community GGUF stores the selector's two
-codebooks as Q4_0, and tools/dflash2_pack.py --q4_0-selector writes exactly those bytes (checked against the GGUF with the real checkpoint: RESULTS-DF2MEM.md section 15).
+codebooks as Q4_0, and strata-prepare dflash2-pack --q4_0-selector writes exactly those bytes (checked against the GGUF with the real checkpoint: RESULTS-DF2MEM.md section 15).
 These tests use the small synthetic checkpoint of tools/test_dflash2_pack.py: the real pins cannot be exercised without the 1.2 GB download, so the pinned numbers are
 checked for consistency and the mechanism with pins of the synthetic pack.
 """
@@ -49,7 +49,6 @@ class SmallPacks(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.synth = _load("t_pack_sel", "tools/test_dflash2_pack.py")
-        cls.packer = _load("strata_dflash2_pack_sel", "tools/dflash2_pack.py")
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -60,10 +59,10 @@ class SmallPacks(unittest.TestCase):
         self.data = self.dir / "data"
         self.q4 = drafting.target_path(self.data)
         self.q4.parent.mkdir(parents=True)
-        self.packer.pack(str(self.dir / "m.safetensors"), str(self.dir / "c.json"), str(self.q4), say=lambda *_: None, q4=True)
+        self.synth.pack(self.dir / "m.safetensors", self.dir / "c.json", self.q4, "--q4_0")
         self.src_pins = {"source_bytes": self.q4.stat().st_size, "source_sha256": hashlib.sha256(self.q4.read_bytes()).hexdigest()}
         direct = self.dir / "direct.pack"
-        self.packer.pack(str(self.dir / "m.safetensors"), str(self.dir / "c.json"), str(direct), say=lambda *_: None, q4=True, q4_selector=True)
+        self.synth.pack(self.dir / "m.safetensors", self.dir / "c.json", direct, "--q4_0-selector")
         self.pins = {"size": direct.stat().st_size, "sha256": hashlib.sha256(direct.read_bytes()).hexdigest(), **self.src_pins}
         self.direct = direct
 
@@ -135,7 +134,7 @@ class SmallPacks(unittest.TestCase):
         self.assertFalse(drafting.converted_path(self.data).with_suffix(".tmp").exists())
 
     def test_a_failing_conversion_is_never_an_error_for_the_caller(self):
-        with mock.patch.object(drafting_fetch, "_packer", side_effect=RuntimeError("no numpy")):
+        with mock.patch.object(drafting_fetch, "_prepare", side_effect=RuntimeError("no program")):
             self.assertIsNone(self.convert())
         self.assertFalse(drafting.converted_path(self.data).exists())
 

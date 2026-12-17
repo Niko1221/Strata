@@ -34,7 +34,7 @@ public:
     Dflash2Drafter(const Dflash2Drafter&) = delete;
     Dflash2Drafter& operator=(const Dflash2Drafter&) = delete;
 
-    /// Reads the pack (tools/dflash2_pack.py --q4_0) to the GPU `device` and allocates the ring and the buffers (about 0.5 GB of weights, 0.1 GB of buffers).
+    /// Reads the pack (strata-prepare dflash2-pack --q4_0) to the GPU `device` and allocates the ring and the buffers (about 0.5 GB of weights, 0.1 GB of buffers).
     bool load(const std::string& pack_path, int device, std::string& err);
     /// The target's embedding and head (and the draft vocabulary file, "" or missing: the whole head).
     bool bind(const WeightTable& wt, const NativeHead* head, const std::string& vocab_file, std::string& err);

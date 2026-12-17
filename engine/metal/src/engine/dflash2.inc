@@ -3,7 +3,7 @@
 //
 // The engine's other backends run core::Dflash2Drafter (src/core/dflash2.cpp: CUDA graphs over native_q8_0_mmvq).  The Metal engine has its own
 // decode window, so the same class is implemented here with the same public API (generate.cpp's `--draft dflash2 --draft-model PACK` loop is
-// unchanged) and the same DF2P pack (tools/dflash2_pack.py: Q8_0 blocks, so the engine's gemv_8_* kernels read the pack as it is):
+// unchanged) and the same DF2P pack (strata-prepare dflash2-pack: Q8_0 blocks, so the engine's gemv_8_* kernels read the pack as it is):
 //
 //   taps       the window / prompt chunk writes, after each tapped layer, the mean of the hc streams of the layer's completed output into a
 //              unified-memory buffer (df2_tap, dflash2.metal); Verifier::set_taps and Prefill::set_taps reach them through window_taps /

@@ -236,7 +236,7 @@ def hardware_support(backend: str | None, archs: Any = None, model_name: str | N
 
 # --------------------------------------------------------------------------------------------------- the drafter file
 #
-# incoai/Qwen3.8-Flash-Next-DFlash2 (Apache-2.0), pinned to one revision. The safetensors file is 1.2 GB; tools/dflash2_pack.py --q4_0 turns it, on the
+# incoai/Qwen3.8-Flash-Next-DFlash2 (Apache-2.0), pinned to one revision. The safetensors file is 1.2 GB; strata-prepare dflash2-pack --q4_0 turns it, on the
 # person's own computer, into the engine's runtime file (a Q4_0 pack, 522,458,112 bytes; the repository publishes only the bf16 file and we host nothing).
 # The sizes and hashes are the repository's own for that revision: a download is refused if either differs. The pack itself is checked too: the same
 # bytes come out on x86 Windows, x86 Linux and aarch64 Linux (numpy 2.3.3 and 2.5.3), so its size and SHA-256 are pinned and a pack that differs is deleted.
@@ -264,7 +264,7 @@ FILES = (
 DOWNLOAD_GB = 1.2            # what is fetched (the safetensors file)
 PACK_GB = 0.52               # what stays on disk (the source file is removed after packing)
 PACK_NAME = "qwen3.8-flash-next-dflash2.q4_0.pack"
-PACK_BYTES = 522458112       # the Q4_0 pack tools/dflash2_pack.py --q4_0 makes from the pinned safetensors file, and its SHA-256
+PACK_BYTES = 522458112       # the Q4_0 pack strata-prepare dflash2-pack --q4_0 makes from the pinned safetensors file, and its SHA-256
 PACK_SHA256 = "cda40d62d0eb8f37ed6e272142641a1d2f0de4a32f9e14d0416e7a71534849f1"
 
 # RadixArk/Qwen4-35B-A3B-Dflash2 (Apache-2.0), pinned to one revision for Qwen4-35B-A3B on NVIDIA (sm_75+).
@@ -300,7 +300,7 @@ _MARK_DRAFT_TAP = b"--draft-tap"                   # engine/src/program/generate
 _MARK_Q4LITE_DF2 = b"dflash2=1"                    # strata-q4-lite --features CUDA capability marker
 # The same pack with the selector's two codebooks as Q4_0 rows (174 MiB less in graphics memory, ~88 expert slots; draft ms, acceptance and the committed text equal: RESULTS-DF2MEM.md
 # section 15). The idea and the bytes are nazeshinjite's: the community GGUF https://huggingface.co/nazeshinjite/Qwen3.8-Flash-Next-DFlash2-GGUF (Apache-2.0) stores the codebooks
-# as Q4_0, and tools/dflash2_pack.py --q4_0-selector / --convert-selector writes exactly those bytes (selector_predecessor sha256 55f70049...ffd28, selector_successor
+# as Q4_0, and strata-prepare dflash2-pack --q4_0-selector / dflash2-selector writes exactly those bytes (selector_predecessor sha256 55f70049...ffd28, selector_successor
 # 3b596669...a72d2 over the tensor bytes; checked equal to the GGUF's). We host nothing: setup / Load converts the verified Q4_0 pack above on this computer
 # (drafting_fetch.convert_selector, no network, a second or two); the engine reads either pack and says "selector codebooks: Q4_0 rows" when it loads the converted one.
 CONVERTED_NAME = "qwen3.8-flash-next-dflash2.q4_0-selq4.pack"
@@ -317,7 +317,7 @@ TUNED_NAME = "qwen3.8-flash-next-dflash2.strata1.q4_0-selq4.pack"
 TUNED_BYTES = 339694592
 TUNED_SHA256 = "4df2e5ab2b47c064afbe662e16e4f06569877125c2d0e2123a4ac755266c664c"
 TUNED_GB = 0.34
-# The same tuned weights for an engine that reads only the bf16 selector codebooks (the SYCL 0.2.11 engine refuses the Q4_0-selector pack above): the Q4_0 pack of tools/dflash2_pack.py
+# The same tuned weights for an engine that reads only the bf16 selector codebooks (the SYCL 0.2.11 engine refuses the Q4_0-selector pack above): the Q4_0 pack of strata-prepare dflash2-pack
 # --q4_0 (the tool reproduces the stock Arc pack cda40d62... exactly from the stock weights). Its own name, size and SHA-256; the feed lists it for ["sycl"] only.
 TUNED_BF16_NAME = "qwen3.8-flash-next-dflash2.strata1.q4_0-bf16sel.pack"
 TUNED_BF16_BYTES = 522458112
@@ -567,7 +567,7 @@ def supported_model(model_name: str | None = None, family: str | None = None, *,
 #
 # A run config whose model_name does not match _SUPPORTED_NAME (a renamed file, a hand-written config, a feed model under its own name, no name at all) used to start the MTP with
 # no word said, also when the file is Qwen3.8-Flash-Next and DFlash2 was the default for it. What decides now is what the file is: the architecture, the layer count, the hidden
-# size and the vocabulary size in its GGUF header against what the drafter pack records (its ``cfg hidden / vocab / taps`` lines, tools/dflash2_pack.py).
+# size and the vocabulary size in its GGUF header against what the drafter pack records (its ``cfg hidden / vocab / taps`` lines, strata-prepare dflash2-pack).
 
 TARGET_ARCH = "qwen4exp"                                    # general.architecture of the Qwen3.8-Flash-Next GGUFs (tools/gguf_writer.py)
 #: What the drafter pack was made for, used when no pack is on this computer yet to read it from: ``cfg hidden 2560``, ``cfg vocab 248320``, ``cfg taps 5,15,25,35,45``
@@ -1137,7 +1137,7 @@ def default_data_dir() -> Path | None:
 
 #: A run config may name its own DFlash2 pack: ``"draft_model": "<path>"`` beside ``"drafting"``, or the block
 #: ``"dflash2": {"pack": "<path>", "family": "<name>"}``.  The pinned incoai/Flash-Next packs are the default; a named pack is a file
-#: tools/dflash2_pack.py made from another checkpoint (or one copied in), and the config that names it is the person's word that it is the
+#: strata-prepare dflash2-pack made from another checkpoint (or one copied in), and the config that names it is the person's word that it is the
 #: drafter for this model.  ``family`` is a word for the record (``qwen4``, ``qwen3``...): the geometry the engine reads is in the pack's
 #: own ``cfg`` lines, so a family here gates nothing.
 def custom_pack(cfg: dict[str, Any] | None) -> Path | None:
@@ -1192,7 +1192,7 @@ def custom_tap(cfg: dict[str, Any] | None) -> str | None:
     return text if text in TAP_STYLES else None
 
 
-_PACK_MAGIC = b"DF2P"             # tools/dflash2_pack.py: "DF2P", u32 version 1, u32 index length, the index, then the tensors
+_PACK_MAGIC = b"DF2P"             # strata-prepare dflash2-pack: "DF2P", u32 version 1, u32 index length, the index, then the tensors
 _PACK_INDEX_MAX = 4 << 20         # an index of 81 tensors is ~9 KB; anything past a few MiB is not this format
 
 

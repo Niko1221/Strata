@@ -4,7 +4,7 @@
 // One round = the context update for n_new rows (fc 12800 -> 2560, per layer K/V projections, norm + rope, ring writes) + the 8-row block
 // (5 layers: dynamic conv projections, q/k/v, norm + rope, windowed attention over the ring, o, conv + rms, gate/up, swiglu, down) + the head over the
 // draft vocabulary (7 rows, Q8_0 rows requantized from the target's head, as the first Metal port did) + top-16 + the candidate selector.
-// The weights are random bytes in the real sizes (tools/dflash2_pack.py --q4_0: 268 MB of Q4_0 matrices + 254 MB of codebooks of which a round reads
+// The weights are random bytes in the real sizes (strata-prepare dflash2-pack --q4_0: 268 MB of Q4_0 matrices + 254 MB of codebooks of which a round reads
 // ~20 rows).  The kernels are metal/src/engine/msl/dflash2.metal (the small ones from the first Metal port, validated against the torch port: cos 0.9999;
 // df2_mm4 is new and checked here against the CPU).  Reported: GPU time of the graph (run_graph), wall time (encode + submit + wait), per stage.
 #include "mtl_rt.h"

@@ -141,15 +141,16 @@ class Qwen4Dflash2FetchTests(unittest.TestCase):
                 payload = cfg_bytes if url.endswith("config.json") else st_bytes
                 dest.write_bytes(payload)
 
-            fake_packer = SimpleNamespace(
-                pack=lambda st, cf, out, **_kw: Path(out).write_bytes(b"DF2P-qwen4-synthetic"),
-                convert_selector_q4=lambda src, out, **_kw: Path(out).write_bytes(b"DF2P-qwen4-selq4"),
-            )
+            def fake_prepare(command, *args):
+                if command == "dflash2-pack":
+                    Path(args[2]).write_bytes(b"DF2P-qwen4-synthetic")
+                else:
+                    Path(args[1]).write_bytes(b"DF2P-qwen4-selq4")
             with (
                 mock.patch.dict(os.environ, {"STRATA_NO_ACQUIRE": ""}, clear=False),
                 mock.patch.object(drafting_fetch, "online", return_value=True),
                 mock.patch.object(drafting_fetch.transfer, "download", side_effect=fake_download),
-                mock.patch.object(drafting_fetch, "_packer", return_value=fake_packer),
+                mock.patch.object(drafting_fetch, "_prepare", side_effect=fake_prepare),
             ):
                 out = drafting_fetch.ensure_qwen4(data_dir, base_url="https://example.invalid/df2/", files=spec)
 

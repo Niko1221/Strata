@@ -3,7 +3,6 @@ use std::path::Path;
 
 use serde_json::Value;
 use strata_gguf::model::{Gguf, Meta, Writer, type_name};
-use strata_helper::json::float;
 
 use crate::Failure;
 use crate::files::{absolute, failed, read_range, remove, rename, with_suffix, write_file};
@@ -12,7 +11,7 @@ use crate::qwen4_meta::{equal, kinds, repr};
 use crate::qwen4_mtp::{Head, f32_bytes, finite};
 use crate::runtime::write_dense;
 use crate::strata::{Strata, Tensor, manifest, sections};
-use crate::values::{int, truthy, tuple};
+use crate::values::{int, text, truthy, tuple};
 
 /// gate + up + down of one expert of the compiled shape in Q4_K (512 rows of 2048 values; down 2048 rows of 512: the same bytes).
 const METAL_BLOB: u64 = 3 * 512 * (2048 / 256) * 144;
@@ -63,20 +62,6 @@ pub fn write_gguf(mut writer: Writer, planned: &[Planned], out: &Path) -> Result
 }
 
 /// A JSON value as Python's `str()` writes it.
-fn python_str(value: Option<&Value>) -> String {
-    match value {
-        None => String::new(),
-        Some(Value::String(text)) => text.clone(),
-        Some(Value::Null) => "None".to_owned(),
-        Some(Value::Bool(flag)) => if *flag { "True" } else { "False" }.to_owned(),
-        Some(Value::Number(number)) => match number.as_i64() {
-            Some(whole) => whole.to_string(),
-            None => float(number.as_f64().unwrap_or_default()),
-        },
-        Some(other) => other.to_string(),
-    }
-}
-
 fn path_text(path: &Path) -> Result<String, Failure> {
     Ok(absolute(path)?.to_string_lossy().into_owned())
 }
@@ -217,7 +202,7 @@ pub fn mtp_gguf(path: &Path, out: &Path, json: Option<&Path>) -> Result<u8, Fail
     writer.field("qwen4exp.strata_experts", Meta::Text(path_text(path)?));
     writer.field(
         "qwen4exp.mtp_tag",
-        Meta::Text(python_str(strata.manifest.get("tag"))),
+        Meta::Text(strata.manifest.get("tag").map(text).unwrap_or_default()),
     );
     let strata = &strata;
     let mut planned: Vec<Planned> = strata

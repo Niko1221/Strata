@@ -6,7 +6,7 @@
 // One round = the context update for n_new rows (fc 12800 -> 2560, per layer K/V projections, norm + rope, ring writes) + the 8-row block (5 layers: dynamic
 // conv projections, q/k/v, norm + rope, windowed attention over the ring, o, conv + rms, gate/up, swiglu, down) + the head over the draft vocabulary
 // (nd rows, Q8_0 rows through the engine's native_mmvq) + top-16 + the candidate selector.  The weights are random bytes in the pack's real sizes
-// (tools/dflash2_pack.py --q4_0: 268 MB of Q4_0 matrices + 254 MB of bf16 selector codebooks); the embedding is a small table gather.
+// (strata-prepare dflash2-pack --q4_0: 268 MB of Q4_0 matrices + 254 MB of bf16 selector codebooks); the embedding is a small table gather.
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/sycl_queue.hpp"

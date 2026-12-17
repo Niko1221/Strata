@@ -2,13 +2,13 @@ use std::fs;
 use std::path::Path;
 
 use clap::ValueEnum;
-use serde_json::{Map, Value};
 use strata_gguf::model::{Gguf, Meta, Tensor, block, type_name};
 
 use crate::encode::{Rounding, bf16_bytes, iq4_nl, q4_0, q8_0};
 use crate::files::{failed, file_name, read_range};
-use crate::quants::{BF16, F16, F32, IQ4_NL, Q4_0, Q8_0, dequantize};
+use crate::quants::{IQ4_NL, Q4_0, Q8_0, dequantize};
 use crate::runtime::{Dense, Sink, native_experts, write_dense};
+use crate::safetensors::Checkpoint;
 use crate::values::tuple;
 use crate::{Failure, shown};
 
@@ -484,134 +484,15 @@ fn from_gguf(path: &Path, out: &Path, experts: Experts) -> Result<Made, Failure>
     })
 }
 
-/// A Hugging Face safetensors file of an MTP head.
-struct Checkpoint<'a> {
-    path: &'a Path,
-    base: u64,
-    tensors: Map<String, Value>,
-}
-
-/// Where a tensor of a checkpoint lies and how its values are stored.
-struct Stored {
-    kind: u32,
-    size: u64,
-    shape: Vec<u64>,
-    start: u64,
-}
-
-impl<'a> Checkpoint<'a> {
-    fn open(path: &'a Path) -> Result<Self, Failure> {
-        let length = read_range(path, 0, 8)?;
-        let length = u64::from_le_bytes(length.try_into().unwrap_or_default());
-        let size = fs::metadata(path)
-            .map_err(|error| failed(path, &error))?
-            .len();
-        if length > size - 8 {
-            return Err(Failure(format!(
-                "{}: not a safetensors file",
-                path.display()
-            )));
-        }
-        let header = read_range(path, 8, length)?;
-        let mut tensors: Map<String, Value> = serde_json::from_slice(&header)
-            .map_err(|why| Failure(format!("{}: {why}", path.display())))?;
-        tensors.remove("__metadata__");
-        Ok(Self {
-            path,
-            base: 8 + length,
-            tensors,
-        })
-    }
-
-    fn has(&self, key: &str) -> bool {
-        self.tensors.contains_key(key)
-    }
-
-    fn shape(&self, key: &str) -> Result<Vec<u64>, Failure> {
-        self.tensors
-            .get(key)
-            .and_then(|meta| meta["shape"].as_array())
-            .and_then(|dims| dims.iter().map(Value::as_u64).collect())
-            .ok_or_else(|| Failure(format!("missing required safetensors key: {key}")))
-    }
-
-    fn first(&self, key: &str) -> Result<u64, Failure> {
-        self.shape(key)?
-            .first()
-            .copied()
-            .ok_or_else(|| Failure(format!("{key}: a tensor without dimensions")))
-    }
-
-    /// Where `key` lies, which must hold whole values of `expected` (or any shape).
-    fn stored(&self, key: &str, expected: Option<&[u64]>) -> Result<Stored, Failure> {
-        let meta = self
-            .tensors
-            .get(key)
-            .ok_or_else(|| Failure(format!("missing required safetensors key: {key}")))?;
-        let dtype = meta["dtype"].as_str().unwrap_or_default();
-        let (kind, size) = match dtype {
-            "BF16" => (BF16, 2),
-            "F16" => (F16, 2),
-            "F32" => (F32, 4),
-            other => {
-                return Err(Failure(format!(
-                    "{key}: unsupported safetensors dtype '{other}'"
-                )));
-            }
-        };
-        let shape = self.shape(key)?;
-        let offsets: Option<Vec<u64>> = meta["data_offsets"]
-            .as_array()
-            .and_then(|pair| pair.iter().map(Value::as_u64).collect());
-        let Some([start, end]) = offsets
-            .as_deref()
-            .and_then(|pair| <[u64; 2]>::try_from(pair).ok())
-        else {
-            return Err(Failure(format!("{key}: no data_offsets")));
-        };
-        let count = end.saturating_sub(start) / size;
-        if count != shape.iter().product::<u64>() {
-            return Err(Failure(format!(
-                "{key}: element count {count} != shape {}",
-                tuple(&shape)
-            )));
-        }
-        if let Some(expected) = expected.filter(|expected| *expected != shape.as_slice()) {
-            return Err(Failure(format!(
-                "{key}: shape {} != expected {}",
-                tuple(&shape),
-                tuple(expected)
-            )));
-        }
-        Ok(Stored {
-            kind,
-            size,
-            shape,
-            start: self.base + start,
-        })
-    }
-
-    /// `count` values of a stored tensor from value `from`, which must be finite.
-    fn read(&self, key: &str, stored: &Stored, from: u64, count: u64) -> Result<Vec<f32>, Failure> {
-        let bytes = read_range(
-            self.path,
-            stored.start + from * stored.size,
-            count * stored.size,
-        )?;
-        let values = dequantize(stored.kind, &bytes).map_err(Failure)?;
-        finite(key, &values)?;
-        Ok(values)
-    }
-
-    fn load(&self, key: &str, expected: Option<&[u64]>) -> Result<(Vec<u64>, Vec<f32>), Failure> {
-        let stored = self.stored(key, expected)?;
-        let count = stored.shape.iter().product();
-        Ok((stored.shape.clone(), self.read(key, &stored, 0, count)?))
-    }
-
-    fn values(&self, key: &str, shape: &[u64]) -> Result<Vec<f32>, Failure> {
-        Ok(self.load(key, Some(shape))?.1)
-    }
+/// A whole tensor of a checkpoint, which must be finite, and its dimensions.
+fn checked(
+    st: &Checkpoint,
+    key: &str,
+    expected: Option<&[u64]>,
+) -> Result<(Vec<u64>, Vec<f32>), Failure> {
+    let (shape, values) = st.load(key, expected)?;
+    finite(key, &values)?;
+    Ok((shape, values))
 }
 
 /// The dimensions of a Hugging Face MTP head, read from its tensors' shapes.
@@ -884,7 +765,7 @@ fn from_safetensors(
         ));
     };
     let st = Checkpoint::open(path)?;
-    let (shape, fc_embedding) = st.load("mtp.fc_embedding.weight", None)?;
+    let (shape, fc_embedding) = checked(&st, "mtp.fc_embedding.weight", None)?;
     let n = match shape[..] {
         [rows, cols] if rows == cols && rows > 0 => rows,
         _ => {
@@ -912,7 +793,9 @@ fn from_safetensors(
         }
     };
     fs::create_dir_all(out).map_err(|error| failed(out, &error))?;
-    let entries = head.dense(&fc_embedding, offset, &|key, shape| st.values(key, shape))?;
+    let entries = head.dense(&fc_embedding, offset, &|key, shape| {
+        checked(&st, key, Some(shape)).map(|(_, values)| values)
+    })?;
     let (dense_bytes, dense_tensors) = write_dense(out, &entries)?;
 
     let ne = head.ne;
@@ -931,9 +814,11 @@ fn from_safetensors(
     let mut sink = Sink::create(out.join("experts.bin"))?;
     let per = ff * n;
     for expert in 0..ne {
-        let both = st.read(&gate_up_key, &gate_up, expert * 2 * per, 2 * per)?;
+        let both = st.read(&gate_up, expert * 2 * per, 2 * per)?;
+        finite(&gate_up_key, &both)?;
         let (gate, up) = both.split_at(per as usize);
-        let down = st.read(&down_key, &down, expert * per, per)?;
+        let down = st.read(&down, expert * per, per)?;
+        finite(&down_key, &down)?;
         for matrix in [gate, up, &down] {
             sink.write(&quantize(kind, matrix))?;
         }

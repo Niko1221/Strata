@@ -259,7 +259,7 @@ aggregate, 50.4-53.9 per stream - slightly *worse* than the automatic split's st
 refused on a layer split ("the pipelined groups run no slot drafts") and measured 315.7.  Both stay off.
 
 **DFlash2.** The `RadixArk/Qwen4-35B-A3B-Dflash2` checkpoint (395M, 5 GQA layers, taps `[19,23,27,31,35]`, width 8,
-Apache-2.0) packs with `tools/dflash2_pack.py`: 81 tensors, 405.4 MB (`--q4_0`) or 222.7 MB (`--q4_0 --q4_0-selector`),
+Apache-2.0) packs with `terminal/bin/strata-prepare dflash2-pack`: 81 tensors, 405.4 MB (`--q4_0`) or 222.7 MB (`--q4_0 --q4_0-selector`),
 taps carried in the pack and read by `df2.tap_layers()`.  Section 13 covers the opt-in NVIDIA support on both `strata`
 (GGUF) and `strata-q4-lite` (`.strata`), the server keys, and the block-input tap; the numbers above on V100 (`sm_70`)
 are raw decode without slot drafting.

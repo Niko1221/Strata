@@ -1,6 +1,6 @@
 // include/strata/core/tap_plan.hpp - which layer's tensor a DFlash2 tap row is taken from (header-only, no GPU).
 //
-// A drafter pack names the target layers whose hidden state it reads (`cfg taps`, tools/dflash2_pack.py: dc["target_layer_ids"]).
+// A drafter pack names the target layers whose hidden state it reads (`cfg taps`, strata-prepare dflash2-pack: dc["target_layer_ids"]).
 // There are two styles of tap (generate.cpp --draft-tap):
 //
 //   output       the layer's completed output - the residual after its FFN write, averaged over the hyper-connection streams

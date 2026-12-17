@@ -1,3 +1,4 @@
+mod dflash2;
 mod encode;
 mod files;
 mod mtp;
@@ -13,6 +14,7 @@ mod qwen4_meta;
 mod qwen4_mtp;
 mod qwen4_strata;
 mod runtime;
+mod safetensors;
 mod strata;
 mod tokenizer;
 mod values;
@@ -178,6 +180,29 @@ enum Command {
         #[arg(long)]
         check_template: Option<PathBuf>,
     },
+    /// The DFlash2 drafter's runtime file (DF2P) from its safetensors checkpoint and config.json: the matrices as Q8_0, or Q4_0
+    /// with `--q4_0`; `--q4_0-selector` makes the selector's two codebooks Q4_0 rows too.
+    Dflash2Pack {
+        /// The checkpoint (model.safetensors).
+        model: PathBuf,
+        /// Its config.json.
+        config: PathBuf,
+        /// The pack to write.
+        out: PathBuf,
+        /// The matrices as ggml Q4_0.
+        #[arg(long = "q4_0")]
+        q4_0: bool,
+        /// The matrices and the selector's codebooks as ggml Q4_0.
+        #[arg(long = "q4_0-selector")]
+        q4_0_selector: bool,
+    },
+    /// A finished Q4_0 DFlash2 pack with the selector's BF16 codebooks as Q4_0 rows, every other tensor unchanged.
+    Dflash2Selector {
+        /// The pack to read.
+        pack: PathBuf,
+        /// The pack to write.
+        out: PathBuf,
+    },
     /// The flat index of a canonical pack's dense tensors (its manifest.json) for the engine's loader.
     PackIndex {
         /// The pack folder (tools/strata_pack.py build).
@@ -232,29 +257,7 @@ fn copy(source: &mut File, start: u64, bytes: u64, output: &mut Output) -> io::R
 fn shown(value: Option<&Meta>) -> String {
     match value {
         None => "None".to_owned(),
-        Some(Meta::Text(text)) => {
-            let quote = if text.contains('\'') && !text.contains('"') {
-                '"'
-            } else {
-                '\''
-            };
-            let mut out = String::from(quote);
-            for c in text.chars() {
-                match c {
-                    '\\' => out.push_str("\\\\"),
-                    '\n' => out.push_str("\\n"),
-                    '\r' => out.push_str("\\r"),
-                    '\t' => out.push_str("\\t"),
-                    c if c == quote => {
-                        out.push('\\');
-                        out.push(c);
-                    }
-                    c => out.push(c),
-                }
-            }
-            out.push(quote);
-            out
-        }
+        Some(Meta::Text(text)) => values::quoted(text),
         Some(other) => other
             .integer()
             .map_or_else(|| format!("{other:?}"), |value| value.to_string()),
@@ -359,6 +362,14 @@ fn main() -> ExitCode {
             manifest.as_deref(),
             check_template.as_deref(),
         ),
+        Command::Dflash2Pack {
+            model,
+            config,
+            out,
+            q4_0,
+            q4_0_selector,
+        } => dflash2::pack(&model, &config, &out, q4_0, q4_0_selector),
+        Command::Dflash2Selector { pack, out } => dflash2::convert_selector(&pack, &out),
         Command::Tokenizer { gguf, out } => Gguf::read(&gguf)
             .map_err(|why| Failure(format!("{}: {why}", gguf.display())))
             .and_then(|file| tokenizer::extract(&file, &out))
