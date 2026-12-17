@@ -4,8 +4,11 @@ Owner, 2026-12-17: "every KQP path that is faster with quality within noise and 
 (engine/include/strata/core/kqp_parallel.hpp, kqp_cuda.hpp, kqp_amd.hpp; engine/sycl/include/strata/kqp_b70.hpp); this module decides whether the Control
 adds them to the engine's environment, as serve/hip_graph_env.py does for its switch.  Three families:
 
-* NVIDIA (CUDA): STRATA_KQP_PARALLEL=1 + STRATA_KQP_CUDA=1 (on these two "=1" is the exact mode), ONLY for a start with "parallel" 2 or more: a single chat is slower with
-  them (RTX 5070, GSQ, W=128, 3 interleaved rounds: d0 160 against 189, d4k 149 against 182 tok/s), so parallel 1 gets nothing.  The wide batch windows need the W=128 package: the
+* NVIDIA (CUDA): STRATA_KQP_PARALLEL=1 + STRATA_KQP_CUDA=1 (on these two "=1" is the exact mode) for EVERY Qwen4 start on a W=128 package, at any "parallel" count (owner /
+  coordinator, 2026-12-17, after the 5070 / 3090 controls: W=128 + KQP on + --lookup-max-t 12 is bit-identical to the 0.2.33 engine, and KQP on is not slower at C1).  A single chat
+  also gets --lookup-max-t 12 where the lookup conditions hold (lookup_args; the engine's own default of 12 exists only in the 8-row build, so a W=128 package ran 5-row windows);
+  where they do not hold it gets the KQP switches and no lookup flag.  KQP OFF on a wide package (the person's STRATA_KQP_PARALLEL=0 / STRATA_KQP_CUDA=0) is an explicit opt-out: it
+  differs numerically from 0.2.33 at 12-row windows.  The wide windows need the W=128 package: the
   package's BUILD.json (next to the engine program; the build scripts write it since rc-0234 9ea17bd063) says "verify_max_t": 128 or more.  The X2 packages (W=8) and a
   default build carry no such key: nothing is switched on for them.
 * Intel Arc Pro B70 (SYCL, bmg-g31): STRATA_KQP_B70=1 (exact by default).  WINDOWS ONLY (B70_WINDOWS_ONLY): no Linux Intel card was available to test, so Linux Intel keeps
@@ -61,9 +64,9 @@ FAMILY_NAMES = {
 #: force (in the environment or the run config's env, not 0) the KQP default stays off.  SM70 / SM60 are cards the KQP switches do not run on.
 NV8211_NAMES = ("STRATA_NV8211", "STRATA_SM120_PERF", "STRATA_SM120_5070", "STRATA_SM120_UNMEASURED", "STRATA_SM121_PERF", "STRATA_SM89_PERF", "STRATA_SM86_PERF")
 BACKEND_FAMILY = {"cuda": "nvidia", "sycl": "b70", "hip": "r9700"}
-#: does the family need "parallel" 2 or more?  (NVIDIA: yes, a single chat is slower with KQP on - 5070 d0 160 against 189 tok/s; R9700: its gain is the batch, Ultra C1 is slower;
-#: B70: no, its C1 was measured faster.)
-NEEDS_PARALLEL = {"nvidia": True, "b70": False, "r9700": True}
+#: does the family need "parallel" 2 or more?  (NVIDIA: no, a W=128 start is KQP-on at any parallel count - the 5070 / 3090 controls: bit-identical to 0.2.33 with the lookup 12, not
+#: slower at C1 over 5 rounds; R9700: its gain is the batch, Ultra C1 is slower; B70: no, its C1 was measured faster.)
+NEEDS_PARALLEL = {"nvidia": False, "b70": False, "r9700": True}
 
 #: NVIDIA cards the switches were measured on and the engine's header lists (kqp_cuda.hpp)
 CUDA_ARCHS = ("sm_86", "sm_89", "sm_120")
@@ -316,23 +319,53 @@ def with_kqp_default_env(cfg: dict, args, env: dict, *, announce: bool = True, *
     return env
 
 
-# ---- --lookup-max-t 12 for a single chat on a wide-window CUDA package (pending the owner's decision; its own commit) ----
+# ---- --lookup-max-t 12 for a single chat on a wide-window CUDA package (with the KQP default) ----
 #: The engine's default of --lookup-max-t is 12 only in the 8-row build (generate.cpp, engine/include/strata/core/lookup_default.hpp: narrow_window = kVerifyMaxT == kVerifyNarrowT).
-#: A W=128 package therefore ran single chats with 5-row windows (RTX 5070: 107 against 161 tok/s with KQP off).  The Control passes the 12 itself there, with the same other conditions
-#: as the header: serve, one card, no layer split, no --batch above 1, no DFlash2, no --lookup-chain, --suffix-draft above 0 (the engine's own default is 3), --spec 2 or more.
+#: A W=128 package therefore ran single chats with 5-row windows (RTX 5070: 107 against 161 tok/s with KQP off).  Controls (RTX 5070 and RTX 3090, 2026-12-17): W=128 + KQP on (exact)
+#: + --lookup-max-t 12 is bit-identical to the 0.2.33 engine and the fastest arm; KQP on is not slower at C1; KQP on with 5-row windows was 14% slower; KQP off on W=128 differs
+#: numerically from 0.2.33 at 12-row windows.  So the Control passes the 12 itself, with the engine default's other conditions (lookup_conditions: serve, one card, no layer split, no
+#: --batch above 1, no DFlash2, no --lookup-chain, --suffix-draft above 0 (the engine's own default is 3), --spec 2 or more, the person gave no --lookup-max-t, STRATA_LOOKUP_MAX_T does
+#: not start with 0), when the NVIDIA KQP default is in force for the start (one decision: decide()).  Where the conditions do not hold, the single chat still gets the KQP switches and
+#: no lookup flag.  A name of the person's (any KQP name, =0 included; STRATA_LOOKUP_MAX_T=0) wins and nothing is added: KQP off on a wide package is an explicit opt-out.
 LOOKUP_FLAG = "--lookup-max-t"
 LOOKUP_VALUE = "12"
 LOOKUP_ENV = "STRATA_LOOKUP_MAX_T"
-#: also pass the 12 when the KQP switches are in force for the start (the Control's default, or the person's STRATA_KQP_PARALLEL / STRATA_KQP_CUDA)?  Set once the KQP-on arm is measured.
-#: In effect today: the Control's NVIDIA default is parallel-only (NEEDS_PARALLEL) and the lookup flag goes only to single chats, so this decides only for a person who set
-#: STRATA_KQP_PARALLEL / STRATA_KQP_CUDA themselves on a single-chat start.
-LOOKUP12_WITH_KQP = False
-LOOKUP_NOTE = "this single-chat start runs lookup windows of up to 12 tokens ({flag} {value}, the 8-row build's default) on the wide-window engine package; set STRATA_LOOKUP_MAX_T=0 in the run config's env (or the environment) to turn it off"
+#: True: the 12 goes with the Control's KQP default (above).  False: the earlier arrangement - the 12 only where no KQP switch is in force (the KQP-off W=128 arm).
+LOOKUP12_WITH_KQP = True
+LOOKUP_NOTE = ("this single-chat start runs lookup windows of up to 12 tokens ({flag} {value}, the 8-row build's default) on the wide-window engine package, with the KQP switches "
+               "(the same answers as the 8-row engine); set STRATA_LOOKUP_MAX_T=0 or STRATA_KQP_PARALLEL=0 in the run config's env (or the environment) to leave it out "
+               "(KQP off on a wide package differs numerically from 0.2.33)")
 
 
 def _flag_value(args, name):
     a = [str(x) for x in args or []]
     return a[a.index(name) + 1] if name in a[:-1] else None
+
+
+def lookup_conditions(cfg: dict, args, have: dict, window=_READ) -> bool:
+    """The conditions of the engine's own default of --lookup-max-t 12 (lookup_default.hpp), for a start on a wide-window package: the package's BUILD.json verify_max_t above 8; a single chat
+    (no --batch / --parallel / --slots above 1, "parallel" 1 or unset); one card, no layer split, no --peer-device, no DFlash2, no --lookup-chain; --suffix-draft above 0 (absent: the engine's 3);
+    --spec 2 or more in `args` (the engine's final argument list); the person gave no --lookup-max-t (arguments or user_args) and STRATA_LOOKUP_MAX_T in `have` does not start with 0."""
+    a = [str(x) for x in (args if args is not None else cfg.get("args") or [])]
+    if LOOKUP_FLAG in a or LOOKUP_FLAG in [str(x) for x in cfg.get("user_args") or []]:
+        return False
+    if str(have.get(LOOKUP_ENV, "") or "").startswith("0"):
+        return False
+    t = verify_max_t(cfg.get("exe"), cfg) if window is _READ else window
+    if t is None or t <= 8:
+        return False
+    if requested_parallel(cfg, a) > 1 or len(_named_cards(cfg)) > 1 or cfg.get("layer_split") or "--layer-split" in a or "--peer-device" in a:
+        return False
+    if _flag_value(a, "--draft") == "dflash2" or str(cfg.get("drafting") or "").strip().lower() == "dflash2":
+        return False
+    chain = _flag_value(a, "--lookup-chain")
+    if chain is not None and str(chain).lstrip("-").isdigit() and int(chain) > 0:
+        return False
+    suffix = _flag_value(a, "--suffix-draft")
+    if suffix is not None and not (str(suffix).isdigit() and int(suffix) > 0):
+        return False
+    spec = _flag_value(a, "--spec")
+    return spec is not None and str(spec).isdigit() and int(spec) >= 2
 
 
 def kqp_in_force(cfg: dict | None, args=None, env: dict | None = None) -> bool:
@@ -344,38 +377,24 @@ def kqp_in_force(cfg: dict | None, args=None, env: dict | None = None) -> bool:
     return parallel_on(cfg, args, have)
 
 
-def lookup_args(cfg: dict | None, args, env: dict | None = None, *, window=_READ, announce: bool = True) -> list:
-    """["--lookup-max-t", "12"] for this Qwen4 start, or [].  All of these hold: backend cuda; the package's BUILD.json verify_max_t above 8 (an X2 package has none); a single chat (no --batch / --parallel / --slots
-    above 1, "parallel" 1 or unset); one card, no layer split, no --peer-device, no DFlash2, no --lookup-chain; --suffix-draft above 0 (absent: the engine's 3) and --spec 2 or more in the arguments; the person gave
-    no --lookup-max-t and STRATA_LOOKUP_MAX_T does not start with 0; and, unless LOOKUP12_WITH_KQP, no KQP switch is in force.  Never raises."""
+def lookup_args(cfg: dict | None, args, env: dict | None = None, *, window=_READ, announce: bool = True, **given) -> list:
+    """["--lookup-max-t", "12"] for this Qwen4 start's FINAL argument list, or [].  With LOOKUP12_WITH_KQP (True): the lookup conditions hold and decide() gives the start the NVIDIA KQP default
+    (a person's KQP name or STRATA_LOOKUP_MAX_T=0 keeps both out).  With it False: backend cuda, the lookup conditions hold and no KQP switch is in force.  Never raises."""
     try:
         cfg = cfg or {}
         a = [str(x) for x in (args if args is not None else cfg.get("args") or [])]
         from serve import qwen4_kind
         if not qwen4_kind.is_qwen4(cfg) or str(cfg.get("backend") or "cuda").strip().lower() != "cuda":
             return []
-        if LOOKUP_FLAG in a or LOOKUP_FLAG in [str(x) for x in cfg.get("user_args") or []]:
-            return []
         have = effective_env(cfg, env)
-        if str(have.get(LOOKUP_ENV, "") or "").startswith("0"):
+        if not lookup_conditions(cfg, a, have, window):
             return []
-        t = verify_max_t(cfg.get("exe"), cfg) if window is _READ else window
-        if t is None or t <= 8:
-            return []
-        if requested_parallel(cfg, a) > 1 or len(_named_cards(cfg)) > 1 or cfg.get("layer_split") or "--layer-split" in a or "--peer-device" in a:
-            return []
-        if _flag_value(a, "--draft") == "dflash2":
-            return []
-        chain = _flag_value(a, "--lookup-chain")
-        if chain is not None and str(chain).lstrip("-").isdigit() and int(chain) > 0:
-            return []
-        suffix = _flag_value(a, "--suffix-draft")
-        if suffix is not None and not (str(suffix).isdigit() and int(suffix) > 0):
-            return []
-        spec = _flag_value(a, "--spec")
-        if spec is None or not str(spec).isdigit() or int(spec) < 2:
-            return []
-        if not LOOKUP12_WITH_KQP and kqp_in_force(cfg, a, have):
+        if LOOKUP12_WITH_KQP:
+            dec = decide(cfg, have, args=a, window=window, **given)
+            ok = dec is not None and dec.family == "nvidia"
+        else:
+            ok = not kqp_in_force(cfg, a, have)
+        if not ok:
             return []
         if announce:
             print(f"[strata] Qwen4-35B-A3B: {LOOKUP_NOTE.format(flag=LOOKUP_FLAG, value=LOOKUP_VALUE)}", flush=True)

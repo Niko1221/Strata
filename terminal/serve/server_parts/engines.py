@@ -862,7 +862,8 @@ def parallel_args(cfg: dict, args: list[str]) -> list[str]:
         if default_line:                                                                            # "parallel" above the VRAM guard of the window graphs: fewer requests, said once
             print(default_line, flush=True)
         return ["--batch", str(default_batch)]
-    eff_max = 64 if kqp_par else PARALLEL_MAX
+    wide = kqp_default.verify_max_t(cfg.get("exe"), cfg)                                            # a wide-window package (BUILD.json verify_max_t >= 16) runs 16 requests together without KQP, not 8
+    eff_max = 64 if kqp_par else (16 if wide is not None and wide >= 16 else PARALLEL_MAX)
     if (n > eff_max and "--batch-mtp" not in args and os.environ.get("STRATA_BATCH_MTP", "0") in ("", "0")
             and not layer_split_of(cfg)):
         print(f'[strata] "parallel": {n} - the engine runs at most {eff_max} requests together; it will use '
