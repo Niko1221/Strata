@@ -7117,6 +7117,30 @@ int main(int argc, char** argv) {
                      primary_device, strata::core::rtx30_q4_fast(primary_device) ? "fast" : "exact", o.batch);
     }
 #endif  // STRATA_RTX30_CUDA
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    // Lever 4 (R9700 serving policy): mirror RTX 3090's validated 0-ULP serving defaults
+    // (slim batch slots sharing RoPE/scratch + shared paged all-VRAM KV pool with CoW prefix sharing when
+    // --kv-resident is unset), while honoring every explicit user environment override.
+    if (strata::core::r9700_q4_active(primary_device) && o.serve && o.batch >= 2 && o.layer_split.empty()) {
+        auto set_r97_dflt = [](const char* k, const char* v) {
+#if defined(_WIN32)
+            if (std::getenv(k) == nullptr) _putenv_s(k, v);
+#else
+            setenv(k, v, 0);
+#endif
+        };
+        set_r97_dflt("STRATA_SLOT_SLIM", "1");
+        if (o.kv_resident <= 0 && strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_SHARED_KV", true)) {
+            set_r97_dflt("STRATA_SHARED_KV_POOL", "1");
+            set_r97_dflt("STRATA_PREFIX_COW", "1");
+        }
+        std::fprintf(stderr,
+                     "strata batch: STRATA_R9700_Q4 serving policy active on CUDA%d (batch=%d, slim_slots=%s, shared_kv=%s)\n",
+                     primary_device, o.batch,
+                     strata::program::slot_slim_enabled(std::getenv("STRATA_SLOT_SLIM")) ? "on" : "off",
+                     strata::core::shared_kv_pool_enabled() && o.kv_resident <= 0 ? "on" : "off");
+    }
+#endif
     const bool conc1 = [] {
         const char* v = std::getenv("STRATA_BATCH_CONCURRENT_READ");
         return v != nullptr && std::atoi(v) != 0;
@@ -8914,6 +8938,62 @@ int main(int argc, char** argv) {
             } else {
                 const int64_t mult = strata::core::prefix_cow_enabled() ? 2 : std::min<int64_t>(o.batch + 1, 4);
                 shared_kv_cells = std::min<int64_t>((int64_t) (o.batch + 1) * o.max_context, o.max_context * mult);
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                if (strata::core::r9700_q4_active(primary_device) && stages.empty() && !multi_gpu) {
+                    size_t fb_kv = 0, tb_kv = 0;
+                    if (cudaMemGetInfo(&fb_kv, &tb_kv) == cudaSuccess) {
+                        const strata::kernels::cpu::ExpertLayout& xl = strata::kernels::cpu::expert_layout();
+                        uint64_t exp_bytes = 0;
+                        for (int64_t l = 0; l < g.n_layers; ++l)
+                            exp_bytes += (uint64_t) g.n_expert * (!xl.native || (size_t) l < xl.bytes.size() ? xl.blob_bytes(l) : xl.max_blob);
+                        exp_bytes += (exp_bytes >> 6);
+                        strata::core::QsaState dummy_qsa{};
+                        dummy_qsa.max_cells = o.max_context;
+                        strata::core::SessionState dummy_ss{};
+                        dummy_ss.qsa_states = &dummy_qsa;
+                        dummy_ss.qsa_alloc = 1;
+                        dummy_ss.qsa_ord0 = 0;
+                        const uint64_t pf_own = o.prefill_chunk > 0
+                            ? strata::prefill::Prefill::bytes_needed_owned(g, dummy_ss, o.prefill_chunk, true) : 0;
+                        const uint64_t res_b = (uint64_t) std::max(o.vram_reserve_mib, 512) << 20;
+                        auto dummy_arena = std::make_shared<strata::core::SharedKvArena>();
+                        strata::core::SharedKvSessionConfig main_est{};
+                        main_est.arena = dummy_arena;
+                        strata::core::SharedKvSessionConfig slot_est{};
+                        slot_est.arena = dummy_arena;
+                        slot_est.share_rope_from = &dummy_qsa;
+                        slot_est.borrow_scratch = true;
+                        const uint64_t main_non_kv = strata::core::session_bytes(g, o.max_context, K, 0, hi0, &main_est);
+                        const uint64_t slot_non_kv = strata::core::session_bytes(g, o.max_context, K, 0, hi0, &slot_est);
+                        const uint64_t non_kv_total = main_non_kv + (uint64_t) o.batch * (slot_non_kv + strata::program::kR9700Df2SlotBytes);
+                        const strata::kernels::QsaShapes qs = strata::core::qsa_shapes(g);
+                        const int kv_fmt = strata::core::qsa_kv_format_configured();
+                        const int64_t I_q = std::max<int64_t>(g.qsa_interval, 1);
+                        const int64_t q0_cnt = std::max<int64_t>((hi0 < 0 ? g.n_layers : hi0) / I_q, 1);
+                        constexpr uint64_t kKvQ8Group = 64ULL;
+                        uint64_t per_cell_layer = (uint64_t) qs.n_head_kv * (uint64_t) qs.head_dim * 4ULL;  // FP16 K+V
+                        if (kv_fmt == strata::kernels::kKvInt8) {
+                            per_cell_layer = (uint64_t) qs.n_head_kv * ((uint64_t) qs.head_dim * 2ULL +
+                                (uint64_t) (qs.head_dim / kKvQ8Group) * 4ULL);
+                        } else if (kv_fmt == strata::kernels::kKvHybrid) {
+                            per_cell_layer = (uint64_t) qs.n_head_kv * ((uint64_t) qs.head_dim +
+                                (uint64_t) strata::kernels::kv_q4_bytes_per_head((int) qs.head_dim) +
+                                (uint64_t) (qs.head_dim / kKvQ8Group) * 2ULL);
+                        } else if (kv_fmt == strata::kernels::kKvQ4) {
+                            per_cell_layer = (uint64_t) qs.n_head_kv *
+                                (uint64_t) strata::kernels::kv_q4_bytes_per_head((int) qs.head_dim) * 2ULL;
+                        }
+                        const uint64_t bytes_per_cell = (uint64_t) q0_cnt * per_cell_layer;
+                        shared_kv_cells = strata::program::r9700_shared_kv_auto_cells(
+                            fb_kv, exp_bytes, pf_own, res_b, non_kv_total, bytes_per_cell, o.max_context, o.batch);
+                        std::fprintf(stderr,
+                            "strata generate: R9700 shared KV auto-sized to %lld all-VRAM cells (%.2f GiB KV across %d x %lld slots, %.2f GiB free before arena)\n",
+                            (long long) shared_kv_cells,
+                            (double) ((uint64_t) shared_kv_cells * bytes_per_cell) / 1073741824.0,
+                            o.batch, (long long) o.max_context, (double) fb_kv / 1073741824.0);
+                    }
+                }
+#endif
             }
             const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
             const int64_t hi0_eff = hi0 < 0 ? g.n_layers : hi0;
@@ -9437,26 +9517,19 @@ int main(int argc, char** argv) {
                         const uint64_t pf_own = o.prefill_chunk > 0
                             ? strata::prefill::Prefill::bytes_needed_owned(g, ss, o.prefill_chunk, true) : 0;
                         const uint64_t res_b = (uint64_t) std::max(o.vram_reserve_mib, 512) << 20;
-                        const uint64_t head_b = 3328ULL << 20;   // verifier + bitplane head + HIP graphs + owned prompt headroom
-                        const uint64_t keep_free = exp_bytes + pf_own + res_b + head_b;
-                        const uint64_t per_slot = bytes + (batch_df2_wanted ? (144ULL << 20) : 0ULL);
-                        if (per_slot > 0 && fb_pre > keep_free) {
-                            const int max_resident = std::max(2, (int) ((fb_pre - keep_free) / per_slot));
-                            if (max_resident < fit) {
-                                std::fprintf(stderr,
-                                    "strata generate: R9700 batch VRAM admission: capping resident slots %d -> %d "
-                                    "(%.2f GiB/slot, ctx=%lld) to preserve 100%% VRAM-resident experts (%.2f GiB) + %.2f GiB headroom\n",
-                                    fit, max_resident, (double) per_slot / 1073741824.0, (long long) o.max_context,
-                                    (double) exp_bytes / 1073741824.0, (double) (pf_own + res_b + head_b) / 1073741824.0);
-                                fit = max_resident;
-                            }
-                        } else if (per_slot > 0 && fb_pre <= keep_free && fit > 2) {
+                        const uint64_t keep_free = exp_bytes + pf_own + res_b + strata::program::kR9700HeadroomBytes;
+                        const uint64_t per_slot = bytes + (batch_df2_wanted ? strata::program::kR9700Df2SlotBytes : 0ULL);
+                        const int max_resident = strata::program::r9700_batch_admission_slots(
+                            fb_pre, exp_bytes, pf_own, res_b, bytes, batch_df2_wanted, fit);
+                        if (max_resident < fit) {
                             std::fprintf(stderr,
-                                "strata generate: R9700 batch VRAM admission: tight VRAM (%.2f GiB free vs %.2f GiB expert+headroom); "
-                                "capping resident slots %d -> 2\n",
-                                (double) fb_pre / 1073741824.0, (double) keep_free / 1073741824.0, fit);
-                            fit = 2;
+                                "strata generate: R9700 batch VRAM admission: capping resident slots %d -> %d "
+                                "(%.2f GiB/slot, ctx=%lld) to preserve 100%% VRAM-resident experts (%.2f GiB) + %.2f GiB headroom\n",
+                                fit, max_resident, (double) per_slot / 1073741824.0, (long long) o.max_context,
+                                (double) exp_bytes / 1073741824.0, (double) (pf_own + res_b + strata::program::kR9700HeadroomBytes) / 1073741824.0);
+                            fit = max_resident;
                         }
+                        (void) keep_free;
                     }
                 }
 #endif
@@ -11330,7 +11403,8 @@ int main(int argc, char** argv) {
         const int64_t own_mib = ((int64_t) strata::prefill::Prefill::bytes_needed_owned(g, ss, o.prefill_chunk, srcp != nullptr) >> 20) + 64;
         const size_t fb = strata::core::device_free_bytes();
         const int64_t room_mib = fb > cache_b ? (int64_t) ((fb - cache_b) >> 20) - o.vram_reserve_mib - (int64_t) (pipe_first >> 20) : 0;
-        if (room_mib >= own_mib + 3072) {
+        const int64_t keep_mib = (int64_t) (strata::program::kR9700HeadroomBytes >> 20);
+        if (room_mib >= own_mib + keep_mib) {
             std::fprintf(stderr, "strata generate: R9700 prompt path keeps its own buffers (%lld MiB for %lld-token chunk, %lld MiB free beside %d-slot cache): no cache loan\n",
                          (long long) own_mib, (long long) o.prefill_chunk, (long long) room_mib, o.expert_cache);
             o.no_prefill_borrow = true;
