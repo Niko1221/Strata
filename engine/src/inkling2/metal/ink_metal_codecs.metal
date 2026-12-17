@@ -547,6 +547,40 @@ kernel void ink_linear_q8row_mv1(
     if (h3) { const float v3 = simd_sum(a3) * sc3; if (lane == 0) Y[row0 + 3] = v3; }
 }
 
+// M=2..8, K divisible by 16: share weights across batch rows, but keep
+// mv1's lane ownership and FP32 dot/reduction order for each output.
+kernel void ink_linear_q8row_mv_m1order(
+    device const uchar* W [[buffer(0)]], device const float* X [[buffer(1)]],
+    device float* Y [[buffer(2)]], constant int& N [[buffer(3)]],
+    constant int& K [[buffer(4)]], constant int& M [[buffer(5)]],
+    uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const int lane = int(tid & 31u);
+    const int row0 = int(tg) * 32 + int(tid >> 5) * 4;
+    const int mm = min(M, 8);
+    device const float* scales = (device const float*)W;
+    device const uchar* codes = W + (size_t)N * 4;
+    for (int r = 0; r < 4; ++r) {
+        const int row = row0 + r;
+        if (row >= N) return;
+        device const char4* q = (device const char4*)(codes + (size_t)row * K);
+        float acc[8] = {};
+        for (int k = lane; k < (K >> 4); k += 32) {
+            const int k4 = k * 4;
+            const float4 w0 = float4(q[k4]), w1 = float4(q[k4 + 1]);
+            const float4 w2 = float4(q[k4 + 2]), w3 = float4(q[k4 + 3]);
+            for (int m = 0; m < mm; ++m) {
+                device const float4* x = (device const float4*)(X + (size_t)m * K);
+                acc[m] += dot(w0, x[k4]) + dot(w1, x[k4+1]) + dot(w2, x[k4+2]) + dot(w3, x[k4+3]);
+            }
+        }
+        const float scale = scales[row];
+        for (int m = 0; m < mm; ++m) {
+            const float v = simd_sum(acc[m]) * scale;
+            if (lane == 0) Y[(size_t)m * N + row] = v;
+        }
+    }
+}
+
 // --- Q8_ROW simdgroup_matrix 8x64 GEMM for M=2..8
 kernel void ink_linear_q8row_mm8(
     device const uchar* W [[buffer(0)]],
