@@ -4,6 +4,7 @@ This page is built by `tools/capability_table.py` from [docs/data/capabilities.j
 
 - **Packaged**: the engine packages in the release for that hardware. Read from the release's file names.
 - **Supported**: what these docs commit to. *untested* means a package exists and nothing is claimed.
+- **Source only**: backend source is retained, but this release has no corresponding package. Earlier packages are not qualified by this table.
 - **Measured**: where numbers for that combination are published. Empty means none are published; it does not mean the combination fails.
 
 App and Terminal 0.2.32, Control 0.1.82, engines 0.1.81; these packages stay at 0.1.59: DeepSeek engines linux-x86_64-cuda-cuda13, linux-x86_64-hip-rx9070, macos-arm64-metal, windows-x86_64-cuda-cuda13, windows-x86_64-hip-rdna3. App, Control and engine versions differ on purpose.
