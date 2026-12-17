@@ -433,6 +433,24 @@ class Policy(unittest.TestCase):
                 pass
             self.assertEqual(eng.calls, [])
 
+    def test_unload_failure_clears_busy_and_leaves_no_orphan_session(self):
+        # An engine that cannot be ended: unload raises the way EngineStuck does.  The GPU turn must not leave the
+        # server claiming to be busy, nor orphan the conversation file the save just wrote.
+        class StuckEngine(FakeEngine):
+            def unload(self):
+                self.calls.append("unload")
+                raise RuntimeError("Strata is still releasing GPU/RAM; retry unloading after it exits")
+
+        with tempfile.TemporaryDirectory() as d:
+            gen = images_api.ImageGen(image_cfg(d, gpu_policy="unload"))
+            svc = self.svc(StuckEngine())
+            with self.assertRaises(RuntimeError):
+                with images_api.gpu_turn(svc, gen, {"width": 1024, "height": 1024}):
+                    self.fail("the job must not run when the engine cannot be unloaded")
+            self.assertFalse(svc.status["busy"])                             # not stuck "generating an image" forever
+            self.assertFalse(svc.fifo.locked())                              # the FIFO turn is handed back
+            self.assertEqual(list(Path(gen.dir).glob("llm-session-*")), [])   # the save is not orphaned
+
 
 @mock.patch.object(images_api, "sd_cli_args", fake_args)
 class OverHttp(unittest.TestCase):
