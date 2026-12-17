@@ -19,8 +19,9 @@ then reads while the other group stands idle, where the engine sends its windows
 later turns MS milliseconds into their read (BSTOP) and sends each again: the turn then goes on from what the slot
 had read, and its reply must still be the reference's.
 
-The engine needs the pipelined groups with drafts (a layer split, --batch-mtp, STRATA_PIPED_MTP and
-STRATA_BATCH_SELF_COMMIT=0 in the config's env or the shell); the test says so when it does not have them.
+Use --batch-mtp on one GPU with fixed slot KV, or pipelined groups with drafts on a layer split
+(STRATA_PIPED_MTP and STRATA_BATCH_SELF_COMMIT=0). With --last-one the last turn can emit just one
+reply token per slot, even if it reads many prompt rows. No prompt row counts as an MTP proposal.
 
   python3 tools/slot_read_test.py --exe engine/strata --config strata-<model>.json \
       [--pad 2000] [--max-new 120] [--keys "temperature=0.7 seed=5 penalty_last_n=64 penalty_present=1.5"] \
@@ -87,7 +88,8 @@ def run(a, cfg, tok, mode, log_path):
             t0 = time.time()
             for i, ids in enumerate(prompts):
                 key = "slot_read=1" if (mode == "slot" and t > 0) else ""
-                bgen = " ".join(x for x in ("BGEN", str(i), str(a.max_new), a.keys, key, ",".join(map(str, ids))) if x)
+                cap = 1 if a.last_one and t == 2 else a.max_new
+                bgen = " ".join(x for x in ("BGEN", str(i), str(cap), a.keys, key, ",".join(map(str, ids))) if x)
                 if key and i == 1 and a.stop_read > 0:
                     # the turn's read is stopped on its way, and the same turn sent again
                     eng.send(bgen)
@@ -132,8 +134,15 @@ def run(a, cfg, tok, mode, log_path):
                         break
                 elif line.startswith("ERR"):
                     raise RuntimeError(line)
+            if a.last_one and mode == "slot" and t == 2:
+                for i in (0, 1):
+                    end = done.get(i, "")
+                    if not end.startswith(f"BDONE {i} {len(got[i])} ") or " read=" not in end:
+                        raise RuntimeError(f"turn {t + 1} slot {i}: expected a timed slot read, got {end!r}")
+                    if len(got[i]) != 1 or " drafts=" in end:
+                        raise RuntimeError(f"turn {t + 1} slot {i}: expected one token and no drafts, got {end!r}")
             print(f"  {mode} turn {t + 1}: prompts {[len(p) for p in prompts]} tokens, {[len(got[i]) for i in (0, 1)]} "
-                  f"generated in {time.time() - t0:.1f} s | {done.get(0, '')[:44]} | {done.get(1, '')[:44]}", flush=True)
+                  f"generated in {time.time() - t0:.3f} s | {done.get(0, '')[:44]} | {done.get(1, '')[:44]}", flush=True)
             turns.append([got[0], got[1]])
             if t == 2:
                 break
@@ -165,6 +174,7 @@ def main():
     ap.add_argument("--config", required=True)
     ap.add_argument("--pad", type=int, default=2000, help="tokens of filler text before each conversation's first question")
     ap.add_argument("--max-new", type=int, default=120)
+    ap.add_argument("--last-one", action="store_true", help="limit turn 3 to one token and check prompt rows are not counted as drafts")
     ap.add_argument("--keys", default="", help='sampling keys for every request, e.g. "temperature=0.7 seed=5"')
     ap.add_argument("--extra", default="--pcie-frac 0 --adapt-every 1000000 --short-read 100000",
                     help="more engine arguments in one string (the default fixes the expert placement and reads every "
@@ -191,8 +201,8 @@ def main():
         print("engine:", e)
         return 1
     if not able:
-        print("this engine does not read turns in its slots: it needs the pipelined groups with drafts (a layer split, "
-              "--batch-mtp, STRATA_PIPED_MTP and STRATA_BATCH_SELF_COMMIT=0) - see", a.log_base + ".slot.log")
+        print("this engine does not read turns in its slots: check --batch-mtp and fixed slot KV on one GPU, "
+              "or pipelined MTP on a layer split - see", a.log_base + ".slot.log")
         return 2
     ok = True
     for t in (1, 2):
