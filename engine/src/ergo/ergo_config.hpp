@@ -26,6 +26,10 @@ struct ErgoConfig {
     int shared_intermediate_size      = 8192;
     int num_experts                   = 256;
     int num_experts_per_tok           = 8;
+    // Opt-in routing variants from research/moe-routing: select more experts than the
+    // stock count while normalizing by a smaller subset. 0 keeps the stock path.
+    int moe_topk_select              = 0;   // 0 = num_experts_per_tok
+    int moe_topk_denom               = 0;   // 0 = the selected count (divide by the selected sum)
     int num_attention_heads           = 64;
     int num_key_value_heads           = 8;
     int head_dim                      = 128;
@@ -227,8 +231,19 @@ inline ErgoVramPlan plan_ergo_vram(const ErgoConfig& cfg, const ErgoRuntimeOpts&
     return p;
 }
 
-inline bool load_ergo_config(const std::string& json_path, ErgoConfig& cfg, std::string& err) {
-    std::ifstream f(json_path, std::ios::binary);
+// The routing variant: how many experts are selected, and how many of them enter the
+// weight denominator. Stock is {num_experts_per_tok, same}: select 8, divide by 8.
+inline std::pair<int, int> moe_topk_plan(const ErgoConfig& cfg) {
+    const int select = (cfg.moe_topk_select > 0)
+                           ? std::min(cfg.moe_topk_select, cfg.num_experts)
+                           : cfg.num_experts_per_tok;
+    const int denom = (cfg.moe_topk_denom > 0 && cfg.moe_topk_denom <= select)
+                          ? cfg.moe_topk_denom
+                          : select;
+    return {select, denom};
+}
+
+inline bool load_ergo_config(const std::string& json_path, ErgoConfig& cfg, std::string& err) {    std::ifstream f(json_path, std::ios::binary);
     if (!f) {
         err = "Cannot open config.json: " + json_path;
         return false;
@@ -260,6 +275,8 @@ inline bool load_ergo_config(const std::string& json_path, ErgoConfig& cfg, std:
         cfg.shared_intermediate_size      = get_i("shared_intermediate_size", cfg.shared_intermediate_size);
         cfg.num_experts                   = get_i("num_experts", cfg.num_experts);
         cfg.num_experts_per_tok           = get_i("num_experts_per_tok", cfg.num_experts_per_tok);
+        cfg.moe_topk_select              = get_i("moe_topk_select", cfg.moe_topk_select);
+        cfg.moe_topk_denom               = get_i("moe_topk_denom", cfg.moe_topk_denom);
         cfg.num_attention_heads           = get_i("num_attention_heads", cfg.num_attention_heads);
         cfg.num_key_value_heads           = get_i("num_key_value_heads", cfg.num_key_value_heads);
         cfg.head_dim                      = get_i("head_dim", cfg.head_dim);

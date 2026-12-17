@@ -166,7 +166,7 @@ public:
             } else {
                 // 9a. Router: sigmoid_topk + router_bias (selection with bias, weights without bias)
                 const int E = cfg_.num_experts;
-                const int K = cfg_.num_experts_per_tok;
+                const auto [K_sel, K_den] = moe_topk_plan(cfg_);
                 std::vector<float> rlogits(E), rscores(E);
                 bf16_gemv(trunk.gate_kernel_bf16.data(), cur.data(), rlogits.data(), E, H);
                 std::vector<int> idx(E);
@@ -174,24 +174,24 @@ public:
                 for (int e = 0; e < E; ++e) {
                     rscores[e] = 1.0f / (1.0f + std::exp(-rlogits[e]));
                 }
-                std::partial_sort(idx.begin(), idx.begin() + K, idx.end(), [&](int a, int b) {
+                std::partial_sort(idx.begin(), idx.begin() + K_sel, idx.end(), [&](int a, int b) {
                     return (rscores[a] + trunk.router_bias[a]) > (rscores[b] + trunk.router_bias[b]);
                 });
 
                 float w_sum = 0.0f;
-                std::vector<float> topw(K);
-                for (int k = 0; k < K; ++k) {
+                std::vector<float> topw(K_sel);
+                for (int k = 0; k < K_sel; ++k) {
                     topw[k] = rscores[idx[k]];
-                    w_sum += topw[k];
                 }
+                for (int k = 0; k < K_den; ++k) w_sum += topw[k];
                 const float norm_scale = (w_sum > 0.0f ? (cfg_.moe_routed_scaling_factor / w_sum) : 0.0f);
-                for (int k = 0; k < K; ++k) topw[k] *= norm_scale;
+                for (int k = 0; k < K_sel; ++k) topw[k] *= norm_scale;
 
                 // 9b. Routed experts (MXFP4 or BF16) + per-expert output RMSNorm
                 std::fill(ffn_out.begin(), ffn_out.end(), 0.0f);
                 const int I_moe = cfg_.moe_intermediate_size;
                 std::vector<float> e_hid(I_moe), e_out(H);
-                for (int k = 0; k < K; ++k) {
+                for (int k = 0; k < K_sel; ++k) {
                     const int eid = idx[k];
                     const ErgoExpertHost* exp = nullptr;
                     if (!store_->get_expert(il, eid, exp, err)) return false;
