@@ -146,6 +146,14 @@ void columns() {
     check(!load(d.path, 2, 512, err), "two names are refused");
     write_text(d.path / "native_experts.txt", manifest(4, "a extra", blob));
     check(!load(d.path, 2, 512, err), "a column after the shard column is refused");
+
+    // Qwen4 Q6_K is valid at 2048 x 512. The Flash-Next reader uses an FF width of 640.
+    write_text(d.path / "native_experts.txt", "# strata native experts v3: (n_expert 256)\n0 14 14 0 2580480 100 200 300 A.gguf\n");
+    check(!load(d.path, 1, 256, err) &&
+              err.find("n_embd=2560, n_ff=640") != std::string::npos &&
+              err.find("d_type=14, d_block=256") != std::string::npos &&
+              err.find("layer 0, compiled geometry flash_next") != std::string::npos,
+          "Q6_K loaded with Flash-Next geometry reports the active dimensions and block size");
 }
 
 // ---- 3. the arena from synthetic shards
