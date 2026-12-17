@@ -3964,7 +3964,27 @@ static bool pp890_moe_on() {
     const DevInfo& d = dev_info();
     return d.ok && d.g1150 && d.g11_wmma && !d.w12;
 }
-static bool pp890_takes_pair(int gu_type, int d_type) { return pp890_moe_on() && gu_type == T_IQ3_S && d_type == T_IQ3_S; }
+// the pair the PP890 kernels (moe_pp890.cuh) take themselves, and the pairs the engine's own FP16 WMMA kernel (native_h11p_kernel, which exists for every i-quant
+// gate/up and i-quant down) takes under the same switch: the whole GSQ-RCO pack (IQ1_M / IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S gate/up, IQ3_XXS / IQ3_S / IQ2_S down)
+// is covered, so fused_ring() (which wants every layer covered) and the staged fused entry see a pack of fused layers
+static bool pp890_own_pair(int gu_type, int d_type) { return gu_type == T_IQ3_S && d_type == T_IQ3_S; }
+static bool pp890_takes_pair(int gu_type, int d_type) {
+    if (!pp890_moe_on()) return false;
+    const bool gu_ok = gu_type == T_IQ1_M || gu_type == T_IQ2_XXS || gu_type == T_IQ2_XS || gu_type == T_IQ2_S || gu_type == T_IQ3_XXS || gu_type == T_IQ3_S || gu_type == T_IQ4_XS;
+    const bool d_ok = d_type == T_IQ1_M || d_type == T_IQ2_XXS || d_type == T_IQ2_XS || d_type == T_IQ2_S || d_type == T_IQ3_XXS || d_type == T_IQ3_S || d_type == T_IQ4_XS || d_type == T_IQ4_NL;
+    return gu_ok && d_ok && D_ROWS_K % 256 == 0;
+}
+// once per distinct pair: which kernels STRATA_PP890_MOE puts a layer's experts on (stderr)
+static void pp890_note(int gu_type, int d_type, bool own) {
+    static std::mutex mu;
+    static std::vector<int> seen;
+    const int key = gu_type * 256 + d_type;
+    std::lock_guard<std::mutex> lk(mu);
+    for (int k : seen) if (k == key) return;
+    seen.push_back(key);
+    std::fprintf(stderr, "strata: STRATA_PP890_MOE: prompt experts of gate/up type %d + down type %d on %s\n", gu_type, d_type,
+                 own ? "the PP890 kernels (decode -> LDS -> WMMA, SwiGLU in the gate/up epilogue)" : "the FP16 WMMA kernels (native_h11p_kernel)");
+}
 #endif
 
 bool native_supported(int gu_type, int d_type) {
@@ -4262,6 +4282,9 @@ bool h11p_wanted() {
     return false;
 #endif
 }
+#if defined(STRATA_HIP_GFX1150) && !defined(STRATA_FUSED_GEO_N_EMBD)
+bool pp890_moe_active() { return pp890_moe_on(); }
+#endif
 bool h11p_takes_pair(int gu_type, int d_type) {
 #if defined(__HIPCC__)
     if (!h11p_wanted()) return false;
@@ -4406,7 +4429,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                        );
 #if defined(STRATA_HIP_GFX1150) && !defined(STRATA_FUSED_GEO_N_EMBD)
     // (STRATA_PP890_MOE: the PP890 kernels take their pair whatever d_covered_on says of an IQ3_S down)
-    if (!d.ok || !gu_ok || (!d_covered_on(g.d_type, d) && !kqd_pair && !pp890_takes_pair(g.gu_type, g.d_type)) || t75_missing) {
+    if (!d.ok || (!gu_ok && !pp890_takes_pair(g.gu_type, g.d_type)) || (!d_covered_on(g.d_type, d) && !kqd_pair && !pp890_takes_pair(g.gu_type, g.d_type)) || t75_missing) {
 #else
     if (!d.ok || !gu_ok || (!d_covered_on(g.d_type, d) && !kqd_pair) || t75_missing) {
 #endif
@@ -4566,7 +4589,8 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         }
 #if defined(STRATA_HIP_GFX1150) && !defined(STRATA_FUSED_GEO_N_EMBD)
         // STRATA_PP890_MOE=1 (gfx1150): the PP890 decode -> LDS -> WMMA kernels (moe_pp890.cuh) on the FP16 layer input (m.mixed_h), FP16 H, FP32 / FP16 down rows
-        if (g_p1a_x16 != nullptr && !g_rot_on && pp890_takes_pair(g.gu_type, g.d_type) && (size_t) n * kMoeFF * 2 <= g_p1a_h_bytes) {
+        if (pp890_takes_pair(g.gu_type, g.d_type)) pp890_note(g.gu_type, g.d_type, pp890_own_pair(g.gu_type, g.d_type) && g_p1a_x16 != nullptr);
+        if (g_p1a_x16 != nullptr && !g_rot_on && pp890_own_pair(g.gu_type, g.d_type) && pp890_takes_pair(g.gu_type, g.d_type) && (size_t) n * kMoeFF * 2 <= g_p1a_h_bytes) {
             using PC = Pp890Cfg;
             const int64_t items_gu = (tiles / PC::TPI + (b.e1 - b.e0)) * (GU_ROWS_N / PC::BMr);
             const int64_t items_d = (tiles / PC::TPI + (b.e1 - b.e0)) * (D_ROWS_N / PC::BMr);
