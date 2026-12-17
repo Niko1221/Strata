@@ -32,7 +32,7 @@ test('the Load repairs a missing draft layer when Control says mtp_repair, whate
 
 test('0.2.32 QA (Vast RTX 5080, a 0.2.31 install updated): the repair asks Control its own plan, because draftPlan asks nothing for a Qwen4 model that is not on DFlash2', () => {
   // the cause: draftPlan returns null for every Qwen4 config whose drafter is not DFlash2 (its plan is the DFlash2 pack's), so a repair keyed on draftPlan's answer never ran
-  assert.match(draftPlanFn, /if\(isLing32\(c0\)\|\|\(isQwen4\(c0\)&&!q4Df2\)\)return null;/);
+  assert.match(draftPlanFn, /if\(denseConfig\(c0\)\|\|isLing32\(c0\)\|\|\(isQwen4\(c0\)&&!q4Df2\)\)return null;/);
   assert.doesNotMatch(loadBlock.split('q4RepairAsked=')[1].split('await repairMtpLayer')[0], /drafts\?\.mtp_repair|drafts\?\.mtp_needed/, 'the decision reads qwen4RepairPlan, not draftPlan');
   assert.match(repairPlanFn, /control\.draftingPlan\(\{configPath:planFile,mode:'auto'/, 'the plan is asked with Drafting Auto');
   assert.match(loadBlock, /if\(\(await qwen4RepairPlan\(args,configFile\)\)\?\.mtp_needed===true\)\{job\.drafterNote=job\.drafterNote\?\?MTP_REPAIR_FAILED;\}/);

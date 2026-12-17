@@ -13,7 +13,7 @@ import { APP_UPDATER_NOT_READY, APP_CHECK_FAILED } from '../server/update-messag
  * "Strata is updated. It takes effect the next time you open the app. The app updater is not ready yet. Try again in a moment."
  * The second sentence is the app's own step (the shell's signed updater) and read like a failure after a success.
  */
-const UPDATED = 'Strata is updated. It takes effect the next time you open the app.';
+const UPDATED = 'Strata is updated. The new version is used the next time Strata starts: quit Strata completely (also from the tray icon, if it runs there), then open it again.';
 
 function fixture({ appUpdater, results = [{ component: 'control', status: 'updated' }] }) {
   const root = mkdtempSync(join(tmpdir(), 'strata-wf1-'));

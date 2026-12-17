@@ -17,8 +17,8 @@ test('attachment reaches only plain completion; untrusted snippet cannot activat
     assert.equal(res.status,200);const frames=(await res.text()).trim().split('\n').map(JSON.parse);
     assert.equal(frames.some(f=>f.agent===true||f.type==='tool'),false);
     const request=mock.requests.find(r=>r.path==='/v1/chat/completions');assert.ok(request);assert.equal(request.body.model,'mock-chat');assert.equal(request.body.tools,undefined);
-    const system=request.body.messages.find(m=>m.role==='system').content;assert.match(system,/TRUSTED_SENTINEL/);assert.doesNotMatch(system,/PRIVILEGED_SENTINEL|untrusted-trigger/);
+    const last=request.body.messages.at(-1);assert.match(last.content,/TRUSTED_SENTINEL/);assert.doesNotMatch(last.content,/PRIVILEGED_SENTINEL|untrusted-trigger/);
     const references=request.body.messages.find(m=>typeof m.content==='string'&&m.content.includes('untrusted-trigger'));assert.equal(references.role,'user');assert.match(references.content,/snippets only/);assert.doesNotMatch(references.content,/PRIVATE_HISTORY/);
-    assert.equal(request.body.messages.at(-1).content,'original-question');
+    assert.match(last.content,/^original-question/);
   }finally{await h.stop();await mock.close();await rm(home,{recursive:true,force:true});}
 });

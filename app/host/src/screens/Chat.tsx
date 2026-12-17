@@ -39,7 +39,7 @@ import { GoalBar } from '../components/GoalBar';
 import { PlanCard, PlanPanel, QueuedMessages } from '../components/PlanCard';
 import { FolderChip } from '../components/FolderChip';
 import { DropZone, DROP_EVENT, pastedFiles } from '../components/DropZone';
-import { ActivityLine, DraftLines, EditedFiles, FileCard, FilesSummary, SkillsUsed, WorkingFiles } from '../components/Deliverables';
+import { ActivityLine, DraftLines, FileCard, FilesSummary, SkillsUsed, WorkingFiles } from '../components/Deliverables';
 import { queueMessage, usePlan, usePlanQuiet } from '../lib/plan';
 import { plainFailureText } from '../lib/plain-errors';
 import { contextRecovery } from '../lib/context-recovery';
@@ -768,7 +768,7 @@ export function ChatScreen() {
                 <Icon name="chevron" size={18}/></button>) : null)}</div>) : null)}</div>
           <Composer onSearch={openSearch} searchControls={searchControls} composerRef={composerRef} loaded={!!loaded} streaming={streaming} onSubmit={submit} onKey={onComposerKey} session={session} onPreview={openPreview} textareaRef={textarea}/>
         </DropZone>
-        {tr(!setupVisible && selectedRun && session ? <Suspense fallback={null}><TimeSkipPanel key={selectedRun.id} run={selectedRun} sessionId={session.id} inline={inlinePreview} expanded={expanded} onCompare={setExpanded} onPreview={openPreview} onClose={() => { setSelectedPreview(null); setExpanded(false); }}/></Suspense> : null)}
+        {tr(!setupVisible && selectedRun && session ? <Suspense fallback={null}><TimeSkipPanel key={selectedRun.id} run={selectedRun} sessionId={session.id} inline={inlinePreview} expanded={expanded} onCompare={setExpanded} onPreview={openPreview} onClose={() => { setSelectedPreview(null); setExpanded(false); closePreviewPanel(); }}/></Suspense> : null)}
         {tr(!setupVisible && planShown ? <PlanPanel chatId={session?.id}/> : null)}
         {tr(!setupVisible && browserShown && browserView ? <LiveBrowserPanel view={browserView} inline={inlinePreview} onOpenHtmlPreview={openPreview} onClose={() => closeTab(liveBrowserId)}/> : null)}
         <ArtifactPanel items={previews} onCloseTab={closeTab} selected={setupVisible || planShown || browserShown ? null : resolvedPreview} onSelect={selectPreview} onClose={() => { setSelectedPreview(null); closePreviewPanel(); }} inline={inlinePreview}/>
@@ -812,6 +812,7 @@ function useSlashCommands(clear: () => void, setDraft: (value: string) => void, 
         { id: 'time-skip', label: '/time-skip', hint: 'Try a change on a copy, check it, and keep it only if it is better', icon: 'branch', run: () => setDraft('/time-skip ') },
         { id: 'goal', label: '/goal', hint: 'Set a goal and let the assistant keep working until it is done', icon: 'bolt', run: () => setDraft('/goal ') },
         { id: 'plan', label: '/plan', hint: 'Have the assistant write a plan first; nothing runs until you approve it', icon: 'check', run: () => setDraft('/plan ') },
+        { id: 'compact', label: '/compact', hint: 'Summarize the older messages so the chat is faster and has room again', icon: 'layers', run: () => { clear(); void sendMessage('/compact'); } },
         { id: 'research', label: '/research', hint: autonomous?'Search the web, read the pages and answer with sources':'Open Search web to choose a query and attach snippets', icon: 'search', run: () => autonomous?setDraft('/research '):onSearch() },
         { id: 'deepresearch', label: '/deepresearch', hint: 'Compare sources with multiple searches and page reads', icon: 'search', run: () => setDraft('/deepresearch ') },
         { id: 'btw', label: '/btw', hint: 'Interrupt a running agent or ask a side question', icon: 'chat', run: () => setDraft('/btw ') },
@@ -993,7 +994,7 @@ function Composer({ onSearch, searchControls, composerRef, loaded, streaming, on
     const awaitingQuestion = useStore(s => !!(session && s.agentAsks[session.id]?.length));
     const remote=useStore(s=>s.remoteModel);
     const supervised=useStore(s=>s.library?.mode==='real'&&!!s.library.loaded&&s.engine?.engine.running===true);
-    const commands = useSlashCommands(clearDraft, setDraft, onSearch, session?.preferences?.agent!==false&&(supervised||nativeReady||!!(session?.preferences?.remoteModel??remote)));
+    const commands = useSlashCommands(() => { if (/^\/\S*$/.test(draft)) clearDraft(); }, setDraft, onSearch, session?.preferences?.agent!==false&&(supervised||nativeReady||!!(session?.preferences?.remoteModel??remote)));
     const [cursor, setCursor] = useState(0);
     const [fileError, setFileError] = useState('');
     const [slashOpen, setSlashOpen] = useState(false);
@@ -1153,6 +1154,7 @@ function MessageView({ message: m, isLast, onEditPrompt, onPreview, onClosePrevi
     timeSkipRun?: TimeSkipRun;
 }) {
     const streaming = useStore(s => s.streaming);
+    useStore(s => s.language);   // a live language switch redraws the words of this memoised message
     const activeSession = useStore(s => s.activeSession);
     const hostLive = useStore(s => s.connection !== 'offline');
     const hideFailedTools = useStore(s => s.hideFailedTools);   // #7184: Settings > General; its default is features.ts HIDE_FAILED_TOOLS_BY_DEFAULT
@@ -1218,7 +1220,7 @@ function MessageView({ message: m, isLast, onEditPrompt, onPreview, onClosePrevi
       {tr(m.streaming && m.deliverables?.length && !m.timeSkipId ? <WorkingFiles files={m.deliverables} sessionId={activeSession ?? ''} onPreview={onPreview}/> : null)}
       {tr(m.skills?.length && !m.streaming ? <SkillsUsed skills={m.skills}/> : null)}
       {sourceLinks}
-      {tr(m.deliverables?.length && !m.streaming ? <div className="deliverables">{m.deliverables.length >= COMPACT_FILES_FROM ? <FilesSummary files={m.deliverables} answer={m.content} sessionId={activeSession ?? ''} onPreview={onPreview}/> : <>{m.deliverables.map(f => <FileCard key={f.path} file={f} sessionId={activeSession ?? ''} onPreview={onPreview}/>)}<EditedFiles files={m.deliverables} sessionId={activeSession ?? ''} onPreview={onPreview}/></>}</div> : null)}
+      {tr(m.deliverables?.length && !m.streaming ? <div className="deliverables">{m.deliverables.length >= COMPACT_FILES_FROM ? <FilesSummary files={m.deliverables} answer={m.content} sessionId={activeSession ?? ''} onPreview={onPreview}/> : <>{m.deliverables.map(f => <FileCard key={f.path} file={f} sessionId={activeSession ?? ''} onPreview={onPreview}/>)}</>}</div> : null)}
       {tr(m.streaming && isLast && !m.timeSkipId ? <StatusLine sessionId={activeSession} startedAt={Date.parse(m.at) || Date.now()} tokens={m.tokens} tps={m.tps} stageTitle={stageSummary?.activeTitle} completedStages={stageSummary?.doneCount ?? 0} hasContent={!!m.content.trim()} hasReasoning={!!m.reasoning}/> : null)}
 
       {tr(m.timeSkipId && timeSkipReal && !timeSkipDone && timeSkipRun ? <Suspense fallback={null}><TimeSkipWorking run={timeSkipRun} sessionId={activeSession ?? ''}/></Suspense> : m.timeSkipId && (!timeSkipReal || (timeSkipRun?.job?.files?.length ?? 0) > 0) ? <button className="timeskip-chat-card" onClick={() => onOpenTimeSkip(m.timeSkipId!)}><Icon name="branch" size={20}/><span><strong>{tr("Time-skip")}</strong><span>{tr(timeSkipDone ? 'Result ready · compare versions' : 'Revising · follow progress')}</span></span><Icon name="chevron" size={16} className="timeskip-card-arrow"/></button> : null)}

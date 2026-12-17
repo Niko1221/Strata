@@ -82,7 +82,7 @@ async function pageOn(chatStore, { active = { turns: [] }, replies = {} }) {
           },
           post: none, put: none, patch: none, del: none, delete: none,
         };
-        export function onEvent(handler, onStatus) { globalThis.__page.events = { handler, onStatus }; return () => {}; }
+        export function onEvent(handler, onStatus) { globalThis.__page.events = { handler, onStatus }; onStatus?.('live'); return () => {}; }
         export async function streamPost(path, body, onFrame) {
           globalThis.__page.attachCalls.push({ path, body });
           if (path !== '/api/chat/attach') return;

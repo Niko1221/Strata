@@ -79,7 +79,7 @@ test('Loop On, or Off with nothing stale, is returned untouched (the same object
 // the same pass: after a failed load the sidebar still showed the model as loaded ("UD-Q4_K_XL · GPU 1", status error): the failed instance stayed in the list until the next load
 test('a load that fails drops its failed instance at once, so the model is not shown as loaded', () => {
   const src = readFileSync(join(root, 'server/native-control.mjs'), 'utf8');
-  assert.match(src, /kind==='load'\?loadEngine\(job,args\)\.catch\(async error=>\{await dropFailedInstances\(\)\.catch\(\(\)=>\{\}\);emit\(\);throw error;\}\)/);
+  assert.match(src, /kind==='load'\?loadEngine\(job,args,captured\)\.catch\(async error=>\{await dropFailedInstances\(\)\.catch\(\(\)=>\{\}\);emit\(\);throw error;\}\)/);
   assert.match(src, /async function dropFailedInstances\(\)\{for\(const \[id,instance\] of \[\.\.\.instances\]\)\{if\(instance\.status!=='error'\)continue;/);
 });
 

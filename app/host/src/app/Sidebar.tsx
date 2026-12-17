@@ -66,7 +66,6 @@ export function Sidebar({ containerRef }: {
             searchInput.current?.focus();
     }, [searchOpen, collapsed]);
     function closeSearch() { setQuery(''); setSearchOpen(false); requestAnimationFrame(() => searchTrigger.current?.focus()); }
-    const [includeArchived, setIncludeArchived] = useState(false);
     const damaged = useStore(s => s.damagedChats), newer = useStore(s => s.newerChats);
     const [deleteDamagedId, setDeleteDamagedId] = useState<string | null>(null);
     const [recentOpen, setRecentOpen] = useState(false);
@@ -139,8 +138,8 @@ export function Sidebar({ containerRef }: {
     const q = query.trim().toLowerCase();
     const matchesQuery = (s: Session) => !q || `${sessionTitle(s)} ${s.messages.map(m => m.content).join(' ')}`.toLowerCase().includes(q);
     const sortSessions = (a: Session, b: Session) => Number(!!b.pinned) - Number(!!a.pinned) || b.updatedAt.localeCompare(a.updatedAt);
-    const matching = sessions.filter(s => (!s.archived || !!q || includeArchived) && matchesQuery(s)).sort(sortSessions);
-    const allMatching = sessions.filter(s => (!s.archived || includeArchived) && matchesQuery(s)).sort(sortSessions);
+    const matching = sessions.filter(s => (!s.archived || !!q) && matchesQuery(s)).sort(sortSessions);
+    const allMatching = sessions.filter(s => matchesQuery(s)).sort(sortSessions);
     const eligible = allMatching.filter(s => !s.pinned && !working.has(s.id));
     function openMenu(id: string, trigger: HTMLElement) { menuTrigger.current = trigger; setMenuId(id); }
     function closeMenu() { setMenuId(null); menuTrigger.current?.focus(); }
@@ -200,7 +199,7 @@ export function Sidebar({ containerRef }: {
                 const rows = matching.filter(s => s.workspace === w.path || !!w.aliases?.includes(s.workspace));
                 const shown = q ? rows : rows.slice(0, 20);
                 return <div className="ws__group" key={w.id}>
-              <div className={cx('ws__row', activeWorkspace === w.id && 'is-active')}><button className="ws__name" title={w.path} aria-expanded={expanded} onClick={() => { setActiveWorkspace(w.id); setFolders(f => ({ ...f, [w.id]: !expanded })); }} onContextMenu={event => { event.preventDefault(); setWorkspaceMenu({ id: w.id, anchor: event.currentTarget }); }}><Icon name="chevron" size={14} className={cx('ws__chev', expanded && 'is-open')}/><Icon name="folder" size={17}/><span>{w.name}</span></button><button type="button" className="st-btn st-btn--icon workspace-menu-trigger" aria-label={tr('Workspace actions for {0}', [w.name])} title={tr('Workspace actions for {0}', [w.name])} aria-haspopup="menu" aria-expanded={workspaceMenu?.id === w.id} onClick={event => setWorkspaceMenu({ id: w.id, anchor: event.currentTarget })}><Icon name="ellipsis" size={16}/></button></div>
+              <div className={cx('ws__row', activeWorkspace === w.id && 'is-active')}><button className="ws__name" title={w.path} aria-expanded={expanded} onClick={() => { setActiveWorkspace(w.id); setFolders(f => ({ ...f, [w.id]: !expanded })); }} onContextMenu={event => { event.preventDefault(); setWorkspaceMenu({ id: w.id, anchor: event.currentTarget }); }}><Icon name="chevron" size={14} className={cx('ws__chev', expanded && 'is-open')}/><Icon name="folder" size={17}/><span>{w.name}</span></button><IconBtn name="new-chat" title={tr("New chat in {0}", [w.name])} onClick={() => { setActiveWorkspace(w.id); setFolders(f => ({ ...f, [w.id]: true })); setNavOpen(false); runCommand('new'); }}/><IconBtn name="pencil" title={tr("Rename {0}", [w.name])} onClick={() => { setWsName(w.name); setNavOpen(false); setRenameWsId(w.id); }}/>{tr(w.id !== 'root' ? <IconBtn name="x" title={tr("Remove {0} from sidebar", [w.name])} onClick={() => { setNavOpen(false); setRemoveWorkspaceId(w.id); }}/> : null)}</div>
               {tr(expanded ? <div className="navsessions">
                 {tr(shown.map(s => <div key={s.id}>
                   <div className="ws__session row"><a className="navsession" href={href('chat', s.id)} data-working={working.has(s.id) || undefined} aria-current={activeSession === s.id && location.route === 'chat' ? 'page' : undefined} onClick={() => selectSession(s.id)} onContextMenu={e => { e.preventDefault(); openMenu(s.id, e.currentTarget); }} title={sessionTitle(s)}>{tr(working.has(s.id) ? <span className="navsession__working" role="img" aria-label={tr("Working")} title={tr("Working")}><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle className="navsession__track" cx="8" cy="8" r="6"/><circle className="navsession__arc" cx="8" cy="8" r="6" pathLength="100"/></svg></span> : null)}<span className="navsession__title">{sessionTitle(s)}</span>{tr(s.pinned ? <span aria-label={tr("Pinned")}><Icon name="pin" size={12}/></span> : <span className="navsession__time">{relTimeShort(s.updatedAt)}</span>)}{tr(!working.has(s.id) && isUnread(s, activeSession) ? <span className="navsession__unread" aria-label={tr("Unread")}/> : null)}{tr(s.archived ? <span className="xs muted">{tr("Archived")}</span> : null)}</a><button className="st-btn st-btn--icon session-overflow" aria-label={tr("Actions for {0}", [sessionTitle(s)])} onClick={e => openMenu(s.id, e.currentTarget)}><Icon name="ellipsis" size={16}/></button></div>
@@ -250,7 +249,7 @@ export function Sidebar({ containerRef }: {
     {tr(menuId && menuSession ? <FloatingMenu anchor={menuTrigger.current} title={tr("Actions for {0}", [sessionTitle(menuSession)])} onClose={closeMenu}>
       <button role="menuitem" className="menu__item" onClick={() => { setName(sessionTitle(menuSession)); setNavOpen(false); setRenameId(menuId); setMenuId(null); }}><Icon name="pencil"/>{tr("Rename")}</button>
       <button role="menuitem" className="menu__item" onClick={() => { togglePin(menuId); closeMenu(); }}><Icon name="pin"/>{tr(menuSession.pinned ? 'Unpin' : 'Pin')}</button>
-      <button role="menuitem" className="menu__item" disabled={working.has(menuId)} onClick={() => { setMoveChat(menuId); setDestination(workspaces.find(w => w.path === menuSession.workspace)?.id ?? workspaces[0]?.id ?? ''); closeMenu(); }}><Icon name="folder"/>{tr('Move chat')}</button>
+      <button role="menuitem" className="menu__item" disabled={working.has(menuId)} title={working.has(menuId) ? tr("This chat is still working. Stop it or wait for it to finish, then move it.") : undefined} onClick={() => { setMoveChat(menuId); setDestination(workspaces.find(w => w.path === menuSession.workspace)?.id ?? workspaces[0]?.id ?? ''); closeMenu(); }}><Icon name="folder"/>{tr('Move to workspace…')}</button>
       <button role="menuitem" className="menu__item" disabled={working.has(menuId)} onClick={() => { toggleArchive(menuId); closeMenu(); }}><Icon name="clock"/>{tr(menuSession.archived ? 'Restore chat' : 'Archive chat')}</button>
       <button role="menuitem" className="menu__item menu__item--danger" onClick={() => { setNavOpen(false); setDeleteId(menuId); setMenuId(null); }}><Icon name="trash"/>{tr("Delete chat")}</button>
     </FloatingMenu> : null)}
@@ -296,7 +295,6 @@ export function Sidebar({ containerRef }: {
         <div className="stack">
           <input type="search" className="st-input" placeholder={tr("Search chats…")} aria-label={tr("Search all chats")} value={query}
             onChange={e => { setQuery(e.target.value); setBulkSelected(new Set()); }}/>
-          <label className="row small"><input type="checkbox" checked={includeArchived} onChange={e => { setIncludeArchived(e.target.checked); setBulkSelected(new Set()); }}/>{tr("Include archived chats")}</label>
           <Btn size="sm" disabled={!eligible.length} onClick={() => setBulkSelected(new Set(eligible.map(s => s.id)))}>{tr('Select unpinned chats ({0})', [eligible.length])}</Btn>
           {allMatching.map(s => <div className="recent-chat recent-chat--row" key={s.id}>
             <input type="checkbox" aria-label={tr('Select {0} for deletion', [sessionTitle(s)])} checked={!s.pinned && bulkSelected.has(s.id)}
@@ -320,9 +318,9 @@ export function Sidebar({ containerRef }: {
                     void deleteDamagedChat(deleteDamagedId);
                 setDeleteDamagedId(null);
             }}>{tr("Delete file")}</Btn></>}><p>{tr("Strata could not read this chat file, so its messages are not shown.")}</p></Dialog>
-    <Dialog open={!!moveChat} compact title={tr('Move chat')} noClose={workspaceBusy} onClose={() => setMoveChat(null)} actions={<><Btn disabled={workspaceBusy} onClick={() => setMoveChat(null)}>{tr('Cancel')}</Btn><Btn variant="primary" disabled={workspaceBusy || !destination} onClick={() => { if (moveChat) { setWorkspaceBusy(true); void moveSession(moveChat, destination).then(moved => { if (moved) { setFolders(f => ({ ...f, [destination]: true })); setMoveChat(null); } }).finally(() => setWorkspaceBusy(false)); } }}>{tr('Move chat')}</Btn></>}>
+    <Dialog open={!!moveChat} compact title={tr('Move chat to another workspace')} noClose={workspaceBusy} onClose={() => setMoveChat(null)} actions={<><Btn disabled={workspaceBusy} onClick={() => setMoveChat(null)}>{tr('Cancel')}</Btn><Btn variant="primary" disabled={workspaceBusy || !destination} onClick={() => { if (moveChat) { setWorkspaceBusy(true); void moveSession(moveChat, destination).then(moved => { if (moved) { setFolders(f => ({ ...f, [destination]: true })); setMoveChat(null); } }).finally(() => setWorkspaceBusy(false)); } }}>{tr('Move chat')}</Btn></>}>
       <label className="input-field"><span>{tr('Workspace')}</span><select className="st-input" value={destination} disabled={workspaceBusy} onChange={event => setDestination(event.target.value)}>{workspaces.map(w => <option key={w.id} value={w.id}>{w.name}</option>)}</select></label>
-      <p className="small muted">{tr('The chat and its working folder change together. Files stay where they are.')}</p>
+      <p className="small muted">{tr(workspaceBusy ? 'This chat is still working. Stop it or wait for it to finish, then move it.' : 'The chat is listed under this workspace. Its next answer works in that workspace’s folder, unless you chose a folder for this chat.')}</p>
     </Dialog>
   </>;
 }

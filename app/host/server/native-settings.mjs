@@ -23,6 +23,8 @@ export const NATIVE_FIELDS=[
  {id:'idle_unload_s',label:'Unload after idle seconds',group:'Serving',type:'number',min:0,max:86400,hint:'Zero keeps the model loaded.'},
  {id:'lazy_load',label:'Load on first request',group:'Serving',type:'boolean'},
  {id:'mtp',label:'Draft layer (MTP)',group:'Serving',type:'boolean',hint:'The draft layer guesses several words ahead, which makes answers faster, and costs about 1 GB of graphics memory and some RAM. Turn it off if the model stops while it starts, or the card is small: the expert cache gets that memory back and answers are slower. Default is on.'},
+ {id:'qwen38_loop_passes',label:'Looped Qwen3.8-Flash-Next passes',group:'Serving',type:'enum',choices:['off','2','3','4','6','8'],defaultLabel:'Off (default)',choiceLabels:{off:'Off (stock 48L)',2:'2 passes (64L · recommended)',3:'3 passes (80L)',4:'4 passes (96L)',6:'6 passes (128L)',8:'8 passes (160L)'},hint:'Opt-in recurrent core adapter (alesha-pro/Looped-Qwen3.8-Flash-Next, --loop-adapter --loop-passes). Download the 268 MB adapter below before enabling.'},
+ {id:'qwen38_loop_cuda_profile',label:'Looped CUDA kernel schedule',group:'Serving',type:'enum',choices:['rh_evolved','baseline'],defaultLabel:'RH-ShinkaEvolve (recommended)',choiceLabels:{rh_evolved:'RH-ShinkaEvolve (float4 + smem + tiled)',baseline:'Baseline (scalar reference)'},hint:'CUDA kernel schedule (STRATA_LOOP_CUDA_CFG) optimized with RH-conditional SakanaAI ShinkaEvolve search. Both modes are FP32 parity verified.'},
  {id:'ling_mtp',label:'Draft layer (MTP)',group:'Serving',type:'enum',choices:['auto','on','off'],hint:'Auto: the engine loads the MTP draft layer only where it speeds answers up on this card (it measures the link when it starts). On forces it, Off never loads it. The file is 1 GB.'},
  {id:'effort',label:'Effort by default',group:'Responses',type:'enum',choices:['off','low','high','xhigh'],hint:'How hard Qwen4-35B-A3B thinks when a request says nothing (the Reasoning menu of a chat does). Off answers straight away; Low, High and X-High think first, longer each step: slower, better on hard questions.'},
  {id:'q4_mtp',label:'Draft layer (MTP)',group:'Serving',type:'enum',choices:['auto','on','off'],hint:'Auto turns the draft layer on for graphics cards of 6 GB or more. On forces it, Off never loads it. The file is 0.4 GB.'},
@@ -46,8 +48,8 @@ export const NATIVE_FIELDS=[
  {id:'mcp_max_rounds',label:'Maximum tool rounds',group:'Tools',type:'number',min:1,max:100},
  {id:'mcp_max_result_chars',label:'Maximum tool result characters',group:'Tools',type:'number',min:100,max:1000000},
 ];
-/** Engine environment names the app shows and edits: STRATA_*. Any other name in a model's file is kept untouched and not shown. */
-export const ENV_FLAG=/^STRATA_[A-Z0-9_]+$/;
+/** Engine environment names the app shows and edits: STRATA_* and the DeepSeek engine's DS4_*. Any other name in a model's file is kept untouched and not shown. */
+export const ENV_FLAG=/^(?:STRATA|DS4)_[A-Z0-9_]+$/;
 /**
  * The speed features of 0.2.7 that have a switch in Expert settings. A switch has a default ('on' or 'off'); outside it, it writes exactly the
  * environment entries `env` into the model's settings file ("env"); back in its default it removes them, so a default launch carries none of them.
@@ -75,7 +77,8 @@ const smallNvidia=gpus=>(gpus??[]).some(g=>{
 /** A Radeon RX 9000 / AI PRO R9700 (gfx1200 / gfx1201, or the name where the arch is not known). */
 const radeon9000=gpus=>(gpus??[]).some(g=>(!g.vendor||g.vendor==='amd')&&(GFX12.test(String(g.arch??''))||(!g.arch&&RADEON_9000.test(String(g.name??'')))));
 export function speedSwitchApplies(id,{deepseek=false,backend=null,gpus=[],arch=null,vision=false}={}){
- if(deepseek)return false;                                              // a DeepSeek settings file (no longer run): no switch
+ if(id==='deepseek_speedups')return !!deepseek;
+ if(deepseek)return false;                                              // the Qwen engine's switches
  if(arch==='hy4flash'||arch==='hy4-flash'||arch==='inkling2_loop'||arch==='ling32'||arch==='qwen4exp_q4_lite')return false;            // Hy4-Flash & Inkling-2-Mini read none of these Qwen environment switches
  if(id==='faster_long_prompts')return !arch&&(backend==='cuda'||backend==='hip');
  if(id==='faster_12gb_nvidia')return !arch&&backend==='cuda'&&smallNvidia(gpus);   // the engine's routing needs the Flash-Next shape (512 experts, top-10) and a CUDA build

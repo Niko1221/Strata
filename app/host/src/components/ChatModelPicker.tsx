@@ -105,7 +105,7 @@ export function ChatModelPicker() {
         onClick={() => {
             if (native?.servingPolicies?.[m.model] || native?.served?.some(item => item.id === m.model)) void chooseNative(m.model);
             else { setOpen(false); go('models', m.model); }
-        }}><span><strong>{pickerNativeName(m)}</strong><small>{m.custom && tr('Custom · ')}{tr('Downloaded')}</small></span></button>)}
+        }}><span><strong>{pickerNativeName(m)}</strong><small>{m.custom && `${tr('Custom')} · `}{tr('Downloaded')}</small></span></button>)}
       {tr(!native?.instances.some(i => i.status !== 'error') && !groups.length && !installedNative.length ? <p className="model-picker-empty">{tr("No local models downloaded yet.")}</p> : null)}
       {tr(groups.map(({ family, versions }, index) => {
                 const main = versions[0], state = pickerVersionState(main, library!.loaded);

@@ -379,7 +379,7 @@ test('the Models page sends a plain Load, not the installer, when the only gap i
   const { build } = await import('esbuild');
   const built = await build({ stdin: { contents: "export * from './src/lib/native-catalog';", resolveDir: process.cwd() }, bundle: true, write: false, format: 'esm', platform: 'node', loader: { '.json': 'json' } });
   const { fetchesPictures, PICTURE_FETCH_FAMILIES } = await import(`data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text).toString('base64')}`);
-  for (const family of ['qwen', 'coder', 'deepseek41', 'unsloth', 'gyro', 'swift', 'hy4-flash', 'inkling-2-mini', 'ling-3.2-air', 'qwen4-35b-a3b']) assert.equal(fetchesPictures({ sourceFamily: family }, true), true, family);
+  for (const family of ['qwen', 'coder', 'unsloth', 'gyro', 'swift', 'hy4-flash', 'inkling-2-mini', 'ling-3.2-air', 'qwen4-35b-a3b']) assert.equal(fetchesPictures({ sourceFamily: family }, true), true, family);
   for (const family of ['nvfp4', 'qwen36', undefined]) assert.equal(fetchesPictures({ sourceFamily: family }, true), false, `${family} keeps the installer`);
   for (const family of ['nvfp4', 'qwen36', 'deepseek41', undefined]) assert.equal(fetchesPictures({ sourceFamily: family }, true), false, `${family} keeps the installer`);
   assert.equal(fetchesPictures({ sourceFamily: 'qwen' }, false), false, 'a source checkout has no Control to fetch them');
@@ -388,7 +388,7 @@ test('the Models page sends a plain Load, not the installer, when the only gap i
   assert.deepEqual(PICTURE_FETCH_FAMILIES.slice().sort(), ['coder', 'gyro', 'hy4-flash', 'inkling-2-mini', 'ling-3.2-air', 'qwen', 'qwen4-35b-a3b', 'swift', 'unsloth']);
   const screen = read('../src/components/NativeModels.tsx');
   assert.match(screen, /const picturesByLoad = fetchesPictures\(selectedSize, native\?\.packaged\)/);
-  assert.match(screen, /\(!selectedSize\?\.images \|\| vision === 'no' \|\| picturesByLoad \|\| installed\.images && installed\.images !== 'off'\)/, 'the shortcut to a plain Load no longer needs the pictures to be prepared');
+  assert.match(read('../src/lib/load-decision.ts'), /!c\.imagesOffered \|\| c\.vision === 'no' \|\| \(!!installed\.images && installed\.images !== 'off'\) \|\| \(c\.picturesByLoad && !c\.isQ4Selected\)/, 'the shortcut to a plain Load no longer needs the pictures to be prepared');
   assert.match(screen, /loadedSelected\?\.picturesNote \? <p className="small muted native-vision-note" role="status">/, 'a failed picture download keeps one clear line under the checkbox');
   assert.doesNotMatch(screen, /Download picture-reading files|Picture reading needs a few more files/, 'GUI-FB2 item 1: no button and no offer sentence: Load model does it');
   assert.doesNotMatch(screen, /kind: 'pictures'/, 'the page no longer posts the picture-only step');

@@ -147,6 +147,21 @@ const HOST_DIR = fileURLToPath(new URL('../..', import.meta.url));
 
 const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
 
+/** An explicit local-only allowance; absent configuration retains the existing local watchdog. */
+export function localSilenceLimit(value, fallback) {
+  if (value == null || value === '') return fallback;
+  if (!/^\d+$/.test(String(value))) throw new Error('STRATA_LOCAL_STALL_MS must be a positive integer in milliseconds (at most 86400000).');
+  const limit = Number(value);
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 86_400_000) throw new Error('STRATA_LOCAL_STALL_MS must be a positive integer in milliseconds (at most 86400000).');
+  return limit;
+}
+
+/** A local model can spend several minutes reading a prompt before its first reply. Keep a finite silence guard. */
+export function turnStallLimit({ local, inklingOs, toolRunning, stallMs, localStallMs, stallToolMs }) {
+  if (toolRunning) return stallToolMs;
+  return local || inklingOs ? localStallMs : stallMs;
+}
+
 /**
  * @param {object} options
  * @param {string} options.dataDir                      the host's data directory (agent state lives in `<dataDir>/agent`)
@@ -158,7 +173,8 @@ const deferred = () => { let resolve; const promise = new Promise(r => { resolve
  * @param {string} [options.nodePath]                   the Node runtime that runs the Harness
  * @param {(line:string)=>void} [options.log]
  */
-export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = null, gate = true, localInstances, connections, tools = () => undefined, defaultLocalId = () => null, skillsDir = () => null, onGoal = () => {}, onPlan = () => {}, onQueue = () => {}, onWake = () => {}, proxyBase = null, searchMock = null, visualBrowser = null, cognitiveMemory = null, expertSampling = () => null, engineProgress = () => null, engineGraceMs = 2 * 60 * 60_000, helperLimitMs = () => 0, contextOptimizer = () => null, stallMs = 4 * 60_000, stallToolMs = 20 * 60_000, env = process.env, nodePath = process.execPath, log = () => {}, liveMs = 90_000, idleMs = undefined, startRuntimeImpl = null, startTimeoutMs = 120_000, sessionReadyMs = 60_000, sessionRetryMs = 1_500, restartWaitMs = 120_000, controlRpcMs = 15_000, helperStopMs = 10_000 }) {
+export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = null, gate = true, localInstances, connections, tools = () => undefined, defaultLocalId = () => null, skillsDir = () => null, onGoal = () => {}, onPlan = () => {}, onQueue = () => {}, onWake = () => {}, proxyBase = null, searchMock = null, visualBrowser = null, cognitiveMemory = null, expertSampling = () => null, engineProgress = () => null, engineGraceMs = 2 * 60 * 60_000, helperLimitMs = () => 0, contextOptimizer = () => null, stallMs = 4 * 60_000, localStallMs = 30 * 60_000, stallToolMs = 20 * 60_000, env = process.env, nodePath = process.execPath, log = () => {}, liveMs = 90_000, idleMs = undefined, startRuntimeImpl = null, startTimeoutMs = 120_000, sessionReadyMs = 60_000, sessionRetryMs = 1_500, restartWaitMs = 120_000, controlRpcMs = 15_000, helperStopMs = 10_000 }) {
+  localStallMs = localSilenceLimit(env.STRATA_LOCAL_STALL_MS, localStallMs);
   const boundedRpc = (runtime, method, args, signal = null) => {
     const deadline = AbortSignal.timeout(controlRpcMs);
     const bounded = signal ? AbortSignal.any([signal, deadline]) : deadline;
@@ -775,7 +791,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       const waitingForUser = [...questions.values()].some(q => q.chatId === chatId);
       if (waitingForUser) { turn.lastActivity = Date.now(); return; }
       const toolRunning = [...projector.tools.values()].some(x => x.card?.state === 'running' || x.card?.state === 'proposed') || pending.size > 0 && pendingFor(chatId).length > 0;
-      const limit = toolRunning ? stallToolMs : stallMs;
+      const limit = turnStallLimit({ local: turn.route?.kind === 'local', inklingOs: turn.route?.inklingOs, toolRunning, stallMs, localStallMs, stallToolMs });
       const endStalled = sinceMs => {
         turn.stalledFor = Math.round(sinceMs / 1000);
         turn.stopping = true;

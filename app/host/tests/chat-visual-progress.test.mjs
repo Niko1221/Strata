@@ -20,7 +20,8 @@ async function loadTs(relPath) {
 
 globalThis.window ??= globalThis;
 globalThis.localStorage ??= { getItem: () => null, setItem: () => {} };
-globalThis.navigator ??= { language: 'en' };
+// Node has its own navigator (the computer's locale): the first-start language comes from it, so pin English here.
+Object.defineProperty(globalThis, 'navigator', { value: { language: 'en', languages: ['en'] }, configurable: true });
 
 test('AGENT_PROMPT discourages single-tool filler narration and promotes todo_write stages within length cap', () => {
   assert.ok(AGENT_PROMPT.length < 1600, `AGENT_PROMPT must stay <1600 chars, got ${AGENT_PROMPT.length}`);

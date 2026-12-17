@@ -2211,13 +2211,14 @@ export function stopSession(sessionId: string) {
     return;
   }
   const abort = () => { turn.abort.abort(); removeAgentAsk(sessionId); };
+  // Arm the deadline first: a Stop request that never answers must not leave the chat stuck.
+  // An agent turn that was told to stop but is slow to end is aborted after 30 s.
+  const deadline = setTimeout(() => { if (liveTurns.get(sessionId) === turn) abort(); }, 30000);
   void api.post<{ stopped: boolean; ended?: string }>('/api/chat/stop', { sessionId }).then(
     result => {
-      if (!result.stopped && result.ended !== 'unconfirmed') abort();
-      // An agent turn that was told to stop but is slow to end must not leave the chat stuck.
-      else setTimeout(() => { if (liveTurns.get(sessionId) === turn) abort(); }, 30000);
+      if (!result.stopped && result.ended !== 'unconfirmed') { clearTimeout(deadline); abort(); }
     },
-    abort,
+    () => { clearTimeout(deadline); abort(); },
   );
 }
 

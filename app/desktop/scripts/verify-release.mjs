@@ -1,3 +1,4 @@
+import {qualifyPackagedHost} from './host-qualification.mjs';
 import {nativeProfile,auditNative} from './native-only.mjs';
 /** Refuse to package a current shell around stale GUI, Control or engine payloads. */
 import {createHash} from 'node:crypto';
@@ -54,11 +55,15 @@ const nsis=json(join(root,'app/desktop/src-tauri/tauri.conf.json')).bundle?.wind
 if(nsis?.headerImage||nsis?.sidebarImage)throw new Error('Unqualified supplied installer artwork');
 const shellConfig=json(join(root,'app/desktop/src-tauri/tauri.conf.json'));
 function verifySeparateWindowsRuntimes(release){
- const assets=[`Strata-v${product}-windows-x64-setup.exe`, `Strata-Dense-v${product}-windows-x64-cuda13.zip`,
+ // Two fork contracts are valid: the manual unsigned release the tag workflow
+ // publishes (setup + portable + SHA256SUMS) and the older separate-runtimes set.
+ const manual=[`Strata-${product}-windows-x64-setup.exe`, `Strata-${product}-windows-x64-portable.zip`, 'SHA256SUMS'];
+ const separate=[`Strata-v${product}-windows-x64-setup.exe`, `Strata-Dense-v${product}-windows-x64-cuda13.zip`,
                `Strata-Q4-Lite-v${product}-windows-x64-cuda13.zip`,
                `Strata-SafeConstellations-v${product}.zip`,'SHA256SUMS'];
+ const declared=JSON.stringify(release.assets);
  if(release.product_version!==product||release.terminal_version!==product||release.control_version!==controlVersion||
-    release.tag!=='v'+product||JSON.stringify(release.assets)!==JSON.stringify(assets))
+    release.tag!=='v'+product||(declared!==JSON.stringify(manual)&&declared!==JSON.stringify(separate)))
   throw new Error('Unexpected Windows release assets');
  const mappings={'../../host/dist':'host/dist','../../host/server':'host/server',
   '../../host/package.json':'host/package.json','../../host/hakua-chatbot.enabled':'host/hakua-chatbot.enabled',
@@ -83,11 +88,13 @@ function verifySeparateWindowsRuntimes(release){
   }
  }
  // SHA-256 of LF-joined, sorted "resource/path digest" records from the verified
- // v0.11.16 installer. Its 178 binaries and archives contain no inference runtime.
+ // v0.12.7 payload. Its 193 binaries and archives contain no inference runtime:
+ // the delta over the v0.11.16 baseline is the staged irodori/TTS backends
+ // (2 irodori executables, 13 speech DLLs) and the speech.cpp 0.18.1 speech.exe.
  const digest=createHash('sha256').update(binaries.sort().join('\n')).digest('hex');
- if(binaries.length!==178||digest!=='6ff6596e30963b1a45d505d65898ae329c8d986b2276997d105dfe7ba2a19d7e')
+ if(binaries.length!==193||digest!=='8290fd6ab10cb5bf7d90f2a53e4961f9e155db4244d68a48ad98b158a6147622')
   throw new Error('The Windows binary and archive inventory changed');
- console.log('Verified Windows resource mappings and all 178 binary and archive digests');
+ console.log('Verified Windows resource mappings and all 193 binary and archive digests');
 }
 if(process.platform==='win32')for(const name of ['engine-bundle','local-backends'])if(shellConfig.bundle?.resources?.['resources/'+name])throw new Error('The Windows app must distribute GPU runtimes as a separate engine component');
 if(JSON.stringify(shellConfig.plugins?.updater?.endpoints)!==JSON.stringify(['https://github.com/zapabob/Strata/releases/latest/download/latest.json']))throw new Error('The Hakua shell must use the fork update endpoint');
@@ -237,6 +244,8 @@ if(process.platform==='win32') {
   if(run.error || run.status!==0 || !run.stdout.includes(engine)) throw new Error('Bundled executable version does not match engine manifest');
   }
 }
-// The component launcher does not start the Tauri Host. Do not qualify by inherited environment.
-if(nativeOnly)throw Error('native-only release unsupported: packaged Host startup lock and feature qualification not established');
-console.log(`Release payload verified: Hakua ${product}, engine ${engine}, Control ${controlVersion}`);
+// The component launcher does not start the Tauri Host, so a native-only release starts the
+// packaged Host itself (host-qualification.mjs) and reports what it observed: the startup lock
+// taken, a second launch refused, a feature endpoint answered, a clean stop. Never inherited.
+if(nativeOnly)console.log(`PASS native-only packaged Host: ${await qualifyPackagedHost({root,resources})}`);
+else console.log(`Release payload verified: Hakua ${product}, engine ${engine}, Control ${controlVersion}`);

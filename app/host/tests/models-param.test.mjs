@@ -20,7 +20,7 @@ test('a version id names its family and itself; an unknown or empty parameter na
 
 test('the picker row passes the model, and the Models page applies it once per link', () => {
   const picker = readFileSync(here('../src/components/ChatModelPicker.tsx'), 'utf8'), page = readFileSync(here('../src/components/NativeModels.tsx'), 'utf8');
-  assert.match(picker, /setOpen\(false\); go\('models', m\.model\); \}\}><span><strong>\{tr\(pickerNativeName\(m\)\)\}/);
+  assert.match(picker, /setOpen\(false\); go\('models', m\.model\); \}\s*\}\}><span><strong>\{pickerNativeName\(m\)\}/);
   assert.match(page, /const wanted = location\.route === 'models' \? versionForParam\(families, location\.param\) : null;/);
   assert.match(page, /if \(!wanted \|\| openedFor\.current === wanted\.id\) return;/);
   assert.match(page, /setFamily\(wanted\.family\); setSize\(wanted\.id\);/);

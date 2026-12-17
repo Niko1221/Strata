@@ -24,9 +24,10 @@ export function pickerGroups(library: ModelLibrary) {
 }
 
 /** Optimized models that are on this PC but not loaded yet: the chat picker must list them, or it says "none downloaded" while Storage shows them (#3814). */
-export function pickerNativeModels<M extends { model: string; model_name?: string; ready?: boolean; custom?: boolean; display_name?: string }>(installed: M[] | undefined | null, instances: { label: string }[] | undefined | null): M[] {
-  const loaded = new Set((instances ?? []).map(i => i.label));
-  return (installed ?? []).filter(m => m.ready !== false && !loaded.has(pickerNativeName(m)));
+export function pickerNativeModels<M extends { model: string; model_name?: string; ready?: boolean; custom?: boolean; display_name?: string }>(installed: M[] | undefined | null, instances: { label?: string; model?: string; status?: string }[] | undefined | null): M[] {
+  // An instance in error is not loaded: its model stays listed (the person can load it again).
+  const loaded = new Set((instances ?? []).filter(i => i.status !== 'error').flatMap(i => [i.label, i.model]).filter((v): v is string => typeof v === 'string' && v !== ''));
+  return (installed ?? []).filter(m => m.ready !== false && !loaded.has(m.model) && !loaded.has(pickerNativeName(m)));
 }
 /** The name the chat picker shows for an installed model: a custom build goes by the name its owner gave it. */
 export function pickerNativeName(m: { model: string; model_name?: string; custom?: boolean; display_name?: string }): string {

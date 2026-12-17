@@ -31,7 +31,7 @@ async function chat({lifecycle=false}={}){
     newSession:'(...args)=>{const s=c.actualStore.newSession(...args);c.store.sessions=c.actualStore.getState().sessions;c.store.activeSession=s.id;return s;}',
     getState:'()=>({agentAsks:{},activeSession:c.store.activeSession})',
     useLocation:'()=>({route:"chat",param:c.store.activeSession})',useNative:'()=>({instances:[]})',useChatPhotos:'()=>[]',usePlan:'()=>null',usePlanQuiet:'()=>null',useLiveStatus:'()=>null',messageArtifacts:'()=>[]',
-    tr:'v=>v',localeTag:'()=>"en"',relTime:'()=>"now"',timeSkipPrompt:'()=>null',noModelNotice:'()=>null',previewWidth:'()=>400',DEFAULT_PREVIEW_FRACTION:'0.5',PREVIEW_SPLIT_KEY:'"preview"',KEYS_UP:'[]',PILL_DISTANCE:'100',getSlashCommands:'()=>[]',
+    tr:'v=>v',localeTag:'()=>"en"',relTime:'()=>"now"',timeSkipPrompt:'()=>null',noModelNotice:'()=>null',previewWidth:'()=>400',DEFAULT_PREVIEW_FRACTION:'0.5',PREVIEW_SPLIT_KEY:'"preview"',KEYS_UP:'[]',PILL_DISTANCE:'100',getSlashCommands:'()=>[]',useReadAloud:'()=>({reading:false,speak(){},stop(){},problem:""})',
   };
   const compiled=await build({stdin:{contents:source+'\nexport { MessageView };',resolveDir:dirname(file),sourcefile:file,loader:'tsx'},bundle:true,write:false,format:'esm',platform:'node',jsx:'automatic',logLevel:'silent',plugins:[{name:'chat-boundaries',setup(b){b.onResolve({filter:/.*/},args=>args.path==='../lib/quotes'?{path:resolve(dirname(file),'../lib/quotes.ts')}:{path:args.path,namespace:'stub'});b.onLoad({filter:/.*/,namespace:'stub'},args=>{
     if(args.path==='react/jsx-runtime')return {contents:'export const Fragment="Fragment";export const jsx=(type,props)=>({type,props});export const jsxs=jsx;'};

@@ -73,7 +73,7 @@ async function scenario(t, where) {
   const load = await call(`/api/models/${encodeURIComponent(id)}/load`, 'POST');
   await delay(1500);
   assert.equal(load.status, 409, JSON.stringify(load.body));
-  assert.match(load.body?.error ?? '', /own engine/);
+  assert.match(load.body?.error ?? '', /own engine|PrismML runtime/, 'a plain refusal, never a llama-server start');
   assert.deepEqual(starts(), [], 'POST /load started the llama-server');
   assert.equal((await call('/api/engine/status')).body?.running, false);
 

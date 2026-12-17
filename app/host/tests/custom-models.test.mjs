@@ -192,7 +192,7 @@ test('a Hy4-Flash GGUF (terminal-only in 0.2.24) shows the checker\'s `strata la
   assert.match(screen, /launch_only\?: boolean/, 'the checker\'s flag is part of the preview type');
   assert.match(screen, /const launchOnly = selection\?\.launch_only === true/);
   assert.match(screen, /if \(!usable \|\| !selection \|\| !checked \|\| launchOnly\)\s*return;/, 'prepare() refuses it as well as the button being gone');
-  assert.match(screen, /launchOnly \? null : <div className="native-model-actions">/, 'no Prepare and load button');
+  assert.match(screen, /!launchOnly && <div className="native-model-actions">/, 'no Prepare and load button');
   assert.match(screen, /checked\.preview\.messages\?\.map\(m => <p className="small muted" key=\{m\}>\{tr\(m\)\}<\/p>\)/, 'the checker\'s messages (the strata launch line) are shown');
 });
 
@@ -211,7 +211,7 @@ test('the host passes only a cleaned label to setup, never reuses the official i
 
 test('every instance of a custom build is listed under its display name with a Custom badge, and its id is the /v1/models name', async () => {
   const control = await src('server/native-control.mjs');
-  assert.match(control, /\.\.\.\(entry\.custom===true\?\{custom:true\}:\{\}\),label:\(\(entry\.custom===true&&\(entry\.display_name\|\|entry\.model_name\)\)\|\|friendlyModelName/);
+  assert.match(control, /\.\.\.\(entry\.custom===true\?\{custom:true\}:\{\}\),label:\(entry\.display_name\|\|\(entry\.custom===true&&entry\.model_name\)\|\|friendlyModelName/);
   assert.match(control, /diskBytes:entry\.diskBytes\?\?entry\.disk_bytes\?\?\(entry\.custom===true/);
   const chat = await src('src/components/ChatModelPicker.tsx');
   assert.match(chat, /version-tag--custom/);

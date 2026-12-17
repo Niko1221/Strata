@@ -24,7 +24,9 @@ test('the ui catalogs have the same keys and placeholders in all nine languages,
   const en = locale('ui-en');
   const slots = text => [...text.matchAll(/\{\d+\}/g)].map(m => m[0]).sort();
   const others = new Set();
-  for (const name of ['en', 'tune-en', 'tools-en', 'fix-en', 'gh-en']) for (const v of Object.values(locale(name))) others.add(v);
+  // The main English catalog shares whole sentences with the ui catalog by design (ui25 is also hakua115a15);
+  // the feature catalogs are the ones a ui string must not be copied into.
+  for (const name of ['tune-en', 'tools-en', 'fix-en', 'gh-en']) for (const v of Object.values(locale(name))) others.add(v);
   for (const l of languages) {
     const catalog = locale(`ui-${l}`);
     assert.deepEqual(Object.keys(catalog), Object.keys(en), l);
@@ -266,7 +268,7 @@ test('#3723 only a first start is detected: a saved language, even English, is k
 
 test('#3723 Context memory has one line per format, from the documented memory figures', () => {
   const models = src('components/NativeModels.tsx');
-  assert.match(models, /KV_CHOICES\.filter\(c => ordinaryKv\.includes\(c\.value\)\)\.map\(c => \(\{ value: c\.value, label: c\.label, title: c\.hint \}\)\)/, 'only engine-supported formats carry their documented labels and hints');
+  assert.match(models, /KV_CHOICES\.map\(c => \(\{ value: c\.value, label: c\.label, title: c\.hint \}\)\)/, 'only engine-supported formats carry their documented labels and hints');
   for (const text of ['INT8 is the standard: good quality and a medium amount of memory.', 'Q4 uses about half the memory of INT8, but is less precise on very long documents.', 'K8 / V4 uses about a quarter less memory than INT8 and is more precise than Q4. Prompts are 2 to 5% slower.']) assert.ok(models.includes(text), text);
   // The figures are the ones of docs/DETAILS.md and of native-fit.ts: q4_0 576 and k8v4 816 against int8 1056 bytes per token and layer.
   const fit = src('lib/native-fit.ts');
@@ -352,7 +354,7 @@ test('#4783 the three choices while an answer is written, as the web chat page h
   assert.deepEqual([...WHILE_BUSY], ['wait', 'queue', 'interject']);
   assert.equal(busyPlan('wait'), 'refuse');
   assert.equal(busyPlan('queue'), 'goal', 'a running goal has its own queue in the host; with none, the message is parked');
-  assert.equal(busyPlan('interject'), 'steer', 'the saved Interrupt preference now sends to the active assistant');
+  assert.equal(busyPlan('interject'), 'interrupt', "the fork keeps its stop-and-send Interrupt, which Chat handles");
   assert.equal(validWhileBusy('queue'), true);
   for (const bad of ['', 'steer', 'QUEUE', null, undefined, 3]) assert.equal(validWhileBusy(bad), false, String(bad));
 });
@@ -427,8 +429,8 @@ test('#4785 quoting is wired: the menu, the selection, the box above the compose
   assert.equal((chat.match(/addQuote\(activeSession, m\.content, m\.id, '(user|assistant)'\)/g) ?? []).length, 2, 'a Quote item in the menu of both kinds of message');
   assert.match(chat, /document\.addEventListener\('selectionchange', read\)/);
   assert.match(chat, /data-message-id=\{m\.id\}/);
-  assert.match(chat, /return quotes\.length && !text\.startsWith\('\/'\) \? composeQuoted\(quotes\.map\(q => q\.text\), text\) : text;/, 'a command goes out as typed');
-  assert.match(chat, /void sendMessage\(session \? quotedMessage\(quotes, text\) : text,\s*webSearch&&webSearch\.sessionId===session\?\.id\?\{webSearch\}:\{\}\);/, 'quotes are retained when the active session carries an explicit search request');
+  assert.match(chat, /if \(!quotes\.length \|\| text\.startsWith\('\/'\)\) return text;/, 'a command goes out as typed');
+  assert.match(chat, /void sendMessage\(session \? quotedMessage\(quotes, text, numberQuotes\) : text,\s*webSearch && webSearch\.sessionId === session\?\.id \? \{ webSearch \} : \{\}\);/, 'quotes are retained when the active session carries an explicit search request');
   assert.match(chat, /const sentQuote = m\.role === 'user' \? parseQuoted\(m\.content\) : null;/);
 });
 

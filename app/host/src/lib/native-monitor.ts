@@ -41,9 +41,9 @@ export function nativeMonitorData(native:NativeState,inventory:Hardware|null,sel
  for(const instance of [...instances].sort((a,b)=>(a.metrics?.time??0)-(b.metrics?.time??0))){
   const h=instance.metrics?.hardware;if(!h)continue;
   if(h.gpus?.length)for(const gpu of h.gpus)devices.set(gpu.index,gpu);
-  else{const index=instance.gpus.length===1?instance.gpus[0]:native.hardware?.gpus.length===1?native.hardware.gpus[0].index:null;if(index!==null)devices.set(index,{util:h.gpu_util,mem_used:h.gpu_mem_used,temp:h.gpu_temp,power:h.gpu_power,power_limit:h.gpu_power_limit,pcie_rx_mb:h.gpu_pcie_rx_mb,pcie_gen:h.gpu_pcie_gen,pcie_gen_max:h.gpu_pcie_gen_max,pcie_width:h.gpu_pcie_width});}
+  else{const index=instance.gpus.length===1?instance.gpus[0]:native.hardware?.gpus.length===1?native.hardware.gpus[0].index:null;if(index!==null)devices.set(index,{util:h.gpu_util,mem_used:h.gpu_mem_used,mem_total:h.gpu_mem_total,temp:h.gpu_temp,power:h.gpu_power,power_limit:h.gpu_power_limit,pcie_rx_mb:h.gpu_pcie_rx_mb,pcie_gen:h.gpu_pcie_gen,pcie_gen_max:h.gpu_pcie_gen_max,pcie_width:h.gpu_pcie_width});}
  }
- const gpus:GpuReading[]=(inventory?.gpus??[]).map(gpu=>{const r=devices.get(gpu.index);return{id:gpuId(gpu),utilizationPct:value(r?.util),memoryUsedGb:bytes(r?.mem_used),temperatureC:value(r?.temp),powerW:value(r?.power),powerLimitW:value(r?.power_limit),pcieRxMbs:value(r?.pcie_rx_mb),pcieGen:value(r?.pcie_gen),pcieGenMax:value(r?.pcie_gen_max),pcieWidth:value(r?.pcie_width),source:r?'sensor':'unavailable',sampledAt:new Date((raw?.time??Date.now()/1000)*1000).toISOString()};});
+ const gpus:GpuReading[]=(inventory?.gpus??[]).map(gpu=>{const r=devices.get(gpu.index);return{id:gpuId(gpu),utilizationPct:value(r?.util),memoryUsedGb:bytes(r?.mem_used),memoryTotalGb:bytes(r?.mem_total),temperatureC:value(r?.temp),powerW:value(r?.power),powerLimitW:value(r?.power_limit),pcieRxMbs:value(r?.pcie_rx_mb),pcieGen:value(r?.pcie_gen),pcieGenMax:value(r?.pcie_gen_max),pcieWidth:value(r?.pcie_width),source:r?'sensor':'unavailable',sampledAt:new Date((raw?.time??Date.now()/1000)*1000).toISOString()};});
  const requests:ServeRequest[]=scoped.flatMap(instance=>(instance.metrics?.requests??[]).map((r:Record<string,any>,index:number)=>({id:String(r.id??`${instance.id}:${r.time}:${index}`),instanceId:instance.id,at:new Date((r.time??0)*1000).toISOString(),client:'Native engine',endpoint:'/v1/chat/completions',state:r.error?'error' as const:'done' as const,tokensIn:value(r.prompt_tokens),tokensOut:value(r.output_tokens),cachedTokens:value(r.reused),durationMs:reading(r.duration_s)*1000,model:instance.label,tps:value(r.decode_tok_s),promptTps:hasReading(r.prompt_ms)&&r.prompt_ms>0&&hasReading(r.prompt_tokens)&&hasReading(r.reused)?(r.prompt_tokens-r.reused)/(r.prompt_ms/1000):null,usageSource:'reported' as const,finishReason:r.finish_reason}))).sort((a,b)=>Date.parse(b.at)-Date.parse(a.at));
  const states=scoped.map(instance=>projectedModelState(instance));
  const modelState=selected?projectedModelState(selected):states.find(s=>s.phase==='error')??states.find(s=>s.busy)??states.find(s=>s.loaded)??states.find(s=>s.phase==='unavailable')??projectedModelState(null);
@@ -78,11 +78,10 @@ export function nativeMonitorData(native:NativeState,inventory:Hardware|null,sel
  *  reports none of them) the host's own sensors fill in: nvidia-smi, or the AMD/Intel sysfs readings the host probes itself. */
 export function withHostSensors(live:MonitorState,host:MonitorState|null):MonitorState{
  const s=host?.hardware,h=live.hardware;if(!s||!h)return live;
- const empty=(g:GpuReading)=>![g.utilizationPct,g.temperatureC,g.memoryUsedGb,g.powerW].some(hasReading);
  const pick=<T,>(a:T,b:T)=>hasReading(a as unknown)?a:b;
  return {...live,hardware:{...h,
   // The fan and the clock are the host's own readings; the engine's metrics do not carry them (#3628).
-  gpus:(h.gpus??[]).map(g=>{const sensor=s.gpus?.find(x=>x.id===g.id);const own=sensor&&empty(g)?{...g,...sensor}:g;return sensor?{...own,fanPct:own.fanPct??sensor.fanPct,clockMhz:own.clockMhz??sensor.clockMhz}:own;}),
+  gpus:(h.gpus??[]).map(g=>{const sensor=s.gpus?.find(x=>x.id===g.id);if(!sensor)return g;return{...g,utilizationPct:pick(g.utilizationPct,sensor.utilizationPct),temperatureC:pick(g.temperatureC,sensor.temperatureC),memoryUsedGb:pick(g.memoryUsedGb,sensor.memoryUsedGb),powerW:pick(g.powerW,sensor.powerW),fanPct:g.fanPct??sensor.fanPct,clockMhz:g.clockMhz??sensor.clockMhz};}),
   cpuTempC:s.cpuTempC,ssdTempC:s.ssdTempC,energyWh:s.energyWh,
   gpuLoad:pick(h.gpuLoad,s.gpuLoad),vramUsedGb:pick(h.vramUsedGb,s.vramUsedGb),vramTotalGb:pick(h.vramTotalGb,s.vramTotalGb),gpuTempC:pick(h.gpuTempC,s.gpuTempC),
   powerW:pick(h.powerW,s.powerW),powerLimitW:pick(h.powerLimitW,s.powerLimitW),pcieRxMbs:pick(h.pcieRxMbs,s.pcieRxMbs)}};

@@ -49,10 +49,10 @@ async function loadStore(streamScript) {
   return import(`data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text+'\n//# sourceURL=strata-store-fixture.mjs').toString('base64')}`);
 }
 
-test('/btw stays separate during an active main turn, and stopping it leaves the main turn running', async () => {
+test('/btw steers the active assistant during a main turn, and a side question after it can be stopped without touching the turn', async () => {
   const store = await loadStore(`
     export class ApiError extends Error {}
-    export const api = {get:async()=>({}),post:async()=>({connections:[{id:'test',models:[{id:'model'}]}]}),put:async()=>({}),del:async()=>({})};
+    export const api = {get:async()=>({}),post:async(path,body)=>{if(path==='/api/chat/steer'){globalThis.__steerBody=body;return {steered:true};}return {connections:[{id:'test',models:[{id:'model'}]}]};},put:async()=>({}),del:async()=>({})};
     export function onEvent(){return ()=>{};}
     export async function streamPost(path,body,onFrame,signal){
       if(path==='/api/chat/btw'){
@@ -71,23 +71,21 @@ test('/btw stays separate during an active main turn, and stopping it leaves the
   const sessionId=store.getState().activeSession;
   assert.equal(store.getState().streaming,true);
   await store.sendMessage('/btw Explain that');
+  assert.equal(globalThis.__steerBody?.message,'Explain that','a live turn gets the side text as a steer, not a second stream');
   let session=store.getState().sessions.find(row=>row.id===sessionId);
-  assert.equal(session.asides[0].answer,'side answer');
-  assert.equal(session.messages.length,2);
-  assert.equal(session.messages.some(row=>row.content.includes('side answer')),false);
+  assert.equal(session.asides,undefined,'no aside row while the main turn is live');
   assert.equal(store.getState().streaming,true);
   assert.equal(globalThis.__mainSignal.aborted,false);
-  const side=store.sendMessage('/btw wait');
-  await new Promise(resolve=>setImmediate(resolve));
-  store.stopBtw(sessionId);await side;
-  assert.equal(globalThis.__mainSignal.aborted,false);
-  assert.equal(store.getState().streaming,true);
-  session=store.getState().sessions.find(row=>row.id===sessionId);
-  assert.match(session.asides.at(-1).error,/stopped/);
-  assert.equal(session.asides.at(-1).running,false);
   globalThis.__finishMain();await main;
   assert.equal(store.getState().streaming,false);
   assert.equal(store.getState().sessions.find(row=>row.id===sessionId).messages.at(-1).content,'main answer');
+  const side=store.sendMessage('/btw wait');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(globalThis.__btwBody?.message,'wait');
+  store.stopBtw(sessionId);await side;
+  session=store.getState().sessions.find(row=>row.id===sessionId);
+  assert.match(session.asides.at(-1).error,/stopped/);
+  assert.equal(session.asides.at(-1).running,false);
 });
 
 test('F07: stream EOF without done/error clears message streaming and keeps partial text', async () => {

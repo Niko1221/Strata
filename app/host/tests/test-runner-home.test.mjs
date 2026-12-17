@@ -22,7 +22,8 @@ test('the host test runner isolates the home and Strata data inherited by its te
   const scripts = join(dir, 'suite', 'scripts'), tests = join(dir, 'suite', 'tests');
   mkdirSync(scripts, { recursive: true }); mkdirSync(tests);
   const runner = join(scripts, 'test.mjs');
-  copyFileSync(new URL('../scripts/test.mjs', import.meta.url), runner);
+  // The runner is split into helpers beside it; the copied suite needs all of them.
+  for (const name of ['test.mjs', 'test-environment.mjs', 'test-files.mjs', 'test-fs-guard.mjs']) copyFileSync(new URL(`../scripts/${name}`, import.meta.url), join(scripts, name));
   const probe = `
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';

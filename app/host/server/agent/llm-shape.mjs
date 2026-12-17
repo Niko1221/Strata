@@ -275,11 +275,12 @@ export class MarkerTap {
  * error for the model, TOOLCALL-B). The reply's bytes are passed on unchanged either way.
  */
 import { samplingForPolicy } from '../request-sampling.mjs';
-export function createLlmProxy({ targetOf, samplingNow, onMarker = null, policyOf = () => null }) {
+export function createLlmProxy({ targetOf, samplingNow, onMarker = null, policyOf = () => null, applyChatDocuments = null }) {
   return function handle(req, res, key, rest) {
     const remote = req.socket?.remoteAddress ?? '';
     if (!/^(::1|127\.|::ffff:127\.)/.test(remote)) { res.writeHead(403, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: 'This endpoint is for the assistant on this computer only.' })); return; }
-    const base = targetOf(key);
+    const route = targetOf(key);
+    const base = typeof route === 'string' ? route : route?.baseUrl;
     if (!base) { res.writeHead(404, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: 'Unknown model route.' })); return; }
     const chunks = [];
     req.on('data', c => chunks.push(c));
@@ -292,7 +293,7 @@ export function createLlmProxy({ targetOf, samplingNow, onMarker = null, policyO
       const nativeAgent = /^strata-local(?:-|~|$)/.test(key);
       // Only the app's native routes advertise the completion floor. A user's compatible API keeps its own contract.
       if (req.method === 'POST' && /\/chat\/completions\/?$/.test(rest) && body.length && (budget || sampling || nativeAgent || /hy4-flash/i.test(body.toString('utf8', 0, Math.min(body.length, 512))))) {
-        try { body = Buffer.from(JSON.stringify(shapeBody(JSON.parse(body.toString('utf8')), { sampling, budget, nativeAgent }))); } catch { /* not JSON: pass it on untouched */ }
+        try { const parsed = JSON.parse(body.toString('utf8')); if (nativeAgent && applyChatDocuments && Array.isArray(parsed?.messages)) parsed.messages = applyChatDocuments(base, parsed.messages, { agent: true }); body = Buffer.from(JSON.stringify(shapeBody(parsed, { sampling, budget, nativeAgent }))); } catch { /* not JSON: pass it on untouched */ }
       }
       // The route's address is the model's own base (it ends in /v1): the assistant's /v1 is that same prefix.
       const target = new URL(base.replace(/\/+$/, '') + rest.replace(/^\/v1(?=\/|$|\?)/, ''));

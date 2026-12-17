@@ -71,6 +71,8 @@ async function loadStore({ photoGate, capture, streamScript }) {
           export function takeChatPhotos() { return []; }
           export function pendingChatPhotos() { return []; }
           export async function uploadChatPhotos() { return []; }
+          export async function deleteStoredChatPhotos() {}
+          export function dropChatPhotoQueue() {}
           export function photoHistorySlots(messages) {
             const slots = new Set();
             for (let m = 0; m < messages.length; m++) {

@@ -56,7 +56,7 @@ test('the Actions menu offers the move with the approved words, in all nine lang
     assert.ok(Object.values(en).includes(text), text);
     assert.ok(sidebar.includes(`"${text}"`) || sidebar.includes(JSON.stringify(text).slice(1, -1)) || sidebar.includes(text.replace('\u2026', '\\u2026').replace('\u2019', '\\u2019')), `Sidebar.tsx uses: ${text}`);
   }
-  assert.match(sidebar, /moveSession\(moveId, moveTo\)/);
+  assert.match(sidebar, /moveSession\(moveChat, destination\)/);
   for (const lang of ['zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr']) {
     const cat = JSON.parse(await readFile(new URL(`../src/locales/guic-${lang}.json`, import.meta.url), 'utf8'));
     for (const key of Object.keys(en)) assert.ok(cat[key] && (cat[key] !== en[key] || key === 'guic03' || SAME_IN_FRENCH.has(en[key]) && lang === 'fr'), `${lang} ${key}`);

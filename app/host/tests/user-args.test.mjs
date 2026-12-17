@@ -4,7 +4,7 @@
  * records the run file the host saved and asked it to start.
  */
 import './helpers/isolate-profile.mjs';   // a test run never writes the owner's real Strata profile
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -14,7 +14,11 @@ import { resourceSettings, explicitReserve } from '../server/native-resources.mj
 import { capture, merge, groups } from '../server/native-user-args.mjs';
 
 const ARGS = ['--pack', '/p', '--expert-cache', 'auto', '--spec', '4', '--max-context', '40000', '--kv', 'int8'];
-const CVEC = ['--control-vector-scaled', 'C:/vectors/mine.gguf:1.0', '--control-vector-layer-range', '4', '44', '--cvec-mode', 'project', '--cvec-dir', 'per-layer'];
+// The host identifies a control vector by its file's content, so the fixture file has to exist.
+const vectorDir = mkdtempSync(join(tmpdir(), 'strata-userargs-vectors-')), vectorFile = join(vectorDir, 'mine.gguf');
+writeFileSync(vectorFile, 'control vector fixture');
+after(() => rmSync(vectorDir, { recursive: true, force: true }));
+const CVEC = ['--control-vector-scaled', `${vectorFile}:1.0`, '--control-vector-layer-range', '4', '44', '--cvec-mode', 'project', '--cvec-dir', 'per-layer'];
 
 function fixture(config = {}, { gpus = [{ index: 0, vram_gb: 12 }] } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'strata-userargs-test-'));

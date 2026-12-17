@@ -53,6 +53,8 @@ const compiled = await build({ entryPoints: [component], bundle: true, format: '
       export const useStore=selector=>selector({setup:{app:{version:'0.9.0'}},engine:{engine:{version:'0.9.0'}}});
       export const useNative=()=>globalThis.__manualUpdateFixture.native;
       export const nativeAction=()=>{throw Error('Unexpected install action')};
+      export const startSeamlessUpdate=()=>{throw Error('Unexpected install action')};
+      export const plainFailureText=text=>({message:String(text)});
       export const currentUpdateFailure=()=>undefined, updateFinishedAfter=()=>undefined, jobErrorText=()=>'';
       export const appVersionLabel=(a,b)=>a??b, releaseVersionBadge=x=>x, shownEngineVersion=()=> '0.9.0';
       export const useInstalledVersions=()=>({}), useLastUpdateCheck=()=>globalThis.__manualUpdateFixture.result;

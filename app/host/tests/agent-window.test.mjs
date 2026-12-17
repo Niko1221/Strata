@@ -47,7 +47,7 @@ test('the sentence names the window, the fixed part and a window to load', () =>
 test('the chat turn asks the check before it starts the agent', () => {
   const source = readFileSync(fileURLToPath(new URL('../server/index.mjs', import.meta.url)), 'utf8').replace(/\r\n/g, '\n');
   assert.match(source, /import \{ agentWindowVerdict, agentWindowNote \} from '\.\/agent\/agent-window\.mjs';/);
-  assert.match(source, /: !\(body\.remoteModel \|\| native\.hasLive\(\)\) \? 'The agent needs a loaded Strata model or an API model\.'\n\s+: agentWindowNoteFor\(body\);/);
+  assert.match(source, /agentSkipReason\(\{[\s\S]{0,400}?remoteModel: !!body\.remoteModel,\s*nativeLive: native\.hasLive\(\),[\s\S]{0,400}?\}\) \?\? agentWindowNoteFor\(body\);/, 'the no-model refusal is asked first, then the window check');
   const fn = source.slice(source.indexOf('function agentWindowNoteFor(body)'), source.indexOf('async function runTurn('));
   assert.match(fn, /if \(body\?\.remoteModel \|\| !\(native\.hasLive\(\) \|\| body\?\.nativeModelId\)\) return null;/, 'an API model is never refused for its window');
   assert.match(fn, /native\.resolveInstance\(body\.nativeModelId \?\? native\.state\(\)\.defaultId\)\?\.context/);

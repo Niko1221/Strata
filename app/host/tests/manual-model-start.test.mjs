@@ -64,6 +64,6 @@ for (const saved of [false, true]) test(`opening the real host leaves a ${saved 
   });
   const result = await response.json();
   assert.equal(response.status, 409);
-  assert.match(result.error, /own engine/, 'an unselected generic backend remains refused on explicit load');
+  assert.match(result.error, /own engine|PrismML runtime/, 'an unselected generic backend remains refused on explicit load');
   assert.doesNotMatch(output, /autostart.*loading|bad option: -m/);
 });

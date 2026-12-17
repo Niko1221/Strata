@@ -31,7 +31,7 @@ const bridgePath = fileURLToPath(new URL('../server/agent/agent-bridge.mjs', imp
 const stubs = {
   'harness-runtime.mjs': `export const HARNESS_START_TIMEOUT_MS = 25_000;
     export const resolveHarness = () => ({ok:true, dir:'fixture', version:'fixture'});
-    export const stopStaleAgent = () => null; export const redact = text => text;
+    export const stopStaleAgent = () => null; export const settleStaleAgent = () => null; export const redact = text => text;
     export class HarnessProcess { running = false; async start() { this.running = true; return {}; } async stop() { this.running = false; } }`,
   'gateway-client.mjs': `export class GatewayClient {
     constructor() { this.f = globalThis.__silenceFixture; }

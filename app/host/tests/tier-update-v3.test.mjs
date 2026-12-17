@@ -84,7 +84,7 @@ test('a v2 Compact is listed ready with the v3 update offered, and nothing is as
     await f.native.refresh(true);
     const row = rowOf(f.native);
     assert.equal(row.ready, true, 'the v2 file is a whole, runnable install');
-    assert.deepEqual(row.update, { from: 'v2', to: 'v3', oldBytes: 11_489_329_152, newBytes: 15_262_613_504, converted: false });
+    assert.deepEqual(row.update, { from: 'v2', to: 'v3', oldBytes: 11_489_329_152, newBytes: 15_262_613_504, converted: false, engineBytes: 0, engine: null });
     assert.deepEqual(f.calls.filter(c => c[0] === 'modelUpdate'), [], 'it is never fetched on its own');
   } finally { await f.native.close(); f.cleanup(); }
 });

@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { build } from 'esbuild';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
 
 const root = resolve(import.meta.dirname, '..');
 const entry = [
@@ -29,7 +29,9 @@ const dir = mkdtempSync(resolve(root, 'node_modules', '.v3card-'));
 const file = resolve(dir, 'bundle.mjs');
 writeFileSync(file, bundle.outputFiles[0].text);
 const { html, updateLater } = await import(`file://${file.replaceAll('\\', '/')}`);
-test.after(() => rmSync(dir, { recursive: true, force: true }));
+// The scratch folder lives under node_modules so the bundle's external react imports resolve.
+// Remove the one file and then the empty folder: a recursive cleanup there is refused by the test FS guard.
+test.after(() => { rmSync(file, { force: true }); rmdirSync(dir); });
 
 const update = { from: 'v2', to: 'v3', oldBytes: 11_489_329_152, newBytes: 15_262_613_504, converted: false };
 const props = (extra = {}) => ({ model: 'qwen4-35b-a3b-compact', update, busy: false, onStart() {}, ...extra });

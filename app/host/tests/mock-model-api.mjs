@@ -7,6 +7,8 @@ export async function createMockModelApi(port = 0) {
     const chunks = []; for await (const chunk of req) chunks.push(chunk);
     const body = chunks.length ? JSON.parse(Buffer.concat(chunks)) : null;
     requests.push({ path: req.url, headers: req.headers, body });
+    // The host also polls the engine's metrics on a model server address; a plain model API has none.
+    if (req.url.startsWith('/metrics')) { res.setHeader('content-type', 'application/json'); res.end('{}'); return; }
     if (req.url === '/redirect/models') { res.writeHead(302, { location: '/v1/models' }); res.end(); return; }
     if (req.url.startsWith('/bad/')) { res.writeHead(401); res.end('secret-echo: test-key'); return; }
     if (req.url.includes('/models')) {

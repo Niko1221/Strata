@@ -16,7 +16,7 @@ export const Screen=({children,titleDetail,actions})=>React.createElement('main'
 export const ErrorNotice=({message})=>React.createElement('p',{role:'alert'},message);
 export const RunImageModel=({library,onSelect})=>React.createElement(React.Fragment,null,React.createElement('output',{'data-image':true},library?.selected??'off'),React.createElement('button',{'data-retry-image':true,onClick:()=>onSelect(library?.selected??'off')},'Retry image selection'));
 export const Dialog=({open,children,actions})=>open?React.createElement('section',{role:'dialog'},children,actions):null,FloatingMenu=({children})=>React.createElement('div',null,children);
-export const ActionError=()=>null,Icon=()=>null,DemoTest=()=>null,RunExpertEditor=()=>null,RunPreview=()=>null,RunningModels=()=>null,LocalModelImport=()=>null,GpuRoles=()=>null,NativeModels=()=>null,NativeLocalModel=()=>null,ModelsScreen=()=>null;`;
+export const ActionError=()=>null,Icon=()=>null,DemoTest=()=>null,RunExpertEditor=()=>null,RunPreview=()=>null,RunningModels=()=>null,LocalModelImport=()=>null,GpuRoles=()=>null,NativeModels=()=>null,NativeLocalModel=()=>null,ModelsScreen=()=>null,ServedModels=()=>null;`;
 const store = `import {useSyncExternalStore} from 'react';
 const listeners=new Set();
 export const getState=()=>window.__fixture;

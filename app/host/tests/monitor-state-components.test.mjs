@@ -11,11 +11,12 @@ globalThis.localStorage = {getItem: () => null};
 const boundary = {
   store: `const c=globalThis.__monitorUI; export const useStore=fn=>fn(c.store),liveChatIds=()=>c.working;
     export const bootstrap=()=>{c.retries++;return Promise.resolve()};
-    export const bootOnce=()=>{},setNavOpen=()=>{},setFocus=()=>{},addWorkspace=()=>{},deleteSession=()=>{},deleteWorkspaceSessions=()=>{},moveSession=()=>{},newSession=()=>{},toggleArchive=()=>{},go=()=>{},isUnread=()=>false,pickWorkspace=()=>{},pushToast=()=>{},renameSession=()=>{},removeWorkspace=()=>{},renameWorkspace=()=>{},selectSession=()=>{},setActiveWorkspace=()=>{},togglePin=()=>{},toggleRail=()=>{},setTheme=()=>{};`,
-  native: `export const useNative=()=>globalThis.__monitorUI.native;export const nativeRouting=()=>null;`,
+    export const bootOnce=()=>{},setNavOpen=()=>{},setFocus=()=>{},addWorkspace=()=>{},deleteSession=()=>{},deleteWorkspaceSessions=()=>{},moveSession=()=>{},newSession=()=>{},toggleArchive=()=>{},go=()=>{},isUnread=()=>false,pickWorkspace=()=>{},pushToast=()=>{},renameSession=()=>{},removeWorkspace=()=>{},renameWorkspace=()=>{},selectSession=()=>{},setActiveWorkspace=()=>{},togglePin=()=>{},toggleRail=()=>{},setTheme=()=>{},
+    getState=()=>c.store,loopChatIds=()=>[],flushSessions=async()=>({}),markAutoUpdateChecked=()=>{},deleteSelectedSessions=async()=>true,deleteDamagedChat=async()=>{};`,
+  native: `export const useNative=selector=>selector?selector(globalThis.__monitorUI.native):globalThis.__monitorUI.native;export const nativeRouting=()=>null;export const nativeState=()=>globalThis.__monitorUI.native;export const nativeAction=async()=>{};`,
   router: `export const useLocation=()=>({route:'monitor',query:new URLSearchParams()}),href=()=> '#/models',closeSettings=()=>{};`,
   ui: `import React from 'react'; export const Btn=props=>{globalThis.__monitorUI.buttons.push(props);return React.createElement('button',{disabled:props.disabled},props.children)};
-    export const Dialog=()=>null,Icon=()=>null,IconBtn=()=>null,Toasts=()=>null,Select=()=>null,Bar=()=>null;`,
+    export const Dialog=()=>null,Icon=()=>null,IconBtn=()=>null,Toasts=()=>null,Select=()=>null,Bar=()=>null,ErrorNotice=()=>null,Empty=()=>null,Seg=()=>null;`,
   Brand: `export const Brand=()=>null;`,
   layout: `import React from 'react';export const Screen=props=>React.createElement('main',null,React.createElement('h1',null,props.title),props.children);`,
   charts: `export const Gauge=()=>null,ReferenceSpark=()=>null;`,
@@ -37,7 +38,7 @@ const compiled = await build({
     import {FocusBar,ConnectionBar} from './src/app/App';import {Sidebar} from './src/app/Sidebar';import {MonitorScreen} from './src/screens/Monitor';
     export {setTranslationLanguage,tr,LANGUAGES} from './src/lib/i18n';
     export const render=name=>renderToStaticMarkup(React.createElement({FocusBar,ConnectionBar,Sidebar,MonitorScreen}[name],{containerRef:{current:null}}));`, resolveDir: process.cwd(), loader: 'tsx'},
-  bundle: true, write: false, format: 'cjs', platform: 'node', jsx: 'automatic', external: ['react','react-dom','react-dom/server'],
+  bundle: true, write: false, format: 'cjs', platform: 'node', jsx: 'automatic', external: ['react','react-dom','react-dom/server'], loader: {'.css': 'empty'},
   plugins: [{name: 'controlled-ui-boundaries', setup(b) {
     b.onResolve({filter: /^\.\.?\//}, args => {
       const name=args.path.split('/').at(-1);
@@ -53,7 +54,7 @@ new Function('require','module','exports',compiled.outputFiles[0].text)(createRe
 const {render,tr,setTranslationLanguage,LANGUAGES}=module.exports;
 const text=html=>html.replace(/<[^>]*>/g,'').replace(/&#x27;/g,"'").replace(/&amp;/g,'&');
 function setup(phase='unloaded',status='ready',error=null){
-  Object.assign(__monitorUI,{retries:0,buttons:[],working:['fictional-away'],native:{defaultId:'one',instances:[{id:'one',status,phase,error,label:'Fictional Swift',model:'swift',gpus:[],metrics:{hardware:{cpu:12,ram_used:8*1024**3,ram_total:32*1024**3},requests:[]}}]},store:{sessions:[{id:'fictional-away',title:'Garden notebook',messages:[]}],workspaces:[],liveChats:1,library:{loaded:null,variants:[]},monitor:null,hardware:null,connection:'offline'}});
+  Object.assign(__monitorUI,{retries:0,buttons:[],working:['fictional-away'],native:{defaultId:'one',instances:[{id:'one',status,phase,error,label:'Fictional Swift',model:'swift',gpus:[],metrics:{hardware:{cpu:12,ram_used:8*1024**3,ram_total:32*1024**3},requests:[]}}]},store:{sessions:[{id:'fictional-away',title:'Garden notebook',messages:[]}],workspaces:[],damagedChats:[],newerChats:[],rail:false,navOpen:false,theme:'system',activeWorkspace:'root',activeSession:null,remoteModel:null,providers:[],liveChats:1,library:{loaded:null,variants:[]},monitor:null,hardware:null,connection:'offline'}});
   setTranslationLanguage('en');
 }
 const chip=html=>/<button[^>]*class="enginechip"[\s\S]*?<\/button>/.exec(html)?.[0]??'';
@@ -83,12 +84,15 @@ test('loaded and active phases retain ready/busy color and actual workflow conte
     if(phase==='generating')assert.match(text(chip(render('Sidebar'))),/Working/);
   }
 });
-test('connection banner describes app/live updates, uses real retry handler and hides only when live',async()=>{
+test('connection banner describes app/live updates, uses real retry handler and hides while connecting or live',async()=>{
   setup();const html=text(render('ConnectionBar'));
-  assert.match(html,/Live app updates are interrupted/);assert.doesNotMatch(html,/local engine|engine host|its engine/);
+  // The banner itself is about the app and live updates; the folded "Connection details" may name the engine host as a diagnostic.
+  const banner=html.split('Connection details')[0];
+  assert.match(html,/Live app updates are interrupted/);assert.doesNotMatch(banner,/local engine|engine host|its engine/);
   assert.match(html,/Retained readings may be stale/);
   __monitorUI.buttons[0].onClick();await Promise.resolve();assert.equal(__monitorUI.retries,1);
-  __monitorUI.store.connection='connecting';assert.match(text(render('ConnectionBar')),/Connecting to the app and live updates/);
+  // A reconnect stays quiet at first: the connecting line appears only after a grace period (an effect, so a static render stays empty).
+  __monitorUI.store.connection='connecting';assert.equal(render('ConnectionBar'),'');
   __monitorUI.store.connection='live';assert.equal(render('ConnectionBar'),'');
 });
 test('all nine catalogs translate unloaded and connection states through production components',async()=>{

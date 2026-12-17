@@ -118,12 +118,15 @@ test('browser-mode host over HTTP: mode, Quit needs the client header, then the 
     assert.equal(buildResponse.headers.get('cache-control'), 'no-store');
     assert.equal(build.host, JSON.parse(await (await import('node:fs/promises')).readFile(join(root, 'package.json'), 'utf8')).version);
     assert.equal(build.shell, process.env.STRATA_APP_VERSION?.trim() || null);
-    const memory = await fetch(`${base}/api/hakua/chat`, {method:'POST',headers:{origin:base},body:'{}'});
+    const page = await (await fetch(`${base}/`)).text();
+    const token = /<meta name="strata-token" content="([^"]+)">/.exec(page)?.[1];
+    assert.ok(token, 'the page carries this launch\'s token for the host\'s changing requests');
+    const memory = await fetch(`${base}/api/hakua/chat`, {method:'POST',headers:{origin:base,'x-strata-token':token},body:'{}'});
     assert.equal(memory.status,401);
     assert.match((await memory.json()).error,/valid Hakua memory key/);
     const crossMemory = await fetch(`${base}/api/hakua/access`, {method:'POST',headers:{origin:'http://localhost:1'},body:'{}'});
     assert.equal(crossMemory.status,403);
-    const unavailableMemory = await fetch(`${base}/api/hakua/access`, {method:'POST',headers:{origin:base},body:'{}'});
+    const unavailableMemory = await fetch(`${base}/api/hakua/access`, {method:'POST',headers:{origin:base,'x-strata-token':token},body:'{}'});
     assert.equal(unavailableMemory.status,409);
     assert.match((await unavailableMemory.json()).error,/updated Hakua Control|Load a PrismML/);
     // a plain POST (what a web page could send without asking first) is refused, and so is a page from another site

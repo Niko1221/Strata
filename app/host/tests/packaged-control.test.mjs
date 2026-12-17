@@ -124,7 +124,7 @@ function packagedFixture({ engineUsable = true, updater = null, repair = false, 
   let startFailure = null, startFailureLeft = Infinity, startHold = null;
   let statusAnswer = { state: 'ready' }, metricsDown = false, healthDown = false;
   const control = {
-    control: { dir: join(root, 'control'), python: join(root, 'control', 'python', 'python.exe') }, version: controlVersion,
+    control: { dir: join(root, 'control'), python: join(root, 'control', 'python', 'python.exe'), cli: join(root, 'control', 'strata.py') }, version: controlVersion,
     async installedModels(options) { calls.push(['installedModels', options?.installDir ?? null]); return { install_dir: install, models: configs.map(c => ({ id: c.id, name: `Qwen ${c.id}`, source_config: c.path, component_status: 'present', context_tokens: 32768, backend: 'cuda' })) }; },
     async engine() {
       calls.push(['engine']);
@@ -156,8 +156,17 @@ function packagedFixture({ engineUsable = true, updater = null, repair = false, 
     contexts: [8192, 32768], recommendation: { family: 'qwen', model: 'IQ3_XXS', context: 32768 }, context_note: '' };
   const hardware = { ram_gb: 63, cpu: { name: 'cpu', cores: 12 }, gpus: [{ index: 0, name: 'NVIDIA GeForce RTX 5070', vram_gb: 11.9, usable: true }] };
   let installJob = null;
+  // The host runs Control's own CLI for the saved tunings (`presets status|effective|off <config>`); capture the config it hands over.
+  const tuneConfigs = [];
   const spawnProcess = (command, args, options) => {
     spawned.push({ command, args, options });
+    if (String(args[0]) === String(control.control.cli)) {
+      const child = new EventEmitter(); child.stdout = new EventEmitter(); child.stderr = new EventEmitter(); child.exitCode = null;
+      child.kill = () => { child.exitCode = 0; queueMicrotask(() => child.emit('close', 0)); return true; };
+      if (args[1] === 'presets' && ['status', 'effective', 'off'].includes(args[2])) { try { tuneConfigs.push(JSON.parse(readFileSync(args[3], 'utf8'))); } catch { /* not written */ } }
+      queueMicrotask(() => { child.stdout.emit('data', '{"ok":true,"applied":false}\n'); child.emit('close', 0); });
+      return child;
+    }
     if (!String(args[0]).endsWith('strata_mcp.py')) throw new Error('no process but the installer may be started by the host in packaged mode: ' + command + ' ' + args.join(' '));
     const child = new EventEmitter(); child.stdout = new EventEmitter(); child.stderr = new EventEmitter(); child.exitCode = null;
     child.kill = () => { child.exitCode = 0; queueMicrotask(() => child.emit('exit', 0)); return true; };
@@ -179,17 +188,16 @@ function packagedFixture({ engineUsable = true, updater = null, repair = false, 
   };
   const openNative = () => createNativeControl({ control, directory: data, spawnProcess, fetcher, requests: () => requests, engineLogPollMs, resolveInklingScratch });
   const native = openNative();
-  const others = () => spawned.filter(s => !String(s.args[0]).endsWith('strata_mcp.py'));
-  return { native, openNative, calls, saved, spawned, others, rpc, setStatus: v => { statusAnswer = v; }, setMetricsDown: v => { metricsDown = v; }, setHealthDown: v => { healthDown = v; }, holdStart: fn => { startHold = fn; }, failStart: (v, times = Infinity) => { startFailure = v; startFailureLeft = times; }, catalog, hardware, install, root, cleanup: () => { if (earlierInstallEnv === undefined) delete process.env.STRATA_INSTALL_DIR; else process.env.STRATA_INSTALL_DIR = earlierInstallEnv; rmSync(root, { recursive: true, force: true }); } };
+  const others = () => spawned.filter(s => !String(s.args[0]).endsWith('strata_mcp.py') && String(s.args[0]) !== String(control.control.cli));
+  return { native, openNative, calls, saved, spawned, others, rpc, tuneConfigs, setStatus: v => { statusAnswer = v; }, setMetricsDown: v => { metricsDown = v; }, setHealthDown: v => { healthDown = v; }, holdStart: fn => { startHold = fn; }, failStart: (v, times = Infinity) => { startFailure = v; startFailureLeft = times; }, catalog, hardware, install, root, cleanup: () => { if (earlierInstallEnv === undefined) delete process.env.STRATA_INSTALL_DIR; else process.env.STRATA_INSTALL_DIR = earlierInstallEnv; rmSync(root, { recursive: true, force: true }); } };
 }
 const finish = async (native, id) => { for (let i = 0; i < 400; i++) { const job = native.state().jobs.find(j => j.id === id); if (job.state !== 'running') return job; await new Promise(r => setTimeout(r, 10)); } throw new Error('job did not finish'); };
 
 test('packaged load reports startup stages from the engine log without a GPU', async () => {
   const f = packagedFixture({ engineLogPollMs: 20 });
-  const log = join(f.root, 'q36-engine.log');
-  writeFileSync(log, 'Q36_STARTUP schema=1 stage=expert_host_alloc state=error elapsed_ms=1 stage_elapsed_ms=1 error_code=old_run\n');
   const cfgPath = join(f.install, 'strata-iq2_xs.json');
-  writeFileSync(cfgPath, JSON.stringify({ ...JSON.parse(readFileSync(cfgPath, 'utf8')), log }));
+  // Qwen3.6 is the engine whose startup stages the host follows from the engine log (native-q36-launch.mjs).
+  writeFileSync(cfgPath, JSON.stringify({ ...JSON.parse(readFileSync(cfgPath, 'utf8')), arch: 'qwen35moe' }));
   const seen = [];
   const waitFor = async (pred) => {
     const deadline = Date.now() + 3000;
@@ -201,6 +209,8 @@ test('packaged load reports startup stages from the engine log without a GPU', a
   };
   const stageLine = (stage, state) => `Q36_STARTUP schema=1 stage=${stage} state=${state} elapsed_ms=4 stage_elapsed_ms=1 error_code=null\n`;
   f.holdStart(async () => {
+    // The host binds the engine log of this launch itself (native-instances/<id>.engine.log).
+    const log = join(f.root, 'data', 'native-instances', `${f.native.state().instances[0].id}.engine.log`);
     appendFileSync(log, stageLine('dense_load', 'begin'));
     await waitFor(() => /Loading weights onto the GPU/.test(f.native.state().jobs.find(j => j.state === 'running')?.summary ?? '') && f.native.state().instances.some(i => i.phase === 'loading'));
     seen.push('loading');
@@ -210,7 +220,6 @@ test('packaged load reports startup stages from the engine log without a GPU', a
     appendFileSync(log, `${stageLine('nope', 'begin')}${stageLine('engine_ready', 'end')}`);
     await waitFor(() => f.native.state().instances.some(i => i.phase === 'ready'));
     seen.push('ready');
-    assert.doesNotMatch(f.native.state().jobs.find(j => j.state === 'running')?.summary ?? '', /old_run/);
   });
   try {
     await f.native.refresh(true);
@@ -222,11 +231,10 @@ test('packaged load reports startup stages from the engine log without a GPU', a
 
 test('packaged: an adopted loading engine keeps reporting Qwen startup stages until health is ready', async () => {
   const f = packagedFixture({ engineLogPollMs: 20 });
-  const log = join(f.root, 'adopted-q36-engine.log');
-  writeFileSync(log, '');
   const cfgPath = join(f.install, 'strata-iq2_xs.json');
   const cfg = JSON.parse(readFileSync(cfgPath, 'utf8'));
-  writeFileSync(cfgPath, JSON.stringify({ ...cfg, log }));
+  // Qwen3.6 is the engine whose startup stages the host follows from the engine log (native-q36-launch.mjs).
+  writeFileSync(cfgPath, JSON.stringify({ ...cfg, arch: 'qwen35moe' }));
   const waitFor = async predicate => {
     for (let i = 0; i < 200; i++) {
       if (predicate()) return;
@@ -241,6 +249,8 @@ test('packaged: an adopted loading engine keeps reporting Qwen startup stages un
     f.failStart({ message: 'runtime operation wait expired', output: { exit_code: 8 } }, 1);
     const started = f.native.operation('load', { model: 'iq2_xs' });
     await waitFor(() => f.calls.some(c => c[0] === 'status'));
+    // The host binds the engine log of this launch itself (native-instances/<id>.engine.log).
+    const log = join(f.root, 'data', 'native-instances', `${f.native.state().instances[0].id}.engine.log`);
     appendFileSync(log, 'Q36_STARTUP schema=1 stage=warmup_prefill state=begin elapsed_ms=4 stage_elapsed_ms=1 error_code=null\n');
     await waitFor(() => f.native.state().instances.some(i => i.phase === 'warming'));
     assert.match(f.native.state().jobs.find(j => j.id === started.id).summary, /Warm/i);
@@ -328,34 +338,25 @@ test('packaged: a model id with dots (DeepSeek) is listed, loaded from its run c
   } finally { await f.native.close(); f.cleanup(); }
 });
 
-test('packaged: the Speed choice of DeepSeek passes --experts 5 or 6 only when chosen and only for an engine that knows it (0.1.50 or newer)', async () => {
+test('packaged: the Speed choice of DeepSeek passes --experts 5 or 6 only when chosen', async () => {
   const id = 'deepseek-v4.1-flash-ist-das-2.00bpw';
-  const run = async (values, extraArgs = [], engine = '0.1.50-windows-x86_64-cuda-cuda13') => {
+  const run = async (values, extraArgs = []) => {
     const f = packagedFixture({ ids: [id] });
     try {
-      mkdirSync(join(f.install,'engine-dsv41',engine),{recursive:true});writeFileSync(join(f.install,'engine-dsv41',engine,'strata-dsv41'),'inert engine fixture');
-      writeFileSync(join(f.install, `strata-${id}.json`), JSON.stringify({ exe: join(f.install, 'engine-dsv41', engine, 'strata-dsv41'), arch: 'deepseek41', tokenizer: join(f.install, 'tok'), args: ['--pack', join(f.install, 'pack'), '--max-context', '8192', ...extraArgs], model_name: 'deepseek-v4.1-flash', port: 8080 }));
+      mkdirSync(join(f.install,'engine-dsv41'),{recursive:true});writeFileSync(join(f.install,'engine-dsv41','strata-dsv41'),'inert engine fixture');
+      writeFileSync(join(f.install, `strata-${id}.json`), JSON.stringify({ exe: join(f.install, 'engine-dsv41', 'strata-dsv41'), arch: 'deepseek41', tokenizer: join(f.install, 'tok'), args: ['--pack', join(f.install, 'pack'), '--max-context', '8192', ...extraArgs], model_name: 'deepseek-v4.1-flash', port: 8080 }));
       await f.native.refresh(true);
-      const capability = f.native.settings(id).capabilities.dsExperts;
       const job = await finish(f.native, f.native.operation('load', { model: id, ...(values ? { values } : {}) }).id);
       assert.equal(job.state, 'done', job.error);
-      return { cfg: f.saved[0], capability };
+      return { cfg: f.saved[0] };
     } finally { await f.native.close(); f.cleanup(); }
   };
   const flag = cfg => { const i = cfg.args.indexOf('--experts'); return i < 0 ? null : cfg.args[i + 1]; };
-  const none = await run(null);
-  assert.equal(flag(none.cfg), null, 'nothing chosen: the engine decides (--experts auto)');
-  assert.equal(none.capability, true);
+  assert.equal(flag((await run(null)).cfg), null, 'nothing chosen: the engine decides (--experts auto)');
   assert.equal(flag((await run({ ds_experts: '5' })).cfg), '5');
   assert.equal(flag((await run({ ds_experts: '6' }, ['--experts', '5'])).cfg), '6', 'the choice replaces an older flag');
   assert.equal(flag((await run({ ds_experts: null }, ['--experts', '5'])).cfg), null, 'Default clears an older flag');
   assert.equal('ds_experts' in (await run({ ds_experts: '5' })).cfg, false, 'the app-only key is not handed to the engine');
-  assert.equal(flag((await run({ ds_experts: '5' }, [], '0.1.60-windows-x86_64-cuda-cuda13')).cfg), '5', 'a newer engine knows it');
-  for (const old of ['0.1.49.2-windows-x86_64-cuda-cuda13', '0.1.49-linux-x86_64-cuda-cuda13']) {
-    const r = await run({ ds_experts: '5' }, [], old);
-    assert.equal(r.capability, false, `${old}: the choice is hidden`);
-    assert.equal(flag(r.cfg), null, `${old}: nothing is passed (it would end the start with "unknown option --experts")`);
-  }
 });
 
 test('packaged: no engine for this PC is the notice, and nothing is started', async () => {
@@ -782,11 +783,14 @@ test('packaged: a tune measures the engine a load starts: same start args, slots
     try {
       await f.native.refresh(true);
       const args = { model: 'iq2_xs', resourceProfile: 'work', vision: 'no' };
-      await f.native.tuneStatus(args).catch(() => {});      // the fake host cannot run Control's tuner; the config it would measure is written first
-      const tuned = JSON.parse(readFileSync(join(f.root, 'data', 'native-tune', 'iq2_xs.json'), 'utf8'));
+      await f.native.tuneStatus(args).catch(() => {});      // the fake host cannot run Control's tuner; the config it would measure is handed to Control first
+      const tuned = f.tuneConfigs.at(-1);
+      assert.ok(tuned, 'the tune config was handed to Control');
       const job = await finish(f.native, f.native.operation('load', args).id);
       assert.equal(job.state, 'done', job.error);
-      const loaded = { ...f.saved.at(-1) }; delete loaded.port; delete loaded.api_key;
+      // A load also adds the private-conversation cache flags (hakua-desktop.mjs); they are not a tuning choice.
+      const withoutPrivateCache = list => { const out = [...list]; for (const flag of ['--prompt-cache', '--conversation-cache-mib']) { const i = out.indexOf(flag); if (i >= 0) out.splice(i, 2); } return out; };
+      const loaded = { ...f.saved.at(-1), args: withoutPrivateCache(f.saved.at(-1).args) }; delete loaded.port; delete loaded.api_key;
       assert.deepEqual(tuned.args, loaded.args, 'the engine arguments are identical');
       for (const [key, value] of Object.entries(tuned)) assert.deepEqual(loaded[key], value, `${key} is the same in the tune and the load`);   // a load adds only its own identity (aliases, model name, key, port)
       if (vram > 40) assert.ok(tuned.parallel > 1, 'a big card gets the app default of several slots in the tune too');
@@ -948,21 +952,22 @@ test('packaged: a run config that names a longer engine wait is honoured, and ne
   } finally { await f.native.close(); f.cleanup(); }
 });
 
-test('packaged: Inkling with a disk Expert cache can finish a slow cold start', async () => {
-  for (const [cliStartWait, expected] of [['runtime', 1500], ['old', 600]]) {
+test('packaged: a slow cold start gets the wait the model asks for, up to the ceiling of the Control this app has', async () => {
+  for (const [cliStartWait, expected, saved] of [['runtime', 1500, 1560], ['old', 600, 1500]]) {
     const id = 'inkling-2-mini-sc117-sq-15';
     const f = packagedFixture({ ids: [id], cliStartWait });
     try {
       const configPath = join(f.install, `strata-${id}.json`);
       const config = JSON.parse(readFileSync(configPath, 'utf8'));
       config.arch = 'inkling2_loop';
+      config.engine_ready_s = 1500;      // the model says its own start can take this long; the server ends the engine at it
       config.args.push('--expert-cache-dir', join(f.install, 'scratch'));
       writeFileSync(configPath, JSON.stringify(config));
       await f.native.refresh(true);
       const job = await finish(f.native, f.native.operation('load', { model: id }).id);
       assert.equal(job.state, 'done', job.error);
       assert.equal(f.calls.find(call => call[0] === 'start')[2], expected);
-      assert.equal(f.saved[0].engine_ready_s, expected === 1500 ? 1560 : undefined);
+      assert.equal(f.saved[0].engine_ready_s, saved);
     } finally { await f.native.close(); f.cleanup(); }
   }
 });

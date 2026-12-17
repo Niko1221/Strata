@@ -14,20 +14,16 @@ const speedSwitchRows = (env, context) => allRows(env, context).filter(s => !s.c
 import { nativeFixture } from './helpers/native-fixture.mjs';
 
 const read = rel => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8').replace(/\r\n/g, '\n');
-const ENV = {      // what each switch writes outside its default
+const ENV = {      // what each switch writes outside its default, in the table's order
+  deepseek_speedups: { DS4_DEFAULTS: '026', DS4_FAST_ATTN: '0', DS4_ATTN_SLAB: '0', DS4_COPY_PIN: '0', DS4_COPY_HUGETLB: '0', DS4_STORE_SPARE: '0', DS4_STORE_PUT: '0' },
   faster_long_prompts: { STRATA_KVA: '1' },
   faster_12gb_nvidia: { STRATA_ROUTE_PRIOR: '1.5' },
   faster_radeon_9000: { STRATA_PCIE_FRAC_DEFAULT: 'old' },
-  deepseek_speedups: { DS4_DEFAULTS: '026', DS4_FAST_ATTN: '0', DS4_ATTN_SLAB: '0', DS4_COPY_PIN: '0', DS4_COPY_HUGETLB: '0', DS4_STORE_SPARE: '0', DS4_STORE_PUT: '0' },
-  picture_reader: { STRATA_VISION_TOWER: 'mtmd' },
 };
 /* (0.2.16: the picture reader row is gone with llama.cpp's reader, so every row is a Speed row.) */
 const speed = rows => rows.filter(s => !s.choices);
-const DEFAULT = { faster_long_prompts: 'off', faster_12gb_nvidia: 'off', faster_radeon_9000: 'on' };
-/* The fixture's run configs read pictures ("vision"), so a Qwen model also gets the picture reader row (Image reading); the Speed tests below leave it out. */
-const speed = rows => rows.filter(s => s.id !== 'picture_reader');
 const SIX = ['DS4_FAST_ATTN', 'DS4_ATTN_SLAB', 'DS4_COPY_PIN', 'DS4_COPY_HUGETLB', 'DS4_STORE_SPARE', 'DS4_STORE_PUT'];
-const DEFAULT = { faster_long_prompts: 'off', faster_12gb_nvidia: 'off', faster_radeon_9000: 'on', deepseek_speedups: 'on', picture_reader: 'on' };
+const DEFAULT = { deepseek_speedups: 'on', faster_long_prompts: 'off', faster_12gb_nvidia: 'off', faster_radeon_9000: 'on' };
 const RTX3060 = { index: 0, name: 'NVIDIA GeForce RTX 3060', vendor: 'nvidia', arch: '86', vram_gb: 12 };
 const R9700 = { index: 0, name: 'AMD Radeon AI PRO R9700', vendor: 'amd', arch: 'gfx1201', vram_gb: 32 };
 const RX7900 = { index: 0, name: 'AMD Radeon RX 7900 XTX', vendor: 'amd', arch: 'gfx1100', vram_gb: 24 };
@@ -136,9 +132,9 @@ test('each switch outside its default yields exactly its entries and nothing els
 test('a hand-edited file with only some of a switch\'s entries reads as its default and is left alone by an unchanged save', () => {
   const partial = { STRATA_ROUTE_PRIOR: '2' };
   assert.equal(speedSwitchIsOn(partial, 'faster_12gb_nvidia'), false);
-  const partial = { DS4_FAST_ATTN: '0' };
-  assert.equal(speedSwitchIsOn(partial, 'deepseek_speedups'), true);
-  assert.deepEqual(setSpeedSwitch(partial, 'faster_long_prompts', false), partial);
+  const partialDs = { DS4_FAST_ATTN: '0' };
+  assert.equal(speedSwitchIsOn(partialDs, 'deepseek_speedups'), true);
+  assert.deepEqual(setSpeedSwitch(partialDs, 'faster_long_prompts', false), partialDs);
   assert.equal(speedSwitchIsOn({ STRATA_KVA: 'yes' }, 'faster_long_prompts'), false, 'only 1 turns it on');
 });
 
@@ -171,13 +167,6 @@ test('the picture reader row is gone (0.2.16: Strata\'s own reader is the only o
   const ids = context => speedSwitchRows({}, context).map(r => r.id);
   for (const backend of ['cuda', 'hip', 'sycl', 'metal', 'cpu', null]) assert.ok(!ids({ backend, gpus: [R9700], vision: true }).includes('picture_reader'), `${backend}`);
   assert.ok(!SPEED_SWITCHES.some(s => s.id === 'picture_reader' || Object.keys(s.env).includes('STRATA_VISION_TOWER')));
-  for (const backend of ['cuda', 'hip', 'sycl', 'metal', 'cpu', null]) assert.ok(ids({ backend, gpus: [R9700], vision: true }).includes('picture_reader'), `${backend}`);
-  assert.ok(!ids({ backend: 'cuda', gpus: [RTX] }).includes('picture_reader'), 'pictures off');
-  assert.ok(!ids({ deepseek: true, backend: 'cuda', gpus: [RTX], vision: true }).includes('picture_reader'), 'DeepSeek reads pictures in its own engine');
-  const sw = SPEED_SWITCHES.find(s => s.id === 'picture_reader');
-  assert.deepEqual([sw.group, sw.default, sw.words], ['Image reading', 'on', { on: 'Strata\'s own (recommended)', off: 'llama.cpp\'s' }]);
-  assert.deepEqual(setSpeedSwitch({ PATH: '/bin' }, 'picture_reader', false), { PATH: '/bin', STRATA_VISION_TOWER: 'mtmd' });
-  assert.deepEqual(setSpeedSwitch({ PATH: '/bin', STRATA_VISION_TOWER: 'mtmd' }, 'picture_reader', true), { PATH: '/bin' });
   const screen = read('../src/components/NativeSettings.tsx');
   assert.match(screen, /options=\{sw\.words \? \[\{ value: sw\.default, label: sw\.words\[sw\.default\] \}/, 'the two option names, the default first');
   assert.match(screen, /\{tr\(switchRows\.filter\(sw => switchGroup\(sw\) === group\)\.map\(switchRow\)\)\}<\/section>/, 'a switch of a field group is shown in that group');
@@ -301,5 +290,5 @@ test('the effect texts say what the feature does and what the other choice costs
     assert.ok(sw.hint.length < 260, sw.id);
     assert.ok(!/STRATA_|DS4_|env|--/.test(sw.hint), 'no flags or variable names for a non-technical reader');
   }
-  assert.equal(SPEED_SWITCHES[0].hint, 'Reads very long prompts faster by approximating part of the work. Off by default: answers about long documents can miss or mix up details.');
+  assert.equal(SPEED_SWITCHES.find(s => s.id === 'faster_long_prompts').hint, 'Reads very long prompts faster by approximating part of the work. Off by default: answers about long documents can miss or mix up details.');
 });
