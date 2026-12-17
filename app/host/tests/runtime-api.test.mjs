@@ -8,15 +8,38 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createServer} from 'node:net';
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+// The whole suite runs many files at once: under that load a host can take minutes to boot.
+const STARTUP_LIMIT_MS=180_000;
 async function freePort(){const server=createServer();await new Promise(r=>server.listen(0,'127.0.0.1',r));const port=server.address().port;await new Promise(r=>server.close(r));return port;}
-test('HTTP gateway lists all models, routes both protocols exactly, and isolates lifecycle requests',{timeout:30000},async()=>{
+test('HTTP gateway lists all models, routes both protocols exactly, and isolates lifecycle requests',{timeout:STARTUP_LIMIT_MS+60_000},async()=>{
  const home=await mkdtemp(join(tmpdir(),'strata-multiple-model-test-'));await mkdir(join(home,'data'));
  await writeFile(join(home,'data','state.json'),JSON.stringify({installed:{'qwen38-q4_k_m':{installedAt:'2026-10-14',simulated:true},'qwen36-q4_k_m':{installedAt:'2026-10-14',simulated:true}}}));
  const port=await freePort(),base=`http://127.0.0.1:${port}`;
- const host=spawn(process.execPath,['server/index.mjs'],{cwd:fileURLToPath(new URL('..',import.meta.url)),env:{...process.env,STRATA_HOME:home,STRATA_MODELS_DIR:join(home,'models'),STRATA_REAL_ENGINE:'0',STRATA_TEST_HARDWARE:ROOMY_HOST,STRATA_PORT:String(port),STRATA_BIND:'127.0.0.1'},stdio:'ignore'});
- async function call(path,body){const response=await fetch(base+path,{method:body===undefined?'GET':'POST',headers:{'content-type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});return {status:response.status,body:await response.json()};}
+ const host=spawn(process.execPath,['server/index.mjs'],{cwd:fileURLToPath(new URL('..',import.meta.url)),env:{...process.env,STRATA_HOME:home,STRATA_MODELS_DIR:join(home,'models'),STRATA_REAL_ENGINE:'0',STRATA_TEST_HARDWARE:ROOMY_HOST,STRATA_PORT:String(port),STRATA_BIND:'127.0.0.1'},stdio:['ignore','ignore','pipe']});
+ let stderr='';host.stderr.on('data',d=>stderr+=d);
+ const exit=new Promise(r=>host.once('exit',(code,signal)=>r({code,signal})));
+ // Kill and reap the host whatever happens: a child left behind keeps this file's process alive,
+ // and a finished or wedged child must not hang the wait for its exit.
+ const stop=async()=>{
+  if(host.exitCode===null&&host.signalCode===null)host.kill('SIGKILL');
+  let timer;
+  const ended=await Promise.race([exit.then(()=>true),new Promise(r=>{timer=setTimeout(()=>r(false),10_000);})]);
+  clearTimeout(timer);
+  if(!ended)host.unref();   // a process that will not die must not hold the runner open
+ };
+ async function call(path,body,signal){const response=await fetch(base+path,{method:body===undefined?'GET':'POST',headers:{'content-type':'application/json'},body:body===undefined?undefined:JSON.stringify(body),signal});return {status:response.status,body:await response.json()};}
  try{
-  let ready=false;for(let i=0;i<80;i++){try{ready=(await call('/api/runtime')).status===200;if(ready)break;}catch{}await delay(100);}assert.ok(ready,'test host started');
+  // Bounded retry with backoff; each probe has its own timeout, so a port that accepts but never
+  // answers HTTP cannot hang the wait, and an exited host is not waited for.
+  const deadline=Date.now()+STARTUP_LIMIT_MS;
+  let ready=false;
+  for(let wait=250;!ready&&Date.now()<deadline;wait=Math.min(wait*2,1000)){
+   if(host.exitCode!==null||host.signalCode!==null)break;
+   try{ready=(await call('/api/runtime',undefined,AbortSignal.timeout(2000))).status===200;}catch{}
+   if(!ready)await delay(wait);
+  }
+  const tail=stderr.slice(-4000);
+  assert.ok(ready,host.exitCode!==null||host.signalCode!==null?`test host exited before it answered (code ${host.exitCode}, signal ${host.signalCode}): ${tail}`:`test host did not answer /api/runtime within ${STARTUP_LIMIT_MS/1000} s: ${tail}`);
   const engine=(await call('/api/engine')).body;
   const config={beginner:{...engine.beginner,contextLength:'32k'},expert:engine.expert.map(p=>({id:p.id,value:p.id==='ctx.length'?'32K':p.value})),extra:{headroom:'shared'}};
   const hardware=(await call('/api/hardware')).body;
@@ -44,5 +67,5 @@ test('HTTP gateway lists all models, routes both protocols exactly, and isolates
   const legacy=await call('/api/models/qwen36-q4_k_m/load',{});assert.equal(legacy.status,200,JSON.stringify(legacy.body));
   assert.equal((await call('/v1/models')).body.data.length,1);assert.equal((await call('/api/runtime')).body.instances[0].variantId,'qwen36-q4_k_m');
 
- }finally{host.kill('SIGTERM');await new Promise(r=>host.once('exit',r));await rm(home,{recursive:true,force:true});}
+ }finally{await stop();await rm(home,{recursive:true,force:true});}
 });

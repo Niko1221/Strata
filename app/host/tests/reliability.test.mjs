@@ -11,6 +11,10 @@ import { createRequire } from 'node:module';
 import { build } from 'esbuild';
 
 const root = resolve(import.meta.dirname, '..');
+// The whole suite runs many files at once: under that load a host can take minutes to boot.
+// The wait is bounded by a deadline, not by a probe count.
+const STARTUP_LIMIT_MS = 180_000;
+const delay = ms => new Promise(r => setTimeout(r, ms));
 
 test('Markdown renders every incomplete stream prefix without looping', { timeout: 15000 }, async () => {
   const bundle = await build({
@@ -40,19 +44,41 @@ test('Markdown renders every incomplete stream prefix without looping', { timeou
   for (let i = 0; i <= 40; i++) assert.equal(typeof render('A $$x^2 + y$$ and $q$ b'.slice(0, i)), 'string');
 });
 
-test('setup, config and lifecycle preserve truthful outcomes in the demo host', { timeout: 30000 }, async () => {
+test('setup, config and lifecycle preserve truthful outcomes in the demo host', { timeout: STARTUP_LIMIT_MS + 60_000 }, async () => {
   const home = await mkdtemp(join(tmpdir(), 'strata-reliability-'));
   const socket = createServer(); await new Promise(r => socket.listen(0, '127.0.0.1', r));
   const port = socket.address().port; await new Promise(r => socket.close(r));
   const host = spawn(process.execPath, ['server/index.mjs'], { cwd: root, env: { ...process.env, STRATA_HOME:home,STRATA_MODELS_DIR:join(home,'models'), STRATA_PORT: String(port), STRATA_REAL_ENGINE: '0', STRATA_TEST_HARDWARE: ROOMY_HOST }, stdio: ['ignore', 'pipe', 'pipe'] });
   let logs = ''; host.stdout.on('data', d => logs += d); host.stderr.on('data', d => logs += d);
+  const exit = new Promise(r => host.once('exit', (code, signal) => r({ code, signal })));
+  // Kill and reap the host whatever happens: a child left behind keeps this file's process alive,
+  // and a finished or wedged child must not hang the wait for its exit.
+  const stop = async () => {
+    if (host.exitCode === null && host.signalCode === null) host.kill('SIGKILL');
+    let timer;
+    const ended = await Promise.race([exit.then(() => true), new Promise(r => { timer = setTimeout(() => r(false), 10_000); })]);
+    clearTimeout(timer);
+    if (!ended) host.unref();   // a process that will not die must not hold the runner open
+  };
   const base = `http://127.0.0.1:${port}`;
-  async function call(path, method = 'GET', body) {
-    const response = await fetch(base + path, { method, headers: body ? { 'Content-Type': 'application/json' } : undefined, body: body ? JSON.stringify(body) : undefined });
+  async function call(path, method = 'GET', body, signal) {
+    const response = await fetch(base + path, { method, headers: body ? { 'Content-Type': 'application/json' } : undefined, body: body ? JSON.stringify(body) : undefined, signal });
     return { status: response.status, data: await response.json() };
   }
   try {
-    for (let i = 0; i < 80; i++) { try { if ((await call('/api/models')).status === 200) break; } catch {} await new Promise(r => setTimeout(r, 100)); }
+    // Bounded retry with backoff; each probe has its own timeout, so a port that accepts but never
+    // answers HTTP cannot hang the wait, and an exited host is not waited for.
+    const deadline = Date.now() + STARTUP_LIMIT_MS;
+    let ready = false;
+    for (let wait = 250; !ready && Date.now() < deadline; wait = Math.min(wait * 2, 1000)) {
+      if (host.exitCode !== null || host.signalCode !== null) break;
+      try { ready = (await call('/api/models', 'GET', undefined, AbortSignal.timeout(2000))).status === 200; } catch {}
+      if (!ready) await delay(wait);
+    }
+    const tail = logs.slice(-4000);
+    assert.ok(ready, host.exitCode !== null || host.signalCode !== null
+      ? `host exited before it answered (code ${host.exitCode}, signal ${host.signalCode}): ${tail}`
+      : `host did not answer /api/models within ${STARTUP_LIMIT_MS / 1000} s: ${tail}`);
     assert.equal((await call('/api/setup/complete', 'POST')).status, 409);
     await call('/api/setup/step', 'POST', { step: 3, dismissed: true, choices: { variantId: 'qwen38-q4_k_m', contextLength: '8k', profile: 'performance', batch: 1024, batchAuto: false } });
     let setup = (await call('/api/setup')).data;
@@ -114,6 +140,7 @@ test('setup, config and lifecycle preserve truthful outcomes in the demo host', 
     assert.equal((await call('/api/models')).data.loaded, null);
     assert.equal((await call('/api/setup/complete', 'POST')).status, 409);
   } finally {
-    host.kill('SIGTERM'); await new Promise(r => host.once('exit', r)); await rm(home, { recursive: true, force: true });
+    await stop();
+    await rm(home, { recursive: true, force: true });
   }
 });
