@@ -40,7 +40,7 @@ RX9070 = {"arch": "gfx1201", "mib": 16304}
 
 
 def cfg_cuda(**kw) -> dict:
-    return {"exe": "component:strata-q4-lite", "arch": "qwen4exp_q4_lite", "model_name": "qwen4-35b-a3b-gsq-rco-q4_k_s", "backend": "cuda", "parallel": 8,
+    return {"exe": "component:strata-q4-lite", "arch": "qwen4exp_q4_lite", "model_name": "qwen4-35b-a3b-gsq-rco-q4_k_s", "backend": "cuda", "parallel": 1,
             "args": ["--kv", "int8", "--max-context", "131072"], **kw}
 
 
@@ -108,12 +108,15 @@ class TestNvidia(CleanEnv):
                     self.assertIsNone(decide(compact, env, cards=[card], window=window), (window, env, card["arch"]))
 
     def test_a_single_chat_is_on_with_the_wide_package(self):
-        # 5070 / 3090 controls: W=128 + KQP on + --lookup-max-t 12 is bit-identical to 0.2.33 and KQP on is not slower at C1: every W=128 start, any parallel count
-        for cfg in (cfg_cuda(parallel=1), cfg_cuda(parallel=None), cfg_cuda(parallel=1, args=["--batch", "1"]), cfg_cuda(parallel=2), cfg_cuda(parallel=1, args=["--batch", "4"])):
+        # 5070 / 3090 controls: W=128 + KQP on + --lookup-max-t 12 is bit-identical to 0.2.33 and KQP on is not slower at C1: single chats only (parallel: the C16 crash, 0.2.35)
+        for cfg in (cfg_cuda(parallel=1), cfg_cuda(parallel=None), cfg_cuda(parallel=1, args=["--batch", "1"])):
             self.assertEqual(decide(cfg, cards=[RTX3090]).env, {"STRATA_KQP_PARALLEL": "1", "STRATA_KQP_CUDA": "1"})
+        for cfg in (cfg_cuda(parallel=2), cfg_cuda(parallel=1, args=["--batch", "4"])):
+            self.assertIsNone(decide(cfg, cards=[RTX3090]))
         self.assertFalse(kd.NEEDS_PARALLEL["nvidia"])
         self.assertFalse(kd.NEEDS_PARALLEL["b70"])
         self.assertTrue(kd.NEEDS_PARALLEL["r9700"])
+        self.assertEqual(kd.SINGLE_ONLY, {"nvidia": True})
 
     def test_off_without_a_wide_package(self):
         self.assertIsNone(decide(cfg_cuda(), cards=[RTX3090], window=8))          # the X2 package (W=8)
@@ -154,6 +157,7 @@ class TestNvidia(CleanEnv):
         self.assertIsNone(decide({**cfg_cuda(), "arch": "other", "exe": "strata", "model_name": "qwen3-8b"}, cards=[RTX3090]))          # not a Qwen4 config
 
     def test_the_vram_guard(self):
+        # the guard belongs to the parallel defaults that remain (B70, R9700); NVIDIA parallel gets no default (single chats only)
         self.assertEqual(kd.slot_cap(24576), 32)
         self.assertEqual(kd.slot_cap(16384), 32)
         self.assertEqual(kd.slot_cap(49140), 64)
@@ -163,6 +167,17 @@ class TestNvidia(CleanEnv):
         self.assertEqual(decide(cfg_cuda(), cards=[A6000]).slot_cap, 64)
         self.assertEqual(decide(cfg_cuda(), cards=[RTX5090]).slot_cap, 64)
 
+    def test_nvidia_parallel_gets_no_default(self):
+        # RTX 3090: KQP on crashed silently at C16 (2 of 2), off 0 of 4 (under investigation for 0.2.35): parallel 2 or more keeps the 0.2.33 path
+        for n in (2, 3, 16, 32, 64):
+            self.assertIsNone(decide(cfg_cuda(parallel=n), cards=[RTX3090]), n)
+            self.assertIsNone(decide(cfg_cuda(parallel=n), cards=[A6000]), n)
+        self.assertIsNone(decide(cfg_cuda(parallel=1, args=["--batch", "2"]), cards=[RTX3090]))
+        self.assertIsNone(decide(cfg_cuda(parallel=1, args=["--parallel", "16"]), cards=[RTX3090]))
+        self.assertIsNone(decide(cfg_cuda(parallel=1, args=["--slots", "64"]), cards=[RTX3090]))
+        self.assertTrue(kd.SINGLE_ONLY["nvidia"])
+        self.assertIsNotNone(decide(cfg_cuda(parallel=1, args=["--batch", "1"]), cards=[RTX3090]))
+
 
 class TestParallelArgs(CleanEnv):
     def run_parallel(self, cfg, args=None):
@@ -171,67 +186,63 @@ class TestParallelArgs(CleanEnv):
             got = engines.parallel_args(cfg, list(args if args is not None else cfg.get("args") or []))
         return got, out.getvalue()
 
-    def test_24gb_card_is_capped_at_32_with_one_line(self):
+    def wide_package(self, tmp, window=128):
+        exe = Path(tmp) / "strata"
+        exe.write_bytes(b"x")
+        (Path(tmp) / "BUILD.json").write_text(json.dumps({"verify_max_t": window}), encoding="utf-8")
+        return str(exe)
+
+    def test_nvidia_parallel_is_the_0233_path_with_the_right_cap_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = self.wide_package(tmp)
+            with pc([RTX3090]):                                       # even with the PC and the package that would give a single chat the default
+                for n, want_said in ((2, ""), (16, ""), (20, "at most 16"), (48, "at most 16")):
+                    got, said = self.run_parallel(cfg_cuda(parallel=n, exe=exe))
+                    self.assertEqual(got, ["--batch", str(n)], n)                  # --batch as the old path; the engine caps
+                    self.assertIn(want_said, said, n)
+                    self.assertNotIn("at most 8", said, n)
+                    self.assertNotIn("at most 32", said, n)
+            self.wide_package(tmp, 8)
+            with pc([RTX3090], window=8):
+                got, said = self.run_parallel(cfg_cuda(parallel=48, exe=exe))
+            self.assertEqual(got, ["--batch", "48"])
+            self.assertIn("at most 8", said)                                       # an X2 package: the 0.2.33 line
+
+    def test_a_package_without_the_key_says_8(self):
+        with pc([RTX3090], window=8):
+            got, said = self.run_parallel(cfg_cuda(parallel=48))
+        self.assertEqual(got, ["--batch", "48"])
+        self.assertIn("at most 8", said)
+        self.assertEqual(engines.parallel_args({"parallel": 4}, []), ["--batch", "4"])
+        self.assertEqual(engines.parallel_args({"parallel": 1}, []), [])
+
+    def test_the_persons_switch_at_parallel_is_honoured_and_not_capped(self):
+        os.environ["STRATA_KQP_PARALLEL"] = "1"
         with pc([RTX3090]):
             got, said = self.run_parallel(cfg_cuda(parallel=48))
+        self.assertEqual((got, said), (["--batch", "48"], ""))                     # the engine gets 64 slots to ask for
+        del os.environ["STRATA_KQP_PARALLEL"]
+        with pc([RTX3090]):
+            got, said = self.run_parallel(cfg_cuda(parallel=48, env={"STRATA_KQP_PARALLEL": "1"}))
+        self.assertEqual((got, said), (["--batch", "48"], ""))
+
+    def test_the_vram_guard_still_caps_b70_and_r9700_defaults(self):
+        small_b70 = {"arch": "bmg-g31", "mib": 24576, "name": "Intel Arc Pro B70 (24 GB, a test card)"}
+        with mock.patch.object(kd, "on_windows", return_value=True), pc([small_b70]):
+            got, said = self.run_parallel(cfg_for("sycl", parallel=48))
             self.assertEqual(got, ["--batch", "32"])
             self.assertEqual(said.count("\n"), 1)
             self.assertIn('"parallel": 48', said)
             self.assertIn("24 GB", said)
             self.assertIn("at most 32", said)
-            self.assertIn("STRATA_KQP_PARALLEL", said)
-            got, said = self.run_parallel(cfg_cuda(parallel=100))
-            self.assertEqual(got, ["--batch", "32"])
-            got, said = self.run_parallel(cfg_cuda(parallel=32))
+            got, said = self.run_parallel(cfg_for("sycl", parallel=32))
             self.assertEqual((got, said), (["--batch", "32"], ""))
-            got, said = self.run_parallel(cfg_cuda(parallel=16))
-            self.assertEqual((got, said), (["--batch", "16"], ""))
-
-    def test_48gb_card_gets_64(self):
-        with pc([A6000]):
-            got, said = self.run_parallel(cfg_cuda(parallel=48))
+        with pc([R9700], window=64):
+            got, said = self.run_parallel(cfg_for("hip", parallel=48))
             self.assertEqual((got, said), (["--batch", "48"], ""))
-            got, said = self.run_parallel(cfg_cuda(parallel=64))
-            self.assertEqual((got, said), (["--batch", "64"], ""))
-            got, said = self.run_parallel(cfg_cuda(parallel=90))
+            got, said = self.run_parallel(cfg_for("hip", parallel=90))
             self.assertEqual(got, ["--batch", "64"])
             self.assertIn("at most 64", said)
-
-    def test_the_persons_switch_is_not_capped(self):
-        os.environ["STRATA_KQP_PARALLEL"] = "1"
-        with pc([RTX3090]):
-            got, said = self.run_parallel(cfg_cuda(parallel=48))
-        self.assertEqual((got, said), (["--batch", "48"], ""))
-        with pc([RTX3090]):
-            got, said = self.run_parallel(cfg_cuda(parallel=48, env={"STRATA_KQP_PARALLEL": "1"}))
-        self.assertEqual((got, said), (["--batch", "48"], ""))
-
-    def test_nothing_changes_without_the_default(self):
-        with pc([RTX3090], window=8):
-            got, said = self.run_parallel(cfg_cuda(parallel=48))
-        self.assertEqual(got, ["--batch", "48"])
-        self.assertIn("at most 8", said)                              # the 0.2.33 line
-        self.assertEqual(engines.parallel_args({"parallel": 4}, []), ["--batch", "4"])
-        self.assertEqual(engines.parallel_args({"parallel": 1}, []), [])
-
-    def test_a_wide_package_with_kqp_off_says_16_not_8(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            exe = Path(tmp) / "strata"
-            exe.write_bytes(b"x")
-            (Path(tmp) / "BUILD.json").write_text(json.dumps({"verify_max_t": 128}), encoding="utf-8")
-            cfg = cfg_cuda(parallel=20, exe=str(exe), env={"STRATA_KQP_PARALLEL": "0"})          # the person's opt-out: the Control's default is not in force
-            got, said = self.run_parallel(cfg)
-            self.assertEqual(got, ["--batch", "20"])
-            self.assertIn("at most 16", said)
-            self.assertNotIn("at most 8", said)
-            got, said = self.run_parallel({**cfg, "parallel": 16})
-            self.assertEqual((got, said), (["--batch", "16"], ""))
-            (Path(tmp) / "BUILD.json").write_text(json.dumps({"verify_max_t": 8}), encoding="utf-8")
-            got, said = self.run_parallel(cfg)
-            self.assertIn("at most 8", said)                                                 # an X2 package: the 0.2.33 line
-        os.environ["STRATA_KQP_PARALLEL"] = "1"
-        got, said = self.run_parallel(cfg_cuda(parallel=48))
-        self.assertEqual((got, said), (["--batch", "48"], ""))                                # the person's switch: 64
 
 
 class TestChildEnv(CleanEnv):
@@ -395,7 +406,7 @@ class TestTiers(CleanEnv):
 
     def look(self, cfg, args=("--kv", "int8", "--spec", "2"), env=None, window=128, cards=(RTX3090,)):
         with pc(list(cards), window), contextlib.redirect_stdout(io.StringIO()):
-            return kd.lookup_args(cfg, list(args), {} if env is None else env, announce=False)
+            return kd.lookup_args(cfg, list(args), {} if env is None else env, window=window, announce=False)
 
     def test_strata_tiers_single_chat_no_kqp_but_lookup_12(self):
         for tier in self.STRATA:
@@ -439,13 +450,12 @@ class TestTiers(CleanEnv):
             self.assertEqual(decide(cfg, {}, cards=[RTX3090], window=128).env, self.KQP, model)
             self.assertEqual(self.look(cfg), self.ON, model)
 
-    def test_gguf_tiers_parallel_kqp_and_slot_cap(self):
+    def test_gguf_tiers_parallel_get_no_kqp_on_nvidia(self):
         for model in self.GGUF:
-            cfg = self.cfg(model, parallel=48)
-            d = decide(cfg, {}, cards=[RTX3090], window=128)
-            self.assertEqual((d.env, d.slot_cap), (self.KQP, 32), model)
-            self.assertEqual(decide(cfg, {}, cards=[A6000], window=128).slot_cap, 64, model)
-            self.assertEqual(self.look(cfg), [], model)                                 # a batch: no lookup flag
+            for n in (2, 16, 48):
+                cfg = self.cfg(model, parallel=n)
+                self.assertIsNone(decide(cfg, {}, cards=[RTX3090], window=128), (model, n))
+                self.assertEqual(self.look(cfg), [], (model, n))                       # a batch: no lookup flag either
 
     def test_b70_by_tier(self):
         with mock.patch.object(kd, "on_windows", return_value=True):
@@ -533,7 +543,7 @@ class TestPackageField(CleanEnv):
 
 
 class TestBatchMtpKeep(CleanEnv):
-    """--batch-mtp stays through a Qwen4 start's drafting with STRATA_KQP_PARALLEL, and now with the Control's own NVIDIA default."""
+    """--batch-mtp stays through a Qwen4 start's drafting at parallel 2 or more with the person's STRATA_KQP_PARALLEL; a single chat never keeps it."""
 
     def engine_args(self, cfg, cards, window=128, engine=True):
         with tempfile.TemporaryDirectory() as tmp:
@@ -549,11 +559,17 @@ class TestBatchMtpKeep(CleanEnv):
                  mock.patch("serve.server.drafting_vram_mib", return_value=96 * 1024), contextlib.redirect_stdout(io.StringIO()):
                 return server.engine_args(cfg, announce=False)
 
-    def test_kept_with_the_default(self):
-        got = self.engine_args(cfg_cuda(parallel=4), [A6000])
+    def test_not_kept_by_the_default_at_parallel(self):
+        got = self.engine_args(cfg_cuda(parallel=4), [A6000])                  # NVIDIA parallel gets no KQP default: the 0.2.33 path
         self.assertIn("--mtp", got)
-        self.assertIn("--batch-mtp", got)
+        self.assertNotIn("--batch-mtp", got)
         self.assertEqual(got[got.index("--batch") + 1], "4")
+
+    def test_a_single_chat_never_keeps_it(self):
+        for cfg in (cfg_cuda(parallel=1), cfg_cuda(parallel=None), cfg_cuda(parallel=1, env={"STRATA_KQP_PARALLEL": "1"})):
+            got = self.engine_args(cfg, [A6000])
+            self.assertNotIn("--batch-mtp", got)
+            self.assertNotIn("--batch", got)
 
     def test_not_kept_on_a_w8_package(self):
         got = self.engine_args(cfg_cuda(parallel=4), [A6000], window=8)
@@ -575,7 +591,8 @@ class TestBatchMtpKeep(CleanEnv):
 
 
 class TestLookup12(CleanEnv):
-    """A W=128 CUDA start gets the KQP switches at any parallel count; a single chat also gets --lookup-max-t 12 where the lookup conditions hold (one decision: kd.decide / kd.lookup_args)."""
+    """A single chat on a W=128 GGUF-tier CUDA start gets the KQP switches and, where the lookup conditions hold, --lookup-max-t 12 (one decision: kd.decide / kd.lookup_args).
+    Parallel 2 or more gets neither (the C16 crash on the 3090)."""
     ARGS = ["--kv", "int8", "--spec", "2"]
     ON = ["--lookup-max-t", "12"]
     KQP = {"STRATA_KQP_PARALLEL": "1", "STRATA_KQP_CUDA": "1"}
@@ -584,7 +601,7 @@ class TestLookup12(CleanEnv):
         cfg = cfg if cfg is not None else cfg_cuda(parallel=1)
         args = list(self.ARGS if args is None else args)
         with pc(list(cards), window), contextlib.redirect_stdout(io.StringIO()):
-            return kd.lookup_args(cfg, args, {} if env is None else env, announce=False)
+            return kd.lookup_args(cfg, args, {} if env is None else env, window=window, announce=False)
 
     def kqp(self, cfg=None, args=None, env=None, window=128, cards=(RTX3090,)):
         cfg = cfg if cfg is not None else cfg_cuda(parallel=1)
@@ -599,8 +616,7 @@ class TestLookup12(CleanEnv):
         env = {}
         with pc([RTX3090]), contextlib.redirect_stdout(io.StringIO()):
             kd.with_kqp_default_env(cfg_cuda(parallel=1), ["--kv", "int8"], env)
-        self.assertEqual(env, self.KQP)                                                # parallel 1: KQP on (NEEDS_PARALLEL nvidia is False)
-        self.assertFalse(kd.NEEDS_PARALLEL["nvidia"])
+        self.assertEqual(env, self.KQP)
 
     def test_a_single_chat_where_the_lookup_conditions_fail_has_kqp_and_no_flag(self):
         for bad in (self.ARGS + ["--layer-split", "20"], self.ARGS + ["--peer-device", "1"], self.ARGS + ["--draft", "dflash2"], self.ARGS + ["--lookup-chain", "2"],
@@ -614,14 +630,12 @@ class TestLookup12(CleanEnv):
         self.assertEqual(self.look(cfg=cfg_cuda(parallel=1, gpu=[0, 1])), [])
         self.assertIsNone(self.kqp(cfg=cfg_cuda(parallel=1, gpu=[0, 1]), cards=(RTX3090, RTX3090)))     # two cards: not one card, nothing at all
 
-    def test_a_batch_has_the_kqp_env_the_slot_cap_and_no_flag(self):
-        d = self.kqp(cfg=cfg_cuda(parallel=8))
-        self.assertEqual(d.env, self.KQP)
-        self.assertEqual(d.slot_cap, 32)                                               # 24 GB card
-        self.assertEqual(self.kqp(cfg=cfg_cuda(parallel=8), cards=(A6000,)).slot_cap, 64)
+    def test_a_batch_gets_neither(self):
+        for n in (2, 16, 64):
+            self.assertIsNone(self.kqp(cfg=cfg_cuda(parallel=n)), n)
+            self.assertEqual(self.look(cfg=cfg_cuda(parallel=n)), [], n)
         for batch in (self.ARGS + ["--batch", "2"], self.ARGS + ["--parallel", "4"], self.ARGS + ["--slots", "8"]):
             self.assertEqual(self.look(args=batch), [], batch)
-        self.assertEqual(self.look(cfg=cfg_cuda(parallel=8)), [])
 
     def test_an_x2_package_and_other_cards_get_nothing(self):
         for window in (8, None, 64):
@@ -641,6 +655,7 @@ class TestLookup12(CleanEnv):
         self.assertEqual(self.kqp(env={"STRATA_LOOKUP_MAX_T": "0"}).env, self.KQP)         # the person turned the lookup off: KQP stays (the KQP name is theirs only when they set it)
         self.assertEqual(self.look(env={"STRATA_LOOKUP_MAX_T": "12"}), self.ON)
         self.assertEqual(self.look(cfg=cfg_cuda(parallel=1, env={"STRATA_LOOKUP_MAX_T": "0"}), env=None), [])
+        self.assertEqual(self.look(cfg=cfg_cuda(parallel=1, user_args=["--lookup-max-t", "8"])), [])
         for env in ({"STRATA_KQP_PARALLEL": "0"}, {"STRATA_KQP_PARALLEL": "1"}, {"STRATA_KQP_CUDA": "0"}, {"STRATA_KQP_CUDA": "1"}, {"STRATA_KQP_PARALLEL_EXACT": "0"}):
             self.assertEqual(self.look(env=env), [], env)                              # a person's KQP name: nothing added, the flag neither (KQP=0 is the opt-out)
             self.assertIsNone(self.kqp(env=env), env)
@@ -662,30 +677,57 @@ class TestLookup12(CleanEnv):
             self.assertEqual(self.look(cards=(), window=128), self.ON)                  # no measured card: no KQP default, the 12 alone
             self.assertEqual(self.look(env={"STRATA_KQP_PARALLEL": "1"}), [])
 
-    def test_engine_args_reach_the_flag(self):
+    def start(self, cfg, window=128, cards=(RTX3090,), batch_mtp=True):
+        """(engine argv, child env) of one start, the way the server builds them."""
         with tempfile.TemporaryDirectory() as tmp:
             mtp_dir = Path(tmp) / "mtp-rt-blk40"
             mtp_dir.mkdir()
             for name in ("experts.bin", "dense.bin"):
                 (mtp_dir / name).write_bytes(b"ok")
             (mtp_dir / "index.txt").write_text("ok", encoding="utf-8")
-            cfg = {**cfg_cuda(parallel=1), "drafting": "off", qwen4_family.MTP_CONFIG_KEY: str(mtp_dir), qwen4_family.MTP_MODE_KEY: "auto", qwen4_family.MTP_SPEC_CONFIG_KEY: 3,
-                   "args": ["--pack", tmp, "--native", "trunk40-GSQ-RCO-Q4_K_S.gguf", "--kv", "int8", "--max-context", "131072"]}
+            cfg = {**cfg, "drafting": "off", qwen4_family.MTP_CONFIG_KEY: str(mtp_dir), qwen4_family.MTP_MODE_KEY: "auto", qwen4_family.MTP_SPEC_CONFIG_KEY: 3,
+                   "args": ["--pack", tmp, "--native", "trunk40-GSQ-RCO-Q4_K_S.gguf", "--kv", "int8", "--max-context", "131072"] + (["--batch-mtp"] if batch_mtp else [])}
+            with pc(list(cards), window), mock.patch.object(kd, "verify_max_t", return_value=window), mock.patch("serve.qwen4_kind.probe", return_value=None), \
+                    mock.patch("strata_control.qwen4_family.mtp_files_missing", return_value=False), mock.patch("serve.server.drafting_vram_mib", return_value=96 * 1024), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                return server.engine_args(cfg, announce=False), server.child_env(cfg)
 
-            def run(window, c=cfg):
-                with pc([RTX3090], window), mock.patch("serve.qwen4_kind.probe", return_value=None), mock.patch("strata_control.qwen4_family.mtp_files_missing", return_value=False), \
-                        mock.patch("serve.server.drafting_vram_mib", return_value=96 * 1024), contextlib.redirect_stdout(io.StringIO()):
-                    return server.engine_args(c, announce=False)
-            got = run(128)
-            self.assertIn("--spec", got)
-            self.assertEqual(got[got.index("--lookup-max-t") + 1], "12")
-            self.assertNotIn("--lookup-max-t", run(8))
-            self.assertNotIn("--lookup-max-t", run(128, {**cfg, "env": {"STRATA_KQP_PARALLEL": "0"}}))
-            self.assertNotIn("--lookup-max-t", run(128, {**cfg, "parallel": 4}))
-            env = {}
-            with pc([RTX3090]), contextlib.redirect_stdout(io.StringIO()):
-                kd.with_kqp_default_env(cfg, cfg["args"], env)
-            self.assertEqual(env, self.KQP)                                            # the same start: the switches and the flag agree
+    def test_a_parallel_1_start_never_goes_through_the_batch_code(self):
+        # the engine argv has no --batch / --parallel / --slots and no --batch-mtp; the env has the KQP switches; --lookup-max-t 12 is there (parallel 1 explicit, and absent)
+        for parallel in (1, None):
+            argv, env = self.start({**cfg_cuda(), "parallel": parallel})
+            for flag in ("--batch", "--parallel", "--slots", "--batch-mtp"):
+                self.assertNotIn(flag, argv, (parallel, flag))
+            self.assertEqual(argv[argv.index("--lookup-max-t") + 1], "12", parallel)
+            self.assertEqual(env.get("STRATA_KQP_PARALLEL"), "1", parallel)
+            self.assertEqual(env.get("STRATA_KQP_CUDA"), "1", parallel)
+        cfg = dict(cfg_cuda())
+        cfg.pop("parallel")                                                              # a config with no "parallel" key at all
+        argv, env = self.start(cfg)
+        self.assertNotIn("--batch", argv)
+        self.assertNotIn("--batch-mtp", argv)
+        self.assertIn("--lookup-max-t", argv)
+        self.assertEqual(env.get("STRATA_KQP_PARALLEL"), "1")
+
+    def test_a_parallel_start_is_the_0233_path(self):
+        for n in (2, 16, 64):
+            argv, env = self.start({**cfg_cuda(), "parallel": n}, batch_mtp=False)
+            self.assertEqual(argv[argv.index("--batch") + 1], str(n), n)                 # --batch as the old path
+            self.assertNotIn("--lookup-max-t", argv, n)
+            self.assertNotIn("STRATA_KQP_PARALLEL", env, n)
+            self.assertNotIn("STRATA_KQP_CUDA", env, n)
+        argv, env = self.start({**cfg_cuda(), "parallel": 16, "env": {"STRATA_KQP_PARALLEL": "1"}}, batch_mtp=True)
+        self.assertIn("--batch-mtp", argv)                                               # the person's opt-in at parallel is honoured: --batch-mtp kept, env theirs
+        self.assertEqual(env.get("STRATA_KQP_PARALLEL"), "1")
+        self.assertNotIn("--lookup-max-t", argv)
+
+    def test_engine_args_reach_the_flag(self):
+        argv, env = self.start(cfg_cuda(parallel=1))
+        self.assertIn("--spec", argv)
+        self.assertEqual(argv[argv.index("--lookup-max-t") + 1], "12")
+        self.assertNotIn("--lookup-max-t", self.start(cfg_cuda(parallel=1), window=8)[0])
+        self.assertNotIn("--lookup-max-t", self.start({**cfg_cuda(parallel=1), "env": {"STRATA_KQP_PARALLEL": "0"}})[0])
+        self.assertEqual(self.start({**cfg_cuda(parallel=1), "env": {"STRATA_KQP_PARALLEL": "0"}})[1].get("STRATA_KQP_PARALLEL"), "0")
 
 
 if __name__ == "__main__":

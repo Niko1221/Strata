@@ -395,7 +395,7 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
                     i = len(args) - 1 - args[::-1].index(flag)
                     del args[i:i + 2]
             from serve import kqp_default
-            if had_batch_mtp and "--batch-mtp" not in args and kqp_default.parallel_on(cfg, args):   # 0.2.34 X4: with STRATA_KQP_PARALLEL (the person's, any place they set it) or the Control's own KQP default on NVIDIA (serve/kqp_default.py)
+            if had_batch_mtp and "--batch-mtp" not in args and kqp_default.batch_mtp_keep(cfg, args):   # 0.2.34 X4: parallel 2 or more with STRATA_KQP_PARALLEL (the person's, any place they set it); a single chat never goes through the batch code (serve/kqp_default.py)
                 args.append("--batch-mtp")
     loop = cfg.get(qwen4_family.LOOP_CONFIG_KEY)
     backend = cfg.get("backend") or "cuda"
