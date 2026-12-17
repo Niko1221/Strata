@@ -28,27 +28,10 @@ def done(rc, out=""):
     return subprocess.CompletedProcess(["exe", "--features"], rc, stdout=out, stderr="")
 
 
-class Features(unittest.TestCase):
-    def setUp(self):
-        K._FEATURES.clear()
-        self.addCleanup(K._FEATURES.clear)
-        self.dir = tempfile.TemporaryDirectory()
-        self.addCleanup(self.dir.cleanup)
-        self.exe = str(Path(self.dir.name) / "strata-q4-lite")
-        Path(self.exe).write_bytes(b"x")
-
-    def test_the_line_is_parsed(self):
-        self.assertEqual(K.parse_features("model x\nfeatures vision=1 mtp=1 version=0.2.28\n"), {"vision": "1", "mtp": "1", "version": "0.2.28"})
-        self.assertEqual(K.parse_features(""), {})
-        self.assertEqual(K.parse_features("usage: strata-q4-lite --model"), {})
-
-
 class StartArguments(unittest.TestCase):
     """New Control + old engine and new Control + new engine: both load; the picture flag goes only to an engine that says it reads pictures."""
 
     def setUp(self):
-        K._FEATURES.clear()
-        self.addCleanup(K._FEATURES.clear)
         patcher = mock.patch.dict(F.STRATA_BUILD_FLAG_READY, {"vision": True})       # a picture-ready engine (the Control's version gate, ENGINE_FEATURE_MIN["vision"], says yes): the start's own probe is under test here
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -72,8 +55,6 @@ class ComponentReference(unittest.TestCase):
     AttributeError was swallowed, the reference came back None, `--features` was never asked and the start went without `--vision`."""
 
     def setUp(self):
-        K._FEATURES.clear()
-        self.addCleanup(K._FEATURES.clear)
         patcher = mock.patch.dict(F.STRATA_BUILD_FLAG_READY, {"vision": True})
         patcher.start()
         self.addCleanup(patcher.stop)

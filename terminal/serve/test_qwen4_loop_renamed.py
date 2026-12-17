@@ -53,11 +53,6 @@ class LoopSurvivesARename(unittest.TestCase):
         self.loop = Path(self.td.name) / F.LOOP_FILE
         self.loop.write_bytes(b"l")
 
-    def strata(self, **more):
-        cfg = {**STRATA, F.LOOP_CONFIG_KEY: str(self.loop), **more}
-        return K.strata_engine_args(cfg, None, announce=False)
-
-
     def test_the_server_bypass_for_thinking_off_follows_the_file_too(self):
         cfg = {**STRATA, "model_name": "qwen4-35b-a3b-ultra-loop", F.LOOP_CONFIG_KEY: str(self.loop)}
         self.assertTrue(K.loop_direct_default(cfg))

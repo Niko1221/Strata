@@ -81,20 +81,16 @@ class Qwen4Dflash2PinAndOfferTests(unittest.TestCase):
     def test_offered_only_on_nvidia_sm75_plus_with_capable_engine(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            q4_new = _write_fake_q4lite_exe(root / "new_q4", with_dflash2=True)
-            q4_old = _write_fake_q4lite_exe(root / "old_q4", with_dflash2=False)
             gguf_new = _write_fake_gguf_exe(root / "new_gguf", with_qwen4_df2=True)
             gguf_old = _write_fake_gguf_exe(root / "old_gguf", with_qwen4_df2=False)
-            for p in (q4_new.parent, q4_old.parent, gguf_new.parent, gguf_old.parent):
+            for p in (gguf_new.parent, gguf_old.parent):
                 p.mkdir(parents=True, exist_ok=True)
-            q4_new = _write_fake_q4lite_exe(root / "new_q4", with_dflash2=True)
-            q4_old = _write_fake_q4lite_exe(root / "old_q4", with_dflash2=False)
             gguf_new = _write_fake_gguf_exe(root / "new_gguf", with_qwen4_df2=True)
             gguf_old = _write_fake_gguf_exe(root / "old_gguf", with_qwen4_df2=False)
 
             for arch in ("sm_75", "sm_86", "sm_89", "sm_90", "sm_120", "sm_121"):
-                sup_s = drafting.qwen4_hardware_support("cuda", [arch], "qwen4-35b-a3b-compact", engine=q4_new, strata_tier=True)
-                sup_g = drafting.qwen4_hardware_support("cuda", [arch], "qwen4-35b-a3b-ud-q4_k_xl", engine=gguf_new, strata_tier=False)
+                sup_s = drafting.qwen4_hardware_support("cuda", [arch], "qwen4-35b-a3b-compact", engine=gguf_new)
+                sup_g = drafting.qwen4_hardware_support("cuda", [arch], "qwen4-35b-a3b-ud-q4_k_xl", engine=gguf_new)
                 self.assertTrue(sup_s.can_run, arch)
                 self.assertTrue(sup_g.can_run, arch)
                 expected_level = "tested" if arch in ("sm_86", "sm_89", "sm_120") else "untested"
@@ -103,42 +99,41 @@ class Qwen4Dflash2PinAndOfferTests(unittest.TestCase):
 
             # Intel Arc SYCL is offered when the installed SYCL engine carries Qwen4 DFlash2 capability
             for arch in ("bmg-g31", "acm-g10"):
-                sup_sy_s = drafting.qwen4_hardware_support("sycl", [arch], "qwen4-35b-a3b-compact", engine=q4_new, strata_tier=True)
-                sup_sy_g = drafting.qwen4_hardware_support("sycl", [arch], "qwen4-35b-a3b-ud-q4_k_xl", engine=gguf_new, strata_tier=False)
+                sup_sy_s = drafting.qwen4_hardware_support("sycl", [arch], "qwen4-35b-a3b-compact", engine=gguf_new)
+                sup_sy_g = drafting.qwen4_hardware_support("sycl", [arch], "qwen4-35b-a3b-ud-q4_k_xl", engine=gguf_new)
                 self.assertTrue(sup_sy_s.can_run, arch)
                 self.assertTrue(sup_sy_g.can_run, arch)
-                self.assertFalse(drafting.qwen4_hardware_support("sycl", [arch], "qwen4-35b-a3b-compact", engine=q4_old, strata_tier=True).can_run, arch)
-                self.assertFalse(drafting.qwen4_hardware_support("sycl", [arch], "qwen4-35b-a3b-ud-q4_k_xl", engine=gguf_old, strata_tier=False).can_run, arch)
+                self.assertFalse(drafting.qwen4_hardware_support("sycl", [arch], "qwen4-35b-a3b-compact", engine=gguf_old).can_run, arch)
+                self.assertFalse(drafting.qwen4_hardware_support("sycl", [arch], "qwen4-35b-a3b-ud-q4_k_xl", engine=gguf_old).can_run, arch)
 
             # 0.2.33: Pascal and Volta on the CUDA 12 engine (measured, QWEN4_OLD_NVIDIA_SM): offered by name; Pascal says slower, Volta tested
             for arch, level in (("sm_60", "slower"), ("sm_61", "slower"), ("sm_70", "tested")):
-                sup_s = drafting.qwen4_hardware_support("cuda", [arch], "qwen4-35b-a3b-compact", engine=q4_new, strata_tier=True)
-                sup_g = drafting.qwen4_hardware_support("cuda", [arch], "qwen4-35b-a3b-ud-q4_k_xl", engine=gguf_new, strata_tier=False)
+                sup_s = drafting.qwen4_hardware_support("cuda", [arch], "qwen4-35b-a3b-compact", engine=gguf_new)
+                sup_g = drafting.qwen4_hardware_support("cuda", [arch], "qwen4-35b-a3b-ud-q4_k_xl", engine=gguf_new)
                 self.assertTrue(sup_s.can_run and sup_g.can_run, arch)
                 self.assertEqual((sup_s.level, sup_g.level), (level, level), arch)
 
-            # Apple silicon (Metal, MAC-DF2): offered for both Mac routes (the .strata tiers and the GGUF builds both run `strata`, strata_tier False) when the installed engine
+            # Apple silicon (Metal, MAC-DF2): offered for both Mac routes (the .strata tiers and the GGUF builds both run `strata`) when the installed engine
             # carries the Qwen4 geometry and --draft-tap markers; an engine from before that (0.1.81) is not offered it; "tested" (measured on an M5 Max)
-            for strata_tier in (False,):
-                for name in ("qwen4-35b-a3b-compact", "qwen4-35b-a3b-ud-q4_k_xl", "qwen4-35b-a3b-gsq-rco-q4_k_s"):
-                    sup_m = drafting.qwen4_hardware_support("metal", [], name, engine=gguf_new, strata_tier=strata_tier)
-                    self.assertTrue(sup_m.can_run, name)
-                    self.assertEqual(sup_m.level, "tested", name)
-                    self.assertFalse(drafting.qwen4_hardware_support("metal", [], name, engine=gguf_old, strata_tier=strata_tier).can_run, name)
+            for name in ("qwen4-35b-a3b-compact", "qwen4-35b-a3b-ud-q4_k_xl", "qwen4-35b-a3b-gsq-rco-q4_k_s"):
+                sup_m = drafting.qwen4_hardware_support("metal", [], name, engine=gguf_new)
+                self.assertTrue(sup_m.can_run, name)
+                self.assertEqual(sup_m.level, "tested", name)
+                self.assertFalse(drafting.qwen4_hardware_support("metal", [], name, engine=gguf_old).can_run, name)
             empty = root / "no_components"
             for build in ("Compact", "Balanced", "Ultra", "UD-Q4_K_XL", "GSQ-RCO-Q4_K_S"):
                 self.assertTrue(qwen4_family.dflash2_ready(build, "metal", [], empty), build)
 
             # Older NVIDIA (Maxwell sm_52, Volta's Xavier sm_72) and AMD archs of no DFlash2 class (QWEN4_HIP_DF2_CLASSES, test_amd_one_0233) are never offered
             for be, arch in (("cuda", "sm_52"), ("cuda", "sm_72"), ("hip", "gfx906"), ("hip", "gfx90a")):
-                self.assertFalse(drafting.qwen4_hardware_support(be, [arch], "qwen4-35b-a3b-compact", engine=q4_new, strata_tier=True).can_run, (be, arch))
-                self.assertFalse(drafting.qwen4_hardware_support(be, [arch], "qwen4-35b-a3b-ud-q4_k_xl", engine=gguf_new, strata_tier=False).can_run, (be, arch))
+                self.assertFalse(drafting.qwen4_hardware_support(be, [arch], "qwen4-35b-a3b-compact", engine=gguf_new).can_run, (be, arch))
+                self.assertFalse(drafting.qwen4_hardware_support(be, [arch], "qwen4-35b-a3b-ud-q4_k_xl", engine=gguf_new).can_run, (be, arch))
                 self.assertFalse(qwen4_family.dflash2_ready("Compact", be, [arch]), (be, arch))
                 self.assertFalse(qwen4_family.dflash2_ready("UD-Q4_K_XL", be, [arch]), (be, arch))
 
             # Capable hardware with older binaries lacking Qwen4 DFlash2 capability -> not offered
-            self.assertFalse(drafting.qwen4_hardware_support("cuda", ["sm_120"], "qwen4-35b-a3b-compact", engine=q4_old, strata_tier=True).can_run)
-            self.assertFalse(drafting.qwen4_hardware_support("cuda", ["sm_120"], "qwen4-35b-a3b-ud-q4_k_xl", engine=gguf_old, strata_tier=False).can_run)
+            self.assertFalse(drafting.qwen4_hardware_support("cuda", ["sm_120"], "qwen4-35b-a3b-compact", engine=gguf_old).can_run)
+            self.assertFalse(drafting.qwen4_hardware_support("cuda", ["sm_120"], "qwen4-35b-a3b-ud-q4_k_xl", engine=gguf_old).can_run)
 
 
 class Qwen4Dflash2FetchTests(unittest.TestCase):

@@ -44,26 +44,8 @@ def mac_argvs() -> dict:
                         rec["extra"] = qwen4_kind.extra_args(dict(cfg), list(cfg["args"]), announce=False)
                     except Exception as e:                       # noqa: BLE001 - recorded, so a change in what it does shows up
                         rec["extra"] = f"{type(e).__name__}"
-                    try:
-                        rec["serve"] = qwen4_kind.strata_engine_args(dict(cfg), announce=False)
-                    except Exception as e:                       # noqa: BLE001
-                        rec["serve"] = f"{type(e).__name__}"
                     out[key] = rec
     return out
-
-
-def start(build, gib, *, engine_new=True, backend="cuda", mine=(), vision=True, mtp=False, ctx=131072, kv="int8", unified=False):
-    """The engine argv of a start of the standalone host with the picture reader asked for (pictures_ok forced: the engine answers vision=1)."""
-    setup = qwen4_family.engine_args(f"/m/Qwen4-35B-A3B-{build}.strata", ple="/m/ple.gguf", ctx=ctx, device=0, backend=backend)
-    args = list(setup) + (["--vision", "/m/Qwen4-35B-A3B-Vision.strata"] if vision else []) + list(mine)
-    cfg = {"model_name": qwen4_family.model_key(build), "backend": backend, "args": args}
-    with mock.patch.object(qwen4_family, "engine_has", lambda feature, components=None: engine_new), \
-            mock.patch.object(qwen4_family, "card_vram_gib", lambda device=None, models=None: gib), \
-            mock.patch.object(qwen4_family, "card_is_unified", lambda device=None: unified), \
-            mock.patch.object(qwen4_family, "vision_ready", lambda build=None, backend=None: True), \
-            mock.patch.object(qwen4_kind, "engine_reads_pictures", lambda exe=None, cfg=None: True), \
-            mock.patch.object(qwen4_family, "vram_reserve_args", lambda *a, **k: []):
-        return qwen4_kind.strata_engine_args(cfg, announce=False)
 
 
 def value(args, flag):

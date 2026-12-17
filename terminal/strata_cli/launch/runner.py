@@ -2711,7 +2711,7 @@ class Runner:
             got = drafting_fetch.ensure_for(want["data_dir"], model_name=want["model_name"], backend=want["backend"], progress=show, cancel=self.cancel, throttle=True,
                                             archs=want["archs"], **sig)
             ready_now = (
-                drafting.qwen4_pack_ready(want["data_dir"], strata_tier=drafting.is_qwen4_strata_tier(want["model_name"], backend=want["backend"]))
+                drafting.qwen4_pack_ready(want["data_dir"])
                 if q4_df2 else drafting.drafter_ready(want["data_dir"], want["model_name"], want["backend"])
             )
             if ready_now:

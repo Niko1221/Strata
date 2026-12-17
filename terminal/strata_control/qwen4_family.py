@@ -1211,7 +1211,7 @@ def dflash2_ready(build, backend=None, archs=None, components=None) -> bool:
         cand = ec.program_path(have[-1].exe, program)
         if not cand.is_file():
             return False
-        return drafting.engine_reads_qwen4_dflash2(cand, strata_tier=(program == STRATA_PROGRAM))
+        return drafting.engine_reads_qwen4_dflash2(cand)
     except Exception:                                        # noqa: BLE001
         return True
 

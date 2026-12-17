@@ -388,12 +388,6 @@ class WddmReserve(unittest.TestCase):
     CFG = {"exe": "component:strata-q4-lite", "arch": "qwen4exp_q4_lite", "model_name": "qwen4-35b-a3b-compact", "backend": "cuda",
            "args": ["--model", "C:/m/Qwen4-35B-A3B-Compact.strata", "--ple-gguf", "C:/m/Qwen4-35B-A3B-PLE-Q4.gguf", "--max-ctx", "32768"]}
 
-    def start(self, cfg=None, *, windows, models):
-        real = F.wddm_card                                                    # the real rule, with this computer's OS and cards stood in
-        with mock.patch.object(F, "wddm_card", side_effect=lambda device=None, **kw: real(device, windows=windows, models=models)):
-            return K.strata_engine_args(cfg or self.CFG, None, announce=False)
-
-
     def test_a_mac_and_amd_keep_the_default(self):
         self.assertEqual(F.vram_reserve_args("metal", None, windows=True, models=["WDDM"]), [])
         self.assertEqual(F.vram_reserve_args("hip", None, windows=True, models=["WDDM"]), [])
@@ -417,12 +411,6 @@ class AutoIsThePlanAtTheStart(unittest.TestCase):
         for p in (mock.patch.object(F, "wddm_card", return_value=False), mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY)):
             p.start()
             self.addCleanup(p.stop)
-
-    def start(self, cfg, card_mib, announce=False):
-        with mock.patch.object(K, "_card_mib", return_value=card_mib), mock.patch("builtins.print") as pr:
-            args = K.strata_engine_args(cfg, None, announce=announce)
-        return args, " ".join(str(c) for c in pr.call_args_list)
-
 
     def test_nvidia_ultra_that_spills_is_plain_and_other_backends_are_untouched(self):
         from strata_control import drafting

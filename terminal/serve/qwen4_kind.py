@@ -52,47 +52,6 @@ def parse_info(text: str) -> dict:
     return {}
 
 
-NO_IMAGES_REPLY = ("this Qwen4-35B-A3B engine does not read images; send the text of the picture, or update Strata (an engine that reads images says images=1 at its start)")
-_FEATURES: dict = {}
-
-
-def parse_features(text: str) -> dict:
-    """The `key=value` words of the engine's `--features` line (`features vision=1 mtp=1 ...`); {} when there is none."""
-    for line in str(text or "").splitlines():
-        if line.startswith("features "):
-            return dict(p.split("=", 1) for p in line.split()[1:] if "=" in p)
-    return {}
-
-
-def features(exe: str | None, cfg: dict | None = None, timeout: float = 15.0) -> dict | None:
-    """What the standalone engine says it can do: `exe --features` (no model, no card).  None when it cannot be asked: an engine older than the question exits 2 (unknown option) and a failure
-    of any kind is the same answer, so the caller starts without the feature and never refuses a load.  Asked once per program file."""
-    import subprocess
-    if not exe or not Path(str(exe)).is_file():
-        return None
-    try:
-        st = Path(str(exe)).stat()
-        key = (str(exe), st.st_mtime_ns, st.st_size)
-    except OSError:
-        return None
-    if key in _FEATURES:
-        return _FEATURES[key]
-    from strata_control.childenv import quiet_crash_env
-    env = quiet_crash_env(dict(os.environ))
-    dirs = [d for d in ((cfg or {}).get("lib_dirs") or []) if Path(d).is_dir()]
-    if dirs:
-        var = "PATH" if os.name == "nt" else ("DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH")
-        env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
-    try:
-        done = subprocess.run([str(exe), "--features"], capture_output=True, text=True, errors="replace", timeout=timeout, env=env, cwd=str(Path(str(exe)).parent))
-        found = parse_features(done.stdout) if done.returncode == 0 else None
-    except (OSError, subprocess.SubprocessError):
-        found = None
-    _FEATURES[key] = found or None
-    return _FEATURES[key]
-
-
-
 def _resolve_exe_path(exe: str | None, cfg: dict | None = None) -> str | None:
     cand = exe or (cfg or {}).get("exe")
     if not cand:

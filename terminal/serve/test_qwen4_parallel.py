@@ -14,7 +14,7 @@ TERMINAL = Path(__file__).resolve().parents[1]
 if str(TERMINAL) not in sys.path:
     sys.path.insert(0, str(TERMINAL))
 
-from serve import qwen4_kind, server  # noqa: E402
+from serve import server  # noqa: E402
 from strata_control import qwen4_family as F  # noqa: E402
 from strata_control import qwen4_fit as T  # noqa: E402
 
@@ -145,11 +145,6 @@ class Serve(unittest.TestCase):
         patcher = mock.patch.object(F, "card_vram_gib", return_value=None)         # this computer's card is not the test's: an unknown card is one request (the default tests set their own)
         patcher.start()
         self.addCleanup(patcher.stop)
-
-    def args(self, cfg):
-        with mock.patch("builtins.print"):
-            return qwen4_kind.strata_engine_args(cfg, EXE, announce=True)          # the q4-lite start of a saved config (server.engine_args refuses it since 0.2.34)
-
 
     def test_the_gguf_build_never_gets_parallel(self):
         gguf = {**CFG, "model_name": "qwen4-35b-a3b-ud-q4_k_xl", "args": ["--native", "C:/m/trunk40.gguf", "--ple-gguf", "C:/m/shard2.gguf"], "parallel": 4}
