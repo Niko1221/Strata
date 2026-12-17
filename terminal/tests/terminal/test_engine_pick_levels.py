@@ -1,5 +1,5 @@
 """QA0234 (owner decision 2026-12-17): the "built for it, not run with this model yet" line of setup step 2 was stale on cards this release ran Qwen4 on. A row is "tested" where QA0234 has direct
-Qwen4 evidence (the lane and file are in the comment above each row of qwen4_fit.ENGINE_PICK): RTX 30 (3090 / 3060), RTX 40 (4090), RTX 50 (5070 / 5070 Ti), RDNA 2 (RX 6700 XT), RDNA 3 (RX 7900 XT), RDNA 4 (R9700), Metal (M5 Max), plus the
+Qwen4 evidence (the lane and file are in the comment above each row of qwen4_fit.ENGINE_PICK): RTX 30 (3090), RTX 40 (4090), RTX 50 (5070 / 5070 Ti), RDNA 2 (RX 6700 XT), RDNA 3 (RX 7900 XT), RDNA 4 (R9700), Metal (M5 Max), plus the
 rows that were already tested (Strix Halo, Strix Point, Intel). Turing and Hopper stay "compiled"; Pascal and Volta stay "experimental". One assertion per row pins the words.
 
     python -m pytest tests/terminal/test_engine_pick_levels.py
