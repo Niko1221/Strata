@@ -3978,20 +3978,26 @@ class Runner:
             return base_path
         self.emit("model", qwen4_mtp_repair.repair_line(cfg), None)
         self._qwen4_mtp_repair = True
+        got = base_path
         try:
-            got = self.ensure_model()
-        except Cancelled:
-            raise
-        except LaunchError:                                  # the layer could not be had: the start goes on without it and says so
-            self.emit("model", qwen4_mtp_repair.FAILED_LINE, None, level="warn")
-            return base_path
+            # QA0234 LNX-11 (a fresh install, first start): the first repair pass left the layer out although its file was on the disk, and the NEXT launch's pass built it in seconds. The sidecar file is
+            # there after the first pass; a second pass converts it. So one more pass before the start goes on without drafting (the owner's rule: the first start of a model has its drafter).
+            for attempt in range(2):
+                try:
+                    got = self.ensure_model()
+                except Cancelled:
+                    raise
+                except LaunchError:                          # the layer could not be had: the start goes on without it and says so
+                    self.emit("model", qwen4_mtp_repair.FAILED_LINE, None, level="warn")
+                    return base_path
+                try:
+                    if qwen4_mtp_repair.layer_present(read_config(got)):
+                        return got
+                except Exception:                            # noqa: BLE001
+                    break
         finally:
             self._qwen4_mtp_repair = False
-        try:
-            if not qwen4_mtp_repair.layer_present(read_config(got)):
-                self.emit("model", qwen4_mtp_repair.FAILED_LINE, None, level="warn")
-        except Exception:                                    # noqa: BLE001
-            pass
+        self.emit("model", qwen4_mtp_repair.FAILED_LINE, None, level="warn")
         return got
 
     def note_setup_lines(self, lines: list[str]) -> None:

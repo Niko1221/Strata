@@ -13230,7 +13230,17 @@ def qwen4_optional(a, name: str, folder: Path, own: bool, model: Path | None, ex
     warning) when it is nowhere and cannot be fetched: a missing optional file never stops the install."""
     found = qwen4_family.find_file(name, model, [folder, *extra_dirs])
     if found is not None and (own or qwen4_have(a, found)):
-        return found
+        if own:
+            return found
+        # Strata's own copy: the pinned size is not enough, the SHA-256 is checked once (a finish mark that holds it makes this free). A damaged copy (QA0234 QA34-MAC-05: Vision.strata with one byte
+        # changed, its mark gone, installed in 6 s and was converted) is deleted by verify_sha256 and downloaded again below.
+        try:
+            with fail_carries_on():
+                qwen4_verify(found, name, False)
+            return found
+        except SystemExit:
+            if found.exists():                               # verify_sha256 deletes a wrong file; if it could not, it is not used
+                return None
     if own:
         warn(f"{name} is not beside your file: going on without {what or name} (put it in {folder} to use it)")
         return None
