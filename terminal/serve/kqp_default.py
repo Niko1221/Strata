@@ -301,6 +301,72 @@ def with_kqp_default_env(cfg: dict, args, env: dict, *, announce: bool = True, *
     return env
 
 
+# ---- --lookup-max-t 12 for a single chat on a wide-window CUDA package (pending the owner's decision; its own commit) ----
+#: The engine's default of --lookup-max-t is 12 only in the 8-row build (generate.cpp, engine/include/strata/core/lookup_default.hpp: narrow_window = kVerifyMaxT == kVerifyNarrowT).
+#: A W=128 package therefore ran single chats with 5-row windows (RTX 5070: 107 against 161 tok/s with KQP off).  The Control passes the 12 itself there, with the same other conditions
+#: as the header: serve, one card, no layer split, no --batch above 1, no DFlash2, no --lookup-chain, --suffix-draft above 0 (the engine's own default is 3), --spec 2 or more.
+LOOKUP_FLAG = "--lookup-max-t"
+LOOKUP_VALUE = "12"
+LOOKUP_ENV = "STRATA_LOOKUP_MAX_T"
+#: also pass the 12 when the KQP switches are in force for the start (the Control's default, or the person's STRATA_KQP_PARALLEL / STRATA_KQP_CUDA)?  Set once the KQP-on arm is measured.
+LOOKUP12_WITH_KQP = False
+LOOKUP_NOTE = "this single-chat start runs lookup windows of up to 12 tokens ({flag} {value}, the 8-row build's default) on the wide-window engine package; set STRATA_LOOKUP_MAX_T=0 in the run config's env (or the environment) to turn it off"
+
+
+def _flag_value(args, name):
+    a = [str(x) for x in args or []]
+    return a[a.index(name) + 1] if name in a[:-1] else None
+
+
+def kqp_in_force(cfg: dict | None, args=None, env: dict | None = None) -> bool:
+    """A KQP switch is in force for this start: the person's STRATA_KQP_PARALLEL / STRATA_KQP_CUDA (not 0), or the Control's own default (parallel_on)."""
+    have = effective_env(cfg, env)
+    for name in ("STRATA_KQP_PARALLEL", "STRATA_KQP_CUDA", "STRATA_KQP_CUDA_EXACT"):
+        if str(have.get(name, "") or "").strip() not in ("", "0"):
+            return True
+    return parallel_on(cfg, args, have)
+
+
+def lookup_args(cfg: dict | None, args, env: dict | None = None, *, window=_READ, announce: bool = True) -> list:
+    """["--lookup-max-t", "12"] for this Qwen4 start, or [].  All of these hold: backend cuda; the package's BUILD.json verify_max_t above 8 (an X2 package has none); a single chat (no --batch / --parallel / --slots
+    above 1, "parallel" 1 or unset); one card, no layer split, no --peer-device, no DFlash2, no --lookup-chain; --suffix-draft above 0 (absent: the engine's 3) and --spec 2 or more in the arguments; the person gave
+    no --lookup-max-t and STRATA_LOOKUP_MAX_T does not start with 0; and, unless LOOKUP12_WITH_KQP, no KQP switch is in force.  Never raises."""
+    try:
+        cfg = cfg or {}
+        a = [str(x) for x in (args if args is not None else cfg.get("args") or [])]
+        from serve import qwen4_kind
+        if not qwen4_kind.is_qwen4(cfg) or str(cfg.get("backend") or "cuda").strip().lower() != "cuda":
+            return []
+        if LOOKUP_FLAG in a or LOOKUP_FLAG in [str(x) for x in cfg.get("user_args") or []]:
+            return []
+        have = effective_env(cfg, env)
+        if str(have.get(LOOKUP_ENV, "") or "").startswith("0"):
+            return []
+        t = verify_max_t(cfg.get("exe"), cfg) if window is _READ else window
+        if t is None or t <= 8:
+            return []
+        if requested_parallel(cfg, a) > 1 or len(_named_cards(cfg)) > 1 or cfg.get("layer_split") or "--layer-split" in a or "--peer-device" in a:
+            return []
+        if _flag_value(a, "--draft") == "dflash2":
+            return []
+        chain = _flag_value(a, "--lookup-chain")
+        if chain is not None and str(chain).lstrip("-").isdigit() and int(chain) > 0:
+            return []
+        suffix = _flag_value(a, "--suffix-draft")
+        if suffix is not None and not (str(suffix).isdigit() and int(suffix) > 0):
+            return []
+        spec = _flag_value(a, "--spec")
+        if spec is None or not str(spec).isdigit() or int(spec) < 2:
+            return []
+        if not LOOKUP12_WITH_KQP and kqp_in_force(cfg, a, have):
+            return []
+        if announce:
+            print(f"[strata] Qwen4-35B-A3B: {LOOKUP_NOTE.format(flag=LOOKUP_FLAG, value=LOOKUP_VALUE)}", flush=True)
+        return [LOOKUP_FLAG, LOOKUP_VALUE]
+    except Exception:                                    # noqa: BLE001 - nothing can be read: nothing changes
+        return []
+
+
 def capped_batch(cfg: dict, args, n: int, *, env: dict | None = None, **given) -> tuple[int, int, str]:
     """(cap, batch, line) for "parallel" n on a start the Control's own KQP default is in force for: cap = the most requests together (slot_cap), batch = what --batch gets, line = the one
     sentence that says it is fewer than asked ("" when n fits).  (0, n, "") when the default is not in force (the person's switch, no switch, another card): the caller keeps its own rule."""

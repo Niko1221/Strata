@@ -44680,9 +44680,9 @@
    "since": "v0.2.16",
    "last_commit": "4058aa782b",
    "last_date": "2026-11-17",
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "program",
-   "note": "[auto] documented for users (docs/DETAILS.md:1091)",
+   "note": "The engine's default of --lookup-max-t is 12 in the 8-row build for a single serve chat (suffix draft on, --spec 2 or more); STRATA_LOOKUP_MAX_T=0 turns it off. 0.2.34 X4 (pending the owner's decision): a wide-window CUDA package (BUILD.json verify_max_t above 8) has no such engine default (5-row windows: RTX 5070 107 against 161 tok/s), so for a Qwen4 single-chat start with the same conditions the Control passes --lookup-max-t 12 itself (serve/kqp_default.py lookup_args), unless the person gave --lookup-max-t or STRATA_LOOKUP_MAX_T=0, and, while LOOKUP12_WITH_KQP is False, unless a KQP switch is in force. [auto] documented for users (docs/DETAILS.md:1091)",
    "retire_after": "",
    "retired_in": ""
   },

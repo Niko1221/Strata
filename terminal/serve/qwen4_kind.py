@@ -419,6 +419,8 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
                 args += pair
         if announce:
             print(f"[strata] Qwen4-35B-A3B: {qwen4_family.LOOP_WORDS}", flush=True)
+    from serve import kqp_default
+    args = args + kqp_default.lookup_args(cfg, args, announce=announce)       # a single chat on a wide-window (W>8) CUDA package gets the 8-row build's --lookup-max-t 12 (serve/kqp_default.py)
     return with_windows_vram_rule(cfg, args, announce=announce)
 
 

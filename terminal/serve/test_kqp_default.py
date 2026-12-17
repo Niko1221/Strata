@@ -418,5 +418,94 @@ class TestBatchMtpKeep(CleanEnv):
         self.assertNotIn("--batch-mtp", got)
 
 
+class TestLookup12(CleanEnv):
+    """--lookup-max-t 12 for a single chat on a wide-window CUDA package (the 8-row build's engine default; pending the owner's decision)."""
+    ARGS = ["--kv", "int8", "--spec", "2"]
+
+    def look(self, cfg=None, args=None, env=None, window=128, cards=(RTX3090,), kqp_window=None):
+        cfg = cfg if cfg is not None else cfg_cuda(parallel=1)
+        args = list(self.ARGS if args is None else args)
+        with pc(list(cards), 128 if kqp_window is None else kqp_window), contextlib.redirect_stdout(io.StringIO()):
+            return kd.lookup_args(cfg, args, {} if env is None else env, window=window, announce=False)
+
+    def test_on_with_every_condition(self):
+        with mock.patch.object(kd, "LOOKUP12_WITH_KQP", True):
+            self.assertEqual(self.look(), ["--lookup-max-t", "12"])
+            self.assertEqual(self.look(cfg=cfg_cuda(parallel=None)), ["--lookup-max-t", "12"])
+            self.assertEqual(self.look(args=self.ARGS + ["--suffix-draft", "3"]), ["--lookup-max-t", "12"])
+            self.assertEqual(self.look(args=["--spec", "4", "--batch", "1"]), ["--lookup-max-t", "12"])
+            self.assertEqual(self.look(window=16), ["--lookup-max-t", "12"])
+
+    def test_off_for_each_condition(self):
+        with mock.patch.object(kd, "LOOKUP12_WITH_KQP", True):
+            self.assertEqual(self.look(window=8), [])                                  # an X2 / default build
+            self.assertEqual(self.look(window=None), [])                               # no key
+            for bad in (self.ARGS + ["--batch", "2"], self.ARGS + ["--parallel", "4"], self.ARGS + ["--slots", "8"], self.ARGS + ["--layer-split", "20"],
+                        self.ARGS + ["--peer-device", "1"], self.ARGS + ["--draft", "dflash2"], self.ARGS + ["--lookup-chain", "2"],
+                        self.ARGS + ["--suffix-draft", "0"], ["--kv", "int8"], ["--spec", "1"], ["--spec", "x"]):
+                self.assertEqual(self.look(args=bad), [], bad)
+            self.assertEqual(self.look(cfg=cfg_cuda(parallel=8)), [])
+            self.assertEqual(self.look(cfg=cfg_cuda(parallel=1, gpu=[0, 1])), [])
+            self.assertEqual(self.look(cfg=cfg_cuda(parallel=1, layer_split="auto")), [])
+            self.assertEqual(self.look(args=self.ARGS + ["--lookup-chain", "0"]), ["--lookup-max-t", "12"])
+
+    def test_other_backends_and_models_get_nothing(self):
+        with mock.patch.object(kd, "LOOKUP12_WITH_KQP", True):
+            for backend in ("sycl", "hip", "metal", "cpu"):
+                self.assertEqual(self.look(cfg=cfg_for(backend, parallel=1)), [], backend)
+            self.assertEqual(self.look(cfg={**cfg_cuda(parallel=1), "arch": "other", "exe": "strata", "model_name": "qwen3-8b"}), [])
+
+    def test_the_persons_choice_wins(self):
+        with mock.patch.object(kd, "LOOKUP12_WITH_KQP", True):
+            self.assertEqual(self.look(args=self.ARGS + ["--lookup-max-t", "0"]), [])
+            self.assertEqual(self.look(args=self.ARGS + ["--lookup-max-t", "6"]), [])
+            self.assertEqual(self.look(cfg=cfg_cuda(parallel=1, user_args=["--lookup-max-t", "8"])), [])
+            self.assertEqual(self.look(env={"STRATA_LOOKUP_MAX_T": "0"}), [])
+            self.assertEqual(self.look(env={"STRATA_LOOKUP_MAX_T": "12"}), ["--lookup-max-t", "12"])
+            self.assertEqual(self.look(cfg=cfg_cuda(parallel=1, env={"STRATA_LOOKUP_MAX_T": "0"}), env=None), [])
+
+    def test_the_kqp_constant_false(self):
+        with mock.patch.object(kd, "LOOKUP12_WITH_KQP", False):
+            self.assertEqual(self.look(kqp_window=128), [])                            # the Control's KQP default is on for this start
+            self.assertEqual(self.look(kqp_window=8), ["--lookup-max-t", "12"])        # the KQP default is not in force (decide() sees a W=8 package here)
+            self.assertEqual(self.look(env={"STRATA_KQP_PARALLEL": "1"}, kqp_window=8), [])
+            self.assertEqual(self.look(env={"STRATA_KQP_CUDA": "1"}, kqp_window=8), [])
+            self.assertEqual(self.look(env={"STRATA_KQP_PARALLEL": "0"}, kqp_window=8), ["--lookup-max-t", "12"])
+            self.assertEqual(self.look(cards=(), kqp_window=128), ["--lookup-max-t", "12"])   # no measured card: no KQP default, so no conflict
+
+    def test_the_kqp_constant_true(self):
+        with mock.patch.object(kd, "LOOKUP12_WITH_KQP", True):
+            self.assertEqual(self.look(kqp_window=128), ["--lookup-max-t", "12"])
+            self.assertEqual(self.look(env={"STRATA_KQP_PARALLEL": "1"}), ["--lookup-max-t", "12"])
+            self.assertEqual(self.look(env={"STRATA_KQP_CUDA": "1"}), ["--lookup-max-t", "12"])
+
+    def test_the_default_of_the_constant(self):
+        self.assertIs(kd.LOOKUP12_WITH_KQP, False)
+
+    def test_engine_args_reach_the_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mtp_dir = Path(tmp) / "mtp-rt-blk40"
+            mtp_dir.mkdir()
+            for name in ("experts.bin", "dense.bin"):
+                (mtp_dir / name).write_bytes(b"ok")
+            (mtp_dir / "index.txt").write_text("ok", encoding="utf-8")
+            cfg = {**cfg_cuda(parallel=1), "drafting": "off", qwen4_family.MTP_CONFIG_KEY: str(mtp_dir), qwen4_family.MTP_MODE_KEY: "auto", qwen4_family.MTP_SPEC_CONFIG_KEY: 3,
+                   "args": ["--pack", tmp, "--native", "trunk40-GSQ-RCO-Q4_K_S.gguf", "--kv", "int8", "--max-context", "131072"]}
+            real = kd.lookup_args
+
+            def run(window, with_kqp):
+                def fake(c, a, env=None, **kw):
+                    return real(c, a, env, window=window, **kw)
+                with mock.patch.object(kd, "LOOKUP12_WITH_KQP", with_kqp), mock.patch.object(kd, "lookup_args", fake), pc([RTX3090], 128), \
+                        mock.patch("serve.qwen4_kind.probe", return_value=None), mock.patch("strata_control.qwen4_family.mtp_files_missing", return_value=False), \
+                        mock.patch("serve.server.drafting_vram_mib", return_value=96 * 1024), contextlib.redirect_stdout(io.StringIO()):
+                    return server.engine_args(cfg, announce=False)
+            got = run(128, True)
+            self.assertIn("--spec", got)
+            self.assertEqual(got[got.index("--lookup-max-t") + 1], "12")
+            self.assertNotIn("--lookup-max-t", run(8, True))
+            self.assertNotIn("--lookup-max-t", run(128, False))                      # the Control's KQP default is in force (cards: 3090, W=128)
+
+
 if __name__ == "__main__":
     unittest.main()
