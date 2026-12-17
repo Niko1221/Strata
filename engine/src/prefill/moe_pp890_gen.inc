@@ -85,7 +85,7 @@ struct Cfg {
     static_assert(NBUF == 1 || NBUF == 2, "buffers");
 };
 
-// DIAG (microbench only): 1 = no weight decode (the matrix products read whatever the weight tile holds), 2 = no matrix products
+// DIAG (microbench only): 1 = no weight decode (the matrix products read whatever the weight tile holds), 2 = no matrix products, 3 = no activation loads, 4 = no epilogue
 template <class C, class Dec, bool GU, bool D16, int DIAG = 0>
 __global__ void __launch_bounds__(C::NT) gen_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _Float16* __restrict__ act,
                                                           const int32_t* __restrict__ src, _Float16* __restrict__ out, float* __restrict__ dm) {
@@ -161,7 +161,7 @@ __global__ void __launch_bounds__(C::NT) gen_kernel(const Batch b, const NativeG
 #pragma unroll
             for (int i = 0; i < C::UPT; ++i) raw[i] = Dec::load(wrow[i] + (s / SUBS_PER_BLOCK) * Dec::BS, ibase + usub[i]);
 #pragma unroll
-            for (int i = 0; i < C::BPT; ++i) bv[i] = bsrc[i][(size_t) s * (BK / 8)];
+            for (int i = 0; i < C::BPT; ++i) { if constexpr (DIAG == 3) bv[i] = make_uint4(0u, 0u, 0u, 0u); else bv[i] = bsrc[i][(size_t) s * (BK / 8)]; }
         };
         auto commit = [&](int buf) {
             _Float16* wt = smem + buf * C::TILE_HALVES;
@@ -241,6 +241,15 @@ __global__ void __launch_bounds__(C::NT) gen_kernel(const Batch b, const NativeG
             }
         }
         if (!on) continue;
+        if constexpr (DIAG == 4) {   // no epilogue: keep the products alive with one conditional store
+            float sdiag = 0.f;
+#pragma unroll
+            for (int mt = 0; mt < C::TM; ++mt)
+#pragma unroll
+                for (int nt = 0; nt < C::TN; ++nt) sdiag += acc[mt][nt][0] + acc[mt][nt][7];
+            if (sdiag == 12345.678f) out[0] = (_Float16) sdiag;
+            continue;
+        }
         if constexpr (GU) {
 #pragma unroll
             for (int mt = 0; mt < C::TM; ++mt)

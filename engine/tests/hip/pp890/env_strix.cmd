@@ -6,7 +6,7 @@ set R=%TK%\rocm-venv\Lib\site-packages\_rocm_sdk_devel
 set S=C:\strata-lanes\pp890-moe\src
 set OUT=C:\strata-lanes\pp890-moe\out
 set ARCH=gfx1151
-set EXTRA_DEFS=
+set EXTRA_DEFS=-DSTRATA_HIP_GFX1150=1 -DPP890_ALLOW_GFX1151=1
 set V=%TK%\msvc\VC\Tools\MSVC\14.44.35207
 set K=%TK%\msvc\WinKits\10
 set KV=10.0.26100.0

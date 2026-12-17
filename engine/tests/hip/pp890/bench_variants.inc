@@ -39,7 +39,12 @@ std::vector<Variant> all_variants() {
     v.push_back(make_var<pp890::Cfg<2, 2, 4, 4, 64, 1>>("g 4w(2x2) wave 64x64 BK64 1buf"));
     v.push_back(make_var<pp890::Cfg<4, 1, 2, 4, 32, 2>>("g 4w(4x1) wave 32x64, tokens 64, BK32 2buf"));
     v.push_back(make_var<pp890::Cfg<4, 1, 2, 4, 64, 1>>("g 4w(4x1) wave 32x64, tokens 64, BK64 1buf"));
+    v.push_back(make_var<pp890::Cfg<8, 2, 2, 4, 64, 1>>("g 16w(8x2) wave 32x64, 256 wrows x 128 tok BK64 1buf"));
+    v.push_back(make_var<pp890::Cfg<8, 2, 2, 4, 32, 1>>("g 16w(8x2) wave 32x64, 256 wrows x 128 tok BK32 1buf"));
+    v.push_back(make_var<pp890::Cfg<4, 4, 2, 4, 64, 1>>("g 16w(4x4) wave 32x64, 128 wrows x 256 tok BK64 1buf"));
     v.push_back(make_var<pp890::Cfg<4, 2, 2, 4, 32, 2>, 1>("DIAG no-decode  8w(4x2) 32x64 BK32 2buf"));
     v.push_back(make_var<pp890::Cfg<4, 2, 2, 4, 32, 2>, 2>("DIAG no-wmma    8w(4x2) 32x64 BK32 2buf"));
+    v.push_back(make_var<pp890::Cfg<4, 2, 2, 4, 32, 2>, 3>("DIAG no-actload 8w(4x2) 32x64 BK32 2buf"));
+    v.push_back(make_var<pp890::Cfg<4, 2, 2, 4, 32, 2>, 4>("DIAG no-epilog  8w(4x2) 32x64 BK32 2buf"));
     return v;
 }

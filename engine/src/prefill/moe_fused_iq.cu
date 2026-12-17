@@ -3157,6 +3157,9 @@ const DevInfo& dev_info() {
 #if defined(STRATA_HIP_GFX1150)
         d.g1151 = d.g1151 || (props && strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1150"));   // Strix Point: the gfx1151 prompt-expert paths
         d.g1150 = props && strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1150");
+#if defined(PP890_ALLOW_GFX1151)   // (only the microbench's objects on a Strix Halo: correctness runs of this path off the 890M; no engine build defines it)
+        d.g1150 = d.g1150 || (props && strata::kernels::gfx_arch_is_gfx1151(prop.gcnArchName));
+#endif
 #endif
         d.g11_wmma = props && strata::kernels::gfx_arch_is_gfx11_wmma(prop.gcnArchName);
         d.g11 = props && strata::kernels::gfx_arch_is_discrete_rdna3(prop.gcnArchName);
@@ -4344,17 +4347,18 @@ __attribute__((noinline)) static void hip_launch_h11p(unsigned grid, const Batch
     native_h11p_kernel<T, GU, DM16><<<grid, NW_THREADS, 0, s>>>(b, g, tb, act, src, out, dm);
 }
 #if defined(STRATA_HIP_GFX1150) && !defined(STRATA_FUSED_GEO_N_EMBD)
-using Pp890Cfg = pp890::Cfg<4, 2, 2, 4, 32, 2>;   // the tile shape the microbench picked (phaseA-tests/pp890/moe.md)
+struct Pp890Cfg { static constexpr int TPI = 2, BMr = 128, NT = pp890::THREADS; };   // iq3s_kernel: 128 weight rows x 128 routed rows, BK 64 (the best shape of the microbench: phaseA-tests/pp890/moe.md)
 template <class C, bool GU, bool D16>
 __attribute__((noinline)) static void hip_launch_pp890(unsigned grid, const Batch& b, const NativeGeom& g,
         const Tables& tb, const _Float16* act, const int32_t* src, _Float16* out, float* dm, cudaStream_t s) {
-    pp890::gen_kernel<C, pp890::Iq3sDec, GU, D16><<<grid, C::NT, 0, s>>>(b, g, tb, act, src, out, dm);
+    pp890::iq3s_kernel<GU, D16><<<grid, C::NT, 0, s>>>(b, g, tb, act, src, out, dm);
 }
 template <class C, bool GU, bool D16>
 static int pp890_blocks() {
     static const int v = [] {
         int o = 0;
-        if (hipOccupancyMaxActiveBlocksPerMultiprocessor(&o, pp890::gen_kernel<C, pp890::Iq3sDec, GU, D16, 0>, C::NT, 0) != hipSuccess || o < 1) { (void) hipGetLastError(); o = 1; }
+        if (hipOccupancyMaxActiveBlocksPerMultiprocessor(&o, pp890::iq3s_kernel<GU, D16>, C::NT, 0) != hipSuccess || o < 1) { (void) hipGetLastError(); o = 1; }
+        if (const char* e = std::getenv("STRATA_PP890_GPW")) { const int n = std::atoi(e); if (n >= 1 && n <= 8) o = n; }   // (tuning: blocks per WGP of the persistent grid)
         return o;
     }();
     return v;
@@ -4400,7 +4404,12 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                         || (d.w12 && r9700_fused_moe_on()) || (d.w12 && kqp_r9700_pf_on()) || (d.g1151 && kqp_strix_pf_on())
 #endif
                        );
+#if defined(STRATA_HIP_GFX1150) && !defined(STRATA_FUSED_GEO_N_EMBD)
+    // (STRATA_PP890_MOE: the PP890 kernels take their pair whatever d_covered_on says of an IQ3_S down)
+    if (!d.ok || !gu_ok || (!d_covered_on(g.d_type, d) && !kqd_pair && !pp890_takes_pair(g.gu_type, g.d_type)) || t75_missing) {
+#else
     if (!d.ok || !gu_ok || (!d_covered_on(g.d_type, d) && !kqd_pair) || t75_missing) {
+#endif
         std::fprintf(stderr, "prefill fused experts (native): types %d / %d are not covered here\n", g.gu_type, g.d_type);
         std::exit(1);
     }
