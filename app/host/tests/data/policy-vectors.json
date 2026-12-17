@@ -3202,7 +3202,7 @@
   },
   {
    "family": "coder",
-   "supported": false
+   "supported": true
   },
   {
    "family": "nvfp4",

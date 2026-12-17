@@ -14,7 +14,7 @@ export function resolveDrafter(choice: string | null | undefined, family: string
   if (c === 'off' || c === 'mtp') return c;
   // #5240: the Coder runs DFlash2 when it is chosen by name (strata_control/drafting.py NAMED_ONLY_FAMILIES); under Auto, Control decides per card at the start (AUTO_DFLASH2_NAMED),
   // so the screen's own guess for the Coder's Auto stays the MTP (the safe sizes) and the start says which drafter ran
-  if (!(served === true && DRAFTING_FAMILIES.includes(String(family)))) return 'mtp';
+  if (!(served === true && (DRAFTING_FAMILIES.includes(String(family)) || (c === 'dflash2' && DFLASH2_NAMED_FAMILIES.includes(String(family)))))) return 'mtp';
   // `split`: Control's plan says the all-cards split engine takes this start; it runs the MTP, so Auto is the MTP there (a DFlash2 the person chose stays)
   return split === true && c !== 'dflash2' ? 'mtp' : 'dflash2';
 }
