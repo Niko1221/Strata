@@ -821,6 +821,9 @@ struct NcEngine::Impl {
     NcPrefixKvTracker prefix_kv;
     std::unique_ptr<strata::spec::SuffixDrafter> suffix_drafter;
     size_t suffix_synced_len = 0;
+    double mtp_accept_ema = 0.70;
+    int mtp_eff_depth = 3;
+    int mtp_cooldown = 0;
 
     void sync_suffix_and_append(const std::vector<int>& committed, int pending_token) {
         if (!suffix_drafter) return;
@@ -3696,6 +3699,9 @@ void NcEngine::reset_state() {
         impl_->suffix_drafter->reset();
         impl_->suffix_synced_len = 0;
     }
+    impl_->mtp_accept_ema = 0.70;
+    impl_->mtp_eff_depth = opts_.mtp_depth;
+    impl_->mtp_cooldown = 0;
     for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
         const auto& bw = impl_->blocks[(size_t)b];
         auto& g = impl_->gpus[(size_t)bw.gpu_slot];
@@ -3861,6 +3867,9 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
         impl_->suffix_drafter->reset();
         impl_->suffix_synced_len = 0;
     }
+    impl_->mtp_accept_ema = 0.70;
+    impl_->mtp_eff_depth = opts_.mtp_depth;
+    impl_->mtp_cooldown = 0;
     return best->pos;
 }
 
@@ -4203,7 +4212,17 @@ bool NcEngine::step_mtp_greedy(int last_token, int depth, std::vector<int>& out_
     depth = std::min(depth, std::min(5, std::max(0, opts_.max_ctx - cur_pos_ - 1))); // history holds up to 1 + 5 = 6 positions
     const bool have_lookup = (impl_->suffix_drafter && opts_.lookup_min_match > 0);
     if (opts_.max_chunk > 1) depth = std::min(depth, opts_.max_chunk - 1);
-    if ((!impl_->mtp.loaded || depth <= 0) && !have_lookup) {
+    int req_depth = depth;
+    if (opts_.mtp_adaptive && impl_->mtp.loaded && depth > 1) {
+        req_depth = std::clamp(impl_->mtp_eff_depth, 0, depth);
+        if (req_depth == 0) {
+            if (++impl_->mtp_cooldown >= 16) {
+                impl_->mtp_cooldown = 0;
+                req_depth = 1;
+            }
+        }
+    }
+    if ((!impl_->mtp.loaded || req_depth <= 0) && !have_lookup) {
         int nxt = 0;
         if (!forward_tokens(&last_token, 1, false, nullptr, &nxt, err)) return false;
         out_tokens.push_back(nxt);
@@ -4234,20 +4253,20 @@ bool NcEngine::step_mtp_greedy(int last_token, int depth, std::vector<int>& out_
     }
 
     if (!used_lookup) {
-        if (!impl_->mtp.loaded || depth <= 0) {
+        if (!impl_->mtp.loaded || req_depth <= 0) {
             int nxt = 0;
             if (!forward_tokens(&last_token, 1, false, nullptr, &nxt, err)) return false;
             out_tokens.push_back(nxt);
             return true;
         }
-        // 1. Draft `depth` tokens sequentially using 1-layer MTP head
-        const int need_mtp_kv = std::min(opts_.max_ctx, std::max(cur_pos_, m.pos) + depth + 1);
+        // 1. Draft `req_depth` tokens sequentially using 1-layer MTP head
+        const int need_mtp_kv = std::min(opts_.max_ctx, std::max(cur_pos_, m.pos) + req_depth + 1);
         if (!impl_->ensure_kv_mapped(need_mtp_kv, cfg_, opts_, stats_, err)) return false;
-        draft_ids.reserve((size_t)depth);
+        draft_ids.reserve((size_t)req_depth);
         int cur_tok = last_token;
         __nv_bfloat16* cur_h = gl.d_saved_last_h;
 
-        for (int d = 0; d < depth; ++d) {
+        for (int d = 0; d < req_depth; ++d) {
             if (m.pos >= opts_.max_ctx) break;
             impl_->run_mtp_step(gl, cfg_, cur_tok, cur_h, gl.d_final_h,
                                 opts_.shortcut_overlap, opts_.promote_thresh, stats_, d > 0);
@@ -4314,6 +4333,19 @@ bool NcEngine::step_mtp_greedy(int last_token, int depth, std::vector<int>& out_
         stats_.mtp_drafted += (uint64_t)draft_ids.size();
         stats_.mtp_accepted += (uint64_t)accepted;
         stats_.mtp_steps += 1;
+        if (opts_.mtp_adaptive && depth > 1 && !draft_ids.empty()) {
+            const double step_acc = (double)accepted / (double)draft_ids.size();
+            impl_->mtp_accept_ema = 0.80 * impl_->mtp_accept_ema + 0.20 * step_acc;
+            if (impl_->mtp_accept_ema >= 0.65) {
+                impl_->mtp_eff_depth = depth;
+            } else if (impl_->mtp_accept_ema >= 0.45) {
+                impl_->mtp_eff_depth = std::min(depth, 2);
+            } else if (impl_->mtp_accept_ema >= 0.25) {
+                impl_->mtp_eff_depth = 1;
+            } else {
+                impl_->mtp_eff_depth = (stats_.cpu_expert_misses > 0) ? 0 : 1;
+            }
+        }
     }
 
     // 4. ZERO-REPLAY on-device GDP state rollback to exact index `accepted` (10 microseconds D2D!)
