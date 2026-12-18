@@ -34,6 +34,8 @@ struct NcEngineOpts {
     bool load_mtp = false;              // load mtp_layers.0 + mtp_linear for speculative drafting
     std::string mtp_dir;                // optional Safetensors dir supplying MTP head for GGUF models
     int mtp_depth = 3;                  // 1..5 draft steps when load_mtp=true
+    int lookup_min_match = 0;           // --lookup N: suffix-lookup min match (0 = off, 3 = recommended)
+    int lookup_max_t = 5;               // --lookup-max-t N: max suffix-lookup draft tokens (1..5)
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
     bool quiet = false;
 };
@@ -47,10 +49,14 @@ struct NcStats {
     uint64_t mtp_drafted = 0;
     uint64_t mtp_accepted = 0;
     uint64_t mtp_steps = 0;
+    uint64_t lookup_drafted = 0;
+    uint64_t lookup_accepted = 0;
+    uint64_t lookup_steps = 0;
 
     void reset() {
         total_expert_lookups = vram_expert_hits = peer_expert_hits = cpu_expert_misses = lru_promotions = 0;
         mtp_drafted = mtp_accepted = mtp_steps = 0;
+        lookup_drafted = lookup_accepted = lookup_steps = 0;
     }
 };
 

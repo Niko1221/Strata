@@ -189,6 +189,8 @@ void print_usage() {
         "  --mtp 0|1              Enable MTP speculative head (default: 0)\n"
         "  --mtp-dir PATH         External Safetensors dir supplying MTP head (e.g. for GGUF)\n"
         "  --mtp-depth K          MTP draft depth 1..5 (default: 3)\n"
+        "  --lookup N             N-gram / suffix lookup min match (0 = off, 3 = recommended)\n"
+        "  --lookup-max-t N       Max suffix lookup draft tokens 1..5 (default: 5)\n"
         "  --dump-taps DIR        Dump FP32 layer taps & top-32 logits for parity verification\n"
         "  --bench                Run official pp/tg benchmark sweep\n"
         "  --pp CSV               Prefill lengths for --bench (default: 512,2048)\n"
@@ -490,7 +492,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     finish = "stopped";
                     break;
                 }
-                if (pl.mtp_loaded && temp <= 0.0f) {
+                if ((pl.mtp_loaded || opts.lookup_min_match > 0) && temp <= 0.0f) {
                     std::vector<int> step_toks;
                     if (!eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)) {
                         std::printf("ERR %s\n", err.c_str());
@@ -621,6 +623,8 @@ int main(int argc, char** argv) {
         else if (a == "--mtp") opts.load_mtp = (std::atoi(nx().c_str()) != 0);
         else if (a == "--mtp-dir") { opts.mtp_dir = nx(); opts.load_mtp = true; }
         else if (a == "--mtp-depth") opts.mtp_depth = std::atoi(nx().c_str());
+        else if (a == "--lookup") opts.lookup_min_match = std::atoi(nx().c_str());
+        else if (a == "--lookup-max-t") opts.lookup_max_t = std::atoi(nx().c_str());
         else if (a == "--dump-taps") opts.dump_taps_dir = nx();
         else if (a == "--pp") pp_csv = nx();
         else if (a == "--tg") bench_tg = std::atoi(nx().c_str());
@@ -731,7 +735,7 @@ int main(int argc, char** argv) {
                 int generated = 0;
                 while (generated < bench_tg) {
                     if (next_id == TekkenTokenizer::ID_EOS) next_id = 1500 + (generated % 5000);
-                    if (opts.load_mtp) {
+                    if (opts.load_mtp || opts.lookup_min_match > 0) {
                         std::vector<int> step_toks;
                         if (!eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)) {
                             std::fprintf(stderr, "BENCH ERROR (mtp): %s\n", err.c_str());
@@ -754,8 +758,10 @@ int main(int argc, char** argv) {
                 const auto& st = eng.stats();
                 double hit_pct = st.total_expert_lookups > 0
                     ? (100.0 * (double)(st.vram_expert_hits + st.peer_expert_hits) / (double)st.total_expert_lookups) : 0.0;
+                const char* mode_lbl = (opts.load_mtp && opts.lookup_min_match > 0) ? "MTP+Lookup"
+                                     : (opts.load_mtp ? "MTP" : (opts.lookup_min_match > 0 ? "Lookup" : "Base"));
                 std::printf("| %s | %d | %d | %d | %.2f | %.2f | %.1f%% | %llu |\n",
-                            opts.load_mtp ? "MTP" : "Base",
+                            mode_lbl,
                             eng.placement().num_gpus, pp_n, generated, pp_tps, tg_tps, hit_pct,
                             (unsigned long long)st.lru_promotions);
     if (st.mtp_steps > 0) {
@@ -763,6 +769,12 @@ int main(int argc, char** argv) {
                      (unsigned long long)st.mtp_accepted, (unsigned long long)st.mtp_drafted,
                      100.0 * (double)st.mtp_accepted / std::max<double>(1.0, (double)st.mtp_drafted),
                      (double)(st.mtp_accepted + st.mtp_steps) / (double)st.mtp_steps);
+    }
+    if (st.lookup_steps > 0) {
+        std::fprintf(stderr, "[nc] Lookup: accepted=%llu/%llu (%.1f%%, %.2f tok/step)\n",
+                     (unsigned long long)st.lookup_accepted, (unsigned long long)st.lookup_drafted,
+                     100.0 * (double)st.lookup_accepted / std::max<double>(1.0, (double)st.lookup_drafted),
+                     (double)(st.lookup_accepted + st.lookup_steps) / (double)st.lookup_steps);
     }
                 std::fflush(stdout);
             }
@@ -835,7 +847,7 @@ int main(int argc, char** argv) {
         if (next_id == TekkenTokenizer::ID_EOS) break;
         if (gen_cnt >= gen_n) break;
 
-        if (opts.load_mtp && temp <= 0.0f) {
+        if ((opts.load_mtp || opts.lookup_min_match > 0) && temp <= 0.0f) {
             std::vector<int> step_toks;
             if (!eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)) {
                 std::fprintf(stderr, "\nERROR in MTP decode: %s\n", err.c_str());
@@ -878,6 +890,12 @@ int main(int argc, char** argv) {
                      (unsigned long long)st.mtp_accepted, (unsigned long long)st.mtp_drafted,
                      100.0 * (double)st.mtp_accepted / std::max<double>(1.0, (double)st.mtp_drafted),
                      (double)(st.mtp_accepted + st.mtp_steps) / (double)st.mtp_steps);
+    }
+    if (st.lookup_steps > 0) {
+        std::fprintf(stderr, "[nc] Lookup: accepted=%llu/%llu (%.1f%%, %.2f tok/step)\n",
+                     (unsigned long long)st.lookup_accepted, (unsigned long long)st.lookup_drafted,
+                     100.0 * (double)st.lookup_accepted / std::max<double>(1.0, (double)st.lookup_drafted),
+                     (double)(st.lookup_accepted + st.lookup_steps) / (double)st.lookup_steps);
     }
     return 0;
 }

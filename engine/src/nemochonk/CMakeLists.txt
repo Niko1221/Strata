@@ -92,6 +92,7 @@ else()
   list(APPEND _nc_core_srcs ${_engine_root}/src/quant/sk_codecs.cpp)
 endif()
 
+list(APPEND _nc_core_srcs ${_engine_root}/src/spec/suffix_drafter.cpp)
 add_library(nemochonk_core STATIC ${_nc_core_srcs})
 target_include_directories(nemochonk_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
