@@ -3703,5 +3703,8 @@
   "s9226": "Afficher la vitesse des assistants",
   "s9227": "Indique combien de jetons par seconde un assistant produit pendant qu’il travaille.",
   "s9228": "Avertissements sur l’état des assistants",
-  "s9229": "Signale un assistant sans activité depuis cinq minutes, ainsi que celui qui a utilisé un très grand nombre de jetons."
+  "s9229": "Signale un assistant sans activité depuis cinq minutes, ainsi que celui qui a utilisé un très grand nombre de jetons.",
+  "s9230": "Afficher la largeur des réponses dans les chats",
+  "s9231": "Affiche un bouton dans la barre du chat qui modifie la largeur d’une réponse, pour ce chat uniquement. Désactivé, le réglage Largeur des réponses s’applique.",
+  "s9232": "Largeur des réponses : {0}. Passer à {1}."
 }

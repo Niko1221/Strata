@@ -3703,5 +3703,8 @@
   "s9226": "Mostrar la velocidad de los ayudantes",
   "s9227": "Muestra cuántos tokens por segundo produce un ayudante mientras trabaja.",
   "s9228": "Avisos de estado de los ayudantes",
-  "s9229": "Avisa cuando un ayudante lleva cinco minutos sin actividad o ha usado una cantidad muy grande de tokens."
+  "s9229": "Avisa cuando un ayudante lleva cinco minutos sin actividad o ha usado una cantidad muy grande de tokens.",
+  "s9230": "Mostrar ancho de respuesta en los chats",
+  "s9231": "Muestra un botón en la barra del chat que cambia lo ancha que es una respuesta, solo para ese chat. Desactivado, se sigue el ajuste Ancho de respuesta.",
+  "s9232": "Ancho de respuesta: {0}. Cambiar a {1}."
 }
