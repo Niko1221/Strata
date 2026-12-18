@@ -1,6 +1,6 @@
-﻿# Hakua / Strata 0.12.7
+# Hakua / Strata 0.13.0
 
-> **Hakua 0.12.7 is published as an unsigned Windows x64 manual release. Hakua 0.12.7a, the All-Engines all-in-one package, is in preparation and not yet downloadable.**
+> **Hakua 0.13.0 is published as an unsigned Windows x64 manual release. The 0.13.0 All-Engines all-in-one ZIP is in preparation.**
 
 [English](README.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Español](README.es.md) · [Français](README.fr.md) · [Polski](README.pl.md) · [Português (Brasil)](README.pt-BR.md) · [简体中文](README.zh-CN.md)
 
