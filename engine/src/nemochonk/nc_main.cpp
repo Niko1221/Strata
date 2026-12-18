@@ -916,7 +916,15 @@ int main(int argc, char** argv) {
             "    for _ in range(n):\n"
             "        a, b = b, a + b\n"
             "    return a\n\n";
+        // NC_BENCH_PROMPT_FILE: a real, non-repeating text instead of the looped ~100-token paragraph (which keeps
+        // reusing the same experts and flatters VRAM hits, prefill and MTP acceptance). Must hold >= pp tokens.
+        if (const char* pf = std::getenv("NC_BENCH_PROMPT_FILE")) {
+            std::ifstream f(pf, std::ios::binary);
+            if (!f) { std::fprintf(stderr, "[bench] cannot read NC_BENCH_PROMPT_FILE %s\n", pf); return 1; }
+            seed_text.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        }
         std::vector<int> unit = tok.encode_plain(seed_text);
+        if (std::getenv("NC_BENCH_PROMPT_FILE")) std::fprintf(stderr, "[bench] prompt file: %zu tokens\n", unit.size());
         if (unit.empty()) unit = {1500, 1600, 1700, 1800};
         std::vector<int> tail = tok.encode_plain(
             "Summarize the architecture and write a concise Python implementation of binary search.");
