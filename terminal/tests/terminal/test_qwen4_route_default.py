@@ -1,8 +1,9 @@
-"""The default route of the Qwen4-35B-A3B .strata tiers (owner, 2026-12-10): the main `strata` engine where it wins, `strata-q4-lite` everywhere else.
+"""The route of the Qwen4-35B-A3B .strata tiers: ONE ENGINE (owner decision 2026-12-14, end state of release 0.2.32).
 
-The main route is chosen for a tier by itself when ALL of these hold: the backend is CUDA or SYCL, the tier does not fit the card by the Control's own fit numbers (judged with the size of the file that is
-installed, v2 or v3; Ultra included), this PC's RAM covers the main route's own need, and the installed engine declares `strata_on_main`.  Otherwise `strata-q4-lite`: a tier that fits, every AMD (HIP) card,
-a Mac, an engine that does not declare it.  STRATA_QWEN4_ON_MAIN=1 / 0 still force either route.
+On NVIDIA (cuda) and Intel Arc (sycl) every tier runs on the main `strata` engine, always: no fit rule, no RAM rule, no v2 / v3 rule, no picture rule, no several-requests rule, no engine-word rule, and
+STRATA_QWEN4_ON_MAIN=0 cannot send a tier to a program that is not in the package any more.  A Mac converts the tier and runs `strata` (uses_metal_converter).  Only AMD (hip) keeps `strata-q4-lite` (the default),
+and there STRATA_QWEN4_ON_MAIN=1 / 0 still pick either route.  (Until 0.2.31 the main route was chosen when the tier did not fit the card, the RAM covered it and the engine declared `strata_on_main`; the tests of that
+rule are replaced by the ones below.)
 
 Also: the engine package declares `strata_on_main` (package_engine.py), and the RAM fit counts the main route's own memory.
 """
@@ -35,112 +36,96 @@ def declares(*words):
 
 
 class RouteRule(unittest.TestCase):
-    def main(self, build, backend, vram, ram=64.0, **kw):
+    def main(self, build, backend, vram=None, ram=64.0, **kw):
         return F.uses_main_converter(build, backend, env={}, vram_gib=vram, ram_gib=ram, **kw)
 
-    def test_a_tier_that_does_not_fit_the_card_runs_on_the_main_route_on_cuda_and_sycl_with_pictures_off_on_intel(self):
+    def test_every_tier_runs_on_the_main_route_on_nvidia_and_intel_whatever_the_card(self):
         with declares("strata_on_main"):
             for backend in ("cuda", "sycl"):
-                self.assertTrue(self.main("Compact", backend, 12.0, pictures=False), backend)          # v3 Compact: 14.2 GiB + context
-                self.assertTrue(self.main("Compact", backend, 16.0, pictures=False), backend)          # v3 Compact spills a 16 GB card too
-                self.assertTrue(self.main("Balanced", backend, 24.0, pictures=False), backend)         # v3 Balanced: 23.2 GiB + context
-                self.assertTrue(self.main("Ultra", backend, 24.0, pictures=False), backend)            # Ultra included (the drift is accepted)
-                self.assertTrue(self.main("Ultra", backend, 12.0, pictures=False), backend)
+                for build in F.BUILDS:
+                    for vram in (6.0, 12.0, 16.0, 24.0, 32.0, 48.0, 96.0):          # a card that spills and a card that fits: the same answer
+                        self.assertTrue(self.main(build, backend, vram), (backend, build, vram))
+                        self.assertEqual(F.program_for(build, backend, env={}, vram_gib=vram, ram_gib=64.0), F.GGUF_PROGRAM, (backend, build, vram))
+                        self.assertFalse(F.uses_standalone_host(build, backend, env={}), (backend, build))
 
-    def test_intel_with_pictures_on_stays_on_q4_lite_and_nvidia_is_unchanged(self):
-        """The Intel main route has no picture reader (the SYCL package holds no strata-vision): a spilling tier that reads pictures (the default) stays on strata-q4-lite; NVIDIA runs strata-vision beside the main route."""
-        with declares("strata_on_main"):
-            for build, gib in (("Compact", 12.0), ("Compact", 16.0), ("Balanced", 24.0), ("Ultra", 24.0)):
-                self.assertFalse(self.main(build, "sycl", gib), (build, gib))                       # pictures not named: the default is on
-                self.assertFalse(self.main(build, "sycl", gib, pictures=True), (build, gib))
-                self.assertTrue(self.main(build, "sycl", gib, pictures=False), (build, gib))
-                self.assertTrue(self.main(build, "cuda", gib), (build, gib))                       # NVIDIA: unchanged
-                self.assertTrue(self.main(build, "cuda", gib, pictures=True), (build, gib))
-            self.assertTrue(F.uses_main_converter("Compact", "sycl", env=ON, vram_gib=32.0, ram_gib=64.0, pictures=True))          # forced: the switch speaks
-            self.assertFalse(F.vision_ready("Compact", "sycl", env=ON))                             # ... and the Intel main route says it has no picture reader
-            self.assertTrue(F.vision_ready("Compact", "cuda", env=ON))
-            self.assertTrue(F.vision_ready("Compact", "sycl", env=OFF))                             # q4-lite on Intel reads pictures itself
-
-    def test_the_update_hint_reaches_intel_where_v3_spills_and_the_route_stays_q4_lite(self):
-        """The same line as AMD: v2 fit the card, v3 does not, the route stays strata-q4-lite (pictures on)."""
-        with declares("strata_on_main"):
-            self.assertEqual(F.tier_update_hint("Compact", "sycl", 16.0), F.TIER_AMD_SLOWER_NOTE)          # v2 fits 16 GB, v3 does not; pictures on: q4-lite
-            self.assertIsNone(F.tier_update_hint("Compact", "sycl", 16.0, pictures=False))                 # pictures off: the update goes to the main route, faster
-            self.assertIsNone(F.tier_update_hint("Compact", "sycl", 32.0))                                 # v3 fits
-            self.assertIsNone(F.tier_update_hint("Compact", "cuda", 16.0))                                 # NVIDIA: the main route, no hint
-            self.assertEqual(F.tier_update_hint("Compact", "hip", 16.0), F.TIER_AMD_SLOWER_NOTE)
-
-    def test_a_tier_that_fits_stays_on_q4_lite(self):
-        with declares("strata_on_main"):
-            for backend in ("cuda", "sycl"):
-                self.assertFalse(self.main("Compact", backend, 24.0), backend)
-                self.assertFalse(self.main("Compact", backend, 48.0), backend)
-                self.assertFalse(self.main("Balanced", backend, 32.0), backend)
-                self.assertFalse(self.main("Ultra", backend, 32.0), backend)
-                self.assertFalse(self.main("Ultra", backend, 96.0), backend)
-
-    def test_amd_always_stays_on_q4_lite_and_so_does_a_mac(self):
-        with declares("strata_on_main"):
-            for b in F.BUILDS:
-                self.assertFalse(self.main(b, "hip", 12.0), b)
-                self.assertFalse(self.main(b, "hip", 8.0), b)
-                self.assertFalse(self.main(b, "metal", 12.0), b)
-                self.assertEqual(F.program_for(b, "hip", env={}, vram_gib=12.0, ram_gib=64.0), F.STRATA_PROGRAM)
-            self.assertTrue(F.uses_metal_converter("Compact", "metal"))                   # the Mac is the Mac's own conversion, unchanged
-            self.assertEqual(F.program_for("Compact", "metal", env={}), F.GGUF_PROGRAM)
-
-    def test_the_engine_must_declare_the_capability(self):
-        for words in ((), ("strata_tiers",), ("something_else",)):
+    def test_no_other_input_changes_it(self):
+        """No fit, RAM, v2 file, picture, several-requests, card-read or engine-word carve-out is left (owner 2026-12-14)."""
+        for words in ((), ("strata_tiers",), ("something_else",), ("strata_on_main",)):
             with declares(*words):
-                self.assertFalse(self.main("Compact", "cuda", 12.0), words)
-        with mock.patch("strata_control.shape_engine.installed", return_value=[]), mock.patch("strata_control.shape_engine.planned_package", return_value=None),                 mock.patch("strata_control.feed_models.cached_feed", return_value=None):
-            self.assertTrue(self.main("Compact", "cuda", 12.0))                       # no engine yet and no feed kept: the engine of this Control's generation declares it (test_qwen4_fresh_install)
-        with mock.patch("strata_control.shape_engine.installed", return_value=[]), mock.patch("strata_control.shape_engine.planned_package", return_value=None),                 mock.patch("strata_control.feed_models.cached_feed", return_value=object()):
-            self.assertFalse(self.main("Compact", "cuda", 12.0))                      # a kept feed that has no engine for this PC: nothing is planned
-
-    def test_an_unknown_card_is_not_judged(self):
+                self.assertTrue(self.main("Compact", "cuda", 12.0), words)             # an engine that does not declare the word: still the main route (the page says "needs a newer engine": tier_engine_ready)
         with declares("strata_on_main"):
-            self.assertFalse(F.uses_main_converter("Compact", "cuda", env={}, vram_gib=0.0, ram_gib=64.0))
-            with mock.patch.object(F, "route_vram_gib", return_value=None):
-                self.assertFalse(F.uses_main_converter("Compact", "cuda", env={}, ram_gib=64.0))
-            with mock.patch.object(F, "route_vram_gib", return_value=12.0):
-                self.assertTrue(F.uses_main_converter("Compact", "cuda", env={}, ram_gib=64.0))
+            for backend in ("cuda", "sycl"):
+                self.assertTrue(self.main("Compact", backend, 12.0, ram=8.0), backend)                                  # little RAM
+                self.assertTrue(self.main("Compact", backend, 0.0), backend)                                            # an unknown card
+                self.assertTrue(F.uses_main_converter("Compact", backend, env={}), backend)                             # nothing is known
+                for build in ("Compact", "Balanced"):
+                    self.assertTrue(self.main(build, backend, 12.0, model_bytes=V2[build]), (backend, build))            # an installed v2 file
+                    self.assertTrue(self.main(build, backend, 24.0, model_bytes=V2[build]), (backend, build))
+                for pictures in (None, True, False):
+                    self.assertTrue(self.main("Compact", backend, 12.0, pictures=pictures), (backend, pictures))
+                for n in (1, 2, 4, 8, 16):
+                    self.assertTrue(self.main("Compact", backend, 12.0, parallel=n), (backend, n))                       # several requests at once
+            with mock.patch.object(F, "route_vram_gib", return_value=None), mock.patch.object(F, "route_ram_gib", return_value=None):
+                self.assertTrue(F.uses_main_converter("Compact", "cuda", env={}))
+            self.assertTrue(F.main_route_default("Ultra", "cuda"))
+            self.assertTrue(F.main_route_default("Ultra", "sycl"))
+            self.assertTrue(F.qwen4_on_main_enabled({}, build="Balanced", backend="cuda"))
+        with mock.patch("strata_control.shape_engine.installed", return_value=[]), mock.patch("strata_control.shape_engine.planned_package", return_value=None), \
+                mock.patch("strata_control.feed_models.cached_feed", return_value=object()):                    # no engine and a kept feed that has none for this PC
+            self.assertTrue(self.main("Compact", "cuda", 12.0))
 
-    def test_the_installed_file_decides_v2_fits_a_16_gb_card_v3_does_not(self):
-        v3 = F.FILES[F.MODEL_FILES["Compact"]][0]
+    def test_the_switch_cannot_send_a_tier_to_a_program_that_is_not_there(self):
         with declares("strata_on_main"):
-            self.assertTrue(self.main("Compact", "cuda", 16.0))                          # no file yet: a new install is v3, which spills a 16 GB card
-            self.assertTrue(self.main("Compact", "cuda", 16.0, model_bytes=v3))
-            self.assertTrue(self.main("Compact", "cuda", 12.0, model_bytes=v3))
-            self.assertTrue(self.main("Balanced", "cuda", 24.0, model_bytes=F.FILES[F.MODEL_FILES["Balanced"]][0]))
-            self.assertFalse(self.main("Compact", "cuda", 24.0, model_bytes=v3))
-            self.assertTrue(self.main("Ultra", "cuda", 24.0, model_bytes=F.FILES[F.MODEL_FILES["Ultra"]][0]))        # Ultra stays v2-era: judged like any other
+            for backend in ("cuda", "sycl"):
+                self.assertTrue(F.uses_main_converter("Compact", backend, env=OFF, vram_gib=8.0, ram_gib=64.0), backend)
+                self.assertTrue(F.uses_main_converter("Compact", backend, env=ON, vram_gib=96.0, ram_gib=64.0), backend)
+                self.assertEqual(F.program_for("Compact", backend, env=OFF), F.GGUF_PROGRAM, backend)
+                self.assertTrue(F.qwen4_on_main_enabled(OFF, build="Compact", backend=backend), backend)
+            with mock.patch.dict("os.environ", {F.QWEN4_ON_MAIN_ENV: "0"}):
+                self.assertTrue(F.uses_main_converter("Compact", "cuda"))
+                self.assertEqual(F.program_for("Ultra", "cuda"), F.GGUF_PROGRAM)
 
-    def test_an_installed_v2_file_stays_on_q4_lite_until_it_is_updated(self):
-        # measured on the owner PC (RTX 5070 12 GB): v2 Compact answers 77 / 74 tok/s on q4-lite and 46 / 28 tok/s on the main route, so a v2 install keeps what it ran on; the update then judges v3
-        with declares("strata_on_main"):
-            for build in ("Compact", "Balanced"):
-                for vram in (8.0, 12.0, 16.0, 24.0):
-                    self.assertFalse(self.main(build, "cuda", vram, model_bytes=V2[build]), (build, vram))
-            self.assertFalse(F.uses_main_converter("Compact", "sycl", env={}, vram_gib=12.0, ram_gib=64.0, model_bytes=V2["Compact"]))
-            # forced on, a v2 file goes to the main route like any other
-            self.assertTrue(F.uses_main_converter("Compact", "cuda", env=ON, vram_gib=12.0, ram_gib=64.0, model_bytes=V2["Compact"]))
-            # the rule of the brief, literally: judge a v2 file by the fit numbers (MAIN_ROUTE_FOR_LEGACY)
-            with mock.patch.object(F, "MAIN_ROUTE_FOR_LEGACY", True):
-                self.assertTrue(self.main("Compact", "cuda", 12.0, model_bytes=V2["Compact"]))
-                self.assertFalse(self.main("Compact", "cuda", 16.0, model_bytes=V2["Compact"]))          # v2 fits a 16 GB card, v3 does not
-                self.assertTrue(self.main("Balanced", "cuda", 24.0, model_bytes=V2["Balanced"]))
+    def test_a_saved_config_that_still_names_q4_lite_keeps_running_as_saved_until_it_moves(self):
+        cfg = {"model_name": "qwen4-35b-a3b-compact", "exe": "component:strata-q4-lite/strata-q4-lite", "args": ["--model", "/m/Qwen4-35B-A3B-Compact.strata", "--ple-gguf", "/m/ple.gguf"]}
+        for backend in ("cuda", "sycl"):
+            env = F.saved_route_env({**cfg, "backend": backend})
+            self.assertEqual(env[F.SAVED_Q4LITE_ENV], "1", backend)
+            self.assertTrue(F.saved_q4lite(env))
+            self.assertFalse(F.uses_main_converter("Compact", backend, env=env), backend)
+            self.assertTrue(F.uses_standalone_host("Compact", backend, env=env), backend)
+            self.assertEqual(F.program_for("Compact", backend, env=env), F.STRATA_PROGRAM, backend)
+            self.assertTrue(F.uses_main_converter("Compact", backend, env={}), backend)                    # the move (and every fresh decision) ignores the marker: it asks without it
+        # the person's own STRATA_QWEN4_ON_MAIN=0 does not carry the marker and picks nothing
+        self.assertFalse(F.saved_q4lite(OFF))
+        with mock.patch.dict("os.environ", {F.QWEN4_ON_MAIN_ENV: "0"}):
+            self.assertTrue(F.saved_q4lite(F.saved_route_env({**cfg, "backend": "cuda"})))               # (a saved config is still read as saved)
+            self.assertIsNone(F.saved_route_env({**cfg, "backend": "hip"}))                                  # AMD: the switch speaks
+        self.assertIsNone(F.saved_route_env({**cfg, "backend": "metal"}))
 
-    def test_the_switch_forces_either_route(self):
+    def test_amd_keeps_q4_lite_and_a_mac_runs_strata(self):
+        # an AMD card of no gated class (QWEN4_HIP_MAIN_CLASSES; the classes that moved are in test_amd_one_0233.py)
+        with declares("strata_on_main"), mock.patch.object(F, "_hip_archs_detected", return_value=["gfx906"]):
+            for b in F.BUILDS:
+                for vram in (8.0, 12.0, 24.0, 96.0):
+                    self.assertFalse(self.main(b, "hip", vram), (b, vram))
+                    self.assertEqual(F.program_for(b, "hip", env={}, vram_gib=vram, ram_gib=64.0), F.STRATA_PROGRAM, (b, vram))
+                    self.assertTrue(F.uses_standalone_host(b, "hip", env={}))
+                self.assertFalse(self.main(b, "metal", 12.0), b)                              # the Mac is not the main converter's: its own conversion, unchanged
+            self.assertTrue(F.uses_metal_converter("Compact", "metal"))
+            self.assertEqual(F.program_for("Compact", "metal", env={}), F.GGUF_PROGRAM)
+            self.assertFalse(F.uses_standalone_host("Compact", "metal", env={}))
+            self.assertFalse(F.main_route_default("Compact", "hip"))
+
+    def test_the_switch_still_picks_either_route_on_amd(self):
         with declares("strata_on_main"):
-            self.assertFalse(F.uses_main_converter("Compact", "cuda", env=OFF, vram_gib=8.0, ram_gib=64.0))
-            self.assertTrue(F.uses_main_converter("Compact", "cuda", env=ON, vram_gib=96.0, ram_gib=64.0))          # a tier that fits, forced
             self.assertTrue(F.uses_main_converter("Compact", "hip", env=ON, vram_gib=96.0, ram_gib=64.0))           # AMD, forced
             self.assertFalse(F.uses_main_converter("Compact", "hip", env=OFF, vram_gib=8.0, ram_gib=64.0))
-        with declares():
-            self.assertTrue(F.uses_main_converter("Compact", "cuda", env=ON, vram_gib=96.0, ram_gib=64.0))          # forced on without the capability, as before
+            self.assertFalse(F.uses_main_converter("Compact", "hip", env=ON, vram_gib=12.0, ram_gib=64.0, parallel=4))   # AMD, forced for one request, not for several (not measured on the main route)
+            self.assertTrue(F.uses_main_converter("Compact", "hip", env=ON, vram_gib=12.0, ram_gib=64.0, parallel=1))
+            self.assertFalse(F.uses_main_converter("Compact", "hip", env={}, vram_gib=12.0, ram_gib=64.0, parallel=4))
         self.assertFalse(F.uses_main_converter("Compact", "metal", env=ON))
         self.assertFalse(F.uses_main_converter(F.GGUF_BUILD, "cuda", env=ON))
+        self.assertFalse(F.uses_main_converter(F.GGUF_BUILD, "cuda", env={}))
         for word in ("1", "true", "ON", "yes"):
             self.assertTrue(F.qwen4_on_main_forced({F.QWEN4_ON_MAIN_ENV: word}))
         for word in ("0", "false", "off", "No"):
@@ -148,17 +133,78 @@ class RouteRule(unittest.TestCase):
         self.assertIsNone(F.qwen4_on_main_forced({}))
         self.assertIsNone(F.qwen4_on_main_forced({F.QWEN4_ON_MAIN_ENV: "  "}))
 
-    def test_several_requests_at_once_stay_on_q4_lite(self):
-        with declares("strata_on_main"):
-            self.assertTrue(self.main("Compact", "cuda", 12.0, parallel=1))
-            self.assertFalse(self.main("Compact", "cuda", 12.0, parallel=4))
+    def test_only_amd_has_a_q4_lite(self):
+        self.assertEqual(F.Q4LITE_BACKENDS, ("hip",))
+        self.assertEqual([b for b in F.BACKENDS if F.has_q4lite(b)], ["hip"])
+        for backend in ("cuda", "sycl", "metal"):
+            self.assertNotIn(F.STRATA_PROGRAM, F.PACKAGE_PROGRAMS[backend])
+            self.assertFalse(F.package_has_program(F.STRATA_PROGRAM, backend))
+            for build in F.BUILDS:
+                self.assertEqual(F.program_for(build, backend, env={}), F.GGUF_PROGRAM, (backend, build))
+        self.assertIn(F.STRATA_PROGRAM, F.PACKAGE_PROGRAMS["hip"])
+        self.assertEqual(F.PROGRAM_BY_SOURCE_BACKEND[("strata", "hip")], F.STRATA_PROGRAM)
+        for backend in ("cuda", "sycl", "metal"):
+            self.assertEqual(F.PROGRAM_BY_SOURCE_BACKEND[("strata", backend)], F.GGUF_PROGRAM, backend)
 
-    def test_a_pc_without_the_ram_for_the_main_route_stays_on_q4_lite(self):
-        need = FIT.main_ram_need_gib("Balanced", 16.0, F.DEFAULT_CONTEXT)
+    def test_the_main_route_runs_several_requests_on_nvidia_and_the_offer_stays_nvidia(self):
+        """ONE-ENG/PAR 2026-12-14: the main engine's slots measured at least as fast as strata-q4-lite --parallel N on an RTX 4090 (MAIN_PARALLEL_BACKENDS comment): N does not change the route."""
+        self.assertEqual(F.MAIN_PARALLEL_BACKENDS, ("cuda",))
+        self.assertEqual(F.MAIN_PARALLEL_MAX, 8)
         with declares("strata_on_main"):
-            self.assertTrue(self.main("Balanced", "cuda", 16.0, ram=need + 0.5))
-            self.assertFalse(self.main("Balanced", "cuda", 16.0, ram=need - 0.5))
-            self.assertTrue(F.uses_main_converter("Balanced", "cuda", env={}, vram_gib=16.0, ram_gib=None) in (True, False))        # RAM not readable: not judged
+            for n in (1, 2, 3, 4, 8):
+                self.assertTrue(self.main("Compact", "cuda", 12.0, parallel=n), n)
+                self.assertTrue(self.main("Compact", "cuda", 32.0, parallel=n), n)               # a tier that fits: the main route as with one request (one engine)
+            self.assertTrue(self.main("Compact", "sycl", 12.0, parallel=4))                   # Intel: the route does not depend on it (no q4-lite to hand it to); the slot flags are withheld (INTEL_TIER_WITHHELD_FLAGS)
+            with mock.patch.object(F, "route_vram_gib", return_value=12.0), mock.patch.object(F, "route_ram_gib", return_value=64.0):
+                self.assertTrue(F.main_parallel_offered("Compact", "cuda", env={}))
+                self.assertTrue(F.parallel_offered("Compact", "cuda", env={}))                     # the Parallel choice shows for a main-route tier
+                self.assertFalse(F.parallel_offered("Compact", "sycl", env={}))                    # ... not on Intel Arc: no slots measured there
+                self.assertEqual(F.parallel_for("Compact", 12.0, 32768, False, backend="cuda", env={}), 1)          # a 12 GB card at 32K: the fitted number (here 1); a 24 GB card gets 8, the cap
+                self.assertEqual(F.parallel_for("Compact", 24.0, 32768, False, backend="cuda", env={}), 8)
+                self.assertEqual(F.parallel_args(4, "Compact", "cuda", env={}), [])               # never `--parallel N` of the standalone host: the server's generic path writes `--batch N`
+
+
+class IntelPicturesOnTheMainRoute(unittest.TestCase):
+    """The Intel main route reads pictures with the CPU `strata-vision` of the SYCL package (branch oneeng-0232-syclvis, merged here; capability word `strata_vision`).  With no q4-lite left on Intel the route is
+    main whatever the package holds; the reader decides only whether pictures are on (an older package: off).  tests/terminal/test_qwen4_sycl_main_pictures.py has the rest."""
+
+    def test_the_tier_stays_on_the_main_route_and_pictures_follow_the_reader_of_the_package(self):
+        with declares("strata_on_main", "strata_vision"):
+            for build in F.BUILDS:
+                for pictures in (None, True, False):
+                    self.assertTrue(F.uses_main_converter(build, "sycl", env={}, pictures=pictures), (build, pictures))
+            self.assertTrue(F.vision_ready("Compact", "sycl", env={}))                           # a package with the reader: pictures on, as on NVIDIA
+            self.assertTrue(F.MAIN_ROUTE_PICTURES["sycl"])
+            self.assertTrue(F.vision_ready("Compact", "cuda", env={}))
+            self.assertTrue(F.mtp_ready("Compact", "sycl", env={}))                              # the draft layer is the main route's
+            self.assertFalse(F.loop_ready("Compact", "sycl", env={}))                            # Loop: no row for sycl on the main route
+        with declares("strata_on_main"):                                                          # an older package: the same route, pictures off (no q4-lite to read them)
+            self.assertTrue(F.uses_main_converter("Compact", "sycl", env={}))
+            self.assertFalse(F.vision_ready("Compact", "sycl", env={}))
+
+    def test_the_update_hint_is_for_amd_only(self):
+        with declares("strata_on_main"):
+            self.assertIsNone(F.tier_update_hint("Compact", "sycl", 16.0))
+            self.assertIsNone(F.tier_update_hint("Compact", "cuda", 16.0))
+            self.assertEqual(F.tier_update_hint("Compact", "hip", 16.0), F.TIER_AMD_SLOWER_NOTE)
+
+
+class EngineReady(unittest.TestCase):
+    def test_a_tier_on_nvidia_or_intel_needs_the_main_route_word_and_amd_needs_the_program(self):
+        with declares():
+            self.assertFalse(F.tier_engine_ready("Compact", "cuda"))                    # an older engine: "needs a newer engine"
+            self.assertFalse(F.tier_engine_ready("Compact", "sycl"))
+        with declares("strata_on_main"):
+            self.assertTrue(F.tier_engine_ready("Compact", "cuda"))
+            self.assertTrue(F.tier_engine_ready("Compact", "sycl"))
+            self.assertIsNone(F.tier_engine_ready("Compact", "metal"))                   # a Mac runs the converted file on any Metal engine
+            self.assertIsNone(F.tier_engine_ready(F.GGUF_BUILD, "cuda"))
+        with mock.patch("strata_control.shape_engine.installed", return_value=[]):
+            self.assertIsNone(F.tier_engine_ready("Compact", "cuda"))                    # no engine yet: the install fetches it
+        with declares("strata_on_main"), mock.patch.object(F, "engine_has_program", return_value=False):
+            self.assertFalse(F.tier_engine_ready("Compact", "hip"))
+        with declares("strata_on_main"), mock.patch.object(F, "engine_has_program", return_value=True):
+            self.assertTrue(F.tier_engine_ready("Compact", "hip"))
 
 
 class SetupAsksTheRule(unittest.TestCase):
@@ -201,33 +247,61 @@ class RamFit(unittest.TestCase):
         self.assertFalse(any("memory edge" in w for w in adv["warnings"]))
 
 
+class FitHintsFollowTheRoute(unittest.TestCase):
+    """Owner decision 2026-12-14: the Models-page hints (mode_of, advise, rows) use the main route's numbers on every backend but AMD."""
+
+    def test_cuda_and_sycl_default_to_the_main_numbers_and_hip_keeps_its_own(self):
+        self.assertTrue(FIT.main_by_default(None) and FIT.main_by_default("cuda") and FIT.main_by_default("sycl"))
+        self.assertFalse(FIT.main_by_default("hip") or FIT.main_by_default("metal"))
+        for backend in ("cuda", "sycl"):
+            for ram in (8.0, 16.0, 32.0, 64.0):
+                for build in F.BUILDS:
+                    self.assertEqual(FIT.mode_of(build, 12.0, ram, "Q4", backend=backend), FIT.mode_of(build, 12.0, ram, "Q4", backend=backend, on_main=True), (backend, build, ram))
+            self.assertEqual(FIT.advise(16.0, 32.0, backend=backend)["download_gb"], FIT.advise(16.0, 32.0, backend=backend, on_main=True)["download_gb"])
+        self.assertEqual(FIT.advise(16.0, 32.0, backend="hip")["download_gb"], FIT.advise(16.0, 32.0, backend="hip", on_main=False)["download_gb"])
+        self.assertLess(FIT.advise(16.0, 32.0, backend="hip")["download_gb"], FIT.advise(16.0, 32.0, backend="cuda")["download_gb"])          # the main route also writes the converted dense GGUF
+        rows = FIT.rows(12.0, 32.0, backend="cuda")
+        self.assertEqual([r["mode"] for r in rows], [FIT.mode_of(r["build"], 12.0, 32.0, r["ple"], backend="cuda", on_main=True) for r in rows])
+
+
 class EngineDeclares(unittest.TestCase):
-    def build(self, backend, shape, variant="", features=None):
+    def build(self, backend, shape, variant="", features=None, include=()):
         import package_engine
         with tempfile.TemporaryDirectory() as td:
             src, out = Path(td) / "src", Path(td) / "out"
             src.mkdir()
             (src / "strata").write_bytes(b"\x7fELF fake")
             (src / "strata-q4-lite").write_bytes(b"\x7fELF fake 2")
-            folder = package_engine.build(src, backend, "9.9.9", "linux-x86_64", out, archs=("sm_86",) if backend != "cpu" else (), include=["strata-q4-lite"], variant=variant, shape=shape, features=features)
+            folder = package_engine.build(src, backend, "9.9.9", "linux-x86_64", out, archs=("sm_86",) if backend != "cpu" else (), include=list(include), variant=variant, shape=shape, features=features)
             return json.loads((folder / "engine-component.json").read_text(encoding="utf-8"))
 
     def test_a_q4_lite_package_on_cuda_declares_strata_on_main(self):
         with mock.patch.object(sys.modules["package_engine"] if "package_engine" in sys.modules else __import__("package_engine"), "_build_machine_runpaths", return_value=[]):
             m = self.build("cuda", "q4_lite")
-        self.assertEqual(m["features"], ["strata_on_main"])
+        self.assertEqual(m["features"], ["strata_on_main", "strata_q4s_tier", "strata_spec_long_ctx"])   # + the page-locked tier word and --spec-long-ctx (CUDA only)
         self.assertEqual(m["shape"], "q4_lite")
+        self.assertNotIn("strata-q4-lite", [f["path"] for f in m["files"]])                                # one engine: the program is not packaged (it is not selected without --include)
 
-    def test_other_packages_declare_nothing(self):
+    def test_other_packages_declare_nothing_they_did_not(self):
         import package_engine
         with mock.patch.object(package_engine, "_build_machine_runpaths", return_value=[]):
             self.assertNotIn("features", self.build("cuda", ""))                         # the Strata engine itself
-            self.assertEqual(self.build("sycl", "q4_lite", variant="port")["features"], ["strata_on_main"])   # 0.2.30: the SYCL port package declares the main route too (its `strata` is the q4_lite engine with the Q4S route); build_sycl_port_* add strata_tiers
-            self.assertEqual(self.build("cuda", "q4_lite", features=["x"])["features"], ["strata_on_main", "x"])
+            self.assertEqual(self.build("sycl", "q4_lite", variant="port")["features"], ["strata_on_main"])
+            self.assertEqual(self.build("cuda", "q4_lite", features=["x"])["features"], ["strata_on_main", "strata_q4s_tier", "strata_spec_long_ctx", "x"])
+
+    def test_only_a_hip_package_may_carry_the_program(self):
+        import package_engine
+        with mock.patch.object(package_engine, "_build_machine_runpaths", return_value=[]):
+            for backend in ("cuda", "sycl"):
+                with self.assertRaises(SystemExit) as cm:
+                    self.build(backend, "q4_lite", include=["strata-q4-lite"])
+                self.assertIn("one engine", str(cm.exception))
 
     def test_the_manifest_word_is_the_one_the_control_reads(self):
         import package_engine
         self.assertEqual(package_engine.MAIN_ROUTE_FEATURE, F.ENGINE_CAPABILITY_FLAGS["strata_on_main"])
+        self.assertEqual(package_engine.Q4S_TIER_FEATURE, F.ENGINE_CAPABILITY_FLAGS["q4s_tier"])
+        self.assertEqual(package_engine.SPEC_LONG_FEATURE, F.ENGINE_CAPABILITY_FLAGS["spec_long_ctx"])
         self.assertEqual(package_engine.Q4_LITE_SHAPE, F.SHAPE)
 
 

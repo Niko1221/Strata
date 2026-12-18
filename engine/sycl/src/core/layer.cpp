@@ -757,7 +757,13 @@ int64_t qsa_kv_resident() { return g_kv_resident; }
 int64_t qsa_kv_resident_min() { return 20480; }
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
 
-uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
+uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells, bool external_kv_pool,
+                         bool with_page_table) {
+    // #9141 widened the declaration (include/strata/core/layer.hpp) for the CUDA shared KV pool; the SYCL engine has none: defaults only
+    if (external_kv_pool || !with_page_table) {
+        std::fprintf(stderr, "qsa_state_bytes: the shared KV pool is not available in the SYCL engine\n");
+        std::abort();
+    }
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     uint64_t n = 0;
@@ -777,7 +783,13 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 }
 
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
-                        const QsaState* share_rope, int64_t ring_cells) {
+                        const QsaState* share_rope, int64_t ring_cells, const std::shared_ptr<SharedKvArena>& shared_arena,
+                        std::shared_ptr<SharedKvBinding>* shared_binding, int32_t shared_layer_idx) {
+    (void) shared_layer_idx;
+    if (shared_arena || shared_binding) {   // #9141's shared KV pool is CUDA only (see qsa_state_bytes)
+        std::fprintf(stderr, "qsa_state_init: the shared KV pool is not available in the SYCL engine\n");
+        std::abort();
+    }
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     const int64_t pages = p.pages;

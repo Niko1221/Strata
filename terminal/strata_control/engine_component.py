@@ -202,6 +202,12 @@ def newest_installed_version(root: Path | None = None) -> str | None:
     return max((item.version for item in found), key=_version_key, default=None)
 
 
+def _shape_label(shape: str) -> str:
+    """The plain name of a model shape's engine for a line a person reads (shape_engine.label: the model's own name off AMD, never `q4_lite`)."""
+    from strata_control import shape_engine
+    return shape_engine.label(shape)
+
+
 def cached_notice(root: Path | None = None) -> str | None:
     """"update available (x.y.z): run `strata update`" from the last explicit check, or None. Reads one small local file; it never
     touches the network, so showing it at a start does not break the rule that only an update step downloads.
@@ -210,7 +216,7 @@ def cached_notice(root: Path | None = None) -> str | None:
     recorded then (an app install, an update, a rollback), and an engine that is not newer than the installed one is never offered."""
     offers = cached_offers(root)
     parts = ([f"engine {offers['engine']}"] if offers.get("engine") else []) + \
-            [f"engine {row['version']} for {row.get('title') or shape}" for shape, row in (offers.get("shapes") or {}).items()] + \
+            [f"engine {row['version']} for {row.get('title') or _shape_label(shape)}" for shape, row in (offers.get("shapes") or {}).items()] + \
             ([f"app {offers['app']}"] if offers.get("app") else [])
     return f"update available ({', '.join(parts)}): run `strata update`" if parts else None
 
@@ -935,6 +941,20 @@ def cuda_archs_present(environ=None) -> list[str]:
         if match:
             found.append(f"sm_{match.group(1)}{match.group(2)}")
     return found
+
+
+def cuda_cards_present() -> list[dict]:
+    """[{"arch": "sm_86", "mib": 24576, "name": "NVIDIA GeForce RTX 3090"}, ...] for each NVIDIA card nvidia-smi reports, in its order (the compute capability, the total memory in MiB and the name; mib 0 when the
+    memory field is not a number, e.g. a chip that shares the system memory).  Empty when nvidia-smi cannot say or its three answers do not line up.  Windows and Linux (the same nvidia-smi)."""
+    caps, mems, names = _smi_query("compute_cap"), _smi_query("memory.total"), _smi_query("name")
+    if not caps or not (len(caps) == len(mems) == len(names)):
+        return []
+    out = []
+    for cap, mem, name in zip(caps, mems, names):
+        match = re.fullmatch(r"(\d+)\.(\d+)", cap.strip())
+        size = re.match(r"\s*(\d+)\s*(MiB)?\s*$", mem)
+        out.append({"arch": f"sm_{match.group(1)}{match.group(2)}" if match else "", "mib": int(size.group(1)) if size else 0, "name": name.strip()})
+    return out
 
 
 def narrow_archs(archs: list[str], devices) -> list[str]:
