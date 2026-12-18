@@ -90,3 +90,73 @@ kernel void mtp_embed(device const uchar* W [[buffer(0)]], device const int* dou
 #define EMB(F) EMB_(F)
 EMB(T_BF16) EMB(T_Q8_0) EMB(T_Q4_0) EMB(T_Q5_0) EMB(T_IQ4_NL) EMB(T_IQ4_XS) EMB(T_Q2_0) EMB(T_IQ3_S) EMB(T_Q3_K)
 EMB(T_Q4_K) EMB(T_Q5_K) EMB(T_Q6_K) EMB(T_IQ3_XXS)
+
+// Batched multi-slot MTP pick & embed (STRATA_KQP_METAL=1): grid (n_slots)
+struct PickBatchArgs {
+    uint nv;
+    uint j;
+    uint use_map;
+    uint stride;   // MAXT (dout / dprob laid out as [step][slot])
+};
+
+kernel void mtp_pick_batch(device const float* lg [[buffer(0)]], device const int* pick [[buffer(1)]],
+                           device const int* vmap [[buffer(2)]], device int* dout [[buffer(3)]],
+                           device float* dprob [[buffer(4)]], constant PickBatchArgs& a [[buffer(5)]],
+                           uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                           ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float part[32];
+    const uint r = tg.x;
+    device const float* lgr = lg + ulong(r) * a.nv;
+    const int di = pick[r];
+    const float mx = lgr[di];
+    float s = 0.0f;
+    for (uint i = tid; i < a.nv; i += 1024) s += exp(lgr[i] - mx);
+    s = simd_sum(s);
+    if (lane == 0) part[sg] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float t = 0.0f;
+        for (int k = 0; k < 32; ++k) t += part[k];
+        dout[a.j * a.stride + r] = a.use_map ? vmap[di] : di;
+        dprob[a.j * a.stride + r] = 1.0f / t;
+    }
+}
+
+struct EmbBatchArgs {
+    uint n;
+    uint row_bytes;
+    uint j;
+    uint stride;
+};
+
+template <int F>
+kernel void mtp_embed_batch(device const uchar* W [[buffer(0)]], device const int* dout [[buffer(1)]],
+                            device const float* posv [[buffer(2)]], device float* y [[buffer(3)]],
+                            constant EmbBatchArgs& a [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],
+                            ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr int UNIT = fmt<F>::UNIT, H = UNIT / 2;
+    threadgroup uint tab[fmt<F>::TAB];
+    load_tab<F>(tab, tid, 256);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint r = tg.x;
+    device const uchar* row = W + (ulong) dout[a.j * a.stride + r] * a.row_bytes;
+    device float* yr = y + ulong(r) * a.n;
+    const int U = int(a.n) / UNIT;
+    for (int u = tid; u < U; u += 256) {
+        float q[UNIT], ps[UNIT], xsum[2];
+        float4 sc;
+        Dec<F>::run(row, u, q, sc, tab);
+        X<F>::load(posv, posv, u, ps, xsum);
+        for (int j = 0; j < UNIT; ++j) {
+            const int pos = int(ps[j]);
+            const float d = j < H ? sc.x : sc.y;
+            const float m = (UNIT == 16 || j < 16) ? sc.z : sc.w;
+            yr[pos] = d * (q[j] * kind_scale<F>(pos)) - m;
+        }
+    }
+}
+
+#define EMBB_(F) template [[host_name("mtp_embed_batch_" #F)]] kernel decltype(mtp_embed_batch<F>) mtp_embed_batch<F>;
+#define EMBB(F) EMBB_(F)
+EMBB(T_BF16) EMBB(T_Q8_0) EMBB(T_Q4_0) EMBB(T_Q5_0) EMBB(T_IQ4_NL) EMBB(T_IQ4_XS) EMBB(T_Q2_0) EMBB(T_IQ3_S) EMBB(T_Q3_K)
+EMBB(T_Q4_K) EMBB(T_Q5_K) EMBB(T_Q6_K) EMBB(T_IQ3_XXS)
