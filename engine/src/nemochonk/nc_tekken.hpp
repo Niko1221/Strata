@@ -561,6 +561,36 @@ struct TekkenTokenizer {
         std::vector<ToolCall> tool_calls;
     };
 
+    static std::vector<ChatMessage> normalize_v15_messages(const std::vector<ChatMessage>& messages) {
+        std::vector<ChatMessage> norm;
+        norm.reserve(messages.size());
+        for (const auto& m : messages) {
+            if (m.role == "system" || m.role == "developer") continue;
+            const std::string eff_role =
+                (m.role == "assistant") ? "assistant" : ((m.role == "tool") ? "tool" : "user");
+            if (!norm.empty() && norm.back().role == eff_role &&
+                (eff_role == "user" || eff_role == "assistant")) {
+                auto& prev = norm.back();
+                if (!m.content.empty()) {
+                    if (!prev.content.empty()) prev.content += "\n\n";
+                    prev.content += m.content;
+                }
+                if (eff_role == "assistant") {
+                    if (!m.reasoning_content.empty()) {
+                        if (!prev.reasoning_content.empty()) prev.reasoning_content += "\n\n";
+                        prev.reasoning_content += m.reasoning_content;
+                    }
+                    prev.tool_calls.insert(prev.tool_calls.end(), m.tool_calls.begin(), m.tool_calls.end());
+                }
+            } else {
+                ChatMessage copy = m;
+                copy.role = eff_role;
+                norm.push_back(std::move(copy));
+            }
+        }
+        return norm;
+    }
+
     std::vector<int> encode_chat_v15_messages(const std::vector<ChatMessage>& messages,
                                               const std::string& reasoning_effort = "low",
                                               const std::string& tools_json = "") const {
@@ -599,8 +629,8 @@ struct TekkenTokenizer {
             ids.insert(ids.end(), jids.begin(), jids.end());
             ids.push_back(ID_SETTINGS_END);
         }
-        for (const auto& m : messages) {
-            if (m.role == "system" || m.role == "developer") continue;
+        const auto norm_msgs = normalize_v15_messages(messages);
+        for (const auto& m : norm_msgs) {
             if (m.role == "assistant") {
                 if (!m.reasoning_content.empty()) {
                     ids.push_back(ID_THINK);
@@ -633,7 +663,7 @@ struct TekkenTokenizer {
                 ids.push_back(ID_INST_END);
             }
         }
-        if (reasoning_effort == "none" && !messages.empty() && messages.back().role != "assistant") {
+        if (reasoning_effort == "none" && !norm_msgs.empty() && norm_msgs.back().role != "assistant") {
             ids.push_back(ID_THINK);
             ids.push_back(ID_THINK_END);
         }

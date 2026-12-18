@@ -1804,6 +1804,32 @@ static bool test_mmproj_gguf() {
     return pass;
 }
 
+static bool test_tekken_consecutive_turns() {
+    using Msg = TekkenTokenizer::ChatMessage;
+    using TC  = TekkenTokenizer::ToolCall;
+    std::vector<Msg> in = {
+        {"system", "sys", "", {}},
+        {"user", "x", "", {}},
+        {"user", "y", "", {}},
+        {"user", "", "", {}},
+        {"assistant", "a", "think1", {}},
+        {"assistant", "b", "", {TC{"f", "{}"}}},
+        {"tool", "res1", "", {}},
+        {"tool", "res2", "", {}},
+    };
+    auto out = TekkenTokenizer::normalize_v15_messages(in);
+    bool pass = (out.size() == 4) &&
+                (out[0].role == "user" && out[0].content == "x\n\ny") &&
+                (out[1].role == "assistant" && out[1].content == "a\n\nb" &&
+                 out[1].reasoning_content == "think1" && out[1].tool_calls.size() == 1 &&
+                 out[1].tool_calls[0].name == "f") &&
+                (out[2].role == "tool" && out[2].content == "res1") &&
+                (out[3].role == "tool" && out[3].content == "res2");
+    std::printf("[%s] Tekken v15 consecutive user/assistant normalization (8->4 turns)\n",
+                pass ? "PASS/CHECK" : "FAIL");
+    return pass;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -1828,6 +1854,7 @@ int main() {
     ok &= test_gpu_sampling();
     ok &= test_mxfp4_tc_grouped_parity();
     ok &= test_mmproj_gguf();
+    ok &= test_tekken_consecutive_turns();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
