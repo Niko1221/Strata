@@ -15,6 +15,7 @@
 //   8. Exact pre-cache VRAM savings accounting at 32K / 64K / 128K (INT8 and FP16 KV).
 
 #include "strata/program/batch_direct_slot.hpp"
+#include "strata/core/slot_drafter_fit.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -71,6 +72,40 @@ bds::Config make_eligible_cfg() {
     c.mtp_enabled = true;
     c.batch_mtp = true;
     return c;
+}
+
+void test_prefill_admission() {
+    // B8 at 128K, with just enough memory for the resident case. The streamed
+    // case must include its staging pages. The skipped main has no QSA state.
+    struct Qsa { int64_t max_cells, stage_pages; };
+    struct Session { const Qsa* qsa; };
+    constexpr uint64_t mib = 1ull << 20;
+    for (bool streamed : {false, true}) {
+        const Qsa qsa{131072, streamed ? 32768 : 0};
+        const Session slot{&qsa};
+        for (bool direct : {false, true}) {
+            const Session main{direct ? nullptr : &qsa};
+            int estimates = 0;
+            auto admit = [&](const Session* first) {
+                const auto* sizing = bds::admission_session(direct, main, first);
+                if (!sizing) return;
+                ++estimates;
+                CHECK(sizing == (direct ? &slot : &main));
+                CHECK(sizing->qsa != nullptr);
+                if (!sizing->qsa) return;
+                CHECK(sizing->qsa->max_cells == 131072);
+                const uint64_t stage = sizing->qsa->stage_pages * 4096ull;
+                const auto fit = strata::core::slot_drafter_fit(8, 1536 * mib, 160 * mib,
+                                                                8 * (1536 + 160) * mib, stage, true);
+                CHECK(fit.slots == 8);
+                CHECK(fit.drop_slot_drafters == streamed);
+            };
+            admit(nullptr);
+            CHECK(estimates == (direct ? 0 : 1));
+            admit(&slot);
+            CHECK(estimates == 1);
+        }
+    }
 }
 
 void test_startup_eligibility() {
@@ -957,6 +992,7 @@ void test_v4_single_slot_eviction_and_drop_lifecycle() {
 int main() {
     test_env_parser();
     test_startup_eligibility();
+    test_prefill_admission();
     test_deferred_gdn_distinctness();
     test_window_cap();
     test_solo_slot_selection();

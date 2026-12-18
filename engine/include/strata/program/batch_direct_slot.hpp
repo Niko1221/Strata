@@ -125,6 +125,15 @@ inline bool slot_protected_from_pad(bool direct_slot_on, int slot, int direct_sl
     return co_held || (direct_slot_on && slot >= 0 && slot == direct_slot);
 }
 
+/// Price prefill exactly once. Ordinary sessions are ready before carving slots.
+/// A direct-slot main session has no QSA state until after admission. Wait for
+/// the first real slot so the estimator also sees the streamed KV layout.
+template <class Session>
+inline const Session* admission_session(bool direct, const Session& main, const Session* first_slot) noexcept {
+    if (direct) return first_slot;
+    return first_slot ? nullptr : &main;
+}
+
 /// Resolves per-slot pinned host KV bytes for STRATA_SLOT_RAM_RESERVE_GIB before slot carving:
 /// when direct-slot skips main session allocation, qsa_kv_host_bytes() is still 0, so use the
 /// analytic per-slot host KV byte count instead.

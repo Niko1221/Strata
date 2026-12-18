@@ -9984,7 +9984,7 @@ int main(int argc, char** argv) {
             const uint64_t bytes = strata::core::session_bytes(g, o.max_context, K, lo, hi, slot_cfg_ptr);
             if (k == 0) bytes0 = bytes;
             size_t fb0 = 0, tb0 = 0;
-            cudaMemGetInfo(&fb0, &tb0);
+            const bool have_fb0 = cudaMemGetInfo(&fb0, &tb0) == cudaSuccess;
             if (use_shared_k) {
                 const auto st_info = slot_cfg.arena->stats();
                 std::fprintf(stderr, "strata generate: STRATA_SHARED_KV_POOL=1 (STRATA_PREFIX_COW=%d): CUDA%d shared KV pool "
@@ -9994,19 +9994,31 @@ int main(int argc, char** argv) {
                              (double) st_info.pool_bytes / 1048576.0, fit,
                              (double) bytes / 1073741824.0, (double) full_bytes / 1073741824.0);
             }
-            if (k == 0) {   // R9700 (STRATA_R9700_Q4=1, one card): cap the resident slots so every expert stays in VRAM
+            const auto check_slot_budget = [&](const strata::core::SessionState* first_slot) {
+                if (k != 0) return;
+                const auto* sizing = strata::program::batch_direct_slot::admission_session(batch_direct_slot, ss, first_slot);
+                if (!sizing) return;
+                // Both budgets charge every slot. Use the snapshot from before the first allocation.
+                const auto free_for_slots = [&](size_t& available) {
+                    if (batch_direct_slot) {
+                        available = fb0;
+                        return have_fb0;
+                    }
+                    size_t total = 0;
+                    return cudaMemGetInfo(&available, &total) == cudaSuccess;
+                };
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
                 if (strata::core::r9700_q4_active() && stages.empty() && !multi_gpu &&
                     strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_BATCH_PRESERVE_EXPERTS", true)) {
-                    size_t fb_pre = 0, tb_pre = 0;
-                    if (cudaMemGetInfo(&fb_pre, &tb_pre) == cudaSuccess) {
+                    size_t fb_pre = 0;
+                    if (free_for_slots(fb_pre)) {
                         const strata::kernels::cpu::ExpertLayout& xl = strata::kernels::cpu::expert_layout();
                         uint64_t exp_bytes = 0;
                         for (int64_t l = 0; l < g.n_layers; ++l)
                             exp_bytes += (uint64_t) g.n_expert * (!xl.native || (size_t) l < xl.bytes.size() ? xl.blob_bytes(l) : xl.max_blob);
                         exp_bytes += (exp_bytes >> 6);   // +1.5% guard/alignment
                         const uint64_t pf_own = o.prefill_chunk > 0
-                            ? strata::prefill::Prefill::bytes_needed_owned(g, ss, o.prefill_chunk, true) : 0;
+                            ? strata::prefill::Prefill::bytes_needed_owned(g, *sizing, o.prefill_chunk, true) : 0;
                         const uint64_t res_b = (uint64_t) std::max(o.vram_reserve_mib, 512) << 20;
                         const uint64_t head_b = 3328ULL << 20;   // verifier + bitplane head + HIP graphs + owned prompt headroom
                         const uint64_t keep_free = exp_bytes + pf_own + res_b + head_b;
@@ -10037,8 +10049,8 @@ int main(int argc, char** argv) {
                 // (strata/core/slot_drafter_fit.hpp).  A plain --batch and the DFlash2 slot drafts keep the 0.2.33 path.
                 if (batch_mtp && !batch_df2_wanted && !o.mtp.empty() && stages.empty() && !multi_gpu && fit >= 2 && bytes > 0 &&
                     !slot_kv_elastic && !slot_gdn_elastic && !use_shared_k) {
-                    size_t fb_pre = 0, tb_pre = 0;
-                    if (cudaMemGetInfo(&fb_pre, &tb_pre) == cudaSuccess) {
+                    size_t fb_pre = 0;
+                    if (free_for_slots(fb_pre)) {
                         const int64_t mtp_ring = (o.mtp_window > 0 && o.mtp_window < o.max_context)
                             ? (o.mtp_window + 4LL * (int64_t) pm_drafter_rows() + 64LL) : 0LL;
                         const bool kv_h_was = strata::core::qsa_kv_hybrid();
@@ -10051,7 +10063,7 @@ int main(int argc, char** argv) {
                         const uint64_t solo_draft_b = 1088ULL << 20;
                         const uint64_t head_b = !o.native_head_gguf.empty() ? (512ULL << 20) : 0ULL;
                         const uint64_t pf_min_b = o.prefill_chunk > 0
-                            ? strata::prefill::Prefill::bytes_needed_owned(g, ss, std::min<int64_t>(o.prefill_chunk, 256), true) : 0ULL;
+                            ? strata::prefill::Prefill::bytes_needed_owned(g, *sizing, std::min<int64_t>(o.prefill_chunk, 256), true) : 0ULL;
                         const uint64_t res_b = (uint64_t) std::max(o.vram_reserve_mib, 300) << 20;
                         const uint64_t min_cache_b = (o.expert_cache != 0) ? (384ULL << 20) : 0ULL;
                         const uint64_t keep_free = solo_draft_b + head_b + pf_min_b + res_b + min_cache_b;
@@ -10069,7 +10081,8 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-            }
+            };
+            check_slot_budget(nullptr);
             for (int b = 0; b < fit; ++b) {
                 auto u = std::make_unique<strata::core::SessionState>();
                 void* buf = nullptr;
@@ -10085,6 +10098,7 @@ int main(int argc, char** argv) {
                     fit = b;
                     break;
                 }
+                if (b == 0) check_slot_budget(u.get());
                 strata::core::session_zero(*u, g, nullptr, nullptr);
                 bslot_ss[k].push_back(std::move(u));
                 bslot_bufs[k].push_back(buf);
