@@ -67,6 +67,10 @@ struct ArchConfig {
     bool drafting_default_on = false;  // DMTP-5 is off by default until it measures faster than plain decode on this class
     float dcut = 0.22f;
     int max_draft_slots = 4;
+    // --- expert kernels, int8 dp4a path (ncx_sm86_experts.cuh): activation quantised per 128-block, weights decoded to packed int8 ---
+    double cpu_off_pool_frac = 0;  // > 0: no CPU experts for the misses when the VRAM pool holds at least this share of all experts (user --cpu-experts / NCX_CPU_EXPERTS win)
+    bool trunk_dp = false;      // dp4a single-token trunk GEMV with 16-bit activation planes (ncx_sm86_trunk.cuh)
+    int expert_i8 = 0;          // 0 float kernels, 1 int8 activations, 2 16-bit activations (two int8 planes)
     // --- misc ---
     int default_tmax = 512;     // prefill chunk (tokens) when --tmax is not given
     bool measured = false;      // true only for entries measured on a card of this class
@@ -117,7 +121,17 @@ inline ArchConfig arch_table(ArchClass c) {
             break;
         case ArchClass::BW_SMALL: k.source = "COPY of BW-big (PRO 6000), not measured: fewer SMs / smaller L2 (nc-vast)"; break;
         case ArchClass::ADA: k.source = "COPY of BW-big (PRO 6000), not measured (nc-vast)"; break;
-        case ArchClass::AMPERE: k.source = "COPY of BW-big (PRO 6000), not measured (nc-sm86)"; k.default_tmax = 256; break;
+        case ArchClass::AMPERE:
+            // RTX 3090 (Vast, EPYC 7B12, PCIe4 x16), Compact + Ultra, 12-18: kbench layer-call 103-144 us -> 53-58 us with the dp4a expert path (16-bit activations,
+            // golden unchanged); the launch shapes only matter for the float path (kept at the measured best 2 / 2); default_tmax is re-measured below.
+            k.measured = true;
+            k.source = "RTX 3090 sm_86 (82 SMs, 6 MiB L2, PCIe4 x16) nc-sm86 12-18";
+            k.expert_i8 = 2;
+            k.cpu_off_pool_frac = 0.35;  // 3090 Compact: pool 40% of the experts, copy path 90.7 tok/s vs CPU experts 83.7-85.5
+            k.w1_rows_per_warp = 2;
+            k.w2_passes = 2;
+            k.default_tmax = 1024;  // 3090 Compact prefill 4096: tmax 128 272, 256 369, 512 480, 1024 593, 2048 680 tok/s (decode 90.5 / 90.2 / 89.8 / 89.5 / 88.8)
+            break;
         case ArchClass::GB10: k.source = "COPY of BW-big (PRO 6000), not measured: UMA, 48 SMs (nc-spark)"; break;
         // Measured by nc-vast2 on Vast rentals 12-18 (Compact pack, pool mode, bench prefill 2048 / decode 128, 2 repeats; golden = 10 teacher prompts, 1403 positions).
         // Expert-kernel shapes (W1R/W2P), graphs (pool mode never captures), scratch policy move decode by <= 3% on these cards: decode is bound by PCIe expert
@@ -158,6 +172,8 @@ inline void arch_apply_env(ArchConfig& k) {
     if (const char* v = std::getenv("NCX_DRAFT")) k.drafting_default_on = std::atoi(v) != 0;
     if (const char* v = std::getenv("NCX_DCUT")) k.dcut = (float)std::atof(v);
     k.default_tmax = env_int("NCX_TMAX", k.default_tmax);
+    k.expert_i8 = env_int("NCX_EXP_I8", k.expert_i8);
+    k.trunk_dp = env_int("NCX_TRUNK_DP", k.trunk_dp ? 1 : 0) != 0;
     if (const char* v = std::getenv("NCX_EXPERT_INT8")) k.expert_int8 = std::atoi(v) != 0;
     if (k.w1_rows_per_warp != 1 && k.w1_rows_per_warp != 2 && k.w1_rows_per_warp != 4) k.w1_rows_per_warp = 4;
     if (k.w2_passes != 1 && k.w2_passes != 2 && k.w2_passes != 4) k.w2_passes = 4;
@@ -169,7 +185,8 @@ inline void arch_print(const ArchInfo& a, const ArchConfig& k) {
                  "scratch 1/%d [%d..%d] slots, reserve %.3f GiB, drafting default %s, tmax %d\n",
                  a.name.c_str(), a.sm, a.sm_count, a.l2_bytes / 1048576.0, a.vram_bytes / 1073741824.0, a.integrated ? "UMA" : "discrete", arch_class_name(a.cls),
                  k.source, k.measured ? "" : " [UNMEASURED COPY]", k.w1_rows_per_warp, k.w2_passes, k.graphs ? "on" : "off", k.graph_max_t, k.scratch_div,
-                 k.scratch_min, k.scratch_max, k.reserve_gib, k.drafting_default_on ? "on" : "off", k.default_tmax);
+                 k.scratch_min, k.scratch_max, k.reserve_gib, k.drafting_default_on ? "on" : "off", k.default_tmax,
+                 k.expert_i8 >= 2 ? "int8 dp4a, 16-bit activations" : (k.expert_i8 == 1 ? "int8 dp4a, int8 activations" : (k.expert_int8 ? "int8 (nc-cuda path)" : "float")));
 }
 
 }  // namespace ncx
