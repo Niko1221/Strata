@@ -1,9 +1,9 @@
 {
   "name": "strata",
   "private": true,
-  "version": "0.12.7",
+  "version": "0.13.0",
   "type": "module",
-  "description": "Strata \u2014 local AI, tuned to one model. Web shell + engine host.",
+  "description": "Strata — local AI, tuned to one model. Web shell + engine host.",
   "scripts": {
     "dev": "node scripts/dev.mjs",
     "dev:web": "vite",
