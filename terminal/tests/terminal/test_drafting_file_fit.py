@@ -137,7 +137,7 @@ class ARenamedFileAtStart(unittest.TestCase):
                 with tempfile.TemporaryDirectory() as tmp:
                     cfg, data = self.config(tmp, name, gguf_header(), mode)
                     original = list(cfg["args"])
-                    decision = drafting.apply(cfg, data_dir=data, backend="cuda", archs=["sm_120"])
+                    decision = drafting.apply(cfg, data_dir=data, backend="cuda", archs=["sm_86"])      # a card where Auto keeps the MTP for the Coder too (not in AUTO_DFLASH2_NAMED)
                     self.assertEqual((decision.drafter, decision.note), ("mtp", ""), name)
                     self.assertEqual(cfg["args"], original)
 
@@ -182,7 +182,7 @@ class ARenamedFileAtStart(unittest.TestCase):
             cfg, data = self.config(tmp, "my-copy", gguf_header(arch="llama"), "auto")
             with mock.patch.object(drafting, "file_fit", side_effect=AssertionError("the family is the answer")):
                 self.assertEqual(drafting.apply(cfg, data_dir=data, family="qwen", backend="cuda", archs=["sm_120"]).drafter, "dflash2")
-                self.assertEqual(drafting.apply(dict(cfg), data_dir=data, family="coder", backend="cuda", archs=["sm_120"]).drafter, "mtp")
+                self.assertEqual(drafting.apply(dict(cfg), data_dir=data, family="coder", backend="cuda", archs=["sm_86"]).drafter, "mtp")
 
 
 class AKnownSetUnderAnotherName(unittest.TestCase):

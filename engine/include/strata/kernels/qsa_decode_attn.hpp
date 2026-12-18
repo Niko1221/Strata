@@ -101,4 +101,17 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
 bool qsa_prompt_attn_rx6700_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                                   int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream);
 
+/// PR 3.1 (STRATA_QSA_VERIFY_SHARE): QSA Anchor Block-Index Sharing across M = 2..9 verify rows.
+/// Reads each selected KV page ONCE across all `n_q` verify rows over `shared_ids[0 .. *d_shared_n - 1]`,
+/// applying exact per-row causal masking `cell <= steps[m][kStepPos]`. 100% CUDA-Graph capturable.
+bool qsa_decode_attn_verify_shared(const float* q, const QsaAttnPools& pools, const int32_t* shared_ids,
+                                   const int32_t* d_shared_n, const int32_t* steps, int64_t cap, const QsaShapes& s,
+                                   float* scratch, float* attn, int64_t n_q, void* stream);
+
+/// R9700 (gfx1201) 0-ULP fused batch attention + sigmoid gate (from q_full) + Q8_1 quantization directly into x_q8_1.
+/// Bit-identical to qsa_decode_attn_batch + native_qsa_gate_apply + native_quantize_q8_1, eliminating 2 launches & 14 MB traffic.
+void qsa_decode_attn_batch_gated_q8(const float* q, const QsaAttnPools& pools, const int32_t* ids,
+                                    const int32_t* steps, int64_t cap, const QsaShapes& s, float* scratch,
+                                    const float* q_full, void* x_q8_1, int64_t n_q, void* stream);
+
 }  // namespace strata::kernels
