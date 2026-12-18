@@ -3272,7 +3272,12 @@ class OutputParser:
         out = []
         for raw, call in self.pending:
             if call is not None and deliver:
-                out.append(self._emit_call(call))
+                # ai-factory (2026-12-19): a held call takes the road an announced one takes: _resolved_call remaps a
+                # parameter's spelling (path -> file_path) and emits the alias receipt.  Sent as the parser read it, a
+                # bare path-only write reached the client unremapped and its binding refused it (ticket 2026-11-23).
+                nested = any(isinstance(v, str) and ("<parameter=" in v or "<function=" in v)
+                             for v in call.arguments.values())
+                out += self._resolved_call(call, raw, nested=nested)
                 self.rescued += 1
             elif call is None or not deliver:
                 if call is not None:
