@@ -90,7 +90,16 @@ struct Pack {
         auto it = index.find(name);
         return it == index.end() ? nullptr : &tensors[(size_t)it->second];
     }
-    const uint8_t* ptr(const Tensor& t) const { return map + t.off; }
+    // Section 1 is read once, sequentially, into RAM (read_sec1) instead of being faulted in page by page
+    uint8_t* sec1buf = nullptr;
+    const uint8_t* ptr(const Tensor& t) const {
+        if (sec1buf && t.off >= sec_off[1] && t.off + t.bytes <= sec_off[1] + sec_len[1]) return sec1buf + (t.off - sec_off[1]);
+        return map + t.off;
+    }
+    bool read_sec1(std::string& err, int threads = 4);
+    void release_sec1();
+    // read [off, off+n) of the file with pread (sequential/large requests, no page-fault storm)
+    bool pread_all(void* dst, uint64_t off, uint64_t n) const;
     const Expert& expert(int moe_slot, int e) const { return experts[(size_t)moe_slot * (size_t)n_experts + (size_t)e]; }
 };
 

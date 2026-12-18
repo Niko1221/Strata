@@ -1,6 +1,9 @@
 #include "ncx_pack.hpp"
 
+#include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -163,7 +166,48 @@ static uint64_t rd64(const uint8_t* p) { uint64_t v; std::memcpy(&v, p, 8); retu
 static uint32_t rd32(const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); return v; }
 static uint16_t rd16(const uint8_t* p) { uint16_t v; std::memcpy(&v, p, 2); return v; }
 
+bool Pack::pread_all(void* dst, uint64_t off, uint64_t n) const {
+    uint8_t* d = (uint8_t*)dst;
+    while (n > 0) {
+        ssize_t r = ::pread(fd, d, (size_t)std::min<uint64_t>(n, 1ull << 30), (off_t)off);
+        if (r <= 0) return false;
+        d += r;
+        off += (uint64_t)r;
+        n -= (uint64_t)r;
+    }
+    return true;
+}
+
+bool Pack::read_sec1(std::string& err, int threads) {
+    if (sec1buf) return true;
+    void* m = mmap(nullptr, (size_t)sec_len[1], PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED) { err = "cannot allocate Section 1 buffer"; return false; }
+    const uint64_t CH = 64ull << 20;
+    std::vector<std::thread> th;
+    std::atomic<uint64_t> next{0};
+    std::atomic<bool> ok{true};
+    for (int t = 0; t < threads; ++t)
+        th.emplace_back([&]() {
+            while (true) {
+                const uint64_t o = next.fetch_add(CH);
+                if (o >= sec_len[1]) break;
+                const uint64_t n = std::min<uint64_t>(CH, sec_len[1] - o);
+                if (!pread_all((uint8_t*)m + o, sec_off[1] + o, n)) ok = false;
+            }
+        });
+    for (auto& x : th) x.join();
+    if (!ok) { munmap(m, (size_t)sec_len[1]); err = "Section 1 read failed"; return false; }
+    sec1buf = (uint8_t*)m;
+    return true;
+}
+
+void Pack::release_sec1() {
+    if (sec1buf) munmap(sec1buf, (size_t)sec_len[1]);
+    sec1buf = nullptr;
+}
+
 void Pack::close() {
+    release_sec1();
     if (map) munmap((void*)map, size);
     map = nullptr;
     if (fd >= 0) ::close(fd);
@@ -181,7 +225,7 @@ bool Pack::open(const std::string& p, std::string& err) {
     void* m = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
     if (m == MAP_FAILED) { err = "mmap failed"; return false; }
     map = (const uint8_t*)m;
-    madvise((void*)map, size, MADV_RANDOM);
+    posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
     if (size < 16384 || std::memcmp(map, "STRATA\0\1", 8) != 0) { err = "not a .strata file"; return false; }
     profile = rd16(map + 12);
     const int nsec = rd16(map + 14);
