@@ -76,6 +76,13 @@ __device__ __forceinline__ int get_int_b2(const void* x, const int& i32) {
     x32 |= x16[2 * i32 + 1] << 16;
     return x32;
 }
+// llama.cpp's get_int_b1: four byte loads, for a word at any alignment (block_mxfp4 is 17 bytes, so its qs is
+// only 1-byte aligned).
+__device__ __forceinline__ int get_int_b1(const void* x, const int& i32) {
+    const uint8_t* x8 = (const uint8_t*) x;
+    return (int) ((uint32_t) x8[4 * i32 + 0] | ((uint32_t) x8[4 * i32 + 1] << 8) |
+                  ((uint32_t) x8[4 * i32 + 2] << 16) | ((uint32_t) x8[4 * i32 + 3] << 24));
+}
 __device__ __forceinline__ int get_int_b4(const void* x, const int& i32) { return ((const int*) x)[i32]; }
 // STRATA_HIP_WAVE32_KERNELS (CMake option, OFF by default): the wave32 HIP rewrites of the IQ2/IQ3 decode (sign
 // negation, 24-bit scale multiplies, no staged sign-mask tables), the DPP reductions and the LDS-only barriers.
@@ -806,6 +813,29 @@ __device__ __forceinline__ float vec_dot_nvfp4_q8_1(const void* __restrict__ vbq
     return sum;
 }
 
+// E8M0 exponent as ggml's ggml_e8m0_to_fp32_half: 2^(e-127) / 2 (kvalues_fp4 holds the E2M1 values doubled), built
+// from its bits - exact in FP32 for every byte, no ldexpf and no architecture-specific instruction.
+__device__ __forceinline__ float e8m0_to_f32_half(uint8_t x) {
+    const uint32_t bits = x < 2 ? (0x00200000u << x) : ((uint32_t) (x - 1) << 23);
+    return __uint_as_float(bits);
+}
+// MXFP4 (ggml type 39): 32 values, one E8M0 scale, E2M1 codes split-half like Q4_0 (byte j = value j and j + 16).
+// Integer nibble extraction and ordinary float multiply only: the same code runs on Ampere (sm_86, no native FP4
+// hardware) and Blackwell (sm_120); no FP4 PTX instruction is used on any architecture.
+__device__ __forceinline__ float vec_dot_mxfp4_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+                                                   const int& kbx, const int& iqs) {
+    const block_mxfp4* bq4 = (const block_mxfp4*) vbq + kbx;
+    const int* q8 = (const int*) bq8_1->qs + iqs;
+    int sumi = 0;
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {   // word l: values 4l..4l+3 (low nibbles) and 16 + 4l.. (high nibbles)
+        const int2 v = get_int_from_table_16(get_int_b1(bq4->qs, iqs + l), kvalues_fp4);
+        sumi = ggml_cuda_dp4a(v.x, q8[l + 0], sumi);
+        sumi = ggml_cuda_dp4a(v.y, q8[l + 4], sumi);
+    }
+    return e8m0_to_f32_half(bq4->e) * __low2float(bq8_1->ds) * (float) sumi;
+}
+
 // ---------------------------------------------------------------- APR trellis types (ggml 144 TQ2_T, 145 TQK6, 146 TQK7)
 // Transcribed from the agention llama.cpp fork's ggml-cuda/tq.cuh (6d3f2b1b8; format in ggml-common-tq.h).  A
 // 128-value block is 8 lanes of 4 trellis steps (16 values); the dot of lane l reads q8_1 block l/2, ints 4(l&1)..
@@ -1054,9 +1084,11 @@ STRATA_TQP_FMT(149)
 #else
 #define STRATA_D_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(7) X(6) X(10) X(11) X(12) X(2) X(3) X(8) X(13) X(40) X(144) X(146) X(147) X(148) X(149)
 #endif
-#define STRATA_MMVQ_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(146) X(147) X(148) X(149)
+#define STRATA_MMVQ_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(39) X(40) X(144) X(145) X(146) X(147) X(148) X(149)
 template<> struct Fmt<40> { static constexpr int qk = 64, ipb = 2, step = 4;     // NVFP4: 2 calls of 32 values
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_nvfp4_q8_1(v, y, kbx, iqs); } };
+template<> struct Fmt<39> { static constexpr int qk = 32, ipb = 1, step = 1;     // MXFP4: 1 call of 32 values
+    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_mxfp4_q8_1(v, y, kbx, iqs); } };
 
 // STRATA_HIP_WAVE32_KERNELS only: DPP row_xmask / permlanex16 butterflies on gfx11/115x/12 (OFF: upstream's shuffles).
 #if STRATA_IQ_W32 && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
@@ -1929,6 +1961,29 @@ template<> struct Split<40> {   // NVFP4: vec_dot_nvfp4_q8_1's two 16-value sub-
             sum += r.sc[i] * __low2float(bq8->ds) * (float) sumi;
         }
         return sum;
+    }
+};
+template<> inline constexpr bool kSplit<39> = true;
+template<> struct Split<39> {   // MXFP4: vec_dot_mxfp4_q8_1's four 4-byte words, weights decoded once per call
+    struct W { int2 v[4]; float sc; };
+    template<bool STAGE_GRID = false>
+    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
+        const block_mxfp4* bq4 = (const block_mxfp4*) vbq + kbx;
+        W r;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) r.v[l] = get_int_from_table_16(get_int_b1(bq4->qs, iqs + l), kvalues_fp4);
+        r.sc = e8m0_to_f32_half(bq4->e);
+        return r;
+    }
+    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+        const int* q8 = (const int*) bq8_1->qs + iqs;
+        int sumi = 0;                                 // the same operations, in the same order, as the dot
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            sumi = ggml_cuda_dp4a(r.v[l].x, q8[l + 0], sumi);
+            sumi = ggml_cuda_dp4a(r.v[l].y, q8[l + 4], sumi);
+        }
+        return r.sc * __low2float(bq8_1->ds) * (float) sumi;
     }
 };
 // APR trellis types: the lane's 16 decoded codebook values (tq_load / tq_apply above)
@@ -4056,6 +4111,21 @@ __device__ void dq_nvfp4(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     }
 }
 
+// MXFP4: one "superblock" = 256 values = 8 blocks of 32; thread tid writes 8 values of block tid / 4.
+// Byte j of qs holds value j (low nibble) and j + 16 (high), one E8M0 scale for the block.
+template<typename dst_t>
+__device__ void dq_mxfp4(const void* vx, int64_t ibs, dst_t* yy, int tid) {
+    const block_mxfp4* x = (const block_mxfp4*) vx + ibs * 8;
+    const int b = tid / 4, part = tid % 4;
+    const float d = e8m0_to_f32_half(x[b].e);
+    for (int j = 0; j < 8; ++j) {
+        const int i = part * 8 + j;
+        const uint8_t byte = x[b].qs[i & 15];
+        const int code = i < 16 ? (byte & 0x0F) : (byte >> 4);
+        yy[b * 32 + i] = cvt<dst_t>((float) kvalues_fp4[code] * d);
+    }
+}
+
 // APR trellis types: one 256-value call = two 128-blocks; thread tid decodes block tid/16, lane (tid/2)%8, steps
 // 2(tid%2)..2(tid%2)+1 (8 values)
 template<int TY, typename dst_t>
@@ -4126,6 +4196,7 @@ __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs,
         case 6: dq_q5_0(vx, ibs, y, tid); break;
         case 2: dq_q4_0(vx, ibs, y, tid); break;
         case 3: dq_q4_1(vx, ibs, y, tid); break;
+        case 39: dq_mxfp4(vx, ibs, y, tid); break;
         case 40: dq_nvfp4(vx, ibs, y, tid); break;
         case 8: dq_q8_0(vx, ibs, y, tid); break;
         case 30: dq_bf16(vx, ibs, y, tid); break;
@@ -4176,9 +4247,9 @@ __global__ void dequant_gu_kernel(int ty, const void* __restrict__ gate, const v
 bool is_iq(int t) {
     return t == 16 || t == 17 || t == 18 || t == 19 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 10 || t == 11 ||
 #ifdef STRATA_Q6K_EXPERTS
-           t == 12 || t == 13 || t == 14 || t == 7 || t == 6 || t == 2 || t == 3 || t == 8 || t == 40 || t == 144 || t == 145 || t == 146 || t == 147 || t == 148 || t == 149;
+           t == 12 || t == 13 || t == 14 || t == 7 || t == 6 || t == 2 || t == 3 || t == 8 || t == 39 || t == 40 || t == 144 || t == 145 || t == 146 || t == 147 || t == 148 || t == 149;
 #else
-           t == 12 || t == 13 || t == 7 || t == 6 || t == 2 || t == 3 || t == 8 || t == 40 || t == 144 || t == 145 || t == 146 || t == 147 || t == 148 || t == 149;
+           t == 12 || t == 13 || t == 7 || t == 6 || t == 2 || t == 3 || t == 8 || t == 39 || t == 40 || t == 144 || t == 145 || t == 146 || t == 147 || t == 148 || t == 149;
 #endif
 }
 // values per block of the types the grouped expert kernels take (0 = none)
@@ -6212,6 +6283,7 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
         case 6: return (size_t) (n / 32) * sizeof(block_q5_0);
         case 2: return (size_t) (n / 32) * sizeof(block_q4_0);
         case 3: return (size_t) (n / 32) * sizeof(block_q4_1);
+        case 39: return (size_t) (n / 32) * sizeof(block_mxfp4);
         case 40: return (size_t) (n / 64) * sizeof(block_nvfp4);
         case 8: return (size_t) (n / 32) * sizeof(block_q8_0);
         case 30: return (size_t) n * 2;   // BF16: the token embedding only (iq_embed_rows, iq_dequant_f32)
@@ -6231,6 +6303,15 @@ void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y,
     launch_pdl(quantize_q8_1_kernel, dim3((unsigned) ((n + 255) / 256)), dim3(256), 0, (cudaStream_t) stream,
                x, (block_q8_1*) y, n);
     check("quantize_q8_1_rows");
+}
+
+bool iq_mmvq_supported(int t) noexcept {
+    switch (t) {
+#define STRATA_MMVQ(T) case T: return true;
+        STRATA_MMVQ_FMTS(STRATA_MMVQ)
+#undef STRATA_MMVQ
+        default: return false;
+    }
 }
 
 void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
