@@ -557,18 +557,28 @@ static inline bool read_http_request(nc_sock_t fd, HttpRequest& req) {
     return true;
 }
 
-static inline std::string extract_message_text(const JVal& content_val) {
+static inline std::string extract_message_text(const JVal& content_val, std::vector<std::string>* out_image_urls = nullptr) {
     if (content_val.type == JVal::Str) return content_val.s;
     if (content_val.type == JVal::Arr) {
         std::string out;
         for (const auto& part : content_val.arr) {
             if (part.type != JVal::Obj) continue;
             const auto* t = part.get("type");
-            if (!t || t->as_str() == "text" || t->as_str() == "input_text") {
+            const std::string tp = t ? t->as_str() : "";
+            if (tp.empty() || tp == "text" || tp == "input_text") {
                 const auto* txt = part.get("text");
                 if (txt && txt->type == JVal::Str) {
                     if (!out.empty()) out.push_back('\n');
                     out += txt->s;
+                }
+            } else if ((tp == "image_url" || tp == "input_image") && out_image_urls) {
+                const auto* iu = part.get("image_url");
+                if (iu && iu->type == JVal::Obj) {
+                    if (const auto* u = iu->get("url"); u && u->type == JVal::Str && !u->s.empty()) {
+                        out_image_urls->push_back(u->s);
+                    }
+                } else if (iu && iu->type == JVal::Str && !iu->s.empty()) {
+                    out_image_urls->push_back(iu->s);
                 }
             }
         }
@@ -751,12 +761,13 @@ inline int run_openai_http_server(NcEngine& eng,
         }
 
         std::vector<TekkenTokenizer::ChatMessage> msgs;
+        std::vector<std::string> image_urls;
         msgs.reserve(jmsgs->arr.size());
         for (const auto& jm : jmsgs->arr) {
             if (jm.type != JVal::Obj) continue;
             TekkenTokenizer::ChatMessage m;
             if (const auto* r = jm.get("role")) m.role = r->as_str("user");
-            if (const auto* c = jm.get("content")) m.content = extract_message_text(*c);
+            if (const auto* c = jm.get("content")) m.content = extract_message_text(*c, &image_urls);
             if (const auto* rc = jm.get("reasoning_content")) m.reasoning_content = rc->as_str();
             if (const auto* tcs = jm.get("tool_calls"); tcs && tcs->type == JVal::Arr) {
                 for (const auto& jtc : tcs->arr) {
@@ -868,8 +879,34 @@ inline int run_openai_http_server(NcEngine& eng,
                 continue;
             }
         } else {
-            if (!eng.forward_and_sample(prompt_ids.data() + cache_n, delta_n,
-                                        temp, top_p, min_p, top_k, rng(), &next_id, err)) {
+            if (!image_urls.empty() && eng.has_mmproj() && cache_n == 0) {
+                int inst_split = 1;
+                for (int i = (int)prompt_ids.size() - 1; i >= 0; --i) {
+                    if (prompt_ids[(size_t)i] == TekkenTokenizer::ID_INST) { inst_split = i + 1; break; }
+                }
+                bool img_ok = eng.forward_tokens(prompt_ids.data(), inst_split, false, nullptr, nullptr, err);
+                for (const auto& u : image_urls) {
+                    if (!img_ok) break;
+                    std::vector<uint16_t> img_bf16;
+                    int img_toks = 0;
+                    img_ok = eng.encode_image_url(u, img_bf16, img_toks, err) &&
+                             eng.forward_embeddings_bf16(img_bf16.data(), img_toks, false, nullptr, nullptr, err);
+                    if (img_ok) {
+                        const int img_end_id = 13; // [IMG_END]
+                        img_ok = eng.forward_tokens(&img_end_id, 1, false, nullptr, nullptr, err);
+                    }
+                }
+                if (img_ok) {
+                    img_ok = eng.forward_and_sample(prompt_ids.data() + inst_split, (int)prompt_ids.size() - inst_split,
+                                                    temp, top_p, min_p, top_k, rng(), &next_id, err);
+                }
+                if (!img_ok) {
+                    send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
+                    nc_close_sock(cli);
+                    continue;
+                }
+            } else if (!eng.forward_and_sample(prompt_ids.data() + cache_n, delta_n,
+                                               temp, top_p, min_p, top_k, rng(), &next_id, err)) {
                 send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
                 nc_close_sock(cli);
                 continue;

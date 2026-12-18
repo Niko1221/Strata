@@ -3,6 +3,8 @@
 // MXFP4 + Strata S4_K/S3_K/S2_K routed experts, GDP, DSA MQA, Wide Residual, MTP).
 #include "nc_engine.hpp"
 #include "nc_elastic.hpp"
+#define NC_MMPROJ_STB_IMPL
+#include "nc_mmproj.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 
 #include <algorithm>
@@ -553,6 +555,7 @@ struct NcEngine::Impl {
     SafetensorsDir st;
     NcGgufDir gguf;
     NcGgufDir mtp_gguf;
+    NcMmprojEncoder mmproj;
     bool is_gguf = false;
     bool has_mtp_gguf = false;
     std::string mtp_gguf_bpref;
@@ -2797,6 +2800,7 @@ void NcEngine::unload() {
     impl_->st.close();
     impl_->gguf.close();
     impl_->mtp_gguf.close();
+    impl_->mmproj.unload();
     impl_->is_gguf = false;
     impl_->has_mtp_gguf = false;
     impl_->mtp_gguf_bpref.clear();
@@ -3585,6 +3589,14 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         impl_->suffix_drafter->configure_from_env();
         impl_->suffix_synced_len = 0;
     }
+    if (!opts.mmproj_path.empty()) {
+        if (!impl_->mmproj.load(opts.mmproj_path, opts.gpu_ids[0], err)) return false;
+        if (impl_->mmproj.config().projection_dim != cfg_.dim) {
+            err = "mmproj projection_dim (" + std::to_string(impl_->mmproj.config().projection_dim) +
+                  ") != model dim (" + std::to_string(cfg_.dim) + ")";
+            return false;
+        }
+    }
     reset_state();
 
     double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -4304,6 +4316,22 @@ bool NcEngine::step_mtp_greedy(int last_token, int depth, std::vector<int>& out_
         }
     }
     return true;
+}
+
+bool NcEngine::has_mmproj() const {
+    return impl_ && impl_->mmproj.is_loaded();
+}
+
+bool NcEngine::encode_image_file(const std::string& path, std::vector<uint16_t>& out_bf16,
+                                 int& out_tokens, std::string& err) const {
+    if (!has_mmproj()) { err = "mmproj not loaded (pass --mmproj PATH)"; return false; }
+    return impl_->mmproj.encode_image_file(path, out_bf16, out_tokens, err);
+}
+
+bool NcEngine::encode_image_url(const std::string& url, std::vector<uint16_t>& out_bf16,
+                                int& out_tokens, std::string& err) const {
+    if (!has_mmproj()) { err = "mmproj not loaded (pass --mmproj PATH)"; return false; }
+    return impl_->mmproj.encode_image_url(url, out_bf16, out_tokens, err);
 }
 
 }  // namespace strata::nemochonk
