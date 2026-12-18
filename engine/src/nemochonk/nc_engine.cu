@@ -134,6 +134,7 @@ struct MoeLayerWeights {
     NcQuantType w2_qtype = NcQuantType::MXFP4_OCP;
     std::string gguf_up_exps;
     std::string gguf_down_exps;
+    const NcGgufDir* gguf_src = nullptr;
 
     // Variable-size contiguous host RAM arena holding experts (MXFP4, K-quant, or S4_K/S3_K/S2_K)
     std::unique_ptr<uint8_t[]> host_arena;
@@ -551,7 +552,10 @@ struct PeerCtx {
 struct NcEngine::Impl {
     SafetensorsDir st;
     NcGgufDir gguf;
+    NcGgufDir mtp_gguf;
     bool is_gguf = false;
+    bool has_mtp_gguf = false;
+    std::string mtp_gguf_bpref;
     ExpertBytes eb;
     size_t max_eb_total = 0;
     std::vector<GpuCtx> gpus;
@@ -1393,9 +1397,9 @@ struct NcEngine::Impl {
 
 
     // ---- Native Zero-GGML GGUF Loaders (Weights Kept Quantized in VRAM!) ----
-    bool gguf_upload_bf16(GpuCtx& g, const std::string& name, size_t elems, __nv_bfloat16*& dst, std::string& err) {
+    bool gguf_upload_bf16(const NcGgufDir& src, GpuCtx& g, const std::string& name, size_t elems, __nv_bfloat16*& dst, std::string& err) {
         std::vector<float> tmp;
-        if (!gguf.read_tensor_f32(name, tmp, err)) return false;
+        if (!src.read_tensor_f32(name, tmp, err)) return false;
         if (tmp.size() != elems) {
             err = "GGUF " + name + ": expected " + std::to_string(elems) + " elems, got " + std::to_string(tmp.size());
             return false;
@@ -1407,10 +1411,13 @@ struct NcEngine::Impl {
         NC_CUDA_CHECK(cudaMemcpy(dst, bf.data(), elems * 2, cudaMemcpyHostToDevice));
         return true;
     }
+    bool gguf_upload_bf16(GpuCtx& g, const std::string& name, size_t elems, __nv_bfloat16*& dst, std::string& err) {
+        return gguf_upload_bf16(gguf, g, name, elems, dst, err);
+    }
 
-    bool gguf_upload_f32(GpuCtx& g, const std::string& name, size_t elems, float*& dst, std::string& err) {
+    bool gguf_upload_f32(const NcGgufDir& src, GpuCtx& g, const std::string& name, size_t elems, float*& dst, std::string& err) {
         std::vector<float> tmp;
-        if (!gguf.read_tensor_f32(name, tmp, err)) return false;
+        if (!src.read_tensor_f32(name, tmp, err)) return false;
         if (tmp.size() != elems) {
             err = "GGUF " + name + ": expected " + std::to_string(elems) + " elems, got " + std::to_string(tmp.size());
             return false;
@@ -1419,6 +1426,9 @@ struct NcEngine::Impl {
         if (!dst) return false;
         NC_CUDA_CHECK(cudaMemcpy(dst, tmp.data(), elems * sizeof(float), cudaMemcpyHostToDevice));
         return true;
+    }
+    bool gguf_upload_f32(GpuCtx& g, const std::string& name, size_t elems, float*& dst, std::string& err) {
+        return gguf_upload_f32(gguf, g, name, elems, dst, err);
     }
 
     bool gguf_upload_hc_mix_diag(GpuCtx& g, const std::string& name, int R, float*& dst, std::string& err) {
@@ -1444,12 +1454,12 @@ struct NcEngine::Impl {
         return true;
     }
 
-    bool gguf_upload_linear(GpuCtx& g, const std::string& name, int N, int K, NcLinearWeight& out,
+    bool gguf_upload_linear(const NcGgufDir& src, GpuCtx& g, const std::string& name, int N, int K, NcLinearWeight& out,
                             std::string& err, bool track_prefill_deq = true) {
         out = NcLinearWeight{};
         out.N = N;
         out.K = K;
-        const GgufTensorInfo* ti = gguf.find(name);
+        const GgufTensorInfo* ti = src.find(name);
         if (!ti) { err = "missing GGUF linear weight: " + name; return false; }
         NcQuantType qt = ti->qtype;
         if (qt == NcQuantType::UNKNOWN) {
@@ -1465,7 +1475,7 @@ struct NcEngine::Impl {
             out.qtype = NcQuantType::BF16;
             size_t nb = (size_t)N * (size_t)K * 2;
             std::vector<uint8_t> buf(nb);
-            if (!gguf.read_tensor(name, buf.data(), nb, err)) return false;
+            if (!src.read_tensor(name, buf.data(), nb, err)) return false;
             out.bf16 = g.dev_alloc<__nv_bfloat16>((size_t)N * (size_t)K, err);
             if (!out.bf16) return false;
             NC_CUDA_CHECK(cudaMemcpy(out.bf16, buf.data(), nb, cudaMemcpyHostToDevice));
@@ -1474,7 +1484,7 @@ struct NcEngine::Impl {
 
         if (qt == NcQuantType::MXFP4_BLK) {
             std::vector<float> tmp;
-            if (!gguf.read_tensor_f32(name, tmp, err)) return false;
+            if (!src.read_tensor_f32(name, tmp, err)) return false;
             std::vector<uint16_t> bf(tmp.size());
             for (size_t i = 0; i < tmp.size(); ++i) bf[i] = nc_dq::f32_to_bf16_rn(tmp[i]);
             out.qtype = NcQuantType::BF16;
@@ -1491,7 +1501,7 @@ struct NcEngine::Impl {
             return false;
         }
         std::vector<uint8_t> buf(nb);
-        if (!gguf.read_tensor(name, buf.data(), nb, err)) return false;
+        if (!src.read_tensor(name, buf.data(), nb, err)) return false;
         out.qtype = qt;
         out.raw = g.dev_alloc<uint8_t>(nb, err);
         if (!out.raw) return false;
@@ -1500,12 +1510,16 @@ struct NcEngine::Impl {
         if (track_prefill_deq) g.max_deq_elems = std::max(g.max_deq_elems, (size_t)N * (size_t)K);
         return true;
     }
+    bool gguf_upload_linear(GpuCtx& g, const std::string& name, int N, int K, NcLinearWeight& out,
+                            std::string& err, bool track_prefill_deq = true) {
+        return gguf_upload_linear(gguf, g, name, N, K, out, err, track_prefill_deq);
+    }
 
-    bool gguf_try_upload_linear_stacked(GpuCtx& g, const std::vector<std::pair<std::string, int>>& items,
+    bool gguf_try_upload_linear_stacked(const NcGgufDir& src, GpuCtx& g, const std::vector<std::pair<std::string, int>>& items,
                                         int K, NcLinearWeight& out, bool& stacked, std::string& err) {
         stacked = false;
         if (items.empty()) return true;
-        const GgufTensorInfo* ti0 = gguf.find(items[0].first);
+        const GgufTensorInfo* ti0 = src.find(items[0].first);
         if (!ti0) { err = "missing GGUF linear weight: " + items[0].first; return false; }
         NcQuantType qt = ti0->qtype;
         if (!(nc_qtype_is_kquant(qt) || qt == NcQuantType::BF16 || qt == NcQuantType::F16 || qt == NcQuantType::F32)) {
@@ -1513,7 +1527,7 @@ struct NcEngine::Impl {
         }
         int total_N = 0;
         for (const auto& it : items) {
-            const GgufTensorInfo* ti = gguf.find(it.first);
+            const GgufTensorInfo* ti = src.find(it.first);
             if (!ti) { err = "missing GGUF linear weight: " + it.first; return false; }
             if (ti->qtype != qt) return true;
             total_N += it.second;
@@ -1525,7 +1539,7 @@ struct NcEngine::Impl {
         size_t off = 0;
         for (const auto& it : items) {
             size_t nb = (size_t)it.second * row_b;
-            if (!gguf.read_tensor(it.first, buf.data() + off, nb, err)) return false;
+            if (!src.read_tensor(it.first, buf.data() + off, nb, err)) return false;
             off += nb;
         }
 
@@ -1549,6 +1563,10 @@ struct NcEngine::Impl {
         }
         stacked = true;
         return true;
+    }
+    bool gguf_try_upload_linear_stacked(GpuCtx& g, const std::vector<std::pair<std::string, int>>& items,
+                                        int K, NcLinearWeight& out, bool& stacked, std::string& err) {
+        return gguf_try_upload_linear_stacked(gguf, g, items, K, out, stacked, err);
     }
 
     bool gguf_load_gdp(GpuCtx& g, const std::string& bpref, const NcConfig& cfg, GdpWeights& w, std::string& err) {
@@ -1618,7 +1636,7 @@ struct NcEngine::Impl {
         return true;
     }
 
-    bool gguf_load_dsa(GpuCtx& g, const std::string& bpref, const NcConfig& cfg, DsaWeights& d, std::string& err) {
+    bool gguf_load_dsa(const NcGgufDir& src, GpuCtx& g, const std::string& bpref, const NcConfig& cfg, DsaWeights& d, std::string& err) {
         const int H = cfg.dim;
         const int q_dim  = cfg.n_heads * cfg.head_dim;
         const int kv_dim = cfg.n_kv_heads * cfg.head_dim;
@@ -1633,7 +1651,7 @@ struct NcEngine::Impl {
             {bpref + ".indexer.attn_k.weight", idx_k_dim},
             {bpref + ".indexer.proj.weight", idx_w_dim},
         };
-        if (!gguf_try_upload_linear_stacked(g, items5, H, d.w_fused_in, stacked, err)) return false;
+        if (!gguf_try_upload_linear_stacked(src, g, items5, H, d.w_fused_in, stacked, err)) return false;
         if (stacked) {
             d.fused_in_mode = 5;
         } else {
@@ -1643,51 +1661,57 @@ struct NcEngine::Impl {
                 {bpref + ".indexer.attn_k.weight", idx_k_dim},
                 {bpref + ".indexer.proj.weight", idx_w_dim},
             };
-            if (!gguf_try_upload_linear_stacked(g, items4, H, d.w_fused_in, stacked, err)) return false;
+            if (!gguf_try_upload_linear_stacked(src, g, items4, H, d.w_fused_in, stacked, err)) return false;
             if (stacked) {
                 d.fused_in_mode = 4;
-                if (!gguf_upload_linear(g, bpref + ".attn_v.weight", kv_dim, H, d.wv, err)) return false;
+                if (!gguf_upload_linear(src, g, bpref + ".attn_v.weight", kv_dim, H, d.wv, err)) return false;
             } else {
                 d.fused_in_mode = 0;
-                if (!gguf_upload_linear(g, bpref + ".attn_q.weight", q_dim, H, d.wq, err)) return false;
-                if (!gguf_upload_linear(g, bpref + ".attn_k.weight", kv_dim, H, d.wk, err)) return false;
-                if (!gguf_upload_linear(g, bpref + ".attn_v.weight", kv_dim, H, d.wv, err)) return false;
-                if (!gguf_upload_linear(g, bpref + ".indexer.attn_k.weight", idx_k_dim, H, d.idx_wk, err)) return false;
-                if (!gguf_upload_linear(g, bpref + ".indexer.proj.weight", idx_w_dim, H, d.idx_w_proj, err)) return false;
+                if (!gguf_upload_linear(src, g, bpref + ".attn_q.weight", q_dim, H, d.wq, err)) return false;
+                if (!gguf_upload_linear(src, g, bpref + ".attn_k.weight", kv_dim, H, d.wk, err)) return false;
+                if (!gguf_upload_linear(src, g, bpref + ".attn_v.weight", kv_dim, H, d.wv, err)) return false;
+                if (!gguf_upload_linear(src, g, bpref + ".indexer.attn_k.weight", idx_k_dim, H, d.idx_wk, err)) return false;
+                if (!gguf_upload_linear(src, g, bpref + ".indexer.proj.weight", idx_w_dim, H, d.idx_w_proj, err)) return false;
             }
         }
-        if (!gguf_upload_linear(g, bpref + ".attn_output.weight", H, q_dim, d.wo, err)) return false;
-        if (!gguf_upload_bf16(g, bpref + ".indexer.q_norm.weight", (size_t)H, d.idx_q_norm_w, err)) return false;
-        if (!gguf_upload_bf16(g, bpref + ".indexer.q_norm.bias",   (size_t)H, d.idx_q_norm_b, err)) return false;
-        if (!gguf_upload_linear(g, bpref + ".indexer.attn_q_b.weight", cfg.dsa_n_heads * cfg.dsa_head_dim, H, d.idx_wq_b, err)) return false;
-        if (!gguf_upload_bf16(g, bpref + ".indexer.k_norm.weight", (size_t)idx_k_dim, d.idx_k_norm_w, err)) return false;
-        if (!gguf_upload_bf16(g, bpref + ".indexer.k_norm.bias",   (size_t)idx_k_dim, d.idx_k_norm_b, err)) return false;
+        if (!gguf_upload_linear(src, g, bpref + ".attn_output.weight", H, q_dim, d.wo, err)) return false;
+        if (!gguf_upload_bf16(src, g, bpref + ".indexer.q_norm.weight", (size_t)H, d.idx_q_norm_w, err)) return false;
+        if (!gguf_upload_bf16(src, g, bpref + ".indexer.q_norm.bias",   (size_t)H, d.idx_q_norm_b, err)) return false;
+        if (!gguf_upload_linear(src, g, bpref + ".indexer.attn_q_b.weight", cfg.dsa_n_heads * cfg.dsa_head_dim, H, d.idx_wq_b, err)) return false;
+        if (!gguf_upload_bf16(src, g, bpref + ".indexer.k_norm.weight", (size_t)idx_k_dim, d.idx_k_norm_w, err)) return false;
+        if (!gguf_upload_bf16(src, g, bpref + ".indexer.k_norm.bias",   (size_t)idx_k_dim, d.idx_k_norm_b, err)) return false;
         return true;
     }
+    bool gguf_load_dsa(GpuCtx& g, const std::string& bpref, const NcConfig& cfg, DsaWeights& d, std::string& err) {
+        return gguf_load_dsa(gguf, g, bpref, cfg, d, err);
+    }
 
-    bool gguf_load_moe_dense_only(GpuCtx& g, const std::string& bpref, const NcConfig& cfg,
-                                  MoeLayerWeights& m, bool wide_residual, std::string& err) {
+    bool gguf_load_moe_dense_only(const NcGgufDir& src, GpuCtx& g, const std::string& bpref, const NcConfig& cfg,
+                                  MoeLayerWeights& m, std::string& err, bool wide_shortcut = true) {
         const int H = cfg.dim;
         const int L = cfg.expert_latent_dim;
         const int I = cfg.expert_hidden_dim;
         const int E = cfg.num_experts;
 
-        if (wide_residual &&
-            !gguf_upload_f32(g, bpref + ".hc_moe_read.weight", (size_t)cfg.num_residuals, m.d_shortcut_read_logit, err)) return false;
-        if ((wide_residual || cfg.mtp_shortcut_moe) &&
-            !gguf_upload_bf16(g, bpref + ".ffn_pre_exp_norm.weight", (size_t)H, m.shortcut_pre_norm, err)) return false;
-        if (!gguf_upload_linear(g, bpref + ".ffn_gate_inp.weight", E, H, m.gate, err)) return false;
-        if (!gguf_upload_f32(g, bpref + ".exp_probs_b.bias", (size_t)E, m.router_biases, err)) return false;
-        if (!gguf_upload_linear(g, bpref + ".ffn_latent_down.weight", L, H, m.down_proj, err)) return false;
-        if (!gguf_upload_bf16(g, bpref + ".ffn_routed_norm.weight", (size_t)L, m.latent_norm, err)) return false;
-        if (!gguf_upload_linear(g, bpref + ".ffn_latent_up.weight", H, L, m.up_proj, err)) return false;
-        if (!gguf_upload_linear(g, bpref + ".ffn_up_shexp.weight", I, H, m.shared_w1, err)) return false;
-        if (!gguf_upload_linear(g, bpref + ".ffn_down_shexp.weight", H, I, m.shared_w2, err)) return false;
+        if (wide_shortcut) {
+            if (!gguf_upload_f32(src, g, bpref + ".hc_moe_read.weight", (size_t)cfg.num_residuals, m.d_shortcut_read_logit, err)) return false;
+        }
+        if ((wide_shortcut || cfg.mtp_shortcut_moe) && src.has(bpref + ".ffn_pre_exp_norm.weight")) {
+            if (!gguf_upload_bf16(src, g, bpref + ".ffn_pre_exp_norm.weight", (size_t)H, m.shortcut_pre_norm, err)) return false;
+        }
+        if (!gguf_upload_linear(src, g, bpref + ".ffn_gate_inp.weight", E, H, m.gate, err)) return false;
+        if (!gguf_upload_f32(src, g, bpref + ".exp_probs_b.bias", (size_t)E, m.router_biases, err)) return false;
+        if (!gguf_upload_linear(src, g, bpref + ".ffn_latent_down.weight", L, H, m.down_proj, err)) return false;
+        if (!gguf_upload_bf16(src, g, bpref + ".ffn_routed_norm.weight", (size_t)L, m.latent_norm, err)) return false;
+        if (!gguf_upload_linear(src, g, bpref + ".ffn_latent_up.weight", H, L, m.up_proj, err)) return false;
+        if (!gguf_upload_linear(src, g, bpref + ".ffn_up_shexp.weight", I, H, m.shared_w1, err)) return false;
+        if (!gguf_upload_linear(src, g, bpref + ".ffn_down_shexp.weight", H, I, m.shared_w2, err)) return false;
 
+        m.gguf_src       = &src;
         m.gguf_up_exps   = bpref + ".ffn_up_exps.weight";
         m.gguf_down_exps = bpref + ".ffn_down_exps.weight";
-        const GgufTensorInfo* tu = gguf.find(m.gguf_up_exps);
-        const GgufTensorInfo* td = gguf.find(m.gguf_down_exps);
+        const GgufTensorInfo* tu = src.find(m.gguf_up_exps);
+        const GgufTensorInfo* td = src.find(m.gguf_down_exps);
         if (!tu || !td) { err = "missing GGUF routed expert tensors for " + bpref; return false; }
 
         NcQuantType q1 = tu->qtype;
@@ -1726,16 +1750,22 @@ struct NcEngine::Impl {
         return true;
     }
 
+    bool gguf_load_moe_dense_only(GpuCtx& g, const std::string& bpref, const NcConfig& cfg,
+                                  MoeLayerWeights& m, std::string& err, bool wide_shortcut = true) {
+        return gguf_load_moe_dense_only(gguf, g, bpref, cfg, m, err, wide_shortcut);
+    }
+
     bool gguf_read_one_expert(const MoeLayerWeights& m, int e, const NcConfig& cfg,
                               uint8_t* dst, std::string& err) const {
+        const NcGgufDir& src = m.gguf_src ? *m.gguf_src : gguf;
         if (m.is_kquant) {
-            if (!gguf.read_slice(m.gguf_up_exps, (uint64_t)e * m.eb.raw_w1, dst, m.eb.raw_w1, err)) return false;
-            if (!gguf.read_slice(m.gguf_down_exps, (uint64_t)e * m.eb.raw_w2, dst + m.eb.w1_packed, m.eb.raw_w2, err)) return false;
+            if (!src.read_slice(m.gguf_up_exps, (uint64_t)e * m.eb.raw_w1, dst, m.eb.raw_w1, err)) return false;
+            if (!src.read_slice(m.gguf_down_exps, (uint64_t)e * m.eb.raw_w2, dst + m.eb.w1_packed, m.eb.raw_w2, err)) return false;
             return true;
         } else {
             std::vector<uint8_t> r1(m.eb.raw_w1), r2(m.eb.raw_w2);
-            if (!gguf.read_slice(m.gguf_up_exps, (uint64_t)e * m.eb.raw_w1, r1.data(), m.eb.raw_w1, err)) return false;
-            if (!gguf.read_slice(m.gguf_down_exps, (uint64_t)e * m.eb.raw_w2, r2.data(), m.eb.raw_w2, err)) return false;
+            if (!src.read_slice(m.gguf_up_exps, (uint64_t)e * m.eb.raw_w1, r1.data(), m.eb.raw_w1, err)) return false;
+            if (!src.read_slice(m.gguf_down_exps, (uint64_t)e * m.eb.raw_w2, r2.data(), m.eb.raw_w2, err)) return false;
             nc_dq::convert_mxfp4_blk_to_ocp(r1.data(), dst, dst + m.eb.w1_packed,
                                             cfg.expert_hidden_dim, cfg.expert_latent_dim);
             nc_dq::convert_mxfp4_blk_to_ocp(r2.data(),
@@ -2766,7 +2796,10 @@ void NcEngine::unload() {
     impl_->cpu_pool.reset();
     impl_->st.close();
     impl_->gguf.close();
+    impl_->mtp_gguf.close();
     impl_->is_gguf = false;
+    impl_->has_mtp_gguf = false;
+    impl_->mtp_gguf_bpref.clear();
     impl_->checkpoints.clear();
     impl_->prefix_kv.clear();
     cur_pos_ = 0;
@@ -2782,7 +2815,42 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     if (impl_->is_gguf) {
         if (!impl_->gguf.open(opts.model_dir, err)) return false;
         if (!parse_nc_config_from_gguf(impl_->gguf, cfg_, err)) return false;
-        if (opts.load_mtp && !opts.mtp_dir.empty()) {
+    } else {
+        if (!parse_nc_config(opts.model_dir + "/params.json", cfg_, err)) return false;
+        if (!impl_->st.open(opts.model_dir, err)) return false;
+    }
+    if (opts.load_mtp && !opts.mtp_dir.empty()) {
+        if (NcGgufDir::is_gguf_path(opts.mtp_dir)) {
+            if (!impl_->mtp_gguf.open(opts.mtp_dir, err)) return false;
+            std::string bpref;
+            if (impl_->mtp_gguf.has("mtp_layers.0.nextn.eh_proj.weight") || impl_->mtp_gguf.has("mtp_layers.0.attn_q.weight")) {
+                bpref = "mtp_layers.0";
+            } else {
+                const auto* bc = impl_->mtp_gguf.get_meta("nemochonk.block_count");
+                const int total_b = bc ? (int)bc->as_i64(0) : 0;
+                if (total_b > 1) {
+                    std::string cand = "blk." + std::to_string(total_b - 1);
+                    if (impl_->mtp_gguf.has(cand + ".nextn.eh_proj.weight")) bpref = cand;
+                }
+                if (bpref.empty()) {
+                    for (int bi = 0; bi < 128; ++bi) {
+                        std::string cand = "blk." + std::to_string(bi);
+                        if (impl_->mtp_gguf.has(cand + ".nextn.eh_proj.weight")) { bpref = cand; break; }
+                    }
+                }
+            }
+            if (bpref.empty()) {
+                err = "No NextN/MTP block found in external GGUF: " + opts.mtp_dir;
+                return false;
+            }
+            impl_->has_mtp_gguf = true;
+            impl_->mtp_gguf_bpref = bpref;
+            cfg_.has_mtp = true;
+            cfg_.mtp_depth = 3;
+            cfg_.mtp_n_layers = 1;
+            cfg_.mtp_is_moe = true;
+            cfg_.mtp_shortcut_moe = impl_->mtp_gguf.has(bpref + ".ffn_pre_exp_norm.weight");
+        } else {
             if (!impl_->st.open(opts.mtp_dir, err)) return false;
             NcConfig mtp_cfg;
             std::string mtp_cfg_err;
@@ -2800,9 +2868,6 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 cfg_.mtp_shortcut_moe = true;
             }
         }
-    } else {
-        if (!parse_nc_config(opts.model_dir + "/params.json", cfg_, err)) return false;
-        if (!impl_->st.open(opts.model_dir, err)) return false;
     }
 
     impl_->eb.w1_packed = (size_t)cfg_.expert_hidden_dim * (size_t)(cfg_.expert_latent_dim / 2);
@@ -3158,7 +3223,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             } else if (spec.ffn == FfnKind::MOE) {
                 if (!impl_->gguf_upload_bf16(g, bpref + ".ffn_norm.weight", H, bw.ffn_norm, err)) return false;
                 if (!impl_->gguf_load_wide_conn(g, bpref, "ffn", R, bw.ffn_conn, err)) return false;
-                if (!impl_->gguf_load_moe_dense_only(g, bpref, cfg_, bw.moe, true, err)) return false;
+                if (!impl_->gguf_load_moe_dense_only(g, bpref, cfg_, bw.moe, err, true)) return false;
                 impl_->max_eb_total = std::max(impl_->max_eb_total, bw.moe.eb.total());
             }
         } else {
@@ -3259,19 +3324,23 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!(gl.d_cand_id      = gl.dev_alloc<int32_t>(1024 + 64, err))) return false;
 
         const bool embedded_mtp = cfg_.gguf_mtp_block >= 0 && opts.mtp_dir.empty();
-        if (opts.load_mtp && cfg_.has_mtp && (embedded_mtp || impl_->st.find("mtp_linear.weight"))) {
+        const bool use_gguf_mtp = impl_->has_mtp_gguf || embedded_mtp;
+        if (opts.load_mtp && cfg_.has_mtp && (use_gguf_mtp || impl_->st.find("mtp_linear.weight"))) {
             auto& m = impl_->mtp;
             m.gpu_slot = n_gpus - 1;
-            if (embedded_mtp) {
-                const std::string block = "blk." + std::to_string(cfg_.gguf_mtp_block);
-                if (!impl_->gguf_upload_bf16(gl, block + ".nextn.enorm.weight", H, m.norm_e, err)) return false;
-                if (!impl_->gguf_upload_bf16(gl, block + ".nextn.hnorm.weight", H, m.norm_h, err)) return false;
-                if (!impl_->gguf_upload_linear(gl, block + ".nextn.eh_proj.weight", H, 2 * H, m.linear, err)) return false;
-                if (!impl_->gguf_upload_bf16(gl, block + ".nextn.shared_head_norm.weight", H, m.final_norm, err)) return false;
-                if (!impl_->gguf_upload_bf16(gl, block + ".attn_norm.weight", H, m.attn_norm, err)) return false;
-                if (!impl_->gguf_load_dsa(gl, block, cfg_, m.dsa, err)) return false;
-                if (!impl_->gguf_upload_bf16(gl, block + ".ffn_norm.weight", H, m.ffn_norm, err)) return false;
-                if (!impl_->gguf_load_moe_dense_only(gl, block, cfg_, m.moe, false, err)) return false;
+            if (use_gguf_mtp) {
+                const NcGgufDir& msrc = impl_->has_mtp_gguf ? impl_->mtp_gguf : impl_->gguf;
+                const std::string bp = impl_->has_mtp_gguf
+                    ? impl_->mtp_gguf_bpref
+                    : ("blk." + std::to_string(cfg_.gguf_mtp_block));
+                if (!impl_->gguf_upload_bf16(msrc, gl, bp + ".nextn.enorm.weight", H, m.norm_e, err)) return false;
+                if (!impl_->gguf_upload_bf16(msrc, gl, bp + ".nextn.hnorm.weight", H, m.norm_h, err)) return false;
+                if (!impl_->gguf_upload_linear(msrc, gl, bp + ".nextn.eh_proj.weight", H, 2 * H, m.linear, err)) return false;
+                if (!impl_->gguf_upload_bf16(msrc, gl, bp + ".nextn.shared_head_norm.weight", H, m.final_norm, err)) return false;
+                if (!impl_->gguf_upload_bf16(msrc, gl, bp + ".attn_norm.weight", H, m.attn_norm, err)) return false;
+                if (!impl_->gguf_load_dsa(msrc, gl, bp, cfg_, m.dsa, err)) return false;
+                if (!impl_->gguf_upload_bf16(msrc, gl, bp + ".ffn_norm.weight", H, m.ffn_norm, err)) return false;
+                if (!impl_->gguf_load_moe_dense_only(msrc, gl, bp, cfg_, m.moe, err, false)) return false;
             } else {
                 if (!impl_->upload_bf16(gl, "mtp_norm_e.weight", H, m.norm_e, err)) return false;
                 if (!impl_->upload_bf16(gl, "mtp_norm_h.weight", H, m.norm_h, err)) return false;
@@ -3486,7 +3555,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             const int mi = pr.second;
             const uint64_t* hot_ptr = (placement_.eprof_loaded && mi >= 0 && mi < cfg_.num_moe_layers)
                 ? (impl_->eprof_counts.data() + (size_t)mi * cfg_.num_experts) : nullptr;
-            const bool use_gguf_exp = !mp->gguf_up_exps.empty();
+            const bool use_gguf_exp = (mp->gguf_src != nullptr);
             PeerCtx* peer_arg = (gi == 0 && impl_->peer.active()) ? &impl_->peer : nullptr;
             int peer_sl_arg   = (gi == 0 && impl_->peer.active()) ? peer_slots_per_layer : 0;
             bool ok = use_gguf_exp
