@@ -134,7 +134,13 @@ __global__ void append_groups(const float* raw, const int32_t* pos, int pos_stri
                               QsaIndexerAppendGroups groups, float theta_scale, float freq_scale, float corr_low,
                               float corr_high, float ext_factor, float mscale, const int32_t* mtab, RopeTab rt) {
     const auto& g = groups.group[blockIdx.x];
-    append_body<TAB>(raw + (size_t) g.first * D, pos + (size_t) g.first * pos_stride, pos_stride, g.ntok,
+    if (g.tail_src != nullptr) {
+        for (int j = threadIdx.x; j < (R - 1) * D; j += blockDim.x) g.buffers.tail[j] = g.tail_src[j];
+        __syncthreads();
+    }
+    const int32_t* gpos = g.pos_ptr != nullptr ? g.pos_ptr : (pos + (size_t) g.first * pos_stride);
+    const int gstride = g.pos_ptr != nullptr ? 1 : pos_stride;
+    append_body<TAB>(raw + (size_t) g.first * D, gpos, gstride, g.ntok,
                      0, gamma, epsilon, g.buffers.tail, g.buffers.dead, g.buffers.pooled, g.buffers.block_pos,
                      (int) g.max_cells, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt);
 }
@@ -422,13 +428,23 @@ void native_qsa_indexer_append_groups(const float* raw, const int32_t* pos, int 
         const auto& g = groups.group[i];
         if (g.first < 0 || g.ntok < 1 || g.max_cells < 1 || g.max_cells > INT32_MAX)
             throw std::invalid_argument("native QSA indexer (groups): bad row range or capacity");
+        const int32_t* gpos = g.pos_ptr != nullptr ? g.pos_ptr : (pos != nullptr ? pos + (size_t) g.first * pos_stride : nullptr);
+        const int gstride = g.pos_ptr != nullptr ? 1 : pos_stride;
+        if (gpos == nullptr || (g.ntok > 1 && gstride <= 0))
+            throw std::invalid_argument("native QSA indexer (groups): missing positions");
         const Span spans[] = {{raw + (size_t) g.first * D, (size_t) g.ntok * D * 4},
-            {pos + (size_t) g.first * pos_stride, (size_t(g.ntok - 1) * pos_stride + 1) * 4},
+            {gpos, (size_t(g.ntok - 1) * gstride + 1) * 4},
             {gamma, D * 4}, {g.buffers.tail, (R - 1) * D * 4}, {g.buffers.dead, D * 4},
             {g.buffers.pooled, size_t(g.max_cells / R + 1) * D * 4}, {g.buffers.block_pos, 4}};
         for (const auto& span : spans) validate(span);
         for (int a = 0; a < 7; ++a) for (int b = a + 1; b < 7; ++b)
             if (overlaps(spans[a], spans[b])) throw std::invalid_argument("native QSA indexer buffers overlap");
+        if (g.tail_src != nullptr) {
+            const Span ts{g.tail_src, (R - 1) * D * 4};
+            validate(ts);
+            for (int a = 0; a < 7; ++a)
+                if (overlaps(ts, spans[a])) throw std::invalid_argument("native QSA indexer tail_src overlaps buffers");
+        }
     }
     const float theta_scale = powf((float) scaling.freq_base, -2.0f / ROT);
     const RopeKernelArgs k = scaling.kernel_args(ROT);

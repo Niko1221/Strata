@@ -10,6 +10,7 @@
 #include "../src/backends/cuda/startup.hpp"
 #include "../src/backends/cuda/prepared_moe.hpp"
 #include "../src/backends/cuda/schedule_scope.hpp"
+#include "strata/core/layer_ar_plan.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <type_traits>
@@ -224,6 +225,12 @@ int main() {
     CHECK(provider.gated(changed,true).reason == Reason::unsupported);
     changed.contract = NumericalContract::stock(Backend::cuda, false);
     CHECK(provider.gated(changed,true).reason == Reason::placement);
+    // Expert placement depends on the layer, including nonzero stage offsets.
+    const int32_t slots[]{-1,-1, 0,1, 2,-1, 3,4};
+    const auto placement = strata::core::build_layer_ar_schedule(true, slots, 1, 4, 2);
+    CHECK(placement.active && placement.resident_count == 2);
+    CHECK(placement.resident(false,1) && !placement.resident(false,2) && placement.resident(false,3));
+    CHECK(!placement.resident(false,0) && placement.resident(true,2));
     const auto card = [](int cc, ExpertDefaults choices = {}) {
         return resolve_experts(cc,cc,choices,Tier::portable);
     };

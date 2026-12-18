@@ -3462,6 +3462,24 @@ bool Prefill::idle(std::string& err) {
     return true;
 }
 
+bool Prefill::set_session(core::SessionState* ss, std::string& err) {
+    Impl& m = *impl_;
+    if (ss == nullptr || ss->meta_only) {
+        err = "prefill: set_session requires a real (non-metadata) SessionState";
+        return false;
+    }
+    if (m.ss != nullptr) {
+        if (ss->layer_lo != m.ss->layer_lo || ss->layer_hi != m.ss->layer_hi ||
+            ss->max_cells != m.ss->max_cells || ss->k != m.ss->k ||
+            ss->gdn_ord0 != m.ss->gdn_ord0 || ss->qsa_ord0 != m.ss->qsa_ord0) {
+            err = "prefill: set_session target does not match stage geometry or context";
+            return false;
+        }
+    }
+    m.ss = ss;
+    return true;
+}
+
 bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
                        std::string& err, const char** why) {
     Impl& m = *impl_;
@@ -4733,6 +4751,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     // the stall report asks this stream (the one the waits below block on) whether its work is done (#5718 follow-up)
     const core::WatchedStream watched("the prompt's GPU work", (void*) m.cs, m.device);
     const core::ModelGeometry& g = *m.g;
+    if (m.ss == nullptr || m.ss->meta_only) {
+        err = "prefill: cannot run on a metadata-only session";
+        return false;
+    }
     core::SessionState& ss = *m.ss;
     const auto t_start = Clock::now();
     const int64_t LB = stage_lb_, LE = stage_le_;
@@ -10524,6 +10546,7 @@ bool Prefill::run_multi(const std::vector<Seg>& segs, std::string& err) {
 #if defined(STRATA_GPU_METAL)
     if (strata::core::kqp_metal_enabled()) {   // the Metal multi-prompt read is STRATA_KQP_METAL's; off: the path of 0.2.33 below
     if (hand_in_ != nullptr || !impl_) { err = "prefill: multi-prompt read declined (chunk hand-off in use)"; return false; }
+    if (impl_->ss == nullptr || impl_->ss->meta_only) { err = "prefill: cannot run on a metadata-only session"; return false; }
     if (!tap_layers_.empty()) { err = "prefill: multi-prompt read declined (the DFlash2 prompt taps are for one prompt)"; return false; }
     std::vector<strata::metal_engine::MetalPromptSeg> msegs;
     msegs.reserve(segs.size());
@@ -10542,6 +10565,7 @@ bool Prefill::run_multi(const std::vector<Seg>& segs, std::string& err) {
     for (const Seg& sg : segs) total += sg.n;
     std::string why;
     if (hand_in_ != nullptr || !impl_) { err = "prefill: multi-prompt read declined (chunk hand-off in use)"; return false; }
+    if (impl_->ss == nullptr || impl_->ss->meta_only) { err = "prefill: cannot run on a metadata-only session"; return false; }
 #ifdef STRATA_WITH_LOOP
     if (cyc_ != nullptr) { err = "prefill: multi-prompt read declined (a cyclic layer split)"; return false; }
 #endif

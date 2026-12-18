@@ -1,4 +1,5 @@
 #include "strata/program/runtime_config.hpp"
+#include "strata/program/batch_window_planner.hpp"
 #include <cassert>
 #include <random>
 #include <vector>
@@ -109,6 +110,7 @@ int main() {
         int m=rng()%33,cap=rng()%65;
         int expected=!cap?m:std::min(m,std::max(8,cap));
         assert((scheduler::WindowBudget{m,cap}.limit()==expected));
+        assert(program::batch_window_planner::effective_window_cap(m,cap)==expected);
     }
     assert(allow>100);
     assert(p.prefill.additional(8192,8100,4096,0)==92);

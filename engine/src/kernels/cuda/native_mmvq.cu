@@ -64,10 +64,13 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <atomic>
 #include "strata/kernels/t32_dense_exact_contract.hpp"
 #include <limits>
 #include <stdexcept>
 #include <type_traits>
+#include "strata/kernels/q8_tc_exact_w32_contract.hpp"
+#include "strata/program/batch_window_planner.hpp"
 #include <string>
 #include <unordered_map>
 #include <cstdio>
@@ -5127,6 +5130,15 @@ bool set_paired_capture(bool enable) {
     return previous;
 }
 #endif
+#include "q8_tc_exact_w32.cuh"
+
+bool native_q8_0_tc_exact_w32_multi(const void* x_q8_1, int n_in, int ncols,
+                                    const void* w0, float* y0, int n0,
+                                    const void* w1, float* y1, int n1,
+                                    const void* w2, float* y2, int n2,
+                                    void* stream) {
+    return q8_tc_exact_w32_launch_impl(x_q8_1, n_in, ncols, w0, y0, n0, w1, y1, n1, w2, y2, n2, stream);
+}
 
 void native_iq4_nl_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
@@ -5290,6 +5302,13 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     // multi-column pass is bitwise the single-column result (bench/micro/native_mmvq_multi.cpp), so the split changes no
     // arithmetic.  Column j starts at activation block j * (n_in / Q8K) and writes y + j * n_out.  (Never reached by a
     // window of up to 16 rows in a wide build, nor of up to 8 in a narrow one: a guard for a caller that asks for more.)
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION) && (STRATA_VERIFY_MAX_T > 16)
+    if (ggml_type == 8 && ncols > 16 && ncols <= 32 &&
+        q8_tc_exact_w32_try_single(weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
+        strata::dispatch::kernel(strata::dispatch::kDense, 32, ggml_type, n_in, n_out, ncols);
+        return;
+    }
+#endif
     if (ncols > MAX_NCOLS) {
         const std::size_t col_blocks = std::size_t(n_in / Q8K);
         for (int j = 0; j < ncols; j += MAX_NCOLS) {

@@ -35,6 +35,7 @@
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/kqp_cuda.hpp"
 #include "strata/core/kqp_parallel.hpp"
+#include "strata/program/batch_window_planner.hpp"
 #include "strata/core/nv8211.hpp"
 #include "strata/core/r9700_q4.hpp"
 #include "strata/core/kqp_amd.hpp"
@@ -632,7 +633,10 @@ static int mode() {
         cap[dev].store(c, std::memory_order_release);
     }
     if (c <= 0) return 0;
-    return want > 0 ? want : (c == 2 ? 1 : 0);
+    if (want > 0) return want;
+    if (!strata::program::batch_window_planner::allow_tier2_w64_tc(
+            want, strata::program::batch_window_planner::planner_mode())) return 0;
+    return c == 2 ? 1 : 0;
 }
 
 static bool enabled() { return mode() > 0; }
@@ -1904,6 +1908,17 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     }
     if (!w64_tc_ran) {
 #endif
+    bool gu_w32_done = false;
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION) && (STRATA_VERIFY_MAX_T > 16)
+    if (n_tok > 16 && n_tok <= 32 && nw.gate_type == 8 && nw.up_type == 8) {
+        gu_w32_done = native_q8_0_tc_exact_w32_multi(
+            x_q8_1, (int) n_embd, n_tok,
+            nw.gate_data, gate, (int) n_ff,
+            nw.up_data, up, (int) n_ff,
+            nullptr, nullptr, 0, stream);
+    }
+#endif
+    if (!gu_w32_done) {
     // S26 STRATA_LFUSE (gate_deferred): gate and up in one launch where the pair applies (bitwise the two calls).
     // When interleaved MMVQ covers gate/up (e.g. IQ4_XS / Q4_K / Q5_K / Q6_K) and q8_1_il scratch is provided,
     // use bit-exact native_mmvq_il instead of plain native_mmvq for much higher memory bandwidth.
@@ -1937,6 +1952,7 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
                                   n_tok, stream))) {
         native_mmvq(nw.gate_type, nw.gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
         native_mmvq(nw.up_type, nw.up_data, x_q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
+    }
     }
 #ifdef STRATA_WITH_LOOP
     if (has_sh_lora) {

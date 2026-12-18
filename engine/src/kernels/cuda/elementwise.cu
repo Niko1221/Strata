@@ -557,6 +557,22 @@ __global__ void doorbell_publish_res_kernel(const float* __restrict__ x, const i
     }
 }
 
+__global__ void doorbell_publish_skip_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,
+                                             int n, int k, float* x_out, int32_t* ids_out, uint32_t* seq,
+                                             const uint32_t* skip, uint32_t ring, int fence_after) {
+    const bool skipped = (skip != nullptr && *skip == ring);
+    if (!skipped) {
+        if ((int) threadIdx.x < k) ids_out[threadIdx.x] = ids[threadIdx.x];
+        for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
+        __threadfence_system();
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        *(volatile uint32_t*) seq = ring;
+        if (fence_after) __threadfence_system();
+    }
+}
+
 // #649 (HIP, STRATA_DOORBELL_STORE=1): the same publish, but the ring is STORED (the step's own number, known at
 // capture) instead of read-modify-written over PCIe - one store, no read of host memory from the GPU.
 __global__ void doorbell_publish_value_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,
@@ -595,6 +611,15 @@ void doorbell_publish_res(const float* x, const int32_t* ids, const int32_t* d_r
     doorbell_publish_res_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(x, ids, d_res, n_expert, (int) n, (int) k,
                                                                         x_out, ids_out, d_seq, doorbell_fence_after());
     check_launch("doorbell_publish_res");
+}
+
+void doorbell_publish_skip(const float* x, const int32_t* ids, int64_t n, int64_t k,
+                           float* x_out, int32_t* ids_out, uint32_t* d_seq,
+                           const uint32_t* skip, uint32_t ring, void* stream) {
+    if (k > 1024) { std::fprintf(stderr, "doorbell_publish_skip: k too large\n"); std::exit(1); }
+    doorbell_publish_skip_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(
+        x, ids, (int) n, (int) k, x_out, ids_out, d_seq, skip, ring, doorbell_fence_after());
+    check_launch("doorbell_publish_skip");
 }
 
 __global__ void copy_i32_from_mapped_kernel(int32_t* __restrict__ dst, const volatile int32_t* src, int64_t n) {

@@ -24,6 +24,7 @@
 #if defined(STRATA_HIP_GFX906)
 #include "strata/kernels/gfx_arch.hpp"
 #endif
+#include "strata/program/batch_window_planner.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -3161,8 +3162,12 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
     }
     static const bool batch64 = [] {
         const char* v = std::getenv("STRATA_QSA_ATTN_BATCH64");
-        if (v != nullptr && v[0] != '\0') return v[0] == '1' && v[1] == '\0';
-        return strata::core::r9700_q4_active() || strata::core::kqp_parallel_active() || strata::core::kqp_amd_batch();
+        if (!v || !*v) {
+            if (strata::core::r9700_q4_active() || strata::core::kqp_parallel_active() || strata::core::kqp_amd_batch())
+                return true;
+        }
+        return strata::program::batch_window_planner::qsa_attn_batch64_wanted(
+            v && v[0] == '1' && v[1] == '\0', strata::program::batch_window_planner::planner_enabled());
     }();
     // The compact descriptor does not carry upstream's optional FP8 flag.
     bool fp8 = false;

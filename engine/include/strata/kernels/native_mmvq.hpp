@@ -200,4 +200,13 @@ void native_mmvq_il_tune(int rows);
 // STRATA_MMVQ_IL_PF; -1: the environment).
 void native_mmvq_il_pf(int pf);
 
+/// Single-pass 0-ULP Q8_0 Tensor Core multi-matrix MMVQ for T = 17..32 (1..3 matrices sharing x_q8_1;
+/// CUDA sm_80+, opt-in via STRATA_BATCH_WINDOW_PLANNER=1|2 on STRATA_WINDOW_MAX_T > 16 builds).
+/// Returns false without launching when disabled, unsupported, or outside T = 17..32.
+bool native_q8_0_tc_exact_w32_multi(const void* x_q8_1, int n_in, int ncols,
+                                    const void* w0, float* y0, int n0,
+                                    const void* w1, float* y1, int n1,
+                                    const void* w2, float* y2, int n2,
+                                    void* stream);
+
 } // namespace strata::kernels

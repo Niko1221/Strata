@@ -75,6 +75,7 @@ struct SessionState {
     int64_t qsa_alloc = 0;                ///< allocated QSA states (>= 1 whenever the model has any)
     int64_t gdn_ord0 = 0;                 ///< global GDN ordinal of `gdn_state` row 0
     int64_t gdn_alloc = 0;                ///< allocated GDN rows
+    bool meta_only = false;               ///< true for a zero-VRAM metadata template (STRATA_BATCH_DIRECT_SLOT=1)
     int qsa_primary() const { return (int) qsa_ord0; }
     /// The doorbell the host loop polls.  Null until a caller provides one - the engine runs without it, and
     /// neither `session_token` nor `session_replay` looks at it.
@@ -123,6 +124,10 @@ uint64_t session_kv_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_
 /// (`shared_kv->borrow_scratch == true`, borrowing `share_rope_from` and omitting single-token scratch).
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
                       int64_t layer_lo = 0, int64_t layer_hi = -1, const SharedKvSessionConfig* shared_kv = nullptr);
+/// Initializes a metadata-only SessionState template from an existing batch-slot `prototype` with ZERO device
+/// KV/GDN/scratch allocations and ZERO RoPE ownership (`owns_rope = false`), for STRATA_BATCH_DIRECT_SLOT=1.
+bool session_init_meta(const ModelGeometry& g, int64_t max_cells, int64_t k, SessionState& s,
+                       const SessionState& prototype, int64_t layer_lo = 0, int64_t layer_hi = -1);
 /// Before the memory `session_init` carved is freed: forgets what points into it from outside the session (the
 /// rope kernels' registered angle table, #280), so a later session never rotates by freed memory.
 void session_release(SessionState& s);

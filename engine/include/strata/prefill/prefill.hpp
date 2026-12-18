@@ -202,6 +202,10 @@ public:
     /// slots is written over by the lender's own bytes, and a prompt pass still reading them would take the DMA.
     bool idle(std::string& err);
 
+    /// Rebinds this prompt path's target SessionState to a batch slot session (STRATA_BATCH_DIRECT_SLOT=1).
+    /// Graph-free and allocation-free: validates matching layer range, context cap, and expert k.
+    bool set_session(core::SessionState* ss, std::string& err);
+
     /// Device bytes `init` needs for a chunk of `chunk` tokens (what a borrowed region must hold).  `src`: init gets an
     /// ExpertSource (carve picks the fused MoE layout only then).
     static uint64_t bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,

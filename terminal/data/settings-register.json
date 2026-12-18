@@ -2829,6 +2829,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_BATCH_DIRECT_SLOT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 9231,
+     "backend": "cuda-hip",
+     "fn": "value"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "program",
+   "note": "Opt-in (=1, off by default): direct-slot batch admission avoiding redundant slot copies.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_BATCH_FIXED_GRAPH",
    "backends": [
     "cuda-hip"
@@ -3144,6 +3172,34 @@
    "status": "opt-in",
    "owner": "core/verify",
    "note": "PR #6547: batched MTP multi-slot attention dispatch",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_BATCH_MTP_CANONICAL_PACK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 21843,
+     "backend": "cuda-hip",
+     "fn": "value"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "program",
+   "note": "Opt-in (=1, off by default): canonical row packing for batched MTP verification.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -3659,6 +3715,40 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_BATCH_U70",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 1977,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 18654,
+     "backend": "cuda-hip",
+     "fn": "value"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "core",
+   "note": "Opt-in (=1, off by default): batch U70 resident/PCIe expert scheduling path.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_BATCH_WIDE_DF2",
    "backends": [
     "cuda-hip"
@@ -3700,11 +3790,73 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_BATCH_WIDE_GROUPS",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 89,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "core",
+   "note": "Opt-in (=1, off by default): wide grouped batch scoring/verification dispatch.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_BATCH_WINDOW_CAP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/program/batch_window_planner.hpp",
+     "line": 71,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "program",
+   "note": "Opt-in integer override (unset = auto): caps batch window width in BatchWindowPlanner.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_BATCH_WINDOW_PLANNER",
    "backends": [
     "cuda-hip"
    ],
    "reads": [
+    {
+     "file": "engine/include/strata/program/batch_window_planner.hpp",
+     "line": 56,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
     {
      "file": "engine/include/strata/program/runtime_config.hpp",
      "line": 124,
@@ -3712,7 +3864,7 @@
      "fn": "number"
     }
    ],
-   "parse": "int",
+   "parse": "string",
    "default_state": null,
    "code_default": "0",
    "engine_sets": [],
@@ -4119,13 +4271,19 @@
    ],
    "reads": [
     {
+     "file": "engine/src/program/generate.cpp",
+     "line": 21002,
+     "backend": "cuda-hip",
+     "fn": "value"
+    },
+    {
      "file": "engine/include/strata/program/runtime_config.hpp",
      "line": 80,
      "backend": "cuda-hip",
      "fn": "lookup"
     }
    ],
-   "parse": "string",
+   "parse": "flag",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -4708,6 +4866,34 @@
    "status": "opt-in",
    "owner": "core",
    "note": "[auto] documented for users (docs/DETAILS.md:1598), 3 more",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_CKPT_COW",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/ckpt_cow.hpp",
+     "line": 33,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "core",
+   "note": "Opt-in (=1, off by default): copy-on-write checkpoint page sharing for conversation snapshots.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -7491,6 +7677,86 @@
    "status": "opt-in",
    "owner": "engine/program",
    "note": "Repeatable answers (--deterministic; Terminal: strata launch --deterministic). Every expert that is not on the GPU is computed on the GPU (--pcie-frac 1 when none is given), the window sizes follow a fixed cost table (STRATA_SPEC_FIXED=1 when unset) and the prefill's CPU share is off (STRATA_PREFILL_CPU_SHARE=0 when it is not set), so the same prompt and settings give the same tokens on every run. Measured 2026-12-01 (RTX A6000, IQ3_S pack, MTP spec 4, default cache): 6 of 6 runs identical tokens and byte-identical logits dumps; decode about 3% slower; see docs/DETERMINISTIC.md. Off by default (owner decision 2026-12-01).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DEVICE_PCIE_FILL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 1976,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 18653,
+     "backend": "cuda-hip",
+     "fn": "value"
+    },
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 33747,
+     "backend": "cuda-hip",
+     "fn": "value"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "core",
+   "note": "Opt-in (=1, off by default): device-side PCIe expert fill path during batch verify.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DEVICE_PCIE_FILL_MAX_M",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 2274,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 18717,
+     "backend": "cuda-hip",
+     "fn": "value"
+    },
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 33785,
+     "backend": "cuda-hip",
+     "fn": "value"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "core",
+   "note": "Opt-in integer override (unset = auto): max M rows for device-side PCIe expert fill.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -40250,6 +40516,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_KV_EXPERT_BALANCE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/program/kve3_auto.hpp",
+     "line": 28,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "program",
+   "note": "Opt-in (=1, off by default): automatic KV vs expert pin budget balancing (kve3_auto).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_KV_GROW",
    "backends": [
     "cuda-hip",
@@ -54170,6 +54464,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PCIE_FETCH_OVERLAP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 1775,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "core",
+   "note": "Opt-in (=1, off by default): overlaps PCIe expert fetches with compute during verify.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PCIE_FRAC_DEFAULT",
    "backends": [
     "cuda-hip",
@@ -54306,6 +54628,34 @@
    "status": "opt-in",
    "owner": "core",
    "note": "[reviewed] Stays opt-in (RubenTorney opt-ins). [review-144.md:354]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PCIE_OVERLAP_CTAS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 2286,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "core",
+   "note": "Opt-in integer override (unset = auto): CTA count for overlapped PCIe expert fetch.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -91971,6 +92321,62 @@
    "status": "research",
    "owner": "sycl/core",
    "note": "[auto] off unless set, not documented for users",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_VERIFY_LAYER_AR",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 1879,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "core",
+   "note": "Opt-in (=1, off by default): layer-scoped all-reduce path in Verifier.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_VERIFY_LAYER_AR_PDL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 1880,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "core",
+   "note": "Opt-in (=1, off by default): PDL-assisted layer-scoped all-reduce in Verifier.",
    "retire_after": "",
    "retired_in": ""
   },
