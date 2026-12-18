@@ -154,6 +154,7 @@ struct MoeLayerWeights {
     std::vector<int> slot_to_expert;
     std::vector<uint64_t> slot_last_use;
     std::vector<uint32_t> expert_hits;
+    std::vector<uint64_t> profile_hits;
     uint64_t lru_clock = 0;
 
     // Async g.copy_stream LRU promotion state (zero g.stream stall; batches up to 6 hot experts/prefill chunk!)
@@ -551,6 +552,52 @@ struct NcEngine::Impl {
     int kquant_linear_count = 0;
     int kquant_expert_count = 0;
     int sk_expert_count = 0;
+    std::string eprof_path;
+    std::vector<uint64_t> eprof_counts; // [num_moe_layers * num_experts]
+
+    static std::string resolve_eprof_path(const NcEngineOpts& opts) {
+        if (opts.expert_profile == "off" || opts.expert_profile == "0" || opts.expert_profile == "none") return {};
+        if (!opts.expert_profile.empty() && opts.expert_profile != "auto") return opts.expert_profile;
+        std::error_code ec;
+        if (std::filesystem::is_directory(opts.model_dir, ec)) {
+            return (std::filesystem::path(opts.model_dir) / "nemochonk.eprof").string();
+        }
+        return opts.model_dir + ".eprof";
+    }
+
+    static bool read_eprof_file(const std::string& path, int n_layers, int n_exp, std::vector<uint64_t>& out) {
+        if (path.empty()) return false;
+        std::ifstream f(path, std::ios::binary);
+        if (!f) return false;
+        char magic[8] = {};
+        uint32_t nl = 0, ne = 0;
+        f.read(magic, 8);
+        f.read(reinterpret_cast<char*>(&nl), 4);
+        f.read(reinterpret_cast<char*>(&ne), 4);
+        if (!f || std::memcmp(magic, "NCEPROF1", 8) != 0 || (int)nl != n_layers || (int)ne != n_exp) return false;
+        out.resize((size_t)n_layers * n_exp);
+        f.read(reinterpret_cast<char*>(out.data()), (std::streamsize)(out.size() * sizeof(uint64_t)));
+        return (bool)f;
+    }
+
+    static void write_eprof_file(const std::string& path, int n_layers, int n_exp, const std::vector<uint64_t>& data) {
+        if (path.empty() || data.size() != (size_t)n_layers * n_exp) return;
+        std::string tmp = path + ".tmp";
+        {
+            std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+            if (!f) return;
+            const char magic[8] = {'N', 'C', 'E', 'P', 'R', 'O', 'F', '1'};
+            uint32_t nl = (uint32_t)n_layers, ne = (uint32_t)n_exp;
+            f.write(magic, 8);
+            f.write(reinterpret_cast<const char*>(&nl), 4);
+            f.write(reinterpret_cast<const char*>(&ne), 4);
+            f.write(reinterpret_cast<const char*>(data.data()), (std::streamsize)(data.size() * sizeof(uint64_t)));
+            if (!f) return;
+        }
+        std::error_code ec;
+        std::filesystem::rename(tmp, path, ec);
+        if (ec) std::filesystem::remove(tmp, ec);
+    }
 
     struct GdpLayerSnap {
         std::vector<uint8_t> q_conv;
@@ -960,6 +1007,7 @@ struct NcEngine::Impl {
         }
         m.expert_to_slot.assign((size_t)E, -1);
         m.expert_hits.assign((size_t)E, 0);
+        m.profile_hits.assign((size_t)E, 0);
         return true;
     }
 
@@ -970,7 +1018,8 @@ struct NcEngine::Impl {
     // - Non-VRAM experts (and all MXFP4 experts when dynamic LRU eviction can occur) live in `m.host_arena`.
     bool load_moe_experts_placed(GpuCtx& g, MoeLayerWeights& m, const NcConfig& cfg,
                                  int slots, int promote_thresh, std::string& err,
-                                 PeerCtx* peer_p = nullptr, int peer_slots = 0) {
+                                 PeerCtx* peer_p = nullptr, int peer_slots = 0,
+                                 const uint64_t* hot_counts = nullptr) {
         const int E = cfg.num_experts;
         const int L = cfg.expert_latent_dim;
         const int I = cfg.expert_hidden_dim;
@@ -978,6 +1027,10 @@ struct NcEngine::Impl {
         mxfp4_ids.reserve((size_t)E);
         for (int e = 0; e < E; ++e) {
             if (m.slices[(size_t)e].fmt == ExpertFmt::MXFP4) mxfp4_ids.push_back(e);
+        }
+        if (hot_counts) {
+            std::stable_sort(mxfp4_ids.begin(), mxfp4_ids.end(),
+                             [hot_counts](int a, int b) { return hot_counts[a] > hot_counts[b]; });
         }
 
         m.vram_slots = std::min(slots, (int)mxfp4_ids.size());
@@ -1480,6 +1533,7 @@ struct NcEngine::Impl {
         }
         m.expert_to_slot.assign((size_t)E, -1);
         m.expert_hits.assign((size_t)E, 0);
+        m.profile_hits.assign((size_t)E, 0);
         return true;
     }
 
@@ -1505,8 +1559,15 @@ struct NcEngine::Impl {
 
     bool gguf_load_moe_experts_placed(GpuCtx& g, MoeLayerWeights& m, const NcConfig& cfg,
                                       int slots, int promote_thresh, std::string& err,
-                                      PeerCtx* peer_p = nullptr, int peer_slots = 0) {
+                                      PeerCtx* peer_p = nullptr, int peer_slots = 0,
+                                      const uint64_t* hot_counts = nullptr) {
         const int E = cfg.num_experts;
+        std::vector<int> exp_order((size_t)E);
+        std::iota(exp_order.begin(), exp_order.end(), 0);
+        if (hot_counts) {
+            std::stable_sort(exp_order.begin(), exp_order.end(),
+                             [hot_counts](int a, int b) { return hot_counts[a] > hot_counts[b]; });
+        }
         m.vram_slots = std::min(slots, E);
         m.slot_to_expert.assign((size_t)m.vram_slots, -1);
         m.slot_last_use.assign((size_t)m.vram_slots, 0);
@@ -1522,13 +1583,14 @@ struct NcEngine::Impl {
         std::vector<bool> in_vram((size_t)E, false);
         std::vector<bool> in_peer((size_t)E, false);
         for (int s = 0; s < m.vram_slots; ++s) {
-            in_vram[(size_t)s] = true;
-            m.expert_to_slot[(size_t)s] = s;
-            m.slot_to_expert[(size_t)s] = s;
+            int e = exp_order[(size_t)s];
+            in_vram[(size_t)e] = true;
+            m.expert_to_slot[(size_t)e] = s;
+            m.slot_to_expert[(size_t)s] = e;
             m.slot_last_use[(size_t)s] = 1;
         }
         for (int s = 0; s < m.peer_vram_slots; ++s) {
-            int e = m.vram_slots + s;
+            int e = exp_order[(size_t)(m.vram_slots + s)];
             in_peer[(size_t)e] = true;
             m.peer_expert_to_slot[(size_t)e] = s;
             m.peer_slot_to_expert[(size_t)s] = e;
@@ -1938,6 +2000,7 @@ struct NcEngine::Impl {
                 float wt = h_twts[k];
                 stats.total_expert_lookups++;
                 m.expert_hits[(size_t)e]++;
+                if ((size_t)e < m.profile_hits.size()) m.profile_hits[(size_t)e]++;
                 int slot = m.expert_to_slot[(size_t)e];
                 int pslot = (slot < 0 && peer.active() && !m.peer_expert_to_slot.empty())
                             ? m.peer_expert_to_slot[(size_t)e] : -1;
@@ -2036,6 +2099,7 @@ struct NcEngine::Impl {
                     if (e < 0 || e >= E) continue;
                     float wt = g.h_topk_wts[t * K + k];
                     stats.total_expert_lookups++;
+                    if ((size_t)e < m.profile_hits.size()) m.profile_hits[(size_t)e]++;
                     int slot = m.expert_to_slot[(size_t)e];
                     int pslot = (slot < 0 && peer.active() && !m.peer_expert_to_slot.empty())
                                 ? m.peer_expert_to_slot[(size_t)e] : -1;
@@ -2463,6 +2527,27 @@ NcEngine::~NcEngine() { unload(); }
 
 void NcEngine::unload() {
     if (!impl_) return;
+    if (!impl_->eprof_path.empty() && cfg_.num_moe_layers > 0 && cfg_.num_experts > 0) {
+        std::vector<uint64_t> merged((size_t)cfg_.num_moe_layers * cfg_.num_experts, 0);
+        Impl::read_eprof_file(impl_->eprof_path, cfg_.num_moe_layers, cfg_.num_experts, merged);
+        bool any_new = false;
+        int moe_idx = 0;
+        for (const auto& bw : impl_->blocks) {
+            if (bw.spec.ffn != FfnKind::MOE) continue;
+            if (moe_idx < cfg_.num_moe_layers && bw.moe.profile_hits.size() == (size_t)cfg_.num_experts) {
+                for (int e = 0; e < cfg_.num_experts; ++e) {
+                    const uint64_t h = bw.moe.profile_hits[(size_t)e];
+                    if (h > 0) any_new = true;
+                    uint64_t& dst = merged[(size_t)moe_idx * cfg_.num_experts + e];
+                    dst = (dst * 7u) / 8u + h;
+                }
+            }
+            moe_idx++;
+        }
+        if (any_new) Impl::write_eprof_file(impl_->eprof_path, cfg_.num_moe_layers, cfg_.num_experts, merged);
+    }
+    impl_->eprof_path.clear();
+    impl_->eprof_counts.clear();
     for (auto& bw : impl_->blocks) {
         if (bw.moe.promo_ev) {
             cudaSetDevice(impl_->gpus[(size_t)bw.gpu_slot].dev_id);
@@ -3097,20 +3182,32 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         placement_.peer_direct_signal = impl_->peer_direct_signal;
     }
 
+    impl_->eprof_path = Impl::resolve_eprof_path(opts);
+    placement_.eprof_loaded = Impl::read_eprof_file(impl_->eprof_path, cfg_.num_moe_layers, cfg_.num_experts, impl_->eprof_counts);
+
     int total_vram_exp = 0;
     int total_peer_exp = 0;
     int total_moe_exp = cfg_.num_moe_layers * cfg_.num_experts + (impl_->mtp.loaded ? cfg_.num_experts : 0);
+    std::vector<int> blk_moe_idx(impl_->blocks.size(), -1);
+    {
+        int mi = 0;
+        for (size_t b = 0; b < impl_->blocks.size(); ++b) {
+            if (impl_->blocks[b].spec.ffn == FfnKind::MOE) blk_moe_idx[b] = mi++;
+        }
+    }
     for (int gi = 0; gi < n_gpus; ++gi) {
         auto& g = impl_->gpus[(size_t)gi];
         NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
         size_t free_b = 0, tot_b = 0;
         cudaMemGetInfo(&free_b, &tot_b);
 
-        std::vector<MoeLayerWeights*> gpu_moes;
+        std::vector<std::pair<MoeLayerWeights*, int>> gpu_moes;
         for (int b = placement_.block_start[(size_t)gi]; b < placement_.block_end[(size_t)gi]; ++b) {
-            if (impl_->blocks[(size_t)b].spec.ffn == FfnKind::MOE) gpu_moes.push_back(&impl_->blocks[(size_t)b].moe);
+            if (impl_->blocks[(size_t)b].spec.ffn == FfnKind::MOE) {
+                gpu_moes.push_back({&impl_->blocks[(size_t)b].moe, blk_moe_idx[(size_t)b]});
+            }
         }
-        if (impl_->mtp.loaded && impl_->mtp.gpu_slot == gi) gpu_moes.push_back(&impl_->mtp.moe);
+        if (impl_->mtp.loaded && impl_->mtp.gpu_slot == gi) gpu_moes.push_back({&impl_->mtp.moe, -1});
 
         size_t reserve_b = (size_t)(opts.vram_reserve_gib * 1024.0 * 1024.0 * 1024.0);
         size_t avail_b = (free_b > reserve_b) ? (free_b - reserve_b) : 0;
@@ -3121,18 +3218,22 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         int slots_per_layer = 0;
         if (!gpu_moes.empty()) {
             size_t sum_eb = 0;
-            for (auto* mp : gpu_moes) sum_eb += mp->eb.total();
+            for (auto& pr : gpu_moes) sum_eb += pr.first->eb.total();
             if (sum_eb > 0) slots_per_layer = (int)(avail_b / sum_eb);
             slots_per_layer = std::min(slots_per_layer, cfg_.num_experts);
         }
         placement_.vram_slots_per_moe[(size_t)gi] = slots_per_layer;
-        for (auto* mp : gpu_moes) {
+        for (auto& pr : gpu_moes) {
+            MoeLayerWeights* mp = pr.first;
+            const int mi = pr.second;
+            const uint64_t* hot_ptr = (placement_.eprof_loaded && mi >= 0 && mi < cfg_.num_moe_layers)
+                ? (impl_->eprof_counts.data() + (size_t)mi * cfg_.num_experts) : nullptr;
             const bool use_gguf_exp = impl_->is_gguf && (mp != &impl_->mtp.moe);
             PeerCtx* peer_arg = (gi == 0 && impl_->peer.active()) ? &impl_->peer : nullptr;
             int peer_sl_arg   = (gi == 0 && impl_->peer.active()) ? peer_slots_per_layer : 0;
             bool ok = use_gguf_exp
-                ? impl_->gguf_load_moe_experts_placed(g, *mp, cfg_, slots_per_layer, opts.promote_thresh, err, peer_arg, peer_sl_arg)
-                : impl_->load_moe_experts_placed(g, *mp, cfg_, slots_per_layer, opts.promote_thresh, err, peer_arg, peer_sl_arg);
+                ? impl_->gguf_load_moe_experts_placed(g, *mp, cfg_, slots_per_layer, opts.promote_thresh, err, peer_arg, peer_sl_arg, hot_ptr)
+                : impl_->load_moe_experts_placed(g, *mp, cfg_, slots_per_layer, opts.promote_thresh, err, peer_arg, peer_sl_arg, hot_ptr);
             if (!ok) return false;
             if (opts.promote_thresh > 0 && !mp->pinned_mxfp4_no_host) {
                 NC_CUDA_CHECK(cudaEventCreateWithFlags(&mp->promo_ev, cudaEventDisableTiming));
@@ -3161,10 +3262,11 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
 
     double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (!opts.quiet) {
-        std::fprintf(stderr, "[nc] Loaded in %.2fs | CPU=%d thr (mxfp4=%s, sk=%s) | FP8=%d KQ_lin=%d KQ_exp=%d SK=%d | P2P=%d | overlap=%d | promote=%d | MTP=%d\n",
+        std::fprintf(stderr, "[nc] Loaded in %.2fs | CPU=%d thr (mxfp4=%s, sk=%s) | FP8=%d KQ_lin=%d KQ_exp=%d SK=%d | P2P=%d | overlap=%d | promote=%d | MTP=%d | eprof=%d\n",
                      load_s, impl_->cpu_pool->num_threads(), active_mxfp4_cpu_isa(), strata::quant::sk::active_sk_isa(),
                      impl_->fp8_linear_count, impl_->kquant_linear_count, impl_->kquant_expert_count, impl_->sk_expert_count,
-                     (int)impl_->p2p_ok, (int)opts.shortcut_overlap, opts.promote_thresh, (int)impl_->mtp.loaded);
+                     (int)impl_->p2p_ok, (int)opts.shortcut_overlap, opts.promote_thresh, (int)impl_->mtp.loaded,
+                     (int)placement_.eprof_loaded);
         for (int gi = 0; gi < n_gpus; ++gi) {
             const auto& g = impl_->gpus[(size_t)gi];
             std::fprintf(stderr, "[nc]   GPU %d (%s, sm_%d %s, blocks %d..%d): dense=%.2f GiB, kv+scratch=%.2f GiB, experts=%.2f GiB (%d/%d slots/MoE = %.1f%%)\n",
