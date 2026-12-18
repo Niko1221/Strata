@@ -2524,6 +2524,48 @@ static bool test_prefill_bf16_f16_linear() {
     return pass;
 }
 
+// [AVAILABLE_TOOLS] must match mistral-common byte for byte: envelope order, ", " / ": " layout, request order inside
+// "parameters", numbers as written, UTF-8 kept. Expected strings were produced by mistral-common 2.0.0rc1.
+static bool test_tools_json_v15() {
+    using namespace strata::nemochonk::http_detail;
+    auto parse = [](const std::string& js, JVal& v) { JParser p{js, 0}; return p.parse_value(v); };
+    const std::string req =
+        "[{\"function\":{\"parameters\":{\"type\":\"object\",\"properties\":{\"location\":{\"type\":\"string\",\"description\":\"City\"},"
+        "\"star_rating\":{\"type\":\"string\"}},\"required\":[\"location\"]},\"description\":\"Search hotels\",\"name\":\"Hotels_4_SearchHotel\"},\"type\":\"function\"},"
+        "{\"type\":\"function\",\"function\":{\"name\":\"Movies_3_FindMovies\",\"description\":\"Find movies\",\"parameters\":{\"type\":\"object\","
+        "\"properties\":{\"genre\":{\"type\":\"string\"}},\"required\":[]}}},"
+        "{\"type\":\"function\",\"function\":{\"name\":\"b\",\"parameters\":{},\"strict\":true}},"
+        "{\"type\":\"function\",\"function\":{\"name\":\"zeta\",\"description\":\"A\\u00e7\\u00e3o\",\"parameters\":{\"z\":{\"default\":1.5,\"enum\":[1,2.0]},\"a\":{\"default\":null}}}}]";
+    const std::string want =
+        "[{\"type\": \"function\", \"function\": {\"name\": \"Hotels_4_SearchHotel\", \"description\": \"Search hotels\", \"parameters\": "
+        "{\"type\": \"object\", \"properties\": {\"location\": {\"type\": \"string\", \"description\": \"City\"}, \"star_rating\": {\"type\": \"string\"}}, "
+        "\"required\": [\"location\"]}}}, "
+        "{\"type\": \"function\", \"function\": {\"name\": \"Movies_3_FindMovies\", \"description\": \"Find movies\", \"parameters\": "
+        "{\"type\": \"object\", \"properties\": {\"genre\": {\"type\": \"string\"}}, \"required\": []}}}, "
+        "{\"type\": \"function\", \"function\": {\"name\": \"b\", \"description\": \"\", \"parameters\": {}}}, "
+        "{\"type\": \"function\", \"function\": {\"name\": \"zeta\", \"description\": \"A\xc3\xa7\xc3\xa3o\", \"parameters\": "
+        "{\"z\": {\"default\": 1.5, \"enum\": [1, 2.0]}, \"a\": {\"default\": null}}}}]";
+    JVal tools;
+    const bool parsed = parse(req, tools);
+    const std::string got = parsed ? render_tools_v15(tools) : std::string("(parse failed)");
+    bool ok = parsed && got == want;
+    if (!ok) {
+        size_t i = 0;
+        while (i < got.size() && i < want.size() && got[i] == want[i]) ++i;
+        std::printf("  tools differ at byte %zu:\n  got : %s\n  want: %s\n", i, got.substr(i > 40 ? i - 40 : 0, 120).c_str(),
+                    want.substr(i > 40 ? i - 40 : 0, 120).c_str());
+    }
+    // a history call's arguments are re-serialized the same way
+    JVal args;
+    if (!parse("{\"city\":\"Lisboa\",\"n\":2}", args)) ok = false;
+    std::ostringstream as;
+    args.dump_py(as);
+    if (as.str() != "{\"city\": \"Lisboa\", \"n\": 2}") { std::printf("  args got: %s\n", as.str().c_str()); ok = false; }
+    std::printf("[PASS/CHECK] [AVAILABLE_TOOLS] and history tool-call arguments match mistral-common byte for byte: %s\n",
+                ok ? "OK" : "FAIL");
+    return ok;
+}
+
 static bool test_http_json_escape_utf8() {
     // Valid ASCII, 2-byte (é), 3-byte (€), 4-byte (😀), plus invalid/truncated bytes (0x9c, 0xc5)
     std::string raw = "hi \xC3\xA9 \xE2\x82\xAC \xF0\x9F\x98\x80 ";
@@ -2985,6 +3027,7 @@ int main() {
     ok &= test_tekken_consecutive_turns();
     ok &= test_tekken_available_tools_placement();
     ok &= test_http_json_escape_utf8();
+    ok &= test_tools_json_v15();
     ok &= test_peer_link_decision();
     ok &= test_max_verify_drafts();
     ok &= test_rollback_copy();
