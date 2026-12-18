@@ -1,13 +1,13 @@
 {
-  "version": "0.18.1",
+  "version": "0.19.0",
   "source": "https://github.com/nyosegawa/speech.cpp",
-  "commit": "ba2ccb8b0",
+  "commit": "c659394d7",
   "ggml": "2e0321200c448d94b3528ff69e432125967a8430",
-  "sha256": "ee706dccb4173dc5fb9f09cc8a52dde87f2f0a1b680aaf12bf82a4caaa6df620",
+  "sha256": "48fd5f92e91ab8b67bb71881b5a85c96f9d770fde4911aa6bbb313c81653a44a",
   "licenses": {
-    "LICENSE": "b8eb924f1f96fd88ce31e5875fe6640f3a513f5040acc21d8b85079a389cf572",
-    "ggml/LICENSE": "bcd8ec749126d45cb06737d0690295d73df4b6e7e194205bcf91190368f27285",
-    "vendor/cpp-httplib/LICENSE": "bb546eae5924d8ee842e0e567e6d533c5824bdebccf605f99a5b3429034e6697",
-    "vendor/miniaudio/LICENSE": "489be3a4efdd827cb424bf0787b9a3300fb05153ad2709b1d4439e6f51f94b93"
+    "LICENSE": "688f8aca0abe167966d277ed00bd594a5a51b028a4fbc1516ff9de7ef05c521a",
+    "ggml/LICENSE": "d5558cd419c8d46bdc958064cb97f963d1ea793866414c025906ec15033512ed",
+    "vendor/cpp-httplib/LICENSE": "4b45cbe16d7b71b89ae6127e26e0d90a029198ca5e958ad8e3d0b8bbed364d8b",
+    "vendor/miniaudio/LICENSE": "bde09ed161fef45da2194cba70601aab33ca6fdfe6eed2e3d95efd15b48561f9"
   }
 }
