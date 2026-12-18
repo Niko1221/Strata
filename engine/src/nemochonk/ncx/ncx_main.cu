@@ -334,7 +334,13 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
             tab[i].w2off = x.w2off;
             tab[i].c1 = x.c1;
             tab[i].c2 = x.c2;
-            tab[i].flags = x.flags;
+            // The real pack sets flags=3 on EVERY slab, MXFP4 included, but the MXFP4 slabs are the untouched native
+            // checkpoint experts (stage3_qat_summary.mxfp4_slabs_bit_exact_untouched) and the pack's Python reference
+            // never applies FWHT to them: only the S*_K / S2_E8P sides are rotated.
+            uint16_t fl = x.flags;
+            if (x.c1 == ncx::C_MXFP4) fl &= (uint16_t)~1u;
+            if (x.c2 == ncx::C_MXFP4) fl &= (uint16_t)~2u;
+            tab[i].flags = fl;
         }
         d_exp = dalloc<ncx::ExpDesc>(tab.size());
         CK(cudaMemcpy(d_exp, tab.data(), tab.size() * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
