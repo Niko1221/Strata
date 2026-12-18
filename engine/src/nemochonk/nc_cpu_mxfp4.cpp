@@ -2,6 +2,7 @@
 #include "nc_cpu_mxfp4.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 
@@ -420,7 +421,7 @@ CpuMxfp4Pool::CpuMxfp4Pool(int num_threads) {
     use_avx2_ = nc_cpu_has_avx2();
     if (num_threads <= 0) {
         int hc = static_cast<int>(std::thread::hardware_concurrency());
-        num_threads_ = std::max(1, hc);
+        num_threads_ = std::max(1, hc > 4 ? hc - 2 : hc);
     } else {
         num_threads_ = std::max(1, num_threads);
     }
@@ -453,17 +454,34 @@ void CpuMxfp4Pool::async_loop() {
     while (true) {
         uint64_t cur = async_epoch_.load(std::memory_order_acquire);
         if (cur == seen) {
+            bool woke = false;
             for (int spin = 0; spin < 2000; ++spin) {
                 cur = async_epoch_.load(std::memory_order_acquire);
-                if (cur != seen) break;
+                if (cur != seen) { woke = true; break; }
                 cpu_relax();
             }
-            if (cur == seen) {
+            if (!woke && !stop_.load(std::memory_order_acquire)) {
+                const auto yield_start = std::chrono::steady_clock::now();
+                for (int y = 0; ; ++y) {
+                    std::this_thread::yield();
+                    cur = async_epoch_.load(std::memory_order_acquire);
+                    if (cur != seen) { woke = true; break; }
+                    if (stop_.load(std::memory_order_acquire)) break;
+                    if ((y & 63) == 63 &&
+                        std::chrono::steady_clock::now() - yield_start >= std::chrono::milliseconds(5)) {
+                        break;
+                    }
+                }
+            }
+            if (!woke) {
+                if (stop_.load(std::memory_order_acquire)) break;
                 std::unique_lock<std::mutex> lk(async_mu_);
+                async_sleeping_.fetch_add(1, std::memory_order_seq_cst);
                 async_cv_.wait(lk, [&]() {
-                    return async_epoch_.load(std::memory_order_acquire) != seen ||
-                           stop_.load(std::memory_order_acquire);
+                    return async_epoch_.load(std::memory_order_seq_cst) != seen ||
+                           stop_.load(std::memory_order_seq_cst);
                 });
+                async_sleeping_.fetch_sub(1, std::memory_order_relaxed);
                 cur = async_epoch_.load(std::memory_order_acquire);
                 if (cur == seen && stop_.load(std::memory_order_acquire)) break;
             }
@@ -492,11 +510,11 @@ void CpuMxfp4Pool::start_groups_async(const CpuExpertGroup* groups, int n_groups
     async_inter_dim_ = inter_dim;
     async_clamp_ = clamp_scale;
     async_done_.store(false, std::memory_order_release);
-    {
+    async_epoch_.fetch_add(1, std::memory_order_seq_cst);
+    if (async_sleeping_.load(std::memory_order_seq_cst) > 0) {
         std::lock_guard<std::mutex> lk(async_mu_);
-        async_epoch_.fetch_add(1, std::memory_order_release);
+        async_cv_.notify_one();
     }
-    async_cv_.notify_one();
 }
 
 void CpuMxfp4Pool::wait_groups_async() {
@@ -514,17 +532,34 @@ void CpuMxfp4Pool::worker_loop(int tid) {
     while (true) {
         uint64_t cur = epoch_.load(std::memory_order_acquire);
         if (cur == seen) {
+            bool woke = false;
             for (int spin = 0; spin < 2000; ++spin) {
                 cur = epoch_.load(std::memory_order_acquire);
-                if (cur != seen) break;
+                if (cur != seen) { woke = true; break; }
                 cpu_relax();
             }
-            if (cur == seen) {
+            if (!woke && !stop_.load(std::memory_order_acquire)) {
+                const auto yield_start = std::chrono::steady_clock::now();
+                for (int y = 0; ; ++y) {
+                    std::this_thread::yield();
+                    cur = epoch_.load(std::memory_order_acquire);
+                    if (cur != seen) { woke = true; break; }
+                    if (stop_.load(std::memory_order_acquire)) break;
+                    if ((y & 63) == 63 &&
+                        std::chrono::steady_clock::now() - yield_start >= std::chrono::milliseconds(5)) {
+                        break;
+                    }
+                }
+            }
+            if (!woke) {
+                if (stop_.load(std::memory_order_acquire)) break;
                 std::unique_lock<std::mutex> lk(worker_mu_);
+                sleeping_workers_.fetch_add(1, std::memory_order_seq_cst);
                 worker_cv_.wait(lk, [&]() {
-                    return epoch_.load(std::memory_order_acquire) != seen ||
-                           stop_.load(std::memory_order_acquire);
+                    return epoch_.load(std::memory_order_seq_cst) != seen ||
+                           stop_.load(std::memory_order_seq_cst);
                 });
+                sleeping_workers_.fetch_sub(1, std::memory_order_relaxed);
                 cur = epoch_.load(std::memory_order_acquire);
                 if (cur == seen && stop_.load(std::memory_order_acquire)) break;
             }
@@ -828,11 +863,11 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
         next_work_.store(0, std::memory_order_relaxed);
         done_count_.store(0, std::memory_order_release);
         if (num_threads_ > 1) {
-            {
+            epoch_.fetch_add(1, std::memory_order_seq_cst);
+            if (sleeping_workers_.load(std::memory_order_seq_cst) > 0) {
                 std::lock_guard<std::mutex> lk(worker_mu_);
-                epoch_.fetch_add(1, std::memory_order_release);
+                worker_cv_.notify_all();
             }
-            worker_cv_.notify_all();
         }
         run_single_range(0);
         while (done_count_.load(std::memory_order_acquire) < num_threads_ - 1) {

@@ -100,6 +100,7 @@ private:
     std::atomic<bool> stop_{false};
     std::atomic<uint64_t> epoch_{0};
     std::atomic<int> done_count_{0};
+    std::atomic<int> sleeping_workers_{0};
     std::mutex worker_mu_;
     std::condition_variable worker_cv_;
 
@@ -129,6 +130,7 @@ private:
     std::thread async_thread_;
     std::atomic<uint64_t> async_epoch_{0};
     std::atomic<bool> async_done_{true};
+    std::atomic<int> async_sleeping_{0};
     std::mutex async_mu_;
     std::condition_variable async_cv_;
     const CpuExpertGroup* async_groups_ = nullptr;
