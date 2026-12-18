@@ -160,7 +160,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts) 
         int top_k = 0;
         uint64_t seed = 42;
         bool prefill_only = false;
-        std::string tok, csv;
+        std::string tok, csv, predcsv;
         while (iss >> tok) {
             const size_t eq = tok.find('=');
             if (eq == std::string::npos) { csv = tok; continue; }
@@ -171,6 +171,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts) 
             else if (k == "top_k") top_k = std::atoi(v.c_str());
             else if (k == "seed") seed = (uint64_t)std::strtoull(v.c_str(), nullptr, 10);
             else if (k == "prefill") prefill_only = std::atoi(v.c_str()) != 0;
+            else if (k == "predict") predcsv = v;  // nc-fastmtp: predicted output (token ids): a draft source of the verify loop
         }
         if (prefill_only) max_new = 0;
         std::vector<int> ids;
@@ -261,7 +262,57 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts) 
         int gen_cnt = 0;
         const char* finish = "length";
         const double tg0 = now_s();
-        while (gen_cnt < max_new) {
+        unsigned long long pred_drafted = 0, pred_accepted = 0, look_drafted = 0, look_accepted = 0;
+        // Speculative decode (greedy only): drafts from the client's predicted output and from the history, verified in one window.
+        // Lossless: the output is what plain decoding gives (row-invariant kernels; CPU experts are off while this runs).
+        if (temp <= 0.f && g_serve_spec) {
+            static Spec2* sp = nullptr;  // costs and acceptance estimates carry over from request to request
+            if (!sp) sp = new Spec2(e);
+            Spec2& S = *sp;
+            S.cfg.use_mtp = false;  // MTP cells are not kept across requests yet
+            S.cfg.max_t = 8;
+            std::vector<int> pred;
+            {
+                const char* p = predcsv.c_str();
+                char* endp = nullptr;
+                while (*p) {
+                    long v = std::strtol(p, &endp, 10);
+                    if (endp == p) break;
+                    pred.push_back((int)v);
+                    p = endp;
+                    if (*p == ',') ++p;
+                }
+            }
+            S.set_prediction(pred);
+            S.begin(ids, next);
+            const bool cpu_prev = e.cpu_experts_on;
+            e.cpu_experts_on = false;
+            std::vector<int> emitted;
+            int y = next;
+            std::printf("T %d\n", y);
+            std::fflush(stdout);
+            ++gen_cnt;
+            if (y == 2) finish = "stop";
+            while (std::strcmp(finish, "length") == 0 && gen_cnt < max_new && e.pos + 2 < e.max_ctx) {
+                if (q.stop.load()) { finish = "stopped"; break; }
+                S.cfg.max_t = std::max(1, std::min(8, e.max_ctx - e.pos - 1));
+                bool stop = false;
+                const int n = spec2_cycle(S, y, max_new - gen_cnt, emitted, stop);
+                live.push_back(y);  // y was fed
+                for (int i = 0; i + 1 < n; ++i) live.push_back(emitted[(size_t)i]);  // so were the accepted drafts; the last emitted token is not fed yet
+                for (int i = 0; i < n; ++i) { std::printf("T %d\n", emitted[(size_t)i]); ++gen_cnt; }
+                std::fflush(stdout);
+                if (n <= 0) break;
+                y = emitted.back();
+                if (stop || y == 2) { finish = (y == 2) ? "stop" : "length"; break; }
+            }
+            e.cpu_experts_on = cpu_prev;
+            pred_drafted = S.st.drafted[0]; pred_accepted = S.st.accepted[0];
+            look_drafted = S.st.drafted[1]; look_accepted = S.st.accepted[1];
+            next = -1;
+            if (gen_cnt >= max_new && std::strcmp(finish, "stop") != 0 && std::strcmp(finish, "stopped") != 0) finish = "length";
+        }
+        while (next >= 0 && gen_cnt < max_new) {
             if (q.stop.load()) { finish = "stopped"; break; }
             std::printf("T %d\n", next);
             std::fflush(stdout);
@@ -275,8 +326,13 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts) 
         }
         const double tg_ms = (now_s() - tg0) * 1000.0;
         add_ckpt();  // end of generation (covers the prompt and every token fed back)
-        std::printf("DONE %d %d %.2f %.2f %s 0 0 %d %llu %llu\n", gen_cnt, n, pp_ms, tg_ms, finish, reused, (unsigned long long)(e.tier.hits - h0),
-                    (unsigned long long)(e.tier.hits - h0 + e.tier.misses - m0));
+        // DONE ... <expert_hits> <expert_lookups> <pred_drafted> <pred_accepted>  (the two last fields: tokens proposed from the request's
+        // `predict=` ids and how many of them the target accepted; history-lookup drafts are counted on stderr)
+        std::printf("DONE %d %d %.2f %.2f %s 0 0 %d %llu %llu %llu %llu\n", gen_cnt, n, pp_ms, tg_ms, finish, reused, (unsigned long long)(e.tier.hits - h0),
+                    (unsigned long long)(e.tier.hits - h0 + e.tier.misses - m0), pred_drafted, pred_accepted);
+        if (look_drafted || pred_drafted)
+            std::fprintf(stderr, "[ncx] spec: pred %llu/%llu accepted, lookup %llu/%llu accepted, %d tokens in %.0f ms\n", pred_accepted, pred_drafted, look_accepted, look_drafted,
+                         gen_cnt, tg_ms);
         std::fflush(stdout);
     }
     rd.detach();

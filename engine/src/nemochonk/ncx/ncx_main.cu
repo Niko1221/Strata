@@ -151,6 +151,8 @@ struct Engine {
     ncx::Pack* P = &pack;  // pack the up_* loaders read from (swapped to the DMTP5 pack while it loads)
     int max_ctx = 8192, Tmax = 512;
     cudaStream_t st = nullptr;
+    cudaStream_t st2 = nullptr;  // nc-fastmtp: second stream of a decode window (ShortcutMoE overlap)
+    cudaEvent_t ev_fork = nullptr, ev_join = nullptr;
     cublasHandle_t cb = nullptr;
     std::vector<Layer> L;
     QLin lm_head;
@@ -553,6 +555,9 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                      p.state, p.scratch, p.experts, p.full ? "full" : "pool ", p.full ? "" : std::to_string(p.nslots).c_str(), p.total, p.budget);
     }
     CK(cudaStreamCreate(&st));
+    CK(cudaStreamCreateWithFlags(&st2, cudaStreamNonBlocking));
+    CK(cudaEventCreateWithFlags(&ev_fork, cudaEventDisableTiming));
+    CK(cudaEventCreateWithFlags(&ev_join, cudaEventDisableTiming));
     if (cublasCreate(&cb) != CUBLAS_STATUS_SUCCESS) { std::fprintf(stderr, "cublasCreate failed\n"); return false; }
     cublasSetStream(cb, st);
     CK(cudaMalloc(&d_cublas_ws, 32u << 20));
@@ -1122,11 +1127,30 @@ void Engine::forward(const int* ids, int T) {
     embed_rows(ids, T);
     nc_embed_to_wide_streams(d_emb, d_streams, T, H, R, st);
     int bi = 0;
+    auto mixer_body = [&](Layer& l) {
+        nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, T, H, R, EPS, st, false, nullptr);
+        if (l.mixer == 1) run_gdp(l, T);
+        else run_dsa(l.dsa, pos, T);
+        nc_wide_write(d_streams, d_mixer, nullptr, l.a_write, l.a_ret, MAX_FORGET, T, H, R, st, false);
+        pmark(l.mixer == 1 ? "mixer_gdp" : "mixer_dsa");
+        if (sub_cb) { sub_cb("normed", d_normed, (size_t)T * H * 2); sub_cb("mixer", d_mixer, (size_t)T * H * 2); }
+    };
     auto run_layer = [&](Layer& l) {
+        // nc-fastmtp: the routed experts read the PRE-mixer residual (ShortcutMoE), so a decode window runs the mixer on a second stream
+        // beside the router / host id round trip / experts / up projection (BW-big entry of the arch table; NCX_OVERLAP=0 turns it off)
+        const bool ov = l.ffn == 2 && l.mixer && acfg.shortcut_overlap && st2 && T <= 8 && !prof && !sub_cb;
         // shortcut-MoE routed branch reads the PRE-mixer residual
         if (l.ffn == 2) {
             pmark("pre");
             nc_wide_read_rmsnorm(d_streams, l.sc_read, l.sc_norm, d_shortcut, T, H, R, EPS, st, false, nullptr);
+            if (ov) {
+                CK(cudaEventRecord(ev_fork, st));
+                std::swap(st, st2);
+                CK(cudaStreamWaitEvent(st, ev_fork, 0));
+                mixer_body(l);
+                CK(cudaEventRecord(ev_join, st));
+                std::swap(st, st2);
+            }
             nc_bf16_linear_f32(cb, d_shortcut, l.gate, d_router, T, NEXP, H, st);
             nc_moe_router_topk(d_router, l.router_bias, d_topk_ids, d_topk_wts, T, NEXP, TOPK, ROUTED_SCALE, true, st);
             pmark("moe_router");
@@ -1145,14 +1169,8 @@ void Engine::forward(const int* ids, int T) {
             pmark("moe_norm_up");
             if (sub_cb) sub_cb("routed_out", d_routed_out, (size_t)T * H * 2);
         }
-        if (l.mixer) {
-            nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, T, H, R, EPS, st, false, nullptr);
-            if (l.mixer == 1) run_gdp(l, T);
-            else run_dsa(l.dsa, pos, T);
-            nc_wide_write(d_streams, d_mixer, nullptr, l.a_write, l.a_ret, MAX_FORGET, T, H, R, st, false);
-            pmark(l.mixer == 1 ? "mixer_gdp" : "mixer_dsa");
-            if (sub_cb) { sub_cb("normed", d_normed, (size_t)T * H * 2); sub_cb("mixer", d_mixer, (size_t)T * H * 2); }
-        }
+        if (ov) CK(cudaStreamWaitEvent(st, ev_join, 0));
+        else if (l.mixer) mixer_body(l);
         if (l.ffn == 1) {
             nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, false, nullptr);
             qlin(l.d_w1, d_ffn_in, T, d_dense_inter);
@@ -1315,6 +1333,7 @@ int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: ncx s5check|run|golden|dumptaps --model PACK ...\n"); return 1; }
     int cpu_experts_arg = -1, prefix_cache_arg = 1, max_ckpts_arg = 12;
     std::string predict_arg;
+    int spec_arg = -1;
     bool no_mtp_arg = false, no_look_arg = false, no_pred_arg = false;
     std::string cmd = argv[1], model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file;
     bool vision_gpu = false;
@@ -1346,6 +1365,7 @@ int main(int argc, char** argv) {
         else if (a == "--gpu-total-gib") plan_total = std::atof(nx().c_str());
         else if (a == "--ram-gib") ram_gib_arg = std::atof(nx().c_str());
         else if (a == "--predict") predict_arg = nx();
+        else if (a == "--spec") spec_arg = std::atoi(nx().c_str());
         else if (a == "--no-mtp") no_mtp_arg = true;
         else if (a == "--no-look") no_look_arg = true;
         else if (a == "--no-pred") no_pred_arg = true;
@@ -1388,7 +1408,14 @@ int main(int argc, char** argv) {
     }
     if (!e.load(model, ctx, tmax)) return 1;
     if (!dmtp_path.empty() && !e.load_dmtp(dmtp_path)) return 1;
-    if (cmd == "serve") return run_serve_ncx(e, tmax, prefix_cache_arg != 0, max_ckpts_arg);
+    if (cmd == "serve") {
+        // greedy requests are decoded speculatively (draft from the request's predicted output and the history) when the experts are (nearly) all in VRAM; --spec 0|1 overrides
+        const double covered = e.tier.full ? 1.0 : (double)(e.tier.nslots - e.tier.nscratch) / (double)std::max<size_t>(1, e.pack.experts.size());
+        g_serve_spec = spec_arg >= 0 ? spec_arg : (covered >= 0.85 ? 1 : 0);
+        if (g_serve_spec) gdp_hist_setup(e);
+        std::fprintf(stderr, "[ncx] serve: speculative decode %s (experts in VRAM %.0f%%)\n", g_serve_spec ? "on" : "off", 100.0 * covered);
+        return run_serve_ncx(e, tmax, prefix_cache_arg != 0, max_ckpts_arg);
+    }
     if (cmd == "image") {
         // image --vision VPACK [--vision-mode auto|gpu|cpu] --image PATH --ids-file F (prompt ids with the [IMG]=10 placeholders) --gen N
         if (vision_pack.empty() || image_path.empty() || ids_file.empty()) { std::fprintf(stderr, "image needs --vision, --image, --ids-file\n"); return 1; }
