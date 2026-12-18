@@ -435,6 +435,11 @@ int main(int argc, char** argv) {
         const std::string base = layout_err(nullptr);
         check(base.empty(), "a complete nemochonk file passes its layout (attention, GDN, MoE, dense FFN, no FFN)" +
                                 (base.empty() ? std::string() : ": " + base));
+        const std::string padded = layout_err([](std::vector<Tensor>& ts) {
+            for (auto& t : ts) t.shape.push_back(1);       // AtomicChat's converter writes four dimensions
+        });
+        check(padded.empty(), "trailing 1 dimensions (the converter's 4-D shapes) are accepted for nemochonk" +
+                                  (padded.empty() ? std::string() : ": " + padded));
         std::string e = layout_err([](std::vector<Tensor>& ts) {
             for (auto& t : ts)
                 if (t.name == "blk.3.ffn_up_exps.weight") t.shape[1] += 1;

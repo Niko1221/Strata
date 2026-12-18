@@ -390,6 +390,13 @@ inline bool check_gguf_layout(const strata::GgufModel& m, const ModelGeometry& g
         }
         bool same = t->shape.size() == shape.size();
         for (size_t i = 0; same && i < shape.size(); ++i) same = t->shape[i] == (uint64_t) shape[i];
+        if (!same && g.family == strata::ModelFamily::NemoChonk) {
+            // AtomicChat's converter pads every tensor to four dimensions ([N, M, 1, 1]); the table names the
+            // dimensions that carry data, so compare with trailing 1s filled in on either side.
+            same = true;
+            for (size_t i = 0; same && i < std::max(t->shape.size(), shape.size()); ++i)
+                same = (i < t->shape.size() ? t->shape[i] : 1u) == (i < shape.size() ? (uint64_t) shape[i] : 1u);
+        }
         if (!same) {
             std::string got, want;
             for (uint64_t d : t->shape) got += (got.empty() ? "" : ", ") + std::to_string(d);

@@ -1088,6 +1088,16 @@ class MacCatalog(unittest.TestCase):
         with self.ling32_released(True), self.qwen4_released(False):
             self.assertNotIn("qwen4-35b-a3b", [f["family"] for f in s.model_table(hw)])
 
+    def test_the_model_list_lists_nemochonk_with_its_unavailable_reason(self):
+        s = M.Strata(HERE.parent)
+        rows = s.model_table({"ram_gb": 32, "gpus": []})
+        nc = next((f for f in rows if f["family"] == "nemochonk"), None)
+        self.assertIsNotNone(nc, "the NemoChonk family is listed")
+        self.assertEqual(nc["title"], "NemoChonk-Nano-95B-A7B")
+        self.assertFalse(nc["available"])
+        self.assertIn("no Strata engine", nc["unavailable_reason"])
+        self.assertEqual(nc["sizes"], [])                     # nothing is offered while no engine runs it
+
     def test_the_install_plan_on_a_mac_has_no_card_kv_or_ram_options(self):
         s, hw = self.hw(32)
         s.hardware = lambda fresh=False: hw
