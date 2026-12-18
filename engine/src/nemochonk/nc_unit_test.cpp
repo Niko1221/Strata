@@ -588,12 +588,28 @@ static void fill_valid_kquant(NcQuantType qt, uint8_t* dst, int rows, int K, std
                 uint16_t d = ut_f32_to_f16(sd(rng));
                 std::memcpy(p + 0, &d, 2);
             }
-        } else if (qt == NcQuantType::IQ2_XXS || qt == NcQuantType::IQ2_XS || qt == NcQuantType::IQ3_XXS) {
+        } else if (qt == NcQuantType::IQ2_XXS || qt == NcQuantType::IQ2_XS || qt == NcQuantType::IQ3_XXS ||
+                   qt == NcQuantType::IQ2_S || qt == NcQuantType::IQ3_S || qt == NcQuantType::IQ4_XS ||
+                   qt == NcQuantType::IQ1_S) {
             const size_t bb = nc_qtype_block_bytes(qt);
             for (int sb = 0; sb < K / 256; ++sb) {
                 uint8_t* p = row + (size_t)sb * bb;
                 uint16_t d = ut_f32_to_f16(sd(rng));
                 std::memcpy(p + 0, &d, 2);
+            }
+        } else if (qt == NcQuantType::IQ4_NL) {
+            for (int b = 0; b < K / 32; ++b) {
+                uint8_t* p = row + (size_t)b * 18u;
+                uint16_t d = ut_f32_to_f16(sd(rng));
+                std::memcpy(p + 0, &d, 2);
+            }
+        } else if (qt == NcQuantType::Q2_K) {
+            for (int sb = 0; sb < K / 256; ++sb) {
+                uint8_t* p = row + (size_t)sb * 84u;
+                uint16_t d = ut_f32_to_f16(sd(rng));
+                uint16_t dm = ut_f32_to_f16(sd(rng) * 0.25f);
+                std::memcpy(p + 80, &d, 2);
+                std::memcpy(p + 82, &dm, 2);
             }
         }
     }
@@ -605,9 +621,10 @@ static bool test_kquant_cuda_and_cpu_parity() {
     cublasHandle_t cublas = nullptr;
     cublasCreate(&cublas);
 
-    const NcQuantType qts[8] = {
+    const NcQuantType qts[14] = {
         NcQuantType::Q4_K, NcQuantType::Q6_K, NcQuantType::Q5_K, NcQuantType::Q3_K, NcQuantType::Q8_0,
-        NcQuantType::IQ2_XXS, NcQuantType::IQ2_XS, NcQuantType::IQ3_XXS
+        NcQuantType::Q2_K, NcQuantType::IQ2_XXS, NcQuantType::IQ2_XS, NcQuantType::IQ2_S,
+        NcQuantType::IQ3_XXS, NcQuantType::IQ3_S, NcQuantType::IQ4_NL, NcQuantType::IQ4_XS, NcQuantType::IQ1_S
     };
     const int N = 128, K = 768;
     const int M_list[4] = {1, 4, 6, 16};
@@ -640,7 +657,8 @@ static bool test_kquant_cuda_and_cpu_parity() {
 
         double min_cos = 1.0;
         for (int M : M_list) {
-            if (M > 6 && (qt == NcQuantType::IQ2_XXS || qt == NcQuantType::IQ2_XS || qt == NcQuantType::IQ3_XXS)) continue;
+            if (M > 6 && qt != NcQuantType::Q4_K && qt != NcQuantType::Q6_K &&
+                qt != NcQuantType::Q5_K && qt != NcQuantType::Q3_K && qt != NcQuantType::Q8_0) continue;
             std::vector<uint16_t> h_a((size_t)M * K);
             std::vector<float> a_f32((size_t)M * K);
             for (int i = 0; i < M * K; ++i) {
