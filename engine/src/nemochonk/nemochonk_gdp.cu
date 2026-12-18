@@ -642,7 +642,7 @@ void gdp_p3_forward(
         gdp_p3_chunk64_wy_forward(stream, q_seq, k_seq, v_seq, beta_seq, decay_seq, s_init, out_seq, s_final, T, H, Dk, Dv, P);
         return;
     }
-    stream.enqueue([=]() {
+    stream.enqueue([=, &stream]() {
         if (T == 0u) {
             if (s_final != s_init) {
                 std::copy_n(s_init, static_cast<size_t>(H) * Dv * Dk, s_final);

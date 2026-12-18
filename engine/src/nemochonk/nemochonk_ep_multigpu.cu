@@ -79,20 +79,20 @@ void* alloc_ep_pinned_buffer(
     }
 
 #if STRATA_NC_EP_GPU
-    void* ptr = nullptr;
+    void* pinned_ptr = nullptr;
 #if defined(__HIPCC__)
-    if (hipHostMalloc(&ptr, bytes, hipHostMallocDefault) == hipSuccess && ptr != nullptr) {
+    if (hipHostMalloc(&pinned_ptr, bytes, hipHostMallocDefault) == hipSuccess && pinned_ptr != nullptr) {
         out_alloc_sz   = bytes;
         out_locked     = true;
         out_cuda_alloc = true;
-        return ptr;
+        return pinned_ptr;
     }
 #else
-    if (cudaHostAlloc(&ptr, bytes, cudaHostAllocPortable) == cudaSuccess && ptr != nullptr) {
+    if (cudaHostAlloc(&pinned_ptr, bytes, cudaHostAllocPortable) == cudaSuccess && pinned_ptr != nullptr) {
         out_alloc_sz   = bytes;
         out_locked     = true;
         out_cuda_alloc = true;
-        return ptr;
+        return pinned_ptr;
     }
 #endif
 #endif
