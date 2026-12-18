@@ -15,6 +15,7 @@
 #include "ncx_cpu_expert.hpp"
 #include "ncx_kernels.hpp"
 #include "ncx_pack.hpp"
+#include "ncx_peer.hpp"
 #include "ncx_vision.hpp"
 
 #include <algorithm>
@@ -206,6 +207,12 @@ struct Engine {
     bool use_fused = std::getenv("NCX_NO_FUSED") == nullptr;
     // CPU compute of pool misses (decode): threads (-1 auto, 0 off), promotion threshold, host buffers
     std::unique_ptr<ncx::NcxCpuExpertPool> cpool;
+    // two-GPU expert parallelism (ncx_peer): peer_dev >= 0 splits the routed experts over device 0 and peer_dev
+    std::unique_ptr<ncx::PeerExperts> peer;
+    int peer_dev = -1;
+    bool peer_staged = false;
+    double peer_share0 = -1, vram_cap1_gib = 0;
+    void setup_experts_peer();
     int cpu_threads = -1, cpu_admit = 3;
     std::vector<uint16_t> h_lat;
     std::vector<float> h_zf, h_ycpu;
@@ -729,6 +736,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
 // Routed-expert storage: FULL (exact copy of Section 4 in VRAM) when the budget allows, else a POOL of uniform slots.
 // ---------------------------------------------------------------------------------------------
 void Engine::setup_experts() {
+    if (peer_dev >= 0) { setup_experts_peer(); return; }
     const double t0 = now_s();
     const size_t total_experts = pack.experts.size();
     const uint64_t n4 = pack.sec_len[4];
@@ -1098,7 +1106,12 @@ void Engine::run_dsa(Dsa& d, int p0, int T) {
 
 void Engine::forward(const int* ids, int T) {
     if (T > Tmax || pos + T > max_ctx) { std::fprintf(stderr, "forward: T=%d pos=%d exceeds limits\n", T, pos); std::exit(4); }
+    const double th_fwd0 = now_s();
+    static const bool fwd_time = std::getenv("NCX_FWD_TIME") != nullptr;
+    static cudaEvent_t ea = nullptr, eb = nullptr;
+    if (fwd_time && T == 1) { if (!ea) { cudaEventCreate(&ea); cudaEventCreate(&eb); } cudaEventRecord(ea, st); }
     pmark("start");
+    if (peer) peer->begin_token(T, CLAMP);  // direct mode: the peer card runs the whole step as one graph, handshakes by mailbox
     embed_rows(ids, T);
     nc_embed_to_wide_streams(d_emb, d_streams, T, H, R, st);
     int bi = 0;
@@ -1111,15 +1124,20 @@ void Engine::forward(const int* ids, int T) {
             nc_moe_router_topk(d_router, l.router_bias, d_topk_ids, d_topk_wts, T, NEXP, TOPK, ROUTED_SCALE, true, st);
             pmark("moe_router");
             nc_bf16_linear(cb, d_shortcut, l.down, d_latent, T, LAT, H, st);
-            if (tier.full) {
+            if (peer) {
+                peer->dispatch(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, st);  // GPU1 starts now, finish() below joins it
+                peer->run_local(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, d_e8p, xs, st);
+            } else if (tier.full) {
                 ncx::launch_routed_experts(d_exp + (size_t)l.moe_slot * NEXP, d_topk_ids, d_topk_wts, d_latent, T, TOPK, CLAMP, d_e8p, xs,
                                            d_zroute, st);
             } else {
                 run_moe_pool(l, T);
             }
             pmark("moe_experts");
-            nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, T, LAT, EPS, st);
-            nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, T, H, LAT, st);
+            if (!peer) {  // peer mode joins GPU1 after the mixer and the shared expert (below) so the two overlap
+                nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, T, LAT, EPS, st);
+                nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, T, H, LAT, st);
+            }
             pmark("moe_norm_up");
         }
         if (l.mixer) {
@@ -1139,13 +1157,18 @@ void Engine::forward(const int* ids, int T) {
             nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, false, nullptr);
             qlin(l.sh_w1, d_ffn_in, T, d_shared_inter);
             qlin_act(l.sh_w2, d_shared_inter, T, d_shared_out);
+            if (peer) {
+                peer->finish(l.moe_slot, T, d_topk_ids, d_topk_wts, xs, d_zroute, st);
+                nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, T, LAT, EPS, st);
+                nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, T, H, LAT, st);
+            }
             nc_wide_write(d_streams, d_routed_out, d_shared_out, l.f_write, l.f_ret, MAX_FORGET, T, H, R, st, false);
         }
         pmark(l.ffn == 1 ? "ffn_dense" : (l.ffn == 2 ? "ffn_moe_rest" : "other"));
     };
     // T == 1 decode in FULL mode: the position-independent runs of layers (everything but the DSA layers, whose kernels take
     // the KV position as an argument) are captured once as CUDA graphs and replayed with one launch per run
-    const bool graphs = use_graph && acfg.graphs && T <= acfg.graph_max_t && tier.full && taps_dir.empty() && !prof;
+    const bool graphs = use_graph && acfg.graphs && T <= acfg.graph_max_t && tier.full && (!peer || peer->use_direct(T)) && taps_dir.empty() && !prof;
     const int nl = (int)L.size();
     for (int i = 0; i < nl;) {
         if (graphs && L[(size_t)i].mixer != 2) {
@@ -1188,6 +1211,18 @@ void Engine::forward(const int* ids, int T) {
     pmark("lastnorm");
     pflush();
     pos += T;
+    if (fwd_time && T == 1) {
+        static double acc = 0, gacc = 0;
+        static int n = 0;
+        cudaEventRecord(eb, st);
+        const double th1 = now_s();
+        cudaEventSynchronize(eb);
+        float ms = 0;
+        cudaEventElapsedTime(&ms, ea, eb);
+        acc += th1 - th_fwd0;
+        gacc += ms;
+        if (++n % 64 == 0) std::fprintf(stderr, "[fwd-time] host enqueue %.3f ms, GPU0 forward span %.3f ms per T=1 step (%d steps)\n", 1e3 * acc / n, gacc / n, n);
+    }
 }
 
 // logits of final-hidden rows [row0, row0+n) -> d_logits [n, VOCAB]
@@ -1196,6 +1231,7 @@ void Engine::logits(int row0, int n) {
 }
 
 #include "ncx_dmtp.inc"
+#include "ncx_peer_engine.inc"
 
 // ---------------------------------------------------------------------------------------------
 void top64(const float* row, int* ids, float* vals, float* lse) {
@@ -1284,7 +1320,9 @@ int main(int argc, char** argv) {
     std::string cmd = argv[1], model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file;
     bool vision_gpu = false;
     int gen = 0, max_prompts = 1 << 30, ctx = 8192, tmax = -1, first = 0;
-    double vram_cap = 0, ram_gib_arg = -1, plan_total = 0;
+    double vram_cap = 0, ram_gib_arg = -1, plan_total = 0, vram_cap1 = 0, peer_share0_arg = -1;
+    int peer_dev_arg = -1;
+    bool peer_staged_arg = false;
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
         auto nx = [&]() { return std::string(i + 1 < argc ? argv[++i] : ""); };
@@ -1308,6 +1346,16 @@ int main(int argc, char** argv) {
         else if (a == "--vram-gib") vram_cap = std::atof(nx().c_str());
         else if (a == "--gpu-total-gib") plan_total = std::atof(nx().c_str());
         else if (a == "--ram-gib") ram_gib_arg = std::atof(nx().c_str());
+        else if (a == "--peer-device") peer_dev_arg = std::atoi(nx().c_str());
+        else if (a == "--peer-auto") peer_dev_arg = -2;
+        else if (a == "--peer-staged") peer_staged_arg = true;
+        else if (a == "--peer-share0") peer_share0_arg = std::atof(nx().c_str());
+        else if (a == "--vram-gib1") vram_cap1 = std::atof(nx().c_str());
+    }
+    if (peer_dev_arg == -2) {  // --peer-auto: the next visible CUDA device (the primary is the first one CUDA lists = the fastest)
+        int nd = 0;
+        cudaGetDeviceCount(&nd);
+        peer_dev_arg = nd >= 2 ? 1 : -1;
     }
     if (tmax <= 0) {
         ncx::ArchInfo ai0;
@@ -1334,6 +1382,10 @@ int main(int argc, char** argv) {
     g_prof_engine = &e;
     if (e.prof) ncx::g_probe = [](const char* t) { g_prof_engine->pmark(t); };
     e.vram_cap_gib = vram_cap;
+    e.peer_dev = (cmd == "plan" ? -1 : peer_dev_arg);
+    e.peer_staged = peer_staged_arg;
+    e.peer_share0 = peer_share0_arg;
+    e.vram_cap1_gib = vram_cap1;
     e.ram_gib = ram_gib_arg;
     e.want_golden = (cmd == "golden");
     {

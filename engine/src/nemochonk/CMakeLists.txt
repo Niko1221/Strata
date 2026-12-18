@@ -216,7 +216,7 @@ add_library(ncx_zstd STATIC
   ${_ncx_zd}/decompress/zstd_decompress.c ${_ncx_zd}/decompress/zstd_decompress_block.c)
 target_include_directories(ncx_zstd PUBLIC ${_ncx_zd} ${_ncx_zd}/common ${_ncx_zd}/decompress)
 target_compile_definitions(ncx_zstd PRIVATE ZSTD_DISABLE_ASM=1)
-add_executable(ncx ncx/ncx_main.cu ncx/ncx_kernels.cu ncx/ncx_pack.cpp ncx/ncx_vision.cu ncx/ncx_vision_cpu.cpp ncx/ncx_vision_img.cpp)
+add_executable(ncx ncx/ncx_main.cu ncx/ncx_peer.cu ncx/ncx_kernels.cu ncx/ncx_pack.cpp ncx/ncx_vision.cu ncx/ncx_vision_cpu.cpp ncx/ncx_vision_img.cpp)
 target_include_directories(ncx PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ncx ${_engine_root}/third_party/stb)
 target_link_libraries(ncx PRIVATE nemochonk_core ncx_zstd)
 target_compile_options(ncx PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr -lineinfo>)
