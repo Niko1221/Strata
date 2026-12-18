@@ -2794,7 +2794,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
 
         size_t fb1 = 0;
         cudaMemGetInfo(&fb1, &tb);
-        placement_.dense_gib[(size_t)gi] += (double)(fb0 - fb1) / (1024.0 * 1024.0 * 1024.0);
+        const size_t used_b = (fb0 > fb1) ? (fb0 - fb1) : 0;
+        placement_.dense_gib[(size_t)gi] += (double)used_b / (1024.0 * 1024.0 * 1024.0);
     }
 
     {
@@ -2842,7 +2843,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
 
         size_t fb1 = 0;
         cudaMemGetInfo(&fb1, &tb);
-        placement_.dense_gib[(size_t)(n_gpus - 1)] += (double)(fb0 - fb1) / (1024.0 * 1024.0 * 1024.0);
+        const size_t used_b = (fb0 > fb1) ? (fb0 - fb1) : 0;
+        placement_.dense_gib[(size_t)(n_gpus - 1)] += (double)used_b / (1024.0 * 1024.0 * 1024.0);
     }
 
     // Allocate reusable FP8/K-quant prefill dequant scratch (sm_80+) OR Turing sm_75 FP16 TC scratch + promo ring
