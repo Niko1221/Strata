@@ -222,6 +222,8 @@ struct QsaIndexerBuffers {
     float* dead = nullptr;
     float* pooled = nullptr;
     int32_t* block_pos = nullptr;
+    const int32_t* page_table = nullptr;  ///< STRATA_SHARED_IDX_POOL=1: logical block -> physical row in pooled
+    int64_t pooled_pages = 0;             ///< physical row capacity of pooled when page_table != nullptr
 };
 
 /// Append one raw indexer key (IDX_DIM wide, fp32, NEVER normed and NEVER rotated - `ref/qsa.py` L201-210) and

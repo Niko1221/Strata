@@ -812,7 +812,8 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     } else if (shared == nullptr && shared_kv_cells_ > 0) {
         std::string aerr;
         auto a = shared_kv_create_arena(g, 1, 0, shared_kv_cells_,
-                                        qsa_kv_format_configured(), qsa_kv_rot_configured(), device_, aerr);
+                                        qsa_kv_format_configured(), qsa_kv_rot_configured(), device_, aerr,
+                                        /*enable_idx_pool=*/!slim);
         if (a) {
             kv_arena_ = std::move(a);
             vram_ += kv_arena_->device_bytes;
@@ -877,7 +878,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         } else if (kv_arena_ != nullptr) {
             ring = strata::core::mtp_slim_ring_fallback_arg(slim);   // force kv_mode=0 (2 dummy idx_pooled rows when slim)
             sb = qsa_state_bytes(g, max_cells, false, ring, /*external_kv_pool=*/true,
-                                 /*with_page_table=*/true);
+                                 /*with_page_table=*/true, /*external_idx_pool=*/kv_arena_->idx_pooled_enabled);
             if (cudaMalloc(&state_arena_, sb) != cudaSuccess) {
                 qsa_set_kv_int8(kv_int8_was);
                 qsa_set_kv_hybrid(kv_hybrid_was);

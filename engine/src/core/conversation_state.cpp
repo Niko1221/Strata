@@ -1,5 +1,6 @@
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/env_flag.hpp"
+#include "strata/kernels/native_qsa_indexer.hpp"
 #include "conversation_checked.hpp"
 #include "conversation_copy.hpp"
 #include "conversation_trace.hpp"
@@ -14,6 +15,7 @@
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <exception>
 #include <future>
 #include <limits>
 #include <mutex>
@@ -484,9 +486,22 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
         if (!copy(st.idx_tail, ctails.data() + j * z.tail, z.tail, error) ||
             !copy(st.idx_dead, cdead.data() + j * z.dead, z.dead, error) ||
             !copy(st.idx_block_pos, cblock_pos.data() + j * z.block_pos, z.block_pos, error)) return false;
-        if (!c.ids.empty()) {
+        if (!c.ids.empty() && !st.idx_pooled_shared) {
             const size_t row = c.ids.size() / strata::kernels::qsa_real_shapes().idx_block;
             if (!copy(st.idx_pooled + row * g.idx_key_dim, cdead.data() + j * z.dead, z.dead, error)) return false;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+            if (st.idx_pooled_q8 != nullptr && st.idx_pooled_q8_meta != nullptr) {
+                cudaStream_t cs = nullptr;
+                const cudaError_t se = conversation_detail::private_stream(cs);
+                if (se != cudaSuccess) return fail(error, cudaGetErrorString(se));
+                try {
+                    strata::kernels::e12_decode_quantize_pooled_rows(st.idx_pooled, st.idx_pooled_q8,
+                                                                     st.idx_pooled_q8_meta, (int64_t) row, 1, cs);
+                } catch (const std::exception& ex) {
+                    return fail(error, ex.what());
+                }
+            }
+#endif
         }
     }
     const size_t tokens = c.ids.size();
@@ -516,9 +531,26 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
         const auto& b = owned(to, j);
         if (!acopy(b.idx_tail, a.idx_tail, zf.tail) || !acopy(b.idx_dead, a.idx_dead, zf.dead) ||
             !acopy(b.idx_block_pos, a.idx_block_pos, zf.block_pos)) return false;
-        if (!ids.empty()) {   // restore writes the saved `dead` row into the pooled row the next token fills
+        if (!ids.empty() && !b.idx_pooled_shared) {   // restore writes the saved `dead` row into the pooled row the next token fills
             const size_t row = ids.size() / strata::kernels::qsa_real_shapes().idx_block;
             if (!acopy(b.idx_pooled + row * g.idx_key_dim, a.idx_dead, zf.dead)) return false;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+            if (b.idx_pooled_q8 != nullptr && b.idx_pooled_q8_meta != nullptr) {
+                cudaStream_t cs = nullptr;
+                const cudaError_t se = conversation_detail::private_stream(cs);
+                if (se != cudaSuccess) return fail(error, cudaGetErrorString(se));
+                try {
+                    strata::kernels::e12_decode_quantize_pooled_rows(b.idx_pooled, b.idx_pooled_q8,
+                                                                     b.idx_pooled_q8_meta, (int64_t) row, 1, cs);
+                } catch (const std::exception& ex) {
+                    return fail(error, ex.what());
+                }
+                if (!queued) {
+                    const cudaError_t sy = cudaStreamSynchronize(cs);
+                    if (sy != cudaSuccess) return fail(error, cudaGetErrorString(sy));
+                }
+            }
+#endif
         }
     }
     const size_t tokens = ids.size();

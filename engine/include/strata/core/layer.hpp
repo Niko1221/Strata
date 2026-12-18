@@ -257,9 +257,13 @@ struct QsaState {
 
     float* idx_tail = nullptr;       ///< (idx_block - 1, idx_dim): the raw tail of the block being filled
     float* idx_dead = nullptr;       ///< (idx_dim,): the spare slot's key, CONSTANT for the sequence
-    float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2, idx_dim)
+    float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2, idx_dim) or SharedKvArena pooled rows when shared
     float* idx_pooled_allocation = nullptr;
     size_t idx_pooled_allocation_bytes = 0;
+    int8_t* idx_pooled_q8 = nullptr;         ///< STRATA_E12_DECODE=1: split-plane INT8 shadow [idx_pooled_rows, idx_dim]
+    uint32_t* idx_pooled_q8_meta = nullptr;  ///< STRATA_E12_DECODE=1: packed {f16 scale, bf16_ru r_eff} [idx_pooled_rows]
+    float* idx_pooled_host_cpu = nullptr;    ///< STRATA_E12_DECODE_HOST_FP32=1: pinned UVA host backing for idx_pooled
+    bool idx_pooled_shared = false;  ///< STRATA_SHARED_IDX_POOL=1: idx_pooled lives in SharedKvArena (paged via page_table)
     int32_t* idx_block_pos = nullptr;
 
     float* cos_tab = nullptr;        ///< (max_cells, n_rot/2), built on the HOST in float64
@@ -291,7 +295,7 @@ struct QsaState {
 /// QSA layer. `with_rope = false` sizes a state that borrows it; `share_rope` points `st` at another state's table
 /// instead of building a copy (the session builds it once, in the first QSA layer).
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope = true, int64_t ring_cells = 0,
-                         bool external_kv_pool = false, bool with_page_table = true);
+                         bool external_kv_pool = false, bool with_page_table = true, bool external_idx_pool = false);
 int qsa_kv_format_configured();
 bool qsa_kv_rot_configured();
 /// KV streaming: keep `cells` cells of each QSA layer in VRAM and the rest in pinned host memory (0: all in VRAM,
@@ -321,6 +325,9 @@ uint64_t qsa_kv_elastic_full_bytes();
 /// batch slot creation; keeps tiny scale tables non-VMM and allows 0 physical chunks when idle.
 void qsa_set_slot_kv_elastic(bool enabled, int64_t init_cells);
 bool qsa_slot_kv_elastic();
+/// Scoped around --batch slot creation so STRATA_E12_DECODE_HOST_FP32=2 moves only batch slots'
+/// FP32 idx_pooled to pinned host RAM while keeping the main prefill session's idx_pooled in VRAM.
+void qsa_set_e12_batch_slot_scope(bool enabled);
 /// Mapped cell capacity of one elastic QsaState (0 when idle/unmapped, st.max_cells when non-elastic).
 int64_t qsa_state_elastic_cells(const QsaState& st);
 /// Unmapped physical 2 MiB VMM chunks needed for one elastic QsaState to cover `cells` cells.

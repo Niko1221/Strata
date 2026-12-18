@@ -269,6 +269,8 @@ struct SessionGraphs {
     ///
     /// Cumulative, like `ms_to_ring`; divide by `calls_total * n_layers`.
     double ms_host = 0;
+    int e12_scratch_dev = -1;
+    void* e12_scratch_tag = nullptr;
 };
 
 /// Captures all 48 layer graphs.  Idempotent: a second call is a no-op.
@@ -452,6 +454,8 @@ struct TokenGraph {
     double ms_wait = 0;              ///< host waiting for rings (the GPU is running)
     double ms_pool = 0;              ///< host inside the pool
     int64_t flushes = 0;             ///< cudaStreamQuery calls made because a ring was slow to appear
+    int e12_scratch_dev = -1;
+    void* e12_scratch_tag = nullptr;
 };
 
 /// Plan v0.3 P4: the VRAM expert tier inside the token graph.  Residency is STATIC during a token (a

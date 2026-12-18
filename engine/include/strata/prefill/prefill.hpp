@@ -400,6 +400,18 @@ public:
     /// while updating `dst_ss.ple_hist` and `dst_ss.ple_prev` in place). Single-GPU only.
     bool run_into_slot(core::SessionState& dst_ss, const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
 
+    /// Optional per-segment chunk callback invoked by `run_suffix_batch` after each packed slice finishes its layers
+    /// (with the prefill stream synchronized), allowing followers to populate their own `slot_mtp` draft KV.
+    std::function<bool(size_t seg_idx, const float* R_rows, int64_t T, int64_t pos0, std::string& err)> on_multi_chunk;
+
+    /// Check whether `run_suffix_batch` can run `segs` on this instance without mutating any session state.
+    bool suffix_batch_can_run(const std::vector<Seg>& segs, std::string* why = nullptr) const;
+
+    /// Opt-in (STRATA_SUFFIX_BATCH_PREFILL=1): zero-extra-VRAM 0-ULP chunk-major batched suffix prefill across
+    /// multiple segments (each with its own `pos0` and `stage_ss[0]`). Runs PLE/HC/attention/router/shared-expert
+    /// per segment at exact M=S_i and runs routed MoE experts ONCE across all packed tokens in existing `m.T` buffers.
+    bool run_suffix_batch(const std::vector<Seg>& segs, std::string& err);
+
     bool layer_major_mid() const {
         const Prefill* p = this;
         while (p->next_ != nullptr) p = p->next_;

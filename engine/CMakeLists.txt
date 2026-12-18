@@ -252,6 +252,10 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
   add_executable(session_save_reclaim_test src/core/session_save_reclaim_test.cpp src/core/conversation_file.cpp)
   target_include_directories(session_save_reclaim_test PRIVATE include)
   add_test(NAME session_save_reclaim_test COMMAND session_save_reclaim_test)
+  add_executable(e12_decode_test src/core/e12_decode_test.cpp)
+  target_include_directories(e12_decode_test PRIVATE include)
+  target_compile_features(e12_decode_test PRIVATE cxx_std_17)
+  add_test(NAME e12_decode_test COMMAND e12_decode_test)
   if(STRATA_WITH_LOOP_BUILD)
     add_executable(loop_adapter_test src/kernels/loop_adapter_test.cpp src/core/conversation_file.cpp)
     target_include_directories(loop_adapter_test PRIVATE include)
@@ -535,6 +539,11 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(split_walk_test PRIVATE include)
   add_test(NAME split_walk_test COMMAND split_walk_test)
 
+  # Opt-in 0-ULP zero-extra-VRAM batched multi-slot suffix prefill (STRATA_SUFFIX_BATCH_PREFILL=1): header-only, no GPU.
+  add_executable(suffix_batch_test tests/prefill/suffix_batch_test.cpp)
+  target_include_directories(suffix_batch_test PRIVATE include)
+  add_test(NAME suffix_batch_test COMMAND suffix_batch_test)
+
   # the prompt planner's host-memory model (#2824): header-only, no GPU
   add_executable(prefill_plan_test tests/program/prefill_plan_test.cpp)
   target_include_directories(prefill_plan_test PRIVATE include)
@@ -582,6 +591,11 @@ if(STRATA_BUILD_TESTS)
     target_compile_options(runtime_policy_test PRIVATE -UNDEBUG)
   endif()
   add_test(NAME runtime_policy_test COMMAND runtime_policy_test)
+  # Opt-in STRATA_PLE_BATCH_CAP: layout-invariant Layer-1 PLE & draft_kv sub-batch cap (header-only, no GPU).
+  add_executable(ple_batch_cap_test tests/prefill/ple_batch_cap_test.cpp)
+  target_include_directories(ple_batch_cap_test PRIVATE include)
+  target_compile_features(ple_batch_cap_test PRIVATE cxx_std_17)
+  add_test(NAME ple_batch_cap_test COMMAND ple_batch_cap_test)
   # Qwen4-35B-A3B Phase 1 (PRs 1.1-1.5) standalone logic verification suite (no GPU).
   add_executable(test_q4_phase1_logic tests/qwen4/test_q4_phase1_logic.cpp)
   target_include_directories(test_q4_phase1_logic PRIVATE include)
@@ -639,6 +653,11 @@ if(STRATA_BUILD_TESTS)
   add_executable(watchdog_limits_test src/core/watchdog_limits_test.cpp)
   target_include_directories(watchdog_limits_test PRIVATE include)
   add_test(NAME watchdog_limits_test COMMAND watchdog_limits_test)
+
+  # Opt-in STRATA_SH_Q8_REUSE=1 + STRATA_TILECERT_QSA=1 (TC-1/TC-2/TC-3 sm_120 bank-conflict & 0-ULP contract, no GPU)
+  add_executable(tilecert_shq8_test tests/core/tilecert_shq8_test.cpp)
+  target_include_directories(tilecert_shq8_test PRIVATE include)
+  add_test(NAME tilecert_shq8_test COMMAND tilecert_shq8_test)
 
   # #4870 mid-coverage adaptive defaults (every 2 / 192 swaps / decay 0.92) are opt-in (STRATA_ADAPT_MID=1): header-only rule, no GPU
   add_executable(adapt_coverage_rules_test src/core/adapt_coverage_rules_test.cpp)
@@ -825,6 +844,11 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(qsa_two_pass_status_test PRIVATE include)
   add_test(NAME qsa_two_pass_status_test COMMAND qsa_two_pass_status_test
            "${CMAKE_CURRENT_BINARY_DIR}/qsa_two_pass_status_test.log")
+  # STRATA_SELECT_F16_EXACT: FP16-vs-3xTF32 scalar lemma, MMA bound, [tlo_k, thi_k] band rule, fail-closed guards (no GPU)
+  add_executable(qsa_f16_exact_test tests/prefill/qsa_f16_exact_test.cpp)
+  target_include_directories(qsa_f16_exact_test PRIVATE include)
+  add_test(NAME qsa_f16_exact_test COMMAND qsa_f16_exact_test
+           "${CMAKE_CURRENT_BINARY_DIR}/qsa_f16_exact_test.log")
            
   # STRATA_PREFILL_ROUTED_STREAM: the prompt stream's issuer walk and route gate, on a simulated link and consumer
   # (header-only, no GPU)
@@ -885,6 +909,11 @@ if(STRATA_BUILD_TESTS)
   add_executable(rope_table_skip_test tests/core/rope_table_skip_test.cpp)
   target_include_directories(rope_table_skip_test PRIVATE include)
   add_test(NAME rope_table_skip_test COMMAND rope_table_skip_test)
+
+  # STRATA_PF_ALIAS=1: 0-ULP Prefill & Verifier VRAM aliasing contract (GDN/QSA/PLE/GEMM/AUTO_NOBORROW/Verifier union & lazy staging; header-only, no GPU)
+  add_executable(pf_alias_test tests/core/pf_alias_test.cpp)
+  target_include_directories(pf_alias_test PRIVATE include)
+  add_test(NAME pf_alias_test COMMAND pf_alias_test)
 
   # STRATA_CKPT_COW=1: 0-ULP zero-copy immutable shared ConversationCheckpoint payloads (header-only, no GPU)
   add_executable(ckpt_cow_test tests/core/ckpt_cow_test.cpp)

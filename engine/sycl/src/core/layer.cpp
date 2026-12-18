@@ -768,7 +768,12 @@ bool qsa_kv_rot_configured() {
 }
 
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells, bool external_kv_pool,
-                         bool with_page_table) {
+                         bool with_page_table, bool external_idx_pool) {
+    // #9141 widened the declaration (include/strata/core/layer.hpp) for the CUDA shared KV pool; the SYCL engine has none: defaults only
+    if (external_kv_pool || !with_page_table || external_idx_pool) {
+        std::fprintf(stderr, "qsa_state_bytes: the shared KV pool is not available in the SYCL engine\n");
+        std::abort();
+    }
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     uint64_t n = 0;

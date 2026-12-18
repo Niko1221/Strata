@@ -89,6 +89,12 @@ struct SharedKvArena {
     int n_arrays = 0;
     size_t array_page_bytes[4] = {};
 
+    // B2 (STRATA_SHARED_IDX_POOL=1): pooled CoW FP32 idx_pooled plane carved inside device_buf
+    // (1:1 bijection with KV pages: logical block b == logical KV page b -> phys page via page_table).
+    bool idx_pooled_enabled = false;
+    size_t idx_page_bytes = 0;
+    std::vector<float*> idx_pooled;
+
     std::mutex mu;
     SharedKvPageCore core;
 
@@ -101,6 +107,7 @@ struct SharedKvArena {
     int64_t free_pages();
     void note_eviction(int64_t pages_freed);
     void* layer_array_ptr(int64_t local_layer, int array_idx) const;
+    float* layer_idx_pooled_ptr(int64_t local_layer) const;
 };
 
 struct SharedKvBinding {
@@ -128,9 +135,11 @@ struct SharedKvSessionConfig {
 };
 
 /// Allocate a SharedKvArena on `device` for `n_qsa_layers` layers holding `total_cells` pooled cells.
+/// `enable_idx_pool`: allows STRATA_SHARED_IDX_POOL=1 to carve pooled CoW idx_pooled inside this arena
+/// (pass false for arenas that have no QSA indexer, e.g. MTP drafter).
 std::shared_ptr<SharedKvArena> shared_kv_create_arena(const ModelGeometry& g, int64_t n_qsa_layers, int64_t qsa_ord0,
                                                       int64_t total_cells, int kv_format, bool kv_rot, int device,
-                                                      std::string& err);
+                                                      std::string& err, bool enable_idx_pool = true);
 
 /// Create a per-session binding backed by `dev_page_table` (length `max_pages` int32s in device memory).
 std::shared_ptr<SharedKvBinding> shared_kv_create_binding(const std::shared_ptr<SharedKvArena>& arena,
@@ -174,5 +183,13 @@ bool shared_kv_save_layer_array(const SharedKvBinding& b, int64_t local_layer, i
 bool shared_kv_restore_layer_array(const SharedKvBinding& b, int64_t local_layer, int array_idx, int64_t n_pages,
                                    const std::function<bool(size_t logical_off, void* dev_dst, size_t bytes)>& fill,
                                    std::string& err);
+
+/// B2 (STRATA_SHARED_IDX_POOL=1): save/restore completed idx_pooled rows [0, n_completed_blocks) via host_page_table.
+bool shared_kv_save_idx_pooled(const SharedKvBinding& b, int64_t local_layer, int64_t n_completed_blocks,
+                               const std::function<bool(size_t logical_off, const void* dev_src, size_t bytes)>& emit,
+                               std::string& err);
+bool shared_kv_restore_idx_pooled(const SharedKvBinding& b, int64_t local_layer, int64_t n_completed_blocks,
+                                  const std::function<bool(size_t logical_off, void* dev_dst, size_t bytes)>& fill,
+                                  std::string& err);
 
 }  // namespace strata::core
