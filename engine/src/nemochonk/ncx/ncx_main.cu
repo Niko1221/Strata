@@ -233,6 +233,7 @@ struct Engine {
     double peer_share0 = -1, vram_cap1_gib = 0;
     void setup_experts_peer();
     int cpu_threads = -1, cpu_admit = 3;
+    double link_gbs = 0;  // measured pinned H2D bandwidth at load (CPU-expert policy, nc-vast)
     std::vector<uint16_t> h_lat;
     std::vector<float> h_zf, h_ycpu;
     float* d_ycpu = nullptr;
@@ -887,7 +888,31 @@ void Engine::setup_experts() {
         if (thr < 0) thr = (std::thread::hardware_concurrency() >= 16) ? (int)std::min<unsigned>(16, std::thread::hardware_concurrency() / 2) : 0;
         // Ampere class: when the pool already holds a large share of the experts the PCIe copy path is faster than computing the misses on the CPU (3090: 90.7 vs 83.7-85.5 tok/s)
         if (cpu_threads < 0 && acfg.cpu_off_pool_frac > 0 && (double)tier.nslots >= acfg.cpu_off_pool_frac * (double)total_experts) thr = 0;
+        if (cpu_threads < 0 && thr > 0 && !std::getenv("NCX_CPU_EXPERTS")) {
+            // nc-vast: computing a miss on the CPU only pays when the host link is slow. On a fast link (PCIe 4 x16 / 5 x8 and up, measured
+            // 22-57 GB/s: 5090, 5080, 5070 Ti, 5070, 4090, 3090 x16) copying the slab beats the CPU GEMV (4090: 93 vs 63 tok/s with the CPU path);
+            // on PCIe 3 / x8 PCIe 4 (10-15 GB/s: 4070 Ti, 5060 Ti, 3090 x8) the CPU path wins by 7-13%.
+            void* hp = nullptr;
+            void* dp = nullptr;
+            const size_t nb = (size_t)256 << 20;
+            if (acfg.cpu_off_link_gbs > 0 && cudaMallocHost(&hp, nb) == cudaSuccess && cudaMalloc(&dp, nb) == cudaSuccess) {
+                cudaMemcpy(dp, hp, nb, cudaMemcpyHostToDevice);
+                double best = 1e9;  // best of 5 copies: the link capability, not a momentary stall
+                for (int r = 0; r < 5; ++r) {
+                    const double tb = now_s();
+                    cudaMemcpy(dp, hp, nb, cudaMemcpyHostToDevice);
+                    best = std::min(best, now_s() - tb);
+                }
+                link_gbs = (double)nb / best / 1e9;
+                if (link_gbs >= acfg.cpu_off_link_gbs) thr = 0;
+                else cpu_admit = 2;  // slow link: promote an expert into VRAM after the 2nd CPU-served miss (3 -> 2: +4% 5060 Ti, +5% 4070 Ti)
+                std::fprintf(stderr, "[ncx] host link %.1f GB/s (pinned H2D): CPU experts %s (off at >= %.0f GB/s)\n", link_gbs, thr > 0 ? "on" : "off", acfg.cpu_off_link_gbs);
+            }
+            if (dp) cudaFree(dp);
+            if (hp) cudaFreeHost(hp);
+        }
         if (const char* v = std::getenv("NCX_CPU_EXPERTS")) thr = std::atoi(v);
+        if (const char* v = std::getenv("NCX_CPU_ADMIT")) cpu_admit = std::max(1, std::atoi(v));
         if (thr > 0) {
             cpool.reset(new ncx::NcxCpuExpertPool(thr, pack.e8p));
             h_lat.assign((size_t)Tmax * LAT, 0);
@@ -1602,7 +1627,7 @@ int main(int argc, char** argv) {
     if (tmax <= 0) {
         ncx::ArchInfo ai0;
         tmax = 512;
-        if (cudaSetDevice(0) == cudaSuccess && ncx::detect_arch(0, ai0)) { ncx::ArchConfig ac0 = ncx::arch_table(ai0.cls); ncx::arch_apply_env(ac0); tmax = ac0.default_tmax; if (!std::getenv("NCX_TMAX") && ai0.vram_bytes < (size_t)16 << 30) tmax = std::min(tmax, 512); }  // a big prefill chunk costs scratch VRAM: cards under 16 GiB keep 512 at most
+        if (cudaSetDevice(0) == cudaSuccess && ncx::detect_arch(0, ai0)) { ncx::ArchConfig ac0 = ncx::arch_table(ai0.cls); ncx::arch_apply_env(ac0); tmax = ac0.default_tmax; if (!std::getenv("NCX_TMAX") && ai0.vram_bytes < (size_t)10 << 30) tmax = std::min(tmax, 512); }  // a big prefill chunk costs scratch VRAM: cards under 10 GiB keep 512 at most (nc-vast: 5080 15.5 GiB prefill 402 -> 430 tok/s at 1024, decode unchanged)
     }
     if (cmd == "s5check") return cmd_s5check(model);
     if (cmd == "info") return cmd_info(model, info_kv);
