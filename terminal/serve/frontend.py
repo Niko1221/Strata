@@ -464,6 +464,25 @@ def _keep_tool_result_wrap(content, tags: dict[str, str]):
             [{**content[-1], "text": wrap(texts[-1], False, True)}])
 
 
+# #prompt-cache: the metadata tag a client proxy (billion-context) writes into message text, e.g.
+# <acp tokens="2.1K" type="tool:bash" time="2026-10-30 09:02:11">m00175</acp>. The model never generates it, so a replay
+# that contains it is not the text the engine generated: the engine's resident state then resets at that tag.
+PROXY_MARKER = re.compile(r'<acp [^<>]*>m\d+</acp>\n?')
+
+
+def strip_proxy_markers(messages: list[dict]) -> list[dict]:
+    """The messages with the proxy's metadata tags removed from their text (the same objects back when there is none)."""
+    if not any(isinstance(m.get("content"), str) and "<acp " in m["content"] for m in messages):
+        return messages
+    out = []
+    for m in messages:
+        c = m.get("content")
+        if isinstance(c, str) and "<acp " in c:
+            m = {**m, "content": PROXY_MARKER.sub("", c)}
+        out.append(m)
+    return out
+
+
 def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: dict[str, str] = LITERAL_TAGS):
     """#537: (messages, tools) with every literal <think> / </think> (#554: and vision marker) in their text swapped for
     LITERAL_TAGS' marks (or `tags`': literal_tags() adds the control tokens' texts), and
