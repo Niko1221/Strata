@@ -153,6 +153,7 @@ bool Engine::load_dmtp(const std::string& path) {
     m.d_rb = dalloc<NcRollbackDesc>(desc.size());
     CK(cudaMemcpy(m.d_rb, desc.data(), desc.size() * sizeof(NcRollbackDesc), cudaMemcpyHostToDevice));
     if (!d_amax_id) { d_amax_id = dalloc<int32_t>(8); d_amax_val = dalloc<float>(8); }
+    m.dcut = acfg.dcut;
     m.loaded = true;
     std::fprintf(stderr, "[ncx] DMTP-5 loaded: MTP block + 512 experts + adapter + 32K head in %.1fs (state history for %d GDP layers)\n", now_s() - t0,
                  (int)(desc.size() / 4));
