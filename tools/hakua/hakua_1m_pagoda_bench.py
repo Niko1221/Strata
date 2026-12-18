@@ -137,7 +137,7 @@ def run_openai_point(
     req = urllib.request.Request(
         f"{base_url.rstrip('/')}/v1/chat/completions",
         data=data,
-        headers={"Content-Type": "application/json"},
+        headers=_headers(),
         method="POST",
     )
 
@@ -295,11 +295,23 @@ def render_markdown(
     return "\n".join(lines) + "\n"
 
 
+API_KEY = ""
+
+
+def _headers() -> dict:
+    """The request headers: JSON, plus the bearer key when the server requires one."""
+    h = {"Content-Type": "application/json"}
+    if API_KEY:
+        h["Authorization"] = "Bearer " + API_KEY
+    return h
+
+
 def main() -> int:
     """Run 1M context scaling and/or 5-tier Pagoda benchmark suite."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url", type=str, default="http://127.0.0.1:18501", help="OpenAI-compatible server URL")
     parser.add_argument("--model", type=str, default="strata", help="Model name for /v1/chat/completions")
+    parser.add_argument("--api-key", type=str, default="", help="Bearer key when the server requires one (default: none)")
     parser.add_argument("--engine-label", type=str, default="Strata Hakua v0.12.6", help="Label for report")
     parser.add_argument("--suite", choices=["1m", "pagoda", "pelican", "both", "all"], default="all")
     parser.add_argument("--repeats", type=int, default=5, help="Repeated trials per point for SciPy statistical testing (>=5 recommended)")
@@ -313,6 +325,8 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true", help="Validate plan & output schema without live server")
     parser.add_argument("--out-dir", type=Path, default=Path(r"H:\Strata\bench-results\1m_pagoda"))
     args = parser.parse_args()
+    global API_KEY
+    API_KEY = args.api_key
 
     depths = [max(0.0, min(1.0, float(x.strip()))) for x in args.niah_depths.split(",") if x.strip()]
     if not depths:
@@ -420,7 +434,7 @@ def run_pelican_bicycle_bench(
     req = urllib.request.Request(
         f"{base_url.rstrip('/')}/v1/chat/completions",
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers=_headers(),
         method="POST",
     )
     t0 = time.perf_counter()
