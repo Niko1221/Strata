@@ -2051,6 +2051,17 @@ static bool test_rollback_copy() {
     return ok;
 }
 
+// MTP / --lookup drafts must fit one verify chunk (drafts + 1 <= max_chunk); --chunk 1 means plain decode.
+static bool test_max_verify_drafts() {
+    const int cases[][3] = {   // requested, max_chunk, expected
+        {3, 1, 0}, {5, 1, 0}, {3, 2, 1}, {3, 3, 2}, {3, 4, 3}, {5, 4, 3},
+        {2, 256, 2}, {5, 256, 5}, {0, 256, 0}, {-1, 4, 0}, {3, 0, 0}};
+    bool ok = true;
+    for (const auto& c : cases) ok = ok && nc_max_verify_drafts(c[0], c[1]) == c[2];
+    std::printf("[PASS/CHECK] MTP / lookup drafts clamped to one verify chunk (11 cases incl. --chunk 1): %s\n", ok ? "OK" : "FAIL");
+    return ok;
+}
+
 static bool test_peer_link_decision() {
     auto link = [](double gbs, double us, size_t mem = 24ull << 30, int sm = 86) {
         NcHostLink l; l.ok = true; l.h2d_gbs = gbs; l.d2h_small_us = us; l.total_mem = mem; l.sm_version = sm; return l;
@@ -2961,6 +2972,7 @@ int main() {
     ok &= test_tekken_available_tools_placement();
     ok &= test_http_json_escape_utf8();
     ok &= test_peer_link_decision();
+    ok &= test_max_verify_drafts();
     ok &= test_rollback_copy();
     ok &= test_prefix_split_pos();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");

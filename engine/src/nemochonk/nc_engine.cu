@@ -4704,8 +4704,9 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
                              std::vector<int>& out_tokens, std::string& err) {
     out_tokens.clear();
     depth = std::min(depth, std::min(5, std::max(0, opts_.max_ctx - cur_pos_ - 1))); // history holds up to 1 + 5 = 6 positions
-    const bool have_lookup = (impl_->suffix_drafter && opts_.lookup_min_match > 0);
-    if (opts_.max_chunk > 1) depth = std::min(depth, opts_.max_chunk - 1);
+    const bool have_lookup = (impl_->suffix_drafter && opts_.lookup_min_match > 0 &&
+                              nc_max_verify_drafts(opts_.lookup_max_t, opts_.max_chunk) >= 1);
+    depth = nc_max_verify_drafts(depth, opts_.max_chunk);   // --chunk 1: 0, plain decode
     int req_depth = depth;
     if (opts_.mtp_adaptive && impl_->mtp.loaded && depth > 1) {
         req_depth = std::clamp(impl_->mtp_eff_depth, 0, depth);
@@ -4741,7 +4742,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
     bool used_lookup = false;
     if (have_lookup) {
         impl_->sync_suffix_and_append(active_tokens_, last_token);
-        const int max_l = std::clamp(opts_.lookup_max_t, 1, 5);
+        const int max_l = std::clamp(nc_max_verify_drafts(opts_.lookup_max_t, opts_.max_chunk), 1, 5);
         int32_t lbuf[5] = {};
         const int ln = impl_->suffix_drafter->propose(max_l, lbuf);
         const int min_accept_len = (impl_->mtp.loaded && depth >= 2) ? 2 : 1;
