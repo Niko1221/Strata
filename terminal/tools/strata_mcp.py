@@ -3792,7 +3792,9 @@ class Tools:
             args += ["--drafter", drafter]
         if mtp in ("on", "off") and (not md.get("hy4") or md.get("gguf")) and not md.get("inkling"):      # Ling-3.2-Air too: its --mtp on|off is the MTP sidecar (setup.py ling32_mtp_choice)
             args += ["--mtp", mtp]
-        if tier in ("A", "B", "C") and (md.get("ling32") or md.get("nemochonk")):
+        if tier in ("A", "B", "C") and md.get("ling32"):
+            args += ["--tier", tier]
+        if tier in ("A", "B", "C") and md.get("nemochonk"):
             args += ["--tier", tier]
         if md.get("nemochonk") and effort in ("off", "low", "high", "xhigh"):      # NemoChonk-Nano-95B-A7B: the model card's reasoning levels (setup.py --effort; off = none)
             args += ["--effort", effort]
