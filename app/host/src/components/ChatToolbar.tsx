@@ -37,6 +37,9 @@ export function ChatToolbar({ session, items, selected, onSelect, onClose, onClo
     const remote = useStore(s => s.remoteModel);
     const streaming = useStore(s => s.streaming);
     const defaultMode = useStore(s => s.chatDefaults.mode);
+    const helperProgress = useStore(s => s.helperProgress);
+    const helperSpeed = useStore(s => s.helperSpeed);
+    const helperHealth = useStore(s => s.helperHealth);
     const chatMode = session?.preferences?.mode ?? defaultMode;
     const [agents, setAgents] = useState(false), [menu, setMenu] = useState(false), [settings, setSettings] = useState(false);
     const [openHelperId, setOpenHelperId] = useState<string | null>(null);
@@ -72,6 +75,7 @@ export function ChatToolbar({ session, items, selected, onSelect, onClose, onClo
         finally { setArchiving(false); }
     }
     const renderHelper = (a: SessionAgent) => <SubagentRow key={a.id} agent={a} now={now} sessionId={sessionId} record={recordOf(records, a.id)}
+      showProgress={helperProgress} showSpeed={helperSpeed} showHealth={helperHealth}
       onOpenWork={() => setOpenHelperId(a.id)}
       onRemove={sessionId ? () => dismissAgent(sessionId, a.id) : undefined}/>;
     const previews = !!selected && inline;
@@ -129,7 +133,7 @@ export function ChatToolbar({ session, items, selected, onSelect, onClose, onClo
       </section>}
     </Popover>}
     {openHelper && <Dialog open title={tr('{0} · work', [openHelper.name])} wide className="subagent-work-dialog" onClose={() => setOpenHelperId(null)} actions={<Btn onClick={() => setOpenHelperId(null)}>{tr('Done')}</Btn>}>
-      <SubagentRow agent={openHelper} now={now} sessionId={sessionId} record={recordOf(records, openHelper.id)} panel/>
+      <SubagentRow agent={openHelper} now={now} sessionId={sessionId} record={recordOf(records, openHelper.id)} panel showProgress={helperProgress} showSpeed={helperSpeed} showHealth={helperHealth}/>
     </Dialog>}
     {tr(menu ? <FloatingMenu anchor={menuRef.current} title={tr("Chat options")} width={272} onClose={() => setMenu(false)}>
       <button role="menuitem" className="menu__item" disabled={!!remote} title={tr(remote ? "API models use their provider’s response settings." : undefined)} onClick={() => { setMenu(false); setSettings(true); }}><Icon name="sliders"/>{tr("Response settings")}</button>

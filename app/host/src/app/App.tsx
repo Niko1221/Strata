@@ -268,6 +268,9 @@ class AppBoundary extends Component<{
 /** A native helper window is the same trusted app, but without navigation or the
  * parent chat. Its query is written only by the desktop shell. */
 function HelperWindow() {
+    const helperProgress = useStore(s => s.helperProgress);
+    const helperSpeed = useStore(s => s.helperSpeed);
+    const helperHealth = useStore(s => s.helperHealth);
     const query = new URLSearchParams(window.location.search);
     const sessionId = query.get('sessionId') ?? '';
     const helperId = query.get('helperId') ?? '';
@@ -301,7 +304,7 @@ function HelperWindow() {
       {disconnected && <p className="muted" role="status">{tr('Reconnecting…')}</p>}
       {agent === null
         ? <p className="muted">{tr('This helper is no longer available in this chat.')}</p>
-        : agent ? <SubagentRow agent={agent} sessionId={sessionId} record={record} panel /> : <BootSkeleton />}
+        : agent ? <SubagentRow agent={agent} sessionId={sessionId} record={record} panel showProgress={helperProgress} showSpeed={helperSpeed} showHealth={helperHealth} /> : <BootSkeleton />}
     </div></div></main>;
 }
 export function App() {
