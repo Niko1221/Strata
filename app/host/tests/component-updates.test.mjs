@@ -211,6 +211,27 @@ test('Settings offers one engine update for the installed model engines Control 
   assert.doesNotMatch(local.message, /nothing is downloaded/);
 });
 
+test('#10186: a damaged installed engine is said in words and offered as Update engine, which downloads a clean copy', async () => {
+  const check = async engine => (await checkComponentUpdates({ control: { async updateCheck() { return { engine }; } } })).engine;
+  const bad = { folder: '0.1.84-windows-x86_64-hip-rdna3', version: '0.1.84', backend: 'hip', problem: 'amdhip64_7.dll does not match its recorded SHA-256 (expected 6c0aabc7ef78, found 4ed19044a21c)' };
+  // 0.1.83 works, the newest copy is damaged: the update would otherwise have been "already installed, nothing to download"
+  const older = await check({ status: 'available', installed: { version: '0.1.83' }, offered: { version: '0.1.84' }, download_bytes: 505_000_000, damaged: [bad] });
+  assert.equal(older.status, 'available');
+  assert.equal(older.canInstall, true);
+  assert.equal(older.repair, true);
+  assert.match(older.message, /installed engine 0\.1\.84 is damaged.*Update engine.*clean copy.*signed feed.*505 MB.*models and settings are kept/s);
+  assert.match(older.details, /amdhip64_7\.dll does not match its recorded SHA-256/);
+  // nothing usable is installed
+  const none = await check({ status: 'install', installed: null, offered: { version: '0.1.84' }, download_bytes: 505_000_000, damaged: [bad] });
+  assert.equal(none.repair, true);
+  assert.doesNotMatch(none.message, /needs an engine to run models/);
+  // an intact install reads as before, and a damaged OLD copy beside a current engine is not made a problem
+  const fine = await check({ status: 'current', installed: { version: '0.1.84' }, offered: { version: '0.1.84' } });
+  assert.deepEqual([fine.status, fine.repair], ['current', undefined]);
+  const oldCopy = await check({ status: 'current', installed: { version: '0.1.84' }, offered: { version: '0.1.84' }, damaged: [{ ...bad, version: '0.1.80' }] });
+  assert.deepEqual([oldCopy.status, oldCopy.repair], ['current', undefined]);
+});
+
 test('packaged: Update engine reports the model engine Control updated and any restart it requires', async () => {
   const f = fixture();
   try {

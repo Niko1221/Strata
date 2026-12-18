@@ -33,6 +33,7 @@ const cases = [
   ['No engine for this PC was found in C:/x/components: the component folder holds no engine package. The app never downloads an engine while it starts or serves.', 'engine-missing', /engine for this computer isn’t installed yet/],
   ['cannot reach huggingface.co (<urlopen error [Errno 11001] getaddrinfo failed>)', 'network', /couldn’t reach the internet/],
   ['sha256 mismatch for Qwen3.8-Flash-Next-00001-of-00002.gguf', 'integrity', /safety check/],
+  ['The engine package failed its integrity check, so it was not started: 0.1.84 windows-x86_64-hip: amdhip64_7.dll does not match its recorded SHA-256 (expected 6c0aabc7ef78, found 4ed19044a21c). Repair or reinstall the engine component with Update engine in the app\'s Settings or `strata update` in the Terminal (`strata install` also works); the app never downloads one while it runs.', 'engine-damaged', /installed engine is damaged/],  // #10186: not "isn’t installed yet" and not "a downloaded file"
   ['The agent component (DeepSeek Harness) is not installed.', 'assistant-missing', /coding assistant isn’t installed/],
   ['component-missing', 'assistant-missing', /coding assistant/],
   ['Strata Control did not answer within 60 s (models list).', 'control', /couldn’t read its own components/],
