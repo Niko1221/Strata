@@ -113,6 +113,17 @@ static inline void fwht128(float* s) {
     for (int i = 0; i < 128; ++i) s[i] *= 0.08838834764831845f;
 }
 
+void post128_scalar(float* h, int mode) {
+    if (mode & 1)
+        for (int i = 0; i < 128; ++i) {
+            const float v = h[i];
+            float r = 0.f;
+            if (v > 0.f) r = 16.0f * std::tanh(v * (1.0f / 16.0f));
+            h[i] = r * r;
+        }
+    if (mode & 2) fwht128(h);
+}
+
 }  // namespace ncx::cpux
 
 namespace ncx {
@@ -124,7 +135,6 @@ constexpr int P1_BLK = 128;                // W1 rows per item (one FWHT block o
 constexpr int P1_ITEMS = W1_ROWS / P1_BLK;  // 32
 constexpr int P2_BLK = 16;                 // W2 rows per item
 constexpr int P2_ITEMS = W2_ROWS / P2_BLK;  // 48
-constexpr float CLAMP = 16.0f;
 
 bool cpu_has(const char* what) {
 #if defined(__x86_64__) || defined(__i386__)
@@ -199,37 +209,75 @@ struct NcxCpuExpertPool::Impl {
 
     static constexpr uint64_t MASK20 = 0xFFFFFull;
 
-    // item layout of the current batch: whole-expert items (many jobs) or row-split W1/W2 items (few jobs)
+    // Units: jobs on the same slab (several tokens routed to one expert) are grouped, up to UMAX per unit, and run
+    // through the multi-RHS kernels (weights decoded once). The int8 mode keeps one job per unit.
+    static constexpr int UMAX = 8;
+    RowsDotMFn dotm = rows_dot_m_scalar;
+    Post128Fn post = post128_scalar;
+    bool group = true;
+    int nu = 0;
+    std::vector<int> mem, ustart, ulen;          // job indices in unit order; per unit: start in mem, size
+    std::vector<std::pair<const uint8_t*, int>> sortbuf;
+
+    // item layout of the current batch: whole-unit items (many units) or row-split W1/W2 items (few units)
     bool whole = false;
     int m1 = 1, m2 = 1;          // FWHT blocks per W1 item, 16-row groups per W2 item
-    int i1 = P1_ITEMS, i2 = P2_ITEMS;  // items per job in each phase
+    int i1 = P1_ITEMS, i2 = P2_ITEMS;  // items per unit in each phase
 
-    // W1 rows [b*128, (b+nb)*128) of job j -> act -> FWHT -> a (and its int8 copy)
-    void w1_blocks(int j, int b, int nb) {
-        const NcxCpuExpertJob& jb = jobs[j];
-        for (int bb = b; bb < b + nb; ++bb) {
-            alignas(64) float h[P1_BLK];
-            if (use_q) qdot(T, jb.c1, jb.slab, W1_ROWS, W1_COLS, bb * P1_BLK, P1_BLK, x1[(size_t)j], q1.at((size_t)q1idx[(size_t)j] * W1_COLS), h);
-            else dot(T, jb.c1, jb.slab, W1_ROWS, W1_COLS, bb * P1_BLK, P1_BLK, x1[(size_t)j], h);
-            for (int i = 0; i < P1_BLK; ++i) {
-                const float v = h[i];
-                float r = 0.f;
-                if (v > 0.f) r = CLAMP * std::tanh(v * (1.0f / CLAMP));
-                h[i] = r * r;
+    // W1 rows [b*128, (b+nb)*128) of unit u -> act -> FWHT -> a (and its int8 copy)
+    void w1_blocks(int u, int b, int nb) {
+        const int M = ulen[(size_t)u];
+        const int* mj = mem.data() + ustart[(size_t)u];
+        const NcxCpuExpertJob& j0 = jobs[mj[0]];
+        // W1 inputs; a null x1 (whole-unit layout) means: H z is computed here, in the worker
+        alignas(64) float zl[UMAX][W1_COLS];
+        const float* xs[UMAX];
+        for (int m = 0; m < M; ++m) {
+            xs[m] = x1[(size_t)mj[m]];
+            if (!xs[m]) {
+                std::memcpy(zl[m], jobs[mj[m]].z, sizeof(float) * W1_COLS);
+                for (int c = 0; c < W1_COLS; c += 128) post(zl[m] + c, 2);
+                xs[m] = zl[m];
             }
-            if (jb.flags & 2) fwht128(h);
-            const size_t off = (size_t)j * W1_ROWS + (size_t)bb * P1_BLK;
-            std::memcpy(a_buf.data() + off, h, sizeof(h));
-            if (use_q) quant_act(h, P1_BLK, q2.qn.data() + off, q2.qs.data() + off, q2.d.data() + off / 64, q2.s.data() + off / 64);
+        }
+        const int pmode = 1 | ((j0.flags & 2) ? 2 : 0);
+        for (int bb = b; bb < b + nb; ++bb) {
+            alignas(64) float h[UMAX][P1_BLK];
+            if (M == 1) {
+                const int j = mj[0];
+                if (use_q) qdot(T, j0.c1, j0.slab, W1_ROWS, W1_COLS, bb * P1_BLK, P1_BLK, xs[0], q1.at((size_t)q1idx[(size_t)j] * W1_COLS), h[0]);
+                else dot(T, j0.c1, j0.slab, W1_ROWS, W1_COLS, bb * P1_BLK, P1_BLK, xs[0], h[0]);
+            } else {
+                float* outs[UMAX];
+                for (int m = 0; m < M; ++m) outs[m] = h[m];
+                dotm(T, j0.c1, j0.slab, W1_ROWS, W1_COLS, bb * P1_BLK, P1_BLK, xs, M, outs);
+            }
+            for (int m = 0; m < M; ++m) {
+                float* hm = h[m];
+                post(hm, pmode);
+                const size_t off = (size_t)mj[m] * W1_ROWS + (size_t)bb * P1_BLK;
+                std::memcpy(a_buf.data() + off, hm, sizeof(float) * P1_BLK);
+                if (use_q) quant_act(hm, P1_BLK, q2.qn.data() + off, q2.qs.data() + off, q2.d.data() + off / 64, q2.s.data() + off / 64);
+            }
         }
     }
-    void w2_rows(int j, int r0, int nr) {
-        const NcxCpuExpertJob& jb = jobs[j];
-        if (use_q)
-            qdot(T, jb.c2, jb.slab + jb.w2off, W2_ROWS, W2_COLS, r0, nr, a_buf.data() + (size_t)j * W1_ROWS,
-                 q2.at((size_t)j * W1_ROWS), jb.y + r0);
-        else
-            dot(T, jb.c2, jb.slab + jb.w2off, W2_ROWS, W2_COLS, r0, nr, a_buf.data() + (size_t)j * W1_ROWS, jb.y + r0);
+    void w2_rows(int u, int r0, int nr) {
+        const int M = ulen[(size_t)u];
+        const int* mj = mem.data() + ustart[(size_t)u];
+        const NcxCpuExpertJob& j0 = jobs[mj[0]];
+        if (M == 1) {
+            const int j = mj[0];
+            if (use_q)
+                qdot(T, j0.c2, j0.slab + j0.w2off, W2_ROWS, W2_COLS, r0, nr, a_buf.data() + (size_t)j * W1_ROWS,
+                     q2.at((size_t)j * W1_ROWS), j0.y + r0);
+            else
+                dot(T, j0.c2, j0.slab + j0.w2off, W2_ROWS, W2_COLS, r0, nr, a_buf.data() + (size_t)j * W1_ROWS, j0.y + r0);
+            return;
+        }
+        const float* xs[UMAX];
+        float* outs[UMAX];
+        for (int m = 0; m < M; ++m) { xs[m] = a_buf.data() + (size_t)mj[m] * W1_ROWS; outs[m] = jobs[mj[m]].y + r0; }
+        dotm(T, j0.c2, j0.slab + j0.w2off, W2_ROWS, W2_COLS, r0, nr, xs, M, outs);
     }
 
     void do_item(int it) {
@@ -238,16 +286,16 @@ struct NcxCpuExpertPool::Impl {
             w2_rows(it, 0, W2_ROWS);
             return;
         }
-        const int n1 = n * i1;
+        const int n1 = nu * i1;
         if (it < n1) {
-            const int j = it / i1, b = it % i1;
-            w1_blocks(j, b * m1, m1);
-            p1_left[j].fetch_sub(1, std::memory_order_release);
+            const int u = it / i1, b = it % i1;
+            w1_blocks(u, b * m1, m1);
+            p1_left[u].fetch_sub(1, std::memory_order_release);
         } else {
             const int k = it - n1;
-            const int j = k / i2, b = k % i2;
-            while (p1_left[j].load(std::memory_order_acquire) != 0) NCX_CPU_PAUSE();
-            w2_rows(j, b * P2_BLK * m2, P2_BLK * m2);
+            const int u = k / i2, b = k % i2;
+            while (p1_left[u].load(std::memory_order_acquire) != 0) NCX_CPU_PAUSE();
+            w2_rows(u, b * P2_BLK * m2, P2_BLK * m2);
         }
     }
 
@@ -304,6 +352,7 @@ NcxCpuExpertPool::NcxCpuExpertPool(int threads, const uint8_t* e8p) : p_(new Imp
         if (!force_isa("avx512") && !force_isa("avx2")) force_isa("scalar");
     }
     if (const char* s = std::getenv("NCX_CPU_INT8")) set_int8(std::atoi(s) != 0);
+    if (const char* s = std::getenv("NCX_CPU_GROUP")) I.group = std::atoi(s) != 0;
     for (int i = 1; i < I.nthreads; ++i) I.workers.emplace_back([&I] { I.worker_main(); });
 }
 
@@ -320,10 +369,14 @@ const char* NcxCpuExpertPool::isa() const { return p_->isa_name; }
 
 bool NcxCpuExpertPool::force_isa(const char* name) {
     Impl& I = *p_;
-    if (!std::strcmp(name, "scalar")) { I.dot = rows_dot_scalar; I.isa_name = "scalar"; I.use_q = false; return true; }
+    if (!std::strcmp(name, "scalar")) { I.dot = rows_dot_scalar; I.dotm = rows_dot_m_scalar; I.post = post128_scalar; I.isa_name = "scalar"; I.use_q = false; return true; }
 #if defined(NCX_CPUX_HAVE_X86)
-    if (!std::strcmp(name, "avx2") && cpu_has("avx2")) { I.dot = rows_dot_avx2; I.isa_name = "avx2"; I.use_q = false; return true; }
-    if (!std::strcmp(name, "avx512") && cpu_has("avx512")) { I.dot = rows_dot_avx512; I.isa_name = "avx512"; return true; }
+    if (!std::strcmp(name, "avx2") && cpu_has("avx2")) {
+        I.dot = rows_dot_avx2; I.dotm = rows_dot_m_avx2; I.post = post128_avx2; I.isa_name = "avx2"; I.use_q = false; return true;
+    }
+    if (!std::strcmp(name, "avx512") && cpu_has("avx512")) {
+        I.dot = rows_dot_avx512; I.dotm = rows_dot_m_avx512; I.post = post128_avx512; I.isa_name = "avx512"; return true;
+    }
 #endif
     return false;
 }
@@ -341,6 +394,7 @@ bool NcxCpuExpertPool::set_int8(bool on) {
     return I.use_q;
 }
 bool NcxCpuExpertPool::int8() const { return p_->use_q; }
+void NcxCpuExpertPool::set_grouping(bool on) { p_->group = on; }
 
 void NcxCpuExpertPool::run(const NcxCpuExpertJob* jobs, int n) {
     if (n <= 0) return;
@@ -349,38 +403,60 @@ void NcxCpuExpertPool::run(const NcxCpuExpertJob* jobs, int n) {
         for (int o = 0; o < n; o += 65536) run(jobs + o, std::min(65536, n - o));
         return;
     }
-    // Item layout. Many jobs: one item = one whole expert (long sequential slab streams, no phase wait). Few jobs:
+    // Units: group jobs on the same slab (stable by job order), at most UMAX per unit
+    I.mem.clear();
+    I.ustart.clear();
+    I.ulen.clear();
+    if (I.group && !I.use_q && n > 1) {
+        I.sortbuf.resize((size_t)n);
+        for (int j = 0; j < n; ++j) I.sortbuf[(size_t)j] = {jobs[j].slab, j};
+        std::sort(I.sortbuf.begin(), I.sortbuf.end());
+        for (int j = 0; j < n; ++j) {
+            const bool same = j > 0 && I.sortbuf[(size_t)j].first == I.sortbuf[(size_t)j - 1].first && I.ulen.back() < Impl::UMAX;
+            if (!same) { I.ustart.push_back(j); I.ulen.push_back(0); }
+            I.mem.push_back(I.sortbuf[(size_t)j].second);
+            ++I.ulen.back();
+        }
+    } else {
+        for (int j = 0; j < n; ++j) { I.mem.push_back(j); I.ustart.push_back(j); I.ulen.push_back(1); }
+    }
+    const int nu = (int)I.ulen.size();
+    I.nu = nu;
+    // Item layout. Many units: one item = one whole unit (long sequential slab streams, no phase wait). Few units:
     // row-split items, sized for ~4 items per thread in each phase.
     const int nt = I.nthreads;
-    I.whole = (nt == 1) || (n >= 2 * nt);
+    I.whole = (nt == 1) || (nu >= 2 * nt);
     I.m1 = 1;
     I.m2 = 1;
     if (!I.whole) {
         const int want = 4 * nt;
-        while (I.m1 < 8 && n * (P1_ITEMS / (I.m1 * 2)) >= want) I.m1 *= 2;
+        while (I.m1 < 8 && nu * (P1_ITEMS / (I.m1 * 2)) >= want) I.m1 *= 2;
         for (int c : {2, 3, 4, 6, 8, 12})
-            if (n * (P2_ITEMS / c) >= want) I.m2 = c;
+            if (nu * (P2_ITEMS / c) >= want) I.m2 = c;
     }
     I.i1 = P1_ITEMS / I.m1;
     I.i2 = P2_ITEMS / I.m2;
-    const int total = I.whole ? n : n * (I.i1 + I.i2);
+    const int total = I.whole ? nu : nu * (I.i1 + I.i2);
     I.jobs = jobs;
     I.n = n;
     I.x1.resize((size_t)n);
     I.a_buf.resize((size_t)n * W1_ROWS);
-    if (I.p1_cap < n) {
-        I.p1_left.reset(new std::atomic<int>[(size_t)n]);
-        I.p1_cap = n;
+    if (I.p1_cap < nu) {
+        I.p1_left.reset(new std::atomic<int>[(size_t)nu]);
+        I.p1_cap = nu;
     }
+    for (int u = 0; u < nu; ++u) I.p1_left[u].store(I.i1, std::memory_order_relaxed);
     size_t need_zh = 0;
     for (int j = 0; j < n; ++j) if ((jobs[j].flags & 1) && !jobs[j].zh) ++need_zh;
     I.zh_buf.resize(need_zh * W1_COLS);
     size_t zi = 0;
+    // whole-unit layout: H z is computed by the worker that runs the unit (keeps this serial setup short)
+    const bool lazy_zh = I.whole && !I.use_q;
     for (int j = 0; j < n; ++j) {
         const NcxCpuExpertJob& jb = jobs[j];
-        I.p1_left[j].store(I.i1, std::memory_order_relaxed);
         if (!(jb.flags & 1)) { I.x1[(size_t)j] = jb.z; continue; }
         if (jb.zh) { I.x1[(size_t)j] = jb.zh; continue; }
+        if (lazy_zh) { I.x1[(size_t)j] = nullptr; continue; }
         // jobs sharing the same z (same token, adjacent in the list) share one transform
         const float* found = nullptr;
         for (int k = std::max(0, j - 16); k < j; ++k)
@@ -389,7 +465,7 @@ void NcxCpuExpertPool::run(const NcxCpuExpertJob* jobs, int n) {
         float* d = I.zh_buf.data() + zi * W1_COLS;
         ++zi;
         std::memcpy(d, jb.z, W1_COLS * sizeof(float));
-        for (int b = 0; b < W1_COLS; b += 128) fwht128(d + b);
+        for (int b = 0; b < W1_COLS; b += 128) I.post(d + b, 2);
         I.x1[(size_t)j] = d;
     }
     if (I.use_q) {

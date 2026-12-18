@@ -371,6 +371,54 @@ int main(int argc, char** argv) {
         cudaFree(sc.zp); cudaFree(sc.zh); cudaFree(sc.h); cudaFree(sc.a); cudaFree(sc.y);
     }
 
+    // ---- multi-token: 8 tokens through each of 6 experts (one per codec pair), jobs in token-major order ----
+    {
+        const int MT = 8;
+        std::vector<int> pick6;  // indices into acc_ids
+        std::map<std::pair<int, int>, int> seen;
+        for (int j = 0; j < NA; ++j) {
+            const ncx::Expert& x = pk.experts[acc_ids[(size_t)j]];
+            if (!seen.count({x.c1, x.c2})) { seen[{x.c1, x.c2}] = j; pick6.push_back(j); }
+        }
+        const int NE = (int)pick6.size(), NJ = NE * MT;
+        std::vector<float> zt((size_t)MT * L);
+        for (auto& v : zt) v = bf16_round(nd(rng));
+        std::vector<double> yr((size_t)NJ * L);
+        std::vector<std::thread> th;
+        for (int t = 0; t < std::min(16, NJ); ++t)
+            th.emplace_back([&, t] {
+                for (int q = t; q < NJ; q += std::min(16, NJ)) {
+                    const int tok = q / NE, e = q % NE;
+                    const ncx::Expert& x = pk.experts[acc_ids[(size_t)pick6[(size_t)e]]];
+                    ref_expert(acc_ptr[(size_t)pick6[(size_t)e]], x.w2off, x.c1, x.c2, eff_flags(x), zt.data() + (size_t)tok * L, pk.e8p, yr.data() + (size_t)q * L);
+                }
+            });
+        for (auto& t : th) t.join();
+        std::printf("\n== multi-token grouping: %d experts x %d tokens (jobs token-major) ==\n", NE, MT);
+        ncx::NcxCpuExpertPool pool(8, pk.e8p);
+        for (const char* isa : {"avx512", "avx2", "scalar"}) {
+            for (int grp = 1; grp >= 0; --grp) {
+                if (!select_isa(pool, isa)) continue;
+                pool.set_grouping(grp != 0);
+                std::vector<float> yt((size_t)NJ * L, NAN);
+                std::vector<ncx::NcxCpuExpertJob> jobs((size_t)NJ);
+                for (int q = 0; q < NJ; ++q) {
+                    const int tok = q / NE, e = q % NE;
+                    const ncx::Expert& x = pk.experts[acc_ids[(size_t)pick6[(size_t)e]]];
+                    jobs[(size_t)q] = {acc_ptr[(size_t)pick6[(size_t)e]], x.w2off, x.c1, x.c2, eff_flags(x), zt.data() + (size_t)tok * L, nullptr, yt.data() + (size_t)q * L};
+                }
+                pool.run(jobs.data(), NJ);
+                Err e;
+                for (int q = 0; q < NJ; ++q) acc_err(e, yt.data() + (size_t)q * L, yr.data() + (size_t)q * L);
+                const bool ok = std::isfinite(e.maxrel_l2) && e.maxrel_l2 < 1e-4;
+                std::printf("%-7s grouping=%d  max_abs %.4e  relL2_pool %.4e  relL2_max %.4e  %s\n", isa, grp, e.maxabs, std::sqrt(e.num / e.den),
+                            e.maxrel_l2, ok ? "PASS" : "FAIL");
+                if (!ok) ++fails;
+            }
+        }
+        pool.set_grouping(true);
+    }
+
     // ---- speed: batch throughput over the bench set (working set > L3), per thread count, ISA and codec pair ----
     const int NB = (int)bench_ids.size();
     std::vector<float> zb((size_t)NB * L), yb((size_t)NB * L);
@@ -433,6 +481,33 @@ int main(int argc, char** argv) {
                 char m[16];
                 std::snprintf(m, sizeof m, "lat-n%d", nper);
                 std::printf("%-7s %3d %-10s %5d %10.3f %10.0f %10.2f\n", isa, T, m, nper, dt / runs * 1e3, runs * nper / dt, by / dt / 1073741824.0);
+            }
+            // multi-token: E experts x M tokens per run (prefill / speculative batch); experts/s counts token-expert evals
+            if (std::strcmp(isa, "avx512q") != 0) {
+                const int E = std::max(1, std::min(60, NB / 8));
+                uint64_t by = 0;
+                for (int e = 0; e < E; ++e) by += pk.experts[bench_ids[(size_t)e]].bytes;
+                for (int M : {2, 4, 8}) {
+                    if (M > NB / E) break;
+                    std::vector<ncx::NcxCpuExpertJob> mj((size_t)E * M);
+                    for (int t = 0; t < M; ++t)
+                        for (int e = 0; e < E; ++e) {
+                            ncx::NcxCpuExpertJob jb = jobs[(size_t)e];
+                            jb.z = zb.data() + (size_t)t * L;
+                            jb.y = yb.data() + ((size_t)t * E + e) * L;
+                            mj[(size_t)t * E + e] = jb;
+                        }
+                    for (int grp = 1; grp >= 0; --grp) {
+                        pool.set_grouping(grp != 0);
+                        double b3 = 1e30;
+                        for (int it = 0; it < iters; ++it) { const double a = now_s(); pool.run(mj.data(), (int)mj.size()); b3 = std::min(b3, now_s() - a); }
+                        char m[16];
+                        std::snprintf(m, sizeof m, "%s-m%d", grp ? "grp" : "nogrp", M);
+                        std::printf("%-7s %3d %-10s %5zu %10.2f %10.0f %10.2f\n", isa, T, m, mj.size(), b3 * 1e3, mj.size() / b3,
+                                    (grp ? by : by * M) / b3 / 1073741824.0);
+                    }
+                    pool.set_grouping(true);
+                }
             }
         }
     }

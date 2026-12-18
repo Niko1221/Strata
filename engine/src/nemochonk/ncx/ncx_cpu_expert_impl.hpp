@@ -56,6 +56,28 @@ using RowsDotFn = void (*)(const Tables& T, int code, const uint8_t* base, int r
 
 void rows_dot_scalar(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const float* x,
                      float* out);
+
+// 128-element post-processing: mode bit0 = clamped relu^2 (relu(16 tanh(h/16))^2), bit1 = normalised FWHT128 after it
+using Post128Fn = void (*)(float* h, int mode);
+void post128_scalar(float* h, int mode);
+#if defined(NCX_CPUX_HAVE_X86)
+void post128_avx2(float* h, int mode);
+void post128_avx512(float* h, int mode);
+#endif
+
+// multi-RHS: outs[m][i] = dot(row r0+i, xs[m]) for m < M (M tokens routed to the same expert; weights decoded once)
+using RowsDotMFn = void (*)(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
+                            const float* const* xs, int M, float* const* outs);
+inline void rows_dot_m_scalar(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
+                              const float* const* xs, int M, float* const* outs) {
+    for (int m = 0; m < M; ++m) rows_dot_scalar(T, code, base, rows, K, r0, nrows, xs[m], outs[m]);
+}
+#if defined(NCX_CPUX_HAVE_X86)
+void rows_dot_m_avx2(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
+                     const float* const* xs, int M, float* const* outs);
+void rows_dot_m_avx512(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
+                       const float* const* xs, int M, float* const* outs);
+#endif
 // ---- int8 activation path (optional): x quantised per 64-block to int8 (abs-max / 127) ----
 // qn: natural order; qs3: S3_K layout (per 64-block, position p = 8j+k holds element 32*(j&1) + 8*(j>>1) + k, the order
 // the VBMI multishift decode produces); d: scale per 64-block; qsum: sum of the 64 int8 values (as float).

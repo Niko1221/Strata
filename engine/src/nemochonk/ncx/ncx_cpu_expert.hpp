@@ -42,6 +42,10 @@ public:
     // Default off (env NCX_CPU_INT8=1 turns it on).
     bool set_int8(bool on);
     bool int8() const;
+    // Jobs with the same slab pointer (several tokens routed to one expert, e.g. prefill or a speculative batch) are
+    // grouped and run through multi-RHS kernels that decode each weight once (default on; env NCX_CPU_GROUP=0 off).
+    // Not used in int8 mode.
+    void set_grouping(bool on);
 
     struct Impl;
 private:
