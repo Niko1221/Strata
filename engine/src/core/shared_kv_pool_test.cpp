@@ -531,6 +531,116 @@ int main() {
               "deferred MTP: remove speculative rows while retaining each first saved commit row");
     }
 
+    // 14. Incremental save range coalescing [start_page, n_pages) & ConversationBuffer prefix reuse invariants
+    {
+        // Fragmented physical page table (e.g. after interleaved multi-slot alloc/free + partial-page CoW):
+        // logical pages 0..8 -> physical [19, 20, 7, 8, 31, 4, 5, 6, 12], page 9 unmapped (-1).
+        const int32_t frag_pt[10] = {19, 20, 7, 8, 31, 4, 5, 6, 12, -1};
+        std::vector<SharedKvPageRun> r_all, r_inc, r_empty;
+        std::string rerr;
+        check(shared_kv_coalesce_runs(frag_pt, 0, 9, r_all, rerr) && r_all.size() == 5 &&
+              r_all[0].logical_start == 0 && r_all[0].phys_start == 19 && r_all[0].count == 2 &&
+              r_all[3].logical_start == 5 && r_all[3].phys_start == 4 && r_all[3].count == 3 &&
+              r_all[4].logical_start == 8 && r_all[4].phys_start == 12 && r_all[4].count == 1,
+              "fragmented 9-page table coalesces into 5 exact physical runs");
+        check(shared_kv_coalesce_runs(frag_pt, 5, 9, r_inc, rerr) && r_inc.size() == 2 &&
+              r_inc[0].logical_start == 5 && r_inc[0].phys_start == 4 && r_inc[0].count == 3 &&
+              r_inc[1].logical_start == 8 && r_inc[1].phys_start == 12 && r_inc[1].count == 1,
+              "incremental coalesce [5, 9) skips prefix [0, 5) and preserves true logical offsets");
+        check(shared_kv_coalesce_runs(frag_pt, 9, 9, r_empty, rerr) && r_empty.empty(),
+              "empty suffix [n_pages, n_pages) emits 0 runs without touching unmapped tail");
+        check(!shared_kv_coalesce_runs(frag_pt, -1, 5, r_inc, rerr) &&
+              !shared_kv_coalesce_runs(frag_pt, 6, 5, r_inc, rerr) &&
+              !shared_kv_coalesce_runs(nullptr, 0, 1, r_inc, rerr) &&
+              !shared_kv_coalesce_runs(frag_pt, 4, 10, r_inc, rerr),
+              "range coalesce rejects negative/inverted bounds, null page_table, and unmapped suffix page");
+
+        // Simulate physical arena + CoW boundary divergence + incremental save vs full save across page boundaries.
+        constexpr size_t pb = 64;
+        SharedKvPageCore sim;
+        sim.init(32, 4);
+        std::vector<uint8_t> phys_arena(32 * pb, 0);
+        std::vector<int32_t> pt_donor(32, -1), pt_work(32, -1);
+        int64_t act_donor = 0, act_work = 0, sh_n = 0;
+        // Scramble free_list order first so physical pages are non-contiguous.
+        std::vector<int32_t> pt_tmp1(32, -1), pt_tmp2(32, -1);
+        int64_t a1 = 0, a2 = 0;
+        check(sim.prepare_write(pt_tmp1.data(), 32, a1, 0, 20, rerr).ok &&
+              sim.prepare_write(pt_tmp2.data(), 32, a2, 0, 20, rerr).ok, "scramble setup");
+        sim.release_from(pt_tmp1.data(), a1, 0);
+        check(sim.prepare_write(pt_donor.data(), 32, act_donor, 0, 12, rerr).ok, "donor first 12 tokens");
+        sim.release_from(pt_tmp2.data(), a2, 0);
+        check(sim.prepare_write(pt_donor.data(), 32, act_donor, 12, 13, rerr).ok, "donor grows to 25 tokens (fragmented)");
+
+        auto write_logical_cell = [&](const int32_t* pt, int64_t cell, uint8_t tag) {
+            const int64_t p = cell / 4, slot = cell % 4;
+            const size_t cell_bytes = pb / 4;
+            uint8_t* dst = phys_arena.data() + (size_t) pt[p] * pb + (size_t) slot * cell_bytes;
+            for (size_t j = 0; j < cell_bytes; ++j) dst[j] = (uint8_t) (tag ^ (uint8_t) (cell * 13 + j));
+        };
+        for (int64_t c = 0; c < 25; ++c) write_logical_cell(pt_donor.data(), c, 0x31);
+
+        auto save_sim = [&](const int32_t* pt, int64_t upto, int64_t unchanged,
+                            std::vector<uint8_t>& image, size_t& copied, size_t& reused) -> bool {
+            const int64_t cells = ((upto + 3) / 4) * 4;
+            const int64_t whole_cells = (unchanged / 4) * 4;
+            const int64_t start_p = whole_cells / 4, end_p = cells / 4;
+            const size_t keep = (size_t) start_p * pb;
+            if (keep > image.size()) return false;
+            image.resize((size_t) end_p * pb);
+            std::vector<SharedKvPageRun> sr;
+            if (!shared_kv_coalesce_runs(pt, start_p, end_p, sr, rerr)) return false;
+            copied = 0;
+            for (const SharedKvPageRun& r : sr) {
+                const size_t bytes = (size_t) r.count * pb;
+                std::copy_n(phys_arena.data() + (size_t) r.phys_start * pb, bytes,
+                            image.data() + (size_t) r.logical_start * pb);
+                copied += bytes;
+            }
+            reused = keep;
+            return true;
+        };
+
+        std::vector<uint8_t> base_img;
+        size_t copied0 = 0, reused0 = 0;
+        check(save_sim(pt_donor.data(), 25, 0, base_img, copied0, reused0) && copied0 == 7 * pb && reused0 == 0,
+              "cold fragmented save copies all 7 logical pages");
+
+        // Share prefix (25 tokens -> partial page 6 has 1 valid cell) into pt_work, then CoW-append tokens 25..30.
+        check(sim.share_prefix(pt_donor.data(), 32, pt_work.data(), 32, act_work, 25, sh_n, rerr),
+              "share 25-token fragmented prefix to work slot");
+        const auto prep_append = sim.prepare_write(pt_work.data(), 32, act_work, 25, 6, rerr);
+        check(prep_append.ok && prep_append.cow_copies.size() == 1, "CoW splits partial boundary page 6");
+        for (const SharedKvCowCopy& cc : prep_append.cow_copies) {
+            std::copy_n(phys_arena.data() + (size_t) cc.src * pb, pb, phys_arena.data() + (size_t) cc.dst * pb);
+        }
+        for (int64_t c = 25; c < 31; ++c) write_logical_cell(pt_work.data(), c, 0x7a);
+
+        std::vector<uint8_t> full_31, inc_31 = base_img;
+        size_t full_c = 0, full_r = 0, inc_c = 0, inc_r = 0;
+        check(save_sim(pt_work.data(), 31, 0, full_31, full_c, full_r) &&
+              save_sim(pt_work.data(), 31, 25, inc_31, inc_c, inc_r),
+              "incremental save after mid-page CoW growth succeeds");
+        check(inc_31 == full_31 && inc_r == 6 * pb && inc_c == 2 * pb && inc_c + inc_r == full_c,
+              "mid-page CoW incremental save reuses 6 completed pages, recopies boundary+new pages, 0-ULP exact");
+
+        // Rewind & shrink: branch from token 13 (mid-page 3) to 15 tokens (4 pages total, shrinking from 8 pages).
+        const auto prep_rewind = sim.prepare_write(pt_work.data(), 32, act_work, 13, 2, rerr);
+        check(prep_rewind.ok, "prepare rewind write on work slot");
+        for (const SharedKvCowCopy& cc : prep_rewind.cow_copies) {
+            std::copy_n(phys_arena.data() + (size_t) cc.src * pb, pb, phys_arena.data() + (size_t) cc.dst * pb);
+        }
+        sim.release_from(pt_work.data(), act_work, 4);
+        for (int64_t c = 13; c < 15; ++c) write_logical_cell(pt_work.data(), c, 0x55);
+
+        std::vector<uint8_t> full_15, inc_15 = inc_31;
+        check(save_sim(pt_work.data(), 15, 0, full_15, full_c, full_r) &&
+              save_sim(pt_work.data(), 15, 13, inc_15, inc_c, inc_r),
+              "incremental save after rewind + truncation succeeds");
+        check(inc_15 == full_15 && inc_r == 3 * pb && inc_c == 1 * pb && inc_c + inc_r == full_c,
+              "rewind + shrink incremental save truncates tail, recopies boundary page 3, 0-ULP exact");
+    }
+
     std::printf(g_fail == 0 ? "shared_kv_pool_test: all passed\n" : "shared_kv_pool_test: %d FAILED\n", g_fail);
     return g_fail == 0 ? 0 : 1;
 }

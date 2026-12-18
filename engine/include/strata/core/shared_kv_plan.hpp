@@ -243,11 +243,20 @@ struct SharedKvPageCore {
     }
 };
 
-/// Coalesce contiguous runs in a page table (for save/restore transfers).
-inline bool shared_kv_coalesce_runs(const int32_t* host_pt, int64_t n_pages,
+/// Coalesce contiguous runs in a page table over logical pages [start_page, n_pages) (for save/restore transfers).
+inline bool shared_kv_coalesce_runs(const int32_t* host_pt, int64_t start_page, int64_t n_pages,
                                     std::vector<SharedKvPageRun>& runs, std::string& err) {
     runs.clear();
-    for (int64_t p = 0; p < n_pages;) {
+    if (start_page < 0 || start_page > n_pages) {
+        err = "shared_kv_pool: invalid logical page range [" + std::to_string(start_page) + ", " +
+              std::to_string(n_pages) + ")";
+        return false;
+    }
+    if (start_page < n_pages && host_pt == nullptr) {
+        err = "shared_kv_pool: null page_table for non-empty page range";
+        return false;
+    }
+    for (int64_t p = start_page; p < n_pages;) {
         const int32_t phys0 = host_pt[p];
         if (phys0 < 0) {
             err = "shared_kv_pool: encountered unmapped logical page " + std::to_string(p);
@@ -259,6 +268,11 @@ inline bool shared_kv_coalesce_runs(const int32_t* host_pt, int64_t n_pages,
         p += run;
     }
     return true;
+}
+
+inline bool shared_kv_coalesce_runs(const int32_t* host_pt, int64_t n_pages,
+                                    std::vector<SharedKvPageRun>& runs, std::string& err) {
+    return shared_kv_coalesce_runs(host_pt, 0, n_pages, runs, err);
 }
 
 /// Coalesce contiguous src/dst runs where both physical indices advance by +1 (for D2D clone).

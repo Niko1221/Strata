@@ -579,6 +579,201 @@ void full_session(int fmt, int mode, int experts) {
     check(spare==a.checkpoints[0].dead,"checkpoint rebuilds spare row over a later completed block");
     check(ss.ple_prev[0]==2 && ss.ple_prev[1]==3,"checkpoint PLE token window");
 }
+
+void shared_kv_gpu_session(int fmt, bool big_multichunk) {
+    ModelGeometry g;
+    g.n_layers = 8; g.n_expert = 256;
+    g.ssm_state_size = 2; g.ssm_v_heads = 2; g.ssm_conv_channels = 8;
+    g.n_head_kv = 2; g.head_dim = 256; g.idx_key_dim = 64;
+    const int64_t max_cells = big_multichunk ? 20480 : 96;   // 20480 cells FP16 = 20 MiB/array (> 2x 8 MiB ping-pong!)
+    const int64_t total_cells = max_cells + 128;
+    std::string err;
+    auto arena = shared_kv_create_arena(g, 2, 0, total_cells, fmt, false, 0, err);
+    check(arena != nullptr, "shared_kv GPU arena created");
+
+    const int64_t max_pages = max_cells / 4;
+    int32_t *d_pt = nullptr, *d_pt_scratch = nullptr;
+    cuda_check(cudaMalloc(reinterpret_cast<void**>(&d_pt), (size_t) max_pages * sizeof(int32_t)));
+    cuda_check(cudaMalloc(reinterpret_cast<void**>(&d_pt_scratch), 32 * sizeof(int32_t)));
+    auto bind = shared_kv_create_binding(arena, d_pt, max_pages, err);
+    auto scratch_bind = shared_kv_create_binding(arena, d_pt_scratch, 32, err);
+    check(bind != nullptr && scratch_bind != nullptr, "shared_kv GPU bindings created");
+
+    ConversationStateSizes sizes;
+    check(conversation_state_sizes(g, sizes, err), "shared_kv GPU state sizes");
+    std::vector<void*> dev_allocs{d_pt, d_pt_scratch};
+    auto d_alloc = [&](auto*& p, size_t bytes) {
+        void* raw = nullptr;
+        cuda_check(cudaMalloc(&raw, bytes));
+        dev_allocs.push_back(raw);
+        p = static_cast<std::remove_reference_t<decltype(p)>>(raw);
+    };
+
+    std::array<QsaState, 2> layers{};
+    const size_t pooled_rows = (size_t) (max_cells / 4 + 2);
+    const size_t pooled_cap = pooled_rows * (size_t) g.idx_key_dim * sizeof(float);
+    for (int64_t l = 0; l < 2; ++l) {
+        QsaState& st = layers[(size_t) l];
+        st.kv_mode = 0;
+        st.kv_int8 = (fmt == kKvInt8);
+        st.kv_q4 = (fmt == kKvQ4);
+        st.kv_hybrid = (fmt == kKvHybrid);
+        st.max_cells = max_cells;
+        st.n_pages = max_pages;
+        st.n_slots = arena->total_pages;
+        st.idx_pooled_rows = (int64_t) pooled_rows;
+        st.shared_kv = bind;
+        st.shared_kv_layer_idx = l;
+        const SharedKvLayer& ly = arena->layers[(size_t) l];
+        st.k_pool = ly.k_pool; st.v_pool = ly.v_pool;
+        st.k_q = ly.k_q; st.v_q = ly.v_q;
+        st.k_scale = ly.k_scale; st.v_scale = ly.v_scale;
+        st.k_q4 = ly.k_q4; st.v_q4 = ly.v_q4;
+        st.page_table = bind->dev_page_table;
+        d_alloc(st.idx_pooled, pooled_cap);
+        st.idx_pooled_allocation = st.idx_pooled;
+        st.idx_pooled_allocation_bytes = pooled_cap;
+        d_alloc(st.idx_tail, sizes.tail);
+        d_alloc(st.idx_dead, sizes.dead);
+        d_alloc(st.idx_block_pos, sizes.block_pos);
+    }
+
+    SessionState ss;
+    ss.max_cells = max_cells;
+    ss.qsa_states = layers.data();
+    ss.layer_hi = g.n_layers;
+    ss.gdn_alloc = g.n_gdn_layers();
+    ss.qsa_alloc = 2;
+    ss.shared_kv = bind;
+    d_alloc(ss.gdn_state, sizes.gdn);
+    d_alloc(ss.ple_hist, sizes.ple);
+
+    const int64_t base_toks = big_multichunk ? 18433 : 65;
+    const int64_t grow_toks = big_multichunk ? 19971 : 75;
+    // Fragment physical page allocations so both GPU gather and scatter exercise non-contiguous page tables!
+    check(shared_kv_prepare_write(*scratch_bind, 0, 64, nullptr, err) &&
+          shared_kv_prepare_write(*bind, 0, 16, nullptr, err), "shared_kv GPU scramble step 1");
+    shared_kv_release_from(*scratch_bind, 0, nullptr);
+    check(shared_kv_prepare_write(*bind, 16, base_toks - 16, nullptr, err), "shared_kv GPU fragmented base alloc");
+    cuda_check(cudaDeviceSynchronize());
+
+    auto fill_logical_range = [&](int64_t from_tok, int64_t to_tok, uint8_t salt) {
+        const int64_t p0 = from_tok / 4, p1 = (to_tok + 3) / 4;
+        for (int64_t l = 0; l < 2; ++l) {
+            for (int a = 0; a < arena->n_arrays; ++a) {
+                const size_t pb = arena->array_page_bytes[a];
+                const size_t cb = pb / 4;
+                auto* base = static_cast<uint8_t*>(arena->layer_array_ptr(l, a));
+                std::vector<uint8_t> page_buf(pb);
+                for (int64_t p = p0; p < p1; ++p) {
+                    const int32_t phys = bind->host_page_table[p];
+                    if (p == p0 && (from_tok % 4) != 0)
+                        cuda_check(cudaMemcpy(page_buf.data(), base + (size_t) phys * pb, pb, cudaMemcpyDeviceToHost));
+                    const int64_t c_lo = std::max(from_tok, p * 4), c_hi = std::min(to_tok, (p + 1) * 4);
+                    for (int64_t c = c_lo; c < c_hi; ++c) {
+                        uint8_t* dst = page_buf.data() + (size_t) (c % 4) * cb;
+                        for (size_t j = 0; j < cb; ++j)
+                            dst[j] = (uint8_t) (salt + l * 31 + a * 13 + (c & 255) * 7 + (j & 255));
+                    }
+                    cuda_check(cudaMemcpy(base + (size_t) phys * pb, page_buf.data(), pb, cudaMemcpyHostToDevice));
+                }
+            }
+            const size_t row_b = (size_t) g.idx_key_dim * sizeof(float);
+            const int64_t r0 = from_tok / 4, r1 = to_tok / 4;
+            std::vector<uint8_t> rows_buf((size_t) (r1 - r0 + 1) * row_b);
+            for (int64_t r = r0; r <= r1; ++r)
+                for (size_t j = 0; j < row_b; ++j)
+                    rows_buf[(size_t) (r - r0) * row_b + j] = (uint8_t) (salt + l * 19 + (r & 255) * 11 + j);
+            cuda_check(cudaMemcpy(reinterpret_cast<uint8_t*>(layers[(size_t) l].idx_pooled) + (size_t) r0 * row_b,
+                                  rows_buf.data(), rows_buf.size(), cudaMemcpyHostToDevice));
+            cuda_check(cudaMemcpy(layers[(size_t) l].idx_dead,
+                                  rows_buf.data() + (size_t) (r1 - r0) * row_b, row_b, cudaMemcpyHostToDevice));
+            cuda_check(cudaMemset(layers[(size_t) l].idx_tail, salt, sizes.tail));
+            cuda_check(cudaMemset(layers[(size_t) l].idx_block_pos, salt, sizes.block_pos));
+        }
+        cuda_check(cudaMemset(ss.gdn_state, salt, sizes.gdn));
+        cuda_check(cudaMemset(ss.ple_hist, salt, sizes.ple));
+        cuda_check(cudaDeviceSynchronize());
+    };
+
+    fill_logical_range(0, base_toks, 0x2b);
+    std::vector<int32_t> ids((size_t) base_toks);
+    for (size_t i = 0; i < ids.size(); ++i) ids[i] = (int32_t) (i + 1);
+    std::vector<ConversationImageKey> images;
+    ConversationCheckpoint cp;
+    cp.ids.assign(ids.begin(), ids.begin() + 9);
+    check(ckpt_save(cp, ss, g, err), "shared_kv GPU checkpoint save");
+    std::vector<ConversationCheckpoint> checkpoints{cp};
+
+    SavedConversation snap_base;
+    const ConversationView base_view{ids, images, checkpoints, true};
+    check(snap_save(snap_base, base_view, ss, g, nullptr, err),
+          "shared_kv GPU fragmented cold snapshot save");
+    for (size_t j = 0; j < 2; ++j) {
+        uint64_t fp = 0;
+        check(conversation_kv_verify(snap_base.kv[j], layers[j], g, base_toks, true, fp, err),
+              "shared_kv GPU verify after cold fragmented save");
+    }
+
+    // Grow with partial-page boundary + fragmented pages, compare incremental vs fresh full save!
+    check(shared_kv_prepare_write(*scratch_bind, 0, 24, nullptr, err) &&
+          shared_kv_prepare_write(*bind, base_toks, grow_toks - base_toks, nullptr, err),
+          "shared_kv GPU fragmented growth alloc");
+    shared_kv_release_from(*scratch_bind, 0, nullptr);
+    fill_logical_range(base_toks, grow_toks, 0x74);
+    ids.resize((size_t) grow_toks);
+    for (size_t i = (size_t) base_toks; i < ids.size(); ++i) ids[i] = (int32_t) (i + 1);
+    const ConversationView grow_view{ids, images, checkpoints, true};
+
+    SavedConversation snap_full, snap_inc;
+    check(snap_save(snap_full, grow_view, ss, g, nullptr, err),
+          "shared_kv GPU full grown reference save");
+    ConversationKvReuse reuse;
+    reuse.kv = snap_base.kv;
+    reuse.captured_tokens = base_toks;
+    reuse.unchanged_tokens = base_toks;
+    size_t peak = 0, reused = 0;
+    check(conversation_snapshot_capture_bytes(reuse, grow_view, ss, g, nullptr, peak, err) &&
+          snap_save(snap_inc, grow_view, ss, g, nullptr, err, std::move(reuse), &reused),
+          "shared_kv GPU incremental grown save");
+    check(reused > 0 && snap_inc.bytes() <= peak && equal(snap_inc.kv[0], snap_full.kv[0]) &&
+          equal(snap_inc.kv[1], snap_full.kv[1]) && snap_inc.live.gdn == snap_full.live.gdn,
+          "shared_kv GPU incremental save is 0-ULP byte-identical to full save");
+
+    // Scramble arena physical pages completely, restore snap_inc, verify & round-trip save!
+    cuda_check(cudaMemset(arena->device_buf, 0xdd, (size_t) arena->device_bytes));
+    shared_kv_release_from(*bind, 0, nullptr);
+    check(shared_kv_prepare_write(*scratch_bind, 0, 44, nullptr, err), "shared_kv GPU pre-restore scramble");
+    check(conversation_snapshot_restore(snap_inc, ss, g, nullptr, err) == ConversationRestore::restored,
+          "shared_kv GPU fragmented restore");
+    shared_kv_release_from(*scratch_bind, 0, nullptr);
+    for (size_t j = 0; j < 2; ++j) {
+        uint64_t fp = 0;
+        check(conversation_kv_verify(snap_full.kv[j], layers[j], g, grow_toks, true, fp, err),
+              "shared_kv GPU verify after fragmented scatter restore");
+    }
+    SavedConversation snap_rt;
+    check(snap_save(snap_rt, grow_view, ss, g, nullptr, err) &&
+          equal(snap_rt.kv[0], snap_full.kv[0]) && equal(snap_rt.kv[1], snap_full.kv[1]),
+          "shared_kv GPU save -> fragmented scatter restore -> gather save round-trip exact");
+
+    if (!big_multichunk) {
+        check(conversation_snapshot_restore_prefix(snap_base, 9, ss, g, nullptr, err) == ConversationRestore::restored &&
+              conversation_checkpoint_restore(snap_base.checkpoints[0], ss, g, err),
+              "shared_kv GPU restore_prefix 9 tokens");
+        ConversationKv got9, want9;
+        check(conversation_kv_save(got9, layers[0], g, 9, true, err), "shared_kv GPU save borrowed 9-token prefix");
+        check(conversation_snapshot_restore(snap_base, ss, g, nullptr, err) == ConversationRestore::restored &&
+              conversation_checkpoint_restore(snap_base.checkpoints[0], ss, g, err) &&
+              conversation_kv_save(want9, layers[0], g, 9, true, err) && equal(got9, want9),
+              "shared_kv GPU restore_prefix equals full restore + rewind");
+    }
+
+    bind.reset();
+    scratch_bind.reset();
+    arena.reset();
+    for (void* p : dev_allocs) (void) cudaFree(p);
+}
 }
 
 int main() {
@@ -692,5 +887,7 @@ int main() {
     for (int fmt : {kKvF16,kKvInt8,kKvQ4}) for (int mode : {0,1}) for (int experts : {256,512})
         full_session(fmt,mode,experts);
     for (int experts : {256,512}) full_session(3,0,experts);
+    for (int fmt : {kKvF16, kKvInt8, kKvQ4, kKvHybrid}) shared_kv_gpu_session(fmt, false);
+    shared_kv_gpu_session(kKvF16, true);
     std::printf("conversation_snapshot_test: %d checks passed\n",checks);
 }

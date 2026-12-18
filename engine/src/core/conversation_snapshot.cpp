@@ -397,6 +397,303 @@ void parallel_host_memcpy(const std::vector<HostCopySpan>& spans) {
     }
     pool->run(chunks);
 }
+
+bool transfer_queued(void* dst, const void* src, size_t n, bool& queued_any, std::string& error) {
+    if (!n) return true;
+    if (!src || !dst) { error = "conversation snapshot: missing state buffer"; return false; }
+    const cudaError_t e = conversation_detail::copy_nonblocking(dst, src, n, /*queued=*/true);
+    if (e == cudaSuccess) {
+        queued_any = true;
+        return true;
+    }
+    error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e);
+    return false;
+}
+
+bool finish_queued(bool queued_any, std::string& error) {
+    if (!queued_any) return true;
+    cudaStream_t cs = nullptr;
+    cudaError_t e = conversation_detail::private_stream(cs);
+    if (e == cudaSuccess) e = cudaStreamSynchronize(cs);
+    core::progress_beat();
+    if (e == cudaSuccess) return true;
+    error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e);
+    return false;
+}
+
+bool validate_shared_kv_pages(const SharedKvBinding& b, int64_t start_page, int64_t n_pages, std::string& error) {
+    if (!b.arena) {
+        error = "shared_kv_pool: missing arena";
+        return false;
+    }
+    if (start_page < 0 || start_page > n_pages || n_pages > b.max_pages) {
+        error = "shared_kv_pool: logical page range out of bounds";
+        return false;
+    }
+    if (start_page < n_pages && b.host_page_table == nullptr) {
+        error = "shared_kv_pool: missing host_page_table";
+        return false;
+    }
+    const int64_t total_pages = b.arena->total_pages;
+    for (int64_t p = start_page; p < n_pages; ++p) {
+        const int32_t phys = b.host_page_table[p];
+        if (phys < 0 || phys >= total_pages) {
+            error = "shared_kv_pool: unmapped or out-of-range logical page " + std::to_string(p);
+            return false;
+        }
+    }
+    return true;
+}
+
+#if !defined(STRATA_GPU_METAL)
+constexpr size_t kSharedKvStageBytes = (size_t) 8 << 20;   // 8 MiB per ping-pong slot (16 MiB total per active GPU)
+
+struct SharedKvDeviceStage {
+    std::mutex mu;
+    int dev = -1;
+    bool ready = false;
+    uint8_t* d_buf[2] = {nullptr, nullptr};
+    uint8_t* h_buf[2] = {nullptr, nullptr};
+    cudaEvent_t done[2] = {nullptr, nullptr};
+
+    bool ensure(int target_dev) {
+        if (ready && dev == target_dev) return true;
+        reset();
+        dev = target_dev;
+        for (int k = 0; k < 2; ++k) {
+            if (cudaMalloc(reinterpret_cast<void**>(&d_buf[k]), kSharedKvStageBytes) != cudaSuccess ||
+                cudaMallocHost(reinterpret_cast<void**>(&h_buf[k]), kSharedKvStageBytes) != cudaSuccess ||
+                cudaEventCreateWithFlags(&done[k], cudaEventDisableTiming) != cudaSuccess) {
+                (void) cudaGetLastError();
+                reset();
+                return false;
+            }
+        }
+        ready = true;
+        return true;
+    }
+
+    void reset() {
+        for (int k = 0; k < 2; ++k) {
+            if (done[k]) { (void) cudaEventDestroy(done[k]); done[k] = nullptr; }
+            if (h_buf[k]) { (void) cudaFreeHost(h_buf[k]); h_buf[k] = nullptr; }
+            if (d_buf[k]) { (void) cudaFree(d_buf[k]); d_buf[k] = nullptr; }
+        }
+        ready = false;
+    }
+};
+
+struct SharedKvStagePool {
+    std::mutex mu;
+    std::vector<std::unique_ptr<SharedKvDeviceStage>> by_dev;
+
+    SharedKvDeviceStage* get(int dev) {
+        if (dev < 0 || dev > 64) return nullptr;
+        std::lock_guard<std::mutex> lk(mu);
+        if ((size_t) dev >= by_dev.size()) by_dev.resize((size_t) dev + 1);
+        if (!by_dev[(size_t) dev]) by_dev[(size_t) dev] = std::make_unique<SharedKvDeviceStage>();
+        return by_dev[(size_t) dev].get();
+    }
+};
+
+SharedKvStagePool& shared_kv_stage_pool() {
+    // Leaked intentionally on process exit like CopyHandlePool / HostCopyPool to avoid static CRT/CUDA teardown races.
+    static SharedKvStagePool* p = new SharedKvStagePool;
+    return *p;
+}
+#endif
+
+bool restore_shared_kv_layer(const QsaState& st, const std::array<const ConversationBuffer*, 5>& src,
+                             const std::array<size_t, 5>& sizes, void* pooled_dst, int64_t upto, int64_t n_pages,
+                             std::string& error) {
+    conversation_park_join();
+    SharedKvBinding& b = *st.shared_kv;
+    cudaStream_t cs = nullptr;
+    const cudaError_t se = conversation_detail::private_stream(cs);
+    if (se != cudaSuccess) {
+        error = std::string("conversation snapshot copy: ") + cudaGetErrorString(se);
+        return false;
+    }
+    if (st.shared_kv_layer_idx == 0) {
+        shared_kv_release_from(b, 0, (void*) cs);
+        if (upto > 0 && !shared_kv_prepare_write(b, 0, upto, (void*) cs, error)) return false;
+    }
+    if (!validate_shared_kv_pages(b, 0, n_pages, error)) return false;
+    bool need_any = sizes[4] > 0;
+    for (size_t i = 0; i < 4; ++i)
+        if (sizes[i] > 0) need_any = true;
+    if (!need_any) {
+        if (st.shared_kv_layer_idx == 0 && upto > 0) {
+            const cudaError_t ce = cudaStreamSynchronize(cs);
+            if (ce != cudaSuccess) {
+                error = std::string("conversation snapshot copy: ") + cudaGetErrorString(ce);
+                return false;
+            }
+        }
+        return true;
+    }
+
+#if !defined(STRATA_GPU_METAL)
+    const SharedKvArena& a = *b.arena;
+    bool page_fits = (b.dev_page_table != nullptr) && (conversation_detail::test_copy_fail_at() == 0);
+    for (int i = 0; i < a.n_arrays && i < 4; ++i)
+        if (a.array_page_bytes[i] > kSharedKvStageBytes) page_fits = false;
+    int dev = -1;
+    if (page_fits && cudaGetDevice(&dev) == cudaSuccess && dev == a.device) {
+        if (SharedKvDeviceStage* stg = shared_kv_stage_pool().get(dev)) {
+            std::unique_lock<std::mutex> lk(stg->mu, std::try_to_lock);
+            if (lk.owns_lock() && stg->ensure(dev)) {
+                struct Quiesce {
+                    cudaStream_t s = nullptr;
+                    bool active = false;
+                    ~Quiesce() {
+                        if (active && s) {
+                            (void) cudaStreamSynchronize(s);
+                            (void) cudaGetLastError();
+                        }
+                    }
+                } quiesce{cs, true};
+
+                bool in_flight[2] = {false, false};
+                int slot = 0;
+                auto wait_slot = [&](int k) -> bool {
+                    if (!in_flight[k]) return true;
+                    const cudaError_t ce = cudaEventSynchronize(stg->done[k]);
+                    in_flight[k] = false;
+                    if (ce != cudaSuccess) {
+                        error = std::string("conversation snapshot copy: ") + cudaGetErrorString(ce);
+                        return false;
+                    }
+                    return true;
+                };
+
+                for (size_t i = 0; i < 4; ++i) {
+                    if (sizes[i] == 0 || (int) i >= a.n_arrays) continue;
+                    const size_t pb = a.array_page_bytes[i];
+                    uint8_t* base = static_cast<uint8_t*>(a.layer_array_ptr(st.shared_kv_layer_idx, (int) i));
+                    if (pb == 0 || base == nullptr) continue;
+                    const int64_t max_chunk_pages = std::max<int64_t>(1, (int64_t) (kSharedKvStageBytes / pb));
+                    for (int64_t p = 0; p < n_pages;) {
+                        const int64_t chunk_pages = std::min(max_chunk_pages, n_pages - p);
+                        const size_t chunk_bytes = (size_t) chunk_pages * pb;
+                        const size_t logical_off = (size_t) p * pb;
+                        if (!wait_slot(slot)) return false;
+                        uint8_t* hdst = stg->h_buf[slot];
+                        if (!src[i]->visit(logical_off, chunk_bytes, [&](const uint8_t* sp, size_t n, size_t at) {
+                                std::memcpy(hdst + (at - logical_off), sp, n);
+                                return true;
+                            })) {
+                            error = "conversation snapshot: source K/V payload out of range";
+                            return false;
+                        }
+                        const int32_t phys0 = b.host_page_table[p];
+                        bool single_run = true;
+                        for (int64_t q = 1; q < chunk_pages; ++q) {
+                            if (b.host_page_table[p + q] != phys0 + (int32_t) q) {
+                                single_run = false;
+                                break;
+                            }
+                        }
+                        if (single_run) {
+                            const cudaError_t ce = cudaMemcpyAsync(base + (size_t) phys0 * pb, hdst, chunk_bytes,
+                                                                   cudaMemcpyHostToDevice, cs);
+                            if (ce != cudaSuccess) {
+                                error = std::string("conversation snapshot copy: ") + cudaGetErrorString(ce);
+                                return false;
+                            }
+                        } else {
+                            const cudaError_t ce = cudaMemcpyAsync(stg->d_buf[slot], hdst, chunk_bytes,
+                                                                   cudaMemcpyHostToDevice, cs);
+                            if (ce != cudaSuccess) {
+                                error = std::string("conversation snapshot copy: ") + cudaGetErrorString(ce);
+                                return false;
+                            }
+                            strata::kernels::kv_shared_scatter_pages(base, stg->d_buf[slot], b.dev_page_table, p,
+                                                                     chunk_pages, a.total_pages, pb, cs);
+                            const cudaError_t ke = cudaGetLastError();
+                            if (ke != cudaSuccess) {
+                                error = std::string("conversation snapshot page scatter: ") + cudaGetErrorString(ke);
+                                return false;
+                            }
+                        }
+                        const cudaError_t ee = cudaEventRecord(stg->done[slot], cs);
+                        if (ee != cudaSuccess) {
+                            error = std::string("conversation snapshot copy: ") + cudaGetErrorString(ee);
+                            return false;
+                        }
+                        in_flight[slot] = true;
+                        core::progress_beat();
+                        slot ^= 1;
+                        p += chunk_pages;
+                    }
+                }
+
+                if (sizes[4] > 0) {
+                    if (!pooled_dst) {
+                        error = "conversation snapshot: missing target state buffer";
+                        return false;
+                    }
+                    auto* pdst = static_cast<uint8_t*>(pooled_dst);
+                    for (size_t off = 0; off < sizes[4];) {
+                        const size_t chunk_bytes = std::min(kSharedKvStageBytes, sizes[4] - off);
+                        if (!wait_slot(slot)) return false;
+                        uint8_t* hdst = stg->h_buf[slot];
+                        if (!src[4]->visit(off, chunk_bytes, [&](const uint8_t* sp, size_t n, size_t at) {
+                                std::memcpy(hdst + (at - off), sp, n);
+                                return true;
+                            })) {
+                            error = "conversation snapshot: source index payload out of range";
+                            return false;
+                        }
+                        const cudaError_t ce = cudaMemcpyAsync(pdst + off, hdst, chunk_bytes,
+                                                               cudaMemcpyHostToDevice, cs);
+                        if (ce != cudaSuccess) {
+                            error = std::string("conversation snapshot copy: ") + cudaGetErrorString(ce);
+                            return false;
+                        }
+                        const cudaError_t ee = cudaEventRecord(stg->done[slot], cs);
+                        if (ee != cudaSuccess) {
+                            error = std::string("conversation snapshot copy: ") + cudaGetErrorString(ee);
+                            return false;
+                        }
+                        in_flight[slot] = true;
+                        core::progress_beat();
+                        slot ^= 1;
+                        off += chunk_bytes;
+                    }
+                }
+
+                const cudaError_t fe = cudaStreamSynchronize(cs);
+                quiesce.active = false;
+                if (fe != cudaSuccess) {
+                    error = std::string("conversation snapshot copy: ") + cudaGetErrorString(fe);
+                    return false;
+                }
+                return true;
+            }
+        }
+    } else {
+        (void) cudaGetLastError();
+    }
+#endif
+
+    bool queued_any = (st.shared_kv_layer_idx == 0 && upto > 0);
+    for (size_t i = 0; i < 4; ++i) {
+        if (sizes[i] == 0) continue;
+        if (!shared_kv_restore_layer_array(b, st.shared_kv_layer_idx, (int) i, 0, n_pages,
+                [&](size_t logical_off, void* dev_dst, size_t bytes) {
+                    return src[i]->visit(logical_off, bytes, [&](const uint8_t* p, size_t n, size_t at) {
+                        return transfer_queued(static_cast<uint8_t*>(dev_dst) + (at - logical_off), p, n,
+                                               queued_any, error);
+                    });
+                }, error)) return false;
+    }
+    if (sizes[4] > 0 && !src[4]->visit(0, sizes[4], [&](const uint8_t* p, size_t n, size_t at) {
+            return transfer_queued(pooled_dst ? static_cast<uint8_t*>(pooled_dst) + at : nullptr, p, n,
+                                   queued_any, error);
+        })) return false;
+    return finish_queued(queued_any, error);
+}
 } // namespace
 
 bool conversation_kv_capture_bytes(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
@@ -433,6 +730,219 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         return false;
     }
     const int64_t whole_cells = (unchanged_tokens / l.page_size) * l.page_size;
+    if (unchanged_tokens > 0 &&
+        (image.format != l.format || image.heads != g.n_head_kv || image.head_dim != g.head_dim ||
+         image.page_size != l.page_size || (index && image.idx_dim != g.idx_key_dim))) {
+        error = "conversation snapshot: incompatible K/V geometry";
+        return false;
+    }
+    const auto src = pools(st);
+    const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
+    const std::array<ConversationBuffer*,5> dst = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
+    if (st.shared_kv) {
+        std::array<size_t, 5> keeps{};
+        for (size_t i = 0; i < dst.size(); ++i) {
+            keeps[i] = i == 4
+                ? (index ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0)
+                : l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
+            if (keeps[i] > dst[i]->size()) {
+                error = "conversation snapshot: missing reusable prefix";
+                return false;
+            }
+        }
+        if (sizes[4] > keeps[4] && !src[4]) {
+            error = "conversation snapshot: missing state buffer";
+            return false;
+        }
+        const int64_t start_page = whole_cells / l.page_size;
+        const int64_t n_pages = l.cells / l.page_size;
+        if (!validate_shared_kv_pages(*st.shared_kv, start_page, n_pages, error)) return false;
+
+        image.format = l.format;
+        image.cells = l.cells;
+        image.heads = g.n_head_kv;
+        image.head_dim = g.head_dim;
+        image.page_size = l.page_size;
+        image.pooled_rows = l.pooled_rows;
+        image.idx_dim = g.idx_key_dim;
+        image.dev_tag = 0;
+
+        const bool trace = park_trace_on();
+        auto tick = [trace] { return trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}; };
+        const auto tr0 = tick();
+        const long rf0 = trace ? conversation_trace::thread_minflt() : 0;
+        bool need_any = false;
+        for (size_t i = 0; i < dst.size(); ++i) {
+            dst[i]->resize_for_overwrite(sizes[i]);
+            if (sizes[i] > keeps[i]) need_any = true;
+        }
+        const auto tr1 = tick();
+        if (trace) {
+            kv_save_trace().resize += std::chrono::duration<double, std::milli>(tr1 - tr0).count();
+            kv_save_trace().resize_faults += conversation_trace::thread_minflt() - rf0;
+        }
+        auto finish_reused = [&] {
+            if (trace)
+                kv_save_trace().copy += std::chrono::duration<double, std::milli>(tick() - tr1).count();
+            if (reused_bytes)
+                for (size_t k : keeps) *reused_bytes += k;
+            return true;
+        };
+        if (!need_any) return finish_reused();
+
+#if !defined(STRATA_GPU_METAL)
+        const SharedKvBinding& b = *st.shared_kv;
+        const SharedKvArena& a = *b.arena;
+        bool page_fits = (b.dev_page_table != nullptr) && (conversation_detail::test_copy_fail_at() == 0);
+        for (int i = 0; i < a.n_arrays && i < 4; ++i)
+            if (a.array_page_bytes[i] > kSharedKvStageBytes) page_fits = false;
+        int dev = -1;
+        cudaStream_t cs = nullptr;
+        if (page_fits && cudaGetDevice(&dev) == cudaSuccess && dev == a.device &&
+            conversation_detail::private_stream(cs) == cudaSuccess) {
+            if (SharedKvDeviceStage* stg = shared_kv_stage_pool().get(dev)) {
+                std::unique_lock<std::mutex> lk(stg->mu, std::try_to_lock);
+                if (lk.owns_lock() && stg->ensure(dev)) {
+                    struct Quiesce {
+                        cudaStream_t s = nullptr;
+                        bool active = false;
+                        ~Quiesce() {
+                            if (active && s) {
+                                (void) cudaStreamSynchronize(s);
+                                (void) cudaGetLastError();
+                            }
+                        }
+                    } quiesce{cs, true};
+
+                    struct HeldD2H {
+                        ConversationBuffer* buf = nullptr;
+                        size_t offset = 0;
+                        size_t bytes = 0;
+                    };
+                    HeldD2H held[2] = {};
+                    int slot = 0;
+                    auto drain_slot = [&](int k) -> bool {
+                        if (held[k].bytes == 0) return true;
+                        const cudaError_t ce = cudaEventSynchronize(stg->done[k]);
+                        if (ce != cudaSuccess) {
+                            error = std::string("conversation snapshot copy: ") + cudaGetErrorString(ce);
+                            return false;
+                        }
+                        const uint8_t* hsrc = stg->h_buf[k];
+                        const size_t base_off = held[k].offset;
+                        const bool ok = held[k].buf->visit(base_off, held[k].bytes, [&](uint8_t* p, size_t n, size_t at) {
+                            std::memcpy(p, hsrc + (at - base_off), n);
+                            return true;
+                        });
+                        held[k] = {};
+                        core::progress_beat();
+                        if (!ok) {
+                            error = "conversation snapshot: destination K/V buffer out of range";
+                            return false;
+                        }
+                        return true;
+                    };
+
+                    for (size_t i = 0; i < 4; ++i) {
+                        if (sizes[i] <= keeps[i] || (int) i >= a.n_arrays) continue;
+                        const size_t pb = a.array_page_bytes[i];
+                        const auto* base = static_cast<const uint8_t*>(a.layer_array_ptr(st.shared_kv_layer_idx, (int) i));
+                        if (pb == 0 || base == nullptr) continue;
+                        const int64_t max_chunk_pages = std::max<int64_t>(1, (int64_t) (kSharedKvStageBytes / pb));
+                        for (int64_t p = start_page; p < n_pages;) {
+                            const int64_t chunk_pages = std::min(max_chunk_pages, n_pages - p);
+                            const size_t chunk_bytes = (size_t) chunk_pages * pb;
+                            if (!drain_slot(slot)) return false;
+                            const int32_t phys0 = b.host_page_table[p];
+                            bool single_run = true;
+                            for (int64_t q = 1; q < chunk_pages; ++q) {
+                                if (b.host_page_table[p + q] != phys0 + (int32_t) q) {
+                                    single_run = false;
+                                    break;
+                                }
+                            }
+                            if (single_run) {
+                                const cudaError_t ce = cudaMemcpyAsync(stg->h_buf[slot], base + (size_t) phys0 * pb,
+                                                                       chunk_bytes, cudaMemcpyDeviceToHost, cs);
+                                if (ce != cudaSuccess) {
+                                    error = std::string("conversation snapshot copy: ") + cudaGetErrorString(ce);
+                                    return false;
+                                }
+                            } else {
+                                strata::kernels::kv_shared_gather_pages(stg->d_buf[slot], base, b.dev_page_table, p,
+                                                                        chunk_pages, a.total_pages, pb, cs);
+                                const cudaError_t ke = cudaGetLastError();
+                                if (ke != cudaSuccess) {
+                                    error = std::string("conversation snapshot page gather: ") + cudaGetErrorString(ke);
+                                    return false;
+                                }
+                                const cudaError_t ce = cudaMemcpyAsync(stg->h_buf[slot], stg->d_buf[slot], chunk_bytes,
+                                                                       cudaMemcpyDeviceToHost, cs);
+                                if (ce != cudaSuccess) {
+                                    error = std::string("conversation snapshot copy: ") + cudaGetErrorString(ce);
+                                    return false;
+                                }
+                            }
+                            const cudaError_t ee = cudaEventRecord(stg->done[slot], cs);
+                            if (ee != cudaSuccess) {
+                                error = std::string("conversation snapshot copy: ") + cudaGetErrorString(ee);
+                                return false;
+                            }
+                            held[slot] = {dst[i], (size_t) p * pb, chunk_bytes};
+                            slot ^= 1;
+                            p += chunk_pages;
+                        }
+                    }
+
+                    if (sizes[4] > keeps[4]) {
+                        const auto* psrc = static_cast<const uint8_t*>(src[4]);
+                        for (size_t off = keeps[4]; off < sizes[4];) {
+                            const size_t chunk_bytes = std::min(kSharedKvStageBytes, sizes[4] - off);
+                            if (!drain_slot(slot)) return false;
+                            const cudaError_t ce = cudaMemcpyAsync(stg->h_buf[slot], psrc + off, chunk_bytes,
+                                                                   cudaMemcpyDeviceToHost, cs);
+                            if (ce != cudaSuccess) {
+                                error = std::string("conversation snapshot copy: ") + cudaGetErrorString(ce);
+                                return false;
+                            }
+                            const cudaError_t ee = cudaEventRecord(stg->done[slot], cs);
+                            if (ee != cudaSuccess) {
+                                error = std::string("conversation snapshot copy: ") + cudaGetErrorString(ee);
+                                return false;
+                            }
+                            held[slot] = {dst[4], off, chunk_bytes};
+                            slot ^= 1;
+                            off += chunk_bytes;
+                        }
+                    }
+
+                    if (!drain_slot(slot) || !drain_slot(slot ^ 1)) return false;
+                    quiesce.active = false;
+                    return finish_reused();
+                }
+            }
+        } else {
+            (void) cudaGetLastError();
+        }
+#endif
+
+        bool queued_any = false;
+        for (size_t i = 0; i < 4; ++i) {
+            if (sizes[i] <= keeps[i]) continue;
+            if (!shared_kv_save_layer_array(*st.shared_kv, st.shared_kv_layer_idx, (int) i, start_page, n_pages,
+                    [&](size_t logical_off, const void* dev_src, size_t bytes) {
+                        return dst[i]->visit(logical_off, bytes, [&](uint8_t* p, size_t n, size_t at) {
+                            return transfer_queued(p, static_cast<const uint8_t*>(dev_src) + (at - logical_off),
+                                                   n, queued_any, error);
+                        });
+                    }, error)) return false;
+        }
+        if (sizes[4] > keeps[4] && !dst[4]->visit(keeps[4], sizes[4] - keeps[4], [&](uint8_t* p, size_t n, size_t at) {
+                return transfer_queued(p, static_cast<const uint8_t*>(src[4]) + at, n, queued_any, error);
+            })) return false;
+        if (!finish_queued(queued_any, error)) return false;
+        return finish_reused();
+    }
     image.format = l.format;
     image.cells = l.cells;
     image.heads = g.n_head_kv;
@@ -440,28 +950,6 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     image.page_size = l.page_size;
     image.pooled_rows = l.pooled_rows;
     image.idx_dim = g.idx_key_dim;
-    const auto src = pools(st);
-    const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
-    const std::array<ConversationBuffer*,5> dst = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
-    if (st.shared_kv) {
-        image.dev_tag = 0;
-        const int64_t n_pages = l.cells / l.page_size;
-        for (size_t i = 0; i < 4; ++i) {
-            dst[i]->resize(sizes[i]);
-            if (sizes[i] == 0) continue;
-            if (!shared_kv_save_layer_array(*st.shared_kv, st.shared_kv_layer_idx, (int) i, n_pages,
-                    [&](size_t logical_off, const void* dev_src, size_t bytes) {
-                        return dst[i]->visit(logical_off, bytes, [&](uint8_t* p, size_t n, size_t at) {
-                            return transfer(p, static_cast<const uint8_t*>(dev_src) + (at - logical_off), n, error);
-                        });
-                    }, error)) return false;
-        }
-        dst[4]->resize(sizes[4]);
-        if (sizes[4] > 0 && !dst[4]->visit(0, sizes[4], [&](uint8_t* p, size_t n, size_t at) {
-                return transfer(p, static_cast<const uint8_t*>(src[4]) + at, n, error);
-            })) return false;
-        return true;
-    }
     // STRATA_PARK_VRAM_MIB: this layer's parts go into the park's slot under a fresh tag (0: no slot this park)
     image.dev_tag = park_async().slot != nullptr ? vram_kv().next_tag++ : 0;
     const bool fast_host = park_host_memcpy_on() && st.kv_mode != 0;
@@ -715,29 +1203,12 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
     const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     const auto dst = pools(st);
-    if (st.shared_kv) {
-        conversation_park_join();
-        if (st.shared_kv_layer_idx == 0) {
-            shared_kv_release_from(*st.shared_kv, 0, nullptr);
-            if (upto > 0 && !shared_kv_prepare_write(*st.shared_kv, 0, upto, nullptr, error)) return false;
-        }
-        const int64_t n_pages = (upto + image.page_size - 1) / image.page_size;
-        for (size_t i = 0; i < 4; ++i) {
-            if (src[i]->size() == 0) continue;
-            if (!shared_kv_restore_layer_array(*st.shared_kv, st.shared_kv_layer_idx, (int) i, n_pages,
-                    [&](size_t logical_off, void* dev_dst, size_t bytes) {
-                        return src[i]->visit(logical_off, bytes, [&](const uint8_t* p, size_t n, size_t at) {
-                            return transfer(static_cast<uint8_t*>(dev_dst) + (at - logical_off), p, n, error);
-                        });
-                    }, error)) return false;
-        }
-        if (src[4]->size() > 0 && !src[4]->visit(0, src[4]->size(), [&](const uint8_t* p, size_t n, size_t at) {
-                return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
-            })) return false;
-        return true;
-    }
     std::array<size_t,5> sizes{}, off{};
     for (size_t i = 0; i < src.size(); ++i) sizes[i] = src[i]->size();
+    if (st.shared_kv) {
+        const int64_t n_pages = (upto + image.page_size - 1) / image.page_size;
+        return restore_shared_kv_layer(st, src, sizes, dst[4], upto, n_pages, error);
+    }
     if (slot != nullptr && !vram_kv_locate(*slot, image.dev_tag, sizes, off)) { slot = nullptr; conversation_park_join(); }
     if (slot != nullptr) {
         for (size_t i = 0; i < src.size(); ++i)
@@ -783,25 +1254,8 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
         if (sizes[i] > src[i]->size()) { error = "conversation snapshot: prefix beyond the K/V payload"; return false; }
     const auto dst = pools(st);
     if (st.shared_kv) {
-        conversation_park_join();
-        if (st.shared_kv_layer_idx == 0) {
-            shared_kv_release_from(*st.shared_kv, 0, nullptr);
-            if (upto > 0 && !shared_kv_prepare_write(*st.shared_kv, 0, upto, nullptr, error)) return false;
-        }
         const int64_t n_pages = l.cells / l.page_size;
-        for (size_t i = 0; i < 4; ++i) {
-            if (sizes[i] == 0) continue;
-            if (!shared_kv_restore_layer_array(*st.shared_kv, st.shared_kv_layer_idx, (int) i, n_pages,
-                    [&](size_t logical_off, void* dev_dst, size_t bytes) {
-                        return src[i]->visit(logical_off, bytes, [&](const uint8_t* p, size_t n, size_t at) {
-                            return transfer(static_cast<uint8_t*>(dev_dst) + (at - logical_off), p, n, error);
-                        });
-                    }, error)) return false;
-        }
-        if (sizes[4] > 0 && !src[4]->visit(0, sizes[4], [&](const uint8_t* p, size_t n, size_t at) {
-                return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
-            })) return false;
-        return true;
+        return restore_shared_kv_layer(st, src, sizes, dst[4], upto, n_pages, error);
     }
     // STRATA_PARK_VRAM_MIB: the prefix is the leading bytes of each part in the slot too
     std::array<size_t,5> off{};
@@ -1093,10 +1547,54 @@ bool conversation_kv_source(SessionKvSource& out, const QsaState& st, const Mode
     const auto src = pools(st);
     const auto sizes = s.sizes;
     auto why = std::make_shared<std::string>();
-    s.read = [src, sizes, why](size_t part, size_t offset, void* dst, size_t n) {
-        if (part >= 5 || offset > sizes[part] || n > sizes[part] - offset) { *why = "K/V read out of range"; return false; }
-        return transfer(dst, src[part] ? static_cast<const uint8_t*>(src[part]) + offset : nullptr, n, *why);
-    };
+    if (st.shared_kv) {
+        const auto bind = st.shared_kv;
+        const int64_t local_layer = st.shared_kv_layer_idx;
+        const void* pooled_src = src[4];
+        s.read = [bind, local_layer, pooled_src, sizes, why](size_t part, size_t offset, void* dst, size_t n) {
+            if (part >= 5 || offset > sizes[part] || n > sizes[part] - offset) { *why = "K/V read out of range"; return false; }
+            if (n == 0) return true;
+            if (part == 4)
+                return transfer(dst, pooled_src ? static_cast<const uint8_t*>(pooled_src) + offset : nullptr, n, *why);
+            if (!bind->arena || !bind->host_page_table || (int) part >= bind->arena->n_arrays) {
+                *why = "shared_kv_pool: missing arena or page_table";
+                return false;
+            }
+            const size_t pb = bind->arena->array_page_bytes[part];
+            const auto* base = static_cast<const uint8_t*>(bind->arena->layer_array_ptr(local_layer, (int) part));
+            if (pb == 0 || !base) { *why = "shared_kv_pool: missing layer array"; return false; }
+            auto* outp = static_cast<uint8_t*>(dst);
+            size_t done = 0;
+            while (done < n) {
+                const size_t cur = offset + done;
+                const int64_t p0 = (int64_t) (cur / pb);
+                const size_t in_page = cur % pb;
+                if (p0 < 0 || p0 >= bind->max_pages || bind->host_page_table[p0] < 0 ||
+                    bind->host_page_table[p0] >= bind->arena->total_pages) {
+                    *why = "shared_kv_pool: unmapped page in disk source read";
+                    return false;
+                }
+                const int32_t phys0 = bind->host_page_table[p0];
+                size_t chunk = std::min(n - done, pb - in_page);
+                int64_t run = 1;
+                if (in_page == 0) {
+                    while (chunk < n - done && p0 + run < bind->max_pages &&
+                           bind->host_page_table[p0 + run] == phys0 + (int32_t) run) {
+                        chunk += std::min(n - done - chunk, pb);
+                        ++run;
+                    }
+                }
+                if (!transfer(outp + done, base + (size_t) phys0 * pb + in_page, chunk, *why)) return false;
+                done += chunk;
+            }
+            return true;
+        };
+    } else {
+        s.read = [src, sizes, why](size_t part, size_t offset, void* dst, size_t n) {
+            if (part >= 5 || offset > sizes[part] || n > sizes[part] - offset) { *why = "K/V read out of range"; return false; }
+            return transfer(dst, src[part] ? static_cast<const uint8_t*>(src[part]) + offset : nullptr, n, *why);
+        };
+    }
     s.error = [why] { return *why; };
     out = std::move(s);
     return true;
@@ -1123,6 +1621,23 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
     };
     const std::array<const ConversationBuffer*, 5> saved = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     const auto authoritative = pools(st);
+    if (st.shared_kv) {
+        const int64_t n_pages = image.cells / image.page_size;
+        for (size_t i = 0; i < 4; ++i) {
+            if (saved[i]->empty()) continue;
+            if (!shared_kv_save_layer_array(*st.shared_kv, st.shared_kv_layer_idx, (int) i, 0, n_pages,
+                    [&](size_t logical_off, const void* dev_src, size_t bytes) {
+                        return saved[i]->visit(logical_off, bytes, [&](const uint8_t* p, size_t n, size_t at) {
+                            return compare(static_cast<const uint8_t*>(dev_src) + (at - logical_off), p, n, true);
+                        });
+                    }, error)) return false;
+        }
+        if (!saved[4]->visit(0, saved[4]->size(), [&](const uint8_t* p, size_t n, size_t at) {
+                return compare(static_cast<const uint8_t*>(authoritative[4]) + at, p, n, true);
+            })) return false;
+        fingerprint = hash;
+        return true;
+    }
     for (size_t i = 0; i < saved.size(); ++i)
         if (!saved[i]->visit(0, saved[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
                 return compare(static_cast<const uint8_t*>(authoritative[i]) + at, p, n, true);
