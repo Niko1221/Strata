@@ -468,6 +468,7 @@ struct Engine {
         sc += 8.0 * 12288 * 4 + (double)NEXP * 24 + (double)Tmax * TOPK * 4;
         sc += wsc_elems * (Tmax > 8 ? 2 : 0);
         sc += (double)Tmax * emb_rb;                  // device copy of the raw embedding rows
+        sc += 64.0 * 1048576.0;                       // allocator slack / per-context buffers that grow with --ctx (measured +45..+105 MiB over 4K..256K)
         const double e_total = (double)pack.sec_len[4];
         p.ctx_gib = ctx_overhead / GIB;
         p.trunk = trunk / GIB;
