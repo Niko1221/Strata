@@ -157,7 +157,7 @@ if(process.platform==='win32') {
  const speechVersion=spawnSync(join(speech,'speech.exe'),['--version'],{encoding:'utf8',timeout:15000,windowsHide:true,env:{...process.env,PATH:join(process.env.SystemRoot??'C:/Windows','System32')}});
  if(speechVersion.status!==0 || !(speechVersion.stdout+speechVersion.stderr).includes('speech.cpp '+source.version))throw new Error('Speech version check failed');
  const search=join(harness,'rustxng'),searchSource=json(join(search,'SOURCE.json'));
- if(searchSource.version!==RUSTXNG_VERSION || searchSource.profile!=='full' || searchSource.sourceCommit!=='86d190c3d956c2b5ab81e5633f5ef0bb1716af40' || sha256(join(search,'rustxng.exe'))!==RUSTXNG_SHA256)throw new Error('Stage the pinned RustXNG Full distribution');
+ if(searchSource.version!==RUSTXNG_VERSION || searchSource.profile!=='full' || searchSource.sourceCommit!=='883a3c6e7d8c4286de65f249738b3e821ff3d5fb' || sha256(join(search,'rustxng.exe'))!==RUSTXNG_SHA256)throw new Error('Stage the pinned RustXNG Full distribution');
  for(const name of ['LICENSE','NOTICE','corresponding-source.tar.gz'])if(!searchSource.files?.[name] || sha256(join(search,name))!==searchSource.files[name].sha256)throw new Error('RustXNG source or attribution changed: '+name);
  const node=join(resources,'node/node.exe');
  if(sha256(join(resources,'node/LICENSE'))!=='ed34dd8e3f0a78dbaf00d0444ce8e285b015b765379c2e17880455f70370f8e9')throw new Error('Stage the official Node 24.22.3 licence');
