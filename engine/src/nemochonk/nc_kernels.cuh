@@ -52,7 +52,7 @@ void nc_layernorm_bf16(const __nv_bfloat16* in, const __nv_bfloat16* w,
                        uint8_t* out_act_q8 = nullptr);
 
 void nc_clamped_relu2_inplace(__nv_bfloat16* x, int64_t n, float clamp_scale, cudaStream_t stream,
-                              uint8_t* out_act_q8 = nullptr);
+                              uint8_t* out_act_q8 = nullptr, int K_per_tok = 0);
 
 void nc_add_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b,
                  __nv_bfloat16* out, int64_t n, cudaStream_t stream);

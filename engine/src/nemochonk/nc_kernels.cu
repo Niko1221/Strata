@@ -504,7 +504,7 @@ __global__ void k_layernorm_bf16(const __nv_bfloat16* __restrict__ in,
                                  const __nv_bfloat16* __restrict__ b,
                                  __nv_bfloat16* __restrict__ out,
                                  int H, float eps,
-                                 uint8_t* __restrict__ out_act_q8, size_t dsz) {
+                                 uint8_t* __restrict__ out_act_q8, size_t cs, size_t dsz) {
     int t = blockIdx.x;
     int tid = threadIdx.x;
     __shared__ float s_sum[8];
@@ -540,8 +540,8 @@ __global__ void k_layernorm_bf16(const __nv_bfloat16* __restrict__ in,
         float y = fmaf(x, nc_bf16_to_f32_dev(w[h]), nc_bf16_to_f32_dev(b[h]));
         __nv_bfloat16 ob = nc_f32_to_bf16_dev(y);
         dst[h] = ob;
-        if (out_act_q8 != nullptr && t == 0) {
-            d_store_q8_block_32x1(nc_bf16_to_f32_dev(ob), h >> 5, h & 31, out_act_q8, H, dsz);
+        if (out_act_q8 != nullptr) {
+            d_store_q8_block_32x1(nc_bf16_to_f32_dev(ob), h >> 5, h & 31, out_act_q8 + (size_t)t * cs, H, dsz);
         }
     }
 }
@@ -550,30 +550,37 @@ void nc_layernorm_bf16(const __nv_bfloat16* in, const __nv_bfloat16* w,
                        const __nv_bfloat16* b, __nv_bfloat16* out,
                        int T, int H, float eps, cudaStream_t stream,
                        uint8_t* out_act_q8) {
-    const bool fuse_q8 = (out_act_q8 != nullptr && T == 1 && (H & 31) == 0);
+    const bool fuse_q8 = (out_act_q8 != nullptr && T <= 6 && (H & 31) == 0);
     k_layernorm_bf16<<<T, 256, 0, stream>>>(
-        in, w, b, out, H, eps, fuse_q8 ? out_act_q8 : nullptr, fuse_q8 ? nc_act_img_dsz(H) : 0);
+        in, w, b, out, H, eps, fuse_q8 ? out_act_q8 : nullptr,
+        fuse_q8 ? nc_act_img_col_bytes(H) : 0, fuse_q8 ? nc_act_img_dsz(H) : 0);
 }
 
 __global__ void k_clamped_relu2_inplace(__nv_bfloat16* __restrict__ x, int64_t n,
                                         float clamp_scale, float inv_clamp,
-                                        uint8_t* __restrict__ out_act_q8, size_t dsz) {
+                                        uint8_t* __restrict__ out_act_q8,
+                                        int K_per_tok, size_t cs, size_t dsz) {
     int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     float v = nc_bf16_to_f32_dev(x[i]);
     __nv_bfloat16 ob = nc_f32_to_bf16_dev(d_clamped_relu2_fp32(v, clamp_scale, inv_clamp));
     x[i] = ob;
     if (out_act_q8 != nullptr) {
-        d_store_q8_block_32x1(nc_bf16_to_f32_dev(ob), (int)(i >> 5), (int)(i & 31), out_act_q8, (int)n, dsz);
+        const int row = (int)(i / K_per_tok);
+        const int col = (int)(i % K_per_tok);
+        d_store_q8_block_32x1(nc_bf16_to_f32_dev(ob), col >> 5, col & 31,
+                              out_act_q8 + (size_t)row * cs, K_per_tok, dsz);
     }
 }
 
 void nc_clamped_relu2_inplace(__nv_bfloat16* x, int64_t n, float clamp_scale, cudaStream_t stream,
-                              uint8_t* out_act_q8) {
-    const bool fuse_q8 = (out_act_q8 != nullptr && (n & 31) == 0);
+                              uint8_t* out_act_q8, int K_per_tok) {
+    const int K = (K_per_tok > 0) ? K_per_tok : (int)n;
+    const bool fuse_q8 = (out_act_q8 != nullptr && K > 0 && (K & 31) == 0 && (n % K) == 0 && (n / K) <= 6);
     k_clamped_relu2_inplace<<<(int)((n + 255) / 256), 256, 0, stream>>>(
         x, n, clamp_scale, 1.0f / clamp_scale,
-        fuse_q8 ? out_act_q8 : nullptr, fuse_q8 ? nc_act_img_dsz((int)n) : 0);
+        fuse_q8 ? out_act_q8 : nullptr, K,
+        fuse_q8 ? nc_act_img_col_bytes(K) : 0, fuse_q8 ? nc_act_img_dsz(K) : 0);
 }
 
 __global__ void k_add_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* out, int64_t n) {
@@ -1448,8 +1455,9 @@ __global__ void k_gdp_o_norm_gated(const __nv_bfloat16* __restrict__ x,
                                    const __nv_bfloat16* __restrict__ w,
                                    __nv_bfloat16* __restrict__ out,
                                    int n_heads, int dv, float eps,
-                                   uint8_t* __restrict__ out_act_q8, int K_tot, size_t dsz) {
+                                   uint8_t* __restrict__ out_act_q8, int K_tot, size_t cs, size_t dsz) {
     int th  = blockIdx.x;
+    int t   = th / n_heads;
     int h   = th % n_heads;
     int tid = threadIdx.x; // 0..63
 
@@ -1463,8 +1471,10 @@ __global__ void k_gdp_o_norm_gated(const __nv_bfloat16* __restrict__ x,
     float wt = nc_bf16_to_f32_dev(w[(int64_t)h * dv + tid]);
     __nv_bfloat16 ob = nc_f32_to_bf16_dev(g * inv_rms * wt);
     out[idx] = ob;
-    if (out_act_q8 != nullptr && th < n_heads) {
-        d_store_q8_block_32x1(nc_bf16_to_f32_dev(ob), (int)(idx >> 5), tid & 31, out_act_q8, K_tot, dsz);
+    if (out_act_q8 != nullptr) {
+        const int col = h * dv + tid;
+        d_store_q8_block_32x1(nc_bf16_to_f32_dev(ob), col >> 5, tid & 31,
+                              out_act_q8 + (size_t)t * cs, K_tot, dsz);
     }
 }
 
@@ -1473,10 +1483,11 @@ void nc_gdp_o_norm_gated(const __nv_bfloat16* x, const __nv_bfloat16* z,
                          int T, int n_heads, int head_v_dim, float eps, cudaStream_t stream,
                          uint8_t* out_act_q8) {
     const int K_tot = n_heads * head_v_dim;
-    const bool fuse_q8 = (out_act_q8 != nullptr && T == 1 && (head_v_dim & 31) == 0);
+    const bool fuse_q8 = (out_act_q8 != nullptr && T <= 6 && (head_v_dim & 31) == 0);
     k_gdp_o_norm_gated<<<T * n_heads, head_v_dim, 0, stream>>>(
         x, z, w, out, n_heads, head_v_dim, eps,
-        fuse_q8 ? out_act_q8 : nullptr, K_tot, fuse_q8 ? nc_act_img_dsz(K_tot) : 0);
+        fuse_q8 ? out_act_q8 : nullptr, K_tot,
+        fuse_q8 ? nc_act_img_col_bytes(K_tot) : 0, fuse_q8 ? nc_act_img_dsz(K_tot) : 0);
 }
 
 // ============================================================================
