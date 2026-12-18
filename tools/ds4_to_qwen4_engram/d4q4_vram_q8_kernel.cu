@@ -2,6 +2,7 @@
 // 1. Real 194.56 GiB DS41214 Q8_0 shard3 -> 512 MiB VRAM Resident Q8_0 Cache
 // 2. Fused CUDA 13.5 Q8_0 Gather + Register Dequantization -> BF16/FP32 Tensor Core cuBLAS Ridge Projection
 // 3. Integrated C++20 Online Residual-L1 Overlay + Hakua-Memory Contradiction/False-Belief Gate
+#include "d4q4_gguf_reader.hpp"
 #include "d4q4_online_residual.hpp"
 
 #include <cublas_v2.h>
@@ -111,6 +112,18 @@ void cpu_dequant_q8_row(const uint8_t* row_ptr, float* out256) {
 
 } // namespace
 
+__global__ void add_bias_bf16_kernel(
+    __nv_bfloat16* __restrict__ out_bf16, // [B, 2048]
+    const float* __restrict__ bias_f32,   // [2048]
+    int B) {
+    const int b = blockIdx.y;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b < B && c < static_cast<int>(kOutDim)) {
+        const size_t idx = static_cast<size_t>(b) * kOutDim + c;
+        out_bf16[idx] = __float2bfloat16(__bfloat162float(out_bf16[idx]) + bias_f32[c]);
+    }
+}
+
 int main() {
     CUDA_CHECK(cudaSetDevice(0));
     cudaDeviceProp prop{};
@@ -169,9 +182,25 @@ int main() {
     for (size_t i = 0; i < h_idx.size(); ++i) h_idx[i] = static_cast<int32_t>(i % kHotRows);
     CUDA_CHECK(cudaMemcpy(d_idx, h_idx.data(), sizeof(int32_t) * h_idx.size(), cudaMemcpyHostToDevice));
 
-    // Deterministic Ridge weight init for benchmark
-    std::vector<__nv_bfloat16> h_w(static_cast<size_t>(kSrcDim) * kOutDim, __float2bfloat16(0.01f));
-    CUDA_CHECK(cudaMemcpy(d_w_ridge, h_w.data(), sizeof(__nv_bfloat16) * h_w.size(), cudaMemcpyHostToDevice));
+    // Load REAL trained Ridge weights (BF16 [6144, 2048] + F32 bias [2048]) from GGUF v3!
+    const std::string gguf_path =
+        R"(H:\Strata\tools\ds4_to_qwen4_engram\out_real\ds4_to_qwen4_ple_ridge.gguf)";
+    strata::d4q4::GgufV3Reader gguf(gguf_path);
+    const auto w_bytes = gguf.read_tensor_bytes("ridge.weight");
+    const auto b_bytes = gguf.read_tensor_bytes("ridge.bias");
+    if (w_bytes.size() != sizeof(__nv_bfloat16) * kSrcDim * kOutDim ||
+        b_bytes.size() != sizeof(float) * kOutDim) {
+        std::fprintf(stderr, "FAIL: unexpected GGUF tensor byte sizes\n");
+        return 1;
+    }
+    float* d_b_ridge = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_b_ridge, b_bytes.size()));
+    CUDA_CHECK(cudaMemcpy(d_w_ridge, w_bytes.data(), w_bytes.size(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_b_ridge, b_bytes.data(), b_bytes.size(), cudaMemcpyHostToDevice));
+    std::printf("GGUF_LOADED=%s tensors=%zu kl_val=%.6f cos_ple_val=%.4f\n",
+                gguf_path.c_str(), gguf.num_tensors(),
+                gguf.get_f32("strata.engram.kl_val"),
+                gguf.get_f32("strata.engram.cos_ple_val"));
 
     // Verify fused Q8_0 dequant accuracy against CPU reference on batch=1 (24 heads = 6144 elems)
     fused_q8_gather_dequant_bf16_kernel<<<kNumHeads, 256>>>(d_cache, d_idx, d_emb, kNumHeads);
@@ -211,6 +240,8 @@ int main() {
             &beta,
             d_out, CUDA_R_16BF, kOutDim,
             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        dim3 bgrid((kOutDim + 255) / 256, static_cast<unsigned int>(B));
+        add_bias_bf16_kernel<<<bgrid, 256>>>(d_out, d_b_ridge, B);
     };
 
     // Warmup
@@ -269,6 +300,7 @@ int main() {
     CUDA_CHECK(cudaFree(d_idx));
     CUDA_CHECK(cudaFree(d_emb));
     CUDA_CHECK(cudaFree(d_w_ridge));
+    CUDA_CHECK(cudaFree(d_b_ridge));
     CUDA_CHECK(cudaFree(d_out));
     return 0;
 }
