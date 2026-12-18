@@ -155,6 +155,7 @@ int main(int argc, char** argv) {
     std::string path = argv[1];
     int n_acc = 60, n_bench = 480, iters = 3, seed = 1;
     bool gpu = false, indep = false;
+    int stress = 0;
     std::vector<int> thr = {1, 8, 16};
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
@@ -165,6 +166,7 @@ int main(int argc, char** argv) {
         else if (a == "--seed") seed = std::atoi(nx());
         else if (a == "--gpu") gpu = true;
         else if (a == "--indep") indep = true;
+        else if (a == "--stress") stress = std::atoi(nx());
         else if (a == "--threads") {
             thr.clear();
             std::string s = nx();
@@ -299,15 +301,41 @@ int main(int argc, char** argv) {
                 std::vector<float> y2((size_t)NA * L, NAN);
                 auto j2 = make_jobs(acc_ids, acc_ptr, zs.data(), L, y2.data());
                 int o = 0, g = 1;
-                while (o < NA) { const int c = std::min(g, NA - o); pool.run(j2.data() + o, c); o += c; g = g % 7 + 1; }
+                while (o < NA) { const int c = std::min(g, NA - o); if (g & 1) pool.run(j2.data() + o, c); else { pool.submit(j2.data() + o, c); volatile double spin = 0; for (int q = 0; q < 20000; ++q) spin = spin + q; pool.wait(); } o += c; g = g % 7 + 1; }
                 size_t mism = 0;
                 for (size_t i = 0; i < y2.size(); ++i) if (std::memcmp(&y2[i], &ycpu[i], 4) != 0) ++mism;
-                std::printf("%-7s split-layout runs (n=1..7 per call) vs one batch: %zu / %zu floats differ  %s\n", isa, mism, y2.size(),
+                std::printf("%-7s split-layout runs (n=1..7 per call, run + submit/wait) vs one batch: %zu / %zu floats differ  %s\n", isa, mism, y2.size(),
                             mism ? "FAIL" : "PASS");
                 if (mism) ++fails;
             }
             if (!qmode) ybest = ycpu;
             if (!qmode) best_isa = isa;
+        }
+        // stress: many small runs with random job subsets (pool hand-over races would show as wrong or missing y)
+        if (stress > 0 && select_isa(pool, best_isa.c_str())) {
+            std::mt19937 r2(12345);
+            size_t bad = 0;
+            std::vector<float> y3((size_t)8 * L);
+            for (int it = 0; it < stress; ++it) {
+                const int c = 1 + (int)(r2() % 6);
+                std::vector<ncx::NcxCpuExpertJob> js;
+                std::vector<int> src;
+                for (int k = 0; k < c; ++k) {
+                    const int j = (int)(r2() % (unsigned)NA);
+                    if (std::find(src.begin(), src.end(), j) != src.end()) continue;  // distinct experts: no grouping
+                    const ncx::Expert& x = pk.experts[acc_ids[(size_t)j]];
+                    js.push_back({acc_ptr[(size_t)j], x.w2off, x.c1, x.c2, eff_flags(x), zs.data() + (size_t)j * L, nullptr, y3.data() + src.size() * L});
+                    src.push_back(j);
+                }
+                std::fill(y3.begin(), y3.end(), NAN);
+                const int cn = (int)js.size();
+                if (it & 1) pool.run(js.data(), cn); else { pool.submit(js.data(), cn); pool.wait(); }
+                for (int k = 0; k < cn; ++k)
+                    if (std::memcmp(y3.data() + (size_t)k * L, ybest.data() + (size_t)src[(size_t)k] * L, sizeof(float) * L) != 0) ++bad;
+            }
+            std::printf("stress   %d runs of 1..6 random jobs (%s, %d threads): %zu wrong outputs  %s\n", stress, best_isa.c_str(), pool.threads(), bad,
+                        bad ? "FAIL" : "PASS");
+            if (bad) ++fails;
         }
     }
 

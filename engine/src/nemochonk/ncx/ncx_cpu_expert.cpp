@@ -177,14 +177,14 @@ struct NcxCpuExpertPool::Impl {
     int spin_us = 200;
     std::vector<std::thread> workers;
 
-    // ticket = gen (24 bit) | total items (20 bit) | next item (20 bit); claimed with CAS so a late worker of an
-    // older generation can never take an item of a newer one
-    alignas(64) std::atomic<uint64_t> ticket{0};
+    // unclaimed items of the open batch; CLOSED (negative) between batches (see work())
+    static constexpr int64_t CLOSED = -((int64_t)1 << 40);
+    alignas(64) std::atomic<int64_t> ctr{CLOSED};
+    int total_items = 0;
     alignas(64) std::atomic<uint32_t> wake_gen{0};
     std::atomic<int> sleepers{0};
     std::atomic<bool> stop{false};
     alignas(64) std::atomic<int> done{0};
-    uint32_t gen = 0;
 
     // batch (stable while its generation runs)
     const NcxCpuExpertJob* jobs = nullptr;
@@ -207,7 +207,6 @@ struct NcxCpuExpertPool::Impl {
     QBuf q1, q2;                 // q1: [n][768] W1 inputs, q2: [n][4096] W2 inputs
     std::vector<int> q1idx;      // job -> row of q1
 
-    static constexpr uint64_t MASK20 = 0xFFFFFull;
 
     // Units: jobs on the same slab (several tokens routed to one expert) are grouped, up to UMAX per unit, and run
     // through the multi-RHS kernels (weights decoded once). The int8 mode keeps one job per unit.
@@ -299,37 +298,33 @@ struct NcxCpuExpertPool::Impl {
         }
     }
 
-    // claim and run items of generation g until none are left
-    void work(uint32_t g) {
-        uint64_t t = ticket.load(std::memory_order_acquire);
+    // Claim and run items until none are left. The counter holds the number of unclaimed items of the open batch; it
+    // is set (release) only after the batch fields are written and is CLOSED (negative) between batches. A worker
+    // reads the batch fields only while it holds a claimed, unfinished item, so the caller cannot be rewriting them.
+    void work() {
         for (;;) {
-            if ((uint32_t)(t >> 40) != g) return;
-            const uint64_t tot = (t >> 20) & MASK20, nx = t & MASK20;
-            if (nx >= tot) return;
-            if (ticket.compare_exchange_weak(t, t + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                do_item((int)nx);
-                done.fetch_add(1, std::memory_order_acq_rel);
-                t = ticket.load(std::memory_order_acquire);
-            }
+            const int64_t v = ctr.fetch_sub(1, std::memory_order_acq_rel);
+            if (v <= 0) return;
+            do_item(total_items - (int)v);  // claim order = item order (phase-1 items first)
+            done.fetch_add(1, std::memory_order_release);
         }
     }
 
     void worker_main() {
-        uint32_t seen = (uint32_t)(ticket.load(std::memory_order_acquire) >> 40);
+        uint32_t seen = wake_gen.load(std::memory_order_acquire);
         for (;;) {
             // spin, then sleep on wake_gen
             auto t0 = std::chrono::steady_clock::now();
             uint32_t g = seen;
             for (int it = 0;; ++it) {
                 if (stop.load(std::memory_order_acquire)) return;
-                g = (uint32_t)(ticket.load(std::memory_order_acquire) >> 40);
+                g = wake_gen.load(std::memory_order_acquire);
                 if (g != seen) break;
                 if ((it & 63) == 63 &&
                     std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(spin_us)) {
                     sleepers.fetch_add(1, std::memory_order_seq_cst);
-                    const uint32_t wg = wake_gen.load(std::memory_order_seq_cst);
-                    g = (uint32_t)(ticket.load(std::memory_order_seq_cst) >> 40);
-                    if (g == seen && !stop.load(std::memory_order_seq_cst)) wake_gen.wait(wg, std::memory_order_seq_cst);
+                    if (wake_gen.load(std::memory_order_seq_cst) == seen && !stop.load(std::memory_order_seq_cst))
+                        wake_gen.wait(seen, std::memory_order_seq_cst);
                     sleepers.fetch_sub(1, std::memory_order_seq_cst);
                     t0 = std::chrono::steady_clock::now();
                     it = 0;
@@ -337,8 +332,16 @@ struct NcxCpuExpertPool::Impl {
                 NCX_CPU_PAUSE();
             }
             seen = g;
-            work(g);
+            work();
         }
+    }
+
+    bool pending = false;  // a submitted batch not yet waited for
+    void finish() {
+        work();
+        while (done.load(std::memory_order_acquire) != total_items) NCX_CPU_PAUSE();
+        ctr.store(CLOSED, std::memory_order_relaxed);
+        pending = false;
     }
 };
 
@@ -358,6 +361,7 @@ NcxCpuExpertPool::NcxCpuExpertPool(int threads, const uint8_t* e8p) : p_(new Imp
 
 NcxCpuExpertPool::~NcxCpuExpertPool() {
     Impl& I = *p_;
+    if (I.pending) I.finish();
     I.stop.store(true, std::memory_order_seq_cst);
     I.wake_gen.fetch_add(1, std::memory_order_seq_cst);
     I.wake_gen.notify_all();
@@ -396,11 +400,13 @@ bool NcxCpuExpertPool::set_int8(bool on) {
 bool NcxCpuExpertPool::int8() const { return p_->use_q; }
 void NcxCpuExpertPool::set_grouping(bool on) { p_->group = on; }
 
-void NcxCpuExpertPool::run(const NcxCpuExpertJob* jobs, int n) {
-    if (n <= 0) return;
+void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n) {
     Impl& I = *p_;
-    if (n > 65536) {  // keep the item count inside the 20-bit ticket field
-        for (int o = 0; o < n; o += 65536) run(jobs + o, std::min(65536, n - o));
+    if (I.pending) I.finish();
+    if (n <= 0) return;
+    if (n > (1 << 20)) {  // keep item indices small; run the head synchronously
+        run(jobs, 1 << 20);
+        submit(jobs + (1 << 20), n - (1 << 20));
         return;
     }
     // Units: group jobs on the same slab (stable by job order), at most UMAX per unit
@@ -488,13 +494,20 @@ void NcxCpuExpertPool::run(const NcxCpuExpertJob* jobs, int n) {
         }
     }
     I.done.store(0, std::memory_order_relaxed);
-    I.gen = (I.gen + 1) & 0xFFFFFFu;
-    const uint32_t g = I.gen;
-    I.ticket.store(((uint64_t)g << 40) | ((uint64_t)total << 20), std::memory_order_release);
+    I.total_items = total;
+    I.pending = true;
+    I.ctr.store(total, std::memory_order_release);  // open
     I.wake_gen.fetch_add(1, std::memory_order_seq_cst);
     if (I.sleepers.load(std::memory_order_seq_cst) > 0) I.wake_gen.notify_all();
-    I.work(g);
-    while (I.done.load(std::memory_order_acquire) != total) NCX_CPU_PAUSE();
+}
+
+void NcxCpuExpertPool::wait() {
+    if (p_->pending) p_->finish();
+}
+
+void NcxCpuExpertPool::run(const NcxCpuExpertJob* jobs, int n) {
+    submit(jobs, n);
+    wait();
 }
 
 }  // namespace ncx

@@ -33,6 +33,11 @@ public:
     // Blocks until all n jobs are done. Work is split into row blocks (W1: 128 rows + act + FWHT, W2: 16 rows) over
     // all threads, so a single expert is row-parallel and many experts spread over the threads.
     void run(const NcxCpuExpertJob* jobs, int n);
+    // Asynchronous form: submit() starts the batch on the worker threads and returns at once (the caller can queue GPU
+    // work meanwhile); wait() joins in and returns when every y is written. jobs[] and all buffers must stay valid
+    // until wait(). A new submit()/run() first completes a pending batch. run() == submit() + wait().
+    void submit(const NcxCpuExpertJob* jobs, int n);
+    void wait();
     int threads() const;
     const char* isa() const;  // "avx512", "avx2" or "scalar"
     // force a kernel set ("avx512", "avx2", "scalar"); returns false if the CPU lacks it. For tests.
