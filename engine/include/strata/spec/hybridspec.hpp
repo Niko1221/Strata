@@ -211,6 +211,10 @@ private:
     int64_t total_rounds_ = 0;
 };
 
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
 inline bool hybridspec_env_on() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_HYBRIDSPEC");
@@ -226,5 +230,8 @@ inline bool hybridspec_log_on() {
     }();
     return on;
 }
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
 }  // namespace strata::spec
