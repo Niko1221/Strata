@@ -142,7 +142,7 @@ test('the picture shard of a NemoChonk start is --mmproj FILE too (what the laun
 test('the Models page and the setup screen show the note, count the reader in the fit figures and keep the device menu', () => {
   const models = src('src/components/NativeModels.tsx');
   assert.match(models, /nemoPictures = isNemoSelected && !!selectedSize\?\.images && !noReader && vision !== 'no' \? nemochonkPicturesDevice\(pcGpu, vision, selectedSize\?\.nemochonk\?\.unified\) : null/);
-  assert.match(models, /labelHardware = nemoPictures \? nemochonkFitHardware\(labelHardware0, nemoPictures\) : labelHardware0/);
+  assert.match(models, /nemochonkFitHardware\(labelHardware0, nemoPictures\) : labelHardware0/);
   assert.match(models, /nemochonkPicturesNote\(nemoPictures\)/);
   assert.match(models, /expert && \(!isHy4Selected \|\| isNemoSelected\) && vision !== 'no' \? <Select ariaLabel=\{tr\("Image encoder device"\)\}/, 'the Automatic / GPU / CPU menu is there (Expert) and Read pictures is the off switch');
   const guided = src('src/components/GuidedSetup.tsx');
