@@ -2390,7 +2390,9 @@ __global__ void __launch_bounds__(256) gr_upmix_kernel(const uint16_t* __restric
 
 void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const int32_t* page_table, int64_t page_size,
                uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
-               void* stream, const strata::kernels::KvHostPools* host, const strata::kernels::KvHostPools* stage, int64_t ld_kv) {
+               void* stream, const strata::kernels::KvHostPools* host, const strata::kernels::KvHostPools* stage, int64_t ld_kv,
+               memory::KvFormat storage) {
+    if (storage != memory::KvFormat::Fp16) throw std::invalid_argument("kv_append: non-FP16 storage is not on SYCL");
     if (ld_kv != 0) throw std::invalid_argument("kv_append: strided K/V rows (ld_kv) are not on SYCL");
     if (T <= 0) return;
     static const bool wide_env = [] { const char* v = std::getenv("STRATA_KV_WIDE_HOST"); return !(v && v[0] == '0'); }();

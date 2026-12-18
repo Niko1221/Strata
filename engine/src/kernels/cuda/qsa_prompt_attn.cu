@@ -1,3 +1,5 @@
+#include "../../backends/cuda/native_bf16.cuh"
+#include "strata/core/dispatch_stats.hpp"
 // src/kernels/cuda/qsa_prompt_attn.cu - see include/strata/kernels/qsa_prompt_attn.hpp.
 #include "strata/core/emulate.hpp"
 #include "strata/core/sm120_series.hpp"
@@ -2573,6 +2575,7 @@ prompt_attn_fp16_v3_kernel(const float* __restrict__ q, QsaAttnPools p, const in
                         uint32_t ka[4];
                         const uint32_t k_row_off = (uint32_t) (((matrix & 1) * 8 + matrix_row) * (V3_SLICE * 2));
                         ldmatrix_x4_v3(ka, slot + k_row_off + (uint32_t) (((2 * tl + (matrix >> 1)) ^ matrix_row) << 4));
+                        if (p.storage == memory::KvFormat::Bf16) kv16::to_mma(ka);
                         const int chunk = sl * 4 + tl;
                         const uint32_t qb_hi[2] = {qh_reg[2 * chunk], qh_reg[2 * chunk + 1]};
                         if constexpr (OZAKI) {
@@ -2676,6 +2679,7 @@ prompt_attn_fp16_v3_kernel(const float* __restrict__ q, QsaAttnPools p, const in
                         uint32_t va[4];
                         const uint32_t v_row_off = (uint32_t) (((matrix >> 1) * 8 + matrix_row) * (V3_SLICE * 2));
                         ldmatrix_x4_trans_v3(va, slot + v_row_off + (uint32_t) (((2 * tl + (matrix & 1)) ^ matrix_row) << 4));
+                        if (p.storage == memory::KvFormat::Bf16) kv16::to_mma(va);
                         const int dt = sl * 4 + tl;
                         if constexpr (OZAKI) {
                             float tmph[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -2791,6 +2795,7 @@ bool launch_fp16_v3(const float* q, const QsaAttnPools& pools, const int32_t* id
         for (int64_t q0 = 0; q0 < n_q; q0 += MAX_Q) {
             const int64_t nb = n_q - q0 < MAX_Q ? n_q - q0 : MAX_Q;
             const unsigned gx = (unsigned) ((nb + V3_WARPS - 1) / V3_WARPS);
+            strata::dispatch::Stats::get().note(pools.storage == memory::KvFormat::Bf16 ? "kv_v3_bf16" : "kv_v3_fp16");
             prompt_attn_fp16_v3_kernel<GATE, OZAKI><<<dim3(gx, (unsigned) s.n_head_kv), V3_THREADS, bytes, st>>>(
                 q + q0 * s.n_head * HD, pools, ids + q0 * cap, steps + q0 * kStepCount, (int) s.n_head_kv,
                 (int) s.page_size, scale_log2, GATE ? nullptr : (attn + q0 * s.n_head * HD), (int) cap, (int) nb,
@@ -6339,11 +6344,14 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
 #else
             (void) p2_mode;
 #endif
+            strata::dispatch::Stats::get().note("kv_prompt_int8_imma");
             return launch_i8v3(q, pools, ids, steps, cap, s, attn, n_q, st);
         }
+        strata::dispatch::Stats::get().note("kv_prompt_int8");
         return launch_i8(q, pools, ids, steps, cap, s, attn, n_q, st);
     }
     if (!pools.k_pool || !pools.v_pool) return false;
+    if (volta && pools.storage == memory::KvFormat::Bf16) return false;
     if (volta) return launch70<0>(q, pools, ids, steps, cap, s, attn, n_q, st);
 #if !defined(__HIPCC__)
     if constexpr (G == 8) {
@@ -6355,6 +6363,8 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         }
     }
 #endif
+    // Return to the format-aware decode fallback. The legacy v1 kernel interprets every word as FP16.
+    if (pools.storage == memory::KvFormat::Bf16) return false;
     return launch<0>(q, pools, ids, steps, cap, s, attn, n_q, st);
 }
 

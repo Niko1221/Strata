@@ -9,6 +9,7 @@
 //
 // Requires the native weights (`--native`): every quantized projection must carry its GGUF blocks.
 #pragma once
+#include "strata/execution/runtime_policy.hpp"
 
 #include <array>
 
@@ -59,6 +60,10 @@ void warm_gemm_libraries(int device);
 
 
 class Prefill {
+    operations::PrefillOp prefill_policy_{};
+    operations::PrefillSchedule schedule_{};
+    operations::PreparedPrefill prepared_;
+    operations::SelectorOp selector_op_{};
 public:
     /// E-9: the draft layer's K/V for prompt cells [cell0, cell0 + n) from their final residual rows `R_rows`
     /// (device) and `next_tokens` (host: the token at cell+1), in batches through this path's GEMMs and its idle
@@ -69,6 +74,12 @@ public:
     bool draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
                   std::string& err, const char** why = nullptr);
     Prefill();
+    explicit Prefill(const execution::RuntimePolicy& policy) : Prefill() {
+        prefill_policy_ = policy.prefill;
+        schedule_ = policy.schedule;
+        prepared_ = policy.prepared;
+        selector_op_ = policy.selector;
+    }
     ~Prefill();
     Prefill(const Prefill&) = delete;
     Prefill& operator=(const Prefill&) = delete;
@@ -190,6 +201,10 @@ public:
     /// True when every stream of this path has finished.  The room's close needs it: what a prompt staged into those
     /// slots is written over by the lender's own bytes, and a prompt pass still reading them would take the DMA.
     bool idle(std::string& err);
+
+    /// Rebinds this prompt path's target SessionState to a batch slot session (STRATA_BATCH_DIRECT_SLOT=1).
+    /// Graph-free and allocation-free: validates matching layer range, context cap, and expert k.
+    bool set_session(core::SessionState* ss, std::string& err);
 
     /// Device bytes `init` needs for a chunk of `chunk` tokens (what a borrowed region must hold).  `src`: init gets an
     /// ExpertSource (carve picks the fused MoE layout only then).

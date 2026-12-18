@@ -140,14 +140,20 @@ std::shared_ptr<SharedKvBinding> shared_kv_create_binding(const std::shared_ptr<
 /// Release all logical pages >= `first_logical_page`, decrementing refcounts and returning 0-ref pages to free_list.
 void shared_kv_release_from(SharedKvBinding& b, int64_t first_logical_page, void* stream = nullptr);
 
-/// Truncate a session's shared KV pages past `upto_cells` (keeps logical pages [0, ceil(upto_cells / page_size))).
+/// Truncate a binding's or session's shared KV pages past `upto_cells` (keeps logical pages [0, ceil(upto_cells / page_size))).
+void shared_kv_truncate(SharedKvBinding& b, int64_t upto_cells, void* stream = nullptr);
 void shared_kv_truncate(SessionState& s, int64_t upto_cells, void* stream = nullptr);
 
 /// Exact physical pages `shared_kv_prepare_write` would allocate for [pos0, pos0 + n_tokens), or 0 if not shared.
+int64_t shared_kv_estimate_write_pages(const SharedKvBinding& b, int64_t pos0, int64_t n_tokens);
 int64_t shared_kv_estimate_write_pages(const SessionState& s, int64_t pos0, int64_t n_tokens);
 
-/// Count of physical pages currently held exclusively (refcount == 1) by `s`.
+/// Count of physical pages currently held exclusively (refcount == 1) by `b` or `s`.
+int64_t shared_kv_exclusive_pages(const SharedKvBinding& b);
 int64_t shared_kv_exclusive_pages(const SessionState& s);
+
+/// Largest contiguous mapped prefix cell count `<= upto_cells` in `b` (all logical pages `[0, ceil(res/ps))` >= 0).
+int64_t shared_kv_mapped_prefix_cells(const SharedKvBinding& b, int64_t upto_cells);
 
 /// Ensure every logical page covering [pos0, pos0 + n_tokens) is mapped with refcount == 1 (alloc / CoW).
 bool shared_kv_prepare_write(SharedKvBinding& b, int64_t pos0, int64_t n_tokens, void* stream, std::string& err);
