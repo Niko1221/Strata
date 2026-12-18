@@ -97,12 +97,14 @@ class ConnectCheckJson(unittest.TestCase):
         Handler.mode = "good"
         self.assertEqual(self.run_json(self.port)[0], self.run_human(self.port)[0], 0)
 
-    def test_without_check_json_is_unchanged_and_asks_nothing_of_the_server(self):
+    def test_pi_without_check_still_prints_a_text_only_config_offline(self):
         code, out, _ = run_cli(["connect", "pi", "--url", f"http://127.0.0.1:{self.free_port()}", "--output", "json"])
         data = json.loads(out)
         self.assertEqual(code, 0)
         self.assertTrue(data["ok"])
         self.assertNotIn("checks", data)
+        cfg = json.loads(data["files"][0]["text"])
+        self.assertEqual(cfg["providers"]["strata"]["models"][0]["input"], ["text"])
 
     def test_the_list_says_vendor_tested_and_not_a_check_of_your_server(self):
         code, out, _ = run_cli(["connect"])
