@@ -18,6 +18,12 @@
 
 namespace strata::nemochonk {
 
+#ifdef NC_SAMPLING_AVX2
+bool nc_cpu_has_avx2() noexcept;
+float nc_sampling_max_avx2(const float* logits, int V) noexcept;
+int nc_sampling_filter_avx2(const float* logits, int V, float cut, int* ids) noexcept;
+#endif
+
 struct NcSamplingParams {
     float temp = 0.0f;     // <= 0: greedy (argmax)
     float top_p = 1.0f;
@@ -53,6 +59,11 @@ inline void nc_sampling_dist(const float* logits, int V, const NcSamplingParams&
     if (sp.temp <= 0.0f) { set_greedy(); return; }
 
     float max_l = logits[0];
+#ifdef NC_SAMPLING_AVX2
+    const bool avx2 = V >= 8 && nc_cpu_has_avx2();
+    if (avx2) max_l = nc_sampling_max_avx2(logits, V);
+    else
+#endif
     for (int i = 1; i < V; ++i) if (logits[i] > max_l) max_l = logits[i];
     const float inv_t = 1.0f / sp.temp;
 
@@ -61,6 +72,20 @@ inline void nc_sampling_dist(const float* logits, int V, const NcSamplingParams&
     if (sp.min_p > 0.0f && sp.min_p < 1.0f) min_logit_cut = max_l + sp.temp * std::log(sp.min_p);
     std::vector<std::pair<float, int>> cands;
     cands.reserve(4096);
+#ifdef NC_SAMPLING_AVX2
+    if (avx2 && sp.min_p > 0.0f && sp.min_p < 1.0f) {
+        // Bound the scratch space independently of vocabulary size. Candidate
+        // order is significant for tied logits when the sort is unstable.
+        constexpr int block = 1024;
+        int ids[block];
+        for (int i = 0; i < V; ) {
+            const int n = std::min(block, V - i);
+            const int count = nc_sampling_filter_avx2(logits + i, n, min_logit_cut, ids);
+            for (int j = 0; j < count; ++j) cands.push_back({logits[i + ids[j]], i + ids[j]});
+            i += n;
+        }
+    } else
+#endif
     for (int i = 0; i < V; ++i) {
         if (logits[i] >= min_logit_cut) cands.push_back({logits[i], i});
     }

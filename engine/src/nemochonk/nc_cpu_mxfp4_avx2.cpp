@@ -14,6 +14,38 @@
 namespace strata::nemochonk {
 
 #if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+#ifdef NC_SAMPLING_AVX2
+// Only skip blocks with no strictly better logit. Replaying the rest in token
+// order preserves the scalar scan's first maximum, signed zeros and NaN behavior.
+float nc_sampling_max_avx2(const float* logits, int V) noexcept {
+    float best = logits[0];
+    __m256 high = _mm256_set1_ps(best);
+    int i = 0;
+    for (; i <= V - 8; i += 8) {
+        const __m256 x = _mm256_loadu_ps(logits + i);
+        if (!_mm256_movemask_ps(_mm256_cmp_ps(x, high, _CMP_GT_OQ))) continue;
+        for (int j = i; j < i + 8; ++j) if (logits[j] > best) best = logits[j];
+        high = _mm256_set1_ps(best);
+    }
+    for (; i < V; ++i) if (logits[i] > best) best = logits[i];
+    return best;
+}
+
+// Return surviving indices in input order. Keep allocations and C++ container
+// operations in the baseline translation unit. ids has room for V entries.
+int nc_sampling_filter_avx2(const float* logits, int V, float cut, int* ids) noexcept {
+    const __m256 threshold = _mm256_set1_ps(cut);
+    int count = 0, i = 0;
+    for (; i <= V - 8; i += 8) {
+        const __m256 x = _mm256_loadu_ps(logits + i);
+        if (!_mm256_movemask_ps(_mm256_cmp_ps(x, threshold, _CMP_GE_OQ))) continue;
+        for (int j = i; j < i + 8; ++j) if (logits[j] >= cut) ids[count++] = j;
+    }
+    for (; i < V; ++i) if (logits[i] >= cut) ids[count++] = i;
+    return count;
+}
+#endif
+
 namespace {
 
 inline float hsum256_ps_avx2(__m256 v) noexcept {

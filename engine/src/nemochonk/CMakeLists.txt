@@ -140,7 +140,12 @@ else()
 endif()
 
 # Per-TU SIMD flags: baseline ISA on nc_cpu_mxfp4.cpp, nc_sk_dispatch.cpp, sk_codecs_base.cpp; AVX2+FMA+F16C isolated in AVX2 TUs only
+option(NEMOCHONK_SAMPLING_AVX2 "Use runtime-dispatched AVX2 scans for host sampling on x86" OFF)
 if(_nc_is_x86)
+  if(NEMOCHONK_SAMPLING_AVX2)
+    # nc_sampling_dist is inline in both the engine and its callers.
+    target_compile_definitions(nemochonk_core PUBLIC NC_SAMPLING_AVX2=1)
+  endif()
   target_compile_definitions(nemochonk_core PRIVATE NC_HAVE_AVX2_TU=1 STRATA_SK_X86_TIERS=1)
   if(MSVC)
     set_source_files_properties(nc_cpu_mxfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")

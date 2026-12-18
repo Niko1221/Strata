@@ -2227,6 +2227,52 @@ static bool test_dsa_kv_quant_parity() {
     return pass;
 }
 
+#ifdef NC_SAMPLING_AVX2
+static bool test_sampling_scans_avx2() {
+    if (!nc_cpu_has_avx2()) {
+        std::puts("[SKIP] Host sampling scans require AVX2");
+        return true;
+    }
+    const float cut = std::log(0.005f);
+    const float inf = std::numeric_limits<float>::infinity();
+    const float values[] = {-0.0f, +0.0f, cut, std::nextafter(cut, -inf), std::nextafter(cut, inf),
+                            -inf, std::numeric_limits<float>::quiet_NaN(), -10.0f};
+    bool ok = true;
+    std::vector<float> data(1040);
+    std::vector<int> ids(data.size());
+    for (int offset = 0; offset < 8; ++offset) {
+        float* x = data.data() + offset;
+        for (int n = 1017; n <= 1031; ++n) {
+            for (int i = 0; i < n; ++i) x[i] = values[(i + offset) % 8];
+            if (n % 2 == 0) x[n - 1] = 1.0f;
+            float best = x[0];
+            int count = nc_sampling_filter_avx2(x, n, cut, ids.data());
+            int j = 0;
+            for (int i = 0; i < n; ++i) {
+                if (x[i] > best) best = x[i];
+                if (x[i] >= cut) {
+                    if (j >= count || ids[j] != i) ok = false;
+                    ++j;
+                }
+            }
+            const float got = nc_sampling_max_avx2(x, n);
+            if (j != count || std::memcmp(&got, &best, sizeof(float))) ok = false;
+        }
+    }
+    // Exercise the caller's conversion from block-relative to token indices.
+    data.assign(2049, -20.0f);
+    data[1023] = cut;
+    data[1024] = 0.0f;
+    data[2047] = std::nextafter(cut, -inf);
+    data[2048] = -1.0f;
+    NcSamplingDist d;
+    nc_sampling_dist(data.data(), (int)data.size(), {1.0f, 1.0f, 0.005f, 0}, d);
+    if (d.ids != std::vector<int>{1024, 2048, 1023}) ok = false;
+    std::printf("[%s] Host sampling scans, tied logits, cutoff and tails\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+#endif
+
 // MTP speculative sampling (nc_sampling.hpp) must emit tokens distributed exactly as plain sampling with the same
 // temperature / top_p / min_p / top_k. CPU only, fixed seeds.
 static double ut_total_variation(const std::vector<double>& p, const std::vector<long>& cnt, long n) {
@@ -3046,6 +3092,9 @@ int main() {
     ok &= test_dsa_indexer_tc_parity();
     ok &= test_dense_bf16_prefill_cache();
     ok &= test_dsa_kv_quant_parity();
+#ifdef NC_SAMPLING_AVX2
+    ok &= test_sampling_scans_avx2();
+#endif
     ok &= test_mtp_spec_sampling_single_step();
     ok &= test_mtp_spec_sampling_chain();
     ok &= test_tekken_consecutive_turns();
