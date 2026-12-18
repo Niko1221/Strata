@@ -34,6 +34,8 @@ struct SessionState {
 
     GdnBuffers gdn;                 ///< the 36 GDN layers share one set of scratch; their STATE is per layer
     float* gdn_state = nullptr;     ///< (n_gdn_layers, gdn_state_floats)
+    int32_t gdn_vmm_idx = -1;       ///< STRATA_SLOT_GDN_ELASTIC: index into elastic VMM GDN registry (-1 = static arena)
+    uint64_t gdn_vmm_bytes = 0;     ///< byte size of gdn_state when backed by elastic VMM
     // Optional, batch-slot-only. The owner keeps the allocation alive across session copies and frees it on its device.
     void* gdn_defer = nullptr;
     std::shared_ptr<void> gdn_defer_owner;
@@ -100,6 +102,9 @@ struct SessionState {
     /// `session_capture`/`session_loop`/`session_token` need no new parameter to reach it.  A `PleRun` whose
     /// `ready()` is false is skipped, which is what every caller had before LEDGER L123.
     PleRun ple;
+    /// S10 Shared Paged KV Pool (#9057): binding shared across all QSA layers of this session.
+    std::shared_ptr<SharedKvBinding> shared_kv;
+    bool borrowed_scratch = false;
 };
 
 /// Bytes for a whole session at `max_cells` of context.  Every layer's state is sized at once, because P2.T10
@@ -110,13 +115,33 @@ struct SessionState {
 /// the default full range is byte-identical to the old whole-model carve.  Pure arithmetic - safe to call for
 /// a candidate range before anything is allocated, which is how the layer-split search prices a placement.
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo = 0,
-                       int64_t layer_hi = -1);
+                       int64_t layer_hi = -1, const SharedKvSessionConfig* shared_kv = nullptr);
 /// Carves `base` (DEVICE memory) into `s`.  Returns the bytes used.  Same range convention as `session_bytes`.
+/// Supports optional shared paged KV (`shared_kv->arena != nullptr`) and/or slim batch slots
+/// (`shared_kv->borrow_scratch == true`, borrowing `share_rope_from` and omitting single-token scratch).
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                      int64_t layer_lo = 0, int64_t layer_hi = -1);
+                      int64_t layer_lo = 0, int64_t layer_hi = -1, const SharedKvSessionConfig* shared_kv = nullptr);
 /// Before the memory `session_init` carved is freed: forgets what points into it from outside the session (the
 /// rope kernels' registered angle table, #280), so a later session never rotates by freed memory.
 void session_release(SessionState& s);
+/// STRATA_SLOT_GDN_ELASTIC: per-slot 2 MiB VMM elastic GDN state (0 MiB physical VRAM while idle,
+/// mapped on demand on slot activation, unmapped on release; 0-ULP bit-exact FP32 arithmetic).
+void session_set_slot_gdn_elastic(bool enabled);
+bool session_slot_gdn_elastic();
+/// True when `s` is non-elastic or its VMM GDN state is currently physically mapped.
+bool session_gdn_elastic_is_mapped(const SessionState& s);
+/// Unmapped physical 2 MiB VMM chunks needed to map `s.gdn_state` (0 if non-elastic or already mapped).
+int64_t session_gdn_elastic_need(const SessionState& s);
+/// Map and zero `s.gdn_state` on demand using optional `take()` chunks before fresh VRAM.
+bool session_gdn_elastic_ensure(SessionState& s, const std::function<VmmChunk()>& take = {}, bool sync = true);
+/// Unmap `s.gdn_state` back to 0 physical chunks, handing chunks to optional `give()`. Returns chunks freed.
+int64_t session_gdn_elastic_shrink(SessionState& s, const std::function<void(VmmChunk)>& give = {});
+/// Release the elastic VMM GDN range owned by `s` (called by `session_release`).
+void session_gdn_elastic_release(SessionState& s);
+/// Physical VMM bytes currently mapped for `s.gdn_state` (0 if non-elastic or idle).
+uint64_t session_gdn_elastic_mapped_bytes(const SessionState& s);
+/// Total physical VMM bytes currently mapped across all elastic slot GDN states.
+uint64_t session_slot_gdn_elastic_mapped_bytes();
 /// Zeroes every layer's state - the residual to `R_init`, everything else to zero, so a fresh sequence starts
 /// from the reference's own `zeros()`.
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream);

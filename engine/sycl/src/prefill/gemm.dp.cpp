@@ -1109,7 +1109,7 @@ void Gemm::f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
 }
 
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
-                  int64_t ldy, float beta, int64_t ldx) {
+                  int64_t ldy, float beta, int64_t ldx, const uint16_t* /*X_bf16*/) {   // X_bf16: an optional BF16 copy of X for the R9700 HIP path; X is always valid
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
     if (ldx <= 0) ldx = K;

@@ -104,6 +104,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/megakernel_gdn.cu
                           src/kernels/cuda/vhead_bitplane.cu
                           src/kernels/cuda/dense_i8_tc.cu
+                          src/kernels/cuda/r9700_suffix_sam.cu
                           src/kernels/ngram.cpp
                           src/ngram/ple_reader.cpp
                           src/platform/direct_file.cpp)
@@ -143,6 +144,18 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_test(NAME qsa_scores_gfx1100_parity COMMAND qsa_scores_gfx1100_parity --full)
     set_tests_properties(qsa_scores_gfx1100_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180
       ENVIRONMENT "STRATA_SCORES_THREAD=1;STRATA_SCORES_THREAD_TRACE=1")
+  endif()
+  # R9700 Addition 3: standalone unit & perf test for 128K Incremental SAM + GPU multi-order SAM index.
+  if(STRATA_BUILD_TESTS AND (STRATA_ENABLE_HIP OR STRATA_ENABLE_CUDA))
+    add_executable(r9700_suffix_sam_test src/kernels/r9700_suffix_sam_test.cpp)
+    if(STRATA_ENABLE_HIP)
+      set_source_files_properties(src/kernels/r9700_suffix_sam_test.cpp PROPERTIES LANGUAGE HIP)
+    endif()
+    target_include_directories(r9700_suffix_sam_test PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(r9700_suffix_sam_test PRIVATE strata_kernels strata_spec ${_strata_gpu_runtime_target})
+    enable_testing()
+    add_test(NAME r9700_suffix_sam_test COMMAND r9700_suffix_sam_test)
+    set_tests_properties(r9700_suffix_sam_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   endif()
   # perf-review D-1: the tensor-core prompt attention vs the FP32 kernel and FP64 (GPU, synthetic, no model); with
   # the tests, or alone with -DSTRATA_PARITY_PROMPT_ATTN=ON.  CUDA only: HIP compiles the tensor-core kernel out.
@@ -336,7 +349,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     src/core/remote_expert_opt.cu
     src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/dflash2.cpp
     src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp src/core/peer_experts.cpp
-    src/core/arch_defaults.cpp src/core/nv_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp)
+    src/core/arch_defaults.cpp src/core/nv_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp src/core/shared_kv_pool.cpp)
   target_include_directories(strata_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
   if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
@@ -585,6 +598,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   if(MSVC)
     # Match Linux's 8 MiB default thread stack so wide-window builds never approach the 1 MiB MSVC default.
     target_link_options(strata PRIVATE "LINKER:/STACK:8388608")
+    # generate.cpp is past the COFF section limit of a default object (C1128 "number of sections exceeded"): the big-object format
+    target_compile_options(strata PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/bigobj>)
   endif()
   target_include_directories(strata PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(strata PRIVATE strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
@@ -594,6 +609,17 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     # C++ runtime sit beside the exe (tools/hip/package_windows.py) and stay normal imports.
     target_link_libraries(strata PRIVATE delayimp)
     target_link_options(strata PRIVATE "LINKER:/DELAYLOAD:hipblas.dll" "LINKER:/DELAYLOAD:libhipblaslt.dll" "LINKER:/DELAYLOAD:rocblas.dll")
+  endif()
+  if(STRATA_ENABLE_HIP)
+    set(_strata_gfx1201_tuning "${CMAKE_CURRENT_SOURCE_DIR}/../terminal/tools/hip/gfx1201-hipblaslt-100200.txt")
+    if(EXISTS "${_strata_gfx1201_tuning}")
+      add_custom_command(TARGET strata POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:strata>/tuning"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+          "${_strata_gfx1201_tuning}"
+          "$<TARGET_FILE_DIR:strata>/tuning/gfx1201-hipblaslt-100200.txt"
+        COMMENT "Staging gfx1201 hipBLASLt tuning table beside strata")
+    endif()
   endif()
 
   # NEW-MODELS-PLAN.md T1: Qwen3.6-35B-A3B's reference path (one GPU, the model resident, plain kernels), checked

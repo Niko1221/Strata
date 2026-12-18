@@ -344,9 +344,15 @@ def scan_engine():
                     sets[name].append({"file": rel, "line": i + 1})
                     continue
                 kind, dstate, dflt = _analyze(lines, i, name, fn, m.start())
+                backend = _backend_of(rel, states[i])[0]
+                # Shared generate.cpp wraps these getenv calls in numeric parsers.
+                # GreenPartition is a stub outside CUDA (green_ctx.hpp).
+                if name in ("STRATA_GREEN_PREFILL_SMS", "STRATA_GREEN_PREFILL_MIN_TOKENS"):
+                    backend, kind, dstate = "cuda", "int", None
+                    dflt = "0" if name == "STRATA_GREEN_PREFILL_SMS" else "512"
                 reads[name].append({
                     "file": rel, "line": i + 1,
-                    "backend": _backend_of(rel, states[i])[0],
+                    "backend": backend,
                     "fn": fn.strip().rstrip("(").strip().split("::")[-1],
                     "parse": kind, "default_state": dstate, "code_default": dflt,
                 })
@@ -586,6 +592,15 @@ def render_page(entries):
     ]
     for e in roll:
         out.append(f"| `{e['name']}` | {_kind(e)} | {_where(e)} | {e.get('since') or '-'} | {_doc_links(e)} |")
+    out += [
+        "",
+        "The K-quant parallel switches (`STRATA_KQP_PARALLEL` and `STRATA_KQP_CUDA` on NVIDIA) are on by default from 0.2.34 for the K-quant GGUF tiers of Qwen4 on an engine package built with the wide windows (its BUILD.json says `verify_max_t` 128 or",
+        "more) and with the engine fix they wait for (its BUILD.json says `kqp_fix` 1 or more; a package without it gets no default). On NVIDIA they are for single chats and several chats at once (at most 32 requests together on a card under 32 GB, 64 from 32 GB) on an RTX 30, RTX 40 or RTX 50 class card (one setting per class in the Control), for the K-quant GGUF tiers only (turning them on yourself for a Compact / Balanced / Ultra tier can stop the engine when parallel chats start, fix planned), and a single chat also gets `--lookup-max-t 12`. Setting any of their",
+        "names yourself, `=0` included, keeps the default out and nothing is added. Switching them off on a wide package is an explicit opt-out: the answers then differ numerically",
+        "from 0.2.33 at 12-row windows. `STRATA_LOOKUP_MAX_T=0` leaves out the lookup windows.",
+        "`STRATA_KQP_R9700` stays a switch you turn on: off by default in 0.2.34 (the release checks on the R9700 did not pass).",
+        "`STRATA_KQP_B70` is on by default on a Windows Intel Arc Pro B70 for the K-quant GGUF tiers, only with an engine package that has the fix (`kqp_fix`).",
+    ]
     ling = [e for e in launch_settings() if e.get("family") == "ling-3.2-air"]
     if ling:
         out += [

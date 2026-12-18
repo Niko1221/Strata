@@ -182,6 +182,22 @@ export function stopStaleAgent(pidFile) {
   return pid;
 }
 
+/**
+ * Before an update: a record that is left from an app that was killed (agent/harness.pid, no running Harness of this host) is cleared the way the next start would
+ * (stopStaleAgent: the record goes, a process is ended only when it is still our Harness), and the answer says whether a Harness of ours is really still there after
+ * a short wait. `live` true means the update must be refused; a dead PID or one that is some other program's is not a reason (#QA-0229 stale harness.pid).
+ * `stop`, `alive` (the command line of a PID, or null) and `waitMs` are injectable for tests.
+ */
+export async function settleStaleAgent(pidFile, { stop = stopStaleAgent, alive = commandLineOf, waitMs = 4000 } = {}) {
+  if (!existsSync(pidFile)) return { live: false, pid: null };
+  const pid = stop(pidFile);
+  if (!pid) return { live: false, pid: null };
+  const ours = cmd => !!cmd && /lib[\\/]bin\.js/.test(cmd) && /--profile web/.test(cmd);
+  const end = Date.now() + waitMs;
+  while (ours(alive(pid)) && Date.now() < end) await new Promise(resolve => setTimeout(resolve, 100));
+  return { live: ours(alive(pid)), pid };
+}
+
 /** How long a taskkill may take. spawnSync blocks the host's whole event loop (every timer and every HTTP call) until the program returns, so it must have an end. */
 export const TASKKILL_TIMEOUT_MS = 10_000;
 

@@ -7,6 +7,7 @@
 
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/rope_scaling.hpp"
+#include "strata/kernels/qsa_decode_attn.hpp"
 
 #include <cstdint>
 
@@ -27,11 +28,13 @@ void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float*
 /// the two calls, without reading R back.
 /// S23 (opt-in STRATA_HC_UPMIX=1): the up projection (lo16 x w_up^T, BF16, FP32 accumulate) with gr_mix_r as its
 /// epilogue - `gated` is never written.  gfx11 and CUDA sm_80+; false (nothing launched) elsewhere.
+bool gr_down_silu(const uint16_t* xn16, int64_t ldx, const uint16_t* wd, uint16_t* lo16, int64_t T, void* stream);
+bool gr_norm_down_silu_r16(const uint16_t* R16, const float* rs, const float* w_norm, const uint16_t* wd, uint16_t* lo16, int64_t T, void* stream);
 bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
-              float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream);
+              float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream, bool r16 = false);
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo = nullptr,
-                      int64_t ldx = 0, bool f16img = false);
+                      int64_t ldx = 0, bool f16img = false, bool r16 = false);
 /// CUDA (STRATA_PF_FUSE_COMBINE_WRITE, desktop sm_120 default on / =0 opt-out): returns whether the 1-block-per-token
 /// fused write / MoE-combine+write path is enabled on the current CUDA device.
 bool pf_fuse_combine_write_on();
@@ -40,19 +43,73 @@ bool pf_fuse_combine_write_on();
 bool gr_write_norm_rs_inject(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next,
                              const uint16_t* w_inj_next, float eps, float* rs, uint16_t* xn16, float* inj_next_out,
                              int64_t T, void* stream, uint16_t* xn16_lo = nullptr, int64_t ldx = 0,
-                             bool f16img = false);
+                             bool f16img = false, bool r16 = false);
 /// CUDA (STRATA_PF_FUSE_COMBINE_WRITE): fused FP32 moe_combine + gr_write_norm_rs (eliminates bo DRAM round-trip,
 /// 100% bit-exact vs moe_combine4_kernel + gr_write_norm_rs_kernel). Returns false if alignment / backend unsupported.
 bool gr_combine_f32_write_norm_rs(float* R, const float* Dm, const int32_t* slot, const float* w, const float* shared,
                                   const float* sg, const float* inj, int64_t inj_ld, const float* w_norm_next,
                                   float eps, float* rs, uint16_t* xn16, int64_t T, void* stream,
-                                  uint16_t* xn16_lo = nullptr, int64_t ldx = 0, bool f16img = false);
-/// CUDA: gr_combine_f32_write_norm_rs + fused next-half HC inject dot product into inj_next_out [T, HC].
+                                  uint16_t* xn16_lo = nullptr, int64_t ldx = 0, bool f16img = false, bool dm16 = false, bool r16 = false);
+/// CUDA/HIP: gr_combine_f32_write_norm_rs + fused next-half HC inject dot product into inj_next_out [T, HC].
 bool gr_combine_f32_write_norm_rs_inject(float* R, const float* Dm, const int32_t* slot, const float* w,
                                          const float* shared, const float* sg, const float* inj, int64_t inj_ld,
                                          const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs,
                                          uint16_t* xn16, float* inj_next_out, int64_t T, void* stream,
+                                         uint16_t* xn16_lo = nullptr, int64_t ldx = 0, bool f16img = false, bool dm16 = false, bool r16 = false);
+/// CUDA (STRATA_PF_DM16): fused FP16-Dm moe_combine + gr_write_norm_rs [+ next-half HC inject].
+bool gr_combine_f16_write_norm_rs(float* R, const uint16_t* Dm16, const int32_t* slot, const float* w, const float* shared,
+                                  const float* sg, const float* inj, int64_t inj_ld, const float* w_norm_next,
+                                  float eps, float* rs, uint16_t* xn16, int64_t T, void* stream,
+                                  uint16_t* xn16_lo = nullptr, int64_t ldx = 0, bool f16img = false);
+bool gr_combine_f16_write_norm_rs_inject(float* R, const uint16_t* Dm16, const int32_t* slot, const float* w,
+                                         const float* shared, const float* sg, const float* inj, int64_t inj_ld,
+                                         const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs,
+                                         uint16_t* xn16, float* inj_next_out, int64_t T, void* stream,
                                          uint16_t* xn16_lo = nullptr, int64_t ldx = 0, bool f16img = false);
+/// CUDA (STRATA_PF_R16): Scaled-FP16 hyper-connection residual R16 = fp16(R * 0.25f) (10-bit mantissa, halves all R DRAM).
+void gr_f32_to_r16(const float* R, uint16_t* R16, int64_t n, void* stream);
+void gr_r16_to_f32(const uint16_t* R16, float* R, int64_t n, void* stream);
+void gr_r16_tap_rows(const uint16_t* R16, float* out, int64_t out_stride, int64_t n_embd, int hc, int rows, void* stream);
+void gr_norm_rs_r16(const uint16_t* R16, const float* w_norm, float eps, float* rs, uint16_t* xn16, int64_t T, void* stream,
+                    int64_t ldx = 0, bool f16img = false);
+void gr_mix_r_r16(const uint16_t* R16, const float* rs, const float* w_norm, const float* gated, float* mixed, uint16_t* mixed16,
+                  int64_t T, void* stream, uint16_t* mixed_h = nullptr);
+bool gr_upmix_r16(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* R16, const float* rs, const float* w_norm,
+                  float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream);
+void gr_write_r16(uint16_t* R16, const float* bo, const float* inj, int64_t inj_ld, int64_t T, void* stream);
+bool gr_write_norm_rs_r16(uint16_t* R16, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next,
+                          float eps, float* rs, uint16_t* xn16, int64_t T, void* stream, int64_t ldx = 0);
+bool gr_write_norm_rs_r16_inject(uint16_t* R16, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next,
+                                 const uint16_t* w_inj_next, float eps, float* rs, uint16_t* xn16, float* inj_next_out,
+                                 int64_t T, void* stream, int64_t ldx = 0);
+bool gr_combine_f32_write_norm_rs_r16(uint16_t* R16, const float* Dm, const int32_t* slot, const float* w, const float* shared,
+                                      const float* sg, const float* inj, int64_t inj_ld, const float* w_norm_next,
+                                      float eps, float* rs, uint16_t* xn16, int64_t T, void* stream, int64_t ldx = 0);
+bool gr_combine_f32_write_norm_rs_r16_inject(uint16_t* R16, const float* Dm, const int32_t* slot, const float* w,
+                                             const float* shared, const float* sg, const float* inj, int64_t inj_ld,
+                                             const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs,
+                                             uint16_t* xn16, float* inj_next_out, int64_t T, void* stream, int64_t ldx = 0);
+bool gr_combine_f16_write_norm_rs_r16(uint16_t* R16, const uint16_t* Dm16, const int32_t* slot, const float* w, const float* shared,
+                                      const float* sg, const float* inj, int64_t inj_ld, const float* w_norm_next,
+                                      float eps, float* rs, uint16_t* xn16, int64_t T, void* stream, int64_t ldx = 0);
+bool gr_combine_f16_write_norm_rs_r16_inject(uint16_t* R16, const uint16_t* Dm16, const int32_t* slot, const float* w,
+                                             const float* shared, const float* sg, const float* inj, int64_t inj_ld,
+                                             const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs,
+                                             uint16_t* xn16, float* inj_next_out, int64_t T, void* stream, int64_t ldx = 0);
+// Fused R16 write + norm + inject + direct MXFP8 (E4M3 + swizzled UE8M0) xn quantization (eliminates xn16 write + quant_16_to_mxfp8):
+bool gr_write_norm_rs_r16_inject_xnfp8(uint16_t* R16, const float* bo, const float* inj, int64_t inj_ld,
+                                       const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs,
+                                       uint8_t* xn_fp8, uint8_t* xn_sf, float* inj_next_out, int64_t T, void* stream);
+bool gr_combine_f16_write_norm_rs_r16_inject_xnfp8(uint16_t* R16, const uint16_t* Dm16, const int32_t* slot,
+                                                   const float* w, const float* shared, const float* sg,
+                                                   const float* inj, int64_t inj_ld, const float* w_norm_next,
+                                                   const uint16_t* w_inj_next, float eps, float* rs, uint8_t* xn_fp8,
+                                                   uint8_t* xn_sf, float* inj_next_out, int64_t T, void* stream);
+bool gr_combine_f32_write_norm_rs_r16_inject_xnfp8(uint16_t* R16, const float* Dm, const int32_t* slot,
+                                                   const float* w, const float* shared, const float* sg,
+                                                   const float* inj, int64_t inj_ld, const float* w_norm_next,
+                                                   const uint16_t* w_inj_next, float eps, float* rs, uint8_t* xn_fp8,
+                                                   uint8_t* xn_sf, float* inj_next_out, int64_t T, void* stream);
 /// S23 (STRATA_CVEC_FUSE=1): gr_write, then the control vector (v_l = layer l's direction row, *s_l its scale,
 /// *on the request flag, mode 0 project / 1 add; cvec_kernel's arithmetic), then gr_norm_rs with the next half's
 /// norm - one pass over R, the same bits as the three kernels.
@@ -75,6 +132,12 @@ void gr_mix(const float* xn, const float* gated, float* mixed, uint16_t* mixed16
 void gr_write(float* R, const float* bo, const float* inj, int64_t inj_ld, int64_t T, void* stream);
 /// R[t, c, :] = e[t, :] for all four streams (the embedding broadcast).
 void gr_broadcast(const float* e, float* R, int64_t T, void* stream);
+void gr_broadcast_r16(const float* e, uint16_t* R16, int64_t T, void* stream);
+void gr_norm_rs_rb16(const uint16_t* R16, const float* w_norm, float eps, float* rs, uint16_t* xn16, int64_t T, void* stream, int64_t ldx = 0, bool f16img = false);
+void gr_mix_r_rb16(const uint16_t* R16, const float* rs, const float* w_norm, const float* gated, float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h = nullptr);
+void gr_write_rb16(uint16_t* R16, const float* bo, const float* inj, int64_t inj_ld, int64_t T, void* stream);
+void r16_to_f32(const uint16_t* src, float* dst, int64_t n, void* stream);
+void f32_to_r16(const float* src, uint16_t* dst, int64_t n, void* stream);
 
 // ---- GDN (state 128, 16 k heads, 48 v heads, 10240 conv channels, 4 taps)
 /// gate[t,h] = softplus(ab[t,h] + dt[h]) * ssm_a[h];  beta[t,h] = sigmoid(ab[t, 48 + h])  (ab: [T, 96])
@@ -101,7 +164,8 @@ void gdn_recurrence_variant(int variant, float* state, const float* h, const flo
 /// it does not apply (not gfx12, short prompt, unaligned stride, off): the caller then calls the two.
 bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* conv_w, float* hbuf, float* state, const float* gate,
                                const float* beta, const float* z, const float* gamma, float eps, float l2eps, float* y,
-                               uint16_t* y16, int64_t T, void* stream, int64_t ld16 = 0);
+                               uint16_t* y16, int64_t T, void* stream, int64_t ld16 = 0, bool* out_bf16 = nullptr,
+                               int64_t qkv_ld = 0, int64_t z_ld = 0, bool qkv_bf16 = false, bool z_bf16 = false);
 /// KVA (CUDA/HIP only): the same recurrence kernels as gdn_recurrence, bit for bit, without the output
 /// normalization: state, h, gate, beta and the scratch `y` only.  The output projection and the gated residual
 /// write have no consumer when only the state advances, and their input (z, the gate projection) is not needed
@@ -111,7 +175,7 @@ void gdn_recurrence_state_only(float* state, const float* h, const float* gate, 
 
 // ---- MoE
 /// softmax over 512, top-10 (ties to the lower id), weights renormalised over the ten (the native router).
-void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream);
+void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream, int64_t ld = 0);
 /// Expert blob (Strata pack layout, Q2_0) -> BF16 matrices: gate/up interleaved [1280, 2560], down [2560, 640].
 void blob_dequant(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream);
 /// h16[n, r] = fp16(silu(gu[n, 2r]) * gu[n, 2r + 1])   (the interleaved expert gate/up)
@@ -119,7 +183,8 @@ void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream)
 /// the Volta prompt experts: SwiGLU of gate/up rows (gate first, or interleaved) to FP16, saturated like swiglu_interleaved
 void swiglu_split_f16(const float* gu, uint16_t* h16, int64_t rows, int n_ff, bool interleaved, void* stream);
 /// h16[n, r] = fp16(silu(g[n, r]) * u[n, r])   (the shared expert, gate and up separate, width 640)
-void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void* stream);
+void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void* stream, bool* out_bf16 = nullptr);
+void swiglu_pair_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream, bool* out_bf16 = nullptr, int64_t ld = 0, int64_t off = 0, float* sg_out = nullptr, int64_t sg_col = 0);
 /// CUDA (STRATA_PF_SG_DOT, opt-in =1, default 0): y[t] = sum_{d=0..N-1} bf16(x16[t, d]) * bf16(w16[d])
 /// in FP32 accumulate (vectorized BF16 GEMV for the shared-expert scalar gate, replacing N=1 cublasGemmEx). Returns false elsewhere.
 bool bf16_dot_rows(const uint16_t* x16, const uint16_t* w16, float* y, int64_t T, void* stream);
@@ -194,7 +259,7 @@ void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t 
 void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const int32_t* page_table, int64_t page_size,
                uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
                void* stream, const strata::kernels::KvHostPools* host = nullptr,
-               const strata::kernels::KvHostPools* stage = nullptr);
+               const strata::kernels::KvHostPools* stage = nullptr, int64_t ld_kv = 0);
 
 /// fp32 -> fp16 bits and fp32 -> bf16, n elements (the two activation images of the prompt GEMMs).
 void to_f16(const float* x, uint16_t* y, int64_t n, void* stream);
@@ -203,5 +268,19 @@ void to_bf16(const float* x, uint16_t* y, int64_t n, void* stream, uint16_t* ylo
 void round_f16(const float* x, float* y, int64_t n, void* stream);
 /// Expert blob -> FP16 (Q2_0 values are exact in FP16).
 void blob_dequant_f16(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream);
+/// DFlash2 BF16 prompt tap (contiguous and strided landmark rows -> FP32 tap buffer).
+void df2_tap_rows_bf16(const uint16_t* src_bf16, float* dst, int64_t dst_stride, int64_t N, int n_rows, void* stream);
+void df2_tap_rows_strided_bf16(const uint16_t* src_bf16, float* dst, int64_t dst_stride, int64_t N, int n_rows,
+                               int64_t row_stride, void* stream);
+
+/// R9700 (gfx1201, STRATA_R9700_Q4=1): shared-KV Q_BLK=8 block-union WMMA QSA prompt attention (INT8 KV -> BF16 gated out).
+bool qsa_prompt_attn_q8_r9700(const float* q, const strata::kernels::QsaAttnPools& pools, const int32_t* ids,
+                              const int32_t* steps, int64_t cap, const strata::kernels::QsaShapes& s,
+                              const float* qf, uint16_t* o16, int64_t ld16, int64_t n_q, int64_t max_kv,
+                              void* scratch_attn, void* stream);
+bool qsa_prompt_attn_q4_r9700(const float* q, const strata::kernels::QsaAttnPools& pools, const int32_t* ids,
+                              const int32_t* steps, int64_t cap, const strata::kernels::QsaShapes& s,
+                              const float* qf, uint16_t* o16, int64_t ld16, int64_t n_q, int64_t max_kv,
+                              void* scratch_attn, void* stream);
 
 }  // namespace strata::prefill
