@@ -19,6 +19,7 @@
 #include "strata/artifact/dequant.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/family_layout.hpp"
+#include "strata/core/dflash2.hpp"
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -35,6 +36,7 @@
 #include "strata/prefill/mmq_ids_margin.hpp"
 #include "strata/prefill/moe_mmq.hpp"
 #include "strata/qwen35/context_fit.hpp"
+#include "strata/qwen35/dflash2.hpp"
 #include "strata/qwen35/engine.hpp"
 #include "strata/qwen35/sampling.hpp"
 #include "strata/qwen35/expert_info.hpp"
@@ -1570,6 +1572,8 @@ struct ImgKey {
     bool operator==(const ImgKey& o) const { return cell == o.cell && n == o.n && hash == o.hash; }
 };
 
+using strata::qwen35::is_eos;
+
 struct Engine {
     const Model* m = nullptr;
     cudaStream_t st = nullptr;
@@ -1680,6 +1684,64 @@ struct Engine {
     __half* x16 = nullptr;
     bool use_graph = true;
     int mtp_d = 0;   // MTP drafts per speculative step (0: none; greedy requests only)
+    using Drafter = strata::core::Dflash2Drafter;
+    std::unique_ptr<Drafter> df2;
+    strata::qwen35::DflashOptions df2_opts;
+    float* taps = nullptr;   // fixed address for both the target and draft graphs
+    std::vector<int> tap_slot;
+    int pending = 0;        // committed rows still in taps, ending at pos
+
+    int draft_count() const { return df2 ? df2_opts.drafts : mtp_d; }
+    bool open_df2(const Model& model, const strata::qwen35::DflashOptions& opts, std::string& err) {
+        int device = 0;
+        CK(cudaGetDevice(&device));
+        df2 = std::make_unique<Drafter>();
+        if (!df2->load(opts.pack, device, err)) return false;
+        const auto& g = model.g;
+        const Mat& head = model.head;
+        if (!strata::qwen35::df2_compatible(g.n_embd, g.n_layers, g.n_vocab, df2->n_embd(), df2->vocab_size(),
+                                           df2->mask_token(), df2->tap_layers()) ||
+            df2->n_layers() != 6 || df2->n_kv_heads() != 8 ||
+            (!df2->pack_tap().empty() && df2->pack_tap() != "output") ||
+            head.n_in != g.n_embd || head.n_out != g.n_vocab || !K::native_mmvq_supported(head.type)) {
+            err = "incompatible DFlash2 pack or target head; use incoai/Qwen3.6-35B-A3B-DFlash2";
+            return false;
+        }
+        auto embed = [&model](const int32_t* ids, int n, float* out, cudaStream_t stream) {
+            K::iq_embed_rows(model.embd_type, model.embd, model.embd_row, ids, n, (int) model.g.n_embd, out, stream);
+        };
+        if (!df2->bind_raw(embed, head.d, head.type, head.n_out, {}, err)) return false;
+        df2->set_bidirectional_block();   // is_causal=false, including a strata build with Qwen4 geometry
+        df2->set_max_drafts(opts.drafts);
+        df2_opts = opts;
+        tap_slot.assign(model.layers.size(), -1);
+        for (int i = 0; i < df2->n_taps(); ++i) tap_slot[(size_t) df2->tap_layers()[(size_t) i]] = i;
+        std::fprintf(stderr, "strata-q36: DFlash2 %s, %d drafts, confidence %.3f, full head, %.1f MiB before taps\n",
+                     opts.pack.c_str(), opts.drafts, opts.threshold, (double) df2->vram_bytes() / 1048576.0);
+        return true;
+    }
+
+    // As with CK, stop on an execution error. A failed update leaves an
+    // incomplete ring and cannot be retried against the next request.
+    static void df2_error(const std::string& err) {
+        std::fprintf(stderr, "strata-q36: DFlash2: %s\n", err.c_str());
+        std::exit(1);
+    }
+
+    // Before another forward overwrites taps, consume the last committed
+    // prefix. A following draft instead folds this into its own graph.
+    void flush_taps() {
+        if (!pending) return;
+        CK(cudaStreamSynchronize(st));
+        std::string err;
+        if (!df2->context(taps, pending, pos - pending, err)) df2_error(err);
+        pending = 0;
+    }
+
+    void keep_taps(const int32_t* ids, int rows) {
+        df2->note_rows(ids, rows, pos);
+        pending = rows;
+    }
 
     // ---- sessions: the conversation states.  One for a single-request engine; --batch N keeps N, each with its own
     // recurrent state and KV cache, so N requests run at once: their rows share one decode window (forward_rows).  The
@@ -1969,6 +2031,7 @@ struct Engine {
         const size_t T = (size_t) tmax, N = (size_t) g.n_embd, Kp = (size_t) m->top_k, FF = (size_t) g.n_ff;
         const size_t C = (size_t) g.ssm_conv_channels;
         CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+        if (df2) taps = dalloc(T * N * df2->n_taps());
         x = dalloc(T * N); h = dalloc(T * N); y = dalloc(T * N); hmain = dalloc(T * N);
         qkv = dalloc(T * C); hc = dalloc(T * C); z = dalloc(T * g.ssm_value_dim);
         alpha = dalloc(T * g.ssm_v_heads); beta = dalloc(T * g.ssm_v_heads); gdn_y = dalloc(T * g.ssm_value_dim);
@@ -2261,6 +2324,7 @@ struct Engine {
 
     /// The recurrent state and the cache to a fresh sequence.
     void reset() {
+        if (df2) { pending = 0; df2->reset(); }
         const auto& g = m->g;
         for (size_t l = 0; l < conv.size(); ++l) {
             if (conv[l]) CK(cudaMemsetAsync(conv[l], 0, (size_t) g.ssm_conv_channels * (g.ssm_d_conv - 1) * 4, st));
@@ -3040,6 +3104,13 @@ struct Engine {
             const bool last = l + 1 == m->layers.size();
             layer(m->layers[l], l, T, p0, pos0, graph_mode, verify, last ? m->out_norm : m->layers[l + 1].attn_norm,
                   last ? hmain : h);
+            // Zero-based target layer OUTPUT, before the next RMSNorm.
+            // Pack the residuals as [row][tap][hidden] in the pack's order.
+            if (df2 && tap_slot[l] >= 0) {
+                const size_t bytes = (size_t) N * sizeof(float);
+                CK(cudaMemcpy2DAsync(taps + (size_t) tap_slot[l] * N, df2->n_taps() * bytes,
+                                     x, bytes, bytes, T, cudaMemcpyDeviceToDevice, st));
+            }
         }
         if (heads > 0) head_rows(hmain + (size_t) (T - heads) * N, heads, logits, pick);
     }
@@ -3697,6 +3768,7 @@ struct Engine {
             }
         };
         if (n == 1) {
+            if (df2) flush_taps();
             CK(cudaStreamSynchronize(st));   // the pinned staging is free again
             hpin[0] = toks[0];
             hpin[1] = (int32_t) pos;
@@ -3711,6 +3783,7 @@ struct Engine {
             map_on = false;
             rows_deferred = false;
             CK(cudaMemcpyAsync(hlast, hmain, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
+            if (df2) keep_taps(toks, 1);
             pos += 1;
             after_rows(1);
             ckpt_maybe();   // (a decode step crossed a multiple of the checkpoint interval)
@@ -3719,12 +3792,14 @@ struct Engine {
         }
         for (int64_t i = 0; i < n; i += tmax) {
             const int T = (int) std::min<int64_t>(tmax, n - i);
+            if (df2) flush_taps();
             CK(cudaStreamSynchronize(st));
             hpin[1] = (int32_t) pos;
             CK(cudaMemcpyAsync(tok, toks + i, (size_t) T * 4, cudaMemcpyHostToDevice, st));
             CK(cudaMemcpyAsync(pos0, hpin + 1, 4, cudaMemcpyHostToDevice, st));
             chunk_pictures(pos, T);
             forward(T, pos, i + T == n ? 1 : 0, false, false);
+            if (df2) keep_taps(toks + i, T);
             if (m->has_mtp && mtp_d > 0) {
                 // seeds: h_{q-1} for each row q: hlast, then this chunk's rows 0 .. T - 2 (in `y`, free here)
                 CK(cudaMemcpyAsync(mtp_seed(), hlast, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
@@ -3950,17 +4025,11 @@ struct Engine {
     /// the MTP seed rows of a prompt chunk: a buffer the block's own forward does not use (`moe_out`, [tmax][N])
     float* mtp_seed() { return moe_out; }
 
-    /// One speculative step with D MTP drafts (greedy): `x` is the next token (decided, not processed); `fix` the
+    /// MTP proposals: `x` is the next token (decided, not processed); `fix` the
     /// tokens of the rows the block must redo first (the drafts the last window accepted, seeded by hmain rows
-    /// 0 .. fix.size() - 1 of that window).  Drafts d1 .. dD, then the window [x, d1 .. dD] through the main model;
-    /// returns the accepted count a and writes the picks of rows 0 .. a (row a's pick is the token after them).
-    /// `cancel`: a stop asked for before the state moves keeps only x (the caller then emits no draft), so that a request
-    /// stopped mid-answer leaves the state at the tokens it has shown: a conversation that continues from them (the server's
-    /// hand-over of a stopped request to a batch slot) reuses it instead of reading them again.
-    int spec_step(int x_tok, const std::vector<int32_t>& fix, int D, std::vector<int32_t>& drafts, int32_t* picks,
-                  const std::atomic<bool>* cancel = nullptr) {
+    /// 0 .. fix.size() - 1 of that window).
+    void propose_mtp(int x_tok, const std::vector<int32_t>& fix, int D, std::vector<int32_t>& drafts) {
         const int N = (int) m->g.n_embd;
-        if (main_hybrid) D = std::min<int>(D, (int) (kRebalanceEvery - pos % kRebalanceEvery) - 1);
         const int T0 = (int) fix.size() + 1;   // the redo rows and the row of x
         CK(cudaStreamSynchronize(st));
         // rows of the first MTP call: (hmain row i, fix[i]) at positions pos - fix.size() + i, then (hlast, x) at pos
@@ -3995,7 +4064,33 @@ struct Engine {
             CK(cudaStreamSynchronize(st));
             drafts[(size_t) d] = hpin[2];
         }
-        // the verify window
+    }
+
+    void propose_df2(int x_tok, int cap, std::vector<int32_t>& drafts) {
+        drafts.clear();
+        if (cap == 0) { flush_taps(); return; }
+        CK(cudaStreamSynchronize(st));
+        int32_t ids[Drafter::kDrafts];
+        float probs[Drafter::kDrafts];
+        std::string err;
+        if (!df2->draft(taps, pending, pos - pending, x_tok, ids, probs, err)) df2_error(err);
+        pending = 0;
+        const int n = df2_opts.prefix(probs, cap);
+        for (int i = 0; i < n; ++i) {
+            if (ids[i] < 0 || ids[i] >= m->g.n_vocab) df2_error("draft token outside target vocabulary");
+            drafts.push_back(ids[i]);
+        }
+    }
+
+    // Both drafters use the same target window [x, d1 .. dD]. Row a's
+    // pick follows the accepted prefix. Cancellation commits only x.
+    int spec_step(int x_tok, const std::vector<int32_t>& fix, int64_t remaining, std::vector<int32_t>& drafts,
+                  int32_t* picks, const std::atomic<bool>* cancel = nullptr) {
+        const int N = (int) m->g.n_embd;
+        const int room = main_hybrid ? (int) (kRebalanceEvery - pos % kRebalanceEvery) : kVerify;
+        if (df2) propose_df2(x_tok, df2_opts.limit(remaining, ctx - pos, room), drafts);
+        else propose_mtp(x_tok, fix, std::min(mtp_d, room - 1), drafts);
+        const int D = (int) drafts.size();
         const int T = D + 1;
         hpin[16] = x_tok;
         for (int d = 0; d < D; ++d) hpin[17 + d] = drafts[(size_t) d];
@@ -4007,11 +4102,11 @@ struct Engine {
         rows_deferred = false;
         CK(cudaMemcpyAsync(hpin + 2, pick, (size_t) T * 4, cudaMemcpyDeviceToHost, st));
         CK(cudaStreamSynchronize(st));
-        int a = 0;
-        while (a < D && hpin[2 + a] == drafts[(size_t) a]) ++a;
+        int a = strata::qwen35::accepted_prefix(hpin + 2, drafts, df2 && cancel);
         if (cancel != nullptr && cancel->load()) a = 0;
         for (int i = 0; i <= a; ++i) picks[i] = hpin[2 + i];
         commit(a + 1);
+        if (df2) keep_taps(hpin + 16, a + 1);
         CK(cudaMemcpyAsync(hlast, hmain + (size_t) a * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
         pos += a + 1;
         after_rows(a + 1);
@@ -4035,10 +4130,10 @@ struct Engine {
         reset();
         if (tmax > kGemmT + 1 && ctx > kGemmT + 1) process(toks.data(), kGemmT + 1, [](int64_t) {});   // the smallest GEMM chunk too
         process(&filler, 1, [](int64_t) {});
-        if (mtp_d > 0) {
+        if (draft_count() > 0) {
             std::vector<int32_t> fix, drafts;
             int32_t picks[16];
-            spec_step(filler, fix, mtp_d, drafts, picks);
+            spec_step(filler, fix, draft_count(), drafts, picks);
         }
         CK(cudaStreamSynchronize(st));
         warming = false;
@@ -4050,7 +4145,7 @@ struct Engine {
         tier_wait_ms = tier_launch_ms = 0;
         reset();
         std::fprintf(stderr, "strata-q36: warmed up in %.1f s (one prompt chunk, a decode step%s)\n",
-                     ms_since(t0) / 1000.0, mtp_d > 0 ? ", a speculative step" : "");
+                     ms_since(t0) / 1000.0, draft_count() > 0 ? ", a speculative step" : "");
     }
 
     int greedy() {
@@ -4615,8 +4710,6 @@ std::vector<int32_t> parse_ids(const char* s) {
     return v;
 }
 
-bool is_eos(int t) { return t == 248044 || t == 248046; }
-
 // ------------------------------------------------------------------------------------------------ pictures
 constexpr int32_t kImagePad = 248056;   // <|image_pad|>
 
@@ -5106,6 +5199,7 @@ struct Serve {
                 reuse = best;
             }
         }
+        if (E.df2) E.flush_taps();   // still at the previous request's position
         E.select(s);
         if (reuse == 0) {
             E.reset();   // (no prefix, or none the session holds a GDN checkpoint at or below: read the prompt afresh)
@@ -5127,6 +5221,8 @@ struct Serve {
                 if (k.cell + k.n <= (int64_t) reuse) hold.push_back(k);
             ss.imgs.swap(hold);
         }
+        if (E.df2 && !E.df2->begin_request(ids.data(), (int64_t) ids.size(), (int64_t) reuse, nullptr))
+            E.df2_error("could not restore the prompt ring");
         if (geni) E.set_images(ir.rows, ir.cell_row, ir.mrope, (int64_t) ids.size(), ir.delta);
         else E.clear_images();
         const auto t0 = Clock::now();
@@ -5174,11 +5270,9 @@ struct Serve {
         const auto d0 = Clock::now();
         long long produced = 0, offered = 0, accepted = 0;
         const char* finish = "length";
-        // greedy requests alone with the MTP block: speculative steps of mtp_d drafts (verified, so the text is the greedy
-        // text); sampled ones, and requests beside others, one token at a time
-        // (STRATA_Q36_MTP_SAMPLED=1: opt-in toggle allowing sampled requests to utilize MTP speculative drafting)
+        // DFlash2 verifies greedy requests only, even when the MTP sampling switch is set.
         static const bool mtp_sampled = std::getenv("STRATA_Q36_MTP_SAMPLED") != nullptr && std::string(std::getenv("STRATA_Q36_MTP_SAMPLED")) != "0";
-        const bool spec = E.mtp_d > 0 && (!smp.needs_logits() || mtp_sampled) && !adm;
+        const bool spec = !adm && (E.df2 ? !smp.needs_logits() : E.mtp_d > 0 && (!smp.needs_logits() || mtp_sampled));
         std::vector<int32_t> fix, drafts;
         int32_t picks[16];
         int nx = smp.needs_logits() ? -1 : E.greedy();
@@ -5236,8 +5330,8 @@ struct Serve {
             if (!emit(nx)) break;
             if (n_active > 0) window();
             if (spec && n_active == 0 && E.pos + E.mtp_d + 1 <= E.ctx) {
-                const int a = E.spec_step(nx, fix, E.mtp_d, drafts, picks, &stop);
-                offered += E.mtp_d;
+                const int a = E.spec_step(nx, fix, max_new - produced, drafts, picks, &stop);
+                offered += E.df2 ? (long long) drafts.size() : E.mtp_d;
                 accepted += a;
                 // the state now holds x and every accepted draft, whether or not the answer ends inside them (an end of
                 // answer, max_new): the held tokens say so, so a later request that continues this conversation matches them
@@ -5279,6 +5373,7 @@ struct Serve {
     }
 
     int run() {
+        if (E.df2) std::printf("INFO drafting=dflash2 spec=%d\n", E.draft_count() + 1);
         if (E.n_sess > 1) std::printf("INFO batch_slots=%d slot_cache=1\n", E.n_sess);
         if (E.expert_info.experts > 0) std::fputs(strata::qwen35::expert_info_line(E.expert_info).c_str(), stdout);   // #5012
         std::printf("READY %d stop\n", E.ctx);
@@ -5338,6 +5433,7 @@ int serve(Engine& E) {
 
 int strata::qwen35::run(int argc, char** argv) {
     std::string model, tokens, force, dump_full, emb_file, dump_profile, expert_profile;
+    DflashOptions draft;
     int peer_device = -1, peer_slots = 0, peer_reserve = 600;
     int ctx = 32768, chunk = 0, n_gen = 64, bench_pp = 0, bench_tg = 0, mtp_d = 0, cpu_threads = 0, hybrid_rows = 128;
     double expert_vram = -1.0;
@@ -5370,6 +5466,10 @@ int strata::qwen35::run(int argc, char** argv) {
         else if (a == "--bench-tg") bench_tg = std::atoi(next().c_str());
         else if (a == "--no-graph") graph = false;
         else if (a == "--no-warmup") warm = false;
+        else if (a == "--draft") draft.mode = next();
+        else if (a == "--draft-model") draft.pack = next();
+        else if (a == "--spec") draft.spec = next();
+        else if (a == "--draft-conf") draft.confidence = next();
         else if (a == "--mtp") {
             // a number of drafts; Flash-Next's "--mtp <draft layer dir>" means nothing for this family
             const std::string v = next();
@@ -5412,12 +5512,21 @@ int strata::qwen35::run(int argc, char** argv) {
         } else {
             std::fprintf(stderr,
                          "usage: strata-q36 --model GGUF [--max-context 32768] [--chunk 512] [--no-graph]\n"
+                         "       [--mtp N | --draft dflash2 --draft-model PACK [--spec 2..8] [--draft-conf P]]\n"
                          "       (--serve | --tokens IDS [--n 64] [--force IDS] [--dump-full-logits F] | --bench-pp N "
                          "--bench-tg N)\n");
             return 2;
         }
     }
     if (model.empty()) { std::fprintf(stderr, "strata-q36: --model is required\n"); return 2; }
+    const auto draft_error = draft.validate(mtp_d, batch, batch_mtp, vision, peer_device);
+    if (!draft_error.empty()) { std::fprintf(stderr, "strata-q36: %s\n", draft_error.c_str()); return 2; }
+    if (draft.drafts && (bench_pp || bench_tg || !force.empty() || !dump_full.empty() || !emb_file.empty() ||
+                         draft_vocab >= 0 || hybrid_rows < draft.drafts + 1)) {
+        std::fprintf(stderr, "strata-q36: DFlash2 requires --serve or text --tokens, full draft vocabulary, "
+                             "no forced tokens or logits dump, and --hybrid-rows >= --spec\n");
+        return 2;
+    }
     if (strata::core::apply_default_cuda_module_loading()) {
         std::fprintf(stderr, "strata-q36: volta-forever detected: setting CUDA_MODULE_LOADING=LAZY\n");
     }
@@ -5472,6 +5581,11 @@ int strata::qwen35::run(int argc, char** argv) {
     E.peer_reserve_mib = peer_reserve;
     E.expert_profile = expert_profile;
     E.use_graph = graph;
+    // Reserve the draft weights and ring before the automatic chunk and expert budgets.
+    if (draft.drafts && !E.open_df2(m, draft, err)) {
+        std::fprintf(stderr, "strata-q36: %s\n", err.c_str());
+        return 1;
+    }
     if (chunk == 0) {
         // auto: the largest chunk (4096 .. 1024) that fits beside every expert in VRAM; 2048 when they will not all fit (a prompt chunk streams every layer's
         // experts over PCIe once, so a bigger chunk pays that once for more tokens)
@@ -5594,6 +5708,11 @@ int strata::qwen35::run(int argc, char** argv) {
     }
     const std::vector<int32_t> prompt = parse_ids(tokens.c_str()), forced = parse_ids(force.c_str());
     if (prompt.empty()) { std::fprintf(stderr, "strata-q36: --tokens, --serve or --bench-pp is required\n"); return 2; }
+    if (E.df2 && (n_gen < 0 || (int64_t) prompt.size() + n_gen > ctx ||
+                  std::any_of(prompt.begin(), prompt.end(), [&](int id) { return id < 0 || id >= m.g.n_vocab; }))) {
+        std::fprintf(stderr, "strata-q36: invalid token id, generation length or context overflow\n");
+        return 2;
+    }
     if (!forced.empty()) n_gen = (int) forced.size() + 1;
     FILE* ff = dump_full.empty() ? nullptr : std::fopen(dump_full.c_str(), "wb");
     std::vector<float> lg;
@@ -5611,7 +5730,7 @@ int strata::qwen35::run(int argc, char** argv) {
     E.process(prompt.data(), (int64_t) prompt.size(), [](int64_t) {});
     const double pp_ms = ms_since(t0);
     const auto t1 = Clock::now();
-    if (E.mtp_d > 0 && forced.empty() && !ff) {
+    if (E.draft_count() > 0 && forced.empty() && !ff) {
         long long offered = 0, accepted = 0;
         std::vector<int32_t> fix, drafts;
         int32_t picks[16];
@@ -5619,8 +5738,8 @@ int strata::qwen35::run(int argc, char** argv) {
         while ((int) gen.size() < n_gen) {
             gen.push_back(nx);
             if ((int) gen.size() >= n_gen) break;
-            const int a = E.spec_step(nx, fix, E.mtp_d, drafts, picks);
-            offered += E.mtp_d;
+            const int a = E.spec_step(nx, fix, n_gen - (int) gen.size(), drafts, picks);
+            offered += E.df2 ? (long long) drafts.size() : E.mtp_d;
             accepted += a;
             fix.assign(drafts.begin(), drafts.begin() + a);
             for (int i = 0; i < a && (int) gen.size() < n_gen; ++i) gen.push_back(drafts[(size_t) i]);
@@ -5630,9 +5749,9 @@ int strata::qwen35::run(int argc, char** argv) {
         std::printf("gen:");
         for (int t : gen) std::printf(" %d", t);
         std::printf("\n");
-        std::fprintf(stderr, "strata-q36: prompt %zu tokens in %.1f ms, %zu generated in %.1f ms (%.1f tok/s), MTP %d drafts: "
+        std::fprintf(stderr, "strata-q36: prompt %zu tokens in %.1f ms, %zu generated in %.1f ms (%.1f tok/s), %s %d drafts: "
                      "%lld of %lld accepted (%.0f%%)\n", prompt.size(), pp_ms, gen.size(), ms_since(t1),
-                     gen.size() / (ms_since(t1) / 1000.0), E.mtp_d, accepted, offered,
+                     gen.size() / (ms_since(t1) / 1000.0), E.df2 ? "DFlash2" : "MTP", E.draft_count(), accepted, offered,
                      offered ? 100.0 * accepted / offered : 0.0);
         return 0;
     }

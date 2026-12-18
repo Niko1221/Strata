@@ -94,6 +94,18 @@ class PackWithoutTorch(unittest.TestCase):
         self.assertEqual(f.get_bf16_bits("candidate_selector.predecessor_codebook").dtype, np.uint16)
         self.assertEqual(f.raw("norm.weight")[0], "BF16")
 
+    def test_qwen36_source_and_tap_order(self):
+        # Only the index is under test. Keep the synthetic tensors small.
+        taps = [1, 6, 11, 16, 22, 27, 32, 37]
+        cfg = {**CFG, "hidden_size": 2048, "dflash_config": {**CFG["dflash_config"], "target_layer_ids": taps}}
+        path, out = self.dir / "q36.json", self.dir / "q36.pack"
+        path.write_text(json.dumps(cfg))
+        new.pack(str(self.dir / "model.safetensors"), str(path), str(out), say=lambda *_: None)
+        data = out.read_bytes()
+        index = data[12:12 + struct.unpack("<I", data[8:12])[0]].decode().splitlines()
+        self.assertIn("cfg source incoai/Qwen3.6-35B-A3B-DFlash2", index)
+        self.assertIn("cfg taps 1,6,11,16,22,27,32,37", index)
+
     def test_the_file_has_the_header_the_engine_reads(self):
         out = self.dir / "out.pack"
         size = self.pack(out)
