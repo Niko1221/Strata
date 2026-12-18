@@ -88,11 +88,12 @@ __global__ void k_latent_prep(const __nv_bfloat16* __restrict__ z, int L, float*
 }
 
 // W1: h[p][r] = dot(row r of w1 (4096 x 768), x), one warp per row; grid (4096/8, P)
-__global__ void k_expert_w1(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const float* __restrict__ zp,
-                            const float* __restrict__ zh, const uint8_t* __restrict__ e8p, int K10, float* __restrict__ h) {
+__global__ void k_expert_w1(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
+                            const float* __restrict__ zp, const float* __restrict__ zh, const uint8_t* __restrict__ e8p, int K10,
+                            float* __restrict__ h) {
     constexpr int ROWS = 4096, COLS = 768;
     __shared__ float xs[COLS];
-    const int p = blockIdx.y;
+    const int p = pl ? pl[blockIdx.y] : blockIdx.y;
     const int t = p / K10;
     const ExpDesc d = tab[ids[p]];
     const float* x = (d.flags & 1) ? (zh + (size_t)t * COLS) : (zp + (size_t)t * COLS);
@@ -110,10 +111,11 @@ __global__ void k_expert_w1(const ExpDesc* __restrict__ tab, const int* __restri
 }
 
 // a = clamped relu^2 of h, then (when the w2 matrix wants it) FWHT128 over the 4096; block per pair, 128 threads
-__global__ void k_expert_act(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const float* __restrict__ h,
-                             float clamp_scale, float* __restrict__ a) {
+__global__ void k_expert_act(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
+                             const float* __restrict__ h, float clamp_scale, float* __restrict__ a) {
     __shared__ float s[128];
-    const int p = blockIdx.x, tid = threadIdx.x;
+    const int p = pl ? pl[blockIdx.x] : blockIdx.x;
+    const int tid = threadIdx.x;
     const bool fw = (tab[ids[p]].flags & 2) != 0;
     for (int cb = 0; cb < 4096; cb += 128) {
         const float x = h[(size_t)p * 4096 + cb + tid];
@@ -132,11 +134,11 @@ __global__ void k_expert_act(const ExpDesc* __restrict__ tab, const int* __restr
 }
 
 // W2: y[p][r] = dot(row r of w2 (768 x 4096), a[p]); grid (768/8, P)
-__global__ void k_expert_w2(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const float* __restrict__ a,
-                            const uint8_t* __restrict__ e8p, float* __restrict__ y) {
+__global__ void k_expert_w2(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
+                            const float* __restrict__ a, const uint8_t* __restrict__ e8p, float* __restrict__ y) {
     constexpr int ROWS = 768, COLS = 4096;
     extern __shared__ float xs[];  // 4096 floats
-    const int p = blockIdx.y;
+    const int p = pl ? pl[blockIdx.y] : blockIdx.y;
     const ExpDesc d = tab[ids[p]];
     for (int i = threadIdx.x; i < COLS; i += blockDim.x) xs[i] = a[(size_t)p * COLS + i];
     __syncthreads();
@@ -162,15 +164,139 @@ __global__ void k_expert_combine(const float* __restrict__ y, const float* __res
     }
 }
 
+void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaStream_t st) {
+    k_latent_prep<<<T, 128, 0, st>>>(z, 768, sc.zp, sc.zh);
+}
+// run the pairs in d_pairs[0..np) (or all T*K10 pairs when d_pairs == nullptr); tab is indexed by expert id
+void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale,
+                         const uint8_t* e8p, ExpertScratch& sc, cudaStream_t st) {
+    if (np <= 0) return;
+    k_expert_w1<<<dim3(4096 / 8, np), 256, 0, st>>>(tab, d_ids, d_pairs, sc.zp, sc.zh, e8p, K10, sc.h);
+    k_expert_act<<<np, 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.a);
+    k_expert_w2<<<dim3(768 / 8, np), 256, 4096 * sizeof(float), st>>>(tab, d_ids, d_pairs, sc.a, e8p, sc.y);
+}
+void launch_expert_combine(const float* y, const float* wts, int T, int K10, __nv_bfloat16* z_out, cudaStream_t st) {
+    k_expert_combine<<<T, 256, 0, st>>>(y, wts, K10, z_out);
+}
 void launch_routed_experts(const ExpDesc* tab, const int* d_ids, const float* d_wts, const __nv_bfloat16* z, int T,
                            int K10, float clamp_scale, const uint8_t* e8p, ExpertScratch& sc, __nv_bfloat16* z_out,
                            cudaStream_t st) {
-    const int P = T * K10;
-    k_latent_prep<<<T, 128, 0, st>>>(z, 768, sc.zp, sc.zh);
-    k_expert_w1<<<dim3(4096 / 8, P), 256, 0, st>>>(tab, d_ids, sc.zp, sc.zh, e8p, K10, sc.h);
-    k_expert_act<<<P, 128, 0, st>>>(tab, d_ids, sc.h, clamp_scale, sc.a);
-    k_expert_w2<<<dim3(768 / 8, P), 256, 4096 * sizeof(float), st>>>(tab, d_ids, sc.a, e8p, sc.y);
-    k_expert_combine<<<T, 256, 0, st>>>(sc.y, d_wts, K10, z_out);
+    launch_expert_prep(z, T, sc, st);
+    launch_expert_pairs(tab, d_ids, nullptr, T * K10, K10, clamp_scale, e8p, sc, st);
+    launch_expert_combine(sc.y, d_wts, T, K10, z_out, st);
+}
+
+// ------------------------------------------------------------------------------------------------
+// Compressed trunk: S8_K tensors are re-laid out on the GPU as int8 q[N][K] + float eff[N][K/64] and applied with
+// an int8 GEMV (M <= 8 tokens) or dequantised to BF16 scratch for cuBLAS (M > 8). The tensor is stored FWHT-rotated:
+// W x = W' (H x), so the activation gets the 128-block Walsh-Hadamard transform first.
+// ------------------------------------------------------------------------------------------------
+__global__ void k_relayout_s8(const uint8_t* __restrict__ raw, int8_t* __restrict__ q, float* __restrict__ sc) {
+    const size_t sb = blockIdx.x;
+    const int t = threadIdx.x;  // 256
+    const uint8_t* p = raw + sb * 262;
+    q[sb * 256 + t] = (int8_t)p[6 + t];
+    if (t < 4) {
+        const float D = ld_half_le(p);
+        sc[sb * 4 + t] = D * ((float)p[2 + t] * (1.0f / 255.0f));
+    }
+}
+void launch_relayout_s8(const uint8_t* raw, size_t nsb, int8_t* q, float* sc, cudaStream_t st) {
+    k_relayout_s8<<<(unsigned)nsb, 256, 0, st>>>(raw, q, sc);
+}
+
+// x bf16 [M,K] -> xh float [M,K] (FWHT128 per block when fwht)
+__global__ void k_xprep(const __nv_bfloat16* __restrict__ x, int K, int fwht, float* __restrict__ xh) {
+    __shared__ float s[128];
+    const int m = blockIdx.y, cb = blockIdx.x * 128, tid = threadIdx.x;
+    float v = __bfloat162float(x[(size_t)m * K + cb + tid]);
+    if (fwht) {
+        s[tid] = v;
+        __syncthreads();
+        fwht128_smem(s, tid);
+        v = s[tid];
+    }
+    xh[(size_t)m * K + cb + tid] = v;
+}
+void launch_xprep(const __nv_bfloat16* x, int M, int K, bool fwht, float* xh, cudaStream_t st) {
+    k_xprep<<<dim3(K / 128, M), 128, 0, st>>>(x, K, fwht ? 1 : 0, xh);
+}
+
+template <int MT, typename OutT>
+__global__ void k_gemv_q8(const int8_t* __restrict__ q, const float* __restrict__ sc, const float* __restrict__ xh, int M, int N,
+                          int K, OutT* __restrict__ y) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 8 + warp;
+    if (row >= N) return;
+    float acc[MT];
+    #pragma unroll
+    for (int m = 0; m < MT; ++m) acc[m] = 0.f;
+    const int8_t* qr = q + (size_t)row * K;
+    const float* sr = sc + (size_t)row * (K >> 6);
+    for (int c = 0; c < K; c += 512) {
+        const int base = c + lane * 16;
+        const uint4 qq = *reinterpret_cast<const uint4*>(qr + base);
+        const float e = sr[base >> 6];
+        const int8_t* qb = reinterpret_cast<const int8_t*>(&qq);
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            if (m < M) {
+                const float4* xp = reinterpret_cast<const float4*>(xh + (size_t)m * K + base);
+                float s = 0.f;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float4 xv = xp[i];
+                    s = fmaf((float)qb[4 * i + 0], xv.x, s);
+                    s = fmaf((float)qb[4 * i + 1], xv.y, s);
+                    s = fmaf((float)qb[4 * i + 2], xv.z, s);
+                    s = fmaf((float)qb[4 * i + 3], xv.w, s);
+                }
+                acc[m] = fmaf(e, s, acc[m]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        float a = acc[m];
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+        if (lane == 0 && m < M) y[(size_t)m * N + row] = cvt_out<OutT>(a);
+    }
+}
+template <typename OutT>
+static void gemv_dispatch(const int8_t* q, const float* sc, const float* xh, int M, int N, int K, OutT* y, cudaStream_t st) {
+    const dim3 grid((N + 7) / 8);
+    if (M <= 1) k_gemv_q8<1, OutT><<<grid, 256, 0, st>>>(q, sc, xh, M, N, K, y);
+    else if (M <= 2) k_gemv_q8<2, OutT><<<grid, 256, 0, st>>>(q, sc, xh, M, N, K, y);
+    else if (M <= 4) k_gemv_q8<4, OutT><<<grid, 256, 0, st>>>(q, sc, xh, M, N, K, y);
+    else k_gemv_q8<8, OutT><<<grid, 256, 0, st>>>(q, sc, xh, M, N, K, y);
+}
+void launch_gemv_q8_bf16(const int8_t* q, const float* sc, const float* xh, int M, int N, int K, __nv_bfloat16* y, cudaStream_t st) {
+    gemv_dispatch<__nv_bfloat16>(q, sc, xh, M, N, K, y, st);
+}
+void launch_gemv_q8_f32(const int8_t* q, const float* sc, const float* xh, int M, int N, int K, float* y, cudaStream_t st) {
+    gemv_dispatch<float>(q, sc, xh, M, N, K, y, st);
+}
+
+// q8 -> BF16 [N,K] (with the inverse FWHT128 over the columns), block per row
+__global__ void k_dequant_q8(const int8_t* __restrict__ q, const float* __restrict__ sc, int K, int fwht, __nv_bfloat16* __restrict__ out) {
+    __shared__ float s[128];
+    const int row = blockIdx.x, tid = threadIdx.x;
+    for (int cb = 0; cb < K; cb += 128) {
+        const size_t idx = (size_t)row * K + cb + tid;
+        float v = (float)q[idx] * sc[idx >> 6];
+        if (fwht) {
+            s[tid] = v;
+            __syncthreads();
+            fwht128_smem(s, tid);
+            v = s[tid];
+        }
+        out[idx] = __float2bfloat16_rn(v);
+        __syncthreads();
+    }
+}
+void launch_dequant_q8(const int8_t* q, const float* sc, int N, int K, bool fwht, __nv_bfloat16* out, cudaStream_t st) {
+    k_dequant_q8<<<N, 128, 0, st>>>(q, sc, K, fwht ? 1 : 0, out);
 }
 
 // Section 5 helper: decode n elements of a [1, n] row into floats (and the fwht'ed x dot) - used by ncx s5check
