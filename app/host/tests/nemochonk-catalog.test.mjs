@@ -22,7 +22,8 @@ const mcp = readFileSync(join(root, '..', '..', 'terminal', 'tools', 'strata_mcp
 const NOTE = 'NemoChonk-Nano-95B-A7B has no engine for an AMD card on windows-x86_64 in this release yet: it runs on an NVIDIA card on Windows or Linux.';
 /** one row as nemochonk_fit_row writes it */
 const row = (over = {}) => ({ tier: 'B', tier_word: 'hybrid', placement: { vram_gb: 7.4, ram_gb: 40.1, ssd_gb: 0 }, mode: 'ram_vram_zero_ssd', words: 'hot experts on the card, the rest in RAM', recommended: true, unified: false, context: 131072,
-  warnings: [], feasible: true, need_more_gb: 0, vision: true, dmtp5: true, kv: 'bf16', elastic: false, resident_pct: 38, backend: 'cuda', mac: false, no_card: false, cards: 1, shipped: true, backend_words: null, ...over });
+  warnings: [], feasible: true, need_more_gb: 0, vision: true, dmtp5: true, kv: 'bf16', elastic: false, resident_pct: 38, backend: 'cuda', mac: false, no_card: false, cards: 1, shipped: true, backend_words: null,
+  vision_words: 'Pictures: read on the processor (needs ~1.6 GiB RAM)', vision_device: 'cpu', vision_ram_gib: 1.62, drafting_words: null, ...over });
 const size = (model, over = {}, nemo = {}) => ({ id: `nemochonk-${model.toLowerCase()}`, model, about: '', download_gb: model === 'Ultra' ? 50.7 : 38.2, ram_needed_gb: 16, experts_gb: 40, memory_gb: 50, fit_gb: 50, on_this_pc: null, installed: false, images: true, nemochonk: row(nemo), ...over });
 const family = sizes => ({ family: 'nemochonk', title: 'NemoChonk-Nano-95B-A7B', about: '', experimental: false, images: true, sizes });
 const offered = family([size('Ultra'), size('Compact', {}, { recommended: false, tier: 'C', mode: 'cross_tier_ssd' })]);
@@ -131,6 +132,38 @@ test('drafting is off by default: Auto is off, the fit counts the 1 GiB shard on
   const control = src('server/native-control.mjs');
   assert.match(control, /mtp:word==='off'\?'off':word\?'on':undefined/, 'setup is told --mtp on only when the person said on');
   assert.match(src('server/nemochonk.mjs'), /^export const NEMOCHONK_DEFAULT_DMTP5 = false;/m);
+});
+
+test('sycl: the row alone (shipped false, backend_words) and the size (offered false, offered_note) give no Load and the note', async () => {
+  const lib = await bundle('./src/lib/nemochonk-catalog');
+  const { nativeCatalogModels } = await bundle('./src/lib/native-catalog');
+  const WORDS = 'NemoChonk-Nano-95B-A7B: coming in a later version for Intel Arc cards.';
+  const sycl = { shipped: false, backend: 'sycl', backend_words: WORDS };
+  // the size with both words, as the launch fork writes it
+  const full = family([size('Ultra', { offered: false, offered_note: WORDS }, sycl), size('Compact', { offered: false, offered_note: WORDS }, sycl)]);
+  // the row alone: no offered word on the size at all
+  const rowOnly = family([size('Ultra', {}, sycl), size('Compact', {}, sycl)]);
+  for (const fam of [full, rowOnly]) {
+    for (const sz of fam.sizes) {
+      assert.equal(lib.nemochonkNotOffered(sz), true, sz.id);
+      assert.equal(lib.nemochonkNotOfferedNote(sz), WORDS, sz.id);
+      assert.equal(engineRefusal({ families: [fam] }, sz.id, { version: '0.2.35' }), WORDS, 'the host starts neither a download nor a load');
+      assert.equal(engineRefusal(markEngine({ families: [fam] }, { version: '0.2.35', source: 'feed' }), sz.id, { version: '0.2.35' }), WORDS);
+    }
+    const group = nativeCatalogModels([fam]).find(g => g.family === 'nemochonk');
+    assert.equal(group.sizes.length, 2, 'the Models page lists them (greyed), the setup screen does not');
+    assert.deepEqual(lib.withoutUnofferedNemochonk(nativeCatalogModels([fam])).map(g => g.family).filter(f => f === 'nemochonk'), []);
+  }
+  // the Load button of the page is off by the note, whatever the fit says
+  assert.match(src('src/components/NativeModels.tsx'), /\|\| !!nemoNotOffered \|\| lingNoEngine/);
+});
+
+test('the Models page says where pictures are read and why drafting is missing with the sentences of the row', () => {
+  const models = src('src/components/NativeModels.tsx');
+  assert.match(models, /vision === 'yes' && selectedSize\?\.nemochonk\?\.vision_words \? selectedSize\.nemochonk\.vision_words : nemochonkPicturesNote\(nemoPictures\)/, 'Automatic: the row\'s sentence; a chosen device: the line of the choice');
+  assert.match(models, /isNemoSelected && selectedSize\?\.nemochonk\?\.drafting_words \? <p className="small muted native-vision-note" role="status">\{tr\(selectedSize\.nemochonk\.drafting_words\)\}/);
+  const type = src('src/lib/native.ts');
+  for (const key of ['vision_words?:string', "vision_device?:'cpu'|'gpu'|null", 'vision_ram_gib?:number', 'drafting_words?:string|null']) assert.ok(type.includes(key), key);
 });
 
 test('nothing in the app still reads a field the row does not have', () => {

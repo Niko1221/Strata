@@ -40,6 +40,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -127,6 +128,12 @@ def cmake_dialect(src: Path) -> str:
     return "pack" if "NEMOCHONK_CUDA" in text else "pr"
 
 
+def cmake_target(src: Path) -> str:
+    """The CMake target that is shipped as strata-nemochonk: `ncx` (the .strata v3.1 pack runtime of nc-cuda: it prints `strata-nemochonk <ver> (ncx runtime ...)` and takes --serve) when the tree
+    builds it, else the target named strata-nemochonk.  The package's program is always named strata-nemochonk[.exe]; the binary is copied under that name."""
+    return "ncx" if has_option(src, "add_executable(ncx ") else PROGRAM
+
+
 def has_option(src: Path, option: str) -> bool:
     try:
         return option in (Path(src) / "CMakeLists.txt").read_text(encoding="utf-8", errors="replace")
@@ -149,9 +156,51 @@ class Plan(dict):
     """The whole build as data: nothing here starts a process."""
 
 
+BUILD_ID_RE = re.compile(r"^[0-9a-f]{12}(-dirty)?\+[a-z0-9.]+-[a-z0-9_-]+$")
+#: the platform word at the end of a build id: unique per feed row (linux x86_64 and aarch64, Windows and Mac differ even with one commit and one toolchain)
+ARCH_WORDS = {"linux-x86_64": "x86_64", "linux-aarch64": "aarch64", "windows-x86_64": "win-x86_64", "macos-arm64": "macos-arm64"}
+
+
+def source_commit(repo: Path) -> str:
+    """The 12-hex commit of the engine source tree (`-dirty` when engine/, tools/packaging or terminal/strata_control have uncommitted changes); 12 zeros when git cannot say (a source archive)."""
+    try:
+        sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "--short=12", "HEAD"], capture_output=True, text=True, timeout=30).stdout.strip()
+        if not re.fullmatch(r"[0-9a-f]{12}", sha):
+            return "0" * 12
+        dirty = subprocess.run(["git", "-C", str(repo), "status", "--porcelain", "--", "engine", "tools/packaging", "terminal/strata_control"], capture_output=True, text=True, timeout=60).stdout.strip()
+        return sha + ("-dirty" if dirty else "")
+    except (OSError, subprocess.SubprocessError):
+        return "0" * 12
+
+
+def toolchain_word(backend: str, variant: str, toolkit_version: str = "") -> str:
+    """cuda13.0 / cuda12.9 (the nvcc's own version; the variant's major when it is not known yet), rocm7.1, oneapi2025.2, metal, cpu."""
+    if backend == "cuda":
+        return "cuda" + (toolkit_version or TOOLKIT_MAJOR[variant])
+    if backend == "hip":
+        return "rocm" + toolkit_version if toolkit_version else "rocm"
+    if backend == "sycl":
+        return "oneapi" + toolkit_version if toolkit_version else "oneapi"
+    return backend
+
+
+def make_build_id(commit: str, platform: str, backend: str, variant: str, toolkit_version: str = "") -> str:
+    """`<12hex source commit>+<toolchain>-<platform word>`, e.g. 3f9a1c0b2d4e+cuda13.0-x86_64 / 3f9a1c0b2d4e+cuda13.0-aarch64: the commit, the toolchain and the row (os + cpu) are all in it."""
+    return f"{commit}+{toolchain_word(backend, variant, toolkit_version)}-{ARCH_WORDS[platform]}"
+
+
+def finalize_build_id(plan: "Plan", toolkit_version: str) -> None:
+    """Put the id made with the toolkit's real version into every place that carries it: plan["build_id"], BUILD.json's content and the package command's --build-id."""
+    bid = make_build_id(plan["commit"], plan["platform"], plan["backend"], plan["variant"], toolkit_version)
+    plan["build_id"] = bid
+    plan["build_json"]["build_id"] = bid
+    pk = plan["package"]
+    pk[pk.index("--build-id") + 1] = bid
+
+
 def make_plan(*, backend: str, platform: str | None = None, variant: str | None = None, cuda_archs: str = "", hip_archs: str = "", sycl_targets: str = "",
               ptx_mxf4: bool = False, extra_cmake: list[str] | None = None, build_dir: Path | None = None, out: Path | None = None, repo: Path | None = None,
-              version: str | None = None, dialect: str | None = None) -> Plan:
+              version: str | None = None, dialect: str | None = None, commit: str | None = None, toolkit_version: str = "", target: str | None = None) -> Plan:
     repo = Path(repo or REPO)
     platform = platform or host_platform()
     if platform not in PLATFORMS:
@@ -223,8 +272,10 @@ def make_plan(*, backend: str, platform: str | None = None, variant: str | None 
         cfg = ["bash", str(src / "metal" / "build_mac.sh")]
         toolkit = "xcode-clt"
     cfg += list(extra_cmake or [])
-    build_cmd = ["cmake", "--build", str(build), "--target", PROGRAM, "-j", str(os.cpu_count() or 4)] if backend != "metal" else []
-    build_id = f"release-{ver}-nemochonk-{platform.split('-')[0]}-{backend}" + (f"-{variant}" if variant else "")
+    target = target or cmake_target(src)
+    build_cmd = ["cmake", "--build", str(build), "--target", target, "-j", str(os.cpu_count() or 4)] if backend != "metal" else []
+    commit = commit or source_commit(repo)
+    build_id = make_build_id(commit, platform, backend, variant, toolkit_version)
     # the arguments in order: arch words, driver floor, variant, platform, id, shape, entry, includes
     package_cmd = [sys.executable, str(PACK / "package_engine.py"), "--src", "<stage>", "--backend", backend, "--version", ver, "--out", str(outdir)]
     for a in manifest_archs:
@@ -239,10 +290,10 @@ def make_plan(*, backend: str, platform: str | None = None, variant: str | None 
     if backend == "hip" and platform.startswith("windows"):
         package_cmd += ["--tree"]
     build_json = {"version": ver, "source": "tools/packaging/nemochonk/build.py", "backend": backend, "variant": variant, "shape": SHAPE, "platform": platform, "archs": cmake_archs,
-                  "manifest_archs": manifest_archs, "build_id": build_id, "model_family": MODEL_FAMILY, "toolkit": toolkit, "ptx_mxf4": bool(ptx_mxf4), "cmake_dialect": dialect}
+                  "manifest_archs": manifest_archs, "build_id": build_id, "model_family": MODEL_FAMILY, "toolkit": toolkit, "ptx_mxf4": bool(ptx_mxf4), "cmake_dialect": dialect, "commit": commit}
     return Plan(version=ver, platform=platform, backend=backend, variant=variant, program=exe, build_dir=str(build), out=str(outdir), configure=cfg, build=build_cmd,
                 package=package_cmd, manifest_archs=manifest_archs, cmake_archs=cmake_archs, min_driver=({"nvidia": MIN_DRIVER[variant]} if backend == "cuda" else {}),
-                build_id=build_id, build_json=build_json, notes=notes, spark=spark, dialect=dialect, version_line_prefix=f"{PROGRAM} {ver}")
+                build_id=build_id, commit=commit, target=target, build_json=build_json, notes=notes, spark=spark, dialect=dialect, version_line_prefix=f"{PROGRAM} {ver}")
 
 
 # ------------------------------------------------------------------------------------------------ execution (never reached by --dry-run)
@@ -261,13 +312,26 @@ def sh(cmd: list[str], *, vcvars: str | None = None, env: dict | None = None, cw
 
 
 def check_toolkit(plan: Plan, args) -> None:
-    if plan["backend"] == "cuda" and not plan["platform"].startswith("windows"):
-        got = subprocess.run(["nvcc", "--version"], capture_output=True, text=True).stdout
-        word = next((w for w in got.replace(",", " ").split() if w[:1].isdigit() and "." in w), "")
-        want = TOOLKIT_MAJOR[plan["variant"]]
-        if not word.startswith(want + "."):
-            raise SystemExit(f"build.py: {plan['variant']} needs the CUDA {want} toolkit; nvcc here says {word or 'nothing'}")
-        plan["build_id"] += f"-cuda{word}"
+    """Find the toolkit's own version and write it into the build id (manifest, BUILD.json and the package command all carry it: finalize_build_id)."""
+    backend, version = plan["backend"], ""
+    if backend == "cuda":
+        if plan["platform"].startswith("windows"):
+            root = args.cuda_root or os.environ.get("CUDA_PATH_V" + ("13_0" if plan["variant"] == "cuda13" else "12_9")) or ""
+            tail = Path(root).name.lstrip("vV") if root else ""
+            version = tail if tail[:1].isdigit() else ""
+        else:
+            got = subprocess.run(["nvcc", "--version"], capture_output=True, text=True).stdout
+            version = next((w for w in got.replace(",", " ").split() if w[:1].isdigit() and "." in w), "")
+            want = TOOLKIT_MAJOR[plan["variant"]]
+            if not version.startswith(want + "."):
+                raise SystemExit(f"build.py: {plan['variant']} needs the CUDA {want} toolkit; nvcc here says {version or 'nothing'}")
+    elif backend == "hip":
+        info = Path(args.rocm or os.environ.get("ROCM_PATH") or "/opt/rocm") / ".info" / "version"
+        version = info.read_text(encoding="utf-8").strip().split("-")[0] if info.is_file() else ""
+    elif backend == "sycl" and shutil.which("icpx"):
+        got = subprocess.run(["icpx", "--version"], capture_output=True, text=True).stdout
+        version = next((w for w in got.replace(",", " ").split() if w[:1].isdigit() and "." in w), "")
+    finalize_build_id(plan, version)
 
 
 def find_exe(build: Path, name: str) -> Path | None:
@@ -333,7 +397,7 @@ def execute(plan: Plan, args) -> int:
     else:
         sh(plan["configure"], vcvars=vcvars)
         sh(plan["build"], vcvars=vcvars)
-        exe = find_exe(build, plan["program"])
+        exe = find_exe(build, plan["target"] + (".exe" if plat.startswith("windows") else ""))
     if exe is None or not exe.is_file():
         print(f"build.py: {plan['program']} was not built in {build}", file=sys.stderr)
         return 1
@@ -411,12 +475,15 @@ def main(argv=None) -> int:
     ap.add_argument("--oneapi", default=os.environ.get("ONEAPI_ROOT") or "")
     ap.add_argument("--extra-cmake", default="", help="more configure arguments, space separated")
     ap.add_argument("--dialect", choices=("pack", "pr"), default=None, help="the engine tree's CMake: default read from engine/src/nemochonk/CMakeLists.txt (see cmake_dialect)")
+    ap.add_argument("--commit", default=None, help="the 12-hex source commit for the build id (default: git HEAD of the source tree, with -dirty when engine/ or the packaging changed)")
+    ap.add_argument("--toolkit-version", default="", help="the toolchain version for the build id of a dry run (a real build reads it: nvcc 13.0, ROCm, icpx)")
+    ap.add_argument("--cmake-target", default=None, help="the CMake target whose program is shipped as strata-nemochonk (default: ncx when the tree has the ncx .strata runtime, else strata-nemochonk)")
     ap.add_argument("--repo", type=Path, default=None, help="a source tree other than this checkout (tests: a patched copy of engine/)")
     ap.add_argument("--dry-run", action="store_true", help="print the plan as JSON and stop: no toolchain is looked for, nothing is built")
     a = ap.parse_args(argv)
     a.extra = a.extra_cmake.split()
     plan = make_plan(backend=a.backend, platform=a.platform, variant=a.variant, cuda_archs=a.cuda_archs, hip_archs=a.hip_archs, sycl_targets=a.sycl_targets, ptx_mxf4=a.ptx_mxf4,
-                     extra_cmake=a.extra, build_dir=a.build_dir, out=a.out, version=a.version or None, repo=a.repo, dialect=a.dialect)
+                     extra_cmake=a.extra, build_dir=a.build_dir, out=a.out, version=a.version or None, repo=a.repo, dialect=a.dialect, commit=a.commit, toolkit_version=a.toolkit_version, target=a.cmake_target)
     if a.dry_run:
         print(json.dumps(plan, indent=1))
         return 0

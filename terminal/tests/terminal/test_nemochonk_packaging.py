@@ -38,6 +38,8 @@ VERSION = engine_version.engine_version()
 WINDOWS = os.name == "nt"
 HERE = components.host_platform()
 EXE = "strata-nemochonk.exe" if WINDOWS else "strata-nemochonk"
+PLATFORM = HERE if HERE != "macos-arm64" else "linux-x86_64"
+GOOD_ID = f"3f9a1c0b2d4e+cuda13.0-{build.ARCH_WORDS[PLATFORM]}"
 
 
 class Registry(unittest.TestCase):
@@ -154,7 +156,7 @@ class Plan(unittest.TestCase):
             self.assertFalse([x for x in pk if str(x).endswith((".strata", ".gguf"))], pk)
             self.assertEqual(p["build_json"]["shape"], "nemochonk")
             self.assertEqual(p["build_json"]["model_family"], "nemochonk-nano-95b-a7b")
-            self.assertIn(VERSION, p["build_id"])
+            self.assertTrue(build.BUILD_ID_RE.match(p["build_id"]), p["build_id"])
 
     def test_cuda_arch_words(self):
         self.assertEqual(build.manifest_cuda_archs("90a;120a;121a"), ["sm_90", "sm_120", "sm_121", "compute_121"])
@@ -237,6 +239,124 @@ class PrEngineTree(unittest.TestCase):
         self.assertEqual(self.plan("metal", "macos-arm64")["manifest_archs"], ["apple-gpu"])
 
 
+class BuildId(unittest.TestCase):
+    """Rows of the feed differ by id: <12hex source commit>+<toolchain>-<platform word>, and the id reaches the manifest and BUILD.json."""
+
+    def test_the_two_linux_rows_have_different_ids_with_the_commit_in_them(self):
+        a = build.make_plan(backend="cuda", platform="linux-x86_64", dialect="pack", commit="3f9a1c0b2d4e", toolkit_version="13.0")
+        b = build.make_plan(backend="cuda", platform="linux-aarch64", dialect="pack", commit="3f9a1c0b2d4e", toolkit_version="13.0")
+        self.assertEqual(a["build_id"], "3f9a1c0b2d4e+cuda13.0-x86_64")
+        self.assertEqual(b["build_id"], "3f9a1c0b2d4e+cuda13.0-aarch64")
+        for p in (a, b):
+            self.assertTrue(build.BUILD_ID_RE.match(p["build_id"]), p["build_id"])
+            self.assertEqual(p["package"][p["package"].index("--build-id") + 1], p["build_id"])
+            self.assertEqual(p["build_json"]["build_id"], p["build_id"])
+            self.assertEqual(p["build_json"]["commit"], "3f9a1c0b2d4e")
+
+    def test_every_row_of_the_grid_is_unique(self):
+        ids = set()
+        rows = (("cuda", "linux-x86_64", "cuda13"), ("cuda", "linux-x86_64", "cuda12"), ("cuda", "linux-aarch64", "cuda13"), ("cuda", "windows-x86_64", "cuda13"),
+                ("cuda", "windows-x86_64", "cuda12"), ("hip", "linux-x86_64", None), ("hip", "windows-x86_64", None), ("sycl", "linux-x86_64", None), ("metal", "macos-arm64", None))
+        for backend, platform, variant in rows:
+            ids.add(build.make_plan(backend=backend, platform=platform, variant=variant, dialect="pack", commit="3f9a1c0b2d4e")["build_id"])
+        self.assertEqual(len(ids), len(rows), ids)
+
+    def test_the_toolkit_version_found_at_build_time_reaches_every_place(self):
+        p = build.make_plan(backend="cuda", platform="linux-x86_64", dialect="pack", commit="3f9a1c0b2d4e")
+        self.assertEqual(p["build_id"], "3f9a1c0b2d4e+cuda13-x86_64")                     # the dry run knows only the variant's major
+        build.finalize_build_id(p, "13.0.88")
+        self.assertEqual(p["build_id"], "3f9a1c0b2d4e+cuda13.0.88-x86_64")
+        self.assertEqual(p["build_json"]["build_id"], p["build_id"])
+        self.assertEqual(p["package"][p["package"].index("--build-id") + 1], p["build_id"])
+
+    def test_the_commit_is_read_from_git_of_the_source_tree(self):
+        sha = build.source_commit(REPO)
+        self.assertRegex(sha, r"^[0-9a-f]{12}(-dirty)?$")
+        self.assertEqual(build.source_commit(Path(tempfile.gettempdir()) / "no-such-repo"), "0" * 12)
+
+    def test_verify_and_build_share_the_words(self):
+        self.assertEqual(verify.BUILD_ID_RE.pattern, build.BUILD_ID_RE.pattern)
+        self.assertEqual(verify.ARCH_WORDS, build.ARCH_WORDS)
+
+    def test_verify_refuses_an_id_without_commit_or_with_the_wrong_row(self):
+        dir_ = tempfile.TemporaryDirectory(prefix="strata-ncid-")
+        self.addCleanup(dir_.cleanup)
+        root = Path(dir_.name)
+        folder = make_package(root)
+        comp = ec.read_manifest_any(folder)
+        self.assertEqual(verify.build_id_problems(folder, comp), [])
+        for bad in ("release-0.1.84-nemochonk-linux-cuda-cuda13", "test-0.1.84", "3f9a1c0b2d4e+cuda13.0-" + ("aarch64" if WINDOWS else "win-x86_64")):
+            (folder / "BUILD.json").write_text(json.dumps({"build_id": bad}), encoding="utf-8")
+            self.assertTrue(verify.build_id_problems(folder, comp), bad)
+        (folder / "BUILD.json").write_text(json.dumps({"build_id": "ffffffffffff+cuda13.0-" + build.ARCH_WORDS[PLATFORM]}), encoding="utf-8")
+        self.assertTrue(any("BUILD.json build_id" in p for p in verify.build_id_problems(folder, comp)))
+
+
+class NcxTarget(unittest.TestCase):
+    def test_a_tree_with_the_ncx_runtime_ships_it_under_the_program_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp)
+            (src / "CMakeLists.txt").write_text("add_executable(strata-nemochonk nc_main.cpp)\nadd_executable(ncx ncx/ncx_main.cu)\n", encoding="utf-8")
+            self.assertEqual(build.cmake_target(src), "ncx")
+            (src / "CMakeLists.txt").write_text("add_executable(strata-nemochonk nc_main.cpp)\n", encoding="utf-8")
+            self.assertEqual(build.cmake_target(src), "strata-nemochonk")
+        p = build.make_plan(backend="cuda", platform="linux-x86_64", dialect="pack", target="ncx")
+        self.assertEqual(p["build"][3:5], ["--target", "ncx"])
+        self.assertEqual(p["program"], "strata-nemochonk")
+
+
+class NcxRuntimeVerification(unittest.TestCase):
+    """verify_pkg against a stand-in that answers like the ncx runtime: --version names the program; no --help flag text (usage on stderr, exit 1); no --doctor."""
+
+    NCX = {("--version",): (0, "strata-nemochonk %s (ncx runtime, NemoChonk .strata v3.1, CUDA)\n" % VERSION, ""),
+           ("--help",): (1, "", "ncx: no command (use serve / --serve, --info FILE, --version)\n"),
+           ("--doctor", "--json"): (1, "", "ncx: no command (use serve / --serve, --info FILE, --version)\n"),
+           (): (1, "", "usage: ncx s5check|run|golden|dumptaps --model PACK ...\n")}
+
+    def run_check(self, table, **kw):
+        tmp = tempfile.TemporaryDirectory(prefix="strata-ncx-")
+        self.addCleanup(tmp.cleanup)
+        folder = make_package(Path(tmp.name))
+
+        def fake(argv, **_kw):
+            code, out, err = table.get(tuple(argv[1:]), (127, "", "not found"))
+            return subprocess.CompletedProcess(argv, code, out, err)
+        from unittest import mock
+        notes: list[str] = []
+        with mock.patch.object(verify.subprocess, "run", fake):
+            problems = verify.check(folder, run=True, notes=notes, **kw)
+        return problems, notes
+
+    def test_the_ncx_answers_pass_with_warnings_only(self):
+        problems, notes = self.run_check(self.NCX)
+        self.assertEqual(problems, [], notes)
+        self.assertTrue(any(n.startswith("WARN: --help") for n in notes), notes)
+        self.assertTrue(any("--doctor: not in this engine" in n for n in notes), notes)
+
+    def test_a_program_that_answers_nothing_is_refused(self):
+        problems, _ = self.run_check({(): (1, "", ""), ("--version",): (1, "", "")})
+        self.assertTrue(any("--version said" in p for p in problems), problems)
+
+    def test_a_version_line_that_does_not_name_the_program_is_a_warning_when_the_program_ran(self):
+        table = dict(self.NCX)
+        table[("--version",)] = (0, VERSION + "\n", "")
+        problems, notes = self.run_check(table)
+        self.assertEqual(problems, [], notes)
+        self.assertTrue(any("version is not checked" in n for n in notes), notes)
+
+    def test_a_wrong_version_in_a_named_line_is_still_refused(self):
+        table = dict(self.NCX)
+        table[("--version",)] = (0, "strata-nemochonk 0.2.33 (ncx runtime)\n", "")
+        problems, _ = self.run_check(table)
+        self.assertTrue(any("0.2.33" in p for p in problems), problems)
+
+    def test_a_doctor_that_exists_is_still_held_to_its_words(self):
+        table = dict(self.NCX)
+        table[("--doctor", "--json")] = (0, json.dumps({"ok": True, "engine": "strata-nemochonk", "version": VERSION, "backend_mode": "sim_gpu"}), "")
+        problems, _ = self.run_check(table)
+        self.assertTrue(any("sim_gpu" in p for p in problems), problems)
+
+
 class DoctorTolerance(unittest.TestCase):
     def result(self, code, out="", err=""):
         return subprocess.CompletedProcess([], code, out, err)
@@ -251,7 +371,7 @@ class DoctorTolerance(unittest.TestCase):
 def make_stage(folder: Path, *, extra: dict | None = None, version: str = VERSION, exe_bytes: bytes = b"strata-nemochonk program bytes " * 50, notice: str | None = None) -> Path:
     folder.mkdir(parents=True)
     (folder / EXE).write_bytes(exe_bytes)
-    (folder / "BUILD.json").write_text(json.dumps({"version": version, "shape": "nemochonk", "backend": "cuda"}), encoding="utf-8")
+    (folder / "BUILD.json").write_text(json.dumps({"version": version, "shape": "nemochonk", "backend": "cuda", "build_id": GOOD_ID}), encoding="utf-8")
     (folder / "licenses").mkdir()
     (folder / "licenses" / "NOTICE-nemochonk.txt").write_text(notice if notice is not None else (NC / "NOTICE-nemochonk.txt").read_text(encoding="utf-8"), encoding="utf-8")
     for name, body in (extra or {}).items():
@@ -265,7 +385,7 @@ def make_package(root: Path, *, version: str = VERSION, backend: str = "cuda", a
     out = root / "out"
     out.mkdir(exist_ok=True)
     return package_engine.build(stage, backend, version, HERE if backend != "cuda" or HERE != "macos-arm64" else "linux-x86_64", out, archs=archs, min_driver={"nvidia": "580.65"} if backend == "cuda" else None,
-                                build_id=f"test-{version}", include=["licenses/*"], shape=shape, variant="cuda13" if backend == "cuda" else "")
+                                build_id=GOOD_ID, include=["licenses/*"], shape=shape, variant="cuda13" if backend == "cuda" else "")
 
 
 class VerifyPackage(unittest.TestCase):
@@ -287,7 +407,7 @@ class VerifyPackage(unittest.TestCase):
             stage = make_stage(sub / "stage", extra={bad: b"x" * 64})
             out = sub / "out"
             out.mkdir()
-            folder = package_engine.build(stage, "cuda", VERSION, HERE if HERE != "macos-arm64" else "linux-x86_64", out, archs=("sm_86",), min_driver={"nvidia": "580.65"}, build_id="t", tree=True,
+            folder = package_engine.build(stage, "cuda", VERSION, HERE if HERE != "macos-arm64" else "linux-x86_64", out, archs=("sm_86",), min_driver={"nvidia": "580.65"}, build_id=GOOD_ID, tree=True,
                                           shape="nemochonk", variant="cuda13")
             problems = verify.check(folder, run=False)
             self.assertTrue(any("model file" in p for p in problems), (bad, problems))
@@ -304,7 +424,7 @@ class VerifyPackage(unittest.TestCase):
         stage = make_stage(self.root / "stage-plain")
         out = self.root / "out-plain"
         out.mkdir()
-        folder = package_engine.build(stage, "cuda", VERSION, HERE if HERE != "macos-arm64" else "linux-x86_64", out, entry=EXE, archs=("sm_86",), min_driver={"nvidia": "580.65"}, build_id="t",
+        folder = package_engine.build(stage, "cuda", VERSION, HERE if HERE != "macos-arm64" else "linux-x86_64", out, entry=EXE, archs=("sm_86",), min_driver={"nvidia": "580.65"}, build_id=GOOD_ID,
                                       include=["licenses/*"], variant="cuda13")
         self.assertTrue(any("not the NemoChonk engine" in p for p in verify.check(folder, run=False)))
 

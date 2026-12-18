@@ -8,7 +8,7 @@ export const NEMOCHONK_FAMILY_ID = 'nemochonk';
 
 export const NEMOCHONK_ROW_KEYS = [
   'tier', 'tier_word', 'placement', 'mode', 'words', 'recommended', 'unified', 'context', 'warnings', 'feasible', 'need_more_gb', 'vision', 'dmtp5', 'kv', 'elastic', 'resident_pct',
-  'backend', 'mac', 'no_card', 'cards', 'shipped', 'backend_words',
+  'backend', 'mac', 'no_card', 'cards', 'shipped', 'backend_words', 'vision_words', 'vision_device', 'vision_ram_gib', 'drafting_words',
 ] as const;
 
 /** Drafting is OFF by default (0.2.35): mirrors server/nemochonk.mjs NEMOCHONK_DEFAULT_DMTP5 and nemochonk_family.DEFAULT_DMTP5. */
