@@ -4727,16 +4727,19 @@ __global__ void k_s8k_gemv(const __nv_bfloat16* __restrict__ A,
         __half D_h;
         memcpy(&D_h, blk, 2);
         const float eff = __half2float(D_h) * ((float)blk[2 + g] * (1.0f / 255.0f));
-        const int8_t* q = reinterpret_cast<const int8_t*>(blk + 6 + g * 64 + in_g);
+        int8_t q[8];
+        memcpy(q, blk + 6 + g * 64 + in_g, 8);
         const int k_base = s * 256 + g * 64 + in_g;
         #pragma unroll
         for (int m = 0; m < 6; ++m) {
             if (m < M) {
-                const __nv_bfloat16* am = A + (int64_t)m * K + k_base;
+                const uint4 a4 = *reinterpret_cast<const uint4*>(A + (int64_t)m * K + k_base);
+                const uint16_t* am = reinterpret_cast<const uint16_t*>(&a4);
                 float sub = 0.0f;
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    sub = fmaf((float)q[i], nc_bf16_to_f32_dev(am[i]), sub);
+                    uint32_t u = (uint32_t)am[i] << 16;
+                    sub = fmaf((float)q[i], __uint_as_float(u), sub);
                 }
                 acc[m] = fmaf(eff, sub, acc[m]);
             }
@@ -4832,6 +4835,7 @@ __device__ __forceinline__ float d_strata_dot_row(const uint8_t* mat_base, int r
                                                   uint8_t code_id,
                                                   const NcBlockQ8_1_G64* x_q8,
                                                   const __nv_bfloat16* x_bf16,
+                                                  const uint8_t* s_e8p,
                                                   int ncols, int lane) {
     const int g = lane >> 3;
     const int in_g = (lane & 7) << 3;
@@ -4875,7 +4879,7 @@ __device__ __forceinline__ float d_strata_dot_row(const uint8_t* mat_base, int r
             int8_t w8[8];
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                int q = (int)c_e8p_table[idx + j];
+                int q = (int)s_e8p[idx + j];
                 w8[j] = (int8_t)(((sgn >> j) & 1u) ? -q : q);
             }
             memcpy(&w4_0, w8, 4);
@@ -4919,6 +4923,12 @@ __global__ void k_strata_moe_w1_batched(const NcBlockQ8_1_G64* __restrict__ lat_
                                         __nv_bfloat16* __restrict__ inter_out,
                                         int n_tasks, int latent_dim, int inter_dim,
                                         float clamp_scale) {
+    __shared__ uint8_t s_e8p[256 * 8];
+    for (int i = threadIdx.x; i < 256; i += 128) {
+        reinterpret_cast<uint64_t*>(s_e8p)[i] = reinterpret_cast<const uint64_t*>(c_e8p_table)[i];
+    }
+    __syncthreads();
+
     const int task = blockIdx.y;
     const int row  = blockIdx.x * 4 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
@@ -4930,7 +4940,7 @@ __global__ void k_strata_moe_w1_batched(const NcBlockQ8_1_G64* __restrict__ lat_
     const int tok = d_tok_idx[task];
     const NcBlockQ8_1_G64* x_q8 = lat_q8 + (int64_t)tok * (latent_dim >> 6);
     const __nv_bfloat16* x_bf16 = lat_bf16_fwht + (int64_t)tok * latent_dim;
-    float v = d_strata_dot_row(w1, row, inter_dim, code, x_q8, x_bf16, latent_dim, lane);
+    float v = d_strata_dot_row(w1, row, inter_dim, code, x_q8, x_bf16, s_e8p, latent_dim, lane);
     if (lane == 0) {
         if (v < 0.0f) v = 0.0f;
         if (clamp_scale > 0.0f && v > clamp_scale) v = clamp_scale;
@@ -4946,6 +4956,12 @@ __global__ void k_strata_moe_w2_batched(const NcBlockQ8_1_G64* __restrict__ inte
                                         const float* __restrict__ d_weights,
                                         float* __restrict__ latent_accum,
                                         int n_tasks, int latent_dim, int inter_dim) {
+    __shared__ uint8_t s_e8p[256 * 8];
+    for (int i = threadIdx.x; i < 256; i += 128) {
+        reinterpret_cast<uint64_t*>(s_e8p)[i] = reinterpret_cast<const uint64_t*>(c_e8p_table)[i];
+    }
+    __syncthreads();
+
     const int task = blockIdx.y;
     const int row  = blockIdx.x * 4 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
@@ -4957,7 +4973,7 @@ __global__ void k_strata_moe_w2_batched(const NcBlockQ8_1_G64* __restrict__ inte
     const int tok = d_tok_idx[task];
     const NcBlockQ8_1_G64* x_q8 = inter_q8 + (int64_t)task * (inter_dim >> 6);
     const __nv_bfloat16* x_bf16 = inter_bf16_fwht + (int64_t)task * inter_dim;
-    float v = d_strata_dot_row(w2, row, latent_dim, code, x_q8, x_bf16, inter_dim, lane);
+    float v = d_strata_dot_row(w2, row, latent_dim, code, x_q8, x_bf16, s_e8p, inter_dim, lane);
     if (lane == 0) {
         atomicAdd(&latent_accum[(int64_t)tok * latent_dim + row], v * d_weights[task]);
     }
@@ -5002,6 +5018,7 @@ __device__ __forceinline__ void d_strata_dot_row_grouped(const uint8_t* mat_base
                                                          uint8_t code_id,
                                                          const NcBlockQ8_1_G64* const* x_q8_ptrs,
                                                          const __nv_bfloat16* const* x_bf16_ptrs,
+                                                         const uint8_t* s_e8p,
                                                          int cnt, int ncols, int lane, float out[8]) {
     #pragma unroll
     for (int m = 0; m < 8; ++m) out[m] = 0.0f;
@@ -5052,7 +5069,7 @@ __device__ __forceinline__ void d_strata_dot_row_grouped(const uint8_t* mat_base
             int8_t w8[8];
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                int q = (int)c_e8p_table[idx + j];
+                int q = (int)s_e8p[idx + j];
                 w8[j] = (int8_t)(((sgn >> j) & 1u) ? -q : q);
             }
             memcpy(&w4_0, w8, 4);
@@ -5103,6 +5120,12 @@ __global__ void k_strata_moe_w1_grouped(const NcBlockQ8_1_G64* __restrict__ lat_
                                         __nv_bfloat16* __restrict__ inter_out,
                                         int n_groups, int latent_dim, int inter_dim,
                                         float clamp_scale) {
+    __shared__ uint8_t s_e8p[256 * 8];
+    for (int i = threadIdx.x; i < 256; i += 128) {
+        reinterpret_cast<uint64_t*>(s_e8p)[i] = reinterpret_cast<const uint64_t*>(c_e8p_table)[i];
+    }
+    __syncthreads();
+
     const int gi   = blockIdx.y;
     const int row  = blockIdx.x * 4 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
@@ -5121,7 +5144,7 @@ __global__ void k_strata_moe_w1_grouped(const NcBlockQ8_1_G64* __restrict__ lat_
     }
     float res[8];
     d_strata_dot_row_grouped(grp.w1_packed, row, inter_dim, grp.strata_gu_code,
-                             x_q8_ptrs, x_bf16_ptrs, cnt, latent_dim, lane, res);
+                             x_q8_ptrs, x_bf16_ptrs, s_e8p, cnt, latent_dim, lane, res);
     if (lane == 0) {
         for (int m = 0; m < cnt; ++m) {
             float v = res[m];
@@ -5139,6 +5162,12 @@ __global__ void k_strata_moe_w2_grouped(const NcBlockQ8_1_G64* __restrict__ inte
                                         const float* __restrict__ d_group_wts,
                                         float* __restrict__ latent_accum,
                                         int n_groups, int latent_dim, int inter_dim) {
+    __shared__ uint8_t s_e8p[256 * 8];
+    for (int i = threadIdx.x; i < 256; i += 128) {
+        reinterpret_cast<uint64_t*>(s_e8p)[i] = reinterpret_cast<const uint64_t*>(c_e8p_table)[i];
+    }
+    __syncthreads();
+
     const int gi   = blockIdx.y;
     const int row  = blockIdx.x * 4 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
@@ -5157,7 +5186,7 @@ __global__ void k_strata_moe_w2_grouped(const NcBlockQ8_1_G64* __restrict__ inte
     }
     float res[8];
     d_strata_dot_row_grouped(grp.w2_packed, row, latent_dim, grp.strata_dn_code,
-                             x_q8_ptrs, x_bf16_ptrs, cnt, inter_dim, lane, res);
+                             x_q8_ptrs, x_bf16_ptrs, s_e8p, cnt, inter_dim, lane, res);
     if (lane == 0) {
         for (int m = 0; m < cnt; ++m) {
             const int task = grp.tok_offset + m;
