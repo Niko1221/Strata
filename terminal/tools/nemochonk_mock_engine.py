@@ -9,6 +9,7 @@ the protocol and the gaps against the other engines):
 stdout: `INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=N blocks=N vocab=N chunk=N vram_experts=A/B mtp=0|1`, `READY <ctx> stop`, per request `[RESUME n]`, `PP done total ms tok/s`,
 `T <id>`, `DONE <made> <prompt_tokens> <prompt_ms> <decode_ms> <stop|length|stopped> <mtp_accepted> <mtp_drafted> <reused>` (8 fields), `ERR <code>` (invalid_max_new, empty_prompt, prompt_exceeds_ctx).
 stdin: `GEN <max_new> [temperature=|temp=] [top_p=] [min_p=] [top_k=] [seed=] [prefill=1] <id,id,...>`; an unknown key=value is ignored, as the real one ignores it; `STOP`, `QUIT` / `EXIT`.
+NEMOCHONK_MOCK_PREDICT=1 adds `predict=1` to INFO and takes the PROPOSED key `draft=<ids>` (answered by `STAT predict_accepted=A predict_rejected=R`).
 --script FILE is a JSON list of ids (or a list of such lists, one per request in turn, the last one repeating), --record FILE keeps every GEN line, --delay S waits between tokens (cancel tests).
 """
 from __future__ import annotations
@@ -26,6 +27,8 @@ KNOWN = {"--serve": 0, "--info": 0, "--bench": 0, "--version": 0, "--model": 1, 
          "--mtp-gguf": 1, "--mtp-depth": 1, "--mtp-adaptive": 1, "--cuda-graph": 1, "--mtp-sample": 1, "--mmproj": 1, "--image": 1, "--lookup": 1, "--lookup-max-t": 1, "--dump-taps": 1,
          "--pp": 1, "--tg": 1, "--repeats": 1, "--port": 1, "--host": 1, "--served-model-name": 1, "--script": 1, "--record": 1, "--delay": 1}
 EOS_ID = 2
+#: NEMOCHONK_MOCK_PREDICT=1: the mock says `predict=1` in INFO and takes the proposed GEN key `draft=<ids>` (predicted outputs: serve/nemochonk_kind.py).  The real engine takes neither today.
+PREDICT = os.environ.get("NEMOCHONK_MOCK_PREDICT") == "1"
 VOCAB = 262144
 BLOCKS = 44
 
@@ -79,7 +82,7 @@ def main(argv=None) -> int:
         data = json.loads(open(opts["--script"], encoding="utf-8").read())
         scripts = data if data and isinstance(data[0], list) else [data]
     record = open(opts["--record"], "a", encoding="utf-8") if "--record" in opts else None
-    say(f"INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus={gpus} blocks={BLOCKS} vocab={VOCAB} chunk={chunk} vram_experts=6468/14336 mtp={mtp}")
+    say(f"INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus={gpus} blocks={BLOCKS} vocab={VOCAB} chunk={chunk} vram_experts=6468/14336 mtp={mtp}" + (" predict=1" if PREDICT else ""))
     say(f"READY {ctx} stop")
     stop = threading.Event()
     lines: list[str] = []
@@ -125,12 +128,14 @@ def main(argv=None) -> int:
             say("ERR invalid_max_new")
             continue
         max_new = max(0, max_new)
-        prefill_only, csv = False, ""
+        prefill_only, csv, draft = False, "", None
         for tok in parts[1:]:
             k, eq, v = tok.partition("=")
             if eq:
                 if k == "prefill" and v not in ("0", ""):
                     prefill_only = True
+                elif k == "draft" and PREDICT and v:
+                    draft = [int(x) for x in v.split(",") if x.isdigit()]
             else:
                 csv = tok
         try:
@@ -189,6 +194,18 @@ def main(argv=None) -> int:
                 time.sleep(delay)
         else:
             finish = "length" if made >= max_new else "stop"
+        if draft:                                               # the proposed predicted-output protocol: the draft is a lookup source; STAT before DONE
+            kept = refused = p = 0
+            for t in script[:made]:
+                if p < len(draft) and t == draft[p]:
+                    kept += 1
+                    p += 1
+                elif t in draft[p:]:                            # realign: the reply skipped ahead in the draft
+                    refused += 1
+                    p = draft.index(t, p) + 1
+                else:
+                    refused += 1
+            say(f"STAT predict_accepted={kept} predict_rejected={refused}")
         accepted, drafted = (int(made * 0.6), int(made * 0.9)) if mtp else (0, 0)
         say(f"DONE {made} {len(ids)} {pp_ms:.2f} {(time.monotonic() - t1) * 1000:.2f} {finish} {accepted} {drafted} {reused}")
 
