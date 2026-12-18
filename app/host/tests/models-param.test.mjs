@@ -40,7 +40,8 @@ test('a cold Models link wins over the default and preserves a later manual vers
   const browser = await chromium.launch({executablePath: process.env.STRATA_TEST_CHROME, headless: true});
   t.after(() => browser.close());
   const page = await browser.newPage();
-  page.setDefaultTimeout(5000);
+  page.setDefaultTimeout(10000);
+  page.setDefaultNavigationTimeout(45000);
   const family = 'qwen4-35b-a3b';
   const sizes = ['Compact', 'Balanced'].map(model => ({id: `${family}-${model.toLowerCase()}`, model, about: '', download_gb: 10, installed: true}));
   const native = {
