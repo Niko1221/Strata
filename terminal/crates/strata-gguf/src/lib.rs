@@ -90,7 +90,8 @@ static GGML_TYPES: LazyLock<HashMap<u32, GgmlType>> = LazyLock::new(|| {
         .collect()
 });
 
-fn scalar_bytes(kind: u32) -> Option<u64> {
+/// The bytes of one metadata scalar of value type `kind`; None for a string, an array or an unknown type.
+pub fn scalar_bytes(kind: u32) -> Option<u64> {
     match kind {
         0 | 1 | 7 => Some(1),
         2 | 3 => Some(2),

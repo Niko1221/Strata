@@ -14,6 +14,7 @@ use crate::Failure;
 use crate::encode::{Rounding, iq4_nl, q2_0, q4_0, q8_0, sum};
 use crate::files::{failed, read_range, remove, rename, tidy, with_suffix, write_file};
 use crate::quants::{BF16, F32, IQ4_NL, Q2_0, Q4_0, Q8_0, dequantize};
+use crate::values::round;
 
 const EXPERTS: [&str; 2] = [
     "mtp.layers.0.mlp.experts.gate_up_proj",
@@ -82,11 +83,6 @@ fn values(bytes: &[u8]) -> Result<Vec<f32>, Failure> {
 
 fn mean(values: &[f32]) -> f32 {
     (f64::from(sum(values)) / values.len() as f64) as f32
-}
-
-/// `value` rounded to `digits` decimals, as Python's `round` gives it.
-fn round(value: f64, digits: usize) -> f64 {
-    format!("{value:.digits$}").parse().unwrap_or(value)
 }
 
 /// The RMS error of an expert's blocks relative to the RMS of its values.

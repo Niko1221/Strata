@@ -10812,7 +10812,7 @@ def prepare_command(command: str, *args) -> list[str]:
     """The argv of a command of bin/strata-prepare (terminal/crates/strata-prepare): `iq-pack` writes a model's native pack, `tokenizer` its
     tokenizer/ folder (both what the engine reads beside the GGUF), `pack-index` the index of a canonical pack, `mtp-pack` the draft layer's GGUF
     from its fetched tensors (`mtp-fetch` fetches them by range requests), `mtp-rt` and `qwen4-mtp-rt` the draft layer's runtime, `gsq-mtp-patch`
-    a GSQ-RCO file's new draft layer."""
+    a GSQ-RCO file's new draft layer, `inspect` what a GGUF is and whether Strata runs it (setup's --inspect)."""
     return [str(native_helpers.program("prepare")), command, *args]
 
 
@@ -14037,8 +14037,8 @@ def main() -> int:
                     help="only build the pack of the GGUF files in --gguf-dir into PACK_DIR (what `strata launch` runs for an Intel Arc card): "
                          "runs bin/strata-prepare iq-pack, changes nothing else")
     ap.add_argument("--inspect", nargs="+", metavar=("SOURCE", "VARIANT"),
-                    help="what a GGUF is and whether Strata runs it, from its headers only (no download): a file, a "
-                         "folder, a URL, ms:owner/repo (ModelScope) or hf:owner/repo, and optionally a variant name")
+                    help="what a GGUF is and whether Strata runs it, from its headers only (no download; runs bin/strata-prepare "
+                         "inspect): a file, a folder, a URL, ms:owner/repo (ModelScope) or hf:owner/repo, and optionally a variant name")
     ap.add_argument("--cuda", choices=["12", "13", "auto"], default=os.environ.get("STRATA_CUDA") or None,
                     help="NVIDIA: the CUDA toolkit of this model's engine. auto (default): CUDA 13, the ready-made "
                          "engine; CUDA 12 (experimental) when a chosen card is older than CUDA 13 supports (Pascal, "
@@ -14163,7 +14163,7 @@ def main() -> int:
     if a.prepare_pack:                               # an Intel Arc card: the model's pack, nothing else (no engine, no download of the model)
         return prepare_pack_only(a)
     if a.inspect:                                      # headers only: nothing is installed
-        sys.exit(subprocess.run([sys.executable, str(ROOT / "tools" / "strata_inspect.py"), *a.inspect[:2]]).returncode)
+        sys.exit(subprocess.run(prepare_command("inspect", *a.inspect[:2])).returncode)
     if sys.platform == "darwin":
         if a.family in HY4_FAMILIES or (not a.family and a.model in HY4_FAMILIES["hy4-flash"]["models"]):
             return mac_hy4_setup(a)

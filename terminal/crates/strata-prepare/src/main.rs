@@ -3,6 +3,7 @@ mod dflash2;
 mod encode;
 mod files;
 mod gsq_patch;
+mod inspect;
 mod metal;
 #[cfg(test)]
 mod mirror;
@@ -301,6 +302,20 @@ enum Command {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Which Strata model a GGUF is, and whether Strata runs it, from its headers alone (a few MB a file, by range requests for a
+    /// remote one): the real storage of every weight group, then the comparison with the files setup installs
+    /// (data/gguf_fingerprints.json). Exit 2: Strata cannot run it.
+    Inspect {
+        /// `ms:owner/repo` (ModelScope), `hf:owner/repo` (Hugging Face; HF_ENDPOINT is honoured), an address, a .gguf file or a
+        /// folder.
+        #[arg(required_unless_present = "fingerprints")]
+        source: Option<String>,
+        /// A variant name or pattern (IQ3_S, UD-Q2_K_XL, UD-Q4_*).
+        variant: Option<String>,
+        /// Reads the headers of the files setup installs and writes their table to this file.
+        #[arg(long, value_name = "OUT")]
+        fingerprints: Option<PathBuf>,
+    },
     /// The trunk view of a published Qwen4-35B-A3B GGUF: the trunk's blocks alone, the merged tensors apart, without the in-file MTP
     /// block and the PLE table.
     Qwen4Trunk {
@@ -478,6 +493,14 @@ fn main() -> ExitCode {
             size,
         } => metal::stream_experts(&gguf, out.as_deref(), verify, size),
         Command::StrataPack { action } => strata_pack::run(action),
+        Command::Inspect {
+            source,
+            variant,
+            fingerprints,
+        } => match (fingerprints, source) {
+            (Some(out), _) => inspect::fingerprints(&out),
+            (None, source) => inspect::run(&source.unwrap_or_default(), variant.as_deref()),
+        },
         Command::Tokenizer { gguf, out } => Gguf::read(&gguf)
             .map_err(|why| Failure(format!("{}: {why}", gguf.display())))
             .and_then(|file| tokenizer::extract(&file, &out))

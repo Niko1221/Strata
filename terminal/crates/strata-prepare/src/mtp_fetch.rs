@@ -42,7 +42,7 @@ const STALL_SAY: f64 = 30.0;
 const GIVE_UP_IDLE: f64 = 300.0;
 const WINDOW: f64 = 180.0;
 const MAX_MINUTES: f64 = 30.0;
-const AGENT: (&str, &str) = ("User-Agent", "strata-mtp-fetch");
+const AGENT: &str = "strata-mtp-fetch";
 const MIB: u64 = 1 << 20;
 
 /// The SHA-256 of every `mtp.*` tensor's bytes in Qwen/Qwen3.8-Flash-Next at the pinned revision (#327: a mirror that ignored the
@@ -705,6 +705,15 @@ fn check_range(
     }
 }
 
+/// What a request under the rule brought instead of an answer, as a trouble.
+fn missed(missed: Missed) -> Trouble {
+    match missed {
+        Missed::Unreachable(failure) => Trouble::Net(failure),
+        Missed::Status(answer) => other(status_words(answer.status().as_u16())),
+        Missed::Certificate(error) | Missed::Other(error) => other(error.to_string()),
+    }
+}
+
 fn status_words(code: u16) -> String {
     let reason = StatusCode::from_u16(code)
         .ok()
@@ -713,29 +722,36 @@ fn status_words(code: u16) -> String {
     format!("HTTP Error {code}: {reason}")
 }
 
-/// The range reader of the draft layer's fetch and of the GSQ file's patch: every request under the network rule, the address a
-/// redirect leads to reused for 10 minutes, a failed range tried again.
+/// The range reader of the draft layer's fetch, the GSQ file's patch and the GGUF inspection: every request under the network rule,
+/// the address a redirect leads to reused for 10 minutes, a failed range tried again.
 pub struct Reader {
     rule: Rule,
     backoff: Duration,
     cdn: Mutex<HashMap<String, (String, Instant)>>,
     answered: AtomicBool,
+    agent: &'static str,
 }
 
 impl Default for Reader {
     fn default() -> Self {
-        Self::with(Rule::default(), Duration::from_secs(1))
+        Self::named(AGENT)
     }
 }
 
 impl Reader {
-    fn with(rule: Rule, backoff: Duration) -> Self {
+    fn with(rule: Rule, backoff: Duration, agent: &'static str) -> Self {
         Self {
             rule,
             backoff,
             cdn: Mutex::new(HashMap::new()),
             answered: AtomicBool::new(false),
+            agent,
         }
+    }
+
+    /// A reader whose requests name `agent` as their User-Agent.
+    pub fn named(agent: &'static str) -> Self {
+        Self::with(Rule::default(), Duration::from_secs(1), agent)
     }
 
     /// A reader with short waits, for tests.
@@ -747,7 +763,31 @@ impl Reader {
             stall: 2.0,
             ..strata_net::rule::Times::default()
         };
-        Self::with(Rule::with(times, None), Duration::from_millis(1))
+        Self::with(Rule::with(times, None), Duration::from_millis(1), AGENT)
+    }
+
+    /// The length `url`'s answer to a HEAD names (0 when it names none).
+    pub fn length(&self, url: &str) -> Result<u64, Trouble> {
+        let ask = Ask {
+            url,
+            head: true,
+            headers: &[("User-Agent", self.agent)],
+            https_only: false,
+        };
+        let way = Way {
+            tries: None,
+            check_memory: true,
+            automatic: false,
+            say: Some(&say_waiting),
+        };
+        let answer = self.rule.open(&ask, &way).map_err(missed)?;
+        self.answered.store(true, Ordering::SeqCst);
+        Ok(answer
+            .headers()
+            .get("Content-Length")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|text| text.trim().parse().ok())
+            .unwrap_or(0))
     }
 
     fn landing(&self, url: &str) -> String {
@@ -759,7 +799,7 @@ impl Reader {
 
     /// `url`, or the bytes `range` of it: a server that never answered in this run, or a computer that is offline, stops it at once;
     /// after that a failed read is tried again, six times in all.
-    fn get(
+    pub fn get(
         &self,
         url: &str,
         range: Option<(u64, u64)>,
@@ -798,7 +838,7 @@ impl Reader {
     ) -> Result<Vec<u8>, Trouble> {
         let used = self.landing(url);
         let asked = range.map(|(start, end)| format!("bytes={start}-{end}"));
-        let mut headers = vec![AGENT];
+        let mut headers = vec![("User-Agent", self.agent)];
         if let Some(asked) = &asked {
             headers.push(("Range", asked));
         }
@@ -814,11 +854,7 @@ impl Reader {
             automatic: false,
             say: Some(&say_waiting),
         };
-        let answer = self.rule.open(&ask, &way).map_err(|missed| match missed {
-            Missed::Unreachable(failure) => Trouble::Net(failure),
-            Missed::Status(answer) => other(status_words(answer.status().as_u16())),
-            Missed::Certificate(error) | Missed::Other(error) => other(error.to_string()),
-        })?;
+        let answer = self.rule.open(&ask, &way).map_err(missed)?;
         if let Some((start, end)) = range {
             let content_range = answer
                 .headers()
@@ -992,7 +1028,7 @@ fn resolve_repo(reader: &Reader, source: &Source) -> Result<String, Trouble> {
     let ask = Ask {
         url: &index,
         head: true,
-        headers: &[AGENT],
+        headers: &[("User-Agent", reader.agent)],
         https_only: false,
     };
     let way = Way {

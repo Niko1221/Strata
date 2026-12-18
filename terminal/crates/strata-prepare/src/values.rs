@@ -72,8 +72,13 @@ pub fn text(value: &Value) -> String {
     }
 }
 
+/// `value` rounded to `digits` decimals, as Python's `round` gives it.
+pub fn round(value: f64, digits: usize) -> f64 {
+    format!("{value:.digits$}").parse().unwrap_or(value)
+}
+
 /// A JSON value as Python's `repr` writes what `json.load` gives for it.
-fn repr(value: &Value) -> String {
+pub fn repr(value: &Value) -> String {
     match value {
         Value::Null => "None".to_owned(),
         Value::Bool(flag) => if *flag { "True" } else { "False" }.to_owned(),
