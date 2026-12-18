@@ -2981,10 +2981,16 @@ struct NcEngine::Impl {
                 int old_e = m.slot_to_expert[(size_t)victim_slot];
                 if (old_e >= 0) m.expert_to_slot[(size_t)old_e] = -1;
                 m.slot_to_expert[(size_t)victim_slot] = -1;
-                std::memcpy(g.h_promo_ring[ri], m.host_w1_p(cand), m.eb.total());
-                cudaMemcpyAsync(m.gpu_slot_base(victim_slot, m.eb),
-                                g.h_promo_ring[ri], m.eb.total(),
-                                cudaMemcpyHostToDevice, g.copy_stream);
+                if (m.host_arena_pinned) {   // STRATA_NC_PIN_COLD: DMA straight from the pinned arena, no host memcpy
+                    cudaMemcpyAsync(m.gpu_slot_base(victim_slot, m.eb),
+                                    m.host_w1_p(cand), m.eb.total(),
+                                    cudaMemcpyHostToDevice, g.copy_stream);
+                } else {
+                    std::memcpy(g.h_promo_ring[ri], m.host_w1_p(cand), m.eb.total());
+                    cudaMemcpyAsync(m.gpu_slot_base(victim_slot, m.eb),
+                                    g.h_promo_ring[ri], m.eb.total(),
+                                    cudaMemcpyHostToDevice, g.copy_stream);
+                }
                 cudaEventRecord(g.promo_ring_ev[ri], g.copy_stream);
                 g.promo_ring_cur = (ri + 1) % GpuCtx::PROMO_RING;
                 m.promo_cands[launched] = cand;
@@ -4080,7 +4086,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         const char* pin_env = std::getenv("STRATA_NC_PIN_COLD");
         bool any_cold = false;
         for (const auto& g : impl_->gpus) any_cold = any_cold || g.cold_stage_slots > 0;
-        if (pin_env && std::atoi(pin_env) > 0 && any_cold) {
+        (void)any_cold;   // promotions use the pinned arena too, so pin even when cold prefill stays on the CPU
+        if (pin_env && std::atoi(pin_env) > 0) {
             const auto t0 = std::chrono::steady_clock::now();
             size_t pinned_b = 0;
             for (auto& bw : impl_->blocks) {
