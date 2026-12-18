@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <limits>
 #include <map>
@@ -188,6 +189,56 @@ inline Decision resolve(const std::vector<Block>* blocks, const std::vector<int>
   if (token < 0 || static_cast<std::size_t>(token) >= size)
     throw std::invalid_argument("invalid reference token");
   return Decision{token, "exact", plan};
+}
+
+// One KV page-read decision. `keys` is the certified minimal set of pages to
+// read; `certified == false` means every page is read. `attempted` is the plan
+// choose() returned, kept for logging.
+struct Residency {
+  std::vector<std::string> keys;
+  std::optional<Plan> attempted;
+  bool certified = false;
+};
+
+// The residency form of resolve()'s acceptance rule, with no token emitted:
+// plan a minimal read set, recheck the margin on the restored table, and keep
+// the plan only when the rechecked gap is strictly greater than twice its
+// bound. No per-page bounds (blocks == nullptr) means no plan, so every page is
+// read. An empty plan also reads every page: unlike resolve(), where the
+// preview already holds every page, here each unread page is masked out, and
+// reading all of them is always sound.
+inline Residency residency(const std::vector<Block>* blocks, int margin, int base,
+                           const std::function<int(const std::vector<std::string>&)>& recheck,
+                           std::size_t state_limit = 4096) {
+  Residency decision;
+  if (blocks == nullptr || margin < 0 || base < 0) return decision;
+  decision.attempted = choose(*blocks, margin, base, state_limit);
+  if (!decision.attempted || decision.attempted->keys.empty()) return decision;
+  const int observed = recheck(decision.attempted->keys);
+  if (observed > 2 * decision.attempted->bound) {
+    decision.keys = decision.attempted->keys;
+    decision.certified = true;
+  }
+  return decision;
+}
+
+// The KV streamer's page mask: mask[b] == 1 means "do not read block b".
+// std::nullopt means every page is read (no bounds, no plan, or a plan the
+// recheck did not certify). before/after are per-block joint bounds in the
+// scores' fixed-point unit, one read cost per page; the caller is responsible
+// for their validity. Malformed bounds throw from Block.
+inline std::optional<std::vector<uint8_t>> residency_mask(
+    const int* before, const int* after, std::size_t blocks, int base, int margin,
+    const std::function<int(const std::vector<std::string>&)>& recheck, std::size_t state_limit = 4096) {
+  if (before == nullptr || after == nullptr || blocks == 0) return std::nullopt;
+  std::vector<Block> entries;
+  entries.reserve(blocks);
+  for (std::size_t i = 0; i < blocks; ++i) entries.emplace_back(std::to_string(i), before[i], after[i], 1);
+  const Residency decision = residency(&entries, margin, base, recheck, state_limit);
+  if (!decision.certified) return std::nullopt;
+  std::vector<uint8_t> mask(blocks, 1);
+  for (const std::string& key : decision.keys) mask[static_cast<std::size_t>(std::stoi(key))] = 0;
+  return mask;
 }
 
 }  // namespace strata::plan

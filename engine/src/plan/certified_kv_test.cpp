@@ -3,10 +3,12 @@
 // Near/triangle/accumulate/preserve/recheckedWinner/certifiedMinimum.
 #include "strata/plan/certified_kv.hpp"
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -14,6 +16,8 @@ using strata::plan::Block;
 using strata::plan::choose;
 using strata::plan::Decision;
 using strata::plan::Plan;
+using strata::plan::residency;
+using strata::plan::residency_mask;
 using strata::plan::resolve;
 
 namespace {
@@ -121,6 +125,75 @@ void test_validation() {
   check(threw, "a one-entry preview has no top two");
 }
 
+// The KV streamer's decision helper: no bounds means read every page, and a
+// plan is kept only when the rechecked gap is strictly greater than 2B.
+void test_residency() {
+  const std::vector<int> before{1, 30, 80}, after{0, 0, 0};
+
+  check(!residency_mask(nullptr, after.data(), 3, 0, 120, [](const std::vector<std::string>&) { return 100; })
+             .has_value(),
+        "no bounds: every page is read");
+
+  // choose() reads only C (bound 31); a rechecked gap above 62 certifies it.
+  const auto wide = residency_mask(before.data(), after.data(), 3, 0, 120,
+                                   [](const std::vector<std::string>& keys) {
+                                     if (keys != std::vector<std::string>{"2"}) throw std::runtime_error("keys");
+                                     return 100;
+                                   });
+  check(wide == std::vector<uint8_t>{1, 1, 0}, "a certified plan reads only its pages");
+
+  // The same plan with a rechecked gap at or below 2B is not certified.
+  check(!residency_mask(before.data(), after.data(), 3, 0, 120,
+                        [](const std::vector<std::string>&) { return 62; })
+             .has_value(),
+        "the recheck is strict: gap == 2B is rejected");
+  check(!residency_mask(before.data(), after.data(), 3, 0, 120,
+                        [](const std::vector<std::string>&) { return 40; })
+             .has_value(),
+        "a stale preview gap cannot certify the plan");
+
+  // An empty plan (base alone bound enough) keeps read-all: every unread page
+  // is masked here, so skipping all of them is never attempted.
+  check(!residency_mask(before.data(), after.data(), 3, 0, 400,
+                        [](const std::vector<std::string>&) { return 1000; })
+             .has_value(),
+        "an empty plan keeps the read-all behavior");
+
+  // Infeasible (no gain) and base-inflated bounds also read everything.
+  const std::vector<int> flat{100, 100, 100};
+  check(!residency_mask(flat.data(), flat.data(), 3, 0, 120, [](const std::vector<std::string>&) { return 1000; })
+             .has_value(),
+        "no plan reads every page");
+  check(!residency_mask(before.data(), after.data(), 3, 60, 120,
+                        [](const std::vector<std::string>&) { return 1000; })
+             .has_value(),
+        "the common base enters the bound");
+
+  // Several pages: all three are needed, and the rechecked gap must beat 2*15.
+  const std::vector<int> b2{40, 30, 20}, a2{10, 0, 5};
+  check(residency_mask(b2.data(), a2.data(), 3, 0, 60, [](const std::vector<std::string>&) { return 31; }) ==
+            std::vector<uint8_t>{0, 0, 0},
+        "every planned page is read");
+  check(!residency_mask(b2.data(), a2.data(), 3, 0, 60, [](const std::vector<std::string>&) { return 30; })
+             .has_value(),
+        "the recheck compares against the plan's residual bound");
+
+  // The direct helper keeps the attempted plan for logging even on refusal.
+  const std::vector<Block> blocks{Block("A", 1, 0, 1), Block("B", 30, 0, 1), Block("C", 80, 0, 1)};
+  const auto refused = residency(&blocks, 120, 0, [](const std::vector<std::string>&) { return 40; });
+  check(!refused.certified && refused.attempted.has_value() && refused.attempted->keys == std::vector<std::string>{"C"},
+        "a refused plan is kept for logging but not used");
+
+  bool threw = false;
+  try {
+    const std::vector<int> bad_before{0}, bad_after{1};
+    (void) residency_mask(bad_before.data(), bad_after.data(), 1, 0, 120, [](const std::vector<std::string>&) { return 0; });
+  } catch (const std::invalid_argument&) {
+    threw = true;
+  }
+  check(threw, "malformed bounds are refused, never skipped");
+}
+
 // Line protocol for the Python cross-check:
 //   margin base n key:before:after:cost ... -> "keys=<k,..> cost=<c> bound=<b>" or "none"
 void run_lines() {
@@ -164,6 +237,7 @@ int main(int argc, char** argv) {
   test_rechecked_winner();
   test_minimum();
   test_validation();
+  test_residency();
   if (failures == 0) std::printf("certified_kv_test: ALL PASS\n");
   return failures == 0 ? 0 : 1;
 }

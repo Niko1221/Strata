@@ -24,6 +24,9 @@
 #include "strata/kernels/qsa_decode_attn.hpp"
 
 #include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
 
 namespace strata::kernels {
 
@@ -82,12 +85,29 @@ inline uint64_t kv_stream_map_bytes(int64_t n_slots) { return (uint64_t) n_slots
 /// Every block evicted: page table all -1, slots free, counters zero.
 void kv_stream_reset(const KvStreamMap& m, void* stream);
 
+/// Opt-in certified-KV inputs (STRATA_KV_CERTIFIED=1): externally justified
+/// per-block joint error bounds on the host, one entry per block of the
+/// streamed layer, in the fixed-point unit of the scores. The streamer plans a
+/// minimal read set with strata::plan and skips a page only when the gap
+/// observed after restoring the plan exceeds twice its bound. With no bounds the
+/// plan is empty and every page is read, exactly as before. The caller vouches
+/// for the bounds and for every downstream reader masking a non-resident page
+/// (the fast QSA decode attention does; the gather fallback does not).
+struct KvCertifiedPages {
+    const int* before = nullptr;  ///< (n_blocks) joint bound while the block is absent
+    const int* after = nullptr;   ///< (n_blocks) joint bound once the block is restored
+    int base = 0;                ///< common error outside the per-block bounds
+    int margin = 0;              ///< observed top-2 gap of the preview scores
+    const std::function<int(const std::vector<std::string>&)>* recheck = nullptr;  ///< gap after restoring the plan
+    uint8_t* skip = nullptr;      ///< (n_blocks) device scratch the streamer writes: 1 = do not read
+};
+
 /// Make every block named by the selections of `n_q` queries resident (ids [n_q][cap], width from
 /// steps[q * kStepCount + kStepWidth]). Capturable. `n_slots` must hold the distinct blocks of one call
 /// (n_q x (cap / page_size + 2)); a call that cannot sets ctl[3] (see `kv_stream_counters`).
 void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
                        const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
-                       void* stream);
+                       void* stream, const KvCertifiedPages* certified = nullptr);
 
 /// Multi-slot grouped KV resolve: resolves up to kKvResolveMaxGroups distinct streamed slots in
 /// one resolve launch (`grid = ng`) and one copy launch (`grid = (copy_x, ng)`). Every group in `g` MUST name a

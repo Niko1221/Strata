@@ -4,6 +4,7 @@
 #include "strata/core/host_ranges.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
+#include "strata/plan/certified_kv.hpp"
 
 #include <cuda_runtime.h>
 
@@ -91,7 +92,8 @@ __device__ int block_scan(int v, int* warp_sums, int& total) {
 }
 
 __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __restrict__ ids,
-                                             const int32_t* __restrict__ steps, int n_q, int cap, int page_size) {
+                                             const int32_t* __restrict__ steps, int n_q, int cap, int page_size,
+                                             const uint8_t* skip) {
     __shared__ int s_nmiss, s_lookups, s_cut;
     __shared__ int warp_sums[32];
     const int epoch = m.ctl[0] + 1;
@@ -110,7 +112,7 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
             if (sl >= 0) {
                 m.slot_stamp[sl] = epoch;
                 m.slot_ref[sl] = 1;
-            } else if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
+            } else if (sl == -1 && (skip == nullptr || skip[b] == 0) && atomicCAS(&m.page_table[b], -1, -2) == -1) {
                 m.miss_block[atomicAdd(&s_nmiss, 1)] = b;
             }
         }
@@ -170,8 +172,8 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
 
 __global__ void __launch_bounds__(RT) resolve_kernel(KvStreamMap m, const int32_t* __restrict__ ids,
                                                      const int32_t* __restrict__ steps, int n_q, int cap,
-                                                     int page_size) {
-    resolve_body(m, ids, steps, n_q, cap, page_size);
+                                                     int page_size, const uint8_t* skip) {
+    resolve_body(m, ids, steps, n_q, cap, page_size, skip);
 }
 
 // Lean per-kernel parameter structs to stay well within CUDA's 4 KB pass-by-value kernel argument limit.
@@ -200,7 +202,7 @@ __global__ void __launch_bounds__(RT) resolve_groups_kernel(KvResolveMapGroups m
     const KvStreamMap m = mg.map[g];
     const int first = mg.first[g];
     const int n_q = mg.ntok[g];
-    resolve_body(m, ids + (long long) first * cap, steps + (long long) first * kStepCount, n_q, cap, page_size);
+    resolve_body(m, ids + (long long) first * cap, steps + (long long) first * kStepCount, n_q, cap, page_size, nullptr);
 }
 
 // One block-row per distinct streamed slot (blockIdx.y = g): copies that slot's missed blocks from host into VRAM.
@@ -263,6 +265,15 @@ __global__ void ring_kernel(int32_t* table, long long n_blocks, long long n_slot
 bool kv_stream_fast_enabled() {
     static const bool on = [] {
         const char* e = std::getenv("STRATA_KV_STREAM_FAST");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return on;
+}
+
+// STRATA_KV_CERTIFIED=1 (opt-in): let a caller-supplied certified-KV bound plan skip page reads.
+bool kv_certified_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_KV_CERTIFIED");
         return e != nullptr && std::atoi(e) != 0;
     }();
     return on;
@@ -337,21 +348,22 @@ struct KvCopyGroupsFlat {
 };
 static_assert(sizeof(KvCopyGroupsFlat<4>) <= 2048, "sm_86 4KB kernel param limit");
 
-__device__ __forceinline__ void probe_block_fast(KvStreamMap& m, int b, int epoch, int& s_nmiss) {
+__device__ __forceinline__ void probe_block_fast(KvStreamMap& m, int b, int epoch, int& s_nmiss,
+                                                 const uint8_t* skip) {
     const int sl = m.page_table[b];
     if (sl >= 0) {
         if (m.slot_stamp[sl] != epoch) {
             m.slot_stamp[sl] = epoch;
             m.slot_ref[sl] = 1;
         }
-    } else if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
+    } else if (sl == -1 && (skip == nullptr || skip[b] == 0) && atomicCAS(&m.page_table[b], -1, -2) == -1) {
         m.miss_block[atomicAdd(&s_nmiss, 1)] = b;
     }
 }
 
 __device__ __forceinline__ void resolve_body_fast(KvStreamMap m, const int32_t* __restrict__ ids,
                                                   const int32_t* __restrict__ steps, int n_q, int cap,
-                                                  int page_shift, int page_size) {
+                                                  int page_shift, int page_size, const uint8_t* skip) {
     __shared__ int s_nmiss, s_cut;
     __shared__ int warp_sums[32];
     const int epoch = m.ctl[0] + 1;
@@ -387,7 +399,7 @@ __device__ __forceinline__ void resolve_body_fast(KvStreamMap m, const int32_t* 
                     int prev_b = -1;
                     for (int i = 0; i < hend; ++i) {
                         const int b = ld_ro(qi + i) >> 2;
-                        if (b != prev_b) { ++lookups; probe_block_fast(m, b, epoch, s_nmiss); prev_b = b; }
+                        if (b != prev_b) { ++lookups; probe_block_fast(m, b, epoch, s_nmiss, skip); prev_b = b; }
                     }
                 }
                 const int base = head + (j << 2);
@@ -396,18 +408,18 @@ __device__ __forceinline__ void resolve_body_fast(KvStreamMap m, const int32_t* 
                     const int b0 = v.x >> 2, b1 = v.y >> 2, b2 = v.z >> 2, b3 = v.w >> 2;
                     const int prev_b = (base > 0) ? (ld_ro(qi + base - 1) >> 2) : -1;
                     if (b0 == b1 && b1 == b2 && b2 == b3) {
-                        if (b0 != prev_b) { ++lookups; probe_block_fast(m, b0, epoch, s_nmiss); }
+                        if (b0 != prev_b) { ++lookups; probe_block_fast(m, b0, epoch, s_nmiss, skip); }
                     } else {
-                        if (b0 != prev_b) { ++lookups; probe_block_fast(m, b0, epoch, s_nmiss); }
-                        if (b1 != b0)     { ++lookups; probe_block_fast(m, b1, epoch, s_nmiss); }
-                        if (b2 != b1)     { ++lookups; probe_block_fast(m, b2, epoch, s_nmiss); }
-                        if (b3 != b2)     { ++lookups; probe_block_fast(m, b3, epoch, s_nmiss); }
+                        if (b0 != prev_b) { ++lookups; probe_block_fast(m, b0, epoch, s_nmiss, skip); }
+                        if (b1 != b0)     { ++lookups; probe_block_fast(m, b1, epoch, s_nmiss, skip); }
+                        if (b2 != b1)     { ++lookups; probe_block_fast(m, b2, epoch, s_nmiss, skip); }
+                        if (b3 != b2)     { ++lookups; probe_block_fast(m, b3, epoch, s_nmiss, skip); }
                     }
                 } else if (base < w0) {
                     int prev_b = (base > 0) ? (ld_ro(qi + base - 1) >> 2) : -1;
                     for (int i = base; i < w0; ++i) {
                         const int b = ld_ro(qi + i) >> 2;
-                        if (b != prev_b) { ++lookups; probe_block_fast(m, b, epoch, s_nmiss); prev_b = b; }
+                        if (b != prev_b) { ++lookups; probe_block_fast(m, b, epoch, s_nmiss, skip); prev_b = b; }
                     }
                 }
             }
@@ -424,7 +436,7 @@ __device__ __forceinline__ void resolve_body_fast(KvStreamMap m, const int32_t* 
                         int prev_b = -1;
                         for (int i = 0; i < hend; ++i) {
                             const int b = ld_ro(qi + i) >> 2;
-                            if (b != prev_b) { ++lookups; probe_block_fast(m, b, epoch, s_nmiss); prev_b = b; }
+                            if (b != prev_b) { ++lookups; probe_block_fast(m, b, epoch, s_nmiss, skip); prev_b = b; }
                         }
                     }
                     const int base = head + (j << 2);
@@ -433,18 +445,18 @@ __device__ __forceinline__ void resolve_body_fast(KvStreamMap m, const int32_t* 
                         const int b0 = v.x >> 2, b1 = v.y >> 2, b2 = v.z >> 2, b3 = v.w >> 2;
                         const int prev_b = (base > 0) ? (ld_ro(qi + base - 1) >> 2) : -1;
                         if (b0 == b1 && b1 == b2 && b2 == b3) {
-                            if (b0 != prev_b) { ++lookups; probe_block_fast(m, b0, epoch, s_nmiss); }
+                            if (b0 != prev_b) { ++lookups; probe_block_fast(m, b0, epoch, s_nmiss, skip); }
                         } else {
-                            if (b0 != prev_b) { ++lookups; probe_block_fast(m, b0, epoch, s_nmiss); }
-                            if (b1 != b0)     { ++lookups; probe_block_fast(m, b1, epoch, s_nmiss); }
-                            if (b2 != b1)     { ++lookups; probe_block_fast(m, b2, epoch, s_nmiss); }
-                            if (b3 != b2)     { ++lookups; probe_block_fast(m, b3, epoch, s_nmiss); }
+                            if (b0 != prev_b) { ++lookups; probe_block_fast(m, b0, epoch, s_nmiss, skip); }
+                            if (b1 != b0)     { ++lookups; probe_block_fast(m, b1, epoch, s_nmiss, skip); }
+                            if (b2 != b1)     { ++lookups; probe_block_fast(m, b2, epoch, s_nmiss, skip); }
+                            if (b3 != b2)     { ++lookups; probe_block_fast(m, b3, epoch, s_nmiss, skip); }
                         }
                     } else if (base < width) {
                         int prev_b = (base > 0) ? (ld_ro(qi + base - 1) >> 2) : -1;
                         for (int i = base; i < width; ++i) {
                             const int b = ld_ro(qi + i) >> 2;
-                            if (b != prev_b) { ++lookups; probe_block_fast(m, b, epoch, s_nmiss); prev_b = b; }
+                            if (b != prev_b) { ++lookups; probe_block_fast(m, b, epoch, s_nmiss, skip); prev_b = b; }
                         }
                     }
                 }
@@ -465,7 +477,7 @@ __device__ __forceinline__ void resolve_body_fast(KvStreamMap m, const int32_t* 
                     if (pb == b) continue;
                 }
                 ++lookups;
-                probe_block_fast(m, b, epoch, s_nmiss);
+                probe_block_fast(m, b, epoch, s_nmiss, skip);
             }
         }
     }
@@ -548,8 +560,8 @@ __device__ __forceinline__ void resolve_body_fast(KvStreamMap m, const int32_t* 
 
 __global__ void __launch_bounds__(RT) resolve_fast_kernel(KvStreamMap m, const int32_t* __restrict__ ids,
                                                           const int32_t* __restrict__ steps, int n_q, int cap,
-                                                          int page_shift, int page_size) {
-    resolve_body_fast(m, ids, steps, n_q, cap, page_shift, page_size);
+                                                          int page_shift, int page_size, const uint8_t* skip) {
+    resolve_body_fast(m, ids, steps, n_q, cap, page_shift, page_size, skip);
 }
 
 __global__ void __launch_bounds__(RT) resolve_groups_fast_kernel(KvResolveMapGroups mg, const int32_t* __restrict__ ids,
@@ -561,7 +573,7 @@ __global__ void __launch_bounds__(RT) resolve_groups_fast_kernel(KvResolveMapGro
     const int first = mg.first[g];
     const int n_q = mg.ntok[g];
     resolve_body_fast(m, ids + (long long) first * cap, steps + (long long) first * kStepCount, n_q, cap, page_shift,
-                      page_size);
+                      page_size, nullptr);
 }
 
 template <int N_RUNS, int BLOCK>
@@ -686,7 +698,7 @@ void kv_stream_reset(const KvStreamMap& m, void* stream) {
 
 void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
                        const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
-                       void* stream) {
+                       void* stream, const KvCertifiedPages* certified) {
     if (n_q <= 0) return;
     if (s.n_head_kv * s.page_size * (s.head_dim / KV_Q8_GROUP) * 2 % 16 != 0) {
         std::fprintf(stderr, "kv_stream: a block's scale run must be a multiple of 16 bytes\n");
@@ -702,9 +714,33 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
     }
     const cudaStream_t cs = (cudaStream_t) stream;
     const Runs r = runs_of(slots, host, fmt, s);
+    // Certified-KV (opt-in): plan a minimal page set from caller-supplied bounds and skip every unplanned
+    // block. No bounds, no plan, or an uncertified recheck leaves skip null and reads every selected page.
+    const uint8_t* skip = nullptr;
+    if (kv_certified_enabled() && certified != nullptr && certified->skip != nullptr && certified->recheck != nullptr) {
+        try {
+            if (const auto mask = strata::plan::residency_mask(
+                    certified->before, certified->after, (std::size_t) m.n_blocks, certified->base,
+                    certified->margin, *certified->recheck)) {
+                if (cudaMemcpyAsync(certified->skip, mask->data(), mask->size(), cudaMemcpyHostToDevice, cs) ==
+                    cudaSuccess) {
+                    skip = certified->skip;
+                    static const bool logged = [] {
+                        std::fprintf(stderr, "strata KV: certified page plan active (STRATA_KV_CERTIFIED)\n");
+                        return true;
+                    }();
+                    (void) logged;
+                } else {
+                    cudaGetLastError();
+                }
+            }
+        } catch (const std::exception&) {
+            // Malformed bounds are a caller bug: read every page instead of risking a skip.
+        }
+    }
     if (kv_stream_fast_enabled()) {
         const int ps = (int) s.page_size;
-        resolve_fast_kernel<<<1, RT, 0, cs>>>(m, ids, steps, (int) n_q, (int) cap, pow2_shift(ps), ps);
+        resolve_fast_kernel<<<1, RT, 0, cs>>>(m, ids, steps, (int) n_q, (int) cap, pow2_shift(ps), ps, skip);
         check("resolve fast");
         const unsigned grid = (unsigned) std::min(std::max(kv_stream_sm_count(), 96), 256);
         if (r.n == 4) launch_copy_fast<4>(m, r, grid, cs);
@@ -714,7 +750,7 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
         check("copy fast");
         return;
     }
-    resolve_kernel<<<1, RT, 0, cs>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
+    resolve_kernel<<<1, RT, 0, cs>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size, skip);
     check("resolve");
     copy_kernel<<<96, 128, 0, cs>>>(m, r);
     check("copy");
