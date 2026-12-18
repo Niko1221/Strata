@@ -98,6 +98,12 @@ void doorbell_ring(uint32_t* d_seq, void* stream);
 /// hold the whole token (bench/micro/device_wait.cu: 5.2 us per handoff, no driver call).
 void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, void* stream);
 
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+/// One bounded round trip with a kernel that is still running: GPU -> host, then host -> GPU.  False if either
+/// write is not seen in time.  Leaves both words at 0.
+bool doorbell_probe(uint32_t* h_seq, uint32_t* h_flag, uint32_t* d_seq, const uint32_t* d_flag);
+#endif
+
 /// Plan v0.3 P3 token graph: copy `n` floats from MAPPED pinned host memory (`src` is its device pointer) into
 /// device memory with a kernel, so the handoff stays on the compute queue (a memcpy node is a copy-engine
 /// operation, which WDDM submits separately and which measured 67 flushes per token).

@@ -495,9 +495,12 @@ struct Doorbell {
     float* d_weights = nullptr;
     uint32_t* d_seq = nullptr;
     uint32_t* d_flag = nullptr;
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+    bool registered_pages = false;
+#endif
 };
 
-/// Allocates the four mapped-pinned regions.  Returns the bytes, or 0 on failure.
+/// Allocates the five mapped-pinned regions.  Returns the bytes, or 0 on failure.
 uint64_t doorbell_init(const ModelGeometry& g, int64_t k, Doorbell& db);
 void doorbell_free(Doorbell& db);
 /// Zeroes `h_seq` (and `h_flag`), so a caller can wait for it to become `expected` from a known state.
