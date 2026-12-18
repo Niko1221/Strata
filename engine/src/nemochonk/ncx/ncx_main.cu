@@ -179,6 +179,7 @@ struct Engine {
     double plan_total_gib = 0;
     double vision_gib_plan = 0;  // Vision pack VRAM counted in the plan when the encoder runs on the GPU (>= 22 GiB budget)
     bool want_golden = false;
+    bool want_hist = false;
     std::vector<ncx::ExpDesc> h_tab_meta;  // per global expert: codecs, flags, w2 offset (base filled per use)
     uint8_t* d_stage = nullptr;
     size_t stage_cap = 0;
@@ -437,6 +438,7 @@ struct Engine {
             if (pack.find(pre + "attention.w_gdp_in.weight")) ++ngdp;
             else if (pack.find(pre + "attention.wq.weight")) ++ndsa;
         }
+        if (want_hist) state += ngdp * (double)HIST_SLOTS * ((double)(DQ + DK + DV) * 3 * 2 + (double)GDP_HEADS * GDP_V * GDP_QK * 4);  // nc-fastmtp: verify-window state history
         state += ngdp * ((double)(DQ + DK + DV) * 3 * 2 + (double)GDP_HEADS * GDP_V * GDP_QK * 4);
         state += ndsa * (double)max_ctx * (ATT_HD + ATT_HD + IDX_HD) * 2;
         const double T = Tmax;
@@ -1398,6 +1400,7 @@ int main(int argc, char** argv) {
     e.vram_cap_gib = vram_cap;
     e.ram_gib = ram_gib_arg;
     e.want_golden = (cmd == "golden");
+    e.want_hist = (cmd == "serve" && spec_arg != 0) || cmd == "spec2";  // the plan keeps room for the verify-window state history
     {
         // owner rule: the vision encoder runs on the CPU below 24 GB of VRAM (22 GiB cut: a 24 GB card reports ~23.5 GiB), on the GPU above
         size_t fb = 0, tb = 0;
@@ -1410,9 +1413,9 @@ int main(int argc, char** argv) {
     if (!e.load(model, ctx, tmax)) return 1;
     if (!dmtp_path.empty() && !e.load_dmtp(dmtp_path)) return 1;
     if (cmd == "serve") {
-        // greedy requests are decoded speculatively (draft from the request's predicted output and the history) when the experts are (nearly) all in VRAM; --spec 0|1 overrides
+        // greedy requests are decoded speculatively (draft from the request's predicted output and the history) when at least 40% of the experts are in the VRAM pool (below that the CPU experts matter more and are kept); --spec 0|1 overrides
         const double covered = e.tier.full ? 1.0 : (double)(e.tier.nslots - e.tier.nscratch) / (double)std::max<size_t>(1, e.pack.experts.size());
-        g_serve_spec = spec_arg >= 0 ? spec_arg : (covered >= 0.85 ? 1 : 0);
+        g_serve_spec = spec_arg >= 0 ? spec_arg : (covered >= 0.40 ? 1 : 0);
         if (g_serve_spec) gdp_hist_setup(e);
         std::fprintf(stderr, "[ncx] serve: speculative decode %s (experts in VRAM %.0f%%)\n", g_serve_spec ? "on" : "off", 100.0 * covered);
         return run_serve_ncx(e, tmax, prefix_cache_arg != 0, max_ckpts_arg);

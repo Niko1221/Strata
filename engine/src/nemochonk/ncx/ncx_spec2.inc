@@ -171,7 +171,7 @@ struct Spec2 {
     }
     void measured(int t, double ms) {
         t = std::max(1, std::min(8, t));
-        if (!seen[t]) { seen[t] = 1; return; }  // the first window of a size runs cold (kernel loads): not a measurement
+        if (seen[t] < (t == 1 ? 2 : 1)) { ++seen[t]; return; }  // the first window of a size (two for plain steps) runs cold: not a measurement
         cw[t] = cn[t] == 0 ? ms : 0.8 * cw[t] + 0.2 * ms;
         ++cn[t];
         last[t] = tick;
@@ -367,7 +367,7 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
         bin = c.bin;
     } else if (have_mtp && !calibrating && budget > 1) {
         ++S.since_mtp;
-        if (S.mtp_rate_ratio >= 1.0 - S.cfg.margin || S.since_mtp >= S.cfg.mtp_probe_every) {
+        if (S.mtp_rate_ratio >= 1.0 || S.since_mtp >= S.cfg.mtp_probe_every) {
             S.since_mtp = 0;
             std::vector<int> ch;
             float p1 = 0;
