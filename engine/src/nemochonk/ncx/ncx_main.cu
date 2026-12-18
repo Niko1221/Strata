@@ -215,6 +215,7 @@ struct Engine {
     bool pool_overlap = std::getenv("NCX_POOL_OVERLAP") == nullptr || std::atoi(std::getenv("NCX_POOL_OVERLAP")) != 0;
     cudaStream_t stc = nullptr;
     cudaEvent_t ev_copy = nullptr;
+    cudaEvent_t ev_cp[2] = {}, ev_comp[2] = {};  // prefill pipeline: copy of group i+1 overlaps the compute of group i
     struct PoolPending { std::vector<std::vector<int>> by_e; std::vector<int> grp, cpair; std::vector<ncx::NcxCpuExpertJob> cjobs; int base_g = 0; bool active = false; } pp;
     std::unique_ptr<ncx::NcxCpuExpertPool> cpool;
     int cpu_threads = -1, cpu_admit = 3;
@@ -834,6 +835,7 @@ void Engine::setup_experts() {
     tier.miss_heat.assign(total_experts, 0);
     CK(cudaStreamCreateWithFlags(&stc, cudaStreamNonBlocking));
     CK(cudaEventCreateWithFlags(&ev_copy, cudaEventDisableTiming));
+    for (int i = 0; i < 2; ++i) { CK(cudaEventCreateWithFlags(&ev_cp[i], cudaEventDisableTiming)); CK(cudaEventCreateWithFlags(&ev_comp[i], cudaEventDisableTiming)); }
     {
         int thr = cpu_threads;
         if (thr < 0) thr = (std::thread::hardware_concurrency() >= 16) ? (int)std::min<unsigned>(16, std::thread::hardware_concurrency() / 2) : 0;
@@ -1050,6 +1052,41 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         pp.base_g = base_g;
         pp.active = true;
         return;
+    }
+    if (!decode_like && pool_overlap && tier.nscratch >= 2 && !missing.empty()) {
+        // prefill batch: the scratch region is two halves; the copy of group i+1 (copy stream) overlaps the expert compute of group i
+        const int half = tier.nscratch / 2, sbase = tier.nslots - tier.nscratch;
+        size_t mi = 0;
+        int gi = 0;
+        while (mi < missing.size()) {
+            const int h = gi & 1;
+            if (gi >= 2) CK(cudaStreamWaitEvent(stc, ev_comp[h], 0));  // the compute of group gi-2 has finished reading this half
+            std::vector<int> grp;
+            for (int n = 0; mi < missing.size() && n < half; ++n) {
+                const int e = missing[mi++];
+                const int g = base_g + e;
+                const int s = sbase + h * half + n;
+                fetch_expert(g, s, stc);
+                tier.res[(size_t)g] = s;
+                tier.slot_g[(size_t)s] = g;
+                ++tier.misses;
+                ++tier.scratch_fetch;
+                grp.push_back(e);
+            }
+            CK(cudaEventRecord(ev_cp[h], stc));
+            CK(cudaStreamWaitEvent(st, ev_cp[h], 0));
+            run_group(grp);
+            CK(cudaEventRecord(ev_comp[h], st));
+            for (int e : grp) {  // scratch slots are not kept (the kernel already holds its table)
+                const int g = base_g + e;
+                const int s = tier.res[(size_t)g];
+                tier.res[(size_t)g] = -1;
+                tier.slot_g[(size_t)s] = -1;
+                tier.last[(size_t)s] = 0;
+            }
+            ++gi;
+        }
+        missing.clear();
     }
     // missing experts: decode steps admit them into the hot region (LRU), prefill batches use the scratch region
     size_t i = 0;
