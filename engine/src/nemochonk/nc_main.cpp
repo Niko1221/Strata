@@ -1,7 +1,9 @@
 // engine/src/nemochonk/nc_main.cpp - `strata-nemochonk` native Strata CLI, benchmark runner, and --serve protocol.
 #include "nc_config.hpp"
 #include "nc_engine.hpp"
-#include <cuda_profiler_api.h>
+#ifndef STRATA_USE_HIP
+#include <cuda_profiler_api.h>   // NC_PROF_LAST_TG (CUDA only)
+#endif
 #include "nc_tekken.hpp"
 #include "nc_http_server.hpp"
 #include "nc_sampling.hpp"
@@ -964,7 +966,9 @@ int main(int argc, char** argv) {
 
                 eng.reset_stats();
                 const bool prof_tg = std::getenv("NC_PROF_LAST_TG") && rep == bench_repeats - 1;   // nsys --capture-range=cudaProfilerApi
+#ifndef STRATA_USE_HIP
                 if (prof_tg) cudaProfilerStart();
+#endif
                 auto tg0 = std::chrono::steady_clock::now();
                 int generated = 0;
                 while (generated < bench_tg) {
@@ -986,7 +990,9 @@ int main(int argc, char** argv) {
                     }
                 }
                 auto tg1 = std::chrono::steady_clock::now();
+#ifndef STRATA_USE_HIP
                 if (prof_tg) cudaProfilerStop();
+#endif
                 double tg_s = std::chrono::duration<double>(tg1 - tg0).count();
                 double tg_tps = (double)generated / tg_s;
 
