@@ -65,6 +65,7 @@ class Registry(unittest.TestCase):
 
 class Plan(unittest.TestCase):
     def plan(self, backend, platform, **kw):
+        kw.setdefault("dialect", "pack")                  # these are the integration pack's CMake options; the PR engine's tree is tested in PrEngineTree
         return build.make_plan(backend=backend, platform=platform, **kw)
 
     def test_the_version_is_the_shared_engine_version(self):
@@ -161,7 +162,7 @@ class Plan(unittest.TestCase):
 
     def test_dry_run_prints_the_plan_and_starts_no_toolchain(self):
         env = dict(os.environ, PATH=os.path.dirname(sys.executable))              # nothing but python on the PATH: no nvcc, no cmake, no ninja
-        r = subprocess.run([sys.executable, "-I", "-B", str(NC / "build.py"), "--backend", "cuda", "--platform", "linux-x86_64", "--dry-run"], capture_output=True, text=True, env=env)
+        r = subprocess.run([sys.executable, "-I", "-B", str(NC / "build.py"), "--backend", "cuda", "--platform", "linux-x86_64", "--dialect", "pack", "--dry-run"], capture_output=True, text=True, env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
         plan = json.loads(r.stdout)
         self.assertEqual(plan["version"], VERSION)
@@ -170,6 +171,81 @@ class Plan(unittest.TestCase):
     def test_the_build_script_refuses_an_unknown_variant(self):
         r = subprocess.run([sys.executable, "-I", "-B", str(NC / "build.py"), "--backend", "cuda", "--variant", "cuda11", "--dry-run"], capture_output=True, text=True)
         self.assertNotEqual(r.returncode, 0)
+
+
+PR_CMAKE = """cmake_minimum_required(VERSION 3.24)
+project(strata_nemochonk LANGUAGES CXX)
+set(NEMOCHONK_VERSION "" CACHE STRING "override engine version")
+enable_language(CUDA)
+add_executable(strata-nemochonk nc_main.cpp)
+"""
+
+
+class PrEngineTree(unittest.TestCase):
+    """The community engine of PR #10138 (merged by nc-cuda): CUDA is the project's language, the architectures are CMAKE_CUDA_ARCHITECTURES, no GPU option, no simulator, no zstd option."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory(prefix="strata-ncpr-")
+        self.addCleanup(self.dir.cleanup)
+        self.repo = Path(self.dir.name)
+        (self.repo / "engine" / "src" / "nemochonk").mkdir(parents=True)
+        (self.repo / "engine" / "CMakeLists.txt").write_text("project(strata VERSION 0.1.84 LANGUAGES CXX)\n", encoding="utf-8")
+        (self.repo / "engine" / "src" / "nemochonk" / "CMakeLists.txt").write_text(PR_CMAKE, encoding="utf-8")
+
+    def plan(self, backend="cuda", platform="linux-x86_64", **kw):
+        return build.make_plan(backend=backend, platform=platform, repo=self.repo, **kw)
+
+    def test_the_dialect_is_read_from_the_tree(self):
+        src = self.repo / "engine" / "src" / "nemochonk"
+        self.assertEqual(build.cmake_dialect(src), "pr")
+        (src / "CMakeLists.txt").write_text(PR_CMAKE + "option(NEMOCHONK_CUDA \"x\" OFF)\n", encoding="utf-8")
+        self.assertEqual(build.cmake_dialect(src), "pack")
+        self.assertEqual(build.cmake_dialect(self.repo / "nowhere"), "pack")
+
+    def test_cuda_is_the_architecture_variable_and_nothing_else(self):
+        p = self.plan()
+        cfg = p["configure"]
+        self.assertEqual(p["dialect"], "pr")
+        self.assertIn("-DCMAKE_CUDA_ARCHITECTURES=75;80;86;89;90;120a", cfg)
+        self.assertFalse([x for x in cfg if "NEMOCHONK_CUDA" in x or "VENDORED_ZSTD" in x or "EXPERIMENTAL_SM60" in x], cfg)
+        self.assertIn("-DCMAKE_INSTALL_RPATH=$ORIGIN", cfg)
+        self.assertEqual(p["build"][3:5], ["--target", "strata-nemochonk"])
+        self.assertEqual(p["manifest_archs"], ["sm_75", "sm_80", "sm_86", "sm_89", "sm_90", "sm_120", "compute_120"])
+        self.assertEqual(p["version"], "0.1.84")
+        self.assertEqual(p["build_json"]["cmake_dialect"], "pr")
+
+    def test_pascal_and_the_spark(self):
+        self.assertIn("-DCMAKE_CUDA_ARCHITECTURES=61;75;80;86;89", self.plan(variant="cuda12")["configure"])
+        s = self.plan(platform="linux-aarch64")
+        self.assertIn("-DCMAKE_CUDA_ARCHITECTURES=121a", s["configure"])
+        self.assertEqual(s["manifest_archs"], ["sm_121", "compute_121"])
+
+    def test_windows_needs_no_extra_flags(self):
+        p = self.plan(platform="windows-x86_64")
+        self.assertEqual(p["program"], "strata-nemochonk.exe")
+        self.assertNotIn("-DCMAKE_INSTALL_RPATH=$ORIGIN", p["configure"])
+
+    def test_a_backend_the_tree_has_no_build_for_is_refused_with_the_reason(self):
+        for backend, platform in (("hip", "linux-x86_64"), ("sycl", "linux-x86_64"), ("cpu", "windows-x86_64")):
+            with self.assertRaises(SystemExit) as cm:
+                self.plan(backend, platform)
+            self.assertIn("no " + backend + " build", str(cm.exception))
+        (self.repo / "engine" / "src" / "nemochonk" / "CMakeLists.txt").write_text(PR_CMAKE + "option(NEMOCHONK_HIP \"hip\" OFF)\n", encoding="utf-8")
+        self.assertIn("-DNEMOCHONK_HIP=ON", self.plan("hip")["configure"])                # an engine lane added it: the plan takes it
+
+    def test_metal_does_not_depend_on_the_cmake_dialect(self):
+        self.assertEqual(self.plan("metal", "macos-arm64")["manifest_archs"], ["apple-gpu"])
+
+
+class DoctorTolerance(unittest.TestCase):
+    def result(self, code, out="", err=""):
+        return subprocess.CompletedProcess([], code, out, err)
+
+    def test_a_command_the_engine_does_not_have_is_not_a_failure(self):
+        self.assertTrue(verify.allow_missing_doctor(self.result(2, err="strata-nemochonk: unknown option '--doctor'")))
+        self.assertTrue(verify.allow_missing_doctor(self.result(1, err="Usage: strata-nemochonk --model DIR")))
+        self.assertFalse(verify.allow_missing_doctor(self.result(0, out="{}")))
+        self.assertFalse(verify.allow_missing_doctor(self.result(1, err="CUDA error: no kernel image is available")))
 
 
 def make_stage(folder: Path, *, extra: dict | None = None, version: str = VERSION, exe_bytes: bytes = b"strata-nemochonk program bytes " * 50, notice: str | None = None) -> Path:

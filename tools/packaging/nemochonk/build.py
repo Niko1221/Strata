@@ -12,7 +12,11 @@ cmake line, the manifest's archs, the driver floor, the files) is computed in ON
     python tools/packaging/nemochonk/build.py --backend sycl                                       # Intel Arc (oneAPI icx / icpx)
     python tools/packaging/nemochonk/build.py --backend metal                                      # on an Apple Silicon Mac (calls engine/src/nemochonk/metal/build_mac.sh)
 
-THE COMMAND LINES (from the integration pack's 02_NEMOCHONK_REMAINING_10PCT_CHECKLIST.md, step 2):
+TWO ENGINE TREES (cmake_dialect): the integration pack's (options NEMOCHONK_CUDA / NEMOCHONK_CUDA_ARCH ...) and the community engine of PR #10138 that nc-cuda merged (CUDA is the
+project language: -DCMAKE_CUDA_ARCHITECTURES="75;80;86;89;90;120a", no GPU option, no zstd option, ws2_32 linked by its own CMake, `--version` prints `strata-nemochonk <ver>`).  The dialect
+is read from the tree, so one script packages whichever engine is checked out; a backend the tree has no CMake option for (HIP / SYCL in the PR tree today) is refused with that sentence.
+
+THE COMMAND LINES OF THE PACK TREE (from the integration pack's 02_NEMOCHONK_REMAINING_10PCT_CHECKLIST.md, step 2):
   CUDA 13 : cmake -S engine/src/nemochonk -B <build> -G Ninja -DNEMOCHONK_CUDA=ON -DNEMOCHONK_CUDA_ARCH="75;86;89;90a;120a" -DNEMOCHONK_VENDORED_ZSTD=ON
   CUDA 12 : ... -DSTRATA_EXPERIMENTAL_SM60=ON -DNEMOCHONK_CUDA_ARCH="60;61;70;75"          (the Pascal / Volta / Turing package)
   Spark   : ... -DNEMOCHONK_CUDA_ARCH="121a"                                                 (linux-aarch64, GB10 sm_121; engine/spark/build_engine.sh SHAPE=nemochonk makes the same program)
@@ -111,8 +115,31 @@ def sycl_arch_words(targets: str) -> list[str]:
     return out
 
 
-def release_flags(platform: str) -> list[str]:
-    flags = ["-DCMAKE_BUILD_TYPE=Release", "-DNEMOCHONK_VENDORED_ZSTD=ON"]
+def cmake_dialect(src: Path) -> str:
+    """Which engine source tree this is, read from its CMakeLists.txt:
+      "pack" - the integration pack's tree: options NEMOCHONK_CUDA / NEMOCHONK_CUDA_ARCH / NEMOCHONK_HIP / NEMOCHONK_SYCL, a CPU-simulator default, vendored zstd;
+      "pr"   - the community engine of PR #10138 (nc_*.cu / nc_main.cpp, merged by nc-cuda): CUDA is the project's language, the architectures are CMAKE_CUDA_ARCHITECTURES, there is no GPU
+               option, no simulator and no zstd option; a HIP / SYCL option exists only once an engine lane adds it (NEMOCHONK_HIP / NEMOCHONK_SYCL in the file)."""
+    try:
+        text = (Path(src) / "CMakeLists.txt").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return "pack"
+    return "pack" if "NEMOCHONK_CUDA" in text else "pr"
+
+
+def has_option(src: Path, option: str) -> bool:
+    try:
+        return option in (Path(src) / "CMakeLists.txt").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+
+
+#: the CUDA architectures of the PR engine's tree (its own auto list for CUDA 12.8+ is 75;80;86;89;90;120a): Pascal sm_61 runs on CUDA 12.x, Blackwell needs 12.8+ / 13
+PR_CUDA_ARCHS = {"cuda13": "75;80;86;89;90;120a", "cuda12": "61;75;80;86;89", "spark": "121a"}
+
+
+def release_flags(platform: str, dialect: str = "pack") -> list[str]:
+    flags = ["-DCMAKE_BUILD_TYPE=Release"] + (["-DNEMOCHONK_VENDORED_ZSTD=ON"] if dialect == "pack" else [])
     if platform.startswith("linux"):
         flags += ["-DCMAKE_BUILD_RPATH=$ORIGIN", "-DCMAKE_INSTALL_RPATH=$ORIGIN", "-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON", "-DCMAKE_SKIP_BUILD_RPATH=OFF"]
     return flags
@@ -124,7 +151,7 @@ class Plan(dict):
 
 def make_plan(*, backend: str, platform: str | None = None, variant: str | None = None, cuda_archs: str = "", hip_archs: str = "", sycl_targets: str = "",
               ptx_mxf4: bool = False, extra_cmake: list[str] | None = None, build_dir: Path | None = None, out: Path | None = None, repo: Path | None = None,
-              version: str | None = None) -> Plan:
+              version: str | None = None, dialect: str | None = None) -> Plan:
     repo = Path(repo or REPO)
     platform = platform or host_platform()
     if platform not in PLATFORMS:
@@ -152,21 +179,31 @@ def make_plan(*, backend: str, platform: str | None = None, variant: str | None 
     tag = "-".join(x for x in (platform.split("-")[0], backend, variant) if x)
     build = Path(build_dir) if build_dir else repo / f"build-nemochonk-{tag}"
     outdir = Path(out) if out else repo / f"out-nemochonk-{tag}"
-    cfg = ["cmake", "-G", "Ninja", "-S", str(src), "-B", str(build), *release_flags(platform)]
+    dialect = dialect or cmake_dialect(src)
+    if dialect not in ("pack", "pr"):
+        raise SystemExit(f"unknown dialect {dialect!r}")
+    cfg = ["cmake", "-G", "Ninja", "-S", str(src), "-B", str(build), *release_flags(platform, dialect)]
     notes: list[str] = []
     manifest_archs: list[str]
     cmake_archs = ""
     toolkit = ""
     if backend == "cuda":
-        cmake_archs = cuda_archs or (CUDA_ARCHS["spark"] if spark else CUDA_ARCHS[variant])
+        if dialect == "pr":
+            cmake_archs = cuda_archs or PR_CUDA_ARCHS["spark" if spark else variant]
+            cfg += [f"-DCMAKE_CUDA_ARCHITECTURES={cmake_archs}"]
+        else:
+            cmake_archs = cuda_archs or (CUDA_ARCHS["spark"] if spark else CUDA_ARCHS[variant])
+            cfg += ["-DNEMOCHONK_CUDA=ON", f"-DNEMOCHONK_CUDA_ARCH={cmake_archs}"]
+            if variant == "cuda12":
+                cfg += ["-DSTRATA_EXPERIMENTAL_SM60=ON"]
+            if ptx_mxf4:
+                cfg += ["-DCMAKE_CUDA_FLAGS=-DNEMOCHONK_ENABLE_PTX_MXF4=1"]
         manifest_archs = manifest_cuda_archs(cmake_archs)
-        cfg += ["-DNEMOCHONK_CUDA=ON", f"-DNEMOCHONK_CUDA_ARCH={cmake_archs}"]
         if variant == "cuda12":
-            cfg += ["-DSTRATA_EXPERIMENTAL_SM60=ON"]
             notes.append("experimental Pascal / Volta / Turing package (CUDA 12.x); the CUDA 13 build wins where both fit the card")
-        if ptx_mxf4:
-            cfg += ["-DCMAKE_CUDA_FLAGS=-DNEMOCHONK_ENABLE_PTX_MXF4=1"]
         toolkit = "cuda" + TOOLKIT_MAJOR[variant]
+    elif backend in ("hip", "sycl", "cpu") and dialect == "pr" and not has_option(src, {"hip": "NEMOCHONK_HIP", "sycl": "NEMOCHONK_SYCL", "cpu": "NEMOCHONK_SIM_GPU"}[backend]):
+        raise SystemExit(f"this engine tree's CMakeLists.txt has no {backend} build (the PR engine is CUDA only until an engine lane adds NEMOCHONK_{backend.upper()}): nothing to package")
     elif backend == "hip":
         cmake_archs = hip_archs or HIP_ARCHS
         manifest_archs = manifest_hip_archs(cmake_archs)
@@ -202,10 +239,10 @@ def make_plan(*, backend: str, platform: str | None = None, variant: str | None 
     if backend == "hip" and platform.startswith("windows"):
         package_cmd += ["--tree"]
     build_json = {"version": ver, "source": "tools/packaging/nemochonk/build.py", "backend": backend, "variant": variant, "shape": SHAPE, "platform": platform, "archs": cmake_archs,
-                  "manifest_archs": manifest_archs, "build_id": build_id, "model_family": MODEL_FAMILY, "toolkit": toolkit, "ptx_mxf4": bool(ptx_mxf4)}
+                  "manifest_archs": manifest_archs, "build_id": build_id, "model_family": MODEL_FAMILY, "toolkit": toolkit, "ptx_mxf4": bool(ptx_mxf4), "cmake_dialect": dialect}
     return Plan(version=ver, platform=platform, backend=backend, variant=variant, program=exe, build_dir=str(build), out=str(outdir), configure=cfg, build=build_cmd,
                 package=package_cmd, manifest_archs=manifest_archs, cmake_archs=cmake_archs, min_driver=({"nvidia": MIN_DRIVER[variant]} if backend == "cuda" else {}),
-                build_id=build_id, build_json=build_json, notes=notes, spark=spark, version_line_prefix=f"{PROGRAM} {ver}")
+                build_id=build_id, build_json=build_json, notes=notes, spark=spark, dialect=dialect, version_line_prefix=f"{PROGRAM} {ver}")
 
 
 # ------------------------------------------------------------------------------------------------ execution (never reached by --dry-run)
@@ -373,12 +410,13 @@ def main(argv=None) -> int:
     ap.add_argument("--rocm", default="")
     ap.add_argument("--oneapi", default=os.environ.get("ONEAPI_ROOT") or "")
     ap.add_argument("--extra-cmake", default="", help="more configure arguments, space separated")
+    ap.add_argument("--dialect", choices=("pack", "pr"), default=None, help="the engine tree's CMake: default read from engine/src/nemochonk/CMakeLists.txt (see cmake_dialect)")
     ap.add_argument("--repo", type=Path, default=None, help="a source tree other than this checkout (tests: a patched copy of engine/)")
     ap.add_argument("--dry-run", action="store_true", help="print the plan as JSON and stop: no toolchain is looked for, nothing is built")
     a = ap.parse_args(argv)
     a.extra = a.extra_cmake.split()
     plan = make_plan(backend=a.backend, platform=a.platform, variant=a.variant, cuda_archs=a.cuda_archs, hip_archs=a.hip_archs, sycl_targets=a.sycl_targets, ptx_mxf4=a.ptx_mxf4,
-                     extra_cmake=a.extra, build_dir=a.build_dir, out=a.out, version=a.version or None, repo=a.repo)
+                     extra_cmake=a.extra, build_dir=a.build_dir, out=a.out, version=a.version or None, repo=a.repo, dialect=a.dialect)
     if a.dry_run:
         print(json.dumps(plan, indent=1))
         return 0

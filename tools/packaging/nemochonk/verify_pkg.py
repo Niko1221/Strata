@@ -117,6 +117,14 @@ def doctor_problems(doc, component, allow_sim: bool = False) -> list[str]:
     return out
 
 
+def allow_missing_doctor(out) -> bool:
+    """Did the program answer a command it does not have (exit 2 / "unknown option" / "unknown command" / a usage text)?  Then the command is not part of this engine."""
+    if out.returncode == 0:
+        return False
+    text = ((out.stderr or "") + (out.stdout or "")).lower()
+    return out.returncode == 2 or "unknown" in text or "usage" in text or "unrecognized" in text
+
+
 def check(folder: Path, *, run: bool = True, fixture: Path | None = None, notes: list[str] | None = None, allow_sim: bool = False) -> list[str]:
     """The problems found (empty: the package is fine).  `notes` collects what was seen so a pass can say it."""
     problems: list[str] = []
@@ -192,25 +200,36 @@ def check(folder: Path, *, run: bool = True, fixture: Path | None = None, notes:
                 problems.append(f"--help exited {out.returncode} and did not name '{PROGRAM}' and the serve command")
             else:
                 notes.append("--help: ok")
+            # `--doctor --json` exists in the integration pack's engine; the community engine of PR #10138 has no such command (it answers "unknown option", exit 2 or a usage text): then it is a
+            # note, and the program is judged by --version / --help (and the fixture) alone.  An engine that has it is held to it.
             out = call("--doctor", "--json")
-            if out.returncode != 0:
-                problems.append(f"--doctor --json exited {out.returncode}: {(out.stderr or out.stdout).strip()[-200:]}")
-            else:
-                try:
-                    doc = json.loads(out.stdout)
-                except ValueError:
-                    doc = None
-                notes.append(f"--doctor: backend_mode={doc.get('backend_mode') if isinstance(doc, dict) else '?'} ok={doc.get('ok') if isinstance(doc, dict) else '?'}")
+            doc = None
+            try:
+                doc = json.loads(out.stdout) if out.returncode == 0 else None
+            except ValueError:
+                doc = None
+            if isinstance(doc, dict):
+                notes.append(f"--doctor: backend_mode={doc.get('backend_mode')} ok={doc.get('ok')}")
                 problems += doctor_problems(doc, component, allow_sim)
+            elif allow_missing_doctor(out):
+                notes.append("--doctor: not in this engine (no such command): skipped")
+            else:
+                problems.append(f"--doctor --json exited {out.returncode} with no JSON: {(out.stderr or out.stdout).strip()[-200:]}")
             if fixture is not None:
                 out = call("--verify-pack", "--model", str(fixture), "--json", timeout=300)
-                try:
-                    rep = json.loads(out.stdout)
-                except ValueError:
-                    rep = None
-                notes.append(f"--verify-pack: exit {out.returncode}")
-                if out.returncode != 0 or not isinstance(rep, dict) or rep.get("ok") is not True:
-                    problems.append(f"--verify-pack --model {fixture.name} --json: exit {out.returncode}, not ok")
+                if allow_missing_doctor(out):               # the community engine: `--info --model FILE` reads the file's header (exit 0 = it opened it)
+                    out = call("--info", "--model", str(fixture), timeout=300)
+                    notes.append(f"--info --model: exit {out.returncode}")
+                    if out.returncode != 0:
+                        problems.append(f"--info --model {fixture.name}: exit {out.returncode}: {(out.stderr or out.stdout).strip()[-200:]}")
+                else:
+                    try:
+                        rep = json.loads(out.stdout)
+                    except ValueError:
+                        rep = None
+                    notes.append(f"--verify-pack: exit {out.returncode}")
+                    if out.returncode != 0 or not isinstance(rep, dict) or rep.get("ok") is not True:
+                        problems.append(f"--verify-pack --model {fixture.name} --json: exit {out.returncode}, not ok")
         except (OSError, subprocess.TimeoutExpired) as exc:
             problems.append(f"the program did not run: {exc}")
     return problems
