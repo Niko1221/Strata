@@ -89,6 +89,50 @@ std::vector<Kv> metadata(const char* arch, const Dims& d, uint64_t vocab) {
     return kv;
 }
 
+// NemoChonk-Nano-95B-A7B (AtomicChat/NemoChonk-...-GGUF, architecture nemochonk): the header values of the
+// published IQ1_S - 40 blocks, hidden 3072, 16 Q heads x 256, 8 full-attention blocks with one KV head, 24 GDN
+// groups x 128, 512 experts top-10 through a 768-wide latent with one shared expert, hyper-connections 3.
+struct NemoDims {
+    uint64_t block_count, embd, heads, experts, used, shared, ff, conv, state, groups, v_heads, inner, hc,
+        idx_heads, idx_key, latent;
+};
+const NemoDims kNemo = {40, 3072, 16, 512, 10, 1, 4096, 4, 128, 24, 24, 1536, 3, 4, 128, 768};
+const uint64_t kNemoVocab = 262144;
+
+std::vector<Kv> nemochonk_metadata(const NemoDims& d, const std::vector<uint64_t>& head_count_kv,
+                                   const std::vector<uint64_t>& feed_forward,
+                                   const std::vector<uint64_t>& expert_feed_forward, uint64_t vocab) {
+    const std::string p = "nemochonk.";
+    std::vector<Kv> kv = {fixture::str("general.architecture", "nemochonk"),
+                          fixture::u32(p + "block_count", d.block_count),
+                          fixture::u32(p + "embedding_length", d.embd),
+                          fixture::u32(p + "attention.head_count", d.heads),
+                          fixture::u32(p + "attention.key_length", 256),
+                          fixture::u32(p + "attention.value_length", 256),
+                          fixture::u32(p + "expert_count", d.experts),
+                          fixture::u32(p + "expert_used_count", d.used),
+                          fixture::u32(p + "expert_shared_count", d.shared),
+                          fixture::u32(p + "moe_latent_size", d.latent),
+                          fixture::u32(p + "ssm.conv_kernel", d.conv),
+                          fixture::u32(p + "ssm.group_count", d.groups),
+                          fixture::u32(p + "ssm.state_size", d.state),
+                          fixture::u32(p + "ssm.time_step_rank", d.v_heads),
+                          fixture::u32(p + "ssm.inner_size", d.inner),
+                          fixture::u32(p + "hyper_connection.count", d.hc),
+                          fixture::u32(p + "attention.indexer.head_count", d.idx_heads),
+                          fixture::u32(p + "attention.indexer.key_length", d.idx_key),
+                          fixture::u32(p + "attention.indexer.top_k", 2048),
+                          fixture::u32(p + "vocab_size", vocab),
+                          fixture::f32(p + "attention.layer_norm_rms_epsilon", 1e-5f),
+                          fixture::u32s(p + "attention.head_count_kv", head_count_kv),
+                          fixture::u32s(p + "feed_forward_length", feed_forward),
+                          fixture::u32s(p + "expert_feed_forward_length", expert_feed_forward)};
+    std::vector<std::string> tokens;
+    for (uint64_t i = 0; i < vocab; ++i) tokens.push_back("t" + std::to_string(i));
+    kv.push_back(fixture::str_array("tokenizer.ggml.tokens", tokens));
+    return kv;
+}
+
 /// The tensors the layout table of `g` names, as F32 fixtures.
 std::vector<Tensor> tensors_of(const strata::core::ModelGeometry& g) {
     std::vector<Tensor> ts;
@@ -295,6 +339,47 @@ int main(int argc, char** argv) {
               "an inconsistent ssm.inner_size is refused");
     }
     {
+        // NemoChonk: architecture recognition, guard, geometry and the layout table, on the IQ1_S header values
+        using strata::ModelFamily;
+        check(strata::model_family_from_arch("nemochonk") == ModelFamily::NemoChonk &&
+                  strata::model_family_from_arch(strata::model_family_arch(ModelFamily::NemoChonk)) == ModelFamily::NemoChonk,
+              "nemochonk: arch round trip, and `llama` stays unknown");
+        std::vector<uint64_t> hkv(40, 0), ffn(40, 0), eff(40, 0);
+        for (int l : {3, 7, 12, 17, 22, 27, 32, 36}) hkv[(size_t) l] = 1;
+        ffn[0] = ffn[1] = ffn[38] = ffn[39] = 12288;
+        for (int l = 0; l < 40; ++l)
+            if (!(l == 0 || l == 1 || l == 2 || l == 6 || l == 11 || l == 16 || l == 21 || l == 26 || l == 31 || l == 35 ||
+                  l == 38 || l == 39))
+                eff[(size_t) l] = 4096;
+        const fs::path nc = d.path / "nemochonk-real.gguf";
+        fixture::write(nc, nemochonk_metadata(kNemo, hkv, ffn, eff, kNemoVocab), {});
+        const strata::GgufFile f(nc.string());
+        check(strata::model_family(f) == ModelFamily::NemoChonk, "model_family: nemochonk");
+        check(strata::check_architecture(f).empty(), "the architecture guard accepts nemochonk");
+        const std::string why = strata::check_engine_architecture(f);
+        check(why.find("no runner") != std::string::npos, "the engine guard refuses it as recognised but not runnable");
+        strata::core::ModelGeometry g;
+        int64_t k = 0;
+        std::string err;
+        const bool ok = geometry_of(nc, g, k, err);
+        check(ok, "NemoChonk geometry reads" + (ok ? std::string() : ": " + err));
+        check(g.family == ModelFamily::NemoChonk && g.n_layers == 40 && g.n_embd == 3072 && g.n_head == 16 &&
+                  g.n_head_kv == 1 && g.head_dim == 256,
+              "NemoChonk: 40 layers, hidden 3072, 16 Q / 1 KV x 256");
+        check(g.n_qsa_layers() == 8 && g.n_gdn_layers() == 32 &&
+                  strata::core::layer_kind(g, 3) == strata::core::LayerKind::Attention &&
+                  strata::core::layer_kind(g, 4) == strata::core::LayerKind::Gdn,
+              "NemoChonk: 8 full-attention / 32 GDN layers from the per-layer list");
+        check(g.n_expert == 512 && k == 10 && g.n_ff == 4096 && g.n_ff_shexp == 4096 && g.n_ff_dense == 12288 &&
+                  g.n_ff_latent == 768 && g.n_expert_shared == 1,
+              "NemoChonk MoE: 512 experts top-10, FF 4096, latent 768, one shared; dense FF 12288");
+        check(g.ssm_k_heads == 24 && g.ssm_v_heads == 24 && g.ssm_value_dim == 1536 && g.ssm_conv_channels == 16896 &&
+                  g.n_vocab == 262144,
+              "NemoChonk GDN: 24 groups, 24 V heads, inner 1536, conv 16896; vocab 262144");
+        check(!strata::core::compiled_geometry_mismatch(g).empty(),
+              "NemoChonk does not match this engine's compiled kernels");
+    }
+    {
         // the layout tables
         check(layout_error(d.path, "qwen35moe", kTiny36, 16, nullptr).empty(),
               "a complete qwen35moe file passes its layout (incl. the nextn MTP block)");
@@ -322,6 +407,57 @@ int main(int argc, char** argv) {
                 if (it->name == "blk.3.indexer.k_proj.weight") { ts.erase(it); break; }
         });
         check(e == "missing blk.3.indexer.k_proj.weight", "Flash-Next: a missing indexer tensor is refused (" + e + ")");
+    }
+    {
+        // NemoChonk's layout table on a tiny file: all four layer kinds (attention+MoE, GDN+MoE, GDN+dense FFN,
+        // GDN with no FFN) in one model.
+        const NemoDims tiny = {10, 64, 4, 4, 2, 1, 32, 4, 8, 2, 2, 16, 3, 2, 8, 8};
+        std::vector<uint64_t> hkv(10, 0), ffn(10, 0), eff(10, 0);
+        hkv[3] = hkv[7] = 1;
+        ffn[0] = ffn[1] = ffn[8] = ffn[9] = 64;
+        eff[3] = eff[4] = eff[5] = eff[7] = 32;
+        auto layout_err = [&](void (*mutate)(std::vector<Tensor>&)) -> std::string {
+            strata::core::ModelGeometry g;
+            int64_t k = 0;
+            std::string err;
+            const fs::path meta = d.path / "nemochonk-tiny-meta.gguf";
+            fixture::write(meta, nemochonk_metadata(tiny, hkv, ffn, eff, 16), {});
+            if (!geometry_of(meta, g, k, err)) return "geometry: " + err;
+            std::vector<Tensor> ts = tensors_of(g);
+            if (mutate) mutate(ts);
+            const fs::path model = d.path / "nemochonk-tiny.gguf";
+            fixture::write(model, nemochonk_metadata(tiny, hkv, ffn, eff, 16), ts);
+            const strata::GgufModel m({model.string()});
+            size_t n = 0;
+            if (!strata::core::check_gguf_layout(m, g, err, &n)) return err;
+            return {};
+        };
+        const std::string base = layout_err(nullptr);
+        check(base.empty(), "a complete nemochonk file passes its layout (attention, GDN, MoE, dense FFN, no FFN)" +
+                                (base.empty() ? std::string() : ": " + base));
+        std::string e = layout_err([](std::vector<Tensor>& ts) {
+            for (auto& t : ts)
+                if (t.name == "blk.3.ffn_up_exps.weight") t.shape[1] += 1;
+        });
+        check(e.find("blk.3.ffn_up_exps.weight") != std::string::npos && e.find("wants") != std::string::npos,
+              "a wrong shape is refused, naming the tensor and both shapes");
+        e = layout_err([](std::vector<Tensor>& ts) {
+            for (auto it = ts.begin(); it != ts.end(); ++it)
+                if (it->name == "blk.1.ffn_up.weight") { ts.erase(it); break; }
+        });
+        check(e == "missing blk.1.ffn_up.weight", "a missing dense-FFN tensor is refused");
+        e = layout_err([](std::vector<Tensor>& ts) {
+            ts.push_back({"blk.2.ffn_norm.weight", {64}, F32, 99});
+        });
+        check(e.find("blk.2.ffn_norm.weight") != std::string::npos && e.find("not in the") != std::string::npos,
+              "a tensor the nemochonk table does not name (on a no-FFN layer) is refused");
+        std::vector<Kv> kv = nemochonk_metadata(tiny, hkv, ffn, eff, 16);
+        for (auto it = kv.begin(); it != kv.end(); ++it)
+            if (it->key == "nemochonk.moe_latent_size") { kv.erase(it); break; }
+        const fs::path miss = d.path / "nemochonk-miss.gguf";
+        fixture::write(miss, kv, {});
+        check(strata::check_architecture(strata::GgufFile(miss.string())).find("moe_latent_size") != std::string::npos,
+              "a nemochonk file without moe_latent_size is refused, naming the key");
     }
     std::printf(g_fail ? "FAILED (%d)\n" : "ALL PASSED\n", g_fail);
     return g_fail ? 1 : 0;

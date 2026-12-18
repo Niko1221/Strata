@@ -14,7 +14,7 @@ remain separate from metadata preview and source tests.
 > [Qwen3.6-35B-A3B](#qwen36-35b-a3b) · [Qwen4-35B-A3B Uncensored](#qwen4-35b-a3b-uncensored) ·
 > [Qwen4-35B-A3B GSQ-RCO IQ3_S](#qwen4-35b-a3b-gsq-rco-iq3_s) · [Ornith-1.5-35B-A3B](#ornith-15-35b-a3b) ·
 > [Tencent Hy4-Flash](#tencent-hy4-flash) ·
-> [Inkling-2-Mini](#inkling-2-mini) · [Adding or switching models](#adding-or-switching-models) ·
+> [Inkling-2-Mini](#inkling-2-mini) · [NemoChonk-Nano-95B-A7B](#nemochonk-nano-95b-a7b) · [Adding or switching models](#adding-or-switching-models) ·
 > [History](#history--older-measurements)
 
 ## Quick start
@@ -506,6 +506,16 @@ thinking with a short wrap-up and the model answers. Whatever `max_tokens` is, a
 than half of it) stays for the answer. A reply that still ends with no text and no tool call is retried once with the answer
 opened, and if nothing visible can be produced the reply says so (`[No answer: ...]`) with `finish_reason` left as it was: never an
 empty string. See [DETAILS.md](DETAILS.md) for the settings.
+
+## NemoChonk-Nano-95B-A7B
+
+[NemoChonk-Nano-95B-A7B-Preview-Uncensored](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-Preview-Uncensored-GGUF)
+is AtomicChat's GGUF quantization of mistralai's NemoChonk. The publisher's figures are 95B in all
+and 7B active, with up to 1,048,576 tokens of context. Its file says `nemochonk`.
+
+**Strata reads the file but does not run it yet.** This version checks the model's metadata and its
+tensor layout, and lists the family as unavailable with that reason. It is not offered for download,
+and no engine is installed for it. `strata --families` lists what this build runs.
 
 ## Adding or switching models
 

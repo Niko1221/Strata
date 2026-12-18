@@ -43,6 +43,8 @@ export const INKLING_FAMILY='inkling-2-mini';
 export const LING_FAMILY='ling-3.2-air';
 /** DeepSeek-V4.1-Flash (dsv41 / deepseek41, GSQ-RCO IQ2_XXS / IQ2_XS / IQ1_M / UD-Q8_K_XL, including 1214 Uncensored). */
 export const DSV41_FAMILY='deepseek-v4.1-flash';
+/** NemoChonk-Nano-95B-A7B (terminal/setup.py NEMOCHONK_FAMILIES): a display group of its own, listed as unavailable until a Strata engine runs it. */
+export const NEMOCHONK_FAMILY='nemochonk';
 export const isDsv41Family=(family:{family?:string;title?:string})=>/^(?:dsv41|deepseek41|deepseek[-_]?v4\.?1)/i.test(family.family??'')||/deepseek[-_ ]?v4\.?1/i.test(family.title??'');
 /** The groups that run on their own native `.strata` program (host: server/native-strata.mjs): Hy4-Flash, Inkling-2-Mini, Ling-3.2-Air, Qwen4-35B-A3B. */
 export const isNativeStrataFamily=(group?:string)=>group===HY4_FAMILY||group===INKLING_FAMILY||group===LING_FAMILY||group===QWEN4_FAMILY;
@@ -69,6 +71,7 @@ function officialCatalogModels(families:NativeFamily[]):CatalogModel[]{
  for(const family of families){
   if(isNativeStrataFamily(family.family)){const ordered=family.family===INKLING_FAMILY?orderInklingSizes(family.sizes):family.family===LING_FAMILY?family.sizes:family.family===QWEN4_FAMILY?orderQwen4Sizes(family.sizes):orderHy4Sizes(family.sizes);groups.push({family:family.family,title:family.title,about:family.about??'',experimental:false,images:family.images,sizes:ordered.map(size=>({...size,sourceFamily:family.family,edition:family.family===INKLING_FAMILY?(/^UD-/i.test(size.model)?'Unsloth':/^GSQ-RCO-/i.test(size.model)?'GSQ-RCO':/^Unbound-v3\.1-/i.test(size.model)?'Unbound':/^Cyber-/i.test(size.model)?'Cyber':''):family.family===QWEN4_FAMILY?'':size.format==='gguf'?'GGUF · NVIDIA':'',images:family.images}))});continue;}
   if(isDsv41Family(family)){groups.push({family:family.family,title:family.title||'DeepSeek-V4.1-Flash',about:family.about??'',experimental:false,images:family.images,available:family.available,unavailable_reason:family.unavailable_reason,sizes:family.sizes.map(size=>({...size,sourceFamily:family.family,edition:/^IQ[123]_/i.test(size.model)?'GSQ-RCO':'',images:family.images}))});continue;}
+ if(family.family===NEMOCHONK_FAMILY){groups.push({family:family.family,title:family.title,about:family.about??'',experimental:false,images:false,available:family.available??false,unavailable_reason:family.unavailable_reason??'No Strata engine runs this model yet',sizes:family.sizes.map(size=>({...size,sourceFamily:family.family,edition:'',images:false}))});continue;}
   if(family.feed){groups.push({family:family.family,title:family.title,about:family.about??'',experimental:false,images:family.images,available:family.available,unavailable_reason:family.unavailable_reason,feed:true,sizes:family.sizes.map(size=>({...size,sourceFamily:family.family,edition:'',images:family.images}))});continue;}
   if(isOrnithFamily(family)){groups[1].images ||= family.images;groups[1].sizes.push(...family.sizes.map(size=>({...size,sourceFamily:family.family,edition:'Ornith',images:family.images})));continue;}
   // Qwen4-35B-A3B (Uncensored) runs on its own q4_lite shape engine and keeps qwen4_family's KV

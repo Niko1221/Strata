@@ -85,8 +85,41 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
         num("attention.indexer.head_count", g.idx_q_heads);
         num("attention.indexer.key_length", g.idx_key_dim);
     }
+    if (family == strata::ModelFamily::NemoChonk) {
+        // NemoChonk's layer types are explicit per-layer lists (check_architecture_nemochonk read and
+        // validated them): full attention on a few blocks, the GDN mixer everywhere else, and a dense FFN,
+        // the latent MoE, or no FFN at all after the mixer.
+        std::vector<int64_t> hkv, ff, eff;
+        auto per_layer = [&](const char* key, std::vector<int64_t>& out) {
+            const std::string e = strata::read_per_layer_int(meta, key, block_count, out);
+            if (!e.empty()) err = e;
+            return e.empty();
+        };
+        if (!per_layer("nemochonk.attention.head_count_kv", hkv) ||
+            !per_layer("nemochonk.feed_forward_length", ff) ||
+            !per_layer("nemochonk.expert_feed_forward_length", eff))
+            return false;
+        int64_t kv = 0, dense_ff = 0, moe_ff = 0, n_attn = 0;
+        for (int64_t l = 0; l < block_count; ++l) {
+            if (hkv[(size_t) l] > 0) { g.attn_layer_mask |= 1ull << l; if (!kv) kv = hkv[(size_t) l]; ++n_attn; }
+            if (ff[(size_t) l] > 0) { g.dense_ffn_layer_mask |= 1ull << l; dense_ff = ff[(size_t) l]; }
+            if (eff[(size_t) l] > 0) { g.moe_layer_mask |= 1ull << l; moe_ff = eff[(size_t) l]; }
+        }
+        g.layer_masks_explicit = true;
+        g.n_head_kv = kv;
+        g.n_ff = moe_ff;
+        g.n_ff_dense = dense_ff;
+        g.n_ff_shexp = moe_ff;   // this file's shared expert is as wide as the routed experts
+        num("moe_latent_size", g.n_ff_latent);
+        num("expert_shared_count", g.n_expert_shared);
+        // the interval is derived from the explicit mask, so n_qsa_layers() still counts the attention blocks
+        if (n_attn > 0 && block_count % n_attn == 0) g.qsa_interval = block_count / n_attn;
+        // the SSM conv reads the q, k and v projections: q is N wide, k 3N and v 3x the value width
+        g.ssm_conv_channels = g.n_embd + 3 * g.n_embd + 3 * g.ssm_value_dim;
+    }
     g.n_layers = block_count - g.n_mtp_layers;
-    g.ssm_conv_channels = 2 * g.ssm_state_size * g.ssm_k_heads + g.ssm_value_dim;
+    if (family != strata::ModelFamily::NemoChonk)   // its value width is not state x heads (SSM conv input)
+        g.ssm_conv_channels = 2 * g.ssm_state_size * g.ssm_k_heads + g.ssm_value_dim;
     if (const strata::MetaValue* v = meta.get("tokenizer.ggml.tokens"))
         if (v->type == strata::MetaType::ARRAY && v->count > 0) g.n_vocab = (int64_t) v->count;
 
@@ -101,7 +134,8 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
         g.ssm_v_heads <= 0 || g.ssm_d_conv <= 0 || g.qsa_interval < 2)
         return bad("a geometry key is zero or out of range");
     if (value_length >= 0 && value_length != key_length) return bad("attention.key_length != attention.value_length");
-    if (g.ssm_value_dim != g.ssm_state_size * g.ssm_v_heads) return bad("ssm.inner_size != ssm.state_size * ssm.time_step_rank");
+    if (family != strata::ModelFamily::NemoChonk && g.ssm_value_dim != g.ssm_state_size * g.ssm_v_heads)
+        return bad("ssm.inner_size != ssm.state_size * ssm.time_step_rank");
     if (g.ssm_v_heads % g.ssm_k_heads) return bad("ssm.time_step_rank is not a multiple of ssm.group_count");
     if (g.n_head % g.n_head_kv) return bad("attention.head_count is not a multiple of attention.head_count_kv");
     if (g.n_layers % g.qsa_interval) return bad("the layer count is not a multiple of full_attention_interval");
@@ -181,6 +215,68 @@ inline std::vector<TensorWant> layer_tensors(const ModelGeometry& g, int64_t lay
     const int64_t N = g.n_embd, NE = g.n_expert, FF = g.n_ff, FS = g.n_ff_shexp;
     std::vector<TensorWant> t;
     auto add = [&](const char* s, std::vector<int64_t> shape) { t.push_back({s, std::move(shape)}); };
+    if (g.family == strata::ModelFamily::NemoChonk) {
+        // NemoChonk (AtomicChat, `nemochonk`): a hybrid Mamba/GDN + full-attention stack with hyper-connections,
+        // a sparse-attention indexer on the full-attention blocks, and a latent MoE.  The set below is the
+        // published IQ1_S's tensor directory, one branch per per-layer list read in geometry_from_gguf.
+        const int64_t V = g.ssm_value_dim, K = g.ssm_k_heads, HC = g.hc, L = g.n_ff_latent;
+        add("attn_norm.weight", {N});
+        add("hc_attn_mix.weight", {HC, HC});
+        add("hc_attn_read.weight", {HC});
+        add("hc_attn_write.weight", {HC});
+        if (kind == LayerKind::Attention) {
+            add("attn_q.weight", {N, g.n_head * g.head_dim});
+            add("attn_k.weight", {N, g.n_head_kv * g.head_dim});
+            add("attn_v.weight", {N, g.n_head_kv * g.head_dim});
+            add("attn_output.weight", {g.n_head * g.head_dim, N});
+            add("indexer.attn_k.weight", {N, g.idx_key_dim});
+            add("indexer.attn_q_b.weight", {N, g.idx_q_heads * g.idx_key_dim});
+            add("indexer.proj.weight", {N, g.idx_q_heads});
+            add("indexer.q_norm.weight", {N});
+            add("indexer.q_norm.bias", {N});
+            add("indexer.k_norm.weight", {g.idx_key_dim});
+            add("indexer.k_norm.bias", {g.idx_key_dim});
+        } else {
+            // the GDN mixer: q/k/v projections, their conv, and the state-space taps
+            add("attn_q.weight", {N, N});
+            add("attn_k.weight", {N, 3 * N});
+            add("attn_v.weight", {N, 3 * V});
+            add("attn_gate.weight", {N, V});
+            add("attn_output.weight", {V, N});
+            add("ssm_a.weight", {g.ssm_v_heads});
+            add("ssm_alpha.weight", {N, K});
+            add("ssm_beta.weight", {N, 3 * K});
+            add("ssm_conv1d.weight", {g.ssm_d_conv, g.ssm_conv_channels});
+            add("ssm_dt.bias", {g.ssm_v_heads});
+            add("ssm_norm.weight", {V});
+        }
+        const bool moe = (g.moe_layer_mask >> layer) & 1ull;
+        const bool dense = (g.dense_ffn_layer_mask >> layer) & 1ull;
+        if (moe || dense) {
+            add("ffn_norm.weight", {N});
+            add("hc_ffn_mix.weight", {HC, HC});
+            add("hc_ffn_read.weight", {HC});
+            add("hc_ffn_write.weight", {HC});
+        }
+        if (moe) {
+            add("hc_moe_read.weight", {HC});
+            add("exp_probs_b.bias", {NE});
+            add("ffn_gate_inp.weight", {N, NE});
+            add("ffn_latent_down.weight", {N, L});
+            add("ffn_latent_up.weight", {L, N});
+            add("ffn_pre_exp_norm.weight", {N});
+            add("ffn_routed_norm.weight", {L});
+            add("ffn_up_exps.weight", {L, FF, NE});
+            add("ffn_down_exps.weight", {FF, L, NE});
+            add("ffn_up_shexp.weight", {N, FS});
+            add("ffn_down_shexp.weight", {FS, N});
+        }
+        if (dense) {
+            add("ffn_up.weight", {N, g.n_ff_dense});
+            add("ffn_down.weight", {g.n_ff_dense, N});
+        }
+        return t;
+    }
     // MoE, every layer (the MTP block's too)
     add("ffn_gate_inp.weight", {N, NE});
     add("ffn_gate_inp_shexp.weight", {N});
@@ -254,6 +350,14 @@ inline std::vector<TensorWant> layer_tensors(const ModelGeometry& g, int64_t lay
 /// the published files place them differently, and their loaders check them.)
 inline std::vector<TensorWant> global_tensors(const ModelGeometry& g) {
     std::vector<TensorWant> t;
+    if (g.family == strata::ModelFamily::NemoChonk) {
+        // the hyper-connection head is a 3-vector, not a 3 x hidden projection
+        t.push_back({"token_embd.weight", {g.n_embd, g.n_vocab}});
+        t.push_back({"output.weight", {g.n_embd, g.n_vocab}});
+        t.push_back({"output_norm.weight", {g.n_embd}});
+        t.push_back({"hc_head_read.weight", {g.hc}});
+        return t;
+    }
     t.push_back({"token_embd.weight", {g.n_embd, g.n_vocab}});
     t.push_back({"output.weight", {g.n_embd, g.n_vocab}});
     if (g.has_hyper_connections()) {
@@ -267,7 +371,9 @@ inline std::vector<TensorWant> global_tensors(const ModelGeometry& g) {
 }
 
 /// Whether the family's table names every blk.* tensor its files carry (then an unnamed one is an error).
-inline bool layout_table_complete(const ModelGeometry& g) { return g.family == strata::ModelFamily::Qwen35Moe; }
+inline bool layout_table_complete(const ModelGeometry& g) {
+    return g.family == strata::ModelFamily::Qwen35Moe || g.family == strata::ModelFamily::NemoChonk;
+}
 
 /// Checks the model `m` (all shards) against the layout table of `g`.  `checked` counts the tensors found.
 inline bool check_gguf_layout(const strata::GgufModel& m, const ModelGeometry& g, std::string& err,

@@ -20,6 +20,7 @@ enum class ModelFamily {
     Inkling2Loop, ///< Thinking Machines Inkling 2 Mini 26.4B-A3.4B/5.4B (24->48 Looped MoE + SITU + AttnRes + ShortConv + DSpark)
     Ling32Air,    ///< inclusionAI Ling-3.2-Air 100B-A6B (35 KDA + 7 absorbed MLA, 40 x 512-expert ALF-LB MoE with FWHT-128 slabs, .strata v1.1)
     Qwen38Dense, ///< Fork CUDA engine for native Qwen3.8 dense GGUFs
+    NemoChonk,   ///< AtomicChat NemoChonk-Nano-95B-A7B: hybrid Mamba/GDN + full attention, hyper-connections, latent MoE
     Inkling2 = Inkling2Loop, ///< Legacy fork spelling for the same native model family
 };
 
@@ -31,6 +32,7 @@ inline ModelFamily model_family_from_arch(const std::string& arch) {
     // Ling-3.2-Air's Section 0 names no top-level "arch": config.model_type is bailing_moe_v3_vl and strata_family bailing_moe_v3
     if (arch == "bailing_moe_v3" || arch == "bailing_moe_v3_vl" || arch == "bailing_moe_v3_vision" || arch == "ling_3_2_air") return ModelFamily::Ling32Air;
     if (arch == "qwen35") return ModelFamily::Qwen38Dense;
+    if (arch == "nemochonk") return ModelFamily::NemoChonk;
     return ModelFamily::Unknown;
 }
 
@@ -49,6 +51,8 @@ inline const char* model_family_arch(ModelFamily f) {
         return "bailing_moe_v3";
     case ModelFamily::Qwen38Dense:
         return "qwen35";
+    case ModelFamily::NemoChonk:
+        return "nemochonk";
     default:
         return "";
     }
@@ -69,6 +73,8 @@ inline const char* model_family_title(ModelFamily f) {
         return "Ling-3.2-Air";
     case ModelFamily::Qwen38Dense:
         return "Qwen3.8-27B dense (fork native CUDA)";
+    case ModelFamily::NemoChonk:
+        return "NemoChonk-Nano-95B-A7B";
     default:
         return "an unknown model";
     }
@@ -92,6 +98,10 @@ inline std::string model_family_not_supported(ModelFamily f) {
         return std::string(model_family_title(f)) + " (architecture '" + model_family_arch(f) +
                "') needs a build made with -DSTRATA_BUILD_HY4_FLASH=ON; this build does not run it yet. "
                "`strata --families` lists what this build runs";
+    if (f == ModelFamily::NemoChonk)
+        return std::string(model_family_title(f)) + " (architecture '" + model_family_arch(f) +
+               "') is recognised - its metadata and tensor layout are read - but this engine has no runner for it "
+               "yet, so it is refused rather than mis-run. `strata --families` lists what this build runs";
     return std::string(model_family_title(f)) + " (architecture '" + model_family_arch(f) +
            "') runs on the NVIDIA (CUDA) and AMD (HIP) builds of Strata; this build does not run it yet (the Intel "
            "Arc / SYCL port is in development). Use a CUDA or HIP build, or a Qwen3.8-Flash-Next model file";

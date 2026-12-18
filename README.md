@@ -1,6 +1,6 @@
 ﻿# Hakua / Strata 0.12.7
 
-> **Integration candidate, not a release. The 0.12.7 installer is not published; no downloads or benchmark results are announced here.**
+> **Hakua 0.12.7 is published as an unsigned Windows x64 manual release. Hakua 0.12.7a, the All-Engines all-in-one package, is in preparation and not yet downloadable.**
 
 [English](README.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Español](README.es.md) · [Français](README.fr.md) · [Polski](README.pl.md) · [Português (Brasil)](README.pt-BR.md) · [简体中文](README.zh-CN.md)
 
@@ -10,19 +10,26 @@ Hi, I’m Hakua (はくあ), the cat-eared guide in this Windows-focused fork of
 
 ## Windows x64 · manual installation only (unsigned)
 
-**Hakua 0.12.7 is unpublished.** Do not install it now. The linked Hakua guide covers older versions. Do not use their installers, the upstream Strata updater or an automatic update feed for this candidate.
+**Hakua 0.12.7 is published.** The [v0.12.7 release](https://github.com/zapabob/Strata/releases/tag/v0.12.7) has the Windows x64 setup, the portable ZIP and `SHA256SUMS`.
 
-What this candidate carries so far:
+**Hakua 0.12.7a is in preparation.** It will be the All-Engines all-in-one package: one ZIP with the eight engine executables (`strata`, `strata-q36`, `strata-hy4`, `strata-ling32`, `strata-inkling`, `strata-dsv41`, `strata_q38`, `strata-ergo`), the desktop installer and an install note, plus the matching engine component folders. Nothing is downloadable for it yet. Until it is published, use 0.12.7.
+
+What this release line carries:
 
 - Control 0.8.2 with hakua-memory 0.5.1, the latest PyPI release (Memory45 scopes and the Ebbinghaus schema the harness reads are unchanged from 0.4.0).
 - Irodori TTS for Windows v0.2.0, built from source at `208be31a` with clang 22.1.8 (the worker answers JSONL protocol 4).
 - A native certified-KV planner in `strata::plan`: integer plans are accepted only when `2 * joint bound` is below the margin observed on the recomputed table (the hypotheses of the Lean `KVReload` proofs). The production Qwen4 path still fetches every selected page.
-- Opt-in Qwen4 routing variants from `research/moe-routing`: `moe_topk_select` and `moe_topk_denom` in the model config select more experts and may divide by the first N. The default stays 8 selected, divided by 8.
+- Opt-in 16-expert routing from `research/moe-routing`: `moe_topk_select` and `moe_topk_denom` in the model config select more experts and may divide by the first N. The default stays 8 selected, divided by 8.
 - A CUDA 13.5 Windows engine built without ggml. llama.cpp is used only as an external oracle in tests, never linked or copied into the engine.
+- CUDA coverage from `sm_70` to `sm_121`. Verification differs by generation: `sm_70`, `sm_86`, `sm_120` and `sm_121` have measured default switch tables of their own, while other generations run the shared path with far fewer measurements. The Windows engine here is built for `sm_86` and `sm_120`.
+- A PQ2 kernel sweep (`engine/tests/pq2_sweep.py`, 9 layouts, 8 repetitions each, exact Wilcoxon signed-rank test with Holm correction). On the RTX 5060 Ti the best layout, `2x8x1`, took 98.9 us against 214.7 us for the default `4x4x1`. On the RTX 3080 the tuned layout took 91.0 us against 114.0 us (p = 0.0078). Four invalid layouts were excluded.
+- Volta (V100): CUDA 12 is the official engine. CUDA 13.5 works only through the community `volta-forever` workaround, which is unsupported (one user report, not independently reproduced).
 
-If a manual release is published:
+0.12.7 is a manual release: updates come from its release page, not from an automatic update feed. The [Hakua install guide](docs/HAKUA_INSTALL.md) still describes older versions.
 
-1. Use only the Hakua 0.12.7 Windows x64 installer. In PowerShell, replace the example filename in `Get-FileHash -Algorithm SHA256 -LiteralPath '.\installer.exe'`. Compare the full SHA-256 with the value published by Hakua for that file. Stop if the value is missing or differs.
+Before you install:
+
+1. Use only the Hakua 0.12.7 Windows x64 installer or portable ZIP. In PowerShell, replace the example filename in `Get-FileHash -Algorithm SHA256 -LiteralPath '.\installer.exe'`. Compare the full SHA-256 with the value published by Hakua for that file. Stop if the value is missing or differs.
 2. A matching hash does not identify the publisher. The installer has no Authenticode signature. If Microsoft Defender SmartScreen warns you, stop and verify the source. Do not bypass the warning.
 3. Finish active requests, quit Strata from the tray and stop bundled servers. Back up settings and chat history outside the install folder before updating manually.
 
@@ -51,7 +58,7 @@ Choose a compatible pack. For local GGUF files, check the engine as well as the 
 
 ## Earlier work
 
-The illustration is from 0.12.6. That version described CUDA 13.5 and DeepSeek Q8_0 Engram streaming. The two-GPU chart below covers Qwen4 only. Neither establishes speed or hardware support for this candidate.
+The illustration is from 0.12.6. That version described CUDA 13.5 and DeepSeek Q8_0 Engram streaming. The two-GPU chart below covers Qwen4 only. Neither establishes speed or hardware support for this release line.
 
 [Qwen4 · 2 GPU · **0.11.21**](docs/images/qwen4-v01121-2gpu-benchmark.jpg) · [Hakua](docs/HAKUA_RELEASE.md)
 

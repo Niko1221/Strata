@@ -42,6 +42,16 @@ test('an unavailable dedicated DeepSeek runtime retains its family, version and 
  assert.equal(group.available,false);assert.equal(group.unavailable_reason,ds.unavailable_reason);
  assert.equal(group.sizes[0].id,'deepseek41-ist');assert.equal(group.sizes[0].sourceFamily,'deepseek41');
 });
+test('NemoChonk is its own display group, listed as unavailable until a Strata engine runs it',()=>{
+ setTranslationLanguage('en');
+ const nc={...family('nemochonk','NemoChonk-Nano-95B-A7B',false,[]),available:false,unavailable_reason:'NemoChonk has no Strata engine yet: its model file is recognised, but it cannot run'};
+ const groups=nativeCatalogModels([family('qwen','Qwen3.8-Flash-Next',true,[size('q2_0','Q2_0')]),nc]);
+ const group=groups.find(item=>item.family==='nemochonk');
+ assert.equal(group.title,'NemoChonk-Nano-95B-A7B');assert.equal(group.available,false);assert.equal(group.unavailable_reason,nc.unavailable_reason);
+ assert.equal(group.sizes.length,0);        // nothing is offered while no engine runs it
+ assert.deepEqual(groups.map(item=>item.family),['qwen3.8','qwen3.6','nemochonk']);
+});
+
 test('only the two requested display families exist; engine IDs and per-version capabilities survive grouping',()=>{
  setTranslationLanguage('en');
  const raw=[family('qwen','Qwen3.8-Flash-Next',true,[size('q2_0','Q2_0')]),family('swift','Swift 1.5',false,[size('swift-iq2_xs','IQ2_XS')]),family('coder','Coder',false,[size('coder-iq1_m','IQ1_M')]),family('unsloth','Unsloth',true,[size('unsloth-ud-q4_k_xl','UD-Q4_K_XL')])];

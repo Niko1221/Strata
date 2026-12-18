@@ -1,0 +1,7 @@
+{
+ "note": "Download sources for NemoChonk-Nano-95B-A7B (GGUF architecture nemochonk, AtomicChat's quantization). THE RELEASE SWITCH is the word `released`: false today, because no Strata engine runs the model yet - the sources below are ignored and the family is listed with its unavailable reason. When a runner exists, set released to true; the engine's own support is the other half.",
+ "released": false,
+ "sources": [
+  {"kind": "http", "base": "https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-Preview-Uncensored-GGUF/resolve/main"}
+ ]
+}

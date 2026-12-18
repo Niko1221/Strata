@@ -4,6 +4,7 @@
 !package_q38_dense.py
 !verify_hakua_assets.py
 !stage_irodori_windows.ps1
+!all_in_one_release.ps1
 !package_prism_cuda.py
 !package_safe_constellations.py
 !ubuntu/

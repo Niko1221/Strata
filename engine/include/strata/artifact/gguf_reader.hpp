@@ -779,6 +779,103 @@ inline std::string read_qwen35moe_layer_int(const GgufFile& g, const char* key, 
     return {};
 }
 
+/// Reads a per-layer integer key of a hybrid GGUF family: a positive integer scalar (every block gets it) or an
+/// integer array with one entry per block (the Ollama / llama.cpp convention, zero where the layer has none).
+/// Fills `out` with one value per block.  Returns "" on success, or a precise error message.
+inline std::string read_per_layer_int(const GgufFile& g, const char* key, int64_t block_count,
+                                      std::vector<int64_t>& out) {
+    out.assign((size_t) std::max<int64_t>(block_count, 0), 0);
+    const MetaValue* v = g.get(key);
+    if (!v) return std::string("missing ") + key;
+    if (v->is_num()) {
+        if (!meta_is_int_type(v->type)) return std::string(key) + " is not an integer";
+        const int64_t val = (int64_t) v->u;
+        if (val <= 0) return std::string(key) + " must be positive";
+        std::fill(out.begin(), out.end(), val);
+        return {};
+    }
+    if (v->type != MetaType::ARRAY) return std::string(key) + " is not a number or per-layer array";
+    if (!meta_is_int_type(v->elem)) return std::string(key) + " array elements must be integers";
+    if (block_count <= 0 || v->count != (uint64_t) block_count || v->items.size() != v->count)
+        return std::string(key) + " array length is " + std::to_string(v->count) + ", expected " +
+               std::to_string(block_count) + " (block_count)";
+    for (int64_t l = 0; l < block_count; ++l) {
+        const int64_t val = (int64_t) v->items[(size_t) l].u;
+        if (val < 0)
+            return std::string(key) + "[" + std::to_string(l) + "] = " + std::to_string(val) + " must be non-negative";
+        out[(size_t) l] = val;
+    }
+    return {};
+}
+
+/// NemoChonk-Nano-95B-A7B's guard (`nemochonk`, AtomicChat's hybrid Mistral-family MoE): every key its geometry and
+/// layout are read from.  Unlike qwen35moe its layer types are not an interval - full attention, GDN, dense FFN and
+/// MoE are mixed from layer to layer - so the per-layer arrays are read in full, one entry per block.
+inline std::string check_architecture_nemochonk(const GgufFile& g) {
+    static const char* const scalar_keys[] = {
+        "nemochonk.block_count", "nemochonk.embedding_length",
+        "nemochonk.attention.head_count", "nemochonk.attention.key_length",
+        "nemochonk.attention.value_length", "nemochonk.expert_count",
+        "nemochonk.expert_used_count", "nemochonk.expert_shared_count",
+        "nemochonk.moe_latent_size", "nemochonk.ssm.conv_kernel", "nemochonk.ssm.group_count",
+        "nemochonk.ssm.state_size", "nemochonk.ssm.time_step_rank", "nemochonk.ssm.inner_size",
+        "nemochonk.hyper_connection.count", "nemochonk.attention.indexer.head_count",
+        "nemochonk.attention.indexer.key_length", "nemochonk.attention.indexer.top_k",
+    };
+    for (const char* k : scalar_keys) {
+        const MetaValue* v = g.get(k);
+        if (!v) return std::string("missing ") + k;
+        if (!v->is_num()) return std::string(k) + " is not a number";
+    }
+    const MetaValue* eps = g.get("nemochonk.attention.layer_norm_rms_epsilon");
+    if (!eps || !eps->is_num() || !(eps->num() > 0))
+        return "nemochonk.attention.layer_norm_rms_epsilon must be a positive number";
+    if (const MetaValue* ctx = g.get("nemochonk.context_length"))
+        if (!ctx->is_num() || ctx->u == 0) return "nemochonk.context_length must be positive";
+    if (const MetaValue* voc = g.get("nemochonk.vocab_size"))
+        if (!voc->is_num() || voc->u == 0) return "nemochonk.vocab_size must be positive";
+    const int64_t block_count = (int64_t) g.get("nemochonk.block_count")->u;
+    if (block_count <= 0) return "nemochonk.block_count must be positive";
+    if (block_count > 64)
+        return "nemochonk.block_count = " + std::to_string(block_count) + " exceeds the 64 per-layer mask bits";
+    const int64_t n_head = (int64_t) g.get("nemochonk.attention.head_count")->u;
+    if (n_head <= 0) return "nemochonk.attention.head_count must be positive";
+    std::vector<int64_t> hkv, ff, eff;
+    std::string err = read_per_layer_int(g, "nemochonk.attention.head_count_kv", block_count, hkv);
+    if (!err.empty()) return err;
+    err = read_per_layer_int(g, "nemochonk.feed_forward_length", block_count, ff);
+    if (!err.empty()) return err;
+    err = read_per_layer_int(g, "nemochonk.expert_feed_forward_length", block_count, eff);
+    if (!err.empty()) return err;
+    int64_t kv = 0, n_attn = 0, n_moe = 0;
+    for (int64_t l = 0; l < block_count; ++l) {
+        if (hkv[(size_t) l] > 0) {
+            ++n_attn;
+            if (kv == 0) kv = hkv[(size_t) l];
+            else if (hkv[(size_t) l] != kv)
+                return "nemochonk.attention.head_count_kv[" + std::to_string(l) + "] = " +
+                       std::to_string(hkv[(size_t) l]) + " disagrees with the other attention layers (" +
+                       std::to_string(kv) + ")";
+        }
+        if (eff[(size_t) l] > 0) ++n_moe;
+        if (ff[(size_t) l] > 0 && eff[(size_t) l] > 0)
+            return "nemochonk layer " + std::to_string(l) + " has both a dense FFN and the MoE";
+    }
+    if (n_attn == 0) return "nemochonk.attention.head_count_kv has no positive entry: no full-attention layer";
+    if (n_head % kv)
+        return "nemochonk.attention.head_count = " + std::to_string(n_head) + " is not a multiple of head_count_kv = " +
+               std::to_string(kv);
+    if (n_moe == 0) return "nemochonk.expert_feed_forward_length has no positive entry: no MoE layer";
+    const int64_t experts = (int64_t) g.get("nemochonk.expert_count")->u;
+    const int64_t used = (int64_t) g.get("nemochonk.expert_used_count")->u;
+    const int64_t shared = (int64_t) g.get("nemochonk.expert_shared_count")->u;
+    if (used <= 0 || used > experts)
+        return "nemochonk.expert_used_count must be 1..expert_count";
+    if (shared < 0 || shared > experts)
+        return "nemochonk.expert_shared_count must be 0..expert_count";
+    return {};
+}
+
 /// Qwen3.6-35B-A3B's guard: every key the geometry is read from must be present (core::geometry_from_gguf),
 /// and the few that the layer pattern depends on must have the values the model has.
 /// Accepts `qwen35moe.attention.head_count_kv` (and `attention.head_count`) as either a scalar or a per-layer array
@@ -1122,6 +1219,7 @@ inline std::string check_architecture(const GgufFile& f) {
     if (!arch) return "missing general.architecture";
     const ModelFamily family = model_family_from_arch(arch->s);
     if (family == ModelFamily::Qwen35Moe) return check_architecture_qwen35moe(f);
+    if (family == ModelFamily::NemoChonk) return check_architecture_nemochonk(f);
     if (family == ModelFamily::Inkling2) return check_architecture_inkling2(f);
     if (family == ModelFamily::Hy4Flash) return check_architecture_hy4_flash(f);
     core::ModelGeometry g;   // anything else is refused by name by read_geometry

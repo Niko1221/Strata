@@ -1,0 +1,15 @@
+{{- bos_token -}}
+{%- if messages[0]['role'] == 'system' -%}
+    {{- '[SYSTEM_PROMPT]' + messages[0]['content'] + '[/SYSTEM_PROMPT]' -}}
+{%- endif -%}
+{%- set effort = reasoning_effort if reasoning_effort is defined and reasoning_effort in ['low', 'high', 'max'] else 'low' -%}
+{{- '[MODEL_SETTINGS]{"reasoning_effort": "' + effort + '"}[/MODEL_SETTINGS]' -}}
+{%- for message in messages -%}
+    {%- if message['role'] == 'user' -%}
+        {{- '[INST]' + message['content'] + '[/INST]' -}}
+    {%- elif message['role'] == 'assistant' -%}
+        {{- message['content'] + eos_token -}}
+    {%- elif not (loop.first and message['role'] == 'system') -%}
+        {{- raise_exception('Expected text messages with user, assistant or initial system role') -}}
+    {%- endif -%}
+{%- endfor -%}

@@ -59,6 +59,16 @@ struct ModelGeometry {
     ModelFamily family = ModelFamily::Qwen4Exp;
     int64_t n_mtp_layers = 0;       ///< MTP blocks inside the model file, after the trunk (qwen35moe: blk.40)
 
+    // Appended for the hybrid GGUF families whose tensor set changes from layer to layer (NemoChonk).
+    // Scalars only, so the struct stays a literal type for the constexpr compiled shape.
+    int64_t n_ff_dense = 0;            ///< the dense FFN's width on a hybrid layer (nemochonk: 12288), 0 = none
+    int64_t n_ff_latent = 0;           ///< the latent MoE width (nemochonk ffn_latent_down/up: 768), 0 = experts read directly
+    int64_t n_expert_shared = 0;       ///< shared experts per MoE layer (nemochonk.expert_shared_count)
+    uint64_t attn_layer_mask = 0;      ///< bit l: block l is a full-attention layer (used when layer_masks_explicit)
+    uint64_t moe_layer_mask = 0;       ///< bit l: block l carries the routed + shared MoE
+    uint64_t dense_ffn_layer_mask = 0; ///< bit l: block l carries a plain dense FFN
+    bool layer_masks_explicit = false; ///< the masks above are the layer split, not the interval rule
+
     constexpr bool has_indexer() const { return idx_q_heads > 0; }              ///< false: dense attention only
     constexpr bool has_hyper_connections() const { return hc > 0; }             ///< false: plain pre-norm residual
     constexpr int64_t hc_dim() const { return hc * n_embd; }
@@ -85,7 +95,10 @@ namespace strata::core {
 
 /// True for the full-attention layers.  `docs/semantics.md` gives this twice over - `full_attention_interval
 /// = 4` and an explicit `attention.compress_ratios` array - and `read_geometry` checks that the two agree.
+/// A family whose split is not an interval (NemoChonk: an explicit per-layer list) sets `layer_masks_explicit`
+/// and its mask in `geometry_from_gguf`; every other family keeps the interval rule unchanged.
 inline bool is_qsa_layer(const ModelGeometry& g, int64_t layer) {
+    if (g.layer_masks_explicit) return layer >= 0 && layer < 64 && ((g.attn_layer_mask >> layer) & 1u) != 0;
     return layer % g.qsa_interval == g.qsa_interval - 1;
 }
 

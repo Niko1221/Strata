@@ -69,6 +69,8 @@ class ChatTemplate:
         self._is_ling32 = _toolformat.tool_format(self.source) == "ling32"        # Ling-3.2-Air (serve/ling32_dialect.py)
         from serve import qwen4_dialect as _qwen4_dialect
         self._is_qwen4 = _qwen4_dialect.is_qwen4_template(self.source)           # Qwen4-35B-A3B (serve/qwen4_dialect.py): `Reasoning effort is set to X.`, levels off / low / high / xhigh
+        from serve import nemochonk_dialect as _nemochonk_dialect
+        self._is_nemochonk = _nemochonk_dialect.is_nemochonk_template(self.source)  # NemoChonk-Nano-95B-A7B (serve/nemochonk_dialect.py): [MODEL_SETTINGS] effort low / high / max
         self.template = env.from_string(self.source)
         from serve import toolformat
         self._is_inkling = toolformat.tool_format(self.source) == "inkling2"
@@ -89,6 +91,9 @@ class ChatTemplate:
         elif self._is_ling32:                                    # the template thinks when `enable_thinking` is missing: it is always passed
             from serve import ling32_dialect
             kwargs = ling32_dialect.template_kwargs(kwargs)
+        elif self._is_nemochonk:                                 # its effort is one of low / high / max (never a raise), and it renders bos / eos
+            from serve import nemochonk_dialect
+            kwargs = nemochonk_dialect.template_kwargs(kwargs)
         return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                     **kwargs)
 
@@ -248,6 +253,10 @@ def use_family(family: str | None) -> None:
         from serve import qwen4_dialect
         EFFORT.update(qwen4_dialect.EFFORT)
         return
+    if family == "nemochonk":                                # NemoChonk-Nano-95B-A7B: low / high / max, no off (low is the floor)
+        from serve import nemochonk_dialect
+        EFFORT.update(nemochonk_dialect.EFFORT)
+        return
     EFFORT.update(EFFORT_DEEPSEEK if family == "deepseek41" else _EFFORT_QWEN)
 
 
@@ -267,6 +276,9 @@ def effort_kwargs(value) -> dict:
     if _FAMILY == "qwen4":
         from serve import qwen4_dialect
         return qwen4_dialect.effort_kwargs(value)
+    if _FAMILY == "nemochonk":
+        from serve import nemochonk_dialect
+        return nemochonk_dialect.effort_kwargs(value)
     if _NUMERIC_EFFORT and isinstance(value, int) and not isinstance(value, bool):
         if not 1 <= value <= 100:
             raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium, high, max or 1..100")
@@ -293,6 +305,8 @@ def thinking_enabled(kwargs: dict) -> bool:
     if _FAMILY == "qwen4":                                   # the generation prompt ends inside <think> unless thinking is off (serve/qwen4_dialect.py)
         from serve import qwen4_dialect
         return qwen4_dialect.thinking_enabled(qwen4_dialect.template_kwargs(kwargs))
+    if _FAMILY == "nemochonk":                               # its template writes no reasoning markers: the answer is text from the first token
+        return False
     return kwargs.get("enable_thinking") is not False and not (_FAMILY == "hy4-flash" and kwargs.get("reasoning_effort") == "no_think")
 
 
