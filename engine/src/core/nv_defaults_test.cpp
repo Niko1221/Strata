@@ -45,6 +45,7 @@ int main() {
     unset("STRATA_SM86_PERF");
     unset("STRATA_SM80_PERF");
     unset("STRATA_SM70_PERF");
+    unset("STRATA_SM75_PERF");
     unset("STRATA_SM60_PERF");
     unset("STRATA_EMULATE_CC");
     unset("STRATA_Q4_OPT");
@@ -190,7 +191,7 @@ int main() {
     // the settled configuration (table + lookup default + gdn_split_window_fix) must not pair the split with a wider window.
     {
         CHECK(find(nv_default_env(7, 0, false), "STRATA_GDN_SPLIT") != nullptr);       // the case this is about: sm_70 sets it
-        unset("STRATA_SM70_PERF"); unset("STRATA_SM80_PERF"); unset("STRATA_SM86_PERF"); unset("STRATA_SM89_PERF"); unset("STRATA_SM90_PERF"); unset("STRATA_SM100_PERF"); unset("STRATA_SM120_PERF"); unset("STRATA_SM121_PERF"); unset("STRATA_SM60_PERF");
+        unset("STRATA_SM70_PERF"); unset("STRATA_SM75_PERF"); unset("STRATA_SM80_PERF"); unset("STRATA_SM86_PERF"); unset("STRATA_SM89_PERF"); unset("STRATA_SM90_PERF"); unset("STRATA_SM100_PERF"); unset("STRATA_SM120_PERF"); unset("STRATA_SM121_PERF"); unset("STRATA_SM60_PERF");
         const int ccs[][2] = {{6, 0}, {6, 1}, {7, 0}, {7, 5}, {8, 0}, {8, 6}, {8, 9}, {9, 0}, {10, 0}, {12, 0}, {12, 1}};
         const uint64_t vrams[] = {0, 8ull << 30, 12ull << 30, 16ull << 30, 24ull << 30, 32ull << 30};
         int cases = 0, splits = 0;
@@ -261,7 +262,19 @@ int main() {
         unset("STRATA_SM90_PERF");
         if (arch) put("STRATA_Q4_ARCH", "1"); else unset("STRATA_Q4_ARCH");
     }
-    CHECK(nv_default_env(7, 5, false).empty());
+    {
+        const auto t75 = nv_default_env(7, 5, false);
+        CHECK(t75.size() == 5);
+        CHECK(find(t75, "STRATA_BF16_TC") && *find(t75, "STRATA_BF16_TC") == "1");
+        CHECK(find(t75, "STRATA_SELECT_SIMT") && *find(t75, "STRATA_SELECT_SIMT") == "1");
+        CHECK(find(t75, "STRATA_PA_V2T") && *find(t75, "STRATA_PA_V2T") == "1");
+        CHECK(find(t75, "STRATA_PREFILL_CPU_SHARE_MAX") && *find(t75, "STRATA_PREFILL_CPU_SHARE_MAX") == "6144");
+        CHECK(find(t75, "STRATA_PREFILL_CPU_SHARE_NT") && *find(t75, "STRATA_PREFILL_CPU_SHARE_NT") == "32");
+        CHECK(nv_default_env(7, 5, true).empty());
+        put("STRATA_SM75_PERF", "0");
+        CHECK(nv_default_env(7, 5, false).empty());
+        unset("STRATA_SM75_PERF");
+    }
     {
         const auto a = nv_default_env(8, 6, false), b = nv_default_env(8, 6, true);
         CHECK(!a.empty() && a == b);               // STRATA_DEFAULTS=026 does not touch the 2026-10 sm_86 table

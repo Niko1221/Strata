@@ -14,7 +14,9 @@
 // card where the PR said so for tests).  Nothing here changes a card that is not a 7.5: the check is the card's compute
 // capability (STRATA_EMULATE_CC=75 counts, so a 75-virtual build on an sm_86 card runs the series for tests).
 //
-// The numerics-changing Turing options are NOT part of this switch and keep their own explicit opt-ins:
+// The numerics-changing Turing options keep their own switches; the sm_75 default table (strata/core/nv_defaults.hpp)
+// turns on BF16_TC, SELECT_SIMT, PA_V2T and the widened CPU share (measured on an RTX 2060 SUPER), and
+// STRATA_SM75_PERF=0 or STRATA_DEFAULTS=026 leaves that table out too:
 //   STRATA_SELECT_SIMT=1|2 (FP32 tiled block scorer), STRATA_PA_V2T=1 (v2 prompt attention), STRATA_PF_FUSED_SM75=1
 //   (fused int8 prompt experts), STRATA_BF16_TC=1 (FP16 tensor-core projections).
 #pragma once
