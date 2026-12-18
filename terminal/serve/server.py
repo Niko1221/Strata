@@ -9876,13 +9876,16 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
     is_hy4 = hy4_kind.is_hy4(cfg)
     is_ink = inkling_kind.is_inkling(cfg)
     is_ling = ling32_kind.is_ling32(cfg)                # Ling-3.2-Air (tools/ling32_tokenizer.py)
+    is_nemo = nemochonk_kind.is_nemochonk(cfg)
     args = cfg.get("args") if isinstance(cfg.get("args"), list) else []
     model_raw = next((str(args[i + 1]) for i, tok in enumerate(args) if tok in ("--native", "--model") and i + 1 < len(args)), None)
-    if not is_hy4 and not is_ink and not is_ling:
+    if not is_hy4 and not is_ink and not is_ling and not is_nemo:
         if model_raw and hy4_kind.is_hy4_model_path(model_raw):
             is_hy4 = True
         elif model_raw and ling32_kind.is_ling32_model_path(model_raw):
             is_ling = True
+        elif model_raw and nemochonk_kind.is_nemochonk_model_path(model_raw):
+            is_nemo = True
         elif model_raw and "inkling" in model_raw.lower():
             is_ink = True
         else:
@@ -9896,9 +9899,20 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
     if tools_dir not in sys.path:
         sys.path.insert(0, tools_dir)
     try:
-        tok_mod = __import__("hy4_tokenizer" if is_hy4 else "ling32_tokenizer" if is_ling else "inkling_tokenizer")
+        tok_name = ("hy4_tokenizer" if is_hy4 else "ling32_tokenizer" if is_ling
+                    else "nemochonk_tokenizer" if is_nemo else "inkling_tokenizer")
+        tok_mod = __import__(tok_name)
     except Exception:                                   # noqa: BLE001
         return False
+    # 0. Direct GGUF metadata extraction for standalone NemoChonk GGUFs
+    if is_nemo and model_path is not None and model_path.is_file() and model_path.suffix.lower() == ".gguf":
+        try:
+            tok_mod.convert_gguf(model_path, tpath)
+            if (tpath / "vocab.json").exists():
+                print(f"[strata] generated missing tokenizer from {model_path.name} -> {tpath}", flush=True)
+                return True
+        except Exception:                               # noqa: BLE001
+            pass
     # 1. Direct Python Section 0 read from `.strata`
     if model_path is not None and model_path.is_file() and model_path.suffix.lower() == ".strata":
         try:
