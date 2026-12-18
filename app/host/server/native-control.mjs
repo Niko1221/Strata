@@ -915,7 +915,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
    return keep;
   }
   if(isNativeStrata(config)){
-   const pictureFamily=isLing32(config)?'ling-3.2-air':isNemochonk(config)?'nemochonk-nano-95b-a7b':isQwen4(config)?'qwen4-35b-a3b':isInkling(config)?'inkling-2-mini':'hy4-flash';
+   const pictureFamily=isLing32(config)?'ling-3.2-air':isNemochonk(config)?'nemochonk':isQwen4(config)?'qwen4-35b-a3b':isInkling(config)?'inkling-2-mini':'hy4-flash';
    const shard=nativeStrataVisionShard(config),asked=askedPictures(args.vision);
    if(shard&&!missing&&existsSync(resolve(repo(),shard)))return keep;
    /* A Hy4-Flash GGUF: its picture reader (mmproj) came with the download when pictures were on; there is no separate fetch for it, so a missing one means pictures off until the model is set up again. */

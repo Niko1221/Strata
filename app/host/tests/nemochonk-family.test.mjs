@@ -29,10 +29,10 @@ const bundle = async entry => {
 const src = path => readFileSync(join(root, path), 'utf8');
 const python = readFileSync(join(root, '..', '..', 'terminal', 'strata_control', 'nemochonk_family.py'), 'utf8');
 
-// what setup writes for this family: arch nemochonk, the model by --model, the two shards by their keys, the engine's own tier word
+// what setup writes for this family: arch nemochonk, the model by --model, the two shards by their keys, the engine flags of PR 10138's CUDA engine (--ctx, --chunk, --promote, --kv ...)
 const cfg = { exe: 'component:strata-nemochonk', arch: 'nemochonk', tokenizer: 'tok', model_name: 'NemoChonk-Nano-95B-A7B-Ultra', port: 8080, engine_ready_s: 1800,
   nemochonk_dmtp5: '/m/NemoChonk-Nano-95B-A7B-DMTP5.strata', nemochonk_vision: '/m/NemoChonk-Nano-95B-A7B-Vision.strata',
-  args: ['--model', '/m/NemoChonk-Nano-95B-A7B-Ultra.strata', '--max-context', '131072', '--tier', 'auto', '--kv', 'fp8'] };
+  args: ['--model', '/m/NemoChonk-Nano-95B-A7B-Ultra.strata', '--ctx', '131072', '--chunk', '1024', '--promote', '3', '--kv', 'q8_0'] };
 
 test('the names of the app are the names of the Python family module', () => {
   const py = name => new RegExp(`^${name}\\s*=\\s*"([^"]+)"`, 'm').exec(python)?.[1];
@@ -63,15 +63,15 @@ test('NemoChonk is a native strata program next to the other four, and nothing e
   assert.equal(isNemochonk({ arch: 'ling32', exe: 'component:strata-ling32' }), false);
   assert.equal(isNemochonk({ arch: 'qwen4exp', exe: 'component:strata-engine' }), false);
   assert.equal(isNemochonk(null), false);
-  assert.equal(isNemochonkFamily('nemochonk-nano-95b-a7b'), true);
+  assert.equal(isNemochonkFamily('nemochonk'), true);
   assert.equal(isNemochonkFamily('ling-3.2-air'), false);
   assert.equal(isNativeStrata(cfg), true);
-  for (const family of ['hy4-flash', 'inkling-2-mini', 'ling-3.2-air', 'qwen4-35b-a3b', 'nemochonk-nano-95b-a7b']) assert.equal(isNativeStrataFamily(family), true);
+  for (const family of ['hy4-flash', 'inkling-2-mini', 'ling-3.2-air', 'qwen4-35b-a3b', 'nemochonk']) assert.equal(isNativeStrataFamily(family), true);
   for (const family of ['qwen', 'gyro', 'qwen3.6', undefined]) assert.equal(isNativeStrataFamily(family), false);
   assert.equal(isNemochonkInstance({ arch: 'nemochonk' }), true);
-  assert.equal(isNemochonkInstance({ model: 'nemochonk-nano-95b-a7b-ultra' }), true);
-  assert.equal(isNemochonkInstance({ apiModelId: 'nemochonk-nano-95b-a7b-compact--2' }), true);
-  assert.equal(isNemochonkInstance({ modelId: 'nemochonk-nano-95b-a7b-compact' }), true);
+  assert.equal(isNemochonkInstance({ model: 'nemochonk-ultra' }), true);
+  assert.equal(isNemochonkInstance({ apiModelId: 'nemochonk-compact--2' }), true);
+  assert.equal(isNemochonkInstance({ modelId: 'nemochonk-compact' }), true);
   assert.equal(isNemochonkInstance({ model: 'ling-3.2-air-sq-96', arch: 'ling32' }), false);
 });
 
@@ -93,7 +93,7 @@ test('the pictures shard is the run config key or the --vision FILE of its args,
 });
 
 test('the catalog marks the pictures of NemoChonk as built in (no separate reader program)', () => {
-  const marked = markPictures({ families: [{ family: 'nemochonk-nano-95b-a7b', images: true, sizes: [{ id: 'nemochonk-nano-95b-a7b-ultra', images: true }] }, { family: 'qwen', images: true, sizes: [{ id: 'x', images: true }] }] }, false);
+  const marked = markPictures({ families: [{ family: 'nemochonk', images: true, sizes: [{ id: 'nemochonk-ultra', images: true }] }, { family: 'qwen', images: true, sizes: [{ id: 'x', images: true }] }] }, false);
   assert.equal(marked.families[0].sizes[0].images, true);
   assert.equal(marked.families[1].sizes[0].images, false);
 });
@@ -103,7 +103,7 @@ test('reasoning has three levels: Off sends none, Low low, Medium and High high,
   assert.deepEqual({ ...NEMOCHONK_LOCAL_EFFORTS }, { off: null, low: 'low', medium: 'high', high: 'high', max: 'max' });
   assert.notDeepEqual(NEMOCHONK_LOCAL_EFFORTS, LOCAL_EFFORTS, 'Max is max here (the generic local models send high)');
   const store = src('src/lib/store.ts');
-  assert.match(store, /is\('nemochonk',\/\^nemochonk-nano-95b-a7b\/i\)\?'High'/, 'a chat that never chose starts on High, the model\'s own default');
+  assert.match(store, /is\('nemochonk',\/\^nemochonk\/i\)\?'High'/, 'a chat that never chose starts on High, the model\'s own default');
   const composer = src('src/components/ComposerControls.tsx');
   assert.match(composer, /const nemoEfforts = \['Off', 'Low', 'High', 'Max'\]/);
   assert.match(composer, /isNemoActive \? nemoEfforts/);
@@ -114,7 +114,7 @@ test('reasoning has three levels: Off sends none, Low low, Medium and High high,
   assert.match(profile, /isNemoModel \? NEMOCHONK_LOCAL_EFFORTS : isHy4Model/);
   const index = src('server/index.mjs');
   assert.equal(index.split('nemochonkEffortWord(thinkKey)').length, 3, 'the chat and the endpoint turn the menu level into the request the same way');
-  assert.match(src('server/agent/llm-shape.mjs'), /nemochonk-nano-95b-a7b\|qwen4-35b-a3b/, 'it pins nothing through strata_prefix: its own prefix cache');
+  assert.match(src('server/agent/llm-shape.mjs'), /nemochonk\|qwen4-35b-a3b/, 'it pins nothing through strata_prefix: its own prefix cache');
 });
 
 test('the Effort by default of the settings: High (the model default) is no key, Off is none', () => {
@@ -147,23 +147,23 @@ test('the run-config checker knows what setup writes for NemoChonk and nothing i
 
 test('the Models page lists NemoChonk as a group of its own with Ultra and Compact, no K/V choice and the native-program rules', async () => {
   const { nativeCatalogModels, catalogVersionLabel, hasKvChoice, isNativeStrataFamily: groupIsNative, NEMOCHONK_FAMILY: family, NEMOCHONK_CONTEXTS: contexts, PICTURE_FETCH_FAMILIES } = await bundle('./src/lib/native-catalog');
-  assert.equal(family, 'nemochonk-nano-95b-a7b');
+  assert.equal(family, 'nemochonk');
   assert.deepEqual([...contexts], [...NEMOCHONK_CONTEXTS]);
-  const size = (model, gb) => ({ id: `nemochonk-nano-95b-a7b-${model.toLowerCase()}`, model, about: '', download_gb: gb, ram_needed_gb: 16, experts_gb: gb - 4, on_this_pc: null, installed: false, images: true });
+  const size = (model, gb) => ({ id: `nemochonk-${model.toLowerCase()}`, model, about: '', download_gb: gb, ram_needed_gb: 16, experts_gb: gb - 4, on_this_pc: null, installed: false, images: true });
   const families = [{ family: 'qwen', title: 'Qwen3.8-Flash-Next', about: '', experimental: false, images: true, sizes: [] },
-    { family: 'nemochonk-nano-95b-a7b', title: 'NemoChonk-Nano-95B-A7B', about: '', experimental: false, images: true, sizes: [size('Ultra', 50.7), size('Compact', 38.2)] }];
+    { family: 'nemochonk', title: 'NemoChonk-Nano-95B-A7B', about: '', experimental: false, images: true, sizes: [size('Ultra', 50.7), size('Compact', 38.2)] }];
   const groups = nativeCatalogModels(families);
-  const group = groups.find(g => g.family === 'nemochonk-nano-95b-a7b');
-  assert.deepEqual(group.sizes.map(s => s.id), ['nemochonk-nano-95b-a7b-ultra', 'nemochonk-nano-95b-a7b-compact'], 'the catalog\'s order stands: Ultra first');
-  assert.equal(group.sizes[0].sourceFamily, 'nemochonk-nano-95b-a7b');
+  const group = groups.find(g => g.family === 'nemochonk');
+  assert.deepEqual(group.sizes.map(s => s.id), ['nemochonk-ultra', 'nemochonk-compact'], 'the catalog\'s order stands: Ultra first');
+  assert.equal(group.sizes[0].sourceFamily, 'nemochonk');
   assert.equal(group.sizes[0].images, true);
   assert.equal(catalogVersionLabel(group.sizes[0]), 'Ultra');
   assert.equal(catalogVersionLabel(group.sizes[1]), 'Compact');
   assert.deepEqual(groups.slice(0, 2).map(g => g.family), ['qwen3.8', 'qwen3.6'], 'the existing groups keep their places');
-  assert.equal(hasKvChoice('nemochonk-nano-95b-a7b'), false);
+  assert.equal(hasKvChoice('nemochonk'), false);
   assert.equal(hasKvChoice('qwen3.8'), true);
-  assert.equal(groupIsNative('nemochonk-nano-95b-a7b') && groupIsNative('ling-3.2-air') && groupIsNative('hy4-flash') && groupIsNative('inkling-2-mini'), true);
-  assert.ok(PICTURE_FETCH_FAMILIES.includes('nemochonk-nano-95b-a7b'), 'Load fetches a missing picture shard by itself');
+  assert.equal(groupIsNative('nemochonk') && groupIsNative('ling-3.2-air') && groupIsNative('hy4-flash') && groupIsNative('inkling-2-mini'), true);
+  assert.ok(PICTURE_FETCH_FAMILIES.includes('nemochonk'), 'Load fetches a missing picture shard by itself');
 });
 
 test('the fit verdict follows the memory tier: the SSD tier is "may run slower", the others fit (an 8 GB card with the rest in RAM fits)', async () => {
@@ -183,21 +183,27 @@ test('the host installs and loads NemoChonk like the other native programs, with
   assert.equal(control.split('drainSeconds:NEMOCHONK_DRAIN_S').length, 3, 'a start and a restart of a NemoChonk instance pass the longer drain');
   assert.match(control, /if\(cfg\.mtp===false\)delete cfg\[NEMOCHONK_DMTP5_KEY\]/, 'Drafting off leaves the shard out of the start, the file keeps it');
   assert.match(control, /isNemochonk\(cfg\)\?NEMOCHONK_ARCH:/, 'the instance says arch nemochonk');
-  assert.match(control, /const pictureFamily=isLing32\(config\)\?'ling-3\.2-air':isNemochonk\(config\)\?'nemochonk-nano-95b-a7b'/, 'a missing picture shard is fetched');
+  assert.match(control, /const pictureFamily=isLing32\(config\)\?'ling-3\.2-air':isNemochonk\(config\)\?'nemochonk'/, 'a missing picture shard is fetched');
   assert.match(control, /!isNemochonk\(cfg\)&&packaged&&!isHy4\(cfg\)/, 'no Flash-Next parallel rule');
   assert.match(control, /isNemochonkFamily\(args\.family\)\|\|isLing32Family\(args\.family\)/, 'no Qwen draft pack is planned for it');
   assert.match(control, /const ling=isLing32Family\(args\.family\)\|\|isNemochonkFamily\(args\.family\)/, 'setup is told --mtp on|off, nothing else of the drafting choices');
   assert.match(control, /if\(isNemochonk\(c0\)\)return null;/);
-  assert.match(control, /isNemochonk\(config\)\?'nemochonk-nano-95b-a7b'/);
+  assert.match(control, /isNemochonk\(config\)\?'nemochonk'/);
   assert.match(src('server/native-resources.mjs'), /isNativeStrata\(config\)\)return \{args/, 'no resource profile rewrites its arguments');
   assert.match(src('server/native-resources.mjs'), /isQwen4\(config\)\|\|isNemochonk\(config\)\)return null/, 'no Flash-Next memory flag to retry with');
   assert.match(src('server/native-settings.mjs'), /arch==='nemochonk'/, 'the Qwen environment switches do not apply');
   assert.equal(speedSwitchApplies('faster_long_prompts', { backend: 'cuda', arch: 'nemochonk' }), false);
   assert.match(src('server/agent/profile.mjs'), /NEMOCHONK_LOCAL_EFFORTS/);
-  assert.equal(looksLikeStrataModelId('nemochonk-nano-95b-a7b-ultra'), true);
+  assert.equal(looksLikeStrataModelId('nemochonk-ultra'), true);
   assert.equal(looksLikeStrataModelId('NemoChonk-Nano-95B-A7B'), true);
+  assert.equal(sameModelName('nemochonk-ultra', 'ultra'), true);
+  assert.equal(sameModelName('nemochonk-ultra', 'compact'), false);
+  // the model ids are nemochonk-ultra / nemochonk-compact; the long names (nemochonk-nano-95b-a7b[-ultra|-compact]) are accepted aliases everywhere a name is read
+  assert.equal(looksLikeStrataModelId('nemochonk-nano-95b-a7b-compact'), true);
   assert.equal(sameModelName('nemochonk-nano-95b-a7b-ultra', 'ultra'), true);
-  assert.equal(sameModelName('nemochonk-nano-95b-a7b-ultra', 'compact'), false);
+  assert.equal(sameModelName('nemochonk-nano-95b-a7b-ultra', 'nemochonk-ultra'), true);
+  assert.equal(isNemochonkInstance({ model: 'nemochonk-nano-95b-a7b-compact' }), true);
+  assert.equal(isNemochonkInstance({ apiModelId: 'nemochonk-nano-95b-a7b' }), true);
 });
 
 test('the Draft layer choice is DMTP5: off is the switch false, on forces it, auto is the family default (on)', () => {
@@ -246,14 +252,14 @@ test('the Models panel treats NemoChonk like Ling for the engine and the draftin
   assert.match(models, /\(isLingSelected && !isNemoSelected\) \|\| isQ4Selected/, 'Computer use rewrites nothing for this engine: not offered');
   assert.match(models, /isNemoSelected \? \[\.\.\.NEMOCHONK_CONTEXTS\] : null/, 'the context menu goes up to 1M');
   assert.match(src('src/lib/native.ts'), /nemochonk\?:\{tier:'A'\|'B'\|'C'\|null;/);
-  assert.match(src('src/components/EngineWarning.tsx'), /'nemochonk-nano-95b-a7b': 'nemochonk'/);
-  assert.match(src('src/lib/own-files-vision.ts'), /family === 'nemochonk-nano-95b-a7b'/);
+  assert.match(src('src/components/EngineWarning.tsx'), /'nemochonk': 'nemochonk'/);
+  assert.match(src('src/lib/own-files-vision.ts'), /family === 'nemochonk'/);
 });
 
 test('a custom NemoChonk build is a version of its model, from .strata files', async () => {
   const { customGroupOf, CUSTOM_FILE_TYPES, withCustomBuilds } = await bundle('./src/lib/custom-models');
-  assert.equal(customGroupOf('nemochonk-nano-95b-a7b'), 'nemochonk-nano-95b-a7b');
-  assert.deepEqual([...CUSTOM_FILE_TYPES['nemochonk-nano-95b-a7b']], ['strata']);
-  const out = withCustomBuilds([], [{ model: 'nemochonk-nano-95b-a7b-mine', custom: true, base_family: 'nemochonk-nano-95b-a7b', display_name: 'Mine', ready: true }]);
-  assert.equal(out.find(g => g.family === 'nemochonk-nano-95b-a7b')?.title, 'NemoChonk-Nano-95B-A7B');
+  assert.equal(customGroupOf('nemochonk'), 'nemochonk');
+  assert.deepEqual([...CUSTOM_FILE_TYPES['nemochonk']], ['strata']);
+  const out = withCustomBuilds([], [{ model: 'nemochonk-mine', custom: true, base_family: 'nemochonk', display_name: 'Mine', ready: true }]);
+  assert.equal(out.find(g => g.family === 'nemochonk')?.title, 'NemoChonk-Nano-95B-A7B');
 });

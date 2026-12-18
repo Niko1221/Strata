@@ -12,7 +12,7 @@ export const catalogVersionLabel=(version:CatalogVersion)=>{if(version.custom&&v
  * NVFP4 packs and Qwen3.6 keep the installer for their pictures. With these the Load of a model that is on this computer never runs the installer again just
  * because the picture files are missing.
  */
-export const PICTURE_FETCH_FAMILIES = ['qwen', 'coder', 'unsloth', 'gyro', 'swift', 'hy4-flash', 'inkling-2-mini', 'ling-3.2-air', 'nemochonk-nano-95b-a7b', 'qwen4-35b-a3b'];
+export const PICTURE_FETCH_FAMILIES = ['qwen', 'coder', 'unsloth', 'gyro', 'swift', 'hy4-flash', 'inkling-2-mini', 'ling-3.2-air', 'nemochonk', 'qwen4-35b-a3b'];
 export const fetchesPictures = (version: { sourceFamily?: string } | undefined, packaged: boolean | undefined) => !!version && packaged === true && PICTURE_FETCH_FAMILIES.includes(version.sourceFamily ?? '');
 /** The one line that says how a version differs from its neighbours (the three NVFP4 versions); empty for the rest. */
 export const versionNote=(model:string)=>{const nv=nvfp4Version(model);return nv?tr(nv.note):'';};
@@ -42,7 +42,7 @@ export const INKLING_FAMILY='inkling-2-mini';
 /** inclusionAI Ling-3.2-Air (setup.py LING32_FAMILIES, its own shape engine strata-ling32): one build, SQ-96. */
 export const LING_FAMILY='ling-3.2-air';
 /** Mistral 5 NemoChonk-Nano-95B-A7B (setup.py NEMOCHONK_FAMILIES, its own shape engine strata-nemochonk): two builds, Ultra and Compact, with the DMTP5 and Vision shards. */
-export const NEMOCHONK_FAMILY='nemochonk-nano-95b-a7b';
+export const NEMOCHONK_FAMILY='nemochonk';
 /** The conversation sizes NemoChonk-Nano-95B-A7B offers (nemochonk_family.CONTEXTS, server/nemochonk.mjs): 4K up to 1M; the DSA K/V cache costs 5 KB a token and grows with the conversation. */
 export const NEMOCHONK_CONTEXTS:readonly number[]=Object.freeze([4096,8192,16384,32768,65536,131072,262144,524288,1048576]);
 /** The groups that run on their own native `.strata` program (host: server/native-strata.mjs): Hy4-Flash, Inkling-2-Mini, Ling-3.2-Air, Qwen4-35B-A3B, NemoChonk-Nano-95B-A7B. */

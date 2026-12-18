@@ -2,8 +2,8 @@
  * Mistral 5 NemoChonk-Nano-95B-A7B (95.2B total, 6.7B active; Strata's own Ultra and Compact `.strata` packs) runs on its own engine program, strata-nemochonk (component
  * "strata-nemochonk", shape `nemochonk`), with the engine arch `nemochonk`. It is the fifth native `.strata` family (native-strata.mjs asks for all five at once). The names
  * here are the Python side's (terminal/strata_control/nemochonk_family.py); what is different from the other families:
- *  - the engine places the experts itself (everything on the card, the hot ones on the card and the rest in RAM, or part read from the SSD: `--tier auto|vram|hybrid|nvme`, planned by
- *    terminal/strata_control/nemochonk_fit.py), so it starts on an 8 GB card too; there are no Flash-Next memory options and no K/V choice the menus offer;
+ *  - the engine places the experts itself (everything on the card, the hot ones on the card and the rest in RAM, or part read from the SSD, as the launcher plans it:
+ *    terminal/strata_control/nemochonk_fit.py, and the run config's engine flags are the launcher's, the app assumes none), so it starts on an 8 GB card too; there are no Flash-Next memory options and no K/V choice the menus offer;
  *  - the draft layer is the DMTP5 shard `NemoChonk-Nano-95B-A7B-DMTP5.strata` (1.00 GiB), named by the run config's `nemochonk_dmtp5` (serve turns it into `--dmtp5 FILE`); on by default;
  *  - pictures come from the Vision shard `NemoChonk-Nano-95B-A7B-Vision.strata` (1.62 GiB), named by the run config's `nemochonk_vision` (or a `--vision FILE` in its args);
  *  - reasoning has three levels, low / high (the model's default) / max; Off leaves the model-settings block out of the prompt (family.reasoning_level). The sampling contract of the
@@ -11,7 +11,7 @@
  *  - a tiered start fills its expert store before the engine says READY: the start may wait up to 30 minutes.
  */
 export const NEMOCHONK_ARCH = 'nemochonk';
-export const NEMOCHONK_FAMILY = 'nemochonk-nano-95b-a7b';
+export const NEMOCHONK_FAMILY = 'nemochonk';
 /** The two builds (nemochonk_family.BUILDS). */
 export const NEMOCHONK_MODELS = ['Ultra', 'Compact'];
 export const NEMOCHONK_TITLE = 'NemoChonk-Nano-95B-A7B';
@@ -39,7 +39,7 @@ export const NEMOCHONK_SAMPLING = Object.freeze({ temperature: 1.0, top_p: 1.0, 
 export const isNemochonk = config => config?.arch === NEMOCHONK_ARCH || /(^|[\\/:])strata-nemochonk(\.exe)?$/i.test(String(config?.exe ?? '')) || config?.exe === 'component:strata-nemochonk';
 export const isNemochonkFamily = family => family === NEMOCHONK_FAMILY;
 /** A loaded instance (or a model id / API model id): NemoChonk-Nano-95B-A7B. */
-export const isNemochonkInstance = instance => instance?.arch === NEMOCHONK_ARCH || /^nemochonk-nano-95b-a7b/i.test(String(instance?.model ?? instance?.apiModelId ?? instance?.modelId ?? ''));
+export const isNemochonkInstance = instance => instance?.arch === NEMOCHONK_ARCH || /^nemochonk/i.test(String(instance?.model ?? instance?.apiModelId ?? instance?.modelId ?? ''));
 /** The pictures shard of a NemoChonk run config: the key `nemochonk_vision`, else the `--vision <shard.strata>` of its args; null when there is none. */
 export function nemochonkVisionShard(config) {
   if (!isNemochonk(config)) return null;

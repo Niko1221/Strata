@@ -377,7 +377,7 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
     const isHy4Model = inst.arch === 'hy4flash' || /^hy4-flash/i.test(String(inst.modelId ?? ''));
     const isLingModel = inst.arch === 'ling32' || /^ling-3\.2-air/i.test(String(inst.modelId ?? ''));
     const isQwen4Model = inst.arch === 'qwen4exp_q4_lite' || /^qwen4-35b-a3b/i.test(String(inst.modelId ?? ''));
-    const isNemoModel = inst.arch === 'nemochonk' || /^nemochonk-nano-95b-a7b/i.test(String(inst.modelId ?? ''));
+    const isNemoModel = inst.arch === 'nemochonk' || /^nemochonk/i.test(String(inst.modelId ?? ''));
     providers[route] = {
       displayName: inst.label ? `Strata (local) ${inst.label}` : 'Strata (local)',
       api: 'openai-completions',

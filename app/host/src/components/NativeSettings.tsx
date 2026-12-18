@@ -138,7 +138,7 @@ export function NativeSettings({ model }: {
     const isInkling = family === INKLING_FAMILY || /^inkling-2-mini/i.test(model);
     const isLing = family === LING_FAMILY || /^ling-3\.2-air/i.test(model);
     const isQwen4 = family === QWEN4_FAMILY || /^qwen4-35b-a3b/i.test(model);
-    const isNemo = family === NEMOCHONK_FAMILY || /^nemochonk-nano-95b-a7b/i.test(model);
+    const isNemo = family === NEMOCHONK_FAMILY || /^nemochonk/i.test(model);
     const withCustom = nativeCatalogModels(native?.catalog?.families ?? [], native?.installed?.models);        // the person's own builds are versions here too (#8588): the raw catalog does not know them
     const ownQuant4 = isQwen4 && !withCustom.some(f => f.sizes.some(s => s.id === model && s.custom));        // Loop (2 steps) is for Strata's own Qwen4 quantization only
     const q4Size = withCustom.flatMap(f => f.sizes).find(s => s.id === model);

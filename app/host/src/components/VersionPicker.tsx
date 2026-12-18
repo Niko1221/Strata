@@ -34,7 +34,7 @@ function plainVersionHint(v: CatalogVersion): string {
   const m = v.model.toUpperCase();
   if (v.sourceFamily === 'inkling-2-mini' && /^UD-/i.test(m)) return 'Unsloth GGUF · High accuracy';
   if (v.sourceFamily === 'inkling-2-mini' && /^GSQ-RCO-/i.test(m)) return 'GSQ-RCO GGUF · Balanced speed & quality';
-  if (v.sourceFamily === 'nemochonk-nano-95b-a7b') return /^ULTRA\b/.test(m) ? 'Highest quality pack' : 'Smaller memory footprint';        // NemoChonk-Nano-95B-A7B: Ultra (47.22 GiB) and Compact (35.53 GiB)
+  if (v.sourceFamily === 'nemochonk') return /^ULTRA\b/.test(m) ? 'Highest quality pack' : 'Smaller memory footprint';        // NemoChonk-Nano-95B-A7B: Ultra (47.22 GiB) and Compact (35.53 GiB)
   if (/^SQ-128\b/.test(m)) return 'Closest to full model';
   if (/^SQ-96\b/.test(m)) return 'Balanced quality & memory';
   if (/^SQ-64\b/.test(m)) return 'Smaller memory footprint';
@@ -94,7 +94,7 @@ export function VersionPicker({ versions, selectedId, hardware, onSelect, onOwnG
   const lingList = versions.length > 0 && versions.every(v => v.sourceFamily === 'ling-3.2-air')        // Ling-3.2-Air: the one build, always at the top
     ? versions.filter(v => !apart.has(v.id))
     : null;
-  const qwen4List = versions.length > 0 && versions.every(v => v.sourceFamily === 'qwen4-35b-a3b' || v.sourceFamily === 'nemochonk-nano-95b-a7b')        // Qwen4-35B-A3B: its three builds, Compact, Balanced, Ultra; NemoChonk-Nano-95B-A7B: Ultra then Compact (the catalog's order); all at the top
+  const qwen4List = versions.length > 0 && versions.every(v => v.sourceFamily === 'qwen4-35b-a3b' || v.sourceFamily === 'nemochonk')        // Qwen4-35B-A3B: its three builds, Compact, Balanced, Ultra; NemoChonk-Nano-95B-A7B: Ultra then Compact (the catalog's order); all at the top
     ? versions.filter(v => !apart.has(v.id))
     : null;
   const qwen36List = versions.length > 0 && versions.every(v => v.sourceFamily === 'qwen36' || v.sourceFamily === 'ornith')
