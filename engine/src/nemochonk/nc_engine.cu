@@ -143,6 +143,7 @@ struct MoeLayerWeights {
     // Variable-size contiguous host RAM arena holding experts (MXFP4, K-quant, or S4_K/S3_K/S2_K)
     std::unique_ptr<uint8_t[]> host_arena;
     size_t host_arena_bytes = 0;
+    bool host_arena_pinned = false;     // STRATA_NC_PIN_COLD=1: cudaHostRegister'ed, cold PCIe prefill DMAs straight from it
     std::string ckpt_prefix;
     std::vector<HostExpertSlice> slices; // size 512
     bool pinned_mxfp4_no_host = false;
@@ -2851,7 +2852,11 @@ struct NcEngine::Impl {
                     const int e = plan.cold_pcie[(size_t)(base + si)].first;
                     const auto& toks = plan.cold_pcie[(size_t)(base + si)].second;
                     const size_t off = (size_t)si * m.eb.total();
-                    std::memcpy(h_stage_base + off, m.host_w1_p(e), m.eb.total());
+                    if (m.host_arena_pinned) {
+                        cudaMemcpyAsync(d_stage_base + off, m.host_w1_p(e), m.eb.total(), cudaMemcpyHostToDevice, g.copy_stream);
+                    } else {
+                        std::memcpy(h_stage_base + off, m.host_w1_p(e), m.eb.total());
+                    }
                     const uint8_t* dw1_p = d_stage_base + off;
                     const uint8_t* dw1_s = dw1_p + m.eb.w1_packed;
                     const uint8_t* dw2_p = dw1_s + m.eb.w1_scale;
@@ -2873,8 +2878,10 @@ struct NcEngine::Impl {
                         c_toks += c;
                     }
                 }
-                cudaMemcpyAsync(g.d_cold_stage[buf], g.h_cold_stage[buf], (size_t)n_exp * m.eb.total(),
-                                cudaMemcpyHostToDevice, g.copy_stream);
+                if (!m.host_arena_pinned) {
+                    cudaMemcpyAsync(g.d_cold_stage[buf], g.h_cold_stage[buf], (size_t)n_exp * m.eb.total(),
+                                    cudaMemcpyHostToDevice, g.copy_stream);
+                }
                 cudaMemcpyAsync(g.d_cold_groups[buf], g.h_cold_groups[buf], (size_t)c_grps * sizeof(GpuExpertGroup),
                                 cudaMemcpyHostToDevice, g.copy_stream);
                 cudaMemcpyAsync(g.d_cold_tok[buf], g.h_cold_tok[buf], (size_t)c_toks * sizeof(int32_t),
@@ -3076,6 +3083,10 @@ void NcEngine::unload() {
         if (g.copy_stream) { cudaSetDevice(g.dev_id); cudaStreamSynchronize(g.copy_stream); }
     }
     for (auto& bw : impl_->blocks) {
+        if (bw.moe.host_arena_pinned) {
+            cudaHostUnregister(bw.moe.host_arena.get());
+            bw.moe.host_arena_pinned = false;
+        }
         if (bw.moe.promo_ev) {
             cudaSetDevice(impl_->gpus[(size_t)bw.gpu_slot].dev_id);
             cudaEventDestroy(bw.moe.promo_ev);
@@ -3852,7 +3863,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             }
         }
         if (enable_cold_stage) {
-            const int cslots = std::clamp((int)((32ULL << 20) / impl_->max_eb_total), 4, 32);
+            const char* stage_env = std::getenv("STRATA_NC_COLD_STAGE_MIB");   // opt-in, default 32 MiB as before
+            const size_t stage_mib = stage_env ? (size_t)std::max(1, std::atoi(stage_env)) : 32u;
+            const int cslots = stage_env ? std::clamp((int)((stage_mib << 20) / impl_->max_eb_total), 4, 4096)
+                                         : std::clamp((int)((32ULL << 20) / impl_->max_eb_total), 4, 32);
             const size_t max_tk = (size_t)Tmax * (size_t)cfg_.num_experts_per_tok;
             bool ok_cold = true;
             for (int bi = 0; bi < GpuCtx::COLD_STAGE_BUFS && ok_cold; ++bi) {
@@ -4060,6 +4074,28 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             total_ram_bytes += mp->host_arena_bytes;
             placement_.expert_vram_gib[(size_t)gi] += (double)((size_t)mp->vram_slots * mp->eb.total()) / (1024.0 * 1024.0 * 1024.0);
             placement_.peer_expert_vram_gib += (double)((size_t)mp->peer_vram_slots * mp->eb.total()) / (1024.0 * 1024.0 * 1024.0);
+        }
+    }
+    {   // opt-in: pin the host expert arenas once, so cold PCIe prefill DMAs them without a staging memcpy
+        const char* pin_env = std::getenv("STRATA_NC_PIN_COLD");
+        bool any_cold = false;
+        for (const auto& g : impl_->gpus) any_cold = any_cold || g.cold_stage_slots > 0;
+        if (pin_env && std::atoi(pin_env) > 0 && any_cold) {
+            const auto t0 = std::chrono::steady_clock::now();
+            size_t pinned_b = 0;
+            for (auto& bw : impl_->blocks) {
+                auto& m = bw.moe;
+                if (bw.spec.ffn != FfnKind::MOE || !m.host_arena || m.host_arena_bytes == 0) continue;
+                if (cudaHostRegister(m.host_arena.get(), m.host_arena_bytes, cudaHostRegisterPortable) == cudaSuccess) {
+                    m.host_arena_pinned = true;
+                    pinned_b += m.host_arena_bytes;
+                } else {
+                    cudaGetLastError();
+                }
+            }
+            const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::fprintf(stderr, "[nc]   pinned %.2f GiB of host experts for cold PCIe prefill in %.1fs (STRATA_NC_PIN_COLD)\n",
+                         (double)pinned_b / (1024.0 * 1024.0 * 1024.0), secs);
         }
     }
     placement_.total_vram_experts = total_vram_exp;
