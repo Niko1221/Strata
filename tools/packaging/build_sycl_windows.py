@@ -37,6 +37,7 @@ REPO = Path(__file__).resolve().parents[2]
 PACK = REPO / "tools" / "packaging"
 sys.path.insert(0, str(PACK))
 import vision_cpu  # noqa: E402  (the CPU picture reader of a q4_lite package)
+import kqp_fix  # noqa: E402  (the "kqp_fix" mark of BUILD.json)
 
 
 def engine_version() -> str:
@@ -50,6 +51,19 @@ def engine_version() -> str:
 def keep_symbols() -> bool:
     """The release keeps a PDB per exe (owner decision 2026-11-25, as build_cuda_windows.py); STRATA_KEEP_SYMBOLS=0 builds without (a test build)."""
     return os.environ.get("STRATA_KEEP_SYMBOLS", "1") != "0"
+
+
+def window_rows(extra: list[str]) -> int | None:
+    """The verify / batch window rows a configure line names (-DSTRATA_WINDOW_MAX_T=128 -> 128); None for the default 8.
+    BUILD.json records it as "verify_max_t": the Control turns batched KQP on only for a package that says so."""
+    rows = None
+    for x in extra:
+        m = re.fullmatch(r"-DSTRATA_WINDOW_MAX_T(?::STRING)?=(\d+)", x)
+        if m:
+            rows = int(m.group(1))
+        elif re.fullmatch(r"-DSTRATA_WINDOW_MAX_T(?::STRING)?=\S*", x):
+            rows = None
+    return rows
 
 
 def configure_flags(aot: str, extra: list[str], symbols: bool) -> list[str]:
@@ -174,8 +188,11 @@ def main(argv=None) -> int:
         if reader_exe is not None:
             shutil.copy2(reader_exe, stage / "strata-vision.exe")
         (stage / "BUILD.json").write_text(
-            '{"version": "%s", "source": "tools/packaging/build_sycl_windows.py", "backend": "sycl", "sycl": "oneAPI DPC++ (AOT %s)", "portable": false%s}\n'
-            % (ver, a.aot, ', "vision": "cpu", "vision_cpu": "strata-vision"' if reader_exe is not None else ""), encoding="utf-8")
+            '{"version": "%s", "source": "tools/packaging/build_sycl_windows.py", "backend": "sycl", "sycl": "oneAPI DPC++ (AOT %s)", "portable": false%s%s%s}\n'
+            % (ver, a.aot, ', "vision": "cpu", "vision_cpu": "strata-vision"' if reader_exe is not None else "",
+               ', "verify_max_t": %d' % window_rows(extra) if window_rows(extra) is not None else "",
+               ', "%s": %d' % (kqp_fix.KEY, kqp_fix.level("sycl", REPO)) if kqp_fix.level("sycl", REPO) is not None else ""),
+            encoding="utf-8")
         (stage / "licenses").mkdir()
         lic = REPO / "LICENSE"
         if lic.is_file():

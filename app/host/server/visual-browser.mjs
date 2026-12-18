@@ -16,6 +16,7 @@ import { tmpdir } from 'node:os';
 import { extname, join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { findBrowser } from './agent/browser-probe.mjs';
+import { externalEnvironment } from './external-env.mjs';
 import { createDuckDuckGoSearch } from './web-search-ddg.mjs';
 import {
   DESIGN_AUDIT_EXPRESSION,
@@ -442,7 +443,7 @@ export function createVisualBrowserManager({
       '--disable-gpu-sandbox',
       'about:blank',
     ];
-    const proc = spawn(found.path, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const proc = spawn(found.path, args, { env: externalEnvironment(), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });   // #9349: the environment the AppImage was started from (its LD_LIBRARY_PATH breaks the system browser)
     sess.proc = proc;
     sess.browserLog = '';                                  // the end of what the browser printed: said with a navigation that timed out
     // (Chrome's own updater prints its verbose lines on the same stream; they say nothing about a stuck page and used to fill the whole 2000 characters)
