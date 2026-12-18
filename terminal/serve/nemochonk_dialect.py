@@ -30,7 +30,7 @@ EFFORT = {
     "disabled": None,
     "false": None,
     "low": "low",
-    "medium": "medium",
+    "medium": "high",
     "high": "high",
     "xhigh": "max",
     "max": "max",
@@ -79,7 +79,7 @@ def render_v15_prompt(
         parts.append("[AVAILABLE_TOOLS]" + json.dumps(tools, ensure_ascii=False, separators=(",", ":")) + "[/AVAILABLE_TOOLS]")
 
     if reasoning_effort and reasoning_effort != "none":
-        eff = "max" if reasoning_effort == "xhigh" else reasoning_effort
+        eff = "max" if reasoning_effort == "xhigh" else ("high" if reasoning_effort == "medium" else reasoning_effort)
         parts.append(f"[MODEL_SETTINGS]{{\"reasoning_effort\": \"{eff}\"}}[/MODEL_SETTINGS]")
 
     for m in messages:

@@ -380,6 +380,31 @@ class TestNemochonkTui(unittest.TestCase):
             "[INST]Hi[/INST]",
         )
 
+    def test_nemochonk_v15_medium_effort(self):
+        # Mistral 5 NemoChonk tekken.json only declares low/high/max (default high); "medium" maps to "high"
+        # (matching qwen4_dialect.py and hy4_dialect.py) while empty reasoning_effort leaves thinking untouched.
+        prev_effort = dict(frontend.EFFORT)
+        try:
+            frontend.use_family("nemochonk")
+            _, _, kw = frontend.openai_to_messages({
+                "messages": [{"role": "user", "content": "Hi"}],
+                "reasoning_effort": "medium",
+            })
+            self.assertEqual(kw.get("reasoning_effort"), "high")
+        finally:
+            frontend.EFFORT.clear()
+            frontend.EFFORT.update(prev_effort)
+
+        self.assertEqual(
+            nemochonk_dialect.render_v15_prompt([{"role": "user", "content": "Hi"}], reasoning_effort="medium"),
+            '<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]Hi[/INST]',
+        )
+        # Empty string omits [MODEL_SETTINGS] without injecting [THINK][/THINK]
+        self.assertEqual(
+            nemochonk_dialect.render_v15_prompt([{"role": "user", "content": "Hi"}], reasoning_effort=""),
+            "<s>[INST]Hi[/INST]",
+        )
+
     def test_nemochonk_dialect_official_tool_calls_tag(self):
         d = nemochonk_dialect.NemochonkDialect()
         chunks = [
