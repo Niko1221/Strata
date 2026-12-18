@@ -1805,6 +1805,12 @@ static bool test_mmproj_gguf() {
 }
 
 static bool test_dsa_indexer_tc_parity() {
+    int cc_major = 0;
+    cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, 0);
+    if (cc_major < 8) {
+        std::printf("[PASS/CHECK] DSA Indexer WMMA TC: skipped on sm_%d (< sm_80)\n", cc_major * 10);
+        return true;
+    }
     const int T = 256, kv_len = 32768, H = 4, D = 128, K = 2048;
     const int pos_start = kv_len - T;
     std::mt19937 rng(777);
@@ -1862,6 +1868,75 @@ static bool test_dsa_indexer_tc_parity() {
     return pass;
 }
 
+static bool test_dense_bf16_prefill_cache() {
+    const int M = 256, N = 3072, K = 3072;
+    const size_t nsb = (size_t)N * (K / 256);
+    std::vector<uint8_t> h_raw(nsb * 144, 0);
+    for (size_t i = 0; i < nsb; ++i) {
+        h_raw[i * 144 + 0] = 0x00; h_raw[i * 144 + 1] = 0x38; // d = 0.5
+        h_raw[i * 144 + 4] = 0x11;
+        h_raw[i * 144 + 16 + (i & 63)] = (uint8_t)(0x23 + (i & 15));
+    }
+    std::mt19937 rng(909);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::vector<uint16_t> h_a((size_t)M * K);
+    for (auto& v : h_a) v = f32_to_bf16(dist(rng));
+
+    uint8_t* d_raw = nullptr;
+    __nv_bfloat16 *d_a = nullptr, *d_c_deq = nullptr, *d_c_cache = nullptr, *d_scr = nullptr, *d_bf16 = nullptr;
+    cudaMalloc(&d_raw, h_raw.size());
+    cudaMalloc(&d_a, h_a.size() * 2);
+    cudaMalloc(&d_c_deq, (size_t)M * N * 2);
+    cudaMalloc(&d_c_cache, (size_t)M * N * 2);
+    cudaMalloc(&d_scr, (size_t)N * K * 2);
+    cudaMalloc(&d_bf16, (size_t)N * K * 2);
+    cudaMemcpy(d_raw, h_raw.data(), h_raw.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_a, h_a.data(), h_a.size() * 2, cudaMemcpyHostToDevice);
+
+    cublasHandle_t cublas = nullptr;
+    cublasCreate(&cublas);
+    NcLinearWeight w;
+    w.qtype = NcQuantType::Q4_K;
+    w.raw = d_raw;
+    w.N = N; w.K = K;
+
+    nc_linear(cublas, d_a, w, d_c_deq, M, d_scr, nullptr, nullptr, nullptr, (size_t)N * K);
+    nc_cache_linear_bf16(w, d_bf16, nullptr);
+    w.bf16 = d_bf16;
+    nc_linear(cublas, d_a, w, d_c_cache, M, d_scr, nullptr, nullptr, nullptr, (size_t)N * K);
+    cudaDeviceSynchronize();
+
+    std::vector<uint16_t> h_deq((size_t)M * N), h_cache((size_t)M * N);
+    cudaMemcpy(h_deq.data(), d_c_deq, h_deq.size() * 2, cudaMemcpyDeviceToHost);
+    cudaMemcpy(h_cache.data(), d_c_cache, h_cache.size() * 2, cudaMemcpyDeviceToHost);
+    int diff = 0;
+    for (size_t i = 0; i < h_deq.size(); ++i) if (h_deq[i] != h_cache[i]) diff++;
+
+    cudaEvent_t e0, e1, e2;
+    cudaEventCreate(&e0); cudaEventCreate(&e1); cudaEventCreate(&e2);
+    w.bf16 = nullptr;
+    cudaEventRecord(e0);
+    for (int it = 0; it < 20; ++it)
+        nc_linear(cublas, d_a, w, d_c_deq, M, d_scr, nullptr, nullptr, nullptr, (size_t)N * K);
+    cudaEventRecord(e1);
+    w.bf16 = d_bf16;
+    for (int it = 0; it < 20; ++it)
+        nc_linear(cublas, d_a, w, d_c_cache, M, d_scr, nullptr, nullptr, nullptr, (size_t)N * K);
+    cudaEventRecord(e2);
+    cudaEventSynchronize(e2);
+    float ms_deq = 0, ms_cache = 0;
+    cudaEventElapsedTime(&ms_deq, e0, e1);
+    cudaEventElapsedTime(&ms_cache, e1, e2);
+    cudaEventDestroy(e0); cudaEventDestroy(e1); cudaEventDestroy(e2);
+    cublasDestroy(cublas);
+    cudaFree(d_raw); cudaFree(d_a); cudaFree(d_c_deq); cudaFree(d_c_cache); cudaFree(d_scr); cudaFree(d_bf16);
+
+    bool pass = (diff == 0);
+    std::printf("[%s] Dense BF16 Prefill Cache (Q4_K M=%d N=%d K=%d): diff=%d | deq=%.3fms cached=%.3fms (%.2fx)\n",
+                pass ? "PASS/CHECK" : "FAIL", M, N, K, diff, ms_deq / 20.0f, ms_cache / 20.0f, ms_deq / (ms_cache + 1e-6f));
+    return pass;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -1887,6 +1962,7 @@ int main() {
     ok &= test_mxfp4_tc_grouped_parity();
     ok &= test_mmproj_gguf();
     ok &= test_dsa_indexer_tc_parity();
+    ok &= test_dense_bf16_prefill_cache();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
