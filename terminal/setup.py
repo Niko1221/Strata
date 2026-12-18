@@ -11336,8 +11336,19 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
         all_gpus = [gpu]
     cfg = nemochonk_family.build_run_config(model_path, exe, all_gpus, float(ram or 64.0))
     cfg["port"] = int(port or 8080)
-    variant = "q4_k_m" if Path(model_path).suffix.lower() == ".gguf" else "bf16-mxfp4"
-    out = home() / f"strata-{nemochonk_family.TAG}{variant}.json"
+    variant = "Q4_K_M" if Path(model_path).suffix.lower() == ".gguf" else "BF16-MXFP4"
+    model_choice = getattr(a, "model", None) or variant
+    tag = run_tag(a, family, NEMOCHONK_FAMILIES[family], model_choice)
+    mp_path = Path(model_path)
+    if not cfg.get("tokenizer"):
+        cfg["tokenizer"] = str(mp_path if mp_path.is_dir() and (mp_path / "vocab.json").is_file() else (home() / "tokenizers" / tag))
+    if custom_requested(a):
+        cfg["custom"] = True
+        cfg["display_name"] = _CUSTOM.get("label") or custom_models.clean_label(getattr(a, "custom_label", ""))
+        cfg["base_family"] = family
+        cfg["base_model"] = model_choice
+        cfg["custom_source"] = _CUSTOM.get("source") or str(Path(model_path).resolve())
+    out = home() / f"strata-{tag}.json"
     write_config(out, cfg)
     say(f"\n  OK Saved {out}")
     say(f"  Mode: {cfg['mode']} ({cfg['note']})")

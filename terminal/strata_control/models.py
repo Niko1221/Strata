@@ -1147,7 +1147,7 @@ def plan_import(raw_path: str) -> dict:
     if metadata is not None and metadata["architecture"] == "nemochonk":
         candidate = {
             "family": "nemochonk",
-            "model": "nano-95b",
+            "model": "Q4_K_M",
             "basis": "nemochonk_gguf",
             "launch_only": True,
             "expected_expert_types": sorted(observed_experts),
