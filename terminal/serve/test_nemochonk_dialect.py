@@ -240,7 +240,7 @@ class TemplateTest(unittest.TestCase):
         for kw in ({"reasoning_effort": "none"}, {"enable_thinking": False}, {"reasoning_effort": "off"}):
             self.assertEqual(self.t.render(msgs, **kw), "<s>[INST]hi[/INST][THINK][/THINK]", kw)
         # a last message from the assistant (a prefill) gets no empty block; a tool result does
-        self.assertEqual(self.t.render(msgs + [{"role": "assistant", "content": "ok"}], reasoning_effort="none"), "<s>[INST]hi[/INST]ok</s>")
+        self.assertEqual(self.t.render(msgs + [{"role": "assistant", "content": "ok"}], reasoning_effort="none"), "<s>[INST]hi[/INST]ok")     # a last assistant message is a prefill: no end token (mistral_common continue_final_message)
         self.assertTrue(self.t.render(msgs + [{"role": "tool", "content": "r"}], reasoning_effort="none").endswith("[TOOL_RESULTS]r[/TOOL_RESULTS][THINK][/THINK]"))
 
     def test_default_follows_the_config(self):
