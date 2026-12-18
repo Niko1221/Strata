@@ -12,6 +12,7 @@
 // =============================================================================
 
 #include "strata/nemochonk/nemochonk_bitplane_head.hpp"
+#include "strata/nemochonk/nemochonk_sim_cuda.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -39,6 +40,7 @@
 #define sncStream_t           hipStream_t
 #define sncError_t            hipError_t
 #define sncSuccess            hipSuccess
+#define sncGetLastError       hipGetLastError
 #else
 #include <cuda_runtime.h>
 #define sncMalloc             cudaMalloc
@@ -55,6 +57,7 @@
 #define sncStream_t           cudaStream_t
 #define sncError_t            cudaError_t
 #define sncSuccess            cudaSuccess
+#define sncGetLastError       cudaGetLastError
 #endif
 #else
 #define STRATA_NC_BITPLANE_GPU 0
@@ -616,10 +619,11 @@ BitplaneEvalStats ProgressiveBitplaneLmHead::evaluate_mode1_4b4b(
         (void)sncMemcpyAsync(out_logits, dev_->d_logits, vocab_size_ * sizeof(float), sncMemcpyD2H, st);
         (void)sncMemcpyAsync(pass2_mask.data(), dev_->d_mask, vocab_size_ * sizeof(uint8_t), sncMemcpyD2H, st);
         (void)sncMemcpyAsync(&pass2_cnt, dev_->d_pass2_cnt, sizeof(uint32_t), sncMemcpyD2H, st);
-        (void)sncStreamSynchronize(st);
+        const bool dev_ok = (sncStreamSynchronize(st) == sncSuccess) && (sncGetLastError() == sncSuccess);
+        gpu::note_device_launch(dev_ok);  // on failure fall through to the host path
 
         const double frac = static_cast<double>(pass2_cnt) / static_cast<double>(vocab_size_);
-        return BitplaneEvalStats{
+        if (dev_ok) return BitplaneEvalStats{
             BitplaneMode::Mode1_4b4b,
             1u,
             vocab_size_,
@@ -773,10 +777,11 @@ BitplaneEvalStats ProgressiveBitplaneLmHead::evaluate_mode2_6b2b(
         (void)sncMemcpyAsync(out_logits, dev_->d_logits, vocab_size_ * sizeof(float), sncMemcpyD2H, st);
         (void)sncMemcpyAsync(pass2_mask.data(), dev_->d_mask, vocab_size_ * sizeof(uint8_t), sncMemcpyD2H, st);
         (void)sncMemcpyAsync(&pass2_cnt, dev_->d_pass2_cnt, sizeof(uint32_t), sncMemcpyD2H, st);
-        (void)sncStreamSynchronize(st);
+        const bool dev_ok = (sncStreamSynchronize(st) == sncSuccess) && (sncGetLastError() == sncSuccess);
+        gpu::note_device_launch(dev_ok);  // on failure fall through to the host path
 
         const double frac = static_cast<double>(pass2_cnt) / static_cast<double>(vocab_size_);
-        return BitplaneEvalStats{
+        if (dev_ok) return BitplaneEvalStats{
             BitplaneMode::Mode2_6b2b,
             1u,
             vocab_size_,

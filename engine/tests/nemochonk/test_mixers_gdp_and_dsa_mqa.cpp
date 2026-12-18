@@ -196,9 +196,23 @@ void test_nope_dsa_mqa_chunk64_and_k8v4_guard() {
 
 } // namespace
 
+// Real CUDA build: each part must have launched its device kernel with no host fallback
+#if defined(NEMOCHONK_CUDA_REAL)
+#define NC_EXPECT_GPU(before) do { CHECK(gpu::device_fallbacks() == 0u); CHECK(gpu::device_kernel_launches() > (before)); } while (0)
+#else
+#define NC_EXPECT_GPU(before) do { (void)(before); } while (0)
+#endif
+
 int main() {
-    test_gdp_p3_sequential_vs_chunk64_wy();
-    test_nope_dsa_mqa_chunk64_and_k8v4_guard();
+    uint64_t l0 = gpu::device_kernel_launches();
+    test_gdp_p3_sequential_vs_chunk64_wy();       // gdp_p3_row_tile_kernel (T=1 steps) vs host chunk-64 WY
+    NC_EXPECT_GPU(l0);
+    l0 = gpu::device_kernel_launches();
+    test_nope_dsa_mqa_chunk64_and_k8v4_guard();   // dsa_indexer_block_ub_kernel
+    NC_EXPECT_GPU(l0);
+    std::printf("[gpu] device kernel launches=%llu host fallbacks=%llu\n",
+                static_cast<unsigned long long>(gpu::device_kernel_launches()),
+                static_cast<unsigned long long>(gpu::device_fallbacks()));
     std::printf("PASS: test_mixers_gdp_and_dsa_mqa (GDP P=3 vs Chunk-64 WY, lazy commit, NoPE 512-latent MQA + K8V4/DSA)\n");
     return 0;
 }

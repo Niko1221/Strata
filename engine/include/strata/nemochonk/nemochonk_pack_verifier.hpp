@@ -69,6 +69,9 @@ struct PackAuditReport {
     uint64_t                        section5_vectors_checked = 0ull;
     bool                            section5_checked         = false;
     bool                            section5_ok              = false;
+    std::string                     section5_format;          // "STCHK31" or "json"
+    uint32_t                        section5_version         = 0u;
+    std::vector<Section5RecordCheck> section5_records;
     bool                            sha256_verified_all      = false;
     double                          elapsed_ms               = 0.0;
     std::vector<PackSectionSummary> sections;

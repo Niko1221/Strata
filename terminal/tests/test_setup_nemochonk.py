@@ -1,0 +1,578 @@
+import argparse
+import json
+import struct
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+TERMINAL_DIR = Path(__file__).resolve().parents[1]
+if str(TERMINAL_DIR) not in sys.path:
+    sys.path.insert(0, str(TERMINAL_DIR))
+
+import setup as strata_setup
+from serve import frontend, nemochonk_dialect, nemochonk_kind, server
+from strata_control import nemochonk_family, nemochonk_fit, shape_engine
+
+
+class TestNemochonkTui(unittest.TestCase):
+    def test_shape_engine(self):
+        self.assertIn(shape_engine.NEMOCHONK_SHAPE, shape_engine.CUSTOM_SHAPES)
+        self.assertTrue(shape_engine.exe_name(shape_engine.NEMOCHONK_SHAPE).startswith("strata-nemochonk"))
+
+    def test_asymmetric_dual_gpu_plan_puts_stronger_primary(self):
+        # Order reversed: 4060 Ti first, 5080 second -> 5080 (index 1) must become primary, 4060 Ti (index 0) peer
+        gpus = [
+            {"index": 0, "name": "RTX 4060 Ti", "compute_cap": "8.9", "vram_gb": 16},
+            {"index": 1, "name": "RTX 5080", "compute_cap": "12.0", "vram_gb": 16},
+        ]
+        plan = nemochonk_fit.plan_nemochonk(gpus, ram_gb=95.0, ctx=8192, mtp=True)
+        self.assertEqual(plan["mode"], "peer_direct")
+        self.assertIn("--peer-device", plan["args"])
+        self.assertEqual(plan["args"][plan["args"].index("--gpu-ids") + 1], "1")
+        self.assertEqual(plan["args"][plan["args"].index("--peer-device") + 1], "0")
+        self.assertEqual(plan["args"][plan["args"].index("--peer-direct") + 1], "1")
+        self.assertEqual(plan["args"][plan["args"].index("--mtp") + 1], "1")
+        self.assertEqual(plan["args"][plan["args"].index("--mtp-depth") + 1], "2")
+
+    def test_host_ram_estimates_match_benchmark_doc(self):
+        # 2x 24 GiB asymmetric Peer-Direct: ~29.9 GiB base, ~31.5 GiB MTP
+        peer_gpus = [
+            {"index": 0, "name": "RTX 4090", "compute_cap": "8.9", "vram_gb": 24},
+            {"index": 1, "name": "RTX 3090", "compute_cap": "8.6", "vram_gb": 24},
+        ]
+        peer_base = nemochonk_fit.plan_nemochonk(peer_gpus, ram_gb=64.0, gguf=True)
+        peer_mtp = nemochonk_fit.plan_nemochonk(peer_gpus, ram_gb=64.0, mtp=True)
+        self.assertEqual(peer_base["mode"], "peer_direct")
+        self.assertAlmostEqual(peer_base["ram_needed_gb"], 29.9, delta=1.2)
+        self.assertAlmostEqual(peer_mtp["ram_needed_gb"], 31.5, delta=1.2)
+
+        # 2x 24 GiB symmetric Pipeline & 1x 24 GiB Single-GPU: ~51.9 GiB base, ~53.5 GiB MTP
+        sym_gpus = [
+            {"index": 0, "name": "RTX 3090", "compute_cap": "8.6", "vram_gb": 24},
+            {"index": 1, "name": "RTX 3090", "compute_cap": "8.6", "vram_gb": 24},
+        ]
+        pipe_base = nemochonk_fit.plan_nemochonk(sym_gpus, ram_gb=128.0, gguf=True)
+        pipe_mtp = nemochonk_fit.plan_nemochonk(sym_gpus, ram_gb=128.0, mtp=True)
+        self.assertEqual(pipe_base["mode"], "split_pipeline")
+        self.assertAlmostEqual(pipe_base["ram_needed_gb"], 51.9, delta=1.2)
+        self.assertAlmostEqual(pipe_mtp["ram_needed_gb"], 53.5, delta=1.2)
+
+        single_base = nemochonk_fit.plan_nemochonk([sym_gpus[0]], ram_gb=64.0, gguf=True)
+        single_mtp = nemochonk_fit.plan_nemochonk([sym_gpus[0]], ram_gb=64.0, mtp=True)
+        self.assertEqual(single_base["mode"], "single_gpu")
+        self.assertAlmostEqual(single_base["ram_needed_gb"], 51.9, delta=1.2)
+        self.assertAlmostEqual(single_mtp["ram_needed_gb"], 53.5, delta=1.2)
+
+    def test_symmetric_dual_gpu_uses_split_pipeline(self):
+        gpus = [
+            {"index": 0, "name": "RTX 3090", "compute_cap": "8.6", "vram_gb": 24},
+            {"index": 1, "name": "RTX 3090", "compute_cap": "8.6", "vram_gb": 24},
+        ]
+        plan = nemochonk_fit.plan_nemochonk(gpus, ram_gb=128.0)
+        self.assertEqual(plan["mode"], "split_pipeline")
+        self.assertIn("--gpus", plan["args"])
+        self.assertEqual(plan["args"][plan["args"].index("--gpus") + 1], "2")
+        self.assertEqual(plan["args"][plan["args"].index("--mtp-depth") + 1], "2")
+
+    def test_gguf_disables_mtp_and_engine_args_no_duplicate_serve(self):
+        gpus = [{"index": 0, "name": "RTX 5080", "compute_cap": "12.0", "vram_gb": 16}]
+        cfg = nemochonk_family.build_run_config(
+            "/models/NemoChonk-Nano-95B-A7B-Preview-Q4_K_M-00001-of-00002.gguf",
+            "/opt/strata/bin/strata-nemochonk",
+            gpus,
+            ram_gb=95.0,
+        )
+        self.assertEqual(cfg["arch"], "nemochonk")
+        self.assertFalse(cfg["mtp"])
+        self.assertTrue(nemochonk_kind.is_nemochonk(cfg))
+        args = nemochonk_kind.engine_args(cfg)
+        self.assertNotIn("--serve", args)
+        # Even if a legacy config had --serve in args, engine_args strips it (server.py prepends --serve itself)
+        cfg_with_serve = {**cfg, "args": ["--serve", *cfg["args"]]}
+        self.assertNotIn("--serve", nemochonk_kind.engine_args(cfg_with_serve))
+
+    def test_gguf_embedded_mtp_honors_setup_preference(self):
+        gpu = {"index": 0, "name": "RTX 3090", "compute_cap": "8.6", "vram_gb": 24}
+        with tempfile.TemporaryDirectory() as directory:
+            model = Path(directory) / "NemoChonk-MXFP4.gguf"
+            for blocks, nextn, requested, enabled in (
+                (40, None, True, False),
+                (40, 0, True, False),
+                (41, 1, True, True),
+                (41, 1, False, False),
+                (41, 2, True, False),
+                (1, 1, True, False),
+            ):
+                with self.subTest(blocks=blocks, nextn=nextn, requested=requested):
+                    metadata = {"nemochonk.block_count": blocks}
+                    if nextn is not None:
+                        metadata["nemochonk.nextn_predict_layers"] = nextn
+                    header = struct.pack("<4sIQQ", b"GGUF", 3, 0, len(metadata))
+                    for key, value in metadata.items():
+                        key_bytes = key.encode()
+                        header += struct.pack("<Q", len(key_bytes)) + key_bytes
+                        header += struct.pack("<II", 4, value)
+                    model.write_bytes(header + bytes(-len(header) % 32))
+                    config = nemochonk_family.build_run_config(model, "strata-nemochonk", [gpu], mtp=requested)
+                    self.assertIs(config["mtp"], enabled)
+                    args = nemochonk_kind.engine_args(config)
+                    self.assertEqual(args[args.index("--mtp") + 1], str(int(enabled)))
+
+    def test_server_engine_args_routes_to_nemochonk_kind(self):
+        gpus = [{"index": 0, "name": "RTX 3090", "compute_cap": "8.6", "vram_gb": 24}]
+        cfg = nemochonk_family.build_run_config(
+            "/models/NemoChonk-Nano-95B-A7B-Preview",
+            "/opt/strata/bin/strata-nemochonk",
+            gpus,
+            ram_gb=96.0,
+        )
+        # server.engine_args must dispatch to nemochonk_kind without adding Qwen-only flags or --serve
+        args = server.engine_args(cfg, cfg["exe"], announce=False)
+        self.assertEqual(args, nemochonk_kind.engine_args(cfg))
+        self.assertNotIn("--serve", args)
+        self.assertNotIn("--vram-reserve-mib", args)
+        self.assertNotIn("--resident-budget-gib", args)
+        self.assertNotIn("--draft", args)
+        self.assertIsNone(server.mtp_retry_args(cfg, cfg["exe"]))
+        self.assertIsNone(server.nodraft_retry_args(cfg, cfg["exe"]))
+
+    def test_frontend_and_server_parser_wiring(self):
+        v15_template = "<s>[SYSTEM_PROMPT]{{ sys }}[/SYSTEM_PROMPT][MODEL_SETTINGS]{}[/MODEL_SETTINGS][INST]{{ msg }}[/INST][TOOL_CALLS]"
+        self.assertIs(frontend.parser_for_template(v15_template), frontend.NemochonkOutputParser)
+        v15_think_template = "<s>[INST]{{ msg }}[/INST][THINK][/THINK]"
+        self.assertIs(frontend.parser_for_template(v15_think_template), frontend.NemochonkOutputParser)
+
+        # Service wired with a nemochonk engine picks NemochonkOutputParser and renders v15 prompt
+        fake_engine = mock.Mock(
+            hy4_engine=False,
+            inkling_engine=False,
+            ling32_engine=False,
+            nemochonk_engine=True,
+            split_engine=False,
+            max_context=8192,
+        )
+        fake_tok = argparse.Namespace(control_tokens=(), special_ids={"eos": 2}, encode=lambda s, parse_special=True: [2] if s == "</s>" else [1])
+        fake_tpl = mock.Mock(source="")
+        svc = server.Service(fake_engine, fake_tok, fake_tpl, model_name="nemochonk-nano-95b")
+        self.assertTrue(svc.nemochonk)
+        self.assertIs(svc.parser_cls, frontend.NemochonkOutputParser)
+        self.assertEqual(svc.think_end, "[/THINK]")
+        self.assertIn(2, svc.stop_ids)
+        prompt = svc.render_prompt([{"role": "system", "content": "S"}, {"role": "user", "content": "U"}], None, {"reasoning_effort": "low"})
+        self.assertEqual(prompt, '<s>[SYSTEM_PROMPT]S[/SYSTEM_PROMPT][MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS][INST]U[/INST]')
+
+        # Unsupported sampling options are refused cleanly with ValueError
+        with self.assertRaises(ValueError):
+            server.refuse_for_split(fake_engine, {"logprobs": True})
+        with self.assertRaises(ValueError):
+            server.refuse_for_split(fake_engine, {"logit_bias": {"1": 1.0}})
+        with self.assertRaises(ValueError):
+            server.refuse_for_split(fake_engine, {"repetition_penalty": 1.1})
+        with self.assertRaises(ValueError):
+            server.refuse_for_split(fake_engine, {"frequency_penalty": 0.5})
+        with self.assertRaises(ValueError):
+            server.refuse_for_split(fake_engine, {"presence_penalty": 0.5})
+        server.refuse_for_split(fake_engine, {"temperature": 0.7, "top_p": 0.95})
+
+    def test_nemochonk_dialect_streaming_think_and_tool_call(self):
+        d = nemochonk_dialect.NemochonkDialect()
+        # Split [THINK] and [CALLS] across multiple deltas
+        chunks = [
+            "[THI",
+            "NK]2+2=4[/TH",
+            "INK]Answer: [CAL",
+            "LS]get_weather[AR",
+            "GS]{\"city\": \"Paris\", \"unit\": \"c\"}",
+            " done",
+        ]
+        out = "".join(d.feed(c) for c in chunks) + d.feed("", final=True)
+        self.assertEqual(
+            out,
+            "<think>2+2=4</think>Answer: <tool_call>\n<function=get_weather>\n"
+            "<parameter=city>\nParis\n</parameter>\n<parameter=unit>\nc\n</parameter>\n"
+            "</function>\n</tool_call> done",
+        )
+
+    def test_nemochonk_output_parser_events(self):
+        p = frontend.NemochonkOutputParser(thinking=True)
+        evs = p.feed("[THINK]plan[/THINK]ok") + p.finish("stop")
+        reasoning = "".join(e.text for e in evs if e.kind == "reasoning")
+        content = "".join(e.text for e in evs if e.kind == "content")
+        self.assertEqual(reasoning, "plan")
+        self.assertEqual(content, "ok")
+
+    def test_nemochonk_back_to_back_tool_calls(self):
+        text = '[TOOL_CALLS]first[ARGS]{"a": 1}[TOOL_CALLS]second[ARGS]{"b": "two"}'
+        p = frontend.NemochonkOutputParser(thinking=True)
+        evs = p.feed(text) + p.finish("stop")
+        calls = [e.call for e in evs if e.kind == "tool_call"]
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0].name, "first")
+        self.assertEqual(calls[0].arguments, {"a": 1})
+        self.assertEqual(calls[1].name, "second")
+        self.assertEqual(calls[1].arguments, {"b": "two"})
+
+    def test_nemochonk_think_then_tool_calls_and_one_char_streaming(self):
+        raw = '[THINK]check weather and time[/THINK][TOOL_CALLS]weather[ARGS]{"city": "Paris"}[TOOL_CALLS]clock[ARGS]{"tz": "UTC"}'
+        p = frontend.NemochonkOutputParser(thinking=True)
+        evs = []
+        for ch in raw:
+            evs.extend(p.feed(ch))
+        evs.extend(p.finish("stop"))
+        reasoning = "".join(e.text for e in evs if e.kind == "reasoning")
+        calls = [e.call for e in evs if e.kind == "tool_call"]
+        self.assertEqual(reasoning, "check weather and time")
+        self.assertEqual([(c.name, c.arguments) for c in calls], [
+            ("weather", {"city": "Paris"}),
+            ("clock", {"tz": "UTC"}),
+        ])
+
+    def test_literal_think_tags_preserved_in_prose_and_tool_args(self):
+        # 1-char streaming ensures literal <think> / </think> never breaks across chunk boundaries
+        raw = (
+            "[THINK]step 1[/THINK]"
+            "Use <think> and </think> tags carefully. "
+            '[TOOL_CALLS]write_note[ARGS]{"body": "literal <think>inside</think> arg"}'
+        )
+        p = frontend.NemochonkOutputParser(thinking=True)
+        evs = []
+        for ch in raw:
+            evs.extend(p.feed(ch))
+        evs.extend(p.finish("stop"))
+        reasoning = "".join(e.text for e in evs if e.kind == "reasoning")
+        content = "".join(e.text for e in evs if e.kind == "content")
+        calls = [e.call for e in evs if e.kind == "tool_call"]
+        self.assertEqual(reasoning, "step 1")
+        self.assertEqual(content, "Use <think> and </think> tags carefully. ")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].name, "write_note")
+        self.assertEqual(calls[0].arguments, {"body": "literal <think>inside</think> arg"})
+
+    def test_tool_calls_tags_inside_think_do_not_swallow_think_close(self):
+        raw = (
+            '[THINK]I might use [TOOL_CALLS]fake[ARGS]{"x": 1} or [CALLS]other[/THINK]'
+            'Final answer [TOOL_CALLS]real_fn[ARGS]{"ok": true}'
+        )
+        p = frontend.NemochonkOutputParser(thinking=True)
+        evs = []
+        for ch in raw:
+            evs.extend(p.feed(ch))
+        evs.extend(p.finish("stop"))
+        reasoning = "".join(e.text for e in evs if e.kind == "reasoning")
+        content = "".join(e.text for e in evs if e.kind == "content")
+        calls = [e.call for e in evs if e.kind == "tool_call"]
+        self.assertEqual(reasoning, 'I might use [TOOL_CALLS]fake[ARGS]{"x": 1} or [CALLS]other')
+        self.assertEqual(content, "Final answer ")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].name, "real_fn")
+        self.assertEqual(calls[0].arguments, {"ok": True})
+
+    def test_malformed_and_empty_args_never_wedge_stream(self):
+        # 1. Non-JSON text right after [ARGS] must flush immediately without waiting for final=True
+        d1 = nemochonk_dialect.NemochonkDialect()
+        out1 = d1.feed("[TOOL_CALLS]ping[ARGS] hello world")
+        self.assertIn("<function=ping>", out1)
+        self.assertTrue(out1.endswith(" hello world"))
+        self.assertFalse(d1.in_call)
+
+        # 2. Empty [ARGS] followed by a second [TOOL_CALLS]
+        p2 = frontend.NemochonkOutputParser()
+        evs2 = p2.feed('[TOOL_CALLS]ping[ARGS][TOOL_CALLS]echo[ARGS]{"msg": "hi"}') + p2.finish("stop")
+        calls2 = [(e.call.name, e.call.arguments) for e in evs2 if e.kind == "tool_call"]
+        self.assertEqual(calls2, [("ping", {}), ("echo", {"msg": "hi"})])
+
+        # 3. Empty [ARGS] right at EOF (final=True)
+        p3 = frontend.NemochonkOutputParser()
+        evs3 = p3.feed("[TOOL_CALLS]ping[ARGS]") + p3.finish("stop")
+        calls3 = [(e.call.name, e.call.arguments) for e in evs3 if e.kind == "tool_call"]
+        self.assertEqual(calls3, [("ping", {})])
+
+        # 4. Unclosed JSON object followed by another [TOOL_CALLS] recovers cleanly
+        p4 = frontend.NemochonkOutputParser()
+        evs4 = p4.feed('[TOOL_CALLS]broken[ARGS]{"a": 1[TOOL_CALLS]good[ARGS]{"b": 2}') + p4.finish("stop")
+        calls4 = [(e.call.name, e.call.arguments) for e in evs4 if e.kind == "tool_call"]
+        self.assertEqual(len(calls4), 2)
+        self.assertEqual(calls4[0][0], "broken")
+        self.assertEqual(calls4[1], ("good", {"b": 2}))
+
+        # 5. Unclosed non-JSON `{oops\nprose` bails out cleanly without waiting for EOF
+        d5 = nemochonk_dialect.NemochonkDialect()
+        out5 = d5.feed("[TOOL_CALLS]bad[ARGS]{oops\nstill streaming")
+        self.assertIn("<function=bad>", out5)
+        self.assertIn("still streaming", out5)
+        self.assertFalse(d5.in_call)
+
+    def test_render_v15_prompt_parity_with_nc_tekken(self):
+        # Matches nc_tekken.hpp: <s> -> [SYSTEM_PROMPT] -> [MODEL_SETTINGS] -> [INST]...[/INST]
+        s_low = nemochonk_dialect.render_v15_prompt(
+            [{"role": "system", "content": "Be brief"}, {"role": "user", "content": "Hi"}],
+            reasoning_effort="low",
+        )
+        self.assertEqual(
+            s_low,
+            '<s>[SYSTEM_PROMPT]Be brief[/SYSTEM_PROMPT]'
+            '[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS]'
+            '[INST]Hi[/INST]',
+        )
+
+        # developer role merges with system, xhigh maps to max
+        s_xhigh = nemochonk_dialect.render_v15_prompt(
+            [
+                {"role": "system", "content": "Sys"},
+                {"role": "developer", "content": "Dev"},
+                {"role": "user", "content": "Go"},
+            ],
+            reasoning_effort="xhigh",
+        )
+        self.assertEqual(
+            s_xhigh,
+            '<s>[SYSTEM_PROMPT]Sys\n\nDev[/SYSTEM_PROMPT]'
+            '[MODEL_SETTINGS]{"reasoning_effort": "max"}[/MODEL_SETTINGS]'
+            '[INST]Go[/INST]',
+        )
+
+        # reasoning_effort == "none": omit [MODEL_SETTINGS] and append [THINK][/THINK] after last user turn
+        s_none = nemochonk_dialect.render_v15_prompt(
+            [{"role": "system", "content": "Be brief"}, {"role": "user", "content": "Hi"}],
+            reasoning_effort="none",
+        )
+        self.assertEqual(
+            s_none,
+            "<s>[SYSTEM_PROMPT]Be brief[/SYSTEM_PROMPT][INST]Hi[/INST][THINK][/THINK]",
+        )
+        self.assertNotIn("[MODEL_SETTINGS]", s_none)
+
+        # reasoning_effort == "none" ending with assistant turn does not append [THINK][/THINK]
+        s_asst = nemochonk_dialect.render_v15_prompt(
+            [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello"}],
+            reasoning_effort="none",
+        )
+        self.assertEqual(s_asst, "<s>[INST]Hi[/INST]Hello</s>")
+
+        # Mistral v15: [AVAILABLE_TOOLS] sits after [/SYSTEM_PROMPT] and before [MODEL_SETTINGS] with compact JSON
+        tools = [{"type": "function", "function": {"name": "get_weather", "parameters": {}}}]
+        tools_str = json.dumps(tools, ensure_ascii=False, separators=(",", ":"))
+        s_tools = nemochonk_dialect.render_v15_prompt(
+            [{"role": "system", "content": "Be brief"}, {"role": "user", "content": "Hi"}],
+            tools=tools,
+            reasoning_effort="low",
+        )
+        self.assertEqual(
+            s_tools,
+            "<s>[SYSTEM_PROMPT]Be brief[/SYSTEM_PROMPT]"
+            f"[AVAILABLE_TOOLS]{tools_str}[/AVAILABLE_TOOLS]"
+            '[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS]'
+            "[INST]Hi[/INST]",
+        )
+
+        # Tools without a system prompt do not emit an empty [SYSTEM_PROMPT] wrapper
+        s_tools_only = nemochonk_dialect.render_v15_prompt(
+            [{"role": "user", "content": "Hi"}],
+            tools=tools,
+            reasoning_effort="low",
+        )
+        self.assertEqual(
+            s_tools_only,
+            f"<s>[AVAILABLE_TOOLS]{tools_str}[/AVAILABLE_TOOLS]"
+            '[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS]'
+            "[INST]Hi[/INST]",
+        )
+
+    def test_nemochonk_dialect_official_tool_calls_tag(self):
+        d = nemochonk_dialect.NemochonkDialect()
+        chunks = [
+            "[TOOL_CAL",
+            "LS]search_docs[AR",
+            "GS]{\"query\": \"strata\"}",
+        ]
+        out = "".join(d.feed(c) for c in chunks) + d.feed("", final=True)
+        self.assertEqual(
+            out,
+            "<tool_call>\n<function=search_docs>\n<parameter=query>\nstrata\n</parameter>\n</function>\n</tool_call>",
+        )
+
+    def test_nemochonk_output_parser_tool_call_flush(self):
+        p = frontend.NemochonkOutputParser()
+        evs = p.feed("[TOOL_CALLS]run[ARGS]{\"x\": 1}") + p.finish("stop")
+        tool_evs = [e for e in evs if e.kind == "tool_call"]
+        self.assertEqual(len(tool_evs), 1)
+        self.assertEqual(tool_evs[0].call.name, "run")
+
+    def test_setup_sizes_of_family_and_choices_from_config(self):
+        fam = strata_setup.NEMOCHONK_FAMILIES[nemochonk_family.FAMILY]
+        sizes = strata_setup.sizes_of_family(fam)
+        self.assertIn("BF16-MXFP4", sizes)
+        self.assertIn("Q4_K_M", sizes)
+
+        with tempfile.TemporaryDirectory(prefix="strata-nemo-cfg-") as td:
+            # Standard tagged config written by install_nemochonk: strata-nemochonk-q4_k_m.json
+            p1 = Path(td) / "strata-nemochonk-q4_k_m.json"
+            p1.write_text(json.dumps({
+                "arch": "nemochonk",
+                "model": "/models/NemoChonk-Q4_K_M.gguf",
+                "args": ["--model", "/models/NemoChonk-Q4_K_M.gguf", "--ctx", "16384"],
+                "port": 8080,
+            }), encoding="utf-8")
+            ch1 = strata_setup.choices_from_config(p1)
+            self.assertEqual(ch1["family"], "nemochonk")
+            self.assertEqual(ch1["model"], "Q4_K_M")
+            self.assertEqual(ch1["context"], 16384)
+
+            # Legacy bare config filename: strata-nemochonk.json
+            p2 = Path(td) / "strata-nemochonk.json"
+            p2.write_text(json.dumps({
+                "arch": "nemochonk",
+                "model": "/models/NemoChonk-Nano-95B-A7B-Preview",
+                "args": ["--model", "/models/NemoChonk-Nano-95B-A7B-Preview", "--ctx", "8192"],
+                "port": 8080,
+            }), encoding="utf-8")
+            ch2 = strata_setup.choices_from_config(p2)
+            self.assertEqual(ch2["family"], "nemochonk")
+            self.assertEqual(ch2["model"], "BF16-MXFP4")
+            self.assertEqual(ch2["context"], 8192)
+
+    def test_setup_nemochonk_offered_cuda_only_gating(self):
+        nv_gpu = {"index": 0, "name": "RTX 3090", "vram_gb": 24.0, "arch": "86", "driver": "595.112.07"}
+        amd_gpu = {"index": 0, "name": "RX 7900 XTX", "vram_gb": 24.0, "arch": "gfx1100"}
+        intel_gpu = {"index": 0, "name": "Arc B580", "vram_gb": 12.0, "arch": "xe2"}
+        args_none = argparse.Namespace(backend=None)
+        args_hip = argparse.Namespace(backend="hip")
+        args_sycl = argparse.Namespace(backend="sycl")
+
+        with mock.patch.object(strata_setup.sys, "platform", "darwin"):
+            self.assertFalse(strata_setup.nemochonk_offered(args_none, gpu=nv_gpu))
+        with mock.patch.object(strata_setup.sys, "platform", "linux"):
+            self.assertFalse(strata_setup.nemochonk_offered(args_none, hip=True, gpu=amd_gpu))
+            self.assertFalse(strata_setup.nemochonk_offered(args_hip, gpu=nv_gpu))
+            self.assertFalse(strata_setup.nemochonk_offered(args_sycl, gpu=intel_gpu))
+            self.assertFalse(strata_setup.nemochonk_offered(args_none, gpu=amd_gpu))
+            self.assertFalse(strata_setup.nemochonk_offered(args_none, gpu=intel_gpu))
+            with mock.patch.object(strata_setup, "gpus", return_value=[]):
+                self.assertFalse(strata_setup.nemochonk_offered(args_none))
+            self.assertTrue(strata_setup.nemochonk_offered(args_none, gpu=nv_gpu))
+
+    def test_setup_install_nemochonk_never_blocks_on_input_with_yes(self):
+        nv_gpu = {"index": 0, "name": "RTX 3090", "vram_gb": 24.0, "arch": "86"}
+        with tempfile.TemporaryDirectory(prefix="strata-nemo-inst-") as td:
+            home_dir = Path(td)
+            exe_dir = home_dir / f"engine-{shape_engine.NEMOCHONK_SHAPE}"
+            exe_dir.mkdir()
+            exe_file = exe_dir / shape_engine.exe_name(shape_engine.NEMOCHONK_SHAPE)
+            exe_file.write_bytes(b"stub")
+            a_missing = argparse.Namespace(yes=True, build=False, model=None, gguf_dir=None, models_dir=str(home_dir / "models"), backend=None)
+            with mock.patch.object(strata_setup.sys, "platform", "linux"), \
+                    mock.patch.object(strata_setup, "home", return_value=home_dir), \
+                    mock.patch("builtins.input", side_effect=AssertionError("input() must not be called with --yes")):
+                with self.assertRaises(SystemExit):
+                    strata_setup.install_nemochonk(a_missing, "nemochonk", nv_gpu, False, [], 13, [], 8080, 64.0, None)
+
+            # With a valid local GGUF via --gguf-dir and --yes, writes tagged strata-nemochonk-q4_k_m.json without calling input()
+            gguf_file = home_dir / "NemoChonk-Nano-95B-Q4_K_M.gguf"
+            gguf_file.write_bytes(b"GGUF")
+            a_ok = argparse.Namespace(yes=True, build=False, model=None, gguf_dir=str(gguf_file), models_dir=str(home_dir / "models"), backend=None)
+            with mock.patch.object(strata_setup.sys, "platform", "linux"), \
+                    mock.patch.object(strata_setup, "home", return_value=home_dir), \
+                    mock.patch.object(strata_setup, "gpus", return_value=[nv_gpu]), \
+                    mock.patch("builtins.input", side_effect=AssertionError("input() must not be called with --yes")):
+                rc = strata_setup.install_nemochonk(a_ok, "nemochonk", nv_gpu, False, [], 13, [], 8080, 64.0, None)
+            self.assertEqual(rc, 0)
+            written = home_dir / "strata-nemochonk-q4_k_m.json"
+            self.assertTrue(written.is_file())
+            ch = strata_setup.choices_from_config(written)
+            self.assertEqual(ch["family"], "nemochonk")
+            self.assertEqual(ch["model"], "Q4_K_M")
+
+    def test_no_hardcoded_personal_windows_paths(self):
+        setup_text = (TERMINAL_DIR / "setup.py").read_text(encoding="utf-8")
+        self.assertNotIn("C:\\models\\NemoChonk", setup_text)
+        self.assertNotIn("D:\\StrataModels", setup_text)
+
+    def test_companion_mtp_mmproj_and_feature_flags_wired(self):
+        gpu = {"index": 0, "name": "RTX 5080", "compute_cap": "12.0", "vram_gb": 16}
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            model = d / "NemoChonk-Nano-95B-Q4_K_M.gguf"
+            mtp = d / "mtp-q4_0.gguf"
+            mmproj = d / "mmproj-q8_0.gguf"
+            model.write_bytes(b"GGUF")
+            mtp.write_bytes(b"GGUF")
+            mmproj.write_bytes(b"GGUF")
+            cfg = nemochonk_family.build_run_config(
+                model, "strata-nemochonk", [gpu],
+                lookup=3, elastic=True, expert_profile="auto",
+            )
+            args = cfg["args"]
+            self.assertTrue(cfg["mtp"])
+            self.assertIn("--mtp-gguf", args)
+            self.assertEqual(args[args.index("--mtp-gguf") + 1], str(mtp))
+            self.assertIn("--mmproj", args)
+            self.assertEqual(args[args.index("--mmproj") + 1], str(mmproj))
+            self.assertIn("--lookup", args)
+            self.assertEqual(args[args.index("--lookup") + 1], "3")
+            self.assertIn("--elastic", args)
+            self.assertEqual(args[args.index("--elastic") + 1], "1")
+            self.assertIn("--expert-profile", args)
+            self.assertEqual(args[args.index("--expert-profile") + 1], "auto")
+
+    def test_nemochonk_tokenizer_extract_and_legacy_dir_repair(self):
+        tools_dir = str(TERMINAL_DIR / "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        from gguf_writer import GGUFWriter
+        import nemochonk_tokenizer
+        import strata_tokenizer as ST
+
+        toks = ["<unk>", "<s>", "</s>", "a", "b", "c", "ab", "abc", "12", "345"]
+        types = [3, 3, 3, 1, 1, 1, 1, 1, 1, 1]
+        w = GGUFWriter()
+        w.add("tokenizer.ggml.model", "gpt2")
+        w.add("tokenizer.ggml.pre", "tekken-num3")
+        w.add("tokenizer.ggml.tokens", toks, "array:string")
+        w.add("tokenizer.ggml.merges", ["a b"], "array:string")
+        w.add("tokenizer.ggml.token_type", types, "array:i32")
+        w.add("tokenizer.ggml.bos_token_id", 1, "u32")
+        w.add("tokenizer.ggml.eos_token_id", 2, "u32")
+
+        with tempfile.TemporaryDirectory(prefix="strata-nemo-tok-") as tmp:
+            gp = w.write(Path(tmp) / "NemoChonk-Nano.gguf")
+            out = Path(tmp) / "tok"
+            nemochonk_tokenizer.convert_gguf(gp, out)
+
+            # Verify server.py's loader path reads tokenizer.json and never falls back to qwen35
+            tcfg = json.loads((out / "tokenizer.json").read_text(encoding="utf-8"))
+            self.assertEqual(tcfg["pre"], "tekken-num3")
+            self.assertEqual(tcfg["special_ids"], {"bos": 1, "eos": 2})
+            vocab = json.loads((out / "vocab.json").read_text(encoding="utf-8"))
+            loaded_toks = [None] * len(vocab)
+            for t, i in vocab.items():
+                loaded_toks[i] = t
+            merges = (out / "merges.txt").read_text(encoding="utf-8").split("\n")
+            loaded_types = json.loads((out / "token_type.json").read_text(encoding="utf-8"))
+            tk = ST.Tokenizer(loaded_toks, merges, loaded_types, tcfg.get("pre") or "qwen35", tcfg.get("special_ids") or None)
+            self.assertEqual(tk.pre, "tekken-num3")
+            self.assertTrue(tk.ignore_merges)
+            self.assertEqual(tk.encode("abc", parse_special=False), [7])
+            self.assertEqual(tk.encode("12345", parse_special=False), [8, 9])
+
+            # Legacy pre-PR #48 dir (vocab.json without tokenizer.json) regenerates tokenizer.json on startup
+            legacy = Path(tmp) / "tok-legacy"
+            legacy.mkdir()
+            for fname in ("vocab.json", "merges.txt", "token_type.json"):
+                (legacy / fname).write_text((out / fname).read_text(encoding="utf-8"), encoding="utf-8")
+            self.assertFalse((legacy / "tokenizer.json").exists())
+            repaired = server._ensure_shape_tokenizer({"arch": "nemochonk", "args": ["--model", str(gp)]}, legacy)
+            self.assertTrue(repaired)
+            self.assertTrue((legacy / "tokenizer.json").is_file())
+            self.assertEqual(json.loads((legacy / "tokenizer.json").read_text(encoding="utf-8"))["pre"], "tekken-num3")
+
+            # Missing GGUF cannot repair a legacy dir and returns False instead of claiming success
+            unrepairable = Path(tmp) / "tok-missing-gguf"
+            unrepairable.mkdir()
+            (unrepairable / "vocab.json").write_text((out / "vocab.json").read_text(encoding="utf-8"), encoding="utf-8")
+            self.assertFalse(server._ensure_shape_tokenizer({"arch": "nemochonk", "args": ["--model", str(Path(tmp) / "missing.gguf")]}, unrepairable))
+
+
+if __name__ == "__main__":
+    unittest.main()

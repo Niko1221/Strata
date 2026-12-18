@@ -416,6 +416,11 @@ struct JsonValue {
     std::vector<JsonMember> o;
 
     const JsonValue* get(const char* key) const noexcept;
+    uint64_t as_u64(uint64_t def = 0) const noexcept {
+        if (type != Num) return def;
+        if (is_int) return i64 >= 0 ? static_cast<uint64_t>(i64) : def;
+        return (num >= 0.0 && num < 1.8e19) ? static_cast<uint64_t>(num) : def;
+    }
 };
 
 struct JsonMember {
@@ -839,14 +844,49 @@ bool validate_part_header_16k(
     return true;
 }
 
-const char* expected_arch_for_profile(uint16_t profile) noexcept {
-    switch (profile) {
-        case 0u:
-        case 1u: return "nemochonk_nano_v31";
-        case 3u: return "nemochonk_vision_v31";
-        case 4u: return "nemochonk_dmtp5_v31";
-        default: return "";
+// What a pack is, from header profile + manifest architecture. The real release packs use
+// the `nemochonk_mistral5_*` / `nemochonk_pixtral_*` tags; the synthetic CTest fixtures use the
+// older `nemochonk_*_v31` tags. The real DMTP5 pack is header profile 0 (not 4).
+enum class PackKind { Unknown, Core, Drafter, Vision };
+
+struct ArchRule {
+    uint16_t    profile;
+    const char* arch;
+    PackKind    kind;
+    bool        real;
+};
+
+constexpr ArchRule kArchRules[] = {
+    {0u, "nemochonk_mistral5_nano_95b_a7b",       PackKind::Core,    true},
+    {1u, "nemochonk_mistral5_nano_95b_a7b",       PackKind::Core,    true},
+    {0u, "nemochonk_mistral5_nano_95b_a7b_dmtp5", PackKind::Drafter, true},
+    {4u, "nemochonk_mistral5_nano_95b_a7b_dmtp5", PackKind::Drafter, true},
+    {3u, "nemochonk_pixtral_vision_30l",          PackKind::Vision,  true},
+    {0u, "nemochonk_nano_v31",                    PackKind::Core,    false},
+    {1u, "nemochonk_nano_v31",                    PackKind::Core,    false},
+    {3u, "nemochonk_vision_v31",                  PackKind::Vision,  false},
+    {4u, "nemochonk_dmtp5_v31",                   PackKind::Drafter, false},
+};
+
+const ArchRule* find_arch_rule(uint16_t profile, const std::string& arch) noexcept {
+    for (const auto& r : kArchRules) {
+        if (r.profile == profile && arch == r.arch) return &r;
     }
+    return nullptr;
+}
+
+std::string accepted_archs_for_profile(uint16_t profile) {
+    std::string out;
+    for (const auto& r : kArchRules) {
+        if (r.profile != profile) continue;
+        if (!out.empty()) out += "' or '";
+        out += r.arch;
+    }
+    return out;
+}
+
+uint64_t align_16k(uint64_t v) noexcept {
+    return ((v + kPageAlignBytes - 1ull) / kPageAlignBytes) * kPageAlignBytes;
 }
 
 const JsonValue* find_manifest_key(const JsonValue& root, const char* key) noexcept {
@@ -933,6 +973,21 @@ std::string PackAuditReport::to_json() const {
        << "\"section5_checked\":" << (section5_checked ? "true" : "false") << ","
        << "\"section5_ok\":" << (section5_ok ? "true" : "false") << ","
        << "\"section5_vectors_checked\":" << section5_vectors_checked << ","
+       << "\"section5_format\":\"" << json_escape(section5_format) << "\","
+       << "\"section5_version\":" << section5_version << ","
+       << "\"section5_records\":[";
+    for (size_t i = 0u; i < section5_records.size(); ++i) {
+        const auto& r = section5_records[i];
+        if (i > 0u) os << ",";
+        os << std::setprecision(9)
+           << "{\"code\":\"" << json_escape(r.code) << "\",\"code_id\":" << static_cast<unsigned>(r.code_id)
+           << ",\"n_elems\":" << r.n_elems << ",\"max_abs_err\":" << r.max_abs_err
+           << ",\"max_rel_err\":" << r.max_rel_err << ",\"has_dots\":" << (r.has_dots ? "true" : "false")
+           << ",\"dot_f32_ref\":" << r.dot_f32_ref << ",\"dot_f32_got\":" << r.dot_f32_got
+           << ",\"dot_fwht_ref\":" << r.dot_fwht_ref << ",\"dot_fwht_got\":" << r.dot_fwht_got
+           << ",\"ok\":" << (r.ok ? "true" : "false") << "}";
+    }
+    os << std::setprecision(3) << "],"
        << "\"sha256_verified_all\":" << (sha256_verified_all ? "true" : "false") << ","
        << "\"elapsed_ms\":" << elapsed_ms << ","
        << "\"codec_histogram\":{";
@@ -985,7 +1040,22 @@ std::string PackAuditReport::to_human_summary() const {
        << " GiB)\n"
        << "  Section 5 Check : "
        << (!section5_checked ? "SKIPPED (empty)" : (section5_ok ? "PASS" : "FAIL"))
-       << " (" << section5_vectors_checked << " vectors)\n"
+       << " (" << section5_vectors_checked << " vectors"
+       << (section5_format.empty() ? std::string() : (", " + section5_format + " v" + std::to_string(section5_version)))
+       << ")\n";
+    for (const auto& r : section5_records) {
+        char line[320];
+        if (r.has_dots) {
+            std::snprintf(line, sizeof(line),
+                          "    %-7s n=%u max_abs=%.3e max_rel=%.3e dot_f32 %.7f/%.7f dot_fwht128 %.7f/%.7f (got/stored)\n",
+                          r.code.c_str(), r.n_elems, r.max_abs_err, r.max_rel_err, r.dot_f32_got, r.dot_f32_ref,
+                          r.dot_fwht_got, r.dot_fwht_ref);
+        } else {
+            std::snprintf(line, sizeof(line), "    %-7s n=%u max_abs=%.3e\n", r.code.c_str(), r.n_elems, r.max_abs_err);
+        }
+        os << line;
+    }
+    os
        << "  SHA-256 Stream  : " << (sha256_verified_all ? "VERIFIED" : "SKIPPED (metadata mode)") << "\n"
        << "  Elapsed         : " << elapsed_ms << " ms\n";
     if (!codec_histogram.empty()) {
@@ -1148,7 +1218,6 @@ PackAuditReport NemoChonkPackVerifier::verify_file(
     }
 
     // Also verify Part 2..N Section 0 ZSTD manifests when present
-    const std::string expected_arch = expected_arch_for_profile(parts[0].hdr.profile);
     for (size_t pi = 1u; pi < parts.size(); ++pi) {
         const auto& s0 = parts[pi].hdr.sections[0];
         if (s0.byte_length == 0ull) {
@@ -1171,10 +1240,11 @@ PackAuditReport NemoChonkPackVerifier::verify_file(
                 return finish();
             }
             std::string part_arch;
-            if (!extract_manifest_arch(jroot, part_arch) || part_arch != expected_arch) {
+            if (!extract_manifest_arch(jroot, part_arch) ||
+                find_arch_rule(parts[0].hdr.profile, part_arch) == nullptr) {
                 report.errors.push_back(
                     "Part " + std::to_string(pi + 1u) + " Section 0 arch mismatch (got '" +
-                    part_arch + "', expected '" + expected_arch + "')");
+                    part_arch + "', expected '" + accepted_archs_for_profile(parts[0].hdr.profile) + "')");
             }
         } catch (const std::exception& ex) {
             report.errors.push_back("Part " + std::to_string(pi + 1u) + " " + ex.what());
@@ -1203,28 +1273,63 @@ PackAuditReport NemoChonkPackVerifier::verify_file(
     }
 
     std::string manifest_arch;
+    const ArchRule* rule = nullptr;
     if (!extract_manifest_arch(manifest_root, manifest_arch)) {
-        report.errors.push_back("Section 0 manifest missing required 'arch' field");
+        report.errors.push_back("Section 0 manifest missing required 'architecture' / 'arch' field");
     } else {
         report.arch = manifest_arch;
-        if (manifest_arch != expected_arch) {
+        rule = find_arch_rule(report.profile, manifest_arch);
+        if (rule == nullptr) {
             report.errors.push_back(
                 "Architecture mismatch for profile " + std::to_string(report.profile) +
                 " (" + report.profile_name + "): got '" + manifest_arch +
-                "', expected '" + expected_arch + "'");
+                "', expected '" + accepted_archs_for_profile(report.profile) + "'");
+        }
+    }
+    const PackKind kind      = rule ? rule->kind : PackKind::Unknown;
+    const bool     real_pack = rule != nullptr && rule->real;
+    if (real_pack) {
+        const JsonValue* fv = manifest_root.get("format_version");
+        if (!fv || fv->type != JsonValue::Str) {
+            report.errors.push_back("Real pack manifest missing 'format_version'");
+        } else if (fv->s != "strata_v3.1_c1.2") {
+            report.warnings.push_back("Manifest format_version '" + fv->s + "' (this verifier knows strata_v3.1_c1.2)");
+        }
+        // Manifest profile, when given, must agree with the header profile.
+        if (const JsonValue* pv = manifest_root.get("profile")) {
+            const bool says_vision = pv->type == JsonValue::Str && pv->s.find("VISION") != std::string::npos;
+            const bool mismatch =
+                (pv->type == JsonValue::Num && pv->as_u64() != report.profile) ||
+                (pv->type == JsonValue::Str && says_vision != (report.profile == 3u));
+            if (mismatch) {
+                report.errors.push_back("Manifest profile does not match header profile " +
+                                        std::to_string(report.profile));
+            }
         }
     }
 
-    // vocab_size sanity (> 0; supports 131,072, 262,144, and synthetic fixtures)
+    // vocab_size: the `vocab_size` key (fixtures) or, on real packs, tok_embeddings / output rows.
     const JsonValue* vocab_v = find_manifest_key(manifest_root, "vocab_size");
+    const TrunkTensorMeta* emb_m = reader.find_trunk_tensor("tok_embeddings.weight");
+    const TrunkTensorMeta* out_m = reader.find_trunk_tensor("output.weight");
     if (vocab_v != nullptr) {
         if (vocab_v->type != JsonValue::Num || !vocab_v->is_int || vocab_v->i64 <= 0 || vocab_v->i64 > 16777216) {
             report.errors.push_back("Invalid manifest vocab_size (must be integer in 1..16777216)");
         } else {
             report.vocab_size = static_cast<uint32_t>(vocab_v->i64);
         }
-    } else if (report.profile == 0u || report.profile == 1u) {
-        report.errors.push_back("Core pack manifest missing required 'vocab_size'");
+    } else if (kind == PackKind::Core && (emb_m || out_m)) {
+        const uint64_t ve = (emb_m && emb_m->shape.size() == 2u) ? emb_m->shape[0] : 0ull;
+        const uint64_t vo = (out_m && out_m->shape.size() == 2u) ? out_m->shape[0] : 0ull;
+        if ((emb_m && ve == 0u) || (out_m && vo == 0u) || (ve != 0u && vo != 0u && ve != vo) ||
+            std::max(ve, vo) > 16777216ull) {
+            report.errors.push_back("Vocab from tok_embeddings / output.weight rows is inconsistent (" +
+                                    std::to_string(ve) + " / " + std::to_string(vo) + ")");
+        } else {
+            report.vocab_size = static_cast<uint32_t>(std::max(ve, vo));
+        }
+    } else if (kind == PackKind::Core) {
+        report.errors.push_back("Core pack manifest has neither 'vocab_size' nor tok_embeddings / output.weight");
     } else if (report.profile == 4u) {
         const JsonValue* sv = find_manifest_key(manifest_root, "screen_vocab_size");
         if (!sv) {
@@ -1263,9 +1368,58 @@ PackAuditReport NemoChonkPackVerifier::verify_file(
         }
     }
 
+    // Byte length must match shape x codec; offsets 256 B aligned; no two tensors overlap.
+    // (Only for codecs with a fixed size law; unknown format strings are reported.)
+    auto check_layout = [&](const char* what, const std::string& name, uint64_t off, uint64_t bytes,
+                            uint32_t rows, uint32_t cols, uint8_t code) -> bool {
+        if (code == CODEC_NONE) {
+            report.errors.push_back(std::string(what) + " '" + name + "' has an unknown format / dtype");
+            return false;
+        }
+        const uint64_t n = static_cast<uint64_t>(rows) * cols;
+        const bool sb_codec = code != CODEC_MXFP4 && code < CODEC_BF16;
+        if (n == 0u || (sb_codec && (n % kSuperblockWeights) != 0u) ||
+            (code == CODEC_MXFP4 && (cols % kMxfp4BlockWeights) != 0u)) {
+            report.errors.push_back(std::string(what) + " '" + name + "' shape does not fit codec " + codec_name(code));
+            return false;
+        }
+        const uint64_t want = encoded_matrix_bytes(rows, cols, code);
+        if (bytes != want) {
+            report.errors.push_back(std::string(what) + " '" + name + "' bytes=" + std::to_string(bytes) +
+                                    " != " + std::to_string(want) + " for shape [" + std::to_string(rows) +
+                                    ", " + std::to_string(cols) + "] " + codec_name(code));
+            return false;
+        }
+        if ((off % kTensorAlignBytes) != 0u) {
+            report.errors.push_back(std::string(what) + " '" + name + "' offset " + std::to_string(off) +
+                                    " is not 256 B aligned");
+            return false;
+        }
+        return true;
+    };
+    if (real_pack) {
+        struct Span { uint64_t off, end; const std::string* name; };
+        std::vector<Span> spans;
+        for (const auto& t : reader.trunk_tensors()) {
+            if (!check_layout("Trunk tensor", t.name, t.offset, t.bytes, t.rows, t.cols, t.code_id)) break;
+            spans.push_back(Span{t.offset, t.offset + t.bytes, &t.name});
+        }
+        std::sort(spans.begin(), spans.end(), [](const Span& a, const Span& b) { return a.off < b.off; });
+        for (size_t i = 1u; i < spans.size(); ++i) {
+            if (spans[i].off < spans[i - 1u].end) {
+                report.errors.push_back("Trunk tensors '" + *spans[i - 1u].name + "' and '" + *spans[i].name + "' overlap");
+                break;
+            }
+        }
+        for (const auto& b : reader.section2_blobs()) {
+            if (!check_layout("Section 2 blob", b.name, b.offset, b.bytes, b.rows, b.cols, b.code_id)) break;
+        }
+    }
+
     // 5. Profile-Specific Deep Validation
-    if (report.profile == 0u || report.profile == 1u) {
-        // Core pack (`TieredCore` / `UnifiedCore`)
+    if (kind == PackKind::Core || (kind == PackKind::Drafter && real_pack)) {
+        // Core pack (`TieredCore` / `UnifiedCore`), and the real DMTP5 pack, which carries one
+        // 512-expert MoE layer (`mtp_layers.0`) in the same Section 3/4 layout.
         if (sec1_len == 0ull) {
             report.errors.push_back("Core pack missing non-empty Section 1 trunk arena");
         }
@@ -1329,11 +1483,33 @@ PackAuditReport NemoChonkPackVerifier::verify_file(
                     break;
                 }
 
-                const float p_hit = e.empirical_p_hit();
-                if (!std::isfinite(p_hit) || p_hit < 0.0f || p_hit > 1.0f) {
+                if (reader.expert_aux_is_byte_lengths()) {
+                    // Real packs: aux0 = w1 bytes (== w2_offset), aux1 = w2 bytes; slab = w1 | w2,
+                    // padded to 16 KiB. w1 is [expert_hidden, latent], w2 is [latent, expert_hidden].
+                    const uint64_t w1_b = encoded_matrix_bytes(cfg.expert_hidden_dim, cfg.latent_dim, e.w1_code_id);
+                    const uint64_t w2_b = encoded_matrix_bytes(cfg.latent_dim, cfg.expert_hidden_dim, e.w2_code_id);
+                    if (e.aux0 != w1_b || e.aux1 != w2_b ||
+                        e.body_bytes != align_16k(static_cast<uint64_t>(e.w2_offset) + e.aux1)) {
+                        report.errors.push_back(
+                            "Expert entry " + std::to_string(i) + " (" + codec_name(e.w1_code_id) + ", " +
+                            codec_name(e.w2_code_id) + ") w1/w2 bytes " + std::to_string(e.aux0) + "/" +
+                            std::to_string(e.aux1) + " body " + std::to_string(e.body_bytes) +
+                            " do not match codec sizes " + std::to_string(w1_b) + "/" + std::to_string(w2_b));
+                        break;
+                    }
+                } else {
+                    const float p_hit = e.empirical_p_hit();
+                    if (!std::isfinite(p_hit) || p_hit < 0.0f || p_hit > 1.0f) {
+                        report.errors.push_back(
+                            "Expert entry " + std::to_string(i) + " has invalid STRP aux1 p_hit=" +
+                            std::to_string(p_hit) + " (expected in [0, 1])");
+                        break;
+                    }
+                }
+                if (real_pack && e.expert_id != (i % cfg.n_experts)) {
                     report.errors.push_back(
-                        "Expert entry " + std::to_string(i) + " has invalid STRP aux1 p_hit=" +
-                        std::to_string(p_hit) + " (expected in [0, 1])");
+                        "Expert entry " + std::to_string(i) + " has expert_id=" + std::to_string(e.expert_id) +
+                        " (expected entry index moe_slot * n_experts + expert_id)");
                     break;
                 }
 
@@ -1436,8 +1612,103 @@ PackAuditReport NemoChonkPackVerifier::verify_file(
                 }
             }
         }
+
+        // Real packs: the manifest's own expert codec counts must match the directory.
+        if (real_pack) {
+            const JsonValue* rco = manifest_root.get("rco_summary");
+            const JsonValue* cc  = rco ? rco->get("codec_counts") : nullptr;
+            if (cc && cc->type == JsonValue::Obj) {
+                for (const auto& kv : cc->o) {
+                    const auto it = report.codec_histogram.find(kv.key);
+                    const uint64_t have = (it == report.codec_histogram.end()) ? 0ull : it->second;
+                    if (have != kv.val.as_u64(UINT64_MAX)) {
+                        report.errors.push_back("rco_summary.codec_counts[" + kv.key + "]=" +
+                                                std::to_string(kv.val.as_u64(0)) + " but the directory has " +
+                                                std::to_string(have));
+                    }
+                }
+            }
+            if (const JsonValue* tre = manifest_root.get("total_routed_experts")) {
+                if (tre->as_u64(0) != reader.experts().size()) {
+                    report.errors.push_back("total_routed_experts=" + std::to_string(tre->as_u64(0)) +
+                                            " but the directory has " + std::to_string(reader.experts().size()));
+                }
+            }
+        }
+
+        // Real DMTP5 pack: MTP block tensors + adapter, hot MXFP4 / cold S2_E8P split, prior.
+        if (kind == PackKind::Drafter && real_pack) {
+            static constexpr const char* kReq[] = {
+                "mtp_norm_e.weight", "mtp_norm_h.weight", "mtp_linear.weight", "mtp_norm.weight",
+                "mtp_layers.0.attention.wq.weight", "mtp_layers.0.attention.wk.weight",
+                "mtp_layers.0.attention.wv.weight", "mtp_layers.0.attention.wo.weight",
+                "mtp_layers.0.gate.weight", "mtp_layers.0.router_biases",
+                "mtp_layers.0.shared_experts.w1.weight", "mtp_layers.0.shared_experts.w2.weight",
+                "dmtp5.slot_pos_emb", "dmtp5.lora_A", "dmtp5.lora_B", "dmtp5.W_tree",
+                "dmtp5.conf_head.weight", "dmtp5.conf_head.bias", "sq.e8p_tables",
+            };
+            for (const char* nm : kReq) {
+                if (!reader.find_trunk_tensor(nm)) {
+                    report.errors.push_back(std::string("DMTP5 pack missing trunk tensor '") + nm + "'");
+                }
+            }
+            auto key_u64 = [&](const char* k) -> uint64_t {
+                const JsonValue* v = manifest_root.get(k);
+                return v ? v->as_u64(UINT64_MAX) : UINT64_MAX;
+            };
+            const uint64_t hot = key_u64("hot_mxfp4_experts");
+            const uint64_t cold = key_u64("cold_s2_e8p_experts");
+            const JsonValue* hot_ids = manifest_root.get("hot_expert_ids");
+            const auto& exps = reader.experts();
+            if (hot == UINT64_MAX || cold == UINT64_MAX || !hot_ids || hot_ids->type != JsonValue::Arr ||
+                hot + cold != exps.size() || hot_ids->a.size() != hot) {
+                report.errors.push_back("DMTP5 manifest hot/cold expert counts do not add up to the directory (" +
+                                        std::to_string(exps.size()) + " entries)");
+            } else {
+                std::vector<uint8_t> is_hot(exps.size(), 0u);
+                for (const auto& v : hot_ids->a) {
+                    const uint64_t id = v.as_u64(UINT64_MAX);
+                    if (id < is_hot.size()) is_hot[id] = 1u;
+                }
+                for (size_t i = 0u; i < exps.size(); ++i) {
+                    const uint8_t want = is_hot[exps[i].expert_id] ? CODEC_MXFP4 : CODEC_S2_E8P;
+                    if (exps[i].w1_code_id != want || exps[i].w2_code_id != want) {
+                        report.errors.push_back("DMTP5 expert " + std::to_string(exps[i].expert_id) +
+                                                " codec does not match its hot/cold class");
+                        break;
+                    }
+                }
+            }
+            // Section 2 is a bare float32[n_experts] MTP routing prior (sums to 1).
+            const auto& prior = reader.expert_p_hit();
+            double sum = 0.0;
+            bool   bad = prior.size() != exps.size();
+            for (float p : prior) {
+                if (!std::isfinite(p) || p < 0.0f || p > 1.0f) bad = true;
+                sum += p;
+            }
+            if (bad || std::fabs(sum - 1.0) > 1e-3) {
+                report.errors.push_back("DMTP5 Section 2 routing prior is not a float32[" +
+                                        std::to_string(exps.size()) + "] distribution (sum=" +
+                                        std::to_string(sum) + ")");
+            }
+        }
     } else if (report.profile == 3u) {
-        // VisionShard (`nemochonk_vision_v31`)
+        // VisionShard (`nemochonk_vision_v31` fixtures, `nemochonk_pixtral_vision_30l` real)
+        if (real_pack) {
+            const JsonValue* nl = manifest_root.get("num_hidden_layers");
+            std::vector<uint32_t> lids;
+            const std::string pre = "vision_encoder.transformer.layers.";
+            for (const auto& t : reader.trunk_tensors()) {
+                if (t.name.rfind(pre, 0) != 0) continue;
+                const uint32_t lid = static_cast<uint32_t>(std::strtoul(t.name.c_str() + pre.size(), nullptr, 10));
+                if (std::find(lids.begin(), lids.end(), lid) == lids.end()) lids.push_back(lid);
+            }
+            if (!nl || nl->as_u64(0) != lids.size()) {
+                report.errors.push_back("Vision num_hidden_layers=" + std::to_string(nl ? nl->as_u64(0) : 0ull) +
+                                        " but Section 1 holds " + std::to_string(lids.size()) + " encoder layers");
+            }
+        }
         if (sec1_len == 0ull) {
             report.errors.push_back("VisionShard missing non-empty Section 1 payload");
         } else {
@@ -1556,16 +1827,14 @@ PackAuditReport NemoChonkPackVerifier::verify_file(
                 }
             }
         }
-        std::vector<uint8_t> s5_hdr_buf(sizeof(Section5SelfCheckHeader));
         std::string s5_err;
-        if (reader.read_section(5u, s5_hdr_buf, s5_err) && s5_hdr_buf.size() >= sizeof(Section5SelfCheckHeader)) {
-            Section5SelfCheckHeader sh{};
-            std::memcpy(&sh, s5_hdr_buf.data(), sizeof(sh));
-            if (std::memcmp(sh.magic, kSelfCheckMagic, sizeof(kSelfCheckMagic)) == 0) {
-                report.section5_vectors_checked = sh.num_records;
-            }
-        }
-        if (!reader.verify_section5_selfcheck(s5_err, opts.selfcheck_tol)) {
+        Section5CheckReport s5rep{};
+        const bool s5_ok = reader.verify_section5_selfcheck(s5_err, opts.selfcheck_tol, &s5rep);
+        report.section5_format          = s5rep.format;
+        report.section5_version         = s5rep.version;
+        report.section5_records         = s5rep.records;
+        report.section5_vectors_checked = s5rep.records.size();
+        if (!s5_ok) {
             report.section5_ok = false;
             report.errors.push_back(s5_err);
         } else {

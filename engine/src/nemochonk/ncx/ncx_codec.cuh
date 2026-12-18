@@ -1,0 +1,139 @@
+// ncx_codec.cuh - device-side decoders for the .strata v3.1 weight codecs (S2_E8P, S3_K, S4_K, S6_K, S8_K, MXFP4).
+// Layout follows 02_BINARY_CONTAINER_AND_CODEC_WIRE_SPEC.md and is checked against the pack's Section 5
+// golden vectors (ncx s5check).
+#pragma once
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <cstdint>
+
+namespace ncx {
+
+enum : int { DC_S3 = 3, DC_S4 = 4, DC_S6 = 6, DC_E8P = 7, DC_S8 = 8, DC_MX = 9 };
+
+__device__ __constant__ float kE2M1[16] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f,
+                                           -0.f, -0.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
+
+// E2M1 nibble -> value without a data-dependent constant-memory lookup (that serialises across a warp)
+__device__ __forceinline__ float e2m1_val(uint32_t nib) {
+    const uint32_t e = (nib >> 1) & 3u, m = nib & 1u;
+    // e == 0: 0.5*m (subnormal), else (1 + 0.5 m) * 2^(e-1)
+    const float mag = e ? (1.0f + 0.5f * (float)m) * (float)(1u << (e - 1u)) : 0.5f * (float)m;
+    return (nib & 8u) ? -mag : mag;
+}
+
+__host__ __device__ __forceinline__ int sb_bytes(int code) {
+    switch (code) {
+        case DC_E8P: return 70;
+        case DC_S3: return 102;
+        case DC_S4: return 134;
+        case 5: return 166;
+        case DC_S6: return 198;
+        case DC_S8: return 262;
+        default: return 0;
+    }
+}
+
+__device__ __forceinline__ float ld_half_le(const uint8_t* p) {
+    uint16_t u = (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+    return __half2float(__ushort_as_half(u));
+}
+
+// weight t (0..255) of one 256-weight superblock
+__device__ __forceinline__ float sb_dec(int code, const uint8_t* sb, int t, const uint8_t* e8p) {
+    const float D = ld_half_le(sb);
+    const float eff = D * ((float)sb[2 + (t >> 6)] * (1.0f / 255.0f));
+    switch (code) {
+        case DC_S8: return eff * (float)(int8_t)sb[6 + t];
+        case DC_S6: {
+            const int q = ((sb[6 + (t >> 1)] >> (4 * (t & 1))) & 0xF) | (((sb[134 + (t >> 2)] >> (2 * (t & 3))) & 3) << 4);
+            return eff * ((float)q - 31.5f);
+        }
+        case DC_S4: {
+            const int q = (sb[6 + (t >> 1)] >> (4 * (t & 1))) & 0xF;
+            return eff * ((float)q - 7.5f);
+        }
+        case DC_S3: {
+            const int q = ((sb[6 + (t >> 2)] >> (2 * (t & 3))) & 3) | (((sb[70 + (t >> 3)] >> (t & 7)) & 1) << 2);
+            return eff * ((float)q - 3.5f);
+        }
+        case DC_E8P: {
+            const int b = t >> 3, k = t & 7;
+            const uint8_t idx = sb[6 + 2 * b], sg = sb[7 + 2 * b];
+            const float mag = (float)e8p[idx * 8 + k];
+            if (mag == 0.f) return 0.f;
+            return eff * (((sg >> k) & 1) ? -mag : mag);
+        }
+        default: return 0.f;
+    }
+}
+
+// element (row, col) of a [rows, cols] matrix in `code` (base = start of the matrix bytes)
+__device__ __forceinline__ float mat_dec(int code, const uint8_t* base, int rows, int cols, int row, int col,
+                                         const uint8_t* e8p) {
+    if (code == DC_MX) {
+        const uint8_t* w = base;
+        const uint8_t* s = base + (size_t)rows * (cols >> 1);
+        const uint8_t byte = w[(size_t)row * (cols >> 1) + (col >> 1)];
+        const int nib = (col & 1) ? (byte >> 4) : (byte & 15);
+        const int e = s[(size_t)row * (cols >> 5) + (col >> 5)];
+        return kE2M1[nib] * ldexpf(1.0f, e - 127);
+    }
+    const size_t el = (size_t)row * (size_t)cols + (size_t)col;
+    const uint8_t* sb = base + (el >> 8) * (size_t)sb_bytes(code);
+    return sb_dec(code, sb, (int)(el & 255), e8p);
+}
+
+// Warp-cooperative dot of one 256-weight superblock slice of a matrix row with x[0..255] (smem/global float, indexed
+// from the slice start): lane l owns weights 8l..8l+7, so every code reads a few contiguous bytes per lane.
+//   rowbase: SK codes -> start of the row's superblocks; MXFP4 -> (base, rows, K) are used instead
+__device__ __forceinline__ float lane_dot_sb(int code, const uint8_t* base, int rows, int K, int row, int sbi, const float* xs, int lane,
+                                             const uint8_t* e8p) {
+    const float4 xa = *reinterpret_cast<const float4*>(xs + lane * 8);
+    const float4 xb = *reinterpret_cast<const float4*>(xs + lane * 8 + 4);
+    const float xv[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+    float acc = 0.f;
+    if (code == DC_MX) {
+        const uint8_t* p0 = base + (size_t)row * (K >> 1) + (size_t)sbi * 128;
+        const uint8_t* sc = base + (size_t)rows * (K >> 1) + (size_t)row * (K >> 5) + (size_t)sbi * 8;
+        const uint32_t nb = *reinterpret_cast<const uint32_t*>(p0 + lane * 4);
+        const float m = ldexpf(1.0f, (int)sc[lane >> 2] - 127);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t byte = (nb >> (8 * j)) & 0xFFu;
+            acc = fmaf(e2m1_val(byte & 15), xv[2 * j], acc);
+            acc = fmaf(e2m1_val(byte >> 4), xv[2 * j + 1], acc);
+        }
+        return acc * m;
+    }
+    const uint8_t* sb = base + ((size_t)row * (K >> 8) + (size_t)sbi) * (size_t)sb_bytes(code);
+    const float eff = ld_half_le(sb) * ((float)sb[2 + (lane >> 3)] * (1.0f / 255.0f));
+    if (code == DC_E8P) {
+        const uint16_t v = *reinterpret_cast<const uint16_t*>(sb + 6 + 2 * lane);
+        const uint2 tv = *reinterpret_cast<const uint2*>(e8p + (v & 255u) * 8);
+        const uint32_t sg = v >> 8;
+        const uint32_t mw[2] = {tv.x, tv.y};
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float mag = (float)((mw[k >> 2] >> (8 * (k & 3))) & 0xFFu);
+            acc = fmaf(((sg >> k) & 1u) ? -mag : mag, xv[k], acc);
+        }
+        return acc * eff;
+    }
+    if (code == DC_S3) {
+        const uint16_t lo = *reinterpret_cast<const uint16_t*>(sb + 6 + 2 * lane);
+        const uint32_t hi = sb[70 + lane];
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const uint32_t q = ((lo >> (2 * k)) & 3u) | (((hi >> k) & 1u) << 2);
+            acc = fmaf((float)q - 3.5f, xv[k], acc);
+        }
+        return acc * eff;
+    }
+    // generic fallback (other codes): per element
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) acc = fmaf(sb_dec(code, sb, lane * 8 + k, e8p), xv[k], acc);
+    return acc;
+}
+
+}  // namespace ncx

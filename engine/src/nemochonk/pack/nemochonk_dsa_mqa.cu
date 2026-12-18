@@ -17,6 +17,8 @@
 #include "../../include/strata/nemochonk/nemochonk_kernels.hpp"
 #endif
 
+#include "nemochonk_cuda_stage.cuh"
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -317,6 +319,9 @@ void dsa_lightning_select_topk(
     const CodecOps*       codec_ops
 ) {
     ws.ensure(M, cfg);
+#if (defined(__CUDACC__) || defined(__HIPCC__)) && !defined(NEMOCHONK_SIM_GPU)
+    const auto native_st = stream.native_handle();
+#endif
     stream.enqueue([=, &cfg, &params, &ws]() {
         const uint32_t dim       = cfg.dim;
         const uint32_t idx_heads = cfg.dsa_idx_heads;
@@ -384,7 +389,37 @@ void dsa_lightning_select_topk(
             // 16-token FP8 min/max bounding envelope upper bound per block
             std::vector<BlockUb> block_ubs;
             block_ubs.reserve(num_blocks);
-            for (uint32_t b = 0u; b < num_blocks; ++b) {
+            bool ubs_on_device = false;
+#if (defined(__CUDACC__) || defined(__HIPCC__)) && !defined(NEMOCHONK_SIM_GPU)
+            // Real device envelope upper bounds (`dsa_indexer_block_ub_kernel`, one thread
+            // per 16-token block). The kernel accumulates all of `idx_dim` in one pass; the
+            // host split-D path (kv_len > 32,768) differs only in fp32 summation order,
+            // and the bound is used solely for pruning (with a 1e-4 slack).
+            {
+                std::vector<uint8_t> env(static_cast<size_t>(num_blocks) * 2u * idx_dim);
+                for (uint32_t b = 0u; b < num_blocks; ++b) {
+                    const DsaKvPage& pg = cache.pages[b];
+                    std::memcpy(env.data() + static_cast<size_t>(b) * 2u * idx_dim, pg.ik_env_min.data(), idx_dim);
+                    std::memcpy(env.data() + (static_cast<size_t>(b) * 2u + 1u) * idx_dim, pg.ik_env_max.data(), idx_dim);
+                }
+                std::vector<float> ub_dev(num_blocks, 0.0f);
+                devstage::Stager sg(native_st);
+                const float*   d_q   = sg.in(q_idx_m, static_cast<size_t>(idx_heads) * idx_dim);
+                const float*   d_w   = sg.in(w_idx_m, idx_heads);
+                const uint8_t* d_env = sg.in(env.data(), env.size());
+                float*         d_ub  = sg.out(ub_dev.data(), ub_dev.size());
+                if (sg.ok()) {
+                    dev::dsa_indexer_block_ub_kernel<<<(num_blocks + 127u) / 128u, 128u, 0, native_st>>>(
+                        d_q, d_w, d_env, d_ub, num_blocks, idx_heads, idx_dim);
+                }
+                ubs_on_device = sg.finish("dsa_indexer_block_ub_kernel");
+                gpu::note_device_launch(ubs_on_device);
+                if (ubs_on_device) {
+                    for (uint32_t b = 0u; b < num_blocks; ++b) block_ubs.push_back(BlockUb{b, ub_dev[b]});
+                }
+            }
+#endif
+            for (uint32_t b = 0u; b < num_blocks && !ubs_on_device; ++b) {
                 const DsaKvPage& pg = cache.pages[b];
                 float ub = 0.0f;
                 for (uint32_t h = 0u; h < idx_heads; ++h) {

@@ -74,8 +74,8 @@ STRATA_NC_HD void dequantize_mxfp4_planar(
             float*         ob = o_row + b * kMxfp4BlockWeights;
             for (size_t j = 0; j < 16u; ++j) {
                 const uint8_t byte_v = wb[j];
-                ob[2u * j + 0u] = spec_detail::kMxfp4E2m1Lut[byte_v & 0x0Fu] * sc;
-                ob[2u * j + 1u] = spec_detail::kMxfp4E2m1Lut[(byte_v >> 4) & 0x0Fu] * sc;
+                ob[2u * j + 0u] = mxfp4_nib_e2m1_f32(byte_v & 0x0Fu) * sc;
+                ob[2u * j + 1u] = mxfp4_nib_e2m1_f32((byte_v >> 4) & 0x0Fu) * sc;
             }
         }
     }
@@ -118,7 +118,7 @@ STRATA_NC_HD void quantize_fp32_to_mxfp4_planar(
                 const uint8_t sgn = (x[i] < 0.0f) ? 0x08u : 0x00u;
                 const uint8_t nib = static_cast<uint8_t>(mag | sgn);
                 cand_nib[i] = nib;
-                const float diff = x[i] - spec_detail::kMxfp4E2m1Lut[nib] * sc;
+                const float diff = x[i] - mxfp4_nib_e2m1_f32(nib) * sc;
                 err += diff * diff;
             }
             if (err < best_err) {
@@ -150,8 +150,8 @@ STRATA_NC_HD float mxfp4_row_dot_fp32(
         float blk_dot = 0.0f;
         for (size_t j = 0; j < 16u; ++j) {
             const uint8_t byte_v = wb[j];
-            const int8_t q0 = spec_detail::kMxfp4DoubledInt8Lut[byte_v & 0x0Fu];
-            const int8_t q1 = spec_detail::kMxfp4DoubledInt8Lut[(byte_v >> 4) & 0x0Fu];
+            const int8_t q0 = mxfp4_nib_doubled_i8(byte_v & 0x0Fu);
+            const int8_t q1 = mxfp4_nib_doubled_i8((byte_v >> 4) & 0x0Fu);
             blk_dot += static_cast<float>(q0) * hb[2u * j + 0u]
                      + static_cast<float>(q1) * hb[2u * j + 1u];
         }

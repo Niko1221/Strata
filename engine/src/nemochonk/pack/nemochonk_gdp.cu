@@ -18,6 +18,8 @@
 #include "../../include/strata/nemochonk/nemochonk_kernels.hpp"
 #endif
 
+#include "nemochonk_cuda_stage.cuh"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -149,6 +151,50 @@ __global__ void gdp_p3_row_tile_kernel(
 }
 
 } // namespace dev
+
+namespace {
+
+inline bool gdp_p3_device_shape_ok(uint32_t Dk, uint32_t Dv) noexcept {
+    // One CTA per (head, 8-row V slice) with Dk lanes: full warps only, and at most 4
+    // warps because `sm_reduce` holds 4 partials per row.
+    return Dv % 8u == 0u && Dk % 32u == 0u && Dk >= 32u && Dk <= 128u;
+}
+
+// Real device GDP P=3 scan on host or device buffers. `s_init` may equal `s_final`
+// (in-place single-step update): every CTA reads its own state slice into registers
+// before writing the same slice back, so one shared device buffer is safe.
+// Returns false if the shape is not supported or CUDA failed (host path then runs).
+bool gdp_p3_device_scan(
+    devstage::stream_t st,
+    const float* q_seq, const float* k_seq, const float* v_seq,
+    const float* beta_seq, const float* decay_seq,
+    const float* s_init, float* out_seq, float* s_final,
+    uint32_t T, uint32_t H, uint32_t Dk, uint32_t Dv, uint32_t P
+) {
+    if (T == 0u || H == 0u || !gdp_p3_device_shape_ok(Dk, Dv)) return false;
+    devstage::Stager sg(st);
+    const size_t state_n = static_cast<size_t>(H) * Dv * Dk;
+    const float* d_q  = sg.in(q_seq, static_cast<size_t>(T) * H * Dk);
+    const float* d_k  = sg.in(k_seq, static_cast<size_t>(T) * H * P * Dk);
+    const float* d_v  = sg.in(v_seq, static_cast<size_t>(T) * H * P * Dv);
+    const float* d_b  = sg.in(beta_seq, static_cast<size_t>(T) * H * P);
+    const float* d_dc = sg.in(decay_seq, static_cast<size_t>(T) * H);
+    const float* d_s0 = sg.in(s_init, state_n);
+    float*       d_o  = sg.out(out_seq, static_cast<size_t>(T) * H * Dv);
+    float*       d_s1 = sg.out(s_final, state_n);
+    if (sg.ok()) {
+        const dim3 grid(H, Dv / 8u);
+        const dim3 block(Dk);
+        dev::gdp_p3_row_tile_kernel<8u><<<grid, block, 0, st>>>(
+            d_q, d_k, d_v, d_b, d_dc, d_s0, d_o, d_s1, T, H, Dk, Dv, P
+        );
+    }
+    const bool ok = sg.finish("gdp_p3_row_tile_kernel");
+    gpu::note_device_launch(ok);
+    return ok;
+}
+
+} // namespace
 #endif
 
 namespace {
@@ -642,7 +688,10 @@ void gdp_p3_forward(
         gdp_p3_chunk64_wy_forward(stream, q_seq, k_seq, v_seq, beta_seq, decay_seq, s_init, out_seq, s_final, T, H, Dk, Dv, P);
         return;
     }
-    stream.enqueue([=, &stream]() {
+#if (defined(__CUDACC__) || defined(__HIPCC__)) && !defined(NEMOCHONK_SIM_GPU)
+    const auto native_st = stream.native_handle();
+#endif
+    stream.enqueue([=]() {
         if (T == 0u) {
             if (s_final != s_init) {
                 std::copy_n(s_init, static_cast<size_t>(H) * Dv * Dk, s_final);
@@ -650,14 +699,12 @@ void gdp_p3_forward(
             return;
         }
 #if (defined(__CUDACC__) || defined(__HIPCC__)) && !defined(NEMOCHONK_SIM_GPU)
-        if (Dv % 8u == 0u && Dk <= 256u) {
-            const dim3 grid(H, Dv / 8u);
-            const dim3 block(Dk);
-            dev::gdp_p3_row_tile_kernel<8u><<<grid, block, 0, stream.native_handle()>>>(
-                q_seq, k_seq, v_seq, beta_seq, decay_seq, s_init, out_seq, s_final, T, H, Dk, Dv, P
-            );
+        if (gdp_p3_device_scan(native_st, q_seq, k_seq, v_seq, beta_seq, decay_seq,
+                               s_init, out_seq, s_final, T, H, Dk, Dv, P)) {
             return;
         }
+        // fall through to the host scan (shape not supported, or CUDA failure counted
+        // in gpu::device_fallbacks())
 #endif
         // Row-decoupled `[8, 128]` register-tile scan (or smaller `Dv` tile on compact fixtures)
         const uint32_t tile_v = (Dv >= 8u && (Dv % 8u == 0u)) ? 8u : Dv;
@@ -809,6 +856,9 @@ void gdp_sublayer_forward(
     // bit-for-bit identical to single-slot sequential decode.
     gdp_fused_in_proj(compute_stream, cfg, params, x_mix, ws.proj.data(), M, active_mask, e8p_table, codec_ops);
 
+#if (defined(__CUDACC__) || defined(__HIPCC__)) && !defined(NEMOCHONK_SIM_GPU)
+    const auto native_st = compute_stream.native_handle();
+#endif
     compute_stream.enqueue([=, &cfg, &params, &ws]() {
         const uint32_t q_dim     = cfg.gdp_q_dim();
         const uint32_t k_dim     = cfg.gdp_k_dim();
@@ -873,6 +923,15 @@ void gdp_sublayer_forward(
             }
 
             // Single-step row-decoupled `[8, 128]` GDP P=3 update in `st->s_pending`
+#if (defined(__CUDACC__) || defined(__HIPCC__)) && !defined(NEMOCHONK_SIM_GPU)
+            // Same device kernel as the single-slot path (T = 1, in place), so a slot
+            // decoded alone and the same slot inside a C1..C8 window stay bit-identical.
+            if (gdp_p3_device_scan(native_st, qr, kr, vr, br, dr,
+                                   st->s_pending.data(), orow, st->s_pending.data(),
+                                   1u, H, Dk, Dv, P)) {
+                continue;
+            }
+#endif
             const uint32_t tile_v = (Dv >= 8u && (Dv % 8u == 0u)) ? 8u : Dv;
             for (uint32_t h = 0u; h < H; ++h) {
                 float* sh = st->s_pending.data() + static_cast<size_t>(h) * Dv * Dk;

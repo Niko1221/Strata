@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 pub const MAX_HEADER_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_METADATA_KEYS: u64 = 4096;
 pub const MAX_STRING_BYTES: u64 = 1024 * 1024;
-pub const MAX_ARRAY_ITEMS: u64 = 500_000;
+pub const MAX_ARRAY_ITEMS: u64 = 750_000; // Tekken v15 BPE merges (~532K entries)
 pub const MAX_TENSORS: u64 = 100_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
