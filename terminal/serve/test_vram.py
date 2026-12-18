@@ -61,6 +61,16 @@ class EngineCommand(unittest.TestCase):
         e.vram(None)
         self.assertEqual(e.proc.stdin.getvalue(), "VRAM\n")
 
+    def test_shared_hip_info_replaces_snapshot_before_done(self):
+        e = self.engine(["VRAM reserve_mib=8192 expert_slots=8300 vram_free_mib=8704 hip_shared=1"])
+        original = e.vram(8192)
+        e._update_info("INFO expert_slots=7943 kv_cells=98304 hip_shared=1 vram_free_mib=8468 reserve_mib=8192")
+        self.assertEqual(original["expert_slots"], 8300)
+        self.assertEqual(e.info["vram"]["expert_slots"], 7943)
+        self.assertEqual(e.info["vram"]["kv_cells"], 98304)
+        e._update_info("INFO expert_slots=1 experts=2")
+        self.assertEqual(e.info["vram"]["expert_slots"], 7943)
+
     def test_the_line_for_one_device(self):
         e = self.engine(["VRAM reserve_mib=2048 expert_slots=900 expert_cache_mib=1536 expert_cache_full_mib=4900 "
                          "vram_free_mib=180 prompt_chunk=2048 cards=0:3800:180|1:1536:980 device=1 vram_free_on_device_mib=980\n"])
@@ -119,6 +129,15 @@ class Route(unittest.TestCase):
             response = error
         with response:
             return response.status, json.loads(response.read().decode())
+
+    def test_live_hip_free_and_engine_fallback(self):
+        self.engine.loaded = True
+        self.engine.info["vram"] = dict(hip_shared=1, reserve_mib=8192, vram_free_mib=8468)
+        with mock.patch.object(self.svc, "free_vram_mib", return_value=124):
+            row = self.request("/v1/status")[1]["vram"]
+            self.assertEqual((row["vram_free_mib"], row["engine_free_mib"]), (124, 8468))
+        with mock.patch.object(self.svc, "free_vram_mib", return_value=None):
+            self.assertEqual(self.request("/v1/status")[1]["vram"]["vram_free_mib"], 8468)
 
     def test_resize_and_status(self):
         self.engine.loaded = True

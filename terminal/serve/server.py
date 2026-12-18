@@ -1185,6 +1185,9 @@ class StrataEngine:
         for kv in line.split()[1:]:
             k, _, v = kv.partition("=")
             fields[k] = int(v) if v.lstrip("-").isdigit() else v
+        if fields.get("hip_shared") == 1:
+            # A complete snapshot before DONE. Do not mutate a previous POST /v1/vram reply.
+            self.info["vram"] = fields.copy()
         self.info.update(fields)
 
     def _pump(self):
@@ -5932,6 +5935,18 @@ class Service:
                 f"# HELP {refused} Conversations the cache did not park, by reason\n# TYPE {refused} counter\n" +
                 "".join(f'{refused}{{reason="{r}"}} {n}\n' for r, n in sorted(cc["refused"].items())))
 
+    def _vram_status(self):
+        info = getattr(self.engine, "info", {}) or {}
+        vram = dict(info.get("vram") or {}, elastic=bool(info.get("vram_elastic")))
+        if vram.get("hip_shared") == 1:
+            # The engine reports slots and hipMemGetInfo at request boundaries. Other applications
+            # can allocate on this card between requests, so also sample amdgpu at poll time.
+            free = self.free_vram_mib()
+            if free is not None:
+                vram["engine_free_mib"] = vram.get("vram_free_mib")
+                vram["vram_free_mib"] = free
+        return vram
+
     def v1_status(self) -> dict:
         """GET /v1/status: what this server is and does, for a client that would rather ask than guess (a front-end
         that polls its OpenAI-compatible server's status, collabosm's for one): the model and its window, images,
@@ -5969,8 +5984,7 @@ class Service:
             "last_timings": last_t,
             **({"ling32": ling32_kind.stats_view(getattr(self.engine, "info", None), getattr(self.engine, "last", None), getattr(self.engine, "stat", None), self.totals, args=(getattr(self.engine, "spawn", None) or (None, []))[1])}
                if getattr(self.engine, "ling32_engine", False) is True else {}),
-            "vram": dict((getattr(self.engine, "info", {}) or {}).get("vram") or {},
-                         elastic=bool((getattr(self.engine, "info", {}) or {}).get("vram_elastic"))),
+            "vram": self._vram_status(),
             "machine": {
                 "at": int(time.time()),
                 "gpu": {"name": static.get("gpu_name"), "used_mib": scaled(hw.get("gpu_mem_used"), 2 ** 20),
