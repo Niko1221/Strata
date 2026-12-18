@@ -3319,6 +3319,35 @@ html[data-rail-animating='true'] {
   color: var(--st-ink-muted);
   font-variant-numeric: tabular-nums;
 }
+/* Readable work log (Settings > Reading & focus): one-line titles, a counted row for repeated steps,
+   the time each step began, and slow steps marked so the reader sees which take longer. */
+.activity-history[data-readable] .worklog-step__body { flex-wrap: nowrap; }
+.activity-history[data-readable] .worklog-step__title {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.worklog-step__count {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: var(--st-r-pill);
+  background: color-mix(in srgb, var(--st-ink) 8%, transparent);
+  color: var(--st-ink-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.worklog-step__at {
+  flex: none;
+  font-size: 11px;
+  color: var(--st-ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+.worklog-step__dur--slow {
+  color: var(--st-warn-text);
+  font-weight: 600;
+}
 @media (prefers-reduced-motion: reduce) {
   .worklog-summary[data-live] .worklog-summary__icon,
   .worklog-step[data-live='true'] .worklog-step__dot {
@@ -3511,6 +3540,34 @@ html[data-motion='reduced'] .st-msg--assistant[data-streaming='true'] .st-bubble
   margin-left: auto;
   font-size: 11px;
   font-variant-numeric: tabular-nums;
+}
+/* Readable work log in the reasoning trace: one-line titles, counted rows, step times and slow marks. */
+.rz[data-readable] .rz__stepitem { min-width: 0; }
+.rz[data-readable] .rz__steptitle {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rz__stepcount {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--st-ink) 8%, transparent);
+  color: var(--st-ink-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.rz__stepat {
+  flex: none;
+  font-size: 11px;
+  color: var(--st-ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+.rz__stepdur--slow {
+  color: var(--st-warn-text);
+  font-weight: 600;
 }
 .rz[open] .rz__body {
   margin: 0;
