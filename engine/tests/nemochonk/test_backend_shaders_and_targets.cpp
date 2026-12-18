@@ -292,7 +292,7 @@ int test_topology_and_abi() {
 }
 
 int test_metal_backend(const fs::path& root, const std::vector<std::string>& forbidden) {
-    const fs::path mdir = root / "engine/src/nemochonk/metal";
+    const fs::path mdir = root / "engine/src/nemochonk/pack/metal";
     struct ShaderSpec {
         const char* file;
         std::vector<const char*> required_tokens;
@@ -405,7 +405,7 @@ int test_metal_backend(const fs::path& root, const std::vector<std::string>& for
 }
 
 int test_sycl_backend(const fs::path& root, const std::vector<std::string>& forbidden) {
-    const fs::path sdir = root / "engine/src/nemochonk/sycl";
+    const fs::path sdir = root / "engine/src/nemochonk/pack/sycl";
     struct SyclSpec {
         const char* file;
         std::vector<const char*> required_tokens;
@@ -495,7 +495,7 @@ int test_sycl_backend(const fs::path& root, const std::vector<std::string>& forb
 }
 
 int test_cmake_and_spark(const fs::path& root, const std::vector<std::string>& forbidden) {
-    const std::string cm = read_text_file(root / "engine/src/nemochonk/CMakeLists.txt");
+    const std::string cm = read_text_file(root / "engine/src/nemochonk/pack/CMakeLists.txt");
     NC_CHECK(!cm.empty(), "CMakeLists.txt must exist");
     for (const char* tok : {
              "NEMOCHONK_VERSION",
@@ -512,9 +512,9 @@ int test_cmake_and_spark(const fs::path& root, const std::vector<std::string>& f
              "spir64,intel_gpu_bmg_g31",
              "NEMOCHONK_SIM_GPU",
              "strata_zstd_dec",
-             "nemochonk_core",
-             "nemochonk_gpu",
-             "strata-nemochonk",
+             "ncpack_core",
+             "ncpack_gpu",
+             "strata-nemochonk-pack",
              "test_backend_shaders_and_targets",
          }) {
         NC_CHECK(contains(cm, tok), (std::string("CMakeLists.txt missing: ") + tok).c_str());

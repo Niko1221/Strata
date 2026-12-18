@@ -31,6 +31,16 @@
 
 namespace strata::nemochonk {
 
+// OCP MXFP4 E2M1 nibble decode without a memory LUT (usable in device code, no local
+// stack array): magnitudes x2 = {0,1,2,3,4,6,8,12} packed as nibbles of 0xC8643210.
+STRATA_NC_HD int8_t mxfp4_nib_doubled_i8(uint32_t nib) noexcept {
+    const int32_t mag2 = static_cast<int32_t>((0xC8643210u >> ((nib & 7u) * 4u)) & 0xFu);
+    return static_cast<int8_t>((nib & 8u) ? -mag2 : mag2);
+}
+STRATA_NC_HD float mxfp4_nib_e2m1_f32(uint32_t nib) noexcept {
+    return 0.5f * static_cast<float>(mxfp4_nib_doubled_i8(nib));
+}
+
 // -----------------------------------------------------------------------------
 // 1. Container & Alignment Constants (`.strata v1.2`, `16 KiB` Page-Aligned)
 // -----------------------------------------------------------------------------

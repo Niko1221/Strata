@@ -17,6 +17,7 @@
 
 #include "strata/nemochonk/nemochonk_bitplane_head.hpp"
 #include "strata/nemochonk/nemochonk_sampler.hpp"
+#include "strata/nemochonk/nemochonk_sim_cuda.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -141,7 +142,16 @@ void test_script_guard_code_fence_and_thinking_tool_guard() {
 } // namespace
 
 int main() {
+    const uint64_t l0 = gpu::device_kernel_launches();
     test_progressive_bitplane_zero_false_negatives();
+    std::printf("[gpu] device kernel launches=%llu host fallbacks=%llu\n",
+                static_cast<unsigned long long>(gpu::device_kernel_launches() - l0),
+                static_cast<unsigned long long>(gpu::device_fallbacks()));
+#if defined(NEMOCHONK_CUDA_REAL)
+    // Real CUDA build: both bitplane modes ran their device kernels (no host fallback)
+    CHECK(gpu::device_fallbacks() == 0u);
+    CHECK(gpu::device_kernel_launches() > l0);
+#endif
     test_script_guard_code_fence_and_thinking_tool_guard();
     std::printf("PASS: test_bitplane_head_and_sampler (4b+4b & 6b+2b 0-false-negative head, ScriptGuard code fences, Thinking/Tool guards)\n");
     return 0;
