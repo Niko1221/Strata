@@ -31,6 +31,7 @@
 // activation format for all five would be a 0.66-1.41% error on the three that matter - measured, in
 // `s_gemv_q8k_parity` and `bf16_gemv_parity`.
 #pragma once
+#include "strata/memory/kv_format.hpp"
 
 #include "strata/core/layout.hpp"
 #include "strata/core/weights.hpp"
@@ -209,6 +210,7 @@ bool layer_shared_early();
 /// shorter than the sequence would have `rope_neox_apply` read past it, which is a wrong rotation rather than a
 /// fault.
 struct QsaState {
+    memory::KvFormat storage = memory::KvFormat::Fp16;
     uint16_t* k_pool = nullptr;      ///< [page][kv_head][page_size][head_dim] fp16 (null in INT8 mode)
     uint16_t* v_pool = nullptr;
     /// Plan v0.3 P7: INT8 KV (qsa_set_kv_int8). Codes [page][kv_head][page_size][head_dim], one FP16 scale per 64.
@@ -343,6 +345,8 @@ int64_t qsa_kv_resident();
 int64_t qsa_kv_resident_min();
 /// Pinned host bytes the streamed states hold (their host copies).
 uint64_t qsa_kv_host_bytes();
+/// Analytic pinned host bytes one QSA layer will allocate under the current KV mode/format (0 when resident in VRAM).
+uint64_t qsa_state_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t ring_cells = 0);
 /// Currently pinned host bytes across lazy streamed states (0 when STRATA_KV_HOST_LAZY is off).
 uint64_t qsa_kv_host_lazy_pinned_bytes();
 /// STRATA_KV_HOST_LAZY=1 (opt-in, Linux): pin the streamed states' host copies up to `cells` (whole steps, grows only).
@@ -362,10 +366,12 @@ uint64_t qsa_kv_host_shrinkable(int64_t cells);
 int64_t qsa_kv_host_shrink(int64_t cells);
 /// Plan v0.3 P7: store K/V as INT8 with FP16 scales per 64 values (half the VRAM of FP16). Set before sizing and
 /// initializing the session; default off until gate G-C accepts it.
+memory::KvFormat qsa_storage_format();
 void qsa_set_kv_int8(bool enabled);
 /// INT8 K/V through the Hadamard rotation (off by default: STRATA_KV_ROT=1)
 void qsa_set_kv_int8_rotate(bool enabled);
 bool qsa_kv_int8();
+bool qsa_kv_int8_rotate();
 /// PR #21: store K/V as Q4_0 after a Hadamard rotation (`--kv q4_0`): 576 B per cell, vs 1,056 in INT8.
 void qsa_set_kv_q4(bool enabled);
 bool qsa_kv_q4();

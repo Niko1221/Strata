@@ -13,6 +13,7 @@
 // FP16 pools or INT8 pools (codes + fp16 scale per 64 values, `kv_q8.hpp`).  The grid is sized by the capacity;
 // the real count comes from `step[kStepWidth]` as for every other capturable QSA kernel.
 #pragma once
+#include "strata/memory/kv_format.hpp"
 
 #include "strata/kernels/kv_fp8.hpp"
 #include "strata/kernels/qsa.hpp"
@@ -37,6 +38,7 @@ struct QsaAttnPools {
 #if defined(STRATA_KV_FP8)
     bool fp8 = kv_fp8_enabled();
 #endif
+    memory::KvFormat storage = memory::KvFormat::Fp16;
 };
 /// True when the pools hold E4M3 bytes (--kv fp8); constant false in a build without STRATA_KV_FP8.
 STRATA_KVF8_HD bool qsa_pools_fp8(const QsaAttnPools& p) {

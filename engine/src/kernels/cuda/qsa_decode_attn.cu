@@ -1,3 +1,5 @@
+#include "../../backends/cuda/native_bf16.cuh"
+#include "strata/core/dispatch_stats.hpp"
 // src/kernels/cuda/qsa_decode_attn.cu - see include/strata/kernels/qsa_decode_attn.hpp.
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/core/r9700_q4.hpp"
@@ -57,6 +59,15 @@ __device__ __forceinline__ float warp_max(float v) {
 __device__ __forceinline__ void load8_f16(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
     const uint16_t* base = (value ? p.v_pool : p.k_pool) + row * HD + d0;
     const uint4 raw = *reinterpret_cast<const uint4*>(base);
+    if (p.storage == memory::KvFormat::Bf16) {
+        const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            out[2 * j] = kv16::read_bf16(uint16_t(words[j]));
+            out[2 * j + 1] = kv16::read_bf16(uint16_t(words[j] >> 16));
+        }
+        return;
+    }
     const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -334,7 +345,7 @@ __device__ __forceinline__ void attn_chunk_body(const float* STRATA_PDL_RESTRICT
         if (srow[c] < 0) continue;   // masked above, weight 0
         float v;
         if constexpr (KV_MODE == 0) {
-            v = __half2float(__ushort_as_half(p.v_pool[srow[c] * HD + t]));
+            v = kv16::read(p.v_pool[srow[c] * HD + t], p.storage);
         } else if constexpr (KV_MODE == 1) {
             const float sc = __half2float(__ushort_as_half(p.v_scale[srow[c] * (HD / KV_Q8_GROUP) + t / KV_Q8_GROUP]));
             v = Q8_CODE(p, p.v_q[srow[c] * HD + t]) * sc;
@@ -374,17 +385,18 @@ static_assert(sizeof(QsaAttnLegacySlots) + 256 <= 4096, "kernel parameter budget
 
 // Each homogeneous KV mode uses at most five pointers, including its page table.
 struct QsaAttnSlotPtrs { const void* k; const void* v; const uint16_t* ks; const uint16_t* vs; const int32_t* pages; };
-struct QsaAttnSlotPtrs64 { QsaAttnSlotPtrs p[kQsaAttnMaxSlots]; };
+struct QsaAttnSlotPtrs64 { QsaAttnSlotPtrs p[kQsaAttnMaxSlots]; memory::KvFormat storage; };
 static_assert(sizeof(QsaAttnSlotPtrs) == 5 * sizeof(void*), "unexpected pointer layout");
 static_assert(sizeof(QsaAttnSlotPtrs64) + 256 <= 3840, "kernel parameter budget");
 
 template <int MODE>
-__device__ __forceinline__ QsaAttnPools unpack_attn_slot(const QsaAttnSlotPtrs& x) {
+__device__ __forceinline__ QsaAttnPools unpack_attn_slot(const QsaAttnSlotPtrs& x, memory::KvFormat storage) {
     QsaAttnPools p{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, x.pages
 #if defined(STRATA_KV_FP8)
                    , false
 #endif
     };
+    p.storage = storage;
     if constexpr (MODE == 0) { p.k_pool = (const uint16_t*) x.k; p.v_pool = (const uint16_t*) x.v; }
     else if constexpr (MODE == 1) { p.k_q = (const int8_t*) x.k; p.v_q = (const int8_t*) x.v; p.k_scale = x.ks; p.v_scale = x.vs; }
     else if constexpr (MODE == 2) { p.k_q4 = (const uint8_t*) x.k; p.v_q4 = (const uint8_t*) x.v; }
@@ -417,7 +429,7 @@ template <int KV_MODE, bool LANE_CELL>
 __global__ void __launch_bounds__(THREADS) attn_chunk_slots64_kernel(const float* __restrict__ q, STRATA_ATTN_GRID_CONSTANT QsaAttnSlotPtrs64 ps,
         const int32_t* __restrict__ ids, const int32_t* __restrict__ step, int n_kv_heads, int page_size, float scale,
         float* __restrict__ part_acc, float* __restrict__ part_m, float* __restrict__ part_l, int n_chunks, int cap, long long stride) {
-    const QsaAttnPools p = unpack_attn_slot<KV_MODE>(ps.p[blockIdx.z]);
+    const QsaAttnPools p = unpack_attn_slot<KV_MODE>(ps.p[blockIdx.z], ps.storage);
     attn_chunk_body<KV_MODE, LANE_CELL, false, false>(q, p, ids, step, n_kv_heads, page_size, scale,
                                                      part_acc, part_m, part_l, n_chunks, cap, stride);
 }
@@ -429,7 +441,7 @@ template <int KV_MODE>
 __global__ void __launch_bounds__(THREADS) attn_chunk_slots64_r97_kernel(const float* __restrict__ q, STRATA_ATTN_GRID_CONSTANT QsaAttnSlotPtrs64 ps,
         const int32_t* __restrict__ ids, const int32_t* __restrict__ step, int n_kv_heads, int page_size, float scale,
         float* __restrict__ part_acc, float* __restrict__ part_m, float* __restrict__ part_l, int n_chunks, int cap, long long stride) {
-    const QsaAttnPools p = unpack_attn_slot<KV_MODE>(ps.p[blockIdx.z]);
+    const QsaAttnPools p = unpack_attn_slot<KV_MODE>(ps.p[blockIdx.z], ps.storage);
     attn_chunk_body<KV_MODE, false, false, true>(q, p, ids, step, n_kv_heads, page_size, scale,
                                                  part_acc, part_m, part_l, n_chunks, cap, stride);
 }
@@ -452,7 +464,7 @@ __global__ void __launch_bounds__(THREADS, 2) attn_flash_wmma_slots64_r97_kernel
     const int qi_b = (int) blockIdx.x;
     const int kvh  = (int) blockIdx.y;
     const int sp_i = (int) blockIdx.z;
-    const QsaAttnPools p = unpack_attn_slot<KV_MODE>(ps.p[qi_b]);
+    const QsaAttnPools p = unpack_attn_slot<KV_MODE>(ps.p[qi_b], ps.storage);
 
     q        += (size_t) qi_b * (size_t) (n_kv_heads * G) * HD;
     ids      += (size_t) qi_b * (size_t) cap;
@@ -925,7 +937,7 @@ __device__ __forceinline__ int head_of_lane(int lane) {
 template <int KV_MODE>
 __device__ __forceinline__ float load_v1(const QsaAttnPools& p, long long row, int d) {
     if constexpr (KV_MODE == 0) {
-        return __half2float(__ushort_as_half(p.v_pool[row * HD + d]));
+        return kv16::read(p.v_pool[row * HD + d], p.storage);
     } else if constexpr (KV_MODE == 1) {
         const float sc = __half2float(__ushort_as_half(p.v_scale[row * (HD / KV_Q8_GROUP) + d / KV_Q8_GROUP]));
         return Q8_CODE(p, p.v_q[row * HD + d]) * sc;
@@ -1128,7 +1140,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_slots64_pre75_kernel(
     const float* __restrict__ q, STRATA_ATTN_GRID_CONSTANT QsaAttnSlotPtrs64 ps, const int32_t* __restrict__ ids,
     const int32_t* __restrict__ step, int n_kv_heads, int page_size, float scale, float* __restrict__ part_acc,
     float* __restrict__ part_m, float* __restrict__ part_l, int n_chunks, int cap, long long stride) {
-    const QsaAttnPools p = unpack_attn_slot<KV_MODE>(ps.p[blockIdx.z]);
+    const QsaAttnPools p = unpack_attn_slot<KV_MODE>(ps.p[blockIdx.z], ps.storage);
     attn_chunk_pre75_body<KV_MODE, NC_, DPP_>(q, p, ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l,
                                               n_chunks, cap, stride);
 }
@@ -2465,6 +2477,9 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         std::exit(1);
     }
     cudaStream_t st = (cudaStream_t) stream;
+    strata::dispatch::Stats::get().note(pools.k_q ? "kv_decode_int8"
+                                                  : pools.storage == memory::KvFormat::Bf16 ? "kv_decode_bf16"
+                                                                                            : "kv_decode_fp16");
     launch_chunks_batch(q, pools, ids, steps, cap, s, scratch, n_q, st, -1);
     launch_merge_batch(steps, cap, s, scratch, attn, n_q, attn_merge_v2(), st);
     const cudaError_t e = cudaGetLastError();
@@ -2560,6 +2575,9 @@ void qsa_decode_attn_batch_gated_q8(const float* q, const QsaAttnPools& pools, c
         attn_merge_v2_gate_q8_r97_kernel<kMergeU, 128><<<dim3((unsigned) s.n_head, (unsigned) n_q), dim3(HD), 0, st>>>(
             part_acc, part_m, part_l, n_chunks, steps, q_full, static_cast<QsaQ81Block*>(x_q8_1), stride);
     } else {
+        strata::dispatch::Stats::get().note(pools.k_q ? "kv_decode_int8"
+                                                      : pools.storage == memory::KvFormat::Bf16 ? "kv_decode_bf16"
+                                                                                                : "kv_decode_fp16");
         launch_chunks_batch(q, pools, ids, steps, cap, s, scratch, n_q, st, -1);
         const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);
         const long long stride = (long long) qsa_decode_attn_scratch_floats(cap, s);
@@ -2570,6 +2588,9 @@ void qsa_decode_attn_batch_gated_q8(const float* q, const QsaAttnPools& pools, c
             part_acc, part_m, part_l, n_chunks, steps, q_full, static_cast<QsaQ81Block*>(x_q8_1), stride);
     }
 #else
+    strata::dispatch::Stats::get().note(pools.k_q ? "kv_decode_int8"
+                                                  : pools.storage == memory::KvFormat::Bf16 ? "kv_decode_bf16"
+                                                                                            : "kv_decode_fp16");
     launch_chunks_batch(q, pools, ids, steps, cap, s, scratch, n_q, st, -1);
     (void) q_full; (void) x_q8_1;
 #endif
@@ -2651,6 +2672,10 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
 #endif
     QsaAttnLegacySlots legacy{};
     QsaAttnSlotPtrs64 compact{};
+    compact.storage = pools.p[0].storage;
+    for (int64_t i = 1; i < n_q; ++i) {
+        if (pools.p[i].storage != compact.storage) return false;
+    }
     for (int64_t z = 0; z < n_q; ++z) {
         const auto& p = pools.p[z];
         if (!use64) { legacy.p[z] = p; continue; }
@@ -3393,7 +3418,7 @@ __device__ __forceinline__ int verify_head_of_lane(int lane) {
 template <int KV_MODE>
 __device__ __forceinline__ float load_v1_shared(const QsaAttnPools& p, long long row, int d) {
     if constexpr (KV_MODE == 0) {
-        return __half2float(__ushort_as_half(__ldg(p.v_pool + row * HD + d)));
+        return kv16::read(__ldg(p.v_pool + row * HD + d), p.storage);
     } else if constexpr (KV_MODE == 1) {
         const float sc = __half2float(__ushort_as_half(__ldg(p.v_scale + row * (HD / KV_Q8_GROUP) + d / KV_Q8_GROUP)));
         return Q8_CODE(p, __ldg(p.v_q + row * HD + d)) * sc;
