@@ -1,0 +1,16 @@
+{
+  "fixa01": "Sprawdzanie, co może uruchomić Twój komputer…",
+  "fixa02": "Zajmuje to kilka sekund.",
+  "fixa03": "Pozostało do pobrania",
+  "fixa04": "Pobieranie małego pomocnika, dzięki któremu odpowiedzi są szybsze. To zdarza się raz.",
+  "fixa05": "Nadal sprawdzam. Przy pierwszym uruchomieniu może to zająć do minuty.",
+  "contextOptimizerHint": "Pozwala małemu modelowi lokalnemu wybierać fragmenty starszych wiadomości asystenta i wyników narzędzi, gdy asystent programistyczny zwalnia miejsce w kontekście. Domyślnie wyłączone. Jeśli wybór się nie powiedzie, zostanie użyte standardowe podsumowanie.",
+  "contextOptimizerConfigure": "Skonfiguruj model lokalny",
+  "contextOptimizerEnable": "Włącz Optymalizator kontekstu",
+  "contextOptimizerTimeout": "Limit czasu w sekundach",
+  "contextOptimizerUnavailable": "Ustawienia Optymalizatora kontekstu są niedostępne.",
+  "contextOptimizerTest": "Testuj model",
+  "contextOptimizerTestSuccess": "Test modelu zaliczony ({0} ms).",
+  "contextOptimizerTestFailure": "Model lokalny nie zwrócił użytecznego wyboru. Sprawdź serwer, identyfikator modelu i limit czasu.",
+  "contextOptimizerSaved": "Zapisano. Następne żądanie asystenta zostanie zastosowane po zakończeniu aktywnych czatów."
+}

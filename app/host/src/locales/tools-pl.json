@@ -1,0 +1,6 @@
+{
+  "tl01": "Użyj prostej nazwy serwera składającej się z maksymalnie 32 znaków: liter, cyfr, łączników lub podkreśleń.",
+  "tl02": "Te serwery narzędzi zostały pominięte, ponieważ ich nazwy nie są dozwolone: ​​{0}. Nazwa może zawierać maksymalnie 32 litery, cyfry, łączniki i podkreślenia.",
+  "tl03": "Te serwery narzędzi zostały pominięte, ponieważ nie mają programu ani adresu internetowego: {0}.",
+  "tl04": "Te serwery narzędzi zostały pominięte, ponieważ inny ma prawie taką samą nazwę: {0}."
+}
