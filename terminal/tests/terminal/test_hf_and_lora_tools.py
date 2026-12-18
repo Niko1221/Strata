@@ -110,3 +110,35 @@ def test_hf_local_safetensors_moe_detection_and_cli_lora_attach_detach(tmp_path:
     remaining = cli_custom.detach_lora(cfg_path, "coding")
     assert remaining == []
     assert cli_custom.list_loras(cfg_path) == []
+
+
+def test_resolve_lora_for_launch_auto_converts_peft_folder(tmp_path: Path) -> None:
+    from strata_cli.launch import cmd as launch_cmd
+
+    assert hf_import.is_hf_spec("hf://OpenVINO/Qwen2.5-Coder-1.5B-Instruct-int4-cw-ov")
+    assert hf_import.is_hf_spec("https://huggingface.co/owner/repo")
+    assert not hf_import.is_hf_spec(r"C:\models\my-model.gguf")
+
+    peft_dir = tmp_path / "auto-peft"
+    peft_dir.mkdir()
+    (peft_dir / "adapter_config.json").write_text(json.dumps({
+        "peft_type": "LORA", "base_model_name_or_path": "Qwen/Qwen3-30B-A3B-MoE", "r": 2, "lora_alpha": 8.0,
+    }), encoding="utf-8")
+    _write_safetensors(peft_dir / "adapter_model.safetensors", {
+        "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight": ([2, 4], [0.1] * 8),
+        "base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight": ([4, 2], [0.2] * 8),
+    })
+    cache = tmp_path / "cache"
+
+    # --plan does not write files yet, reports auto_action
+    planned = launch_cmd._resolve_lora_for_launch(f"{peft_dir}:0.8", cache, plan_only=True)
+    assert planned["auto_action"] == "convert_peft_to_gguf"
+    assert planned["scale"] == 0.8
+    assert not Path(planned["path"]).exists()
+
+    # Live resolve auto-converts PEFT -> GGUF into cache
+    resolved = launch_cmd._resolve_lora_for_launch(f"{peft_dir}:0.8", cache, plan_only=False)
+    out_gguf = Path(resolved["path"])
+    assert out_gguf.is_file()
+    info = gguf_preflight.inspect_moe_lora(out_gguf)
+    assert info["general_type"] == "adapter" and info["lora_rank"] == 2

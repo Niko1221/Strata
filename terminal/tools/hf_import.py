@@ -96,12 +96,72 @@ def inspect_remote_hf_repo(spec: str, *, timeout_s: float = 15.0) -> dict[str, A
     ggufs = sorted(f for f in siblings if f.lower().endswith(".gguf") and not Path(f).name.lower().startswith("mmproj"))
     has_adapter = "adapter_config.json" in siblings
     has_safetensors = any(f.lower().endswith(".safetensors") for f in siblings)
-    kind = "peft_lora" if has_adapter else ("gguf_repo" if ggufs else ("safetensors_repo" if has_safetensors else "unknown"))
+    has_openvino = any(Path(f).name == "openvino_model.xml" for f in siblings)
+    kind = (
+        "peft_lora" if has_adapter
+        else "openvino_ir" if has_openvino
+        else "gguf_repo" if ggufs
+        else "safetensors_repo" if has_safetensors
+        else "unknown"
+    )
     return {
         "repo": repo_id,
         "revision": revision,
         "kind": kind,
         "gguf_files": ggufs,
+        "all_files": [f for f in siblings if f and not Path(f).name.startswith(".")],
         "has_adapter": has_adapter,
         "has_safetensors": has_safetensors,
     }
+
+
+def is_hf_spec(raw: str) -> bool:
+    """True when `raw` explicitly looks like a Hugging Face specifier (`hf://...` or `https://huggingface.co/...`)."""
+    s = str(raw or "").strip().lower()
+    return s.startswith("hf://") or s.startswith("https://huggingface.co/") or s.startswith("http://huggingface.co/")
+
+
+def _pick_default_gguf(gguf_files: list[str]) -> str:
+    for pref in ("q4_k_m", "ud-q4_k_xl", "q4_k_s", "iq4_xs", "q5_k_m", "q8_0"):
+        for f in gguf_files:
+            if pref in f.lower():
+                return f
+    return gguf_files[0]
+
+
+def download_hf_repo(spec: str, dest_root: Path, *, progress=None) -> Path:
+    """Download a Hugging Face model or PEFT LoRA repo into `dest_root/<slug>/` (skips existing files).
+
+    - For a GGUF repo, downloads the chosen `.gguf` (plus any companion `mmproj*.gguf`) and returns the `.gguf` path.
+    - For an OpenVINO IR / PEFT LoRA / safetensors repo, downloads all non-dot files and returns the folder path.
+    """
+    info = inspect_remote_hf_repo(spec)
+    repo_id, revision = info["repo"], info["revision"]
+    slug = re.sub(r"[^a-z0-9._-]+", "-", repo_id.lower()).strip("-")
+    dst = Path(dest_root).expanduser().resolve() / slug
+    dst.mkdir(parents=True, exist_ok=True)
+
+    if info["kind"] == "gguf_repo" and info["gguf_files"]:
+        chosen = _pick_default_gguf(info["gguf_files"])
+        want = [chosen]
+        for f in info["all_files"]:
+            if Path(f).name.lower().startswith("mmproj") and f.lower().endswith(".gguf"):
+                want.append(f)
+                break
+        target_return = dst / chosen
+    else:
+        want = [f for f in info["all_files"] if not f.endswith(".md")]
+        target_return = dst
+
+    for rel in want:
+        out_file = dst / rel
+        if out_file.is_file() and out_file.stat().st_size > 0:
+            continue
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        url = f"https://huggingface.co/{repo_id}/resolve/{revision}/{rel}"
+        if callable(progress):
+            progress(f"Downloading {repo_id}: {rel} ...")
+        tmp_file = out_file.with_suffix(out_file.suffix + ".part")
+        urllib.request.urlretrieve(url, tmp_file)
+        tmp_file.replace(out_file)
+    return target_return

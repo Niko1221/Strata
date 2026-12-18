@@ -1019,14 +1019,78 @@ def setup_config_keys(wanted: str | None = None) -> list[tuple[str, Path, str]]:
     return found
 
 
-def _run_custom_npu_launch(a: argparse.Namespace, *, machine: bool, fail) -> int:
-    """Handle `strata launch --model-path PATH --device npu|npu-hybrid [--lora ...] [--plan]`."""
-    from strata_cli.launch import custom as cli_custom
-    from strata_control import custom_models, custom_moe_fit, gguf_preflight, npu_probe
+def _resolve_lora_for_launch(spec: str, cache_dir: Path, *, plan_only: bool = False) -> dict:
+    """Resolve `--lora PATH[:SCALE]` (local `.gguf`, PEFT safetensors folder, or `hf://` repo).
 
-    model_path = Path(str(a.model_path)).expanduser().resolve()
-    if not model_path.exists():
-        return fail(f"Model path does not exist: {model_path}", 5)
+    Automatically converts PEFT folders (`adapter_config.json` + `adapter_model.safetensors`) to GGUF v3
+    via `tools/lora_gguf.py` so users never have to run a separate conversion command.
+    """
+    from strata_cli.launch import custom as cli_custom
+    from strata_control import custom_models
+    from tools import hf_import, lora_gguf
+
+    raw = str(spec or "").strip()
+    scale = 1.0
+    path_part = raw
+    # Split optional :scale while preserving hf:// and Windows drive letters (C:\...)
+    idx = raw.rfind(":")
+    if idx > 1 and not raw[idx:].startswith("://"):
+        try:
+            parsed = float(raw[idx + 1:])
+        except ValueError:
+            parsed = -1.0
+        if 0.0 <= parsed <= 4.0:
+            path_part = raw[:idx]
+            scale = parsed
+
+    if hf_import.is_hf_spec(path_part):
+        if plan_only:
+            return {"path": path_part, "scale": scale, "name": path_part.rsplit("/", 1)[-1], "auto_action": "download_hf_lora"}
+        local_path = hf_import.download_hf_repo(path_part, cache_dir / "hf-loras", progress=lambda m: _say(f"  {m}"))
+    else:
+        entry = cli_custom.parse_lora_arg(spec)
+        local_path = Path(entry["path"])
+        scale = float(entry["scale"])
+
+    if local_path.is_dir() and (local_path / "adapter_config.json").is_file() and (local_path / "adapter_model.safetensors").is_file():
+        out_gguf = cache_dir / "converted-loras" / f"{custom_models.slug(local_path.name)}.gguf"
+        if plan_only:
+            return {"path": str(out_gguf), "source": str(local_path), "scale": scale, "name": custom_models.clean_label(local_path.name, "lora"), "auto_action": "convert_peft_to_gguf"}
+        if not out_gguf.is_file():
+            _say(f"Converting PEFT LoRA '{local_path.name}' -> {out_gguf.name} ...")
+            lora_gguf.convert_peft_to_gguf(local_path, out_gguf)
+        return {"path": str(out_gguf), "source": str(local_path), "scale": scale, "name": custom_models.clean_label(local_path.name, "lora")}
+
+    return {"path": str(local_path), "scale": scale, "name": custom_models.clean_label(local_path.stem, "lora")}
+
+
+def _run_custom_npu_launch(a: argparse.Namespace, *, machine: bool, fail) -> int:
+    """Handle `strata launch --model-path <PATH|hf://repo> --device npu|npu-hybrid [--lora <gguf|peft_dir|hf://>[:scale]] [--plan]`."""
+    from strata_control import custom_models, custom_moe_fit, gguf_preflight, npu_probe
+    from tools import hf_import
+
+    cfg_dir = Path(getattr(a, "data_dir", None) or (Path.home() / ".strata"))
+    raw_model = str(a.model_path).strip()
+    plan_only = bool(getattr(a, "plan", False))
+
+    hf_info = None
+    if hf_import.is_hf_spec(raw_model):
+        if plan_only:
+            try:
+                hf_info = hf_import.inspect_remote_hf_repo(raw_model)
+            except Exception as exc:  # noqa: BLE001
+                return fail(str(exc), 5)
+            model_path = cfg_dir / "hf-models" / custom_models.slug(hf_info["repo"])
+        else:
+            try:
+                model_path = hf_import.download_hf_repo(raw_model, cfg_dir / "hf-models", progress=lambda m: _say(f"  {m}"))
+            except Exception as exc:  # noqa: BLE001
+                return fail(str(exc), 5)
+    else:
+        model_path = Path(raw_model).expanduser().resolve()
+        if not model_path.exists():
+            return fail(f"Model path does not exist: {model_path}", 5)
+
     npu_dev = npu_probe.primary_npu()
     provider = str(getattr(a, "npu_provider", "auto") or "auto")
     if provider == "auto":
@@ -1037,8 +1101,12 @@ def _run_custom_npu_launch(a: argparse.Namespace, *, machine: bool, fail) -> int
     if not ready:
         return fail(f"NPU provider '{provider}' is not ready: {hint}", 5)
 
-    loras = [cli_custom.parse_lora_arg(spec) for spec in (getattr(a, "lora", None) or [])]
-    label = getattr(a, "custom_label", None) or model_path.stem
+    try:
+        loras = [_resolve_lora_for_launch(spec, cfg_dir, plan_only=plan_only) for spec in (getattr(a, "lora", None) or [])]
+    except Exception as exc:  # noqa: BLE001
+        return fail(f"LoRA setup failed: {exc}", 5)
+
+    label = getattr(a, "custom_label", None) or (hf_info["repo"].rsplit("/", 1)[-1] if hf_info else model_path.stem)
     slug = custom_models.slug(label)
     ctx = int(getattr(a, "context", None) or 4096)
     port = int(getattr(a, "port", None) or S.DEFAULT_PORT)
@@ -1046,9 +1114,11 @@ def _run_custom_npu_launch(a: argparse.Namespace, *, machine: bool, fail) -> int
 
     if model_path.is_file() and model_path.suffix.lower() == ".gguf":
         profile = gguf_preflight.inspect_moe_lora(model_path)
-    else:
+    elif model_path.exists():
         total_b = sum(p.stat().st_size for p in model_path.rglob("*") if p.is_file()) if model_path.is_dir() else model_path.stat().st_size
         profile = {"file_bytes": total_b, "dense_bytes": total_b, "expert_bytes": 0, "block_count": 28, "head_count": 16, "head_count_kv": 4, "embedding_length": 2048, "expert_count": 0}
+    else:
+        profile = {"file_bytes": 0, "dense_bytes": 0, "expert_bytes": 0, "block_count": 28, "head_count": 16, "head_count_kv": 4, "embedding_length": 2048, "expert_count": 0}
 
     tier_plan = custom_moe_fit.place_custom_3tier(
         profile, vram_gib=None, ram_gib=16.0, ctx=ctx, loras=loras,
@@ -1061,6 +1131,7 @@ def _run_custom_npu_launch(a: argparse.Namespace, *, machine: bool, fail) -> int
             int(profile.get("file_bytes") or 0), str(model_path),
             backend="npu", device_mode=str(a.device), npu_provider=provider,
             loras=loras or None, chat_template_file=getattr(a, "chat_template", None),
+            hf_source={"repo": hf_info["repo"], "revision": hf_info["revision"]} if hf_info else None,
         ),
         "model_name": f"{slug}-npu",
         "model_path": str(model_path),
@@ -1068,19 +1139,21 @@ def _run_custom_npu_launch(a: argparse.Namespace, *, machine: bool, fail) -> int
         "host": host,
         "port": port,
     }
-    if getattr(a, "plan", False):
+    if plan_only:
         if machine:
-            print(json.dumps({"schema_version": 1, "ok": True, "device": a.device, "npu": npu_dev, "provider": provider, "tier_plan": tier_plan, "config": cfg}, indent=2))
+            print(json.dumps({"schema_version": 1, "ok": True, "device": a.device, "npu": npu_dev, "provider": provider, "hf": hf_info, "tier_plan": tier_plan, "config": cfg}, indent=2))
         else:
-            _say(f"Model:        {label} ({model_path})")
+            _say(f"Model:        {label} ({raw_model if hf_info else model_path})")
+            if hf_info:
+                _say(f"Hugging Face: {hf_info['repo']}@{hf_info['revision']} (kind: {hf_info['kind']}; will download automatically)")
             _say(f"Device:       {a.device} (provider: {provider}, NPU: {(npu_dev or {}).get('name', 'auto')})")
             _say(f"Tier split:   mode={tier_plan['tier_mode']} | NPU={tier_plan['npu_gb']} GB | RAM={tier_plan['ram_gb']} GB | SSD={tier_plan['ssd_gb']} GB | fits={tier_plan['fits']}")
             if loras:
-                _say(f"LoRAs:        {', '.join(f'{x['name']} (scale={x['scale']})' for x in loras)}")
+                notes = [f"{x['name']} (scale={x['scale']}" + (f", {x['auto_action']}" if x.get("auto_action") else "") + ")" for x in loras]
+                _say(f"LoRAs:        {', '.join(notes)}")
             _say(f"Server:       http://{host}:{port} (Strata built-in server)")
         return 0
 
-    cfg_dir = Path(getattr(a, "data_dir", None) or (Path.home() / ".strata"))
     cfg_dir.mkdir(parents=True, exist_ok=True)
     cfg_path = cfg_dir / f"strata-npu-{slug}.json"
     cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
