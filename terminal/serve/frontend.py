@@ -67,9 +67,17 @@ class ChatTemplate:
         self._is_inkling2 = "<|content_invoke_tool_json|>" in self.source or "tool_declare<|content_xml|>" in self.source
         from serve import toolformat as _toolformat
         self._is_ling32 = _toolformat.tool_format(self.source) == "ling32"        # Ling-3.2-Air (serve/ling32_dialect.py)
+        self._is_nemochonk = _toolformat.tool_format(self.source) == "nemochonk"  # NemoChonk-Nano-95B-A7B (serve/nemochonk_dialect.py): Tekken v15, `[TOOL_CALLS]NAME[ARGS]{json}`
         from serve import qwen4_dialect as _qwen4_dialect
         self._is_qwen4 = _qwen4_dialect.is_qwen4_template(self.source)           # Qwen4-35B-A3B (serve/qwen4_dialect.py): `Reasoning effort is set to X.`, levels off / low / high / xhigh
-        self.template = env.from_string(self.source)
+        template_source = self.source
+        self.native_json_schema = False          # NemoChonk: the pack's pinned template, extended to write a response schema into `[MODEL_SETTINGS]` (serve/nemochonk_dialect.py)
+        if self._is_nemochonk:
+            from serve import nemochonk_dialect as _nd
+            patched = _nd.pinned_template(self.source)
+            if patched is not None:
+                template_source, self.native_json_schema = patched, True
+        self.template = env.from_string(template_source)
         self.caps = self._detect_caps()
 
     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
@@ -79,7 +87,8 @@ class ChatTemplate:
         messages = [m for i, m in enumerate(messages)
                     if i == len(messages) - 1 or os.environ.get("STRATA_KEEP_EMPTY_TURNS") == "1" or not (isinstance(m, dict) and m.get("role") == "assistant"
                                                       and not _text_of(m.get("content")).strip()
-                                                      and not _has_image(m.get("content")) and not m.get("tool_calls"))]
+                                                      and not _has_image(m.get("content")) and not m.get("tool_calls")
+                                                      and not (self._is_nemochonk and (m.get("reasoning_content") or m.get("thinking"))))]     # (NemoChonk: a turn of reasoning only is a turn, `[THINK]..[/THINK]</s>`)
         if self._is_hy4 and kwargs:
             from serve import hy4_dialect
             kwargs = hy4_dialect.template_kwargs(kwargs)
@@ -90,6 +99,18 @@ class ChatTemplate:
         elif self._is_ling32:                                    # the template thinks when `enable_thinking` is missing: it is always passed
             from serve import ling32_dialect
             kwargs = ling32_dialect.template_kwargs(kwargs)
+        if self._is_nemochonk:                                   # `reasoning_effort` is always passed (low / high / max, or None), with the two control texts the template writes
+            from serve import nemochonk_dialect
+            schema = (kwargs or {}).get("json_schema")
+            kwargs = nemochonk_dialect.template_kwargs({k: v for k, v in (kwargs or {}).items() if k != "json_schema"})
+            if self.native_json_schema:                          # the pinned template: consecutive turns merged, tools in mistral_common's wrapped form, the response schema in the settings block
+                messages = nemochonk_dialect.prepare_messages(messages)
+                tools = nemochonk_dialect.canonical_tools(tools)
+                settings = nemochonk_dialect.settings_json(kwargs["reasoning_effort"], schema)
+                if settings is not None:
+                    kwargs["model_settings"] = settings
+            text = self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt, **kwargs)
+            return nemochonk_dialect.finish_prompt(text, messages, kwargs, add_generation_prompt)
         return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                     **kwargs)
 
@@ -157,6 +178,19 @@ class ChatTemplate:
                     "supports_tool_calls": ling_calls(1),
                     "supports_system_role": "strata_caps_system" in render([{"role": "system", "content": "strata_caps_system"}, user]),
                     "supports_parallel_tool_calls": ling_calls(2),
+                    "supports_preserve_reasoning": "strata_caps_reasoning" in render(history, tools)}
+        if self._is_nemochonk:                   # NemoChonk-Nano-95B-A7B: `[TOOL_CALLS]NAME[ARGS]{json}` per call, `[TOOL_RESULTS]..[/TOOL_RESULTS]` per result
+            def nemochonk_calls(count):
+                calls = [{"name": f"strata_caps_call_{i}", "arguments": {"arg": f"strata_caps_arg_{i}"}} for i in range(count)]
+                messages = [user, {"role": "assistant", "content": "", "tool_calls": [{"function": call} for call in calls]}]
+                messages += [{"role": "tool", "content": f"strata_caps_result_{i}"} for i in range(count)] + [user]
+                prompt = render(messages, tools)
+                return all(f'[TOOL_CALLS]strata_caps_call_{i}[ARGS]{{"arg": "strata_caps_arg_{i}"}}' in prompt
+                           and f"[TOOL_RESULTS]strata_caps_result_{i}[/TOOL_RESULTS]" in prompt for i in range(count))
+            return {"supports_tools": all(s in tool_prompt for s in ("strata_caps_call_0", "strata_caps_description", "[AVAILABLE_TOOLS]")),
+                    "supports_tool_calls": nemochonk_calls(1),
+                    "supports_system_role": "strata_caps_system" in render([{"role": "system", "content": "strata_caps_system"}, user]),
+                    "supports_parallel_tool_calls": nemochonk_calls(2),
                     "supports_preserve_reasoning": "strata_caps_reasoning" in render(history, tools)}
         if "<tool_calls{}>" in self.source:      # Hy4-Flash (serve/hy4_dialect.py): its own spelling of the same capabilities
             def hy4_calls(count):
@@ -232,6 +266,10 @@ def use_family(family: str | None) -> None:
         from serve import qwen4_dialect
         EFFORT.update(qwen4_dialect.EFFORT)
         return
+    if family == "nemochonk":                                # NemoChonk-Nano-95B-A7B: low / high / max (medium is high), none leaves the settings block out
+        from strata_control import nemochonk_family
+        EFFORT.update({k: v for k, v in nemochonk_family.REASONING_ALIASES.items() if k not in ("on", "true", "no")})
+        return
     EFFORT.update(_EFFORT_QWEN)
 
 
@@ -251,6 +289,11 @@ def effort_kwargs(value) -> dict:
     if _FAMILY == "qwen4":
         from serve import qwen4_dialect
         return qwen4_dialect.effort_kwargs(value)
+    if _FAMILY == "nemochonk":
+        key = str(value).strip().lower()
+        if key not in EFFORT:
+            raise ValueError(f"unknown reasoning effort {value!r}: use none, low, high or max")
+        return {"reasoning_effort": EFFORT[key] or "none"}
     key = str(value).strip().lower()
     if key not in EFFORT:
         raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium or high")
@@ -278,6 +321,9 @@ def thinking_enabled(kwargs: dict) -> bool:
     if _FAMILY == "qwen4":                                   # the generation prompt ends inside <think> unless thinking is off (serve/qwen4_dialect.py)
         from serve import qwen4_dialect
         return qwen4_dialect.thinking_enabled(qwen4_dialect.template_kwargs(kwargs))
+    if _FAMILY == "nemochonk":                               # no [MODEL_SETTINGS] block (and the empty thinking in the prompt) is thinking off
+        from serve import nemochonk_dialect
+        return nemochonk_dialect.wants_thinking(kwargs)
     return kwargs.get("enable_thinking") is not False and not (_FAMILY == "hy4-flash" and kwargs.get("reasoning_effort") == "no_think")
 
 
@@ -462,6 +508,29 @@ def _keep_tool_result_wrap(content, tags: dict[str, str]):
     return ([{**content[0], "text": wrap(texts[0], True, False)}] +
             [_mark_deep(x, tags) for x in content[1:-1]] +
             [{**content[-1], "text": wrap(texts[-1], False, True)}])
+
+
+def mark_json_literals(value, tags: dict[str, str] = LITERAL_TAGS):
+    """(value, changed): a JSON structure (a tool list, a response schema) with every literal control tag marked in its string VALUES and in its dict KEYS.  mark_think_literals marks
+    values only; a property named like a control token would still become the control token when the prompt is encoded with the literals parsed."""
+    def has(v):
+        if isinstance(v, str):
+            return any(tag in v for tag in tags)
+        if isinstance(v, dict):
+            return any(has(k) or has(x) for k, x in v.items())
+        if isinstance(v, list):
+            return any(has(x) for x in v)
+        return False
+
+    def mark(v):
+        if isinstance(v, str):
+            return _mark(v, tags)
+        if isinstance(v, dict):
+            return {mark(k): mark(x) for k, x in v.items()}
+        if isinstance(v, list):
+            return [mark(x) for x in v]
+        return v
+    return (mark(value), True) if has(value) else (value, False)
 
 
 def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: dict[str, str] = LITERAL_TAGS):
@@ -3320,6 +3389,54 @@ class Ling32OutputParser(OutputParser):
         return out + super().finish(reason)
 
 
+class NemochonkOutputParser(JsonOutputParser):
+    """The parser for NemoChonk-Nano-95B-A7B: the model writes `[THINK]..[/THINK]` for its reasoning and `[TOOL_CALLS]NAME[ARGS]{json}` for each call (serve/nemochonk_dialect.py).  The
+    dialect splits the stream into reasoning and content chunks and writes a whole call as `<tool_call><function=NAME><arguments>{json}</arguments></function></tool_call>` (the arguments keep
+    their types; parse_tool_call reads that form in recovery mode, which this parser always has on).  The reply starts in the content state: the model opens its own `[THINK]`.
+
+    EVERY feed reaches OutputParser.feed, empty ones too: OutputParser.finish() flushes a held call by feeding "" (#4701), and a subclass that skips an empty feed leaves a final call as raw content
+    (the community dialect's bug, PR #10138)."""
+
+    def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+        super().__init__(thinking=False, tools=tools, stream_tools=stream_tools, recover=True,
+                         declared_only=declared_only, deferred=deferred)
+        from serve import nemochonk_dialect
+        self._dialect = nemochonk_dialect.NemochonkDialect()
+        self.wrap_up = nemochonk_dialect.WRAP_UP                     # what closes the thinking when its budget is spent
+        self.wrap_up_short = nemochonk_dialect.WRAP_UP_SHORT
+
+    @property
+    def reasoning_now(self) -> bool:
+        """The model is inside a `[THINK]` block (the base parser's own state stays "content": the reasoning is a channel here)."""
+        return self._dialect.in_think
+
+    @property
+    def clean(self) -> bool:
+        """A clean point to close the thinking at: nothing held in the base parser and no half tag or half call in the dialect."""
+        return super().clean and not self._dialect.buf and self._dialect.state in ("text", "think")
+
+    def _dispatch(self, chunks: list[tuple[str, str]]) -> list[Event]:
+        out: list[Event] = []
+        saw = False
+        for kind, chunk in chunks:
+            if kind == "reasoning":
+                out.append(Event("reasoning", chunk))
+            else:
+                saw = True
+                out.extend(super().feed(chunk))
+        if not saw:
+            out.extend(super().feed(""))                              # always: a held call / tag of the base parser is looked at on every feed
+        return out
+
+    def feed(self, delta: str) -> list[Event]:
+        return self._dispatch(self._dialect.feed_channels(delta))
+
+    def finish(self, reason: str | None = None) -> list[Event]:
+        out = self._dispatch(self._dialect.feed_channels("", final=True, reason=reason))
+        return out + super().finish(reason)
+
+
 class InklingOutputParser(JsonOutputParser):
     """The parser for Inkling-2-Mini: translates `<|content_thinking|>`, `<|content_text|>`, `<|content_invoke_tool_json|>`,
     `<|content_invoke_tool_text|>`, and `<|content_xml|>` channels via serve/inkling_dialect.py.
@@ -3378,6 +3495,8 @@ def parser_for_template(source: str | None):
         return Hy4OutputParser
     if kind == "ling32":
         return Ling32OutputParser
+    if kind == "nemochonk":
+        return NemochonkOutputParser
     if kind == "inkling2":
         return InklingOutputParser
     return JsonOutputParser if kind == "json" else OutputParser
