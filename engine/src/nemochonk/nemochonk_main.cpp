@@ -18,6 +18,11 @@
 // forward.hpp.  MTP blocks, vision, session reuse and the batch slots are not implemented yet.
 
 #include "strata/nemochonk/engine.hpp"
+#include "strata/nemochonk/placement.hpp"
+
+#ifdef STRATA_HAVE_NEMOCHONK_CUDA
+#include "strata/nemochonk/cuda.hpp"
+#endif
 
 #include "strata/quant/dequant.hpp"
 #include "strata/quant/types.hpp"
@@ -32,6 +37,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -72,6 +78,10 @@ public:
         Mat m;
         m.rows = rows;
         m.cols = cols;
+        // the raw view: a GPU backend reads the row blocks in their GGUF form
+        m.raw = base;
+        m.raw_type = type;
+        m.raw_row_bytes = row_bytes;
         m.row = [base, row_bytes, cols, type, scratch](int64_t r) -> const float* {
             return decode_row(type, base + (size_t) r * row_bytes, cols, scratch->data());
         };
@@ -254,7 +264,7 @@ std::vector<int32_t> parse_ids(const char* p) {
 }
 
 struct Serve {
-    Model& m;
+    Runner& m;
     int64_t ctx;
     int64_t eos;   // -1: none
     std::atomic<bool> stop{false};
@@ -412,7 +422,9 @@ void usage() {
                 "  the NemoChonk (nemochonk) reference path: the prompt's ids run through the model one at a time,\n"
                 "  then N tokens (default 0, greedy).  --serve speaks the engine protocol serve/server.py drives:\n"
                 "  READY, then GEN <max_new> [key=value ...] <ids> answered with PP / T / DONE (STOP cancels).\n"
-                "  --model may name any shard of a split model.\n");
+                "  --model may name any shard of a split model.\n"
+        "  --vram-experts N, --reserve-mib M, --ram-budget M, --nvme-dir DIR place the experts by tier\n"
+        "  (VRAM, pinned RAM, RAM, NVMe spill, CPU lane) for the CUDA path; --print-placement shows the table.\n");
 }
 
 }  // namespace
@@ -422,6 +434,9 @@ int run(int argc, char** argv) {
     std::vector<int64_t> tokens;
     int64_t max_new = 0, ctx_flag = 0;
     bool serve_mode = false;
+    int64_t vram_experts = -1, reserve_mib = -1, ram_budget_mib = -1;
+    std::vector<std::string> nvme_dirs;
+    bool print_placement = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&](const char* what) -> const char* {
@@ -452,6 +467,16 @@ int run(int argc, char** argv) {
             ctx_flag = std::atoll(next("--ctx"));
         } else if (a == "--serve") {
             serve_mode = true;
+        } else if (a == "--vram-experts") {
+            vram_experts = std::atoll(next("--vram-experts"));
+        } else if (a == "--reserve-mib") {
+            reserve_mib = std::atoll(next("--reserve-mib"));
+        } else if (a == "--ram-budget") {
+            ram_budget_mib = std::atoll(next("--ram-budget"));
+        } else if (a == "--nvme-dir") {
+            nvme_dirs.push_back(next("--nvme-dir"));
+        } else if (a == "--print-placement") {
+            print_placement = true;
         } else if (a == "--dump-logits") {
             dump = next("--dump-logits");
         } else if (a == "--help" || a == "-h") {
@@ -469,7 +494,7 @@ int run(int argc, char** argv) {
         std::fprintf(stderr, "strata-nemochonk: --model is required (--help)\n");
         return 2;
     }
-    if (!serve_mode && tokens.empty()) {
+    if (!serve_mode && !print_placement && tokens.empty()) {
         std::fprintf(stderr, "strata-nemochonk: --tokens is required: this runner takes token ids, not text\n");
         return 2;
     }
@@ -493,7 +518,63 @@ int run(int argc, char** argv) {
         if (ctx_flag > 0) ctx = ctx_flag;
         if (ctx <= 0) ctx = 32768;
         GgufWeights weights(model);
-        Model m(cfg, weights);
+        // The expert placement plan (opt-in): where each expert's weights live this run.
+        PlacementBudgets budgets;
+        const bool placement_requested =
+            vram_experts >= 0 || reserve_mib >= 0 || ram_budget_mib >= 0 || !nvme_dirs.empty();
+        PlacementPlan plan;
+        if (placement_requested || print_placement) {
+            std::vector<ExpertFootprint> feet;
+            for (int64_t l = 0; l < cfg.g.n_layers; ++l) {
+                if (((cfg.g.moe_layer_mask >> l) & 1ull) == 0) continue;
+                const Mat up = weights.mat("blk." + std::to_string(l) + ".ffn_up_exps.weight");
+                const Mat dn = weights.mat("blk." + std::to_string(l) + ".ffn_down_exps.weight");
+                if (!up || !dn) continue;
+                const int64_t per_expert = (int64_t) up.raw_row_bytes * cfg.g.n_ff +
+                                           (int64_t) dn.raw_row_bytes * cfg.g.n_ff_latent;
+                for (int64_t e = 0; e < cfg.g.n_expert; ++e) feet.push_back({l, e, per_expert, 0.0});
+            }
+            int64_t dev = 0;
+            if (const char* d = std::getenv("STRATA_NEMOCHONK_CUDA_DEVICE")) dev = std::atoll(d);
+#ifdef STRATA_HAVE_NEMOCHONK_CUDA
+            for (const CudaDeviceMemory& dm : cuda_device_memory())
+                if (dm.device == dev) {
+                    const int64_t reserve = (reserve_mib >= 0 ? reserve_mib : 1024) << 20;
+                    budgets.vram_bytes.push_back(std::max<int64_t>(0, dm.free_bytes - reserve));
+                    std::fprintf(stderr, "strata-nemochonk: placement for CUDA device %d (%lld MiB free, %lld MiB reserved)\n",
+                                 (int) dev, (long long) (dm.free_bytes >> 20), (long long) (reserve >> 20));
+                }
+#else
+            (void) dev;
+            std::fprintf(stderr, "strata-nemochonk: the placement flags need the CUDA path; this build streams nothing\n");
+#endif
+            if (ram_budget_mib >= 0) budgets.ram_pinned_bytes = ram_budget_mib << 20;
+            for (const std::string& dir : nvme_dirs) {
+                std::error_code ec;
+                const auto sp = std::filesystem::space(dir, ec);
+                budgets.nvme_bytes.push_back(ec ? 0 : (int64_t) sp.available);
+                budgets.nvme_dirs.push_back(dir);
+            }
+            budgets.cpu_lane_bytes = -1;
+            budgets.vram_experts = vram_experts;
+            plan = plan_expert_placement(feet, budgets);
+            std::fprintf(stderr, "strata-nemochonk: expert placement (%lld experts):\n%s",
+                         (long long) feet.size(), placement_table(plan).c_str());
+        }
+        if (print_placement) return 0;
+        std::unique_ptr<Runner> runner;
+#ifdef STRATA_HAVE_NEMOCHONK_CUDA
+        if (cuda_requested()) {
+            const int64_t need_ctx = serve_mode ? ctx : (int64_t) tokens.size() + max_new + 2;
+            runner = make_cuda_model(cfg, weights, need_ctx, err, placement_requested ? &plan : nullptr);
+            if (!runner)
+                std::fprintf(stderr,
+                             "strata-nemochonk: the CUDA path is unavailable, running the CPU reference: %s\n",
+                             err.c_str());
+        }
+#endif
+        if (!runner) runner = std::make_unique<Model>(cfg, weights);
+        Runner& m = *runner;
         if (serve_mode) {
             Serve s{m, ctx, eos};
             return s.run();

@@ -17,6 +17,13 @@
 #include "nemochonk_fixture.hpp"
 
 #include "strata/nemochonk/engine.hpp"
+#include "strata/nemochonk/placement.hpp"
+
+#include "strata/quant/dequant.hpp"
+
+#ifdef STRATA_HAVE_NEMOCHONK_CUDA
+#include "strata/nemochonk/cuda.hpp"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -244,10 +251,37 @@ void l2(std::vector<float>& x, float eps = 1e-6f) {
     for (float& f : x) f *= r;
 }
 
-bool run_tokens(Model& m, const std::vector<int64_t>& toks, std::vector<float>& last, std::string& err) {
+bool run_tokens(strata::nemochonk::Runner& m, const std::vector<int64_t>& toks, std::vector<float>& last,
+                std::string& err) {
     for (int64_t t : toks)
         if (!m.step(t, last, err)) return false;
     return true;
+}
+
+/// One row of a GSQ-RCO-style quant type (IQ2_XS, a type those packs use) through the same on-demand
+/// dequant path the runner's GgufWeights::mat uses: a block with d = 1.0 and deterministic codes
+/// decodes to finite, non-zero values.
+bool gsq_rco_row_decodes() {
+    using strata::quant::Type;
+    if (!strata::quant::can_dequant(Type::IQ2_XS)) return false;
+    const strata::quant::TypeInfo* ti = strata::quant::type_info(Type::IQ2_XS);
+    if (ti == nullptr) return false;
+    std::vector<uint8_t> block(ti->bytes);
+    uint32_t s = 12345;
+    for (uint8_t& b : block) {
+        s = s * 1664525u + 1013904223u;
+        b = (uint8_t) (s >> 24);
+    }
+    const uint16_t one = 0x3C00;   // fp16 1.0: the block's d
+    std::memcpy(block.data(), &one, 2);
+    std::vector<float> out((size_t) ti->blck);
+    if (!strata::quant::dequant_row(Type::IQ2_XS, block.data(), out.data(), ti->blck)) return false;
+    bool finite = true, nonzero = false;
+    for (float v : out) {
+        finite = finite && std::isfinite(v);
+        nonzero = nonzero || v != 0.0f;
+    }
+    return finite && nonzero;
 }
 
 /// The weights as GGUF tensors of F32 payloads (for --emit-model: a tiny file the runner can load).
@@ -628,6 +662,110 @@ int main(int argc, char** argv) {
               "with indexer top_k 1 the attention keeps the selected key only (kept position " + std::to_string(kept) +
                   ")" + (ok ? std::string() : ": " + err));
     }
+    {
+        // ---- GSQ-RCO compatibility: a type those packs carry decodes through the on-demand row path --
+        check(gsq_rco_row_decodes(), "a GSQ-RCO pack type (IQ2_XS) decodes through the on-demand row path");
+    }
+    {
+        // ---- the MoE placement planner: tiers fill hottest first, offsets are packed ---------------
+        using namespace strata::nemochonk;
+        constexpr int64_t MiB = 1024 * 1024;
+        std::vector<ExpertFootprint> feet;
+        for (int64_t l = 0; l < 2; ++l)
+            for (int64_t e = 0; e < 4; ++e)
+                feet.push_back({l, e, 100 * MiB, (double) (l * 4 + e)});   // (1,3) is the hottest
+        PlacementBudgets b;
+        b.vram_bytes = {250 * MiB, 150 * MiB};
+        b.ram_pinned_bytes = 150 * MiB;
+        b.ram_bytes = 100 * MiB;
+        b.nvme_bytes = {250 * MiB};
+        b.vram_experts = 3;   // only the three hottest are kept in VRAM
+        const PlacementPlan p = plan_expert_placement(feet, b);
+        const bool counts = p.tier_count[0] == 3 && p.tier_count[1] == 1 && p.tier_count[2] == 1 &&
+                            p.tier_count[3] == 2 && p.tier_count[4] == 1;
+        check(counts, "placement: VRAM (capped at 3), then pinned RAM, RAM, NVMe, CPU lane");
+        bool packed = true;
+        int64_t dev_used[2] = {0, 0}, nvme_used = 0;
+        for (const PlacedExpert& e : p.experts) {
+            if (e.tier == ExpertTier::kVram) {
+                packed = packed && e.offset == dev_used[e.tier_slot];
+                dev_used[e.tier_slot] += e.bytes;
+            } else if (e.tier == ExpertTier::kNvme) {
+                packed = packed && e.offset == nvme_used;
+                nvme_used += e.bytes;
+            }
+        }
+        check(packed && dev_used[0] == 200 * MiB && dev_used[1] == 100 * MiB && nvme_used == 200 * MiB,
+              "placement: the tier offsets are packed and the devices split 200 / 100 MiB");
+        bool hottest_first = false;
+        for (const PlacedExpert& e : p.experts) {
+            if (e.layer == 1 && e.expert == 3)
+                hottest_first = e.tier == ExpertTier::kVram && e.tier_slot == 0 && e.offset == 0;
+        }
+        check(hottest_first && !p.all_resident, "placement: the hottest expert is first; the CPU lane is not resident");
+        const std::string table = placement_table(p);
+        check(table.find("CPU lane") != std::string::npos && table.find("dev0") != std::string::npos,
+              "placement: the decision table names the tiers and devices");
+        PlacementBudgets big;
+        big.vram_bytes = {800 * MiB};
+        const PlacementPlan all = plan_expert_placement(feet, big);
+        check(all.tier_count[0] == 8 && all.all_resident, "placement: everything is VRAM-resident when it fits");
+    }
+#ifdef STRATA_HAVE_NEMOCHONK_CUDA
+    {
+        // ---- the CUDA forward agrees with the CPU reference on the same weights --------------------
+        if (!strata::nemochonk::cuda_available()) {
+            std::printf("  %-90s skipped (no CUDA device)\n", "the CUDA forward agrees with the CPU reference");
+        } else {
+            MapWeights W;
+            fill_from_layout(W, g);
+            Model cpu(cfg, W);
+            std::string err;
+            auto gpu = strata::nemochonk::make_cuda_model(cfg, W, 16, err);
+            std::vector<float> a, b;
+            const bool ok =
+                gpu != nullptr && run_tokens(cpu, {3, 1, 4, 2}, a, err) && run_tokens(*gpu, {3, 1, 4, 2}, b, err);
+            float worst = 0.0f;
+            if (ok)
+                for (size_t i = 0; i < a.size(); ++i)
+                    worst = std::max(worst, std::fabs(a[i] - b[i]) /
+                                               std::max(1.0f, std::max(std::fabs(a[i]), std::fabs(b[i]))));
+            std::printf("  CUDA/CPU worst relative logit difference: %.3g\n", (double) worst);
+            check(ok && near_vec(a, b, 2e-4f),
+                  "the CUDA forward agrees with the CPU reference" + (ok ? std::string() : ": " + err));
+        }
+    }
+
+    {
+        // ---- a placement plan (VRAM, RAM staging, NVMe spill, CPU lane) gives the same logits -----
+        if (strata::nemochonk::cuda_available()) {
+            using namespace strata::nemochonk;
+            MapWeights W;
+            fill_from_layout(W, g);
+            Model cpu(cfg, W);
+            std::vector<ExpertFootprint> feet;
+            for (int64_t l = 0; l < g.n_layers; ++l) {
+                if (((g.moe_layer_mask >> l) & 1ull) == 0) continue;
+                for (int64_t e = 0; e < g.n_expert; ++e) feet.push_back({l, e, 64 * 1024, 0.0});
+            }
+            fs::create_directories(tmp.path / "spill");
+            PlacementBudgets pb;
+            pb.vram_bytes = {64 * 1024};        // one expert: the rest is evicted
+            pb.ram_pinned_bytes = 64 * 1024;    // staged...
+            pb.nvme_bytes = {64 * 1024};        // ...then spilled
+            pb.nvme_dirs = {(tmp.path / "spill").string()};
+            const PlacementPlan plan = plan_expert_placement(feet, pb);
+            std::string err;
+            auto gpu = make_cuda_model(cfg, W, 16, err, &plan);
+            std::vector<float> a, b;
+            const bool ok = gpu != nullptr && run_tokens(cpu, {3, 1, 4, 2}, a, err) &&
+                            run_tokens(*gpu, {3, 1, 4, 2}, b, err);
+            check(ok && near_vec(a, b, 2e-4f),
+                  "a placement plan (VRAM/RAM/NVMe/CPU lane) gives the same logits" +
+                      (ok ? std::string() : ": " + err));
+        }
+    }
+#endif
     std::printf(g_fail ? "FAILED (%d)\n" : "ALL PASSED\n", g_fail);
     return g_fail ? 1 : 0;
 }

@@ -875,6 +875,22 @@ target_link_libraries(strata_plan INTERFACE strata_warnings)
 add_executable(strata-plan src/plan/plan_main.cpp)
 target_link_libraries(strata-plan PRIVATE strata_plan)
 
+# ---- strata_knapsack_profile -----------------------------------------------
+# The shared MoE expert-placement knapsack and its first-load profile cache
+# (include/strata/plan/knapsack_profile.hpp): pure C++, no GPU, no model header.
+add_library(strata_knapsack_profile STATIC src/plan/knapsack_profile.cpp)
+target_include_directories(strata_knapsack_profile PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_features(strata_knapsack_profile PUBLIC cxx_std_17)
+target_link_libraries(strata_knapsack_profile PUBLIC strata_warnings)
+target_compile_definitions(strata_knapsack_profile PRIVATE _CRT_SECURE_NO_WARNINGS)  # stdio / getenv, as the other targets
+
+if(STRATA_BUILD_TESTS)
+  # exact-DP optimality, determinism, the cache (hit/miss/refresh/corruption), overflow and 50k experts (no GPU)
+  add_executable(knapsack_profile_test tests/core/knapsack_profile_test.cpp)
+  target_link_libraries(knapsack_profile_test PRIVATE strata_knapsack_profile)
+  add_test(NAME knapsack_profile_test COMMAND knapsack_profile_test)
+endif()
+
 # ---- strata_core (GPU runtime) ---------------------------------------------
 # Only built when a GPU backend is on, so the Phase 1 targets keep working without a toolkit.
 strata_gpu_engine()
@@ -1096,6 +1112,30 @@ if(STRATA_BUILD_NEMOCHONK AND TARGET strata)
     target_link_libraries(strata_nemochonk PRIVATE strata_artifact strata_quant strata_warnings)
     add_executable(strata-nemochonk src/nemochonk/nemochonk_cli.cpp)
     target_link_libraries(strata-nemochonk PRIVATE strata_nemochonk)
+    # The CUDA forward (src/nemochonk/nemochonk_gpu.cu): opt-in at run time (STRATA_NEMOCHONK_CUDA=1)
+    # and built with the engine's CUDA kernels, whose native quantized GEMV reads the GGUF rows.  The
+    # CPU reference stays the default and the fallback.
+    if(STRATA_ENABLE_CUDA AND TARGET strata_kernels AND NOT STRATA_HIP_GFX906)
+      add_library(strata_nemochonk_cuda STATIC src/nemochonk/nemochonk_gpu.cu)
+      # iq_kernels references the sm_120 NVFP4 decode entry points; strata_pf_fp4 owns their
+      # definitions, and when that library is not part of this configuration the documented
+      # absent stub supplies them (it reports the kernels unavailable and changes no result).
+      if(NOT TARGET strata_pf_fp4)
+        target_sources(strata_nemochonk_cuda PRIVATE src/kernels/cuda/nvfp4_decode_sm120_absent.cpp)
+      endif()
+      target_include_directories(strata_nemochonk_cuda PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+      target_link_libraries(strata_nemochonk_cuda PUBLIC strata_artifact strata_quant
+                            PRIVATE strata_kernels ${_strata_gpu_runtime_target} strata_warnings)
+      target_compile_definitions(strata_nemochonk_cuda PUBLIC STRATA_HAVE_NEMOCHONK_CUDA=1)
+      target_link_libraries(strata_nemochonk PRIVATE strata_nemochonk_cuda)
+      if(TARGET nemochonk_forward_test)
+        target_link_libraries(nemochonk_forward_test PRIVATE strata_nemochonk_cuda)
+      endif()
+    endif()
+    if(TARGET nemochonk_forward_test)
+      # the on-demand row dequant path the runner uses, for the GSQ-RCO-type check
+      target_link_libraries(nemochonk_forward_test PRIVATE strata_quant)
+    endif()
     target_link_libraries(strata PRIVATE strata_nemochonk)
     target_compile_definitions(strata PRIVATE STRATA_HAVE_NEMOCHONK=1)
   else()

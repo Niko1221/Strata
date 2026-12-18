@@ -40,6 +40,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -58,6 +59,12 @@ struct Mat {
     int64_t cols = 0;
     /// Row `r`, `cols` values.  Valid until the next call: a quantized source dequantizes into scratch.
     std::function<const float*(int64_t r)> row;
+    /// Optional raw view for a GPU backend: the tensor's bytes as stored (GGUF row-major, `rows` rows
+    /// of `raw_row_bytes`), `raw_type` a quant::Type id.  nullptr: no raw view, so a GPU backend
+    /// widens row() on the host instead.  The bytes outlive the Mat (they belong to the file).
+    const uint8_t* raw = nullptr;
+    uint32_t raw_type = 0;
+    size_t raw_row_bytes = 0;
 
     explicit operator bool() const { return rows > 0 && cols > 0 && static_cast<bool>(row); }
 };
@@ -88,8 +95,20 @@ struct Config {
     bool router_bias_on_logits = false; ///< router_bias_space == "logit" (Nano is "score")
 };
 
+/// The step contract of a NemoChonk backend: the CPU reference Model below, and the CUDA model of a
+/// CUDA build (src/nemochonk/nemochonk_gpu.cu, opt-in through STRATA_NEMOCHONK_CUDA=1).  The runner
+/// drives one through a pointer; both give the same tokens the same logits, to float rounding.
+class Runner {
+public:
+    virtual ~Runner() = default;
+    virtual const Config& config() const = 0;
+    virtual void reset() = 0;
+    virtual bool step(int64_t token, std::vector<float>& logits, std::string& err) = 0;
+    virtual int64_t position() const = 0;
+};
+
 /// The forward's recurrent state: one decode step at a time, positions 0.. in order.
-class Model {
+class Model final : public Runner {
 public:
     Model(Config config, const WeightSource& weights) : cfg_(std::move(config)), w_(weights) {
         const core::ModelGeometry& g = cfg_.g;
@@ -134,10 +153,10 @@ public:
         cap_ = kInitialContext;
     }
 
-    const Config& config() const { return cfg_; }
+    const Config& config() const override { return cfg_; }
 
     /// Forgets every token: streams, KV, indexer keys, GDP state and conv state.
-    void reset() {
+    void reset() override {
         pos_ = 0;
         std::fill(streams_.begin(), streams_.end(), 0.0f);
         for (auto& c : kv_) std::fill(c.begin(), c.end(), 0.0f);
@@ -148,7 +167,7 @@ public:
 
     /// Runs token `token` at the current position and fills `logits` (n_vocab).  False with `err` when
     /// the metadata or a tensor cannot be read.
-    bool step(int64_t token, std::vector<float>& logits, std::string& err) {
+    bool step(int64_t token, std::vector<float>& logits, std::string& err) override {
         try {
             const core::ModelGeometry& g = cfg_.g;
             if (token < 0 || token >= g.n_vocab) {
@@ -199,7 +218,7 @@ public:
     }
 
     /// The number of tokens run so far.
-    int64_t position() const { return pos_; }
+    int64_t position() const override { return pos_; }
 
 private:
     static constexpr int64_t kInitialContext = 16;
