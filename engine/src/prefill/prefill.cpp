@@ -23,6 +23,8 @@
 #include "strata/prefill/switch_point_rule.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/r9700_q4_pf.hpp"
+#include "strata/core/kqp_amd.hpp"
+#include "strata/core/kqp_switches.hpp"
 #include "strata/quant/types.hpp"
 #include "strata/prefill/fewrows.hpp"
 #include "strata/prefill/gp100_prompt_default.hpp"
@@ -307,8 +309,15 @@ void down(const Layer&, void*) {}
 namespace strata::metal_engine {
 bool window_ensure(const strata::core::ModelGeometry& g, strata::core::SessionState& ss, int64_t max_cells, std::string& err);
 bool prompt_taps(const std::vector<int>& layers, int64_t first_pos, const std::function<bool(const float*, int64_t, int64_t, std::string&)>& cb, std::string& err, bool block_input = false);   // dflash2.inc
+struct MetalPromptSeg {
+    const int64_t* tokens = nullptr;
+    int64_t n = 0;
+    int64_t pos0 = 0;
+    strata::core::SessionState* ss = nullptr;
+};
 bool prompt_run(const int64_t* tokens, int64_t n, int64_t pos0, const float* const* embd_rows,
                 const std::function<bool(const float*, int64_t, int64_t, std::string&)>& on_chunk, std::string& err);
+bool prompt_run_multi(const std::vector<MetalPromptSeg>& segs, std::string& err);
 }  // namespace strata::metal_engine
 #endif
 
@@ -6030,7 +6039,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (half == 0 && strata::core::r9700_pf_fast() && r97_bf16_tap && !m.f16_io && !m.mixed_bf_lo && m.mixed_bf != nullptr) {
                     tap_bf16 = true;
                 }
-                if (half == 1 && strata::core::r9700_pf_fast() && r97_skip_dead_mix && !m.f16_io &&
+                if (half == 1 && ((strata::core::r9700_pf_fast() && r97_skip_dead_mix) || strata::core::kqp_amd_pf()) && !m.f16_io &&
 #ifdef STRATA_WITH_LOOP
                     !loop_on &&
 #endif
@@ -6961,6 +6970,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #else
                     const bool fused_l = (use_mmq && stream_all && no_peer && !lay.native && fused::enabled()) || fused_nat;
 #endif
+#if defined(STRATA_HIP_GFX1150)
+                    if (fused::pp890_moe_active() && fused::pp890_log_on()) {   // STRATA_PP890_MOE: once a layer, what decides whether its experts take the fused path (stderr)
+                        static std::atomic<uint64_t> pp890_said{0};
+                        if (l >= 0 && l < 64 && (pp890_said.fetch_or(1ull << l) & (1ull << l)) == 0)
+                            std::fprintf(stderr, "strata: PP890_MOE layer %d: gate/up %d down %d | use_mmq %d fused_only %d stream_all %d no_peer %d native %d supported %d => fused %d | chunk %lld floor %lld ring %lld src %d\n",
+                                         (int) l, mmq_gt, mmq_dt, (int) use_mmq, (int) fused_only, (int) stream_all, (int) no_peer, (int) lay.native,
+                                         (int) fused::native_supported(mmq_gt, mmq_dt), (int) fused_l, (long long) T, (long long) stream_all_min(), (long long) m.ring, (int) (m.src != nullptr));
+                    }
+#endif
                     bool dm16_used = false;   // STRATA_PF_DM16: this layer's down rows are FP16 (fused::dm_f16_used() after the experts)
                     bool fz_staged_l = false;   // P4-SMALL: this staged chunk's groups ran on the fused kernels (GU / H hold their tables and int8 rows)
                     if (m.group_cap > 0 && (fused_l || !use_mmq)) {   // GU / H / Hq are one group's size
@@ -7029,8 +7047,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             strata::kernels::hadamard_rows(m.mixed, m.Xr, T, N, had_block, had_sx, m.cs);
                             fused::quantize_act_native(m.Xr, T, N, m.Xq, m.cs);
                         } else if (fused_nat) {
-                            // When native_h12p_kernel (FP16 WMMA on m.mixed_h) handles this layer, skip unused INT8 activation quant
-                            if (!(strata::core::r9700_pf_active() && !had_gu && !had_d && fused::h11p_wanted() && fused::h11p_takes_pair(mmq_gt, mmq_dt)))
+                            // When native_h12p/h11p (FP16 WMMA on m.mixed_h) handles this layer, skip unused INT8 activation quant
+                            if (!((strata::core::r9700_pf_active() || (strata::core::kqp_amd_pf() && m.mixed_h != nullptr)) && !had_gu && !had_d && fused::h11p_wanted() && fused::h11p_takes_pair(mmq_gt, mmq_dt)))
                                 fused::quantize_act_native(m.mixed, T, N, m.Xq, m.cs);
                         }
                         else fused::quantize_act(m.mixed, T, N, m.Xq, m.cs);
@@ -10495,6 +10513,23 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
 bool Prefill::run_multi(const std::vector<Seg>& segs, std::string& err) {
     err.clear();
     if (segs.empty()) { err = "prefill: no prompt"; return false; }
+#if defined(STRATA_GPU_METAL)
+    if (strata::core::kqp_metal_enabled()) {   // the Metal multi-prompt read is STRATA_KQP_METAL's; off: the path of 0.2.33 below
+    if (hand_in_ != nullptr || !impl_) { err = "prefill: multi-prompt read declined (chunk hand-off in use)"; return false; }
+    if (!tap_layers_.empty()) { err = "prefill: multi-prompt read declined (the DFlash2 prompt taps are for one prompt)"; return false; }
+    std::vector<strata::metal_engine::MetalPromptSeg> msegs;
+    msegs.reserve(segs.size());
+    for (const Seg& sg : segs) {
+        strata::metal_engine::MetalPromptSeg ms;
+        ms.tokens = sg.tokens;
+        ms.n = sg.n;
+        ms.pos0 = sg.pos0;
+        ms.ss = (!sg.stage_ss.empty() && sg.stage_ss[0] != nullptr) ? sg.stage_ss[0] : impl_->ss;
+        msegs.push_back(ms);
+    }
+    return strata::metal_engine::prompt_run_multi(msegs, err);
+    }
+#endif
     int64_t total = 0;
     for (const Seg& sg : segs) total += sg.n;
     std::string why;
@@ -12029,6 +12064,36 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                          (long long) p->stats_.experts_resident, (long long) p->stats_.experts_streamed);
     }
     return true;
+}
+
+bool Prefill::run_into_slot(core::SessionState& dst_ss, const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
+    if (!impl_ || impl_->ss == nullptr) {
+        err = "prefill: run_into_slot before init";
+        return false;
+    }
+    if (next_ != nullptr) {
+        err = "prefill: run_into_slot is single-stage only";
+        return false;
+    }
+    core::SessionState* const main_ss = impl_->ss;
+    const core::PleRun saved_ple = dst_ss.ple;
+    dst_ss.ple = main_ss->ple;
+    if (dst_ss.ple.ready()) {
+        dst_ss.ple.hist = dst_ss.ple_hist;
+        dst_ss.ple.prev = dst_ss.ple_prev;
+    }
+    impl_->ss = &dst_ss;
+    struct Restore {
+        Impl* imp;
+        core::SessionState* main_s;
+        core::SessionState* dst_s;
+        core::PleRun saved;
+        ~Restore() {
+            imp->ss = main_s;
+            dst_s->ple = saved;
+        }
+    } restore{impl_.get(), main_ss, &dst_ss, saved_ple};
+    return run(tokens, n, pos0, err);
 }
 
 }  // namespace strata::prefill

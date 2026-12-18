@@ -10,7 +10,7 @@
 # building for a pre-Ampere arch would produce a binary that runs and is wrong about its own performance, which is
 # the worst of both outcomes.
 cmake_minimum_required(VERSION 3.24)
-project(strata VERSION 0.1.83 LANGUAGES CXX)
+project(strata VERSION 0.1.84 LANGUAGES CXX)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_geometry.cmake)   # -DSTRATA_GEOMETRY=<name>: the model shape the kernels are compiled for (default flash_next, no flag added)
 # The build is cut by backend (cleanup 5.4): each file below only DEFINES macros (strata_<part>()), which run here, in this scope, at the place their
 # block used to be - so this file reads in the order the old single CMakeLists.txt evaluated.
@@ -125,10 +125,10 @@ endif()
 # and 8 for CUDA, which loads every kernel at start (CUDA_MODULE_LOADING=EAGER: the wide kernels would take VRAM from
 # the expert cache of every card); -DSTRATA_WINDOW_MAX_T=16 builds the wide CUDA engine.
 option(STRATA_BW_Q4_BUILD "opt-in Blackwell sm_120a-real build additions for STRATA_BW_Q4=1 (default OFF)" OFF)
-set(STRATA_WINDOW_MAX_T "auto" CACHE STRING "rows of a verify / batch window: 8, 12, 16, 32, 64 or auto (Blackwell 64, HIP 16, CUDA 8)")
-set_property(CACHE STRATA_WINDOW_MAX_T PROPERTY STRINGS auto 8 12 16 32 64)
-if(NOT STRATA_WINDOW_MAX_T STREQUAL "auto" AND NOT STRATA_WINDOW_MAX_T STREQUAL "8" AND NOT STRATA_WINDOW_MAX_T STREQUAL "12" AND NOT STRATA_WINDOW_MAX_T STREQUAL "16" AND NOT STRATA_WINDOW_MAX_T STREQUAL "32" AND NOT STRATA_WINDOW_MAX_T STREQUAL "64")
-  message(FATAL_ERROR "STRATA_WINDOW_MAX_T must be auto, 8, 12, 16, 32 or 64 (got '${STRATA_WINDOW_MAX_T}')")
+set(STRATA_WINDOW_MAX_T "auto" CACHE STRING "rows of a verify / batch window: 8, 12, 16, 32, 64, 128 or auto (Blackwell 64, HIP 16, CUDA 8)")
+set_property(CACHE STRATA_WINDOW_MAX_T PROPERTY STRINGS auto 8 12 16 32 64 128)
+if(NOT STRATA_WINDOW_MAX_T STREQUAL "auto" AND NOT STRATA_WINDOW_MAX_T STREQUAL "8" AND NOT STRATA_WINDOW_MAX_T STREQUAL "12" AND NOT STRATA_WINDOW_MAX_T STREQUAL "16" AND NOT STRATA_WINDOW_MAX_T STREQUAL "32" AND NOT STRATA_WINDOW_MAX_T STREQUAL "64" AND NOT STRATA_WINDOW_MAX_T STREQUAL "128")
+  message(FATAL_ERROR "STRATA_WINDOW_MAX_T must be auto, 8, 12, 16, 32, 64 or 128 (got '${STRATA_WINDOW_MAX_T}')")
 endif()
 if(STRATA_ENABLE_HIP OR STRATA_ENABLE_CUDA)
   if(STRATA_WINDOW_MAX_T STREQUAL "auto")
@@ -705,6 +705,31 @@ if(STRATA_BUILD_TESTS)
   add_executable(nv8211_rule_test tests/core/nv8211_rule_test.cpp)
   target_include_directories(nv8211_rule_test PRIVATE include)
   add_test(NAME nv8211_rule_test COMMAND nv8211_rule_test)
+
+  # STRATA_KQP_CUDA switch resolver and per-device capability gate (strata/core/kqp_cuda.hpp, header-only, no GPU)
+  add_executable(kqp_cuda_rule_test tests/core/kqp_cuda_rule_test.cpp)
+  target_include_directories(kqp_cuda_rule_test PRIVATE include)
+  add_test(NAME kqp_cuda_rule_test COMMAND kqp_cuda_rule_test)
+
+  # STRATA_KQP_METAL / STRATA_KQP_SPILL helpers (strata/core/kqp_switches.hpp, header-only, no GPU)
+  add_executable(kqp_switches_test tests/kqp_switches_test.cpp)
+  target_include_directories(kqp_switches_test PRIVATE include)
+  add_test(NAME kqp_switches_test COMMAND kqp_switches_test)
+
+  # --batch with per-chat drafters on a short card: the drafters give way, never the slots (strata/core/slot_drafter_fit.hpp, header-only, no GPU)
+  add_executable(slot_drafter_fit_test tests/core/slot_drafter_fit_test.cpp)
+  target_include_directories(slot_drafter_fit_test PRIVATE include)
+  add_test(NAME slot_drafter_fit_test COMMAND slot_drafter_fit_test)
+
+  # STRATA_REPEATABLE: every miss on the CPU, the adaptive swaps kept, given values win (strata/core/repeatable_mode.hpp, header-only, no GPU)
+  add_executable(repeatable_mode_test tests/core/repeatable_mode_test.cpp)
+  target_include_directories(repeatable_mode_test PRIVATE include)
+  add_test(NAME repeatable_mode_test COMMAND repeatable_mode_test)
+
+  # The SYCL engine's B70 burst co-read admission: off unless STRATA_KQP_B70_BURST_ADMIT is set (strata/core/kqp_b70_burst.hpp, header-only, no GPU)
+  add_executable(kqp_b70_burst_test tests/core/kqp_b70_burst_test.cpp)
+  target_include_directories(kqp_b70_burst_test PRIVATE include)
+  add_test(NAME kqp_b70_burst_test COMMAND kqp_b70_burst_test)
 
   # Value-checked env-flag helpers (strata/core/env_flag.hpp): explicit "=0" must parse as OFF (header-only, no GPU)
   add_executable(env_flag_test tests/core/env_flag_test.cpp)
