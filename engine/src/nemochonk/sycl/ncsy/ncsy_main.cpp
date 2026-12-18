@@ -172,6 +172,9 @@ int main(int argc, char** argv) {
     std::string prompts, dump;
     int gen = 16, bench_prefill = 0, bench_decode = 0;
     bool golden = false;
+    std::vector<int> speed_sizes;
+    int speed_decode = 64;
+    std::string speed_tokens;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto nx = [&]() -> std::string { if (i + 1 >= argc) { std::fprintf(stderr, "missing value for %s\n", a.c_str()); std::exit(2); } return argv[++i]; };
@@ -188,6 +191,9 @@ int main(int argc, char** argv) {
         else if (a == "--prof") o.prof = true;
         else if (a == "--golden") golden = true;
         else if (a == "--bench-prefill") bench_prefill = std::atoi(nx().c_str());
+        else if (a == "--speed") { std::istringstream ss(nx()); std::string t; while (std::getline(ss, t, '_')) { std::istringstream s2(t); std::string u; while (std::getline(s2, u, ',')) speed_sizes.push_back(std::atoi(u.c_str())); } }
+        else if (a == "--speed-decode") speed_decode = std::atoi(nx().c_str());
+        else if (a == "--speed-tokens") speed_tokens = nx();
         else if (a == "--bench-decode") bench_decode = std::atoi(nx().c_str());
         else { std::fprintf(stderr, "unknown arg %s\n", a.c_str()); return 2; }
     }
@@ -266,6 +272,46 @@ int main(int argc, char** argv) {
             }
         }
         if (df) std::fclose(df);
+        if (!speed_sizes.empty()) {
+            // speed rows: real token stream (cycled), prefill at each size then a greedy decode at that context; JSON to stdout lines "SPEED {...}"
+            std::vector<int32_t> pool_ids;
+            {
+                std::ifstream f(speed_tokens);
+                std::string line;
+                while (std::getline(f, line)) {
+                    std::istringstream ss(line);
+                    std::string nm;
+                    ss >> nm;
+                    int x;
+                    while (ss >> x) pool_ids.push_back(x);
+                }
+            }
+            if (pool_ids.empty()) { std::fprintf(stderr, "no --speed-tokens\n"); return 2; }
+            for (int P : speed_sizes) {
+                std::vector<int32_t> ids(P);
+                for (int i = 0; i < P; ++i) ids[i] = pool_ids[i % pool_ids.size()];
+                E.reset();
+                E.n_hit = E.n_miss = E.n_ram_hit = E.n_disk_hit = 0;
+                const double t0 = now_s();
+                E.forward(ids.data(), P, nullptr, 1);
+                const double t1 = now_s();
+                const long h1 = E.n_hit, m1 = E.n_miss, rr1 = E.n_ram_hit, dd1 = E.n_disk_hit;
+                if (o.prof) { for (auto& kv : E.prof.t) std::printf("PROF-PREFILL %-14s %8.3fs  calls %ld\n", kv.first.c_str(), kv.second, E.prof.n[kv.first]); E.prof.t.clear(); E.prof.n.clear(); }
+                // decode: the first token from the prefill logits, then speed_decode steps
+                int32_t tok = E.next_token_greedy();
+                E.n_hit = E.n_miss = 0;
+                const double d0 = now_s();
+                for (int g = 0; g < speed_decode; ++g) {
+                    E.forward(&tok, 1, nullptr, 1);
+                    tok = E.next_token_greedy();
+                }
+                const double d1 = now_s();
+                std::printf("SPEED {\"prefill_tokens\": %d, \"prefill_s\": %.3f, \"prefill_tok_s\": %.1f, \"decode_tokens\": %d, \"decode_s\": %.3f, \"decode_tok_s\": %.2f, "
+                            "\"prefill_expert_layer_hits\": %ld, \"prefill_expert_layer_misses\": %ld, \"decode_expert_hits\": %ld, \"decode_expert_misses\": %ld, \"misses_from_ram_tier\": %ld, \"misses_from_pack_file\": %ld, \"vram_free_gib\": %.2f}\n",
+                            P, t1 - t0, P / (t1 - t0), speed_decode, d1 - d0, speed_decode / (d1 - d0), h1, m1, E.n_hit, E.n_miss, rr1, dd1, E.free_gib());
+                std::fflush(stdout);
+            }
+        }
         if (bench_prefill > 0) {
             std::vector<int32_t> ids(bench_prefill);
             for (int i = 0; i < bench_prefill; ++i) ids[i] = 1000 + (i * 7919) % 50000;

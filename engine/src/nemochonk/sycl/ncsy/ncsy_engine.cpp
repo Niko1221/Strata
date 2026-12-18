@@ -98,7 +98,7 @@ void Engine::load(const Opts& op) {
     double fg = free_gib();
     double budget = fg > 0 ? fg - o.reserve_gib : 20.0;
     if (o.pool_gib >= 0) budget = std::min(budget, o.pool_gib);
-    std::fprintf(stderr, "[ncsy] VRAM free %.2f GiB after trunk+state; expert pool budget %.2f GiB\n", fg, budget);
+    std::fprintf(stderr, "[ncsy] VRAM free %.2f GiB after trunk+state+buffers (tracked %.2f GiB); expert pool budget %.2f GiB\n", fg, tracked_bytes / 1073741824.0, budget);
     if (!ents.empty() && budget > 0.1) {
         std::vector<int> order(ents.size());
         std::iota(order.begin(), order.end(), 0);
@@ -208,7 +208,9 @@ void Engine::alloc_state() {
     am_d = dalloc<int32_t>(16); sel_d = dalloc<int32_t>(C * 2048);
     qin = dalloc<float>(C * 3072); qi = dalloc<float>(C * 512); wi = dalloc<float>(C * 4);
     scores = dalloc<float>(C * static_cast<size_t>(o.max_ctx));
+    dpart = dalloc<float>(16 * 8 * 258);
     cur = st_a; alt = st_b;
+    std::fprintf(stderr, "[ncsy] state buffers done, device bytes tracked %.2f GiB (ctx %d, chunk %d)\n", tracked_bytes / 1073741824.0, o.max_ctx, CH);
     reset();
 }
 
@@ -260,6 +262,7 @@ void Engine::gdp_layer(int lid, int Tn) {
 void Engine::dsa_layer(int lid, int Tn) {
     const std::string pf = "layers." + std::to_string(lid) + ".attention.";
     const int di = dsa_idx.at(lid);
+    double tt = now_s();
     // xa holds the raw normalized input; wq needs the rotated copy
     q.memcpy(xt, xa, sizeof(float) * static_cast<size_t>(Tn) * D);
     {
@@ -274,6 +277,7 @@ void Engine::dsa_layer(int lid, int Tn) {
     { const Tensor& t = T(pf + "indexer.wk.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, ikr, Tn); }
     layernorm_rows(q, ikr, reinterpret_cast<const float*>(T(pf + "indexer.k_norm.weight").dev), reinterpret_cast<const float*>(T(pf + "indexer.k_norm.bias").dev),
                    ikc[di] + static_cast<size_t>(past) * 128, Tn, 128, 1e-6f);
+    tick("dsa_qkv", tt); tt = now_s();
     const int kvlen = past + Tn;
     const int32_t* sel = nullptr;
     if (kvlen > 2048) {
@@ -285,8 +289,12 @@ void Engine::dsa_layer(int lid, int Tn) {
         dsa_topk(q, scores, static_cast<size_t>(o.max_ctx), sel_d, Tn, past, 2048);
         sel = sel_d;
     }
-    dsa_attn(q, qd, kc[di], vc[di], sel, 2048, ato, Tn, past);
+    tick("dsa_indexer", tt); tt = now_s();
+    if (Tn == 1) dsa_attn_decode(q, qd, kc[di], vc[di], sel, 2048, ato, past, dpart);
+    else dsa_attn(q, qd, kc[di], vc[di], sel, 2048, ato, Tn, past);
+    tick("dsa_attn", tt); tt = now_s();
     GEMV_T(pf + "wo.weight", ato, um, Tn);
+    tick("dsa_wo", tt);
 }
 
 void Engine::dense_ffn(int lid, int Tn) {

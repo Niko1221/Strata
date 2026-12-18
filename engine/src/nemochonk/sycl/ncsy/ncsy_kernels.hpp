@@ -60,9 +60,11 @@ inline float sb_weight(const uint8_t* pl, int t, float eff, const uint8_t* e8p) 
     }
 }
 
+// E2M1 value of a 4-bit code (branch-free arithmetic: no private-memory table lookups)
 inline float mx_lut(int n) {
-    const float v[8] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
-    return (n & 8) ? -v[n & 7] : v[n & 7];
+    const int m = n & 7;
+    const float mag = (m < 4) ? 0.5f * static_cast<float>(m) : static_cast<float>((2 + (m & 1)) << ((m - 4) >> 1));
+    return (n & 8) ? -mag : mag;
 }
 inline float ue8m0(uint8_t e) { return sycl::ldexp(1.0f, static_cast<int>(e) - 127); }
 
@@ -790,12 +792,96 @@ inline void dsa_attn(sycl::queue& q, const float* qv, const float* K, const floa
             float tot = 0.f;
             for (int i = 0; i < 16; ++i) tot += red[16 + i];
             const float inv = 1.0f / tot;
-            float acc = 0.f;
-            for (int j = 0; j < S; ++j) {
-                const int key = use_sel ? sel[static_cast<size_t>(t) * topk + j] : j;
-                acc += sc[j] * V[static_cast<size_t>(key) * 256 + tid];
+            float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+            int j = 0;
+            for (; j + 3 < S; j += 4) {  // four independent loads in flight
+                const int k0 = use_sel ? sel[static_cast<size_t>(t) * topk + j] : j;
+                const int k1 = use_sel ? sel[static_cast<size_t>(t) * topk + j + 1] : j + 1;
+                const int k2 = use_sel ? sel[static_cast<size_t>(t) * topk + j + 2] : j + 2;
+                const int k3 = use_sel ? sel[static_cast<size_t>(t) * topk + j + 3] : j + 3;
+                const float v0 = V[static_cast<size_t>(k0) * 256 + tid], v1 = V[static_cast<size_t>(k1) * 256 + tid];
+                const float v2 = V[static_cast<size_t>(k2) * 256 + tid], v3 = V[static_cast<size_t>(k3) * 256 + tid];
+                a0 += sc[j] * v0; a1 += sc[j + 1] * v1; a2 += sc[j + 2] * v2; a3 += sc[j + 3] * v3;
             }
-            out[(static_cast<size_t>(t) * 16 + hh) * 256 + tid] = acc * inv;
+            for (; j < S; ++j) {
+                const int key = use_sel ? sel[static_cast<size_t>(t) * topk + j] : j;
+                a0 += sc[j] * V[static_cast<size_t>(key) * 256 + tid];
+            }
+            out[(static_cast<size_t>(t) * 16 + hh) * 256 + tid] = ((a0 + a1) + (a2 + a3)) * inv;
+        });
+    });
+}
+
+// decode (one token): the keys are split over chunks of 256, one work-group per (head, chunk), then a small combine kernel.
+// part: [16][8][258] floats of scratch (m, l, o[256])
+inline void dsa_attn_decode(sycl::queue& q, const float* qv, const float* K, const float* V, const int32_t* sel, int topk, float* out, int past, float* part) {
+    const int n = past + 1;
+    const bool use_sel = n > topk;
+    const int S = use_sel ? topk : n;
+    const int nch = (S + 255) / 256;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sc(sycl::range<1>(256), h);
+        sycl::local_accessor<float, 1> red(sycl::range<1>(32), h);
+        h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(nch) * 16 * 256, 256), [=](sycl::nd_item<1> it) NCSY_SG16 {
+            const int grp = static_cast<int>(it.get_group(0));
+            const int c = grp / 16, hh = grp % 16;
+            const int tid = static_cast<int>(it.get_local_id(0));
+            auto sg = it.get_sub_group();
+            const int l = static_cast<int>(sg.get_local_linear_id());
+            const int sgid = tid >> 4;
+            const float* qh = qv + static_cast<size_t>(hh) * 256;
+            float qr[16];
+            for (int e = 0; e < 16; ++e) qr[e] = qh[l + 16 * e];
+            const int j0 = c * 256, j1 = sycl::min(S, j0 + 256);
+            float mx = -3.0e38f;
+            for (int j = j0 + sgid; j < j1; j += 16) {
+                const int key = use_sel ? sel[j] : j;
+                const float* kr = K + static_cast<size_t>(key) * 256;
+                float d = 0.f;
+                for (int e = 0; e < 16; ++e) d += qr[e] * kr[l + 16 * e];
+                d = sycl::reduce_over_group(sg, d, sycl::plus<float>()) * 0.0625f;
+                if (l == 0) sc[j - j0] = d;
+                mx = sycl::fmax(mx, d);
+            }
+            if (l == 0) red[sgid] = mx;
+            sycl::group_barrier(it.get_group());
+            float gm = -3.0e38f;
+            for (int i = 0; i < 16; ++i) gm = sycl::fmax(gm, red[i]);
+            sycl::group_barrier(it.get_group());
+            float sum = 0.f;
+            for (int j = tid; j < j1 - j0; j += 256) {
+                const float e = sycl::exp(sc[j] - gm);
+                sc[j] = e;
+                sum += e;
+            }
+            sum = sycl::reduce_over_group(sg, sum, sycl::plus<float>());
+            if (l == 0) red[16 + sgid] = sum;
+            sycl::group_barrier(it.get_group());
+            float tot = 0.f;
+            for (int i = 0; i < 16; ++i) tot += red[16 + i];
+            float acc = 0.f;
+            for (int j = j0; j < j1; ++j) {
+                const int key = use_sel ? sel[j] : j;
+                acc += sc[j - j0] * V[static_cast<size_t>(key) * 256 + tid];
+            }
+            float* po = part + (static_cast<size_t>(hh) * 8 + c) * 258;
+            po[2 + tid] = acc;
+            if (tid == 0) { po[0] = gm; po[1] = tot; }
+        });
+    });
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(16 * 256, 256), [=](sycl::nd_item<1> it) {
+            const int hh = static_cast<int>(it.get_group(0)), d = static_cast<int>(it.get_local_id(0));
+            const float* base = part + static_cast<size_t>(hh) * 8 * 258;
+            float M = -3.0e38f;
+            for (int c = 0; c < nch; ++c) M = sycl::fmax(M, base[c * 258]);
+            float L = 0.f, acc = 0.f;
+            for (int c = 0; c < nch; ++c) {
+                const float w = sycl::exp(base[c * 258] - M);
+                L += base[c * 258 + 1] * w;
+                acc += base[c * 258 + 2 + d] * w;
+            }
+            out[static_cast<size_t>(hh) * 256 + d] = acc / L;
         });
     });
 }
@@ -806,21 +892,26 @@ inline void dsa_attn(sycl::queue& q, const float* qv, const float* K, const floa
 // ---------------------------------------------------------------------------------------------
 inline void dsa_scores(sycl::queue& q, const float* qi, const float* wi, const float* IK, float* scores, size_t stride, int T, int past) {
     const int nmax = past + T;
+    const size_t g1 = (static_cast<size_t>(nmax) + 3) / 4 * 4 * 16;
     q.submit([&](sycl::handler& h) {
-        h.parallel_for(sycl::nd_range<2>(sycl::range<2>(T, (static_cast<size_t>(nmax) + 63) / 64 * 64), sycl::range<2>(1, 64)), [=](sycl::nd_item<2> it) {
+        h.parallel_for(sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(T), g1), sycl::range<2>(1, 64)), [=](sycl::nd_item<2> it) NCSY_SG16 {
+            auto sg = it.get_sub_group();
             const int t = static_cast<int>(it.get_global_id(0));
-            const int j = static_cast<int>(it.get_global_id(1));
-            const int n = past + t + 1;
-            if (j >= n) return;
+            const int j = static_cast<int>(it.get_global_id(1) >> 4);
+            const int l = static_cast<int>(sg.get_local_linear_id());
+            if (j >= past + t + 1) return;
             const float* kr = IK + static_cast<size_t>(j) * 128;
+            float k8[8];
+            for (int e = 0; e < 8; ++e) k8[e] = kr[l + 16 * e];
             const float* qt = qi + static_cast<size_t>(t) * 512;
             float tot = 0.f;
             for (int hh = 0; hh < 4; ++hh) {
                 float d = 0.f;
-                for (int e = 0; e < 128; ++e) d += qt[hh * 128 + e] * kr[e];
+                for (int e = 0; e < 8; ++e) d += qt[hh * 128 + l + 16 * e] * k8[e];
+                d = sycl::reduce_over_group(sg, d, sycl::plus<float>());
                 tot += (d > 0.f ? d : 0.f) * wi[t * 4 + hh];
             }
-            scores[static_cast<size_t>(t) * stride + j] = tot;
+            if (l == 0) scores[static_cast<size_t>(t) * stride + j] = tot;
         });
     });
 }

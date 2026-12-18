@@ -21,11 +21,13 @@ void Engine::stage_slots(const std::vector<std::pair<int, const ExpertEntry*>>& 
         const auto& s = slots[cold[c]];
         std::memcpy(pin[s.first], sec4 + s.second->body_off, s.second->body_bytes);
     });
+    static const bool fake = std::getenv("NCSY_FAKE_STAGE") != nullptr;  // timing experiment only: skip the copies (wrong output)
     for (const auto& s : slots) {
         const uint8_t* src = exp_host[s.second - ents.data()];
-        *done = qc.memcpy(scratch[s.first], src ? src : pin[s.first], s.second->body_bytes);
+        if (!fake) *done = qc.memcpy(scratch[s.first], src ? src : pin[s.first], s.second->body_bytes);
         ++(src ? n_ram_hit : n_disk_hit);
     }
+    if (fake) *done = qc.ext_oneapi_submit_barrier();
     if (o.prof) { prof.t["stage_host"] += now_s() - t0; prof.n["stage_host"] += 1; }
 }
 

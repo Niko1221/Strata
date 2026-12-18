@@ -235,7 +235,7 @@ public:
 
     // activation buffers
     int CH = 1024;
-    float *qin, *qi, *wi, *scores;
+    float *qin, *qi, *wi, *scores, *dpart;
     float *st_a, *st_b, *st_m, *xa, *xb, *xt, *proj, *co, *qn, *kn, *beta, *decay, *gout, *gu, *qd, *ikr, *ato, *glog, *wts, *zin, *eo, *zr, *zn, *ur, *us, *um, *uf, *hbuf, *xin, *obuf, *emb, *hfin, *logits;
     int32_t *ids_d, *idx_d, *rows_d, *pos_d, *am_d, *sel_d;
 
@@ -245,15 +245,20 @@ public:
     T* dalloc(size_t n) {
         void* p = sycl::malloc_device(n * sizeof(T), q);
         if (!p) throw std::runtime_error("device allocation failed (" + std::to_string(n * sizeof(T) / 1048576) + " MiB)");
+        tracked_bytes += n * sizeof(T);
         return static_cast<T*>(p);
     }
 
+    size_t tracked_bytes = 0;  // device bytes allocated through dalloc
     double free_gib() {
+        double by_count = q.get_device().get_info<sycl::info::device::global_mem_size>() / 1073741824.0 - tracked_bytes / 1073741824.0 - 0.3;
         try {
-            if (q.get_device().has(sycl::aspect::ext_intel_free_memory))
-                return q.get_device().get_info<sycl::ext::intel::info::device::free_memory>() / 1073741824.0;
+            if (q.get_device().has(sycl::aspect::ext_intel_free_memory)) {
+                const double d = q.get_device().get_info<sycl::ext::intel::info::device::free_memory>() / 1073741824.0;
+                if (d > 0.5) return std::min(d, by_count);
+            }
         } catch (...) {}
-        return -1;
+        return by_count;
     }
 
     const Tensor& T(const std::string& n) const {

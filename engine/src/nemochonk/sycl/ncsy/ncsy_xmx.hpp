@@ -14,9 +14,14 @@ inline void to_half(sycl::queue& q, const float* x, sycl::half* y, size_t n) {
     q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> id) { y[id[0]] = static_cast<sycl::half>(x[id[0]]); });
 }
 
-// 16 consecutive weights k0..k0+15 (k0 % 16 == 0) of row n of a matrix [N][K] in codec CODE, written as halves to out[0..15]
+inline uint32_t pack2h(float a, float b) {
+    return static_cast<uint32_t>(sycl::bit_cast<uint16_t>(static_cast<sycl::half>(a))) | (static_cast<uint32_t>(sycl::bit_cast<uint16_t>(static_cast<sycl::half>(b))) << 16);
+}
+
+// 16 consecutive weights k0..k0+15 (k0 % 16 == 0) of row n of a matrix [N][K] in codec CODE, as 8 packed half pairs o[p] = (w[2p], w[2p+1]).
+// Codec-specific: the bytes of the 16 weights are read once and unpacked with shifts (no per-weight index arithmetic).
 template <int CODE>
-inline void decode16(const uint8_t* W, int N, int K, int n, int k0, const uint8_t* e8p, sycl::half* out) {
+inline void decode16(const uint8_t* W, int N, int K, int n, int k0, const uint8_t* e8p, uint32_t* o) {
     if constexpr (CODE >= 2 && CODE <= 8) {
         constexpr int BS = (CODE == 2) ? 70 : (CODE == 3) ? 102 : (CODE == 4) ? 134 : (CODE == 5) ? 166 : (CODE == 6) ? 198 : (CODE == 7) ? 70 : 262;
         const int nsb = K >> 8;
@@ -24,22 +29,56 @@ inline void decode16(const uint8_t* W, int N, int K, int n, int k0, const uint8_
         const int t0 = k0 & 255;
         const float eff = rd_half(bp) * (static_cast<float>(bp[2 + (t0 >> 6)]) * (1.0f / 255.0f));
         const uint8_t* pl = bp + 6;
+        if constexpr (CODE == C_S8K) {
 #pragma unroll
-        for (int j = 0; j < 16; ++j) out[j] = static_cast<sycl::half>(sb_weight<CODE>(pl, t0 + j, eff, e8p));
+            for (int p = 0; p < 8; ++p) o[p] = pack2h(eff * static_cast<float>(static_cast<int8_t>(pl[t0 + 2 * p])), eff * static_cast<float>(static_cast<int8_t>(pl[t0 + 2 * p + 1])));
+        } else if constexpr (CODE == C_S3K) {
+            const uint32_t L = static_cast<uint32_t>(pl[(t0 >> 2)]) | (static_cast<uint32_t>(pl[(t0 >> 2) + 1]) << 8) | (static_cast<uint32_t>(pl[(t0 >> 2) + 2]) << 16) | (static_cast<uint32_t>(pl[(t0 >> 2) + 3]) << 24);
+            const uint32_t H = static_cast<uint32_t>(pl[64 + (t0 >> 3)]) | (static_cast<uint32_t>(pl[64 + (t0 >> 3) + 1]) << 8);
+            const float off = -3.5f * eff;
+#pragma unroll
+            for (int p = 0; p < 8; ++p) {
+                const uint32_t q0 = ((L >> (4 * p)) & 3u) | (((H >> (2 * p)) & 1u) << 2);
+                const uint32_t q1 = ((L >> (4 * p + 2)) & 3u) | (((H >> (2 * p + 1)) & 1u) << 2);
+                o[p] = pack2h(sycl::fma(static_cast<float>(q0), eff, off), sycl::fma(static_cast<float>(q1), eff, off));
+            }
+        } else if constexpr (CODE == C_S4K) {
+            const float off = -7.5f * eff;
+#pragma unroll
+            for (int p = 0; p < 8; ++p) {
+                const uint32_t b = pl[(t0 >> 1) + p];
+                o[p] = pack2h(sycl::fma(static_cast<float>(b & 15u), eff, off), sycl::fma(static_cast<float>(b >> 4), eff, off));
+            }
+        } else if constexpr (CODE == C_E8P) {
+            // two 8-weight blocks: index byte, sign byte, 8 magnitude bytes from the table
+            const int b0 = t0 >> 3;
+#pragma unroll
+            for (int blk = 0; blk < 2; ++blk) {
+                const uint32_t idx = pl[2 * (b0 + blk)], sgn = pl[2 * (b0 + blk) + 1];
+                const uint64_t mags = *reinterpret_cast<const uint64_t*>(e8p + idx * 8);
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const float m0 = static_cast<float>((mags >> (16 * p)) & 255u), m1 = static_cast<float>((mags >> (16 * p + 8)) & 255u);
+                    o[blk * 4 + p] = pack2h(((sgn >> (2 * p)) & 1u) ? -eff * m0 : eff * m0, ((sgn >> (2 * p + 1)) & 1u) ? -eff * m1 : eff * m1);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int p = 0; p < 8; ++p) o[p] = pack2h(sb_weight<CODE>(pl, t0 + 2 * p, eff, e8p), sb_weight<CODE>(pl, t0 + 2 * p + 1, eff, e8p));
+        }
     } else if constexpr (CODE == C_MXFP4) {
-        const uint8_t* wr = W + static_cast<size_t>(n) * (K >> 1);
+        const uint8_t* wr = W + static_cast<size_t>(n) * (K >> 1) + (k0 >> 1);
         const uint8_t* sr = W + static_cast<size_t>(N) * (K >> 1) + static_cast<size_t>(n) * (K >> 5);
         const float sc = ue8m0(sr[k0 >> 5]);
 #pragma unroll
-        for (int j = 0; j < 16; j += 2) {
-            const int b = wr[(k0 + j) >> 1];
-            out[j] = static_cast<sycl::half>(mx_lut(b & 15) * sc);
-            out[j + 1] = static_cast<sycl::half>(mx_lut(b >> 4) * sc);
+        for (int p = 0; p < 8; ++p) {
+            const int b = wr[p];
+            o[p] = pack2h(mx_lut(b & 15) * sc, mx_lut(b >> 4) * sc);
         }
     } else {  // BF16
         const uint16_t* wr = reinterpret_cast<const uint16_t*>(W) + static_cast<size_t>(n) * K + k0;
 #pragma unroll
-        for (int j = 0; j < 16; ++j) out[j] = static_cast<sycl::half>(bf16f(wr[j]));
+        for (int p = 0; p < 8; ++p) o[p] = pack2h(bf16f(wr[2 * p]), bf16f(wr[2 * p + 1]));
     }
 }
 
@@ -56,13 +95,14 @@ inline void xmx_tile(sycl::sub_group sg, const uint8_t* W, int N, int K, int n0,
     constexpr int nmt_max = MT;
     const int nmt = (nrows + 7) >> 3;
     for (int k0 = 0; k0 < K; k0 += 32) {
-        sycl::half w[16];
+        uint32_t w[8];
+        uint32_t* b32 = reinterpret_cast<uint32_t*>(slm_b);  // packed pairs: word (p*16 + l) = (k=2p, 2p+1) of column l
         decode16<CODE>(W, N, K, n0 + l, k0, e8p, w);
 #pragma unroll
-        for (int j = 0; j < 16; ++j) slm_b[(j >> 1) * 32 + l * 2 + (j & 1)] = w[j];
+        for (int p = 0; p < 8; ++p) b32[p * 16 + l] = w[p];
         decode16<CODE>(W, N, K, n0 + l, k0 + 16, e8p, w);
 #pragma unroll
-        for (int j = 0; j < 16; ++j) slm_b[256 + (j >> 1) * 32 + l * 2 + (j & 1)] = w[j];
+        for (int p = 0; p < 8; ++p) b32[128 + p * 16 + l] = w[p];
         sycl::group_barrier(sg);
         jmx::joint_matrix<sycl::sub_group, sycl::half, jmx::use::b, 16, 16, jmx::layout::ext_intel_packed> B0, B1;
         jmx::joint_matrix_load(sg, B0, sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(slm_b), 32);
