@@ -12,6 +12,7 @@
 //   ncx dumptaps --model PACK --ids ... --taps DIR    streams after every block (first 24 tokens), float32
 #include "nc_kernels.cuh"
 #include "ncx_kernels.hpp"
+#include "ncx_kvarena.hpp"
 #include "ncx_pack.hpp"
 
 #include <algorithm>
@@ -152,6 +153,9 @@ static Engine* g_prof_engine = nullptr;
 struct Engine {
     ncx::Pack pack;
     int max_ctx = 8192, Tmax = 512;
+    ncx::KvArena kv_arena;      // elastic KV (NCX_ELASTIC_KV=1): mapped as the context grows, unmapped by reset()
+    bool kv_elastic = false;
+    size_t kv_logged = 0;
     cudaStream_t st = nullptr;
     cublasHandle_t cb = nullptr;
     std::vector<Layer> L;
@@ -407,7 +411,7 @@ struct Engine {
             else if (pack.find(pre + "attention.wq.weight")) ++ndsa;
         }
         state += ngdp * ((double)(DQ + DK + DV) * 3 * 2 + (double)GDP_HEADS * GDP_V * GDP_QK * 4);
-        state += ndsa * (double)max_ctx * (ATT_HD + ATT_HD + IDX_HD) * 2;
+        if (!std::getenv("NCX_ELASTIC_KV")) state += ndsa * (double)max_ctx * (ATT_HD + ATT_HD + IDX_HD) * 2;  // elastic KV is mapped as the context grows
         const double T = Tmax;
         double sc = 0;
         sc += T * R * H * 4 + T * 4;
@@ -464,6 +468,12 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     Tmax = tmax;
     double t0 = now_s();
     std::string err;
+    if (std::getenv("NCX_ELASTIC_KV")) {
+        CK(cudaSetDevice(0));
+        kv_elastic = kv_arena.init(0, (size_t)ctx);
+        std::fprintf(stderr, "[ncx] elastic KV %s (granule %.1f MiB)\n", kv_elastic ? "ON" : "unavailable: CUDA VMM not supported here, using a fixed allocation",
+                     kv_arena.granule() / 1048576.0);
+    }
     if (!pack.open(path, err)) {
         std::fprintf(stderr, "open %s: %s\n", path.c_str(), err.c_str());
         return false;
@@ -553,9 +563,16 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                 d.kn_w = up_bf16(p + "attention.indexer.k_norm.weight", 1, IDX_HD);
                 d.kn_b = up_bf16(p + "attention.indexer.k_norm.bias", 1, IDX_HD);
                 d.idx_wp = up_bf16(p + "attention.indexer.weights_proj.weight", IDX_HEADS, H);
+                if (kv_elastic) {
+                    d.kc = (bf16*)kv_arena.add((size_t)ATT_HD * 2);
+                    d.vc = (bf16*)kv_arena.add((size_t)ATT_HD * 2);
+                    d.ikc = (bf16*)kv_arena.add((size_t)IDX_HD * 2);
+                    if (!d.kc || !d.vc || !d.ikc) { std::fprintf(stderr, "elastic KV: address reservation failed\n"); return false; }
+                } else {
                 d.kc = dalloc<bf16>((size_t)max_ctx * ATT_HD, &bytes_state);
                 d.vc = dalloc<bf16>((size_t)max_ctx * ATT_HD, &bytes_state);
                 d.ikc = dalloc<bf16>((size_t)max_ctx * IDX_HD, &bytes_state);
+                }
             }
         }
         if (tensor(p + "ffn_norm.weight")) {
@@ -930,6 +947,17 @@ void Engine::reset() {
         }
     }
     CK(cudaStreamSynchronize(st));
+    if (kv_elastic) {  // the context is empty again: give the KV memory back
+        const size_t before = kv_arena.mapped_bytes();
+        kv_arena.shrink(0);
+        kv_logged = 0;
+        if (before > 0) {
+            size_t fb = 0, tb = 0;
+            ncx_mem_info(&fb, &tb);
+            std::fprintf(stderr, "[kv] reset: unmapped %.3f GiB (mapped now %.3f GiB); device used %.2f GiB\n", before / 1073741824.0,
+                         kv_arena.mapped_bytes() / 1073741824.0, (tb - fb) / 1073741824.0);
+        }
+    }
 }
 
 void Engine::run_gdp(Layer& l, int T) {
@@ -992,6 +1020,17 @@ void Engine::run_dsa(Layer& l, int T) {
 
 void Engine::forward(const int* ids, int T) {
     if (T > Tmax || pos + T > max_ctx) { std::fprintf(stderr, "forward: T=%d pos=%d exceeds limits\n", T, pos); std::exit(4); }
+    if (kv_elastic) {
+        if (!kv_arena.ensure((size_t)(pos + T))) { std::fprintf(stderr, "elastic KV: out of memory growing to %d tokens\n", pos + T); std::exit(5); }
+        const size_t m = kv_arena.mapped_bytes();
+        if (m >= kv_logged + (128ull << 20) || (kv_logged == 0 && m > 0)) {  // one line per 128 MiB of growth
+            kv_logged = m;
+            size_t fb = 0, tb = 0;
+            ncx_mem_info(&fb, &tb);
+            std::fprintf(stderr, "[kv] pos %d: mapped %.3f GiB of %.2f GiB reserved; device used %.2f GiB\n", pos + T, m / 1073741824.0,
+                         kv_arena.reserved_bytes() / 1073741824.0, (tb - fb) / 1073741824.0);
+        }
+    }
     pmark("start");
     embed_rows(ids, T);
     nc_embed_to_wide_streams(d_emb, d_streams, T, H, R, st);
