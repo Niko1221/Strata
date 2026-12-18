@@ -293,10 +293,11 @@ struct GpuCtx {
     cudaEvent_t promo_ring_ev[PROMO_RING] = {};
     int         promo_ring_cur = 0;
 
-    // Ping-pong PCIe staging buffers for GPU prefill of cold host-RAM experts (T >= 32, sm_80+)
+    // Ping-pong PCIe staging buffers for GPU prefill of cold host-RAM experts (sm_80+, auto-gated by H2D BW)
     static constexpr int COLD_STAGE_BUFS = 2;
     int             cold_stage_slots = 0;
     int             cold_stage_cur = 0;
+    int             cold_stage_min_t = 512;
     uint8_t*        h_cold_stage[COLD_STAGE_BUFS] = {};
     uint8_t*        d_cold_stage[COLD_STAGE_BUFS] = {};
     GpuExpertGroup* h_cold_groups[COLD_STAGE_BUFS] = {};
@@ -2486,12 +2487,8 @@ struct NcEngine::Impl {
 
             int tok_off = 0, grp_cnt = 0;
             int p_tok_off = 0, p_grp_cnt = 0;
-            const bool pcie_cold_en = []() {
-                const char* e = std::getenv("STRATA_PCIE_COLD_PREFILL");
-                return !e || std::atoi(e) != 0;
-            }();
             const bool use_pcie_cold =
-                pcie_cold_en && (T >= 32) && g.cold_stage_slots > 0 && g.sm_version >= 80 &&
+                (T >= g.cold_stage_min_t) && g.cold_stage_slots > 0 && g.sm_version >= 80 &&
                 !m.pinned_mxfp4_no_host && !m.slices.empty() &&
                 (m.slices[0].fmt == ExpertFmt::MXFP4 || m.slices[0].fmt == ExpertFmt::KQUANT);
             for (int e = 0; e < E; ++e) {
@@ -2813,8 +2810,9 @@ struct NcEngine::Impl {
 
                 cudaStreamWaitEvent(g.stream, g.ev_cold_copy[buf], 0);
                 if (m.is_kquant) {
+                    const __nv_bfloat16* kq_lat_in = (base == 0 && plan.n_gpu_tasks == 0) ? g.d_latent_in : nullptr;
                     nc_kquant_experts_gpu_grouped(
-                        m.w1_qtype, m.w2_qtype, g.d_latent_in, T,
+                        m.w1_qtype, m.w2_qtype, kq_lat_in, T,
                         g.d_cold_groups[buf], c_grps, c_toks,
                         g.d_cold_tok[buf], g.d_cold_wt[buf], g.d_moe_inter,
                         g.d_moe_lat_q8, g.d_moe_glat_q8, g.d_moe_inter_q8, g.d_latent_accum,
@@ -3292,7 +3290,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                               (2u * kv_row_b + (size_t)cfg_.dsa_head_dim * 2u);
         const size_t need_b = model_bytes + kv_est;
         const size_t headroom = (sum_free_b > need_b) ? (sum_free_b - need_b) : 0;
-        const bool allow_1024 = (opts.peer_device >= 0 || n_gpus > 1 || sum_free_b >= (24ULL << 30));
+        const bool allow_1024 = (opts.peer_device >= 0 || n_gpus > 1 || sum_free_b >= (20ULL << 30));
         if (headroom >= (8ULL << 30))                                        Tmax = 4096;
         else if (headroom >= (4ULL << 30))                                   Tmax = 2048;
         else if (headroom >= (1536ULL << 20) || (allow_1024 && sum_free_b >= (12ULL << 30))) Tmax = 1024;
@@ -3667,7 +3665,51 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 NC_CUDA_CHECK(cudaEventRecord(g.promo_ring_ev[ri], g.copy_stream));
             }
         }
+        const char* pcie_cold_env = std::getenv("STRATA_PCIE_COLD_PREFILL");
+        const int pcie_cold_mode = pcie_cold_env ? std::atoi(pcie_cold_env) : -1; // -1=auto, 0=off, 1=force
+        bool enable_cold_stage = false;
+        int cold_min_t = 32;
         if (Tmax >= 32 && g.sm_version >= 80 && impl_->max_eb_total > 0 && !impl_->blocks.empty()) {
+            if (pcie_cold_mode > 0) {
+                enable_cold_stage = true;
+                cold_min_t = 32;
+            } else if (pcie_cold_mode < 0 && opts.peer_device < 0) {
+                // Quick 2ms 16 MiB pinned H2D PCIe bandwidth probe: PCIe Gen4/5 x16 (>=22 GB/s) beats CPU AVX2;
+                // PCIe Gen3 / x8 (<22 GB/s) or Peer multi-GPU stays on 3-way CPU AVX2 with 0 MiB staging VRAM.
+                constexpr size_t PROBE_B = 16ULL << 20;
+                void *h_pr = nullptr, *d_pr = nullptr;
+                if (cudaMallocHost(&h_pr, PROBE_B) == cudaSuccess && cudaMalloc(&d_pr, PROBE_B) == cudaSuccess) {
+                    std::memset(h_pr, 0, PROBE_B);
+                    cudaEvent_t pe0 = nullptr, pe1 = nullptr;
+                    cudaEventCreate(&pe0);
+                    cudaEventCreate(&pe1);
+                    cudaMemcpyAsync(d_pr, h_pr, PROBE_B, cudaMemcpyHostToDevice, g.copy_stream);
+                    cudaEventRecord(pe0, g.copy_stream);
+                    cudaMemcpyAsync(d_pr, h_pr, PROBE_B, cudaMemcpyHostToDevice, g.copy_stream);
+                    cudaMemcpyAsync(d_pr, h_pr, PROBE_B, cudaMemcpyHostToDevice, g.copy_stream);
+                    cudaEventRecord(pe1, g.copy_stream);
+                    cudaEventSynchronize(pe1);
+                    float ms = 0.0f;
+                    cudaEventElapsedTime(&ms, pe0, pe1);
+                    const double gbps = (ms > 1e-3f) ? ((2.0 * (double)PROBE_B) / ((double)ms * 1e6)) : 0.0;
+                    cudaEventDestroy(pe0);
+                    cudaEventDestroy(pe1);
+                    const int eff_cpu_thr = (opts.cpu_threads > 0) ? opts.cpu_threads : nc_auto_cpu_threads();
+                    if (gbps >= 36.0) {
+                        enable_cold_stage = true;
+                        cold_min_t = 32;
+                    } else if (gbps >= 22.0 && Tmax >= 512 && eff_cpu_thr <= 12) {
+                        enable_cold_stage = true;
+                        cold_min_t = 512;
+                    }
+                    std::fprintf(stderr, "[nc]   GPU %d PCIe H2D probe: %.1f GB/s (CPU=%d thr) -> cold-expert GPU prefill %s\n",
+                                 g.dev_id, gbps, eff_cpu_thr, enable_cold_stage ? "ON" : "OFF (CPU AVX2)");
+                }
+                if (d_pr) cudaFree(d_pr);
+                if (h_pr) cudaFreeHost(h_pr);
+            }
+        }
+        if (enable_cold_stage) {
             const int cslots = std::clamp((int)((32ULL << 20) / impl_->max_eb_total), 4, 32);
             const size_t max_tk = (size_t)Tmax * (size_t)cfg_.num_experts_per_tok;
             bool ok_cold = true;
@@ -3688,7 +3730,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_cold_compute[bi], cudaEventDisableTiming));
                 NC_CUDA_CHECK(cudaEventRecord(g.ev_cold_compute[bi], g.stream));
             }
-            if (ok_cold) g.cold_stage_slots = cslots;
+            if (ok_cold) {
+                g.cold_stage_slots = cslots;
+                g.cold_stage_min_t = cold_min_t;
+            }
         }
     }
 
