@@ -71,6 +71,41 @@ cmake -S engine/src/nemochonk -B build-nemochonk -G Ninja -DCMAKE_BUILD_TYPE=Rel
 cmake --build build-nemochonk -j
 ```
 
+### HIP (AMD RDNA 3, gfx1100)
+
+CUDA stays the default; `-DNEMOCHONK_HIP=ON` compiles the `.cu` sources as HIP through
+`engine/include/strata/hip_compat` and links hipBLAS.
+
+```sh
+cmake -S engine/src/nemochonk -B build-hip -DCMAKE_BUILD_TYPE=Release \
+  -DNEMOCHONK_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1100 -DCMAKE_PREFIX_PATH=/opt/rocm
+cmake --build build-hip -j --target strata-nemochonk nc_unit_test
+./build-hip/nc_unit_test
+```
+
+Validated on one RX 7900 XTX 24 GB (gfx1100, PCIe 4.0 x4), HIP 7.16.0, Ryzen 5 5600X (12 threads),
+62 GB RAM, `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` `UD-Q4_K_XL` (53.4 GB, 2 shards) with
+`mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`:
+
+- `nc_unit_test`: all tests pass on HIP. Two are skipped or reduced because the kernels are CUDA-only:
+  the MXFP4 grouped WMMA TC parity test (the kernels have no HIP body) and the Peer-Direct signaling
+  test (one GPU here; that signaling path is not ported, and the wait kernel's timer is only approximate
+  on HIP).
+- `nc_tc_ok()` keeps the generic grouped MXFP4 kernels and 8-token groups on HIP. The generic kernels
+  accept at most 8 tokens per group, so the cold-expert PCIe staging path must also use 8-token groups
+  on HIP.
+- `--elastic 1` uses the HIP virtual memory API (`nc_elastic_hip.hpp`: `hipMemCreate`/`hipMemMap`/
+  `hipMemSetAccess`) on HIP.
+- Cold host-RAM experts during prefill stay on CPU by default. `STRATA_PCIE_COLD_PREFILL=1` streams them
+  over PCIe and runs them on the GPU with 8-token groups: 138 -> 339 tok/s at a 1447-token prompt on this
+  board (H2D measured 6.3 GB/s on the x4 link; the automatic probe still turns this off below 22 GB/s).
+- `--cuda-graph 1` and `--chunk 2048` both measured slower than the defaults on HIP (with MTP: decode
+  39.4 vs 52.4 tok/s; prefill 235 vs 370 tok/s at a 5469-token prompt). Leave them off.
+- Measured (`--ctx 33024 --cpu-threads 12`, temperature 0, median of 6 samples, MTP depth 3): decode
+  48-56 tok/s; prefill 528 tok/s at a 5469-token prompt, 138 tok/s at 1447 tokens.
+- Not run: a second GPU, the vision projector, long context above 33K, an exact-output comparison
+  against the CUDA build.
+
 Or integrated into the main Strata engine build (`-DSTRATA_BUILD_NEMOCHONK=ON`).
 
 ---
