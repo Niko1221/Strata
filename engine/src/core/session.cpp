@@ -1,5 +1,6 @@
 // src/core/session.cpp - one token through all 48 layers.  See the header for why the graphs are per-layer.
 #include "strata/core/session.hpp"
+#include "strata/core/kv_pool.hpp"
 #include "strata/core/pin_budget.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/core/progress.hpp"
@@ -53,9 +54,10 @@ static uint64_t ple_hist_bytes() {
 }
 
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo, int64_t layer_hi,
-                       const SharedKvSessionConfig* shared_kv) {
+                       const SharedKvSessionConfig* shared_kv, bool with_rope, bool batch_lean) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
+    const bool pooled = kv_pool_enabled() && kv_pool_init_owner() >= 0;
     // QSA layers are `l % interval == interval-1`, so exactly `bound / interval` of them live below `bound`
     const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
     const int64_t q_lo = layer_lo / I, q_hi = layer_hi / I;
@@ -69,11 +71,11 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     const int64_t gdn_n = std::max<int64_t>((layer_hi - layer_lo) - std::max<int64_t>(q_hi - q_lo, 0), 0);
 #endif
     const bool ext_kv = shared_kv != nullptr && shared_kv->arena != nullptr;
-    const bool ext_rope = shared_kv != nullptr && shared_kv->share_rope_from != nullptr;
-    const bool omit_scr = shared_kv != nullptr && shared_kv->borrow_scratch;
+    const bool ext_rope = (shared_kv != nullptr && shared_kv->share_rope_from != nullptr) || !with_rope;
+    const bool omit_scr = (shared_kv != nullptr && shared_kv->borrow_scratch) || batch_lean;
     uint64_t n = 0;
     if (!omit_scr) n += gdn_buffers_bytes(g);
-    n += (uint64_t) gdn_n * gdn_state_floats(g) * 4;
+    if (!pooled) n += (uint64_t) gdn_n * gdn_state_floats(g) * 4;
     // One QSA state carries the RoPE table; the others borrow it (P7: 64 MiB per layer at 262K).
     // Slim/shared batch slots borrow the stage's main session RoPE table and omit single-token scratch.
     if (g.n_qsa_layers() > 0)
@@ -89,9 +91,11 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
 }
 
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                      int64_t layer_lo, int64_t layer_hi, const SharedKvSessionConfig* shared_kv) {
+                      int64_t layer_lo, int64_t layer_hi, const SharedKvSessionConfig* shared_kv,
+                      const QsaState* share_rope, bool batch_lean) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
+    const bool pooled = kv_pool_enabled() && kv_pool_init_owner() >= 0;
     uint8_t* p = (uint8_t*) base;
     uint64_t used = 0;
     auto take = [&](uint64_t bytes) {
@@ -104,6 +108,9 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     s.k = k;
     s.layer_lo = layer_lo;
     s.layer_hi = layer_hi;
+    s.batch_lean = batch_lean;
+    s.kv_pooled = false;
+    s.kv_owner = -1;
     const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
     const int64_t q_n_range = layer_hi / I - layer_lo / I;
 #ifdef STRATA_WITH_LOOP
@@ -124,8 +131,9 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
 #endif
 
     const bool ext_kv = shared_kv != nullptr && shared_kv->arena != nullptr;
-    const QsaState* ext_rope = shared_kv != nullptr ? shared_kv->share_rope_from : nullptr;
-    const bool omit_scr = shared_kv != nullptr && shared_kv->borrow_scratch;
+    const QsaState* ext_rope = (shared_kv != nullptr && shared_kv->share_rope_from != nullptr)
+                                   ? shared_kv->share_rope_from : share_rope;
+    const bool omit_scr = (shared_kv != nullptr && shared_kv->borrow_scratch) || batch_lean;
     const SessionState* scr_owner = (omit_scr && shared_kv != nullptr) ? shared_kv->scratch_owner : nullptr;
     s.borrowed_scratch = omit_scr;
     s.shared_kv.reset();
@@ -136,7 +144,15 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     } else {
         gdn_buffers_init(g, take(gdn_buffers_bytes(g)), s.gdn);
     }
-    s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4);
+    if (pooled) {
+        std::string aerr;
+        if (!kv_pool_active()->attach_gdn(kv_pool_init_owner(), s, aerr)) {
+            std::fprintf(stderr, "strata: kv-pool attach_gdn failed: %s\n", aerr.c_str());
+            return 0;
+        }
+    } else {
+        s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4);
+    }
 
     // the QSA states are separate allocations carved from one arena, because `QsaState` is a struct of
     // pointers and `qsa_state_init` writes them - a contiguous array would need the arena to be laid out the
@@ -163,7 +179,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
         if (qsa_state_init(g, max_cells, qp + (j == 0 ? 0 : first + (uint64_t) (j - 1) * rest),
                            s.qsa_states[s.qsa_ord0 + j], rope_src, 0,
                            ext_kv ? shared_kv->arena : nullptr, ext_kv ? &binding : nullptr,
-                           ext_kv ? (int32_t) j : -1) == 0) {
+                           ext_kv ? (int32_t) j : -1, (int) (s.qsa_ord0 + j)) == 0) {
             for (int64_t r = 0; r < j; ++r) qsa_kv_host_release(s.qsa_states[s.qsa_ord0 + r]);
             return 0;
         }
@@ -317,8 +333,9 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
             cudaMemsetAsync(s.block.R, 0, (size_t) g.hc * g.n_embd * 4, cs);
         }
     }
-    // every owned GDN layer's recurrence and conv history
-    cudaMemsetAsync(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_state_floats(g) * 4, cs);
+    // every owned GDN layer's recurrence and conv history (skip when VMM-backed and currently unmapped)
+    if (s.gdn_state != nullptr && (!s.kv_pooled || (kv_pool_active() && kv_pool_active()->gdn_mapped(s.kv_owner))))
+        cudaMemsetAsync(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_state_floats(g) * 4, cs);
     if (!s.reset_gdn_deferred(stream)) { std::fprintf(stderr, "session_zero: deferred GDN reset failed\n"); std::abort(); }
     // and every owned QSA layer's cache and indexer
     for (int64_t j = 0; j < s.qsa_alloc; ++j) qsa_state_zero(s.qsa_states[s.qsa_ord0 + j], g, stream);

@@ -83,6 +83,13 @@ class EngineNonFinite(ValueError):
     ends one that had started (as "length").  A ValueError, so a stream that has started reports it as an error event."""
 
 
+class EngineKvPoolOverflow(RuntimeError):
+    """--kv-pool: the shared resident VRAM KV pool overflowed for this slot/owner and the engine aborted ONLY the
+    offending request(s) rather than returning attention over masked blocks.  Not an EngineNonFinite (#879), so a
+    request that already emitted tokens fails with an explicit error (503 or stream error event) instead of ending
+    silently as finish='length'."""
+
+
 class SessionRefused(ValueError):
     """Disk sessions: the engine refused or failed a SAVE / RESTORE and is still in step (`SERR <kind> <published>
     <reason>`).  `kind` is the engine's category - invalid (400), storage (507), memory (503), io (500); `published`:

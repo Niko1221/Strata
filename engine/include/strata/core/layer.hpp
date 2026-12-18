@@ -241,6 +241,11 @@ struct QsaState {
     /// The elastic K/V (qsa_set_kv_elastic): this state's pools are in a VMM range mapped only as far as the
     /// context needs - its index in layer.cpp's registry; -1: carved from the arena as before.
     int32_t kv_elastic = -1;
+    /// --kv-pool: shared resident VRAM pool, VMM-backed idx_pooled, slabbed host KV.
+    bool kv_pooled = false;
+    int32_t kv_owner = -1;
+    int32_t kv_layer_idx = -1;
+    const strata::kernels::SharedKvStreamMap* shared_map = nullptr;
     /// S10 Shared Paged KV Pool (#9057): non-null when this state shares physical pages from a SharedKvArena.
     std::shared_ptr<SharedKvBinding> shared_kv;
     int32_t shared_kv_layer_idx = -1;
@@ -381,7 +386,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                         const QsaState* share_rope = nullptr, int64_t ring_cells = 0,
                         const std::shared_ptr<SharedKvArena>& shared_arena = nullptr,
                         std::shared_ptr<SharedKvBinding>* shared_binding = nullptr,
-                        int32_t shared_layer_idx = -1);
+                        int32_t shared_layer_idx = -1, int qsa_layer_idx = -1);
 /// KV streaming: the pools a reader sees (the VRAM slots) and, when streamed, make the selection's blocks resident.
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st);
 void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,

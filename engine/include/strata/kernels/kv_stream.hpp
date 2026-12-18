@@ -27,8 +27,21 @@
 
 namespace strata::kernels {
 
+/// One slab of host-pinned KV for a single QSA layer: up to 4 contiguous runs (device UVA pointers)
+/// covering (1 << slab_blocks_shift) consecutive logical blocks.
+/// Layout of p[0..3] matches `Runs` in kv_stream.cu:
+///   kKvInt8:   p[0]=k_q, p[1]=v_q, p[2]=k_scale, p[3]=v_scale
+///   kKvF16:    p[0]=k_pool, p[1]=v_pool
+///   kKvQ4:     p[0]=k_q4, p[1]=v_q4
+///   kKvHybrid: p[0]=k_q, p[1]=k_scale, p[2]=v_q4
+struct KvHostSlab {
+    uint8_t* p[4] = {};
+};
+
 /// The host copy of one layer's K/V: device-mapped pointers (UVA) into pinned memory, identity layout
 /// `[block][kv_head][page_size][head_dim]`. All null when the layer is fully resident.
+/// In `--kv-pool` mode, `slabs` points to a fixed-address device array of `KvHostSlab` entries
+/// (and `cpu_slabs` is the host-side shadow for DMA), leaving the flat pointers null.
 struct KvHostPools {
     uint16_t* k_pool = nullptr;   ///< fp16 mode
     uint16_t* v_pool = nullptr;
@@ -38,7 +51,12 @@ struct KvHostPools {
     uint16_t* v_scale = nullptr;
     uint8_t* k_q4 = nullptr;      ///< q4_0 mode (kv_q4.hpp): block_q4_0 codes, 144 B per cell and head
     uint8_t* v_q4 = nullptr;
-    bool present() const { return k_pool != nullptr || k_q != nullptr || k_q4 != nullptr; }
+    KvHostSlab* slabs = nullptr;         ///< --kv-pool: fixed device array of KvHostSlab[n_slabs]
+    const KvHostSlab* cpu_slabs = nullptr; ///< --kv-pool: host shadow of KvHostSlab[n_slabs] for DMA
+    int32_t slab_blocks_shift = 0;       ///< log2(blocks per slab)
+    int32_t slab_blocks_mask = 0;        ///< (1 << slab_blocks_shift) - 1
+    uint8_t slab_hybrid_half = 0;        ///< 0=normal, 1=hybrid K half, 2=hybrid V half
+    bool present() const { return k_pool != nullptr || k_q != nullptr || k_q4 != nullptr || slabs != nullptr; }
 };
 
 /// The KV storage format, for the functions below that move whole blocks (`fmt`): fp16, int8 (+ scales), q4_0, and
@@ -54,11 +72,17 @@ enum KvFormat : int { kKvF16 = 0, kKvInt8 = 1, kKvQ4 = 2, kKvHybrid = 3 };
 inline KvHostPools kv_hybrid_k_half(const KvHostPools& h) {
     KvHostPools r;
     r.k_q = h.k_q; r.v_q = h.k_q; r.k_scale = h.k_scale; r.v_scale = h.k_scale;
+    r.slabs = h.slabs; r.cpu_slabs = h.cpu_slabs;
+    r.slab_blocks_shift = h.slab_blocks_shift; r.slab_blocks_mask = h.slab_blocks_mask;
+    r.slab_hybrid_half = 1;
     return r;
 }
 inline KvHostPools kv_hybrid_v_half(const KvHostPools& h) {
     KvHostPools r;
     r.k_q4 = h.v_q4; r.v_q4 = h.v_q4;
+    r.slabs = h.slabs; r.cpu_slabs = h.cpu_slabs;
+    r.slab_blocks_shift = h.slab_blocks_shift; r.slab_blocks_mask = h.slab_blocks_mask;
+    r.slab_hybrid_half = 2;
     return r;
 }
 
@@ -135,5 +159,58 @@ KvStreamCounters kv_stream_counters(const KvStreamMap& m);
 
 /// Bytes of one block (page) of K and V together.
 uint64_t kv_block_bytes(const QsaShapes& s, int fmt);
+
+// ================================ --kv-pool: shared resident VRAM KV pool ================================
+// One shared VRAM resident pool (n_slots pages) per QSA layer, shared across owner 0 (solo ss) and
+// owners 1..N (batch slots). Each owner keeps its own fixed-address page_table[n_blocks] so attention
+// kernels and captured CUDA graphs remain unchanged.
+inline constexpr int kKvSharedMaxOwners = 16;
+
+struct SharedKvStreamMap {
+    int32_t* page_tables[kKvSharedMaxOwners] = {}; ///< fixed device ptr per owner (nullptr if unused)
+    KvHostSlab* owner_slabs[kKvSharedMaxOwners] = {}; ///< fixed device ptr to each owner's host slab table
+    int32_t* slot_owner = nullptr;  ///< (n_slots,) owner id 0..n_owners-1, or -1 if free
+    int32_t* slot_block = nullptr;  ///< (n_slots,) logical block of slot_owner, or -1
+    int32_t* slot_stamp = nullptr;  ///< (n_slots,) resolve epoch that last pinned this slot
+    int32_t* slot_ref = nullptr;    ///< (n_slots,) CLOCK reference bit
+    int32_t* miss_owner = nullptr;  ///< (n_slots,) owner id per miss
+    int32_t* miss_block = nullptr;  ///< (n_slots,) logical block per miss
+    int32_t* miss_slot = nullptr;   ///< (n_slots,) assigned VRAM slot per miss
+    int32_t* ctl = nullptr;         ///< kKvCtlInts: epoch, hand, last misses, overflow, u64 counters
+    int32_t* host_overflow = nullptr; ///< optional zero-copy mapped per-owner array [kKvSharedMaxOwners]; element ow set to 1 on overflow for owner ow
+    int64_t n_blocks = 0;
+    int64_t n_slots = 0;
+    int32_t n_owners = 0;
+    int32_t slab_blocks_shift = 0;
+    int32_t slab_blocks_mask = 0;
+};
+
+/// Bytes for SharedKvStreamMap's per-slot arrays + ctl (7 per-slot int32s + kKvCtlInts).
+inline uint64_t kv_shared_map_bytes(int64_t n_slots) { return (uint64_t) n_slots * 4 * 7 + kKvCtlInts * 4; }
+
+struct SharedKvResolve {
+    SharedKvStreamMap map;
+    QsaAttnPools slots;                     ///< shared VRAM pool pointers
+    int owner[kKvResolveMaxGroups] = {};    ///< owner id per group
+    int first[kKvResolveMaxGroups] = {};    ///< first query row of group in ids/steps
+    int ntok[kKvResolveMaxGroups] = {};     ///< number of query rows in group
+    int fmt = kKvInt8;
+    int ng = 0;
+};
+
+/// Reset the entire shared resident pool and every registered owner's page table to -1.
+void kv_stream_shared_reset(const SharedKvStreamMap& m, void* stream);
+/// Evict ONLY `owner`'s blocks from the shared pool and clear `owner`'s page table to -1 (other owners untouched).
+void kv_stream_shared_invalidate_owner(const SharedKvStreamMap& m, int owner, void* stream);
+/// Transfer `owner`'s resident VRAM entries [0, n_blocks_keep) from `from_owner` to `to_owner` (zero-miss handoff;
+/// clears any prior entries belonging to `to_owner` and clears `from_owner`'s page table to -1).
+void kv_stream_shared_transfer_owner(const SharedKvStreamMap& m, int from_owner, int to_owner,
+                                     int64_t n_blocks_keep, void* stream);
+/// Resolve all query rows of 1..kKvResolveMaxGroups owners against the single shared resident VRAM pool in one
+/// resolve launch + one copy launch. Capturable.
+void kv_stream_resolve_shared(const SharedKvResolve& r, const int32_t* ids, const int32_t* steps, int64_t cap,
+                              const QsaShapes& s, void* stream);
+/// Read counters from a SharedKvStreamMap.
+KvStreamCounters kv_stream_shared_counters(const SharedKvStreamMap& m);
 
 }  // namespace strata::kernels

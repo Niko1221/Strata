@@ -19,7 +19,35 @@ bool vmm_available();
 uint64_t vmm_granularity();
 /// A new physical chunk on the current device (0: out of memory), and its release.
 VmmChunk vmm_chunk_new();
+/// A single physical allocation of `bytes` rounded up to vmm_granularity() (0: out of memory).
+VmmChunk vmm_chunk_new_bytes(uint64_t bytes);
 void vmm_chunk_free(VmmChunk h);
+
+/// A single-handle VMM address range (e.g. a batch slot's whole GDN state): reserved once at a fixed
+/// virtual address so captured graphs never invalidate, and mapped/unmapped in one driver call.
+class VmmBlock {
+public:
+    VmmBlock() = default;
+    ~VmmBlock() { release(); }
+    VmmBlock(const VmmBlock&) = delete;
+    VmmBlock& operator=(const VmmBlock&) = delete;
+
+    bool reserve(uint64_t bytes);
+    void release();
+    uint8_t* base() const { return (uint8_t*) (uintptr_t) base_; }
+    uint64_t reserved_bytes() const { return bytes_; }
+    bool mapped() const { return handle_ != 0; }
+    uint64_t mapped_bytes() const { return handle_ != 0 ? bytes_ : 0; }
+    /// Map `h` (or allocate a fresh block if `h == 0`) over the entire reserved range.
+    bool map(VmmChunk h = 0);
+    /// Unmap and return the physical handle (0 if not mapped). Caller owns the returned handle.
+    VmmChunk unmap();
+
+private:
+    unsigned long long base_ = 0;
+    uint64_t bytes_ = 0;
+    VmmChunk handle_ = 0;
+};
 
 class VmmRange {
 public:
@@ -42,6 +70,9 @@ public:
     template <class Take> bool map_range(int64_t lo, int64_t hi, Take take);
     /// Unmaps chunk i and hands back its physical chunk (0 when it was not mapped).
     VmmChunk unmap(int64_t i);
+    /// Maps a contiguous run [lo, hi) from existing handles[0..hi-lo-1] and sets read/write access once.
+    /// Chunks in [lo, hi) must currently be unmapped. On failure, unmaps any newly mapped chunks (does NOT free handles).
+    bool map_existing_run(int64_t lo, int64_t hi, const VmmChunk* handles);
 
 private:
     bool map_one(int64_t i, VmmChunk h);

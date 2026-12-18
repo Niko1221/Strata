@@ -784,7 +784,8 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
                         const QsaState* share_rope, int64_t ring_cells, const std::shared_ptr<SharedKvArena>& shared_arena,
-                        std::shared_ptr<SharedKvBinding>* shared_binding, int32_t shared_layer_idx) {
+                        std::shared_ptr<SharedKvBinding>* shared_binding, int32_t shared_layer_idx,
+                        int /*qsa_layer_idx*/) {
     (void) shared_layer_idx;
     if (shared_arena || shared_binding) {   // #9141's shared KV pool is CUDA only (see qsa_state_bytes)
         std::fprintf(stderr, "qsa_state_init: the shared KV pool is not available in the SYCL engine\n");

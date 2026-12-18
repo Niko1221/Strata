@@ -100,6 +100,10 @@ struct SessionState {
     /// `session_capture`/`session_loop`/`session_token` need no new parameter to reach it.  A `PleRun` whose
     /// `ready()` is false is skipped, which is what every caller had before LEDGER L123.
     PleRun ple;
+    /// --kv-pool: this session's gdn_state is VMM-backed and QSA states attach to the global KvPoolManager.
+    bool kv_pooled = false;
+    bool batch_lean = false;
+    int32_t kv_owner = -1;
     /// S10 Shared Paged KV Pool (#9057): binding shared across all QSA layers of this session.
     std::shared_ptr<SharedKvBinding> shared_kv;
     bool borrowed_scratch = false;
@@ -113,12 +117,14 @@ struct SessionState {
 /// the default full range is byte-identical to the old whole-model carve.  Pure arithmetic - safe to call for
 /// a candidate range before anything is allocated, which is how the layer-split search prices a placement.
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo = 0,
-                       int64_t layer_hi = -1, const SharedKvSessionConfig* shared_kv = nullptr);
+                       int64_t layer_hi = -1, const SharedKvSessionConfig* shared_kv = nullptr,
+                       bool with_rope = true, bool batch_lean = false);
 /// Carves `base` (DEVICE memory) into `s`.  Returns the bytes used.  Same range convention as `session_bytes`.
 /// Supports optional shared paged KV (`shared_kv->arena != nullptr`) and/or slim batch slots
 /// (`shared_kv->borrow_scratch == true`, borrowing `share_rope_from` and omitting single-token scratch).
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                      int64_t layer_lo = 0, int64_t layer_hi = -1, const SharedKvSessionConfig* shared_kv = nullptr);
+                      int64_t layer_lo = 0, int64_t layer_hi = -1, const SharedKvSessionConfig* shared_kv = nullptr,
+                      const QsaState* share_rope = nullptr, bool batch_lean = false);
 /// Before the memory `session_init` carved is freed: forgets what points into it from outside the session (the
 /// rope kernels' registered angle table, #280), so a later session never rotates by freed memory.
 void session_release(SessionState& s);
