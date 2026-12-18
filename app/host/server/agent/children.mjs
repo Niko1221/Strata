@@ -14,7 +14,7 @@
  *
  * Wording is for the person reading the row, not for a log: no session ids, no tool internals.
  */
-import { friendlyFailure, parseArguments, presentTool, resultText, toolScope } from './events.mjs';
+import { friendlyFailure, parseArguments, presentTool, resultText, toolScope, toolVerb } from './events.mjs';
 
 const clip = (value, max) => {
   const text = String(value ?? '').replace(/\s+/g, ' ').trim();
@@ -108,7 +108,7 @@ export class ChildProjector {
       id: this.id, name: this.name, description, status: this.status,
       durationMs: Math.max(0, (done ? this.endedAt : at) - this.startedAt), tokens: this.tokens, outputTokens: this.outputTokens, updatedAt: at,
       runningTool,
-      ...(this.steps.length ? { steps: this.steps.slice(-MAX_STEPS) } : {}),
+      ...(this.steps.length ? { steps: this.steps.slice(-MAX_STEPS).map(({ callId, ...step }) => step) } : {}),
       ...(this.replies.length ? { replies: this.replies.slice(-MAX_REPLIES) } : {}),
       ...(this.todos.length ? { todos: this.todos } : {}),
       ...(tps ? { tps } : {}),
@@ -212,7 +212,7 @@ export class ChildProjector {
         const card = { ...presentTool({ callId: this.#cardId(d.callId), name: d.name, args }), state: 'running', agentName: this.name };
         this.tools.set(d.callId, { card, calledAt: e.time, asked: false });
         this.activity = activityOf(d.name, args);
-        this.#step({ verb: clip(card.verb, 40), target: clip(card.target, 160) });
+        this.#step({ verb: clip(card.verb, 40), target: clip(card.target, 160), callId: d.callId });
         set('working');
         row = true;
         break;
@@ -240,6 +240,9 @@ export class ChildProjector {
         const callId = d.message?.toolCallId;
         const entry = this.tools.get(callId);
         if (!entry) break;
+        // Readable helper log: once the result arrives, this step's verb becomes what it did, not what it was doing.
+        const finishedStep = this.steps.find(s => s.callId === callId);
+        if (finishedStep) finishedStep.verb = clip(toolVerb(entry.card.name, d.message?.isError === true ? 'error' : 'done'), 40);
         if (entry.asked) {
           const wasDenied = entry.card.state === 'denied';
           const frame = this.#card(callId, {
