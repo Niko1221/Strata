@@ -288,7 +288,7 @@ static bool test_fp8_block32_linear() {
 
     cublasHandle_t handle; cublasCreate(&handle);
     __nv_bfloat16 *da, *ddeq; uint8_t *dw, *ds; float *dc;
-    cudaMalloc(&da, M * K * 2); cudaMalloc(&ddeq, N * K * 2);
+    cudaMalloc(&da, M * K * 2); cudaMalloc(&ddeq, ((size_t)N * K + (size_t)M * (K + N)) * 4);
     cudaMalloc(&dw, N * K); cudaMalloc(&ds, N * (K / 32)); cudaMalloc(&dc, M * N * 4);
     cudaMemcpy(da, h_a.data(), M * K * 2, cudaMemcpyHostToDevice);
     cudaMemcpy(dw, h_fp8.data(), N * K, cudaMemcpyHostToDevice);
@@ -312,20 +312,31 @@ static bool test_fp8_block32_linear() {
     for (int i = 0; i < 6 * N; ++i) { dot6 += g6[i]*ref[i]; na6 += g6[i]*g6[i]; nb6 += ref[i]*ref[i]; }
     double cos6 = dot6 / (std::sqrt(na6 * nb6) + 1e-12);
 
-    // M=8 GEMM dequant+cuBLAS path
-    nc_linear_f32(handle, da, W, dc, M, ddeq, 0);
+    // M=8 GEMM dequant+cuBLAS path (both FP32 and BF16 output)
+    const size_t deq_elems = ((size_t)N * K + (size_t)M * (K + N)) * 2u;
+    nc_linear_f32(handle, da, W, dc, M, ddeq, 0, nullptr, nullptr, deq_elems);
+    __nv_bfloat16* dc_bf16 = nullptr;
+    cudaMalloc(&dc_bf16, M * N * 2);
+    nc_linear(handle, da, W, dc_bf16, M, ddeq, 0, nullptr, nullptr, deq_elems);
     cudaDeviceSynchronize();
     std::vector<float> g8(M * N);
+    std::vector<uint16_t> g8b(M * N);
     cudaMemcpy(g8.data(), dc, M * N * 4, cudaMemcpyDeviceToHost);
-    double dot = 0, na = 0, nb = 0;
-    for (int i = 0; i < M * N; ++i) { dot += g8[i]*ref[i]; na += g8[i]*g8[i]; nb += ref[i]*ref[i]; }
+    cudaMemcpy(g8b.data(), dc_bf16, M * N * 2, cudaMemcpyDeviceToHost);
+    double dot = 0, na = 0, nb = 0, dotb = 0, nab = 0;
+    for (int i = 0; i < M * N; ++i) {
+        dot += g8[i]*ref[i]; na += g8[i]*g8[i]; nb += ref[i]*ref[i];
+        float bv = bf16_to_f32(g8b[i]);
+        dotb += bv*ref[i]; nab += bv*bv;
+    }
     double cos8 = dot / (std::sqrt(na * nb) + 1e-12);
+    double cos8b = dotb / (std::sqrt(nab * nb) + 1e-12);
 
-    std::printf("[PASS/CHECK] FP8-E4M3 block-32 CUDA GEMV(M=1) rel=%.2e | GEMV(M=6,null-scratch) cos=%.7f | GEMM(M=8) cos=%.7f\n",
-                max_d1 / (std::sqrt(norm1) + 1e-12), cos6, cos8);
-    cudaFree(da); cudaFree(ddeq); cudaFree(dw); cudaFree(ds); cudaFree(dc);
+    std::printf("[PASS/CHECK] FP8-E4M3 block-32 CUDA GEMV(M=1) rel=%.2e | GEMV(M=6,null-scratch) cos=%.7f | GEMM(M=8) f32=%.7f bf16=%.7f\n",
+                max_d1 / (std::sqrt(norm1) + 1e-12), cos6, cos8, cos8b);
+    cudaFree(da); cudaFree(ddeq); cudaFree(dw); cudaFree(ds); cudaFree(dc); cudaFree(dc_bf16);
     cublasDestroy(handle);
-    return (max_d1 / (std::sqrt(norm1) + 1e-12) < 1e-4) && (cos6 > 0.99999) && (cos8 > 0.99999);
+    return (max_d1 / (std::sqrt(norm1) + 1e-12) < 1e-4) && (cos6 > 0.99999) && (cos8 > 0.99999) && (cos8b > 0.9999);
 }
 
 static bool test_grouped_cpu_mxfp4() {
@@ -682,7 +693,7 @@ static bool test_kquant_cuda_and_cpu_parity() {
         cudaMalloc(&d_a, 16 * K * 2);
         cudaMalloc(&d_c_bf16, 16 * N * 2);
         cudaMalloc(&d_c_f32, 16 * N * 4);
-        cudaMalloc(&d_deq, (size_t)N * K * 2 + 16 * (K + N) * 2);
+        cudaMalloc(&d_deq, ((size_t)N * K + 16 * (K + N)) * 4);
         cudaMalloc(&d_act, 6 * nc_act_img_col_bytes(K));
 
         NcLinearWeight lw;
@@ -1638,6 +1649,10 @@ static bool test_gpu_sampling() {
 }
 
 static bool test_mxfp4_tc_grouped_parity() {
+    if (!nc_device_has_bf16_tc(0)) {
+        std::printf("[PASS/CHECK] MXFP4 Grouped WMMA TC: skipped on sm_%d (< sm_80)\n", nc_device_sm_version(0));
+        return true;
+    }
     const int T = 32, L = 768, I = 768;
     const float clamp_s = 16.0f;
     std::mt19937 rng(4242);
@@ -1870,6 +1885,10 @@ static bool test_dsa_indexer_tc_parity() {
 }
 
 static bool test_dense_bf16_prefill_cache() {
+    if (!nc_device_has_bf16_tc(0)) {
+        std::printf("[PASS/CHECK] Dense BF16 Prefill Cache: skipped on sm_%d (< sm_80)\n", nc_device_sm_version(0));
+        return true;
+    }
     const int M = 256, N = 3072, K = 3072;
     const size_t nsb = (size_t)N * (K / 256);
     std::vector<uint8_t> h_raw(nsb * 144, 0);
@@ -2247,6 +2266,82 @@ static bool test_tekken_consecutive_turns() {
     return pass;
 }
 
+static bool test_prefill_bf16_f16_linear() {
+    const int M = 8, N = 128, K = 256;
+    std::mt19937 rng(202612);
+    std::normal_distribution<float> nd(0.0f, 0.2f);
+    std::vector<uint16_t> h_a(M * K), h_w_bf16(N * K), h_w_f16(N * K);
+    std::vector<float> ref_bf16(M * N, 0.0f), ref_f16(M * N, 0.0f);
+    for (auto& x : h_a) x = f32_to_bf16(nd(rng));
+    for (int i = 0; i < N * K; ++i) {
+        float v = nd(rng);
+        h_w_bf16[i] = f32_to_bf16(v);
+        h_w_f16[i] = ut_f32_to_f16(v);
+    }
+    for (int m = 0; m < M; ++m) {
+        for (int n = 0; n < N; ++n) {
+            double sb = 0.0, sf = 0.0;
+            for (int k = 0; k < K; ++k) {
+                double a = bf16_to_f32(h_a[m * K + k]);
+                sb += a * bf16_to_f32(h_w_bf16[n * K + k]);
+                sf += a * nc_dq::fp16_to_f32(h_w_f16[n * K + k]);
+            }
+            ref_bf16[m * N + n] = (float)sb;
+            ref_f16[m * N + n]  = (float)sf;
+        }
+    }
+
+    cublasHandle_t handle = nullptr;
+    cublasCreate(&handle);
+    const size_t scr_elems = ((size_t)N * K + (size_t)M * (K + N)) * 2u;
+    __nv_bfloat16 *da = nullptr, *dw_bf16 = nullptr, *dc_bf16 = nullptr, *dscr = nullptr;
+    uint8_t* dw_f16 = nullptr;
+    float* dc_f32 = nullptr;
+    cudaMalloc(&da, M * K * 2);
+    cudaMalloc(&dw_bf16, N * K * 2);
+    cudaMalloc(&dw_f16, N * K * 2);
+    cudaMalloc(&dc_bf16, M * N * 2);
+    cudaMalloc(&dc_f32, M * N * 4);
+    cudaMalloc(&dscr, scr_elems * 2);
+    cudaMemcpy(da, h_a.data(), M * K * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dw_bf16, h_w_bf16.data(), N * K * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dw_f16, h_w_f16.data(), N * K * 2, cudaMemcpyHostToDevice);
+
+    auto cos_f32 = [&](const std::vector<float>& ref) -> double {
+        std::vector<float> got(M * N);
+        cudaMemcpy(got.data(), dc_f32, M * N * 4, cudaMemcpyDeviceToHost);
+        double d = 0, na = 0, nb = 0;
+        for (int i = 0; i < M * N; ++i) { d += got[i] * ref[i]; na += got[i] * got[i]; nb += ref[i] * ref[i]; }
+        return d / (std::sqrt(na * nb) + 1e-12);
+    };
+    auto cos_bf16 = [&](const std::vector<float>& ref) -> double {
+        std::vector<uint16_t> got(M * N);
+        cudaMemcpy(got.data(), dc_bf16, M * N * 2, cudaMemcpyDeviceToHost);
+        double d = 0, na = 0, nb = 0;
+        for (int i = 0; i < M * N; ++i) { float v = bf16_to_f32(got[i]); d += v * ref[i]; na += v * v; nb += ref[i] * ref[i]; }
+        return d / (std::sqrt(na * nb) + 1e-12);
+    };
+
+    NcLinearWeight wb{}; wb.qtype = NcQuantType::BF16; wb.bf16 = dw_bf16; wb.N = N; wb.K = K;
+    nc_linear(handle, da, wb, dc_bf16, M, dscr, nullptr, nullptr, nullptr, scr_elems);
+    nc_linear_f32(handle, da, wb, dc_f32, M, dscr, nullptr, nullptr, nullptr, scr_elems);
+    cudaDeviceSynchronize();
+    double cb_b = cos_bf16(ref_bf16), cb_f = cos_f32(ref_bf16);
+
+    NcLinearWeight wf{}; wf.qtype = NcQuantType::F16; wf.raw = dw_f16; wf.N = N; wf.K = K;
+    nc_linear(handle, da, wf, dc_bf16, M, dscr, nullptr, nullptr, nullptr, scr_elems);
+    nc_linear_f32(handle, da, wf, dc_f32, M, dscr, nullptr, nullptr, nullptr, scr_elems);
+    cudaDeviceSynchronize();
+    double cf_b = cos_bf16(ref_f16), cf_f = cos_f32(ref_f16);
+
+    cudaFree(da); cudaFree(dw_bf16); cudaFree(dw_f16); cudaFree(dc_bf16); cudaFree(dc_f32); cudaFree(dscr);
+    cublasDestroy(handle);
+    bool pass = (cb_b > 0.9999) && (cb_f > 0.99999) && (cf_b > 0.9999) && (cf_f > 0.99999);
+    std::printf("[%s] Prefill Linear BF16/F16 (M=%d): BF16(bf16=%.7f f32=%.7f) F16(bf16=%.7f f32=%.7f)\n",
+                pass ? "PASS/CHECK" : "FAIL", M, cb_b, cb_f, cf_b, cf_f);
+    return pass;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -2256,6 +2351,7 @@ int main() {
     ok &= test_gdp_recurrence_parity();
     ok &= test_dsa_radix_topk_and_mqa();
     ok &= test_fp8_block32_linear();
+    ok &= test_prefill_bf16_f16_linear();
     ok &= test_grouped_cpu_mxfp4();
     ok &= test_sk_gpu_vs_cpu_parity();
     ok &= test_parallel_moe_router();

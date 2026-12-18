@@ -1328,6 +1328,7 @@ k_f32_gemv_vec(const __nv_bfloat16* __restrict__ A,
 template <typename DstT>
 __device__ __forceinline__ DstT cvt_f32_dst(float v) {
     if constexpr (std::is_same<DstT, __nv_bfloat16>::value) return kq_f32_to_bf16(v);
+    else if constexpr (std::is_same<DstT, float>::value) return v;
     else return __float2half(v);
 }
 
@@ -1478,6 +1479,11 @@ __global__ void k_kq_f16_to_bf16(const __half* __restrict__ in, __nv_bfloat16* _
     if (i < n) out[i] = kq_f32_to_bf16(__half2float(in[i]));
 }
 
+__global__ void k_kq_f16_to_f32(const __half* __restrict__ in, float* __restrict__ out, int64_t n) {
+    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = __half2float(in[i]);
+}
+
 // ============================================================================
 // 5. Roofline GPU MoE K-Quant Batched (Decode) & Grouped (Prefill) Kernels
 // ============================================================================
@@ -1579,7 +1585,7 @@ k_kquant_moe_w1_batched_q8(const uint8_t* __restrict__ latent_act_img,
     for (int r = 0; r < 4; ++r) {
         float s = kq_warp_sum(acc[r][0]);
         if (lane == 0 && (row0 + r) < I) {
-            s_rel[warp_id * 4 + r] = __bfloat162float(kq_f32_to_bf16(kq_clamped_relu2(s, clamp_scale)));
+            s_rel[warp_id * 4 + r] = kq_bf16_to_f32(kq_f32_to_bf16(kq_clamped_relu2(s, clamp_scale)));
         }
     }
     __syncthreads();
@@ -1704,7 +1710,7 @@ k_kquant_moe_w1_grouped(const uint8_t* __restrict__ grouped_latent_img,
                         if (lane == 0) {
                             __nv_bfloat16 ob = kq_f32_to_bf16(kq_clamped_relu2(s, clamp_scale));
                             if (fuse_q8) {
-                                s_rel[j][ri * 8 + warp_id] = __bfloat162float(ob);
+                                s_rel[j][ri * 8 + warp_id] = kq_bf16_to_f32(ob);
                             } else {
                                 inter_out[(int64_t)(grp.tok_offset + off + j) * I + row] = ob;
                             }
@@ -1867,6 +1873,11 @@ void nc_dequant_to_f16(NcQuantType qt, const uint8_t* src, __half* dst,
     launch_dequant_t<__half>(qt, src, dst, total_elems, stream);
 }
 
+void nc_dequant_to_f32(NcQuantType qt, const uint8_t* src, float* dst,
+                       int64_t total_elems, cudaStream_t stream) {
+    launch_dequant_t<float>(qt, src, dst, total_elems, stream);
+}
+
 void nc_kquant_linear(cublasHandle_t handle,
                       const __nv_bfloat16* A, const uint8_t* A_act_img,
                       const NcLinearWeight& W, __nv_bfloat16* C, int M,
@@ -1874,7 +1885,12 @@ void nc_kquant_linear(cublasHandle_t handle,
                       cudaStream_t stream, size_t scratch_elems) {
     const int N = W.N, K = W.K;
     if (W.qtype == NcQuantType::F16) {
-        const size_t need_f16 = (size_t)M * ((size_t)K + (size_t)N);
+        int dev = 0;
+        cudaGetDevice(&dev);
+        const bool fp32_pf = nc_use_fp32_prefill(dev);
+        const size_t need_f16 = fp32_pf
+            ? (size_t)2 * ((size_t)N * (size_t)K + (size_t)M * ((size_t)K + (size_t)N))
+            : (size_t)M * ((size_t)K + (size_t)N);
         if (M <= 6 || deq_scratch == nullptr || (scratch_elems > 0 && scratch_elems < need_f16)) {
             for (int m = 0; m < M; m += 6) {
                 int mc = (M - m < 6) ? (M - m) : 6;
@@ -1883,11 +1899,23 @@ void nc_kquant_linear(cublasHandle_t handle,
             }
             return;
         }
+        float alpha = 1.0f, beta = 0.0f;
+        cublasSetStream(handle, stream);
+        if (fp32_pf) {
+            float* w_f32 = reinterpret_cast<float*>(deq_scratch);
+            float* a_f32 = w_f32 + (int64_t)N * K;
+            float* c_f32 = a_f32 + (int64_t)M * K;
+            k_kq_f16_to_f32<<<((int64_t)N * K + 255) / 256, 256, 0, stream>>>(reinterpret_cast<const __half*>(W.raw), w_f32, (int64_t)N * K);
+            k_kq_bf16_to_f32<<<((int64_t)M * K + 255) / 256, 256, 0, stream>>>(A, a_f32, (int64_t)M * K);
+            nc_check_cublas(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
+                         w_f32, CUDA_R_32F, K, a_f32, CUDA_R_32F, K, &beta,
+                         c_f32, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT), "nc_kquant_linear f16_to_f32");
+            k_kq_f32_to_bf16<<<((int64_t)M * N + 255) / 256, 256, 0, stream>>>(c_f32, C, (int64_t)M * N);
+            return;
+        }
         __half* a_f16 = reinterpret_cast<__half*>(deq_scratch);
         __half* c_f16 = a_f16 + (int64_t)M * K;
         k_kq_bf16_to_f16<<<((int64_t)M * K + 255) / 256, 256, 0, stream>>>(A, a_f16, (int64_t)M * K);
-        float alpha = 1.0f, beta = 0.0f;
-        cublasSetStream(handle, stream);
         cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
                      W.raw, CUDA_R_16F, K, a_f16, CUDA_R_16F, K, &beta,
                      c_f16, CUDA_R_16F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
@@ -1950,9 +1978,11 @@ void nc_kquant_linear(cublasHandle_t handle,
     int dev = 0;
     cudaGetDevice(&dev);
     const bool has_bf16_tc = nc_device_has_bf16_tc(dev);
+    const bool fp32_pf = nc_use_fp32_prefill(dev);
     const size_t need = has_bf16_tc
         ? (size_t)N * (size_t)K
-        : ((size_t)N * (size_t)K + (size_t)M * ((size_t)K + (size_t)N));
+        : (fp32_pf ? (size_t)2 * ((size_t)N * (size_t)K + (size_t)M * ((size_t)K + (size_t)N))
+                   : ((size_t)N * (size_t)K + (size_t)M * ((size_t)K + (size_t)N)));
     if (deq_scratch == nullptr || (scratch_elems > 0 && scratch_elems < need)) {
         std::fprintf(stderr, "[nc] ERROR: nc_kquant_linear scratch undersized (have=%zu need=%zu ptr=%p)\n",
                      scratch_elems, need, (const void*)deq_scratch);
@@ -1965,6 +1995,16 @@ void nc_kquant_linear(cublasHandle_t handle,
         cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
                      deq_scratch, CUDA_R_16BF, K, A, CUDA_R_16BF, K, &beta,
                      C, CUDA_R_16BF, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    } else if (fp32_pf) {
+        float* w_f32 = reinterpret_cast<float*>(deq_scratch);
+        float* a_f32 = w_f32 + (int64_t)N * K;
+        float* c_f32 = a_f32 + (int64_t)M * K;
+        nc_dequant_to_f32(W.qtype, W.raw, w_f32, (int64_t)N * K, stream);
+        k_kq_bf16_to_f32<<<((int64_t)M * K + 255) / 256, 256, 0, stream>>>(A, a_f32, (int64_t)M * K);
+        nc_check_cublas(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
+                     w_f32, CUDA_R_32F, K, a_f32, CUDA_R_32F, K, &beta,
+                     c_f32, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT), "nc_kquant_linear f32");
+        k_kq_f32_to_bf16<<<((int64_t)M * N + 255) / 256, 256, 0, stream>>>(c_f32, C, (int64_t)M * N);
     } else {
         __half* w_f16 = reinterpret_cast<__half*>(deq_scratch);
         __half* a_f16 = w_f16 + (int64_t)N * K;
@@ -1985,7 +2025,12 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
                           cudaStream_t stream, size_t scratch_elems) {
     const int N = W.N, K = W.K;
     if (W.qtype == NcQuantType::F16) {
-        const size_t need_f16 = (size_t)M * (size_t)K;
+        int dev = 0;
+        cudaGetDevice(&dev);
+        const bool fp32_pf = nc_use_fp32_prefill(dev);
+        const size_t need_f16 = fp32_pf
+            ? (size_t)2 * ((size_t)N * (size_t)K + (size_t)M * (size_t)K)
+            : (size_t)M * (size_t)K;
         if (M <= 6 || deq_scratch == nullptr || (scratch_elems > 0 && scratch_elems < need_f16)) {
             for (int m = 0; m < M; m += 6) {
                 int mc = (M - m < 6) ? (M - m) : 6;
@@ -1994,10 +2039,20 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
             }
             return;
         }
-        __half* a_f16 = reinterpret_cast<__half*>(deq_scratch);
-        k_kq_bf16_to_f16<<<((int64_t)M * K + 255) / 256, 256, 0, stream>>>(A, a_f16, (int64_t)M * K);
         float alpha = 1.0f, beta = 0.0f;
         cublasSetStream(handle, stream);
+        if (fp32_pf) {
+            float* w_f32 = reinterpret_cast<float*>(deq_scratch);
+            float* a_f32 = w_f32 + (int64_t)N * K;
+            k_kq_f16_to_f32<<<((int64_t)N * K + 255) / 256, 256, 0, stream>>>(reinterpret_cast<const __half*>(W.raw), w_f32, (int64_t)N * K);
+            k_kq_bf16_to_f32<<<((int64_t)M * K + 255) / 256, 256, 0, stream>>>(A, a_f32, (int64_t)M * K);
+            nc_check_cublas(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
+                         w_f32, CUDA_R_32F, K, a_f32, CUDA_R_32F, K, &beta,
+                         C, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT), "nc_kquant_linear_f32 f16_to_f32");
+            return;
+        }
+        __half* a_f16 = reinterpret_cast<__half*>(deq_scratch);
+        k_kq_bf16_to_f16<<<((int64_t)M * K + 255) / 256, 256, 0, stream>>>(A, a_f16, (int64_t)M * K);
         cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
                      W.raw, CUDA_R_16F, K, a_f16, CUDA_R_16F, K, &beta,
                      C, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
@@ -2057,9 +2112,11 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
     int dev = 0;
     cudaGetDevice(&dev);
     const bool has_bf16_tc = nc_device_has_bf16_tc(dev);
+    const bool fp32_pf = nc_use_fp32_prefill(dev);
     const size_t need = has_bf16_tc
         ? (size_t)N * (size_t)K
-        : ((size_t)N * (size_t)K + (size_t)M * (size_t)K);
+        : (fp32_pf ? (size_t)2 * ((size_t)N * (size_t)K + (size_t)M * (size_t)K)
+                   : ((size_t)N * (size_t)K + (size_t)M * (size_t)K));
     if (deq_scratch == nullptr || (scratch_elems > 0 && scratch_elems < need)) {
         std::fprintf(stderr, "[nc] ERROR: nc_kquant_linear_f32 scratch undersized (have=%zu need=%zu ptr=%p)\n",
                      scratch_elems, need, (const void*)deq_scratch);
@@ -2072,6 +2129,14 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
         cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
                      deq_scratch, CUDA_R_16BF, K, A, CUDA_R_16BF, K, &beta,
                      C, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    } else if (fp32_pf) {
+        float* w_f32 = reinterpret_cast<float*>(deq_scratch);
+        float* a_f32 = w_f32 + (int64_t)N * K;
+        nc_dequant_to_f32(W.qtype, W.raw, w_f32, (int64_t)N * K, stream);
+        k_kq_bf16_to_f32<<<((int64_t)M * K + 255) / 256, 256, 0, stream>>>(A, a_f32, (int64_t)M * K);
+        nc_check_cublas(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
+                     w_f32, CUDA_R_32F, K, a_f32, CUDA_R_32F, K, &beta,
+                     C, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT), "nc_kquant_linear_f32 f32");
     } else {
         __half* w_f16 = reinterpret_cast<__half*>(deq_scratch);
         __half* a_f16 = w_f16 + (int64_t)N * K;
