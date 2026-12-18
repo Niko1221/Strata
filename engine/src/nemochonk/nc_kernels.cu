@@ -4263,8 +4263,9 @@ __device__ __forceinline__ float nc_splitmix_u01(uint64_t seed, uint32_t idx) {
     z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
     z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
     z = z ^ (z >> 31);
-    // Open interval (0, 1) so logf(-logf(u)) is always finite
-    return ((float)((z >> 40) & 0xFFFFFFu) + 0.5f) * (1.0f / 16777216.0f);
+    // The top bin's midpoint rounds to 1.0f. Keep logf(-logf(u)) finite.
+    const float u = ((float)((z >> 40) & 0xFFFFFFu) + 0.5f) * (1.0f / 16777216.0f);
+    return fminf(u, 0x1.fffffep-1f);
 }
 
 __global__ void k_sample_gumbel_f32_p1(const float* __restrict__ logits, int V,

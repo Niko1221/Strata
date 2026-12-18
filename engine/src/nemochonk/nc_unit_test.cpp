@@ -1675,13 +1675,29 @@ static bool test_gpu_sampling() {
     int32_t cnt = -1;
     cudaMemcpy(&cnt, d_cand_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost);
 
+    // Token 0 draws 0xFFFFFF in the top 24 bits. An infinite Gumbel would make it win.
+    const float edge_logits[] = {-20.0f, 0.0f};
+    int32_t edge_id = -1;
+    float edge_score = std::numeric_limits<float>::quiet_NaN();
+    cudaError_t err = cudaMemcpy(d_logits, edge_logits, sizeof(edge_logits), cudaMemcpyHostToDevice);
+    if (err == cudaSuccess) {
+        nc_sample_gumbel_f32(d_logits, 2, 1.0f, 0.0f, 0x70c243c2e68f4879ULL, d_out_id, d_max_val, nullptr);
+        err = cudaGetLastError();
+    }
+    if (err == cudaSuccess) err = cudaDeviceSynchronize();
+    if (err == cudaSuccess) err = cudaMemcpy(&edge_id, d_out_id, sizeof(edge_id), cudaMemcpyDeviceToHost);
+    if (err == cudaSuccess) err = cudaMemcpy(&edge_score, d_max_val, sizeof(edge_score), cudaMemcpyDeviceToHost);
+    const bool edge_ok = err == cudaSuccess && edge_id == 1 && std::isfinite(edge_score);
+    std::printf("[%s] GPU Sampling top bin: err=%d id=%d score=%g\n",
+                edge_ok ? "PASS/CHECK" : "FAIL", (int)err, edge_id, edge_score);
+
     cudaFree(d_logits); cudaFree(d_max_val); cudaFree(d_out_id);
     cudaFree(d_cand_cnt); cudaFree(d_cand_val); cudaFree(d_cand_id);
 
     bool pass = (bad == 0 && c100 > 25 && c200 > 25 && cnt == 2);
     std::printf("[%s] GPU Sampling (V=%d): c100=%d c200=%d bad=%d filtered_cnt=%d\n",
                 pass ? "PASS/CHECK" : "FAIL", V, c100, c200, bad, cnt);
-    return pass;
+    return pass && edge_ok;
 }
 
 static bool test_mxfp4_tc_grouped_parity() {
