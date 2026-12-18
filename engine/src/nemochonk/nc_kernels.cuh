@@ -71,7 +71,7 @@ void nc_add_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b,
 void nc_add_f32(float* dst, const float* src, int64_t n, cudaStream_t stream);
 
 void nc_bf16_to_f32(const __nv_bfloat16* in, float* out, int64_t n, cudaStream_t stream,
-                    uint8_t* out_act_q8 = nullptr);
+                    uint8_t* out_act_q8 = nullptr, int K_per_tok = 0);
 
 void nc_concat_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b,
                     __nv_bfloat16* out, int T, int H, cudaStream_t stream);
@@ -193,6 +193,15 @@ void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __n
                        int T, int n_heads, int dk, int dv, int n_hh, float decay_lower_bound, cudaStream_t stream,
                        float* ssm_hist = nullptr, bool neg_exp_a_prebaked = false, bool hh_outer = false);
 
+size_t nc_gdp_wy_workspace_bytes(int max_sub_T, int n_heads);
+bool nc_gdp_wy_prefill(cublasHandle_t cublas, void* workspace, size_t workspace_bytes,
+                       const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
+                       const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw,
+                       const float* A_log, const float* dt_bias,
+                       float* ssm_state, __nv_bfloat16* out,
+                       int T, int n_heads, float decay_lower_bound, cudaStream_t stream,
+                       bool neg_exp_a_prebaked = false, bool hh_outer = false);
+
 void nc_gdp_o_norm_gated(const __nv_bfloat16* x, const __nv_bfloat16* z,
                          const __nv_bfloat16* w, __nv_bfloat16* out,
                          int T, int n_heads, int head_v_dim, float eps, cudaStream_t stream,
@@ -246,7 +255,8 @@ void nc_mqa_attention(const __nv_bfloat16* q,
                       int pos_start, int T, int n_heads, int head_dim,
                       cudaStream_t stream,
                       uint8_t* out_act_q8 = nullptr,
-                      NcKvType kv_type = NcKvType::BF16);
+                      NcKvType kv_type = NcKvType::BF16,
+                      bool use_tc = false);
 
 // ---- Latent Shortcut MoE Router & Native CUDA MXFP4 / K-Quant / Strata S_K Routed Experts ----
 void nc_moe_router_topk(const float* router_logits, const float* router_biases,

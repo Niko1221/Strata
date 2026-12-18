@@ -130,6 +130,20 @@ __device__ __forceinline__ T kq_ld_act(const T* p) {
     else return __ldg(p);
 }
 
+template <bool Stream>
+__device__ __forceinline__ uint4 kq_ld_w_u4(const uint4* src) {
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__)
+    if constexpr (Stream) {
+        uint4 z;
+        asm("ld.global.cs.v4.u32 {%0,%1,%2,%3},[%4];"
+            : "=r"(z.x), "=r"(z.y), "=r"(z.z), "=r"(z.w)
+            : "l"(src));
+        return z;
+    }
+#endif
+    return __ldg(src);
+}
+
 // 2. Core Warp Row-Dot Primitives (Q4_K, Q6_K, Q5_K, Q3_K, Q8_0)
 //    All guaranteed 0 register spills across sm_75..sm_120!
 // ============================================================================
@@ -154,7 +168,7 @@ __device__ __forceinline__ void warp_dot_q4k(const uint8_t* const (&wr)[R], int 
             for (int r = 0; r < R; ++r) {
                 const uint8_t* p = wr[r] + (size_t)144 * sb;
                 const uint4 hdr = __ldg(reinterpret_cast<const uint4*>(p));
-                qv[r] = __ldg(reinterpret_cast<const uint4*>(p + 16 + 32 * g + 16 * hf));
+                qv[r] = kq_ld_w_u4<!Smem>(reinterpret_cast<const uint4*>(p + 16 + 32 * g + 16 * hf));
                 const uint32_t a0 = hdr.y >> sh, a1 = hdr.z >> sh, a2 = hdr.w >> sh;
                 const float d    = __half2float(__ushort_as_half((uint16_t)(hdr.x & 0xFFFFu)));
                 const float dmin = __half2float(__ushort_as_half((uint16_t)(hdr.x >> 16)));
@@ -1656,8 +1670,9 @@ k_gather_act_img(const uint8_t* __restrict__ src_img,
 
 template <NcQuantType QT>
 __global__ void __launch_bounds__(256, 2)
-k_kquant_moe_w1_grouped(const uint8_t* __restrict__ grouped_latent_img,
+k_kquant_moe_w1_grouped(const uint8_t* __restrict__ latent_img,
                         const GpuExpertGroup* __restrict__ groups,
+                        const int32_t* __restrict__ group_tok_ids,
                         int n_groups,
                         __nv_bfloat16* __restrict__ inter_out,
                         uint8_t* __restrict__ inter_act_img,
@@ -1680,16 +1695,32 @@ k_kquant_moe_w1_grouped(const uint8_t* __restrict__ grouped_latent_img,
 
     for (int off = 0; off < grp.count; off += 8) {
         const int nc = (grp.count - off < 8) ? (grp.count - off) : 8;
-        const uint8_t* xb_g = grouped_latent_img + (size_t)(grp.tok_offset + off) * col_bytes;
         const size_t tot_bytes = (size_t)nc * col_bytes;
         const bool use_smem = (tot_bytes <= 8192u) && ((col_bytes & 15u) == 0u);
+        const uint8_t* xb_g = nullptr;
         if (use_smem) {
-            const int n_u4 = (int)(tot_bytes >> 4);
-            const uint4* src_u4 = reinterpret_cast<const uint4*>(xb_g);
-            for (int idx = threadIdx.x; idx < n_u4; idx += 256) {
-                s_xb_u4[idx] = __ldg(src_u4 + idx);
+            if (group_tok_ids != nullptr) {
+                // Direct gather from per-token latent_img straight into shared memory (skips k_gather_act_img!)
+                const int row_u4 = (int)(col_bytes >> 4);
+                const int n_u4 = nc * row_u4;
+                for (int idx = threadIdx.x; idx < n_u4; idx += 256) {
+                    const int j = idx / row_u4;
+                    const int u = idx - j * row_u4;
+                    const int tok = __ldg(group_tok_ids + grp.tok_offset + off + j);
+                    const uint4* src_u4 = reinterpret_cast<const uint4*>(latent_img + (size_t)tok * col_bytes);
+                    s_xb_u4[idx] = __ldg(src_u4 + u);
+                }
+            } else {
+                xb_g = latent_img + (size_t)(grp.tok_offset + off) * col_bytes;
+                const int n_u4 = (int)(tot_bytes >> 4);
+                const uint4* src_u4 = reinterpret_cast<const uint4*>(xb_g);
+                for (int idx = threadIdx.x; idx < n_u4; idx += 256) {
+                    s_xb_u4[idx] = __ldg(src_u4 + idx);
+                }
             }
             __syncthreads();
+        } else {
+            xb_g = latent_img + (size_t)(grp.tok_offset + off) * col_bytes;
         }
 
         #pragma unroll 1
@@ -2166,7 +2197,9 @@ void nc_kquant_experts_gpu_batched(
 
     const uint8_t* lat_img = latent_act_pre;
     if (!lat_img) {
-        nc_quant_bf16_to_act_img(latent_in, latent_act_scratch, n_tokens, latent_dim, stream);
+        if (latent_in != nullptr) {
+            nc_quant_bf16_to_act_img(latent_in, latent_act_scratch, n_tokens, latent_dim, stream);
+        }
         lat_img = latent_act_scratch;
     }
     const size_t l_dsz = nc_act_img_dsz(latent_dim);
@@ -2265,11 +2298,19 @@ void nc_kquant_experts_gpu_grouped(
     cudaStream_t stream) {
     if (n_groups <= 0 || total_tasks <= 0) return;
 
-    nc_quant_bf16_to_act_img(latent_in, latent_act_scratch, n_tokens, latent_dim, stream);
+    if (latent_in != nullptr) {
+        nc_quant_bf16_to_act_img(latent_in, latent_act_scratch, n_tokens, latent_dim, stream);
+    }
     const size_t l_dsz = nc_act_img_dsz(latent_dim);
     const size_t l_cs  = nc_act_img_col_bytes(latent_dim);
-    dim3 gg((unsigned)((l_cs / 16 + 127) / 128), (unsigned)total_tasks);
-    k_gather_act_img<<<gg, 128, 0, stream>>>(latent_act_scratch, d_group_tok_ids, grouped_latent_scratch, total_tasks, l_cs);
+    // Direct smem gather in w1_grouped skips k_gather_act_img whenever 8 rows fit in 8 KiB smem (100% of Nano L=768!)
+    const bool direct_gather = ((size_t)8 * l_cs <= 8192u) && ((l_cs & 15u) == 0u);
+    const uint8_t* w1_lat_img = direct_gather ? latent_act_scratch : grouped_latent_scratch;
+    const int32_t* w1_tok_ids = direct_gather ? d_group_tok_ids : nullptr;
+    if (!direct_gather) {
+        dim3 gg((unsigned)((l_cs / 16 + 127) / 128), (unsigned)total_tasks);
+        k_gather_act_img<<<gg, 128, 0, stream>>>(latent_act_scratch, d_group_tok_ids, grouped_latent_scratch, total_tasks, l_cs);
+    }
 
     const size_t i_dsz = nc_act_img_dsz(inter_dim);
     const size_t i_cs  = nc_act_img_col_bytes(inter_dim);
@@ -2277,25 +2318,25 @@ void nc_kquant_experts_gpu_grouped(
 
     dim3 g1((inter_dim + 31) / 32, n_groups);
     switch (w1_qt) {
-        case NcQuantType::Q4_K: k_kquant_moe_w1_grouped<NcQuantType::Q4_K><<<g1, 256, 0, stream>>>(grouped_latent_scratch, d_groups, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
-        case NcQuantType::Q6_K: k_kquant_moe_w1_grouped<NcQuantType::Q6_K><<<g1, 256, 0, stream>>>(grouped_latent_scratch, d_groups, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
-        case NcQuantType::Q5_K: k_kquant_moe_w1_grouped<NcQuantType::Q5_K><<<g1, 256, 0, stream>>>(grouped_latent_scratch, d_groups, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
-        case NcQuantType::Q3_K: k_kquant_moe_w1_grouped<NcQuantType::Q3_K><<<g1, 256, 0, stream>>>(grouped_latent_scratch, d_groups, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
-        case NcQuantType::Q8_0: k_kquant_moe_w1_grouped<NcQuantType::Q8_0><<<g1, 256, 0, stream>>>(grouped_latent_scratch, d_groups, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
-        case NcQuantType::IQ2_XXS: k_kquant_moe_w1_grouped<NcQuantType::IQ2_XXS><<<g1, 256, 0, stream>>>(grouped_latent_scratch, d_groups, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
-        case NcQuantType::IQ2_XS: k_kquant_moe_w1_grouped<NcQuantType::IQ2_XS><<<g1, 256, 0, stream>>>(grouped_latent_scratch, d_groups, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
-        case NcQuantType::IQ3_XXS: k_kquant_moe_w1_grouped<NcQuantType::IQ3_XXS><<<g1, 256, 0, stream>>>(grouped_latent_scratch, d_groups, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
-        case NcQuantType::Q2_K: k_kquant_moe_w1_grouped<NcQuantType::Q2_K><<<g1, 256, 0, stream>>>(grouped_latent_scratch, d_groups, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
-        case NcQuantType::IQ2_S: k_kquant_moe_w1_grouped<NcQuantType::IQ2_S><<<g1, 256, 0, stream>>>(grouped_latent_scratch, d_groups, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
-        case NcQuantType::IQ3_S: k_kquant_moe_w1_grouped<NcQuantType::IQ3_S><<<g1, 256, 0, stream>>>(grouped_latent_scratch, d_groups, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
-        case NcQuantType::IQ4_NL: k_kquant_moe_w1_grouped<NcQuantType::IQ4_NL><<<g1, 256, 0, stream>>>(grouped_latent_scratch, d_groups, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
-        case NcQuantType::IQ4_XS: k_kquant_moe_w1_grouped<NcQuantType::IQ4_XS><<<g1, 256, 0, stream>>>(grouped_latent_scratch, d_groups, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
-        case NcQuantType::IQ1_S: k_kquant_moe_w1_grouped<NcQuantType::IQ1_S><<<g1, 256, 0, stream>>>(grouped_latent_scratch, d_groups, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
-        case NcQuantType::IQ1_M: k_kquant_moe_w1_grouped<NcQuantType::IQ1_M><<<g1, 256, 0, stream>>>(grouped_latent_scratch, d_groups, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
-        case NcQuantType::Q4_0: k_kquant_moe_w1_grouped<NcQuantType::Q4_0><<<g1, 256, 0, stream>>>(grouped_latent_scratch, d_groups, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
-        case NcQuantType::Q4_1: k_kquant_moe_w1_grouped<NcQuantType::Q4_1><<<g1, 256, 0, stream>>>(grouped_latent_scratch, d_groups, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
-        case NcQuantType::Q5_0: k_kquant_moe_w1_grouped<NcQuantType::Q5_0><<<g1, 256, 0, stream>>>(grouped_latent_scratch, d_groups, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
-        case NcQuantType::Q5_1: k_kquant_moe_w1_grouped<NcQuantType::Q5_1><<<g1, 256, 0, stream>>>(grouped_latent_scratch, d_groups, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
+        case NcQuantType::Q4_K: k_kquant_moe_w1_grouped<NcQuantType::Q4_K><<<g1, 256, 0, stream>>>(w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
+        case NcQuantType::Q6_K: k_kquant_moe_w1_grouped<NcQuantType::Q6_K><<<g1, 256, 0, stream>>>(w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
+        case NcQuantType::Q5_K: k_kquant_moe_w1_grouped<NcQuantType::Q5_K><<<g1, 256, 0, stream>>>(w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
+        case NcQuantType::Q3_K: k_kquant_moe_w1_grouped<NcQuantType::Q3_K><<<g1, 256, 0, stream>>>(w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
+        case NcQuantType::Q8_0: k_kquant_moe_w1_grouped<NcQuantType::Q8_0><<<g1, 256, 0, stream>>>(w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
+        case NcQuantType::IQ2_XXS: k_kquant_moe_w1_grouped<NcQuantType::IQ2_XXS><<<g1, 256, 0, stream>>>(w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
+        case NcQuantType::IQ2_XS: k_kquant_moe_w1_grouped<NcQuantType::IQ2_XS><<<g1, 256, 0, stream>>>(w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
+        case NcQuantType::IQ3_XXS: k_kquant_moe_w1_grouped<NcQuantType::IQ3_XXS><<<g1, 256, 0, stream>>>(w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
+        case NcQuantType::Q2_K: k_kquant_moe_w1_grouped<NcQuantType::Q2_K><<<g1, 256, 0, stream>>>(w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
+        case NcQuantType::IQ2_S: k_kquant_moe_w1_grouped<NcQuantType::IQ2_S><<<g1, 256, 0, stream>>>(w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
+        case NcQuantType::IQ3_S: k_kquant_moe_w1_grouped<NcQuantType::IQ3_S><<<g1, 256, 0, stream>>>(w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
+        case NcQuantType::IQ4_NL: k_kquant_moe_w1_grouped<NcQuantType::IQ4_NL><<<g1, 256, 0, stream>>>(w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
+        case NcQuantType::IQ4_XS: k_kquant_moe_w1_grouped<NcQuantType::IQ4_XS><<<g1, 256, 0, stream>>>(w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
+        case NcQuantType::IQ1_S: k_kquant_moe_w1_grouped<NcQuantType::IQ1_S><<<g1, 256, 0, stream>>>(w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
+        case NcQuantType::IQ1_M: k_kquant_moe_w1_grouped<NcQuantType::IQ1_M><<<g1, 256, 0, stream>>>(w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
+        case NcQuantType::Q4_0: k_kquant_moe_w1_grouped<NcQuantType::Q4_0><<<g1, 256, 0, stream>>>(w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
+        case NcQuantType::Q4_1: k_kquant_moe_w1_grouped<NcQuantType::Q4_1><<<g1, 256, 0, stream>>>(w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
+        case NcQuantType::Q5_0: k_kquant_moe_w1_grouped<NcQuantType::Q5_0><<<g1, 256, 0, stream>>>(w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
+        case NcQuantType::Q5_1: k_kquant_moe_w1_grouped<NcQuantType::Q5_1><<<g1, 256, 0, stream>>>(w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
         default: break;
     }
 
