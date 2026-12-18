@@ -1462,6 +1462,8 @@ class StrataEngine:
             self.last.update(prompt_read=int(f[14]))
         if len(f) >= 16:                                  # #588 (engine 0.1.39+): routed experts read over PCIe
             self.last.update(offloaded=int(f[15]))
+        if getattr(self, "nemochonk_engine", False) and len(f) >= 13:     # strata-nemochonk (nc/fastmtp): `... reused hits lookups pred_drafted pred_accepted`
+            self.last.update(pred_drafted=int(f[11]), pred_accepted=int(f[12]))
         for tok in f[16:]:                                # key=value fields after the positional ones (the prompt's
             key, eq, value = tok.partition("=")           # first chunk and its streamed expert blobs)
             if eq and key in ("chunk", "experts_streamed"):
@@ -1564,9 +1566,9 @@ class StrataEngine:
             seed = sampling.get("seed")
             if isinstance(seed, int) and seed > 0:
                 keys += f" seed={seed}"
-            draft = sampling.get("strata_draft")                                # a predicted output (serve sets it only for an engine that says predict=1)
-            if isinstance(draft, list) and draft and all(isinstance(t, int) and not isinstance(t, bool) and t >= 0 for t in draft):
-                keys += " draft=" + ",".join(str(t) for t in draft)
+            predict = sampling.get("strata_predict")                            # a predicted output (OpenAI `prediction`): the engine's speculative decoding is greedy only, so a sampled request does not carry it
+            if "temperature=" not in keys and isinstance(predict, list) and predict and all(isinstance(t, int) and not isinstance(t, bool) and t >= 0 for t in predict):
+                keys += " predict=" + ",".join(str(t) for t in predict)
             for p in sampling.get("strata_hy4_images") or []:                  # the pictures of the request: files the engine reads, one key each, in prompt order
                 keys += " image=" + nemochonk_kind.encode_path(p)
             return keys
@@ -7631,10 +7633,10 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                              # the tokens written while thinking (OpenAI's field): Inkling's hidden thinking counts too
                              "completion_tokens_details": {"reasoning_tokens": x.get("reasoning_tokens") or 0},
                              "service_tier": SERVICE_TIER_REPORTED}
-            if req.get("strata_draft"):                 # a predicted output the engine took: what it says of it (STAT predict_accepted / predict_rejected), nothing when it said nothing
-                got = getattr(svc.engine, "stat", None) or {}
-                if "predict_accepted" in got and "predict_rejected" in got:
-                    last["usage"]["completion_tokens_details"].update(accepted_prediction_tokens=int(got["predict_accepted"]), rejected_prediction_tokens=int(got["predict_rejected"]))
+            if req.get("strata_predict"):               # a predicted output: what the engine says of it in DONE (pred_drafted, pred_accepted); nothing when its DONE has no such fields
+                got = getattr(svc.engine, "last", None) or {}
+                if got.get("pred_drafted") and "pred_accepted" in got:       # (drafted 0: the request was sampled, or the engine found nothing to propose: nothing to say)
+                    last["usage"]["completion_tokens_details"].update(accepted_prediction_tokens=got["pred_accepted"], rejected_prediction_tokens=max(0, got["pred_drafted"] - got["pred_accepted"]))
             if x.get("timings"):
                 last["timings"] = x["timings"]          # llama.cpp's field: the speed its clients show
             if x.get("rejected_tool_calls"):
@@ -9077,10 +9079,10 @@ def make_handler(svc: Service):
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
-            if getattr(svc, "nemochonk", False):              # a predicted output (OpenAI `prediction`): a malformed one is a 400; sent to the engine only when it says predict=1 (serve/nemochonk_kind.py)
-                draft = nemochonk_kind.draft_ids(svc.tok, req)
-                if draft and nemochonk_kind.takes_predictions(getattr(svc.engine, "info", None)):
-                    req = {**req, "strata_draft": draft}
+            if getattr(svc, "nemochonk", False):              # a predicted output (OpenAI `prediction`): a malformed one is a 400; the ids go to the engine as `predict=` (greedy requests; serve/nemochonk_kind.py)
+                predict = nemochonk_kind.predict_ids(svc.tok, req)
+                if predict:
+                    req = {**req, "strata_predict": predict}
             svc.validate_loop_request(req)                    # ... and an unsupported loop_passes value
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
@@ -9328,10 +9330,10 @@ def make_handler(svc: Service):
                 raise ResponsesError(str(e), "stop") from None
             try:
                 check_request_sampling(req)                   # the request is also the sampling dict (see below)
-                if getattr(svc, "nemochonk", False):              # a predicted output (OpenAI `prediction`): a malformed one is a 400; sent to the engine only when it says predict=1 (serve/nemochonk_kind.py)
-                    draft = nemochonk_kind.draft_ids(svc.tok, req)
-                    if draft and nemochonk_kind.takes_predictions(getattr(svc.engine, "info", None)):
-                        req = {**req, "strata_draft": draft}
+                if getattr(svc, "nemochonk", False):              # a predicted output (OpenAI `prediction`): a malformed one is a 400; the ids go to the engine as `predict=` (greedy requests; serve/nemochonk_kind.py)
+                    predict = nemochonk_kind.predict_ids(svc.tok, req)
+                    if predict:
+                        req = {**req, "strata_predict": predict}
             except ValueError as e:                           # its message starts with the field's name: the param
                 raise ResponsesError(str(e), str(e).partition(":")[0]) from None
             svc.load()

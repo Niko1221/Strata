@@ -17,7 +17,9 @@ The protocol (what nc_main.cpp --serve does today, checked against its source):
     stdin    GEN <max_new> [temperature=T | temp=T] [top_p=P] [min_p=M] [top_k=K] [seed=S] [prefill=1] <id>,<id>,...      STOP      QUIT | EXIT
              Defaults of the engine: greedy (temperature 0), top_p 1.0, min_p 0.005, top_k 0, seed 42.  An unknown key=value is IGNORED (no error): `image=<path>` does nothing here yet.
              Serve applies the model card's sampling (temperature 1.0, top_p 1.0, min_p 0.005) to a request that names none.
-             PROPOSED, not in the engine today: INFO `predict=1` and the GEN key `draft=<id,id,...>` (predicted outputs, see MAX_DRAFT below), answered by `STAT predict_accepted=A predict_rejected=R`.
+             Predicted outputs (nc/fastmtp, ncx_serve.inc): the GEN key `predict=<id,id,...>` (the client's `prediction` as ids; GREEDY requests only, a sampled request decodes plain) and, in DONE,
+             two more fields after the expert hits and lookups: `... <reused> <expert_hits> <expert_lookups> <pred_drafted> <pred_accepted>` (the engine has no INFO flag for it: an engine that does not
+             know the key ignores it, and prints a shorter DONE, so nothing is reported).
     ids      <s> 1, </s> 2 (the stop id), [INST] 3, [/INST] 4, [AVAILABLE_TOOLS] 5/6, [TOOL_RESULTS] 7/8, [TOOL_CALLS] 9, [SYSTEM_PROMPT] 17/18, [ARGS] 32, [THINK] 34, [/THINK] 35, [MODEL_SETTINGS] 36/37
              (the model's own tekken.json; the engine's nc_tekken.hpp has the same).
 
@@ -47,7 +49,7 @@ REFUSED = {"logprobs": "logprobs: not supported by the NemoChonk-Nano-95B-A7B en
 #: the START wait: the expert store fills (the card's hot experts, the pinned RAM) before READY, and a 47 GiB pack is read from the disk.  Serve's READY deadline moves with every sign of life
 #: (the engine's log, bytes read); this is the window (seconds) used when the config says none ("engine_ready_s").
 READY_WINDOW_S = 1800.0
-STAT_KEYS = ("prefetch_hit", "h2d_mb_per_tok", "ssd_mb_per_tok", "decode_tps", "prefill_tps", "spec_accept", "tok_per_verify", "spec_k", "expert_hit_rate", "predict_accepted", "predict_rejected")
+STAT_KEYS = ("prefetch_hit", "h2d_mb_per_tok", "ssd_mb_per_tok", "decode_tps", "prefill_tps", "spec_accept", "tok_per_verify", "spec_k", "expert_hit_rate")
 NO_IMAGES_REPLY = ("this NemoChonk-Nano-95B-A7B engine does not read pictures over its serve line protocol yet; send the text of the picture, or update Strata "
                    "(an engine that reads images says images=1 at its start)")
 
@@ -97,14 +99,10 @@ def config_effort(cfg: dict | None) -> str | None:
 
 
 #: Predicted outputs (OpenAI `prediction`, Mistral's too).  The request carries the text the client expects the reply to (most of) contain: a file with a small edit, a JSON with one field changed.
-#: Serve tokenises it with the model's tokenizer and, ONLY when the engine's INFO line says `predict=1`, sends it as the GEN key `draft=<id,id,...>` (ids, no spaces, at most MAX_DRAFT):
-#:   engine side (the proposal for lanes nc-cuda / nc-fastmtp): the draft is a lookup source for speculative decoding.  At every step the engine takes the tokens that FOLLOW the last generated
-#:   token(s) in the draft as the proposed continuation (the n-gram of the newest 1..3 generated tokens, longest match, nearest to the previous draft position first), verifies the proposal in ONE
-#:   batched forward (as `--lookup` / MTP drafts are verified), accepts the longest prefix the model itself would have sampled, and after a mismatch looks for the next match instead of giving up
-#:   (the output may skip, insert or repeat).  The output is exactly what it would be without the draft (at temperature > 0 by the same exact speculative sampling `--mtp-sample` uses).
-#:   It then writes `STAT predict_accepted=A predict_rejected=R` before DONE: A = draft tokens kept in the reply, R = proposed draft tokens the verification refused.  Serve turns them into
-#:   usage.completion_tokens_details.accepted_prediction_tokens / rejected_prediction_tokens; with no such STAT line nothing is reported (never invented).
-#: An engine without `predict=1` is never sent the key, and the request is answered as if it had no prediction.
+#: Serve tokenises it with the model's tokenizer (plain text: a control token's spelling in it stays text) and sends it as the GEN key `predict=<id,id,...>` when the request is greedy (no
+#: temperature key: the engine's speculative decoding is greedy only).  The engine uses it as a draft source verified in one window, the output is what plain decoding gives, and DONE ends with
+#: `<pred_drafted> <pred_accepted>`: serve reports usage.completion_tokens_details.accepted_prediction_tokens = pred_accepted and rejected_prediction_tokens = pred_drafted - pred_accepted.
+#: An engine that does not take the key ignores it (unknown GEN keys are ignored) and prints no such fields: nothing is reported then, never an invented number.
 MAX_DRAFT = 16384
 
 
@@ -125,18 +123,13 @@ def prediction_text(req) -> str | None:
     return c or None
 
 
-def draft_ids(tokenizer, req) -> list[int] | None:
-    """The prediction as token ids for the GEN key `draft=` (plain text: a control token's spelling in it stays text), None when there is none or it is too long for one key."""
+def predict_ids(tokenizer, req) -> list[int] | None:
+    """The prediction as token ids for the GEN key `predict=` (plain text: a control token's spelling in it stays text), None when there is none or it is too long for one key."""
     text = prediction_text(req)
     if not text:
         return None
     ids = tokenizer.encode(text, parse_special=False)
     return ids if 0 < len(ids) <= MAX_DRAFT else None
-
-
-def takes_predictions(info) -> bool:
-    """Does the engine say it takes `draft=`: `predict=1` in its INFO line."""
-    return str((info or {}).get("predict")) == "1"
 
 
 def encode_path(path) -> str:

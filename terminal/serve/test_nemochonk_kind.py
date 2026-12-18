@@ -88,7 +88,7 @@ class KindTest(unittest.TestCase):
         self.assertEqual((v["last_request"]["expert_hit_rate"], v["last_request"]["decode_tok_s"]), (0.75, 60.0))
         self.assertEqual(K.stats_view(None, None, None)["experts"], {"vram": None, "total": None, "vram_share": None})
 
-    def test_prediction_text_and_the_draft_key(self):
+    def test_prediction_text_and_the_predict_key(self):
         self.assertIsNone(K.prediction_text({}))
         self.assertIsNone(K.prediction_text({"prediction": None}))
         self.assertEqual(K.prediction_text({"prediction": {"type": "content", "content": "abc"}}), "abc")
@@ -104,17 +104,16 @@ class KindTest(unittest.TestCase):
                 self.parse_special = parse_special
                 return [ord(c) for c in text]
         tok = Tok()
-        self.assertEqual(K.draft_ids(tok, {"prediction": {"type": "content", "content": "ab"}}), [97, 98])
+        self.assertEqual(K.predict_ids(tok, {"prediction": {"type": "content", "content": "ab"}}), [97, 98])
         self.assertFalse(tok.parse_special)                                              # plain text: a control token's spelling in it stays text
-        self.assertIsNone(K.draft_ids(tok, {"prediction": {"type": "content", "content": "x" * (K.MAX_DRAFT + 1)}}))
-        self.assertIsNone(K.draft_ids(tok, {}))
-        self.assertTrue(K.takes_predictions({"predict": 1}) and not K.takes_predictions({"predict": 0}) and not K.takes_predictions({}) and not K.takes_predictions(None))
+        self.assertIsNone(K.predict_ids(tok, {"prediction": {"type": "content", "content": "x" * (K.MAX_DRAFT + 1)}}))
+        self.assertIsNone(K.predict_ids(tok, {}))
         from serve.server import StrataEngine
-        keys = StrataEngine.sampling_keys({"temperature": 1.0, "min_p": 0.005, "strata_draft": [5, 6, 7]}, nemochonk=True)
-        self.assertEqual(keys, " temperature=1.0 min_p=0.005 draft=5,6,7")
-        self.assertNotIn("draft", StrataEngine.sampling_keys({"strata_draft": [5, "x"]}, nemochonk=True))
-        self.assertNotIn("draft", StrataEngine.sampling_keys({"strata_draft": [5]}, ling32=True))        # no other engine is ever sent it
-        self.assertEqual(K.parse_stat("STAT predict_accepted=40 predict_rejected=3"), {"predict_accepted": 40.0, "predict_rejected": 3.0})
+        # a greedy request (no temperature key) carries it, a sampled one does not; no other engine is ever sent it
+        self.assertEqual(StrataEngine.sampling_keys({"min_p": 0.005, "strata_predict": [5, 6, 7]}, nemochonk=True), " min_p=0.005 predict=5,6,7")
+        self.assertEqual(StrataEngine.sampling_keys({"temperature": 1.0, "min_p": 0.005, "strata_predict": [5, 6, 7]}, nemochonk=True), " temperature=1.0 min_p=0.005")
+        self.assertNotIn("predict", StrataEngine.sampling_keys({"strata_predict": [5, "x"]}, nemochonk=True))
+        self.assertNotIn("predict", StrataEngine.sampling_keys({"strata_predict": [5]}, ling32=True))
 
     def test_done_line_with_stopped_is_a_cancel(self):
         from serve import server
@@ -123,6 +122,13 @@ class KindTest(unittest.TestCase):
         self.assertEqual((eng.last["finish"], eng.last["reused"], eng.last["generated"]), ("cancel", 16, 3))
         eng._parse_done("DONE 3 120 10.5 22.0 stop 2 3 0")
         self.assertEqual((eng.last["finish"], eng.last["drafts_accepted"], eng.last["drafts_offered"]), ("stop", 2, 3))
+        self.assertNotIn("pred_drafted", eng.last)
+        # nc/fastmtp's line: ... <finish> 0 0 <reused> <expert_hits> <expert_lookups> <pred_drafted> <pred_accepted>
+        eng.nemochonk_engine = True
+        eng._parse_done("DONE 12 120 10.5 22.0 stop 0 0 16 300 400 9 7")
+        self.assertEqual((eng.last["reused"], eng.last["hits"], eng.last["lookups"], eng.last["pred_drafted"], eng.last["pred_accepted"]), (16, 300, 400, 9, 7))
+        eng._parse_done("DONE 12 120 10.5 22.0 stop 2 3 16")                       # the PR engine's line: no such fields
+        self.assertNotIn("pred_drafted", eng.last)
 
 
 class MockProtocolTest(unittest.TestCase):
@@ -151,19 +157,23 @@ class MockProtocolTest(unittest.TestCase):
         self.assertIn("RESUME 24", out)
         self.assertEqual([l for l in out if l.startswith("DONE")][0].split()[5], "length")
 
-    def test_the_proposed_predict_protocol(self):
+    def test_the_predict_key_in_the_nc_fastmtp_form(self):
         import os
         env = {**os.environ, "NEMOCHONK_MOCK_PREDICT": "1"}
-        done = subprocess.run([sys.executable, str(MOCK), "--serve", "--model", "M", "--ctx", "64", "--chunk", "4"], input="GEN 8 draft=111,107,2 5,6,7\nQUIT\n", capture_output=True, text=True, timeout=30, env=env)
-        out = done.stdout.splitlines()
-        self.assertIn(" predict=1", out[0])
-        stat = [l for l in out if l.startswith("STAT")]
-        self.assertEqual(stat, ["STAT predict_accepted=3 predict_rejected=0"])             # the default reply is o k </s>: all three come from the draft
-        self.assertLess(out.index(stat[0]), [i for i, l in enumerate(out) if l.startswith("DONE")][0])        # STAT comes before DONE
-        # without the switch the mock is the real engine today: no predict= in INFO, the key is ignored, no STAT
-        plain = self.run_mock("GEN 8 draft=111,107,2 5,6,7\nQUIT\n")
-        self.assertNotIn("predict=1", plain[0])
-        self.assertFalse([l for l in plain if l.startswith("STAT")])
+        run = lambda stdin, e=env: subprocess.run([sys.executable, str(MOCK), "--serve", "--model", "M", "--ctx", "64", "--chunk", "4"], input=stdin, capture_output=True, text=True, timeout=30, env=e).stdout.splitlines()
+        out = run("GEN 8 predict=111,107,2 5,6,7\nQUIT\n")                            # the default reply is o k </s> = 111 107 2: all three come from the prediction
+        done = [l for l in out if l.startswith("DONE")][0].split()
+        self.assertEqual(len(done), 13)
+        self.assertEqual((done[6], done[7], done[8], done[11], done[12]), ("0", "0", "0", "3", "3"))        # reused, then pred_drafted pred_accepted
+        out = run("GEN 8 predict=111,100,2 5,6,7\nQUIT\n")
+        done = [l for l in out if l.startswith("DONE")][0].split()
+        self.assertEqual((done[11], done[12]), ("3", "1"))                                 # k was not predicted: a proposal at each of the 3 positions, only the first kept
+        out = run("GEN 8 temperature=0.7 predict=111,107,2 5,6,7\nQUIT\n")
+        done = [l for l in out if l.startswith("DONE")][0].split()
+        self.assertEqual((done[11], done[12]), ("0", "0"))                                 # greedy only
+        out = run("GEN 8 predict=111,107,2 5,6,7\nQUIT\n", {**os.environ, "NEMOCHONK_MOCK_PREDICT": "0"})       # the PR engine: the key is ignored, DONE has 8 fields
+        self.assertEqual(len([l for l in out if l.startswith("DONE")][0].split()), 9)
+        self.assertFalse([l for l in out if l.startswith("STAT")])
 
     def test_info_is_a_human_summary_not_a_facts_line(self):
         done = subprocess.run([sys.executable, str(MOCK), "--info", "--model", "M"], capture_output=True, text=True, timeout=30)

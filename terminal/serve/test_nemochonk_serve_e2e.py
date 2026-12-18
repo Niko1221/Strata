@@ -396,37 +396,57 @@ class NemochonkServeE2E(unittest.TestCase):
             self.assertEqual(code, 400)
             self.assertIn("prompt_cache_key", json.dumps(err))
 
-    def test_a_predicted_output_is_sent_only_to_an_engine_that_says_predict_1(self):
+    def test_a_predicted_output_goes_to_the_engine_as_predict_for_a_greedy_request(self):
         reply = "def add(a, b):\n    return a + b\n"
         prediction = {"type": "content", "content": "def add(a, b):\n    return a - b\n"}
-        body = {"messages": [{"role": "user", "content": "fix it"}], "reasoning_effort": "none", "prediction": prediction}
-        # an engine that does not say predict=1 (the real one today): the field is accepted and nothing is sent, nothing is reported
+        body = {"messages": [{"role": "user", "content": "fix it"}], "reasoning_effort": "none", "temperature": 0, "prediction": prediction}
+
+        def predict_ids(h, n):
+            keys = [w for w in h.gens()[n][0] if w.startswith("predict=")]
+            return [int(x) for x in keys[0][8:].split(",")] if keys else None
+        # the PR engine: the key is ignored like any unknown key and its DONE is 8 fields: the request is answered, nothing is reported
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), [reply + EOS]) as h:
             r = post_json(f"{h.base}/v1/chat/completions", body)
             self.assertEqual(r["choices"][0]["message"]["content"], reply)
-            self.assertNotIn("draft=", " ".join(h.gens()[0][0]))
+            self.assertEqual(h.tok.decode(predict_ids(h, 0)), prediction["content"])
             self.assertNotIn("accepted_prediction_tokens", r["usage"]["completion_tokens_details"])
             code, err = post_error(f"{h.base}/v1/chat/completions", {**body, "prediction": {"type": "nope"}})
             self.assertEqual(code, 400)
             self.assertIn("prediction", json.dumps(err))
             a = post_json(f"{h.base}/v1/messages", {"max_tokens": 16, "messages": [{"role": "user", "content": "hi"}], "prediction": prediction})      # Anthropic: ignored
             self.assertIn("content", a)
-        # an engine that says predict=1 (the mock with NEMOCHONK_MOCK_PREDICT=1): the prediction's ids go as `draft=`, its STAT comes back as OpenAI's two usage fields
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), [reply + EOS, reply + EOS], env={"NEMOCHONK_MOCK_PREDICT": "1"}) as h:
+        # the nc/fastmtp engine (the mock with NEMOCHONK_MOCK_PREDICT=1): predict= is taken, DONE ends with pred_drafted pred_accepted
+        scripts = [reply + EOS] * 5
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), scripts, env={"NEMOCHONK_MOCK_PREDICT": "1"}) as h:
             r = post_json(f"{h.base}/v1/chat/completions", body)
-            head = h.gens()[0][0]
-            draft = [w for w in head if w.startswith("draft=")]
-            self.assertEqual(len(draft), 1)
-            ids = [int(x) for x in draft[0][6:].split(",")]
-            self.assertEqual(h.tok.decode(ids), prediction["content"])                  # the model's tokenizer, plain text
-            details = r["usage"]["completion_tokens_details"]
+            self.assertEqual(h.tok.decode(predict_ids(h, 0)), prediction["content"])         # the model's tokenizer, plain text
+            self.assertEqual(r["choices"][0]["message"]["content"], reply)                    # the same reply as without a prediction
+            d = r["usage"]["completion_tokens_details"]
+            self.assertGreater(d["accepted_prediction_tokens"], 0)
+            self.assertGreater(d["rejected_prediction_tokens"], 0)                            # the changed operator
             sent = h.tok.encode(reply, parse_special=False)
-            self.assertEqual(details["accepted_prediction_tokens"] + details["rejected_prediction_tokens"], len(sent) + 1)      # every generated token (the end token too) was either kept from the draft or not
-            self.assertGreater(details["accepted_prediction_tokens"], len(sent) // 2)    # most of the reply is the prediction
-            self.assertGreater(details["rejected_prediction_tokens"], 0)                  # the changed operator
-            # parts form, and the Responses route takes the field too
+            self.assertLessEqual(d["accepted_prediction_tokens"] + d["rejected_prediction_tokens"], len(sent) + 1)      # one proposal per generated token at most
+            self.assertGreater(d["accepted_prediction_tokens"], len(sent) // 2)             # most of the reply is the prediction
+            # streamed: the same numbers in the final usage
+            events = post_sse(f"{h.base}/v1/chat/completions", body)
+            usage = [e["usage"] for e in events if e.get("usage")][-1]
+            self.assertEqual({k: usage["completion_tokens_details"][k] for k in ("accepted_prediction_tokens", "rejected_prediction_tokens")},
+                             {k: d[k] for k in ("accepted_prediction_tokens", "rejected_prediction_tokens")})
+            # a sampled request (the model card's temperature 1.0, or any temperature above 0) decodes plain: no key sent, nothing reported
+            r2 = post_json(f"{h.base}/v1/chat/completions", {**body, "temperature": 0.7})
+            self.assertIsNone(predict_ids(h, 2))
+            self.assertNotIn("accepted_prediction_tokens", r2["usage"]["completion_tokens_details"])
+            body_card = {k: v for k, v in body.items() if k != "temperature"}
+            post_json(f"{h.base}/v1/chat/completions", body_card)
+            self.assertIsNone(predict_ids(h, 3))
+            # a request with no prediction: the same reply, no key, nothing reported
+            r3 = post_json(f"{h.base}/v1/chat/completions", {k: v for k, v in body.items() if k != "prediction"})
+            self.assertEqual(r3["choices"][0]["message"]["content"], reply)
+            self.assertIsNone(predict_ids(h, 4))
+            self.assertNotIn("accepted_prediction_tokens", r3["usage"]["completion_tokens_details"])
+            # parts form
             post_json(f"{h.base}/v1/chat/completions", {**body, "prediction": {"type": "content", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]}})
-            self.assertIn("draft=", " ".join(h.gens()[1][0]))
+            self.assertEqual(h.tok.decode(predict_ids(h, 5)), "ab")
 
     def test_service_tier_is_checked_and_reported_as_standard(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), ["ok" + EOS] * 6) as h:
