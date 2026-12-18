@@ -83,7 +83,7 @@ class Plan(unittest.TestCase):
         self.assertEqual(Path(cfg[cfg.index("-S") + 1]).as_posix().rsplit("/", 3)[-3:], ["engine", "src", "nemochonk"])
         self.assertNotIn("-DSTRATA_EXPERIMENTAL_SM60=ON", cfg)
         self.assertNotIn("-DCMAKE_CUDA_FLAGS=-DNEMOCHONK_ENABLE_PTX_MXF4=1", cfg)             # off until the CUDA lane proves the PTX path on a real card
-        self.assertEqual(p["build"][3:5], ["--target", "strata-nemochonk"])
+        self.assertEqual(p["build"][3], "--target"); self.assertIn(p["build"][4], ("strata-nemochonk", "ncx"))     # the tree that has the ncx runtime (nc/cuda) builds ncx and ships it as strata-nemochonk
         self.assertEqual(p["manifest_archs"], ["sm_75", "sm_86", "sm_89", "sm_90", "sm_120", "compute_120"])
         self.assertEqual(p["min_driver"], {"nvidia": "580.65"})
         self.assertEqual((p["variant"], p["program"]), ("cuda13", "strata-nemochonk"))
@@ -211,7 +211,7 @@ class PrEngineTree(unittest.TestCase):
         self.assertIn("-DCMAKE_CUDA_ARCHITECTURES=75;80;86;89;90;120a", cfg)
         self.assertFalse([x for x in cfg if "NEMOCHONK_CUDA" in x or "VENDORED_ZSTD" in x or "EXPERIMENTAL_SM60" in x], cfg)
         self.assertIn("-DCMAKE_INSTALL_RPATH=$ORIGIN", cfg)
-        self.assertEqual(p["build"][3:5], ["--target", "strata-nemochonk"])
+        self.assertEqual(p["build"][3], "--target"); self.assertIn(p["build"][4], ("strata-nemochonk", "ncx"))     # the tree that has the ncx runtime (nc/cuda) builds ncx and ships it as strata-nemochonk
         self.assertEqual(p["manifest_archs"], ["sm_75", "sm_80", "sm_86", "sm_89", "sm_90", "sm_120", "compute_120"])
         self.assertEqual(p["version"], "0.1.84")
         self.assertEqual(p["build_json"]["cmake_dialect"], "pr")
