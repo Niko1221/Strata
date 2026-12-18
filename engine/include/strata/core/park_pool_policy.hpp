@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
 namespace strata::core {
 
@@ -38,5 +39,19 @@ inline ParkPoolPlan park_pool_plan(uint64_t cache_mib, uint64_t ckpt_bytes) {
 /// that finds a pool short falls back to fresh memory; it never waits for the upkeep.  `engine_busy` is the serve loop's
 /// "a request is in flight" flag; the answer is how many of `wanted` bytes (or vectors) the upkeep may make now.
 inline size_t park_pool_permit(bool engine_busy, size_t wanted) { return engine_busy ? 0 : wanted; }
+
+/// Device-resident bytes that `conversation_kv_save()` may stage into `STRATA_PARK_ASYNC` / `STRATA_PARK_VRAM_MIB`
+/// for one QSA layer:
+///   * `shared_kv` (STRATA_SHARED_KV_POOL): 0 — `conversation_kv_save()` takes the synchronous shared-pool path,
+///     leaves `dev_tag = 0`, and never writes to the async VRAM stage or slot.
+///   * `kv_mode == 0`: full device K/V + pooled bytes (`total_kv_bytes`).
+///   * `kv_mode != 0` (streamed KV): parts 0..3 live in host memory, so only device-resident `idx_pooled`
+///     (`pooled_bytes`, falling back to `total_kv_bytes` if part sizes were unavailable) is staged.
+inline size_t conversation_park_stage_bytes(bool shared_kv, int kv_mode, size_t total_kv_bytes,
+                                            std::optional<size_t> pooled_bytes) {
+    if (shared_kv) return 0;
+    if (kv_mode == 0) return total_kv_bytes;
+    return pooled_bytes.value_or(total_kv_bytes);
+}
 
 }  // namespace strata::core

@@ -1,5 +1,6 @@
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/env_flag.hpp"
+#include "strata/core/park_pool_policy.hpp"
 #include "conversation_checked.hpp"
 #include "conversation_copy.hpp"
 #include "conversation_trace.hpp"
@@ -650,16 +651,22 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     if (!live_saved) return false;
     const auto p3 = now();
     const int64_t upto = (int64_t) view.ids.size();
-    // STRATA_PARK_ASYNC / STRATA_PARK_VRAM_MIB: size the VRAM stage by device-resident bytes only.
-    // Under streamed KV (kv_mode != 0), parts 0..3 live in st.host.* and are never staged in VRAM;
-    // only part 4 (idx_pooled, or 0 for the draft layer) is device-resident, avoiding ~9x VRAM over-reservation.
+    // STRATA_PARK_ASYNC / STRATA_PARK_VRAM_MIB: size the VRAM stage by device-resident bytes that
+    // conversation_kv_save() will actually stage. Layers bound to STRATA_SHARED_KV_POOL (q.shared_kv != nullptr)
+    // take the synchronous shared-pool path in conversation_kv_save() and never enqueue async stage/slot items,
+    // so they contribute 0 bytes (avoiding unused 1-3 GiB VRAM stage/slot reservations and pinned staging buffers
+    // when kv_need == 0). Under streamed KV (kv_mode != 0), parts 0..3 live in st.host.* and only part 4
+    // (idx_pooled, or 0 for the draft layer) is device-resident, avoiding ~9x VRAM over-reservation.
     size_t kv_need = 0;
     auto stage_bytes = [&](const QsaState& q, bool idx) -> size_t {
-        if (q.kv_mode == 0) return conversation_kv_bytes(q, g, upto, idx);
+        if (q.shared_kv) return conversation_park_stage_bytes(true, q.kv_mode, 0, std::nullopt);
+        if (q.kv_mode == 0)
+            return conversation_park_stage_bytes(false, 0, conversation_kv_bytes(q, g, upto, idx), std::nullopt);
         std::array<uint64_t, 5> parts{};
         std::string ignore;
-        if (conversation_kv_part_sizes(q, g, upto, idx, parts, ignore)) return (size_t) parts[4];
-        return conversation_kv_bytes(q, g, upto, idx);
+        if (conversation_kv_part_sizes(q, g, upto, idx, parts, ignore))
+            return conversation_park_stage_bytes(false, q.kv_mode, 0, (size_t) parts[4]);
+        return conversation_park_stage_bytes(false, q.kv_mode, conversation_kv_bytes(q, g, upto, idx), std::nullopt);
     };
     for (size_t j = 0; j < layers; ++j) kv_need += stage_bytes(owned(ss, j), true);
     if (draft) kv_need += stage_bytes(*draft, false);
