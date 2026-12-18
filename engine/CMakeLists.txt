@@ -1173,6 +1173,12 @@ if((STRATA_BUILD_INKLING AND STRATA_BUILD_INKLING2) AND EXISTS "${CMAKE_CURRENT_
   add_subdirectory(src/inkling2)
 endif()
 
+# ---- strata-custom-moe: opt-in 3-tier VRAM/RAM/SSD custom MoE + LoRA shape engine ----
+option(STRATA_BUILD_CUSTOM_MOE "Build strata-custom-moe: opt-in 3-tier VRAM/RAM/SSD custom MoE + LoRA engine" ON)
+if(STRATA_BUILD_CUSTOM_MOE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/custom_moe/CMakeLists.txt")
+  add_subdirectory(src/custom_moe)
+endif()
+
 # What this configure registered, so a missing capability is a stated skip (tools/check prints this line too).
 if(STRATA_BUILD_TESTS)
   set(_strata_test_kinds "cpu")

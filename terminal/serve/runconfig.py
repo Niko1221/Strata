@@ -42,6 +42,14 @@ EDITABLE = [
     ("open_browser", "bool", "Open the chat page in the browser when the model is ready"),
     ("vram_reserve_mib", ("arg", "--vram-reserve-mib"),
      "VRAM in MiB the engine leaves free for other programs (engine default 700)"),
+    ("device_mode", ("enum", ["auto", "gpu", "cpu", "npu", "npu-hybrid"]),
+     "Compute device preference: auto, gpu, cpu, npu (standalone NPU), or npu-hybrid (NPU prefill/dense + 3-tier RAM/SSD MoE)"),
+    ("npu_provider", ("enum", ["auto", "openvino", "ryzen_ai", "qnn", "coreml"]),
+     "NPU runtime provider when device_mode is npu or npu-hybrid"),
+    ("ssd_stream", ("enum", ["auto", "on", "off"]),
+     "Tier 3 NVMe SSD cold-expert streaming for custom MoE models"),
+    ("vram_budget_gb", "num>=0", "Optional VRAM cap (GB) for 3-tier custom MoE placement (0 or empty: auto)"),
+    ("ram_budget_gb", "num>=0", "Optional RAM cap (GB) for 3-tier custom MoE placement (0 or empty: auto)"),
 ]
 SPEC = {k: kind for k, kind, _ in EDITABLE}
 

@@ -1208,3 +1208,113 @@ def plan_import(raw_path: str) -> dict:
             "notes": ["A known shard name is only a selection hint; it does not prove provenance or file integrity",
                       "Tensor directory, model-pack, engine version and hardware checks remain before adoption",
                       "No model is adopted or copied by this preview"]}
+
+
+NATIVE_CUSTOM_MOE_ARCHS = frozenset({
+    "qwen2moe", "qwen3moe", "qwen35moe", "mixtral", "deepseek2", "llama4",
+    "llama", "mistral", "qwen2", "qwen3", "gemma2", "gemma3", "phi3",
+})
+
+
+def plan_lora_import(raw_path: str) -> dict:
+    """Inspect a GGUF LoRA adapter file or Hugging Face PEFT LoRA folder without modifying it."""
+    path = Path(raw_path).expanduser().resolve()
+    if not path.exists():
+        raise ProfileError(f"LoRA path does not exist: {path}", 5)
+    if path.is_dir():
+        cfg_file = path / "adapter_config.json"
+        if not cfg_file.is_file():
+            raise ProfileError(f"No adapter_config.json found in PEFT LoRA folder: {path}", 5)
+        try:
+            acfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ProfileError(f"Invalid adapter_config.json: {exc}", 5) from None
+        weights = sorted(p for p in path.iterdir() if p.is_file() and p.suffix.lower() in (".safetensors", ".bin"))
+        total_bytes = sum(p.stat().st_size for p in weights)
+        return {
+            "source": str(path),
+            "format": "peft_safetensors",
+            "needs_conversion": True,
+            "base_model": acfg.get("base_model_name_or_path"),
+            "peft_type": acfg.get("peft_type", "LORA"),
+            "lora_rank": int(acfg.get("r") or 0) or None,
+            "lora_alpha": float(acfg.get("lora_alpha") or 0.0) or None,
+            "target_modules": list(acfg.get("target_modules") or []) if isinstance(acfg.get("target_modules"), list) else [],
+            "total_bytes": total_bytes,
+            "lora_dense_bytes": total_bytes,
+            "lora_expert_bytes": 0,
+        }
+    if path.suffix.lower() != ".gguf":
+        raise ProfileError("LoRA import expects a .gguf adapter file or a PEFT folder with adapter_config.json", 5)
+    info = gguf_preflight.inspect_moe_lora(path)
+    if info["lora_tensor_count"] <= 0 and info["general_type"] != "adapter":
+        raise ProfileError(f"{path.name} does not contain GGUF LoRA tensors (.lora_a/.lora_b)", 5)
+    return {
+        "source": str(path),
+        "format": "gguf_lora",
+        "needs_conversion": False,
+        "architecture": info["architecture"],
+        "lora_rank": info["lora_rank"],
+        "lora_alpha": info["lora_alpha"],
+        "lora_dense_bytes": info["lora_dense_bytes"],
+        "lora_expert_bytes": info["lora_expert_bytes"],
+        "lora_tensor_count": info["lora_tensor_count"],
+        "kind": "moe" if info["lora_expert_bytes"] > 0 else "dense",
+        "total_bytes": info["file_bytes"],
+    }
+
+
+def plan_custom_llm(
+    raw_path: str,
+    *,
+    device_mode: str = "auto",
+    loras: list[dict] | None = None,
+    vram_gib: float | None = None,
+    ram_gib: float = 32.0,
+    ctx: int = 32768,
+    unified: bool = False,
+) -> dict:
+    """Opt-in planner for ANY custom GGUF MoE/dense model + LoRAs with 3-tier VRAM/RAM/SSD & NPU routing."""
+    from strata_control import custom_moe_fit, npu_probe
+
+    path = Path(raw_path).expanduser().resolve()
+    if not path.is_file() or path.suffix.lower() != ".gguf":
+        raise ProfileError("plan_custom_llm expects a local .gguf model file", 5)
+    match = SHARD.fullmatch(path.name)
+    if match:
+        total = int(match.group(3))
+        shards = [path.with_name(f"{match.group(1)}-{i:05d}-of-{total:05d}.gguf") for i in range(1, total + 1)]
+    else:
+        shards = [path]
+    profile = gguf_preflight.inspect_moe_lora_shards(shards)
+    arch = str(profile.get("architecture") or "").lower()
+    is_moe = profile["expert_bytes"] > 0 and profile["expert_count"] > 0
+
+    npu_dev = npu_probe.primary_npu() if device_mode in ("npu", "npu-hybrid") else None
+    if device_mode == "npu":
+        backend = "npu"
+        family = "custom-moe" if is_moe else "custom-gguf"
+    elif arch in NATIVE_CUSTOM_MOE_ARCHS or is_moe:
+        backend = "native"
+        family = "custom-moe"
+    else:
+        backend = "llama_cpp"
+        family = "custom-gguf"
+
+    tier_plan = custom_moe_fit.place_custom_3tier(
+        profile, vram_gib, ram_gib,
+        ctx=ctx, unified=unified, loras=loras,
+        device_mode=device_mode, npu=npu_dev,
+    )
+    return {
+        "source": str(shards[0]),
+        "shards": [str(s) for s in shards],
+        "family": family,
+        "backend": backend,
+        "architecture": arch or None,
+        "display_name": custom_models.clean_label(profile.get("name") or path.stem, "Custom LLM"),
+        "is_moe": is_moe,
+        "profile": profile,
+        "tier_plan": tier_plan,
+        "npu": npu_dev,
+    }

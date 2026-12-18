@@ -21,11 +21,13 @@ MAX_SLUG = 40
 BADGE = "Custom"
 #: setup family id -> the tag setup gives its run configs (strata-<tag><size>.json); the Flash-Next family has none
 FAMILY_TAGS = {"qwen": "", "swift": "swift-", "coder": "coder-", "unsloth": "unsloth-", "gyro": "gyro-", "qwen36": "qwen36-",
-               "ornith": "ornith-1.5-35b-a3b-", "hy4-flash": "hy4-flash-", "inkling-2-mini": "inkling-2-mini-", "ling-3.2-air": "ling-3.2-air-", "qwen4-35b-a3b": "qwen4-35b-a3b-"}
+               "ornith": "ornith-1.5-35b-a3b-", "hy4-flash": "hy4-flash-", "inkling-2-mini": "inkling-2-mini-", "ling-3.2-air": "ling-3.2-air-", "qwen4-35b-a3b": "qwen4-35b-a3b-",
+               "custom-moe": "custom-moe-", "custom-gguf": "custom-gguf-"}
 #: the family a person sees (the app's and the Terminal's display groups)
 DISPLAY_FAMILY = {"qwen": "Qwen3.8-Flash-Next", "swift": "Qwen3.8-Flash-Next", "coder": "Qwen3.8-Flash-Next", "unsloth": "Qwen3.8-Flash-Next",
                   "gyro": "Qwen3.8-Flash-Next", "qwen36": "Qwen3.6-35B-A3B", "ornith": "Ornith-1.5-35B-A3B", "hy4-flash": "HY-4 Flash",
-                  "inkling-2-mini": "Inkling-2-Mini", "ling-3.2-air": "Ling-3.2-Air", "qwen4-35b-a3b": "Qwen4-35B-A3B"}
+                  "inkling-2-mini": "Inkling-2-Mini", "ling-3.2-air": "Ling-3.2-Air", "qwen4-35b-a3b": "Qwen4-35B-A3B",
+                  "custom-moe": "Custom MoE", "custom-gguf": "Custom GGUF"}
 #: what a custom build may be written for: the model families the native engines run (HY-4 Flash only as .strata: its engine has no GGUF loader)
 SUPPORTED_FAMILIES = frozenset(FAMILY_TAGS)
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f  ‪-‮⁦-⁩]")
@@ -88,12 +90,40 @@ def model_alias(base_family: str, label: object) -> str:
     return f"{name}-custom-{slug(label)}"
 
 
-def run_fields(label: object, base_family: str, base_model: str, weight_bytes: int, source: object = None) -> dict:
-    """The keys a custom run config adds."""
-    fields = {"custom": True, "display_name": clean_label(label, "Custom build"), "base_family": str(base_family), "base_model": str(base_model),
-              "custom_bytes": int(weight_bytes or 0)}
+def run_fields(
+    label: object,
+    base_family: str,
+    base_model: str,
+    weight_bytes: int,
+    source: object = None,
+    *,
+    backend: str | None = None,
+    device_mode: str | None = None,
+    npu_provider: str | None = None,
+    loras: list[dict] | None = None,
+    chat_template_file: str | None = None,
+    hf_source: dict | None = None,
+    moe_profile: dict | None = None,
+) -> dict:
+    """The keys a custom run config adds (optional advanced fields omitted when unused so official/basic custom configs stay identical)."""
+    fields: dict = {"custom": True, "display_name": clean_label(label, "Custom build"), "base_family": str(base_family), "base_model": str(base_model),
+                    "custom_bytes": int(weight_bytes or 0)}
     if source:
         fields["custom_source"] = str(source)
+    if backend:
+        fields["backend"] = str(backend)
+    if device_mode:
+        fields["device_mode"] = str(device_mode)
+    if npu_provider:
+        fields["npu_provider"] = str(npu_provider)
+    if loras:
+        fields["loras"] = [dict(x) for x in loras if isinstance(x, dict) and x.get("path")]
+    if chat_template_file:
+        fields["chat_template_file"] = str(chat_template_file)
+    if isinstance(hf_source, dict) and hf_source:
+        fields["hf_source"] = dict(hf_source)
+    if isinstance(moe_profile, dict) and moe_profile:
+        fields["moe_profile"] = dict(moe_profile)
     return fields
 
 
@@ -105,10 +135,17 @@ def summary_fields(cfg: dict) -> dict:
     """What `strata models list` adds to a custom run config's row (nothing for an official one)."""
     if not is_custom_cfg(cfg):
         return {}
-    return {"custom": True, "display_name": clean_label(cfg.get("display_name"), "Custom build"), "base_family": cfg["base_family"],
-            "base_model": str(cfg.get("base_model") or "") or None,
-            "custom_bytes": int(cfg["custom_bytes"]) if isinstance(cfg.get("custom_bytes"), int) and cfg["custom_bytes"] >= 0 else None,
-            "display_family": DISPLAY_FAMILY.get(cfg["base_family"]), "badge": BADGE}
+    out = {"custom": True, "display_name": clean_label(cfg.get("display_name"), "Custom build"), "base_family": cfg["base_family"],
+           "base_model": str(cfg.get("base_model") or "") or None,
+           "custom_bytes": int(cfg["custom_bytes"]) if isinstance(cfg.get("custom_bytes"), int) and cfg["custom_bytes"] >= 0 else None,
+           "display_family": DISPLAY_FAMILY.get(cfg["base_family"]), "badge": BADGE}
+    for extra in ("backend", "device_mode", "npu_provider", "chat_template_file", "hf_source"):
+        if cfg.get(extra):
+            out[extra] = cfg[extra]
+    if isinstance(cfg.get("loras"), list) and cfg["loras"]:
+        out["loras"] = cfg["loras"]
+        out["lora_count"] = len(cfg["loras"])
+    return out
 
 
 def own_files_to_remove(config_path: "object") -> list:
@@ -155,10 +192,21 @@ def temporary_build(fit_module, base_model: str, weight_bytes: int | None):
 
 def fit_placement(cfg: dict, vram_gib: float | None, ram_gib: float, ctx: int | None = None, unified: bool = False, vision: bool = False) -> dict | None:
     """Where the experts of a custom build go on this computer ({"vram_gb", "ram_gb", "ssd_gb"}, GB), by the closest published build's rules and
-    the real file size. Inkling-2-Mini and HY-4 Flash only; None for a family whose fit does not depend on the file size (Qwen3.6: see `own_path_inputs`)."""
+    the real file size, or by metadata-driven 3-tier MoE + LoRA planning for `custom-moe` builds."""
     if not is_custom_cfg(cfg):
         return None
     fam, base, size = cfg["base_family"], str(cfg.get("base_model") or ""), cfg.get("custom_bytes")
+    if fam == "custom-moe":
+        from strata_control import custom_moe_fit
+        profile = cfg.get("moe_profile")
+        if not isinstance(profile, dict):
+            profile = {"file_bytes": int(size or 0)}
+        return custom_moe_fit.place_custom_3tier(
+            profile, vram_gib, ram_gib,
+            ctx=ctx or custom_moe_fit.DEFAULT_CONTEXT,
+            unified=unified,
+            loras=cfg.get("loras") if isinstance(cfg.get("loras"), list) else None,
+        )
     if fam == "inkling-2-mini":
         from strata_control import inkling_fit as module
     elif fam == "hy4-flash":

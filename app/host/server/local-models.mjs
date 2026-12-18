@@ -4,8 +4,8 @@ import { createHash } from 'node:crypto';
 import { basename, dirname, extname, isAbsolute, join } from 'node:path';
 import { homedir } from 'node:os';
 import { readGGUF } from './gguf.mjs';
-const ARCHITECTURES=new Set(['qwen2','qwen2moe','qwen3','qwen3moe','qwen3next','qwen35','qwen35moe','qwen4exp','llama','gemma','gemma2','gemma3','phi3','inkling2','inkling2_loop','hy4','hy4flash']);
-/** Architectures only Strata's own engines run (the other names above are also read by the llama-server route): their GGUF metadata keys can differ, so a missing size key falls back to a plain default instead of refusing a file the engine reads. */
+const NATIVE_MOE_ARCHITECTURES=new Set(['qwen2moe','qwen3moe','qwen35moe','qwen4exp','mixtral','deepseek2','llama4','inkling2','inkling2_loop','hy4','hy4flash']);
+/** Architectures only Strata's own engines run (the other names above are also read by the llama-server / custom-moe routes): their GGUF metadata keys can differ, so a missing size key falls back to a plain default instead of refusing a file the engine reads. */
 const ENGINE_ARCHITECTURES=new Set(['qwen4exp','qwen35moe','inkling2','inkling2_loop','hy4','hy4flash']);
 const STRATA_MAGIC=Buffer.from([0x53,0x54,0x52,0x41,0x54,0x41,0x00,0x01]);
 export const STRATA_MIN_BYTES=32;
@@ -33,8 +33,9 @@ export function inspectLocalModel(input){
   try{selected=readGGUF(file);}catch{throw new Error('The first shard is missing or invalid. Keep all model shards in the same folder.');}
  }
  const m=selected.metadata,arch=m['general.architecture'];
- if(!ARCHITECTURES.has(arch))throw new Error(`The declared architecture ${clean(arch)||'(missing)'} is not supported by this importer. This model type isn’t supported by the Strata engine; add it as a Custom model API (llama-server) instead.`);
- if(m['general.type']&&m['general.type']!=='model')throw new Error('This is an adapter or auxiliary file. Choose the full model GGUF.');
+ if(!arch||typeof arch!=='string')throw new Error('This GGUF file is missing general.architecture metadata and cannot be loaded safely.');
+ const nativeSupported=ENGINE_ARCHITECTURES.has(arch)||NATIVE_MOE_ARCHITECTURES.has(arch);
+ if(m['general.type']&&m['general.type']!=='model')throw new Error('This is an adapter or auxiliary file. Choose the full model GGUF (or attach it as a LoRA adapter).');
  if(!m['tokenizer.ggml.model']||!m['tokenizer.ggml.tokens']?.count)throw new Error('This GGUF does not include its tokenizer. Choose the full model, not an adapter. A picture reader (mmproj) goes next to its model, not in its place.');
  const integer=(key,min,max,engineDefault)=>{const value=m[key];if(value===undefined&&engineDefault!==undefined&&ENGINE_ARCHITECTURES.has(arch))return engineDefault;if(!Number.isInteger(value)||value<min||value>max)throw new Error(`Missing or invalid ${key} metadata. This model cannot be configured safely.`);return value;};
  const context=integer(`${arch}.context_length`,1024,100_000_000,32768),layers=integer(`${arch}.block_count`,1,4096,1),embedding=integer(`${arch}.embedding_length`,1,1_000_000,1024),heads=integer(`${arch}.attention.head_count`,1,8192,8);
@@ -52,7 +53,7 @@ export function inspectLocalModel(input){
  if(totalTensors<1||count>1&&totalTensors!==m['split.tensors.count'])throw new Error('This model is missing tensors or model shards.');
  const bytes=files.reduce((sum,f)=>sum+f.bytes,0),name=clean(m['general.name'])||basename(file).replace(/-00001-of-\d{5}/,'').replace(/\.gguf$/i,''),quant=QUANTS[m['general.file_type']]??'GGUF';
  const id=`local-${createHash('sha256').update(file).digest('hex').slice(0,24)}`,gb=bytes/1024**3;
- const local={path:file,files,architecture:arch,hasChatTemplate:!!m['tokenizer.chat_template'],contextLength:context,shards:count,metadataSignature:createHash('sha256').update(JSON.stringify(m)).digest('hex')};
+ const local={path:file,files,architecture:arch,nativeSupported,recommendedBackend:nativeSupported?'native':'llama_cpp',isMoe:experts>0,hasChatTemplate:!!m['tokenizer.chat_template'],contextLength:context,shards:count,metadataSignature:createHash('sha256').update(JSON.stringify(m)).digest('hex')};
  const variant={id,name,family:'Local models',quant,label:`${name} · ${quant}`,params:parameters>=1e9?`${(parameters/1e9).toFixed(1)}B`:`${Math.round(parameters/1e6)}M`,blurb:'Local model. Engine compatibility is checked when loading.',role:'option',tier:'local',ramClass:{minGb:gb+2,maxGb:gb+6,label:'From GGUF metadata'},diskGb:gb,downloadGb:0,contextMax:Math.min(context,1048576),layerCount:layers,experts,kvKbPerToken:layers*kvHeads*(keyLength+valueLength)/1024,hasDraft:false,kvModes:['INT8','FP16'],tags:['local'],source:{repo:'local',file:basename(file),bytes},local};
  return {variant,files:names,warnings:[...(local.hasChatTemplate?[]:['No chat template was declared. Response formatting depends on the engine.']),'Memory is estimated from metadata; engine support and actual allocation are checked when loading.']};
 }

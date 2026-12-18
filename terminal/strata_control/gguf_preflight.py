@@ -82,6 +82,10 @@ class _Reader:
             raise ProfileError("GGUF metadata has an unsupported value type", 5)
         if capture and kind in (4, 10):
             return struct.unpack("<I" if kind == 4 else "<Q", self.take(SCALAR_BYTES[kind]))[0]
+        if capture and kind == 6:
+            return struct.unpack("<f", self.take(4))[0]
+        if capture and kind == 12:
+            return struct.unpack("<d", self.take(8))[0]
         self.skip(SCALAR_BYTES[kind])
         return None
 
@@ -295,3 +299,172 @@ def inspect_metadata(path: Path) -> dict:
                     "payload_extent_valid": True}
     except OSError:
         raise ProfileError("GGUF metadata could not be read", 5) from None
+
+
+_MOE_LORA_STRINGS = frozenset({"general.architecture", "general.name", "general.type", "adapter.type"})
+_MOE_LORA_SCALARS = frozenset({"general.file_type", "general.alignment", "split.count", "adapter.lora.alpha"})
+_ARCH_DIM_SUFFIXES = (
+    ".block_count",
+    ".context_length",
+    ".embedding_length",
+    ".feed_forward_length",
+    ".attention.head_count",
+    ".attention.head_count_kv",
+    ".attention.key_length",
+    ".attention.value_length",
+    ".expert_count",
+    ".expert_used_count",
+    ".expert_feed_forward_length",
+)
+
+
+def _is_expert_tensor(name: str) -> bool:
+    return "_exps" in name or ".experts." in name
+
+
+def _is_lora_tensor(name: str) -> bool:
+    return name.endswith(".lora_a") or name.endswith(".lora_b")
+
+
+def inspect_moe_lora(path: Path) -> dict:
+    """Bounded read of one GGUF v3 shard for 3-tier VRAM/RAM/SSD MoE + LoRA planning.
+
+    Separates dense trunk bytes from routed-expert bytes and LoRA adapter bytes without reading
+    tensor payloads. Leaves `inspect_metadata()` untouched for existing callers and native helpers.
+    """
+    try:
+        target = real_model_file(Path(path))
+        descriptor = os.open(target, os.O_RDONLY)
+        with os.fdopen(descriptor, "rb") as stream:
+            details = os.fstat(stream.fileno())
+            if not stat.S_ISREG(details.st_mode):
+                raise ProfileError("GGUF shard must be a regular file", 5)
+            reader = _Reader(stream, details.st_size)
+            if reader.take(4) != b"GGUF":
+                raise ProfileError("file does not begin with a GGUF header", 5)
+            version, tensors, keys = reader.u32(), reader.u64(), reader.u64()
+            if version != 3:
+                raise ProfileError("Strata metadata preflight requires GGUF v3", 5)
+            if not 0 <= tensors <= MAX_TENSORS or keys > MAX_METADATA_KEYS:
+                raise ProfileError("GGUF tensor or metadata count exceeds the inspection limit", 5)
+            meta: dict[str, object] = {}
+            for _ in range(keys):
+                key = reader.string(capture=True)
+                if key is None or len(key) > 256:
+                    raise ProfileError("GGUF metadata key is invalid or too long", 5)
+                value_type = reader.u32()
+                capture = (
+                    key in _MOE_LORA_STRINGS
+                    or key in _MOE_LORA_SCALARS
+                    or any(key.endswith(sfx) for sfx in _ARCH_DIM_SUFFIXES)
+                )
+                val = reader.value(value_type, capture=capture)
+                if capture and val is not None:
+                    meta[key] = val
+            arch = meta.get("general.architecture")
+            arch_str = arch if isinstance(arch, str) else ""
+            dense_bytes = 0
+            expert_bytes = 0
+            lora_dense_bytes = 0
+            lora_expert_bytes = 0
+            dense_tensors = 0
+            expert_tensors = 0
+            lora_tensors = 0
+            lora_ranks: set[int] = set()
+            for _ in range(tensors):
+                name = reader.string(capture=True)
+                if not name or len(name) > 256:
+                    raise ProfileError("GGUF tensor name is invalid or too long", 5)
+                dimensions = reader.u32()
+                if not 1 <= dimensions <= 8:
+                    raise ProfileError("GGUF tensor dimension count is invalid", 5)
+                dims: list[int] = []
+                elements = 1
+                for _ in range(dimensions):
+                    size = reader.u64()
+                    if size == 0 or size > 1_000_000_000 or elements > (1 << 63) // size:
+                        raise ProfileError("GGUF tensor shape is invalid", 5)
+                    dims.append(size)
+                    elements *= size
+                type_id = reader.u32()
+                reader.skip(8)
+                type_name = GGML_TYPES.get(type_id)
+                geometry = BLOCK_GEOMETRY.get(type_name) if type_name else None
+                if geometry is None or elements % geometry[0]:
+                    raise ProfileError("GGUF tensor has an unsupported encoding or shape", 5)
+                nbytes = elements // geometry[0] * geometry[1]
+                is_exp = _is_expert_tensor(name)
+                if _is_lora_tensor(name):
+                    lora_tensors += 1
+                    if is_exp:
+                        lora_expert_bytes += nbytes
+                    else:
+                        lora_dense_bytes += nbytes
+                    if len(dims) >= 2:
+                        lora_ranks.add(min(dims[0], dims[1]))
+                elif is_exp:
+                    expert_tensors += 1
+                    expert_bytes += nbytes
+                else:
+                    dense_tensors += 1
+                    dense_bytes += nbytes
+
+            def _dim(suffix: str, default: int = 0) -> int:
+                v = meta.get(f"{arch_str}.{suffix}") if arch_str else None
+                return int(v) if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else default
+
+            alpha_raw = meta.get("adapter.lora.alpha")
+            lora_alpha = float(alpha_raw) if isinstance(alpha_raw, (int, float)) and not isinstance(alpha_raw, bool) else None
+            return {
+                "architecture": arch_str or None,
+                "name": meta.get("general.name") if isinstance(meta.get("general.name"), str) else None,
+                "general_type": meta.get("general.type") if isinstance(meta.get("general.type"), str) else "model",
+                "adapter_type": meta.get("adapter.type") if isinstance(meta.get("adapter.type"), str) else None,
+                "lora_alpha": lora_alpha,
+                "lora_rank": min(lora_ranks) if lora_ranks else None,
+                "split_count": int(meta["split.count"]) if isinstance(meta.get("split.count"), int) else 1,
+                "block_count": _dim("block_count"),
+                "context_length": _dim("context_length"),
+                "embedding_length": _dim("embedding_length"),
+                "feed_forward_length": _dim("feed_forward_length"),
+                "head_count": _dim("attention.head_count"),
+                "head_count_kv": _dim("attention.head_count_kv") or _dim("attention.head_count"),
+                "key_length": _dim("attention.key_length"),
+                "value_length": _dim("attention.value_length"),
+                "expert_count": _dim("expert_count"),
+                "expert_used_count": _dim("expert_used_count"),
+                "expert_feed_forward_length": _dim("expert_feed_forward_length"),
+                "dense_bytes": dense_bytes,
+                "expert_bytes": expert_bytes,
+                "lora_dense_bytes": lora_dense_bytes,
+                "lora_expert_bytes": lora_expert_bytes,
+                "dense_tensor_count": dense_tensors,
+                "expert_tensor_count": expert_tensors,
+                "lora_tensor_count": lora_tensors,
+                "file_bytes": details.st_size,
+            }
+    except OSError:
+        raise ProfileError("GGUF metadata could not be read", 5) from None
+
+
+def inspect_moe_lora_shards(paths: list[Path]) -> dict:
+    """Aggregate `inspect_moe_lora` across all shards of a split GGUF model."""
+    if not paths:
+        raise ProfileError("no GGUF shards provided", 5)
+    merged = inspect_moe_lora(paths[0])
+    for extra in paths[1:]:
+        part = inspect_moe_lora(extra)
+        for key in (
+            "dense_bytes", "expert_bytes", "lora_dense_bytes", "lora_expert_bytes",
+            "dense_tensor_count", "expert_tensor_count", "lora_tensor_count", "file_bytes",
+        ):
+            merged[key] += part[key]
+        for key in (
+            "architecture", "name", "adapter_type", "lora_alpha", "lora_rank",
+            "block_count", "context_length", "embedding_length", "feed_forward_length",
+            "head_count", "head_count_kv", "key_length", "value_length",
+            "expert_count", "expert_used_count", "expert_feed_forward_length",
+        ):
+            if not merged.get(key) and part.get(key):
+                merged[key] = part[key]
+    return merged
