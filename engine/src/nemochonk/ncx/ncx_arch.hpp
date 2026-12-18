@@ -119,9 +119,22 @@ inline ArchConfig arch_table(ArchClass c) {
         case ArchClass::ADA: k.source = "COPY of BW-big (PRO 6000), not measured (nc-vast)"; break;
         case ArchClass::AMPERE: k.source = "COPY of BW-big (PRO 6000), not measured (nc-sm86)"; k.default_tmax = 256; break;
         case ArchClass::GB10: k.source = "COPY of BW-big (PRO 6000), not measured: UMA, 48 SMs (nc-spark)"; break;
+        // Measured by nc-vast2 on Vast rentals 12-18 (Compact pack, pool mode, bench prefill 2048 / decode 128, 2 repeats; golden = 10 teacher prompts, 1403 positions).
+        // Expert-kernel shapes (W1R/W2P), graphs (pool mode never captures), scratch policy move decode by <= 3% on these cards: decode is bound by PCIe expert
+        // fetches and the int8 trunk. What does move: the prefill chunk (tmax) and the int8-activation dp4a expert kernels. Golden with int8 experts:
+        // top-1 91.9-92.0% / KL 0.085-0.086, same as without (91.95% / 0.0859).
         case ArchClass::TURING:
+            k.default_tmax = 1024; k.expert_int8 = true; k.measured = true;
+            k.source = "RTX 2080 Ti 11 GB (Vast, PCIe 3.0) 12-18: tmax 1024 prefill +26% (decode -4%), int8 experts prefill +14% decode +4%; W1R/W2P/scratch flat; DMTP-5 x0.68 so off";
+            break;
         case ArchClass::VOLTA:
-        case ArchClass::PASCAL: k.source = "COPY of BW-big (PRO 6000), not measured (nc-vast2)"; k.default_tmax = 256; break;
+            k.w1_rows_per_warp = 2; k.w2_passes = 2; k.default_tmax = 2048; k.expert_int8 = true; k.measured = true;
+            k.source = "Tesla V100-SXM2 16 GB (Vast, PCIe 3.0) 12-18: tmax 2048 + int8 experts prefill 109 -> 160 tok/s (+46%), decode +1-3%, W1R=2/W2P=2 +2%; DMTP-5 x0.74 so off";
+            break;
+        case ArchClass::PASCAL:
+            k.w1_rows_per_warp = 2; k.default_tmax = 1024; k.expert_int8 = true; k.measured = true;
+            k.source = "Tesla P40 24 GB (Vast, PCIe 3.0) 12-18: W1R=2 decode +6%, int8 experts decode +12% prefill +19%, tmax 1024 prefill +6%; GTX 1080 Ti checked for tokens; DMTP-5 x0.88 on the 1080 Ti so off";
+            break;
         case ArchClass::HOPPER: k.source = "COPY of BW-big (PRO 6000), not measured (no Hopper lane)"; break;
         default: k.source = "unknown class: PRO 6000 defaults"; break;
     }
