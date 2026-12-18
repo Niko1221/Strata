@@ -1,0 +1,80 @@
+/**
+ * Mistral 5 NemoChonk-Nano-95B-A7B (95.2B total, 6.7B active; Strata's own Ultra and Compact `.strata` packs) runs on its own engine program, strata-nemochonk (component
+ * "strata-nemochonk", shape `nemochonk`), with the engine arch `nemochonk`. It is the fifth native `.strata` family (native-strata.mjs asks for all five at once). The names
+ * here are the Python side's (terminal/strata_control/nemochonk_family.py); what is different from the other families:
+ *  - the engine places the experts itself (everything on the card, the hot ones on the card and the rest in RAM, or part read from the SSD: `--tier auto|vram|hybrid|nvme`, planned by
+ *    terminal/strata_control/nemochonk_fit.py), so it starts on an 8 GB card too; there are no Flash-Next memory options and no K/V choice the menus offer;
+ *  - the draft layer is the DMTP5 shard `NemoChonk-Nano-95B-A7B-DMTP5.strata` (1.00 GiB), named by the run config's `nemochonk_dmtp5` (serve turns it into `--dmtp5 FILE`); on by default;
+ *  - pictures come from the Vision shard `NemoChonk-Nano-95B-A7B-Vision.strata` (1.62 GiB), named by the run config's `nemochonk_vision` (or a `--vision FILE` in its args);
+ *  - reasoning has three levels, low / high (the model's default) / max; Off leaves the model-settings block out of the prompt (family.reasoning_level). The sampling contract of the
+ *    model card (temperature 1.0, top_p 1.0, min_p 0.005, never a repetition penalty) is the server's default for this family, not the app's;
+ *  - a tiered start fills its expert store before the engine says READY: the start may wait up to 30 minutes.
+ */
+export const NEMOCHONK_ARCH = 'nemochonk';
+export const NEMOCHONK_FAMILY = 'nemochonk-nano-95b-a7b';
+/** The two builds (nemochonk_family.BUILDS). */
+export const NEMOCHONK_MODELS = ['Ultra', 'Compact'];
+export const NEMOCHONK_TITLE = 'NemoChonk-Nano-95B-A7B';
+export const NEMOCHONK_COMPONENT = 'strata-nemochonk';
+/** The run config's keys for the two shards (nemochonk_family.DMTP5_CONFIG_KEY / VISION_CONFIG_KEY). */
+export const NEMOCHONK_DMTP5_KEY = 'nemochonk_dmtp5';
+export const NEMOCHONK_VISION_KEY = 'nemochonk_vision';
+export const NEMOCHONK_DMTP5_FILE = 'NemoChonk-Nano-95B-A7B-DMTP5.strata';
+export const NEMOCHONK_VISION_FILE = 'NemoChonk-Nano-95B-A7B-Vision.strata';
+/** The Draft layer choice of a saved run config as the menu says it: off (the app's own switch, mtp false), on (forced) or auto (the family default: on). */
+export const nemochonkMtpChoice = config => config?.mtp === false ? 'off' : config?.mtp === true ? 'on' : 'auto';
+/** What to write into a run config for a choice: off = the app's switch false, on = switch true, auto = neither (the family default). */
+export const nemochonkMtpPatch = choice => choice === 'off' ? { mtp: false } : choice === 'on' ? { mtp: true } : { mtp: null };
+/** A start of this family may wait this long for READY (seconds; serve/nemochonk_kind.py READY_WINDOW_S; Control accepts at most 1800). */
+export const NEMOCHONK_READY_S = 1800;
+/** How long the engine may take to end when it is stopped (seconds, the run's --shutdown-timeout): it gives back its pinned expert memory, which takes longer than the 15 s the other models get. */
+export const NEMOCHONK_DRAIN_S = 90;
+/** The context sizes the family offers (nemochonk_family.CONTEXTS): 4K up to 1M; the app opens at 128K. */
+export const NEMOCHONK_CONTEXTS = Object.freeze([4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576]);
+export const NEMOCHONK_DEFAULT_CONTEXT = 131072;
+/** Conversations at once (the engine's continuous-batching window C1..C8). */
+export const NEMOCHONK_PARALLEL_MAX = 8;
+/** The model card's sampling contract: what a request that says nothing gets (the server applies it; the app only shows it). */
+export const NEMOCHONK_SAMPLING = Object.freeze({ temperature: 1.0, top_p: 1.0, min_p: 0.005 });
+export const isNemochonk = config => config?.arch === NEMOCHONK_ARCH || /(^|[\\/:])strata-nemochonk(\.exe)?$/i.test(String(config?.exe ?? '')) || config?.exe === 'component:strata-nemochonk';
+export const isNemochonkFamily = family => family === NEMOCHONK_FAMILY;
+/** A loaded instance (or a model id / API model id): NemoChonk-Nano-95B-A7B. */
+export const isNemochonkInstance = instance => instance?.arch === NEMOCHONK_ARCH || /^nemochonk-nano-95b-a7b/i.test(String(instance?.model ?? instance?.apiModelId ?? instance?.modelId ?? ''));
+/** The pictures shard of a NemoChonk run config: the key `nemochonk_vision`, else the `--vision <shard.strata>` of its args; null when there is none. */
+export function nemochonkVisionShard(config) {
+  if (!isNemochonk(config)) return null;
+  const key = config?.[NEMOCHONK_VISION_KEY];
+  if (typeof key === 'string' && key.length > 0) return key;
+  if (!Array.isArray(config?.args)) return null;
+  const at = config.args.indexOf('--vision');
+  if (at < 0 || at + 1 >= config.args.length) return null;
+  const val = config.args[at + 1];
+  return typeof val === 'string' && val.length > 0 && !val.startsWith('--') ? val : null;
+}
+/** Strip `--vision FILE` (and a `--vision-max-pixels N` picture size cap) from a NemoChonk args list: both belong to the picture reader. */
+export function withoutNemochonkVision(args) {
+  const list = (Array.isArray(args) ? args : []).map(String), out = [];
+  for (let i = 0; i < list.length; i++) {
+    if (list[i] === '--vision' || list[i] === '--vision-max-pixels') {
+      if (i + 1 < list.length && !list[i + 1].startsWith('--')) i++;
+      continue;
+    }
+    out.push(list[i]);
+  }
+  return out;
+}
+/** The "Effort by default" of a saved NemoChonk run config as the settings screen says it (key `reasoning_effort`): off, low, high (also when absent: the model's default) or max. */
+export const nemochonkEffortChoice = config => {
+  const w = String(config?.reasoning_effort ?? '').toLowerCase();
+  return w === 'none' || w === 'off' ? 'off' : w === 'low' || w === 'minimal' ? 'low' : w === 'max' || w === 'xhigh' ? 'max' : 'high';
+};
+/** What saving that setting writes: High is the model's default and leaves the key out (null removes it), Off is "none". */
+export const nemochonkEffortPatch = choice => ({ reasoning_effort: choice === 'off' ? 'none' : choice === 'low' ? 'low' : choice === 'max' ? 'max' : null });
+/** The reasoning word a NemoChonk request carries from the menu's level: Off (and nothing chosen yet means the model's own default, High) is none, Low is low, Medium and High are high, Max is max. */
+export const nemochonkEffortWord = level => {
+  const key = String(level ?? 'high').toLowerCase();
+  if (key === 'off' || key === 'none') return 'none';
+  if (key === 'low' || key === 'minimal') return 'low';
+  if (key === 'max' || key === 'xhigh' || key === 'maximum') return 'max';
+  return 'high';
+};

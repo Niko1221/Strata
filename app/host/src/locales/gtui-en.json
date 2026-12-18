@@ -145,5 +145,7 @@
  "q486": "Standard word table",
  "q487": "Full-precision word table",
  "q488": "Slightly closer to the original model on the larger builds (up to a few percent on Q4_K_S), no change on the smallest.",
- "q489": "On this PC it is read from the disk: replies start a little slower."
+ "q489": "On this PC it is read from the disk: replies start a little slower.",
+ "nc01": "How hard NemoChonk-Nano-95B-A7B thinks when a request says nothing (the Reasoning menu of a chat does). High is the model’s own default. Off leaves the reasoning setting out and answers straight away; Low is quick; Max is the most thorough and needs room for long answers.",
+ "nc02": "DMTP5 is NemoChonk-Nano-95B-A7B’s drafter: a 1.00 GB file (NemoChonk-Nano-95B-A7B-DMTP5.strata) that setup downloads beside the model and the engine loads at the start. Auto and On draft with it, Off never loads it."
 }
