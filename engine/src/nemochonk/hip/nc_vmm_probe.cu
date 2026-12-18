@@ -26,6 +26,7 @@ static unsigned long long sum_dev(const uint32_t* p, size_t n) {
 }
 
 int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     int dev = 0;
     hipSetDevice(dev);
     int vmm = -1;
