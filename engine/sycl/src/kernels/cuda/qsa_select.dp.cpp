@@ -2505,14 +2505,4 @@ void qsa_block_scores_batch_indirect(const SyclQsaSlotDesc* qsa_slots, int n_slo
             });
 }
 
-void qsa_idx_gather_paged(float*, const float*, const int32_t*, int64_t, const float*, void*) {}
-void qsa_block_scores_paged(const float*, const float*, const int32_t*, const float*, const int32_t*, int64_t, int64_t,
-                            const QsaShapes&, float*, void*, int64_t) {}
-bool qsa_block_scores_slot_groups_paged(const QsaScoreGroups&, const QsaScorePageTables&, const float*, const int32_t*,
-                                        int64_t, const QsaShapes&, float*, void*) { return false; }
-bool qsa_block_scores_slots_paged(const float* const*, const float* const*, const int32_t* const*, const float*,
-                                  const int32_t*, int64_t, int64_t, const QsaShapes&, float*, void*) { return false; }
-void qsa_block_scores_rows_paged(const QsaScoreRows&, const int32_t* const*, const float*, const int32_t*, int64_t,
-                                 int64_t, const QsaShapes&, float*, void*) {}
-
 }  // namespace strata::kernels
