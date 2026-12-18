@@ -470,6 +470,24 @@ void launch_gemv_q8f_f32(const int8_t* q, const float* sc, const __nv_bfloat16* 
     gemv_fused_dispatch<false, float>(q, sc, x, N, K, fwht, 0.f, y, st);
 }
 
+// kbench helper: plain 16-byte streaming read of the selected slabs (upper bound of what any expert kernel can reach at this size)
+__global__ void k_stream_slabs(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, int np, const uint32_t* __restrict__ nbytes,
+                               unsigned long long* __restrict__ sink) {
+    const int p = blockIdx.y;
+    if (p >= np) return;
+    const uint4* b = reinterpret_cast<const uint4*>(tab[ids[p]].base);
+    const uint32_t n16 = nbytes[p] / 16;
+    unsigned long long acc = 0;
+    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n16; i += gridDim.x * blockDim.x) {
+        const uint4 v = __ldcs(b + i);
+        acc += v.x ^ v.y ^ v.z ^ v.w;
+    }
+    if (acc == 0x123456789ull) sink[0] = acc;
+}
+void launch_stream_slabs(const ExpDesc* tab, const int* ids, int np, const uint32_t* nbytes, unsigned long long* sink, int blocks_x, cudaStream_t st) {
+    k_stream_slabs<<<dim3(blocks_x, np), 256, 0, st>>>(tab, ids, np, nbytes, sink);
+}
+
 // Draft head helper: per row of n floats -> top-8 positions + values (descending) and the softmax maximum 1 / sum(exp(x - max)).
 // One block of 256 threads per row; 8 block-wide argmax rounds that skip the already chosen positions.
 __global__ void k_top8_softmax(const float* __restrict__ lg, int n, int* __restrict__ top_pos, float* __restrict__ top_val, float* __restrict__ pmax) {

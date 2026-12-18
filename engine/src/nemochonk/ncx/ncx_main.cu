@@ -1356,6 +1356,28 @@ int main(int argc, char** argv) {
             CK(cudaEventElapsedTime(&ms, a, b));
             std::printf("kbench T=%d %-8s %zu pairs, %.2f MB of slabs: %.1f us/layer-call = %.0f GB/s\n", Tk, c.name, ids.size(), bytes / 1e6, 1000.0 * ms / it,
                         (double)bytes / (1e-3 * ms / it) / 1e9);
+            {   // streaming upper bound: the same slabs read with plain 16-byte loads
+                std::vector<uint32_t> nb(ids.size());
+                for (size_t i = 0; i < ids.size(); ++i) nb[i] = e.pack.expert(3, ids[i]).bytes;
+                uint32_t* d_nb = nullptr;
+                unsigned long long* d_sink = nullptr;
+                CK(cudaMalloc(&d_nb, nb.size() * 4));
+                CK(cudaMalloc(&d_sink, 8));
+                CK(cudaMemcpy(d_nb, nb.data(), nb.size() * 4, cudaMemcpyHostToDevice));
+                for (int bx : {8, 16, 32}) {
+                    cudaEvent_t s0, s1;
+                    CK(cudaEventCreate(&s0)); CK(cudaEventCreate(&s1));
+                    for (int w = 0; w < 5; ++w) ncx::launch_stream_slabs(e.d_exp + 3 * NEXP, e.d_topk_ids, (int)ids.size(), d_nb, d_sink, bx, e.st);
+                    CK(cudaEventRecord(s0, e.st));
+                    for (int w = 0; w < 100; ++w) ncx::launch_stream_slabs(e.d_exp + 3 * NEXP, e.d_topk_ids, (int)ids.size(), d_nb, d_sink, bx, e.st);
+                    CK(cudaEventRecord(s1, e.st));
+                    CK(cudaEventSynchronize(s1));
+                    float sm = 0;
+                    CK(cudaEventElapsedTime(&sm, s0, s1));
+                    std::printf("      stream-only (16 B loads, %d blocks per slab): %.1f us = %.0f GB/s\n", bx, 10.0 * sm, (double)bytes / (1e-5 * sm) / 1e9);
+                }
+                CK(cudaFree(d_nb)); CK(cudaFree(d_sink));
+            }
             cudaEvent_t e0, e1, e2, e3;
             CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1)); CK(cudaEventCreate(&e2)); CK(cudaEventCreate(&e3));
             float t_w1 = 0, t_w2 = 0, t_c = 0;
