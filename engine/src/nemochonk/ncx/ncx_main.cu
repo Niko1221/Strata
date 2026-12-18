@@ -71,7 +71,7 @@ static uint16_t f2bf(float f) {
 namespace {
 
 constexpr int H = 3072, R = 3, VOCAB = 262144, LAT = 768, IDIM = 4096, NEXP = 512, TOPK = 10;
-constexpr int HIST_SLOTS = 6;
+constexpr int HIST_SLOTS = 8;  // nc-fastmtp: verify windows of up to 8 rows
 constexpr int GDP_HEADS = 24, GDP_QK = 128, GDP_V = 64, GDP_HH = 3;
 constexpr int DQ = GDP_HEADS * GDP_QK, DK = GDP_HEADS * GDP_HH * GDP_QK, DV = GDP_HEADS * GDP_HH * GDP_V, DG = GDP_HEADS * GDP_V;
 constexpr int DD = GDP_HEADS, DB = GDP_HEADS * GDP_HH;
@@ -479,6 +479,7 @@ struct Engine {
     // ---- DMTP-5 speculative drafting (ncx_dmtp.inc) ----
     bool record_hist = false;
     std::function<void(int, int)> tap_cb;  // debug (ncx ident): called after each layer of an eager forward with (layer index, rows)
+    bool cpu_experts_on = true;  // false = pool misses are fetched and computed on the GPU only (bit-identical to a resident expert); set while drafting
     std::function<void(const char*, const void*, size_t)> sub_cb;  // debug (ncx ident): named intermediates of a layer, device pointer + bytes for all rows
     struct Mtp {
         bool loaded = false;
@@ -695,7 +696,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     d_idx_scores = dalloc<float>((size_t)std::min(Tmax, IDX_TILE) * (size_t)max_ctx);
     d_idx_topk_scratch = dalloc<uint32_t>((size_t)2052 + (size_t)max_ctx);
     d_idx_topk = dalloc<int32_t>(T * DSA_TOPK);
-    const size_t split_slots = std::max<size_t>(T, 64);
+    const size_t split_slots = std::max<size_t>(T, 256);  // nc-fastmtp: a decode window of up to 8 rows runs 32 splits each
     d_split_o = dalloc<float>(split_slots * ATT_HEADS * ATT_HD);
     d_split_ml = dalloc<float>(split_slots * ATT_HEADS * 2);
     d_router = dalloc<float>(T * NEXP);
@@ -931,7 +932,7 @@ int Engine::pick_victim(const std::vector<char>& protect, bool hot_region) {
 void Engine::run_moe_pool(Layer& l, int T) {
     const int P = T * TOPK;
     const bool decode_like = (T <= 8);
-    const bool use_cpu = cpool && decode_like;
+    const bool use_cpu = cpool && decode_like && cpu_experts_on;  // nc-fastmtp: off while drafting, so an expert is computed by the same kernel in a window and in a plain step
     CK(cudaMemcpyAsync(h_ids, d_topk_ids, (size_t)P * 4, cudaMemcpyDeviceToHost, st));
     if (use_cpu) CK(cudaMemcpyAsync(h_lat.data(), d_latent, (size_t)T * LAT * 2, cudaMemcpyDeviceToHost, st));
     ncx::launch_expert_prep(d_latent, T, xs, st);
@@ -1102,7 +1103,7 @@ void Engine::run_dsa(Dsa& d, int p0, int T) {
             const int tc = std::min(IDX_TILE, T - t0);
             nc_dsa_indexer_topk(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS, d.ikc, d_idx_scores,
                                 d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, IDX_HEADS, IDX_HD, DSA_TOPK, st, d_idx_topk_scratch,
-                                true);
+                                true, det_topk);
             if (det_topk) ncx::launch_topk_det(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
         }
         if (!det_topk) ncx::launch_sort_topk_rows(d_idx_topk, T, DSA_TOPK, st);  // nc-fastmtp: a fixed key order, so the bits do not depend on thread timing or the window
@@ -1222,9 +1223,12 @@ void Engine::logits(int row0, int n) {
 }
 
 #include "ncx_dmtp.inc"
-#include "ncx_serve.inc"
 #include "ncx_fastmtp.inc"
 #include "ncx_fastmtp_prof.inc"
+#include "ncx_fastmtp_ident2.inc"
+#include "ncx_spec2.inc"
+#include "ncx_spec2_cmd.inc"
+#include "ncx_serve.inc"
 
 // ---------------------------------------------------------------------------------------------
 void top64(const float* row, int* ids, float* vals, float* lse) {
@@ -1310,6 +1314,8 @@ int cmd_s5check(const std::string& model) {
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: ncx s5check|run|golden|dumptaps --model PACK ...\n"); return 1; }
     int cpu_experts_arg = -1, prefix_cache_arg = 1, max_ckpts_arg = 12;
+    std::string predict_arg;
+    bool no_mtp_arg = false, no_look_arg = false, no_pred_arg = false;
     std::string cmd = argv[1], model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file;
     bool vision_gpu = false;
     int gen = 0, max_prompts = 1 << 30, ctx = 8192, tmax = -1, first = 0;
@@ -1339,6 +1345,10 @@ int main(int argc, char** argv) {
         else if (a == "--vram-gib") vram_cap = std::atof(nx().c_str());
         else if (a == "--gpu-total-gib") plan_total = std::atof(nx().c_str());
         else if (a == "--ram-gib") ram_gib_arg = std::atof(nx().c_str());
+        else if (a == "--predict") predict_arg = nx();
+        else if (a == "--no-mtp") no_mtp_arg = true;
+        else if (a == "--no-look") no_look_arg = true;
+        else if (a == "--no-pred") no_pred_arg = true;
     }
     if (tmax <= 0) {
         ncx::ArchInfo ai0;
@@ -1426,6 +1436,8 @@ int main(int argc, char** argv) {
     }
     if (cmd == "ident") return cmd_ident(e, prompts, first, gen > 0 ? gen : 4);
     if (cmd == "tprof") return cmd_tprof(e, prompts, gen > 0 ? gen : 1);
+    if (cmd == "ident2") return cmd_ident2(e, prompts, first, gen > 0 ? gen : 60);
+    if (cmd == "spec2") return cmd_spec2(e, prompts, first, max_prompts, gen > 0 ? gen : 128, predict_arg, no_mtp_arg, no_look_arg, no_pred_arg);
     if (cmd == "kbench") {
         // kbench: time launch_expert_pairs for T tokens x 10 experts of one codec pair class (all layers' slabs are resident in FULL mode)
         if (!e.tier.full) { std::fprintf(stderr, "kbench needs full mode\n"); return 1; }
