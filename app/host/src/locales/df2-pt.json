@@ -21,5 +21,14 @@
  "df20": "Previsão: desligada (faltou memória nas placas)",
  "df21": "No seu Mac, nos nossos testes o DFlash2 foi mais rápido que o MTP com este modelo.",
  "df22": "O DFlash2 está desligado por predefinição nesta placa de vídeo por agora; escolha-o em Previsão para o usar.",
- "df23": "Previsão: nenhuma em vagas paralelas (um token por pedido e por passo); um único pedido ainda faz previsão"
+ "df23": "Previsão: nenhuma em vagas paralelas (um token por pedido e por passo); um único pedido ainda faz previsão",
+ "df24": "Transferir o rascunhador do DFlash2 ({0} GB) para respostas mais rápidas",
+ "df25": "O rascunhador do DFlash2 foi transferido. O modelo mantém o rascunhador atual até ser carregado de novo.",
+ "df26": "Recarregar para usar o DFlash2",
+ "df27": "O DFlash2 ainda não está disponível nesta placa AMD.",
+ "df28": "O DFlash2 ainda não está disponível no Mac.",
+ "df29": "O DFlash2 ainda não foi testado em placas anteriores à série RTX 20.",
+ "df30": "Este motor ainda não consegue executar o DFlash2; atualize o motor.",
+ "df31": "O DFlash2 ainda não está disponível nesta placa.",
+ "df32": "Nesta placa, o DFlash2 costuma ser mais lento do que o MTP."
 }
