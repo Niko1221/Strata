@@ -1023,16 +1023,15 @@ struct NcEngine::Impl {
     }
 
     void stage_token_embeddings(const int* ids, int T, int H, int V, uint16_t* dst_bf16) {
-        if (tok_emb_qtype == NcQuantType::S6_K) {
+        if (tok_emb_qtype == NcQuantType::S6_K || tok_emb_qtype == NcQuantType::S8_K) {
             if ((int)tok_emb_f32_tmp.size() < H) tok_emb_f32_tmp.resize((size_t)H);
+            const auto sk_code = (tok_emb_qtype == NcQuantType::S8_K)
+                ? strata::quant::sk::SkCode::S8_K : strata::quant::sk::SkCode::S6_K;
             for (int t = 0; t < T; ++t) {
                 int tid = (ids[t] >= 0 && ids[t] < V) ? ids[t] : 0;
                 const uint8_t* row_p = tok_emb_raw.get() + (size_t)tid * tok_emb_row_bytes;
-                if (tok_emb_fwht128) {
-                    nc_strata_dequant_s6k_fwht128_row(row_p, tok_emb_f32_tmp.data(), H);
-                } else {
-                    strata::quant::sk::dequant_sk_row(row_p, strata::quant::sk::SkCode::S6_K, tok_emb_f32_tmp.data(), (size_t)H);
-                }
+                strata::quant::sk::dequant_sk_row(row_p, sk_code, tok_emb_f32_tmp.data(), (size_t)H);
+                if (tok_emb_fwht128) nc_strata_fwht128_f32(tok_emb_f32_tmp.data(), H);
                 uint16_t* out = dst_bf16 + (size_t)t * H;
                 for (int i = 0; i < H; ++i) out[i] = nc_dq::f32_to_bf16_rn(tok_emb_f32_tmp[(size_t)i]);
             }
@@ -3989,10 +3988,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     if (impl_->is_strata) {
         const auto* td = impl_->strata.find_trunk("tok_embeddings.weight");
         if (!td) { err = "missing .strata tok_embeddings.weight"; return false; }
-        if (td->format == "S6_K") {
-            impl_->tok_emb_qtype = NcQuantType::S6_K;
+        if (td->format == "S6_K" || td->format == "S8_K") {
+            impl_->tok_emb_qtype = (td->format == "S8_K") ? NcQuantType::S8_K : NcQuantType::S6_K;
             impl_->tok_emb_fwht128 = td->fwht128;
-            impl_->tok_emb_row_bytes = nc_qtype_row_bytes(NcQuantType::S6_K, cfg_.dim);
+            impl_->tok_emb_row_bytes = nc_qtype_row_bytes(impl_->tok_emb_qtype, cfg_.dim);
             impl_->tok_emb_raw.reset(new uint8_t[td->bytes]);
             if (!impl_->strata.read_trunk_bytes("tok_embeddings.weight", impl_->tok_emb_raw.get(), td->bytes, err)) return false;
         } else if (td->format == "BF16") {
