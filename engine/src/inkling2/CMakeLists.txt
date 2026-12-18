@@ -189,6 +189,13 @@ if(STRATA_BUILD_TESTS)
   add_executable(ink_host_sk_test ${_ink_engine_root}/tests/core/ink_host_sk_test.cpp)
   target_link_libraries(ink_host_sk_test PRIVATE strata_inkling_core)
   add_test(NAME ink_host_sk_test COMMAND ink_host_sk_test)
+
+  add_executable(ink_gguf_transcode_test ${_ink_engine_root}/tests/quant/ink_gguf_transcode_test.cpp)
+  target_link_libraries(ink_gguf_transcode_test PRIVATE strata_inkling_core)
+  target_include_directories(ink_gguf_transcode_test PRIVATE ${_ink_engine_root}/src)
+  add_test(NAME ink_gguf_transcode_test COMMAND ink_gguf_transcode_test)
+  # Default assertions expect INK_GGUF_SK_BITS to start unset before the test sets 4 and 6 in-process
+  set_tests_properties(ink_gguf_transcode_test PROPERTIES ENVIRONMENT_MODIFICATION "INK_GGUF_SK_BITS=unset:")
 endif()
 
 # Optional GPU backend plug-ins (automatically wired when backend lane lands its subfolder!)
