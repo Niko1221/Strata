@@ -1109,6 +1109,8 @@ def _config_component_id(source) -> str:
         return "strata-inkling"
     if exe_base.startswith("strata-ling32"):
         return "strata-ling32"
+    if exe_base.startswith("strata-nemochonk"):
+        return "strata-nemochonk"
     arch = str(cfg.get("arch") or "").strip().lower()
     if arch in ("hy4flash", "hy4"):
         return "strata-hy4"
@@ -1116,6 +1118,8 @@ def _config_component_id(source) -> str:
         return "strata-inkling"
     if arch == "ling32":
         return "strata-ling32"
+    if arch == "nemochonk":
+        return "strata-nemochonk"
     if arch == "qwen4exp_q4_lite":                       # Qwen4-35B-A3B: the shape engine of q4_lite (strata_control/qwen4_family.py COMPONENT)
         return "strata-q4-lite"
     args = cfg.get("args")
@@ -1129,7 +1133,7 @@ def _config_component_id(source) -> str:
         native = next((arg_list[i + 1] for i, a in enumerate(arg_list) if a in ("--native", "--model") and i + 1 < len(arg_list)), "")
         low = native.lower()
         if low.endswith(".strata"):
-            return "strata-inkling" if "inkling" in low else "strata-ling32" if "ling-3.2" in low else "strata-q4-lite" if "qwen4-35b-a3b" in low else "strata-hy4"
+            return "strata-inkling" if "inkling" in low else "strata-ling32" if "ling-3.2" in low else "strata-nemochonk" if "nemochonk" in low else "strata-q4-lite" if "qwen4-35b-a3b" in low else "strata-hy4"
         if arg_set & _SHAPE_ONLY_FLAGS:                  # --vram-experts-gb and the like belong to a shape engine, never to `strata`
             return "strata-inkling" if "inkling" in low else "strata-hy4"
     return ec.COMPONENT_ID

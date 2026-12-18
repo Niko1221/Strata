@@ -111,6 +111,7 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
     vision, vram_use_gib, ram_use_gib, ssd_gib, resident_pct, fits, need_more_gib, words, warnings, args."""
     if build not in F.MODEL_FILES:
         raise KeyError(build)
+    tier = tier_flag(tier)
     if kv not in F.KV_FORMATS:
         kv = F.DEFAULT_KV
     slots = max(1, min(int(slots or 1), F.PARALLEL_MAX))
@@ -269,6 +270,20 @@ def download_gib(build: str, *, vision: bool = True, dmtp5: bool = True, have=()
     """The download in GiB, tokenizer files included, less what `have` (file names) already is."""
     names = [n for n in F.files_of(build, vision, dmtp5) if n not in set(have)]
     return sum(F.FILES[n][0] for n in names) / GIB
+
+
+def recommend(cards, ram_gib: float, *, unified: bool = False, mac: bool = False, **kw) -> str:
+    """The build this PC should get: Ultra (the better one) unless it would be read from the SSD and Compact would not; Compact when both would (it reads less)."""
+    ultra = plan("Ultra", cards, ram_gib, unified=unified, mac=mac, **kw)
+    if ultra["tier"] != "nvme" or not ultra["fits"]:
+        return "Ultra" if ultra["fits"] else "Compact"
+    return "Compact"
+
+
+def tier_flag(word) -> str:
+    """The engine's --tier word of a person's choice: A / B / C (the words the other tiered model takes) or vram / hybrid / nvme; anything else is auto."""
+    w = str(word or "auto").strip().lower()
+    return {"a": "vram", "b": "hybrid", "c": "nvme"}.get(w, w if w in F.TIERS else "auto")
 
 
 # ---- the engine's own plan (`strata-nemochonk --gpu-plan --json`) ----

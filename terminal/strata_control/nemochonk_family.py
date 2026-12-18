@@ -126,6 +126,11 @@ DMTP5_CONFIG_KEY = "nemochonk_dmtp5"
 VISION_CONFIG_KEY = "nemochonk_vision"
 
 
+def backend_of(*, hip: bool = False, darwin: bool = False, sycl: bool = False) -> str:
+    """The engine backend of this computer: "metal" on a Mac, "sycl" for Intel, "hip" with an AMD card, else "cuda"."""
+    return "metal" if darwin else "sycl" if sycl else "hip" if hip else "cuda"
+
+
 def reasoning_level(value) -> str | None:
     """A client's reasoning word -> "low" | "high" | "max", or None for none/off (no [MODEL_SETTINGS] block).  An unknown word is the default level."""
     if value is None:
