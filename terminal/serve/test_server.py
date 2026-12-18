@@ -1859,6 +1859,33 @@ class SharedPrefix(unittest.TestCase):
             with self.assertRaises(ValueError, msg=bad):
                 self.svc.prepare(self.MSGS, None, {}, 16, req={"strata_prefix": bad})
 
+    def test_a_head_the_template_refuses_alone_is_ignored_not_refused(self):
+        """#8183 / #8370 / #8420: the app marks the leading system message as the prefix of a first agent turn; Qwen's template raises "No user query found in messages." for a head with no user turn, which
+        made every new chat a 400.  The request must go on, with no pin."""
+        with tempfile.TemporaryDirectory() as d:
+            tpl = Path(d) / "chat_template.jinja"
+            tpl.write_text("{% set ns = namespace(user=false) %}{% for m in messages %}{% if m.role == 'user' %}{% set ns.user = true %}{% endif %}{% endfor %}"
+                           "{% if not ns.user %}{{ raise_exception('No user query found in messages.') }}{% endif %}"
+                           "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}", encoding="utf-8")
+            svc = Service(MockEngine(self.tok, "ok", max_context=CTX), self.tok, ChatTemplate(tpl))
+            msgs = [{"role": "system", "content": "You are helpful."}, {"role": "user", "content": "Hello"}]
+            for spec in ({"messages": 1}, {"message": 0, "chars": 3}):
+                req = {"strata_prefix": spec}
+                if "chars" in spec:
+                    msgs_c = [{"role": "user", "content": "Hello there, friend"}]
+                else:
+                    msgs_c = msgs
+                with contextlib.redirect_stdout(io.StringIO()) as said:
+                    ids, _, _ = svc.prepare(msgs_c, None, {}, 16, req=req)
+                self.assertTrue(ids, spec)
+                if "chars" not in spec:
+                    self.assertEqual(req["strata_prefix"], {}, spec)
+                    self.assertIn("ignored", said.getvalue())
+                    self.assertIn("No user query found", said.getvalue())
+            # the whole conversation still refuses a template that finds no user turn: the 400 of #365 is unchanged
+            with self.assertRaises(ValueError):
+                svc.prepare([{"role": "system", "content": "Only a system."}], None, {}, 16)
+
     def test_chars_end_inside_a_message(self):
         # a document and its question in ONE message: the prefix is the first 160 characters of it
         text = "DOC " * 40 + "Which word repeats?"
@@ -2834,6 +2861,48 @@ class LearnedProfile(unittest.TestCase):
         (d / "learned.bin").write_bytes((d / "learned.bin").read_bytes()[:30])   # truncated
         self.assertEqual(engine_args(cfg)[:2], ["--expert-profile", "base.bin"])
 
+    def test_save_flag_reloads_an_existing_compatible_profile(self):
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            self.write(folder / "base.bin")
+            args = ["--expert-profile", "base.bin", "--expert-profile-save", "learned file.bin",
+                    "--expert-profile-save-every", "7"]
+            cfg = {"args": list(args), "cwd": name}
+            self.assertEqual(engine_args(cfg), args)
+            self.write(folder / "learned file.bin")
+            wanted = [args[0], args[3], *args[2:]]
+            self.assertEqual(engine_args(cfg), wanted)
+            self.assertEqual(engine_args({**cfg, "expert_profile_save": "other.bin", "expert_profile_save_every": 3}), wanted)
+            self.assertEqual(cfg["args"], args)
+            self.write(folder / "learned file.bin", ne=256)
+            self.assertEqual(engine_args(cfg), args)
+
+    def test_learned_profile_uses_the_effective_cli_options(self):
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            self.write(folder / "first-base.bin", ne=256)
+            self.write(folder / "actual-base.bin")
+            self.write(folder / "learned.bin")
+            args = ["--expert-profile", "first-base.bin", "--expert-profile-save", "obsolete.bin",
+                    "--expert-profile", "actual-base.bin", "--expert-profile-save", "learned.bin"]
+            wanted = list(args)
+            wanted[5] = "learned.bin"
+            self.assertEqual(engine_args({"args": args, "cwd": name}), wanted)
+
+    def test_malformed_cli_save_does_not_fall_back_to_the_json_key(self):
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            self.write(folder / "base.bin")
+            self.write(folder / "learned.bin")
+            args = ["--expert-profile", "base.bin", "--expert-profile-save", "learned.bin", "--expert-profile-save"]
+            cfg = {"args": list(args), "cwd": name, "expert_profile_save": "learned.bin"}
+            self.assertEqual(engine_args(cfg), args)
+
+    def test_save_cadence_remains_an_explicit_option(self):
+        args = ["--expert-profile-save-every", "7"]
+        cfg = {"args": list(args), "expert_profile_save": "learned.bin", "expert_profile_save_every": 3}
+        self.assertEqual(engine_args(cfg), [*args, "--expert-profile-save", "learned.bin"])
+
     def test_no_profile_in_the_args(self):
         cfg = {"args": ["--native", "x"], "expert_profile_save": "learned.bin"}
         self.assertEqual(engine_args(cfg), ["--native", "x", "--expert-profile-save", "learned.bin"])
@@ -3200,6 +3269,66 @@ class StartFailureLog(unittest.TestCase):
             self.assertIn("exited before it was ready", text)
             self.assertIn("cannot open the pack packs/x", text)
             self.assertNotIn("an earlier start", text)
+
+
+class UnknownArgumentHint(unittest.TestCase):
+    """#9837: an early `unknown argument: ...` diagnostic before hundreds of help lines is surfaced in EngineDied."""
+
+    def test_hint_matches_only_exact_prefix_from_current_offset(self):
+        help_lines = "".join(f"  --opt-{i}    help line {i}\n" for i in range(626))
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "engine.log"
+            before = "unknown argument: --stale-flag\n"
+            body = ("  unknown argument: --indented-help-example\n"
+                    "unknown argument: --bogus-flag-xyz\n"
+                    + help_lines)
+            p.write_text(before + body, encoding="utf-8")
+            self.assertEqual(
+                start_failure_hint(str(p), len(before.encode())),
+                ". unknown argument: --bogus-flag-xyz",
+            )
+
+            p.write_text(
+                before
+                + "  unknown argument: --indented-help-example\n"
+                + "see: unknown argument: --inline-help-example\n"
+                + "unknown argument:\n"
+                + "unknown argument:   \n"
+                + help_lines,
+                encoding="utf-8",
+            )
+            self.assertEqual(start_failure_hint(str(p), len(before.encode())), "")
+
+    def test_the_start_error_surfaces_unknown_argument_before_long_help(self):
+        import serve.server as server
+        fake = (
+            "import sys\n"
+            "sys.stderr.write('unknown argument: --bogus-flag-xyz\\n')\n"
+            "sys.stderr.write('  unknown argument: --help-example\\n')\n"
+            "for i in range(626):\n"
+            "    sys.stderr.write(f'  --opt-{i}    help line {i}\\n')\n"
+            "sys.exit(2)\n"
+        )
+        with tempfile.TemporaryDirectory() as d:
+            script, log = Path(d) / "fake_strata.py", Path(d) / "strata.log"
+            script.write_text(fake, encoding="utf-8")
+            log.write_text("unknown argument: --stale-flag\nan earlier start\n", encoding="utf-8")
+            real = server.subprocess.Popen
+            with mock.patch.object(server.subprocess, "Popen",
+                                   lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)), \
+                    mock.patch.object(server, "narrate_start", lambda *a, **k: None):
+                with self.assertRaises(server.EngineDied) as cm:
+                    StrataEngine("strata", [], log=str(log))
+            text = str(cm.exception)
+            self.assertIn(". unknown argument: --bogus-flag-xyz\nthe engine log's last lines:", text)
+            self.assertIn("help line 625", text)
+            self.assertNotIn("help line 605\n", text + "\n")
+            self.assertNotIn("--help-example", text)
+            self.assertNotIn("--stale-flag", text)
+            self.assertNotIn("an earlier start", text)
+            full_log = log.read_text(encoding="utf-8")
+            self.assertIn("help line 0", full_log)
+            self.assertIn("help line 625", full_log)
 
 
 class StartCrashReported(unittest.TestCase):
@@ -6226,6 +6355,22 @@ class SilentEngine(unittest.TestCase):
             with open(engine.log_path, "w", encoding="utf-8") as f:
                 f.write("cudaMalloc: out of memory\n")
             self.assertIn("running out of RAM", engine.death_note())
+
+    def test_death_note_reports_abort_on_posix_sigabrt_without_memory_evidence(self):
+        self._as_a_posix_pc()
+        # #9850: on POSIX, SIGABRT (-6) with no GPU/RAM/watchdog evidence in the log is an explicit abort, not an OOM kill
+        import tempfile
+        engine = self.bare(0.3)
+        with tempfile.TemporaryDirectory() as d:
+            engine.log_path = os.path.join(d, "e.log")
+            open(engine.log_path, "w").close()
+            engine.proc.poll.return_value = -6
+            note = engine.death_note()
+        self.assertIn("aborted", note)
+        self.assertIn("SIGABRT", note)
+        self.assertIn("engine log", note)
+        self.assertNotIn("running out of RAM", note)
+        self.assertNotIn("dmesg", note)
 
     def test_death_note_names_a_finite_rttime_limit_on_signal_9(self):
         self._as_a_posix_pc()

@@ -29,6 +29,20 @@ test('a normal start is not relocated and nothing changes', () => {
   assert.equal(isRelocated({}, linux), false);
 });
 
+test('#7768: a Roaming (or Local) AppData that Windows redirects to another drive is the account\'s own, not a sandbox', () => {
+  const known = { appData: 'D:\\Redirect\\Roaming', localAppData: 'C:\\Users\\Real\\AppData\\Local' };
+  const redirected = realProfile({ platform: 'win32', home: 'C:\\Users\\Real', documents: 'C:\\Users\\Real\\Documents', known });
+  const env = { LOCALAPPDATA: 'C:\\Users\\Real\\AppData\\Local', APPDATA: 'D:\\Redirect\\Roaming', USERPROFILE: 'C:\\Users\\Real' };
+  assert.equal(isRelocated(env, win), true, 'without asking Windows the redirect looks like a sandbox (the bug)');
+  assert.equal(isRelocated(env, redirected), false);
+  assert.equal(sandboxLayout(env, redirected, winDocs).relocated, false);
+  assert.ok(redirected.folders.map(f => f.toLowerCase()).includes('d:\\redirect\\roaming\\strata'), 'the redirected Strata folder is still a real folder a sandbox must not use');
+  // a sandbox still is one: its APPDATA is not the system's answer, and one that points into the real redirected folder is refused
+  assert.equal(isRelocated(sandboxCmd, redirected), true);
+  const into = sandboxLayout({ ...sandboxCmd, STRATA_COMPONENTS_DIR: 'D:\\Redirect\\Roaming\\Strata\\components' }, redirected, winDocs);
+  assert.match(into.problems.join(' '), /inside the real Strata folder/);
+});
+
 test('sandbox.cmd\'s variables make a relocated start; the state folder and Documents are derived beside the data folder and exported', () => {
   assert.equal(isRelocated(sandboxCmd, win), true);
   const layout = sandboxLayout(sandboxCmd, win, winDocs);

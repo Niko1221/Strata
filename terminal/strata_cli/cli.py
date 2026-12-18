@@ -210,6 +210,10 @@ def parser() -> argparse.ArgumentParser:
     models_move.add_argument("--plan", action="store_true", help="say what would happen and change nothing")
     models_move.add_argument("--cancel-file", metavar="PATH", help="stop (safely) when this file appears")
     models_move.add_argument("--output", choices=("human", "json", "jsonl"), default="human")
+    from strata_cli import tier_update_cmd
+    tier_update_cmd.add_parser(models_sp)
+    from strata_cli import route_move_cmd
+    route_move_cmd.add_parser(models_sp)
     from strata_cli import drafting_cmd
     drafting_cmd.add_parser(sp)
     from strata_cli import split_cmd
@@ -616,6 +620,12 @@ def _models(a: argparse.Namespace) -> int:
         return _success({"plan": result}, machine=a.output == "json", human=_import_words(result))
     if a.models_command == "move":
         return _models_move(a)
+    if a.models_command == "update":
+        from strata_cli import tier_update_cmd
+        return tier_update_cmd.run(a)
+    if a.models_command == "move-to-main":
+        from strata_cli import route_move_cmd
+        return route_move_cmd.run(a)
     if a.models_command == "remove":
         return _models_remove(a)
     if a.models_command == "reset":
@@ -904,8 +914,29 @@ def _effective(cfg: dict, saved: dict | None, cli: argparse.Namespace | None = N
     return values, origins
 
 
+def _move_saved_q4lite(path: Path, cfg: dict, notes) -> dict:
+    """0.2.34: a Qwen4 tier saved for strata-q4-lite (no package holds it) is moved to the main engine BEFORE anything plans its start
+    (serve.qwen4_kind.move_before_start: the same one-time move as `strata update`, a Load, `strata models move-to-main`, the launch's and
+    server.main's; nothing downloaded; the earlier file kept as .bak).  Every CLI entry point plans through _launch_plan (`strata serve`, `strata
+    runtime start --profile`, profile validate, doctor, bench), and the plan's engine_args refuses an unmoved config: without the move here, such a
+    config could not be started at all from the CLI (X2, Strix: "the one-time move ... did not work", no move run).  The move's lines go to `notes`
+    and, as they happen, to stderr: the conversion takes about two minutes, and `strata serve` in text mode said nothing meanwhile (X3 Strix
+    recheck).  stdout stays the machine output for --output json / jsonl.  A move that does not happen is the SystemExit of move_before_start."""
+    from serve import qwen4_kind
+    if not qwen4_kind.needs_move_before_start(cfg):
+        return cfg
+
+    def say(text: str) -> None:
+        print(text, file=notes)
+        print(text, file=sys.stderr, flush=True)
+    return qwen4_kind.move_before_start(path, cfg, say=say)
+
+
 def _launch_plan(ref: str, cli: argparse.Namespace | None = None) -> tuple[dict, list[str]]:
     path, saved, revision, cfg = _source(ref)
+    moved_notes = io.StringIO()
+    if _move_saved_q4lite(path, cfg, moved_notes) is not cfg:
+        path, saved, revision, cfg = _source(ref)                # the moved config, as written (its own validation again)
     values, origins = _effective(cfg, saved, cli)
     host = values["host"]
     from serve.server import api_key_of, explicit_no_key, key_list
@@ -947,7 +978,7 @@ def _launch_plan(ref: str, cli: argparse.Namespace | None = None) -> tuple[dict,
             "effective": values, "origin": origins, "server_argv": server_args,
             "ready_file": ready_path,
             "engine_exe": cfg["exe"], "engine_argv": _redact_argv(engine_argv),
-            "notes": [line for line in notes.getvalue().splitlines() if line]}
+            "notes": [line for line in (moved_notes.getvalue() + notes.getvalue()).splitlines() if line]}
     return plan, server_args
 
 
@@ -1064,6 +1095,17 @@ def _serve(a: argparse.Namespace) -> int:
         raise
     if a.plan:
         return _success({"plan": plan}, machine=a.output == "json")
+    # (#7418) `serve` starts the server in this process, not through the runtime start that points a run config's paths at the current Control / engine folder
+    # after an update removed the old one: llama-swap and every other `strata serve --profile` start failed with FileNotFoundError until one `strata launch`.
+    from strata_control import cfg_paths
+    notes, problems = cfg_paths.repair([plan["source_config"], *cfg_paths.saved_configs()])
+    if notes and not a.quiet:
+        for note in notes:
+            print(note, file=sys.stderr if a.output == "jsonl" else sys.stdout, flush=True)
+    own = Path(plan["source_config"]).name + ":"
+    for problem in problems:
+        if problem.startswith(own):
+            return _serve_error(a, problem, 6)
     from serve.server import main as server_main
     if os.name not in ("posix", "nt"):
         return _serve_foreground(server_main, args, plan, output=a.output, quiet=a.quiet)
@@ -2173,7 +2215,7 @@ def _components_plan(a: argparse.Namespace) -> int:
 def _components_engine(a: argparse.Namespace) -> int:
     """Which engine package the local component folder offers this PC. Read-only; a missing engine is a notice with a
     non-zero exit (5), never a fetch."""
-    from strata_control import engine_component
+    from strata_control import engine_component, shape_engine
     root = Path(a.components_dir) if a.components_dir else None
     try:
         report = engine_component.status(root, backend=a.backend, full=a.full)
@@ -2194,7 +2236,7 @@ def _components_engine(a: argparse.Namespace) -> int:
     else:
         print(report["notice"], file=sys.stderr)
     for row in report.get("shapes") or []:             # the engines of model shapes, only on a PC that has one (strata_control/shape_engine.py)
-        print(f"engine for {row['shape']}  " + (f"{row['engine']['exe']}  (version {row['engine']['version']})" if row["usable"] else str(row.get("notice"))))
+        print(f"engine for {shape_engine.label(row['shape'])}  " + (f"{row['engine']['exe']}  (version {row['engine']['version']})" if row["usable"] else str(row.get("notice"))))
     notice = engine_component.cached_notice(root)
     if notice:
         print(notice)

@@ -8,7 +8,7 @@
     python tools/settings_register.py --docs      # write docs/SETTINGS.md from the register
 
 What counts as "the engine reads it": the name is the string literal argument of a ``getenv`` call or of one of the engine's env
-helpers (``env_on``, ``env_int``, ``pipe_dbg_env`` ...) in engine/src/, engine/include/, engine/metal/src/ or sycl/src/. Calls that write or remove a
+helpers (``env_on``, ``env_int``, ``pipe_dbg_env``, the architecture switches ``q4_arch_flag`` / ``q4_arch_int`` / ``sub_on`` / ``sub_exact`` ...) in engine/src/, engine/include/, engine/metal/src/ or sycl/src/. Calls that write or remove a
 variable (``_putenv_s``, ``put_env``, ``set_env``, ``unset_env``) are not reads; they are listed as ``engine_sets``.
 
 Automatic fields (rebuilt on every run): backends, reads, parse, code_default, default_state, engine_sets, launch_sets, launch_reads,
@@ -51,7 +51,11 @@ LAUNCH_KINDS = ("launcher-flag", "setup-flag", "engine-flag", "env")
 
 NAME_RE = re.compile(r"STRATA_[A-Z0-9_]+")
 # a call whose first argument is the name literal: getenv, env_on, env_int, pipe_dbg_env, il_env_on, kva_env_flag ...
-CALL_RE = re.compile(r'(\w*(?:getenv|env\w*|\w*_env\w*)\s*\(\s*)"(STRATA_[A-Z0-9_]+)"')
+CALL_RE = re.compile(r'(\w*(?:getenv|env\w*|\w*_env\w*|q4_arch_flag|q4_arch_int|sub_on|sub_exact)\s*\(\s*)"(STRATA_[A-Z0-9_]+)"')
+# q4lite's sub_on(name, exact_name) (q4_arch_switches.hpp) reads both names
+SECOND_RE = re.compile(r'(\bsub_on\s*\(\s*)"STRATA_[A-Z0-9_]+"\s*,\s*"(STRATA_[A-Z0-9_]+)"')
+# the architecture switches (strata/core/q4_arch_switch.hpp, q4lite/q4_arch_switches.hpp): unset follows STRATA_Q4_ARCH (=1 turns them on)
+ARCH_FNS = {"q4_arch_flag", "q4_arch_int", "sub_on", "sub_exact"}
 WRITE_FN_RE = re.compile(r"put|set_env|unset|setenv")
 
 FLAG_FNS = {"env_on", "env_flag", "il_env_on", "kva_env_flag", "env_tri"}
@@ -245,6 +249,11 @@ def _analyze(lines, i, name, fn, col):
     first = lines[i][col:]
     # arguments of a helper that takes a default: env_int("X", 5)
     argm = re.match(r'[^"]*"' + re.escape(name) + r'"\s*,\s*([^),;]+(?:\([^)]*\))?[^),;]*)\)', first)
+    if short in ARCH_FNS:
+        if short == "q4_arch_int":   # q4_arch_int("X", default_val, arch_val[, lossy])
+            m = re.match(r'[^"]*"' + re.escape(name) + r'"\s*,\s*([^,)]+)', first)
+            return "int", None, (_num_clean(m.group(1).strip()) + " (STRATA_Q4_ARCH=1: the arch value)") if m else None
+        return "flag", "off", "unset follows STRATA_Q4_ARCH"
     if short in FLAG_FNS or short in INT_FNS or short in FLOAT_FNS or short == "pipe_dbg_env":
         arg = argm.group(1).strip() if argm else None
         if short == "il_env_on":
@@ -327,7 +336,7 @@ def scan_engine():
         for i, l in enumerate(lines):
             if "STRATA_" not in l:
                 continue
-            for m in CALL_RE.finditer(l):
+            for m in [*CALL_RE.finditer(l), *SECOND_RE.finditer(l)]:
                 fn, name = m.group(1), m.group(2)
                 if states is None:
                     states = _pp_states(lines)
@@ -335,9 +344,15 @@ def scan_engine():
                     sets[name].append({"file": rel, "line": i + 1})
                     continue
                 kind, dstate, dflt = _analyze(lines, i, name, fn, m.start())
+                backend = _backend_of(rel, states[i])[0]
+                # Shared generate.cpp wraps these getenv calls in numeric parsers.
+                # GreenPartition is a stub outside CUDA (green_ctx.hpp).
+                if name in ("STRATA_GREEN_PREFILL_SMS", "STRATA_GREEN_PREFILL_MIN_TOKENS"):
+                    backend, kind, dstate = "cuda", "int", None
+                    dflt = "0" if name == "STRATA_GREEN_PREFILL_SMS" else "512"
                 reads[name].append({
                     "file": rel, "line": i + 1,
-                    "backend": _backend_of(rel, states[i])[0],
+                    "backend": backend,
                     "fn": fn.strip().rstrip("(").strip().split("::")[-1],
                     "parse": kind, "default_state": dstate, "code_default": dflt,
                 })
@@ -577,6 +592,15 @@ def render_page(entries):
     ]
     for e in roll:
         out.append(f"| `{e['name']}` | {_kind(e)} | {_where(e)} | {e.get('since') or '-'} | {_doc_links(e)} |")
+    out += [
+        "",
+        "The K-quant parallel switches (`STRATA_KQP_PARALLEL` and `STRATA_KQP_CUDA` on NVIDIA) are on by default from 0.2.34 for the K-quant GGUF tiers of Qwen4 on an engine package built with the wide windows (its BUILD.json says `verify_max_t` 128 or",
+        "more) and with the engine fix they wait for (its BUILD.json says `kqp_fix` 1 or more; a package without it gets no default). On NVIDIA they are for single chats and several chats at once (at most 32 requests together on a card under 32 GB, 64 from 32 GB) on an RTX 30, RTX 40 or RTX 50 class card (one setting per class in the Control), for the K-quant GGUF tiers only (turning them on yourself for a Compact / Balanced / Ultra tier can stop the engine when parallel chats start, fix planned), and a single chat also gets `--lookup-max-t 12`. Setting any of their",
+        "names yourself, `=0` included, keeps the default out and nothing is added. Switching them off on a wide package is an explicit opt-out: the answers then differ numerically",
+        "from 0.2.33 at 12-row windows. `STRATA_LOOKUP_MAX_T=0` leaves out the lookup windows.",
+        "`STRATA_KQP_R9700` stays a switch you turn on: off by default in 0.2.34 (the release checks on the R9700 did not pass).",
+        "`STRATA_KQP_B70` is on by default on a Windows Intel Arc Pro B70 for the K-quant GGUF tiers, only with an engine package that has the fix (`kqp_fix`).",
+    ]
     ling = [e for e in launch_settings() if e.get("family") == "ling-3.2-air"]
     if ling:
         out += [

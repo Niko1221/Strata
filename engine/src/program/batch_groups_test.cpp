@@ -11,6 +11,7 @@
 //   7. STRATA_PIPE_ADAPT_EVERY=auto: starts at kPipeAdaptStart; a round that moved nearly all it may halves the
 //      interval, one that moved little doubles it, both within kPipeAdaptMin..kPipeAdaptMax.
 #include "strata/program/batch_groups.hpp"
+#include "strata/core/batch_rows.hpp"
 
 #include <cstdio>
 
@@ -32,6 +33,27 @@ bg::Input in(int batch, int stages) {
 
 int main() {
     std::printf("batch_groups_test\n");
+    check(bg::disable_default_self_commit("1", nullptr) && !bg::disable_default_self_commit("1", "1") &&
+          !bg::disable_default_self_commit("1", "0") && !bg::disable_default_self_commit("0", nullptr),
+          "pipeline request respects explicit self-commit");
+    check(bg::mtp_fallback_rows(16, 2, 8, 16) == 16 && bg::mtp_fallback_rows(32, 2, 8, 16) == 16 &&
+          bg::mtp_fallback_rows(4, 1, 8, 16) == 8, "fallback verifier capacity");
+    int rows[16]; int64_t pos[16] = {};
+    for (int i = 0; i < 16; ++i) rows[i] = i;
+    const int fallback = bg::mtp_fallback_rows(16, 2, 8, 16);
+    check(!strata::core::batch_rows_error(rows, 16, pos, 16, fallback, 0, true, 16) &&
+          !strata::core::batch_rows_error(rows + 8, 8, pos, 16, fallback, 8, true, 16),
+          "fallback verifier and handoff accept admissions and the second group");
+    check(bg::wide_batch_rows(true, 8, 4, 16) == 16, "wide DF2: four slots can use all 16 rows");
+    check(bg::wide_batch_rows(false, 8, 4, 16) == 8, "wide native MTP retains its prior reservation");
+    check(bg::wide_batch_rows(true, 8, 4, 8) == 8, "narrow build stays at eight rows");
+    for (int slot = 0; slot < 4; ++slot)
+        check(bg::df2_extra_rows(12, 4, slot, 7, 7, 100, 100, 99) == 3, "T16 DF2: each of four slots gets three proposals");
+    check(bg::df2_extra_rows(12, 4, 0, 7, 1, 100, 100, 99) == 1, "DF2 cannot consume proposals its configured drafter did not make");
+    check(bg::df2_extra_rows(12, 4, 0, 7, 7, 2, 100, 99) == 2, "DF2 respects remaining output");
+    check(bg::df2_extra_rows(12, 4, 0, 7, 7, 100, 1, 99) == 1, "DF2 respects remaining context");
+    check(bg::df2_extra_rows(12, 4, 0, 7, 7, 100, 100, 0) == 0, "DF2 respects explicit cap");
+    check(bg::df2_extra_rows(12, 0, 0, 7, 7, 100, 100, 99) == 0, "DF2 handles no active slots");
     check(bg::auto_groups(0, 4) == 1, "auto: no layer split, one group");
     check(bg::auto_groups(1, 2) == 2 && bg::auto_groups(1, 4) == 2 && bg::auto_groups(1, 3) == 1,
           "auto: two GPUs, 2 groups when the slots divide by 2");
@@ -269,6 +291,48 @@ int main() {
     check(!bg::slot_read_ahead_on("1", "1", nullptr) && !bg::slot_read_ahead_on("1", nullptr, "1") && !bg::slot_read_ahead_on(nullptr, "1", "1") &&
           !bg::slot_read_ahead_on("1", "1", "0") && bg::slot_read_ahead_on("1", "1", "1"),
           "slot read ahead: only with the slot read, the wide read and its own switch");
+
+    // STRATA_DF2_MAX_ACTIVE_SLOTS / STRATA_DF2_BATCH_AUTO (#8956): opt-in batch DFlash2 backoff
+    check(bg::df2_max_active_slots(nullptr, nullptr, true) == 0 &&
+          bg::df2_max_active_slots("", "", true) == 0 &&
+          bg::df2_max_active_slots(nullptr, "0", true) == 0,
+          "df2 backoff: unset defaults stay off");
+    check(bg::df2_max_active_slots(nullptr, "1", true) == bg::kDf2AutoMaxActiveSlots,
+          "df2 backoff: STRATA_DF2_BATCH_AUTO=1 defaults to 4 active slots on native GGUF");
+    check(bg::df2_max_active_slots(nullptr, "1", false) == 0,
+          "df2 backoff: STRATA_DF2_BATCH_AUTO=1 stays off on non-native packs unless explicit threshold set");
+    check(bg::df2_max_active_slots("6", nullptr, false) == 6 &&
+          bg::df2_max_active_slots("4", "1", true) == 4 &&
+          bg::df2_max_active_slots("8", "1", true) == 8,
+          "df2 backoff: explicit STRATA_DF2_MAX_ACTIVE_SLOTS sets threshold");
+    check(bg::df2_max_active_slots("0", "1", true) == 0 &&
+          bg::df2_max_active_slots("-2", "1", true) == 0,
+          "df2 backoff: explicit <=0 disables STRATA_DF2_BATCH_AUTO=1");
+    check(!bg::df2_batch_backoff(16, 0) && !bg::df2_batch_backoff(1, 4) && !bg::df2_batch_backoff(4, 4),
+          "df2 backoff: active <= threshold or disabled keeps DFlash2 active");
+    check(bg::df2_batch_backoff(5, 4) && bg::df2_batch_backoff(16, 4) && bg::df2_batch_backoff(32, 4),
+          "df2 backoff: active > threshold engages backoff");
+    {
+        struct Drafter {
+            int resets = 0;
+            void reset() { ++resets; }
+        } d;
+        bool skipped = false;
+        auto collect = [&](int active) {
+            return bg::df2_collect_taps(bg::df2_batch_backoff(active, 4), skipped, d);
+        };
+        check(collect(2) && !skipped && d.resets == 0, "df2: ordinary windows keep the ring");
+        check(!collect(5) && !collect(5) && skipped && d.resets == 0, "df2: high concurrency skips taps");
+        check(collect(2) && !skipped && d.resets == 1, "df2: 5 to 2 resets stale taps before collecting fresh rows");
+        check(collect(2) && d.resets == 1, "df2: subsequent windows retain fresh taps");
+        skipped = true;   // admitted during backoff
+        check(collect(4) && !skipped && d.resets == 2, "df2: skipped admission recovers at the threshold");
+    }
+    check(bg::df2_canonical_slot_order(true, false, true, 8, 8) &&
+          bg::df2_canonical_slot_order(true, true, false, 4, 64) &&
+          !bg::df2_canonical_slot_order(true, false, true, 16, 8) &&
+          !bg::df2_canonical_slot_order(false, false, true, 4, 8),
+          "df2 backoff: canonical ascending slot order when all active slots fit in one window");
 
     std::printf("%s\n", g_fail == 0 ? "batch_groups_test: all passed" : "batch_groups_test: FAILED");
     return g_fail == 0 ? 0 : 1;

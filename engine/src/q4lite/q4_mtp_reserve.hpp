@@ -21,10 +21,16 @@
 namespace strata::q4lite {
 
 constexpr double kMtpWeightsMib = 203.0 + 254.0;   // the drafter's weights and its experts (printed by "MTP: weights 203 MiB, experts 254 MiB")
+constexpr double kMtpWeightsQ8Mib = 54.0 + 254.0 + 52.0; // Q8_G64 MTP trunk (54 MiB) + experts (254 MiB) + BPE Q4_G64 draft head (52 MiB)
 constexpr double kMtpGraphsMib = 350.0;            // verify-window graphs, forward graphs, prefill workspace at chunk 256 (worst measured card: 335)
 constexpr double kMtpGraphsPerTokenMib = 0.07;     // the same, per chunk token above 256 (measured slope 0.5 MiB per token in all, 0.4323 of it the drafter's scratch)
 constexpr double kMtpSlotMib = 300.0;            // per --parallel slot beyond the first, kept free after the experts (RTX 5090 Ultra, chunk 1024: --parallel 3 needs 1450 - 1600 MiB, --parallel 1 runs with 1000: 225 - 300 per slot)
 constexpr double kMtpMarginMib = 143.0;            // safety margin: the tightest measured card (RTX 3060) ran with 50 MiB to spare at 1150, this keeps about 100 MiB
+
+// STRATA_HALO_Q4 fast form takes a 4096-token prefill chunk (q4_main.cpp, CHUNK4K).  The workspaces it allocates lazily AFTER the experts (halo_q8_quant buffers, the dense_gemm splits, the int8
+// prefill scratch) are not in the measurements above (chunk <= 1024, CUDA): MiB per chunk token above 256, to be added to the reserve through the `lazy_per_token_mib` argument of q4_mtp_plan (0 = the stock plan).
+// REVIEW-STRIX M4; calibrated on the Strix Halo (phaseA-tests/rel0176/gate-strix/RESULTS.md).
+constexpr double kHaloLazyPerTokenMib = 0.5;
 
 // MiB of the drafter's scratch + KV (Q4Mtp::init) for a prefill chunk of `chunk` tokens and a context of `ctx` tokens.
 inline double q4_mtp_arena_mib(int chunk, long long ctx) {
@@ -33,16 +39,89 @@ inline double q4_mtp_arena_mib(int chunk, long long ctx) {
 }
 
 // The VRAM reserve (MiB) a start with the MTP drafter needs: never below the old fixed 1000.
-inline uint64_t q4_mtp_reserve_mib(int chunk, long long ctx, int slots = 1) {
-    const double extra_chunk = std::max(0.0, static_cast<double>(chunk) - 256.0) * kMtpGraphsPerTokenMib;
+inline uint64_t q4_mtp_reserve_mib(int chunk, long long ctx, int slots = 1, double lazy_per_token_mib = 0.0) {
+    const double extra_chunk = std::max(0.0, static_cast<double>(chunk) - 256.0) * (kMtpGraphsPerTokenMib + lazy_per_token_mib);
     const double r = std::ceil(q4_mtp_arena_mib(chunk, ctx) + kMtpWeightsMib + kMtpGraphsMib + extra_chunk + kMtpSlotMib * std::max(0, slots - 1) + kMtpMarginMib);
     return static_cast<uint64_t>(std::max(1000.0, r));
 }
 
-// What must stay on the card besides the experts: the dense trunk and the engine's own buffers (measured on a 4090: 3273 MiB + 0.72 MiB per chunk token, about 350 MiB per extra slot) plus the reserve.
-inline uint64_t q4_mtp_resident_mib(int chunk, long long ctx, int slots) {
-    return static_cast<uint64_t>(3300.0 + 0.72 * chunk + 350.0 * std::max(0, slots - 1)) + q4_mtp_reserve_mib(chunk, ctx, slots);
+// Blackwell Q8_G64 MTP reserve (replaces 203 MiB FP32 trunk with 54 MiB Q8_G64 -> saves 149 MiB!).
+inline uint64_t q4_mtp_reserve_mib_bw(int chunk, long long ctx, int slots, bool q8_trunk) {
+    if (!q8_trunk) return q4_mtp_reserve_mib(chunk, ctx, slots);
+    const double extra_chunk = std::max(0.0, static_cast<double>(chunk) - 256.0) * kMtpGraphsPerTokenMib;
+    const double r = std::ceil(q4_mtp_arena_mib(chunk, ctx) + kMtpWeightsQ8Mib + kMtpGraphsMib + extra_chunk + kMtpSlotMib * std::max(0, slots - 1) + kMtpMarginMib);
+    return static_cast<uint64_t>(std::max(850.0, r));
 }
+
+// NVIDIA DFlash2 reserve: DF2P pack blob (~387 MiB for bf16-selector q4_0 pack, ~213 MiB for selq4 pack) +
+// 5-layer 2K KV rings (10 MiB) + block/head scratch (~22 MiB) + BwGpuSuffixIndex (4 MiB) + upload tile staging (12 MiB)
+// + 5 block-input tap rows per prefill chunk token (5 * 2048 * 4 B = 0.04 MiB/tok), plus verify-window graphs and margin.
+constexpr uint64_t kDflash2DefaultPackMib = 390;
+constexpr double kDflash2ScratchMib = 48.0;
+constexpr double kDflash2TapPerTokenMib = 0.04;
+
+// Additional VRAM (MiB) needed by Q4Dflash2 + Q4Dflash2Runner on top of an already-sized MTP reserve (which already holds graphs and margin).
+inline uint64_t q4_dflash2_extra_mib(int chunk, uint64_t pack_mib = kDflash2DefaultPackMib) {
+    const double c = static_cast<double>(std::max(chunk, 16));
+    const double p = static_cast<double>(std::max<uint64_t>(pack_mib, 64));
+    return static_cast<uint64_t>(std::ceil(p + kDflash2ScratchMib + kDflash2TapPerTokenMib * c));
+}
+
+inline uint64_t q4_dflash2_reserve_mib(int chunk, int slots = 1, uint64_t pack_mib = kDflash2DefaultPackMib, double lazy_per_token_mib = 0.0) {
+    const double c = static_cast<double>(std::max(chunk, 16));
+    const double p = static_cast<double>(std::max<uint64_t>(pack_mib, 64));
+    const double extra_chunk = std::max(0.0, c - 256.0) * (kMtpGraphsPerTokenMib + lazy_per_token_mib);
+    const double r = std::ceil(p + kDflash2ScratchMib + kDflash2TapPerTokenMib * c + kMtpGraphsMib + extra_chunk + kMtpSlotMib * std::max(0, slots - 1) + kMtpMarginMib);
+    return static_cast<uint64_t>(std::max(720.0, r));
+}
+
+inline uint64_t q4_dflash2_resident_mib(int chunk, int slots = 1, uint64_t pack_mib = kDflash2DefaultPackMib, double lazy_per_token_mib = 0.0) {
+    return static_cast<uint64_t>(3300.0 + 0.72 * chunk + 350.0 * std::max(0, slots - 1)) + q4_dflash2_reserve_mib(chunk, slots, pack_mib, lazy_per_token_mib);
+}
+
+struct Q4Dflash2Plan {
+    int chunk = 256;
+    uint64_t reserve_mib = 720;
+    bool drop_df2 = false;
+    std::vector<std::string> notes;
+};
+
+inline Q4Dflash2Plan q4_dflash2_plan(uint64_t free_mib, uint64_t model_mib, int chunk, bool chunk_explicit, uint64_t user_reserve_mib,
+                                     uint64_t pack_mib = kDflash2DefaultPackMib, double lazy_per_token_mib = 0.0) {
+    Q4Dflash2Plan p;
+    p.chunk = chunk;
+    auto line = [&](const std::string& s) { p.notes.push_back(s); };
+    if (!chunk_explicit && p.chunk > 256 && free_mib > 0 && free_mib < model_mib + 1500) {
+        line("prefill chunk " + std::to_string(p.chunk) + " -> 256 (the model does not fit the card's " + std::to_string(free_mib) + " MiB free memory: a bigger chunk would cost experts on the card)");
+        p.chunk = 256;
+    }
+    auto fits = [&](int c) { return free_mib == 0 || q4_dflash2_resident_mib(c, 1, pack_mib, lazy_per_token_mib) <= free_mib; };
+    if (!fits(p.chunk) && !chunk_explicit) {
+        int c = p.chunk;
+        while (c > 256 && !fits(c)) c /= 2;
+        if (c < p.chunk) { line("prefill chunk " + std::to_string(p.chunk) + " -> " + std::to_string(c) + " (the card's " + std::to_string(free_mib) + " MiB free memory is short for the DFlash2 drafter)"); p.chunk = c; }
+    }
+    if (!fits(p.chunk)) {
+        line("DFlash2 drafter off (the card's " + std::to_string(free_mib) + " MiB free memory cannot hold it beside the trunk at chunk " + std::to_string(p.chunk) + ")");
+        p.drop_df2 = true;
+        return p;
+    }
+    p.reserve_mib = std::max<uint64_t>(user_reserve_mib, q4_dflash2_reserve_mib(p.chunk, 1, pack_mib, lazy_per_token_mib));
+    if (p.reserve_mib > user_reserve_mib)
+        line("VRAM reserve " + std::to_string(user_reserve_mib) + " -> " + std::to_string(p.reserve_mib) + " MiB for the DFlash2 drafter (prefill chunk " + std::to_string(p.chunk) + ", pack " + std::to_string(pack_mib) + " MiB)");
+    return p;
+}
+
+// What must stay on the card besides the experts: the dense trunk and the engine's own buffers (measured on a 4090: 3273 MiB + 0.72 MiB per chunk token, about 350 MiB per extra slot) plus the reserve.
+inline uint64_t q4_mtp_resident_mib(int chunk, long long ctx, int slots, double lazy_per_token_mib = 0.0) {
+    return static_cast<uint64_t>(3300.0 + 0.72 * chunk + 350.0 * std::max(0, slots - 1)) + q4_mtp_reserve_mib(chunk, ctx, slots, lazy_per_token_mib);
+}
+
+// STRATA_RDNA23's staged prefill experts (q4_engine.cu ensure_pf_stage): a VRAM stage buffer of `stage_mib` (STRATA_RDNA23_PF_STAGE_MB, default 160, at least 32) and the
+// per-expert slab pointers (40 layers x 256 experts x 8 B: under 1 MiB), taken on the first prompt chunk of 16+ tokens, AFTER the experts took the card down to the reserve.
+// Not one of the things the reserve above was measured for, so it comes on top of it: without it a 128K int8-KV start with the drafter kept only the 128 MiB stage
+// headroom for KV growth and the prompt workspace.
+inline uint64_t q4_rdna23_stage_reserve_mib(int stage_mib) { return static_cast<uint64_t>(std::max(32, stage_mib)) + 1; }
 
 struct Q4MtpPlan {
     int chunk = 256;
@@ -56,7 +135,7 @@ struct Q4MtpPlan {
 // user_reserve_mib: the --vram-reserve in effect (a larger value wins).
 // slots_small_chunk: the tier decodes slower with the drafter, --parallel slots and a chunk above 256 (measured on the Ultra tier, RTX 5090, 100 % of the experts on the card, --parallel 3: decode 193 tok/s
 // at chunk 512 and 1024, 231 at chunk 256 and with one slot at any chunk; Compact and Balanced do not show it).
-inline Q4MtpPlan q4_mtp_plan(uint64_t free_mib, uint64_t model_mib, int chunk, bool chunk_explicit, long long ctx, int slots, uint64_t user_reserve_mib, bool slots_small_chunk = false) {
+inline Q4MtpPlan q4_mtp_plan(uint64_t free_mib, uint64_t model_mib, int chunk, bool chunk_explicit, long long ctx, int slots, uint64_t user_reserve_mib, bool slots_small_chunk = false, double lazy_per_token_mib = 0.0) {
     Q4MtpPlan p;
     p.chunk = chunk;
     p.slots = std::max(1, slots);
@@ -71,7 +150,7 @@ inline Q4MtpPlan q4_mtp_plan(uint64_t free_mib, uint64_t model_mib, int chunk, b
         line("prefill chunk " + std::to_string(p.chunk) + " -> 256 (the model does not fit the card's " + std::to_string(free_mib) + " MiB free memory: a bigger chunk would cost experts on the card)");
         p.chunk = 256;
     }
-    auto fits = [&](int c, int s) { return free_mib == 0 || q4_mtp_resident_mib(c, ctx, s) <= free_mib; };
+    auto fits = [&](int c, int s) { return free_mib == 0 || q4_mtp_resident_mib(c, ctx, s, lazy_per_token_mib) <= free_mib; };
     if (!fits(p.chunk, p.slots)) {   // 1. fewer slots
         int s = p.slots;
         while (s > 1 && !fits(p.chunk, s)) --s;
@@ -87,7 +166,7 @@ inline Q4MtpPlan q4_mtp_plan(uint64_t free_mib, uint64_t model_mib, int chunk, b
         p.drop_mtp = true;
         return p;
     }
-    p.reserve_mib = std::max<uint64_t>(user_reserve_mib, q4_mtp_reserve_mib(p.chunk, ctx, p.slots));
+    p.reserve_mib = std::max<uint64_t>(user_reserve_mib, q4_mtp_reserve_mib(p.chunk, ctx, p.slots, lazy_per_token_mib));
     if (p.reserve_mib > user_reserve_mib)
         line("VRAM reserve " + std::to_string(user_reserve_mib) + " -> " + std::to_string(p.reserve_mib) + " MiB for the MTP drafter (prefill chunk " + std::to_string(p.chunk) + ", context " + std::to_string(ctx) + ", " +
              std::to_string(p.slots) + " slot" + (p.slots > 1 ? "s" : "") + ")");

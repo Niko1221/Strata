@@ -67,13 +67,14 @@ async function list(path) {try{return await readdir(path);}catch{return [];}}
 /** A server's remote-console chip (ASPEED), a virtual display or a framebuffer is not a graphics card: no maker we know and no memory of its own. */
 export function isComputeAdapter(vendor,vramBytes) { return vendor!=='unknown'||vramBytes>0; }
 /**
- * The temperature of an amdgpu card from its hwmon inputs [{label, milli}]: the edge sensor (what nvtop and rocm-smi show), else the
- * junction, else the first one that has a plausible value. Cards such as the Instinct line have no edge sensor. 0 is no reading.
+ * The temperature of an amdgpu card from its hwmon inputs [{label, milli}]: the junction (hotspot) sensor, which is the one that throttles the card and the one
+ * the vendor tools quote as the temperature that matters (#7198), else the edge sensor, else the first one that has a plausible value. Cards such as the
+ * Instinct line have no edge sensor. 0 is no reading.
  */
 export function pickGpuTemperature(inputs) {
   const ok=inputs.filter(i=>i.milli!==null&&i.milli>0&&i.milli<=150000);
   const first=re=>ok.find(i=>re.test(i.label??''));
-  const chosen=first(/edge|^gpu/i)??ok.find(i=>!i.label)??first(/junction|hotspot/i)??ok.find(i=>!/mem/i.test(i.label??''));
+  const chosen=first(/junction|hotspot/i)??first(/edge|^gpu/i)??ok.find(i=>!i.label)??ok.find(i=>!/mem/i.test(i.label??''));
   return chosen?chosen.milli/1000:null;
 }
 export async function detectDrmGpus() {
@@ -92,7 +93,7 @@ export async function detectDrmGpus() {
   return result;
 }
 /** `transfer: false` skips the PCIe throughput sample (a second nvidia-smi); it only means something while a model runs. */
-export async function readGpuTelemetry(gpus, { transfer: wantTransfer = true, windowsPoll = true, run = probe } = {}) {
+export async function readGpuTelemetry(gpus, { transfer: wantTransfer = true, windowsPoll = true, run = probe, windowsRead = windowsGpuReading } = {}) {
   const now=new Date().toISOString();
   const hasNvidia=gpus.some(g=>g.vendor==='nvidia');
   let raw=hasNvidia?await run('nvidia-smi',['--query-gpu=uuid,temperature.gpu,utilization.gpu,memory.used,power.draw,power.limit,pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,fan.speed,clocks.current.graphics','--format=csv,noheader,nounits'],2000):'';
@@ -100,12 +101,20 @@ export async function readGpuTelemetry(gpus, { transfer: wantTransfer = true, wi
   if(hasNvidia&&!raw)raw=await run('nvidia-smi',['--query-gpu=uuid,temperature.gpu,utilization.gpu,memory.used','--format=csv,noheader,nounits'],2000);
   const nvidia=new Map(parseNvidiaReadings(raw).map(r=>[r.id,r]));
   const transfer=hasNvidia&&wantTransfer?parsePcieThroughput(await run('nvidia-smi',['dmon','-s','t','-c','1'],1500)):new Map();
+  const primaryLuids = new Set(gpus.map(gpu => gpu.luid));
+  const sampledLuids = new Set();
   return Promise.all(gpus.map(async gpu=>{
     let reading=nvidia.get(gpu.id)??{id:gpu.id??`${gpu.vendor}:${gpu.index}`,temperatureC:null,utilizationPct:null,memoryUsedGb:null,powerW:null,powerLimitW:null,pcieGen:null,pcieGenMax:null,pcieWidth:null,pcieRxMbs:null};
     if(gpu.vendor==='nvidia')reading={...reading,pcieRxMbs:transfer.get(gpu.sensorIndex??gpu.index)??null};
     if(gpu.luid&&!nvidia.has(gpu.id)&&windowsPoll) {
-      const counters=windowsGpuReading(gpu.luid);
-      if(counters)reading={...reading,utilizationPct:counters.utilizationPct,memoryUsedGb:round(counters.memoryUsedGb,2),temperatureC:counters.temperatureC??null};
+      for (const luid of [gpu.luid, ...(gpu.alternateLuids ?? [])]) {
+        if (sampledLuids.has(luid) || (luid !== gpu.luid && primaryLuids.has(luid))) continue;
+        const counters = windowsRead(luid);
+        if (!counters) continue;
+        sampledLuids.add(luid);
+        reading={...reading,utilizationPct:counters.utilizationPct,memoryUsedGb:round(counters.memoryUsedGb,2),temperatureC:counters.temperatureC??null};
+        break;
+      }
     }
     if(gpu.sensorPath&&!nvidia.has(gpu.id)) {
       let temperature=null,power=null,powerLimit=null,fanPwm=null,clockHz=null;

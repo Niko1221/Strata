@@ -14,6 +14,7 @@
 // STRATA_COPY_ENGINE=0 (default: on for a Battlemage card, which is where it was measured; =1 forces it on any Level Zero
 // device, =0 off).  Same bytes, same kernels: the tokens do not change.
 #pragma once
+#include <cstddef>
 #include <sycl/sycl.hpp>
 
 namespace strata {
@@ -24,4 +25,15 @@ sycl::queue* make_copy_engine_queue(const char* what);
 bool copy_engine_active();
 /// true for the queue make_copy_engine_queue() returned: it runs copies and barriers only, no kernel (not even queue::fill)
 bool is_copy_engine_queue(const sycl::queue* q);
+
+/// #6162: Direct Level Zero immediate-command-list DMA bypassing sycl9.dll / ur_adapter_level_zero.dll on Windows
+/// (where queue::memcpy under SYCL_UR_USE_LEVEL_ZERO_V2=0 leaks ~1.4 KiB of host heap per expert copy).
+/// Default ON on Windows (`STRATA_WIN_L0_DIRECT_COPY=0` disables), opt-in (`STRATA_WIN_L0_DIRECT_COPY=1`) on Linux.
+bool direct_l0_copy_init(const char* what);
+bool direct_l0_copy_active();
+bool direct_l0_memcpy(void* dst, const void* src, size_t bytes);
+bool direct_l0_sync();
+
+/// #3607: True when `ptr` lies inside a PinnedArena range imported via `prepare_for_device_copy` (`STRATA_ARENA_COPY_REGISTER=1`).
+bool sycl_arena_copy_registered(const void* ptr);
 }  // namespace strata

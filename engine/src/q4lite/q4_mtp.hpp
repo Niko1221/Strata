@@ -24,6 +24,9 @@
 #include <string>
 #include <vector>
 
+namespace strata::spec { class SuffixDrafter; }
+namespace strata::q4lite::gpu { struct BwTree16Dev; }
+
 namespace strata::q4lite {
 
 struct SpecStats {
@@ -68,10 +71,18 @@ public:
     bool spec_init(int K, std::string& err);
     bool spec_prime(int pn, int d1, int* drafts, std::string& err);
     bool spec_enqueue_wait(const Q4Engine::SpecDev& sd, int N, int* rep, std::string& err);
+    // R9700 GPU-resident tree round: gathers winning tree path residuals & tokens from `tr`, refreshes MTP KV,
+    // and chains K-1 draft steps on stream `st` (0 host syncs, HIP-Graph capturable).
+    bool record_tree_round_dev(const Q4Engine::SpecDev& sd, const gpu::BwTree16Dev& tr, int N, cudaStream_t st, std::string& err);
+    const int*   d_drafts() const;
+    const int*   d_drafts_alt() const;
+    const float* d_draft_conf() const;
+    const int*   d_fork0_cont() const;
     void set_graphs(bool on);
     bool load_screen(const Q4File& target, std::string& err);   // draft over the 65536 token ids of the target file's Section 2 screen head (S4_K)
     bool set_tail(int T, std::string& err);   // --mtp-tail T (0..8, 0 = off): windows wider than T refresh only the last T kept rows in the drafter (one pass of T rows)
     void set_head_rows(int n);          // draft over the first n token ids only (0 = all): cheaper lm_head, the target still verifies every token
+    void set_need_conf(bool on);        // when false (default unless --mtp-conf > 0), skip top1_prob softmax so lossless bit-plane lm_head can run!
 
     uint64_t bytes() const;             // device bytes held (weights, experts, scratch, KV)
     std::string report() const;
@@ -100,7 +111,13 @@ struct SpecSampling {
     int pen_last_n = 64, pen_from = -1;
     bool has_penalty() const { return pen_repeat != 1.0f || pen_freq != 0.0f || pen_present != 0.0f; }
 };
-bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, const SpecSampling& sp, std::vector<int>& out, SpecStats& st, std::string& err);
+bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, const SpecSampling& sp, std::vector<int>& out, SpecStats& st, std::string& err, bool force_host = false);
+
+// Host-side lossless rejection sampling of point-mass greedy drafts win[1..N-1] against N x V window logits win_lg.
+void spec_accept_sampled_host(const float* win_lg, int N, int V, const int* win, const SpecSampling& sp,
+                              const std::vector<int>& seq, std::mt19937_64& rng,
+                              std::vector<float>& copy, std::vector<int>& scratch, std::vector<int>& hist,
+                              int& keep_out, int& next_tok_out);
 
 
 // The cycle as an object (CLI loops and --serve).  One per engine + drafter.  The caller prefills with Q4Engine::forward chunk by chunk and calls chunk() after each non-last chunk
@@ -112,6 +129,7 @@ class SpecDecoder {
 public:
     enum class DecodeEnd { Done, Stopped, Cancel, NeedPlain };
     SpecDecoder(Q4Engine& e, Q4Mtp& m, int K);
+    ~SpecDecoder();
     bool force_host = false;               // the host-accept cycle even for greedy requests (tests)
     void reset();                          // the engine was reset: the drafter starts empty
     void resume_at(int start);             // a request resumes at position `start` of the resident state: keeps the drafter when it covers exactly that, else resets it
@@ -134,6 +152,10 @@ private:
     int mtp_pos_ = 0;
     LookupCfg lk_;
     std::unique_ptr<HostDrafter> hd_;
+    std::unique_ptr<strata::spec::SuffixDrafter> halo_pld_;   // STRATA_HALO_Q4: 0-ms Zen 5 PLD suffix graft (N <= 16)
 };
+
+// the Q4_G64 draft-head GEMV (Q8_1 activations) against the float-activation kernel and a host reference; random weights, no file (--mtp-q4-selftest)
+bool mtp_q4_selftest(int device, std::string& report);
 
 }  // namespace strata::q4lite

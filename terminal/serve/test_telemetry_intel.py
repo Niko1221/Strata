@@ -428,5 +428,68 @@ class GpuReaderFallback(unittest.TestCase):
             self.assertIsInstance(telemetry.gpu_reader(0), telemetry._Nvml)
 
 
+class MultiCardStatAndWindowsUmaTests(unittest.TestCase):
+    """Cross-platform checks for #3117 (per-PCI gpustat cards entry) and #4712 (Windows UMA SharedSystemMemory)."""
+
+    def test_intel_stat_indexes_per_pci_cards_entry(self):
+        with tempfile.TemporaryDirectory() as d:
+            stat = Path(d) / "gpustat.json"
+            doc = {
+                "ts": time.time(),
+                "pci": "0000:0d:00.0",
+                "vram_total_mb": 32768,
+                "vram_used_mb": 100,
+                "cards": {
+                    "0000:0d:00.0": {"pci": "0000:0d:00.0", "vram_total_mb": 32768, "vram_used_mb": 100},
+                    "0000:11:00.0": {"pci": "0000:11:00.0", "vram_total_mb": 16384, "vram_used_mb": 200},
+                },
+            }
+            stat.write_text(json.dumps(doc), encoding="utf-8")
+            r0 = telemetry._Intel.__new__(telemetry._Intel)
+            r0._stat_path = str(stat)
+            r0.pci = "0000:0d:00.0"
+            r1 = telemetry._Intel.__new__(telemetry._Intel)
+            r1._stat_path = str(stat)
+            r1.pci = "0000:11:00.0"
+            r2 = telemetry._Intel.__new__(telemetry._Intel)
+            r2._stat_path = str(stat)
+            r2.pci = "0000:99:00.0"
+            self.assertEqual(r0._stat()["vram_total_mb"], 32768)
+            self.assertEqual(r1._stat()["vram_total_mb"], 16384)
+            self.assertIsNone(r2._stat())
+
+    def test_intel_win_classifies_discrete_and_uma_shared_system_memory(self):
+        # Discrete Arc Pro B70: DedicatedVideoMemory >= 4 GiB, unified == False
+        self.assertEqual(
+            telemetry._IntelWin._classify_adapter(0x8086, 0xE223, 0, "Intel(R) Arc(TM) Pro B70", 32 << 30, 16 << 30),
+            (32 << 30, False),
+        )
+        # Integrated Arc B390 / Lunar Lake 140V: DedicatedVideoMemory == 0, SharedSystemMemory >= 2 GiB, unified == True
+        self.assertEqual(
+            telemetry._IntelWin._classify_adapter(0x8086, 0xB082, 0, "Intel(R) Arc(TM) B390 GPU", 0, 28 << 30),
+            (28 << 30, True),
+        )
+        self.assertEqual(
+            telemetry._IntelWin._classify_adapter(0x8086, 0x64A0, 0, "Intel(R) Arc(TM) 140V GPU", 128 << 20, 16 << 30),
+            (16 << 30, True),
+        )
+        # Software / non-Arc UHD adapter is rejected
+        self.assertIsNone(telemetry._IntelWin._classify_adapter(0x8086, 0x3E92, 0, "Intel(R) UHD Graphics 630", 0, 16 << 30))
+        self.assertIsNone(telemetry._IntelWin._classify_adapter(0x8086, 0xB082, 2, "Software Adapter", 0, 16 << 30))
+
+    def test_intel_win_read_reports_shared_system_memory_and_unified_flag(self):
+        fake_cards = [("Intel(R) Arc(TM) B390 GPU", 28 << 30, (101, 0), 6 << 30, True)]
+        with mock.patch.object(telemetry.os, "name", "nt"), \
+             mock.patch.object(telemetry.sys, "platform", "win32"), \
+             mock.patch.object(telemetry._IntelWin, "_query_cards", return_value=fake_cards):
+            r = telemetry._IntelWin(0)
+            self.assertTrue(r.ok())
+            self.assertTrue(r.unified)
+            out = r.read()
+        self.assertEqual(out["mem_total"], 28 << 30)
+        self.assertEqual(out["mem_used"], 6 << 30)
+        self.assertTrue(out["unified"])
+
+
 if __name__ == "__main__":
     unittest.main()

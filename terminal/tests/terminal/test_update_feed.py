@@ -182,12 +182,81 @@ class Selection(unittest.TestCase):
     def test_an_update_keeps_the_cuda_build_that_runs_here(self):                       # #3835
         both = [entry(variant="cuda12", driver="575.51", archs=("sm_60", "sm_61", "sm_86", "compute_89")), entry(variant="cuda13")]
         two_cards = {"cuda_archs": ["sm_61", "sm_86"], "nvidia_driver": "615.71"}
-        self.assertEqual(self.pick(both, **two_cards)[0].variant, "cuda13")             # nothing installed: as before
+        picked, said = self.pick(both, **two_cards)
+        self.assertEqual(picked.variant, "cuda12")                                     # nothing installed and no card named for the model: the build with code for EVERY card (#8520; it was cuda13, which cannot start on the sm_61 card)
+        self.assertTrue(any("no code for sm_61" in r for r in said), said)
         kept, reasons = self.pick(both, installed_variant="cuda12", **two_cards)
         self.assertEqual(kept.variant, "cuda12")
         self.assertTrue(any("is kept" in r for r in reasons))
         only13 = [entry(variant="cuda13")]
         self.assertEqual(self.pick(only13, installed_variant="cuda12")[0].variant, "cuda13")   # the feed has no 12: the best fit
+
+    def test_a_pc_with_a_v100_and_an_rtx_3070_gets_the_build_that_runs_on_both(self):             # #8520, #8209
+        feed = [entry(variant="cuda12", driver="575.51", archs=("sm_60", "sm_61", "sm_70", "sm_86", "compute_89")), entry(variant="cuda13", archs=("sm_75", "sm_80", "sm_86", "sm_120"))]
+        two = {"cuda_archs": ["sm_70", "sm_86"], "nvidia_driver": "580.196"}
+        picked, said = self.pick(feed, **two)
+        self.assertEqual(picked.variant, "cuda12")
+        self.assertTrue(any("cuda13 build has no code for sm_70" in r for r in said), said)
+        # the V100 alone, and the other order of the feed: the same
+        self.assertEqual(self.pick(feed, cuda_archs=["sm_70"], nvidia_driver="580.196")[0].variant, "cuda12")
+        self.assertEqual(self.pick(list(reversed(feed)), **two)[0].variant, "cuda12")
+        # the card that CUDA 13 does hold: as before, CUDA 13 (the newer driver's build)
+        self.assertEqual(self.pick(feed, cuda_archs=["sm_86"], nvidia_driver="580.196")[0].variant, "cuda13")
+        self.assertEqual(self.pick(feed, cuda_archs=["sm_86", "sm_120"], nvidia_driver="580.196")[0].variant, "cuda13")
+        # no card list: nothing is judged, as before
+        self.assertEqual(self.pick(feed, cuda_archs=[], nvidia_driver="580.196")[0].variant, "cuda13")
+        # a newer version still wins over a build that covers more cards
+        newer = [entry("0.1.47", variant="cuda13", archs=("sm_75", "sm_86", "sm_120")), *[dict(f, version="0.1.46") for f in feed[:1]]]
+        self.assertEqual(self.pick(newer, **two)[0].version, "0.1.47")
+        # when neither build holds code for every card, the choice is the one it was: the newer driver's build, which holds more of the cards
+        neither = [entry(variant="cuda12", driver="575.51", archs=("sm_60", "sm_61", "sm_86")), entry(variant="cuda13")]
+        self.assertEqual(self.pick(neither, cuda_archs=["sm_61", "sm_75", "sm_86"], nvidia_driver="580.196")[0].variant, "cuda13")
+
+    def test_the_cards_that_run_the_model_decide_when_they_are_known(self):                   # #8520: the rule of the owner (2026-12-07)
+        cuda12 = entry(variant="cuda12", driver="575.51", archs=("sm_60", "sm_61", "sm_70", "sm_86", "sm_120", "compute_89"))
+        cuda13 = entry(variant="cuda13", archs=("sm_75", "sm_80", "sm_86", "sm_120"))
+        feed = [cuda12, cuda13]
+        pc = {"nvidia_driver": "590.10"}                                   # a V100 (card 0) and a Blackwell card (card 1)
+        # the model's cards are not known: every card counts, so the build with code for all of them
+        self.assertEqual(self.pick(feed, cuda_archs=["sm_70", "sm_120"], **pc)[0].variant, "cuda12")
+        # the model runs on the Blackwell card and the V100 sits idle: CUDA 13
+        picked, said = self.pick(feed, cuda_archs=["sm_120"], cuda_devices=[1], **pc)
+        self.assertEqual(picked.variant, "cuda13")
+        self.assertFalse(any("no code for" in r for r in said), said)
+        # the model runs on the V100, alone or in a layer split with the Blackwell card: CUDA 12
+        self.assertEqual(self.pick(feed, cuda_archs=["sm_70"], cuda_devices=[0], **pc)[0].variant, "cuda12")
+        split, said = self.pick(feed, cuda_archs=["sm_70", "sm_120"], cuda_devices=[0, 1], **pc)
+        self.assertEqual(split.variant, "cuda12")
+        self.assertTrue(any("no code for sm_70" in r and "the model runs on" in r for r in said), said)
+
+    def test_the_cards_come_from_the_installed_models_run_config(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from strata_control import engine_component as ec, updater
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / "strata-model.json"
+            cfg.write_text(json.dumps({"gpu": [1]}), encoding="utf-8")
+            patches = (mock.patch.object(ec, "detect_backend", lambda environ=None: ("cuda", "test")), mock.patch.object(ec, "gpu_makes_present", return_value={"cuda"}),
+                       mock.patch.object(ec, "runtime_version", return_value=None), mock.patch.object(ec, "nvidia_driver_version", return_value="590.10"),
+                       mock.patch.object(ec, "cuda_archs_present", return_value=["sm_70", "sm_120"]))
+            for p in patches:
+                p.start()
+                self.addCleanup(p.stop)
+            with mock.patch.object(updater, "discover_run_config", return_value=cfg):
+                hw = updater.detect_hardware({})
+                self.assertEqual((hw["cuda_archs"], hw["cuda_devices"]), (["sm_120"], [1]))
+                cfg.write_text(json.dumps({"gpu": [0, 1]}), encoding="utf-8")
+                self.assertEqual(updater.detect_hardware({})["cuda_archs"], ["sm_70", "sm_120"])
+                cfg.write_text(json.dumps({"model_name": "x"}), encoding="utf-8")                  # names no card: every card counts
+                hw = updater.detect_hardware({})
+                self.assertEqual(hw["cuda_archs"], ["sm_70", "sm_120"])
+                self.assertNotIn("cuda_devices", hw)
+            with mock.patch.object(updater, "discover_run_config", return_value=None):             # no model installed yet: every card counts
+                self.assertEqual(updater.detect_hardware({})["cuda_archs"], ["sm_70", "sm_120"])
+            with mock.patch.object(ec, "cuda_archs_present", return_value=["sm_86"]), mock.patch.object(updater, "discover_run_config", side_effect=AssertionError("one card: nothing to narrow")):
+                self.assertEqual(updater.detect_hardware({})["cuda_archs"], ["sm_86"])
 
     def test_the_kept_cuda_12_build_moves_to_13_once_every_card_has_code_in_it(self):
         # the first install got CUDA 12 (an old driver); the driver is new now and CUDA 13 holds code for every card of this PC: the update gives it

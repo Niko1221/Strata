@@ -5,6 +5,8 @@
 
 # CUDA: runtime library, architectures (enable_language), the architecture checks, the gpu target variables
 macro(strata_cuda_toolchain)
+  # the RTX 30 (sm_86) code of the shared sources is fenced by #ifdef STRATA_RTX30_CUDA: only this (NVIDIA) toolchain defines it, so HIP, SYCL and Metal builds preprocess to the text they had before
+  add_compile_definitions(STRATA_RTX30_CUDA=1)
   # #585: CMake links CUDA code with the STATIC runtime (cudart_static.lib) by default, while the targets below
   # (strata, strata-inkling, strata-hy4, tests) also link CUDA::cudart (cudart.lib, the DLL import library).
   # On MSVC this produces LNK2005 / LNK1169 duplicate cudart symbols across both CUDA 12.x and CUDA 13.x builds
@@ -26,6 +28,7 @@ macro(strata_cuda_toolchain)
   # be brought in explicitly for the host-side tests that call cudaMalloc themselves.
   find_package(CUDAToolkit REQUIRED)
   option(STRATA_EXPERIMENTAL_SM60 "community build for GPUs below compute capability 7.5: Pascal sm_60, Volta sm_70 (#236)" OFF)
+  option(STRATA_BW_Q4_BUILD "opt-in Blackwell sm_120a-real build additions for STRATA_BW_Q4=1 (default OFF)" OFF)
   if(_strata_cuda_arch_defaulted)
     # a recommendation, not a refusal: the release engine is built for 75;86;89;120, a hand build names its card
     message(WARNING "Strata: CMAKE_CUDA_ARCHITECTURES was not set, so this build is for ${CMAKE_CUDA_ARCHITECTURES} only (sm_120 = RTX 50). For another "
@@ -77,6 +80,10 @@ macro(strata_cuda_toolchain)
     # every target sees it: the Pascal / Volta code paths (the Volta prompt attention, PR #600) are compiled into this
     # build only, so the ready-made engine (sm_75+) keeps exactly the code it had
     add_compile_definitions(STRATA_EXPERIMENTAL_SM60=1)
+  endif()
+  if(STRATA_BW_Q4_BUILD)
+    add_compile_definitions(STRATA_BW_Q4_BUILD=1)
+    message(STATUS "Strata: STRATA_BW_Q4_BUILD=ON (Blackwell sm_120a-real build additions enabled)")
   endif()
   message(STATUS "Strata: CUDA enabled, arch ${CMAKE_CUDA_ARCHITECTURES}")
   set(_strata_gpu_runtime_target CUDA::cudart)
@@ -136,6 +143,10 @@ macro(strata_cuda_pf_own)
                 src/prefill/moe_fused_iq_q36.cu src/prefill/mmq_absent.cpp)
     target_include_directories(strata_pf_own PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_compile_options(strata_pf_own PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda -use_fast_math>)
+    option(STRATA_CUDA_IQ_CUR_SLOT "Use the sm_120 IQ prefill ring on sm_80 through sm_119" OFF)
+    if(STRATA_CUDA_IQ_CUR_SLOT)
+      target_compile_definitions(strata_pf_own PRIVATE STRATA_CUDA_IQ_CUR_SLOT=1)
+    endif()
     if(MSVC)
       target_compile_options(strata_pf_own PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/bigobj>)
     endif()
@@ -196,6 +207,10 @@ macro(strata_cuda_prompt_tests)
       target_link_libraries(prefill_fused_iq_test PRIVATE ${_strata_pf_tests_lib} ggml-base ${_strata_gpu_runtime_target})
       add_test(NAME prefill_fused_iq_test COMMAND prefill_fused_iq_test)
       set_tests_properties(prefill_fused_iq_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+      if(STRATA_GEOMETRY STREQUAL "q4_lite" AND NOT STRATA_GEOMETRY_FILE)
+        add_test(NAME prefill_fused_iq_down COMMAND prefill_fused_iq_test "--only=IQ down" --no-timing)
+        set_tests_properties(prefill_fused_iq_down PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+      endif()
       # one prompt layer of experts timed on every path the engine can take (MMQ where it is built, the dequantize + FP16 GEMM path with and without
       # the few-row experts, the grouped kernels, the fused kernels where the card has them), hash and error of each against a CPU reference; runs on
       # any card (77 only without one).  The ctest entry is a small smoke run; the grid is `prefill_expert_paths_bench` itself (see its source's head)
@@ -284,6 +299,17 @@ macro(strata_cuda_prompt_tests)
       target_link_libraries(dense_i8_tc_test PRIVATE strata_prefill strata_kernels ${_strata_gpu_runtime_target})
       add_test(NAME dense_i8_tc_test COMMAND dense_i8_tc_test)
       set_tests_properties(dense_i8_tc_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+      add_test(NAME dense_i8_tc_inplace_q8 COMMAND dense_i8_tc_test --inplace-q8)
+      set_tests_properties(dense_i8_tc_inplace_q8 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60
+        ENVIRONMENT "STRATA_Q8_INPLACE=1;STRATA_Q8_INPLACE_MIN_OUT=640;STRATA_DENSE_I8_TC=1;STRATA_DENSE_I8_TC_MIN_T=1")
+      add_executable(moe_w64_tc_test tests/cuda/moe_w64_tc_test.cpp)
+      target_link_libraries(moe_w64_tc_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+      add_test(NAME moe_w64_tc_test COMMAND moe_w64_tc_test)
+      set_tests_properties(moe_w64_tc_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+      add_executable(tree_verify_parity tests/cuda/tree_verify_parity.cpp)
+      target_link_libraries(tree_verify_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+      add_test(NAME tree_verify_parity COMMAND tree_verify_parity)
+      set_tests_properties(tree_verify_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
       # Clean-room MIT Blackwell sm_120a hardware NVFP4 grouped decode/verify parity & bench (77 off sm_120/sm_121)
       add_executable(nvfp4_decode_sm120_test tests/cuda/nvfp4_decode_sm120_test.cpp)
       target_link_libraries(nvfp4_decode_sm120_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})

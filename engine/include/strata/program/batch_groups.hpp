@@ -18,10 +18,77 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 
 namespace strata::program::batch_groups {
+
+/// If piped drafting is unavailable, admissions may still run a plain batch window across all slots.
+inline int mtp_fallback_rows(int slots, int groups, int narrow, int wide) {
+    return groups > 1 ? std::max(narrow, std::min(slots, wide)) : narrow;
+}
+
+/// Opt-in wide DFlash2 can fill the whole verifier window; native MTP keeps its existing reservation.
+inline int wide_batch_rows(bool df2, int spec, int slots, int wide) {
+    return df2 ? wide : std::min(std::max(spec, 2 * slots), wide);
+}
+
+/// Limit each slot to proposals the drafter actually generated and to its remaining budgets.
+inline int df2_extra_rows(int spare, int active, int ordinal, int max_drafts, int configured_drafts,
+                          int64_t remaining_output, int64_t remaining_context, int requested_cap) {
+    if (active <= 0) return 0;
+    int want = spare / active + (ordinal < spare % active ? 1 : 0);
+    want = std::min(want, std::min(max_drafts, configured_drafts));
+    want = (int) std::min<int64_t>(want, std::max<int64_t>(0, remaining_output));
+    want = (int) std::min<int64_t>(want, std::max<int64_t>(0, remaining_context));
+    return std::min(want, requested_cap);
+}
+
+/// Default active-slot ceiling for GGUF native-expert batch DFlash2 auto-backoff (#8956).
+/// At B=1..4, DFlash2 drafting accelerates each slot; at B>=5 on GGUF native MoE, skipping
+/// per-slot drafting avoids wider verify windows, MoE expert fan-out, and per-slot D2H tap syncs.
+inline constexpr int kDf2AutoMaxActiveSlots = 4;
+
+/// Resolve the active-slot threshold for batch DFlash2 backoff (0 = disabled, preserving default behavior).
+/// Explicit STRATA_DF2_MAX_ACTIVE_SLOTS takes precedence (<=0 disables, >0 sets threshold).
+/// Otherwise STRATA_DF2_BATCH_AUTO=1 enables kDf2AutoMaxActiveSlots on native GGUF packs.
+inline int df2_max_active_slots(const char* max_active_env, const char* auto_env, bool native_gguf) {
+    if (max_active_env != nullptr && max_active_env[0] != '\0') {
+        const int n = std::atoi(max_active_env);
+        return n > 0 ? n : 0;
+    }
+    if (auto_env != nullptr && auto_env[0] != '\0' && auto_env[0] != '0' && native_gguf)
+        return kDf2AutoMaxActiveSlots;
+    return 0;
+}
+
+/// True when the batch round should back off from DFlash2 drafting because active_slots exceeds max_active_slots.
+inline bool df2_batch_backoff(int active_slots, int max_active_slots) {
+    return max_active_slots > 0 && active_slots > max_active_slots;
+}
+
+/// Decide whether to collect this active slot's committed taps after verification.
+template<class Drafter>
+inline bool df2_collect_taps(bool backoff, bool& skipped, Drafter& drafter) {
+    if (backoff) {
+        skipped = true;
+        return false;
+    }
+    if (skipped) {
+        // Never catch up across a gap. Drop deferred rows and invalidate the
+        // old ring epoch before the first fresh rows are gathered or deferred.
+        drafter.reset();
+        skipped = false;
+    }
+    return true;
+}
+
+/// Pack active slots in canonical ascending slot order when they fit in one window so CUDA graphs reuse 100%.
+inline bool df2_canonical_slot_order(bool batch_df2, bool wide_df2, bool df2_backoff, int active_slots, int win_cap) {
+    return batch_df2 && (wide_df2 || df2_backoff) && active_slots > 0 && active_slots <= win_cap;
+}
+
 
 /// STRATA_PIPE_ADAPT_EVERY=auto: the interval follows what the rounds find (pipe_adapt_next), from kPipeAdaptStart.
 /// (The floor is where a fixed interval measured best on 2x RTX 3090 with two conversations whose experts do not all
@@ -41,6 +108,10 @@ inline int pipe_adapt_every(const char* value) {
 /// An opt-in switch of the slot read (STRATA_SLOT_READ, STRATA_SLOT_READ_WIDE, STRATA_SLOT_READ_AHEAD): on only when set to something
 /// that is not "0" (unset and empty are off).  The PRs #5866 / #5868 had the wide and ahead reads on unless "0".
 inline bool switch_on(const char* value) { return value != nullptr && value[0] != '\0' && value[0] != '0'; }
+/// Preserve an explicit self-commit setting; otherwise an explicit pipeline request takes precedence over defaults.
+inline bool disable_default_self_commit(const char* piped, const char* self_commit) {
+    return switch_on(piped) && self_commit == nullptr;
+}
 /// The wide read (a slot alone in its group takes the group's whole window) needs the slot read itself.
 inline bool slot_read_wide_on(const char* slot_read, const char* wide) { return switch_on(slot_read) && switch_on(wide); }
 /// The read ahead (the next window of a read goes behind the one in flight) needs the wide read.

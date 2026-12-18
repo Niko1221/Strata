@@ -75,6 +75,57 @@ int main() {
         const Q4MtpPlan d = q4_mtp_plan(5200, kCompact, 1024, false, 131072, 1, 1000);   // chunk comes down before the drafter
         CHECK(!d.drop_mtp && d.chunk < 1024);
     }
+    {   // STRATA_RDNA23's prefill stage (160 MiB by default) comes on top of the plan's reserve: after the stage the card keeps what the plan sized for the drafter,
+        // the 128K KV growth and the prompt workspace (the Control's start: 128K, int8 KV, --mtp --spec 2, one slot, no --vram-reserve)
+        CHECK(q4_rdna23_stage_reserve_mib(160) >= 160 + 1);
+        CHECK(q4_rdna23_stage_reserve_mib(0) >= 32);        // ensure_pf_stage never takes less than 32 MiB
+        CHECK(q4_rdna23_stage_reserve_mib(512) >= 512);
+        const Q4MtpPlan p = q4_mtp_plan(19000, kUltra, 256, false, 131072, 1, 1000);   // RX 7900 XT, 20 GB, Ultra
+        CHECK(!p.drop_mtp);
+        const uint64_t with_stage = p.reserve_mib + q4_rdna23_stage_reserve_mib(160);
+        CHECK(with_stage - q4_rdna23_stage_reserve_mib(160) >= q4_mtp_reserve_mib(p.chunk, 131072, 1));   // what is left once the stage is taken
+        const Q4MtpPlan q = q4_mtp_plan(10500, kUltra, 256, false, 131072, 1, 1000);   // RX 6700 XT, 12 GB with a display
+        CHECK(q.drop_mtp || q.reserve_mib + q4_rdna23_stage_reserve_mib(160) - 161 >= q4_mtp_reserve_mib(q.chunk, 131072, 1));
+    }
+    {   // STRATA_HALO_Q4 fast form (4096-token chunk): the lazily allocated workspaces are part of the plan (REVIEW-STRIX M4); lazy = 0 is the stock plan
+        CHECK(q4_mtp_reserve_mib(4096, 131072, 1, 0.0) == q4_mtp_reserve_mib(4096, 131072, 1));
+        CHECK(q4_mtp_reserve_mib(4096, 131072, 1, kHaloLazyPerTokenMib) >= q4_mtp_reserve_mib(4096, 131072, 1) + static_cast<uint64_t>(kHaloLazyPerTokenMib * 3840.0) - 1);
+        CHECK(q4_mtp_reserve_mib(256, 131072, 1, kHaloLazyPerTokenMib) == q4_mtp_reserve_mib(256, 131072, 1));   // nothing above chunk 256
+        // The fit rule counts what must stay on the card besides the experts (trunk, engine buffers, reserve); the experts take the rest of the card, so a 32 GiB carve-out with the 26.8 GiB Ultra tier
+        // keeps 4096 (it passes the "model + 1.5 GiB" rule too).  The lazy term matters on a card where the stock plan just fits the 4096 chunk: the model size is unknown there (0), the plan steps down.
+        const Q4MtpPlan u = q4_mtp_plan(32768, kUltra, 4096, false, 131072, 1, 1000, false, kHaloLazyPerTokenMib);
+        CHECK(u.chunk == 4096 && !u.drop_mtp);
+        const uint64_t need0 = q4_mtp_resident_mib(4096, 131072, 1), need1 = q4_mtp_resident_mib(4096, 131072, 1, kHaloLazyPerTokenMib);
+        CHECK(need1 > need0);
+        const uint64_t between = (need0 + need1) / 2;
+        const Q4MtpPlan stock = q4_mtp_plan(between, 0, 4096, false, 131072, 1, 1000);
+        const Q4MtpPlan halo = q4_mtp_plan(between, 0, 4096, false, 131072, 1, 1000, false, kHaloLazyPerTokenMib);
+        CHECK(stock.chunk == 4096 && !stock.drop_mtp);
+        CHECK(halo.chunk < 4096 && halo.chunk >= 256 && !halo.drop_mtp);
+        CHECK(halo.reserve_mib == q4_mtp_reserve_mib(halo.chunk, 131072, 1, kHaloLazyPerTokenMib));
+        // a 96 GiB carve-out keeps it, and its reserve is the larger one
+        const Q4MtpPlan big = q4_mtp_plan(98304, kUltra, 4096, false, 131072, 1, 1000, false, kHaloLazyPerTokenMib);
+        CHECK(big.chunk == 4096 && big.reserve_mib == q4_mtp_reserve_mib(4096, 131072, 1, kHaloLazyPerTokenMib));
+    }
+    {   // DFlash2 reserve and ladder (q4_dflash2_reserve_mib, q4_dflash2_extra_mib, q4_dflash2_plan)
+        CHECK(q4_dflash2_reserve_mib(256, 1, 213) >= 720);
+        CHECK(q4_dflash2_reserve_mib(256, 1, 390) > q4_dflash2_reserve_mib(256, 1, 213));
+        CHECK(q4_dflash2_reserve_mib(1024, 1, 213) > q4_dflash2_reserve_mib(256, 1, 213));
+        CHECK(q4_dflash2_extra_mib(1024, 213) > q4_dflash2_extra_mib(256, 213));
+        CHECK(q4_dflash2_extra_mib(256, 390) >= 390 + 48);
+        // Full-VRAM card keeps chunk 1024
+        const Q4Dflash2Plan full = q4_dflash2_plan(31000, kCompact, 1024, false, 640, 213);
+        CHECK(!full.drop_df2 && full.chunk == 1024 && full.reserve_mib == q4_dflash2_reserve_mib(1024, 1, 213));
+        // Partial-VRAM card (RTX 4090 Ultra or RTX 3060 Compact) drops default chunk to 256 to preserve VRAM experts
+        const Q4Dflash2Plan part = q4_dflash2_plan(11500, kCompact, 512, false, 640, 213);
+        CHECK(!part.drop_df2 && part.chunk == 256 && part.reserve_mib == q4_dflash2_reserve_mib(256, 1, 213));
+        // User explicit reserve wins when larger
+        const Q4Dflash2Plan ures = q4_dflash2_plan(23599, kBalanced, 256, false, 2048, 213);
+        CHECK(!ures.drop_df2 && ures.reserve_mib == 2048);
+        // Tiny card that cannot hold trunk + DFlash2 drops DFlash2 cleanly
+        const Q4Dflash2Plan tiny = q4_dflash2_plan(2500, kCompact, 256, false, 640, 213);
+        CHECK(tiny.drop_df2);
+    }
     if (g_bad == 0) std::printf("q4_mtp_reserve_test: ok (1024/128K %llu MiB, 512/128K %llu, 256/128K %llu, 256/8K %llu)\n", static_cast<unsigned long long>(q4_mtp_reserve_mib(1024, 131072)),
                                 static_cast<unsigned long long>(q4_mtp_reserve_mib(512, 131072)), static_cast<unsigned long long>(q4_mtp_reserve_mib(256, 131072)),
                                 static_cast<unsigned long long>(q4_mtp_reserve_mib(256, 8192)));

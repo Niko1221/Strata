@@ -27,6 +27,8 @@ if sys.platform == "win32":
     sys.modules["_wmi"] = None
 
 import argparse
+import json
+import struct
 from pathlib import Path
 
 import numpy as np
@@ -324,20 +326,245 @@ def _build_mtp_rt_from_reader(r, out_dir: Path, experts_fmt: str = "iq4_nl") -> 
     }
 
 
+
+
+def _load_safetensors_header(f) -> tuple[dict, int]:
+    hdr_len = struct.unpack("<Q", f.read(8))[0]
+    hdr = json.loads(f.read(hdr_len).decode("utf-8"))
+    return hdr, 8 + hdr_len
+
+
+def _read_sf_f32(f, data_base: int, meta: dict, name: str) -> np.ndarray:
+    dtype = meta["dtype"]
+    shape = tuple(int(x) for x in meta["shape"])
+    o0, o1 = meta["data_offsets"]
+    f.seek(data_base + o0)
+    raw = f.read(o1 - o0)
+    if dtype == "BF16":
+        u16 = np.frombuffer(raw, dtype=np.uint16)
+        arr = (u16.astype(np.uint32) << 16).view(np.float32)
+    elif dtype == "F16":
+        arr = np.frombuffer(raw, dtype=np.float16).astype(np.float32)
+    elif dtype == "F32":
+        arr = np.frombuffer(raw, dtype=np.float32).copy()
+    else:
+        raise ValueError(f"{name}: unsupported safetensors dtype {dtype!r}")
+    if arr.size != int(np.prod(shape)):
+        raise ValueError(f"{name}: element count {arr.size} != shape {shape}")
+    arr = arr.reshape(shape)
+    if not np.isfinite(arr).all():
+        raise ValueError(f"{name}: non-finite values detected")
+    return arr
+
+
+def build_mtp_rt_from_safetensors(
+    src_sf: Path,
+    out_dir: Path,
+    experts_fmt: str = "q8_0",
+    norm_offset: float = 1.0,
+) -> dict:
+    """Convert a HuggingFace Qwen4 MTP safetensors checkpoint (e.g. CodeMTP) to Strata rt/ format.
+
+    HuggingFace Qwen4/Gemma-style RMSNorm weights are stored zero-centered (applied as `(1 + w)`),
+    whereas Strata's runtime applies `w` directly; `norm_offset=1.0` adds `+1.0` to every 1-D norm.
+    """
+    if experts_fmt == "native":
+        raise ValueError("--experts native is only supported for GGUF inputs; use q8_0, iq4_nl, or q4_0 for safetensors")
+
+    with open(src_sf, "rb") as f:
+        hdr, data_base = _load_safetensors_header(f)
+        tens = {k: v for k, v in hdr.items() if k != "__metadata__"}
+
+        def has(key: str) -> bool:
+            return key in tens
+
+        def load(key: str, expected_shape: tuple[int, ...] | None = None) -> np.ndarray:
+            if key not in tens:
+                raise KeyError(f"missing required safetensors key: {key}")
+            arr = _read_sf_f32(f, data_base, tens[key], key)
+            if expected_shape is not None and arr.shape != expected_shape:
+                raise ValueError(f"{key}: shape {arr.shape} != expected {expected_shape}")
+            return arr
+
+        # Infer exact geometry from checkpoint tensor shapes
+        fc_emb = load("mtp.fc_embedding.weight")
+        if fc_emb.ndim != 2 or fc_emb.shape[0] != fc_emb.shape[1]:
+            raise ValueError(f"mtp.fc_embedding.weight: expected square [N, N], got {fc_emb.shape}")
+        N = int(fc_emb.shape[0])
+        hnorm_shape = tuple(int(x) for x in tens["mtp.pre_fc_norm_hidden.weight"]["shape"])
+        HC_DIM = hnorm_shape[0]
+        if HC_DIM % N != 0:
+            raise ValueError(f"HC_DIM ({HC_DIM}) is not a multiple of N ({N})")
+        HC = HC_DIM // N
+        LR = int(tens["mtp.hyper_connection_mixer.input_mix_weight_down.weight"]["shape"][0])
+        gate_shape = tuple(int(x) for x in tens["mtp.layers.0.mlp.gate.weight"]["shape"])
+        NE = gate_shape[0]
+        shexp_shape = tuple(int(x) for x in tens["mtp.layers.0.mlp.shared_expert.gate_proj.weight"]["shape"])
+        FF_SH = shexp_shape[0]
+        down_exps_shape = tuple(int(x) for x in tens["mtp.layers.0.mlp.experts.down_proj"]["shape"])
+        if down_exps_shape[0] != NE or down_exps_shape[1] != N:
+            raise ValueError(f"down_proj shape {down_exps_shape} inconsistent with NE={NE}, N={N}")
+        FF = down_exps_shape[2]
+        HD = int(tens["mtp.layers.0.self_attn.q_norm.weight"]["shape"][0])
+        Q_OUT = int(tens["mtp.layers.0.self_attn.q_proj.weight"]["shape"][0])
+        KV_OUT = int(tens["mtp.layers.0.self_attn.k_proj.weight"]["shape"][0])
+        NH = Q_OUT // (2 * HD)
+        NKV = KV_OUT // HD
+
+        out_dir.mkdir(parents=True, exist_ok=True)
+        entries: list[tuple[str, str, int, int, bytes]] = []
+
+        def add_norm(dst_name: str, sf_key: str, size: int) -> None:
+            arr = load(sf_key, (size,)) + np.float32(norm_offset)
+            entries.append((dst_name, "f32", 1, size, np.ascontiguousarray(arr, dtype=np.float32).tobytes()))
+
+        def add_bf16(dst_name: str, sf_key: str, rows: int, cols: int) -> None:
+            arr = load(sf_key, (rows, cols))
+            entries.append((dst_name, "bf16", rows, cols, _to_bf16_bytes(arr)))
+
+        def add_q8(dst_name: str, sf_key: str, rows: int, cols: int) -> None:
+            if cols % 32 != 0:
+                raise ValueError(f"{sf_key}: Q8_0 requires cols % 32 == 0, got {cols}")
+            arr = load(sf_key, (rows, cols))
+            entries.append((dst_name, "q8_0", rows, cols, quants.quantize(np.ascontiguousarray(arr, dtype=np.float32), "Q8_0").tobytes()))
+
+        L0 = "mtp.layers.0."
+        add_norm("pre_fc_norm_embedding.weight", "mtp.pre_fc_norm_embedding.weight", N)
+        add_norm("pre_fc_norm_hidden.weight", "mtp.pre_fc_norm_hidden.weight", HC_DIM)
+        entries.append(("fc_embedding.weight", "q8_0", N, N, quants.quantize(np.ascontiguousarray(fc_emb, dtype=np.float32), "Q8_0").tobytes()))
+        add_q8("fc_hidden.weight", "mtp.fc_hidden.weight", N, N)
+
+        add_norm("attn_hyper_connection.hc_norm.weight", L0 + "attn_hyper_connection.hc_norm.weight", HC_DIM)
+        add_bf16("attn_hyper_connection.input_mix_weight_down.weight", L0 + "attn_hyper_connection.input_mix_weight_down.weight", LR, HC_DIM)
+        add_bf16("attn_hyper_connection.block_inject_weight.weight", L0 + "attn_hyper_connection.block_inject_weight.weight", HC, HC_DIM)
+        add_bf16("attn_hyper_connection.input_mix_weight_up.weight", L0 + "attn_hyper_connection.input_mix_weight_up.weight", HC_DIM, LR)
+
+        add_q8("self_attn.q_proj.weight", L0 + "self_attn.q_proj.weight", NH * 2 * HD, N)
+        add_q8("self_attn.k_proj.weight", L0 + "self_attn.k_proj.weight", NKV * HD, N)
+        add_q8("self_attn.v_proj.weight", L0 + "self_attn.v_proj.weight", NKV * HD, N)
+        add_q8("self_attn.o_proj.weight", L0 + "self_attn.o_proj.weight", N, NH * HD)
+        add_norm("self_attn.q_norm.weight", L0 + "self_attn.q_norm.weight", HD)
+        add_norm("self_attn.k_norm.weight", L0 + "self_attn.k_norm.weight", HD)
+
+        # Optional QSA indexer weights (present on Qwen4-35B-A3B MTP heads)
+        if has(L0 + "self_attn.indexer.index_qk_proj.weight"):
+            idx_rows = int(tens[L0 + "self_attn.indexer.index_qk_proj.weight"]["shape"][0])
+            idx_dim = int(tens[L0 + "self_attn.indexer.q_layernorm.weight"]["shape"][0])
+            add_q8("self_attn.indexer.index_qk_proj.weight", L0 + "self_attn.indexer.index_qk_proj.weight", idx_rows, N)
+            add_norm("self_attn.indexer.q_layernorm.weight", L0 + "self_attn.indexer.q_layernorm.weight", idx_dim)
+            add_norm("self_attn.indexer.k_layernorm.weight", L0 + "self_attn.indexer.k_layernorm.weight", idx_dim)
+
+        add_norm("mlp_hyper_connection.hc_norm.weight", L0 + "mlp_hyper_connection.hc_norm.weight", HC_DIM)
+        add_bf16("mlp_hyper_connection.input_mix_weight_down.weight", L0 + "mlp_hyper_connection.input_mix_weight_down.weight", LR, HC_DIM)
+        add_bf16("mlp_hyper_connection.block_inject_weight.weight", L0 + "mlp_hyper_connection.block_inject_weight.weight", HC, HC_DIM)
+        add_bf16("mlp_hyper_connection.input_mix_weight_up.weight", L0 + "mlp_hyper_connection.input_mix_weight_up.weight", HC_DIM, LR)
+
+        add_bf16("mlp.gate.weight", L0 + "mlp.gate.weight", NE, N)
+        add_bf16("mlp.shared_expert_gate.weight", L0 + "mlp.shared_expert_gate.weight", 1, N)
+        add_q8("mlp.shared_expert.gate_proj.weight", L0 + "mlp.shared_expert.gate_proj.weight", FF_SH, N)
+        add_q8("mlp.shared_expert.up_proj.weight", L0 + "mlp.shared_expert.up_proj.weight", FF_SH, N)
+        add_q8("mlp.shared_expert.down_proj.weight", L0 + "mlp.shared_expert.down_proj.weight", N, FF_SH)
+
+        add_norm("hyper_connection_mixer.hc_norm.weight", "mtp.hyper_connection_mixer.hc_norm.weight", HC_DIM)
+        add_bf16("hyper_connection_mixer.input_mix_weight_down.weight", "mtp.hyper_connection_mixer.input_mix_weight_down.weight", LR, HC_DIM)
+        add_bf16("hyper_connection_mixer.input_mix_weight_up.weight", "mtp.hyper_connection_mixer.input_mix_weight_up.weight", HC_DIM, LR)
+
+        # Stable deterministic ordering by tensor name (matches mtp-q8-rt / codemtp-q8-rt)
+        entries.sort(key=lambda e: e[0])
+
+        dense_lines: list[str] = []
+        off = 0
+        with open(out_dir / "dense.bin", "wb") as df:
+            for name, kind, rows, cols, raw in entries:
+                pad = (-off) % 256
+                if pad:
+                    df.write(b"\0" * pad)
+                    off += pad
+                df.write(raw)
+                dense_lines.append(f"{name} {kind} {rows} {cols} {off} {len(raw)}")
+                off += len(raw)
+        (out_dir / "dense.txt").write_text("\n".join(dense_lines) + "\n", encoding="utf-8")
+
+        gu_type = d_type = _expert_type_id(experts_fmt)
+        gu_enum = gguf.GGMLQuantizationType(gu_type)
+        gu_blk, gu_bsz = gguf.GGML_QUANT_SIZES[gu_enum]
+        if N % gu_blk != 0 or FF % gu_blk != 0:
+            raise ValueError(f"dims ({N}, {FF}) not divisible by {gu_enum.name} block {gu_blk}")
+        gu_row = (N // gu_blk) * gu_bsz
+        d_row = (FF // gu_blk) * gu_bsz
+        blob_bytes = 2 * FF * gu_row + N * d_row
+
+        gu_all = load(L0 + "mlp.experts.gate_up_proj", (NE, 2 * FF, N))
+        dn_all = load(L0 + "mlp.experts.down_proj", (NE, N, FF))
+        with open(out_dir / "experts.bin", "wb") as ef:
+            for e in range(NE):
+                ge = gu_all[e, :FF, :]
+                ue = gu_all[e, FF:, :]
+                de = dn_all[e]
+                blob = (
+                    _quant_matrix(ge, experts_fmt)
+                    + _quant_matrix(ue, experts_fmt)
+                    + _quant_matrix(de, experts_fmt)
+                )
+                if len(blob) != blob_bytes:
+                    raise ValueError(f"expert {e}: blob size {len(blob)} != {blob_bytes}")
+                ef.write(blob)
+
+    (out_dir / "experts.txt").write_text(
+        f"format native\n"
+        f"gu_type {gu_type}\n"
+        f"d_type {d_type}\n"
+        f"n_expert {NE}\n"
+        f"n_embd {N}\n"
+        f"n_ff {FF}\n"
+        f"blob_bytes {blob_bytes}\n",
+        encoding="utf-8",
+    )
+
+    return {
+        "trunk": -1,
+        "dense_tensors": len(entries),
+        "dense_bytes": off,
+        "experts_bytes": NE * blob_bytes,
+        "experts_desc": f"native {gu_enum.name}/{gu_enum.name}",
+        "gu_type": gu_type,
+        "d_type": d_type,
+        "blob_bytes": blob_bytes,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--gguf", required=True, help="Qwen4 MTP sidecar GGUF or model shard 1 containing blk.<trunk>.*")
+    src = ap.add_mutually_exclusive_group(required=True)
+    src.add_argument("--gguf", help="Qwen4 MTP sidecar GGUF or model shard 1 containing blk.<trunk>.*")
+    src.add_argument("--safetensors", help="HuggingFace Qwen4 MTP safetensors checkpoint (e.g. CodeMTP mtp-coding-head.safetensors)")
     ap.add_argument("--out", required=True, help="Output runtime directory for --mtp")
     ap.add_argument(
         "--experts",
         choices=("native", "iq4_nl", "q4_0", "q8_0"),
         default="iq4_nl",
-        help="Routed expert storage format for experts.bin (default: iq4_nl for low VRAM footprint)",
+        help="Routed expert storage format for experts.bin (default: iq4_nl; use q8_0 for lossless HF safetensors)",
+    )
+    ap.add_argument(
+        "--norm-offset",
+        type=float,
+        default=1.0,
+        help="RMSNorm weight offset added for --safetensors inputs (default: 1.0 for Qwen4/Gemma zero-centered norms)",
     )
     a = ap.parse_args(argv)
-    info = build_mtp_rt(Path(a.gguf), Path(a.out), experts_fmt=a.experts)
+    if a.safetensors:
+        info = build_mtp_rt_from_safetensors(
+            Path(a.safetensors),
+            Path(a.out),
+            experts_fmt=a.experts,
+            norm_offset=a.norm_offset,
+        )
+        src_desc = Path(a.safetensors).name
+    else:
+        info = build_mtp_rt(Path(a.gguf), Path(a.out), experts_fmt=a.experts)
+        src_desc = f"blk.{info['trunk']}"
     print(
-        f"wrote {a.out}: blk.{info['trunk']} -> experts.bin {info['experts_bytes']} B [{info['experts_desc']}], "
+        f"wrote {a.out}: {src_desc} -> experts.bin {info['experts_bytes']} B [{info['experts_desc']}], "
         f"dense.bin {info['dense_bytes']} B ({info['dense_tensors']} tensors)"
     )
     return 0
