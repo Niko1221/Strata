@@ -329,6 +329,50 @@ def split_ple(g: Gguf, kv: dict):
     g.tensors = [t for t in g.tensors if t[0] != name] + parts
 
 
+def dedupe_entries(src, n_routed):
+    """One entry a tensor name.
+
+    A set that holds the same name in more than one file (overlapping shards, or a drafter's blocks
+    under the model's layer names) would give the engine two entries with one name, and its name map
+    keeps the first silently - possibly a drafter's copy of layer 0's experts and the model's copy of
+    expert 128's, which the DSV41 loader refuses ("not where the layer's others are").  A layer's
+    copies are told apart by their routed experts' count: the copy with the model's n_routed wins;
+    where they agree (or the name is not a layer's) the first stays.
+
+    src: entries in file order (fi, g, name, typ, dims, off).  Returns the kept entries."""
+    by = {}
+    for e in src:
+        by.setdefault(e[2], []).append(e)
+    if all(len(v) == 1 for v in by.values()):
+        return src
+    pref = {}
+    for il in {int(m.group(1)) for e in src for m in [re.match(r"blk\.(\d+)\.", e[2])] if m}:
+        counts = {}
+        for name, v in by.items():
+            if not re.match(r"blk\.%d\.ffn_gate_exps\.weight$" % il, name):
+                continue
+            for k, e in enumerate(v):
+                counts.setdefault(k, set()).add(int(e[4][-1]))   # (ggml dims: the expert count is the last)
+        good = [k for k, c in counts.items() if c == {n_routed}]
+        if len(good) == 1:
+            pref[il] = good[0]
+    out, seen, dropped = [], {}, 0
+    for e in src:
+        k = seen.get(e[2], 0)
+        seen[e[2]] = k + 1
+        m = re.match(r"blk\.(\d+)\.", e[2])
+        want = pref.get(int(m.group(1)), 0) if m else 0
+        if want >= len(by[e[2]]):   # (a name only one file has: keep it, whatever its layer's other copies)
+            want = len(by[e[2]]) - 1
+        if k == want:
+            out.append(e)
+        else:
+            dropped += 1
+    print("duplicate tensor names in the set: %d entries dropped (one kept a name%s)" %
+          (dropped, "; the model's copy where a drafter's blocks share a layer's names" if pref else ""))
+    return out
+
+
 def short(g: Gguf):
     """Why a GGUF file is shorter than its own tensor directory says (a download still running), or None."""
     need = g.data_start
@@ -489,6 +533,7 @@ def main() -> int:
                                           "engram.*: layers, head offsets, vocab sizes, multipliers, token map), for a quant whose own "
                                           "shards leave them out (the ISTA-DAS sets name the Engram only in deepseek41.engram_* keys and "
                                           "carry no token map); the tables themselves still come from --engram")
+    ap.add_argument("--split-count", type=int, help="the model's shard count when the files were re-packed (default: the GGUF's own split.count)")
     ap.add_argument("--shards", nargs="+", help="the GGUF's files in --model (default: every .gguf there - one "
                                                 "model's; the setup names them: a folder may hold an earlier layout)")
     a = ap.parse_args()
@@ -510,7 +555,7 @@ def main() -> int:
         raise SystemExit("%s: not a DeepSeek-V4.1 GGUF (architecture %r)" % (model, arch))
     if a.config_json:
         apply_source_config(kv, json.loads(pathlib.Path(a.config_json).expanduser().read_text()))
-    split = int(kv.get("split.count", 1))
+    split = int(a.split_count or kv.get("split.count", 1))
     here = len(shards) + engram_is_last_shard(a.engram, split, shards)
     if split != here:
         counts = sorted({m.group(1) for m in (re.search(r"-of-(\d{5})\.gguf$", p.name) for p in shards) if m})
@@ -596,10 +641,12 @@ def main() -> int:
     gs_all = gs + list(eg_from.values())
     names = [g.path.name for g in gs] + [rel(p) for p in eg_from]
 
+    src = dedupe_entries([(fi, g, name, typ, dims, off) for fi, g in enumerate(gs_all)
+                          for name, typ, dims, off in g.tensors],
+                         int(kv.get("%s.expert_count" % kv["general.architecture"], 0)))
     tensors, unknown, skipped = [], [], []
     skip_re = re.compile(a.skip_tensors) if a.skip_tensors else None
-    for fi, g in enumerate(gs_all):
-        for name, typ, dims, off in g.tensors:
+    for fi, g, name, typ, dims, off in src:
             if skip_re is not None and skip_re.search(name):
                 skipped.append("%s (asked for)" % name)
                 continue
