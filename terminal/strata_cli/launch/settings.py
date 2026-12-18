@@ -343,7 +343,7 @@ def max_parallel(family: str | None, vendor: str | None = None) -> int:
     """The most slots the engine of this family really runs (one card)."""
     if family == "inkling-2-mini":
         return INKLING_MAX_PARALLEL
-    if family in ("hy4-flash", "ling-3.2-air"):
+    if family in ("hy4-flash", "ling-3.2-air", "nemochonk"):
         return 1
     return QWEN_WINDOW.get(str(vendor or "").lower(), QWEN_WINDOW_OTHER)
 
@@ -463,6 +463,11 @@ def check_parallel(s: LaunchSettings, *, vram_gb: float | None, fitted: int | No
             out.append(Notice("warn", f"Ling-3.2-Air answers one request at a time, so --parallel {s.parallel} is not used.",
                               "Other requests wait their turn. Inkling-2-Mini runs up to 64 at once."))
         return out
+    if s.family == "nemochonk":
+        if int(s.parallel) > 1:
+            out.append(Notice("warn", f"NemoChonk-Nano-95B-A7B answers one request at a time with this engine, so --parallel {s.parallel} is not used.",
+                              "Other requests wait their turn. Inkling-2-Mini runs up to 64 at once."))
+        return out
     if s.family == "qwen4-35b-a3b":
         return qwen4_parallel_notices(s, vram_gb=vram_gb, ram_gb=ram_gb, vendor=vendor)
     cap = max_parallel(s.family, vendor)
@@ -501,6 +506,32 @@ def expert_skip_applies(s: LaunchSettings, comp) -> bool:
         return ling32_fit.expert_skip_applies({"apple": "metal", "amd": "hip", "intel": "sycl"}.get(vendor, "cuda"))
     except Exception:                                         # noqa: BLE001
         return False
+
+
+def check_nemochonk(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | None, unified: bool = False, vendor: str | None = None, cards=None) -> list[Notice]:
+    """NemoChonk-Nano-95B-A7B: where the model will sit on this computer (strata_control/nemochonk_fit.py): one warning when part of it is read from the SSD or does not fit, the notes of a card of
+    another make, and a plain line for a NemoChonk-only flag given to another model.  Never an error: recommend, never force."""
+    out: list[Notice] = []
+    if s.family != "nemochonk":
+        chose = [n for n, v in (("--effort", s.effort if s.family != QWEN4_FAMILY else None),) if v]
+        return out
+    try:
+        from strata_control import nemochonk_family, nemochonk_fit
+        build = str(s.model) if str(s.model) in nemochonk_family.BUILDS else nemochonk_family.DEFAULT_BUILD
+        gcards = [float(c.get("vram_gb") or 0.0) for c in (cards or []) if str(c.get("vendor") or "").lower() in ("", str(vendor or "").lower()) and c.get("vram_gb")] or ([float(vram_gb)] if vram_gb else [])
+        mac = str(vendor or "").lower() == "apple"
+        p = nemochonk_fit.plan(build, [] if unified else gcards, float(ram_gb or 0.0), ctx=int(s.context or nemochonk_family.DEFAULT_CONTEXT), unified=bool(unified or mac), mac=mac,
+                               vision=s.vision not in ("off", "no"), dmtp5=s.mtp, kv=s.kv or nemochonk_family.DEFAULT_KV, tier=s.tier or "auto")
+    except Exception:                                         # noqa: BLE001 - a plan that cannot be worked out stays silent rather than wrong
+        return out
+    if not p["fits"]:
+        out.append(Notice("warn", f"NemoChonk-Nano-95B-A7B {build}: {p['words']}.", "The engine would stop at the start with this choice: close other programs, add memory or take a smaller context."))
+    elif p["tier"] == "nvme":
+        out.append(Notice("warn", f"NemoChonk-Nano-95B-A7B {build}: {p['words']}.", "It runs, slowly: the Compact build or more RAM or video memory makes it faster."))
+    for w in p["warnings"]:
+        if "No graphics card" in w or "biggest" in w:
+            out.append(Notice("warn", w, ""))
+    return out
 
 
 def check_ling32(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | None, disk_free_gb: float | None = None, unified: bool = False, vendor: str | None = None,

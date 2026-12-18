@@ -314,7 +314,7 @@ def files_present(cfg: dict) -> list[str]:
 
 def apply_nemochonk_choices(cfg: dict, args: list, s: S.LaunchSettings) -> dict:
     """The NemoChonk-Nano-95B-A7B part of apply_choices: its engine spells the context --max-context, takes --kv fp8|k8v4|bf16, --tier vram|hybrid|nvme|auto, --max-running 1..8 and
-    --dmtp5 FILE (the drafter shard); the Vision shard is the run config's key (serve decides the engine's flag), so off drops the key.  --kv-host and --vram-elastic follow the context
+    `--mtp 1 --mtp-dir FILE` (the DMTP5 shard) and `--mmproj FILE` (the Vision shard).  --kv-host and --vram-elastic follow the context
     (strata_control/nemochonk_fit.py), the way setup writes them."""
     from strata_control import nemochonk_family as NF, nemochonk_fit as NFIT
 
@@ -333,30 +333,32 @@ def apply_nemochonk_choices(cfg: dict, args: list, s: S.LaunchSettings) -> dict:
             at = args.index(flag)
             del args[at:at + (2 if takes_value and at + 1 < len(args) and not args[at + 1].startswith("--") else 1)]
 
-    kv = args[args.index("--kv") + 1] if "--kv" in args and args.index("--kv") + 1 < len(args) else NF.DEFAULT_KV
+    flags = NFIT.ENGINE_FLAGS
     if s.kv and str(s.kv).lower() in NF.KV_FORMATS:
         kv = str(s.kv).lower()
-        put("--kv", kv)
+        if kv == NF.DEFAULT_KV:
+            drop(flags["kv"])                                # the engine's own default
+        else:
+            put(flags["kv"], kv)
     if s.context:
         ctx = max(NFIT.MIN_CONTEXT, min(int(s.context), NF.MAX_CONTEXT))
-        put("--max-context", str(ctx))
-        if NFIT.kv_gib(ctx, kv, "--dmtp5" in args) > NFIT.KV_HOST_ABOVE_GIB:
-            put("--kv-host", "auto")
-        else:
-            drop("--kv-host")
+        put(flags["ctx"], str(ctx))
         if ctx >= NFIT.ELASTIC_ABOVE_CTX:
-            if "--vram-elastic" not in args:
-                args.append("--vram-elastic")
-        else:
-            drop("--vram-elastic", False)
+            put(flags["elastic"], "1")                       # a long context grows on demand (the engine's CUDA VMM borrowing)
     if s.tier not in (None, ""):
-        put("--tier", NFIT.tier_flag(s.tier))
-    if s.parallel:
-        put("--max-running", str(max(1, min(int(s.parallel), NF.PARALLEL_MAX))))
-    if s.mtp == "off":                                       # DMTP5 off: the shard's flag and key go
-        drop("--dmtp5")
+        if flags.get("tier"):
+            put(flags["tier"], NFIT.tier_flag(s.tier))
+        elif NFIT.tier_flag(s.tier) != "auto":
+            cfg["nemochonk_tier"] = NFIT.tier_flag(s.tier)    # the engine has no tier flag yet (nemochonk_fit.ENGINE_FLAGS): the plan and serve carry the word
+        else:
+            cfg.pop("nemochonk_tier", None)
+    if s.mtp == "off":                                       # DMTP5 off: the drafter's file and flags go, `--mtp 0` stays
+        for f in (flags["mtp_file"], flags["mtp_gguf"], flags["mtp_depth"]):
+            drop(f)
+        put(flags["mtp"], "0")
         cfg.pop(NF.DMTP5_CONFIG_KEY, None)
     if s.vision in ("off", "no"):
+        drop(flags["mmproj"])
         cfg.pop(NF.VISION_CONFIG_KEY, None)
     cfg["args"] = args
     return cfg
@@ -1061,7 +1063,7 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
                 del cargs[at:at + (2 if at + 1 < len(cargs) and not cargs[at + 1].startswith("--") else 1)]
             cfg["args"] = cargs
     if is_nemochonk:                                         # NemoChonk-Nano-95B-A7B: reasoning effort (the model card's low / high / max; off = no [MODEL_SETTINGS] block), the DMTP5 shard, the engine flags of this launch
-        from strata_control import nemochonk_family as _NF
+        from strata_control import nemochonk_family as _NF, nemochonk_fit as _NFIT
         cfg.pop("mtp", None)
         word = s.effort or s.thinking
         if word:
@@ -1069,16 +1071,23 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
             cfg["reasoning_effort"] = level or "none"
         cargs_n = [str(a) for a in cfg.get("args") or []]
         model_n = cargs_n[cargs_n.index("--model") + 1] if "--model" in cargs_n[:-1] else None
-        if s.mtp in ("on", "auto") and "--dmtp5" not in cargs_n and model_n:
-            shard = _NF.companion_of(model_n, _NF.DMTP5_FILE)
+        _fl = _NFIT.ENGINE_FLAGS
+        mtp_file_at = next((i for i, a in enumerate(cargs_n[:-1]) if a in (_fl["mtp_file"], _fl["mtp_gguf"])), None)
+        if s.mtp in ("on", "auto") and mtp_file_at is None and model_n:
+            shard = _NF.companion_of(model_n, _NF.DMTP5_FILE)         # the DMTP5 shard beside the pack: the engine's MTP head (`--mtp 1 --mtp-depth K --mtp-dir FILE`)
             if shard is not None:
-                cargs_n += ["--dmtp5", str(shard)]
+                for f in (_fl["mtp"], _fl["mtp_depth"]):
+                    while f in cargs_n:
+                        at = cargs_n.index(f)
+                        del cargs_n[at:at + 2]
+                cargs_n += [_fl["mtp"], "1", _fl["mtp_depth"], str(_NFIT.DEFAULT_MTP_DEPTH), _fl["mtp_file"], str(shard)]
                 cfg[_NF.DMTP5_CONFIG_KEY] = str(shard)
-        if "--dmtp5" in cargs_n and not cfg.get(_NF.DMTP5_CONFIG_KEY):
-            cfg[_NF.DMTP5_CONFIG_KEY] = cargs_n[cargs_n.index("--dmtp5") + 1]
-        if s.vision in ("on", "gpu", "cpu", "yes") and model_n and not cfg.get(_NF.VISION_CONFIG_KEY):
+        elif mtp_file_at is not None and not cfg.get(_NF.DMTP5_CONFIG_KEY):
+            cfg[_NF.DMTP5_CONFIG_KEY] = cargs_n[mtp_file_at + 1]
+        if s.vision in ("on", "gpu", "cpu", "yes") and model_n and _fl["mmproj"] not in cargs_n:
             vshard = _NF.companion_of(model_n, _NF.VISION_FILE)
             if vshard is not None:
+                cargs_n += [_fl["mmproj"], str(vshard)]
                 cfg[_NF.VISION_CONFIG_KEY] = str(vshard)
         apply_nemochonk_choices(cfg, cargs_n, s)
     if "--draft" in extra and not is_inkling:                # --draft on|off is Inkling-2-Mini's engine option: the other engines do not take it

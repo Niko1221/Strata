@@ -849,7 +849,7 @@ class Strata:
         return {"backend": backend, "engine_exists": engine_exists, "notes": notes, "mtp_default": ling32_fit.mtp_wanted(None, default_on=ling32_family.DEFAULT_MTP, vram_gib=vram_gib, unified=unified),
                 "mac": backend == "metal", "mac_advice": ling32_family.metal_ram_advice() if backend == "metal" else None}
 
-    def nemochonk_fit_row(self, build, ram, usable, ctx: int | None = None, vision: bool = True, slots: int = 1) -> dict | None:
+    def nemochonk_fit_row(self, build, ram, usable, ctx: int | None = None, vision: bool = True) -> dict | None:
         """Where NemoChonk-Nano-95B-A7B `build`'s experts go on this PC (strata_control/nemochonk_fit.py, the engine's own arithmetic): tier A / B / C (video memory / RAM / SSD), the placement in GiB,
         the words, the warnings, and whether this build is the one recommended here; None when the RAM is not known.  `mode` is "cross_tier_ssd" when part of the experts is read from the SSD (tier C), the
         word the other families use.  No speed figure: the measured speeds are the release notes'."""
@@ -869,12 +869,12 @@ class Strata:
             cards = [float(g["vram_gb"]) for g in usable if g.get("vram_gb")]
         vendor = str(next((g.get("vendor") for g in usable if g.get("vendor")), "") or "").lower()
         backend = {"amd": "hip", "intel": "sycl", "apple": "metal"}.get(vendor, "cuda")
-        kw = dict(unified=unified, mac=mac, vision=vision, slots=slots)
+        kw = dict(unified=unified, mac=mac, vision=vision)
         p = nemochonk_fit.plan(build, cards, ram_gib, ctx=ctx or nemochonk_family.DEFAULT_CONTEXT, **kw)
         rec = nemochonk_fit.recommend(cards, ram_gib, **kw)
-        return {"tier": p["mode"], "tier_word": p["tier"], "placement": {"vram_gb": p["vram_use_gib"], "ram_gb": p["ram_use_gib"], "ssd_gb": p["ssd_gib"]}, "mode": "cross_tier_ssd" if p["mode"] == "C" else "ram_vram_zero_ssd",
+        return {"tier": p["tier_mode"], "tier_word": p["tier"], "placement": {"vram_gb": p["vram_use_gib"], "ram_gb": p["ram_use_gib"], "ssd_gb": p["ssd_gib"]}, "mode": "cross_tier_ssd" if p["tier_mode"] == "C" else "ram_vram_zero_ssd",
                 "words": p["words"], "recommended": build == rec, "unified": unified, "context": p["ctx"], "warnings": p["warnings"], "feasible": bool(p["fits"]), "need_more_gb": p["need_more_gib"], "vision": bool(vision),
-                "ep": p["ep"], "dmtp5": p["dmtp5"], "kv": p["kv"], "kv_host": p["kv_host"], "resident_pct": p["resident_pct"], "backend": backend, "mac": backend == "metal", "no_card": not cards and not unified}
+                "dmtp5": p["dmtp5"], "kv": p["kv"], "elastic": p["elastic"], "resident_pct": p["resident_pct"], "backend": backend, "mac": backend == "metal", "no_card": not cards and not unified, "cards": len(p["cards"])}
 
     def nemochonk_size(self, family, model) -> dict | None:
         """One build of NemoChonk-Nano-95B-A7B as a model-table row: the download is the pack, the Vision shard and the DMTP5 shard (both on by default) and the tokenizer folder; the footprint is the pack."""

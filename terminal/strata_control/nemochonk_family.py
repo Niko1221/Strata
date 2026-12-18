@@ -331,6 +331,50 @@ def companion_of(model_path, name: str) -> Path | None:
         return None
 
 
+# ---- files a person already has: community GGUF builds and the original safetensors folder (the formats PR #10138's engine reads) ----
+
+SAFETENSORS_SIZE = "BF16-MXFP4"
+#: names setup, the launcher and the model lists know for such files (never offered for download; the quant word of a GGUF file name, GGUF when it has none we know)
+COMMUNITY_SIZES = (SAFETENSORS_SIZE, "Q4_K_M", "MXFP4_MOE", "UD-Q4_K_XL", "Q3_K_M", "Q8_0", "GGUF")
+_QUANT_WORD = None
+
+
+def community_size(path) -> str | None:
+    """The size name of a file of the person's own: the original safetensors folder is BF16-MXFP4, a GGUF is its quant word (Q4_K_M, MXFP4_MOE, UD-Q4_K_XL ...), else GGUF; None for anything else."""
+    import re
+    p = Path(str(path))
+    name = p.name
+    try:
+        if p.is_dir():
+            return SAFETENSORS_SIZE if ((p / "params.json").is_file() and (p / "tekken.json").is_file()) else None
+    except OSError:
+        return None
+    if not name.lower().endswith(".gguf"):
+        return None
+    up = name.upper()
+    m = re.search(r"(UD-Q\d_K_[A-Z]+|MXFP4_MOE|Q\d_K_[MSL]|Q\d_\d|BF16)", up)
+    word = m.group(1) if m else None
+    return word if word in COMMUNITY_SIZES else "GGUF"
+
+
+def local_model_in(folder) -> Path | None:
+    """The one model a folder of the person's own holds: one of our packs, else a GGUF (the first shard of a split one), else the folder itself when it is the original safetensors folder."""
+    d = Path(str(folder))
+    try:
+        packs = [q for q in sorted(d.glob("*.strata")) if is_nemochonk_model_path(q) and not is_companion_path(q)]
+        if len(packs) == 1:
+            return packs[0]
+        ggufs = [q for q in sorted(d.glob("*.gguf")) if is_nemochonk_path(q)]
+        if ggufs:
+            firsts = [q for q in ggufs if "-00001-of-" in q.name.lower()]
+            return (firsts or ggufs)[0]
+        if (d / "params.json").is_file() and (d / "tekken.json").is_file():
+            return d
+    except OSError:
+        return None
+    return None
+
+
 # ---- the run-config builder of PR #10138 (kept: its runner and tests call it), extended for our packs ----
 
 def _gguf_has_embedded_mtp(path: Path) -> bool:
