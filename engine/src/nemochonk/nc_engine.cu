@@ -653,9 +653,14 @@ struct NcEngine::Impl {
     NcGgufDir gguf;
     NcGgufDir mtp_gguf;
     StrataModelFile strata;
+    StrataModelFile mtp_strata;
+    const StrataModelFile* strata_override = nullptr;
     NcMmprojEncoder mmproj;
     bool is_gguf = false;
     bool is_strata = false;
+    bool has_mtp_strata = false;
+    bool active_is_strata() const { return (strata_override != nullptr) || is_strata; }
+    const StrataModelFile& active_strata() const { return strata_override ? *strata_override : strata; }
     bool tok_emb_fwht128 = false;
     std::array<uint8_t, 2048> strata_e8p_table{};
     std::vector<float> strata_strp_prior;
@@ -1080,15 +1085,15 @@ struct NcEngine::Impl {
         dst = g.dev_alloc<__nv_bfloat16>(elems, err);
         if (!dst) return false;
         std::vector<uint16_t> tmp(elems);
-        if (is_strata) {
-            const StrataTensorDesc* td = strata.find_trunk(name);
+        if (active_is_strata()) {
+            const StrataTensorDesc* td = active_strata().find_trunk(name);
             if (!td) { err = "missing .strata tensor: " + name; return false; }
             if (td->format == "F32") {
                 std::vector<float> f32(elems);
-                if (!strata.read_trunk_bytes(name, f32.data(), elems * sizeof(float), err)) return false;
+                if (!active_strata().read_trunk_bytes(name, f32.data(), elems * sizeof(float), err)) return false;
                 nc_f32_to_bf16_cpu(f32.data(), tmp.data(), elems);
             } else if (td->format == "BF16") {
-                if (!strata.read_trunk_bytes(name, tmp.data(), elems * 2, err)) return false;
+                if (!active_strata().read_trunk_bytes(name, tmp.data(), elems * 2, err)) return false;
             } else {
                 err = name + ": expected BF16/F32 in .strata, got " + td->format;
                 return false;
@@ -1104,9 +1109,9 @@ struct NcEngine::Impl {
         dst = g.dev_alloc<float>(elems, err);
         if (!dst) return false;
         std::vector<float> tmp;
-        if (is_strata) {
+        if (active_is_strata()) {
             tmp.resize(elems);
-            if (!strata.read_trunk_bytes(name, tmp.data(), elems * sizeof(float), err)) return false;
+            if (!active_strata().read_trunk_bytes(name, tmp.data(), elems * sizeof(float), err)) return false;
         } else {
             if (!st.read_as_f32(name, tmp, elems, err)) return false;
         }
@@ -1164,8 +1169,8 @@ struct NcEngine::Impl {
             g.max_linear_elems = std::max(g.max_linear_elems, (size_t)N * (size_t)K);
             g.max_linear_io    = std::max(g.max_linear_io, (size_t)(N + K));
         }
-        if (is_strata) {
-            const StrataTensorDesc* td = strata.find_trunk(weight_name);
+        if (active_is_strata()) {
+            const StrataTensorDesc* td = active_strata().find_trunk(weight_name);
             if (!td) { err = "missing .strata linear weight: " + weight_name; return false; }
             if (td->format == "BF16") {
                 out.qtype = NcQuantType::BF16;
@@ -1178,7 +1183,7 @@ struct NcEngine::Impl {
                 kquant_linear_count++;
                 if (track_prefill_deq) g.max_deq_elems = std::max(g.max_deq_elems, (size_t)N * (size_t)K);
                 std::vector<uint8_t> buf(td->bytes);
-                if (!strata.read_trunk_bytes(weight_name, buf.data(), td->bytes, err)) return false;
+                if (!active_strata().read_trunk_bytes(weight_name, buf.data(), td->bytes, err)) return false;
                 out.raw = g.dev_alloc<uint8_t>(td->bytes, err);
                 if (!out.raw) return false;
                 NC_CUDA_CHECK(cudaMemcpy(out.raw, buf.data(), td->bytes, cudaMemcpyHostToDevice));
@@ -1255,7 +1260,7 @@ struct NcEngine::Impl {
     bool try_upload_linear_stacked(GpuCtx& g, const std::vector<std::pair<std::string, int>>& items,
                                    int K, NcLinearWeight& out, bool& stacked, std::string& err) {
         stacked = false;
-        if (items.empty() || is_strata) return true;
+        if (items.empty() || active_is_strata()) return true;
         const TensorLoc* loc0 = st.find(items[0].first);
         if (!loc0) { err = "missing linear weight: " + items[0].first; return false; }
         const bool is_bf16 = (loc0->dtype == "BF16");
@@ -1396,8 +1401,8 @@ struct NcEngine::Impl {
         if (has_wide_shortcut) {
             if (!upload_f32(g, prefix + ".shortcut_moe_reader.read_logit", 3, m.d_shortcut_read_logit, err)) return false;
         }
-        if (is_strata ? strata.has_trunk(prefix + ".shortcut_moe_pre_norm.weight")
-                      : (st.find(prefix + ".shortcut_moe_pre_norm.weight") != nullptr)) {
+        if (active_is_strata() ? active_strata().has_trunk(prefix + ".shortcut_moe_pre_norm.weight")
+                               : (st.find(prefix + ".shortcut_moe_pre_norm.weight") != nullptr)) {
             if (!upload_bf16(g, prefix + ".shortcut_moe_pre_norm.weight", H, m.shortcut_pre_norm, err)) return false;
         }
         if (!upload_linear(g, prefix + ".gate.weight", E, H, m.gate, err)) return false;
@@ -1405,7 +1410,7 @@ struct NcEngine::Impl {
             if (!upload_f32(g, prefix + ".router_biases", E, m.router_biases, err)) return false;
         }
         if (!upload_linear(g, prefix + ".routed_expert_down_proj.weight", L, H, m.down_proj, err)) return false;
-        if (is_strata && !strata.has_trunk(prefix + ".routed_expert_norm.weight")) {
+        if (active_is_strata() && !active_strata().has_trunk(prefix + ".routed_expert_norm.weight")) {
             m.latent_norm = g.dev_alloc<__nv_bfloat16>((size_t)L, err);
             if (!m.latent_norm) return false;
             std::vector<uint16_t> ones((size_t)L, 0x3F80u);
@@ -1418,17 +1423,18 @@ struct NcEngine::Impl {
         if (!upload_linear(g, prefix + ".shared_experts.w2.weight", H, I, m.shared_w2, err)) return false;
 
         m.slices.resize((size_t)E);
-        if (is_strata) {
+        if (active_is_strata()) {
             m.is_strata = true;
             m.strata_gu_code.resize((size_t)E);
             m.strata_dn_code.resize((size_t)E);
             m.strata_dn_off.resize((size_t)E);
             m.strata_body_bytes.resize((size_t)E);
-            const auto& dir = strata.reader.expert_directory();
+            const auto& dir = active_strata().reader.expert_directory();
             if (m.strata_moe_layer < 0 || (size_t)(m.strata_moe_layer + 1) * (size_t)E > dir.size()) {
                 err = "invalid .strata expert directory for layer " + std::to_string(m.strata_moe_layer);
                 return false;
             }
+            size_t max_eb = 0;
             for (int e = 0; e < E; ++e) {
                 const auto& ent = dir[(size_t)m.strata_moe_layer * (size_t)E + (size_t)e];
                 m.strata_gu_code[(size_t)e] = ent.gu_code_id;
@@ -1437,6 +1443,11 @@ struct NcEngine::Impl {
                 m.strata_body_bytes[(size_t)e] = (size_t)ent.body_bytes;
                 m.slices[(size_t)e].fmt = ExpertFmt::STRATA_MIXED;
                 m.slices[(size_t)e].nbytes = (size_t)ent.body_bytes;
+                max_eb = std::max(max_eb, (size_t)ent.body_bytes);
+            }
+            if (max_eb > m.eb.total()) {
+                m.eb.w1_packed = max_eb; m.eb.w1_scale = 0;
+                m.eb.w2_packed = 0;      m.eb.w2_scale = 0;
             }
         } else {
         for (int e = 0; e < E; ++e) {
@@ -1771,7 +1782,7 @@ struct NcEngine::Impl {
     bool gguf_try_upload_linear_stacked(const NcGgufDir& src, GpuCtx& g, const std::vector<std::pair<std::string, int>>& items,
                                         int K, NcLinearWeight& out, bool& stacked, std::string& err) {
         stacked = false;
-        if (items.empty() || is_strata) return true;
+        if (items.empty() || active_is_strata()) return true;
         const GgufTensorInfo* ti0 = src.find(items[0].first);
         if (!ti0) { err = "missing GGUF linear weight: " + items[0].first; return false; }
         NcQuantType qt = ti0->qtype;
@@ -2173,7 +2184,7 @@ struct NcEngine::Impl {
         const int E = cfg.num_experts;
         std::vector<int> exp_ids((size_t)E);
         std::iota(exp_ids.begin(), exp_ids.end(), 0);
-        const float* strp_layer = (!hot_counts && m.strata_moe_layer >= 0 &&
+        const float* strp_layer = (!strata_override && !hot_counts && m.strata_moe_layer >= 0 &&
                                    (size_t)(m.strata_moe_layer + 1) * (size_t)E <= strata_strp_prior.size())
                                       ? (strata_strp_prior.data() + (size_t)m.strata_moe_layer * (size_t)E)
                                       : nullptr;
@@ -2183,6 +2194,13 @@ struct NcEngine::Impl {
         } else if (strp_layer) {
             std::stable_sort(exp_ids.begin(), exp_ids.end(),
                              [strp_layer](int a, int b) { return strp_layer[a] > strp_layer[b]; });
+        } else if (!active_strata().hot_expert_ids.empty()) {
+            std::vector<uint8_t> is_hot((size_t)E, 0);
+            for (int id : active_strata().hot_expert_ids) {
+                if (id >= 0 && id < E) is_hot[(size_t)id] = 1;
+            }
+            std::stable_sort(exp_ids.begin(), exp_ids.end(),
+                             [&is_hot](int a, int b) { return is_hot[(size_t)a] > is_hot[(size_t)b]; });
         }
 
         m.vram_slots = std::min(slots, E);
@@ -2200,8 +2218,9 @@ struct NcEngine::Impl {
 
         std::vector<bool> in_vram((size_t)E, false);
         std::vector<bool> in_peer((size_t)E, false);
+        const bool has_priority = (hot_counts != nullptr || strp_layer != nullptr || !active_strata().hot_expert_ids.empty());
         nc_assign_vram_peer_slots(exp_ids, m.vram_slots, m.peer_vram_slots,
-                                  (hot_counts != nullptr || strp_layer != nullptr),
+                                  has_priority,
                                   m.expert_to_slot, m.slot_to_expert, m.slot_last_use,
                                   m.peer_expert_to_slot, m.peer_slot_to_expert, in_vram, in_peer);
         m.lru_clock = 1;
@@ -2238,19 +2257,19 @@ struct NcEngine::Impl {
             const bool need_host = !(in_peer[(size_t)e] || (in_vram[(size_t)e] && skip_host_for_vram));
             if (need_host) {
                 uint8_t* dst = m.host_arena.get() + m.slices[(size_t)e].w1_off;
-                if (!strata.read_expert_body(dir_idx, dst, nb, err)) return false;
+                if (!active_strata().read_expert_body(dir_idx, dst, nb, err)) return false;
                 if (in_vram[(size_t)e]) {
                     int s = m.expert_to_slot[(size_t)e];
                     cudaSetDevice(g.dev_id);
                     NC_CUDA_CHECK(cudaMemcpy(m.gpu_slot_base(s, m.eb), dst, nb, cudaMemcpyHostToDevice));
                 }
             } else if (in_vram[(size_t)e]) {
-                if (!strata.read_expert_body(dir_idx, stage.data(), nb, err)) return false;
+                if (!active_strata().read_expert_body(dir_idx, stage.data(), nb, err)) return false;
                 int s = m.expert_to_slot[(size_t)e];
                 cudaSetDevice(g.dev_id);
                 NC_CUDA_CHECK(cudaMemcpy(m.gpu_slot_base(s, m.eb), stage.data(), nb, cudaMemcpyHostToDevice));
             } else if (in_peer[(size_t)e] && peer_p && peer_p->active()) {
-                if (!strata.read_expert_body(dir_idx, stage.data(), nb, err)) return false;
+                if (!active_strata().read_expert_body(dir_idx, stage.data(), nb, err)) return false;
                 int ps = m.peer_expert_to_slot[(size_t)e];
                 cudaSetDevice(peer_p->dev_id);
                 NC_CUDA_CHECK(cudaMemcpy(m.peer_slot_base(ps, m.eb), stage.data(), nb, cudaMemcpyHostToDevice));
@@ -3480,6 +3499,9 @@ void NcEngine::unload() {
     impl_->st.close();
     impl_->gguf.close();
     impl_->mtp_gguf.close();
+    impl_->mtp_strata.reader.close();
+    impl_->strata_override = nullptr;
+    impl_->has_mtp_strata = false;
     impl_->mmproj.unload();
     impl_->is_gguf = false;
     impl_->has_mtp_gguf = false;
@@ -3647,6 +3669,23 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             cfg_.mtp_n_layers = 1;
             cfg_.mtp_is_moe = true;
             cfg_.mtp_shortcut_moe = impl_->mtp_gguf.has(bpref + ".ffn_pre_exp_norm.weight");
+        } else if (StrataModelFile::is_strata_file(opts.mtp_dir)) {
+            if (!impl_->mtp_strata.open(opts.mtp_dir, err)) return false;
+            if (!impl_->is_strata) {
+                const StrataTensorDesc* e8p = impl_->mtp_strata.find_trunk("sq.e8p_tables");
+                if (!e8p || e8p->bytes != 2048 ||
+                    !impl_->mtp_strata.read_trunk_bytes("sq.e8p_tables", impl_->strata_e8p_table.data(), 2048, err)) {
+                    err = "Missing/invalid sq.e8p_tables in MTP .strata: " + err;
+                    return false;
+                }
+                nc_e8p_set_table(impl_->strata_e8p_table.data());
+            }
+            impl_->has_mtp_strata = true;
+            cfg_.has_mtp = true;
+            cfg_.mtp_depth = 3;
+            cfg_.mtp_n_layers = 1;
+            cfg_.mtp_is_moe = true;
+            cfg_.mtp_shortcut_moe = impl_->mtp_strata.has_trunk("mtp_layers.0.shortcut_moe_pre_norm.weight");
         } else {
             if (!impl_->st.open(opts.mtp_dir, err)) return false;
             NcConfig mtp_cfg;
@@ -4191,7 +4230,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
 
         const bool embedded_mtp = cfg_.gguf_mtp_block >= 0 && opts.mtp_dir.empty();
         const bool use_gguf_mtp = impl_->has_mtp_gguf || embedded_mtp;
-        if (opts.load_mtp && cfg_.has_mtp && (use_gguf_mtp || impl_->st.find("mtp_linear.weight"))) {
+        if (opts.load_mtp && cfg_.has_mtp && (use_gguf_mtp || impl_->has_mtp_strata || impl_->st.find("mtp_linear.weight"))) {
             auto& m = impl_->mtp;
             m.gpu_slot = n_gpus - 1;
             if (use_gguf_mtp) {
@@ -4208,14 +4247,21 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 if (!impl_->gguf_upload_bf16(msrc, gl, bp + ".ffn_norm.weight", H, m.ffn_norm, err)) return false;
                 if (!impl_->gguf_load_moe_dense_only(msrc, gl, bp, cfg_, m.moe, err, false)) return false;
             } else {
-                if (!impl_->upload_bf16(gl, "mtp_norm_e.weight", H, m.norm_e, err)) return false;
-                if (!impl_->upload_bf16(gl, "mtp_norm_h.weight", H, m.norm_h, err)) return false;
-                if (!impl_->upload_linear(gl, "mtp_linear.weight", H, 2 * H, m.linear, err)) return false;
-                if (!impl_->upload_bf16(gl, "mtp_norm.weight", H, m.final_norm, err)) return false;
-                if (!impl_->upload_bf16(gl, "mtp_layers.0.attention_norm.weight", H, m.attn_norm, err)) return false;
-                if (!impl_->load_dsa(gl, "mtp_layers.0.attention", cfg_, m.dsa, err)) return false;
-                if (!impl_->upload_bf16(gl, "mtp_layers.0.ffn_norm.weight", H, m.ffn_norm, err)) return false;
-                if (!impl_->load_moe_dense_only(gl, "mtp_layers.0", cfg_, false, m.moe, err)) return false;
+                if (impl_->has_mtp_strata) {
+                    impl_->strata_override = &impl_->mtp_strata;
+                    m.moe.strata_moe_layer = 0;
+                }
+                bool ok_mtp =
+                    impl_->upload_bf16(gl, "mtp_norm_e.weight", H, m.norm_e, err) &&
+                    impl_->upload_bf16(gl, "mtp_norm_h.weight", H, m.norm_h, err) &&
+                    impl_->upload_linear(gl, "mtp_linear.weight", H, 2 * H, m.linear, err) &&
+                    impl_->upload_bf16(gl, "mtp_norm.weight", H, m.final_norm, err) &&
+                    impl_->upload_bf16(gl, "mtp_layers.0.attention_norm.weight", H, m.attn_norm, err) &&
+                    impl_->load_dsa(gl, "mtp_layers.0.attention", cfg_, m.dsa, err) &&
+                    impl_->upload_bf16(gl, "mtp_layers.0.ffn_norm.weight", H, m.ffn_norm, err) &&
+                    impl_->load_moe_dense_only(gl, "mtp_layers.0", cfg_, false, m.moe, err);
+                impl_->strata_override = nullptr;
+                if (!ok_mtp) return false;
             }
             if (!impl_->alloc_dsa_cache(gl, m.cache, cfg_, opts, err)) return false;
             if (!(gl.d_mtp_concat     = gl.dev_alloc<__nv_bfloat16>((size_t)Tmax * 2 * H, err))) return false;
@@ -4541,11 +4587,13 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             const bool use_gguf_exp = (mp->gguf_src != nullptr);
             PeerCtx* peer_arg = (gi == 0 && impl_->peer.active()) ? &impl_->peer : nullptr;
             int peer_sl_arg   = (gi == 0 && impl_->peer.active()) ? peer_slots_per_layer : 0;
+            if (mp == &impl_->mtp.moe && impl_->has_mtp_strata) impl_->strata_override = &impl_->mtp_strata;
             bool ok = mp->is_strata
                 ? impl_->strata_load_moe_experts_placed(g, *mp, cfg_, slots_per_layer, opts.promote_thresh, err, peer_arg, peer_sl_arg, hot_ptr)
                 : (use_gguf_exp
                     ? impl_->gguf_load_moe_experts_placed(g, *mp, cfg_, slots_per_layer, opts.promote_thresh, err, peer_arg, peer_sl_arg, hot_ptr)
                     : impl_->load_moe_experts_placed(g, *mp, cfg_, slots_per_layer, opts.promote_thresh, err, peer_arg, peer_sl_arg, hot_ptr));
+            impl_->strata_override = nullptr;
             if (!ok) return false;
             if (opts.promote_thresh > 0 && !mp->pinned_mxfp4_no_host) {
                 NC_CUDA_CHECK(cudaEventCreateWithFlags(&mp->promo_ev, cudaEventDisableTiming));

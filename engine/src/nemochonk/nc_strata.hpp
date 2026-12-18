@@ -35,6 +35,7 @@ struct StrataModelFile {
     bool w2_apply_fwht = true;
     uint64_t strp_prior_off = 0;
     uint64_t strp_prior_bytes = 0;
+    std::vector<int> hot_expert_ids;
     std::unordered_map<std::string, StrataTensorDesc> trunk;
 
     static bool is_strata_file(const std::string& p) {
@@ -237,6 +238,21 @@ private:
                 if (!p.parse_bool(w2_apply_fwht)) return false;
             } else if (key == "section2_layout") {
                 if (!parse_section2(p)) return false;
+            } else if (key == "hot_expert_ids") {
+                p.skip_ws();
+                if (p.pos >= p.s.size() || p.s[p.pos] != '[') return false;
+                ++p.pos; p.skip_ws();
+                if (p.pos < p.s.size() && p.s[p.pos] == ']') { ++p.pos; }
+                else {
+                    while (p.pos < p.s.size()) {
+                        int64_t v = 0; if (!p.parse_int(v)) return false;
+                        hot_expert_ids.push_back((int)v);
+                        p.skip_ws();
+                        if (p.pos < p.s.size() && p.s[p.pos] == ',') { ++p.pos; continue; }
+                        if (p.pos < p.s.size() && p.s[p.pos] == ']') { ++p.pos; break; }
+                        return false;
+                    }
+                }
             } else if (key == "trunk_tensors") {
                 if (!parse_trunk_tensors(p)) return false;
             } else {

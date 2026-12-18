@@ -242,7 +242,14 @@ inline uint64_t strata_manifest_expert_count(const std::string& json) {
     std::string a, b;
     if ((!strata_manifest_top_value(json, "num_physical_layers", false, a) &&
          !strata_manifest_top_value(json, "num_moe_layers", false, a)) ||
-        !strata_manifest_top_value(json, "num_experts_per_layer", false, b)) return 0;
+        !strata_manifest_top_value(json, "num_experts_per_layer", false, b)) {
+        if (strata_manifest_top_value(json, "num_experts", false, b)) {
+            const unsigned long long ne = std::strtoull(b.c_str(), nullptr, 10);
+            if (ne == 0 || ne > (1u << 20)) return UINT64_MAX;
+            return static_cast<uint64_t>(ne);
+        }
+        return 0;
+    }
     const unsigned long long nl = std::strtoull(a.c_str(), nullptr, 10), ne = std::strtoull(b.c_str(), nullptr, 10);
     if (nl == 0 || ne == 0 || nl > (1u << 20) || ne > (1u << 20)) return UINT64_MAX;
     return static_cast<uint64_t>(nl) * ne;
