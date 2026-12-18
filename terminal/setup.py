@@ -54,7 +54,6 @@ import os
 import platform
 import re
 import shutil
-import struct
 import subprocess
 import sys
 import textwrap
@@ -2957,13 +2956,11 @@ def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | Non
 
 def whole_shard(s: Path) -> bool:
     """A shard as long as its own tensor directory says (check_shards' test, without stopping setup)."""
-    sys.path.insert(0, str(ROOT / "tools"))
-    from gguf_reader import GGUFFile
+    from strata_control import gguf_preflight
     try:
-        g = GGUFFile(s)
-        return s.stat().st_size >= g.data_start + max((t.offset + (t.expected_bytes() or 0) for t in g.tensors),
-                                                     default=0)
-    except (OSError, ValueError, struct.error):
+        g = gguf_preflight.directory(s)
+        return s.stat().st_size >= g.data_start + max((t.offset + (t.bytes or 0) for t in g.tensors), default=0)
+    except (OSError, ValueError):
         return False
 
 
@@ -3551,16 +3548,15 @@ def check_shards(shards):
     its own tensor directory says (the header is read, the data is not): a truncated copy (--gguf-dir, a .part
     renamed by hand, a download finished by an older setup) otherwise passes as a model file and the engine
     fails much later, at the first tensor that runs past the end."""
-    sys.path.insert(0, str(ROOT / "tools"))
-    from gguf_reader import GGUFFile
+    from strata_control import gguf_preflight
     for s in shards:
         if not s.exists():
             fail(f"missing {s}")
         try:
-            g = GGUFFile(s)
-        except (ValueError, struct.error) as e:
+            g = gguf_preflight.directory(s)
+        except ValueError as e:
             fail(f"{s.name} is not a whole GGUF shard ({e})", "delete it and run setup again")
-        need = g.data_start + max((t.offset + (t.expected_bytes() or 0) for t in g.tensors), default=0)
+        need = g.data_start + max((t.offset + (t.bytes or 0) for t in g.tensors), default=0)
         have = s.stat().st_size
         if not g.tensors:
             # #2346: a metadata-only shard (Unsloth's UD-Q5_K_XL 00001, 10,946,618 bytes) ends at its header: the
@@ -13739,9 +13735,7 @@ def mac_control_setup(a) -> int:
     profile = ROOT / "data" / "expert-profile.bin"
     neutral = getattr(__import__("strata_control.setup_config", fromlist=["x"]), "neutral_profile_if_other_shape", None)       # (f-0213-p8merge: F4, the owner's line)
     if neutral is not None and fam.get("feed") and shards:       # a feed model of another shape than the shipped profile's: a neutral profile for the file's layers x experts
-        sys.path.insert(0, str(ROOT / "tools"))
-        from gguf_reader import GGUFFile
-        profile = neutral(profile, shards[0], pack, GGUFFile, say)
+        profile = neutral(profile, shards[0], pack, say)
     args = MF.engine_args(pack, shards, rt, ctx, stream, ram, profile, model)     # Unsloth: --native the repacked file, --ple-gguf the table's shard
     cfg = {"exe": engine_exe(Path("engine")), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
            "model_name": f"{fam['name']}-{model.lower()}", "log": str(home() / f"strata-{tag.lower()}.log"),
@@ -15045,15 +15039,14 @@ def main() -> int:
 
     # ---- 7. the start script
     step(7, "writing the start script")
-    sys.path.insert(0, str(ROOT / "tools"))
-    from gguf_reader import GGUFFile                   # the PLE table's shard: shard 2 (original) or 1 (Swift)
+    from strata_control import gguf_preflight          # the PLE table's shard: shard 2 (original) or 1 (Swift)
     if ready:   # the dense GGUF as --native and --native-dense-gguf (--native alone would look for a second shard),
         rp = ready_paths(model, models_dir)            # the FP8 n-gram table, the BF16 token embedding
         ple = rp["ple"]
         model_args = ["--pack", str(pack), "--native", str(rp["dense"]), "--native-dense-gguf", str(rp["dense"]),
                       "--ple-gguf", str(ple), *(["--embd-gguf", str(rp["embd"])] if "embd" in rp else [])]
     else:
-        ple = next((s for s in shards if any(t.name == "per_layer_token_embd.weight" for t in GGUFFile(s).tensors)), None)
+        ple = next((s for s in shards if any(t.name == "per_layer_token_embd.weight" for t in gguf_preflight.directory(s).tensors)), None)
         if ple is None:
             fail("the model has no per_layer_token_embd tensor (is this a Qwen3.8-Flash-Next GGUF?)")
         # (a 4-shard file: the engine finds the PLE table's shard itself from shard 1, the measured setup)
@@ -15061,7 +15054,7 @@ def main() -> int:
                       *(["--ple-gguf", str(ple)] if len(shards) <= 2 else [])]
     from strata_control import setup_config            # the seam: the lines that built the run config live in strata_control/setup_config.py
     _built = setup_config.config_for(setup_config.SetupInputs(
-        a=a, adopted=adopted, chosen=chosen, cuda_tk=cuda_tk, draft_vocab=draft_vocab, eng=eng, engine_ver=engine_ver, esp=esp, fam=fam, family=family, gpu=gpu, hip=hip, in_budget=in_budget, lib_dirs=lib_dirs, low_ram=low_ram, meta=meta, mmproj=mmproj, model=model, model_args=model_args, models_dir=models_dir, multi=multi, pack=pack, ple=ple, port=port, q4_split=q4_split, ram=ram, reader=reader, ready=ready, rope_scale=rope_scale, rt=rt, scaling=scaling, shards=shards, tag=tag, vision=vision, ctx=ctx, kv=kv, resident=resident, budget=budget, GGUFFile=GGUFFile), sys.modules[__name__])
+        a=a, adopted=adopted, chosen=chosen, cuda_tk=cuda_tk, draft_vocab=draft_vocab, eng=eng, engine_ver=engine_ver, esp=esp, fam=fam, family=family, gpu=gpu, hip=hip, in_budget=in_budget, lib_dirs=lib_dirs, low_ram=low_ram, meta=meta, mmproj=mmproj, model=model, model_args=model_args, models_dir=models_dir, multi=multi, pack=pack, ple=ple, port=port, q4_split=q4_split, ram=ram, reader=reader, ready=ready, rope_scale=rope_scale, rt=rt, scaling=scaling, shards=shards, tag=tag, vision=vision, ctx=ctx, kv=kv, resident=resident, budget=budget), sys.modules[__name__])
     cfg, cfg_path, cal, args, ctx, kv, resident = (_built.cfg, _built.cfg_path, _built.cal, _built.args, _built.ctx, _built.kv, _built.resident)
     write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None, explicit_args(a),
                        after_carry=(lambda c: uma_cache_guard(c, model, gpu)) if gpu.get("uma") else None)

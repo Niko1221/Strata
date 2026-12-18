@@ -22,6 +22,7 @@ anything reaching for the internet fails loudly. It then checks, through the bun
     strata-prepare pack-index     bin/strata-prepare must write the index of a one-tensor canonical pack (setup's step 6 on the canonical route)
     strata-prepare qwen4-pack-fix bin/strata-prepare must write the expert table of a tiny .strata (setup's preparation of the Qwen4 .strata tiers)
     strata-prepare dflash2-pack   bin/strata-prepare must pack a tiny DFlash2 checkpoint (the drafter's download is packed this way)
+    gguf_preflight.directory(...) bin/strata-gguf must list that GGUF's tensors for setup (its check that a shard is whole, the n-gram table's shard)
     strata-prepare metal-repack   bin/strata-prepare must repack a tiny GGUF for the Metal engine, its n-gram table left out (the Mac install of Unsloth's sets)
     strata-prepare strata-pack    bin/strata-prepare must build and verify the canonical pack of that GGUF (the Q2_0 AVX-512 route, without experts)
     strata-prepare mtp-fetch      bin/strata-prepare must check a draft layer's tensors against their pinned SHA-256 (setup's check of an install; no network)
@@ -332,6 +333,12 @@ def main() -> int:
         head += bytes(-len(head) % 32)
         tiny_gguf = sandbox / "tiny-mac.gguf"
         tiny_gguf.write_bytes(head + struct.pack("<4f", 1, 2, 3, 4) + bytes(16) + struct.pack("<4f", 5, 6, 7, 8))
+        listing = ("import sys\nsys.path.insert(0, '.')\nfrom strata_control import gguf_preflight\nd = gguf_preflight.directory(sys.argv[1])\n"
+                   "print(d.metadata['general.architecture'], [(t.name, t.type_name, t.offset, t.bytes) for t in d.tensors])\n")
+        r = run([str(python), "-c", listing, str(tiny_gguf)], env, root)
+        check("bin/strata-gguf lists a GGUF's tensors", r["rc"] == 0
+              and "qwen35moe [('token_embd.weight', 'F32', 0, 16), ('per_layer_token_embd.weight', 'F32', 32, 16)]" in r["stdout"],
+              rc=r["rc"], output=r["stdout"].strip()[-300:], stderr=r["stderr"].strip()[-300:])
         r = run([str(prepare), "metal-repack", "--shard1", str(tiny_gguf), "--out", str(sandbox / "tiny-metal.gguf"), "--verify"], env, root)
         check("bin/strata-prepare repacks a GGUF for the Metal engine", r["rc"] == 0 and "1 tensors (1 dense, 0 expert)" in r["stdout"]
               and "verify: 1 tensors, SHA-256 identical" in r["stdout"] and "n-gram table: " in r["stdout"] and (sandbox / "tiny-metal.gguf").stat().st_size == 32768,

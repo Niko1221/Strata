@@ -424,12 +424,8 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         return None, problems
     if feed:
         # a model of another shape than the shipped profile's (48 x 512) gets a neutral profile in its pack folder, as setup.py does for it (the owner's line)
-        tools = str(Path(src) / "tools")
-        if tools not in sys.path:
-            sys.path.insert(0, tools)
-        from gguf_reader import GGUFFile
         from strata_control.setup_config import neutral_profile_if_other_shape
-        profile = neutral_profile_if_other_shape(profile, shards[0], pack, GGUFFile, (lambda line: notes.append(line.strip())) if notes is not None else (lambda line: None))
+        profile = neutral_profile_if_other_shape(profile, shards[0], pack, (lambda line: notes.append(line.strip())) if notes is not None else (lambda line: None))
     mtp = Path(data_dir) / "mtp" / "rt"
     args = ["--pack", str(pack), "--native", str(shards[0])]
     if family != "unsloth" and not feed and (len(shards) > 1 or family == "gyro"):            # Gyro's one file holds the n-gram table too

@@ -60,7 +60,7 @@ class ProbeLib:
 
 
 class FakeGGUF:
-    """The model file reader: no tensors, so the n-gram table's size is setup's default."""
+    """The model file's directory: no tensors, so the n-gram table's size is setup's default."""
 
     def __init__(self, path):
         self.tensors = []
@@ -120,10 +120,10 @@ def _qwen(setup, world: World, lib: ProbeLib, say) -> tuple[dict, dict]:
         gpu=gpu, hip=hip, in_budget=in_budget, lib_dirs=[], low_ram=low_ram, meta={"version": "0.2.12"}, mmproj=world.models / fam.get("mmproj", setup.MMPROJ),
         model=model, model_args=model_args, models_dir=world.gguf_dir, multi=[], pack=world.pack, ple=ple, port=8080, q4_split=False, ram=ram,
         reader=reader, ready=False, rope_scale=1.0, rt=world.mtp, scaling=None, shards=shards, tag=tag, vision=vision, ctx=ctx, kv=kv,
-        resident=resident, budget=budget, GGUFFile=FakeGGUF)
+        resident=resident, budget=budget)
     summary = {"family": family, "model": model, "ram_gb": ram, "gpu": {k: gpu[k] for k in sorted(gpu) if k not in ("driver",)}, "context": ctx, "kv": kv,
                "vision": vision, "low_ram": low_ram, "resident": resident, "ram_budget_gib": budget, "in_budget": in_budget, "engine_version": "0.2.12"}
-    with contextlib.redirect_stdout(say):
+    with contextlib.redirect_stdout(say), mock.patch.object(setup_config.gguf_preflight, "directory", FakeGGUF):
         built = setup_config.config_for(inp, lib)
     return built.cfg, summary
 

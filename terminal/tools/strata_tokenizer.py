@@ -239,21 +239,35 @@ class Tokenizer:
     # -------------------------------------------------------------- constructors
     @classmethod
     def from_gguf(cls, path) -> "Tokenizer":
-        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-        from gguf_reader import GGUFFile
-        md = GGUFFile(pathlib.Path(path)).metadata
-        need = ["tokenizer.ggml.tokens", "tokenizer.ggml.merges"]
-        missing = [k for k in need if k not in md]
-        if missing:
-            raise ValueError("GGUF is missing %s; it does not carry a tokenizer" % ", ".join(missing))
-        model = md.get("tokenizer.ggml.model")
-        if model != "gpt2":
-            raise ValueError("expected a byte-level BPE tokenizer (model 'gpt2'), got %r" % model)
-        special = {k: int(md[k]) for k in md
-                   if k.startswith("tokenizer.ggml.") and k.endswith("_token_id")}
-        return cls(list(md["tokenizer.ggml.tokens"]), list(md["tokenizer.ggml.merges"]),
-                   list(md.get("tokenizer.ggml.token_type") or []) or None,
-                   md.get("tokenizer.ggml.pre", "qwen35"), special)
+        """The tokenizer of a GGUF, extracted as setup extracts it (bin/strata-prepare tokenizer) into a temporary pack folder; a GGUF the
+        extraction refuses is a ValueError with its reason."""
+        import subprocess
+        import tempfile
+        root = pathlib.Path(__file__).resolve().parents[1]
+        if str(root) not in sys.path:
+            sys.path.insert(0, str(root))
+        from strata_control import native_helpers
+        with tempfile.TemporaryDirectory(prefix="strata-tokenizer-") as out:
+            done = subprocess.run([str(native_helpers.program("prepare")), "tokenizer", "--gguf", str(path), "--out", out],
+                                  capture_output=True, text=True, errors="replace")
+            if done.returncode != 0:
+                why = (done.stderr.strip().splitlines() or ["the extraction failed"])[-1]
+                raise ValueError(why.removeprefix("strata-prepare: "))
+            return cls.from_pack(pathlib.Path(out) / "tokenizer")
+
+    @classmethod
+    def from_pack(cls, folder) -> "Tokenizer":
+        """The tokenizer of a pack's tokenizer/ folder (vocab.json, merges.txt, token_type.json, and tokenizer.json's pre, special ids and
+        normalizer)."""
+        folder = pathlib.Path(folder)
+        vocab = json.loads((folder / "vocab.json").read_text(encoding="utf-8"))
+        tokens = [None] * len(vocab)
+        for t, i in vocab.items():
+            tokens[i] = t
+        merges = (folder / "merges.txt").read_text(encoding="utf-8")
+        cfg = json.loads((folder / "tokenizer.json").read_text(encoding="utf-8"))
+        return cls(tokens, merges.split("\n") if merges else [], json.loads((folder / "token_type.json").read_text(encoding="utf-8")),
+                   cfg.get("pre") or "qwen35", cfg.get("special_ids") or None, normalizer=cfg.get("normalizer"))
 
     @classmethod
     def from_hf(cls, tokenizer_json, pre: str = "gpt-4o", special_ids: dict[str, int] | None = None) -> "Tokenizer":

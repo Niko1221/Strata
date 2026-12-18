@@ -125,7 +125,7 @@ PAYLOAD = (
     "docs/MANAGEMENT_PROTOCOL.md",
     "docs/TERMINAL_LAUNCH.md",         # the README below points at it (`strata launch`); it used to be missing from the archive
     "data/gguf_fingerprints.json",     # `strata models import --plan` names a known file set from this table
-    "data/ggml_types.json",            # tools/gguf_reader.py reads its ggml type table here (bin/strata-gguf has it built in)
+    "data/ggml_types.json",            # strata_control/gguf_preflight.py reads its ggml type table here (bin/strata-gguf has it built in)
     "data/tokenizer_split.json",       # tools/strata_tokenizer.py reads its split rules here (bin/strata-prepare has them built in)
     "data/net_words.json",             # strata_control/fetch.py reads the network rule's words here (the Rust programs have them built in)
     "bench/prompts/standard-v1",       # `strata bench run` (the standard benchmark) sends these frozen requests; hashed byte for byte
@@ -135,7 +135,6 @@ PAYLOAD = (
 #: installation/preparation code out of the serving import graph.
 TOOLS_SUBSET = (
     "strata_tokenizer.py",
-    "gguf_reader.py",
 )
 
 #: What `strata launch` and the desktop app's installer need on top of the read-only terminal: the model catalog and GPU probe
@@ -148,7 +147,7 @@ INSTALLER_FILES = ("setup.py",)
 #: list in 0.1.47, so every launch after a tune failed (#3613, #3467). setup_tool_imports() below also reads setup.py itself, so a tools/
 #: module it starts to import is never forgotten again; tests/terminal/test_bundle_imports.py checks the staged bundle.
 INSTALLER_TOOLS = ("strata_mcp", "draft_vocab",
-                   "strata_tokenizer", "gguf_reader", "calibrate")
+                   "strata_tokenizer", "calibrate")
 #: tools run BY PATH (`python tools/.../x.py`) by setup.py, strata_cli or strata_control: no import names them, so setup_tool_imports() cannot find
 #: them.  setup.py's by-path tools (nvfp4_local_pack, strata_bench) were missing from the bundle once.
 #: tests/terminal/test_bundle_tools_paths.py reads the by-path references out of the source and fails when one is missing from the bundle.

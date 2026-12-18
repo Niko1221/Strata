@@ -173,8 +173,9 @@ class ControlModeTests(unittest.TestCase):
         finally:
             sys.path.pop(0)
         tools = stage.local_imports(ROOT, stage.INSTALLER_TOOLS)
-        for need in ("strata_mcp", "gguf_reader", "strata_tokenizer", "draft_vocab", "calibrate"):
+        for need in ("strata_mcp", "strata_tokenizer", "draft_vocab", "calibrate"):
             self.assertIn(need, tools)
+        self.assertNotIn("gguf_reader", tools)                     # GGUF headers are read by bin/strata-gguf
         out = Path(self.tmp.name) / "control"
         out.mkdir()
         record = stage.add_installer(out)

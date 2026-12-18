@@ -4,6 +4,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -22,14 +23,16 @@ class NeutralProfile(unittest.TestCase):
     def test_the_shipped_shape_keeps_the_shipped_profile(self):
         shipped = ROOT / "data" / "expert-profile.bin"
         with tempfile.TemporaryDirectory() as d:
-            self.assertEqual(setup_config.neutral_profile_if_other_shape(shipped, "x.gguf", d, Fake(48, 512)), shipped)
+            with mock.patch.object(setup_config.gguf_preflight, "directory", Fake(48, 512)):
+                self.assertEqual(setup_config.neutral_profile_if_other_shape(shipped, "x.gguf", d), shipped)
             self.assertEqual(list(Path(d).iterdir()), [])
 
     def test_another_shape_gets_every_pair_once_in_the_engines_format(self):
         shipped = ROOT / "data" / "expert-profile.bin"
         with tempfile.TemporaryDirectory() as d:
             said = []
-            out = setup_config.neutral_profile_if_other_shape(shipped, "x.gguf", d, Fake(4, 256), said.append)
+            with mock.patch.object(setup_config.gguf_preflight, "directory", Fake(4, 256)):
+                out = setup_config.neutral_profile_if_other_shape(shipped, "x.gguf", d, said.append)
             self.assertEqual(out.name, "expert-profile-4x256.bin")
             blob = out.read_bytes()
             self.assertEqual(blob[:4], b"STRP")

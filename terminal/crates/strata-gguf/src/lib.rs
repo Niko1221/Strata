@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Number;
+use serde_json::{Map, Number};
 
 pub mod model;
 
@@ -66,6 +66,29 @@ pub struct Identity {
     pub split_count: Option<Number>,
     pub tensor_count: u64,
     pub tensor_names: Vec<String>,
+}
+
+/// The tensor directory of one GGUF v3 file, with the metadata it can be judged by.
+#[derive(Debug, Serialize)]
+pub struct Directory {
+    /// The file offset where the tensor data starts.
+    pub data_start: u64,
+    /// Every metadata value but the arrays (a float that is not a number is null).
+    pub metadata: Map<String, serde_json::Value>,
+    pub tensors: Vec<Listed>,
+}
+
+/// A tensor of a directory: its name, its dimensions (ne0 first), its ggml type, its offset from the start of the data and its
+/// bytes (None for a type without a block, or a row that is not whole blocks).
+#[derive(Debug, Serialize)]
+pub struct Listed {
+    pub name: String,
+    pub shape: Vec<u64>,
+    #[serde(rename = "type")]
+    pub kind: u32,
+    pub type_name: String,
+    pub offset: u64,
+    pub bytes: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -169,6 +192,7 @@ impl Reader {
                 self.used = end;
                 Ok(())
             }
+            Some(end) if end > self.size => Err(GgufError::new("GGUF metadata is truncated")),
             _ => Err(GgufError::new(
                 "GGUF metadata exceeds the bounded inspection limit",
             )),
@@ -556,6 +580,62 @@ pub fn identity(path: &Path) -> Result<Identity, GgufError> {
     })
 }
 
+/// The tensor directory of one GGUF v3 file: where its data starts (`general.alignment` of any integer type, a positive multiple of 8),
+/// its metadata but the arrays, and each tensor's place and bytes; nothing is checked against the file's length.
+pub fn directory(path: &Path) -> Result<Directory, GgufError> {
+    let header = model::Header::read(path)?;
+    if header.version != 3 {
+        return Err(GgufError(format!(
+            "GGUF v{}: Strata reads v3 files",
+            header.version
+        )));
+    }
+    let alignment = match header.get("general.alignment") {
+        None => model::DEFAULT_ALIGNMENT,
+        Some(value) => value
+            .integer()
+            .filter(|alignment| *alignment > 0 && alignment % 8 == 0)
+            .and_then(|alignment| u64::try_from(alignment).ok())
+            .ok_or_else(|| GgufError::new("general.alignment must be a positive multiple of 8"))?,
+    };
+    let data_start = header.data_start(alignment);
+    let metadata = header
+        .fields
+        .into_iter()
+        .filter_map(|(key, value)| {
+            let value = match value {
+                model::Meta::Array(..) => return None,
+                model::Meta::Text(text) => serde_json::Value::from(text),
+                model::Meta::Bool(flag) => serde_json::Value::from(flag),
+                model::Meta::F32(number) => serde_json::Value::from(f64::from(number)),
+                model::Meta::F64(number) => serde_json::Value::from(number),
+                integer => integer
+                    .integer()
+                    .and_then(|number| serde_json::to_value(number).ok())
+                    .unwrap_or_default(),
+            };
+            Some((key, value))
+        })
+        .collect();
+    let tensors = header
+        .entries
+        .into_iter()
+        .map(|entry| Listed {
+            bytes: model::tensor_bytes(&entry.dims, entry.kind).ok(),
+            type_name: model::type_name(entry.kind),
+            name: entry.name,
+            shape: entry.dims,
+            kind: entry.kind,
+            offset: entry.offset,
+        })
+        .collect();
+    Ok(Directory {
+        data_start,
+        metadata,
+        tensors,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -673,6 +753,60 @@ mod tests {
         assert_eq!(report.tensor_types.get("F32"), Some(&1));
         assert_eq!(report.expert_tensor_types.get("Q4_0"), Some(&1));
         assert_eq!(report.payload_bytes_required, 50);
+    }
+
+    #[test]
+    fn a_directory_lists_every_tensor_and_the_metadata_but_the_arrays() {
+        let folder = tempfile::tempdir().unwrap();
+        let gguf = Gguf::new()
+            .key("general.architecture", STRING, text("qwen4exp"))
+            .key("qwen4exp.block_count", 4, 48u32.to_le_bytes().to_vec())
+            .key("x.scale", 6, 0.1f32.to_le_bytes().to_vec())
+            .key("x.nan", 12, f64::NAN.to_le_bytes().to_vec())
+            .key("x.flag", 7, vec![1])
+            .key("tokenizer.ggml.tokens", ARRAY, strings(&["a", "b"]))
+            .tensor("blk.0.ffn_down_exps.weight", &[64, 2, 3], 42, 0)
+            .tensor("odd", &[5], 2, 128)
+            .tensor("unknown", &[4], 200, 160);
+        let found = directory(&gguf.write(folder.path())).unwrap();
+        let value = serde_json::to_value(&found).unwrap();
+        assert_eq!(
+            value["metadata"],
+            serde_json::json!({"general.architecture": "qwen4exp", "qwen4exp.block_count": 48, "x.scale": f64::from(0.1f32),
+                               "x.nan": null, "x.flag": true})
+        );
+        assert_eq!(
+            value["tensors"][0],
+            serde_json::json!({"name": "blk.0.ffn_down_exps.weight", "shape": [64, 2, 3], "type": 42, "type_name": "Q2_0",
+                               "offset": 0, "bytes": 108})
+        );
+        assert_eq!(
+            (
+                value["tensors"][1]["bytes"].clone(),
+                value["tensors"][2]["type_name"].clone()
+            ),
+            (serde_json::Value::Null, "type200".into())
+        );
+        assert_eq!(found.data_start % 32, 0);
+        let aligned = |alignment: u32| {
+            Gguf::new()
+                .key("general.alignment", 4, alignment.to_le_bytes().to_vec())
+                .write(folder.path())
+        };
+        assert_eq!(directory(&aligned(24)).unwrap().data_start % 24, 0);
+        assert_eq!(
+            message(directory(&aligned(12))),
+            "general.alignment must be a positive multiple of 8"
+        );
+        let version_2 = Gguf::new().version(2).write(folder.path());
+        assert_eq!(
+            message(directory(&version_2)),
+            "GGUF v2: Strata reads v3 files"
+        );
+        let path = gguf.write(folder.path());
+        let bytes = fs::read(&path).unwrap();
+        fs::write(&path, &bytes[..60]).unwrap();
+        assert_eq!(message(directory(&path)), "GGUF metadata is truncated");
     }
 
     #[test]

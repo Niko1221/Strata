@@ -166,7 +166,7 @@ class LastShardHoldsTheTable(unittest.TestCase):
 
 
 class FinalShardGGUF(FakeGGUF):
-    """gguf_reader.GGUFFile for a set whose LAST shard holds the table."""
+    """gguf_preflight.directory for a set whose LAST shard holds the table."""
     def __init__(self, path):
         m = re.search(r"-(\d{5})-of-(\d{5})\.gguf$", str(path))
         names = ["per_layer_token_embd.weight"] if m and m.group(1) == m.group(2) else ["blk.0.ffn_up_exps.weight"]
@@ -178,7 +178,7 @@ class Install(Base):
 
     def test_each_new_set_installs_from_its_commit(self):
         for model in NEW:
-            with self.subTest(model=model), mock.patch.dict(sys.modules, {"gguf_reader": types.SimpleNamespace(GGUFFile=FinalShardGGUF)}):
+            with self.subTest(model=model), mock.patch("strata_control.gguf_preflight.directory", FinalShardGGUF):
                 self.setUp()
                 code, out, cfg = self._main(model)
                 self.assertEqual(code, 0, out)

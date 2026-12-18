@@ -363,8 +363,7 @@ def _qwen36_candidate(shards: list[Path], issues: list[str], notes: list[str]) -
     if not published:
         notes.append(f"These files are not exactly a build Strata has tested; they have the layout of {family} "
                      f"{model}, so Strata uses them as that model. Check a few answers before you rely on them.")
-    from tools.gguf_reader import GGML_TYPES
-    experts = sorted({GGML_TYPES.get(t, str(t)) for n, t in types.items() if n.endswith("_exps.weight")})
+    experts = sorted({gguf_preflight.GGML_TYPES.get(t, str(t)) for n, t in types.items() if n.endswith("_exps.weight")})
     return {"family": family, "model": model, "basis": "qwen35moe_engine_types" if not published else "published_file_name",
             "expected_expert_types": experts, "expected_tensor_count": len(types),
             "setup_args_hint": ["--family", family, "--model", model, "--gguf-dir", str(shards[0].parent)]}

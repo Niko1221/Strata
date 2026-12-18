@@ -77,7 +77,7 @@ class AdoptFeedModels(unittest.TestCase):
         self.addCleanup(p.stop)
         self.profiles = []
 
-        def neutral(shipped, first, pack, GGUFFile, say=print):                # what setup_config does, recorded (the real one reads the GGUF's header)
+        def neutral(shipped, first, pack, say=print):                # what setup_config does, recorded (the real one reads the GGUF's header)
             self.profiles.append((Path(shipped), Path(first), Path(pack)))
             say("  This model's shape differs from Flash-Next, so a neutral expert profile is used.")
             return Path(pack) / "expert-profile-4x256.bin"

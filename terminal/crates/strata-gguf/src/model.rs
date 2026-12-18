@@ -206,19 +206,29 @@ pub fn tensor_bytes(dims: &[u64], kind: u32) -> Result<u64, GgufError> {
         .ok_or_else(|| GgufError::new("a GGUF tensor is too large"))
 }
 
-/// A whole GGUF file's header: its metadata in order and its tensors.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Gguf {
-    pub version: u32,
-    pub alignment: u64,
-    /// The file offset where the tensor data starts.
-    pub data_start: u64,
-    pub fields: Vec<(String, Meta)>,
-    pub tensors: Vec<Tensor>,
+/// A tensor as a GGUF header lists it: its name, its dimensions (ne0 first), its ggml type and its offset from the start of the data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub name: String,
+    pub dims: Vec<u64>,
+    pub kind: u32,
+    pub offset: u64,
 }
 
-impl Gguf {
-    /// Reads the header of the GGUF v2 or v3 file at `path`; every tensor must lie inside the file.
+/// A GGUF file's header as it is written, not checked against the file's length: its metadata in order and its tensor list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Header {
+    pub version: u32,
+    pub fields: Vec<(String, Meta)>,
+    pub entries: Vec<Entry>,
+    /// The header's own length: the tensor data starts at the next multiple of the alignment.
+    pub length: u64,
+    /// The file's length.
+    pub size: u64,
+}
+
+impl Header {
+    /// Reads the header of the GGUF v2 or v3 file at `path`.
     pub fn read(path: &Path) -> Result<Self, GgufError> {
         let mut reader = Reader::whole(path)?;
         if !reader.is_gguf()? {
@@ -247,7 +257,7 @@ impl Gguf {
             }
             fields.push((key, value));
         }
-        let mut infos = Vec::new();
+        let mut entries = Vec::new();
         for _ in 0..tensor_count {
             let name = reader.string()?;
             let count = reader.u32()?;
@@ -261,10 +271,56 @@ impl Gguf {
                 .collect::<Result<Vec<_>, _>>()?;
             let kind = reader.u32()?;
             let offset = reader.u64()?;
-            infos.push((name, dims, kind, offset));
+            entries.push(Entry {
+                name,
+                dims,
+                kind,
+                offset,
+            });
         }
-        let alignment = match fields.iter().find(|(key, _)| key == "general.alignment") {
-            Some((_, Meta::U32(value))) if value.is_power_of_two() => u64::from(*value),
+        Ok(Self {
+            version,
+            fields,
+            entries,
+            length: reader.used,
+            size: reader.size,
+        })
+    }
+
+    /// The value of the metadata key `key`.
+    pub fn get(&self, key: &str) -> Option<&Meta> {
+        field(&self.fields, key)
+    }
+
+    /// The file offset where the tensor data starts when it is aligned to `alignment` bytes.
+    pub fn data_start(&self, alignment: u64) -> u64 {
+        self.length.div_ceil(alignment) * alignment
+    }
+}
+
+fn field<'a>(fields: &'a [(String, Meta)], key: &str) -> Option<&'a Meta> {
+    fields
+        .iter()
+        .find_map(|(name, value)| (name == key).then_some(value))
+}
+
+/// A whole GGUF file's header: its metadata in order and its tensors.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Gguf {
+    pub version: u32,
+    pub alignment: u64,
+    /// The file offset where the tensor data starts.
+    pub data_start: u64,
+    pub fields: Vec<(String, Meta)>,
+    pub tensors: Vec<Tensor>,
+}
+
+impl Gguf {
+    /// Reads the header of the GGUF v2 or v3 file at `path`; every tensor must lie inside the file.
+    pub fn read(path: &Path) -> Result<Self, GgufError> {
+        let header = Header::read(path)?;
+        let alignment = match header.get("general.alignment") {
+            Some(Meta::U32(value)) if value.is_power_of_two() => u64::from(*value),
             Some(_) => {
                 return Err(GgufError::new(
                     "general.alignment must be a power of two of type uint32",
@@ -272,21 +328,27 @@ impl Gguf {
             }
             None => DEFAULT_ALIGNMENT,
         };
-        let data = reader.used.div_ceil(alignment) * alignment;
+        let data_start = header.data_start(alignment);
         let mut names = HashSet::new();
-        let mut tensors = Vec::with_capacity(infos.len());
-        for (name, dims, kind, offset) in infos {
+        let mut tensors = Vec::with_capacity(header.entries.len());
+        for Entry {
+            name,
+            dims,
+            kind,
+            offset,
+        } in header.entries
+        {
             if !names.insert(name.clone()) {
                 return Err(GgufError(format!("GGUF tensor {name} appears twice")));
             }
             let bytes = tensor_bytes(&dims, kind)
                 .map_err(|GgufError(why)| GgufError(format!("{name}: {why}")))?;
-            let start = data
+            let start = data_start
                 .checked_add(offset)
                 .filter(|start| {
                     start
                         .checked_add(bytes)
-                        .is_some_and(|end| end <= reader.size)
+                        .is_some_and(|end| end <= header.size)
                 })
                 .ok_or_else(|| GgufError(format!("tensor {name} ends past the end of the file")))?;
             tensors.push(Tensor {
@@ -298,19 +360,17 @@ impl Gguf {
             });
         }
         Ok(Self {
-            version,
+            version: header.version,
             alignment,
-            data_start: data,
-            fields,
+            data_start,
+            fields: header.fields,
             tensors,
         })
     }
 
     /// The value of the metadata key `key`.
     pub fn get(&self, key: &str) -> Option<&Meta> {
-        self.fields
-            .iter()
-            .find_map(|(name, value)| (name == key).then_some(value))
+        field(&self.fields, key)
     }
 }
 

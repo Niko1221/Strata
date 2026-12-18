@@ -8,7 +8,7 @@ import re
 import sys
 from pathlib import Path
 
-from strata_control import machine, native_helpers
+from strata_control import gguf_preflight, machine, native_helpers
 
 
 PACK_FILES = ("index.txt", "dense.bin", "native_experts.txt", "engram_token_map.bin",
@@ -117,8 +117,7 @@ def require_gguf_engine(s, src) -> None:
 
 def mtp_model_layout(path: str) -> tuple[bool, int]:
     """Return draft compatibility and the expert count recorded in this GGUF."""
-    from tools.gguf_reader import GGUFFile
-    model = GGUFFile(model_file(path))
+    model = gguf_preflight.directory(model_file(path))
     meta = model.metadata
     prefix = f"blk.{int(meta.get('hy_v4_flash.block_count', 0))-1}."
     types = {t.name: t.type_id for t in model.tensors}
@@ -345,11 +344,10 @@ def defaults(s, computer, src: Path | None = None):
         draft_caps = runtime_capabilities(str(exe)) if exe else set()
         if "dfly" not in draft_caps:
             raise ValueError("--dfly-model requires an engine built with hy4-flash Dfly and Q8_0 KV support")
-        from tools.gguf_reader import GGUFFile
         path = Path(s.dfly_model).expanduser().resolve()
         if not path.is_file():
             raise ValueError(f"Missing hy4-flash Dfly GGUF: {path}")
-        draft = GGUFFile(path)
+        draft = gguf_preflight.directory(path)
         if (draft.metadata.get("general.architecture") != "hy_v4_next_dfly"
                 or not draft.tensors or any(t.type_id not in (0, 8) for t in draft.tensors)):
             raise ValueError("--dfly-model needs a hy_v4_next_dfly GGUF with Q8_0 matrices; convert BF16 with tools/hy4_flash/quantize_mtp.py --dfly")
@@ -587,9 +585,8 @@ def mtp_host_experts(s) -> bool:
 
 def mtp_weight_bytes(path: Path, *, host_experts: bool = False) -> int:
     """GPU-resident bytes of the draft layer, measured from both shard directories."""
-    from tools.gguf_reader import GGUFFile
     from strata_control.models import SHARD
-    first = GGUFFile(path)
+    first = gguf_preflight.directory(path)
     blocks = first.metadata.get("hy_v4_flash.block_count", 0)
     count = first.metadata.get("hy_v4_flash.nextn_predict_layers", 0)
     if count != 1:
@@ -599,7 +596,7 @@ def mtp_weight_bytes(path: Path, *, host_experts: bool = False) -> int:
                                     for i in range(1, int(match.group(3))+1)]
     prefix = f"blk.{blocks-count}."
     mapped = {prefix + f"ffn_{role}_exps.weight" for role in ("gate", "up", "down")} if host_experts else set()
-    return sum(t.expected_bytes() for p in files for t in (first if p == path else GGUFFile(p)).tensors
+    return sum(t.bytes for p in files for t in (first if p == path else gguf_preflight.directory(p)).tensors
                if t.name.startswith(prefix) and t.name not in mapped)
 
 

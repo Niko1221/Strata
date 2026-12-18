@@ -4,6 +4,8 @@ the shape of every answer. Tensor payloads are never read, and no provenance is 
 
 from __future__ import annotations
 
+import dataclasses
+import json
 import os
 import stat
 from pathlib import Path
@@ -15,9 +17,36 @@ _METADATA = {"architecture": (str, type(None)), "projector_type": (str, type(Non
              "tokenizer_tokens_present": bool, "tokenizer_merges_present": bool, "tensor_count_reported": int,
              "tensor_count_scanned": int, "tensor_types": dict, "expert_tensor_types": dict, "header_bytes_scanned": int,
              "payload_bytes_required": int, "payload_extent_valid": bool}
+_TENSOR = {"name": str, "shape": list, "type": int, "type_name": str, "offset": int, "bytes": (int, type(None))}
 _IDENTITY = {"version": int, "architecture": (str, type(None)), "name": (str, type(None)), "basename": (str, type(None)),
              "projector": (str, type(None)), "file_type": (int, type(None)), "split_no": (int, type(None)),
              "split_count": (int, type(None)), "tensor_count": int, "tensor_names": list}
+
+
+_TYPES = json.loads((Path(__file__).resolve().parents[1] / "data" / "ggml_types.json").read_text(encoding="utf-8"))["types"]
+#: ggml type id -> name: data/ggml_types.json, the table bin/strata-gguf has built in
+GGML_TYPES: dict[int, str] = {t["id"]: t["name"] for t in _TYPES}
+#: the type ids whose name has a block geometry (the types a tensor's bytes can be counted in)
+BLOCK_TYPES = frozenset(i for i, name in GGML_TYPES.items() if name in {t["name"] for t in _TYPES if "block" in t})
+
+
+@dataclasses.dataclass(frozen=True)
+class Tensor:
+    """A tensor of a GGUF directory: `shape` ne0 first, `offset` from the start of the data, `bytes` None for a type without a block."""
+    name: str
+    shape: tuple[int, ...]
+    type_id: int
+    type_name: str
+    offset: int
+    bytes: int | None
+
+
+@dataclasses.dataclass(frozen=True)
+class Directory:
+    """What one GGUF v3 file's header says: where its data starts, its metadata (arrays left out) and its tensors."""
+    data_start: int
+    metadata: dict
+    tensors: tuple[Tensor, ...]
 
 
 def _typed(value: object, schema: dict) -> bool:
@@ -43,6 +72,15 @@ def _valid_name(value: object) -> bool:
 
 def _valid_tensor_types(value: object) -> bool:
     return _typed(value, {"tensors": dict}) and _counts(value["tensors"])
+
+
+def _valid_directory(value: object) -> bool:
+    def tensor(t):
+        return (_typed(t, _TENSOR) and all(type(d) is int and d >= 0 for d in t["shape"])
+                and min(t["type"], t["offset"], t["bytes"] or 0) >= 0)
+    return (_typed(value, {"data_start": int, "metadata": dict, "tensors": list}) and value["data_start"] >= 0
+            and all(isinstance(k, str) and (v is None or type(v) in (str, int, float, bool)) for k, v in value["metadata"].items())
+            and all(tensor(t) for t in value["tensors"]))
 
 
 def _valid_identity(value: object) -> bool:
@@ -92,6 +130,14 @@ def header_identity(path: Path) -> dict:
     """What a GGUF v2 or v3 file says about itself: version, architecture, name and basename, projector, file type, split index and count,
     and the name of every tensor (strata_control/model_scan.py)."""
     return _ask("identity", Path(path), _valid_identity)
+
+
+def directory(path: Path) -> Directory:
+    """The tensor directory of one GGUF v3 file (a link is followed) and its metadata but the arrays; not checked against the file's length.
+    A file that cannot be read as one is a ProfileError (a ValueError) with the reason."""
+    found = _ask("directory", Path(path), _valid_directory)
+    return Directory(found["data_start"], found["metadata"],
+                     tuple(Tensor(t["name"], tuple(t["shape"]), t["type"], t["type_name"], t["offset"], t["bytes"]) for t in found["tensors"]))
 
 
 def inspect_metadata(path: Path) -> dict:

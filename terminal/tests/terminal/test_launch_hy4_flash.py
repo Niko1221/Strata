@@ -347,7 +347,7 @@ def test_host_mapped_draft_budget_accounts_for_experts_on_both_shards(tmp_path):
     last = tmp_path / "model-00002-of-00002.gguf"
 
     def tensor(name, size):
-        return SimpleNamespace(name=name, expected_bytes=lambda: size)
+        return SimpleNamespace(name=name, bytes=size)
 
     files = {
         first: SimpleNamespace(metadata={"hy_v4_flash.block_count": 43,
@@ -358,7 +358,7 @@ def test_host_mapped_draft_budget_accounts_for_experts_on_both_shards(tmp_path):
         last: SimpleNamespace(tensors=[tensor("blk.42.ffn_up_exps.weight", 11),
                                        tensor("blk.42.ffn_down_exps.weight", 12)]),
     }
-    with mock.patch("tools.gguf_reader.GGUFFile", side_effect=files.__getitem__):
+    with mock.patch("strata_control.gguf_preflight.directory", side_effect=files.__getitem__):
         assert hy4_flash.mtp_weight_bytes(first) == 37
         assert hy4_flash.mtp_weight_bytes(first, host_experts=True) == 4
 

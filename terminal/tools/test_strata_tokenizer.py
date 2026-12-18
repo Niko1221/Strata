@@ -442,8 +442,9 @@ class PreTokenizerType(unittest.TestCase):
         w.add("tokenizer.ggml.merges", ["a b"], "array:string")
         with tempfile.TemporaryDirectory() as d:
             p = w.write(Path(d) / "x.gguf")
-            with self.assertRaises(ST.UnknownPreTokenizer):
+            with self.assertRaises(ValueError) as cm:
                 ST.Tokenizer.from_gguf(p)
+            self.assertIn("a rule Strata doesn't have yet ('qwen5')", str(cm.exception))
             w.add("tokenizer.ggml.pre", "qwen35")
             w.add("tokenizer.ggml.tokens", ["a", "b", "ab"], "array:string")
             w.add("tokenizer.ggml.merges", ["a b"], "array:string")

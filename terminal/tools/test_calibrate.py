@@ -374,7 +374,7 @@ class Calibrate(unittest.TestCase):
             saved = CAL.measure
             CAL.measure = lambda args, ids_list, start_engine, say=print, extra=(), long_prompt=None, hip=False: (
                 seen.append((args, hip)) or {})
-            fake = type("ST", (), {"Tokenizer": lambda *a: type("T", (), {"encode": lambda s, t, **k: [0]})()})
+            fake = type("ST", (), {"Tokenizer": type("Tokenizer", (), {"from_pack": staticmethod(lambda folder: type("T", (), {"encode": lambda s, t, **k: [0]})())})})
             try:
                 with mock.patch.dict(sys.modules, {"strata_tokenizer": fake}):
                     CAL.run({"tokenizer": d, "args": list(BASE), "gpu": [0]}, start_engine=lambda a: None)
@@ -464,7 +464,7 @@ class VisionLifetime(unittest.TestCase):
             server = type("Server", (), {"StrataEngine": engine, "Vision": Encoder,
                 "child_env": lambda c: env, "vision_env": lambda c, e: vision_env,
                 "engine_args": lambda c, exe=None: c["args"]})
-            tokenizer = type("ST", (), {"Tokenizer": lambda *a: type("T", (), {"encode": lambda s, t, **k: [0]})()})
+            tokenizer = type("ST", (), {"Tokenizer": type("Tokenizer", (), {"from_pack": staticmethod(lambda folder: type("T", (), {"encode": lambda s, t, **k: [0]})())})})
             with mock.patch.dict(sys.modules, {"serve.server": server, "strata_tokenizer": tokenizer}), \
                  mock.patch.object(CAL, "measure", measure), mock.patch.object(CAL, "host_worker_extras", return_value=[]):
                 if failure:

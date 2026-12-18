@@ -43,7 +43,7 @@ MODELS = [("qwen", None), ("qwen", "Q2_0"), ("qwen", "IQ3_XXS"), ("qwen", "IQ3_S
 
 
 class FakeGGUF:
-    """gguf_reader.GGUFFile: shard 2 holds the PLE table."""
+    """gguf_preflight.directory: shard 2 holds the PLE table."""
     def __init__(self, path):
         names = ["per_layer_token_embd.weight"] if "00002-of" in str(path) else ["blk.0.ffn_up_exps.weight"]
         self.tensors = [types.SimpleNamespace(name=n) for n in names]
@@ -127,7 +127,7 @@ def install(ram, found, argv, answers=None, extra=(), avx512=False, configs=()):
             mock.patch.object(setup, "write_run_script", lambda tag, cfg, port, *_: t / f"run-{tag}.bat"),
             mock.patch.object(setup, "saved_calibration", lambda cfg: None),
             mock.patch.object(setup, "calibrate_config", mock.Mock(side_effect=AssertionError("calibrated"))),
-            mock.patch.dict(sys.modules, {"gguf_reader": types.SimpleNamespace(GGUFFile=FakeGGUF)}),
+            mock.patch("strata_control.gguf_preflight.directory", FakeGGUF),
             mock.patch.object(sys, "argv", ["setup.py", "--models-dir", str(t / "models"), *argv]
                               + (["--yes"] if answers is None else [])),
             mock.patch("builtins.input", fake_input),

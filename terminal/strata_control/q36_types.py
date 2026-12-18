@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import re
 
-# GGML type numbers (tools/gguf_reader.py GGML_TYPES)
+# GGML type numbers (data/ggml_types.json)
 EXPERT_GATE_UP = frozenset({16, 17, 18, 19, 20, 21, 22, 23, 29, 42, 10, 11, 12, 13, 14, 6, 2, 3, 8, 40, 144, 145, 147, 148, 149})   # STRATA_GU_FMTS (Q6K build)
 EXPERT_DOWN = frozenset({16, 17, 18, 19, 20, 21, 22, 23, 29, 42, 7, 6, 10, 11, 12, 2, 3, 8, 13, 14, 40, 144, 146, 147, 148, 149})                  # STRATA_D_FMTS (Q6K build)
 MATRIX = frozenset({2, 6, 7, 8, 11, 12, 13, 14, 20, 23, 42, 16, 17, 18, 21, 22, 29})                             # native_mmvq_supported
@@ -52,10 +52,9 @@ def kind_of(name: str) -> str:
 
 def problems(types: dict[str, int], known_types=None) -> list[str]:
     """The tensors of one Qwen3.6 file set (name -> GGML type, every shard together) the loader would refuse, as "name: TYPE (what)" lines;
-    empty when the engine loads them all. `known_types`: the type numbers with a block geometry (default: tools/gguf_reader.py's table)."""
+    empty when the engine loads them all. `known_types`: the type numbers with a block geometry (default: gguf_preflight.BLOCK_TYPES)."""
     if known_types is None:
-        from tools.gguf_reader import BLOCK_GEOMETRY, GGML_TYPES
-        known_types = {t for t, n in GGML_TYPES.items() if n in BLOCK_GEOMETRY}
+        from strata_control.gguf_preflight import BLOCK_TYPES as known_types
     out: list[str] = []
     rules = {"expert_gate_up": (EXPERT_GATE_UP, "routed expert gate/up"), "expert_down": (EXPERT_DOWN, "routed expert down"),
              "matrix": (MATRIX, "matrix"), "vector": (VECTOR, "vector")}

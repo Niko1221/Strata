@@ -145,7 +145,7 @@ GIB = 1 << 30
 
 def scan_model(first_shard: str | pathlib.Path) -> ModelFacts:
     """The facts the rule needs from the GGUF set whose first shard is named (all shards of the -0000N-of-0000M set are read)."""
-    from tools.gguf_reader import GGUFFile
+    from strata_control import gguf_preflight
 
     first = pathlib.Path(first_shard)
     shards = [first]
@@ -163,10 +163,10 @@ def scan_model(first_shard: str | pathlib.Path) -> ModelFacts:
     layers = 0
     experts = 0
     for shard in shards:
-        g = GGUFFile(shard)
+        g = gguf_preflight.directory(shard)
         for t in g.tensors:
             n = t.name
-            b = t.expected_bytes() or 0
+            b = t.bytes or 0
             if "_exps" in n and n.endswith(".weight") and "shexp" not in n:
                 routed_types[t.type_name] = routed_types.get(t.type_name, 0) + 1
                 routed_bytes += b * 2 if t.type_name == "Q2_0" else b     # the loader repacks Q2_0 to Q4_0: twice the bytes in the cards

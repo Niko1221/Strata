@@ -20,6 +20,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from strata_control import gguf_preflight
+
 #: The reserve a Windows Strix Halo config gets when nothing else gives one: the engine's own default (--vram-reserve-mib 700), written down so the engine's
 #: Windows floor of 2560 MiB does not replace it (G16).  The app's own reserve and the one pictures on write are 700 or more already, so this is one rule for
 #: every size on a single-card Windows Strix Halo (no size threshold: a new model of unknown size could hang the same way).
@@ -66,7 +68,6 @@ class SetupInputs:
     kv: Any = None
     resident: Any = None
     budget: Any = None
-    GGUFFile: Any = None
 
 
 @dataclass
@@ -80,13 +81,13 @@ class SetupConfig:
     resident: bool
 
 
-def neutral_profile_if_other_shape(shipped, first_shard, pack, GGUFFile, say=print):
+def neutral_profile_if_other_shape(shipped, first_shard, pack, say=print):
     """The shipped expert profile ranks the (layer, expert) pairs of Flash-Next (48 layers x 512 experts; the Coder 48 x 256). The engine refuses a profile of another
     shape ("it is a profile for a different artifact"), so a model of another shape (a new Qwen4 size from the feed) gets a NEUTRAL one in its pack folder: every pair
     once, interleaved across the layers, nothing learned. The first run's `--expert-profile-save` can replace it. Returns the profile to use."""
     import struct
     try:
-        meta = GGUFFile(first_shard).metadata
+        meta = gguf_preflight.directory(first_shard).metadata
         n_layer = next(int(v) for k, v in meta.items() if k.endswith(".block_count"))
         n_expert = next(int(v) for k, v in meta.items() if k.endswith(".expert_count"))
         blob = Path(shipped).read_bytes()[:24]
@@ -152,7 +153,6 @@ def config_for(inp: SetupInputs, lib) -> SetupConfig:
     kv = inp.kv
     resident = inp.resident
     budget = inp.budget
-    GGUFFile = inp.GGUFFile
     CONTROL = lib.CONTROL
     DISPLAY_RESERVE_MIB = lib.DISPLAY_RESERVE_MIB
     GFX1103_OPT_IN = lib.GFX1103_OPT_IN
@@ -214,7 +214,7 @@ def config_for(inp: SetupInputs, lib) -> SetupConfig:
     # ---- the moved lines (unchanged)
     profile = ROOT / "data" / fam.get("profile", "expert-profile.bin")
     if fam.get("feed") and shards:
-        profile = neutral_profile_if_other_shape(profile, shards[0], pack, GGUFFile, say)       # a feed model of another shape than the shipped profile's
+        profile = neutral_profile_if_other_shape(profile, shards[0], pack, say)       # a feed model of another shape than the shipped profile's
     args = [*model_args,
             "--expert-profile", str(profile), "--expert-cache", "auto",
             "--prefill", "auto", "--spec", "4", "--spec-min-p", "0.5", "--mtp", str(rt),
@@ -265,8 +265,8 @@ def config_for(inp: SetupInputs, lib) -> SetupConfig:
             "and Korean drafts).")
     disk = None if is_wsl() else rotational_disk(ple)  # #605 (WSL's virtual disk says rotational)
     if disk:
-        tensor = None if ready else next((t for t in GGUFFile(ple).tensors if t.name == "per_layer_token_embd.weight"), None)
-        size = ple.stat().st_size if ready else getattr(tensor, "expected_bytes", lambda: None)()
+        tensor = None if ready else next((t for t in gguf_preflight.directory(ple).tensors if t.name == "per_layer_token_embd.weight"), None)
+        size = ple.stat().st_size if ready else getattr(tensor, "bytes", None)
         table_gb = size / 1e9 if size else 28.8
         if ram >= MODELS[model]["ram_gb"] + table_gb + 4:
             args += ["--ple-io", "ram"]
@@ -284,8 +284,8 @@ def config_for(inp: SetupInputs, lib) -> SetupConfig:
         # changes.  It costs the table's size in RAM, so only with 16 GB to spare beyond the model's own need; a smaller PC
         # keeps reading from the SSD as before.
         try:
-            tensor = None if ready else next((t for t in GGUFFile(ple).tensors if t.name == "per_layer_token_embd.weight"), None)
-            size = ple.stat().st_size if ready else getattr(tensor, "expected_bytes", lambda: None)()
+            tensor = None if ready else next((t for t in gguf_preflight.directory(ple).tensors if t.name == "per_layer_token_embd.weight"), None)
+            size = ple.stat().st_size if ready else getattr(tensor, "bytes", None)
         except Exception:
             size = None
         table_gb = size / 1e9 if size else 28.8

@@ -154,7 +154,7 @@ class Config(unittest.TestCase):
 
 
 class FakeGGUF:
-    """gguf_reader.GGUFFile: shard 2 holds the PLE table."""
+    """gguf_preflight.directory: shard 2 holds the PLE table."""
     def __init__(self, path):
         names = ["per_layer_token_embd.weight"] if "00002-of" in str(path) else ["blk.0.ffn_up_exps.weight"]
         self.tensors = [types.SimpleNamespace(name=n) for n in names]
@@ -231,7 +231,7 @@ class Base(unittest.TestCase):
             mock.patch.object(setup, "write_run_script", lambda tag, cfg, port, *_: self.t / f"start-{tag}.bat"),
             mock.patch.object(setup, "saved_calibration", lambda cfg: None),
             mock.patch.object(setup, "start", mock.Mock(side_effect=AssertionError("started"))),
-            mock.patch.dict(sys.modules, {"gguf_reader": types.SimpleNamespace(GGUFFile=FakeGGUF)}),
+            mock.patch("strata_control.gguf_preflight.directory", FakeGGUF),
             mock.patch.object(sys, "argv", ["setup.py", *(["--family", "unsloth"] if family else []),
                                             *(["--model", m] if model else []),
                                             *(["--yes"] if answers is None else []), "--no-start",
