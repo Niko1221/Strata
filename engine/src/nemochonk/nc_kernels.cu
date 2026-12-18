@@ -2,6 +2,7 @@
 #include "nc_kernels.cuh"
 #include "strata/kernels/dp4a.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>

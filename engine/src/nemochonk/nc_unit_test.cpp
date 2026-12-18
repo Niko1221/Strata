@@ -4,9 +4,11 @@
 #include "nc_kernels.cuh"
 #include "nc_tekken.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <random>
 #include <vector>
 
