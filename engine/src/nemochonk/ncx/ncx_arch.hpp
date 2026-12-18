@@ -74,6 +74,7 @@ struct ArchConfig {
     int expert_i8 = 0;          // 0 float kernels, 1 int8 activations, 2 16-bit activations (two int8 planes)
     // --- misc ---
     int default_tmax = 512;     // prefill chunk (tokens) when --tmax is not given
+    bool shortcut_overlap = false;  // nc-fastmtp: decode windows run the mixer on a 2nd stream beside the routed experts (ShortcutMoE: they read the pre-mixer residual)
     bool measured = false;      // true only for entries measured on a card of this class
     const char* source = "";    // which card measured the numbers (or what they were copied from)
 };
@@ -118,6 +119,7 @@ inline ArchConfig arch_table(ArchClass c) {
     switch (c) {
         case ArchClass::BW_BIG:
             k.measured = true;
+            k.shortcut_overlap = true;  // nc-fastmtp 12-18: measured on an RTX 5090 (Compact, pool mode)
             k.source = "RTX PRO 6000 Blackwell (188 SMs, 128 MB L2) 12-18: kbench + bench";
             break;
         case ArchClass::BW_SMALL:
@@ -185,6 +187,7 @@ inline void arch_apply_env(ArchConfig& k) {
     k.scratch_max = env_int("NCX_SCRATCH_MAX", k.scratch_max);
     if (const char* v = std::getenv("NCX_RESERVE_GIB")) k.reserve_gib = std::atof(v);
     if (const char* v = std::getenv("NCX_DRAFT")) k.drafting_default_on = std::atoi(v) != 0;
+    if (const char* v = std::getenv("NCX_OVERLAP")) k.shortcut_overlap = std::atoi(v) != 0;
     if (const char* v = std::getenv("NCX_DCUT")) k.dcut = (float)std::atof(v);
     k.default_tmax = env_int("NCX_TMAX", k.default_tmax);
     k.expert_i8 = env_int("NCX_EXP_I8", k.expert_i8);

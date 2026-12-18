@@ -158,6 +158,8 @@ struct Engine {
     ncx::Pack* P = &pack;  // pack the up_* loaders read from (swapped to the DMTP5 pack while it loads)
     int max_ctx = 8192, Tmax = 512;
     cudaStream_t st = nullptr;
+    cudaStream_t st2 = nullptr;  // nc-fastmtp: second stream of a decode window (ShortcutMoE overlap)
+    cudaEvent_t ev_fork = nullptr, ev_join = nullptr;
     cublasHandle_t cb = nullptr;
     std::vector<Layer> L;
     QLin lm_head;
@@ -184,6 +186,7 @@ struct Engine {
     double plan_total_gib = 0;
     double vision_gib_plan = 0;  // Vision pack VRAM counted in the plan when the encoder runs on the GPU (>= 22 GiB budget)
     bool want_golden = false;
+    bool want_hist = false;
     std::vector<ncx::ExpDesc> h_tab_meta;  // per global expert: codecs, flags, w2 offset (base filled per use)
     uint8_t* d_stage = nullptr;
     size_t stage_cap = 0;
@@ -459,6 +462,7 @@ struct Engine {
             if (pack.find(pre + "attention.w_gdp_in.weight")) ++ngdp;
             else if (pack.find(pre + "attention.wq.weight")) ++ndsa;
         }
+        if (want_hist) state += ngdp * (double)HIST_SLOTS * ((double)(DQ + DK + DV) * 3 * 2 + (double)GDP_HEADS * GDP_V * GDP_QK * 4);  // nc-fastmtp: verify-window state history
         state += ngdp * ((double)(DQ + DK + DV) * 3 * 2 + (double)GDP_HEADS * GDP_V * GDP_QK * 4);
         state += ndsa * (double)max_ctx * (ATT_HD + ATT_HD + IDX_HD) * 2;
         const double T = Tmax;
@@ -504,6 +508,7 @@ struct Engine {
     // ---- DMTP-5 speculative drafting (ncx_dmtp.inc) ----
     bool record_hist = false;
     std::function<void(int, int)> tap_cb;  // debug (ncx ident): called after each layer of an eager forward with (layer index, rows)
+    bool overlap_in_graphs = std::getenv("NCX_OVERLAP_GRAPH") != nullptr;  // the overlap inside the captured graphs of FULL mode: not validated yet
     bool cpu_experts_on = true;  // false = pool misses are fetched and computed on the GPU only (bit-identical to a resident expert); set while drafting
     std::function<void(const char*, const void*, size_t)> sub_cb;  // debug (ncx ident): named intermediates of a layer, device pointer + bytes for all rows
     struct Mtp {
@@ -579,6 +584,9 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                      p.state, p.scratch, p.experts, p.full ? "full" : "pool ", p.full ? "" : std::to_string(p.nslots).c_str(), p.total, p.budget);
     }
     CK(cudaStreamCreate(&st));
+    CK(cudaStreamCreateWithFlags(&st2, cudaStreamNonBlocking));
+    CK(cudaEventCreateWithFlags(&ev_fork, cudaEventDisableTiming));
+    CK(cudaEventCreateWithFlags(&ev_join, cudaEventDisableTiming));
     if (cublasCreate(&cb) != CUBLAS_STATUS_SUCCESS) { std::fprintf(stderr, "cublasCreate failed\n"); return false; }
     cublasSetStream(cb, st);
     CK(cudaMalloc(&d_cublas_ws, 32u << 20));
@@ -1311,12 +1319,31 @@ void Engine::forward(const int* ids, int T) {
     embed_rows(ids, T);
     nc_embed_to_wide_streams(d_emb, d_streams, T, H, R, st);
     int bi = 0;
+    auto mixer_body = [&](Layer& l) {
+        nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, T, H, R, EPS, st, false, nullptr);
+        if (l.mixer == 1) run_gdp(l, T);
+        else run_dsa(l.dsa, pos, T);
+        nc_wide_write(d_streams, d_mixer, nullptr, l.a_write, l.a_ret, MAX_FORGET, T, H, R, st, false);
+        pmark(l.mixer == 1 ? "mixer_gdp" : "mixer_dsa");
+        if (sub_cb) { sub_cb("normed", d_normed, (size_t)T * H * 2); sub_cb("mixer", d_mixer, (size_t)T * H * 2); }
+    };
     auto run_layer = [&](Layer& l) {
-        const bool defer_pool = l.ffn == 2 && !tier.full && pool_overlap && T <= 8 && taps_dir.empty() && !sub_cb && !peer;
+        // nc-fastmtp: the routed experts read the PRE-mixer residual (ShortcutMoE), so a decode window runs the mixer on a second stream
+        // beside the router / host id round trip / experts / up projection (BW-big entry of the arch table; NCX_OVERLAP=0 turns it off)
+        const bool ov = l.ffn == 2 && l.mixer && acfg.shortcut_overlap && st2 && T <= 8 && !prof && !sub_cb && !peer && (!tier.full || overlap_in_graphs);
+        const bool defer_pool = l.ffn == 2 && !tier.full && pool_overlap && !ov && T <= 8 && taps_dir.empty() && !sub_cb && !peer;
         // shortcut-MoE routed branch reads the PRE-mixer residual
         if (l.ffn == 2) {
             pmark("pre");
             nc_wide_read_rmsnorm(d_streams, l.sc_read, l.sc_norm, d_shortcut, T, H, R, EPS, st, false, nullptr);
+            if (ov) {
+                CK(cudaEventRecord(ev_fork, st));
+                std::swap(st, st2);
+                CK(cudaStreamWaitEvent(st, ev_fork, 0));
+                mixer_body(l);
+                CK(cudaEventRecord(ev_join, st));
+                std::swap(st, st2);
+            }
             nc_bf16_linear_f32(cb, d_shortcut, l.gate, d_router, T, NEXP, H, st);
             nc_moe_router_topk(d_router, l.router_bias, d_topk_ids, d_topk_wts, T, NEXP, TOPK, ROUTED_SCALE, true, st);
             pmark("moe_router");
@@ -1344,14 +1371,8 @@ void Engine::forward(const int* ids, int T) {
                 if (sub_cb) sub_cb("routed_out", d_routed_out, (size_t)T * H * 2);
             }
         }
-        if (l.mixer) {
-            nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, T, H, R, EPS, st, false, nullptr);
-            if (l.mixer == 1) run_gdp(l, T);
-            else run_dsa(l.dsa, pos, T);
-            nc_wide_write(d_streams, d_mixer, nullptr, l.a_write, l.a_ret, MAX_FORGET, T, H, R, st, false);
-            pmark(l.mixer == 1 ? "mixer_gdp" : "mixer_dsa");
-            if (sub_cb) { sub_cb("normed", d_normed, (size_t)T * H * 2); sub_cb("mixer", d_mixer, (size_t)T * H * 2); }
-        }
+        if (ov) CK(cudaStreamWaitEvent(st, ev_join, 0));
+        else if (l.mixer) mixer_body(l);
         if (l.ffn == 1) {
             nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, false, nullptr);
             qlin(l.d_w1, d_ffn_in, T, d_dense_inter);
@@ -1559,6 +1580,7 @@ int main(int argc, char** argv) {
     }
     int cpu_experts_arg = -1, prefix_cache_arg = 1, max_ckpts_arg = 12;
     std::string predict_arg;
+    int spec_arg = -1;
     bool no_mtp_arg = false, no_look_arg = false, no_pred_arg = false;
     // strata-nemochonk compatible entry points: --version, --info FILE [--kv], --serve (flags in any order)
     if (std::string(argv[1]) == "--version" || std::string(argv[1]) == "-v") {
@@ -1610,6 +1632,7 @@ int main(int argc, char** argv) {
         else if (a == "--gpu-total-gib") plan_total = std::atof(nx().c_str());
         else if (a == "--ram-gib") ram_gib_arg = std::atof(nx().c_str());
         else if (a == "--predict") predict_arg = nx();
+        else if (a == "--spec") spec_arg = std::atoi(nx().c_str());
         else if (a == "--no-mtp") no_mtp_arg = true;
         else if (a == "--no-look") no_look_arg = true;
         else if (a == "--no-pred") no_pred_arg = true;
@@ -1656,6 +1679,7 @@ int main(int argc, char** argv) {
     e.vram_cap1_gib = vram_cap1;
     e.ram_gib = ram_gib_arg;
     e.want_golden = (cmd == "golden");
+    e.want_hist = (cmd == "serve" && spec_arg != 0) || cmd == "spec2";  // the plan keeps room for the verify-window state history
     {
         // owner rule: the vision encoder runs on the CPU below 24 GB of VRAM (22 GiB cut: a 24 GB card reports ~23.5 GiB), on the GPU above
         size_t fb = 0, tb = 0;
@@ -1668,6 +1692,11 @@ int main(int argc, char** argv) {
     if (!e.load(model, ctx, tmax)) return 1;
     if (!dmtp_path.empty() && !e.load_dmtp(dmtp_path)) return 1;
     if (cmd == "serve") {
+        // greedy requests are decoded speculatively (draft from the request's predicted output and the history) when at least 40% of the experts are in the VRAM pool (below that the CPU experts matter more and are kept); --spec 0|1 overrides
+        const double covered = e.tier.full ? 1.0 : (double)(e.tier.nslots - e.tier.nscratch) / (double)std::max<size_t>(1, e.pack.experts.size());
+        g_serve_spec = spec_arg >= 0 ? spec_arg : (covered >= 0.40 ? 1 : 0);
+        if (g_serve_spec) gdp_hist_setup(e);
+        std::fprintf(stderr, "[ncx] serve: speculative decode %s (experts in VRAM %.0f%%)\n", g_serve_spec ? "on" : "off", 100.0 * covered);
         NcxVision vision_enc;
         NcxVision* vp = nullptr;
         if (!vision_pack.empty()) {
