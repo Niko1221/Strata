@@ -11341,14 +11341,14 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
     tag = run_tag(a, family, NEMOCHONK_FAMILIES[family], model_choice)
     mp_path = Path(model_path)
     if not cfg.get("tokenizer"):
-        cfg["tokenizer"] = str(mp_path if mp_path.is_dir() and (mp_path / "vocab.json").is_file() else (home() / "tokenizers" / tag))
+        cfg["tokenizer"] = str(mp_path if mp_path.is_dir() and (mp_path / "vocab.json").is_file() else (home() / "tokenizers" / tag.lower()))
     if custom_requested(a):
         cfg["custom"] = True
         cfg["display_name"] = _CUSTOM.get("label") or custom_models.clean_label(getattr(a, "custom_label", ""))
         cfg["base_family"] = family
         cfg["base_model"] = model_choice
         cfg["custom_source"] = _CUSTOM.get("source") or str(Path(model_path).resolve())
-    out = home() / f"strata-{tag}.json"
+    out = home() / f"strata-{tag.lower()}.json"
     write_config(out, cfg)
     say(f"\n  OK Saved {out}")
     say(f"  Mode: {cfg['mode']} ({cfg['note']})")
