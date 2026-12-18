@@ -2,6 +2,9 @@
 #include "nc_config.hpp"
 #include "nc_engine.hpp"
 #include "nc_strata.hpp"
+#ifndef STRATA_USE_HIP
+#include <cuda_profiler_api.h>   // NC_PROF_LAST_TG (CUDA only)
+#endif
 #include "nc_tekken.hpp"
 #include "nc_http_server.hpp"
 #include "nc_sampling.hpp"
@@ -943,7 +946,15 @@ int main(int argc, char** argv) {
             "    for _ in range(n):\n"
             "        a, b = b, a + b\n"
             "    return a\n\n";
+        // NC_BENCH_PROMPT_FILE: a real, non-repeating text instead of the looped ~100-token paragraph (which keeps
+        // reusing the same experts and flatters VRAM hits, prefill and MTP acceptance). Must hold >= pp tokens.
+        if (const char* pf = std::getenv("NC_BENCH_PROMPT_FILE")) {
+            std::ifstream f(pf, std::ios::binary);
+            if (!f) { std::fprintf(stderr, "[bench] cannot read NC_BENCH_PROMPT_FILE %s\n", pf); return 1; }
+            seed_text.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        }
         std::vector<int> unit = tok.encode_plain(seed_text);
+        if (std::getenv("NC_BENCH_PROMPT_FILE")) std::fprintf(stderr, "[bench] prompt file: %zu tokens\n", unit.size());
         if (unit.empty()) unit = {1500, 1600, 1700, 1800};
         std::vector<int> tail = tok.encode_plain(
             "Summarize the architecture and write a concise Python implementation of binary search.");
@@ -982,6 +993,10 @@ int main(int argc, char** argv) {
                 double pp_tps = (double)pp_n / pp_s;
 
                 eng.reset_stats();
+                const bool prof_tg = std::getenv("NC_PROF_LAST_TG") && rep == bench_repeats - 1;   // nsys --capture-range=cudaProfilerApi
+#ifndef STRATA_USE_HIP
+                if (prof_tg) cudaProfilerStart();
+#endif
                 auto tg0 = std::chrono::steady_clock::now();
                 int generated = 0;
                 while (generated < bench_tg) {
@@ -1003,6 +1018,9 @@ int main(int argc, char** argv) {
                     }
                 }
                 auto tg1 = std::chrono::steady_clock::now();
+#ifndef STRATA_USE_HIP
+                if (prof_tg) cudaProfilerStop();
+#endif
                 double tg_s = std::chrono::duration<double>(tg1 - tg0).count();
                 double tg_tps = (double)generated / tg_s;
 
