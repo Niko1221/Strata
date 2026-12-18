@@ -240,8 +240,8 @@ def source_home() -> Path:
 
 def source_setting() -> tuple[str, str]:
     """("auto" | "huggingface" | "modelscope", where it came from): this run's --source / STRATA_SOURCE, else the saved "Download source" setting
-    (tools/download_source.py), else auto.  Auto is Hugging Face for every file except those both hosts hold pinned identical (the
-    Qwen4 GGUFs and draft layer), where the two are measured and the faster one is used (qwen4_pick_source)."""
+    (tools/download_source.py), else auto.  Automatic compares the hosts of pinned Qwen4 files: qwen4_repo_plan for the Strata packs,
+    qwen4_pick_source for the Unsloth GGUFs and draft layer."""
     return download_source.effective(os.environ.get("STRATA_SOURCE"), source_home())
 
 
@@ -12012,10 +12012,18 @@ REPO_PROBE_BYTES = 6 << 20                           # bytes each of them reads 
 REPO_PROBE_MIN = 2 * REPO_PROBE_CONNS * REPO_PROBE_BYTES      # a file smaller than this cannot be measured (the ranges would lie past its end)
 
 
-def qwen4_repo_sources() -> list:
-    """The sources of the Qwen4-35B-A3B repo files as listed (the ones set by hand, then the shipped Hugging Face and ModelScope ones), with MODELSCOPE_ENDPOINT applied: a
-    ModelScope host chosen on purpose replaces the shipped ModelScope ones."""
-    return download_source.with_endpoint(qwen4_family.sources(), os.environ.get("MODELSCOPE_ENDPOINT"))
+def qwen4_repo_sources(choice: str) -> list:
+    """Apply the endpoint settings to the shipped hosts only. A chosen HF mirror is the only public source unless ModelScope was requested."""
+    srcs = download_source.with_endpoint(qwen4_family.sources(), os.environ.get("MODELSCOPE_ENDPOINT"))
+    if (os.environ.get("HF_ENDPOINT") or "").strip():
+        official = f"{HF_DEFAULT}/{qwen4_family.HF_REPO}/resolve/main"
+        for i, src in enumerate(srcs):
+            if download_source.site_of(src) == download_source.SITE_HF and src.get("base") == official:
+                srcs[i] = dict(src, base=f"{hf_endpoint()}/{qwen4_family.HF_REPO}/resolve/main")
+                if choice != "modelscope":
+                    srcs = [s for s in srcs if not download_source.is_modelscope(download_source.site_of(s))]
+                break
+    return srcs
 
 
 def qwen4_repo_rates(srcs: list, sites: list, name: str, subdir: str, size: int | None) -> dict:
@@ -12033,15 +12041,19 @@ def qwen4_repo_rates(srcs: list, sites: list, name: str, subdir: str, size: int 
     return {s: _REPO_RATES[s] for s in sites if s in _REPO_RATES}
 
 
-def qwen4_repo_plan(name: str, subdir: str = "", size: int | None = None) -> tuple[list, tuple, float | None]:
+def qwen4_repo_plan(name: str, subdir: str = "", size: int | None = None, *, hosted_only: bool = False) -> tuple[list, tuple, float | None]:
     """(addresses of one Qwen4-35B-A3B repo file in the order to try, the addresses that hold the same bytes, the pace under which a download leaves the first one for the next, or None).
     The order is the Download source setting's (setup.source_setting: --source / STRATA_SOURCE, the saved setting, else auto): sources set by hand first, then Hugging Face and ModelScope
     (www.modelscope.ai and www.modelscope.cn) as download_source.arrange puts them; under Automatic the hosts are measured here (qwen4_repo_rates) and the fastest goes first, the others
     follow by pace (a host that did not answer last).  `mirrors` are the addresses of the shipped hosts: the three hold the same files, checked by their pinned SHA-256 whichever served them, so a
     .part from one is continued from another (download(mirrors=...))."""
     choice, _where = source_setting()
-    srcs = qwen4_repo_sources()
-    rates = qwen4_repo_rates(srcs, download_source.probe_sites(srcs, choice), name, subdir, size)
+    srcs = qwen4_repo_sources(choice)
+    if hosted_only:
+        srcs = [s for s in srcs if download_source.site_of(s)]
+    # Do not contact public hosts until the sources set by hand have failed.
+    private = any(not download_source.site_of(s) and qwen4_family.urls_for(name, s, subdir) for s in srcs)
+    rates = {} if private else qwen4_repo_rates(srcs, download_source.probe_sites(srcs, choice), name, subdir, size)
     ordered = download_source.arrange(srcs, choice, rates)
     urls, hosted = [], []
     for src in ordered:
@@ -12053,14 +12065,15 @@ def qwen4_repo_plan(name: str, subdir: str = "", size: int | None = None) -> tup
     sites = [download_source.site_of(s) for s in ordered if download_source.site_of(s)]
     switch = download_source.switch_below(rates, sites) if first and rates and len(sites) > 1 and rates.get(first) else None
     said = (choice, tuple(sites), tuple(sorted((k, round(v or 0)) for k, v in rates.items())))
-    if sites and said not in _REPO_SAID:
+    if not private and sites and said not in _REPO_SAID:
         _REPO_SAID.add(said)
         names = {s: download_source.SITE_NAMES.get(s, s) for s in sites}
         if rates:
             ok(f"download source: {names[sites[0]]} first ({download_source.describe(rates, sites, names)}); "
                f"measured just now. Change it with --source auto|huggingface|modelscope or the Download source setting.")
         elif choice != "auto":
-            say(f"  Download source: {names[sites[0]]} first (your {'--source' if os.environ.get('STRATA_SOURCE') else 'Download source setting'}); the other hosts are the fallback.")
+            fallback = "; the other hosts are the fallback" if len(sites) > 1 else ""
+            say(f"  Download source: {names[sites[0]]} first (your {'--source' if os.environ.get('STRATA_SOURCE') else 'Download source setting'}){fallback}.")
     return urls, tuple(hosted), switch
 
 
@@ -12074,20 +12087,25 @@ def qwen4_download(name: str, dst: Path, what: str | None = None, *, subdir: str
         fail(f"no source lists {name}")
     label = what or name
     last = None
-    for i, url in enumerate(urls):
+    while urls:
+        url, *remaining = urls
         try:
-            with next_source_follows(i + 1 < len(urls)):          # a host that fails while another follows says its [X] line, not "Setup stopped"
-                download(url, dst, label, mirrors=mirrors, expect=(size, sha) if size and sha else None, switch_below=switch if i == 0 else None, min_parallel=REPO_MIN_PARALLEL)
+            with next_source_follows(bool(remaining)):
+                download(url, dst, label, mirrors=mirrors, expect=(size, sha) if size and sha else None, switch_below=switch, min_parallel=REPO_MIN_PARALLEL)
                 if verify is not None:
                     verify(dst)
             return dst
         except SourceTooSlow as e:                     # another host was measured faster: the same file goes on there, what came is kept
-            warn(f"{label}: {url.split('/')[2]} gives only {e.pace / 1e6:.1f} MB/s now; continuing from {urls[i + 1].split('/')[2]} (the same file, checked against the same SHA-256)")
+            warn(f"{label}: {url.split('/')[2]} gives only {e.pace / 1e6:.1f} MB/s now; continuing from {remaining[0].split('/')[2]} (the same file, checked against the same SHA-256)")
             last = None
         except (SystemExit, OSError) as e:             # fail() (or a file that went missing under download()) ended this host: the next one gets its turn
             last = e
-            if i + 1 < len(urls):
-                warn(f"{label}: {url.split('/')[2]} did not work; trying the next host ({urls[i + 1].split('/')[2]})")
+        urls, switch = remaining, None
+        if mirrors and tuple(remaining) == mirrors:
+            # The last private source failed. Measure and rank the public mirrors now.
+            urls, mirrors, switch = qwen4_repo_plan(name, subdir, size, hosted_only=True)
+        if last is not None and urls:
+            warn(f"{label}: {url.split('/')[2]} did not work; trying the next host ({urls[0].split('/')[2]})")
     if isinstance(last, SystemExit):
         raise last
     fail(f"could not download {label}: " + (str(last) if last is not None else "every host gave up"), "check your internet connection and run it again (the download resumes where it stopped)")
@@ -15801,7 +15819,9 @@ def main() -> int:
     _q4_ask = _peek("--family") in QWEN4_FAMILIES or bool(_peek("--model") and model_alias(_peek("--model")) in qwen4_family.BUILDS)      # (UD-Q4_K_XL alone is Unsloth's Flash-Next size: the fourth Qwen4 build needs --family)
     _ink_ask = _ink_ask or _q4_ask                    # Qwen4-35B-A3B goes on below like Inkling-2-Mini (its own Mac path, mac_qwen4_setup)
     if sys.platform == "darwin" and not CONTROL and not _hy4_ask and not _ink_ask and not _ling_ask:       # a Mac: metal/setup_mac.py (the Metal engine); the app (Control mode), Hy4-Flash and Inkling-2-Mini go on below.
-        return mac_setup(sys.argv[1:])                 # (after the retired names above, so a Mac gets the same sentence and exit 2, M1 11-16)
+        # Saving the shared download preference is not an install. Let the parser below save it and exit.
+        if not any(arg.split("=", 1)[0] == "--set-source" for arg in sys.argv[1:]):
+            return mac_setup(sys.argv[1:])
     if (_peek("--family") and _peek("--family") not in {**FAMILIES, **OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **QWEN4_FAMILIES}) \
             or (_peek("--model") and not _peek("--family") and model_alias(_peek("--model")) not in MODELS
                 and not any(model_alias(_peek("--model")) in sizes_of_family(f) for f in {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **QWEN4_FAMILIES}.values())):

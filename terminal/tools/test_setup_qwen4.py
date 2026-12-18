@@ -198,7 +198,7 @@ class Fetch(unittest.TestCase):
 
     def test_a_wrong_hash_is_refused(self):
         wrong = {**TINY, qwen4_family.MTP_FILE: (len(BLOB), "0" * 64)}
-        with tempfile.TemporaryDirectory() as d, mock.patch.dict(qwen4_family.FILES, wrong), mock.patch.dict(os.environ, {qwen4_family.SOURCE_ENV: "https://example.invalid/x"}):
+        with qwen4_switch(False), tempfile.TemporaryDirectory() as d, mock.patch.dict(qwen4_family.FILES, wrong), mock.patch.dict(os.environ, {qwen4_family.SOURCE_ENV: "https://example.invalid/x"}):
             with mock.patch.object(setup, "download", side_effect=lambda url, dst, name, *a, **k: Path(dst).write_bytes(BLOB)):
                 with self.assertRaises(SystemExit):
                     setup.qwen4_fetch(ns(), qwen4_family.MTP_FILE, Path(d), False)

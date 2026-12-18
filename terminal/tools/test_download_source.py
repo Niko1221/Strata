@@ -138,6 +138,11 @@ class Choose(unittest.TestCase):
 
 
 class Measure(unittest.TestCase):
+    def test_a_tokenizer_probe_stays_inside_the_file(self):
+        with base.Server(data=b"x" * 1024) as server:
+            DS.measure(server.url, len(server.data), setup._urlopen)
+            self.assertEqual(server.gets, [(0, 1023)])
+
     def test_a_fast_and_a_slow_server_are_told_apart(self):
         fast_faults = None
         slow_faults = lambda path, start, end, nth: ("slow", 0.05) if end - start > 1 else None        # 16 KiB per 50 ms: ~330 KB/s a connection
@@ -290,6 +295,96 @@ class Plan(unittest.TestCase):
             self.assertEqual(setup.qwen4_mtp_repos(), [hf])
         with clean_env(STRATA_SOURCE="modelscope"), fresh_choice():
             self.assertEqual(setup.qwen4_mtp_repos(), [ms, hf])
+
+
+class StrataPacks(unittest.TestCase):
+    name = "Qwen4-35B-A3B-Compact.strata"
+    remote = "Qwen4-35B-A3B-Compact-v3.strata"
+    repo = "strata-engine/Qwen4-35B-A3B-Strata"
+    ms = f"https://mirror.example/models/{repo}/resolve/master"
+
+    def setUp(self):
+        cache = mock.patch.multiple(setup, _REPO_RATES={}, _REPO_SAID=set())
+        cache.start()
+        self.addCleanup(cache.stop)
+
+    def test_saved_source_reaches_the_compact_download(self):
+        # The app writes the choice beside STRATA_SETTINGS_FILE. Serve a tiny pinned pack locally, with HF unreachable.
+        for setting in ("modelscope", "auto"):
+            with self.subTest(setting=setting), tempfile.TemporaryDirectory() as d, base.Server() as server:
+                root = Path(d)
+                DS.save(root, setting)
+                endpoint = server.url.rsplit("/", 1)[0]
+                ms = f"{endpoint}/models/{self.repo}/resolve/master/{self.remote}"
+                hf = f"{HF_HOST}/{self.repo}/resolve/main/{self.remote}"
+                seen = []
+                real_open = setup._open_net
+
+                def open_net(req, **kw):
+                    seen.append(req.full_url)
+                    if req.full_url != ms:
+                        raise setup.netpolicy.NetFailure(req.host, "no_answer", seconds=35)
+                    return real_open(req, **kw)
+
+                with clean_env(STRATA_SETTINGS_FILE=str(root / "settings.json"), MODELSCOPE_ENDPOINT=endpoint, STRATA_QWEN4_SOURCE=""), \
+                        mock.patch.object(setup, "REPO_PROBE_MIN", 0), mock.patch.object(setup, "_open_net", open_net), \
+                        mock.patch.object(DS, "measure", side_effect=[None, 20 * MB]) as measure, \
+                        mock.patch.dict(qwen4_family.FILES, {self.name: base.pin_of(base.DATA)}):
+                    dst = setup.qwen4_fetch(None, self.name, root, False)
+                self.assertEqual(dst.read_bytes(), base.DATA)
+                self.assertEqual(set(seen), {ms})
+                self.assertEqual([call.args[0] for call in measure.call_args_list], [hf, ms] if setting == "auto" else [])
+
+    def test_explicit_hf_and_private_source_do_not_probe(self):
+        for env, base_url in [({"STRATA_SOURCE": "huggingface", "STRATA_QWEN4_SOURCE": ""}, f"{HF_HOST}/{self.repo}/resolve/main"),
+                              ({"HF_ENDPOINT": "https://mirror.example", "STRATA_QWEN4_SOURCE": ""}, f"https://mirror.example/{self.repo}/resolve/main"),
+                              ({"STRATA_QWEN4_SOURCE": "https://private.example/files"}, "https://private.example/files")]:
+            with self.subTest(env=env), clean_env(**env), fresh_choice() as home, mock.patch.object(DS, "measure") as measure, \
+                    mock.patch.object(setup, "download") as download, mock.patch.object(setup, "verify_sha256"):
+                setup.qwen4_fetch(None, self.name, home, False)
+                self.assertEqual(download.call_args.args[0], f"{base_url}/{self.remote}")
+                measure.assert_not_called()
+
+    def test_only_measure_after_the_private_source_fails(self):
+        private = "https://private.example/files"
+        with clean_env(STRATA_QWEN4_SOURCE=private, MODELSCOPE_ENDPOINT="https://mirror.example"), fresh_choice() as home, \
+                mock.patch.object(DS, "measure", side_effect=[None, 20 * MB]) as measure, mock.patch.object(setup, "qwen4_verify"):
+            def fetch(url, *args, **kw):
+                if url.startswith(private):
+                    measure.assert_not_called()
+                    raise SystemExit(1)
+                self.assertEqual(measure.call_count, 2)
+
+            with mock.patch.object(setup, "download", side_effect=fetch) as download:
+                setup.qwen4_fetch(None, self.name, home, False)
+            self.assertEqual([c.args[0] for c in download.call_args_list], [f"{private}/{self.remote}", f"{self.ms}/{self.remote}"])
+
+    def test_saved_modelscope_choice_keeps_the_pin_and_resume_urls_on_fallback(self):
+        with tempfile.TemporaryDirectory() as d, clean_env(STRATA_SETTINGS_FILE=str(Path(d) / "settings.json"),
+                MODELSCOPE_ENDPOINT="https://mirror.example", HF_ENDPOINT="https://hf.example/", STRATA_QWEN4_SOURCE=""), \
+                mock.patch.object(DS, "measure") as measure, mock.patch.object(setup, "qwen4_verify"), \
+                mock.patch.object(setup, "download", side_effect=[SystemExit(1), None]) as download:
+            DS.save(Path(d), "modelscope")
+            setup.qwen4_fetch(None, self.name, Path(d), False)
+        measure.assert_not_called()
+        urls = [f"{host}/{self.remote}" for host in (self.ms, f"https://hf.example/{self.repo}/resolve/main")]
+        self.assertEqual([call.args[0] for call in download.call_args_list], urls)
+        for call in download.call_args_list:
+            self.assertCountEqual(call.kwargs["mirrors"], urls)
+            self.assertEqual(call.kwargs["expect"], qwen4_family.FILES[self.name])
+
+    def test_queued_pack_and_tokenizer_reuse_automatic_choice(self):
+        from strata_control import download_files
+
+        with clean_env(STRATA_QWEN4_SOURCE="", MODELSCOPE_ENDPOINT="https://mirror.example"), fresh_choice() as home, \
+                mock.patch.object(DS, "measure", side_effect=[MB, 20 * MB]) as measure, \
+                mock.patch.object(setup, "download") as download, mock.patch.object(setup, "qwen4_verify"):
+            setup.qwen4_fetch(None, self.name, home, False)
+            item = {"key": f"{qwen4_family.FAMILY}|Compact|model|{self.name}", "name": self.name}
+            self.assertEqual(download_files.urls_for(setup, {}, item)[0], f"{self.ms}/{self.remote}")
+            setup.qwen4_download("tokenizer.json", home / "tokenizer.json", subdir=qwen4_family.TOKENIZER_DIR)
+            self.assertEqual(measure.call_count, 2)
+            self.assertEqual([call.args[0] for call in download.call_args_list], [f"{self.ms}/{self.remote}", f"{self.ms}/tokenizer/tokenizer.json"])
 
 
 class Fetch(unittest.TestCase):
