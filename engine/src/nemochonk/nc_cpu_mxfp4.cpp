@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cmath>
 #include <cstring>
 
@@ -1068,8 +1069,23 @@ void CpuMxfp4Pool::async_loop() {
         }
         seen = cur;
         if (stop_.load(std::memory_order_acquire)) break;
+        // NC_PROF_HOST: handoff latency (start_groups_async -> here) and run_groups time, averaged per job.
+        static const bool prof = std::getenv("NC_PROF_HOST") != nullptr;
+        const auto t_run = std::chrono::steady_clock::now();
         run_groups(async_groups_, async_n_groups_, async_latent_all_, async_out_,
                    async_n_tokens_, async_latent_dim_, async_inter_dim_, async_clamp_);
+        if (prof) {
+            static double hand_us = 0, run_us = 0, grp = 0, tok = 0; static long n = 0;
+            const auto t_end = std::chrono::steady_clock::now();
+            hand_us += std::chrono::duration<double, std::micro>(t_run - async_t_start_).count();
+            run_us += std::chrono::duration<double, std::micro>(t_end - t_run).count();
+            grp += async_n_groups_; tok += async_n_tokens_;
+            if (++n % 7168 == 0) {
+                std::fprintf(stderr, "[nc] cpu pool /job: handoff %.1f us | run_groups %.1f us | groups %.2f | tokens %.2f\n",
+                             hand_us / 7168, run_us / 7168, grp / 7168, tok / 7168);
+                hand_us = run_us = grp = tok = 0;
+            }
+        }
         async_done_.store(true, std::memory_order_release);
     }
 }
@@ -1090,6 +1106,7 @@ void CpuMxfp4Pool::start_groups_async(const CpuExpertGroup* groups, int n_groups
     async_inter_dim_ = inter_dim;
     async_clamp_ = clamp_scale;
     async_done_.store(false, std::memory_order_release);
+    async_t_start_ = std::chrono::steady_clock::now();
     async_epoch_.fetch_add(1, std::memory_order_seq_cst);
     if (async_sleeping_.load(std::memory_order_seq_cst) > 0) {
         std::lock_guard<std::mutex> lk(async_mu_);

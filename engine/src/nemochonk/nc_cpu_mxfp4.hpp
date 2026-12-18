@@ -4,6 +4,7 @@
 #include "nc_gguf.hpp"
 #include "strata/quant/sk_codecs.hpp"
 
+#include <chrono>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -155,6 +156,7 @@ private:
     int async_latent_dim_ = 768;
     int async_inter_dim_ = 4096;
     float async_clamp_ = 16.0f;
+    std::chrono::steady_clock::time_point async_t_start_{};
 };
 
 // Runtime-dispatched single-row MXFP4 dot product (AVX2+FMA -> ARM64 NEON -> scalar)
