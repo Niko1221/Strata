@@ -13,8 +13,9 @@
 //        (the FWHT128 is applied to the activations: W x = W' (H x)); BF16 weights packed as fp32.
 // Precision: this 30-layer encoder amplifies bf16 activation rounding a lot (the reference run in bf16 differs from
 // the same reference in fp32 by token cos mean 0.986, min 0.37; torch-CUDA vs torch-CPU bf16: mean 0.994, min 0.85).
-// So the default keeps activations in fp32 (GPU: TF32 tensor-core GEMMs; CPU: fp32 FMA): token cos vs the fp32
-// reference >= 0.9991 (GPU) / 0.999998 (CPU). bf16 mode (reference rounding points) is the fastest GPU option.
+// So the default keeps activations and GEMMs in fp32 on both paths: token cos vs the fp32 reference >= 0.99998.
+// Faster GPU options: TF32 GEMMs (1.8x, token cos >= 0.999 at 96 tokens, 0.990 at 384) and bf16 (3.2x, reference
+// rounding points, noise as large as the reference's own).
 // Policy (owner): cards with < 24 GB VRAM run it on the CPU, >= 24 GB (and UMA devices) on the GPU; a flag overrides
 // (ncx_vision_pick_gpu).
 #pragma once
@@ -38,8 +39,8 @@ struct NcxVision {
     // true (default): fp32 activations (weights exact from the pack). false: bf16 activations rounded where the
     // reference rounds them (reference numerics, fastest on the GPU, but ~1% token-cos noise, see above).
     bool fp32_activations = true;
-    // GPU + fp32_activations: TF32 tensor-core GEMMs (default; 1.8x faster than exact fp32, cos >= 0.999 vs fp32).
-    bool allow_tf32 = true;
+    // GPU + fp32_activations: TF32 tensor-core GEMMs (1.8x faster than exact fp32, a little noisier, see above).
+    bool allow_tf32 = false;
 
     bool load(const std::string& vision_pack, bool use_gpu, std::string& err);
     // rgb_chw_normalized: [3, h, w] float, already normalised; h, w multiples of 28.

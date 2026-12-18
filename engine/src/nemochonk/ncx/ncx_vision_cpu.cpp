@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #define NCXV_X86 1
@@ -194,23 +195,36 @@ static void deq_scalar(const int8_t* q, const float* s, int k0, int kc, float* w
 #if NCXV_X86
 template <int MR>
 NCXV_AVX2 static void ukr_avx2(const float* X, size_t ldx, const float* wb, int kc, float* C, size_t ldc, bool acc) {
-    __m256 c0[MR], c1[MR];
-    for (int i = 0; i < MR; ++i) {
-        c0[i] = acc ? _mm256_loadu_ps(C + i * ldc) : _mm256_setzero_ps();
-        c1[i] = acc ? _mm256_loadu_ps(C + i * ldc + 8) : _mm256_setzero_ps();
+    // 6 x 16 register tile with named accumulators (an __m256 array made GCC spill every accumulator each iteration)
+    static_assert(MR == 6, "6-row kernel");
+    __m256 a0, b0, a1, b1, a2, b2, a3, b3, a4, b4, a5, b5;
+    if (acc) {
+        a0 = _mm256_loadu_ps(C), b0 = _mm256_loadu_ps(C + 8);
+        a1 = _mm256_loadu_ps(C + ldc), b1 = _mm256_loadu_ps(C + ldc + 8);
+        a2 = _mm256_loadu_ps(C + 2 * ldc), b2 = _mm256_loadu_ps(C + 2 * ldc + 8);
+        a3 = _mm256_loadu_ps(C + 3 * ldc), b3 = _mm256_loadu_ps(C + 3 * ldc + 8);
+        a4 = _mm256_loadu_ps(C + 4 * ldc), b4 = _mm256_loadu_ps(C + 4 * ldc + 8);
+        a5 = _mm256_loadu_ps(C + 5 * ldc), b5 = _mm256_loadu_ps(C + 5 * ldc + 8);
+    } else {
+        a0 = b0 = a1 = b1 = a2 = b2 = a3 = b3 = a4 = b4 = a5 = b5 = _mm256_setzero_ps();
     }
+    const float *x0 = X, *x1 = X + ldx, *x2 = X + 2 * ldx, *x3 = X + 3 * ldx, *x4 = X + 4 * ldx, *x5 = X + 5 * ldx;
     for (int k = 0; k < kc; ++k) {
         const __m256 w0 = _mm256_loadu_ps(wb + k * 16), w1 = _mm256_loadu_ps(wb + k * 16 + 8);
-        for (int i = 0; i < MR; ++i) {
-            const __m256 x = _mm256_broadcast_ss(X + i * ldx + k);
-            c0[i] = _mm256_fmadd_ps(x, w0, c0[i]);
-            c1[i] = _mm256_fmadd_ps(x, w1, c1[i]);
-        }
+        __m256 x;
+        x = _mm256_broadcast_ss(x0 + k), a0 = _mm256_fmadd_ps(x, w0, a0), b0 = _mm256_fmadd_ps(x, w1, b0);
+        x = _mm256_broadcast_ss(x1 + k), a1 = _mm256_fmadd_ps(x, w0, a1), b1 = _mm256_fmadd_ps(x, w1, b1);
+        x = _mm256_broadcast_ss(x2 + k), a2 = _mm256_fmadd_ps(x, w0, a2), b2 = _mm256_fmadd_ps(x, w1, b2);
+        x = _mm256_broadcast_ss(x3 + k), a3 = _mm256_fmadd_ps(x, w0, a3), b3 = _mm256_fmadd_ps(x, w1, b3);
+        x = _mm256_broadcast_ss(x4 + k), a4 = _mm256_fmadd_ps(x, w0, a4), b4 = _mm256_fmadd_ps(x, w1, b4);
+        x = _mm256_broadcast_ss(x5 + k), a5 = _mm256_fmadd_ps(x, w0, a5), b5 = _mm256_fmadd_ps(x, w1, b5);
     }
-    for (int i = 0; i < MR; ++i) {
-        _mm256_storeu_ps(C + i * ldc, c0[i]);
-        _mm256_storeu_ps(C + i * ldc + 8, c1[i]);
-    }
+    _mm256_storeu_ps(C, a0), _mm256_storeu_ps(C + 8, b0);
+    _mm256_storeu_ps(C + ldc, a1), _mm256_storeu_ps(C + ldc + 8, b1);
+    _mm256_storeu_ps(C + 2 * ldc, a2), _mm256_storeu_ps(C + 2 * ldc + 8, b2);
+    _mm256_storeu_ps(C + 3 * ldc, a3), _mm256_storeu_ps(C + 3 * ldc + 8, b3);
+    _mm256_storeu_ps(C + 4 * ldc, a4), _mm256_storeu_ps(C + 4 * ldc + 8, b4);
+    _mm256_storeu_ps(C + 5 * ldc, a5), _mm256_storeu_ps(C + 5 * ldc + 8, b5);
 }
 NCXV_AVX2 static void deq_avx2(const int8_t* q, const float* s, int k0, int kc, float* wb) {
     for (int k = 0; k < kc; ++k) {
@@ -227,14 +241,21 @@ NCXV_AVX2 static void deq_avx2(const int8_t* q, const float* s, int k0, int kc, 
 static void ukr(int mr, const float* X, size_t ldx, const float* wb, int kc, float* C, size_t ldc, bool acc) {
 #if NCXV_X86
     if (g_avx2) {
-        switch (mr) {
-            case 6: ukr_avx2<6>(X, ldx, wb, kc, C, ldc, acc); return;
-            case 5: ukr_avx2<5>(X, ldx, wb, kc, C, ldc, acc); return;
-            case 4: ukr_avx2<4>(X, ldx, wb, kc, C, ldc, acc); return;
-            case 3: ukr_avx2<3>(X, ldx, wb, kc, C, ldc, acc); return;
-            case 2: ukr_avx2<2>(X, ldx, wb, kc, C, ldc, acc); return;
-            default: ukr_avx2<1>(X, ldx, wb, kc, C, ldc, acc); return;
+        if (mr == 6) {
+            ukr_avx2<6>(X, ldx, wb, kc, C, ldc, acc);
+            return;
         }
+        // remainder rows: zero-padded 6-row copies of X and C
+        alignas(32) float xt[6 * KC];
+        alignas(32) float ct[6 * 16];
+        for (int i = 0; i < 6; ++i) {
+            for (int k = 0; k < kc; ++k) xt[i * KC + k] = i < mr ? X[i * ldx + k] : 0.f;
+            for (int j = 0; j < 16; ++j) ct[i * 16 + j] = (i < mr && acc) ? C[i * ldc + j] : 0.f;
+        }
+        ukr_avx2<6>(xt, KC, wb, kc, ct, 16, acc);
+        for (int i = 0; i < mr; ++i)
+            for (int j = 0; j < 16; ++j) C[i * ldc + j] = ct[i * 16 + j];
+        return;
     }
 #endif
     switch (mr) {
@@ -263,32 +284,44 @@ void cpu_linear(Pool& pool, const CpuMat& W, const float* X, int M, size_t ldx, 
         Xp = xs.data();
         ldp = (size_t)Kp;
     }
+    // task = NP consecutive 16-column panels x one chunk of MB rows; per KC block the NP panels are dequantised once
+    // and every 6-row X tile (in L1) is applied to all NP panels
+    constexpr int NP = 4;
     const int npan = N / 16;
+    const int ngrp = (npan + NP - 1) / NP;
     const int nth = pool.size();
-    int mch = std::max(1, std::min((4 * nth + npan - 1) / npan, (M + 5) / 6));
+    int mch = std::max(1, std::min((3 * nth + ngrp - 1) / ngrp, (M + 5) / 6));
     int MB = ((M + mch - 1) / mch + 5) / 6 * 6;
     mch = (M + MB - 1) / MB;
-    pool.run(npan * mch, [&](int task, int) {
-        alignas(32) static thread_local float wbuf[KC * 16];
-        const int nb = task / mch, mc = task % mch;
+    pool.run(ngrp * mch, [&](int task, int) {
+        alignas(32) static thread_local float wbuf[NP][KC * 16];
+        const int g = task / mch, mc = task % mch;
+        const int p0 = g * NP, np = std::min(NP, npan - p0);
         const int mlo = mc * MB, mhi = std::min(M, mlo + MB);
-        const int8_t* qp = W.q8 ? W.q.data() + (size_t)nb * Kp * 16 : nullptr;
-        const float* sp = W.q8 ? W.s.data() + (size_t)nb * (Kp / 64) * 16 : nullptr;
         for (int k0 = 0; k0 < Kp; k0 += KC) {
             const int kc = std::min(KC, Kp - k0);
-            const float* wb;
-            if (W.q8) {
+            const float* wb[NP];
+            for (int j = 0; j < np; ++j) {
+                const int nb = p0 + j;
+                if (W.q8) {
+                    const int8_t* qp = W.q.data() + (size_t)nb * Kp * 16;
+                    const float* sp = W.s.data() + (size_t)nb * (Kp / 64) * 16;
 #if NCXV_X86
-                if (g_avx2) deq_avx2(qp, sp, k0, kc, wbuf);
-                else
+                    if (g_avx2) deq_avx2(qp, sp, k0, kc, wbuf[j]);
+                    else
 #endif
-                    deq_scalar(qp, sp, k0, kc, wbuf);
-                wb = wbuf;
-            } else {
-                wb = W.f.data() + ((size_t)nb * Kp + k0) * 16;
+                        deq_scalar(qp, sp, k0, kc, wbuf[j]);
+                    wb[j] = wbuf[j];
+                } else {
+                    wb[j] = W.f.data() + ((size_t)nb * Kp + k0) * 16;
+                }
             }
-            for (int m0 = mlo; m0 < mhi; m0 += 6)
-                ukr(std::min(6, mhi - m0), Xp + (size_t)m0 * ldp + k0, ldp, wb, kc, Y + (size_t)m0 * N + (size_t)nb * 16, (size_t)N, k0 > 0);
+            for (int m0 = mlo; m0 < mhi; m0 += 6) {
+                const int mr = std::min(6, mhi - m0);
+                const float* xt = Xp + (size_t)m0 * ldp + k0;
+                for (int j = 0; j < np; ++j)
+                    ukr(mr, xt, ldp, wb[j], kc, Y + (size_t)m0 * N + (size_t)(p0 + j) * 16, (size_t)N, k0 > 0);
+            }
         }
     });
 }
@@ -385,6 +418,54 @@ static void attention(Pool& pool, const float* Q, const float* K, const float* V
     });
 }
 
+// Same attention through the packed GEMM (for many tokens): per head S = Q_h K_h^T (keys packed as a [n16, 128]
+// weight), row softmax into P [n, nk] (nk = n rounded up to 64, zero padded), O_h = P V_h (V_h^T packed as [128, nk]).
+static void attention_gemm(Pool& pool, const float* Q, const float* K, const float* V, int n, float* O, bool rb,
+                           std::vector<float>& S, std::vector<float>& Pm, std::vector<float>& Oh, std::vector<float>& xs) {
+    const int n16 = (n + 15) / 16 * 16, nk = (n + 63) / 64 * 64;
+    const float scale = 1.0f / std::sqrt(128.0f);
+    S.resize((size_t)n * n16);
+    Pm.resize((size_t)n * nk);
+    Oh.resize((size_t)n * 128);
+    CpuMat Kh, Vt;
+    Kh.N = n16, Kh.K = Kh.Kp = 128, Kh.q8 = false;
+    Kh.f.assign((size_t)n16 * 128, 0.f);
+    Vt.N = 128, Vt.K = Vt.Kp = nk, Vt.q8 = false;
+    Vt.f.assign((size_t)128 * nk, 0.f);
+    for (int h = 0; h < 16; ++h) {
+        pool.run((n + 63) / 64, [&](int b, int) {
+            for (int j = b * 64; j < std::min(n, b * 64 + 64); ++j) {
+                const float* kr = K + (size_t)j * 2048 + h * 128;
+                const float* vr = V + (size_t)j * 2048 + h * 128;
+                float* kd = Kh.f.data() + ((size_t)(j / 16) * 128) * 16 + (j % 16);
+                for (int d = 0; d < 128; ++d) kd[(size_t)d * 16] = kr[d];
+                for (int d = 0; d < 128; ++d) Vt.f[((size_t)(d / 16) * nk + j) * 16 + (d % 16)] = vr[d];
+            }
+        });
+        cpu_linear(pool, Kh, Q + h * 128, n, 2048, S.data(), xs);
+        pool.run(n, [&](int i, int) {
+            const float* s = S.data() + (size_t)i * n16;
+            float* p = Pm.data() + (size_t)i * nk;
+            float mx = -INFINITY;
+            for (int j = 0; j < n; ++j) mx = std::max(mx, s[j] * scale);
+            double l = 0;
+            for (int j = 0; j < n; ++j) {
+                p[j] = std::exp(s[j] * scale - mx);
+                l += p[j];
+            }
+            const float il = (float)(1.0 / l);
+            for (int j = 0; j < n; ++j) p[j] *= il;
+            for (int j = n; j < nk; ++j) p[j] = 0.f;
+        });
+        cpu_linear(pool, Vt, Pm.data(), n, (size_t)nk, Oh.data(), xs);
+        pool.run(n, [&](int i, int) {
+            float* o = O + (size_t)i * 2048 + h * 128;
+            const float* r = Oh.data() + (size_t)i * 128;
+            for (int d = 0; d < 128; ++d) o[d] = rnd(rb, r[d]);
+        });
+    }
+}
+
 // ------------------------------------------------------------------------------------------------
 // CpuVision
 // ------------------------------------------------------------------------------------------------
@@ -404,6 +485,7 @@ static const ncx::Tensor* need(const ncx::Pack& pk, const std::string& name, int
 bool CpuVision::load(const ncx::Pack& pk, std::string& err) {
     const int nth = threads > 0 ? threads : (int)std::max(1u, std::thread::hardware_concurrency());
     pool.reset(new Pool(nth));
+    if (const char* e = std::getenv("NCXV_ATTN_GEMM_MIN")) attn_gemm_min_n = std::atoi(e);
     auto f32 = [&](const std::string& name, std::vector<float>& v) {
         const ncx::Tensor* t = need(pk, name, ncx::C_F32, err);
         if (!t) return;
@@ -484,7 +566,8 @@ bool CpuVision::encode(const float* chw, int h, int w, std::vector<uint16_t>& ou
     const int D = 2048, FF = 6144;
     const float eps = 1e-5f;
     const bool rb = round_bf16;
-    std::vector<float> xs;  // linear input scratch
+    std::vector<float> xs;            // linear input scratch
+    std::vector<float> at_s, at_p, at_o;  // GEMM attention scratch
     // ---- patch conv as a GEMM: patches [n, 588] (pixels rounded to bf16 like img.to(bf16)), c-major then ky, kx
     std::vector<float> pt((size_t)n * 588);
     P.run(n, [&](int p, int) {
@@ -546,7 +629,8 @@ bool CpuVision::encode(const float* chw, int h, int w, std::vector<uint16_t>& ou
         round_rows(P, v.data(), n, D, rb);
         rope(q.data());
         rope(k.data());
-        attention(P, q.data(), k.data(), v.data(), n, ao.data(), rb);
+        if (n >= attn_gemm_min_n) attention_gemm(P, q.data(), k.data(), v.data(), n, ao.data(), rb, at_s, at_p, at_o, xs);
+        else attention(P, q.data(), k.data(), v.data(), n, ao.data(), rb);
         cpu_linear(P, L.wo, ao.data(), n, D, q.data(), xs);
         add_round(hid.data(), q.data(), (size_t)n * D);
         rmsnorm_rows(P, hid.data(), L.ffn_norm.data(), n, D, eps, xn.data(), rb);
@@ -595,7 +679,7 @@ bool CpuVision::encode(const float* chw, int h, int w, std::vector<uint16_t>& ou
     for (size_t i = 0; i < yo.size(); ++i) out[i] = f_to_bf16(yo[i]);
     const double t3 = now_ms();
     scratch_bytes = (pt.size() + hid.size() * 6 + a.size() * 2 + rc.size() * 2 + unf.size() + mg.size() + ai.size() * 2 +
-                     xs.capacity()) * 4;
+                     xs.capacity() + at_s.capacity() + at_p.capacity() + at_o.capacity()) * 4;
     ms[0] = t1 - t0, ms[1] = t2 - t1, ms[2] = t3 - t2, ms[3] = t3 - t0;
     return true;
 }

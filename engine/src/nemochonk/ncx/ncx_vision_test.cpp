@@ -1,6 +1,6 @@
 // ncx_vision_test - run the Pixtral vision encoder of a NemoChonk Vision pack on one image.
 //   ncx_vision_test --pack Vision.strata --image X.png [--size HxW] [--cpu|--gpu|--auto] [--threads N] [--reps N]
-//                   [--tf32 (default: fp32 activations, TF32 GEMMs on GPU) | --fp32 (exact fp32) | --bf16 (reference numerics)]
+//                   [--fp32 (default: fp32 activations + GEMMs) | --tf32 (fp32 activations, TF32 GEMMs on GPU) | --bf16 (reference numerics)]
 //                   [--dump out.bin (bf16 [n_tokens, 3072])] [--dump-input in.f32 (float [3, H, W])]
 //   or --input-f32 in.f32 --size HxW to feed an already normalised image.
 #include "ncx_vision.hpp"
@@ -27,7 +27,7 @@ static float bf(uint16_t h) {
 int main(int argc, char** argv) {
     std::string pack, image, inf32, dump, dump_in, mode = "auto";
     int th = 0, tw = 0, threads = 0, reps = 3, dev = 0;
-    bool fp32 = true, tf32 = true;
+    bool fp32 = true, tf32 = false;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto nx = [&]() -> std::string { return i + 1 < argc ? argv[++i] : ""; };
@@ -55,7 +55,7 @@ int main(int argc, char** argv) {
     }
     if (pack.empty() || (image.empty() && inf32.empty())) {
         std::fprintf(stderr, "usage: ncx_vision_test --pack Vision.strata --image X.png [--size HxW] [--cpu|--gpu|--auto] "
-                             "[--threads N] [--reps N] [--tf32|--fp32|--bf16] [--dump out.bin] [--dump-input in.f32]\n");
+                             "[--threads N] [--reps N] [--fp32|--tf32|--bf16] [--dump out.bin] [--dump-input in.f32]\n");
         return 2;
     }
     std::vector<float> chw;
