@@ -17,7 +17,7 @@ import { createServer } from 'node:net';
 import { draftingHint, NATIVE_FIELDS, APP_OWNED_FIELDS, withoutDraftLayer, withPromptCacheSpread, withoutPromptCacheSpread, resolveDrafter, validateNativeSettings, validateMcpServers, publicMcpServers, publicNativeEnv, restoreNativeEnv, mergeEnvChanges, speedSwitchRows } from './native-settings.mjs';
 import { validModelPort } from './ports.mjs';
 import { resourceSettings, saferStart, reserveChoice, validRamReserve, withRamReserve, launchBudgetArgs } from './native-resources.mjs';
-import { USER_KEY, capture as captureUserArgs, merge as mergeUserArgs, setFlag as setUserFlag, stamped as stampedUserArgs } from './native-user-args.mjs';
+import { USER_KEY, capture as captureUserArgs, flagValue, merge as mergeUserArgs, setFlag as setUserFlag, stamped as stampedUserArgs } from './native-user-args.mjs';
 import { resolvePython, venvPython } from './python-resolver.mjs';
 import os from 'node:os';
 import { markPictures, runtimeVision, qwen4ReadsWithASection } from './native-vision.mjs';
@@ -36,6 +36,27 @@ import { slotCacheMib } from './slot-cache-policy.mjs';
 import { announcedContext, effectiveContext, announcedContextNote } from './announced-context.mjs';
 
 const ROOT=resolve(dirname(fileURLToPath(import.meta.url)),'..');
+
+/* A Qwen4 drafter install also rewrites its run config. Use the existing context instead of asking Setup for its default. */
+/** #9852: the folder of the model's own files for the installer's --gguf-dir when the app fetches the MTP layer. The person's own folder (`own_gguf_dir`) when
+ *  setup remembered it; for a Qwen4 .strata tier that Strata converted (<family folder>/main/<tier>/<Tier>.gguf, or metal/<tier>/ on a Mac) the family folder
+ *  that holds the tier file, not the conversion's own folder: setup adds main/<tier> or metal/<tier> to the folder it is given, and with the conversion folder
+ *  it looked for the tier in metal/compact/metal/compact (and a Mac model was "missing" after every restart). Otherwise the folder of --native, as before. */
+export function mtpSourceDir(config,native){
+ if(typeof config?.own_gguf_dir==='string'&&config.own_gguf_dir&&existsSync(config.own_gguf_dir))return config.own_gguf_dir;
+ if(!native)return undefined;
+ const conversion=basename(dirname(dirname(native))).toLowerCase();
+ return conversion==='main'||conversion==='metal'?dirname(dirname(dirname(native))):dirname(native);
+}
+function qwen4DrafterContext(args,config){
+ const words=mergeUserArgs(config.args,captureUserArgs(config));
+ // Match the context flag order in terminal/strata_control/models.py.
+ for(const value of [args.context,flagValue(words,'--max-ctx'),flagValue(words,'--max-context'),flagValue(words,'--ctx')]){
+  if(!/^\d+$/.test(String(value??'')))continue;
+  const context=Number(value);
+  if(Number.isSafeInteger(context)&&context>0)return context;
+ }
+}
 /** The owner-approved words (11-15) when the draft layer cannot be downloaded offline and no other drafter runs: the Terminal's strata_control/drafting.py MTP_OFFLINE_NOTE. */
 export const MTP_OFFLINE_NOTE="There is no internet connection, so the draft layer can't be downloaded now. The model starts without it.";
 /** FIX-APP A3: while the drafter (DFlash2, about 1.2 GB) is fetched during the first "Tune & start chatting" (or any load that fetches it), the step says so in plain words, with the size
@@ -409,7 +430,20 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
  async function settingsHints(model){try{const {path,config}=record(model);if(isHy4(config))return {drafting:'DFly2 is Hy4-Flash’s built-in speculative drafter (on by default). Off disables speculative drafting.'};if(isInkling(config))return {drafting:'DFlash 2 is Inkling-2-Mini’s drafter: a 0.55 GB file (dflash2.safetensors) that setup downloads beside the model. Without the file the model runs with no drafter. Off disables speculative drafting.'};if(!packaged||typeof control.draftingPlan!=='function')return {};const d=await control.draftingPlan({configPath:path,mode:'dflash2'});return Number(d?.drafter_gb)>0?{drafting:draftingHint(d.drafter_gb)}:{};}catch{return {};}}
  function save(model,{values,mcp,base}){if([...jobs.values()].some(j=>j.state==='running'))throw new Error('Finish the current operation before saving native settings.');const {path,config}=record(model);if(busy(requests().filter(r=>instances.get(r.instanceId)?.model===model)))throw new Error('Finish this model’s requests before saving its settings.');const patch=validateNativeSettings(values??{});let next={...config},lingSkip,q4Loop;/* #6772: the panel sends the values it loaded as `base`: only what the person changed in it is written, and an entry added to the file by hand since (an env flag, an argument) stays. Without a base the whole form is written, as before. */let baseValues=null;try{if(base&&typeof base==='object'&&!Array.isArray(base))baseValues=validateNativeSettings(base);}catch{baseValues=null;}const changed=key=>!baseValues||!(key in baseValues)||JSON.stringify(patch[key])!==JSON.stringify(baseValues[key]);for(const field of nativeFields())if(field.supported===false&&patch[field.id]!=null&&JSON.stringify(patch[field.id])!==JSON.stringify(config[field.id]))throw new Error(`${field.label} needs a newer native Strata installation. Update it in Settings → About.`);for(const [key,value] of Object.entries(patch)){if(!changed(key))continue;if(key==='env')next.env=restoreNativeEnv(baseValues?mergeEnvChanges(value,baseValues.env??{},config.env??{}):value,config.env??{});else if(key==='ling_skip'){lingSkip=value??'off';}else if(key==='q4_loop'){q4Loop=value??'off';}else if(key==='ling_mtp'){for(const [k,v] of Object.entries(ling32MtpPatch(value))){if(v===null)delete next[k];else next[k]=v;}}else if(key==='effort'&&isQwen4(next)){for(const [k,v] of Object.entries(qwen4EffortPatch(value))){if(v===null)delete next[k];else next[k]=v;}}else if(key==='q4_mtp'){if(isQwen4(next)){for(const [k,v] of Object.entries(qwen4MtpPatch(value??'auto'))){if(v===null)delete next[k];else next[k]=v;}if((value??'auto')!=='dflash2'&&next.drafting==='dflash2')next.drafting='off';}}else if(value===null)delete next[key];else next[key]=value;}if('vram_reserve_mib' in patch&&changed('vram_reserve_mib')){const base=captureUserArgs(next);const mine=setUserFlag(base,'--vram-reserve-mib',patch.vram_reserve_mib);if(mine.length)next[USER_KEY]=mine;else delete next[USER_KEY];next.args=mine.length&&patch.vram_reserve_mib!==null?mergeUserArgs(next.args??[],mine):setUserFlag(next.args??[],'--vram-reserve-mib',null);delete next.ui_reserve_applied;if(Array.isArray(next.args_written))next.args_written=[...next.args];}if(q4Loop!==undefined&&isQwen4(next)&&QWEN4_LOOP_CHOICES.includes(q4Loop)){const path=qwen4LoopPath(next,repo());if(q4Loop==='on'&&!path)throw new Error(QWEN4_LOOP_MISSING);next=qwen4WithLoop(next,q4Loop,path);}if(lingSkip!==undefined&&isLing32(next))next=ling32WithSkip(next,lingSkip);/* Expert skip: the pair `--skip-tau 0.05` in the args and in user_args (ling32.mjs), nothing at all for Off */if(mcp!==undefined){next.mcp_servers=validateMcpServers(mcp,config.mcp_servers??config.mcpServers??{});delete next.mcpServers;}copyFileSync(path,path+'.bak');chmodSync(path+'.bak',0o600);const temp=path+'.ui-tmp';writeFileSync(temp,JSON.stringify(next,null,2)+'\n',{mode:0o600});renameSync(temp,path);return settings(model);}
  function previousEngine(){if(packaged)return !!snapshot.engine?.previous;try{const data=snapshot.installed?.data_dir??snapshot.installed?.data_folder;return [join(repo(),'engine/.previous'),data&&join(data,'engine/.previous')].filter(Boolean).some(existsSync)&&readFileSync(join(repo(),'setup.py'),'utf8').includes('--rollback-engine');}catch{return false;}}
- async function plan(args){await refresh();if(!snapshot.available)throw new Error(snapshot.error);args=await controlDrafter(args);const result=await tool('strata_install',installArgs(args,false));
+ /* Re-prepare the selected custom build from its original file or folder. The source path is part of Control's run id. */
+ function customModelArgs(args){
+  if(args.customModelId===undefined)return args;
+  const {entry,config}=record(args.customModelId);
+  const family=config?.base_family,model=config?.base_model,source=config?.custom_source,label=customLabel(config?.display_name);
+  if(config?.custom!==true||typeof family!=='string'||!family.trim()||typeof model!=='string'||!model.trim()||!label)throw new Error('Choose an installed custom model.');
+  if(typeof source!=='string'||!isAbsolute(source)||!existsSync(source))throw new Error(`The original model files for "${label}" are unavailable.`);
+  const files=config.own_gguf_files;
+  return {...args,family,model,custom_label:label,gguf_dir:source,
+    gguf_files:files&&typeof files==='object'&&!Array.isArray(files)?files:undefined,
+    data_dir:entry.runDataFolder??args.data_dir};
+ }
+ async function plan(args){await refresh();if(!snapshot.available)throw new Error(snapshot.error);args=await controlDrafter(customModelArgs(args));const result=await tool('strata_install',installArgs(args,false));
+  if(args.customModelId&&result.plan?.run_id&&result.plan.run_id!==args.customModelId)throw new Error('The saved model files no longer match the selected custom model.');
   /* A chosen drafter that is not on this computer yet is part of the download: its size is listed beside the model's (Control decides; nothing is fetched here). */
   const choice=args.drafting??(dflash2Served===true?'auto':undefined);if(packaged&&!isLing32Family(args.family)&&(!isQwen4Family(args.family)||args.drafting==='dflash2')&&typeof choice==='string'&&typeof control.draftingPlan==='function'){try{const size=snapshot.catalog?.families?.find(f=>f.family===args.family)?.sizes.find(s=>s.model===args.model),here=snapshot.installed?.models?.find(m=>m.model===size?.id);const d=await control.draftingPlan({mode:choice,family:args.family??null,model:args.model??null,dataDir:here?.runDataFolder??snapshot.installed?.data_folder??null,...(unloadsRunning(args)?{unloading:true}:{})});if(d.needed||d.mtp_needed)return {...result,drafting:{needed:true,drafter:d.needed?'dflash2':'mtp',gb:d.needed?d.gb:d.mtp_gb,line:d.line,...(d.needed&&d.tuned===true?{tuned:true}:{})}};}catch{/* the model plan still stands */}}
   return result;}
@@ -434,6 +468,11 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
  async function install(job,args){
   if(ready)await ready.catch(()=>{});
   if(job.state!=='running')return;
+  if(args.customModelId!==undefined){
+   await refresh();
+   if(job.state!=='running')return;
+   args=customModelArgs(args);
+  }
   if(externalRunning().length)throw new Error('Stop the native server running outside this UI before preparing files.');
   if(busy(requests().filter(r=>instances.has(r.instanceId))))throw new Error('Finish or cancel requests before preparing model files.');
   if(args.drafterOnly!==true)for(const id of [...instances.keys()])await unload(id);   /* #7918: the draft layer's own download never stops a running model */
@@ -475,8 +514,12 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
      if(result.install.exit_code!==0)throw new Error(result.install.error??result.summary);
      if(engineTask){job.summary='Model files are ready. Finishing the engine for this PC…';emit();await engineTask;publish(result);}
      await refresh(true);
-     /* A custom build has its own run config id (Control names it in the install result as run_id; else the installed row that carries the person's label): the load and the saved choices go to it, never to the official model of the same size. */
-     const customName=customLabel(args.custom_label),customRow=customName?(snapshot.installed?.models??[]).find(m=>m.custom&&(m.model===result.install.run_id||m.display_name===customName)):undefined,customId=customName?(typeof result.install.run_id==='string'&&result.install.run_id?result.install.run_id:customRow?.model):undefined;
+     /* Re-preparing already has an exact model id. A first import may need the installed label when Control omits run_id. */
+     const runId=typeof result.install.run_id==='string'&&result.install.run_id?result.install.run_id:undefined;
+     if(args.customModelId&&runId&&runId!==args.customModelId)throw new Error('The prepared files do not match the selected custom model.');
+     const customName=customLabel(args.custom_label);
+     const customRow=!args.customModelId&&customName&&!runId?(snapshot.installed?.models??[]).find(m=>m.custom&&m.display_name===customName):undefined;
+     const customId=args.customModelId??(customName?(runId??customRow?.model):undefined);
      const note=engineStep?.summaryNote();
      const finalResult=engineStep?job.result:result;
      if(note)return {...finalResult,summary:note};
@@ -492,7 +535,7 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
    throw error;}
  }
  /* The load an install job ends with (args.loadAfter): the page's choices (cards, roles, pictures, drafting) go to the Load as they were asked. `model` is the installed run config's id. */
- function loadAfterInstall(job,args,model){const gpusArr=Array.isArray(args.gpus)?args.gpus:typeof args.gpus==='string'?args.gpus.split(',').map(Number).filter(Number.isInteger):args.gpu!==undefined&&Number.isInteger(Number(args.gpu))?[Number(args.gpu)]:undefined;return loadEngine(job,{model,firstLoad:true,/* 0.2.33 (QA 0232, 5070): Drafting = DFlash2 chosen before "Download & load" fetches its drafter in this same job (prepareDrafter), instead of the first Load falling back to the MTP */...(args.drafting==='dflash2'?{downloadDrafter:true}:{}),multiple:!!args.multiple,resourceProfile:args.resourceProfile,vision:args.loadVision,...(args.visionUnavailable===true?{visionUnavailable:true}:{}),...(args.gpuRoles!==undefined?{gpuRoles:args.gpuRoles}:gpusArr?.length?{gpus:gpusArr}:{}),...(typeof args.drafting==='string'||(isLing32Family(args.family)&&LING32_SKIP_CHOICES.includes(args.ling_skip))?{values:{...(typeof args.drafting==='string'?{drafting:args.drafting}:{}),...(isLing32Family(args.family)&&LING32_SKIP_CHOICES.includes(args.ling_skip)?{ling_skip:args.ling_skip}:{})}}:{})});}
+ function loadAfterInstall(job,args,model){const gpusArr=Array.isArray(args.gpus)?args.gpus:typeof args.gpus==='string'?args.gpus.split(',').map(Number).filter(Number.isInteger):args.gpu!==undefined&&Number.isInteger(Number(args.gpu))?[Number(args.gpu)]:undefined;return loadEngine(job,{model,firstLoad:true,/* 0.2.33 (QA 0232, 5070): Drafting = DFlash2 chosen before "Download & load" fetches its drafter in this same job (prepareDrafter), instead of the first Load falling back to the MTP; 0.2.34 owner decision "fetch at install": the load that belongs to an INSTALL fetches the drafter its plan picks (Auto included); a plain Load of an installed model still never does (#7918) */downloadDrafter:true,multiple:!!args.multiple,resourceProfile:args.resourceProfile,vision:args.loadVision,...(args.visionUnavailable===true?{visionUnavailable:true}:{}),...(args.gpuRoles!==undefined?{gpuRoles:args.gpuRoles}:gpusArr?.length?{gpus:gpusArr}:{}),...(typeof args.drafting==='string'||(isLing32Family(args.family)&&LING32_SKIP_CHOICES.includes(args.ling_skip))?{values:{...(typeof args.drafting==='string'?{drafting:args.drafting}:{}),...(isLing32Family(args.family)&&LING32_SKIP_CHOICES.includes(args.ling_skip)?{ling_skip:args.ling_skip}:{})}}:{})});}
  /* One engine (owner, 2026-12-14): the first Load of an installed Qwen4 .strata model that Control moves from strata-q4-lite to the main engine (its row's `move`, strata_control/qwen4_move.py). One install job with real
     progress: the one-time conversion from the files that are on this PC (Control: `strata models move-to-main`, nothing is downloaded), under its own time limit (MOVE_TIMEOUT_MS, not the engine start's 300 s), then the model
     loads on the main engine. The run config is written only after the conversion worked, so a Stop or a failure leaves the model as it was (still on strata-q4-lite) and the next Load tries again. The page says the same
@@ -721,7 +764,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   const fam=snapshot.catalog?.families?.find(f=>f.sizes.some(s=>s.id===args.model)),size=fam?.sizes.find(s=>s.id===args.model);
   if(!fam||!size)return;
   job.summary='Downloading the MTP drafter…';emit();
-  /* the model's own files folder (the run config's --native): without it the installer, asked for this model by name, would fetch the whole model again next to the layer (an app install adopted from the person's own GGUF folder has its files elsewhere) */const native=(()=>{const a=(config.args??[]).map(String),i=a.indexOf('--native');return i>=0?(a[i+1]??''):'';})();try{await install(job,{family:fam.family,model:size.model,drafter:'mtp',vision:args.vision??(config.vision?'yes':'no'),...(native?{gguf_dir:dirname(native)}:{}),...(keepRunning?{drafterOnly:true}:{})});
+  /* the model's own files folder (the run config's --native): without it the installer, asked for this model by name, would fetch the whole model again next to the layer (an app install adopted from the person's own GGUF folder has its files elsewhere) */const native=(()=>{const a=(config.args??[]).map(String),i=a.indexOf('--native');return i>=0?(a[i+1]??''):'';})();try{await install(job,{family:fam.family,model:size.model,drafter:'mtp',vision:args.vision??(config.vision?'yes':'no'),context:isQwen4Family(fam.family)?qwen4DrafterContext(args,config):undefined,...(mtpSourceDir(config,native)?{gguf_dir:mtpSourceDir(config,native)}:{}),...(keepRunning?{drafterOnly:true}:{})});
    /* offline the installer goes on without the layer (tools/mtp_fetch.py OFFLINE): the same words as the Terminal's (strata_control/drafting.py MTP_OFFLINE_NOTE) */const layer=(()=>{const a=(config.args??[]).map(String),i=a.indexOf('--mtp');return i>=0?(a[i+1]??''):'';})();
    if(layer&&!existsSync(join(layer,'experts.bin'))&&!existsSync(join(dirname(layer),'mtp-q2_0.gguf'))){if(job.state==='running'){job.drafterNote=MTP_OFFLINE_NOTE;emit();}return false;}
    return true;}
@@ -745,7 +788,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   const fam=snapshot.catalog?.families?.find(f=>f.sizes.some(s=>s.id===args.model)),size=fam?.sizes.find(s=>s.id===args.model);
   if(!fam||!size)return false;
   job.summary=onDisk?MTP_REPAIR_ON:MTP_REPAIR_SUMMARY;job.details=undefined;emit();
-  try{await install(job,{family:fam.family,model:size.model,vision:args.vision??(config.vision?'yes':'no'),drafterOnly:true});return true;}
+  try{await install(job,{family:fam.family,model:size.model,vision:args.vision??(config.vision?'yes':'no'),context:qwen4DrafterContext(args,config),drafterOnly:true});return true;}
   catch{if(job.state==='running'){job.drafterNote=MTP_REPAIR_FAILED;emit();}return false;}
  }
  /* Qwen replaced the draft layer of Qwen4-35B-A3B on 2026-12-07. A model set up before that holds the earlier one (the UD / GSQ-RCO GGUF builds' runtime folder, the tiers' MTP.strata): it still works, but the new one drafts better.

@@ -20,13 +20,13 @@ export const distanceFromBottom = (el: Scroller): number => el.scrollHeight - el
 
 /**
  * Whether the chat should keep following after a scroll event.
- * - back at the bottom: follow again;
+ * - back at the bottom: follow again, except for a passive scroll clamp during streaming while already away;
  * - the reader moved it (a wheel, finger, key or the scrollbar a moment ago) and it is not at the bottom: let go;
  * - far away whatever moved it (a jump): let go;
  * - otherwise (the page grew under a following reader and no input came): keep the state it had.
  */
-export function followAfterScroll(distance: number, wasFollowing: boolean, msSinceInput: number): boolean {
-  if (distance <= FOLLOW_SLACK) return true;
+export function followAfterScroll(distance: number, wasFollowing: boolean, msSinceInput: number, streaming = false): boolean {
+  if (distance <= FOLLOW_SLACK) return !streaming || wasFollowing || msSinceInput <= INPUT_WINDOW_MS;
   if (msSinceInput <= INPUT_WINDOW_MS || distance > PILL_DISTANCE) return false;
   return wasFollowing;
 }

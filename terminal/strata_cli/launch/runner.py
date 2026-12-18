@@ -21,7 +21,7 @@ import sys
 import tempfile
 import threading
 import time
-from strata_control import vram_fit
+from strata_control import own_path_fit, vram_fit
 from strata_control.childenv import quiet_crash_env
 from strata_control import reader_room
 from strata_control import atomic as _atomic_mod
@@ -260,14 +260,19 @@ def read_config(path: Path) -> dict:
     return json.loads(Path(path).read_text(encoding="utf-8-sig"))
 
 
-def desc_matches(desc: dict, s: S.LaunchSettings) -> bool:
+def desc_matches(desc: dict, s: S.LaunchSettings, *, arch: str | None = None) -> bool:
     """Does the installed model's config already carry the context, memory format and picture choice of these settings?
     (The graphics cards are not part of it: they go into each launch's own config, see apply_cards.)"""
     if s.context and desc.get("context") != s.context:
         return False
     if s.family in ("ling-3.2-air", "qwen4-35b-a3b") and s.mtp in ("on", "off") and desc.get("mtp") not in (None, s.mtp):
         return False                                         # the installed config has (or lacks) the MTP sidecar the other way round: setup runs again
-    if s.family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b"):
+    q36 = arch == "qwen35moe" or s.family in ("qwen36", "ornith")
+    q36_kv = own_path_fit.kv_format(s.kv) if q36 else None
+    if q36_kv is not None:
+        if own_path_fit.kv_format(desc.get("kv")) != q36_kv:
+            return False
+    elif s.family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b"):
         want_kv = s.kv or ("int8" if (s.context or 32768) > 8192 else "fp16")
         if desc.get("kv") not in (None, want_kv) and (s.context or 32768) > 8192:
             return False
@@ -331,7 +336,10 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
             q4b = _q4.build_of_model_name(cfg.get("model_name")) or _q4.build_of_file(_q4.model_arg(args))
             if s.context:
                 from strata_control import qwen4_fit as _q4f
-                put("--max-context" if _q4.is_gguf_build(q4b) else "--max-ctx", str(_q4f.clamp_context(q4b, s.context)))      # one maximum per source: 512K for the .strata builds, 1M for the GGUF builds
+                # The main `strata` engine, which every Qwen4 build runs on since 0.2.34, takes --max-context and exits 2 on --max-ctx ("unknown argument"; QA0234 GHV-N-9766: a custom GGUF build, whose build the
+                # lookup above cannot name, got --max-ctx beside setup's --max-context). --max-ctx stays only for a saved config that already spells it that way (the retired strata-q4-lite program).
+                ctx_flag = "--max-ctx" if ("--max-ctx" in args and "--max-context" not in args) else "--max-context"
+                put(ctx_flag, str(_q4f.clamp_context(q4b, s.context)))      # one maximum per source: 512K for the .strata builds, 1M for the GGUF builds
             installed_kv = next((str(args[i + 1]) for i, a in enumerate(args[:-1]) if a == "--kv"), None)      # what setup wrote (possibly stepped down for the context): kept unless this launch names a format
             while "--kv" in args:
                 at = args.index("--kv")
@@ -377,10 +385,11 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
                 put("--draft", "off")
         cfg["args"] = args
         return cfg
-    q36 = str(cfg.get("arch") or "").lower() == "qwen35moe"     # its own --kv widths (fp32 default, fp16/fp8/fp4), not Flash-Next's int8/q4_0/k8v4
+    q36 = str(cfg.get("arch") or "").lower() == "qwen35moe"
     if q36:
-        if s.kv in ("fp32", "fp16", "fp8", "fp4"):
-            put("--kv", s.kv)
+        kv = own_path_fit.kv_format(s.kv)
+        if kv is not None:
+            put("--kv", kv)
         cfg["args"] = args
         return cfg
     kv = s.kv or ("int8" if (s.context or 32768) > 8192 else "fp16")
@@ -438,7 +447,7 @@ def auto_signals(catalog, s: S.LaunchSettings, family: str | None) -> dict:
         from strata_control import drafting
         path = catalog.installed_config(catalog.tag_of(s.family, s.model, getattr(s, "custom_id", None)))
         cfg = apply_choices(read_config(path) if path is not None else {}, s)
-        backend, archs = drafting.hardware_for(cfg.get("backend"))   # #5109: the config's card family on a mixed NVIDIA + AMD computer
+        backend, archs = drafting.hardware_of_config(cfg, s.gpus)   # #5109: the config's card family on a mixed NVIDIA + AMD computer; this launch's cards
         return {"model_name": (catalog.model_name_of(family, s.model) if getattr(s, "custom_id", None) else None) or cfg.get("model_name") or catalog.model_name_of(family, s.model), "engine_backend": cfg.get("backend"),
                 **card_signals(cfg, s.gpus, {"backend": backend, "archs": archs})}
     except Exception:                                    # noqa: BLE001 - no signal: Auto as before
@@ -1496,7 +1505,15 @@ class Runner:
         self.emit("engine", shape_engine.WORDS["checking"].format(model=name))
         source = update_cmd._feed_source(argparse.Namespace(feed=self.feed or os.environ.get("STRATA_UPDATE_FEED")), root or ec.components_dir())
         said: list[str] = []
-        exe = shape_engine.ensure(shape, source, components=root, emit=lambda m: (said.append(m), self.emit("engine", m, 0)), title=title,
+        hardware = None
+        if self.s.gpus:
+            # the cards this launch runs on pick the engine package on a PC with AMD cards of different families (the package choice follows HIP_VISIBLE_DEVICES, QA0234 QA34-AMD-d: `--gpu 1` got the other card's package)
+            try:
+                from strata_control import updater
+                hardware = updater.detect_hardware({**os.environ, "HIP_VISIBLE_DEVICES": ",".join(str(int(g)) for g in self.s.gpus)})
+            except Exception:                                # noqa: BLE001 - no better answer than the whole PC's
+                hardware = None
+        exe = shape_engine.ensure(shape, source, components=root, emit=lambda m: (said.append(m), self.emit("engine", m, 0)), title=title, hardware=hardware,
                                   progress=lambda pct: self.emit("engine", f"Downloading the engine for {name}… {pct}%", float(pct)),     # the bar moves with the download (it stayed at 0%)
                                   automatic=True)     # with an engine installed, a check nobody asked for (netpolicy rule 4b)
         if exe is None:
@@ -2068,14 +2085,20 @@ class Runner:
         if not (s.family and s.model):
             raise LaunchError("No model was chosen.", "Choose a model, or use --model NAME (strata launch --help lists them).", 2)
         path, desc = self.installed_state()
-        if path is not None and desc is not None and desc_matches(desc, s) and not files_present(read_config(path)) and not self.layer_back(path) \
-                and not getattr(self, "_layer_fetch", False) and not getattr(self, "_qwen4_mtp_repair", False):     # (the draft-layer repair runs setup again: repair_qwen4_mtp)
+        try:
+            installed = read_config(path) if path is not None and desc is not None else None
+        except (OSError, ValueError):
+            installed = None                                    # setup can recreate an unreadable saved config
+        if (path is not None and desc is not None and isinstance(installed, dict) and desc_matches(desc, s, arch=installed.get("arch"))
+                and not files_present(installed) and not self.layer_back(path) and not getattr(self, "_layer_fetch", False)
+                and not getattr(self, "_qwen4_mtp_repair", False)):     # (the draft-layer repair runs setup again: repair_qwen4_mtp)
             if self.installed_serves_request(path):
                 self.refresh_old_drafter(path)
                 self.emit("model", f"{s.family} {s.model} is already installed with these choices.", 100)
                 return path
             self.emit("model", "The model already installed here is somewhere else than the folder you gave, so Strata uses the folder you gave "
                                "and points this launch at it.", 0)
+        self._installing = path is None or desc is None      # a model that is not installed yet is INSTALLED by this launch: its drafter comes with it (fresh_install); a re-setup of an installed one is not
         title = f"{s.family} {s.model}"
         try:                                                 # the name on screen
             title = getattr(pick_row(self.catalog.rows(), s), "title", title)
@@ -2416,8 +2439,29 @@ class Runner:
         self.emit("model", f"Used your prepared model files and wrote the run settings ({path.name}); this card is not one the built-in downloader sets up.", 100, level="warn")
         return path
 
+    def move_saved_tier(self, path) -> None:
+        """#10016 (0.2.34, owner 2026-12-16): the installed Qwen4-35B-A3B .strata config this launch starts (a preset saved by 0.2.32 / 0.2.33, or the model's own config) that still names strata-q4-lite is
+        moved to the main `strata` here, once (route_move_cmd.run_move: the same move as `strata update`, a Load and `strata models move-to-main`; made from the files on the disk, nothing downloaded),
+        before anything reads it.  No package holds strata-q4-lite any more, so a move that does not happen stops the launch with its one line: never a start that says "needs a newer engine"."""
+        from strata_control import qwen4_family
+        if self.s.family != qwen4_family.FAMILY or path is None:
+            return
+        cfg = read_config(path)
+        if not isinstance(cfg, dict) or qwen4_family.program_of(cfg.get("exe")) != qwen4_family.STRATA_PROGRAM or str(cfg.get("backend") or "").lower() == "metal":
+            return
+        from strata_cli import route_move_cmd
+        from strata_control import qwen4_move
+        build = qwen4_family.build_of_config(cfg) or "Compact"
+        self.emit("model", qwen4_move.preparing_line(build), 100)
+        got = route_move_cmd.run_move(Path(path), lambda ev: self.emit("model", str(ev.get("text") or ev.get("step") or ""), 100) if ev.get("text") else None) or {}
+        moved = read_config(path)
+        if not got.get("moved") or (isinstance(moved, dict) and qwen4_family.program_of(moved.get("exe")) == qwen4_family.STRATA_PROGRAM):
+            raise LaunchError(f"{self.s.family} {self.s.model}: this saved model still runs on strata-q4-lite, which this Strata no longer has, and the one-time move to the main engine did not work. "
+                              + str(got.get("note") or "Nothing was changed."), "Fix what the line says, then launch again (or run `strata models move-to-main`).", 6)
+        self.emit("model", "Moved to the main engine.", 100)
+
     def move_adopted_tier(self, path: Path, cfg: dict, backend: str | None) -> None:
-        """One engine (owner, 2026-12-14): a Qwen4 .strata tier adopted from the person's own folder is written in the shape of the standalone host (adopt.plan), and only AMD has that host.  On NVIDIA and Intel the config
+        """One engine (owner, 2026-12-14): a Qwen4 .strata tier adopted from the person's own folder is written in the shape of the standalone host (adopt.plan), and no package has that host (AMD neither, since 0.2.34).  On NVIDIA, AMD and Intel the config
         is converted to the main `strata` route right here (the same one-time move as `strata models move-to-main`, nothing downloaded), so the start that follows runs on the engine the package has.  A move that does
         not happen (short disk, no tokenizer) is said in one line and leaves the config as it is."""
         from strata_control import qwen4_family
@@ -2604,7 +2648,7 @@ class Runner:
     def drafting_inputs(self, cfg: dict) -> dict:
         """What strata_control/drafting.py needs to decide for this launch: the choice, the card class, the model and the data folder."""
         from strata_control import drafting
-        backend, archs = drafting.hardware_for(cfg.get("backend"))   # #5109: the config's card family on a mixed NVIDIA + AMD computer
+        backend, archs = drafting.hardware_of_config(cfg, self.s.gpus)   # #5109: the config's card family on a mixed NVIDIA + AMD computer; this launch's cards
         mode = self.s.drafting if self.s.drafting is not None else cfg.get("drafting")
         args = cfg.get("args") or []
         if cfg.get("mtp") is False and drafting.normalize(mode) == "auto":
@@ -2690,7 +2734,7 @@ class Runner:
             got = drafting_fetch.ensure_for(want["data_dir"], model_name=want["model_name"], backend=want["backend"], progress=show, cancel=self.cancel, throttle=True,
                                             archs=want["archs"], **sig)
             ready_now = (
-                drafting.qwen4_pack_ready(want["data_dir"], strata_tier=drafting.is_qwen4_strata_tier(want["model_name"], backend=want["backend"]))
+                drafting.qwen4_pack_ready(want["data_dir"])
                 if q4_df2 else drafting.drafter_ready(want["data_dir"], want["model_name"], want["backend"])
             )
             if ready_now:
@@ -2758,6 +2802,7 @@ class Runner:
     def build_config(self, base_path: Path) -> Path:
         from strata_control import tune_knobs
         base = read_config(base_path)
+        self.repair_hip_card(base_path, base)                # an AMD config that lost its card: the engine package says which one runs it, before anything is saved (f-gpukey's rule, for the launch too)
         if base.get("arch") == "hy4-flash":
             from strata_control import hy4_flash
             hy4_flash.defaults(self.s, self.catalog.computer(), self.catalog.src)
@@ -2840,11 +2885,41 @@ class Runner:
         self.notices.append(line)
         self.emit("config", line, None)
 
+    def repair_hip_card(self, base_path: Path, base: dict) -> None:
+        """QA0234 (boxia G2): an old AMD run config WITHOUT a "gpu" key, started with `strata launch` and no --gpu, on a PC with two AMD cards of different families: GPU 0 (RX 7900 XT) is not a card the
+        engine package of the model (rx6000) was built for, and the launch saved "card 0" and started an engine that stopped. The start-time repair of serve (serve/hip_card_repair.py, f-gpukey) never ran
+        on this path. The same rule, before anything is written: exactly one other card the package was built for -> that card, said in one line and kept in the model's settings; none or several -> one
+        plain sentence and the launch stops (nothing was saved). A launch that names cards (--gpu, roles), a config that has one, one card, and every non-AMD model are not touched."""
+        s = self.s
+        if s.gpus or s.gpu_roles or str(base.get("backend") or "").lower() != "hip" or "gpu" in base:
+            return
+        try:
+            from serve import hip_card_repair as H
+            cards = H.card_archs()
+            built = H.package_archs(base.get("exe"), base)
+            what, index, line = H.decide(base, cards, built)
+        except Exception:                                    # noqa: BLE001 - cannot tell: the launch goes on as before
+            return
+        if what == "keep":
+            return
+        text = line.removeprefix("[strata] ")
+        if what == "stop":
+            raise LaunchError(text.split(" Pick the card for this model in the app (Cards), or start it with --gpu N.")[0], "Name the card: strata launch --gpu N.", 2)
+        try:
+            H.write_card(base_path, index)
+        except (OSError, ValueError):
+            pass                                             # this launch still uses the card; the next one asks the package again
+        base.update({"gpu": int(index), "gpus_asked": True, "gpus_by": H.GPUS_BY})
+        self.notices.append(text)
+        self.emit("config", text, None)
+
     def say_remembered_cards(self, base: dict) -> None:
         """A launch that names no cards keeps the cards the person chose earlier (`--gpu 0` is remembered by the model's settings).  On a PC with more
         cards than that, one line says so and how to use them all, so a one-card start is never a surprise (AMD says the same when the card is named)."""
         s = self.s
         if s.gpus or s.gpu_roles:
+            return
+        if base.get("gpus_by") == "start":                   # the start picked the card (repair_hip_card said so in its own line): it was not "chosen earlier"
             return
         try:
             usable = [int(g.get("index", 0)) for g in self.catalog.computer().usable_gpus]
@@ -2854,7 +2929,7 @@ class Runner:
         if not kept or len(usable) <= len(set(kept) & set(usable)):
             return
         where = f"card {kept[0]}" if len(kept) == 1 else "cards " + ", ".join(str(k) for k in kept)
-        text = (f"This model stays on {where}, the {'card' if len(kept) == 1 else 'cards'} you chose earlier; this PC has {len(usable)} usable cards. "
+        text = (f"This model stays on {where}, the {'card' if len(kept) == 1 else 'cards'} you chose earlier; this PC has {len(usable)} usable {'card' if len(usable) == 1 else 'cards'}. "
                 f"To use them all: strata launch --gpu {','.join(str(u) for u in sorted(usable))} (it is remembered from then on).")
         self.notices.append(text)
         self.emit("config", text, None)
@@ -3542,6 +3617,8 @@ class Runner:
         (0217 item 3: the plan used the installed model's summary, which has no arguments, so it looked for the drafter in another folder and listed one that was installed; and on a feed
         without the tuned file it said 0.34 GB where the launch fetched 1.21 GB.)"""
         from strata_control import drafting, drafting_fetch
+        if not self.drafter_fetch_allowed():
+            return None                                      # a START of an installed model fetches no drafter (#7918): the plan lists nothing it will not download (the offer line says how to get it)
         _b, _cfg = self.installed_state()
         if _b is not None and self.other_copy() is not None:
             _cfg = None                                      # another data folder's copy: its drafter is not the one this launch uses
@@ -3826,7 +3903,19 @@ class Runner:
         """#7918: starting a model never downloads a drafter.  Only a drafter the person NAMED in this launch is fetched (--drafting mtp | dflash2, --mtp on: Docker's DRAFTING=mtp, the Terminal's explicit
         choice); Auto, a saved choice and a plain start only use what is on the disk, and offer the rest (offer_drafter)."""
         s = self.s
-        return str(s.drafting or "").lower() in ("mtp", "dflash2") or s.mtp == "on"
+        return str(s.drafting or "").lower() in ("mtp", "dflash2") or s.mtp == "on" or self.fresh_install()
+
+    def fresh_install(self) -> bool:
+        """Owner decision 2026-12-17 ("fetch at install"): installing a model (this launch downloads it) also downloads its drafter as part of the same download; a START of a model that is
+        installed already never does (#7918 stays for starts). True from the moment ensure_model sees no installed model (and stays true for the rest of this launch), also in the plan."""
+        known = getattr(self, "_installing", None)
+        if known is not None:
+            return known
+        try:
+            path, desc = self.installed_state()
+            return path is None or desc is None
+        except Exception:                                    # noqa: BLE001 - not knowing counts as a start: nothing is downloaded
+            return False
 
     def offer_drafter(self, kind: str, *, gb: float | None = None) -> None:
         """One line, once per launch, with the exact command: the model starts without the drafter and says how to get it (never blocks the start)."""
@@ -3889,20 +3978,26 @@ class Runner:
             return base_path
         self.emit("model", qwen4_mtp_repair.repair_line(cfg), None)
         self._qwen4_mtp_repair = True
+        got = base_path
         try:
-            got = self.ensure_model()
-        except Cancelled:
-            raise
-        except LaunchError:                                  # the layer could not be had: the start goes on without it and says so
-            self.emit("model", qwen4_mtp_repair.FAILED_LINE, None, level="warn")
-            return base_path
+            # QA0234 LNX-11 (a fresh install, first start): the first repair pass left the layer out although its file was on the disk, and the NEXT launch's pass built it in seconds. The sidecar file is
+            # there after the first pass; a second pass converts it. So one more pass before the start goes on without drafting (the owner's rule: the first start of a model has its drafter).
+            for attempt in range(2):
+                try:
+                    got = self.ensure_model()
+                except Cancelled:
+                    raise
+                except LaunchError:                          # the layer could not be had: the start goes on without it and says so
+                    self.emit("model", qwen4_mtp_repair.FAILED_LINE, None, level="warn")
+                    return base_path
+                try:
+                    if qwen4_mtp_repair.layer_present(read_config(got)):
+                        return got
+                except Exception:                            # noqa: BLE001
+                    break
         finally:
             self._qwen4_mtp_repair = False
-        try:
-            if not qwen4_mtp_repair.layer_present(read_config(got)):
-                self.emit("model", qwen4_mtp_repair.FAILED_LINE, None, level="warn")
-        except Exception:                                    # noqa: BLE001
-            pass
+        self.emit("model", qwen4_mtp_repair.FAILED_LINE, None, level="warn")
         return got
 
     def note_setup_lines(self, lines: list[str]) -> None:
@@ -4037,8 +4132,11 @@ class Runner:
                 from strata_control import split_engine as SE
                 return SE.split_plan_line(MTP_FETCH_GB)
             sig = self.drafting_signals(cfg or {}, want)
-            if drafting.needs_pack(**want, **sig) or drafting.needs_tuned(**want, **sig):            # the launch fetches the drafter first (ensure_drafter), so that is what will run
-                return "Drafting: DFlash2 (its drafter is downloaded first)"
+            if drafting.needs_pack(**want, **sig) or drafting.needs_tuned(**want, **sig):
+                if self.drafter_fetch_allowed():             # the launch fetches the drafter first (ensure_drafter): the install of a model brings it, or the person named it
+                    return "Drafting: DFlash2 (its drafter is downloaded first)" if not self.fresh_install() else "Drafting: DFlash2 (its drafter is downloaded with the model)"
+                # a start of an installed model downloads nothing nobody named (#7918): what runs is what is on the disk, and the way to the drafter is said once
+                return drafting.summary_line(drafting.decide(**want, **sig)) + " - to get the DFlash2 drafter: strata drafting fetch" + (f" --family {self.s.family}" if self.s.family else "") + (f" --model {self.s.model}" if self.s.model else "")
             return drafting.summary_line(drafting.decide(**want, **sig))
         except Exception:                                    # noqa: BLE001
             return ""
@@ -4064,6 +4162,8 @@ class Runner:
                 self.stop_before_setup()
                 self.check_cancel()
             base = self.ensure_model()
+            self.check_cancel()
+            self.move_saved_tier(base)                       # #10016: a saved Qwen4 config that still names strata-q4-lite (no package holds it since 0.2.34) moves before anything reads it
             self.check_cancel()
             self.ensure_drafter(base)
             base = self.fetch_missing_drafter(base)
@@ -4138,6 +4238,9 @@ KNOWN_CAUSES = (
      "This engine is too old for this model. Update it with `strata update` and start again."),
     (re.compile(r"dll|libcu|cannot open shared object|0xc0000135", re.I),
      "A library the engine needs is missing. Update the engine (`strata update`) or install the graphics driver again."),
+    # the prepared files name the .strata by absolute path; the models folder was moved (QA0234 QA-WIN-NV): setup makes them again for the folder in use
+    (re.compile(r"failed to open \.strata file", re.I),
+     "This model's files were moved. Use Set up & load once to fix it (in the Terminal: run strata launch again with --data-dir pointing at the folder the model files are in now)."),
     # a Strix Halo with --batch N: the engine's own line after a failed start (src/program/generate.cpp); it must stay the LAST entry (explain_engine_exit reads KNOWN_CAUSES[-1])
     (re.compile(r"requests at once do not fit", re.I),
      "This PC's memory cannot hold that many requests at once. Lower Concurrent requests in the app (or `--parallel` in the Terminal) by one and start again."),
