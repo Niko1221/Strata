@@ -1,0 +1,83 @@
+# engine/src/nemochonk/hip/CMakeLists.txt - standalone AMD HIP build of the native NemoChonk engine (nc_*.cu / nc_*.cpp).
+#
+#   cmake -G Ninja -S engine/src/nemochonk/hip -B build-hip -DNC_HIP_ARCH="gfx1151;gfx1201" ...
+#
+# The same .cu sources as the CUDA build, compiled as HIP through include/strata/hip_compat (cuda_runtime.h, cublas_v2.h, cuda_fp16.h,
+# cuda_bf16.h shims). Windows (clang from the ROCm SDK + MSVC headers) and Linux (hipcc/clang) use the same file.
+cmake_minimum_required(VERSION 3.24)
+project(strata_nemochonk_hip LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(NC_HIP_ARCH "gfx1151;gfx1201" CACHE STRING "HIP architectures (semicolon list)")
+set(CMAKE_HIP_ARCHITECTURES ${NC_HIP_ARCH})
+set(CMAKE_HIP_STANDARD 20)
+enable_language(HIP)
+find_package(hip CONFIG REQUIRED)
+find_package(hipblas CONFIG REQUIRED)
+find_package(Threads REQUIRED)
+
+get_filename_component(_nc_dir "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
+get_filename_component(_engine_root "${CMAKE_CURRENT_SOURCE_DIR}/../../.." ABSOLUTE)
+set(_hc "${_engine_root}/include/strata/hip_compat")
+
+set(NEMOCHONK_VERSION "" CACHE STRING "override engine version")
+if(NOT NEMOCHONK_VERSION)
+  file(READ "${_engine_root}/CMakeLists.txt" _shared_cmake)
+  string(REGEX MATCH "project\\(strata VERSION ([0-9]+(\\.[0-9]+)*)" _ "${_shared_cmake}")
+  set(NEMOCHONK_VERSION "${CMAKE_MATCH_1}")
+endif()
+if(NOT NEMOCHONK_VERSION)
+  set(NEMOCHONK_VERSION "0.0.0")
+endif()
+
+set(_nc_cu ${_nc_dir}/nc_kernels.cu ${_nc_dir}/nc_kquant_kernels.cu ${_nc_dir}/nc_engine.cu)
+set_source_files_properties(${_nc_cu} PROPERTIES LANGUAGE HIP)
+
+set(_nc_cpp ${_nc_dir}/nc_cpu_mxfp4.cpp ${_engine_root}/src/spec/suffix_drafter.cpp)
+set(_nc_is_x86 OFF)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x86|i686)$")
+  set(_nc_is_x86 ON)
+endif()
+if(_nc_is_x86)
+  list(APPEND _nc_cpp ${_nc_dir}/nc_cpu_mxfp4_avx2.cpp ${_nc_dir}/nc_sk_dispatch.cpp
+       ${_engine_root}/src/quant/sk_codecs_base.cpp ${_engine_root}/src/quant/x86/sk_codecs_avx2.cpp)
+  set_source_files_properties(${_nc_dir}/nc_cpu_mxfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "-O3;-mavx2;-mfma;-mf16c")
+  set_source_files_properties(${_engine_root}/src/quant/sk_codecs_base.cpp PROPERTIES COMPILE_OPTIONS "-O3;-ffp-contract=off;-mno-avx;-mno-avx2;-mno-fma;-mno-f16c")
+  set_source_files_properties(${_engine_root}/src/quant/x86/sk_codecs_avx2.cpp PROPERTIES COMPILE_OPTIONS "-O3;-mavx2;-mfma;-mf16c;-ffp-contract=off")
+else()
+  list(APPEND _nc_cpp ${_engine_root}/src/quant/sk_codecs.cpp)
+endif()
+
+if(WIN32)
+  # Windows: cudaMemGetInfo is routed through the main engine's WDDM-budget helper (DXGI QueryVideoMemoryInfo), the Windows
+  # counterpart of the Linux sysfs VRAM cap: free VRAM is counted inside what Windows budgets for this process.
+  set(_nc_cu ${_nc_cu} ${_engine_root}/src/core/device.cu)
+  set_source_files_properties(${_engine_root}/src/core/device.cu PROPERTIES LANGUAGE HIP)
+  string(REPLACE ";" "," NC_HIP_ARCHS_STR "${NC_HIP_ARCH}")
+  set_source_files_properties(${_engine_root}/src/core/device.cu PROPERTIES COMPILE_DEFINITIONS "STRATA_HIP_ARCHS=\"${NC_HIP_ARCHS_STR}\"")
+endif()
+add_library(nemochonk_core STATIC ${_nc_cu} ${_nc_cpp})
+target_include_directories(nemochonk_core BEFORE PUBLIC "${_hc}")
+target_include_directories(nemochonk_core PUBLIC ${_nc_dir} ${_engine_root}/include ${_engine_root} PRIVATE ${_engine_root}/src/quant)
+target_compile_definitions(nemochonk_core PUBLIC STRATA_USE_HIP=1 STRATA_WMMA_GFX11=1 NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+if(_nc_is_x86)
+  target_compile_definitions(nemochonk_core PRIVATE NC_HAVE_AVX2_TU=1 STRATA_SK_X86_TIERS=1)
+endif()
+file(TO_CMAKE_PATH "${_hc}/cuda_runtime.h" _hc_force)
+target_compile_options(nemochonk_core PUBLIC
+  "$<$<COMPILE_LANGUAGE:CXX>:-include>" "$<$<COMPILE_LANGUAGE:CXX>:${_hc_force}>"
+  "$<$<COMPILE_LANGUAGE:HIP>:-include>" "$<$<COMPILE_LANGUAGE:HIP>:${_hc_force}>"
+  "$<$<COMPILE_LANGUAGE:HIP>:-w>"
+  "$<$<COMPILE_LANGUAGE:HIP>:-O3>")
+target_link_libraries(nemochonk_core PUBLIC hip::host roc::hipblas Threads::Threads)
+
+add_executable(strata-nemochonk ${_nc_dir}/nc_main.cpp)
+target_compile_definitions(strata-nemochonk PRIVATE NEMOCHONK_VERSION="${NEMOCHONK_VERSION}")
+target_link_libraries(strata-nemochonk PRIVATE nemochonk_core)
+if(WIN32)
+  target_link_libraries(strata-nemochonk PRIVATE ws2_32)
+endif()
+
+add_executable(nc_unit_test ${_nc_dir}/nc_unit_test.cpp)
+target_link_libraries(nc_unit_test PRIVATE nemochonk_core)

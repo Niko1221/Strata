@@ -4,7 +4,12 @@
 // and returning them on reset_state().
 #pragma once
 
+#if defined(STRATA_USE_HIP)
+// HIP: no CUDA driver-API VMM here. Elastic VRAM reports "unsupported" (granularity 0), the engine keeps its fixed pools.
+#include <cuda_runtime.h>
+#else
 #include <cuda.h>
+#endif
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -13,6 +18,40 @@
 #include <vector>
 
 namespace strata::nemochonk {
+
+#if defined(STRATA_USE_HIP)
+// HIP build: elastic VRAM (CUDA driver-API VMM) is not available. Every query says "unsupported" so the engine keeps its fixed pools.
+struct NcVmmApi {
+    bool ok = false;
+    static const NcVmmApi& get() {
+        static NcVmmApi a;
+        return a;
+    }
+};
+inline uint64_t nc_vmm_granularity(int) { return 0; }
+inline uint64_t nc_vmm_chunk_new(int, uint64_t) { return 0; }
+inline void nc_vmm_chunk_free(uint64_t) {}
+
+class NcVmmRange {
+public:
+    NcVmmRange() = default;
+    NcVmmRange(const NcVmmRange&) = delete;
+    NcVmmRange& operator=(const NcVmmRange&) = delete;
+    NcVmmRange(NcVmmRange&&) noexcept = default;
+    NcVmmRange& operator=(NcVmmRange&&) noexcept = default;
+    bool reserve(int, uint64_t) { return false; }
+    void release() {}
+    uint8_t* base() const { return nullptr; }
+    uint64_t granularity() const { return 0; }
+    int64_t chunks() const { return 0; }
+    bool mapped(int64_t) const { return false; }
+    int64_t mapped_prefix() const { return 0; }
+    uint64_t mapped_bytes() const { return 0; }
+    uint64_t unmap(int64_t) { return 0; }
+    template <class TakeFn>
+    bool map_range(int64_t, int64_t, TakeFn&&) { return false; }
+};
+#else
 
 struct NcVmmApi {
     bool ok = false;
@@ -214,5 +253,7 @@ private:
     uint64_t base_ = 0;
     std::vector<uint64_t> h_;
 };
+
+#endif  // STRATA_USE_HIP
 
 }  // namespace strata::nemochonk
