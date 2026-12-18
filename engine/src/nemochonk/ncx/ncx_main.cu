@@ -45,6 +45,29 @@ static double now_s() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+// cudaMemGetInfo, made right for unified memory (nc-spark lane). On the GB10 (DGX Spark) the GPU's "free" memory is the system's
+// MemFree: the page cache of the pack just read (47 GiB) counts as used, so the planner saw 54 of 122 GiB, picked a 20 GiB expert
+// POOL and then read experts from SSD. The cache is reclaimable, so on an integrated GPU free = max(cudaMemGetInfo, MemAvailable).
+static void ncx_mem_info(size_t* fb, size_t* tb) {
+    CK(cudaMemGetInfo(fb, tb));
+    static int integrated = -1;
+    if (integrated < 0) {
+        int v = 0;
+        cudaDeviceGetAttribute(&v, cudaDevAttrIntegrated, 0);
+        integrated = v;
+    }
+    if (!integrated || std::getenv("NCX_NO_UMA_AVAIL")) return;
+    std::ifstream mi("/proc/meminfo");
+    std::string k, unit;
+    double v;
+    while (mi >> k >> v >> unit)
+        if (k == "MemAvailable:") {
+            const size_t av = (size_t)(v * 1024.0);
+            if (av > *fb) *fb = std::min(av, *tb);
+            break;
+        }
+}
+
 static uint16_t f2bf(float f) {
     uint32_t b;
     std::memcpy(&b, &f, 4);
@@ -457,7 +480,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     CK(cudaSetDevice(0));
     {
         size_t fb0 = 0, tb0 = 0;
-        cudaMemGetInfo(&fb0, &tb0);
+        ncx_mem_info(&fb0, &tb0);
         Plan p = plan(tb0 / 1073741824.0, vram_cap_gib);
         plan_total_gib = p.total;
         std::fprintf(stderr, "[ncx] PLAN: context %.2f + trunk %.2f + state %.2f + scratch %.2f + experts %.2f (%s%s) = %.2f GiB of budget %.2f GiB\n", p.ctx_gib, p.trunk,
@@ -477,7 +500,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     size_t used0 = 0;
     {
         size_t fb = 0, tb = 0;
-        cudaMemGetInfo(&fb, &tb);
+        ncx_mem_info(&fb, &tb);
         used0 = tb - fb;  // CUDA context + cuBLAS handle
     }
     embed_t = need("tok_embeddings.weight");
@@ -633,7 +656,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     used_scratch = 0;
     {
         size_t fb = 0, tb = 0;
-        cudaMemGetInfo(&fb, &tb);
+        ncx_mem_info(&fb, &tb);
         used_scratch = tb - fb;
     }
     (void)used0;
@@ -641,7 +664,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     setup_experts();
     reset();
     size_t fb = 0, tb = 0;
-    cudaMemGetInfo(&fb, &tb);
+    ncx_mem_info(&fb, &tb);
     std::fprintf(stderr,
                  "[ncx] READY: trunk %.2f GiB + experts %.2f GiB (%s) + state %.2f GiB; GPU used %.2f GiB of %.2f GiB (plan %.2f GiB, delta %.0f MiB); load %.1fs\n",
                  bytes_trunk / 1073741824.0, bytes_experts / 1073741824.0, tier.full ? "full" : "pool", bytes_state / 1073741824.0,
@@ -658,7 +681,7 @@ void Engine::setup_experts() {
     const size_t total_experts = pack.experts.size();
     const uint64_t n4 = pack.sec_len[4];
     size_t fb = 0, tb = 0;
-    cudaMemGetInfo(&fb, &tb);
+    ncx_mem_info(&fb, &tb);
     const size_t used_now = tb - fb;
     size_t budget_total = tb;
     if (vram_cap_gib > 0) budget_total = std::min<size_t>(tb, (size_t)(vram_cap_gib * 1073741824.0));
@@ -1253,7 +1276,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[bench] decode %d tokens: %.2fs = %.2f tok/s (expert hit rate %.3f, fetched %.2f GiB, SSD reads %llu)\n", gen, dt, gen / dt, hit,
                      e.tier.fetch_bytes / 1073741824.0, (unsigned long long)e.tier.ssd_reads);
         size_t fb = 0, tb = 0;
-        cudaMemGetInfo(&fb, &tb);
+        ncx_mem_info(&fb, &tb);
         double ram_used = 0;
         {
             std::ifstream st("/proc/self/status");
