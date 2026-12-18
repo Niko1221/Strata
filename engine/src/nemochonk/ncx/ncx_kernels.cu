@@ -452,6 +452,58 @@ void launch_gemv_q8f_f32(const int8_t* q, const float* sc, const __nv_bfloat16* 
     gemv_fused_dispatch<false, float>(q, sc, x, N, K, fwht, 0.f, y, st);
 }
 
+// Draft head helper: per row of n floats -> top-8 positions + values (descending) and the softmax maximum 1 / sum(exp(x - max)).
+// One block of 256 threads per row; 8 block-wide argmax rounds that skip the already chosen positions.
+__global__ void k_top8_softmax(const float* __restrict__ lg, int n, int* __restrict__ top_pos, float* __restrict__ top_val, float* __restrict__ pmax) {
+    __shared__ float sv[8];
+    __shared__ int si[8];
+    __shared__ int chosen[8];
+    __shared__ float red[256];
+    __shared__ int redi[256];
+    const float* row = lg + (size_t)blockIdx.x * n;
+    const int tid = threadIdx.x;
+    for (int r = 0; r < 8; ++r) {
+        float bv = -3.0e38f;
+        int bi = -1;
+        for (int i = tid; i < n; i += 256) {
+            bool skip = false;
+            for (int c = 0; c < r; ++c) skip |= (chosen[c] == i);
+            const float v = row[i];
+            if (!skip && v > bv) { bv = v; bi = i; }
+        }
+        red[tid] = bv;
+        redi[tid] = bi;
+        __syncthreads();
+        for (int s = 128; s > 0; s >>= 1) {
+            if (tid < s) {
+                const float ov = red[tid + s];
+                const int oi = redi[tid + s];
+                if (ov > red[tid] || (ov == red[tid] && oi >= 0 && (redi[tid] < 0 || oi < redi[tid]))) { red[tid] = ov; redi[tid] = oi; }
+            }
+            __syncthreads();
+        }
+        if (tid == 0) { chosen[r] = redi[0]; sv[r] = red[0]; si[r] = redi[0]; }
+        __syncthreads();
+    }
+    const float mx = sv[0];
+    float se = 0.f;
+    for (int i = tid; i < n; i += 256) se += __expf(row[i] - mx);
+    red[tid] = se;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) red[tid] += red[tid + s];
+        __syncthreads();
+    }
+    if (tid == 0) pmax[blockIdx.x] = 1.0f / red[0];
+    if (tid < 8) {
+        top_pos[blockIdx.x * 8 + tid] = si[tid];
+        top_val[blockIdx.x * 8 + tid] = sv[tid];
+    }
+}
+void launch_top8_softmax(const float* lg, int rows, int n, int* top_pos, float* top_val, float* pmax, cudaStream_t st) {
+    k_top8_softmax<<<rows, 256, 0, st>>>(lg, n, top_pos, top_val, pmax);
+}
+
 // q8 -> BF16 [N,K] (with the inverse FWHT128 over the columns), block per row
 __global__ void k_dequant_q8(const int8_t* __restrict__ q, const float* __restrict__ sc, int K, int fwht, __nv_bfloat16* __restrict__ out) {
     __shared__ float s[128];
