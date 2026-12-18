@@ -2526,7 +2526,7 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          const __nv_bfloat16* idx_k_cache,
                          float* score_scratch, int32_t* topk_out,
                          int pos_start, int T, int idx_heads, int idx_dim, int topk,
-                         cudaStream_t stream, uint32_t* topk_scratch, bool use_tc) {
+                         cudaStream_t stream, uint32_t* topk_scratch, bool use_tc, bool scores_only) {
     int max_kv = pos_start + T;
     float w_scale = 1.0f / sqrtf((float)(idx_dim * idx_heads));
 #if !defined(STRATA_USE_HIP)
@@ -2544,6 +2544,7 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
             q_idx, w_idx, idx_k_cache, score_scratch, pos_start, max_kv, idx_heads, w_scale);
     }
 
+    if (scores_only) return;
     if (T == 1 && max_kv > 8192 && max_kv > topk && topk_scratch != nullptr) {
         uint32_t* g_hist = topk_scratch;
         uint32_t* g_meta = topk_scratch + 2048;
@@ -4264,7 +4265,8 @@ __device__ __forceinline__ float nc_splitmix_u01(uint64_t seed, uint32_t idx) {
     z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
     z = z ^ (z >> 31);
     // Open interval (0, 1) so logf(-logf(u)) is always finite
-    return ((float)((z >> 40) & 0xFFFFFFu) + 0.5f) * (1.0f / 16777216.0f);
+    // 0xFFFFFF + 0.5 rounds to 2^24 in float, so the top draw would be exactly 1.0 and -logf(-logf(1)) = +inf: clamp below 1
+    return fminf(((float)((z >> 40) & 0xFFFFFFu) + 0.5f) * (1.0f / 16777216.0f), 0.99999994f);
 }
 
 __global__ void k_sample_gumbel_f32_p1(const float* __restrict__ logits, int V,
