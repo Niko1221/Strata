@@ -38,6 +38,24 @@ EFFORT = {
 }
 
 
+def to_nemochonk_force(force: str | None) -> str | None:
+    """Translate `forced_call()`'s Qwen XML opening into Mistral v15 `[TOOL_CALLS]` syntax.
+
+    Named tool (`<tool_call>\\n<function=NAME>\\n`) -> `[TOOL_CALLS]NAME[ARGS]`.
+    Required any tool (`<tool_call>\\n`) -> `[TOOL_CALLS]`.
+    """
+    if not force:
+        return force
+    marker = "<function="
+    at = force.find(marker)
+    if at >= 0:
+        end = force.find(">", at + len(marker))
+        name = (force[at + len(marker):end] if end >= 0 else force[at + len(marker):]).strip()
+        if name:
+            return f"{TOOL_CALLS_TAG}{name}{ARGS_TAG}"
+    return TOOL_CALLS_TAG
+
+
 def _append_content(content, parts: list[str], had_text: bool) -> bool:
     """Append string or multimodal content parts to `parts` and return updated `had_text` state.
 
