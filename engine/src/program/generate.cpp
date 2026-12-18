@@ -19651,11 +19651,13 @@ int main(int argc, char** argv) {
                     std::snprintf(wb, sizeof wb, "%s%d:%.0f", wlist.empty() ? "" : " ", t,
                                   std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
                     wlist += wb;
-                    if (hs_on && wok && t <= strata::spec::HybridSpecController::kMaxW) {
-                        const Clock::time_point ts0 = Clock::now();
-                        if (ver.run(t, wtok.data(), 0, win_pool_fn, win_pool_user, wout.data(), werr) && !drive.d.failed) {
-                            const double steady_ms = std::chrono::duration<double, std::milli>(Clock::now() - ts0).count();
-                            hs_ctrl.seed_width(t, steady_ms + (t > 1 ? 1.2 : 0.4));
+                    if (hs_on && use_df2 && wok && t <= strata::spec::HybridSpecController::kMaxW) {
+                        for (int rep = 0; rep < 2; ++rep) {
+                            const Clock::time_point ts0 = Clock::now();
+                            if (ver.run(t, wtok.data(), 0, win_pool_fn, win_pool_user, wout.data(), werr) && !drive.d.failed) {
+                                const double steady_ms = std::chrono::duration<double, std::milli>(Clock::now() - ts0).count();
+                                hs_ctrl.seed_width(t, steady_ms + (t > 1 ? 1.2 : 0.4));
+                            }
                         }
                     }
                 }
@@ -29281,9 +29283,9 @@ int main(int argc, char** argv) {
             static thread_local strata::core::Rtx30SpecSelector srv_rtx30_ev(!strata::core::rtx30_q4_resident_card());
 #endif  // STRATA_RTX30_CUDA
             static thread_local strata::core::R9700BigramSuffix srv_bigram;
-            const bool srv_dink_on = !hs_on && (req_df2 || srv_mtp_tree) && strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_DINK", true) && !o.draft_conf_set;
+            const bool srv_dink_on = !(hs_on && req_df2) && (req_df2 || srv_mtp_tree) && strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_DINK", true) && !o.draft_conf_set;
 #ifdef STRATA_RTX30_CUDA
-            const bool srv_rtx30_ev_on = !hs_on && (req_df2 || use_mtp) &&
+            const bool srv_rtx30_ev_on = !(hs_on && req_df2) && (req_df2 || use_mtp) &&
                 ((!o.draft_conf_set && strata::core::rtx30_q4_feature_fast("STRATA_RTX30_Q4_SPEC_EV", true)) ||
                  (strata::core::rtx30_q4_active() && std::getenv("STRATA_RTX30_Q4_SPEC_EV") != nullptr &&
                   std::getenv("STRATA_RTX30_Q4_SPEC_EV")[0] == '1'));
@@ -29926,7 +29928,7 @@ int main(int argc, char** argv) {
                         wr.chain_rows = chain_rows; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = req_spec_min_p;
                         wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
                         T = strata::spec::choose_window(wr);
-                        if (hs_on && req_df2 && draft_on && !first_window) T = hs_ctrl.choose(dprob.data(), S_mtp);
+                        if (hs_on && req_df2 && draft_on && !first_window) T = hs_ctrl.choose(dprob.data(), (int) dprob.size(), S_mtp);
                     }
                     if (first_window) T = merge_T > 0 ? merge_T : 1;
                     // a repeat of earlier context (prompt lookup) where the MTP's own first guess agrees: the policy takes it
@@ -30771,7 +30773,7 @@ int main(int argc, char** argv) {
                 }
                 if (spec_cost && use_mtp && timed_round && !from_sfx && !win_forced) policy.observe_probs(dwin_s.data(), T_mtp - 1, a);
                 if (hs_on && req_df2 && timed_round && !eos && !from_sfx && chain_n == 0 && !win_forced)
-                    hs_ctrl.observe(T_mtp, a, dwin_s.data(), std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
+                    hs_ctrl.observe(T_mtp, a, dwin_s.data(), (int) dwin_s.size(), std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
                 if (dc_learning || dc_calib) policy.set_busy_age(std::chrono::duration<double>(Clock::now() - dc_busy_since).count());
                 if (timed_round && !eos && chain_n == 0 && ((sfx_pad > 0 && from_sfx) || win_forced))   // a window run for its size's sake: its time only
                     policy.observe_forced(T, std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
@@ -33089,7 +33091,7 @@ int main(int argc, char** argv) {
                 wr.chain_rows = chain_rows; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = o.spec_min_p;
                 wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
                 T = strata::spec::choose_window(wr);
-                if (cli_hs_on && spec_uses_df2 && draft_on && !first_window) T = cli_hs_ctrl.choose(dprob.data(), S_mtp);
+                if (cli_hs_on && spec_uses_df2 && draft_on && !first_window) T = cli_hs_ctrl.choose(dprob.data(), (int) dprob.size(), S_mtp);
             }
 #ifdef STRATA_Q4_OPT   // qwen4-opt: no drafter at all on the q4_lite shape = one-token windows (a lookup draft below can still widen it)
             if (first_window || (!draft_on && strata::core::q4_opt_enabled())) T = 1;
@@ -33391,7 +33393,7 @@ int main(int argc, char** argv) {
             }
             if (spec_cost && use_mtp && timed_round && !from_sfx) policy.observe_probs(dwin.data(), T_mtp - 1, a);
             if (cli_hs_on && spec_uses_df2 && timed_round && !from_sfx && chain_n == 0 && t_cycle.empty())
-                cli_hs_ctrl.observe(T_mtp, a, dwin.data(), round_ms);
+                cli_hs_ctrl.observe(T_mtp, a, dwin.data(), (int) dwin.size(), round_ms);
             if (timed_round && chain_n == 0) policy.observe(from_sfx, T, a, sfx_match, round_ms);
             else if (timed_round) policy.observe_chain(T_mtp, chain_n, a, cm, round_ms);
             if (rounds % 64 == 0)
