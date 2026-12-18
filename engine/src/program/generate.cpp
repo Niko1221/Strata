@@ -7238,10 +7238,12 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: layer split: CUDA0 loads the dense weights of layers 0-%lld only\n",
                      (long long) split_at[0] - 1);
     }
-    // STRATA_HC_REQ8=1 (opt-in, changes the output): the hyper-connection projections are not loaded as BF16;
-    // load_hc_q8 below requantizes them to int8 + an fp32 scale per 32 values (~0.56x the bytes), and the freed VRAM
-    // goes to the expert cache like any other.  (Upstream's STRATA_HC_Q8 is a different thing: the GGUF's Q8_0 bytes.)
-    const bool hc_req8_env = std::getenv("STRATA_HC_REQ8") != nullptr && std::atoi(std::getenv("STRATA_HC_REQ8")) != 0;
+    // STRATA_HC_REQ8 (on by default, changes the output; =0 turns it off): the hyper-connection projections are not
+    // loaded as BF16; load_hc_q8 below requantizes them to int8 + an fp32 scale per 32 values (~0.56x the bytes), and
+    // the freed VRAM goes to the expert cache like any other.  (Upstream's STRATA_HC_Q8 is a different thing: the
+    // GGUF's Q8_0 bytes.)
+    const char* hc_req8 = std::getenv("STRATA_HC_REQ8");
+    const bool hc_req8_env = hc_req8 == nullptr || std::atoi(hc_req8) != 0;
     if (hc_req8_env && multi_gpu)
         std::fprintf(stderr, "strata generate: WARNING: STRATA_HC_REQ8 does not support a layer split yet - the BF16 "
                              "projections are used\n");

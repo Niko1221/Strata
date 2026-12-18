@@ -1150,11 +1150,9 @@ inline bool pf_dm16() {
 inline bool hc_upmix() {
     static const int env = [] { const char* e = std::getenv("STRATA_HC_UPMIX"); return e && e[0] ? (e[0] == '1' ? 1 : 0) : -1; }();
     if (env >= 0) return env == 1;
-#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
-    return (strata::core::r9700_pf_fast() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_UPMIX", true)) || (strata::core::r9700_pf_exact() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_EXACT_UPMIX", false));
-#else
-    return false;
-#endif
+    // On by default (owner decision 2026-12-19); STRATA_HC_UPMIX=0 turns it off.  This replaces the
+    // architecture table that used to decide the unset default.
+    return true;
 }
 // CUDA: the fused read only on chunks of 33+ tokens - below that cuBLAS's up GEMM takes another kernel, rounding-level
 // apart, so short chunks keep the default pair

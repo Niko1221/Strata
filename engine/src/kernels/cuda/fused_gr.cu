@@ -10406,7 +10406,8 @@ __global__ void __launch_bounds__(256) gr_dequant_q8_0_kernel(const uint8_t* __r
 bool fused_gr_hc_soa128_enabled() {
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
     const char* v = std::getenv("STRATA_HC_SOA128");
-    if (v == nullptr || v[0] != '1' || v[1] != '\0') return false;
+    // On by default (owner decision 2026-12-19): any explicit value other than exactly "1" turns it off.
+    if (v != nullptr && (v[0] != '1' || v[1] != '\0')) return false;
     // Wide down quantizes normalized activations to Q8_1; SoA slices use FP32.
     // Keep AoS at load time whenever a later window can take the wide path.
     if (kFusedGrWideT > kFusedGrMaxT && hc_wide_enabled()) return false;

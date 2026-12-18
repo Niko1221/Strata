@@ -48,8 +48,8 @@ bool in_range(const std::string& name) {
 // S23 experiment (STRATA_HC_Q8=1): the hyper-connection projections' Q8_0 bytes for the verify read
 bool hc_q8_env() {
     // STRATA_HC_Q8: 1 = on (the GGUF's own Q8_0 projections, or - a bf16 pack - a Q8_0 copy quantized at load); 0 = off;
-    // unset / auto = on for gfx12 (RDNA4: the R9700 decode +2.5 to +4%, KL 0.0003-0.0010 over its noise floor) unless
-    // STRATA_GFX12_DEFAULTS=0; also on for gfx1151 (Strix Halo, STRATA_HC_Q8=0 turns it off), off elsewhere
+    // unset / auto = on (owner decision 2026-12-19): gfx12 keeps its STRATA_GFX12_DEFAULTS=0 way back, gfx1151 and
+    // discrete RDNA3 keep their messages; an explicit 0 or any other value turns it off
     static const bool on = [] {
         const char* v = std::getenv("STRATA_HC_Q8");
         if (v != nullptr && v[0] == '1') return true;
@@ -92,21 +92,23 @@ bool hc_q8_env() {
         (void) cudaGetLastError();
         if (g12) std::fprintf(stderr, "strata: gfx12 (RDNA4): the hyper-connection projections are read as Q8_0 (quantized at load, "
                                       "decode faster, answers differ slightly); STRATA_HC_Q8=0 keeps the bf16 read\n");
-        return g12;
+        return true;   // on by default (owner decision 2026-12-19); STRATA_HC_Q8=0 keeps the bf16 read
 #else
-        return false;
+        return true;   // on by default (owner decision 2026-12-19); STRATA_HC_Q8=0 keeps the bf16 read
 #endif
     }();
     return on;
 }
 // STRATA_HC_Q8_ALL_STAGES=1: the Q8_0 hyper-connection rows of every layer are copied to every stage (the behaviour before #3559)
 bool hc_q8_stage_local() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_HC_Q8_ALL_STAGES"); return !(v != nullptr && v[0] == '1'); }();
+    // STRATA_HC_Q8_ALL_STAGES is on by default (owner decision 2026-12-19); =0 makes the rows stage-local again.
+    static const bool on = [] { const char* v = std::getenv("STRATA_HC_Q8_ALL_STAGES"); return v != nullptr && v[0] != '1'; }();
     return on;
 }
 // STRATA_HC_Q8_INJECT=1: the F32 inject rows get a Q8_0 copy too (S25)
 bool hc_q8_inject_env() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_HC_Q8_INJECT"); return v && v[0] == '1'; }();
+    // On by default (owner decision 2026-12-19): STRATA_HC_Q8_INJECT=0 turns it off.
+    static const bool on = [] { const char* v = std::getenv("STRATA_HC_Q8_INJECT"); return !v || v[0] == '1'; }();
     return on;
 }
 bool hc_q8_name(const std::string& name) {

@@ -270,11 +270,12 @@ bool kv_stream_fast_enabled() {
     return on;
 }
 
-// STRATA_KV_CERTIFIED=1 (opt-in): let a caller-supplied certified-KV bound plan skip page reads.
+// STRATA_KV_CERTIFIED (on by default; =0 turns it off): let a caller-supplied certified-KV bound plan skip page reads.
+// With no bounds every page is read, so the default is safe.
 bool kv_certified_enabled() {
     static const bool on = [] {
         const char* e = std::getenv("STRATA_KV_CERTIFIED");
-        return e != nullptr && std::atoi(e) != 0;
+        return e == nullptr || std::atoi(e) != 0;
     }();
     return on;
 }

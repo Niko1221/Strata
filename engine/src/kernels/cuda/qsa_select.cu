@@ -6848,7 +6848,8 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) photon_fine_score_kernel(con
 bool qsa_photon_on() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_PHOTON_KV");
-        return v != nullptr && v[0] != '\0' && v[0] != '0';
+        // On by default (owner decision 2026-12-19): an explicit value starting with 0 turns it off.
+        return v == nullptr || (v[0] != '\0' && v[0] != '0');
     }();
     return on;
 }

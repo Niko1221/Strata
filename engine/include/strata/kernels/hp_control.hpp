@@ -123,7 +123,7 @@ inline bool hp_gdn_strict_fp32_enabled() {
     return enabled;
 }
 
-// Read once, before CUDA graph capture. Opting in changes the inference map.
+// Read once, before CUDA graph capture. On by default; an explicit 0 turns it off.
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
 #define STRATA_HP_Q4_CUDA 1
 inline bool hp_selected_pages() {
@@ -136,7 +136,8 @@ inline bool hp_selected_pages() {
 inline bool hp_residual_enabled() {
     static const bool enabled = [] {
         const char* v = std::getenv("STRATA_HP_RESIDUAL");
-        return v && v[0] == '1' && !v[1];
+        // On by default (owner decision 2026-12-19): only an explicit value other than "1" turns it off.
+        return !v || (v[0] == '1' && !v[1]);
     }();
     return enabled;
 }
