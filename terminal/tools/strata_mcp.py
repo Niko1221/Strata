@@ -849,6 +849,14 @@ class Strata:
         return {"backend": backend, "engine_exists": engine_exists, "notes": notes, "mtp_default": ling32_fit.mtp_wanted(None, default_on=ling32_family.DEFAULT_MTP, vram_gib=vram_gib, unified=unified),
                 "mac": backend == "metal", "mac_advice": ling32_family.metal_ram_advice() if backend == "metal" else None}
 
+    def nemochonk_feed(self):
+        """The signed feed that is loaded (the cached, verified one), None when there is none: the owner rule "no engine row for this computer in the feed = no offer" reads it."""
+        try:
+            from strata_control import feed_models
+            return feed_models.cached_feed()
+        except Exception:                               # noqa: BLE001 - no feed is no answer
+            return None
+
     def nemochonk_fit_row(self, build, ram, usable, ctx: int | None = None, vision: bool = True) -> dict | None:
         """Where NemoChonk-Nano-95B-A7B `build`'s experts go on this PC (strata_control/nemochonk_fit.py, the engine's own arithmetic): tier A / B / C (video memory / RAM / SSD), the placement in GiB,
         the words, the warnings, and whether this build is the one recommended here; None when the RAM is not known.  `mode` is "cross_tier_ssd" when part of the experts is read from the SSD (tier C), the
@@ -878,7 +886,7 @@ class Strata:
                 "words": p["words"], "recommended": build == rec, "unified": unified, "context": p["ctx"], "warnings": p["warnings"], "feasible": bool(p["fits"]), "need_more_gb": p["need_more_gib"], "vision": bool(vision) and not metal,
                 "vision_words": p["vision_words"], "vision_device": p["vision_device"], "vision_ram_gib": p["vision_ram_gib"], "drafting_words": nemochonk_family.METAL_NO_DRAFTING_WORDS if metal else None,
                 "dmtp5": p["dmtp5"], "kv": p["kv"], "elastic": p["elastic"], "resident_pct": p["resident_pct"], "backend": backend, "mac": backend == "metal", "no_card": not cards and not unified, "cards": len(p["cards"]),
-                "shipped": nemochonk_family.backend_shipped(backend), "backend_words": None if nemochonk_family.backend_shipped(backend) else nemochonk_family.not_shipped_words(backend)}
+                "shipped": nemochonk_family.engine_offered(backend, self.nemochonk_feed()), "backend_words": nemochonk_family.not_offered_words(backend, self.nemochonk_feed())}
 
     def nemochonk_size(self, family, model) -> dict | None:
         """One build of NemoChonk-Nano-95B-A7B as a model-table row: the download is the pack, the Vision shard and the DMTP5 shard (both on by default) and the tokenizer folder; the footprint is the pack."""
@@ -2390,7 +2398,7 @@ class Strata:
                     memory_gb, fit_gb = d["footprint_gb"], d["footprint_gb"]
                     ink = self.inkling_fit_row(m, ram, usable)
                     verdict = None if ink is None else ("may run slower" if ink["mode"] == "cross_tier_ssd" else "fits")
-                intel_blocked = any(g.get("vendor") == "intel" for g in usable) and not _intel_route_here(d, m, f)
+                intel_blocked = any(g.get("vendor") == "intel" for g in usable) and not d.get("nemochonk") and not _intel_route_here(d, m, f)       # (NemoChonk says its own sentence, below)
                 nemo_blocked = bool(nemo and not nemo.get("shipped", True))          # THE switch (nemochonk_family.SHIPPED_BACKENDS): no NemoChonk engine for this backend in this release
                 sizes.append({"model": m, "about": d["about"], "download_gb": self.qwen4_download_gb(m, ram, usable, d["download_gb"]) if d.get("qwen4") else d["download_gb"],
                               **({"offered": False, "offered_note": nemo["backend_words"]} if nemo_blocked else {}),
@@ -3675,6 +3683,10 @@ class Tools:
             ling_arc = bool(md.get("ling32"))                    # Ling-3.2-Air: its own Intel engine (setup.py routes it before the GGUF route)
             if mac or not any(g.get("vendor") == "intel" for g in hw.get("gpus", [])):
                 raise ToolError("no Intel Arc card Strata can use was found in this computer")
+            if md.get("nemochonk"):                           # no Intel Arc row in 0.2.35 (nemochonk_family.SYCL_LATER_WORDS)
+                from strata_control import nemochonk_family
+                if not nemochonk_family.backend_shipped("sycl"):
+                    raise ToolError(f"{families[family]['title']} {model}: {nemochonk_family.SYCL_LATER_WORDS}")
             if not intel_app.route_here(intel_app.family_kind(md), model=model, family=family):
                 raise ToolError(f"{families[family]['title']} {model} has no Intel Arc engine for Windows yet (it runs on Linux); Qwen4-35B-A3B, Ling-3.2-Air, Inkling-2-Mini and the Qwen3.8-Flash-Next Coder IQ1_M, IQ2_XS and IQ3_S sizes run on an Arc card on Windows")
             if not ling_arc and not intel_app.can_set_up(family, families[family]):
