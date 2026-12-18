@@ -158,8 +158,6 @@ struct Engine {
     ncx::Pack* P = &pack;  // pack the up_* loaders read from (swapped to the DMTP5 pack while it loads)
     int max_ctx = 8192, Tmax = 512;
     cudaStream_t st = nullptr;
-    cudaStream_t st2 = nullptr;  // nc-fastmtp: second stream of a decode window (ShortcutMoE overlap)
-    cudaEvent_t ev_fork = nullptr, ev_join = nullptr;
     cublasHandle_t cb = nullptr;
     std::vector<Layer> L;
     QLin lm_head;
@@ -220,6 +218,13 @@ struct Engine {
     bool use_graph = std::getenv("NCX_NO_GRAPH") == nullptr;
     bool use_fused = std::getenv("NCX_NO_FUSED") == nullptr;
     // CPU compute of pool misses (decode): threads (-1 auto, 0 off), promotion threshold, host buffers
+    // decode copy overlap (Ampere class and any pool run): the routed branch is split around the mixer + shared expert so the PCIe copies of the missed experts run on a second stream while the mixer computes
+    bool pool_overlap = std::getenv("NCX_POOL_OVERLAP") == nullptr || std::atoi(std::getenv("NCX_POOL_OVERLAP")) != 0;
+    bool pool_fuse = std::getenv("NCX_POOL_FUSE") == nullptr || std::atoi(std::getenv("NCX_POOL_FUSE")) != 0;
+    cudaStream_t stc = nullptr;
+    cudaEvent_t ev_copy = nullptr, ev_ids = nullptr;
+    cudaEvent_t ev_cp[2] = {}, ev_comp[2] = {};  // prefill pipeline: copy of group i+1 overlaps the compute of group i
+    struct PoolPending { std::vector<std::vector<int>> by_e; std::vector<int> touched, grp, cpair, res_list; std::vector<ncx::NcxCpuExpertJob> cjobs; int base_g = 0; bool active = false; } pp;
     std::unique_ptr<ncx::NcxCpuExpertPool> cpool;
     // two-GPU expert parallelism (ncx_peer): peer_dev >= 0 splits the routed experts over device 0 and peer_dev
     std::unique_ptr<ncx::PeerExperts> peer;
@@ -228,7 +233,7 @@ struct Engine {
     double peer_share0 = -1, vram_cap1_gib = 0;
     void setup_experts_peer();
     int cpu_threads = -1, cpu_admit = 3;
-    double link_gbs = 0;  // measured pinned H2D bandwidth at load (CPU-expert policy)
+    double link_gbs = 0;  // measured pinned H2D bandwidth at load (CPU-expert policy, nc-vast)
     std::vector<uint16_t> h_lat;
     std::vector<float> h_zf, h_ycpu;
     float* d_ycpu = nullptr;
@@ -251,6 +256,8 @@ struct Engine {
         return (int)r;
     }
     bool prof = false;
+    double ht_sync = 0, ht_host = 0;
+    long ht_n = 0;
     std::vector<cudaEvent_t> pev;
     std::vector<std::string> ptag;
     size_t pn = 0;
@@ -280,6 +287,7 @@ struct Engine {
         for (auto& a : pacc) tot += a.second;
         for (auto& a : pacc) std::fprintf(stderr, "[prof] %-14s %8.3f ms/token (%4.1f%%)\n", a.first.c_str(), a.second / ntok, 100.0 * a.second / tot);
         std::fprintf(stderr, "[prof] total GPU-timed %.3f ms/token\n", tot / ntok);
+        if (ht_n) std::fprintf(stderr, "[prof] pool layer step: D2H + sync wait for the router %.1f us, host work after the sync %.1f us (%ld steps)\n", 1e6 * ht_sync / ht_n, 1e6 * ht_host / ht_n, ht_n);
     }
 
     template <typename T>
@@ -471,6 +479,7 @@ struct Engine {
         sc += 8.0 * 12288 * 4 + (double)NEXP * 24 + (double)Tmax * TOPK * 4;
         sc += wsc_elems * (Tmax > 8 ? 2 : 0);
         sc += (double)Tmax * emb_rb;                  // device copy of the raw embedding rows
+        sc += 64.0 * 1048576.0;                       // allocator slack / per-context buffers that grow with --ctx (measured +45..+105 MiB over 4K..256K)
         const double e_total = (double)pack.sec_len[4];
         p.ctx_gib = ctx_overhead / GIB;
         p.trunk = trunk / GIB;
@@ -495,7 +504,6 @@ struct Engine {
     // ---- DMTP-5 speculative drafting (ncx_dmtp.inc) ----
     bool record_hist = false;
     std::function<void(int, int)> tap_cb;  // debug (ncx ident): called after each layer of an eager forward with (layer index, rows)
-    bool overlap_in_graphs = std::getenv("NCX_OVERLAP_GRAPH") != nullptr;  // the overlap inside the captured graphs of FULL mode: not validated yet
     bool cpu_experts_on = true;  // false = pool misses are fetched and computed on the GPU only (bit-identical to a resident expert); set while drafting
     std::function<void(const char*, const void*, size_t)> sub_cb;  // debug (ncx ident): named intermediates of a layer, device pointer + bytes for all rows
     struct Mtp {
@@ -531,13 +539,10 @@ struct Engine {
 
     bool load(const std::string& path, int ctx, int tmax);
     void setup_experts();
-    void run_moe_pool(Layer& l, int T);
+    void run_moe_pool(Layer& l, int T, int phase = 0);  // phase 0: all at once; 1: request the router ids, 3: classify + start the copies, 2: finish (decode copy overlap)
     void fetch_expert(int g, int slot, cudaStream_t s = nullptr);
+    void pool_group(const std::vector<int>& experts, const std::vector<std::vector<int>>& by_e, int base_g, int T);
     int pick_victim(const std::vector<char>& protect, bool hot_region, uint32_t need);
-    // nc-vast: copy/compute overlap for pool-mode expert misses (acfg.overlap_copy): the misses of a layer are copied on `cp`
-    // while the resident experts (decode) / the previous group (prefill) compute on `st`
-    cudaStream_t cp = nullptr;
-    cudaEvent_t ev_cp[2] = {}, ev_st[2] = {};
     void forward(const int* ids, int T);
     void run_gdp(Layer& l, int T);
     void run_dsa(Dsa& d, int p0, int T);
@@ -567,18 +572,13 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     {
         size_t fb0 = 0, tb0 = 0;
         cudaMemGetInfo(&fb0, &tb0);
-        if (!arch_ready) { ncx::detect_arch(0, arch); acfg = ncx::arch_table(arch.cls); ncx::arch_apply_env(acfg); ncx::set_expert_shapes(acfg.w1_rows_per_warp, acfg.w2_passes, acfg.expert_int8 ? 1 : 0); ncx::arch_print(arch, acfg); arch_ready = true; }
+        if (!arch_ready) { ncx::detect_arch(0, arch); acfg = ncx::arch_table(arch.cls); ncx::arch_apply_env(acfg); ncx::set_expert_shapes(acfg.w1_rows_per_warp, acfg.w2_passes, acfg.expert_int8 ? 1 : 0); ncx::g_expert_i8 = acfg.expert_i8; ncx::g_trunk_dp = acfg.trunk_dp ? 1 : 0; ncx::arch_print(arch, acfg); arch_ready = true; }
         Plan p = plan(tb0 / 1073741824.0, vram_cap_gib);
         plan_total_gib = p.total;
         std::fprintf(stderr, "[ncx] PLAN: context %.2f + trunk %.2f + state %.2f + scratch %.2f + experts %.2f (%s%s) = %.2f GiB of budget %.2f GiB\n", p.ctx_gib, p.trunk,
                      p.state, p.scratch, p.experts, p.full ? "full" : "pool ", p.full ? "" : std::to_string(p.nslots).c_str(), p.total, p.budget);
     }
     CK(cudaStreamCreate(&st));
-    CK(cudaStreamCreateWithFlags(&cp, cudaStreamNonBlocking));
-    for (int i = 0; i < 2; ++i) { CK(cudaEventCreateWithFlags(&ev_cp[i], cudaEventDisableTiming)); CK(cudaEventCreateWithFlags(&ev_st[i], cudaEventDisableTiming)); }
-    CK(cudaStreamCreateWithFlags(&st2, cudaStreamNonBlocking));
-    CK(cudaEventCreateWithFlags(&ev_fork, cudaEventDisableTiming));
-    CK(cudaEventCreateWithFlags(&ev_join, cudaEventDisableTiming));
     if (cublasCreate(&cb) != CUBLAS_STATUS_SUCCESS) { std::fprintf(stderr, "cublasCreate failed\n"); return false; }
     cublasSetStream(cb, st);
     CK(cudaMalloc(&d_cublas_ws, 32u << 20));
@@ -736,6 +736,8 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     xs.h = dalloc<float>(T * TOPK * IDIM);
     xs.a = dalloc<float>(T * TOPK * IDIM);
     xs.y = dalloc<float>(T * TOPK * LAT);
+    xs.aq = dalloc<int8_t>((size_t)T * TOPK * 8192);
+    xs.as = dalloc<float>((size_t)T * TOPK * 32);
     d_final_h = dalloc<bf16>(T * H);
     logit_rows = want_golden ? std::min(Tmax, 128) : 8;
     d_logits = dalloc<float>((size_t)logit_rows * VOCAB);
@@ -877,17 +879,23 @@ void Engine::setup_experts() {
     tier.res.assign(total_experts, -1);
     tier.pin_off.assign(total_experts, -1);
     tier.miss_heat.assign(total_experts, 0);
+    CK(cudaStreamCreateWithFlags(&stc, cudaStreamNonBlocking));
+    CK(cudaEventCreateWithFlags(&ev_copy, cudaEventDisableTiming));
+    CK(cudaEventCreateWithFlags(&ev_ids, cudaEventDisableTiming));
+    for (int i = 0; i < 2; ++i) { CK(cudaEventCreateWithFlags(&ev_cp[i], cudaEventDisableTiming)); CK(cudaEventCreateWithFlags(&ev_comp[i], cudaEventDisableTiming)); }
     {
         int thr = cpu_threads;
         if (thr < 0) thr = (std::thread::hardware_concurrency() >= 16) ? (int)std::min<unsigned>(16, std::thread::hardware_concurrency() / 2) : 0;
+        // Ampere class: when the pool already holds a large share of the experts the PCIe copy path is faster than computing the misses on the CPU (3090: 90.7 vs 83.7-85.5 tok/s)
+        if (cpu_threads < 0 && acfg.cpu_off_pool_frac > 0 && (double)tier.nslots >= acfg.cpu_off_pool_frac * (double)total_experts) thr = 0;
         if (cpu_threads < 0 && thr > 0 && !std::getenv("NCX_CPU_EXPERTS")) {
             // nc-vast: computing a miss on the CPU only pays when the host link is slow. On a fast link (PCIe 4 x16 / 5 x8 and up, measured
-            // 24-57 GB/s: 5090, 5080, 5070 Ti, 5070, 4090, 3090 x16) copying the slab beats the CPU GEMV; on PCIe 3 / x8 PCIe 4 (10-15 GB/s:
-            // 4070 Ti, 5060 Ti, 3090 x8) the CPU path wins by 7-13%.
+            // 22-57 GB/s: 5090, 5080, 5070 Ti, 5070, 4090, 3090 x16) copying the slab beats the CPU GEMV (4090: 93 vs 63 tok/s with the CPU path);
+            // on PCIe 3 / x8 PCIe 4 (10-15 GB/s: 4070 Ti, 5060 Ti, 3090 x8) the CPU path wins by 7-13%.
             void* hp = nullptr;
             void* dp = nullptr;
             const size_t nb = (size_t)256 << 20;
-            if (cudaMallocHost(&hp, nb) == cudaSuccess && cudaMalloc(&dp, nb) == cudaSuccess) {
+            if (acfg.cpu_off_link_gbs > 0 && cudaMallocHost(&hp, nb) == cudaSuccess && cudaMalloc(&dp, nb) == cudaSuccess) {
                 cudaMemcpy(dp, hp, nb, cudaMemcpyHostToDevice);
                 double best = 1e9;  // best of 5 copies: the link capability, not a momentary stall
                 for (int r = 0; r < 5; ++r) {
@@ -960,8 +968,8 @@ void Engine::setup_experts() {
                  now_s() - t0);
 }
 
-void Engine::fetch_expert(int g, int slot, cudaStream_t fs) {
-    if (!fs) fs = st;
+void Engine::fetch_expert(int g, int slot, cudaStream_t cs) {
+    if (!cs) cs = st;
     const ncx::Expert& x = pack.experts[(size_t)g];
     const uint8_t* src;
     if (tier.pin_off[(size_t)g] >= 0) src = tier.h_pin + tier.pin_off[(size_t)g];
@@ -978,13 +986,13 @@ void Engine::fetch_expert(int g, int slot, cudaStream_t fs) {
         if (tier.stage_used[si]) CK(cudaEventSynchronize(tier.stage_ev[si]));
         uint8_t* hb = tier.h_stage + (size_t)si * tier.slot_bytes;
         if (!pack.pread_all(hb, x.off, x.bytes)) { std::fprintf(stderr, "expert read failed\n"); std::exit(8); }
-        CK(cudaMemcpyAsync(tier.d_pool + tier.slot_off[(size_t)slot], hb, x.bytes, cudaMemcpyHostToDevice, fs));
-        CK(cudaEventRecord(tier.stage_ev[si], fs));
+        CK(cudaMemcpyAsync(tier.d_pool + tier.slot_off[(size_t)slot], hb, x.bytes, cudaMemcpyHostToDevice, cs));
+        CK(cudaEventRecord(tier.stage_ev[si], cs));
         tier.stage_used[si] = true;
         tier.fetch_bytes += x.bytes;
         return;
     }
-    CK(cudaMemcpyAsync(tier.d_pool + tier.slot_off[(size_t)slot], src, x.bytes, cudaMemcpyHostToDevice, fs));
+    CK(cudaMemcpyAsync(tier.d_pool + tier.slot_off[(size_t)slot], src, x.bytes, cudaMemcpyHostToDevice, cs));
     tier.fetch_bytes += x.bytes;
 }
 
@@ -1007,18 +1015,65 @@ int Engine::pick_victim(const std::vector<char>& protect, bool hot_region, uint3
 }
 
 // MoE routed branch in POOL mode: needs the router ids on the host
-void Engine::run_moe_pool(Layer& l, int T) {
+void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::vector<int>>& by_e, int base_g, int T) {
+    (void)T;
+    std::vector<ncx::ExpDesc> tab((size_t)NEXP, ncx::ExpDesc{nullptr, 0, 0, 0, 0});
+    std::vector<int> pairs;
+    for (int e : experts) {
+        const int g = base_g + e;
+        ncx::ExpDesc d = h_tab_meta[(size_t)g];
+        d.base = tier.d_pool + tier.slot_off[(size_t)tier.res[(size_t)g]];
+        tab[(size_t)e] = d;
+        for (int p : by_e[(size_t)e]) pairs.push_back(p);
+    }
+    CK(cudaMemcpyAsync(d_tab, tab.data(), tab.size() * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice, st));
+    CK(cudaMemcpyAsync(d_pairs, pairs.data(), pairs.size() * 4, cudaMemcpyHostToDevice, st));
+    ncx::launch_expert_pairs(d_tab, d_topk_ids, d_pairs, (int)pairs.size(), TOPK, CLAMP, d_e8p, xs, st);
+}
+
+void Engine::run_moe_pool(Layer& l, int T, int phase) {
+    if (phase == 2) {  // finish of a decode step whose copies were issued by phase 3: wait for them, run the experts, collect the CPU experts, combine
+        if (!pp.grp.empty()) CK(cudaStreamWaitEvent(st, ev_copy, 0));
+        if (!pp.res_list.empty() || !pp.grp.empty()) {
+            std::vector<int> all(pp.res_list);
+            all.insert(all.end(), pp.grp.begin(), pp.grp.end());
+            pool_group(all, pp.by_e, pp.base_g, T);
+            pp.res_list.clear();
+        }
+        if (!pp.cjobs.empty()) {
+            cpool->wait();
+            CK(cudaMemcpyAsync(d_ycpu, h_ycpu.data(), pp.cjobs.size() * LAT * 4, cudaMemcpyHostToDevice, st));
+            CK(cudaMemcpyAsync(d_cpidx, pp.cpair.data(), pp.cpair.size() * 4, cudaMemcpyHostToDevice, st));
+            ncx::launch_scatter_rows(d_ycpu, d_cpidx, (int)pp.cjobs.size(), xs.y, st);
+        }
+        ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
+        pp.active = false;
+        return;
+    }
     const int P = T * TOPK;
     const bool decode_like = (T <= 8);
     const bool use_cpu = cpool && decode_like && cpu_experts_on;  // nc-fastmtp: off while drafting, so an expert is computed by the same kernel in a window and in a plain step
-    CK(cudaMemcpyAsync(h_ids, d_topk_ids, (size_t)P * 4, cudaMemcpyDeviceToHost, st));
-    if (use_cpu) CK(cudaMemcpyAsync(h_lat.data(), d_latent, (size_t)T * LAT * 2, cudaMemcpyDeviceToHost, st));
-    ncx::launch_expert_prep(d_latent, T, xs, st);
-    CK(cudaStreamSynchronize(st));
+    const double ht_a = prof ? now_s() : 0;
+    if (phase != 3) {
+        CK(cudaMemcpyAsync(h_ids, d_topk_ids, (size_t)P * 4, cudaMemcpyDeviceToHost, st));
+        if (use_cpu) CK(cudaMemcpyAsync(h_lat.data(), d_latent, (size_t)T * LAT * 2, cudaMemcpyDeviceToHost, st));
+        ncx::launch_expert_prep(d_latent, T, xs, st);
+        if (phase == 1) {  // request only: the host waits for the ids in phase 3, after the mixer and the shared expert are queued
+            CK(cudaEventRecord(ev_ids, st));
+            return;
+        }
+        CK(cudaStreamSynchronize(st));
+    } else {
+        CK(cudaEventSynchronize(ev_ids));
+    }
+    const double ht_b = prof ? now_s() : 0;
     const int base_g = l.moe_slot * NEXP;
     // pairs per expert
-    std::vector<std::vector<int>> by_e(NEXP);
-    for (int p = 0; p < P; ++p) by_e[(size_t)h_ids[p]].push_back(p);
+    std::vector<std::vector<int>>& by_e = pp.by_e;  // persistent: only the experts touched by the previous layer are cleared
+    if (by_e.empty()) by_e.resize(NEXP);
+    for (int e : pp.touched) by_e[(size_t)e].clear();
+    pp.touched.clear();
+    for (int p = 0; p < P; ++p) { auto& v = by_e[(size_t)h_ids[p]]; if (v.empty()) pp.touched.push_back(h_ids[p]); v.push_back(p); }
     std::vector<int> resident, missing, cpu_list;
     for (int e = 0; e < NEXP; ++e) {
         if (by_e[(size_t)e].empty()) continue;
@@ -1027,25 +1082,19 @@ void Engine::run_moe_pool(Layer& l, int T) {
         if (use_cpu && ++tier.miss_heat[(size_t)(base_g + e)] < cpu_admit) cpu_list.push_back(e);
         else { missing.push_back(e); if (use_cpu) tier.miss_heat[(size_t)(base_g + e)] = 0; }
     }
-    auto run_group = [&](const std::vector<int>& experts) {
-        std::vector<ncx::ExpDesc> tab((size_t)NEXP, ncx::ExpDesc{nullptr, 0, 0, 0, 0});
-        std::vector<int> pairs;
-        for (int e : experts) {
-            const int g = base_g + e;
-            ncx::ExpDesc d = h_tab_meta[(size_t)g];
-            d.base = tier.d_pool + tier.slot_off[(size_t)tier.res[(size_t)g]];
-            tab[(size_t)e] = d;
-            for (int p : by_e[(size_t)e]) pairs.push_back(p);
-        }
-        CK(cudaMemcpyAsync(d_tab, tab.data(), tab.size() * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(d_pairs, pairs.data(), pairs.size() * 4, cudaMemcpyHostToDevice, st));
-        ncx::launch_expert_pairs(d_tab, d_topk_ids, d_pairs, (int)pairs.size(), TOPK, CLAMP, d_e8p, xs, st);
-    };
-    // CPU experts: started right after the resident group so they run while the GPU works on the promoted misses
-    std::vector<ncx::NcxCpuExpertJob> cjobs;
-    std::vector<int> cpair;
-    auto submit_cpu = [&]() {
-        if (cpu_list.empty()) return;
+    auto run_group = [&](const std::vector<int>& experts) { pool_group(experts, by_e, base_g, T); };
+    // resident experts first: no copies
+    if (!resident.empty()) {
+        for (int e : resident) { tier.last[(size_t)tier.res[(size_t)(base_g + e)]] = tier.clock++; ++tier.hits; }
+        if (phase == 3 && pool_fuse) pp.res_list = resident;  // launched together with the promoted misses in phase 2 (one launch pair, no idle wait for the copies)
+        else run_group(resident);
+    }
+    // CPU experts: start them now so they run while the GPU works on the resident group and the promoted misses
+    std::vector<ncx::NcxCpuExpertJob>& cjobs = pp.cjobs;
+    std::vector<int>& cpair = pp.cpair;
+    cjobs.clear();
+    cpair.clear();
+    if (!cpu_list.empty()) {
         for (int i = 0; i < T * LAT; ++i) h_zf[(size_t)i] = bf2f_host(h_lat[(size_t)i]);
         for (int e : cpu_list) {
             const int g = base_g + e;
@@ -1068,80 +1117,68 @@ void Engine::run_moe_pool(Layer& l, int T) {
             ++tier.cpu_expert_calls;
         }
         cpool->submit(cjobs.data(), (int)cjobs.size());
-    };
-    auto finish_cpu = [&]() {
-        if (cjobs.empty()) return;
-        cpool->wait();
-        CK(cudaMemcpyAsync(d_ycpu, h_ycpu.data(), cjobs.size() * LAT * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(d_cpidx, cpair.data(), cpair.size() * 4, cudaMemcpyHostToDevice, st));
-        ncx::launch_scatter_rows(d_ycpu, d_cpidx, (int)cjobs.size(), xs.y, st);
-    };
-    // nc-vast: overlapped copies (acfg.overlap_copy). The misses are copied on `cp` while `st` computes the resident experts
-    // (decode) or the previous group (prefill, scratch region split in two halves, double buffered).
-    if (acfg.overlap_copy && !missing.empty() && (!decode_like || (int)missing.size() <= tier.nhot)) {
+    }
+    if (phase == 3) {
+        // decode with copy overlap: the missed experts are admitted into the hot region now and copied on the copy stream while the
+        // mixer and the shared expert of this layer run; phase 2 launches them. Slots of the resident experts are protected (their
+        // kernels are already queued on the compute stream and run concurrently with the copies).
         std::vector<char> protect((size_t)tier.nslots, 0);
-        for (int e : resident) {
-            const int s = tier.res[(size_t)(base_g + e)];
+        for (int e : resident) protect[(size_t)tier.res[(size_t)(base_g + e)]] = 1;
+        pp.grp.clear();
+        for (int e : missing) {
+            const int g = base_g + e;
+            const int s = pick_victim(protect, true, pack.experts[(size_t)g].bytes);
+            if (s < 0) { std::fprintf(stderr, "expert pool deadlock (overlap)\n"); std::exit(7); }
             protect[(size_t)s] = 1;
+            if (tier.slot_g[(size_t)s] >= 0) tier.res[(size_t)tier.slot_g[(size_t)s]] = -1;
+            fetch_expert(g, s, stc);
+            tier.res[(size_t)g] = s;
+            tier.slot_g[(size_t)s] = g;
             tier.last[(size_t)s] = tier.clock++;
-            ++tier.hits;
+            ++tier.misses;
+            pp.grp.push_back(e);
         }
-        const int half = decode_like ? tier.nhot : std::max(1, tier.nscratch / 2);
-        std::vector<std::vector<int>> groups;
-        for (size_t i0 = 0; i0 < missing.size(); i0 += (size_t)half)
-            groups.emplace_back(missing.begin() + (long)i0, missing.begin() + (long)std::min(missing.size(), i0 + (size_t)half));
-        auto issue = [&](size_t k) {  // choose the slots of group k and start its copies on cp
-            const int h = (int)(k & 1);
-            if (!decode_like && k >= 2) CK(cudaStreamWaitEvent(cp, ev_st[h], 0));  // the slots of group k-2 are free once its compute is done
-            int nxt = tier.nhot + h * half;
-            for (int e : groups[k]) {
-                const int g = base_g + e;
-                int s;
-                if (decode_like) {
-                    s = pick_victim(protect, true, pack.experts[(size_t)g].bytes);
-                    if (s < 0) { std::fprintf(stderr, "expert pool deadlock (overlap)\n"); std::exit(7); }
-                    protect[(size_t)s] = 1;
-                } else {
-                    s = nxt++;
-                }
-                if (tier.slot_g[(size_t)s] >= 0) tier.res[(size_t)tier.slot_g[(size_t)s]] = -1;
-                fetch_expert(g, s, cp);
-                tier.res[(size_t)g] = s;
-                tier.slot_g[(size_t)s] = g;
-                tier.last[(size_t)s] = tier.clock++;
-                ++tier.misses;
-                if (!decode_like) ++tier.scratch_fetch;
-            }
-            CK(cudaEventRecord(ev_cp[h], cp));
-        };
-        issue(0);
-        if (!resident.empty()) run_group(resident);  // computes while group 0 is copied
-        submit_cpu();
-        for (size_t k = 0; k < groups.size(); ++k) {
-            if (k + 1 < groups.size()) issue(k + 1);
-            CK(cudaStreamWaitEvent(st, ev_cp[k & 1], 0));
-            run_group(groups[k]);
-            if (!decode_like) {
-                CK(cudaEventRecord(ev_st[k & 1], st));
-                for (int e : groups[k]) {  // scratch slots are not kept
-                    const int g = base_g + e;
-                    const int s = tier.res[(size_t)g];
-                    tier.res[(size_t)g] = -1;
-                    tier.slot_g[(size_t)s] = -1;
-                    tier.last[(size_t)s] = 0;
-                }
-            }
-        }
-        finish_cpu();
-        ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
+        if (!pp.grp.empty()) CK(cudaEventRecord(ev_copy, stc));
+        pp.base_g = base_g;
+        pp.active = true;
+        if (prof) { ht_sync += ht_b - ht_a; ht_host += now_s() - ht_b; ++ht_n; }
         return;
     }
-    // resident experts first: no copies
-    if (!resident.empty()) {
-        for (int e : resident) { tier.last[(size_t)tier.res[(size_t)(base_g + e)]] = tier.clock++; ++tier.hits; }
-        run_group(resident);
+    if (!decode_like && pool_overlap && tier.nscratch >= 2 && !missing.empty()) {
+        // prefill batch: the scratch region is two halves; the copy of group i+1 (copy stream) overlaps the expert compute of group i
+        const int half = tier.nscratch / 2, sbase = tier.nslots - tier.nscratch;
+        size_t mi = 0;
+        int gi = 0;
+        while (mi < missing.size()) {
+            const int h = gi & 1;
+            if (gi >= 2) CK(cudaStreamWaitEvent(stc, ev_comp[h], 0));  // the compute of group gi-2 has finished reading this half
+            std::vector<int> grp;
+            for (int n = 0; mi < missing.size() && n < half; ++n) {
+                const int e = missing[mi++];
+                const int g = base_g + e;
+                const int s = sbase + h * half + n;
+                fetch_expert(g, s, stc);
+                tier.res[(size_t)g] = s;
+                tier.slot_g[(size_t)s] = g;
+                ++tier.misses;
+                ++tier.scratch_fetch;
+                grp.push_back(e);
+            }
+            CK(cudaEventRecord(ev_cp[h], stc));
+            CK(cudaStreamWaitEvent(st, ev_cp[h], 0));
+            run_group(grp);
+            CK(cudaEventRecord(ev_comp[h], st));
+            for (int e : grp) {  // scratch slots are not kept (the kernel already holds its table)
+                const int g = base_g + e;
+                const int s = tier.res[(size_t)g];
+                tier.res[(size_t)g] = -1;
+                tier.slot_g[(size_t)s] = -1;
+                tier.last[(size_t)s] = 0;
+            }
+            ++gi;
+        }
+        missing.clear();
     }
-    submit_cpu();
     // missing experts: decode steps admit them into the hot region (LRU), prefill batches use the scratch region
     size_t i = 0;
     while (i < missing.size()) {
@@ -1176,7 +1213,12 @@ void Engine::run_moe_pool(Layer& l, int T) {
             }
         }
     }
-    finish_cpu();
+    if (!cjobs.empty()) {
+        cpool->wait();
+        CK(cudaMemcpyAsync(d_ycpu, h_ycpu.data(), cjobs.size() * LAT * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_cpidx, cpair.data(), cpair.size() * 4, cudaMemcpyHostToDevice, st));
+        ncx::launch_scatter_rows(d_ycpu, d_cpidx, (int)cjobs.size(), xs.y, st);
+    }
     ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
 }
 
@@ -1269,30 +1311,12 @@ void Engine::forward(const int* ids, int T) {
     embed_rows(ids, T);
     nc_embed_to_wide_streams(d_emb, d_streams, T, H, R, st);
     int bi = 0;
-    auto mixer_body = [&](Layer& l) {
-        nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, T, H, R, EPS, st, false, nullptr);
-        if (l.mixer == 1) run_gdp(l, T);
-        else run_dsa(l.dsa, pos, T);
-        nc_wide_write(d_streams, d_mixer, nullptr, l.a_write, l.a_ret, MAX_FORGET, T, H, R, st, false);
-        pmark(l.mixer == 1 ? "mixer_gdp" : "mixer_dsa");
-        if (sub_cb) { sub_cb("normed", d_normed, (size_t)T * H * 2); sub_cb("mixer", d_mixer, (size_t)T * H * 2); }
-    };
     auto run_layer = [&](Layer& l) {
-        // nc-fastmtp: the routed experts read the PRE-mixer residual (ShortcutMoE), so a decode window runs the mixer on a second stream
-        // beside the router / host id round trip / experts / up projection (BW-big entry of the arch table; NCX_OVERLAP=0 turns it off)
-        const bool ov = l.ffn == 2 && l.mixer && acfg.shortcut_overlap && st2 && T <= 8 && !prof && !sub_cb && (!tier.full || overlap_in_graphs);
+        const bool defer_pool = l.ffn == 2 && !tier.full && pool_overlap && T <= 8 && taps_dir.empty() && !sub_cb && !peer;
         // shortcut-MoE routed branch reads the PRE-mixer residual
         if (l.ffn == 2) {
             pmark("pre");
             nc_wide_read_rmsnorm(d_streams, l.sc_read, l.sc_norm, d_shortcut, T, H, R, EPS, st, false, nullptr);
-            if (ov) {
-                CK(cudaEventRecord(ev_fork, st));
-                std::swap(st, st2);
-                CK(cudaStreamWaitEvent(st, ev_fork, 0));
-                mixer_body(l);
-                CK(cudaEventRecord(ev_join, st));
-                std::swap(st, st2);
-            }
             nc_bf16_linear_f32(cb, d_shortcut, l.gate, d_router, T, NEXP, H, st);
             nc_moe_router_topk(d_router, l.router_bias, d_topk_ids, d_topk_wts, T, NEXP, TOPK, ROUTED_SCALE, true, st);
             pmark("moe_router");
@@ -1304,20 +1328,30 @@ void Engine::forward(const int* ids, int T) {
             } else if (tier.full) {
                 ncx::launch_routed_experts(d_exp + (size_t)l.moe_slot * NEXP, d_topk_ids, d_topk_wts, d_latent, T, TOPK, CLAMP, d_e8p, xs,
                                            d_zroute, st);
+            } else if (defer_pool) {
+                run_moe_pool(l, T, 1);
             } else {
                 run_moe_pool(l, T);
             }
-            pmark("moe_experts");
-            if (sub_cb) { sub_cb("latent", d_latent, (size_t)T * LAT * 2); sub_cb("zroute", d_zroute, (size_t)T * LAT * 2); }
-            if (!peer) {  // peer mode joins GPU1 after the mixer and the shared expert (below) so the two overlap
-                nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, T, LAT, EPS, st);
-                nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, T, H, LAT, st);
+            if (!defer_pool) {
+                pmark("moe_experts");
+                if (sub_cb) { sub_cb("latent", d_latent, (size_t)T * LAT * 2); sub_cb("zroute", d_zroute, (size_t)T * LAT * 2); }
+                if (!peer) {  // peer mode joins GPU1 after the mixer and the shared expert (below) so the two overlap
+                    nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, T, LAT, EPS, st);
+                    nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, T, H, LAT, st);
+                }
+                pmark("moe_norm_up");
+                if (sub_cb) sub_cb("routed_out", d_routed_out, (size_t)T * H * 2);
             }
-            pmark("moe_norm_up");
-            if (sub_cb) sub_cb("routed_out", d_routed_out, (size_t)T * H * 2);
         }
-        if (ov) CK(cudaStreamWaitEvent(st, ev_join, 0));
-        else if (l.mixer) mixer_body(l);
+        if (l.mixer) {
+            nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, T, H, R, EPS, st, false, nullptr);
+            if (l.mixer == 1) run_gdp(l, T);
+            else run_dsa(l.dsa, pos, T);
+            nc_wide_write(d_streams, d_mixer, nullptr, l.a_write, l.a_ret, MAX_FORGET, T, H, R, st, false);
+            pmark(l.mixer == 1 ? "mixer_gdp" : "mixer_dsa");
+            if (sub_cb) { sub_cb("normed", d_normed, (size_t)T * H * 2); sub_cb("mixer", d_mixer, (size_t)T * H * 2); }
+        }
         if (l.ffn == 1) {
             nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, false, nullptr);
             qlin(l.d_w1, d_ffn_in, T, d_dense_inter);
@@ -1329,6 +1363,14 @@ void Engine::forward(const int* ids, int T) {
             qlin(l.sh_w1, d_ffn_in, T, d_shared_inter);
             if (sub_cb) { sub_cb("ffn_in", d_ffn_in, (size_t)T * H * 2); sub_cb("shared_inter", d_shared_inter, (size_t)T * IDIM * 2); }
             qlin_act(l.sh_w2, d_shared_inter, T, d_shared_out);
+            if (defer_pool) {  // routed tail: the copies issued before the mixer have had the mixer + shared expert to finish
+                run_moe_pool(l, T, 3);  // wait for the router ids (the mixer + shared expert are queued), classify, start the copies / CPU experts
+                run_moe_pool(l, T, 2);  // one launch of the resident + promoted experts after the copies, CPU experts, combine
+                pmark("moe_experts");
+                nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, T, LAT, EPS, st);
+                nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, T, H, LAT, st);
+                pmark("moe_norm_up");
+            }
             if (peer) {
                 peer->finish(l.moe_slot, T, d_topk_ids, d_topk_wts, xs, d_zroute, st);
                 nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, T, LAT, EPS, st);
@@ -1508,9 +1550,15 @@ int cmd_s5check(const std::string& model) {
 
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: ncx s5check|run|golden|dumptaps --model PACK ...\n"); return 1; }
+    {   // host wake-up policy of the per-layer router sync (NCX_SCHED=auto|spin|yield|block; spin measured no faster on the 3090 box)
+        const char* sv = std::getenv("NCX_SCHED");
+        const std::string sm = sv ? sv : "auto";
+        unsigned fl = cudaDeviceScheduleAuto;
+        if (sm == "spin") fl = cudaDeviceScheduleSpin; else if (sm == "yield") fl = cudaDeviceScheduleYield; else if (sm == "block") fl = cudaDeviceScheduleBlockingSync;
+        cudaSetDeviceFlags(fl);
+    }
     int cpu_experts_arg = -1, prefix_cache_arg = 1, max_ckpts_arg = 12;
     std::string predict_arg;
-    int spec_arg = -1;
     bool no_mtp_arg = false, no_look_arg = false, no_pred_arg = false;
     // strata-nemochonk compatible entry points: --version, --info FILE [--kv], --serve (flags in any order)
     if (std::string(argv[1]) == "--version" || std::string(argv[1]) == "-v") {
@@ -1562,7 +1610,6 @@ int main(int argc, char** argv) {
         else if (a == "--gpu-total-gib") plan_total = std::atof(nx().c_str());
         else if (a == "--ram-gib") ram_gib_arg = std::atof(nx().c_str());
         else if (a == "--predict") predict_arg = nx();
-        else if (a == "--spec") spec_arg = std::atoi(nx().c_str());
         else if (a == "--no-mtp") no_mtp_arg = true;
         else if (a == "--no-look") no_look_arg = true;
         else if (a == "--no-pred") no_pred_arg = true;
@@ -1580,7 +1627,7 @@ int main(int argc, char** argv) {
     if (tmax <= 0) {
         ncx::ArchInfo ai0;
         tmax = 512;
-        if (cudaSetDevice(0) == cudaSuccess && ncx::detect_arch(0, ai0)) { ncx::ArchConfig ac0 = ncx::arch_table(ai0.cls); ncx::arch_apply_env(ac0); tmax = ac0.default_tmax; }
+        if (cudaSetDevice(0) == cudaSuccess && ncx::detect_arch(0, ai0)) { ncx::ArchConfig ac0 = ncx::arch_table(ai0.cls); ncx::arch_apply_env(ac0); tmax = ac0.default_tmax; if (!std::getenv("NCX_TMAX") && ai0.vram_bytes < (size_t)16 << 30) tmax = std::min(tmax, 512); }  // a big prefill chunk costs scratch VRAM: cards under 16 GiB keep 512 at most
     }
     if (cmd == "s5check") return cmd_s5check(model);
     if (cmd == "info") return cmd_info(model, info_kv);
@@ -1621,11 +1668,6 @@ int main(int argc, char** argv) {
     if (!e.load(model, ctx, tmax)) return 1;
     if (!dmtp_path.empty() && !e.load_dmtp(dmtp_path)) return 1;
     if (cmd == "serve") {
-        // greedy requests are decoded speculatively (draft from the request's predicted output and the history) when the experts are (nearly) all in VRAM; --spec 0|1 overrides
-        const double covered = e.tier.full ? 1.0 : (double)(e.tier.nslots - e.tier.nscratch) / (double)std::max<size_t>(1, e.pack.experts.size());
-        g_serve_spec = spec_arg >= 0 ? spec_arg : (covered >= 0.85 ? 1 : 0);
-        if (g_serve_spec) gdp_hist_setup(e);
-        std::fprintf(stderr, "[ncx] serve: speculative decode %s (experts in VRAM %.0f%%)\n", g_serve_spec ? "on" : "off", 100.0 * covered);
         NcxVision vision_enc;
         NcxVision* vp = nullptr;
         if (!vision_pack.empty()) {
@@ -1688,7 +1730,29 @@ int main(int argc, char** argv) {
     if (cmd == "spec2") return cmd_spec2(e, prompts, first, max_prompts, gen > 0 ? gen : 128, predict_arg, no_mtp_arg, no_look_arg, no_pred_arg);
     if (cmd == "kbench") {
         // kbench: time launch_expert_pairs for T tokens x 10 experts of one codec pair class (all layers' slabs are resident in FULL mode)
-        if (!e.tier.full) { std::fprintf(stderr, "kbench needs full mode\n"); return 1; }
+        if (!e.tier.full) {
+            // POOL mode (cards under the pack size): upload the 512 slabs of MoE slot 3 into a private buffer and point d_exp at them
+            std::vector<ncx::ExpDesc> t3((size_t)NEXP);
+            size_t tot = 0;
+            std::vector<size_t> offs((size_t)NEXP);
+            for (int ex = 0; ex < NEXP; ++ex) { offs[(size_t)ex] = tot; tot += (e.pack.expert(3, ex).bytes + 255) & ~(size_t)255; }
+            uint8_t* dbuf = nullptr;
+            CK(cudaMalloc(&dbuf, tot));
+            std::vector<uint8_t> hb;
+            for (int ex = 0; ex < NEXP; ++ex) {
+                const ncx::Expert& x = e.pack.expert(3, ex);
+                hb.resize(x.bytes);
+                if (!e.pack.pread_all(hb.data(), x.off, x.bytes)) { std::fprintf(stderr, "kbench: read failed\n"); return 1; }
+                CK(cudaMemcpy(dbuf + offs[(size_t)ex], hb.data(), x.bytes, cudaMemcpyHostToDevice));
+                t3[(size_t)ex] = e.h_tab_meta[(size_t)(3 * NEXP + ex)];
+                t3[(size_t)ex].base = dbuf + offs[(size_t)ex];
+            }
+            ncx::ExpDesc* dt = nullptr;
+            CK(cudaMalloc(&dt, t3.size() * sizeof(ncx::ExpDesc)));
+            CK(cudaMemcpy(dt, t3.data(), t3.size() * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
+            e.d_exp = dt - 3 * NEXP;  // kbench indexes slot 3 only
+            std::fprintf(stderr, "[kbench] pool mode: layer-3 slabs (%.2f GiB) uploaded privately\n", tot / 1073741824.0);
+        }
         const int Tk = std::max(1, gen ? gen : 1);
         struct Cls { int c1, c2; const char* name; };
         const Cls classes[] = {{7, 7, "E8P/E8P"}, {7, 3, "E8P/S3"}, {3, 3, "S3/S3"}, {3, 9, "S3/MX"}, {9, 9, "MX/MX"}, {-1, -1, "mixed"}};
@@ -1706,6 +1770,29 @@ int main(int argc, char** argv) {
             std::vector<bf16> z((size_t)Tk * LAT);
             for (size_t i = 0; i < z.size(); ++i) { uint16_t b = f2bf(0.5f * std::sin(0.37f * (float)i)); std::memcpy(&z[i], &b, 2); }
             CK(cudaMemcpy(e.d_latent, z.data(), z.size() * 2, cudaMemcpyHostToDevice));
+            {   // int8 expert path vs the float path: relative L2 of the per-pair outputs
+                const int saved = ncx::g_expert_i8;
+                std::vector<float> ya((size_t)ids.size() * 768), yb((size_t)ids.size() * 768);
+                ncx::launch_expert_prep(e.d_latent, Tk, e.xs, e.st);
+                ncx::g_expert_i8 = 0;
+                ncx::launch_expert_pairs(e.d_exp + 3 * NEXP, e.d_topk_ids, nullptr, (int)ids.size(), TOPK, CLAMP, e.d_e8p, e.xs, e.st);
+                CK(cudaStreamSynchronize(e.st));
+                CK(cudaMemcpy(ya.data(), e.xs.y, ya.size() * 4, cudaMemcpyDeviceToHost));
+                ncx::g_expert_i8 = saved > 0 ? saved : 1;
+                ncx::launch_expert_pairs(e.d_exp + 3 * NEXP, e.d_topk_ids, nullptr, (int)ids.size(), TOPK, CLAMP, e.d_e8p, e.xs, e.st);
+                CK(cudaStreamSynchronize(e.st));
+                CK(cudaMemcpy(yb.data(), e.xs.y, yb.size() * 4, cudaMemcpyDeviceToHost));
+                ncx::g_expert_i8 = saved;
+                double worst = 0, mean = 0;
+                for (size_t pi = 0; pi < ids.size(); ++pi) {
+                    double nd = 0, nr = 0;
+                    for (int j = 0; j < 768; ++j) { const double a = ya[pi * 768 + j], b = yb[pi * 768 + j]; nd += (a - b) * (a - b); nr += a * a; }
+                    const double r = std::sqrt(nd / std::max(1e-30, nr));
+                    worst = std::max(worst, r);
+                    mean += r / (double)ids.size();
+                }
+                std::printf("      int8 path vs float path: per-pair relL2 mean %.4f worst %.4f\n", mean, worst);
+            }
             uint64_t bytes = 0;
             for (int v : ids) bytes += e.pack.expert(3, v).bytes;
             cudaEvent_t a, b;
@@ -1803,7 +1890,10 @@ int main(int argc, char** argv) {
             double t1 = now_s();
             e.mtp.cycles = e.mtp.drafted = e.mtp.accepted = e.mtp.emitted = 0;
             e.mtp.t_draft = e.mtp.t_verify = e.mtp.t_post = 0;
+            e.pacc.clear();
+            e.ht_sync = e.ht_host = 0; e.ht_n = 0;
             e.spec_generate(ids, gen, o2, true);
+            if (e.prof) { std::fprintf(stderr, "[prof] DMTP5 run of %s: per cycle (%llu cycles)\n", id.c_str(), (unsigned long long)e.mtp.cycles); e.pprint((int)std::max<uint64_t>(1, e.mtp.cycles)); }
             double t2 = now_s();
             size_t k = 0;
             while (k < o1.size() && k < o2.size() && o1[k] == o2[k]) ++k;

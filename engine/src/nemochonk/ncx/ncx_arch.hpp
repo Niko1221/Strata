@@ -63,15 +63,17 @@ struct ArchConfig {
     int scratch_div = 8;        // scratch region = nslots / scratch_div ...
     int scratch_min = 16, scratch_max = 128;  // ... clamped to [min, max] slots
     double reserve_gib = 0.375; // VRAM kept free beyond the plan
-    float cpu_off_link_gbs = 18.f;  // pool mode, CPU-expert auto policy: off when the measured pinned H2D bandwidth is at least this (GB/s)
-    bool overlap_copy = false;  // pool mode: copy the missed experts on a second stream while the resident ones compute (nc-vast)
     // --- drafting policy ---
     bool drafting_default_on = false;  // DMTP-5 is off by default until it measures faster than plain decode on this class
     float dcut = 0.22f;
     int max_draft_slots = 4;
+    // --- expert kernels, int8 dp4a path (ncx_sm86_experts.cuh): activation quantised per 128-block, weights decoded to packed int8 ---
+    float cpu_off_link_gbs = 18.f;  // CPU-expert auto policy (nc-vast): off when the measured pinned H2D bandwidth is at least this (GB/s); 0 = no probe
+    double cpu_off_pool_frac = 0;  // > 0: no CPU experts for the misses when the VRAM pool holds at least this share of all experts (user --cpu-experts / NCX_CPU_EXPERTS win)
+    bool trunk_dp = false;      // dp4a single-token trunk GEMV with 16-bit activation planes (ncx_sm86_trunk.cuh)
+    int expert_i8 = 0;          // 0 float kernels, 1 int8 activations, 2 16-bit activations (two int8 planes)
     // --- misc ---
     int default_tmax = 512;     // prefill chunk (tokens) when --tmax is not given
-    bool shortcut_overlap = false;  // nc-fastmtp: decode windows run the mixer on a 2nd stream beside the routed experts (ShortcutMoE: they read the pre-mixer residual)
     bool measured = false;      // true only for entries measured on a card of this class
     const char* source = "";    // which card measured the numbers (or what they were copied from)
 };
@@ -116,23 +118,34 @@ inline ArchConfig arch_table(ArchClass c) {
     switch (c) {
         case ArchClass::BW_BIG:
             k.measured = true;
-            k.shortcut_overlap = true;  // nc-fastmtp 12-18: measured on an RTX 5090 (Compact, pool mode)
             k.source = "RTX PRO 6000 Blackwell (188 SMs, 128 MB L2) 12-18: kbench + bench";
             break;
         case ArchClass::BW_SMALL:
-            k.overlap_copy = true;
-            k.default_tmax = 1024;
+            // RTX 5080 / 5070 Ti / 5070 / 5060 Ti (Vast, nc-vast 12-18), Compact, bench 4096 prefill + 128 decode. Pool mode (16 GiB cards hold ~30% of the
+            // experts), so time goes to expert copies/misses, not to launch shapes: W1R/W2P/scratch/reserve sweeps moved < 5% (noise) and stay at the defaults.
+            // 5080: tmax 512/1024/2048/4096 = prefill 316/380/427/458 tok/s but decode 67/66/65/59 (a bigger chunk takes pool slots) -> 1024.
+            // NCX_PIN_FRAC experiment (LRU never evicts the top-prior slots) lowered the hit rate (5080 0.829 -> 0.677 at 90%): not kept.
             k.measured = true;
-            k.source = "RTX 5080 / 5070 Ti / 5070 / 5060 Ti (Vast, nc-vast 12-18): pool mode is PCIe/miss bound; copy overlap on, prefill chunk 1024; "
-                       "W1R/W2P/scratch/reserve sweeps within noise (kept 4/4, 1/8 [16..128], 0.375)";
+            k.default_tmax = 1024;
+            k.source = "RTX 5080/5070 Ti/5070/5060 Ti (Vast, nc-vast 12-18): pool mode is copy/miss bound; prefill chunk 1024; CPU experts only on slow host links";
             break;
         case ArchClass::ADA:
-            k.overlap_copy = true;
-            k.default_tmax = 1024;
+            // RTX 4090 / 4070 Ti (Vast, nc-vast 12-18): same picture; 4090 tmax 512/1024/2048 prefill 577/575/684 decode 86/81/85, 4070 Ti 228/325/361 and 30.4/29.7/27.4 -> 1024
             k.measured = true;
-            k.source = "RTX 4090 / 4070 Ti (Vast, nc-vast 12-18): pool mode is PCIe/miss bound; copy overlap on, prefill chunk 1024";
+            k.default_tmax = 1024;
+            k.source = "RTX 4090/4070 Ti (Vast, nc-vast 12-18): pool mode is copy/miss bound; prefill chunk 1024; CPU experts only on slow host links";
             break;
-        case ArchClass::AMPERE: k.source = "COPY of BW-big (PRO 6000), not measured (nc-sm86)"; k.default_tmax = 256; break;
+        case ArchClass::AMPERE:
+            // RTX 3090 (Vast, EPYC 7B12, PCIe4 x16), Compact + Ultra, 12-18: kbench layer-call 103-144 us -> 53-58 us with the dp4a expert path (16-bit activations,
+            // golden unchanged); the launch shapes only matter for the float path (kept at the measured best 2 / 2); default_tmax is re-measured below.
+            k.measured = true;
+            k.source = "RTX 3090 sm_86 (82 SMs, 6 MiB L2, PCIe4 x16) nc-sm86 12-18";
+            k.expert_i8 = 2;
+            k.cpu_off_pool_frac = 0.35;  // 3090 Compact: pool 40% of the experts, copy path 90.7 tok/s vs CPU experts 83.7-85.5
+            k.w1_rows_per_warp = 2;
+            k.w2_passes = 2;
+            k.default_tmax = 1024;  // 3090 Compact prefill 4096: tmax 128 272, 256 369, 512 480, 1024 593, 2048 680 tok/s (decode 90.5 / 90.2 / 89.8 / 89.5 / 88.8)
+            break;
         case ArchClass::GB10: k.source = "COPY of BW-big (PRO 6000), not measured: UMA, 48 SMs (nc-spark)"; break;
         case ArchClass::TURING:
         case ArchClass::VOLTA:
@@ -157,12 +170,12 @@ inline void arch_apply_env(ArchConfig& k) {
     k.scratch_div = env_int("NCX_SCRATCH_DIV", k.scratch_div);
     k.scratch_max = env_int("NCX_SCRATCH_MAX", k.scratch_max);
     if (const char* v = std::getenv("NCX_RESERVE_GIB")) k.reserve_gib = std::atof(v);
-    if (const char* v = std::getenv("NCX_COPY_OVERLAP")) k.overlap_copy = std::atoi(v) != 0;
-    if (const char* v = std::getenv("NCX_CPU_LINK_GBS")) k.cpu_off_link_gbs = (float)std::atof(v);
     if (const char* v = std::getenv("NCX_DRAFT")) k.drafting_default_on = std::atoi(v) != 0;
-    if (const char* v = std::getenv("NCX_OVERLAP")) k.shortcut_overlap = std::atoi(v) != 0;
     if (const char* v = std::getenv("NCX_DCUT")) k.dcut = (float)std::atof(v);
     k.default_tmax = env_int("NCX_TMAX", k.default_tmax);
+    k.expert_i8 = env_int("NCX_EXP_I8", k.expert_i8);
+    if (const char* v = std::getenv("NCX_CPU_LINK_GBS")) k.cpu_off_link_gbs = (float)std::atof(v);
+    k.trunk_dp = env_int("NCX_TRUNK_DP", k.trunk_dp ? 1 : 0) != 0;
     if (const char* v = std::getenv("NCX_EXPERT_INT8")) k.expert_int8 = std::atoi(v) != 0;
     if (k.w1_rows_per_warp != 1 && k.w1_rows_per_warp != 2 && k.w1_rows_per_warp != 4) k.w1_rows_per_warp = 4;
     if (k.w2_passes != 1 && k.w2_passes != 2 && k.w2_passes != 4) k.w2_passes = 4;
@@ -174,7 +187,8 @@ inline void arch_print(const ArchInfo& a, const ArchConfig& k) {
                  "scratch 1/%d [%d..%d] slots, reserve %.3f GiB, drafting default %s, tmax %d\n",
                  a.name.c_str(), a.sm, a.sm_count, a.l2_bytes / 1048576.0, a.vram_bytes / 1073741824.0, a.integrated ? "UMA" : "discrete", arch_class_name(a.cls),
                  k.source, k.measured ? "" : " [UNMEASURED COPY]", k.w1_rows_per_warp, k.w2_passes, k.graphs ? "on" : "off", k.graph_max_t, k.scratch_div,
-                 k.scratch_min, k.scratch_max, k.reserve_gib, k.drafting_default_on ? "on" : "off", k.default_tmax);
+                 k.scratch_min, k.scratch_max, k.reserve_gib, k.drafting_default_on ? "on" : "off", k.default_tmax,
+                 k.expert_i8 >= 2 ? "int8 dp4a, 16-bit activations" : (k.expert_i8 == 1 ? "int8 dp4a, int8 activations" : (k.expert_int8 ? "int8 (nc-cuda path)" : "float")));
 }
 
 }  // namespace ncx
