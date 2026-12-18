@@ -1449,7 +1449,7 @@ class StrataEngine:
     def _parse_done(self, line):
         f = line.split()
         self.last = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
-                     "decode_ms": float(f[4]), "finish": f[5]}
+                     "decode_ms": float(f[4]), "finish": "cancel" if f[5] == "stopped" else f[5]}     # (strata-nemochonk says `stopped` for a STOP)
         if len(f) >= 9:                                   # the conversation cache's fields (engine 0.1.3+)
             self.last.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
         if len(f) >= 11:                                  # decode hit rate fields
@@ -5704,7 +5704,7 @@ class Service:
 
     def set_shared(self, defaults) -> dict:
         """The Chat settings every client gets for what it leaves out; {} / None = clients use their own again."""
-        self.shared = clean_shared_defaults(defaults, hy4=self.hy4)
+        self.shared = clean_shared_defaults(defaults, hy4=self.hy4, nemochonk=getattr(self, "nemochonk", False))
         if self.shared_path:
             try:
                 if self.shared:
@@ -9858,6 +9858,11 @@ def _autocorrect_shape_config(cfg: dict) -> None:
             cfg["arch"] = ling32_kind.ARCH
         if generic_exe:
             cfg["exe"] = ling32_kind.REFERENCE
+    elif nemochonk_kind.is_nemochonk_model_path(model_val):
+        if cfg.get("arch") != nemochonk_kind.ARCH:
+            cfg["arch"] = nemochonk_kind.ARCH
+        if generic_exe:
+            cfg["exe"] = nemochonk_kind.REFERENCE
     elif ("inkling" in base and (base.endswith(".strata") or base.endswith(".gguf"))) or "--dspark" in args:
         if cfg.get("arch") != inkling_kind.ARCH:
             cfg["arch"] = inkling_kind.ARCH
@@ -9877,11 +9882,14 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
     is_ling = ling32_kind.is_ling32(cfg)                # Ling-3.2-Air (tools/ling32_tokenizer.py)
     args = cfg.get("args") if isinstance(cfg.get("args"), list) else []
     model_raw = next((str(args[i + 1]) for i, tok in enumerate(args) if tok in ("--native", "--model") and i + 1 < len(args)), None)
-    if not is_hy4 and not is_ink and not is_ling:
+    is_nemo = nemochonk_kind.is_nemochonk(cfg)           # NemoChonk-Nano-95B-A7B (tools/nemochonk_tokenizer.py): the pack's tokenizer/ folder next to the model
+    if not is_hy4 and not is_ink and not is_ling and not is_nemo:
         if model_raw and hy4_kind.is_hy4_model_path(model_raw):
             is_hy4 = True
         elif model_raw and ling32_kind.is_ling32_model_path(model_raw):
             is_ling = True
+        elif model_raw and nemochonk_kind.is_nemochonk_model_path(model_raw):
+            is_nemo = True
         elif model_raw and "inkling" in model_raw.lower():
             is_ink = True
         else:
@@ -9895,7 +9903,7 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
     if tools_dir not in sys.path:
         sys.path.insert(0, tools_dir)
     try:
-        tok_mod = __import__("hy4_tokenizer" if is_hy4 else "ling32_tokenizer" if is_ling else "inkling_tokenizer")
+        tok_mod = __import__("hy4_tokenizer" if is_hy4 else "ling32_tokenizer" if is_ling else "nemochonk_tokenizer" if is_nemo else "inkling_tokenizer")
     except Exception:                                   # noqa: BLE001
         return False
     # 1. Direct Python Section 0 read from `.strata`
@@ -9910,16 +9918,21 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
     # 2. Companion tokenizer.json / tokenizer.hf.json + chat_template.jinja
     search_dirs: list[Path] = []
     if model_path is not None:
+        if is_nemo and model_path.parent.name.lower() != "tokenizer":
+            search_dirs.append(model_path.parent / "tokenizer")     # the pack's folder: tokenizer.json (Hugging Face) + chat_template.jinja
         search_dirs.append(model_path.parent)
     for d in (tpath, tpath.parent):
         if d not in search_dirs:
             search_dirs.append(d)
+    bundled = Path(__file__).resolve().parents[1] / "data" / "nemochonk-chat_template.jinja"      # the template of the pack, for a folder that has the tokenizer but not the template
     for base in search_dirs:
         if not base.is_dir():
             continue
         for tok_name in ("tokenizer.json", "tokenizer.hf.json"):
             tj = base / tok_name
             ct = base / "chat_template.jinja"
+            if is_nemo and not ct.is_file() and bundled.is_file():
+                ct = bundled
             if tj.is_file() and ct.is_file():
                 try:
                     tok_mod.convert_files(tj, ct, tpath)
@@ -10116,7 +10129,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if _ds:                                             # DeepSeek: this Strata no longer runs it; stop before the engine starts (retired.py)
         print(retired.server_line(_ds), flush=True)
         return 2
-    if a.config and a.engine == "strata" and not hy4_kind.is_hy4(cfg) and not inkling_kind.is_inkling(cfg) and not ling32_kind.is_ling32(cfg):     # (custom shape engines have no Flash-Next tuning knobs)
+    if a.config and a.engine == "strata" and not hy4_kind.is_hy4(cfg) and not inkling_kind.is_inkling(cfg) and not ling32_kind.is_ling32(cfg) and not nemochonk_kind.is_nemochonk(cfg):     # (custom shape engines have no Flash-Next tuning knobs)
         cfg = apply_saved_tuning(cfg)
     attestation_key = os.environ.pop("STRATA_OWNER_ATTEST_KEY", None)
     launch_attestation = None
@@ -10361,7 +10374,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         svc.model_arch = cfg.get("arch") or "qwen4exp"
-        svc.set_family("hy4" if svc.hy4 else "inkling2" if svc.inkling else "ling32" if svc.ling32 else "hy4-flash" if svc.model_arch == "hy4-flash"
+        svc.set_family("hy4" if svc.hy4 else "inkling2" if svc.inkling else "ling32" if svc.ling32 else "nemochonk" if svc.nemochonk else "hy4-flash" if svc.model_arch == "hy4-flash"
                        else "qwen4" if (qwen4_kind.is_qwen4(cfg) or getattr(svc.template, "_is_qwen4", False)) else None)
         if svc.hy4:
             svc._force_text = hy4_dialect.force_text
@@ -10371,6 +10384,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             svc._force_text = ling32_dialect.force_text
             ling32_dialect.set_default(ling32_kind.thinking_default(cfg))      # `--thinking on|off` of the launcher (cfg "thinking"); a request's own setting wins
             print(f"[strata] Ling-3.2-Air: thinking is {ling32_kind.thinking_default(cfg)} for requests that name none", flush=True)
+        elif svc.nemochonk:
+            svc._force_text = nemochonk_dialect.force_text
+            nemochonk_dialect.set_default(nemochonk_kind.default_effort(cfg))   # the run config's `reasoning_effort` (low / high / max / none), high by default; a request's own wins
+            print(f"[strata] NemoChonk-Nano-95B-A7B: reasoning effort is {nemochonk_kind.default_effort(cfg)} for requests that name none; sampling temperature 1.0, top_p 1.0, min_p 0.005 unless the request says", flush=True)
         requested = cfg.get("parallel")
         if requested is None:
             args = cfg.get("args", [])
@@ -10434,7 +10451,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         cfg["reasoning_effort"] = qwen4_kind.effort_default(cfg)
     if cfg.get("reasoning_effort") is not None:         # #1641: the thinking level of requests that name none
         try:
-            svc.config_effort = clean_shared_defaults({"reasoning_effort": cfg["reasoning_effort"]}, hy4=hy4_kind.is_hy4(cfg), qwen4=qwen4_kind.is_qwen4(cfg), ling32=ling32_kind.is_ling32(cfg)).get("reasoning_effort")
+            svc.config_effort = clean_shared_defaults({"reasoning_effort": cfg["reasoning_effort"]}, hy4=hy4_kind.is_hy4(cfg), qwen4=qwen4_kind.is_qwen4(cfg), ling32=ling32_kind.is_ling32(cfg), nemochonk=nemochonk_kind.is_nemochonk(cfg)).get("reasoning_effort")
         except ValueError as e:
             raise SystemExit(f"[strata] config {e}")
     line = thinking_level_line(svc.config_effort, svc.inkling, level_source)

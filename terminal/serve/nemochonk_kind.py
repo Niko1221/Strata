@@ -1,37 +1,32 @@
-"""The NemoChonk-Nano-95B-A7B engine as serve sees it: another engine program (`strata-nemochonk`) behind the same `--serve` line protocol, with its own short list of arguments.
+"""The NemoChonk-Nano-95B-A7B engine as serve sees it: `strata-nemochonk` behind the same `--serve` line protocol as the other engine programs, with its own short list of arguments.
 
-THIS MODULE'S DOCSTRING AND tools/nemochonk_mock_engine.py ARE THE CONTRACT the real engine implements (lane nc-cuda and the other backends).  Today the engine of the integration pack has an
-HTTP server only (`strata-nemochonk serve --port N`, its own tokenizer and chat code in C++).  Strata's serve talks to every engine over the line protocol below instead: the PYTHON side owns text <->
-ids (tools/nemochonk_tokenizer.py: the Tekken v15 split, the pack's own chat template, reasoning effort, tool-call spelling: serve/nemochonk_dialect.py), the program takes token ids and gives token ids.
-Why: one tokenizer for the Terminal, the app and the API routes (OpenAI chat, Anthropic messages, Responses), the same prompt-reuse rules, the same cancel / stats path as every other family.
+The program is the native CUDA engine of PR #10138 (engine/src/nemochonk/nc_main.cpp, `run_serve`); this module and tools/nemochonk_mock_engine.py follow what that code really prints and takes.
+The program takes token ids and gives token ids (the chat template, the Tekken v15 tokenizer, reasoning effort and the tool-call spelling are all on this side: tools/nemochonk_tokenizer.py and
+serve/nemochonk_dialect.py), and takes none of the Flash-Next flags serve adds to a Qwen start (drafter flags, card-fit rules, `--vram-reserve-mib`, `--batch`, the expert profile, the saved tuning).  So
+`engine_args` returns the config's own arguments (the launcher wrote the model, context, memory and drafting flags) and every step that would rewrite them is skipped by one test,
+`is_nemochonk(cfg)`: a config of any other engine takes exactly the path it took before.
 
-  start:    strata-nemochonk --serve --model FILE.strata [--dmtp5 FILE] [--vision FILE] [--tokenizer tekken.json] [--max-context N] [--kv fp8|k8v4|bf16] [--tier auto|vram|hybrid|nvme]
-            [--tier-pool on|off|auto|N] [--kv-host SIZE|auto] [--kv-pool on|full|N] [--max-running N] [--ep 1|2|4] [--prefix-cache-mib N] [--sam-draft on|off] [--script-filter off|auto|strict]
-            [--thinking-max-codeblocks N] [--vram-elastic] [--peer-ampere] [--expert-profile-save FILE] [--threads N]
-            `--serve` means THIS protocol on stdin / stdout.  The HTTP server stays a different word (`serve`, with `--port`), because the launcher always puts `--serve` first.
-  facts:    strata-nemochonk --info FILE.strata --kv      one line, no GPU, no model load (reads Section 0):
-            arch=nemochonk layers=72 vocab=262144 drafter=dmtp5|none images=0|1 [vision=gpu|cpu] tiers=vram,hybrid,nvme [dmtp5=1] [ep=1,2,4]
-  stdout:   INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda|hip|metal|sycl model=F layers=72 vocab=262144 chunk=N session_reuse=1 tier=vram|hybrid|nvme kv=fp8
-                 experts_vram=N experts_ram=N experts_ssd=N dyn_slots=N lookahead_k=N prefetch=0|1 spec=dmtp5|off images=0|1 [vision=gpu|cpu]       (key=value facts; any may be absent)
-            READY <max_ctx> stop                                               (after the load; `stop` = the engine honours a STOP line mid-request)
-            per request:  [IMG <i> <n_embeddings>]  [RESUME n]  PP <done> <total> <ms> <tok/s>  (T <id>)...  [STAT k=v ...]  DONE <made> <prompt_tokens> <prompt_ms> <decode_ms> <finish>
-                          <drafts_accepted> <drafts_offered> <reused> <expert_hits> <expert_lookups>       finish = stop | length | cancel | nonfinite;   ERR <text> on a refused request.
-            STAT keys: prefetch_hit h2d_mb_per_tok ssd_mb_per_tok decode_tps prefill_tps spec_accept tok_per_verify spec_k expert_hit_rate
-  stdin:    GEN <max_new> [temperature=T] [top_p=P] [top_k=K] [min_p=M] [seed=S] [image=<path>]... <id>,<id>,...,<id>      (every key optional; an unknown key is `ERR unsupported key X`)
-            STOP        cancel the request now (finish=cancel);   QUIT   end the program.
-            Absent temperature = greedy.  Serve applies the model card's sampling (temperature 1.0, top_p 1.0, min_p 0.005) to a request that names none, and never sends a repetition / frequency /
-            presence penalty (refused with a 400 here).  The prompt ids come from the pack's chat template: <s> and every control token are in them already; serve never adds a BOS.
-  pictures: one [IMG] id (10) per picture in the ids and one `image=<path>` key per picture in prompt order (spaces %20, % as %25); the engine reads the file, resizes it (Pixtral, patch 14, merge 2),
-            encodes it, expands the [IMG] to its patch embeddings (+ [IMG_BREAK] 12 per row, [IMG_END] 13) and answers `IMG <i> <n>` per picture before the first PP; `ERR image: ...` on a failure.
-            Pictures need `--vision FILE` and `images=1` in the INFO line; an engine without them starts without the option (one log line) and a picture request is a 400.
-  ids:      <s> 1, </s> 2 (the stop id), [INST] 3, [/INST] 4, [AVAILABLE_TOOLS] 5/6, [TOOL_RESULTS] 7/8, [TOOL_CALLS] 9, [IMG] 10, [SYSTEM_PROMPT] 17/18, [ARGS] 32, [THINK] 34, [/THINK] 35,
-            [MODEL_SETTINGS] 36/37 (the model's own tekken.json; NOT the integration pack's table).  The engine's guards (script guard, thinking guard, DMTP-5 drafts) resolve them by NAME.
-  one request at a time (no `--batch` window yet); a request that continues the previous one re-reads only its new tokens (`RESUME n` = the reused prefix).
+The protocol (what nc_main.cpp --serve does today, checked against its source):
+    start    strata-nemochonk --serve --model PATH [--ctx N] [--chunk N] [--promote N] [--elastic 0|1] [--kv-init N] [--kv bf16|q8_0|q4_0] [--lookup N] [--cpu-threads N] [--gpus N] [--gpu-ids CSV]
+             [--peer-device ID] [--peer-direct 0|1] [--vram-experts-gb F] [--vram-reserve-gb F] [--expert-profile P] [--overlap 0|1] [--mtp 0|1] [--mtp-dir PATH | --mtp-gguf PATH] [--mtp-depth K]
+             [--mtp-adaptive 0|1] [--mtp-sample 0|1] [--mmproj PATH] [--cuda-graph 0|1]       (serve puts `--serve` first; --model is a safetensors folder or a GGUF file today)
+    stdout   INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=N blocks=N vocab=N chunk=N vram_experts=A/B mtp=0|1
+             READY <max_ctx> stop
+             per request:  [RESUME n]  PP <done> <total> <ms> <tok/s>  (T <id>)...  DONE <made> <prompt_tokens> <prompt_ms> <decode_ms> <finish> <mtp_accepted> <mtp_drafted> <reused>      ERR <code or text>
+             finish = stop | length | stopped (a STOP; the other engines say cancel: serve reads both)
+    stdin    GEN <max_new> [temperature=T | temp=T] [top_p=P] [min_p=M] [top_k=K] [seed=S] [prefill=1] <id>,<id>,...      STOP      QUIT | EXIT
+             Defaults of the engine: greedy (temperature 0), top_p 1.0, min_p 0.005, top_k 0, seed 42.  An unknown key=value is IGNORED (no error): `image=<path>` does nothing here yet.
+             Serve applies the model card's sampling (temperature 1.0, top_p 1.0, min_p 0.005) to a request that names none.
+    ids      <s> 1, </s> 2 (the stop id), [INST] 3, [/INST] 4, [AVAILABLE_TOOLS] 5/6, [TOOL_RESULTS] 7/8, [TOOL_CALLS] 9, [SYSTEM_PROMPT] 17/18, [ARGS] 32, [THINK] 34, [/THINK] 35, [MODEL_SETTINGS] 36/37
+             (the model's own tekken.json; the engine's nc_tekken.hpp has the same).
+
+Where it differs from Ling's engine protocol (the gaps, for the engine lane): no `--info FILE --kv` facts line (`--info --model DIR` prints a human summary), so serve cannot ask the program what it
+takes: the INFO line is all it knows; no `images=` / `vision=` in INFO and no `image=<path>` GEN key (the PR reads pictures only on its HTTP route, `--mmproj` + a `data:` URL), so serve answers a
+picture request with a 400; no `tier=` / `kv=` / per-tier expert counts in INFO (only `vram_experts=A/B`); no STAT line; no expert hit/lookup counts in DONE (8 fields, not 11); finish `stopped`;
+`--serve` and `--port` are separate modes (the line protocol on stdin/stdout, or the HTTP server).
 """
 from __future__ import annotations
 
-import os
-import sys
 from pathlib import Path
 
 ARCH = "nemochonk"
@@ -39,8 +34,9 @@ EXE_PREFIX = "strata-nemochonk"
 REFERENCE = "component:strata-nemochonk"
 #: the id that ends a reply: </s> 2
 END_TEXTS = ("</s>",)
-#: the model ids a client may ask for (the run config's model_name is the build's: nemochonk-nano-95B-a7b-ultra / -compact)
-MODEL_IDS = ("nemochonk-nano-95b-a7b", "nemochonk-nano-95b-a7b-ultra", "nemochonk-nano-95b-a7b-compact", "nemochonk", "nemochonk-nano-95b-a7b-preview")
+#: the model ids a client may ask for (the run config's model_name is the build's: nemochonk-ultra / nemochonk-compact; the long spellings are the model card's)
+MODEL_IDS = ("nemochonk", "nemochonk-ultra", "nemochonk-compact", "nemochonk-nano-95b-a7b", "nemochonk-nano-95b-a7b-ultra", "nemochonk-nano-95b-a7b-compact",
+             "nemochonk-nano-95b-a7b-preview")
 #: what the engine refuses to do for a request, with the reason a client reads (400 before anything is sent).  min_p is NOT here: the card's own sampling uses it.
 REFUSED = {"logprobs": "logprobs: not supported by the NemoChonk-Nano-95B-A7B engine",
            "logit_bias": "logit_bias: not supported by the NemoChonk-Nano-95B-A7B engine",
@@ -51,7 +47,8 @@ REFUSED = {"logprobs": "logprobs: not supported by the NemoChonk-Nano-95B-A7B en
 #: (the engine's log, bytes read); this is the window (seconds) used when the config says none ("engine_ready_s").
 READY_WINDOW_S = 1800.0
 STAT_KEYS = ("prefetch_hit", "h2d_mb_per_tok", "ssd_mb_per_tok", "decode_tps", "prefill_tps", "spec_accept", "tok_per_verify", "spec_k", "expert_hit_rate")
-_PROBES: dict = {}
+NO_IMAGES_REPLY = ("this NemoChonk-Nano-95B-A7B engine does not read pictures over its serve line protocol yet; send the text of the picture, or update Strata "
+                   "(an engine that reads images says images=1 at its start)")
 
 
 def _base(exe) -> str:
@@ -74,9 +71,13 @@ def is_nemochonk_exe(exe) -> bool:
 
 
 def is_nemochonk_model_path(path) -> bool:
-    """True when a model path names a NemoChonk-Nano-95B-A7B `.strata` pack (a build; the companion shards are not models)."""
+    """True when a model path names a NemoChonk model: one of our `.strata` packs (a build, not the DMTP5 / Vision shards), a NemoChonk GGUF (not an `mtp-` or `mmproj-` companion), or a folder
+    with `nemochonk` in its name."""
+    name = _base(path)
+    if "nemochonk" not in name or name.startswith(("mtp-", "mmproj-")):
+        return False
     from strata_control import nemochonk_family as fam
-    return fam.is_nemochonk_model_path(path) and not fam.is_companion_path(path)
+    return not fam.is_companion_path(name)
 
 
 def default_effort(cfg: dict | None) -> str:
@@ -94,107 +95,21 @@ def config_effort(cfg: dict | None) -> str | None:
     return default_effort(cfg)
 
 
-def parse_info(text: str) -> dict:
-    """The key=value facts of `strata-nemochonk --info FILE --kv`'s line (arch=nemochonk layers=72 vocab=262144 drafter=dmtp5 images=1 tiers=vram,hybrid,nvme); {} when there is none."""
-    for line in str(text or "").splitlines():
-        if line.startswith("arch="):
-            return dict(p.split("=", 1) for p in line.split() if "=" in p)
-    return {}
-
-
-def probe(exe: str | None, args: list, cfg: dict | None = None, timeout: float = 30.0) -> dict | None:
-    """What the engine program says it can do: `exe --info <model file> --kv` (no graphics card, no model load: it reads Section 0).  None when it cannot be asked (not a file, an older program
-    with no --kv, a failure): the caller then assumes the plain engine.  Asked once per program file and model."""
-    import subprocess
-    model = next((args[i + 1] for i, a in enumerate(args) if a in ("--model", "--native") and i + 1 < len(args)), None)
-    if not exe or not model or not Path(str(exe)).is_file():
-        return None
-    try:
-        st = Path(str(exe)).stat()
-        key = (str(exe), st.st_mtime_ns, st.st_size, str(model))
-    except OSError:
-        return None
-    if key in _PROBES:
-        return _PROBES[key]
-    from strata_control.childenv import quiet_crash_env
-    env = quiet_crash_env(dict(os.environ))
-    dirs = [d for d in ((cfg or {}).get("lib_dirs") or []) if Path(d).is_dir()]
-    if dirs:
-        var = "PATH" if os.name == "nt" else ("DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH")
-        env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
-    try:
-        done = subprocess.run([str(exe), "--info", str(model), "--kv"], capture_output=True, text=True, errors="replace", timeout=timeout, env=env, cwd=str(Path(str(exe)).parent))
-        info = parse_info(done.stdout) if done.returncode == 0 else None
-    except (OSError, subprocess.SubprocessError):
-        info = None
-    _PROBES[key] = info or None
-    return _PROBES[key]
-
-
-NO_DMTP5_NOTE = "NemoChonk-Nano-95B-A7B: this engine does not take the DMTP5 drafter (no `dmtp5=1` in its --info --kv line), so it starts without it"
-NO_DMTP5_FILE_NOTE = "NemoChonk-Nano-95B-A7B: the DMTP5 drafter {path} is not there, so it starts without it"
-NO_IMAGES_NOTE = "NemoChonk-Nano-95B-A7B: this engine does not read pictures yet, so it starts without the Vision shard"
-NO_IMAGES_REPLY = ("this NemoChonk-Nano-95B-A7B engine does not read images yet; send the text of the picture, or update Strata (an engine that reads images says images=1 at its start)")
-
-
 def encode_path(path) -> str:
-    """A file path as the protocol's `image=` value: it ends at the next space, so a space is %20 and a percent sign %25 (the engine decodes the same two)."""
+    """A file path as a GEN `image=` value (it ends at the next space: a space is %20, a percent sign %25).  The engine ignores the key today (see the module's note)."""
     return str(path).replace("%", "%25").replace(" ", "%20")
 
 
 def write_images(sources, load, normalize, cancel=None, folder=None) -> list[str]:
-    """The picture files of one request, in prompt order, for the engine to read (the form of Hy4's: serve/hy4_kind.write_images, with a folder of its own)."""
+    """The picture files of one request, in prompt order (serve/hy4_kind.write_images, with a folder of its own); used once the engine takes `image=` keys."""
     import tempfile
     from serve import hy4_kind
     return hy4_kind.write_images(sources, load, normalize, cancel, folder or Path(tempfile.gettempdir()) / "strata-nemochonk-images")
 
 
-def _vision_args(args: list, exe, cfg, announce: bool) -> list:
-    """`--vision FILE` stays in the arguments only when the engine says it reads pictures (`--info FILE --kv`: images=1): an engine that cannot starts without it, with one log line, never a
-    failed start."""
-    if "--vision" not in args:
-        return args
-    info = probe(exe, args, cfg) if exe else None
-    if (info or {}).get("images") == "1":
-        return args
-    out, i = [], 0
-    while i < len(args):
-        if args[i] in ("--vision", "--vision-device", "--vision-max-pixels"):
-            i += 2 if i + 1 < len(args) and not str(args[i + 1]).startswith("--") else 1
-            continue
-        out.append(args[i])
-        i += 1
-    if announce:
-        print(f"[strata] {NO_IMAGES_NOTE}", flush=True)
-    return out
-
-
-def has_dmtp5(info: dict | None) -> bool:
-    """Does the engine say it takes the DMTP5 drafter: `dmtp5=1` in its `--info FILE --kv` line."""
-    return str((info or {}).get("dmtp5")) == "1"
-
-
-def _dmtp5_args(args: list, exe, cfg, announce: bool) -> list:
-    """The run config's `nemochonk_dmtp5` (the drafter's path, written by setup / the launcher) becomes `--dmtp5 FILE`: only when the file is there and the engine says it takes it; a `--dmtp5` the
-    person wrote by hand is theirs and stays (no second one).  A legacy engine with no `--info --kv` answer is given the flag as the config says (the plain engine of the pack takes it)."""
-    path = (cfg or {}).get("nemochonk_dmtp5")
-    if not path or "--dmtp5" in args:
-        return args
-    if not Path(str(path)).is_file():
-        if announce:
-            print("[strata] " + NO_DMTP5_FILE_NOTE.format(path=path), flush=True)
-        return args
-    info = probe(exe, args, cfg) if exe else None
-    if info is not None and not has_dmtp5(info):
-        if announce:
-            print(f"[strata] {NO_DMTP5_NOTE}", flush=True)
-        return args
-    return [*args, "--dmtp5", str(path)]
-
-
 def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
-    """The arguments of a NemoChonk start: the config's (the launcher wrote --model, --max-context, --kv, --tier, --max-running, --kv-host, --ep ...), the options the person set by hand over
-    them, `--pool-workers N` as `--threads N`, the DMTP5 drafter and the Vision shard when the engine takes them, and nothing else.  `--serve` is put first by the caller."""
+    """The arguments of a NemoChonk start: the config's (the launcher wrote --model, --ctx, --chunk, --promote, --mtp, --kv, --gpus ...), the options the person set by hand over them, and
+    `--pool-workers N` as `--cpu-threads N`.  Nothing else is added: speculative decoding and the picture projector are the launcher's words (`--mtp`, `--mmproj`).  `--serve` is put first by the caller."""
     from strata_control import user_args
     args = [str(a) for a in cfg["args"] if str(a) != "--serve"]
     mine = user_args.capture(cfg)
@@ -215,10 +130,9 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
                 out_args.append(args[i])
                 i += 1
         args = out_args
-        if pw_val and pw_val.isdigit() and int(pw_val) > 0 and "--threads" not in args:
-            args += ["--threads", pw_val]
-    args = _vision_args(args, exe, cfg, announce)
-    return _dmtp5_args(args, exe, cfg, announce)
+        if pw_val and pw_val.isdigit() and int(pw_val) > 0 and "--cpu-threads" not in args:
+            args += ["--cpu-threads", pw_val]
+    return args
 
 
 def ready_window(cfg: dict | None) -> float | None:
@@ -235,7 +149,7 @@ def model_path(cfg: dict) -> Path | None:
 
 
 def parse_stat(line: str) -> dict:
-    """`STAT prefetch_hit=0.31 h2d_mb_per_tok=212 ...` -> {"prefetch_hit": 0.31, ...} (floats; a key it does not know or a value that is not a number is left out)."""
+    """`STAT k=v ...` -> {k: float} for the keys it knows (the engine prints no STAT line today; a later one may)."""
     out: dict = {}
     for tok in str(line).split()[1:]:
         key, eq, value = tok.partition("=")
@@ -283,26 +197,31 @@ def end_ids(tokenizer) -> set[int]:
     return ids
 
 
+def _experts(info: dict) -> tuple[int | None, int | None]:
+    """`vram_experts=A/B` of the INFO line -> (A, B)."""
+    got = str(info.get("vram_experts") or "")
+    a, _, b = got.partition("/")
+    try:
+        return int(a), int(b)
+    except ValueError:
+        return None, None
+
+
 def stats_view(info: dict | None, last: dict | None, stat: dict | None, totals: dict | None = None, args=None) -> dict:
-    """The memory-tier facts for `/metrics` and `/v1/status`: what the engine said at its start (INFO) and what its last request measured (DONE, STAT).  Empty-safe."""
+    """The facts for `/metrics` and `/v1/status`: what the engine said at its start (INFO) and what its last request measured (DONE).  Empty-safe."""
     info, last, stat, totals = info or {}, last or {}, stat or {}, totals or {}
+    in_vram, total = _experts(info)
     offered, accepted = totals.get("drafts_offered") or 0, totals.get("drafts_accepted") or 0
     hits, lookups = last.get("hits"), last.get("lookups")
     return {
-        "tier": info.get("tier"),
-        "kv": info.get("kv"),
-        "experts": {"vram": info.get("experts_vram"), "ram": info.get("experts_ram"), "ssd": info.get("experts_ssd"), "dyn_slots": info.get("dyn_slots")},
-        "lookahead_k": info.get("lookahead_k"),
-        "spec": info.get("spec"),
-        "drafting": {"on": str(info.get("spec")) == "dmtp5", "acceptance": stat.get("spec_accept"), "tokens_per_verify": stat.get("tok_per_verify"), "k": stat.get("spec_k"),
+        "gpus": info.get("gpus"),
+        "experts": {"vram": in_vram, "total": total, "vram_share": round(in_vram / total, 3) if in_vram is not None and total else None},
+        "drafting": {"on": str(info.get("mtp")) == "1", "acceptance": stat.get("spec_accept"), "tokens_per_verify": stat.get("tok_per_verify"),
                      "drafts_accepted_total": accepted, "drafts_offered_total": offered, "acceptance_total": round(accepted / offered, 3) if offered else None},
         "images": None if info.get("images") is None else str(info.get("images")) == "1",
-        "vision": info.get("vision"),
         "last_request": {
-            "lookahead_hit_rate": stat.get("prefetch_hit"),
             "expert_hits": hits, "expert_lookups": lookups,
             "expert_hit_rate": stat.get("expert_hit_rate") if stat.get("expert_hit_rate") is not None else (round(hits / lookups, 3) if lookups else None),
-            "h2d_mb_per_tok": stat.get("h2d_mb_per_tok"), "ssd_mb_per_tok": stat.get("ssd_mb_per_tok"),
             "decode_tok_s": stat.get("decode_tps"), "prefill_tok_s": stat.get("prefill_tps"),
             "spec_accept": stat.get("spec_accept"), "tokens_per_verify": stat.get("tok_per_verify"),
         },

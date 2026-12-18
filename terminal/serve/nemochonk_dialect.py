@@ -334,6 +334,31 @@ class NemochonkDialect:
         self.state = "text" if self.state != "think" else "think"
 
 
+# ---- the names PR #10138's dialect had (so a merge of that PR keeps working): this module replaces it ----
+
+THINK_OPEN, THINK_CLOSE = THINK, THINK_END
+TOOL_CALLS_TAG, ARGS_TAG = CALLS, ARGS
+#: client reasoning words -> the template's levels (None: no [MODEL_SETTINGS] block); the same table as strata_control/nemochonk_family.REASONING_ALIASES
+EFFORT = {"none": None, "off": None, "minimal": "low", "disabled": None, "false": None, "low": "low", "medium": "high", "high": "high", "xhigh": "max", "max": "max", "maximum": "max"}
+_CODEC = None
+
+
+def render_v15_prompt(messages: list[dict], tools: list[dict] | None = None, reasoning_effort: str | None = "high") -> str:
+    """Messages -> the Tekken v15 prompt text, by the pack's own chat template (data/nemochonk-chat_template.jinja), the same text serve renders.  `reasoning_effort` low / high / max / none."""
+    global _CODEC
+    if _CODEC is None:
+        import sys
+        from pathlib import Path
+        tools_dir = str(Path(__file__).resolve().parents[1] / "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        from nemochonk_tokenizer import ChatCodec
+        _CODEC = ChatCodec((Path(__file__).resolve().parents[1] / "data" / "nemochonk-chat_template.jinja").read_text(encoding="utf-8"))
+    kw = template_kwargs({"reasoning_effort": reasoning_effort if reasoning_effort is not None else "none"})
+    text = _CODEC._tpl.render(messages=messages, tools=tools, **kw)
+    return finish_prompt(text, messages, kw)
+
+
 def translate(text: str) -> str:
     """The whole text at once (tests, the Monitor's views)."""
     return NemochonkDialect().feed(text, final=True)
