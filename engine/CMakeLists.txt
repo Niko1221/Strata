@@ -1173,6 +1173,13 @@ if((STRATA_BUILD_INKLING AND STRATA_BUILD_INKLING2) AND EXISTS "${CMAKE_CURRENT_
   add_subdirectory(src/inkling2)
 endif()
 
+# ---- strata-nemochonk: standalone NemoChonk-Nano-95B-A7B (.strata v1.2/v3.1) engine + C1..C8 + DMTP-5 ----
+# OFF in the root build until the real-GPU builds are proven; the shape builds configure engine/src/nemochonk directly.
+option(STRATA_BUILD_NEMOCHONK "Build strata-nemochonk: NemoChonk-Nano-95B-A7B (.strata v1.2/v3.1) engine + C1..C8 + DMTP-5" OFF)
+if(STRATA_BUILD_NEMOCHONK AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/nemochonk/CMakeLists.txt")
+  add_subdirectory(src/nemochonk nemochonk)
+endif()
+
 # What this configure registered, so a missing capability is a stated skip (tools/check prints this line too).
 if(STRATA_BUILD_TESTS)
   set(_strata_test_kinds "cpu")
