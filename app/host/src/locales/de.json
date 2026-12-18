@@ -3714,5 +3714,9 @@
   "s9237": "Standard-Helper-Modell",
   "s9238": "Das Modell, auf dem ein Helper startet, wenn kein Modell genannt wird. Automatisch bleibt das Modell der aktuellen Unterhaltung.",
   "s9239": "Helper",
-  "s9240": "Es laufen keine Helper."
+  "s9240": "Es laufen keine Helper.",
+  "s9241": "Benachrichtigen, wenn die Arbeit fertig ist",
+  "s9242": "Zeigt eine Desktop-Benachrichtigung, wenn eine Antwort oder Aufgabe fertig ist und Strata im Hintergrund läuft, damit Sie weggehen können.",
+  "s9243": "Strata hat die Arbeit beendet",
+  "s9244": "Öffnen Sie Strata, um das Ergebnis zu sehen."
 }

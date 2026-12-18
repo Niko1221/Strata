@@ -3714,5 +3714,9 @@
   "s9237": "Modèle par défaut des assistants",
   "s9238": "Le modèle sur lequel un assistant démarre quand aucun modèle n’est nommé. Le automatique garde le modèle de la conversation en cours.",
   "s9239": "Assistants",
-  "s9240": "Aucun assistant ne fonctionne."
+  "s9240": "Aucun assistant ne fonctionne.",
+  "s9241": "Me notifier quand le travail est terminé",
+  "s9242": "Affiche une notification de bureau quand une réponse ou une tâche est terminée et que Strata est en arrière-plan, pour pouvoir s’absenter.",
+  "s9243": "Strata a terminé le travail",
+  "s9244": "Ouvrez Strata pour voir le résultat."
 }

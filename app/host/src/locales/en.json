@@ -3714,5 +3714,9 @@
   "s9237": "Default helper model",
   "s9238": "The model a helper starts on when no model is named. Automatic keeps the model of the current chat.",
   "s9239": "Helpers",
-  "s9240": "No helpers are running."
+  "s9240": "No helpers are running.",
+  "s9241": "Notify me when work finishes",
+  "s9242": "Shows a desktop notification when an answer or task is finished and Strata is in the background, so you can step away.",
+  "s9243": "Strata finished its work",
+  "s9244": "Open Strata to see the result."
 }

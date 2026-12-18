@@ -3714,5 +3714,9 @@
   "s9237": "Modelo predeterminado de ayudantes",
   "s9238": "El modelo en el que empieza un ayudante cuando no se nombra ninguno. Lo automático mantiene el modelo de la conversación actual.",
   "s9239": "Ayudantes",
-  "s9240": "No hay ayudantes en ejecución."
+  "s9240": "No hay ayudantes en ejecución.",
+  "s9241": "Avísame cuando el trabajo termine",
+  "s9242": "Muestra una notificación de escritorio cuando una respuesta o tarea termina y Strata está en segundo plano, para poder ausentarse.",
+  "s9243": "Strata terminó el trabajo",
+  "s9244": "Abre Strata para ver el resultado."
 }
