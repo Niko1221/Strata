@@ -4,7 +4,7 @@
 // request is a 400.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { announcedContext, effectiveContext, announcedContextNote } from '../server/announced-context.mjs';
+import { announcedContext, effectiveContext, announcedContextNote, modelContextMax } from '../server/announced-context.mjs';
 import { nativeFixture, finishJob } from './helpers/native-fixture.mjs';
 import { compactionThreshold, localOutputBudget } from '../server/agent/profile.mjs';
 
@@ -32,6 +32,20 @@ test('the note says both numbers only when the server serves less', () => {
   assert.equal(announcedContextNote(32768, 32768), '');
   assert.equal(announcedContextNote(32768, 65536), '');
   assert.equal(announcedContextNote(32768, 0), '');
+});
+
+test('a provider row context is read from the fields servers actually send', () => {
+  assert.equal(modelContextMax({ id: 'qwen4-35b-a3b', meta: { n_ctx: 1048576 } }), 1048576);
+  assert.equal(modelContextMax({ context_length: 32768, meta: { n_ctx: 1048576 } }), 32768, 'an explicit context_length wins over meta');
+  assert.equal(modelContextMax({ limit: { context: 8192 } }), 8192);
+  assert.equal(modelContextMax({}), null);
+  assert.equal(modelContextMax(null), null);
+  assert.equal(modelContextMax({ max_model_len: 111, max_context_length: 222 }), 111, 'max_model_len wins over max_context_length (announcedContext order)');
+  assert.equal(modelContextMax({ contextMax: 333, context_length: 444 }), 333, 'an explicitly saved contextMax wins');
+  assert.equal(modelContextMax({ context_length: 0, meta: { n_ctx: 555 } }), 555, 'zero falls through to the next field');
+  assert.equal(modelContextMax({ context_length: true, meta: { n_ctx: 2048 } }), 2048, 'booleans are not numbers');
+  assert.equal(modelContextMax({ context_length: '4096' }), 4096, 'numeric strings are accepted');
+  assert.equal(modelContextMax({ context_length: [4096] }), null, 'arrays are not numbers');
 });
 
 test('a Load whose engine announces less keeps the smaller window, the asked-for one and the note', async () => {

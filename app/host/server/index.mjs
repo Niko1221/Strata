@@ -730,7 +730,7 @@ async function runRemoteTurn({ selection, message, history, images = [], thinkin
     const result = await modelProviders.stream({ selection, message: withSkills(skillState, message, workspaceId), history: historyWithSkills(skillState, history, workspaceId), images, thinking, signal: requestSignal, systemPrompt: ['You are Strata, a helpful assistant. Answer clearly. Do not claim to have read files or performed actions unless their results are included in the conversation.', userRules.promptBlock()].filter(Boolean).join('\n\n'), onFrame: frame => {
       if (frame.type === 'start') noteSkillUse(appliedSkills);
       if (frame.type === 'done') serving.mark(entry.id, { tokensIn: frame.tokensIn, tokensOut: frame.tokensOut, usageSource: frame.usageSource });
-      onFrame({ ...frame, requestId: entry.id, model: model.name, contextMax: model.contextMax, remoteModel: true, ...(frame.type === 'start' ? { skills: appliedSkills.map(s => s.name) } : {}) });
+      onFrame({ ...frame, requestId: entry.id, model: model.name, contextMax: frame.contextMax ?? model.contextMax, remoteModel: true, ...(frame.type === 'start' ? { skills: appliedSkills.map(s => s.name) } : {}) });
     } });
     serving.mark(entry.id,{tps:result.tps??null});
     serving.finish(entry.id, { tokensOut: result.tokensOut, durationMs: Date.now() - started });
@@ -2732,7 +2732,7 @@ async function api(req, res, path, method, url) {
                 apiKey: resolved.connection.apiKey || '',
                 modelId: resolved.model.id,
                 label: resolved.model.name || resolved.model.id,
-                contextMax: resolved.model.contextMax ?? 128000,
+                contextMax: resolved.model.contextMax ?? await modelProviders.announcedContextMax(resolved.connection, resolved.model.id).catch(() => null) ?? 0,
                 vision: resolved.model.vision !== false,
                 remoteModel: true,
               };

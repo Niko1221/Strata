@@ -8,14 +8,19 @@
  * and every request is a 400 (REL-0224, 5070: 6.5K for SQ-20 and 256 tokens for SQ-10; reproc, 3060, `--kv-offload off`).
  */
 
+/** The context one model row advertises, across the field names servers use (a saved row may carry `contextMax` explicitly), or null when it advertises none. */
+export function modelContextMax(model) {
+  for (const value of [model?.contextMax, model?.context_length, model?.max_model_len, model?.max_context_length, model?.context_window, model?.meta?.n_ctx, model?.limit?.context]) {
+    const n = typeof value === 'number' ? value : typeof value === 'string' && value.trim() !== '' ? Number(value) : NaN;
+    if (Number.isFinite(n) && n > 0) return Math.floor(n);
+  }
+  return null;
+}
+
 /** The context in a /v1/models answer (the first model's), or 0 when the answer carries none. */
 export function announcedContext(body) {
   const model = Array.isArray(body?.data) ? body.data[0] : body;
-  for (const value of [model?.context_length, model?.max_model_len, model?.max_context_length, model?.meta?.n_ctx, model?.limit?.context]) {
-    const n = Number(value);
-    if (Number.isFinite(n) && n > 0) return Math.floor(n);
-  }
-  return 0;
+  return modelContextMax(model) ?? 0;
 }
 
 /** The context the app should use: the smaller of what was asked for and what the server announces (never more than asked, never 0). */
