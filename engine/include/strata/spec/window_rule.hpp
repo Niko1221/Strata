@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <algorithm>
 
+#include "strata/execution/runtime_policy.hpp"
 namespace strata::spec {
 
 struct WindowRuleIn {
@@ -47,19 +48,14 @@ inline bool skip_draft_for_lookup(bool df2_active, int min_match, int lookup_k, 
 
 /// STRATA_DF2_LOOKUP_SKIP=N (match length in tokens; 0 = off).  `build_default`: what a build without the variable uses (Metal 8, others 0 until measured).
 inline int df2_lookup_skip_min(int build_default) {
-    static const int v = [build_default] {
-        const char* e = std::getenv("STRATA_DF2_LOOKUP_SKIP");
-        return e != nullptr && e[0] != '\0' ? std::atoi(e) : build_default;
-    }();
-    return v;
+    return execution::PolicyBinding::get().spec.lookup_skip.value_or(build_default);
 }
 
 /// STRATA_DF2_SHADOW_SKIP=N (match length in tokens for ShadowSam json/diff matches; 0 = off, >0 = source >= 3
 /// [json+diff shadow], <0 = source == 3 [json shadow only] at threshold -N). Default 8 so transformed shadow copies
 /// skip the redundant DFlash2 draft without removing DFlash2's veto on raw code edits (last_source == 1).
 inline int df2_shadow_skip_min(int build_default) {
-    const char* e = std::getenv("STRATA_DF2_SHADOW_SKIP");
-    return e != nullptr && e[0] != '\0' ? std::atoi(e) : build_default;
+    return execution::PolicyBinding::get().spec.shadow_skip.value_or(build_default);
 }
 
 inline bool skip_draft_for_shadow_lookup(bool df2_active, int global_min_match, int shadow_min_match,
@@ -86,8 +82,7 @@ inline float parse_mtp_tau(const char* e) {
 /// Stops further draft steps once prod_{i<=j} p_i < x, keeping all already-computed drafts
 /// (minimum 1 draft verified when cap >= 2 and dprob[0] > 0).
 inline float mtp_conf_tau_env() {
-    static const float v = parse_mtp_tau(std::getenv("STRATA_MTP_CONF_TAU"));
-    return v;
+    return execution::PolicyBinding::get().spec.confidence;
 }
 
 /// STRATA_MTP_STOCH_TAU=x (opt-in, default 0 = off): cumulative p_top1 threshold for stochastic
@@ -95,8 +90,7 @@ inline float mtp_conf_tau_env() {
 /// Stopping further draft steps on prod_{i<=j} p_top1(i) < x depends only on q_j, not the drawn
 /// token d_j, preserving the exact target distribution.
 inline float mtp_stoch_tau_env() {
-    static const float v = parse_mtp_tau(std::getenv("STRATA_MTP_STOCH_TAU"));
-    return v;
+    return execution::PolicyBinding::get().spec.stochastic;
 }
 
 /// Per-thread active cumulative tau published by MtpDrafter::draft() on the most recent round

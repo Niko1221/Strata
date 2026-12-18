@@ -9,6 +9,7 @@
 //
 // Requires the native weights (`--native`): every quantized projection must carry its GGUF blocks.
 #pragma once
+#include "strata/execution/runtime_policy.hpp"
 
 #include <array>
 
@@ -59,6 +60,10 @@ void warm_gemm_libraries(int device);
 
 
 class Prefill {
+    operations::PrefillOp prefill_policy_{};
+    operations::PrefillSchedule schedule_{};
+    operations::PreparedPrefill prepared_;
+    operations::SelectorOp selector_op_{};
 public:
     /// E-9: the draft layer's K/V for prompt cells [cell0, cell0 + n) from their final residual rows `R_rows`
     /// (device) and `next_tokens` (host: the token at cell+1), in batches through this path's GEMMs and its idle
@@ -69,6 +74,12 @@ public:
     bool draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
                   std::string& err, const char** why = nullptr);
     Prefill();
+    explicit Prefill(const execution::RuntimePolicy& policy) : Prefill() {
+        prefill_policy_ = policy.prefill;
+        schedule_ = policy.schedule;
+        prepared_ = policy.prepared;
+        selector_op_ = policy.selector;
+    }
     ~Prefill();
     Prefill(const Prefill&) = delete;
     Prefill& operator=(const Prefill&) = delete;
@@ -93,6 +104,8 @@ public:
     /// `tail` (>= 0, a fused layout only): the MMQ rows, in tokens, the layout holds for a chunk below the stream floor
     /// (loan_rules.hpp: a lent layout is sized for its segment's own short last chunk, not for floor - 1); -1: floor - 1.
     bool relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err, int64_t tail = -1);
+    // On the owning device, after graph capture and before lending any expert slots.
+    uint64_t prepare_residency(int64_t chunk, execution::ExecutionBudget budget);
     int64_t chunk() const;
 #ifdef STRATA_RTX30_CUDA
     int64_t chunk_max() const;

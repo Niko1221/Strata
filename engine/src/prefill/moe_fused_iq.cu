@@ -20,6 +20,8 @@
 // ldmatrix.  The products are mma.sync m16n8k32 (m16n8k16 for the formats with a scale per 16 values); the epilogues
 // (SwiGLU, H to int8 per 32 features; down into the per-slot rows) are moe_fused.cu's.
 #include "strata/prefill/moe_fused_iq.hpp"
+#include "../backends/cuda/schedule_scope.hpp"
+#include "strata/core/dispatch_stats.hpp"
 #include "strata/prefill/moe_mmq.hpp"
 #include "strata/prefill/nvfp4_prefill_mode.hpp"
 #include "strata/prefill/pf_fused_override.hpp"
@@ -1251,6 +1253,18 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
 }
 
 #if !defined(__HIPCC__)
+
+
+template<int WT, bool GU, int Choice=2, int WW=2, int NT=Choice==4 ? 256 : 512, bool F16=false>
+__global__ void __launch_bounds__(NT, (Choice==1 || Choice==4) ? 2 : 1)
+whole_stage_kernel(const Batch b,const NativeGeom geo,const Tables tb,const uint8_t* __restrict__ act,
+         const int32_t* __restrict__ src,uint8_t* __restrict__ out,float* __restrict__ dm) {
+    constexpr bool DM16=false, direct=Choice==1 || Choice==4;
+    constexpr bool whole5=Choice==2 && WT==T_Q5_K, whole6=Choice==2 && WT==T_Q6_K;
+    constexpr bool whole=whole5||whole6;
+    constexpr int local_ld=whole6?64:WLD;
+#include "whole_stage.inc"
+}
 template <int WT, int WW>
 __global__ void __launch_bounds__(THREADS, 1)
 native_kernel_dm16(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act,
@@ -3711,6 +3725,33 @@ void launch(int ww, unsigned grid, const Batch& b, const NativeGeom& g, const Ta
             if (ww == 4) native_kernel_dm16<T, 4><<<grid, THREADS, smem_bytes(T, 4, host_astages(), THREADS, false, GU), s>>>(b, g, tb, a, src, o, dm);
             else native_kernel_dm16<T, 2><<<grid, THREADS, smem_bytes(T, 2, host_astages(), THREADS, false, GU), s>>>(b, g, tb, a, src, o, dm);
             return;
+        }
+    }
+#endif
+#if !defined(__HIPCC__)
+    if constexpr (GU ? (T == T_Q4_K || T == T_Q5_K) : (T == T_Q5_K || T == T_Q6_K)) {
+        if (ww == 2) {
+            // place_kernel has finished using fill. No consumer reads it after placement.
+            ck(cudaMemsetAsync(tb.fill,0,sizeof(int),s),"reset prompt expert queue");
+            strata::dispatch::Stats::get().note(GU ? "routed_queue_gu" : "routed_queue_down");
+            if constexpr (T == T_Q5_K || (!GU && T == T_Q6_K)) {
+                if (cuda_provider::active_schedule.routed_whole_stage && grid==170) {
+                    constexpr int bytes = T == T_Q6_K
+                      ? 2*128*(64+16)+128*(2*80+4)+2*128*224
+                      : 2*128*96+128*(3*80+4)+2*128*176;
+                    static_assert(bytes<=101376 && 18432<=2*128*(64+16));
+                    static thread_local const bool enabled=[] {
+                        auto e=cudaFuncSetAttribute(whole_stage_kernel<T,GU>,cudaFuncAttributeMaxDynamicSharedMemorySize,bytes);
+                        if(e!=cudaSuccess)cudaGetLastError();
+                        return e==cudaSuccess;
+                    }();
+                    if(enabled){
+                        whole_stage_kernel<T,GU><<<grid,THREADS,bytes,s>>>(b,g,tb,a,src,o,dm);
+                        strata::dispatch::Stats::get().note(GU ? "routed_whole_stage_gu" : "routed_whole_stage_down");
+                        return;
+                    }
+                }
+            }
         }
     }
 #endif

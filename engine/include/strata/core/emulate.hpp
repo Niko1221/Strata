@@ -56,12 +56,12 @@ inline const char* volta_forever_version() {
 inline bool volta_forever_active() { return volta_forever_version()[0] != '\0'; }
 
 /// the emulated compute capability as 10 * major + minor, or 0 (off)
+inline int parse_emulated_cc(const char* value) {
+    const int v = value ? std::atoi(value) : 0;
+    return v == 60 || v == 61 || v == 70 || (v >= 75 && v < 120) || v == 121 ? v : 0;
+}
 inline int emulated_cc() {
-    static const int cc = [] {
-        const char* e = std::getenv("STRATA_EMULATE_CC");
-        const int v = e ? std::atoi(e) : 0;
-        return v == 60 || v == 61 || v == 70 || (v >= 75 && v < 120) || v == 121 ? v : 0;
-    }();
+    static const int cc = parse_emulated_cc(std::getenv("STRATA_EMULATE_CC"));
     return cc;
 }
 /// Effective compute capability (10 * major + minor).  STRATA_EMULATE_CC wins; otherwise under
