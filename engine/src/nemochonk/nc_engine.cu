@@ -32,6 +32,17 @@ static inline bool nc_tc_ok(int sm) {
 #endif
 }
 
+// On HIP the grouped MXFP4 WMMA TC kernels are compiled out, but the generic grouped kernels run
+// groups of up to 8 tokens. That is enough to stream cold host-RAM MXFP4 experts over PCIe during
+// prefill (STRATA_PCIE_COLD_PREFILL=1); the K-quant grouped path stays CUDA-only.
+static inline bool nc_hip_generic_cold_ok(bool is_kquant) {
+#if defined(STRATA_USE_HIP)
+    return !is_kquant;
+#else
+    (void)is_kquant; return false;
+#endif
+}
+
 
 #define NC_CUDA_CHECK(call)                                                     \
     do {                                                                        \
@@ -2588,7 +2599,8 @@ struct NcEngine::Impl {
             int tok_off = 0, grp_cnt = 0;
             int p_tok_off = 0, p_grp_cnt = 0;
             const bool use_pcie_cold =
-                (T >= g.cold_stage_min_t) && g.cold_stage_slots > 0 && nc_tc_ok(g.sm_version) &&
+                (T >= g.cold_stage_min_t) && g.cold_stage_slots > 0 &&
+                (nc_tc_ok(g.sm_version) || nc_hip_generic_cold_ok(m.is_kquant)) &&
                 !m.pinned_mxfp4_no_host && !m.slices.empty() &&
                 (m.slices[0].fmt == ExpertFmt::MXFP4 || m.slices[0].fmt == ExpertFmt::KQUANT);
             for (int e = 0; e < E; ++e) {
@@ -2861,7 +2873,7 @@ struct NcEngine::Impl {
         // Stream cold host-RAM experts over PCIe into ping-pong GPU staging and run on WMMA TC (overlaps with Peer GPU!)
         if (!plan.cold_pcie.empty()) {
             const bool mxfp4_tc_shape = (!m.is_kquant && (L & 31) == 0 && (I & 31) == 0);
-            const size_t max_cg = m.is_kquant ? ((L > 1024) ? 4u : 8u) : (mxfp4_tc_shape ? 64u : 8u);
+            const size_t max_cg = m.is_kquant ? ((L > 1024) ? 4u : 8u) : ((mxfp4_tc_shape && nc_tc_ok(g.sm_version)) ? 64u : 8u);
             const int n_total = (int)plan.cold_pcie.size();
             for (int base = 0; base < n_total; base += g.cold_stage_slots) {
                 const int buf = g.cold_stage_cur;
@@ -2921,7 +2933,7 @@ struct NcEngine::Impl {
                     nc_mxfp4_experts_gpu_grouped(
                         g.d_latent_in, g.d_cold_groups[buf], c_grps,
                         g.d_cold_tok[buf], g.d_cold_wt[buf], g.d_moe_inter, g.d_latent_accum,
-                        L, I, cfg.clamp_scale, g.stream, mxfp4_tc_shape);
+                        L, I, cfg.clamp_scale, g.stream, mxfp4_tc_shape && nc_tc_ok(g.sm_version));
                 }
                 cudaEventRecord(g.ev_cold_compute[buf], g.stream);
             }
@@ -3836,7 +3848,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         const int pcie_cold_mode = pcie_cold_env ? std::atoi(pcie_cold_env) : -1; // -1=auto, 0=off, 1=force
         bool enable_cold_stage = false;
         int cold_min_t = 32;
-        if (Tmax >= 32 && nc_tc_ok(g.sm_version) && impl_->max_eb_total > 0 && !impl_->blocks.empty()) {
+        if (Tmax >= 32 && (nc_tc_ok(g.sm_version) || nc_hip_generic_cold_ok(false)) && impl_->max_eb_total > 0 && !impl_->blocks.empty()) {
             if (pcie_cold_mode > 0) {
                 enable_cold_stage = true;
                 cold_min_t = 32;
