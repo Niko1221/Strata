@@ -17,6 +17,7 @@ anything reaching for the internet fails loudly. It then checks, through the bun
     fetch.request(...)            bin/strata-fetch must ask this computer for a file's length, under the network rule (setup's and the updater's small requests)
     strata-prepare qwen4-trunk    bin/strata-prepare must write the trunk view of a tiny qwen4exp file (setup's preparation of the Qwen4 GGUF builds)
     strata-prepare iq-pack        bin/strata-prepare must write the pack of a tiny model: its index, expert table and tokenizer (setup's step 6)
+    strata-prepare tokenizer --hf bin/strata-prepare must write a pack's tokenizer from Hugging Face's tokenizer files (setup's Qwen4 builds)
     strata-prepare mtp-pack       bin/strata-prepare must pack the fetched tensors of a tiny draft layer and write its runtime (setup's MTP step)
     strata-prepare pack-index     bin/strata-prepare must write the index of a one-tensor canonical pack (setup's step 6 on the canonical route)
     strata-prepare qwen4-pack-fix bin/strata-prepare must write the expert table of a tiny .strata (setup's preparation of the Qwen4 .strata tiers)
@@ -251,6 +252,16 @@ def main() -> int:
         r = run([str(prepare), "iq-pack", "--gguf", str(model), "--out", str(pack)], env, root) if r["rc"] == 0 else r
         check("bin/strata-prepare writes a pack", r["rc"] == 0 and "tokenizer/: vocab 3, merges 1" in r["stdout"]
               and (pack / "native_experts.txt").is_file() and (pack / "tokenizer" / "vocab.json").is_file(),
+              rc=r["rc"], output=r["stdout"].strip()[-300:], stderr=r["stderr"].strip()[-300:])
+        hf = sandbox / "tiny-tokenizer-hf"
+        hf.mkdir()
+        (hf / "tokenizer.json").write_text(json.dumps({"added_tokens": [{"id": 3, "content": "<|im_end|>", "special": True}],
+                                                      "model": {"type": "BPE", "vocab": {"a": 0, "b": 1, "ab": 2}, "merges": ["a b"]}}), encoding="utf-8")
+        (hf / "tokenizer_config.json").write_text(json.dumps({"eos_token": "<|im_end|>"}), encoding="utf-8")
+        r = run([str(prepare), "tokenizer", "--hf", str(hf), "--pre", "qwen35", "--out", str(sandbox / "tiny-hf-pack")], env, root)
+        check("bin/strata-prepare writes a tokenizer from Hugging Face's files", r["rc"] == 0
+              and "tokenizer/: vocab 4, merges 1, pre qwen35, specials {'tokenizer.ggml.eos_token_id': 3}" in r["stdout"]
+              and (sandbox / "tiny-hf-pack" / "tokenizer" / "merges.txt").read_text(encoding="utf-8") == "a b",
               rc=r["rc"], output=r["stdout"].strip()[-300:], stderr=r["stderr"].strip()[-300:])
 
         # the fetched tensors of a draft layer (two experts and a norm, raw BF16): its GGUF with Q8_0 experts, then its runtime

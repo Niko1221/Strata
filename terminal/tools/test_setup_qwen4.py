@@ -490,18 +490,19 @@ class Install(unittest.TestCase):
 
 
 class TokenizerFiles(unittest.TestCase):
-    """qwen4_tokenizer_dir: the four Hugging Face tokenizer files, pinned by size and SHA-256, converted by strata_tokenizer.extract_hf (pre qwen35) into <packs>/<tag>/tokenizer."""
+    """qwen4_tokenizer_dir: the four Hugging Face tokenizer files, pinned by size and SHA-256, converted by bin/strata-prepare tokenizer --hf (pre qwen35) into <packs>/<tag>/tokenizer."""
     CONTENT = {n: (n + " of the test").encode() * 3 for n in qwen4_family.TOKENIZER_FILES}
     PINS = {n: (len(b), hashlib.sha256(b).hexdigest()) for n, b in CONTENT.items()}
 
     def fake_convert(self, calls):
-        def convert(raw, out_dir, pre="gpt-4o", special_ids=None):
-            calls.append((Path(raw), Path(out_dir), pre))
-            tok = Path(out_dir) / "tokenizer"
+        def convert(cmd, *args, **kw):
+            argv = [str(c) for c in cmd]
+            self.assertEqual((Path(argv[0]), argv[1:3], argv[4], argv[6]), (setup.native_helpers.program("prepare"), ["tokenizer", "--hf"], "--pre", "--out"))
+            calls.append((Path(argv[3]), Path(argv[7]), argv[5]))
+            tok = Path(argv[7]) / "tokenizer"
             tok.mkdir(parents=True, exist_ok=True)
             (tok / "vocab.json").write_text("{}", encoding="utf-8")
             (tok / "chat_template.jinja").write_text("t", encoding="utf-8")
-            return {}
         return convert
 
     def run_tok(self, d: Path, *, beside=True, source=None, own=False, only=None):
@@ -517,9 +518,8 @@ class TokenizerFiles(unittest.TestCase):
             downloaded.append(url)
             Path(dst).parent.mkdir(parents=True, exist_ok=True)
             Path(dst).write_bytes(self.CONTENT[Path(dst).name])
-        import strata_tokenizer
         env = {qwen4_family.SOURCE_ENV: source} if source else {}
-        with mock.patch.object(qwen4_family, "TOKENIZER_FILES", self.PINS), mock.patch.object(strata_tokenizer, "extract_hf", self.fake_convert(calls)), \
+        with mock.patch.object(qwen4_family, "TOKENIZER_FILES", self.PINS), mock.patch.object(setup, "run", self.fake_convert(calls)), \
                 mock.patch.object(setup, "download", fake_download), mock.patch.object(setup, "warn"), mock.patch.object(setup, "say"), qwen4_switch(False), mock.patch.dict(os.environ, env):
             if source:
                 os.environ[qwen4_family.SOURCE_ENV] = source

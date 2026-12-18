@@ -588,36 +588,6 @@ class PromptEncoder:
             self.entries = [e for e in self.entries if e[2] != ids]
 
 
-# ------------------------------------------------------------------ the pack's tokenizer/ directory (of a GGUF: bin/strata-prepare tokenizer)
-def extract_hf(model_dir, out_dir, pre: str = "gpt-4o", special_ids: dict[str, int] | None = None) -> dict:
-    """extract() for a model shipped as official HF files (tokenizer.json + chat_template.jinja), no GGUF."""
-    out = pathlib.Path(out_dir) / "tokenizer"
-    out.mkdir(parents=True, exist_ok=True)
-    src = pathlib.Path(model_dir)
-    tk = Tokenizer.from_hf(src / "tokenizer.json", pre, special_ids or {})
-    is_o200k = pre_tokenizer_kind(pre) == "o200k"
-    cfg = {
-        "model": "gpt2",
-        "pre": tk.pre,
-        "vocab_size": len(tk.tokens),
-        "n_merges": len(tk.ranks),
-        "special_ids": tk.special_ids,
-        "add_bos_token": False,
-        "ignore_merges": bool(getattr(tk, "ignore_merges", False)),
-        "pre_pattern": O200K_PATTERN if is_o200k else QWEN35_PATTERN,
-        "pre_pattern_source": "%s/tokenizer.json pre_tokenizer" % src.name,
-    }
-    (out / "vocab.json").write_text(json.dumps(tk.ids, ensure_ascii=False), encoding="utf-8")
-    (out / "merges.txt").write_text("\n".join("%s %s" % k for k, _ in
-                                              sorted(tk.ranks.items(), key=lambda kv: kv[1])), encoding="utf-8")
-    (out / "token_type.json").write_text(json.dumps(tk.token_types), encoding="utf-8")
-    (out / "tokenizer.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=1), encoding="utf-8")
-    if (src / "chat_template.jinja").exists():
-        (out / "chat_template.jinja").write_text((src / "chat_template.jinja").read_text(encoding="utf-8"),
-                                                 encoding="utf-8", newline="\n")
-    return cfg
-
-
 def main() -> int:
     """Round-trips a corpus through the GGUF's tokenizer (the pack's tokenizer/ directory is written by bin/strata-prepare tokenizer)."""
     import argparse

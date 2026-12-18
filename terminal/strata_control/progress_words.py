@@ -91,7 +91,7 @@ def describe(step: int | None, lines: list[str], download: dict | None = None) -
         return Words("download", "Getting the model files")
     if step == 6:
         marker = _last_matching(recent, "mtp-rt --gguf", "mtp-pack --src", "mtp-fetch fetch", "mtp draft layer:", "strata-pack build", "pack-index --pack",
-                                "tokenizer --gguf", "iq-pack --gguf", "nvfp4_local_pack.py", "converting the q2_0 experts",
+                                "tokenizer --gguf", "tokenizer --hf", "iq-pack --gguf", "nvfp4_local_pack.py", "converting the q2_0 experts",
                                 "writing the experts into one file", "of mtp tensors", "[ok] model prepared")
         low = (marker or "").lower()
         if not marker and dl_file.startswith("mtp draft"):
@@ -108,7 +108,7 @@ def describe(step: int | None, lines: list[str], download: dict | None = None) -
             return Words("pack", "Packing the model's experts for your processor (one time, a few minutes)")
         if "pack-index --pack" in low:
             return Words("pack", "Indexing the packed experts")
-        if "tokenizer --gguf" in low:
+        if "tokenizer --gguf" in low or "tokenizer --hf" in low:
             return Words("tokenizer", "Preparing the tokenizer")
         if "writing the experts into one file" in low or ("iq-pack --gguf" in low and "--experts-bin" in low):
             return Words("pack", "Packing the experts into one file for low-memory mode (one time)")

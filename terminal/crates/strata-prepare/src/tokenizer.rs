@@ -5,10 +5,12 @@ use std::sync::LazyLock;
 
 use serde::ser::{SerializeMap, Serializer};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use strata_gguf::model::{Gguf, Meta};
 use strata_helper::json::dumps;
-use strata_helper::reason;
 
+use crate::files::{failed, write_file};
+use crate::values::{quoted, repr, truthy};
 use crate::{Failure, shown};
 
 /// How text is split before the merges, by `tokenizer.ggml.pre`: `data/tokenizer_split.json`, which the Python tokenizer reads too.
@@ -86,7 +88,7 @@ struct Config<'a> {
     add_bos_token: bool,
     ignore_merges: bool,
     pre_pattern: &'a str,
-    pre_pattern_source: &'static str,
+    pre_pattern_source: &'a str,
 }
 
 fn texts(file: &Gguf, key: &str) -> Option<Vec<String>> {
@@ -116,9 +118,25 @@ fn integers(file: &Gguf, key: &str) -> Result<Option<Vec<i128>>, Failure> {
     }
 }
 
-fn write(path: &Path, text: &str) -> Result<(), Failure> {
-    fs::write(path, text)
-        .map_err(|error| Failure(format!("{}: {}", path.display(), reason(&error))))
+/// The refusal of a tokenizer whose splitting rule Strata does not have, named as `shown`.
+fn refused(shown: &str) -> Failure {
+    Failure(format!(
+        "This model splits text with a rule Strata doesn't have yet ({shown}), so it isn't loaded: running it with the wrong rule \
+         would change what it reads."
+    ))
+}
+
+/// A byte-level BPE tokenizer as a model's files give it, before its vocabulary and merges are checked.
+struct Read {
+    tokens: Vec<String>,
+    merges: Vec<String>,
+    token_types: Option<Vec<i128>>,
+    pre: String,
+    rule: &'static str,
+    special: Vec<(String, i128)>,
+    ignore_merges: bool,
+    template: Option<String>,
+    pattern_source: String,
 }
 
 /// Writes the tokenizer of `file` into `<out>/tokenizer/` (vocab.json, merges.txt, token_type.json, tokenizer.json and the chat
@@ -159,19 +177,188 @@ pub fn extract(file: &Gguf, out: &Path) -> Result<(), Failure> {
     let rule = match pre_value {
         Some(Meta::Text(_)) | None => kind(pre),
         Some(_) => None,
-    };
-    let Some(rule) = rule else {
-        return Err(Failure(format!(
-            "This model splits text with a rule Strata doesn't have yet ({}), so it isn't loaded: running it with the wrong rule \
-             would change what it reads.",
-            pre_value.map_or_else(
-                || shown(Some(&Meta::Text(pre.to_owned()))),
-                |value| shown(Some(value))
-            )
-        )));
-    };
-    let ignore_merges = SPLIT.ignore_merges.iter().any(|name| name == pre);
+    }
+    .ok_or_else(|| {
+        refused(&pre_value.map_or_else(
+            || shown(Some(&Meta::Text(pre.to_owned()))),
+            |value| shown(Some(value)),
+        ))
+    })?;
     let token_types = integers(file, "tokenizer.ggml.token_type")?;
+    let tokens = texts(file, "tokenizer.ggml.tokens")
+        .ok_or_else(|| Failure("tokenizer.ggml.tokens is not a list of strings".to_owned()))?;
+    let merges = texts(file, "tokenizer.ggml.merges")
+        .ok_or_else(|| Failure("tokenizer.ggml.merges is not a list of strings".to_owned()))?;
+    let template = match file.get("tokenizer.chat_template") {
+        Some(Meta::Text(template)) if !template.is_empty() => Some(template.clone()),
+        _ => None,
+    };
+    let o200k = rule == "o200k";
+    write_folder(
+        Read {
+            tokens,
+            merges,
+            token_types,
+            pre: pre.to_owned(),
+            rule,
+            special,
+            ignore_merges: false,
+            template,
+            pattern_source: if o200k {
+                "o200k / Inkling-2-Mini pre_tokenizer"
+            } else {
+                ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)"
+            }
+            .to_owned(),
+        },
+        out,
+    )
+}
+
+/// Writes the tokenizer of the Hugging Face folder `folder` (tokenizer.json, a BPE model; the end-of-text token that
+/// tokenizer_config.json names; chat_template.jinja) into `<out>/tokenizer/`, split by the rule `pre` names, and says what it wrote.
+pub fn extract_hf(folder: &Path, pre: &str, out: &Path) -> Result<(), Failure> {
+    let path = folder.join("tokenizer.json");
+    let text = fs::read_to_string(&path).map_err(|error| failed(&path, &error))?;
+    let data: Value = serde_json::from_str(&text)
+        .map_err(|error| Failure(format!("{}: not JSON ({error})", path.display())))?;
+    let model = data
+        .get("model")
+        .filter(|model| model.is_object())
+        .ok_or_else(|| Failure(format!("{}: no tokenizer model", path.display())))?;
+    let named = model.get("type").unwrap_or(&Value::Null);
+    if named != "BPE" {
+        return Err(Failure(format!(
+            "expected a BPE tokenizer.json, got {}",
+            repr(named)
+        )));
+    }
+    let not_an_id = |token: &str| {
+        Failure(format!(
+            "tokenizer.json gives {} no token id",
+            quoted(token)
+        ))
+    };
+    let mut ids: Map<String, Value> = model
+        .get("vocab")
+        .and_then(Value::as_object)
+        .cloned()
+        .ok_or_else(|| Failure("tokenizer.json has no vocabulary".to_owned()))?;
+    let mut types: HashMap<u64, i128> = HashMap::new();
+    for added in data
+        .get("added_tokens")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice)
+    {
+        let content = added
+            .get("content")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Failure("an added token of tokenizer.json has no text".to_owned()))?;
+        let id = added
+            .get("id")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| not_an_id(content))?;
+        ids.insert(content.to_owned(), Value::from(id));
+        types.insert(id, if truthy(added.get("special")) { 3 } else { 4 });
+    }
+    let mut slots: BTreeMap<u64, &str> = BTreeMap::new();
+    for (token, id) in &ids {
+        slots.insert(id.as_u64().ok_or_else(|| not_an_id(token))?, token);
+    }
+    let size = slots
+        .last_key_value()
+        .map(|(id, _)| id + 1)
+        .ok_or_else(|| Failure("tokenizer.json has an empty vocabulary".to_owned()))?;
+    let holes = size - slots.len() as u64;
+    if holes > 0 {
+        let first = slots
+            .keys()
+            .zip(0..)
+            .find(|(id, place)| **id != *place)
+            .map_or(slots.len() as u64, |(_, place)| place);
+        return Err(Failure(format!(
+            "tokenizer.json leaves {holes} ids without a token (first {first})"
+        )));
+    }
+    let tokens: Vec<String> = slots.values().map(|token| (*token).to_owned()).collect();
+    let merges = model
+        .get("merges")
+        .and_then(Value::as_array)
+        .ok_or_else(|| Failure("tokenizer.json has no merges".to_owned()))?
+        .iter()
+        .map(|merge| match merge {
+            Value::String(text) => Some(text.clone()),
+            Value::Array(parts) => parts
+                .iter()
+                .map(Value::as_str)
+                .collect::<Option<Vec<_>>>()
+                .map(|parts| parts.join(" ")),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| Failure("a merge of tokenizer.json is not text".to_owned()))?;
+    let mut special = Vec::new();
+    if let Some(end) = end_of_text(&folder.join("tokenizer_config.json"))
+        && let Some(id) = ids.get(&end).and_then(Value::as_u64)
+    {
+        special.push(("tokenizer.ggml.eos_token_id".to_owned(), i128::from(id)));
+    }
+    let rule = kind(pre).ok_or_else(|| refused(&quoted(pre)))?;
+    let template_path = folder.join("chat_template.jinja");
+    let template = if template_path.exists() {
+        let text =
+            fs::read_to_string(&template_path).map_err(|error| failed(&template_path, &error))?;
+        Some(text.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        None
+    };
+    write_folder(
+        Read {
+            token_types: Some(
+                (0..size)
+                    .map(|id| types.get(&id).copied().unwrap_or(1))
+                    .collect(),
+            ),
+            tokens,
+            merges,
+            pre: pre.to_owned(),
+            rule,
+            special,
+            ignore_merges: model.get("ignore_merges") == Some(&Value::Bool(true)),
+            template,
+            pattern_source: format!(
+                "{}/tokenizer.json pre_tokenizer",
+                folder.file_name().unwrap_or_default().to_string_lossy()
+            ),
+        },
+        out,
+    )
+}
+
+/// The end-of-text token tokenizer_config.json names (its `eos_token`, as text or as an added token's content); None for a file that
+/// is missing or does not say.
+fn end_of_text(path: &Path) -> Option<String> {
+    let config: Value = serde_json::from_str(&fs::read_to_string(path).ok()?).ok()?;
+    let end = config.get("eos_token")?;
+    end.get("content")
+        .unwrap_or(end)
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// Checks the vocabulary and the merges of `read`, writes its `<out>/tokenizer/` and says what it wrote.
+fn write_folder(read: Read, out: &Path) -> Result<(), Failure> {
+    let Read {
+        tokens,
+        merges,
+        token_types,
+        pre,
+        rule,
+        mut special,
+        ignore_merges,
+        template,
+        pattern_source,
+    } = read;
     if pre == "hy_v4" {
         for name in ["bos", "eos", "padding"] {
             let key = format!("tokenizer.ggml.{name}_token_id");
@@ -186,8 +373,6 @@ pub fn extract(file: &Gguf, out: &Path) -> Result<(), Failure> {
             }
         }
     }
-    let tokens = texts(file, "tokenizer.ggml.tokens")
-        .ok_or_else(|| Failure("tokenizer.ggml.tokens is not a list of strings".to_owned()))?;
     let ids: HashMap<&str, usize> = tokens
         .iter()
         .enumerate()
@@ -200,21 +385,19 @@ pub fn extract(file: &Gguf, out: &Path) -> Result<(), Failure> {
             ids.len()
         )));
     }
-    let merges = texts(file, "tokenizer.ggml.merges")
-        .ok_or_else(|| Failure("tokenizer.ggml.merges is not a list of strings".to_owned()))?;
     let mut ranks: HashMap<(usize, usize), usize> = HashMap::with_capacity(merges.len());
     for (rank, merge) in merges.iter().enumerate() {
         let parts: Vec<&str> = merge.split(' ').collect();
         let [left, right] = parts[..] else {
             return Err(Failure(format!(
                 "merge {rank} is not a pair: {}",
-                shown(Some(&Meta::Text(merge.clone())))
+                quoted(merge)
             )));
         };
         let (Some(left), Some(right)) = (ids.get(left), ids.get(right)) else {
             return Err(Failure(format!(
                 "merge {rank} names a token outside the vocabulary: {}",
-                shown(Some(&Meta::Text(merge.clone())))
+                quoted(merge)
             )));
         };
         ranks.insert((*left, *right), rank);
@@ -225,51 +408,36 @@ pub fn extract(file: &Gguf, out: &Path) -> Result<(), Failure> {
     let o200k = rule == "o200k";
     let config = Config {
         model: "gpt2",
-        pre,
+        pre: &pre,
         vocab_size: tokens.len(),
         n_merges: ranks.len(),
         special_ids: Ordered(&special),
         add_bos_token: false,
-        ignore_merges,
+        ignore_merges: ignore_merges || SPLIT.ignore_merges.contains(&pre),
         pre_pattern: if o200k {
             &SPLIT.patterns.o200k
         } else {
             &SPLIT.patterns.qwen35
         },
-        pre_pattern_source: if o200k {
-            "o200k / Inkling-2-Mini pre_tokenizer"
-        } else {
-            ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)"
-        },
+        pre_pattern_source: &pattern_source,
     };
     let folder = out.join("tokenizer");
-    fs::create_dir_all(&folder)
-        .map_err(|error| Failure(format!("{}: {}", folder.display(), reason(&error))))?;
-    write(
-        &folder.join("vocab.json"),
-        &dumps(&Vocabulary(&tokens), None, false),
-    )?;
+    fs::create_dir_all(&folder).map_err(|error| failed(&folder, &error))?;
+    let write = |name: &str, text: &str| write_file(&folder.join(name), text.as_bytes());
+    write("vocab.json", &dumps(&Vocabulary(&tokens), None, false))?;
     let lines: Vec<String> = ordered
         .iter()
         .map(|(_, (left, right))| format!("{} {}", tokens[*left], tokens[*right]))
         .collect();
-    write(&folder.join("merges.txt"), &lines.join("\n"))?;
-    write(
-        &folder.join("token_type.json"),
-        &dumps(&token_types, None, false),
-    )?;
-    write(
-        &folder.join("tokenizer.json"),
-        &dumps(&config, Some(1), false),
-    )?;
-    if let Some(Meta::Text(template)) = file.get("tokenizer.chat_template")
-        && !template.is_empty()
-    {
-        write(&folder.join("chat_template.jinja"), template)?;
+    write("merges.txt", &lines.join("\n"))?;
+    write("token_type.json", &dumps(&token_types, None, false))?;
+    write("tokenizer.json", &dumps(&config, Some(1), false))?;
+    if let Some(template) = template {
+        write("chat_template.jinja", &template)?;
     }
     let specials: Vec<String> = special
         .iter()
-        .map(|(key, id)| format!("{}: {id}", shown(Some(&Meta::Text(key.clone())))))
+        .map(|(key, id)| format!("{}: {id}", quoted(key)))
         .collect();
     println!(
         "tokenizer/: vocab {}, merges {}, pre {pre}, specials {{{}}}",
@@ -293,5 +461,97 @@ mod tests {
         assert_eq!(kind("hy_v4"), Some("deepseek3"));
         assert_eq!(kind("gpt-4o"), Some("o200k"));
         assert_eq!(kind("llama-bpe"), None);
+    }
+
+    fn hugging_face(folder: &Path, model: &Value) {
+        let data = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [
+                {"id": 4, "content": "<|im_end|>", "special": true},
+                {"id": 5, "content": "<think>", "special": false},
+            ],
+            "model": model,
+        });
+        fs::create_dir_all(folder).unwrap();
+        fs::write(folder.join("tokenizer.json"), data.to_string()).unwrap();
+    }
+
+    #[test]
+    fn a_hugging_face_folder_becomes_the_packs_tokenizer() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("tokenizer-hf");
+        let model = serde_json::json!({
+            "type": "BPE",
+            "vocab": {"a": 0, "b": 1, "ab": 2, "é": 3},
+            "merges": ["a b", ["ab", "é"], "a b"],
+            "ignore_merges": true,
+        });
+        hugging_face(&folder, &model);
+        fs::write(
+            folder.join("tokenizer_config.json"),
+            r#"{"eos_token": {"content": "<|im_end|>"}}"#,
+        )
+        .unwrap();
+        fs::write(folder.join("chat_template.jinja"), "{{ a }}\r\nb\rc").unwrap();
+        extract_hf(&folder, "qwen35", temp.path()).ok().unwrap();
+        let out = temp.path().join("tokenizer");
+        let read = |name: &str| fs::read_to_string(out.join(name)).unwrap();
+        assert_eq!(
+            read("vocab.json"),
+            r#"{"a": 0, "b": 1, "ab": 2, "é": 3, "<|im_end|>": 4, "<think>": 5}"#
+        );
+        assert_eq!(read("merges.txt"), "ab é\na b");
+        assert_eq!(read("token_type.json"), "[1, 1, 1, 1, 3, 4]");
+        assert_eq!(read("chat_template.jinja"), "{{ a }}\nb\nc");
+        let config: Value = serde_json::from_str(&read("tokenizer.json")).unwrap();
+        assert_eq!(
+            config["special_ids"],
+            serde_json::json!({"tokenizer.ggml.eos_token_id": 4})
+        );
+        assert_eq!(
+            (config["vocab_size"].as_u64(), config["n_merges"].as_u64()),
+            (Some(6), Some(2))
+        );
+        assert_eq!(config["ignore_merges"], Value::Bool(true));
+        assert_eq!(
+            config["pre_pattern_source"],
+            "tokenizer-hf/tokenizer.json pre_tokenizer"
+        );
+    }
+
+    #[test]
+    fn a_hugging_face_tokenizer_strata_cannot_read_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let refusal = |model: Value, pre: &str| {
+            let folder = temp.path().join("hf");
+            hugging_face(&folder, &model);
+            extract_hf(&folder, pre, &temp.path().join("out"))
+                .err()
+                .map(|Failure(why)| why)
+                .unwrap_or_default()
+        };
+        let model = |vocab: Value| serde_json::json!({"type": "BPE", "vocab": vocab, "merges": []});
+        assert_eq!(
+            refusal(serde_json::json!({"type": "Unigram"}), "qwen35"),
+            "expected a BPE tokenizer.json, got 'Unigram'"
+        );
+        assert_eq!(
+            refusal(model(serde_json::json!({"a": 0, "b": 2})), "qwen35"),
+            "tokenizer.json leaves 2 ids without a token (first 1)"
+        );
+        assert_eq!(
+            refusal(model(serde_json::json!({"a": 0, "b": -1})), "qwen35"),
+            "tokenizer.json gives 'b' no token id"
+        );
+        assert!(
+            refusal(
+                model(serde_json::json!({"a": 0, "b": 1, "c": 2, "d": 3})),
+                "llama-bpe"
+            )
+            .starts_with(
+                "This model splits text with a rule Strata doesn't have yet ('llama-bpe')"
+            )
+        );
+        assert!(!temp.path().join("out").exists());
     }
 }

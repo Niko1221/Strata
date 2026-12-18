@@ -1,5 +1,5 @@
 """End-to-end tests of serve/server.py driving tools/q4s_mock_engine.py (the `strata-q4-lite --serve` protocol of Qwen4-35B-A3B's .strata builds), with Qwen4's REAL chat template and a small
-byte-level tokenizer made the way setup makes the real one (strata_tokenizer.extract_hf, pre "qwen35"):
+byte-level tokenizer made the way setup makes the real one (bin/strata-prepare tokenizer --hf, pre "qwen35"):
 
 - start: the engine gets only the flags it takes (--model, --ple-gguf, --max-ctx), READY, /health, /v1/models
 - chat completions, non-streaming and SSE: the answer, the finish reason, the usage
@@ -31,6 +31,7 @@ if str(TERMINAL / "tools") not in sys.path:
     sys.path.insert(0, str(TERMINAL / "tools"))
 
 import strata_tokenizer
+from strata_control import native_helpers
 
 TEMPLATE = TERMINAL / "tests" / "data" / "qwen4" / "chat_template.jinja"
 SPECIAL = ("<|endoftext|>", "<|im_start|>", "<|im_end|>")
@@ -44,7 +45,7 @@ def _free_port() -> int:
 
 
 def small_tokenizer(out: Path):
-    """The real file's shape (a Split with the Qwen3.5 pattern, ByteLevel, special and plain added tags) on a 256-byte vocabulary, written by extract_hf like setup does."""
+    """The real file's shape (a Split with the Qwen3.5 pattern, ByteLevel, special and plain added tags) on a 256-byte vocabulary, converted by bin/strata-prepare like setup does."""
     b2u = strata_tokenizer.bytes_to_unicode()
     vocab = {b2u[b]: b for b in range(256)}
     merges = []
@@ -62,7 +63,8 @@ def small_tokenizer(out: Path):
     (raw / "tokenizer.json").write_text(json.dumps(hf), encoding="utf-8")
     (raw / "tokenizer_config.json").write_text(json.dumps({"eos_token": "<|im_end|>"}), encoding="utf-8")
     (raw / "chat_template.jinja").write_text(TEMPLATE.read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
-    strata_tokenizer.extract_hf(raw, out / "pack", pre="qwen35")
+    subprocess.run([str(native_helpers.program("prepare")), "tokenizer", "--hf", str(raw), "--pre", "qwen35", "--out", str(out / "pack")],
+                   check=True, capture_output=True)
     tok_dir = out / "pack" / "tokenizer"
     tokens = [None] * (max(a["id"] for a in added) + 1)
     for t, i in json.loads((tok_dir / "vocab.json").read_text(encoding="utf-8")).items():

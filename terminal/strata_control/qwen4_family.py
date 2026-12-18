@@ -829,7 +829,7 @@ def loop_drops_mtp(build, backend=None, loop=None, *, env: dict | None = None, c
 TOKENIZER_FILE = "tokenizer.json"
 CHAT_TEMPLATE_FILE = "chat_template.jinja"
 #: the tokenizer files, in the folder tokenizer/ of the Hugging Face repo (copied unchanged from Qwen/Qwen4-35B-A3B rev 849378c8 tokenizer-compat/, Q4-INTAKE 2026-12-04), pinned (bytes, sha256).
-#: Strata reads tokenizer.json (Tokenizer.from_hf, pre="qwen35"), tokenizer_config.json, chat_template.jinja and generation_config.json (the stop ids 248046 / 248044); tiktoken.model is reference only.
+#: Strata reads tokenizer.json (bin/strata-prepare tokenizer --hf, pre "qwen35"), tokenizer_config.json, chat_template.jinja and generation_config.json (the stop ids 248046 / 248044); tiktoken.model is reference only.
 TOKENIZER_DIR = "tokenizer"
 TOKENIZER_FILES = {
     "tokenizer.json": (13_305_274, "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"),

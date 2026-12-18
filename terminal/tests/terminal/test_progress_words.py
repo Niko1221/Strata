@@ -86,6 +86,7 @@ class StepWords(unittest.TestCase):
         self.assertEqual(prog(lines)[1:], ("Packing the model's experts for your processor (one time, a few minutes)", "pack"))
         self.assertEqual(prog(lines + ["  > /x/bin/strata-prepare pack-index --pack y"])[1], "Indexing the packed experts")
         self.assertEqual(prog(lines + ["  > /x/bin/strata-prepare tokenizer --gguf x --out y"])[1], "Preparing the tokenizer")
+        self.assertEqual(prog(lines + ["  > /x/bin/strata-prepare tokenizer --hf x --pre qwen35 --out y"])[1], "Preparing the tokenizer")
 
     def test_step_six_the_draft_layer_download_then_its_preparation(self):
         fetch = ["  [ok] model prepared: y", "  The MTP draft layer (speculative decoding, ~2x faster output) comes from the original Qwen checkpoint:",

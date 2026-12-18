@@ -293,11 +293,17 @@ enum Command {
         #[arg(short, long)]
         out: Option<PathBuf>,
     },
-    /// The tokenizer of a GGUF as `<out>/tokenizer/`, so the engine never opens the weights for it.
+    /// The tokenizer of a GGUF, or of a Hugging Face folder, as `<out>/tokenizer/`, so the engine never opens the weights for it.
     Tokenizer {
         /// The model's first shard.
-        #[arg(long)]
-        gguf: PathBuf,
+        #[arg(long, required_unless_present = "hf", conflicts_with = "hf")]
+        gguf: Option<PathBuf>,
+        /// A Hugging Face folder: tokenizer.json (a BPE model), and tokenizer_config.json and chat_template.jinja when it has them.
+        #[arg(long, requires = "pre")]
+        hf: Option<PathBuf>,
+        /// How the Hugging Face tokenizer splits text, by its `tokenizer.ggml.pre` name (qwen35, gpt-4o...).
+        #[arg(long, requires = "hf")]
+        pre: Option<String>,
         /// The pack folder.
         #[arg(long)]
         out: PathBuf,
@@ -501,10 +507,13 @@ fn main() -> ExitCode {
             (Some(out), _) => inspect::fingerprints(&out),
             (None, source) => inspect::run(&source.unwrap_or_default(), variant.as_deref()),
         },
-        Command::Tokenizer { gguf, out } => Gguf::read(&gguf)
-            .map_err(|why| Failure(format!("{}: {why}", gguf.display())))
-            .and_then(|file| tokenizer::extract(&file, &out))
-            .map(|()| 0),
+        Command::Tokenizer { gguf, hf, pre, out } => match gguf {
+            Some(gguf) => Gguf::read(&gguf)
+                .map_err(|why| Failure(format!("{}: {why}", gguf.display())))
+                .and_then(|file| tokenizer::extract(&file, &out)),
+            None => tokenizer::extract_hf(&hf.unwrap_or_default(), &pre.unwrap_or_default(), &out),
+        }
+        .map(|()| 0),
     };
     match result {
         Ok(code) => ExitCode::from(code),

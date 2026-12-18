@@ -10433,7 +10433,7 @@ def qwen4_tokenizer_find(name: str, dirs) -> Path | None:
 def qwen4_tokenizer_dir(model: Path, out: Path, engine: Path | None, folder: Path | None = None, data: Path | None = None, own: bool = False) -> Path | None:
     """The tokenizer directory serve reads, for Qwen4-35B-A3B: `out` (<data>/packs/<tag>/tokenizer: vocab.json, merges.txt, the converted tokenizer.json and chat_template.jinja), made from
     the model's four Hugging Face tokenizer files (qwen4_family.TOKENIZER_FILES: tokenizer.json, tokenizer_config.json, chat_template.jinja, generation_config.json, pinned by size and SHA-256) by
-    strata_tokenizer.extract_hf (pre "qwen35").  The four files are, in this order, 1) already converted at `out`, 2) found beside the model, in the model folder's tokenizer/ folder or in
+    bin/strata-prepare tokenizer --hf (pre "qwen35").  The four files are, in this order, 1) already converted at `out`, 2) found beside the model, in the model folder's tokenizer/ folder or in
     <packs>/tokenizer-hf, 3) downloaded from a configured source (<base>/tokenizer/<name>; never for the person's own files), 4) for the three small ones, the copies Strata ships
     (tests/data/qwen4).  tokenizer.json is the one with no copy of its own: without it this returns None and setup says the tokenizer is missing."""
     out = Path(out)
@@ -10447,10 +10447,7 @@ def qwen4_tokenizer_dir(model: Path, out: Path, engine: Path | None, folder: Pat
     for name, p in got.items():
         if p.parent != raw:
             shutil.copyfile(p, raw / name)
-    if str(ROOT / "tools") not in sys.path:                            # the Control that runs setup (packaged app) has no tools folder on its path
-        sys.path.insert(0, str(ROOT / "tools"))
-    import strata_tokenizer
-    strata_tokenizer.extract_hf(raw, out.parent, pre=qwen4_family.TOKENIZER_PRE)         # writes <out.parent>/tokenizer/
+    run(prepare_command("tokenizer", "--hf", str(raw), "--pre", qwen4_family.TOKENIZER_PRE, "--out", str(out.parent)))       # writes <out.parent>/tokenizer/
     return out if (out / "vocab.json").is_file() else None
 
 
@@ -10810,7 +10807,7 @@ def qwen4_gguf_tool(what: str, build: str | None = None, *args) -> list[str]:
 
 def prepare_command(command: str, *args) -> list[str]:
     """The argv of a command of bin/strata-prepare (terminal/crates/strata-prepare): `iq-pack` writes a model's native pack, `tokenizer` its
-    tokenizer/ folder (both what the engine reads beside the GGUF), `pack-index` the index of a canonical pack, `mtp-pack` the draft layer's GGUF
+    tokenizer/ folder (both what the engine reads beside the GGUF; `tokenizer --hf` from Hugging Face's tokenizer files), `pack-index` the index of a canonical pack, `mtp-pack` the draft layer's GGUF
     from its fetched tensors (`mtp-fetch` fetches them by range requests), `mtp-rt` and `qwen4-mtp-rt` the draft layer's runtime, `gsq-mtp-patch`
     a GSQ-RCO file's new draft layer, `inspect` what a GGUF is and whether Strata runs it (setup's --inspect)."""
     return [str(native_helpers.program("prepare")), command, *args]
