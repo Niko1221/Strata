@@ -1953,6 +1953,126 @@ static bool test_auto_cpu_threads() {
     return ok;
 }
 
+static bool test_dsa_kv_quant_parity() {
+    if (nc_kv_row_bytes(256, NcKvType::BF16) != 512 ||
+        nc_kv_row_bytes(256, NcKvType::Q8_0) != 272 ||
+        nc_kv_row_bytes(256, NcKvType::Q4_0) != 144) {
+        std::printf("[FAIL] nc_kv_row_bytes mismatch\n");
+        return false;
+    }
+
+    const int kv_len = 640;
+    const int n_heads = 16;
+    const int head_dim = 256;
+    const int topk = 256;
+
+    std::mt19937 rng(2026);
+    std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+
+    auto f32_to_bf16_u16 = [](float x) -> uint16_t {
+        uint32_t u = 0; std::memcpy(&u, &x, 4);
+        return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+    };
+    auto bf16_u16_to_f32 = [](uint16_t h) -> float {
+        uint32_t u = static_cast<uint32_t>(h) << 16;
+        float x = 0.0f; std::memcpy(&x, &u, 4); return x;
+    };
+
+    std::vector<uint16_t> h_k((size_t)kv_len * head_dim);
+    std::vector<uint16_t> h_v((size_t)kv_len * head_dim);
+    std::vector<uint16_t> h_q((size_t)n_heads * head_dim);
+    for (auto& x : h_k) x = f32_to_bf16_u16(dist(rng));
+    for (auto& x : h_v) x = f32_to_bf16_u16(dist(rng));
+    for (auto& x : h_q) x = f32_to_bf16_u16(dist(rng));
+    // Give 16 keys (even indices, present in sparse_idx) realistic alignment with the 16 Q heads
+    for (int h = 0; h < n_heads; ++h) {
+        int t_sig = ((h * 19) % (kv_len / 2)) * 2;
+        for (int d = 0; d < head_dim; ++d) {
+            float kv = bf16_u16_to_f32(h_k[(size_t)t_sig * head_dim + d]) + 0.8f * bf16_u16_to_f32(h_q[(size_t)h * head_dim + d]);
+            h_k[(size_t)t_sig * head_dim + d] = f32_to_bf16_u16(kv);
+        }
+    }
+
+    std::vector<int32_t> h_sparse(topk);
+    for (int i = 0; i < topk; ++i) h_sparse[i] = (i * 2) % kv_len;
+
+    void *d_k_in = nullptr, *d_v_in = nullptr, *d_q = nullptr, *d_sp = nullptr;
+    void *d_k_bf16 = nullptr, *d_v_bf16 = nullptr;
+    void *d_k_q8 = nullptr, *d_v_q8 = nullptr;
+    void *d_k_q4 = nullptr, *d_v_q4 = nullptr;
+    void *d_o_bf16 = nullptr, *d_o_q8 = nullptr, *d_o_q4 = nullptr;
+    void *d_split_o = nullptr, *d_split_ml = nullptr;
+
+    cudaMalloc(&d_k_in, h_k.size() * 2);
+    cudaMalloc(&d_v_in, h_v.size() * 2);
+    cudaMalloc(&d_q, h_q.size() * 2);
+    cudaMalloc(&d_sp, h_sparse.size() * sizeof(int32_t));
+    cudaMalloc(&d_k_bf16, (size_t)kv_len * nc_kv_row_bytes(head_dim, NcKvType::BF16));
+    cudaMalloc(&d_v_bf16, (size_t)kv_len * nc_kv_row_bytes(head_dim, NcKvType::BF16));
+    cudaMalloc(&d_k_q8, (size_t)kv_len * nc_kv_row_bytes(head_dim, NcKvType::Q8_0));
+    cudaMalloc(&d_v_q8, (size_t)kv_len * nc_kv_row_bytes(head_dim, NcKvType::Q8_0));
+    cudaMalloc(&d_k_q4, (size_t)kv_len * nc_kv_row_bytes(head_dim, NcKvType::Q4_0));
+    cudaMalloc(&d_v_q4, (size_t)kv_len * nc_kv_row_bytes(head_dim, NcKvType::Q4_0));
+    cudaMalloc(&d_o_bf16, h_q.size() * 2);
+    cudaMalloc(&d_o_q8, h_q.size() * 2);
+    cudaMalloc(&d_o_q4, h_q.size() * 2);
+    cudaMalloc(&d_split_o, (size_t)n_heads * 32 * head_dim * sizeof(float));
+    cudaMalloc(&d_split_ml, (size_t)n_heads * 32 * 2 * sizeof(float));
+
+    cudaMemcpy(d_k_in, h_k.data(), h_k.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_v_in, h_v.data(), h_v.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_q, h_q.data(), h_q.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_sp, h_sparse.data(), h_sparse.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+
+    // Append in two chunks (600 + 40) to exercise pos_start > 0
+    nc_kv_cache_append((const __nv_bfloat16*)d_k_in, (const __nv_bfloat16*)d_v_in, d_k_bf16, d_v_bf16, 0, 600, head_dim, 0, NcKvType::BF16);
+    nc_kv_cache_append((const __nv_bfloat16*)d_k_in + 600 * head_dim, (const __nv_bfloat16*)d_v_in + 600 * head_dim, d_k_bf16, d_v_bf16, 600, 40, head_dim, 0, NcKvType::BF16);
+
+    nc_kv_cache_append((const __nv_bfloat16*)d_k_in, (const __nv_bfloat16*)d_v_in, d_k_q8, d_v_q8, 0, 600, head_dim, 0, NcKvType::Q8_0);
+    nc_kv_cache_append((const __nv_bfloat16*)d_k_in + 600 * head_dim, (const __nv_bfloat16*)d_v_in + 600 * head_dim, d_k_q8, d_v_q8, 600, 40, head_dim, 0, NcKvType::Q8_0);
+
+    nc_kv_cache_append((const __nv_bfloat16*)d_k_in, (const __nv_bfloat16*)d_v_in, d_k_q4, d_v_q4, 0, 600, head_dim, 0, NcKvType::Q4_0);
+    nc_kv_cache_append((const __nv_bfloat16*)d_k_in + 600 * head_dim, (const __nv_bfloat16*)d_v_in + 600 * head_dim, d_k_q4, d_v_q4, 600, 40, head_dim, 0, NcKvType::Q4_0);
+
+    auto run_and_cos = [&](const int32_t* sp, double& cos_q8, double& cos_q4) {
+        nc_mqa_attention((const __nv_bfloat16*)d_q, d_k_bf16, d_v_bf16, sp, topk, (__nv_bfloat16*)d_o_bf16, (float*)d_split_o, (float*)d_split_ml, kv_len - 1, 1, n_heads, head_dim, 0, nullptr, NcKvType::BF16);
+        nc_mqa_attention((const __nv_bfloat16*)d_q, d_k_q8,   d_v_q8,   sp, topk, (__nv_bfloat16*)d_o_q8,   (float*)d_split_o, (float*)d_split_ml, kv_len - 1, 1, n_heads, head_dim, 0, nullptr, NcKvType::Q8_0);
+        nc_mqa_attention((const __nv_bfloat16*)d_q, d_k_q4,   d_v_q4,   sp, topk, (__nv_bfloat16*)d_o_q4,   (float*)d_split_o, (float*)d_split_ml, kv_len - 1, 1, n_heads, head_dim, 0, nullptr, NcKvType::Q4_0);
+        cudaDeviceSynchronize();
+
+        std::vector<uint16_t> o_b(h_q.size()), o_8(h_q.size()), o_4(h_q.size());
+        cudaMemcpy(o_b.data(), d_o_bf16, h_q.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(o_8.data(), d_o_q8,   h_q.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(o_4.data(), d_o_q4,   h_q.size() * 2, cudaMemcpyDeviceToHost);
+        auto calc_cos = [&](const std::vector<uint16_t>& a, const std::vector<uint16_t>& b) {
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            for (size_t i = 0; i < a.size(); ++i) {
+                double fa = bf16_u16_to_f32(a[i]), fb = bf16_u16_to_f32(b[i]);
+                dot += fa * fb; na += fa * fa; nb += fb * fb;
+            }
+            return dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12);
+        };
+        cos_q8 = calc_cos(o_b, o_8);
+        cos_q4 = calc_cos(o_b, o_4);
+    };
+
+    double c8_dense = 0.0, c4_dense = 0.0, c8_sp = 0.0, c4_sp = 0.0;
+    run_and_cos(nullptr, c8_dense, c4_dense);
+    run_and_cos((const int32_t*)d_sp, c8_sp, c4_sp);
+
+    cudaFree(d_k_in); cudaFree(d_v_in); cudaFree(d_q); cudaFree(d_sp);
+    cudaFree(d_k_bf16); cudaFree(d_v_bf16);
+    cudaFree(d_k_q8); cudaFree(d_v_q8);
+    cudaFree(d_k_q4); cudaFree(d_v_q4);
+    cudaFree(d_o_bf16); cudaFree(d_o_q8); cudaFree(d_o_q4);
+    cudaFree(d_split_o); cudaFree(d_split_ml);
+
+    bool pass = (c8_dense > 0.9995 && c4_dense > 0.985 && c8_sp > 0.9995 && c4_sp > 0.985);
+    std::printf("[%s] DSA KV quant parity (dense: Q8_0 cos=%.6f, Q4_0 cos=%.6f | sparse: Q8_0 cos=%.6f, Q4_0 cos=%.6f)\n",
+                pass ? "PASS/CHECK" : "FAIL", c8_dense, c4_dense, c8_sp, c4_sp);
+    return pass;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -1980,6 +2100,7 @@ int main() {
     ok &= test_mmproj_gguf();
     ok &= test_dsa_indexer_tc_parity();
     ok &= test_dense_bf16_prefill_cache();
+    ok &= test_dsa_kv_quant_parity();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

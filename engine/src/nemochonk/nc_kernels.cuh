@@ -185,9 +185,34 @@ void nc_gdp_o_norm_gated(const __nv_bfloat16* x, const __nv_bfloat16* z,
                          uint8_t* out_act_q8 = nullptr);
 
 // ---- DSA Lightning Indexer + Sparse/Full MQA Attention (NoPE, n_kv=1, d=256) ----
+enum class NcKvType : uint8_t {
+    BF16 = 0,
+    Q8_0 = 1,
+    Q4_0 = 2,
+};
+
+inline size_t nc_kv_row_bytes(int head_dim, NcKvType kv_type) {
+    switch (kv_type) {
+        case NcKvType::Q8_0: return (size_t)(head_dim / 32) * 34u;
+        case NcKvType::Q4_0: return (size_t)(head_dim / 32) * 18u;
+        case NcKvType::BF16:
+        default:             return (size_t)head_dim * sizeof(uint16_t);
+    }
+}
+
+inline const char* nc_kv_type_name(NcKvType kv_type) {
+    switch (kv_type) {
+        case NcKvType::Q8_0: return "q8_0";
+        case NcKvType::Q4_0: return "q4_0";
+        case NcKvType::BF16:
+        default:             return "bf16";
+    }
+}
+
 void nc_kv_cache_append(const __nv_bfloat16* k, const __nv_bfloat16* v,
-                        __nv_bfloat16* k_cache, __nv_bfloat16* v_cache,
-                        int pos_start, int T, int head_dim, cudaStream_t stream);
+                        void* k_cache, void* v_cache,
+                        int pos_start, int T, int head_dim, cudaStream_t stream,
+                        NcKvType kv_type = NcKvType::BF16);
 
 void nc_idx_k_cache_append(const __nv_bfloat16* k_idx, __nv_bfloat16* idx_k_cache,
                            int pos_start, int T, int idx_dim, cudaStream_t stream);
@@ -200,13 +225,14 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          bool use_tc = false);
 
 void nc_mqa_attention(const __nv_bfloat16* q,
-                      const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
+                      const void* k_cache, const void* v_cache,
                       const int32_t* sparse_idx, int topk,
                       __nv_bfloat16* out,
                       float* split_out_scratch, float* split_ml_scratch,
                       int pos_start, int T, int n_heads, int head_dim,
                       cudaStream_t stream,
-                      uint8_t* out_act_q8 = nullptr);
+                      uint8_t* out_act_q8 = nullptr,
+                      NcKvType kv_type = NcKvType::BF16);
 
 // ---- Latent Shortcut MoE Router & Native CUDA MXFP4 / K-Quant / Strata S_K Routed Experts ----
 void nc_moe_router_topk(const float* router_logits, const float* router_biases,

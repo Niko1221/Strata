@@ -216,8 +216,9 @@ struct GdpState {
 };
 
 struct DsaCache {
-    __nv_bfloat16* k_cache = nullptr;
-    __nv_bfloat16* v_cache = nullptr;
+    NcKvType kv_type = NcKvType::BF16;
+    void* k_cache = nullptr;
+    void* v_cache = nullptr;
     __nv_bfloat16* idx_k_cache = nullptr;
     NcVmmRange k_vmm;
     NcVmmRange v_vmm;
@@ -643,9 +644,9 @@ struct NcEngine::Impl {
         std::vector<uint16_t> saved_last_h;
     };
     // ---- Elastic VRAM helpers (per-GPU VMM KV <-> MoE expert borrowing) ----
-    static int64_t kv_chunks_for_tokens(int tokens, int elem_dim, uint64_t gran) {
+    static int64_t kv_chunks_for_bytes(int tokens, size_t row_bytes, uint64_t gran) {
         if (tokens <= 0 || gran == 0) return 0;
-        const uint64_t bytes = (uint64_t)tokens * (uint64_t)elem_dim * sizeof(__nv_bfloat16);
+        const uint64_t bytes = (uint64_t)tokens * (uint64_t)row_bytes;
         return (int64_t)((bytes + gran - 1) / gran);
     }
 
@@ -687,9 +688,10 @@ struct NcEngine::Impl {
     static bool map_dsa_to_tokens(GpuCtx& g, DsaCache& dc, const NcConfig& cfg, int tokens,
                                   NcStats* stats, std::string& err) {
         const uint64_t gran = dc.k_vmm.granularity();
-        const int64_t ck = kv_chunks_for_tokens(tokens, cfg.head_dim, gran);
-        const int64_t cv = kv_chunks_for_tokens(tokens, cfg.head_dim, gran);
-        const int64_t ci = kv_chunks_for_tokens(tokens, cfg.dsa_head_dim, gran);
+        const size_t kv_row_b = nc_kv_row_bytes(cfg.head_dim, dc.kv_type);
+        const int64_t ck = kv_chunks_for_bytes(tokens, kv_row_b, gran);
+        const int64_t cv = kv_chunks_for_bytes(tokens, kv_row_b, gran);
+        const int64_t ci = kv_chunks_for_bytes(tokens, (size_t)cfg.dsa_head_dim * sizeof(__nv_bfloat16), gran);
         auto take_fn = [&]() -> uint64_t {
             uint64_t h = nc_vmm_chunk_new(g.dev_id, gran);
             if (h != 0) return h;
@@ -706,9 +708,11 @@ struct NcEngine::Impl {
     }
 
     bool alloc_dsa_cache(GpuCtx& g, DsaCache& dc, const NcConfig& cfg, const NcEngineOpts& opts, std::string& err) {
+        dc.kv_type = opts.kv_type;
+        const size_t kv_row_b = nc_kv_row_bytes(cfg.head_dim, dc.kv_type);
         if (!opts.elastic) {
-            if (!(dc.k_cache     = g.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg.head_dim, err))) return false;
-            if (!(dc.v_cache     = g.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg.head_dim, err))) return false;
+            if (!(dc.k_cache     = g.dev_alloc<uint8_t>((size_t)opts.max_ctx * kv_row_b, err))) return false;
+            if (!(dc.v_cache     = g.dev_alloc<uint8_t>((size_t)opts.max_ctx * kv_row_b, err))) return false;
             if (!(dc.idx_k_cache = g.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg.dsa_head_dim, err))) return false;
             return true;
         }
@@ -716,14 +720,14 @@ struct NcEngine::Impl {
             err = "CUDA VMM (--elastic) is not supported on GPU " + std::to_string(g.dev_id);
             return false;
         }
-        if (!dc.k_vmm.reserve(g.dev_id, (uint64_t)opts.max_ctx * cfg.head_dim * 2) ||
-            !dc.v_vmm.reserve(g.dev_id, (uint64_t)opts.max_ctx * cfg.head_dim * 2) ||
+        if (!dc.k_vmm.reserve(g.dev_id, (uint64_t)opts.max_ctx * kv_row_b) ||
+            !dc.v_vmm.reserve(g.dev_id, (uint64_t)opts.max_ctx * kv_row_b) ||
             !dc.idx_vmm.reserve(g.dev_id, (uint64_t)opts.max_ctx * cfg.dsa_head_dim * 2)) {
             err = "CUDA VMM reserve failed for DSA KV cache on GPU " + std::to_string(g.dev_id);
             return false;
         }
-        dc.k_cache     = reinterpret_cast<__nv_bfloat16*>(dc.k_vmm.base());
-        dc.v_cache     = reinterpret_cast<__nv_bfloat16*>(dc.v_vmm.base());
+        dc.k_cache     = reinterpret_cast<void*>(dc.k_vmm.base());
+        dc.v_cache     = reinterpret_cast<void*>(dc.v_vmm.base());
         dc.idx_k_cache = reinterpret_cast<__nv_bfloat16*>(dc.idx_vmm.base());
         const int init_tok = std::min(opts.max_ctx, std::max(256, opts.kv_init_tokens));
         if (!map_dsa_to_tokens(g, dc, cfg, init_tok, nullptr, err)) return false;
@@ -779,16 +783,17 @@ struct NcEngine::Impl {
             std::vector<uint64_t> freed;
             for (DsaCache* dc : g.elastic_dsas) {
                 const uint64_t gran = dc->k_vmm.granularity();
-                auto shrink_one = [&](NcVmmRange& r, int elem_dim) {
-                    const int64_t keep = kv_chunks_for_tokens(init_tok, elem_dim, gran);
+                const size_t kv_row_b = nc_kv_row_bytes(cfg.head_dim, dc->kv_type);
+                auto shrink_one = [&](NcVmmRange& r, size_t row_bytes) {
+                    const int64_t keep = kv_chunks_for_bytes(init_tok, row_bytes, gran);
                     for (int64_t c = r.chunks() - 1; c >= keep; --c) {
                         uint64_t h = r.unmap(c);
                         if (h != 0) freed.push_back(h);
                     }
                 };
-                shrink_one(dc->k_vmm, cfg.head_dim);
-                shrink_one(dc->v_vmm, cfg.head_dim);
-                shrink_one(dc->idx_vmm, cfg.dsa_head_dim);
+                shrink_one(dc->k_vmm, kv_row_b);
+                shrink_one(dc->v_vmm, kv_row_b);
+                shrink_one(dc->idx_vmm, (size_t)cfg.dsa_head_dim * sizeof(__nv_bfloat16));
             }
             g.kv_mapped_tokens = init_tok;
             if (!freed.empty() && g.elastic_exp_vmm.chunks() > 0) {
@@ -1973,7 +1978,7 @@ struct NcEngine::Impl {
             nc_linear(g.cublas, x_in, d.idx_wk, g.d_idx_k, T, g.d_fp8_deq, g.stream, x_q8, g.d_act_q8, g.fp8_deq_elems);
         }
 
-        nc_kv_cache_append(p_k, p_v, c.k_cache, c.v_cache, pos_start, T, cfg.head_dim, g.stream);
+        nc_kv_cache_append(p_k, p_v, c.k_cache, c.v_cache, pos_start, T, cfg.head_dim, g.stream, c.kv_type);
         nc_layernorm_bf16(p_ik, d.idx_k_norm_w, d.idx_k_norm_b, g.d_idx_kn, T, idx_k_dim, cfg.dsa_norm_eps, g.stream);
         nc_idx_k_cache_append(g.d_idx_kn, c.idx_k_cache, pos_start, T, idx_k_dim, g.stream);
 
@@ -2004,7 +2009,7 @@ struct NcEngine::Impl {
         uint8_t* wo_q8 = (T == 1 && mqa_uses_merge && nc_qtype_is_kquant(d.wo.qtype)) ? g.d_act_q8 : nullptr;
         nc_mqa_attention(p_q, c.k_cache, c.v_cache, sparse_ptr, cfg.dsa_topk,
                          g.d_dsa_o, g.d_attn_split_o, g.d_attn_split_ml,
-                         pos_start, T, cfg.n_heads, cfg.head_dim, g.stream, wo_q8);
+                         pos_start, T, cfg.n_heads, cfg.head_dim, g.stream, wo_q8, c.kv_type);
         nc_linear(g.cublas, g.d_dsa_o, d.wo, x_out, T, g.d_fp8_deq, g.stream, wo_q8, g.d_act_q8, g.fp8_deq_elems);
     }
 
@@ -2829,6 +2834,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!parse_nc_config(opts.model_dir + "/params.json", cfg_, err)) return false;
         if (!impl_->st.open(opts.model_dir, err)) return false;
     }
+    if (opts.kv_type != NcKvType::BF16 && (cfg_.head_dim % 32) != 0) {
+        err = "Quantized KV cache (--kv q8_0/q4_0) requires head_dim % 32 == 0 (got " + std::to_string(cfg_.head_dim) + ")";
+        return false;
+    }
     if (opts.load_mtp && !opts.mtp_dir.empty()) {
         if (NcGgufDir::is_gguf_path(opts.mtp_dir)) {
             if (!impl_->mtp_gguf.open(opts.mtp_dir, err)) return false;
@@ -3060,8 +3069,9 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         } else {
             for (const auto& kv : impl_->st.tensors) model_bytes += kv.second.nbytes;
         }
+        const size_t kv_row_b = nc_kv_row_bytes(cfg_.head_dim, opts.kv_type);
         const size_t kv_est = (size_t)opts.max_ctx * (size_t)cfg_.num_dsa_layers *
-                              (size_t)(2 * cfg_.head_dim + cfg_.dsa_head_dim) * 2u;
+                              (2u * kv_row_b + (size_t)cfg_.dsa_head_dim * 2u);
         const size_t need_b = model_bytes + kv_est;
         const size_t headroom = (sum_free_b > need_b) ? (sum_free_b - need_b) : 0;
         if (headroom >= (8ULL << 30))      Tmax = 4096;
@@ -3662,11 +3672,11 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
 
     double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (!opts.quiet) {
-        std::fprintf(stderr, "[nc] Loaded in %.2fs | CPU=%d thr (mxfp4=%s, sk=%s) | FP8=%d KQ_lin=%d KQ_exp=%d SK=%d | P2P=%d | overlap=%d | promote=%d | MTP=%d | eprof=%d | chunk=%d\n",
+        std::fprintf(stderr, "[nc] Loaded in %.2fs | CPU=%d thr (mxfp4=%s, sk=%s) | FP8=%d KQ_lin=%d KQ_exp=%d SK=%d | P2P=%d | overlap=%d | promote=%d | MTP=%d | eprof=%d | kv=%s | chunk=%d\n",
                      load_s, impl_->cpu_pool->num_threads(), active_mxfp4_cpu_isa(), strata::quant::sk::active_sk_isa(),
                      impl_->fp8_linear_count, impl_->kquant_linear_count, impl_->kquant_expert_count, impl_->sk_expert_count,
                      (int)impl_->p2p_ok, (int)opts.shortcut_overlap, opts.promote_thresh, (int)impl_->mtp.loaded,
-                     (int)placement_.eprof_loaded, opts_.max_chunk);
+                     (int)placement_.eprof_loaded, nc_kv_type_name(opts.kv_type), opts_.max_chunk);
         for (int gi = 0; gi < n_gpus; ++gi) {
             const auto& g = impl_->gpus[(size_t)gi];
             std::fprintf(stderr, "[nc]   GPU %d (%s, sm_%d %s, blocks %d..%d): dense=%.2f GiB, kv+scratch=%.2f GiB, experts=%.2f GiB (%d/%d slots/MoE = %.1f%%)\n",
