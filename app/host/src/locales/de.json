@@ -3706,5 +3706,7 @@
   "s9229": "Meldet einen Helfer, der fünf Minuten lang keine Aktivität gezeigt hat, und einen, der sehr viele Token verbraucht hat.",
   "s9230": "Antwortbreite in Chats anzeigen",
   "s9231": "Zeigt eine Schaltfläche in der Chat-Symbolleiste, die die Breite einer Antwort nur für diesen Chat ändert. Ausgeschaltet gilt die Einstellung „Antwortbreite“.",
-  "s9232": "Antwortbreite: {0}. Wechseln zu {1}."
+  "s9232": "Antwortbreite: {0}. Wechseln zu {1}.",
+  "s9233": "Lesbares Arbeitsprotokoll",
+  "s9234": "Zeigt, wann jeder Schritt begann, fasst wiederholte Schritte in einer Zeile zusammen und markiert die langsamen."
 }

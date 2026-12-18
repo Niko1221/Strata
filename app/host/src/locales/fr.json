@@ -3706,5 +3706,7 @@
   "s9229": "Signale un assistant sans activité depuis cinq minutes, ainsi que celui qui a utilisé un très grand nombre de jetons.",
   "s9230": "Afficher la largeur des réponses dans les chats",
   "s9231": "Affiche un bouton dans la barre du chat qui modifie la largeur d’une réponse, pour ce chat uniquement. Désactivé, le réglage Largeur des réponses s’applique.",
-  "s9232": "Largeur des réponses : {0}. Passer à {1}."
+  "s9232": "Largeur des réponses : {0}. Passer à {1}.",
+  "s9233": "Journal de travail lisible",
+  "s9234": "Indique quand chaque étape a commencé, regroupe les étapes répétées sur une ligne et marque les plus lentes."
 }

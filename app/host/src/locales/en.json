@@ -3706,5 +3706,7 @@
   "s9229": "Notes a helper that has shown no activity for five minutes, and one that has used a very large number of tokens.",
   "s9230": "Show reply width in chats",
   "s9231": "Shows a button in the chat toolbar that changes how wide an answer is, for that chat only. Leave it off to follow the Reply width setting.",
-  "s9232": "Reply width: {0}. Switch to {1}."
+  "s9232": "Reply width: {0}. Switch to {1}.",
+  "s9233": "Readable work log",
+  "s9234": "Shows when each step began, groups repeated steps into one line and marks the slow ones."
 }

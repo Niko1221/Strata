@@ -3706,5 +3706,7 @@
   "s9229": "Avisa quando um ajudante está sem atividade há cinco minutos ou já usou um número muito grande de tokens.",
   "s9230": "Mostrar largura da resposta nos chats",
   "s9231": "Mostra um botão na barra do chat que altera a largura de uma resposta, apenas para esse chat. Desligue para seguir a definição Largura da resposta.",
-  "s9232": "Largura da resposta: {0}. Mudar para {1}."
+  "s9232": "Largura da resposta: {0}. Mudar para {1}.",
+  "s9233": "Registo de atividade legível",
+  "s9234": "Mostra quando cada passo começou, agrupa passos repetidos numa só linha e marca os mais lentos."
 }
