@@ -140,7 +140,14 @@ int main(int argc, char** argv) {
     }
     rn /= std::max<size_t>(1, nt);
     const double gib = 1024.0 * 1024.0 * 1024.0;
-    std::printf("n_tokens %zu (grid %dx%d), dim 3072\n", nt, gh, gw);
+    {
+        std::vector<int> ids, rows;
+        ncx_vision_image_tokens(gh, gw, ids, rows);
+        std::printf("n_tokens %zu (grid %dx%d), dim 3072; prompt tokens %zu ([IMG] x%zu, [IMG_BREAK] x%d, [IMG_END] x1), first row ids:", nt, gh, gw,
+                    ids.size(), nt, gh - 1);
+        for (int i = 0; i < gw + 1 && i < (int)ids.size(); ++i) std::printf(" %d", ids[(size_t)i]);
+        std::printf(" ... last %d\n", ids.empty() ? -1 : ids.back());
+    }
     std::printf("load %.0f ms; encode first %.1f ms, best of %d %.1f ms (patch+ln_pre %.1f, 30 layers %.1f, merger+adapter %.1f)\n",
                 load_ms, first, reps, best, st[0], st[1], st[2]);
     std::printf("vram %.3f GiB (%zu B), ram %.3f GiB (%zu B)\n", vis.vram_bytes() / gib, vis.vram_bytes(), vis.ram_bytes() / gib,

@@ -534,3 +534,16 @@ bool ncx_vision_pick_gpu(const std::string& mode, int dev, std::string* why) {
     }
     return g;
 }
+
+void ncx_vision_image_tokens(int grid_h, int grid_w, std::vector<int>& ids, std::vector<int>& emb_row) {
+    ids.clear();
+    emb_row.clear();
+    for (int r = 0; r < grid_h; ++r) {
+        for (int c = 0; c < grid_w; ++c) {
+            ids.push_back(10);
+            emb_row.push_back(r * grid_w + c);
+        }
+        ids.push_back(r + 1 == grid_h ? 13 : 12);
+        emb_row.push_back(-1);
+    }
+}
