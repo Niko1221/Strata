@@ -1991,7 +1991,7 @@ struct NcEngine::Impl {
                                     g.d_idx_scores,
                                     g.d_idx_topk + (size_t)t0 * cfg.dsa_topk,
                                     pos_start + t0, tc, cfg.dsa_n_heads, cfg.dsa_head_dim, cfg.dsa_topk,
-                                    g.stream, g.d_idx_topk_scratch);
+                                    g.stream, g.d_idx_topk_scratch, g.sm_version >= 80);
             }
             sparse_ptr = g.d_idx_topk;
         }
