@@ -5,6 +5,7 @@
 #include "ncx_codec.cuh"
 
 #include <cstdio>
+#include <cstdlib>
 
 namespace ncx {
 
@@ -245,9 +246,10 @@ void launch_xprep(const __nv_bfloat16* x, int M, int K, bool fwht, float* xh, cu
     k_xprep<<<dim3(K / 128, M), 128, 0, st>>>(x, K, fwht ? 1 : 0, xh);
 }
 
-template <int MT, typename OutT>
+template <int MT, int KT, typename OutT>
 __global__ void k_gemv_q8(const int8_t* __restrict__ q, const float* __restrict__ sc, const float* __restrict__ xh, int M, int N,
-                          int K, OutT* __restrict__ y) {
+                          int K_unused, OutT* __restrict__ y) {
+    constexpr int K = KT;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row = blockIdx.x * 8 + warp;
     if (row >= N) return;
@@ -256,9 +258,10 @@ __global__ void k_gemv_q8(const int8_t* __restrict__ q, const float* __restrict_
     for (int m = 0; m < MT; ++m) acc[m] = 0.f;
     const int8_t* qr = q + (size_t)row * K;
     const float* sr = sc + (size_t)row * (K >> 6);
+    #pragma unroll
     for (int c = 0; c < K; c += 512) {
         const int base = c + lane * 16;
-        const uint4 qq = *reinterpret_cast<const uint4*>(qr + base);
+        const uint4 qq = __ldcs(reinterpret_cast<const uint4*>(qr + base));
         const float e = sr[base >> 6];
         const int8_t* qb = reinterpret_cast<const int8_t*>(&qq);
         #pragma unroll
@@ -289,10 +292,21 @@ __global__ void k_gemv_q8(const int8_t* __restrict__ q, const float* __restrict_
 template <typename OutT>
 static void gemv_dispatch(const int8_t* q, const float* sc, const float* xh, int M, int N, int K, OutT* y, cudaStream_t st) {
     const dim3 grid((N + 7) / 8);
-    if (M <= 1) k_gemv_q8<1, OutT><<<grid, 256, 0, st>>>(q, sc, xh, M, N, K, y);
-    else if (M <= 2) k_gemv_q8<2, OutT><<<grid, 256, 0, st>>>(q, sc, xh, M, N, K, y);
-    else if (M <= 4) k_gemv_q8<4, OutT><<<grid, 256, 0, st>>>(q, sc, xh, M, N, K, y);
-    else k_gemv_q8<8, OutT><<<grid, 256, 0, st>>>(q, sc, xh, M, N, K, y);
+#define NCX_GEMV_MT(MTV, KTV) k_gemv_q8<MTV, KTV, OutT><<<grid, 256, 0, st>>>(q, sc, xh, M, N, K, y)
+#define NCX_GEMV_K(MTV)                                                                   \
+    switch (K) {                                                                          \
+        case 1536: NCX_GEMV_MT(MTV, 1536); break;                                         \
+        case 3072: NCX_GEMV_MT(MTV, 3072); break;                                         \
+        case 4096: NCX_GEMV_MT(MTV, 4096); break;                                         \
+        case 12288: NCX_GEMV_MT(MTV, 12288); break;                                       \
+        default: std::fprintf(stderr, "gemv: unsupported K=%d\n", K); std::abort();       \
+    }
+    if (M <= 1) { NCX_GEMV_K(1) }
+    else if (M <= 2) { NCX_GEMV_K(2) }
+    else if (M <= 4) { NCX_GEMV_K(4) }
+    else { NCX_GEMV_K(8) }
+#undef NCX_GEMV_K
+#undef NCX_GEMV_MT
 }
 void launch_gemv_q8_bf16(const int8_t* q, const float* sc, const float* xh, int M, int N, int K, __nv_bfloat16* y, cudaStream_t st) {
     gemv_dispatch<__nv_bfloat16>(q, sc, xh, M, N, K, y, st);

@@ -911,7 +911,9 @@ void Engine::reset() {
 
 void Engine::run_gdp(Layer& l, int T) {
     Gdp& g = l.gdp;
+    pmark("g_pre");
     qlin(g.w_in, d_normed, T, d_gdp_fused);
+    pmark("g_in");
     const bf16 *pq = d_gdp_q, *pk = d_gdp_k, *pv = d_gdp_v, *pg = d_gdp_gate, *pd = d_gdp_decay, *pb = d_gdp_beta;
     if (T == 1) {
         pq = d_gdp_fused;
@@ -925,13 +927,16 @@ void Engine::run_gdp(Layer& l, int T) {
     }
     nc_gdp_conv1d_silu_qkv(pq, d_gdp_qc, g.q_conv, g.conv_w, DQ, pk, d_gdp_kc, g.k_conv, g.conv_w + (size_t)DQ * 4, DK, pv, d_gdp_vc,
                            g.v_conv, g.conv_w + (size_t)(DQ + DK) * 4, DV, T, st);
+    pmark("g_conv");
     const bool use_wy = (T >= 32);
     if (!use_wy || !nc_gdp_wy_prefill(cb, d_gdp_wy, gdp_wy_bytes, d_gdp_qc, d_gdp_kc, d_gdp_vc, pd, pb, g.A_log, g.dt_bias, g.ssm,
                                       d_gdp_o, T, GDP_HEADS, -1e30f, st, false, false)) {
         nc_gdp_recurrence(d_gdp_qc, d_gdp_kc, d_gdp_vc, pd, pb, g.A_log, g.dt_bias, g.ssm, d_gdp_o, T, GDP_HEADS, GDP_QK, GDP_V, GDP_HH,
                           -1e30f, st, nullptr, false, false);
     }
+    pmark("g_rec");
     nc_gdp_o_norm_gated(d_gdp_o, pg, g.o_norm, d_gdp_onorm, T, GDP_HEADS, GDP_V, EPS, st);
+    pmark("g_onorm");
     qlin(g.wo, d_gdp_onorm, T, d_mixer);
 }
 
