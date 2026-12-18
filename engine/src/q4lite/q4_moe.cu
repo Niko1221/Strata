@@ -9,6 +9,9 @@
 #include "q4_prefill_bw.hpp"
 #include "q4_rdna23.hpp"
 #include "strata/core/q4_arch_switch.hpp"
+#ifdef STRATA_RTX30_CUDA
+#include "strata/core/rtx30_q4.hpp"
+#endif  // STRATA_RTX30_CUDA
 #include "q4_monomoe_swapab.cuh"
 
 #include <cuda_fp16.h>
@@ -1885,6 +1888,13 @@ struct DenseWs {
     GroupWork g;   // only the pre-split activation buffers are used
     float* part = nullptr;
     size_t part_cap = 0;
+#ifdef STRATA_RTX30_CUDA
+    const float* last_x = nullptr;
+    int last_N = 0;
+    int last_K = 0;
+    int last_i8 = -1;
+    int last_mode = -1;
+#endif  // STRATA_RTX30_CUDA
 };
 std::mutex g_dw_mu;
 std::map<cudaStream_t, DenseWs>& dense_map() {
@@ -1930,7 +1940,11 @@ __global__ void k_sum_z(const float* __restrict__ part, int nz, size_t zstride, 
 #include "q4_moe_i8_dense.inc"   // dense8_ns: the int8 tensor-core dense GEMM launchers
 }  // namespace
 
+#ifdef STRATA_RTX30_CUDA
+static bool dense_gemm_cuda_impl(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s, bool reuse_split) {
+#else  // not STRATA_RTX30_CUDA: the base text
 bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
+#endif  // STRATA_RTX30_CUDA
     if ((!W && !(code == 8 && qp && ep)) || (K & 255) || N < 1 || rows < 1) return false;
     {
         int dv = 0;
@@ -1964,9 +1978,34 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
     //   1) Optional cublasLt FP8 E4M3 Tensor-Core GEMM for large dense trunk matrices (rows>=512, N>=128, K>=512)
     //   2) 2-stage 16B cp.async INT8 m16n8k32 directly reusing resident packed S8_K (qp, ep) with 0x4B400000 fast I2F
     if (bw::cublaslt_on(dev) && (code == 8 || code == 6) && (N >= 512 && rows >= 256 && K >= 256)) {
-        if (bw_dense_gemm_cublaslt_fp8(W, code, qp, ep, rows, K, x, N, out, out_stride, dev, s)) return true;
+#ifdef STRATA_RTX30_CUDA
+        if (bw_dense_gemm_cublaslt_fp8(W, code, qp, ep, rows, K, x, N, out, out_stride, dev, s)) {
+            ws->last_x = nullptr;
+            return true;
+        }
     }
+    const bool rtx30_on = strata::core::rtx30_q4_active(dev);
+    const bool can_reuse = reuse_split && rtx30_on &&
+                           ws->last_x == x && ws->last_N == N && ws->last_K == K &&
+                           ws->last_i8 == i8 && ws->last_mode == mode;
+    if (!can_reuse) {
+        if (i8 ? !tc8_split(ws->g, x, static_cast<size_t>(N), K, i8, s) : !tc_split(ws->g, x, static_cast<size_t>(N), K, mode, s)) {
+            ws->last_x = nullptr;
+            return false;
+        }
+        ws->last_x = x;
+        ws->last_N = N;
+        ws->last_K = K;
+        ws->last_i8 = i8;
+        ws->last_mode = mode;
+#else  // not STRATA_RTX30_CUDA: the base text
+        if (bw_dense_gemm_cublaslt_fp8(W, code, qp, ep, rows, K, x, N, out, out_stride, dev, s)) return true;
+#endif  // STRATA_RTX30_CUDA
+    }
+#ifdef STRATA_RTX30_CUDA
+#else  // not STRATA_RTX30_CUDA: the base text
     if (i8 ? !tc8_split(ws->g, x, static_cast<size_t>(N), K, i8, s) : !tc_split(ws->g, x, static_cast<size_t>(N), K, mode, s)) return false;
+#endif  // STRATA_RTX30_CUDA
     if (i8 && bw::pf_i8_bw_on(dev) && code == 8 && qp && ep && N >= 16) {
         if (bw_dense_gemm_qp(qp, ep, rows, K, N, i8, reinterpret_cast<const int8_t*>(ws->g.xh),
                              reinterpret_cast<const int8_t*>(ws->g.xl), ws->g.xs, out, out_stride, dev, s)) {
@@ -2018,7 +2057,11 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
         zstride = static_cast<size_t>(N) * rows;
     }
     static const bool pack_p = strata::core::q4_arch_flag("STRATA_Q4_PACK_S8");
+#ifdef STRATA_RTX30_CUDA
+    if (code == 8 && qp && ep && (!W || pack_p || rtx30_on)) {
+#else  // not STRATA_RTX30_CUDA: the base text
     if (code == 8 && qp && ep && (!W || pack_p)) {
+#endif  // STRATA_RTX30_CUDA
         if (i8) dense8_ns_p(i8, tn, qp, ep, rows, K, N, ws->g, dst, stride, zstride, nz, s);
         else dense_mode_p(mode, tn, qp, ep, rows, K, N, ws->g, dst, stride, zstride, nz, s);
     } else if (i8) {
@@ -2037,8 +2080,17 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
     if (nz > 1) k_sum_z<<<static_cast<unsigned>((static_cast<size_t>(N) * rows + 255) / 256), 256, 0, s>>>(ws->part, nz, zstride, N, rows, out, out_stride);
     return true;
 }
+#ifdef STRATA_RTX30_CUDA
+bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
+    return dense_gemm_cuda_impl(W, code, rows, K, qp, ep, x, N, out, out_stride, s, /*reuse_split=*/false);
+}
+#endif  // STRATA_RTX30_CUDA
 bool dense_gemm_reuse(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
+#ifdef STRATA_RTX30_CUDA
+    return dense_gemm_cuda_impl(W, code, rows, K, qp, ep, x, N, out, out_stride, s, /*reuse_split=*/true);
+#else  // not STRATA_RTX30_CUDA: the base text
     return dense_gemm(W, code, rows, K, qp, ep, x, N, out, out_stride, s);
+#endif  // STRATA_RTX30_CUDA
 }
 bool dense_gemm_fwht(const uint8_t*, int, int, int, const int8_t*, const float*, const float*, int, float*, int, cudaStream_t) { return false; }
 bool dense_gemm_fwht_h16(const uint8_t*, int, int, int, const uint16_t*, int, float*, int, cudaStream_t) { return false; }

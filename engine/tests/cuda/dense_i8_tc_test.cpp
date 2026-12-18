@@ -261,6 +261,19 @@ void test_decode_type(int ggml_type, const char* name, int n_in, int n_out, bool
     ck(cudaFree(d_ref), "f"); ck(cudaFree(d_got), "f");
 }
 
+// Independent explicit format dequantization -> FP16 cuBLAS reference (NEVER calls Gemm::native,
+// preventing self-comparison once Gemm::native dispatches dense_i8_tc_prefill).
+void run_independent_prefill_ref(strata::prefill::Gemm& gemm, int ggml_type, const void* d_w,
+                                 const uint16_t* d_x, float* d_y, int64_t T, int64_t N, int64_t K,
+                                 int64_t ldy, float beta, cudaStream_t s) {
+    if (ggml_type == 10 || ggml_type == 11 || ggml_type == 18 || ggml_type == 21) {
+        strata::kernels::iq_dequant_f16(ggml_type, d_w, N * K, gemm.scratch(), s);
+    } else {
+        strata::kernels::dequant_f16(ggml_type, d_w, 0, N, K, gemm.scratch(), s);
+    }
+    gemm.f16(d_x, gemm.scratch(), d_y, T, N, K, ldy, beta);
+}
+
 void test_prefill_type(int ggml_type, const char* name, int K, int N, int T, bool bench, cudaStream_t s) {
     std::mt19937 rng(19000u + (unsigned) ggml_type + (unsigned) T);
     std::vector<uint8_t> h_w;
@@ -288,16 +301,12 @@ void test_prefill_type(int ggml_type, const char* name, int K, int N, int T, boo
         std::exit(1);
     }
     auto run_ref_prefill = [&]() {
-        if (ggml_type == 10 || ggml_type == 11) {
-            strata::kernels::iq_dequant_f16(ggml_type, d_w, (int64_t) N * K, gemm.scratch(), s);
-            gemm.f16(d_x, gemm.scratch(), d_ref, T, N, K, N, 0.0f);
-        } else {
-            gemm.native(d_x, ggml_type, d_w, d_ref, T, N, K, N, 0.0f);
-        }
+        run_independent_prefill_ref(gemm, ggml_type, d_w, d_x, d_ref, T, N, K, N, 0.0f, s);
     };
     run_ref_prefill();
-    if (!strata::kernels::dense_i8_tc_prefill(d_x, ggml_type, d_w, d_got, T, N, K, N, 0.0f, d_scratch, sc_bytes, s)) {
-        std::fprintf(stderr, "dense_i8_tc_prefill returned false for %s\n", name);
+    const auto st = strata::kernels::dense_i8_tc_prefill_ex(d_x, ggml_type, d_w, d_got, T, N, K, N, 0.0f, d_scratch, sc_bytes, s);
+    if (st != strata::kernels::DenseI8PrefillStatus::Submitted) {
+        std::fprintf(stderr, "dense_i8_tc_prefill_ex returned status=%d for %s\n", (int) st, name);
         std::exit(1);
     }
     ck(cudaStreamSynchronize(s), "sync");
@@ -306,15 +315,16 @@ void test_prefill_type(int ggml_type, const char* name, int K, int N, int T, boo
     ck(cudaMemcpy(h_ref.data(), d_ref, h_ref.size() * sizeof(float), cudaMemcpyDeviceToHost), "D2H r");
     ck(cudaMemcpy(h_got.data(), d_got, h_got.size() * sizeof(float), cudaMemcpyDeviceToHost), "D2H g");
 
-    double num = 0.0, den = 0.0;
+    double num = 0.0, den = 0.0, max_abs = 0.0;
     for (size_t i = 0; i < h_ref.size(); ++i) {
         const double df = (double) h_got[i] - (double) h_ref[i];
         num += df * df;
         den += (double) h_ref[i] * (double) h_ref[i];
+        max_abs = std::max(max_abs, std::fabs(df));
     }
     const double rel_rms = den > 0.0 ? std::sqrt(num / den) : 0.0;
-    if (!std::isfinite(rel_rms) || rel_rms > 0.015) {
-        std::fprintf(stderr, "FAIL prefill %s %dx%d T=%d: rel_rms=%.6f\n", name, N, K, T, rel_rms);
+    if (!std::isfinite(rel_rms) || rel_rms > 0.015 || (den == 0.0 && max_abs > 1e-5)) {
+        std::fprintf(stderr, "FAIL prefill %s %dx%d T=%d: rel_rms=%.6f max_abs=%.6e\n", name, N, K, T, rel_rms, max_abs);
         std::exit(1);
     }
 
@@ -345,6 +355,247 @@ void test_prefill_type(int ggml_type, const char* name, int K, int N, int T, boo
 
     ck(cudaFree(d_w), "f"); ck(cudaFree(d_x), "f"); ck(cudaFree(d_scratch), "f");
     ck(cudaFree(d_ref), "f"); ck(cudaFree(d_got), "f");
+}
+
+void test_prefill_qwen4_and_edges(bool bench, cudaStream_t s) {
+    using strata::kernels::DenseI8PrefillStatus;
+    struct Shape { const char* tag; int K; int N; int ggml_type; };
+    const Shape shapes[] = {
+        {"q4_qkv_q8",   2048, 8192, 8},
+        {"q4_gate_q8",  2048, 4096, 8},
+        {"q4_out_q8",   4096, 2048, 8},
+        {"q4_kv_q8",    2048,  512, 8},
+        {"q4_shdn_q8",   512, 2048, 8},
+        {"q4_qkv_q4k",  2048, 8192, 12},
+        {"q4_out_q6k",  4096, 2048, 14},
+        {"q4_head_q6k", 2048, 32768, 14},
+    };
+    const int test_Ts[] = {1, 7, 63, 64, 65, 127, 128, 129, 131};
+    constexpr float kCanary = -918273.25f;
+
+    strata::prefill::Gemm gemm;
+    std::string err;
+    if (!gemm.init(s, (int64_t) 32768 * 2048, err)) {
+        std::fprintf(stderr, "Gemm::init edge failed: %s\n", err.c_str());
+        std::exit(1);
+    }
+
+    for (const auto& sc : shapes) {
+        std::mt19937 rng(42001u + (unsigned) sc.N * 13u + (unsigned) sc.K * 7u + (unsigned) sc.ggml_type);
+        std::vector<uint8_t> h_w;
+        fill_weights(sc.ggml_type, sc.K, sc.N, h_w, rng);
+        const int maxT = bench ? 4096 : 131;
+        std::vector<uint16_t> h_x((size_t) maxT * sc.K);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        for (uint16_t& v : h_x) v = __half_as_ushort(__float2half_rn(nd(rng)));
+
+        const int ldy = sc.N + 37;
+        const int guard_rows = 2;
+        const size_t y_elems = (size_t) (maxT + guard_rows) * (size_t) ldy;
+        const size_t sc_bytes = strata::kernels::dense_i8_tc_prefill_scratch_bytes(maxT, sc.K);
+        void *d_w = nullptr, *d_sc = nullptr;
+        uint16_t* d_x = nullptr;
+        float *d_ref = nullptr, *d_got = nullptr, *d_got2 = nullptr;
+        ck(cudaMalloc(&d_w, h_w.size()), "ew");
+        ck(cudaMalloc(&d_x, h_x.size() * 2u), "ex");
+        ck(cudaMalloc(&d_sc, sc_bytes), "esc");
+        ck(cudaMalloc(&d_ref, y_elems * sizeof(float)), "eref");
+        ck(cudaMalloc(&d_got, y_elems * sizeof(float)), "egot");
+        ck(cudaMalloc(&d_got2, y_elems * sizeof(float)), "egot2");
+        ck(cudaMemcpy(d_w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice), "eH2Dw");
+        ck(cudaMemcpy(d_x, h_x.data(), h_x.size() * 2u, cudaMemcpyHostToDevice), "eH2Dx");
+
+        // 1. Undersized scratch must return Unsupported without modifying Y or raising sticky CUDA error.
+        {
+            const size_t need = strata::kernels::dense_i8_tc_prefill_scratch_bytes(65, sc.K);
+            std::vector<float> h_init((size_t) 65 * sc.N, kCanary);
+            ck(cudaMemcpy(d_got, h_init.data(), h_init.size() * sizeof(float), cudaMemcpyHostToDevice), "eH2Dcan");
+            const auto st_small = strata::kernels::dense_i8_tc_prefill_ex(
+                d_x, sc.ggml_type, d_w, d_got, 65, sc.N, sc.K, sc.N, 0.0f, d_sc, need - 1, s);
+            if (st_small != DenseI8PrefillStatus::Unsupported || cudaGetLastError() != cudaSuccess) {
+                std::fprintf(stderr, "FAIL undersized scratch check on %s (st=%d)\n", sc.tag, (int) st_small);
+                std::exit(1);
+            }
+            const auto st_bad_ldy = strata::kernels::dense_i8_tc_prefill_ex(
+                d_x, sc.ggml_type, d_w, d_got, 65, sc.N, sc.K, sc.N - 1, 0.0f, d_sc, need, s);
+            if (st_bad_ldy != DenseI8PrefillStatus::Unsupported || cudaGetLastError() != cudaSuccess) {
+                std::fprintf(stderr, "FAIL bad ldy check on %s (st=%d)\n", sc.tag, (int) st_bad_ldy);
+                std::exit(1);
+            }
+        }
+
+        // 2. Odd T, tile boundaries, strided ldy with canaries, beta=0 and beta=-0.375, and shared-Q8 reuse parity.
+        const std::vector<int> ts_run = (sc.N > 16384) ? std::vector<int>{1, 17, 65} : std::vector<int>(std::begin(test_Ts), std::end(test_Ts));
+        for (int T : ts_run) {
+            for (float beta : {0.0f, -0.375f}) {
+                const size_t total_y = (size_t) (T + guard_rows) * (size_t) ldy;
+                std::vector<float> h_init(total_y, kCanary);
+                for (int t = 0; t < T; ++t)
+                    for (int n = 0; n < sc.N; ++n)
+                        h_init[(size_t) t * ldy + n] = (beta == 0.0f) ? kCanary : (0.25f * (float) ((t * 17 + n) % 13 - 6));
+                ck(cudaMemcpy(d_ref, h_init.data(), total_y * sizeof(float), cudaMemcpyHostToDevice), "eH2Dr");
+                ck(cudaMemcpy(d_got, h_init.data(), total_y * sizeof(float), cudaMemcpyHostToDevice), "eH2Dg");
+                ck(cudaMemcpy(d_got2, h_init.data(), total_y * sizeof(float), cudaMemcpyHostToDevice), "eH2Dg2");
+
+                run_independent_prefill_ref(gemm, sc.ggml_type, d_w, d_x, d_ref, T, sc.N, sc.K, ldy, beta, s);
+                const auto st1 = strata::kernels::dense_i8_tc_prefill_ex(
+                    d_x, sc.ggml_type, d_w, d_got, T, sc.N, sc.K, ldy, beta, d_sc, sc_bytes, s);
+                if (st1 != DenseI8PrefillStatus::Submitted) {
+                    std::fprintf(stderr, "FAIL %s T=%d beta=%.3f st1=%d\n", sc.tag, T, beta, (int) st1);
+                    std::exit(1);
+                }
+                const auto stq = strata::kernels::dense_i8_tc_prefill_quantize_x(d_x, T, sc.K, d_sc, sc_bytes, s);
+                const auto st2 = strata::kernels::dense_i8_tc_prefill_from_q8(d_sc, sc.ggml_type, d_w, d_got2, T, sc.N, sc.K, ldy, beta, s);
+                if (stq != DenseI8PrefillStatus::Submitted || st2 != DenseI8PrefillStatus::Submitted) {
+                    std::fprintf(stderr, "FAIL %s T=%d split quant+gemm stq=%d st2=%d\n", sc.tag, T, (int) stq, (int) st2);
+                    std::exit(1);
+                }
+                ck(cudaStreamSynchronize(s), "esync");
+
+                std::vector<float> hr(total_y), hg(total_y), hg2(total_y);
+                ck(cudaMemcpy(hr.data(), d_ref, total_y * sizeof(float), cudaMemcpyDeviceToHost), "eD2Hr");
+                ck(cudaMemcpy(hg.data(), d_got, total_y * sizeof(float), cudaMemcpyDeviceToHost), "eD2Hg");
+                ck(cudaMemcpy(hg2.data(), d_got2, total_y * sizeof(float), cudaMemcpyDeviceToHost), "eD2Hg2");
+
+                if (std::memcmp(hg.data(), hg2.data(), total_y * sizeof(float)) != 0) {
+                    std::fprintf(stderr, "FAIL %s T=%d split Q8_1 reuse not 0-ULP identical\n", sc.tag, T);
+                    std::exit(1);
+                }
+                double num = 0.0, den = 0.0;
+                for (int t = 0; t < T; ++t) {
+                    for (int n = 0; n < sc.N; ++n) {
+                        const size_t idx = (size_t) t * ldy + n;
+                        const double df = (double) hg[idx] - (double) hr[idx];
+                        num += df * df;
+                        den += (double) hr[idx] * (double) hr[idx];
+                    }
+                    for (int n = sc.N; n < ldy; ++n) {
+                        if (hg[(size_t) t * ldy + n] != kCanary) {
+                            std::fprintf(stderr, "FAIL %s T=%d row %d pad canary[%d] corrupted\n", sc.tag, T, t, n);
+                            std::exit(1);
+                        }
+                    }
+                }
+                for (int t = T; t < T + guard_rows; ++t) {
+                    for (int n = 0; n < ldy; ++n) {
+                        if (hg[(size_t) t * ldy + n] != kCanary) {
+                            std::fprintf(stderr, "FAIL %s T=%d trailing guard row %d col %d corrupted\n", sc.tag, T, t, n);
+                            std::exit(1);
+                        }
+                    }
+                }
+                const double rel_rms = den > 0.0 ? std::sqrt(num / den) : 0.0;
+                if (!std::isfinite(rel_rms) || rel_rms > 0.015) {
+                    std::fprintf(stderr, "FAIL %s %dx%d T=%d beta=%.3f rel_rms=%.6f\n", sc.tag, sc.N, sc.K, T, beta, rel_rms);
+                    std::exit(1);
+                }
+            }
+        }
+
+        // 3. Zero inputs + large FP16 inputs + padded X (ldx > K) on Q8_0 2048x8192
+        if (sc.ggml_type == 8 && sc.K == 2048 && sc.N == 8192) {
+            constexpr int Te = 71;
+            // Zero X -> absolute error bound
+            ck(cudaMemsetAsync(d_x, 0, (size_t) Te * sc.K * 2u, s), "ezx");
+            const auto stz = strata::kernels::dense_i8_tc_prefill_ex(
+                d_x, sc.ggml_type, d_w, d_got, Te, sc.N, sc.K, sc.N, 0.0f, d_sc, sc_bytes, s);
+            ck(cudaStreamSynchronize(s), "ezsync");
+            std::vector<float> hz((size_t) Te * sc.N);
+            ck(cudaMemcpy(hz.data(), d_got, hz.size() * sizeof(float), cudaMemcpyDeviceToHost), "ezD2H");
+            float max_z = 0.0f;
+            for (float v : hz) max_z = std::max(max_z, std::fabs(v));
+            if (stz != DenseI8PrefillStatus::Submitted || !std::isfinite(max_z) || max_z > 1e-6f) {
+                std::fprintf(stderr, "FAIL zero-input abs error max_z=%.6e\n", max_z);
+                std::exit(1);
+            }
+            // Large FP16 values (+/- 500)
+            std::vector<uint16_t> h_big((size_t) Te * sc.K);
+            for (size_t i = 0; i < h_big.size(); ++i)
+                h_big[i] = __half_as_ushort(__float2half_rn(((i * 31u + 7u) & 1u) ? 500.0f : -500.0f));
+            ck(cudaMemcpy(d_x, h_big.data(), h_big.size() * 2u, cudaMemcpyHostToDevice), "ebH2D");
+            run_independent_prefill_ref(gemm, sc.ggml_type, d_w, d_x, d_ref, Te, sc.N, sc.K, sc.N, 0.0f, s);
+            const auto stb = strata::kernels::dense_i8_tc_prefill_ex(
+                d_x, sc.ggml_type, d_w, d_got, Te, sc.N, sc.K, sc.N, 0.0f, d_sc, sc_bytes, s);
+            ck(cudaStreamSynchronize(s), "ebsync");
+            std::vector<float> hbr(hz.size()), hbg(hz.size());
+            ck(cudaMemcpy(hbr.data(), d_ref, hbr.size() * sizeof(float), cudaMemcpyDeviceToHost), "ebD2Hr");
+            ck(cudaMemcpy(hbg.data(), d_got, hbg.size() * sizeof(float), cudaMemcpyDeviceToHost), "ebD2Hg");
+            double bnum = 0.0, bden = 0.0;
+            for (size_t i = 0; i < hbr.size(); ++i) {
+                if (!std::isfinite(hbg[i])) { std::fprintf(stderr, "FAIL large-input non-finite\n"); std::exit(1); }
+                const double df = (double) hbg[i] - (double) hbr[i];
+                bnum += df * df; bden += (double) hbr[i] * (double) hbr[i];
+            }
+            const double brel = bden > 0.0 ? std::sqrt(bnum / bden) : 0.0;
+            if (stb != DenseI8PrefillStatus::Submitted || brel > 0.015) {
+                std::fprintf(stderr, "FAIL large-input rel_rms=%.6f\n", brel);
+                std::exit(1);
+            }
+            // Padded X (ldx = K + 64) through Gemm::native vs explicit reference
+            const int ldx = sc.K + 64;
+            std::vector<uint16_t> h_xp((size_t) Te * ldx, __half_as_ushort(__float2half_rn(123.0f)));
+            for (int t = 0; t < Te; ++t)
+                std::memcpy(h_xp.data() + (size_t) t * ldx, h_x.data() + (size_t) t * sc.K, (size_t) sc.K * 2u);
+            uint16_t* d_xp = nullptr;
+            ck(cudaMalloc(&d_xp, h_xp.size() * 2u), "exp");
+            ck(cudaMemcpy(d_xp, h_xp.data(), h_xp.size() * 2u, cudaMemcpyHostToDevice), "expH2D");
+            ck(cudaMemcpy(d_x, h_x.data(), (size_t) Te * sc.K * 2u, cudaMemcpyHostToDevice), "exRestore");
+            run_independent_prefill_ref(gemm, sc.ggml_type, d_w, d_x, d_ref, Te, sc.N, sc.K, sc.N, 0.0f, s);
+            gemm.native(d_xp, sc.ggml_type, d_w, d_got, Te, sc.N, sc.K, sc.N, 0.0f, ldx);
+            ck(cudaStreamSynchronize(s), "expsync");
+            ck(cudaMemcpy(hbr.data(), d_ref, hbr.size() * sizeof(float), cudaMemcpyDeviceToHost), "expD2Hr");
+            ck(cudaMemcpy(hbg.data(), d_got, hbg.size() * sizeof(float), cudaMemcpyDeviceToHost), "expD2Hg");
+            double pnum = 0.0, pden = 0.0;
+            for (size_t i = 0; i < hbr.size(); ++i) {
+                const double df = (double) hbg[i] - (double) hbr[i];
+                pnum += df * df; pden += (double) hbr[i] * (double) hbr[i];
+            }
+            const double prel = pden > 0.0 ? std::sqrt(pnum / pden) : 0.0;
+            if (!std::isfinite(prel) || prel > 0.015) {
+                std::fprintf(stderr, "FAIL padded-X Gemm::native rel_rms=%.6f\n", prel);
+                std::exit(1);
+            }
+            ck(cudaFree(d_xp), "fexp");
+        }
+
+        if (bench && sc.N <= 8192) {
+            for (int T : {512, 4096}) {
+                cudaEvent_t e0, e1;
+                ck(cudaEventCreate(&e0), "be0"); ck(cudaEventCreate(&e1), "be1");
+                constexpr int NITER = 15;
+                for (int i = 0; i < 3; ++i)
+                    run_independent_prefill_ref(gemm, sc.ggml_type, d_w, d_x, d_ref, T, sc.N, sc.K, sc.N, 0.0f, s);
+                ck(cudaEventRecord(e0, s), "br0");
+                for (int i = 0; i < NITER; ++i)
+                    run_independent_prefill_ref(gemm, sc.ggml_type, d_w, d_x, d_ref, T, sc.N, sc.K, sc.N, 0.0f, s);
+                ck(cudaEventRecord(e1, s), "br1"); ck(cudaEventSynchronize(e1), "bs1");
+                float ms_ref = 0.0f; ck(cudaEventElapsedTime(&ms_ref, e0, e1), "bel"); ms_ref /= NITER;
+
+                for (int i = 0; i < 3; ++i)
+                    strata::kernels::dense_i8_tc_prefill_ex(d_x, sc.ggml_type, d_w, d_got, T, sc.N, sc.K, sc.N, 0.0f, d_sc, sc_bytes, s);
+                ck(cudaEventRecord(e0, s), "br0");
+                for (int i = 0; i < NITER; ++i)
+                    strata::kernels::dense_i8_tc_prefill_ex(d_x, sc.ggml_type, d_w, d_got, T, sc.N, sc.K, sc.N, 0.0f, d_sc, sc_bytes, s);
+                ck(cudaEventRecord(e1, s), "br1"); ck(cudaEventSynchronize(e1), "bs1");
+                float ms_tc = 0.0f; ck(cudaEventElapsedTime(&ms_tc, e0, e1), "bel"); ms_tc /= NITER;
+
+                strata::kernels::dense_i8_tc_prefill_quantize_x(d_x, T, sc.K, d_sc, sc_bytes, s);
+                ck(cudaEventRecord(e0, s), "br0");
+                for (int i = 0; i < NITER; ++i)
+                    strata::kernels::dense_i8_tc_prefill_from_q8(d_sc, sc.ggml_type, d_w, d_got, T, sc.N, sc.K, sc.N, 0.0f, s);
+                ck(cudaEventRecord(e1, s), "br1"); ck(cudaEventSynchronize(e1), "bs1");
+                float ms_q8 = 0.0f; ck(cudaEventElapsedTime(&ms_q8, e0, e1), "bel"); ms_q8 /= NITER;
+
+                std::printf("  QWEN4_PF %-12s %5dx%-4d T=%4d: deq+f16=%.3f ms | i8_tc=%.3f ms (%.2fx) | from_q8=%.3f ms (%.2fx)\n",
+                            sc.tag, sc.N, sc.K, T, ms_ref, ms_tc, ms_ref / ms_tc, ms_q8, ms_ref / ms_q8);
+                ck(cudaEventDestroy(e0), "bd0"); ck(cudaEventDestroy(e1), "bd1");
+            }
+        }
+
+        ck(cudaFree(d_w), "fw"); ck(cudaFree(d_x), "fx"); ck(cudaFree(d_sc), "fsc");
+        ck(cudaFree(d_ref), "fr"); ck(cudaFree(d_got), "fg"); ck(cudaFree(d_got2), "fg2");
+    }
+    std::printf("  QWEN4_PF shapes, odd T, canaries, beta, zero/large X, padded X, scratch guard & split Q8_1 OK\n");
 }
 
 }  // namespace
@@ -1235,9 +1486,11 @@ int main(int argc, char** argv) {
         }
     }
 #endif
-    if (!bench_l2act)
-    for (auto [ty, nm] : types) {
-        test_prefill_type(ty, nm, 2560, 8192, bench ? 2048 : 131, bench, s);
+    if (!bench_l2act) {
+        for (auto [ty, nm] : types) {
+            test_prefill_type(ty, nm, 2560, 8192, bench ? 2048 : 131, bench, s);
+        }
+        test_prefill_qwen4_and_edges(bench, s);
     }
     ck(cudaStreamDestroy(s), "destroy");
     std::printf("dense_i8_tc_test: ok\n");
