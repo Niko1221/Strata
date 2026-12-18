@@ -17,7 +17,7 @@ namespace ncx::cpux {
 namespace {
 
 inline float sb_scale(const uint8_t* sb, int j) {
-    const float D = _cvtsh_ss((unsigned short)(sb[0] | (sb[1] << 8)));
+    const float D = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(sb[0] | (sb[1] << 8))));
     return D * ((float)sb[2 + j] * (1.0f / 255.0f));
 }
 
