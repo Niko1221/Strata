@@ -658,6 +658,124 @@ inline void kquant_row_multi_tok_scalar(NcQuantType qt, const uint8_t* row,
                 }
             }
         }
+    } else if (qt == NcQuantType::IQ1_M) {
+        const int nsb = K >> 8;
+        for (int sb = 0; sb < nsb; ++sb) {
+            const uint8_t* p = row + (size_t)sb * 56u;
+            const uint8_t* qs = p;
+            const uint8_t* qh = p + 32;
+            const uint16_t sc[4] = { nc_dq::rd_u16(p + 48), nc_dq::rd_u16(p + 50), nc_dq::rd_u16(p + 52), nc_dq::rd_u16(p + 54) };
+            const uint16_t scale_u16 = (uint16_t)((sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0u) |
+                                                  ((sc[2] >> 4) & 0x0F00u) | (sc[3] & 0xF000u));
+            const float d = nc_dq::fp16_to_f32(scale_u16);
+            int8_t q[256];
+            float dl[16], delta[32];
+            for (int ib = 0; ib < 8; ++ib) {
+                const uint16_t sc_ib = (uint16_t)(sc[ib >> 1] >> (6 * (ib & 1)));
+                dl[2 * ib]     = d * (float)(2 * (sc_ib & 7u) + 1);
+                dl[2 * ib + 1] = d * (float)(2 * ((sc_ib >> 3) & 7u) + 1);
+                const uint8_t qh0 = qh[2 * ib], qh1 = qh[2 * ib + 1];
+                const uint32_t idx[4] = {
+                    (uint32_t)qs[4 * ib + 0] | (((uint32_t)qh0 << 8) & 0x700u),
+                    (uint32_t)qs[4 * ib + 1] | (((uint32_t)qh0 << 4) & 0x700u),
+                    (uint32_t)qs[4 * ib + 2] | (((uint32_t)qh1 << 8) & 0x700u),
+                    (uint32_t)qs[4 * ib + 3] | (((uint32_t)qh1 << 4) & 0x700u)
+                };
+                delta[4 * ib + 0] = (qh0 & 0x08u) ? -0.125f : 0.125f;
+                delta[4 * ib + 1] = (qh0 & 0x80u) ? -0.125f : 0.125f;
+                delta[4 * ib + 2] = (qh1 & 0x08u) ? -0.125f : 0.125f;
+                delta[4 * ib + 3] = (qh1 & 0x80u) ? -0.125f : 0.125f;
+                for (int l = 0; l < 4; ++l) {
+                    const uint64_t grid = iq::iq1s_grid[idx[l]];
+                    for (int j = 0; j < 8; ++j) q[ib * 32 + l * 8 + j] = (int8_t)((grid >> (8 * j)) & 0xFFu);
+                }
+            }
+            for (int m = 0; m < cnt; ++m) {
+                const NcCpuActQ8_1* a = act_ptrs[m] + (sb << 3);
+                for (int b = 0; b < 8; ++b) {
+                    for (int hf = 0; hf < 2; ++hf) {
+                        int d0 = 0, d1 = 0, sa0 = 0, sa1 = 0;
+                        const int off0 = 32 * b + hf * 16;
+                        for (int j = 0; j < 8; ++j) {
+                            d0 += (int)q[off0 + j]     * (int)a[b].qs[hf * 16 + j];
+                            d1 += (int)q[off0 + 8 + j] * (int)a[b].qs[hf * 16 + 8 + j];
+                            sa0 += (int)a[b].qs[hf * 16 + j];
+                            sa1 += (int)a[b].qs[hf * 16 + 8 + j];
+                        }
+                        const float dlt = dl[2 * b + hf] * a[b].d;
+                        acc[m] += dlt * ((float)(d0 + d1) + delta[4 * b + 2 * hf] * (float)sa0 + delta[4 * b + 2 * hf + 1] * (float)sa1);
+                    }
+                }
+            }
+        }
+    } else if (qt == NcQuantType::Q4_0) {
+        const int nb = K >> 5;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* p = row + (size_t)b * 18u;
+            const float d = nc_dq::fp16_to_f32(nc_dq::rd_u16(p));
+            const uint8_t* qs = p + 2;
+            for (int m = 0; m < cnt; ++m) {
+                const NcCpuActQ8_1& a = act_ptrs[m][b];
+                int dot = 0;
+                for (int j = 0; j < 16; ++j) {
+                    dot += ((int)(qs[j] & 15u) - 8) * (int)a.qs[j] + ((int)(qs[j] >> 4) - 8) * (int)a.qs[j + 16];
+                }
+                acc[m] += (d * a.d) * (float)dot;
+            }
+        }
+    } else if (qt == NcQuantType::Q4_1) {
+        const int nb = K >> 5;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* p = row + (size_t)b * 20u;
+            const float d = nc_dq::fp16_to_f32(nc_dq::rd_u16(p));
+            const float mn = nc_dq::fp16_to_f32(nc_dq::rd_u16(p + 2));
+            const uint8_t* qs = p + 4;
+            for (int m = 0; m < cnt; ++m) {
+                const NcCpuActQ8_1& a = act_ptrs[m][b];
+                int dot = 0;
+                for (int j = 0; j < 16; ++j) {
+                    dot += (int)(qs[j] & 15u) * (int)a.qs[j] + (int)(qs[j] >> 4) * (int)a.qs[j + 16];
+                }
+                acc[m] += (d * a.d) * (float)dot + mn * a.s;
+            }
+        }
+    } else if (qt == NcQuantType::Q5_0) {
+        const int nb = K >> 5;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* p = row + (size_t)b * 22u;
+            const float d = nc_dq::fp16_to_f32(nc_dq::rd_u16(p));
+            const uint32_t qh = nc_dq::rd_u32(p + 2);
+            const uint8_t* qs = p + 6;
+            for (int m = 0; m < cnt; ++m) {
+                const NcCpuActQ8_1& a = act_ptrs[m][b];
+                int dot = 0;
+                for (int j = 0; j < 16; ++j) {
+                    const int x0 = (int)((qs[j] & 15u) | (((qh >> j) << 4) & 0x10u)) - 16;
+                    const int x1 = (int)((qs[j] >> 4)  | ((qh >> (j + 12)) & 0x10u)) - 16;
+                    dot += x0 * (int)a.qs[j] + x1 * (int)a.qs[j + 16];
+                }
+                acc[m] += (d * a.d) * (float)dot;
+            }
+        }
+    } else if (qt == NcQuantType::Q5_1) {
+        const int nb = K >> 5;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* p = row + (size_t)b * 24u;
+            const float d = nc_dq::fp16_to_f32(nc_dq::rd_u16(p));
+            const float mn = nc_dq::fp16_to_f32(nc_dq::rd_u16(p + 2));
+            const uint32_t qh = nc_dq::rd_u32(p + 4);
+            const uint8_t* qs = p + 8;
+            for (int m = 0; m < cnt; ++m) {
+                const NcCpuActQ8_1& a = act_ptrs[m][b];
+                int dot = 0;
+                for (int j = 0; j < 16; ++j) {
+                    const int x0 = (int)((qs[j] & 15u) | (((qh >> j) << 4) & 0x10u));
+                    const int x1 = (int)((qs[j] >> 4)  | ((qh >> (j + 12)) & 0x10u));
+                    dot += x0 * (int)a.qs[j] + x1 * (int)a.qs[j + 16];
+                }
+                acc[m] += (d * a.d) * (float)dot + mn * a.s;
+            }
+        }
     }
     for (int m = 0; m < cnt; ++m) out_m[m] = acc[m];
 }

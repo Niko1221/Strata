@@ -872,6 +872,265 @@ __device__ __forceinline__ void warp_dot_iq1s(const uint8_t* const (&wr)[R], int
     }
 }
 
+template <int NC, int R, bool Smem = false>
+__device__ __forceinline__ void warp_dot_iq1m(const uint8_t* const (&wr)[R], int nsb,
+                                              const uint8_t* xb, size_t cs, int K, size_t dsz,
+                                              int nc, int lane, float (&acc)[R][NC]) {
+    const int ib = lane >> 2;
+    const int l  = lane & 3;
+    const int hf = l >> 1;
+    const int q_off = (ib << 5) + (l << 3);
+    for (int sb = 0; sb < nsb; ++sb) {
+        const size_t base = (size_t)sb * 56u;
+        const size_t a_off = (size_t)(sb << 8) + (size_t)q_off;
+        const size_t d_off = (size_t)K + (size_t)((sb << 3) + ib) * 4u;
+
+        int w_lo[R], w_hi[R];
+        float dl[R], delta[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const uint16_t sc0 = ld_u16(wr[r] + base + 48u);
+            const uint16_t sc1 = ld_u16(wr[r] + base + 50u);
+            const uint16_t sc2 = ld_u16(wr[r] + base + 52u);
+            const uint16_t sc3 = ld_u16(wr[r] + base + 54u);
+            const uint16_t scale_u16 = (uint16_t)((sc0 >> 12) | ((sc1 >> 8) & 0x00F0u) |
+                                                  ((sc2 >> 4) & 0x0F00u) | (sc3 & 0xF000u));
+            const float d = __half2float(__ushort_as_half(scale_u16));
+            const uint16_t sc_pair = (ib < 2) ? sc0 : ((ib < 4) ? sc1 : ((ib < 6) ? sc2 : sc3));
+            const uint16_t sc_ib = (uint16_t)(sc_pair >> (6 * (ib & 1)));
+            const int sc3b = hf ? ((sc_ib >> 3) & 7u) : (sc_ib & 7u);
+            dl[r] = d * (float)(2 * sc3b + 1);
+            const uint8_t qhb = __ldg(wr[r] + base + 32u + (size_t)(2 * ib + hf));
+            const uint8_t qsb = __ldg(wr[r] + base + (size_t)(4 * ib + l));
+            const uint32_t gidx = (uint32_t)qsb | (((uint32_t)qhb << ((l & 1) ? 4 : 8)) & 0x700u);
+            delta[r] = (qhb & ((l & 1) ? 0x80u : 0x08u)) ? -0.125f : 0.125f;
+            const uint64_t gp = iq::c_iq1s_grid[gidx];
+            w_lo[r] = (int)(uint32_t)gp;
+            w_hi[r] = (int)(uint32_t)(gp >> 32);
+        }
+
+        #pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            if (j < nc) {
+                const uint8_t* xj = xb + (size_t)j * cs;
+                const int a_lo = (int)kq_ld_act<Smem>(reinterpret_cast<const uint32_t*>(xj + a_off));
+                const int a_hi = (int)kq_ld_act<Smem>(reinterpret_cast<const uint32_t*>(xj + a_off + 4u));
+                const float da = kq_ld_act<Smem>(reinterpret_cast<const float*>(xj + d_off));
+                int sa = STRATA_DP4A(0x01010101, a_lo, 0);
+                sa = STRATA_DP4A(0x01010101, a_hi, sa);
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    int isum = STRATA_DP4A(w_lo[r], a_lo, 0);
+                    isum = STRATA_DP4A(w_hi[r], a_hi, isum);
+                    acc[r][j] = fmaf(dl[r] * da, (float)isum + delta[r] * (float)sa, acc[r][j]);
+                }
+            }
+        }
+    }
+}
+
+template <int NC, int R, bool Smem = false>
+__device__ __forceinline__ void warp_dot_q4_0(const uint8_t* const (&wr)[R], int nb,
+                                              const uint8_t* xb, size_t cs, int K, size_t dsz,
+                                              int nc, int lane, float (&acc)[R][NC]) {
+    const int l = lane & 3;
+    const int hi_nib = l >> 1;
+    const int sub8 = l & 1;
+    const int q_off = (hi_nib << 4) + (sub8 << 3);
+    for (int b = (lane >> 2); b < nb; b += 8) {
+        const size_t base = (size_t)b * 18u;
+        const size_t a_off = (size_t)(b << 5) + (size_t)q_off;
+        const size_t d_off = (size_t)K + (size_t)b * 4u;
+
+        int w_lo[R], w_hi[R];
+        float d[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            d[r] = ld_f16_f32(wr[r] + base);
+            const uint8_t* qp = wr[r] + base + 2u + (size_t)(sub8 * 8);
+            int wl = 0, wh = 0;
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const uint8_t b0 = __ldg(qp + k), b1 = __ldg(qp + 4 + k);
+                const int v0 = (int)(hi_nib ? (b0 >> 4) : (b0 & 15u)) - 8;
+                const int v1 = (int)(hi_nib ? (b1 >> 4) : (b1 & 15u)) - 8;
+                wl |= (v0 & 0xFF) << (8 * k);
+                wh |= (v1 & 0xFF) << (8 * k);
+            }
+            w_lo[r] = wl; w_hi[r] = wh;
+        }
+        #pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            if (j < nc) {
+                const uint8_t* xj = xb + (size_t)j * cs;
+                const int a_lo = (int)kq_ld_act<Smem>(reinterpret_cast<const uint32_t*>(xj + a_off));
+                const int a_hi = (int)kq_ld_act<Smem>(reinterpret_cast<const uint32_t*>(xj + a_off + 4u));
+                const float da = kq_ld_act<Smem>(reinterpret_cast<const float*>(xj + d_off));
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    int isum = STRATA_DP4A(w_lo[r], a_lo, 0);
+                    isum = STRATA_DP4A(w_hi[r], a_hi, isum);
+                    acc[r][j] = fmaf((float)isum, d[r] * da, acc[r][j]);
+                }
+            }
+        }
+    }
+}
+
+template <int NC, int R, bool Smem = false>
+__device__ __forceinline__ void warp_dot_q4_1(const uint8_t* const (&wr)[R], int nb,
+                                              const uint8_t* xb, size_t cs, int K, size_t dsz,
+                                              int nc, int lane, float (&acc)[R][NC]) {
+    const int l = lane & 3;
+    const int hi_nib = l >> 1;
+    const int sub8 = l & 1;
+    const int q_off = (hi_nib << 4) + (sub8 << 3);
+    for (int b = (lane >> 2); b < nb; b += 8) {
+        const size_t base = (size_t)b * 20u;
+        const size_t a_off = (size_t)(b << 5) + (size_t)q_off;
+        const size_t d_off = (size_t)K + (size_t)b * 4u;
+
+        int w_lo[R], w_hi[R];
+        float d[R], mn[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            d[r]  = ld_f16_f32(wr[r] + base);
+            mn[r] = ld_f16_f32(wr[r] + base + 2u);
+            const uint8_t* qp = wr[r] + base + 4u + (size_t)(sub8 * 8);
+            int wl = 0, wh = 0;
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const uint8_t b0 = __ldg(qp + k), b1 = __ldg(qp + 4 + k);
+                const int v0 = (int)(hi_nib ? (b0 >> 4) : (b0 & 15u));
+                const int v1 = (int)(hi_nib ? (b1 >> 4) : (b1 & 15u));
+                wl |= v0 << (8 * k);
+                wh |= v1 << (8 * k);
+            }
+            w_lo[r] = wl; w_hi[r] = wh;
+        }
+        #pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            if (j < nc) {
+                const uint8_t* xj = xb + (size_t)j * cs;
+                const int a_lo = (int)kq_ld_act<Smem>(reinterpret_cast<const uint32_t*>(xj + a_off));
+                const int a_hi = (int)kq_ld_act<Smem>(reinterpret_cast<const uint32_t*>(xj + a_off + 4u));
+                const float da = kq_ld_act<Smem>(reinterpret_cast<const float*>(xj + d_off));
+                int sa = STRATA_DP4A(0x01010101, a_lo, 0);
+                sa = STRATA_DP4A(0x01010101, a_hi, sa);
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    int isum = STRATA_DP4A(w_lo[r], a_lo, 0);
+                    isum = STRATA_DP4A(w_hi[r], a_hi, isum);
+                    acc[r][j] = fmaf(da, d[r] * (float)isum + mn[r] * (float)sa, acc[r][j]);
+                }
+            }
+        }
+    }
+}
+
+template <int NC, int R, bool Smem = false>
+__device__ __forceinline__ void warp_dot_q5_0(const uint8_t* const (&wr)[R], int nb,
+                                              const uint8_t* xb, size_t cs, int K, size_t dsz,
+                                              int nc, int lane, float (&acc)[R][NC]) {
+    const int l = lane & 3;
+    const int hi_nib = l >> 1;
+    const int sub8 = l & 1;
+    const int q_off = (hi_nib << 4) + (sub8 << 3);
+    for (int b = (lane >> 2); b < nb; b += 8) {
+        const size_t base = (size_t)b * 22u;
+        const size_t a_off = (size_t)(b << 5) + (size_t)q_off;
+        const size_t d_off = (size_t)K + (size_t)b * 4u;
+
+        int w_lo[R], w_hi[R];
+        float d[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            d[r] = ld_f16_f32(wr[r] + base);
+            const uint32_t qh = ld_u32_a2(wr[r] + base + 2u);
+            const uint8_t* qp = wr[r] + base + 6u + (size_t)(sub8 * 8);
+            int wl = 0, wh = 0;
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int j0 = sub8 * 8 + k, j1 = j0 + 4;
+                const uint8_t b0 = __ldg(qp + k), b1 = __ldg(qp + 4 + k);
+                const int q0 = hi_nib ? ((b0 >> 4) | ((qh >> (j0 + 12)) & 0x10u)) : ((b0 & 15u) | (((qh >> j0) << 4) & 0x10u));
+                const int q1 = hi_nib ? ((b1 >> 4) | ((qh >> (j1 + 12)) & 0x10u)) : ((b1 & 15u) | (((qh >> j1) << 4) & 0x10u));
+                wl |= ((q0 - 16) & 0xFF) << (8 * k);
+                wh |= ((q1 - 16) & 0xFF) << (8 * k);
+            }
+            w_lo[r] = wl; w_hi[r] = wh;
+        }
+        #pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            if (j < nc) {
+                const uint8_t* xj = xb + (size_t)j * cs;
+                const int a_lo = (int)kq_ld_act<Smem>(reinterpret_cast<const uint32_t*>(xj + a_off));
+                const int a_hi = (int)kq_ld_act<Smem>(reinterpret_cast<const uint32_t*>(xj + a_off + 4u));
+                const float da = kq_ld_act<Smem>(reinterpret_cast<const float*>(xj + d_off));
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    int isum = STRATA_DP4A(w_lo[r], a_lo, 0);
+                    isum = STRATA_DP4A(w_hi[r], a_hi, isum);
+                    acc[r][j] = fmaf((float)isum, d[r] * da, acc[r][j]);
+                }
+            }
+        }
+    }
+}
+
+template <int NC, int R, bool Smem = false>
+__device__ __forceinline__ void warp_dot_q5_1(const uint8_t* const (&wr)[R], int nb,
+                                              const uint8_t* xb, size_t cs, int K, size_t dsz,
+                                              int nc, int lane, float (&acc)[R][NC]) {
+    const int l = lane & 3;
+    const int hi_nib = l >> 1;
+    const int sub8 = l & 1;
+    const int q_off = (hi_nib << 4) + (sub8 << 3);
+    for (int b = (lane >> 2); b < nb; b += 8) {
+        const size_t base = (size_t)b * 24u;
+        const size_t a_off = (size_t)(b << 5) + (size_t)q_off;
+        const size_t d_off = (size_t)K + (size_t)b * 4u;
+
+        int w_lo[R], w_hi[R];
+        float d[R], mn[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            d[r]  = ld_f16_f32(wr[r] + base);
+            mn[r] = ld_f16_f32(wr[r] + base + 2u);
+            const uint32_t qh = ld_u32_a2(wr[r] + base + 4u);
+            const uint8_t* qp = wr[r] + base + 8u + (size_t)(sub8 * 8);
+            int wl = 0, wh = 0;
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int j0 = sub8 * 8 + k, j1 = j0 + 4;
+                const uint8_t b0 = __ldg(qp + k), b1 = __ldg(qp + 4 + k);
+                const int q0 = hi_nib ? ((b0 >> 4) | ((qh >> (j0 + 12)) & 0x10u)) : ((b0 & 15u) | (((qh >> j0) << 4) & 0x10u));
+                const int q1 = hi_nib ? ((b1 >> 4) | ((qh >> (j1 + 12)) & 0x10u)) : ((b1 & 15u) | (((qh >> j1) << 4) & 0x10u));
+                wl |= q0 << (8 * k);
+                wh |= q1 << (8 * k);
+            }
+            w_lo[r] = wl; w_hi[r] = wh;
+        }
+        #pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            if (j < nc) {
+                const uint8_t* xj = xb + (size_t)j * cs;
+                const int a_lo = (int)kq_ld_act<Smem>(reinterpret_cast<const uint32_t*>(xj + a_off));
+                const int a_hi = (int)kq_ld_act<Smem>(reinterpret_cast<const uint32_t*>(xj + a_off + 4u));
+                const float da = kq_ld_act<Smem>(reinterpret_cast<const float*>(xj + d_off));
+                int sa = STRATA_DP4A(0x01010101, a_lo, 0);
+                sa = STRATA_DP4A(0x01010101, a_hi, sa);
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    int isum = STRATA_DP4A(w_lo[r], a_lo, 0);
+                    isum = STRATA_DP4A(w_hi[r], a_hi, isum);
+                    acc[r][j] = fmaf(da, d[r] * (float)isum + mn[r] * (float)sa, acc[r][j]);
+                }
+            }
+        }
+    }
+}
+
 template <NcQuantType QT, int NC, int R, bool Smem = false>
 __device__ __forceinline__ void warp_dot_dispatch(const uint8_t* const (&wr)[R], int K, size_t dsz,
                                                   const uint8_t* xb, size_t cs, int nc, int lane,
@@ -889,6 +1148,11 @@ __device__ __forceinline__ void warp_dot_dispatch(const uint8_t* const (&wr)[R],
     else if constexpr (QT == NcQuantType::IQ4_NL)  warp_dot_iq4nl<NC, R, Smem>(wr, K >> 5, xb, cs, K, dsz, nc, lane, acc);
     else if constexpr (QT == NcQuantType::IQ4_XS)  warp_dot_iq4xs<NC, R, Smem>(wr, K >> 8, xb, cs, K, dsz, nc, lane, acc);
     else if constexpr (QT == NcQuantType::IQ1_S)   warp_dot_iq1s<NC, R, Smem>(wr, K >> 8, xb, cs, K, dsz, nc, lane, acc);
+    else if constexpr (QT == NcQuantType::IQ1_M)   warp_dot_iq1m<NC, R, Smem>(wr, K >> 8, xb, cs, K, dsz, nc, lane, acc);
+    else if constexpr (QT == NcQuantType::Q4_0)    warp_dot_q4_0<NC, R, Smem>(wr, K >> 5, xb, cs, K, dsz, nc, lane, acc);
+    else if constexpr (QT == NcQuantType::Q4_1)    warp_dot_q4_1<NC, R, Smem>(wr, K >> 5, xb, cs, K, dsz, nc, lane, acc);
+    else if constexpr (QT == NcQuantType::Q5_0)    warp_dot_q5_0<NC, R, Smem>(wr, K >> 5, xb, cs, K, dsz, nc, lane, acc);
+    else if constexpr (QT == NcQuantType::Q5_1)    warp_dot_q5_1<NC, R, Smem>(wr, K >> 5, xb, cs, K, dsz, nc, lane, acc);
     else                                           warp_dot_q8_0<NC, R, Smem>(wr, K >> 5, xb, cs, K, nc, lane, acc);
 }
 
@@ -907,6 +1171,11 @@ __host__ __device__ constexpr size_t kq_row_bytes_ct(int K) {
     else if constexpr (QT == NcQuantType::IQ4_NL)  return (size_t)(K >> 5) * 18u;
     else if constexpr (QT == NcQuantType::IQ4_XS)  return (size_t)(K >> 8) * 136u;
     else if constexpr (QT == NcQuantType::IQ1_S)   return (size_t)(K >> 8) * 50u;
+    else if constexpr (QT == NcQuantType::IQ1_M)   return (size_t)(K >> 8) * 56u;
+    else if constexpr (QT == NcQuantType::Q4_0)    return (size_t)(K >> 5) * 18u;
+    else if constexpr (QT == NcQuantType::Q4_1)    return (size_t)(K >> 5) * 20u;
+    else if constexpr (QT == NcQuantType::Q5_0)    return (size_t)(K >> 5) * 22u;
+    else if constexpr (QT == NcQuantType::Q5_1)    return (size_t)(K >> 5) * 24u;
     else                                           return (size_t)(K >> 5) * 34u;
 }
 
@@ -1576,6 +1845,11 @@ void nc_kquant_linear(cublasHandle_t handle,
             case NcQuantType::IQ4_NL:  launch_kquant_gemv_t<NcQuantType::IQ4_NL, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
             case NcQuantType::IQ4_XS:  launch_kquant_gemv_t<NcQuantType::IQ4_XS, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
             case NcQuantType::IQ1_S:   launch_kquant_gemv_t<NcQuantType::IQ1_S, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
+            case NcQuantType::IQ1_M:   launch_kquant_gemv_t<NcQuantType::IQ1_M, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
+            case NcQuantType::Q4_0:    launch_kquant_gemv_t<NcQuantType::Q4_0, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
+            case NcQuantType::Q4_1:    launch_kquant_gemv_t<NcQuantType::Q4_1, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
+            case NcQuantType::Q5_0:    launch_kquant_gemv_t<NcQuantType::Q5_0, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
+            case NcQuantType::Q5_1:    launch_kquant_gemv_t<NcQuantType::Q5_1, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
             default: break;
         }
         return;
@@ -1661,6 +1935,11 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
             case NcQuantType::IQ4_NL:  launch_kquant_gemv_t<NcQuantType::IQ4_NL, float>(W.raw, img, C, M, N, K, stream); break;
             case NcQuantType::IQ4_XS:  launch_kquant_gemv_t<NcQuantType::IQ4_XS, float>(W.raw, img, C, M, N, K, stream); break;
             case NcQuantType::IQ1_S:   launch_kquant_gemv_t<NcQuantType::IQ1_S, float>(W.raw, img, C, M, N, K, stream); break;
+            case NcQuantType::IQ1_M:   launch_kquant_gemv_t<NcQuantType::IQ1_M, float>(W.raw, img, C, M, N, K, stream); break;
+            case NcQuantType::Q4_0:    launch_kquant_gemv_t<NcQuantType::Q4_0, float>(W.raw, img, C, M, N, K, stream); break;
+            case NcQuantType::Q4_1:    launch_kquant_gemv_t<NcQuantType::Q4_1, float>(W.raw, img, C, M, N, K, stream); break;
+            case NcQuantType::Q5_0:    launch_kquant_gemv_t<NcQuantType::Q5_0, float>(W.raw, img, C, M, N, K, stream); break;
+            case NcQuantType::Q5_1:    launch_kquant_gemv_t<NcQuantType::Q5_1, float>(W.raw, img, C, M, N, K, stream); break;
             default: break;
         }
         return;
@@ -1726,6 +2005,11 @@ void nc_kquant_experts_gpu_batched(
         case NcQuantType::IQ4_NL:  k_kquant_moe_w1_batched<NcQuantType::IQ4_NL, 2><<<g1, 128, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
         case NcQuantType::IQ4_XS:  k_kquant_moe_w1_batched<NcQuantType::IQ4_XS, 2><<<g1, 128, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
         case NcQuantType::IQ1_S:   k_kquant_moe_w1_batched<NcQuantType::IQ1_S, 2><<<g1, 128, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
+        case NcQuantType::IQ1_M:   k_kquant_moe_w1_batched<NcQuantType::IQ1_M, 2><<<g1, 128, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
+        case NcQuantType::Q4_0:    k_kquant_moe_w1_batched<NcQuantType::Q4_0, 2><<<g1, 128, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
+        case NcQuantType::Q4_1:    k_kquant_moe_w1_batched<NcQuantType::Q4_1, 2><<<g1, 128, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
+        case NcQuantType::Q5_0:    k_kquant_moe_w1_batched<NcQuantType::Q5_0, 2><<<g1, 128, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
+        case NcQuantType::Q5_1:    k_kquant_moe_w1_batched<NcQuantType::Q5_1, 2><<<g1, 128, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
         default: break;
     }
 
@@ -1749,6 +2033,11 @@ void nc_kquant_experts_gpu_batched(
         case NcQuantType::IQ4_NL:  k_kquant_moe_w2_batched<NcQuantType::IQ4_NL, 2><<<g2, 128, 0, stream>>>(inter_act_scratch, d_w2_ptrs, d_tok_idx, d_weights, latent_accum, n_tasks, latent_dim, inter_dim, i_cs, i_dsz); break;
         case NcQuantType::IQ4_XS:  k_kquant_moe_w2_batched<NcQuantType::IQ4_XS, 2><<<g2, 128, 0, stream>>>(inter_act_scratch, d_w2_ptrs, d_tok_idx, d_weights, latent_accum, n_tasks, latent_dim, inter_dim, i_cs, i_dsz); break;
         case NcQuantType::IQ1_S:   k_kquant_moe_w2_batched<NcQuantType::IQ1_S, 2><<<g2, 128, 0, stream>>>(inter_act_scratch, d_w2_ptrs, d_tok_idx, d_weights, latent_accum, n_tasks, latent_dim, inter_dim, i_cs, i_dsz); break;
+        case NcQuantType::IQ1_M:   k_kquant_moe_w2_batched<NcQuantType::IQ1_M, 2><<<g2, 128, 0, stream>>>(inter_act_scratch, d_w2_ptrs, d_tok_idx, d_weights, latent_accum, n_tasks, latent_dim, inter_dim, i_cs, i_dsz); break;
+        case NcQuantType::Q4_0:    k_kquant_moe_w2_batched<NcQuantType::Q4_0, 2><<<g2, 128, 0, stream>>>(inter_act_scratch, d_w2_ptrs, d_tok_idx, d_weights, latent_accum, n_tasks, latent_dim, inter_dim, i_cs, i_dsz); break;
+        case NcQuantType::Q4_1:    k_kquant_moe_w2_batched<NcQuantType::Q4_1, 2><<<g2, 128, 0, stream>>>(inter_act_scratch, d_w2_ptrs, d_tok_idx, d_weights, latent_accum, n_tasks, latent_dim, inter_dim, i_cs, i_dsz); break;
+        case NcQuantType::Q5_0:    k_kquant_moe_w2_batched<NcQuantType::Q5_0, 2><<<g2, 128, 0, stream>>>(inter_act_scratch, d_w2_ptrs, d_tok_idx, d_weights, latent_accum, n_tasks, latent_dim, inter_dim, i_cs, i_dsz); break;
+        case NcQuantType::Q5_1:    k_kquant_moe_w2_batched<NcQuantType::Q5_1, 2><<<g2, 128, 0, stream>>>(inter_act_scratch, d_w2_ptrs, d_tok_idx, d_weights, latent_accum, n_tasks, latent_dim, inter_dim, i_cs, i_dsz); break;
         default: break;
     }
 }
@@ -1790,6 +2079,11 @@ void nc_kquant_experts_gpu_grouped(
         case NcQuantType::IQ4_NL:  k_kquant_moe_w1_grouped<NcQuantType::IQ4_NL><<<g1, 256, 0, stream>>>(grouped_latent_scratch, d_groups, n_groups, inter_scratch, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
         case NcQuantType::IQ4_XS:  k_kquant_moe_w1_grouped<NcQuantType::IQ4_XS><<<g1, 256, 0, stream>>>(grouped_latent_scratch, d_groups, n_groups, inter_scratch, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
         case NcQuantType::IQ1_S:   k_kquant_moe_w1_grouped<NcQuantType::IQ1_S><<<g1, 256, 0, stream>>>(grouped_latent_scratch, d_groups, n_groups, inter_scratch, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
+        case NcQuantType::IQ1_M:   k_kquant_moe_w1_grouped<NcQuantType::IQ1_M><<<g1, 256, 0, stream>>>(grouped_latent_scratch, d_groups, n_groups, inter_scratch, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
+        case NcQuantType::Q4_0:    k_kquant_moe_w1_grouped<NcQuantType::Q4_0><<<g1, 256, 0, stream>>>(grouped_latent_scratch, d_groups, n_groups, inter_scratch, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
+        case NcQuantType::Q4_1:    k_kquant_moe_w1_grouped<NcQuantType::Q4_1><<<g1, 256, 0, stream>>>(grouped_latent_scratch, d_groups, n_groups, inter_scratch, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
+        case NcQuantType::Q5_0:    k_kquant_moe_w1_grouped<NcQuantType::Q5_0><<<g1, 256, 0, stream>>>(grouped_latent_scratch, d_groups, n_groups, inter_scratch, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
+        case NcQuantType::Q5_1:    k_kquant_moe_w1_grouped<NcQuantType::Q5_1><<<g1, 256, 0, stream>>>(grouped_latent_scratch, d_groups, n_groups, inter_scratch, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
         default: break;
     }
 
@@ -1813,6 +2107,11 @@ void nc_kquant_experts_gpu_grouped(
         case NcQuantType::IQ4_NL:  k_kquant_moe_w2_grouped<NcQuantType::IQ4_NL><<<g2, 256, 0, stream>>>(inter_act_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim, i_cs, i_dsz); break;
         case NcQuantType::IQ4_XS:  k_kquant_moe_w2_grouped<NcQuantType::IQ4_XS><<<g2, 256, 0, stream>>>(inter_act_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim, i_cs, i_dsz); break;
         case NcQuantType::IQ1_S:   k_kquant_moe_w2_grouped<NcQuantType::IQ1_S><<<g2, 256, 0, stream>>>(inter_act_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim, i_cs, i_dsz); break;
+        case NcQuantType::IQ1_M:   k_kquant_moe_w2_grouped<NcQuantType::IQ1_M><<<g2, 256, 0, stream>>>(inter_act_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim, i_cs, i_dsz); break;
+        case NcQuantType::Q4_0:    k_kquant_moe_w2_grouped<NcQuantType::Q4_0><<<g2, 256, 0, stream>>>(inter_act_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim, i_cs, i_dsz); break;
+        case NcQuantType::Q4_1:    k_kquant_moe_w2_grouped<NcQuantType::Q4_1><<<g2, 256, 0, stream>>>(inter_act_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim, i_cs, i_dsz); break;
+        case NcQuantType::Q5_0:    k_kquant_moe_w2_grouped<NcQuantType::Q5_0><<<g2, 256, 0, stream>>>(inter_act_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim, i_cs, i_dsz); break;
+        case NcQuantType::Q5_1:    k_kquant_moe_w2_grouped<NcQuantType::Q5_1><<<g2, 256, 0, stream>>>(inter_act_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim, i_cs, i_dsz); break;
         default: break;
     }
 }

@@ -597,11 +597,27 @@ static void fill_valid_kquant(NcQuantType qt, uint8_t* dst, int rows, int K, std
                 uint16_t d = ut_f32_to_f16(sd(rng));
                 std::memcpy(p + 0, &d, 2);
             }
-        } else if (qt == NcQuantType::IQ4_NL) {
+        } else if (qt == NcQuantType::IQ4_NL || qt == NcQuantType::Q4_0 || qt == NcQuantType::Q5_0) {
+            const size_t bb = nc_qtype_block_bytes(qt);
             for (int b = 0; b < K / 32; ++b) {
-                uint8_t* p = row + (size_t)b * 18u;
+                uint8_t* p = row + (size_t)b * bb;
                 uint16_t d = ut_f32_to_f16(sd(rng));
                 std::memcpy(p + 0, &d, 2);
+            }
+        } else if (qt == NcQuantType::Q4_1 || qt == NcQuantType::Q5_1) {
+            const size_t bb = nc_qtype_block_bytes(qt);
+            for (int b = 0; b < K / 32; ++b) {
+                uint8_t* p = row + (size_t)b * bb;
+                uint16_t d = ut_f32_to_f16(sd(rng));
+                uint16_t m = ut_f32_to_f16(sd(rng) * 0.25f);
+                std::memcpy(p + 0, &d, 2);
+                std::memcpy(p + 2, &m, 2);
+            }
+        } else if (qt == NcQuantType::IQ1_M) {
+            for (int sb = 0; sb < K / 256; ++sb) {
+                uint8_t* p = row + (size_t)sb * 56u;
+                uint16_t sc3 = 0x3C00u; // fp16 1.0 in top 4 bits (0x3000 -> 0.5)
+                std::memcpy(p + 54, &sc3, 2);
             }
         } else if (qt == NcQuantType::Q2_K) {
             for (int sb = 0; sb < K / 256; ++sb) {
@@ -621,10 +637,12 @@ static bool test_kquant_cuda_and_cpu_parity() {
     cublasHandle_t cublas = nullptr;
     cublasCreate(&cublas);
 
-    const NcQuantType qts[14] = {
+    const NcQuantType qts[19] = {
         NcQuantType::Q4_K, NcQuantType::Q6_K, NcQuantType::Q5_K, NcQuantType::Q3_K, NcQuantType::Q8_0,
+        NcQuantType::Q4_0, NcQuantType::Q4_1, NcQuantType::Q5_0, NcQuantType::Q5_1,
         NcQuantType::Q2_K, NcQuantType::IQ2_XXS, NcQuantType::IQ2_XS, NcQuantType::IQ2_S,
-        NcQuantType::IQ3_XXS, NcQuantType::IQ3_S, NcQuantType::IQ4_NL, NcQuantType::IQ4_XS, NcQuantType::IQ1_S
+        NcQuantType::IQ3_XXS, NcQuantType::IQ3_S, NcQuantType::IQ4_NL, NcQuantType::IQ4_XS,
+        NcQuantType::IQ1_S, NcQuantType::IQ1_M
     };
     const int N = 128, K = 768;
     const int M_list[4] = {1, 4, 6, 16};
