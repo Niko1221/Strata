@@ -2190,7 +2190,14 @@ struct NcEngine::Impl {
                                rec ? st.k_conv_hist : nullptr,
                                rec ? st.v_conv_hist : nullptr);
 
-        const bool use_wy = (T >= 32 && !rec && g.d_gdp_wy != nullptr &&
+        static const int env_wy_min_t = []() {
+            const char* e = std::getenv("STRATA_NC_GDP_WY_MIN_T");
+            return (e && *e) ? std::atoi(e) : -1;
+        }();
+        // After warp-vectorized k_gdp_recurrence_warp128x8, register-resident recurrence beats chunked WY
+        // on Turing/Ampere/Ada up through 1024-token chunks (+5.0% pp512, +1.0% pp4096 on RTX 3090).
+        const int wy_min_t = (env_wy_min_t >= 0) ? env_wy_min_t : (g.sm_version >= 90 ? 512 : 2048);
+        const bool use_wy = (T >= wy_min_t && !rec && g.d_gdp_wy != nullptr &&
                              cfg.gdp_qk_head_dim == 128 && cfg.gdp_v_head_dim == 64 &&
                              cfg.gdp_num_householder == 3);
         if (!use_wy ||
@@ -2293,7 +2300,11 @@ struct NcEngine::Impl {
             cudaMemcpyAsync(g.h_latent_in, g.d_latent_in_f32, (size_t)T * L * sizeof(float), cudaMemcpyDeviceToHost, g.stream);
         }
         // Inside a --cuda-graph capture the event must be an external node, or the host wait below would not see it.
+#if defined(STRATA_USE_HIP) && !defined(cudaEventRecordExternal)
+        cudaEventRecord(g.ev_router, g.stream);
+#else
         cudaEventRecordWithFlags(g.ev_router, g.stream, capturing ? cudaEventRecordExternal : cudaEventRecordDefault);
+#endif
         cudaMemsetAsync(g.d_latent_accum, 0, (size_t)T * L * sizeof(float), g.stream);
     }
 
@@ -3163,6 +3174,12 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     {
         const char* eg = std::getenv("STRATA_NC_CUDA_GRAPH");   // used only when --cuda-graph is not given
         impl_->seg_graphs_on = opts.cuda_graph >= 0 ? opts.cuda_graph != 0 : (eg != nullptr && std::atoi(eg) != 0);
+#if defined(STRATA_USE_HIP) && !defined(cudaEventRecordExternal)
+        if (impl_->seg_graphs_on) {
+            std::fprintf(stderr, "[nc] --cuda-graph requires ROCm 6.2+ (hipEventRecordExternal); disabled on this HIP build\n");
+            impl_->seg_graphs_on = false;
+        }
+#endif
         if (impl_->seg_graphs_on) std::fprintf(stderr, "[nc] --cuda-graph: GDP decode / verify segments run as CUDA graphs\n");
     }
     auto t0 = std::chrono::steady_clock::now();

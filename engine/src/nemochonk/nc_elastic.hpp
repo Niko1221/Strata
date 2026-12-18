@@ -5,29 +5,12 @@
 #pragma once
 
 #if defined(STRATA_USE_HIP)
-// HIP: no CUDA driver-API VMM here. Elastic VRAM reports "unsupported" (granularity 0), the engine keeps its fixed pools.
-#include <cuda_runtime.h>
-#else
-#include <cuda.h>
-#endif
-#include <cuda_runtime.h>
-
 #include <cstdint>
-#include <mutex>
-#include <string>
 #include <vector>
 
 namespace strata::nemochonk {
 
-#if defined(STRATA_USE_HIP)
-// HIP build: elastic VRAM (CUDA driver-API VMM) is not available. Every query says "unsupported" so the engine keeps its fixed pools.
-struct NcVmmApi {
-    bool ok = false;
-    static const NcVmmApi& get() {
-        static NcVmmApi a;
-        return a;
-    }
-};
+// CUDA VMM (--elastic) is not yet wired for HIP; return unsupported cleanly so HIP builds do not require <cuda.h>.
 inline uint64_t nc_vmm_granularity(int) { return 0; }
 inline uint64_t nc_vmm_chunk_new(int, uint64_t) { return 0; }
 inline void nc_vmm_chunk_free(uint64_t) {}
@@ -35,6 +18,7 @@ inline void nc_vmm_chunk_free(uint64_t) {}
 class NcVmmRange {
 public:
     NcVmmRange() = default;
+    ~NcVmmRange() = default;
     NcVmmRange(const NcVmmRange&) = delete;
     NcVmmRange& operator=(const NcVmmRange&) = delete;
     NcVmmRange(NcVmmRange&&) noexcept = default;
@@ -51,7 +35,19 @@ public:
     template <class TakeFn>
     bool map_range(int64_t, int64_t, TakeFn&&) { return false; }
 };
+
+}  // namespace strata::nemochonk
 #else
+
+#include <cuda.h>
+#include <cuda_runtime.h>
+
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace strata::nemochonk {
 
 struct NcVmmApi {
     bool ok = false;
@@ -254,6 +250,5 @@ private:
     std::vector<uint64_t> h_;
 };
 
-#endif  // STRATA_USE_HIP
-
 }  // namespace strata::nemochonk
+#endif  // !STRATA_USE_HIP

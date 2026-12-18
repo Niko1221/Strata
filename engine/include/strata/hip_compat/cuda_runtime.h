@@ -12,8 +12,6 @@
 #include <cstdlib>
 #include <hip/hip_runtime.h>
 #include <hip/hip_version.h>
-// bf16 before the __shfl_*_sync macros of intrinsics.hpp (amd_hip_bf16.h defines its own __shfl_*_sync overloads)
-#include <hip/hip_bf16.h>
 // Do not let HIP's legacy macro corrupt libstdc++ attribute names.
 #ifdef __noinline__
 #undef __noinline__
@@ -47,6 +45,11 @@
 #define cudaEventElapsedTime hipEventElapsedTime
 #define cudaEventQuery hipEventQuery
 #define cudaEventRecord hipEventRecord
+#if (HIP_VERSION_MAJOR > 6) || (HIP_VERSION_MAJOR == 6 && HIP_VERSION_MINOR >= 2)
+#define cudaEventRecordWithFlags hipEventRecordWithFlags
+#define cudaEventRecordDefault hipEventRecordDefault
+#define cudaEventRecordExternal hipEventRecordExternal
+#endif
 #define cudaEventSynchronize hipEventSynchronize
 #define cudaEvent_t hipEvent_t
 #define cudaFree hipFree
@@ -66,6 +69,7 @@
 #define cudaGraphExecDestroy hipGraphExecDestroy
 #define cudaGraphExec_t hipGraphExec_t
 #define cudaGraphGetNodes hipGraphGetNodes
+#define cudaGraphInstantiateWithFlags hipGraphInstantiateWithFlags
 #define cudaGraphLaunch hipGraphLaunch
 #define cudaGraphUpload hipGraphUpload
 #define cudaGraph_t hipGraph_t
@@ -79,6 +83,7 @@
 #define cudaHostAllocMapped hipHostAllocMapped
 #define cudaHostAllocPortable hipHostAllocPortable
 #endif
+#define cudaHostGetDevicePointer(...) (::strata::hip_compat::host_get_device_pointer(__VA_ARGS__))
 #define cudaHostRegister hipHostRegister
 #define cudaHostRegisterMapped hipHostRegisterMapped
 #define cudaHostRegisterPortable hipHostRegisterPortable
@@ -118,6 +123,7 @@ hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes);
 #define cudaStreamCaptureModeThreadLocal hipStreamCaptureModeThreadLocal
 #define cudaStreamCaptureModeGlobal hipStreamCaptureModeGlobal
 #define cudaErrorInvalidValue hipErrorInvalidValue
+#define cudaErrorNoKernelImageForDevice hipErrorNoBinaryForGpu
 #ifndef CUDART_CB
 #define CUDART_CB
 #endif
@@ -155,6 +161,11 @@ inline hipError_t host_alloc(T** pointer, size_t bytes, unsigned int flags = cud
 #endif
     return hipHostMalloc(reinterpret_cast<void**>(pointer), bytes, flags);
 }
+// CUDA's runtime API takes any T** here; HIP's C signature takes void** only.
+template <typename T>
+inline hipError_t host_get_device_pointer(T** device_pointer, void* host_pointer, unsigned int flags) {
+    return hipHostGetDevicePointer(reinterpret_cast<void**>(device_pointer), host_pointer, flags);
+}
 template <typename T>
 inline hipError_t malloc_host(T** pointer, size_t bytes) {
     return hipHostMalloc(reinterpret_cast<void**>(pointer), bytes, hipHostMallocDefault);
@@ -172,18 +183,6 @@ inline hipError_t cudaGraphInstantiate(hipGraphExec_t* exec, hipGraph_t graph,
                                      hipGraphNode_t* error, char* log, size_t size) {
     return hipGraphInstantiate(exec, graph, error, log, size);
 }
-inline hipError_t cudaGraphInstantiateWithFlags(hipGraphExec_t* exec, hipGraph_t graph, unsigned long long flags) {
-    return hipGraphInstantiateWithFlags(exec, graph, flags);
-}
-// CUDA's runtime has a typed-pointer overload (T**) of cudaHostGetDevicePointer.
-template <class T>
-inline hipError_t cudaHostGetDevicePointer(T** device_ptr, void* host_ptr, unsigned int flags) {
-    return hipHostGetDevicePointer(reinterpret_cast<void**>(device_ptr), host_ptr, flags);
-}
-#define cudaEventRecordWithFlags hipEventRecordWithFlags
-#define cudaEventRecordDefault hipEventRecordDefault
-#define cudaEventRecordExternal hipEventRecordExternal
-#define cudaErrorNoKernelImageForDevice hipErrorNoBinaryForGpu
 #define __trap() __builtin_trap()   // the compiled-out sm_80 paths (never selected on AMD)
 #define cudaMemcpyToSymbol(symbol, ...) hipMemcpyToSymbol(HIP_SYMBOL(symbol), __VA_ARGS__)
 #define cudaMemcpyFromSymbol(dst, symbol, ...) hipMemcpyFromSymbol(dst, HIP_SYMBOL(symbol), __VA_ARGS__)
