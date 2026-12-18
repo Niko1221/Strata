@@ -847,6 +847,7 @@ void Engine::setup_experts() {
                 for (int r = 0; r < 4; ++r) cudaMemcpy(dp, hp, nb, cudaMemcpyHostToDevice);
                 link_gbs = 4.0 * nb / (now_s() - tb) / 1e9;
                 if (link_gbs >= acfg.cpu_off_link_gbs) thr = 0;
+                else cpu_admit = 2;  // slow link: promote an expert into VRAM after the 2nd CPU-served miss (3 -> 2: +4% 5060 Ti, +5% 4070 Ti)
                 std::fprintf(stderr, "[ncx] host link %.1f GB/s (pinned H2D): CPU experts %s (off at >= %.0f GB/s)\n", link_gbs, thr > 0 ? "on" : "off", acfg.cpu_off_link_gbs);
             }
             if (dp) cudaFree(dp);
