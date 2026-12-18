@@ -181,6 +181,15 @@ strata bench compare ./bench-baseline ./bench-monitored --output json
 
 `engine calibrate --plan` is a read-only preflight that names the source config digest, selected model/devices, measured settings, expected duration and component results. `--measure` runs the existing **decode-speed** sweep and writes a report with raw trials, selected settings, source/engine/tool digests and a local hardware key; it does not change the run config. `--review-result` shows the candidate and refuses a changed profile, config, engine, required model file metadata, hardware key or report contents. `--apply-result` starts a short candidate smoke generation first, saves the previous run config and setup settings with an owner-only application record, then writes calibrated args and setup's remembered calibration. A failed smoke test or settings write leaves or restores the previous config. `--review-rollback` checks that the applied config and setup settings still match that record; `--rollback-result` smoke-tests the previous config and restores both stores only when they are unchanged since application. An application made before this record existed needs manual recovery from its backup. Each action that starts the engine requires `--exclusive`; this remains the owner's assertion that other processes using those devices have stopped. On POSIX, the managed runtime host and foreground `strata serve` hold a shared local activity lease, while calibration measure, apply and rollback take its exclusive lease for the full engine action. Calibration also refuses stale or uncertain managed owner records. This blocks Strata instances launched through these paths even on a different port. The configured port is checked too, including for rollback. Direct legacy server launches, unrelated GPU processes and Windows control are not covered by this lease and still need operator verification. Report integrity is a checksum and local identity binding, not a publisher signature; full model-file hash verification is still pending. This suite does not measure multi-request throughput, TTFT or four-GPU tail latency.
 
+Hear a recording: strata asr transcribes one local WAVE file with speech.cpp on the CPU and prints the text. The model is a GGUF you already have, or the name of one in the speech.cpp catalog:
+
+`sh
+strata asr /absolute/path/hello.wav                                  # \, else the catalog name haas-ja-v1.0
+strata asr /absolute/path/hello.wav --model /absolute/path/haas-ja-v1.5.gguf --language ja
+`
+
+A catalog name is fetched on first use; a path is used where it is. Only the files you name are passed to the offline binary.
+
 The basic CLI and status command use Python's standard library. The interactive monitor is an optional component:
 
 ```sh

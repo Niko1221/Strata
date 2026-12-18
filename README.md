@@ -1,6 +1,6 @@
 # Hakua / Strata 0.13.0
 
-> **Hakua 0.13.0 is published as an unsigned Windows x64 manual release. The 0.13.0 All-Engines all-in-one ZIP is in preparation.**
+> **Hakua 0.13.0 is published as an unsigned Windows x64 manual release, and so is the 0.13.0a All-Engines all-in-one package.**
 
 [English](README.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Español](README.es.md) · [Français](README.fr.md) · [Polski](README.pl.md) · [Português (Brasil)](README.pt-BR.md) · [简体中文](README.zh-CN.md)
 
@@ -10,9 +10,9 @@ Hi, I’m Hakua (はくあ), the cat-eared guide in this Windows-focused fork of
 
 ## Windows x64 · manual installation only (unsigned)
 
-**Hakua 0.12.7 is published.** The [v0.12.7 release](https://github.com/zapabob/Strata/releases/tag/v0.12.7) has the Windows x64 setup, the portable ZIP and `SHA256SUMS`.
+**Hakua 0.13.0 is published.** The [v0.13.0 release](https://github.com/zapabob/Strata/releases/tag/v0.13.0) has the Windows x64 setup and `SHA256SUMS`; the All-Engines packages of the 0.12.7 line are on [v0.12.7a](https://github.com/zapabob/Strata/releases/tag/v0.12.7a) and [v0.12.7b](https://github.com/zapabob/Strata/releases/tag/v0.12.7b), and the 0.13.0 All-in-One package on [v0.13.0a](https://github.com/zapabob/Strata/releases/tag/v0.13.0a).
 
-**Hakua 0.12.7a is in preparation.** It will be the All-Engines all-in-one package: one ZIP with the eight engine executables (`strata`, `strata-q36`, `strata-hy4`, `strata-ling32`, `strata-inkling`, `strata-dsv41`, `strata_q38`, `strata-ergo`), the desktop installer and an install note, plus the matching engine component folders. Nothing is downloadable for it yet. Until it is published, use 0.12.7.
+**The All-Engines all-in-one packages are published.** v0.12.7a and v0.12.7b carry the eight engine executables (`strata`, `strata-q36`, `strata-hy4`, `strata-ling32`, `strata-inkling`, `strata-dsv41`, `strata_q38`, `strata-ergo`) with the CUDA 13.5 runtime; v0.13.0a is the 0.13.0 All-in-One with the 0.1.84 engine component, the desktop installer and the portable ZIP.
 
 What this release line carries:
 
@@ -25,11 +25,11 @@ What this release line carries:
 - A PQ2 kernel sweep (`engine/tests/pq2_sweep.py`, 9 layouts, 8 repetitions each, exact Wilcoxon signed-rank test with Holm correction). On the RTX 5060 Ti the best layout, `2x8x1`, took 98.9 us against 214.7 us for the default `4x4x1`. On the RTX 3080 the tuned layout took 91.0 us against 114.0 us (p = 0.0078). Four invalid layouts were excluded.
 - Volta (V100): CUDA 12 is the official engine. CUDA 13.5 works only through the community `volta-forever` workaround, which is unsupported (one user report, not independently reproduced).
 
-0.12.7 is a manual release: updates come from its release page, not from an automatic update feed. The [Hakua install guide](docs/HAKUA_INSTALL.md) still describes older versions.
+0.13.0 is a manual release: updates come from its release page, not from an automatic update feed. The [Hakua install guide](docs/HAKUA_INSTALL.md) still describes older versions.
 
 Before you install:
 
-1. Use only the Hakua 0.12.7 Windows x64 installer or portable ZIP. In PowerShell, replace the example filename in `Get-FileHash -Algorithm SHA256 -LiteralPath '.\installer.exe'`. Compare the full SHA-256 with the value published by Hakua for that file. Stop if the value is missing or differs.
+1. Use only the Hakua 0.13.0 Windows x64 installer or portable ZIP. In PowerShell, replace the example filename in `Get-FileHash -Algorithm SHA256 -LiteralPath '.\installer.exe'`. Compare the full SHA-256 with the value published by Hakua for that file. Stop if the value is missing or differs.
 2. A matching hash does not identify the publisher. The installer has no Authenticode signature. If Microsoft Defender SmartScreen warns you, stop and verify the source. Do not bypass the warning.
 3. Finish active requests, quit Strata from the tray and stop bundled servers. Back up settings and chat history outside the install folder before updating manually.
 

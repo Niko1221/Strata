@@ -547,8 +547,9 @@ def parser() -> argparse.ArgumentParser:
     tune_commands.add_tune_auto(tune_sp)
     tune_commands.add_presets(sp)
     from strata_cli.launch import cmd as launch_cmd
-    from strata_cli import tts
+    from strata_cli import asr, tts
     tts.add_parser(sp)
+    asr.add_parser(sp)
     launch_cmd.add_parsers(sp)
     monitor_commands.add_status(sp)
     monitor_commands.add_monitor(sp)
@@ -2422,6 +2423,9 @@ def _run(a: argparse.Namespace) -> int:
         if a.command == "tts":
             from strata_cli import tts
             return tts.run(a)
+        if a.command == "asr":
+            from strata_cli import asr
+            return asr.run(a)
         if a.command in ("launch", "connect"):
             from strata_cli.launch import cmd as launch_cmd
             return launch_cmd.run_launch(a) if a.command == "launch" else launch_cmd.run_connect(a)
