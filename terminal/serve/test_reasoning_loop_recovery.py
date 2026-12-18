@@ -122,6 +122,17 @@ class ReasoningLoopRecovery(unittest.TestCase):
         self.assertLess(events[-1][1]['completion_tokens'], 20000)
         self.assertEqual(events[-1][1]['reasoning_recoveries'], 0)
 
+    def test_stop_mode_names_its_cause_only_with_the_phrase_guard_opted_in(self):
+        for period, want in ((1, None), (16, 'reasoning_loop')):
+            with self.subTest(repeat_stop_period=period):
+                engine = RecordingEngine(self.tok, [self.loop])
+                service = Service(engine, self.tok, None)
+                service.answer_room = False
+                service.reasoning_loop_recovery = "stop"
+                service.repeat_stop_period = period
+                done = list(service.run(self.ids, True, [], 40000, {}, threading.Event()))[-1][1]
+                self.assertEqual((done['finish'], done.get('stop_cause')), ('length', want))
+
     def test_stop_mode_ends_a_loop_written_as_one_long_word(self):
         """#1753: the word count never sees the digits, so only the tail's period ends the reply."""
         engine = RecordingEngine(self.tok, ['9^104 = ' + '58747693387' * 3000])

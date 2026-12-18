@@ -198,6 +198,8 @@ def openai_collect(chunks) -> dict:
     out = {"id": last["id"], "object": "chat.completion", "created": last["created"], "model": last["model"],
            "choices": [{"index": 0, "message": msg, "finish_reason": last["choices"][0]["finish_reason"]}],
            "usage": last["usage"]}
+    if last["choices"][0].get("stop_cause"):
+        out["choices"][0]["stop_cause"] = last["choices"][0]["stop_cause"]
     if lps:
         out["choices"][0]["logprobs"] = {"content": lps.get("content", []), "refusal": None, **(
             {"reasoning_content": lps["reasoning_content"]} if lps.get("reasoning_content") else {})}

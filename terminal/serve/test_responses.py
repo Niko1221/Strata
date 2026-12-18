@@ -658,6 +658,21 @@ class OverHttp(Server):
             self.assertLess(len(cut), 40, r)
             self.assert_cut_short(body, cut)
 
+    def test_a_repetition_stop_is_named_beside_the_incomplete_reason_with_the_opt_in(self):
+        # the default stays {"reason": "max_output_tokens"} (the subtest above); with repeat_stop_period the cause
+        # is named, so a client can tell that a larger max_output_tokens would not help
+        self.svc.repeat_stop_tokens, self.svc.repeat_stop_period = 20, 16
+        self.say("{\"a\": \"" + "[unclear] " * 20)
+        for body in ({"model": "m", "input": "json", "reasoning": {"effort": "none"}},
+                     {"model": "m", "input": "json", "reasoning": {"effort": "none"},
+                      "text": {"format": {"type": "json_object"}}}):
+            with self.subTest(json="text" in body):
+                code, r = self.post(body)
+                self.assertEqual(code, 200, r)
+                self.assertEqual((r["status"], r["incomplete_details"]),
+                                 ("incomplete", {"reason": "max_output_tokens", "stop_cause": "repetition"}))
+                self.assertEqual([(o["type"], o["status"]) for o in r["output"]], [("message", "incomplete")])
+
     def test_chat_json_format_cut_is_still_502(self):
         self.say("{\"a\": \"bcdefghijklmnopqrstuvwxyz\"}")
         body = {"model": "m", "messages": [{"role": "user", "content": "json"}], "max_tokens": 8,

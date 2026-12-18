@@ -93,6 +93,10 @@ VISION_START = "<|vision_start|>"
 # broken state that answers one token forever (an issue saw 36,689 tokens of "!"). The config's "repeat_stop_tokens"
 # sets it; 0 turns it off.
 REPEAT_STOP_TOKENS = 256
+# The same guard for a short phrase repeated back to back ("[unclear] " forever, 3 tokens a time), opt-in: with the
+# config's "repeat_stop_period": N (2-64), a run of repeat_stop_tokens tokens that repeats with a period of 2 to N
+# tokens (a whole copy of the phrase at least twice) ends the reply the same way.  1 (the default) keeps only the one-token guard.
+REPEAT_STOP_PERIOD = 1
 
 
 ANSWER_ROOM_MIN_CAP = 1024    # 0.1.45: from this max_tokens on, thinking without a budget is closed early enough to leave room to answer
@@ -110,6 +114,8 @@ INKLING_ROOM_MIN_CAP = 16    # from this max_tokens on an Inkling reply keeps it
 NO_ANSWER_LENGTH = ("[No answer: the model used all of the reply's token limit while thinking. Ask again with a higher max_tokens or a lower "
                     "thinking budget (reasoning_budget_tokens).]")
 NO_ANSWER_STOP = "[No answer: the model ended its reply without writing one. Ask again, or rephrase.]"
+# with repeat_stop_period set: the reply was ended because it repeated itself, so a higher max_tokens would not help
+NO_ANSWER_REPEATED = "[No answer: the model kept repeating the same text while thinking, so Strata stopped it. Ask again, or rephrase.]"
 
 
 FIT_MIN_ROOM = 1024          # #5924: fit_max_tokens never shortens max_tokens below this (a 400 instead; see fit_floor)

@@ -868,6 +868,10 @@ class Assembler:
         if length:
             self.response["status"] = "incomplete"
             self.response["incomplete_details"] = {"reason": "max_output_tokens"}
+            if done.get("stop_cause"):
+                # Strata's own field (only with repeat_stop_period set): the reply was ended because it repeated itself
+                # ("repetition") or its thinking looped ("reasoning_loop"), so a larger max_output_tokens would not help
+                self.response["incomplete_details"]["stop_cause"] = done["stop_cause"]
             return out + [self._with_timings(self.event("response.incomplete", response=self.snapshot()), done)]
         self.response["status"] = "completed"
         self.response["completed_at"] = int(time.time())
