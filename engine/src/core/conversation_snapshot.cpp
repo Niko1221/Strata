@@ -1,4 +1,5 @@
 #include "strata/core/conversation_snapshot.hpp"
+#include "strata/core/park_async_stage.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_fp8.hpp"
 #include "conversation_checked.hpp"
@@ -232,7 +233,8 @@ struct ParkAsync {
     std::vector<Item> items;
     uint8_t* stage = nullptr;
     size_t cap = 0, used = 0;
-    void* host[2] = {nullptr, nullptr};   // pinned, 4 MiB each
+    void* host[2] = {nullptr, nullptr};   // pinned, stepped down from 4 MiB to 512 KiB each
+    size_t piece_bytes = 0;               // allocated size of each host[] bounce buffer
     cudaStream_t stream = nullptr;
     int dev = -1;
     bool active = false;
@@ -240,7 +242,6 @@ struct ParkAsync {
     uint64_t slot_tag = 0;        // its tag, kept past launch for the image's and its layers' tokens
 };
 ParkAsync& park_async() { static ParkAsync a; return a; }
-constexpr size_t kParkPiece = (size_t) 4 << 20;
 bool park_async_on() {
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
     return false;
@@ -1194,19 +1195,32 @@ bool conversation_park_async_begin(size_t need) {
         const int cur = dev;
         (void) cudaSetDevice(a.dev); (void) cudaStreamDestroy(a.stream);
         (void) cudaFreeHost(a.host[0]); (void) cudaFreeHost(a.host[1]); (void) cudaSetDevice(cur);
-        a.stream = nullptr; a.host[0] = a.host[1] = nullptr;
+        a.stream = nullptr; a.host[0] = a.host[1] = nullptr; a.piece_bytes = 0;
     }
     a.dev = dev;
-    if (a.stream == nullptr &&
-        (cudaStreamCreateWithFlags(&a.stream, cudaStreamNonBlocking) != cudaSuccess ||
-         cudaMallocHost(&a.host[0], kParkPiece) != cudaSuccess || cudaMallocHost(&a.host[1], kParkPiece) != cudaSuccess)) {
-        if (a.host[0]) (void) cudaFreeHost(a.host[0]);
-        if (a.host[1]) (void) cudaFreeHost(a.host[1]);
-        if (a.stream) (void) cudaStreamDestroy(a.stream);
-        a.stream = nullptr; a.host[0] = a.host[1] = nullptr;
-        (void) cudaGetLastError();
-        if (a.slot != nullptr) { vram_kv_release(*a.slot); a.slot = nullptr; a.slot_tag = 0; }   // (STRATA_PARK_VRAM_MIB)
-        return false;
+    if (a.stream == nullptr) {
+        const bool stream_ok = cudaStreamCreateWithFlags(&a.stream, cudaStreamNonBlocking) == cudaSuccess;
+        const bool host_ok = stream_ok && allocate_park_async_host_pair(
+            a.host, a.piece_bytes,
+            [](void** p, size_t n) {
+                if (cudaMallocHost(p, n) == cudaSuccess) return true;
+                (void) cudaGetLastError();
+                return false;
+            },
+            [](void* p) { (void) cudaFreeHost(p); });
+        if (!host_ok) {
+            if (a.host[0]) (void) cudaFreeHost(a.host[0]);
+            if (a.host[1]) (void) cudaFreeHost(a.host[1]);
+            if (a.stream) (void) cudaStreamDestroy(a.stream);
+            a.stream = nullptr; a.host[0] = a.host[1] = nullptr; a.piece_bytes = 0;
+            (void) cudaGetLastError();
+            if (a.slot != nullptr) { vram_kv_release(*a.slot); a.slot = nullptr; a.slot_tag = 0; }   // (STRATA_PARK_VRAM_MIB)
+            return false;
+        }
+        if (a.piece_bytes < kParkAsyncPieceSizes[0]) {
+            std::fprintf(stderr, "strata: STRATA_PARK_ASYNC: stepped down pinned staging to 2 x %zu KiB\n",
+                         a.piece_bytes >> 10);
+        }
     }
     if (a.slot != nullptr) {   // STRATA_PARK_VRAM_MIB: the slot stands in for the stage this park
         a.active = true;
@@ -1253,18 +1267,28 @@ bool conversation_park_async_launch(std::string& error) {
         error = std::string("conversation snapshot stage: ") + cudaGetErrorString(e);
         return false;
     }
+    if (a.items.empty()) {
+        a.slot = nullptr;
+        return true;
+    }
+    if (a.piece_bytes == 0 || a.host[0] == nullptr || a.host[1] == nullptr) {
+        a.items.clear();
+        if (a.slot != nullptr) { vram_kv_release(*a.slot); a.slot = nullptr; a.slot_tag = 0; }
+        error = "conversation snapshot stage: missing pinned bounce buffers";
+        return false;
+    }
     // STRATA_PARK_VRAM_MIB: the host copies read the slot; it stays until the image and its K/V layers go (their tokens)
     const uint8_t* stage = a.slot != nullptr ? static_cast<const uint8_t*>(a.slot->p) : a.stage;
     a.slot = nullptr;
-    if (a.items.empty()) return true;
     std::vector<ParkAsync::Item> items;
     items.swap(a.items);
     void* host[2] = {a.host[0], a.host[1]};
+    const size_t piece_bytes = a.piece_bytes;
     cudaStream_t st = a.stream;
     const int dev = a.dev;
     std::lock_guard<std::mutex> lk(a.mu);
     // two pinned pieces in turn: the next piece's DMA runs while this one is copied into its segment
-    a.pending = std::async(std::launch::async, [items = std::move(items), stage, host, st, dev] {
+    a.pending = std::async(std::launch::async, [items = std::move(items), stage, host, piece_bytes, st, dev] {
         conversation_detail::background_thread_placement();
         (void) cudaSetDevice(dev);
         cudaEvent_t done[2] = {nullptr, nullptr};
@@ -1280,8 +1304,8 @@ bool conversation_park_async_launch(std::string& error) {
             held[k] = {nullptr, 0};
         };
         for (const auto& it : items)
-            for (size_t o = 0; e == cudaSuccess && o < it.n; o += kParkPiece) {
-                const size_t n = std::min(kParkPiece, it.n - o);
+            for (size_t o = 0; e == cudaSuccess && o < it.n; o += piece_bytes) {
+                const size_t n = std::min(piece_bytes, it.n - o);
                 land(b);
                 if (e == cudaSuccess) e = cudaMemcpyAsync(host[b], stage + it.at + o, n, cudaMemcpyDeviceToHost, st);
                 if (e == cudaSuccess) e = cudaEventRecord(done[b], st);
