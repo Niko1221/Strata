@@ -92,7 +92,7 @@ __global__ void k_expert_w1(const ExpDesc* __restrict__ tab, const int* __restri
                             const float* __restrict__ zp, const float* __restrict__ zh, const uint8_t* __restrict__ e8p, int K10,
                             float* __restrict__ h) {
     constexpr int ROWS = 4096, COLS = 768;
-    __shared__ float xs[COLS];
+    __shared__ __align__(16) float xs[COLS];
     const int p = pl ? pl[blockIdx.y] : blockIdx.y;
     const int t = p / K10;
     const ExpDesc d = tab[ids[p]];
@@ -103,8 +103,8 @@ __global__ void k_expert_w1(const ExpDesc* __restrict__ tab, const int* __restri
     const int r = blockIdx.x * 8 + warp;
     if (r >= ROWS) return;
     float acc = 0.f;
-    #pragma unroll 4
-    for (int c = lane; c < COLS; c += 32) acc = fmaf(mat_dec(d.c1, d.base, ROWS, COLS, r, c, e8p), xs[c], acc);
+    #pragma unroll
+    for (int sbi = 0; sbi < COLS / 256; ++sbi) acc += lane_dot_sb(d.c1, d.base, ROWS, COLS, r, sbi, xs + sbi * 256, lane, e8p);
     #pragma unroll
     for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
     if (lane == 0) h[(size_t)p * ROWS + r] = acc;
@@ -114,10 +114,12 @@ __global__ void k_expert_w1(const ExpDesc* __restrict__ tab, const int* __restri
 __global__ void k_expert_act(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
                              const float* __restrict__ h, float clamp_scale, float* __restrict__ a) {
     __shared__ float s[128];
-    const int p = pl ? pl[blockIdx.x] : blockIdx.x;
+    const int p = pl ? pl[blockIdx.y] : blockIdx.y;
     const int tid = threadIdx.x;
+
     const bool fw = (tab[ids[p]].flags & 2) != 0;
-    for (int cb = 0; cb < 4096; cb += 128) {
+    {
+        const int cb = blockIdx.x * 128;
         const float x = h[(size_t)p * 4096 + cb + tid];
         const float c = clamp_scale * tanhf(x / clamp_scale);
         const float r = c > 0.f ? c : 0.f;
@@ -137,21 +139,36 @@ __global__ void k_expert_act(const ExpDesc* __restrict__ tab, const int* __restr
 __global__ void k_expert_w2(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
                             const float* __restrict__ a, const uint8_t* __restrict__ e8p, float* __restrict__ y) {
     constexpr int ROWS = 768, COLS = 4096;
-    extern __shared__ float xs[];  // 4096 floats
+    extern __shared__ __align__(16) float xs[];  // 4096 floats
     const int p = pl ? pl[blockIdx.y] : blockIdx.y;
     const ExpDesc d = tab[ids[p]];
     for (int i = threadIdx.x; i < COLS; i += blockDim.x) xs[i] = a[(size_t)p * COLS + i];
     __syncthreads();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int r = blockIdx.x * 8 + warp;
-    if (r >= ROWS) return;
     const uint8_t* base = d.base + d.w2off;
-    float acc = 0.f;
-    #pragma unroll 4
-    for (int c = lane; c < COLS; c += 32) acc = fmaf(mat_dec(d.c2, base, ROWS, COLS, r, c, e8p), xs[c], acc);
+    const int r0 = blockIdx.x * 8;
+    __shared__ float part[8][8];
+    // warp w owns superblocks w and w+8 of the 16 of a row, for all 8 rows of the block (16 independent load chains)
+    float acc[8];
     #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
-    if (lane == 0) y[(size_t)p * ROWS + r] = acc;
+    for (int j = 0; j < 8; ++j) {
+        acc[j] = lane_dot_sb(d.c2, base, ROWS, COLS, r0 + j, warp, xs + warp * 256, lane, e8p) +
+                 lane_dot_sb(d.c2, base, ROWS, COLS, r0 + j, warp + 8, xs + (warp + 8) * 256, lane, e8p);
+    }
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        float v = acc[j];
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if (lane == 0) part[warp][j] = v;
+    }
+    __syncthreads();
+    if (threadIdx.x < 8) {
+        float s = 0.f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) s += part[w][threadIdx.x];
+        y[(size_t)p * ROWS + r0 + threadIdx.x] = s;
+    }
 }
 
 __global__ void k_expert_combine(const float* __restrict__ y, const float* __restrict__ wts, int K10,
@@ -164,6 +181,7 @@ __global__ void k_expert_combine(const float* __restrict__ y, const float* __res
     }
 }
 
+void (*g_probe)(const char*) = nullptr;
 void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaStream_t st) {
     k_latent_prep<<<T, 128, 0, st>>>(z, 768, sc.zp, sc.zh);
 }
@@ -171,12 +189,17 @@ void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaSt
 void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale,
                          const uint8_t* e8p, ExpertScratch& sc, cudaStream_t st) {
     if (np <= 0) return;
+    if (g_probe) g_probe("x_prep");
     k_expert_w1<<<dim3(4096 / 8, np), 256, 0, st>>>(tab, d_ids, d_pairs, sc.zp, sc.zh, e8p, K10, sc.h);
-    k_expert_act<<<np, 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.a);
+    if (g_probe) g_probe("x_w1");
+    k_expert_act<<<dim3(32, np), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.a);
+    if (g_probe) g_probe("x_act");
     k_expert_w2<<<dim3(768 / 8, np), 256, 4096 * sizeof(float), st>>>(tab, d_ids, d_pairs, sc.a, e8p, sc.y);
+    if (g_probe) g_probe("x_w2");
 }
 void launch_expert_combine(const float* y, const float* wts, int T, int K10, __nv_bfloat16* z_out, cudaStream_t st) {
     k_expert_combine<<<T, 256, 0, st>>>(y, wts, K10, z_out);
+    if (g_probe) g_probe("x_combine");
 }
 void launch_routed_experts(const ExpDesc* tab, const int* d_ids, const float* d_wts, const __nv_bfloat16* z, int T,
                            int K10, float clamp_scale, const uint8_t* e8p, ExpertScratch& sc, __nv_bfloat16* z_out,

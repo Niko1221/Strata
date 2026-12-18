@@ -124,6 +124,8 @@ struct Tier {
     int stage_cur = 0;
 };
 
+struct Engine;
+static Engine* g_prof_engine = nullptr;
 struct Engine {
     ncx::Pack pack;
     int max_ctx = 8192, Tmax = 512;
@@ -182,6 +184,51 @@ struct Engine {
     bf16* d_final_h = nullptr;
     float* d_logits = nullptr;
     int logit_rows = 0;
+
+    // ---- optional per-phase GPU timing (NCX_PROF=1): intervals between event marks attributed to the tag of the later mark
+    bool use_graph = std::getenv("NCX_NO_GRAPH") == nullptr;
+    std::vector<std::pair<uint64_t, cudaGraphExec_t>> seg_graphs;
+    int32_t* d_amax_id = nullptr;
+    float* d_amax_val = nullptr;
+    void* d_cublas_ws = nullptr;
+    int argmax_row0() {
+        nc_argmax_f32(d_logits, VOCAB, d_amax_id, d_amax_val, st);
+        int32_t r = 0;
+        CK(cudaMemcpyAsync(&r, d_amax_id, 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+        return (int)r;
+    }
+    bool prof = false;
+    std::vector<cudaEvent_t> pev;
+    std::vector<std::string> ptag;
+    size_t pn = 0;
+    std::vector<std::pair<std::string, double>> pacc;
+    void pmark(const char* tag) {
+        if (!prof) return;
+        if (pev.size() <= pn) { cudaEvent_t e; CK(cudaEventCreate(&e)); pev.push_back(e); ptag.emplace_back(); }
+        CK(cudaEventRecord(pev[pn], st));
+        ptag[pn] = tag;
+        ++pn;
+    }
+    void pflush() {
+        if (!prof || pn == 0) return;
+        CK(cudaStreamSynchronize(st));
+        for (size_t i = 1; i < pn; ++i) {
+            float ms = 0;
+            CK(cudaEventElapsedTime(&ms, pev[i - 1], pev[i]));
+            bool f = false;
+            for (auto& a : pacc) if (a.first == ptag[i]) { a.second += ms; f = true; break; }
+            if (!f) pacc.emplace_back(ptag[i], (double)ms);
+        }
+        pn = 0;
+    }
+    void pprint(int ntok) {
+        if (!prof) return;
+        double tot = 0;
+        for (auto& a : pacc) tot += a.second;
+        for (auto& a : pacc) std::fprintf(stderr, "[prof] %-14s %8.3f ms/token (%4.1f%%)\n", a.first.c_str(), a.second / ntok, 100.0 * a.second / tot);
+        std::fprintf(stderr, "[prof] total GPU-timed %.3f ms/token\n", tot / ntok);
+    }
 
     template <typename T>
     T* dalloc(size_t n, size_t* acct = nullptr) {
@@ -419,6 +466,10 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     CK(cudaStreamCreate(&st));
     if (cublasCreate(&cb) != CUBLAS_STATUS_SUCCESS) { std::fprintf(stderr, "cublasCreate failed\n"); return false; }
     cublasSetStream(cb, st);
+    CK(cudaMalloc(&d_cublas_ws, 32u << 20));
+    cublasSetWorkspace(cb, d_cublas_ws, 32u << 20);
+    d_amax_id = dalloc<int32_t>(1);
+    d_amax_val = dalloc<float>(1);
     d_e8p = dalloc<uint8_t>(2048);
     CK(cudaMemcpy(d_e8p, pack.e8p, 2048, cudaMemcpyHostToDevice));
 
@@ -913,15 +964,18 @@ void Engine::run_dsa(Layer& l, int T) {
 
 void Engine::forward(const int* ids, int T) {
     if (T > Tmax || pos + T > max_ctx) { std::fprintf(stderr, "forward: T=%d pos=%d exceeds limits\n", T, pos); std::exit(4); }
+    pmark("start");
     embed_rows(ids, T);
     nc_embed_to_wide_streams(d_emb, d_streams, T, H, R, st);
     int bi = 0;
-    for (auto& l : L) {
+    auto run_layer = [&](Layer& l) {
         // shortcut-MoE routed branch reads the PRE-mixer residual
         if (l.ffn == 2) {
+            pmark("pre");
             nc_wide_read_rmsnorm(d_streams, l.sc_read, l.sc_norm, d_shortcut, T, H, R, EPS, st, false, nullptr);
             nc_bf16_linear_f32(cb, d_shortcut, l.gate, d_router, T, NEXP, H, st);
             nc_moe_router_topk(d_router, l.router_bias, d_topk_ids, d_topk_wts, T, NEXP, TOPK, ROUTED_SCALE, true, st);
+            pmark("moe_router");
             nc_bf16_linear(cb, d_shortcut, l.down, d_latent, T, LAT, H, st);
             if (tier.full) {
                 ncx::launch_routed_experts(d_exp + (size_t)l.moe_slot * NEXP, d_topk_ids, d_topk_wts, d_latent, T, TOPK, CLAMP, d_e8p, xs,
@@ -929,14 +983,17 @@ void Engine::forward(const int* ids, int T) {
             } else {
                 run_moe_pool(l, T);
             }
+            pmark("moe_experts");
             nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, T, LAT, EPS, st);
             nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, T, H, LAT, st);
+            pmark("moe_norm_up");
         }
         if (l.mixer) {
             nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, T, H, R, EPS, st, false, nullptr);
             if (l.mixer == 1) run_gdp(l, T);
             else run_dsa(l, T);
             nc_wide_write(d_streams, d_mixer, nullptr, l.a_write, l.a_ret, MAX_FORGET, T, H, R, st, false);
+            pmark(l.mixer == 1 ? "mixer_gdp" : "mixer_dsa");
         }
         if (l.ffn == 1) {
             nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, false, nullptr);
@@ -951,6 +1008,34 @@ void Engine::forward(const int* ids, int T) {
             qlin(l.sh_w2, d_shared_inter, T, d_shared_out);
             nc_wide_write(d_streams, d_routed_out, d_shared_out, l.f_write, l.f_ret, MAX_FORGET, T, H, R, st, false);
         }
+        pmark(l.ffn == 1 ? "ffn_dense" : (l.ffn == 2 ? "ffn_moe_rest" : "other"));
+    };
+    // T == 1 decode in FULL mode: the position-independent runs of layers (everything but the DSA layers, whose kernels take
+    // the KV position as an argument) are captured once as CUDA graphs and replayed with one launch per run
+    const bool graphs = use_graph && T == 1 && tier.full && taps_dir.empty() && !prof;
+    const int nl = (int)L.size();
+    for (int i = 0; i < nl;) {
+        if (graphs && L[(size_t)i].mixer != 2) {
+            int j = i;
+            while (j < nl && L[(size_t)j].mixer != 2) ++j;
+            const uint64_t key = (uint64_t)i * 1000 + (uint64_t)j;
+            cudaGraphExec_t ge = nullptr;
+            for (auto& g : seg_graphs) if (g.first == key) ge = g.second;
+            if (!ge) {
+                CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+                for (int k = i; k < j; ++k) run_layer(L[(size_t)k]);
+                cudaGraph_t gr = nullptr;
+                CK(cudaStreamEndCapture(st, &gr));
+                CK(cudaGraphInstantiate(&ge, gr, 0));
+                CK(cudaGraphDestroy(gr));
+                seg_graphs.emplace_back(key, ge);
+            }
+            CK(cudaGraphLaunch(ge, st));
+            bi += j - i;
+            i = j;
+            continue;
+        }
+        run_layer(L[(size_t)i]);
         if (!taps_dir.empty() && pos == 0) {
             const int nt = std::min(T, 24);
             std::vector<float> h((size_t)nt * R * H);
@@ -963,9 +1048,12 @@ void Engine::forward(const int* ids, int T) {
         }
         ++bi;
         cudaError_t e = cudaGetLastError();
-        if (e != cudaSuccess) { std::fprintf(stderr, "CUDA error after block %d (lid %d): %s\n", bi - 1, l.lid, cudaGetErrorString(e)); std::exit(5); }
+        if (e != cudaSuccess) { std::fprintf(stderr, "CUDA error after block %d (lid %d): %s\n", bi - 1, L[(size_t)i].lid, cudaGetErrorString(e)); std::exit(5); }
+        ++i;
     }
     nc_wide_read_rmsnorm(d_streams, readout, final_norm, d_final_h, T, H, R, EPS, st, false, nullptr);
+    pmark("lastnorm");
+    pflush();
     pos += T;
 }
 
@@ -1093,6 +1181,9 @@ int main(int argc, char** argv) {
     }
     Engine e;
     e.taps_dir = taps;
+    e.prof = std::getenv("NCX_PROF") != nullptr;
+    g_prof_engine = &e;
+    if (e.prof) ncx::g_probe = [](const char* t) { g_prof_engine->pmark(t); };
     e.vram_cap_gib = vram_cap;
     e.ram_gib = ram_gib_arg;
     e.want_golden = (cmd == "golden");
@@ -1144,14 +1235,15 @@ int main(int argc, char** argv) {
         }
         int last = (int)(std::max_element(row.begin(), row.end()) - row.begin());
         e.tier.hits = e.tier.misses = e.tier.fetch_bytes = e.tier.ssd_reads = 0;
+        e.pacc.clear();
         double t0 = now_s();
         for (int g = 0; g < gen; ++g) {
             e.forward(&last, 1);
             e.logits(0, 1);
-            CK(cudaMemcpy(row.data(), e.d_logits, VOCAB * 4, cudaMemcpyDeviceToHost));
-            last = (int)(std::max_element(row.begin(), row.end()) - row.begin());
+            last = e.argmax_row0();
         }
         double dt = now_s() - t0, hit = 0;
+        e.pprint(gen);
         stats_now(hit);
         std::fprintf(stderr, "[bench] decode %d tokens: %.2fs = %.2f tok/s (expert hit rate %.3f, fetched %.2f GiB, SSD reads %llu)\n", gen, dt, gen / dt, hit,
                      e.tier.fetch_bytes / 1073741824.0, (unsigned long long)e.tier.ssd_reads);
@@ -1206,8 +1298,7 @@ int main(int argc, char** argv) {
                 if (last == 2) break;  // </s>
                 e.forward(&last, 1);
                 e.logits(0, 1);
-                CK(cudaMemcpy(row.data(), e.d_logits, VOCAB * 4, cudaMemcpyDeviceToHost));
-                last = (int)(std::max_element(row.begin(), row.end()) - row.begin());
+            last = e.argmax_row0();
             }
             double t2 = now_s();
             std::printf("GEN %s prefill %zu tok %.3fs | decode %zu tok %.3fs (%.1f tok/s) :", id.c_str(), ids.size(), t1 - t0, outv.size(), t2 - t1,
@@ -1241,8 +1332,7 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
             e.forward(&last, 1);
             e.logits(0, 1);
-            CK(cudaMemcpy(row.data(), e.d_logits, VOCAB * 4, cudaMemcpyDeviceToHost));
-            last = (int)(std::max_element(row.begin(), row.end()) - row.begin());
+            last = e.argmax_row0();
         }
         if (gen) std::printf("\ndecode %d tokens: %.3fs (%.2f tok/s)\n", gen, now_s() - tg, gen / (now_s() - tg));
         else std::printf(" %d\n", last);
