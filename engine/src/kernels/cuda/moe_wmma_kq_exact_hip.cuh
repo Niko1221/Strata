@@ -32,7 +32,7 @@ __device__ __forceinline__ kqp_moe_i32x8_t kqp_moe_wmma_s8_8(
     return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, fa, true, fb, c, false);
 }
 #elif defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || \
-      defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
+      defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__))
 #define KQP_MOE_WMMA_GFX12 0
 #define KQP_MOE_WMMA_GFX11 1
 #define KQP_MOE_HAS_WMMA   1

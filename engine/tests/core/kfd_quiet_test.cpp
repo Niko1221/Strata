@@ -61,6 +61,7 @@ const char* kCpuNode = "cpu_cores_count 16\nsimd_count 0\nmem_banks_count 1\ngfx
 const char* k780M = "cpu_cores_count 0\nsimd_count 24\nmem_banks_count 1\ngfx_target_version 110003\nvendor_id 4098\ndevice_id 5567\n";
 const char* k890M = "simd_count 32\ngfx_target_version 110500\n";
 const char* k8060S = "simd_count 80\r\ngfx_target_version 110501\r\n";   // \r tolerated: the number ends at the first non-digit
+const char* k840M = "simd_count 8\ngfx_target_version 110502\n";         // Radeon 840M (Krackan Point, gfx1152)
 const char* k7900 = "simd_count 192\ngfx_target_version 110000\n";        // a discrete RX 7900 XTX
 const char* kR9700 = "simd_count 128\ngfx_target_version 120001\n";
 
@@ -83,12 +84,14 @@ void topology() {
     CHECK(cls({kCpuNode, k780M}));
     CHECK(cls({kCpuNode, k890M}));
     CHECK(cls({kCpuNode, k8060S}));
+    CHECK(cls({kCpuNode, k840M}));
     CHECK(!cls({}));                        // no topology (no KFD, another OS, a container without /sys/class/kfd)
     CHECK(!cls({kCpuNode}));                // no GPU node
     CHECK(!cls({kCpuNode, k7900}));         // a discrete gfx11
     CHECK(!cls({kCpuNode, kR9700}));
     CHECK(!cls({kCpuNode, k780M, k7900}));  // a 780M beside a discrete card: not the class (the card keeps its path)
     CHECK(!cls({kCpuNode, k890M, kR9700}));
+    CHECK(!cls({kCpuNode, k840M, k7900}));
     // the value: only in the class, only with the switches on, never over the caller's own value
     CHECK(xfer_value(true, nullptr, nullptr, nullptr) != nullptr && std::string(xfer_value(true, nullptr, nullptr, nullptr)) == "1000000");
     CHECK(xfer_value(false, nullptr, nullptr, nullptr) == nullptr);

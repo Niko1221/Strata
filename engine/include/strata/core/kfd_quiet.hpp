@@ -1,4 +1,4 @@
-// Keeping the KFD quiet while our GPU queues are busy, on an integrated gfx11 GPU under Linux (gfx1103, gfx1150, gfx1151).
+// Keeping the KFD quiet while our GPU queues are busy, on an integrated gfx11 GPU under Linux (gfx1103, gfx1150, gfx1151, gfx1152).
 //
 // Radeon 780M (gfx1103), Linux, p2006: the GPU resets when the kernel evicts the process's queues while a dispatch is in flight.
 // The eviction comes from page moves inside memory the GPU reaches as a userptr (the registered expert arena; pageable copies the
@@ -195,9 +195,9 @@ inline Node parse_node_properties(const std::string& text) {
     return n;
 }
 
-/// gfx1103 = 110003, gfx1150 = 110500, gfx1151 = 110501 (major * 10000 + minor * 100 + stepping).  All three exist only as
-/// integrated GPUs.
-inline bool gfx_in_class(int64_t gfx) { return gfx == 110003 || gfx == 110500 || gfx == 110501; }
+/// gfx1103 = 110003, gfx1150 = 110500, gfx1151 = 110501, gfx1152 = 110502 (major * 10000 + minor * 100 + stepping).  All four exist
+/// only as integrated GPUs (Krackan Point is gfx1152); the class is what igpu_kfd_settle_default (arch_defaults.cpp) names.
+inline bool gfx_in_class(int64_t gfx) { return gfx == 110003 || gfx == 110500 || gfx == 110501 || gfx == 110502; }
 
 /// The class: at least one GPU node, and every GPU node one of the three.  A machine with any other GPU beside them (a discrete
 /// card) is not the class, so its path stays the old one.

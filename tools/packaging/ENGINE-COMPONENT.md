@@ -98,7 +98,7 @@ the manifest file (which holds every file's hash), used as the package's digest 
 
 ## What each target's package holds
 
-Variants in the release: Windows `cuda13`, `cuda12`, `rx9070`, `rdna3`, `rdna2`, `strixpoint` (0.2.34: gfx1150, Radeon 890M / 880M); Linux `cuda13`, `cuda12`, `rx9070`, `rx7900`, `halo`, `rx6000`, plus
+Variants in the release: Windows `cuda13`, `cuda12`, `rx9070`, `rdna3`, `rdna2`, `strixpoint` (0.2.34: gfx1150, Radeon 890M / 880M; + gfx1152 = Radeon 860M / 840M, unvalidated); Linux `cuda13`, `cuda12`, `rx9070`, `rx7900`, `halo`, `rx6000`, plus
 the SYCL and Metal packages, and (0.2.7.1) Linux ARM64 `cuda13` for the NVIDIA DGX Spark.
 
 | Package | Built on | Contents | Notes |
