@@ -251,6 +251,9 @@ public:
     uint64_t vram_bytes() const { return vram_; }
     int64_t n_draft_vocab() const { return n_dvocab_; }
     int n_embd() const { return N_; }
+    int64_t vocab_size() const { return vocab_; }
+    // A dedicated target can differ from the main engine's compiled geometry.
+    void set_bidirectional_block() { bidirectional_block_ = true; }
     int n_layers() const { return L_; }
     int n_kv_heads() const { return NKV_; }
     int mask_token() const { return mask_token_; }   ///< the token whose embedding fills the block's 7 mask rows (the split engine stages the block's embeddings itself)
@@ -329,6 +332,7 @@ private:
     std::vector<int> taps_;
     std::string pack_tap_, pack_source_;
     int64_t vocab_ = 0;
+    bool bidirectional_block_ = false;
 
     // target pieces
     EmbedFn embed_;

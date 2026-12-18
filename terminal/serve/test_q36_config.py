@@ -19,6 +19,16 @@ def cfg(**kw):
 
 
 class Q36Config(unittest.TestCase):
+    def test_manual_dflash2_keeps_the_q36_pack_and_window(self):
+        flags = ["--draft", "dflash2", "--draft-model", "/m/q36.pack", "--spec", "6", "--draft-conf", "0.35"]
+        c = cfg(parallel=1, drafting="manual", args=cfg()["args"][:-2] + flags)
+        args = engine_args(c, announce=False)
+        self.assertNotIn("--mtp", args)
+        self.assertNotIn("--batch", args)
+        for key, value in zip(flags[::2], flags[1::2]):
+            self.assertEqual(args.count(key), 1)
+            self.assertEqual(args[args.index(key) + 1], value)
+
     def test_parallel_becomes_batch(self):
         a = engine_args(cfg(parallel=4))
         self.assertEqual(a[a.index("--batch") + 1], "4")
