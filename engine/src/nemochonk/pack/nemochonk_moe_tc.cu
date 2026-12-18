@@ -18,6 +18,8 @@
 #include "../../include/strata/nemochonk/nemochonk_kernels.hpp"
 #endif
 
+#include "nemochonk_cuda_stage.cuh"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -72,9 +74,10 @@ __global__ void wide_write_kernel(
     const float* __restrict__ src = streams_in + static_cast<size_t>(m) * 3u * dim;
     float*       __restrict__ dst = streams_out + static_cast<size_t>(m) * 3u * dim;
     const float u = update[static_cast<size_t>(m) * dim + i];
-    dst[0u * dim + i] = g0 * src[0u * dim + i] + w0 * u;
-    dst[1u * dim + i] = g1 * src[1u * dim + i] + w1 * u;
-    dst[2u * dim + i] = g2 * src[2u * dim + i] + w2 * u;
+    // Explicit round-to-nearest mul/add (no FMA contraction): bit-identical to the host path
+    dst[0u * dim + i] = __fadd_rn(__fmul_rn(g0, src[0u * dim + i]), __fmul_rn(w0, u));
+    dst[1u * dim + i] = __fadd_rn(__fmul_rn(g1, src[1u * dim + i]), __fmul_rn(w1, u));
+    dst[2u * dim + i] = __fadd_rn(__fmul_rn(g2, src[2u * dim + i]), __fmul_rn(w2, u));
 }
 
 } // namespace dev
@@ -240,7 +243,38 @@ void wide_write(
 ) {
     const float w0 = w[0], w1 = w[1], w2 = w[2];
     const float g0 = gamma[0], g1 = gamma[1], g2 = gamma[2];
+#if (defined(__CUDACC__) || defined(__HIPCC__)) && !defined(NEMOCHONK_SIM_GPU)
+    const auto native_st = stream.native_handle();
+#endif
     stream.enqueue([=]() {
+#if (defined(__CUDACC__) || defined(__HIPCC__)) && !defined(NEMOCHONK_SIM_GPU)
+        // Real device WideResidual write (rows masked off by `active_mask` are zeroed
+        // on the host afterwards, so the device path needs no mask argument).
+        if (M > 0u && dim > 0u) {
+            devstage::Stager sg(native_st);
+            const size_t n3 = static_cast<size_t>(M) * 3u * dim;
+            const float* d_in  = sg.in(streams_in, n3);
+            const float* d_upd = sg.in(update, static_cast<size_t>(M) * dim);
+            float*       d_out = sg.out(streams_out, n3);
+            if (sg.ok()) {
+                const dim3 grid((dim + 127u) / 128u, M);
+                dev::wide_write_kernel<<<grid, 128u, 0, native_st>>>(d_in, d_upd, w0, w1, w2, g0, g1, g2, d_out, M, dim);
+            }
+            const bool dev_ok = sg.finish("wide_write_kernel");
+            gpu::note_device_launch(dev_ok);
+            if (dev_ok) {
+                // The pack engine passes host buffers here (staged above)
+                if (active_mask != nullptr) {
+                    for (uint32_t m = 0u; m < M; ++m) {
+                        if (active_mask[m] == 0u) {
+                            std::fill_n(streams_out + static_cast<size_t>(m) * 3u * dim, static_cast<size_t>(3u) * dim, 0.0f);
+                        }
+                    }
+                }
+                return;
+            }
+        }
+#endif
         const float ws[3] = {w0, w1, w2};
         const float gs[3] = {g0, g1, g2};
         for (uint32_t m = 0u; m < M; ++m) {

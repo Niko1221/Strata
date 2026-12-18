@@ -56,12 +56,77 @@ PROFILE_NAMES = {
     4: "DrafterShard",
 }
 
-EXPECTED_ARCH_FOR_PROFILE = {
-    0: "nemochonk_nano_v31",
-    1: "nemochonk_nano_v31",
-    3: "nemochonk_vision_v31",
-    4: "nemochonk_dmtp5_v31",
+# (profile, architecture) -> (kind, real). The real release packs use the
+# `nemochonk_mistral5_*` / `nemochonk_pixtral_*` tags (the real DMTP5 pack is header
+# profile 0); the synthetic CTest fixtures use the older `nemochonk_*_v31` tags.
+ARCH_RULES = {
+    (0, "nemochonk_mistral5_nano_95b_a7b"): ("core", True),
+    (1, "nemochonk_mistral5_nano_95b_a7b"): ("core", True),
+    (0, "nemochonk_mistral5_nano_95b_a7b_dmtp5"): ("drafter", True),
+    (4, "nemochonk_mistral5_nano_95b_a7b_dmtp5"): ("drafter", True),
+    (3, "nemochonk_pixtral_vision_30l"): ("vision", True),
+    (0, "nemochonk_nano_v31"): ("core", False),
+    (1, "nemochonk_nano_v31"): ("core", False),
+    (3, "nemochonk_vision_v31"): ("vision", False),
+    (4, "nemochonk_dmtp5_v31"): ("drafter", False),
 }
+
+
+def accepted_archs(profile: int) -> List[str]:
+    return [a for (p, a) in ARCH_RULES if p == profile]
+
+
+CODEC_IDS_BY_NAME = {
+    "S2_K": 2, "S3_K": 3, "S4_K": 4, "S5_K": 5, "S6_K": 6, "S2_E8P": 7, "S8_K": 8, "MXFP4": 9,
+    "BF16": 16, "F32": 17, "I32": 18, "I16": 19, "U16": 20, "F16": 20, "U8": 21, "I8": 21,
+}
+ELEM_BYTES = {16: 2, 17: 4, 18: 4, 19: 2, 20: 2, 21: 1}
+
+
+def encoded_matrix_bytes(rows: int, cols: int, code: int) -> Optional[int]:
+    n = rows * cols
+    if code in ELEM_BYTES:
+        return n * ELEM_BYTES[code]
+    if code == CODEC_MXFP4:
+        return n // 2 + n // 32
+    sb = SB_BYTES_256.get(code)
+    return None if sb is None else (n // 256) * sb
+
+
+def tensor_code_id(t: Dict[str, Any]) -> Optional[int]:
+    cid = t.get("code_id")
+    if isinstance(cid, int) and not isinstance(cid, bool):
+        return cid
+    fmt = t.get("format") or t.get("dtype") or t.get("codec")
+    return CODEC_IDS_BY_NAME.get(str(fmt).upper()) if fmt is not None else None
+
+
+def shape_rows_cols(shape: Any) -> Optional[Tuple[int, int]]:
+    if not isinstance(shape, list) or not shape or not all(isinstance(d, int) and d >= 0 for d in shape):
+        return None
+    if len(shape) == 1:
+        return 1, shape[0]
+    r = 1
+    for d in shape[:-1]:
+        r *= d
+    return r, shape[-1]
+
+
+def fwht128(x: List[float]) -> List[float]:
+    """Normalized 128-block Walsh-Hadamard transform (same as engine fwht128_inplace)."""
+    out = list(x)
+    inv = 1.0 / math.sqrt(128.0)
+    for b0 in range(0, len(out) - len(out) % 128, 128):
+        h = 1
+        while h < 128:
+            for i in range(b0, b0 + 128, 2 * h):
+                for j in range(i, i + h):
+                    u, v = out[j], out[j + h]
+                    out[j], out[j + h] = u + v, u - v
+            h *= 2
+        for i in range(b0, b0 + 128):
+            out[i] *= inv
+    return out
 
 CODEC_S2_K = 2
 CODEC_S3_K = 3
@@ -246,6 +311,80 @@ def _dequant_selfcheck_record(code_id: int, raw: bytes, e8p_tab: Optional[List[T
                     q = float(lo | (hi << 4)) - half
                 out[base + j] = q * eff
     return out
+
+
+def _verify_section5_json(
+    s5: bytes, e8p_tab: Optional[List[Tuple[int, ...]]]
+) -> Tuple[bool, List[Dict[str, Any]], int, str]:
+    """Real-pack Section 5: u32 json_len + JSON {version, seed, x_offset, records[]} + blob.
+
+    Each record's encoded bytes are decoded and compared to the stored fp16 reference
+    (1e-3 relative) and to dot_f32 = dot(dec, x), dot_fwht128 = dot(dec, FWHT128(x))
+    (1e-4 of sum |dec * x|). Offsets are relative to the blob start (4 + json_len).
+    Returns (ok, records, version, error).
+    """
+    recs_out: List[Dict[str, Any]] = []
+    json_len = struct.unpack_from("<I", s5, 0)[0]
+    if json_len == 0 or 4 + json_len > len(s5) or s5[4:5] != b"{":
+        return False, recs_out, 0, f"Invalid Section 5: neither STCHK31\\0 header nor u32 json_len + JSON (json_len={json_len})"
+    try:
+        j = json.loads(s5[4 : 4 + json_len].decode("utf-8"))
+    except Exception as exc:
+        return False, recs_out, 0, f"Section 5 JSON parse error: {exc}"
+    ver = j.get("version") if isinstance(j, dict) else None
+    recs = j.get("records") if isinstance(j, dict) else None
+    x_off = j.get("x_offset") if isinstance(j, dict) else None
+    if ver not in (31, 11) or not isinstance(recs, list) or not recs or not isinstance(x_off, int):
+        return False, recs_out, ver if isinstance(ver, int) else 0, \
+            f"Section 5 JSON has unsupported version={ver!r} or no records / x_offset"
+    blob = s5[4 + json_len :]
+    for ri, r in enumerate(recs):
+        where = f"Section 5 record {ri}"
+        try:
+            cid, n = int(r["code_id"]), int(r["n_elems"])
+            eo, eb, do = int(r["enc_offset"]), int(r["enc_bytes"]), int(r["dec_f16_offset"])
+        except Exception:
+            return False, recs_out, ver, f"{where} lacks code_id / n_elems / enc_offset / enc_bytes / dec_f16_offset"
+        cname = CODEC_NAMES.get(cid)
+        if cname is None or cid in (CODEC_BF16, CODEC_F32):
+            return False, recs_out, ver, f"{where} has unsupported code_id={cid}"
+        if r.get("code") is not None and r.get("code") != cname:
+            return False, recs_out, ver, f"{where} code {r.get('code')!r} does not match code_id={cid} ({cname})"
+        unit = 32 if cid == CODEC_MXFP4 else 256
+        if n <= 0 or n % unit != 0 or n % 128 != 0:
+            return False, recs_out, ver, f"{where} ({cname}) has invalid n_elems={n}"
+        if eb != encoded_matrix_bytes(1, n, cid):
+            return False, recs_out, ver, f"{where} ({cname}) enc_bytes={eb} != {encoded_matrix_bytes(1, n, cid)}"
+        if eo + eb > len(blob) or do + 2 * n > len(blob) or x_off + 4 * n > len(blob) or min(eo, do, x_off) < 0:
+            return False, recs_out, ver, f"{where} ({cname}) enc/dec/x range exceeds the Section 5 blob"
+        got = _dequant_selfcheck_record(cid, blob[eo : eo + eb], e8p_tab)
+        ref = struct.unpack_from(f"<{n}e", blob, do)
+        x = struct.unpack_from(f"<{n}f", blob, x_off)
+        max_abs = 0.0
+        max_rel = 0.0
+        for ei in range(n):
+            d = abs(got[ei] - ref[ei])
+            if math.isnan(d) or d > 1e-3 * abs(ref[ei]) + 1e-7:
+                return False, recs_out, ver, f"{where} ({cname}) decode mismatch at elem {ei}: got={got[ei]}, fp16 reference={ref[ei]}"
+            max_abs = max(max_abs, d)
+            if ref[ei] != 0.0:
+                max_rel = max(max_rel, d / abs(ref[ei]))
+        rec = {"code": cname, "code_id": cid, "n_elems": n, "max_abs_err": max_abs, "max_rel_err": max_rel}
+        if "dot_f32" in r and "dot_fwht128" in r:
+            xf = fwht128(list(x))
+            dot = sum(g * xv for g, xv in zip(got, x))
+            dotw = sum(g * xv for g, xv in zip(got, xf))
+            mag = sum(abs(g * xv) for g, xv in zip(got, x))
+            magw = sum(abs(g * xv) for g, xv in zip(got, xf))
+            rec.update({"dot_f32_ref": r["dot_f32"], "dot_f32_got": dot,
+                        "dot_fwht_ref": r["dot_fwht128"], "dot_fwht_got": dotw})
+            if not abs(dot - float(r["dot_f32"])) <= 1e-4 * mag + 1e-6:
+                return False, recs_out, ver, f"{where} ({cname}) dot(dec, x)={dot} != stored dot_f32 {r['dot_f32']}"
+            if not abs(dotw - float(r["dot_fwht128"])) <= 1e-4 * magw + 1e-6:
+                return False, recs_out, ver, f"{where} ({cname}) dot(dec, FWHT128(x))={dotw} != stored dot_fwht128 {r['dot_fwht128']}"
+        rec["ok"] = True
+        recs_out.append(rec)
+    return True, recs_out, ver, ""
 
 
 # -----------------------------------------------------------------------------
@@ -633,7 +772,6 @@ def audit_strata_file(
         report["errors"].append(f"Missing Section 0 ZSTD manifest in '{path}'")
         return finish()
 
-    expected_arch = EXPECTED_ARCH_FOR_PROFILE[profile]
     manifests: List[Dict[str, Any]] = []
     for idx, pt in enumerate(parts):
         s0 = pt["sections"][0]
@@ -655,24 +793,60 @@ def audit_strata_file(
         if not isinstance(part_arch, str) or not part_arch:
             report["errors"].append(f"Part {idx + 1} Section 0 manifest missing 'arch'")
             return finish()
-        if part_arch != expected_arch:
+        if (profile, part_arch) not in ARCH_RULES:
             report["errors"].append(
-                f"Part {idx + 1} arch mismatch for profile {profile}: got '{part_arch}', expected '{expected_arch}'"
+                f"Part {idx + 1} arch mismatch for profile {profile}: got '{part_arch}', "
+                f"expected one of {accepted_archs(profile)}"
             )
         manifests.append(m)
 
     manifest = manifests[0]
     report["arch"] = _find_manifest_key(manifest, "arch") or _find_manifest_key(manifest, "architecture")
+    kind, real_pack = ARCH_RULES.get((profile, report["arch"]), ("unknown", False))
+    report["kind"] = kind
+    # Golden-36 top-1 recorded by the packer (committed QAT step, or step 0 on fallback)
+    sq = manifest.get("stage3_qat_summary")
+    if isinstance(sq, dict):
+        g36 = sq.get("step0_golden36") if sq.get("fallback_to_step0") else sq.get("continuous_best_golden36")
+        if not isinstance(g36, dict):
+            g36 = sq.get("step0_golden36")
+        if isinstance(g36, dict) and isinstance(g36.get("top1"), (int, float)):
+            report["golden36_top1_pct"] = round(float(g36["top1"]) * 100.0, 4)
+            report["golden36_positions"] = g36.get("positions")
+    if real_pack:
+        fv = manifest.get("format_version")
+        if not isinstance(fv, str):
+            report["errors"].append("Real pack manifest missing 'format_version'")
+        elif fv != "strata_v3.1_c1.2":
+            report["warnings"].append(f"Manifest format_version {fv!r} (this audit knows strata_v3.1_c1.2)")
+        mp = manifest.get("profile")
+        if isinstance(mp, int) and not isinstance(mp, bool) and mp != profile:
+            report["errors"].append(f"Manifest profile {mp} does not match header profile {profile}")
+        if isinstance(mp, str) and (("VISION" in mp) != (profile == 3)):
+            report["errors"].append(f"Manifest profile {mp!r} does not match header profile {profile}")
 
-    # vocab_size sanity
+    trunk_tensors = manifest.get("trunk_tensors") if isinstance(manifest.get("trunk_tensors"), list) else []
+    trunk_map = {t["name"]: t for t in trunk_tensors if isinstance(t, dict) and isinstance(t.get("name"), str)}
+
+    # vocab_size: the key (fixtures) or, on real core packs, the tok_embeddings / output.weight rows
     vocab_val = _find_manifest_key(manifest, "vocab_size")
     if vocab_val is not None:
         if not isinstance(vocab_val, int) or isinstance(vocab_val, bool) or vocab_val <= 0 or vocab_val > 16777216:
             report["errors"].append(f"Invalid manifest vocab_size={vocab_val!r}")
         else:
             report["vocab_size"] = vocab_val
-    elif profile in (0, 1):
-        report["errors"].append("Core pack manifest missing required 'vocab_size'")
+    elif kind == "core" and ("tok_embeddings.weight" in trunk_map or "output.weight" in trunk_map):
+        rows = set()
+        for nm in ("tok_embeddings.weight", "output.weight"):
+            shp = trunk_map.get(nm, {}).get("shape")
+            if nm in trunk_map:
+                rows.add(shp[0] if isinstance(shp, list) and len(shp) == 2 and isinstance(shp[0], int) else -1)
+        if len(rows) != 1 or min(rows) <= 0 or max(rows) > 16777216:
+            report["errors"].append(f"Vocab from tok_embeddings / output.weight rows is inconsistent: {sorted(rows)}")
+        else:
+            report["vocab_size"] = rows.pop()
+    elif kind == "core":
+        report["errors"].append("Core pack manifest has neither 'vocab_size' nor tok_embeddings / output.weight")
     elif profile == 4:
         sv = _find_manifest_key(manifest, "screen_vocab_size")
         if sv is None and isinstance(manifest.get("dmtp5"), dict):
@@ -686,8 +860,6 @@ def audit_strata_file(
     sec4_len = sum(p["sections"][4]["byte_length"] for p in parts)
     sec5_len = sum(p["sections"][5]["byte_length"] for p in parts)
 
-    trunk_tensors = manifest.get("trunk_tensors") if isinstance(manifest.get("trunk_tensors"), list) else []
-    trunk_map = {t["name"]: t for t in trunk_tensors if isinstance(t, dict) and isinstance(t.get("name"), str)}
     sec2_list = (
         manifest.get("section2_preknowing")
         or manifest.get("section2_layout")
@@ -715,14 +887,71 @@ def audit_strata_file(
             report["errors"].append(f"Section 2 blob {b.get('name')!r} out of Section 2 bounds")
             break
 
+    # Real packs: bytes == shape x codec, 256 B aligned offsets, no overlapping trunk tensors
+    def check_layout(what: str, t: Dict[str, Any]) -> bool:
+        nm = t.get("name")
+        code = tensor_code_id(t)
+        rc = shape_rows_cols(t.get("shape"))
+        if code is None or rc is None:
+            report["errors"].append(f"{what} {nm!r} has unknown format/dtype or shape")
+            return False
+        rows, cols = rc
+        n = rows * cols
+        if n == 0 or (code in SB_BYTES_256 and code not in (CODEC_MXFP4, CODEC_BF16, CODEC_F32) and n % 256 != 0) or \
+                (code == CODEC_MXFP4 and cols % 32 != 0):
+            report["errors"].append(f"{what} {nm!r} shape {t.get('shape')} does not fit codec {code}")
+            return False
+        want = encoded_matrix_bytes(rows, cols, code)
+        if want is None or t.get("bytes") != want:
+            report["errors"].append(f"{what} {nm!r} bytes={t.get('bytes')} != {want} for shape {t.get('shape')} codec {code}")
+            return False
+        if t.get("offset", -1) % TENSOR_ALIGN != 0:
+            report["errors"].append(f"{what} {nm!r} offset {t.get('offset')} is not 256 B aligned")
+            return False
+        return True
+
+    if real_pack:
+        spans = []
+        for t in trunk_tensors:
+            if not isinstance(t, dict) or not check_layout("Trunk tensor", t):
+                break
+            spans.append((t["offset"], t["offset"] + t["bytes"], t["name"]))
+        spans.sort()
+        for k in range(1, len(spans)):
+            if spans[k][0] < spans[k - 1][1]:
+                report["errors"].append(f"Trunk tensors {spans[k - 1][2]!r} and {spans[k][2]!r} overlap")
+                break
+        for b in sec2_items:
+            if not check_layout("Section 2 blob", b):
+                break
+
     # Profile-specific deep validation
     e8p_tab: Optional[List[Tuple[int, ...]]] = None
-    if profile in (0, 1):
+    if "sq.e8p_tables" in trunk_map and trunk_map["sq.e8p_tables"].get("bytes") == 2048:
+        raw_e8p = _read_unified_range(parts, 1, trunk_map["sq.e8p_tables"]["offset"], 2048)
+        e8p_tab = [tuple(raw_e8p[i * 8 : (i + 1) * 8]) for i in range(256)]
+
+    if kind == "core" or (kind == "drafter" and real_pack):
         if sec1_len == 0:
             report["errors"].append("Core pack missing non-empty Section 1 trunk arena")
 
         n_moe = _find_first_present(manifest, ("n_moe_layers", "num_moe_layers", "num_physical_layers"))
         n_exp = _find_first_present(manifest, ("n_experts", "num_experts_per_layer", "num_experts"))
+        if n_moe is None:
+            # Real DMTP5 pack: no layer-count key; one MoE layer (`mtp_layers.0.router_biases`)
+            rb = [t for t in trunk_tensors if isinstance(t, dict) and str(t.get("name", "")).endswith(".router_biases")]
+            if rb:
+                n_moe = len(rb)
+                if n_exp is None and isinstance(rb[0].get("shape"), list) and rb[0]["shape"]:
+                    n_exp = rb[0]["shape"][0]
+        # expert matrix shapes: w1 [expert_hidden, latent], w2 [latent, expert_hidden]
+        latent = 768
+        for t in trunk_tensors:
+            if isinstance(t, dict) and str(t.get("name", "")).endswith("routed_expert_down_proj.weight") and \
+                    isinstance(t.get("shape"), list) and t["shape"]:
+                latent = t["shape"][0]
+                break
+        expert_hidden = _find_first_present(manifest, ("expert_hidden_dim", "moe_intermediate_size")) or 4096
         if not isinstance(n_moe, int) or isinstance(n_moe, bool) or not isinstance(n_exp, int) or isinstance(n_exp, bool) or n_moe <= 0 or n_exp <= 0:
             report["errors"].append("Core pack manifest missing valid n_moe_layers / n_experts")
         else:
@@ -736,8 +965,14 @@ def audit_strata_file(
                 s3_flags = 0
                 for pt in parts:
                     s3_flags |= pt["sections"][3]["flags"]
+                # Section 3 flags bit 0 announces a trailing u16 vram_load_order; the real packs set
+                # flags=1 on every section without one, so the order is taken only when it fits.
                 has_order = (s3_flags & 1) != 0
                 need_bytes = expected_experts * (34 if has_order else 32)
+                if has_order and (not (need_bytes <= len(s3_raw) < need_bytes + PAGE_ALIGN) or
+                                  not any(s3_raw[expected_experts * 32 : expected_experts * 34])):
+                    has_order = False  # no order written, or only the all-zero 16 KiB padding
+                    need_bytes = expected_experts * 32
                 if len(s3_raw) < need_bytes or (len(s3_raw) - need_bytes) >= PAGE_ALIGN:
                     report["errors"].append(
                         f"Section 3 byte length {len(s3_raw)} does not match expected {expected_experts} experts"
@@ -745,8 +980,12 @@ def audit_strata_file(
                 else:
                     slabs: List[Tuple[int, int, int]] = []
                     hist: Dict[str, int] = {}
+                    entries = [EXP_STRUCT.unpack_from(s3_raw, i * 32) for i in range(expected_experts)]
+                    # Real packs: aux0/aux1 = w1/w2 byte lengths (aux0 == w2_offset); fixtures: lid / p_hit float
+                    aux_bytes = all(e[9] != 0 and e[8] == e[7] for e in entries)
+                    report["expert_aux"] = "w1_w2_bytes" if aux_bytes else "lid_p_hit"
                     for i in range(expected_experts):
-                        eid, c1, c2, _, _, boff, bbytes, w2off, _, aux1 = EXP_STRUCT.unpack_from(s3_raw, i * 32)
+                        eid, c1, c2, _, _, boff, bbytes, w2off, aux0, aux1 = entries[i]
                         if eid >= n_exp:
                             report["errors"].append(f"Expert entry {i} has expert_id={eid} >= {n_exp}")
                             break
@@ -762,9 +1001,23 @@ def audit_strata_file(
                         if c1 not in CODEC_NAMES or c2 not in CODEC_NAMES:
                             report["errors"].append(f"Expert entry {i} invalid codec ids ({c1}, {c2})")
                             break
-                        p_hit = struct.unpack("<f", struct.pack("<I", aux1))[0]
-                        if not math.isfinite(p_hit) or p_hit < 0.0 or p_hit > 1.0:
-                            report["errors"].append(f"Expert entry {i} invalid STRP p_hit={p_hit}")
+                        if aux_bytes:
+                            w1_b = encoded_matrix_bytes(expert_hidden, latent, c1)
+                            w2_b = encoded_matrix_bytes(latent, expert_hidden, c2)
+                            want_body = ((w2off + aux1 + PAGE_ALIGN - 1) // PAGE_ALIGN) * PAGE_ALIGN
+                            if aux0 != w1_b or aux1 != w2_b or bbytes != want_body:
+                                report["errors"].append(
+                                    f"Expert entry {i} ({CODEC_NAMES[c1]}, {CODEC_NAMES[c2]}) w1/w2 bytes {aux0}/{aux1} "
+                                    f"body {bbytes} do not match codec sizes {w1_b}/{w2_b}"
+                                )
+                                break
+                        else:
+                            p_hit = struct.unpack("<f", struct.pack("<I", aux1))[0]
+                            if not math.isfinite(p_hit) or p_hit < 0.0 or p_hit > 1.0:
+                                report["errors"].append(f"Expert entry {i} invalid STRP p_hit={p_hit}")
+                                break
+                        if real_pack and eid != i % n_exp:
+                            report["errors"].append(f"Expert entry {i} has expert_id={eid} (expected {i % n_exp})")
                             break
                         n1 = CODEC_NAMES[c1]
                         n2 = CODEC_NAMES[c2]
@@ -786,12 +1039,6 @@ def audit_strata_file(
                         ord_vals = struct.unpack_from(f"<{expected_experts}H", s3_raw, ord_off)
                         if len(set(ord_vals)) != expected_experts or any(v >= expected_experts for v in ord_vals):
                             report["errors"].append("Section 3 vram_load_order contains invalid or duplicate indices")
-
-        if "sq.e8p_tables" in trunk_map:
-            t_e8p = trunk_map["sq.e8p_tables"]
-            if t_e8p.get("bytes") == 2048:
-                raw_e8p = _read_unified_range(parts, 1, t_e8p["offset"], 2048)
-                e8p_tab = [tuple(raw_e8p[i * 8 : (i + 1) * 8]) for i in range(256)]
 
         if "sq.expert_profile_strp" in trunk_map:
             t_strp = trunk_map["sq.expert_profile_strp"]
@@ -826,7 +1073,60 @@ def audit_strata_file(
                     report["errors"].append(f"strp_prior_f32[{idx_p}]={p} out of [0, 1]")
                     break
 
+        if real_pack:
+            # The manifest's own expert codec counts must match the directory
+            cc = manifest.get("rco_summary", {}).get("codec_counts") if isinstance(manifest.get("rco_summary"), dict) else None
+            if isinstance(cc, dict):
+                for cname, cnt in cc.items():
+                    have = report["codec_histogram"].get(cname, 0)
+                    if have != cnt:
+                        report["errors"].append(f"rco_summary.codec_counts[{cname}]={cnt} but the directory has {have}")
+            tre = manifest.get("total_routed_experts")
+            if tre is not None and isinstance(n_moe, int) and isinstance(n_exp, int) and tre != n_moe * n_exp:
+                report["errors"].append(f"total_routed_experts={tre} but the directory has {n_moe * n_exp}")
+
+        if kind == "drafter" and real_pack:
+            for req in ("mtp_norm_e.weight", "mtp_norm_h.weight", "mtp_linear.weight", "mtp_norm.weight",
+                        "mtp_layers.0.attention.wq.weight", "mtp_layers.0.attention.wk.weight",
+                        "mtp_layers.0.attention.wv.weight", "mtp_layers.0.attention.wo.weight",
+                        "mtp_layers.0.gate.weight", "mtp_layers.0.router_biases",
+                        "mtp_layers.0.shared_experts.w1.weight", "mtp_layers.0.shared_experts.w2.weight",
+                        "dmtp5.slot_pos_emb", "dmtp5.lora_A", "dmtp5.lora_B", "dmtp5.W_tree",
+                        "dmtp5.conf_head.weight", "dmtp5.conf_head.bias", "sq.e8p_tables"):
+                if req not in trunk_map:
+                    report["errors"].append(f"DMTP5 pack missing trunk tensor {req!r}")
+            hot = manifest.get("hot_mxfp4_experts")
+            cold = manifest.get("cold_s2_e8p_experts")
+            hot_ids = manifest.get("hot_expert_ids")
+            n_dir = (n_moe * n_exp) if isinstance(n_moe, int) and isinstance(n_exp, int) else -1
+            if not isinstance(hot, int) or not isinstance(cold, int) or not isinstance(hot_ids, list) or \
+                    hot + cold != n_dir or len(hot_ids) != hot:
+                report["errors"].append(f"DMTP5 manifest hot/cold expert counts do not add up to the directory ({n_dir})")
+            elif sec3_len > 0:
+                s3_raw = _read_unified_section(parts, 3)
+                hot_set = set(hot_ids)
+                for i in range(n_dir):
+                    eid, c1, c2 = EXP_STRUCT.unpack_from(s3_raw, i * 32)[:3]
+                    want = CODEC_MXFP4 if eid in hot_set else CODEC_S2_E8P
+                    if c1 != want or c2 != want:
+                        report["errors"].append(f"DMTP5 expert {eid} codec does not match its hot/cold class")
+                        break
+            # Section 2 is a bare float32[n_experts] MTP routing prior that sums to 1
+            if n_dir > 0 and sec2_len >= 4 * n_dir and not sec2_items:
+                prior = struct.unpack_from(f"<{n_dir}f", _read_unified_range(parts, 2, 0, 4 * n_dir))
+                if any((not math.isfinite(p)) or p < 0.0 or p > 1.0 for p in prior) or abs(sum(prior) - 1.0) > 1e-3:
+                    report["errors"].append(f"DMTP5 Section 2 routing prior is not a float32[{n_dir}] distribution (sum={sum(prior)})")
+            else:
+                report["errors"].append("DMTP5 Section 2 does not hold the float32 routing prior")
+
     elif profile == 3:
+        if real_pack:
+            nl = manifest.get("num_hidden_layers")
+            pre = "vision_encoder.transformer.layers."
+            lids = {t["name"][len(pre):].split(".", 1)[0] for t in trunk_tensors
+                    if isinstance(t, dict) and str(t.get("name", "")).startswith(pre)}
+            if nl != len(lids):
+                report["errors"].append(f"Vision num_hidden_layers={nl} but Section 1 holds {len(lids)} encoder layers")
         if sec1_len == 0:
             report["errors"].append("VisionShard missing non-empty Section 1")
         else:
@@ -898,9 +1198,19 @@ def audit_strata_file(
     if sec5_len > 0:
         report["section5_checked"] = True
         s5_raw = _read_unified_section(parts, 5)
-        if len(s5_raw) < 16:
+        if len(s5_raw) >= 16 and s5_raw[:8] != MAGIC_SELFCHECK:
+            s5_ok, s5_recs, s5_ver, s5_err = _verify_section5_json(s5_raw, e8p_tab)
+            report["section5_format"] = "json"
+            report["section5_version"] = s5_ver
+            report["section5_records"] = s5_recs
+            report["section5_vectors_checked"] = len(s5_recs)
+            report["section5_ok"] = s5_ok
+            if not s5_ok:
+                report["errors"].append(s5_err)
+        elif len(s5_raw) < 16:
             report["errors"].append("Section 5 truncated (< 16 B header)")
         else:
+            report["section5_format"] = "STCHK31"
             m5, n_rec, _ = CHK_STRUCT.unpack_from(s5_raw, 0)
             report["section5_vectors_checked"] = n_rec
             if m5 != MAGIC_SELFCHECK:
@@ -1092,12 +1402,18 @@ def audit_release_dir(
         report["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
         return report
 
+    # Accepted arch per shard: the real release tag first, then the synthetic-fixture tag.
     expected_shards = [
-        ("Ultra", "NemoChonk-Nano-95B-A7B-Ultra", (0, 1), "nemochonk_nano_v31"),
-        ("Compact", "NemoChonk-Nano-95B-A7B-Compact", (0, 1), "nemochonk_nano_v31"),
-        ("DMTP5", "NemoChonk-Nano-95B-A7B-DMTP5", (4,), "nemochonk_dmtp5_v31"),
-        ("Vision", "NemoChonk-Nano-95B-A7B-Vision", (3,), "nemochonk_vision_v31"),
+        ("Ultra", "NemoChonk-Nano-95B-A7B-Ultra", (0, 1),
+         ("nemochonk_mistral5_nano_95b_a7b", "nemochonk_nano_v31")),
+        ("Compact", "NemoChonk-Nano-95B-A7B-Compact", (0, 1),
+         ("nemochonk_mistral5_nano_95b_a7b", "nemochonk_nano_v31")),
+        ("DMTP5", "NemoChonk-Nano-95B-A7B-DMTP5", (0, 4),
+         ("nemochonk_mistral5_nano_95b_a7b_dmtp5", "nemochonk_dmtp5_v31")),
+        ("Vision", "NemoChonk-Nano-95B-A7B-Vision", (3,),
+         ("nemochonk_pixtral_vision_30l", "nemochonk_vision_v31")),
     ]
+    report["notes"] = []
 
     discovered_files: List[Path] = []
     for label, stem, valid_profiles, exp_arch in expected_shards:
@@ -1113,8 +1429,11 @@ def audit_release_dir(
                 f"{label} shard profile={res['profile']} not in expected {valid_profiles}"
             )
             res["ok"] = False
-        if res["arch"] != exp_arch:
-            res["errors"].append(f"{label} shard arch={res['arch']!r} != expected {exp_arch!r}")
+        if res["arch"] not in exp_arch:
+            res["errors"].append(f"{label} shard arch={res['arch']!r} not in expected {exp_arch!r}")
+            res["ok"] = False
+        if label == "DMTP5" and res.get("kind") not in ("drafter", None):
+            res["errors"].append(f"DMTP5 shard is not a drafter pack (kind={res.get('kind')!r})")
             res["ok"] = False
         report["shards"][label] = res
         for pp in res["part_paths"]:
@@ -1147,7 +1466,25 @@ def audit_release_dir(
 
     rep_path = release_dir / "MASTER_NEMOCHONK_95B_STRATA_V31_REPORT.json"
     if not rep_path.is_file():
-        report["errors"].append("Missing required MASTER_NEMOCHONK_95B_STRATA_V31_REPORT.json")
+        # The published release carries no master report; each core pack's manifest records
+        # its own Golden-36 top-1 (stage3_qat_summary). Gate on those.
+        ultra_top1 = report["shards"].get("Ultra", {}).get("golden36_top1_pct")
+        compact_top1 = report["shards"].get("Compact", {}).get("golden36_top1_pct")
+        report["golden36"] = {
+            "source": "pack manifests (stage3_qat_summary)",
+            "ultra_top1_pct": ultra_top1,
+            "ultra_gate_pct": 98.0,
+            "compact_top1_pct": compact_top1,
+            "compact_gate_pct": 94.0,
+        }
+        report["notes"].append("No MASTER_NEMOCHONK_95B_STRATA_V31_REPORT.json; Golden-36 read from the pack manifests")
+        for lbl, val, gate in (("Ultra", ultra_top1, 98.0), ("Compact", compact_top1, 94.0)):
+            if lbl not in report["shards"]:
+                continue
+            if val is None:
+                report["errors"].append(f"{lbl} pack manifest has no Golden-36 top-1 (stage3_qat_summary)")
+            elif val < gate:
+                report["errors"].append(f"{lbl} Golden-36 Top-1 {val:.2f}% < {gate:.1f}% gate")
     else:
         try:
             rep_json = json.loads(rep_path.read_text(encoding="utf-8"))
@@ -1500,6 +1837,16 @@ def _format_file_human(r: Dict[str, Any]) -> str:
         f"  SHA-256 Stream  : {'VERIFIED' if r['sha256_verified_all'] else 'SKIPPED'}",
         f"  Elapsed         : {r['elapsed_ms']} ms",
     ]
+    if r.get("section5_format"):
+        lines.insert(7, f"  Section 5 Format: {r['section5_format']} v{r.get('section5_version', 31)}")
+    for rec in r.get("section5_records", []):
+        line = f"    {rec['code']:<7} n={rec['n_elems']} max_abs={rec['max_abs_err']:.3e} max_rel={rec['max_rel_err']:.3e}"
+        if "dot_f32_got" in rec:
+            line += (f" dot_f32 {rec['dot_f32_got']:.7f}/{rec['dot_f32_ref']:.7f}"
+                     f" dot_fwht128 {rec['dot_fwht_got']:.7f}/{rec['dot_fwht_ref']:.7f} (got/stored)")
+        lines.append(line)
+    if r.get("golden36_top1_pct") is not None:
+        lines.append(f"  Golden-36 Top-1 : {r['golden36_top1_pct']}% ({r.get('golden36_positions')} positions, pack manifest)")
     if r["codec_histogram"]:
         mix = " ".join(f"{k}={v}" for k, v in r["codec_histogram"].items())
         lines.append(f"  Codec Mix       : {mix}")
@@ -1526,7 +1873,10 @@ def _format_release_human(r: Dict[str, Any]) -> str:
         lines.append(
             f"  Golden-36 Gates : Ultra={g.get('ultra_top1_pct')}% (>=98.0%), "
             f"Compact={g.get('compact_top1_pct')}% (>=94.0%)"
+            + (f" [{g['source']}]" if g.get("source") else "")
         )
+    for n in r.get("notes", []):
+        lines.append(f"  [NOTE] {n}")
     for w in r["warnings"]:
         lines.append(f"  [WARN] {w}")
     for e in r["errors"]:

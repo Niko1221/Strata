@@ -31,17 +31,23 @@
 #include <utility>
 #include <vector>
 
-#if (defined(__CUDACC__) || defined(__HIPCC__)) && !defined(NEMOCHONK_SIM_GPU)
+// `NEMOCHONK_CUDA_REAL` is set PUBLIC on `ncpack_gpu` by the CUDA CMake branch so that
+// host-compiled `.cpp` translation units (tests, CLI) see the SAME `Stream` / `Event` /
+// `VmmArena` layout as the nvcc-compiled `.cu` files (one-definition rule).
+#if (defined(__CUDACC__) || defined(__HIPCC__) || defined(NEMOCHONK_CUDA_REAL)) && !defined(NEMOCHONK_SIM_GPU)
 #define NEMOCHONK_REAL_GPU 1
 #if defined(__HIPCC__) || defined(STRATA_USE_HIP)
 #define NEMOCHONK_HIP_BACKEND 1
 #include <hip/hip_runtime.h>
 #else
 #define NEMOCHONK_CUDA_BACKEND 1
+#include <cuda.h>
 #include <cuda_runtime.h>
 #endif
 #else
 #define NEMOCHONK_REAL_GPU 0
+#endif
+#if !NEMOCHONK_REAL_GPU || defined(NEMOCHONK_HIP_BACKEND)
 #if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -135,6 +141,16 @@ STRATA_GPU_HD int32_t dp4a_su32(int32_t a_s8x4, uint32_t b_u8x4, int32_t c) noex
 // -----------------------------------------------------------------------------
 // 2. Conditional Graph Handle & Execution Statistics
 // -----------------------------------------------------------------------------
+// Real-GPU proof counters: device kernel launches that completed (and host fallbacks
+// taken after a device failure). Always 0 in the simulator build.
+inline std::atomic<uint64_t> g_device_kernel_launches{0u};
+inline std::atomic<uint64_t> g_device_fallbacks{0u};
+inline void note_device_launch(bool ok) noexcept {
+    (ok ? g_device_kernel_launches : g_device_fallbacks).fetch_add(1u, std::memory_order_relaxed);
+}
+inline uint64_t device_kernel_launches() noexcept { return g_device_kernel_launches.load(std::memory_order_relaxed); }
+inline uint64_t device_fallbacks() noexcept { return g_device_fallbacks.load(std::memory_order_relaxed); }
+
 struct GraphStats {
     uint64_t graph_launches            = 0;
     uint64_t executed_nodes            = 0;
@@ -181,7 +197,51 @@ __device__ __forceinline__ void set_conditional_device(cudaGraphConditionalHandl
 // 3. Real GPU Runtime vs Deterministic Sim-GPU Runtime
 // -----------------------------------------------------------------------------
 
-#if !NEMOCHONK_REAL_GPU
+// Real GPU mode (CUDA / HIP) keeps the same host-op DAG capture / conditional replay
+// machinery as the simulator (ops enqueued through `Stream::enqueue` are host lambdas
+// that may themselves launch device kernels), and adds a native stream + native event:
+//   * eager `enqueue`: synchronize the native stream, then run the op on the calling
+//     thread (so the op sees all prior device work and may call the CUDA runtime);
+//   * captured `enqueue`: the op is recorded as a DAG node and replayed by `launch`,
+//     wrapped so it also synchronizes its stream first;
+//   * `record` / `wait_event` / `synchronize` map onto native events and streams.
+// Device kernels in the `.cu` files launch on `native_handle()`.
+#if NEMOCHONK_REAL_GPU
+namespace detail {
+#if defined(NEMOCHONK_HIP_BACKEND)
+using native_stream_t = hipStream_t;
+using native_event_t  = hipEvent_t;
+inline void native_stream_create(native_stream_t* s) noexcept { (void)hipStreamCreateWithFlags(s, hipStreamNonBlocking); }
+inline void native_stream_destroy(native_stream_t s) noexcept { if (s) (void)hipStreamDestroy(s); }
+inline void native_stream_sync(native_stream_t s) noexcept { if (s) (void)hipStreamSynchronize(s); }
+inline void native_event_create(native_event_t* e) noexcept { (void)hipEventCreateWithFlags(e, hipEventDisableTiming); }
+inline void native_event_destroy(native_event_t e) noexcept { if (e) (void)hipEventDestroy(e); }
+inline void native_event_record(native_event_t e, native_stream_t s) noexcept { if (e) (void)hipEventRecord(e, s); }
+inline void native_event_sync(native_event_t e) noexcept { if (e) (void)hipEventSynchronize(e); }
+inline bool native_event_query(native_event_t e) noexcept { return e == nullptr || hipEventQuery(e) == hipSuccess; }
+inline void native_stream_wait(native_stream_t s, native_event_t e) noexcept { if (s && e) (void)hipStreamWaitEvent(s, e, 0); }
+#else
+using native_stream_t = cudaStream_t;
+using native_event_t  = cudaEvent_t;
+inline void native_stream_create(native_stream_t* s) noexcept { (void)cudaStreamCreateWithFlags(s, cudaStreamNonBlocking); }
+inline void native_stream_destroy(native_stream_t s) noexcept { if (s) (void)cudaStreamDestroy(s); }
+inline void native_stream_sync(native_stream_t s) noexcept { if (s) (void)cudaStreamSynchronize(s); }
+inline void native_event_create(native_event_t* e) noexcept { (void)cudaEventCreateWithFlags(e, cudaEventDisableTiming); }
+inline void native_event_destroy(native_event_t e) noexcept { if (e) (void)cudaEventDestroy(e); }
+inline void native_event_record(native_event_t e, native_stream_t s) noexcept { if (e) (void)cudaEventRecord(e, s); }
+inline void native_event_sync(native_event_t e) noexcept { if (e) (void)cudaEventSynchronize(e); }
+inline bool native_event_query(native_event_t e) noexcept { return e == nullptr || cudaEventQuery(e) == cudaSuccess; }
+inline void native_stream_wait(native_stream_t s, native_event_t e) noexcept { if (s && e) (void)cudaStreamWaitEvent(s, e, 0); }
+#endif
+struct NativeEventBox {
+    native_event_t ev = nullptr;
+    NativeEventBox() noexcept { native_event_create(&ev); }
+    ~NativeEventBox() { native_event_destroy(ev); }
+    NativeEventBox(const NativeEventBox&) = delete;
+    NativeEventBox& operator=(const NativeEventBox&) = delete;
+};
+} // namespace detail
+#endif
 
 // Forward declarations
 class Stream;
@@ -338,14 +398,23 @@ public:
     bool valid() const noexcept { return true; }
 
     void record(Stream& stream);
+#if NEMOCHONK_REAL_GPU
+    void synchronize() const noexcept { if (native_) detail::native_event_sync(native_->ev); }
+    bool query() const noexcept { return recorded_ && (!native_ || detail::native_event_query(native_->ev)); }
+    detail::native_event_t native_handle() const noexcept { return native_ ? native_->ev : nullptr; }
+#else
     void synchronize() const noexcept {}
     bool query() const noexcept { return recorded_; }
+#endif
 
 private:
     friend class Stream;
     std::weak_ptr<detail::CaptureSession> capture_session_;
     int32_t                               recorded_node_id_ = -1;
     bool                                  recorded_ = false;
+#if NEMOCHONK_REAL_GPU
+    std::shared_ptr<detail::NativeEventBox> native_; // created on first eager record
+#endif
 };
 
 class CapturedGraph {
@@ -387,17 +456,23 @@ private:
 
 class Stream {
 public:
+#if NEMOCHONK_REAL_GPU
+    Stream() { detail::native_stream_create(&native_); }
+    ~Stream() { detach_if_capturing(); detail::native_stream_destroy(native_); }
+    detail::native_stream_t native_handle() const noexcept { return native_; }
+    void synchronize() noexcept { detail::native_stream_sync(native_); }
+#else
     Stream() = default;
     ~Stream() { detach_if_capturing(); }
-    Stream(const Stream&) = delete;
-    Stream& operator=(const Stream&) = delete;
-
     void* native_handle() const noexcept { return nullptr; }
-    bool is_capturing() const noexcept { return capture_ != nullptr; }
-
     void synchronize() noexcept {
         // Eager ops execute inline; captured ops execute on GraphExec launch
     }
+#endif
+    Stream(const Stream&) = delete;
+    Stream& operator=(const Stream&) = delete;
+
+    bool is_capturing() const noexcept { return capture_ != nullptr; }
 
     void enqueue(std::function<void()> op) {
         if (!op) return;
@@ -407,9 +482,15 @@ public:
                 return;
             }
             std::vector<uint32_t> deps = collect_deps();
+#if NEMOCHONK_REAL_GPU
+            op = [s = native_, inner = std::move(op)]() { detail::native_stream_sync(s); inner(); };
+#endif
             const uint32_t nid = capture_->active_frame->add_kernel_node(std::move(op), deps);
             last_node_id_ = static_cast<int32_t>(nid);
         } else {
+#if NEMOCHONK_REAL_GPU
+            detail::native_stream_sync(native_);
+#endif
             op();
             ++stream_stats_.executed_nodes;
         }
@@ -424,11 +505,20 @@ public:
             ev.capture_session_.reset();
             ev.recorded_node_id_ = -1;
             ev.recorded_         = true;
+#if NEMOCHONK_REAL_GPU
+            if (!ev.native_) ev.native_ = std::make_shared<detail::NativeEventBox>();
+            detail::native_event_record(ev.native_->ev, native_);
+#endif
         }
     }
 
     void wait_event(const Event& ev) {
         auto ev_sess = ev.capture_session_.lock();
+#if NEMOCHONK_REAL_GPU
+        if (ev_sess == nullptr && capture_ == nullptr && ev.native_) {
+            detail::native_stream_wait(native_, ev.native_->ev);
+        }
+#endif
         if (ev_sess != nullptr) {
             if (capture_ == nullptr) {
                 // Join the active stream capture automatically (fork/join DAG semantics)
@@ -527,6 +617,9 @@ public:
         if (!exec.valid()) return;
         GraphStats delta{};
         delta.graph_launches = 1u;
+#if NEMOCHONK_REAL_GPU
+        detail::native_stream_sync(native_);
+#endif
         exec.root_->execute(delta);
 
         exec.stats_.graph_launches            += delta.graph_launches;
@@ -567,14 +660,19 @@ private:
     int32_t                                 last_node_id_  = -1;
     std::vector<uint32_t>                   pending_deps_;
     GraphStats                              stream_stats_{};
+#if NEMOCHONK_REAL_GPU
+    detail::native_stream_t                 native_ = nullptr;
+#endif
 };
 
 inline void Event::record(Stream& stream) {
     stream.record(*this);
 }
 
+#if !NEMOCHONK_REAL_GPU || defined(NEMOCHONK_HIP_BACKEND)
 // -----------------------------------------------------------------------------
-// Deterministic 2 MiB-Granule Virtual Memory Arena Simulator
+// Deterministic 2 MiB-Granule Virtual Memory Arena Simulator (host memory; also
+// used by the HIP backend until a hipMemAddressReserve/hipMemMap arena lands)
 // Reserves virtual address space once (`PROT_NONE` / `MEM_RESERVE`), maps and
 // unmaps physical 2 MiB granules dynamically while keeping `base_ptr()` invariant!
 // -----------------------------------------------------------------------------
@@ -768,448 +866,124 @@ private:
     uint64_t             mapped_count_ = 0u;
 };
 
-#else // NEMOCHONK_REAL_GPU == 1 (NVIDIA CUDA / AMD HIP)
-
-class Stream;
-
-class Event {
-public:
-    Event() {
-#if defined(NEMOCHONK_HIP_BACKEND)
-        (void)hipEventCreateWithFlags(&ev_, hipEventDisableTiming);
-#else
-        (void)cudaEventCreateWithFlags(&ev_, cudaEventDisableTiming);
-#endif
-    }
-    ~Event() {
-        if (ev_ != nullptr) {
-#if defined(NEMOCHONK_HIP_BACKEND)
-            (void)hipEventDestroy(ev_);
-#else
-            (void)cudaEventDestroy(ev_);
-#endif
-        }
-    }
-    Event(const Event&) = delete;
-    Event& operator=(const Event&) = delete;
-
-#if defined(NEMOCHONK_HIP_BACKEND)
-    hipEvent_t native_handle() const noexcept { return ev_; }
-#else
-    cudaEvent_t native_handle() const noexcept { return ev_; }
-#endif
-
-    inline void record(Stream& stream);
-    void synchronize() const {
-        if (ev_ != nullptr) {
-#if defined(NEMOCHONK_HIP_BACKEND)
-            (void)hipEventSynchronize(ev_);
-#else
-            (void)cudaEventSynchronize(ev_);
-#endif
-        }
-    }
-    bool query() const {
-        if (ev_ == nullptr) return true;
-#if defined(NEMOCHONK_HIP_BACKEND)
-        return hipEventQuery(ev_) == hipSuccess;
-#else
-        return cudaEventQuery(ev_) == cudaSuccess;
-#endif
-    }
-
-private:
-#if defined(NEMOCHONK_HIP_BACKEND)
-    hipEvent_t ev_ = nullptr;
-#else
-    cudaEvent_t ev_ = nullptr;
-#endif
-};
-
-struct GraphSegment {
-    CondHandle* cond = nullptr; // nullptr => unconditional; non-null => launch if cond->get() != 0
-#if defined(NEMOCHONK_HIP_BACKEND)
-    hipGraph_t     graph = nullptr;
-    hipGraphExec_t exec  = nullptr;
-#else
-    cudaGraph_t     graph = nullptr;
-    cudaGraphExec_t exec  = nullptr;
-#endif
-    uint64_t node_count = 0;
-};
-
-class CapturedGraph {
-public:
-    CapturedGraph() = default;
-    ~CapturedGraph() { reset(); }
-    CapturedGraph(const CapturedGraph&) = delete;
-    CapturedGraph& operator=(const CapturedGraph&) = delete;
-    CapturedGraph(CapturedGraph&& o) noexcept
-        : segments(std::move(o.segments)), total_ops(o.total_ops), valid_flag(o.valid_flag) {
-        o.total_ops = 0;
-        o.valid_flag = false;
-    }
-    CapturedGraph& operator=(CapturedGraph&& o) noexcept {
-        if (this != &o) {
-            reset();
-            segments = std::move(o.segments);
-            total_ops = o.total_ops;
-            valid_flag = o.valid_flag;
-            o.total_ops = 0;
-            o.valid_flag = false;
-        }
-        return *this;
-    }
-
-    bool valid() const noexcept { return valid_flag; }
-    uint64_t total_leaf_ops() const noexcept { return total_ops; }
-
-    void reset() noexcept {
-        for (auto& seg : segments) {
-            if (seg.exec != nullptr) {
-#if defined(NEMOCHONK_HIP_BACKEND)
-                (void)hipGraphExecDestroy(seg.exec);
-#else
-                (void)cudaGraphExecDestroy(seg.exec);
-#endif
-                seg.exec = nullptr;
-            }
-            if (seg.graph != nullptr) {
-#if defined(NEMOCHONK_HIP_BACKEND)
-                (void)hipGraphDestroy(seg.graph);
-#else
-                (void)cudaGraphDestroy(seg.graph);
-#endif
-                seg.graph = nullptr;
-            }
-        }
-        segments.clear();
-        total_ops = 0;
-        valid_flag = false;
-    }
-
-private:
-    friend class Stream;
-    friend class GraphExec;
-    std::vector<GraphSegment> segments;
-    uint64_t total_ops = 0;
-    bool valid_flag = false;
-};
-
-class GraphExec {
-public:
-    GraphExec() = default;
-    ~GraphExec() { reset(); }
-    GraphExec(const GraphExec&) = delete;
-    GraphExec& operator=(const GraphExec&) = delete;
-    GraphExec(GraphExec&& o) noexcept
-        : segments_(std::move(o.segments_)), stats_(o.stats_), total_ops_(o.total_ops_), valid_(o.valid_) {
-        o.total_ops_ = 0;
-        o.valid_ = false;
-    }
-    GraphExec& operator=(GraphExec&& o) noexcept {
-        if (this != &o) {
-            reset();
-            segments_ = std::move(o.segments_);
-            stats_ = o.stats_;
-            total_ops_ = o.total_ops_;
-            valid_ = o.valid_;
-            o.total_ops_ = 0;
-            o.valid_ = false;
-        }
-        return *this;
-    }
-
-    bool valid() const noexcept { return valid_; }
-    const GraphStats& stats() const noexcept { return stats_; }
-    void reset_stats() noexcept { stats_ = GraphStats{}; }
-    uint64_t total_leaf_ops() const noexcept { return total_ops_; }
-
-    void reset() noexcept {
-        for (auto& seg : segments_) {
-            if (seg.exec != nullptr) {
-#if defined(NEMOCHONK_HIP_BACKEND)
-                (void)hipGraphExecDestroy(seg.exec);
-#else
-                (void)cudaGraphExecDestroy(seg.exec);
-#endif
-                seg.exec = nullptr;
-            }
-        }
-        segments_.clear();
-        total_ops_ = 0;
-        valid_ = false;
-    }
-
-private:
-    friend class Stream;
-    std::vector<GraphSegment> segments_;
-    GraphStats stats_{};
-    uint64_t total_ops_ = 0;
-    bool valid_ = false;
-};
-
-class Stream {
-public:
-    Stream() {
-#if defined(NEMOCHONK_HIP_BACKEND)
-        (void)hipStreamCreateWithFlags(&stream_, hipStreamNonBlocking);
-#else
-        (void)cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking);
-#endif
-    }
-    ~Stream() {
-        if (stream_ != nullptr) {
-#if defined(NEMOCHONK_HIP_BACKEND)
-            (void)hipStreamDestroy(stream_);
-#else
-            (void)cudaStreamDestroy(stream_);
-#endif
-        }
-    }
-    Stream(const Stream&) = delete;
-    Stream& operator=(const Stream&) = delete;
-
-#if defined(NEMOCHONK_HIP_BACKEND)
-    hipStream_t native_handle() const noexcept { return stream_; }
-#else
-    cudaStream_t native_handle() const noexcept { return stream_; }
-#endif
-
-    bool is_capturing() const noexcept { return capturing_; }
-
-    void synchronize() {
-        if (stream_ != nullptr) {
-#if defined(NEMOCHONK_HIP_BACKEND)
-            (void)hipStreamSynchronize(stream_);
-#else
-            (void)cudaStreamSynchronize(stream_);
-#endif
-        }
-    }
-
-    void enqueue(std::function<void()> op) {
-        if (op) op();
-        if (capturing_) {
-            ++cur_segment_nodes_;
-        } else {
-            ++stats_.executed_nodes;
-        }
-    }
-
-    void record(Event& ev) {
-#if defined(NEMOCHONK_HIP_BACKEND)
-        (void)hipEventRecord(ev.native_handle(), stream_);
-#else
-        (void)cudaEventRecord(ev.native_handle(), stream_);
-#endif
-    }
-
-    void wait_event(const Event& ev) {
-#if defined(NEMOCHONK_HIP_BACKEND)
-        (void)hipStreamWaitEvent(stream_, ev.native_handle(), 0);
-#else
-        (void)cudaStreamWaitEvent(stream_, ev.native_handle(), 0);
-#endif
-    }
-
-    void begin_capture() {
-        capturing_ = true;
-        segments_.clear();
-        cond_stack_.clear();
-        cur_segment_nodes_ = 0;
-        start_segment_capture();
-    }
-
-    void begin_conditional_if(CondHandle* h) {
-        if (!capturing_) return;
-        // Close current unconditional segment and open a conditional segment
-        finish_segment_capture(nullptr);
-#if defined(NEMOCHONK_CUDA_BACKEND) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
-        // Native CUDA 12.4+ conditional graph handle preparation when inside single root graph,
-        // or multi-step host-assisted segmented graph fallback for universal stream-capture parity.
-        if (h != nullptr && !h->has_native_handle) {
-            // Mirror handle value for segmented host-assisted or native conditional node execution
-            h->has_native_handle = false;
-        }
-#endif
-        cond_stack_.push_back(h);
-        start_segment_capture();
-    }
-
-    void end_conditional_if() {
-        if (!capturing_ || cond_stack_.empty()) return;
-        CondHandle* h = cond_stack_.back();
-        cond_stack_.pop_back();
-        finish_segment_capture(h);
-        start_segment_capture();
-    }
-
-    CapturedGraph end_capture() {
-        CapturedGraph out;
-        if (!capturing_) return out;
-        finish_segment_capture(nullptr);
-        capturing_ = false;
-        out.segments = std::move(segments_);
-        for (const auto& s : out.segments) {
-            out.total_ops += s.node_count;
-        }
-        out.valid_flag = true;
-        return out;
-    }
-
-    GraphExec instantiate(const CapturedGraph& g) {
-        GraphExec exec;
-        if (!g.valid()) return exec;
-        for (auto& s : g.segments) {
-            GraphSegment ds{};
-            ds.cond = s.cond;
-            ds.node_count = s.node_count;
-            if (s.graph != nullptr) {
-#if defined(NEMOCHONK_HIP_BACKEND)
-                (void)hipGraphInstantiate(&ds.exec, s.graph, nullptr, nullptr, 0);
-#else
-                (void)cudaGraphInstantiate(&ds.exec, s.graph, nullptr, nullptr, 0);
-#endif
-            }
-            exec.segments_.push_back(ds);
-        }
-        exec.total_ops_ = g.total_ops;
-        exec.valid_ = true;
-        return exec;
-    }
-
-    void launch(GraphExec& exec) {
-        if (!exec.valid()) return;
-        ++exec.stats_.graph_launches;
-        ++stats_.graph_launches;
-        for (const auto& seg : exec.segments_) {
-            if (seg.cond != nullptr && seg.cond->get() == 0u) {
-                exec.stats_.skipped_conditional_nodes += seg.node_count;
-                stats_.skipped_conditional_nodes += seg.node_count;
-                continue;
-            }
-            if (seg.exec != nullptr) {
-#if defined(NEMOCHONK_HIP_BACKEND)
-                (void)hipGraphLaunch(seg.exec, stream_);
-#else
-                (void)cudaGraphLaunch(seg.exec, stream_);
-#endif
-            }
-            exec.stats_.executed_nodes += seg.node_count;
-            stats_.executed_nodes += seg.node_count;
-        }
-    }
-
-    const GraphStats& stats() const noexcept { return stats_; }
-    void reset_stats() noexcept { stats_ = GraphStats{}; }
-
-private:
-    void start_segment_capture() {
-        cur_segment_nodes_ = 0;
-#if defined(NEMOCHONK_HIP_BACKEND)
-        (void)hipStreamBeginCapture(stream_, hipStreamCaptureModeRelaxed);
-#else
-        (void)cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed);
-#endif
-    }
-
-    void finish_segment_capture(CondHandle* cond) {
-        GraphSegment seg{};
-        seg.cond = cond;
-        seg.node_count = cur_segment_nodes_;
-#if defined(NEMOCHONK_HIP_BACKEND)
-        (void)hipStreamEndCapture(stream_, &seg.graph);
-#else
-        (void)cudaStreamEndCapture(stream_, &seg.graph);
-#endif
-        if (seg.graph != nullptr && seg.node_count == 0u) {
-            size_t num_nodes = 0;
-#if defined(NEMOCHONK_HIP_BACKEND)
-            (void)hipGraphGetNodes(seg.graph, nullptr, &num_nodes);
-#else
-            (void)cudaGraphGetNodes(seg.graph, nullptr, &num_nodes);
-#endif
-            seg.node_count = static_cast<uint64_t>(num_nodes);
-        }
-        segments_.push_back(seg);
-        cur_segment_nodes_ = 0;
-    }
-
-#if defined(NEMOCHONK_HIP_BACKEND)
-    hipStream_t stream_ = nullptr;
-#else
-    cudaStream_t stream_ = nullptr;
-#endif
-    bool capturing_ = false;
-    uint64_t cur_segment_nodes_ = 0;
-    std::vector<GraphSegment> segments_;
-    std::vector<CondHandle*> cond_stack_;
-    GraphStats stats_{};
-};
-
-inline void Event::record(Stream& stream) {
-    stream.record(*this);
-}
-
+#else // NEMOCHONK_REAL_GPU && CUDA backend
+// -----------------------------------------------------------------------------
+// Real CUDA 2 MiB-granule VMM arena (driver API): `cuMemAddressReserve` once, then
+// `cuMemCreate` + `cuMemMap` + `cuMemSetAccess` per granule, `cuMemUnmap` +
+// `cuMemRelease` on trim. `base_ptr()` is a device virtual address and stays
+// invariant across map/unmap. Needs `CUDA::cuda_driver`.
+// -----------------------------------------------------------------------------
 class VmmArena {
 public:
     VmmArena() = default;
     ~VmmArena() { release(); }
     VmmArena(const VmmArena&) = delete;
     VmmArena& operator=(const VmmArena&) = delete;
+    VmmArena(VmmArena&& o) noexcept { steal(o); }
+    VmmArena& operator=(VmmArena&& o) noexcept {
+        if (this != &o) { release(); steal(o); }
+        return *this;
+    }
 
     bool reserve(uint64_t total_bytes, uint64_t granule_bytes = kVmmGranuleBytes) {
         release();
         granule_bytes_ = (granule_bytes == 0u) ? kVmmGranuleBytes : granule_bytes;
         if (total_bytes == 0u) return true;
+        // Make sure the primary context exists and is current for driver calls
+        if (cudaFree(nullptr) != cudaSuccess) return false;
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return false;
+        device_ = dev;
+        CUmemAllocationProp prop{};
+        prop.type          = CU_MEM_ALLOCATION_TYPE_PINNED;
+        prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        prop.location.id   = device_;
+        size_t gran_min = 0;
+        if (cuMemGetAllocationGranularity(&gran_min, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS ||
+            gran_min == 0u || (granule_bytes_ % gran_min) != 0u) {
+            return false;
+        }
         const uint64_t n_gran = (total_bytes + granule_bytes_ - 1ull) / granule_bytes_;
-        reserved_bytes_ = n_gran * granule_bytes_;
-#if defined(NEMOCHONK_HIP_BACKEND)
-        if (hipMalloc(reinterpret_cast<void**>(&base_), reserved_bytes_) != hipSuccess) {
-            base_ = nullptr;
-            reserved_bytes_ = 0u;
+        const uint64_t res    = n_gran * granule_bytes_;
+        CUdeviceptr va = 0;
+        if (cuMemAddressReserve(&va, static_cast<size_t>(res), static_cast<size_t>(granule_bytes_), 0, 0) != CUDA_SUCCESS) {
             return false;
         }
-#else
-        if (cudaMalloc(reinterpret_cast<void**>(&base_), reserved_bytes_) != cudaSuccess) {
-            base_ = nullptr;
-            reserved_bytes_ = 0u;
-            return false;
-        }
-#endif
+        base_va_        = va;
+        reserved_bytes_ = res;
+        handles_.assign(static_cast<size_t>(n_gran), 0ull);
         mapped_granules_.assign(static_cast<size_t>(n_gran), 0u);
+        mapped_count_ = 0u;
         return true;
     }
 
     void release() noexcept {
-        if (base_ != nullptr) {
-#if defined(NEMOCHONK_HIP_BACKEND)
-            (void)hipFree(base_);
-#else
-            (void)cudaFree(base_);
-#endif
+        if (base_va_ != 0) {
+            for (uint64_t g = 0u; g < mapped_granules_.size(); ++g) (void)unmap_granule(g);
+            (void)cuMemAddressFree(base_va_, static_cast<size_t>(reserved_bytes_));
         }
-        base_ = nullptr;
+        base_va_        = 0;
         reserved_bytes_ = 0u;
+        handles_.clear();
         mapped_granules_.clear();
         mapped_count_ = 0u;
     }
 
     bool map_granule(uint64_t idx) noexcept {
-        if (base_ == nullptr || idx >= mapped_granules_.size()) return false;
-        if (mapped_granules_[static_cast<size_t>(idx)] == 0u) {
-            mapped_granules_[static_cast<size_t>(idx)] = 1u;
-            ++mapped_count_;
+        if (base_va_ == 0 || idx >= mapped_granules_.size()) return false;
+        if (mapped_granules_[static_cast<size_t>(idx)] != 0u) return true;
+        CUmemAllocationProp prop{};
+        prop.type          = CU_MEM_ALLOCATION_TYPE_PINNED;
+        prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        prop.location.id   = device_;
+        CUmemGenericAllocationHandle h = 0;
+        if (cuMemCreate(&h, static_cast<size_t>(granule_bytes_), &prop, 0) != CUDA_SUCCESS) return false;
+        const CUdeviceptr addr = base_va_ + static_cast<CUdeviceptr>(idx * granule_bytes_);
+        if (cuMemMap(addr, static_cast<size_t>(granule_bytes_), 0, h, 0) != CUDA_SUCCESS) {
+            (void)cuMemRelease(h);
+            return false;
         }
+        CUmemAccessDesc acc{};
+        acc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        acc.location.id   = device_;
+        acc.flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        if (cuMemSetAccess(addr, static_cast<size_t>(granule_bytes_), &acc, 1) != CUDA_SUCCESS) {
+            (void)cuMemUnmap(addr, static_cast<size_t>(granule_bytes_));
+            (void)cuMemRelease(h);
+            return false;
+        }
+        handles_[static_cast<size_t>(idx)]         = h;
+        mapped_granules_[static_cast<size_t>(idx)] = 1u;
+        ++mapped_count_;
         return true;
     }
 
     bool unmap_granule(uint64_t idx) noexcept {
-        if (base_ == nullptr || idx >= mapped_granules_.size()) return false;
-        if (mapped_granules_[static_cast<size_t>(idx)] != 0u) {
-            mapped_granules_[static_cast<size_t>(idx)] = 0u;
-            --mapped_count_;
+        if (base_va_ == 0 || idx >= mapped_granules_.size()) return false;
+        if (mapped_granules_[static_cast<size_t>(idx)] == 0u) return true;
+        const CUdeviceptr addr = base_va_ + static_cast<CUdeviceptr>(idx * granule_bytes_);
+        if (cuMemUnmap(addr, static_cast<size_t>(granule_bytes_)) != CUDA_SUCCESS) return false;
+        (void)cuMemRelease(handles_[static_cast<size_t>(idx)]);
+        handles_[static_cast<size_t>(idx)]         = 0ull;
+        mapped_granules_[static_cast<size_t>(idx)] = 0u;
+        --mapped_count_;
+        return true;
+    }
+
+    bool map_range(uint64_t byte_offset, uint64_t byte_len) noexcept {
+        if (byte_len == 0u) return true;
+        if (byte_offset + byte_len > reserved_bytes_) return false;
+        for (uint64_t g = byte_offset / granule_bytes_; g <= (byte_offset + byte_len - 1ull) / granule_bytes_; ++g) {
+            if (!map_granule(g)) return false;
+        }
+        return true;
+    }
+
+    bool unmap_range(uint64_t byte_offset, uint64_t byte_len) noexcept {
+        if (byte_len == 0u) return true;
+        if (byte_offset + byte_len > reserved_bytes_) return false;
+        for (uint64_t g = byte_offset / granule_bytes_; g <= (byte_offset + byte_len - 1ull) / granule_bytes_; ++g) {
+            if (!unmap_granule(g)) return false;
         }
         return true;
     }
@@ -1232,10 +1006,11 @@ public:
         return true;
     }
 
-    uint8_t* base_ptr() const noexcept { return base_; }
+    // Device virtual address (NOT host-dereferenceable)
+    uint8_t* base_ptr() const noexcept { return reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(base_va_)); }
     template <typename T>
     T* ptr_at(uint64_t byte_offset) const noexcept {
-        return reinterpret_cast<T*>(base_ + byte_offset);
+        return reinterpret_cast<T*>(base_ptr() + byte_offset);
     }
 
     uint64_t reserved_bytes() const noexcept { return reserved_bytes_; }
@@ -1248,13 +1023,29 @@ public:
     }
 
 private:
-    uint8_t*             base_ = nullptr;
-    uint64_t             reserved_bytes_ = 0u;
-    uint64_t             granule_bytes_ = kVmmGranuleBytes;
-    std::vector<uint8_t> mapped_granules_;
-    uint64_t             mapped_count_ = 0u;
-};
+    void steal(VmmArena& o) noexcept {
+        base_va_         = o.base_va_;
+        reserved_bytes_  = o.reserved_bytes_;
+        granule_bytes_   = o.granule_bytes_;
+        device_          = o.device_;
+        handles_         = std::move(o.handles_);
+        mapped_granules_ = std::move(o.mapped_granules_);
+        mapped_count_    = o.mapped_count_;
+        o.base_va_ = 0;
+        o.reserved_bytes_ = 0u;
+        o.mapped_count_ = 0u;
+        o.handles_.clear();
+        o.mapped_granules_.clear();
+    }
 
-#endif // NEMOCHONK_REAL_GPU
+    CUdeviceptr                               base_va_        = 0;
+    uint64_t                                  reserved_bytes_ = 0u;
+    uint64_t                                  granule_bytes_  = kVmmGranuleBytes;
+    int                                       device_         = 0;
+    std::vector<CUmemGenericAllocationHandle> handles_;
+    std::vector<uint8_t>                      mapped_granules_;
+    uint64_t                                  mapped_count_   = 0u;
+};
+#endif // VmmArena backend
 
 } // namespace strata::nemochonk::gpu
