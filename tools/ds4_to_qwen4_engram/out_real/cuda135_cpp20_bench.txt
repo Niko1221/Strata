@@ -1,0 +1,7 @@
+RC=0
+CUDA_DEVICE=NVIDIA GeForce RTX 5060 Ti sm_120 runtime=13.5
+CUDA135_CPP20_FULL_STACK_OK
+vram_slots=1973790 (512 MiB) nvme_cold_4096_s=4.000 dequant_max_rel_err=0.00386
+fused_b64_ms_per_tok=0.00095 (1057991 tok/s)
+fused_b1_ms_per_tok=0.07240 (13812 tok/s)
+hakua_contradiction_bridge={"type":"engram_contradiction","suffix_hash":4361147584507015941,"order":3,"old_token":42,"new_token":99,"old_provenance_id":1,"new_provenance_id":2,"old_weight":10.5944,"new_weight":10.5944}
