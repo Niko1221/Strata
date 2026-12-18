@@ -12,6 +12,7 @@
 //   ncx dumptaps --model PACK --ids ... --taps DIR    streams after every block (first 24 tokens), float32
 #include "nc_kernels.cuh"
 #include "ncx_arch.hpp"
+#include "ncx_cpu_expert.hpp"
 #include "ncx_kernels.hpp"
 #include "ncx_pack.hpp"
 #include "ncx_vision.hpp"
@@ -47,6 +48,12 @@ static double now_s() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+static inline float bf2f_host(uint16_t b) {
+    uint32_t u = (uint32_t)b << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
 static uint16_t f2bf(float f) {
     uint32_t b;
     std::memcpy(&b, &f, 4);
@@ -122,7 +129,8 @@ struct Tier {
     uint8_t* h_pin = nullptr;     // pinned copy of the hottest slabs
     std::vector<int64_t> pin_off; // global expert -> offset in h_pin (-1 not pinned)
     uint64_t pin_bytes = 0;
-    uint64_t hits = 0, misses = 0, fetch_bytes = 0, ssd_reads = 0, scratch_fetch = 0;
+    uint64_t hits = 0, misses = 0, fetch_bytes = 0, ssd_reads = 0, scratch_fetch = 0, cpu_expert_calls = 0;
+    std::vector<uint8_t> miss_heat;  // consecutive CPU-served misses per expert (promotion into VRAM at cpu_admit)
     static constexpr int NSTAGE = 16;  // pinned staging ring for slabs that are not in the pinned RAM tier
     uint8_t* h_stage = nullptr;
     cudaEvent_t stage_ev[NSTAGE] = {};
@@ -196,6 +204,13 @@ struct Engine {
     // ---- optional per-phase GPU timing (NCX_PROF=1): intervals between event marks attributed to the tag of the later mark
     bool use_graph = std::getenv("NCX_NO_GRAPH") == nullptr;
     bool use_fused = std::getenv("NCX_NO_FUSED") == nullptr;
+    // CPU compute of pool misses (decode): threads (-1 auto, 0 off), promotion threshold, host buffers
+    std::unique_ptr<ncx::NcxCpuExpertPool> cpool;
+    int cpu_threads = -1, cpu_admit = 3;
+    std::vector<uint16_t> h_lat;
+    std::vector<float> h_zf, h_ycpu;
+    float* d_ycpu = nullptr;
+    int* d_cpidx = nullptr;
     ncx::ArchInfo arch;
     ncx::ArchConfig acfg;
     bool arch_ready = false;
@@ -517,7 +532,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     {
         size_t fb0 = 0, tb0 = 0;
         cudaMemGetInfo(&fb0, &tb0);
-        if (!arch_ready) { ncx::detect_arch(0, arch); acfg = ncx::arch_table(arch.cls); ncx::arch_apply_env(acfg); ncx::set_expert_shapes(acfg.w1_rows_per_warp, acfg.w2_passes); ncx::arch_print(arch, acfg); arch_ready = true; }
+        if (!arch_ready) { ncx::detect_arch(0, arch); acfg = ncx::arch_table(arch.cls); ncx::arch_apply_env(acfg); ncx::set_expert_shapes(acfg.w1_rows_per_warp, acfg.w2_passes, acfg.expert_int8 ? 1 : 0); ncx::arch_print(arch, acfg); arch_ready = true; }
         Plan p = plan(tb0 / 1073741824.0, vram_cap_gib);
         plan_total_gib = p.total;
         std::fprintf(stderr, "[ncx] PLAN: context %.2f + trunk %.2f + state %.2f + scratch %.2f + experts %.2f (%s%s) = %.2f GiB of budget %.2f GiB\n", p.ctx_gib, p.trunk,
@@ -795,6 +810,21 @@ void Engine::setup_experts() {
     tier.last.assign((size_t)tier.nslots, 0);
     tier.res.assign(total_experts, -1);
     tier.pin_off.assign(total_experts, -1);
+    tier.miss_heat.assign(total_experts, 0);
+    {
+        int thr = cpu_threads;
+        if (thr < 0) thr = (std::thread::hardware_concurrency() >= 16) ? (int)std::min<unsigned>(16, std::thread::hardware_concurrency() / 2) : 0;
+        if (const char* v = std::getenv("NCX_CPU_EXPERTS")) thr = std::atoi(v);
+        if (thr > 0) {
+            cpool.reset(new ncx::NcxCpuExpertPool(thr, pack.e8p));
+            h_lat.assign((size_t)Tmax * LAT, 0);
+            h_zf.assign((size_t)Tmax * LAT, 0.f);
+            h_ycpu.assign((size_t)Tmax * TOPK * LAT, 0.f);
+            d_ycpu = dalloc<float>((size_t)Tmax * TOPK * LAT);
+            d_cpidx = dalloc<int>((size_t)Tmax * TOPK);
+            std::fprintf(stderr, "[ncx] CPU experts: %d threads (%s), misses of decode steps are computed in place from RAM; promotion after %d misses\n", thr, cpool->isa(), cpu_admit);
+        }
+    }
     // hot order = routing prior of the pack (STRP p_hit)
     std::vector<int> order(total_experts);
     std::iota(order.begin(), order.end(), 0);
@@ -887,19 +917,24 @@ int Engine::pick_victim(const std::vector<char>& protect, bool hot_region) {
 // MoE routed branch in POOL mode: needs the router ids on the host
 void Engine::run_moe_pool(Layer& l, int T) {
     const int P = T * TOPK;
+    const bool decode_like = (T <= 8);
+    const bool use_cpu = cpool && decode_like;
     CK(cudaMemcpyAsync(h_ids, d_topk_ids, (size_t)P * 4, cudaMemcpyDeviceToHost, st));
+    if (use_cpu) CK(cudaMemcpyAsync(h_lat.data(), d_latent, (size_t)T * LAT * 2, cudaMemcpyDeviceToHost, st));
     ncx::launch_expert_prep(d_latent, T, xs, st);
     CK(cudaStreamSynchronize(st));
     const int base_g = l.moe_slot * NEXP;
     // pairs per expert
     std::vector<std::vector<int>> by_e(NEXP);
     for (int p = 0; p < P; ++p) by_e[(size_t)h_ids[p]].push_back(p);
-    std::vector<int> resident, missing;
+    std::vector<int> resident, missing, cpu_list;
     for (int e = 0; e < NEXP; ++e) {
         if (by_e[(size_t)e].empty()) continue;
-        if (tier.res[(size_t)(base_g + e)] >= 0) resident.push_back(e); else missing.push_back(e);
+        if (tier.res[(size_t)(base_g + e)] >= 0) { resident.push_back(e); continue; }
+        // a miss: computed in place on the CPU from the RAM slab; an expert that keeps missing is promoted into VRAM
+        if (use_cpu && ++tier.miss_heat[(size_t)(base_g + e)] < cpu_admit) cpu_list.push_back(e);
+        else { missing.push_back(e); if (use_cpu) tier.miss_heat[(size_t)(base_g + e)] = 0; }
     }
-    const bool decode_like = (T <= 8);
     auto run_group = [&](const std::vector<int>& experts) {
         std::vector<ncx::ExpDesc> tab((size_t)NEXP, ncx::ExpDesc{nullptr, 0, 0, 0, 0});
         std::vector<int> pairs;
@@ -918,6 +953,33 @@ void Engine::run_moe_pool(Layer& l, int T) {
     if (!resident.empty()) {
         for (int e : resident) { tier.last[(size_t)tier.res[(size_t)(base_g + e)]] = tier.clock++; ++tier.hits; }
         run_group(resident);
+    }
+    // CPU experts: start them now so they run while the GPU works on the resident group and the promoted misses
+    std::vector<ncx::NcxCpuExpertJob> cjobs;
+    std::vector<int> cpair;
+    if (!cpu_list.empty()) {
+        for (int i = 0; i < T * LAT; ++i) h_zf[(size_t)i] = bf2f_host(h_lat[(size_t)i]);
+        for (int e : cpu_list) {
+            const int g = base_g + e;
+            const ncx::Expert& x = pack.experts[(size_t)g];
+            const uint8_t* slab = tier.pin_off[(size_t)g] >= 0 ? tier.h_pin + tier.pin_off[(size_t)g] : pack.map + x.off;
+            if (tier.pin_off[(size_t)g] < 0) ++tier.ssd_reads;
+            for (int p : by_e[(size_t)e]) {
+                ncx::NcxCpuExpertJob j;
+                j.slab = slab;
+                j.w2off = h_tab_meta[(size_t)g].w2off;
+                j.c1 = h_tab_meta[(size_t)g].c1;
+                j.c2 = h_tab_meta[(size_t)g].c2;
+                j.flags = h_tab_meta[(size_t)g].flags;
+                j.z = h_zf.data() + (size_t)(p / TOPK) * LAT;
+                j.zh = nullptr;
+                j.y = h_ycpu.data() + cjobs.size() * LAT;
+                cjobs.push_back(j);
+                cpair.push_back(p);
+            }
+            ++tier.cpu_expert_calls;
+        }
+        cpool->submit(cjobs.data(), (int)cjobs.size());
     }
     // missing experts: decode steps admit them into the hot region (LRU), prefill batches use the scratch region
     size_t i = 0;
@@ -952,6 +1014,12 @@ void Engine::run_moe_pool(Layer& l, int T) {
                 tier.last[(size_t)s] = 0;
             }
         }
+    }
+    if (!cjobs.empty()) {
+        cpool->wait();
+        CK(cudaMemcpyAsync(d_ycpu, h_ycpu.data(), cjobs.size() * LAT * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_cpidx, cpair.data(), cpair.size() * 4, cudaMemcpyHostToDevice, st));
+        ncx::launch_scatter_rows(d_ycpu, d_cpidx, (int)cjobs.size(), xs.y, st);
     }
     ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
 }
@@ -1212,6 +1280,7 @@ int cmd_s5check(const std::string& model) {
 
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: ncx s5check|run|golden|dumptaps --model PACK ...\n"); return 1; }
+    int cpu_experts_arg = -1;
     std::string cmd = argv[1], model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file;
     bool vision_gpu = false;
     int gen = 0, max_prompts = 1 << 30, ctx = 8192, tmax = -1, first = 0;
@@ -1226,6 +1295,7 @@ int main(int argc, char** argv) {
         else if (a == "--out") out = nx();
         else if (a == "--teacher-dir") teacher_dir = nx();
         else if (a == "--dmtp5") dmtp_path = nx();
+        else if (a == "--cpu-experts") cpu_experts_arg = std::atoi(nx().c_str());
         else if (a == "--vision") vision_pack = nx();
         else if (a == "--vision-mode") vision_mode = nx();
         else if (a == "--image") image_path = nx();
@@ -1259,6 +1329,7 @@ int main(int argc, char** argv) {
     }
     Engine e;
     e.taps_dir = taps;
+    e.cpu_threads = cpu_experts_arg;
     e.prof = std::getenv("NCX_PROF") != nullptr;
     g_prof_engine = &e;
     if (e.prof) ncx::g_probe = [](const char* t) { g_prof_engine->pmark(t); };
