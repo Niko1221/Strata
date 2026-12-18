@@ -383,6 +383,16 @@ class EffortStaysAtTheTop(unittest.TestCase):
             exe.write_bytes(b"--serve")
             self.assertIsNone(server.effort_end_args(dict(GGUF, **opt), str(exe), tok))
 
+    def test_the_standalone_q4_lite_host_never_gets_the_tail_role_token(self):
+        """The .strata builds' own program (strata-q4-lite) is a different engine: the trailing effort turn is the GGUF build's only."""
+        with tempfile.TemporaryDirectory() as folder:
+            exe = Path(folder) / "strata-q4-lite.exe"
+            exe.write_bytes(b"--tail-role-token")
+            tok = mock.Mock()
+            tok.encode.return_value = [8678]
+            opt = dict(effort_position="end", env={"STRATA_Q4_TAIL_EFFORT": "1"})
+            self.assertIsNone(server.effort_end_args(dict(GGUF, **opt), str(exe), tok))
+
 
 class StrataServe(unittest.TestCase):
     """The standalone strata-q4-lite (the .strata builds): only the flags it takes, its own GEN keys, no logprobs; the GGUF build and every other family are untouched."""

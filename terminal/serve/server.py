@@ -3892,9 +3892,13 @@ def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
     if pos == "start":
         return None
     q4 = qwen4_kind.is_qwen4(cfg)
-    if q4 and ((cfg.get("env") or {}).get("STRATA_Q4_TAIL_EFFORT") != "1" or
-               "--native-dense-gguf" not in (cfg.get("args") or []) or qwen4_kind.is_strata_q4_exe(exe)):
-        return None  # The app sets end on every Load. Keep Qwen4's trained header unless explicitly requested.
+    if q4:
+        # the standalone strata-q4-lite host (the .strata builds' own program) is a different engine; this rewrite is for the GGUF build's
+        from strata_control import qwen4_family as _q4f
+        if ((cfg.get("env") or {}).get("STRATA_Q4_TAIL_EFFORT") != "1" or
+                "--native-dense-gguf" not in (cfg.get("args") or []) or
+                _q4f.program_of(exe) == _q4f.STRATA_PROGRAM):
+            return None  # The app sets end on every Load. Keep Qwen4's trained header unless explicitly requested.
     if cfg.get("arch") == "hy4-flash":           # the Hy4-Flash GGUF engine (inside the Strata engine, which does know the flag) has no trailing effort turn: the level stays where its template puts it
         return None
     try:
