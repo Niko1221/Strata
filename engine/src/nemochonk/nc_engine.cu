@@ -73,6 +73,28 @@ static inline float host_e4m3fn_roundtrip(float x) {
     return r;
 }
 
+// Exact E4M3FN bits of a value that is already representable in E4M3FN (output of host_e4m3fn_roundtrip).
+static inline uint8_t host_e4m3fn_bits(float r) {
+    const uint8_t sgn = (r < 0.0f) ? 0x80u : 0x00u;
+    const float a = std::fabs(r);
+    if (a == 0.0f) return sgn;
+    if (a < 0.015625f) return (uint8_t)(sgn | (uint8_t)std::lrintf(a * 512.0f));           // subnormal: m * 2^-9
+    int e = 0;
+    const float f = std::frexp(a, &e);                                                     // a = f * 2^e, f in [0.5, 1)
+    const int E = e - 1 + 7;
+    const int m = (int)std::lrintf((f * 2.0f - 1.0f) * 8.0f);
+    return (uint8_t)(sgn | (uint8_t)(E << 3) | (uint8_t)m);
+}
+
+// Opt-in load-time conversion of BF16 dense linears (decode reads every dense byte per token):
+//   STRATA_NC_DENSE_FP8=1 : weights trained with a power-of-two `.qscale_weight` (FP8 QAT) -> FP8_B32, bit-exact with
+//                           the BF16 path, which already rounds them through E4M3 at load.
+//   STRATA_NC_DENSE_Q8=1  : other BF16 linears -> Q8_0 (llama.cpp reference rounding). Router gates stay BF16.
+static inline bool nc_env_on(const char* name) {
+    const char* v = std::getenv(name);
+    return v && std::atoi(v) > 0;
+}
+
 struct ExpertBytes {
     size_t w1_packed = 0; // 16-byte aligned slot stride for w1
     size_t w1_scale  = 0; // MXFP4 w1 scales (0 for K-quant)
@@ -1071,6 +1093,86 @@ struct NcEngine::Impl {
         return true;
     }
 
+    // 0 = keep BF16, 1 = FP8_B32 (exact, needs qscale on every row), 2 = Q8_0
+    static int dense_conv_mode(bool all_qscale, int K, const std::string& first_name) {
+        if ((K & 31) != 0) return 0;
+        if (all_qscale && nc_env_on("STRATA_NC_DENSE_FP8")) return 1;
+        const bool router_gate = first_name.size() >= 12 &&
+                                 first_name.compare(first_name.size() - 12, 12, ".gate.weight") == 0 &&
+                                 first_name.find("shared") == std::string::npos;
+        if (!router_gate && nc_env_on("STRATA_NC_DENSE_Q8")) return 2;
+        return 0;
+    }
+
+    // E8M0 block exponents of a power-of-two F32 `.qscale_weight` [N, K/32]
+    bool read_qscale_e8m0(const std::string& weight_name, int N, int K, uint8_t* dst, std::string& err) {
+        const TensorLoc* sloc = find_qscale_tensor(weight_name);
+        if (!sloc || sloc->dtype != "F32") { err = weight_name + ": qscale missing or not F32"; return false; }
+        const size_t n = (size_t)N * (size_t)(K / 32);
+        std::vector<float> sf(n);
+        if (!st.read_into(*sloc, sf.data(), n * 4, err)) return false;
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t bits; std::memcpy(&bits, &sf[i], 4);
+            if (sf[i] > 0.0f && (bits & 0x007FFFFFu) != 0) { err = weight_name + ": qscale is not a power of two"; return false; }
+            dst[i] = (sf[i] <= 0.0f) ? 0 : (uint8_t)((bits >> 23) & 0xFFu);
+        }
+        return true;
+    }
+
+    // Upload a host BF16 [N, K] matrix converted per `mode` (see dense_conv_mode). For mode 1, `w` must already carry
+    // the qscale rounding (apply_qscale_if_present) and `e8m0` holds the [N, K/32] block exponents.
+    bool upload_converted_linear(GpuCtx& g, const uint16_t* w, const uint8_t* e8m0, int N, int K, int mode,
+                                 NcLinearWeight& out, std::string& err, bool track_prefill_deq) {
+        const int nb = K / 32;
+        if (mode == 1) {
+            std::vector<uint8_t> q((size_t)N * (size_t)K);
+            for (int r = 0; r < N; ++r) {
+                for (int b = 0; b < nb; ++b) {
+                    const uint8_t ex = e8m0[(size_t)r * nb + b];
+                    const size_t o = (size_t)r * K + (size_t)b * 32;
+                    if (ex == 0) { std::memset(q.data() + o, 0, 32); continue; }
+                    uint32_t sb = (uint32_t)ex << 23; float sc; std::memcpy(&sc, &sb, 4);
+                    const float inv = 1.0f / sc;
+                    for (int j = 0; j < 32; ++j) q[o + j] = host_e4m3fn_bits(host_bf16_to_f32(w[o + j]) * inv);
+                }
+            }
+            out.qtype = NcQuantType::FP8_B32;
+            out.is_fp8 = true;
+            fp8_linear_count++;
+            if (track_prefill_deq) g.max_fp8_elems = std::max(g.max_fp8_elems, (size_t)N * K);
+            out.fp8  = g.dev_alloc<uint8_t>(q.size(), err);
+            out.e8m0 = g.dev_alloc<uint8_t>((size_t)N * nb, err);
+            if (!out.fp8 || !out.e8m0) return false;
+            NC_CUDA_CHECK(cudaMemcpy(out.fp8, q.data(), q.size(), cudaMemcpyHostToDevice));
+            NC_CUDA_CHECK(cudaMemcpy(out.e8m0, e8m0, (size_t)N * nb, cudaMemcpyHostToDevice));
+            return true;
+        }
+        // mode 2: Q8_0 blocks {fp16 d; int8 qs[32]}, d = amax / 127 (quantize_row_q8_0_ref)
+        const size_t row_b = nc_qtype_row_bytes(NcQuantType::Q8_0, K);
+        std::vector<uint8_t> q((size_t)N * row_b);
+        for (int r = 0; r < N; ++r) {
+            for (int b = 0; b < nb; ++b) {
+                const uint16_t* x = w + (size_t)r * K + (size_t)b * 32;
+                float amax = 0.0f;
+                for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(host_bf16_to_f32(x[j])));
+                const float d = amax / 127.0f;
+                const float id = (d != 0.0f) ? 1.0f / d : 0.0f;
+                uint8_t* blk = q.data() + (size_t)r * row_b + (size_t)b * 34;
+                const __half hd = __float2half(d);
+                std::memcpy(blk, &hd, 2);
+                for (int j = 0; j < 32; ++j) blk[2 + j] = (uint8_t)(int8_t)std::lrintf(host_bf16_to_f32(x[j]) * id);
+            }
+        }
+        out.qtype = NcQuantType::Q8_0;
+        out.is_fp8 = false;
+        kquant_linear_count++;
+        if (track_prefill_deq) g.max_deq_elems = std::max(g.max_deq_elems, (size_t)N * (size_t)K);
+        out.raw = g.dev_alloc<uint8_t>(q.size(), err);
+        if (!out.raw) return false;
+        NC_CUDA_CHECK(cudaMemcpy(out.raw, q.data(), q.size(), cudaMemcpyHostToDevice));
+        return true;
+    }
+
     bool upload_linear(GpuCtx& g, const std::string& weight_name, int N, int K, NcLinearWeight& out, std::string& err,
                        bool track_prefill_deq = true) {
         out = NcLinearWeight{};
@@ -1086,6 +1188,15 @@ struct NcEngine::Impl {
         if (loc->dtype == "BF16") {
             out.qtype = NcQuantType::BF16;
             out.is_fp8 = false;
+            if (const int mode = dense_conv_mode(find_qscale_tensor(weight_name) != nullptr, K, weight_name)) {
+                const size_t elems = (size_t)N * (size_t)K;
+                std::vector<uint16_t> buf(elems);
+                if (!st.read_bf16(weight_name, buf.data(), elems, err)) return false;
+                if (!apply_qscale_if_present(weight_name, N, K, buf.data(), err)) return false;
+                std::vector<uint8_t> e8((mode == 1) ? (size_t)N * (size_t)(K / 32) : 0u);
+                if (mode == 1 && !read_qscale_e8m0(weight_name, N, K, e8.data(), err)) return false;
+                return upload_converted_linear(g, buf.data(), e8.data(), N, K, mode, out, err, track_prefill_deq);
+            }
             if (find_qscale_tensor(weight_name)) {
                 const size_t elems = (size_t)N * (size_t)K;
                 std::vector<uint16_t> buf(elems);
@@ -1181,6 +1292,21 @@ struct NcEngine::Impl {
                 if (!st.read_bf16(it.first, dst, elems, err)) return false;
                 if (!apply_qscale_if_present(it.first, it.second, K, dst, err)) return false;
                 row_off += (size_t)it.second;
+            }
+            bool all_q = true;
+            for (const auto& it : items) all_q = all_q && (find_qscale_tensor(it.first) != nullptr);
+            if (const int mode = dense_conv_mode(all_q, K, items[0].first)) {
+                std::vector<uint8_t> e8((mode == 1) ? (size_t)total_N * (size_t)(K / 32) : 0u);
+                if (mode == 1) {
+                    size_t ro = 0;
+                    for (const auto& it : items) {
+                        if (!read_qscale_e8m0(it.first, it.second, K, e8.data() + ro * (size_t)(K / 32), err)) return false;
+                        ro += (size_t)it.second;
+                    }
+                }
+                if (!upload_converted_linear(g, buf.data(), e8.data(), total_N, K, mode, out, err, true)) return false;
+                stacked = true;
+                return true;
             }
             out.bf16 = g.dev_alloc<__nv_bfloat16>((size_t)total_N * (size_t)K, err);
             if (!out.bf16) return false;
@@ -3518,6 +3644,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!(g.d_task_tok = g.dev_alloc<int32_t>((size_t)Tmax * K, err))) return false;
         if (!(g.d_task_wt  = g.dev_alloc<float>((size_t)Tmax * K, err))) return false;
         if (!(g.d_groups   = g.dev_alloc<GpuExpertGroup>((size_t)Tmax * K, err))) return false;
+        if (!impl_->is_gguf && nc_env_on("STRATA_NC_DENSE_Q8")) {   // decode Q8_1 activation image for converted Q8_0 linears
+            const int max_act_k = std::max({2 * H, cfg_.hidden_dim, I, cfg_.n_heads * cfg_.head_dim, cfg_.gdp_o_dim()});
+            if (!(g.d_act_q8 = g.dev_alloc<uint8_t>((size_t)6 * nc_act_img_col_bytes(max_act_k), err))) return false;
+        }
         if (impl_->is_gguf) {
             const int max_act_k = std::max({2 * H, cfg_.hidden_dim, I, cfg_.n_heads * cfg_.head_dim, cfg_.gdp_o_dim()});
             if (!(g.d_act_q8       = g.dev_alloc<uint8_t>((size_t)6 * nc_act_img_col_bytes(max_act_k), err))) return false;
