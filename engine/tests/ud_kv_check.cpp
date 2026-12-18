@@ -165,6 +165,15 @@ static void check(Format fmt,const char* name) {
     std::printf("%s OK writers=4 readers=2 widths=8 faults=8\n",name);
 }
 int main(){
+    // The prompt kernel caches its mode on first use, including FP16 reads.
+    // Select the supported BF16 path in this test process before any launch.
+    if (std::getenv("STRATA_QSA_PA_V3") == nullptr) {
+#ifdef _WIN32
+        require(_putenv_s("STRATA_QSA_PA_V3", "1") == 0, "set prompt mode");
+#else
+        require(setenv("STRATA_QSA_PA_V3", "1", 0) == 0, "set prompt mode");
+#endif
+    }
     std::setvbuf(stdout,nullptr,_IONBF,0);
     require(std::fesetround(FE_TONEAREST)==0,"rounding");
     check(Format::Int8,"int8");check(Format::Fp16,"fp16");check(Format::Bf16,"bf16");

@@ -15,6 +15,20 @@ int main() {
     auto policy=cfg.resolve(32,facts,{16},64,1536);
     using Quality=execution::Quality;
     assert(policy && policy->dense_off && policy->memory.queue_start && policy->prefill.depth==16);
+    {
+        auto bf = facts;
+        bf.kv = memory::KvFormat::Bf16;
+        char v3[] = "STRATA_QSA_PA_V3=1", disabled[] = "STRATA_QSA_PA_V3=0";
+        char legacy[] = "STRATA_PROMPT_ATTN_OLD=1";
+        char* prompt[] = {dense, v3, nullptr, nullptr};
+        assert(!cfg.resolve(32, bf, {16}, 64));
+        assert(C(prompt).resolve(32, bf, {16}, 64));
+        prompt[1] = disabled;
+        assert(!C(prompt).resolve(32, bf, {16}, 64));
+        prompt[1] = v3;
+        prompt[2] = legacy;
+        assert(!C(prompt).resolve(32, bf, {16}, 64));
+    }
     assert(!policy->schedule.any());
     {
         const char* names[] = {"STRATA_PF_ROUTED_QUEUE", "STRATA_PF_GDN_INLINE", "STRATA_PF_INT8_STAGED"};
