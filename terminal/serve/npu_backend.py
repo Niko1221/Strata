@@ -291,3 +291,45 @@ class NpuServerEngine:
             "generated_tokens": self._metrics.generated_tokens,
             "decode_tps": self._metrics.decode_tps,
         }
+
+
+class NpuTokenEngine:
+    """Adapter presenting `NpuServerEngine` through Strata's `serve.server.Engine` token-id protocol.
+
+    Lets `terminal/serve/server.py` serve NPU models through Strata's exact built-in HTTP API,
+    web UI (`terminal/serve/web/`), auth, CORS, OpenAI/Anthropic endpoints, and telemetry unchanged.
+    """
+
+    def __init__(self, tokenizer: Any, cfg: dict[str, Any], provider: NpuProvider | None = None,
+                 end_token: str = "<|im_end|>") -> None:
+        self.tok = tokenizer
+        self.npu = NpuServerEngine(cfg, provider=provider)
+        self.max_context = self.npu.max_context
+        self._end_ids = tokenizer.encode(end_token, parse_special=True)
+        self._close_think_ids = [] if cfg.get("thinking") else tokenizer.encode("</think>", parse_special=True)
+        self.last_prompt: list[int] = []
+        if not cfg.get("lazy_load"):
+            self.npu.start()
+
+    def generate(self, ids: list[int], max_new: int, sampling: dict[str, Any],
+                 cancel: threading.Event, embeddings: Any = None) -> Iterator[int]:
+        self.last_prompt = list(ids)
+        prompt = self.tok.decode(ids)
+        for tid in self._close_think_ids:
+            if cancel.is_set():
+                return
+            yield tid
+        for piece in self.npu.generate_text(prompt, max_tokens=max_new, sampling=sampling, cancel=cancel):
+            if cancel.is_set():
+                return
+            for tid in self.tok.encode(piece):
+                if cancel.is_set():
+                    return
+                yield tid
+        for tid in self._end_ids:
+            if cancel.is_set():
+                return
+            yield tid
+
+    def close(self) -> None:
+        self.npu.stop()
