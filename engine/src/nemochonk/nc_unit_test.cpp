@@ -1508,6 +1508,143 @@ static bool test_elastic_vmm() {
     return pass;
 }
 
+static bool test_mxfp4_tc_grouped_parity() {
+    const int T = 32, L = 768, I = 768;
+    const float clamp_s = 16.0f;
+    std::mt19937 rng(4242);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+    std::vector<uint8_t> h_w1p(I * L / 2), h_w1s(I * L / 32);
+    std::vector<uint8_t> h_w2p(L * I / 2), h_w2s(L * I / 32);
+    for (auto& b : h_w1p) b = (uint8_t)(rng() & 0xFF);
+    for (auto& b : h_w1s) b = (uint8_t)(124 + (rng() % 5));
+    for (auto& b : h_w2p) b = (uint8_t)(rng() & 0xFF);
+    for (auto& b : h_w2s) b = (uint8_t)(124 + (rng() % 5));
+
+    std::vector<uint16_t> h_lat_bf16((size_t)T * L);
+    std::vector<float> h_lat_f32((size_t)T * L);
+    for (size_t i = 0; i < h_lat_f32.size(); ++i) {
+        h_lat_bf16[i] = f32_to_bf16(dist(rng));
+        uint32_t u = (uint32_t)h_lat_bf16[i] << 16;
+        std::memcpy(&h_lat_f32[i], &u, 4);
+    }
+    std::vector<int32_t> h_toks(T);
+    std::vector<float> h_wts(T, 0.5f);
+    for (int t = 0; t < T; ++t) h_toks[t] = t;
+
+    uint8_t *dw1p, *dw1s, *dw2p, *dw2s;
+    __nv_bfloat16 *d_lat, *d_inter;
+    float *d_acc_ref, *d_acc_tc, *d_wts;
+    int32_t *d_toks;
+    GpuExpertGroup *d_grp;
+    cudaMalloc(&dw1p, h_w1p.size()); cudaMalloc(&dw1s, h_w1s.size());
+    cudaMalloc(&dw2p, h_w2p.size()); cudaMalloc(&dw2s, h_w2s.size());
+    cudaMalloc(&d_lat, h_lat_bf16.size() * 2);
+    cudaMalloc(&d_inter, (size_t)T * I * 2);
+    cudaMalloc(&d_acc_ref, (size_t)T * L * 4);
+    cudaMalloc(&d_acc_tc, (size_t)T * L * 4);
+    cudaMalloc(&d_toks, T * 4); cudaMalloc(&d_wts, T * 4);
+    cudaMalloc(&d_grp, sizeof(GpuExpertGroup));
+
+    cudaMemcpy(dw1p, h_w1p.data(), h_w1p.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dw1s, h_w1s.data(), h_w1s.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dw2p, h_w2p.data(), h_w2p.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dw2s, h_w2s.data(), h_w2s.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_lat, h_lat_bf16.data(), h_lat_bf16.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_toks, h_toks.data(), T * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_wts, h_wts.data(), T * 4, cudaMemcpyHostToDevice);
+    GpuExpertGroup hgrp_tc{dw1p, dw1s, dw2p, dw2s, 0, T};
+    std::vector<GpuExpertGroup> hgrp_ref;
+    for (int off = 0; off < T; off += 8) {
+        hgrp_ref.push_back(GpuExpertGroup{dw1p, dw1s, dw2p, dw2s, off, std::min(8, T - off)});
+    }
+    GpuExpertGroup* d_grp_ref = nullptr;
+    cudaMalloc(&d_grp_ref, hgrp_ref.size() * sizeof(GpuExpertGroup));
+    cudaMemcpy(d_grp_ref, hgrp_ref.data(), hgrp_ref.size() * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_grp, &hgrp_tc, sizeof(hgrp_tc), cudaMemcpyHostToDevice);
+
+    cudaMemset(d_acc_ref, 0, (size_t)T * L * 4);
+    cudaMemset(d_acc_tc, 0, (size_t)T * L * 4);
+    nc_mxfp4_experts_gpu_grouped(d_lat, d_grp_ref, (int)hgrp_ref.size(), d_toks, d_wts, d_inter, d_acc_ref, L, I, clamp_s, nullptr, false);
+    nc_mxfp4_experts_gpu_grouped(d_lat, d_grp, 1, d_toks, d_wts, d_inter, d_acc_tc, L, I, clamp_s, nullptr, true);
+    cudaDeviceSynchronize();
+    cudaFree(d_grp_ref);
+
+    std::vector<float> ref((size_t)T * L), tc((size_t)T * L);
+    cudaMemcpy(ref.data(), d_acc_ref, (size_t)T * L * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(tc.data(), d_acc_tc, (size_t)T * L * 4, cudaMemcpyDeviceToHost);
+    double dot = 0, na = 0, nb = 0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        dot += (double)ref[i] * tc[i];
+        na  += (double)ref[i] * ref[i];
+        nb  += (double)tc[i] * tc[i];
+    }
+    double cos_sim = dot / (std::sqrt(na * nb) + 1e-12);
+    cudaEvent_t ev0, ev1, ev2;
+    cudaEventCreate(&ev0); cudaEventCreate(&ev1); cudaEventCreate(&ev2);
+    // Warmup + saturated benchmark (64 groups x 32 tokens, L=3072, I=1024)
+    const int G_sat = 64, L_sat = 3072, I_sat = 1024;
+    std::vector<uint8_t> hw1p_s(I_sat * L_sat / 2, 0x35), hw1s_s(I_sat * L_sat / 32, 127);
+    std::vector<uint8_t> hw2p_s(L_sat * I_sat / 2, 0x35), hw2s_s(L_sat * I_sat / 32, 127);
+    uint8_t *dw1p_s, *dw1s_s, *dw2p_s, *dw2s_s;
+    __nv_bfloat16 *d_lat_s, *d_inter_s;
+    float *d_acc_s, *d_wts_s;
+    int32_t *d_toks_s;
+    GpuExpertGroup *d_grp_tc_s, *d_grp_ref_s;
+    cudaMalloc(&dw1p_s, hw1p_s.size()); cudaMalloc(&dw1s_s, hw1s_s.size());
+    cudaMalloc(&dw2p_s, hw2p_s.size()); cudaMalloc(&dw2s_s, hw2s_s.size());
+    cudaMalloc(&d_lat_s, (size_t)T * L_sat * 2);
+    cudaMalloc(&d_inter_s, (size_t)G_sat * T * I_sat * 2);
+    cudaMalloc(&d_acc_s, (size_t)T * L_sat * 4);
+    cudaMalloc(&d_toks_s, (size_t)G_sat * T * 4);
+    cudaMalloc(&d_wts_s, (size_t)G_sat * T * 4);
+    std::vector<int32_t> h_toks_s(G_sat * T);
+    for (int i = 0; i < G_sat * T; ++i) h_toks_s[i] = i % T;
+    std::vector<float> h_wts_s(G_sat * T, 0.125f);
+    cudaMemcpy(dw1p_s, hw1p_s.data(), hw1p_s.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dw1s_s, hw1s_s.data(), hw1s_s.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dw2p_s, hw2p_s.data(), hw2p_s.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dw2s_s, hw2s_s.data(), hw2s_s.size(), cudaMemcpyHostToDevice);
+    cudaMemset(d_lat_s, 0x3C, (size_t)T * L_sat * 2);
+    cudaMemcpy(d_toks_s, h_toks_s.data(), h_toks_s.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_wts_s, h_wts_s.data(), h_wts_s.size() * 4, cudaMemcpyHostToDevice);
+    std::vector<GpuExpertGroup> v_tc_s, v_ref_s;
+    for (int g = 0; g < G_sat; ++g) {
+        v_tc_s.push_back(GpuExpertGroup{dw1p_s, dw1s_s, dw2p_s, dw2s_s, g * T, T});
+        for (int off = 0; off < T; off += 8)
+            v_ref_s.push_back(GpuExpertGroup{dw1p_s, dw1s_s, dw2p_s, dw2s_s, g * T + off, 8});
+    }
+    cudaMalloc(&d_grp_tc_s, v_tc_s.size() * sizeof(GpuExpertGroup));
+    cudaMalloc(&d_grp_ref_s, v_ref_s.size() * sizeof(GpuExpertGroup));
+    cudaMemcpy(d_grp_tc_s, v_tc_s.data(), v_tc_s.size() * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_grp_ref_s, v_ref_s.data(), v_ref_s.size() * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice);
+    nc_mxfp4_experts_gpu_grouped(d_lat_s, d_grp_ref_s, (int)v_ref_s.size(), d_toks_s, d_wts_s, d_inter_s, d_acc_s, L_sat, I_sat, clamp_s, nullptr, false);
+    nc_mxfp4_experts_gpu_grouped(d_lat_s, d_grp_tc_s, (int)v_tc_s.size(), d_toks_s, d_wts_s, d_inter_s, d_acc_s, L_sat, I_sat, clamp_s, nullptr, true);
+    cudaDeviceSynchronize();
+    cudaEventRecord(ev0);
+    for (int it = 0; it < 5; ++it)
+        nc_mxfp4_experts_gpu_grouped(d_lat_s, d_grp_ref_s, (int)v_ref_s.size(), d_toks_s, d_wts_s, d_inter_s, d_acc_s, L_sat, I_sat, clamp_s, nullptr, false);
+    cudaEventRecord(ev1);
+    for (int it = 0; it < 5; ++it)
+        nc_mxfp4_experts_gpu_grouped(d_lat_s, d_grp_tc_s, (int)v_tc_s.size(), d_toks_s, d_wts_s, d_inter_s, d_acc_s, L_sat, I_sat, clamp_s, nullptr, true);
+    cudaEventRecord(ev2);
+    cudaEventSynchronize(ev2);
+    float ref_ms = 0.0f, tc_ms = 0.0f;
+    cudaEventElapsedTime(&ref_ms, ev0, ev1);
+    cudaEventElapsedTime(&tc_ms, ev1, ev2);
+    cudaEventDestroy(ev0); cudaEventDestroy(ev1); cudaEventDestroy(ev2);
+    cudaFree(dw1p_s); cudaFree(dw1s_s); cudaFree(dw2p_s); cudaFree(dw2s_s);
+    cudaFree(d_lat_s); cudaFree(d_inter_s); cudaFree(d_acc_s); cudaFree(d_toks_s); cudaFree(d_wts_s);
+    cudaFree(d_grp_tc_s); cudaFree(d_grp_ref_s);
+    std::printf("[PASS/CHECK] MXFP4 Grouped WMMA TC (T=%d, L=%d, I=%d): cos=%.7f | 64x32-tok (L=3072,I=1024): ref=%.3fms tc=%.3fms (%.2fx)\n",
+                T, L, I, cos_sim, ref_ms * 0.2f, tc_ms * 0.2f, ref_ms / (tc_ms + 1e-6f));
+
+    cudaFree(dw1p); cudaFree(dw1s); cudaFree(dw2p); cudaFree(dw2s);
+    cudaFree(d_lat); cudaFree(d_inter); cudaFree(d_acc_ref); cudaFree(d_acc_tc);
+    cudaFree(d_toks); cudaFree(d_wts); cudaFree(d_grp);
+    return cos_sim > 0.9999;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -1528,6 +1665,7 @@ int main() {
     ok &= test_router_topk_nonfinite_logits();
     ok &= test_prefix_kv_invalidation();
     ok &= test_elastic_vmm();
+    ok &= test_mxfp4_tc_grouped_parity();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

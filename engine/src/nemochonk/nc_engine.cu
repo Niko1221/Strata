@@ -2337,7 +2337,8 @@ struct NcEngine::Impl {
                 }
                 for (const auto& kv : hot) plan.promote_candidates.push_back(kv.second);
             }
-            const size_t max_gpu_g = (cfg.expert_latent_dim > 1024) ? 4 : 8;
+            const bool use_mxfp4_tc = (T >= 32 && g.sm_version >= 80 && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4);
+            const size_t max_gpu_g = use_mxfp4_tc ? 64 : ((cfg.expert_latent_dim > 1024) ? 4 : 8);
             int tok_off = 0, grp_cnt = 0;
             int p_tok_off = 0, p_grp_cnt = 0;
             for (int e = 0; e < E; ++e) {
@@ -2500,7 +2501,8 @@ struct NcEngine::Impl {
                     nc_mxfp4_experts_gpu_grouped(
                         peer.d_latent_in, peer.d_groups, plan.n_peer_groups,
                         peer.d_task_tok, peer.d_task_wt, peer.d_moe_inter, peer.d_latent_accum,
-                        L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream);
+                        L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream,
+                        (T >= 32 && peer.sm_version >= 80 && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
                 }
             }
             if (peer_direct_signal) {
@@ -2576,7 +2578,8 @@ struct NcEngine::Impl {
                 nc_mxfp4_experts_gpu_grouped(
                     g.d_latent_in, g.d_groups, plan.n_gpu_groups,
                     g.d_task_tok, g.d_task_wt, g.d_moe_inter, g.d_latent_accum,
-                    L, I, cfg.clamp_scale, g.stream);
+                    L, I, cfg.clamp_scale, g.stream,
+                    (T >= 32 && g.sm_version >= 80 && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
             }
         }
 
