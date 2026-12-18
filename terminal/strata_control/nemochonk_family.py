@@ -124,6 +124,51 @@ TIER_ABOUT = {"auto": "Strata chooses from your video memory, RAM and disk", "vr
 KV_FORMATS = ("bf16", "q8_0", "q4_0")        # what strata-nemochonk --kv takes (PR #10138 engine, nc_main.cpp); the pack ABI's fp8 / k8v4 are not parsed by it
 DEFAULT_KV = "bf16"
 BACKENDS = ("cuda", "hip", "metal", "sycl")
+#: THE switch (coordinator, 2026-12-18): which engine backends this release SHIPS a package for, per platform row of the feed.  Control, the launcher, setup, the model table (strata_mcp.py) and the app's fit
+#: offer NemoChonk on a computer only where its backend is True here; anywhere else the model is listed as "no engine here yet", never recommended, never downloaded.  rc0235 flips a value from the frozen
+#: notes (one edit); STRATA_NEMOCHONK_BACKENDS=all (or a list: cuda,hip) lifts it for a developer's run and for tests.
+SHIPPED_BACKENDS = {
+    "windows-x86_64": {"cuda": True, "hip": False, "sycl": False, "metal": False},
+    "linux-x86_64": {"cuda": True, "hip": False, "sycl": False, "metal": False},
+    "linux-aarch64": {"cuda": False, "hip": False, "sycl": False, "metal": False},
+    "macos-arm64": {"cuda": False, "hip": False, "sycl": False, "metal": False},
+}
+BACKENDS_ENV = "STRATA_NEMOCHONK_BACKENDS"
+NOT_SHIPPED_WORDS = "NemoChonk-Nano-95B-A7B has no engine for {backend} on {platform} in this release yet: it runs on an NVIDIA card on Windows or Linux."
+
+
+def platform_key(platform: str | None = None, machine: str | None = None) -> str:
+    """The feed row of this computer: windows-x86_64, linux-x86_64, linux-aarch64, macos-arm64 (anything else: its own words, never shipped)."""
+    import platform as _platform
+    import sys as _sys
+    plat = str(platform or _sys.platform).lower()
+    arch = str(machine or _platform.machine() or "").lower()
+    cpu = "aarch64" if arch in ("aarch64", "arm64") else "x86_64" if arch in ("amd64", "x86_64", "x64", "") else arch
+    if plat.startswith("win"):
+        return f"windows-{cpu}"
+    if plat == "darwin" or plat.startswith("mac"):
+        return "macos-arm64" if cpu == "aarch64" else f"macos-{cpu}"
+    return f"linux-{cpu}"
+
+
+def backend_shipped(backend: str | None, platform: str | None = None, machine: str | None = None, env: dict | None = None) -> bool:
+    """Does this release ship a NemoChonk engine package for `backend` (cuda | hip | sycl | metal) on this platform row."""
+    word = str((os.environ if env is None else env).get(BACKENDS_ENV) or "").strip().lower()
+    if word == "all":
+        return True
+    b = str(backend or "cuda").strip().lower()
+    if word:
+        return b in [x.strip() for x in word.split(",")]
+    return bool(SHIPPED_BACKENDS.get(platform_key(platform, machine), {}).get(b, False))
+
+
+def shipped_backends(platform: str | None = None, machine: str | None = None, env: dict | None = None) -> tuple[str, ...]:
+    return tuple(b for b in BACKENDS if backend_shipped(b, platform, machine, env))
+
+
+def not_shipped_words(backend: str | None, platform: str | None = None, machine: str | None = None) -> str:
+    names = {"cuda": "an NVIDIA card", "hip": "an AMD card", "sycl": "an Intel Arc card", "metal": "a Mac"}
+    return NOT_SHIPPED_WORDS.format(backend=names.get(str(backend or "cuda"), str(backend)), platform=platform_key(platform, machine))
 #: DMTP-5 drafting (the 1.00 GiB DMTP5 shard): on by default, `--mtp off` turns it off; the engine takes it as `--mtp 1 --mtp-depth 2 --mtp-dir FILE` (nemochonk_fit.ENGINE_FLAGS)
 DEFAULT_DMTP5 = True
 #: Where the Vision shard (the Pixtral picture encoder, 1.62 GiB) runs (owner rule 2026-12-18): a card of LESS than VISION_GPU_MIN_GIB reads pictures on the processor (the weights sit in RAM), a card of that size or more
