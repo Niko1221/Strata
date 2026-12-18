@@ -29,6 +29,21 @@ constexpr bool is_hip_build() {
     return false;
 #endif
 }
+
+bool icontains(const char* hay, const char* needle) {
+    if (hay == nullptr || needle == nullptr || needle[0] == '\0') return false;
+    for (const char* p = hay; *p; ++p) {
+        size_t i = 0;
+        for (; needle[i] && p[i]; ++i) {
+            char a = p[i], b = needle[i];
+            if (a >= 'A' && a <= 'Z') a = (char) (a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = (char) (b - 'A' + 'a');
+            if (a != b) break;
+        }
+        if (needle[i] == '\0') return true;
+    }
+    return false;
+}
 }  // namespace
 
 bool adapt_fetch_default_card(int major, int minor, uint64_t vram_bytes) {
@@ -37,6 +52,12 @@ bool adapt_fetch_default_card(int major, int minor, uint64_t vram_bytes) {
     if ((cc / 10) == 12) return vram_bytes <= kAdaptFetchMaxVramBytes;
     if (cc == 86 || cc == 89) return vram_bytes <= kAdaptFetchLowVramBytes;
     return false;
+}
+
+bool sm75_tensor_core_card(const char* name) {
+    // Allowlist only: an unknown sm_75 name keeps the pre-0.2.34 path rather than take a table measured on RTX 20.
+    return icontains(name, "RTX 20") || icontains(name, "TITAN RTX") || icontains(name, "Quadro RTX") ||
+           icontains(name, "Tesla T");
 }
 
 std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor) {
@@ -48,10 +69,14 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
 }
 
 std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor, bool defaults026, uint64_t main_vram_bytes) {
-    return nv_default_env(major, minor, defaults026, main_vram_bytes, 0);
+    return nv_default_env(major, minor, defaults026, main_vram_bytes, 0, true);
 }
 
 std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor, bool defaults026, uint64_t main_vram_bytes, int cudart_version) {
+    return nv_default_env(major, minor, defaults026, main_vram_bytes, cudart_version, true);
+}
+
+std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor, bool defaults026, uint64_t main_vram_bytes, int cudart_version, bool sm75_tensor_cores) {
     std::vector<std::pair<std::string, std::string>> t;
     const int cc = strata::cc_of(major, minor);
     const int mj = cc / 10, mn = cc % 10;
@@ -273,13 +298,14 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
         if (adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
         else if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
     } else if (mj == 7 && mn == 5) {
-        // Turing (RTX 20, sm_75): FP16 tensor-core projection path, SIMT QSA block scorer, V2 prompt attention and the
-        // widened CPU share.  Measured on an RTX 2060 SUPER 8 GB, Qwen4-35B-A3B GSQ-RCO-IQ2_S (q4_lite), 30,023-token
-        // prompt + 128 output tokens, engine 0.1.84, single profile run per arm: request wall 24.36 s without the table
-        // against 18.11 s with it (BF16_TC 20.08, + CPU share 19.13, + SELECT_SIMT + PA_V2T 18.11).  These switches
-        // round differently from the paths they replace (FP16 tensor cores, FP32 scorer, v2 attention, CPU-share experts);
-        // STRATA_SM75_PERF=0 and STRATA_DEFAULTS=026 leave the table out, and each switch can be set by hand.
-        if (off("STRATA_SM75_PERF") || defaults026) return t;
+        // Turing with FP16 tensor cores (RTX 20 / TITAN RTX / Quadro RTX / Tesla T; sm_75): FP16 tensor-core projection
+        // path, SIMT QSA block scorer, V2 prompt attention and the widened CPU share.  Measured on an RTX 2060 SUPER 8 GB,
+        // Qwen4-35B-A3B GSQ-RCO-IQ2_S (q4_lite), 30,023-token prompt + 128 output tokens, engine 0.1.84, single profile run
+        // per arm: request wall 24.36 s without the table against 18.11 s with it (BF16_TC 20.08, + CPU share 19.13, +
+        // SELECT_SIMT + PA_V2T 18.11).  These switches round differently from the paths they replace (FP16 tensor cores,
+        // FP32 scorer, v2 attention, CPU-share experts); STRATA_SM75_PERF=0 and STRATA_DEFAULTS=026 leave the table out,
+        // and each switch can be set by hand.  GTX 16 and other sm_75 parts without tensor cores keep the old paths.
+        if (!sm75_tensor_cores || off("STRATA_SM75_PERF") || defaults026) return t;
         t = {
             {"STRATA_BF16_TC", "1"},
             {"STRATA_SELECT_SIMT", "1"},
@@ -379,12 +405,12 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
     return t;
 }
 
-std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_vram_bytes, int cudart_version) {
+std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_vram_bytes, int cudart_version, bool sm75_tensor_cores) {
     const int cc = strata::cc_of(major, minor);
     const int mj = cc / 10, mn = cc % 10;
     std::vector<std::string> set;
     bool fetch_set = false, split_set = false;
-    for (const auto& kv : nv_default_env(major, minor, strata::qwen_defaults_026(), main_vram_bytes, cudart_version)) {
+    for (const auto& kv : nv_default_env(major, minor, strata::qwen_defaults_026(), main_vram_bytes, cudart_version, sm75_tensor_cores)) {
         if (std::getenv(kv.first.c_str()) != nullptr) continue;   // the user's setting wins, whatever it is
 #if defined(_WIN32)
         _putenv_s(kv.first.c_str(), kv.second.c_str());

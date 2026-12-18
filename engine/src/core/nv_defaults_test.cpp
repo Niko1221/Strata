@@ -263,16 +263,34 @@ int main() {
         if (arch) put("STRATA_Q4_ARCH", "1"); else unset("STRATA_Q4_ARCH");
     }
     {
-        const auto t75 = nv_default_env(7, 5, false);
+        CHECK(sm75_tensor_core_card("NVIDIA GeForce RTX 2060 SUPER"));
+        CHECK(sm75_tensor_core_card("NVIDIA GeForce RTX 2080 Ti"));
+        CHECK(sm75_tensor_core_card("NVIDIA TITAN RTX"));
+        CHECK(sm75_tensor_core_card("Quadro RTX 6000"));
+        CHECK(sm75_tensor_core_card("Tesla T4"));
+        CHECK(sm75_tensor_core_card("nvidia geforce rtx 2060"));
+        CHECK(!sm75_tensor_core_card("NVIDIA GeForce GTX 1660 Ti"));
+        CHECK(!sm75_tensor_core_card("NVIDIA GeForce GTX 1650"));
+        CHECK(!sm75_tensor_core_card("NVIDIA GeForce GTX 1630"));
+        CHECK(!sm75_tensor_core_card("NVIDIA Quadro T1000"));
+        CHECK(!sm75_tensor_core_card("NVIDIA Quadro T2000"));
+        CHECK(!sm75_tensor_core_card("NVIDIA T400"));
+        CHECK(!sm75_tensor_core_card("NVIDIA T600"));
+        CHECK(!sm75_tensor_core_card("NVIDIA T1200 Laptop GPU"));
+        CHECK(!sm75_tensor_core_card("NVIDIA GeForce MX450"));
+        CHECK(!sm75_tensor_core_card(nullptr));
+        CHECK(!sm75_tensor_core_card(""));
+        const auto t75 = nv_default_env(7, 5, false, 0, 0, true);
         CHECK(t75.size() == 5);
         CHECK(find(t75, "STRATA_BF16_TC") && *find(t75, "STRATA_BF16_TC") == "1");
         CHECK(find(t75, "STRATA_SELECT_SIMT") && *find(t75, "STRATA_SELECT_SIMT") == "1");
         CHECK(find(t75, "STRATA_PA_V2T") && *find(t75, "STRATA_PA_V2T") == "1");
         CHECK(find(t75, "STRATA_PREFILL_CPU_SHARE_MAX") && *find(t75, "STRATA_PREFILL_CPU_SHARE_MAX") == "6144");
         CHECK(find(t75, "STRATA_PREFILL_CPU_SHARE_NT") && *find(t75, "STRATA_PREFILL_CPU_SHARE_NT") == "32");
-        CHECK(nv_default_env(7, 5, true).empty());
+        CHECK(nv_default_env(7, 5, false, 0, 0, false).empty());
+        CHECK(nv_default_env(7, 5, true, 0, 0, true).empty());
         put("STRATA_SM75_PERF", "0");
-        CHECK(nv_default_env(7, 5, false).empty());
+        CHECK(nv_default_env(7, 5, false, 0, 0, true).empty());
         unset("STRATA_SM75_PERF");
     }
     {
