@@ -5,6 +5,7 @@
 // Every kernel is SG16; no FP64 anywhere (Arc Pro B70: FP64 is emulated and slow).
 // =============================================================================
 #include <sycl/sycl.hpp>
+#include <algorithm>
 #include <cstdint>
 #include <cstddef>
 
@@ -225,26 +226,32 @@ inline void gemm_grouped(sycl::queue& q, const Tile* tiles, int ntiles, int N, i
             if (row >= static_cast<size_t>(ntiles) * N) return;
             const int ti = static_cast<int>(row / N), n = static_cast<int>(row % N);
             const Tile tl = tiles[ti];
-            const float* xp[8];
-            for (int m = 0; m < 8; ++m) xp[m] = X + static_cast<size_t>(tl.row0 + (m < tl.nrows ? m : tl.nrows - 1)) * K;
-            float acc[8];
-            for (int m = 0; m < 8; ++m) acc[m] = 0.f;
-            switch (tl.code) {
-                case C_S2K: tile_body<C_S2K, 8>(tl.W, N, K, n, xp, acc, l, e8p); break;
-                case C_S3K: tile_body<C_S3K, 8>(tl.W, N, K, n, xp, acc, l, e8p); break;
-                case C_S4K: tile_body<C_S4K, 8>(tl.W, N, K, n, xp, acc, l, e8p); break;
-                case C_S5K: tile_body<C_S5K, 8>(tl.W, N, K, n, xp, acc, l, e8p); break;
-                case C_S6K: tile_body<C_S6K, 8>(tl.W, N, K, n, xp, acc, l, e8p); break;
-                case C_E8P: tile_body<C_E8P, 8>(tl.W, N, K, n, xp, acc, l, e8p); break;
-                case C_S8K: tile_body<C_S8K, 8>(tl.W, N, K, n, xp, acc, l, e8p); break;
-                default: tile_body<C_MXFP4, 8>(tl.W, N, K, n, xp, acc, l, e8p); break;
-            }
+            // two passes of 4 rows (keeps the register use of the 8-codec switch below the spill limit)
+            for (int hb = 0; hb < 2; ++hb) {
+                const int r0 = hb * 4;
+                if (r0 >= tl.nrows) break;
+                const int cnt = sycl::min(4, tl.nrows - r0);
+                const float* xp[4];
+                for (int m = 0; m < 4; ++m) xp[m] = X + static_cast<size_t>(tl.row0 + r0 + (m < cnt ? m : cnt - 1)) * K;
+                float acc[4];
+                for (int m = 0; m < 4; ++m) acc[m] = 0.f;
+                switch (tl.code) {
+                    case C_S2K: tile_body<C_S2K, 4>(tl.W, N, K, n, xp, acc, l, e8p); break;
+                    case C_S3K: tile_body<C_S3K, 4>(tl.W, N, K, n, xp, acc, l, e8p); break;
+                    case C_S4K: tile_body<C_S4K, 4>(tl.W, N, K, n, xp, acc, l, e8p); break;
+                    case C_S5K: tile_body<C_S5K, 4>(tl.W, N, K, n, xp, acc, l, e8p); break;
+                    case C_S6K: tile_body<C_S6K, 4>(tl.W, N, K, n, xp, acc, l, e8p); break;
+                    case C_E8P: tile_body<C_E8P, 4>(tl.W, N, K, n, xp, acc, l, e8p); break;
+                    case C_S8K: tile_body<C_S8K, 4>(tl.W, N, K, n, xp, acc, l, e8p); break;
+                    default: tile_body<C_MXFP4, 4>(tl.W, N, K, n, xp, acc, l, e8p); break;
+                }
 #pragma unroll
-            for (int m = 0; m < 8; ++m) {
-                const float s = sycl::reduce_over_group(sg, acc[m], sycl::plus<float>());
-                if (l == 0 && m < tl.nrows) {
-                    const int r = tl.row0 + m;
-                    Y[static_cast<size_t>(ymap ? ymap[r] : r) * N + n] = s;
+                for (int m = 0; m < 4; ++m) {
+                    const float s = sycl::reduce_over_group(sg, acc[m], sycl::plus<float>());
+                    if (l == 0 && m < cnt) {
+                        const int r = tl.row0 + r0 + m;
+                        Y[static_cast<size_t>(ymap ? ymap[r] : r) * N + n] = s;
+                    }
                 }
             }
         });
@@ -376,7 +383,37 @@ inline bool gemv1(sycl::queue& q, int code, const uint8_t* W, int N, int K, cons
     return true;
 }
 
+// short rows (K <= 1024: at most 4 superblocks): one sub-group per row, four rows per work-group
+inline void gemv_multi_short(sycl::queue& q, const MultiItem* it_, int nitems, int N, int K, const uint8_t* e8p) {
+    const size_t rows = static_cast<size_t>(nitems) * N;
+    const size_t gsz = (rows * 16 + 63) / 64 * 64;
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(gsz, 64), [=](sycl::nd_item<1> it) NCSY_SG16 {
+            auto sg = it.get_sub_group();
+            const size_t row = it.get_global_id(0) >> 4;
+            const int l = static_cast<int>(sg.get_local_linear_id());
+            if (row >= rows) return;
+            const int idx = static_cast<int>(row / N), n = static_cast<int>(row % N);
+            const MultiItem& m = it_[idx];
+            float acc = 0.f;
+            switch (m.code) {
+                case C_S2K: acc = dot_row1<C_S2K>(m.W, N, K, n, m.x, l, e8p, 0, 1); break;
+                case C_S3K: acc = dot_row1<C_S3K>(m.W, N, K, n, m.x, l, e8p, 0, 1); break;
+                case C_S4K: acc = dot_row1<C_S4K>(m.W, N, K, n, m.x, l, e8p, 0, 1); break;
+                case C_S5K: acc = dot_row1<C_S5K>(m.W, N, K, n, m.x, l, e8p, 0, 1); break;
+                case C_S6K: acc = dot_row1<C_S6K>(m.W, N, K, n, m.x, l, e8p, 0, 1); break;
+                case C_E8P: acc = dot_row1<C_E8P>(m.W, N, K, n, m.x, l, e8p, 0, 1); break;
+                case C_S8K: acc = dot_row1<C_S8K>(m.W, N, K, n, m.x, l, e8p, 0, 1); break;
+                default: acc = dot_row1<C_MXFP4>(m.W, N, K, n, m.x, l, e8p, 0, 1); break;
+            }
+            acc = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+            if (l == 0) m.y[n] = acc;
+        });
+    });
+}
+
 inline void gemv_multi(sycl::queue& q, const MultiItem* it_, int nitems, int N, int K, const uint8_t* e8p) {
+    if (K <= 1024) { gemv_multi_short(q, it_, nitems, N, K, e8p); return; }
     const size_t rows = static_cast<size_t>(nitems) * N;
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> red(sycl::range<1>(4), h);
@@ -563,6 +600,10 @@ inline void relu2(sycl::queue& q, float* x, size_t n) {
 
 inline void scale_inplace(sycl::queue& q, float* a, size_t n, float s) {
     q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> id) { a[id[0]] *= s; });
+}
+
+inline void add_out(sycl::queue& q, float* o, const float* a, const float* b, size_t n) {
+    q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> id) { o[id[0]] = a[id[0]] + b[id[0]]; });
 }
 
 inline void add_inplace(sycl::queue& q, float* a, const float* b, size_t n) {
@@ -893,27 +934,32 @@ inline void dsa_attn_decode(sycl::queue& q, const float* qv, const float* K, con
 inline void dsa_scores(sycl::queue& q, const float* qi, const float* wi, const float* IK, float* scores, size_t stride, int T, int past) {
     const int nmax = past + T;
     const size_t g1 = (static_cast<size_t>(nmax) + 3) / 4 * 4 * 16;
-    q.submit([&](sycl::handler& h) {
-        h.parallel_for(sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(T), g1), sycl::range<2>(1, 64)), [=](sycl::nd_item<2> it) NCSY_SG16 {
-            auto sg = it.get_sub_group();
-            const int t = static_cast<int>(it.get_global_id(0));
-            const int j = static_cast<int>(it.get_global_id(1) >> 4);
-            const int l = static_cast<int>(sg.get_local_linear_id());
-            if (j >= past + t + 1) return;
-            const float* kr = IK + static_cast<size_t>(j) * 128;
-            float k8[8];
-            for (int e = 0; e < 8; ++e) k8[e] = kr[l + 16 * e];
-            const float* qt = qi + static_cast<size_t>(t) * 512;
-            float tot = 0.f;
-            for (int hh = 0; hh < 4; ++hh) {
-                float d = 0.f;
-                for (int e = 0; e < 8; ++e) d += qt[hh * 128 + l + 16 * e] * k8[e];
-                d = sycl::reduce_over_group(sg, d, sycl::plus<float>());
-                tot += (d > 0.f ? d : 0.f) * wi[t * 4 + hh];
-            }
-            if (l == 0) scores[static_cast<size_t>(t) * stride + j] = tot;
+    // the SYCL id queries are 32-bit: keep (tokens per launch) x g1 below 2^31
+    const int tb = static_cast<int>(std::max<size_t>(1, std::min<size_t>(static_cast<size_t>(T), (1ull << 30) / g1)));
+    for (int t0 = 0; t0 < T; t0 += tb) {
+        const int tn = std::min(tb, T - t0);
+        q.submit([&](sycl::handler& h) {
+            h.parallel_for(sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(tn), g1), sycl::range<2>(1, 64)), [=](sycl::nd_item<2> it) NCSY_SG16 {
+                auto sg = it.get_sub_group();
+                const int t = t0 + static_cast<int>(it.get_global_id(0));
+                const int j = static_cast<int>(it.get_global_id(1) >> 4);
+                const int l = static_cast<int>(sg.get_local_linear_id());
+                if (j >= past + t + 1) return;
+                const float* kr = IK + static_cast<size_t>(j) * 128;
+                float k8[8];
+                for (int e = 0; e < 8; ++e) k8[e] = kr[l + 16 * e];
+                const float* qt = qi + static_cast<size_t>(t) * 512;
+                float tot = 0.f;
+                for (int hh = 0; hh < 4; ++hh) {
+                    float d = 0.f;
+                    for (int e = 0; e < 8; ++e) d += qt[hh * 128 + l + 16 * e] * k8[e];
+                    d = sycl::reduce_over_group(sg, d, sycl::plus<float>());
+                    tot += (d > 0.f ? d : 0.f) * wi[t * 4 + hh];
+                }
+                if (l == 0) scores[static_cast<size_t>(t) * stride + j] = tot;
+            });
         });
-    });
+    }
 }
 
 // top-k (k = 2048) of scores[t][0..n_t) for tokens with n_t > k; deterministic: ties at the threshold go to the lowest index,

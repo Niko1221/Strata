@@ -198,8 +198,7 @@ void Engine::moe_layer(int lid, int Tn) {
     rms_rows(q, zr, has(pf + "routed_expert_norm.weight") ? reinterpret_cast<const float*>(T(pf + "routed_expert_norm.weight").dev) : nullptr, zn, Tn, 768, 1e-5f);
     { const Tensor& t = T(pf + "routed_expert_up_proj.weight"); mm(t.code, t.dev, t.rows, t.cols, zn, ur, Tn); }
     if (!shared_done) shared_expert();
-    add_inplace(q, ur, us, static_cast<size_t>(Tn) * D);
-    q.memcpy(uf, ur, sizeof(float) * static_cast<size_t>(Tn) * D);
+    add_out(q, uf, ur, us, static_cast<size_t>(Tn) * D);
     tick("moe_shared", t0);
 }
 
