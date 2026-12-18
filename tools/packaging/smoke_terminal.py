@@ -21,6 +21,7 @@ anything reaching for the internet fails loudly. It then checks, through the bun
     strata-prepare qwen4-pack-fix bin/strata-prepare must write the expert table of a tiny .strata (setup's preparation of the Qwen4 .strata tiers)
     strata-prepare dflash2-pack   bin/strata-prepare must pack a tiny DFlash2 checkpoint (the drafter's download is packed this way)
     strata-prepare metal-repack   bin/strata-prepare must repack a tiny GGUF for the Metal engine, its n-gram table left out (the Mac install of Unsloth's sets)
+    strata-prepare strata-pack    bin/strata-prepare must build and verify the canonical pack of that GGUF (the Q2_0 AVX-512 route, without experts)
     strata doctor                 read-only inventory
     strata profile list           saved profiles (none in a clean profile)
     strata serve --engine mock    the server on the scripted engine: /health, /v1/models and a chat answer
@@ -317,6 +318,12 @@ def main() -> int:
         r = run([str(prepare), "metal-repack", "--shard1", str(tiny_gguf), "--out", str(sandbox / "tiny-metal.gguf"), "--verify"], env, root)
         check("bin/strata-prepare repacks a GGUF for the Metal engine", r["rc"] == 0 and "1 tensors (1 dense, 0 expert)" in r["stdout"]
               and "verify: 1 tensors, SHA-256 identical" in r["stdout"] and "n-gram table: " in r["stdout"] and (sandbox / "tiny-metal.gguf").stat().st_size == 32768,
+              rc=r["rc"], output=r["stdout"].strip()[-300:], stderr=r["stderr"].strip()[-300:])
+        canonical_pack = sandbox / "tiny-canonical-pack"
+        r = run([str(prepare), "strata-pack", "build", "--gguf", str(tiny_gguf), "--out", str(canonical_pack), "--layers", "0", "--skip-hash"], env, root)
+        if r["rc"] == 0:
+            r = run([str(prepare), "strata-pack", "verify", "--gguf", str(tiny_gguf), "--out", str(canonical_pack), "--expert-every", "0"], env, root)
+        check("bin/strata-prepare builds and verifies a canonical pack", r["rc"] == 0 and "verify: 2 tensors, 8 elements, 0 bad" in r["stdout"],
               rc=r["rc"], output=r["stdout"].strip()[-300:], stderr=r["stderr"].strip()[-300:])
 
         r = run([*strata, "doctor"], env, root)

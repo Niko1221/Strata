@@ -1777,6 +1777,7 @@ mod tests {
         let files = vec![Gguf {
             version: 3,
             alignment: 32,
+            data_start: 0,
             fields,
             tensors: Vec::new(),
         }];
@@ -1895,6 +1896,7 @@ mod tests {
         let meta = Gguf {
             version: 3,
             alignment: 32,
+            data_start: 0,
             fields: hadamard(changes),
             tensors: Vec::new(),
         };
@@ -1916,6 +1918,7 @@ mod tests {
         let meta = Gguf {
             version: 3,
             alignment: 32,
+            data_start: 0,
             fields: Vec::new(),
             tensors: Vec::new(),
         };

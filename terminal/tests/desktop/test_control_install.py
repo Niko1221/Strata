@@ -173,17 +173,16 @@ class ControlModeTests(unittest.TestCase):
         finally:
             sys.path.pop(0)
         tools = stage.local_imports(ROOT, stage.INSTALLER_TOOLS)
-        for need in ("strata_mcp", "strata_pack", "canonical_xcheck", "pack_layer", "gguf_reader", "gguf_writer", "_paths",
-                     "strata_gguf", "strata_quants", "strata_quant_tables"):
+        for need in ("strata_mcp", "gguf_reader", "mtp_fetch", "strata_tokenizer", "draft_vocab", "calibrate"):
             self.assertIn(need, tools)
         out = Path(self.tmp.name) / "control"
         out.mkdir()
         record = stage.add_installer(out)
-        for name in ("setup.py", "ref/load.py", "tools/strata_mcp.py", "data/draft_vocab.bin"):
+        for name in ("setup.py", "tools/strata_mcp.py", "data/draft_vocab.bin"):
             self.assertTrue((out / name).is_file(), name)
-        self.assertIn("tools/strata_pack.py", record["files"])
+        self.assertIn("tools/mtp_fetch.py", record["files"])
         # every module setup.py's preparation steps run exists in the bundle
-        for tool in ("strata_pack", "strata_tokenizer", "mtp_fetch"):
+        for tool in ("strata_tokenizer", "mtp_fetch"):
             self.assertTrue((out / "tools" / f"{tool}.py").is_file(), tool)
 
 

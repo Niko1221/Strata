@@ -76,7 +76,7 @@ class ByPathToolsAreBundled(unittest.TestCase):
         refs = referenced_tools()
         for name in ("tools/mtp_fetch.py",):
             self.assertIn(name, refs)
-        self.assertGreaterEqual(len(refs), 8)
+        self.assertGreaterEqual(len(refs), 6)
 
     def test_every_file_run_by_path_is_in_the_bundle(self):
         missing = {p: sorted(by) for p, by in referenced_tools().items() if p not in NOT_BUNDLED and not (self.root / p).is_file()}

@@ -48,7 +48,7 @@ def _has_main(text: str) -> bool:
 def shipped_entry_files() -> list[str]:
     """Every Python file of the Terminal bundle that can be the start of a process: strata.py, the installer files, the tools the bundle runs by
     path or imports, and any file of the shipped packages with an `if __name__ == "__main__"` block (the `python -m` entries)."""
-    found: set[str] = {"strata.py", "setup.py", "ref/load.py"}
+    found: set[str] = {"strata.py", "setup.py"}
     found.update(f"tools/{name}.py" for name in (*pt.INSTALLER_TOOLS, *pt.INSTALLER_SCRIPTS))
     found.update(f"tools/{name}" for name in pt.TOOLS_SUBSET)
     for package in PACKAGES:

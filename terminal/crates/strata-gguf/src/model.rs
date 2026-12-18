@@ -211,6 +211,8 @@ pub fn tensor_bytes(dims: &[u64], kind: u32) -> Result<u64, GgufError> {
 pub struct Gguf {
     pub version: u32,
     pub alignment: u64,
+    /// The file offset where the tensor data starts.
+    pub data_start: u64,
     pub fields: Vec<(String, Meta)>,
     pub tensors: Vec<Tensor>,
 }
@@ -298,6 +300,7 @@ impl Gguf {
         Ok(Self {
             version,
             alignment,
+            data_start: data,
             fields,
             tensors,
         })

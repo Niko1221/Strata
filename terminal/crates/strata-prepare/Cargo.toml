@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Prepares downloaded model files for the engine: the native pack of a model, its tokenizer, the index of a canonical pack, the draft layer's GGUF and runtime, the trunk view of a Qwen4 GGUF, the GGUFs and runtimes made from the Qwen4 .strata files, the DFlash2 drafter's pack, and the Metal engine's repacked GGUF and experts' streaming copy."
+description = "Prepares downloaded model files for the engine: the native pack of a model, its tokenizer, the index of a canonical pack, the draft layer's GGUF and runtime, the trunk view of a Qwen4 GGUF, the GGUFs and runtimes made from the Qwen4 .strata files, the DFlash2 drafter's pack, the Metal engine's repacked GGUF and experts' streaming copy, and the canonical pack of a Q2_0 model."
 
 [dependencies]
 clap = { version = "4.5", default-features = false, features = ["derive", "error-context", "help", "std", "suggestions", "usage"] }

@@ -16,7 +16,7 @@ int main(int argc, char** argv) {
     uint64_t layers = 2;
     int threads = 8;
     uint64_t chunk = 16ull << 20;
-    uint64_t blob_bytes = 1382400;      // architecture §3.2, asserted by tools/pack_layer.py
+    uint64_t blob_bytes = 1382400;      // architecture §3.2, the blob strata-prepare strata-pack writes
     uint64_t blobs_per_layer = 512;
     bool pin = true;
     bool stream = false;

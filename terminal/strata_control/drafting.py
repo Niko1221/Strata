@@ -1989,7 +1989,7 @@ def can_run_dflash2(model_name: str | None, family: str | None, backend: str | N
 
 def canonical_pack(args: list[Any] | None = None) -> bool:
     """#7090: does ``--pack`` in these engine arguments name the canonical pack: a folder with experts.bin and no native_experts.txt (setup builds it for Q2_0 on a CPU with
-    AVX-512, tools/strata_pack.py)? The engine's DFlash2 refuses such a pack ("it needs a native pack") and, with no MTP to draft instead, ends the start. No --pack, a folder that
+    AVX-512, strata-prepare strata-pack)? The engine's DFlash2 refuses such a pack ("it needs a native pack") and, with no MTP to draft instead, ends the start. No --pack, a folder that
     is not there or one that is empty or half built (neither file) is not known: False."""
     pack = _flag_value(list(args or []), "--pack")
     if not pack:

@@ -1,3 +1,4 @@
+mod canonical;
 mod dflash2;
 mod encode;
 mod files;
@@ -17,6 +18,7 @@ mod qwen4_strata;
 mod runtime;
 mod safetensors;
 mod strata;
+mod strata_pack;
 mod tokenizer;
 mod values;
 
@@ -232,9 +234,15 @@ enum Command {
         #[arg(long, conflicts_with_all = ["out", "verify"])]
         size: bool,
     },
+    /// The canonical pack of a Qwen3.8-Flash-Next Q2_0 GGUF (docs/pack-format.md) for the AVX-512 kernel: build, verify or
+    /// summarise it.
+    StrataPack {
+        #[command(subcommand)]
+        action: strata_pack::Action,
+    },
     /// The flat index of a canonical pack's dense tensors (its manifest.json) for the engine's loader.
     PackIndex {
-        /// The pack folder (tools/strata_pack.py build).
+        /// The pack folder (strata-prepare strata-pack build).
         #[arg(long, default_value = "pack/full")]
         pack: PathBuf,
         /// The index to write (by default `<pack>/index.txt`).
@@ -410,6 +418,7 @@ fn main() -> ExitCode {
             verify,
             size,
         } => metal::stream_experts(&gguf, out.as_deref(), verify, size),
+        Command::StrataPack { action } => strata_pack::run(action),
         Command::Tokenizer { gguf, out } => Gguf::read(&gguf)
             .map_err(|why| Failure(format!("{}: {why}", gguf.display())))
             .and_then(|file| tokenizer::extract(&file, &out))

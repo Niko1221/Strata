@@ -98,8 +98,12 @@ fn grid<const N: usize>(text: &str, count: usize) -> Vec<[f32; N]> {
 pub const F32: u32 = 0;
 pub const F16: u32 = 1;
 pub const Q4_0: u32 = 2;
+pub const Q5_0: u32 = 6;
 pub const Q8_0: u32 = 8;
+pub const Q3_K: u32 = 11;
 pub const Q4_K: u32 = 12;
+pub const Q5_K: u32 = 13;
+pub const Q6_K: u32 = 14;
 pub const IQ3_XXS: u32 = 18;
 pub const IQ1_S: u32 = 19;
 pub const IQ4_NL: u32 = 20;
@@ -111,7 +115,8 @@ pub const Q2_0: u32 = 42;
 
 type Decode = fn(&[u8], &mut [f32]);
 
-fn half(bytes: &[u8], at: usize) -> f32 {
+/// The F16 at `at` of `bytes`, widened.
+pub fn half(bytes: &[u8], at: usize) -> f32 {
     f16::from_bits(u16::from_le_bytes([bytes[at], bytes[at + 1]])).to_f32()
 }
 

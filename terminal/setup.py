@@ -15025,8 +15025,8 @@ def main() -> int:
         # the Q2_0 experts repacked for the AVX-512 kernel (the measured speed): a one-time ~40 GB conversion
         if not (pack / "index.txt").exists() or not (pack / "experts.bin").exists():   # index.txt is written last
             say("  Converting the Q2_0 experts for the AVX-512 kernel (one time, ~40 GB written, 2-5 min) ...")
-            run([sys.executable, str(ROOT / "tools" / "strata_pack.py"), "build", "--gguf", str(shards[0]),
-                 "--out", str(pack), "--skip-hash", "--force"], env=env)   # --force: #634 refuses an occupied pack
+            run(prepare_command("strata-pack", "build", "--gguf", str(shards[0]), "--out", str(pack), "--skip-hash", "--force"),
+                env=env)   # --force: #634 refuses an occupied pack
             run(prepare_command("pack-index", "--pack", str(pack)), env=env)
         if not (pack / "tokenizer" / "vocab.json").exists():
             run(prepare_command("tokenizer", "--gguf", str(shards[0]), "--out", str(pack)), env=env)   # writes <pack>/tokenizer/

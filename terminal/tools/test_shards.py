@@ -6,11 +6,10 @@ written here (no download, no model, no GPU).
 """
 from __future__ import annotations
 
-import contextlib
 import hashlib
-import io
 import json
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -20,7 +19,14 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))
 import setup as S  # noqa: E402
-import strata_pack  # noqa: E402
+from strata_control import native_helpers  # noqa: E402
+
+PACK_MARKERS = ("manifest.json", "index.txt", "native_experts.txt")
+
+
+def strata_pack(*args) -> subprocess.CompletedProcess:
+    """bin/strata-prepare strata-pack with these arguments."""
+    return subprocess.run([str(native_helpers.program("prepare")), "strata-pack", *map(str, args)], capture_output=True, text=True)
 
 
 class Stop(Exception):
@@ -113,10 +119,8 @@ class PackVerifyHash(unittest.TestCase):
 
     def run_verify(self, source, limit=None):
         (self.dir / "manifest.json").write_text(json.dumps({"tensors": {}, "source": source}), encoding="utf-8")
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            rc = strata_pack.verify(self.gguf, self.dir, limit, 0)
-        return rc, out.getvalue()
+        done = strata_pack("verify", "--gguf", self.gguf, "--out", self.dir, "--expert-every", 0, *(["--limit", limit] if limit is not None else []))
+        return done.returncode, done.stdout
 
     def test_matching_hash_passes(self):
         rc, _ = self.run_verify({"shard1_sha256": self.digest})
@@ -135,33 +139,29 @@ class PackVerifyHash(unittest.TestCase):
 
 class PackBuildOccupied(unittest.TestCase):
     """build refuses an --out that already holds a pack before it opens the GGUF or writes a byte; an empty or absent
-    directory goes on into the build.  The GGUF reader is replaced by a sentinel, so "went on" is the sentinel
-    raised at the first thing build does after the check (a real build needs the model's shards)."""
+    directory goes on into the build.  The GGUF is not there, so "went on" is the build stopping at it (the first thing it
+    does after the check), as a real build needs the model's shards."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self.tmp.name)
-        self.saved = strata_pack.G.GGUFFile
-        strata_pack.G.GGUFFile = lambda path: (_ for _ in ()).throw(Stop(str(path)))
+        self.gguf = self.dir / "m-00001-of-00002.gguf"
 
     def tearDown(self):
-        strata_pack.G.GGUFFile = self.saved
         self.tmp.cleanup()
 
-    def run_build(self, out):
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            rc = strata_pack.build(self.dir / "m-00001-of-00002.gguf", out, None, True)
-        return rc, buf.getvalue()
+    def run_build(self, out, *extra):
+        done = strata_pack("build", "--gguf", self.gguf, "--out", out, "--skip-hash", *extra)
+        return done.returncode, done.stdout, done.stderr
 
     def test_occupied_dir_is_refused_naming_it(self):
-        for marker in ("manifest.json", "index.txt", "native_experts.txt"):   # strata_pack.PACK_MARKERS
+        for marker in PACK_MARKERS:
             with self.subTest(marker=marker):
                 out = self.dir / marker.replace(".", "-")
                 out.mkdir()
                 (out / marker).write_text("the pack that was there", encoding="utf-8")
                 (out / "experts.bin").write_bytes(b"its experts")
-                rc, text = self.run_build(out)
+                rc, text, _ = self.run_build(out)
                 self.assertEqual(rc, 1)
                 self.assertIn(str(out), text)
                 self.assertIn(marker, text)
@@ -173,8 +173,10 @@ class PackBuildOccupied(unittest.TestCase):
         empty = self.dir / "empty"
         empty.mkdir()
         for out in (empty, self.dir / "absent" / "pack"):
-            with self.subTest(out=out.name), self.assertRaises(Stop):
-                self.run_build(out)
+            with self.subTest(out=out.name):
+                rc, text, err = self.run_build(out)
+                self.assertNotIn("already holds a pack", text)
+                self.assertIn(self.gguf.name, err)                  # it went on to the model file
             self.assertTrue(out.is_dir())
 
     def test_force_builds_into_an_occupied_dir(self):
@@ -182,9 +184,9 @@ class PackBuildOccupied(unittest.TestCase):
         out = self.dir / "forced"
         out.mkdir()
         (out / "manifest.json").write_text("the pack that was there", encoding="utf-8")
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf), self.assertRaises(Stop):
-            strata_pack.build(self.dir / "m-00001-of-00002.gguf", out, None, True, True)
+        rc, text, err = self.run_build(out, "--force")
+        self.assertNotIn("already holds a pack", text)
+        self.assertIn(self.gguf.name, err)
 
     def test_force_unmakes_the_old_pack_before_building(self):
         # #634 follow-up: --force drops the old pack's markers before the build opens the GGUF, so a forced build
@@ -192,12 +194,10 @@ class PackBuildOccupied(unittest.TestCase):
         # over partly new experts; the data files are left to the build, which rewrites each one
         out = self.dir / "forced-markers"
         out.mkdir()
-        for name in strata_pack.PACK_MARKERS:
+        for name in PACK_MARKERS:
             (out / name).write_text("the pack that was there", encoding="utf-8")
         (out / "experts.bin").write_bytes(b"its experts")
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf), self.assertRaises(Stop):
-            strata_pack.build(self.dir / "m-00001-of-00002.gguf", out, None, True, True)
+        self.run_build(out, "--force")
         self.assertEqual([p.name for p in out.iterdir()], ["experts.bin"])
         self.assertEqual((out / "experts.bin").read_bytes(), b"its experts")
 
@@ -206,8 +206,9 @@ class PackBuildOccupied(unittest.TestCase):
         out = self.dir / "unfinished"
         out.mkdir()
         (out / "experts.bin").write_bytes(b"part")
-        with self.assertRaises(Stop):
-            self.run_build(out)
+        rc, text, err = self.run_build(out)
+        self.assertNotIn("already holds a pack", text)
+        self.assertIn(self.gguf.name, err)
 
 
 if __name__ == "__main__":

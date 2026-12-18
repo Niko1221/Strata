@@ -82,7 +82,7 @@ class StepWords(unittest.TestCase):
 
     def test_step_six_packing_the_experts(self):
         lines = HEAD + STEP5 + STEP6 + ["  Converting the Q2_0 experts for the AVX-512 kernel (one time, ~40 GB written, 2-5 min) ...",
-                                        "  > python tools/strata_pack.py build --gguf x --out y --skip-hash --force"]
+                                        "  > /x/bin/strata-prepare strata-pack build --gguf x --out y --skip-hash --force"]
         self.assertEqual(prog(lines)[1:], ("Packing the model's experts for your processor (one time, a few minutes)", "pack"))
         self.assertEqual(prog(lines + ["  > /x/bin/strata-prepare pack-index --pack y"])[1], "Indexing the packed experts")
         self.assertEqual(prog(lines + ["  > /x/bin/strata-prepare tokenizer --gguf x --out y"])[1], "Preparing the tokenizer")
@@ -113,7 +113,7 @@ class StepWords(unittest.TestCase):
         self.assertEqual(prog(HEAD + STEP5 + STEP6)[1:], ("The model files are on this computer; checking them", "verify"))
         self.assertEqual(prog(HEAD + STEP5 + STEP6 + ["  > /x/bin/strata-prepare iq-pack --gguf x --out y"])[1:],
                          ("Preparing the model data for the engine (one time)", "pack"))
-        self.assertEqual(prog(HEAD + STEP5 + STEP6 + ["  > python tools/strata_pack.py --gguf x --out y"])[2], "pack")
+        self.assertEqual(prog(HEAD + STEP5 + STEP6 + ["  > /x/bin/strata-prepare strata-pack build --gguf x --out y"])[2], "pack")
 
     def test_step_six_with_everything_already_there(self):
         lines = HEAD + STEP5 + STEP6 + ["  [ok] model prepared: y", "  [ok] MTP draft layer: z"]

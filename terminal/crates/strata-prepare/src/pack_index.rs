@@ -52,7 +52,7 @@ fn plane_bytes(fields: &Map<String, Value>, key: &str, name: &str) -> Result<i64
 /// One row of the index, its columns in order.
 type Row = (String, [i64; 18]);
 
-/// The pack's dense tensors (manifest.json, written by tools/strata_pack.py) as the flat index the engine's loader reads: one line per
+/// The pack's dense tensors (manifest.json, written by strata-prepare strata-pack build) as the flat index the engine's loader reads: one line per
 /// tensor, with the engine form spelled out (`kind`), the three plane sizes in the engine's widths, and the activation each weight wants.
 /// A refusal (said on the error output) leaves the index as it was.
 pub fn index(pack: &Path, out: Option<PathBuf>) -> Result<u8, Failure> {

@@ -32,8 +32,8 @@ Two of the resulting binaries are entry points: `strata` (the server, used by `s
 The build does **not** produce a pack. It is a separate artifact beside the GGUF, holding the tokenizer and chat template, the stop ids, the dense weights in the engine's own layout, and an expert profile. Either `setup.py` fetches it with the model, or you build it from the shards:
 
 ```sh
-python terminal/tools/strata_pack.py build  --gguf Hy4-flash-IQ2_AH-00001-of-00002.gguf --out ./pack
-python terminal/tools/strata_pack.py verify --gguf Hy4-flash-IQ2_AH-00001-of-00002.gguf --out ./pack
+terminal/bin/strata-prepare strata-pack build  --gguf Hy4-flash-IQ2_AH-00001-of-00002.gguf --out ./pack
+terminal/bin/strata-prepare strata-pack verify --gguf Hy4-flash-IQ2_AH-00001-of-00002.gguf --out ./pack
 ```
 
 `verify` is not optional: it re-reads the written pack from disk and requires `decode(pack) == dequant_ggml(source)` bit for bit, for every tensor. A pack that has not passed it should not be used.
@@ -154,8 +154,8 @@ Metal 构建不链接任何 ggml 或 llama.cpp 代码:任何配置下都没有 g
 **构建不产生 pack。** 它是 GGUF 旁边一个独立的产物,里面装的是 tokenizer 与 chat template、stop id、按引擎自己布局排好的 dense 权重,以及一份专家 profile。要么由 `setup.py` 随模型一起取下来,要么从分片自己生成:
 
 ```sh
-python terminal/tools/strata_pack.py build  --gguf Hy4-flash-IQ2_AH-00001-of-00002.gguf --out ./pack
-python terminal/tools/strata_pack.py verify --gguf Hy4-flash-IQ2_AH-00001-of-00002.gguf --out ./pack
+terminal/bin/strata-prepare strata-pack build  --gguf Hy4-flash-IQ2_AH-00001-of-00002.gguf --out ./pack
+terminal/bin/strata-prepare strata-pack verify --gguf Hy4-flash-IQ2_AH-00001-of-00002.gguf --out ./pack
 ```
 
 `verify` 不是可选步骤:它把写好的 pack 从磁盘重新读一遍,要求每个张量都满足 `decode(pack) == dequant_ggml(source)` **逐位相同**。没通过 `verify` 的 pack 不应该拿来用。
