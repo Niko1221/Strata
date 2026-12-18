@@ -166,5 +166,35 @@ class CancelInPrefill(FakeEngines, unittest.TestCase):
         self.assertTrue(ok and re.search(r"cancel=False\).* \[request [0-9a-f]{12}, ", ok[0]), ok)
 
 
+class LowVramSaidInTheServerWindow(unittest.TestCase):
+    """The engine warns of a nearly full card only in its own log; the server window (the one people read) says it too."""
+
+    def narrate(self, engine_lines):
+        import tempfile
+        from serve import server
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "engine.log"
+            log.write_text("".join(ln + "\n" for ln in engine_lines), encoding="utf-8")
+            done, out = threading.Event(), io.StringIO()
+            with contextlib.redirect_stdout(out):
+                t = threading.Thread(target=server.narrate_start, args=(str(log), 0, [], done, 100.0))
+                t.start()
+                time.sleep(1.5)                                  # the narrator polls the log every 0.5 s
+                done.set()
+                t.join(10)
+        return out.getvalue()
+
+    def test_a_nearly_full_card_is_said_once_with_the_engines_number(self):
+        said = self.narrate(["strata generate: session is up (engine 0.1.84)",
+                             "strata serve: 226 MiB of VRAM free with everything loaded - LOW: requests may stall; "
+                             "add --vram-reserve-mib 414 to the config's args (or lower --max-context)"])
+        self.assertEqual(said.count("only 226 MiB of video memory are free"), 1, said)
+        self.assertIn("--vram-reserve-mib 414", said)
+
+    def test_a_card_with_room_says_nothing(self):
+        said = self.narrate(["strata serve: 740 MiB of VRAM free with everything loaded"])
+        self.assertNotIn("video memory", said)
+
+
 if __name__ == "__main__":
     unittest.main()
