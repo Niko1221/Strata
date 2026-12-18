@@ -1411,6 +1411,82 @@ int main(int argc, char** argv) {
         std::printf("SPEC TOTAL plain %.1f tok/s, dmtp5 %.1f tok/s (x%.2f), prefix agreement %.1f%%\n", ntp / tp, nts / ts, (nts / ts) / (ntp / tp), 100.0 * same / std::max<uint64_t>(1, cmp));
         return 0;
     }
+    if (cmd == "longctx") {
+        // longctx --prompts prompts.json --ids 131072,262144,524288,1048576 --gen 32 --ctx N [--out file.json] (nc-spark lane)
+        // ONE prefill pass over a long context with checkpoints: at each size the prefill rate of the segment just done, the decode
+        // rate at that depth, the elastic KV mapped (NCX_ELASTIC_KV=1) and the device's used memory; at the end reset() gives the KV back.
+        std::ifstream f(prompts, std::ios::binary);
+        std::stringstream ss;
+        ss << f.rdbuf();
+        std::string txt = ss.str();
+        ncx::Json j;
+        std::string err;
+        if (!ncx::json_parse(txt.data(), txt.size(), j, err)) { std::fprintf(stderr, "prompts: %s\n", err.c_str()); return 1; }
+        std::vector<int> corpus;
+        for (auto& pj : j.arr) for (auto& v : pj.get("ids")->arr) corpus.push_back((int)v.i64());
+        std::vector<int> sizes = parse_ids(ids_s.empty() ? "131072" : ids_s);
+        auto kv_line = [&](const char* what, int at) {
+            size_t fb = 0, tb = 0;
+            ncx_mem_info(&fb, &tb);
+            std::fprintf(stderr, "[long] %s at pos %d: KV mapped %.3f GiB (elastic %s), device used %.2f GiB of %.2f GiB\n", what, at,
+                         e.kv_arena.mapped_bytes() / 1073741824.0, e.kv_elastic ? "on" : "off", (tb - fb) / 1073741824.0, tb / 1073741824.0);
+        };
+        std::string res = "[";
+        e.reset();
+        kv_line("start", 0);
+        for (int sz : sizes) {
+            if (sz > e.max_ctx) { std::fprintf(stderr, "[long] size %d exceeds --ctx %d, stopped\n", sz, e.max_ctx); break; }
+            const int seg0 = e.pos;
+            CK(cudaDeviceSynchronize());
+            const double t0 = now_s();
+            double tp = t0;
+            int pp = e.pos, last_t = 0;
+            std::vector<int> ids((size_t)tmax);
+            while (e.pos < sz) {
+                const int T = std::min(tmax, sz - e.pos);
+                for (int i = 0; i < T; ++i) ids[(size_t)i] = corpus[(size_t)(e.pos + i) % corpus.size()];
+                e.forward(ids.data(), T);
+                last_t = T;
+                if (e.pos / 32768 != pp / 32768 && e.pos < sz) {
+                    CK(cudaDeviceSynchronize());
+                    const double tn = now_s();
+                    std::fprintf(stderr, "[long] pos %d: last %d tokens at %.1f tok/s\n", e.pos, e.pos - pp, (e.pos - pp) / (tn - tp));
+                    tp = tn;
+                    pp = e.pos;
+                }
+            }
+            e.logits(last_t - 1, 1);
+            CK(cudaDeviceSynchronize());
+            const double dt = now_s() - t0;
+            const int seg_tokens = e.pos - seg0;
+            std::fprintf(stderr, "[long] prefill to %d: %d tokens in %.1fs = %.1f tok/s\n", e.pos, seg_tokens, dt, seg_tokens / dt);
+            kv_line("after prefill", e.pos);
+            int last = e.argmax_row0();
+            const int gen_n = gen > 0 ? gen : 32;
+            const double d0 = now_s();
+            for (int g = 0; g < gen_n; ++g) {
+                e.forward(&last, 1);
+                e.logits(0, 1);
+                last = e.argmax_row0();
+            }
+            CK(cudaDeviceSynchronize());
+            const double ddt = now_s() - d0;
+            std::fprintf(stderr, "[long] decode %d tokens at depth %d: %.2f tok/s\n", gen_n, e.pos, gen_n / ddt);
+            size_t fb = 0, tb = 0;
+            ncx_mem_info(&fb, &tb);
+            char buf[512];
+            std::snprintf(buf, sizeof buf, "%s{\"ctx\":%d,\"prefill_segment_tokens\":%d,\"prefill_s\":%.1f,\"prefill_tok_s\":%.1f,\"decode_tok_s\":%.2f,\"kv_mapped_gib\":%.3f,\"device_used_gib\":%.2f}",
+                          res.size() > 1 ? "," : "", sz, seg_tokens, dt, seg_tokens / dt, gen_n / ddt, e.kv_arena.mapped_bytes() / 1073741824.0, (tb - fb) / 1073741824.0);
+            res += buf;
+            if (!out.empty()) { std::ofstream o(out); o << res << "]\n"; }
+        }
+        res += "]";
+        if (!out.empty()) { std::ofstream o(out); o << res << "\n"; }
+        std::printf("%s\n", res.c_str());
+        e.reset();
+        kv_line("after reset", 0);
+        return 0;
+    }
     if (cmd == "bench") {
         // bench --prompts prompts.json --prefill 4096,32768 --gen 128 [--json out.json] : prefill tok/s at each size, decode tok/s
         std::ifstream f(prompts, std::ios::binary);
