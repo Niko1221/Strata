@@ -94,7 +94,7 @@ class Feed(unittest.TestCase):
             src = ROOT / name
             (shutil.copytree(src, top / name, ignore=shutil.ignore_patterns("__pycache__", "*.pyc")) if src.is_dir() else shutil.copy2(src, top / name))
         (top / "data").mkdir()
-        shutil.copy2(ROOT / "data" / "net_words.json", top / "data" / "net_words.json")     # the network rule's words (strata_control/netpolicy.py)
+        shutil.copy2(ROOT / "data" / "net_words.json", top / "data" / "net_words.json")     # the network rule's words (strata_control/fetch.py)
         (top / "bin").mkdir(parents=True, exist_ok=True)
         for program in self.programs:
             shutil.copy2(program, top / "bin" / program.name)

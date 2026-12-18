@@ -10,6 +10,8 @@ fail with CERTIFICATE_VERIFY_FAILED ("unable to get local issuer certificate") i
 (pure Python, Python 3.10 and newer, pinned in requirements.txt and the runtime locks). Where it is not installed (an older Python, a
 checkout that has not installed the pins yet) the certifi list is used; where that is missing too, Python's own default stays.
 Verification is never turned off: a connection that still fails is explained by `explain()`, and nothing here offers to skip the check.
+Strata's own downloads are strata-fetch's (strata_control/fetch.py), which check certificates against the same store from Rust; `install()`
+is for the Python HTTPS that is left (the server's image and tool requests).
 """
 
 from __future__ import annotations
@@ -51,17 +53,6 @@ def install() -> str:
     except Exception:
         mode = "default"
     return mode
-
-
-def is_certificate_error(exc: BaseException | None) -> bool:
-    """True for a failed certificate check, however urllib, http.client or requests wrapped it."""
-    seen = 0
-    while exc is not None and seen < 6:
-        if isinstance(exc, ssl.SSLCertVerificationError) or "CERTIFICATE_VERIFY_FAILED" in str(exc):
-            return True
-        exc = getattr(exc, "reason", None) if isinstance(getattr(exc, "reason", None), BaseException) else (exc.__cause__ or exc.__context__)
-        seen += 1
-    return False
 
 
 TRY = ("Things to try, in this order: 1) check that the date and time of this PC are right; 2) in your antivirus or security suite, switch off "

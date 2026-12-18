@@ -143,10 +143,8 @@ class ClockTest(unittest.TestCase):
             self.load(now=pc, server_now=pc)
 
     def test_a_certificate_error_hints_at_the_clock(self):
-        import urllib.error
-        from strata_control import transfer
-        err = urllib.error.URLError("[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed")
-        with mock.patch.object(transfer._opener, "open", side_effect=err):
+        from strata_control import tls, transfer
+        with mock.patch.object(transfer.fetch, "request", side_effect=tls.CertificateProblem("example.org")):
             with self.assertRaisesRegex(transfer.TransferError, "date and time"):
                 transfer.read_small("https://example.org/strata-feed.json")
 

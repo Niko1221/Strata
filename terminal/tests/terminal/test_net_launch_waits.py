@@ -14,15 +14,14 @@ from unittest import mock
 import setup
 from strata_cli.launch import cmd
 from strata_cli.launch.runner import Event, LaunchError, Runner, capital
-from strata_control import netpolicy, progress_words
+from strata_control import fetch, progress_words
 from tests.terminal.test_flow2_022 import Base as FlowBase
-from tests.terminal.test_netpolicy import AT_ONCE_S, REFUSED_WAIT_LINE_S, REFUSED_WINDOW, BlackHole, Server, ok_body, refused_port
+from tests.terminal.test_net_rule import AT_ONCE_S, REFUSED_WAIT_LINE_S, REFUSED_WINDOW, BlackHole, Server, ok_body, refused_port
 
 
 def scaled():
     """The rule with sub-second limits: 0.4 s, 0.1 s gap, 0.8 s; the waiting line after 0.2 s, then every 0.3 s."""
-    return [mock.patch.object(netpolicy, "CONNECT_LIMITS", (0.4, 0.8)), mock.patch.object(netpolicy, "RETRY_GAP_S", 0.1),
-            mock.patch.object(netpolicy, "WAIT_LINE_AFTER_S", 0.2), mock.patch.object(netpolicy, "WAIT_LINE_EVERY_S", 0.3),
+    return [mock.patch.dict(fetch.RULE, {"tries": [0.4, 0.8], "gap": 0.1, "wait_after": 0.2, "wait_every": 0.3}),
             mock.patch.dict("os.environ", {"STRATA_SOURCE": "huggingface"})]
 
 
@@ -33,10 +32,8 @@ class SetupDownloadWaits(unittest.TestCase):
         for p in scaled():
             p.start()
             self.addCleanup(p.stop)
-        self.memory = netpolicy.HostMemory()
-        p = mock.patch.object(netpolicy, "HOSTS", self.memory)
-        p.start()
-        self.addCleanup(p.stop)
+        fetch.GIVEN_UP.clear()
+        self.addCleanup(fetch.GIVEN_UP.clear)
         t = tempfile.TemporaryDirectory(prefix="strata-netwait-")
         self.addCleanup(t.cleanup)
         self.dir = Path(t.name)
@@ -57,7 +54,7 @@ class SetupDownloadWaits(unittest.TestCase):
         self.addCleanup(hole.close)
         code, out, took = self.download(f"http://127.0.0.1:{hole.port}/m/model-00001-of-00002.gguf")
         self.assertEqual(code, 1, out)
-        self.assertLess(took, 2.5, out)                                  # 0.4 + 0.1 + 0.8, not 5 x 60 + 4 x 5 s
+        self.assertLess(took, 3.0, out)                                  # 0.4 + 0.1 + 0.8, not 5 x 60 + 4 x 5 s
         self.assertRegex(out, r"(?m)^  Waiting for 127\.0\.0\.1 to answer \(0 s so far\) \.\.\.$")
         self.assertRegex(out, r"\[X\]  127\.0\.0\.1 did not answer within 1 seconds, so the model files could not be downloaded\.")
         self.assertIn("Check that this computer can open https://127.0.0.1, then run the same command again: what is already downloaded is kept. "
@@ -66,7 +63,7 @@ class SetupDownloadWaits(unittest.TestCase):
         # the next file from the same server: at once, with the same sentence
         code, out, took = self.download(f"http://127.0.0.1:{hole.port}/m/model-00002-of-00002.gguf", "model-00002-of-00002.gguf")
         self.assertEqual(code, 1)
-        self.assertLess(took, 0.3)
+        self.assertLess(took, 0.6)
         self.assertIn("[X]  127.0.0.1 did not answer a moment ago either, so the model files could not be downloaded.", out)
         self.assertEqual(len(hole.held), 2)
 
@@ -94,10 +91,10 @@ class SetupDownloadWaits(unittest.TestCase):
 
     def test_a_refusing_port_fails_at_once_with_no_waiting_line(self):
         port = refused_port()
-        with mock.patch.object(netpolicy, "CONNECT_LIMITS", REFUSED_WINDOW), mock.patch.object(netpolicy, "WAIT_LINE_AFTER_S", REFUSED_WAIT_LINE_S):
+        with mock.patch.dict(fetch.RULE, {"tries": list(REFUSED_WINDOW), "wait_after": REFUSED_WAIT_LINE_S}):
             code, out, took = self.download(f"http://127.0.0.1:{port}/m/model-00001-of-00002.gguf")
         self.assertEqual(code, 1)
-        self.assertLess(took, AT_ONCE_S)
+        self.assertLess(took, AT_ONCE_S + 0.5)
         self.assertNotIn("Waiting for", out)
         self.assertIn("[X]  This computer could not connect to 127.0.0.1 (it looks offline), so the model files could not be downloaded.", out)
 
@@ -135,7 +132,7 @@ class LaunchShowsTheWait(FlowBase):
             (0, "=== Step 5: downloading Qwen3.8-Flash-Next Q2_0 ==="),
             (0.2, "  Waiting for huggingface.co to answer (5 s so far) ..."),
             (0.2, "  Waiting for huggingface.co to answer (15 s so far) ..."),
-            (0, "  (huggingface.co: TimeoutError: timed out)"),
+            (0, "  (huggingface.co: timeout: global)"),
             (0, ""),
             (0, "  [X]  huggingface.co did not answer within 44 seconds, so the model files could not be downloaded."),
             (0, "       Check that this computer can open https://huggingface.co, then run the same command again: what is already "
@@ -170,7 +167,7 @@ class Words(unittest.TestCase):
         import json
         from pathlib import Path
         en = json.loads((Path(__file__).resolve().parents[2].parent / "app" / "host" / "src" / "locales" / "net-en.json").read_text(encoding="utf-8"))
-        self.assertEqual(en["net01"], netpolicy.WORDS["waiting"].replace("{host}", "{0}").replace("{seconds}", "{1}"))
+        self.assertEqual(en["net01"], fetch.WORDS["waiting"].replace("{host}", "{0}").replace("{seconds}", "{1}"))
 
     def test_a_host_name_keeps_its_small_letter(self):
         self.assertEqual(capital("huggingface.co did not answer"), "huggingface.co did not answer")

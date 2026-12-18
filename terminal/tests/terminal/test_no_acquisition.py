@@ -26,7 +26,7 @@ from unittest import mock
 
 import setup
 from strata_cli import cli
-from strata_control import acquisition
+from strata_control import acquisition, fetch
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -47,8 +47,13 @@ NETWORK_ALLOWED = {
     ("strata_control/tune_api.py", "urlopen"): "the loopback engine/server of a tuning job the user started",
     ("strata_control/tune_session.py", "urlopen"): "the loopback engine (127.0.0.1) the auto-tuner a user started measures",
     ("strata_control/loopback.py", "urlopen"): "the one opener for this computer's own servers (no proxy); any other address is passed on unchanged",
-    ("strata_control/components.py", "urlopen"): "the component fetcher: only `strata install`/UPDATE call it",
+    ("strata_control/components.py", "fetch"): "the component fetcher: only `strata install`/UPDATE call it",
+    ("strata_control/transfer.py", "fetch"): "the updater's reads and downloads: `strata update`, setup, the app's Update step, and the launch's own "
+                                             "check of the signed feed (a read nobody asked for by name, which fails at once for a refused host)",
+    ("strata_control/drafting_fetch.py", "fetch"): "the DFlash2 drafter: `strata drafting fetch`, setup and the app's Load of a set that has one",
 }
+#: the calls of strata_control/fetch.py that reach the network
+FETCH_CALLS = {"request", "single", "download", "repair", "measure", "range_total"}
 #: Modules that import the installer on purpose, with the explicit command that reaches them.
 INSTALLER_IMPORT_ALLOWED = {
     "strata_control/calibration.py": "`strata engine calibrate`: an explicit tuning command, imports setup lazily",
@@ -122,6 +127,9 @@ class ImportGraphTests(unittest.TestCase):
                 if name in ("urlopen", "urlretrieve") and (rel, name) not in NETWORK_ALLOWED \
                         and (rel, "urlopen") not in NETWORK_ALLOWED:
                     bad.append(f"{rel}:{node.lineno} {name}")
+                if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name) and fn.value.id == "fetch" and name in FETCH_CALLS \
+                        and (rel, "fetch") not in NETWORK_ALLOWED:
+                    bad.append(f"{rel}:{node.lineno} fetch.{name}")
                 if name in ("run", "call", "Popen", "check_call", "check_output") and node.args:
                     argv = node.args[0]
                     words = []
@@ -147,6 +155,14 @@ class _Recorder:
     def urlopen(self, req, *a, **k):
         self.network.append(getattr(req, "full_url", str(req)))
         raise AssertionError("a start reached the network: " + self.network[-1])
+
+    def fetch(self, url, *a, **k):
+        return self.urlopen(url)
+
+    def patches(self):
+        """The network as a start could reach it: urllib in this process, and strata_control/fetch.py's calls of strata-fetch."""
+        return [mock.patch.object(urllib.request, "urlopen", self.urlopen),
+                *(mock.patch.object(fetch, name, self.fetch) for name in sorted(FETCH_CALLS))]
 
     def program(self, argv, *a, **k):
         argv = [str(x) for x in (argv if isinstance(argv, (list, tuple)) else str(argv).split())]
@@ -199,8 +215,8 @@ class StartNeverAcquiresTests(unittest.TestCase):
         with contextlib.ExitStack() as st:
             st.enter_context(mock.patch.object(setup, "ROOT", self.root))
             st.enter_context(mock.patch.object(sys, "argv", ["setup.py", *argv]))
-            st.enter_context(mock.patch.object(urllib.request, "urlopen", rec.urlopen))
-            st.enter_context(mock.patch.object(setup.netpolicy, "urlopen", rec.urlopen))
+            for p in rec.patches():
+                st.enter_context(p)
             for n in ("run", "call", "Popen", "check_call", "check_output"):
                 st.enter_context(mock.patch.object(subprocess, n, rec.program))
             st.enter_context(mock.patch.object(setup, "gpus", lambda: gpus or []))
@@ -267,14 +283,15 @@ class StartNeverAcquiresTests(unittest.TestCase):
             lambda: setup.download("file:///nonexistent", self.root / "y.bin"),
             lambda: setup.pip_install(["definitely-not-installed==1.0"], "a test package"),
             lambda: setup.run([sys.executable, "-m", "pip", "install", "x"]),
-            lambda: setup._urlopen(urllib.request.Request("https://example.invalid/")),
+            lambda: setup._request("https://example.invalid/"),
             lambda: setup.reachable("https://example.invalid/"),
             lambda: setup.get_prebuilt("https://example.invalid/", {"arch": "86"}, "none"),
             lambda: setup.cmake_build(self.root, self.root / "b", "strata", [], None, ""),
             lambda: setup.pip_cuda_libs(13),
         ]
-        with mock.patch.object(urllib.request, "urlopen", rec.urlopen), mock.patch.object(setup.netpolicy, "urlopen", rec.urlopen), \
-                mock.patch.object(subprocess, "run", rec.program), mock.patch.object(subprocess, "Popen", rec.program):
+        with contextlib.ExitStack() as st:
+            for p in [*rec.patches(), mock.patch.object(subprocess, "run", rec.program), mock.patch.object(subprocess, "Popen", rec.program)]:
+                st.enter_context(p)
             with acquisition.forbidden():
                 for i, call in enumerate(calls):
                     with self.subTest(i=i):
@@ -310,10 +327,10 @@ class CliServeIsOfflineTests(unittest.TestCase):
             exe.write_bytes(b"x")
             cfg.write_text(json.dumps({"exe": str(exe), "args": ["--native", str(gguf)], "tokenizer": str(tok)}))
             out = io.StringIO()
-            with mock.patch.object(urllib.request, "urlopen", rec.urlopen), \
-                    mock.patch.object(subprocess, "run", rec.program), mock.patch.object(subprocess, "Popen", rec.program), \
-                    mock.patch.dict(os.environ, {"STRATA_PROFILE_DIR": str(Path(d) / "profiles")}), \
-                    contextlib.redirect_stdout(out):
+            with contextlib.ExitStack() as st:
+                for p in [*rec.patches(), mock.patch.object(subprocess, "run", rec.program), mock.patch.object(subprocess, "Popen", rec.program),
+                          mock.patch.dict(os.environ, {"STRATA_PROFILE_DIR": str(Path(d) / "profiles")}), contextlib.redirect_stdout(out)]:
+                    st.enter_context(p)
                 code = cli.main(["serve", "--profile", str(cfg), "--plan", "--output", "json"])
         self.assertEqual(code, 0, out.getvalue())
         # Reading the hardware is not acquiring anything: nvidia-smi / hipInfo / rocminfo and PowerShell's Get-CimInstance (display adapters) only

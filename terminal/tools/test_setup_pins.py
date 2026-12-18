@@ -103,7 +103,7 @@ class HuggingFacePins(unittest.TestCase):
             seen.append((req.get_method(), req.full_url))
             raise not_found(req.full_url)
 
-        with tempfile.TemporaryDirectory() as d, mock.patch.object(setup.netpolicy, "urlopen", urlopen),                 mock.patch.dict(setup.os.environ, {"STRATA_SOURCE": "huggingface"}):
+        with tempfile.TemporaryDirectory() as d, base.answered_here(urlopen),                 mock.patch.dict(setup.os.environ, {"STRATA_SOURCE": "huggingface"}):
             setup.os.environ.pop("STRATA_ALLOW_UNPINNED", None)
             dst = Path(d) / "m.gguf"
             with self.assertRaises(SystemExit):
@@ -123,7 +123,7 @@ class HuggingFacePins(unittest.TestCase):
             return Response(b"model bytes", status=200)
 
         # the pinned Hugging Face path itself (setup's --source huggingface; auto may pick ModelScope), on a local host
-        with tempfile.TemporaryDirectory() as d, mock.patch.object(setup.netpolicy, "urlopen", urlopen), base.FakeHost(urlopen) as host, \
+        with tempfile.TemporaryDirectory() as d, base.answered_here(urlopen), base.FakeHost(urlopen) as host, \
                 mock.patch.dict(setup.os.environ, {"STRATA_SOURCE": "huggingface", "STRATA_ALLOW_UNPINNED": "1"}), \
                 mock.patch.object(setup, "_unpinned_said", []):
             dst = Path(d) / "m.gguf"
@@ -146,7 +146,7 @@ class HuggingFacePins(unittest.TestCase):
                 return Response(b"model bytes")
             raise urllib.error.HTTPError(req.full_url, 416, "Range Not Satisfiable", {}, None)
 
-        with tempfile.TemporaryDirectory() as d, mock.patch.object(setup.netpolicy, "urlopen", urlopen), \
+        with tempfile.TemporaryDirectory() as d, base.answered_here(urlopen), \
                 mock.patch.object(setup.time, "sleep", lambda s: None):
             dst = Path(d) / "m.gguf"
             dst.with_name("m.gguf.part").write_bytes(b"model bytes")
@@ -235,7 +235,7 @@ class Engine(unittest.TestCase):
                 raise not_found(req.full_url)
             return Response()
 
-        with mock.patch.object(setup.netpolicy, "urlopen", urlopen), \
+        with base.answered_here(urlopen), \
                 mock.patch.object(setup, "download", self.fake_download(got, wrote)), \
                 mock.patch.object(setup, "engine_digest", self.fake_digest(wrote)):
             eng, out = quiet(setup.get_prebuilt, setup.PREBUILT_URL, {"arch": 89}, "gpu")
@@ -264,8 +264,8 @@ class Engine(unittest.TestCase):
     def test_f5_another_reason_gets_one_plain_line(self):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            setup._next_release_note("engine", not_found("https://x/"))
-            setup._next_release_note("engine", urllib.error.URLError("no route to host"))
+            setup._next_release_note("engine", setup.fetch.HttpError("https://x/", 404, None))
+            setup._next_release_note("engine", OSError("no route to host"))
         self.assertEqual(out.getvalue().count("\n"), 1)
         self.assertIn("could not be reached", out.getvalue())
         self.assertIn("trying the latest release", out.getvalue())
@@ -286,7 +286,7 @@ class Engine(unittest.TestCase):
                         z.writestr(setup.EXE, b"engine")
                     setup.mark(dst)
 
-                with mock.patch.object(setup.netpolicy, "urlopen", lambda req, timeout=None: Response()), \
+                with base.answered_here(lambda req, timeout=None: Response()), \
                         mock.patch.object(setup, "download", download), \
                         mock.patch.object(setup, "engine_digest", self.fake_digest(wrote)):
                     eng, _ = quiet(setup.get_prebuilt, setup.PREBUILT_URL, {"arch": 89}, "gpu")
@@ -318,7 +318,7 @@ class Engine(unittest.TestCase):
         def urlopen(req, timeout=None):
             raise AssertionError("asked the network for an installed engine")
 
-        with mock.patch.object(setup.netpolicy, "urlopen", urlopen):
+        with base.answered_here(urlopen):
             eng, out = quiet(setup.get_prebuilt, setup.PREBUILT_URL, {"arch": 89}, "gpu")
         self.assertEqual(eng, self.root / "engine")
         self.assertEqual((self.root / "engine" / setup.EXE).read_bytes(), b"old")

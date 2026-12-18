@@ -6,10 +6,11 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use strata_helper::reason;
+use strata_net::rule::seconds;
 
 use crate::net::{Answer, Client, Trouble, content_range, net, status_trouble, ttl};
 use crate::pieces::{read_at, write_at};
-use crate::tuning::{Tuning, seconds};
+use crate::tuning::Tuning;
 
 /// A lock that a panicked holder did not spoil: the state it guards is still whole between two updates.
 pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

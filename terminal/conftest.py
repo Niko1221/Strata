@@ -9,12 +9,12 @@ import pytest as _pytest
 
 @_pytest.fixture(autouse=True)
 def _fresh_host_memory():
-    """The network rule remembers, per process, a host that did not answer (strata_control/netpolicy.py HOSTS). A test run is one process: each
+    """The network rule remembers, per run, a host that did not answer (strata_control/fetch.py GIVEN_UP). A test run is one process: each
     test starts with an empty memory, so one test's dead fake server does not make the next test's request "fail a moment ago"."""
     def forget():
         try:
-            from strata_control import netpolicy
-            netpolicy.HOSTS.forget()
+            from strata_control import fetch
+            fetch.GIVEN_UP.clear()
         except ImportError:
             pass
     forget()
@@ -96,13 +96,16 @@ if os.name != "nt" and not os.environ.get("STRATA_TEST_REAL_NVIDIA_SMI"):
 # 1.2 GB), and one on a box without internet hung for the whole timeout. Every connect and every name lookup of this process is checked:
 # loopback and local sockets pass; anything else is refused at once (ConnectionRefusedError / gaierror, which the code under test reads as
 # "offline") and the test FAILS, naming the host. A live test sets STRATA_TEST_ALLOW_NETWORK=1 itself (the
-# STRATA_LIVE_HF test class in tools/ does). Child processes are not covered (the install.sh tests use loopback servers only).
+# STRATA_LIVE_HF test class in tools/ does). Child processes are covered as far as they honour the proxy variables (below; the install.sh tests use loopback servers only).
 # Three things that are not "the network" pass, named here: a UDP connect() (it only names the peer and sends nothing: tests that ask which address
 # leads out), a lookup of this computer's own host name, and the RFC 5737 documentation addresses (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24,
 # which nothing answers: a test that needs an address that cannot work); they are called (a), (b) and (c) below. Every use is counted per test and
 # the list is printed once at the end of the run (pytest_terminal_summary), so the allowances cannot quietly grow; tests/terminal/test_net_guard.py
 # pins that anything else (an address outside them, a real host name, a TCP connect outside the ranges) still fails. The failure message also says
 # where in the code the reach came from.
+# Strata's own requests are made by its Rust programs (strata-fetch, strata-prepare), in child processes: every child gets ALL_PROXY pointing at a
+# small proxy of this process that answers 403 to whatever it is asked and counts the host as reached, the same way (NO_PROXY keeps this computer's
+# own addresses direct, so the tests' loopback servers still answer).
 import ipaddress  # noqa: E402
 import socket  # noqa: E402
 
@@ -199,6 +202,40 @@ def _guarded_getaddrinfo(host, *args, **kwargs):
 socket.socket.connect = _guarded_connect
 socket.socket.connect_ex = _guarded_connect_ex
 socket.getaddrinfo = _guarded_getaddrinfo
+
+
+def _child_guard() -> int:
+    """The proxy the tests' child processes reach for any host but this computer: it counts the host as reached and answers 403."""
+    import threading
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(64)
+
+    def answer(conn) -> None:
+        with conn:
+            try:
+                conn.settimeout(5)
+                words = conn.makefile("rb").readline(8192).decode("latin-1").split()
+                if not _network_allowed():
+                    _reached.append(f"{words[1] if len(words) > 1 else '?'} [a child process]")
+                conn.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+
+    def accept() -> None:
+        while True:
+            conn, _ = listener.accept()
+            threading.Thread(target=answer, args=(conn,), daemon=True).start()
+
+    threading.Thread(target=accept, daemon=True, name="child-network-guard").start()
+    return listener.getsockname()[1]
+
+
+if not _network_allowed():
+    for _name in ("ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
+        os.environ.pop(_name, None)
+    os.environ["ALL_PROXY"] = f"http://127.0.0.1:{_child_guard()}"
+    os.environ["NO_PROXY"] = os.environ["no_proxy"] = "localhost,127.0.0.1,::1,[::1]"
 
 
 @pytest.fixture(autouse=True)

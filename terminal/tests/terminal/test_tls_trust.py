@@ -1,25 +1,18 @@
-"""#3722: HTTPS downloads check the server against the operating system's certificates (truststore), fall back to certifi, and a
-certificate that still fails gives a plain explanation, never the raw urlopen text and never a way to skip the check."""
+"""#3722: HTTPS downloads check the server against the operating system's certificates (strata-fetch; the Python that is left: truststore, then
+certifi), and a certificate that still fails gives a plain explanation, never the raw error text and never a way to skip the check."""
 
+import shutil
 import ssl
 import sys
 import types
 import unittest
-import urllib.error
 from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-from strata_control import tls  # noqa: E402
-
-RAW = ("<urlopen error [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: unable to get local issuer certificate "
-       "(_ssl.c:1010)>")
-
-
-def cert_error():
-    inner = ssl.SSLCertVerificationError(1, "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: unable to get local issuer certificate")
-    return urllib.error.URLError(inner)
+from strata_control import fetch, tls  # noqa: E402
+from tests.terminal.test_net_rule import ok_body, refused_port, untrusted  # noqa: E402
 
 
 class Install(unittest.TestCase):
@@ -64,15 +57,6 @@ class Install(unittest.TestCase):
 
 
 class Plain(unittest.TestCase):
-    def test_a_failed_certificate_is_recognised_however_it_is_wrapped(self):
-        self.assertTrue(tls.is_certificate_error(cert_error()))
-        self.assertTrue(tls.is_certificate_error(OSError(RAW)))
-        wrapped = RuntimeError("x")
-        wrapped.__cause__ = cert_error()
-        self.assertTrue(tls.is_certificate_error(wrapped))
-        self.assertFalse(tls.is_certificate_error(urllib.error.URLError(ConnectionRefusedError())))
-        self.assertFalse(tls.is_certificate_error(None))
-
     def test_the_message_is_plain_and_never_offers_to_skip_the_check(self):
         text = tls.explain("github.com")
         for word in ("github.com", "antivirus", "proxy", "date and time", "Windows Update"):
@@ -82,32 +66,37 @@ class Plain(unittest.TestCase):
         self.assertRegex(text, r"will not skip the check")
         self.assertNotRegex(text.lower(), r"verify\s*=\s*false|insecure|disable (the )?verification|turn off (the )?(certificate|verification)")
 
-    def test_setup_urlopen_raises_the_plain_problem(self):
-        import setup
-        request = types.SimpleNamespace(full_url="https://github.com/x/y")
-        with mock.patch.object(setup.acquisition, "require", lambda *a, **k: None), \
-                mock.patch.object(setup.netpolicy, "urlopen", side_effect=cert_error()):
-            with self.assertRaises(tls.CertificateProblem) as cm:
-                setup._urlopen(request)
-        self.assertIn("github.com", str(cm.exception))
-        self.assertNotIn("CERTIFICATE_VERIFY_FAILED", str(cm.exception))
 
-    def test_setup_urlopen_leaves_other_errors_alone(self):
+@unittest.skipUnless(shutil.which("openssl"), "needs openssl to make a certificate")
+class RefusedCertificate(unittest.TestCase):
+    """A server whose certificate is not trusted (strata-fetch checks it against the system's store): the plain problem, never the raw text."""
+
+    def setUp(self):
+        self.srv = untrusted(ok_body(b"{}"))
+        self.addCleanup(self.srv.close)
+        self.url = f"https://127.0.0.1:{self.srv.port}/strata-feed.json"
+        fetch.GIVEN_UP.clear()
+
+    def test_setup_raises_the_plain_problem(self):
         import setup
-        refused = urllib.error.URLError(ConnectionRefusedError())
-        with mock.patch.object(setup.acquisition, "require", lambda *a, **k: None), \
-                mock.patch.object(setup.netpolicy, "urlopen", side_effect=refused):
-            with self.assertRaises(urllib.error.URLError):
-                setup._urlopen(types.SimpleNamespace(full_url="https://github.com/x"))
+        with mock.patch.object(setup.acquisition, "require", lambda *a, **k: None):
+            with self.assertRaises(tls.CertificateProblem) as cm:
+                setup._request(self.url)
+        self.assertIn(f"127.0.0.1:{self.srv.port}", str(cm.exception))
+        self.assertNotIn("UnknownIssuer", str(cm.exception))
+
+    def test_setup_leaves_other_errors_alone(self):
+        import setup
+        with mock.patch.object(setup.acquisition, "require", lambda *a, **k: None):
+            with self.assertRaises(fetch.NetFailure):
+                setup._request(f"http://127.0.0.1:{refused_port()}/x")
 
     def test_the_update_reader_gives_the_plain_message(self):
         from strata_control import transfer
-        with mock.patch.object(transfer, "check_url_policy", lambda url: None), \
-                mock.patch.object(transfer._opener, "open", side_effect=cert_error()):
-            with self.assertRaises(transfer.TransferError) as cm:
-                transfer.read_small("https://updates.example.org/feed.json")
+        with self.assertRaises(transfer.TransferError) as cm:
+            transfer.read_small(self.url)
         self.assertIn("antivirus", str(cm.exception))
-        self.assertNotIn("urlopen", str(cm.exception))
+        self.assertNotIn("UnknownIssuer", str(cm.exception))
 
 
 if __name__ == "__main__":

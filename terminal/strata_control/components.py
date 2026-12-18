@@ -519,53 +519,35 @@ class ComponentStore:
         """Download with resume, keeping partial bytes for a later attempt.
 
         A single interrupted transfer is the normal case on a real connection, so the partial bytes
-        are kept under `partial/` and a ranged request picks up where it stopped. The result is
+        are kept under `partial/` and a ranged request picks up where it stopped (strata-fetch, under
+        the network rule: a dropped connection is resumed while bytes keep coming). The result is
         verified by the caller before anything is unpacked.
         """
-        from strata_control import acquisition
+        from strata_control import acquisition, fetch, tls
         acquisition.require(f"the download of {artifact.name}", "strata install")
-        import urllib.error
-        import urllib.request
-        from strata_control import tls
-        tls.install()
         partial = self.root / "partial" / artifact.name
-        have = partial.stat().st_size if partial.exists() else 0
-        if have > artifact.bytes:
+        if partial.exists() and partial.stat().st_size > artifact.bytes:
             partial.unlink()                       # a stale file from a different artifact
-            have = 0
-        headers = {"Range": f"bytes={have}-"} if have else {}
-        request = urllib.request.Request(artifact.url, headers=headers)
-        mode = "ab" if have else "wb"
-        try:
-            from strata_control import netpolicy        # the network rule: 12 s, one retry with 30 s, clear failures at once; reads stall out after 60 s
-            try:
-                answer = netpolicy.open_url(netpolicy.urlopen, request)
-            except netpolicy.NetFailure as failure:
-                raise ComponentError(failure.headline("the " + artifact.name) + " " + failure.next_step()) from None
-            with answer as response:
-                if have and response.status != 206:
-                    # The server ignored the range, so start again rather than appending to a prefix
-                    # and producing a corrupt file that would fail verification much later.
-                    have, mode = 0, "wb"
-                with partial.open(mode) as out:
-                    while True:
-                        block = response.read(1 << 20)
-                        if not block:
-                            break
-                        out.write(block)
-        except (urllib.error.URLError, OSError) as e:
-            if tls.is_certificate_error(e):
-                raise ComponentError(f"the download of {artifact.name} stopped. " + tls.explain(tls.host_of(artifact.url))) from e
+        ended = fetch.single(artifact.url, partial, artifact.bytes, user_agent="strata-components")
+        outcome = ended["outcome"]
+        if outcome == "unreachable":
+            failure = fetch.failure(ended)
+            raise ComponentError(failure.headline("the " + artifact.name) + " " + failure.next_step())
+        if outcome == "certificate":
+            raise ComponentError(f"the download of {artifact.name} stopped. " + tls.explain(tls.host_of(artifact.url)))
+        if outcome == "stalled":
+            raise ComponentError(" ".join(fetch.stalled_words("the " + artifact.name, ended, artifact.bytes)))
+        if outcome not in ("done", "incomplete"):
             raise ComponentError(
-                f"the download of {artifact.name} was interrupted after "
-                f"{partial.stat().st_size if partial.exists() else 0} of {artifact.bytes} bytes; "
-                f"the partial file is kept and a later attempt resumes it ({e})") from e
+                f"the download of {artifact.name} was interrupted after {ended['have']} of {artifact.bytes} bytes; "
+                f"the partial file is kept and a later attempt resumes it ({fetch.why(ended)})")
         data = partial.read_bytes()
         if len(data) != artifact.bytes:
             raise ComponentError(
                 f"the download of {artifact.name} is {len(data)} bytes but the manifest declares "
                 f"{artifact.bytes}; the partial file is kept so a later attempt can resume it")
         partial.unlink(missing_ok=True)
+        partial.with_name(partial.name + ".src").unlink(missing_ok=True)
         return data
 
     # ------------------------------------------------------------------ activation and rollback

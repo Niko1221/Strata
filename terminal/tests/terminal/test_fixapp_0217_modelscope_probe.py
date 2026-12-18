@@ -79,7 +79,7 @@ class ModelScopeProbe(unittest.TestCase):
 
     def test_download_uses_it(self):
         src = (ROOT / "setup.py").read_text(encoding="utf-8")
-        self.assertIn("if ms_answers(ms_url(*ms), timeout=netpolicy.FIRST_CONNECT_S):", src)
+        self.assertIn("if ms_answers(ms_url(*ms)):", src)
         self.assertNotIn("if reachable(ms_url(*ms)", src)
 
 

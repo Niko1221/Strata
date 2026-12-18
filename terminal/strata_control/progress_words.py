@@ -19,7 +19,7 @@ STEP_RE = re.compile(r"=== Step (\d+): (.+?) ===")
 CHECKING_RE = re.compile(r"^\s*checking\b.*\bSHA-256\b", re.I)
 PROGRESS_RE = re.compile(r"\s*(\S.*?): +([\d.]+) / ([\d.]+) GB \((\d+)%\)")
 try:                                                     # the network rule's own line and words (one place for them)
-    from strata_control.netpolicy import WAITING_RE, WORDS as _NET_WORDS
+    from strata_control.fetch import WAITING_RE, WORDS as _NET_WORDS
     WAITING_WORDS = _NET_WORDS["waiting"]
 except ImportError:                                      # an older strata_control beside a newer reader: never waiting
     WAITING_RE = re.compile(r"(?!)")
@@ -59,7 +59,7 @@ def describe(step: int | None, lines: list[str], download: dict | None = None) -
     dl_file = str((download or {}).get("file", "")).lower()
     last_line = next((ln for ln in reversed(recent) if ln.strip()), "")
     waiting = WAITING_RE.match(last_line)
-    if waiting:                                          # a server has not answered yet (strata_control/netpolicy.py prints this line)
+    if waiting:                                          # a server has not answered yet (the network rule's line, strata_control/fetch.py)
         return Words("waiting", WAITING_WORDS.format(host=waiting.group("host"), seconds=waiting.group("seconds")))
     if step is None:
         return Words("working", "Getting your model ready")

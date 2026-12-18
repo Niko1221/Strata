@@ -581,34 +581,41 @@ class Update(Base):
             self.assertTrue(any("could not be downloaded" in line for line in lines), lines)
 
     def test_a_refused_feed_is_asked_once_by_the_launch_check_then_not_for_six_hours(self):
-        """netpolicy rule 4b: `strata launch` (automatic=True) with an engine installed reads the refusal note; setup (no flag) and a shape
-        with no engine yet always read the feed."""
-        from strata_control import netpolicy, transfer
-        from tests.terminal.test_netpolicy import refused_port
+        """The network rule's note of refused hosts: `strata launch` (automatic=True) with an engine installed reads it; setup (no flag) and a
+        shape with no engine yet always read the feed."""
+        import os
+        from strata_control import fetch, paths
+        from tests.terminal.test_net_rule import refused_port
         self.installed("0.1.59")
         # the product's own windows (5 s with an engine installed), not net_dead's scaled 0.3 s: Windows reports a refusal only after about 2 s,
         # so a scaled window would see a timeout there, not a refusal
         dead = f"http://127.0.0.1:{refused_port()}/strata-feed.json"
-        note = netpolicy.RefusalNote(path=self.root / "state" / "net" / netpolicy.REFUSED_NOTE_NAME)
-        calls = []
-        real = transfer._open_small
+        state = self.root / "state"
+        asked = []                                                    # (automatic, seconds waited): 0 when the read failed without connecting
+        real = fetch.request
 
-        def counting(request, timeout, limit):
-            calls.append(request.full_url)
-            return real(request, timeout, limit)
-        with mock.patch.object(netpolicy, "REFUSALS", note), mock.patch.object(transfer, "_open_small", counting):
+        def counting(url, **kw):
+            try:
+                return real(url, **kw)
+            except fetch.NetFailure as exc:
+                asked.append((kw.get("automatic", False), exc.seconds))
+                raise
+        with mock.patch.object(fetch, "request", counting), mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(state), "LOCALAPPDATA": str(state)}):
+            note = paths.state_base() / "net" / "refused-hosts.json"
             lines = []
             self.assertTrue(shape_engine.ensure(SHAPE, dead, components=self.comp, hardware=self.hw, emit=lines.append, automatic=True).is_file())
             self.assertEqual(lines, [])
-            self.assertEqual(len(calls), 1, "one try: a refusal is clear at once")
+            self.assertEqual(len(asked), 1, "one try: a refusal is clear at once")
+            self.assertGreater(asked[0][1], 0)
             port = dead.split("/")[2]
-            self.assertEqual(list(json.loads(note.path().read_text(encoding="utf-8"))), [port], "host:port only")
+            self.assertEqual(list(json.loads(note.read_text(encoding="utf-8"))), [port], "host:port only")
             self.assertTrue(shape_engine.ensure(SHAPE, dead, components=self.comp, hardware=self.hw, emit=lines.append, automatic=True).is_file())
-            self.assertEqual((len(calls), lines), (1, []), "the next launch check does not connect and says nothing")
+            self.assertEqual((asked[1:], lines), ([(True, 0.0)], []), "the next launch check does not connect and says nothing")
             self.assertTrue(shape_engine.ensure(SHAPE, dead, components=self.comp, hardware=self.hw, emit=lines.append).is_file())
-            self.assertEqual(len(calls), 2, "setup's call (no flag) reads the feed")
+            self.assertEqual(asked[2][0], False, "setup's call (no flag) reads the feed")
+            self.assertGreater(asked[2][1], 0)
             self.assertIsNone(shape_engine.ensure("q4_mid", dead, components=self.comp, hardware=self.hw, emit=lines.append, automatic=True))
-            self.assertEqual(len(calls), 3, "no engine installed: the feed is always read")
+            self.assertEqual(asked[3][0], False, "no engine installed: the feed is always read")
 
     def test_the_launch_asks_as_an_automatic_check_and_setup_does_not(self):
         runner_src = (ROOT / "strata_cli" / "launch" / "runner.py").read_text(encoding="utf-8")

@@ -622,7 +622,7 @@ def ensure(shape: str, source: str, *, components: Path | None = None, hardware:
     """The engine of `shape` is installed and up to date, from the signed feed at `source` (a URL or a folder). Returns its program, or None with one plain line through `emit` when
     there is none (not in the feed, nothing for this PC, the feed cannot be read). A newer package is fetched only when the feed can be read; an installed one keeps running when it
     cannot. This is what setup and `strata launch` call when a model of that shape is chosen.  `automatic` (`strata launch`): with an engine installed,
-    the check for a newer one is a read nobody asked for, so a feed host that refused within the last hours is not asked again (netpolicy rule 4b);
+    the check for a newer one is a read nobody asked for, so a feed host that refused within the last hours is not asked again (the network rule's note of refused hosts, strata_control/fetch.py);
     without one the feed is always read.  ``progress(percent)``: the download of the package, for a screen with a bar (0.2.25: the launch's bar stayed at 0% for the whole download)."""
     from strata_control import acquisition, feed as feedmod, signing, updater
     components = Path(components) if components else ec.components_dir()

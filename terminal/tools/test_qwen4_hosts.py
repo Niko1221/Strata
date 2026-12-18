@@ -32,7 +32,8 @@ sys.path.insert(0, str(ROOT / "tests" / "terminal"))
 import setup  # noqa: E402
 import test_setup_download as base  # noqa: E402
 import download_source as DS  # noqa: E402
-from strata_control import qwen4_family as F  # noqa: E402
+from strata_control import fetch, qwen4_family as F  # noqa: E402
+from test_download_source import Paced  # noqa: E402
 
 MB = 1_000_000
 NAME = F.VISION_FILE
@@ -75,14 +76,14 @@ class Fake(unittest.TestCase):
         self.stack.enter_context(mock.patch.object(setup, "source_setting", return_value=(word, "the test")))
 
     def pace(self, **by_site):
-        """Fake paces by site name (huggingface=, modelscope_ai=, modelscope_cn=): what download_source.measure answers for each host."""
+        """Fake paces by site name (huggingface=, modelscope_ai=, modelscope_cn=): what setup.measure_source answers for each host."""
         key = {"huggingface": SITES[0], "ai": SITES[1], "cn": SITES[2]}
         self.paces = {next(p for p, s in self.port_site.items() if s == key[k]): v for k, v in by_site.items()}
 
-        def measure(url, size, opener, **kw):
+        def measure(url, size, **kw):
             self.measured.append(url)
             return self.paces.get(port_of(url))
-        self.stack.enter_context(mock.patch.object(DS, "measure", measure))
+        self.stack.enter_context(mock.patch.object(setup, "measure_source", measure))
 
     def plan(self, name=NAME, subdir="", size=BIG):
         urls, mirrors, switch = setup.qwen4_repo_plan(name, subdir, size)
@@ -479,29 +480,11 @@ class Rules(unittest.TestCase):
         self.assertEqual(DS.probe_sites(self.S[:1], "auto"), [])                 # one host: nothing to choose
 
     def test_a_probe_times_the_pace_after_a_warm_up(self):
-        import time
-
-        class Slow:
-            status = 206
-
-            def __init__(self):
-                self.n = 0
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *e):
-                return False
-
-            def read(self, n):
-                self.n += 1
-                if self.n > 40:
-                    return b""
-                time.sleep(0.1 if self.n <= 8 else 0.01)                 # slow start: eight slow blocks (2 MiB), then 26 MB/s
-                return b"x" * (256 << 10)
-
-        warmed = DS.measure("http://h/x", None, lambda req, timeout=None: Slow(), conns=1, per=10 << 20, cap=8.0, warm=2 << 20)
-        cold = DS.measure("http://h/x", None, lambda req, timeout=None: Slow(), conns=1, per=10 << 20, cap=8.0, warm=0)
+        blocks = [256 << 10] * 40
+        waits = [0.1] * 8 + [0.01] * 32                                    # slow start: eight slow blocks (2 MiB), then 26 MB/s
+        with Paced(0.0, blocks, waits) as host:
+            warmed = fetch.measure(host.url, None, connections=1, per=10 << 20, cap=8.0, warm=2 << 20)
+            cold = fetch.measure(host.url, None, connections=1, per=10 << 20, cap=8.0, warm=0)
         self.assertGreater(warmed, 20 * MB)                                # the slow start is not counted against the host ...
         self.assertLess(cold, 15 * MB)                                     # ... as it was when the first block was the only thing left out
 

@@ -145,9 +145,8 @@ class Download(Base):
     def test_falls_back_when_modelscope_is_silent(self):
         calls = []
         with mock.patch.object(setup, "ms_answers", return_value=False), \
-                mock.patch.object(setup.netpolicy, "urlopen",
-                                  side_effect=lambda req, timeout=0: calls.append(req.full_url) or (_ for _ in ()).throw(
-                                      OSError("offline"))), \
+                mock.patch.object(setup, "_request", side_effect=lambda url, **_: calls.append(url) or (_ for _ in ()).throw(
+                    OSError("offline"))), \
                 mock.patch.object(setup.time, "sleep"), self.assertRaises(SystemExit):
             setup.download(HF_URL, self.dst)
         self.assertTrue(calls and all(u == HF_URL for u in calls), calls[:2])

@@ -130,7 +130,7 @@ class DownloadChecksThePin(unittest.TestCase):
 
     def run_download(self, name, served, pinned, length=None):
         seen, urlopen = self.serve(served, length if length is not None else len(served))
-        with tempfile.TemporaryDirectory() as d, with_pin(name, pinned), mock.patch.object(setup.netpolicy, "urlopen", urlopen), \
+        with tempfile.TemporaryDirectory() as d, with_pin(name, pinned), base.answered_here(urlopen), \
                 base.FakeHost(urlopen) as host, \
                 mock.patch.dict(setup.os.environ, {"STRATA_SOURCE": "huggingface", "HF_ENDPOINT": host.url}):
             setup.os.environ.pop("STRATA_ALLOW_UNPINNED", None)
@@ -179,7 +179,7 @@ class NotFoundOnThePinnedCommit(unittest.TestCase):
     def test_it_stops_with_a_plain_message(self):
         seen = []
         out = io.StringIO()
-        with tempfile.TemporaryDirectory() as d, mock.patch.object(setup.netpolicy, "urlopen", self.urlopen(seen)), \
+        with tempfile.TemporaryDirectory() as d, base.answered_here(self.urlopen(seen)), \
                 mock.patch.dict(setup.os.environ, {"STRATA_SOURCE": "huggingface"}), contextlib.redirect_stdout(out):
             setup.os.environ.pop("STRATA_ALLOW_UNPINNED", None)
             dst = Path(d) / "t.gguf"
@@ -193,7 +193,7 @@ class NotFoundOnThePinnedCommit(unittest.TestCase):
     def test_the_opt_out_takes_the_current_file_and_says_so(self):
         seen = []
         urlopen = self.urlopen(seen)
-        with tempfile.TemporaryDirectory() as d, mock.patch.object(setup.netpolicy, "urlopen", urlopen), base.FakeHost(urlopen) as host, \
+        with tempfile.TemporaryDirectory() as d, base.answered_here(urlopen), base.FakeHost(urlopen) as host, \
                 mock.patch.dict(setup.os.environ, {"STRATA_SOURCE": "huggingface", "STRATA_ALLOW_UNPINNED": "1", "HF_ENDPOINT": host.url}), \
                 mock.patch.object(setup, "_unpinned_said", []):
             dst = Path(d) / "Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf"
@@ -217,7 +217,7 @@ class InstalledModelsNeedNoNetwork(unittest.TestCase):
         def urlopen(req, timeout=None):
             raise AssertionError("network used for an installed file: " + req.full_url)
 
-        with tempfile.TemporaryDirectory() as d, mock.patch.object(setup.netpolicy, "urlopen", urlopen), \
+        with tempfile.TemporaryDirectory() as d, base.answered_here(urlopen), \
                 mock.patch.dict(setup.os.environ, {"HF_ENDPOINT": "http://127.0.0.1:9", "STRATA_SOURCE": "auto"}):
             dst = Path(d) / "Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf"
             dst.write_bytes(b"installed by an earlier setup")       # no hash in its mark (installed before the pins)
@@ -230,7 +230,7 @@ class InstalledModelsNeedNoNetwork(unittest.TestCase):
         def urlopen(req, timeout=None):
             raise urllib.error.URLError("no route to host")
 
-        with tempfile.TemporaryDirectory() as d, mock.patch.object(setup.netpolicy, "urlopen", urlopen), \
+        with tempfile.TemporaryDirectory() as d, base.answered_here(urlopen), \
                 mock.patch.object(setup.time, "sleep", lambda s: None), \
                 mock.patch.dict(setup.os.environ, {"STRATA_SOURCE": "huggingface"}):
             with self.assertRaises(SystemExit):

@@ -11,6 +11,7 @@ disk. Mocked network - nothing is downloaded.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import io
 import json
@@ -26,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import setup  # noqa: E402
+from test_setup_download import answered_here  # noqa: E402
 
 ASSET = "strata-windows-x64.zip"
 HIP_ASSET = "strata-windows-x64-hip.zip"
@@ -83,8 +85,7 @@ class WhereTheHashComesFrom(unittest.TestCase):
 
     def test_a_local_folder_asks_the_api_nothing_at_all(self):
         # Air-gapped and shared-IP installs must not depend on GitHub answering.
-        with mock.patch.object(setup.netpolicy, "urlopen",
-                               side_effect=AssertionError("the API was called")):
+        with mock.patch.object(setup, "_request", side_effect=AssertionError("the API was called")):
             self.assertIsNone(setup.engine_digest(ASSET, LOCAL_BASE))
 
 
@@ -95,10 +96,9 @@ class DigestLookup(unittest.TestCase):
         return json.dumps({"tag_name": tag, "assets": assets}).encode("utf-8")
 
     def asked(self, payload):
-        """Patch urlopen with a fake that serves `payload`; returns the list the URL goes into.
+        """Answer setup's requests with a stand-in that serves `payload`; returns the list the URL goes into.
 
-        A list rather than a mock, because patching urlopen with a plain function hands back the function,
-        and the URL asked for is part of what is under test.
+        A list rather than a mock, because the URL asked for is part of what is under test.
         """
         seen = []
 
@@ -119,9 +119,9 @@ class DigestLookup(unittest.TestCase):
             seen.append(req.full_url)
             return R(payload)
 
-        patcher = mock.patch.object(setup.netpolicy, "urlopen", open_it)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        stack = contextlib.ExitStack()
+        stack.enter_context(answered_here(open_it))
+        self.addCleanup(stack.close)
         return seen
 
     def test_reads_the_tag_out_of_the_download_url(self):
@@ -164,7 +164,7 @@ class DigestLookup(unittest.TestCase):
 
     def test_none_when_github_cannot_be_reached(self):
         for exc in (OSError("no network"), TimeoutError("slow")):
-            with mock.patch.object(setup.netpolicy, "urlopen", side_effect=exc):
+            with mock.patch.object(setup, "_request", side_effect=exc):
                 self.assertIsNone(setup.engine_digest(ASSET, TAG_BASE), exc)
 
     def test_picks_the_asset_the_url_actually_wants(self):
@@ -299,7 +299,7 @@ class WhatARefusalDoesToTheCaller(unittest.TestCase):
         # an engine folder of its own: no network, and never this checkout's engine folder.  A published release answers the probe.
         for patcher in (mock.patch.object(setup, "engine_dir", lambda toolkit=13: Path(self.tmp.name) / "engine"),
                         mock.patch.object(setup, "is_arm64", lambda: False),         # an Arm machine fetches its engine from the feed, not this zip
-                        mock.patch.object(setup, "_urlopen", lambda req, timeout=None: mock.MagicMock())):
+                        mock.patch.object(setup, "_request", lambda *a, **k: mock.MagicMock())):
             patcher.start()
             self.addCleanup(patcher.stop)
 

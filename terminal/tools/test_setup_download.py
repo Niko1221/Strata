@@ -7,6 +7,7 @@ a piece that fails once, a signed address that runs out, the SHA-256 pin, STRATA
 from __future__ import annotations
 
 import contextlib
+import email.message
 import hashlib
 import http.server
 import io
@@ -29,6 +30,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 import setup  # noqa: E402
 import strata_mcp  # noqa: E402
+from strata_control import fetch  # noqa: E402
 
 CHUNK = 64 << 10                                       # the tests' piece size (setup uses 32 MiB)
 DATA = bytes((i * 7 + (i >> 8)) & 0xFF for i in range(CHUNK * 40 + 12345))       # 40 whole pieces and a short last one
@@ -155,10 +157,35 @@ class Server:
                     self.streams -= 1
 
 
+def to_answer(url: str, r, head: bool, limit: int) -> fetch.Answer:
+    """A stand-in's response (anything with `status`, `headers` and `read`) as strata_control/fetch.py's Answer."""
+    message = email.message.Message()
+    for key, value in dict(getattr(r, "headers", None) or {}).items():
+        message[key] = value
+    return fetch.Answer(getattr(r, "status", 200), url, message, b"" if head else r.read(limit + 1))
+
+
+@contextlib.contextmanager
+def answered_here(urlopen):
+    """setup's own questions (a HEAD, a listing, a release's JSON: fetch.request) answered in this process by a test's stand-in
+    `urlopen(req, timeout=None)`, which gets a urllib Request with the method, the address and the headers and returns a response or raises
+    (an HTTPError becomes fetch.HttpError).  The downloads are strata-fetch's, a program the stand-in cannot reach: FakeHost serves them."""
+    def request(url, *, head=False, headers=(), limit=fetch.SMALL_LIMIT, tries=None, **_rule):
+        req = urllib.request.Request(url, method="HEAD" if head else "GET", headers=dict(headers))
+        try:
+            r = urlopen(req, timeout=None if tries is None else tries[0])
+        except urllib.error.HTTPError as e:
+            raise fetch.HttpError(url, e.code, email.message.Message()) from None
+        return to_answer(url, r, head, limit)
+
+    with mock.patch.object(fetch, "request", request):
+        yield
+
+
 class FakeHost:
-    """A local server that answers each request with what a test's stand-in for netpolicy.urlopen returns for it (a response, or an HTTPError
-    it raises).  setup asks its own questions (HEAD) in Python, where the stand-in answers them directly; the downloads are strata-fetch's,
-    a program the stand-in cannot reach, so their requests come here.  `url` is its address, for HF_ENDPOINT or in place of a host."""
+    """A local server that answers each request with what a test's stand-in `urlopen` returns for it (a response, or an HTTPError it raises):
+    the requests of strata-fetch's downloads, which `answered_here` cannot reach, come here.  `url` is its address, for HF_ENDPOINT or in
+    place of a host."""
 
     def __init__(self, urlopen):
         outer = self
@@ -767,7 +794,9 @@ class WholeMarkNeedsThePin(unittest.TestCase):
         shard.write_bytes(b"x" * 8)
         pin = (8, "ab" * 32)                                                  # a pin of this file's size, so the "full length" branch is the one taken
         calls = []
-        with mock.patch.dict(setup.REPO_PINS[self.repo], {self.name: pin}), mock.patch.object(setup, "range_total", return_value=8),                 mock.patch.object(setup, "_urlopen", lambda *a, **k: type("R", (), {"headers": {"Content-Length": "8"}, "__enter__": lambda s: s, "__exit__": lambda s, *e: False, "close": lambda s: None})()),                 mock.patch.object(setup, "verify_sha256", lambda *a, **k: calls.append(a)):
+        with mock.patch.dict(setup.REPO_PINS[self.repo], {self.name: pin}), mock.patch.object(setup, "range_total", return_value=8), \
+                answered_here(lambda req, timeout=None: type("R", (), {"headers": {"Content-Length": "8"}})()), \
+                mock.patch.object(setup, "verify_sha256", lambda *a, **k: calls.append(a)):
             setup.mark_whole_unless_pinned([shard], self.hf, own=False)
             self.assertFalse(setup.done(shard))
             setup.download(self.hf + self.name, shard)

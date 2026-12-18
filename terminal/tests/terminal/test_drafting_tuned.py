@@ -421,12 +421,12 @@ class Fetch(Base):
         partial.write_bytes(TUNED_BYTES[:99])
         out.unlink()
         calls = []
-        real = transfer._transfer
+        real = transfer.fetch.single
 
-        def spy(location, part, have, size, progress, cancel, timeout, **more):
-            calls.append(have)
-            return real(location, part, have, size, progress, cancel, timeout, **more)
-        with mock.patch.object(transfer, "_transfer", spy):
+        def spy(url, part, total, **more):
+            calls.append(Path(part).stat().st_size)
+            return real(url, part, total, **more)
+        with mock.patch.object(transfer.fetch, "single", spy):
             drafting_fetch.ensure_tuned(self.data, url=self.url)
         self.assertEqual(calls, [99], "it continued at byte 99, not from the start")
 

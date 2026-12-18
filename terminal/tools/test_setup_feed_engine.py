@@ -69,7 +69,7 @@ class FeedEngine(unittest.TestCase):
     def test_a_release_without_the_zip_falls_back_to_the_feed(self):
         gpu = {"arch": 89, "archs": [89], "vram_gb": 8.0, "index": 0}
         (self.eng / "BUILD.json").write_text(json.dumps({"version": "0.1.45", "source": "prebuilt", "archs": [89]}), encoding="utf-8")
-        with mock.patch.object(setup, "engine_dir", lambda toolkit=13: self.eng),                 mock.patch.object(setup, "_urlopen", side_effect=OSError("HTTP Error 404")),                 mock.patch.object(setup, "engine_from_feed", return_value=self.eng) as feed:
+        with mock.patch.object(setup, "engine_dir", lambda toolkit=13: self.eng),                 mock.patch.object(setup, "_request", side_effect=OSError("HTTP Error 404")),                 mock.patch.object(setup, "engine_from_feed", return_value=self.eng) as feed:
             got = setup.get_prebuilt(setup.PREBUILT_URL, gpu, "none", updating=True)
             self.assertEqual(got, self.eng)
             feed.assert_called_once()
@@ -90,7 +90,7 @@ class FeedEngine(unittest.TestCase):
             (eng / "BUILD.json").write_text(json.dumps({"version": "0.1.62", "source": "prebuilt", "archs": [60, 61, 70, 75, 80, 86, 89]}), encoding="utf-8")
             return eng
         (self.eng / "BUILD.json").unlink()                         # nothing installed yet: the first setup
-        with mock.patch.object(setup, "engine_dir", lambda toolkit=13: self.eng),                 mock.patch.object(setup, "_urlopen", side_effect=OSError("HTTP Error 404")),                 mock.patch.object(setup, "engine_from_feed", side_effect=from_feed):
+        with mock.patch.object(setup, "engine_dir", lambda toolkit=13: self.eng),                 mock.patch.object(setup, "_request", side_effect=OSError("HTTP Error 404")),                 mock.patch.object(setup, "engine_from_feed", side_effect=from_feed):
             got = setup.get_prebuilt(setup.PREBUILT_URL, gpu, "none", toolkit=12)
         self.assertEqual(got, self.eng)
         self.assertEqual(asked, [self.eng])
@@ -116,7 +116,7 @@ class FeedEngine(unittest.TestCase):
         gpu = {"arch": "gfx1201", "archs": ["gfx1201"], "vram_gb": 16.0, "index": 0}
         with self.run_update(code=6) as run, \
                 mock.patch.object(setup, "ROOT", self.root), \
-                mock.patch.object(setup, "_urlopen", side_effect=OSError("HTTP Error 404")):
+                mock.patch.object(setup, "_request", side_effect=OSError("HTTP Error 404")):
             self.assertIsNone(setup.get_prebuilt_hip(setup.PREBUILT_URL, gpu))
         self.assertEqual(run.call_args.kwargs["env"].get("STRATA_ENGINE_BACKEND"), "hip")
 
@@ -143,7 +143,7 @@ class FeedEngine(unittest.TestCase):
     def test_the_standard_engine_fetch_says_cuda(self):
         gpu = {"arch": 89, "archs": [89], "vram_gb": 8.0, "index": 0}
         with mock.patch.object(setup, "engine_dir", lambda toolkit=13: self.eng), \
-                mock.patch.object(setup, "_urlopen", side_effect=OSError("HTTP Error 404")), \
+                mock.patch.object(setup, "_request", side_effect=OSError("HTTP Error 404")), \
                 mock.patch.object(setup, "engine_from_feed", return_value=None) as feed:
             setup.get_prebuilt(setup.PREBUILT_URL, gpu, "none", updating=True)
         feed.assert_called_once()

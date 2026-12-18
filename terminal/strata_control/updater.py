@@ -453,7 +453,7 @@ class Context:
     allow_no_model_smoke: bool = True
     state_base: Path | None = None                # where tuning/recheck.json goes (default: the per-user state folder)
     feed_timeout: float = 30.0                    # seconds a read of the feed may wait (the quiet daily check uses 5)
-    automatic: bool = False                       # a read of the feed nobody asked for by name (netpolicy rule 4b: the refusal note)
+    automatic: bool = False                       # a read of the feed nobody asked for by name (the network rule's note of refused hosts, strata_control/fetch.py)
     gate: object | None = None                    # strata_control.engine_update.ModelGate: what to do when a model is loaded (None: refuse before anything is downloaded)
     memory_check: Callable | None = None          # (run config) -> (free GB, needed GB) when memory is short for a test load, else None (#5400; tests)
 

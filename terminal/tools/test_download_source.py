@@ -8,12 +8,15 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import http.server
 import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -136,47 +139,64 @@ class Choose(unittest.TestCase):
         self.assertEqual(DS.choose(10_000, 40 * MB)[0], "modelscope")                         # 10 KB/s is not an answer
 
 
+class Paced:
+    """A server whose ranged answers come `first` seconds late, then in `blocks` (sizes) with `waits` (seconds before each block): a host's
+    latency and its pace, as strata-fetch's speed test meets them."""
+
+    def __init__(self, first: float, blocks: list, waits: list):
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                time.sleep(outer.first)
+                self.send_response(206)
+                self.send_header("Content-Length", str(sum(outer.blocks)))
+                self.send_header("Content-Range", f"bytes 0-{sum(outer.blocks) - 1}/{1 << 40}")
+                self.end_headers()
+                try:
+                    for size, wait in zip(outer.blocks, outer.waits):
+                        time.sleep(wait)
+                        self.wfile.write(b"x" * size)
+                        self.wfile.flush()
+                except OSError:
+                    pass
+
+        self.first, self.blocks, self.waits = first, blocks, waits
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.httpd.daemon_threads = True
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}/x"
+
+    def __enter__(self):
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        return self
+
+    def __exit__(self, *exc):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
 class Measure(unittest.TestCase):
     def test_a_fast_and_a_slow_server_are_told_apart(self):
         fast_faults = None
         slow_faults = lambda path, start, end, nth: ("slow", 0.05) if end - start > 1 else None        # 16 KiB per 50 ms: ~330 KB/s a connection
         with base.Server(delay=0.0, faults=fast_faults) as fast, base.Server(delay=0.0, faults=slow_faults) as slow:
-            kw = dict(conns=4, per=96 << 10, cap=4.0)
+            kw = dict(connections=4, per=96 << 10, cap=4.0)
             size = len(base.DATA)
-            r_fast = DS.measure(fast.url, size, setup._urlopen, **kw)
-            r_slow = DS.measure(slow.url, size, setup._urlopen, **kw)
+            r_fast = setup.measure_source(fast.url, size, **kw)
+            r_slow = setup.measure_source(slow.url, size, **kw)
         self.assertIsNotNone(r_fast)
         self.assertIsNotNone(r_slow)
         self.assertGreater(r_fast, 3 * r_slow)
         self.assertEqual(DS.choose(r_slow, r_fast)[0], "modelscope")                        # (the fast one stands in for ModelScope here)
 
     def test_the_wait_for_the_first_byte_is_latency_not_speed(self):
-        import time
-
-        class Answer:
-            status = 206
-
-            def __init__(self, ttfb, blocks):
-                self.ttfb, self.blocks = ttfb, list(blocks)
-
-            def __enter__(self):
-                time.sleep(self.ttfb)                          # a TLS handshake / a cold range: the host answers late, then fast
-                return self
-
-            def __exit__(self, *e):
-                return False
-
-            def read(self, n):
-                if not self.blocks:
-                    return b""
-                time.sleep(0.02)                               # 128 KiB per 20 ms = 6.5 MB/s a connection
-                return self.blocks.pop(0)
-
-        def opener_with(ttfb):
-            return lambda req, timeout=None: Answer(ttfb, [b"x" * (128 << 10)] * 12)
-
-        fast_start = DS.measure("http://h/x", None, opener_with(0.05), conns=4, per=1_572_864, cap=5.0)
-        late_start = DS.measure("http://h/x", None, opener_with(1.5), conns=4, per=1_572_864, cap=5.0)
+        blocks, waits = [128 << 10] * 12, [0.02] * 12                                        # 128 KiB per 20 ms = 6.5 MB/s a connection
+        with Paced(0.05, blocks, waits) as fast, Paced(1.5, blocks, waits) as late:            # a TLS handshake / a cold range: the host answers late, then fast
+            fast_start = setup.measure_source(fast.url, None, connections=4, per=1_572_864, cap=5.0)
+            late_start = setup.measure_source(late.url, None, connections=4, per=1_572_864, cap=5.0)
         self.assertGreater(fast_start, 15 * MB)                                              # 4 x 6.5 MB/s once going
         self.assertGreater(late_start, 15 * MB)                                              # the same pace although every answer came 1.5 s late
         self.assertLess(abs(late_start - fast_start) / fast_start, 0.5)
@@ -187,12 +207,11 @@ class Measure(unittest.TestCase):
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
         s.close()
-        self.assertIsNone(DS.measure(f"http://127.0.0.1:{port}/x", 1 << 20, setup._urlopen, cap=2.0, timeout=2.0))
+        self.assertIsNone(setup.measure_source(f"http://127.0.0.1:{port}/x", 1 << 20, cap=2.0))
         crawl = lambda path, start, end, nth: ("slow", 3.0) if end - start > 1 else None
         with base.Server(delay=0.0, faults=crawl) as srv:
-            import time
             t = time.monotonic()
-            rate = DS.measure(srv.url, len(base.DATA), setup._urlopen, conns=2, per=64 << 10, cap=1.0)
+            rate = setup.measure_source(srv.url, len(base.DATA), connections=2, per=64 << 10, cap=1.0)
             self.assertLess(time.monotonic() - t, 3.5)                                       # stopped at the cap, not after the slow answer
         self.assertTrue(rate is None or rate < 100_000)
 
@@ -201,12 +220,12 @@ class Pick(unittest.TestCase):
     def test_the_choice_is_measured_once_and_said_with_its_reason(self):
         calls = []
 
-        def fake(url, size, opener, **kw):
+        def fake(url, size, **kw):
             calls.append(url)
             return 6 * MB if "huggingface" in url else 104 * MB
 
         said = []
-        with clean_env(), fresh_choice(), mock.patch.object(DS, "measure", fake), mock.patch.object(setup, "ok", said.append):
+        with clean_env(), fresh_choice(), mock.patch.object(setup, "measure_source", fake), mock.patch.object(setup, "ok", said.append):
             a = setup.qwen4_pick_source(f"{HF_HOST}/x/f", "https://www.modelscope.cn/models/x/f", 1 << 30)
             b = setup.qwen4_pick_source(f"{HF_HOST}/x/other", "https://www.modelscope.cn/models/x/other", 1 << 30)
         self.assertIs(a, b)
@@ -218,7 +237,7 @@ class Pick(unittest.TestCase):
 
     def test_hugging_face_is_kept_when_modelscope_is_not_clearly_faster(self):
         said = []
-        with clean_env(), fresh_choice(), mock.patch.object(DS, "measure", lambda url, size, opener, **kw: 50 * MB), mock.patch.object(setup, "ok", said.append):
+        with clean_env(), fresh_choice(), mock.patch.object(setup, "measure_source", lambda url, size, **kw: 50 * MB), mock.patch.object(setup, "ok", said.append):
             pick = setup.qwen4_pick_source(f"{HF_HOST}/x/f", "https://www.modelscope.cn/models/x/f", 1 << 30)
         self.assertEqual(pick["choice"], "huggingface")
         self.assertIn("Hugging Face (Hugging Face 50.0 MB/s vs ModelScope 50.0 MB/s", said[0])
@@ -231,7 +250,7 @@ class Plan(unittest.TestCase):
 
     def test_automatic_puts_the_faster_source_first_and_the_other_after_it(self):
         urls = self.urls()
-        with clean_env(), fresh_choice(), mock.patch.object(DS, "measure", lambda url, size, opener, **kw: 6 * MB if "huggingface" in url else 104 * MB):
+        with clean_env(), fresh_choice(), mock.patch.object(setup, "measure_source", lambda url, size, **kw: 6 * MB if "huggingface" in url else 104 * MB):
             order, mirrors, switch = setup.qwen4_auto_plan(urls, "shard1", "UD-Q4_K_XL", 24_719_106_144)
         self.assertTrue(order[0].startswith("https://www.modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF/resolve/master/UD-Q4_K_XL/"), order)
         self.assertTrue(order[1].startswith("https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/"), order)
@@ -241,7 +260,7 @@ class Plan(unittest.TestCase):
     def test_automatic_on_a_fast_hugging_face_keeps_it_and_may_switch_to_a_faster_modelscope(self):
         urls = self.urls()
         rates = {"huggingface": 50 * MB, "modelscope": 60 * MB}
-        with clean_env(), fresh_choice(), mock.patch.object(DS, "measure", lambda url, size, opener, **kw: rates["huggingface" if "huggingface" in url else "modelscope"]):
+        with clean_env(), fresh_choice(), mock.patch.object(setup, "measure_source", lambda url, size, **kw: rates["huggingface" if "huggingface" in url else "modelscope"]):
             order, mirrors, switch = setup.qwen4_auto_plan(urls, "shard1", "UD-Q4_K_XL", 24_719_106_144)
         self.assertTrue(order[0].startswith("https://huggingface.co/"))
         self.assertEqual(switch, 30 * MB)                                                    # half of what the other measured
@@ -249,7 +268,7 @@ class Plan(unittest.TestCase):
     def test_the_settings_other_than_automatic_measure_nothing(self):
         urls = self.urls()
         boom = mock.Mock(side_effect=AssertionError("no measurement outside Automatic"))
-        with fresh_choice() as home, mock.patch.object(DS, "measure", boom):
+        with fresh_choice() as home, mock.patch.object(setup, "measure_source", boom):
             with clean_env(STRATA_SOURCE="huggingface"):
                 self.assertEqual(setup.qwen4_auto_plan(urls, "shard1", "UD-Q4_K_XL", 1), (urls, (), None))
                 self.assertTrue(all(u.startswith("https://huggingface.co/") for u in urls))     # and never a ModelScope address
@@ -268,9 +287,9 @@ class Plan(unittest.TestCase):
     def test_the_draft_layer_follows_the_same_choice(self):
         hf = f"https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/{qwen4_family.HF_REVISION}/"
         ms = "https://www.modelscope.cn/models/Qwen/Qwen4-35B-A3B/resolve/master/"
-        with clean_env(), fresh_choice(), mock.patch.object(DS, "measure", lambda url, size, opener, **kw: 5 * MB if "huggingface" in url else 80 * MB):
+        with clean_env(), fresh_choice(), mock.patch.object(setup, "measure_source", lambda url, size, **kw: 5 * MB if "huggingface" in url else 80 * MB):
             self.assertEqual(setup.qwen4_mtp_repos(), [ms, hf])
-        with clean_env(), fresh_choice(), mock.patch.object(DS, "measure", lambda url, size, opener, **kw: 90 * MB if "huggingface" in url else 80 * MB):
+        with clean_env(), fresh_choice(), mock.patch.object(setup, "measure_source", lambda url, size, **kw: 90 * MB if "huggingface" in url else 80 * MB):
             self.assertEqual(setup.qwen4_mtp_repos(), [hf, ms])
         with clean_env(STRATA_SOURCE="huggingface"), fresh_choice():
             self.assertEqual(setup.qwen4_mtp_repos(), [hf])
@@ -293,7 +312,7 @@ class Fetch(unittest.TestCase):
             dst.write_bytes(b"x")
 
         with tempfile.TemporaryDirectory() as d, clean_env(**({"STRATA_SOURCE": setting} if setting else {})), fresh_choice(), \
-                mock.patch.object(DS, "measure", lambda url, size, opener, **kw: rates[0] if "huggingface" in url else rates[1]), \
+                mock.patch.object(setup, "measure_source", lambda url, size, **kw: rates[0] if "huggingface" in url else rates[1]), \
                 mock.patch.object(setup, "download", fake_download), mock.patch.object(setup, "verify_sha256", lambda *a, **k: None), \
                 mock.patch.object(setup, "warn", warned.append), mock.patch.object(qwen4_family, "sources", lambda: []):
             setup.qwen4_gguf_fetch(mock.Mock(gguf_dir=None), "shard1", Path(d), False, "UD-Q4_K_XL")

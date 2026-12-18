@@ -293,7 +293,7 @@ class OfflineStart(unittest.TestCase):
             f = Path(tmp) / "drafter.gguf"
             f.write_bytes(b"abc" * 10)
             url = "https://huggingface.co/x/y/resolve/main/drafter.gguf"
-            with mock.patch.object(setup, "file_pin", lambda u: (30, "a" * 64)), mock.patch.object(setup, "_hash_file", lambda p, n: "a" * 64),                     mock.patch.object(setup, "_urlopen", side_effect=OSError("no network")):
+            with mock.patch.object(setup, "file_pin", lambda u: (30, "a" * 64)), mock.patch.object(setup, "_hash_file", lambda p, n: "a" * 64),                     mock.patch.object(setup, "_request", side_effect=OSError("no network")):
                 quiet(setup.download, url, f, "drafter")
             self.assertTrue(setup.done(f))
             self.assertIn("sha256 " + "a" * 64, setup.mark_text(f))

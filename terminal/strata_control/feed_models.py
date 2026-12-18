@@ -90,7 +90,7 @@ KEEP_MAX_AGE_S = 7 * 24 * 3600                # a kept feed older than this is r
 def keep_feed(source: str | None = None, root=None, *, timeout: float = FETCH_TIMEOUT, force: bool = False) -> bool:
     """Make sure this PC keeps a verified copy of the signed feed, the way the app's update check does (updater.open_feed): the Terminal (`strata launch`) and the interactive CLI list and install builds, and a PC that
     has no Qwen4 engine yet judges the engine it is about to install from that copy (shape_engine.planned_package).  Reads the feed ONLY when none is kept or the kept one is older than KEEP_MAX_AGE_S (or `force`),
-    silently, within `timeout`, and never when the network is not allowed (netpolicy) or STRATA_FEED_MODELS=0.  `source`: the feed address (None: the one `strata update` would use).  True when a verified copy is kept
+    silently, within `timeout`, and never when the network is not allowed (strata_control/acquisition.py) or STRATA_FEED_MODELS=0.  `source`: the feed address (None: the one `strata update` would use).  True when a verified copy is kept
     afterwards.  Never raises."""
     try:
         if os.environ.get(ENV_OFF, "").strip() == "0":

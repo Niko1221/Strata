@@ -26,6 +26,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -443,50 +444,54 @@ class TestInterruptedTransfer(StoreCase):
 
     def test_a_short_download_is_an_error_and_the_partial_is_kept(self):
         """The bytes are kept so a later attempt resumes rather than restarting."""
-        import urllib.request
-        body = b"only part of it"
-
-        class FakeResponse(io.BytesIO):
-            status = 200
-
-            def __enter__(self_inner):
-                return self_inner
-
-            def __exit__(self_inner, *a):
-                return False
-
-        from strata_control import netpolicy           # the download's own seam (strata_control/netpolicy.py)
-        original = netpolicy.urlopen
-        netpolicy.urlopen = lambda *a, **k: FakeResponse(body)
-        try:
-            component, _ = self.payload(tar_bytes([("a", b"x")]))
-            artifact = component.artifacts[0]
-            object.__setattr__(artifact, "url", "https://example.invalid/e.tar.gz")
-            with self.assertRaises(C.ComponentError) as ctx:
-                self.store._fetch(artifact)
-            self.assertIn("resume", str(ctx.exception))
-        finally:
-            netpolicy.urlopen = original
+        from tests.terminal.test_net_rule import Server, ok_body
+        srv = Server(ok_body(b"only part of it"))
+        self.addCleanup(srv.close)
+        component, _ = self.payload(tar_bytes([("a", b"x")]))
+        artifact = component.artifacts[0]
+        object.__setattr__(artifact, "url", srv.url("/e.tar.gz"))
+        with self.assertRaises(C.ComponentError) as ctx:
+            self.store._fetch(artifact)
+        self.assertIn("resume", str(ctx.exception))
         self.assertTrue((self.store.root / "partial" / "engine.tar.gz").exists(),
                         "the partial bytes must be kept for a resume")
 
-    def test_an_unreachable_url_is_reported_as_an_interruption_not_a_crash(self):
-        from strata_control import netpolicy           # the download's own seam (strata_control/netpolicy.py)
-        original = netpolicy.urlopen
+    def test_a_broken_download_is_resumed_where_it_stopped(self):
+        from tests.terminal.test_net_rule import Server
+        component, _ = self.payload(tar_bytes([("a", b"x")]))
+        artifact = component.artifacts[0]
+        data = bytes(range(256)) * 8
+        object.__setattr__(artifact, "bytes", len(data))
+        asked = []
 
-        def boom(*a, **k):
-            raise OSError("network unreachable")
+        def behave(h, n):
+            rng = h.headers.get("Range")
+            asked.append(rng)
+            start = int(rng.split("=")[1].split("-")[0]) if rng else 0
+            h.send_response(206 if rng else 200)
+            if rng:
+                h.send_header("Content-Range", f"bytes {start}-{len(data) - 1}/{len(data)}")
+            h.send_header("Content-Length", str(len(data) - start))
+            h.end_headers()
+            h.wfile.write(data[start:start + 700] if n == 1 else data[start:])
+            h.close_connection = True
+        srv = Server(behave)
+        self.addCleanup(srv.close)
+        object.__setattr__(artifact, "url", srv.url("/e.tar.gz"))
+        from strata_control import fetch
+        with mock.patch.dict(fetch.RULE, {"gap": 0.05}):
+            self.assertEqual(self.store._fetch(artifact), data)
+        self.assertEqual(asked, [None, "bytes=700-"])
+        self.assertEqual(sorted(p.name for p in (self.store.root / "partial").iterdir()), [])
 
-        netpolicy.urlopen = boom
-        try:
-            component, _ = self.payload(tar_bytes([("a", b"x")]))
-            artifact = component.artifacts[0]
-            object.__setattr__(artifact, "url", "https://example.invalid/e.tar.gz")
-            with self.assertRaises(C.ComponentError) as ctx:
-                self.store._fetch(artifact)
-            self.assertIn("interrupted", str(ctx.exception))
-        finally:
-            netpolicy.urlopen = original
+    def test_an_unreachable_url_is_reported_in_plain_words_not_a_crash(self):
+        from tests.terminal.test_net_rule import refused_port
+        component, _ = self.payload(tar_bytes([("a", b"x")]))
+        artifact = component.artifacts[0]
+        object.__setattr__(artifact, "url", f"http://127.0.0.1:{refused_port()}/e.tar.gz")
+        with self.assertRaises(C.ComponentError) as ctx:
+            self.store._fetch(artifact)
+        self.assertIn("could not connect to 127.0.0.1", str(ctx.exception))
 
     def test_a_crash_during_install_leaves_no_complete_entry(self):
         """The `.complete` marker is written last, so a partial directory is never trusted."""

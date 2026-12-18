@@ -127,7 +127,7 @@ PAYLOAD = (
     "data/gguf_fingerprints.json",     # `strata models import --plan` names a known file set from this table
     "data/ggml_types.json",            # tools/gguf_reader.py reads its ggml type table here (bin/strata-gguf has it built in)
     "data/tokenizer_split.json",       # tools/strata_tokenizer.py reads its split rules here (bin/strata-prepare has them built in)
-    "data/net_words.json",             # strata_control/netpolicy.py reads the network rule's words here (the Rust programs have them built in)
+    "data/net_words.json",             # strata_control/fetch.py reads the network rule's words here (the Rust programs have them built in)
     "bench/prompts/standard-v1",       # `strata bench run` (the standard benchmark) sends these frozen requests; hashed byte for byte
 )
 

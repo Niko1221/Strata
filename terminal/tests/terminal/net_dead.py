@@ -13,20 +13,23 @@ silently when this computer is offline or the server is not there).
 from __future__ import annotations
 
 import contextlib
+import os
 import socket
 from unittest import mock
 
-from strata_control import netpolicy
-from tests.terminal.test_netpolicy import BlackHole, refused_port
+from strata_control import fetch
+from tests.terminal.test_net_rule import BlackHole, refused_port
 
 KINDS = ("offline", "refused", "never answers")
 WINDOW = (0.3, 0.6)
+PROXIES = ("ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
 
 
 @contextlib.contextmanager
 def no_name_resolution():
     """A computer with no name service: every lookup of a name other than this computer fails at once, as with no network (loopback addresses and
-    "localhost" still resolve). For the tests that stand for an offline PC: they never ask a real resolver (the test guard in conftest.py)."""
+    "localhost" still resolve). In this process the lookup is replaced; strata-fetch, a child process, gets no proxy, so it looks names up itself,
+    and the tests ask it only for names that never resolve (`.invalid`)."""
     import ipaddress
     real = socket.getaddrinfo
 
@@ -40,27 +43,28 @@ def no_name_resolution():
             return real(host, *args, **kwargs)
         raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
 
-    with mock.patch.object(socket, "getaddrinfo", lookup):
+    with mock.patch.object(socket, "getaddrinfo", lookup), mock.patch.dict(os.environ):
+        for name in PROXIES:
+            os.environ.pop(name, None)
         yield
 
 
 @contextlib.contextmanager
 def dead_feed(kind: str):
-    """Yield a feed address that is unreachable in the way `kind` says."""
+    """Yield a feed address that is unreachable in the way `kind` says. Every request gets the same scaled window, whatever tries its caller gives."""
     assert kind in KINDS, kind
-    real_open = netpolicy.open_url
+    real_request = fetch.request
 
-    def scaled(open_fn, request, **kw):
-        kw["limits"] = WINDOW
-        kw["gap"] = 0.05
-        return real_open(open_fn, request, **kw)
+    def scaled(url, **kw):
+        kw["tries"] = WINDOW
+        return real_request(url, **kw)
 
     with contextlib.ExitStack() as stack:
-        stack.enter_context(mock.patch.object(netpolicy, "open_url", scaled))
-        stack.enter_context(mock.patch.object(netpolicy, "CONNECT_LIMITS", WINDOW))
-        netpolicy.HOSTS.forget()
+        stack.enter_context(mock.patch.object(fetch, "request", scaled))
+        stack.enter_context(mock.patch.dict(fetch.RULE, {"tries": list(WINDOW), "gap": 0.05}))
+        fetch.GIVEN_UP.clear()
         if kind == "offline":
-            stack.enter_context(mock.patch.object(socket, "getaddrinfo", side_effect=socket.gaierror(socket.EAI_NONAME, "Name or service not known")))
+            stack.enter_context(no_name_resolution())
             yield "https://strata-feed.example.invalid/strata-feed.json"
         elif kind == "refused":
             yield f"http://127.0.0.1:{refused_port()}/strata-feed.json"
@@ -70,4 +74,4 @@ def dead_feed(kind: str):
                 yield f"http://127.0.0.1:{hole.port}/strata-feed.json"
             finally:
                 hole.close()
-        netpolicy.HOSTS.forget()
+        fetch.GIVEN_UP.clear()

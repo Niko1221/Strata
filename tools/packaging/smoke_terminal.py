@@ -14,6 +14,7 @@ anything reaching for the internet fails loudly. It then checks, through the bun
     machine.cpu(), nvidia(), amd() bin/strata-machine must name the processor and list the graphics cards (none here) for setup
     fetch.sha256(setup.py)        bin/strata-fetch must hash a file for the Python code (setup checks its downloads there)
     fetch.single(...)             bin/strata-fetch must download a file from this computer (setup's and the updater's downloads)
+    fetch.request(...)            bin/strata-fetch must ask this computer for a file's length, under the network rule (setup's and the updater's small requests)
     strata-prepare qwen4-trunk    bin/strata-prepare must write the trunk view of a tiny qwen4exp file (setup's preparation of the Qwen4 GGUF builds)
     strata-prepare iq-pack        bin/strata-prepare must write the pack of a tiny model: its index, expert table and tokenizer (setup's step 6)
     strata-prepare mtp-pack       bin/strata-prepare must pack the fetched tensors of a tiny draft layer and write its runtime (setup's MTP step)
@@ -205,17 +206,20 @@ def main() -> int:
         check("bin/strata-fetch hashes a file", r["rc"] == 0 and r["stdout"].strip() == expected,
               rc=r["rc"], output=r["stdout"].strip()[-300:], stderr=r["stderr"].strip()[-300:])
 
-        fetch_one = ("import functools, hashlib, http.server, pathlib, threading, setup\n"
+        fetch_one = ("import functools, hashlib, http.server, pathlib, threading\n"
                      "from strata_control import fetch\n"
                      "handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory='.')\n"
                      "server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), handler)\n"
                      "threading.Thread(target=server.serve_forever, daemon=True).start()\n"
                      "part = pathlib.Path(%r)\n"
                      "url = f'http://127.0.0.1:{server.server_address[1]}/setup.py'\n"
-                     "ended = fetch.single(url, part, pathlib.Path('setup.py').stat().st_size, setup._dl_tuning())\n"
-                     "print(ended['outcome'], hashlib.sha256(part.read_bytes()).hexdigest())\n" % str(sandbox / "setup.py.part"))
+                     "ended = fetch.single(url, part, pathlib.Path('setup.py').stat().st_size, user_agent='strata-smoke')\n"
+                     "print(ended['outcome'], hashlib.sha256(part.read_bytes()).hexdigest())\n"
+                     "print(fetch.request(url, head=True).headers.get('Content-Length'))\n" % str(sandbox / "setup.py.part"))
         r = run([str(python), "-c", fetch_one], env, root)
-        check("bin/strata-fetch downloads a file", r["rc"] == 0 and r["stdout"].split() == ["done", expected],
+        check("bin/strata-fetch downloads a file", r["rc"] == 0 and r["stdout"].split()[:2] == ["done", expected],
+              rc=r["rc"], output=r["stdout"].strip()[-300:], stderr=r["stderr"].strip()[-300:])
+        check("bin/strata-fetch asks for a file's length", r["rc"] == 0 and r["stdout"].split()[2:] == [str((root / "setup.py").stat().st_size)],
               rc=r["rc"], output=r["stdout"].strip()[-300:], stderr=r["stderr"].strip()[-300:])
 
         # a two-block qwen4exp file (one trunk block and the MTP block): the trunk view keeps the trunk's plain tensor and leaves the MTP block out

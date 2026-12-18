@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use strata_helper::json::dumps;
 use strata_helper::reason;
-use strata_net::rule::{self, Ask, Gone, Missed, Rule};
+use strata_net::rule::{self, Ask, Gone, Missed, Rule, Way};
 use ureq::ResponseExt;
 use ureq::http::StatusCode;
 
@@ -806,19 +806,19 @@ impl Reader {
             url: &used,
             head: false,
             headers: &headers,
+            https_only: false,
         };
-        let answer = self
-            .rule
-            .open(
-                &ask,
-                Some(&say_waiting),
-                !self.answered.load(Ordering::SeqCst),
-            )
-            .map_err(|missed| match missed {
-                Missed::Unreachable(failure) => Trouble::Net(failure),
-                Missed::Status(answer) => other(status_words(answer.status().as_u16())),
-                Missed::Other(error) => other(error.to_string()),
-            })?;
+        let way = Way {
+            tries: None,
+            check_memory: !self.answered.load(Ordering::SeqCst),
+            automatic: false,
+            say: Some(&say_waiting),
+        };
+        let answer = self.rule.open(&ask, &way).map_err(|missed| match missed {
+            Missed::Unreachable(failure) => Trouble::Net(failure),
+            Missed::Status(answer) => other(status_words(answer.status().as_u16())),
+            Missed::Certificate(error) | Missed::Other(error) => other(error.to_string()),
+        })?;
         if let Some((start, end)) = range {
             let content_range = answer
                 .headers()
@@ -993,9 +993,16 @@ fn resolve_repo(reader: &Reader, source: &Source) -> Result<String, Trouble> {
         url: &index,
         head: true,
         headers: &[AGENT],
+        https_only: false,
+    };
+    let way = Way {
+        tries: None,
+        check_memory: true,
+        automatic: false,
+        say: Some(&say_waiting),
     };
     let pinned = format!("/resolve/{}/", source.revision);
-    match reader.rule.open(&ask, Some(&say_waiting), true) {
+    match reader.rule.open(&ask, &way) {
         Err(Missed::Status(answer)) if answer.status() == 404 && source.repo.contains(&pinned) => {
             if variable("STRATA_ALLOW_UNPINNED").trim() != "1" {
                 return Err(other(format!(
@@ -2145,6 +2152,7 @@ mod tests {
                 host: "huggingface.co".into(),
                 kind,
                 seconds: 44.0,
+                detail: String::new(),
             }))
         };
         assert_eq!(finish(failure(Gone::Offline)).ok(), Some(OFFLINE));

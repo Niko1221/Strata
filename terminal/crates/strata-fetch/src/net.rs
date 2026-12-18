@@ -7,7 +7,7 @@ use chrono::NaiveDateTime;
 use ureq::http::{StatusCode, Uri};
 use ureq::{Agent, Body, ResponseExt};
 
-use crate::tuning::{Tuning, seconds};
+use strata_net::rule::{Times, seconds};
 
 /// Why a request did not bring what was asked for.
 #[derive(Debug, Clone, PartialEq)]
@@ -134,29 +134,16 @@ pub fn content_range(text: &str) -> Option<(u64, u64, u64)> {
     Some((number(first)?, number(last)?, number(total)?))
 }
 
-/// The client of every request a download makes: the system's certificates and proxy, a bounded wait for each phase before the
-/// answer's headers and for every read after them, and Hugging Face's token for Hugging Face's own hosts (never across a
-/// redirect).
-pub struct Client {
-    agent: Agent,
+/// Hugging Face's token of the environment (HF_TOKEN, HUGGING_FACE_HUB_TOKEN), for Hugging Face's own hosts and HF_ENDPOINT's.
+#[derive(Debug, Clone, Default)]
+pub struct Token {
     token: Option<String>,
     endpoint: Option<String>,
 }
 
-impl Client {
-    /// A client with the tuning's waits and the token of the environment (HF_TOKEN, HUGGING_FACE_HUB_TOKEN).
-    pub fn new(tuning: &Tuning) -> Self {
-        let phase = Some(seconds(tuning.connect));
-        let agent = Agent::config_builder()
-            .http_status_as_error(false)
-            .timeout_resolve(phase)
-            .timeout_connect(phase)
-            .timeout_send_request(phase)
-            .timeout_recv_response(phase)
-            .timeout_per_read(Some(seconds(tuning.stall)))
-            .tls_config(strata_net::tls())
-            .build()
-            .into();
+impl Token {
+    /// The token of the environment, if any.
+    pub fn from_env() -> Self {
         let variable = |name: &str| env::var(name).ok().filter(|value| !value.is_empty());
         let token = variable("HF_TOKEN")
             .or_else(|| variable("HUGGING_FACE_HUB_TOKEN"))
@@ -165,14 +152,11 @@ impl Client {
         let endpoint = variable("HF_ENDPOINT")
             .and_then(|address| host(address.trim()))
             .filter(|host| !host.is_empty());
-        Self {
-            agent,
-            token,
-            endpoint,
-        }
+        Self { token, endpoint }
     }
 
-    fn token_for(&self, url: &str) -> Option<&str> {
+    /// The `Authorization` header a request to `url` carries, if any.
+    pub fn header(&self, url: &str) -> Option<String> {
         let token = self.token.as_deref()?;
         let host = host(url)?;
         let hugging = host == "huggingface.co"
@@ -180,7 +164,42 @@ impl Client {
             || host == "hf.co"
             || host.ends_with(".hf.co")
             || self.endpoint.as_deref() == Some(host.as_str());
-        hugging.then_some(token)
+        hugging.then(|| format!("Bearer {token}"))
+    }
+}
+
+/// The client of the ranged requests of a download: the system's certificates and proxy, a bounded wait for each phase before the
+/// answer's headers and for every read after them, and Hugging Face's token for Hugging Face's own hosts (never across a
+/// redirect).
+#[derive(Clone)]
+pub struct Client {
+    agent: Agent,
+    token: Token,
+}
+
+impl Client {
+    /// A client whose requests wait `phase` seconds at most for each step to their answer and `stall` seconds for each read after it.
+    pub fn new(phase: f64, stall: f64) -> Self {
+        let phase = Some(seconds(phase));
+        let agent = Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_resolve(phase)
+            .timeout_connect(phase)
+            .timeout_send_request(phase)
+            .timeout_recv_response(phase)
+            .timeout_per_read(Some(seconds(stall)))
+            .tls_config(strata_net::tls())
+            .build()
+            .into();
+        Self {
+            agent,
+            token: Token::from_env(),
+        }
+    }
+
+    /// A client with the waits of the network rule's `times`: its longest try for each phase, its stall for each read.
+    pub fn timed(times: &Times) -> Self {
+        Self::new(times.longest(), times.stall)
     }
 
     /// A GET of `url` for the byte range `range` ("bytes=0-").
@@ -190,8 +209,8 @@ impl Client {
             .get(url)
             .header("User-Agent", "strata-setup")
             .header("Range", range);
-        if let Some(token) = self.token_for(url) {
-            request = request.header("Authorization", format!("Bearer {token}"));
+        if let Some(auth) = self.token.header(url) {
+            request = request.header("Authorization", auth);
         }
         let response = request.call().map_err(request_trouble)?;
         let status = response.status().as_u16();
@@ -323,8 +342,7 @@ mod tests {
 
     #[test]
     fn hugging_face_hosts_get_the_token() {
-        let client = Client {
-            agent: Agent::new_with_defaults(),
+        let token = Token {
             token: Some("t".to_owned()),
             endpoint: Some("hub.example".to_owned()),
         };
@@ -335,15 +353,16 @@ mod tests {
             "https://HF.co/x",
             "http://hub.example:8080/x",
         ] {
-            assert_eq!(client.token_for(url), Some("t"), "{url}");
+            assert_eq!(token.header(url).as_deref(), Some("Bearer t"), "{url}");
         }
         for url in [
             "https://example.com/x",
             "https://nothuggingface.co/x",
             "file:///huggingface.co",
         ] {
-            assert_eq!(client.token_for(url), None, "{url}");
+            assert_eq!(token.header(url), None, "{url}");
         }
+        assert_eq!(Token::default().header("https://huggingface.co/x"), None);
     }
 
     #[test]

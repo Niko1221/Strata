@@ -368,18 +368,6 @@ class UpdateTransfer(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="dlint"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
 
-    def test_resume_check(self):
-        class R:
-            def __init__(self, status, cr):
-                self.status = status
-                self.headers = {"Content-Range": cr} if cr else {}
-
-        self.assertTrue(transfer._resumes_at(R(206, "bytes 100-999/1000"), 100, 1000))
-        self.assertFalse(transfer._resumes_at(R(206, "bytes 0-999/1000"), 100, 1000))
-        self.assertFalse(transfer._resumes_at(R(206, "bytes 100-999/2000"), 100, 1000))
-        self.assertFalse(transfer._resumes_at(R(206, ""), 100, 1000))
-        self.assertFalse(transfer._resumes_at(R(200, "bytes 100-999/1000"), 100, 1000))
-
     def test_a_206_from_the_wrong_offset_restarts_the_file(self):
         data = DATA[:200000]
         beh = Behavior(lambda n, s, e: {"cr": f"bytes {s + 9}-{e}/{len(data)}", "body": (s + 9, e)} if s > 0 else {}, data=data)

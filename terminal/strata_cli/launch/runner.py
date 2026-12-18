@@ -97,7 +97,7 @@ def missing_file(failure: str) -> bool:
 
 def capital(text: str) -> str:
     """A reason that was written to stand alone ("the update feed could not be read: ...") starts the sentence it is joined to with a capital.
-    A host name stays as it is written ("github.com did not answer ...", strata_control/netpolicy.py)."""
+    A host name stays as it is written ("github.com did not answer ...", strata_control/fetch.py)."""
     first = text.split(" ", 1)[0]
     if "." in first.strip(".") and re.fullmatch(r"[a-z0-9.-]+", first.rstrip(".")):
         return text
@@ -1498,7 +1498,7 @@ class Runner:
         said: list[str] = []
         exe = shape_engine.ensure(shape, source, components=root, emit=lambda m: (said.append(m), self.emit("engine", m, 0)), title=title,
                                   progress=lambda pct: self.emit("engine", f"Downloading the engine for {name}… {pct}%", float(pct)),     # the bar moves with the download (it stayed at 0%)
-                                  automatic=True)     # with an engine installed, a check nobody asked for (netpolicy rule 4b)
+                                  automatic=True)     # with an engine installed, a check nobody asked for (the note of refused hosts)
         if exe is None:
             self.no_engine(said[-1] if said else shape_engine.WORDS["fetch_failed"].format(model=name, why="nothing was fetched"))
             return
@@ -2147,7 +2147,7 @@ class Runner:
             said = (label, phase) if label else None
             if reader_order.stale(phase, dl):
                 continue                                     # the reader was downloaded and its check was shown: the same figure again as "Downloading the picture reader" is not news
-            if phase == "waiting":                           # setup is waiting for a server to answer: say which one (netpolicy's line)
+            if phase == "waiting":                           # setup is waiting for a server to answer: say which one (the network rule's line)
                 self.emit("model", label, None, step=prog.get("step"))
             elif phase == "pictures" and dl and not is_reader_file(dl.get("file")):
                 # 0217 item 18: the figures are the MODEL's last download line ("75.8 of 75.8 GB", 99 %), not the picture reader's (0.9 GB): say what is fetched, with its own size
@@ -3859,8 +3859,8 @@ class Runner:
     def note_setup_lines(self, lines: list[str]) -> None:
         """Remember that setup could not fetch the draft layer because this computer is offline: strata-prepare mtp-fetch's own line (the network rule's
         "offline" words), after which setup goes on without the layer (setup.fetch_mtp, mtp-fetch exit 5)."""
-        from strata_control import netpolicy
-        tail = netpolicy.WORDS["offline"].split("{host}", 1)[1].format(what="the draft layer")
+        from strata_control import fetch
+        tail = fetch.WORDS["offline"].split("{host}", 1)[1].format(what="the draft layer")
         if any(tail in str(line) for line in lines or []):
             self._mtp_offline = True
 

@@ -28,7 +28,8 @@ import logging
 import re
 from dataclasses import dataclass, field
 
-from strata_control import netpolicy, shape_engine, signing, transfer
+from strata_control import shape_engine, signing, transfer
+from strata_control.fetch import WORDS as NET_WORDS
 from strata_control.targets import BACKEND_MATRIX, host_platform
 
 SCHEMA_VERSION = 1
@@ -56,7 +57,7 @@ class FeedError(RuntimeError):
 
 
 class FeedUnreachable(FeedError):
-    """The feed's host did not answer, or this computer is offline (strata_control/netpolicy.py's words): a check that runs by itself stays silent."""
+    """The feed's host did not answer, or this computer is offline (the network rule's words, strata_control/fetch.py): a check that runs by itself stays silent."""
 
 
 class FeedDowngrade(FeedError):
@@ -692,7 +693,7 @@ def feed_name(platform: str | None = None) -> str:
 
 def fetch(source: str, trusted: dict[str, bytes], *, timeout: float = 30, say=None, automatic: bool = False, **guards) -> Feed:
     """Read the feed and its signature from `source` (an https URL, a loopback http URL, a file URL or a folder/file path).  `automatic`: a read
-    nobody asked for by name (strata_control/netpolicy.py rule 4b: a host that refused within the last hours is not asked again)."""
+    nobody asked for by name (the network rule of strata_control/fetch.py: a host that refused within the last hours is not asked again)."""
     if not trusted:
         raise FeedError("this build trusts no update key (update_keys.json is empty and STRATA_UPDATE_TRUSTED_KEYS is not set), "
                         "so no update can be verified; nothing was downloaded")
@@ -711,7 +712,7 @@ def fetch(source: str, trusted: dict[str, bytes], *, timeout: float = 30, say=No
     except transfer.Unreachable as exc:
         f = exc.failure                                  # the network rule (W7 and its two companions): the host, and that nothing installed is lost
         key = {"offline": "update_offline", "again": "update_again"}.get(f.kind, "update_no_answer")
-        raise FeedUnreachable(netpolicy.WORDS[key].format(host=f.host, seconds=max(1, int(round(f.seconds)))), 6) from None
+        raise FeedUnreachable(NET_WORDS[key].format(host=f.host, seconds=max(1, int(round(f.seconds)))), 6) from None
     except transfer.TransferError as exc:
         raise FeedError(f"the update feed could not be read: {exc}", 6) from None
     guards.setdefault("server_now", transfer.server_date())

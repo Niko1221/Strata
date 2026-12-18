@@ -65,6 +65,13 @@ class Refused(Guarded):
                     s.connect((host, 80))
         self.assertEqual(len(guard._reached), 6)
 
+    @unittest.skipUnless(os.environ.get("ALL_PROXY", "").startswith("http://127.0.0.1:"), "the guard's proxy for child processes is off in this run")
+    def test_a_request_of_a_child_program_reaches_the_guard_not_the_network(self):
+        from strata_control import fetch
+        with self.assertRaises(OSError):
+            fetch.request("https://huggingface.co/strata-guard-test", tries=(5.0,), check_memory=False)
+        self.assertEqual(guard._reached, ["huggingface.co:443 [a child process]"])
+
     def test_a_real_host_name_is_refused(self):
         for host in ("github.com", "huggingface.co", "example.com", "strata-feed.invalid"):
             with self.assertRaises(socket.gaierror, msg=host):

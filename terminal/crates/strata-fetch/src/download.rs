@@ -1,4 +1,4 @@
-use std::fs::{self, File};
+use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -6,20 +6,23 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use strata_helper::{Refusal, Stop, reason};
+use strata_net::rule::{Failure, Times, seconds};
 
 use crate::IO_ERROR;
 use crate::engine::{Engine, Source, State, lock, probe};
-use crate::net::{Client, Trouble, content_range, net, status_trouble};
-use crate::pieces::{beside, claim, hold, load, save, single_ready, write_at};
-use crate::tuning::{Job, Tuning, seconds};
+use crate::net::{Client, Trouble, content_range};
+use crate::pieces::{beside, claim, hold, load, save};
+use crate::tuning::{Job, Tuning};
 
 /// What a download tells as it goes.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     /// The bytes on disk so far.
     Have(u64),
-    /// A round, or one stream, failed: why. It is tried again after the tuning's wait.
+    /// A round, or one stream, failed: why. It is tried again after a wait.
     Retrying(String),
+    /// A server has not answered yet: the line that names it.
+    Waiting(String),
 }
 
 /// How a download ended.
@@ -31,28 +34,39 @@ pub enum Outcome {
     NoRanges,
     /// The file on the server changed while it came: the `.part` and its records are deleted.
     Changed,
-    /// The `.part` cannot be written: why.
-    Disk(String),
-    /// No new byte came for the tuning's `give_up` seconds.
-    Stalled,
-    /// The rounds, or one stream's tries, ran out without a new byte.
+    /// The `.part` cannot be written: why, and `full`, `quota` or `read_only` when the drive has no room for it.
+    Disk(String, Option<&'static str>),
+    /// No new byte came for the rule's `give_up` seconds: those.
+    Stalled(f64),
+    /// The rounds ran out without a new byte, or a stream's answer ended with none.
     Incomplete,
     /// The pace stayed under the switch floor: bytes a second; the finished pieces are kept for another source.
     TooSlow(f64),
+    /// The server of a stream's first request could not be reached.
+    Unreachable(Failure),
+    /// The server answered a stream with this HTTP error (a 416 to a resumed one empties the `.part`).
+    Status(u16),
+    /// The server's certificate was refused.
+    Certificate,
+    /// The server sent more bytes than the file has.
+    Oversized,
+    /// The file a stream copies cannot be opened: why.
+    Unopenable(String),
 }
 
 /// How a download ended and the bytes on disk then.
 pub type Ended = (Outcome, u64);
 
 /// No new byte for `give_up` seconds, across every try, ends a download.
-struct StallClock {
+pub struct StallClock {
     have: Option<u64>,
     since: Instant,
     give_up: Duration,
 }
 
 impl StallClock {
-    fn new(give_up: f64) -> Self {
+    /// A clock that ends a download after `give_up` seconds without a new byte.
+    pub fn new(give_up: f64) -> Self {
         Self {
             have: None,
             since: Instant::now(),
@@ -61,7 +75,7 @@ impl StallClock {
     }
 
     /// Notes the bytes so far; whether they are more than before.
-    fn progress(&mut self, have: u64) -> bool {
+    pub fn progress(&mut self, have: u64) -> bool {
         let more = self.have.is_none_or(|before| have > before);
         if more {
             self.have = Some(have);
@@ -70,7 +84,8 @@ impl StallClock {
         more
     }
 
-    fn expired(&self) -> bool {
+    /// No new byte came for its time.
+    pub fn expired(&self) -> bool {
         self.since.elapsed() >= self.give_up
     }
 }
@@ -83,7 +98,7 @@ fn unwritable(path: &Path, error: &std::io::Error) -> Refusal {
 }
 
 /// Waits `time`, or less once `stopped` says so; whether it did.
-fn pause(time: f64, stopped: &impl Fn() -> bool) -> bool {
+pub fn pause(time: f64, stopped: &impl Fn() -> bool) -> bool {
     let until = Instant::now() + seconds(time);
     while !stopped() {
         let now = Instant::now();
@@ -130,8 +145,8 @@ impl Pace {
 }
 
 /// Fills the job's `.part` over its ranged connections, with the finished pieces in `<part>.chunks` so a stopped download
-/// continues. Rounds go on while bytes keep coming: the tuning's `rounds` in a row without a new byte, or `give_up` seconds without
-/// one, end it. With `switch_below`, a pace under it over the tuning's window ends the download for a faster source. It stops
+/// continues. Rounds go on while bytes keep coming: the tuning's `rounds` in a row without a new byte, or the rule's `give_up` seconds
+/// without one, end it. With `switch_below`, a pace under it over the tuning's window ends the download for a faster source. It stops
 /// cleanly (the finished pieces kept) once `stopped` says so.
 pub fn parallel(
     job: &Job,
@@ -140,7 +155,7 @@ pub fn parallel(
 ) -> Result<Ended, Refusal> {
     let tuning = &job.tuning;
     let (part, total) = (job.path.as_path(), job.total);
-    let client = Client::new(tuning);
+    let client = Client::timed(&job.times);
     let source = Source::new(&job.url, total);
     if !probe(|| source.resolve(&client, None), &tuning.probe_waits) {
         return Ok((Outcome::NoRanges, 0));
@@ -160,7 +175,7 @@ pub fn parallel(
     let state = State::new(total, tuning.chunk, job.connections, done);
     let engine = Arc::new(Engine::new(client, source, tuning.clone(), file, state));
     let save_now = || save(engine.file(), part, total, tuning.chunk, &engine.done());
-    let mut clock = StallClock::new(tuning.give_up);
+    let mut clock = StallClock::new(job.times.give_up);
     let mut idle_rounds = 0;
     let mut last_save = Instant::now();
     while !engine.complete() {
@@ -228,7 +243,7 @@ pub fn parallel(
             }
             return Ok((Outcome::Changed, have));
         }
-        Some(Trouble::Disk(words)) => Outcome::Disk(words),
+        Some(Trouble::Disk(words)) => Outcome::Disk(words, None),
         Some(Trouble::NoRange(_)) => Outcome::NoRanges,
         _ if engine.complete() => {
             let _ = engine.file().set_len(total);
@@ -236,118 +251,11 @@ pub fn parallel(
             let _ = fs::remove_file(beside(part, ".chunks"));
             return Ok((Outcome::Done, have));
         }
-        _ if clock.expired() => Outcome::Stalled,
+        _ if clock.expired() => Outcome::Stalled(job.times.give_up),
         _ => Outcome::Incomplete,
     };
     save_now();
     Ok((outcome, have))
-}
-
-/// Fills the job's `.part` in one stream, resumed with a Range from its size (the way every download worked before the pieces):
-/// a resumed answer is used only when it is a 206 that starts at the byte asked for, anything else starts the file over. Tried
-/// again while bytes keep coming: the tuning's `idle_tries` tries in a row without a new byte, or `give_up` seconds without one,
-/// end it. The job's total 0: the length is not known.
-pub fn single(
-    job: &Job,
-    stopped: impl Fn() -> bool,
-    mut event: impl FnMut(Event),
-) -> Result<Ended, Refusal> {
-    let tuning = &job.tuning;
-    let (part, total) = (job.path.as_path(), job.total);
-    let file = hold(part).map_err(|error| unwritable(part, &error))?;
-    claim(&file, part, &job.url, None, &job.mirrors);
-    single_ready(&file, part, tuning.chunk);
-    let client = Client::new(tuning);
-    let mut clock = StallClock::new(tuning.give_up);
-    let mut idle = 0;
-    loop {
-        let have = file.metadata().map(|meta| meta.len()).unwrap_or(0);
-        idle = if clock.progress(have) { 0 } else { idle + 1 };
-        if clock.expired() {
-            return Ok((Outcome::Stalled, have));
-        }
-        if idle >= tuning.idle_tries {
-            return Ok((Outcome::Incomplete, have));
-        }
-        if total > 0 && have >= total {
-            return Ok((Outcome::Done, have));
-        }
-        match stream(&client, &job.url, &file, have, total, &stopped, &mut event) {
-            Ok(have) if total == 0 || have >= total => return Ok((Outcome::Done, have)),
-            Ok(_) => {}
-            Err(None) => return Err(Stop::refusal()),
-            Err(Some(trouble)) => {
-                if total > 0 && file.metadata().is_ok_and(|meta| meta.len() > total) {
-                    let _ = file.set_len(0);
-                }
-                event(Event::Retrying(trouble.to_string()));
-                if pause(tuning.round_wait, &stopped) {
-                    return Err(Stop::refusal());
-                }
-            }
-        }
-    }
-}
-
-/// One request of a stream from byte `have`; the bytes on disk at its end. Err(None): stopped.
-fn stream(
-    client: &Client,
-    url: &str,
-    file: &File,
-    mut have: u64,
-    total: u64,
-    stopped: &impl Fn() -> bool,
-    event: &mut impl FnMut(Event),
-) -> Result<u64, Option<Trouble>> {
-    let disk = |error: std::io::Error| Some(Trouble::Disk(reason(&error)));
-    let mut answer = client.get(url, &format!("bytes={have}-"))?;
-    if let Some(trouble) = status_trouble(&answer) {
-        return Err(Some(trouble));
-    }
-    if have > 0 {
-        let resumed = answer.status == 206
-            && content_range(answer.header("Content-Range").unwrap_or(""))
-                .is_some_and(|(first, _, size)| first == have && (total == 0 || size == total));
-        if !resumed {
-            if answer.status != 200 {
-                file.set_len(0).map_err(disk)?;
-                return Err(Some(net(format!(
-                    "the server answered another range than bytes {have}- (HTTP {})",
-                    answer.status
-                ))));
-            }
-            have = 0;
-        }
-    } else if !matches!(answer.status, 200 | 206) {
-        return Err(Some(net(format!("HTTP {}", answer.status))));
-    }
-    if have == 0 {
-        file.set_len(0).map_err(disk)?;
-    }
-    let mut buffer = vec![0; 8 << 20];
-    let mut told = Instant::now();
-    loop {
-        if stopped() {
-            let _ = file.sync_all();
-            return Err(None);
-        }
-        let count = answer.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        if total > 0 && have + count as u64 > total {
-            return Err(Some(net("the server sent more bytes than the file has")));
-        }
-        write_at(file, have, &buffer[..count]).map_err(disk)?;
-        have += count as u64;
-        if told.elapsed() >= Duration::from_millis(250) {
-            told = Instant::now();
-            event(Event::Have(have));
-        }
-    }
-    event(Event::Have(have));
-    file.sync_all().map_err(disk)?;
-    Ok(have)
 }
 
 /// How a repair ended.
@@ -372,7 +280,7 @@ pub fn repair(
     if total == 0 || fs::metadata(path).map(|meta| meta.len()).ok() != Some(total) {
         return Ok(Repair::Unavailable);
     }
-    let client = Client::new(&job.tuning);
+    let client = Client::timed(&job.times);
     let source = Source::new(&job.url, total);
     if source.resolve(&client, None).is_err() {
         return Ok(Repair::Unavailable);
@@ -429,8 +337,8 @@ pub fn repair(
 
 /// The file's length from a one-byte ranged GET (`Content-Range: bytes 0-0/N`), for a server whose HEAD gives none; 0 when it
 /// does not say.
-pub fn range_total(url: &str, tuning: &Tuning) -> u64 {
-    let Ok(answer) = Client::new(tuning).get(url, "bytes=0-0") else {
+pub fn range_total(url: &str, times: &Times) -> u64 {
+    let Ok(answer) = Client::timed(times).get(url, "bytes=0-0") else {
         return 0;
     };
     match content_range(answer.header("Content-Range").unwrap_or("")) {

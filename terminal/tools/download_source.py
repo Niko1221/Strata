@@ -18,17 +18,14 @@ boxes, see phaseA-tests/notes-ms0231.md): Hugging Face is the fastest almost eve
 Where it is kept: ``download-source.json`` beside the user's settings.json (setup.source_home(): the app's data folder, or %APPDATA%/Strata, ~/.config/strata; never the Control folder, which an update replaces) (``{"download_source": "auto"}``); the app's settings screen and
 ``setup.py --set-source`` write it.  Order of precedence: ``--source`` / ``STRATA_SOURCE`` of this run, then the saved setting, then ``auto``.
 
-Nothing here touches the network by itself except ``measure``, which is given the opener (setup's ``_urlopen``: the acquisition rule applies).
+Nothing here touches the network: setup measures the hosts (setup.measure_source, strata-fetch's speed test, under the acquisition rule) with the
+PROBE_* and WARM_BYTES figures below.
 """
 from __future__ import annotations
 
 import json
 import os
-import threading
-import time
-import urllib.request
 from pathlib import Path
-from typing import Callable
 
 CHOICES = ("auto", "huggingface", "modelscope")
 FILE_NAME = "download-source.json"
@@ -88,62 +85,6 @@ def effective(asked: str | None, home: "str | os.PathLike[str] | None") -> tuple
     if kept:
         return kept, "the Download source setting"
     return "auto", "the default"
-
-
-def measure(url: str, size: int | None, opener: Callable, *, conns: int = PROBE_CONNS, per: int = PROBE_BYTES, cap: float = PROBE_CAP_S,
-            clock: Callable[[], float] = time.monotonic, timeout: float = 12.0, warm: int = WARM_BYTES) -> float | None:
-    """Bytes per second the source gives for `url`: `conns` ranges of `per` bytes read side by side from places spread over the file (not its
-    start: that is what everybody reads and what a CDN has warm), stopped after `cap` seconds.  None when nothing came (no answer, an error,
-    no ranges).  `opener(request, timeout=...)` is setup's ``_urlopen``."""
-    warm = max(0, min(warm, per // 4))                    # (a short range keeps most of its bytes for the timing)
-    span = size if size and size > per * conns * 2 else None
-    offsets = [(span - per) * (i + 1) // (conns + 1) for i in range(conns)] if span else [(256 << 20) * (i + 1) for i in range(conns)]
-    got = [0] * conns
-    first = [None] * conns                                # (time, bytes) of the first block of each connection: the wait for it is the host's latency, not its speed
-    last = [None] * conns                                 # (time, bytes) of the latest block
-    stop = threading.Event()
-    t0 = clock()
-
-    def one(i: int):
-        req = urllib.request.Request(url, headers={"User-Agent": "strata-setup", "Range": f"bytes={offsets[i]}-{offsets[i] + per - 1}"})
-        try:
-            with opener(req, timeout=timeout) as r:
-                if getattr(r, "status", 206) != 206:
-                    return                                # no range support: nothing to learn about speed from this answer
-                while not stop.is_set():
-                    block = r.read(256 << 10)
-                    if not block:
-                        return
-                    got[i] += len(block)
-                    now = clock()
-                    if first[i] is None and got[i] >= warm:      # the pace is timed from here: the first `warm` bytes (slow start, the redirect, a cold range) are not counted
-                        first[i] = (now, got[i])
-                    last[i] = (now, got[i])
-        except Exception:                                 # noqa: BLE001 - a source that fails is a source that did not answer
-            return
-
-    threads = [threading.Thread(target=one, args=(i,), daemon=True) for i in range(conns)]
-    for t in threads:
-        t.start()
-    while any(t.is_alive() for t in threads) and clock() - t0 < cap:
-        time.sleep(0.02)
-    stop.set()
-    elapsed = max(clock() - t0, 1e-3)
-    total = sum(got)
-    if total <= 0:
-        return None
-    # The pace each connection kept once its first block was there (a TLS handshake and a cold range's first byte cost 0.1-3 s on a host that then
-    # runs at 100 MB/s: counting them would rate a fast host by its latency), added up over the connections.  A connection too short to time
-    # counts as its bytes over the whole measurement.
-    rate = 0.0
-    for i in range(conns):
-        if got[i] <= 0:
-            continue
-        if first[i] and last[i] and last[i][0] - first[i][0] >= 0.03 and last[i][1] > first[i][1]:
-            rate += (last[i][1] - first[i][1]) / (last[i][0] - first[i][0])
-        else:
-            rate += got[i] / elapsed
-    return rate
 
 
 def choose(hf_rate: float | None, ms_rate: float | None) -> tuple[str, str]:

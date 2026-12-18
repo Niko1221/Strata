@@ -15,6 +15,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import setup  # noqa: E402
+from test_setup_download import answered_here  # noqa: E402
 
 LISTINGS = json.loads((ROOT / "tools" / "test_setup_rocm_indexes.json").read_text(encoding="utf-8"))["indexes"]
 
@@ -80,27 +81,25 @@ class RocmPick(unittest.TestCase):
 
     def test_unreadable_index_keeps_the_preferred_version(self):
         self.assertEqual(setup.rocm_pick([], "7.10.0a20251120"), ("7.10.0a20251120", None))
-        with mock.patch.object(setup.netpolicy, "urlopen", side_effect=OSError("offline")):
+        with mock.patch.object(setup, "_request", side_effect=OSError("offline")):
             self.assertEqual(setup.rocm_wanted(setup.ROCM_INDEXES["gfx1030"]), ("7.13.0a20260515", None))
 
     def test_the_index_page_is_read_from_the_rocm_folder(self):
         seen = []
 
         class Resp:
-            def __enter__(self): return self
-            def __exit__(self, *a): return False
-            def read(self): return page("gfx103X-all").encode()
+            def read(self, *a): return page("gfx103X-all").encode()
 
         def fake(req, timeout=0):
             seen.append(req.full_url)
             return Resp()
-        with mock.patch.object(setup.netpolicy, "urlopen", fake):
+        with answered_here(fake):
             self.assertEqual(setup.rocm_wanted(setup.ROCM_INDEXES["gfx1030"])[0], "7.13.0a20260515")
         self.assertEqual(seen, ["https://rocm.nightlies.amd.com/v2/gfx103X-all/rocm/"])
 
     def test_the_override_is_exact_and_not_looked_up(self):
         with mock.patch.object(setup, "ROCM_VERSION_OVERRIDE", "7.12.0a20260311"), \
-                mock.patch.object(setup.netpolicy, "urlopen", side_effect=AssertionError("no lookup")):
+                mock.patch.object(setup, "_request", side_effect=AssertionError("no lookup")):
             self.assertEqual(setup.rocm_wanted(setup.ROCM_INDEXES["gfx1030"]), ("7.12.0a20260311", None))
         with mock.patch.object(setup, "ROCM_VERSION_OVERRIDE", "7.10.0a20251120"):      # forced, but still warned about
             version, note = setup.rocm_wanted(setup.ROCM_INDEXES["gfx1151"])

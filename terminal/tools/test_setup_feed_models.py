@@ -333,7 +333,7 @@ class PinVerifyAndBad(Base):
     def test_download_takes_back_a_bad_file_that_matches_the_pin_without_the_network(self):
         bad = self.dst.with_name("Q4-model.gguf.bad")
         bad.write_bytes(CONTENT["Q4-model.gguf"])
-        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(self.setup, "_urlopen", side_effect=AssertionError("network")):
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(self.setup, "_request", side_effect=AssertionError("network")):
             self.setup.download(self.url, self.dst)
         self.assertEqual(self.dst.read_bytes(), CONTENT["Q4-model.gguf"])
         self.assertFalse(bad.exists())
@@ -341,7 +341,7 @@ class PinVerifyAndBad(Base):
     def test_download_does_not_take_back_a_bad_file_of_the_wrong_size_or_bytes(self):
         bad = self.dst.with_name("Q4-model.gguf.bad")
         bad.write_bytes(b"x" * len(CONTENT["Q4-model.gguf"]))                      # the pinned size, other bytes
-        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(self.setup, "_urlopen", side_effect=RuntimeError("network")), \
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(self.setup, "_request", side_effect=RuntimeError("network")), \
                 mock.patch.object(self.setup, "acquisition") as acquisition:
             acquisition.require.side_effect = RuntimeError("stopped before the network")
             with self.assertRaises(RuntimeError):

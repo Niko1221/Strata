@@ -11,7 +11,7 @@ import time
 import unittest
 from pathlib import Path
 
-from tests.terminal.test_netpolicy import BlackHole, Server, ok_body, refused_port, trickle
+from tests.terminal.test_net_rule import BlackHole, Server, ok_body, refused_port, trickle
 
 ROOT = Path(__file__).resolve().parents[2]
 SH = ROOT.parent / "tools" / "packaging" / "install.sh"

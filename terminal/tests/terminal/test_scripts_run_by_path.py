@@ -34,6 +34,7 @@ class ScriptsRunByPath(unittest.TestCase):
     def test_each_script_gets_past_its_imports_from_a_foreign_folder(self):
         env = {k: v for k, v in os.environ.items() if k.upper() not in ("PYTHONPATH", "PYTHONHOME")}
         env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["STRATA_FEED_MODELS"] = "0"                 # setup_mac.py reads the signed feed's model list before it parses --help: not in a test
         for rel, needs_zero in SCRIPTS:
             with self.subTest(script=rel), tempfile.TemporaryDirectory() as d:
                 path = REPO / rel

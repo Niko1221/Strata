@@ -240,8 +240,8 @@ fn start_over(file: &File, part: &Path) {
 }
 
 /// Before one stream continues a `.part`: only the unbroken run from the start of the file is kept (what a parallel download left
-/// may have gaps behind it), and the list goes.
-pub fn single_ready(file: &File, part: &Path, chunk: u64) {
+/// may have gaps behind it), by the pieces its list names, and the list goes.
+pub fn single_ready(file: &File, part: &Path) {
     let side = beside(part, ".chunks");
     if !side.is_file() {
         return;
@@ -251,6 +251,7 @@ pub fn single_ready(file: &File, part: &Path, chunk: u64) {
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         .and_then(|value| {
             let total = value.get("total")?.as_u64()?;
+            let chunk = value.get("chunk")?.as_u64().filter(|chunk| *chunk > 0)?;
             let mut done = BTreeSet::new();
             for span in value.get("done")?.as_array()? {
                 let [first, end] = span.as_array()?.as_slice() else {
@@ -258,7 +259,7 @@ pub fn single_ready(file: &File, part: &Path, chunk: u64) {
                 };
                 done.extend(first.as_u64()?..end.as_u64()?);
             }
-            (value.get("chunk")? == chunk).then(|| prefix(&done, total, chunk))
+            Some(prefix(&done, total, chunk))
         })
         .unwrap_or(0);
     let size = file.metadata().map(|meta| meta.len()).unwrap_or(0);
@@ -356,8 +357,15 @@ mod tests {
             r#"{"v": 1, "total": 2700, "chunk": 64, "done": [[0, 8], [9, 20]]}"#,
         )
         .unwrap();
-        single_ready(&file, &part, CHUNK);
+        single_ready(&file, &part);
         assert_eq!(file.metadata().unwrap().len(), 8 * 64);
         assert!(!beside(&part, ".chunks").exists());
+        fs::write(
+            beside(&part, ".chunks"),
+            r#"{"v": 1, "total": 2700, "chunk": 0, "done": [[0, 8]]}"#,
+        )
+        .unwrap();
+        single_ready(&file, &part);
+        assert_eq!(file.metadata().unwrap().len(), 0);
     }
 }

@@ -10,9 +10,9 @@
   "..."}}``.
 * **Bounded.** A wall-clock timeout (the child is killed), at most ``MAX_OUTPUT`` bytes of output, a strict JSON parser (duplicate keys,
   NaN / Infinity and trailing data are refused), then the caller's schema check of ``result``.
-* **Long commands** (a download, the SHA-256 of tens of GB) run through ``stream``: no time limit; before the answer they send events, one
-  line ``{"protocol": 1, "event": {...}}`` each (at most ``MAX_LINE`` bytes); their input stays open, and closing it asks them to stop:
-  they end cleanly and answer the refusal ``STOPPED``.
+* **Long commands** (a download, the SHA-256 of tens of GB) run through ``stream``: no time limit; before the answer (at most
+  ``MAX_OUTPUT`` bytes) they send events, one line ``{"protocol": 1, "event": {...}}`` each (at most ``MAX_LINE`` bytes); their input
+  stays open, and closing it asks them to stop: they end cleanly and answer the refusal ``STOPPED``.
 """
 
 from __future__ import annotations
@@ -149,15 +149,15 @@ def stream(name: str, command: str, args: list[str], *, validate: Callable[[obje
     try:
         while True:
             try:
-                line = proc.stdout.readline(MAX_LINE + 1)
+                line = proc.stdout.readline(MAX_OUTPUT + 1)
                 if not line:
                     break
-                value = parse(line.decode("utf-8")) if len(line) <= MAX_LINE and answer is None else None
-                if value is None:
+                if len(line) > MAX_OUTPUT or answer is not None:
                     raise ValueError("too long, or more after the answer")
+                value = parse(line.decode("utf-8"))
                 if set(value) == {"protocol", "event"} and value["protocol"] == PROTOCOL:
-                    if not validate_event(value["event"]):
-                        raise ValueError("not one of its events")
+                    if len(line) > MAX_LINE or not validate_event(value["event"]):
+                        raise ValueError("too long, or not one of its events")
                     on_event(value["event"])
                     if stop is not None and not proc.stdin.closed and stop():
                         proc.stdin.close()

@@ -349,10 +349,7 @@ class Fetch(unittest.TestCase):
         self.assertEqual([(x["kind"], x["base"]) for x in s], [("http-parts", "https://huggingface.co/strata-engine/Ling-3.2-Air-Strata/resolve/main")])
         urls = ling32_family.urls_for(ling32_family.MODEL_FILE, s[0])
         self.assertEqual([u.rsplit("/", 1)[-1] for u in urls], [ling32_family.MODEL_FILE + ".part-aa", ling32_family.MODEL_FILE + ".part-ab"])
-        from strata_control import transfer
-        env = {"HF_TOKEN": "hf_testtoken"}
-        self.assertEqual(transfer.hf_auth_headers(urls[0], env), {"Authorization": "Bearer hf_testtoken"})            # the private repo, token from the environment only
-        self.assertEqual(transfer.hf_auth_headers("https://b34733d1.r2.cloudflarestorage.com/strata-models/x?X-Amz-Signature=1", env), {})
+        self.assertTrue(urls[0].startswith("https://huggingface.co/"))          # the private repo: strata-fetch sends the token there only (tests/terminal/test_net_rule.py)
         self.assertEqual(ling32_family.sources(env={ling32_family.SOURCE_ENV: "parts+ftp://nope"}, shipped=Path("nowhere.json")), [])
 
     def test_a_link_that_refuses_head_with_403_downloads_with_a_ranged_get(self):

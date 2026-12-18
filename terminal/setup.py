@@ -48,7 +48,6 @@ import ctypes
 import glob
 import hashlib
 import types
-import http.client
 import json
 import math
 import os
@@ -61,16 +60,11 @@ import sys
 import textwrap
 import threading
 import time
-import urllib.error
-import urllib.request
 import zipfile
 from pathlib import Path
 
 from strata_control import acquisition
 from strata_control import tls
-from strata_control import netpolicy
-
-tls.install()      # #3722: HTTPS checks the server against the operating system's certificates (what Chrome and curl.exe do)
 from strata_control import atomic
 from strata_control import prepared_files
 from strata_control import drafter_source
@@ -195,10 +189,9 @@ def ms_endpoint() -> str:
 def reachable(url: str, timeout: float = 5.0) -> bool:
     """Whether `url` answers a HEAD request with success (2xx, after redirects) within `timeout` seconds."""
     try:
-        _urlopen(urllib.request.Request(url, method="HEAD", headers={"User-Agent": "strata-setup"}),
-                               timeout=timeout).close()
+        _request(url, head=True, tries=(timeout,))
         return True
-    except OSError:                                    # HTTPError too: an error page is not the file
+    except OSError:                                    # an HTTP error too: an error page is not the file
         return False
 
 
@@ -208,7 +201,7 @@ def ms_answers(url: str, timeout: float = 12.0, sleep=time.sleep) -> bool:
     install. Each ask is bounded by `timeout`, so a host that really is down costs three asks, not a hang."""
     def ranged() -> bool:
         try:
-            _urlopen(urllib.request.Request(url, headers={"User-Agent": "strata-setup", "Range": "bytes=0-0"}), timeout=timeout).close()
+            _request(url, headers=(("Range", "bytes=0-0"),), tries=(timeout,), limit=0)
             return True
         except OSError:
             return False
@@ -282,9 +275,7 @@ def ms_meta(repo: str, path: str):
     if repo not in _ms_files:
         try:
             api = f"{ms_endpoint()}/api/v1/models/{repo}/repo/files?Recursive=true"
-            with _urlopen(urllib.request.Request(api, headers={"User-Agent": "strata-setup"}),
-                                        timeout=60) as r:
-                files = json.loads(r.read())["Data"]["Files"]
+            files = json.loads(_request(api).body)["Data"]["Files"]
             _ms_files[repo] = {f["Path"]: (int(f.get("Size") or 0), (f.get("Sha256") or "").lower()) for f in files}
         except (OSError, ValueError, KeyError, TypeError):
             return None
@@ -1180,41 +1171,24 @@ def ask(question, choices, default, yes, shown=None):
         say(f"  please answer one of: {', '.join(choices)}")
 
 
-def _urlopen(req, timeout=None):
-    """Every network request this file makes itself goes through here: starting and serving never reach the network
-    (strata_control/acquisition.py), only an explicit setup, update or install does.  The downloads are strata-fetch's:
-    `_dl_tuning` checks the same line for them."""
+def _request(url: str, *, head: bool = False, headers: tuple = (), tries: tuple | None = (60.0,), limit: int = fetch.SMALL_LIMIT,
+             say=None) -> fetch.Answer:
+    """Every network request this file makes itself goes through here (strata-fetch, under the network rule of strata_control/fetch.py): starting
+    and serving never reach the network (strata_control/acquisition.py), only an explicit setup, update or install does; the downloads check the
+    same line (`_dl_tuning`).  `tries` None: the rule's own (12 s, then one retry with 30 s, and a host that did not answer is not asked again in this
+    run); else those tries, which never fail at once for a host given up earlier.  Raises fetch.NetFailure, fetch.HttpError, tls.CertificateProblem
+    or another OSError."""
     acquisition.require("a download")
-    try:
-        from strata_control import transfer as _tr
-        url = req.full_url if hasattr(req, "full_url") else str(req)
-        auth = _tr.hf_auth_headers(url)
-        if auth and isinstance(req, urllib.request.Request) and not req.has_header("Authorization"):
-            req.add_unredirected_header("Authorization", auth["Authorization"])
-    except Exception:                                  # noqa: BLE001 - optional HF_TOKEN helper never breaks a public download
-        pass
-    try:
-        # strata_control/netpolicy.py: `timeout` bounds the connection phase (lookup, connect, TLS, the answer's headers); a read after
-        # the answer that gets no byte for netpolicy.STALL_S ends the connection
-        return netpolicy.urlopen(req, timeout=timeout)
-    except urllib.error.URLError as e:
-        if tls.is_certificate_error(e):               # not the raw urlopen text, and never a way to skip the check
-            raise tls.CertificateProblem(tls.host_of(req.full_url if hasattr(req, "full_url") else str(req))) from None
-        raise
+    return fetch.request(url, head=head, headers=(("User-Agent", "strata-setup"), *headers), tries=tries, check_memory=tries is None,
+                         limit=limit, say=say)
 
 
-def _open_net(req, check_memory: bool = True):
-    """One request under the network rule (strata_control/netpolicy.py): 12 s, then one retry with 30 s, a line naming the host after
-    5 s, and a host that did not answer is not asked again in this run. Raises netpolicy.NetFailure, HTTPError or CertificateProblem."""
-    return netpolicy.open_url(_urlopen, req, say=lambda line: say(f"  {line} ..."), check_memory=check_memory)
-
-
-def net_fail(e: "netpolicy.NetFailure", url: str, what=None):
+def net_fail(e: fetch.NetFailure, url: str, what=None):
     """setup's stop for a host that cannot be reached: the plain sentence, the one next step, then the proxy and ModelScope hints."""
     extra = "".join(" " + h[2:3].upper() + h[3:] + "." for h in (proxy_hint(), source_hint(url)) if h)
     if e.detail():
         say(f"  ({e.host}: {e.detail()})")             # the raw reason, for the log
-    fail(e.headline(netpolicy.what_words(what)), e.next_step() + extra)
+    fail(e.headline(fetch.what_words(what)), e.next_step() + extra)
 
 
 def run(cmd, cwd=None, env=None, check=True, quiet=False):
@@ -2631,11 +2605,10 @@ DL_RUN = 32                     # pieces one request asks for (32 x 32 MiB = 1 G
                                 # 3 GiB 50-85, aria2 (one 1 GiB range per connection) 78-101 on the same line.  The piece list stays 32 MiB (resume, repair).
 DL_MIN_PARALLEL = 256 << 20     # smaller files are one stream
 DL_CHUNK_TRIES = 5              # tries per request (1, 2, 4, 8 s apart) before the round is given up and run again
-DL_ROUNDS = 30                  # rounds in a row without a new byte (10 s apart) before the download is given up; and 5 minutes without one (netpolicy)
+DL_ROUNDS = 30                  # rounds in a row without a new byte (10 s apart) before the download is given up; and 5 minutes without one (the network rule)
 DL_BACKOFF = 1.0                # seconds before the second try of a request, doubled each time (tests set 0)
 DL_SAVE_EVERY = 5.0             # seconds between writes of the progress file
-DL_ROUND_WAIT = 10.0            # seconds after a failed round, or a broken stream, before the next try
-DL_IDLE_TRIES = 30              # tries of one stream in a row without a new byte before it is given up
+DL_ROUND_WAIT = 10.0            # seconds after a failed round before the next try
 HEDGE_MIN_WAIT_S = 3.0          # end game: a piece whose connection would still need longer than this (and than twice a healthy connection's time) is read by a second one too
 HEDGE_MAX_EXTRA = 2             # end game: at most this many more connections read the same piece (a new one every HEDGE_MIN_WAIT_S)
 HEDGE_POLL_S = 0.25             # end game: how often an idle connection looks again for a piece worth helping with
@@ -2661,17 +2634,15 @@ DL_PROBE_WAITS = (1.0, 3.0)                     # seconds before the 2nd and the
 
 
 def _dl_tuning() -> dict:
-    """How strata-fetch downloads: the constants above and the network rule, read on every call (a test that scales them down drives
-    the real engine).  Every download asks for it first, so the acquisition line is checked here too: starting and serving never
-    download (strata_control/acquisition.py)."""
+    """How strata-fetch downloads in pieces: the constants above, read on every call (a test that scales them down drives the real engine; the
+    network rule's waits are strata_control/fetch.py's RULE).  Every download asks for it first, so the acquisition line is checked here too:
+    starting and serving never download (strata_control/acquisition.py)."""
     acquisition.require("a download")
     return {"chunk": DL_CHUNK, "run": DL_RUN, "tries": DL_CHUNK_TRIES, "backoff": DL_BACKOFF, "rounds": DL_ROUNDS,
             "round_wait": DL_ROUND_WAIT, "save_every": DL_SAVE_EVERY, "hedge_min_wait": HEDGE_MIN_WAIT_S,
             "hedge_max_extra": HEDGE_MAX_EXTRA, "hedge_poll": HEDGE_POLL_S, "crawl_window": CRAWL_WINDOW_S,
             "crawl_fraction": CRAWL_FRACTION, "crawl_min_median": CRAWL_MIN_MEDIAN_BPS, "switch_after": SWITCH_AFTER_S,
-            "switch_window": SWITCH_WINDOW_S, "switch_min_left": SWITCH_MIN_LEFT, "probe_waits": list(DL_PROBE_WAITS),
-            "connect": netpolicy.RETRY_CONNECT_S, "stall": netpolicy.STALL_S, "give_up": netpolicy.GIVE_UP_S,
-            "idle_tries": DL_IDLE_TRIES}
+            "switch_window": SWITCH_WINDOW_S, "switch_min_left": SWITCH_MIN_LEFT, "probe_waits": list(DL_PROBE_WAITS)}
 
 
 class SourceTooSlow(Exception):
@@ -2778,7 +2749,7 @@ def parallel_download(url: str, part: Path, total: int, label: str, conns: int, 
     if outcome == "disk":
         stop(f"cannot write {part.name}: {ended['reason']}", "free some disk space (or pick another --models-dir) and run it again")
     if outcome == "stalled":
-        stop(*netpolicy.StallClock().words(netpolicy.what_words(label), have, total))
+        stop(*fetch.stalled_words(fetch.what_words(label), ended, total))
     if outcome == "incomplete":
         stop(f"could not finish downloading {name}: {have:,} of {total:,} bytes",
              "check your internet connection and run it again (the download resumes where it stopped)")
@@ -2813,9 +2784,10 @@ def repair_download(url: str, path: Path, total: int, label: str, conns: int):
 
 
 def download_single(url: str, part: Path, total: int, label: str, mirrors: tuple = ()):
-    """One stream with a Range resume from the size of `part` (the way every download worked before parallel pieces), by strata-fetch.
-    A resumed answer is used only when it is a 206 that starts at the byte asked for; anything else starts the file over.  A .part
-    left by a parallel download keeps its unbroken start; one from another address (not one of `mirrors`) starts over."""
+    """One stream with a Range resume from the size of `part`, by strata-fetch under the network rule: a server that does not answer the first
+    request stops setup with the rule's sentence at once, and a broken or stalled connection is resumed while bytes keep coming.  A resumed answer
+    is used only when it is a 206 that starts at the byte asked for; anything else starts the file over.  A .part left by a parallel download keeps
+    its unbroken start; one from another address (not one of `mirrors`) starts over."""
     last = 0.0
 
     def report(have):
@@ -2829,20 +2801,29 @@ def download_single(url: str, part: Path, total: int, label: str, mirrors: tuple
 
     def retrying(why):
         print()
-        warn(_retry_words(why))
-    ended = fetch.single(url, part, total, _dl_tuning(), mirrors=mirrors, progress=report, retrying=retrying)
+        warn(f"download interrupted ({why}); resuming where it stopped ...")
+    ended = fetch.single(url, part, total, user_agent="strata-setup", mirrors=mirrors, progress=report, retrying=retrying,
+                         waiting=lambda line: say(f"  {line} ..."))
     print()
-    if ended["outcome"] == "stalled":
-        fail(*netpolicy.StallClock().words(netpolicy.what_words(label), ended["have"], total))
-    if ended["outcome"] == "incomplete" and not total:
-        fail(f"could not finish downloading {label}: the server stopped sending it",
-             "check your internet connection and run it again (the download resumes where it stopped)")
+    outcome, host = ended["outcome"], url.split("/")[2]
+    if outcome == "unreachable":
+        net_fail(fetch.failure(ended), url, label)
+    if outcome == "certificate":
+        fail(f"cannot download from {host}: its security certificate was not accepted", tls.explain(host))
+    if outcome == "stalled":
+        fail(*fetch.stalled_words(fetch.what_words(label), ended, total))
+    if outcome == "disk":
+        fail(f"cannot write {part.name}: {ended['reason']}", "free some disk space (or pick another --models-dir) and run it again")
+    if outcome != "done":
+        fail(f"could not finish downloading {label}: {fetch.why(ended)}",
+             "check your internet connection and run it again (the download resumes where it stopped)" + proxy_hint() + source_hint(url))
 
 
 def range_total(url: str) -> int:
     """The file's length from a one-byte ranged GET (Content-Range: bytes 0-0/N), for a server whose HEAD gives none
     (ModelScope's: #1915); 0 when it does not say.  With the length known the file comes over several connections."""
-    return fetch.range_total(url, _dl_tuning())
+    acquisition.require("a download")
+    return fetch.range_total(url)
 
 
 def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | None = None, switch_below: float | None = None, min_parallel: int | None = None):
@@ -2884,7 +2865,7 @@ def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | Non
         return
     ms = ms_file(url) if model_source() == "modelscope" else None
     if ms is not None:
-        if ms_answers(ms_url(*ms), timeout=netpolicy.FIRST_CONNECT_S):
+        if ms_answers(ms_url(*ms)):
             url = ms_url(*ms)
         else:
             warn(f"{what or dst.name}: ModelScope does not answer; downloading it from {hf_endpoint()}")
@@ -2897,11 +2878,10 @@ def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | Non
         pin = (int(expect[0]), str(expect[1])) if expect[0] and expect[1] else None
     for _unpinned in range(2):                         # the size: one request under the network rule (no more 5 x 60 s in silence)
         try:
-            req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "strata-setup"})
-            with _open_net(req) as r:
-                total = int(r.headers.get("Content-Length", 0) or 0)
+            answer = _request(url, head=True, tries=None, say=lambda line: say(f"  {line} ..."))
+            total = int(answer.headers.get("Content-Length", 0) or 0)
             break
-        except urllib.error.HTTPError as e:
+        except fetch.HttpError as e:
             if e.code == 404 and hf_unpinned(url) != url:  # the pinned revision is gone from the repository
                 if not allow_unpinned():
                     fail(f"the pinned version of {what or dst.name} is no longer on Hugging Face",
@@ -2917,9 +2897,9 @@ def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | Non
                  "check your internet connection and run it again" + proxy_hint() + source_hint(url))
         except tls.CertificateProblem as e:           # the same answer every time: no retry
             fail(f"cannot download from {url.split('/')[2]}: its security certificate was not accepted", str(e))
-        except netpolicy.NetFailure as e:
+        except fetch.NetFailure as e:
             net_fail(e, url, what)
-        except (OSError, http.client.HTTPException) as e:
+        except OSError as e:
             fail(f"cannot reach {url.split('/')[2]} ({e})",
                  "check your internet connection and run it again" + proxy_hint() + source_hint(url))
     if not total:
@@ -3888,9 +3868,7 @@ def rocm_wanted(index, listing=None):
         preferred = ROCM_FAMILY_PINS.get(rocm_family(index), ROCM_VERSION_DEFAULT)
         if listing is None:
             try:
-                req = urllib.request.Request(index.rstrip("/") + "/rocm/", headers={"User-Agent": "strata-setup"})
-                with _urlopen(req, timeout=30) as r:
-                    listing = r.read().decode("utf-8", "replace")
+                listing = _request(index.rstrip("/") + "/rocm/", tries=(30.0,)).body.decode("utf-8", "replace")
             except (OSError, ValueError):
                 listing = ""
         version, note = rocm_pick(rocm_index_versions(listing), preferred)
@@ -4719,8 +4697,7 @@ def get_prebuilt_hip(url_base, gpu, updating=False) -> Path | None:
         if not base.startswith(("http://", "https://")):
             break
         try:
-            req = urllib.request.Request(base + WIN_HIP_ASSET, method="HEAD", headers={"User-Agent": "strata-setup"})
-            _urlopen(req, timeout=60).close()
+            _request(base + WIN_HIP_ASSET, head=True)
             break
         except OSError as e:
             if i + 1 < len(bases):
@@ -5365,10 +5342,7 @@ def engine_digest(asset: str, base: str) -> tuple[int, str] | None:
     releases, tag = where
     url = f"{releases}/tags/v{tag}" if tag else f"{releases}/latest"
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "strata-setup",
-                                                   "Accept": "application/vnd.github+json"})
-        with _urlopen(req, timeout=60) as r:
-            rel = json.loads(r.read().decode("utf-8"))
+        rel = json.loads(_request(url, headers=(("Accept", "application/vnd.github+json"),)).body.decode("utf-8"))
     except Exception:
         return None                     # offline, rate-limited, or the release is not there
     for a in rel.get("assets") or []:
@@ -5461,7 +5435,7 @@ def _next_release_note(what: str, err: Exception) -> None:
     """F5 (0.2.16 retest): this checkout's own release has no flat engine zip (a clone of main ahead of its release, or every 0.2
     release: the signed feed carries the engines).  "HTTP Error 404" there is the normal case, not an error: say nothing.  Any other
     reason (no internet, a blocked address) gets one plain line."""
-    if isinstance(err, urllib.error.HTTPError) and err.code == 404:
+    if isinstance(err, fetch.HttpError) and err.code == 404:
         return
     say(f"  The ready-made {what} for v{source_version()} could not be reached ({err}): trying the latest release")
 
@@ -5609,8 +5583,7 @@ def get_prebuilt(url_base, gpu, vision, updating=False, toolkit=13) -> Path | No
         if not base.startswith(("http://", "https://")):
             break
         try:                                           # not published (yet), or no internet: compile instead
-            req = urllib.request.Request(base + asset, method="HEAD", headers={"User-Agent": "strata-setup"})
-            _urlopen(req, timeout=60).close()
+            _request(base + asset, head=True)
             break
         except OSError as e:
             if i + 1 < len(bases):                     # #214: this checkout's release is not published (yet)
@@ -10575,6 +10548,14 @@ def qwen4_gguf_urls(role: str, build: str | None = None) -> list:
 _SOURCE_PICK: dict = {}                              # this run's Automatic choice for the Qwen4 files: {"choice", "hf", "ms", "why"}
 
 
+def measure_source(url: str, size: int | None, *, connections: int = download_source.PROBE_CONNS, per: int = download_source.PROBE_BYTES,
+                   cap: float = download_source.PROBE_CAP_S) -> float | None:
+    """Bytes per second the host of `url` gives (strata-fetch's speed test: ranges read side by side for at most `cap` seconds, each one's first
+    download_source.WARM_BYTES not timed), or None when nothing came.  A download step: the acquisition line is checked first."""
+    acquisition.require("a download")
+    return fetch.measure(url, size, connections=connections, per=per, cap=cap, warm=download_source.WARM_BYTES)
+
+
 def qwen4_pick_source(hf_url: str, ms_url_: str, size: int | None) -> dict:
     """The Automatic download source of this run, measured once (a few seconds: four 8 MiB ranges of each host, side by side) and said in one line, never
     silent.  {"choice": "huggingface" | "modelscope", "hf": bytes/s | None, "ms": bytes/s | None, "why": sentence}.  The two hosts hold the same bytes (the
@@ -10583,8 +10564,8 @@ def qwen4_pick_source(hf_url: str, ms_url_: str, size: int | None) -> dict:
     if _SOURCE_PICK:
         return _SOURCE_PICK
     say("  Download source: measuring Hugging Face and ModelScope for a few seconds ...")
-    hf_rate = download_source.measure(hf_url, size, _urlopen)
-    ms_rate = download_source.measure(ms_url_, size, _urlopen)
+    hf_rate = measure_source(hf_url, size)
+    ms_rate = measure_source(ms_url_, size)
     choice, why = download_source.choose(hf_rate, ms_rate)
     _SOURCE_PICK.update(choice=choice, hf=hf_rate, ms=ms_rate, why=why)
     name = "ModelScope" if choice == "modelscope" else "Hugging Face"
@@ -10633,7 +10614,7 @@ def qwen4_repo_sources() -> list:
 
 def qwen4_repo_rates(srcs: list, sites: list, name: str, subdir: str, size: int | None) -> dict:
     """The pace of each of `sites`, measured at most once per run (a few seconds: ranged reads of the file at each host, one host after the other so they do not share the line;
-    download_source.measure) and said in one line.  Only a file big enough to measure starts it (the tokenizer files do not: they take what the first big file measured, or the listed order)."""
+    measure_source) and said in one line.  Only a file big enough to measure starts it (the tokenizer files do not: they take what the first big file measured, or the listed order)."""
     if not sites:
         return {}
     need = [s for s in sites if s not in _REPO_RATES]
@@ -10642,7 +10623,7 @@ def qwen4_repo_rates(srcs: list, sites: list, name: str, subdir: str, size: int 
         say("  Download source: measuring " + ", ".join(download_source.SITE_NAMES.get(s, s) for s in need) + " for a few seconds ...")
         for site in need:
             urls = qwen4_family.urls_for(name, by_site[site], subdir)
-            _REPO_RATES[site] = download_source.measure(urls[0], size, _urlopen, conns=REPO_PROBE_CONNS, per=REPO_PROBE_BYTES, cap=REPO_PROBE_CAP_S) if urls else None
+            _REPO_RATES[site] = measure_source(urls[0], size, connections=REPO_PROBE_CONNS, per=REPO_PROBE_BYTES, cap=REPO_PROBE_CAP_S) if urls else None
     return {s: _REPO_RATES[s] for s in sites if s in _REPO_RATES}
 
 

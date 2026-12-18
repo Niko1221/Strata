@@ -5,13 +5,12 @@ import os
 import sys
 import unittest
 from pathlib import Path
-from unittest import mock
 
 TERMINAL = Path(__file__).resolve().parents[2]
 if str(TERMINAL) not in sys.path:
     sys.path.insert(0, str(TERMINAL))
 
-from strata_control import inkling_family, inkling_fit, pictures, shape_engine, transfer
+from strata_control import inkling_family, inkling_fit, pictures, shape_engine
 
 
 class TestInklingFitAndHardwareSelection(unittest.TestCase):
@@ -259,16 +258,6 @@ class TestInklingFitAndHardwareSelection(unittest.TestCase):
         vsize, vsha = inkling_family.FILES[inkling_family.VISION_FILE]
         self.assertEqual(len(vsha), 64)
         self.assertEqual(vsize, 636551168)
-
-    def test_hf_token_auth_headers_only_sent_to_huggingface(self):
-        with mock.patch.dict(os.environ, {"HF_TOKEN": "hf_test_secret_token"}, clear=False):
-            h_hf = transfer.hf_auth_headers("https://huggingface.co/strata-engine/Inkling-2-Mini-Strata/resolve/main/SHA256SUMS.txt")
-            self.assertEqual(h_hf, {"Authorization": "Bearer hf_test_secret_token"})
-            h_other = transfer.hf_auth_headers("https://cdn-lfs.s3.amazonaws.com/bucket/key")
-            self.assertEqual(h_other, {})
-        with mock.patch.dict(os.environ, {"HF_TOKEN": "", "HUGGING_FACE_HUB_TOKEN": ""}, clear=False):
-            h_pub = transfer.hf_auth_headers("https://huggingface.co/strata-engine/Hy4-Flash-Strata/resolve/main/README.md")
-            self.assertEqual(h_pub, {})
 
     def test_dgx_spark_gb10_linux_aarch64_auto_selects_sq20(self):
         from strata_control import targets
