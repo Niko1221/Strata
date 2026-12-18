@@ -3174,6 +3174,35 @@ class Ling32OutputParser(OutputParser):
         return out + super().finish(reason)
 
 
+class NemochonkOutputParser(OutputParser):
+    """Parser for Mistral 5 NemoChonk (`[THINK]...[/THINK]` and `[CALLS]NAME[ARGS]{...}`)."""
+
+    def __init__(self, thinking: bool = False, tools: list[dict] | None = None, stream_tools: bool = False,
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+        super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=recover,
+                         declared_only=declared_only, deferred=deferred)
+        from serve import nemochonk_dialect
+        self._dialect = nemochonk_dialect.NemochonkDialect()
+
+    def feed(self, delta: str) -> list[Event]:
+        translated = self._dialect.feed(delta)
+        out: list[Event] = []
+        while "<think>" in translated:
+            idx = translated.index("<think>")
+            if idx > 0:
+                out.extend(super().feed(translated[:idx]))
+            self.state = "reasoning"
+            translated = translated[idx + 7:]
+        if translated:
+            out.extend(super().feed(translated))
+        return out
+
+    def finish(self, reason: str | None = None) -> list[Event]:
+        tail = self._dialect.feed("", final=True)
+        out = super().feed(tail) if tail else []
+        return out + super().finish(reason)
+
+
 class InklingOutputParser(JsonOutputParser):
     """The parser for Inkling-2-Mini: translates `<|content_thinking|>`, `<|content_text|>`, `<|content_invoke_tool_json|>`,
     `<|content_invoke_tool_text|>`, and `<|content_xml|>` channels via serve/inkling_dialect.py.
