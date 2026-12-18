@@ -58,8 +58,10 @@ public:
             if(!std::strcmp(v,"0"))return false;
             malformed=true;return false;
         };
-        auto number=[&](const char* name)->std::optional<int>{
+        auto number=[&](const char* name, bool count=false)->std::optional<int>{
             const char* v=lookup(name);
+            if(count && v && (!*v || (v[0]=='0' && v[1]) || std::strspn(v,"0123456789")!=std::strlen(v)))
+                malformed=true;
             if(!v || !*v)return {};
             char* tail=nullptr;
             long n=std::strtol(v,&tail,10);
@@ -78,6 +80,7 @@ public:
            (lookup("STRATA_PROMPT_ATTN_OLD") || !flag("STRATA_QSA_PA_V3")))return {};
         p.memory.queue_start=flag("STRATA_QUEUE_START");
         p.memory.total_slots=facts.total_slots;
+        p.memory.reference_slots=number("STRATA_EXPERT_REFERENCE_SLOTS", true).value_or(0);
         p.memory.verify_uploads=lookup("STRATA_QUEUE_START") && lookup("STRATA_BGEN_LOGITS");
         p.memory.partial_loan=flag("STRATA_PREFILL_TAIL_LOAN",facts.can_lend());
         p.selector.rows=flag("STRATA_QSA_ROWS");

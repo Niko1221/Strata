@@ -30,6 +30,28 @@ int main() {
         assert(!C(prompt).resolve(32, bf, {16}, 64));
     }
     assert(!policy->schedule.any());
+    assert(policy->memory.reference_slots == 0);
+    {
+        auto batch = facts;
+        batch.batch = 8;
+        batch.slots = -1;  // the final automatic placement is checked at startup
+        auto resolve = [&](const char* text) {
+            std::string option = std::string("STRATA_EXPERT_REFERENCE_SLOTS=") + text;
+            char* args[] = {dense, option.data(), nullptr};
+            return C(args).resolve(32, batch, {16}, 64);
+        };
+        for (auto value : {"", "00", " 1", "2 ", "+2", "-1", "0x10", "2x", "10240", "9999999999999999999999"})
+            assert(!resolve(value));
+        const auto active = resolve("3000");
+        assert(active && active->memory.reference_slots == 3000);
+        batch.peer = true;
+        assert(!resolve("3000"));
+        batch.peer = false;
+        batch.batch = 1;
+        assert(!resolve("3000"));
+        const auto off = resolve("0");
+        assert(off && !off->memory.reference_slots);
+    }
     {
         const char* names[] = {"STRATA_PF_ROUTED_QUEUE", "STRATA_PF_GDN_INLINE", "STRATA_PF_INT8_STAGED"};
         for (int i = 0; i < 3; ++i) {

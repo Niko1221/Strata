@@ -159,6 +159,7 @@
 #include "strata/core/native_dense.hpp"
 #include "strata/program/adapt_decay.hpp"
 #include "strata/program/batch_direct_slot.hpp"
+#include "strata/core/reference_placement.hpp"
 #include "strata/program/batch_read.hpp"
 #include "prefill_yield.hpp"   // STRATA_PREFILL_YIELD_TOKENS (header-only rules)
 #include "strata/core/green_ctx.hpp"
@@ -6352,6 +6353,20 @@ int main(int argc, char** argv) {
         return 2;
     }
     const auto& resolved_policy = *config;
+    const int reference_slots = resolved_policy.memory.reference_slots;
+    if (reference_slots) {
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL) || !defined(CUDART_VERSION)
+        std::fprintf(stderr, "strata: STRATA_EXPERT_REFERENCE_SLOTS requires CUDA batch serving\n");
+        return 2;
+#else
+        if (!o.serve || o.no_pool || o.spec_split || o.vram_elastic || o.pipeline_windows > 0 ||
+            o.expert_cache_per_layer || o.adapt_every != 0 || o.pcie_frac != 1.0 || o.pcie_mode != "kernel") {
+            std::fprintf(stderr, "strata: STRATA_EXPERT_REFERENCE_SLOTS requires static batch serving, "
+                                 "--adapt-every 0 --pcie-frac 1 --pcie-mode kernel and a ranked cache\n");
+            return 2;
+        }
+#endif
+    }
     const strata::program::RuntimeConfig::Lease legacy_options(environment);
     const strata::execution::PolicyBinding::Process legacy_drafts(resolved_policy);
     if (!legacy_options || !legacy_drafts) return 2;
@@ -16929,6 +16944,9 @@ int main(int argc, char** argv) {
             for (int st = 0; st + 1 < n_stages; ++st) stage_ver_p(st, 1).set_next(&stage_ver_p(st + 1, 1), &split_drive_b);
         }
         ver.set_remote_expert_opt(remote_opt.get());
+        // A physical hit can still be a CPU job for the reference cache.
+        // Publish the activations even if every routed expert is resident.
+        if (reference_slots) ver.set_always_publish(true);
         if (pcie_balance() && n_stages == 1) ver.set_pcie_balance(&drive.d.pcie_model);
         if (batch_mtp) ver.set_batch_graph_limit(64);   // --batch-mtp only: slot rotation makes many layouts (LRU); 0.1.39 keeps all
         if (batch_direct_slot) ver.set_single_slot_graph_reuse(true);
@@ -18900,6 +18918,37 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        std::vector<int32_t> initial_residency;
+        if (reference_slots) {
+            const char* why = nullptr;
+            if (!batch_mtp || batch_df2 || o.batch < 2 || o.pipeline_windows > 0 || !stages.empty() || remote_opt || drive.d.peer ||
+                drive.d.remote_count || srcp != &arena_src || !drive.d.pool || !drive.d.host_res ||
+                !drive.d.cache_base || !drive.d.plan || all_experts_resident || xcache.per_layer_admission())
+                why = "requires one GPU, batch MTP and a partially resident ranked arena";
+            else if (kvg.on || kvg.slot_borrow || slot_kv_elastic || slot_gdn_elastic || fs_swap || drive.d.fetch_admit ||
+                     !drive.d.usage.empty() || pcie_auto.on || ver.pcie_balance_on() || drive.d.pcie_num != 256 ||
+                     drive.d.plan->pcie_mode != 2 || strata::core::tail_skip_rank() || kqp_spill_on)
+                why = "requires fixed residency, full PCIe share and no route skipping";
+            else
+                why = strata::core::reference_membership(profile, host_res, g.n_layers, g.n_expert,
+                                                         xcache.slots(), reference_slots, drive.d.reference_hits);
+            // A former GPU hit can run on the CPU, so keep every host blob available.
+            for (int64_t l = 0; !why && l < g.n_layers; ++l) {
+                for (int64_t e = 0; e < g.n_expert; ++e) {
+                    if (!arena_src.pcie_pinned(l, e) || !arena_src.blob_at(l, e) || !arena_src.device_alias(l, e)) {
+                        why = "requires a fully pinned expert arena accessible to both CPU and GPU";
+                        break;
+                    }
+                }
+            }
+            if (why) {
+                std::fprintf(stderr, "strata serve: STRATA_EXPERT_REFERENCE_SLOTS: %s\n", why);
+                return 1;
+            }
+            initial_residency = host_res;
+            std::fprintf(stderr, "strata serve: reference placement: %d reference experts, %lld resident\n",
+                         reference_slots, (long long) xcache.slots());
+        }
         // #477 --expert-profile-save: what the adaptive tier learned, kept across restarts (opt-in; off: `heat` stays
         // empty and nothing below runs).  It needs the adaptive tier's counts and the residency table.
         std::vector<double> heat;
@@ -19139,7 +19188,16 @@ int main(int argc, char** argv) {
                 if (pairs != nullptr) cudaFreeHost(pairs);
             }
         } pre_launch_off{ver, stages, drive.d, res_pairs};
-        if (serial_windows && (drive.d.fetch_admit > 0 || drive.d.evict_sync || res_checking)) {
+        if (reference_slots) {
+            // Prefill may borrow slots temporarily. Verify restoration before each decode launch.
+            ver.set_pre_launch([&](cudaStream_t, std::string& e) {
+                if (drive.d.pcie_num != 256 || drive.d.host_res != host_res.data() || host_res != initial_residency) {
+                    e = "reference placement requires unchanged expert residency and full PCIe share";
+                    return false;
+                }
+                return !res_checking || res_sync(true, e);
+            });
+        } else if (serial_windows && (drive.d.fetch_admit > 0 || drive.d.evict_sync || res_checking)) {
             ver.set_pre_launch([&](cudaStream_t, std::string& e) { return res_sync(res_checking, e); });
             for (auto& st : stages) st->ver.set_pre_launch([&](cudaStream_t, std::string& e) { return res_sync(false, e); });
             if (drive.d.evict_sync && adapt_evict_sync())
@@ -20386,6 +20444,7 @@ int main(int argc, char** argv) {
                     // #6487: log the failing warm-up window error before resetting the session; calling session_zero()
                     // over a sticky CUDA error tripped kv_stream: reset and masked the real failure.
                     exit_if_gpu_fatal(drive.d.failed && drive.d.fail ? drive.d.fail : werr);
+                    if (reference_slots) return 1;
                 } else {
                     strata::core::session_zero(ss, g, nullptr, main_cs);
                     cudaStreamSynchronize(main_stream);
@@ -25614,6 +25673,10 @@ int main(int argc, char** argv) {
                 req_loop_cd_omega = 0.0f;
             }
 #endif
+            if (reference_slots && req_pcie_frac != 1.0) {
+                std::printf("ERR reference placement requires pcie_frac=1\n");
+                continue;
+            }
             bool req_df2 = use_df2;   // --draft auto: this request's drafter, decided once the prompt is parsed (below)
             std::vector<float> req_bias;
             std::string bias_error;

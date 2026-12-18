@@ -1910,6 +1910,12 @@ int main(int argc, char **argv) try {
             return 0;
         }
     }
+    if (const char* reference = std::getenv("STRATA_EXPERT_REFERENCE_SLOTS")) {
+        if (std::strcmp(reference, "0") != 0) {
+            std::fprintf(stderr, "strata: STRATA_EXPERT_REFERENCE_SLOTS requires CUDA batch serving\n");
+            return 2;
+        }
+    }
     // #6250, #4698: STRATA_VERIFY_NO_HOST=1 without STRATA_VERIFY_DEVICE_PLAN leaves a layer with an expert outside VRAM unplanned (strata-sycl.sh sets both;
     // an engine started without it, as the packaged component is, with only NO_HOST=1 ended "the GPU stopped waiting for the plan (flag A)" or wrote "!!!").
     if (strata::no_host_wants_device_plan(std::getenv("STRATA_VERIFY_NO_HOST"), std::getenv("STRATA_VERIFY_DEVICE_PLAN"))) {

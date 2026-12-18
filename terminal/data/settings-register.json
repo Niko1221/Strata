@@ -11878,6 +11878,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_EXPERT_REFERENCE_SLOTS",
+   "backends": [
+    "cuda-hip",
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/program/runtime_config.hpp",
+     "line": 83,
+     "backend": "cuda-hip",
+     "fn": "number"
+    },
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 1913,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "program",
+   "note": "For a fixed batch served with MTP on one CUDA GPU, use a positive count of resident experts from a reference run with the same profile. This requests the same CPU and GPU assignments during decode. Requires a full PCIe share and pinned host weights. Leave unset or set to 0 to disable.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_EXPERT_SPLIT",
    "backends": [
     "sycl"

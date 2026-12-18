@@ -44,7 +44,10 @@ struct PlacementPolicy {
     bool verify_uploads=false;
     bool partial_loan=false;
     int64_t total_slots=0;
+    int reference_slots=0;
     bool valid(const Placement& facts) const noexcept {
+        if (reference_slots < 0 || (reference_slots && (reference_slots >= facts.total_slots ||
+            facts.multiple || facts.peer || facts.nibble || !facts.native || facts.batch < 2))) return false;
         return valid_format(kv) && kv==facts.kv && (!partial_loan || facts.can_lend()) &&
                (!(queue_start || verify_uploads) || facts.eligible());
     }
