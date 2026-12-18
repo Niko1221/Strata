@@ -102,6 +102,8 @@ def render_v15_prompt(
     tools: list[dict] | None = None,
     reasoning_effort: str = "low",
     json_schema: dict | None = None,
+    *,
+    add_generation_prompt: bool = True,
 ) -> str:
     """Render OpenAI-style messages into Mistral v15 chat format.
 
@@ -177,7 +179,7 @@ def render_v15_prompt(
             if last:
                 parts.append("[/INST]")
 
-    if reasoning_effort == "none" and conv and conv[-1][0] != "assistant":
+    if add_generation_prompt and reasoning_effort == "none" and conv and conv[-1][0] != "assistant":
         parts.append(f"{THINK_OPEN}{THINK_CLOSE}")
     return "".join(parts)
 
