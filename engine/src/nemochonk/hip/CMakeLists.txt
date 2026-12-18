@@ -84,3 +84,22 @@ target_link_libraries(nc_unit_test PRIVATE nemochonk_core)
 
 add_executable(nc_dbg ${CMAKE_CURRENT_SOURCE_DIR}/nc_dbg.cpp)
 target_link_libraries(nc_dbg PRIVATE nemochonk_core)
+
+# ---- ncx: the .strata v3.1 pack runtime (nc-cuda lane) on the same HIP core ----
+enable_language(C)
+set(_ncx_zd "${_engine_root}/third_party/zstd-dec")
+add_library(ncx_zstd STATIC
+  ${_ncx_zd}/common/debug.c ${_ncx_zd}/common/entropy_common.c ${_ncx_zd}/common/error_private.c
+  ${_ncx_zd}/common/fse_decompress.c ${_ncx_zd}/common/xxhash.c ${_ncx_zd}/common/zstd_common.c
+  ${_ncx_zd}/decompress/huf_decompress.c ${_ncx_zd}/decompress/zstd_ddict.c
+  ${_ncx_zd}/decompress/zstd_decompress.c ${_ncx_zd}/decompress/zstd_decompress_block.c)
+target_include_directories(ncx_zstd PUBLIC ${_ncx_zd} ${_ncx_zd}/common ${_ncx_zd}/decompress)
+target_compile_definitions(ncx_zstd PRIVATE ZSTD_DISABLE_ASM=1)
+set(_ncx_cu ${_nc_dir}/ncx/ncx_main.cu ${_nc_dir}/ncx/ncx_kernels.cu)
+set_source_files_properties(${_ncx_cu} PROPERTIES LANGUAGE HIP)
+add_executable(ncx ${_ncx_cu} ${_nc_dir}/ncx/ncx_pack.cpp)
+target_include_directories(ncx PRIVATE ${_nc_dir}/ncx)
+target_link_libraries(ncx PRIVATE nemochonk_core ncx_zstd)
+if(WIN32)
+  target_link_libraries(ncx PRIVATE ws2_32)
+endif()
