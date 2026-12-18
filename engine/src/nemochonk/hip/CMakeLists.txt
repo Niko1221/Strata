@@ -69,7 +69,10 @@ target_compile_options(nemochonk_core PUBLIC
   "$<$<COMPILE_LANGUAGE:CXX>:-include>" "$<$<COMPILE_LANGUAGE:CXX>:${_hc_force}>"
   "$<$<COMPILE_LANGUAGE:HIP>:-include>" "$<$<COMPILE_LANGUAGE:HIP>:${_hc_force}>"
   "$<$<COMPILE_LANGUAGE:HIP>:-w>"
-  "$<$<COMPILE_LANGUAGE:HIP>:-O3>")
+  "$<$<COMPILE_LANGUAGE:HIP>:-O3>"
+  # nvcc --use_fast_math minus its finite-math assumption (PR #10138 flags): the fused Q8_1 epilogues are bit-exact with the standalone
+  # quantizer only when x / 127.0f becomes x * (1 / 127.0f), as under nvcc
+  "$<$<COMPILE_LANGUAGE:HIP>:-freciprocal-math>" "$<$<COMPILE_LANGUAGE:HIP>:-ffp-contract=fast>" "$<$<COMPILE_LANGUAGE:HIP>:-fno-math-errno>" "$<$<COMPILE_LANGUAGE:HIP>:-fgpu-flush-denormals-to-zero>")
 target_link_libraries(nemochonk_core PUBLIC hip::host roc::hipblas Threads::Threads)
 
 add_executable(strata-nemochonk ${_nc_dir}/nc_main.cpp)
