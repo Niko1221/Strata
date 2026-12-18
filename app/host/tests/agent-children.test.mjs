@@ -67,6 +67,17 @@ test('only a helper request that needs the person becomes a card, and its id nam
   assert.equal(activityOf('pwsh'), 'Running a command');
 });
 
+test('a helper step says what it is doing while it runs and what it did once the result arrives', () => {
+  const cp = new ChildProjector({ id: 'verb-1', name: 'Reader', now: () => 1000 });
+  cp.consume(ev('tool/call', { callId: 'k1', name: 'read', arguments: '{"file_path":"a.txt"}' }));
+  const running = cp.agent().steps.at(-1);
+  assert.equal(running.verb, 'Reading a file', 'while the tool runs, the step says what it is doing');
+  assert.equal(running.callId, undefined, 'the internal call id never reaches the chat');
+  cp.consume(ev('tool/result', { message: { toolCallId: 'k1', content: [{ type: 'text', text: 'x' }] } }));
+  const done = cp.agent().steps.at(-1);
+  assert.equal(done.verb, 'Read a file', 'once the result arrives, the step says what it did');
+});
+
 test('todo_write gives the helper row its roadmap, the newest list replaces it, and it survives unrelated events', () => {
   const cp = new ChildProjector({ id: 'td', name: 'Planner', now: () => 1000 });
   assert.equal(cp.agent().todos, undefined);

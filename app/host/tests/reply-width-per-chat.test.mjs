@@ -76,11 +76,15 @@ test('the three new catalog keys are in all ten base catalogs in the same order 
   const ids = ['s9230', 's9231', 's9232'];
   const catalogs = Object.fromEntries(LANGS.map(l => [l, JSON.parse(readFileSync(new URL(`../src/locales/${l}.json`, import.meta.url), 'utf8'))]));
   const slots = text => [...text.matchAll(/\{\d+\}/g)].map(match => match[0]).sort();
-  assert.deepEqual(Object.keys(catalogs.en).slice(-3), ids);
+  // Phase 3 appended s9233/s9234 after these three, so they are no longer the last keys; verify they exist and stay consecutive instead.
   assert.equal(catalogs.en.s9230, 'Show reply width in chats');
   assert.equal(catalogs.en.s9232, 'Reply width: {0}. Switch to {1}.');
   for (const l of LANGS) {
-    assert.deepEqual(Object.keys(catalogs[l]).slice(-3), ids, `${l}: key order`);
+    const keys = Object.keys(catalogs[l]);
+    const pos = ids.map(id => keys.indexOf(id));
+    assert.ok(pos.every(p => p >= 0), `${l}: the three reply-width keys exist`);
+    assert.equal(pos[1] - pos[0], 1, `${l}: s9230 and s9231 are adjacent`);
+    assert.equal(pos[2] - pos[1], 1, `${l}: s9231 and s9232 are adjacent`);
     for (const id of ids) {
       assert.ok(typeof catalogs[l][id] === 'string' && catalogs[l][id].trim(), `${l}: ${id}`);
       assert.deepEqual(slots(catalogs[l][id]), slots(catalogs.en[id]), `${l}: ${id} placeholders`);
