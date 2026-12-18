@@ -306,22 +306,69 @@ struct JParser {
 static inline std::string json_escape(const std::string& in) {
     std::string out;
     out.reserve(in.size() + 16);
-    for (unsigned char c : in) {
+    const size_t n = in.size();
+    for (size_t i = 0; i < n;) {
+        const unsigned char c = static_cast<unsigned char>(in[i]);
         switch (c) {
-            case '"':  out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\b': out += "\\b";  break;
-            case '\f': out += "\\f";  break;
-            case '\n': out += "\\n";  break;
-            case '\r': out += "\\r";  break;
-            case '\t': out += "\\t";  break;
+            case '"':  out += "\\\""; ++i; break;
+            case '\\': out += "\\\\"; ++i; break;
+            case '\b': out += "\\b";  ++i; break;
+            case '\f': out += "\\f";  ++i; break;
+            case '\n': out += "\\n";  ++i; break;
+            case '\r': out += "\\r";  ++i; break;
+            case '\t': out += "\\t";  ++i; break;
             default:
                 if (c < 0x20) {
                     char buf[8];
                     std::snprintf(buf, sizeof(buf), "\\u%04x", (unsigned)c);
                     out += buf;
-                } else {
+                    ++i;
+                } else if (c < 0x80) {
                     out.push_back((char)c);
+                    ++i;
+                } else if (c >= 0xC2 && c <= 0xDF && i + 1 < n) {
+                    const unsigned char c1 = static_cast<unsigned char>(in[i + 1]);
+                    if ((c1 & 0xC0u) == 0x80u) {
+                        out.push_back((char)c);
+                        out.push_back((char)c1);
+                        i += 2;
+                    } else {
+                        out += "\xEF\xBF\xBD";
+                        ++i;
+                    }
+                } else if (c >= 0xE0 && c <= 0xEF && i + 2 < n) {
+                    const unsigned char c1 = static_cast<unsigned char>(in[i + 1]);
+                    const unsigned char c2 = static_cast<unsigned char>(in[i + 2]);
+                    const bool ok = ((c1 & 0xC0u) == 0x80u) && ((c2 & 0xC0u) == 0x80u) &&
+                                    !(c == 0xE0 && c1 < 0xA0) && !(c == 0xED && c1 >= 0xA0);
+                    if (ok) {
+                        out.push_back((char)c);
+                        out.push_back((char)c1);
+                        out.push_back((char)c2);
+                        i += 3;
+                    } else {
+                        out += "\xEF\xBF\xBD";
+                        ++i;
+                    }
+                } else if (c >= 0xF0 && c <= 0xF4 && i + 3 < n) {
+                    const unsigned char c1 = static_cast<unsigned char>(in[i + 1]);
+                    const unsigned char c2 = static_cast<unsigned char>(in[i + 2]);
+                    const unsigned char c3 = static_cast<unsigned char>(in[i + 3]);
+                    const bool ok = ((c1 & 0xC0u) == 0x80u) && ((c2 & 0xC0u) == 0x80u) && ((c3 & 0xC0u) == 0x80u) &&
+                                    !(c == 0xF0 && c1 < 0x90) && !(c == 0xF4 && c1 > 0x8F);
+                    if (ok) {
+                        out.push_back((char)c);
+                        out.push_back((char)c1);
+                        out.push_back((char)c2);
+                        out.push_back((char)c3);
+                        i += 4;
+                    } else {
+                        out += "\xEF\xBF\xBD";
+                        ++i;
+                    }
+                } else {
+                    out += "\xEF\xBF\xBD";
+                    ++i;
                 }
                 break;
         }
@@ -1142,9 +1189,10 @@ inline int run_openai_http_server(NcEngine& eng,
         }
         if (client_alive && !hit_stop_seq) {
             if (!utf8_pending.empty()) {
-                if (in_think) emit_piece(utf8_pending, true);
-                else if (in_tool_call) (in_tool_args ? cur_call_args : cur_call_name) += utf8_pending;
-                else feed_visible_piece(utf8_pending);
+                const std::string rep = "\xEF\xBF\xBD";
+                if (in_think) emit_piece(rep, true);
+                else if (in_tool_call) (in_tool_args ? cur_call_args : cur_call_name) += rep;
+                else feed_visible_piece(rep);
                 utf8_pending.clear();
             }
             if (in_tool_call && !flush_current_tool_call()) client_alive = false;
