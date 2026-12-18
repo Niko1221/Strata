@@ -121,8 +121,12 @@ inline ArchConfig arch_table(ArchClass c) {
         case ArchClass::AMPERE: k.source = "COPY of BW-big (PRO 6000), not measured (nc-sm86)"; k.default_tmax = 256; break;
         case ArchClass::GB10:  // DGX Spark, measured by nc-spark on a Vast GB10 (12-18); decode shapes: see the sweep in phaseA-tests/notes-nc-spark.md
             k.measured = true;
+            k.w1_rows_per_warp = 2;    // decode sweep (Compact, 192 tokens): 34.7-35.3 tok/s for every shape, 2 x 2 best; LPDDR5X-bound, shapes hardly matter
+            k.w2_passes = 2;
             k.grouped_prefill = true;  // TF32 tensor-core experts for prefill: 181 -> 884 tok/s (Compact, tmax 1024), golden unchanged
             k.default_tmax = 1024;     // 740 tok/s at 512, 884 at 1024
+            // expert_int8 stays off: +4% decode (36.6 tok/s) but the greedy tokens change (4 prompts x 96 tokens differ), not golden-checked
+            // graphs stay on: 35.1 vs 33.7 tok/s without
             k.drafting_default_on = false;  // DMTP-5 measured x1.0 to x1.06 here (cycle cost about 2 plain steps)
             k.source = "DGX Spark GB10 (48 SMs, UMA, 273 GB/s) 12-18: bench / longctx / golden (nc-spark)";
             break;
