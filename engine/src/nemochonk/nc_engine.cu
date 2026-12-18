@@ -197,13 +197,27 @@ struct MoeLayerWeights {
     const uint8_t* host_w2_p(int e) const { return host_arena.get() + slices[(size_t)e].w2_off; }
     const uint8_t* host_w2_s(int e) const { return slices[(size_t)e].fmt == ExpertFmt::MXFP4 ? (host_arena.get() + slices[(size_t)e].s2_off) : nullptr; }
 
-    uint8_t* gpu_slot_base(int slot, const ExpertBytes& eb) const { return d_expert_pool + (size_t)slot * eb.total(); }
+    std::vector<size_t> strata_slot_off;
+    std::vector<size_t> strata_slot_cap;
+    std::vector<size_t> strata_peer_slot_off;
+    size_t strata_gpu_pool_bytes = 0;
+    size_t strata_peer_pool_bytes = 0;
+
+    uint8_t* gpu_slot_base(int slot, const ExpertBytes& eb) const {
+        return (is_strata && !strata_slot_off.empty())
+            ? (d_expert_pool + strata_slot_off[(size_t)slot])
+            : (d_expert_pool + (size_t)slot * eb.total());
+    }
     const uint8_t* gpu_w1_p(int slot, const ExpertBytes& eb) const { return gpu_slot_base(slot, eb); }
     const uint8_t* gpu_w1_s(int slot, const ExpertBytes& eb) const { return gpu_w1_p(slot, eb) + eb.w1_packed; }
     const uint8_t* gpu_w2_p(int slot, const ExpertBytes& eb) const { return gpu_w1_s(slot, eb) + eb.w1_scale; }
     const uint8_t* gpu_w2_s(int slot, const ExpertBytes& eb) const { return gpu_w2_p(slot, eb) + eb.w2_packed; }
 
-    uint8_t* peer_slot_base(int slot, const ExpertBytes& eb) const { return d_peer_expert_pool + (size_t)slot * eb.total(); }
+    uint8_t* peer_slot_base(int slot, const ExpertBytes& eb) const {
+        return (is_strata && !strata_peer_slot_off.empty())
+            ? (d_peer_expert_pool + strata_peer_slot_off[(size_t)slot])
+            : (d_peer_expert_pool + (size_t)slot * eb.total());
+    }
     const uint8_t* peer_w1_p(int slot, const ExpertBytes& eb) const { return peer_slot_base(slot, eb); }
     const uint8_t* peer_w1_s(int slot, const ExpertBytes& eb) const { return peer_w1_p(slot, eb) + eb.w1_packed; }
     const uint8_t* peer_w2_p(int slot, const ExpertBytes& eb) const { return peer_w1_s(slot, eb) + eb.w1_scale; }
@@ -2180,7 +2194,8 @@ struct NcEngine::Impl {
     bool strata_load_moe_experts_placed(GpuCtx& g, MoeLayerWeights& m, const NcConfig& cfg,
                                         int slots, int promote_thresh, std::string& err,
                                         PeerCtx* peer_p = nullptr, int peer_slots = 0,
-                                        const uint64_t* hot_counts = nullptr) {
+                                        const uint64_t* hot_counts = nullptr,
+                                        size_t gpu_byte_budget = 0, size_t peer_byte_budget = 0) {
         const int E = cfg.num_experts;
         std::vector<int> exp_ids((size_t)E);
         std::iota(exp_ids.begin(), exp_ids.end(), 0);
@@ -2203,36 +2218,81 @@ struct NcEngine::Impl {
                              [&is_hot](int a, int b) { return is_hot[(size_t)a] > is_hot[(size_t)b]; });
         }
 
-        m.vram_slots = std::min(slots, E);
-        m.slot_to_expert.assign((size_t)m.vram_slots, -1);
-        m.slot_last_use.assign((size_t)m.vram_slots, 0);
-
-        const int avail_for_peer = std::max(0, E - m.vram_slots);
-        m.peer_vram_slots = (peer_p && peer_p->active()) ? std::min(peer_slots, avail_for_peer) : 0;
+        const bool has_priority = (hot_counts != nullptr || strp_layer != nullptr || !active_strata().hot_expert_ids.empty());
+        std::vector<bool> in_vram((size_t)E, false);
+        std::vector<bool> in_peer((size_t)E, false);
+        m.expert_to_slot.assign((size_t)E, -1);
         m.peer_expert_to_slot.assign((size_t)E, -1);
-        m.peer_slot_to_expert.assign((size_t)m.peer_vram_slots, -1);
+        m.strata_slot_off.clear();
+        m.strata_slot_cap.clear();
+        m.strata_peer_slot_off.clear();
+        m.strata_gpu_pool_bytes = 0;
+        m.strata_peer_pool_bytes = 0;
+
+        const bool use_compact_pack = (g.elastic_exp_vmm.chunks() == 0) && (gpu_byte_budget > 0 || peer_byte_budget > 0);
+        if (use_compact_pack) {
+            size_t g_used = 0;
+            size_t idx = 0;
+            for (; idx < exp_ids.size(); ++idx) {
+                int e = exp_ids[idx];
+                size_t nb = (m.strata_body_bytes[(size_t)e] + 63u) & ~size_t(63);
+                if (g_used + nb > gpu_byte_budget) break;
+                int sl = (int)m.strata_slot_off.size();
+                m.strata_slot_off.push_back(g_used);
+                m.strata_slot_cap.push_back(nb);
+                m.expert_to_slot[(size_t)e] = sl;
+                m.slot_to_expert.push_back(e);
+                m.slot_last_use.push_back(has_priority ? (uint64_t)(E - idx) : 1ull);
+                in_vram[(size_t)e] = true;
+                g_used += nb;
+            }
+            m.vram_slots = (int)m.strata_slot_off.size();
+            m.strata_gpu_pool_bytes = g_used;
+
+            size_t p_used = 0;
+            if (peer_p && peer_p->active() && peer_byte_budget > 0) {
+                for (; idx < exp_ids.size(); ++idx) {
+                    int e = exp_ids[idx];
+                    size_t nb = (m.strata_body_bytes[(size_t)e] + 63u) & ~size_t(63);
+                    if (p_used + nb > peer_byte_budget) break;
+                    int psl = (int)m.strata_peer_slot_off.size();
+                    m.strata_peer_slot_off.push_back(p_used);
+                    m.peer_expert_to_slot[(size_t)e] = psl;
+                    m.peer_slot_to_expert.push_back(e);
+                    in_peer[(size_t)e] = true;
+                    p_used += nb;
+                }
+            }
+            m.peer_vram_slots = (int)m.strata_peer_slot_off.size();
+            m.strata_peer_pool_bytes = p_used;
+        } else {
+            m.vram_slots = std::min(slots, E);
+            m.slot_to_expert.assign((size_t)m.vram_slots, -1);
+            m.slot_last_use.assign((size_t)m.vram_slots, 0);
+            const int avail_for_peer = std::max(0, E - m.vram_slots);
+            m.peer_vram_slots = (peer_p && peer_p->active()) ? std::min(peer_slots, avail_for_peer) : 0;
+            m.peer_slot_to_expert.assign((size_t)m.peer_vram_slots, -1);
+            nc_assign_vram_peer_slots(exp_ids, m.vram_slots, m.peer_vram_slots,
+                                      has_priority,
+                                      m.expert_to_slot, m.slot_to_expert, m.slot_last_use,
+                                      m.peer_expert_to_slot, m.peer_slot_to_expert, in_vram, in_peer);
+            m.strata_gpu_pool_bytes = (size_t)m.vram_slots * m.eb.total();
+            m.strata_peer_pool_bytes = (size_t)m.peer_vram_slots * m.eb.total();
+        }
+        m.lru_clock = 1;
 
         const bool skip_host_for_vram = (g.elastic_exp_vmm.chunks() == 0) &&
             ((m.vram_slots + m.peer_vram_slots >= E) || (promote_thresh <= 0));
         m.pinned_mxfp4_no_host = skip_host_for_vram;
 
-        std::vector<bool> in_vram((size_t)E, false);
-        std::vector<bool> in_peer((size_t)E, false);
-        const bool has_priority = (hot_counts != nullptr || strp_layer != nullptr || !active_strata().hot_expert_ids.empty());
-        nc_assign_vram_peer_slots(exp_ids, m.vram_slots, m.peer_vram_slots,
-                                  has_priority,
-                                  m.expert_to_slot, m.slot_to_expert, m.slot_last_use,
-                                  m.peer_expert_to_slot, m.peer_slot_to_expert, in_vram, in_peer);
-        m.lru_clock = 1;
-
         if (m.vram_slots > 0 && !m.d_expert_pool) {
             cudaSetDevice(g.dev_id);
-            m.d_expert_pool = g.dev_alloc<uint8_t>((size_t)m.vram_slots * m.eb.total(), err);
+            m.d_expert_pool = g.dev_alloc<uint8_t>(m.strata_gpu_pool_bytes, err);
             if (!m.d_expert_pool) return false;
         }
         if (m.peer_vram_slots > 0 && peer_p && peer_p->active()) {
             cudaSetDevice(peer_p->dev_id);
-            m.d_peer_expert_pool = peer_p->dev_alloc<uint8_t>((size_t)m.peer_vram_slots * m.eb.total(), err);
+            m.d_peer_expert_pool = peer_p->dev_alloc<uint8_t>(m.strata_peer_pool_bytes, err);
             if (!m.d_peer_expert_pool) return false;
         }
 
@@ -3417,6 +3477,10 @@ struct NcEngine::Impl {
                 int victim_slot = -1;
                 uint64_t best_ts = UINT64_MAX;
                 for (int sl = 0; sl < m.vram_slots; ++sl) {
+                    if (m.is_strata && !m.strata_slot_cap.empty() &&
+                        m.strata_slot_cap[(size_t)sl] < m.strata_body_bytes[(size_t)cand]) {
+                        continue;
+                    }
                     if (m.slot_to_expert[(size_t)sl] < 0) {
                         bool already_claimed = false;
                         for (int pi = 0; pi < launched; ++pi) {
@@ -3972,7 +4036,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             size_t rb = (size_t)(opts.vram_reserve_gib * 1024.0 * 1024.0 * 1024.0);
             if (fb > rb) sum_free_b += (fb - rb);
         }
-        if (opts.peer_device >= 0) {
+        size_t peer_avail_bytes = 0;
+    if (opts.peer_device >= 0) {
             NC_CUDA_CHECK(cudaSetDevice(opts.peer_device));
             size_t fb = 0, tb = 0;
             cudaMemGetInfo(&fb, &tb);
@@ -4477,6 +4542,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     }
 
     int peer_slots_per_layer = 0;
+    size_t peer_avail_bytes = 0;
     if (opts.peer_device >= 0) {
         if (n_gpus != 1 || opts.peer_device == opts.gpu_ids[0]) {
             err = "Asymmetric --peer-device requires --gpus 1 and peer_device != primary gpu_id";
@@ -4576,6 +4642,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             peer_slots_per_layer = (int)(p_avail / sum_eb_all);
             peer_slots_per_layer = std::min(peer_slots_per_layer, cfg_.num_experts);
         }
+        peer_avail_bytes = p_avail;
         placement_.peer_device = p.dev_id;
         placement_.peer_slots_per_moe = peer_slots_per_layer;
         placement_.peer_direct_signal = impl_->peer_direct_signal;
@@ -4647,6 +4714,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             }
         }
         placement_.vram_slots_per_moe[(size_t)gi] = slots_per_layer;
+        const size_t gpu_layer_budget = (!opts.elastic && !gpu_moes.empty()) ? (avail_b / gpu_moes.size()) : 0;
+        const int total_moe_layers_all = cfg_.num_moe_layers + (impl_->mtp.loaded ? 1 : 0);
+        const size_t peer_layer_budget = (impl_->peer.active() && total_moe_layers_all > 0)
+            ? (peer_avail_bytes / (size_t)total_moe_layers_all) : 0;
         for (auto& pr : gpu_moes) {
             MoeLayerWeights* mp = pr.first;
             const int mi = pr.second;
@@ -4657,7 +4728,9 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             int peer_sl_arg   = (gi == 0 && impl_->peer.active()) ? peer_slots_per_layer : 0;
             if (mp == &impl_->mtp.moe && impl_->has_mtp_strata) impl_->strata_override = &impl_->mtp_strata;
             bool ok = mp->is_strata
-                ? impl_->strata_load_moe_experts_placed(g, *mp, cfg_, slots_per_layer, opts.promote_thresh, err, peer_arg, peer_sl_arg, hot_ptr)
+                ? impl_->strata_load_moe_experts_placed(g, *mp, cfg_, slots_per_layer, opts.promote_thresh, err,
+                                                        peer_arg, peer_sl_arg, hot_ptr,
+                                                        gpu_layer_budget, (gi == 0) ? peer_layer_budget : 0)
                 : (use_gguf_exp
                     ? impl_->gguf_load_moe_experts_placed(g, *mp, cfg_, slots_per_layer, opts.promote_thresh, err, peer_arg, peer_sl_arg, hot_ptr)
                     : impl_->load_moe_experts_placed(g, *mp, cfg_, slots_per_layer, opts.promote_thresh, err, peer_arg, peer_sl_arg, hot_ptr));
@@ -4669,8 +4742,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             total_vram_exp += mp->vram_slots;
             total_peer_exp += mp->peer_vram_slots;
             total_ram_bytes += mp->host_arena_bytes;
-            placement_.expert_vram_gib[(size_t)gi] += (double)((size_t)mp->vram_slots * mp->eb.total()) / (1024.0 * 1024.0 * 1024.0);
-            placement_.peer_expert_vram_gib += (double)((size_t)mp->peer_vram_slots * mp->eb.total()) / (1024.0 * 1024.0 * 1024.0);
+            const size_t gv_b = mp->is_strata ? mp->strata_gpu_pool_bytes : ((size_t)mp->vram_slots * mp->eb.total());
+            const size_t pv_b = mp->is_strata ? mp->strata_peer_pool_bytes : ((size_t)mp->peer_vram_slots * mp->eb.total());
+            placement_.expert_vram_gib[(size_t)gi] += (double)gv_b / (1024.0 * 1024.0 * 1024.0);
+            placement_.peer_expert_vram_gib += (double)pv_b / (1024.0 * 1024.0 * 1024.0);
         }
     }
     placement_.total_vram_experts = total_vram_exp;
