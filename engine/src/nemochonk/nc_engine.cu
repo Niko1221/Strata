@@ -3816,6 +3816,18 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                     cudaEventSynchronize(pe1);
                     float ms = 0.0f;
                     cudaEventElapsedTime(&ms, pe0, pe1);
+#if defined(STRATA_USE_HIP)
+                    {
+                        // HIP events around async copies give 0 or absurd times on some Windows drivers: time the copies on the host clock instead
+                        // (warm copy first, then three timed 16 MiB copies, all synchronized).
+                        (void)cudaStreamSynchronize(g.copy_stream);
+                        const auto t0 = std::chrono::steady_clock::now();
+                        for (int r = 0; r < 3; ++r) cudaMemcpyAsync(d_pr, h_pr, PROBE_B, cudaMemcpyHostToDevice, g.copy_stream);
+                        (void)cudaStreamSynchronize(g.copy_stream);
+                        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                        ms = (float)(s * 1e3 * (2.0 / 3.0));   // the formula below counts 2 copies
+                    }
+#endif
                     const double gbps = (ms > 1e-3f) ? ((2.0 * (double)PROBE_B) / ((double)ms * 1e6)) : 0.0;
                     cudaEventDestroy(pe0);
                     cudaEventDestroy(pe1);
@@ -4492,6 +4504,13 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         NC_CUDA_CHECK(cudaSetDevice(g0.dev_id));
         NC_CUDA_CHECK(cudaMemcpyAsync(g0.d_emb_in, impl_->h_emb_stage,
                                       (size_t)chunk * H * 2, cudaMemcpyHostToDevice, g0.stream));
+        {
+            // An earlier unchecked runtime call (HIP: e.g. a probe the platform does not support) can leave a sticky last error; report and clear it
+            // here so the launch check below only sees this launch.
+            const cudaError_t stale = cudaGetLastError();
+            if (stale != cudaSuccess && std::getenv("NC_STALE_ERR_TRACE") != nullptr)
+                std::fprintf(stderr, "[nc] stale runtime error before first launch: %s\n", cudaGetErrorString(stale));
+        }
         nc_embed_to_wide_streams(g0.d_emb_in, g0.d_streams, chunk, H, R, g0.stream);
         {
             cudaError_t ke = cudaGetLastError();

@@ -81,3 +81,6 @@ endif()
 
 add_executable(nc_unit_test ${_nc_dir}/nc_unit_test.cpp)
 target_link_libraries(nc_unit_test PRIVATE nemochonk_core)
+
+add_executable(nc_dbg ${CMAKE_CURRENT_SOURCE_DIR}/nc_dbg.cpp)
+target_link_libraries(nc_dbg PRIVATE nemochonk_core)
