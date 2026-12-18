@@ -481,6 +481,7 @@ struct Engine {
     // ---- DMTP-5 speculative drafting (ncx_dmtp.inc) ----
     bool record_hist = false;
     std::function<void(int, int)> tap_cb;  // debug (ncx ident): called after each layer of an eager forward with (layer index, rows)
+    bool overlap_in_graphs = std::getenv("NCX_OVERLAP_GRAPH") != nullptr;  // the overlap inside the captured graphs of FULL mode: not validated yet
     bool cpu_experts_on = true;  // false = pool misses are fetched and computed on the GPU only (bit-identical to a resident expert); set while drafting
     std::function<void(const char*, const void*, size_t)> sub_cb;  // debug (ncx ident): named intermediates of a layer, device pointer + bytes for all rows
     struct Mtp {
@@ -1138,7 +1139,7 @@ void Engine::forward(const int* ids, int T) {
     auto run_layer = [&](Layer& l) {
         // nc-fastmtp: the routed experts read the PRE-mixer residual (ShortcutMoE), so a decode window runs the mixer on a second stream
         // beside the router / host id round trip / experts / up projection (BW-big entry of the arch table; NCX_OVERLAP=0 turns it off)
-        const bool ov = l.ffn == 2 && l.mixer && acfg.shortcut_overlap && st2 && T <= 8 && !prof && !sub_cb;
+        const bool ov = l.ffn == 2 && l.mixer && acfg.shortcut_overlap && st2 && T <= 8 && !prof && !sub_cb && (!tier.full || overlap_in_graphs);
         // shortcut-MoE routed branch reads the PRE-mixer residual
         if (l.ffn == 2) {
             pmark("pre");
