@@ -329,7 +329,7 @@ __global__ void k_gemv_q8(const int8_t* __restrict__ q, const float* __restrict_
     #pragma unroll
     for (int c = 0; c < K; c += 512) {
         const int base = c + lane * 16;
-        const uint4 qq = __ldcs(reinterpret_cast<const uint4*>(qr + base));
+        const uint4 qq = ncx_ldcs_u4(reinterpret_cast<const uint4*>(qr + base));
         const float e = sr[base >> 6];
         const int8_t* qb = reinterpret_cast<const int8_t*>(&qq);
         #pragma unroll
@@ -412,7 +412,7 @@ __global__ void k_gemv_q8f(const int8_t* __restrict__ q, const float* __restrict
     #pragma unroll
     for (int c = 0; c < K; c += 512) {
         const int base = c + lane * 16;
-        const uint4 qq = __ldcs(reinterpret_cast<const uint4*>(qr + base));
+        const uint4 qq = ncx_ldcs_u4(reinterpret_cast<const uint4*>(qr + base));
         const float e = sr[base >> 6];
         const int8_t* qb = reinterpret_cast<const int8_t*>(&qq);
         const float4* xp = reinterpret_cast<const float4*>(xs + base);
