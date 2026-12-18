@@ -110,6 +110,7 @@ int main() {
         assert(result==(ok?match:0));allow+=ok;
         int m=rng()%33,cap=rng()%65;
         int expected=!cap?m:std::min(m,std::max(8,cap));
+        assert((scheduler::WindowBudget{m,cap}.limit()==expected));
         assert(program::batch_window_planner::effective_window_cap(m,cap)==expected);
     }
     assert(allow>100);

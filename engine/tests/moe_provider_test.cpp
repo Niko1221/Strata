@@ -8,6 +8,8 @@
 #undef min
 
 #include "../src/backends/cuda/startup.hpp"
+#include "../src/backends/cuda/prepared_moe.hpp"
+#include "../src/backends/cuda/schedule_scope.hpp"
 #include "strata/core/layer_ar_plan.hpp"
 #include <cstdio>
 #include <cstdlib>
@@ -266,5 +268,39 @@ int main() {
     CHECK(card(75,cfg).expert_mode == 0);
     CHECK(resolve_experts(120,75,{},Tier::portable).expert_mode == 4);
     CHECK(resolve_experts(120,60,{},Tier::portable).expert_mode == 0);
+
+    // Exercise prepared_moe, dense, paired_q8, and schedule_scope seam headers on CPU.
+    MoEBlockDesc prepared_op = op;
+    prepared_op.contract = NumericalContract::stock(Backend::cuda, true);
+    const auto prepared = prepare_moe(provider, prepared_op, true);
+    CHECK(prepared.decision.reason == Reason::eligible && prepared.decision.kernel == GatedKernel::vector4);
+    CHECK(prepared.resident_route.claimed() && prepared.resident_route.path == RoutedPath::fused_gu_m8);
+    alignas(16) float buf_a[4]{}, buf_b[4]{}, buf_c[4]{}, buf_d[4]{}, buf_e[4]{};
+    int dummy_stream = 0;
+    BoundMoEBlock bound{};
+    CHECK(bound.begin(prepared, 0, 0, prepared_op, {buf_a, buf_b, buf_c, buf_d, buf_e, &dummy_stream}));
+    CHECK(!bound.begin(prepared, 0, 0, prepared_op, {buf_a, buf_b, buf_c, buf_d, buf_e, &dummy_stream}));
+    CHECK(bound.finish(0, 0, [](GatedKernel k, const MoEBlockDesc&, const CombineBindings&) { return k; }));
+    CHECK(!bound.finish(0, 0, [](GatedKernel k, const MoEBlockDesc&, const CombineBindings&) { return k; }));
+
+    const DenseDevice dev{13000, 120, 120, 170, false, true};
+    CHECK(dev.qualify() == DenseReason::selected);
+    CHECK(prepare_gr(dev, 16, 2048, 4, 256, false, false, true, false).reason == DenseReason::selected);
+    CHECK(prepare_gr(dev, 24, 2048, 4, 256, false, false, true, false).reason == DenseReason::shape);
+    CHECK(prepare_gr(dev, 24, 2048, 4, 256, false, false, true, true).reason == DenseReason::selected);
+    const auto sel = prepare_selector(dev, {true, false, false, false, 1024, 256, 64, 4096, 4096, 1ull << 20, 4096, 4096});
+    CHECK(sel.reason == DenseReason::selected && sel.rows == selector_rows && sel.offset == 4096);
+    CHECK(paired_shape(2048, 32, 8192, 4096, 0) && !paired_shape(2048, 16, 8192, 4096, 0));
+    CHECK(qualify_paired(true, 32, 120, 170, 13000, 1, 65536));
+    CHECK(!qualify_paired(true, 16, 120, 170, 13000, 1, 65536));
+    const auto sched = qualify_schedule({true, true}, {120, 170, 13000, true, false, false, 101376});
+    CHECK(sched.routed_whole_stage && sched.gdn_inline_double_stage && sched.any());
+    CHECK(!active_schedule.any());
+    {
+        ScheduleScope scope(sched);
+        CHECK(active_schedule.routed_whole_stage && active_schedule.gdn_inline_double_stage);
+    }
+    CHECK(!active_schedule.any());
+
     std::puts("MoE provider eligibility checks passed");
 }
