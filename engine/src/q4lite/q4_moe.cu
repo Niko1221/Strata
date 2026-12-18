@@ -3,11 +3,15 @@
 // lane sums are added by the xor butterfly 16, 8, 4, 2, 1.  RB rows are decoded and dotted together (more loads in flight) and NT tokens share one decode of the weights.
 #include "q4_moe.hpp"
 #include "q4_halo.hpp"
+#include "q4_r9700_pf.hpp"
 #include "q4_prefill.hpp"
 #include "q4_bw.hpp"
 #include "q4_prefill_bw.hpp"
 #include "q4_rdna23.hpp"
 #include "strata/core/q4_arch_switch.hpp"
+#ifdef STRATA_RTX30_CUDA
+#include "strata/core/rtx30_q4.hpp"
+#endif  // STRATA_RTX30_CUDA
 #include "q4_monomoe_swapab.cuh"
 
 #include <cuda_fp16.h>
@@ -24,6 +28,12 @@
 #include "ling32_dev.cuh"
 
 namespace strata::q4lite::gpu {
+
+namespace {
+std::atomic<uint64_t> g_scratch_epoch{0};   // q4_prefill.hpp: scratch_epoch (#8955)
+}  // namespace
+uint64_t scratch_epoch() { return g_scratch_epoch.load(std::memory_order_acquire); }
+void scratch_epoch_bump() { g_scratch_epoch.fetch_add(1, std::memory_order_acq_rel); }
 
 namespace {
 
@@ -1215,6 +1225,7 @@ __global__ void __launch_bounds__(128) k_tc_dense(const uint8_t* __restrict__ W,
 #if defined(STRATA_USE_HIP)
 #include "q4_moe_i8_direct.inc"   // HIP: the register-direct int8 WMMA kernels (trunk projections and routed experts)
 #include "q4_moe_halo.inc"        // STRATA_HALO_Q4: zero-scratch wire-direct dense + low-VGPR routed WMMA for gfx1151
+#include "q4_moe_r9700.inc"       // STRATA_R9700_Q4: gfx1201 zero-scratch wire-direct dense + compacted per-code routed WMMA
 #endif
 // ---------------------------------------------------------------------------------------------------------------------------------------------- utilities
 template <bool FWHT>
@@ -1601,6 +1612,7 @@ bool tc_split(GroupWork& w, const float* x, size_t n_rows, int K, int mode, cuda
     const size_t elems = n_rows * static_cast<size_t>(K);
     const bool want_mid = (mode & 1) != 0;
     if (elems > w.x_cap || (want_mid && !w.xm)) {
+        scratch_epoch_bump();
         cudaFree(w.xh); cudaFree(w.xl); cudaFree(w.xm); cudaFree(w.xs);
         w.xh = w.xl = w.xm = nullptr;
         w.xs = nullptr;
@@ -1876,6 +1888,13 @@ struct DenseWs {
     GroupWork g;   // only the pre-split activation buffers are used
     float* part = nullptr;
     size_t part_cap = 0;
+#ifdef STRATA_RTX30_CUDA
+    const float* last_x = nullptr;
+    int last_N = 0;
+    int last_K = 0;
+    int last_i8 = -1;
+    int last_mode = -1;
+#endif  // STRATA_RTX30_CUDA
 };
 std::mutex g_dw_mu;
 std::map<cudaStream_t, DenseWs>& dense_map() {
@@ -1921,7 +1940,11 @@ __global__ void k_sum_z(const float* __restrict__ part, int nz, size_t zstride, 
 #include "q4_moe_i8_dense.inc"   // dense8_ns: the int8 tensor-core dense GEMM launchers
 }  // namespace
 
+#ifdef STRATA_RTX30_CUDA
+static bool dense_gemm_cuda_impl(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s, bool reuse_split) {
+#else  // not STRATA_RTX30_CUDA: the base text
 bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
+#endif  // STRATA_RTX30_CUDA
     if ((!W && !(code == 8 && qp && ep)) || (K & 255) || N < 1 || rows < 1) return false;
     {
         int dv = 0;
@@ -1955,9 +1978,34 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
     //   1) Optional cublasLt FP8 E4M3 Tensor-Core GEMM for large dense trunk matrices (rows>=512, N>=128, K>=512)
     //   2) 2-stage 16B cp.async INT8 m16n8k32 directly reusing resident packed S8_K (qp, ep) with 0x4B400000 fast I2F
     if (bw::cublaslt_on(dev) && (code == 8 || code == 6) && (N >= 512 && rows >= 256 && K >= 256)) {
-        if (bw_dense_gemm_cublaslt_fp8(W, code, qp, ep, rows, K, x, N, out, out_stride, dev, s)) return true;
+#ifdef STRATA_RTX30_CUDA
+        if (bw_dense_gemm_cublaslt_fp8(W, code, qp, ep, rows, K, x, N, out, out_stride, dev, s)) {
+            ws->last_x = nullptr;
+            return true;
+        }
     }
+    const bool rtx30_on = strata::core::rtx30_q4_active(dev);
+    const bool can_reuse = reuse_split && rtx30_on &&
+                           ws->last_x == x && ws->last_N == N && ws->last_K == K &&
+                           ws->last_i8 == i8 && ws->last_mode == mode;
+    if (!can_reuse) {
+        if (i8 ? !tc8_split(ws->g, x, static_cast<size_t>(N), K, i8, s) : !tc_split(ws->g, x, static_cast<size_t>(N), K, mode, s)) {
+            ws->last_x = nullptr;
+            return false;
+        }
+        ws->last_x = x;
+        ws->last_N = N;
+        ws->last_K = K;
+        ws->last_i8 = i8;
+        ws->last_mode = mode;
+#else  // not STRATA_RTX30_CUDA: the base text
+        if (bw_dense_gemm_cublaslt_fp8(W, code, qp, ep, rows, K, x, N, out, out_stride, dev, s)) return true;
+#endif  // STRATA_RTX30_CUDA
+    }
+#ifdef STRATA_RTX30_CUDA
+#else  // not STRATA_RTX30_CUDA: the base text
     if (i8 ? !tc8_split(ws->g, x, static_cast<size_t>(N), K, i8, s) : !tc_split(ws->g, x, static_cast<size_t>(N), K, mode, s)) return false;
+#endif  // STRATA_RTX30_CUDA
     if (i8 && bw::pf_i8_bw_on(dev) && code == 8 && qp && ep && N >= 16) {
         if (bw_dense_gemm_qp(qp, ep, rows, K, N, i8, reinterpret_cast<const int8_t*>(ws->g.xh),
                              reinterpret_cast<const int8_t*>(ws->g.xl), ws->g.xs, out, out_stride, dev, s)) {
@@ -1997,6 +2045,7 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
     if (nz > 1) {
         const size_t need = static_cast<size_t>(nz) * N * rows;
         if (need > ws->part_cap) {
+            scratch_epoch_bump();
             cudaFree(ws->part);
             ws->part = nullptr;
             ws->part_cap = 0;
@@ -2008,7 +2057,11 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
         zstride = static_cast<size_t>(N) * rows;
     }
     static const bool pack_p = strata::core::q4_arch_flag("STRATA_Q4_PACK_S8");
+#ifdef STRATA_RTX30_CUDA
+    if (code == 8 && qp && ep && (!W || pack_p || rtx30_on)) {
+#else  // not STRATA_RTX30_CUDA: the base text
     if (code == 8 && qp && ep && (!W || pack_p)) {
+#endif  // STRATA_RTX30_CUDA
         if (i8) dense8_ns_p(i8, tn, qp, ep, rows, K, N, ws->g, dst, stride, zstride, nz, s);
         else dense_mode_p(mode, tn, qp, ep, rows, K, N, ws->g, dst, stride, zstride, nz, s);
     } else if (i8) {
@@ -2027,8 +2080,17 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
     if (nz > 1) k_sum_z<<<static_cast<unsigned>((static_cast<size_t>(N) * rows + 255) / 256), 256, 0, s>>>(ws->part, nz, zstride, N, rows, out, out_stride);
     return true;
 }
+#ifdef STRATA_RTX30_CUDA
+bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
+    return dense_gemm_cuda_impl(W, code, rows, K, qp, ep, x, N, out, out_stride, s, /*reuse_split=*/false);
+}
+#endif  // STRATA_RTX30_CUDA
 bool dense_gemm_reuse(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
+#ifdef STRATA_RTX30_CUDA
+    return dense_gemm_cuda_impl(W, code, rows, K, qp, ep, x, N, out, out_stride, s, /*reuse_split=*/true);
+#else  // not STRATA_RTX30_CUDA: the base text
     return dense_gemm(W, code, rows, K, qp, ep, x, N, out, out_stride, s);
+#endif  // STRATA_RTX30_CUDA
 }
 bool dense_gemm_fwht(const uint8_t*, int, int, int, const int8_t*, const float*, const float*, int, float*, int, cudaStream_t) { return false; }
 bool dense_gemm_fwht_h16(const uint8_t*, int, int, int, const uint16_t*, int, float*, int, cudaStream_t) { return false; }
@@ -2050,6 +2112,7 @@ void dense_release() {
     }
 #endif
     std::lock_guard<std::mutex> lk(g_dw_mu);
+    if (!dense_map().empty()) scratch_epoch_bump();
     for (auto& kv : dense_map()) {
         grouped_free(kv.second.g);
         cudaFree(kv.second.part);
@@ -2116,6 +2179,9 @@ static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, con
     }
     if (g_pf_i8_dense <= 0) return false;
     const int halo_m = halo_q4_mode(dev);
+    const int r9700_m = r9700_pf_mode(dev);
+    static const bool r9700_reuse = r9700_pf_env_sub("STRATA_R9700_Q4_PF_REUSE", true);
+    const bool r9700_reuse_ok = r9700_m != 0 && r9700_reuse;
     if (rows <= 8) {
         if (W && split_mode == 0 && halo_m == 2 && code == 8 && N >= 16) {
             const unsigned blocks = static_cast<unsigned>((N + 3) / 4);
@@ -2133,21 +2199,51 @@ static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, con
     }
     if (code != 4 && code != 5 && code != 6 && code != 8) return false;
     if (!tc8_available(dev)) return false;
-    if (split_mode >= 2 && halo_m == 0) return false;
+    if (split_mode >= 2 && halo_m == 0 && !r9700_reuse_ok) return false;
     static const int halo_ns = halo_q4_env_sub_int("STRATA_HALO_Q4_PF_I8_NS", 1);   // FAST default: 1-slice INT8 WMMA (36/36 golden PASS; =2 restores 2-slice)
-    const int i8 = (halo_m == 2 && (halo_ns == 1 || halo_ns == 2)) ? halo_ns : tc8_ns(g_pf_i8_dense);
+    static const int r9700_ns = r9700_pf_env_sub_int("STRATA_R9700_Q4_PF_I8_NS", 2);
+    const int i8 = (halo_m == 2 && (halo_ns == 1 || halo_ns == 2)) ? halo_ns
+                 : (r9700_m == 2 && (r9700_ns == 1 || r9700_ns == 2)) ? r9700_ns
+                 : tc8_ns(g_pf_i8_dense);
     DenseWsH* ws;
     {
         std::lock_guard<std::mutex> lk(g_dw_mu);
         ws = &dense_map()[s];
     }
+    static const bool r9700_f16 = r9700_pf_env_sub("STRATA_R9700_Q4_PF_F16_WMMA", true);
+    if (W && r9700_m == 2 && r9700_f16 && N >= 32) {
+        if (r9700_f16_prep_mode(ws->g, x_in, static_cast<size_t>(N), K, split_mode, s)) {
+            const int nsb16 = K >> 8;
+            const int nq16 = (N >= 128) ? 4 : ((N >= 64) ? 2 : 1);
+            const int bn16 = 2 * nq16 * 16;
+            const int blk16 = ((rows + 127) / 128) * ((N + bn16 - 1) / bn16);
+            int z16 = 1;
+            while (blk16 * z16 < 128 && z16 < 8 && nsb16 % (z16 * 2) == 0 && nsb16 / (z16 * 2) >= 2) z16 *= 2;
+            float* dst16 = out;
+            int str16 = out_stride;
+            size_t zs16 = 0;
+            if (z16 > 1) {
+                const size_t need16 = static_cast<size_t>(z16) * N * rows;
+                if (need16 > ws->part_cap) {
+                    cudaFree(ws->part); ws->part = nullptr; ws->part_cap = 0;
+                    if (cudaMalloc(reinterpret_cast<void**>(&ws->part), need16 * 4) != cudaSuccess) { ws->part = nullptr; z16 = 1; }
+                    else ws->part_cap = need16;
+                }
+                if (z16 > 1) { dst16 = ws->part; str16 = rows; zs16 = static_cast<size_t>(N) * rows; }
+            }
+            r9700_f16_dir_wire_code(code, nq16, W, rows, K, N, ws->g, dst16, str16, zs16, z16, s);
+            if (z16 > 1) k_sum_z<<<static_cast<unsigned>((static_cast<size_t>(N) * rows + 255) / 256), 256, 0, s>>>(ws->part, z16, zs16, N, rows, out, out_stride);
+            return true;
+        }
+    }
     const size_t elems = static_cast<size_t>(N) * static_cast<size_t>(K);
     if (split_mode == 1) {
-        if (halo_m == 0 || elems > ws->g.x_cap || !ws->g.xh || !ws->g.xs) {
+        if ((halo_m == 0 && !r9700_reuse_ok) || elems > ws->g.x_cap || !ws->g.xh || !ws->g.xs) {
             if (!tc8_split(ws->g, static_cast<const float*>(x_in), static_cast<size_t>(N), K, i8, s)) return false;
         }
     } else if (split_mode == 2 || split_mode == 3) {
         if (elems > ws->g.x_cap || !ws->g.xh || !ws->g.xl || !ws->g.xs) {
+            scratch_epoch_bump();
             cudaFree(ws->g.xh); cudaFree(ws->g.xl); cudaFree(ws->g.xm); cudaFree(ws->g.xs);
             ws->g.xh = ws->g.xl = ws->g.xm = nullptr;
             ws->g.xs = nullptr;
@@ -2188,6 +2284,7 @@ static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, con
         if (z > 1) {
             const size_t need = static_cast<size_t>(z) * N * rows;
             if (need > ws->part_cap) {
+                scratch_epoch_bump();
                 cudaFree(ws->part);
                 ws->part = nullptr;
                 ws->part_cap = 0;
@@ -2197,6 +2294,13 @@ static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, con
             dst_d = ws->part;
             stride_d = rows;
             zstride_d = static_cast<size_t>(N) * rows;
+        }
+        static const bool r9700_wire = r9700_pf_env_sub("STRATA_R9700_Q4_PF_WIRE", true);
+        if (W && r9700_m != 0 && r9700_wire) {
+            if (i8 >= 2) r9700_dir_wire_code<2>(code, nq, W, rows, K, N, ws->g, dst_d, stride_d, zstride_d, z, s);
+            else r9700_dir_wire_code<1>(code, nq, W, rows, K, N, ws->g, dst_d, stride_d, zstride_d, z, s);
+            if (z > 1) k_sum_z<<<static_cast<unsigned>((static_cast<size_t>(N) * rows + 255) / 256), 256, 0, s>>>(ws->part, z, zstride_d, N, rows, out, out_stride);
+            return true;
         }
         static const bool halo_wire = halo_q4_env_sub("STRATA_HALO_Q4_DIR_WIRE", true);
         if (W && halo_m != 0 && halo_wire) {
@@ -2216,6 +2320,7 @@ static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, con
         if (!q || !e) {   // no packed copy: decode the matrix into a scratch (per call)
             const size_t nq_b = static_cast<size_t>(rows) * K, ne = static_cast<size_t>(rows) * (K >> 6);
             if (nq_b > ws->dq_cap) {
+                scratch_epoch_bump();
                 cudaFree(ws->dq);
                 ws->dq = nullptr;
                 ws->dq_cap = 0;
@@ -2223,6 +2328,7 @@ static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, con
                 ws->dq_cap = nq_b;
             }
             if (ne > ws->de_cap) {
+                scratch_epoch_bump();
                 cudaFree(ws->de);
                 ws->de = nullptr;
                 ws->de_cap = 0;
@@ -2268,6 +2374,7 @@ static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, con
     if (nz > 1) {
         const size_t need = static_cast<size_t>(nz) * N * rows;
         if (need > ws->part_cap) {
+            scratch_epoch_bump();
             cudaFree(ws->part);
             ws->part = nullptr;
             ws->part_cap = 0;
@@ -2302,6 +2409,7 @@ bool dense_gemm_fwht_h16(const uint8_t* W, int code, int rows, int K, const uint
 void dense_release() {
     halo_q8_release();
     std::lock_guard<std::mutex> lk(g_dw_mu);
+    if (!dense_map().empty()) scratch_epoch_bump();
     for (auto& kv : dense_map()) {
         grouped_free(kv.second.g);
         cudaFree(kv.second.part);
@@ -2331,7 +2439,10 @@ void grouped_tc_route(GroupWork& w, const int* idx, int P, cudaStream_t s) {
 void grouped_tc_route_rdna23(GroupWork& w, const int* idx, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, cudaStream_t s) {
     static const int force = std::getenv("STRATA_Q4_TC_TN") ? std::atoi(std::getenv("STRATA_Q4_TC_TN")) : 0;
     const int avg = P / std::max(1, w.n_exp);
-    w.tn = (force == 16 || force == 32 || force == 64) ? force : avg >= 40 ? 64 : avg >= 12 ? 32 : 16;
+    static const bool r9700_f16_tn = r9700_pf_env_sub("STRATA_R9700_Q4_PF_F16_WMMA", true);
+    const bool allow_128 = r9700_pf_fast() && r9700_f16_tn;
+    w.tn = (force == 16 || force == 32 || force == 64 || (force == 128 && allow_128)) ? force
+         : (allow_128 && avg >= 80) ? 128 : avg >= 40 ? 64 : avg >= 12 ? 32 : 16;
     if (w.n_exp > 256 || !desc) {
         grouped_tc_route(w, idx, P, s);
         return;

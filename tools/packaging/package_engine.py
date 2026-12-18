@@ -169,14 +169,38 @@ def select(src: Path, entrypoint: str, *, tree: bool, include: list[str]) -> lis
 MAIN_ROUTE_FEATURE = "strata_on_main"
 Q4_LITE_SHAPE = "q4_lite"
 MAIN_ROUTE_BACKENDS = ("cuda", "hip", "sycl")
+#: the capability word of a CUDA q4_lite package whose main route keeps the experts without a cache slot in a page-locked RAM tier (engine 0.1.80+, oneeng-0232): the Control moves an
+#: installed v2 .strata file to the main route only when the engine declares it (qwen4_family.MAIN_ROUTE_FOR_LEGACY_BACKENDS)
+Q4S_TIER_FEATURE = "strata_q4s_tier"
+Q4S_TIER_BACKENDS = ("cuda",)
+#: the capability word of a CUDA q4_lite package whose `strata` takes --spec-long-ctx N (oneeng-0232): the Control's main route then runs --spec 3 --spec-long-ctx 3072 (qwen4_family.MAIN_SPEC_DEEP)
+SPEC_LONG_FEATURE = "strata_spec_long_ctx"
+SPEC_LONG_BACKENDS = ("cuda",)
+#: THE PACKAGING SWITCH of the one-engine decision (owner, 2026-12-14, release 0.2.32; AMD 2026-12-16, release 0.2.34): the backends whose q4_lite packages may carry the program `strata-q4-lite`: NONE.
+#: Every package holds `strata` alone and every Qwen4 .strata tier runs on it (qwen4_family.Q4LITE_BACKENDS / PACKAGE_PROGRAMS); build() refuses a q4_lite package that contains it, and no build script builds it
+#: (0.2.32 dropped it from cuda, sycl and metal; 0.2.33 still packed it for hip).  terminal/tools/test_qwen4_offered_builds.py pins the three tables to each other.
+Q4LITE_PROGRAM = "strata-q4-lite"
+Q4LITE_PACKAGE_BACKENDS: tuple = ()
 
 
-def capability_words(shape: str, backend: str, features: list[str] | None = None) -> list[str]:
+#: the capability word of a q4_lite SYCL package that carries the picture reader `strata-vision`: its main `strata` route reads pictures (qwen4_family.ENGINE_CAPABILITY_FLAGS["main_pictures"]).  A package without the reader
+#: (0.1.79, 0.1.80) declares no such word, and the Control keeps Read pictures on strata-q4-lite there.
+MAIN_PICTURES_FEATURE = "strata_vision"
+MAIN_PICTURES_BACKENDS = ("sycl",)
+
+
+def capability_words(shape: str, backend: str, features: list[str] | None = None, has_reader: bool = False) -> list[str]:
     """The manifest's `features` words: the ones the caller names, plus `strata_on_main` for every q4_lite shape package on cuda / hip / sycl (the SYCL `port` variant too: its `strata` is the same q4_lite
     geometry engine, with the Q4S expert route compiled in, and the Control's default main route on Intel needs the word; the port's own word `strata_tiers` is added by build_sycl_port_*)."""
     words = list(features or [])
     if shape == Q4_LITE_SHAPE and backend in MAIN_ROUTE_BACKENDS and MAIN_ROUTE_FEATURE not in words:
         words.append(MAIN_ROUTE_FEATURE)               # the q4_lite package's `strata` runs the Qwen4 .strata tiers on the main route (Q4S): the Control reads this word (qwen4_family.ENGINE_CAPABILITY_FLAGS["strata_on_main"])
+    if shape == Q4_LITE_SHAPE and backend in Q4S_TIER_BACKENDS and Q4S_TIER_FEATURE not in words:
+        words.append(Q4S_TIER_FEATURE)                 # its strata has the page-locked tier (generate.cpp, Q4sExpertSource::pin_tier)
+    if shape == Q4_LITE_SHAPE and backend in SPEC_LONG_BACKENDS and SPEC_LONG_FEATURE not in words:
+        words.append(SPEC_LONG_FEATURE)                # its strata takes --spec-long-ctx (generate.cpp)
+    if has_reader and shape == Q4_LITE_SHAPE and backend in MAIN_PICTURES_BACKENDS and MAIN_PICTURES_FEATURE not in words:
+        words.append(MAIN_PICTURES_FEATURE)            # the package holds strata-vision: the main route reads pictures with it (CUDA / HIP packages need no word: the table says it)
     return sorted(set(words))
 
 
@@ -220,7 +244,11 @@ def build(src: Path, backend: str, version: str, target: str, out: Path, *, entr
     staging.mkdir(parents=True)
     try:
         files = []
-        for rel in select(src, entrypoint, tree=tree, include=include or []):
+        chosen = select(src, entrypoint, tree=tree, include=include or [])
+        if shape == Q4_LITE_SHAPE and backend not in Q4LITE_PACKAGE_BACKENDS and any(Path(rel).name.lower() in (Q4LITE_PROGRAM, Q4LITE_PROGRAM + ".exe") for rel in chosen):
+            raise SystemExit(f"refusing to package {Q4LITE_PROGRAM} in a {backend} {shape} package: one engine (owner decision 2026-12-14, AMD 2026-12-16), no package carries it "
+                             f"({', '.join(Q4LITE_PACKAGE_BACKENDS) or 'none'}); every Qwen4 .strata tier runs on `strata`")
+        for rel in chosen:
             destination = staging / rel
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src / rel, destination)
@@ -242,7 +270,7 @@ def build(src: Path, backend: str, version: str, target: str, out: Path, *, entr
                     "entrypoint": entrypoint, "files": files, "signature": None}
         if shape:
             manifest["shape"] = shape
-        words = capability_words(shape, backend, features)
+        words = capability_words(shape, backend, features, has_reader=any(f["path"] in READER_NAMES for f in files))
         if words:
             manifest["features"] = words
         if variant:
@@ -433,6 +461,8 @@ def main(argv: list[str] | None = None) -> int:
         if not vendor or not version:
             ap.error(f"--min-driver {item!r} is not VENDOR=VERSION")
         drivers[vendor] = version
+    if a.min_runtime and not re.fullmatch(r"\d+\.\d+\.\d+(\.\d+)?", a.min_runtime):
+        ap.error(f"--min-runtime {a.min_runtime!r} is not a Control version like 0.1.81")
     a.out.mkdir(parents=True, exist_ok=True)
     folder = build(a.src, a.backend, a.version, a.platform or host_platform(), a.out, entry=a.entrypoint,
                    archs=tuple(a.arch), min_driver=drivers, build_id=a.build_id, min_runtime=a.min_runtime,

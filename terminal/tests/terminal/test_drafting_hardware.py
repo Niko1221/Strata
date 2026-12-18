@@ -396,7 +396,8 @@ class TheTerminalStep(unittest.TestCase):
         self.assertEqual(flow.index("drafting"), flow.index("pictures") + 1)
         self.assertIn("drafting", self.flow("gyro", ("hip", ["gfx1151"])))
         self.assertIn("drafting", self.flow("unsloth", ("cuda", ["sm_120"])))
-        for family in ("swift", "coder", "nvfp4", "qwen36", None):
+        self.assertIn("drafting", self.flow("coder", ("cuda", ["sm_120"])), "the Coder has the step too (owner 2026-12-15: Auto = DFlash2 + menu)")
+        for family in ("swift", "nvfp4", "qwen36", None):
             self.assertNotIn("drafting", self.flow(family, ("cuda", ["sm_120"])), family)
         self.assertIn("drafting", self.flow("qwen", ("sycl", [])))
         for hardware in (("cpu", []), (None, [])):

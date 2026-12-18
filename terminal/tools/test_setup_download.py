@@ -79,7 +79,7 @@ class Server:
 
     def handle(self, h, head):
         path = h.path.split("?")[0]
-        if self.redirect and path == "/" + NAME:
+        if self.redirect and not path.startswith("/cdn/"):         # (any path: a repository's file is not at "/<NAME>")
             with self.lock:
                 self.redirects += 1
             h.send_response(302)
