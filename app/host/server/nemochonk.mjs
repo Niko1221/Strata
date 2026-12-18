@@ -40,28 +40,60 @@ export const isNemochonk = config => config?.arch === NEMOCHONK_ARCH || /(^|[\\/
 export const isNemochonkFamily = family => family === NEMOCHONK_FAMILY;
 /** A loaded instance (or a model id / API model id): NemoChonk-Nano-95B-A7B. */
 export const isNemochonkInstance = instance => instance?.arch === NEMOCHONK_ARCH || /^nemochonk/i.test(String(instance?.model ?? instance?.apiModelId ?? instance?.modelId ?? ''));
-/** The pictures shard of a NemoChonk run config: the key `nemochonk_vision`, else the `--vision <shard.strata>` of its args; null when there is none. */
+/** The pictures shard of a NemoChonk run config: the key `nemochonk_vision`, else the `--mmproj` (the engine's own flag, what the launcher writes) or `--vision` <shard.strata> of its args; null when there is none. */
 export function nemochonkVisionShard(config) {
   if (!isNemochonk(config)) return null;
   const key = config?.[NEMOCHONK_VISION_KEY];
   if (typeof key === 'string' && key.length > 0) return key;
   if (!Array.isArray(config?.args)) return null;
-  const at = config.args.indexOf('--vision');
+  const at = ['--mmproj', '--vision'].map(flag => config.args.indexOf(flag)).find(i => i >= 0) ?? -1;
   if (at < 0 || at + 1 >= config.args.length) return null;
   const val = config.args[at + 1];
   return typeof val === 'string' && val.length > 0 && !val.startsWith('--') ? val : null;
 }
-/** Strip `--vision FILE` (and a `--vision-max-pixels N` picture size cap) from a NemoChonk args list: both belong to the picture reader. */
+/** Strip `--mmproj FILE` / `--vision FILE` (and a `--vision-max-pixels N` picture size cap, a `--vision-device D`) from a NemoChonk args list: both belong to the picture reader. */
 export function withoutNemochonkVision(args) {
   const list = (Array.isArray(args) ? args : []).map(String), out = [];
   for (let i = 0; i < list.length; i++) {
-    if (list[i] === '--vision' || list[i] === '--vision-max-pixels') {
+    if (list[i] === '--mmproj' || list[i] === '--vision' || list[i] === '--vision-max-pixels' || list[i] === '--vision-device') {
       if (i + 1 < list.length && !list[i + 1].startsWith('--')) i++;
       continue;
     }
     out.push(list[i]);
   }
   return out;
+}
+/**
+ * Where the pictures are read (owner rule 12-18): the Pixtral reader (the Vision shard, 1.62 GiB) runs on the processor and its RAM on a graphics card of LESS than 24 GB, on the card from 24 GB up,
+ * and a unified-memory PC (Strix Halo, a Mac, DGX Spark) counts as 24 GB or more. The run config's `nemochonk_vision_device` (cpu | gpu; the launcher writes it) says it; a person's choice (the Image encoder
+ * device menu: GPU or CPU) wins, Automatic follows the rule. Mirrors src/lib/nemochonk-pictures.ts (the Models page's note and fit figures); tests/nemochonk-vision-device.test.mjs pins both.
+ */
+export const NEMOCHONK_VISION_DEVICE_KEY = 'nemochonk_vision_device';
+export const NEMOCHONK_VISION_DEVICES = Object.freeze(['cpu', 'gpu']);
+export const NEMOCHONK_VISION_GIB = 1.62;
+export const NEMOCHONK_VISION_GPU_MIN_GB = 24;
+const REPORTED_SLACK_GB = 0.5;      // a "24 GB" card reports a little under 24
+export const isUnifiedCard = card => !!card && (card.uma === true || Number(card.unified_gb) > 0);
+/** The biggest usable card of a hardware report (the one the picture reader would run on). */
+export const nemochonkPicturesCard = hardware => [...(hardware?.gpus ?? [])].filter(g => g && g.usable !== false).sort((a, b) => (Number(b.vram_gb) || 0) - (Number(a.vram_gb) || 0))[0] ?? null;
+/** "cpu" or "gpu": the choice (cpu / gpu) wins; Automatic (anything else): unified memory or a card of 24 GB or more reads on the card, the rest on the processor. */
+export function nemochonkVisionDevice(card, choice) {
+  if (choice === 'cpu' || choice === 'gpu') return choice;
+  if (isUnifiedCard(card)) return 'gpu';
+  const vram = Number(card?.vram_gb);
+  return Number.isFinite(vram) && vram >= NEMOCHONK_VISION_GPU_MIN_GB - REPORTED_SLACK_GB ? 'gpu' : 'cpu';
+}
+/** What the reader takes: RAM on the processor, video memory on the card. */
+export const nemochonkVisionCost = device => device === 'cpu' ? { ram_gb: NEMOCHONK_VISION_GIB, vram_gb: 0 } : { ram_gb: 0, vram_gb: NEMOCHONK_VISION_GIB };
+/** The run config's saved word (cpu | gpu) or null (nothing saved: the rule decides). */
+export const nemochonkSavedVisionDevice = config => NEMOCHONK_VISION_DEVICES.includes(config?.[NEMOCHONK_VISION_DEVICE_KEY]) ? config[NEMOCHONK_VISION_DEVICE_KEY] : null;
+/** The Read pictures word of a Load (yes | no | cpu | gpu) written into a NemoChonk run config: a picture reader on the card or the processor goes into `nemochonk_vision_device`, Automatic (yes) writes
+ *  what the rule gives for this PC, no leaves the shard and the device word out of the start. Returns the config's changed keys (null = delete the key). */
+export function nemochonkVisionPatch(word, card) {
+  if (word === 'no') return { [NEMOCHONK_VISION_KEY]: null, [NEMOCHONK_VISION_DEVICE_KEY]: null };
+  if (word === 'cpu' || word === 'gpu') return { [NEMOCHONK_VISION_DEVICE_KEY]: word };
+  if (word === 'yes') return { [NEMOCHONK_VISION_DEVICE_KEY]: nemochonkVisionDevice(card, null) };
+  return {};
 }
 /** The "Effort by default" of a saved NemoChonk run config as the settings screen says it (key `reasoning_effort`): off, low, high (also when absent: the model's default) or max. */
 export const nemochonkEffortChoice = config => {

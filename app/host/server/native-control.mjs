@@ -4,7 +4,7 @@ import { createJobStore } from './native-job-store.mjs';
 import { isHy4, isHy4Family, isHy4Gguf, isHy4GgufModel, hy4VisionShard, withoutHy4Vision, withoutHy4GgufDrafting } from './hy4.mjs';
 import { isInkling, isInklingFamily, inklingVisionShard, withoutInklingVision } from './inkling.mjs';
 import { ling32ReserveArgs, isLing32, isLing32Family, ling32VisionShard, LING32_ARCH, LING32_MTP_KEY, LING32_MTP_FILE, LING32_MTP_MODE_KEY, ling32MtpChoice, ling32MtpPatch, ling32SkipChoice, ling32WithSkip, withoutLing32Skip, LING32_SKIP_FLAG, LING32_SKIP_MEDIUM, LING32_SKIP_CHOICES, LING32_READY_S, LING32_DRAIN_S } from './ling32.mjs';
-import { isNemochonk, isNemochonkFamily, nemochonkMtpChoice, nemochonkMtpPatch, nemochonkVisionShard, NEMOCHONK_ARCH, NEMOCHONK_DMTP5_KEY, NEMOCHONK_DMTP5_FILE, NEMOCHONK_READY_S, NEMOCHONK_DRAIN_S, nemochonkEffortChoice, nemochonkEffortPatch } from './nemochonk.mjs';
+import { nemochonkVisionPatch, nemochonkPicturesCard, isNemochonk, isNemochonkFamily, nemochonkMtpChoice, nemochonkMtpPatch, nemochonkVisionShard, NEMOCHONK_ARCH, NEMOCHONK_DMTP5_KEY, NEMOCHONK_DMTP5_FILE, NEMOCHONK_READY_S, NEMOCHONK_DRAIN_S, nemochonkEffortChoice, nemochonkEffortPatch } from './nemochonk.mjs';
 import { isQwen4, isQwen4Family, QWEN4_ARCH, QWEN4_MTP_KEY, QWEN4_MTP_FILE, QWEN4_MTP_MODE_KEY, qwen4MtpChoice, qwen4MtpPatch, qwen4EffortChoice, qwen4EffortPatch, qwen4LoopChoice, qwen4LoopPath, qwen4WithLoop, qwen4WithoutStaleLoop, QWEN4_LOOP_CHOICES, qwen4LoopReadyFor, qwen4ParallelFor, qwen4MtpReadyFor, qwen4VisionReadyFor, withoutQwen4Vision, QWEN4_LOOP_MISSING, QWEN4_READY_S, QWEN4_DRAIN_S, qwen4RamReserveArgs, qwen4VramReserveArgs } from './qwen4.mjs';
 import { isNativeStrata, isNativeStrataFamily, nativeStrataVisionShard, withoutNativeStrataVision } from './native-strata.mjs';
 import { metricsPowerW, noteEnginePower } from './energy-meter.mjs';
@@ -686,6 +686,8 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   /* The Qwen engine's --vision stands alone, so it goes (with a picture word after it, if an older file has one); Hy4-Flash & Inkling-2-Mini pass --vision <shard.strata> directly in args and keep it unless pictures are turned off. */
   if(isNativeStrata(cfg)){if((noReader||args.vision==='no'||(args.vision===undefined&&config.ui_vision_enabled===false))&&Array.isArray(cfg.args))cfg.args=withoutNativeStrataVision(cfg,cfg.args);}
   else if(!cfg.vision&&Array.isArray(cfg.args))cfg.args=withoutVisionFlag(cfg.args);
+  /* NemoChonk: the picture reader runs on the processor below a 24 GB card and on the card from 24 GB (unified memory counts as 24 GB or more); the Load's word (cpu / gpu / yes = Automatic / no) goes into the run config's nemochonk_vision_device, no takes the shard out of this start */
+  if(isNemochonk(cfg)&&(noReader||args.vision!==undefined)){for(const [k,v] of Object.entries(nemochonkVisionPatch(noReader?'no':args.vision,nemochonkPicturesCard(snapshot.hardware)))){if(v===null)delete cfg[k];else cfg[k]=v;}}
   /* Ling-3.2-Air: its draft layer is the MTP sidecar named by "ling32_mtp" in the run config (serve turns it into the engine's flags). The "Draft layer (MTP)" switch off leaves the key out of this start (the saved file keeps it); on, with no key saved, takes the sidecar the installer put beside the model. "drafting": "off" in a Ling file only says there is no Qwen draft pack. */
   if(isQwen4(cfg)&&cfg.q4_loop!==undefined){const choice=cfg.q4_loop;delete cfg.q4_loop;if(QWEN4_LOOP_CHOICES.includes(choice)){const path=qwen4LoopPath(cfg,repo());if(choice==='on'&&qwen4LoopReadyFor(cfg)&&!path)throw new Error(QWEN4_LOOP_MISSING);const done=qwen4WithLoop(cfg,choice,path);for(const k of Object.keys(cfg))if(!(k in done))delete cfg[k];Object.assign(cfg,done);}}else if(!isQwen4(cfg))delete cfg.q4_loop;   /* Loop (2 steps), off unless chosen: the key and the two flags, or neither */
   if(isQwen4(cfg)){const clean=qwen4WithoutStaleLoop(cfg);if(clean!==cfg){for(const k of Object.keys(cfg))if(!(k in clean))delete cfg[k];Object.assign(cfg,clean);}}   /* Loop Off: no Loop flag of either spelling in this start's args or user_args */
@@ -933,7 +935,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
       else{job.summary=PICTURES_WORDS.download;if(total>0)job.result={install:{download:{file:'picture reader',done_gb:done/1e9,total_gb:total/1e9,remaining_gb:Math.max(0,total-done)/1e9,percent:Math.min(99,Math.floor(100*done/total))}}};}
       emit();}});
     if(job.state!=='running')return keep;
-    const nextArgs=[...withoutNativeStrataVision(config,config.args),'--vision',got.mmproj];
+    const nextArgs=[...withoutNativeStrataVision(config,config.args),isNemochonk(config)?'--mmproj':'--vision',got.mmproj];
     const next={...config,args:nextArgs,...(Array.isArray(config.args_written)?{args_written:[...nextArgs]}:{})};
     writeModelConfig(configFile,next);
     if(got.note)append(args.model,`Picture files: ${got.note}`);
