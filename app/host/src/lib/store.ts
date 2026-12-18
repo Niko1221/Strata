@@ -105,6 +105,8 @@ export interface AppState {
   replyWidth: ReplyWidth;
   /** Chats show a button in the toolbar that cycles their own reply width; off follows the global Reply width. */
   replyWidthToggle: boolean;
+  /** The work log shows when each step began, groups repeated steps into one line and marks the slow ones. */
+  readableWorkLog: boolean;
   motion: 'system' | 'full' | 'reduced';
   /** Translucent materials, or flat surfaces for anyone who prefers them. */
   transparency: 'translucent' | 'opaque';
@@ -214,6 +216,7 @@ export interface Prefs {
   replyWidth: ReplyWidth;
   /** Show the per-chat reply width button in chat toolbars; off makes every chat follow the global Reply width. */
   replyWidthToggle: boolean;
+  readableWorkLog: boolean;
   motion: 'system' | 'full' | 'reduced';
   transparency: 'translucent' | 'opaque';
   uiScale: number;
@@ -278,6 +281,7 @@ const PREFS_DEFAULTS: Prefs = {
   density: 'comfortable',
   replyWidth: 'comfortable',
   replyWidthToggle: true,
+  readableWorkLog: true,
   motion: 'system',
   transparency: 'translucent',
   uiScale: DEFAULT_UI_SCALE,
@@ -371,6 +375,7 @@ function loadPrefs(): Prefs {
         whileBusy: validWhileBusy(parsed.whileBusy) ? parsed.whileBusy : 'wait',
         replyWidth: validReplyWidth(parsed.replyWidth),
         replyWidthToggle: parsed.replyWidthToggle !== false,
+        readableWorkLog: parsed.readableWorkLog !== false,
         chatDefaults: validChatDefaults(parsed.chatDefaults),
         transparency: linuxTransparency(parsed.transparency === 'opaque' ? 'opaque' : 'translucent'),
       };
@@ -414,6 +419,7 @@ let state: AppState = {
   density: prefs.density,
   replyWidth: prefs.replyWidth,
   replyWidthToggle: prefs.replyWidthToggle,
+  readableWorkLog: prefs.readableWorkLog,
   motion: prefs.motion,
   transparency: prefs.transparency,
   uiScale: prefs.uiScale,
@@ -684,6 +690,7 @@ function savePrefs() {
     density: state.density,
     replyWidth: state.replyWidth,
     replyWidthToggle: state.replyWidthToggle,
+    readableWorkLog: state.readableWorkLog,
     motion: state.motion,
     transparency: state.transparency,
     uiScale: state.uiScale,
@@ -775,6 +782,7 @@ export function resetAppearance() {
     density: PREFS_DEFAULTS.density,
     replyWidth: PREFS_DEFAULTS.replyWidth,
     replyWidthToggle: PREFS_DEFAULTS.replyWidthToggle,
+    readableWorkLog: PREFS_DEFAULTS.readableWorkLog,
     motion: PREFS_DEFAULTS.motion,
     transparency: (() => { try { localStorage.removeItem(TRANSPARENCY_CHOSEN_KEY); } catch { /* nothing saved */ } return linuxTransparency(PREFS_DEFAULTS.transparency); })(),
     uiScale: PREFS_DEFAULTS.uiScale,
@@ -813,6 +821,12 @@ export function setReplyWidth(replyWidth: ReplyWidth) {
 
 export function setReplyWidthToggle(replyWidthToggle: boolean) {
   set({ replyWidthToggle });
+  savePrefs();
+}
+
+/** Settings > Reading & focus: the work log shows step times, groups repeated steps and marks slow ones. */
+export function setReadableWorkLog(readableWorkLog: boolean) {
+  set({ readableWorkLog });
   savePrefs();
 }
 
