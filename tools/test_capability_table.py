@@ -47,8 +47,8 @@ class CapabilityTable(unittest.TestCase):
         ev = self.release["engine_version"]            # the release's engine version, not a literal (the 0.2.26 stamp moved it to 0.1.74 and left this test at 0.1.73)
         self.assertEqual(ct.packages(self.release, fam)["intel_win"], [("sycl", ev)])
         self.assertIn("strata-engine-%s-windows-x86_64-sycl.tar.gz" % ev, self.release["assets"])
-        self.assertIn("strata-inkling-%s-windows-x86_64-sycl.tar.gz" % ev, self.release["assets"])
-        self.assertIn("strata-ling32-%s-windows-x86_64-sycl.tar.gz" % ev, self.release["assets"])
+        for fam_pkg in ("strata-inkling", "strata-ling32"):        # 0.2.34: these families are carried at their 0.1.83 packages (not rebuilt), so any version
+            self.assertTrue(any(a.startswith(fam_pkg + "-") and a.endswith("-windows-x86_64-sycl.tar.gz") for a in self.release["assets"]), fam_pkg)
 
     def test_the_version_line_names_carried_packages(self):
         rel = {"product_version": "0.2.14", "control_version": "0.1.60", "engine_version": "0.1.60",

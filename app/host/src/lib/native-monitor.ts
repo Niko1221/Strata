@@ -62,6 +62,7 @@ export function nativeMonitorData(native:NativeState,inventory:Hardware|null,sel
  }
  const totals=scoped.map(instance=>instance.metrics?.totals);
  const tokenTotal=(key:string)=>total(totals.map(item=>value(item?.[key])));
+ const cache = selected?.metrics?.conversation_cache;
  const throughput=active&&[live?.tok_s,live?.prefill_tok_s_mean].some(hasReading)||requests.some(r=>[r.tps,r.promptTps].some(hasReading))||history.some(s=>[s.outputTps,s.promptTps].some(n=>hasReading(n)&&n>0));
  return{phase:modelState.monitorPhase,phaseLabel:modelState.detail,variantId:selected?.model??null,
   telemetry:{throughput:throughput?'engine':'unavailable',thermals:hardware?'sensor':'unavailable',memory:hardware?'sensor':'unavailable',context:selected&&hasReading(used)?'reported':'unavailable'},
@@ -70,6 +71,31 @@ export function nativeMonitorData(native:NativeState,inventory:Hardware|null,sel
   context:{usedTokens:used,maxTokens:maxContext,pct:hasReading(used)&&maxContext>0?used/maxContext*100:NaN},expertCache:{used:reading(engine?.expert_slots),total:reading(engine?.experts),memoryGb:hasReading(engine?.expert_cache_mib)?engine.expert_cache_mib/1024:null,source:engine&&hasReading(engine.expert_slots)?'engine':'unavailable'},
   hardware:{gpus,cpuLoad:value(hardware?.cpu_pct??hardware?.cpu),gpuLoad:value(hardware?.gpu_util),vramUsedGb:bytes(hardware?.gpu_mem_used),vramTotalGb:gpuCapacity(inventory?.gpus??[]),ramUsedGb:bytes(hardware?.ram_used),ramTotalGb:bytes(hardware?.ram_total)??inventory?.memory.totalGb??NaN,gpuTempC:value(hardware?.gpu_temp),tempLimitC:90,powerW:value(hardware?.gpu_power),powerLimitW:value(hardware?.gpu_power_limit),pcieRxMbs:value(hardware?.gpu_pcie_rx_mb),diskReadGbs:hasReading(hardware?.disk_read_mb)?hardware.disk_read_mb/1024:null,diskWriteMbs:value(hardware?.disk_write_mb)},history,requests,
   mcp:raw?.mcp?{servers:raw.mcp.servers??[],tools:raw.mcp.tools??0}:undefined,
+  conversationCache: cache
+    ? {
+        source: 'engine',
+        enabled: cache.enabled,
+        parked: cache.parked,
+        slots: cache.slots,
+        memoryGb: bytes(cache.bytes) ?? undefined,
+        budgetGb: hasReading(cache.budget_mib) ? cache.budget_mib / 1024 : undefined,
+        parks: cache.parks,
+        restores: cache.restores,
+        evictions: cache.evictions,
+        lastEvent: cache.last_event,
+        lastAt: cache.last_at,
+        lastTokens: cache.last_tokens,
+        requests: cache.requests,
+        requestsReused: cache.requests_reused,
+        lastPrompt: cache.last_prompt,
+        lastReused: cache.last_reused,
+        diskOn: cache.disk_on === true,
+        diskFiles: cache.disk_files,
+        diskMemoryGb: hasReading(cache.disk_mib) ? cache.disk_mib / 1024 : undefined,
+        diskWrites: cache.disk_writes,
+        diskReads: cache.disk_reads,
+      }
+    : undefined,
   totals:{tokensIn:tokenTotal('prompt_tokens'),tokensOut:tokenTotal('output_tokens'),requests:tokenTotal('requests'),avgTps:NaN,since:selected?.loadedAt??instances[0]?.loadedAt??new Date().toISOString(),ttftMs:NaN,cachedTokens:tokenTotal('reused'),uncachedTokens:tokenTotal('prompt_tokens')-tokenTotal('reused'),promptMs:hasReading(tokenTotal('prompt_ms'))?tokenTotal('prompt_ms'):undefined,decodeMs:hasReading(tokenTotal('decode_ms'))?tokenTotal('decode_ms'):undefined}
  };
 }

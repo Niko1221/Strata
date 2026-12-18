@@ -1,531 +1,533 @@
 {
- "_about": "Hakua 0.12.7 unsigned Windows x64 manual release. Upstream and historical records are independent.",
- "tag": "v0.12.7",
- "product_version": "0.12.7",
- "control_version": "0.8.2",
- "engine_version": "0.11.15",
- "planned_families": [
-  "ling32"
- ],
- "distribution": "unsigned-manual",
- "windows_qualified": true,
- "installer_names": [
-  "Strata-0.12.7-windows-x64-setup.exe"
- ],
- "assets": [
-  "Strata-0.12.7-windows-x64-setup.exe",
-  "Strata-0.12.7-windows-x64-portable.zip",
-  "SHA256SUMS"
- ],
- "upstream": {
-  "_about": "The release the current docs describe. tools/release_manifest.py --write puts these values into the version lines and installer file names of the current pages; --check fails when a page or a version source disagrees. Historical pages (release notes, measurements, history/) keep their own versions.",
-  "tag": "v0.2.32",
-  "published": "2026-12-15",
-  "product_version": "0.2.32",
-  "terminal_version": "0.2.32",
-  "control_version": "0.1.82",
-  "engines_from": "v0.2.32",
-  "engine_version": "0.1.81",
+  "_about": "Hakua 0.12.7 unsigned Windows x64 manual release. Upstream and historical records are independent.",
+  "tag": "v0.12.7",
+  "product_version": "0.12.7",
+  "control_version": "0.8.2",
+  "engine_version": "0.11.15",
   "planned_families": [
-   "ling32"
+    "ling32"
+  ],
+  "distribution": "unsigned-manual",
+  "windows_qualified": true,
+  "installer_names": [
+    "Strata-0.12.7-windows-x64-setup.exe"
   ],
   "assets": [
-   "SHA256SUMS.txt",
-   "Strata-0.2.32-linux-x86_64.AppImage",
-   "Strata-0.2.32-linux-x86_64.AppImage.sig",
-   "Strata-0.2.32-macos-arm64.dmg",
-   "Strata-0.2.32-windows-x64-setup.exe",
-   "Strata-0.2.32-windows-x64-setup.exe.sig",
-   "Strata.app.tar.gz",
-   "Strata.app.tar.gz.sig",
-   "install-manifest.txt",
-   "install.ps1",
-   "install.sh",
-   "latest.json",
-   "qwen3.8-flash-next-dflash2.strata1.q4_0-bf16sel.pack",
-   "qwen3.8-flash-next-dflash2.strata1.q4_0-selq4.pack",
-   "strata-control-0.1.82-linux-aarch64.tar.gz",
-   "strata-control-0.1.82-linux-x86_64.tar.gz",
-   "strata-control-0.1.82-macos-arm64.tar.gz",
-   "strata-control-0.1.82-windows-x86_64.zip",
-   "strata-dsv41-0.1.59-linux-x86_64-cuda-cuda13.tar.gz",
-   "strata-dsv41-0.1.59-linux-x86_64-hip-rx9070.tar.gz",
-   "strata-dsv41-0.1.59-macos-arm64-metal.tar.gz",
-   "strata-dsv41-0.1.59-windows-x86_64-cuda-cuda13.tar.gz",
-   "strata-dsv41-0.1.59-windows-x86_64-hip-rdna3.tar.gz",
-   "strata-engine-0.1.81-linux-aarch64-cuda-cuda13.tar.gz",
-   "strata-engine-0.1.81-linux-x86_64-cuda-cuda12.tar.gz",
-   "strata-engine-0.1.81-linux-x86_64-cuda-cuda13.tar.gz",
-   "strata-engine-0.1.81-linux-x86_64-hip-halo.tar.gz",
-   "strata-engine-0.1.81-linux-x86_64-hip-rx6000.tar.gz",
-   "strata-engine-0.1.81-linux-x86_64-hip-rx7900.tar.gz",
-   "strata-engine-0.1.81-linux-x86_64-hip-rx9070.tar.gz",
-   "strata-engine-0.1.81-linux-x86_64-sycl.tar.gz",
-   "strata-engine-0.1.81-macos-arm64-metal.tar.gz",
-   "strata-engine-0.1.81-windows-x86_64-cuda-cuda12.tar.gz",
-   "strata-engine-0.1.81-windows-x86_64-cuda-cuda13.tar.gz",
-   "strata-engine-0.1.81-windows-x86_64-hip-rdna2.tar.gz",
-   "strata-engine-0.1.81-windows-x86_64-hip-rdna3.tar.gz",
-   "strata-engine-0.1.81-windows-x86_64-hip-rx9070.tar.gz",
-   "strata-engine-0.1.81-windows-x86_64-sycl.tar.gz",
-   "strata-feed-linux-aarch64.json",
-   "strata-feed-linux-aarch64.json.sig",
-   "strata-feed.json",
-   "strata-feed.json.sig",
-   "strata-inkling-0.1.81-linux-aarch64-cuda-cuda13.tar.gz",
-   "strata-inkling-0.1.81-linux-x86_64-cuda-cuda12.tar.gz",
-   "strata-inkling-0.1.81-linux-x86_64-cuda-cuda13.tar.gz",
-   "strata-inkling-0.1.81-linux-x86_64-hip-halo.tar.gz",
-   "strata-inkling-0.1.81-linux-x86_64-hip-rx6000.tar.gz",
-   "strata-inkling-0.1.81-linux-x86_64-hip-rx7900.tar.gz",
-   "strata-inkling-0.1.81-linux-x86_64-hip-rx9070.tar.gz",
-   "strata-inkling-0.1.81-linux-x86_64-sycl.tar.gz",
-   "strata-inkling-0.1.81-macos-arm64-metal.tar.gz",
-   "strata-inkling-0.1.81-windows-x86_64-cuda-cuda12.tar.gz",
-   "strata-inkling-0.1.81-windows-x86_64-cuda-cuda13.tar.gz",
-   "strata-inkling-0.1.81-windows-x86_64-hip-rdna2.tar.gz",
-   "strata-inkling-0.1.81-windows-x86_64-hip-rdna3.tar.gz",
-   "strata-inkling-0.1.81-windows-x86_64-hip-rx9070.tar.gz",
-   "strata-inkling-0.1.81-windows-x86_64-hip-strix.tar.gz",
-   "strata-inkling-0.1.81-windows-x86_64-sycl.tar.gz",
-   "strata-ling32-0.1.81-linux-aarch64-cuda-cuda13.tar.gz",
-   "strata-ling32-0.1.81-linux-x86_64-cuda-cuda12.tar.gz",
-   "strata-ling32-0.1.81-linux-x86_64-cuda-cuda13.tar.gz",
-   "strata-ling32-0.1.81-linux-x86_64-hip.tar.gz",
-   "strata-ling32-0.1.81-linux-x86_64-sycl.tar.gz",
-   "strata-ling32-0.1.81-macos-arm64-metal.tar.gz",
-   "strata-ling32-0.1.81-windows-x86_64-cuda-cuda12.tar.gz",
-   "strata-ling32-0.1.81-windows-x86_64-cuda-cuda13.tar.gz",
-   "strata-ling32-0.1.81-windows-x86_64-hip.tar.gz",
-   "strata-ling32-0.1.81-windows-x86_64-sycl.tar.gz",
-   "strata-q4-lite-0.1.81-linux-aarch64-cuda-cuda13.tar.gz",
-   "strata-q4-lite-0.1.81-linux-x86_64-cuda-cuda12.tar.gz",
-   "strata-q4-lite-0.1.81-linux-x86_64-cuda-cuda13.tar.gz",
-   "strata-q4-lite-0.1.81-linux-x86_64-hip-halo.tar.gz",
-   "strata-q4-lite-0.1.81-linux-x86_64-hip-rx6000.tar.gz",
-   "strata-q4-lite-0.1.81-linux-x86_64-hip-rx7900.tar.gz",
-   "strata-q4-lite-0.1.81-linux-x86_64-hip-rx9070.tar.gz",
-   "strata-q4-lite-0.1.81-linux-x86_64-sycl.tar.gz",
-   "strata-q4-lite-0.1.81-macos-arm64-metal.tar.gz",
-   "strata-q4-lite-0.1.81-windows-x86_64-cuda-cuda12.tar.gz",
-   "strata-q4-lite-0.1.81-windows-x86_64-cuda-cuda13.tar.gz",
-   "strata-q4-lite-0.1.81-windows-x86_64-hip-rdna2.tar.gz",
-   "strata-q4-lite-0.1.81-windows-x86_64-hip-rdna3.tar.gz",
-   "strata-q4-lite-0.1.81-windows-x86_64-hip-rx9070.tar.gz",
-   "strata-q4-lite-0.1.81-windows-x86_64-sycl.tar.gz"
-  ]
- },
- "historical_releases": [
-  {
-   "tag": "v0.2.25",
-   "product_version": "0.2.25",
-   "assets": [
-    "Strata-0.2.25-windows-x64-setup.exe",
-    "Strata-0.2.25-linux-x86_64.AppImage",
-    "Strata-0.2.25-macos-arm64.dmg"
-   ]
+    "Strata-0.12.7-windows-x64-setup.exe",
+    "Strata-0.12.7-windows-x64-portable.zip",
+    "SHA256SUMS"
+  ],
+  "upstream": {
+    "_about": "The release the current docs describe. tools/release_manifest.py --write puts these values into the version lines and installer file names of the current pages; --check fails when a page or a version source disagrees. Historical pages (release notes, measurements, history/) keep their own versions.",
+    "tag": "v0.2.34",
+    "published": "2026-12-17",
+    "product_version": "0.2.34",
+    "terminal_version": "0.2.34",
+    "control_version": "0.1.84",
+    "engines_from": "v0.2.34",
+    "engine_version": "0.1.84",
+    "planned_families": [
+      "ling32"
+    ],
+    "assets": [
+      "SHA256SUMS.txt",
+      "Strata-0.2.34-linux-x86_64.AppImage",
+      "Strata-0.2.34-linux-x86_64.AppImage.sig",
+      "Strata-0.2.34-macos-arm64.dmg",
+      "Strata-0.2.34-windows-x64-setup.exe",
+      "Strata-0.2.34-windows-x64-setup.exe.sig",
+      "Strata.app.tar.gz",
+      "Strata.app.tar.gz.sig",
+      "install-manifest.txt",
+      "install.ps1",
+      "install.sh",
+      "latest.json",
+      "qwen3.8-flash-next-dflash2.strata1.q4_0-bf16sel.pack",
+      "qwen3.8-flash-next-dflash2.strata1.q4_0-selq4.pack",
+      "strata-control-0.1.84-linux-aarch64.tar.gz",
+      "strata-control-0.1.84-linux-x86_64.tar.gz",
+      "strata-control-0.1.84-macos-arm64.tar.gz",
+      "strata-control-0.1.84-windows-x86_64.zip",
+      "strata-dsv41-0.1.59-linux-x86_64-cuda-cuda13.tar.gz",
+      "strata-dsv41-0.1.59-linux-x86_64-hip-rx9070.tar.gz",
+      "strata-dsv41-0.1.59-macos-arm64-metal.tar.gz",
+      "strata-dsv41-0.1.59-windows-x86_64-cuda-cuda13.tar.gz",
+      "strata-dsv41-0.1.59-windows-x86_64-hip-rdna3.tar.gz",
+      "strata-engine-0.1.84-linux-aarch64-cuda-cuda13.tar.gz",
+      "strata-engine-0.1.84-linux-x86_64-cuda-cuda12.tar.gz",
+      "strata-engine-0.1.84-linux-x86_64-cuda-cuda13.tar.gz",
+      "strata-engine-0.1.84-linux-x86_64-hip-halo.tar.gz",
+      "strata-engine-0.1.84-linux-x86_64-hip-rx6000.tar.gz",
+      "strata-engine-0.1.84-linux-x86_64-hip-rx7900.tar.gz",
+      "strata-engine-0.1.84-linux-x86_64-hip-rx9070.tar.gz",
+      "strata-engine-0.1.84-linux-x86_64-sycl.tar.gz",
+      "strata-engine-0.1.84-macos-arm64-metal.tar.gz",
+      "strata-engine-0.1.84-windows-x86_64-cuda-cuda12.tar.gz",
+      "strata-engine-0.1.84-windows-x86_64-cuda-cuda13.tar.gz",
+      "strata-engine-0.1.84-windows-x86_64-hip-rdna2.tar.gz",
+      "strata-engine-0.1.84-windows-x86_64-hip-rdna3.tar.gz",
+      "strata-engine-0.1.84-windows-x86_64-hip-rx9070.tar.gz",
+      "strata-engine-0.1.84-windows-x86_64-hip-strixpoint.tar.gz",
+      "strata-engine-0.1.84-windows-x86_64-sycl.tar.gz",
+      "strata-feed-linux-aarch64.json",
+      "strata-feed-linux-aarch64.json.sig",
+      "strata-feed.json",
+      "strata-feed.json.sig",
+      "strata-inkling-0.1.83-linux-aarch64-cuda-cuda13.tar.gz",
+      "strata-inkling-0.1.83-linux-x86_64-cuda-cuda12.tar.gz",
+      "strata-inkling-0.1.83-linux-x86_64-cuda-cuda13.tar.gz",
+      "strata-inkling-0.1.83-linux-x86_64-hip-halo.tar.gz",
+      "strata-inkling-0.1.83-linux-x86_64-hip-rx6000.tar.gz",
+      "strata-inkling-0.1.83-linux-x86_64-hip-rx7900.tar.gz",
+      "strata-inkling-0.1.83-linux-x86_64-hip-rx9070.tar.gz",
+      "strata-inkling-0.1.83-linux-x86_64-sycl.tar.gz",
+      "strata-inkling-0.1.83-macos-arm64-metal.tar.gz",
+      "strata-inkling-0.1.83-windows-x86_64-cuda-cuda12.tar.gz",
+      "strata-inkling-0.1.83-windows-x86_64-cuda-cuda13.tar.gz",
+      "strata-inkling-0.1.83-windows-x86_64-hip-rdna2.tar.gz",
+      "strata-inkling-0.1.83-windows-x86_64-hip-rdna3.tar.gz",
+      "strata-inkling-0.1.83-windows-x86_64-hip-rx9070.tar.gz",
+      "strata-inkling-0.1.83-windows-x86_64-hip-strix.tar.gz",
+      "strata-inkling-0.1.83-windows-x86_64-sycl.tar.gz",
+      "strata-ling32-0.1.83-linux-aarch64-cuda-cuda13.tar.gz",
+      "strata-ling32-0.1.83-linux-x86_64-cuda-cuda12.tar.gz",
+      "strata-ling32-0.1.83-linux-x86_64-cuda-cuda13.tar.gz",
+      "strata-ling32-0.1.83-linux-x86_64-hip.tar.gz",
+      "strata-ling32-0.1.83-linux-x86_64-sycl.tar.gz",
+      "strata-ling32-0.1.83-macos-arm64-metal.tar.gz",
+      "strata-ling32-0.1.83-windows-x86_64-cuda-cuda12.tar.gz",
+      "strata-ling32-0.1.83-windows-x86_64-cuda-cuda13.tar.gz",
+      "strata-ling32-0.1.83-windows-x86_64-hip.tar.gz",
+      "strata-ling32-0.1.83-windows-x86_64-sycl.tar.gz",
+      "strata-q4-lite-0.1.84-linux-aarch64-cuda-cuda13.tar.gz",
+      "strata-q4-lite-0.1.84-linux-x86_64-cuda-cuda12.tar.gz",
+      "strata-q4-lite-0.1.84-linux-x86_64-cuda-cuda13.tar.gz",
+      "strata-q4-lite-0.1.84-linux-x86_64-hip-halo.tar.gz",
+      "strata-q4-lite-0.1.84-linux-x86_64-hip-rx6000.tar.gz",
+      "strata-q4-lite-0.1.84-linux-x86_64-hip-rx7900.tar.gz",
+      "strata-q4-lite-0.1.84-linux-x86_64-hip-rx9070.tar.gz",
+      "strata-q4-lite-0.1.84-linux-x86_64-sycl.tar.gz",
+      "strata-q4-lite-0.1.84-macos-arm64-metal.tar.gz",
+      "strata-q4-lite-0.1.84-windows-x86_64-cuda-cuda12.tar.gz",
+      "strata-q4-lite-0.1.84-windows-x86_64-cuda-cuda13.tar.gz",
+      "strata-q4-lite-0.1.84-windows-x86_64-hip-rdna2.tar.gz",
+      "strata-q4-lite-0.1.84-windows-x86_64-hip-rdna3.tar.gz",
+      "strata-q4-lite-0.1.84-windows-x86_64-hip-rx9070.tar.gz",
+      "strata-q4-lite-0.1.84-windows-x86_64-hip-strixpoint.tar.gz",
+      "strata-q4-lite-0.1.84-windows-x86_64-sycl.tar.gz"
+    ]
   },
-  {
-   "tag": "v0.5.0",
-   "product_version": "0.5.0",
-   "assets": [
-    "Strata-0.5.0-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.5.1",
-   "product_version": "0.5.1",
-   "assets": [
-    "Strata-0.5.1-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.5.7",
-   "product_version": "0.5.7",
-   "assets": [
-    "Strata-0.5.7-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.5.8",
-   "product_version": "0.5.8",
-   "assets": [
-    "Strata-0.5.8-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.5.9",
-   "product_version": "0.5.9",
-   "assets": [
-    "Strata-0.5.9-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.6.0",
-   "product_version": "0.6.0",
-   "assets": [
-    "Strata-0.6.0-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.6.1",
-   "product_version": "0.6.1",
-   "assets": [
-    "Strata-0.6.1-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.6.2",
-   "product_version": "0.6.2",
-   "assets": [
-    "Strata-0.6.2-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.6.3",
-   "product_version": "0.6.3",
-   "assets": [
-    "Strata-0.6.3-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.6.4",
-   "product_version": "0.6.4",
-   "assets": [
-    "Strata-0.6.4-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.6.5",
-   "product_version": "0.6.5",
-   "assets": [
-    "Strata-0.6.5-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.6.6",
-   "product_version": "0.6.6",
-   "assets": [
-    "Strata-0.6.6-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.6.7",
-   "product_version": "0.6.7",
-   "assets": [
-    "Strata-0.6.7-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.6.8",
-   "product_version": "0.6.8",
-   "assets": [
-    "Strata-0.6.8-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.6.9",
-   "product_version": "0.6.9",
-   "assets": [
-    "Strata-0.6.9-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.7.0",
-   "product_version": "0.7.0",
-   "assets": [
-    "Strata-0.7.0-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.7.1",
-   "product_version": "0.7.1",
-   "assets": [
-    "Strata-0.7.1-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.7.2",
-   "product_version": "0.7.2",
-   "assets": [
-    "Strata-0.7.2-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.7.3",
-   "product_version": "0.7.3",
-   "assets": [
-    "Strata-0.7.3-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.7.4",
-   "product_version": "0.7.4",
-   "assets": [
-    "Strata-0.7.4-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.7.5",
-   "product_version": "0.7.5",
-   "assets": [
-    "Strata-0.7.5-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.7.6",
-   "product_version": "0.7.6",
-   "assets": [
-    "Strata-0.7.6-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.7.7",
-   "product_version": "0.7.7",
-   "assets": [
-    "Strata-0.7.7-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.7.8",
-   "product_version": "0.7.8",
-   "assets": [
-    "Strata-0.7.8-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.7.9",
-   "product_version": "0.7.9",
-   "assets": [
-    "Strata-0.7.9-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.8.0",
-   "product_version": "0.8.0",
-   "assets": [
-    "Strata-0.8.0-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.8.3",
-   "product_version": "0.8.3",
-   "assets": [
-    "Strata-0.8.3-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.8.7",
-   "product_version": "0.8.7",
-   "assets": [
-    "Strata-0.8.7-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.8.13",
-   "product_version": "0.8.13",
-   "assets": [
-    "Strata-0.8.13-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.8.15",
-   "product_version": "0.8.15",
-   "assets": [
-    "Strata-0.8.15-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.10.0",
-   "product_version": "0.10.0",
-   "assets": [
-    "Strata-0.10.0-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.10.1",
-   "product_version": "0.10.1",
-   "assets": [
-    "Strata-0.10.1-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.10.2",
-   "product_version": "0.10.2",
-   "assets": [
-    "Strata-0.10.2-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.10.3",
-   "product_version": "0.10.3",
-   "assets": [
-    "Strata-0.10.3-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.10.4",
-   "product_version": "0.10.4",
-   "assets": [
-    "Strata-0.10.4-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.11.0",
-   "product_version": "0.11.0",
-   "assets": [
-    "Strata-0.11.0-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.11.1",
-   "product_version": "0.11.1",
-   "assets": [
-    "Strata-0.11.1-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.11.2",
-   "product_version": "0.11.2",
-   "assets": [
-    "Strata-0.11.2-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.11.4",
-   "product_version": "0.11.4",
-   "assets": [
-    "Strata-0.11.4-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.11.5",
-   "product_version": "0.11.5",
-   "assets": []
-  },
-  {
-   "tag": "v0.8.5",
-   "product_version": "0.8.5",
-   "assets": [
-    "Strata-0.8.5-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.11.6",
-   "product_version": "0.11.6",
-   "assets": [
-    "Strata-0.11.6-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.11.7",
-   "product_version": "0.11.7",
-   "assets": [
-    "Strata-0.11.7-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.11.10",
-   "product_version": "0.11.10",
-   "assets": [
-    "Strata-0.11.10-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.11.15a",
-   "product_version": "0.11.15a",
-   "assets": [
-    "Strata-v0.11.15a-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.11.16",
-   "product_version": "0.11.16",
-   "assets": [
-    "Strata-v0.11.16-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.11.17",
-   "product_version": "0.11.17",
-   "assets": [
-    "Strata-v0.11.17-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.11.18",
-   "product_version": "0.11.18",
-   "assets": [
-    "Strata-v0.11.18-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.2.26",
-   "product_version": "0.2.26",
-   "assets": [
-    "Strata-0.2.26-linux-x86_64.AppImage",
-    "Strata-0.2.26-macos-arm64.dmg",
-    "Strata-0.2.26-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.11.19",
-   "product_version": "0.11.19",
-   "assets": [
-    "Strata-v0.11.19-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.11.20",
-   "product_version": "0.11.20",
-   "assets": [
-    "Strata-v0.11.20-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.11.21",
-   "product_version": "0.11.21",
-   "assets": [
-    "Strata-v0.11.21-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.11.21a",
-   "product_version": "0.11.21a",
-   "assets": [
-    "Strata-v0.11.21a-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.11.22",
-   "product_version": "0.11.22",
-   "assets": [
-    "Strata-v0.11.22-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.11.23",
-   "product_version": "0.11.23",
-   "assets": [
-    "Strata-v0.11.23-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.12.0",
-   "product_version": "0.12.0",
-   "assets": [
-    "Strata-v0.12.0-windows-x64-setup.exe"
-   ]
-  },
-  {
-   "tag": "v0.12.1",
-   "product_version": "0.12.1",
-   "assets": [
-    "Strata-v0.12.1-windows-x64-setup.exe"
-   ]
-  }
- ],
- "terminal_version": "0.12.7",
- "engine_source_version": "0.1.82",
- "status": "unreleased"
+  "historical_releases": [
+    {
+      "tag": "v0.2.25",
+      "product_version": "0.2.25",
+      "assets": [
+        "Strata-0.2.25-windows-x64-setup.exe",
+        "Strata-0.2.25-linux-x86_64.AppImage",
+        "Strata-0.2.25-macos-arm64.dmg"
+      ]
+    },
+    {
+      "tag": "v0.5.0",
+      "product_version": "0.5.0",
+      "assets": [
+        "Strata-0.5.0-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.5.1",
+      "product_version": "0.5.1",
+      "assets": [
+        "Strata-0.5.1-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.5.7",
+      "product_version": "0.5.7",
+      "assets": [
+        "Strata-0.5.7-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.5.8",
+      "product_version": "0.5.8",
+      "assets": [
+        "Strata-0.5.8-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.5.9",
+      "product_version": "0.5.9",
+      "assets": [
+        "Strata-0.5.9-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.6.0",
+      "product_version": "0.6.0",
+      "assets": [
+        "Strata-0.6.0-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.6.1",
+      "product_version": "0.6.1",
+      "assets": [
+        "Strata-0.6.1-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.6.2",
+      "product_version": "0.6.2",
+      "assets": [
+        "Strata-0.6.2-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.6.3",
+      "product_version": "0.6.3",
+      "assets": [
+        "Strata-0.6.3-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.6.4",
+      "product_version": "0.6.4",
+      "assets": [
+        "Strata-0.6.4-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.6.5",
+      "product_version": "0.6.5",
+      "assets": [
+        "Strata-0.6.5-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.6.6",
+      "product_version": "0.6.6",
+      "assets": [
+        "Strata-0.6.6-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.6.7",
+      "product_version": "0.6.7",
+      "assets": [
+        "Strata-0.6.7-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.6.8",
+      "product_version": "0.6.8",
+      "assets": [
+        "Strata-0.6.8-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.6.9",
+      "product_version": "0.6.9",
+      "assets": [
+        "Strata-0.6.9-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.7.0",
+      "product_version": "0.7.0",
+      "assets": [
+        "Strata-0.7.0-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.7.1",
+      "product_version": "0.7.1",
+      "assets": [
+        "Strata-0.7.1-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.7.2",
+      "product_version": "0.7.2",
+      "assets": [
+        "Strata-0.7.2-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.7.3",
+      "product_version": "0.7.3",
+      "assets": [
+        "Strata-0.7.3-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.7.4",
+      "product_version": "0.7.4",
+      "assets": [
+        "Strata-0.7.4-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.7.5",
+      "product_version": "0.7.5",
+      "assets": [
+        "Strata-0.7.5-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.7.6",
+      "product_version": "0.7.6",
+      "assets": [
+        "Strata-0.7.6-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.7.7",
+      "product_version": "0.7.7",
+      "assets": [
+        "Strata-0.7.7-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.7.8",
+      "product_version": "0.7.8",
+      "assets": [
+        "Strata-0.7.8-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.7.9",
+      "product_version": "0.7.9",
+      "assets": [
+        "Strata-0.7.9-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.8.0",
+      "product_version": "0.8.0",
+      "assets": [
+        "Strata-0.8.0-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.8.3",
+      "product_version": "0.8.3",
+      "assets": [
+        "Strata-0.8.3-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.8.7",
+      "product_version": "0.8.7",
+      "assets": [
+        "Strata-0.8.7-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.8.13",
+      "product_version": "0.8.13",
+      "assets": [
+        "Strata-0.8.13-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.8.15",
+      "product_version": "0.8.15",
+      "assets": [
+        "Strata-0.8.15-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.10.0",
+      "product_version": "0.10.0",
+      "assets": [
+        "Strata-0.10.0-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.10.1",
+      "product_version": "0.10.1",
+      "assets": [
+        "Strata-0.10.1-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.10.2",
+      "product_version": "0.10.2",
+      "assets": [
+        "Strata-0.10.2-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.10.3",
+      "product_version": "0.10.3",
+      "assets": [
+        "Strata-0.10.3-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.10.4",
+      "product_version": "0.10.4",
+      "assets": [
+        "Strata-0.10.4-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.11.0",
+      "product_version": "0.11.0",
+      "assets": [
+        "Strata-0.11.0-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.11.1",
+      "product_version": "0.11.1",
+      "assets": [
+        "Strata-0.11.1-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.11.2",
+      "product_version": "0.11.2",
+      "assets": [
+        "Strata-0.11.2-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.11.4",
+      "product_version": "0.11.4",
+      "assets": [
+        "Strata-0.11.4-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.11.5",
+      "product_version": "0.11.5",
+      "assets": []
+    },
+    {
+      "tag": "v0.8.5",
+      "product_version": "0.8.5",
+      "assets": [
+        "Strata-0.8.5-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.11.6",
+      "product_version": "0.11.6",
+      "assets": [
+        "Strata-0.11.6-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.11.7",
+      "product_version": "0.11.7",
+      "assets": [
+        "Strata-0.11.7-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.11.10",
+      "product_version": "0.11.10",
+      "assets": [
+        "Strata-0.11.10-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.11.15a",
+      "product_version": "0.11.15a",
+      "assets": [
+        "Strata-v0.11.15a-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.11.16",
+      "product_version": "0.11.16",
+      "assets": [
+        "Strata-v0.11.16-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.11.17",
+      "product_version": "0.11.17",
+      "assets": [
+        "Strata-v0.11.17-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.11.18",
+      "product_version": "0.11.18",
+      "assets": [
+        "Strata-v0.11.18-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.2.26",
+      "product_version": "0.2.26",
+      "assets": [
+        "Strata-0.2.26-linux-x86_64.AppImage",
+        "Strata-0.2.26-macos-arm64.dmg",
+        "Strata-0.2.26-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.11.19",
+      "product_version": "0.11.19",
+      "assets": [
+        "Strata-v0.11.19-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.11.20",
+      "product_version": "0.11.20",
+      "assets": [
+        "Strata-v0.11.20-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.11.21",
+      "product_version": "0.11.21",
+      "assets": [
+        "Strata-v0.11.21-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.11.21a",
+      "product_version": "0.11.21a",
+      "assets": [
+        "Strata-v0.11.21a-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.11.22",
+      "product_version": "0.11.22",
+      "assets": [
+        "Strata-v0.11.22-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.11.23",
+      "product_version": "0.11.23",
+      "assets": [
+        "Strata-v0.11.23-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.12.0",
+      "product_version": "0.12.0",
+      "assets": [
+        "Strata-v0.12.0-windows-x64-setup.exe"
+      ]
+    },
+    {
+      "tag": "v0.12.1",
+      "product_version": "0.12.1",
+      "assets": [
+        "Strata-v0.12.1-windows-x64-setup.exe"
+      ]
+    }
+  ],
+  "terminal_version": "0.12.7",
+  "engine_source_version": "0.1.82",
+  "status": "unreleased"
 }
