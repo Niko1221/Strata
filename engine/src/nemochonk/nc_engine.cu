@@ -3584,6 +3584,61 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     placement_.total_moe_experts = total_moe_exp;
     placement_.expert_ram_gib = (double)total_ram_bytes / (1024.0 * 1024.0 * 1024.0);
 
+    // Opportunistic BF16 dense prefill cache in leftover VRAM (never steals expert/KV headroom).
+    // Eliminates repeated per-chunk dequantization of quantized dense weights during long prefill.
+    for (int gi = 0; gi < n_gpus; ++gi) {
+        auto& g = impl_->gpus[(size_t)gi];
+        if (!g.has_bf16_tc) continue;
+        NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+        size_t fb = 0, tb = 0;
+        cudaMemGetInfo(&fb, &tb);
+        const size_t keep_b = std::max<size_t>(256ULL << 20, (size_t)(opts.vram_reserve_gib * 1024.0 * 1024.0 * 1024.0));
+        size_t budget_b = (fb > keep_b) ? (fb - keep_b) : 0;
+        if (budget_b < (64ULL << 20)) continue;
+        int cached_cnt = 0;
+        size_t cached_bytes = 0;
+        auto try_cache = [&](NcLinearWeight& w) {
+            if (!nc_can_cache_linear_bf16(w)) return;
+            const size_t bytes = (size_t)w.N * (size_t)w.K * sizeof(__nv_bfloat16);
+            if (bytes > budget_b) return;
+            std::string cerr;
+            __nv_bfloat16* p = g.dev_alloc<__nv_bfloat16>((size_t)w.N * (size_t)w.K, cerr);
+            if (!p) { budget_b = 0; return; }
+            nc_cache_linear_bf16(w, p, g.stream);
+            w.bf16 = p;
+            budget_b -= bytes;
+            cached_bytes += bytes;
+            cached_cnt++;
+        };
+        for (auto& bw : impl_->blocks) {
+            if (bw.gpu_slot != gi) continue;
+            if (bw.spec.mixer == MixerKind::GDP) {
+                try_cache(bw.gdp.w_fused_in);
+                try_cache(bw.gdp.wq); try_cache(bw.gdp.wk); try_cache(bw.gdp.wv);
+                try_cache(bw.gdp.wo_gate); try_cache(bw.gdp.w_decay); try_cache(bw.gdp.w_beta);
+                try_cache(bw.gdp.wo);
+            } else {
+                try_cache(bw.dsa.w_fused_in);
+                try_cache(bw.dsa.wq); try_cache(bw.dsa.wk); try_cache(bw.dsa.wv); try_cache(bw.dsa.wo);
+                try_cache(bw.dsa.idx_wq_b); try_cache(bw.dsa.idx_wk); try_cache(bw.dsa.idx_w_proj);
+            }
+            if (bw.spec.ffn == FfnKind::DENSE) {
+                try_cache(bw.dense.w1); try_cache(bw.dense.w2);
+            } else {
+                try_cache(bw.moe.gate); try_cache(bw.moe.down_proj); try_cache(bw.moe.up_proj);
+                try_cache(bw.moe.shared_w1); try_cache(bw.moe.shared_w2);
+            }
+        }
+        if (cached_cnt > 0) {
+            NC_CUDA_CHECK(cudaStreamSynchronize(g.stream));
+            placement_.dense_gib[(size_t)gi] += (double)cached_bytes / (1024.0 * 1024.0 * 1024.0);
+            if (!opts.quiet) {
+                std::fprintf(stderr, "[nc]   GPU %d: dense BF16 prefill cache = %d weights (%.2f GiB)\n",
+                             g.dev_id, cached_cnt, (double)cached_bytes / (1024.0 * 1024.0 * 1024.0));
+            }
+        }
+    }
+
     impl_->cpu_pool = std::make_unique<CpuMxfp4Pool>(opts.cpu_threads);
     if (opts.lookup_min_match > 0) {
         const int min_m = std::max(3, opts.lookup_min_match);

@@ -135,6 +135,9 @@ void nc_linear_f32(cublasHandle_t handle,
                    const uint8_t* A_act_img = nullptr, uint8_t* act_scratch = nullptr,
                    size_t scratch_elems = 0);
 
+bool nc_can_cache_linear_bf16(const NcLinearWeight& W);
+void nc_cache_linear_bf16(const NcLinearWeight& W, __nv_bfloat16* dst_bf16, cudaStream_t stream);
+
 // ---- K-Quant DP4A / Prefill Dequant / MoE K-Quant CUDA API (nc_kquant_kernels.cu) ----
 void nc_quant_bf16_to_act_img(const __nv_bfloat16* x, uint8_t* act_img,
                               int M, int K, cudaStream_t stream);
