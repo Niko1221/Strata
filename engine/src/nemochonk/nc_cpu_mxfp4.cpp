@@ -375,6 +375,103 @@ inline void kquant_row_multi_tok_scalar(NcQuantType qt, const uint8_t* row,
                 acc[m] += (dw * a.d) * (float)dot;
             }
         }
+    } else if (qt == NcQuantType::IQ2_XXS) {
+        const int nsb = K >> 8;
+        for (int sb = 0; sb < nsb; ++sb) {
+            const uint8_t* p = row + (size_t)sb * 66u;
+            const float d = nc_dq::fp16_to_f32(nc_dq::rd_u16(p));
+            const uint8_t* qs = p + 2;
+            int8_t q[256];
+            float db[8];
+            for (int ib32 = 0; ib32 < 8; ++ib32) {
+                const uint32_t aux0 = nc_dq::rd_u32(qs + ib32 * 8);
+                const uint32_t aux1 = nc_dq::rd_u32(qs + ib32 * 8 + 4);
+                db[ib32] = d * (0.5f + (float)(aux1 >> 28)) * 0.25f;
+                for (int l = 0; l < 4; ++l) {
+                    const uint64_t grid = iq::iq2xxs_grid[(aux0 >> (8 * l)) & 0xFFu];
+                    const uint8_t signs = iq::ksigns_iq2xs[(aux1 >> (7 * l)) & 127u];
+                    for (int j = 0; j < 8; ++j) {
+                        const int gv = (int)((uint8_t)((grid >> (8 * j)) & 0xFFu));
+                        q[ib32 * 32 + l * 8 + j] = (int8_t)((signs & iq::kmask_iq2xs[j]) ? -gv : gv);
+                    }
+                }
+            }
+            for (int m = 0; m < cnt; ++m) {
+                const NcCpuActQ8_1* a = act_ptrs[m] + (sb << 3);
+                for (int b = 0; b < 8; ++b) {
+                    int dot = 0;
+                    for (int l = 0; l < 32; ++l) dot += (int)q[32 * b + l] * (int)a[b].qs[l];
+                    acc[m] += (db[b] * a[b].d) * (float)dot;
+                }
+            }
+        }
+    } else if (qt == NcQuantType::IQ2_XS) {
+        const int nsb = K >> 8;
+        for (int sb = 0; sb < nsb; ++sb) {
+            const uint8_t* p = row + (size_t)sb * 74u;
+            const float d = nc_dq::fp16_to_f32(nc_dq::rd_u16(p));
+            const uint8_t* qs = p + 2;
+            const uint8_t* sc = p + 66;
+            int8_t q[256];
+            float db[16];
+            for (int ib32 = 0; ib32 < 8; ++ib32) {
+                db[2 * ib32]     = d * (0.5f + (float)(sc[ib32] & 0xFu)) * 0.25f;
+                db[2 * ib32 + 1] = d * (0.5f + (float)(sc[ib32] >> 4)) * 0.25f;
+                for (int l = 0; l < 4; ++l) {
+                    const uint16_t q16 = nc_dq::rd_u16(qs + (ib32 * 4 + l) * 2);
+                    const uint64_t grid = iq::iq2xs_grid[q16 & 511u];
+                    const uint8_t signs = iq::ksigns_iq2xs[q16 >> 9];
+                    for (int j = 0; j < 8; ++j) {
+                        const int gv = (int)((uint8_t)((grid >> (8 * j)) & 0xFFu));
+                        q[ib32 * 32 + l * 8 + j] = (int8_t)((signs & iq::kmask_iq2xs[j]) ? -gv : gv);
+                    }
+                }
+            }
+            for (int m = 0; m < cnt; ++m) {
+                const NcCpuActQ8_1* a = act_ptrs[m] + (sb << 3);
+                for (int b = 0; b < 8; ++b) {
+                    int lo16 = 0, hi16 = 0;
+                    for (int l = 0; l < 16; ++l) {
+                        lo16 += (int)q[32 * b + l]      * (int)a[b].qs[l];
+                        hi16 += (int)q[32 * b + 16 + l] * (int)a[b].qs[16 + l];
+                    }
+                    acc[m] += a[b].d * (db[2 * b] * (float)lo16 + db[2 * b + 1] * (float)hi16);
+                }
+            }
+        }
+    } else if (qt == NcQuantType::IQ3_XXS) {
+        const int nsb = K >> 8;
+        for (int sb = 0; sb < nsb; ++sb) {
+            const uint8_t* p = row + (size_t)sb * 98u;
+            const float d = nc_dq::fp16_to_f32(nc_dq::rd_u16(p));
+            const uint8_t* qs = p + 2;
+            const uint8_t* sc = p + 66;
+            int8_t q[256];
+            float db[8];
+            for (int ib32 = 0; ib32 < 8; ++ib32) {
+                const uint32_t aux1 = nc_dq::rd_u32(sc + ib32 * 4);
+                db[ib32] = d * (0.5f + (float)(aux1 >> 28)) * 0.5f;
+                for (int l = 0; l < 4; ++l) {
+                    const uint32_t g0 = iq::iq3xxs_grid[qs[ib32 * 8 + 2 * l]];
+                    const uint32_t g1 = iq::iq3xxs_grid[qs[ib32 * 8 + 2 * l + 1]];
+                    const uint8_t signs = iq::ksigns_iq2xs[(aux1 >> (7 * l)) & 127u];
+                    for (int j = 0; j < 4; ++j) {
+                        const int v0 = (int)((uint8_t)((g0 >> (8 * j)) & 0xFFu));
+                        const int v1 = (int)((uint8_t)((g1 >> (8 * j)) & 0xFFu));
+                        q[ib32 * 32 + l * 8 + j]     = (int8_t)((signs & iq::kmask_iq2xs[j]) ? -v0 : v0);
+                        q[ib32 * 32 + l * 8 + 4 + j] = (int8_t)((signs & iq::kmask_iq2xs[j + 4]) ? -v1 : v1);
+                    }
+                }
+            }
+            for (int m = 0; m < cnt; ++m) {
+                const NcCpuActQ8_1* a = act_ptrs[m] + (sb << 3);
+                for (int b = 0; b < 8; ++b) {
+                    int dot = 0;
+                    for (int l = 0; l < 32; ++l) dot += (int)q[32 * b + l] * (int)a[b].qs[l];
+                    acc[m] += (db[b] * a[b].d) * (float)dot;
+                }
+            }
+        }
     }
     for (int m = 0; m < cnt; ++m) out_m[m] = acc[m];
 }
