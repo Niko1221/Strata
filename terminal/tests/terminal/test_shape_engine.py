@@ -527,19 +527,53 @@ class Update(Base):
         return {**self.hw, "backend": "hip", "nvidia_driver": None, "cuda_archs": [], "gfx": ["gfx1201"],
                 "gpu_names": ["AMD Radeon AI PRO R9700"], "makes": ["amd", "nvidia"]}
 
-    def publish_hip(self, version, sequence):
+    def publish_hip(self, version, sequence, *, variant="rx9070", arch="gfx1201"):
         shutil.rmtree(self.release, ignore_errors=True)
         (self.release / "shapes").mkdir(parents=True)
-        parent = self.root / f"hip-{version}"
+        parent = self.root / f"hip-{variant}-{version}"
         src = stub_source(parent, version, text="HIP fixture")
         (src / "BUILD.json").write_text(json.dumps({"hipblaslt_version": 100500}))
         for lib in src.glob("*cudart*"):
             lib.unlink()
         folder = package_engine.build(src, "hip", version, host_platform(), parent / "built", entry=EXE,
-                                      archs=("gfx1201",), build_id=f"hip-{version}", variant="rx9070", shape=SHAPE)
+                                      archs=(arch,), build_id=f"hip-{variant}-{version}", variant=variant, shape=SHAPE)
         feed_tool.sign_package(folder, self.key)
         feed_tool.pack_engine(folder, self.release / "shapes", url_prefix="shapes/")
         feed_tool.build_feed(self.release, key=self.key, sequence=sequence, shapes_dir=self.release / "shapes")
+
+    def test_same_version_hip_variant_does_not_block_repair(self):
+        self.publish_hip("0.1.83", sequence=1, variant="rdna3", arch="gfx1100")
+        old_hardware = {**self.hip_hardware(), "gfx": ["gfx1100"], "gpu_names": ["AMD Radeon RX 7900 XTX"]}
+        with mock.patch.object(ec, "hip_archs_present", return_value=["gfx1100"]), \
+             mock.patch.object(shape_engine, "_test_start", return_value=(True, "strata 0.1.83")):
+            old = shape_engine.ensure(SHAPE, self.url, components=self.comp, hardware=old_hardware, emit=lambda _: None)
+        self.assertIsNotNone(old)
+        self.assertTrue(old.parent.name.endswith("-hip-rdna3"))
+        old_bytes = tree(old.parent)
+        file_components = self.root / "file-install"
+        shutil.copytree(self.comp, file_components)
+
+        self.publish_hip("0.1.83", sequence=2)
+        hardware = self.hip_hardware()
+        trusted = signing.load_trusted_keys()
+        feed = feedmod.fetch(self.url, trusted)
+        ctx = updater.Context(components=self.comp, source=self.url, trusted=trusted, hardware=hardware)
+        self.assertEqual(shape_engine.decide_one(feed, ctx, SHAPE)["status"], "available")
+        self.assertEqual(updater.check(ctx)["shape_engines"][0]["status"], "available")
+        package, _ = shape_engine.choose(feed, SHAPE, hardware)
+        self.assertEqual(package.variant, "rx9070")
+        archive = self.release / "shapes" / Path(package.url).name
+        file_ctx = updater.Context(components=file_components, source=self.url, trusted=trusted, hardware=hardware)
+        with mock.patch.object(ec, "hip_archs_present", return_value=["gfx1201"]), \
+             mock.patch.object(shape_engine, "_test_start", return_value=(True, "strata 0.1.83")):
+            hip = shape_engine.ensure(SHAPE, self.url, components=self.comp, hardware=hardware, emit=lambda _: None)
+            result = updater.install_engine_file(file_ctx, archive)
+        self.assertIsNotNone(hip)
+        self.assertTrue(hip.parent.name.endswith("-hip-rx9070"))
+        self.assertEqual(shape_engine.decide_one(feed, ctx, SHAPE)["status"], "current")
+        self.assertEqual(tree(old.parent), old_bytes)
+        self.assertTrue(result["changed"], result)
+        self.assertEqual({item.variant for item in shape_engine.installed(SHAPE, file_components)}, {"rdna3", "rx9070"})
 
     def test_setup_installs_the_selected_hip_backend_beside_same_version_cuda(self):
         import setup

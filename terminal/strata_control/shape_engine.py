@@ -213,11 +213,19 @@ def installed_shapes(components: Path | None = None) -> list[str]:
     return [name for name in names if installed(name, components)]
 
 
-def newest_version(shape: str, components: Path | None = None, *, backend: str | None = None) -> str | None:
+def newest_version(shape: str, components: Path | None = None, *, backend: str | None = None, variant: str | None = None) -> str | None:
     found = installed(shape, components)
     if backend is not None:
         found = [item for item in found if item.backend == backend]
+    if variant is not None:
+        found = [item for item in found if item.variant == variant]
     return found[-1].version if found else None
+
+
+def _version_for_package(shape: str, components: Path, package) -> str | None:
+    """The version for a candidate's backend and, for HIP builds, its GPU variant."""
+    variant = (package.variant or None) if package.backend == "hip" else None
+    return newest_version(shape, components, backend=package.backend, variant=variant)
 
 
 def find(shape: str, components: Path | None = None, *, backend: str | None = None, full: bool = False, title: str | None = None) -> ec.EngineComponent:
@@ -419,6 +427,9 @@ def decide_one(feed, ctx, shape: str, title: str | None = None) -> dict:
     if pkg is None:
         row.update(note=WORDS["not_in_feed"].format(model=name), reasons=reasons)
         return row
+    have = _version_for_package(shape, ctx.components, pkg)
+    if have is not None:
+        row["installed"] = have
     row["offered"] = pkg.version
     if have and feedmod.version_key(pkg.version) <= feedmod.version_key(have):
         row["status"] = "current"
@@ -461,7 +472,7 @@ def install_staged(ctx, component: "ec.EngineComponent", folder: Path, archive: 
     why = feedmod.engine_fit_reasons(pkg, ctx.hardware)
     if why:
         raise updater.UpdateError("this file is not an engine for this PC: " + "; ".join(why), 5)
-    have = newest_version(shape, ctx.components, backend=pkg.backend)
+    have = _version_for_package(shape, ctx.components, pkg)
     result = {"component": comp, "shape": shape, "title": name, "status": "installed" if not have else "updated", "changed": False, "installed_before": have, "source": "file"}
     if have and feedmod.version_key(have) >= feedmod.version_key(pkg.version) and not ctx.force:
         result.update(status="current", note=f"The engine for {name} {have} is already installed and is not older than this file ({pkg.version}); nothing was changed.")
@@ -511,6 +522,8 @@ def update_one(ctx, feed, shape: str, *, install_missing: bool = True, title: st
     if pkg is None:
         result.update(status="none-for-this-pc", note=WORDS["not_in_feed"].format(model=name), reasons=reasons)
         return result
+    have = _version_for_package(shape, ctx.components, pkg)
+    result["installed_before"] = have
     if have and feedmod.version_key(pkg.version) <= feedmod.version_key(have):
         result["note"] = WORDS["current"].format(model=name)
         return result
