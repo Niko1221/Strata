@@ -46,6 +46,7 @@ __global__ void k_mmproj_softmax_rows(float* __restrict__ scores, int N, float s
     }
     __syncthreads();
     const float row_max = s_red[0];
+    __syncthreads();  // all threads must read row_max before s_red is reused for the sum
 
     float sum_e = 0.0f;
     for (int j = threadIdx.x; j < N; j += blockDim.x) {
@@ -102,7 +103,7 @@ inline bool parse_mmproj_config(const NcGgufDir& gguf, NcMmprojConfig& cfg, std:
         if (!pt->str.empty()) cfg.projector_type = pt->str;
     }
     cfg.projection_dim     = get_i("clip.vision.projection_dim", 3072);
-    cfg.image_size         = get_i("clip.vision.image_size", 1540);
+    cfg.image_size         = get_i("clip.vision.preproc_image_size", get_i("clip.vision.image_size", 1540));
     cfg.patch_size         = get_i("clip.vision.patch_size", 14);
     cfg.hidden_size        = get_i("clip.vision.embedding_length", 2048);
     cfg.ffn_size           = get_i("clip.vision.feed_forward_length", 6144);
@@ -214,33 +215,44 @@ public:
         if (!rgb || src_w <= 0 || src_h <= 0) { err = "invalid RGB image"; return false; }
 
         const int unit = cfg_.patch_size * cfg_.spatial_merge_size;
-        const int max_dim = cfg_.image_size;
-        double scale = 1.0;
-        if (std::max(src_w, src_h) > max_dim) {
-            scale = (double)max_dim / (double)std::max(src_w, src_h);
-        }
-        int dst_w = std::max(unit, ((int)std::round(src_w * scale) / unit) * unit);
-        int dst_h = std::max(unit, ((int)std::round(src_h * scale) / unit) * unit);
-        dst_w = std::min(dst_w, max_dim);
-        dst_h = std::min(dst_h, max_dim);
+        // Matches llama.cpp mtmd (Pixtral, image_resize_algo=bicubic_opencv): cap longest edge at image_size,
+        // round to nearest, align UP to patch*merge, OpenCV bicubic (a=-0.75, half-pixel centres), no clipping.
+        const double ratio = std::max(1.0, (double)std::max(src_w, src_h) / (double)cfg_.image_size);
+        auto align_up = [&](int n) {
+            int v = std::max(1, (int)std::nearbyint((double)n / ratio));
+            return (v + unit - 1) / unit * unit;
+        };
+        const int dst_w = align_up(src_w), dst_h = align_up(src_h);
+        struct Tap { int p[4]; float w[4]; };
+        auto taps = [](int n, int m) {
+            std::vector<Tap> t((size_t)m);
+            constexpr float A = -0.75f;
+            for (int i = 0; i < m; ++i) {
+                const double z = (i + 0.5) * ((double)n / m) - 0.5;
+                const int b0 = (int)std::floor(z);
+                const float x = (float)(z - b0), y = 1.0f - x;
+                for (int j = 0; j < 4; ++j) t[(size_t)i].p[j] = std::clamp(b0 + j - 1, 0, n - 1);
+                float* w = t[(size_t)i].w;
+                w[0] = A * x * y * y;
+                w[1] = ((A + 2) * x - (A + 3)) * x * x + 1;
+                w[2] = ((A + 2) * y - (A + 3)) * y * y + 1;
+                w[3] = 1 - w[0] - w[1] - w[2];
+            }
+            return t;
+        };
+        const auto TX = taps(src_w, dst_w), TY = taps(src_h, dst_h);
 
-        // Resize (bilinear) + normalize into CHW F32
         std::vector<float> img((size_t)3 * dst_h * dst_w);
         for (int y = 0; y < dst_h; ++y) {
-            float sy = (dst_h > 1) ? (float)y * (src_h - 1) / (dst_h - 1) : 0.0f;
-            int y0 = (int)sy, y1 = std::min(y0 + 1, src_h - 1);
-            float wy = sy - y0;
+            const Tap& ty = TY[(size_t)y];
             for (int x = 0; x < dst_w; ++x) {
-                float sx = (dst_w > 1) ? (float)x * (src_w - 1) / (dst_w - 1) : 0.0f;
-                int x0 = (int)sx, x1 = std::min(x0 + 1, src_w - 1);
-                float wx = sx - x0;
+                const Tap& tx = TX[(size_t)x];
                 for (int c = 0; c < 3; ++c) {
-                    float v00 = rgb[(y0 * src_w + x0) * 3 + c];
-                    float v01 = rgb[(y0 * src_w + x1) * 3 + c];
-                    float v10 = rgb[(y1 * src_w + x0) * 3 + c];
-                    float v11 = rgb[(y1 * src_w + x1) * 3 + c];
-                    float v = (v00 * (1 - wx) + v01 * wx) * (1 - wy) + (v10 * (1 - wx) + v11 * wx) * wy;
-                    img[(size_t)c * dst_h * dst_w + y * dst_w + x] =
+                    float v = 0.0f;
+                    for (int j = 0; j < 4; ++j)
+                        for (int i = 0; i < 4; ++i)
+                            v += (float)rgb[((size_t)ty.p[j] * src_w + tx.p[i]) * 3 + c] * (tx.w[i] * ty.w[j]);
+                    img[(size_t)c * dst_h * dst_w + (size_t)y * dst_w + x] =
                         (v / 255.0f - cfg_.image_mean[c]) / cfg_.image_std[c];
                 }
             }
