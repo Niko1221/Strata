@@ -25,7 +25,7 @@ def is_nemochonk_path(path: str | Path) -> bool:
     p = Path(path)
     name = p.name.lower()
     if p.is_file() and name.endswith(".gguf"):
-        return "nemochonk" in name
+        return "nemochonk" in name and not name.startswith(("mtp-", "mmproj-"))
     if p.is_dir():
         if (p / "params.json").is_file() and (p / "tekken.json").is_file():
             return "nemochonk" in name or "mistral" in name
@@ -51,6 +51,14 @@ def _find_companion_gguf(model_path: Path, prefixes: tuple[str, ...]) -> str | N
     for cand in sorted(parent.glob("*.gguf")):
         low = cand.name.lower()
         if any(low.startswith(p) for p in prefixes) and cand != model_path:
+            if "mmproj" in prefixes:
+                try:
+                    from strata_control.gguf_preflight import inspect_metadata
+                    pt = inspect_metadata(cand).get("projector_type")
+                    if pt and pt != "pixtral":
+                        continue
+                except Exception:
+                    pass
             return str(cand)
     return None
 
