@@ -114,7 +114,8 @@ set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/nc_lbench.cu PROPERTIES 
 add_executable(nc_lbench ${CMAKE_CURRENT_SOURCE_DIR}/nc_lbench.cu)
 target_link_libraries(nc_lbench PRIVATE nemochonk_core)
 
-add_executable(nc_vmm_probe ${CMAKE_CURRENT_SOURCE_DIR}/nc_vmm_probe.cpp)
+set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/nc_vmm_probe.cu PROPERTIES LANGUAGE HIP)
+add_executable(nc_vmm_probe ${CMAKE_CURRENT_SOURCE_DIR}/nc_vmm_probe.cu)
 target_link_libraries(nc_vmm_probe PRIVATE nemochonk_core)
 
 # ---- ncx CPU routed experts (nc-cuda lane): baseline TU + AVX2 / AVX-512 TUs with per-file flags, chosen at runtime ----
