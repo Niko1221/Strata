@@ -1,0 +1,165 @@
+{
+  "device": "cuda:1",
+  "n_total": 20043,
+  "n_train": 18038,
+  "n_val": 2005,
+  "ablation_a_layer_and_addressing": {
+    "both": {
+      "mode": "both",
+      "n_train": 18038,
+      "epochs": 20,
+      "best_epoch": 20,
+      "train_s": 26.82,
+      "val_score": 0.149111,
+      "ple_subspace_softmax_kl_val": 0.029763,
+      "ple_subspace_softmax_kl_key": 0.033614,
+      "mse_emb": 0.064257,
+      "cos_emb": 0.3432,
+      "mse_ple_val": 0.055091,
+      "cos_ple_val": 0.5306,
+      "cos_ple_key": 0.8941
+    },
+    "l1_only": {
+      "mode": "l1_only",
+      "n_train": 18038,
+      "epochs": 20,
+      "best_epoch": 20,
+      "train_s": 38.13,
+      "val_score": 0.146419,
+      "ple_subspace_softmax_kl_val": 0.029732,
+      "ple_subspace_softmax_kl_key": 0.026399,
+      "mse_emb": 0.061676,
+      "cos_emb": 0.3284,
+      "mse_ple_val": 0.055012,
+      "cos_ple_val": 0.5129,
+      "cos_ple_key": 0.8926
+    },
+    "l14_only": {
+      "mode": "l14_only",
+      "n_train": 18038,
+      "epochs": 20,
+      "best_epoch": 20,
+      "train_s": 30.82,
+      "val_score": 0.149448,
+      "ple_subspace_softmax_kl_val": 0.030893,
+      "ple_subspace_softmax_kl_key": 0.029916,
+      "mse_emb": 0.062242,
+      "cos_emb": 0.3247,
+      "mse_ple_val": 0.056313,
+      "cos_ple_val": 0.5095,
+      "cos_ple_key": 0.8918
+    },
+    "permuted_keys": {
+      "mode": "permuted_keys",
+      "n_train": 18038,
+      "epochs": 20,
+      "best_epoch": 20,
+      "train_s": 21.97,
+      "val_score": 0.226147,
+      "ple_subspace_softmax_kl_val": 0.055743,
+      "ple_subspace_softmax_kl_key": 0.097425,
+      "mse_emb": 0.079694,
+      "cos_emb": 0.1571,
+      "mse_ple_val": 0.090711,
+      "cos_ple_val": 0.3502,
+      "cos_ple_key": 0.8404
+    }
+  },
+  "ablation_b_data_scaling": [
+    {
+      "mode": "both",
+      "n_train": 2000,
+      "epochs": 20,
+      "best_epoch": 20,
+      "train_s": 2.32,
+      "val_score": 0.384646,
+      "ple_subspace_softmax_kl_val": 0.072343,
+      "ple_subspace_softmax_kl_key": 0.151582,
+      "mse_emb": 0.176295,
+      "cos_emb": 0.1111,
+      "mse_ple_val": 0.136008,
+      "cos_ple_val": 0.289,
+      "cos_ple_key": 0.8003
+    },
+    {
+      "mode": "both",
+      "n_train": 5000,
+      "epochs": 20,
+      "best_epoch": 20,
+      "train_s": 5.57,
+      "val_score": 0.228453,
+      "ple_subspace_softmax_kl_val": 0.04556,
+      "ple_subspace_softmax_kl_key": 0.092755,
+      "mse_emb": 0.097974,
+      "cos_emb": 0.1798,
+      "mse_ple_val": 0.084919,
+      "cos_ple_val": 0.3762,
+      "cos_ple_key": 0.8547
+    },
+    {
+      "mode": "both",
+      "n_train": 10000,
+      "epochs": 20,
+      "best_epoch": 20,
+      "train_s": 9.32,
+      "val_score": 0.180813,
+      "ple_subspace_softmax_kl_val": 0.036177,
+      "ple_subspace_softmax_kl_key": 0.043403,
+      "mse_emb": 0.077877,
+      "cos_emb": 0.2543,
+      "mse_ple_val": 0.066758,
+      "cos_ple_val": 0.4531,
+      "cos_ple_key": 0.8757
+    },
+    {
+      "mode": "both",
+      "n_train": 18038,
+      "epochs": 20,
+      "best_epoch": 20,
+      "train_s": 26.82,
+      "val_score": 0.149111,
+      "ple_subspace_softmax_kl_val": 0.029763,
+      "ple_subspace_softmax_kl_key": 0.033614,
+      "mse_emb": 0.064257,
+      "cos_emb": 0.3432,
+      "mse_ple_val": 0.055091,
+      "cos_ple_val": 0.5306,
+      "cos_ple_key": 0.8941
+    }
+  ],
+  "ablation_c_tokenizer_boundaries": {
+    "n_val": 2005,
+    "exact_span_match": {
+      "count": 1499,
+      "share": 0.7476,
+      "ple_subspace_softmax_kl_val": 0.024324,
+      "mse_ple_val": 0.044804,
+      "cos_ple_val": 0.5552,
+      "cos_emb": 0.3855
+    },
+    "split_boundary_mismatch": {
+      "count": 506,
+      "share": 0.2524,
+      "ple_subspace_softmax_kl_val": 0.037902,
+      "mse_ple_val": 0.069411,
+      "cos_ple_val": 0.5458,
+      "cos_emb": 0.3779
+    },
+    "cjk_tokens": {
+      "count": 250,
+      "share": 0.1247,
+      "ple_subspace_softmax_kl_val": 0.026076,
+      "mse_ple_val": 0.051864,
+      "cos_ple_val": 0.3265,
+      "cos_emb": 0.1636
+    },
+    "ascii_code_tokens": {
+      "count": 1755,
+      "share": 0.8753,
+      "ple_subspace_softmax_kl_val": 0.027989,
+      "mse_ple_val": 0.050893,
+      "cos_ple_val": 0.5851,
+      "cos_emb": 0.4149
+    }
+  }
+}
