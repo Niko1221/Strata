@@ -21,10 +21,12 @@ The chat template (checked against mistral_common 1.13's v15 rendering, serve/te
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 
 PRE = "nemochonk"
+_PLACEHOLDER = re.compile(r"<SPECIAL_\d+>")
 EOS_ID, BOS_ID, PAD_ID = 2, 1, 11
 SAMPLING_DEFAULTS = {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}
 
@@ -59,6 +61,36 @@ def _parse(tokenizer_json) -> dict:
     return json.loads(tokenizer_json) if isinstance(tokenizer_json, (str, bytes)) else tokenizer_json
 
 
+def _tables(tok: dict):
+    """(tokens, merges, token types) of a Hugging Face tokenizer dict, in the form strata_tokenizer.Tokenizer takes."""
+    base = tok["model"]["vocab"]
+    added = tok.get("added_tokens") or []
+    size = max(max(base.values()) if base else -1, max((a["id"] for a in added), default=-1)) + 1
+    tokens = [None] * size
+    types = [1] * size
+    for t, i in base.items():
+        tokens[i] = t
+    for a in added:
+        if tokens[a["id"]] is not None and tokens[a["id"]] != a["content"]:
+            raise NotNemochonkTokenizer(f"token id {a['id']} is both {tokens[a['id']]!r} and the added {a['content']!r}")
+        tokens[a["id"]] = a["content"]
+        # the unused slots (`<SPECIAL_20>` ...) are never written by the template or the model: plain text, so a message that spells one stays text without a mark per slot
+        types[a["id"]] = 1 if _PLACEHOLDER.fullmatch(a["content"]) else 3 if a.get("special") else 4
+    if any(t is None for t in tokens):
+        raise NotNemochonkTokenizer("the vocabulary has holes")
+    merges = [m if isinstance(m, str) else " ".join(m) for m in tok["model"]["merges"]]
+    return tokens, merges, types
+
+
+def load_hf(path):
+    """The strata_tokenizer.Tokenizer of the pack's own tokenizer/tokenizer.json (checked: the Tekken v15 split, plain byte-level BPE)."""
+    import strata_tokenizer as ST
+    tok = json.loads(Path(path).read_text(encoding="utf-8"))
+    _check_pre(tok)
+    tokens, merges, types = _tables(tok)
+    return ST.Tokenizer(tokens, merges, types, PRE, {"bos": BOS_ID, "eos": EOS_ID, "pad": PAD_ID})
+
+
 def convert(tokenizer_json, chat_template: str, out_dir, *, bos: int | None = BOS_ID, eos: int | None = EOS_ID, pad: int | None = PAD_ID) -> dict:
     """Write the tokenizer directory from the Hugging Face tokenizer JSON (text or dict) and the chat template; returns the tokenizer.json config written."""
     tok = _parse(tokenizer_json)
@@ -72,21 +104,8 @@ def convert(tokenizer_json, chat_template: str, out_dir, *, bos: int | None = BO
         except ValueError as e:
             if isinstance(e, NotNemochonkTokenizer):
                 raise
-    base = tok["model"]["vocab"]
-    added = tok.get("added_tokens") or []
-    size = max(max(base.values()) if base else -1, max((a["id"] for a in added), default=-1)) + 1
-    tokens = [None] * size
-    types = [1] * size
-    for t, i in base.items():
-        tokens[i] = t
-    for a in added:
-        if tokens[a["id"]] is not None and tokens[a["id"]] != a["content"]:
-            raise NotNemochonkTokenizer(f"token id {a['id']} is both {tokens[a['id']]!r} and the added {a['content']!r}")
-        tokens[a["id"]] = a["content"]
-        types[a["id"]] = 3 if a.get("special") else 4
-    if any(t is None for t in tokens):
-        raise NotNemochonkTokenizer("the vocabulary has holes")
-    merges = [m if isinstance(m, str) else " ".join(m) for m in tok["model"]["merges"]]
+    tokens, merges, types = _tables(tok)
+    size = len(tokens)
     special = {k: int(v) for k, v in (("bos", bos), ("eos", eos), ("pad", pad)) if v is not None}
     cfg = {"model": "gpt2", "pre": PRE, "vocab_size": size, "n_merges": len(merges), "special_ids": special, "add_bos_token": False,
            "source": "NemoChonk-Nano-95B-A7B tokenizer/tokenizer.json + chat_template.jinja"}
@@ -145,7 +164,7 @@ class ChatCodec:
             if (d / "vocab.json").is_file():
                 tok = load_dir(d)
             elif (d / "tokenizer.json").is_file():
-                tok = ST.Tokenizer.from_hf(d / "tokenizer.json", pre=PRE, special_ids={"bos": BOS_ID, "eos": EOS_ID, "pad": PAD_ID})
+                tok = load_hf(d / "tokenizer.json")
         return cls(tpl, tok)
 
     def render(self, messages: list[dict], tools: list[dict] | None = None, *, reasoning_effort="high", add_generation_prompt: bool = True, **kwargs) -> str:
