@@ -19,6 +19,7 @@ enum class ExpertFmt : uint8_t {
     S3_K  = 2, // Strata S3_K (102 B / 256w, fwht64)
     S2_K  = 3, // Strata S2_K (70  B / 256w, fwht64)
     KQUANT = 4, // Native GGUF K-quant / Q8_0 (see w1_qtype / w2_qtype)
+    STRATA_MIXED = 5, // Native .strata mixed per-expert codecs (S3_K=3, S2_E8P=7, MXFP4=9, fwht64)
 };
 
 // 40-byte CPU activation Q8_1 block (32 signed int8 quants + float scale d + exact float sum s = d * sum(qs))
@@ -40,6 +41,9 @@ struct CpuExpertGroup {
     int count = 0;                       // 1..8 tokens hitting this expert
     int token_idx[8] = {};
     float weight[8]  = {};
+    uint8_t strata_gu_code = 0;          // For STRATA_MIXED: 3=S3_K, 7=S2_E8P, 9=MXFP4
+    uint8_t strata_dn_code = 0;
+    const uint8_t* strata_e8p_table = nullptr;
 };
 
 // Backwards-compatible single-token task helper (used by unit tests)
@@ -178,5 +182,14 @@ void nc_q8_0_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* con
                                      int cnt, int K, float* out_m) noexcept;
 void nc_f32_to_bf16_avx2_impl(const float* src, uint16_t* dst, size_t n) noexcept;
 #endif
+
+// Strata v3.1 CPU helpers: FWHT-128, S6_K embedding dequant, mixed S2_E8P / S3_K / MXFP4 expert
+void nc_strata_fwht128_f32(float* x, int n) noexcept;
+void nc_strata_dequant_s6k_fwht128_row(const uint8_t* row_ptr, float* out, int K) noexcept;
+void nc_strata_cpu_expert_f32(const uint8_t* w1_ptr, uint8_t gu_code,
+                              const uint8_t* w2_ptr, uint8_t dn_code,
+                              const uint8_t* e8p_table_256x8,
+                              const float* latent_in, float* out_accum,
+                              float weight, int L, int I, float clamp_scale) noexcept;
 
 }  // namespace strata::nemochonk

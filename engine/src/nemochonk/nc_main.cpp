@@ -1,6 +1,7 @@
 // engine/src/nemochonk/nc_main.cpp - `strata-nemochonk` native Strata CLI, benchmark runner, and --serve protocol.
 #include "nc_config.hpp"
 #include "nc_engine.hpp"
+#include "nc_strata.hpp"
 #include "nc_tekken.hpp"
 #include "nc_http_server.hpp"
 #include "nc_sampling.hpp"
@@ -164,8 +165,24 @@ int run_info(const std::string& model_dir) {
     NcConfig cfg;
     std::string err;
     size_t n_shards = 0, n_tensors = 0;
-    const bool is_gguf = NcGgufDir::is_gguf_path(model_dir);
-    if (is_gguf) {
+    const bool is_strata = StrataModelFile::is_strata_file(model_dir);
+    const bool is_gguf = !is_strata && NcGgufDir::is_gguf_path(model_dir);
+    if (is_strata) {
+        StrataModelFile sf;
+        if (!sf.open(model_dir, err)) {
+            std::fprintf(stderr, "ERROR: %s\n", err.c_str());
+            return 1;
+        }
+        std::string pjson = StrataModelFile::find_companion_file(model_dir, "params.json");
+        if (!pjson.empty()) {
+            if (!parse_nc_config(pjson, cfg, err)) {
+                std::fprintf(stderr, "ERROR: %s\n", err.c_str());
+                return 1;
+            }
+        }
+        n_shards = 1;
+        n_tensors = sf.trunk.size() + sf.reader.expert_directory().size();
+    } else if (is_gguf) {
         NcGgufDir gguf;
         if (!gguf.open(model_dir, err) || !parse_nc_config_from_gguf(gguf, cfg, err)) {
             std::fprintf(stderr, "ERROR: %s\n", err.c_str());
@@ -188,7 +205,8 @@ int run_info(const std::string& model_dir) {
     }
     std::printf("architecture:       MistralLarge5 / NemoChonk\n");
     std::printf("format:             %s (%zu shard(s), %zu tensors)\n",
-                is_gguf ? "Native GGUF (native Strata)" : "Safetensors", n_shards, n_tensors);
+                is_strata ? "Native .strata v3.1" : (is_gguf ? "Native GGUF (native Strata)" : "Safetensors"),
+                n_shards, n_tensors);
     std::printf("sublayers:          %d -> %d fused blocks (%d GDP, %d DSA, %d MoE, %d Dense)\n",
                 cfg.n_sublayers, cfg.num_blocks(), cfg.num_gdp_layers, cfg.num_dsa_layers,
                 cfg.num_moe_layers, cfg.num_dense_layers);
@@ -760,6 +778,7 @@ int main(int argc, char** argv) {
         else if (a == "--host") http_cfg.host = nx();
         else if (a == "--served-model-name") http_cfg.served_model_name = nx();
         else if (a == "--model") opts.model_dir = nx();
+        else if (a == "--tokenizer") { (void)nx(); }
         else if (a == "--chat") chat_msg = nx();
         else if (a == "--system") system_msg = nx();
         else if (a == "--reasoning") reasoning_effort = nx();
@@ -872,7 +891,19 @@ int main(int argc, char** argv) {
     std::string err;
     if (!do_serve && (http_port > 0 || do_bench || !chat_msg.empty() || !prompt_txt.empty() || gen_n > 0)) {
         auto tt0 = std::chrono::steady_clock::now();
-        if (!tok.load_auto(opts.model_dir, err)) {
+        std::string tok_src = opts.model_dir;
+        for (int i = 1; i + 1 < argc; ++i) {
+            if (std::string(argv[i]) == "--tokenizer") { tok_src = argv[i + 1]; break; }
+        }
+        if (tok_src == opts.model_dir && StrataModelFile::is_strata_file(opts.model_dir)) {
+            std::string found_tok = StrataModelFile::find_companion_file(opts.model_dir, "tekken.json");
+            if (found_tok.empty()) {
+                std::fprintf(stderr, "ERROR loading tokenizer: tekken.json not found near %s (pass --tokenizer <path>)\n", opts.model_dir.c_str());
+                return 1;
+            }
+            tok_src = found_tok;
+        }
+        if (!tok.load_auto(tok_src, err)) {
             std::fprintf(stderr, "ERROR loading tokenizer: %s\n", err.c_str());
             return 1;
         }

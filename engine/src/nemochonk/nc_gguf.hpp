@@ -53,6 +53,9 @@ enum class NcQuantType : uint8_t {
     Q4_1      = 25,  // 32 elems, 20 B
     Q5_0      = 26,  // 32 elems, 22 B
     Q5_1      = 27,  // 32 elems, 24 B
+    S6_K      = 28,  // Strata S6_K (256 elems, 198 B)
+    S8_K      = 29,  // Strata S8_K (256 elems, 262 B)
+    S2_E8P    = 30,  // Strata S2_E8P (256 elems, 70 B, fwht64)
     UNKNOWN   = 255
 };
 
@@ -106,6 +109,9 @@ inline const char* nc_qtype_name(NcQuantType qt) noexcept {
         case NcQuantType::S4_K:      return "S4_K";
         case NcQuantType::S3_K:      return "S3_K";
         case NcQuantType::S2_K:      return "S2_K";
+        case NcQuantType::S6_K:      return "S6_K";
+        case NcQuantType::S8_K:      return "S8_K";
+        case NcQuantType::S2_E8P:    return "S2_E8P";
         case NcQuantType::IQ2_XXS:   return "IQ2_XXS";
         case NcQuantType::IQ2_XS:    return "IQ2_XS";
         case NcQuantType::IQ3_XXS:   return "IQ3_XXS";
@@ -141,6 +147,9 @@ inline int nc_qtype_block_elems(NcQuantType qt) noexcept {
         case NcQuantType::S4_K:
         case NcQuantType::S3_K:
         case NcQuantType::S2_K:
+        case NcQuantType::S6_K:
+        case NcQuantType::S8_K:
+        case NcQuantType::S2_E8P:
         case NcQuantType::IQ2_XXS:
         case NcQuantType::IQ2_XS:
         case NcQuantType::IQ3_XXS:
@@ -174,6 +183,9 @@ inline size_t nc_qtype_block_bytes(NcQuantType qt) noexcept {
         case NcQuantType::S4_K:      return 134;
         case NcQuantType::S3_K:      return 102;
         case NcQuantType::S2_K:      return 70;
+        case NcQuantType::S6_K:      return 198;
+        case NcQuantType::S8_K:      return 262;
+        case NcQuantType::S2_E8P:    return 70;
         case NcQuantType::IQ2_XXS:   return 66;
         case NcQuantType::IQ2_XS:    return 74;
         case NcQuantType::IQ3_XXS:   return 98;

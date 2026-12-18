@@ -131,6 +131,7 @@ struct NcLinearWeight {
     int            N      = 0;
     int            K      = 0;
     bool           is_fp8 = false;        // kept in sync with qtype == FP8_B32 for unit tests
+    bool           fwht128 = false;       // apply 128-pt FWHT to input activations (Strata S8_K trunk)
 };
 
 // Dispatch ANY NcLinearWeight type (optional pre-quantized Q8_1 activation image A_act_img + scratch act_scratch)
@@ -342,6 +343,33 @@ struct NcBlockQ8_1_G64 {
 };
 
 void nc_fwht64_quant_q8_1_gpu(const float* x, NcBlockQ8_1_G64* out, int T, int K, cudaStream_t stream);
+void nc_fwht64_bf16_to_q8_1_gpu(const __nv_bfloat16* x, NcBlockQ8_1_G64* out, int T, int K, cudaStream_t stream);
+void nc_fwht64_bf16(const __nv_bfloat16* x, __nv_bfloat16* out, int T, int K, cudaStream_t stream);
+void nc_fwht128_bf16(const __nv_bfloat16* x, __nv_bfloat16* out, int T, int K, cudaStream_t stream);
+void nc_fwht128_bf16_to_q8_1_gpu(const __nv_bfloat16* x, NcBlockQ8_1_G64* out, int T, int K, cudaStream_t stream);
+void nc_quant_bf16_to_q8_1_g64_gpu(const __nv_bfloat16* x, NcBlockQ8_1_G64* out, int T, int K, cudaStream_t stream);
+
+void nc_e8p_set_table(const uint8_t* h_table_256x8);
+
+void nc_strata_moe_w1_batched(const NcBlockQ8_1_G64* lat_q8,
+                              const __nv_bfloat16* lat_bf16_fwht,
+                              const uint8_t* const* d_w1_ptrs,
+                              const uint8_t* d_gu_codes,
+                              const int32_t* d_tok_idx,
+                              __nv_bfloat16* inter_out,
+                              NcBlockQ8_1_G64* inter_q8_out,
+                              int n_tasks, int latent_dim, int inter_dim,
+                              float clamp_scale, cudaStream_t stream);
+
+void nc_strata_moe_w2_batched(const NcBlockQ8_1_G64* inter_q8,
+                              const __nv_bfloat16* inter_bf16_fwht,
+                              const uint8_t* const* d_w2_ptrs,
+                              const uint8_t* d_dn_codes,
+                              const int32_t* d_tok_idx,
+                              const float* d_weights,
+                              float* latent_accum,
+                              int n_tasks, int latent_dim, int inter_dim,
+                              cudaStream_t stream);
 
 void nc_sk_gemv_gpu(const uint8_t* weights, int sk_bits,
                     const NcBlockQ8_1_G64* x_q8, float* out,
