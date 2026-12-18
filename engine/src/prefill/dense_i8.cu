@@ -28,7 +28,18 @@ namespace {
 constexpr int kLdsPad = 4;
 
 __device__ __forceinline__ int32_t sdot4(int32_t a, int32_t b, int32_t c) {
-    return __builtin_amdgcn_sdot4(a, b, c, false);
+#if (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1033__) || \
+     defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__)) && __has_builtin(__builtin_amdgcn_sdot4)
+    return __builtin_amdgcn_sdot4(a, b, c, false);   // RDNA2 signed v_dot4 (dot1); guarded like hip_compat/intrinsics.hpp
+#else
+    // portable exact path for other targets in fat builds; gfx1030 codegen takes the builtin above
+    int32_t r = c;
+    r += (int32_t)(int8_t)(a & 0xff) * (int32_t)(int8_t)(b & 0xff);
+    r += (int32_t)(int8_t)((a >> 8) & 0xff) * (int32_t)(int8_t)((b >> 8) & 0xff);
+    r += (int32_t)(int8_t)((a >> 16) & 0xff) * (int32_t)(int8_t)((b >> 16) & 0xff);
+    r += (int32_t)(int8_t)((a >> 24) & 0xff) * (int32_t)(int8_t)((b >> 24) & 0xff);
+    return r;
+#endif
 }
 
 // C[m, n] (FP16, row stride ldc halves) = sa[m] * sb[n] * sum_k A[m, k] B[n, k]; A rows lda16 int4s apart, B rows ldb16.
