@@ -756,6 +756,27 @@ public:
         return r9700_ != nullptr && r9700_->cfg.cand_rows;
     }
 
+    bool supports_sinkloop() const noexcept override {
+        return sinkloop_ready_;
+    }
+
+    int sinkloop_max_chunk() const noexcept override {
+        int cap = effective_chunk();
+        if (guard_.max_prefill_chunk > 0) {
+            cap = (cap > 0) ? std::min(cap, guard_.max_prefill_chunk) : guard_.max_prefill_chunk;
+        }
+        if (scratch_cap_limit_ > 0) {
+            cap = (cap > 0) ? std::min(cap, scratch_cap_limit_) : scratch_cap_limit_;
+        }
+        return cap;
+    }
+
+    void last_sinkloop_step_stats(int& slot, int& cal_tokens, int& skip_tokens) const noexcept override {
+        slot = last_sinkloop_slot_;
+        cal_tokens = last_sinkloop_cal_tokens_;
+        skip_tokens = last_sinkloop_skip_tokens_;
+    }
+
     bool supports_sampled_spec() const noexcept override {
         if (r9700_ != nullptr) return r9700_->cfg.spec_opt && has_dspark_;
         return halo_ && halo_->cfg.sampled_tree && has_dspark_;
@@ -2649,6 +2670,33 @@ public:
         HIP_ZERO(d_sconv_attn_all_); HIP_ZERO(d_sconv_mlp_all_);
 
         slots_.resize(max_slots_);
+        sinkloop_cal_valid_.clear();
+        sinkloop_ready_ = false;
+        if (const auto& sl_cfg = strata::ink::ink_sinkloop_cfg(); sl_cfg.on) {
+            int wsz = 0;
+            (void)hipDeviceGetAttribute(&wsz, hipDeviceAttributeWarpSize, gpu0_id_);
+            const int core_len_init = c_.core_end - c_.core_start;
+            const bool geom_ok = (wsz == 32 && !r9700_ && !halo_ && !ep2_active_ &&
+                                  c_.num_passes >= 3 && c_.core_start == 6 && core_len_init == 12 &&
+                                  c_.n_kv == 8 && c_.head_dim == strata::ink::kSinkLoopHeadDim);
+            if (geom_ok) {
+                const size_t need_bytes = static_cast<size_t>(max_slots_) * core_len_init * c_.n_kv *
+                                          sizeof(strata::ink::SinkLoopHeadParams);
+                if (alloc_gpu_buffer(d_sinkloop_params_, need_bytes, mem_info_.is_uma) == hipSuccess) {
+                    HIP_ZERO(d_sinkloop_params_);
+                    sinkloop_cal_valid_.assign(max_slots_, 0);
+                    sinkloop_ready_ = true;
+                } else {
+                    (void)hipGetLastError();
+                    free_gpu_buffer(d_sinkloop_params_);
+                    std::fprintf(stderr, "[ink-hip] STRATA_INK_SINKLOOP disabled: failed to allocate %.1f KiB params\n",
+                                 need_bytes / 1024.0);
+                }
+            } else {
+                std::fprintf(stderr, "[ink-hip] STRATA_INK_SINKLOOP disabled: unsupported HIP config (warpSize=%d r9700=%d halo=%d ep2=%d)\n",
+                             wsz, r9700_ ? 1 : 0, halo_ ? 1 : 0, ep2_active_ ? 1 : 0);
+            }
+        }
 
         // Opt-in R9700 post-init setup (ZERO work or allocations when r9700_ == nullptr!)
         if (r9700_) {
@@ -3165,6 +3213,7 @@ public:
         for (auto& p : swa_pools_) p.free_slot_pages(slot);
         for (auto& p : glob_pools_) p.free_slot_pages(slot);
         slots_[slot].release();
+        if (slot < static_cast<int>(sinkloop_cal_valid_.size())) sinkloop_cal_valid_[slot] = 0;
         if (slot < static_cast<int>(ckpts_.size())) ckpts_[slot].valid = false;  // its SWA pages are unmapped
         if (r9700_) {
             if (slot < static_cast<int>(r9700_->pld.size())) r9700_->pld[slot].clear();
@@ -3191,6 +3240,7 @@ public:
         sl.tree_ema_gain = 1.25f;
         sl.tree_cool_rem = 0;
         clear_slot_sconv(slot);
+        if (slot < static_cast<int>(sinkloop_cal_valid_.size())) sinkloop_cal_valid_[slot] = 0;
         if (slot < static_cast<int>(ckpts_.size())) ckpts_[slot].valid = false;  // as in the CPU and CUDA backends
         if (r9700_) {
             if (slot < static_cast<int>(r9700_->pld.size())) r9700_->pld[slot].clear();
@@ -3244,6 +3294,7 @@ public:
     void rollback_slot(int slot, int keep_len) override {
         if (slot < 0 || slot >= max_slots_ || !slots_[slot].allocated) return;
         auto& sl = slots_[slot];
+        if (slot < static_cast<int>(sinkloop_cal_valid_.size())) sinkloop_cal_valid_[slot] = 0;
         sl.seq_len = keep_len;
         sl.dspark_len = std::min(sl.dspark_len, keep_len);
         if (halo_ && halo_->cfg.pld && slot < static_cast<int>(halo_->pld.size())) halo_->pld[slot].truncate(keep_len);
@@ -3492,6 +3543,7 @@ public:
             slot, max_slots_, c_.n_visits, 0, c_.hidden);
         if (hipGetLastError() != hipSuccess) { ck.valid = false; return false; }
         auto& sl = slots_[slot];
+        if (slot < static_cast<int>(sinkloop_cal_valid_.size())) sinkloop_cal_valid_[slot] = 0;
         sl.seq_len = seq_len;  // forward_batch only raises seq_len (std::max), so set it back here
         sl.dspark_len = std::min(sl.dspark_len, ck.dspark_len);
         if (has_df2_) df2_->reset_slot(slot, seq_len);   // a restored conversation starts with an empty drafter ring and drafts from the first ingest on
@@ -3558,6 +3610,9 @@ public:
     }
 
     bool forward_batch(const StepBatch& batch, float* logits_out, TapCapture* taps_out, std::string& err) override {
+        last_sinkloop_slot_ = -1;
+        last_sinkloop_cal_tokens_ = 0;
+        last_sinkloop_skip_tokens_ = 0;
         const int B_tot = batch.n_tokens;
         if (B_tot <= 0) return true;
         // A prompt checkpoint is only valid while nothing below its seq_len is written again.
@@ -3570,9 +3625,10 @@ public:
             }
         }
 
-        // Enforce <= 1.0s TDR / MES chunk cap automatically on iGPUs & Windows WDDM, and the SWA ring margin
+        // Enforce <= 1.0s TDR / MES chunk cap automatically on iGPUs & Windows WDDM, and the SWA ring margin.
+        // Route SinkLoop steps > 256 through the cut loop too so a scratch OOM retries at 256 with trailing cal pieces at full depth.
         const int chunk_cap = batch_token_cap(batch);
-        if (B_tot > chunk_cap || r9700_fp8_split(batch) > 0 || (r9700_ && B_tot > 256)) {   // a big R9700 step goes through the cuts too: a failed scratch allocation then retries it in pieces
+        if (B_tot > chunk_cap || r9700_fp8_split(batch) > 0 || (r9700_ && B_tot > 256) || (batch.sinkloop_mode != 0 && B_tot > 256)) {   // a big R9700 step goes through the cuts too: a failed scratch allocation then retries it in pieces
             const int V = c_.vocab_unpadded;
             const int D = c_.hidden;
             if (taps_out) {
@@ -3592,6 +3648,7 @@ public:
                 sub.want_logits.assign(batch.want_logits.begin() + off, batch.want_logits.begin() + off + sub_n);
                 sub.img_embeds = batch.img_embeds;
                 sub.capture_taps = batch.capture_taps;
+                sub.sinkloop_mode = (ci == 0) ? batch.sinkloop_mode : (batch.sinkloop_mode == 1 ? 0 : batch.sinkloop_mode);
                 const int sub_want = sub.count_logits();
                 float* sub_logits = (logits_out && sub_want > 0) ? (logits_out + logit_cursor * V) : nullptr;
                 TapCapture sub_taps;
@@ -3616,6 +3673,9 @@ public:
     }
 
     bool forward_batch_cand(const StepBatch& batch, CandRows& out, std::string& err) override {
+        last_sinkloop_slot_ = -1;
+        last_sinkloop_cal_tokens_ = 0;
+        last_sinkloop_skip_tokens_ = 0;
         if (!r9700_ || !r9700_->cfg.cand_rows) {
             err = "hip: candidate rows require STRATA_INK_R9700=1";
             return false;
@@ -3651,6 +3711,7 @@ public:
                 sub.img_embeds = batch.img_embeds;
                 sub.capture_taps = batch.capture_taps;
                 sub.sampled_rows = batch.sampled_rows;
+                sub.sinkloop_mode = (ci == 0) ? batch.sinkloop_mode : (batch.sinkloop_mode == 1 ? 0 : batch.sinkloop_mode);
                 CandRows sub_out;
                 scratch_oom_ = false;
                 if (!forward_batch_chunk(sub, nullptr, nullptr, err, &sub_out)) {
@@ -7492,6 +7553,7 @@ private:
         for (const auto& p : swa_pools_) tot += p.allocated_bytes();
         for (const auto& p : glob_pools_) tot += p.allocated_bytes();
         tot += d_sconv_k_all_.bytes + d_sconv_v_all_.bytes + d_sconv_attn_all_.bytes + d_sconv_mlp_all_.bytes;
+        tot += d_sinkloop_params_.bytes;
         if (r9700_) tot += r9700_->allocated_bytes();
         return tot;
     }
@@ -11219,6 +11281,25 @@ private:
         };
 
         // 2. Execute all 48 virtual visits: Prelude (0..5) + Core (6..17 x 3 passes) + Coda (18..23)
+        const auto& sl_cfg = strata::ink::ink_sinkloop_cfg();
+        const int core_len = c_.core_end - c_.core_start;
+        const int sl_slot = is_contiguous_single_slot ? batch.slot_ids[0] : -1;
+        const bool sl_has_snap = (sl_slot >= 0 && sl_slot < static_cast<int>(slots_.size()) && slots_[sl_slot].has_snap);
+        const bool can_sinkloop = (sinkloop_ready_ && sl_cfg.on && !exact_rows_ &&
+                                   is_contiguous_single_slot && sl_slot >= 0 && sl_slot < max_slots_ &&
+                                   B >= 64 && !use_graph && !need_taps && !sl_has_snap && rec_slot < 0 && !multi_rec &&
+                                   max_img_row < 0 && !r9700_ && !halo_ && !ep2_active_ &&
+                                   c_.num_passes >= 3 && core_len > 0 && d_sinkloop_params_.valid());
+        if (sl_slot >= 0 && sl_slot < static_cast<int>(sinkloop_cal_valid_.size()) &&
+            batch.pos[0] == 0 && (!can_sinkloop || batch.sinkloop_mode == 0)) {
+            sinkloop_cal_valid_[sl_slot] = 0;
+        }
+        const bool do_sinkloop_cal = (can_sinkloop && batch.sinkloop_mode == 1 && batch.pos[0] == 0 &&
+                                      B - sl_cfg.sink_tokens >= 16);
+        const bool do_sinkloop_skip = (can_sinkloop && batch.sinkloop_mode == 2 && batch.pos[0] >= 64 &&
+                                       sl_slot < static_cast<int>(sinkloop_cal_valid_.size()) &&
+                                       sinkloop_cal_valid_[sl_slot] != 0);
+
         for (int ip = 0; ip < c_.core_start; ++ip) {
             if (!run_visit(ip, false)) return false;
         }
@@ -11230,6 +11311,52 @@ private:
         n_prelude_blocks = n_blocks;
 
         for (int p_idx = 0; p_idx < c_.num_passes; ++p_idx) {
+            if (p_idx == 2 && do_sinkloop_skip) {
+                // Opt-in SinkLoop (arXiv:2612.26528): project Pass 1 KV -> Pass 2 KV via calibrated per-head
+                // alignment (or bit-exact raw copy) and copy ShortConv lag histories, skipping Pass 2 compute.
+                const auto* sl_base = reinterpret_cast<const strata::ink::SinkLoopHeadParams*>(d_sinkloop_params_.dev_ptr)
+                    + static_cast<size_t>(sl_slot) * core_len * c_.n_kv;
+                for (int ci = 0; ci < core_len; ++ci) {
+                    const int ip = c_.core_start + ci;
+                    const int v1 = c_.core_start + core_len + ci;
+                    const int v2 = c_.core_start + 2 * core_len + ci;
+                    const bool is_swa = c_.is_swa[ip] != 0;
+                    const int swa_r = is_swa ? swa_ring_ : 0;
+                    int p_eff = batch.pos[0], M_eff = B;
+                    strata::ink::ink_sinkloop_swa_range(batch.pos[0], B, is_swa, swa_r, p_eff, M_eff);
+                    VisitKvPool& kvp1 = is_swa ? swa_pools_[c_.visit_kv_slot[v1]] : glob_pools_[c_.visit_kv_slot[v1]];
+                    VisitKvPool& kvp2 = is_swa ? swa_pools_[c_.visit_kv_slot[v2]] : glob_pools_[c_.visit_kv_slot[v2]];
+                    const auto* hp = sl_base + static_cast<size_t>(ci) * c_.n_kv;
+                    if (is_fp8) {
+                        k_sinkloop_align_kv_hip<true><<<M_eff, 256, 0, stream_>>>(
+                            reinterpret_cast<const int32_t*>(kvp1.d_pt.dev_ptr), kvp1.max_pages_per_slot,
+                            kvp1.k_pool.dev_ptr, kvp1.v_pool.dev_ptr,
+                            reinterpret_cast<const float*>(kvp1.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp1.v_scales.dev_ptr),
+                            reinterpret_cast<const int32_t*>(kvp2.d_pt.dev_ptr), kvp2.max_pages_per_slot,
+                            kvp2.k_pool.dev_ptr, kvp2.v_pool.dev_ptr,
+                            reinterpret_cast<float*>(kvp2.k_scales.dev_ptr), reinterpret_cast<float*>(kvp2.v_scales.dev_ptr),
+                            hp, sl_slot, p_eff, M_eff, c_.n_kv, c_.head_dim, swa_r, c_.qk_l2_clip, c_.rms_eps);
+                    } else {
+                        k_sinkloop_align_kv_hip<false><<<M_eff, 256, 0, stream_>>>(
+                            reinterpret_cast<const int32_t*>(kvp1.d_pt.dev_ptr), kvp1.max_pages_per_slot,
+                            kvp1.k_pool.dev_ptr, kvp1.v_pool.dev_ptr, nullptr, nullptr,
+                            reinterpret_cast<const int32_t*>(kvp2.d_pt.dev_ptr), kvp2.max_pages_per_slot,
+                            kvp2.k_pool.dev_ptr, kvp2.v_pool.dev_ptr, nullptr, nullptr,
+                            hp, sl_slot, p_eff, M_eff, c_.n_kv, c_.head_dim, swa_r, c_.qk_l2_clip, c_.rms_eps);
+                    }
+                }
+                k_sinkloop_copy_sconv_hip<<<dim3(core_len, 4), 256, 0, stream_>>>(
+                    reinterpret_cast<uint16_t*>(d_sconv_k_all_.dev_ptr),
+                    reinterpret_cast<uint16_t*>(d_sconv_v_all_.dev_ptr),
+                    reinterpret_cast<uint16_t*>(d_sconv_attn_all_.dev_ptr),
+                    reinterpret_cast<uint16_t*>(d_sconv_mlp_all_.dev_ptr),
+                    c_.core_start, core_len, sl_slot, max_slots_, kv_dim, D);
+                if (!hip_ok(hipGetLastError(), "sinkloop skip launch", err)) return false;
+                last_sinkloop_slot_ = sl_slot;
+                last_sinkloop_skip_tokens_ += B;
+                visit += core_len;
+                continue;
+            }
             if (p_idx > 0) {
                 if (use_pass_msgs_all12) {
                     BlockPtrs12 bp_bank{};
@@ -11282,6 +11409,66 @@ private:
                     }
                 }
                 if (!run_visit(ip, p_idx > 0)) return false;
+            }
+            if (p_idx == 2 && do_sinkloop_cal) {
+                auto* sl_base = reinterpret_cast<strata::ink::SinkLoopHeadParams*>(d_sinkloop_params_.dev_ptr)
+                    + static_cast<size_t>(sl_slot) * core_len * c_.n_kv;
+                const int p_start = sl_cfg.sink_tokens;
+                const int n_cal = B - p_start;
+                for (int ci = 0; ci < core_len; ++ci) {
+                    const int ip = c_.core_start + ci;
+                    const int v1 = c_.core_start + core_len + ci;
+                    const int v2 = c_.core_start + 2 * core_len + ci;
+                    const bool is_swa = c_.is_swa[ip] != 0;
+                    const int swa_r = is_swa ? swa_ring_ : 0;
+                    VisitKvPool& kvp1 = is_swa ? swa_pools_[c_.visit_kv_slot[v1]] : glob_pools_[c_.visit_kv_slot[v1]];
+                    VisitKvPool& kvp2 = is_swa ? swa_pools_[c_.visit_kv_slot[v2]] : glob_pools_[c_.visit_kv_slot[v2]];
+                    auto* hp = sl_base + static_cast<size_t>(ci) * c_.n_kv;
+                    if (is_fp8) {
+                        k_sinkloop_calibrate_hip<true><<<c_.n_kv, 128, 0, stream_>>>(
+                            reinterpret_cast<const int32_t*>(kvp1.d_pt.dev_ptr), kvp1.max_pages_per_slot,
+                            kvp1.k_pool.dev_ptr, kvp1.v_pool.dev_ptr,
+                            reinterpret_cast<const float*>(kvp1.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp1.v_scales.dev_ptr),
+                            reinterpret_cast<const int32_t*>(kvp2.d_pt.dev_ptr), kvp2.max_pages_per_slot,
+                            kvp2.k_pool.dev_ptr, kvp2.v_pool.dev_ptr,
+                            reinterpret_cast<const float*>(kvp2.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp2.v_scales.dev_ptr),
+                            sl_slot, p_start, n_cal, c_.n_kv, c_.head_dim, swa_r,
+                            sl_cfg.drift_thr, sl_cfg.copy_only ? 1 : 0, hp);
+                    } else {
+                        k_sinkloop_calibrate_hip<false><<<c_.n_kv, 128, 0, stream_>>>(
+                            reinterpret_cast<const int32_t*>(kvp1.d_pt.dev_ptr), kvp1.max_pages_per_slot,
+                            kvp1.k_pool.dev_ptr, kvp1.v_pool.dev_ptr, nullptr, nullptr,
+                            reinterpret_cast<const int32_t*>(kvp2.d_pt.dev_ptr), kvp2.max_pages_per_slot,
+                            kvp2.k_pool.dev_ptr, kvp2.v_pool.dev_ptr, nullptr, nullptr,
+                            sl_slot, p_start, n_cal, c_.n_kv, c_.head_dim, swa_r,
+                            sl_cfg.drift_thr, sl_cfg.copy_only ? 1 : 0, hp);
+                    }
+                }
+                if (!hip_ok(hipGetLastError(), "sinkloop calibrate launch", err)) return false;
+                sinkloop_cal_valid_[sl_slot] = 1;
+                last_sinkloop_slot_ = sl_slot;
+                last_sinkloop_cal_tokens_ += B;
+                if (sl_cfg.stats) {
+                    const int nh = core_len * c_.n_kv;
+                    std::vector<strata::ink::SinkLoopHeadParams> h_params(nh);
+                    if (hipMemcpyAsync(h_params.data(), sl_base, nh * sizeof(strata::ink::SinkLoopHeadParams),
+                                       hipMemcpyDefault, stream_) == hipSuccess &&
+                        hipStreamSynchronize(stream_) == hipSuccess) {
+                        int k_aligned = 0, v_aligned = 0;
+                        double sum_dk = 0.0, max_dk = 0.0, sum_dv = 0.0, max_dv = 0.0;
+                        for (const auto& hp : h_params) {
+                            if (!(hp.flags & strata::ink::kSinkLoopFlagKIdentity)) ++k_aligned;
+                            if (!(hp.flags & strata::ink::kSinkLoopFlagVIdentity)) ++v_aligned;
+                            sum_dk += hp.drift_k; if (hp.drift_k > max_dk) max_dk = hp.drift_k;
+                            sum_dv += hp.drift_v; if (hp.drift_v > max_dv) max_dv = hp.drift_v;
+                        }
+                        std::fprintf(stderr,
+                                     "[InkSinkLoop/HIP] cal slot=%d n_cal=%d heads=%d k_aligned=%d v_aligned=%d "
+                                     "drift_k(mean=%.3f max=%.3f) drift_v(mean=%.3f max=%.3f)\n",
+                                     sl_slot, n_cal, nh, k_aligned, v_aligned,
+                                     sum_dk / nh, max_dk, sum_dv / nh, max_dv);
+                    }
+                }
             }
         }
         msgs = reinterpret_cast<float*>(sc_msgs_.dev_ptr);
@@ -15146,6 +15333,12 @@ private:
         swa_pools_.clear(); glob_pools_.clear();
         free_gpu_buffer(d_sconv_k_all_); free_gpu_buffer(d_sconv_v_all_);
         free_gpu_buffer(d_sconv_attn_all_); free_gpu_buffer(d_sconv_mlp_all_);
+        free_gpu_buffer(d_sinkloop_params_);
+        sinkloop_cal_valid_.clear();
+        sinkloop_ready_ = false;
+        last_sinkloop_slot_ = -1;
+        last_sinkloop_cal_tokens_ = 0;
+        last_sinkloop_skip_tokens_ = 0;
         for (auto& b : trunk_qkvrg_) free_gpu_buffer(b);
         trunk_qkvrg_.clear();
         for (auto& kv : trunk_bf16_) free_gpu_buffer(kv.second);
@@ -15416,6 +15609,12 @@ private:
     std::vector<VisitKvPool> swa_pools_;
     std::vector<VisitKvPool> glob_pools_;
     GpuBuffer d_sconv_k_all_, d_sconv_v_all_, d_sconv_attn_all_, d_sconv_mlp_all_;
+    GpuBuffer d_sinkloop_params_;
+    std::vector<uint8_t> sinkloop_cal_valid_;
+    bool sinkloop_ready_ = false;
+    int last_sinkloop_slot_ = -1;
+    int last_sinkloop_cal_tokens_ = 0;
+    int last_sinkloop_skip_tokens_ = 0;
     std::vector<GpuSlotMeta> slots_;
     GpuVisionState vision_;
 

@@ -36845,6 +36845,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_SINKLOOP",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/ink_sinkloop.h",
+     "line": 187,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:456"
+   ],
+   "status": "opt-in",
+   "owner": "inkling2",
+   "note": "Opt-in experimental SinkLoop-inspired shallow prefill for Inkling-2-Mini on Wave32 single-GPU HIP (arXiv:2612.26528; unset or =0 keeps exact full depth with zero allocations): =1/align fits online per-head Pass-1->Pass-2 KV alignment on Chunk 0 (sinks 0..3 pinned) and skips Pass 2 (visits 30..41) on background chunks before the trailing 128-token suffix; =copy uses raw Pass-1 KV copy ablation. On shared-scale FP8, raw-copy is exact only when all K heads or all V heads are identity. Materializes Pass-2 KV, copies Pass-1 ShortConv lags, runs Coda on Pass-1 states for background chunks, omits lazy deepening; answers may differ.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_SLOT_CACHE_MIB",
    "backends": [
     "cuda-hip"
