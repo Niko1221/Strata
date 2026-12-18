@@ -295,4 +295,58 @@ private:
     std::vector<int> active_tokens_;
 };
 
+
+// Assign top VRAM + Peer VRAM expert slots from a priority-ordered expert list `ordered`.
+// When `interleave_peer` is true (expert-profile hot-sorted order on 2-GPU Peer-Direct),
+// alternate 1:1 between GPU 0 and Peer GPU 1 while both have free slots, then fill remaining
+// slots on whichever GPU has more capacity. This balances parallel MoE prefill compute ~50/50
+// across both GPUs while keeping hottest experts at low slot indices (coldest at tail for
+// --elastic VMM shrinking).
+inline void nc_assign_vram_peer_slots(const std::vector<int>& ordered,
+                                      int vram_slots,
+                                      int peer_vram_slots,
+                                      bool interleave_peer,
+                                      std::vector<int>& expert_to_slot,
+                                      std::vector<int>& slot_to_expert,
+                                      std::vector<uint64_t>& slot_last_use,
+                                      std::vector<int>& peer_expert_to_slot,
+                                      std::vector<int>& peer_slot_to_expert,
+                                      std::vector<bool>& in_vram,
+                                      std::vector<bool>& in_peer) {
+    if (interleave_peer && vram_slots > 0 && peer_vram_slots > 0) {
+        int gs = 0, ps = 0;
+        const int tot = vram_slots + peer_vram_slots;
+        for (int idx = 0; idx < tot; ++idx) {
+            const int e = ordered[(size_t)idx];
+            const bool to_gpu0 = (ps >= peer_vram_slots) || (gs < vram_slots && (idx & 1) == 0);
+            if (to_gpu0) {
+                in_vram[(size_t)e] = true;
+                expert_to_slot[(size_t)e] = gs;
+                slot_to_expert[(size_t)gs] = e;
+                slot_last_use[(size_t)gs] = 1;
+                gs++;
+            } else {
+                in_peer[(size_t)e] = true;
+                peer_expert_to_slot[(size_t)e] = ps;
+                peer_slot_to_expert[(size_t)ps] = e;
+                ps++;
+            }
+        }
+    } else {
+        for (int s = 0; s < vram_slots; ++s) {
+            const int e = ordered[(size_t)s];
+            in_vram[(size_t)e] = true;
+            expert_to_slot[(size_t)e] = s;
+            slot_to_expert[(size_t)s] = e;
+            slot_last_use[(size_t)s] = 1;
+        }
+        for (int s = 0; s < peer_vram_slots; ++s) {
+            const int e = ordered[(size_t)(vram_slots + s)];
+            in_peer[(size_t)e] = true;
+            peer_expert_to_slot[(size_t)e] = s;
+            peer_slot_to_expert[(size_t)s] = e;
+        }
+    }
+}
+
 }  // namespace strata::nemochonk

@@ -1241,19 +1241,9 @@ struct NcEngine::Impl {
 
         std::vector<bool> in_vram((size_t)E, false);
         std::vector<bool> in_peer((size_t)E, false);
-        for (int s = 0; s < m.vram_slots; ++s) {
-            int e = mxfp4_ids[(size_t)s];
-            in_vram[(size_t)e] = true;
-            m.expert_to_slot[(size_t)e] = s;
-            m.slot_to_expert[(size_t)s] = e;
-            m.slot_last_use[(size_t)s] = 1;
-        }
-        for (int s = 0; s < m.peer_vram_slots; ++s) {
-            int e = mxfp4_ids[(size_t)(m.vram_slots + s)];
-            in_peer[(size_t)e] = true;
-            m.peer_expert_to_slot[(size_t)e] = s;
-            m.peer_slot_to_expert[(size_t)s] = e;
-        }
+        nc_assign_vram_peer_slots(mxfp4_ids, m.vram_slots, m.peer_vram_slots, hot_counts != nullptr,
+                                  m.expert_to_slot, m.slot_to_expert, m.slot_last_use,
+                                  m.peer_expert_to_slot, m.peer_slot_to_expert, in_vram, in_peer);
         m.lru_clock = 1;
 
         if (m.vram_slots > 0 && !m.d_expert_pool) {
@@ -1331,7 +1321,7 @@ struct NcEngine::Impl {
             cudaSetDevice(g.dev_id);
             if (!skip_host_for_vram) {
                 for (int s = 0; s < m.vram_slots; ++s) {
-                    int e = mxfp4_ids[(size_t)s];
+                    int e = m.slot_to_expert[(size_t)s];
                     NC_CUDA_CHECK(cudaMemcpy(m.gpu_slot_base(s, eb), m.host_w1_p(e), eb.total(), cudaMemcpyHostToDevice));
                 }
             } else {
@@ -1345,7 +1335,7 @@ struct NcEngine::Impl {
                     bths.reserve((size_t)cnt);
                     for (int j = 0; j < cnt; ++j) {
                         bths.emplace_back([&, j]() {
-                            int e = mxfp4_ids[(size_t)(s0 + j)];
+                            int e = m.slot_to_expert[(size_t)(s0 + j)];
                             std::string ep = m.ckpt_prefix + ".experts." + std::to_string(e);
                             uint8_t* dst = stage.data() + (size_t)j * eb.total();
                             std::string lerr;
@@ -1375,7 +1365,7 @@ struct NcEngine::Impl {
                 bths.reserve((size_t)cnt);
                 for (int j = 0; j < cnt; ++j) {
                     bths.emplace_back([&, j]() {
-                        int e = mxfp4_ids[(size_t)(m.vram_slots + s0 + j)];
+                        int e = m.peer_slot_to_expert[(size_t)(s0 + j)];
                         std::string ep = m.ckpt_prefix + ".experts." + std::to_string(e);
                         uint8_t* dst = stage.data() + (size_t)j * eb.total();
                         std::string lerr;
@@ -1776,19 +1766,9 @@ struct NcEngine::Impl {
 
         std::vector<bool> in_vram((size_t)E, false);
         std::vector<bool> in_peer((size_t)E, false);
-        for (int s = 0; s < m.vram_slots; ++s) {
-            int e = exp_order[(size_t)s];
-            in_vram[(size_t)e] = true;
-            m.expert_to_slot[(size_t)e] = s;
-            m.slot_to_expert[(size_t)s] = e;
-            m.slot_last_use[(size_t)s] = 1;
-        }
-        for (int s = 0; s < m.peer_vram_slots; ++s) {
-            int e = exp_order[(size_t)(m.vram_slots + s)];
-            in_peer[(size_t)e] = true;
-            m.peer_expert_to_slot[(size_t)e] = s;
-            m.peer_slot_to_expert[(size_t)s] = e;
-        }
+        nc_assign_vram_peer_slots(exp_order, m.vram_slots, m.peer_vram_slots, hot_counts != nullptr,
+                                  m.expert_to_slot, m.slot_to_expert, m.slot_last_use,
+                                  m.peer_expert_to_slot, m.peer_slot_to_expert, in_vram, in_peer);
         m.lru_clock = 1;
 
         if (m.vram_slots > 0 && !m.d_expert_pool) {
@@ -1842,7 +1822,8 @@ struct NcEngine::Impl {
             cudaSetDevice(g.dev_id);
             if (!skip_host_for_vram) {
                 for (int s = 0; s < m.vram_slots; ++s) {
-                    NC_CUDA_CHECK(cudaMemcpy(m.gpu_slot_base(s, m.eb), m.host_w1_p(s), m.eb.total(), cudaMemcpyHostToDevice));
+                    int e = m.slot_to_expert[(size_t)s];
+                    NC_CUDA_CHECK(cudaMemcpy(m.gpu_slot_base(s, m.eb), m.host_w1_p(e), m.eb.total(), cudaMemcpyHostToDevice));
                 }
             } else {
                 constexpr int BATCH = 16;
@@ -1854,8 +1835,9 @@ struct NcEngine::Impl {
                     bths.reserve((size_t)cnt);
                     for (int j = 0; j < cnt; ++j) {
                         bths.emplace_back([&, j]() {
+                            int e = m.slot_to_expert[(size_t)(s0 + j)];
                             std::string lerr;
-                            if (!gguf_read_one_expert(m, s0 + j, cfg, stage.data() + (size_t)j * m.eb.total(), lerr)) {
+                            if (!gguf_read_one_expert(m, e, cfg, stage.data() + (size_t)j * m.eb.total(), lerr)) {
                                 berrs[(size_t)j] = lerr;
                             }
                         });
@@ -1878,7 +1860,7 @@ struct NcEngine::Impl {
                 bths.reserve((size_t)cnt);
                 for (int j = 0; j < cnt; ++j) {
                     bths.emplace_back([&, j]() {
-                        int e = m.vram_slots + s0 + j;
+                        int e = m.peer_slot_to_expert[(size_t)(s0 + j)];
                         std::string lerr;
                         if (!gguf_read_one_expert(m, e, cfg, stage.data() + (size_t)j * m.eb.total(), lerr)) {
                             berrs[(size_t)j] = lerr;

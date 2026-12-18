@@ -1508,6 +1508,89 @@ static bool test_elastic_vmm() {
     return pass;
 }
 
+static bool test_eprof_peer_interleave_placement() {
+    const int E = 512;
+    std::vector<int> ordered((size_t)E);
+    // Non-identity hot order (reversed + shuffled) to catch any slot-index vs expert-id confusion
+    for (int i = 0; i < E; ++i) ordered[(size_t)i] = (E - 1 - ((i * 73 + 19) % E));
+    // Verify permutation is unique
+    std::vector<int> rank((size_t)E, -1);
+    for (int i = 0; i < E; ++i) rank[(size_t)ordered[(size_t)i]] = i;
+
+    struct Case { int vram; int peer; bool interleave; };
+    const Case cases[] = {
+        {126, 253, true},
+        {193, 231, true},
+        {300, 100, true},
+        {193, 231, false},
+        {193, 0,   true},
+    };
+    for (const auto& tc : cases) {
+        std::vector<int> e2s((size_t)E, -1), s2e((size_t)tc.vram, -1);
+        std::vector<uint64_t> lru((size_t)tc.vram, 0);
+        std::vector<int> pe2s((size_t)E, -1), ps2e((size_t)tc.peer, -1);
+        std::vector<bool> in_v((size_t)E, false), in_p((size_t)E, false);
+        nc_assign_vram_peer_slots(ordered, tc.vram, tc.peer, tc.interleave,
+                                  e2s, s2e, lru, pe2s, ps2e, in_v, in_p);
+        int v_cnt = 0, p_cnt = 0;
+        for (int e = 0; e < E; ++e) {
+            if (in_v[(size_t)e] && in_p[(size_t)e]) {
+                std::printf("[FAIL] eprof placement overlap on expert %d\n", e);
+                return false;
+            }
+            if (in_v[(size_t)e]) {
+                v_cnt++;
+                int s = e2s[(size_t)e];
+                if (s < 0 || s >= tc.vram || s2e[(size_t)s] != e || lru[(size_t)s] != 1) {
+                    std::printf("[FAIL] eprof VRAM bijection mismatch e=%d s=%d\n", e, s);
+                    return false;
+                }
+            }
+            if (in_p[(size_t)e]) {
+                p_cnt++;
+                int s = pe2s[(size_t)e];
+                if (s < 0 || s >= tc.peer || ps2e[(size_t)s] != e) {
+                    std::printf("[FAIL] eprof Peer bijection mismatch e=%d s=%d\n", e, s);
+                    return false;
+                }
+            }
+        }
+        if (v_cnt != tc.vram || p_cnt != tc.peer) {
+            std::printf("[FAIL] eprof placement counts %d/%d vs %d/%d\n", v_cnt, p_cnt, tc.vram, tc.peer);
+            return false;
+        }
+        // Monotonic hotness order on each GPU (coldest at tail for --elastic eviction)
+        for (int s = 1; s < tc.vram; ++s) {
+            if (rank[(size_t)s2e[(size_t)s]] <= rank[(size_t)s2e[(size_t)(s - 1)]]) {
+                std::printf("[FAIL] eprof GPU0 non-monotonic hotness at slot %d\n", s);
+                return false;
+            }
+        }
+        for (int s = 1; s < tc.peer; ++s) {
+            if (rank[(size_t)ps2e[(size_t)s]] <= rank[(size_t)ps2e[(size_t)(s - 1)]]) {
+                std::printf("[FAIL] eprof Peer GPU1 non-monotonic hotness at slot %d\n", s);
+                return false;
+            }
+        }
+        // Interleaved mode must split top 2*min(vram,peer) experts 50/50
+        if (tc.interleave && tc.vram > 0 && tc.peer > 0) {
+            const int top2 = 2 * std::min(tc.vram, tc.peer);
+            int top_g = 0, top_p = 0;
+            for (int i = 0; i < top2; ++i) {
+                int e = ordered[(size_t)i];
+                if (in_v[(size_t)e]) top_g++;
+                if (in_p[(size_t)e]) top_p++;
+            }
+            if (top_g != top2 / 2 || top_p != top2 / 2) {
+                std::printf("[FAIL] eprof peer balance %d vs %d (expected %d each)\n", top_g, top_p, top2 / 2);
+                return false;
+            }
+        }
+    }
+    std::printf("[PASS/CHECK] eprof + Peer 1:1 balanced placement (5 cases, bijection + monotonic + 50/50 top split): OK\n");
+    return true;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -1528,6 +1611,7 @@ int main() {
     ok &= test_router_topk_nonfinite_logits();
     ok &= test_prefix_kv_invalidation();
     ok &= test_elastic_vmm();
+    ok &= test_eprof_peer_interleave_placement();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
