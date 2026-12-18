@@ -106,6 +106,7 @@ static int cmd_ident(Engine& e, const std::string& prompts, int first, int K) {
     std::vector<std::vector<float>> tpA, tpA2, tpB, lgA, lgA2, lgB;
     std::vector<std::vector<uint16_t>> fhA, fhA2, fhB;
     run_seq(tpA, fhA, lgA);
+    const auto subA1 = subA;
     run_seq(tpA2, fhA2, lgA2);
     run_win(tpB, fhB, lgB);
     // determinism of the sequential run against itself
@@ -141,6 +142,14 @@ static int cmd_ident(Engine& e, const std::string& prompts, int first, int K) {
         for (int i = 0; i < VOCAB; ++i) dl += std::memcmp(&lgA[(size_t)t][(size_t)i], &lgB[(size_t)t][(size_t)i], 4) != 0;
     }
     std::printf("IDENT first layer that differs: %d; final-hidden words that differ %zu of %d; logits that differ %zu of %d\n", first_bad_layer, dh, T * H, dl, T * VOCAB);
+    std::printf("IDENT layer %d: single rows run twice, bytes that differ (determinism of the intermediates)\n", ident_layer);
+    for (const std::string& nm : sub_order) {
+        size_t d = 0;
+        const auto& a = subA1.at(nm);
+        const auto& b = subA[nm];
+        for (size_t i = 0; i < std::min(a.size(), b.size()); ++i) d += a[i] != b[i];
+        std::printf("  %-12s %zu\n", nm.c_str(), d);
+    }
     std::printf("IDENT layer %d intermediates (window vs single rows): bytes that differ per row\n", ident_layer);
     for (const std::string& nm : sub_order) {
         const size_t rb = rowb[nm];
