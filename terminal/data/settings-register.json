@@ -282,8 +282,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1232",
-    "docs/DETAILS.md:1724",
+    "docs/DETAILS.md:1235",
+    "docs/DETAILS.md:1727",
     "docs/bench-results/2026-10-11-rtx-5090-callback-affinity/README.md:46"
    ],
    "first_commit": "4058aa782b",
@@ -424,7 +424,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1284",
+    "docs/DETAILS.md:1287",
     "docs/bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md:67",
     "docs/bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md:82",
     "docs/bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md:135",
@@ -469,7 +469,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1284"
+    "docs/DETAILS.md:1287"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -510,7 +510,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1284"
+    "docs/DETAILS.md:1287"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -545,7 +545,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1284"
+    "docs/DETAILS.md:1287"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -587,7 +587,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1466"
+    "docs/DETAILS.md:1469"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -654,12 +654,12 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1282",
-    "docs/DETAILS.md:1283",
-    "docs/DETAILS.md:1509",
-    "docs/DETAILS.md:1511",
-    "docs/DETAILS.md:1515",
-    "docs/DETAILS.md:1769",
+    "docs/DETAILS.md:1285",
+    "docs/DETAILS.md:1286",
+    "docs/DETAILS.md:1512",
+    "docs/DETAILS.md:1514",
+    "docs/DETAILS.md:1518",
+    "docs/DETAILS.md:1772",
     "docs/OLDER_GPUS.md:150",
     "docs/bench-results/2026-10-05-community-e5-2673v3-rtx-4060ti/README.md:56",
     "docs/bench-results/2026-10-09-community-rtx-5080-4060ti-0.1.41/README.md:40"
@@ -764,11 +764,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1282",
-    "docs/DETAILS.md:1509",
-    "docs/DETAILS.md:1511",
-    "docs/DETAILS.md:1515",
-    "docs/DETAILS.md:1516",
+    "docs/DETAILS.md:1285",
+    "docs/DETAILS.md:1512",
+    "docs/DETAILS.md:1514",
+    "docs/DETAILS.md:1518",
+    "docs/DETAILS.md:1519",
     "docs/OLDER_GPUS.md:150",
     "docs/bench-results/2026-10-04-community-rtx-5070ti-windows/README.md:113",
     "docs/bench-results/2026-10-04-community-rx-6800-windows/README.md:104",
@@ -839,11 +839,11 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/AMD_HIP.md:609",
-    "docs/DETAILS.md:1282",
-    "docs/DETAILS.md:1284",
-    "docs/DETAILS.md:1510",
-    "docs/DETAILS.md:1515",
-    "docs/DETAILS.md:1770",
+    "docs/DETAILS.md:1285",
+    "docs/DETAILS.md:1287",
+    "docs/DETAILS.md:1513",
+    "docs/DETAILS.md:1518",
+    "docs/DETAILS.md:1773",
     "docs/NVIDIA_V100.md:57",
     "docs/OLDER_GPUS.md:260",
     "docs/SECOND_GPU.md:118",
@@ -1001,7 +1001,7 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1233"
+    "docs/DETAILS.md:1236"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -1149,7 +1149,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:910"
+    "docs/DETAILS.md:913"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -1184,7 +1184,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:889"
+    "docs/DETAILS.md:892"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -1352,7 +1352,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:289",
-    "docs/DETAILS.md:1716",
+    "docs/DETAILS.md:1719",
     "docs/bench-results/2026-10-03-community-2x-mi50/README.md:52",
     "docs/bench-results/2026-10-03-community-2x-mi50/README.md:69"
    ],
@@ -1505,7 +1505,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:888"
+    "docs/DETAILS.md:891"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -1651,7 +1651,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1671"
+    "docs/DETAILS.md:1674"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -1726,7 +1726,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1510",
+    "docs/DETAILS.md:1513",
     "docs/NVIDIA_V100.md:57",
     "docs/NVIDIA_V100.md:75",
     "docs/NVIDIA_V100.md:135"
@@ -1831,11 +1831,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1317",
-    "docs/DETAILS.md:1509",
+    "docs/DETAILS.md:1320",
     "docs/DETAILS.md:1512",
-    "docs/DETAILS.md:1513",
-    "docs/DETAILS.md:1760",
+    "docs/DETAILS.md:1515",
+    "docs/DETAILS.md:1516",
+    "docs/DETAILS.md:1763",
     "docs/DGX_SPARK_LINUX.md:120",
     "docs/DGX_SPARK_LINUX.md:123",
     "docs/QWEN4_35B.md:476"
@@ -2211,7 +2211,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1365"
+    "docs/DETAILS.md:1368"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -2292,7 +2292,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1462",
+    "docs/DETAILS.md:1465",
     "docs/INTEL.md:639"
    ],
    "first_commit": "4058aa782b",
@@ -2335,7 +2335,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1467",
+    "docs/DETAILS.md:1470",
     "docs/INTEL.md:639",
     "docs/bench-results/2026-10-08-community-2x-rtx3080-20gb-ud-q4-k-xl-512k-pool/README.md:341"
    ],
@@ -2409,11 +2409,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1321",
-    "docs/DETAILS.md:1509",
-    "docs/DETAILS.md:1510",
-    "docs/DETAILS.md:1511",
-    "docs/DETAILS.md:1760",
+    "docs/DETAILS.md:1324",
+    "docs/DETAILS.md:1512",
+    "docs/DETAILS.md:1513",
+    "docs/DETAILS.md:1514",
+    "docs/DETAILS.md:1763",
     "docs/NVIDIA_V100.md:50",
     "docs/NVIDIA_V100.md:57",
     "docs/OLDER_GPUS.md:150",
@@ -2453,7 +2453,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1560"
+    "docs/DETAILS.md:1563"
    ],
    "first_commit": "d5de391141",
    "first_date": "2026-12-07",
@@ -3597,7 +3597,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1560"
+    "docs/DETAILS.md:1563"
    ],
    "first_commit": "766c6819d9",
    "first_date": "2026-12-07",
@@ -3903,7 +3903,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1369",
+    "docs/DETAILS.md:1372",
     "docs/NVIDIA_V100.md:41",
     "docs/OLDER_GPUS.md:28",
     "docs/OLDER_GPUS.md:128",
@@ -4108,7 +4108,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1565"
+    "docs/DETAILS.md:1568"
    ],
    "first_commit": "d706f598a5",
    "first_date": "2026-12-07",
@@ -4540,10 +4540,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1840",
-    "docs/DETAILS.md:1846",
-    "docs/DETAILS.md:1847",
-    "docs/DETAILS.md:1854"
+    "docs/DETAILS.md:1843",
+    "docs/DETAILS.md:1849",
+    "docs/DETAILS.md:1850",
+    "docs/DETAILS.md:1857"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -4578,9 +4578,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1840",
-    "docs/DETAILS.md:1849",
-    "docs/DETAILS.md:1850"
+    "docs/DETAILS.md:1843",
+    "docs/DETAILS.md:1852",
+    "docs/DETAILS.md:1853"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -4648,7 +4648,7 @@
    "doc_mentions": [
     "docs/BATCHING.md:143",
     "docs/BATCHING.md:144",
-    "docs/DETAILS.md:1849"
+    "docs/DETAILS.md:1852"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -4690,7 +4690,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1849"
+    "docs/DETAILS.md:1852"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -4828,7 +4828,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1847"
+    "docs/DETAILS.md:1850"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -5604,10 +5604,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1293",
-    "docs/DETAILS.md:1509",
-    "docs/DETAILS.md:1510",
-    "docs/DETAILS.md:1679",
+    "docs/DETAILS.md:1296",
+    "docs/DETAILS.md:1512",
+    "docs/DETAILS.md:1513",
+    "docs/DETAILS.md:1682",
     "docs/NVIDIA_V100.md:57"
    ],
    "first_commit": "4058aa782b",
@@ -6501,11 +6501,11 @@
     "docs/AMD_HIP.md:565",
     "docs/BATCHING.md:514",
     "docs/BATCHING.md:516",
-    "docs/DETAILS.md:1223",
-    "docs/DETAILS.md:1304",
-    "docs/DETAILS.md:1510",
-    "docs/DETAILS.md:1526",
-    "docs/DETAILS.md:1541",
+    "docs/DETAILS.md:1226",
+    "docs/DETAILS.md:1307",
+    "docs/DETAILS.md:1513",
+    "docs/DETAILS.md:1529",
+    "docs/DETAILS.md:1544",
     "docs/DGX_SPARK_LINUX.md:108",
     "docs/DGX_SPARK_LINUX.md:126",
     "docs/MMVQ_IL_TABLE.md:18",
@@ -7002,7 +7002,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/AMD_HIP.md:291",
-    "docs/DETAILS.md:1308",
+    "docs/DETAILS.md:1311",
     "docs/bench-results/2026-10-05-community-gfx1151/prefill-ab.md:24",
     "docs/bench-results/2026-10-05-community-gfx1151/prefill-ab.md:26"
    ],
@@ -7247,7 +7247,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1880"
+    "docs/DETAILS.md:1883"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -7282,11 +7282,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1329",
-    "docs/DETAILS.md:1330",
-    "docs/DETAILS.md:1518",
-    "docs/DETAILS.md:1760",
-    "docs/DETAILS.md:1867",
+    "docs/DETAILS.md:1332",
+    "docs/DETAILS.md:1333",
+    "docs/DETAILS.md:1521",
+    "docs/DETAILS.md:1763",
+    "docs/DETAILS.md:1870",
     "docs/OLDER_GPUS.md:138",
     "docs/OLDER_GPUS.md:251",
     "docs/release-notes-0.2.7.md:23",
@@ -9352,7 +9352,7 @@
    "doc_mentions": [
     "docs/BATCHED_DMA.md:3",
     "docs/BATCHED_DMA.md:9",
-    "docs/DETAILS.md:1282"
+    "docs/DETAILS.md:1285"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -10038,7 +10038,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1880"
+    "docs/DETAILS.md:1883"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -10073,8 +10073,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1291",
-    "docs/DETAILS.md:1773"
+    "docs/DETAILS.md:1294",
+    "docs/DETAILS.md:1776"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -10595,9 +10595,9 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:299",
-    "docs/DETAILS.md:1420",
-    "docs/DETAILS.md:1518",
-    "docs/DETAILS.md:1726",
+    "docs/DETAILS.md:1423",
+    "docs/DETAILS.md:1521",
+    "docs/DETAILS.md:1729",
     "docs/EXCHANGE_ROTATION.md:11",
     "docs/EXCHANGE_ROTATION.md:15",
     "docs/EXCHANGE_ROTATION.md:19",
@@ -10647,9 +10647,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1319",
-    "docs/DETAILS.md:1516",
-    "docs/DETAILS.md:1760",
+    "docs/DETAILS.md:1322",
+    "docs/DETAILS.md:1519",
+    "docs/DETAILS.md:1763",
     "docs/EXPERTDEC.md:1",
     "docs/EXPERTDEC.md:4",
     "docs/EXPERTDEC.md:5",
@@ -11642,7 +11642,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:291",
-    "docs/DETAILS.md:1725",
+    "docs/DETAILS.md:1728",
     "docs/bench-results/2026-10-04-windows-mapped-release/README.md:4",
     "docs/bench-results/2026-10-04-windows-mapped-release/README.md:18",
     "docs/bench-results/2026-10-04-windows-mapped-release/README.md:106",
@@ -11994,7 +11994,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1296"
+    "docs/DETAILS.md:1299"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -12081,7 +12081,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1296"
+    "docs/DETAILS.md:1299"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -12273,8 +12273,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/BATCHING.md:310",
-    "docs/DETAILS.md:1288",
-    "docs/DETAILS.md:1767",
+    "docs/DETAILS.md:1291",
+    "docs/DETAILS.md:1770",
     "docs/OLDER_GPUS.md:227"
    ],
    "first_commit": "4058aa782b",
@@ -12423,7 +12423,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1511",
+    "docs/DETAILS.md:1514",
     "docs/NVIDIA_V100.md:72",
     "docs/NVIDIA_V100.md:138",
     "docs/OLDER_GPUS.md:151"
@@ -12581,8 +12581,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1365",
-    "docs/DETAILS.md:1511",
+    "docs/DETAILS.md:1368",
+    "docs/DETAILS.md:1514",
     "docs/OLDER_GPUS.md:150"
    ],
    "first_commit": "4058aa782b",
@@ -12765,8 +12765,8 @@
    "doc_mentions": [
     "docs/AMD_HIP.md:326",
     "docs/AMD_HIP.md:336",
-    "docs/DETAILS.md:1287",
-    "docs/DETAILS.md:1766",
+    "docs/DETAILS.md:1290",
+    "docs/DETAILS.md:1769",
     "docs/GDN_CONTRACT.md:66",
     "docs/bench-results/2026-10-09-community-rtx5090-9800x3d-swift-1m/README.md:73"
    ],
@@ -13414,7 +13414,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1563"
+    "docs/DETAILS.md:1566"
    ],
    "first_commit": "4729427c52",
    "first_date": "2026-12-09",
@@ -13688,7 +13688,7 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1510",
+    "docs/DETAILS.md:1513",
     "docs/NVIDIA_V100.md:57",
     "docs/NVIDIA_V100.md:59",
     "docs/RADEON_780M.md:87",
@@ -13746,8 +13746,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1871",
-    "docs/DETAILS.md:1879",
+    "docs/DETAILS.md:1874",
+    "docs/DETAILS.md:1882",
     "docs/GDN_CONTRACT.md:64"
    ],
    "first_commit": "4058aa782b",
@@ -14032,7 +14032,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1558"
+    "docs/DETAILS.md:1561"
    ],
    "first_commit": "788911681c",
    "first_date": "2026-12-07",
@@ -14236,7 +14236,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1230",
+    "docs/DETAILS.md:1233",
     "docs/STRIX_HALO.md:105",
     "docs/STRIX_HALO.md:149",
     "docs/STRIX_HALO_WINDOWS.md:64"
@@ -14483,7 +14483,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1227"
+    "docs/DETAILS.md:1230"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -14568,9 +14568,9 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/AMD_HIP.md:185",
-    "docs/DETAILS.md:1227",
-    "docs/DETAILS.md:1228",
-    "docs/DETAILS.md:1230"
+    "docs/DETAILS.md:1230",
+    "docs/DETAILS.md:1231",
+    "docs/DETAILS.md:1233"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -14638,7 +14638,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1229"
+    "docs/DETAILS.md:1232"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -14862,7 +14862,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1864"
+    "docs/DETAILS.md:1867"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -15347,10 +15347,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1364",
-    "docs/DETAILS.md:1512",
-    "docs/DETAILS.md:1513",
-    "docs/DETAILS.md:1517",
+    "docs/DETAILS.md:1367",
+    "docs/DETAILS.md:1515",
+    "docs/DETAILS.md:1516",
+    "docs/DETAILS.md:1520",
     "docs/DGX_SPARK_LINUX.md:120",
     "docs/DGX_SPARK_LINUX.md:123"
    ],
@@ -15553,8 +15553,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1510",
-    "docs/DETAILS.md:1517",
+    "docs/DETAILS.md:1513",
+    "docs/DETAILS.md:1520",
     "docs/NVIDIA_V100.md:57",
     "docs/NVIDIA_V100.md:76",
     "docs/NVIDIA_V100.md:135"
@@ -15717,7 +15717,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1510",
+    "docs/DETAILS.md:1513",
     "docs/NVIDIA_V100.md:51",
     "docs/NVIDIA_V100.md:57"
    ],
@@ -15813,7 +15813,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1510",
+    "docs/DETAILS.md:1513",
     "docs/NVIDIA_V100.md:51",
     "docs/NVIDIA_V100.md:57"
    ],
@@ -15857,7 +15857,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1510",
+    "docs/DETAILS.md:1513",
     "docs/NVIDIA_V100.md:51",
     "docs/NVIDIA_V100.md:57"
    ],
@@ -16072,10 +16072,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1364",
-    "docs/DETAILS.md:1509",
-    "docs/DETAILS.md:1511",
+    "docs/DETAILS.md:1367",
     "docs/DETAILS.md:1512",
+    "docs/DETAILS.md:1514",
+    "docs/DETAILS.md:1515",
     "docs/DGX_SPARK_LINUX.md:124",
     "docs/OLDER_GPUS.md:151",
     "docs/QWEN4_35B.md:475",
@@ -16279,7 +16279,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1325",
+    "docs/DETAILS.md:1328",
     "docs/bench-results/2026-10-03-community-rx7900xtx-rocm102-nightly/README.md:29",
     "docs/bench-results/2026-10-04-community-rx7900xtx-hipblaslt-100500/README.md:35",
     "docs/bench-results/2026-10-09-community-rtx-5080-4060ti-0.1.41/README.md:39",
@@ -16499,8 +16499,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1509",
     "docs/DETAILS.md:1512",
+    "docs/DETAILS.md:1515",
     "docs/DGX_SPARK_LINUX.md:124",
     "docs/QWEN4_35B.md:475",
     "docs/QWEN4_35B.md:476"
@@ -18344,7 +18344,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1563"
+    "docs/DETAILS.md:1566"
    ],
    "first_commit": "1c558e76b3",
    "first_date": "2026-12-07",
@@ -18412,7 +18412,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1562"
+    "docs/DETAILS.md:1565"
    ],
    "first_commit": "20b2167933",
    "first_date": "2026-12-07",
@@ -18525,8 +18525,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1326",
-    "docs/DETAILS.md:1760"
+    "docs/DETAILS.md:1329",
+    "docs/DETAILS.md:1763"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -18598,7 +18598,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1563"
+    "docs/DETAILS.md:1566"
    ],
    "first_commit": "4729427c52",
    "first_date": "2026-12-09",
@@ -18784,8 +18784,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/AMD_HIP.md:487",
-    "docs/DETAILS.md:1323",
-    "docs/DETAILS.md:1760",
+    "docs/DETAILS.md:1326",
+    "docs/DETAILS.md:1763",
     "docs/DGX_SPARK_LINUX.md:115",
     "docs/DGX_SPARK_LINUX.md:141",
     "docs/QWEN4_35B.md:475",
@@ -19560,7 +19560,7 @@
    "doc_mentions": [
     "docs/AMD_HIP.md:292",
     "docs/AMD_HIP.md:306",
-    "docs/DETAILS.md:1308",
+    "docs/DETAILS.md:1311",
     "docs/bench-results/2026-10-07-rdna2-qsa-select-simt/README.md:13",
     "docs/bench-results/2026-10-09-community-2x-rx-6900xt-0.1.41/README.md:23",
     "docs/bench-results/2026-10-09-community-2x-rx-6900xt-0.1.41/README.md:73",
@@ -20796,8 +20796,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1305",
-    "docs/DETAILS.md:1517"
+    "docs/DETAILS.md:1308",
+    "docs/DETAILS.md:1520"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -25447,7 +25447,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1226"
+    "docs/DETAILS.md:1229"
    ],
    "first_commit": "b569fd723b",
    "first_date": "2026-12-04",
@@ -36514,7 +36514,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:317",
-    "docs/DETAILS.md:1717",
+    "docs/DETAILS.md:1720",
     "docs/bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-code/README.md:92",
     "docs/bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-ru/README.md:99"
    ],
@@ -36856,7 +36856,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1303"
+    "docs/DETAILS.md:1306"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -37229,9 +37229,9 @@
     "docs/BATCHING.md:666",
     "docs/BATCHING.md:797",
     "docs/DETAILS.md:398",
-    "docs/DETAILS.md:676",
-    "docs/DETAILS.md:1303",
-    "docs/DETAILS.md:1673",
+    "docs/DETAILS.md:679",
+    "docs/DETAILS.md:1306",
+    "docs/DETAILS.md:1676",
     "docs/OLDER_GPUS.md:268",
     "docs/RESEARCH_RUNS.md:21",
     "docs/SPLIT_SERVE.md:125",
@@ -37743,7 +37743,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/AMD_HIP.md:646",
-    "docs/DETAILS.md:1222"
+    "docs/DETAILS.md:1225"
    ],
    "first_commit": "461b94b43a",
    "first_date": "2026-11-19",
@@ -40232,7 +40232,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/TROUBLESHOOTING.md:325"
+    "docs/TROUBLESHOOTING.md:341"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -40301,7 +40301,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:256",
-    "docs/DETAILS.md:1517"
+    "docs/DETAILS.md:1520"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -40555,7 +40555,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:953",
+    "docs/DETAILS.md:956",
     "docs/SPLIT_SERVE.md:159",
     "docs/SPLIT_SERVE.md:187"
    ],
@@ -43791,8 +43791,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1289",
-    "docs/DETAILS.md:1680",
+    "docs/DETAILS.md:1292",
+    "docs/DETAILS.md:1683",
     "docs/bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md:135",
     "docs/bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md:137",
     "docs/bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md:143",
@@ -43831,7 +43831,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1289"
+    "docs/DETAILS.md:1292"
    ],
    "first_commit": "534802c8dc",
    "first_date": "2026-11-22",
@@ -44126,7 +44126,7 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1510",
+    "docs/DETAILS.md:1513",
     "docs/NVIDIA_V100.md:57",
     "docs/QWEN4_35B.md:476",
     "docs/RADEON_780M.md:87",
@@ -44706,7 +44706,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1299"
+    "docs/DETAILS.md:1302"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -44807,7 +44807,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:879"
+    "docs/DETAILS.md:882"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -48294,7 +48294,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/COMMUNITY_BENCHMARKS.md:51",
-    "docs/DETAILS.md:1228",
+    "docs/DETAILS.md:1231",
     "docs/QUANTS.md:37",
     "docs/QUANTS.md:39",
     "docs/QUANTS.md:51",
@@ -48671,7 +48671,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1524",
+    "docs/DETAILS.md:1527",
     "docs/MMVQ_IL_TABLE.md:17"
    ],
    "first_commit": "4058aa782b",
@@ -48713,7 +48713,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1526",
+    "docs/DETAILS.md:1529",
     "docs/MMVQ_IL_TABLE.md:18",
     "docs/release-notes-0.2.7.md:23"
    ],
@@ -48750,7 +48750,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1865",
+    "docs/DETAILS.md:1868",
     "docs/MMVQ_IL_TABLE.md:40",
     "docs/MMVQ_IL_TABLE.md:42"
    ],
@@ -48857,7 +48857,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1867",
+    "docs/DETAILS.md:1870",
     "docs/MMVQ_IL_TABLE.md:19",
     "docs/release-notes-0.2.7.md:23"
    ],
@@ -48927,7 +48927,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1524",
+    "docs/DETAILS.md:1527",
     "docs/MMVQ_IL_TABLE.md:10"
    ],
    "first_commit": "4058aa782b",
@@ -49554,7 +49554,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1558"
+    "docs/DETAILS.md:1561"
    ],
    "first_commit": "ddfe4d3414",
    "first_date": "2026-12-07",
@@ -50371,7 +50371,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1302"
+    "docs/DETAILS.md:1305"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -50647,7 +50647,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:681"
+    "docs/DETAILS.md:684"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -50682,7 +50682,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:682"
+    "docs/DETAILS.md:685"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -50924,7 +50924,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1295"
+    "docs/DETAILS.md:1298"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -51322,7 +51322,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1222"
+    "docs/DETAILS.md:1225"
    ],
    "first_commit": "461b94b43a",
    "first_date": "2026-11-19",
@@ -51479,7 +51479,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1510",
+    "docs/DETAILS.md:1513",
     "docs/NVIDIA_V100.md:57"
    ],
    "first_commit": "4058aa782b",
@@ -52122,7 +52122,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1422",
+    "docs/DETAILS.md:1425",
     "docs/release-notes-0.2.2.md:11"
    ],
    "first_commit": "4058aa782b",
@@ -52234,7 +52234,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1422",
+    "docs/DETAILS.md:1425",
     "docs/release-notes-0.2.2.md:11"
    ],
    "first_commit": "4058aa782b",
@@ -52270,9 +52270,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1550",
-    "docs/DETAILS.md:1554",
-    "docs/DETAILS.md:1556"
+    "docs/DETAILS.md:1553",
+    "docs/DETAILS.md:1557",
+    "docs/DETAILS.md:1559"
    ],
    "first_commit": "0f83f4f5b9",
    "first_date": "2026-12-07",
@@ -52458,8 +52458,8 @@
     }
    ],
    "doc_mentions": [
-    "docs/DETAILS.md:1540",
-    "docs/DETAILS.md:1541"
+    "docs/DETAILS.md:1543",
+    "docs/DETAILS.md:1544"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -52545,7 +52545,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1565",
+    "docs/DETAILS.md:1568",
     "docs/QWEN4_35B.md:365"
    ],
    "first_commit": "cb5333a2d1",
@@ -52844,7 +52844,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1298",
+    "docs/DETAILS.md:1301",
     "docs/INTEL.md:646"
    ],
    "first_commit": "4058aa782b",
@@ -53084,10 +53084,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1840",
-    "docs/DETAILS.md:1848",
-    "docs/DETAILS.md:1849",
-    "docs/DETAILS.md:1851"
+    "docs/DETAILS.md:1843",
+    "docs/DETAILS.md:1851",
+    "docs/DETAILS.md:1852",
+    "docs/DETAILS.md:1854"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -53269,7 +53269,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1852"
+    "docs/DETAILS.md:1855"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -53304,7 +53304,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1851"
+    "docs/DETAILS.md:1854"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -53628,7 +53628,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1366"
+    "docs/DETAILS.md:1369"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -53663,7 +53663,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1367"
+    "docs/DETAILS.md:1370"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -53731,8 +53731,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1223",
-    "docs/DETAILS.md:1756"
+    "docs/DETAILS.md:1226",
+    "docs/DETAILS.md:1759"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -53767,9 +53767,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1286",
-    "docs/DETAILS.md:1519",
-    "docs/DETAILS.md:1771"
+    "docs/DETAILS.md:1289",
+    "docs/DETAILS.md:1522",
+    "docs/DETAILS.md:1774"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -53862,7 +53862,7 @@
     "docs/AMD_HIP.md:456",
     "docs/AMD_HIP.md:554",
     "docs/AMD_HIP.md:564",
-    "docs/DETAILS.md:1223",
+    "docs/DETAILS.md:1226",
     "docs/bench-results/2026-10-20-0.2.1-idle-gpu/README.md:45",
     "docs/bench-results/2026-11-14-rdna2-pcie-auto/README.md:3",
     "docs/bench-results/2026-11-14-rdna2-pcie-auto/README.md:58"
@@ -53906,7 +53906,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1223"
+    "docs/DETAILS.md:1226"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -53977,7 +53977,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1223"
+    "docs/DETAILS.md:1226"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -54458,7 +54458,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:628"
+    "docs/DETAILS.md:631"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -54526,8 +54526,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1871",
-    "docs/DETAILS.md:1876"
+    "docs/DETAILS.md:1874",
+    "docs/DETAILS.md:1879"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -55066,13 +55066,13 @@
     "docs/AMD_HIP.md:544",
     "docs/AMD_HIP.md:851",
     "docs/AMD_HIP.md:879",
-    "docs/DETAILS.md:1219",
-    "docs/DETAILS.md:1225",
-    "docs/DETAILS.md:1367",
-    "docs/DETAILS.md:1376",
-    "docs/DETAILS.md:1527",
-    "docs/DETAILS.md:1529",
-    "docs/DETAILS.md:1671",
+    "docs/DETAILS.md:1222",
+    "docs/DETAILS.md:1228",
+    "docs/DETAILS.md:1370",
+    "docs/DETAILS.md:1379",
+    "docs/DETAILS.md:1530",
+    "docs/DETAILS.md:1532",
+    "docs/DETAILS.md:1674",
     "docs/DGX_SPARK_LINUX.md:112",
     "docs/MULTI_GPU.md:361",
     "docs/OLDER_GPUS.md:227",
@@ -55155,8 +55155,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1871",
-    "docs/DETAILS.md:1877"
+    "docs/DETAILS.md:1874",
+    "docs/DETAILS.md:1880"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -55191,7 +55191,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1219"
+    "docs/DETAILS.md:1222"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -55386,7 +55386,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/AMD_HIP.md:322",
-    "docs/DETAILS.md:1376"
+    "docs/DETAILS.md:1379"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -55421,8 +55421,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1871",
-    "docs/DETAILS.md:1875"
+    "docs/DETAILS.md:1874",
+    "docs/DETAILS.md:1878"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -55457,9 +55457,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1368",
     "docs/DETAILS.md:1371",
-    "docs/DETAILS.md:1375",
+    "docs/DETAILS.md:1374",
+    "docs/DETAILS.md:1378",
     "docs/release-notes-0.2.7.md:53"
    ],
    "first_commit": "4058aa782b",
@@ -55713,7 +55713,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1367"
+    "docs/DETAILS.md:1370"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -55924,8 +55924,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1871",
-    "docs/DETAILS.md:1878"
+    "docs/DETAILS.md:1874",
+    "docs/DETAILS.md:1881"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -56149,7 +56149,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1300"
+    "docs/DETAILS.md:1303"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -56263,8 +56263,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1300",
-    "docs/DETAILS.md:1559"
+    "docs/DETAILS.md:1303",
+    "docs/DETAILS.md:1562"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -57805,7 +57805,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/TROUBLESHOOTING.md:322"
+    "docs/TROUBLESHOOTING.md:338"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -58317,7 +58317,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:294",
-    "docs/DETAILS.md:1723",
+    "docs/DETAILS.md:1726",
     "docs/DOCKER.md:159",
     "docs/TERMINAL_LAUNCH.md:81",
     "docs/bench-results/README.md:153",
@@ -58390,7 +58390,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/TROUBLESHOOTING.md:278"
+    "docs/TROUBLESHOOTING.md:294"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -58425,7 +58425,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/TROUBLESHOOTING.md:278"
+    "docs/TROUBLESHOOTING.md:294"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -59718,7 +59718,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1234"
+    "docs/DETAILS.md:1237"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -59972,7 +59972,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1880",
+    "docs/DETAILS.md:1883",
     "docs/bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md:135"
    ],
    "first_commit": "4058aa782b",
@@ -60051,7 +60051,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1880",
+    "docs/DETAILS.md:1883",
     "docs/bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md:135"
    ],
    "first_commit": "4058aa782b",
@@ -60261,7 +60261,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1448",
+    "docs/DETAILS.md:1451",
     "docs/release-notes-0.2.2.md:17"
    ],
    "first_commit": "4058aa782b",
@@ -60297,8 +60297,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1289",
-    "docs/DETAILS.md:1680"
+    "docs/DETAILS.md:1292",
+    "docs/DETAILS.md:1683"
    ],
    "first_commit": "edef565b90",
    "first_date": "2026-11-19",
@@ -60381,7 +60381,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1289"
+    "docs/DETAILS.md:1292"
    ],
    "first_commit": "534802c8dc",
    "first_date": "2026-11-22",
@@ -60752,8 +60752,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1227",
-    "docs/DETAILS.md:1541"
+    "docs/DETAILS.md:1230",
+    "docs/DETAILS.md:1544"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -60880,7 +60880,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1350"
+    "docs/DETAILS.md:1353"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -60915,7 +60915,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1350"
+    "docs/DETAILS.md:1353"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -61002,11 +61002,11 @@
     "docs/AMD_HIP.md:306",
     "docs/COMMUNITY_BENCHMARKS.md:52",
     "docs/DETAILS.md:400",
-    "docs/DETAILS.md:1219",
-    "docs/DETAILS.md:1220",
-    "docs/DETAILS.md:1221",
-    "docs/DETAILS.md:1300",
-    "docs/DETAILS.md:1752",
+    "docs/DETAILS.md:1222",
+    "docs/DETAILS.md:1223",
+    "docs/DETAILS.md:1224",
+    "docs/DETAILS.md:1303",
+    "docs/DETAILS.md:1755",
     "docs/DETERMINISTIC.md:16",
     "docs/OLDER_GPUS.md:260",
     "docs/OLDER_GPUS.md:268",
@@ -61067,8 +61067,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1219",
-    "docs/DETAILS.md:1221"
+    "docs/DETAILS.md:1222",
+    "docs/DETAILS.md:1224"
    ],
    "first_commit": "a620ffb619",
    "first_date": "2026-11-19",
@@ -61109,7 +61109,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1219"
+    "docs/DETAILS.md:1222"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -61157,9 +61157,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1219",
-    "docs/DETAILS.md:1220",
-    "docs/DETAILS.md:1221"
+    "docs/DETAILS.md:1222",
+    "docs/DETAILS.md:1223",
+    "docs/DETAILS.md:1224"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -61237,8 +61237,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1220",
-    "docs/DETAILS.md:1221"
+    "docs/DETAILS.md:1223",
+    "docs/DETAILS.md:1224"
    ],
    "first_commit": "16c3fa0cd1",
    "first_date": "2026-11-19",
@@ -61429,7 +61429,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1297",
+    "docs/DETAILS.md:1300",
     "docs/bench-results/2026-10-08-community-2x-rtx3080-20gb-ud-q4-k-xl-512k-pool/README.md:90",
     "docs/bench-results/2026-10-08-community-2x-rtx3080-20gb-ud-q4-k-xl-512k-pool/README.md:105",
     "docs/bench-results/2026-10-08-community-2x-rtx3080-20gb-ud-q4-k-xl-512k-pool/README.md:327"
@@ -61534,7 +61534,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1327"
+    "docs/DETAILS.md:1330"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -61698,7 +61698,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:358",
-    "docs/DETAILS.md:1224",
+    "docs/DETAILS.md:1227",
     "docs/release-notes-0.2.0.md:61"
    ],
    "first_commit": "4058aa782b",
@@ -61741,7 +61741,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1352"
+    "docs/DETAILS.md:1355"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -62410,7 +62410,7 @@
    "doc_mentions": [
     "docs/AMD_HIP_PERFORMANCE.md:21",
     "docs/DETAILS.md:359",
-    "docs/DETAILS.md:1229",
+    "docs/DETAILS.md:1232",
     "docs/bench-results/2026-10-03-community-rx7900xtx-rocm102-nightly/README.md:29",
     "docs/bench-results/2026-10-04-community-rx7900xtx-hipblaslt-100500/README.md:35",
     "docs/bench-results/2026-10-08-community-2x-rtx3080-20gb-ud-q4-k-xl-512k-pool/README.md:89",
@@ -62452,7 +62452,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1344"
+    "docs/DETAILS.md:1347"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -62487,7 +62487,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1345"
+    "docs/DETAILS.md:1348"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -63960,8 +63960,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1324",
-    "docs/DETAILS.md:1760"
+    "docs/DETAILS.md:1327",
+    "docs/DETAILS.md:1763"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -64552,7 +64552,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1301",
+    "docs/DETAILS.md:1304",
     "docs/INTEL.md:661"
    ],
    "first_commit": "4058aa782b",
@@ -64594,7 +64594,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1294",
+    "docs/DETAILS.md:1297",
     "docs/bench-results/2026-10-09-community-rtx-5060-ti-e5-2680-v4/README.md:66"
    ],
    "first_commit": "4058aa782b",
@@ -64630,7 +64630,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1365"
+    "docs/DETAILS.md:1368"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -68185,7 +68185,7 @@
    "first_commit": "1a47ed2c80",
    "first_date": "2026-12-04",
    "since": "v0.2.26",
-   "last_commit": "675a562014",
+   "last_commit": "5e36f6cca2",
    "last_date": "2026-12-18",
    "status": "rollback",
    "owner": "q4lite",
@@ -69862,7 +69862,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1510",
+    "docs/DETAILS.md:1513",
     "docs/NVIDIA_V100.md:57",
     "docs/QWEN4_35B.md:475"
    ],
@@ -70493,8 +70493,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1365",
-    "docs/DETAILS.md:1864"
+    "docs/DETAILS.md:1368",
+    "docs/DETAILS.md:1867"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -70640,7 +70640,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1671"
+    "docs/DETAILS.md:1674"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -71101,7 +71101,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1562"
+    "docs/DETAILS.md:1565"
    ],
    "first_commit": "d35c33bdf5",
    "first_date": "2026-12-07",
@@ -71167,9 +71167,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1318",
-    "docs/DETAILS.md:1509",
-    "docs/DETAILS.md:1760",
+    "docs/DETAILS.md:1321",
+    "docs/DETAILS.md:1512",
+    "docs/DETAILS.md:1763",
     "docs/QSAROWS.md:1",
     "docs/QSAROWS.md:3",
     "docs/QSAROWS.md:51",
@@ -71350,8 +71350,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1322",
-    "docs/DETAILS.md:1760"
+    "docs/DETAILS.md:1325",
+    "docs/DETAILS.md:1763"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -71764,7 +71764,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1341"
+    "docs/DETAILS.md:1344"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -76894,9 +76894,9 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:277",
-    "docs/DETAILS.md:1517",
-    "docs/DETAILS.md:1720",
-    "docs/DETAILS.md:1721",
+    "docs/DETAILS.md:1520",
+    "docs/DETAILS.md:1723",
+    "docs/DETAILS.md:1724",
     "docs/release-notes-0.2.7.md:53"
    ],
    "first_commit": "4058aa782b",
@@ -77142,8 +77142,8 @@
    "doc_mentions": [
     "docs/AMD_HIP.md:164",
     "docs/AMD_HIP.md:166",
-    "docs/DETAILS.md:900",
-    "docs/DETAILS.md:909",
+    "docs/DETAILS.md:903",
+    "docs/DETAILS.md:912",
     "docs/UNSLOTH_Q4.md:39"
    ],
    "first_commit": "4058aa782b",
@@ -78049,8 +78049,8 @@
    "first_commit": "546b6321db",
    "first_date": "2026-12-13",
    "since": "v0.2.32",
-   "last_commit": "5fdf49b588",
-   "last_date": "2026-12-14",
+   "last_commit": "5e36f6cca2",
+   "last_date": "2026-12-18",
    "status": "default",
    "owner": "program/generate",
    "note": "#9688: on a discrete gfx103x card. Unset: nine decode settings are the default (STRATA_HIP_EXP8, ADAPT_OVERLAP, SH_STREAM, SIDE_MIXER=2, ROUTE_WIN, B6_MMVQ_ROWS, Q80_ROWS1, FUSE_WAIT, FUSE_HITS; same tokens on an RX 6700 XT gfx1031). =1 adds STRATA_GR_RDNA=1 (changes the answer: opt-in). =0 or STRATA_DEFAULTS=026: none. A value the person set wins. HIP only.",
@@ -78554,8 +78554,8 @@
    "doc_mentions": [
     "docs/AMD_HIP.md:282",
     "docs/DETAILS.md:271",
-    "docs/DETAILS.md:906",
-    "docs/TROUBLESHOOTING.md:279",
+    "docs/DETAILS.md:909",
+    "docs/TROUBLESHOOTING.md:295",
     "docs/UNSLOTH_Q4.md:39",
     "docs/UNSLOTH_Q4.md:178",
     "docs/bench-results/2026-10-04-community-4090-32gb-ram-512k/README.md:13",
@@ -78639,8 +78639,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:286",
-    "docs/DETAILS.md:911",
-    "docs/TROUBLESHOOTING.md:260",
+    "docs/DETAILS.md:914",
+    "docs/TROUBLESHOOTING.md:276",
     "docs/UNSLOTH_Q4.md:184",
     "docs/UNSLOTH_Q4.md:235",
     "docs/bench-results/2026-12-06-community-rx9070xt-gyro-s/README.md:34"
@@ -78731,8 +78731,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1621",
-    "docs/DETAILS.md:1816",
+    "docs/DETAILS.md:1624",
+    "docs/DETAILS.md:1819",
     "docs/bench-results/2026-10-04-community-rtx-4080s-iq3s/README.md:262",
     "docs/bench-results/2026-10-04-community-rx-6800-windows/README.md:105",
     "docs/bench-results/2026-10-04-community-rx-6800-windows/README.md:110",
@@ -79198,9 +79198,9 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1304",
-    "docs/DETAILS.md:1542",
-    "docs/DETAILS.md:1757",
+    "docs/DETAILS.md:1307",
+    "docs/DETAILS.md:1545",
+    "docs/DETAILS.md:1760",
     "docs/release-notes-0.2.0.md:55",
     "docs/release-notes-0.2.7.md:7"
    ],
@@ -79289,7 +79289,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1304"
+    "docs/DETAILS.md:1307"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -79330,7 +79330,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1304"
+    "docs/DETAILS.md:1307"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -79507,11 +79507,11 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1240",
-    "docs/DETAILS.md:1251",
-    "docs/DETAILS.md:1255",
-    "docs/DETAILS.md:1256",
-    "docs/DETAILS.md:1754",
+    "docs/DETAILS.md:1243",
+    "docs/DETAILS.md:1254",
+    "docs/DETAILS.md:1258",
+    "docs/DETAILS.md:1259",
+    "docs/DETAILS.md:1757",
     "docs/DOCKER.md:161",
     "docs/LOOPED_ADAPTER.md:66",
     "docs/NVFP4.md:71",
@@ -80785,8 +80785,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1364",
-    "docs/DETAILS.md:1510",
+    "docs/DETAILS.md:1367",
+    "docs/DETAILS.md:1513",
     "docs/NVIDIA_V100.md:57"
    ],
    "first_commit": "4058aa782b",
@@ -80915,8 +80915,8 @@
     "docs/AMD_HIP.md:323",
     "docs/AMD_HIP.md:370",
     "docs/AMD_HIP.md:371",
-    "docs/DETAILS.md:1366",
-    "docs/DETAILS.md:1510",
+    "docs/DETAILS.md:1369",
+    "docs/DETAILS.md:1513",
     "docs/NVIDIA_V100.md:57",
     "docs/bench-results/2026-10-11-gfx1100-qsa-scores/README.md:15",
     "docs/bench-results/2026-10-11-gfx1100-qsa-scores/README.md:62",
@@ -81043,7 +81043,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1562"
+    "docs/DETAILS.md:1565"
    ],
    "first_commit": "63717d0ae1",
    "first_date": "2026-12-07",
@@ -81151,7 +81151,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1510",
+    "docs/DETAILS.md:1513",
     "docs/NVIDIA_V100.md:57",
     "docs/OLDER_GPUS.md:184",
     "docs/release-notes-0.2.7.md:53"
@@ -81298,7 +81298,7 @@
     "docs/AMD_HIP.md:547",
     "docs/AMD_HIP.md:804",
     "docs/AMD_HIP.md:889",
-    "docs/DETAILS.md:1367",
+    "docs/DETAILS.md:1370",
     "docs/OLDER_GPUS.md:281",
     "docs/OLDER_GPUS.md:291",
     "docs/bench-results/2026-10-07-rdna2-qsa-select-simt/README.md:3"
@@ -81336,7 +81336,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1557"
+    "docs/DETAILS.md:1560"
    ],
    "first_commit": "63717d0ae1",
    "first_date": "2026-12-07",
@@ -81413,7 +81413,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1332"
+    "docs/DETAILS.md:1335"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -81448,7 +81448,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1339"
+    "docs/DETAILS.md:1342"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -81483,7 +81483,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1338"
+    "docs/DETAILS.md:1341"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -82097,7 +82097,7 @@
     "docs/AMD_HIP.md:294",
     "docs/AMD_HIP.md:307",
     "docs/AMD_HIP.md:310",
-    "docs/DETAILS.md:1510",
+    "docs/DETAILS.md:1513",
     "docs/NVIDIA_V100.md:57",
     "docs/RADEON_780M.md:87",
     "docs/STRIX_HALO.md:118",
@@ -82265,12 +82265,12 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1320",
-    "docs/DETAILS.md:1509",
-    "docs/DETAILS.md:1510",
-    "docs/DETAILS.md:1511",
+    "docs/DETAILS.md:1323",
     "docs/DETAILS.md:1512",
-    "docs/DETAILS.md:1760",
+    "docs/DETAILS.md:1513",
+    "docs/DETAILS.md:1514",
+    "docs/DETAILS.md:1515",
+    "docs/DETAILS.md:1763",
     "docs/DGX_SPARK_LINUX.md:116",
     "docs/NVIDIA_V100.md:57",
     "docs/OLDER_GPUS.md:150",
@@ -82827,7 +82827,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1551"
+    "docs/DETAILS.md:1554"
    ],
    "first_commit": "0f83f4f5b9",
    "first_date": "2026-12-07",
@@ -82884,9 +82884,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1512",
-    "docs/DETAILS.md:1551",
-    "docs/DETAILS.md:1556",
+    "docs/DETAILS.md:1515",
+    "docs/DETAILS.md:1554",
+    "docs/DETAILS.md:1559",
     "docs/bench-results/2026-12-03-community-rtx-5090-qwen4-35b-a3b/README.md:10",
     "docs/bench-results/2026-12-03-community-rtx-5090-qwen4-35b-a3b/README.md:58"
    ],
@@ -82923,7 +82923,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1552"
+    "docs/DETAILS.md:1555"
    ],
    "first_commit": "0f83f4f5b9",
    "first_date": "2026-12-07",
@@ -82971,8 +82971,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1513",
-    "docs/DETAILS.md:1553",
+    "docs/DETAILS.md:1516",
+    "docs/DETAILS.md:1556",
     "docs/DGX_SPARK_LINUX.md:87",
     "docs/DGX_SPARK_LINUX.md:107",
     "docs/DGX_SPARK_LINUX.md:126",
@@ -83011,8 +83011,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1511",
-    "docs/DETAILS.md:1554",
+    "docs/DETAILS.md:1514",
+    "docs/DETAILS.md:1557",
     "docs/OLDER_GPUS.md:135",
     "docs/OLDER_GPUS.md:151",
     "docs/release-notes-0.2.0.md:55"
@@ -83143,8 +83143,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1510",
-    "docs/DETAILS.md:1553",
+    "docs/DETAILS.md:1513",
+    "docs/DETAILS.md:1556",
     "docs/NVIDIA_V100.md:55"
    ],
    "first_commit": "534802c8dc",
@@ -83200,7 +83200,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/COMMUNITY_BENCHMARKS.md:87",
-    "docs/DETAILS.md:1510",
+    "docs/DETAILS.md:1513",
     "docs/NVIDIA_V100.md:49",
     "docs/NVIDIA_V100.md:50",
     "docs/NVIDIA_V100.md:57",
@@ -83245,7 +83245,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1363"
+    "docs/DETAILS.md:1366"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -83353,8 +83353,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1509",
-    "docs/DETAILS.md:1553",
+    "docs/DETAILS.md:1512",
+    "docs/DETAILS.md:1556",
     "docs/release-notes-0.2.0.md:55"
    ],
    "first_commit": "4058aa782b",
@@ -83390,7 +83390,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1553"
+    "docs/DETAILS.md:1556"
    ],
    "first_commit": "a2ca43e53b",
    "first_date": "2026-11-22",
@@ -83531,7 +83531,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1510",
+    "docs/DETAILS.md:1513",
     "docs/DGX_SPARK_LINUX.md:125",
     "docs/NVIDIA_V100.md:57"
    ],
@@ -83588,7 +83588,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:919"
+    "docs/DETAILS.md:922"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -83688,7 +83688,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1560"
+    "docs/DETAILS.md:1563"
    ],
    "first_commit": "766c6819d9",
    "first_date": "2026-12-07",
@@ -83989,7 +83989,7 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:668",
+    "docs/DETAILS.md:671",
     "docs/DGX_SPARK_LINUX.md:117",
     "docs/DGX_SPARK_LINUX.md:141",
     "docs/QWEN4_35B.md:460",
@@ -83998,7 +83998,7 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "675a562014",
+   "last_commit": "5e36f6cca2",
    "last_date": "2026-12-18",
    "status": "default",
    "owner": "program",
@@ -84061,9 +84061,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:642",
-    "docs/DETAILS.md:1774",
-    "docs/DETAILS.md:1775"
+    "docs/DETAILS.md:645",
+    "docs/DETAILS.md:1777",
+    "docs/DETAILS.md:1778"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -84098,7 +84098,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:644"
+    "docs/DETAILS.md:647"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -84216,8 +84216,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:643",
-    "docs/DETAILS.md:1774",
+    "docs/DETAILS.md:646",
+    "docs/DETAILS.md:1777",
     "docs/bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-code/README.md:92",
     "docs/bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-ru/README.md:99"
    ],
@@ -84254,7 +84254,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:644"
+    "docs/DETAILS.md:647"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -84289,10 +84289,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:643",
-    "docs/DETAILS.md:661",
-    "docs/DETAILS.md:672",
-    "docs/DETAILS.md:1775",
+    "docs/DETAILS.md:646",
+    "docs/DETAILS.md:664",
+    "docs/DETAILS.md:675",
+    "docs/DETAILS.md:1778",
     "docs/release-notes-0.2.7.md:53"
    ],
    "first_commit": "4058aa782b",
@@ -84361,7 +84361,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:666"
+    "docs/DETAILS.md:669"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -85873,8 +85873,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1237",
-    "docs/DETAILS.md:1776",
+    "docs/DETAILS.md:1240",
+    "docs/DETAILS.md:1779",
     "docs/bench-results/2026-10-08-community-2x-rtx3080-20gb-ud-q4-k-xl-512k-pool/README.md:341",
     "docs/bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-code/README.md:92",
     "docs/bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-ru/README.md:99"
@@ -85912,7 +85912,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1235"
+    "docs/DETAILS.md:1238"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -85954,7 +85954,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1235",
+    "docs/DETAILS.md:1238",
     "docs/INTEL.md:45",
     "docs/UNSLOTH_Q4.md:234",
     "docs/bench-results/2026-10-01-community-rtx-5090-5950x/README.md:7",
@@ -85997,8 +85997,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1285",
-    "docs/DETAILS.md:1768"
+    "docs/DETAILS.md:1288",
+    "docs/DETAILS.md:1771"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -86478,7 +86478,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1560"
+    "docs/DETAILS.md:1563"
    ],
    "first_commit": "50351fc750",
    "first_date": "2026-12-07",
@@ -86513,7 +86513,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1559"
+    "docs/DETAILS.md:1562"
    ],
    "first_commit": "d9afe62258",
    "first_date": "2026-12-07",
@@ -86581,7 +86581,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1219"
+    "docs/DETAILS.md:1222"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -89035,7 +89035,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1557"
+    "docs/DETAILS.md:1560"
    ],
    "first_commit": "63717d0ae1",
    "first_date": "2026-12-07",
@@ -89353,8 +89353,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1365",
-    "docs/DETAILS.md:1510",
+    "docs/DETAILS.md:1368",
+    "docs/DETAILS.md:1513",
     "docs/NVIDIA_V100.md:57"
    ],
    "first_commit": "4058aa782b",
@@ -89390,7 +89390,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1365"
+    "docs/DETAILS.md:1368"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -89433,8 +89433,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/AMD_HIP.md:332",
-    "docs/DETAILS.md:1307",
-    "docs/TROUBLESHOOTING.md:252"
+    "docs/DETAILS.md:1310",
+    "docs/TROUBLESHOOTING.md:268"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -89469,7 +89469,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1558"
+    "docs/DETAILS.md:1561"
    ],
    "first_commit": "63717d0ae1",
    "first_date": "2026-12-07",
@@ -89842,8 +89842,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/BATCHING.md:151",
-    "docs/DETAILS.md:1349",
-    "docs/DETAILS.md:1856",
+    "docs/DETAILS.md:1352",
+    "docs/DETAILS.md:1859",
     "docs/INTEL.md:434",
     "docs/bench-results/2026-10-05-community-arc-b65/benchy-v1/README.md:14",
     "docs/bench-results/2026-10-07-community-arc-b65-v01402/BUILD.md:109"
@@ -90040,7 +90040,7 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1510",
+    "docs/DETAILS.md:1513",
     "docs/NVIDIA_V100.md:57",
     "docs/NVIDIA_V100.md:80",
     "docs/RADEON_780M.md:87",
@@ -90470,7 +90470,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/QUANTS.md:139",
-    "docs/TROUBLESHOOTING.md:268",
+    "docs/TROUBLESHOOTING.md:284",
     "docs/bench-results/2026-10-01-community-rtx-5090-5950x/README.md:9",
     "docs/bench-results/2026-10-01-community-rtx-5090-5950x/README.md:15",
     "docs/bench-results/2026-10-01-community-rtx-5090-5950x/README.md:67",
@@ -90853,8 +90853,8 @@
    "doc_mentions": [
     "docs/AMD_HIP.md:182",
     "docs/AMD_HIP.md:185",
-    "docs/DETAILS.md:1230",
-    "docs/DETAILS.md:1292"
+    "docs/DETAILS.md:1233",
+    "docs/DETAILS.md:1295"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -91981,7 +91981,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1296"
+    "docs/DETAILS.md:1299"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -92049,7 +92049,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1778",
+    "docs/DETAILS.md:1781",
     "docs/release-notes-0.2.7.md:53"
    ],
    "first_commit": "4058aa782b",
@@ -92195,7 +92195,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1593"
+    "docs/DETAILS.md:1596"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -92611,7 +92611,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1369"
+    "docs/DETAILS.md:1372"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
