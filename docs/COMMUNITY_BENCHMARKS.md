@@ -21,11 +21,11 @@ and their limits. Report what you actually measured and label estimates separate
 ## Community reports
 
 - [2026-12-18: NVIDIA GeForce RTX 5060 Ti 16 GB (sm_120), Xeon E5-2699 v3, 62.6 GiB RAM, Ubuntu 26.04.1](bench-results/2026-12-18-community-rtx-5060-ti-qwen4-35b-a3b-gsq-rco-iq3-xxs-engine-0.1.83/README.md):
-  `Qwen4-35B-A3B` GSQ-RCO-IQ3_XXS as installed by Strata's setup (PLE UD-Q6_K_XL), `strata-q4-lite` engine `0.1.83`, 131,072-token context, `--kv int8 --kv-resident 32768`, MTP spec 3: `tools/strata_bench.py --runs 3 --long` chat decode 163.4 tok/s (140.2–201.7), 4K / 16K / 32K prompt 2,769.9 / 3,308.0 / 3,316.6 tok/s, agent decode 163.9 tok/s (71.4% cache hit); needle 6/6.
+  `Qwen4-35B-A3B` GSQ-RCO-IQ3_XXS as installed by Strata's setup (PLE Q8_0 table, the `UD-Q6_K_XL` shard 2), `strata-q4-lite` engine `0.1.83`, 131,072-token context, `--kv int8 --kv-resident 32768`, MTP spec 3: `tools/strata_bench.py --runs 3 --long` chat decode 163.4 tok/s (140.2–201.7), 4K / 16K / 32K prompt 2,769.9 / 3,308.0 / 3,316.6 tok/s, agent decode 163.9 tok/s (71.4% cache hit); needle 6/6.
 - [2026-12-18: same rig, `strata-q4-lite` 0.1.77](bench-results/2026-12-18-community-rtx-5060-ti-qwen4-35b-a3b-gsq-rco-iq3-xxs-engine-0.1.77/README.md):
   the same model and flags on engine `0.1.77`: chat decode 161.4 tok/s (142.3–203.4), 4K / 16K / 32K prompt 2,775.3 / 3,258.1 / 3,249.7 tok/s, agent decode 166.5 tok/s; needle 6/6.
 - [2026-12-18: same rig, `Qwen4-35B-A3B` abliterated GSQ-RCO-IQ3_XXS, PLE Q8_0](bench-results/2026-12-18-community-rtx-5060-ti-qwen4-35b-a3b-abliterated-iq3-xxs-engine-0.1.83/README.md):
-  engine `0.1.83`, same flags, `repetition_penalty` 1.00: chat decode 166.5 tok/s (158.1–212.6), 4K / 16K / 32K prompt 2,782.0 / 3,372.5 / 3,395.8 tok/s, agent decode 171.6 tok/s (71.3% cache hit); needle 6/6.
+  engine `0.1.83`, same flags, `repetition_penalty` 1.00, `--ple-gguf Qwen4-35B-A3B-PLE-Q8_0.gguf` (also a Q8_0 table): chat decode 166.5 tok/s (158.1–212.6), 4K / 16K / 32K prompt 2,782.0 / 3,372.5 / 3,395.8 tok/s, agent decode 171.6 tok/s (71.3% cache hit); needle 6/6.
 - [2026-12-18: same rig, abliterated GSQ-RCO-IQ3_XXS, engine 0.1.77](bench-results/2026-12-18-community-rtx-5060-ti-qwen4-35b-a3b-abliterated-iq3-xxs-engine-0.1.77/README.md):
   chat decode 171.0 tok/s (147.1–208.6), 4K / 16K / 32K prompt 2,778.4 / 3,341.4 / 3,368.0 tok/s, agent decode 172.0 tok/s; needle 6/6.
 - [2026-12-18: same rig, official model, standard-v1, engine 0.1.83](bench-results/2026-12-18-standard-rtx-5060-ti-d063a463/README.md):
