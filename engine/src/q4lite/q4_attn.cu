@@ -4,9 +4,12 @@
 #include "q4_attn.hpp"
 #include "q4_bw.hpp"
 #include "q4_qsa_bw.hpp"
+#include "q4_r9700.hpp"
+#include "q4_qsa_r9700.hpp"
 #include "q4_qsa_tc_bw.hpp"
 #include "q4_sealkv_bw.hpp"
 #include "q4_halo.hpp"
+#include "q4_r9700_pf.hpp"
 #include "q4_qsa_two_pass.cuh"
 
 #include "strata/core/geometry.hpp"
@@ -73,6 +76,10 @@ K::QsaShapes qshapes(const AttnShape& s) {
 // (chunks, kv heads, queries) and a query's partials and merge do not depend on the batch, so the output bits are the same
 // with fewer launches (STRATA_HALO_Q4_ATTN_BATCH overrides, 32..1024).
 int attn_batch_of(int max_n) {
+    if (r9700_pf_on()) {
+        const int want = std::max(32, std::min(1024, r9700_pf_env_sub_int("STRATA_R9700_Q4_PF_ATTN_BATCH", 256)));
+        return std::max(32, std::min(want, max_n));
+    }
     if (!halo_q4_on()) return 32;
     const int want = std::max(32, std::min(1024, halo_q4_env_sub_int("STRATA_HALO_Q4_ATTN_BATCH", 256)));
     return std::max(32, std::min(want, max_n));
@@ -1068,10 +1075,12 @@ bool attn_window_dev(const AttnShape& s, const AttnWeights& w, const AttnState& 
             K::native_qsa_gate_apply(sc.attn, q_proj, out, n * s.nh, s.hd, stream);
             return launch_ok(err, "attn_window_dev");
         }
-        K::qsa_block_scores(st.ix_pooled, st.ix_dead, sc.qi, d.steps, n, sc.max_blocks, q, sc.sel_scores, stream);             // capacity grid (active = -1)
+        if (!gpu::r9700_qsa_block_scores_n16(st.ix_pooled, st.ix_dead, sc.qi, d.steps, n, sc.max_blocks, sc.sel_scores, stream))
+            K::qsa_block_scores(st.ix_pooled, st.ix_dead, sc.qi, d.steps, n, sc.max_blocks, q, sc.sel_scores, stream);             // capacity grid (active = -1)
         int dev_bw = 0;
         const bool use_bw_topk256k = (cudaGetDevice(&dev_bw) == cudaSuccess) && bw::qsa_256k_on(dev_bw);
-        if (!(use_bw_topk256k && gpu::bw_qsa_block_topk_256k(sc.sel_scores, d.steps, n, sc.max_blocks, sc.cap, -1, sc.sel_ids, stream)))
+        if (!(use_bw_topk256k && gpu::bw_qsa_block_topk_256k(sc.sel_scores, d.steps, n, sc.max_blocks, sc.cap, -1, sc.sel_ids, stream)) &&
+            !gpu::r9700_qsa_block_topk_256k(sc.sel_scores, d.steps, n, sc.max_blocks, sc.cap, -1, sc.sel_ids, stream))
             K::qsa_block_topk(sc.sel_scores, d.steps, n, sc.max_blocks, sc.cap, q, sc.sel_ids, stream);
         if (kv_is_seal(st.kv_fmt)) {
             for (int t0 = 0; t0 < n; t0 += sc.attn_batch) {
@@ -1165,6 +1174,15 @@ __global__ void win_tree_pos_dev_kernel(const AttnShape s,
 // Exact per-node intra-window indexer block score for completed 4-token blocks b in [pos0/4, n_bid[t]).
 // Matches native_qsa_indexer.cu bit-for-bit without mutating st.ix_tail or st.ix_pooled.
 // Grid: (n, 5), Block: 128 (4 warps = ixd=128 dims).
+__device__ __forceinline__ float q4_tree_qsa_warp_sum_nc(float v) {
+#if defined(__HIPCC__)
+#pragma clang fp contract(off)
+#endif
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+    return v;
+}
+
 __global__ void __launch_bounds__(128)
 k_tree_intra_block_scores(const float* __restrict__ ix_tail,
                           const float* __restrict__ raw_win,
@@ -1205,9 +1223,8 @@ k_tree_intra_block_scores(const float* __restrict__ ix_tail,
     }
     const float mean = __fmaf_rn(0.25f, sum, 0.0f);
 
-    float sq = mean * mean;
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, off);
+    const float mean_sq = mean * mean;
+    float sq = q4_tree_qsa_warp_sum_nc(mean_sq);
     if ((d & 31) == 0) s_part[d >> 5] = sq;
     __syncthreads();
     const float tot_sq = s_part[0] + s_part[1] + s_part[2] + s_part[3];
@@ -1230,9 +1247,8 @@ k_tree_intra_block_scores(const float* __restrict__ ix_tail,
     const float* qt = qi + (size_t) t * 4 * 128;
 #pragma unroll
     for (int h = 0; h < 4; ++h) {
-        float dot = ky * qt[h * 128 + d];
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
+        const float prod = ky * qt[h * 128 + d];
+        float dot = q4_tree_qsa_warp_sum_nc(prod);
         if ((d & 31) == 0) s_part[d >> 5] = dot;
         __syncthreads();
         if (d == 0) {
@@ -1375,14 +1391,16 @@ bool attn_window_tree_dev(const AttnShape& s, const AttnWeights& w, const AttnSt
         // 4. Indexer block scores WITHOUT mutating st.ix_tail / st.ix_pooled:
         //    - committed blocks b < pos0/4 are already exact in st.ix_pooled
         //    - intra-window blocks pos0/4 <= b < n_bid[t] are overwritten per-node along d_anc[t]
-        K::qsa_block_scores(st.ix_pooled, st.ix_dead, sc.qi, d.steps, n, sc.max_blocks, q, sc.sel_scores, stream);
+        if (!gpu::r9700_qsa_block_scores_n16(st.ix_pooled, st.ix_dead, sc.qi, d.steps, n, sc.max_blocks, sc.sel_scores, stream))
+            K::qsa_block_scores(st.ix_pooled, st.ix_dead, sc.qi, d.steps, n, sc.max_blocks, q, sc.sel_scores, stream);
         if (g_cos && g_sin) {
             k_tree_intra_block_scores<<<dim3(n, 5), 128, 0, stream>>>(
                 st.ix_tail, sc.raw, w.ixk_g, sc.qi, d.steps, d.pos0_save, d_anc, g_cos, g_sin, sc.max_blocks, sc.sel_scores);
         }
         int dev_bw = 0;
         const bool use_bw_topk256k = (cudaGetDevice(&dev_bw) == cudaSuccess) && bw::qsa_256k_on(dev_bw);
-        if (!(use_bw_topk256k && gpu::bw_qsa_block_topk_256k(sc.sel_scores, d.steps, n, sc.max_blocks, sc.cap, -1, sc.sel_ids, stream)))
+        if (!(use_bw_topk256k && gpu::bw_qsa_block_topk_256k(sc.sel_scores, d.steps, n, sc.max_blocks, sc.cap, -1, sc.sel_ids, stream)) &&
+            !gpu::r9700_qsa_block_topk_256k(sc.sel_scores, d.steps, n, sc.max_blocks, sc.cap, -1, sc.sel_ids, stream))
             K::qsa_block_topk(sc.sel_scores, d.steps, n, sc.max_blocks, sc.cap, q, sc.sel_ids, stream);
 
         // 5. Remap logical cells >= pos0 to provisional physical cells pos0 + d_anc[t][cell - pos0]

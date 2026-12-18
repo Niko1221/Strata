@@ -1198,6 +1198,10 @@ __device__ __forceinline__ hc_iacc_t hc_wmma_iu8(const hc_iu8frag_t& a, const hc
 #endif
 }
 
+#if defined(STRATA_USE_HIP)
+#include "q4_hc_r9700.inc"
+#endif
+
 // Pass 1: h [N, 8192] -> rstd [N, 4] + 1-slice int8 rot_i8 [N, 8192] + rot_xs [N, 128] + inject partial [N, 4, 4] (skips I.hn write and FP32 I.rot write!)
 __global__ void __launch_bounds__(256) k_hc_norm_rot_i8_inj_pf(const float* __restrict__ h, const float* __restrict__ w, const uint8_t* __restrict__ w_inj, int hc, int D, float eps,
                                                                int8_t* __restrict__ rot_i8, float* __restrict__ rot_xs, float* __restrict__ rstd_out, float* __restrict__ inj_part) {
@@ -1784,6 +1788,75 @@ bool hc_read_prefill_halo(const float* h, const float* norm_w, const uint8_t* w_
 #else
     (void)h; (void)norm_w; (void)w_down; (void)w_up; (void)w_inj; (void)hc; (void)D; (void)rank; (void)eps; (void)N;
     (void)rot_scratch; (void)u_scratch; (void)t; (void)trot_scratch; (void)raw; (void)x; (void)s;
+    return false;
+#endif
+}
+
+bool hc_read_prefill_r9700(const float* h, const float* norm_w, const uint8_t* w_down, const uint8_t* w_up, const uint8_t* w_inj, int hc, int D, int rank, float eps, int N, float* rot_scratch,
+                           float* u_scratch, float* t, float* trot_scratch, float* raw, float* x, bool two_slice, cudaStream_t s) {
+#if defined(STRATA_USE_HIP)
+    if (hc != 4 || D != 2048 || rank != 256 || N < 128 || !w_down || !w_up || !rot_scratch || !u_scratch || !trot_scratch) return false;
+    auto al256 = [](size_t v) { return (v + 255) & ~size_t(255); };
+    uint8_t* rb = reinterpret_cast<uint8_t*>(rot_scratch);
+    const size_t n = static_cast<size_t>(N);
+    int8_t* rot_hi = reinterpret_cast<int8_t*>(rb);
+    size_t roff = al256(n * 8192);
+    int8_t* rot_lo = two_slice ? reinterpret_cast<int8_t*>(rb + roff) : nullptr;
+    if (two_slice) roff += al256(n * 8192);
+    float* rot_xs = reinterpret_cast<float*>(rb + roff);
+    roff += al256(n * 128 * sizeof(float));
+    float* rstd = reinterpret_cast<float*>(rb + roff);
+    roff += al256(n * 4 * sizeof(float));
+    float* inj_part = reinterpret_cast<float*>(rb + roff);
+
+    uint8_t* ub = reinterpret_cast<uint8_t*>(u_scratch);
+    int8_t* wq = reinterpret_cast<int8_t*>(ub);
+    float* we = reinterpret_cast<float*>(ub + 2097152);
+    float* split_part = reinterpret_cast<float*>(ub + 2228224);
+
+    uint8_t* tb = reinterpret_cast<uint8_t*>(trot_scratch);
+    int8_t* trot_hi = reinterpret_cast<int8_t*>(tb);
+    size_t toff = al256(n * 256);
+    int8_t* trot_lo = two_slice ? reinterpret_cast<int8_t*>(tb + toff) : nullptr;
+    if (two_slice) toff += al256(n * 256);
+    float* trot_xs = reinterpret_cast<float*>(tb + toff);
+
+    const int nsb_dn = 8192 >> 8;
+    const int gy = (N + 63) / 64;
+    const int nz = (gy < 64) ? 2 : 1;
+    const size_t zstride = n * static_cast<size_t>(rank);
+
+    if (two_slice) {
+        k_hc_norm_rot_i8_inj_r9700<true><<<dim3(4, N), 256, 0, s>>>(h, norm_w, w_inj, hc, D, eps, rot_hi, rot_lo, rot_xs, rstd, w_inj ? inj_part : nullptr);
+        if (w_inj) k_hc_inj_sum_pf<<<(N * 4 + 255) / 256, 256, 0, s>>>(inj_part, N, raw);
+        k_hc_dec_s8f_q<<<static_cast<unsigned>((static_cast<size_t>(rank) * nsb_dn * 32 + 255) / 256), 256, 0, s>>>(w_down, rank, nsb_dn, wq, we);
+        if (nz > 1) {
+            k_hc_down_wmma_r9700<4, true><<<dim3(1, gy, nz), 256, 0, s>>>(wq, we, rank, 8192, N, rot_hi, rot_lo, rot_xs, split_part, rank, zstride);
+            k_hc_sum_z_pf<<<static_cast<unsigned>((zstride + 255) / 256), 256, 0, s>>>(split_part, nz, zstride, N, rank, t);
+        } else {
+            k_hc_down_wmma_r9700<4, true><<<dim3(1, gy, 1), 256, 0, s>>>(wq, we, rank, 8192, N, rot_hi, rot_lo, rot_xs, t, rank, 0);
+        }
+        k_hc_down_act_rot_i8_r9700<true><<<N, 64, 0, s>>>(t, 0.25f, trot_hi, trot_lo, trot_xs);
+        k_hc_dec_s8f_q<<<static_cast<unsigned>((static_cast<size_t>(hc * D) * 32 + 255) / 256), 256, 0, s>>>(w_up, hc * D, 1, wq, we);
+        k_hc_up_mix_wmma_r9700<4, true><<<dim3(D / 64, gy), 128, 0, s>>>(wq, we, trot_hi, trot_lo, trot_xs, h, norm_w, rstd, D, N, x);
+    } else {
+        k_hc_norm_rot_i8_inj_r9700<false><<<dim3(4, N), 256, 0, s>>>(h, norm_w, w_inj, hc, D, eps, rot_hi, rot_lo, rot_xs, rstd, w_inj ? inj_part : nullptr);
+        if (w_inj) k_hc_inj_sum_pf<<<(N * 4 + 255) / 256, 256, 0, s>>>(inj_part, N, raw);
+        k_hc_dec_s8f_q<<<static_cast<unsigned>((static_cast<size_t>(rank) * nsb_dn * 32 + 255) / 256), 256, 0, s>>>(w_down, rank, nsb_dn, wq, we);
+        if (nz > 1) {
+            k_hc_down_wmma_r9700<4, false><<<dim3(1, gy, nz), 256, 0, s>>>(wq, we, rank, 8192, N, rot_hi, rot_lo, rot_xs, split_part, rank, zstride);
+            k_hc_sum_z_pf<<<static_cast<unsigned>((zstride + 255) / 256), 256, 0, s>>>(split_part, nz, zstride, N, rank, t);
+        } else {
+            k_hc_down_wmma_r9700<4, false><<<dim3(1, gy, 1), 256, 0, s>>>(wq, we, rank, 8192, N, rot_hi, rot_lo, rot_xs, t, rank, 0);
+        }
+        k_hc_down_act_rot_i8_r9700<false><<<N, 64, 0, s>>>(t, 0.25f, trot_hi, trot_lo, trot_xs);
+        k_hc_dec_s8f_q<<<static_cast<unsigned>((static_cast<size_t>(hc * D) * 32 + 255) / 256), 256, 0, s>>>(w_up, hc * D, 1, wq, we);
+        k_hc_up_mix_wmma_r9700<4, false><<<dim3(D / 64, gy), 128, 0, s>>>(wq, we, trot_hi, trot_lo, trot_xs, h, norm_w, rstd, D, N, x);
+    }
+    return true;
+#else
+    (void)h; (void)norm_w; (void)w_down; (void)w_up; (void)w_inj; (void)hc; (void)D; (void)rank; (void)eps; (void)N;
+    (void)rot_scratch; (void)u_scratch; (void)t; (void)trot_scratch; (void)raw; (void)x; (void)two_slice; (void)s;
     return false;
 #endif
 }

@@ -40,6 +40,17 @@ void gdn_tree_wy_norm(const float* state, const float* hbuf, int C, const float*
 
 /// Append inclusive tree-ancestor staging cell IDs `{pos0 + a : a in inc_mask[u]}` onto each node's
 /// top-K committed history selection, writing the updated per-node widths to `step_attn` (leaving `step_in` immutable).
+/// Populate logical per-node selection step records (`pos_u = pos0 + depth`, `n_kv = pos_u + 1`,
+/// `n_bid = n_kv / idx_block`, `width = qsa_selection_width(n_kv, s)`) into `step_attn` for exact
+/// intra-window QSA block scoring & top-k selection (leaving `step_in` immutable).
+void qsa_tree_fill_sel_steps(const int32_t* step_in, int32_t* step_attn,
+                             const uint32_t* d_anc_mask, int T, const QsaShapes& s, void* stream);
+
+/// Remap selected logical cell IDs `c >= pos0` in `sel` to their physical tree staging cells
+/// `pos0 + anc[u][c - pos0]` using inclusive ancestor bitmask `d_anc_mask[u] | (1u << u)`.
+void qsa_tree_remap_sel_ids(int32_t* sel, const int32_t* step_in, const int32_t* step_attn,
+                            const uint32_t* d_anc_mask, int T, int64_t cap, void* stream);
+
 void qsa_tree_append_ancestors(int32_t* sel, const int32_t* step_in, int32_t* step_attn,
                                const uint32_t* d_anc_mask, int T, int64_t cap, void* stream);
 
@@ -86,5 +97,11 @@ void native_ple_postops_tree_snap(float* key, float* hidden, const float* value,
                                   const float* history, const PleWeights& w,
                                   float* query_norm, float* gated, float* gate,
                                   int T, const int32_t* d_parent, float* snap, void* stream);
+
+
+/// Fast 1-CTA 2-pass exact top-4 token + softmax probability extractor for R9700 Hybrid MTP+DFlash2 Tree32.
+static constexpr size_t kMtpTop4ScratchBytes = 64 * 48;
+void mtp_top4_prob(const float* logits, int n_vocab, const int32_t* dvocab,
+                   int32_t* out_tok4, float* out_prob4, void* stream, void* scratch = nullptr);
 
 }  // namespace strata::kernels

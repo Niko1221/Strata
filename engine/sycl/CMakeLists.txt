@@ -57,6 +57,17 @@ if(STRATA_SYCL_WORKLOAD_TRACE)
 endif()
 
 set(STRATA_SYCL_AOT "" CACHE STRING "AOT device for the GPU code, e.g. bmg-g31 (empty: SPIR-V, JIT at run time)")
+# Maximum verify/batch window width for SYCL (default 8; 64/128 opt-in for Arc Pro B70 wide parallel batching).
+# When STRATA_KQP_B70 is OFF at runtime on a W=64/128 binary, the engine clamps batch windows to 8 so switch-OFF is byte-identical.
+set(STRATA_WINDOW_MAX_T "8" CACHE STRING "Maximum rows in one SYCL verify/batch window (8, 16, 32, 64, 128)")
+set_property(CACHE STRATA_WINDOW_MAX_T PROPERTY STRINGS 8 16 32 64 128)
+if(NOT STRATA_WINDOW_MAX_T MATCHES "^(8|16|32|64|128)$")
+  message(FATAL_ERROR "STRATA_WINDOW_MAX_T must be 8, 16, 32, 64 or 128 (got '${STRATA_WINDOW_MAX_T}')")
+endif()
+if(NOT STRATA_WINDOW_MAX_T STREQUAL "8")
+  add_compile_definitions(STRATA_VERIFY_MAX_T=${STRATA_WINDOW_MAX_T})
+  message(STATUS "Strata SYCL: wide verify/batch window enabled (STRATA_WINDOW_MAX_T=${STRATA_WINDOW_MAX_T})")
+endif()
 # PR #4185 (glorysdj): the packed Q2 / IQ4 lookup / IQ3_S sign arithmetic of the mixed-IQ3 decode kernels. Integer arithmetic with the
 # same results as the code it replaces (bit-exact, checked end to end on 2x Arc Pro B65), faster on Battlemage; ON by default in every
 # build, including the JIT release package. -DSTRATA_SYCL_IQ_DECODE_FAST=OFF builds the earlier helpers.
@@ -353,6 +364,7 @@ list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/qsa_prompt_att
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/qsa_prompt_attn_esimd.dp.cpp) # port-only: the int8 DPAS (ESIMD) prompt attention
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/weight_permute.dp.cpp)
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/ep_kernels.dp.cpp)            # port-only: expert parallelism over two cards (#3273)
+list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/b70_xmx_esimd.dp.cpp)         # port-only: STRATA_KQP_B70 0-ULP INT8 XMX ESIMD kernels
 add_library(strata_kernels STATIC ${_kernels})
 target_include_directories(strata_kernels PRIVATE ${STRATA_ROOT}/third_party/ggml)
 target_link_libraries(strata_kernels PUBLIC strata_core)
@@ -366,6 +378,7 @@ strata_resolve(_engine src/core/layer.cpp src/core/session.cpp src/core/expert_s
                        src/core/peer_experts.cpp src/core/remote_expert_opt_stub.cpp)         # 0.1.36+: --peer-device (a stub in the port: no second GPU tier yet)
 add_library(strata_engine STATIC ${_engine} ${CMAKE_CURRENT_SOURCE_DIR}/src/core/gguf_expert_source.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/src/core/dflash2.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/core/shared_kv_pool.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/src/core/copy_queue.cpp)   # 0.1.43: a queue on the copy engine
 target_include_directories(strata_engine PRIVATE ${STRATA_ROOT}/src/core)   # conversation_checked.hpp (#include "...")
 target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu)
@@ -528,12 +541,24 @@ target_link_libraries(strata PRIVATE strata_engine strata_prefill strata_spec)
 if(MSVC)
   target_link_options(strata PRIVATE "LINKER:/STACK:8388608")
 endif()
+# 0.2.32 (the kquants on Battlemage): the grouped expert products against the current path on a GGUF's real expert matrices.  Built only on
+# request (cmake --build <dir> --target xmx_kq_parity), in the release configuration: the same Gemm::f16 route as strata.exe.
+add_executable(xmx_kq_parity EXCLUDE_FROM_ALL src/prefill/xmx_kq_parity.cpp)
+target_link_libraries(xmx_kq_parity PRIVATE strata_prefill strata_engine strata_kernels)
+add_executable(b70_xmx_parity EXCLUDE_FROM_ALL src/kernels/b70_xmx_parity.cpp)
+target_link_libraries(b70_xmx_parity PRIVATE strata_kernels)
 
 # --- the kernel parity self-tests (each runs on the card and compares against a CPU reference) ---------------------
 if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU_QUANT: it decides whether ggml is configured)
   enable_testing()
   add_executable(bmg_expert_window_plan_test src/prefill/bmg_expert_window_plan_test.cpp)
   add_test(NAME bmg_expert_window_plan_test COMMAND bmg_expert_window_plan_test)
+  add_executable(kq_group_test src/prefill/kq_group_test.cpp)
+  target_link_libraries(kq_group_test PRIVATE strata_includes)
+  if(STRATA_SYCL_NO_ONEMKL)   # the gate's default follows the build's per-expert GEMM (kq_group.hpp)
+    target_compile_definitions(kq_group_test PRIVATE STRATA_SYCL_NO_ONEMKL=1)
+  endif()
+  add_test(NAME kq_group_test COMMAND kq_group_test)
   add_test(NAME bmg_expert_defaults_test COMMAND ${CMAKE_COMMAND} -E env
     --unset=STRATA_SYCL_BMG_ROUTED_EXPERTS --unset=STRATA_SYCL_BMG_EXPERT_WINDOW
     $<TARGET_FILE:bmg_expert_window_plan_test> experts auto)
@@ -553,6 +578,10 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   add_executable(gated_proposal_test ${STRATA_ROOT}/src/core/gated_proposal_test.cpp)
   target_include_directories(gated_proposal_test PRIVATE ${STRATA_ROOT}/include)
   add_test(NAME gated_proposal_test COMMAND gated_proposal_test)
+  # Host-only: the B70 burst co-read admission is off unless STRATA_KQP_B70_BURST_ADMIT is set (strata/core/kqp_b70_burst.hpp).
+  add_executable(kqp_b70_burst_test ${STRATA_ROOT}/tests/core/kqp_b70_burst_test.cpp)
+  target_include_directories(kqp_b70_burst_test PRIVATE ${STRATA_ROOT}/include)
+  add_test(NAME kqp_b70_burst_test COMMAND kqp_b70_burst_test)
   # Host-only: the CPU jobs of a verify window (WindowJobs); no SYCL runtime or GPU.
   add_executable(window_jobs_test ${CMAKE_CURRENT_SOURCE_DIR}/src/core/window_jobs_test.cpp)
   target_include_directories(window_jobs_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${STRATA_ROOT}/include)

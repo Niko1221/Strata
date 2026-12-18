@@ -91,6 +91,8 @@ class Base(unittest.TestCase):
         self.comp = self.root / "c"
         for p in (mock.patch.dict(os.environ, {"STRATA_UPDATE_TRUSTED_KEYS": str(trust), "STRATA_COMPONENTS_DIR": str(self.comp)}),
                   mock.patch.object(signing, "BUILTIN_KEYS", self.root / "none.json"),
+                  mock.patch.object(shape_engine, "_pc_backend", return_value="hip"),
+                  mock.patch.dict(shape_engine.PROGRAM_TITLES, clear=True),          # these cases pin the geometry name in the lines (a shape with no model title); the plain model name a PC reads is pinned in test_qwen4_display_names.py
                   mock.patch.object(ec, "cuda_archs_present", return_value=["sm_86"]),
                   mock.patch.object(ec, "nvidia_driver_version", return_value="610.47"),
                   mock.patch.object(ec, "detect_backend", return_value=("cuda", "test"))):
