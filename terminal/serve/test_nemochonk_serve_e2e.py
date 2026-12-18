@@ -394,6 +394,21 @@ class NemochonkServeE2E(unittest.TestCase):
             self.assertEqual(code, 400)
             self.assertIn("prompt_cache_key", json.dumps(err))
 
+    def test_service_tier_is_checked_and_reported_as_standard(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), ["ok" + EOS] * 6) as h:
+            msgs = [{"role": "user", "content": "hi"}]
+            for tier in (None, "auto", "standard_only", "priority"):
+                r = post_json(f"{h.base}/v1/chat/completions", {"messages": msgs, **({"service_tier": tier} if tier else {})})
+                self.assertEqual(r["usage"]["service_tier"], "standard", tier)           # no paid lane: never says priority
+            events = post_sse(f"{h.base}/v1/chat/completions", {"messages": msgs, "service_tier": "auto"})
+            self.assertEqual([e["usage"]["service_tier"] for e in events if e.get("usage")][-1], "standard")
+            a = post_json(f"{h.base}/v1/messages", {"max_tokens": 16, "messages": msgs, "service_tier": "auto"})
+            self.assertEqual(a["usage"]["service_tier"], "standard")
+            code, err = post_error(f"{h.base}/v1/chat/completions", {"messages": msgs, "service_tier": "gold"})
+            self.assertEqual(code, 400)
+            self.assertIn("service_tier", json.dumps(err))
+            post_json(f"{h.base}/v1/responses", {"input": "hi", "service_tier": "auto"})        # accepted
+
     def test_consecutive_turns_and_a_prefill_through_the_server(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), ["ok" + EOS, " more" + EOS]) as h:
             post_json(f"{h.base}/v1/chat/completions", {"messages": [{"role": "user", "content": "U1"}, {"role": "user", "content": "U2"}, {"role": "assistant", "content": "A1", "reasoning_content": "R1"},
