@@ -2319,6 +2319,7 @@ class StrataEngine:
             raise EngineDied("the engine is unavailable; this request was not sent")
         self.progress, self.progress_ms, self.reused = None, 0, 0
         born = self.gen                                 # the engine process this request is sent to
+        cache_key = self.cache_key_of(sampling)          # `prompt_cache_key`: a slot-routing hint (pick_slot)
         hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
         keys0 = self.sampling_keys({k: v for k, v in (sampling or {}).items() if k != HOLD_KEY},
                                    hy4=getattr(self, "hy4_engine", False),
@@ -2478,10 +2479,11 @@ class StrataEngine:
                                 raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                             patience = pick_t0 + self.OWN_SLOT_WAIT_S
                             with self.slot_cv:
-                                slot = self.pick_slot(prompt, patience_until=patience)
+                                slot = self.pick_slot(prompt, patience_until=patience, key=cache_key)
                                 if slot is not None:
                                     self.slot_busy[slot] = True
                                     self.slot_claims.add(slot)
+                                    self.note_cache_key(cache_key, slot)
                                     if admit_wait:
                                         admit_wait = False
                                         self.admitting = max(0, self.admitting - 1)
@@ -2858,7 +2860,7 @@ class StrataEngine:
         "dflash2" (drafting.engine_info), and the check for "dspark" alone silently turned the slot-0 preference off."""
         return bool(getattr(self, "inkling_engine", False) and (getattr(self, "info", None) or {}).get("drafting") in ("dspark", "dflash2"))
 
-    def pick_slot(self, prompt: list[int], patience_until: float | None = None) -> int | None:
+    def _pick_slot(self, prompt: list[int], patience_until: float | None = None) -> int | None:
         """A free slot for `prompt` (the caller holds slot_cv): the one whose held tokens are the longest start of the
         prompt (the engine then reads only the rest), else an empty one, else the one used longest ago - so the
         conversations other slots hold stay for their next turns.  None: every slot is busy."""
@@ -2906,6 +2908,37 @@ class StrataEngine:
                                         bool(self.slot_held[b]),
                                         len(self.slot_held[b]) >= self.SIDE_REQUEST_MIN,
                                         self.slot_used[b]))
+
+    CACHE_KEYS_MAX = 256       # the `prompt_cache_key`s whose slot is remembered (a bounded memory of a routing hint, not an index of anything)
+
+    @staticmethod
+    def cache_key_of(sampling) -> str | None:
+        """The request's `prompt_cache_key` as a short digest (OpenAI's field: a string the client groups its requests by), or None.  Only a ROUTING HINT: the same key goes back to the same
+        batch slot when that slot is free, so the conversation the slot holds is found again; it never decides what a request may read (what is reused is what the prompt itself shares with the
+        slot's held tokens) and it is not a secret."""
+        v = (sampling or {}).get("prompt_cache_key") if isinstance(sampling, dict) else None
+        return hashlib.sha256(v.encode("utf-8", "replace")).hexdigest()[:16] if isinstance(v, str) and v else None
+
+    def note_cache_key(self, key: str | None, slot: int) -> None:
+        if key is None:
+            return
+        slots = self.__dict__.setdefault("cache_key_slots", {})
+        slots.pop(key, None)
+        slots[key] = slot                                  # (dict order = recency)
+        while len(slots) > self.CACHE_KEYS_MAX:
+            slots.pop(next(iter(slots)))
+
+    def pick_slot(self, prompt: list[int], patience_until: float | None = None, key: str | None = None) -> int | None:
+        """_pick_slot, with `prompt_cache_key`'s hint: when the key's earlier slot is free and holds at least as long a start of this prompt as the slot chosen by the rules (an empty slot
+        and a slot with nothing in common both count 0), the request goes there."""
+        slot = self._pick_slot(prompt, patience_until)
+        if key is None or slot is None:
+            return slot
+        want = self.__dict__.get("cache_key_slots", {}).get(key)
+        if want is None or want == slot or not (0 <= want < self.batch) or self.slot_busy[want]:
+            return slot
+        agreed: dict = {}
+        return want if self._slot_prefix(want, prompt, agreed) >= self._slot_prefix(slot, prompt, agreed) else slot
 
     def slots_view(self) -> list[dict]:
         """/metrics: each batch slot - idle (with the tokens it holds for a next turn), reading or decoding."""
@@ -8978,6 +9011,9 @@ def make_handler(svc: Service):
 
         def _openai(self, req):
             req = svc.with_shared(req, "openai")
+            ck = req.get("prompt_cache_key")                  # OpenAI: a string the client groups requests by; here only a slot-routing hint (StrataEngine.cache_key_of)
+            if ck is not None and (not isinstance(ck, str) or len(ck) > 1024):
+                raise ValueError("prompt_cache_key must be a string of at most 1024 characters")
             bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
             messages, tools, kw = openai_to_messages(req)
             require_messages(messages)                # an empty conversation is a 400, as OpenAI answers it, not a reply to nothing
@@ -9244,6 +9280,7 @@ def make_handler(svc: Service):
 
         def _responses_prepare(self, req, cancel=None):
             responses_api.check_request(req)
+            req = {k: v for k, v in req.items() if k != "prompt_cache_key"}      # accepted and ignored here: Codex gives every sub-agent the same key (serve/responses.py)
             messages = responses_api.input_messages(req)
             tools, names, skipped = responses_api.request_tools(req)
             force = svc.force_text(forced_call(req.get("tool_choice"), tools))   # "required" / {"type": "function", "name": N}
@@ -9330,6 +9367,7 @@ def make_handler(svc: Service):
         def _anthropic(self, req):
             svc.load()
             req = svc.with_shared(req, "anthropic")
+            req = {k: v for k, v in req.items() if k != "prompt_cache_key"}      # accepted and ignored on this route
             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
             self._no_local_images(messages)
             callable_tools, deferred = anthropic_tools(req)     # #4663: the deferred tools are callable, unlisted

@@ -366,6 +366,34 @@ class NemochonkServeE2E(unittest.TestCase):
             code, err = post_error(f"{h.base}/v1/chat/completions", {"messages": [{"role": "user", "content": [{"type": "text", "text": "what?"}, {"type": "image_url", "image_url": {"url": png}}]}]})
             self.assertEqual(code, 400)
 
+    def test_cached_tokens_are_what_the_engine_reused_and_prompt_cache_key_is_accepted_everywhere(self):
+        system = "You are a careful assistant. " * 12
+        body = lambda q, **extra: {"messages": [{"role": "system", "content": system}, {"role": "user", "content": q}], **extra}
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), ["ok" + EOS] * 6) as h:
+            r1 = post_json(f"{h.base}/v1/chat/completions", body("first question", prompt_cache_key="conv-1"))
+            u1 = r1["usage"]
+            self.assertEqual(u1["prompt_tokens_details"]["cached_tokens"], 0)             # nothing held yet: nothing claimed
+            r2 = post_json(f"{h.base}/v1/chat/completions", body("second question", prompt_cache_key="conv-1"))
+            u2 = r2["usage"]
+            ids1, ids2 = h.gens()[0][2], h.gens()[1][2]
+            common = next((i for i, (a, b) in enumerate(zip(ids1, ids2)) if a != b), min(len(ids1), len(ids2)))
+            self.assertGreaterEqual(common, 16)
+            self.assertEqual(u2["prompt_tokens_details"]["cached_tokens"], common)       # exactly what the engine said it reused (RESUME / DONE), never more
+            self.assertLess(u2["prompt_tokens_details"]["cached_tokens"], u2["prompt_tokens"])
+            self.assertEqual(u2["prompt_tokens"], len(ids2))                              # prompt_tokens includes the cached ones
+            # streamed: the same numbers in the last chunk
+            events = post_sse(f"{h.base}/v1/chat/completions", body("second question", prompt_cache_key="conv-1"))
+            usage = [e["usage"] for e in events if e.get("usage")][-1]
+            self.assertGreaterEqual(usage["prompt_tokens_details"]["cached_tokens"], common)
+            # Anthropic and Responses: the key is accepted and ignored, the cached count is reported in their own fields
+            a = post_json(f"{h.base}/v1/messages", {"max_tokens": 16, "system": system, "messages": [{"role": "user", "content": "second question"}], "prompt_cache_key": "conv-1"})
+            self.assertIn("cache_read_input_tokens", a["usage"])
+            r = post_json(f"{h.base}/v1/responses", {"instructions": system, "input": "second question", "prompt_cache_key": "conv-1"})
+            self.assertIn("cached_tokens", r["usage"]["input_tokens_details"])
+            code, err = post_error(f"{h.base}/v1/chat/completions", body("x", prompt_cache_key=["not", "a", "string"]))
+            self.assertEqual(code, 400)
+            self.assertIn("prompt_cache_key", json.dumps(err))
+
     def test_consecutive_turns_and_a_prefill_through_the_server(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), ["ok" + EOS, " more" + EOS]) as h:
             post_json(f"{h.base}/v1/chat/completions", {"messages": [{"role": "user", "content": "U1"}, {"role": "user", "content": "U2"}, {"role": "assistant", "content": "A1", "reasoning_content": "R1"},
