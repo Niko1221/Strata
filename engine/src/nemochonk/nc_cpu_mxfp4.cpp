@@ -1701,7 +1701,14 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
         }
     };
 
+    static const bool pprof = std::getenv("NC_PROF_HOST") != nullptr;
+    static double ph_us[4] = {0, 0, 0, 0}; static long ph_n = 0;
+    auto pnow = []() { return std::chrono::steady_clock::now(); };
+    auto pdur = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
+        return std::chrono::duration<double, std::micro>(b - a).count(); };
+    const auto pt0 = pnow();
     run_phase(0);
+    const auto pt1 = pnow();
     if (has_kq_groups_) {
         if (total_toks >= 4 && num_threads_ > 1) {
             run_phase(2);
@@ -1713,7 +1720,9 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
             }
         }
     }
+    const auto pt2 = pnow();
     run_phase(1);
+    const auto pt3 = pnow();
 
     const size_t out_elems = static_cast<size_t>(n_tokens) * static_cast<size_t>(latent_dim);
     if (out_elems >= 4096 && num_threads_ > 1) {
@@ -1722,6 +1731,15 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
         for (int t = 0; t < num_threads_; ++t) {
             const float* src = tls_out_.data() + static_cast<size_t>(t) * out_elems;
             for (size_t i = 0; i < out_elems; ++i) out_accum[i] += src[i];
+        }
+    }
+    if (pprof && n_tokens == 1) {
+        const auto pt4 = pnow();
+        ph_us[0] += pdur(pt0, pt1); ph_us[1] += pdur(pt1, pt2); ph_us[2] += pdur(pt2, pt3); ph_us[3] += pdur(pt3, pt4);
+        if (++ph_n % 7168 == 0) {
+            std::fprintf(stderr, "[nc] cpu pool phases /job: w1 %.1f | between %.1f | w2 %.1f | reduce %.1f us (%d threads)\n",
+                         ph_us[0] / 7168, ph_us[1] / 7168, ph_us[2] / 7168, ph_us[3] / 7168, num_threads_);
+            ph_us[0] = ph_us[1] = ph_us[2] = ph_us[3] = 0;
         }
     }
 }
