@@ -15878,9 +15878,9 @@ def nemochonk_cards(gpu, multi) -> tuple[list, bool, bool]:
     return cards, False, False
 
 
-def nemochonk_plan(a, build, cards, ram_gib, unified, mac, ctx, vision, dmtp5_path=None, vision_path=None) -> dict:
+def nemochonk_plan(a, build, cards, ram_gib, unified, mac, ctx, vision, dmtp5_path=None, vision_path=None, backend="cuda") -> dict:
     """The plan of a NemoChonk start (strata_control/nemochonk_fit.py launch_plan): placement words and numbers, and the engine arguments the engine parses.  The model path is added by the caller."""
-    return nemochonk_fit.launch_plan(build, cards, ram_gib, ctx=ctx, kv=nemochonk_kv(a), tier=getattr(a, "tier", None) or "auto", unified=unified, mac=mac, vision=vision,
+    return nemochonk_fit.launch_plan(build, cards, ram_gib, backend=backend, ctx=ctx, kv=nemochonk_kv(a), tier=getattr(a, "tier", None) or "auto", unified=unified, mac=mac, vision=vision,
                                      vision_device_choice=getattr(a, "vision", None), dmtp5=getattr(a, "mtp", None), dmtp5_path=dmtp5_path, vision_path=vision_path, vram_budget_gib=getattr(a, "vram_budget_gib", None) or None,
                                      cpu_threads=getattr(a, "cpu_coexec", None) or None)
 
@@ -15901,6 +15901,8 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
     cards, unified, mac = nemochonk_cards(gpu, multi)
     vram_gib, ram_gib, _unified = hy4_pc(gpu, ram)
     vision = getattr(a, "vision", None) not in ("no", "none")
+    if backend == "metal":                              # the frozen Mac engine reads no pictures and does not draft: no Vision shard, no DMTP5 shard, no picture keys
+        vision = False
     folder = nemochonk_folder(a)
     own = bool(getattr(a, "gguf_dir", None))
     local = None                                       # the person's own file: a pack of ours, a community GGUF or the safetensors folder
@@ -15936,12 +15938,14 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
     model_name = nemochonk_family.build_file(model) if pack else (local.name if local is not None else model)
     if local is not None and not pack:
         say(f"  Your own file: {local} (used as it is; Strata's memory plan below is for the Strata packs)")
-    plan = nemochonk_plan(a, model if pack else nemochonk_fit.recommend([c["vram_gb"] for c in cards], ram_gib, unified=unified, mac=mac, vision=vision), cards, ram_gib, unified, mac, ctx, vision)
+    plan = nemochonk_plan(a, model if pack else nemochonk_fit.recommend([c["vram_gb"] for c in cards], ram_gib, unified=unified, mac=mac, vision=vision), cards, ram_gib, unified, mac, ctx, vision, backend=backend)
     say()
     say("  memory plan: " + plan["words"])
     say(f"    video memory in use {plan['vram_use_gib']:.1f} GiB, RAM {plan['ram_use_gib']:.1f} GiB, read from the SSD {plan['ssd_gib']:.1f} GiB" + (f", {len(plan['cards'])} cards together" if len(plan["cards"]) > 1 else ""))
-    if vision:
+    if vision or backend == "metal":
         say("    " + plan["vision_words"])
+    if backend == "metal":
+        say("    " + nemochonk_family.METAL_NO_DRAFTING_WORDS)
     for w in plan["warnings"]:
         warn(w)
     if not plan["fits"]:
@@ -16002,10 +16006,12 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
     dmtp5_path = nemochonk_fetch_optional(a, nemochonk_family.DMTP5_FILE, folder, own, "drafting (DMTP5)") if (plan["dmtp5_planned"] and pack) else None
     ok("drafting (DMTP5): " + (f"on ({dmtp5_path.name})" if dmtp5_path is not None else "off"))
     if pack:
-        plan = nemochonk_plan(a, model, cards, ram_gib, unified, mac, ctx, vision, dmtp5_path, vis_path)
+        plan = nemochonk_plan(a, model, cards, ram_gib, unified, mac, ctx, vision, dmtp5_path, vis_path, backend=backend)
     else:                                              # a community GGUF or the original folder: PR #10138's own plan (its MTP / projector companions are found beside the file)
         built = nemochonk_family.build_run_config(path, "component:strata-nemochonk", cards, ram_gib, ctx=ctx, mtp=getattr(a, "mtp", None) != "off")
         plan = {**plan, "args": built["args"][2:], "mode": built["mode"], "note": built["note"], "mtp": built["mtp"]}
+        if backend == "metal":
+            plan["args"] = nemochonk_fit.metal_args(ctx)
     args = ["--model", str(path), *plan["args"]]
     cfg = {"exe": engine_exe(eng), "args": args, "cwd": str(ROOT), "tokenizer": str(pack_tok), "model_name": nemochonk_family.model_key(model) if pack else nemochonk_family.TAG + model.lower(), "arch": fam["arch"],
            "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port, "drafting": "off", "family": family}

@@ -229,6 +229,16 @@ def plan_nemochonk(
     }
 
 
+#: The flags the Metal engine really parses (nc/metal nc_engine.mm main(), frozen 0048114509): --model PACK, --ctx N, --serve (serve puts it first) and the developer ones (--eos, --no-mps, --no-mpp, --no-pipe,
+#: --metallib FILE: the library is found beside the program).  Nothing else is written for a Mac: no --gpus / --promote / --elastic / --kv / --mtp* / --mmproj.  A start of the Mac engine is
+#: `strata-nemochonk-metal --serve --model PACK --ctx N`.
+METAL_ENGINE_FLAGS = {"model": "--model", "ctx": "--ctx", "eos": "--eos", "metallib": "--metallib"}
+
+
+def metal_args(ctx: int) -> list[str]:
+    return [METAL_ENGINE_FLAGS["ctx"], str(int(ctx))]
+
+
 # =========================================================================================================== our pack rules
 
 def experts_gib(build: str) -> float:
@@ -309,13 +319,16 @@ def tier_flag(word) -> str:
 
 
 def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slots: int = 1, vision: bool = True, dmtp5=None, kv: str = F.DEFAULT_KV,
-         tier: str = "auto", unified: bool = False, mac: bool = False, disk_free_gib: float | None = None, vram_budget_gib: float | None = None, vision_device_choice=None) -> dict:
+         tier: str = "auto", unified: bool = False, mac: bool = False, disk_free_gib: float | None = None, vram_budget_gib: float | None = None, vision_device_choice=None,
+         backend: str = "cuda") -> dict:
     """The placement of one start.  `cards`: the usable cards' video memory in GiB (empty: no card, the processor runs everything); `ram_gib`: the PC's RAM; `unified`: one memory pool (Strix Halo,
     DGX Spark, a Mac; `mac` for the Metal share).  Returns a dict: tier (vram | hybrid | nvme), tier_mode (A | B | C), ctx, kv, slots (always 1 while the engine has no slot flag), dmtp5, vision,
     vram_use_gib, ram_use_gib, ssd_gib, resident_pct, fits, need_more_gib, words, warnings, cards."""
     if build not in F.MODEL_FILES:
         raise KeyError(build)
     tier = tier_flag(tier)
+    if backend == "metal":                              # the Mac engine (frozen): one pool, no pictures, no drafting, the engine's own KV (nothing to choose)
+        unified, mac, vision, dmtp5 = True, True, False, "off"
     if kv not in F.KV_FORMATS:
         kv = F.DEFAULT_KV
     slots = max(1, min(int(slots or 1), F.PARALLEL_MAX))
@@ -399,7 +412,8 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
     if len(cards or []) > MAX_GPUS and not unified:
         warnings.append(f"The engine uses two cards at most: the {MAX_GPUS} biggest are used.")
     return {"build": build, "tier": chosen, "tier_mode": MODE_OF[chosen], "tier_flag": tier, "ctx": want_ctx, "kv": kv, "slots": slots, "elastic": elastic,
-            "dmtp5": use_dmtp5, "vision": bool(vision), "vision_device": vdev if vision else None, "vision_ram_gib": round(vision_ram, 2), "vision_words": vision_words(vdev, bool(vision)), "vram_use_gib": round(vram_use, 2), "ram_use_gib": round(ram_use, 2), "ssd_gib": round(ssd, 2), "experts_gib": round(experts, 2),
+            "dmtp5": use_dmtp5, "vision": bool(vision), "vision_device": vdev if vision else None, "vision_ram_gib": round(vision_ram, 2),
+            "vision_words": (F.METAL_NO_PICTURES_WORDS if backend == "metal" else vision_words(vdev, bool(vision))), "backend": backend, "vram_use_gib": round(vram_use, 2), "ram_use_gib": round(ram_use, 2), "ssd_gib": round(ssd, 2), "experts_gib": round(experts, 2),
             "experts_vram_gib": round(exp_vram, 2), "experts_ram_gib": round(exp_ram, 2), "resident_pct": round(resident_pct, 1), "fits": fits, "need_more_gib": round(need_more, 2),
             "words": words, "warnings": warnings, "unified": bool(unified), "cards": used_cards, "source": "table"}
 
@@ -428,12 +442,16 @@ def recommend(cards, ram_gib: float, *, unified: bool = False, mac: bool = False
     return "Ultra" if (ultra["fits"] and ultra["ssd_gib"] <= RECOMMEND_SSD_GIB) else "Compact"
 
 
-def launch_plan(build: str, gpus: list[dict], ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, kv: str = F.DEFAULT_KV, tier: str = "auto", unified: bool = False, mac: bool = False,
+def launch_plan(build: str, gpus: list[dict], ram_gib: float, *, backend: str = "cuda", ctx: int = F.DEFAULT_CONTEXT, kv: str = F.DEFAULT_KV, tier: str = "auto", unified: bool = False, mac: bool = False,
                 vision: bool = True, vision_device_choice=None, dmtp5=None, dmtp5_path=None, vision_path=None, lookup: int = 0, expert_profile: str | None = None, vram_budget_gib: float | None = None,
                 ram_budget_gib: float | None = None, cpu_threads: int | None = None, promote: int = 3, disk_free_gib: float | None = None) -> dict:
     """The whole plan of a start: our placement words and numbers (`plan`) with the engine arguments PR #10138's planner writes for the cards (`plan_nemochonk`).  `gpus`: dicts with index,
     vram_gb, compute_cap ... (empty for a unified-memory PC or no card).  The DMTP5 / Vision paths are written only when they are given (a file that is not there is no flag).
     Keys of `plan`, plus args, mode (single_gpu | peer_direct | split_pipeline), note, ram_needed_gb, ram_ok."""
+    if backend == "metal":                               # a Mac: `--ctx N` only (METAL_ENGINE_FLAGS); no pictures, no drafting, one pool
+        p = plan(build, [], ram_gib, ctx=ctx, vision=False, dmtp5="off", kv=kv, tier=tier, unified=True, mac=True, disk_free_gib=disk_free_gib, backend="metal")
+        return {**p, "args": metal_args(p["ctx"]), "mode": "metal_unified", "note": "Apple Silicon: one memory pool, Metal engine (serve line protocol)", "ram_needed_gb": round(p["vram_use_gib"], 1),
+                "ram_ok": float(ram_gib or 0) >= p["vram_use_gib"] * 0.9, "dmtp5": False, "dmtp5_planned": False, "mtp": False, "promote": 0}
     cards = [] if unified else [_vram_gib(g) for g in (gpus or [])]
     p = plan(build, cards, ram_gib, ctx=ctx, vision=vision, dmtp5=dmtp5, kv=kv, tier=tier, unified=unified, mac=mac, vram_budget_gib=vram_budget_gib, disk_free_gib=disk_free_gib, vision_device_choice=vision_device_choice)
     use_dmtp5 = bool(p["dmtp5"] and dmtp5_path)

@@ -333,6 +333,15 @@ def apply_nemochonk_choices(cfg: dict, args: list, s: S.LaunchSettings) -> dict:
             at = args.index(flag)
             del args[at:at + (2 if takes_value and at + 1 < len(args) and not args[at + 1].startswith("--") else 1)]
 
+    if str(cfg.get("backend") or "").lower() == "metal":      # the frozen Mac engine takes `--model PACK --ctx N` (nemochonk_fit.METAL_ENGINE_FLAGS): nothing else is written
+        if s.context:
+            put(NFIT.METAL_ENGINE_FLAGS["ctx"], str(max(NFIT.MIN_CONTEXT, min(int(s.context), NF.MAX_CONTEXT))))
+        for gone in ("--mtp", "--mtp-depth", "--mtp-dir", "--mtp-gguf", "--mmproj", "--elastic", "--kv", "--gpus", "--gpu-ids", "--promote"):
+            drop(gone)
+        for key in (NF.DMTP5_CONFIG_KEY, NF.VISION_CONFIG_KEY, NF.VISION_DEVICE_KEY, NF.VISION_RAM_KEY):
+            cfg.pop(key, None)
+        cfg["args"] = args
+        return cfg
     flags = NFIT.ENGINE_FLAGS
     if s.kv and str(s.kv).lower() in NF.KV_FORMATS:
         kv = str(s.kv).lower()
@@ -1077,7 +1086,9 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
         model_n = cargs_n[cargs_n.index("--model") + 1] if "--model" in cargs_n[:-1] else None
         _fl = _NFIT.ENGINE_FLAGS
         mtp_file_at = next((i for i, a in enumerate(cargs_n[:-1]) if a in (_fl["mtp_file"], _fl["mtp_gguf"])), None)
-        if s.mtp == "on" and mtp_file_at is None and model_n:                   # drafting is opt-in (nemochonk_family.DEFAULT_DMTP5 is False): only `--mtp on` brings the shard in
+        if str(cfg.get("backend") or "").lower() == "metal":
+            pass                                                              # no drafting on the Mac (apply_nemochonk_choices drops it below)
+        elif s.mtp == "on" and mtp_file_at is None and model_n:                   # drafting is opt-in (nemochonk_family.DEFAULT_DMTP5 is False): only `--mtp on` brings the shard in
             shard = _NF.companion_of(model_n, _NF.DMTP5_FILE)         # the DMTP5 shard beside the pack: the engine's MTP head (`--mtp 1 --mtp-depth K --mtp-dir FILE`)
             if shard is not None:
                 for f in (_fl["mtp"], _fl["mtp_depth"]):
@@ -1707,9 +1718,18 @@ class Runner:
             row = pick_row(self.catalog.rows(), s)
             images = bool(row.images) if row is not None else False
             s.vision = ("on" if images else "off") if self.is_native_strata_family() else self.catalog.picture_default(images)
-        if self.is_nemochonk() and s.vision in ("on", "yes"):
+        if self.is_nemochonk() and self.nemochonk_on_mac():
+            s.vision = "off"                                                # the frozen Mac engine reads no pictures: "pictures are not on the Mac yet"
+        elif self.is_nemochonk() and s.vision in ("on", "yes"):
             s.vision = self.nemochonk_vision_device()                      # the owner rule: a card under 24 GB reads pictures on the processor, 24 GB or more (and a unified-memory PC) on the card
         return s.vision
+
+    def nemochonk_on_mac(self) -> bool:
+        """This start is on an Apple Silicon Mac (the Metal engine: serve's --serve protocol only, no pictures, no drafting)."""
+        try:
+            return bool(self.catalog.is_mac())
+        except Exception:                                                   # noqa: BLE001
+            return False
 
     def nemochonk_vision_device(self) -> str:
         """"cpu" or "gpu" for the picture reader of this computer (strata_control/nemochonk_fit.vision_device)."""

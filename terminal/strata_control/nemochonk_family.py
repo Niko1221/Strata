@@ -124,6 +124,12 @@ TIER_ABOUT = {"auto": "Strata chooses from your video memory, RAM and disk", "vr
 KV_FORMATS = ("bf16", "q8_0", "q4_0")        # what strata-nemochonk --kv takes (PR #10138 engine, nc_main.cpp); the pack ABI's fp8 / k8v4 are not parsed by it
 DEFAULT_KV = "bf16"
 BACKENDS = ("cuda", "hip", "metal", "sycl")
+#: The Metal engine (nc/metal 0048114509, frozen): its own program `strata-nemochonk-metal` (`--version` says "strata-nemochonk-metal <version>", which shape_engine's check accepts: it starts with
+#: strata-nemochonk), the kernel library nc_kernels.metallib beside it.  It speaks serve's `--serve` line protocol only (INFO ... backend=metal, READY <ctx> stop, GEN / STOP / QUIT; no HTTP --port), reads
+#: NO pictures (no --mmproj, no image= key), has no logprobs and no DMTP5 / MTP in --serve; one memory pool (a Mac's unified memory).  Its flags: nemochonk_fit.METAL_ENGINE_FLAGS.
+METAL_EXE = "strata-nemochonk-metal"
+METAL_NO_PICTURES_WORDS = "pictures are not on the Mac yet"
+METAL_NO_DRAFTING_WORDS = "drafting is not on the Mac yet"
 #: THE switch (coordinator, 2026-12-18): which engine backends this release SHIPS a package for, per platform row of the feed.  Control, the launcher, setup, the model table (strata_mcp.py) and the app's fit
 #: offer NemoChonk on a computer only where its backend is True here; anywhere else the model is listed as "no engine here yet", never recommended, never downloaded.  rc0235 flips a value from the frozen
 #: notes (one edit); STRATA_NEMOCHONK_BACKENDS=all (or a list: cuda,hip) lifts it for a developer's run and for tests.
