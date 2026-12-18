@@ -460,6 +460,33 @@ class TestNemochonkTui(unittest.TestCase):
         self.assertNotIn("C:\\models\\NemoChonk", setup_text)
         self.assertNotIn("D:\\StrataModels", setup_text)
 
+    def test_companion_mtp_mmproj_and_feature_flags_wired(self):
+        gpu = {"index": 0, "name": "RTX 5080", "compute_cap": "12.0", "vram_gb": 16}
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            model = d / "NemoChonk-Nano-95B-Q4_K_M.gguf"
+            mtp = d / "mtp-q4_0.gguf"
+            mmproj = d / "mmproj-q8_0.gguf"
+            model.write_bytes(b"GGUF")
+            mtp.write_bytes(b"GGUF")
+            mmproj.write_bytes(b"GGUF")
+            cfg = nemochonk_family.build_run_config(
+                model, "strata-nemochonk", [gpu],
+                lookup=3, elastic=True, expert_profile="auto",
+            )
+            args = cfg["args"]
+            self.assertTrue(cfg["mtp"])
+            self.assertIn("--mtp-gguf", args)
+            self.assertEqual(args[args.index("--mtp-gguf") + 1], str(mtp))
+            self.assertIn("--mmproj", args)
+            self.assertEqual(args[args.index("--mmproj") + 1], str(mmproj))
+            self.assertIn("--lookup", args)
+            self.assertEqual(args[args.index("--lookup") + 1], "3")
+            self.assertIn("--elastic", args)
+            self.assertEqual(args[args.index("--elastic") + 1], "1")
+            self.assertIn("--expert-profile", args)
+            self.assertEqual(args[args.index("--expert-profile") + 1], "auto")
+
 
 if __name__ == "__main__":
     unittest.main()
