@@ -215,12 +215,14 @@ enum class NcKvType : uint8_t {
     BF16 = 0,
     Q8_0 = 1,
     Q4_0 = 2,
+    Q5_0 = 3,   // ggml block_q5_0: fp16 d, 4 B high bits, 16 B nibbles (22 B / 32)
 };
 
 inline size_t nc_kv_row_bytes(int head_dim, NcKvType kv_type) {
     switch (kv_type) {
         case NcKvType::Q8_0: return (size_t)(head_dim / 32) * 34u;
         case NcKvType::Q4_0: return (size_t)(head_dim / 32) * 18u;
+        case NcKvType::Q5_0: return (size_t)(head_dim / 32) * 22u;
         case NcKvType::BF16:
         default:             return (size_t)head_dim * sizeof(uint16_t);
     }
@@ -230,6 +232,7 @@ inline const char* nc_kv_type_name(NcKvType kv_type) {
     switch (kv_type) {
         case NcKvType::Q8_0: return "q8_0";
         case NcKvType::Q4_0: return "q4_0";
+        case NcKvType::Q5_0: return "q5_0";
         case NcKvType::BF16:
         default:             return "bf16";
     }
