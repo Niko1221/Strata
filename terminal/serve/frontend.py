@@ -2184,6 +2184,14 @@ class OutputParser:
         head = self.line + self.buf[:i]
         before = self.buf[i - 1] if i else self.line[-1:]
         after = self.buf[i + len(THINK_END):]
+        if self.schemas and after:
+            # a call glued to the tag after the last code span of the reasoning (`...code;` + tag + `<tool_call>`) is the
+            # real end of the thinking, not a quote of the tag: the closing backtick does not open a quotation of it.
+            # A partial opener is held until the next characters show whether it is a call.
+            if after.startswith(CALL_START):
+                return False
+            if len(after) < len(CALL_START) and CALL_START.startswith(after):
+                return None
         if before == "`" and len(head) - len(head.rstrip("`")) >= 3:
             # EMPTY-0229: three backticks or more right before the tag are a code fence the model closed (a draft block in the thinking, then
             # `</think>` glued to its fence, then the answer: GSQ-RCO-IQ3_XXS writes "```</think>```python ..." in about a quarter of the turns), not
