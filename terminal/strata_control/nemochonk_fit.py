@@ -21,6 +21,7 @@ ESTIMATES: the engine's own word wins where it can give one (merge_engine_plan).
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -175,8 +176,8 @@ def plan_nemochonk(
         args += [_flag("mtp"), "1", _flag("mtp_depth"), str(mtp_depth)]
         if mtp_gguf:
             args += [(_flag("mtp_gguf") if str(mtp_gguf).lower().endswith(".gguf") else _flag("mtp_file")), str(mtp_gguf)]
-    else:
-        args += [_flag("mtp"), "0"]
+    elif not pack:
+        args += [_flag("mtp"), "0"]                      # PR #10138's plan, as it was; our packs write no --mtp flag unless drafting is opted in (the engine's own default is off)
     if kv and kv != F.DEFAULT_KV and kv in F.KV_FORMATS:
         args += [_flag("kv"), kv]
     if lookup and lookup > 0:
@@ -251,9 +252,10 @@ def fixed_gib(slots: int = 1, dmtp5: bool = True) -> float:
 
 
 def dmtp5_wanted(choice, vram_gib: float | None, unified: bool = False) -> bool:
-    """Is the DMTP5 drafter in this start: `on` / `off` win; nothing said is the family default (on) except on a discrete card under 12 GiB (and no card at all)."""
+    """Is the DMTP5 drafter in this start: `on` / `off` win; nothing said (or `auto`) is the family default (F.DEFAULT_DMTP5: OFF in 0.2.35, drafting is net slower on every measured device); if the default
+    is turned on, a discrete card under 12 GiB and a PC with no card still start without it."""
     word = str(choice or "").strip().lower()
-    if word in ("on", "true", "1", "yes", "auto"):
+    if word in ("on", "true", "1", "yes"):
         return True
     if word in ("off", "false", "0", "no"):
         return False
@@ -473,7 +475,8 @@ def engine_plan(exe, model, vram_gib: float, ram_gib: float, *, tier: str = "aut
         return None
     cmd = [str(exe), flag, "--json", "--model", str(model), "--vram-gib", f"{float(vram_gib):.2f}", "--ram-gib", f"{float(ram_gib):.2f}", "--kv", kv, "--ctx", str(int(ctx))]
     try:
-        done = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout, cwd=str(Path(str(exe)).parent))
+        from strata_control.childenv import quiet_crash_env
+        done = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout, cwd=str(Path(str(exe)).parent), env=quiet_crash_env(dict(os.environ)))
         data = json.loads(done.stdout)
     except (OSError, subprocess.SubprocessError, ValueError):
         return None

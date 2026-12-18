@@ -36,7 +36,9 @@ class Pins(unittest.TestCase):
         self.assertEqual(F.build_of_model_name("nemochonk"), "Ultra")
         self.assertIsNone(F.build_of_model_name("ling-3.2-air-sq-96"))
         self.assertEqual(F.build_of_file("C:/m/NemoChonk-Nano-95B-A7B-Compact.strata"), "Compact")
-        self.assertEqual(F.files_of("Compact"), [F.MODEL_FILES["Compact"], F.VISION_FILE, F.DMTP5_FILE])
+        self.assertFalse(F.DEFAULT_DMTP5)                               # release decision 2026-12-18: drafting is net slower on every measured device, so it is opt-in
+        self.assertEqual(F.files_of("Compact"), [F.MODEL_FILES["Compact"], F.VISION_FILE])
+        self.assertEqual(F.files_of("Compact", dmtp5=True), [F.MODEL_FILES["Compact"], F.VISION_FILE, F.DMTP5_FILE])
         self.assertEqual(F.files_of("Ultra", vision=False, dmtp5=False), [F.MODEL_FILES["Ultra"]])
         with self.assertRaises(KeyError):
             F.build_file("Small")

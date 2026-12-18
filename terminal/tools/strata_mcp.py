@@ -885,7 +885,7 @@ class Strata:
         from strata_control import nemochonk_family, nemochonk_fit
         tok = sum(nemochonk_family.TOKENIZER_FILES[n][0] for n in nemochonk_family.TOKENIZER_NEEDED)
         foot = round(nemochonk_fit.memory_gb(model), 1)
-        return {"about": d["models"][model]["about"], "download_gb": round((sum((nemochonk_family.size_of(n) or 0) for n in nemochonk_family.files_of(model, True, True)) + tok) / 1e9, 1),
+        return {"about": d["models"][model]["about"], "download_gb": round((sum((nemochonk_family.size_of(n) or 0) for n in nemochonk_family.files_of(model, True)) + tok) / 1e9, 1),
                 "ram_gb": d["models"][model]["ram_gb"], "arena_gb": round(nemochonk_fit.experts_gib(model) * 1.073741824, 1), "vision": True, "engine": None, "families": (family,),
                 "context_fit": None, "nemochonk": True, "footprint_gb": foot}
 
@@ -3698,7 +3698,7 @@ class Tools:
                 md = {**md, "download_gb": 0.0}
             else:
                 have_files = nemochonk_family.local_files(target / "models" / nemochonk_family.FAMILY)
-                md = {**md, "download_gb": round(sum(nemochonk_family.size_of(n) / 1e9 for n in nemochonk_family.files_of(model, vision != "no", True) if n not in have_files), 1)}
+                md = {**md, "download_gb": round(sum(nemochonk_family.size_of(n) / 1e9 for n in nemochonk_family.files_of(model, vision != "no", mtp == "on") if n not in have_files), 1)}
         elif md.get("ling32"):                                  # Ling-3.2-Air: the one file in <models>/ling-3.2-air; the disk need is what is not there yet
             from strata_control import ling32_family
             if gguf_dir:

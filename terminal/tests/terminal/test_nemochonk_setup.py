@@ -151,7 +151,8 @@ class Install(unittest.TestCase):
                 self.assertEqual(args[args.index("--ctx") + 1], "65536")
                 self.assertEqual(cfg["nemochonk_plan"]["tier_mode"], tier, (vram, ram))
                 self.assertEqual(cfg["model_name"], "nemochonk-compact")
-                self.assertEqual("--mtp-dir" in args, vram >= 12.0)                # a card under 12 GB starts without the drafter
+                self.assertNotIn("--mtp-dir", args)                                 # drafting is opt-in: no shard flag, no --mtp (F.DEFAULT_DMTP5 is False)
+                self.assertNotIn("--mtp", args)
                 self.assertIn("--mmproj", args)
                 self.assertEqual(cfg[F.VISION_DEVICE_KEY], "gpu" if vram >= 24.0 else "cpu", vram)          # the owner rule: under 24 GB pictures are read on the processor
                 self.assertEqual(cfg[F.VISION_RAM_KEY], 0.0 if vram >= 24.0 else 1.62, vram)
@@ -159,6 +160,27 @@ class Install(unittest.TestCase):
                 self.assertTrue(cfg["tokenizer"].endswith("tokenizer"))
                 for bad in ("--tier", "--max-running", "--kv-host", "--ep", "--dmtp5", "--tokenizer", "--max-context"):
                     self.assertNotIn(bad, args)
+
+
+    def test_drafting_is_fetched_and_written_only_when_asked_for(self):
+        nv = {"index": 0, "name": "24 GB card", "vram_gb": 24.0, "arch": "86"}
+        for mtp, want in ((None, False), ("off", False), ("on", True)):
+            with tempfile.TemporaryDirectory(prefix="strata-nemo-inst-") as td:
+                home_dir = Path(td)
+                folder = home_dir / "models" / F.FAMILY
+                (folder / "tokenizer").mkdir(parents=True)
+                for n in (F.MODEL_FILES["Compact"], F.VISION_FILE) + ((F.DMTP5_FILE,) if want else ()):          # the shard is on the disk only for the opt-in run: nothing is downloaded otherwise
+                    with open(folder / n, "wb") as f:
+                        f.truncate(F.FILES[n][0])
+                for n in F.TOKENIZER_NEEDED:
+                    (folder / "tokenizer" / n).write_text("{}", encoding="utf-8")
+                a = ns(models_dir=str(home_dir / "models"), model="Compact", context=65536, mtp=mtp)
+                with mock.patch.object(strata_setup, "verify_sha256"), mock.patch.object(strata_setup, "done", return_value=True),                         mock.patch.object(strata_setup, "download", side_effect=AssertionError("the DMTP5 shard must not be downloaded unless drafting is on")):
+                    self.assertEqual(self.run_install(a, nv, 64.0, home_dir), 0, mtp)
+                cfg = json.loads((home_dir / "strata-nemochonk-compact.json").read_text(encoding="utf-8"))
+                self.assertEqual("--mtp-dir" in cfg["args"], want, mtp)
+                self.assertEqual("--mtp" in cfg["args"], want, mtp)
+                self.assertEqual(F.DMTP5_CONFIG_KEY in cfg, want, mtp)
 
 
 if __name__ == "__main__":

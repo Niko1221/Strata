@@ -81,7 +81,7 @@ class ApplyChoices(unittest.TestCase):
     def test_drafting_off_takes_the_shard_out(self):
         out = R.apply_choices(BASE, S.LaunchSettings(family="nemochonk", mtp="off"))
         a = out["args"]
-        self.assertEqual(value(a, "--mtp"), "0")
+        self.assertNotIn("--mtp", a)                                   # no flag at all: the engine's own default is off
         for gone in ("--mtp-dir", "--mtp-depth"):
             self.assertNotIn(gone, a)
         self.assertNotIn(DM, a)
@@ -173,7 +173,7 @@ class AdoptAndModelFiles(unittest.TestCase):
         self.sparse(F.VISION_FILE)
         self.tokenizer()
         cfg, problems = adopt.plan(family="nemochonk", model="Compact", model_dir=self.dir, data_dir=self.dir / "data", src=self.dir, context=65536, kv=None, model_name="nemochonk-compact",
-                                   family_def={}, log=self.dir / "x.log", backend="cuda", vram_gb=24.0, ram_gb=64.0)
+                                   family_def={}, log=self.dir / "x.log", backend="cuda", vram_gb=24.0, ram_gb=64.0, drafting="on")      # drafting is opt-in (F.DEFAULT_DMTP5 is False)
         self.assertEqual(problems, [])
         self.assertEqual(cfg["exe"], "component:strata-nemochonk")
         self.assertEqual(cfg["arch"], "nemochonk")
@@ -205,7 +205,7 @@ class AdoptAndModelFiles(unittest.TestCase):
         cfg, problems = adopt.plan(family="nemochonk", model="Ultra", model_dir=self.dir, data_dir=self.dir / "data", src=self.dir, context=32768, kv=None, model_name="m", family_def={},
                                    log=self.dir / "x.log", backend=None)
         self.assertEqual(problems, [])
-        self.assertEqual(cfg["args"][cfg["args"].index("--mtp") + 1], "0")              # no shard beside it: no drafter flag
+        self.assertNotIn("--mtp", cfg["args"])                                      # nothing asked for: no drafter flag
 
 
 class CatalogRows(unittest.TestCase):

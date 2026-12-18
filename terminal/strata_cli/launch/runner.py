@@ -353,9 +353,8 @@ def apply_nemochonk_choices(cfg: dict, args: list, s: S.LaunchSettings) -> dict:
         else:
             cfg.pop("nemochonk_tier", None)
     if s.mtp == "off":                                       # DMTP5 off: the drafter's file and flags go, `--mtp 0` stays
-        for f in (flags["mtp_file"], flags["mtp_gguf"], flags["mtp_depth"]):
-            drop(f)
-        put(flags["mtp"], "0")
+        for f in (flags["mtp_file"], flags["mtp_gguf"], flags["mtp_depth"], flags["mtp"]):
+            drop(f)                                          # no --mtp flag at all: the engine's own default is off
         cfg.pop(NF.DMTP5_CONFIG_KEY, None)
     if s.vision in ("off", "no"):
         drop(flags["mmproj"])
@@ -1078,7 +1077,7 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
         model_n = cargs_n[cargs_n.index("--model") + 1] if "--model" in cargs_n[:-1] else None
         _fl = _NFIT.ENGINE_FLAGS
         mtp_file_at = next((i for i, a in enumerate(cargs_n[:-1]) if a in (_fl["mtp_file"], _fl["mtp_gguf"])), None)
-        if s.mtp in ("on", "auto") and mtp_file_at is None and model_n:
+        if s.mtp == "on" and mtp_file_at is None and model_n:                   # drafting is opt-in (nemochonk_family.DEFAULT_DMTP5 is False): only `--mtp on` brings the shard in
             shard = _NF.companion_of(model_n, _NF.DMTP5_FILE)         # the DMTP5 shard beside the pack: the engine's MTP head (`--mtp 1 --mtp-depth K --mtp-dir FILE`)
             if shard is not None:
                 for f in (_fl["mtp"], _fl["mtp_depth"]):

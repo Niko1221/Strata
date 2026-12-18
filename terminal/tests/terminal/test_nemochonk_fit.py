@@ -53,7 +53,7 @@ class Profiles(unittest.TestCase):
     def test_12_and_16_gb_cards(self):
         c12 = N.plan("Compact", [12], 64)
         self.assertLess(c12["ssd_gib"], 1.0)                              # a 12 GB card and 64 GB of RAM hold Compact but for a sliver
-        self.assertTrue(c12["dmtp5"])
+        self.assertFalse(c12["dmtp5"])                                  # drafting is opt-in (F.DEFAULT_DMTP5 is False)
         self.assertEqual(N.plan("Ultra", [16], 64)["tier"], "nvme")
         self.assertEqual(N.plan("Compact", [16], 64)["tier"], "hybrid")
 
@@ -188,7 +188,7 @@ class PrApi(unittest.TestCase):
         self.assertEqual({v for v in N.ENGINE_FLAGS.values() if v}, parsed)
         for flag in ("--tier", "--max-running", "--kv-host", "--ep", "--dmtp5", "--tokenizer", "--script-filter", "--max-context"):
             self.assertNotIn(flag, N.ENGINE_FLAGS.values())
-        out = N.launch_plan("Ultra", [card(0, 16)], 64.0, tier="C", dmtp5_path="/m/D.strata", vision_path="/m/V.strata", cpu_threads=8, vram_budget_gib=14)
+        out = N.launch_plan("Ultra", [card(0, 16)], 64.0, tier="C", dmtp5="on", dmtp5_path="/m/D.strata", vision_path="/m/V.strata", cpu_threads=8, vram_budget_gib=14)
         flags = {a for a in out["args"] if str(a).startswith("--")}
         self.assertLessEqual(flags, parsed)
         self.assertIn("--mtp-dir", flags)
@@ -197,9 +197,42 @@ class PrApi(unittest.TestCase):
         self.assertEqual(out["args"][out["args"].index("--vram-reserve-gb") + 1], "2")      # 16 GiB card, 14 GiB asked for: 2 GiB kept back
 
 
+class DraftingIsOptIn(unittest.TestCase):
+    """Release decision 2026-12-18 21:15: DMTP5 drafting is net slower on every measured device (PRO 6000 131.6 -> 109.6, 3060 27.1 -> 14.0): off unless the person opts in."""
+
+    def test_nothing_said_is_off_everywhere(self):
+        self.assertFalse(F.DEFAULT_DMTP5)
+        for cards, ram, kw in (([8], 32, {}), ([24], 64, {}), ([96], 128, {}), ([], 128, {"unified": True}), ([], 64, {})):
+            self.assertFalse(N.plan("Ultra", cards, ram, **kw)["dmtp5"], cards)
+        self.assertFalse(N.dmtp5_wanted(None, 96.0))
+        self.assertFalse(N.dmtp5_wanted("auto", 96.0))             #  is nothing said
+
+    def test_no_mtp_flag_and_no_shard_without_the_opt_in(self):
+        out = N.launch_plan("Ultra", [card(0, 24)], 64.0, dmtp5_path="/m/D.strata", vision_path="/m/V.strata")       # the shard is there, drafting is not asked for
+        for flag in ("--mtp", "--mtp-depth", "--mtp-dir", "--mtp-gguf"):
+            self.assertNotIn(flag, out["args"])
+        self.assertFalse(out["dmtp5"])
+        self.assertFalse(out["dmtp5_planned"])
+        self.assertEqual(F.files_of("Ultra"), [F.MODEL_FILES["Ultra"], F.VISION_FILE])
+
+    def test_the_memory_plan_counts_the_shard_only_when_on(self):
+        off = N.plan("Ultra", [24], 64)
+        on = N.plan("Ultra", [24], 64, dmtp5="on")
+        self.assertTrue(on["dmtp5"])
+        self.assertGreater(off["experts_vram_gib"], on["experts_vram_gib"])          # the drafter's 300 MiB and its KV layer take the experts' room only when it is on
+        self.assertAlmostEqual(N.fixed_gib(1, True) - N.fixed_gib(1, False), 300 / 1024, places=3)
+
+    def test_opting_in_writes_the_flags(self):
+        out = N.launch_plan("Ultra", [card(0, 24)], 64.0, dmtp5="on", dmtp5_path="/m/D.strata")
+        a = out["args"]
+        self.assertEqual((a[a.index("--mtp") + 1], a[a.index("--mtp-depth") + 1], a[a.index("--mtp-dir") + 1]), ("1", "2", "/m/D.strata"))
+        self.assertTrue(out["dmtp5"])
+        self.assertEqual(N.plan("Ultra", [8], 32, dmtp5="on")["dmtp5"], True)         # a person who asks gets it even on a small card
+
+
 class LaunchPlan(unittest.TestCase):
     def test_a_start_on_a_24gb_card(self):
-        out = N.launch_plan("Ultra", [card(0, 24)], 64.0, dmtp5_path="/m/D.strata", vision_path="/m/V.strata")
+        out = N.launch_plan("Ultra", [card(0, 24)], 64.0, dmtp5="on", dmtp5_path="/m/D.strata", vision_path="/m/V.strata")
         a = out["args"]
         self.assertEqual(a[a.index("--ctx") + 1], str(F.DEFAULT_CONTEXT))
         self.assertEqual(a[a.index("--mtp") + 1], "1")
@@ -211,7 +244,7 @@ class LaunchPlan(unittest.TestCase):
         self.assertTrue(out["dmtp5"])
 
     def test_q8_kv_and_a_96gb_card(self):
-        out = N.launch_plan("Compact", [card(0, 96)], 128.0, kv="q8_0", dmtp5_path="/m/D.strata")
+        out = N.launch_plan("Compact", [card(0, 96)], 128.0, kv="q8_0", dmtp5="on", dmtp5_path="/m/D.strata")
         a = out["args"]
         self.assertEqual(a[a.index("--kv") + 1], "q8_0")
         self.assertNotIn("--elastic", a)                                # everything fits: no borrowing
