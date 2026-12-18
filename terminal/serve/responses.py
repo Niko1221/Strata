@@ -31,7 +31,7 @@ import re
 import time
 import uuid
 
-from serve.frontend import Event, _late_system_to_user, _name_tool_results, _parts_of, cut_arguments, declared_parameters, effort_kwargs
+from serve.frontend import Event, _late_system_to_user, _name_tool_results, _parts_of, cut_arguments, declared_parameters, effort_kwargs, generated_order
 
 ENCRYPTED_PREFIX = "strata.r1:"                   # our own reasoning replay strings; others' are ignored
 HOSTED_TOOLS = ("web_search", "web_search_preview", "file_search", "computer_use_preview", "computer_use",
@@ -350,7 +350,7 @@ def _order_tool_results(messages):
     for m in messages:
         m.pop("_call_id", None)
         for c in m.get("tool_calls") or []:
-            c.pop("_call_id", None)
+            generated_order(c, c.pop("_call_id", None))           # #8394: while the ids are still here
 
 
 def _declare(tool, param, tools, names, namespace=None, ns_description=""):
