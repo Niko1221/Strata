@@ -54,13 +54,13 @@ def render_v15_prompt(
     parts: list[str] = ["<s>"]
 
     sys_chunks: list[str] = []
-    if tools:
-        sys_chunks.append("[AVAILABLE_TOOLS]" + json.dumps(tools, ensure_ascii=False) + "[/AVAILABLE_TOOLS]")
     for m in messages:
         if m.get("role") in ("system", "developer") and m.get("content"):
             sys_chunks.append(str(m["content"]))
     if sys_chunks:
         parts.append("[SYSTEM_PROMPT]" + "\n\n".join(sys_chunks) + "[/SYSTEM_PROMPT]")
+    if tools:
+        parts.append("[AVAILABLE_TOOLS]" + json.dumps(tools, ensure_ascii=False, separators=(",", ":")) + "[/AVAILABLE_TOOLS]")
 
     if reasoning_effort and reasoning_effort != "none":
         eff = "max" if reasoning_effort == "xhigh" else reasoning_effort

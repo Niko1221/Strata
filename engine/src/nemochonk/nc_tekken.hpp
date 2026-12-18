@@ -603,23 +603,17 @@ struct TekkenTokenizer {
                 sys_combined += m.content;
             }
         }
-        if (!tools_json.empty() || !sys_combined.empty()) {
+        if (!sys_combined.empty()) {
             ids.push_back(ID_SYS);
-            if (!tools_json.empty()) {
-                ids.push_back(ID_AVAIL_TOOLS);
-                auto tids = encode_plain(tools_json);
-                ids.insert(ids.end(), tids.begin(), tids.end());
-                ids.push_back(ID_AVAIL_TOOLS_END);
-                if (!sys_combined.empty()) {
-                    auto sep = encode_plain("\n\n");
-                    ids.insert(ids.end(), sep.begin(), sep.end());
-                }
-            }
-            if (!sys_combined.empty()) {
-                auto sids = encode_plain(sys_combined);
-                ids.insert(ids.end(), sids.begin(), sids.end());
-            }
+            auto sids = encode_plain(sys_combined);
+            ids.insert(ids.end(), sids.begin(), sids.end());
             ids.push_back(ID_SYS_END);
+        }
+        if (!tools_json.empty()) {
+            ids.push_back(ID_AVAIL_TOOLS);
+            auto tids = encode_plain(tools_json);
+            ids.insert(ids.end(), tids.begin(), tids.end());
+            ids.push_back(ID_AVAIL_TOOLS_END);
         }
         if (!reasoning_effort.empty() && reasoning_effort != "none") {
             std::string eff = (reasoning_effort == "xhigh") ? "max" : reasoning_effort;
