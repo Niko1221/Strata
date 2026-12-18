@@ -1,7 +1,7 @@
 {
   "_about": "Hakua 0.12.7 unsigned Windows x64 manual release. Upstream and historical records are independent.",
-  "tag": "v0.12.7",
-  "product_version": "0.12.7",
+  "tag": "v0.13.0",
+  "product_version": "0.13.0",
   "control_version": "0.8.2",
   "engine_version": "0.11.15",
   "planned_families": [
@@ -10,11 +10,11 @@
   "distribution": "unsigned-manual",
   "windows_qualified": true,
   "installer_names": [
-    "Strata-0.12.7-windows-x64-setup.exe"
+    "Strata-0.13.0-windows-x64-setup.exe"
   ],
   "assets": [
-    "Strata-0.12.7-windows-x64-setup.exe",
-    "Strata-0.12.7-windows-x64-portable.zip",
+    "Strata-0.13.0-windows-x64-setup.exe",
+    "Strata-0.13.0-windows-x64-portable.zip",
     "SHA256SUMS"
   ],
   "upstream": {
@@ -527,7 +527,7 @@
       ]
     }
   ],
-  "terminal_version": "0.12.7",
+  "terminal_version": "0.13.0",
   "engine_source_version": "0.1.82",
   "status": "unreleased"
 }
