@@ -6,9 +6,9 @@ ran on 3x V100-PCIE-16GB (GPUs 1-3, 48 GiB total), CUDA 12.6, engine 0.1.73.
 
 ## 0. One engine (release 0.2.32; AMD release 0.2.34)
 
-Owner decisions 2026-12-14 (NVIDIA, Intel Arc, Mac) and 2026-12-16 (AMD): every Qwen4-35B-A3B case runs on the main `strata` engine, and `strata-q4-lite` is in no package.
+For Strata-managed Qwen4-35B-A3B launches, use the main `strata` engine (owner decisions of 2026-12-14 for NVIDIA, Intel Arc and Mac, and 2026-12-16 for AMD).
 
-For a manual Qwen4 GGUF launch using the 0.2.33 CUDA archives, use `strata` from the `strata-q4-lite` component archive. Run `strata --geometry` on that executable and check for `q4_lite`. The generic `strata-engine` CUDA 13 archive in that release contains a `strata` executable compiled for `flash_next`.
+For a hand-prepared Qwen4 GGUF pack, use `strata` from the `strata-q4-lite` component archive in the 0.2.33 or 0.2.34 CUDA release. Run `strata --geometry` on that executable and check for `q4_lite`. The generic `strata-engine` CUDA 13 archives use `flash_next` geometry and can reject the same pack with `expert geometry is not whole blocks`.
 
 | Backend | Compact / Balanced / Ultra (`.strata`) | UD and GSQ-RCO GGUF builds |
 |---|---|---|
