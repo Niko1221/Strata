@@ -517,7 +517,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     {
         size_t fb0 = 0, tb0 = 0;
         cudaMemGetInfo(&fb0, &tb0);
-        if (!arch_ready) { ncx::detect_arch(0, arch); acfg = ncx::arch_table(arch.cls); ncx::arch_apply_env(acfg); ncx::set_expert_shapes(acfg.w1_rows_per_warp, acfg.w2_passes); ncx::arch_print(arch, acfg); arch_ready = true; }
+        if (!arch_ready) { ncx::detect_arch(0, arch); acfg = ncx::arch_table(arch.cls); ncx::arch_apply_env(acfg); ncx::set_expert_shapes(acfg.w1_rows_per_warp, acfg.w2_passes); ncx::g_expert_i8 = acfg.expert_i8; ncx::arch_print(arch, acfg); arch_ready = true; }
         Plan p = plan(tb0 / 1073741824.0, vram_cap_gib);
         plan_total_gib = p.total;
         std::fprintf(stderr, "[ncx] PLAN: context %.2f + trunk %.2f + state %.2f + scratch %.2f + experts %.2f (%s%s) = %.2f GiB of budget %.2f GiB\n", p.ctx_gib, p.trunk,
@@ -681,6 +681,8 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     xs.h = dalloc<float>(T * TOPK * IDIM);
     xs.a = dalloc<float>(T * TOPK * IDIM);
     xs.y = dalloc<float>(T * TOPK * LAT);
+    xs.aq = dalloc<int8_t>((size_t)T * TOPK * 8192);
+    xs.as = dalloc<float>((size_t)T * TOPK * 32);
     d_final_h = dalloc<bf16>(T * H);
     logit_rows = want_golden ? std::min(Tmax, 128) : 8;
     d_logits = dalloc<float>((size_t)logit_rows * VOCAB);
@@ -1323,7 +1325,29 @@ int main(int argc, char** argv) {
     }
     if (cmd == "kbench") {
         // kbench: time launch_expert_pairs for T tokens x 10 experts of one codec pair class (all layers' slabs are resident in FULL mode)
-        if (!e.tier.full) { std::fprintf(stderr, "kbench needs full mode\n"); return 1; }
+        if (!e.tier.full) {
+            // POOL mode (cards under the pack size): upload the 512 slabs of MoE slot 3 into a private buffer and point d_exp at them
+            std::vector<ncx::ExpDesc> t3((size_t)NEXP);
+            size_t tot = 0;
+            std::vector<size_t> offs((size_t)NEXP);
+            for (int ex = 0; ex < NEXP; ++ex) { offs[(size_t)ex] = tot; tot += (e.pack.expert(3, ex).bytes + 255) & ~(size_t)255; }
+            uint8_t* dbuf = nullptr;
+            CK(cudaMalloc(&dbuf, tot));
+            std::vector<uint8_t> hb;
+            for (int ex = 0; ex < NEXP; ++ex) {
+                const ncx::Expert& x = e.pack.expert(3, ex);
+                hb.resize(x.bytes);
+                if (!e.pack.pread_all(hb.data(), x.off, x.bytes)) { std::fprintf(stderr, "kbench: read failed\n"); return 1; }
+                CK(cudaMemcpy(dbuf + offs[(size_t)ex], hb.data(), x.bytes, cudaMemcpyHostToDevice));
+                t3[(size_t)ex] = e.h_tab_meta[(size_t)(3 * NEXP + ex)];
+                t3[(size_t)ex].base = dbuf + offs[(size_t)ex];
+            }
+            ncx::ExpDesc* dt = nullptr;
+            CK(cudaMalloc(&dt, t3.size() * sizeof(ncx::ExpDesc)));
+            CK(cudaMemcpy(dt, t3.data(), t3.size() * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
+            e.d_exp = dt - 3 * NEXP;  // kbench indexes slot 3 only
+            std::fprintf(stderr, "[kbench] pool mode: layer-3 slabs (%.2f GiB) uploaded privately\n", tot / 1073741824.0);
+        }
         const int Tk = std::max(1, gen ? gen : 1);
         struct Cls { int c1, c2; const char* name; };
         const Cls classes[] = {{7, 7, "E8P/E8P"}, {7, 3, "E8P/S3"}, {3, 3, "S3/S3"}, {3, 9, "S3/MX"}, {9, 9, "MX/MX"}, {-1, -1, "mixed"}};
@@ -1341,6 +1365,29 @@ int main(int argc, char** argv) {
             std::vector<bf16> z((size_t)Tk * LAT);
             for (size_t i = 0; i < z.size(); ++i) { uint16_t b = f2bf(0.5f * std::sin(0.37f * (float)i)); std::memcpy(&z[i], &b, 2); }
             CK(cudaMemcpy(e.d_latent, z.data(), z.size() * 2, cudaMemcpyHostToDevice));
+            {   // int8 expert path vs the float path: relative L2 of the per-pair outputs
+                const int saved = ncx::g_expert_i8;
+                std::vector<float> ya((size_t)ids.size() * 768), yb((size_t)ids.size() * 768);
+                ncx::launch_expert_prep(e.d_latent, Tk, e.xs, e.st);
+                ncx::g_expert_i8 = 0;
+                ncx::launch_expert_pairs(e.d_exp + 3 * NEXP, e.d_topk_ids, nullptr, (int)ids.size(), TOPK, CLAMP, e.d_e8p, e.xs, e.st);
+                CK(cudaStreamSynchronize(e.st));
+                CK(cudaMemcpy(ya.data(), e.xs.y, ya.size() * 4, cudaMemcpyDeviceToHost));
+                ncx::g_expert_i8 = saved > 0 ? saved : 1;
+                ncx::launch_expert_pairs(e.d_exp + 3 * NEXP, e.d_topk_ids, nullptr, (int)ids.size(), TOPK, CLAMP, e.d_e8p, e.xs, e.st);
+                CK(cudaStreamSynchronize(e.st));
+                CK(cudaMemcpy(yb.data(), e.xs.y, yb.size() * 4, cudaMemcpyDeviceToHost));
+                ncx::g_expert_i8 = saved;
+                double worst = 0, mean = 0;
+                for (size_t pi = 0; pi < ids.size(); ++pi) {
+                    double nd = 0, nr = 0;
+                    for (int j = 0; j < 768; ++j) { const double a = ya[pi * 768 + j], b = yb[pi * 768 + j]; nd += (a - b) * (a - b); nr += a * a; }
+                    const double r = std::sqrt(nd / std::max(1e-30, nr));
+                    worst = std::max(worst, r);
+                    mean += r / (double)ids.size();
+                }
+                std::printf("      int8 path vs float path: per-pair relL2 mean %.4f worst %.4f\n", mean, worst);
+            }
             uint64_t bytes = 0;
             for (int v : ids) bytes += e.pack.expert(3, v).bytes;
             cudaEvent_t a, b;

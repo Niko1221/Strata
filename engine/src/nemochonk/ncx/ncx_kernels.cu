@@ -253,7 +253,10 @@ __global__ void k_expert_combine(const float* __restrict__ y, const float* __res
     }
 }
 
+#include "ncx_sm86_experts.cuh"
+
 void (*g_probe)(const char*) = nullptr;
+int g_expert_i8 = 0;
 int g_expert_mode = 0;  // kbench only: 1 = w1 kernel only, 2 = w2 kernel only
 int g_w1r = 4, g_w2p = 4;  // launch shapes from the arch table (ncx_arch.hpp)
 void set_expert_shapes(int w1r, int w2p) { g_w1r = w1r; g_w2p = w2p; }
@@ -265,6 +268,11 @@ void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pair
                          const uint8_t* e8p, ExpertScratch& sc, cudaStream_t st) {
     if (np <= 0) return;
     if (g_probe) g_probe("x_prep");
+    if (g_expert_i8 && sc.aq && sc.as) {
+        sm86q::launch_pairs_q(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, st, g_expert_mode, g_expert_i8);
+        if (g_probe) g_probe("x_w2");
+        return;
+    }
     if (g_expert_mode != 2) {
         const dim3 g1(4096 / (8 * g_w1r), np);
         switch (g_w1r) {

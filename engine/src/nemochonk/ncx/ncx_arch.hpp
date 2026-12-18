@@ -66,6 +66,8 @@ struct ArchConfig {
     bool drafting_default_on = false;  // DMTP-5 is off by default until it measures faster than plain decode on this class
     float dcut = 0.22f;
     int max_draft_slots = 4;
+    // --- expert kernels, int8 dp4a path (ncx_sm86_experts.cuh): activation quantised per 128-block, weights decoded to packed int8 ---
+    int expert_i8 = 0;          // 0 float kernels, 1 int8 activations, 2 16-bit activations (two int8 planes)
     // --- misc ---
     int default_tmax = 512;     // prefill chunk (tokens) when --tmax is not given
     bool measured = false;      // true only for entries measured on a card of this class
@@ -144,6 +146,7 @@ inline void arch_apply_env(ArchConfig& k) {
     if (const char* v = std::getenv("NCX_DRAFT")) k.drafting_default_on = std::atoi(v) != 0;
     if (const char* v = std::getenv("NCX_DCUT")) k.dcut = (float)std::atof(v);
     k.default_tmax = env_int("NCX_TMAX", k.default_tmax);
+    k.expert_i8 = env_int("NCX_EXP_I8", k.expert_i8);
     if (k.w1_rows_per_warp != 1 && k.w1_rows_per_warp != 2 && k.w1_rows_per_warp != 4) k.w1_rows_per_warp = 4;
     if (k.w2_passes != 1 && k.w2_passes != 2 && k.w2_passes != 4) k.w2_passes = 4;
 }

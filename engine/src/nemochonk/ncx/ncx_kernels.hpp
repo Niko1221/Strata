@@ -20,6 +20,8 @@ struct ExpertScratch {
     float* a = nullptr;   // [P,4096] (unused since the activation is fused into the w2 kernel)
     const __nv_bfloat16* z = nullptr;  // latent input of the current call
     float* y = nullptr;   // [P,768]
+    int8_t* aq = nullptr; // [P,4096] int8 activation of the second matrix (int8 expert path, ncx_sm86_experts.cuh)
+    float* as = nullptr;  // [P,32] its per-128 scales
 };
 
 void launch_decode_bf16(int code, const uint8_t* src, int rows, int cols, bool fwht, const uint8_t* e8p,
@@ -29,6 +31,7 @@ void launch_decode_f32(int code, const uint8_t* src, int rows, int cols, bool fw
 void launch_gather_embed(const __nv_bfloat16* table, const int* d_ids, int T, int H, __nv_bfloat16* out, cudaStream_t st);
 extern void (*g_probe)(const char*);
 extern int g_expert_mode;
+extern int g_expert_i8;  // 1 = int8 (dp4a) expert kernels of the Ampere class (needs ExpertScratch::aq / as)
 void set_expert_shapes(int w1r, int w2p);
 void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaStream_t st);
 void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale,
