@@ -15,7 +15,7 @@
     "required_duration_s": 91.3,
     "optional_duration_s": null,
     "optional_concurrency": false,
-    "command": "strata bench run --url http://127.0.0.1:8080 --track custom --track-notes Strata 0.2.29 source tree (local/0.2.29, commit 671bff7c + local parser patches), control build 0.1.77; q4_lite engine 0.1.83 (0.1.83-linux-x86_64-cuda-cuda13); Qwen4-35B-A3B GSQ-RCO-IQ3_XXS installed by Strata setup + PLE UD-Q6_K_XL; kv int8, kv-resident 32768, MTP spec 3 spec-min-p 0.5, prefill 4096, vram-reserve 512, 131072 ctx, vision on --out <strata>/bench-results/2026-12-18-standard-gsq-rco-0.1.83"
+    "command": "strata bench run --url http://127.0.0.1:8080 --track custom --track-notes Strata 0.2.29 source tree (local/0.2.29, commit 671bff7c + local parser patches), control build 0.1.77; q4_lite engine 0.1.83 (0.1.83-linux-x86_64-cuda-cuda13); Qwen4-35B-A3B GSQ-RCO-IQ3_XXS installed by Strata setup + PLE Q8_0 table (UD-Q6_K_XL shard 2); kv int8, kv-resident 32768, MTP spec 3 spec-min-p 0.5, prefill 4096, vram-reserve 512, 131072 ctx, vision on --out <strata>/bench-results/2026-12-18-standard-gsq-rco-0.1.83"
   },
   "hardware": {
     "gpus": [
@@ -77,7 +77,7 @@
   },
   "configuration": {
     "track": "custom",
-    "track_notes": "Strata 0.2.29 source tree (local/0.2.29, commit 671bff7c + local parser patches), control build 0.1.77; q4_lite engine 0.1.83 (0.1.83-linux-x86_64-cuda-cuda13); Qwen4-35B-A3B GSQ-RCO-IQ3_XXS installed by Strata setup + PLE UD-Q6_K_XL; kv int8, kv-resident 32768, MTP spec 3 spec-min-p 0.5, prefill 4096, vram-reserve 512, 131072 ctx, vision on",
+    "track_notes": "Strata 0.2.29 source tree (local/0.2.29, commit 671bff7c + local parser patches), control build 0.1.77; q4_lite engine 0.1.83 (0.1.83-linux-x86_64-cuda-cuda13); Qwen4-35B-A3B GSQ-RCO-IQ3_XXS installed by Strata setup + PLE Q8_0 table (UD-Q6_K_XL shard 2); kv int8, kv-resident 32768, MTP spec 3 spec-min-p 0.5, prefill 4096, vram-reserve 512, 131072 ctx, vision on",
     "context_tokens": 131072,
     "server_capacity": 1,
     "kv_cache": null,

@@ -25,7 +25,7 @@ This run is not a complete standard result:
 
 - Model: qwen4-35b-a3b-gsq-rco-iq3_xxs; quantization IQ3_XXS; revision not measured; source revision not measured
 - Files: `trunk40-GSQ-RCO-IQ3_XXS.gguf` `9d64929a3823271c...`
-- Track: **custom** (Strata 0.2.29 source tree (local/0.2.29, commit 671bff7c + local parser patches), control build 0.1.77; q4_lite engine 0.1.83 (0.1.83-linux-x86_64-cuda-cuda13); Qwen4-35B-A3B GSQ-RCO-IQ3_XXS installed by Strata setup + PLE UD-Q6_K_XL; kv int8, kv-resident 32768, MTP spec 3 spec-min-p 0.5, prefill 4096, vram-reserve 512, 131072 ctx, vision on)
+- Track: **custom** (Strata 0.2.29 source tree (local/0.2.29, commit 671bff7c + local parser patches), control build 0.1.77; q4_lite engine 0.1.83 (0.1.83-linux-x86_64-cuda-cuda13); Qwen4-35B-A3B GSQ-RCO-IQ3_XXS installed by Strata setup + PLE Q8_0 table (UD-Q6_K_XL shard 2); kv int8, kv-resident 32768, MTP spec 3 spec-min-p 0.5, prefill 4096, vram-reserve 512, 131072 ctx, vision on)
 - Context 131072 tokens; server capacity 1 slot(s)
 - Sampling: temperature 1.0, top_p 0.95, top_k 20, min_p 0.0, presence_penalty 0.0, repetition_penalty 1.0, reasoning_effort xhigh; thinking on, preserved
 - Engine options: `config.json`; chat template: `provenance/chat_template.jinja`
