@@ -398,7 +398,7 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         if loop == "on" and qwen4_family.loop_ready(build, backend) and loop_path is None and notes is not None:
             notes.append(f"No {qwen4_family.LOOP_FILE} beside the model: it starts without Loop. `strata launch --loop on` downloads it for a model Strata installed.")
         args = qwen4_family.engine_args(native, ple=ple_path, vision=vision_path, ctx=context, kv=kv, backend=backend)             # the sidecar and the Loop file are config keys (serve makes their flags at the start)
-        cfg = {"exe": qwen4_family.q4lite_exe_reference(), "args": args, "cwd": str(src), "tokenizer": str(tokenizer),          # the file is a .strata tier: the config is written in the q4-lite shape on every backend, and on NVIDIA / Intel the move to the main engine converts it right after (runner.adopt_prepared_files; one engine, owner 2026-12-14)
+        cfg = {"exe": qwen4_family.q4lite_exe_reference(), "args": args, "cwd": str(src), "tokenizer": str(tokenizer),          # the file is a .strata tier: the config is written in the q4-lite shape on every backend, and on NVIDIA / AMD / Intel the move to the main engine converts it right after (runner.move_adopted_tier; one engine, owner 2026-12-14, AMD 2026-12-16)
                "model_name": model_name, "arch": qwen4_family.ARCH, "log": str(log), "lib_dirs": [], "port": 8080,
                "drafting": "off", **qwen4_family.effort_keys(qwen4_family.DEFAULT_EFFORT)}
         mtp_path = qwen4_family.find_mtp(native, places) if qwen4_family.mtp_ready(build) else None      # (a .strata build: the engine takes no MTP yet, so no key)

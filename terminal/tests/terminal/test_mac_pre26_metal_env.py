@@ -213,8 +213,14 @@ class EngineReading(unittest.TestCase):
         window = self.read("src/engine/window.cpp")
         chain = self.read("src/engine/prompt_chain.inc")
         # (1) the prompt chain: Window::prompt -> pc_setup, called only from prompt_run_rows behind `!windows`
-        self.assertEqual(len(re.findall(r"\bpc_setup\(", chain + window)), 3)   # declaration, definition, the one call in Window::prompt
+        # declaration, definition, the call in Window::prompt, and (0.2.34) the call in Window::prompt_multi: the multi-prompt read that
+        # prefill.cpp's Prefill::run_multi reaches only under STRATA_KQP_METAL (checked below)
+        self.assertEqual(len(re.findall(r"\bpc_setup\(", chain + window)), 4)
         self.assertIn("if (!pc_setup(", chain)
+        self.assertIn("bool Window::prompt_multi(", chain)
+        prefill = (self.metal.parent / "src" / "prefill" / "prefill.cpp").read_text(encoding="utf-8", errors="replace")
+        multi = prefill[prefill.index("bool Prefill::run_multi("):]
+        self.assertLess(multi.index("if (strata::core::kqp_metal_enabled()) {"), multi.index("strata::metal_engine::prompt_run_multi("))
         self.assertEqual(len(re.findall(r"[>.]prompt\(", window)), 1)
         self.assertIn("if (!windows && !g_window->streaming() && n >= min_rows) return g_window->prompt(", window)
         self.assertIn('std::string(std::getenv("STRATA_METAL_PROMPT")) == "window"', window)
@@ -225,7 +231,10 @@ class EngineReading(unittest.TestCase):
         # (3) the layout probe: both versions read COOP_K4 first; m5_layout() has the two decode-tile callers only
         self.assertIn('if (const char* e = std::getenv("COOP_K4")) return std::atoi(e) != 0;', chain)
         self.assertIn('if (const char* e = std::getenv("COOP_K4")) return std::atoi(e) != 0;', (self.metal / "tests" / "coop_probe.h").read_text(encoding="utf-8"))
-        self.assertEqual(len(re.findall(r"\bm5_layout\(\)", window)), 3)   # the definition and the two decode callers
+        # the definition and the decode-tile callers: the two of 0.2.33 and (0.2.34) the same tile choice in the STRATA_KQP_METAL batch path
+        self.assertEqual(len(re.findall(r"\bm5_layout\(\)", window)), 4)
+        i = [m.start() for m in re.finditer(r"\bm5_layout\(\)", window)][-1]
+        self.assertIn("kqp_metal_on_", window[max(0, i - 12000):i])
         self.assertEqual(len(re.findall(r"[^:\w]coop_k4\(", chain + window)), 3)   # b.k4 in pc_setup, the declaration, m5_layout
         # (4) the .strata experts of a chunk on the matrix units (q4m_mm.metal, an MPP kernel): its library is compiled in pc_setup only, inside the
         # b.k4 block (the M5 layout needs macOS 26), and nowhere else; the other .strata chunk kernels (q4m_unrot_f16) are in a library without MPP
