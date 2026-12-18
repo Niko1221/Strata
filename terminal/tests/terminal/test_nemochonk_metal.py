@@ -68,6 +68,26 @@ class Plan(unittest.TestCase):
         self.assertTrue(F.backend_shipped("metal", "darwin", "arm64", {F.BACKENDS_ENV: "all"}))
 
 
+class Adopt(unittest.TestCase):
+    def test_adopting_files_on_a_mac_writes_model_and_context_only(self):
+        from strata_cli.launch import adopt
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            for n in (F.MODEL_FILES["Compact"], F.DMTP5_FILE, F.VISION_FILE):
+                with open(d / n, "wb") as f:
+                    f.truncate(F.FILES[n][0])
+            (d / "tokenizer").mkdir()
+            for n in F.TOKENIZER_NEEDED:
+                (d / "tokenizer" / n).write_text("{}", encoding="utf-8")
+            cfg, problems = adopt.plan(family="nemochonk", model="Compact", model_dir=d, data_dir=d / "data", src=d, context=65536, kv=None, model_name="nemochonk-compact", family_def={},
+                                       log=d / "x.log", backend="metal", vram_gb=0.0, ram_gb=64.0, drafting="on")
+            self.assertEqual(problems, [])
+            self.assertEqual(cfg["args"], ["--model", str(d / F.MODEL_FILES["Compact"]), "--ctx", "65536"])
+            self.assertEqual(cfg["backend"], "metal")
+            for key in (F.VISION_CONFIG_KEY, F.DMTP5_CONFIG_KEY, F.VISION_DEVICE_KEY, F.VISION_RAM_KEY):
+                self.assertNotIn(key, cfg)
+
+
 class Launcher(unittest.TestCase):
     CFG = {"exe": "component:strata-nemochonk", "arch": "nemochonk", "backend": "metal", "model_name": "nemochonk-compact",
            "args": ["--model", "/Users/x/NemoChonk-Nano-95B-A7B-Compact.strata", "--ctx", "131072"]}

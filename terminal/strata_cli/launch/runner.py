@@ -4286,6 +4286,11 @@ class Runner:
             return self.intel_qwen4_plan_line() or "Drafting: MTP sidecar (on; --mtp off turns it off)"
         if self.is_ling32():
             return "Drafting: MTP sidecar (on; --mtp off turns it off)"
+        if self.is_nemochonk():                              # drafting (the DMTP5 shard) is opt-in: net slower on every measured device (nemochonk_family.DEFAULT_DMTP5 is False)
+            from strata_control import nemochonk_family
+            if self.nemochonk_on_mac():
+                return "Drafting: off (" + nemochonk_family.METAL_NO_DRAFTING_WORDS + ")"
+            return "Drafting: DMTP5 (on; downloads a 1 GiB file)" if self.s.mtp == "on" else "Drafting: off (--mtp on turns it on)"
         if S.is_hy4_gguf(self.s):
             if self.s.dfly_model:
                 return f"Drafting: DFly ({self.s.draft_tokens} tokens per window)"

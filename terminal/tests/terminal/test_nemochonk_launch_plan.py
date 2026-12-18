@@ -144,6 +144,14 @@ class Vision(unittest.TestCase):
         self.assertEqual(runner_for("nemochonk", vision="off").vision_word(), "no")
 
 
+class PlanLine(unittest.TestCase):
+    def test_drafting_line_is_off_unless_asked_for(self):
+        self.assertEqual(runner_for("nemochonk").drafting_plan_line(), "Drafting: off (--mtp on turns it on)")
+        self.assertTrue(runner_for("nemochonk", mtp="on").drafting_plan_line().startswith("Drafting: DMTP5 (on"))
+        with mock.patch.object(R.Runner, "nemochonk_on_mac", return_value=True):
+            self.assertIn("not on the Mac yet", runner_for("nemochonk").drafting_plan_line())
+
+
 class Derive(unittest.TestCase):
     def test_effort_and_config_keys(self):
         cfg = derive(effort="xhigh")

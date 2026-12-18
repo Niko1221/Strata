@@ -315,10 +315,13 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         dm = nemochonk_family.companion_of(native, nemochonk_family.DMTP5_FILE) or nemochonk_family.companion_of(Path(data_dir) / "models" / nemochonk_family.FAMILY / "x", nemochonk_family.DMTP5_FILE)
         vis = nemochonk_family.companion_of(native, nemochonk_family.VISION_FILE) or nemochonk_family.companion_of(Path(data_dir) / "models" / nemochonk_family.FAMILY / "x", nemochonk_family.VISION_FILE)
         gpus = [{"index": 0, "vram_gb": float(vram_gb or 0.0)}] if vram_gb else []
-        pl = nemochonk_fit.launch_plan(build, gpus, float(ram_gb or 64.0), ctx=context, kv=kv if kv in nemochonk_family.KV_FORMATS else nemochonk_family.DEFAULT_KV, vision=vis is not None,
+        mac = str(backend or "").lower() == "metal"                           # the frozen Metal engine: --model PACK --ctx N, no pictures, no drafting
+        pl = nemochonk_fit.launch_plan(build, gpus, float(ram_gb or 64.0), backend="metal" if mac else "cuda", ctx=context, kv=kv if kv in nemochonk_family.KV_FORMATS else nemochonk_family.DEFAULT_KV, vision=vis is not None,
                                        dmtp5=("on" if str(drafting or "").strip().lower() in ("on", "mtp") else "off"), dmtp5_path=dm, vision_path=vis)
         cfg = {"exe": f"component:{nemochonk_family.COMPONENT}", "args": ["--model", str(native), *pl["args"]], "cwd": str(src), "tokenizer": str(tokenizer),
                "model_name": model_name, "arch": nemochonk_family.ARCH, "log": str(log), "lib_dirs": [], "port": 8080, "drafting": "off", "family": nemochonk_family.FAMILY}
+        if mac:
+            dm = vis = None
         if dm is not None and pl["dmtp5"]:
             cfg[nemochonk_family.DMTP5_CONFIG_KEY] = str(dm)
         if vis is not None:
