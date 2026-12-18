@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 from strata_cli.cli import main
+from strata_control import gguf_preflight
 
 
 def gguf_fixture(*, architecture="qwen4exp", tokenizer=True, expert_type=42,
@@ -273,7 +274,7 @@ class ModelInventoryTests(unittest.TestCase):
         key = b"tokenizer.ggml.tokens"
         candidate.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 1, 1) +
                               struct.pack("<Q", len(key)) + key +
-                              struct.pack("<IIQ", 9, 8, 500_001))
+                              struct.pack("<IIQ", 9, 8, gguf_preflight.MAX_ARRAY_ITEMS + 1))
         output = io.StringIO()
         with redirect_stdout(output):
             code = main(["models", "import", str(candidate), "--plan", "--output", "json"])
