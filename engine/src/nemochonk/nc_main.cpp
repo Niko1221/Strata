@@ -207,9 +207,9 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
     const auto& cfg = eng.config();
     const auto& pl  = eng.placement();
     std::printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=%d blocks=%d vocab=%d chunk=%d vram_experts=%d/%d mtp=%d\n",
-                pl.num_gpus, cfg.num_blocks(), cfg.vocab_size, opts.max_chunk,
+                pl.num_gpus, cfg.num_blocks(), cfg.vocab_size, eng.max_chunk(),
                 pl.total_vram_experts, pl.total_moe_experts, (int)pl.mtp_loaded);
-    std::printf("READY %d stop\n", opts.max_ctx);
+    std::printf("READY %d stop\n", eng.max_ctx());
     std::fflush(stdout);
 
     struct ServeCmd {
@@ -363,12 +363,19 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 std::fflush(stdout);
                 continue;
             }
+            if (reused > 0) {
+                std::printf("RESUME %d\n", reused);
+                std::fflush(stdout);
+            }
 
             std::mt19937_64 rng(seed);
             std::vector<float> logits;
             int next_id = 0;
             const int delta = (int)ids.size() - reused;
-            const int step_chunk = std::max(1, opts.max_chunk);
+            const int step_chunk = std::max(1, eng.max_chunk());
+            const int split_pos = nc_prefix_split_pos(
+                ids.data(), (int)ids.size(), reused,
+                TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST_END);
             bool prefill_err = false;
             bool stopped_prefill = false;
 
@@ -380,7 +387,10 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     stopped_prefill = true;
                     break;
                 }
-                const int chunk = std::min(delta - off, step_chunk);
+                int chunk = std::min(delta - off, step_chunk);
+                if (split_pos > reused + off && reused + off + chunk > split_pos) {
+                    chunk = split_pos - (reused + off);
+                }
                 const bool is_last = (off + chunk == delta);
                 const bool want_logits = is_last && (max_new > 0) && (temp > 0.0f);
                 int* greedy_ptr = (is_last && max_new > 0) ? &next_id : nullptr;
@@ -392,6 +402,9 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     break;
                 }
                 off += chunk;
+                if (split_pos > 0 && reused + off == split_pos && eng.cur_pos() >= 16) {
+                    eng.save_prefix_checkpoint();
+                }
                 const double cur_pp_ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - t0).count();
                 const double pp_tps = (cur_pp_ms > 1e-6) ? ((double)off * 1000.0 / cur_pp_ms) : 0.0;

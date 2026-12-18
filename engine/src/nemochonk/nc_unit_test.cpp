@@ -2820,6 +2820,29 @@ static bool test_gdp_warp_fast_paths() {
     return ok;
 }
 
+static bool test_prefix_split_pos() {
+    constexpr int EOS = 2, INST = 3, INST_END = 4, THINK = 34, THINK_END = 35;
+    bool ok = true;
+    // Turn 1 reasoning_effort=none: ends with [/INST][THINK][/THINK] -> split right after [/INST]
+    const std::vector<int> t1_none = {1, INST, 100, 101, INST_END, THINK, THINK_END};
+    ok &= (nc_prefix_split_pos(t1_none.data(), (int)t1_none.size(), 0, EOS, INST_END) == 5);
+    // Turn 2 reasoning_effort=none: prefers deeper Turn 2 [/INST] over Turn 1 EOS
+    const std::vector<int> t2_none = {1, INST, 100, INST_END, 200, EOS, INST, 300, INST_END, THINK, THINK_END};
+    ok &= (nc_prefix_split_pos(t2_none.data(), (int)t2_none.size(), 4, EOS, INST_END) == 9);
+    // Turn 1 reasoning_effort=low: ends right on [/INST] -> 0 (end-of-prefill checkpoints it)
+    const std::vector<int> t1_low = {1, INST, 100, 101, INST_END};
+    ok &= (nc_prefix_split_pos(t1_low.data(), (int)t1_low.size(), 0, EOS, INST_END) == 0);
+    // Turn 2 reasoning_effort=low: splits right after Turn 1 EOS
+    const std::vector<int> t2_low = {1, INST, 100, INST_END, 200, EOS, INST, 300, INST_END};
+    ok &= (nc_prefix_split_pos(t2_low.data(), (int)t2_low.size(), 4, EOS, INST_END) == 6);
+    // Boundary/empty cases
+    ok &= (nc_prefix_split_pos(nullptr, 0, 0, EOS, INST_END) == 0);
+    ok &= (nc_prefix_split_pos(t1_low.data(), 2, 0, EOS, INST_END) == 0);
+    std::printf("[%s] Prefix split boundary (reasoning=none / low, turn 1-2): %s\n",
+                ok ? "PASS/CHECK" : "FAIL", ok ? "OK" : "FAIL");
+    return ok;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -2858,6 +2881,7 @@ int main() {
     ok &= test_tekken_consecutive_turns();
     ok &= test_http_json_escape_utf8();
     ok &= test_peer_link_decision();
+    ok &= test_prefix_split_pos();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

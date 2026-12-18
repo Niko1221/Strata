@@ -901,17 +901,12 @@ inline int run_openai_http_server(NcEngine& eng,
         int next_id = 0;
         auto t_pp0 = std::chrono::steady_clock::now();
 
-        // Save a prefix checkpoint at the last turn boundary (EOS) or [/INST] so follow-up turns
-        // and branched retries reuse the KV+GDP prefix even when Mistral v15 omits <think> on history.
-        int split_pos = 0;
-        for (int i = (int)prompt_ids.size() - 2; i > cache_n; --i) {
-            if (prompt_ids[(size_t)i] == TekkenTokenizer::ID_EOS) { split_pos = i + 1; break; }
-        }
-        if (split_pos == 0) {
-            for (int i = (int)prompt_ids.size() - 2; i > cache_n; --i) {
-                if (prompt_ids[(size_t)i] == 4) { split_pos = i + 1; break; }
-            }
-        }
+        // Save a prefix checkpoint at the deepest turn boundary ([/INST] or EOS) before the tail so
+        // follow-up turns and branched retries reuse the KV+GDP prefix even when Mistral v15 appends
+        // [THINK][/THINK] (reasoning_effort=none) or omits historical [THINK]...[/THINK] blocks.
+        const int split_pos = nc_prefix_split_pos(
+            prompt_ids.data(), (int)prompt_ids.size(), cache_n,
+            TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST_END);
         if (split_pos > cache_n && split_pos < (int)prompt_ids.size()) {
             if (!eng.forward_tokens(prompt_ids.data() + cache_n, split_pos - cache_n, false, nullptr, nullptr, err)) {
                 send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);

@@ -328,6 +328,7 @@ public:
     void reset_stats() { stats_.reset(); }
     int cur_pos() const { return cur_pos_; }
     int max_ctx() const { return opts_.max_ctx; }
+    int max_chunk() const { return opts_.max_chunk; }
 
 private:
     bool step_mtp_impl(int last_token, int depth, const NcSamplingParams* sp, std::mt19937_64* rng,
@@ -348,6 +349,18 @@ private:
     std::vector<int> active_tokens_;
 };
 
+
+// Find the deepest turn boundary (EOS or [/INST]) strictly between `reused` and `prompt_len - 1`
+// so multi-turn chats reuse the KV+GDP prefix when trailing tokens follow [/INST] (e.g. [THINK][/THINK]
+// for reasoning_effort=none) or when history omits previous [THINK]...[/THINK] blocks.
+inline int nc_prefix_split_pos(const int* ids, int prompt_len, int reused, int id_eos, int id_inst_end) {
+    if (!ids || prompt_len < 3) return 0;
+    for (int i = prompt_len - 2; i > reused; --i) {
+        const int tok = ids[i];
+        if (tok == id_inst_end || tok == id_eos) return i + 1;
+    }
+    return 0;
+}
 
 // Assign top VRAM + Peer VRAM expert slots from a priority-ordered expert list `ordered`.
 // When `interleave_peer` is true (expert-profile hot-sorted order on 2-GPU Peer-Direct),
