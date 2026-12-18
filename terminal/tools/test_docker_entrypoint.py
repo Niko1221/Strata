@@ -97,6 +97,31 @@ class Entrypoint(unittest.TestCase):
         self.assertIn("launch --stop --preset office", self.log.read_text())
         self.assertIn("stopped", self.log.read_text())
 
+    def test_a_saved_preset_starts_with_clear_set_so_a_name_taken_out_of_strata_set_is_gone(self):
+        """#10202: STRATA_SET is the whole list. The preset saved `drafting=DFlash2` once; the fixed STRATA_SET no longer names it, and the volume must not bring it back."""
+        p = self.start(MODEL="IQ3_XXS", PRESET="docker", STUB_PRESET="1", STRATA_SET="prefill=8192 spec=2")
+        line = self.launch_line(self.wait_for("--show-key"))
+        self.assertIn("--preset docker", line)
+        self.assertIn("--clear-set", line)
+        self.assertIn("--save-preset docker", line, "the preset is written again without the dropped names")
+        self.assertIn("--set prefill=8192", line)
+        self.assertIn("--set spec=2", line)
+        self.assertNotIn("drafting", line)
+        code, _out, err = self.stop(p)
+        self.assertEqual(code, 0, err)
+        # no STRATA_SET at all: the saved values are still cleared (the environment says there are none)
+        self.log.unlink(missing_ok=True)
+        p = self.start(PRESET="docker", STUB_PRESET="1")
+        line = self.launch_line(self.wait_for("--show-key"))
+        self.assertIn("--clear-set", line)
+        self.assertNotIn("--set ", line)
+        self.stop(p)
+        # a first start (no preset yet) has nothing to clear
+        self.log.unlink(missing_ok=True)
+        p = self.start(MODEL="IQ3_XXS", PRESET="docker", STRATA_SET="prefill=8192")
+        self.assertNotIn("--clear-set", self.launch_line(self.wait_for("--show-key")))
+        self.stop(p)
+
     def test_drafting_and_draft_vocab_become_flags(self):
         """#5786: DRAFTING and DRAFT_VOCAB reach strata launch as --drafting / --draft-vocab."""
         p = self.start(MODEL="IQ3_XXS", DRAFTING="dflash2", DRAFT_VOCAB="latin")

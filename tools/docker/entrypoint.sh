@@ -279,8 +279,11 @@ fi
 [ "${TUNE_ALLOW_SMALL:-0}" = "1" ] && set -- "$@" --tune-allow-small
 
 if [ -n "$preset_exists" ]; then
-  set -- "$@" --preset "$PRESET"
+  # STRATA_SET is the whole list of advanced settings: the preset's saved --set values are dropped, and the preset is written again without them, so a
+  # name taken out of STRATA_SET (a wrong `drafting=DFlash2`, fixed) does not come back from the volume and stop the engine with "unknown argument" (#10202)
+  set -- "$@" --preset "$PRESET" --clear-set
   [ -n "$have" ] && set -- "$@" --save-preset "$PRESET"
+  [ -z "$have" ] && set -- "$@" --save-preset "$PRESET"          # no variable at all: the saved --set list is still cleared on the volume
 elif [ -n "$have" ]; then
   set -- "$@" --save-preset "$PRESET"
 else
