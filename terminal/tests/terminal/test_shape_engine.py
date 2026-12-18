@@ -91,7 +91,8 @@ class Base(unittest.TestCase):
         self.comp = self.root / "c"
         for p in (mock.patch.dict(os.environ, {"STRATA_UPDATE_TRUSTED_KEYS": str(trust), "STRATA_COMPONENTS_DIR": str(self.comp)}),
                   mock.patch.object(signing, "BUILTIN_KEYS", self.root / "none.json"),
-                  mock.patch.object(shape_engine, "_pc_backend", return_value="hip"),          # these cases pin the geometry name in the lines (today's text, which AMD keeps); the plain model name every other PC reads is pinned in test_qwen4_display_names.py
+                  mock.patch.object(shape_engine, "_pc_backend", return_value="hip"),
+                  mock.patch.dict(shape_engine.PROGRAM_TITLES, clear=True),          # these cases pin the geometry name in the lines (a shape with no model title); the plain model name a PC reads is pinned in test_qwen4_display_names.py
                   mock.patch.object(ec, "cuda_archs_present", return_value=["sm_86"]),
                   mock.patch.object(ec, "nvidia_driver_version", return_value="610.47"),
                   mock.patch.object(ec, "detect_backend", return_value=("cuda", "test"))):
@@ -540,6 +541,22 @@ class Update(Base):
         feed_tool.sign_package(folder, self.key)
         feed_tool.pack_engine(folder, self.release / "shapes", url_prefix="shapes/")
         feed_tool.build_feed(self.release, key=self.key, sequence=sequence, shapes_dir=self.release / "shapes")
+
+    def test_new_builds_keep_installed_engines_for_another_hip_variant(self):
+        fixtures = (("0.1.80", "rdna3", "gfx1100"), ("0.1.81", "rx9070", "gfx1201"),
+                    ("0.1.82", "rx9070", "gfx1201"), ("0.1.83", "rx9070", "gfx1201"))
+        for sequence, (version, variant, arch) in enumerate(fixtures, start=1):
+            self.publish_hip(version, sequence, variant=variant, arch=arch)
+            name = "AMD Radeon RX 7900 XTX" if variant == "rdna3" else "AMD Radeon AI PRO R9700"
+            hardware = {**self.hip_hardware(), "gfx": [arch], "gpu_names": [name]}
+            lines = []
+            with mock.patch.object(ec, "detect_backend", return_value=("hip", "fixture")), \
+                 mock.patch.object(ec, "hip_archs_present", return_value=[arch]), \
+                 mock.patch.object(shape_engine, "_test_start", return_value=(True, "strata " + version)):
+                result = shape_engine.ensure(SHAPE, self.url, components=self.comp, hardware=hardware, emit=lines.append)
+            self.assertIsNotNone(result, (version, lines))
+        self.assertEqual([(item.version, item.variant) for item in shape_engine.installed(SHAPE, self.comp)],
+                         [("0.1.80", "rdna3"), ("0.1.82", "rx9070"), ("0.1.83", "rx9070")])
 
     def test_same_version_hip_variant_does_not_block_repair(self):
         self.publish_hip("0.1.83", sequence=1, variant="rdna3", arch="gfx1100")

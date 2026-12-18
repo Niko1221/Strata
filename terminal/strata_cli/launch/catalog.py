@@ -9,6 +9,8 @@ words instead of guessing.
 
 from __future__ import annotations
 
+import copy
+import hashlib
 import importlib.util
 import json
 import os
@@ -228,6 +230,16 @@ class Computer:
             return " · ".join((self._fit_name(g[0].get("name", "Apple silicon"), "", rest, width), rest))
         name = g[0].get('name', 'GPU').replace('NVIDIA GeForce ', '').replace('AMD Radeon ', '') if g else "no usable graphics card found"
         tail = (f" {g[0].get('vram_gb', 0):.0f} GB" + (f" x{len(g)}" if len(g) > 1 else "")) if g else ""
+        def short(c):
+            return str(c.get("name", "GPU")).replace('NVIDIA GeForce ', '').replace('AMD Radeon ', '')
+        if len(g) > 1 and len({(short(c), round(float(c.get("vram_gb") or 0))) for c in g}) > 1:
+            # cards that are not alike (a 7900 XT beside a 6700 XT): each kind by its own name and memory, not "<first card> x2" (QA0234 boxia)
+            kinds: dict[tuple, int] = {}
+            for c in g:
+                key = (short(c), round(float(c.get("vram_gb") or 0)))
+                kinds[key] = kinds.get(key, 0) + 1
+            name = " + ".join(f"{n} {v:.0f} GB" + (f" x{k}" if k > 1 else "") for (n, v), k in kinds.items())
+            tail = ""
         ram = f"{self.ram_gb:.0f} GB RAM" if self.ram_gb else "RAM unknown"
         disk = f"{self.disk_free_gb:,.0f} GB free" if self.disk_free_gb is not None else ""
         rest = " · ".join(x for x in (ram, disk) if x)
@@ -399,6 +411,8 @@ class Catalog:
         self._mcp_data_dir = self.strata.data_dir
         self.strata.data_dir = self.data_dir          # one answer to "where is the data folder" for every caller, the app's included
         self._hardware_override = hardware
+        self._engine_report: dict | None = None       # the last engine_component.status(), kept until the components folder says otherwise (engine_report below)
+        self._engine_world: tuple | None = None       # what that report was read from (engine_world below)
 
     # ---- the computer
     def hardware(self, fresh: bool = False) -> dict:
@@ -452,25 +466,92 @@ class Catalog:
                         os=str(hw.get("os") or ""), avx2=(hw.get("cpu") or {}).get("avx2"), raw=hw,
                         engine_vendor=self.engine_vendor(hw))
 
-    def installed_backend(self) -> str | None:
-        """The installed engine's backend (cuda, hip, sycl, cpu, metal), None when there is no usable engine yet."""
+    # ---- the installed engine, asked once
+    # engine_component.status() proves an engine is complete by walking the file list of every installed package. On the
+    # AMD Windows PC this was measured on there are 9 engine packages and 5 model-shape engines: one question walked
+    # 6,375 manifest entries and cost 1.35 s, and a package costs some 50 ms whether its list has 5 files or 1,050. The
+    # screens ask "which engine is installed" while they draw their title line (#5109), so every cursor move paid it -
+    # the same trap as hashing the engine's big files on every key, which strata_control/engine_component.py records for
+    # #6278 and #5940; #7622 moved the hashing of a start, not this walk. The answer is kept and used again while the
+    # components folder says the same thing as it did then - engine_world() below is a fingerprint of the small files the
+    # report is read from, the rule #7614 already uses for `strata update` (strata_control/updater.py:638-664) - and
+    # fresh=True asks now.
+
+    def engine_world(self) -> tuple:
+        """A cheap fingerprint of everything `engine_component.status()` reads: every engine package's folder name and
+        manifest content, the engines of every model shape, the update state file (the pin it honours and the cached
+        "update available" notice live in it), and the backend this computer was read as. Small reads only, never an
+        engine's own files: on the AMD Windows PC this was measured on, 15 small reads and folder listings for the
+        6,375 manifest entries those same packages make `status()` walk. A package's manifest is only rewritten when the
+        package is built or replaced, so this notices an install, an update, a rollback and a new model shape's engine;
+        files swapped inside an installed package while the wizard is open are not noticed (a start verifies them anyway).
+        The same shape as `_engine_world` in strata_control/updater.py (#7614), widened to the model shapes the wizard asks about."""
+        from strata_control import engine_component as ec
+        root = ec.components_dir()
+        world: list = [(str(root), str(self.hardware().get("backend") or ""))]
+        folders: list[tuple[str, Path]] = [("", ec.engine_dir(root))]
+        try:
+            from strata_control import shape_engine
+            folders += [(shape.name, ec.engine_dir(shape_engine.root(shape.name, root)))
+                        for shape in sorted((p for p in shape_engine.shapes_dir(root).iterdir() if shape_engine.valid(p.name) and p.is_dir()),
+                                            key=lambda p: p.name)]
+        except Exception:                                    # noqa: BLE001 - no model shapes here, or nothing that reads as one
+            pass
+        for where, folder in folders:
+            packages = []
+            try:
+                for item in sorted(folder.iterdir(), key=lambda p: p.name):
+                    try:
+                        packages.append((item.name, hashlib.sha256((item / ec.MANIFEST).read_bytes()).hexdigest()))
+                    except OSError:
+                        packages.append((item.name, None))   # a folder with no readable manifest: `status()` calls it a problem, and so does this
+            except OSError:
+                pass                                         # no such folder: nothing installed there yet
+            world.append((where, tuple(packages)))
+        try:
+            info = (root / ec.UPDATE_STATE).stat()
+            world.append((info.st_mtime_ns, info.st_size))
+        except OSError:
+            world.append(None)
+        return tuple(world)
+
+    def engine_report(self, fresh: bool = False) -> dict:
+        """The installed engine's report (`engine_component.status()` of the components folder of this computer), asked once
+        and kept while the components folder says the same thing (engine_world above): a report that could not be made is
+        not kept, so the next question tries again, and every caller gets its own copy."""
+        try:
+            world = self.engine_world()
+        except Exception:                                    # noqa: BLE001 - nothing to compare against: ask, and ask again next time
+            world = None
+        if self._engine_report is not None and world is not None and world == self._engine_world and not fresh:
+            return copy.deepcopy(self._engine_report)
         try:
             from strata_control import engine_component as ec
             rep = ec.status()
+        except Exception:                                    # noqa: BLE001 - nothing to remember: the next question asks again
+            return {}
+        if not isinstance(rep, dict):                        # a stand-in that answers with something else: same, ask again next time
+            return {}
+        self._engine_report, self._engine_world = rep, world
+        return copy.deepcopy(rep)
+
+    def installed_backend(self) -> str | None:
+        """The installed engine's backend (cuda, hip, sycl, cpu, metal), None when there is no usable engine yet."""
+        try:
+            rep = self.engine_report()
             if rep.get("usable"):
                 return (rep.get("engine") or {}).get("backend")
-        except Exception:                                    # noqa: BLE001
+        except Exception:                                    # noqa: BLE001 - a report that is not shaped like one
             pass
         return None
 
     def installed_engine_root(self) -> str | None:
         """The folder of the installed engine (where its BUILD.json is), None when there is no usable engine yet."""
         try:
-            from strata_control import engine_component as ec
-            rep = ec.status()
+            rep = self.engine_report()
             if rep.get("usable"):
                 return (rep.get("engine") or {}).get("root")
-        except Exception:                                    # noqa: BLE001
+        except Exception:                                    # noqa: BLE001 - a report that is not shaped like one
             pass
         return None
 
@@ -803,10 +884,9 @@ class Catalog:
         if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b"):
             return "present"
         try:
-            from strata_control import engine_component as ec
-            rep = ec.status()
+            rep = self.engine_report()
             exe = (rep.get("engine") or {}).get("exe") if rep.get("usable") else None
-        except Exception:                                    # noqa: BLE001
+        except Exception:                                    # noqa: BLE001 - a report that is not shaped like one
             exe = None
         if not exe:
             return "unknown"

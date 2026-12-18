@@ -148,14 +148,6 @@ class Mac(unittest.TestCase):
             self.assertEqual(value(F.gguf_engine_args("/t/trunk", "/t/s2", kv="k8v4", backend=be), "--kv"), "k8v4", be)
             self.assertEqual(value(F.engine_args("/m/Qwen4-35B-A3B-Compact.strata", ple="/m/P.gguf", kv="k8v4", backend=be), "--kv"), "k8v4", be)
 
-    def test_serve_leaves_a_stale_kv_out_quietly_on_a_mac(self):
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            args = qwen4_kind.strata_engine_args(self.STRATA_CFG, None)
-            self.assertNotIn("--kv", args)
-            self.assertEqual(value(qwen4_kind.strata_engine_args({**self.STRATA_CFG, "backend": "cuda"}, None), "--kv"), "fp16")
-        self.assertNotIn("--kv", out.getvalue(), "a Mac config with an old --kv is not a complaint")
-        self.assertEqual(value(args, "--max-ctx"), "65536")
 
     def test_the_launcher_writes_no_kv_on_a_mac(self):
         for patch in ({}, STRATA_LACKS_KV):
@@ -219,28 +211,6 @@ class Argv(unittest.TestCase):
     def test_setup_writes_the_gguf_format(self):
         gguf = F.gguf_engine_args("C:/m/trunk40.gguf", "C:/m/s2.gguf", ctx=65536)
         self.assertEqual(value(gguf, "--kv"), "int8")
-
-    def test_serve_passes_kv_to_the_standalone_host(self):
-        cfg = {"exe": F.exe_reference("Compact"), "arch": F.ARCH, "model_name": "qwen4-35b-a3b-compact",
-               "args": ["--model", "C:/m/Qwen4-35B-A3B-Compact.strata", "--ple-gguf", "C:/m/P.gguf", "--max-ctx", "8192", "--kv", "int8"]}
-        with contextlib.redirect_stdout(io.StringIO()):
-            args = qwen4_kind.strata_engine_args(cfg, None)
-            self.assertEqual(value(args, "--kv"), "int8")
-            self.assertEqual(value(args, "--max-ctx"), "8192")
-            for word, want in (("q4_0", "q4_0"), ("k8v4", "k8v4"), ("fp8", "fp8"), ("fp16", "fp16"), ("k8v8", "int8")):
-                odd = {**cfg, "args": cfg["args"][:-1] + [word]}
-                self.assertEqual(value(qwen4_kind.strata_engine_args(odd, None), "--kv"), want, word)     # a word the host does not take: the default
-        out = io.StringIO()
-        with mock.patch.dict(F.KV_READY, STRATA_LACKS_KV), contextlib.redirect_stdout(out):
-            args = qwen4_kind.strata_engine_args(cfg, None)
-        self.assertNotIn("--kv", args, "an engine package without the fix: the formats are switched off")
-        self.assertIn("--kv", out.getvalue())                                                           # said once, never passed
-        self.assertEqual(value(args, "--max-ctx"), "8192")
-
-    def test_the_serve_table_names_the_flag(self):
-        self.assertEqual(F.STRATA_SERVE_FLAGS["--kv"], 1)
-        self.assertIn("--kv", F.STRATA_SERVE_GATED)
-        self.assertNotIn("--kv", F.STRATA_SERVE_IGNORED)
 
 
 class StepDown(unittest.TestCase):

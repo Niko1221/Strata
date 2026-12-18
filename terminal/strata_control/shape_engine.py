@@ -81,12 +81,12 @@ def _pc_backend() -> str | None:
 
 def label(shape: str, title: str | None = None, backend: str | None = None) -> str:
     """The plain name of the engine of `shape` for a person: the model's title when there is one, else (one engine, owner decision 2026-12-14) the model's own name from PROGRAM_TITLES, never the
-    geometry's name `q4_lite` or the component id `strata-q4-lite`; the id stays in the JSON and the details.  AMD (hip) keeps today's text: there `strata-q4-lite` is a real program (`backend`,
-    else this PC's)."""
+    geometry's name `q4_lite` or the component id `strata-q4-lite`; the id stays in the JSON and the details.  AMD too since 0.2.34 (no package holds the program `strata-q4-lite` any more; `backend` is
+    kept for the callers)."""
     if isinstance(title, str) and title.strip():
         return title.strip()
     name = PROGRAM_TITLES.get(shape)
-    if name and (backend or _pc_backend()) != "hip":
+    if name:
         return name
     return shape
 
@@ -401,15 +401,20 @@ def planned_package(shape: str, components: Path | None = None, hardware: dict |
         return None
 
 
-def _prune(shape_root: Path, shape: str, keep_name: str, *, backend: str) -> list[str]:
-    """Keep the newest `KEEP_VERSIONS` packages of this backend for the shape, along with any still in use."""
+def _prune(shape_root: Path, shape: str, keep_name: str) -> list[str]:
+    """Keep the newest builds of this engine variant and any pinned, previous or in-use package."""
     from strata_control import folder_use, longpath
     found, _ = ec.scan(shape_root, component_id(shape))
-    ordered = sorted((item for item in found if item.backend == backend),
-                     key=lambda item: (ec._version_key(item.version), item.root.name), reverse=True)
+    current = next((item for item in found if item.root.name == keep_name), None)
+    if current is None:
+        return []
+    same_variant = [item for item in found if item.backend == current.backend and item.platform == current.platform
+                    and (item.variant or "") == (current.variant or "")]
+    ordered = sorted(same_variant, key=lambda item: (ec._version_key(item.version), item.root.name), reverse=True)
+    kept = {keep_name, ec.pinned_folder(shape_root), ec.previous_folder(shape_root)} - {None}
     removed = []
     for item in ordered[KEEP_VERSIONS:]:
-        if item.root.name == keep_name or folder_use.in_use(item.root):
+        if item.root.name in kept or folder_use.in_use(item.root):
             continue
         shutil.rmtree(longpath.long_path(item.root), ignore_errors=True)
         removed.append(item.root.name)
@@ -431,7 +436,7 @@ def decide_one(feed, ctx, shape: str, title: str | None = None) -> dict:
     if have is not None:
         row["installed"] = have
     row["offered"] = pkg.version
-    if have and feedmod.version_key(pkg.version) <= feedmod.version_key(have):
+    if not newer_or_other_build(shape, ctx.components, pkg, have):
         row["status"] = "current"
         return row
     row.update(status="available", download_bytes=pkg.size)
@@ -443,7 +448,7 @@ def title_of(shape: str) -> str | None:
     if shape == INKLING_SHAPE:
         from strata_control import inkling_family
         return inkling_family.TITLE
-    return PROGRAM_TITLES.get(shape) if _pc_backend() != "hip" else None          # Qwen4-35B-A3B: its own name, not `q4_lite` (AMD keeps today's text)
+    return PROGRAM_TITLES.get(shape)          # Qwen4-35B-A3B: its own name, not `q4_lite` (on AMD too since 0.2.34)
 
 
 def install_staged(ctx, component: "ec.EngineComponent", folder: Path, archive: Path, fmt: str, total: int) -> dict:
@@ -492,7 +497,7 @@ def install_staged(ctx, component: "ec.EngineComponent", folder: Path, archive: 
         refused = updater.UpdateError(WORDS["start_failed"].format(model=name, version=pkg.version, why=why_not), 6)
         refused.refused_why = why_not
         raise refused
-    removed = _prune(place, shape, target.name, backend=pkg.backend)
+    removed = _prune(place, shape, target.name)
     result.update(changed=True, installed_after=pkg.version, folder=target.name, removed=removed,
                   note=(WORDS["updated"].format(model=name, old=have, new=pkg.version) if have
                         else WORDS["installed"].format(model=name, version=pkg.version, backend=pkg.backend)))
@@ -504,6 +509,31 @@ def install_staged(ctx, component: "ec.EngineComponent", folder: Path, archive: 
         result["restart_needed"] = True
         result["note"] += " " + WORDS["restart"]
     return result
+
+
+def same_build_installed(shape: str, components: Path | None, pkg) -> bool:
+    """Is a package of the SAME version, backend, variant and archs as the feed's `pkg` installed? An engine is the right one for a PC by its card family, not only by its
+    version: a PC whose first install saw only its RX 6000 card holds 0.1.84 rdna2, and when the feed now picks 0.1.84 rx9070 for the R9700 the versions are equal but the package
+    is not the one installed (QA0234 GHV-N-9290a)."""
+    from strata_control import feed as feedmod
+    want = feedmod.version_key(pkg.version)
+    for item in installed(shape, components):
+        if (feedmod.version_key(item.version) == want and item.backend == pkg.backend and (item.variant or "") == (pkg.variant or "")
+                and set(item.archs) == set(pkg.archs)):
+            return True
+    return False
+
+
+def newer_or_other_build(shape: str, components: Path | None, pkg, have: str | None) -> bool:
+    """The feed's package is to be installed when nothing is installed, when it is newer, or when it is the same version but another build (card family) than any installed one."""
+    from strata_control import feed as feedmod
+    if not have:
+        return True
+    if feedmod.version_key(pkg.version) > feedmod.version_key(have):
+        return True
+    if feedmod.version_key(pkg.version) < feedmod.version_key(have):
+        return False
+    return not same_build_installed(shape, components, pkg)
 
 
 def update_one(ctx, feed, shape: str, *, install_missing: bool = True, title: str | None = None) -> dict:
@@ -524,7 +554,7 @@ def update_one(ctx, feed, shape: str, *, install_missing: bool = True, title: st
         return result
     have = _version_for_package(shape, ctx.components, pkg)
     result["installed_before"] = have
-    if have and feedmod.version_key(pkg.version) <= feedmod.version_key(have):
+    if not newer_or_other_build(shape, ctx.components, pkg, have):
         result["note"] = WORDS["current"].format(model=name)
         return result
     place = root(shape, ctx.components)
@@ -553,10 +583,12 @@ def update_one(ctx, feed, shape: str, *, install_missing: bool = True, title: st
             refused = updater.UpdateError(WORDS["start_failed"].format(model=name, version=pkg.version, why=why), 6)
             refused.refused_why = why                              # ensure() says the approved line as it is (never inside another line)
             raise refused
-        removed = _prune(place, shape, target.name, backend=pkg.backend)
+        removed = _prune(place, shape, target.name)
         archive.unlink(missing_ok=True)
+        same_version = bool(have) and feedmod.version_key(have) == feedmod.version_key(pkg.version)
         result.update(status="updated" if have else "installed", changed=True, installed_after=pkg.version, folder=target.name, removed=removed,
-                      note=(WORDS["updated"].format(model=name, old=have, new=pkg.version) if have
+                      note=(f"Engine for {name} {pkg.version}: the build for this computer's graphics card ({pkg.backend}{'-' + pkg.variant if pkg.variant else ''}) is installed." if same_version
+                            else WORDS["updated"].format(model=name, old=have, new=pkg.version) if have
                             else WORDS["installed"].format(model=name, version=pkg.version, backend=pkg.backend)))
         return result
     finally:
