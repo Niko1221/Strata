@@ -27,6 +27,7 @@ strata serve --profile path/to/strata-model.json --port 8095
 Discover setup-written model run configs in an installation without loading the engine:
 
 ```sh
+strata models list
 strata models list --installed --output json
 strata models inspect MODEL_ID --output json
 strata models list --installed --install-dir /absolute/Strata/install --output json

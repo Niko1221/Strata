@@ -655,14 +655,9 @@ def _models(a: argparse.Namespace) -> int:
         if a.url or a.connection or a.credential_env or a.timeout is not None:
             return _error("connection options require --served", 2, a.output == "json")
         result = models.list_installed(a.install_dir)
-        lines = [f"{item['id']}  {item['component_status']}  "
-                 f"{item.get('name', item.get('error', ''))}" + _custom_tail(item) for item in result["models"]]
-        if not lines:
-            where = ", ".join(result.get("install_dirs") or [result["install_dir"]])
-            lines = [f"No installed models found. Looked in: {where}. "
-                     "If your models are somewhere else, add --install-dir FOLDER (the folder with the strata-*.json files), "
-                     "or run `strata launch` to set one up."]
-        return _success(result, machine=a.output == "json", human="\n".join(lines))
+        if a.output == "json":
+            return _success(result, machine=True)
+        return _success(result, machine=False, human=_local_model_list_text(result))
     result = models.inspect(a.model_id, a.install_dir)
     item = result["model"]
     return _success(result, machine=a.output == "json",
@@ -772,6 +767,31 @@ def _models_move_unfinished(a: argparse.Namespace, old: Path) -> int:
         return 0
     a.to, a.source, a.resume, a.status, a.leave = st["to"], st["from"], False, False, False
     return _models_move(a)
+
+
+def _local_model_list_text(result: dict) -> str:
+    items = result["models"]
+    if not items:
+        where = ", ".join(result.get("install_dirs") or [result["install_dir"]])
+        return (f"No installed models found. Looked in: {where}. "
+                "If your models are somewhere else, add --install-dir FOLDER (the folder with the strata-*.json files), "
+                "or run `strata launch` to set one up.")
+
+    from strata_cli.render import display_width, field
+
+    labels = {"present": "Files present", "missing_or_invalid": "Files missing or invalid",
+              "invalid": "Invalid config", "retired": "Retired"}
+    rows = [("ID", "STATUS", "MODEL")]
+    rows.extend((item["id"], labels[item["component_status"]],
+                 item.get("name", item.get("error", "")) + _custom_tail(item)) for item in items)
+    id_width = max(display_width(model_id) for model_id, _, _ in rows)
+    status_width = max(display_width(status) for _, status, _ in rows)
+    lines = [f"{field(model_id, id_width)}  {field(status, status_width)}  {name}".rstrip()
+             for model_id, status, name in rows]
+    count = result["model_count"]
+    lines.extend(("", "Runtime compatibility requires a separate load test.",
+                  "1 model entry." if count == 1 else f"{count} model entries."))
+    return "\n".join(lines)
 
 
 def _custom_tail(item: dict) -> str:

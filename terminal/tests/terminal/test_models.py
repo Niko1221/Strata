@@ -87,6 +87,30 @@ class ModelInventoryTests(unittest.TestCase):
                  for path in self.root.iterdir() if path.is_file()}
         self.assertEqual(after, before)
 
+    def test_human_list_labels_the_columns_and_reports_file_checks(self):
+        self.config.with_name("strata-missing.json").write_text(json.dumps({
+            "exe": str(self.root / "engine"), "tokenizer": str(self.root / "absent"),
+            "args": ["--pack", str(self.root / "pack")], "model_name": "Missing files demo",
+        }), encoding="utf-8")
+        self.config.with_name("strata-broken.json").write_text("{broken", encoding="utf-8")
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = main(["models", "list", "--install-dir", str(self.root)])
+        self.assertEqual(code, 0)
+        lines = output.getvalue().splitlines()
+        self.assertEqual(lines[0].split(), ["ID", "STATUS", "MODEL"])
+        rows = {line.split()[0]: line for line in lines[1:4]}
+        self.assertIn("Files present", rows["demo"])
+        self.assertIn("Demo model", rows["demo"])
+        self.assertIn("Files missing or invalid", rows["missing"])
+        self.assertIn("Invalid config", rows["broken"])
+        self.assertIn("Runtime compatibility requires a separate load test.", lines)
+        self.assertEqual(lines[-1], "3 model entries.")
+        self.assertNotIn("do-not-disclose", output.getvalue())
+        _, listed = self.command("list", "--installed")
+        self.assertEqual([item["component_status"] for item in listed["models"]],
+                         ["invalid", "present", "missing_or_invalid"])
+
     def test_missing_and_malformed_components_are_distinguished(self):
         (self.root / "tokenizer" / "vocab.json").unlink()
         code, listed = self.command("list", "--installed")
