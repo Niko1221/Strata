@@ -117,8 +117,19 @@ inline ArchConfig arch_table(ArchClass c) {
             k.measured = true;
             k.source = "RTX PRO 6000 Blackwell (188 SMs, 128 MB L2) 12-18: kbench + bench";
             break;
-        case ArchClass::BW_SMALL: k.source = "COPY of BW-big (PRO 6000), not measured: fewer SMs / smaller L2 (nc-vast)"; break;
-        case ArchClass::ADA: k.source = "COPY of BW-big (PRO 6000), not measured (nc-vast)"; break;
+        case ArchClass::BW_SMALL:
+            k.overlap_copy = true;
+            k.default_tmax = 1024;
+            k.measured = true;
+            k.source = "RTX 5080 / 5070 Ti / 5070 / 5060 Ti (Vast, nc-vast 12-18): pool mode is PCIe/miss bound; copy overlap on, prefill chunk 1024; "
+                       "W1R/W2P/scratch/reserve sweeps within noise (kept 4/4, 1/8 [16..128], 0.375)";
+            break;
+        case ArchClass::ADA:
+            k.overlap_copy = true;
+            k.default_tmax = 1024;
+            k.measured = true;
+            k.source = "RTX 4090 / 4070 Ti (Vast, nc-vast 12-18): pool mode is PCIe/miss bound; copy overlap on, prefill chunk 1024";
+            break;
         case ArchClass::AMPERE: k.source = "COPY of BW-big (PRO 6000), not measured (nc-sm86)"; k.default_tmax = 256; break;
         case ArchClass::GB10: k.source = "COPY of BW-big (PRO 6000), not measured: UMA, 48 SMs (nc-spark)"; break;
         case ArchClass::TURING:

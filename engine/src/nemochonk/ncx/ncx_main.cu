@@ -972,6 +972,41 @@ void Engine::run_moe_pool(Layer& l, int T) {
         CK(cudaMemcpyAsync(d_pairs, pairs.data(), pairs.size() * 4, cudaMemcpyHostToDevice, st));
         ncx::launch_expert_pairs(d_tab, d_topk_ids, d_pairs, (int)pairs.size(), TOPK, CLAMP, d_e8p, xs, st);
     };
+    // CPU experts: started right after the resident group so they run while the GPU works on the promoted misses
+    std::vector<ncx::NcxCpuExpertJob> cjobs;
+    std::vector<int> cpair;
+    auto submit_cpu = [&]() {
+        if (cpu_list.empty()) return;
+        for (int i = 0; i < T * LAT; ++i) h_zf[(size_t)i] = bf2f_host(h_lat[(size_t)i]);
+        for (int e : cpu_list) {
+            const int g = base_g + e;
+            const ncx::Expert& x = pack.experts[(size_t)g];
+            const uint8_t* slab = tier.pin_off[(size_t)g] >= 0 ? tier.h_pin + tier.pin_off[(size_t)g] : pack.map + x.off;
+            if (tier.pin_off[(size_t)g] < 0) ++tier.ssd_reads;
+            for (int p : by_e[(size_t)e]) {
+                ncx::NcxCpuExpertJob j;
+                j.slab = slab;
+                j.w2off = h_tab_meta[(size_t)g].w2off;
+                j.c1 = h_tab_meta[(size_t)g].c1;
+                j.c2 = h_tab_meta[(size_t)g].c2;
+                j.flags = h_tab_meta[(size_t)g].flags;
+                j.z = h_zf.data() + (size_t)(p / TOPK) * LAT;
+                j.zh = nullptr;
+                j.y = h_ycpu.data() + cjobs.size() * LAT;
+                cjobs.push_back(j);
+                cpair.push_back(p);
+            }
+            ++tier.cpu_expert_calls;
+        }
+        cpool->submit(cjobs.data(), (int)cjobs.size());
+    };
+    auto finish_cpu = [&]() {
+        if (cjobs.empty()) return;
+        cpool->wait();
+        CK(cudaMemcpyAsync(d_ycpu, h_ycpu.data(), cjobs.size() * LAT * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_cpidx, cpair.data(), cpair.size() * 4, cudaMemcpyHostToDevice, st));
+        ncx::launch_scatter_rows(d_ycpu, d_cpidx, (int)cjobs.size(), xs.y, st);
+    };
     // nc-vast: overlapped copies (acfg.overlap_copy). The misses are copied on `cp` while `st` computes the resident experts
     // (decode) or the previous group (prefill, scratch region split in two halves, double buffered).
     if (acfg.overlap_copy && !missing.empty()) {
@@ -1014,6 +1049,7 @@ void Engine::run_moe_pool(Layer& l, int T) {
             };
             issue(0);
             if (!resident.empty()) run_group(resident);  // computes while group 0 is copied
+            submit_cpu();
             for (size_t k = 0; k < groups.size(); ++k) {
                 if (k + 1 < groups.size()) issue(k + 1);
                 CK(cudaStreamWaitEvent(st, ev_cp[k & 1], 0));
@@ -1029,6 +1065,7 @@ void Engine::run_moe_pool(Layer& l, int T) {
                     }
                 }
             }
+            finish_cpu();
             ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
             return;
         }
@@ -1038,33 +1075,7 @@ void Engine::run_moe_pool(Layer& l, int T) {
         for (int e : resident) { tier.last[(size_t)tier.res[(size_t)(base_g + e)]] = tier.clock++; ++tier.hits; }
         run_group(resident);
     }
-    // CPU experts: start them now so they run while the GPU works on the resident group and the promoted misses
-    std::vector<ncx::NcxCpuExpertJob> cjobs;
-    std::vector<int> cpair;
-    if (!cpu_list.empty()) {
-        for (int i = 0; i < T * LAT; ++i) h_zf[(size_t)i] = bf2f_host(h_lat[(size_t)i]);
-        for (int e : cpu_list) {
-            const int g = base_g + e;
-            const ncx::Expert& x = pack.experts[(size_t)g];
-            const uint8_t* slab = tier.pin_off[(size_t)g] >= 0 ? tier.h_pin + tier.pin_off[(size_t)g] : pack.map + x.off;
-            if (tier.pin_off[(size_t)g] < 0) ++tier.ssd_reads;
-            for (int p : by_e[(size_t)e]) {
-                ncx::NcxCpuExpertJob j;
-                j.slab = slab;
-                j.w2off = h_tab_meta[(size_t)g].w2off;
-                j.c1 = h_tab_meta[(size_t)g].c1;
-                j.c2 = h_tab_meta[(size_t)g].c2;
-                j.flags = h_tab_meta[(size_t)g].flags;
-                j.z = h_zf.data() + (size_t)(p / TOPK) * LAT;
-                j.zh = nullptr;
-                j.y = h_ycpu.data() + cjobs.size() * LAT;
-                cjobs.push_back(j);
-                cpair.push_back(p);
-            }
-            ++tier.cpu_expert_calls;
-        }
-        cpool->submit(cjobs.data(), (int)cjobs.size());
-    }
+    submit_cpu();
     // missing experts: decode steps admit them into the hot region (LRU), prefill batches use the scratch region
     size_t i = 0;
     while (i < missing.size()) {
@@ -1099,12 +1110,7 @@ void Engine::run_moe_pool(Layer& l, int T) {
             }
         }
     }
-    if (!cjobs.empty()) {
-        cpool->wait();
-        CK(cudaMemcpyAsync(d_ycpu, h_ycpu.data(), cjobs.size() * LAT * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(d_cpidx, cpair.data(), cpair.size() * 4, cudaMemcpyHostToDevice, st));
-        ncx::launch_scatter_rows(d_ycpu, d_cpidx, (int)cjobs.size(), xs.y, st);
-    }
+    finish_cpu();
     ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
 }
 
