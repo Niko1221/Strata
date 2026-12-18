@@ -3739,27 +3739,38 @@ void launch(int ww, unsigned grid, const Batch& b, const NativeGeom& g, const Ta
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_FUSED_GEO_N_EMBD)
     if constexpr (GU ? (T == T_Q4_K || T == T_Q5_K) : (T == T_Q5_K || T == T_Q6_K)) {
         const auto& schedule = cuda_provider::active_schedule;
-        if (ww == 2 && (schedule.routed_queue || schedule.routed_whole_stage)) {
+        if (ww == 2 && schedule.routed_whole_stage) {
             // place_kernel has finished using fill. No consumer reads it after placement.
-            ck(cudaMemsetAsync(tb.fill,0,sizeof(int),s),"reset prompt expert queue");
             if constexpr (T == T_Q5_K || (!GU && T == T_Q6_K)) {
-                if (schedule.routed_whole_stage && grid == 170) {
+                if (grid == 170) {
                     constexpr int bytes = T == T_Q6_K
                       ? 2*128*(64+16)+128*(2*80+4)+2*128*224
                       : 2*128*96+128*(3*80+4)+2*128*176;
                     static_assert(bytes<=101376 && 18432<=2*128*(64+16));
                     static thread_local const bool enabled=[] {
+                        if constexpr (T == T_Q6_K) {
+                            cudaFuncAttributes attributes{};
+                            if (cudaFuncGetAttributes(&attributes, whole_stage_kernel<T, GU>) != cudaSuccess) {
+                                (void) cudaGetLastError();
+                                return false;
+                            }
+                            if (!cuda_provider::supports_whole_q6(attributes.binaryVersion, attributes.ptxVersion))
+                                return false;
+                        }
                         auto e=cudaFuncSetAttribute(whole_stage_kernel<T,GU>,cudaFuncAttributeMaxDynamicSharedMemorySize,bytes);
                         if(e!=cudaSuccess)cudaGetLastError();
                         return e==cudaSuccess;
                     }();
-                    if(enabled){
+                    if (enabled) {
+                        ck(cudaMemsetAsync(tb.fill, 0, sizeof(int), s), "reset prompt expert queue");
                         whole_stage_kernel<T,GU><<<grid,THREADS,bytes,s>>>(b,g,tb,a,src,o,dm);
                         strata::dispatch::Stats::get().note(GU ? "routed_whole_stage_gu" : "routed_whole_stage_down");
                         return;
                     }
                 }
             }
+        }
+        if (ww == 2 && schedule.routed_queue) {
             // A specialized kernel needs its own opt-in shared-memory limit.
             constexpr int queued_bytes = (int) smem_bytes(T, 2, ASTAGES, THREADS, false, GU);
             static thread_local const bool queued_ready = [] {
@@ -3769,6 +3780,7 @@ void launch(int ww, unsigned grid, const Batch& b, const NativeGeom& g, const Ta
                 return status == cudaSuccess;
             }();
             if (queued_ready) {
+                ck(cudaMemsetAsync(tb.fill, 0, sizeof(int), s), "reset prompt expert queue");
                 strata::dispatch::Stats::get().note(GU ? "routed_queue_gu" : "routed_queue_down");
                 queued_kernel<T, GU><<<grid, THREADS, queued_bytes, s>>>(b, g, tb, a, src, o, dm);
                 return;

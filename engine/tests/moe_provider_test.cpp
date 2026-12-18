@@ -293,6 +293,10 @@ int main() {
     CHECK(paired_shape(2048, 32, 8192, 4096, 0) && !paired_shape(2048, 16, 8192, 4096, 0));
     CHECK(qualify_paired(true, 32, 120, 170, 13000, 1, 65536));
     CHECK(!qualify_paired(true, 16, 120, 170, 13000, 1, 65536));
+    CHECK(supports_whole_q6(120, 120));
+    CHECK(!supports_whole_q6(120, 89));
+    CHECK(!supports_whole_q6(120, 0));
+    CHECK(!supports_whole_q6(90, 120));
     const auto fast = qualify_schedule({false, false, true, true, true}, {120, 170, 13000, true, false, false, 101376});
     CHECK(fast.routed_queue && fast.gdn_inline && fast.int8_staged && fast.any());
     CHECK(!qualify_schedule(fast, {120, 170, 13000, false, false, false, 101376}).any());
