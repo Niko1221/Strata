@@ -156,7 +156,7 @@ int main(int argc, char** argv) {
     int n_acc = 60, n_bench = 480, iters = 3, seed = 1;
     bool gpu = false, indep = false;
     int stress = 0;
-    bool lat_only = false;
+    bool lat_only = false, use_mmap = false;
     std::vector<int> thr = {1, 8, 16};
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
@@ -169,6 +169,7 @@ int main(int argc, char** argv) {
         else if (a == "--indep") indep = true;
         else if (a == "--stress") stress = std::atoi(nx());
         else if (a == "--lat-only") lat_only = true;
+        else if (a == "--mmap") use_mmap = true;
         else if (a == "--threads") {
             thr.clear();
             std::string s = nx();
@@ -226,11 +227,15 @@ int main(int argc, char** argv) {
         }
         return buf;
     };
-    std::vector<uint8_t*> acc_ptr, bench_ptr;
+    std::vector<uint8_t*> acc_ptr, bench_ptr;  // (--mmap: the bench set points into the pack mapping instead)
     uint64_t acc_bytes = 0, bench_bytes = 0;
     double t0 = now_s();
     uint8_t* acc_buf = load(acc_ids, acc_ptr, acc_bytes);
     uint8_t* bench_buf = load(bench_ids, bench_ptr, bench_bytes);
+    if (use_mmap) {  // compute straight from the page-cache mapping of the pack (first pass faults the pages in)
+        for (size_t j = 0; j < bench_ids.size(); ++j) bench_ptr[j] = const_cast<uint8_t*>(pk.map) + pk.experts[bench_ids[j]].off;
+        std::printf("bench set: slabs read from the pack mmap\n");
+    }
     std::printf("loaded %zu acc experts (%.3f GiB) + %zu bench experts (%.3f GiB) in %.1f s\n", acc_ids.size(), acc_bytes / 1073741824.0,
                 bench_ids.size(), bench_bytes / 1073741824.0, now_s() - t0);
 
@@ -461,7 +466,12 @@ int main(int argc, char** argv) {
             if (!select_isa(pool, isa)) continue;
             // whole bench set in one run()
             auto jobs = make_jobs(bench_ids, bench_ptr, zb.data(), L, yb.data());
-            pool.run(jobs.data(), NB);  // warm (page-in)
+            {  // first pass over the set (with --mmap: page faults from the page cache / disk)
+                const double a0 = now_s();
+                pool.run(jobs.data(), NB);
+                const double d0 = now_s() - a0;
+                std::printf("%-7s %3d %-10s %5d %10.2f %10.0f %10.2f\n", isa, T, "first-run", NB, d0 * 1e3, NB / d0, bench_bytes / d0 / 1073741824.0);
+            }
             double best = 1e30;
             for (int it = 0; it < (lat_only ? 0 : iters); ++it) { const double a = now_s(); pool.run(jobs.data(), NB); best = std::min(best, now_s() - a); }
             if (!lat_only) std::printf("%-7s %3d %-10s %5d %10.2f %10.0f %10.2f\n", isa, T, "batch-all", NB, best * 1e3, NB / best, bench_bytes / best / 1073741824.0);
