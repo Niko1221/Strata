@@ -6,6 +6,16 @@
 #include <cmath>
 #include <cstring>
 
+#if defined(__linux__)
+#include <sched.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstdio>
+#include <set>
+#include <string>
+#endif
+
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
 #include <intrin.h>
 #endif
@@ -417,11 +427,87 @@ float nc_kquant_dot_q8_1_cpu(NcQuantType qt, const uint8_t* row, const NcCpuActQ
     return out;
 }
 
+#if defined(__linux__)
+namespace {
+
+// The logical CPUs in this process's affinity mask, or an empty list if it cannot be read.
+std::vector<int> affinity_cpus() {
+    std::vector<int> cpus;
+    long n = std::max<long>(sysconf(_SC_NPROCESSORS_CONF), CPU_SETSIZE);
+    for (int attempt = 0; attempt < 6; ++attempt, n *= 2) {   // EINVAL: the kernel's mask is wider, grow the set
+        cpu_set_t* set = CPU_ALLOC(n);
+        if (set == nullptr) break;
+        const size_t bytes = CPU_ALLOC_SIZE(n);
+        CPU_ZERO_S(bytes, set);
+        const int rc = sched_getaffinity(0, bytes, set);
+        const int err = errno;
+        if (rc == 0) {
+            for (long c = 0; c < n; ++c)
+                if (CPU_ISSET_S(c, bytes, set)) cpus.push_back(static_cast<int>(c));
+        }
+        CPU_FREE(set);
+        if (rc == 0 || err != EINVAL) break;
+    }
+    return cpus;
+}
+
+// Physical cores among `cpus`: logical CPUs with the same SMT sibling list share a core. 0 if the topology
+// cannot be read for any of them.
+int physical_cores(const std::vector<int>& cpus) {
+    std::set<std::string> cores;
+    for (int c : cpus) {
+        std::string key;
+        for (const char* name : {"core_cpus_list", "thread_siblings_list"}) {   // the second one on older kernels
+            char path[128];
+            std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/%s", c, name);
+            if (std::FILE* f = std::fopen(path, "r")) {
+                char buf[256] = {};
+                if (std::fgets(buf, sizeof buf, f)) key = buf;
+                std::fclose(f);
+            }
+            while (!key.empty() && (key.back() == '\n' || key.back() == ' ')) key.pop_back();
+            if (!key.empty()) break;
+        }
+        if (key.empty()) return 0;
+        cores.insert(key);
+    }
+    return static_cast<int>(cores.size());
+}
+
+}  // namespace
+#endif
+
+int nc_usable_cpu_count() {
+#if defined(__linux__)
+    const std::vector<int> cpus = affinity_cpus();
+    if (!cpus.empty()) return static_cast<int>(cpus.size());
+#endif
+    return std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+}
+
+// hardware_concurrency() counts every online CPU, including those a container cpuset or taskset forbids. The
+// pool's workers spin while they wait, so more workers than allowed CPUs is very costly (a 15-CPU cpuset on a
+// 32-thread host: 30 threads, decode at ~34 instead of ~80 tok/s). On Linux, size the pool from the affinity mask:
+// keep three CPUs for the engine thread, the async coordinator and the rest of the system, and leave one physical
+// core for the engine thread with at most one pool thread on each of the others (SMT siblings share AVX2 units).
+int nc_auto_cpu_threads() {
+#if defined(__linux__)
+    const std::vector<int> cpus = affinity_cpus();
+    if (!cpus.empty()) {
+        const int n = static_cast<int>(cpus.size());
+        int cores = physical_cores(cpus);
+        if (cores <= 0) cores = n;   // topology unreadable: assume no SMT rather than guess; the n - 3 cap still holds
+        return std::max(1, std::min(n - 3, cores - 1));
+    }
+#endif
+    const int hc = static_cast<int>(std::thread::hardware_concurrency());
+    return std::max(1, hc > 4 ? hc - 2 : hc);   // previous default (non-Linux, or the mask could not be read)
+}
+
 CpuMxfp4Pool::CpuMxfp4Pool(int num_threads) {
     use_avx2_ = nc_cpu_has_avx2();
     if (num_threads <= 0) {
-        int hc = static_cast<int>(std::thread::hardware_concurrency());
-        num_threads_ = std::max(1, hc > 4 ? hc - 2 : hc);
+        num_threads_ = nc_auto_cpu_threads();
     } else {
         num_threads_ = std::max(1, num_threads);
     }

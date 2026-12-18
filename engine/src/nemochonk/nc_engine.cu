@@ -1028,7 +1028,7 @@ struct NcEngine::Impl {
         if (cur_off > 0) m.host_arena.reset(new uint8_t[cur_off]);
 
         // Load host-resident experts in parallel
-        const int n_thr = std::min(16, std::max(1, (int)std::thread::hardware_concurrency()));
+        const int n_thr = std::min(16, nc_usable_cpu_count());   // the affinity mask, not every online CPU
         std::vector<std::string> terrs((size_t)n_thr);
         std::vector<std::thread> threads;
         threads.reserve((size_t)n_thr);
@@ -1543,7 +1543,7 @@ struct NcEngine::Impl {
         m.host_arena_bytes = cur_off;
         if (cur_off > 0) m.host_arena.reset(new uint8_t[cur_off]);
 
-        const int n_thr = std::min(16, std::max(1, (int)std::thread::hardware_concurrency()));
+        const int n_thr = std::min(16, nc_usable_cpu_count());   // the affinity mask, not every online CPU
         if (cur_off > 0) {
             std::vector<std::string> terrs((size_t)n_thr);
             std::vector<std::thread> threads;
