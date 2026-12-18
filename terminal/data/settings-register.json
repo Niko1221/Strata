@@ -1417,12 +1417,12 @@
    "launch_sets": [
     {
      "file": "app/host/server/native-resources.mjs",
-     "line": 202,
+     "line": 203,
      "value": "String(gib)"
     },
     {
      "file": "app/host/server/native-resources.mjs",
-     "line": 203,
+     "line": 204,
      "value": "${gib}"
     }
    ],
@@ -6494,7 +6494,7 @@
    "launch_reads": [
     {
      "file": "terminal/setup.py",
-     "line": 9791
+     "line": 9792
     }
    ],
    "doc_mentions": [
@@ -19960,7 +19960,7 @@
     },
     {
      "file": "engine/include/strata/hip_compat/cuda_runtime.h",
-     "line": 140,
+     "line": 147,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -47571,7 +47571,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 15644,
+     "line": 15661,
      "value": "\"1\" if stream else \"0\""
     }
    ],
@@ -50735,6 +50735,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_NC_CUDA_GRAPH",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/nemochonk/nc_engine.cu",
+     "line": 3175,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "0aad1b8b45",
+   "first_date": "2026-12-18",
+   "since": null,
+   "last_commit": "0aad1b8b45",
+   "last_date": "2026-12-18",
+   "status": "opt-in",
+   "owner": "",
+   "note": "NemoChonk engine (PR 10138 nc_engine.cu): 1 replays each GDP block in a CUDA graph; off by default; same as --cuda-graph 1.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_NC_GDP_WY_MIN_T",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/nemochonk/nc_engine.cu",
+     "line": 2194,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "-1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "2800c85f4b",
+   "first_date": "2026-12-18",
+   "since": null,
+   "last_commit": "2800c85f4b",
+   "last_date": "2026-12-18",
+   "status": "research",
+   "owner": "",
+   "note": "NemoChonk engine: the prompt length from which the chunked WY form of the GDP scan is used instead of the sequential one; a tuning knob, no person sets it.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_NIB_GU_PROTO",
    "backends": [
     "cuda-hip"
@@ -52454,7 +52520,7 @@
    "launch_reads": [
     {
      "file": "terminal/setup.py",
-     "line": 9790
+     "line": 9791
     }
    ],
    "doc_mentions": [
@@ -53783,6 +53849,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PCIE_COLD_PREFILL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/nemochonk/nc_engine.cu",
+     "line": 3810,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "-1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "da98c6128c",
+   "first_date": "2026-12-18",
+   "since": null,
+   "last_commit": "a31f10fdb4",
+   "last_date": "2026-12-18",
+   "status": "default",
+   "owner": "",
+   "note": "NemoChonk engine: 1 (the default) streams cold host-RAM experts over PCIe during a prefill of 32 tokens or more on sm_80+; 0 turns it off.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PCIE_FAST_LINK",
    "backends": [
     "cuda-hip"
@@ -54194,6 +54293,18 @@
      "line": 598,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/nemochonk/nc_engine.cu",
+     "line": 3263,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/nemochonk/nc_main.cpp",
+     "line": 838,
+     "backend": "cuda-hip",
+     "fn": "getenv"
     }
    ],
    "parse": "int",
@@ -54218,8 +54329,8 @@
    "first_commit": "7e1f6a04fa",
    "first_date": "2026-11-27",
    "since": "v0.2.24",
-   "last_commit": "e915403ad6",
-   "last_date": "2026-12-01",
+   "last_commit": "9b8726cd7b",
+   "last_date": "2026-12-18",
    "status": "opt-in",
    "owner": "core",
    "note": "Opt-in (PR #7310, reviewed 2026-12-01): with --peer-device, the peer card raises a layer's flag itself through a mapped host word when the host has nothing left to do for the layer. Exact: the same tokens as without it. See docs/SECOND_GPU.md.",
@@ -78541,12 +78652,12 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 9765,
+     "line": 9766,
      "value": "6"
     },
     {
      "file": "app/host/server/native-resources.mjs",
-     "line": 145,
+     "line": 146,
      "value": "String(reserve)"
     }
    ],
@@ -83983,7 +84094,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 13181,
+     "line": 13198,
      "value": "1"
     }
    ],
@@ -88593,6 +88704,39 @@
    "status": "research",
    "owner": "core",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_TEST_MMPROJ",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/nemochonk/nc_unit_test.cpp",
+     "line": 1840,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "f47196d6c7",
+   "first_date": "2026-12-18",
+   "since": null,
+   "last_commit": "f47196d6c7",
+   "last_date": "2026-12-18",
+   "status": "research",
+   "owner": "",
+   "note": "NemoChonk engine unit test only: the path of an mmproj file for the vision encoder test.",
    "retire_after": "",
    "retired_in": ""
   },
