@@ -89,7 +89,7 @@ std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
 bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error) {
     if (upto < 0 || upto > st.max_cells || st.n_pages < 0 || l.cells / l.page_size > st.n_pages ||
         st.kv_mode < 0 || st.kv_mode > 2 || st.n_slots <= 0 ||
-        (st.kv_mode == 0 && st.n_slots < st.n_pages) ||
+        (st.kv_mode == 0 && !st.shared_kv && st.n_slots < st.n_pages) ||
         l.pooled_rows > st.idx_pooled_rows || (st.kv_mode != 0 && !st.host.present())) {
         error = "conversation snapshot: invalid K/V extent or missing authoritative host pool";
         return false;
@@ -190,6 +190,26 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     const auto src = pools(st);
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     const std::array<ConversationBuffer*,5> dst = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
+    if (st.shared_kv) {
+        const int64_t n_pages = l.cells / l.page_size;
+        for (size_t i = 0; i < 4; ++i) {
+            dst[i]->resize(sizes[i]);
+            if (sizes[i] == 0) continue;
+            if (!shared_kv_save_layer_array(*st.shared_kv, st.shared_kv_layer_idx, (int) i, n_pages,
+                    [&](size_t logical_off, const void* dev_src, size_t bytes) {
+                        return dst[i]->visit(logical_off, bytes, [&](uint8_t* p, size_t n, size_t at) {
+                            return transfer(p, static_cast<const uint8_t*>(dev_src) + (at - logical_off), n, error);
+                        });
+                    }, error))
+                return false;
+        }
+        dst[4]->resize(sizes[4]);
+        if (sizes[4] > 0 && !dst[4]->visit(0, sizes[4], [&](uint8_t* p, size_t n, size_t at) {
+                return transfer(p, src[4] ? static_cast<const uint8_t*>(src[4]) + at : nullptr, n, error);
+            }))
+            return false;
+        return true;
+    }
     for (size_t i = 0; i < dst.size(); ++i) {
         // Recopy the partial page and the indexer's moving spare row. Completed
         // pages/rows strictly before the first rewritten token remain identical.
@@ -231,6 +251,28 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
     const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     const auto dst = pools(st);
+    if (st.shared_kv) {
+        if (st.shared_kv_layer_idx == 0) {
+            shared_kv_release_from(*st.shared_kv, 0, nullptr);
+            if (upto > 0 && !shared_kv_prepare_write(*st.shared_kv, 0, upto, nullptr, error)) return false;
+        }
+        const int64_t n_pages = (upto + image.page_size - 1) / image.page_size;
+        for (size_t i = 0; i < 4; ++i) {
+            if (src[i]->size() == 0) continue;
+            if (!shared_kv_restore_layer_array(*st.shared_kv, st.shared_kv_layer_idx, (int) i, n_pages,
+                    [&](size_t logical_off, void* dev_dst, size_t bytes) {
+                        return src[i]->visit(logical_off, bytes, [&](const uint8_t* p, size_t n, size_t at) {
+                            return transfer(static_cast<uint8_t*>(dev_dst) + (at - logical_off), p, n, error);
+                        });
+                    }, error))
+                return false;
+        }
+        if (src[4]->size() > 0 && !src[4]->visit(0, src[4]->size(), [&](const uint8_t* p, size_t n, size_t at) {
+                return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
+            }))
+            return false;
+        return true;
+    }
     for (size_t i = 0; i < src.size(); ++i)
         if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);

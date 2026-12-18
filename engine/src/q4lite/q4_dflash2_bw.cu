@@ -4,13 +4,14 @@
 // and Ultra.strata's resident embed_tokens + q4_vhead_bw bit-plane S8_K head (0 MiB extra draft head VRAM!).
 #include "q4_dflash2_bw.hpp"
 #include "q4_bw.hpp"
+#include "q4_r9700_draft.hpp"
 #include "q4_spec_sample_gpu.cuh"
 #include "ling32_kernels.hpp"
 #include "strata/core/dflash2_attention_mode.hpp"
 #include "strata/core/q4_arch_switch.hpp"
 #include "strata/kernels/dflash2.hpp"
 
-#if !defined(STRATA_USE_HIP)   // ROCm has no cuda_bf16.h; the HIP build gets the stubs at the end of this file (REVIEW-NV B1)
+#if !defined(STRATA_USE_HIP)
 #include <cuda_bf16.h>
 #endif
 #include <cuda_fp16.h>
@@ -27,7 +28,133 @@
 #include <stdexcept>
 #include <unordered_set>
 
-#if !defined(STRATA_USE_HIP)
+namespace strata::q4lite {
+namespace {
+// R9700 gfx1201 helpers for native Wave32 FP16 WMMA & Q4_G64 batched draft head
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_Q4_DF2_WMMA12 1
+typedef _Float16 df2_g12_h8 __attribute__((ext_vector_type(8)));
+typedef float    df2_g12_f8 __attribute__((ext_vector_type(8)));
+__device__ __forceinline__ df2_g12_f8 df2_g12_wmma(df2_g12_h8 a, df2_g12_h8 b, df2_g12_f8 c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+}
+__device__ __forceinline__ df2_g12_h8 df2_g12_ld8(const _Float16* p) {
+    return *reinterpret_cast<const df2_g12_h8*>(p);
+}
+#endif
+
+__device__ __forceinline__ float df2_div255(uint32_t u) {
+    const float uf = __uint_as_float(u | 0x4B000000u) - 8388608.0f;
+    const float rcp = 1.0f / 255.0f;
+    const float q = uf * rcp;
+    const float r = fmaf(-q, 255.0f, uf);
+    return fmaf(r, rcp, q);
+}
+
+__device__ __forceinline__ int df2_dp4a(int a, int b, int c) {
+#if defined(STRATA_USE_HIP) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610)
+    return __dp4a(a, b, c);
+#else
+    int r = c;
+    r += static_cast<int>(static_cast<int8_t>(a)) * static_cast<int>(static_cast<int8_t>(b));
+    r += static_cast<int>(static_cast<int8_t>(a >> 8)) * static_cast<int>(static_cast<int8_t>(b >> 8));
+    r += static_cast<int>(static_cast<int8_t>(a >> 16)) * static_cast<int>(static_cast<int8_t>(b >> 16));
+    r += static_cast<int>(static_cast<int8_t>(a >> 24)) * static_cast<int>(static_cast<int8_t>(b >> 24));
+    return r;
+#endif
+}
+
+// GPU-quantize indexed rows of S8_K target lm_head -> Q4_G64 [rows, K/8] + sc [rows, K/64] (< 1 ms for 49K rows)
+__global__ void __launch_bounds__(128) k_df2_s8f_to_q4g64_idx(
+    const uint8_t* __restrict__ W, const int32_t* __restrict__ id_map,
+    int rows, int K, uint32_t* __restrict__ q4_out, float* __restrict__ sc_out) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const size_t sb_idx = static_cast<size_t>(blockIdx.x) * 4 + warp;
+    const int nsb = K >> 8;
+    const size_t total_sb = static_cast<size_t>(rows) * nsb;
+    if (sb_idx >= total_sb) return;
+    const size_t out_row = sb_idx / nsb;
+    const int sb = static_cast<int>(sb_idx % nsb);
+    const size_t src_row = id_map ? static_cast<size_t>(id_map[out_row]) : out_row;
+    const uint8_t* sbp = W + (src_row * nsb + sb) * 262;
+    const int g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
+    const float Dh = __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(sbp)));
+    const float eff = Dh * df2_div255(sbp[2 + g]);
+    const uintptr_t a = reinterpret_cast<uintptr_t>(sbp + 6 + idx0);
+    const uint32_t* wp = reinterpret_cast<const uint32_t*>(a & ~static_cast<uintptr_t>(3));
+    uint32_t w0, w1;
+    if (a & 2) {
+        const uint32_t t0 = wp[0], t1 = wp[1], t2 = wp[2];
+        w0 = __funnelshift_r(t0, t1, 16);
+        w1 = __funnelshift_r(t1, t2, 16);
+    } else {
+        w0 = wp[0];
+        w1 = wp[1];
+    }
+    int v[8], am = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        v[j] = static_cast<int>(static_cast<int8_t>((w0 >> (8 * j)) & 0xFFu));
+        v[j + 4] = static_cast<int>(static_cast<int8_t>((w1 >> (8 * j)) & 0xFFu));
+        am = max(am, max(abs(v[j]), abs(v[j + 4])));
+    }
+#pragma unroll
+    for (int off = 4; off >= 1; off >>= 1) am = max(am, __shfl_xor_sync(0xFFFFFFFFu, am, off));
+    const float inv = am > 0 ? 7.0f / static_cast<float>(am) : 0.0f;
+    uint32_t pack = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int qa = max(-7, min(7, __float2int_rn(static_cast<float>(v[j]) * inv)));
+        const int qb = max(-7, min(7, __float2int_rn(static_cast<float>(v[j + 4]) * inv)));
+        pack |= (static_cast<uint32_t>(qa + 8) | (static_cast<uint32_t>(qb + 8) << 4)) << (8 * j);
+    }
+    q4_out[out_row * (K >> 3) + sb * 32 + lane] = pack;
+    if ((lane & 7) == 0) sc_out[out_row * (K >> 6) + sb * 4 + g] = eff * (static_cast<float>(am) / 7.0f);
+}
+
+// Batched N<=8 Wave32 Q4_G64 x Q8_1 v_dot4 GEMM: reads 51 MiB shortlist weights ONCE for all 7 DFlash2 draft rows!
+// Grid: ((rows + 3) / 4), Block: 128 (4 warps = 4 output rows per block, WPR = 1).
+__global__ void __launch_bounds__(128) k_df2_shortlist_q4_q8(
+    const uint32_t* __restrict__ q4, const float* __restrict__ sc,
+    int rows, int K, const strata::ling32::gpu::Q8Blk* __restrict__ xq, int N, float* __restrict__ out) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = static_cast<int>(blockIdx.x) * 4 + warp;
+    if (row >= rows) return;
+    const int nsb = K >> 8;
+    const int ngr = K >> 6;
+    const int g = lane >> 3, sub = lane & 7;
+    const uint32_t* qr = q4 + static_cast<size_t>(row) * (K >> 3);
+    const float* er = sc + static_cast<size_t>(row) * ngr;
+    float acc[8];
+#pragma unroll
+    for (int t = 0; t < 8; ++t) acc[t] = 0.0f;
+    for (int sb = 0; sb < nsb; ++sb) {
+        const uint32_t w = qr[sb * 32 + lane];
+        const int wlo = static_cast<int>(w & 0x0F0F0F0Fu);
+        const int whi = static_cast<int>((w >> 4) & 0x0F0F0F0Fu);
+        const float eff = er[sb * 4 + g];
+        const int blk = sb * 4 + g;
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            if (t >= N) break;
+            const strata::ling32::gpu::Q8Blk& xb = xq[static_cast<size_t>(t) * ngr + blk];
+            const int xlo = *reinterpret_cast<const int*>(xb.qs + sub * 8);
+            const int xhi = *reinterpret_cast<const int*>(xb.qs + sub * 8 + 4);
+            int d = df2_dp4a(wlo, xlo, 0);
+            d = df2_dp4a(whi, xhi, d);
+            acc[t] = fmaf(eff, fmaf(xb.d, static_cast<float>(d), -xb.s), acc[t]);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < 8; ++t) {
+        if (t >= N) break;
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) acc[t] += __shfl_xor_sync(0xFFFFFFFFu, acc[t], off);
+        if (lane == 0) out[static_cast<size_t>(t) * rows + row] = acc[t];
+    }
+}
+}  // namespace
+}  // namespace strata::q4lite
 namespace strata::q4lite {
 namespace {
 
@@ -36,7 +163,7 @@ namespace L = strata::ling32::gpu;
 
 constexpr int kHd = 128;
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ uint32_t df2_f2bf16x2(float a, float b) {
     const __nv_bfloat162 h = __floats2bfloat162_rn(a, b);
     uint32_t u;
@@ -84,7 +211,7 @@ k_q4_df2_attn_part_gqa(const float* __restrict__ q,
         return;
     }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int AS16 = 136;
     constexpr int VS16 = 40;
     __shared__ __align__(16) uint16_t Qs[32 * AS16];
@@ -261,6 +388,168 @@ k_q4_df2_attn_part_gqa(const float* __restrict__ q,
         const int d_off = 2 + d_base + nd * 8 + 2 * tig;
         *reinterpret_cast<float2*>(pbase + (size_t) (q0 + g) * 130 + d_off) = make_float2(O[nd][0], O[nd][1]);
         *reinterpret_cast<float2*>(pbase + (size_t) (q0 + g + 8) * 130 + d_off) = make_float2(O[nd][2], O[nd][3]);
+    }
+#elif defined(STRATA_Q4_DF2_WMMA12)
+    // Native RDNA4 gfx1201 Wave32 FP16 WMMA GQA attention (4 waves = 128 threads, 32 queries x 32 keys/iter)
+    constexpr int AS_H = 136;
+    constexpr int VS_H = 40;
+    constexpr int PS_H = 40;
+    __shared__ __align__(16) _Float16 Qs[32 * AS_H];
+    __shared__ __align__(16) union {
+        _Float16 Ks[32 * AS_H];
+        _Float16 Vt[kHd * VS_H];
+    } KV;
+    __shared__ __align__(16) _Float16 Ps[32 * PS_H];
+    __shared__ float Sc[32 * 33];
+    __shared__ float m_s[32], l_s[32], corr_s[32];
+    __shared__ unsigned char kvalid[32];
+
+    const int wave = tid >> 5, lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
+    const int wq = wave >> 1, wk = wave & 1;
+    const int q_tile = wq * 16;
+    const int k_tile = wk * 16;
+    const int d_base = wk * 64;
+    const float scale = rsqrtf(static_cast<float>(kHd));
+
+    for (int i = tid; i < 32 * (kHd / 4); i += 128) {
+        const int qi = i / (kHd / 4), d4 = i % (kHd / 4);
+        const int row = qi >> 2, h = kvh * gqa + qgrp * 4 + (qi & 3);
+        const float4 v = *reinterpret_cast<const float4*>(q + ((size_t) row * n_head + h) * kHd + d4 * 4);
+        _Float16 h4[4] = {(_Float16)(v.x * scale), (_Float16)(v.y * scale), (_Float16)(v.z * scale), (_Float16)(v.w * scale)};
+        *reinterpret_cast<uint2*>(&Qs[qi * AS_H + d4 * 4]) = *reinterpret_cast<const uint2*>(h4);
+    }
+    if (tid < 32) { m_s[tid] = -INFINITY; l_s[tid] = 0.0f; }
+
+    df2_g12_f8 O[4];
+#pragma unroll
+    for (int dt = 0; dt < 4; ++dt) O[dt] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    const int k_end = min(k_begin + K::kDf2Chunk, nkeys);
+    auto fetch_f4 = [&](int k0, float4 (&reg)[8], const float* ring, const float* blk) {
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            const int idx = u * 128 + tid;
+            const int t = idx >> 5, d4 = idx & 31;
+            const int k = k0 + t;
+            if (k < nctx) {
+                reg[u] = *reinterpret_cast<const float4*>(ring + ((size_t) kvh * ring_slots + (lo + k) % ring_slots) * kHd + d4 * 4);
+            } else if (k < nkeys) {
+                reg[u] = *reinterpret_cast<const float4*>(blk + ((size_t)(k - nctx) * n_kv + kvh) * kHd + d4 * 4);
+            } else {
+                reg[u] = make_float4(0.f, 0.f, 0.f, 0.f);
+            }
+        }
+    };
+
+    float4 kreg[8], vreg[8];
+    fetch_f4(k_begin, kreg, kring, kblk);
+
+    for (int k0 = k_begin; k0 < k_end; k0 += 32) {
+        __syncthreads();
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            const int idx = u * 128 + tid;
+            const int t = idx >> 5, d4 = idx & 31;
+            _Float16 h4[4] = {(_Float16)kreg[u].x, (_Float16)kreg[u].y, (_Float16)kreg[u].z, (_Float16)kreg[u].w};
+            *reinterpret_cast<uint2*>(&KV.Ks[t * AS_H + d4 * 4]) = *reinterpret_cast<const uint2*>(h4);
+        }
+        if (tid < 32) {
+            const int k = k0 + tid;
+            kvalid[tid] = (!tag || k >= nctx || k >= nkeys) ? 1 : (tag[(lo + k) % ring_slots] == (ep | (int64_t)(lo + k)) ? 1 : 0);
+        }
+        fetch_f4(k0, vreg, vring, vblk);
+        __syncthreads();
+
+        // S = Q[16x128] * K^T[128x16] via gfx12 WMMA (A row=l16, B col=l16, C col=l16 & rows=8*hi+0..7)
+        df2_g12_f8 sc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int d = 0; d < kHd; d += 16) {
+            const df2_g12_h8 a = df2_g12_ld8(&Qs[(q_tile + l16) * AS_H + d + 8 * hi]);
+            const df2_g12_h8 b = df2_g12_ld8(&KV.Ks[(k_tile + l16) * AS_H + d + 8 * hi]);
+            sc = df2_g12_wmma(a, b, sc);
+        }
+        const int kt = k_tile + l16;
+        const int k_abs = k0 + kt;
+#pragma unroll
+        for (int v = 0; v < 8; ++v) {
+            const int qi = q_tile + 8 * hi + v;
+            const int row = qi >> 2;
+            bool ok = (k_abs < nkeys);
+            if (ok && k_abs < nctx) ok = (lo + k_abs) > (s + row - window) && kvalid[kt];
+            else if (ok && causal) ok = (k_abs - nctx) <= row;
+            Sc[qi * 33 + kt] = ok ? sc[v] : -INFINITY;
+        }
+        __syncthreads();
+
+        // Online softmax over 32 keys for 32 queries (4 threads/query, 8 keys/thread)
+        {
+            const int qi = tid >> 2, sub = tid & 3;
+            float v[8], tmax = -INFINITY;
+#pragma unroll
+            for (int u = 0; u < 8; ++u) { v[u] = Sc[qi * 33 + sub * 8 + u]; tmax = fmaxf(tmax, v[u]); }
+            tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, 1));
+            tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, 2));
+            const float m_old = m_s[qi];
+            const float mn = fmaxf(m_old, tmax);
+            const float corr = (m_old == -INFINITY) ? 0.0f : __expf(m_old - mn);
+            float psum = 0.0f;
+            _Float16 ph[8];
+#pragma unroll
+            for (int u = 0; u < 8; ++u) {
+                const float p = (v[u] == -INFINITY) ? 0.0f : __expf(v[u] - mn);
+                ph[u] = (_Float16)p;
+                psum += p;
+            }
+            *reinterpret_cast<uint4*>(&Ps[qi * PS_H + sub * 8]) = *reinterpret_cast<const uint4*>(ph);
+            psum += __shfl_xor_sync(0xffffffffu, psum, 1);
+            psum += __shfl_xor_sync(0xffffffffu, psum, 2);
+            if (sub == 0) { l_s[qi] = l_s[qi] * corr + psum; m_s[qi] = mn; corr_s[qi] = corr; }
+        }
+        __syncthreads();
+
+        // Stage V^T[d][t] into KV.Vt and prefetch next K tile
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            const int idx = u * 128 + tid;
+            const int t = idx >> 5, d0 = (idx & 31) * 4;
+            KV.Vt[(d0 + 0) * VS_H + t] = (_Float16)vreg[u].x;
+            KV.Vt[(d0 + 1) * VS_H + t] = (_Float16)vreg[u].y;
+            KV.Vt[(d0 + 2) * VS_H + t] = (_Float16)vreg[u].z;
+            KV.Vt[(d0 + 3) * VS_H + t] = (_Float16)vreg[u].w;
+        }
+        if (k0 + 32 < k_end) fetch_f4(k0 + 32, kreg, kring, kblk);
+        __syncthreads();
+
+        // Rescale O[4] for rows (q_tile + 8*hi + 0..7)
+        float cr[8];
+#pragma unroll
+        for (int v = 0; v < 8; ++v) cr[v] = corr_s[q_tile + 8 * hi + v];
+#pragma unroll
+        for (int dt = 0; dt < 4; ++dt) {
+#pragma unroll
+            for (int v = 0; v < 8; ++v) O[dt][v] *= cr[v];
+        }
+
+        // O += P[16x32] * V[32x64] via 2x4 gfx12 WMMA tiles
+#pragma unroll
+        for (int t = 0; t < 32; t += 16) {
+            const df2_g12_h8 pa = df2_g12_ld8(&Ps[(q_tile + l16) * PS_H + t + 8 * hi]);
+#pragma unroll
+            for (int dt = 0; dt < 4; ++dt) {
+                const df2_g12_h8 vb = df2_g12_ld8(&KV.Vt[(d_base + dt * 16 + l16) * VS_H + t + 8 * hi]);
+                O[dt] = df2_g12_wmma(pa, vb, O[dt]);
+            }
+        }
+    }
+    __syncthreads();
+    if (tid < 32) { pbase[tid * 130] = m_s[tid]; pbase[tid * 130 + 1] = l_s[tid]; }
+#pragma unroll
+    for (int dt = 0; dt < 4; ++dt) {
+        const int d_col = d_base + dt * 16 + l16;
+#pragma unroll
+        for (int v = 0; v < 8; ++v) {
+            pbase[(size_t)(q_tile + 8 * hi + v) * 130 + 2 + d_col] = O[dt][v];
+        }
     }
 #else
     // Pre-sm_80 clean FP32 fallback (1 thread per (qi, d_slice))
@@ -518,7 +807,11 @@ __global__ void k_q4_df2_extract_alt2(const int32_t* __restrict__ toptok0,
 __device__ __forceinline__ float q4_df2_q4row_at(const uint8_t* row, int idx) {
     const uint8_t* b = row + (idx >> 5) * 18;
     uint16_t dh;
+#if defined(__HIPCC__) && defined(_WIN32)  // the Windows HIP clang refuses std::memcpy in device code
+    __builtin_memcpy(&dh, b, 2);
+#else
     std::memcpy(&dh, b, 2);
+#endif
     const float d = __half2float(__ushort_as_half(dh));
     const int k = idx & 31;
     const uint8_t byte = b[2 + (k & 15)];
@@ -658,10 +951,6 @@ void Q4Dflash2::set_tap_style(const std::string& style) {
 
 bool Q4Dflash2::load(const std::string& pack_path, int device, std::string& err) {
     destroy();
-    if (!bw::env_flag_set("STRATA_BW_Q4_DF2", true)) {
-        err = "q4_dflash2: disabled by STRATA_BW_Q4_DF2=0";
-        return false;
-    }
     if (device < 0) {
         if (cudaGetDevice(&device) != cudaSuccess) {
             (void)cudaGetLastError();
@@ -669,23 +958,37 @@ bool Q4Dflash2::load(const std::string& pack_path, int device, std::string& err)
             return false;
         }
     }
+#if defined(STRATA_USE_HIP)
+    if (!r9700_df2_on(device)) {
+        err = "DFlash2 for .strata models on HIP requires STRATA_R9700_Q4=1 on Radeon AI PRO R9700 (gfx1201)";
+        return false;
+    }
+#else
+    if (!bw::env_flag_set("STRATA_BW_Q4_DF2", true)) {
+        err = "q4_dflash2: disabled by STRATA_BW_Q4_DF2=0";
+        return false;
+    }
+#endif
     cudaDeviceProp dp{};
     if (cudaGetDeviceProperties(&dp, device) != cudaSuccess) {
         (void)cudaGetLastError();
         err = "q4_dflash2: cudaGetDeviceProperties failed";
         return false;
     }
+#if !defined(STRATA_USE_HIP)
     if (dp.major < 7 || (dp.major == 7 && dp.minor < 5)) {
         err = "q4_dflash2: requires NVIDIA sm_75 or newer (Turing / RTX 20 series or newer); device is sm_" +
               std::to_string(dp.major) + std::to_string(dp.minor);
         return false;
     }
+#endif
     device_ = device;
     if (cudaSetDevice(device_) != cudaSuccess) {
         (void)cudaGetLastError();
         err = "q4_dflash2: cudaSetDevice failed";
         return false;
     }
+#if !defined(STRATA_USE_HIP)
     cudaFuncAttributes fa{};
     if (cudaFuncGetAttributes(&fa, k_q4_df2_attn_part_gqa) != cudaSuccess) {
         (void)cudaGetLastError();
@@ -693,6 +996,7 @@ bool Q4Dflash2::load(const std::string& pack_path, int device, std::string& err)
               std::to_string(dp.major) + std::to_string(dp.minor);
         return false;
     }
+#endif
 
     std::FILE* f = std::fopen(pack_path.c_str(), "rb");
     if (!f) { err = "q4_dflash2: cannot open " + pack_path; return false; }
@@ -1051,12 +1355,20 @@ bool Q4Dflash2::init(const GpuModel& target, cudaStream_t stream, std::string& e
         cc_maj = 0;
     }
     const bool force_exact_head = bw::env_flag_set("STRATA_BW_Q4_DF2_EXACT_HEAD", false);
+#if defined(STRATA_USE_HIP)
+    // HIP uses the R9700 Q4_G64 frequency-shortlist draft head (k_df2_shortlist_q4_q8); CUDA vhead_bp is unsupported on HIP.
+    use_vhead_bp_ = false;
+    (void)force_exact_head;
+    chain_on_ = r9700_df2_chain_on(device_);
+    chain_thresh_ = r9700_draft_env_sub_float("STRATA_R9700_Q4_DF2_CHAIN_THRESH", 0.45f);
+#else
     use_vhead_bp_ = target.vhead_bp.valid() && !force_exact_head && (cc_maj >= 8);
     chain_on_ = bw::df2_chain_on(device_);
     chain_thresh_ = 0.45f;
     if (const char* ct = std::getenv("STRATA_BW_Q4_DF2_CHAIN_THRESH"); ct && ct[0]) {
         chain_thresh_ = static_cast<float>(std::atof(ct));
     }
+#endif
     ndraft_ = kDrafts;
 
     auto alloc = [&](auto** p, size_t n) -> bool {
@@ -1131,7 +1443,41 @@ bool Q4Dflash2::init(const GpuModel& target, cudaStream_t stream, std::string& e
         if (!gpu::bw_vhead_scratch_alloc(vhead_sc_, kDrafts, static_cast<int>(vocab_), err)) ok = false;
         else vram_ += vhead_sc_.arena_bytes;
     } else if (ok) {
-        ok = alloc(&logits_, static_cast<size_t>(kDrafts) * static_cast<size_t>(vocab_)) &&
+        // R9700 HIP fast batched N=7 Q4_G64 BPE+special shortlist head (~51 MiB, ~0.10 ms for all 7 positions!)
+        int eff_head_v = static_cast<int>(vocab_);
+        size_t free_vram = 0, total_vram = 0;
+        const bool vram_room = (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess) && (free_vram > (192ULL << 20));
+        if (vram_room && r9700_df2_on(device_) && target.head.p && target.head.code == 8 && (target.head.cols & 255) == 0) {
+            const int req_v = r9700_df2_vocab(device_);
+            const int base_v = (req_v > 0 && req_v < static_cast<int>(vocab_)) ? req_v : static_cast<int>(vocab_);
+            std::vector<int32_t> id_vec;
+            if (base_v < static_cast<int>(vocab_) && vocab_ == 248320) {
+                id_vec.reserve(static_cast<size_t>(base_v) + 320);
+                for (int id = 0; id < base_v; ++id) id_vec.push_back(id);
+                for (int id = 151640; id < 151680; ++id) if (id >= base_v) id_vec.push_back(id);
+                for (int id = 248040; id < 248320; ++id) if (id >= base_v) id_vec.push_back(id);
+            }
+            const int rows = !id_vec.empty() ? static_cast<int>(id_vec.size()) : base_v;
+            const int K = target.head.cols;
+            const size_t nq = static_cast<size_t>(rows) * static_cast<size_t>(K >> 3);
+            const size_t ns = static_cast<size_t>(rows) * static_cast<size_t>(K >> 6);
+            bool sl_ok = alloc(&sl_q4_, nq) && alloc(&sl_sc_, ns) &&
+                         alloc(&sl_xq_, static_cast<size_t>(kDrafts) * static_cast<size_t>(K >> 6));
+            if (sl_ok && !id_vec.empty()) {
+                sl_ok = alloc(&sl_id_map_, id_vec.size()) &&
+                        cudaMemcpyAsync(sl_id_map_, id_vec.data(), id_vec.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream) == cudaSuccess;
+            }
+            if (sl_ok) {
+                const size_t total_sb = static_cast<size_t>(rows) * static_cast<size_t>(K >> 8);
+                k_df2_s8f_to_q4g64_idx<<<static_cast<unsigned>((total_sb + 3) / 4), 128, 0, stream>>>(
+                    target.head.p, sl_id_map_, rows, K, sl_q4_, sl_sc_);
+                sl_rows_ = rows;
+                eff_head_v = rows;
+                std::fprintf(stderr, "q4lite: R9700 DFlash2 Q4_G64 batched draft head: %d rows (%.1f MiB, %s)\n",
+                             rows, (nq * 4.0 + ns * 4.0) / 1048576.0, sl_id_map_ ? "BPE+specials" : "full");
+            }
+        }
+        ok = alloc(&logits_, static_cast<size_t>(kDrafts) * static_cast<size_t>(eff_head_v)) &&
              alloc(&topscratch_, static_cast<size_t>(kDrafts) * K::kDf2TopBlocks * 16 * 2);
     }
 
@@ -1158,6 +1504,8 @@ void Q4Dflash2::destroy() {
     auto fr = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
     if (device_ >= 0) cudaSetDevice(device_);
     gpu::bw_vhead_scratch_free(vhead_sc_);
+    fr(sl_q4_); fr(sl_sc_); fr(sl_id_map_); fr(sl_xq_);
+    sl_rows_ = 0;
     fr(logits_); fr(topscratch_);
     fr(topval_); fr(toptok_);
     fr(d_b1_tok_); fr(d_b1_prob_); fr(d_b1_alt_); fr(d_b1_alt_prob_); fr(d_b1_alt2_0_);
@@ -1283,6 +1631,11 @@ bool Q4Dflash2::run_block_dev(const int32_t* d_blk_pos,
         L::fwht128(fn_ + N_, fn_rot_, ndraft_, N_, s);
         if (use_vhead_bp_) {
             gpu::bw_vhead_draft_topk16(target_->vhead_bp, vhead_sc_, fn_rot_, ndraft_, topval_, toptok_, s);
+        } else if (sl_q4_ && sl_rows_ > 0 && sl_xq_) {
+            L::quant_q8(fn_rot_, sl_xq_, ndraft_, N_, false, s);
+            k_df2_shortlist_q4_q8<<<static_cast<unsigned>((sl_rows_ + 3) / 4), 128, 0, s>>>(
+                sl_q4_, sl_sc_, sl_rows_, N_, sl_xq_, ndraft_, logits_);
+            K::df2_topk(logits_, sl_rows_, sl_id_map_, ndraft_, topscratch_, topval_, toptok_, s);
         } else {
             // Fallback full head projection + df2_topk
             if (!gpu::bw_verify_dense(target_->head.p, target_->head.code, target_->head.rows, target_->head.cols,
@@ -1407,7 +1760,7 @@ std::string Q4Dflash2::report() const {
         << " D=" << N_ << " fmt=" << (q4_ ? "Q4_0" : "Q8_0")
         << (cb_q4_ ? " (selector codebooks: Q4_0 rows)" : "")
         << " attn=" << (causal_attn_ ? "causal" : "noncausal")
-        << " head=" << (use_vhead_bp_ ? "vhead_bp(0MiB)" : "full_s8k")
+        << " head=" << (use_vhead_bp_ ? "vhead_bp(0MiB)" : (sl_q4_ ? ("q4_shortlist(" + std::to_string(sl_rows_) + ")") : "full_s8k"))
         << " chain=" << (chain_on_ ? "on" : "off")
         << " vram=" << (vram_ >> 20) << "MiB taps=[";
     for (size_t i = 0; i < taps_.size(); ++i) {
@@ -1491,7 +1844,7 @@ bool Q4Dflash2Runner::decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok
     const int N_max = std::max(2, std::min(16, tree_n));
     const bool streaming = static_cast<bool>(on_token) || static_cast<bool>(should_stop);
     const bool use_cond = !streaming && !eng.has_ple() && bw::cond_loop_on(eng.opt.device);
-    const bool adaptive = !use_cond && (N_max > 8) && bw::adapt_tree_on(eng.opt.device);
+    const bool adaptive = !use_cond && (N_max > 8) && (bw::adapt_tree_on(eng.opt.device) || r9700_adapt_n_on(eng.opt.device));
     cudaStream_t st = eng.stream();
     auto is_stop = [&](int tok) -> bool {
         for (int s : stops) if (tok == s) return true;
@@ -1817,40 +2170,3 @@ bool Q4Dflash2Runner::decode_sampled(Q4Engine& eng, Q4Dflash2& df2, std::vector<
 
 }  // namespace strata::q4lite
 
-#else   // STRATA_USE_HIP: DFlash2 for .strata models is NVIDIA-only; --draft-model fails at load with a message
-namespace strata::q4lite {
-
-static const char* const kDf2HipMsg = "DFlash2 for .strata models (--draft-model / --dflash2) is NVIDIA-only; this is an AMD (HIP) build of strata-q4-lite";
-
-bool Q4Dflash2::load(const std::string&, int, std::string& err) { err = kDf2HipMsg; return false; }
-void Q4Dflash2::set_tap_style(const std::string&) {}
-bool Q4Dflash2::init(const GpuModel&, cudaStream_t, std::string& err) { err = kDf2HipMsg; return false; }
-void Q4Dflash2::destroy() {}
-void Q4Dflash2::reset(cudaStream_t) {}
-bool Q4Dflash2::ingest_taps(const float*, int, int, cudaStream_t, std::string& err) { err = kDf2HipMsg; return false; }
-bool Q4Dflash2::draft_initial(int, int, cudaStream_t, std::string& err) { err = kDf2HipMsg; return false; }
-bool Q4Dflash2::record_round_dev(const float*, const int32_t*, const int32_t*, const int32_t*, int, cudaStream_t, std::string& err) {
-    err = kDf2HipMsg;
-    return false;
-}
-std::vector<int> Q4Dflash2::capture_layers(int) const { return {}; }
-std::string Q4Dflash2::report() const { return kDf2HipMsg; }
-
-bool Q4Dflash2Runner::init(Q4Engine&, Q4Dflash2&, std::string& err) { err = kDf2HipMsg; return false; }
-void Q4Dflash2Runner::destroy() {}
-bool Q4Dflash2Runner::prefill(Q4Engine&, Q4Dflash2&, const int*, int, int&, double&, std::string& err) { err = kDf2HipMsg; return false; }
-bool Q4Dflash2Runner::decode_greedy(Q4Engine&, Q4Dflash2&, int, int, const std::vector<int>&, int, float, std::vector<int>&, Stats&, std::string& err,
-                                    const std::function<bool(int)>&, const std::function<bool()>&, bool* out_need_plain) {
-    if (out_need_plain) *out_need_plain = false;
-    err = kDf2HipMsg;
-    return false;
-}
-bool Q4Dflash2Runner::decode_sampled(Q4Engine&, Q4Dflash2&, std::vector<int>&, int&, int, const SpecSampling&, std::mt19937_64&, int, float,
-                                     const std::function<bool(int)>&, const std::function<bool()>&, Stats&, bool& out_need_plain, std::string& err) {
-    out_need_plain = false;
-    err = kDf2HipMsg;
-    return false;
-}
-
-}  // namespace strata::q4lite
-#endif  // STRATA_USE_HIP
