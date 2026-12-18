@@ -1672,14 +1672,16 @@ struct NcEngine::Impl {
     }
 
     bool gguf_load_moe_dense_only(GpuCtx& g, const std::string& bpref, const NcConfig& cfg,
-                                  MoeLayerWeights& m, std::string& err) {
+                                  MoeLayerWeights& m, bool wide_residual, std::string& err) {
         const int H = cfg.dim;
         const int L = cfg.expert_latent_dim;
         const int I = cfg.expert_hidden_dim;
         const int E = cfg.num_experts;
 
-        if (!gguf_upload_f32(g, bpref + ".hc_moe_read.weight", (size_t)cfg.num_residuals, m.d_shortcut_read_logit, err)) return false;
-        if (!gguf_upload_bf16(g, bpref + ".ffn_pre_exp_norm.weight", (size_t)H, m.shortcut_pre_norm, err)) return false;
+        if (wide_residual &&
+            !gguf_upload_f32(g, bpref + ".hc_moe_read.weight", (size_t)cfg.num_residuals, m.d_shortcut_read_logit, err)) return false;
+        if ((wide_residual || cfg.mtp_shortcut_moe) &&
+            !gguf_upload_bf16(g, bpref + ".ffn_pre_exp_norm.weight", (size_t)H, m.shortcut_pre_norm, err)) return false;
         if (!gguf_upload_linear(g, bpref + ".ffn_gate_inp.weight", E, H, m.gate, err)) return false;
         if (!gguf_upload_f32(g, bpref + ".exp_probs_b.bias", (size_t)E, m.router_biases, err)) return false;
         if (!gguf_upload_linear(g, bpref + ".ffn_latent_down.weight", L, H, m.down_proj, err)) return false;
@@ -3135,7 +3137,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             } else if (spec.ffn == FfnKind::MOE) {
                 if (!impl_->gguf_upload_bf16(g, bpref + ".ffn_norm.weight", H, bw.ffn_norm, err)) return false;
                 if (!impl_->gguf_load_wide_conn(g, bpref, "ffn", R, bw.ffn_conn, err)) return false;
-                if (!impl_->gguf_load_moe_dense_only(g, bpref, cfg_, bw.moe, err)) return false;
+                if (!impl_->gguf_load_moe_dense_only(g, bpref, cfg_, bw.moe, true, err)) return false;
                 impl_->max_eb_total = std::max(impl_->max_eb_total, bw.moe.eb.total());
             }
         } else {
@@ -3232,17 +3234,30 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!(gl.d_argmax_id    = gl.dev_alloc<int32_t>(64, err))) return false;
         if (!(gl.d_argmax_val   = gl.dev_alloc<float>(64, err))) return false;
 
-        if (opts.load_mtp && cfg_.has_mtp && impl_->st.find("mtp_linear.weight")) {
+        const bool embedded_mtp = cfg_.gguf_mtp_block >= 0 && opts.mtp_dir.empty();
+        if (opts.load_mtp && cfg_.has_mtp && (embedded_mtp || impl_->st.find("mtp_linear.weight"))) {
             auto& m = impl_->mtp;
             m.gpu_slot = n_gpus - 1;
-            if (!impl_->upload_bf16(gl, "mtp_norm_e.weight", H, m.norm_e, err)) return false;
-            if (!impl_->upload_bf16(gl, "mtp_norm_h.weight", H, m.norm_h, err)) return false;
-            if (!impl_->upload_linear(gl, "mtp_linear.weight", H, 2 * H, m.linear, err)) return false;
-            if (!impl_->upload_bf16(gl, "mtp_norm.weight", H, m.final_norm, err)) return false;
-            if (!impl_->upload_bf16(gl, "mtp_layers.0.attention_norm.weight", H, m.attn_norm, err)) return false;
-            if (!impl_->load_dsa(gl, "mtp_layers.0.attention", cfg_, m.dsa, err)) return false;
-            if (!impl_->upload_bf16(gl, "mtp_layers.0.ffn_norm.weight", H, m.ffn_norm, err)) return false;
-            if (!impl_->load_moe_dense_only(gl, "mtp_layers.0", cfg_, false, m.moe, err)) return false;
+            if (embedded_mtp) {
+                const std::string block = "blk." + std::to_string(cfg_.gguf_mtp_block);
+                if (!impl_->gguf_upload_bf16(gl, block + ".nextn.enorm.weight", H, m.norm_e, err)) return false;
+                if (!impl_->gguf_upload_bf16(gl, block + ".nextn.hnorm.weight", H, m.norm_h, err)) return false;
+                if (!impl_->gguf_upload_linear(gl, block + ".nextn.eh_proj.weight", H, 2 * H, m.linear, err)) return false;
+                if (!impl_->gguf_upload_bf16(gl, block + ".nextn.shared_head_norm.weight", H, m.final_norm, err)) return false;
+                if (!impl_->gguf_upload_bf16(gl, block + ".attn_norm.weight", H, m.attn_norm, err)) return false;
+                if (!impl_->gguf_load_dsa(gl, block, cfg_, m.dsa, err)) return false;
+                if (!impl_->gguf_upload_bf16(gl, block + ".ffn_norm.weight", H, m.ffn_norm, err)) return false;
+                if (!impl_->gguf_load_moe_dense_only(gl, block, cfg_, m.moe, false, err)) return false;
+            } else {
+                if (!impl_->upload_bf16(gl, "mtp_norm_e.weight", H, m.norm_e, err)) return false;
+                if (!impl_->upload_bf16(gl, "mtp_norm_h.weight", H, m.norm_h, err)) return false;
+                if (!impl_->upload_linear(gl, "mtp_linear.weight", H, 2 * H, m.linear, err)) return false;
+                if (!impl_->upload_bf16(gl, "mtp_norm.weight", H, m.final_norm, err)) return false;
+                if (!impl_->upload_bf16(gl, "mtp_layers.0.attention_norm.weight", H, m.attn_norm, err)) return false;
+                if (!impl_->load_dsa(gl, "mtp_layers.0.attention", cfg_, m.dsa, err)) return false;
+                if (!impl_->upload_bf16(gl, "mtp_layers.0.ffn_norm.weight", H, m.ffn_norm, err)) return false;
+                if (!impl_->load_moe_dense_only(gl, "mtp_layers.0", cfg_, false, m.moe, err)) return false;
+            }
             if (!impl_->alloc_dsa_cache(gl, m.cache, cfg_, opts, err)) return false;
             if (!(gl.d_mtp_concat     = gl.dev_alloc<__nv_bfloat16>((size_t)Tmax * 2 * H, err))) return false;
             if (!(gl.d_mtp_x          = gl.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
@@ -3447,7 +3462,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             const int mi = pr.second;
             const uint64_t* hot_ptr = (placement_.eprof_loaded && mi >= 0 && mi < cfg_.num_moe_layers)
                 ? (impl_->eprof_counts.data() + (size_t)mi * cfg_.num_experts) : nullptr;
-            const bool use_gguf_exp = impl_->is_gguf && (mp != &impl_->mtp.moe);
+            const bool use_gguf_exp = !mp->gguf_up_exps.empty();
             PeerCtx* peer_arg = (gi == 0 && impl_->peer.active()) ? &impl_->peer : nullptr;
             int peer_sl_arg   = (gi == 0 && impl_->peer.active()) ? peer_slots_per_layer : 0;
             bool ok = use_gguf_exp
