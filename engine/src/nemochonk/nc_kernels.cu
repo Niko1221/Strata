@@ -1512,12 +1512,107 @@ __global__ void k_kv_cache_append(const __nv_bfloat16* __restrict__ k,
     v_cache[dst] = v[idx];
 }
 
+__global__ void k_kv_cache_append_q8_0(const __nv_bfloat16* __restrict__ k,
+                                        const __nv_bfloat16* __restrict__ v,
+                                        uint8_t* __restrict__ k_cache,
+                                        uint8_t* __restrict__ v_cache,
+                                        int pos_start, int T, int D) {
+    const int64_t b = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int blocks_per_tok = D >> 5;
+    const int64_t total_blocks = (int64_t)T * blocks_per_tok;
+    if (b >= total_blocks) return;
+
+    const int lane = threadIdx.x & 31;
+    const int t    = (int)(b / blocks_per_tok);
+    const int blk  = (int)(b % blocks_per_tok);
+    const int64_t src_idx = (int64_t)t * D + blk * 32 + lane;
+    const int64_t dst_off = (int64_t)(pos_start + t) * (blocks_per_tok * 34) + blk * 34;
+
+    auto quant_one = [&](const __nv_bfloat16* src, uint8_t* cache) {
+        const float xf = nc_bf16_to_f32_dev(src[src_idx]);
+        float amax = fabsf(xf);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+        }
+        const float d  = amax * (1.0f / 127.0f);
+        const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        int q = __float2int_rn(xf * id);
+        q = max(-127, min(127, q));
+        uint8_t* dst = cache + dst_off;
+        if (lane == 0) {
+            *reinterpret_cast<uint16_t*>(dst) = __half_as_ushort(__float2half(d));
+        }
+        dst[2 + lane] = static_cast<uint8_t>(static_cast<int8_t>(q));
+    };
+
+    quant_one(k, k_cache);
+    quant_one(v, v_cache);
+}
+
+__global__ void k_kv_cache_append_q4_0(const __nv_bfloat16* __restrict__ k,
+                                        const __nv_bfloat16* __restrict__ v,
+                                        uint8_t* __restrict__ k_cache,
+                                        uint8_t* __restrict__ v_cache,
+                                        int pos_start, int T, int D) {
+    const int64_t b = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int blocks_per_tok = D >> 5;
+    const int64_t total_blocks = (int64_t)T * blocks_per_tok;
+    if (b >= total_blocks) return;
+
+    const int lane = threadIdx.x & 31;
+    const int t    = (int)(b / blocks_per_tok);
+    const int blk  = (int)(b % blocks_per_tok);
+    const int64_t src_idx = (int64_t)t * D + blk * 32 + lane;
+    const int64_t dst_off = (int64_t)(pos_start + t) * (blocks_per_tok * 18) + blk * 18;
+
+    auto quant_one = [&](const __nv_bfloat16* src, uint8_t* cache) {
+        const float xf = nc_bf16_to_f32_dev(src[src_idx]);
+        float vmax = xf;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float o = __shfl_xor_sync(0xffffffffu, vmax, off);
+            if (fabsf(o) > fabsf(vmax) || (fabsf(o) == fabsf(vmax) && o > vmax)) vmax = o;
+        }
+        const float d  = vmax * (-0.125f);
+        const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
+        int xi = __float2int_rn(xf * id + 8.0f);
+        xi = max(0, min(15, xi));
+        const int xi_hi = __shfl_down_sync(0xffffffffu, xi, 16);
+        uint8_t* dst = cache + dst_off;
+        if (lane == 0) {
+            *reinterpret_cast<uint16_t*>(dst) = __half_as_ushort(__float2half(d));
+        }
+        if (lane < 16) {
+            dst[2 + lane] = static_cast<uint8_t>((xi & 0xF) | ((xi_hi & 0xF) << 4));
+        }
+    };
+
+    quant_one(k, k_cache);
+    quant_one(v, v_cache);
+}
+
 void nc_kv_cache_append(const __nv_bfloat16* k, const __nv_bfloat16* v,
-                        __nv_bfloat16* k_cache, __nv_bfloat16* v_cache,
-                        int pos_start, int T, int head_dim, cudaStream_t stream) {
-    int64_t total = (int64_t)T * head_dim;
-    k_kv_cache_append<<<(int)((total + 255) / 256), 256, 0, stream>>>(
-        k, v, k_cache, v_cache, pos_start, T, head_dim);
+                        void* k_cache, void* v_cache,
+                        int pos_start, int T, int head_dim, cudaStream_t stream,
+                        NcKvType kv_type) {
+    if (T <= 0) return;
+    if (kv_type == NcKvType::BF16) {
+        int64_t total = (int64_t)T * head_dim;
+        k_kv_cache_append<<<(int)((total + 255) / 256), 256, 0, stream>>>(
+            k, v, static_cast<__nv_bfloat16*>(k_cache), static_cast<__nv_bfloat16*>(v_cache),
+            pos_start, T, head_dim);
+    } else if (kv_type == NcKvType::Q8_0) {
+        int64_t total_blocks = (int64_t)T * (head_dim >> 5);
+        k_kv_cache_append_q8_0<<<(int)((total_blocks + 7) / 8), 256, 0, stream>>>(
+            k, v, static_cast<uint8_t*>(k_cache), static_cast<uint8_t*>(v_cache),
+            pos_start, T, head_dim);
+    } else {
+        int64_t total_blocks = (int64_t)T * (head_dim >> 5);
+        k_kv_cache_append_q4_0<<<(int)((total_blocks + 7) / 8), 256, 0, stream>>>(
+            k, v, static_cast<uint8_t*>(k_cache), static_cast<uint8_t*>(v_cache),
+            pos_start, T, head_dim);
+    }
 }
 
 __global__ void k_idx_k_cache_append(const __nv_bfloat16* __restrict__ k_idx,
@@ -1849,12 +1944,43 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
     }
 }
 
+template <NcKvType KV>
+__device__ __forceinline__ void d_unpack_smem_kv8(const uint4* smem_row, int lane, float out[8]) {
+    if constexpr (KV == NcKvType::BF16) {
+        const uint4 kb = smem_row[lane];
+        const float2 p01 = nc_bf162_to_f32x2_dev(kb.x);
+        const float2 p23 = nc_bf162_to_f32x2_dev(kb.y);
+        const float2 p45 = nc_bf162_to_f32x2_dev(kb.z);
+        const float2 p67 = nc_bf162_to_f32x2_dev(kb.w);
+        out[0] = p01.x; out[1] = p01.y;
+        out[2] = p23.x; out[3] = p23.y;
+        out[4] = p45.x; out[5] = p45.y;
+        out[6] = p67.x; out[7] = p67.y;
+    } else if constexpr (KV == NcKvType::Q8_0) {
+        const uint8_t* bp = reinterpret_cast<const uint8_t*>(smem_row) + (lane >> 2) * 34;
+        const float d = __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(bp)));
+        const int8_t* qs = reinterpret_cast<const int8_t*>(bp + 2 + ((lane & 3) << 3));
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) out[i] = d * static_cast<float>(qs[i]);
+    } else {
+        const uint8_t* bp = reinterpret_cast<const uint8_t*>(smem_row) + (lane >> 2) * 18;
+        const float d = __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(bp)));
+        const uint8_t* qs = bp + 2 + ((lane & 1) << 3);
+        const int shift = (lane & 2) << 1; // 0 for low nibble (0..15), 4 for high nibble (16..31)
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            out[i] = d * static_cast<float>(((qs[i] >> shift) & 0xF) - 8);
+        }
+    }
+}
+
 // Roofline 16-Warp Shared-KV MQA FlashAttention (reads K,V ONCE across all 16 Q heads via LDG.E.128!)
-// 16 warps (512 threads) = 16 Q heads; 32 lanes x 8 BF16s = 256 head_dim; 8 KV vectors per tile in 8 KiB smem!
+// 16 warps (512 threads) = 16 Q heads; 32 lanes x 8 dims = 256 head_dim; 8 KV vectors per tile in smem!
+template <NcKvType KV>
 __global__ void __launch_bounds__(512, 2)
 k_mqa_attn_mqa16(const __nv_bfloat16* __restrict__ q,
-                 const __nv_bfloat16* __restrict__ k_cache,
-                 const __nv_bfloat16* __restrict__ v_cache,
+                 const void* __restrict__ k_cache,
+                 const void* __restrict__ v_cache,
                  const int32_t* __restrict__ sparse_idx,
                  int topk,
                  __nv_bfloat16* __restrict__ direct_out,
@@ -1876,8 +2002,11 @@ k_mqa_attn_mqa16(const __nv_bfloat16* __restrict__ q,
     const int i0     = sp * chunk;
     const int i1     = min(i0 + chunk, kv_len);
 
-    __shared__ uint4 s_k[8][32];
-    __shared__ uint4 s_v[8][32];
+    constexpr int ROW_BYTES = (KV == NcKvType::BF16) ? 512 : ((KV == NcKvType::Q8_0) ? 272 : 144);
+    constexpr int ROW_U4    = ROW_BYTES / 16; // 32 (BF16), 17 (Q8_0), 9 (Q4_0)
+    constexpr int SMEM_U4   = (KV == NcKvType::BF16) ? 32 : ((KV == NcKvType::Q8_0) ? 18 : 10);
+    __shared__ uint4 s_k[8][SMEM_U4];
+    __shared__ uint4 s_v[8][SMEM_U4];
 
     const float scale = 1.0f / 16.0f; // 1 / sqrt(256)
     const uint4 qb = __ldg(reinterpret_cast<const uint4*>(q + (int64_t)th * 256) + lane);
@@ -1899,6 +2028,8 @@ k_mqa_attn_mqa16(const __nv_bfloat16* __restrict__ q,
     const int is_v_loader = tid >> 8;        // 0 -> K, 1 -> V
     const int ld_tk       = (tid >> 5) & 7;  // 0..7
     const int ld_d8       = tid & 31;        // 0..31
+    const uint8_t* k_bytes = static_cast<const uint8_t*>(k_cache);
+    const uint8_t* v_bytes = static_cast<const uint8_t*>(v_cache);
 
     for (int base = i0; base < i1; base += 8) {
         const int cnt = min(8, i1 - base);
@@ -1906,11 +2037,11 @@ k_mqa_attn_mqa16(const __nv_bfloat16* __restrict__ q,
         if (ld_tk < cnt) {
             kv_pos = sp_row ? __ldg(sp_row + base + ld_tk) : (base + ld_tk);
         }
-        if (kv_pos >= 0) {
+        if (kv_pos >= 0 && ld_d8 < ROW_U4) {
             if (!is_v_loader) {
-                s_k[ld_tk][ld_d8] = __ldg(reinterpret_cast<const uint4*>(k_cache + (int64_t)kv_pos * 256) + ld_d8);
+                s_k[ld_tk][ld_d8] = __ldg(reinterpret_cast<const uint4*>(k_bytes + (int64_t)kv_pos * ROW_BYTES) + ld_d8);
             } else {
-                s_v[ld_tk][ld_d8] = __ldg(reinterpret_cast<const uint4*>(v_cache + (int64_t)kv_pos * 256) + ld_d8);
+                s_v[ld_tk][ld_d8] = __ldg(reinterpret_cast<const uint4*>(v_bytes + (int64_t)kv_pos * ROW_BYTES) + ld_d8);
             }
         }
         __syncthreads();
@@ -1919,35 +2050,29 @@ k_mqa_attn_mqa16(const __nv_bfloat16* __restrict__ q,
         for (int tk = 0; tk < cnt; ++tk) {
             int pos = sp_row ? __ldg(sp_row + base + tk) : (base + tk);
             if (pos < 0) continue;
-            const uint4 kb = s_k[tk][lane];
-            const float2 k01 = nc_bf162_to_f32x2_dev(kb.x);
-            const float2 k23 = nc_bf162_to_f32x2_dev(kb.y);
-            const float2 k45 = nc_bf162_to_f32x2_dev(kb.z);
-            const float2 k67 = nc_bf162_to_f32x2_dev(kb.w);
-            float dot = q0 * k01.x + q1 * k01.y
-                      + q2 * k23.x + q3 * k23.y
-                      + q4 * k45.x + q5 * k45.y
-                      + q6 * k67.x + q7 * k67.y;
+            float kv[8];
+            d_unpack_smem_kv8<KV>(s_k[tk], lane, kv);
+            float dot = q0 * kv[0] + q1 * kv[1]
+                      + q2 * kv[2] + q3 * kv[3]
+                      + q4 * kv[4] + q5 * kv[5]
+                      + q6 * kv[6] + q7 * kv[7];
             float qk = warp_reduce_sum(dot);
 
             float new_max = fmaxf(m_max, qk);
             float alpha   = (m_max == -FLT_MAX) ? 0.0f : __expf(m_max - new_max);
             float p       = __expf(qk - new_max);
 
-            const uint4 vb = s_v[tk][lane];
-            const float2 v01 = nc_bf162_to_f32x2_dev(vb.x);
-            const float2 v23 = nc_bf162_to_f32x2_dev(vb.y);
-            const float2 v45 = nc_bf162_to_f32x2_dev(vb.z);
-            const float2 v67 = nc_bf162_to_f32x2_dev(vb.w);
+            float vv[8];
+            d_unpack_smem_kv8<KV>(s_v[tk], lane, vv);
 
-            a0 = fmaf(a0, alpha, p * v01.x);
-            a1 = fmaf(a1, alpha, p * v01.y);
-            a2 = fmaf(a2, alpha, p * v23.x);
-            a3 = fmaf(a3, alpha, p * v23.y);
-            a4 = fmaf(a4, alpha, p * v45.x);
-            a5 = fmaf(a5, alpha, p * v45.y);
-            a6 = fmaf(a6, alpha, p * v67.x);
-            a7 = fmaf(a7, alpha, p * v67.y);
+            a0 = fmaf(a0, alpha, p * vv[0]);
+            a1 = fmaf(a1, alpha, p * vv[1]);
+            a2 = fmaf(a2, alpha, p * vv[2]);
+            a3 = fmaf(a3, alpha, p * vv[3]);
+            a4 = fmaf(a4, alpha, p * vv[4]);
+            a5 = fmaf(a5, alpha, p * vv[5]);
+            a6 = fmaf(a6, alpha, p * vv[6]);
+            a7 = fmaf(a7, alpha, p * vv[7]);
             l_sum = fmaf(l_sum, alpha, p);
             m_max = new_max;
         }
@@ -1974,9 +2099,31 @@ k_mqa_attn_mqa16(const __nv_bfloat16* __restrict__ q,
     }
 }
 
+template <NcKvType KV>
+__device__ __forceinline__ float d_load_kv_elem(const void* cache, int kv_pos, int d, int head_dim) {
+    if constexpr (KV == NcKvType::BF16) {
+        return nc_bf16_to_f32_dev(static_cast<const __nv_bfloat16*>(cache)[(int64_t)kv_pos * head_dim + d]);
+    } else if constexpr (KV == NcKvType::Q8_0) {
+        const int blk = d >> 5;
+        const int sub = d & 31;
+        const uint8_t* bp = static_cast<const uint8_t*>(cache) + (int64_t)kv_pos * ((head_dim >> 5) * 34) + blk * 34;
+        const float scale = __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(bp)));
+        return scale * static_cast<float>(reinterpret_cast<const int8_t*>(bp + 2)[sub]);
+    } else {
+        const int blk = d >> 5;
+        const int sub = d & 31;
+        const uint8_t* bp = static_cast<const uint8_t*>(cache) + (int64_t)kv_pos * ((head_dim >> 5) * 18) + blk * 18;
+        const float scale = __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(bp)));
+        const uint8_t b = bp[2 + (sub & 15)];
+        const int q = ((sub < 16) ? (b & 0xF) : (b >> 4)) - 8;
+        return scale * static_cast<float>(q);
+    }
+}
+
+template <NcKvType KV>
 __global__ void k_mqa_attn_split(const __nv_bfloat16* __restrict__ q,
-                                 const __nv_bfloat16* __restrict__ k_cache,
-                                 const __nv_bfloat16* __restrict__ v_cache,
+                                 const void* __restrict__ k_cache,
+                                 const void* __restrict__ v_cache,
                                  const int32_t* __restrict__ sparse_idx,
                                  int topk,
                                  float* __restrict__ partial_out,
@@ -2006,7 +2153,7 @@ __global__ void k_mqa_attn_split(const __nv_bfloat16* __restrict__ q,
     for (int i = i0; i < i1; ++i) {
         int kv_pos = sp_row ? sp_row[i] : i;
         if (kv_pos < 0) continue;
-        float k_val = nc_bf16_to_f32_dev(k_cache[(int64_t)kv_pos * 256 + d]);
+        float k_val = d_load_kv_elem<KV>(k_cache, kv_pos, d, 256);
         float dot = warp_reduce_sum(q_val * k_val);
         if (lane == 0) s_dot[wid] = dot;
         __syncthreads();
@@ -2016,7 +2163,7 @@ __global__ void k_mqa_attn_split(const __nv_bfloat16* __restrict__ q,
         float new_max = fmaxf(m_max, qk);
         float alpha   = (m_max == -FLT_MAX) ? 0.0f : expf(m_max - new_max);
         float p       = expf(qk - new_max);
-        float v_val   = nc_bf16_to_f32_dev(v_cache[(int64_t)kv_pos * 256 + d]);
+        float v_val   = d_load_kv_elem<KV>(v_cache, kv_pos, d, 256);
         acc   = fmaf(acc, alpha, p * v_val);
         l_sum = fmaf(l_sum, alpha, p);
         m_max = new_max;
@@ -2065,13 +2212,14 @@ __global__ void k_mqa_attn_merge(const float* __restrict__ partial_out,
 }
 
 void nc_mqa_attention(const __nv_bfloat16* q,
-                      const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
+                      const void* k_cache, const void* v_cache,
                       const int32_t* sparse_idx, int topk,
                       __nv_bfloat16* out,
                       float* split_out_scratch, float* split_ml_scratch,
                       int pos_start, int T, int n_heads, int head_dim,
                       cudaStream_t stream,
-                      uint8_t* out_act_q8) {
+                      uint8_t* out_act_q8,
+                      NcKvType kv_type) {
     int max_kv = sparse_idx ? topk : (pos_start + T);
     const int K_tot = n_heads * head_dim;
     if (head_dim == 256 && (n_heads & 15) == 0) {
@@ -2081,9 +2229,19 @@ void nc_mqa_attention(const __nv_bfloat16* q,
         else if (T <= 6 && max_kv >= 256) n_splits = 8;
         else if (T <= 16 && max_kv >= 512) n_splits = 4;
         dim3 grid(T * (n_heads >> 4), n_splits);
-        k_mqa_attn_mqa16<<<grid, 512, 0, stream>>>(
-            q, k_cache, v_cache, sparse_idx, topk,
-            out, split_out_scratch, split_ml_scratch, pos_start, n_heads, n_splits);
+        if (kv_type == NcKvType::BF16) {
+            k_mqa_attn_mqa16<NcKvType::BF16><<<grid, 512, 0, stream>>>(
+                q, k_cache, v_cache, sparse_idx, topk,
+                out, split_out_scratch, split_ml_scratch, pos_start, n_heads, n_splits);
+        } else if (kv_type == NcKvType::Q8_0) {
+            k_mqa_attn_mqa16<NcKvType::Q8_0><<<grid, 512, 0, stream>>>(
+                q, k_cache, v_cache, sparse_idx, topk,
+                out, split_out_scratch, split_ml_scratch, pos_start, n_heads, n_splits);
+        } else {
+            k_mqa_attn_mqa16<NcKvType::Q4_0><<<grid, 512, 0, stream>>>(
+                q, k_cache, v_cache, sparse_idx, topk,
+                out, split_out_scratch, split_ml_scratch, pos_start, n_heads, n_splits);
+        }
         if (n_splits > 1) {
             const bool fuse_q8 = (out_act_q8 != nullptr && T == 1);
             k_mqa_attn_merge<<<T * n_heads, 256, 0, stream>>>(
@@ -2098,9 +2256,19 @@ void nc_mqa_attention(const __nv_bfloat16* q,
     else if (T <= 16 && max_kv >= 512) n_splits = 4;
 
     dim3 grid(T * n_heads, n_splits);
-    k_mqa_attn_split<<<grid, head_dim, 0, stream>>>(
-        q, k_cache, v_cache, sparse_idx, topk,
-        split_out_scratch, split_ml_scratch, pos_start, n_heads, n_splits);
+    if (kv_type == NcKvType::BF16) {
+        k_mqa_attn_split<NcKvType::BF16><<<grid, head_dim, 0, stream>>>(
+            q, k_cache, v_cache, sparse_idx, topk,
+            split_out_scratch, split_ml_scratch, pos_start, n_heads, n_splits);
+    } else if (kv_type == NcKvType::Q8_0) {
+        k_mqa_attn_split<NcKvType::Q8_0><<<grid, head_dim, 0, stream>>>(
+            q, k_cache, v_cache, sparse_idx, topk,
+            split_out_scratch, split_ml_scratch, pos_start, n_heads, n_splits);
+    } else {
+        k_mqa_attn_split<NcKvType::Q4_0><<<grid, head_dim, 0, stream>>>(
+            q, k_cache, v_cache, sparse_idx, topk,
+            split_out_scratch, split_ml_scratch, pos_start, n_heads, n_splits);
+    }
     const bool fuse_q8 = (out_act_q8 != nullptr && T == 1 && (head_dim & 31) == 0);
     k_mqa_attn_merge<<<T * n_heads, head_dim, 0, stream>>>(
         split_out_scratch, split_ml_scratch, out, n_splits,
