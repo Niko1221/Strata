@@ -124,7 +124,7 @@ public:
         const int64_t kvw = g.n_head_kv * g.head_dim;
         for (int64_t l = 0; l < g.n_layers; ++l) {
             if (core::is_qsa_layer(g, l)) {
-                kv_[(size_t) l].assign((size_t) (kInitialContext * kvw), 0.0f);
+                kv_[(size_t) l].assign((size_t) (2 * kInitialContext * kvw), 0.0f);
                 idxk_[(size_t) l].assign((size_t) (kInitialContext * g.idx_key_dim), 0.0f);
             } else {
                 ssm_[(size_t) l].assign((size_t) (gr_ * sd_ * sd_), 0.0f);
@@ -276,7 +276,7 @@ private:
         const int64_t kvw = g.n_head_kv * g.head_dim;
         for (int64_t l = 0; l < g.n_layers; ++l) {
             if (core::is_qsa_layer(g, l)) {
-                kv_[(size_t) l].resize((size_t) (want * kvw), 0.0f);   // resize keeps the earlier tokens
+                kv_[(size_t) l].resize((size_t) (2 * want * kvw), 0.0f);   // resize keeps the earlier tokens
                 idxk_[(size_t) l].resize((size_t) (want * g.idx_key_dim), 0.0f);
             }
         }
@@ -327,9 +327,9 @@ private:
             gemv(mk, x.data(), k.data(), 0, kvw);
             gemv(mv, x.data(), v.data(), 0, kvw);
         }
-        // this position's K/V
-        std::copy(k.begin(), k.end(), kv_[(size_t) l].begin() + (ptrdiff_t) (pos_ * kvw));
-        std::copy(v.begin(), v.end(), kv_[(size_t) l].begin() + (ptrdiff_t) (pos_ * kvw + kvw));
+        // this position's K/V, two blocks per position ([K | V])
+        std::copy(k.begin(), k.end(), kv_[(size_t) l].begin() + (ptrdiff_t) (2 * pos_ * kvw));
+        std::copy(v.begin(), v.end(), kv_[(size_t) l].begin() + (ptrdiff_t) (2 * pos_ * kvw + kvw));
         // the sparse indexer: one key per position, a score per position, the top `indexer_top_k` kept
         std::vector<int64_t> allowed;
         if (g.idx_q_heads > 0 && g.idx_key_dim > 0) {
@@ -384,7 +384,7 @@ private:
             const float* qh = q.data() + h * D;
             float best = -std::numeric_limits<float>::infinity();
             for (size_t i = 0; i < allowed.size(); ++i) {
-                const float* kk = kv_[(size_t) l].data() + allowed[i] * kvw + kvh * D;
+                const float* kk = kv_[(size_t) l].data() + allowed[i] * 2 * kvw + kvh * D;
                 float s = 0.0f;
                 for (int64_t d = 0; d < D; ++d) s += qh[d] * kk[d];
                 sc[i] = s * scale;
@@ -397,7 +397,7 @@ private:
             }
             for (size_t i = 0; i < allowed.size(); ++i) {
                 const float p = prob[i] / sum;
-                const float* vv = kv_[(size_t) l].data() + allowed[i] * kvw + kvw + kvh * D;
+                const float* vv = kv_[(size_t) l].data() + allowed[i] * 2 * kvw + kvw + kvh * D;
                 for (int64_t d = 0; d < D; ++d) out[(size_t) (h * D + d)] += p * vv[d];
             }
         }
@@ -491,8 +491,9 @@ private:
         }
         // the Mamba-2 output gate, the per-v-head RMS norm, then the output projection
         for (int64_t i = 0; i < gr_ * sv_; ++i) o[(size_t) i] *= silu(z[(size_t) i]);
-        const float* sn = need_vec(tn(l, "ssm_norm.weight"), sv_);
-        for (int64_t h = 0; h < gr_; ++h) rms_norm(o.data() + h * sv_, sn, sv_, cfg_.rms_eps);
+        // the norm's weight has one entry per value element (ssm.inner_size wide): head h reads its own slice
+        const float* sn = need_vec(tn(l, "ssm_norm.weight"), gr_ * sv_);
+        for (int64_t h = 0; h < gr_; ++h) rms_norm(o.data() + h * sv_, sn + h * sv_, sv_, cfg_.rms_eps);
         Mat mo = layer_mat(l, "attn_output.weight", N, gr_ * sv_);
         gemv(mo, o.data(), x.data(), 0, N);
     }

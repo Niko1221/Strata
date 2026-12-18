@@ -82,7 +82,11 @@ public:
         size_t shard = 0;
         const TensorInfo* t = model_.find(name, &shard);
         if (t == nullptr) return nullptr;
-        if (t->shape.size() != 1 || (int64_t) t->shape[0] != n)
+        // The real packs pad these vectors with trailing 1s ([3,1,1,1]), so accept any
+        // shape whose first dimension is n and whose other dimensions are all 1.
+        const bool vector_of_n = !t->shape.empty() && (int64_t) t->shape[0] == n &&
+            std::all_of(t->shape.begin() + 1, t->shape.end(), [](int64_t d) { return d == 1; });
+        if (!vector_of_n)
             throw std::runtime_error("NemoChonk runner: " + name + " is not a vector of " + std::to_string(n));
         auto it = vecs_.find(name);
         if (it == vecs_.end()) {
