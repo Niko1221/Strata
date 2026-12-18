@@ -8,12 +8,6 @@
 #include <cstdio>
 #include <cstdlib>
 
-#ifndef NCX_W1R
-#define NCX_W1R 4
-#endif
-#ifndef NCX_W2P
-#define NCX_W2P 4
-#endif
 
 namespace ncx {
 
@@ -120,6 +114,7 @@ __global__ void k_latent_prep(const __nv_bfloat16* __restrict__ z, int L, float*
 }
 
 // W1: h[p][r] = dot(row r of w1 (4096 x 768), x), one warp per row; grid (4096/8, P)
+template <int NCX_W1R>
 __global__ void k_expert_w1(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
                             const __nv_bfloat16* __restrict__ zb, const uint8_t* __restrict__ e8p, int K10,
                             float* __restrict__ h) {
@@ -193,6 +188,7 @@ __global__ void k_expert_act(const ExpDesc* __restrict__ tab, const int* __restr
 }
 
 // W2: y[p][r] = dot(row r of w2 (768 x 4096), a[p]); grid (768/8, P)
+template <int NCX_W2P>
 __global__ void k_expert_w2(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
                             const float* __restrict__ hbuf, float clamp_scale, const uint8_t* __restrict__ e8p, float* __restrict__ y) {
     constexpr int ROWS = 768, COLS = 4096;
@@ -248,6 +244,121 @@ __global__ void k_expert_w2(const ExpDesc* __restrict__ tab, const int* __restri
     }
 }
 
+// ---- int8-activation variants (dp4a): the latent / the activation is quantised to int8 per 64-group in the prologue ----
+template <int W1R>
+__global__ void k_expert_w1q(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
+                             const __nv_bfloat16* __restrict__ zb, const uint8_t* __restrict__ e8p, int K10, float* __restrict__ h) {
+    constexpr int ROWS = 4096, COLS = 768;
+    __shared__ __align__(16) int xq[COLS / 4];
+    __shared__ float xsc[COLS / 64];
+    const int p = pl ? pl[blockIdx.y] : blockIdx.y;
+    const int t = p / K10;
+    const ExpDesc d = tab[ids[p]];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (warp < COLS / 128) {
+        float v[4];
+        const __nv_bfloat16* zr = zb + (size_t)t * COLS + warp * 128 + lane * 4;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = __bfloat162float(zr[i]);
+        if (d.flags & 1) warp_fwht128(v, lane);
+        float sc;
+        const uint32_t w = quant4_group(v, lane, &sc);
+        xq[warp * 32 + lane] = (int)w;
+        if ((lane & 15) == 0) xsc[warp * 2 + (lane >> 4)] = sc;
+    }
+    __syncthreads();
+    const int r0 = (blockIdx.x * 8 + warp) * W1R;
+    SbRaw rr[W1R][COLS / 256];
+    #pragma unroll
+    for (int j = 0; j < W1R; ++j)
+        #pragma unroll
+        for (int sbi = 0; sbi < COLS / 256; ++sbi) sb_load1(d.c1, d.base, ROWS, COLS, r0 + j, sbi, lane, rr[j][sbi]);
+    #pragma unroll
+    for (int j = 0; j < W1R; ++j)
+        #pragma unroll
+        for (int sbi = 0; sbi < COLS / 256; ++sbi) sb_load2(d.c1, rr[j][sbi], e8p);
+    int x0[COLS / 256], x1[COLS / 256];
+    float xs_[COLS / 256];
+    #pragma unroll
+    for (int sbi = 0; sbi < COLS / 256; ++sbi) {
+        x0[sbi] = xq[sbi * 64 + 2 * lane];
+        x1[sbi] = xq[sbi * 64 + 2 * lane + 1];
+        xs_[sbi] = xsc[sbi * 4 + (lane >> 3)];
+    }
+    float acc[W1R];
+    #pragma unroll
+    for (int j = 0; j < W1R; ++j) {
+        acc[j] = 0.f;
+        #pragma unroll
+        for (int sbi = 0; sbi < COLS / 256; ++sbi) acc[j] += sb_dot_q(d.c1, rr[j][sbi], x0[sbi], x1[sbi], xs_[sbi]);
+    }
+    #pragma unroll
+    for (int j = 0; j < W1R; ++j) {
+        float v = acc[j];
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if (lane == 0) h[(size_t)p * ROWS + r0 + j] = v;
+    }
+}
+
+template <int W2P>
+__global__ void k_expert_w2q(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
+                             const float* __restrict__ hbuf, float clamp_scale, const uint8_t* __restrict__ e8p, float* __restrict__ y) {
+    constexpr int ROWS = 768, COLS = 4096;
+    __shared__ __align__(16) int xq[COLS / 4];
+    __shared__ float xsc[COLS / 64];
+    const int p = pl ? pl[blockIdx.y] : blockIdx.y;
+    const ExpDesc d = tab[ids[p]];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    for (int ch = warp; ch < COLS / 128; ch += 8) {
+        const float4 hv = *reinterpret_cast<const float4*>(hbuf + (size_t)p * COLS + ch * 128 + lane * 4);
+        float v[4] = {act_relu2(hv.x, clamp_scale), act_relu2(hv.y, clamp_scale), act_relu2(hv.z, clamp_scale), act_relu2(hv.w, clamp_scale)};
+        if (d.flags & 2) warp_fwht128(v, lane);
+        float sc;
+        const uint32_t w = quant4_group(v, lane, &sc);
+        xq[ch * 32 + lane] = (int)w;
+        if ((lane & 15) == 0) xsc[ch * 2 + (lane >> 4)] = sc;
+    }
+    __syncthreads();
+    const uint8_t* base = d.base + d.w2off;
+    __shared__ float part[8][8];
+    for (int ps = 0; ps < W2P; ++ps) {
+        const int r0 = (blockIdx.x * W2P + ps) * 8;
+        SbRaw rr[8][2];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            sb_load1(d.c2, base, ROWS, COLS, r0 + j, warp, lane, rr[j][0]);
+            sb_load1(d.c2, base, ROWS, COLS, r0 + j, warp + 8, lane, rr[j][1]);
+        }
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            sb_load2(d.c2, rr[j][0], e8p);
+            sb_load2(d.c2, rr[j][1], e8p);
+        }
+        const int xa0 = xq[warp * 64 + 2 * lane], xa1 = xq[warp * 64 + 2 * lane + 1];
+        const int xb0 = xq[(warp + 8) * 64 + 2 * lane], xb1 = xq[(warp + 8) * 64 + 2 * lane + 1];
+        const float sa = xsc[warp * 4 + (lane >> 3)], sb = xsc[(warp + 8) * 4 + (lane >> 3)];
+        float acc[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) acc[j] = sb_dot_q(d.c2, rr[j][0], xa0, xa1, sa) + sb_dot_q(d.c2, rr[j][1], xb0, xb1, sb);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            float v = acc[j];
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+            if (lane == 0) part[warp][j] = v;
+        }
+        __syncthreads();
+        if (threadIdx.x < 8) {
+            float s = 0.f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) s += part[w][threadIdx.x];
+            y[(size_t)p * ROWS + r0 + threadIdx.x] = s;
+        }
+        __syncthreads();
+    }
+}
+
 __global__ void k_expert_combine(const float* __restrict__ y, const float* __restrict__ wts, int K10,
                                  __nv_bfloat16* __restrict__ out) {
     const int t = blockIdx.x;
@@ -261,6 +372,9 @@ __global__ void k_expert_combine(const float* __restrict__ y, const float* __res
 void (*g_probe)(const char*) = nullptr;
 int g_expert_mode = 0;  // kbench only: 1 = w1 kernel only, 2 = w2 kernel only
 #include "ncx_expert_grouped.inc"
+int g_w1r = 4, g_w2p = 4;  // launch shapes from the arch table (ncx_arch.hpp)
+int g_expert_int8 = 0;      // int8 activations + dp4a expert kernels (arch table / NCX_EXPERT_INT8)
+void set_expert_shapes(int w1r, int w2p, int int8) { g_w1r = w1r; g_w2p = w2p; g_expert_int8 = int8; }
 void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaStream_t st) {
     sc.z = z;  // the latent transform now happens inside the w1 kernel (no separate launch)
 }
@@ -270,9 +384,35 @@ void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pair
     if (np <= 0) return;
     if (!d_pairs && launch_expert_pairs_grouped(tab, d_ids, np, K10, clamp_scale, e8p, sc, st)) return;
     if (g_probe) g_probe("x_prep");
-    if (g_expert_mode != 2) k_expert_w1<<<dim3(4096 / (8 * NCX_W1R), np), 256, 0, st>>>(tab, d_ids, d_pairs, sc.z, e8p, K10, sc.h);
+    if (g_expert_mode != 2) {
+        const dim3 g1(4096 / (8 * g_w1r), np);
+        if (g_expert_int8) {
+            switch (g_w1r) {
+                case 1: k_expert_w1q<1><<<g1, 256, 0, st>>>(tab, d_ids, d_pairs, sc.z, e8p, K10, sc.h); break;
+                case 2: k_expert_w1q<2><<<g1, 256, 0, st>>>(tab, d_ids, d_pairs, sc.z, e8p, K10, sc.h); break;
+                default: k_expert_w1q<4><<<g1, 256, 0, st>>>(tab, d_ids, d_pairs, sc.z, e8p, K10, sc.h); break;
+            }
+        } else switch (g_w1r) {
+            case 1: k_expert_w1<1><<<g1, 256, 0, st>>>(tab, d_ids, d_pairs, sc.z, e8p, K10, sc.h); break;
+            case 2: k_expert_w1<2><<<g1, 256, 0, st>>>(tab, d_ids, d_pairs, sc.z, e8p, K10, sc.h); break;
+            default: k_expert_w1<4><<<g1, 256, 0, st>>>(tab, d_ids, d_pairs, sc.z, e8p, K10, sc.h); break;
+        }
+    }
     if (g_probe) g_probe("x_w1");
-    if (g_expert_mode != 1) k_expert_w2<<<dim3(768 / (8 * NCX_W2P), np), 256, 4096 * sizeof(float), st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, e8p, sc.y);
+    if (g_expert_mode != 1) {
+        const dim3 g2(768 / (8 * g_w2p), np);
+        if (g_expert_int8) {
+            switch (g_w2p) {
+                case 1: k_expert_w2q<1><<<g2, 256, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, e8p, sc.y); break;
+                case 2: k_expert_w2q<2><<<g2, 256, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, e8p, sc.y); break;
+                default: k_expert_w2q<4><<<g2, 256, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, e8p, sc.y); break;
+            }
+        } else switch (g_w2p) {
+            case 1: k_expert_w2<1><<<g2, 256, 4096 * sizeof(float), st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, e8p, sc.y); break;
+            case 2: k_expert_w2<2><<<g2, 256, 4096 * sizeof(float), st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, e8p, sc.y); break;
+            default: k_expert_w2<4><<<g2, 256, 4096 * sizeof(float), st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, e8p, sc.y); break;
+        }
+    }
     if (g_probe) g_probe("x_w2");
 }
 void launch_expert_combine(const float* y, const float* wts, int T, int K10, __nv_bfloat16* z_out, cudaStream_t st) {
@@ -459,6 +599,34 @@ void launch_gemv_q8f_bf16(const int8_t* q, const float* sc, const __nv_bfloat16*
 }
 void launch_gemv_q8f_f32(const int8_t* q, const float* sc, const __nv_bfloat16* x, int N, int K, bool fwht, float* y, cudaStream_t st) {
     gemv_fused_dispatch<false, float>(q, sc, x, N, K, fwht, 0.f, y, st);
+}
+
+// CPU-computed expert outputs go into their pair rows of the y buffer (the combine kernel then sums all ten per token)
+__global__ void k_scatter_rows(const float* __restrict__ src, const int* __restrict__ pidx, int n, float* __restrict__ y) {
+    const int r = blockIdx.x;
+    if (r >= n) return;
+    for (int j = threadIdx.x; j < 768; j += blockDim.x) y[(size_t)pidx[r] * 768 + j] = src[(size_t)r * 768 + j];
+}
+void launch_scatter_rows(const float* src, const int* pidx, int n, float* y, cudaStream_t st) {
+    if (n > 0) k_scatter_rows<<<n, 256, 0, st>>>(src, pidx, n, y);
+}
+
+// kbench helper: plain 16-byte streaming read of the selected slabs (upper bound of what any expert kernel can reach at this size)
+__global__ void k_stream_slabs(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, int np, const uint32_t* __restrict__ nbytes,
+                               unsigned long long* __restrict__ sink) {
+    const int p = blockIdx.y;
+    if (p >= np) return;
+    const uint4* b = reinterpret_cast<const uint4*>(tab[ids[p]].base);
+    const uint32_t n16 = nbytes[p] / 16;
+    unsigned long long acc = 0;
+    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n16; i += gridDim.x * blockDim.x) {
+        const uint4 v = __ldcs(b + i);
+        acc += v.x ^ v.y ^ v.z ^ v.w;
+    }
+    if (acc == 0x123456789ull) sink[0] = acc;
+}
+void launch_stream_slabs(const ExpDesc* tab, const int* ids, int np, const uint32_t* nbytes, unsigned long long* sink, int blocks_x, cudaStream_t st) {
+    k_stream_slabs<<<dim3(blocks_x, np), 256, 0, st>>>(tab, ids, np, nbytes, sink);
 }
 
 // Draft head helper: per row of n floats -> top-8 positions + values (descending) and the softmax maximum 1 / sum(exp(x - max)).
