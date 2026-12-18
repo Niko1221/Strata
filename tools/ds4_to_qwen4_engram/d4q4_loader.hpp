@@ -1,12 +1,16 @@
-// d4q4_loader.hpp - C++20 header-only D4Q4 v2 loader & forward hook for strata::kernels::ple_block.
+// d4q4_loader.hpp - C++20 header-only, allocation-free D4Q4 v2 loader & forward reference
+// for strata::kernels::ple_block integration.
 // Maps frozen DS41214 Engram (L1 + L14, 6144-d each) into Qwen4-35B PLE embedding space (2048-d).
+//
+// NOTE: This header provides the host reference and pre-allocated Scratch contract (zero heap
+// allocations on the hot path). For CUDA Graph capture inside strata::kernels::ple_block,
+// mirror this exact Scratch layout in device memory and run the matvec/blend kernels on stream.
 #pragma once
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
-#include <cstring>
 #include <fstream>
 #include <span>
 #include <stdexcept>
@@ -25,11 +29,56 @@ struct TensorF32 {
     std::vector<float> data;
 };
 
+struct Scratch {
+    std::vector<float> buf;
+    std::span<float> x1;
+    std::span<float> x14;
+    std::span<float> a;
+    std::span<float> g;
+    std::span<float> fused;
+    std::span<float> n_fused;
+    std::span<float> proj;
+    std::span<float> pred;
+
+    void allocate(int32_t d_src, int32_t d_out, int32_t hidden) {
+        const auto s = static_cast<size_t>(d_src);
+        const auto o = static_cast<size_t>(d_out);
+        const auto h = static_cast<size_t>(hidden);
+        buf.assign(2 * s + 2 * h + 4 * o, 0.0f);
+        size_t off = 0;
+        auto slice = [&](size_t n) -> std::span<float> {
+            std::span<float> sp(buf.data() + off, n);
+            off += n;
+            return sp;
+        };
+        x1 = slice(s);
+        x14 = slice(s);
+        a = slice(h);
+        g = slice(h);
+        fused = slice(o);
+        n_fused = slice(o);
+        proj = slice(o);
+        pred = slice(o);
+    }
+};
+
 class D4Q4AdapterV2 {
 public:
     int32_t d_src = 0;
     int32_t d_out = 0;
     int32_t hidden = 0;
+
+    [[nodiscard]] size_t scratch_floats() const noexcept {
+        return 2 * static_cast<size_t>(d_src)
+             + 2 * static_cast<size_t>(hidden)
+             + 4 * static_cast<size_t>(d_out);
+    }
+
+    [[nodiscard]] Scratch make_scratch() const {
+        Scratch sc;
+        sc.allocate(d_src, d_out, hidden);
+        return sc;
+    }
 
     [[nodiscard]] static D4Q4AdapterV2 load(const std::string& path) {
         std::ifstream f(path, std::ios::binary);
@@ -73,46 +122,49 @@ public:
         return m;
     }
 
-    // Computes predicted Qwen4 PLE embedding [d_out] from DS4 L1 [d_src] and L14 [d_src].
-    void forward(std::span<const float> e1, std::span<const float> e14, std::span<float> out_emb) const {
+    // Allocation-free forward: computes predicted Qwen4 PLE embedding [d_out] using caller-owned Scratch.
+    void forward(std::span<const float> e1, std::span<const float> e14,
+                 std::span<float> out_emb, Scratch& sc) const {
         if (static_cast<int32_t>(e1.size()) != d_src ||
             static_cast<int32_t>(e14.size()) != d_src ||
-            static_cast<int32_t>(out_emb.size()) != d_out) {
-            throw std::invalid_argument("D4Q4: span size mismatch in forward()");
+            static_cast<int32_t>(out_emb.size()) != d_out ||
+            sc.buf.size() < scratch_floats()) {
+            throw std::invalid_argument("D4Q4: span or scratch size mismatch in forward()");
         }
-        std::vector<float> x1(static_cast<size_t>(d_src));
-        std::vector<float> x14(static_cast<size_t>(d_src));
-        std::vector<float> a(static_cast<size_t>(hidden));
-        std::vector<float> g(static_cast<size_t>(hidden));
-        std::vector<float> fused(static_cast<size_t>(d_out), 0.0f);
+        std::ranges::fill(sc.fused, 0.0f);
 
-        rmsnorm(e1, norm1_, x1);
-        matvec(fc1_a_, x1, a, hidden, d_src);
-        matvec(fc1_g_, x1, g, hidden, d_src);
-        for (int32_t i = 0; i < hidden; ++i) g[static_cast<size_t>(i)] = silu(g[static_cast<size_t>(i)]) * a[static_cast<size_t>(i)];
-        matvec_acc(fc1_o_, g, fused, d_out, hidden);
+        rmsnorm(e1, norm1_, sc.x1);
+        matvec(fc1_a_, sc.x1, sc.a, hidden, d_src);
+        matvec(fc1_g_, sc.x1, sc.g, hidden, d_src);
+        for (int32_t i = 0; i < hidden; ++i) {
+            const auto idx = static_cast<size_t>(i);
+            sc.g[idx] = silu(sc.g[idx]) * sc.a[idx];
+        }
+        matvec_acc(fc1_o_, sc.g, sc.fused, d_out, hidden);
 
-        rmsnorm(e14, norm14_, x14);
-        matvec(fc14_a_, x14, a, hidden, d_src);
-        matvec(fc14_g_, x14, g, hidden, d_src);
-        for (int32_t i = 0; i < hidden; ++i) g[static_cast<size_t>(i)] = silu(g[static_cast<size_t>(i)]) * a[static_cast<size_t>(i)];
-        matvec_acc(fc14_o_, g, fused, d_out, hidden);
+        rmsnorm(e14, norm14_, sc.x14);
+        matvec(fc14_a_, sc.x14, sc.a, hidden, d_src);
+        matvec(fc14_g_, sc.x14, sc.g, hidden, d_src);
+        for (int32_t i = 0; i < hidden; ++i) {
+            const auto idx = static_cast<size_t>(i);
+            sc.g[idx] = silu(sc.g[idx]) * sc.a[idx];
+        }
+        matvec_acc(fc14_o_, sc.g, sc.fused, d_out, hidden);
 
-        std::vector<float> n_fused(static_cast<size_t>(d_out));
-        std::vector<float> proj(static_cast<size_t>(d_out));
-        rmsnorm(fused, out_norm_, n_fused);
-        matvec(out_proj_w_, n_fused, proj, d_out, d_out);
+        rmsnorm(sc.fused, out_norm_, sc.n_fused);
+        matvec(out_proj_w_, sc.n_fused, sc.proj, d_out, d_out);
         for (int32_t i = 0; i < d_out; ++i) {
             const auto idx = static_cast<size_t>(i);
-            out_emb[idx] = fused[idx] + proj[idx] + out_proj_b_[idx];
+            out_emb[idx] = sc.fused[idx] + sc.proj[idx] + out_proj_b_[idx];
         }
     }
 
-    // Safe pre-hook for strata::kernels::ple_block:
+    // Allocation-free pre-hook reference:
     //   out_emb = (1 - alpha) * qwen4_emb + alpha * adapter(e1, e14)
     // alpha <= 0.0f is bitwise identity to native Qwen4 PLE.
     void blend_ple_emb(std::span<const float> qwen4_emb, std::span<const float> e1,
-                       std::span<const float> e14, float alpha, std::span<float> out_emb) const {
+                       std::span<const float> e14, float alpha,
+                       std::span<float> out_emb, Scratch& sc) const {
         if (static_cast<int32_t>(qwen4_emb.size()) != d_out ||
             static_cast<int32_t>(out_emb.size()) != d_out) {
             throw std::invalid_argument("D4Q4: span size mismatch in blend_ple_emb()");
@@ -123,12 +175,11 @@ public:
             }
             return;
         }
-        std::vector<float> pred(static_cast<size_t>(d_out));
-        forward(e1, e14, pred);
+        forward(e1, e14, sc.pred, sc);
         const float keep = 1.0f - alpha;
         for (int32_t i = 0; i < d_out; ++i) {
             const auto idx = static_cast<size_t>(i);
-            out_emb[idx] = keep * qwen4_emb[idx] + alpha * pred[idx];
+            out_emb[idx] = keep * qwen4_emb[idx] + alpha * sc.pred[idx];
         }
     }
 

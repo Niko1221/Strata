@@ -1,17 +1,16 @@
-"""Practicality benchmark & A/B evaluation for DS41214 -> Qwen4-35B D4Q4 v2 adapter.
+"""Strict practicality & baseline-controlled evaluation for DS41214 -> Qwen4-35B D4Q4 v2 adapter.
 
-Measures:
-  1. D4Q4 v2 binary reload fidelity vs safetensors.
-  2. Alpha-blend A/B sweep (0.0 -> 1.0) on real validation tokens:
-     KL(P_qwen4 || P_fused), cosine similarity on ple_value and ple_key.
-  3. Per-token GPU inference latency (ms/tok) on cuda:1 (RTX 3080).
-  4. Real-corpus Zipf hot-cache hit rate simulation (128 MiB / 512 MiB / 1 GiB RAM budgets)
-     and estimated blended ms/tok latency vs Qwen4-35B decode budget (~13.7 ms/tok).
+Fixes audit issues:
+  1. Evaluates the FULL validation set (all 2,005 tokens, exact match to val_tokens_evaluated).
+  2. Compares DS4 adapter against Zero, Train-Mean, and Norm-Matched Random baselines at every alpha,
+     eliminating the self-deception of (1-alpha)*qwen4 blending without controls.
+  3. Explicitly labels metrics as Layer-1 PLE subspace softmax KL (NOT end-to-end LM next-token logit KL).
 """
 from __future__ import annotations
 
 import json
 import struct
+import sys
 import time
 from collections import OrderedDict
 from pathlib import Path
@@ -66,8 +65,7 @@ def simulate_lru_hit_rate(row_stream: np.ndarray, cap_rows: int) -> float:
 
 
 def main() -> int:
-    import sys
-    req_dev = sys.argv[1] if len(sys.argv) > 1 else "cpu"
+    req_dev = sys.argv[1] if len(sys.argv) > 1 else ("cuda:1" if torch.cuda.is_available() else "cpu")
     device = torch.device(req_dev)
     d4q4_path = OUT_REAL_DIR / "ds4_to_qwen4_ple_distill.d4q4"
     cache_path = OUT_REAL_DIR / "real_distill_cache_20k.npz"
@@ -76,10 +74,11 @@ def main() -> int:
     z = np.load(cache_path)
     e1_all, e14_all, q4_all = z["e1"], z["e14"], z["q4"]
     n_train = int(len(q4_all) * 0.9)
-    # Keep full val set on CPU and evaluate in chunks to fit tight VRAM
+    train_mean_q4 = torch.from_numpy(q4_all[:n_train].astype(np.float32).mean(axis=0, keepdims=True)).to(device)
     va_e1_cpu = torch.from_numpy(e1_all[n_train:])
     va_e14_cpu = torch.from_numpy(e14_all[n_train:])
     va_q4_cpu = torch.from_numpy(q4_all[n_train:])
+    n_val = len(va_q4_cpu)
 
     # Parity probe matching test_d4q4_loader.cpp (e1=0.01, e14=-0.01)
     with torch.no_grad():
@@ -96,41 +95,69 @@ def main() -> int:
     w_val = q4_teacher.load_bf16_matrix("blk.1.ple_value.weight", device).float()
     w_key = q4_teacher.load_bf16_matrix("blk.1.ple_key.weight", device).float()
 
-    with torch.no_grad():
-        n_val = min(len(va_q4_cpu), 512)
-        alphas = (0.0, 0.05, 0.1, 0.25, 0.5, 0.75, 1.0)
-        acc = {a: {"kl_v": 0.0, "kl_k": 0.0, "cos_v": 0.0, "cos_k": 0.0, "cos_e": 0.0} for a in alphas}
-        for i in range(0, n_val, 256):
-            ce1 = va_e1_cpu[i : min(i + 256, n_val)].to(device=device, dtype=torch.float32)
-            ce14 = va_e14_cpu[i : min(i + 256, n_val)].to(device=device, dtype=torch.float32)
-            cq4 = va_q4_cpu[i : min(i + 256, n_val)].to(device=device, dtype=torch.float32)
-            bs = len(cq4)
-            pred = model(ce1, ce14)
-            pv = F.linear(pred, w_val)
-            tv = F.linear(cq4, w_val)
-            pk = F.linear(pred, w_key)
-            tk = F.linear(cq4, w_key)
-            for alpha in alphas:
-                fused = (1.0 - alpha) * cq4 + alpha * pred
-                fv = (1.0 - alpha) * tv + alpha * pv
-                fk = (1.0 - alpha) * tk + alpha * pk
-                acc[alpha]["kl_v"] += float(subspace_kl(fv, tv, temp=1.0).item()) * bs
-                acc[alpha]["kl_k"] += float(subspace_kl(fk, tk, temp=1.0).item()) * bs
-                acc[alpha]["cos_v"] += float(F.cosine_similarity(fv, tv, dim=-1).sum().item())
-                acc[alpha]["cos_k"] += float(F.cosine_similarity(fk, tk, dim=-1).sum().item())
-                acc[alpha]["cos_e"] += float(F.cosine_similarity(fused, cq4, dim=-1).sum().item())
+    # Evaluate FULL validation set (all n_val tokens) vs Zero, Mean, and Norm-Matched Random baselines
+    alphas = (0.0, 0.1, 0.25, 0.5, 1.0)
+    methods = ("ds4_adapter", "zero_baseline", "train_mean_baseline", "rand_norm_matched")
+    acc = {
+        m: {a: {"kl_v": 0.0, "kl_k": 0.0, "mse_v": 0.0, "cos_v": 0.0, "cos_k": 0.0, "cos_e": 0.0} for a in alphas}
+        for m in methods
+    }
+    rng = torch.Generator(device=device).manual_seed(12345)
 
-        alpha_sweep = [
+    with torch.no_grad():
+        mean_v = F.linear(train_mean_q4, w_val)
+        mean_k = F.linear(train_mean_q4, w_key)
+        for i in range(0, n_val, 256):
+            ce1 = va_e1_cpu[i : i + 256].to(device=device, dtype=torch.float32)
+            ce14 = va_e14_cpu[i : i + 256].to(device=device, dtype=torch.float32)
+            cq4 = va_q4_cpu[i : i + 256].to(device=device, dtype=torch.float32)
+            bs = len(cq4)
+
+            pred = model(ce1, ce14)
+            tv = F.linear(cq4, w_val)
+            tk = F.linear(cq4, w_key)
+            pv = F.linear(pred, w_val)
+            pk = F.linear(pred, w_key)
+
+            rnd = torch.randn(pred.shape, generator=rng, device=device, dtype=torch.float32)
+            pred_norm = torch.linalg.vector_norm(pred, dim=-1, keepdim=True).clamp_min(1e-6)
+            rnd = rnd * (pred_norm / torch.linalg.vector_norm(rnd, dim=-1, keepdim=True).clamp_min(1e-6))
+            rv = F.linear(rnd, w_val)
+            rk = F.linear(rnd, w_key)
+
+            cand = {
+                "ds4_adapter": (pred, pv, pk),
+                "zero_baseline": (torch.zeros_like(pred), torch.zeros_like(tv), torch.zeros_like(tk)),
+                "train_mean_baseline": (train_mean_q4.expand_as(pred), mean_v.expand_as(tv), mean_k.expand_as(tk)),
+                "rand_norm_matched": (rnd, rv, rk),
+            }
+            for m, (c_emb, c_v, c_k) in cand.items():
+                for alpha in alphas:
+                    fused = (1.0 - alpha) * cq4 + alpha * c_emb
+                    fv = (1.0 - alpha) * tv + alpha * c_v
+                    fk = (1.0 - alpha) * tk + alpha * c_k
+                    acc[m][alpha]["kl_v"] += float(subspace_kl(fv, tv, temp=1.0).item()) * bs
+                    acc[m][alpha]["kl_k"] += float(subspace_kl(fk, tk, temp=1.0).item()) * bs
+                    acc[m][alpha]["mse_v"] += float(F.mse_loss(fv, tv).item()) * bs
+                    acc[m][alpha]["cos_v"] += float(F.cosine_similarity(fv, tv, dim=-1).sum().item())
+                    acc[m][alpha]["cos_k"] += float(F.cosine_similarity(fk, tk, dim=-1).sum().item())
+                    acc[m][alpha]["cos_e"] += float(F.cosine_similarity(fused, cq4, dim=-1).sum().item())
+
+    baseline_comparison = {
+        m: [
             {
                 "alpha": a,
-                "kl_ple_val": round(acc[a]["kl_v"] / n_val, 6),
-                "kl_ple_key": round(acc[a]["kl_k"] / n_val, 6),
-                "cos_ple_val": round(acc[a]["cos_v"] / n_val, 4),
-                "cos_ple_key": round(acc[a]["cos_k"] / n_val, 4),
-                "cos_emb": round(acc[a]["cos_e"] / n_val, 4),
+                "ple_subspace_softmax_kl_val": round(acc[m][a]["kl_v"] / n_val, 6),
+                "ple_subspace_softmax_kl_key": round(acc[m][a]["kl_k"] / n_val, 6),
+                "mse_ple_val": round(acc[m][a]["mse_v"] / n_val, 6),
+                "cos_ple_val": round(acc[m][a]["cos_v"] / n_val, 4),
+                "cos_ple_key": round(acc[m][a]["cos_k"] / n_val, 4),
+                "cos_emb": round(acc[m][a]["cos_e"] / n_val, 4),
             }
             for a in alphas
         ]
+        for m in methods
+    }
 
     # Per-token inference latency (batch=1)
     x1_1 = va_e1_cpu[:1].to(device=device, dtype=torch.float32).contiguous()
@@ -188,11 +215,12 @@ def main() -> int:
 
     report = {
         "device": str(device),
+        "metric_note": "ple_subspace_softmax_kl_* measures Layer-1 PLE feature softmax KL, NOT end-to-end LM next-token logit KL.",
         "d4q4_path": str(d4q4_path),
         "d4q4_bytes": d4q4_path.stat().st_size,
-        "val_tokens": int(len(va_q4_cpu)),
+        "val_tokens_evaluated": n_val,
         "parity_probe": parity_probe,
-        "alpha_sweep": alpha_sweep,
+        "baseline_comparison": baseline_comparison,
         "latency_fp32_ms_per_tok": round(fp32_ms, 4),
         "latency_fp16_ms_per_tok": round(fp16_ms, 4) if fp16_ms is not None else None,
         "lru_hot_cache_sim_20k_tok": lru_results,
