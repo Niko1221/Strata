@@ -8056,6 +8056,7 @@ class Service:
             else:
                 self.embeddings.hy4 = written
             images = []
+        ds_pics = False
         if images:
             if self.offline and any(src.startswith(("http://", "https://")) for src in images):
                 raise ValueError("offline mode cannot download an image URL; send a data: image instead")
