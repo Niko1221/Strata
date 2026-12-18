@@ -2293,7 +2293,11 @@ struct NcEngine::Impl {
             cudaMemcpyAsync(g.h_latent_in, g.d_latent_in_f32, (size_t)T * L * sizeof(float), cudaMemcpyDeviceToHost, g.stream);
         }
         // Inside a --cuda-graph capture the event must be an external node, or the host wait below would not see it.
+#if defined(STRATA_USE_HIP) && !defined(cudaEventRecordExternal)
+        cudaEventRecord(g.ev_router, g.stream);
+#else
         cudaEventRecordWithFlags(g.ev_router, g.stream, capturing ? cudaEventRecordExternal : cudaEventRecordDefault);
+#endif
         cudaMemsetAsync(g.d_latent_accum, 0, (size_t)T * L * sizeof(float), g.stream);
     }
 
@@ -3163,6 +3167,12 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     {
         const char* eg = std::getenv("STRATA_NC_CUDA_GRAPH");   // used only when --cuda-graph is not given
         impl_->seg_graphs_on = opts.cuda_graph >= 0 ? opts.cuda_graph != 0 : (eg != nullptr && std::atoi(eg) != 0);
+#if defined(STRATA_USE_HIP) && !defined(cudaEventRecordExternal)
+        if (impl_->seg_graphs_on) {
+            std::fprintf(stderr, "[nc] --cuda-graph requires ROCm 6.2+ (hipEventRecordExternal); disabled on this HIP build\n");
+            impl_->seg_graphs_on = false;
+        }
+#endif
         if (impl_->seg_graphs_on) std::fprintf(stderr, "[nc] --cuda-graph: GDP decode / verify segments run as CUDA graphs\n");
     }
     auto t0 = std::chrono::steady_clock::now();
