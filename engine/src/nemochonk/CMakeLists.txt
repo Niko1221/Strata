@@ -1,5 +1,5 @@
 # engine/src/nemochonk/CMakeLists.txt - Native Strata engine for Mistral 5 NemoChonk (Nano-95B & Flash-422B).
-# Zero llama.cpp / zero GGML dependencies. Reuses Strata native sk_codecs.cpp + safetensors_lite.hpp + dp4a.hpp.
+# No third-party tensor-library dependency. Reuses Strata native sk_codecs.cpp + safetensors_lite.hpp + dp4a.hpp.
 # Supports CUDA 11.8 / 12.x / 13.x across Turing (sm_75), Ampere (sm_80/86), Ada (sm_89), Hopper (sm_90), Blackwell (sm_100/120), plus Pascal (sm_61) on CUDA 11.8/12.x.
 cmake_minimum_required(VERSION 3.24)
 
@@ -248,7 +248,8 @@ endif()
 # Baseline TU (pool, scalar kernels, dispatch) + AVX2 / AVX-512 TUs with per-file flags, chosen at runtime.
 set(_ncx_cpuexp_srcs ncx/ncx_cpu_expert.cpp)
 if(_nc_is_x86)
-  list(APPEND _ncx_cpuexp_srcs ncx/ncx_cpu_expert_avx2.cpp ncx/ncx_cpu_expert_avx512.cpp ncx/ncx_cpu_expert_avx512vnni.cpp)
+  list(APPEND _ncx_cpuexp_srcs ncx/ncx_cpu_expert_avx2.cpp ncx/ncx_cpu_expert_avx2q.cpp ncx/ncx_cpu_expert_avx512.cpp
+       ncx/ncx_cpu_expert_avx512vnni.cpp)
 endif()
 add_library(ncx_cpuexp STATIC ${_ncx_cpuexp_srcs})
 target_include_directories(ncx_cpuexp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/ncx)
@@ -257,13 +258,13 @@ target_link_libraries(ncx_cpuexp PUBLIC Threads::Threads)
 if(_nc_is_x86)
   target_compile_definitions(ncx_cpuexp PRIVATE NCX_CPUX_HAVE_X86=1)
   if(MSVC)
-    set_source_files_properties(ncx/ncx_cpu_expert_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    set_source_files_properties(ncx/ncx_cpu_expert_avx2.cpp ncx/ncx_cpu_expert_avx2q.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(ncx/ncx_cpu_expert_avx512.cpp ncx/ncx_cpu_expert_avx512vnni.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
   else()
     set_source_files_properties(ncx/ncx_cpu_expert_avx512vnni.cpp PROPERTIES
                                 COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx2;-mfma;-mf16c;-mbmi2")
     target_compile_options(ncx_cpuexp PRIVATE -O3)
-    set_source_files_properties(ncx/ncx_cpu_expert_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+    set_source_files_properties(ncx/ncx_cpu_expert_avx2.cpp ncx/ncx_cpu_expert_avx2q.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
     set_source_files_properties(ncx/ncx_cpu_expert_avx512.cpp PROPERTIES
                                 COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx2;-mfma;-mf16c;-mbmi2")
   endif()

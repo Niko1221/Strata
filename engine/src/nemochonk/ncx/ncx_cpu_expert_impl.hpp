@@ -78,18 +78,23 @@ void rows_dot_m_avx2(const Tables& T, int code, const uint8_t* base, int rows, i
 void rows_dot_m_avx512(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
                        const float* const* xs, int M, float* const* outs);
 #endif
-// ---- int8 activation path (optional): x quantised per 64-block to int8 (abs-max / 127) ----
-// qn: natural order; qs3: S3_K layout (per 64-block, position p = 8j+k holds element 32*(j&1) + 8*(j>>1) + k, the order
-// the VBMI multishift decode produces); d: scale per 64-block; qsum: sum of the 64 int8 values (as float).
+// ---- int8 activation path (optional): x quantised per 64-block to int8 (abs-max / 127, so -127..127) ----
+// qn: natural order; qs3: S3_K order of the active int8 kernels (per 64-block, position p holds element s3perm[p]);
+// qmx: MXFP4 order (per 32-block: the 16 even elements, then the 16 odd ones); d: scale per 64-block; qsum: sum of
+// the 64 int8 values (as float).
 struct QAct {
     const int8_t* qn;
     const int8_t* qs3;
+    const int8_t* qmx;
     const float* d;
     const float* qsum;
 };
+// S3 orders: VBMI multishift decode (position p = 8j+k -> element 32*(j&1) + 8*(j>>1) + k) and the AVX2 byte-shift
+// decode (position p = 16h+i -> element 4i+h)
 inline int s3_perm_elem(int p) { const int j = p >> 3, k = p & 7; return 32 * (j & 1) + 8 * (j >> 1) + k; }
+inline int s3_perm_elem_avx2(int p) { return 4 * (p & 15) + (p >> 4); }
 // quantise n (multiple of 64) floats
-inline void quant_act(const float* x, int n, int8_t* qn, int8_t* qs3, float* d, float* qsum) {
+inline void quant_act(const float* x, int n, const uint8_t* s3perm, int8_t* qn, int8_t* qs3, int8_t* qmx, float* d, float* qsum) {
     for (int b = 0; b < n; b += 64) {
         float amax = 0.f;
         for (int i = 0; i < 64; ++i) { const float a = x[b + i] < 0 ? -x[b + i] : x[b + i]; amax = a > amax ? a : amax; }
@@ -101,7 +106,9 @@ inline void quant_act(const float* x, int n, int8_t* qn, int8_t* qs3, float* d, 
             qn[b + i] = (int8_t)q;
             s += q;
         }
-        for (int p = 0; p < 64; ++p) qs3[b + p] = qn[b + s3_perm_elem(p)];
+        for (int p = 0; p < 64; ++p) qs3[b + p] = qn[b + s3perm[p]];
+        for (int c = 0; c < 64; c += 32)
+            for (int i = 0; i < 16; ++i) { qmx[b + c + i] = qn[b + c + 2 * i]; qmx[b + c + 16 + i] = qn[b + c + 2 * i + 1]; }
         d[b >> 6] = dd;
         qsum[b >> 6] = (float)s;
     }
@@ -113,6 +120,8 @@ using RowsDotQFn = void (*)(const Tables& T, int code, const uint8_t* base, int 
 #if defined(NCX_CPUX_HAVE_X86)
 void rows_dot_q_avx512vnni(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
                            const float* x, const QAct& q, float* out);
+void rows_dot_q_avx2(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
+                     const float* x, const QAct& q, float* out);
 void rows_dot_avx2(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const float* x,
                    float* out);
 void rows_dot_avx512(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const float* x,

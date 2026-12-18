@@ -10,6 +10,8 @@
 namespace ncx {
 
 enum : int { DC_S3 = 3, DC_S4 = 4, DC_S6 = 6, DC_E8P = 7, DC_S8 = 8, DC_MX = 9 };
+// UE8M0 block scale: 2^(e-127); the pack defines e == 255 as 0 (not NaN / inf)
+__device__ __forceinline__ float ue8m0_f(int e) { return e == 255 ? 0.0f : ldexpf(1.0f, e - 127); }
 
 __device__ __constant__ float kE2M1[16] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f,
                                            -0.f, -0.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
@@ -77,7 +79,7 @@ __device__ __forceinline__ float mat_dec(int code, const uint8_t* base, int rows
         const uint8_t byte = w[(size_t)row * (cols >> 1) + (col >> 1)];
         const int nib = (col & 1) ? (byte >> 4) : (byte & 15);
         const int e = s[(size_t)row * (cols >> 5) + (col >> 5)];
-        return kE2M1[nib] * ldexpf(1.0f, e - 127);
+        return kE2M1[nib] * ue8m0_f(e);
     }
     const size_t el = (size_t)row * (size_t)cols + (size_t)col;
     const uint8_t* sb = base + (el >> 8) * (size_t)sb_bytes(code);
@@ -97,7 +99,7 @@ __device__ __forceinline__ float lane_dot_sb(int code, const uint8_t* base, int 
         const uint8_t* p0 = base + (size_t)row * (K >> 1) + (size_t)sbi * 128;
         const uint8_t* sc = base + (size_t)rows * (K >> 1) + (size_t)row * (K >> 5) + (size_t)sbi * 8;
         const uint32_t nb = *reinterpret_cast<const uint32_t*>(p0 + lane * 4);
-        const float m = ldexpf(1.0f, (int)sc[lane >> 2] - 127);
+        const float m = ue8m0_f((int)sc[lane >> 2]);
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const uint32_t byte = (nb >> (8 * j)) & 0xFFu;
@@ -147,7 +149,7 @@ __device__ __forceinline__ void sb_load1(int code, const uint8_t* base, int rows
         const uint8_t* p0 = base + (size_t)row * (K >> 1) + (size_t)sbi * 128;
         const uint8_t* sc = base + (size_t)rows * (K >> 1) + (size_t)row * (K >> 5) + (size_t)sbi * 8;
         r.a = *reinterpret_cast<const uint32_t*>(p0 + lane * 4);
-        r.eff = ldexpf(1.0f, (int)sc[lane >> 2] - 127);
+        r.eff = ue8m0_f((int)sc[lane >> 2]);
         return;
     }
     const uint8_t* sb = base + ((size_t)row * (K >> 8) + (size_t)sbi) * (size_t)sb_bytes(code);
@@ -198,6 +200,62 @@ __device__ __forceinline__ float sb_dot_x(int code, const SbRaw& r, const float 
     }
     return acc * r.eff;
 }
+// ---- int8 activation path (the pack's recipe: signed int8 weights x int8 activations with dp4a) ----
+// per-byte mask 0xFF where the sign bit i (0..3) of s4 is set
+__device__ __forceinline__ uint32_t sign_mask4(uint32_t s4) { return ((s4 * 0x00204081u) & 0x01010101u) * 0xFFu; }
+// -mag where m = 0xFF, mag where m = 0 (per byte, no cross-byte carry; -0 stays 0)
+__device__ __forceinline__ uint32_t neg_bytes(uint32_t mag, uint32_t m) { return __vsub4(mag ^ m, m); }
+// 4 E2M1 nibbles (low 16 bits of nb) -> 4 signed int8 holding 2 x value
+__device__ __forceinline__ uint32_t e2m1x2_4(uint32_t nb) {
+    const uint32_t mag = __byte_perm(0x03020100u, 0x0C080604u, nb & 0x7777u);
+    const uint32_t s = (nb >> 3) & 0x1111u;
+    const uint32_t m = ((s & 1u) | ((s << 4) & 0x100u) | ((s << 8) & 0x10000u) | ((s << 12) & 0x1000000u)) * 0xFFu;
+    return neg_bytes(mag, m);
+}
+// lane contribution of one 256-weight superblock slice: x given as two int32 (8 int8) and the float scale of its 64-group
+__device__ __forceinline__ float sb_dot_q(int code, const SbRaw& r, int xq0, int xq1, float xs) {
+    if (code == DC_E8P) {
+        const uint32_t sg = r.a >> 8;
+        const uint32_t w0 = neg_bytes(r.b, sign_mask4(sg & 0xFu));
+        const uint32_t w1 = neg_bytes(r.c, sign_mask4((sg >> 4) & 0xFu));
+        const int dp = __dp4a((int)w1, xq1, __dp4a((int)w0, xq0, 0));
+        return (float)dp * (r.eff * xs);
+    }
+    if (code == DC_MX) {
+        const int dp = __dp4a((int)e2m1x2_4(r.a >> 16), xq1, __dp4a((int)e2m1x2_4(r.a & 0xFFFFu), xq0, 0));
+        return (float)dp * (0.5f * r.eff * xs);
+    }
+    // S3_K: q in 0..7, value q - 3.5 = (2q - 7) / 2
+    uint32_t w0 = 0, w1 = 0;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const uint32_t qa = ((r.a >> (2 * k)) & 3u) | (((r.b >> k) & 1u) << 2);
+        const uint32_t qb = ((r.a >> (2 * (k + 4))) & 3u) | (((r.b >> (k + 4)) & 1u) << 2);
+        w0 |= (uint32_t)((int)(2 * qa) - 7 & 0xFF) << (8 * k);
+        w1 |= (uint32_t)((int)(2 * qb) - 7 & 0xFF) << (8 * k);
+    }
+    const int dp = __dp4a((int)w1, xq1, __dp4a((int)w0, xq0, 0));
+    return (float)dp * (0.5f * r.eff * xs);
+}
+// quantise 4 floats held by a lane of a 16-lane group (group = 64 values) to int8 with a per-group scale; returns the packed word
+__device__ __forceinline__ uint32_t quant4_group(const float (&v)[4], int lane, float* scale_out) {
+    float am = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+    #pragma unroll
+    for (int o = 8; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+    const float sc = am > 0.f ? am * (1.0f / 127.0f) : 1.0f;
+    const float inv = 1.0f / sc;
+    uint32_t w = 0;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int q = __float2int_rn(v[i] * inv);
+        q = max(-127, min(127, q));
+        w |= (uint32_t)(q & 0xFF) << (8 * i);
+    }
+    *scale_out = sc;
+    (void)lane;
+    return w;
+}
+
 __device__ __forceinline__ float sb_dot(int code, const SbRaw& r, const float* xs, int lane) {
     float xv[8];
     load_x8(xs, lane, xv);

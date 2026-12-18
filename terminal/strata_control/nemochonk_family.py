@@ -14,7 +14,7 @@ SHAPE = "nemochonk"
 COMPONENT = "strata-nemochonk"
 EXE = "strata-nemochonk.exe" if os.name == "nt" else "strata-nemochonk"
 TITLE = "Mistral 5 NemoChonk-Nano-95B"
-BY = "Mistral AI (native Zero-GGML Strata engine)"
+BY = "Mistral AI (native Strata engine)"
 REPO = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
 DEFAULT_CONTEXT = nemochonk_fit.DEFAULT_CONTEXT
 MAX_CONTEXT = nemochonk_fit.MAX_CONTEXT

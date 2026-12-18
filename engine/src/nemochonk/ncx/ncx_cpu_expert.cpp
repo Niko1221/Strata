@@ -35,8 +35,8 @@ void Tables::build(const uint8_t* e8p) {
             s3_hi[i][k] = ((i >> k) & 1) ? 4.0f : 0.0f;
         }
         for (int k = 0; k < 4; ++k) s3_lo[i][k] = (float)((i >> (2 * k)) & 3) - 3.5f;
-        mx_one[i] = std::ldexp(1.0f, i - 127);
-        mx_half[i] = std::ldexp(1.0f, i - 128);
+        mx_one[i] = i == 255 ? 0.0f : std::ldexp(1.0f, i - 127);
+        mx_half[i] = i == 255 ? 0.0f : std::ldexp(1.0f, i - 128);
     }
 }
 
@@ -200,11 +200,15 @@ struct NcxCpuExpertPool::Impl {
     // int8 activation mode (S2_E8P / S3_K kernels that take QAct)
     RowsDotQFn qdot = nullptr;
     bool use_q = false;
+    uint8_t s3perm[64] = {};     // S3_K activation order of the active int8 kernels
     struct QBuf {
-        std::vector<int8_t> qn, qs;
+        std::vector<int8_t> qn, qs, qm;
         std::vector<float> d, s;
-        void resize(size_t n) { qn.resize(n); qs.resize(n); d.resize(n / 64); s.resize(n / 64); }
-        QAct at(size_t off) const { return QAct{qn.data() + off, qs.data() + off, d.data() + off / 64, s.data() + off / 64}; }
+        void resize(size_t n) { qn.resize(n); qs.resize(n); qm.resize(n); d.resize(n / 64); s.resize(n / 64); }
+        QAct at(size_t off) const { return QAct{qn.data() + off, qs.data() + off, qm.data() + off, d.data() + off / 64, s.data() + off / 64}; }
+        void quant(const float* x, int n, size_t off, const uint8_t* perm) {
+            quant_act(x, n, perm, qn.data() + off, qs.data() + off, qm.data() + off, d.data() + off / 64, s.data() + off / 64);
+        }
     };
     QBuf q1, q2;                 // q1: [n][768] W1 inputs, q2: [n][4096] W2 inputs
     std::vector<int> q1idx;      // job -> row of q1
@@ -258,7 +262,7 @@ struct NcxCpuExpertPool::Impl {
                 post(hm, pmode);
                 const size_t off = (size_t)mj[m] * W1_ROWS + (size_t)bb * P1_BLK;
                 std::memcpy(a_buf.data() + off, hm, sizeof(float) * P1_BLK);
-                if (use_q) quant_act(hm, P1_BLK, q2.qn.data() + off, q2.qs.data() + off, q2.d.data() + off / 64, q2.s.data() + off / 64);
+                if (use_q) q2.quant(hm, P1_BLK, off, s3perm);
             }
         }
     }
@@ -394,6 +398,11 @@ bool NcxCpuExpertPool::set_int8(bool on) {
 #if defined(NCX_CPUX_HAVE_X86)
     if (on && I.dot == rows_dot_avx512 && cpu_has("avx512vnni")) {
         I.qdot = rows_dot_q_avx512vnni;
+        for (int p = 0; p < 64; ++p) I.s3perm[p] = (uint8_t)s3_perm_elem(p);
+        I.use_q = true;
+    } else if (on && I.dot == rows_dot_avx2) {
+        I.qdot = rows_dot_q_avx2;
+        for (int p = 0; p < 64; ++p) I.s3perm[p] = (uint8_t)s3_perm_elem_avx2(p);
         I.use_q = true;
     }
 #endif
@@ -490,8 +499,7 @@ void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n) {
             if (found < 0) {
                 found = nq++;
                 const size_t off = (size_t)found * W1_COLS;
-                quant_act(I.x1[(size_t)j], W1_COLS, I.q1.qn.data() + off, I.q1.qs.data() + off, I.q1.d.data() + off / 64,
-                          I.q1.s.data() + off / 64);
+                I.q1.quant(I.x1[(size_t)j], W1_COLS, off, I.s3perm);
             }
             I.q1idx[(size_t)j] = found;
         }

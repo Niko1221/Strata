@@ -1,0 +1,284 @@
+// ncx_serve.inc - `ncx serve`: the Strata engine line protocol (stdin/stdout) on the ncx runtime, with conversation prefix reuse.
+// Included by ncx_main.cu after the Engine definition.
+//
+// Protocol (same lines as strata-nemochonk --serve):
+//   out:  INFO ...            once, then  READY <max_ctx> stop
+//   in :  GEN <max_new> [temperature=F] [top_p=F] [min_p=F] [top_k=N] [seed=N] [prefill=1] <comma separated token ids>
+//         STOP | QUIT
+//   out:  RESUME <n>          prompt tokens served from the cache (only when n > 0)
+//         PP <done> <total> <ms> <tok/s>
+//         T <id>              one per generated token
+//         DONE <gen> <prompt_tokens> <pp_ms> <tg_ms> <finish> <mtp_acc> <mtp_drafted> <reused> <expert_hits> <expert_lookups>
+//
+// Prefix reuse. The attention KV (DSA k/v/indexer keys) is positional and append-only, so a prefix of length L is reused by
+// setting pos = L. The recurrent GDP state (conv tails + SSM, ~28 MiB for all 32 layers) cannot be rolled back, so the engine keeps
+// checkpoints of it (host RAM) at: every 4096 prompt tokens, the end of each prompt, and the end of each generation. A request
+// resumes from the checkpoint with the longest token prefix common to the new prompt (it must leave >= 1 token to forward, to get
+// logits). Every checkpoint is also validated against the tokens that currently occupy the live KV, because a later request that
+// diverged overwrote the KV beyond its common prefix.
+
+struct NcxCkpt {
+    std::vector<int> toks;      // tokens covered by the state (size == pos)
+    std::vector<uint8_t> blob;  // per GDP layer: q_conv, k_conv, v_conv, ssm
+    uint64_t used = 0;
+};
+
+static size_t ncx_ckpt_layer_bytes() { return (size_t)(DQ + DK + DV) * 3 * 2 + (size_t)GDP_HEADS * GDP_V * GDP_QK * 4; }
+
+static void ncx_ckpt_save(Engine& e, NcxCkpt& c) {
+    c.blob.resize(ncx_ckpt_layer_bytes() * 32);
+    size_t off = 0;
+    for (auto& l : e.L) {
+        if (l.mixer != 1) continue;
+        if (off + ncx_ckpt_layer_bytes() > c.blob.size()) c.blob.resize(off + ncx_ckpt_layer_bytes());
+        uint8_t* b = c.blob.data() + off;
+        CK(cudaMemcpyAsync(b, l.gdp.q_conv, (size_t)DQ * 6, cudaMemcpyDeviceToHost, e.st));
+        CK(cudaMemcpyAsync(b + (size_t)DQ * 6, l.gdp.k_conv, (size_t)DK * 6, cudaMemcpyDeviceToHost, e.st));
+        CK(cudaMemcpyAsync(b + (size_t)(DQ + DK) * 6, l.gdp.v_conv, (size_t)DV * 6, cudaMemcpyDeviceToHost, e.st));
+        CK(cudaMemcpyAsync(b + (size_t)(DQ + DK + DV) * 6, l.gdp.ssm, (size_t)GDP_HEADS * GDP_V * GDP_QK * 4, cudaMemcpyDeviceToHost, e.st));
+        off += ncx_ckpt_layer_bytes();
+    }
+    c.blob.resize(off);
+    CK(cudaStreamSynchronize(e.st));
+}
+
+static void ncx_ckpt_restore(Engine& e, const NcxCkpt& c) {
+    size_t off = 0;
+    for (auto& l : e.L) {
+        if (l.mixer != 1) continue;
+        const uint8_t* b = c.blob.data() + off;
+        CK(cudaMemcpyAsync(l.gdp.q_conv, b, (size_t)DQ * 6, cudaMemcpyHostToDevice, e.st));
+        CK(cudaMemcpyAsync(l.gdp.k_conv, b + (size_t)DQ * 6, (size_t)DK * 6, cudaMemcpyHostToDevice, e.st));
+        CK(cudaMemcpyAsync(l.gdp.v_conv, b + (size_t)(DQ + DK) * 6, (size_t)DV * 6, cudaMemcpyHostToDevice, e.st));
+        CK(cudaMemcpyAsync(l.gdp.ssm, b + (size_t)(DQ + DK + DV) * 6, (size_t)GDP_HEADS * GDP_V * GDP_QK * 4, cudaMemcpyHostToDevice, e.st));
+        off += ncx_ckpt_layer_bytes();
+    }
+    CK(cudaStreamSynchronize(e.st));
+    e.pos = (int)c.toks.size();
+}
+
+static size_t ncx_lcp(const std::vector<int>& a, const std::vector<int>& b, size_t lim) {
+    size_t n = std::min(std::min(a.size(), b.size()), lim), i = 0;
+    while (i < n && a[i] == b[i]) ++i;
+    return i;
+}
+
+// host sampler over the top candidates of one logits row (temperature, top_k, top_p, min_p)
+static int ncx_sample(const std::vector<float>& lg, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
+    const int NC = 512;
+    std::vector<int> idx(lg.size());
+    for (size_t i = 0; i < idx.size(); ++i) idx[i] = (int)i;
+    std::partial_sort(idx.begin(), idx.begin() + NC, idx.end(), [&](int a, int b) { return lg[(size_t)a] > lg[(size_t)b]; });
+    int n = NC;
+    if (top_k > 0) n = std::min(n, top_k);
+    std::vector<double> p((size_t)n);
+    const double mx = lg[(size_t)idx[0]];
+    double sum = 0;
+    for (int i = 0; i < n; ++i) { p[(size_t)i] = std::exp((lg[(size_t)idx[(size_t)i]] - mx) / temp); sum += p[(size_t)i]; }
+    for (auto& v : p) v /= sum;
+    int keep = n;
+    if (min_p > 0) { for (int i = 0; i < n; ++i) if (p[(size_t)i] < min_p * p[0]) { keep = i; break; } }
+    if (top_p < 1.0f) { double c = 0; for (int i = 0; i < keep; ++i) { c += p[(size_t)i]; if (c >= top_p) { keep = i + 1; break; } } }
+    double tot = 0;
+    for (int i = 0; i < keep; ++i) tot += p[(size_t)i];
+    double r = std::uniform_real_distribution<double>(0.0, tot)(rng), c = 0;
+    for (int i = 0; i < keep; ++i) { c += p[(size_t)i]; if (r <= c) return idx[(size_t)i]; }
+    return idx[0];
+}
+
+static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts) {
+    struct Q {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::deque<std::string> cmds;
+        bool eof = false;
+        std::atomic<bool> stop{false};
+    } q;
+    std::thread rd([&q]() {
+        std::string ln;
+        while (std::getline(std::cin, ln)) {
+            while (!ln.empty() && (ln.back() == '\r' || ln.back() == '\n')) ln.pop_back();
+            if (ln.empty()) continue;
+            if (ln == "STOP") { q.stop.store(true); continue; }
+            { std::lock_guard<std::mutex> lk(q.mu); q.cmds.push_back(ln); }
+            q.cv.notify_one();
+            if (ln == "QUIT" || ln == "EXIT") { q.stop.store(true); break; }
+        }
+        { std::lock_guard<std::mutex> lk(q.mu); q.eof = true; }
+        q.cv.notify_all();
+    });
+    std::printf("INFO engine=ncx-serve-0 arch=nemochonk backend=cuda gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d "
+                "expert_cache_mib=%d mtp=0 images=0 prefix_cache=%d\n",
+                VOCAB, tmax, e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots, (int)e.pack.experts.size(), e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots,
+                (int)e.pack.experts.size(), 0, prefix_cache ? 1 : 0);
+    std::printf("READY %d stop\n", e.max_ctx);
+    std::fflush(stdout);
+
+    std::vector<NcxCkpt> cks;
+    std::vector<int> live;  // tokens whose KV occupies positions [0, live.size())
+    uint64_t clock = 0;
+    e.reset();
+    std::vector<float> row(VOCAB);
+    auto prune = [&]() {
+        for (size_t i = 0; i < cks.size();) {
+            if (ncx_lcp(cks[i].toks, live, cks[i].toks.size()) < cks[i].toks.size()) cks.erase(cks.begin() + (long)i); else ++i;
+        }
+    };
+    auto add_ckpt = [&]() {
+        if (!prefix_cache || e.pos < 16) return;
+        for (auto& c : cks) if (c.toks.size() == (size_t)e.pos && ncx_lcp(c.toks, live, c.toks.size()) == c.toks.size()) { c.used = ++clock; return; }
+        if ((int)cks.size() >= max_ckpts) {
+            size_t v = 0;
+            for (size_t i = 1; i < cks.size(); ++i) if (cks[i].used < cks[v].used) v = i;
+            cks.erase(cks.begin() + (long)v);
+        }
+        NcxCkpt c;
+        c.toks.assign(live.begin(), live.begin() + e.pos);
+        ncx_ckpt_save(e, c);
+        c.used = ++clock;
+        cks.push_back(std::move(c));
+    };
+
+    for (;;) {
+        std::string line;
+        {
+            std::unique_lock<std::mutex> lk(q.mu);
+            q.cv.wait(lk, [&]() { return !q.cmds.empty() || q.eof; });
+            if (q.cmds.empty()) break;
+            line = q.cmds.front();
+            q.cmds.pop_front();
+        }
+        if (line == "QUIT" || line == "EXIT") break;
+        if (line.rfind("GEN ", 0) != 0) continue;
+        q.stop.store(false);
+        std::istringstream iss(line.substr(4));
+        int max_new = 128;
+        std::string mn;
+        if (!(iss >> mn)) { std::printf("ERR invalid_max_new\n"); std::fflush(stdout); continue; }
+        max_new = std::max(0, std::atoi(mn.c_str()));
+        float temp = 0.f, top_p = 1.f, min_p = 0.005f;
+        int top_k = 0;
+        uint64_t seed = 42;
+        bool prefill_only = false;
+        std::string tok, csv;
+        while (iss >> tok) {
+            const size_t eq = tok.find('=');
+            if (eq == std::string::npos) { csv = tok; continue; }
+            const std::string k = tok.substr(0, eq), v = tok.substr(eq + 1);
+            if (k == "temperature" || k == "temp") temp = (float)std::atof(v.c_str());
+            else if (k == "top_p") top_p = (float)std::atof(v.c_str());
+            else if (k == "min_p") min_p = (float)std::atof(v.c_str());
+            else if (k == "top_k") top_k = std::atoi(v.c_str());
+            else if (k == "seed") seed = (uint64_t)std::strtoull(v.c_str(), nullptr, 10);
+            else if (k == "prefill") prefill_only = std::atoi(v.c_str()) != 0;
+        }
+        if (prefill_only) max_new = 0;
+        std::vector<int> ids;
+        {
+            const char* p = csv.c_str();
+            char* endp = nullptr;
+            while (*p) {
+                long v = std::strtol(p, &endp, 10);
+                if (endp == p) { ids.clear(); break; }
+                ids.push_back((int)v);
+                p = endp;
+                if (*p == ',') ++p;
+            }
+        }
+        if (ids.empty()) { std::printf("ERR empty_prompt\n"); std::fflush(stdout); continue; }
+        if ((int)ids.size() >= e.max_ctx) { std::printf("ERR prompt_exceeds_ctx\n"); std::fflush(stdout); continue; }
+        std::mt19937_64 rng(seed);
+        const uint64_t h0 = e.tier.hits, m0 = e.tier.misses;
+
+        // ---- choose the checkpoint to resume from ----
+        int reused = 0;
+        const NcxCkpt* best = nullptr;
+        if (prefix_cache) {
+            for (auto& c : cks) {
+                const size_t pc = c.toks.size();
+                if (pc >= ids.size()) continue;
+                if (ncx_lcp(c.toks, ids, pc) < pc) continue;
+                if (!best || pc > best->toks.size()) best = &c;
+            }
+        }
+        const double t0 = now_s();
+        if (best) {
+            ncx_ckpt_restore(e, *best);
+            reused = (int)best->toks.size();
+            const_cast<NcxCkpt*>(best)->used = ++clock;
+            live.resize((size_t)reused);  // KV beyond the resume point is about to be overwritten
+            prune();
+            std::printf("RESUME %d\n", reused);
+        } else {
+            e.reset();
+            live.clear();
+            cks.clear();
+        }
+        live.insert(live.end(), ids.begin() + reused, ids.end());
+        // ---- prefill ----
+        const int n = (int)ids.size();
+        int o = reused;
+        bool stopped = false;
+        double last_pp = t0;
+        while (o < n) {
+            int T = std::min(tmax, n - o);
+            const int to4k = 4096 - (o % 4096);
+            if (to4k < T) T = to4k;
+            e.forward(ids.data() + o, T);
+            o += T;
+            if (o == n) e.logits(T - 1, 1);
+            if (o < n && o % 4096 == 0) { std::vector<int> save(live); live.resize((size_t)o); add_ckpt(); live = std::move(save); }
+            const double nw = now_s();
+            if (nw - last_pp > 0.25 || o == n) {
+                std::printf("PP %d %d %.2f %.2f\n", o, n, (nw - t0) * 1000.0, (o - reused) / std::max(1e-9, nw - t0));
+                std::fflush(stdout);
+                last_pp = nw;
+            }
+            if (q.stop.load()) { stopped = true; break; }
+        }
+        const double pp_ms = (now_s() - t0) * 1000.0;
+        if (stopped) {
+            live.resize((size_t)o);
+            prune();
+            std::printf("DONE 0 %d %.2f 0.00 stopped 0 0 %d 0 0\n", n, pp_ms, reused);
+            std::fflush(stdout);
+            continue;
+        }
+        add_ckpt();  // end of prompt
+        if (max_new == 0) {
+            std::printf("DONE 0 %d %.2f 0.00 length 0 0 %d %llu %llu\n", n, pp_ms, reused, (unsigned long long)(e.tier.hits - h0),
+                        (unsigned long long)(e.tier.hits - h0 + e.tier.misses - m0));
+            std::fflush(stdout);
+            continue;
+        }
+        // ---- decode ----
+        auto pick = [&]() -> int {
+            if (temp <= 0.f) return e.argmax_row0();
+            CK(cudaMemcpy(row.data(), e.d_logits, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
+            return ncx_sample(row, temp, top_p, min_p, top_k, rng);
+        };
+        int next = pick();
+        int gen_cnt = 0;
+        const char* finish = "length";
+        const double tg0 = now_s();
+        while (gen_cnt < max_new) {
+            if (q.stop.load()) { finish = "stopped"; break; }
+            std::printf("T %d\n", next);
+            std::fflush(stdout);
+            ++gen_cnt;
+            if (next == 2) { finish = "stop"; break; }
+            if (gen_cnt >= max_new || e.pos + 1 >= e.max_ctx) { finish = "length"; break; }
+            e.forward(&next, 1);
+            live.push_back(next);
+            e.logits(0, 1);
+            next = pick();
+        }
+        const double tg_ms = (now_s() - tg0) * 1000.0;
+        add_ckpt();  // end of generation (covers the prompt and every token fed back)
+        std::printf("DONE %d %d %.2f %.2f %s 0 0 %d %llu %llu\n", gen_cnt, n, pp_ms, tg_ms, finish, reused, (unsigned long long)(e.tier.hits - h0),
+                    (unsigned long long)(e.tier.hits - h0 + e.tier.misses - m0));
+        std::fflush(stdout);
+    }
+    rd.detach();
+    return 0;
+}
