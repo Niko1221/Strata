@@ -463,12 +463,12 @@ public:
                 for (int mx = 0; mx < mw; ++mx) {
                     float* dst = merged.data() + (size_t)(my * mw + mx) * H;
                     std::vector<float> cat((size_t)merge_in_dim);
-                    int off = 0;
-                    for (int dy = 0; dy < sm; ++dy) {
-                        for (int dx = 0; dx < sm; ++dx) {
-                            const float* src = x.data() + (size_t)((my * sm + dy) * nw + (mx * sm + dx)) * H;
-                            std::memcpy(cat.data() + off, src, (size_t)H * sizeof(float));
-                            off += H;
+                    for (int c = 0; c < H; ++c) {
+                        for (int dy = 0; dy < sm; ++dy) {
+                            for (int dx = 0; dx < sm; ++dx) {
+                                const float* src = x.data() + (size_t)((my * sm + dy) * nw + (mx * sm + dx)) * H;
+                                cat[(size_t)(c * sm * sm + dy * sm + dx)] = src[c];
+                            }
                         }
                     }
                     for (int o = 0; o < H; ++o) {
@@ -484,8 +484,7 @@ public:
             ok = gpu_linear("mm.1.weight", merged, M, H, cfg_.projection_dim, p1);
             if (ok) {
                 for (float& v_i : p1) {
-                    v_i = cfg_.use_silu ? (v_i / (1.0f + std::exp(-v_i)))
-                                        : (0.5f * v_i * (1.0f + std::erff(v_i * 0.70710678f)));
+                    v_i = 0.5f * v_i * (1.0f + std::erff(v_i * 0.7071067811865475f));
                 }
                 ok = gpu_linear("mm.2.weight", p1, M, cfg_.projection_dim, cfg_.projection_dim, p2);
             }
@@ -541,21 +540,30 @@ private:
     }
 
     static void build_2d_rope(int nh, int nw, int hd, float base, float* out_cos, float* out_sin) {
+        // Matches llama.cpp pixtral.cpp: build_rope_2d(ctx0, cur, pos_h, pos_w, rope_theta, interleave_freq=true)
+        // Normal (non-NeoX) adjacent pairs (2*i, 2*i+1) in each half:
+        //   first half  [0, hd/2):    pos_h (py), inv_freq_even = base^(-4*i / hd)
+        //   second half [hd/2, hd):   pos_w (px), inv_freq_odd  = base^(-(4*i + 2) / hd)
         const int half = hd / 2;
         const int qtr = half / 2;
-        std::vector<float> inv_freq((size_t)qtr);
+        std::vector<float> inv_h((size_t)qtr), inv_w((size_t)qtr);
         for (int i = 0; i < qtr; ++i) {
-            inv_freq[(size_t)i] = 1.0f / std::pow(base, (2.0f * i) / (float)half);
+            inv_h[(size_t)i] = 1.0f / std::pow(base, (4.0f * i) / (float)hd);
+            inv_w[(size_t)i] = 1.0f / std::pow(base, (4.0f * i + 2.0f) / (float)hd);
         }
         for (int py = 0; py < nh; ++py) {
             for (int px = 0; px < nw; ++px) {
                 float* c = out_cos + (size_t)(py * nw + px) * hd;
                 float* s = out_sin + (size_t)(py * nw + px) * hd;
-                for (int i = 0; i < half; ++i) {
-                    float theta = (i < qtr) ? (px * inv_freq[(size_t)i]) : (py * inv_freq[(size_t)(i - qtr)]);
-                    float cv = std::cos(theta), sv = std::sin(theta);
-                    c[i] = cv; c[i + half] = cv;
-                    s[i] = sv; s[i + half] = sv;
+                for (int i = 0; i < qtr; ++i) {
+                    const float th = py * inv_h[(size_t)i];
+                    const float tw = px * inv_w[(size_t)i];
+                    const float ch = std::cos(th), sh = std::sin(th);
+                    const float cw = std::cos(tw), sw = std::sin(tw);
+                    c[2 * i]            = ch; c[2 * i + 1]        = ch;
+                    s[2 * i]            = sh; s[2 * i + 1]        = sh;
+                    c[half + 2 * i]     = cw; c[half + 2 * i + 1] = cw;
+                    s[half + 2 * i]     = sw; s[half + 2 * i + 1] = sw;
                 }
             }
         }
@@ -569,9 +577,10 @@ private:
             for (int h = 0; h < n_heads; ++h) {
                 float* v = t + ((size_t)tok * n_heads + h) * hd;
                 for (int i = 0; i < half; ++i) {
-                    float x0 = v[i], x1 = v[i + half];
-                    v[i]        = x0 * c[i] - x1 * s[i];
-                    v[i + half] = x1 * c[i + half] + x0 * s[i + half];
+                    const float x0 = v[2 * i];
+                    const float x1 = v[2 * i + 1];
+                    v[2 * i]     = x0 * c[2 * i] - x1 * s[2 * i];
+                    v[2 * i + 1] = x0 * s[2 * i] + x1 * c[2 * i];
                 }
             }
         }
