@@ -622,6 +622,7 @@ struct NcEngine::Impl {
     NcGgufDir mtp_gguf;
     NcMmprojEncoder mmproj;
     bool is_gguf = false;
+    int  mix_chunk = 0;   // STRATA_NC_MIX_CHUNK: prefill sub-chunk for mixer / dense FFN / shared expert (0 = whole chunk)
     bool has_mtp_gguf = false;
     std::string mtp_gguf_bpref;
     ExpertBytes eb;
@@ -3439,6 +3440,16 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         else                                                                 Tmax = 256;
     }
     opts_.max_chunk = Tmax;
+    // Opt-in: only the routed MoE needs the whole prefill chunk (it amortizes cold-expert transfers); the mixer, the
+    // dense FFN and the shared expert run in sub-chunks of Tmix tokens, so their ~200 KB/token of buffers scale with
+    // Tmix instead of Tmax. Not with MTP (its batched catch-up reuses these buffers at chunk - 1 tokens).
+    int Tmix = Tmax;
+    if (const char* mc = std::getenv("STRATA_NC_MIX_CHUNK")) {
+        const int v = std::atoi(mc);
+        if (v >= 32 && v < Tmax && !opts.load_mtp && opts.lookup_min_match <= 0) Tmix = v;
+    }
+    impl_->mix_chunk = (Tmix < Tmax) ? Tmix : 0;
+    if (impl_->mix_chunk > 0) std::fprintf(stderr, "[nc]   prefill: chunk %d, mixer/dense/shared sub-chunk %d (STRATA_NC_MIX_CHUNK)\n", Tmax, Tmix);
     const int H = cfg_.dim;
     const int R = cfg_.num_residuals;
     const int L = cfg_.expert_latent_dim;
@@ -3456,11 +3467,11 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
 
         if (!(g.d_streams       = g.dev_alloc<float>((size_t)Tmax * R * H, err))) return false;
         if (!(g.d_emb_in        = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
-        if (!(g.d_normed        = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
+        if (!(g.d_normed        = g.dev_alloc<__nv_bfloat16>((size_t)Tmix * H, err))) return false;
         if (!(g.d_shortcut      = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
-        if (!(g.d_mixer_out     = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
-        if (!(g.d_ffn_in        = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
-        if (!(g.d_ffn_out       = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
+        if (!(g.d_mixer_out     = g.dev_alloc<__nv_bfloat16>((size_t)Tmix * H, err))) return false;
+        if (!(g.d_ffn_in        = g.dev_alloc<__nv_bfloat16>((size_t)Tmix * H, err))) return false;
+        if (!(g.d_ffn_out       = g.dev_alloc<__nv_bfloat16>((size_t)Tmix * H, err))) return false;
         if (!(g.d_shared_out    = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
         if (!(g.d_routed_out    = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
 
@@ -3468,39 +3479,39 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                                 + cfg_.gdp_n_v_heads + cfg_.gdp_n_v_heads * cfg_.gdp_num_householder;
         const int dsa_fused_dim = cfg_.n_heads * cfg_.head_dim + 2 * cfg_.n_kv_heads * cfg_.head_dim
                                 + cfg_.dsa_head_dim + cfg_.dsa_n_heads;
-        if (!(g.d_gdp_fused     = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * gdp_fused_dim, err))) return false;
-        if (!(g.d_dsa_fused     = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * dsa_fused_dim, err))) return false;
-        if (!(g.d_gdp_q         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_q_dim(), err))) return false;
-        if (!(g.d_gdp_k         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_k_dim(), err))) return false;
-        if (!(g.d_gdp_v         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_v_dim(), err))) return false;
-        if (!(g.d_gdp_q_c       = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_q_dim(), err))) return false;
-        if (!(g.d_gdp_k_c       = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_k_dim(), err))) return false;
-        if (!(g.d_gdp_v_c       = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_v_dim(), err))) return false;
-        if (!(g.d_gdp_gate      = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_o_dim(), err))) return false;
-        if (!(g.d_gdp_decay     = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_n_v_heads, err))) return false;
-        if (!(g.d_gdp_beta      = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_n_v_heads * cfg_.gdp_num_householder, err))) return false;
-        if (!(g.d_gdp_o         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_o_dim(), err))) return false;
-        if (!(g.d_gdp_onorm     = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_o_dim(), err))) return false;
+        if (!(g.d_gdp_fused     = g.dev_alloc<__nv_bfloat16>((size_t)Tmix * gdp_fused_dim, err))) return false;
+        if (!(g.d_dsa_fused     = g.dev_alloc<__nv_bfloat16>((size_t)Tmix * dsa_fused_dim, err))) return false;
+        if (!(g.d_gdp_q         = g.dev_alloc<__nv_bfloat16>((size_t)Tmix * cfg_.gdp_q_dim(), err))) return false;
+        if (!(g.d_gdp_k         = g.dev_alloc<__nv_bfloat16>((size_t)Tmix * cfg_.gdp_k_dim(), err))) return false;
+        if (!(g.d_gdp_v         = g.dev_alloc<__nv_bfloat16>((size_t)Tmix * cfg_.gdp_v_dim(), err))) return false;
+        if (!(g.d_gdp_q_c       = g.dev_alloc<__nv_bfloat16>((size_t)Tmix * cfg_.gdp_q_dim(), err))) return false;
+        if (!(g.d_gdp_k_c       = g.dev_alloc<__nv_bfloat16>((size_t)Tmix * cfg_.gdp_k_dim(), err))) return false;
+        if (!(g.d_gdp_v_c       = g.dev_alloc<__nv_bfloat16>((size_t)Tmix * cfg_.gdp_v_dim(), err))) return false;
+        if (!(g.d_gdp_gate      = g.dev_alloc<__nv_bfloat16>((size_t)Tmix * cfg_.gdp_o_dim(), err))) return false;
+        if (!(g.d_gdp_decay     = g.dev_alloc<__nv_bfloat16>((size_t)Tmix * cfg_.gdp_n_v_heads, err))) return false;
+        if (!(g.d_gdp_beta      = g.dev_alloc<__nv_bfloat16>((size_t)Tmix * cfg_.gdp_n_v_heads * cfg_.gdp_num_householder, err))) return false;
+        if (!(g.d_gdp_o         = g.dev_alloc<__nv_bfloat16>((size_t)Tmix * cfg_.gdp_o_dim(), err))) return false;
+        if (!(g.d_gdp_onorm     = g.dev_alloc<__nv_bfloat16>((size_t)Tmix * cfg_.gdp_o_dim(), err))) return false;
 
-        if (!(g.d_dsa_q         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.n_heads * cfg_.head_dim, err))) return false;
-        if (!(g.d_dsa_k         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.head_dim, err))) return false;
-        if (!(g.d_dsa_v         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.head_dim, err))) return false;
-        if (!(g.d_dsa_o         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.n_heads * cfg_.head_dim, err))) return false;
-        if (!(g.d_idx_qin       = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
-        if (!(g.d_idx_q         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.dsa_n_heads * cfg_.dsa_head_dim, err))) return false;
-        if (!(g.d_idx_k         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.dsa_head_dim, err))) return false;
-        if (!(g.d_idx_kn        = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.dsa_head_dim, err))) return false;
-        if (!(g.d_idx_w         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.dsa_n_heads, err))) return false;
+        if (!(g.d_dsa_q         = g.dev_alloc<__nv_bfloat16>((size_t)Tmix * cfg_.n_heads * cfg_.head_dim, err))) return false;
+        if (!(g.d_dsa_k         = g.dev_alloc<__nv_bfloat16>((size_t)Tmix * cfg_.head_dim, err))) return false;
+        if (!(g.d_dsa_v         = g.dev_alloc<__nv_bfloat16>((size_t)Tmix * cfg_.head_dim, err))) return false;
+        if (!(g.d_dsa_o         = g.dev_alloc<__nv_bfloat16>((size_t)Tmix * cfg_.n_heads * cfg_.head_dim, err))) return false;
+        if (!(g.d_idx_qin       = g.dev_alloc<__nv_bfloat16>((size_t)Tmix * H, err))) return false;
+        if (!(g.d_idx_q         = g.dev_alloc<__nv_bfloat16>((size_t)Tmix * cfg_.dsa_n_heads * cfg_.dsa_head_dim, err))) return false;
+        if (!(g.d_idx_k         = g.dev_alloc<__nv_bfloat16>((size_t)Tmix * cfg_.dsa_head_dim, err))) return false;
+        if (!(g.d_idx_kn        = g.dev_alloc<__nv_bfloat16>((size_t)Tmix * cfg_.dsa_head_dim, err))) return false;
+        if (!(g.d_idx_w         = g.dev_alloc<__nv_bfloat16>((size_t)Tmix * cfg_.dsa_n_heads, err))) return false;
         const size_t idx_tile_rows = (size_t)std::min(Tmax, GpuCtx::IDX_TILE);
         if (!(g.d_idx_scores       = g.dev_alloc<float>(idx_tile_rows * (size_t)opts.max_ctx, err))) return false;
         if (!(g.d_idx_topk_scratch = g.dev_alloc<uint32_t>((size_t)2052 + (size_t)opts.max_ctx, err))) return false;
-        if (!(g.d_idx_topk         = g.dev_alloc<int32_t>((size_t)Tmax * cfg_.dsa_topk, err))) return false;
+        if (!(g.d_idx_topk         = g.dev_alloc<int32_t>((size_t)Tmix * cfg_.dsa_topk, err))) return false;
         const size_t max_split_slots = std::max<size_t>((size_t)Tmax, 64u);
         if (!(g.d_attn_split_o  = g.dev_alloc<float>(max_split_slots * cfg_.n_heads * cfg_.head_dim, err))) return false;
         if (!(g.d_attn_split_ml = g.dev_alloc<float>(max_split_slots * cfg_.n_heads * 2, err))) return false;
 
-        if (!(g.d_dense_inter   = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.hidden_dim, err))) return false;
-        if (!(g.d_shared_inter  = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * I, err))) return false;
+        if (!(g.d_dense_inter   = g.dev_alloc<__nv_bfloat16>((size_t)Tmix * cfg_.hidden_dim, err))) return false;
+        if (!(g.d_shared_inter  = g.dev_alloc<__nv_bfloat16>((size_t)Tmix * I, err))) return false;
         if (!(g.d_router_logits = g.dev_alloc<float>((size_t)Tmax * cfg_.num_experts, err))) return false;
         if (!(g.d_topk_ids      = g.dev_alloc<int32_t>((size_t)Tmax * K, err))) return false;
         if (!(g.d_topk_wts      = g.dev_alloc<float>((size_t)Tmax * K, err))) return false;
@@ -4569,40 +4580,47 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                         impl_->queue_moe_router(g, bw.moe, cfg_, g.d_shortcut, chunk, sc_q8);
                     }
 
+                    // STRATA_NC_MIX_CHUNK: mixer, dense FFN and shared expert in sub-chunks (token-major streams,
+                    // mixers take pos_start / T); the routed MoE below still sees the whole chunk.
+                    const int sub = (impl_->mix_chunk > 0 && chunk > impl_->mix_chunk) ? impl_->mix_chunk : chunk;
+                    for (int off = 0; off < chunk; off += sub) {
+                    const int tc = std::min(sub, chunk - off);
+                    float* st = g.d_streams + (size_t)off * R * H;
                     uint8_t* attn_q8 = dec_q8 ? g.d_act_q8 : nullptr;
-                    nc_wide_read_rmsnorm(g.d_streams, bw.attn_conn.d_read_logit,
+                    nc_wide_read_rmsnorm(st, bw.attn_conn.d_read_logit,
                                          bw.attn_norm, g.d_normed,
-                                         chunk, H, R, cfg_.norm_eps, g.stream, pb, attn_q8);
+                                         tc, H, R, cfg_.norm_eps, g.stream, pb, attn_q8);
                     if (spec.mixer == MixerKind::GDP) {
                         impl_->run_gdp_mixer(g, bw.gdp, impl_->gdp_states[(size_t)spec.gdp_idx],
-                                             cfg_, g.d_normed, g.d_mixer_out, chunk, attn_q8);
+                                             cfg_, g.d_normed, g.d_mixer_out, tc, attn_q8);
                     } else {
                         impl_->run_dsa_mixer(g, bw.dsa, impl_->dsa_caches[(size_t)spec.dsa_idx],
-                                             cfg_, g.d_normed, g.d_mixer_out, cur_pos_, chunk, attn_q8);
+                                             cfg_, g.d_normed, g.d_mixer_out, cur_pos_ + off, tc, attn_q8);
                     }
 
-                    nc_wide_write(g.d_streams, g.d_mixer_out, nullptr,
+                    nc_wide_write(st, g.d_mixer_out, nullptr,
                                   bw.attn_conn.d_write_logit, bw.attn_conn.d_ret_logit,
-                                  cfg_.wide_max_forget, chunk, H, R, g.stream, pb);
+                                  cfg_.wide_max_forget, tc, H, R, g.stream, pb);
 
                     if (spec.ffn == FfnKind::DENSE) {
                         uint8_t* ffn_q8 = (dec_q8 && nc_qtype_is_kquant(bw.dense.w1.qtype)) ? g.d_act_q8 : nullptr;
-                        nc_wide_read_rmsnorm(g.d_streams, bw.ffn_conn.d_read_logit,
+                        nc_wide_read_rmsnorm(st, bw.ffn_conn.d_read_logit,
                                              bw.ffn_norm, g.d_ffn_in,
-                                             chunk, H, R, cfg_.norm_eps, g.stream, pb, ffn_q8);
-                        nc_linear(g.cublas, g.d_ffn_in, bw.dense.w1, g.d_dense_inter, chunk, g.d_fp8_deq, g.stream, ffn_q8, g.d_act_q8, g.fp8_deq_elems);
+                                             tc, H, R, cfg_.norm_eps, g.stream, pb, ffn_q8);
+                        nc_linear(g.cublas, g.d_ffn_in, bw.dense.w1, g.d_dense_inter, tc, g.d_fp8_deq, g.stream, ffn_q8, g.d_act_q8, g.fp8_deq_elems);
                         uint8_t* dinter_q8 = (dec_q8 && nc_qtype_is_kquant(bw.dense.w2.qtype)) ? g.d_act_q8 : nullptr;
-                        nc_clamped_relu2_inplace(g.d_dense_inter, (int64_t)chunk * cfg_.hidden_dim, cfg_.clamp_scale, g.stream, dinter_q8, cfg_.hidden_dim);
-                        nc_linear(g.cublas, g.d_dense_inter, bw.dense.w2, g.d_ffn_out, chunk, g.d_fp8_deq, g.stream, dinter_q8, g.d_act_q8, g.fp8_deq_elems);
-                        nc_wide_write(g.d_streams, g.d_ffn_out, nullptr,
+                        nc_clamped_relu2_inplace(g.d_dense_inter, (int64_t)tc * cfg_.hidden_dim, cfg_.clamp_scale, g.stream, dinter_q8, cfg_.hidden_dim);
+                        nc_linear(g.cublas, g.d_dense_inter, bw.dense.w2, g.d_ffn_out, tc, g.d_fp8_deq, g.stream, dinter_q8, g.d_act_q8, g.fp8_deq_elems);
+                        nc_wide_write(st, g.d_ffn_out, nullptr,
                                       bw.ffn_conn.d_write_logit, bw.ffn_conn.d_ret_logit,
-                                      cfg_.wide_max_forget, chunk, H, R, g.stream, pb);
+                                      cfg_.wide_max_forget, tc, H, R, g.stream, pb);
                     } else if (spec.ffn == FfnKind::MOE) {
                         uint8_t* ffn_q8 = (dec_q8 && nc_qtype_is_kquant(bw.moe.shared_w1.qtype)) ? g.d_act_q8 : nullptr;
-                        nc_wide_read_rmsnorm(g.d_streams, bw.ffn_conn.d_read_logit,
+                        nc_wide_read_rmsnorm(st, bw.ffn_conn.d_read_logit,
                                              bw.ffn_norm, g.d_ffn_in,
-                                             chunk, H, R, cfg_.norm_eps, g.stream, pb, ffn_q8);
-                        impl_->queue_moe_shared(g, bw.moe, cfg_, g.d_ffn_in, g.d_shared_out, chunk, ffn_q8);
+                                             tc, H, R, cfg_.norm_eps, g.stream, pb, ffn_q8);
+                        impl_->queue_moe_shared(g, bw.moe, cfg_, g.d_ffn_in, g.d_shared_out + (size_t)off * H, tc, ffn_q8);
+                    }
                     }
                 };
                 // GDP blocks do not depend on the position, so their decode / verify segment is the same work every
