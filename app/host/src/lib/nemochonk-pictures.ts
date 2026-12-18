@@ -10,13 +10,13 @@ import type { FitHardware } from './native-fit';
 export const NEMOCHONK_VISION_GIB = 1.62;
 /** The card size from which the picture reader runs on the card. */
 export const NEMOCHONK_VISION_GPU_MIN_GB = 24;
-/** A "24 GB" card reports a little under 24 (23.99, 23.6 ...): this much below the line still counts as the line. */
-const REPORTED_SLACK_GB = 0.5;
+/** A "24 GB" card reports a little under 24 (23.99, 23.6 ...): this much below the line still counts as the line (the launcher's VISION_SLACK_GIB). */
+const REPORTED_SLACK_GB = 1.0;
 export type PicturesDevice = 'cpu' | 'gpu';
-export interface PicturesCard { vram_gb?: number | null; uma?: boolean | null; unified_gb?: number | null }
+export interface PicturesCard { vram_gb?: number | null; uma?: boolean | null; unified_gb?: number | null; vendor?: string | null }
 
 /** A unified-memory chip: the installer marks it `uma`, or gives the unified pool it shares with the processor. */
-export const isUnifiedCard = (card: PicturesCard | null | undefined): boolean => !!card && (card.uma === true || Number(card.unified_gb) > 0);
+export const isUnifiedCard = (card: PicturesCard | null | undefined): boolean => !!card && (card.uma === true || Number(card.unified_gb) > 0 || String(card.vendor ?? '').toLowerCase() === 'apple');
 
 /** The device the pictures are read on: the person's choice (cpu or gpu) wins; Automatic (anything else) follows the rule: unified memory or a card of 24 GB or more reads on the card, the rest on the processor. */
 export function nemochonkPicturesDevice(card: PicturesCard | null | undefined, choice?: string | null, unified?: boolean | null): PicturesDevice {

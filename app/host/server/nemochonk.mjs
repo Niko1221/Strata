@@ -72,8 +72,8 @@ export const NEMOCHONK_VISION_DEVICE_KEY = 'nemochonk_vision_device';
 export const NEMOCHONK_VISION_DEVICES = Object.freeze(['cpu', 'gpu']);
 export const NEMOCHONK_VISION_GIB = 1.62;
 export const NEMOCHONK_VISION_GPU_MIN_GB = 24;
-const REPORTED_SLACK_GB = 0.5;      // a "24 GB" card reports a little under 24
-export const isUnifiedCard = card => !!card && (card.uma === true || Number(card.unified_gb) > 0);
+const REPORTED_SLACK_GB = 1.0;      // a "24 GB" card reports a little under 24
+export const isUnifiedCard = card => !!card && (card.uma === true || Number(card.unified_gb) > 0 || String(card.vendor ?? '').toLowerCase() === 'apple');
 /** The biggest usable card of a hardware report (the one the picture reader would run on). */
 export const nemochonkPicturesCard = hardware => [...(hardware?.gpus ?? [])].filter(g => g && g.usable !== false).sort((a, b) => (Number(b.vram_gb) || 0) - (Number(a.vram_gb) || 0))[0] ?? null;
 /** "cpu" or "gpu": the choice (cpu / gpu) wins; Automatic (anything else): unified memory or a card of 24 GB or more reads on the card, the rest on the processor. */

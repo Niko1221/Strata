@@ -26,7 +26,7 @@ const python = readFileSync(join(root, '..', '..', 'terminal', 'strata_control',
 const card = vram_gb => ({ index: 0, name: 'x', vram_gb, usable: true, vendor: 'nvidia' });
 const TABLE = [
   [card(8), 'cpu'], [card(10), 'cpu'], [card(12), 'cpu'], [card(16), 'cpu'], [card(20), 'cpu'],
-  [card(24), 'gpu'], [card(23.99), 'gpu'], [card(23.6), 'gpu'], [card(32), 'gpu'], [card(48), 'gpu'], [card(96), 'gpu'],
+  [card(24), 'gpu'], [card(23.99), 'gpu'], [card(23.6), 'gpu'], [card(23), 'gpu'], [card(22.5), 'cpu'], [{ ...card(0), vendor: 'apple' }, 'gpu'], [card(32), 'gpu'], [card(48), 'gpu'], [card(96), 'gpu'],
   [{ ...card(8), uma: true }, 'gpu'],                              // Strix Halo: a small BIOS carve-out beside a big shared pool
   [{ ...card(0), uma: true, unified_gb: 96 }, 'gpu'],              // a Mac, DGX Spark
   [{ ...card(8), unified_gb: 64 }, 'gpu'],
