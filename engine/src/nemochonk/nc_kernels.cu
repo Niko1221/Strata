@@ -1,9 +1,6 @@
 // engine/src/nemochonk/nc_kernels.cu - Multi-SM (sm_75..sm_120) roofline CUDA kernels for Mistral 5 NemoChonk.
 #include "nc_kernels.cuh"
 #include "strata/kernels/dp4a.hpp"
-#if !defined(STRATA_USE_HIP)
-#include <mma.h>
-#endif
 
 #if !defined(STRATA_USE_HIP)
 #include <mma.h>

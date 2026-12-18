@@ -3,6 +3,7 @@
 #include "nc_engine.hpp"
 #include "nc_tekken.hpp"
 #include "nc_http_server.hpp"
+#include "nc_sampling.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -88,68 +89,9 @@ bool parse_csv_ints_strict(const std::string& s, std::vector<int>& out) {
     return !out.empty();
 }
 
+// Shared with MTP speculative sampling (nc_sampling.hpp), so both draw from exactly the same distribution.
 int sample_logits(const std::vector<float>& logits, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
-    const int V = (int)logits.size();
-    if (temp <= 0.0f) {
-        int best = 0;
-        float bv = logits[0];
-        for (int i = 1; i < V; ++i) {
-            if (logits[(size_t)i] > bv) { bv = logits[(size_t)i]; best = i; }
-        }
-        return best;
-    }
-
-    float max_l = logits[0];
-    for (int i = 1; i < V; ++i) if (logits[(size_t)i] > max_l) max_l = logits[(size_t)i];
-    const float inv_t = 1.0f / temp;
-
-    // Pre-filter candidates using min_p in log-space for fast O(V) sampling over 262k vocab
-    float min_logit_cut = -1e30f;
-    if (min_p > 0.0f && min_p < 1.0f) {
-        min_logit_cut = max_l + temp * std::log(min_p);
-    }
-    std::vector<std::pair<float, int>> cands;
-    cands.reserve(4096);
-    for (int i = 0; i < V; ++i) {
-        float l = logits[(size_t)i];
-        if (l >= min_logit_cut) cands.push_back({l, i});
-    }
-    if (cands.empty()) {
-        int best = 0;
-        for (int i = 1; i < V; ++i) if (logits[(size_t)i] > logits[(size_t)best]) best = i;
-        return best;
-    }
-
-    std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-    if (top_k > 0 && (int)cands.size() > top_k) cands.resize((size_t)top_k);
-
-    double sum = 0.0;
-    std::vector<double> probs(cands.size());
-    for (size_t i = 0; i < cands.size(); ++i) {
-        probs[i] = std::exp((double)((cands[i].first - max_l) * inv_t));
-        sum += probs[i];
-    }
-    double inv_sum = 1.0 / sum;
-    for (auto& p : probs) p *= inv_sum;
-
-    size_t keep = probs.size();
-    if (top_p > 0.0f && top_p < 1.0f) {
-        double cum = 0.0;
-        for (size_t i = 0; i < probs.size(); ++i) {
-            cum += probs[i];
-            if (cum >= (double)top_p) { keep = i + 1; break; }
-        }
-    }
-    double kept_sum = 0.0;
-    for (size_t i = 0; i < keep; ++i) kept_sum += probs[i];
-    std::uniform_real_distribution<double> dist(0.0, kept_sum);
-    double r = dist(rng);
-    double acc = 0.0;
-    for (size_t i = 0; i < keep; ++i) {
-        acc += probs[i];
-        if (r <= acc) return cands[i].second;
-    }
-    return cands[keep - 1].second;
+    return nc_sample_logits(logits.data(), (int)logits.size(), NcSamplingParams{temp, top_p, min_p, top_k}, rng);
 }
 
 void print_usage() {
@@ -195,6 +137,7 @@ void print_usage() {
         "  --mtp-gguf PATH        Alias for --mtp-dir when supplying an MTP GGUF file\n"
         "  --mtp-depth K          MTP draft depth 1..5 (default: 3)\n"
         "  --mtp-adaptive 0|1     Dynamically adapt MTP depth to acceptance EMA (default: 1)\n"
+        "  --mtp-sample 0|1       Use MTP drafts for --temp > 0 too, via exact speculative sampling (default: 1)\n"
         "  --mmproj PATH          Pixtral GGUF vision projector (mmproj-q8_0.gguf)\n"
         "  --image PATH           Image file to attach to --chat (requires --mmproj)\n"
         "  --lookup N             N-gram / suffix lookup min match (0 = off, 3 = recommended)\n"
@@ -474,6 +417,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             if (temp > 0.0f) {
                 next_id = sample_logits(logits, temp, top_p, min_p, top_k, rng);
             }
+            const NcSamplingParams sp{temp, top_p, min_p, top_k};
 
             eng.reset_stats();
             int gen_cnt = 0;
@@ -500,9 +444,12 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     finish = "stopped";
                     break;
                 }
-                if ((pl.mtp_loaded || opts.lookup_min_match > 0) && temp <= 0.0f) {
+                if ((pl.mtp_loaded || opts.lookup_min_match > 0) && (temp <= 0.0f || opts.mtp_sample)) {
                     std::vector<int> step_toks;
-                    if (!eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)) {
+                    const bool step_ok = temp <= 0.0f
+                        ? eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)
+                        : eng.step_mtp_sample(next_id, opts.mtp_depth, sp, rng, step_toks, err);
+                    if (!step_ok) {
                         std::printf("ERR %s\n", err.c_str());
                         std::fflush(stdout);
                         decode_err = true;
@@ -647,6 +594,7 @@ int main(int argc, char** argv) {
         else if (a == "--mtp-dir" || a == "--mtp-gguf") { opts.mtp_dir = nx(); opts.load_mtp = true; }
         else if (a == "--mtp-depth") opts.mtp_depth = std::atoi(nx().c_str());
         else if (a == "--mtp-adaptive") opts.mtp_adaptive = (std::atoi(nx().c_str()) != 0);
+        else if (a == "--mtp-sample") opts.mtp_sample = (std::atoi(nx().c_str()) != 0);
         else if (a == "--mmproj") opts.mmproj_path = nx();
         else if (a == "--image") image_path = nx();
         else if (a == "--lookup") opts.lookup_min_match = std::atoi(nx().c_str());
@@ -911,9 +859,13 @@ int main(int argc, char** argv) {
         if (next_id == TekkenTokenizer::ID_EOS) break;
         if (gen_cnt >= gen_n) break;
 
-        if ((opts.load_mtp || opts.lookup_min_match > 0) && temp <= 0.0f) {
+        if ((opts.load_mtp || opts.lookup_min_match > 0) && (temp <= 0.0f || opts.mtp_sample)) {
             std::vector<int> step_toks;
-            if (!eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)) {
+            const bool step_ok = temp <= 0.0f
+                ? eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)
+                : eng.step_mtp_sample(next_id, opts.mtp_depth, NcSamplingParams{temp, top_p, min_p, top_k}, rng,
+                                      step_toks, err);
+            if (!step_ok) {
                 std::fprintf(stderr, "\nERROR in MTP decode: %s\n", err.c_str());
                 return 1;
             }
