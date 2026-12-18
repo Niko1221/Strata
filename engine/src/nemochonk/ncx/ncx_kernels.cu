@@ -4,6 +4,7 @@
 
 #include "ncx_codec.cuh"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 
@@ -259,6 +260,7 @@ __global__ void k_expert_combine(const float* __restrict__ y, const float* __res
 
 void (*g_probe)(const char*) = nullptr;
 int g_expert_mode = 0;  // kbench only: 1 = w1 kernel only, 2 = w2 kernel only
+#include "ncx_expert_grouped.inc"
 void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaStream_t st) {
     sc.z = z;  // the latent transform now happens inside the w1 kernel (no separate launch)
 }
@@ -266,6 +268,7 @@ void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaSt
 void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale,
                          const uint8_t* e8p, ExpertScratch& sc, cudaStream_t st) {
     if (np <= 0) return;
+    if (!d_pairs && launch_expert_pairs_grouped(tab, d_ids, np, K10, clamp_scale, e8p, sc, st)) return;
     if (g_probe) g_probe("x_prep");
     if (g_expert_mode != 2) k_expert_w1<<<dim3(4096 / (8 * NCX_W1R), np), 256, 0, st>>>(tab, d_ids, d_pairs, sc.z, e8p, K10, sc.h);
     if (g_probe) g_probe("x_w1");

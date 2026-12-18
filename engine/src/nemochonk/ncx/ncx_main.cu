@@ -1442,6 +1442,7 @@ int main(int argc, char** argv) {
         for (int sz : sizes) {
             if (sz > e.max_ctx) { std::fprintf(stderr, "[long] size %d exceeds --ctx %d, stopped\n", sz, e.max_ctx); break; }
             const int seg0 = e.pos;
+            e.pacc.clear();
             CK(cudaDeviceSynchronize());
             const double t0 = now_s();
             double tp = t0;
@@ -1465,6 +1466,7 @@ int main(int argc, char** argv) {
             const double dt = now_s() - t0;
             const int seg_tokens = e.pos - seg0;
             std::fprintf(stderr, "[long] prefill to %d: %d tokens in %.1fs = %.1f tok/s\n", e.pos, seg_tokens, dt, seg_tokens / dt);
+            if (e.prof) e.pprint(seg_tokens);
             kv_line("after prefill", e.pos);
             int last = e.argmax_row0();
             const int gen_n = gen > 0 ? gen : 32;
