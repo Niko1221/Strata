@@ -2,6 +2,7 @@
 // weights at the Coder's shapes; prints a checksum of every output so two builds/switches can be compared bitwise.
 // Both GR decompositions: STRATA_GR_MORE_GROUPS=0 / =1 (default: on for Arc A-series only); STRATA_GR_LARGE_GRF the same.
 #include "strata/kernels/fused_gr.hpp"
+#include "strata/core/geometry.hpp"
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
 #include <chrono>
@@ -11,7 +12,8 @@
 int main() {
     using namespace strata::kernels;
     sycl::queue* s = &dpct::get_in_order_queue();
-    constexpr int N = 2560, HC = 4, D = N * HC, LR = 320, TM = kFusedGrMaxT;
+    constexpr auto G = strata::core::kCompiledGeometry;   // the built geometry (was fixed to the Coder: 2560/4/320)
+    constexpr int N = G.n_embd, HC = G.hc, D = N * HC, LR = G.hc_lr, TM = kFusedGrMaxT;
     auto bf16 = [](float f) { uint32_t u; std::memcpy(&u, &f, 4); return (uint16_t) (u >> 16); };
     std::vector<uint16_t> wd((size_t) LR * D), wu((size_t) D * LR), wi((size_t) HC * D);
     uint32_t r = 12345;
@@ -36,7 +38,7 @@ int main() {
         a[t].R = d_R + (size_t) t * D; a[t].w_norm = d_n; a[t].w_down = d_wd; a[t].w_up = d_wu; a[t].w_inject = d_wi;
         a[t].lo = o; a[t].rs = o + LR; a[t].inject_out = o + LR + HC; a[t].mixed = o + LR + 2 * HC;
     }
-    for (int T = 1; T <= 6; ++T) {
+    for (int T = 1; T <= (TM < 6 ? TM : 6); ++T) {
         const auto w0 = std::chrono::steady_clock::now();
         while (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count() < 150) {
             for (int i = 0; i < 20; ++i) fused_gr_read_multi(a, T, xn, s);

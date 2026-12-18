@@ -6623,6 +6623,314 @@ bool launch_down_fast(unsigned groups, dpct::queue_ptr s, const unsigned long lo
         return true;
     }
 }
+// ---------------------------------------------------------------------------------------------------------------------
+// A770 (2026-12-07, opt-in STRATA_A770_Q4K=1): the decode gate/up rows of Q4_K experts (Qwen4 UD-Q4_K_XL) with one
+// SIMD16 sub-group per weight row. Lane l takes half a Q4_K block (128 values: block l/2, sub-blocks 4*(l%2)..+3),
+// loads its 64 quant bytes as four 16-byte vectors at once, unpacks scales/mins once and keeps the nibbles in registers
+// for every entry (token) of the expert. Same arithmetic as vec_dot_q4_K_q8_1 (integer dp4a dots, the min times the sum
+// of the quantized activations), summed in another order: equal within float rounding, not bitwise.
+namespace a770q4k {
+inline bool enabled() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_A770_Q4K"); return e && e[0] == '1'; }();
+    return v;
+}
+__dpct_inline__ void scale_min(const uint8_t* q, int j, int& sc, int& m) {   // ggml get_scale_min_k4
+    if (j < 4) { sc = q[j] & 63; m = q[j + 4] & 63; }
+    else { sc = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4); m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4); }
+}
+constexpr int SG = 16, ROWS = 16;   // 16 rows (sub-groups) per 256-item work-group
+// TG 12 = Q4_K (144-byte blocks: d, dmin, scales[12], qs[128]); TG 13 = Q5_K (176 bytes: d, dmin, scales[12], qh[32],
+// qs[128]; bit j of qh[t] is the 5th bit of value t of sub-block j)
+template <int TG>
+void gu(unsigned groups, dpct::queue_ptr s, const unsigned long long* grp_ptr, const int32_t* grp_start,
+        const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X, const NativeExpertLayout& L, float* gate,
+        float* up) {
+    static_assert(TG == 12 || TG == 13);
+    constexpr int BB = TG == 12 ? 144 : 176, QS = TG == 12 ? 16 : 48;   // block bytes, offset of qs
+    const int64_t ff = L.n_ff;
+    const size_t up_off = L.up_off, gu_row = L.gu_row;
+    const int xb = (int) (L.n_embd / 32);
+    const unsigned gx = (unsigned) ((2 * ff + ROWS - 1) / ROWS);
+    strata::kprof::kp(s, __FILE__, __func__, __LINE__)->parallel_for(
+        sycl::nd_range<3>(sycl::range<3>(1, groups, (size_t) gx * 256), sycl::range<3>(1, 1, 256)),
+        [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(16)]] {
+            const int ng = *n_groups;
+            if ((int) it.get_group(1) >= ng) return;
+            const auto sg = it.get_sub_group();
+            const int lane = (int) sg.get_local_linear_id();
+            const int row = (int) it.get_group(2) * ROWS + (int) sg.get_group_linear_id();
+            if (row >= 2 * ff) return;
+            const bool is_up = row >= ff;
+            const int r = is_up ? row - (int) ff : row;
+            const int b = lane >> 1, h = lane & 1;   // Q4_K block (256 values) and its half
+            for (int g = (int) it.get_group(1); g < ng; g += (int) it.get_group_range(1)) {
+                const uint8_t* blk = (const uint8_t*) grp_ptr[g] + (is_up ? up_off : 0) + (size_t) r * gu_row + (size_t) b * BB;
+                const sycl::half2 dm = *(const sycl::half2*) blk;
+                const float d = (float) dm[0], dmin = (float) dm[1];
+                int sc[4], mn[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) scale_min(blk + 4, 4 * h + i, sc[i], mn[i]);
+                // the 64 quant bytes of this half: bytes [0,32) hold sub-blocks 4h (low) / 4h+1 (high),
+                // bytes [32,64) hold 4h+2 (low) / 4h+3 (high)
+                const sycl::vec<int, 4>* qv = (const sycl::vec<int, 4>*) (blk + QS + 64 * h);
+                int q[16], qh[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+                for (int i = 0; i < 4; ++i) { const sycl::vec<int, 4> v = qv[i]; q[4 * i] = v[0]; q[4 * i + 1] = v[1]; q[4 * i + 2] = v[2]; q[4 * i + 3] = v[3]; }
+                if constexpr (TG == 13) {
+                    const sycl::vec<int, 4>* hv = (const sycl::vec<int, 4>*) (blk + 16);
+#pragma unroll
+                    for (int i = 0; i < 2; ++i) { const sycl::vec<int, 4> v = hv[i]; qh[4 * i] = v[0]; qh[4 * i + 1] = v[1]; qh[4 * i + 2] = v[2]; qh[4 * i + 3] = v[3]; }
+                }
+                const int e0 = grp_start[g], e1 = grp_start[g + 1];
+                for (int e = e0; e < e1; ++e) {
+                    const block_q8_1* xq = X + (size_t) ent_tok[e] * xb + 8 * b + 4 * h;   // the 4 activation blocks
+                    float sd = 0.0f, sm = 0.0f;
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {   // sub-block 4h+i: nibbles of q[8*(i/2) .. +8], shift 4*(i%2)
+                        const block_q8_1& a = xq[i];
+                        const int* u = (const int*) a.qs;
+                        const int sh = 4 * (i & 1);
+                        const int* qq = q + 8 * (i >> 1);
+                        int dot = 0, sum = 0;
+#pragma unroll
+                        for (int k = 0; k < 8; ++k) {
+                            int w = (qq[k] >> sh) & 0x0F0F0F0F;
+                            if constexpr (TG == 13) w |= ((qh[k] >> (4 * h + i)) << 4) & 0x10101010;
+                            dot = dpct::dp4a(w, u[k], dot);
+                            sum = dpct::dp4a(0x01010101, u[k], sum);
+                        }
+                        const float d8 = (float) a.ds[0];
+                        sd += d8 * (float) (dot * sc[i]);
+                        sm += d8 * (float) (sum * mn[i]);
+                    }
+                    const float v = sycl::reduce_over_group(sg, d * sd - dmin * sm, sycl::plus<float>());
+                    if (lane == 0) (is_up ? up : gate)[(size_t) e * ff + r] = v;
+                }
+            }
+        });
+}
+// A770: IQ4_XS gate/up (n_embd = 2048: eight 136-byte blocks per row), one SIMD16 sub-group per row.
+// Lane l takes half h = l & 1 (4 sub-blocks of 32 = 128 values, 64 qs bytes) of block b = l >> 1.
+// Decodes all 4 sub-blocks into 32 int8x4 registers once per expert and reuses them across all tokens e0..e1.
+void gu_iq4xs(unsigned groups, dpct::queue_ptr s, const unsigned long long* grp_ptr, const int32_t* grp_start,
+              const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X, const NativeExpertLayout& L,
+              float* gate, float* up) {
+    const int64_t ff = L.n_ff;
+    const size_t up_off = L.up_off, gu_row = L.gu_row;
+    const int xb = (int) (L.n_embd / 32);
+    const unsigned gx = (unsigned) ((2 * ff + ROWS - 1) / ROWS);
+    strata::kprof::kp(s, __FILE__, __func__, __LINE__)->parallel_for(
+        sycl::nd_range<3>(sycl::range<3>(1, groups, (size_t) gx * 256), sycl::range<3>(1, 1, 256)),
+        [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(16)]] {
+            const int ng = *n_groups;
+            if ((int) it.get_group(1) >= ng) return;
+            const auto sg = it.get_sub_group();
+            const int lane = (int) sg.get_local_linear_id();
+            const int row = (int) it.get_group(2) * ROWS + (int) sg.get_group_linear_id();
+            if (row >= 2 * ff) return;
+            const bool is_up = row >= ff;
+            const int r = is_up ? row - (int) ff : row;
+            const int b = lane >> 1, h = lane & 1;   // IQ4_XS block (136 B) and its half (4 sub-blocks)
+            for (int g = (int) it.get_group(1); g < ng; g += (int) it.get_group_range(1)) {
+                const uint8_t* blk = (const uint8_t*) grp_ptr[g] + (is_up ? up_off : 0) + (size_t) r * gu_row + (size_t) b * 136;
+                const block_iq4_xs* bq4 = (const block_iq4_xs*) blk;
+                const float d = sycl::vec<sycl::half, 1>(bq4->d).convert<float, sycl::rounding_mode::automatic>()[0];
+                const uint16_t sh = bq4->scales_h;
+                const uint8_t sl0 = bq4->scales_l[2 * h + 0];
+                const uint8_t sl1 = bq4->scales_l[2 * h + 1];
+                int ls[4];
+                ls[0] = ((sl0 & 0x0F) | (((sh >> (8 * h + 0)) & 0x03) << 4)) - 32;
+                ls[1] = (((sl0 >> 4) & 0x0F) | (((sh >> (8 * h + 2)) & 0x03) << 4)) - 32;
+                ls[2] = ((sl1 & 0x0F) | (((sh >> (8 * h + 4)) & 0x03) << 4)) - 32;
+                ls[3] = (((sl1 >> 4) & 0x0F) | (((sh >> (8 * h + 6)) & 0x03) << 4)) - 32;
+                // 136 is 8-byte aligned; blk + 8 + 64 * h is 8-byte aligned -> 8 x int2 loads, pre-decoded into w[32]
+                const sycl::int2* qv = (const sycl::int2*) (blk + 8 + 64 * h);
+                int w[32];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const sycl::int2 qq = qv[i];
+                    const sycl::int2 p0 = iq4nl_pair(qq.x());
+                    const sycl::int2 p1 = iq4nl_pair(qq.y());
+                    w[4 * i + 0] = p0.x();
+                    w[4 * i + 1] = p0.y();
+                    w[4 * i + 2] = p1.x();
+                    w[4 * i + 3] = p1.y();
+                }
+                const int e0 = grp_start[g], e1 = grp_start[g + 1];
+                for (int e = e0; e < e1; ++e) {
+                    const block_q8_1* xq = X + (size_t) ent_tok[e] * xb + 8 * b + 4 * h;
+                    float sd = 0.0f;
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const block_q8_1& a = xq[i];
+                        const int* u = (const int*) a.qs;
+                        int sumi = 0;
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            sumi = dpct::dp4a(w[8 * i + 2 * j + 0], u[j + 0], sumi);
+                            sumi = dpct::dp4a(w[8 * i + 2 * j + 1], u[j + 4], sumi);
+                        }
+                        sd += (float) a.ds[0] * (float) (sumi * ls[i]);
+                    }
+                    const float v = sycl::reduce_over_group(sg, d * sd, sycl::plus<float>());
+                    if (lane == 0) (is_up ? up : gate)[(size_t) e * ff + r] = v;
+                }
+            }
+        });
+}
+// The down rows of Q5_K experts (n_ff = 512: two 176-byte blocks per row), one SIMD16 sub-group per row: lane l takes
+// sub-block l % 8 of block l / 8 (32 values), the 5th bit from qh. Entry e's activation is row e of hq, its output
+// row ent_dst[e] (as native_down_kernel). Same arithmetic as vec_dot_q5_K_q8_1, summed in another order.
+template <int TD>
+void down(unsigned groups, dpct::queue_ptr s, const unsigned long long* grp_ptr, const int32_t* grp_start,
+          const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L, float* out) {
+    static_assert(TD == 12 || TD == 13);
+    constexpr int BB = TD == 12 ? 144 : 176, QS = TD == 12 ? 16 : 48;
+    const int64_t H = L.n_embd;
+    const size_t down_off = L.down_off, d_row = L.d_row;
+    const int hb = (int) (L.n_ff / 32);
+    const unsigned gx = (unsigned) ((H + ROWS - 1) / ROWS);
+    strata::kprof::kp(s, __FILE__, __func__, __LINE__)->parallel_for(
+        sycl::nd_range<3>(sycl::range<3>(1, groups, (size_t) gx * 256), sycl::range<3>(1, 1, 256)),
+        [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(16)]] {
+            const int ng = *n_groups;
+            if ((int) it.get_group(1) >= ng) return;
+            const auto sg = it.get_sub_group();
+            const int lane = (int) sg.get_local_linear_id();
+            const int r = (int) it.get_group(2) * ROWS + (int) sg.get_group_linear_id();
+            if (r >= H) return;
+            const int b = lane >> 3, j = lane & 7;   // Q4_K / Q5_K block and sub-block (32 values)
+            for (int g = (int) it.get_group(1); g < ng; g += (int) it.get_group_range(1)) {
+                const uint8_t* blk = (const uint8_t*) grp_ptr[g] + down_off + (size_t) r * d_row + (size_t) b * BB;
+                const sycl::half2 dm = *(const sycl::half2*) blk;
+                const float d = (float) dm[0], dmin = (float) dm[1];
+                int sc, mn;
+                scale_min(blk + 4, j, sc, mn);
+                // Q5_K qh: 32 bytes at +16; qs: 128 bytes at +16 (Q4_K) / +48 (Q5_K),
+                // bytes [32*(j/2), +32) hold sub-block j's low nibbles (j even) / high nibbles (j odd)
+                const sycl::vec<int, 4>* qv = (const sycl::vec<int, 4>*) (blk + QS + 32 * (j >> 1));
+                int v[8];
+                const int sh = 4 * (j & 1);
+                if constexpr (TD == 13) {
+                    const sycl::vec<int, 4>* hv = (const sycl::vec<int, 4>*) (blk + 16);
+#pragma unroll
+                    for (int i = 0; i < 2; ++i) {
+                        const sycl::vec<int, 4> q = qv[i], hh = hv[i];
+#pragma unroll
+                        for (int k = 0; k < 4; ++k)
+                            v[4 * i + k] = ((q[k] >> sh) & 0x0F0F0F0F) | (((hh[k] >> j) << 4) & 0x10101010);
+                    }
+                } else {
+#pragma unroll
+                    for (int i = 0; i < 2; ++i) {
+                        const sycl::vec<int, 4> q = qv[i];
+#pragma unroll
+                        for (int k = 0; k < 4; ++k)
+                            v[4 * i + k] = (q[k] >> sh) & 0x0F0F0F0F;
+                    }
+                }
+                const int e0 = grp_start[g], e1 = grp_start[g + 1];
+                for (int e = e0; e < e1; ++e) {
+                    const block_q8_1& a = hq[(size_t) e * hb + 8 * b + j];
+                    const int* u = (const int*) a.qs;
+                    int dot = 0, sum = 0;
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        dot = dpct::dp4a(v[k], u[k], dot);
+                        sum = dpct::dp4a(0x01010101, u[k], sum);
+                    }
+                    const float d8 = (float) a.ds[0];
+                    const float part = d * (d8 * (float) (dot * sc)) - dmin * (d8 * (float) (sum * mn));
+                    const float val = sycl::reduce_over_group(sg, part, sycl::plus<float>());
+                    if (lane == 0) out[(size_t) ent_dst[e] * H + r] = val;
+                }
+            }
+        });
+}
+// The down rows of Q6_K experts (210-byte blocks: ql[128], qh[64], int8 scales[16], half d), one SIMD16 sub-group per
+// row: lane l takes the 32 values 32*(l%8) .. +32 of block l/8, i.e. half nh = (l%8)/4 and quarter qd = l%4 of the
+// ggml dequantize_row_q6_K loop: value nh*128 + 32*qd + t (t < 32) = ((ql[64nh + 32(qd&1) + t] >> 4(qd>>1)) & 15 |
+// ((qh[32nh + t] >> 2qd) & 3) << 4) - 32, scale sc[8nh + 2qd + t/16]. sum(q - 32) x = sum(q x) - 32 sum(x), integers.
+void down6(unsigned groups, dpct::queue_ptr s, const unsigned long long* grp_ptr, const int32_t* grp_start,
+           const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L, float* out) {
+    const int64_t H = L.n_embd;
+    const size_t down_off = L.down_off, d_row = L.d_row;
+    const int hb = (int) (L.n_ff / 32);
+    const unsigned gx = (unsigned) ((H + ROWS - 1) / ROWS);
+    static const bool u16_on = [] { const char* e = std::getenv("STRATA_A770_Q6_U16"); return e == nullptr || std::atoi(e) != 0; }();
+    const bool u16 = u16_on && d_row % 2 == 0 && down_off % 2 == 0;   // slot bases are device allocations (aligned)
+    strata::kprof::kp(s, __FILE__, __func__, __LINE__)->parallel_for(
+        sycl::nd_range<3>(sycl::range<3>(1, groups, (size_t) gx * 256), sycl::range<3>(1, 1, 256)),
+        [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(16)]] {
+            const int ng = *n_groups;
+            if ((int) it.get_group(1) >= ng) return;
+            const auto sg = it.get_sub_group();
+            const int lane = (int) sg.get_local_linear_id();
+            const int r = (int) it.get_group(2) * ROWS + (int) sg.get_group_linear_id();
+            if (r >= H) return;
+            const int b = lane >> 3, part = lane & 7, nh = part >> 2, qd = part & 3;
+            for (int g = (int) it.get_group(1); g < ng; g += (int) it.get_group_range(1)) {
+                const uint8_t* blk = (const uint8_t*) grp_ptr[g] + down_off + (size_t) r * d_row + (size_t) b * 210;
+                const float d = (float) *(const sycl::half*) (blk + 208);
+                const int8_t* scs = (const int8_t*) (blk + 192);
+                const int sc0 = scs[8 * nh + 2 * qd], sc1 = scs[8 * nh + 2 * qd + 1];
+                // ql / qh are 4-byte aligned in the blob (block starts are multiples of 210 = 2 mod 4: read as bytes
+                // packed into ints, not as vectors)
+                const uint8_t* ql = blk + 64 * nh + 32 * (qd & 1);
+                const uint8_t* qh = blk + 128 + 32 * nh;
+                const int lsh = 4 * (qd >> 1), hsh = 2 * qd;
+                int w[8];
+                // A770 (2026-12-07): 210 and the row stride are even, so ql / qh start on a 4-byte boundary or 2 bytes
+                // past one: 9 aligned 32-bit loads each and a 16-bit funnel shift when offset (18 loads instead of 64 byte
+                // loads; the extra 2 bytes read lie inside the 210-byte block or the one before). The same bytes packed
+                // the same way: the same bits. STRATA_A770_Q6_U16=0: byte by byte as before.
+                if (u16) {
+                    const uintptr_t pl = reinterpret_cast<uintptr_t>(ql), ph = reinterpret_cast<uintptr_t>(qh);
+                    const uint32_t* al = reinterpret_cast<const uint32_t*>(pl & ~uintptr_t(3));
+                    const uint32_t* ah = reinterpret_cast<const uint32_t*>(ph & ~uintptr_t(3));
+                    const bool sl = (pl & 3) != 0, shf = (ph & 3) != 0;
+                    uint32_t vl[9], vh[9];
+#pragma unroll
+                    for (int k = 0; k < 9; ++k) { vl[k] = al[k]; vh[k] = ah[k]; }
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        const uint32_t lo = sl ? (vl[k] >> 16) | (vl[k + 1] << 16) : vl[k];
+                        const uint32_t hi = shf ? (vh[k] >> 16) | (vh[k + 1] << 16) : vh[k];
+                        w[k] = (int) (((lo >> lsh) & 0x0F0F0F0Fu) | (((hi >> hsh) & 0x03030303u) << 4));
+                    }
+                } else {
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    uint32_t lo = 0, hi = 0;
+#pragma unroll
+                    for (int t = 0; t < 4; ++t) {
+                        lo |= (uint32_t) ql[4 * k + t] << (8 * t);
+                        hi |= (uint32_t) qh[4 * k + t] << (8 * t);
+                    }
+                    w[k] = (int) (((lo >> lsh) & 0x0F0F0F0Fu) | (((hi >> hsh) & 0x03030303u) << 4));   // 0..63 per byte
+                }
+                }
+                const int e0 = grp_start[g], e1 = grp_start[g + 1];
+                for (int e = e0; e < e1; ++e) {
+                    const block_q8_1& a = hq[(size_t) e * hb + 8 * b + 4 * nh + qd];
+                    const int* u = (const int*) a.qs;
+                    int d0 = 0, d1 = 0, s0 = 0, s1 = 0;
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        d0 = dpct::dp4a(w[k], u[k], d0);
+                        s0 = dpct::dp4a(0x01010101, u[k], s0);
+                        d1 = dpct::dp4a(w[k + 4], u[k + 4], d1);
+                        s1 = dpct::dp4a(0x01010101, u[k + 4], s1);
+                    }
+                    const float d8 = (float) a.ds[0];
+                    const float part_v = d * (d8 * (float) ((d0 - 32 * s0) * sc0 + (d1 - 32 * s1) * sc1));
+                    const float val = sycl::reduce_over_group(sg, part_v, sycl::plus<float>());
+                    if (lane == 0) out[(size_t) ent_dst[e] * H + r] = val;
+                }
+            }
+        });
+}
+}  // namespace a770q4k
 
 // STRATA_KQ_SPLIT=0 (or native_expert_set_kq_split(false)): the K-quant / Q5_1 / Q8_0 lane kernels without the
 // multi-entry split (one weight read per entry, as before); the outputs are the same bits either way
@@ -6646,6 +6954,13 @@ void launch_gu_port(unsigned groups, dpct::queue_ptr s, const unsigned long long
                     const int32_t *n_groups, const int32_t *ent_tok, const block_q8_1 *X,
                     const NativeExpertLayout &L, float *gate, float *up, bool bounded = false) {
     if (launch_gu_fast<TG, LN>(groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up)) return;   // STRATA_IQ_DECODE_FAST=1
+    if constexpr (TG == 12 || TG == 13 || TG == 23) {   // A770: Q4_K / Q5_K / IQ4_XS gate/up, one SIMD16 sub-group per row (STRATA_A770_Q4K=1)
+        if (a770q4k::enabled() && L.n_embd == 2048 && L.tail_off == 0 && !L.gu_nib && L.had_block == 0) {
+            if constexpr (TG == 23) a770q4k::gu_iq4xs(groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+            else a770q4k::gu<TG>(groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+            return;
+        }
+    }
     // #3153's explicit opt-ins first (STRATA_PRIVATE_* / STRATA_SYCL_*, all off unless set), then the head's #4185 defaults
     if constexpr(TG==16 && LN==8 && KM) {
         if(L.n_embd==2560 && L.n_ff==640 && !g_old_kernels && !g_split_multi && p16_enabled(s->get_device())) {
@@ -6805,6 +7120,14 @@ void launch_down_port(unsigned groups, dpct::queue_ptr s, const unsigned long lo
                       const int32_t *n_groups, const int32_t *ent_dst, const block_q8_1 *hq,
                       const NativeExpertLayout &L, float *out) {
     if (launch_down_fast<TD, LN>(groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out)) return;   // STRATA_IQ_DECODE_FAST=1
+    if constexpr (TD == 12 || TD == 13 || TD == 14) {   // A770: Q4_K / Q5_K / Q6_K down, one SIMD16 sub-group per row (STRATA_A770_Q4K=1)
+        if (a770q4k::enabled() && L.n_ff == 512 && L.tail_off == 0 && L.had_block == 0) {
+            if constexpr (TD == 12) a770q4k::down<12>(groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            else if constexpr (TD == 13) a770q4k::down<13>(groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            else a770q4k::down6(groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            return;
+        }
+    }
     constexpr int ROWS = 256 / LN;
     const unsigned gx = (unsigned) ((L.n_embd + ROWS - 1) / ROWS);
     strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_down_port, dpct_kernel_scalar<TD>, dpct_kernel_scalar<LN>, dpct_kernel_scalar<KM>>>(
@@ -9329,12 +9652,10 @@ void iq_xmx_grouped(int ty, const uint8_t* const* a, const uint8_t* const* b, co
 #endif
     } else {
 #if STRATA_IQ_HAVE_XMX_SG8
-        if (tot / n < 96) {
+        // Alchemist (DG2, SG8): Big8 (16 joint_matrix accumulators) triggers deterministic NaNs; keep Small8
+        {
             const int nt = xmxg::fill<xmxg::Small8>(gp, cnt, n);
             xmxg::launch<xmxg::Small8, xmxg::k_xg_small_8>(q, ty, gu, Xh, Y, gp, nt, N, K);
-        } else {
-            const int nt = xmxg::fill<xmxg::Big8>(gp, cnt, n);
-            xmxg::launch<xmxg::Big8, xmxg::k_xg_big_8>(q, ty, gu, Xh, Y, gp, nt, N, K);
         }
 #endif
     }
