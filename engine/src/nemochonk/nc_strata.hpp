@@ -699,7 +699,7 @@ inline bool parse_nc_config_from_strata(const NcStrataFile& sf, NcConfig& cfg, s
     cfg.vocab_size = 262144;
     cfg.max_position_embeddings = 1048576;
     cfg.num_residuals = 3;
-    cfg.wide_max_forget = 0.999f;
+    cfg.wide_max_forget = 0.1f;
     cfg.gdp_n_qk_heads = 24;
     cfg.gdp_n_v_heads = 24;
     cfg.gdp_qk_head_dim = 128;
