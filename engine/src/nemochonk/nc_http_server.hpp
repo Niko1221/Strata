@@ -23,6 +23,9 @@
 #  ifndef WIN32_LEAN_AND_MEAN
 #    define WIN32_LEAN_AND_MEAN
 #  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
 #  include <winsock2.h>
 #  include <ws2tcpip.h>
 #  pragma comment(lib, "ws2_32.lib")
@@ -661,21 +664,52 @@ inline int run_openai_http_server(NcEngine& eng,
             std::chrono::system_clock::now().time_since_epoch()).count();
         std::string comp_id = "chatcmpl-nc-" + std::to_string(created_ts) + "-" + std::to_string(req_counter);
 
-        eng.reset_state();
+        std::string err;
+        const int cache_n = eng.reuse_prefix(prompt_ids.data(), (int)prompt_ids.size(), err);
+        const int delta_n = (int)prompt_ids.size() - cache_n;
         eng.reset_stats();
         std::vector<float> logits;
         int next_id = 0;
-        std::string err;
         auto t_pp0 = std::chrono::steady_clock::now();
-        if (!eng.forward_tokens(prompt_ids.data(), (int)prompt_ids.size(), temp > 0.0f,
-                                temp > 0.0f ? &logits : nullptr, &next_id, err)) {
-            send_json_response(cli, 500, "Internal Server Error",
-                               "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}");
-            nc_close_sock(cli);
-            continue;
+
+        // Save a prefix checkpoint at the last turn boundary (EOS) or [/INST] so follow-up turns
+        // and branched retries reuse the KV+GDP prefix even when Mistral v15 omits <think> on history.
+        int split_pos = 0;
+        for (int i = (int)prompt_ids.size() - 2; i > cache_n; --i) {
+            if (prompt_ids[(size_t)i] == TekkenTokenizer::ID_EOS) { split_pos = i + 1; break; }
+        }
+        if (split_pos == 0) {
+            for (int i = (int)prompt_ids.size() - 2; i > cache_n; --i) {
+                if (prompt_ids[(size_t)i] == 4) { split_pos = i + 1; break; }
+            }
+        }
+        if (split_pos > cache_n && split_pos < (int)prompt_ids.size()) {
+            if (!eng.forward_tokens(prompt_ids.data() + cache_n, split_pos - cache_n, false, nullptr, nullptr, err)) {
+                send_json_response(cli, 500, "Internal Server Error",
+                                   "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}");
+                nc_close_sock(cli);
+                continue;
+            }
+            eng.save_prefix_checkpoint();
+            if (!eng.forward_tokens(prompt_ids.data() + split_pos, (int)prompt_ids.size() - split_pos,
+                                    temp > 0.0f, temp > 0.0f ? &logits : nullptr, &next_id, err)) {
+                send_json_response(cli, 500, "Internal Server Error",
+                                   "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}");
+                nc_close_sock(cli);
+                continue;
+            }
+        } else {
+            if (!eng.forward_tokens(prompt_ids.data() + cache_n, delta_n, temp > 0.0f,
+                                    temp > 0.0f ? &logits : nullptr, &next_id, err)) {
+                send_json_response(cli, 500, "Internal Server Error",
+                                   "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}");
+                nc_close_sock(cli);
+                continue;
+            }
         }
         auto t_pp1 = std::chrono::steady_clock::now();
         double pp_ms = std::chrono::duration<double, std::milli>(t_pp1 - t_pp0).count();
+        if ((int)prompt_ids.size() >= 16) eng.save_prefix_checkpoint();
         std::mt19937_64 rng(seed);
         if (temp > 0.0f) next_id = sample_fn(logits, temp, top_p, min_p, top_k, rng);
 
@@ -795,8 +829,10 @@ inline int run_openai_http_server(NcEngine& eng,
         }
 
         auto t_tg1 = std::chrono::steady_clock::now();
+        if (gen_cnt > 0 && eng.cur_pos() >= 16) eng.save_prefix_checkpoint();
         double tg_ms = std::chrono::duration<double, std::milli>(t_tg1 - t_tg0).count();
-        const int pp_n = (int)prompt_ids.size();
+        const int pp_total_n = (int)prompt_ids.size();
+        const int pp_n = delta_n;
         const int pred_n = std::max(0, gen_cnt - 1);
         const double pp_tps = (double)pp_n / std::max(pp_ms / 1000.0, 1e-9);
         const double tg_tps = (double)pred_n / std::max(tg_ms / 1000.0, 1e-9);
@@ -807,11 +843,11 @@ inline int run_openai_http_server(NcEngine& eng,
             ? (100.0 * (double)st.mtp_accepted / (double)st.mtp_drafted) : 0.0;
 
         std::ostringstream tail;
-        tail << "\"usage\":{\"prompt_tokens\":" << pp_n
+        tail << "\"usage\":{\"prompt_tokens\":" << pp_total_n
              << ",\"completion_tokens\":" << gen_cnt
-             << ",\"total_tokens\":" << (pp_n + gen_cnt)
-             << ",\"prompt_tokens_details\":{\"cached_tokens\":0}}"
-             << ",\"timings\":{\"cache_n\":0,\"prompt_n\":" << pp_n
+             << ",\"total_tokens\":" << (pp_total_n + gen_cnt)
+             << ",\"prompt_tokens_details\":{\"cached_tokens\":" << cache_n << "}}"
+             << ",\"timings\":{\"cache_n\":" << cache_n << ",\"prompt_n\":" << pp_n
              << ",\"prompt_ms\":" << pp_ms
              << ",\"prompt_per_second\":" << pp_tps
              << ",\"predicted_n\":" << pred_n

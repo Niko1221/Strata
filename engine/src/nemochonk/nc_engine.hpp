@@ -87,6 +87,14 @@ public:
     // Reset sequence state (KV caches, indexer K caches, GDP conv+ssm states, pos=0)
     void reset_state();
 
+    // Snapshot current KV+GDP state at cur_pos() into the prefix checkpoint ring (up to 4).
+    bool save_prefix_checkpoint();
+
+    // Reuse the longest matching KV+GDP prefix for `token_ids[0..prompt_len)` (always leaving >= 1
+    // token to evaluate for logits). Restores GDP state from a checkpoint if needed, or resets to 0.
+    // Returns the number of reused prefix tokens P in [0, max(0, prompt_len - 1)].
+    int reuse_prefix(const int* token_ids, int prompt_len, std::string& err);
+
     // Process a batch of tokens (prefill chunk or single decode token).
     // Returns host pointer to FP32 logits for the LAST token in the batch (size vocab_size) if need_logits=true,
     // or runs fast GPU argmax and returns greedy token ID in out_greedy_id.
@@ -95,6 +103,14 @@ public:
                         std::vector<float>* out_last_logits,
                         int* out_greedy_id,
                         std::string& err);
+
+    // Process a batch of pre-projected BF16 embeddings (T * config().dim uint16_t elements, e.g. from
+    // an external vision projector) without touching the token embedding table.
+    bool forward_embeddings_bf16(const uint16_t* emb_bf16, int T,
+                                 bool need_full_logits,
+                                 std::vector<float>* out_last_logits,
+                                 int* out_greedy_id,
+                                 std::string& err);
 
     // Optional MTP draft + target verification step (when load_mtp=true).
     // Given the last accepted token id and the trunk's final normalized hidden state (saved internally),
@@ -110,6 +126,12 @@ public:
     int max_ctx() const { return opts_.max_ctx; }
 
 private:
+    bool forward_input_impl(const int* token_ids, const uint16_t* emb_bf16, int T,
+                            bool need_full_logits,
+                            std::vector<float>* out_last_logits,
+                            int* out_greedy_id,
+                            std::string& err);
+
     struct Impl;
     std::unique_ptr<Impl> impl_;
     NcConfig cfg_;
@@ -117,6 +139,7 @@ private:
     NcPlacementSummary placement_;
     NcStats stats_;
     int cur_pos_ = 0;
+    std::vector<int> active_tokens_;
 };
 
 }  // namespace strata::nemochonk
