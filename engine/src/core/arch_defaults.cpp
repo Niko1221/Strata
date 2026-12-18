@@ -398,6 +398,15 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
                 for (size_t i = 0; i < wm11.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", wm11[i].c_str() + 7);
                 std::fprintf(stderr, "\n");
             }
+            std::vector<std::string> sp11;
+            for (const auto& kv : gfx11_discrete_spec_env(gcn_arch)) {
+                if (std::getenv(kv.first.c_str()) != nullptr) continue;
+                set_default(kv);
+                sp11.push_back(kv.first);
+            }
+            if (!sp11.empty())
+                std::fprintf(stderr, "strata: gfx11 (RDNA3): the cost-aware MTP window is on by default (the draft depth follows what a draft costs; "
+                                     "STRATA_SPEC_COST=0 or STRATA_GFX11_DEFAULTS=0 turns it off)\n");
             std::vector<std::string> par11;
             for (const auto& kv : gfx11_discrete_parallel_env(gcn_arch, batch_slots)) {
                 if (std::getenv(kv.first.c_str()) != nullptr) continue;
