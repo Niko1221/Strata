@@ -178,7 +178,7 @@ test('the host installs and loads NemoChonk like the other native programs, with
   const control = src('server/native-control.mjs');
   assert.equal(NEMOCHONK_READY_S, 1800);
   assert.ok(NEMOCHONK_DRAIN_S >= 60, 'stopping gives back the pinned expert memory: more than the 23 s the other models get');
-  assert.match(control, /&&!isNemochonkFamily\(args\.family\)&&!isLing32Family\(args\.family\)&&!isQwen4Family\(args\.family\)&&packaged/, 'the install job runs no Qwen engine step: setup fetches the shape engine itself');
+  assert.match(control, /drafterOnly!==true&&!isNemochonkFamily\(args\.family\)&&.*&&!isLing32Family\(args\.family\)&&!isQwen4Family\(args\.family\)&&packaged/, 'the install job runs no Qwen engine step: setup fetches the shape engine itself');
   assert.match(control, /floor=isNemochonk\(config\)\?NEMOCHONK_READY_S:isLing32\(config\)\?LING32_READY_S:/, 'a tiered start waits up to the serve window');
   assert.equal(control.split('drainSeconds:NEMOCHONK_DRAIN_S').length, 3, 'a start and a restart of a NemoChonk instance pass the longer drain');
   assert.match(control, /if\(cfg\.mtp===false\)delete cfg\[NEMOCHONK_DMTP5_KEY\]/, 'Drafting off leaves the shard out of the start, the file keeps it');

@@ -14,8 +14,8 @@ const add = {
     nc02: 'DMTP5 ist der Entwurfsmodus von NemoChonk-Nano-95B-A7B: eine 1,00-GB-Datei (NemoChonk-Nano-95B-A7B-DMTP5.strata), die die Einrichtung neben dem Modell herunterlädt und die die Engine beim Start lädt. Auto und Ein entwerfen damit, Aus lädt sie nie.',
   },
   fr: {
-    nc01: 'Le niveau de réflexion de NemoChonk-Nano-95B-A7B quand une requête n’en dit rien (le menu Raisonnement d’une conversation, lui, le dit). Élevé est le réglage propre au modèle. Désactivé omet le réglage de raisonnement et répond tout de suite ; Faible est rapide ; Max est le plus approfondi et demande de la place pour de longues réponses.',
-    nc02: 'DMTP5 est le brouillon de NemoChonk-Nano-95B-A7B : un fichier de 1,00 Go (NemoChonk-Nano-95B-A7B-DMTP5.strata) que l’installation télécharge à côté du modèle et que le moteur charge au démarrage. Auto et Activé s’en servent pour rédiger à l’avance, Désactivé ne le charge jamais.',
+    nc01: 'Le niveau de réflexion de NemoChonk-Nano-95B-A7B quand une requête n’en dit rien (le menu Raisonnement d’une conversation, lui, le dit). Élevé est le réglage propre au modèle. Désactivé omet le réglage de raisonnement et répond tout de suite ; Faible est rapide ; Max est le plus approfondi et demande de la place pour de longues réponses.',
+    nc02: 'DMTP5 est le brouillon de NemoChonk-Nano-95B-A7B : un fichier de 1,00 Go (NemoChonk-Nano-95B-A7B-DMTP5.strata) que l’installation télécharge à côté du modèle et que le moteur charge au démarrage. Auto et Activé s’en servent pour rédiger à l’avance, Désactivé ne le charge jamais.',
   },
   es: {
     nc01: 'Cuánto piensa NemoChonk-Nano-95B-A7B cuando una petición no dice nada (el menú Razonamiento de un chat sí lo dice). Alto es el valor propio del modelo. Desactivado omite el ajuste de razonamiento y responde de inmediato; Bajo es rápido; Máx es lo más minucioso y necesita espacio para respuestas largas.',
