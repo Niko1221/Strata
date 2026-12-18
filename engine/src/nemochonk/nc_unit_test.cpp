@@ -1937,9 +1937,26 @@ static bool test_dense_bf16_prefill_cache() {
     return pass;
 }
 
+// Default CPU expert pool size must come from the CPUs this process may use, not every online CPU (CPU only).
+static bool test_auto_cpu_threads() {
+    const int usable = nc_usable_cpu_count();
+    const int auto_thr = nc_auto_cpu_threads();
+    const int hc = static_cast<int>(std::thread::hardware_concurrency());
+    bool ok = usable >= 1 && auto_thr >= 1 && auto_thr <= usable && (hc <= 0 || usable <= hc);
+#if defined(__linux__)
+    ok = ok && auto_thr <= std::max(1, usable - 3);
+#endif
+    CpuMxfp4Pool pool;   // num_threads = 0 -> auto
+    ok = ok && pool.num_threads() == auto_thr;
+    std::printf("[PASS/CHECK] Auto CPU threads: usable=%d of %d online -> pool=%d: %s\n",
+                usable, hc, pool.num_threads(), ok ? "OK" : "FAIL");
+    return ok;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
+    ok &= test_auto_cpu_threads();
     ok &= test_mxfp4_cpu_gpu_parity();
     ok &= test_grouped_gpu_vs_cpu_mxfp4();
     ok &= test_gdp_recurrence_parity();

@@ -57,6 +57,13 @@ struct CpuExpertTask {
 const char* active_mxfp4_cpu_isa() noexcept;
 bool nc_cpu_has_avx2() noexcept;
 
+// Logical CPUs this process may run on: its affinity mask on Linux (a container cpuset, taskset, numactl),
+// std::thread::hardware_concurrency() elsewhere. Always >= 1.
+int nc_usable_cpu_count();
+// Default CpuMxfp4Pool size when --cpu-threads is not given. The pool's workers spin while they wait for work,
+// so this must not oversubscribe the CPUs counted by nc_usable_cpu_count(). Always >= 1.
+int nc_auto_cpu_threads();
+
 // Runtime-dispatched K-quant CPU activation quantizer & dot products (used by CpuMxfp4Pool & unit tests)
 void nc_quant_f32_to_q8_1_cpu(const float* x, NcCpuActQ8_1* out, int K) noexcept;
 float nc_kquant_dot_q8_1_cpu(NcQuantType qt, const uint8_t* row, const NcCpuActQ8_1* act, int K) noexcept;
