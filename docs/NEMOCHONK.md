@@ -63,6 +63,10 @@ cmake --build build-nemochonk -j
 ./build-nemochonk/nc_unit_test
 ```
 
+To enable AVX2 host sampling scans on x86, pass `-DNEMOCHONK_SAMPLING_AVX2=ON` at configure time.
+The engine checks CPU support at runtime and keeps scalar scans on unsupported CPUs.
+This option is off by default. It applies to sampled MTP verification and leaves the GPU sampler unchanged.
+
 Explicit 6-SM fatbin with `ptxas` register/spill verification:
 
 ```sh
