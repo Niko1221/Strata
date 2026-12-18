@@ -1,0 +1,98 @@
+{
+  "device": "cuda:1",
+  "params": 33570816,
+  "total_tokens": 3650,
+  "train_tokens": 3285,
+  "val_tokens": 365,
+  "unique_rows": {
+    "ds4_l1": 48179,
+    "ds4_l14": 48182,
+    "qwen4": 30693
+  },
+  "extract_s": 112.45,
+  "train_s": 19.04,
+  "total_s": 146.05,
+  "init_val": {
+    "val_mse_emb": 0.429512,
+    "val_cos_emb": -0.0001,
+    "val_mse_ple_val": 0.403034,
+    "val_cos_ple_val": 0.0011,
+    "val_cos_ple_key": 0.0001
+  },
+  "final_val": {
+    "epoch": 40,
+    "val_mse_emb": 0.065208,
+    "val_cos_emb": 0.3869,
+    "val_mse_ple_val": 0.0673,
+    "val_cos_ple_val": 0.5799,
+    "val_cos_ple_key": 0.9018,
+    "train_loss": 0.065551
+  },
+  "d4q4_path": "H:\\Strata\\tools\\ds4_to_qwen4_engram\\out_real\\ds4_to_qwen4_ple_distill.d4q4",
+  "d4q4_bytes": 134283591,
+  "safetensors_path": "H:\\Strata\\tools\\ds4_to_qwen4_engram\\out_real\\ds4_to_qwen4_ple_distill.safetensors",
+  "history": [
+    {
+      "epoch": 0,
+      "val_mse_emb": 0.429512,
+      "val_cos_emb": -0.0001,
+      "val_mse_ple_val": 0.403034,
+      "val_cos_ple_val": 0.0011,
+      "val_cos_ple_key": 0.0001
+    },
+    {
+      "epoch": 1,
+      "val_mse_emb": 0.968089,
+      "val_cos_emb": -0.1394,
+      "val_mse_ple_val": 1.575857,
+      "val_cos_ple_val": -0.3074,
+      "val_cos_ple_key": 0.2699,
+      "train_loss": 16.529509
+    },
+    {
+      "epoch": 5,
+      "val_mse_emb": 0.110126,
+      "val_cos_emb": 0.0143,
+      "val_mse_ple_val": 0.164296,
+      "val_cos_ple_val": 0.0087,
+      "val_cos_ple_key": -0.6875,
+      "train_loss": 1.0139
+    },
+    {
+      "epoch": 10,
+      "val_mse_emb": 0.067917,
+      "val_cos_emb": 0.3215,
+      "val_mse_ple_val": 0.070124,
+      "val_cos_ple_val": 0.5336,
+      "val_cos_ple_key": 0.8833,
+      "train_loss": 0.41293
+    },
+    {
+      "epoch": 20,
+      "val_mse_emb": 0.063479,
+      "val_cos_emb": 0.3778,
+      "val_mse_ple_val": 0.065976,
+      "val_cos_ple_val": 0.5739,
+      "val_cos_ple_key": 0.8968,
+      "train_loss": 0.154128
+    },
+    {
+      "epoch": 30,
+      "val_mse_emb": 0.064751,
+      "val_cos_emb": 0.3873,
+      "val_mse_ple_val": 0.066893,
+      "val_cos_ple_val": 0.5807,
+      "val_cos_ple_key": 0.9022,
+      "train_loss": 0.070497
+    },
+    {
+      "epoch": 40,
+      "val_mse_emb": 0.065208,
+      "val_cos_emb": 0.3869,
+      "val_mse_ple_val": 0.0673,
+      "val_cos_ple_val": 0.5799,
+      "val_cos_ple_key": 0.9018,
+      "train_loss": 0.065551
+    }
+  ]
+}

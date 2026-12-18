@@ -1,0 +1,57 @@
+{
+  "engram_spec": {
+    "vocab": 129280,
+    "nl": 2,
+    "ngram": 4,
+    "heads": 8,
+    "cols": 24,
+    "concat_dim": 6144,
+    "pad": 2
+  },
+  "alignment_sample0": {
+    "qwen4_len": 34,
+    "ds4_len": 37,
+    "aligned_min": 0,
+    "aligned_max": 36
+  },
+  "live_q8_read": {
+    "e1_shape": [
+      37,
+      6144
+    ],
+    "e14_shape": [
+      37,
+      6144
+    ],
+    "e1_l2_mean": 59.8489,
+    "e14_l2_mean": 61.0006,
+    "cache_hits": 888,
+    "cache_misses": 1776
+  },
+  "step0_identity": {
+    "device": "cuda:1",
+    "max_abs_diff_l1": 0.0,
+    "max_abs_diff_l14": 0.0
+  },
+  "extract": {
+    "docs": 3,
+    "qwen4_tokens": 106,
+    "cache_hits": 288,
+    "cache_misses": 4800,
+    "elapsed_s": 2.579
+  },
+  "train": {
+    "device": "cuda:1",
+    "params": 7897608,
+    "tokens": 106,
+    "steps": 60,
+    "first_mse": 0.0028375759720802307,
+    "last_mse": 0.00014524496509693563,
+    "mean_gate": 0.9244,
+    "d4q4_path": "H:\\Strata\\tools\\ds4_to_qwen4_engram\\out_e2e\\ds4_engram_adapter.d4q4",
+    "d4q4_bytes": 31591216,
+    "safetensors_path": "H:\\Strata\\tools\\ds4_to_qwen4_engram\\out_e2e\\ds4_engram_adapter.safetensors"
+  },
+  "d4q4_reload_ok": true,
+  "total_elapsed_s": 11.062
+}
