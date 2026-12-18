@@ -237,7 +237,7 @@ class Computer:
         if g and g[0].get("unified_gb"):                       # a Mac: one pool of memory, the chip is the graphics
             disk = f"{self.disk_free_gb:,.0f} GB free" if self.disk_free_gb is not None else ""
             rest = " · ".join(x for x in (f"{self.ram_gb:.0f} GB unified memory" if self.ram_gb else "memory unknown", disk) if x)
-            return " · ".join((self._fit_name(g[0].get("name", "Apple silicon"), "", rest, width), rest))
+            return " · ".join((g[0].get("name", "Apple silicon"), rest))
         name = g[0].get('name', 'GPU').replace('NVIDIA GeForce ', '').replace('AMD Radeon ', '') if g else "no usable graphics card found"
         tail = (f" {g[0].get('vram_gb', 0):.0f} GB" + (f" x{len(g)}" if len(g) > 1 else "")) if g else ""
         def short(c):
@@ -252,7 +252,7 @@ class Computer:
             tail = ""
         ram = f"{self.ram_gb:.0f} GB RAM" if self.ram_gb else "RAM unknown"
         disk = f"{self.disk_free_gb:,.0f} GB free" if self.disk_free_gb is not None else ""
-        return " · ".join(x for x in (card, ram, disk) if x)
+        return " · ".join(x for x in (name + tail, ram, disk) if x)
 
 
 def installer_folder(explicit: str | os.PathLike | None = None) -> Path:
