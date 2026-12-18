@@ -1791,6 +1791,11 @@ class StrataEngine:
                 keys += " predict=" + ",".join(str(t) for t in predict)
             for p in sampling.get("strata_hy4_images") or []:                  # the pictures of the request: files the engine reads, one key each, in prompt order
                 keys += " image=" + nemochonk_kind.encode_path(p)
+            hold = sampling.get(HOLD_KEY)
+            if (isinstance(hold, tuple) and len(hold) == 2
+                    and all(isinstance(x, int) and not isinstance(x, bool) for x in hold)
+                    and hold[0] > 0 and hold[1] >= 0):
+                keys += f" hold={hold[0]}:{hold[1]}"
             return keys
         if ling32:
             # Ling-3.2-Air (serve/ling32_kind.py): the GEN keys it takes are temperature, top_p, top_k and seed; anything else is `ERR unsupported key` (a request that asks for min_p
@@ -5682,7 +5687,7 @@ class Service:
             self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())) + inkling_kind.literal_tags(tokenizer))
         self.family = None                            # the model family: set_family() below (None: the Qwen form)
         self.parser_cls = parser_for_template(getattr(template, "source", None))   # reads the model's output (reasoning, content, tool calls): by the template's tool-call form
-        self.think_end = THINK_END
+        self.think_end = nemochonk_dialect.THINK_CLOSE if self.nemochonk else THINK_END
         # #567: a prompt re-encodes only what follows the last special token it shares with a recent prompt (the
         # same ids as a full encode: tools/strata_tokenizer.py PromptEncoder).  Tokenizers without resume points
         # encode in full.
@@ -5725,6 +5730,8 @@ class Service:
             self.parser_cls = dsml.DsmlOutputParser
             self._force_text = dsml.to_dsml_force
             self.stop_ids = set(self.stop_ids) | dsv41_kind.end_ids(self.tok)
+        if family == "nemochonk":
+            self.think_end = nemochonk_dialect.THINK_CLOSE
         import serve.frontend as _frontend
         _frontend.use_family(family)
 
@@ -8062,7 +8069,7 @@ class Service:
                             and (not getattr(self.engine, "batch", 0) or getattr(self.engine, "can_hold_batch", False) is True)
                             and getattr(self.engine, "split_engine", False) is not True
                             and getattr(self.engine, "hy4_engine", False) is not True):   # (the split & Hy4 parsers refuse hold=)
-                        te = self.tok.encode(THINK_END, parse_special=True)
+                        te = self.tok.encode(self.think_end, parse_special=True)
                         hold_end = te[0] if len(te) == 1 else None
                     ban_ids = self._think_ban_ids()
                     think_eos_retries = 0           # #5839/#9245: reactive 1-token banned steps used in this request
