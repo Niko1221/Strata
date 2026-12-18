@@ -3718,5 +3718,11 @@
   "s9241": "Notify me when work finishes",
   "s9242": "Shows a desktop notification when an answer or task is finished and Strata is in the background, so you can step away.",
   "s9243": "Strata finished its work",
-  "s9244": "Open Strata to see the result."
+  "s9244": "Open Strata to see the result.",
+  "s9245": "Search in this chat",
+  "s9246": "Search this conversation",
+  "s9247": "{0} of {1}",
+  "s9248": "No matches",
+  "s9249": "Previous match",
+  "s9250": "Next match"
 }

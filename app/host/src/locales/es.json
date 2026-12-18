@@ -3718,5 +3718,11 @@
   "s9241": "Avísame cuando el trabajo termine",
   "s9242": "Muestra una notificación de escritorio cuando una respuesta o tarea termina y Strata está en segundo plano, para poder ausentarse.",
   "s9243": "Strata terminó el trabajo",
-  "s9244": "Abre Strata para ver el resultado."
+  "s9244": "Abre Strata para ver el resultado.",
+  "s9245": "Buscar en esta conversación",
+  "s9246": "Buscar esta conversación",
+  "s9247": "{0} de {1}",
+  "s9248": "Sin coincidencias",
+  "s9249": "Coincidencia anterior",
+  "s9250": "Siguiente coincidencia"
 }

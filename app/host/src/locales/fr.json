@@ -3718,5 +3718,11 @@
   "s9241": "Me notifier quand le travail est terminé",
   "s9242": "Affiche une notification de bureau quand une réponse ou une tâche est terminée et que Strata est en arrière-plan, pour pouvoir s’absenter.",
   "s9243": "Strata a terminé le travail",
-  "s9244": "Ouvrez Strata pour voir le résultat."
+  "s9244": "Ouvrez Strata pour voir le résultat.",
+  "s9245": "Rechercher dans cette conversation",
+  "s9246": "Rechercher dans cette conversation",
+  "s9247": "{0} sur {1}",
+  "s9248": "Aucun résultat",
+  "s9249": "Résultat précédent",
+  "s9250": "Résultat suivant"
 }
