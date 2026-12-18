@@ -5,6 +5,7 @@
 #include "nc_kernels.cuh"
 #include "nc_tekken.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <cstdio>
@@ -1402,6 +1403,153 @@ static bool test_prefix_kv_invalidation() {
     return ok;
 }
 
+// MTP speculative sampling (nc_sampling.hpp) must emit tokens distributed exactly as plain sampling with the same
+// temperature / top_p / min_p / top_k. CPU only, fixed seeds.
+static double ut_total_variation(const std::vector<double>& p, const std::vector<long>& cnt, long n) {
+    double tv = 0.0;
+    for (size_t i = 0; i < p.size(); ++i) tv += std::fabs((double)cnt[i] / (double)n - p[i]);
+    return 0.5 * tv;
+}
+
+static bool test_mtp_spec_sampling_single_step() {
+    const int V = 64;
+    const long N = 400000;
+    const NcSamplingParams cfgs[4] = {{1.0f, 1.0f, 0.005f, 0}, {0.7f, 0.9f, 0.0f, 20},
+                                      {1.3f, 0.95f, 0.05f, 0}, {1.0f, 1.0f, 0.0f, 0}};
+    std::mt19937_64 rng(12345);
+    std::normal_distribution<float> nd(0.0f, 3.0f);
+    bool ok = true;
+    int cases = 0;
+    double worst_tv = 0.0, worst_tv_plain = 0.0, worst_acc_err = 0.0;
+    for (int trial = 0; trial < 3; ++trial) {
+        std::vector<float> lg((size_t)V);
+        for (auto& x : lg) x = nd(rng);
+        for (const auto& sp : cfgs) {
+            NcSamplingDist d;
+            nc_sampling_dist(lg.data(), V, sp, d);
+            std::vector<double> p((size_t)V, 0.0);
+            for (size_t i = 0; i < d.ids.size(); ++i) p[(size_t)d.ids[i]] = d.w[i] / d.total;
+            int outside = -1;   // a token the filters removed: must always be rejected
+            for (int t = 0; t < V && outside < 0; ++t) if (p[(size_t)t] == 0.0) outside = t;
+            const int drafts[3] = {d.ids[0], d.ids[d.ids.size() / 2], outside};
+            for (int draft : drafts) {
+                if (draft < 0) continue;
+                std::vector<long> cnt((size_t)V, 0), cnt_plain((size_t)V, 0);
+                long acc = 0;
+                for (long n = 0; n < N; ++n) {
+                    bool a = false;
+                    cnt[(size_t)nc_spec_accept_or_resample(d, draft, rng, a)]++;
+                    acc += a;
+                    cnt_plain[(size_t)nc_sample_dist(d, rng)]++;
+                }
+                long leaked = 0;
+                for (int t = 0; t < V; ++t) if (p[(size_t)t] == 0.0) leaked += cnt[(size_t)t];
+                const double tv = ut_total_variation(p, cnt, N);
+                const double tv_plain = ut_total_variation(p, cnt_plain, N);
+                const double acc_err = std::fabs((double)acc / (double)N - p[(size_t)draft]);
+                worst_tv = std::max(worst_tv, tv);
+                worst_tv_plain = std::max(worst_tv_plain, tv_plain);
+                worst_acc_err = std::max(worst_acc_err, acc_err);
+                if (!(tv < 0.006) || leaked != 0 || !(acc_err < 0.004)) ok = false;
+                ++cases;
+            }
+        }
+    }
+    std::printf("[PASS/CHECK] MTP speculative sampling, one step (%d cases x %ld draws): max TV %.5f (plain sampling %.5f), "
+                "max |accept rate - p(draft)| %.5f: %s\n", cases, N, worst_tv, worst_tv_plain, worst_acc_err, ok ? "OK" : "FAIL");
+    return ok;
+}
+
+// Whole draft chains through nc_spec_verify_drafts on a toy model: the joint distribution of the first three emitted
+// tokens must equal the product of the target conditionals, whatever the draft depth.
+static bool test_mtp_spec_sampling_chain() {
+    const int V = 8, L = 3;
+    const long N = 1000000;
+    const NcSamplingParams sp{0.8f, 0.95f, 0.02f, 0};
+    auto mix = [](uint64_t x) {   // splitmix64 finalizer
+        x += 0x9E3779B97F4A7C15ull;
+        x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+        x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+        return x ^ (x >> 31);
+    };
+    auto ctx_hash = [&](const std::vector<int>& ctx) {
+        uint64_t h = 0x243F6A8885A308D3ull;
+        for (int t : ctx) h = mix(h ^ (uint64_t)(t + 1));
+        return h;
+    };
+    auto toy_logits = [&](const std::vector<int>& ctx, std::vector<float>& out) {   // logits in [-3, 3)
+        uint64_t h = ctx_hash(ctx);
+        out.resize((size_t)V);
+        for (auto& x : out) { h = mix(h); x = (float)((double)(h >> 11) * 0x1.0p-53 * 6.0 - 3.0); }
+    };
+    auto toy_draft = [&](const std::vector<int>& ctx) {   // deterministic drafter: usually the argmax, sometimes not
+        std::vector<float> lg;
+        toy_logits(ctx, lg);
+        const uint64_t h = ctx_hash(ctx) >> 7;
+        return (h % 3 == 0) ? (int)((h >> 3) % V) : nc_argmax_logits(lg.data(), V);
+    };
+    std::vector<double> p_ref((size_t)V * V * V, 0.0);
+    {
+        std::vector<float> lg;
+        NcSamplingDist d0, d1, d2;
+        toy_logits({}, lg);
+        nc_sampling_dist(lg.data(), V, sp, d0);
+        for (size_t a = 0; a < d0.ids.size(); ++a) {
+            toy_logits({d0.ids[a]}, lg);
+            nc_sampling_dist(lg.data(), V, sp, d1);
+            for (size_t b = 0; b < d1.ids.size(); ++b) {
+                toy_logits({d0.ids[a], d1.ids[b]}, lg);
+                nc_sampling_dist(lg.data(), V, sp, d2);
+                for (size_t c = 0; c < d2.ids.size(); ++c) {
+                    p_ref[((size_t)d0.ids[a] * V + (size_t)d1.ids[b]) * V + (size_t)d2.ids[c]] =
+                        (d0.w[a] / d0.total) * (d1.w[b] / d1.total) * (d2.w[c] / d2.total);
+                }
+            }
+        }
+    }
+    bool ok = true;
+    std::mt19937_64 rng(777);
+    for (int depth = 0; depth <= 3; ++depth) {   // depth 0: no drafts, i.e. plain sampling (the control)
+        std::vector<long> cnt(p_ref.size(), 0);
+        long drafted = 0, accepted = 0;
+        bool depth_ok = true;
+        std::vector<int> out, drafts, step, ctx;
+        std::vector<std::vector<float>> rows;
+        for (long n = 0; n < N; ++n) {
+            out.clear();
+            while ((int)out.size() < L) {
+                drafts.clear();
+                ctx = out;
+                for (int k = 0; k < depth; ++k) { drafts.push_back(toy_draft(ctx)); ctx.push_back(drafts.back()); }
+                rows.assign((size_t)depth + 1, {});
+                auto target = [&](int i) -> const float* {
+                    std::vector<int> c = out;
+                    c.insert(c.end(), drafts.begin(), drafts.begin() + i);
+                    toy_logits(c, rows[(size_t)i]);
+                    return rows[(size_t)i].data();
+                };
+                step.clear();
+                const int acc = nc_spec_verify_drafts(drafts, V, sp, target, rng, step);
+                if (acc < 0 || (int)step.size() != acc + 1) { depth_ok = false; break; }
+                drafted += depth;
+                accepted += acc;
+                out.insert(out.end(), step.begin(), step.end());
+            }
+            if (!depth_ok) break;
+            cnt[((size_t)out[0] * V + (size_t)out[1]) * V + (size_t)out[2]]++;
+        }
+        long leaked = 0;
+        for (size_t i = 0; i < p_ref.size(); ++i) if (p_ref[i] == 0.0) leaked += cnt[i];
+        const double tv = ut_total_variation(p_ref, cnt, N);
+        depth_ok = depth_ok && tv < 0.01 && leaked == 0;
+        ok &= depth_ok;
+        std::printf("[PASS/CHECK] MTP speculative sampling, draft chains depth %d (%ld x %d tokens): TV %.5f over %zu "
+                    "outcomes, accept %.1f%%: %s\n", depth, N, L, tv, p_ref.size(),
+                    100.0 * (double)accepted / (double)std::max(1L, drafted), depth_ok ? "OK" : "FAIL");
+    }
+    return ok;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -1421,6 +1569,8 @@ int main() {
     ok &= test_mxfp4_w1_grouped_non_mult16();
     ok &= test_router_topk_nonfinite_logits();
     ok &= test_prefix_kv_invalidation();
+    ok &= test_mtp_spec_sampling_single_step();
+    ok &= test_mtp_spec_sampling_chain();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
