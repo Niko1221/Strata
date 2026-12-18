@@ -492,6 +492,269 @@ void test_python_pack_audit_cli(const fs::path& repo_root, const fs::path& fdir,
     std::puts("[PASS 3/5] tools/nemochonk_pack_audit.py (--file & --release-dir Golden-36 gates) verified.");
 }
 
+// -----------------------------------------------------------------------------
+// Real release wire format (as in NemoChonk-Nano-95B-A7B-{Compact,Ultra}.strata), scaled down:
+// `architecture` + `format_version`, no `vocab_size` (from tok_embeddings rows), real tensor
+// names, Section 3 aux0/aux1 = w1/w2 byte lengths, Section 2 `strp_prior_f32`, Section 0 at the
+// end of the file, and Section 5 = u32 json_len + JSON records + blob (fp16 refs + x + dots).
+// -----------------------------------------------------------------------------
+struct RealPackLayout {
+    uint64_t s3_file_offset   = 0; // Section 3 start in the file
+    uint64_t s5_file_offset   = 0; // Section 5 start in the file
+    uint64_t s5_first_enc_pos = 0; // file offset of record 0's encoded bytes
+};
+
+void append_le32(std::vector<uint8_t>& v, uint32_t x) {
+    for (int i = 0; i < 4; ++i) v.push_back(static_cast<uint8_t>((x >> (8 * i)) & 0xFFu));
+}
+
+bool write_real_format_pack(const fs::path& out_path, RealPackLayout& lay) {
+    constexpr uint32_t V = 512u, D = 256u, H = 256u, L = 256u, E = 4u;
+    uint32_t rng = 12345u;
+    auto rnd = [&]() {
+        rng = rng * 1664525u + 1013904223u;
+        return (static_cast<float>(rng >> 8) / 16777216.0f) * 2.0f - 1.0f;
+    };
+
+    // Section 1 trunk: name, code, shape -> bytes at 256 B aligned offsets
+    struct T { const char* name; uint8_t code; std::vector<uint64_t> shape; };
+    const std::vector<T> trunk = {
+        {"tok_embeddings.weight", CODEC_S8_K, {V, D}},
+        {"output.weight", CODEC_S8_K, {V, D}},
+        {"norm.weight", CODEC_F32, {D}},
+        {"layers.0.attention_norm.weight", CODEC_F32, {D}},
+        {"layers.0.attention.w_gdp_in.weight", CODEC_S8_K, {512, D}},
+        {"layers.0.attention.w_conv1d.weight", CODEC_BF16, {64, 4}},
+        {"layers.0.attention.decay.A_log", CODEC_F32, {4}},
+        {"layers.0.attention.wo.weight", CODEC_S8_K, {D, 256}},
+        {"layers.1.attention.wq.weight", CODEC_S8_K, {1024, D}},
+        {"layers.1.attention.wk.weight", CODEC_BF16, {256, D}},
+        {"layers.1.attention.wo.weight", CODEC_S8_K, {D, 1024}},
+        {"layers.1.gate.weight", CODEC_BF16, {E, D}},
+        {"layers.1.router_biases", CODEC_F32, {E}},
+        {"layers.1.routed_expert_down_proj.weight", CODEC_BF16, {L, D}},
+        {"sq.e8p_tables", CODEC_U8, {256, 8}},
+    };
+    std::vector<uint8_t> sec1;
+    std::ostringstream tj;
+    for (size_t i = 0; i < trunk.size(); ++i) {
+        const T& t = trunk[i];
+        const uint64_t rows = t.shape.size() == 1u ? 1u : t.shape[0];
+        const uint64_t cols = t.shape.back();
+        const uint64_t off = align_up_u64(sec1.size(), kTensorAlignBytes);
+        const uint64_t bytes = encoded_matrix_bytes(rows, cols, t.code);
+        sec1.resize(off + bytes, 0u);
+        if (std::string(t.name) == "sq.e8p_tables") {
+            std::memcpy(sec1.data() + off, default_e8p_table(), 2048u);
+        }
+        const char* fmt = t.code == CODEC_S8_K ? "S8_K" : t.code == CODEC_BF16 ? "BF16" :
+                          t.code == CODEC_F32 ? "F32" : "U8";
+        tj << (i ? "," : "") << "{\"name\":\"" << t.name << "\",\"format\":\"" << fmt << "\",\"shape\":[";
+        for (size_t k = 0; k < t.shape.size(); ++k) tj << (k ? "," : "") << t.shape[k];
+        tj << "],\"offset\":" << off << ",\"bytes\":" << bytes << ",\"fwht128\":"
+           << (t.code == CODEC_S8_K ? "true" : "false") << "}";
+    }
+    sec1.resize(align_up_u64(sec1.size(), kPageAlignBytes), 0u);
+
+    // Section 2: strp_prior_f32 [1, E]
+    std::vector<uint8_t> sec2(kPageAlignBytes, 0u);
+    const float prior[E] = {0.4f, 0.3f, 0.2f, 0.1f};
+    std::memcpy(sec2.data(), prior, sizeof(prior));
+
+    // Section 3/4: experts 0..2 (S2_E8P, S2_E8P), expert 3 (MXFP4, MXFP4)
+    std::vector<uint8_t> sec3(kPageAlignBytes, 0u), sec4;
+    for (uint32_t e = 0; e < E; ++e) {
+        const uint8_t c = e == 3u ? CODEC_MXFP4 : CODEC_S2_E8P;
+        const uint32_t w1 = static_cast<uint32_t>(encoded_matrix_bytes(H, L, c));
+        const uint32_t w2 = static_cast<uint32_t>(encoded_matrix_bytes(L, H, c));
+        StrataExpertEntryV11 ent{};
+        ent.expert_id   = static_cast<uint16_t>(e);
+        ent.w1_code_id  = c;
+        ent.w2_code_id  = c;
+        ent.cluster_id  = 0u;
+        ent.flags       = 3u;
+        ent.body_offset = sec4.size();
+        ent.body_bytes  = static_cast<uint32_t>(align_up_u64(static_cast<uint64_t>(w1) + w2, kPageAlignBytes));
+        ent.w2_offset   = w1;
+        ent.aux0        = w1;
+        ent.aux1        = w2;
+        sec4.resize(sec4.size() + ent.body_bytes, static_cast<uint8_t>(e + 1u));
+        std::memcpy(sec3.data() + e * sizeof(ent), &ent, sizeof(ent));
+    }
+
+    // Section 5: JSON golden records
+    constexpr uint32_t N = 2560u;
+    std::vector<float> x(N), w(N), dec(N), xf;
+    for (auto& v : x) v = rnd();
+    xf = x;
+    fwht128_inplace(xf.data(), xf.size());
+    std::vector<uint8_t> blob;
+    std::ostringstream rj;
+    const uint8_t codes[3] = {CODEC_S2_E8P, CODEC_S8_K, CODEC_MXFP4};
+    uint64_t first_enc = 0;
+    for (int ri = 0; ri < 3; ++ri) {
+        const uint8_t c = codes[ri];
+        for (auto& v : w) v = 0.05f * rnd();
+        std::vector<uint8_t> enc(static_cast<size_t>(encoded_matrix_bytes(1u, N, c)));
+        if (!encode_matrix(w.data(), 1u, N, c, enc.data())) return false;
+        if (!dequant_matrix(enc.data(), 1u, N, c, dec.data())) return false;
+        const uint64_t eo = blob.size();
+        if (ri == 0) first_enc = eo;
+        blob.insert(blob.end(), enc.begin(), enc.end());
+        const uint64_t dfo = blob.size();
+        for (uint32_t i = 0; i < N; ++i) {
+            const uint16_t h = fp32_to_fp16(dec[i]);
+            blob.push_back(static_cast<uint8_t>(h & 0xFFu));
+            blob.push_back(static_cast<uint8_t>(h >> 8));
+        }
+        double d0 = 0.0, d1 = 0.0;
+        for (uint32_t i = 0; i < N; ++i) { d0 += double(dec[i]) * x[i]; d1 += double(dec[i]) * xf[i]; }
+        char buf[512];
+        std::snprintf(buf, sizeof(buf),
+                      "%s{\"code\":\"%s\",\"code_id\":%u,\"sb_bytes\":%u,\"n_elems\":%u,\"enc_offset\":%llu,"
+                      "\"enc_bytes\":%zu,\"dec_f16_offset\":%llu,\"dot_f32\":%.9g,\"dot_fwht128\":%.9g}",
+                      ri ? "," : "", codec_name(c), unsigned(c), unsigned(codec_bytes_per_256(c)), N,
+                      static_cast<unsigned long long>(eo), enc.size(), static_cast<unsigned long long>(dfo), d0, d1);
+        rj << buf;
+    }
+    const uint64_t x_off = blob.size();
+    blob.resize(blob.size() + N * 4u);
+    std::memcpy(blob.data() + x_off, x.data(), N * 4u);
+    const std::string s5j = "{\"version\":31,\"seed\":7,\"x_offset\":" + std::to_string(x_off) +
+                            ",\"records\":[" + rj.str() + "]}";
+    std::vector<uint8_t> sec5;
+    append_le32(sec5, static_cast<uint32_t>(s5j.size()));
+    sec5.insert(sec5.end(), s5j.begin(), s5j.end());
+    const uint64_t s5_blob_base = sec5.size();
+    sec5.insert(sec5.end(), blob.begin(), blob.end());
+    sec5.resize(align_up_u64(sec5.size(), kPageAlignBytes), 0u);
+
+    const std::string manifest =
+        "{\"architecture\":\"nemochonk_mistral5_nano_95b_a7b\",\"format_version\":\"strata_v3.1_c1.2\","
+        "\"tier\":\"compact\",\"expert_norm_absorbed_into_up_proj\":true,\"w1_apply_fwht\":true,"
+        "\"w2_apply_fwht\":true,\"moe_layer_ids\":[1],\"all_megatron_layer_ids\":[0,1],"
+        "\"num_moe_layers\":1,\"num_experts_per_layer\":4,\"total_routed_experts\":4,\"expert_hidden_dim\":256,"
+        "\"trunk_tensors\":[" + tj.str() + "],"
+        "\"section2_layout\":{\"strp_prior_f32\":{\"offset\":0,\"bytes\":16,\"shape\":[1,4],\"dtype\":\"F32\"}},"
+        "\"rco_summary\":{\"codec_counts\":{\"S2_E8P\":6,\"MXFP4\":2}},"
+        "\"stage3_qat_summary\":{\"committed\":true,\"fallback_to_step0\":false,"
+        "\"continuous_best_golden36\":{\"positions\":5760,\"top1\":0.95}}}";
+    const std::vector<uint8_t> sec0 = make_raw_zstd_section0(manifest);
+
+    // Layout: header | S1 | S2 | S3 | S4 | S5 | S0 (Section 0 last, as in the real packs)
+    StrataFileHeaderV12 hdr{};
+    std::memcpy(hdr.magic, kStrataMagicV12, sizeof(kStrataMagicV12));
+    hdr.flags = 1u;
+    hdr.profile = 0u;
+    hdr.num_sections = 6u;
+    hdr.tile_layout_id = 1u;
+    const std::vector<uint8_t>* order[6] = {&sec1, &sec2, &sec3, &sec4, &sec5, &sec0};
+    const uint32_t ids[6] = {1u, 2u, 3u, 4u, 5u, 0u};
+    std::vector<uint8_t> file_bytes(sizeof(StrataFileHeaderV12), 0u);
+    for (int k = 0; k < 6; ++k) {
+        const uint32_t s = ids[k];
+        auto& e = hdr.sections[s];
+        e.section_id  = s;
+        e.file_offset = file_bytes.size();
+        e.byte_length = order[k]->size();
+        e.flags       = s == 0u ? 0u : 1u;
+        const auto sha = NemoChonkPackVerifier::sha256_bytes(order[k]->data(), order[k]->size());
+        std::memcpy(e.sha256, sha.data(), 32u);
+        file_bytes.insert(file_bytes.end(), order[k]->begin(), order[k]->end());
+    }
+    std::memcpy(file_bytes.data(), &hdr, sizeof(hdr));
+    lay.s3_file_offset   = hdr.sections[3].file_offset;
+    lay.s5_file_offset   = hdr.sections[5].file_offset;
+    lay.s5_first_enc_pos = hdr.sections[5].file_offset + s5_blob_base + first_enc;
+    return write_bin(out_path, file_bytes);
+}
+
+void test_real_format_pack(const fs::path& repo_root, const fs::path& tmp_dir) {
+    const fs::path p = tmp_dir / "nemochonk_realfmt.strata";
+    RealPackLayout lay{};
+    CHECK(write_real_format_pack(p, lay));
+
+    {
+        const PackAuditReport r = NemoChonkPackVerifier::verify_file(p.string(), true);
+        if (!r.ok) std::fprintf(stderr, "%s", r.to_human_summary().c_str());
+        CHECK(r.ok);
+        CHECK(r.arch == "nemochonk_mistral5_nano_95b_a7b");
+        CHECK(r.vocab_size == 512u);
+        CHECK(r.n_moe_layers == 1u && r.n_experts == 4u);
+        CHECK(r.section5_ok && r.section5_format == "json" && r.section5_version == 31u);
+        CHECK(r.section5_vectors_checked == 3u && r.section5_records.size() == 3u);
+        CHECK(r.section5_records[0].has_dots);
+        CHECK(r.sha256_verified_all);
+        CHECK(r.codec_histogram.at("S2_E8P") == 6u && r.codec_histogram.at("MXFP4") == 2u);
+    }
+
+    {
+        NemoChonkPackReader rd;
+        std::string err;
+        CHECK(rd.open(p.string(), err, false));
+        const ModelConfig& c = rd.config();
+        CHECK(c.vocab_size == 512u && c.dim == 256u);
+        CHECK(c.n_moe_layers == 1u && c.n_experts == 4u && c.latent_dim == 256u);
+        CHECK(c.n_gdp_layers == 1u && c.n_dsa_layers == 1u && c.gdp_heads == 4u && c.gdp_conv_kernel == 4u);
+        CHECK(c.dsa_head_dim == 256u && c.dsa_q_heads == 4u);
+        CHECK(c.blocks.size() == 2u);
+        CHECK(c.blocks[0].mixer == MixerKind::GdpP3 && c.blocks[0].ffn == FfnKind::None);
+        CHECK(c.blocks[1].mixer == MixerKind::NopeDsaMqa && c.blocks[1].ffn == FfnKind::ShortcutMoE);
+        const TrunkTensorMeta* a = rd.find_trunk_tensor("layers.0.attention.w_gdp_in.weight");
+        CHECK(a != nullptr && a->engine_name == "layers.0.gdp.w_in");
+        CHECK(rd.find_trunk_tensor("model.layers.0.attention.w_gdp_in.weight") == a);
+        CHECK(rd.find_trunk_tensor("layers.0.gdp.w_in") == a);
+        CHECK(rd.find_trunk_tensor("layers.0.gdp.wo") != nullptr);
+        CHECK(rd.find_trunk_tensor("layers.1.dsa.wo") != nullptr);
+        CHECK(rd.find_trunk_tensor("layers.1.dsa.wo") != rd.find_trunk_tensor("layers.0.gdp.wo"));
+        CHECK(rd.find_trunk_tensor("layers.1.moe.router_biases") != nullptr);
+        std::vector<uint8_t> buf;
+        CHECK(rd.read_trunk_tensor_bytes("model.norm.weight", buf, err) && buf.size() == 1024u);
+        CHECK(rd.expert_aux_is_byte_lengths());
+        CHECK(rd.expert_p_hit().size() == 4u && rd.expert_p_hit()[0] == 0.4f);
+        Section5CheckReport s5{};
+        CHECK(rd.verify_section5_selfcheck(err, 1e-4f, &s5) && s5.records.size() == 3u);
+    }
+
+    const auto good = read_bin(p);
+    {
+        // One flipped bit in record 0's encoded bytes: the decode no longer matches the fp16 refs
+        auto buf = good;
+        buf[static_cast<size_t>(lay.s5_first_enc_pos + 10u)] ^= 0x40u;
+        const fs::path bad = tmp_dir / "nemochonk_realfmt_bad_s5.strata";
+        CHECK(write_bin(bad, buf));
+        const PackAuditReport r = NemoChonkPackVerifier::verify_file(bad.string(), false);
+        CHECK(!r.ok && !r.section5_ok);
+    }
+    {
+        // Expert 1 aux1 (w2 bytes) off by one superblock
+        auto buf = good;
+        const size_t pos = static_cast<size_t>(lay.s3_file_offset + 1u * 32u + 0x1Cu);
+        uint32_t v = 0;
+        std::memcpy(&v, buf.data() + pos, 4u);
+        v += 70u;
+        std::memcpy(buf.data() + pos, &v, 4u);
+        const fs::path bad = tmp_dir / "nemochonk_realfmt_bad_s3.strata";
+        CHECK(write_bin(bad, buf));
+        const PackAuditReport r = NemoChonkPackVerifier::verify_file(bad.string(), false);
+        CHECK(!r.ok);
+    }
+
+    // Python audit on the same real-format pack (pass) and the corrupted Section 5 copy (fail)
+    const fs::path script = repo_root / "tools/nemochonk_pack_audit.py";
+    std::string out;
+    int rc = run_cmd_capture(find_python_exe() + " \"" + script.string() + "\" --strict --verify-sha256 --json --file \"" +
+                             p.string() + "\" 2>&1", out);
+    if (rc != 0) std::fprintf(stderr, "%s\n", out.c_str());
+    CHECK(rc == 0 && out.find("\"ok\": true") != std::string::npos);
+    CHECK(out.find("\"section5_format\": \"json\"") != std::string::npos);
+    rc = run_cmd_capture(find_python_exe() + " \"" + script.string() + "\" --json --file \"" +
+                         (tmp_dir / "nemochonk_realfmt_bad_s5.strata").string() + "\" 2>&1", out);
+    CHECK(rc != 0 && out.find("\"ok\": false") != std::string::npos);
+
+    std::puts("[PASS 4b/5] Real release wire format (JSON Section 5, aux byte lengths, real names) verified.");
+}
+
 void test_cmake_and_forbidden_guards(const fs::path& repo_root) {
     // 1. Verify root engine/CMakeLists.txt registers STRATA_BUILD_NEMOCHONK
     const std::string root_cm = read_text(repo_root / "engine/CMakeLists.txt");
@@ -546,6 +809,7 @@ int main(int argc, char** argv) {
     test_sha256_nist_vectors();
     test_pack_verifier_and_corruptions(fdir, tmp_dir);
     test_python_pack_audit_cli(repo_root, fdir, tmp_dir);
+    test_real_format_pack(repo_root, tmp_dir);
     test_cmake_and_forbidden_guards(repo_root);
 
     fs::remove_all(tmp_dir, ec);

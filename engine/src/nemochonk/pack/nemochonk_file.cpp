@@ -1411,6 +1411,15 @@ bool NemoChonkPackReader::open(const std::string& path, std::string& err, bool m
         if (n_entries > 0u) {
             std::memcpy(experts_.data(), s3_raw.data(), n_entries * sizeof(StrataExpertEntryV11));
         }
+        // The real packs set flags=1 on every section without writing an order; an all-zero
+        // tail is the 16 KiB padding, not a vram_load_order.
+        if (has_order && n_entries > 0u) {
+            const uint8_t* ord = s3_raw.data() + n_entries * sizeof(StrataExpertEntryV11);
+            const size_t   ord_bytes = n_entries * sizeof(uint16_t);
+            if (std::all_of(ord, ord + ord_bytes, [](uint8_t b) { return b == 0u; })) {
+                has_order = false;
+            }
+        }
         if (has_order && n_entries > 0u) {
             vram_load_order_.resize(n_entries);
             std::memcpy(
