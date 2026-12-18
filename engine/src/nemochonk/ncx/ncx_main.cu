@@ -143,6 +143,7 @@ struct Tier {
     std::vector<int64_t> pin_off; // global expert -> offset in h_pin (-1 not pinned)
     uint64_t pin_bytes = 0;
     uint64_t hits = 0, misses = 0, fetch_bytes = 0, ssd_reads = 0, scratch_fetch = 0, cpu_expert_calls = 0;
+    std::vector<float> heat;        // decayed use count per expert (seeded from the pack prior): admission into the pool (NCX_POOL_HEAT)
     std::vector<uint8_t> miss_heat;  // consecutive CPU-served misses per expert (promotion into VRAM at cpu_admit)
     static constexpr int NSTAGE = 16;  // pinned staging ring for slabs that are not in the pinned RAM tier
     uint8_t* h_stage = nullptr;
@@ -220,11 +221,13 @@ struct Engine {
     // CPU compute of pool misses (decode): threads (-1 auto, 0 off), promotion threshold, host buffers
     // decode copy overlap (Ampere class and any pool run): the routed branch is split around the mixer + shared expert so the PCIe copies of the missed experts run on a second stream while the mixer computes
     bool pool_overlap = std::getenv("NCX_POOL_OVERLAP") == nullptr || std::atoi(std::getenv("NCX_POOL_OVERLAP")) != 0;
+    bool pool_heat = std::getenv("NCX_POOL_HEAT") != nullptr && std::atoi(std::getenv("NCX_POOL_HEAT")) != 0;  // admit a missed expert into the pool only when it is hotter than the LRU victim, else compute it from a scratch slot
+    int heat_rows = 0;
     bool pool_fuse = std::getenv("NCX_POOL_FUSE") == nullptr || std::atoi(std::getenv("NCX_POOL_FUSE")) != 0;
     cudaStream_t stc = nullptr;
     cudaEvent_t ev_copy = nullptr, ev_ids = nullptr;
     cudaEvent_t ev_cp[2] = {}, ev_comp[2] = {};  // prefill pipeline: copy of group i+1 overlaps the compute of group i
-    struct PoolPending { std::vector<std::vector<int>> by_e; std::vector<int> touched, grp, cpair, res_list; std::vector<ncx::NcxCpuExpertJob> cjobs; int base_g = 0; bool active = false; } pp;
+    struct PoolPending { std::vector<std::vector<int>> by_e; std::vector<int> touched, grp, cpair, res_list, tmp_scratch; std::vector<ncx::NcxCpuExpertJob> cjobs; int base_g = 0; bool active = false; } pp;
     std::unique_ptr<ncx::NcxCpuExpertPool> cpool;
     // two-GPU expert parallelism (ncx_peer): peer_dev >= 0 splits the routed experts over device 0 and peer_dev
     std::unique_ptr<ncx::PeerExperts> peer;
@@ -880,6 +883,8 @@ void Engine::setup_experts() {
     tier.res.assign(total_experts, -1);
     tier.pin_off.assign(total_experts, -1);
     tier.miss_heat.assign(total_experts, 0);
+    tier.heat.assign(total_experts, 0.f);
+    for (size_t i = 0; i < total_experts; ++i) tier.heat[i] = std::max(0.25f, pack.experts[i].p_hit * 2560.0f);  // expected uses per 256 rows: 10 routed of 512 per row, p_hit normalised to 1 per layer
     CK(cudaStreamCreateWithFlags(&stc, cudaStreamNonBlocking));
     CK(cudaEventCreateWithFlags(&ev_copy, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&ev_ids, cudaEventDisableTiming));
@@ -1017,6 +1022,12 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             pool_group(all, pp.by_e, pp.base_g, T);
             pp.res_list.clear();
         }
+        for (int ss : pp.tmp_scratch) {  // scratch-served misses are not kept
+            const int g = tier.slot_g[(size_t)ss];
+            if (g >= 0) tier.res[(size_t)g] = -1;
+            tier.slot_g[(size_t)ss] = -1;
+        }
+        pp.tmp_scratch.clear();
         if (!pp.cjobs.empty()) {
             cpool->wait();
             CK(cudaMemcpyAsync(d_ycpu, h_ycpu.data(), pp.cjobs.size() * LAT * 4, cudaMemcpyHostToDevice, st));
@@ -1102,10 +1113,31 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         std::vector<char> protect((size_t)tier.nslots, 0);
         for (int e : resident) protect[(size_t)tier.res[(size_t)(base_g + e)]] = 1;
         pp.grp.clear();
+        pp.tmp_scratch.clear();
+        if (pool_heat) {  // decayed use counts: halve every 256 rows, +1 per use
+            heat_rows += T;
+            if (heat_rows >= 256) { for (float& h : tier.heat) h *= 0.5f; heat_rows = 0; }
+            for (int e : resident) tier.heat[(size_t)(base_g + e)] += 1.f;
+        }
         for (int e : missing) {
             const int g = base_g + e;
             const int s = pick_victim(protect, true, pack.experts[(size_t)g].bytes);
             if (s < 0) { std::fprintf(stderr, "expert pool deadlock (overlap)\n"); std::exit(7); }
+            if (pool_heat) {
+                tier.heat[(size_t)g] += 1.f;
+                const int gv = tier.slot_g[(size_t)s];
+                const int ss = tier.nhot + (int)pp.tmp_scratch.size();
+                if (gv >= 0 && tier.heat[(size_t)g] <= tier.heat[(size_t)gv] && ss < tier.nslots) {
+                    // colder than the LRU victim: computed from a scratch slot, the pool keeps its experts
+                    fetch_expert(g, ss, stc);
+                    tier.res[(size_t)g] = ss;
+                    tier.slot_g[(size_t)ss] = g;
+                    pp.tmp_scratch.push_back(ss);
+                    ++tier.misses;
+                    pp.grp.push_back(e);
+                    continue;
+                }
+            }
             protect[(size_t)s] = 1;
             if (tier.slot_g[(size_t)s] >= 0) tier.res[(size_t)tier.slot_g[(size_t)s]] = -1;
             fetch_expert(g, s, stc);

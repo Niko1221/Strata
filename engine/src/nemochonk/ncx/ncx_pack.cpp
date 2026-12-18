@@ -294,6 +294,16 @@ bool Pack::open(const std::string& p, std::string& err) {
             if (x.off + x.bytes > sec_off[4] + sec_len[4]) { err = "expert slab beyond Section 4"; return false; }
         }
     }
+    // Section 2 blob 0: strp_prior_f32 [moe_slot, expert] (per-layer routing probability prior). The directory field is 0 in the shipped packs, so
+    // the pool seeding order (hottest first) would be the expert index order without it.
+    if (!experts.empty() && sec_len[2] >= experts.size() * 4) {
+        double s0 = 0;  // a valid prior sums to 1 over the 512 experts of a layer
+        { const uint8_t* f0 = map + sec_off[2]; for (int e = 0; e < n_experts && e < 512; ++e) { float v; std::memcpy(&v, f0 + (size_t)e * 4, 4); s0 += v; } }
+        if (s0 > 0.9 && s0 < 1.1) {
+            const uint8_t* f = map + sec_off[2];
+            for (size_t i = 0; i < experts.size(); ++i) { float v; std::memcpy(&v, f + i * 4, 4); if (v == v && v >= 0.f && v <= 1.f) experts[i].p_hit = v; }
+        }
+    }
     // Section 5: u32 json_len + json + blob
     if (sec_len[5] > 4) {
         const uint8_t* s5p = map + sec_off[5];
