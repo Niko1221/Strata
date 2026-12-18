@@ -294,6 +294,42 @@ bool Pack::open(const std::string& p, std::string& err) {
             if (x.off + x.bytes > sec_off[4] + sec_len[4]) { err = "expert slab beyond Section 4"; return false; }
         }
     }
+    // nc-vast: the routing prior used for the residency order is the Section 2 blob `strp_prior_f32` (float32 [moe layers x experts],
+    // listed in the manifest's section2_preknowing / section2_layout / section2_tensors); Section 3 bytes 0x18..0x1F are byte lengths,
+    // not a probability. A bare float32[experts] Section 2 is the DMTP5 pack's prior.
+    if (!experts.empty() && sec_len[2] > 0) {
+        const uint64_t need = (uint64_t)experts.size() * 4;
+        const Json* s2 = manifest.get("section2_preknowing");
+        if (!s2) s2 = manifest.get("section2_layout");
+        if (!s2) s2 = manifest.get("section2_tensors");
+        bool done = false;
+        auto try_blob = [&](const Json& item, const std::string& name) {
+            if (name != "strp_prior_f32") return;
+            const Json* of = item.get("offset");
+            const Json* by = item.get("bytes");
+            const uint64_t o = of ? (uint64_t)of->i64() : 0, nb = by ? (uint64_t)by->i64() : 0;
+            if (nb != need || o + nb > sec_len[2]) return;
+            for (size_t i = 0; i < experts.size(); ++i) {
+                uint32_t pb = rd32(map + sec_off[2] + o + i * 4);
+                std::memcpy(&experts[i].p_hit, &pb, 4);
+            }
+            done = true;
+        };
+        if (s2) {
+            if (s2->type == Json::Arr) {
+                for (auto& item : s2->arr) if (const Json* nm = item.get("name")) try_blob(item, nm->str);
+            } else if (s2->type == Json::Obj) {
+                for (auto& kv : s2->obj) try_blob(kv.second, kv.first);
+            }
+        } else if (sec_len[2] >= need && n_experts > 0 && moe_ids.size() == 1) {
+            for (size_t i = 0; i < experts.size(); ++i) {
+                uint32_t pb = rd32(map + sec_off[2] + i * 4);
+                std::memcpy(&experts[i].p_hit, &pb, 4);
+            }
+            done = true;
+        }
+        std::fprintf(stderr, "[ncx] routing prior: %s\n", done ? "Section 2 strp_prior_f32" : "NOT FOUND (Section 3 aux field, unreliable)");
+    }
     // Section 5: u32 json_len + json + blob
     if (sec_len[5] > 4) {
         const uint8_t* s5p = map + sec_off[5];
