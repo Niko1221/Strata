@@ -343,20 +343,15 @@ EFFORT = {"none": None, "off": None, "minimal": "low", "disabled": None, "false"
 _CODEC = None
 
 
-def render_v15_prompt(messages: list[dict], tools: list[dict] | None = None, reasoning_effort: str | None = "high") -> str:
-    """Messages -> the Tekken v15 prompt text, by the pack's own chat template (data/nemochonk-chat_template.jinja), the same text serve renders.  `reasoning_effort` low / high / max / none."""
+def render_v15_prompt(messages: list[dict], tools: list[dict] | None = None, reasoning_effort: str | None = "high", json_schema: dict | None = None) -> str:
+    """Messages -> the Tekken v15 prompt text, by the pack's own chat template (data/nemochonk-chat_template.jinja) through serve's ChatTemplate: the same text serve renders.
+    `reasoning_effort` low / high / max / none; `json_schema`: the response schema for `[MODEL_SETTINGS]`."""
     global _CODEC
     if _CODEC is None:
-        import sys
         from pathlib import Path
-        tools_dir = str(Path(__file__).resolve().parents[1] / "tools")
-        if tools_dir not in sys.path:
-            sys.path.insert(0, tools_dir)
-        from nemochonk_tokenizer import ChatCodec
-        _CODEC = ChatCodec((Path(__file__).resolve().parents[1] / "data" / "nemochonk-chat_template.jinja").read_text(encoding="utf-8"))
-    kw = template_kwargs({"reasoning_effort": reasoning_effort if reasoning_effort is not None else "none"})
-    text = _CODEC._tpl.render(messages=messages, tools=tools, **kw)
-    return finish_prompt(text, messages, kw)
+        from serve.frontend import ChatTemplate
+        _CODEC = ChatTemplate(Path(__file__).resolve().parents[1] / "data" / "nemochonk-chat_template.jinja")
+    return _CODEC.render(messages, tools=tools, reasoning_effort=reasoning_effort if reasoning_effort is not None else "none", json_schema=json_schema)
 
 
 def translate(text: str) -> str:
@@ -424,6 +419,61 @@ def finish_prompt(text: str, messages, kwargs: dict, add_generation_prompt: bool
 
 def wants_thinking(kwargs: dict | None) -> bool:
     return effort_of(kwargs) is not None
+
+
+# ---- tools and the response schema, in the form mistral_common's Tekken v15 writes (checked against 1.13.1: tests/data/nemochonk/mistral_common_render2.json) ----
+
+#: the SHA-256 of the pack's own chat_template.jinja (LF text): the template this module knows how to extend.  Another template is used as it is: no tool rewrite, no native json_schema.
+PINNED_TEMPLATE_SHA256 = "e4e23e1b23855c04f60e1b70371cf91e6d1f925e7e720b816a5df4ec5bcbf093"
+_SETTINGS_OLD = ("{%- if ns.reasoning_effort is not none -%}\n"
+                 "    {{- '[MODEL_SETTINGS]{\"reasoning_effort\": \"' + ns.reasoning_effort + '\"}[/MODEL_SETTINGS]' -}}\n"
+                 "{%- endif -%}")
+_SETTINGS_NEW = ("{%- if model_settings is defined and model_settings is not none -%}\n"
+                 "    {{- '[MODEL_SETTINGS]' + model_settings + '[/MODEL_SETTINGS]' -}}\n"
+                 "{%- elif ns.reasoning_effort is not none -%}\n"
+                 "    {{- '[MODEL_SETTINGS]{\"reasoning_effort\": \"' + ns.reasoning_effort + '\"}[/MODEL_SETTINGS]' -}}\n"
+                 "{%- endif -%}")
+#: what `response_format: {"type": "json_object"}` puts in the settings (mistral_common's own constant)
+JSON_OBJECT_SCHEMA = {"anyOf": [{"type": "object"}, {"type": "array"}]}
+
+
+def pinned_template(source: str) -> str | None:
+    """The pack's template with the one block that writes `[MODEL_SETTINGS]` taking a ready `model_settings` text (so a response schema can go in), or None when `source` is not the pinned
+    template (then nothing is changed).  With no `model_settings` the template renders exactly as before."""
+    import hashlib
+    text = str(source or "").replace("\r\n", "\n")
+    if hashlib.sha256(text.encode("utf-8")).hexdigest() != PINNED_TEMPLATE_SHA256 or text.count(_SETTINGS_OLD) != 1:
+        return None
+    return text.replace(_SETTINGS_OLD, _SETTINGS_NEW)
+
+
+def canonical_tools(tools) -> list | None:
+    """Tools in the form mistral_common writes into `[AVAILABLE_TOOLS]`: `{"type": "function", "function": {"name", "description", "parameters"}}` in that key order, `description` "" when missing,
+    `strict` and any other key dropped.  serve hands the template the bare function dicts (frontend.openai_to_messages unwraps them for the Qwen templates), so this wraps them again; a wrapped tool is
+    taken as it is.  A tool with no `parameters` gets an empty object schema (mistral_common refuses it)."""
+    if not tools:
+        return tools
+    out = []
+    for t in tools:
+        if not isinstance(t, dict):
+            out.append(t)
+            continue
+        fn = t["function"] if isinstance(t.get("function"), dict) else t
+        params = fn.get("parameters")
+        out.append({"type": "function", "function": {"name": fn.get("name", ""), "description": fn.get("description") or "",
+                                                     "parameters": params if isinstance(params, dict) else {"type": "object", "properties": {}}}})
+    return out
+
+
+def settings_json(effort: str | None, json_schema) -> str | None:
+    """The text between `[MODEL_SETTINGS]` and `[/MODEL_SETTINGS]` when a response schema is given: top-level keys sorted (`json_schema` before `reasoning_effort`), the schema as the client
+    wrote it (its property order is the order the model writes them in), `json.dumps` defaults, no ASCII escaping.  None when there is no schema (the template writes its own block)."""
+    if json_schema is None:
+        return None
+    settings = {"json_schema": json_schema}
+    if effort is not None:
+        settings["reasoning_effort"] = effort
+    return json.dumps({k: settings[k] for k in sorted(settings)}, ensure_ascii=False)
 
 
 def template_kwargs(kwargs: dict | None) -> dict:

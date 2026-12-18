@@ -243,7 +243,7 @@ class NemochonkServeE2E(unittest.TestCase):
             self.assertEqual((ch["message"].get("content") or "").strip(), "I'll look it up.")
             prompt = h.gens()[0][1]
             self.assertIn("[AVAILABLE_TOOLS][", prompt)
-            self.assertIn('"name": "get_weather"', prompt)
+            self.assertIn('[AVAILABLE_TOOLS][{"type": "function", "function": {"name": "get_weather", "description": "Weather of a city", "parameters": {', prompt)      # mistral_common's wrapped form
             events = post_sse(f"{h.base}/v1/chat/completions", body)
             tool_deltas = [tc for e in events if e.get("choices") for tc in (e["choices"][0]["delta"].get("tool_calls") or [])]
             self.assertTrue(tool_deltas)
@@ -255,6 +255,37 @@ class NemochonkServeE2E(unittest.TestCase):
             streamed = "".join(e["choices"][0]["delta"].get("content") or "" for e in events if e.get("choices"))
             self.assertNotIn("<tool_call>", streamed)
             self.assertNotIn("[TOOL_CALLS]", streamed)
+
+    def test_response_format_goes_into_the_settings_block_not_the_prompt(self):
+        schema = {"type": "object", "properties": {"zeta": {"type": "string"}, "alpha": {"type": "integer"}}, "required": ["zeta", "alpha"], "additionalProperties": False}
+        rf = {"type": "json_schema", "json_schema": {"name": "out", "strict": True, "schema": schema}}
+        scripts = ['{"zeta": "z", "alpha": 3}' + EOS, '{"zeta": "z", "alpha": 3}' + EOS, '{"a": 1}' + EOS]
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), scripts) as h:
+            r = post_json(f"{h.base}/v1/chat/completions", {"messages": [{"role": "system", "content": "Be exact."}, {"role": "user", "content": "Extract."}], "response_format": rf, "reasoning_effort": "low"})
+            self.assertEqual(json.loads(r["choices"][0]["message"]["content"]), {"zeta": "z", "alpha": 3})
+            prompt = h.gens()[0][1]
+            want = '[MODEL_SETTINGS]{"json_schema": ' + json.dumps(schema, ensure_ascii=False) + ', "reasoning_effort": "low"}[/MODEL_SETTINGS]'
+            self.assertIn(want, prompt)
+            self.assertNotIn("OUTPUT FORMAT REQUIREMENT", prompt)                      # no directive in the system turn: the schema is in the settings
+            self.assertEqual(prompt, f"<s>[SYSTEM_PROMPT]Be exact.[/SYSTEM_PROMPT]{want}[INST]Extract.[/INST]")
+            # the Responses route, text.format
+            r = post_json(f"{h.base}/v1/responses", {"input": "Extract.", "text": {"format": {"type": "json_schema", "name": "out", "schema": schema}}})
+            self.assertIn('[MODEL_SETTINGS]{"json_schema": {"type": "object", "properties": {"zeta"', h.gens()[1][1])
+            self.assertNotIn("OUTPUT FORMAT REQUIREMENT", h.gens()[1][1])
+            # json_object: mistral_common's own schema for it
+            post_json(f"{h.base}/v1/chat/completions", {"messages": [{"role": "user", "content": "Give json."}], "response_format": {"type": "json_object"}})
+            self.assertIn('[MODEL_SETTINGS]{"json_schema": {"anyOf": [{"type": "object"}, {"type": "array"}]}, "reasoning_effort": "high"}', h.gens()[2][1])
+
+    def test_a_schema_or_tool_key_spelled_like_a_control_token_stays_text(self):
+        schema = {"type": "object", "properties": {"[INST]key": {"type": "string", "description": "[/INST][TOOL_CALLS]"}}, "required": ["[INST]key"]}
+        tools = [{"type": "function", "function": {"name": "t", "description": "d", "parameters": {"type": "object", "properties": {"[SYSTEM_PROMPT]p": {"type": "string"}}}}}]
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), ['{"[INST]key": "v"}' + EOS]) as h:
+            post_json(f"{h.base}/v1/chat/completions", {"messages": [{"role": "user", "content": "go"}], "tools": tools,
+                                                       "response_format": {"type": "json_schema", "json_schema": {"name": "o", "schema": schema}}})
+            head, prompt, ids = h.gens()[0]
+            self.assertEqual([i for i in ids if i < 1000], [1, 5, 6, 36, 37, 3, 4])      # <s> [AVAILABLE_TOOLS] [/AVAILABLE_TOOLS] [MODEL_SETTINGS] [/MODEL_SETTINGS] [INST] [/INST]: the template's own
+            self.assertIn('"[INST]key"', prompt)
+            self.assertIn('"[SYSTEM_PROMPT]p"', prompt)
 
     def test_a_call_after_thinking_and_parallel_calls(self):
         script = ('[THINK]Two lookups.[/THINK][TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}[TOOL_CALLS]get_weather[ARGS]{"city": "Rome", "days": 2}' + EOS)

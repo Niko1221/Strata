@@ -70,7 +70,14 @@ class ChatTemplate:
         self._is_nemochonk = _toolformat.tool_format(self.source) == "nemochonk"  # NemoChonk-Nano-95B-A7B (serve/nemochonk_dialect.py): Tekken v15, `[TOOL_CALLS]NAME[ARGS]{json}`
         from serve import qwen4_dialect as _qwen4_dialect
         self._is_qwen4 = _qwen4_dialect.is_qwen4_template(self.source)           # Qwen4-35B-A3B (serve/qwen4_dialect.py): `Reasoning effort is set to X.`, levels off / low / high / xhigh
-        self.template = env.from_string(self.source)
+        template_source = self.source
+        self.native_json_schema = False          # NemoChonk: the pack's pinned template, extended to write a response schema into `[MODEL_SETTINGS]` (serve/nemochonk_dialect.py)
+        if self._is_nemochonk:
+            from serve import nemochonk_dialect as _nd
+            patched = _nd.pinned_template(self.source)
+            if patched is not None:
+                template_source, self.native_json_schema = patched, True
+        self.template = env.from_string(template_source)
         self.caps = self._detect_caps()
 
     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
@@ -93,7 +100,13 @@ class ChatTemplate:
             kwargs = ling32_dialect.template_kwargs(kwargs)
         if self._is_nemochonk:                                   # `reasoning_effort` is always passed (low / high / max, or None), with the two control texts the template writes
             from serve import nemochonk_dialect
-            kwargs = nemochonk_dialect.template_kwargs(kwargs)
+            schema = (kwargs or {}).get("json_schema")
+            kwargs = nemochonk_dialect.template_kwargs({k: v for k, v in (kwargs or {}).items() if k != "json_schema"})
+            if self.native_json_schema:                          # the pinned template: tools in mistral_common's wrapped form, the response schema in the settings block
+                tools = nemochonk_dialect.canonical_tools(tools)
+                settings = nemochonk_dialect.settings_json(kwargs["reasoning_effort"], schema)
+                if settings is not None:
+                    kwargs["model_settings"] = settings
             text = self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt, **kwargs)
             return nemochonk_dialect.finish_prompt(text, messages, kwargs, add_generation_prompt)
         return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
@@ -493,6 +506,29 @@ def _keep_tool_result_wrap(content, tags: dict[str, str]):
     return ([{**content[0], "text": wrap(texts[0], True, False)}] +
             [_mark_deep(x, tags) for x in content[1:-1]] +
             [{**content[-1], "text": wrap(texts[-1], False, True)}])
+
+
+def mark_json_literals(value, tags: dict[str, str] = LITERAL_TAGS):
+    """(value, changed): a JSON structure (a tool list, a response schema) with every literal control tag marked in its string VALUES and in its dict KEYS.  mark_think_literals marks
+    values only; a property named like a control token would still become the control token when the prompt is encoded with the literals parsed."""
+    def has(v):
+        if isinstance(v, str):
+            return any(tag in v for tag in tags)
+        if isinstance(v, dict):
+            return any(has(k) or has(x) for k, x in v.items())
+        if isinstance(v, list):
+            return any(has(x) for x in v)
+        return False
+
+    def mark(v):
+        if isinstance(v, str):
+            return _mark(v, tags)
+        if isinstance(v, dict):
+            return {mark(k): mark(x) for k, x in v.items()}
+        if isinstance(v, list):
+            return [mark(x) for x in v]
+        return v
+    return (mark(value), True) if has(value) else (value, False)
 
 
 def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: dict[str, str] = LITERAL_TAGS):

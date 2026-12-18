@@ -129,6 +129,23 @@ class TokenizerAgainstTekkenTest(unittest.TestCase):
             self.assertEqual(text, case["text"], name)
             self.assertEqual(codec.encode(text), case["tokens"], name)
 
+    def test_tools_and_schema_prompts_have_mistral_commons_ids(self):
+        from serve import frontend
+        from serve.structured import format_schema
+        golden = json.loads((TERMINAL / "tests" / "data" / "nemochonk" / "mistral_common_render2.json").read_text(encoding="utf-8"))
+        frontend.use_family("nemochonk")
+        try:
+            tpl = frontend.ChatTemplate(TEMPLATE)
+            for name, case in golden.items():
+                kw = {"reasoning_effort": case["effort"]}
+                if case["response_format"]:
+                    kw["json_schema"] = format_schema(case["response_format"])
+                tools = [t["function"] for t in case["tools"]] if case["tools"] else None          # as serve's front end unwraps them
+                text = tpl.render(case["messages"], tools=tools, **kw)
+                self.assertEqual(self.tok.encode(text, parse_special=True), case["tokens"], name)
+        finally:
+            frontend.use_family(None)
+
     def test_the_directory_serve_reads_gives_the_same_tokenizer(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             cfg = NT.convert_files(HF_JSON, TEMPLATE, td)
