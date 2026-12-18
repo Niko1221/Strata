@@ -66,6 +66,34 @@ class ClearSet(unittest.TestCase):
         self.assertEqual((s.model.lower(), s.access, s.context), ("q2_0", "lan", 65536))
         self.assertEqual(s.extra, {})
 
+    def test_clear_set_keeps_what_other_flags_saved_in_the_same_table(self):
+        """The release review: `extra` also holds --pool-cores, Inkling's --draft and the like. The Docker entry point passes --clear-set at every start, so only the
+        names that came from --set may go."""
+        self.start("--model", "q2_0", "--pool-cores", "2,4", "--draft", "off", "--cpu-coexec", "2", "--set", "drafting=DFlash2", "--set", "STRATA_PIN_BY_NEED=1",
+                   "--save-preset", "docker")
+        saved = self.saved()
+        self.assertEqual(saved["--pool-cores"], "2,4")
+        self.assertEqual(saved["--draft"], "off")
+        self.assertEqual(sorted(store.load("docker").set_keys), ["--drafting", "STRATA_PIN_BY_NEED"])
+        self.start("--preset", "docker", "--clear-set", "--save-preset", "docker", "--set", "prefill=8192")
+        kept = self.saved()
+        self.assertEqual(kept, {"--pool-cores": "2,4", "--draft": "off", "--cpu-coexec": "2", "--prefill": "8192"})
+        self.assertEqual(self.started_with(), kept, "the engine still gets them, and no longer gets --drafting")
+        self.assertEqual(store.load("docker").set_keys, ["--prefill"])
+        self.start("--preset", "docker", "--clear-set", "--save-preset", "docker")           # STRATA_SET is empty now
+        self.assertEqual(self.saved(), {"--pool-cores": "2,4", "--draft": "off", "--cpu-coexec": "2"})
+
+    def test_a_preset_saved_before_the_names_were_recorded_is_cleared_by_the_legacy_rule(self):
+        self.start("--model", "q2_0", "--pool-cores", "2,4", "--draft", "off", "--set", "drafting=DFlash2", "--save-preset", "docker")
+        path = store._path("docker")
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data.pop("set_keys")                                                                   # what an earlier Strata wrote
+        path.write_text(json.dumps(data), encoding="utf-8")
+        self.assertIsNone(store.load("docker").set_keys)
+        self.start("--preset", "docker", "--clear-set", "--save-preset", "docker", "--set", "prefill=8192")
+        self.assertEqual(self.saved(), {"--pool-cores": "2,4", "--draft": "off", "--prefill": "8192"}, "the stale --drafting goes, the other flags' values stay")
+        self.assertEqual(store.load("docker").set_keys, ["--prefill"])
+
     def test_the_flag_is_in_the_help(self):
         code, out, _ = run_cli(["launch", "--help"])
         self.assertIn("--clear-set", out)

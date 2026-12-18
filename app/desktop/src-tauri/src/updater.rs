@@ -86,9 +86,8 @@ pub(crate) fn safe_installer_target_dir(dir: &Path, temp_dir: Option<&Path>, loc
     if clean.is_empty() || clean.contains('"') || clean.chars().any(|c| c.is_control()) {
         return None;
     }
-    let looks_abs = clean.starts_with(r"\\")
-        || (clean.len() >= 3 && clean.as_bytes()[0].is_ascii_alphabetic() && clean.as_bytes()[1] == b':' && (clean.as_bytes()[2] == b'\\' || clean.as_bytes()[2] == b'/'))
-        || dir.is_absolute();
+    // (no indexing: this runs on the update path, where a panic would abort the app)
+    let looks_abs = clean.starts_with(r"\\") || matches!(clean.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic()) || dir.is_absolute();
     if !looks_abs {
         return None;
     }
@@ -281,13 +280,18 @@ async fn stage_download(app: &AppHandle, progress: &Arc<Mutex<Progress>>) -> Res
     Ok(StagedUpdate { update, bytes })
 }
 
+/// The progress state, also when another thread panicked while holding it (a poisoned lock must not take the update path down with it).
+fn lock_progress(progress: &Arc<Mutex<Progress>>) -> std::sync::MutexGuard<'_, Progress> {
+    progress.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 async fn apply_bytes(app: AppHandle, staged_update: StagedUpdate, progress: Arc<Mutex<Progress>>) {
     let fail = |message: String| {
-        let mut p = progress.lock().unwrap();
+        let mut p = lock_progress(&progress);
         p.state = "error";
         p.error = Some(message);
     };
-    progress.lock().unwrap().state = "installing";
+    lock_progress(&progress).state = "installing";
     update_log(&format!("the verified installer for {} is in memory ({} bytes); stopping the App Host first", staged_update.update.version, staged_update.bytes.len()));
     #[cfg(windows)]
     {
@@ -298,13 +302,12 @@ async fn apply_bytes(app: AppHandle, staged_update: StagedUpdate, progress: Arc<
     }
     // Tauri checked the installer's minisign signature during `update.download`. On Windows this app lives in a kill-on-close
     // Job Object, so `launch_installer` starts NSIS outside the job before exiting; elsewhere `update.install` replaces in place.
-    // A panic in the start must still end in a reason and a working app (a task that panics ends without a word, and the window then has nothing behind it).
-    let launched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| launch_installer(&staged_update.update.version, &staged_update.bytes)))
-        .unwrap_or_else(|_| Err("the installer start failed unexpectedly (an internal error; the log has the details)".to_string()));
-    match launched {
+    // The release profile is panic = "abort": a panic here would end the whole app with the host already stopped, and catch_unwind cannot stop that. So nothing on this
+    // path may panic: launch_installer and what it calls (path and argument handling, the log, the progress lock) return a reason as a Result instead.
+    match launch_installer(&staged_update.update.version, &staged_update.bytes) {
         Ok(()) => {
             update_log("the installer started; closing Strata for it");
-            progress.lock().unwrap().state = "done";
+            lock_progress(&progress).state = "done";
             app.exit(0);
         }
         Err(first) => install_fallback(&app, &staged_update, &progress, first, &fail),
@@ -881,6 +884,33 @@ mod tests {
         // an error with no OS number keeps its own text; one we have no words for keeps the system's text and the number
         assert_eq!(plain_os_reason(&std::io::Error::new(std::io::ErrorKind::Other, "boom")), "boom");
         assert!(plain_os_reason(&std::io::Error::from_raw_os_error(1234)).ends_with("(Windows error 1234)"));
+    }
+
+    // The release build aborts on a panic (catch_unwind cannot help): the path and argument handling of the installer start must give an answer for any text.
+    #[test]
+    fn the_installer_target_and_arguments_never_panic_on_odd_paths() {
+        for odd in ["", "C", "C:", "C:\\", "c:/", "é:\\x", "日本語", "\\\\", "\\\\?\\", "\\\\?\\UNC\\", "\"", "C:\\a\"b", "C:\\line\nbreak", "ü", "\u{1F600}:\\x"] {
+            let _ = safe_installer_target_dir(Path::new(odd), Some(Path::new("C:\\Temp")), Some(Path::new("C:\\Users\\x\\AppData\\Local")));
+            let _ = installer_cli_args(Some(Path::new(odd)), None, None);
+            let _ = normalize_install_dir(odd);
+        }
+        assert_eq!(safe_installer_target_dir(Path::new("D:\\Apps\\Strata"), None, None).as_deref(), Some("D:\\Apps\\Strata"));
+        assert_eq!(safe_installer_target_dir(Path::new("D:/Apps/Strata/"), None, None).as_deref(), Some("D:/Apps/Strata"));
+        assert!(safe_installer_target_dir(Path::new("C"), None, None).is_none() || Path::new("C").is_absolute());
+    }
+
+    #[test]
+    fn the_progress_lock_is_taken_even_after_a_thread_panicked_while_holding_it() {
+        let progress = Arc::new(Mutex::new(Progress::default()));
+        let other = progress.clone();
+        let _ = std::thread::spawn(move || {
+            let _held = other.lock().unwrap();
+            panic!("a thread dies holding the lock");
+        })
+        .join();
+        assert!(progress.is_poisoned());
+        lock_progress(&progress).state = "installing";
+        assert_eq!(lock_progress(&progress).state, "installing");
     }
 
     #[test]
