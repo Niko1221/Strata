@@ -2662,6 +2662,10 @@ struct InkMetalRunner {
         // 7. Unembed + softcap(30.0) + argmax (fused unembed+argmax when logits_out == nullptr & n_lg == 1!)
         int n_lg = 0;
         if (step.compute_logits) {
+            const bool id_only = argmax_out && !logits_out && !cand_out;
+            // Distinct raw logits can tie after the FP32 softcap. For an invariant pick,
+            // reduce the same stored scores a caller requesting full logits would see.
+            const bool invariant_pick = verify_m1_match && id_only;
             const auto& uti = mod->man.get("model.llm.unembed.weight");
             if (step.logits_last_only_idx >= 0) {
                 n_lg = 1;
@@ -2697,7 +2701,7 @@ struct InkMetalRunner {
                         d.args = {mtl::Arg::B(b_logits), mtl::Arg::B(b_argmax), mtl::Arg::V(c.vocab_unpadded)};
                         ds.push_back(std::move(d));
                     }
-                } else if (!logits_out && !cand_out && argmax_out && (uti.fmt == FMT_Q8ROW || uti.fmt == FMT_BF16 || uti.fmt == FMT_S6)) {
+                } else if (id_only && !invariant_pick && (uti.fmt == FMT_Q8ROW || uti.fmt == FMT_BF16 || uti.fmt == FMT_S6)) {
                     const int V = c.vocab_unpadded;
                     const int rpt = (uti.fmt == FMT_S6) ? 16 : 32;
                     const int nparts = (V + rpt - 1) / rpt;
@@ -2716,7 +2720,7 @@ struct InkMetalRunner {
                     ds.push_back(std::move(dr));
                 } else {
                     push_trunk_linear(ds, "model.llm.unembed.weight", h_arg, mtl::Arg::B(b_logits), 1, c.vocab_unpadded);
-                    if (logits_out || cand_out) {
+                    if (logits_out || cand_out || invariant_pick) {
                         int tot = c.vocab_unpadded;
                         mtl::Dispatch d;
                         d.p = &p_softcap; d.grid[0] = (uint32_t)((tot + 255) / 256); d.tg[0] = 256;
@@ -2801,7 +2805,7 @@ struct InkMetalRunner {
                         d.args = {mtl::Arg::B(b_logits), mtl::Arg::B(b_argmax), mtl::Arg::V(c.vocab_unpadded)};
                         ds.push_back(std::move(d));
                     }
-                } else if (!logits_out && !cand_out && argmax_out && n_lg == 1 && (uti.fmt == FMT_Q8ROW || uti.fmt == FMT_BF16 || uti.fmt == FMT_S6)) {
+                } else if (id_only && !invariant_pick && n_lg == 1 && (uti.fmt == FMT_Q8ROW || uti.fmt == FMT_BF16 || uti.fmt == FMT_S6)) {
                     const int V = c.vocab_unpadded;
                     const int rpt = (uti.fmt == FMT_S6) ? 16 : 32;
                     const int nparts = (V + rpt - 1) / rpt;
@@ -2818,7 +2822,7 @@ struct InkMetalRunner {
                     dr.args = {mtl::Arg::B(bd_part_val), mtl::Arg::B(bd_part_idx),
                                mtl::Arg::B(b_argmax), mtl::Arg::V(nparts)};
                     ds.push_back(std::move(dr));
-                } else if (!logits_out && !cand_out && argmax_out && n_lg <= 4 && (uti.fmt == FMT_Q8ROW || uti.fmt == FMT_BF16 || uti.fmt == FMT_S6)) {
+                } else if (id_only && !invariant_pick && n_lg <= 4 && (uti.fmt == FMT_Q8ROW || uti.fmt == FMT_BF16 || uti.fmt == FMT_S6)) {
                     const int V = c.vocab_unpadded;
                     const int nparts = (V + 15) / 16;
                     mtl::Dispatch du;
@@ -2853,7 +2857,7 @@ struct InkMetalRunner {
                         push_trunk_linear(ds, "model.llm.unembed.weight", mtl::Arg::B(h_src), mtl::Arg::B(b_logits),
                                           n_lg, c.vocab_unpadded);
                     }
-                    if (logits_out || cand_out) {
+                    if (logits_out || cand_out || invariant_pick) {
                         int tot = n_lg * c.vocab_unpadded;
                         mtl::Dispatch d;
                         d.p = &p_softcap; d.grid[0] = (uint32_t)((tot + 255) / 256); d.tg[0] = 256;
