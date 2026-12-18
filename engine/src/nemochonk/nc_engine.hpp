@@ -35,6 +35,7 @@ struct NcEngineOpts {
     bool load_mtp = false;              // load mtp_layers.0 + mtp_linear for speculative drafting
     std::string mtp_dir;                // optional Safetensors dir supplying MTP head for GGUF models
     int mtp_depth = 3;                  // 1..5 draft steps when load_mtp=true
+    bool mtp_adaptive = true;           // --mtp-adaptive 0|1: dynamically adapt draft depth to acceptance EMA
     int lookup_min_match = 0;           // --lookup N: suffix-lookup min match (0 = off, 3 = recommended)
     int lookup_max_t = 5;               // --lookup-max-t N: max suffix-lookup draft tokens (1..5)
     bool elastic = false;               // --elastic: CUDA VMM dynamic KV <-> experts borrowing
