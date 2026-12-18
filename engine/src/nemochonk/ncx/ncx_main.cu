@@ -1087,12 +1087,12 @@ void Engine::run_dsa(Dsa& d, int p0, int T) {
             const int tc = std::min(IDX_TILE, T - t0);
             nc_dsa_indexer_topk(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS, d.ikc, d_idx_scores,
                                 d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, IDX_HEADS, IDX_HD, DSA_TOPK, st, d_idx_topk_scratch,
-                                true);
+                                nc_device_sm_version(0) >= 80);  // sm_80+ tensor-core indexer (the PR engine passes sm_version >= 80)
         }
         sparse = d_idx_topk;
     }
     nc_mqa_attention(d_dsa_q, d.kc, d.vc, sparse, DSA_TOPK, d_dsa_o, d_split_o, d_split_ml, p0, T, ATT_HEADS, ATT_HD, st, nullptr,
-                     NcKvType::BF16, true);
+                     NcKvType::BF16, nc_device_sm_version(0) >= 80);  // tiled cp.async+mma MQA prefill is sm_80+ only
     qlin(d.wo, d_dsa_o, T, d_mixer);
 }
 
