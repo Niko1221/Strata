@@ -157,6 +157,14 @@ def is_hy4_gguf(s) -> bool:
     return s.model == "Q4_K_M"
 
 
+def tuning_applies(family: str | None, model: str | None) -> bool:
+    """Whether launch can run the tuner for this model choice."""
+    if family == "qwen4-35b-a3b":
+        from strata_control import qwen4_family
+        return qwen4_family.is_gguf_build(model)
+    return family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air")
+
+
 @dataclass
 class LaunchSettings:
     """Every choice of `strata launch`. `None` means "the recommendation for this computer"."""

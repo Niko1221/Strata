@@ -98,15 +98,15 @@ def drafting_choice_available(ctx, family: str | None = None) -> bool:
     return drafting.hardware_support(backend, archs).can_run
 
 
-def flow_for(ctx, family: str | None = None) -> list[str]:
-    """The steps of this computer: the Cards step exists only when two or more graphics cards can be used; the Drafting step only for
-    Qwen3.8-Flash-Next on a computer that can run DFlash2; Tencent Hy4-Flash skips Qwen-only steps (drafting, parallel, tuning, advanced)."""
-    fam = family if family is not None else getattr(getattr(ctx, "settings", None), "family", None)
-    if fam == "hy4-flash":
+def flow_for(ctx, family: str | None = None, model: str | None = None) -> list[str]:
+    """The guided steps for the selected hardware and model, or for the model under the cursor."""
+    if family is None:
+        family, model = ctx.settings.family, ctx.settings.model
+    if family == "hy4-flash":
         if len(ctx.computer.usable_gpus) >= 2:
             return ["model", "cards", "folder", "context", "pictures", "access", "save"]
         return ["model", "folder", "context", "pictures", "access", "save"]
-    if fam == "inkling-2-mini":
+    if family == "inkling-2-mini":
         if len(ctx.computer.usable_gpus) >= 2:
             return ["model", "folder", "cards", "context", "pictures", "drafting", "parallel", "access", "save"]
         return ["model", "folder", "context", "pictures", "drafting", "parallel", "access", "save"]
@@ -115,6 +115,8 @@ def flow_for(ctx, family: str | None = None) -> list[str]:
         ids.remove("cards")
     if drafting_choice_available(ctx, family):
         ids.insert(ids.index("pictures") + 1, "drafting")
+    if not S.tuning_applies(family, model):
+        ids.remove("tuning")
     return ids
 
 
@@ -690,7 +692,9 @@ class ModelScreen(Base):
         exists only for some families); it changes while the cursor moves, never after the model is chosen."""
         m = self.menu()
         cur = m.current if m is not None else None
-        return flow_for(self.ctx, cur.key[0] if cur is not None and isinstance(cur.key, tuple) else None)
+        if cur is not None and isinstance(cur.key, tuple):
+            return flow_for(self.ctx, *cur.key[:2])
+        return flow_for(self.ctx)
 
     def commit(self) -> None:
         if self.input_open():
@@ -2091,7 +2095,7 @@ class SaveScreen(Base):
     step_id = "save"
     hints = "↑↓ choose   Enter do it   Tab rename   Esc back   ? help"
     BINDINGS = Base.BINDINGS + [Binding("tab", "rename", show=False)]
-    help_text = "Save remembers all your choices under a name so next time you start with one key. Launch downloads what is missing, tunes if you asked, and starts serving."
+    help_text = "Save remembers all your choices under a name so next time you start with one key. Launch downloads what is missing and starts serving."
 
     def body(self) -> ComposeResult:
         yield Static("", id="summary", markup=False)
@@ -2141,7 +2145,8 @@ class SaveScreen(Base):
                  *([("Parallel", f"{s.parallel} at a time" if s.parallel else f"fit to your card ({8 if (self.ctx.computer.main_vram_gb or 0) >= 22 else 4 if (self.ctx.computer.main_vram_gb or 0) >= 15 else 1})")] if is_inkling else
                    [] if is_hy4 else [
                      ("Parallel", f"{s.parallel} at a time" if s.parallel else f"fit to your card ({fit_parallel_for(self.ctx.catalog, s, self.ctx.computer.main_vram_gb, engine_backend())})"),
-                     ("Tuning", {"quick": "quick (about 20 min)", "thorough": "thorough (up to 2 h)", "skip": "skipped"}[s.tune]),
+                     ("Tuning", {"quick": "quick (about 20 min)", "thorough": "thorough (up to 2 h)", "skip": "skipped"}[s.tune]
+                      if S.tuning_applies(s.family, s.model) else "not available for this build"),
                  ]),
                  ("Access", f"{S.ACCESS_WORDS[s.access]}, port {s.port}" + (", API key on" if s.api_key else ", no API key")),
                  # S9: with the person's own files, "Storage" was the folder ABOVE their model files and read like where the model is kept
@@ -2341,7 +2346,8 @@ class SaveScreen(Base):
         else:
             st = self.ctx.model_state()
             fetch = "Nothing needs to be downloaded." if st.remaining_gb < 0.05 else f"Strata downloads about {st.remaining_gb:.0f} GB first."
-        tune = " It tunes first." if self.ctx.settings.tune != "skip" and self.ctx.settings.family not in ("hy4-flash", "inkling-2-mini") else ""
+        s = self.ctx.settings
+        tune = " It tunes first." if s.tune != "skip" and S.tuning_applies(s.family, s.model) else ""
         return Text(f"Press Enter on the first choice to save and start. {fetch}{tune} The Strata monitor opens in this window when it is serving; "
                     "no web page opens by itself.", style=MUTE)
 
