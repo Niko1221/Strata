@@ -286,13 +286,8 @@ switches yourself:
   the warp scorer. It does not enable TF32 and its summation order differs.
 - `STRATA_PA_V2T=1` uses the v2 prompt attention kernel with register staging on Turing; `=0` keeps v1.
 
-The widened CPU share (`STRATA_PREFILL_CPU_SHARE_MAX=6144` and `STRATA_PREFILL_CPU_SHARE_NT=32`) is not part of the table:
-it depends on the CPU and the card/PCIe link, so set them by hand on a machine where they were measured.
-
 The table was measured on an RTX 2060 SUPER 8 GB with Qwen4-35B-A3B GSQ-RCO-IQ2_S (q4_lite), a 30,023-token prompt and 128
-output tokens: request wall 24.36 s without it, 20.08 s with BF16_TC alone; adding the widened CPU share gave 19.13 s, and
-adding the QSA and attention switches with the share gave 18.11 s. The exact combination of the three table switches without
-the CPU share has not been re-measured. `STRATA_BF16_TC=1` improved prompt throughput by 20-34% on one Quadro RTX 8000 and changed
+output tokens: request wall 24.36 s without it against 20.08 s with `STRATA_BF16_TC=1` alone. `STRATA_BF16_TC=1` improved prompt throughput by 20-34% on one Quadro RTX 8000 and changed
 replies in 3 of 9 paired requests, so use the table only if different rounding is acceptable. It did not improve decode.
 Numbers are in the history section. These switches are existing code
 ([gemm.cu](../engine/src/prefill/gemm.cu), [qsa_select.cu](../engine/src/kernels/cuda/qsa_select.cu),

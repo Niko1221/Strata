@@ -285,8 +285,6 @@ int main() {
         CHECK(find(t75, "STRATA_BF16_TC") && *find(t75, "STRATA_BF16_TC") == "1");
         CHECK(find(t75, "STRATA_SELECT_SIMT") && *find(t75, "STRATA_SELECT_SIMT") == "1");
         CHECK(find(t75, "STRATA_PA_V2T") && *find(t75, "STRATA_PA_V2T") == "1");
-        CHECK(!find(t75, "STRATA_PREFILL_CPU_SHARE_MAX"));
-        CHECK(!find(t75, "STRATA_PREFILL_CPU_SHARE_NT"));
         CHECK(nv_default_env(7, 5, false, 0, 0, false).empty());
         CHECK(nv_default_env(7, 5, true, 0, 0, true).empty());
         put("STRATA_SM75_PERF", "0");

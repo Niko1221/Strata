@@ -1366,9 +1366,9 @@ that wins in both directions: `STRATA_SM75_IL`, `STRATA_SM75_EXP`, `STRATA_GR_UP
 `STRATA_TC_SM75`, `STRATA_PA_V1_PREFETCH`, `STRATA_SCORES_THREAD` (a thread-per-head block scorer; `=1` works on any CUDA card).
 Options that change answers keep their own switches; on Turing cards with FP16 tensor cores (RTX 20, TITAN RTX, Quadro
 RTX, Tesla T4/T10/T40) the sm_75 default table turns on `STRATA_BF16_TC=1`, `STRATA_SELECT_SIMT=1` and
-`STRATA_PA_V2T=1` (measured on an RTX 2060 SUPER, see [OLDER_GPUS.md](OLDER_GPUS.md)); the widened prefill CPU share is
-not in the table because it depends on the CPU and PCIe link. `STRATA_SM75_PERF=0` or `STRATA_DEFAULTS=026` leaves the
-table out. GTX 16 and other sm_75 parts without tensor cores do not take the table. The remaining ones
+`STRATA_PA_V2T=1` (measured on an RTX 2060 SUPER, see [OLDER_GPUS.md](OLDER_GPUS.md)).
+`STRATA_SM75_PERF=0` or `STRATA_DEFAULTS=026` leaves the table out. GTX 16 and other sm_75 parts without tensor cores
+do not take the table. The remaining ones
 stay opt-in: `STRATA_PF_FUSED=1 STRATA_PF_FUSED_SM75=1` (Q2_0 pack, 7.5 card only), `STRATA_PF_FUSED_Q2N=1` (the native
 Q2_0 pack's prompt experts on sm_80+, below) and `STRATA_XN_F16`.
 
