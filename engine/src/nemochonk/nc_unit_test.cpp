@@ -3540,6 +3540,208 @@ static bool test_strata_v3_kernels() {
     return ok;
 }
 
+static bool test_strata_fused_q8_epilogues() {
+    auto cmp_q8 = [](const std::vector<NcBlockQ8_1_G64>& a, const std::vector<NcBlockQ8_1_G64>& b,
+                     int& max_q_diff, float& max_d_rel, float& max_s_err) {
+        max_q_diff = 0; max_d_rel = 0.0f; max_s_err = 0.0f;
+        for (size_t i = 0; i < a.size(); ++i) {
+            const float denom = std::max(1e-6f, std::fabs(a[i].d));
+            max_d_rel = std::max(max_d_rel, std::fabs(a[i].d - b[i].d) / denom);
+            max_s_err = std::max(max_s_err, std::fabs(a[i].s - b[i].s) / std::max(1e-4f, std::fabs(a[i].s) + 1.0f));
+            for (int j = 0; j < 64; ++j) {
+                max_q_diff = std::max(max_q_diff, std::abs((int)a[i].qs[j] - (int)b[i].qs[j]));
+            }
+        }
+    };
+    auto f32_to_bf16_u16 = [](float x) -> uint16_t {
+        uint32_t u = 0; std::memcpy(&u, &x, 4);
+        return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+    };
+    auto bf16_u16_to_f32 = [](uint16_t h) -> float {
+        uint32_t u = static_cast<uint32_t>(h) << 16;
+        float x = 0.0f; std::memcpy(&x, &u, 4); return x;
+    };
+
+    std::mt19937 rng(4242);
+    std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+    bool ok = true;
+
+    // 1) WideResidual(R=3) + RMSNorm + FWHT128/Q8_1 (T=4, H=3072, do_fwht=true & false)
+    {
+        const int T = 4, H = 3072, R = 3;
+        const float eps = 1e-6f;
+        std::vector<float> h_st((size_t)T * R * H), h_rp = {0.3f, -0.4f, 0.7f};
+        std::vector<uint16_t> h_nw((size_t)H);
+        for (float& v : h_st) v = dist(rng);
+        for (uint16_t& w : h_nw) w = f32_to_bf16_u16(0.5f + 0.5f * dist(rng));
+
+        float *d_st = nullptr, *d_rp = nullptr;
+        uint16_t *d_nw = nullptr, *d_out_ref = nullptr, *d_out_fus = nullptr;
+        NcBlockQ8_1_G64 *d_q8_ref = nullptr, *d_q8_fus = nullptr;
+        const size_t n_q8 = (size_t)T * (H / 64);
+        cudaMalloc(&d_st, h_st.size() * sizeof(float));
+        cudaMalloc(&d_rp, h_rp.size() * sizeof(float));
+        cudaMalloc(&d_nw, h_nw.size() * 2);
+        cudaMalloc(&d_out_ref, (size_t)T * H * 2);
+        cudaMalloc(&d_out_fus, (size_t)T * H * 2);
+        cudaMalloc(&d_q8_ref, n_q8 * sizeof(NcBlockQ8_1_G64));
+        cudaMalloc(&d_q8_fus, n_q8 * sizeof(NcBlockQ8_1_G64));
+        cudaMemcpy(d_st, h_st.data(), h_st.size() * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_rp, h_rp.data(), h_rp.size() * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_nw, h_nw.data(), h_nw.size() * 2, cudaMemcpyHostToDevice);
+
+        for (bool fwht : {true, false}) {
+            nc_wide_read_rmsnorm(d_st, d_rp, (const __nv_bfloat16*)d_nw, (__nv_bfloat16*)d_out_ref, T, H, R, eps, 0, false, nullptr);
+            nc_fwht128_quant_q8_1_bf16_gpu((const __nv_bfloat16*)d_out_ref, d_q8_ref, T, H, 0, fwht);
+            nc_strata_wide_read_rmsnorm_q8_gpu(d_st, d_rp, (const __nv_bfloat16*)d_nw, (__nv_bfloat16*)d_out_fus, d_q8_fus, fwht, T, H, eps, false, 0);
+            cudaDeviceSynchronize();
+            std::vector<uint16_t> o_ref((size_t)T * H), o_fus((size_t)T * H);
+            std::vector<NcBlockQ8_1_G64> q_ref(n_q8), q_fus(n_q8);
+            cudaMemcpy(o_ref.data(), d_out_ref, o_ref.size() * 2, cudaMemcpyDeviceToHost);
+            cudaMemcpy(o_fus.data(), d_out_fus, o_fus.size() * 2, cudaMemcpyDeviceToHost);
+            cudaMemcpy(q_ref.data(), d_q8_ref, n_q8 * sizeof(NcBlockQ8_1_G64), cudaMemcpyDeviceToHost);
+            cudaMemcpy(q_fus.data(), d_q8_fus, n_q8 * sizeof(NcBlockQ8_1_G64), cudaMemcpyDeviceToHost);
+            int bf_diff = 0;
+            for (size_t i = 0; i < o_ref.size(); ++i) if (o_ref[i] != o_fus[i]) ++bf_diff;
+            int mq = 0; float md = 0.0f, ms = 0.0f;
+            cmp_q8(q_ref, q_fus, mq, md, ms);
+            const bool pass = (cudaGetLastError() == cudaSuccess) && bf_diff == 0 && mq <= 1 && md < 1e-5f && ms < 1e-4f;
+            std::printf("[%s] .strata fused wide_read_rmsnorm_q8 (fwht=%d): bf_diff=%d max_q_diff=%d d_rel=%.2e s_err=%.2e\n",
+                        pass ? "PASS/CHECK" : "FAIL", (int)fwht, bf_diff, mq, md, ms);
+            ok &= pass;
+        }
+        cudaFree(d_st); cudaFree(d_rp); cudaFree(d_nw); cudaFree(d_out_ref); cudaFree(d_out_fus);
+        cudaFree(d_q8_ref); cudaFree(d_q8_fus);
+    }
+
+    // 2) ClampedReLU2 + FWHT128/Q8_1 (T=4, K=4096)
+    {
+        const int T = 4, K = 4096;
+        const float clamp_scale = 16.0f;
+        std::vector<uint16_t> h_x((size_t)T * K);
+        for (uint16_t& v : h_x) v = f32_to_bf16_u16(dist(rng) * 8.0f);
+        uint16_t *d_x_ref = nullptr, *d_x_fus = nullptr;
+        NcBlockQ8_1_G64 *d_q8_ref = nullptr, *d_q8_fus = nullptr;
+        const size_t n_q8 = (size_t)T * (K / 64);
+        cudaMalloc(&d_x_ref, h_x.size() * 2);
+        cudaMalloc(&d_x_fus, h_x.size() * 2);
+        cudaMalloc(&d_q8_ref, n_q8 * sizeof(NcBlockQ8_1_G64));
+        cudaMalloc(&d_q8_fus, n_q8 * sizeof(NcBlockQ8_1_G64));
+        cudaMemcpy(d_x_ref, h_x.data(), h_x.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_x_fus, h_x.data(), h_x.size() * 2, cudaMemcpyHostToDevice);
+
+        nc_clamped_relu2_inplace((__nv_bfloat16*)d_x_ref, (int64_t)T * K, clamp_scale, 0, nullptr, K);
+        nc_fwht128_quant_q8_1_bf16_gpu((const __nv_bfloat16*)d_x_ref, d_q8_ref, T, K, 0, true);
+        nc_strata_clamped_relu2_q8_gpu((__nv_bfloat16*)d_x_fus, d_q8_fus, true, T, K, clamp_scale, 0);
+        cudaDeviceSynchronize();
+        std::vector<uint16_t> o_ref((size_t)T * K), o_fus((size_t)T * K);
+        std::vector<NcBlockQ8_1_G64> q_ref(n_q8), q_fus(n_q8);
+        cudaMemcpy(o_ref.data(), d_x_ref, o_ref.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(o_fus.data(), d_x_fus, o_fus.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(q_ref.data(), d_q8_ref, n_q8 * sizeof(NcBlockQ8_1_G64), cudaMemcpyDeviceToHost);
+        cudaMemcpy(q_fus.data(), d_q8_fus, n_q8 * sizeof(NcBlockQ8_1_G64), cudaMemcpyDeviceToHost);
+        int bf_diff = 0;
+        for (size_t i = 0; i < o_ref.size(); ++i) if (o_ref[i] != o_fus[i]) ++bf_diff;
+        int mq = 0; float md = 0.0f, ms = 0.0f;
+        cmp_q8(q_ref, q_fus, mq, md, ms);
+        const bool pass = (cudaGetLastError() == cudaSuccess) && bf_diff == 0 && mq <= 1 && md < 1e-5f && ms < 1e-4f;
+        std::printf("[%s] .strata fused clamped_relu2_q8: bf_diff=%d max_q_diff=%d d_rel=%.2e s_err=%.2e\n",
+                    pass ? "PASS/CHECK" : "FAIL", bf_diff, mq, md, ms);
+        ok &= pass;
+        cudaFree(d_x_ref); cudaFree(d_x_fus); cudaFree(d_q8_ref); cudaFree(d_q8_fus);
+    }
+
+    // 3) GDP Gated-RMSNorm(dv=64) + FWHT128/Q8_1 (T=4, n_heads=24)
+    {
+        const int T = 4, n_heads = 24, dv = 64, K = n_heads * dv;
+        const float eps = 1e-6f;
+        std::vector<uint16_t> h_x((size_t)T * K), h_z((size_t)T * K), h_w((size_t)K);
+        for (uint16_t& v : h_x) v = f32_to_bf16_u16(dist(rng));
+        for (uint16_t& v : h_z) v = f32_to_bf16_u16(dist(rng));
+        for (uint16_t& v : h_w) v = f32_to_bf16_u16(0.5f + 0.5f * dist(rng));
+        uint16_t *d_x = nullptr, *d_z = nullptr, *d_w = nullptr, *d_o_ref = nullptr, *d_o_fus = nullptr;
+        NcBlockQ8_1_G64 *d_q8_ref = nullptr, *d_q8_fus = nullptr;
+        const size_t n_q8 = (size_t)T * (K / 64);
+        cudaMalloc(&d_x, h_x.size() * 2); cudaMalloc(&d_z, h_z.size() * 2); cudaMalloc(&d_w, h_w.size() * 2);
+        cudaMalloc(&d_o_ref, h_x.size() * 2); cudaMalloc(&d_o_fus, h_x.size() * 2);
+        cudaMalloc(&d_q8_ref, n_q8 * sizeof(NcBlockQ8_1_G64)); cudaMalloc(&d_q8_fus, n_q8 * sizeof(NcBlockQ8_1_G64));
+        cudaMemcpy(d_x, h_x.data(), h_x.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_z, h_z.data(), h_z.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_w, h_w.data(), h_w.size() * 2, cudaMemcpyHostToDevice);
+
+        nc_gdp_o_norm_gated((const __nv_bfloat16*)d_x, (const __nv_bfloat16*)d_z, (const __nv_bfloat16*)d_w,
+                            (__nv_bfloat16*)d_o_ref, T, n_heads, dv, eps, 0, nullptr);
+        nc_fwht128_quant_q8_1_bf16_gpu((const __nv_bfloat16*)d_o_ref, d_q8_ref, T, K, 0, true);
+        nc_strata_gdp_o_norm_gated_q8_gpu((const __nv_bfloat16*)d_x, (const __nv_bfloat16*)d_z, (const __nv_bfloat16*)d_w,
+                                          (__nv_bfloat16*)d_o_fus, d_q8_fus, true, T, n_heads, eps, 0);
+        cudaDeviceSynchronize();
+        std::vector<uint16_t> o_ref((size_t)T * K), o_fus((size_t)T * K);
+        std::vector<NcBlockQ8_1_G64> q_ref(n_q8), q_fus(n_q8);
+        cudaMemcpy(o_ref.data(), d_o_ref, o_ref.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(o_fus.data(), d_o_fus, o_fus.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(q_ref.data(), d_q8_ref, n_q8 * sizeof(NcBlockQ8_1_G64), cudaMemcpyDeviceToHost);
+        cudaMemcpy(q_fus.data(), d_q8_fus, n_q8 * sizeof(NcBlockQ8_1_G64), cudaMemcpyDeviceToHost);
+        float max_bf_err = 0.0f;
+        for (size_t i = 0; i < o_ref.size(); ++i) {
+            max_bf_err = std::max(max_bf_err, std::fabs(bf16_u16_to_f32(o_ref[i]) - bf16_u16_to_f32(o_fus[i])));
+        }
+        int mq = 0; float md = 0.0f, ms = 0.0f;
+        cmp_q8(q_ref, q_fus, mq, md, ms);
+        const bool pass = (cudaGetLastError() == cudaSuccess) && max_bf_err < 1e-4f && mq <= 1 && md < 1e-5f && ms < 1e-4f;
+        std::printf("[%s] .strata fused gdp_o_norm_gated_q8: max_bf_err=%.2e max_q_diff=%d d_rel=%.2e s_err=%.2e\n",
+                    pass ? "PASS/CHECK" : "FAIL", max_bf_err, mq, md, ms);
+        ok &= pass;
+        cudaFree(d_x); cudaFree(d_z); cudaFree(d_w); cudaFree(d_o_ref); cudaFree(d_o_fus);
+        cudaFree(d_q8_ref); cudaFree(d_q8_fus);
+    }
+
+    // 4) Peer-Wait + Add + RMSNorm(f32->bf16) + FWHT128/Q8_1 (T=4, L=768)
+    {
+        const int T = 4, L = 768;
+        const float eps = 1e-6f;
+        std::vector<float> h_a((size_t)T * L), h_p((size_t)T * L);
+        std::vector<uint16_t> h_nw((size_t)L);
+        for (float& v : h_a) v = dist(rng);
+        for (float& v : h_p) v = dist(rng);
+        for (uint16_t& w : h_nw) w = f32_to_bf16_u16(0.5f + 0.5f * dist(rng));
+        float *d_a = nullptr, *d_p = nullptr, *d_sum = nullptr;
+        uint16_t *d_nw = nullptr, *d_o_ref = nullptr, *d_o_fus = nullptr;
+        NcBlockQ8_1_G64 *d_q8_ref = nullptr, *d_q8_fus = nullptr;
+        const size_t n_q8 = (size_t)T * (L / 64);
+        cudaMalloc(&d_a, h_a.size() * 4); cudaMalloc(&d_p, h_p.size() * 4); cudaMalloc(&d_sum, h_a.size() * 4);
+        cudaMalloc(&d_nw, h_nw.size() * 2); cudaMalloc(&d_o_ref, (size_t)T * L * 2); cudaMalloc(&d_o_fus, (size_t)T * L * 2);
+        cudaMalloc(&d_q8_ref, n_q8 * sizeof(NcBlockQ8_1_G64)); cudaMalloc(&d_q8_fus, n_q8 * sizeof(NcBlockQ8_1_G64));
+        cudaMemcpy(d_a, h_a.data(), h_a.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_p, h_p.data(), h_p.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_sum, h_a.data(), h_a.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_nw, h_nw.data(), h_nw.size() * 2, cudaMemcpyHostToDevice);
+
+        nc_add_f32(d_sum, d_p, (int64_t)T * L, 0);
+        nc_rmsnorm_f32_to_bf16(d_sum, (const __nv_bfloat16*)d_nw, (__nv_bfloat16*)d_o_ref, T, L, eps, 0);
+        nc_fwht128_quant_q8_1_bf16_gpu((const __nv_bfloat16*)d_o_ref, d_q8_ref, T, L, 0, true);
+        nc_strata_wait_add_rmsnorm_q8_gpu(nullptr, 0u, d_a, d_p, (const __nv_bfloat16*)d_nw,
+                                          (__nv_bfloat16*)d_o_fus, d_q8_fus, true, T, L, eps, 0);
+        cudaDeviceSynchronize();
+        std::vector<uint16_t> o_ref((size_t)T * L), o_fus((size_t)T * L);
+        std::vector<NcBlockQ8_1_G64> q_ref(n_q8), q_fus(n_q8);
+        cudaMemcpy(o_ref.data(), d_o_ref, o_ref.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(o_fus.data(), d_o_fus, o_fus.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(q_ref.data(), d_q8_ref, n_q8 * sizeof(NcBlockQ8_1_G64), cudaMemcpyDeviceToHost);
+        cudaMemcpy(q_fus.data(), d_q8_fus, n_q8 * sizeof(NcBlockQ8_1_G64), cudaMemcpyDeviceToHost);
+        int bf_diff = 0;
+        for (size_t i = 0; i < o_ref.size(); ++i) if (o_ref[i] != o_fus[i]) ++bf_diff;
+        int mq = 0; float md = 0.0f, ms = 0.0f;
+        cmp_q8(q_ref, q_fus, mq, md, ms);
+        const bool pass = (cudaGetLastError() == cudaSuccess) && bf_diff == 0 && mq == 0 && md < 1e-6f && ms < 1e-5f;
+        std::printf("[%s] .strata fused wait_add_rmsnorm_q8 (L=768): bf_diff=%d max_q_diff=%d d_rel=%.2e s_err=%.2e\n",
+                    pass ? "PASS/CHECK" : "FAIL", bf_diff, mq, md, ms);
+        ok &= pass;
+        cudaFree(d_a); cudaFree(d_p); cudaFree(d_sum); cudaFree(d_nw);
+        cudaFree(d_o_ref); cudaFree(d_o_fus); cudaFree(d_q8_ref); cudaFree(d_q8_fus);
+    }
+    return ok;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -3593,6 +3795,7 @@ int main() {
     ok &= test_prefix_split_pos();
     ok &= test_decode_serve_path();
     ok &= test_strata_v3_kernels();
+    ok &= test_strata_fused_q8_epilogues();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

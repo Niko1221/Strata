@@ -1209,7 +1209,7 @@ void nc_linear(cublasHandle_t handle,
         return;
     }
     if (W.qtype == NcQuantType::S8_K) {
-        nc_s8k_linear_gpu(handle, A, W, C, M, scratch, act_scratch, stream, scratch_elems);
+        nc_s8k_linear_gpu(handle, A, W, C, M, scratch, act_scratch, stream, scratch_elems, A_act_img);
         return;
     }
     if (W.qtype != NcQuantType::BF16 && W.qtype != NcQuantType::FP8_B32) {
@@ -1313,7 +1313,7 @@ void nc_linear_f32(cublasHandle_t handle,
         return;
     }
     if (W.qtype == NcQuantType::S8_K) {
-        nc_s8k_linear_f32_gpu(handle, A, W, C, M, scratch, act_scratch, stream, scratch_elems);
+        nc_s8k_linear_f32_gpu(handle, A, W, C, M, scratch, act_scratch, stream, scratch_elems, A_act_img);
         return;
     }
     if (W.qtype != NcQuantType::BF16 && W.qtype != NcQuantType::FP8_B32) {

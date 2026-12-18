@@ -383,18 +383,21 @@ void nc_s8k_linear_gpu(cublasHandle_t handle,
                        const __nv_bfloat16* A, const NcLinearWeight& W,
                        __nv_bfloat16* C, int M,
                        __nv_bfloat16* scratch, uint8_t* act_scratch,
-                       cudaStream_t stream, size_t scratch_elems = 0);
+                       cudaStream_t stream, size_t scratch_elems = 0,
+                       const uint8_t* pre_q8 = nullptr);
 void nc_s8k_linear_f32_gpu(cublasHandle_t handle,
                            const __nv_bfloat16* A, const NcLinearWeight& W,
                            float* C, int M,
                            __nv_bfloat16* scratch, uint8_t* act_scratch,
-                           cudaStream_t stream, size_t scratch_elems = 0);
+                           cudaStream_t stream, size_t scratch_elems = 0,
+                           const uint8_t* pre_q8 = nullptr);
 void nc_strata_moe_tasks_gpu(const NcStrataMoeTask* d_tasks, int n_tasks,
                              const float* latent_f32, const NcBlockQ8_1_G64* latent_q8,
                              float* inter_f32, NcBlockQ8_1_G64* inter_q8,
                              float* latent_accum,
                              int latent_dim, int inter_dim, float clamp_scale,
-                             bool any_w2_fwht, cudaStream_t stream);
+                             bool any_w2_fwht, cudaStream_t stream,
+                             const __nv_bfloat16* latent_bf16 = nullptr);
 void nc_strata_moe_grouped_gpu(const NcStrataMoeGroup* d_groups, int n_groups, int total_tasks,
                                const int32_t* d_tok_ids, const float* d_tok_wts,
                                const float* latent_f32, const NcBlockQ8_1_G64* latent_q8,
@@ -403,7 +406,28 @@ void nc_strata_moe_grouped_gpu(const NcStrataMoeGroup* d_groups, int n_groups, i
                                int latent_dim, int inter_dim, float clamp_scale,
                                bool any_w2_fwht, cudaStream_t stream,
                                int T = 0, __nv_bfloat16* latent_bf16 = nullptr, bool use_tc = false,
-                               bool skip_lat_prep = false);
+                               bool skip_lat_prep = false, bool latent_bf16_ready = false);
+void nc_strata_wait_add_rmsnorm_q8_gpu(
+    const volatile uint32_t* d_flag_dev, uint32_t want_val,
+    const float* latent_accum, const float* peer_out,
+    const __nv_bfloat16* norm_w, __nv_bfloat16* out_bf16,
+    NcBlockQ8_1_G64* out_q8, bool do_fwht128,
+    int T, int L, float eps, cudaStream_t stream,
+    const volatile uint32_t* d_abort_dev = nullptr,
+    uint64_t timeout_ns = 5000000000ULL,
+    uint32_t* d_timed_out = nullptr);
+void nc_strata_wide_read_rmsnorm_q8_gpu(
+    const float* streams, const float* read_param,
+    const __nv_bfloat16* norm_w, __nv_bfloat16* out_bf16,
+    NcBlockQ8_1_G64* out_q8, bool do_fwht128,
+    int T, int H, float eps, bool prebaked, cudaStream_t stream);
+void nc_strata_clamped_relu2_q8_gpu(
+    __nv_bfloat16* x, NcBlockQ8_1_G64* out_q8, bool do_fwht128,
+    int T, int K, float clamp_scale, cudaStream_t stream);
+void nc_strata_gdp_o_norm_gated_q8_gpu(
+    const __nv_bfloat16* x, const __nv_bfloat16* z, const __nv_bfloat16* w,
+    __nv_bfloat16* out_bf16, NcBlockQ8_1_G64* out_q8, bool do_fwht128,
+    int T, int n_heads, float eps, cudaStream_t stream);
 void nc_mxfp4_shortlist_argmax_gpu(const __nv_bfloat16* h,
                                    const uint8_t* w_packed, const uint8_t* w_scales,
                                    const int32_t* d_ids,
