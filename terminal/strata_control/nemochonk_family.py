@@ -1,0 +1,306 @@
+"""The NemoChonk-Nano-95B-A7B family: its files (exact sizes and SHA-256), its engine component, its defaults, its tokens and its sources.  Pure data and small helpers; the fit rule is nemochonk_fit.py.
+
+Mistral 5 Nano "NemoChonk" (95.2B total, 6.7B active; 72 logical sublayers in 44 Megatron blocks: 32 GDP recurrent mixers, 8 NoPE sparse-MQA/DSA layers, 28 latent-768 shortcut-MoE layers of 512
+experts with top-10 routing, 4 dense FFN; Tekken v15 tokenizer, 262,144 ids) as Strata's own `.strata` quantization.  Two builds, both read pictures with the one Vision shard and draft with the one
+DMTP5 shard: Ultra (47.22 GiB) and Compact (35.53 GiB).  ONE file runs on every machine: the engine puts the experts on the card, in RAM or on the SSD by what the PC has (nemochonk_fit.py).
+
+Where the numbers come from: sizes and SHA-256 of the four packs and of the tokenizer files are those of the Hugging Face repo strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata (revision d3b31049,
+the SHA256SUMS.txt files of the repo and of its tokenizer/ folder, checked against the LFS hashes the Hub reports).  The token ids are those of the model's own tekken.json (mistralai/NemoChonk-Nano-95B-A7B-Preview),
+NOT those of the integration pack's text (its table puts [THINK] at 32/33; the real file has [ARGS] 32, [CALL_ID] 33, [THINK] 34, [/THINK] 35).
+
+Download sources: data/nemochonk-sources.json.  `released` there is THE release switch (false until the owner makes the repository public): not released = the family is offered only for files on the disk,
+a source set by hand (config key "nemochonk_source", environment STRATA_NEMOCHONK_SOURCE) or STRATA_NEMOCHONK_SHOW=1.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+FAMILY = "nemochonk-nano-95b-a7b"
+TAG = "nemochonk-nano-95b-a7b-"            # run config file: strata-nemochonk-nano-95b-a7b-ultra.json (the usual strata-<tag><model>.json)
+ARCH = "nemochonk"                          # the run config's "arch"; serve and Control decide the engine kind by it
+SHAPE = "nemochonk"                         # the engine component is shape `nemochonk`: component:strata-nemochonk (strata_control/shape_engine.py)
+COMPONENT = "strata-nemochonk"
+EXE = "strata-nemochonk.exe" if os.name == "nt" else "strata-nemochonk"
+TITLE = "Mistral 5 Nano NemoChonk-Nano-95B-A7B"
+BY = "Strata's own quantization of Mistral AI's model"
+HF_REPO = "strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata"
+HF_REVISION = "d3b310494081437ae27c6617e733d733ce43a098"      # the repository revision the pins below were taken from
+ORIGINAL_REPO = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+FILE_PREFIX = "NemoChonk-Nano-95B-A7B-"
+BUILDS = ("Ultra", "Compact")
+DEFAULT_BUILD = "Ultra"
+MODEL_FILES = {"Ultra": "NemoChonk-Nano-95B-A7B-Ultra.strata", "Compact": "NemoChonk-Nano-95B-A7B-Compact.strata"}
+DMTP5_FILE = "NemoChonk-Nano-95B-A7B-DMTP5.strata"
+VISION_FILE = "NemoChonk-Nano-95B-A7B-Vision.strata"
+#: the tokenizer folder next to the packs (what serve and the engine read): tekken.json is the engine's tokenizer, tokenizer.json + chat_template.jinja the Python side's
+TOKENIZER_DIR = "tokenizer"
+TEKKEN_FILE = "tekken.json"
+TOKENIZER_JSON_FILE = "tokenizer.json"
+CHAT_TEMPLATE_FILE = "chat_template.jinja"
+GENERATION_CONFIG_FILE = "generation_config.json"
+
+#: file name -> (bytes, sha256).  The packs live at the repo root, the tokenizer files under tokenizer/ (keys here are the bare names; TOKENIZER_FILES says which are the second kind).
+FILES = {
+    "NemoChonk-Nano-95B-A7B-Ultra.strata": (50_699_124_736, "ee07f145f15acf958082bae3028c328d13b88d1acc2140597dc1cffc2c84eb1c"),
+    "NemoChonk-Nano-95B-A7B-Compact.strata": (38_153_666_560, "27d479070590101277acbeed0efdc0c525b0ee06bbc5b14d464e208560a60812"),
+    "NemoChonk-Nano-95B-A7B-DMTP5.strata": (1_075_544_064, "af6e03223b72cf7533fee38bd378751f35c94bb081b6051ea75d68ab227aa86a"),
+    "NemoChonk-Nano-95B-A7B-Vision.strata": (1_742_110_720, "61441ddcea8bba6e78495407f3e85ce6b2d04b9c15a16012b664d32c4b7259bf"),
+}
+TOKENIZER_FILES = {
+    "tekken.json": (33_528_416, "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c"),
+    "tokenizer.json": (22_176_222, "d1a79d6979bfe8037c6ef5cb42812ce9e0740261cdcdcd3e42e6e0d7d81547e3"),
+    "chat_template.jinja": (3_117, "e4e23e1b23855c04f60e1b70371cf91e6d1f925e7e720b816a5df4ec5bcbf093"),
+    "tokenizer_config.json": (237, "2d171e0b4de9e8064a80bd6a4e3b50e419d32dff0bc2b1a84581bfda941e9347"),
+    "generation_config.json": (168, "cb53cc295b30798eca63e152db641fd89ef51bc06908fb1d99327d1a90998906"),
+    "config.json": (3_408, "3fd9a94bfee93cfed66adb442b2913a5d5e63e38f86b3abd17476aa395ce4ef6"),
+    "params.json": (3_908, "71eac6d54e6636845b090254b840e7950992e0be5ff4a0fe0ef5e8fa03b4a297"),
+    "preprocessor_config.json": (424, "68d5667bc45bbb31d39b02bd73f6a566e16876c082246c10c9dda89b66da125e"),
+}
+#: what a start needs from tokenizer/ (the rest is for people and for the Vision reader)
+TOKENIZER_NEEDED = ("tekken.json", "tokenizer.json", "chat_template.jinja", "generation_config.json")
+
+BUILD_ABOUT = {
+    "Ultra": "the full-quality build (47.22 GiB): the experts keep their 4.25-bit MXFP4; best quality, needs about 47 GiB of video memory + RAM together for full speed",
+    "Compact": "the small build (35.53 GiB): part of the experts are re-coded to 3 and 2 bits; fits a PC with 40 GiB of video memory + RAM together at close to Ultra's quality",
+}
+LICENSE_NOTE = "Mistral 5 Ecosystem Open-Weight License (the model card of mistralai/NemoChonk-Nano-95B-A7B-Preview)"
+
+# ---- the model's own numbers ----
+LAYERS = 72                     # logical sublayers (44 Megatron blocks)
+MOE_LAYERS = 28
+EXPERTS = 512
+EXPERTS_PER_TOKEN = 10
+VOCAB = 262_144
+SPECIAL_TOKENS = 1000           # ids 0..999 are control tokens; byte-level BPE ranks start at 1000
+#: KV: the 8 DSA layers keep 640 bytes per token each in FP8 (K 256 + V 256 + indexer key 128): 5120 B/token.  The 32 GDP layers keep a fixed state per conversation slot (12.00 MiB state + 3.09 MiB conv, BF16).
+KV_BYTES_PER_TOKEN = 5120
+GDP_STATE_MIB_PER_SLOT = 15.09
+DEFAULT_CONTEXT = 131_072
+MAX_CONTEXT = 1_048_576
+CONTEXTS = (4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576)
+PARALLEL_CHOICES = (1, 2, 4, 8)
+PARALLEL_MAX = 8                # the engine's continuous-batching window C1..C8
+DEFAULT_PARALLEL = 1
+
+# ---- Tekken v15 control tokens, from the model's own tekken.json ----
+BOS_ID, EOS_ID, PAD_ID, UNK_ID = 1, 2, 11, 0
+INST_ID, INST_END_ID = 3, 4
+AVAILABLE_TOOLS_ID, AVAILABLE_TOOLS_END_ID = 5, 6
+TOOL_RESULTS_ID, TOOL_RESULTS_END_ID = 7, 8
+TOOL_CALLS_ID = 9
+IMG_ID, IMG_BREAK_ID, IMG_END_ID = 10, 12, 13
+SYSTEM_PROMPT_ID, SYSTEM_PROMPT_END_ID = 17, 18
+ARGS_ID, CALL_ID_ID = 32, 33
+THINK_ID, THINK_END_ID = 34, 35
+MODEL_SETTINGS_ID, MODEL_SETTINGS_END_ID = 36, 37
+TOKEN_TEXTS = {
+    1: "<s>", 2: "</s>", 3: "[INST]", 4: "[/INST]", 5: "[AVAILABLE_TOOLS]", 6: "[/AVAILABLE_TOOLS]", 7: "[TOOL_RESULTS]", 8: "[/TOOL_RESULTS]", 9: "[TOOL_CALLS]",
+    10: "[IMG]", 11: "<pad>", 12: "[IMG_BREAK]", 13: "[IMG_END]", 17: "[SYSTEM_PROMPT]", 18: "[/SYSTEM_PROMPT]", 32: "[ARGS]", 33: "[CALL_ID]", 34: "[THINK]", 35: "[/THINK]",
+    36: "[MODEL_SETTINGS]", 37: "[/MODEL_SETTINGS]",
+}
+END_TEXTS = ("</s>",)
+
+# ---- sampling and reasoning (the model card's contract: temperature 1.0, top_p 1.0, min_p 0.005; no repetition penalty, ever) ----
+SAMPLING_DEFAULTS = {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005, "top_k": 0, "repetition_penalty": 1.0, "frequency_penalty": 0.0, "presence_penalty": 0.0}
+#: the three levels the template knows (tekken.json model_settings_builder: low / high / max, default high, `none` leaves the block out)
+REASONING_LEVELS = ("low", "high", "max")
+DEFAULT_REASONING = "high"
+REASONING_ALIASES = {"none": None, "off": None, "false": None, "disabled": None, "no": None, "minimal": "low", "low": "low", "medium": "high", "med": "high", "high": "high", "on": "high",
+                     "true": "high", "xhigh": "max", "max": "max", "maximum": "max"}
+#: `--script-filter off|auto|strict` of the engine (Tekken script guard); auto is the family default
+SCRIPT_FILTERS = ("off", "auto", "strict")
+DEFAULT_SCRIPT_FILTER = "auto"
+#: `--tier auto|vram|hybrid|nvme` of the engine
+TIERS = ("auto", "vram", "hybrid", "nvme")
+TIER_ABOUT = {"auto": "Strata chooses from your video memory, RAM and disk", "vram": "everything in video memory", "hybrid": "the hot experts in video memory, the rest in RAM",
+              "nvme": "hot experts in video memory, a warm part in RAM, the rest read from the SSD (slow)"}
+KV_FORMATS = ("fp8", "k8v4", "bf16")
+DEFAULT_KV = "fp8"
+BACKENDS = ("cuda", "hip", "metal", "sycl")
+#: DMTP-5 drafting (the 1.00 GiB DMTP5 shard): on by default, `--mtp off` turns it off; the engine takes the path as `--dmtp5 FILE`
+DEFAULT_DMTP5 = True
+DMTP5_CONFIG_KEY = "nemochonk_dmtp5"
+VISION_CONFIG_KEY = "nemochonk_vision"
+
+
+def reasoning_level(value) -> str | None:
+    """A client's reasoning word -> "low" | "high" | "max", or None for none/off (no [MODEL_SETTINGS] block).  An unknown word is the default level."""
+    if value is None:
+        return DEFAULT_REASONING
+    if isinstance(value, bool):
+        return DEFAULT_REASONING if value else None
+    word = str(value).strip().lower()
+    if word in REASONING_ALIASES:
+        return REASONING_ALIASES[word]
+    return DEFAULT_REASONING
+
+
+def build_file(build: str = DEFAULT_BUILD) -> str:
+    try:
+        return MODEL_FILES[build]
+    except KeyError:
+        raise KeyError(build) from None
+
+
+def files_of(build: str | None = None, vision: bool = True, dmtp5: bool = DEFAULT_DMTP5) -> list[str]:
+    """The pack files one choice needs, in download order: the model, the Vision shard and the DMTP5 shard when wanted."""
+    b = build or DEFAULT_BUILD
+    return [build_file(b)] + ([VISION_FILE] if vision else []) + ([DMTP5_FILE] if dmtp5 else [])
+
+
+def size_of(name: str) -> int | None:
+    got = FILES.get(name) or TOKENIZER_FILES.get(str(name).rsplit("/", 1)[-1])
+    return got[0] if got else None
+
+
+def sha256_of(name: str) -> str | None:
+    got = FILES.get(name) or TOKENIZER_FILES.get(str(name).rsplit("/", 1)[-1])
+    return got[1] if got else None
+
+
+def gib_of(name: str) -> float | None:
+    s = size_of(name)
+    return None if s is None else s / 2 ** 30
+
+
+def model_key(build: str = DEFAULT_BUILD) -> str:
+    """"Ultra" -> the lower-case model id in a config's model_name: nemochonk-nano-95b-a7b-ultra."""
+    return TAG + build.lower()
+
+
+def build_of_model_name(model_name: str | None) -> str | None:
+    """"nemochonk-nano-95b-a7b-compact" -> "Compact"; the bare family name is the default build; None for any other model."""
+    low = str(model_name or "").strip().lower()
+    if low == FAMILY:
+        return DEFAULT_BUILD
+    for b in BUILDS:
+        if low == model_key(b):
+            return b
+    return None
+
+
+def build_of_file(path) -> str | None:
+    """"…/NemoChonk-Nano-95B-A7B-Compact.strata" -> "Compact"."""
+    name = _base(path)
+    for b, f in MODEL_FILES.items():
+        if name == f.lower():
+            return b
+    return None
+
+
+def _base(path) -> str:
+    return str(path or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
+
+
+def is_nemochonk_model_path(path) -> bool:
+    """True when a path names a NemoChonk-Nano-95B-A7B `.strata` pack (a build, the DMTP5 shard or the Vision shard)."""
+    name = _base(path)
+    return name.startswith("nemochonk-nano-95b-a7b") and name.endswith(".strata")
+
+
+def is_companion_path(path) -> bool:
+    """True for the DMTP5 and Vision shards: they are never a model by themselves."""
+    return _base(path) in (DMTP5_FILE.lower(), VISION_FILE.lower())
+
+
+# ---- download sources (data/nemochonk-sources.json; `released` is the switch) ----
+
+SOURCES_FILE = Path(__file__).resolve().parents[1] / "data" / "nemochonk-sources.json"
+SOURCE_ENV = "STRATA_NEMOCHONK_SOURCE"
+SHOW_ENV = "STRATA_NEMOCHONK_SHOW"
+
+
+def sources(env: dict | None = None, cfg: dict | None = None, shipped: Path | None = None) -> list[dict]:
+    """The download sources in the order they are tried: the config's "nemochonk_source", the environment's STRATA_NEMOCHONK_SOURCE (a base URL), then the shipped list when `released` is
+    true.  Each is {"kind": "http", "base": url, "site": name?, "files": {name: url}?}.  A file nobody lists falls back to base + "/" + name.  Never raises on a bad file."""
+    env = os.environ if env is None else env
+    out: list[dict] = []
+    out += _normalise((cfg or {}).get("nemochonk_source"))
+    if env.get(SOURCE_ENV):
+        out += _normalise(env[SOURCE_ENV])
+    try:
+        data = json.loads((shipped or SOURCES_FILE).read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("released") is True:
+            out += _normalise(data.get("sources"))
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def released(shipped: Path | None = None) -> bool:
+    """Is the family released: the one switch in data/nemochonk-sources.json (`"released": true`).  Not released: it is listed only when a source is configured by hand, its files are on the disk,
+    or STRATA_NEMOCHONK_SHOW=1 (tests)."""
+    try:
+        data = json.loads((shipped or SOURCES_FILE).read_text(encoding="utf-8"))
+        return isinstance(data, dict) and data.get("released") is True
+    except (OSError, ValueError):
+        return False
+
+
+def shown(env: dict | None = None, cfg: dict | None = None, folder: str | os.PathLike | None = None) -> bool:
+    """Should the family be in the model lists: released, or a source by hand, or the show switch, or a pack already in `folder`."""
+    env = os.environ if env is None else env
+    if released() or sources(env, cfg) or str(env.get(SHOW_ENV) or "").strip() not in ("", "0"):
+        return True
+    return bool(folder and local_files(folder))
+
+
+def _normalise(item) -> list[dict]:
+    if isinstance(item, str):
+        return [{"kind": "http", "base": item.rstrip("/"), "files": {}}] if item.startswith(("http://", "https://", "file://")) else []
+    if isinstance(item, dict):
+        base = str(item.get("base") or "").rstrip("/")
+        files = item.get("files") if isinstance(item.get("files"), dict) else {}
+        if base.startswith(("http://", "https://", "file://")) or files:
+            out = {"kind": "http", "base": base, "files": files}
+            if item.get("site"):
+                out["site"] = str(item["site"])
+            return [out]
+        return []
+    if isinstance(item, list):
+        return [x for sub in item for x in _normalise(sub)]
+    return []
+
+
+def urls_for(name: str, source: dict) -> list[str]:
+    """The URL of one file at one source (a tokenizer file lives under tokenizer/ at the repository; a pack at its root)."""
+    listed = (source.get("files") or {}).get(name)
+    if listed:
+        return [listed] if isinstance(listed, str) else list(listed)
+    base = source.get("base") or ""
+    if not base:
+        return []
+    sub = f"{TOKENIZER_DIR}/" if name in TOKENIZER_FILES else ""
+    return [f"{base}/{sub}{name}"]
+
+
+def local_files(folder: str | os.PathLike) -> dict[str, Path]:
+    """The pack files already in `folder` (by name; a size that is not the pinned one is left out): the family is offered for these even with no source."""
+    found: dict[str, Path] = {}
+    base = Path(folder)
+    for name, (size, _sha) in FILES.items():
+        p = base / name
+        try:
+            if p.is_file() and p.stat().st_size == size:
+                found[name] = p
+        except OSError:
+            continue
+    return found
+
+
+def tokenizer_dir_of(model_path) -> Path | None:
+    """The tokenizer folder that goes with a pack: `<pack folder>/tokenizer` with every needed file in it, else None."""
+    d = Path(str(model_path)).parent / TOKENIZER_DIR
+    return d if all((d / n).is_file() for n in TOKENIZER_NEEDED) else None
+
+
+def companion_of(model_path, name: str) -> Path | None:
+    """A shard (DMTP5 or Vision) next to the pack, at its pinned size; None when it is not there."""
+    p = Path(str(model_path)).parent / name
+    try:
+        return p if p.is_file() and p.stat().st_size == FILES[name][0] else None
+    except (OSError, KeyError):
+        return None
