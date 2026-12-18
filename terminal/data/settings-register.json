@@ -1776,6 +1776,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_AR_ROUTER_EXACT",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/ar_router_exact.hpp",
+     "line": 51,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "core",
+   "note": "Opt-in (=1, off by default): bit-exact fused AR-router path for exact decode/verify.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_ATTN_BATCH",
    "backends": [
     "sycl"
@@ -2143,6 +2171,34 @@
    "status": "opt-in",
    "owner": "kernels/cuda",
    "note": "[auto] documented for users (docs/NVIDIA_V100.md:42), 2 more",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_ATTN_PRE75_PIPE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/kernels/attn_pre75_pipe.hpp",
+     "line": 34,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "kernels",
+   "note": "Opt-in (=1, off by default): pre-sm_75 pipelined QSA decode attention schedule.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -49509,6 +49565,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MMVQ_WIDE_EXACT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_mmvq.cu",
+     "line": 2552,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "kernels",
+   "note": "Opt-in (=1, off by default): bit-exact wide MMVQ decode kernel path.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MMVQ_WIDE_K",
    "backends": [
     "sycl"
@@ -69943,6 +70027,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q6K_TC_EXACT",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/q6k_tc_exact.cuh",
+     "line": 48,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "kernels",
+   "note": "Opt-in (=1, off by default): bit-exact Q6_K tensor-core GEMV/MMVQ path.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q6P_GRID",
    "backends": [
     "cuda-hip",
@@ -70529,6 +70641,62 @@
    "status": "default",
    "owner": "kernels/cuda",
    "note": "[reviewed] Coalesced SMEM-staged Q8_0 INT8 Tensor Core GEMM on sm_80+; set =0 to disable. [engine/src/kernels/cuda/dense_i8_tc.cu:2162]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q8_TC_EXACT",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/q8_tc_exact.cuh",
+     "line": 34,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "kernels",
+   "note": "Opt-in (=1, off by default): bit-exact Q8 tensor-core GEMV/MMVQ path.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q8_TC_EXACT_V2",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/q8_tc_exact_v2.cuh",
+     "line": 35,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "kernels",
+   "note": "Opt-in (=1, off by default): v2 bit-exact Q8 tensor-core GEMV/MMVQ path.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -88646,6 +88814,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_T32_DENSE_EXACT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/t32_dense_exact.cuh",
+     "line": 19,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "kernels",
+   "note": "Opt-in (=1, off by default): bit-exact T=32 dense projection kernel path.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_TAIL_SKIP_MAX_CACHED",
    "backends": [
     "cuda-hip"
@@ -92694,6 +92890,34 @@
    "status": "default",
    "owner": "program",
    "note": "Windows WDDM discrete GPUs: enforces tiered free-VRAM safety floor (1280/960/640/448 MiB) after all late allocations so driver 595+/621.01 never pages VRAM to host RAM (#6128/#5915). Set =0 to disable.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_WIDE_LFUSE_16",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/wide_lfuse_16.hpp",
+     "line": 37,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "core",
+   "note": "Opt-in (=1, off by default): 16-wide layer fusion path for wide verify windows.",
    "retire_after": "",
    "retired_in": ""
   },

@@ -7,6 +7,7 @@
 #include "strata/core/bw_dense_defaults.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/core/q4_opt.hpp"
+#include "strata/core/ar_router_exact.hpp"
 #include "strata/core/emulate.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/nv8211.hpp"
@@ -3019,6 +3020,40 @@ __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __rest
 #if defined(STRATA_Q4_OPT)
 // ---- qwen4-opt (alesha-pro/Strata 0d42d69f1a): the 256 x 8 router fused with the all-resident expert plan.
 // t1 and w64 kernels use zero __match_any_sync and work identically (0-ULP) on HIP gfx1201 (R9700)!
+// FAST_MATH=false (default, STRATA_AR_ROUTER_EXACT=0): stock IEEE expf / div (100% byte-identical).
+// FAST_MATH=true  (opt-in,  STRATA_AR_ROUTER_EXACT=1): .ftz subnormal flush + __expf + div.full.ftz.f32,
+//                 matching native_router.cu (--use_fast_math: --ftz=true --prec-div=false).
+__device__ __forceinline__ float ar_fast_ftz(float v) {
+#if defined(__CUDA_ARCH__) && !defined(__HIPCC__)
+    float r;
+    asm("add.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(v), "f"(0.0f));
+    return r;
+#else
+    return (fabsf(v) < 1.175494351e-38f) ? 0.0f : v;
+#endif
+}
+
+__device__ __forceinline__ float ar_fast_sub_ftz(float a, float b) {
+#if defined(__CUDA_ARCH__) && !defined(__HIPCC__)
+    float r;
+    asm("sub.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+    return r;
+#else
+    return ar_fast_ftz(a - b);
+#endif
+}
+
+__device__ __forceinline__ float ar_fast_div_ftz(float a, float b) {
+#if defined(__CUDA_ARCH__) && !defined(__HIPCC__)
+    float r;
+    asm("div.full.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+    return r;
+#else
+    return a / b;
+#endif
+}
+
+template <bool FAST_MATH = false>
 __device__ __forceinline__ int32_t topk_256x8_warp(const float* STRATA_PDL_RESTRICT logits,
                                                     int32_t* STRATA_PDL_RESTRICT ids,
                                                     float* STRATA_PDL_RESTRICT weights) {
@@ -3027,7 +3062,7 @@ __device__ __forceinline__ int32_t topk_256x8_warp(const float* STRATA_PDL_RESTR
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         float v = logits[lane + i * 32];
-        values[i] = __isnanf(v) ? -3.402823466e+38f : v;
+        values[i] = __isnanf(v) ? -3.402823466e+38f : (FAST_MATH ? ar_fast_ftz(v) : v);
     }
     float sel_logit = -3.402823466e+38f;
     float top0_logit = -3.402823466e+38f;
@@ -3055,18 +3090,21 @@ __device__ __forceinline__ int32_t topk_256x8_warp(const float* STRATA_PDL_RESTR
         }
         if (rank == lane) { sel_logit = best; sel_eid = expert; }
     }
-    const float w_raw = (lane < 8) ? expf(sel_logit - top0_logit) : 0.0f;
+    const float w_raw = (lane < 8)
+        ? (FAST_MATH ? __expf(ar_fast_sub_ftz(sel_logit, top0_logit)) : expf(sel_logit - top0_logit))
+        : 0.0f;
     float selected_sum = w_raw;
 #pragma unroll
     for (int mask = 16; mask; mask >>= 1) selected_sum += __shfl_xor_sync(0xffffffffu, selected_sum, mask, 32);
     selected_sum = fmaxf(selected_sum, 6.103515625e-5f);
     if (lane < 8) {
         ids[lane] = sel_eid;
-        weights[lane] = w_raw / selected_sum;
+        weights[lane] = FAST_MATH ? ar_fast_div_ftz(w_raw, selected_sum) : (w_raw / selected_sum);
     }
     return sel_eid;
 }
 
+template <bool FAST_MATH>
 __global__ void __launch_bounds__(32) route_and_plan_256x8_t1_kernel(
     const float* logits_, int32_t* ids_, float* weights_,
     const int32_t* res_, const uint8_t* cache_base,
@@ -3080,7 +3118,7 @@ __global__ void __launch_bounds__(32) route_and_plan_256x8_t1_kernel(
     const int32_t* STRATA_PDL_RESTRICT res = res_;
     int32_t* STRATA_PDL_RESTRICT pl = pl_;
     const int lane = threadIdx.x;
-    const int32_t eid = topk_256x8_warp(logits, ids, weights);
+    const int32_t eid = topk_256x8_warp<FAST_MATH>(logits, ids, weights);
     const int32_t slot = (lane < 8 && eid >= 0 && eid < 256) ? res[eid] : -1;
 #if defined(__HIPCC__)
     if (__any(lane < 8 && slot < 0)) {
@@ -3117,6 +3155,7 @@ __global__ void __launch_bounds__(32) route_and_plan_256x8_t1_kernel(
 
 #if !defined(__HIPCC__)
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700   // __match_any_sync
+template <bool FAST_MATH>
 __global__ void __launch_bounds__(128) route_and_plan_256x8_m4_kernel(
     const float* logits_, int32_t* ids_, float* weights_, int n_tok,
     const int32_t* res_, const uint8_t* cache_base,
@@ -3132,7 +3171,7 @@ __global__ void __launch_bounds__(128) route_and_plan_256x8_m4_kernel(
     __shared__ int32_t s_ids[32];
     const int lane = threadIdx.x;
     const int tk = threadIdx.y;
-    const int32_t sel_eid = topk_256x8_warp(logits + (size_t) tk * 256, ids + (size_t) tk * 8, weights + (size_t) tk * 8);
+    const int32_t sel_eid = topk_256x8_warp<FAST_MATH>(logits + (size_t) tk * 256, ids + (size_t) tk * 8, weights + (size_t) tk * 8);
     if (lane < 8) s_ids[tk * 8 + lane] = sel_eid;
     __syncthreads();
     if (tk != 0) return;
@@ -3192,12 +3231,14 @@ __global__ void __launch_bounds__(128) route_and_plan_256x8_m4_kernel(
 }
 
 #else   // sm_60 / sm_61: no __match_any_sync; never launched there (route_and_plan_256x8_supported() is false), but every pass must see the kernel
+template <bool FAST_MATH>
 __global__ void __launch_bounds__(128) route_and_plan_256x8_m4_kernel(
     const float*, int32_t*, float*, int,
     const int32_t*, const uint8_t*,
     const unsigned long long*, long long,
     int32_t*, long long, volatile uint32_t*) {}
 #endif
+template <bool FAST_MATH>
 __global__ void __launch_bounds__(256) route_and_plan_256x8_m8_kernel(
     const float* logits_, int32_t* ids_, float* weights_, int n_tok,
     const int32_t* res_, const uint8_t* cache_base,
@@ -3225,7 +3266,7 @@ __global__ void __launch_bounds__(256) route_and_plan_256x8_m8_kernel(
     if (tid < 64) s_cnt[tid] = 0;
     if (tid == 0) s_err = 0;
 
-    const int32_t sel_eid = topk_256x8_warp(logits + (size_t) tk * 256, ids + (size_t) tk * 8, weights + (size_t) tk * 8);
+    const int32_t sel_eid = topk_256x8_warp<FAST_MATH>(logits + (size_t) tk * 256, ids + (size_t) tk * 8, weights + (size_t) tk * 8);
     if (lane < 8) s_ids[tk * 8 + lane] = sel_eid;
     __syncthreads();
 
@@ -3312,6 +3353,7 @@ __global__ void __launch_bounds__(256) route_and_plan_256x8_m8_kernel(
 // (n_tok in 9..64). Launched with dim3(32, 16) so threadIdx.x is always lane (0..31) matching topk_256x8_warp.
 // Ordering active expert groups by descending token count schedules heavy experts in wave 0 of MoE instead of
 // straggling in the tail. Clean PDL ordering: pdl_wait() before reading logits, pdl_trigger() after all writes.
+template <bool FAST_MATH>
 __global__ void __launch_bounds__(512) route_and_plan_256x8_w64_kernel(
     const float* logits_, int32_t* ids_, float* weights_, int n_tok,
     const int32_t* res_, const uint8_t* cache_base,
@@ -3341,7 +3383,7 @@ __global__ void __launch_bounds__(512) route_and_plan_256x8_w64_kernel(
     if (tid == 0) s_err = 0;
 
     for (int tk = warp; tk < n_tok; tk += 16) {
-        const int32_t sel_eid = topk_256x8_warp(logits + (size_t) tk * 256u, ids + (size_t) tk * 8u, weights + (size_t) tk * 8u);
+        const int32_t sel_eid = topk_256x8_warp<FAST_MATH>(logits + (size_t) tk * 256u, ids + (size_t) tk * 8u, weights + (size_t) tk * 8u);
         if (lane < 8) s_ids[tk * 8 + lane] = sel_eid;
     }
     __syncthreads();
@@ -3444,6 +3486,7 @@ __global__ void __launch_bounds__(512) route_and_plan_256x8_w64_kernel(
 #if STRATA_VERIFY_MAX_T > 64
 // Wide-128 fused router top-8 (256 experts) + exact 128-bin O(n) descending-count LPT all-resident plan
 // (n_tok in 65..128, n <= 1024). Launched with dim3(32, 16) = 512 threads (each thread handles 2 entries).
+template <bool FAST_MATH = false>
 __global__ void __launch_bounds__(512) route_and_plan_256x8_w128_kernel(
     const float* logits_, int32_t* ids_, float* weights_, int n_tok,
     const int32_t* res_, const uint8_t* cache_base,
@@ -3473,7 +3516,7 @@ __global__ void __launch_bounds__(512) route_and_plan_256x8_w128_kernel(
     if (tid == 0) s_err = 0;
 
     for (int tk = warp; tk < n_tok; tk += 16) {
-        const int32_t sel_eid = topk_256x8_warp(logits + (size_t) tk * 256u, ids + (size_t) tk * 8u, weights + (size_t) tk * 8u);
+        const int32_t sel_eid = topk_256x8_warp<FAST_MATH>(logits + (size_t) tk * 256u, ids + (size_t) tk * 8u, weights + (size_t) tk * 8u);
         if (lane < 8) s_ids[tk * 8 + lane] = sel_eid;
     }
     __syncthreads();
@@ -3853,7 +3896,7 @@ __device__ __forceinline__ int32_t topk_256x8_warp_cg(const float* STRATA_PDL_RE
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const float v = __ldcg(logits + lane + i * 32);
-        values[i] = __isnanf(v) ? -3.402823466e+38f : v;
+        values[i] = __isnanf(v) ? -3.402823466e+38f : (FAST_MATH ? ar_fast_ftz(v) : v);
     }
     float sel_logit = -3.402823466e+38f;
     float top0_logit = -3.402823466e+38f;
@@ -3882,7 +3925,7 @@ __device__ __forceinline__ int32_t topk_256x8_warp_cg(const float* STRATA_PDL_RE
         if (rank == lane) { sel_logit = best; sel_eid = expert; }
     }
     const float w_raw = (lane < 8)
-        ? (FAST_MATH ? __expf(sel_logit - top0_logit) : expf(sel_logit - top0_logit))
+        ? (FAST_MATH ? __expf(ar_fast_sub_ftz(sel_logit, top0_logit)) : expf(sel_logit - top0_logit))
         : 0.0f;
     float selected_sum = w_raw;
 #pragma unroll
@@ -3890,12 +3933,12 @@ __device__ __forceinline__ int32_t topk_256x8_warp_cg(const float* STRATA_PDL_RE
     selected_sum = fmaxf(selected_sum, 6.103515625e-5f);
     if (lane < 8) {
         ids[lane] = sel_eid;
-        weights[lane] = FAST_MATH ? q81_div(w_raw, selected_sum) : (w_raw / selected_sum);
+        weights[lane] = FAST_MATH ? ar_fast_div_ftz(w_raw, selected_sum) : (w_raw / selected_sum);
     }
     return sel_eid;
 }
 
-template <int NT, int R, bool PLAN>
+template <int NT, int R, bool PLAN, bool FAST_MATH = !PLAN>
 __global__ void __launch_bounds__(256) router_gemv_and_plan_256x8_kernel(
     const float* x_, int64_t ldx,
     const uint16_t* w_, float* y_, int64_t ldy,
@@ -4042,8 +4085,8 @@ __global__ void __launch_bounds__(256) router_gemv_and_plan_256x8_kernel(
         (void) res_; (void) cache_base; (void) slot_off; (void) blob;
         (void) pl_; (void) capx; (void) plan_err;
         if (warp < NT) {
-            topk_256x8_warp_cg<true>(y + (size_t) warp * ldy, ids + (size_t) warp * 8,
-                                     weights + (size_t) warp * 8, lane);
+            topk_256x8_warp_cg<FAST_MATH>(y + (size_t) warp * ldy, ids + (size_t) warp * 8,
+                                          weights + (size_t) warp * 8, lane);
         }
         return;
     } else {
@@ -4059,7 +4102,7 @@ __global__ void __launch_bounds__(256) router_gemv_and_plan_256x8_kernel(
 
         if constexpr (NT == 1) {
             if (warp != 0) return;
-            const int32_t eid = topk_256x8_warp_cg<false>(y, ids, weights, lane);
+            const int32_t eid = topk_256x8_warp_cg<FAST_MATH>(y, ids, weights, lane);
             const int32_t slot = (lane < 8 && eid >= 0 && eid < 256) ? res[eid] : -1;
             if (__any_sync(0xffffffffu, lane < 8 && slot < 0)) {
                 if (lane == 0) {
@@ -4092,8 +4135,8 @@ __global__ void __launch_bounds__(256) router_gemv_and_plan_256x8_kernel(
             if (t == 0) smem.plan.s_err = 0;
 
             if (warp < NT) {
-                const int32_t sel_eid = topk_256x8_warp_cg<false>(y + (size_t) warp * ldy, ids + (size_t) warp * 8,
-                                                                   weights + (size_t) warp * 8, lane);
+                const int32_t sel_eid = topk_256x8_warp_cg<FAST_MATH>(y + (size_t) warp * ldy, ids + (size_t) warp * 8,
+                                                                       weights + (size_t) warp * 8, lane);
                 if (lane < 8) smem.plan.s_ids[warp * 8 + lane] = sel_eid;
             }
             __syncthreads();
@@ -4791,26 +4834,33 @@ void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int
                           const unsigned long long* slot_off, long long blob, int32_t* plan,
                           long long capx, void* stream, uint32_t* plan_err) {
     cudaStream_t st = (cudaStream_t) stream;
-    if (n_tok == 1) {
-        launch_router_plan(route_and_plan_256x8_t1_kernel, dim3(1), dim3(32), st,
-                   logits, ids, weights, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
-    } else if (n_tok <= 4) {
-        launch_router_plan(route_and_plan_256x8_m4_kernel, dim3(1), dim3(32, n_tok), st,
-                   logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
-    } else if (n_tok <= 8) {
-        launch_router_plan(route_and_plan_256x8_m8_kernel, dim3(1), dim3(32, n_tok), st,
-                   logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
+    const bool fast_math = strata::core::ar_router_exact_fused();
+    auto dispatch_n = [&](auto fm_tag) {
+        (void) fm_tag;
+        constexpr bool FM = decltype(fm_tag)::value;
+        if (n_tok == 1) {
+            launch_router_plan(route_and_plan_256x8_t1_kernel<FM>, dim3(1), dim3(32), st,
+                       logits, ids, weights, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
+        } else if (n_tok <= 4) {
+            launch_router_plan(route_and_plan_256x8_m4_kernel<FM>, dim3(1), dim3(32, n_tok), st,
+                       logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
+        } else if (n_tok <= 8) {
+            launch_router_plan(route_and_plan_256x8_m8_kernel<FM>, dim3(1), dim3(32, n_tok), st,
+                       logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
 #if STRATA_VERIFY_MAX_T >= 16
 #if STRATA_VERIFY_MAX_T > 64
-    } else if (n_tok > 64) {
-        launch_router_plan(route_and_plan_256x8_w128_kernel, dim3(1), dim3(32, 16), st,
-                   logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
+        } else if (n_tok > 64) {
+            launch_router_plan(route_and_plan_256x8_w128_kernel<FM>, dim3(1), dim3(32, 16), st,
+                       logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
 #endif
-    } else {
-        launch_router_plan(route_and_plan_256x8_w64_kernel, dim3(1), dim3(32, 16), st,
-                   logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
+        } else {
+            launch_router_plan(route_and_plan_256x8_w64_kernel<FM>, dim3(1), dim3(32, 16), st,
+                       logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
 #endif
-    }
+        }
+    };
+    if (fast_math) dispatch_n(std::true_type{});
+    else dispatch_n(std::false_type{});
     check("route_and_plan_256x8");
 }
 
@@ -4864,29 +4914,38 @@ bool router_gemv_and_plan_256x8(const float* x, int64_t ldx, const uint16_t* w, 
     cudaStream_t st = (cudaStream_t) stream;
     const dim3 grid(w_aux != nullptr ? 65u : 64u);
     const dim3 block(256u);
-    auto dispatch_t = [&](auto plan_tag) {
+    auto dispatch_t = [&](auto plan_tag, auto fm_tag) {
         (void) plan_tag;
+        (void) fm_tag;
         constexpr bool P = decltype(plan_tag)::value;
+        constexpr bool FM = decltype(fm_tag)::value;
         switch (n_tok) {
-            case 1: launch_pdl(router_gemv_and_plan_256x8_kernel<1, 4, P>, grid, block, 0, st,
+            case 1: launch_pdl(router_gemv_and_plan_256x8_kernel<1, 4, P, FM>, grid, block, 0, st,
                                x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
                                res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr); break;
-            case 5: launch_pdl(router_gemv_and_plan_256x8_kernel<5, 4, P>, grid, block, 0, st,
+            case 5: launch_pdl(router_gemv_and_plan_256x8_kernel<5, 4, P, FM>, grid, block, 0, st,
                                x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
                                res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr); break;
-            case 6: launch_pdl(router_gemv_and_plan_256x8_kernel<6, 4, P>, grid, block, 0, st,
+            case 6: launch_pdl(router_gemv_and_plan_256x8_kernel<6, 4, P, FM>, grid, block, 0, st,
                                x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
                                res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr); break;
-            case 7: launch_pdl(router_gemv_and_plan_256x8_kernel<7, 4, P>, grid, block, 0, st,
+            case 7: launch_pdl(router_gemv_and_plan_256x8_kernel<7, 4, P, FM>, grid, block, 0, st,
                                x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
                                res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr); break;
-            default: launch_pdl(router_gemv_and_plan_256x8_kernel<8, 4, P>, grid, block, 0, st,
+            default: launch_pdl(router_gemv_and_plan_256x8_kernel<8, 4, P, FM>, grid, block, 0, st,
                                 x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
                                 res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr); break;
         }
     };
-    if (do_plan) dispatch_t(std::true_type{});
-    else dispatch_t(std::false_type{});
+    if (do_plan) {
+        if (strata::core::ar_router_use_fast_math(true, strata::core::ar_router_exact_mode())) {
+            dispatch_t(std::true_type{}, std::true_type{});
+        } else {
+            dispatch_t(std::true_type{}, std::false_type{});
+        }
+    } else {
+        dispatch_t(std::false_type{}, std::true_type{});
+    }
     check("router_gemv_and_plan_256x8");
     return true;
 }
@@ -4908,7 +4967,7 @@ void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int
 #if !defined(STRATA_HIP_GFX906) && (STRATA_VERIFY_MAX_T >= 16)
     cudaStream_t st = (cudaStream_t) stream;
     if (n_tok == 1) {
-        route_and_plan_256x8_t1_kernel<<<dim3(1), dim3(32), 0, st>>>(
+        route_and_plan_256x8_t1_kernel<false><<<dim3(1), dim3(32), 0, st>>>(
             logits, ids, weights, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
     } else {
         static const int vsort_mode = strata::core::r9700_q4_env_int("STRATA_R9700_Q4_MOE_VSORT", 2);
@@ -4916,7 +4975,7 @@ void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int
             route_and_plan_256x8_vsort_r97_kernel<<<dim3(1), dim3(32, 16), 0, st>>>(
                 logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, vsort_mode);
         } else {
-            route_and_plan_256x8_w64_kernel<<<dim3(1), dim3(32, 16), 0, st>>>(
+            route_and_plan_256x8_w64_kernel<false><<<dim3(1), dim3(32, 16), 0, st>>>(
                 logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
         }
     }

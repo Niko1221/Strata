@@ -42,6 +42,9 @@
 #include "strata/core/gfx12_chunk.hpp"
 #include "strata/core/nv_chunk.hpp"
 #include "strata/core/nv_defaults.hpp"
+#if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
+#include "../backends/cuda/runtime.hpp"
+#endif
 #include "strata/core/watchdog_limits.hpp"
 #include "strata/core/adapt_coverage_rules.hpp"
 #include "strata/core/low_vram_rules.hpp"
@@ -5004,6 +5007,15 @@ int main(int argc, char** argv) {
     // the start-up line about K-quant experts: the default is set here (before any engine code reads its switches), the line is printed once the expert layout is
     // loaded and only when the loaded set has K-quant experts (strata::core::nv_kq_line_wanted), so a model without them says nothing untrue
     bool kq_line_pending = false, kq_line_fused = false;
+#if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
+    const auto cuda_start = strata::cuda_provider::read_startup();
+    if (cuda_start.malformed) {
+        std::fprintf(stderr, "strata: invalid STRATA_EXP_MODE, expected an integer from 0 through 8\n");
+        return 2;
+    }
+    strata::cuda_provider::DeviceProviders cuda_providers;
+    strata::cuda_provider::ExpertDefaults cuda_experts;
+#endif
     {   // CUDA sm_86 / sm_60: the switches that are exact AND faster there are on by default (strata/core/nv_defaults.hpp), when every
         // visible card has that one compute capability; before any engine code reads its switches, the user's own settings are kept
         int nd = 0;
@@ -5037,12 +5049,19 @@ int main(int argc, char** argv) {
                     }
                 }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && defined(CUDART_VERSION)
+#if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
+                cuda_experts = strata::cuda_provider::read_expert_defaults(cuda_start,
+                    strata::core::nv_default_env(m0, n0, strata::qwen_defaults_026(), main_vram, CUDART_VERSION));
+#endif
                 strata::core::apply_nv_defaults(m0, n0, main_vram, CUDART_VERSION);
 #else
                 strata::core::apply_nv_defaults(m0, n0, main_vram, 0);
 #endif
                 strata::core::apply_spec_adapt_default(m0, n0);
             } else if (nd > 1) {
+#if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
+                cuda_experts = strata::cuda_provider::read_expert_defaults(cuda_start, {});
+#endif
                 // #6423: mixed-arch multi-GPU split (e.g. RTX 5090 sm_120 + RTX 3090 sm_86): apply_nv_defaults was
                 // skipped above (`!same`), and direct strata::sm120_default() gates must also stay off unless the user
                 // explicitly set STRATA_SM120_PERF.
@@ -5068,6 +5087,12 @@ int main(int argc, char** argv) {
             // REVIEW-NV M4: ask the #8211 card table (strata/core/nv8211.hpp) for every card now, after the off switches above are set, so no kernel path
             // reads the device properties for the first time inside a graph capture
             for (int d = 0; d < nd; ++d) (void) strata::nv8211_device(d);
+#if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
+            if (!cuda_providers.initialize(nd, same, cuda_start, cuda_experts, CUDART_VERSION)) {
+                std::fprintf(stderr, "strata: CUDA provider configuration unavailable\n");
+                return 2;
+            }
+#endif
             {
                 const char* pv = ::strata::program::RuntimeConfig::value("STRATA_PRIMARY_DEVICE");
                 const int pd = pv != nullptr ? std::atoi(pv) : 0;
@@ -16073,7 +16098,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata serve: the penalty-history allocation failed\n");
             return 1;
         }
-        auto ver_own = std::make_unique<strata::core::Verifier>();
+        auto ver_own = std::make_unique<strata::core::Verifier>(resolved_policy);
         strata::core::Verifier& ver = *ver_own;
         strata::core::VerifyHits vh;
         vh.d_res = thits.d_res;
@@ -16099,7 +16124,7 @@ int main(int argc, char** argv) {
         // Layer split: `ver` runs layers [0, K1) and hands its residual to the next stage's verifier, and so on; the
         // last runs the head.  The hand-offs are mapped pinned memory, portable: a stage on another GPU reads it.
         // (--split-device 0: the second stage on this GPU, sharing its weights, session and cache - the A/B.)
-        auto ver_same_own = std::make_unique<strata::core::Verifier>();
+        auto ver_same_own = std::make_unique<strata::core::Verifier>(resolved_policy);
         strata::core::Verifier& ver_same = *ver_same_own;
         SplitDrive split_drive;
 #ifdef STRATA_WITH_LOOP
@@ -16121,7 +16146,7 @@ int main(int argc, char** argv) {
         // K+1 while stage 1 still reads window K's hand-off.  With more stages every stage but the last is a "front"
         // stage: window K+1 follows window K through them one card behind, and only the last stage waits for K's verdict
         const bool pipe = o.pipeline_windows > 0 && n_stages >= 2 && !split_same && (int) stages.size() == n_stages - 1;
-        auto ver_b_own = std::make_unique<strata::core::Verifier>();
+        auto ver_b_own = std::make_unique<strata::core::Verifier>(resolved_policy);
         strata::core::Verifier& ver_b = *ver_b_own;
         SplitDrive split_drive_b;
         std::vector<cudaStream_t> pl_stream(pipe ? (size_t) n_stages : 0, nullptr);
@@ -16297,6 +16322,9 @@ int main(int argc, char** argv) {
             for (int st = 1; st < n_stages; ++st) {
                 bool ok_s = false;
                 if (split_same) {
+#if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
+                    ver_same.bind_providers(cuda_providers);
+#endif
                     ok_s = ver_same.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT)), err);
                 } else {
                     GpuStage& gs = *stages[(size_t) st - 1];
@@ -16314,6 +16342,9 @@ int main(int argc, char** argv) {
                     if (batch_mtp) gs.ver.set_batch_graph_limit(64);
                     // (STRATA_PIPED_MTP: a group's window is its one slot's token and proposals, at most --spec rows,
                     // so the stage keeps the windows it has without --batch-mtp - the solo path's too)
+#if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
+                    gs.ver.bind_providers(cuda_providers);
+#endif
                     ok_s = gs.ver.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, batch_max_t(), err);
                     split_drive.cache_base[st] = gs.cache.device_slot(0);
                     split_drive.cache_slot_off[st] = gs.cache.slot_offsets();
@@ -16368,6 +16399,9 @@ int main(int argc, char** argv) {
                 vs.blob = thits.blob;
                 vs.slot_off = gs.cache.slot_offsets();
                 vs.n_slots = gs.cache.slots();
+#if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
+                gs.ver_b.bind_providers(cuda_providers);
+#endif
                 if (!gs.ver_b.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, o.spec, err)) {
                     std::fprintf(stderr, "strata serve: --pipeline-windows: the second verifier on CUDA%d (stage %d): %s "
                                          "(raise --vram-reserve-mib by ~200, or --pipeline-windows 0)\n",
@@ -16390,6 +16424,9 @@ int main(int argc, char** argv) {
             }
             peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
             if (peer.valid()) ver_b.set_peer(&peer, 1);
+#if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
+            ver_b.bind_providers(cuda_providers);
+#endif
             if (!ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
                 std::fprintf(stderr, "strata serve: --pipeline-windows: the second verifier on CUDA0 (the first card): "
                                      "%s (raise --vram-reserve-mib by ~200, or --pipeline-windows 0)\n", err.c_str());
@@ -16408,6 +16445,9 @@ int main(int argc, char** argv) {
         peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
         if (peer.valid()) ver.set_peer(&peer, 0);
         if (green_part.active() && !multi_gpu && stages.empty()) ver.set_green_ctx(&green_part);
+#if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
+        ver.bind_providers(cuda_providers);
+#endif
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
                       batch_max_t(), err) ||
             (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
@@ -32272,7 +32312,7 @@ int main(int argc, char** argv) {
             return 2;
         }
         mem_mark("the head and the prompt path");
-        auto ver_own = std::make_unique<strata::core::Verifier>();
+        auto ver_own = std::make_unique<strata::core::Verifier>(resolved_policy);
         strata::core::Verifier& ver = *ver_own;
         strata::core::VerifyHits vh;
         vh.d_res = thits.d_res;
@@ -32287,6 +32327,9 @@ int main(int argc, char** argv) {
 #endif
         peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
         if (peer.valid()) ver.set_peer(&peer, 0);
+#if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
+        ver.bind_providers(cuda_providers);
+#endif
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;

@@ -1,0 +1,1112 @@
+// engine/tests/core/q8_tc_exact_v2_test.cpp - Exhaustive CPU contract + warp-level
+// PTX mma.m16n8k16 / mma.m8n8k16 simulator verification for STRATA_Q8_TC_EXACT_V2=1|2|3.
+//
+// MIT License
+// Copyright (c) 2026 Strata contributors
+//
+// Zero GPU calls. Verifies:
+//   1. Strict default-OFF env parsing and 6/6 non-CUDA compile-time OFF guards.
+//   2. Eligibility, alignment, BM=8/BM=16 mode routing, and blocks_dense_tc isolation.
+//   3. Zero-bank-conflict SMEM layout & cp.async transfer bijections for all 4 (BM, TW) kernels.
+//   4. LDS.32 + __funnelshift_r exact byte equivalence (even kw) & 4B alignment (odd kw).
+//   5. Paired K_CHUNK=512 stage schedule bijection across n_in = 256..8192.
+//   6. Full CTA-level PTX warp simulation of all 4 instantiations (<16,2>, <8,2>, <16,1>, <8,1>)
+//      achieving exact 0-ULP bitwise parity (memcmp) against stock SmallTraits<Q80Block, 8> +
+//      native_mmvq_multi_kernel across T = 5..16, n_in = 256..4096, tail rows, 1/2/3-matrix
+//      fusion, signed-zero (-0.0f), saturation (-128*-128), and subnormal/FTZ edge cases.
+//   7. Negative controls proving detector sensitivity: m16n8k32 fails 0-ULP, wrong warp fold
+//      fails 0-ULP, and naive scalar-per-warp KS=4 (reducing lanes before w-fold) fails 0-ULP.
+
+#include "strata/kernels/q8_tc_exact_v2_contract.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <vector>
+
+namespace {
+
+using namespace strata::kernels::q8_tc_exact_v2;
+
+int g_fail = 0;
+
+void check(bool cond, const char* msg) {
+    if (!cond) {
+        std::fprintf(stderr, "FAIL: %s\n", msg);
+        ++g_fail;
+    }
+}
+
+uint32_t f2u(float x) {
+    uint32_t u = 0;
+    std::memcpy(&u, &x, sizeof(u));
+    return u;
+}
+
+float u2f(uint32_t u) {
+    float x = 0.0f;
+    std::memcpy(&x, &u, sizeof(x));
+    return x;
+}
+
+// Match CUDA --use_fast_math FTZ + FMA single-precision semantics.
+float ftz_f32(float x) {
+    const uint32_t u = f2u(x);
+    if ((u & 0x7f800000u) == 0u) return u2f(u & 0x80000000u);
+    return x;
+}
+
+float fmul_ftz(float a, float b) { return ftz_f32(ftz_f32(a) * ftz_f32(b)); }
+float fadd_ftz(float a, float b) { return ftz_f32(ftz_f32(a) + ftz_f32(b)); }
+float fma_ftz(float a, float b, float c) { return ftz_f32(std::fmaf(ftz_f32(a), ftz_f32(b), ftz_f32(c))); }
+
+float i2f_small_cpu(int32_t p) {
+    constexpr int32_t kI2fMagic = 0x4B400000;
+    return u2f(static_cast<uint32_t>(p + kI2fMagic)) - 12582912.0f;
+}
+
+uint32_t funnelshift_r_cpu(uint32_t lo, uint32_t hi, uint32_t shift) {
+    const uint32_t s = shift & 31u;
+    if (s == 0u) return lo;
+    return (lo >> s) | (hi << (32u - s));
+}
+
+uint16_t f32_to_f16_rn(float x) {
+    const uint32_t u = f2u(x);
+    const uint32_t sign = (u >> 16) & 0x8000u;
+    const int32_t exp = static_cast<int32_t>((u >> 23) & 0xffu) - 127;
+    const uint32_t mant = u & 0x007fffffu;
+    if (exp == 128) return static_cast<uint16_t>(sign | 0x7c00u | (mant ? (0x0200u | (mant >> 13)) : 0u));
+    if (exp > 15) return static_cast<uint16_t>(sign | 0x7c00u);
+    if (exp < -14) {
+        if (exp < -25) return static_cast<uint16_t>(sign);
+        const uint32_t sig = mant | 0x00800000u;
+        const uint32_t sh = static_cast<uint32_t>(-14 - exp) + 13u;
+        uint32_t hm = sig >> sh;
+        const uint32_t half = 1u << (sh - 1u);
+        const uint32_t rem = sig & ((1u << sh) - 1u);
+        if (rem > half || (rem == half && (hm & 1u))) ++hm;
+        return static_cast<uint16_t>(sign | hm);
+    }
+    uint32_t he = static_cast<uint32_t>(exp + 15);
+    uint32_t hm = mant >> 13;
+    const uint32_t rem = mant & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (hm & 1u))) {
+        if (++hm == 0x400u) {
+            hm = 0u;
+            ++he;
+        }
+    }
+    return he >= 31u ? static_cast<uint16_t>(sign | 0x7c00u) : static_cast<uint16_t>(sign | (he << 10) | hm);
+}
+
+float f16_to_f32(uint16_t h) {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    const uint32_t exp = (h >> 10) & 0x1fu;
+    uint32_t mant = h & 0x03ffu;
+    if (exp == 0u) {
+        if (mant == 0u) return u2f(sign);
+        int32_t e = -14;
+        while ((mant & 0x0400u) == 0u) {
+            mant <<= 1;
+            --e;
+        }
+        mant &= 0x03ffu;
+        return u2f(sign | (static_cast<uint32_t>(e + 127) << 23) | (mant << 13));
+    }
+    if (exp == 31u) return u2f(sign | 0x7f800000u | (mant << 13));
+    return u2f(sign | ((exp + 112u) << 23) | (mant << 13));
+}
+
+uint16_t read_u16(const uint8_t* p) {
+    uint16_t v = 0;
+    std::memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+uint32_t read_u32(const uint8_t* p) {
+    uint32_t v = 0;
+    std::memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+void write_u16(uint8_t* p, uint16_t v) { std::memcpy(p, &v, sizeof(v)); }
+
+// Exact PTX 9.5 warp-level mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 (zero C)
+void ptx_mma_m16n8k16_z_warp(const std::array<uint32_t, 32>& a0,
+                             const std::array<uint32_t, 32>& a1,
+                             const std::array<uint32_t, 32>& b0,
+                             std::array<std::array<int32_t, 4>, 32>& d) {
+    int8_t A[16][16] = {};
+    int8_t B[16][8] = {};
+    for (int lane = 0; lane < 32; ++lane) {
+        const int g = lane >> 2;
+        const int tig = lane & 3;
+        for (int i = 0; i < 4; ++i) {
+            A[g][tig * 4 + i] = static_cast<int8_t>((a0[lane] >> (8 * i)) & 0xffu);
+            A[g + 8][tig * 4 + i] = static_cast<int8_t>((a1[lane] >> (8 * i)) & 0xffu);
+            B[tig * 4 + i][g] = static_cast<int8_t>((b0[lane] >> (8 * i)) & 0xffu);
+        }
+    }
+    int32_t D[16][8] = {};
+    for (int m = 0; m < 16; ++m) {
+        for (int n = 0; n < 8; ++n) {
+            int32_t acc = 0;
+            for (int k = 0; k < 16; ++k) acc += int32_t(A[m][k]) * int32_t(B[k][n]);
+            D[m][n] = acc;
+        }
+    }
+    for (int lane = 0; lane < 32; ++lane) {
+        const int g = lane >> 2;
+        const int tig = lane & 3;
+        d[lane][0] = D[g][tig * 2];
+        d[lane][1] = D[g][tig * 2 + 1];
+        d[lane][2] = D[g + 8][tig * 2];
+        d[lane][3] = D[g + 8][tig * 2 + 1];
+    }
+}
+
+// Exact PTX 9.5 sec. 9.7.16.5.3 warp-level mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 (zero C)
+void ptx_mma_m8n8k16_z_warp(const std::array<uint32_t, 32>& a0,
+                            const std::array<uint32_t, 32>& b0,
+                            std::array<std::array<int32_t, 2>, 32>& d) {
+    int8_t A[8][16] = {};
+    int8_t B[16][8] = {};
+    for (int lane = 0; lane < 32; ++lane) {
+        const int g = lane >> 2;
+        const int tig = lane & 3;
+        for (int i = 0; i < 4; ++i) {
+            A[g][tig * 4 + i] = static_cast<int8_t>((a0[lane] >> (8 * i)) & 0xffu);
+            B[tig * 4 + i][g] = static_cast<int8_t>((b0[lane] >> (8 * i)) & 0xffu);
+        }
+    }
+    int32_t D[8][8] = {};
+    for (int m = 0; m < 8; ++m) {
+        for (int n = 0; n < 8; ++n) {
+            int32_t acc = 0;
+            for (int k = 0; k < 16; ++k) acc += int32_t(A[m][k]) * int32_t(B[k][n]);
+            D[m][n] = acc;
+        }
+    }
+    for (int lane = 0; lane < 32; ++lane) {
+        const int g = lane >> 2;
+        const int tig = lane & 3;
+        d[lane][0] = D[g][tig * 2];
+        d[lane][1] = D[g][tig * 2 + 1];
+    }
+}
+
+// Exact stock reference: SmallTraits<Q80Block, 8> + native_mmvq_multi_kernel (NW=4, BPI=32, XOR-butterfly)
+void ref_stock_q8_0_mmvq(const uint8_t* weights, const uint8_t* xq, float* y,
+                         int n_in, int n_out, int T) {
+    const int nb = n_in / 32;
+    const std::size_t w_rbytes = std::size_t(nb) * kBlockWBytes;
+    const std::size_t x_rbytes = std::size_t(nb) * kBlockXBytes;
+    for (int col = 0; col < T; ++col) {
+        const uint8_t* xcol = xq + std::size_t(col) * x_rbytes;
+        for (int row = 0; row < n_out; ++row) {
+            const uint8_t* wrow = weights + std::size_t(row) * w_rbytes;
+            float wp[4][32] = {};
+            for (int w = 0; w < 4; ++w) {
+                for (int lane = 0; lane < 32; ++lane) {
+                    const int bw = lane >> 2;
+                    const int t = lane & 3;
+                    float tmp = 0.0f;
+                    for (int kbx = bw + 8 * w; kbx < nb; kbx += 32) {
+                        const uint8_t* wb = wrow + std::size_t(kbx) * kBlockWBytes;
+                        const uint8_t* xb = xcol + std::size_t(kbx) * kBlockXBytes;
+                        const float dw = f16_to_f32(read_u16(wb));
+                        const float dx = f16_to_f32(read_u16(xb));
+                        int32_t sumi = 0;
+                        for (int i = 0; i < 8; ++i) {
+                            const int8_t wv = static_cast<int8_t>(wb[2 + 8 * t + i]);
+                            const int8_t xv = static_cast<int8_t>(xb[4 + 8 * t + i]);
+                            sumi += int32_t(wv) * int32_t(xv);
+                        }
+                        const float sc = fmul_ftz(dw, dx);
+                        tmp = fma_ftz(sc, static_cast<float>(sumi), tmp);
+                    }
+                    wp[w][lane] = tmp;
+                }
+            }
+            float lane_s[32];
+            for (int lane = 0; lane < 32; ++lane) {
+                float s = wp[0][lane];
+                for (int w = 1; w < 4; ++w) s = fadd_ftz(s, wp[w][lane]);
+                lane_s[lane] = s;
+            }
+            for (int off = 16; off > 0; off >>= 1) {
+                float nxt[32];
+                for (int i = 0; i < 32; ++i) nxt[i] = fadd_ftz(lane_s[i], lane_s[i ^ off]);
+                for (int i = 0; i < 32; ++i) lane_s[i] = nxt[i];
+            }
+            y[std::size_t(col) * std::size_t(n_out) + std::size_t(row)] = lane_s[0];
+        }
+    }
+}
+
+// Cycle/thread-accurate CPU simulator of q8_0_tc_exact_v2_kernel<BM, TW> (multi-matrix 1/2/3)
+template<int BM, int TW>
+void sim_q8_tc_exact_v2_kernel(
+    const uint8_t* w0, float* y0, int n0,
+    const uint8_t* w1, float* y1, int n1,
+    const uint8_t* w2, float* y2, int n2,
+    const uint8_t* xq, int n_in, int T) {
+    using L = Layout<BM, TW>;
+    constexpr int kNR = (BM == 16) ? 4 : 2;
+    const int b0 = cta_count(n0, BM);
+    const int b1 = b0 + cta_count(n1, BM);
+    const int total_blocks = b1 + cta_count(n2, BM);
+    const int chunks = n_in / kSubChunkElems;
+    const std::size_t w_rbytes = std::size_t(chunks) * kSubChunkWBytes;
+    const std::size_t x_rbytes = std::size_t(chunks) * kSubChunkXBytes;
+
+    for (int bxi = 0; bxi < total_blocks; ++bxi) {
+        const uint8_t* weights = w0;
+        float* y = y0;
+        int n_out = n0;
+        int m0 = bxi * BM;
+        if (bxi >= b1) {
+            weights = w2;
+            y = y2;
+            n_out = n2;
+            m0 = (bxi - b1) * BM;
+        } else if (bxi >= b0) {
+            weights = w1;
+            y = y1;
+            n_out = n1;
+            m0 = (bxi - b0) * BM;
+        }
+
+        // Per-CTA SMEM
+        uint8_t sw[2][kSubChunksPerStage][BM][kSmemWStride] = {};
+        uint8_t sx[2][kSubChunksPerStage][L::kTileCols][kSmemXStride] = {};
+        float red[8][L::kRedSlices][L::kTileCols][BM] = {};
+
+        auto stage_w_sub = [&](int chunk, int slot, int sub) {
+            for (int tid = 0; tid < L::kThreads; ++tid) {
+                for (int idx = tid; idx < L::kStageWTransfers; idx += L::kThreads) {
+                    const int wr = idx / kSubChunkWU4;
+                    const int ws = idx - wr * kSubChunkWU4;
+                    const bool wok = (m0 + wr) < n_out;
+                    uint8_t* dst = &sw[slot][sub][wr][ws * 16];
+                    if (wok) {
+                        const uint8_t* src = weights + std::size_t(m0 + wr) * w_rbytes +
+                                             std::size_t(chunk) * kSubChunkWBytes + std::size_t(ws) * 16u;
+                        std::memcpy(dst, src, 16);
+                    } else {
+                        std::memset(dst, 0, 16);
+                    }
+                }
+            }
+        };
+
+        auto stage_x_sub = [&](int chunk, int slot, int sub) {
+            for (int tid = L::kStageXBaseTid; tid < L::kThreads; ++tid) {
+                const int x_idx = tid - L::kStageXBaseTid;
+                const int x_tk = x_idx / kSubChunkXU4;
+                const int x_seg = x_idx - x_tk * kSubChunkXU4;
+                uint8_t* dst = &sx[slot][sub][x_tk][x_seg * 16];
+                if (x_tk < T) {
+                    const uint8_t* src = xq + std::size_t(x_tk) * x_rbytes +
+                                         std::size_t(chunk) * kSubChunkXBytes + std::size_t(x_seg) * 16u;
+                    std::memcpy(dst, src, 16);
+                } else {
+                    std::memset(dst, 0, 16);
+                }
+            }
+        };
+
+        // Per-thread register state
+        std::vector<std::array<std::array<float, kNR>, 4>> sum_w(L::kThreads);
+        std::vector<std::array<std::array<float, kNR>, 4>> tmp_w(L::kThreads);
+        for (int tid = 0; tid < L::kThreads; ++tid) {
+            for (int t = 0; t < 4; ++t) {
+                sum_w[tid][t].fill(0.0f);
+                tmp_w[tid][t].fill(0.0f);
+            }
+        }
+
+        const StageSpec st0 = stage_spec(0, 0, chunks);
+        stage_w_sub(st0.chunk0, 0, 0);
+        if (st0.chunk1 >= 0) stage_w_sub(st0.chunk1, 0, 1);
+        stage_x_sub(st0.chunk0, 0, 0);
+        if (st0.chunk1 >= 0) stage_x_sub(st0.chunk1, 0, 1);
+
+        auto eval_sub = [&](int slot, int sub) {
+            constexpr int kWarps = L::kThreads / 32;
+            for (int warp = 0; warp < kWarps; ++warp) {
+                const int kw = warp & 7;
+                const int tw = (TW == 2) ? (warp >> 3) : 0;
+                const bool odd_kw = (kw & 1) != 0;
+
+                float sc[32][kNR] = {};
+                for (int lane = 0; lane < 32; ++lane) {
+                    const int g = lane >> 2;
+                    const int tig = lane & 3;
+                    const bool v0 = (m0 + g) < n_out;
+                    const int t0 = tw * 8 + 2 * tig;
+                    const int t1 = t0 + 1;
+                    const uint8_t* blk0 = sw[slot][sub][g] + kw * kBlockWBytes;
+                    const float dw0 = v0 ? f16_to_f32(read_u16(blk0)) : 0.0f;
+                    const float dx0 = (t0 < T) ? f16_to_f32(read_u16(sx[slot][sub][t0] + kw * kBlockXBytes)) : 0.0f;
+                    const float dx1 = (t1 < T) ? f16_to_f32(read_u16(sx[slot][sub][t1] + kw * kBlockXBytes)) : 0.0f;
+                    sc[lane][0] = fmul_ftz(dw0, dx0);
+                    sc[lane][1] = fmul_ftz(dw0, dx1);
+                    if constexpr (BM == 16) {
+                        const bool v1 = (m0 + 8 + g) < n_out;
+                        const uint8_t* blk1 = sw[slot][sub][g + 8] + kw * kBlockWBytes;
+                        const float dw1 = v1 ? f16_to_f32(read_u16(blk1)) : 0.0f;
+                        sc[lane][2] = fmul_ftz(dw1, dx0);
+                        sc[lane][3] = fmul_ftz(dw1, dx1);
+                    }
+                }
+
+                for (int half = 0; half < 2; ++half) {
+                    std::array<uint32_t, 32> a0_lo{}, a0_hi{}, a1_lo{}, a1_hi{}, b0{};
+                    for (int lane = 0; lane < 32; ++lane) {
+                        const int g = lane >> 2;
+                        const int tig = lane & 3;
+                        const int tg = tw * 8 + g;
+                        const bool v0 = (m0 + g) < n_out;
+                        const uint8_t* blk0 = sw[slot][sub][g] + kw * kBlockWBytes;
+                        uint32_t a0 = 0u;
+                        if (v0) {
+                            a0 = odd_kw
+                                ? read_u32(blk0 + (half ? 18 : 2) + tig * 4)
+                                : funnelshift_r_cpu(read_u32(blk0 + (half * 4 + tig) * 4),
+                                                    read_u32(blk0 + (half * 4 + tig + 1) * 4), 16u);
+                        }
+                        a0_lo[lane] = (tig < 2) ? a0 : 0u;
+                        a0_hi[lane] = (tig >= 2) ? a0 : 0u;
+                        if constexpr (BM == 16) {
+                            const bool v1 = (m0 + 8 + g) < n_out;
+                            const uint8_t* blk1 = sw[slot][sub][g + 8] + kw * kBlockWBytes;
+                            uint32_t a1 = 0u;
+                            if (v1) {
+                                a1 = odd_kw
+                                    ? read_u32(blk1 + (half ? 18 : 2) + tig * 4)
+                                    : funnelshift_r_cpu(read_u32(blk1 + (half * 4 + tig) * 4),
+                                                        read_u32(blk1 + (half * 4 + tig + 1) * 4), 16u);
+                            }
+                            a1_lo[lane] = (tig < 2) ? a1 : 0u;
+                            a1_hi[lane] = (tig >= 2) ? a1 : 0u;
+                        }
+                        b0[lane] = read_u32(sx[slot][sub][tg] + kw * kBlockXBytes + (half ? 20 : 4) + tig * 4);
+                    }
+
+                    if constexpr (BM == 16) {
+                        std::array<std::array<int32_t, 4>, 32> d_lo{}, d_hi{};
+                        ptx_mma_m16n8k16_z_warp(a0_lo, a1_lo, b0, d_lo);
+                        ptx_mma_m16n8k16_z_warp(a0_hi, a1_hi, b0, d_hi);
+                        for (int lane = 0; lane < 32; ++lane) {
+                            const int tid = warp * 32 + lane;
+                            for (int r = 0; r < 4; ++r) {
+                                tmp_w[tid][half * 2 + 0][r] =
+                                    fma_ftz(sc[lane][r], i2f_small_cpu(d_lo[lane][r]), tmp_w[tid][half * 2 + 0][r]);
+                                tmp_w[tid][half * 2 + 1][r] =
+                                    fma_ftz(sc[lane][r], i2f_small_cpu(d_hi[lane][r]), tmp_w[tid][half * 2 + 1][r]);
+                            }
+                        }
+                    } else {
+                        std::array<std::array<int32_t, 2>, 32> d_lo{}, d_hi{};
+                        ptx_mma_m8n8k16_z_warp(a0_lo, b0, d_lo);
+                        ptx_mma_m8n8k16_z_warp(a0_hi, b0, d_hi);
+                        for (int lane = 0; lane < 32; ++lane) {
+                            const int tid = warp * 32 + lane;
+                            for (int r = 0; r < 2; ++r) {
+                                tmp_w[tid][half * 2 + 0][r] =
+                                    fma_ftz(sc[lane][r], i2f_small_cpu(d_lo[lane][r]), tmp_w[tid][half * 2 + 0][r]);
+                                tmp_w[tid][half * 2 + 1][r] =
+                                    fma_ftz(sc[lane][r], i2f_small_cpu(d_hi[lane][r]), tmp_w[tid][half * 2 + 1][r]);
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        int w_idx = 0, it_idx = 0, cur = 0;
+        for (;;) {
+            const StageSpec si = stage_spec(w_idx, it_idx, chunks);
+            const StageSpec nxt = next_stage_spec(w_idx, it_idx, chunks);
+            const bool has_nxt = (nxt.chunk0 >= 0);
+            if (has_nxt) {
+                stage_w_sub(nxt.chunk0, cur ^ 1, 0);
+                stage_x_sub(nxt.chunk0, cur ^ 1, 0);
+                if (nxt.chunk1 >= 0) {
+                    stage_w_sub(nxt.chunk1, cur ^ 1, 1);
+                    stage_x_sub(nxt.chunk1, cur ^ 1, 1);
+                }
+            }
+            if (si.is_first) {
+                for (int tid = 0; tid < L::kThreads; ++tid)
+                    for (int t = 0; t < 4; ++t) tmp_w[tid][t].fill(0.0f);
+            }
+            eval_sub(cur, 0);
+            if (si.chunk1 >= 0) eval_sub(cur, 1);
+            if (si.is_last) {
+                for (int tid = 0; tid < L::kThreads; ++tid) {
+                    for (int t = 0; t < 4; ++t) {
+                        for (int r = 0; r < kNR; ++r) {
+                            if (si.w == 0) sum_w[tid][t][r] = tmp_w[tid][t][r];
+                            else sum_w[tid][t][r] = fadd_ftz(sum_w[tid][t][r], tmp_w[tid][t][r]);
+                        }
+                    }
+                }
+            }
+            if (!has_nxt) break;
+            if (si.is_last) {
+                ++w_idx;
+                it_idx = 0;
+            } else {
+                it_idx += 2;
+            }
+            cur ^= 1;
+        }
+
+        if (chunks < 4) {
+            for (int tid = 0; tid < L::kThreads; ++tid)
+                for (int t = 0; t < 4; ++t)
+                    for (int r = 0; r < kNR; ++r)
+                        sum_w[tid][t][r] = fadd_ftz(sum_w[tid][t][r], 0.0f);
+        }
+
+        auto xor8 = [&](int slice, int ecol, int erow) -> float {
+            const float a = fadd_ftz(fadd_ftz(red[0][slice][ecol][erow], red[4][slice][ecol][erow]),
+                                     fadd_ftz(red[2][slice][ecol][erow], red[6][slice][ecol][erow]));
+            const float b = fadd_ftz(fadd_ftz(red[1][slice][ecol][erow], red[5][slice][ecol][erow]),
+                                     fadd_ftz(red[3][slice][ecol][erow], red[7][slice][ecol][erow]));
+            return fadd_ftz(a, b);
+        };
+
+        if constexpr (L::kSinglePassEpilogue) {
+            for (int tid = 0; tid < L::kThreads; ++tid) {
+                const int warp = tid >> 5;
+                const int lane = tid & 31;
+                const int kw = warp & 7;
+                const int tw = (TW == 2) ? (warp >> 3) : 0;
+                const int g = lane >> 2;
+                const int tig = lane & 3;
+                const int t0 = tw * 8 + 2 * tig;
+                const int t1 = t0 + 1;
+                for (int t = 0; t < 4; ++t) {
+                    red[kw][t][t0][g] = sum_w[tid][t][0];
+                    red[kw][t][t1][g] = sum_w[tid][t][1];
+                    if constexpr (BM == 16) {
+                        red[kw][t][t0][g + 8] = sum_w[tid][t][2];
+                        red[kw][t][t1][g + 8] = sum_w[tid][t][3];
+                    }
+                }
+            }
+            constexpr int kEpi = L::kTileCols * BM;
+            for (int tid = 0; tid < kEpi; ++tid) {
+                const int erow = tid & (BM - 1);
+                const int ecol = tid >> ((BM == 16) ? 4 : 3);
+                const int row = m0 + erow;
+                if (ecol < T && row < n_out) {
+                    const float c0 = xor8(0, ecol, erow);
+                    const float c1 = xor8(1, ecol, erow);
+                    const float c2 = xor8(2, ecol, erow);
+                    const float c3 = xor8(3, ecol, erow);
+                    y[std::size_t(ecol) * std::size_t(n_out) + std::size_t(row)] =
+                        fadd_ftz(fadd_ftz(c0, c2), fadd_ftz(c1, c3));
+                }
+            }
+        } else {
+            // 2-pass epilogue for BM=16 TW=2
+            std::array<float, 256> s02{};
+            for (int tid = 0; tid < L::kThreads; ++tid) {
+                const int warp = tid >> 5, lane = tid & 31, kw = warp & 7, tw = warp >> 3;
+                const int g = lane >> 2, tig = lane & 3, t0 = tw * 8 + 2 * tig, t1 = t0 + 1;
+                red[kw][0][t0][g] = sum_w[tid][0][0];
+                red[kw][0][t1][g] = sum_w[tid][0][1];
+                red[kw][0][t0][g + 8] = sum_w[tid][0][2];
+                red[kw][0][t1][g + 8] = sum_w[tid][0][3];
+                red[kw][1][t0][g] = sum_w[tid][2][0];
+                red[kw][1][t1][g] = sum_w[tid][2][1];
+                red[kw][1][t0][g + 8] = sum_w[tid][2][2];
+                red[kw][1][t1][g + 8] = sum_w[tid][2][3];
+            }
+            for (int tid = 0; tid < 256; ++tid) {
+                const int erow = tid & 15, ecol = tid >> 4;
+                s02[tid] = fadd_ftz(xor8(0, ecol, erow), xor8(1, ecol, erow));
+            }
+            for (int tid = 0; tid < L::kThreads; ++tid) {
+                const int warp = tid >> 5, lane = tid & 31, kw = warp & 7, tw = warp >> 3;
+                const int g = lane >> 2, tig = lane & 3, t0 = tw * 8 + 2 * tig, t1 = t0 + 1;
+                red[kw][0][t0][g] = sum_w[tid][1][0];
+                red[kw][0][t1][g] = sum_w[tid][1][1];
+                red[kw][0][t0][g + 8] = sum_w[tid][1][2];
+                red[kw][0][t1][g + 8] = sum_w[tid][1][3];
+                red[kw][1][t0][g] = sum_w[tid][3][0];
+                red[kw][1][t1][g] = sum_w[tid][3][1];
+                red[kw][1][t0][g + 8] = sum_w[tid][3][2];
+                red[kw][1][t1][g + 8] = sum_w[tid][3][3];
+            }
+            for (int tid = 0; tid < 256; ++tid) {
+                const int erow = tid & 15, ecol = tid >> 4;
+                const int row = m0 + erow;
+                if (ecol < T && row < n_out) {
+                    const float s13 = fadd_ftz(xor8(0, ecol, erow), xor8(1, ecol, erow));
+                    y[std::size_t(ecol) * std::size_t(n_out) + std::size_t(row)] = fadd_ftz(s02[tid], s13);
+                }
+            }
+        }
+    }
+}
+
+std::vector<uint8_t> make_random_q8_0(std::mt19937& rng, int n_out, int n_in) {
+    const int nb = n_in / 32;
+    std::vector<uint8_t> buf(std::size_t(n_out) * std::size_t(nb) * kBlockWBytes);
+    std::uniform_int_distribution<int> qd(-127, 127);
+    std::normal_distribution<float> dd(0.0f, 0.05f);
+    for (int r = 0; r < n_out; ++r) {
+        for (int b = 0; b < nb; ++b) {
+            uint8_t* blk = buf.data() + (std::size_t(r) * nb + b) * kBlockWBytes;
+            write_u16(blk, f32_to_f16_rn(dd(rng)));
+            for (int i = 0; i < 32; ++i) blk[2 + i] = static_cast<uint8_t>(static_cast<int8_t>(qd(rng)));
+        }
+    }
+    return buf;
+}
+
+std::vector<uint8_t> make_random_q8_1(std::mt19937& rng, int T, int n_in) {
+    const int nb = n_in / 32;
+    std::vector<uint8_t> buf(std::size_t(T) * std::size_t(nb) * kBlockXBytes);
+    std::uniform_int_distribution<int> qd(-127, 127);
+    std::normal_distribution<float> dd(0.0f, 0.05f);
+    for (int c = 0; c < T; ++c) {
+        for (int b = 0; b < nb; ++b) {
+            uint8_t* blk = buf.data() + (std::size_t(c) * nb + b) * kBlockXBytes;
+            write_u16(blk, f32_to_f16_rn(dd(rng)));
+            write_u16(blk + 2, 0u);  // s unused by Q8_0 dot
+            for (int i = 0; i < 32; ++i) blk[4 + i] = static_cast<uint8_t>(static_cast<int8_t>(qd(rng)));
+        }
+    }
+    return buf;
+}
+
+bool vec_bit_equal(const std::vector<float>& a, const std::vector<float>& b) {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (f2u(a[i]) != f2u(b[i])) return false;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: Strict env parser + backend guard + eligibility matrix
+// ---------------------------------------------------------------------------
+void test_contract_and_eligibility() {
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || \
+    defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL) || defined(SYCL_LANGUAGE_VERSION)
+    check(!kBackendSupported, "non-CUDA backend must disable kBackendSupported");
+    check(parse_mode("1") == 0, "non-CUDA parse_mode(\"1\") must be 0");
+    check(parse_mode("2") == 0, "non-CUDA parse_mode(\"2\") must be 0");
+    check(parse_mode("3") == 0, "non-CUDA parse_mode(\"3\") must be 0");
+    check(!eligible_single(1, true, 2048, 2048, 16, 16, 0x1000, 0x2000, 0x3000),
+          "non-CUDA eligible_single must be false");
+    check(!blocks_dense_tc(1, true, 8, 2048, 16, 16), "non-CUDA blocks_dense_tc must be false");
+#else
+    check(kBackendSupported, "CUDA/host build enables contract kBackendSupported");
+    check(parse_mode(nullptr) == 0, "nullptr -> 0 (default OFF)");
+    check(parse_mode("") == 0, "empty -> 0");
+    check(parse_mode("0") == 0, "\"0\" -> 0");
+    check(parse_mode("1") == 1, "\"1\" -> 1");
+    check(parse_mode("2") == 2, "\"2\" -> 2");
+    check(parse_mode("3") == 3, "\"3\" -> 3");
+    check(parse_mode("4") == 0, "\"4\" rejected");
+    check(parse_mode("-1") == 0, "\"-1\" rejected");
+    check(parse_mode("1x") == 0, "\"1x\" rejected");
+    check(parse_mode("01") == 0, "\"01\" rejected");
+    check(parse_mode(" 1") == 0, "\" 1\" rejected");
+    check(parse_mode("true") == 0, "\"true\" rejected");
+
+    // Simulated non-CUDA backend_ok=false overrides
+    check(!eligible_single(1, true, 2048, 2048, 16, 16, 0x1000, 0x2000, 0x3000, false), "backend_ok=false rejected");
+    check(!blocks_dense_tc(1, true, 8, 2048, 16, 16, false), "blocks_dense_tc backend_ok=false");
+
+    // Mode 0 always ineligible
+    check(!eligible_single(0, true, 2048, 2048, 16, 16, 0x1000, 0x2000, 0x3000), "mode=0 ineligible");
+    check(!eligible_single(1, false, 2048, 2048, 16, 16, 0x1000, 0x2000, 0x3000), "multi_exact=false ineligible");
+
+    // Column range across modes & max_cols=8 vs 16
+    for (int c = 1; c <= 17; ++c) {
+        const bool e1_16 = eligible_single(1, true, 2048, 2048, c, 16, 0x1000, 0x2000, 0x3000);
+        const bool e1_8 = eligible_single(1, true, 2048, 2048, c, 8, 0x1000, 0x2000, 0x3000);
+        const bool e3_16 = eligible_single(3, true, 2048, 2048, c, 16, 0x1000, 0x2000, 0x3000);
+        check(e1_16 == (c >= 5 && c <= 16), "mode=1 max16 ncols range");
+        check(e1_8 == (c >= 5 && c <= 8), "mode=1 max8 ncols range");
+        check(e3_16 == (c >= 9 && c <= 16), "mode=3 max16 ncols range");
+    }
+
+    // Alignment, shape, and multi-matrix invariants
+    check(!eligible_single(1, true, 224, 2048, 8, 16, 0x1000, 0x2000, 0x3000), "n_in%256!=0 rejected");
+    check(!eligible_single(1, true, 0, 2048, 8, 16, 0x1000, 0x2000, 0x3000), "n_in=0 rejected");
+    check(!eligible_single(1, true, 2048, 255, 8, 16, 0x1000, 0x2000, 0x3000), "total_out<256 rejected");
+    check(eligible_single(1, true, 2048, 256, 8, 16, 0x1000, 0x2000, 0x3000), "total_out=256 accepted");
+    check(!eligible_single(1, true, 2048, 2048, 8, 16, 0x1008, 0x2000, 0x3000), "w not 16B aligned rejected");
+    check(!eligible_single(1, true, 2048, 2048, 8, 16, 0x1000, 0x2004, 0x3000), "x not 16B aligned rejected");
+    check(!eligible_single(1, true, 2048, 2048, 8, 16, 0x1000, 0x2000, 0x3002), "y not 4B aligned rejected");
+    check(!eligible_multi(1, true, 2048, 16, 16, 0x2000, 0x1000, 0x3000, 512, 0, 0, 0, 0x1400, 0x3400, 512),
+          "gap n1==0 && n2>0 rejected");
+    check(eligible_multi(1, true, 2048, 16, 16, 0x2000, 0x1000, 0x3000, 512, 0x1400, 0x3400, 512, 0, 0, 0),
+          "2-matrix sh_gate+sh_up [512+512] accepted");
+    check(eligible_multi(1, true, 2048, 16, 16, 0x2000, 0x1000, 0x3000, 8192, 0x1400, 0x3400, 512, 0x1800, 0x3800, 512),
+          "3-matrix QSA wq+wk+wv [8192+512+512] accepted");
+
+    // BM=8 vs BM=16 tile selection
+    check(tile_rows_for(1, 512) == 8 && cta_count(512, 8) == 64, "mode=1 512 -> BM=8 (64 CTAs)");
+    check(tile_rows_for(1, 1024) == 8 && cta_count(512, 8) + cta_count(512, 8) == 128,
+          "mode=1 sh_gate+sh_up 1024 -> BM=8 (128 CTAs)");
+    check(tile_rows_for(1, 2048) == 16 && cta_count(2048, 16) == 128, "mode=1 2048 -> BM=16 (128 CTAs)");
+    check(tile_rows_for(2, 2048) == 8 && cta_count(2048, 8) == 256, "mode=2 2048 -> BM=8 (256 CTAs)");
+    check(tile_rows_for(2, 2049) == 16, "mode=2 2049 -> BM=16");
+    check(tile_rows_for(1, 9216) == 16 && (cta_count(8192, 16) + cta_count(512, 16) + cta_count(512, 16)) == 576,
+          "QSA wq+wk+wv -> BM=16 (576 CTAs)");
+    check(tile_rows_for(1, 12288) == 16 && (cta_count(8192, 16) + cta_count(4096, 16)) == 768,
+          "GDN wqkv+wg -> BM=16 (768 CTAs)");
+
+    // blocks_dense_tc only blocks Q8_0 (type 8), never Q6_K (14) / Q4_K (12)
+    check(blocks_dense_tc(1, true, 8, 512, 8, 16), "blocks_dense_tc blocks Q8_0 T=8");
+    check(blocks_dense_tc(1, true, 8, 512, 16, 16), "blocks_dense_tc blocks Q8_0 T=16");
+    check(!blocks_dense_tc(3, true, 8, 512, 8, 16), "mode=3 does not block T=8");
+    check(!blocks_dense_tc(1, true, 14, 248320, 16, 16), "never blocks Q6_K lm_head");
+    check(!blocks_dense_tc(1, true, 12, 2048, 16, 16), "never blocks Q4_K");
+    check(!blocks_dense_tc(0, true, 8, 2048, 16, 16), "mode=0 never blocks dense_i8_tc");
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: Zero-bank-conflict SMEM & cp.async transfer bijections
+// ---------------------------------------------------------------------------
+template<int BM, int TW>
+void verify_layout_bijections() {
+    using L = Layout<BM, TW>;
+    // Weight transfer bijection
+    int w_hits[BM][kSubChunkWU4] = {};
+    for (int tid = 0; tid < L::kThreads; ++tid) {
+        for (int idx = tid; idx < L::kStageWTransfers; idx += L::kThreads) {
+            const int wr = idx / kSubChunkWU4;
+            const int ws = idx - wr * kSubChunkWU4;
+            check(wr >= 0 && wr < BM && ws >= 0 && ws < kSubChunkWU4, "w transfer in bounds");
+            ++w_hits[wr][ws];
+        }
+    }
+    for (int r = 0; r < BM; ++r)
+        for (int s = 0; s < kSubChunkWU4; ++s) check(w_hits[r][s] == 1, "each sw 16B chunk hit exactly once");
+
+    // Activation transfer bijection
+    int x_hits[L::kTileCols][kSubChunkXU4] = {};
+    for (int tid = L::kStageXBaseTid; tid < L::kThreads; ++tid) {
+        const int idx = tid - L::kStageXBaseTid;
+        const int tk = idx / kSubChunkXU4;
+        const int seg = idx - tk * kSubChunkXU4;
+        check(tk >= 0 && tk < L::kTileCols && seg >= 0 && seg < kSubChunkXU4, "x transfer in bounds");
+        ++x_hits[tk][seg];
+    }
+    for (int c = 0; c < L::kTileCols; ++c)
+        for (int s = 0; s < kSubChunkXU4; ++s) check(x_hits[c][s] == 1, "each sx 16B chunk hit exactly once");
+
+    // 0-way bank conflict verification across all 32 warp lanes for every kw = 0..7
+    for (int kw = 0; kw < 8; ++kw) {
+        const bool odd_kw = (kw & 1) != 0;
+        for (int half = 0; half < 2; ++half) {
+            // sw loads (row g = 0..7)
+            std::array<int, 32> bank_sw0{}, bank_sw1{}, bank_sx{};
+            for (int lane = 0; lane < 32; ++lane) {
+                const int g = lane >> 2;
+                const int tig = lane & 3;
+                const int w_base = g * kSmemWStride + kw * kBlockWBytes;
+                if (odd_kw) {
+                    const int off = w_base + (half ? 18 : 2) + tig * 4;
+                    check((off % 4) == 0 && (off - g * kSmemWStride) + 4 <= kSubChunkWBytes, "odd kw sw 4B aligned");
+                    ++bank_sw0[(off / 4) & 31];
+                } else {
+                    const int off0 = w_base + (half * 4 + tig) * 4;
+                    const int off1 = w_base + (half * 4 + tig + 1) * 4;
+                    check((off0 % 4) == 0 && (off1 % 4) == 0, "even kw sw 4B aligned");
+                    check((off1 - g * kSmemWStride) + 4 <= kSubChunkWBytes, "even kw sw+1 in bounds");
+                    ++bank_sw0[(off0 / 4) & 31];
+                    ++bank_sw1[(off1 / 4) & 31];
+                }
+                const int x_off = g * kSmemXStride + kw * kBlockXBytes + (half ? 20 : 4) + tig * 4;
+                check((x_off % 4) == 0 && (x_off - g * kSmemXStride) + 4 <= kSubChunkXBytes, "sx 4B aligned");
+                ++bank_sx[(x_off / 4) & 31];
+            }
+            for (int b = 0; b < 32; ++b) {
+                check(bank_sw0[b] == 1, "sw load 0 has 0-way bank conflict");
+                if (!odd_kw) check(bank_sw1[b] == 1, "sw load 1 (funnelshift hi) has 0-way bank conflict");
+                check(bank_sx[b] == 1, "sx load has 0-way bank conflict");
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: LDS.32 + __funnelshift_r byte equivalence across all kw & tig
+// ---------------------------------------------------------------------------
+void test_funnelshift_byte_equivalence() {
+    alignas(16) uint8_t sub_w[kSmemWStride] = {};
+    for (int i = 0; i < kSubChunkWBytes; ++i) {
+        sub_w[i] = static_cast<uint8_t>((i * 37 + 11) & 0xff);
+    }
+    for (int kw = 0; kw < 8; ++kw) {
+        const uint8_t* blk = sub_w + kw * kBlockWBytes;
+        const bool odd_kw = (kw & 1) != 0;
+        for (int half = 0; half < 2; ++half) {
+            for (int tig = 0; tig < 4; ++tig) {
+                const uint32_t expected =
+                    uint32_t(blk[2 + half * 16 + tig * 4 + 0]) |
+                    (uint32_t(blk[2 + half * 16 + tig * 4 + 1]) << 8) |
+                    (uint32_t(blk[2 + half * 16 + tig * 4 + 2]) << 16) |
+                    (uint32_t(blk[2 + half * 16 + tig * 4 + 3]) << 24);
+                const uint32_t got = odd_kw
+                    ? read_u32(blk + (half ? 18 : 2) + tig * 4)
+                    : funnelshift_r_cpu(read_u32(blk + (half * 4 + tig) * 4),
+                                        read_u32(blk + (half * 4 + tig + 1) * 4), 16u);
+                check(got == expected, "LDS.32 + __funnelshift_r exact byte match");
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: Paired K_CHUNK=512 stage schedule bijection
+// ---------------------------------------------------------------------------
+void test_k512_stage_bijection() {
+    const int n_ins[] = {256, 512, 768, 1024, 1280, 1536, 1792, 2048, 2304, 3072, 4096, 8192};
+    for (int n_in : n_ins) {
+        const int chunks = n_in / kSubChunkElems;
+        std::vector<int> expected_order;
+        for (int w = 0; w < 4; ++w) {
+            for (int c = w; c < chunks; c += 4) expected_order.push_back(c);
+        }
+
+        std::vector<int> got_order;
+        int w_idx = 0, it_idx = 0, stages = 0;
+        int first_seen[4] = {}, last_seen[4] = {};
+        for (;;) {
+            const StageSpec si = stage_spec(w_idx, it_idx, chunks);
+            ++stages;
+            check(si.w >= 0 && si.w < 4, "stage w in 0..3");
+            check(si.chunk0 >= 0 && si.chunk0 < chunks, "stage chunk0 in bounds");
+            if (si.is_first) ++first_seen[si.w];
+            if (si.is_last) ++last_seen[si.w];
+            got_order.push_back(si.chunk0);
+            if (si.chunk1 >= 0) {
+                check(si.chunk1 == si.chunk0 + 4 && si.chunk1 < chunks, "stage chunk1 == chunk0 + 4");
+                got_order.push_back(si.chunk1);
+            }
+            const StageSpec nxt = next_stage_spec(w_idx, it_idx, chunks);
+            if (nxt.chunk0 < 0) break;
+            if (si.is_last) {
+                ++w_idx;
+                it_idx = 0;
+            } else {
+                it_idx += 2;
+            }
+        }
+        check(got_order == expected_order, "K_CHUNK=512 schedule visits exact stock (w, it) order");
+        for (int w = 0; w < 4; ++w) {
+            const int expect_flag = (w < chunks) ? 1 : 0;
+            check(first_seen[w] == expect_flag && last_seen[w] == expect_flag, "is_first/is_last once per active w");
+        }
+        if (n_in == 2048) check(stages == 4, "n_in=2048 uses exactly 4 paired stages");
+        if (n_in == 4096) check(stages == 8, "n_in=4096 uses exactly 8 paired stages");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: Full PTX warp-level 0-ULP parity across all 4 (BM, TW) kernels,
+//         T = 5..16, n_in = 256..4096, tail rows, and 1/2/3-matrix fusion
+// ---------------------------------------------------------------------------
+void test_ptx_warp_0ulp_parity() {
+    std::mt19937 rng(20261215u);
+
+    // 5a. Single-matrix parity across T = 5..8 (<16,1> and <8,1>) and T = 9..16 (<16,2> and <8,2>)
+    const int n_ins[] = {256, 512, 768, 1024, 1280, 2048, 4096};
+    const int n_outs[] = {1, 7, 8, 9, 15, 16, 17, 31};
+    for (int n_in : n_ins) {
+        const auto xq16 = make_random_q8_1(rng, 16, n_in);
+        for (int n_out : n_outs) {
+            // Focus full n_out sweep on 256/512/2048 and representative tail 17 on others to stay fast
+            if (n_in != 256 && n_in != 512 && n_in != 2048 && n_out != 17) continue;
+            const auto w = make_random_q8_0(rng, n_out, n_in);
+
+            // T = 5..8 (both BM=16 and BM=8)
+            for (int T : {5, 6, 7, 8}) {
+                if (n_in > 512 && T != 5 && T != 8) continue;
+                std::vector<float> ref(std::size_t(T) * n_out), out16(ref.size()), out8(ref.size());
+                ref_stock_q8_0_mmvq(w.data(), xq16.data(), ref.data(), n_in, n_out, T);
+                sim_q8_tc_exact_v2_kernel<16, 1>(w.data(), out16.data(), n_out,
+                                                 nullptr, nullptr, 0, nullptr, nullptr, 0, xq16.data(), n_in, T);
+                sim_q8_tc_exact_v2_kernel<8, 1>(w.data(), out8.data(), n_out,
+                                                nullptr, nullptr, 0, nullptr, nullptr, 0, xq16.data(), n_in, T);
+                check(vec_bit_equal(ref, out16), "0-ULP parity BM=16 TW=1 (T=5..8)");
+                check(vec_bit_equal(ref, out8), "0-ULP parity BM=8 TW=1 (T=5..8)");
+            }
+
+            // T = 9..16 (both BM=16 and BM=8)
+            for (int T : {9, 10, 11, 12, 13, 14, 15, 16}) {
+                if (n_in > 512 && T != 9 && T != 13 && T != 16) continue;
+                std::vector<float> ref(std::size_t(T) * n_out), out16(ref.size()), out8(ref.size());
+                ref_stock_q8_0_mmvq(w.data(), xq16.data(), ref.data(), n_in, n_out, T);
+                sim_q8_tc_exact_v2_kernel<16, 2>(w.data(), out16.data(), n_out,
+                                                 nullptr, nullptr, 0, nullptr, nullptr, 0, xq16.data(), n_in, T);
+                sim_q8_tc_exact_v2_kernel<8, 2>(w.data(), out8.data(), n_out,
+                                                nullptr, nullptr, 0, nullptr, nullptr, 0, xq16.data(), n_in, T);
+                check(vec_bit_equal(ref, out16), "0-ULP parity BM=16 TW=2 (T=9..16)");
+                check(vec_bit_equal(ref, out8), "0-ULP parity BM=8 TW=2 (T=9..16)");
+            }
+        }
+    }
+
+    // 5b. 2-matrix (sh_gate+sh_up, GDN wqkv+wg) and 3-matrix (QSA wq+wk+wv) fused parity
+    //     including non-multiple tail boundaries across b0 and b1!
+    for (int n_in : {512, 2048}) {
+        const auto xq = make_random_q8_1(rng, 16, n_in);
+        const int n0 = 25, n1 = 19, n2 = 11;  // non-multiples of both 8 and 16
+        const auto w0 = make_random_q8_0(rng, n0, n_in);
+        const auto w1 = make_random_q8_0(rng, n1, n_in);
+        const auto w2 = make_random_q8_0(rng, n2, n_in);
+
+        for (int T : {5, 8, 13, 16}) {
+            std::vector<float> r0(std::size_t(T) * n0), r1(std::size_t(T) * n1), r2(std::size_t(T) * n2);
+            ref_stock_q8_0_mmvq(w0.data(), xq.data(), r0.data(), n_in, n0, T);
+            ref_stock_q8_0_mmvq(w1.data(), xq.data(), r1.data(), n_in, n1, T);
+            ref_stock_q8_0_mmvq(w2.data(), xq.data(), r2.data(), n_in, n2, T);
+
+            // 2-matrix fused (both BM=8 and BM=16)
+            std::vector<float> o0a(r0.size()), o1a(r1.size()), o0b(r0.size()), o1b(r1.size());
+            if (T <= 8) {
+                sim_q8_tc_exact_v2_kernel<8, 1>(w0.data(), o0a.data(), n0, w1.data(), o1a.data(), n1,
+                                                nullptr, nullptr, 0, xq.data(), n_in, T);
+                sim_q8_tc_exact_v2_kernel<16, 1>(w0.data(), o0b.data(), n0, w1.data(), o1b.data(), n1,
+                                                 nullptr, nullptr, 0, xq.data(), n_in, T);
+            } else {
+                sim_q8_tc_exact_v2_kernel<8, 2>(w0.data(), o0a.data(), n0, w1.data(), o1a.data(), n1,
+                                                nullptr, nullptr, 0, xq.data(), n_in, T);
+                sim_q8_tc_exact_v2_kernel<16, 2>(w0.data(), o0b.data(), n0, w1.data(), o1b.data(), n1,
+                                                 nullptr, nullptr, 0, xq.data(), n_in, T);
+            }
+            check(vec_bit_equal(r0, o0a) && vec_bit_equal(r1, o1a), "2-matrix fused BM=8 0-ULP parity");
+            check(vec_bit_equal(r0, o0b) && vec_bit_equal(r1, o1b), "2-matrix fused BM=16 0-ULP parity");
+
+            // 3-matrix fused (both BM=8 and BM=16)
+            std::vector<float> p0a(r0.size()), p1a(r1.size()), p2a(r2.size());
+            std::vector<float> p0b(r0.size()), p1b(r1.size()), p2b(r2.size());
+            if (T <= 8) {
+                sim_q8_tc_exact_v2_kernel<8, 1>(w0.data(), p0a.data(), n0, w1.data(), p1a.data(), n1,
+                                                w2.data(), p2a.data(), n2, xq.data(), n_in, T);
+                sim_q8_tc_exact_v2_kernel<16, 1>(w0.data(), p0b.data(), n0, w1.data(), p1b.data(), n1,
+                                                 w2.data(), p2b.data(), n2, xq.data(), n_in, T);
+            } else {
+                sim_q8_tc_exact_v2_kernel<8, 2>(w0.data(), p0a.data(), n0, w1.data(), p1a.data(), n1,
+                                                w2.data(), p2a.data(), n2, xq.data(), n_in, T);
+                sim_q8_tc_exact_v2_kernel<16, 2>(w0.data(), p0b.data(), n0, w1.data(), p1b.data(), n1,
+                                                 w2.data(), p2b.data(), n2, xq.data(), n_in, T);
+            }
+            check(vec_bit_equal(r0, p0a) && vec_bit_equal(r1, p1a) && vec_bit_equal(r2, p2a),
+                  "3-matrix fused BM=8 0-ULP parity");
+            check(vec_bit_equal(r0, p0b) && vec_bit_equal(r1, p1b) && vec_bit_equal(r2, p2b),
+                  "3-matrix fused BM=16 0-ULP parity");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: Adversarial IEEE-754 edge cases (-0.0f, -128*-128, subnormals/FTZ)
+// ---------------------------------------------------------------------------
+void test_adversarial_ieee754() {
+    // 6a. Signed zero across chunks = 1, 2, 3, 4, 8 (negative scale * 0 == -0.0f)
+    for (int n_in : {256, 512, 768, 1024, 2048}) {
+        const int nb = n_in / 32;
+        const int n_out = 16;
+        const int T = 16;
+        std::vector<uint8_t> w(std::size_t(n_out) * nb * kBlockWBytes, 0);
+        std::vector<uint8_t> x(std::size_t(T) * nb * kBlockXBytes, 0);
+        for (int r = 0; r < n_out; ++r) {
+            for (int b = 0; b < nb; ++b) {
+                uint8_t* blk = w.data() + (std::size_t(r) * nb + b) * kBlockWBytes;
+                write_u16(blk, (r & 1) ? 0xbc00u : 0x8000u);  // -1.0f or -0.0f
+            }
+        }
+        for (int c = 0; c < T; ++c) {
+            for (int b = 0; b < nb; ++b) {
+                uint8_t* blk = x.data() + (std::size_t(c) * nb + b) * kBlockXBytes;
+                write_u16(blk, 0x3c00u);  // +1.0f; qs all 0 -> sc*0 = -0.0f
+            }
+        }
+        std::vector<float> ref(T * n_out), o16(ref.size()), o8(ref.size());
+        ref_stock_q8_0_mmvq(w.data(), x.data(), ref.data(), n_in, n_out, T);
+        sim_q8_tc_exact_v2_kernel<16, 2>(w.data(), o16.data(), n_out, nullptr, nullptr, 0, nullptr, nullptr, 0,
+                                         x.data(), n_in, T);
+        sim_q8_tc_exact_v2_kernel<8, 2>(w.data(), o8.data(), n_out, nullptr, nullptr, 0, nullptr, nullptr, 0,
+                                        x.data(), n_in, T);
+        check(vec_bit_equal(ref, o16), "signed-zero (-0.0f) bitwise parity BM=16");
+        check(vec_bit_equal(ref, o8), "signed-zero (-0.0f) bitwise parity BM=8");
+        // Verify T=8 too
+        std::vector<float> ref8(8 * n_out), o16_8(ref8.size()), o8_8(ref8.size());
+        ref_stock_q8_0_mmvq(w.data(), x.data(), ref8.data(), n_in, n_out, 8);
+        sim_q8_tc_exact_v2_kernel<16, 1>(w.data(), o16_8.data(), n_out, nullptr, nullptr, 0, nullptr, nullptr, 0,
+                                         x.data(), n_in, 8);
+        sim_q8_tc_exact_v2_kernel<8, 1>(w.data(), o8_8.data(), n_out, nullptr, nullptr, 0, nullptr, nullptr, 0,
+                                        x.data(), n_in, 8);
+        check(vec_bit_equal(ref8, o16_8), "signed-zero (-0.0f) bitwise parity BM=16 T=8");
+        check(vec_bit_equal(ref8, o8_8), "signed-zero (-0.0f) bitwise parity BM=8 T=8");
+    }
+
+    // 6b. Extreme saturation int8 = -128 * -128 (d8 = +131,072) + subnormal FTZ scales
+    {
+        const int n_in = 1024, n_out = 16, T = 8;
+        const int nb = n_in / 32;
+        std::vector<uint8_t> w(std::size_t(n_out) * nb * kBlockWBytes, 0);
+        std::vector<uint8_t> x(std::size_t(T) * nb * kBlockXBytes, 0);
+        for (int r = 0; r < n_out; ++r) {
+            for (int b = 0; b < nb; ++b) {
+                uint8_t* blk = w.data() + (std::size_t(r) * nb + b) * kBlockWBytes;
+                const uint16_t d = (r < 8) ? ((b & 1) ? 0x3c00u : 0xbc00u) : ((b & 1) ? 0x0001u : 0x8001u);
+                write_u16(blk, d);
+                std::memset(blk + 2, 0x80, 32);  // int8 = -128
+            }
+        }
+        for (int c = 0; c < T; ++c) {
+            for (int b = 0; b < nb; ++b) {
+                uint8_t* blk = x.data() + (std::size_t(c) * nb + b) * kBlockXBytes;
+                write_u16(blk, (c & 1) ? 0x0001u : 0x3800u);  // subnormal or 0.5f
+                std::memset(blk + 4, 0x80, 32);               // int8 = -128
+            }
+        }
+        std::vector<float> ref(T * n_out), o16(ref.size()), o8(ref.size());
+        ref_stock_q8_0_mmvq(w.data(), x.data(), ref.data(), n_in, n_out, T);
+        sim_q8_tc_exact_v2_kernel<16, 1>(w.data(), o16.data(), n_out, nullptr, nullptr, 0, nullptr, nullptr, 0,
+                                         x.data(), n_in, T);
+        sim_q8_tc_exact_v2_kernel<8, 1>(w.data(), o8.data(), n_out, nullptr, nullptr, 0, nullptr, nullptr, 0,
+                                        x.data(), n_in, T);
+        check(vec_bit_equal(ref, o16), "saturation (-128*-128) + subnormal FTZ BM=16 0-ULP");
+        check(vec_bit_equal(ref, o8), "saturation (-128*-128) + subnormal FTZ BM=8 0-ULP");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 7: Negative controls (must diverge from stock, proving test sensitivity)
+// ---------------------------------------------------------------------------
+void test_negative_controls() {
+    std::mt19937 rng(99991u);
+    const int n_in = 2048, n_out = 64, T = 1;
+    const int nb = n_in / 32;
+    const auto w = make_random_q8_0(rng, n_out, n_in);
+    const auto x = make_random_q8_1(rng, T, n_in);
+    std::vector<float> ref(n_out);
+    ref_stock_q8_0_mmvq(w.data(), x.data(), ref.data(), n_in, n_out, T);
+
+    int diff_k32 = 0, diff_bad_wfold = 0, diff_naive_ks4 = 0;
+    for (int row = 0; row < n_out; ++row) {
+        const uint8_t* wrow = w.data() + std::size_t(row) * nb * kBlockWBytes;
+
+        // Neg 1: single 32-elem IMMA (m16n8k32) even with exact NW=4+XOR reduction
+        float wp32[4][8] = {};
+        for (int wi = 0; wi < 4; ++wi) {
+            for (int bw = 0; bw < 8; ++bw) {
+                float tmp = 0.0f;
+                for (int kbx = bw + 8 * wi; kbx < nb; kbx += 32) {
+                    const uint8_t* wb = wrow + std::size_t(kbx) * kBlockWBytes;
+                    const uint8_t* xb = x.data() + std::size_t(kbx) * kBlockXBytes;
+                    int32_t d32 = 0;
+                    for (int i = 0; i < 32; ++i)
+                        d32 += int32_t(static_cast<int8_t>(wb[2 + i])) * int32_t(static_cast<int8_t>(xb[4 + i]));
+                    tmp = fma_ftz(fmul_ftz(f16_to_f32(read_u16(wb)), f16_to_f32(read_u16(xb))), float(d32), tmp);
+                }
+                wp32[wi][bw] = tmp;
+            }
+        }
+        float r32[8];
+        for (int bw = 0; bw < 8; ++bw)
+            r32[bw] = fadd_ftz(fadd_ftz(fadd_ftz(wp32[0][bw], wp32[1][bw]), wp32[2][bw]), wp32[3][bw]);
+        const float y_k32 = fadd_ftz(fadd_ftz(fadd_ftz(r32[0], r32[4]), fadd_ftz(r32[2], r32[6])),
+                                     fadd_ftz(fadd_ftz(r32[1], r32[5]), fadd_ftz(r32[3], r32[7])));
+        if (f2u(y_k32) != f2u(ref[row])) ++diff_k32;
+
+        // Compute exact wp[4][32] for Neg 2 & Neg 3
+        float wp[4][32] = {};
+        for (int wi = 0; wi < 4; ++wi) {
+            for (int lane = 0; lane < 32; ++lane) {
+                const int bw = lane >> 2, t = lane & 3;
+                float tmp = 0.0f;
+                for (int kbx = bw + 8 * wi; kbx < nb; kbx += 32) {
+                    const uint8_t* wb = wrow + std::size_t(kbx) * kBlockWBytes;
+                    const uint8_t* xb = x.data() + std::size_t(kbx) * kBlockXBytes;
+                    int32_t d8 = 0;
+                    for (int i = 0; i < 8; ++i)
+                        d8 += int32_t(static_cast<int8_t>(wb[2 + 8 * t + i])) *
+                              int32_t(static_cast<int8_t>(xb[4 + 8 * t + i]));
+                    tmp = fma_ftz(fmul_ftz(f16_to_f32(read_u16(wb)), f16_to_f32(read_u16(xb))), float(d8), tmp);
+                }
+                wp[wi][lane] = tmp;
+            }
+        }
+
+        // Neg 2: reversed warp fold (((w3 + w2) + w1) + w0)
+        float rev_l[32];
+        for (int lane = 0; lane < 32; ++lane) {
+            rev_l[lane] = fadd_ftz(fadd_ftz(fadd_ftz(wp[3][lane], wp[2][lane]), wp[1][lane]), wp[0][lane]);
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            float nxt[32];
+            for (int i = 0; i < 32; ++i) nxt[i] = fadd_ftz(rev_l[i], rev_l[i ^ off]);
+            for (int i = 0; i < 32; ++i) rev_l[i] = nxt[i];
+        }
+        if (f2u(rev_l[0]) != f2u(ref[row])) ++diff_bad_wfold;
+
+        // Neg 3: naive scalar-per-warp KS=4 (256 KiB scratch: reduces 32 lanes inside each w BEFORE w=0..3 fold!)
+        float ks_scalar[4];
+        for (int wi = 0; wi < 4; ++wi) {
+            float l[32];
+            for (int i = 0; i < 32; ++i) l[i] = wp[wi][i];
+            for (int off = 16; off > 0; off >>= 1) {
+                float nxt[32];
+                for (int i = 0; i < 32; ++i) nxt[i] = fadd_ftz(l[i], l[i ^ off]);
+                for (int i = 0; i < 32; ++i) l[i] = nxt[i];
+            }
+            ks_scalar[wi] = l[0];
+        }
+        const float y_naive_ks4 =
+            fadd_ftz(fadd_ftz(fadd_ftz(ks_scalar[0], ks_scalar[1]), ks_scalar[2]), ks_scalar[3]);
+        if (f2u(y_naive_ks4) != f2u(ref[row])) ++diff_naive_ks4;
+    }
+
+    std::printf("  negative controls (out of %d rows): m16n8k32_diff=%d bad_wfold_diff=%d naive_scalar_ks4_diff=%d\n",
+                n_out, diff_k32, diff_bad_wfold, diff_naive_ks4);
+    check(diff_k32 > 0, "NEG1: m16n8k32 must diverge from exact-8 stock");
+    check(diff_bad_wfold > 0, "NEG2: wrong warp-fold order must diverge from stock");
+    check(diff_naive_ks4 > 0, "NEG3: naive scalar-per-warp KS=4 must diverge from stock");
+}
+
+}  // namespace
+
+int main() {
+    test_contract_and_eligibility();
+    verify_layout_bijections<16, 2>();
+    verify_layout_bijections<8, 2>();
+    verify_layout_bijections<16, 1>();
+    verify_layout_bijections<8, 1>();
+    test_funnelshift_byte_equivalence();
+    test_k512_stage_bijection();
+    test_ptx_warp_0ulp_parity();
+    test_adversarial_ieee754();
+    test_negative_controls();
+
+    if (g_fail != 0) {
+        std::fprintf(stderr, "q8_tc_exact_v2_test FAILED (%d failures)\n", g_fail);
+        return 1;
+    }
+    std::printf("q8_tc_exact_v2_test PASS (0 failures, 0-ULP verified across all 4 (BM,TW) kernels)\n");
+    return 0;
+}

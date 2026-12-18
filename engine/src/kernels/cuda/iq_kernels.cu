@@ -10460,3 +10460,8 @@ bool gemm_iq_f16_grouped(int, const void*, size_t, int, int, const void*, int, c
 }
 }  // namespace strata::kernels
 #endif
+
+#if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
+#include "../../backends/cuda/prepared_moe.hpp"
+#include "../../backends/cuda/routed_launch.cuh"
+#endif

@@ -20,6 +20,7 @@
 // Requires the default native decode configuration (native projections, fused GR, fused GDN, fast attention and
 // selection, native indexer) and a profile-filled VRAM expert tier with its residency table on the device.
 #pragma once
+#include "strata/execution/runtime_policy.hpp"
 
 #include "strata/core/green_ctx.hpp"
 #include <array>
@@ -47,6 +48,8 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+namespace strata::cuda_provider { struct WindowPlan; class DeviceProviders; class Provider; }
 
 namespace strata::core {
 
@@ -104,8 +107,13 @@ struct VerifyHits {
 };
 
 class Verifier {
+    [[maybe_unused]] const operations::SelectorOp selector_op_{};
 public:
+#if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
+    void bind_providers(const cuda_provider::DeviceProviders& providers) { providers_ = &providers; }
+#endif
     Verifier() = default;
+    explicit Verifier(const execution::RuntimePolicy& policy):selector_op_(policy.selector){}
     ~Verifier();
     Verifier(const Verifier&) = delete;
     Verifier& operator=(const Verifier&) = delete;
@@ -793,7 +801,14 @@ private:
     bool copy_used_ = false;
     bool capture_commit(std::string& err);
     bool capture_commit_tree(std::string& err);
+#if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
+    const cuda_provider::DeviceProviders* providers_ = nullptr;
+    const cuda_provider::Provider* provider_ = nullptr;
+    bool prepare_window(int T, bool indexed, bool tree, cuda_provider::WindowPlan& plan, std::string& err);
+    bool record_window(int T, cudaStream_t cs, std::string& err, cuda_provider::WindowPlan& plan);
+#else
     bool record_window(int T, cudaStream_t cs, std::string& err);
+#endif
     // #649: STRATA_VERIFY_TRACE=1 - a host event ring (trace_ev) and GPU breadcrumbs: the profiler's stamp points,
     // per layer and token group, written to mapped memory (null when the trace is off)
     void trace_ev(const char* what, int64_t step, int64_t layer, int64_t aux) const;
