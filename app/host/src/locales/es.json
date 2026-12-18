@@ -3712,5 +3712,7 @@
   "s9235": "Ayudantes a la vez",
   "s9236": "Cuántos ayudantes pueden trabajar a la vez en una conversación. Lo automático deja que los espacios de petición del motor decidan; un número más bajo hace esperar a los ayudantes extras.",
   "s9237": "Modelo predeterminado de ayudantes",
-  "s9238": "El modelo en el que empieza un ayudante cuando no se nombra ninguno. Lo automático mantiene el modelo de la conversación actual."
+  "s9238": "El modelo en el que empieza un ayudante cuando no se nombra ninguno. Lo automático mantiene el modelo de la conversación actual.",
+  "s9239": "Ayudantes",
+  "s9240": "No hay ayudantes en ejecución."
 }

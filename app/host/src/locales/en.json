@@ -3712,5 +3712,7 @@
   "s9235": "Helpers at once",
   "s9236": "How many helpers may work at the same time in one chat. Automatic lets the engine’s request slots decide; a lower number makes the extra helpers wait for their turn.",
   "s9237": "Default helper model",
-  "s9238": "The model a helper starts on when no model is named. Automatic keeps the model of the current chat."
+  "s9238": "The model a helper starts on when no model is named. Automatic keeps the model of the current chat.",
+  "s9239": "Helpers",
+  "s9240": "No helpers are running."
 }

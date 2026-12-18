@@ -3712,5 +3712,7 @@
   "s9235": "Helfer gleichzeitig",
   "s9236": "Wie viele Helfer in einer Unterhaltung gleichzeitig arbeiten dürfen. Automatisch entscheiden die Anfrage-Slots der Engine; eine niedrigere Zahl lässt zusätzliche Helfer warten.",
   "s9237": "Standard-Helper-Modell",
-  "s9238": "Das Modell, auf dem ein Helper startet, wenn kein Modell genannt wird. Automatisch bleibt das Modell der aktuellen Unterhaltung."
+  "s9238": "Das Modell, auf dem ein Helper startet, wenn kein Modell genannt wird. Automatisch bleibt das Modell der aktuellen Unterhaltung.",
+  "s9239": "Helper",
+  "s9240": "Es laufen keine Helper."
 }

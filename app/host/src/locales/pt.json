@@ -3712,5 +3712,7 @@
   "s9235": "Ajudantes ao mesmo tempo",
   "s9236": "Quantos ajudantes podem trabalhar ao mesmo tempo numa conversa. O automático usa os espaços de pedido do motor; um número mais baixo faz os ajudantes extras esperarem pela sua vez.",
   "s9237": "Modelo padrão dos ajudantes",
-  "s9238": "O modelo em que um ajudante começa quando nenhum modelo é nomeado. O automático mantém o modelo da conversa atual."
+  "s9238": "O modelo em que um ajudante começa quando nenhum modelo é nomeado. O automático mantém o modelo da conversa atual.",
+  "s9239": "Ajudantes",
+  "s9240": "Não há ajudantes a funcionar."
 }
