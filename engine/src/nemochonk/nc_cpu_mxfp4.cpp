@@ -1053,6 +1053,10 @@ void CpuMxfp4Pool::worker_loop(int tid) {
     }
 }
 
+static float e8p_dot_q8_1_row(const uint8_t* row_ptr, const uint8_t* e8p_tbl,
+                              const strata::quant::sk::BlockQ8_1_G64* x_q8, int K) noexcept;
+static float mxfp4_blk_dot_f32(const uint8_t* row_ptr, const uint8_t* scale_row, const float* x, int K) noexcept;
+
 void CpuMxfp4Pool::run_single_range(int tid) {
     const int p = phase_.load(std::memory_order_relaxed);
     const int n_groups = cur_n_groups_;
@@ -1301,19 +1305,174 @@ void CpuMxfp4Pool::run_single_range(int tid) {
     } else if (p == 4) {
         float* my_out = tls_out_.data() + static_cast<size_t>(tid) * static_cast<size_t>(cur_n_tokens_) * H;
         std::fill_n(my_out, static_cast<size_t>(cur_n_tokens_) * H, 0.0f);
+        const size_t q8_per_H = static_cast<size_t>(H >> 6);
+        const size_t q8_per_I = static_cast<size_t>(I >> 6);
+        thread_local std::vector<float> inter_buf;
+        thread_local std::vector<float> inter_fwht;
+        thread_local std::vector<strata::quant::sk::BlockQ8_1_G64> lat_q8_contig;
+        thread_local std::vector<strata::quant::sk::BlockQ8_1_G64> inter_q8;
+        thread_local std::vector<float> w2_out_buf;
+        if (inter_buf.size() < static_cast<size_t>(8) * static_cast<size_t>(I)) inter_buf.resize(static_cast<size_t>(8) * static_cast<size_t>(I));
+        if (inter_fwht.size() < static_cast<size_t>(I)) inter_fwht.resize(static_cast<size_t>(I));
+        if (lat_q8_contig.size() < static_cast<size_t>(8) * q8_per_H) lat_q8_contig.resize(static_cast<size_t>(8) * q8_per_H);
+        if (inter_q8.size() < static_cast<size_t>(8) * q8_per_I) inter_q8.resize(static_cast<size_t>(8) * q8_per_I);
+        if (w2_out_buf.size() < static_cast<size_t>(8) * static_cast<size_t>(H)) w2_out_buf.resize(static_cast<size_t>(8) * static_cast<size_t>(H));
+        const bool avx2 = nc_cpu_has_avx2();
         while (true) {
             int g_i = next_work_.fetch_add(1, std::memory_order_relaxed);
             if (g_i >= n_groups) break;
             const auto& grp = cur_groups_[g_i];
-            for (int m = 0; m < grp.count; ++m) {
+            const int cnt = grp.count;
+            if (cnt <= 0) continue;
+
+            const uint8_t gu_code = grp.strata_gu_code;
+            const uint8_t dn_code = grp.strata_dn_code;
+            const uint8_t* w1_ptr = grp.w1_packed;
+            const uint8_t* w2_ptr = grp.w2_packed;
+            const uint8_t* e8p_tbl = grp.strata_e8p_table;
+
+            float* w1_out_ptrs[8];
+            const float* w1_f32_ptrs[8];
+            const strata::quant::sk::BlockQ8_1_G64* w1_q8_ptrs[8];
+            for (int m = 0; m < cnt; ++m) {
                 const int tok = grp.token_idx[m];
-                nc_strata_cpu_expert_f32(
-                    grp.w1_packed, grp.strata_gu_code,
-                    grp.w2_packed, grp.strata_dn_code,
-                    grp.strata_e8p_table,
-                    cur_latent_all_ + static_cast<size_t>(tok) * H,
-                    my_out + static_cast<size_t>(tok) * H,
-                    grp.weight[m], H, I, cur_clamp_);
+                w1_out_ptrs[m] = inter_buf.data() + static_cast<size_t>(m) * static_cast<size_t>(I);
+                w1_f32_ptrs[m] = cur_latent_all_ + static_cast<size_t>(tok) * static_cast<size_t>(H);
+                w1_q8_ptrs[m]  = sk_x_q8_.data() + static_cast<size_t>(tok) * q8_per_H;
+            }
+
+            if (gu_code == 9) {
+                const uint8_t* w1_sc = w1_ptr + static_cast<size_t>(I) * static_cast<size_t>(H >> 1);
+#if defined(NC_HAVE_AVX2_TU)
+                if (avx2) {
+                    nc_strata_mxfp4_gemm_f32_avx2_impl(w1_ptr, w1_sc, w1_f32_ptrs, cnt, w1_out_ptrs, I, H);
+                } else
+#endif
+                {
+                    for (int m = 0; m < cnt; ++m) {
+                        for (int r = 0; r < I; ++r) {
+                            w1_out_ptrs[m][r] = mxfp4_blk_dot_f32(w1_ptr + static_cast<size_t>(r) * static_cast<size_t>(H >> 1),
+                                                                  w1_sc + static_cast<size_t>(r) * static_cast<size_t>(H >> 5),
+                                                                  w1_f32_ptrs[m], H);
+                        }
+                    }
+                }
+            } else if (gu_code == 3) {
+                if (cnt == 1) {
+                    const size_t w1_rb = static_cast<size_t>(H >> 8) * 102u;
+                    for (int r = 0; r < I; ++r) {
+                        inter_buf[r] = strata::quant::sk::dot_sk_q8_1_row(
+                            w1_ptr + static_cast<size_t>(r) * w1_rb,
+                            strata::quant::sk::SkCode::S3_K, w1_q8_ptrs[0], static_cast<size_t>(H));
+                    }
+                } else {
+                    for (int m = 0; m < cnt; ++m) {
+                        std::memcpy(lat_q8_contig.data() + static_cast<size_t>(m) * q8_per_H,
+                                    w1_q8_ptrs[m], q8_per_H * sizeof(strata::quant::sk::BlockQ8_1_G64));
+                    }
+                    strata::quant::sk::gemm_sk_q8_1(w1_ptr, strata::quant::sk::SkCode::S3_K,
+                                                    lat_q8_contig.data(), inter_buf.data(), (size_t)I, (size_t)H, (size_t)cnt);
+                }
+            } else {
+                if (cnt == 1) {
+                    const size_t w1_rb = static_cast<size_t>(H >> 8) * 70u;
+                    for (int r = 0; r < I; ++r) {
+                        inter_buf[r] = e8p_dot_q8_1_row(w1_ptr + static_cast<size_t>(r) * w1_rb, e8p_tbl, w1_q8_ptrs[0], H);
+                    }
+                } else
+#if defined(NC_HAVE_AVX2_TU)
+                if (avx2) {
+                    nc_strata_e8p_gemm_q8_1_avx2_impl(w1_ptr, e8p_tbl, w1_q8_ptrs, cnt, w1_out_ptrs, I, H);
+                } else
+#endif
+                {
+                    const size_t w1_rb = static_cast<size_t>(H >> 8) * 70u;
+                    for (int m = 0; m < cnt; ++m) {
+                        for (int r = 0; r < I; ++r) {
+                            w1_out_ptrs[m][r] = e8p_dot_q8_1_row(w1_ptr + static_cast<size_t>(r) * w1_rb, e8p_tbl, w1_q8_ptrs[m], H);
+                        }
+                    }
+                }
+            }
+
+            const float* w2_f32_ptrs[8];
+            const strata::quant::sk::BlockQ8_1_G64* w2_q8_ptrs[8];
+            float* w2_out_ptrs[8];
+            for (int m = 0; m < cnt; ++m) {
+                float* ib = w1_out_ptrs[m];
+                for (int r = 0; r < I; ++r) {
+                    float v = ib[r];
+                    if (v < 0.0f) v = 0.0f;
+                    if (cur_clamp_ > 0.0f && v > cur_clamp_) v = cur_clamp_;
+                    ib[r] = v * v;
+                }
+                if (dn_code != 9) {
+                    std::memcpy(inter_fwht.data(), ib, static_cast<size_t>(I) * sizeof(float));
+                    nc_strata_fwht128_f32(inter_fwht.data(), I);
+                    auto* q8_dst = inter_q8.data() + static_cast<size_t>(m) * q8_per_I;
+                    strata::quant::sk::quantize_q8_1_g64(inter_fwht.data(), q8_dst, static_cast<size_t>(I));
+                    w2_q8_ptrs[m] = q8_dst;
+                } else {
+                    w2_f32_ptrs[m] = ib;
+                }
+                w2_out_ptrs[m] = w2_out_buf.data() + static_cast<size_t>(m) * static_cast<size_t>(H);
+            }
+
+            if (dn_code == 9) {
+                const uint8_t* w2_sc = w2_ptr + static_cast<size_t>(H) * static_cast<size_t>(I >> 1);
+#if defined(NC_HAVE_AVX2_TU)
+                if (avx2) {
+                    nc_strata_mxfp4_gemm_f32_avx2_impl(w2_ptr, w2_sc, w2_f32_ptrs, cnt, w2_out_ptrs, H, I);
+                } else
+#endif
+                {
+                    for (int m = 0; m < cnt; ++m) {
+                        for (int r = 0; r < H; ++r) {
+                            w2_out_ptrs[m][r] = mxfp4_blk_dot_f32(w2_ptr + static_cast<size_t>(r) * static_cast<size_t>(I >> 1),
+                                                                  w2_sc + static_cast<size_t>(r) * static_cast<size_t>(I >> 5),
+                                                                  w2_f32_ptrs[m], I);
+                        }
+                    }
+                }
+            } else if (dn_code == 3) {
+                if (cnt == 1) {
+                    const size_t w2_rb = static_cast<size_t>(I >> 8) * 102u;
+                    for (int r = 0; r < H; ++r) {
+                        w2_out_buf[r] = strata::quant::sk::dot_sk_q8_1_row(
+                            w2_ptr + static_cast<size_t>(r) * w2_rb,
+                            strata::quant::sk::SkCode::S3_K, w2_q8_ptrs[0], static_cast<size_t>(I));
+                    }
+                } else {
+                    strata::quant::sk::gemm_sk_q8_1(w2_ptr, strata::quant::sk::SkCode::S3_K,
+                                                    inter_q8.data(), w2_out_buf.data(), (size_t)H, (size_t)I, (size_t)cnt);
+                }
+            } else {
+                if (cnt == 1) {
+                    const size_t w2_rb = static_cast<size_t>(I >> 8) * 70u;
+                    for (int r = 0; r < H; ++r) {
+                        w2_out_buf[r] = e8p_dot_q8_1_row(w2_ptr + static_cast<size_t>(r) * w2_rb, e8p_tbl, w2_q8_ptrs[0], I);
+                    }
+                } else
+#if defined(NC_HAVE_AVX2_TU)
+                if (avx2) {
+                    nc_strata_e8p_gemm_q8_1_avx2_impl(w2_ptr, e8p_tbl, w2_q8_ptrs, cnt, w2_out_ptrs, H, I);
+                } else
+#endif
+                {
+                    const size_t w2_rb = static_cast<size_t>(I >> 8) * 70u;
+                    for (int m = 0; m < cnt; ++m) {
+                        for (int r = 0; r < H; ++r) {
+                            w2_out_ptrs[m][r] = e8p_dot_q8_1_row(w2_ptr + static_cast<size_t>(r) * w2_rb, e8p_tbl, w2_q8_ptrs[m], I);
+                        }
+                    }
+                }
+            }
+
+            for (int m = 0; m < cnt; ++m) {
+                const float wt = grp.weight[m];
+                float* dst = my_out + static_cast<size_t>(grp.token_idx[m]) * static_cast<size_t>(H);
+                const float* src = w2_out_ptrs[m];
+                for (int r = 0; r < H; ++r) dst[r] += src[r] * wt;
             }
         }
     }
@@ -1333,6 +1492,18 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
     cur_clamp_ = clamp_scale;
 
     if (groups[0].fmt == ExpertFmt::STRATA_MIXED) {
+        const size_t q8_per_H = static_cast<size_t>(latent_dim >> 6);
+        sk_x_q8_.resize(static_cast<size_t>(n_tokens) * q8_per_H);
+        strata_lat_fwht_.resize(static_cast<size_t>(latent_dim));
+        for (int t = 0; t < n_tokens; ++t) {
+            std::memcpy(strata_lat_fwht_.data(),
+                        latent_in_all + static_cast<size_t>(t) * static_cast<size_t>(latent_dim),
+                        static_cast<size_t>(latent_dim) * sizeof(float));
+            nc_strata_fwht128_f32(strata_lat_fwht_.data(), latent_dim);
+            strata::quant::sk::quantize_q8_1_g64(strata_lat_fwht_.data(),
+                                                 sk_x_q8_.data() + static_cast<size_t>(t) * q8_per_H,
+                                                 static_cast<size_t>(latent_dim));
+        }
         const size_t need_tls = static_cast<size_t>(num_threads_) * static_cast<size_t>(n_tokens) * static_cast<size_t>(latent_dim);
         if (tls_out_.size() < need_tls) tls_out_.resize(need_tls);
         auto run_phase_mixed = [&](int ph) {

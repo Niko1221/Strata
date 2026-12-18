@@ -4998,4 +4998,207 @@ void nc_strata_moe_w2_batched(const NcBlockQ8_1_G64* inter_q8,
         d_weights, latent_accum, n_tasks, latent_dim, inter_dim);
 }
 
+__device__ __forceinline__ void d_strata_dot_row_grouped(const uint8_t* mat_base, int row, int nrows,
+                                                         uint8_t code_id,
+                                                         const NcBlockQ8_1_G64* const* x_q8_ptrs,
+                                                         const __nv_bfloat16* const* x_bf16_ptrs,
+                                                         int cnt, int ncols, int lane, float out[8]) {
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) out[m] = 0.0f;
+    if (code_id == 9) {
+        const int n_blk = ncols >> 5;
+        const uint8_t* row_ptr   = mat_base + (size_t)row * (size_t)(ncols >> 1);
+        const uint8_t* scale_row = mat_base + (size_t)nrows * (size_t)(ncols >> 1) + (size_t)row * (size_t)n_blk;
+        for (int b = lane; b < n_blk; b += 32) {
+            const uint8_t e8 = scale_row[b];
+            const float sc = (e8 == 0 || e8 == 255) ? 0.0f : (__uint_as_float((uint32_t)e8 << 23) * 0.5f);
+            const uint8_t* bp = row_ptr + (size_t)b * 16u;
+            const size_t xoff = (size_t)b * 32u;
+            for (int m = 0; m < cnt; ++m) {
+                const __nv_bfloat16* xb = x_bf16_ptrs[m] + xoff;
+                float sub = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    uint8_t byte = bp[j];
+                    sub = fmaf(d_e2m1_2x_reg(byte & 0x0Fu), nc_bf16_to_f32_dev(xb[2 * j]), sub);
+                    sub = fmaf(d_e2m1_2x_reg(byte >> 4),    nc_bf16_to_f32_dev(xb[2 * j + 1]), sub);
+                }
+                out[m] = fmaf(sc, sub, out[m]);
+            }
+        }
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            if (m < cnt) out[m] = warp_reduce_sum(out[m]);
+        }
+        return;
+    }
+    const int g = lane >> 3;
+    const int in_g = (lane & 7) << 3;
+    const int n_sb = ncols >> 8;
+    const int sb_bytes = (code_id == 3) ? 102 : 70;
+    const uint8_t* row_ptr = mat_base + (size_t)row * (size_t)n_sb * (size_t)sb_bytes;
+    for (int s = 0; s < n_sb; ++s) {
+        const uint8_t* blk = row_ptr + (size_t)s * sb_bytes;
+        __half D_h;
+        memcpy(&D_h, blk, 2);
+        const float eff = __half2float(D_h) * ((float)blk[2 + g] * (1.0f / 255.0f));
+        const uint8_t* pl = blk + 6;
+        int w4_0 = 0, w4_1 = 0;
+        if (code_id == 7) {
+            uint16_t u16;
+            memcpy(&u16, pl + (g * 8 + (in_g >> 3)) * 2, 2);
+            const int idx = (u16 & 0xFFu) * 8;
+            const uint32_t sgn = u16 >> 8;
+            int8_t w8[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                int q = (int)c_e8p_table[idx + j];
+                w8[j] = (int8_t)(((sgn >> j) & 1u) ? -q : q);
+            }
+            memcpy(&w4_0, w8, 4);
+            memcpy(&w4_1, w8 + 4, 4);
+        } else {
+            const int bo = g * 16 + (in_g >> 2);
+            uint8_t b0 = pl[bo + 0], b1 = pl[bo + 1];
+            uint8_t hb = pl[64 + g * 8 + (in_g >> 3)];
+            w4_0 = (int)((b0 & 3)        | (((hb >> 0) & 1) << 2))
+                 | ((int)(((b0 >> 2) & 3) | (((hb >> 1) & 1) << 2)) << 8)
+                 | ((int)(((b0 >> 4) & 3) | (((hb >> 2) & 1) << 2)) << 16)
+                 | ((int)((b0 >> 6)       | (((hb >> 3) & 1) << 2)) << 24);
+            w4_1 = (int)((b1 & 3)        | (((hb >> 4) & 1) << 2))
+                 | ((int)(((b1 >> 2) & 3) | (((hb >> 5) & 1) << 2)) << 8)
+                 | ((int)(((b1 >> 4) & 3) | (((hb >> 6) & 1) << 2)) << 16)
+                 | ((int)((b1 >> 6)       | (((hb >> 7) & 1) << 2)) << 24);
+        }
+        const int g_idx = s * 4 + g;
+        for (int m = 0; m < cnt; ++m) {
+            const NcBlockQ8_1_G64& xb = x_q8_ptrs[m][g_idx];
+            int x4_0, x4_1;
+            memcpy(&x4_0, xb.qs + in_g + 0, 4);
+            memcpy(&x4_1, xb.qs + in_g + 4, 4);
+            int isum = STRATA_DP4A(w4_0, x4_0, 0);
+            isum     = STRATA_DP4A(w4_1, x4_1, isum);
+            isum += __shfl_xor_sync(0xFFFFFFFFu, isum, 4);
+            isum += __shfl_xor_sync(0xFFFFFFFFu, isum, 2);
+            isum += __shfl_xor_sync(0xFFFFFFFFu, isum, 1);
+            if ((lane & 7) == 0) {
+                if (code_id == 7) out[m] += eff * xb.d * (float)isum;
+                else              out[m] += eff * (xb.d * (float)isum - 3.5f * xb.s);
+            }
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        if (m < cnt) {
+            out[m] += __shfl_xor_sync(0xFFFFFFFFu, out[m], 8);
+            out[m] += __shfl_xor_sync(0xFFFFFFFFu, out[m], 16);
+        }
+    }
+}
+
+__global__ void k_strata_moe_w1_grouped(const NcBlockQ8_1_G64* __restrict__ lat_q8,
+                                        const __nv_bfloat16* __restrict__ lat_bf16,
+                                        const GpuExpertGroup* __restrict__ d_groups,
+                                        const int32_t* __restrict__ d_group_tok_ids,
+                                        __nv_bfloat16* __restrict__ inter_out,
+                                        int n_groups, int latent_dim, int inter_dim,
+                                        float clamp_scale) {
+    const int gi   = blockIdx.y;
+    const int row  = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (gi >= n_groups || row >= inter_dim) return;
+
+    const GpuExpertGroup grp = d_groups[gi];
+    if (!grp.w1_packed || grp.count <= 0) return;
+    const int cnt = min(grp.count, 8);
+    const NcBlockQ8_1_G64* x_q8_ptrs[8];
+    const __nv_bfloat16* x_bf16_ptrs[8];
+    const int q8_stride = latent_dim >> 6;
+    for (int m = 0; m < cnt; ++m) {
+        const int tok = d_group_tok_ids[grp.tok_offset + m];
+        x_q8_ptrs[m]   = lat_q8 + (int64_t)tok * q8_stride;
+        x_bf16_ptrs[m] = lat_bf16 + (int64_t)tok * latent_dim;
+    }
+    float res[8];
+    d_strata_dot_row_grouped(grp.w1_packed, row, inter_dim, grp.strata_gu_code,
+                             x_q8_ptrs, x_bf16_ptrs, cnt, latent_dim, lane, res);
+    if (lane == 0) {
+        for (int m = 0; m < cnt; ++m) {
+            float v = res[m];
+            if (v < 0.0f) v = 0.0f;
+            if (clamp_scale > 0.0f && v > clamp_scale) v = clamp_scale;
+            inter_out[(int64_t)(grp.tok_offset + m) * inter_dim + row] = nc_f32_to_bf16_dev(v * v);
+        }
+    }
+}
+
+__global__ void k_strata_moe_w2_grouped(const NcBlockQ8_1_G64* __restrict__ inter_q8,
+                                        const __nv_bfloat16* __restrict__ inter_bf16,
+                                        const GpuExpertGroup* __restrict__ d_groups,
+                                        const int32_t* __restrict__ d_group_tok_ids,
+                                        const float* __restrict__ d_group_wts,
+                                        float* __restrict__ latent_accum,
+                                        int n_groups, int latent_dim, int inter_dim) {
+    const int gi   = blockIdx.y;
+    const int row  = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (gi >= n_groups || row >= latent_dim) return;
+
+    const GpuExpertGroup grp = d_groups[gi];
+    if (!grp.w2_packed || grp.count <= 0) return;
+    const int cnt = min(grp.count, 8);
+    const NcBlockQ8_1_G64* x_q8_ptrs[8];
+    const __nv_bfloat16* x_bf16_ptrs[8];
+    const int q8_stride = inter_dim >> 6;
+    for (int m = 0; m < cnt; ++m) {
+        const int task = grp.tok_offset + m;
+        x_q8_ptrs[m]   = inter_q8 + (int64_t)task * q8_stride;
+        x_bf16_ptrs[m] = inter_bf16 + (int64_t)task * inter_dim;
+    }
+    float res[8];
+    d_strata_dot_row_grouped(grp.w2_packed, row, latent_dim, grp.strata_dn_code,
+                             x_q8_ptrs, x_bf16_ptrs, cnt, inter_dim, lane, res);
+    if (lane == 0) {
+        for (int m = 0; m < cnt; ++m) {
+            const int task = grp.tok_offset + m;
+            const int tok = d_group_tok_ids[task];
+            atomicAdd(&latent_accum[(int64_t)tok * latent_dim + row], res[m] * d_group_wts[task]);
+        }
+    }
+}
+
+void nc_strata_moe_w1_grouped(const NcBlockQ8_1_G64* lat_q8,
+                              const __nv_bfloat16* lat_bf16,
+                              const GpuExpertGroup* d_groups,
+                              const int32_t* d_group_tok_ids,
+                              __nv_bfloat16* inter_out,
+                              NcBlockQ8_1_G64* inter_q8_out,
+                              int n_groups, int total_tasks,
+                              int latent_dim, int inter_dim,
+                              float clamp_scale, cudaStream_t stream) {
+    if (n_groups <= 0 || total_tasks <= 0) return;
+    dim3 g1((inter_dim + 3) / 4, n_groups);
+    k_strata_moe_w1_grouped<<<g1, 128, 0, stream>>>(
+        lat_q8, lat_bf16, d_groups, d_group_tok_ids,
+        inter_out, n_groups, latent_dim, inter_dim, clamp_scale);
+    if (inter_q8_out) {
+        nc_fwht128_bf16_to_q8_1_gpu(inter_out, inter_q8_out, total_tasks, inter_dim, stream);
+    }
+}
+
+void nc_strata_moe_w2_grouped(const NcBlockQ8_1_G64* inter_q8,
+                              const __nv_bfloat16* inter_bf16,
+                              const GpuExpertGroup* d_groups,
+                              const int32_t* d_group_tok_ids,
+                              const float* d_group_wts,
+                              float* latent_accum,
+                              int n_groups, int latent_dim, int inter_dim,
+                              cudaStream_t stream) {
+    if (n_groups <= 0) return;
+    dim3 g2((latent_dim + 3) / 4, n_groups);
+    k_strata_moe_w2_grouped<<<g2, 128, 0, stream>>>(
+        inter_q8, inter_bf16, d_groups, d_group_tok_ids,
+        d_group_wts, latent_accum, n_groups, latent_dim, inter_dim);
+}
+
 }  // namespace strata::nemochonk

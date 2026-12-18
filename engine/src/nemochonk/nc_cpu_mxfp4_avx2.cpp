@@ -503,4 +503,109 @@ void nc_f32_to_bf16_avx2_impl(const float* src, uint16_t* dst, size_t n) noexcep
     }
 }
 
+void nc_strata_e8p_gemm_q8_1_avx2_impl(const uint8_t* w_base, const uint8_t* e8p_tbl,
+                                      const strata::quant::sk::BlockQ8_1_G64* const* x_ptrs,
+                                      int cnt, float* const* out_ptrs, int nrows, int ncols) noexcept {
+    const int n_sb = ncols >> 8;
+    const size_t row_bytes = (size_t)n_sb * 70u;
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    for (int r = 0; r < nrows; ++r) {
+        const uint8_t* row_ptr = w_base + (size_t)r * row_bytes;
+        float acc[8] = {};
+        for (int s = 0; s < n_sb; ++s) {
+            const uint8_t* blk = row_ptr + (size_t)s * 70u;
+            uint16_t d_u16;
+            std::memcpy(&d_u16, blk, 2);
+            const float D = nc_dq::fp16_to_f32(d_u16);
+            const uint8_t* u = blk + 2;
+            const uint8_t* pl = blk + 6;
+            for (int g = 0; g < 4; ++g) {
+                const float eff = D * ((float)u[g] * (1.0f / 255.0f));
+                alignas(32) int8_t w64[64];
+                for (int l = 0; l < 8; ++l) {
+                    uint16_t u16;
+                    std::memcpy(&u16, pl + (g * 8 + l) * 2, 2);
+                    const uint8_t* cb = e8p_tbl + (size_t)(u16 & 0xFFu) * 8u;
+                    const uint32_t sgn = u16 >> 8;
+                    for (int j = 0; j < 8; ++j) {
+                        int q = (int)cb[j];
+                        w64[l * 8 + j] = (int8_t)(((sgn >> j) & 1u) ? -q : q);
+                    }
+                }
+                const __m256i w0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(w64));
+                const __m256i w1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(w64 + 32));
+                const __m256i aw0 = _mm256_abs_epi8(w0);
+                const __m256i aw1 = _mm256_abs_epi8(w1);
+                const int g_idx = s * 4 + g;
+                for (int m = 0; m < cnt; ++m) {
+                    const auto& xb = x_ptrs[m][g_idx];
+                    const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb.qs));
+                    const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb.qs + 32));
+                    const __m256i p0 = _mm256_maddubs_epi16(aw0, _mm256_sign_epi8(x0, w0));
+                    const __m256i p1 = _mm256_maddubs_epi16(aw1, _mm256_sign_epi8(x1, w1));
+                    const __m256i sum32 = _mm256_madd_epi16(_mm256_add_epi16(p0, p1), ones16);
+                    const __m128i lo = _mm256_castsi256_si128(sum32);
+                    const __m128i hi = _mm256_extracti128_si256(sum32, 1);
+                    __m128i s4 = _mm_add_epi32(lo, hi);
+                    s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, 0x4E));
+                    s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, 0xB1));
+                    const int isum = _mm_cvtsi128_si32(s4);
+                    acc[m] += eff * xb.d * (float)isum;
+                }
+            }
+        }
+        for (int m = 0; m < cnt; ++m) out_ptrs[m][r] = acc[m];
+    }
+}
+
+void nc_strata_mxfp4_gemm_f32_avx2_impl(const uint8_t* w_base, const uint8_t* sc_base,
+                                        const float* const* x_ptrs, int cnt,
+                                        float* const* out_ptrs, int nrows, int ncols) noexcept {
+    static constexpr float kE2M1[16] = {
+        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+       -0.0f,-0.5f,-1.0f,-1.5f,-2.0f,-3.0f,-4.0f,-6.0f
+    };
+    const int n_blk = ncols >> 5;
+    const size_t row_bytes = (size_t)(ncols >> 1);
+    for (int r = 0; r < nrows; ++r) {
+        const uint8_t* row_ptr = w_base + (size_t)r * row_bytes;
+        const uint8_t* scale_row = sc_base + (size_t)r * (size_t)n_blk;
+        __m256 acc[8];
+        for (int m = 0; m < cnt; ++m) acc[m] = _mm256_setzero_ps();
+        for (int b = 0; b < n_blk; ++b) {
+            const uint8_t e8 = scale_row[b];
+            uint32_t bits = (uint32_t)e8 << 23;
+            float sc = 0.0f;
+            if (e8 != 0 && e8 != 255) std::memcpy(&sc, &bits, 4);
+            const uint8_t* bp = row_ptr + (size_t)b * 16u;
+            alignas(32) float wf[32];
+            for (int j = 0; j < 16; ++j) {
+                uint8_t byte = bp[j];
+                wf[2 * j]     = kE2M1[byte & 0x0Fu] * sc;
+                wf[2 * j + 1] = kE2M1[byte >> 4]    * sc;
+            }
+            const __m256 w0 = _mm256_load_ps(wf + 0);
+            const __m256 w1 = _mm256_load_ps(wf + 8);
+            const __m256 w2 = _mm256_load_ps(wf + 16);
+            const __m256 w3 = _mm256_load_ps(wf + 24);
+            const size_t xoff = (size_t)b * 32u;
+            for (int m = 0; m < cnt; ++m) {
+                const float* xb = x_ptrs[m] + xoff;
+                acc[m] = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xb + 0),  acc[m]);
+                acc[m] = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xb + 8),  acc[m]);
+                acc[m] = _mm256_fmadd_ps(w2, _mm256_loadu_ps(xb + 16), acc[m]);
+                acc[m] = _mm256_fmadd_ps(w3, _mm256_loadu_ps(xb + 24), acc[m]);
+            }
+        }
+        for (int m = 0; m < cnt; ++m) {
+            const __m128 lo = _mm256_castps256_ps128(acc[m]);
+            const __m128 hi = _mm256_extractf128_ps(acc[m], 1);
+            __m128 s = _mm_add_ps(lo, hi);
+            s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+            s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 0x55));
+            out_ptrs[m][r] = _mm_cvtss_f32(s);
+        }
+    }
+}
+
 }  // namespace strata::nemochonk

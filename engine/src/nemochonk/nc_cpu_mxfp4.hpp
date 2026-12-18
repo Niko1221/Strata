@@ -130,6 +130,7 @@ private:
     bool has_kq_groups_ = false;
     int  cur_total_group_toks_ = 0;
     std::vector<strata::quant::sk::BlockQ8_1_G64> sk_x_q8_;
+    std::vector<float> strata_lat_fwht_;
     std::vector<NcCpuActQ8_1> kq_x_q8_;
     std::vector<NcCpuActQ8_1> kq_inter_q8_;
     std::vector<int> grp_inter_off_;
@@ -181,6 +182,12 @@ void nc_q3k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* cons
 void nc_q8_0_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
                                      int cnt, int K, float* out_m) noexcept;
 void nc_f32_to_bf16_avx2_impl(const float* src, uint16_t* dst, size_t n) noexcept;
+void nc_strata_e8p_gemm_q8_1_avx2_impl(const uint8_t* w_base, const uint8_t* e8p_tbl,
+                                      const strata::quant::sk::BlockQ8_1_G64* const* x_ptrs,
+                                      int cnt, float* const* out_ptrs, int nrows, int ncols) noexcept;
+void nc_strata_mxfp4_gemm_f32_avx2_impl(const uint8_t* w_base, const uint8_t* sc_base,
+                                        const float* const* x_ptrs, int cnt,
+                                        float* const* out_ptrs, int nrows, int ncols) noexcept;
 #endif
 
 // Strata v3.1 CPU helpers: FWHT-128, S6_K embedding dequant, mixed S2_E8P / S3_K / MXFP4 expert

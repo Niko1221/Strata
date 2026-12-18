@@ -287,6 +287,8 @@ struct GpuExpertGroup {
     const uint8_t* w2_scale;
     int32_t tok_offset;
     int32_t count;        // 1..8 tokens in this group
+    uint8_t strata_gu_code = 0;
+    uint8_t strata_dn_code = 0;
 };
 
 void nc_mxfp4_w1_act_grouped(
@@ -369,6 +371,25 @@ void nc_strata_moe_w2_batched(const NcBlockQ8_1_G64* inter_q8,
                               const float* d_weights,
                               float* latent_accum,
                               int n_tasks, int latent_dim, int inter_dim,
+                              cudaStream_t stream);
+
+void nc_strata_moe_w1_grouped(const NcBlockQ8_1_G64* lat_q8,
+                              const __nv_bfloat16* lat_bf16,
+                              const GpuExpertGroup* d_groups,
+                              const int32_t* d_group_tok_ids,
+                              __nv_bfloat16* inter_out,
+                              NcBlockQ8_1_G64* inter_q8_out,
+                              int n_groups, int total_tasks,
+                              int latent_dim, int inter_dim,
+                              float clamp_scale, cudaStream_t stream);
+
+void nc_strata_moe_w2_grouped(const NcBlockQ8_1_G64* inter_q8,
+                              const __nv_bfloat16* inter_bf16,
+                              const GpuExpertGroup* d_groups,
+                              const int32_t* d_group_tok_ids,
+                              const float* d_group_wts,
+                              float* latent_accum,
+                              int n_groups, int latent_dim, int inter_dim,
                               cudaStream_t stream);
 
 void nc_sk_gemv_gpu(const uint8_t* weights, int sk_bits,
