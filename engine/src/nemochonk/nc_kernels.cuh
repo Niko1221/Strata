@@ -8,12 +8,23 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 
 namespace strata::nemochonk {
 
-// Runtime SM capability query (cached per device): true on sm_80+ (Ampere/Ada/Hopper/Blackwell), false on sm_75 (Turing)
+// Runtime SM capability query (cached per device): BF16-TC on sm_80+, FP16-TC on sm_70+, FP32-SIMT on sm < 70 (Pascal)
 bool nc_device_has_bf16_tc(int dev_id);
+bool nc_use_fp32_prefill(int dev_id);
 int  nc_device_sm_version(int dev_id);
+
+inline void nc_check_cublas(cublasStatus_t st, const char* where) {
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        std::fprintf(stderr, "[nc] FATAL cuBLAS error %d in %s\n", (int)st, where);
+        std::fflush(stderr);
+        std::abort();
+    }
+}
 
 // Decode Q8_1 activation image geometry (16-byte aligned: int8 q[K], float d[K/32], float s[K/32])
 inline size_t nc_act_img_dsz(int K) noexcept {
@@ -146,6 +157,9 @@ void nc_dequant_to_bf16(NcQuantType qt, const uint8_t* src, __nv_bfloat16* dst,
                         int64_t total_elems, cudaStream_t stream);
 
 void nc_dequant_to_f16(NcQuantType qt, const uint8_t* src, __half* dst,
+                       int64_t total_elems, cudaStream_t stream);
+
+void nc_dequant_to_f32(NcQuantType qt, const uint8_t* src, float* dst,
                        int64_t total_elems, cudaStream_t stream);
 
 void nc_kquant_linear(cublasHandle_t handle,

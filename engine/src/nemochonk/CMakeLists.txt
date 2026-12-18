@@ -1,6 +1,6 @@
 # engine/src/nemochonk/CMakeLists.txt - Native Strata engine for Mistral 5 NemoChonk (Nano-95B & Flash-422B).
 # Zero llama.cpp / zero GGML dependencies. Reuses Strata native sk_codecs.cpp + safetensors_lite.hpp + dp4a.hpp.
-# Supports CUDA 11.8 / 12.x / 13.x across Turing (sm_75), Ampere (sm_80/86), Ada (sm_89), Hopper (sm_90), Blackwell (sm_100/120).
+# Supports CUDA 11.8 / 12.x / 13.x across Turing (sm_75), Ampere (sm_80/86), Ada (sm_89), Hopper (sm_90), Blackwell (sm_100/120), plus Pascal (sm_61) on CUDA 11.8/12.x.
 cmake_minimum_required(VERSION 3.24)
 
 # Standalone vs parent Strata engine/CMakeLists.txt detection
@@ -123,8 +123,12 @@ if(_nc_is_x86)
 endif()
 
 option(NEMOCHONK_PTXAS_VERBOSE "Pass --ptxas-options=-v to nvcc to inspect register usage and spills" OFF)
+set(_nc_cuda_extra_flags "")
+if(CMAKE_CUDA_ARCHITECTURES MATCHES "(^|;)(61)([-;]|$)")
+  list(APPEND _nc_cuda_extra_flags -Wno-deprecated-gpu-targets)
+endif()
 target_compile_options(nemochonk_core PRIVATE
-  $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math --expt-relaxed-constexpr>
+  $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math --expt-relaxed-constexpr ${_nc_cuda_extra_flags}>
   $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<BOOL:${NEMOCHONK_PTXAS_VERBOSE}>>:--ptxas-options=-v>
   $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-O3>
 )
