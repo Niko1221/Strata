@@ -170,3 +170,21 @@ endif()
 if(_nc_standalone OR STRATA_BUILD_TESTS)
   add_test(NAME nc_unit_test COMMAND nc_unit_test)
 endif()
+
+# ---- ncx: .strata v3.1 pack runtime (nc-cuda lane): PR kernels + codec-aware routed experts ----
+enable_language(C)
+set(_ncx_zd "${_engine_root}/third_party/zstd-dec")
+add_library(ncx_zstd STATIC
+  ${_ncx_zd}/common/debug.c ${_ncx_zd}/common/entropy_common.c ${_ncx_zd}/common/error_private.c
+  ${_ncx_zd}/common/fse_decompress.c ${_ncx_zd}/common/xxhash.c ${_ncx_zd}/common/zstd_common.c
+  ${_ncx_zd}/decompress/huf_decompress.c ${_ncx_zd}/decompress/zstd_ddict.c
+  ${_ncx_zd}/decompress/zstd_decompress.c ${_ncx_zd}/decompress/zstd_decompress_block.c)
+target_include_directories(ncx_zstd PUBLIC ${_ncx_zd} ${_ncx_zd}/common ${_ncx_zd}/decompress)
+target_compile_definitions(ncx_zstd PRIVATE ZSTD_DISABLE_ASM=1)
+add_executable(ncx ncx/ncx_main.cu ncx/ncx_kernels.cu ncx/ncx_pack.cpp)
+target_include_directories(ncx PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ncx)
+target_link_libraries(ncx PRIVATE nemochonk_core ncx_zstd)
+target_compile_options(ncx PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr -lineinfo>)
+if(_nc_target_cuda_archs)
+  set_target_properties(ncx PROPERTIES CUDA_ARCHITECTURES "${_nc_target_cuda_archs}")
+endif()
