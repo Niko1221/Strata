@@ -1,33 +1,38 @@
 # Mistral 5 NemoChonk (`strata-nemochonk`)
 
-Native Strata multi-SM CUDA + cross-ISA CPU inference engine for the Mistral 5 NemoChonk architecture, loading Hugging Face sharded safetensors checkpoints directly (`params.json`, `tekken.json`, `consolidated-*.safetensors`) with zero external runtime dependencies (no llama.cpp, no GGML).
+Native Strata multi-SM CUDA + cross-ISA CPU inference engine for the Mistral 5 NemoChonk architecture, loading both Hugging Face sharded safetensors (`params.json`, `tekken.json`, `consolidated-*.safetensors`) and multi-shard native GGUF (`Q4_K`, `Q6_K`, `Q5_K`, `Q3_K`, `Q8_0`, `MXFP4`, `F16`, `BF16`, `F32`) directly with zero external runtime dependencies.
 
-Supports both preview scales natively from `params.json`:
-- **`mistralai/NemoChonk-Nano-95B-A7B-Preview`** (95.2B total, 6.7B active, 63.33 GB native BF16 + MXFP4 safetensors)
+Supports both preview scales natively from `params.json` or GGUF metadata:
+- **`mistralai/NemoChonk-Nano-95B-A7B-Preview`** (95.2B total, 6.7B active, 63.33 GB native BF16 + MXFP4 safetensors, or 55.00 GiB `Q4_K_M` GGUF)
 - **`mistralai/NemoChonk-Flash-422B-A24B-Preview`** (422B total, 24B active, including mixed-precision FP8-block32 + MXFP4 + Strata `S4_K`/`S3_K`/`S2_K` checkpoints)
 
 Author: Ruben Torney
+
+Full `512 -> 256K` RTX 3090 (`PL 280W`) benchmark report: [2026-12-17-nemochonk-nano-95b-rtx3090-pl280w.md](benchmarks/2026-12-17-nemochonk-nano-95b-rtx3090-pl280w.md).
 
 ---
 
 ## Multi-GPU, Multi-SM CUDA & Cross-CPU Compatibility Matrix
 
-`strata-nemochonk` builds a unified multi-SM fatbin matching Strata's release conventions with **0 bytes stack, 0 bytes local memory, and 0 register spills across all 47 kernels x 6 architectures (282 device functions)**:
+`strata-nemochonk` builds a unified 6-SM release fatbin matching Strata's conventions with **0 bytes stack, 0 bytes local memory, and 0 register spills across all 137 kernels x 6 architectures (822 device functions)**:
 
 | GPU Family | SM Arch | Tensor Core Path | CUDA Toolkit | Status |
 |---|---|---|---|---|
 | RTX 2060 / 2070 / 2080 / 2080 Ti / T4 (Turing) | `sm_75` | Auto FP16-TC (`CUDA_R_16F` + FP32 acc) + bit-exact BF16 ALU | 11.8, 12.x, 13.x | Verified fatbin (0 spills) |
 | A100 / A30 (Ampere DC) | `sm_80` | Native BF16-TC (`CUDA_R_16BF` + FP32 acc) | 11.8, 12.x, 13.x | Verified fatbin (0 spills) |
-| RTX 3060 / 3080 / 3090 / A6000 (Ampere) | `sm_86` | Native BF16-TC (`CUDA_R_16BF` + FP32 acc) | 11.8, 12.x, 13.x | Silicon verified (1x & 2x RTX 3090) |
-| RTX 4070 / 4080 / 4090 / L4 / L40S (Ada) | `sm_89` | Native BF16-TC (`CUDA_R_16BF` + FP32 acc) | 11.8, 12.x, 13.x | Verified fatbin (0 spills) |
+| RTX 3060 / 3080 / 3090 / A6000 (Ampere) | `sm_86` | Native BF16-TC (`CUDA_R_16BF` + FP32 acc) | 11.8, 12.x, 13.x | Silicon verified (1x & 2x RTX 3090, PL 280W) |
+| RTX 4060 Ti / 4070 / 4080 / 4090 / L4 / L40S (Ada) | `sm_89` | Native BF16-TC (`CUDA_R_16BF` + FP32 acc) | 11.8, 12.x, 13.x | Silicon verified (RTX 5080 + 4060 Ti peer) |
 | H100 / H200 (Hopper) | `sm_90` | Native BF16-TC (`CUDA_R_16BF` + FP32 acc) | 12.x, 13.x | Verified fatbin (0 spills) |
-| RTX 5070 / 5080 / 5090 / RTX PRO 6000 (Blackwell) | `sm_120` | Native BF16-TC (`CUDA_R_16BF` + FP32 acc) | 12.8+, 13.x | Verified fatbin (0 spills) |
+| RTX 5070 / 5080 / 5090 / RTX PRO 6000 (Blackwell) | `sm_120` | Native BF16-TC (`CUDA_R_16BF` + FP32 acc) | 12.8+, 13.x | Silicon verified (RTX 5080, 0 spills) |
 
 Additional platform and topology compatibility:
 - **CUDA 11.8 / 12.x / 13.x auto-selection**: standalone CMake auto-selects `75;80;86;89;90;120` on CUDA >= 12.8, `75;80;86;89;90` on CUDA 12.0-12.7, and `75;80;86;89` on CUDA 11.8 unless overridden via `-DCMAKE_CUDA_ARCHITECTURES` or `CUDAARCHS`.
-- **Windows / MSVC**: links `CUDA_RUNTIME_LIBRARY Shared` (matching Strata `#585`), applies `/arch:AVX2` per-TU, and invokes `strata_utf8_manifest` when integrated.
-- **1 to 8 GPUs (homogeneous or heterogeneous VRAM)**: VRAM-proportional block placement (preserving exact split 21 on symmetric 2-GPU Nano-95B) plus automatic pairwise P2P (`cudaMemcpyPeerAsync`) with pinned host-bridge fallback when PCIe ACS disables P2P.
-- **Cross-CPU cold-expert ISA**: baseline-ISA coordinator (`nc_cpu_mxfp4.cpp`) with zero-SIGILL runtime CPUID dispatch to isolated `nc_cpu_mxfp4_avx2.cpp` (`AVX2+FMA`, zero static initializers), native **ARM64 NEON** (`vqtbl1q_s8` + `vmlaq_f32`), and portable scalar fallback.
+- **Windows / MSVC**: links `CUDA_RUNTIME_LIBRARY Shared` (matching Strata `#585`), links `ws2_32` for the built-in HTTP+SSE server, applies `/arch:AVX2` per-TU with MSVC FMA guard (`defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))`), and invokes `strata_utf8_manifest`.
+- **Three Multi-GPU Topologies**:
+  - **1 GPU (`--gpus 1`)**: full trunk + KV + hot LRU VRAM experts on GPU 0, cold experts on multi-threaded CPU AVX2/NEON.
+  - **Symmetric Pipeline (`--gpus 2`)**: block-split pipeline across GPUs (`20/20` Base or `21/19` MTP) with 100% dynamic LRU VRAM experts across both GPUs and 50/50 split KV cache for 256K+ context.
+  - **Asymmetric 3-Way Parallel Peer-Direct (`--gpus 1 --peer-device 1 --peer-direct 1`)**: all dense layers, KV cache, and dynamic LRU experts on Primary GPU 0; a static second VRAM expert tier on Peer GPU 1 joined via hardware mapped-flag signaling (`nc_peer_copy_and_signal` + `nc_wait_flag_ge`, zero per-layer `cudaStreamSynchronize`); cold experts overlapped on CPU AVX2. Cuts Host RAM expert usage by ~45% (`29.90 GiB` vs `51.89 GiB` on `Q4_K_M`).
+- **Cross-CPU cold-expert ISA**: baseline-ISA coordinator (`nc_cpu_mxfp4.cpp`) with zero-SIGILL runtime CPUID dispatch to isolated `nc_cpu_mxfp4_avx2.cpp` (`AVX2+FMA+F16C`, zero static initializers), native **ARM64 NEON**, and portable scalar fallback.
 
 ---
 
@@ -35,195 +40,99 @@ Additional platform and topology compatibility:
 
 | Component | Nano-95B | Flash-422B | Native Strata Implementation |
 |---|---:|---:|---|
-| Hybrid Layer Pattern | 72 sublayers (40 fused blocks: 32 GDP, 8 DSA, 28 MoE, 4 Dense) | 92 sublayers (52 fused blocks) | Parsed dynamically from `params.json` `hybrid_layer_pattern` |
-| Wide Residual | 3 streams, `max_forget=0.1` | 3 streams, `max_forget=0.1` | Single-pass `float4` register-cached read+RMSNorm & vectorized `float4` discounted write |
-| Gated Delta Product (GDP) | 24 heads, `dk=128`, `dv=64`, `conv_k=4`, `num_householder=3` | 40 heads, `dk=128`, `dv=64`, `decay_lower_bound=-20.0` | Fused 6-in-1 stacked input projection (`wq+wk+wv+wo_gate+w_decay+w_beta`), 192-block high-occupancy `128x8` Householder-3 recurrence, `RMSNormGated(norm_before_gate=False)`, on-device 4-slot MTP rollback history |
-| DeepSeek Sparse Attention (DSA) | 16 Q / 1 KV (MQA, NoPE, `d=256`), 4 indexer heads, top-2048 | 32 Q / 1 KV (MQA, NoPE, `d=256`), 8 indexer heads, top-2048 | Fused 5-in-1 stacked input projection, Lightning Indexer (`LayerNorm` + ReLU dot + 4-pass GPU radix top-2048), Split-KV full (`<=2048`) and sparse (`>2048`) MQA |
-| Latent Shortcut MoE | 512 experts, top-10, `latent=768`, `inter=4096`, `scale=3.16`, bias in `score` space | 512 experts, top-10, `latent=1536`, `inter=7168`, bias in `logit` space | 256-thread parallel `NORMALIZED_SIGMOID` top-10 router, `ClampedReLU2(16.0)`, 0B-smem 128-bit `uint4` register-only `0xC8643210u` MXFP4 GPU kernels (8-lane `w1` / 32-lane `w2`), async pinned-ring `copy_stream` LRU promotions, zero-syscall persistent CPU overlap pool |
-| Dense Linear Precision | Native BF16 (auto-detected) | Native BF16 or FP8-E4M3 block-32 UE8M0 (`.qscale_weight`/`.weight_scale`/`.weight_scale_inv`) | Unified `NcLinearWeight`: `M=1` specialized `__ldg uint4` GEMV (~871 GB/s on RTX 3090), `M<=4` vectorized GEMV, cuBLAS BF16-TC (`sm_80+`) / FP16-TC (`sm_75`) prefill |
-| Routed Expert Quantization | Native OCP MXFP4 (`w1/w2.weight` + `weight_scale`) | Mixed OCP MXFP4 (VRAM) + Strata `S4_K`/`S3_K`/`S2_K` (`fwht64` GPU DP4A + CPU AVX2 `gemm_sk_q8_1`) | Auto-detected per expert; zero-duplication direct-to-VRAM streaming when `vram_slots >= mxfp4_count` or `--promote 0` |
-| Tokenizer & Chat Template | Tekken v15 (262,144 vocab) | Tekken v15 (262,144 vocab) | Native C++20 BPE encoder/decoder + Mistral v15 `[MODEL_SETTINGS]`, `[INST]`, `[THINK]` formatter |
-| Multi-Token Prediction (MTP) | 1-layer DSA + Shortcut MoE, depth 3 | 1-layer DSA + MoE (`shortcut_moe` auto-detected) | Zero-replay on-device GDP history rollback + batched `Vlen<=4` `lm_head` verification + batched multi-chunk prefill catchup |
-| Multi-GPU & Engine Protocol | 1-8 CUDA GPUs + `--serve` | 1-8 CUDA GPUs + `--serve` | VRAM-proportional pipeline + pairwise P2P + Strata stdin/stdout `--serve` line protocol |
+| Hybrid Layer Pattern | 72 sublayers (40 fused blocks: 32 GDP, 8 DSA, 28 MoE, 4 Dense) | 92 sublayers (52 fused blocks) | Parsed dynamically from `params.json` or GGUF `nemochonk.*` metadata |
+| Wide Residual | 3 streams, `max_forget=0.1` | 3 streams, `max_forget=0.1` | Single-pass `float4` register-cached read+RMSNorm (with fused Q8_1 epilogue) & vectorized `float4` discounted write |
+| Gated Delta Product (GDP) | 24 heads, `dk=128`, `dv=64`, `conv_k=4`, `num_householder=3` | 40 heads, `dk=128`, `dv=64`, `decay_lower_bound=-20.0` | Fused 6-in-1 stacked input projection, 3-in-1 fused `conv1d+SiLU` QKV, high-occupancy `128x8` Householder-3 recurrence, `RMSNormGated(norm_before_gate=False)`, on-device 4-slot MTP rollback history |
+| DeepSeek Sparse Attention (DSA) | 16 Q / 1 KV (MQA, NoPE, `d=256`), 4 indexer heads, top-2048 | 32 Q / 1 KV (MQA, NoPE, `d=256`), 8 indexer heads, top-2048 | Fused 5-in-1 stacked input projection, 128-bit vectorized Lightning Indexer, 256-thread parallel 11-bit radix top-2048 (supports 256K+ context cleanly), 16-warp Shared-KV MQA decode + Split-KV prefill |
+| Latent Shortcut MoE | 512 experts, top-10, `latent=768`, `inter=4096`, `scale=3.16`, bias in `score` space | 512 experts, top-10, `latent=1536`, `inter=7168`, bias in `logit` space | 256-thread parallel `NORMALIZED_SIGMOID` top-10 router, exact `ClampedReLU2(16.0)`, 0B-smem `uint4` MXFP4 and 8-warp smem-grouped DP4A K-quant (`Q4_K`/`Q6_K`/`Q5_K`/`Q3_K`/`Q8_0`) GPU kernels, async pinned-ring `copy_stream` LRU (6 experts/prefill chunk), zero-syscall persistent CPU overlap pool |
+| Dense Linear Precision | Native BF16 or quantized GGUF (`Q4_K`/`Q6_K`/`Q5_K`/`Q3_K`/`Q8_0`/`F16`) kept quantized in VRAM | Native BF16 or FP8-E4M3 block-32 UE8M0 | Unified `NcLinearWeight`: `M<=6` DP4A / `uint4` decode GEMV + Tensor Core prefill GEMM |
+| MTP Speculative Decoding | Depth 1..5 (`d=2` optimal), 1 MoE+DSA draft layer | Depth 1..5 | Native safetensors MTP OR external `--mtp-dir` lossless MTP for GGUF checkpoints (bit-exact greedy verification) |
+| Tokenizer & Serving | Tekken v15 (262,144 vocab) | Tekken v15 (262,144 vocab) | Native `tekken.json` AND embedded GGUF metadata tokenizer; Strata `--serve` line protocol (`terminal/serve/nemochonk_kind.py`) + built-in OpenAI HTTP+SSE `--port` server |
 
 ---
 
 ## Build
 
-### Standalone (multi-SM fatbin auto-detected from CUDA version)
+Standalone build (auto-selects multi-SM architectures for CUDA 11.8 / 12.x / 13.x):
 
 ```sh
-cmake -S engine/src/nemochonk -B build-nemochonk -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release
+cmake -S engine/src/nemochonk -B build-nemochonk -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build-nemochonk -j
 ./build-nemochonk/nc_unit_test
 ```
 
-To target a single card quickly, pass `-DCMAKE_CUDA_ARCHITECTURES=86` (or `native`). Pass `-DNEMOCHONK_PTXAS_VERBOSE=ON` to inspect per-SM register counts and spills.
-
-### Integrated inside Strata `engine/`
+Explicit 6-SM fatbin with `ptxas` register/spill verification:
 
 ```sh
-cmake -S engine -B build-engine -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DSTRATA_ENABLE_CUDA=ON \
-  -DSTRATA_OWN_CPU_QUANT=ON \
-  -DSTRATA_BUILD_NEMOCHONK=ON \
-  -DCMAKE_CUDA_ARCHITECTURES="75;80;86;89;90;120"
-cmake --build build-engine --target strata-nemochonk nc_unit_test -j
+cmake -S engine/src/nemochonk -B build-nemochonk -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_ARCHITECTURES="75;80;86;89;90;120" -DNEMOCHONK_PTXAS_VERBOSE=ON
+cmake --build build-nemochonk -j
 ```
+
+Or integrated into the main Strata engine build (`-DSTRATA_BUILD_NEMOCHONK=ON`).
 
 ---
 
-## Usage
+## Quick Usage
 
-### Inspect checkpoint metadata
-
-```sh
-./strata-nemochonk --info --model /path/to/NemoChonk-Nano-95B-A7B-Preview
-```
-
-### Interactive generation (2x RTX 3090 with MTP)
-
-Use `--promote 3` (default, async `copy_stream` LRU) for maximum sustained throughput (**92.9 tok/s** decode, **821 tok/s** prefill), or `--promote 0` for lowest host RAM footprint (**11.01 GiB** host experts, **96.1 tok/s** on math prompts):
+### 1. Native GGUF (`Q4_K_M`, 55 GiB) with 2x RTX 3090 Peer-Direct or Pipeline
 
 ```sh
-./strata-nemochonk \
-  --model /path/to/NemoChonk-Nano-95B-A7B-Preview \
-  --gpus 2 --mtp 1 --mtp-depth 3 \
-  --reasoning low \
-  --chat "Write a Python function is_prime(n) and count how many primes are strictly less than 30." \
-  --gen 256 --temp 0
+# 2x GPU Asymmetric Peer-Direct (lowest Host RAM: 29.9 GiB, fastest prefill up to 1,097 tok/s)
+./build-nemochonk/strata-nemochonk \
+  --model /path/to/NemoChonk-Nano-95B-Uncensored-Q4_K_M \
+  --gpus 1 --peer-device 1 --peer-direct 1 --ctx 262272 --promote 3 \
+  --chat "Explain Gated Delta Product recurrence in three bullets." --gen 256
+
+# 2x GPU Symmetric Pipeline + external lossless MTP (d=2, up to 130-145 tok/s sustained)
+./build-nemochonk/strata-nemochonk \
+  --model /path/to/NemoChonk-Nano-95B-Uncensored-Q4_K_M \
+  --mtp-dir /path/to/NemoChonk-Nano-95B-A7B-Preview --mtp-depth 2 \
+  --gpus 2 --ctx 16384 --promote 3 \
+  --chat "Write a Python LRU cache." --gen 512
 ```
 
-### Single 24 GB GPU (1x RTX 3090)
+### 2. Built-In OpenAI HTTP+SSE Server & Strata Web UI
+
+`strata-nemochonk --port` serves `/v1/chat/completions` (streaming SSE with `[THINK]...[/THINK]` parsed into `reasoning_content` + `content`, UTF-8 boundary buffering, `usage`, and `timings`), `/v1/models`, `/props`, and `/health` with zero third-party dependencies:
 
 ```sh
-./strata-nemochonk \
-  --model /path/to/NemoChonk-Nano-95B-A7B-Preview \
-  --gpus 1 --promote 3 --mtp 1 --mtp-depth 3 \
-  --chat "Explain Mixture-of-Experts routing in three concise sentences." \
-  --gen 256 --temp 0
+./build-nemochonk/strata-nemochonk \
+  --model /path/to/NemoChonk-Nano-95B-Uncensored-Q4_K_M \
+  --mtp-dir /path/to/NemoChonk-Nano-95B-A7B-Preview --mtp-depth 2 \
+  --gpus 1 --peer-device 1 --peer-direct 1 --ctx 32768 --promote 3 \
+  --port 8081 --host 127.0.0.1 --served-model-name nemochonk-nano-95b-q4km
 ```
 
-### Reproducible Benchmark Runner
-
-```sh
-./strata-nemochonk \
-  --model /path/to/NemoChonk-Nano-95B-A7B-Preview \
-  --gpus 2 --ctx 8192 --promote 3 --mtp 1 --mtp-depth 3 \
-  --bench --pp 512,2048,4096 --tg 128 --repeats 2
-```
-
-### Strata `--serve` Line Protocol
-
-```sh
-./strata-nemochonk --model /path/to/NemoChonk-Nano-95B-A7B-Preview --gpus 2 --mtp 1 --serve
-```
-
-Emits `INFO ...`, `READY <max_ctx> 2`, and accepts `GEN <max_new> [temperature=...] <comma_token_ids>` and `QUIT`.
+In **Strata Web UI**, add an OpenAI-compatible connection pointing to `http://127.0.0.1:8081/v1` (or launch via Strata TUI / `strata serve`, which speaks the native `--serve` stdin/stdout protocol wired in `terminal/serve/nemochonk_kind.py`).
 
 ---
 
-## Mixed-Precision Safetensors Spec (Flash-422B / Custom Quants)
+## Verification & Quality Gates
 
-`strata-nemochonk` auto-detects per-tensor and per-expert quantization directly from safetensors metadata:
-
-1. **Dense linears**:
-   - `BF16` (`<prefix>.weight`)
-   - `F8_E4M3` (`<prefix>.weight` dtype `F8_E4M3` + companion `<prefix>.qscale_weight` or `.weight_scale` or `.weight_scale_inv` in `U8`/`F8_E8M0` UE8M0 or `F32` power-of-two per 32-weight block).
-   - Keep `tok_embeddings.weight`, `output.weight`, `gate.weight`, norms, and indexer norms in `BF16` (1D norms/biases also accept `F32`, auto-converted on load).
-2. **Routed experts** (`layers.{L}.experts.{e}` and `mtp_layers.0.experts.{e}`):
-   - **OCP MXFP4** (VRAM-prioritized): `w1.weight` (`U8`), `w1.weight_scale` (`U8`), `w2.weight` (`U8`), `w2.weight_scale` (`U8`).
-   - **Strata `S4_K` / `S3_K` / `S2_K`** (`fwht64` + `Q8_1_G64`, 256-weight superblocks): `w1.s4k`+`w2.s4k`, `w1.s3k`+`w2.s3k`, or `w1.s2k`+`w2.s2k`.
-   - When all MXFP4 experts in a layer fit in VRAM (`vram_slots >= mxfp4_count`) or `--promote 0` is set, VRAM-pinned MXFP4 experts stream straight from disk into VRAM with zero duplicate host RAM copy.
+- **Unit tests (`nc_unit_test`)**: 20/20 PASS across MXFP4, GDP Householder-3, DSA 256K parallel radix top-2048 (`bad=0` over 65,536 scores), FP8-E4M3 block-32, Strata `S4_K`/`S3_K`/`S2_K` CUDA DP4A (`cos=1.0000000`), all 5 GGUF K-quant formats (`Q4_K`/`Q6_K`/`Q5_K`/`Q3_K`/`Q8_0`, `cos=0.999983-1.000000`), fused Q8_1 epilogues (`0` byte diff), MQA-16 Shared-KV (`cos=0.9999987`), and Peer Direct Signal (`GPU1 -> GPU0`, `cos=0.9999999`).
+- **TUI & serve unit tests**: `PYTHONPATH=terminal python3 -m unittest tests.test_setup_nemochonk -v` -> 7/7 PASS.
+- **FP32 NumPy parity**: `block_00..04` real-weight taps verified at `cos = 0.9999943 - 0.9999951`.
+- **Bit-exact greedy parity**: `diff -u` verified **0 diff** between `1x GPU` vs `2x GPU Peer-Direct` (64 tokens), `BF16 Base` vs `BF16 MTP` (80 tokens), and `Q4_K_M Base` vs `Q4_K_M + --mtp-dir` (64 tokens).
+- **Long-context DSA verification (> 2,048 tokens)**: exact needle recall at `7,073` prompt tokens (`STRATA-NEMOCHONK-7391-ALPHA`, `722.24 tok/s` pp, `91.35 tok/s` tg).
+- **Strata CI gates**: `check_no_ggml.py` (sources + binaries), `check_no_mmq.py` (822 device functions), `check_isa_guard.py` (0 wide-ISA violations), `check_links.py`, and 0 register spills across `sm_75;80;86;89;90;120`.
 
 ---
 
-## Verification & Strata CI Gates
+## Benchmarks Summary (2x RTX 3090, PL 280W)
 
-1. **All 6 Strata CI checkers PASS (0 violations)**:
-   - `tools/check_cuda_spills.py`: **47 kernels x 6 SMs (`sm_75, sm_80, sm_86, sm_89, sm_90, sm_120` = 282 device entries), 0 stack, 0 local memory, 0 spills**
-   - `tools/check_no_ggml.py --sources` & binary check: **CLEAN**
-   - `tools/check_no_mmq.py` (282 device functions): **CLEAN**
-   - `tools/check_isa_guard.py` (607 functions): **0 wide-ISA violations**
-   - `tools/check_links.py`: **all local links resolve**
-2. **All 8 unit tests (`nc_unit_test`) PASS**:
-   - MXFP4 batched CPU (AVX2) vs GPU (CUDA): `cos=1.0000000`, `max_abs=0.031250`
-   - MXFP4 grouped 5-token GPU (0B-smem `uint4`) vs CPU: `cos=1.0000000`
-   - GDP Householder-3 recurrence (`128x8`) GPU vs FP32 CPU ref: `max_abs=0.000000`
-   - DSA Lightning Indexer top-2048 over 2,500 tokens: `bad=0`
-   - FP8-E4M3 block-32 CUDA GEMV (`M=1`) `rel=1.26e-07`, GEMM (`M=8`) `cos=1.0000000`
-   - Grouped 5-token AVX2 MXFP4 vs single-token: `rel=2.37e-08`, `max_abs=0.004883`
-   - CUDA `S4_K` / `S3_K` / `S2_K` (`fwht64` + `STRATA_DP4A`) vs Strata CPU `sk_codecs.cpp`: `cos=1.0000000` (`max_abs <= 8e-6`)
-   - Parallel 256-thread MoE router (both `score` and `logit` bias spaces): `id_mismatch=0`, `max_w_diff <= 6e-8`
-3. **Real-weight FP32 NumPy reference parity** (`NemoChonk-Nano-95B`, `T=10`, blocks 0..4):
-   - Block 0 (GDP+Dense): `cos=0.9999951`, `rel=0.00393`
-   - Block 1 (GDP+Dense): `cos=0.9999948`, `rel=0.00374`
-   - Block 2 (GDP-only):  `cos=0.9999945`, `rel=0.00374`
-   - Block 3 (DSA+MoE):   `cos=0.9999943`, `rel=0.00374`
-   - Block 4 (GDP+MoE):   `cos=0.9999945`, `rel=0.00379`
-4. **Lossless MTP greedy parity**: `diff -u` verified 100% bit-exact token-for-token identical output across 80 generated tokens between `--mtp 0 --temp 0` and `--mtp 1 --mtp-depth 3 --temp 0`.
+All measurements on 2x NVIDIA GeForce RTX 3090 (`sm_86`, **enforced power limit `PL 280W` per GPU**), AMD Ryzen Threadripper PRO 3945WX (22 AVX2 threads), 125 GiB DDR4, CUDA 13.2.86, driver `595.112.07`. Full context tables (`512 -> 262,144`) and commands are in [docs/benchmarks/2026-12-17-nemochonk-nano-95b-rtx3090-pl280w.md](benchmarks/2026-12-17-nemochonk-nano-95b-rtx3090-pl280w.md).
 
----
+### `Q4_K_M` GGUF (`AtomicChat/NemoChonk-Nano-95B-A7B-Preview-Uncensored-GGUF`, `--ctx 262272`)
 
-## Benchmarks (Real Silicon)
+| Configuration (2x RTX 3090, PL 280W) | Host RAM | pp 2K | pp 16K | pp 64K | pp 256K | tg 2K | tg 64K | tg 256K |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Peer-Direct Base (`--gpus 1 --peer-device 1 --peer-direct 1`) | 29.90 GiB | 1,008.1 | **1,097.3** | 977.9 | **661.8** | 95.38 | 93.24 | 89.54 |
+| Peer-Direct MTP `d=2` (`--mtp-dir`) | 31.55 GiB | 863.6 | 953.9 | 873.9 | 609.3 | 111.22 | 102.70 | 69.80 |
+| Pipeline Base (`--gpus 2`) | 51.89 GiB | 921.3 | 885.8 | 807.1 | 585.7 | 104.59 | 98.38 | **94.70** |
+| Pipeline MTP `d=2` (`--gpus 2 --mtp-dir`) | 53.48 GiB | 823.7 | 799.9 | 737.1 | 551.4 | **130.84** | 100.02 | 73.35 |
 
-**Test System**:
-- GPUs: 2x NVIDIA GeForce RTX 3090 (24 GB GDDR6X each, `sm_86`, PCIe Gen4 x16, P2P=0)
-- CPU: AMD Ryzen Threadripper PRO 3945WX (12C / 24T, 22 AVX2+FMA worker threads)
-- RAM: 125 GiB DDR4
-- Toolkit: CUDA 13.2.86, GCC 13.3, Ubuntu Linux
-- Model: `mistralai/NemoChonk-Nano-95B-A7B-Preview` (63.33 GB native BF16 + MXFP4 safetensors, `--ctx 8192`)
-
-### 2x RTX 3090 (48 GB VRAM)
-
-Load time: **11.36-12.06 s**. Zero-duplication static mode (`--promote 0`) uses **35.5 GiB** VRAM experts + **9.13 GiB** Host RAM experts (Base) / **11.01 GiB** (MTP). Async `copy_stream` LRU (`--promote 3`) achieves **97.6-99.1%** warm VRAM hits with zero compute-stream stall.
-
-| Mode | Placement | Prompt (tok) | Gen (tok) | pp (tok/s) | tg (tok/s) | VRAM Hit% | MTP Accept |
-|---|---|---:|---:|---:|---:|---:|---|
-| Base | Static zero-dup (`--promote 0`) | 512 | 128 | 516.88 | 66.99 | 80.5% | - |
-| Base | Static zero-dup (`--promote 0`) | 2048 | 128 | 505.96 | 62.47 | 80.5% | - |
-| Base | Static zero-dup (`--promote 0`, DSA sparse) | 4096 | 128 | 496.00 | 62.27 | 80.6% | - |
-| Base | Async `copy_stream` LRU (`--promote 3`, warm) | 512 | 128 | **821.33** | 66.13 | 97.8% | - |
-| Base | Async `copy_stream` LRU (`--promote 3`, warm) | 2048 | 128 | **749.59** | 62.60 | 99.0% | - |
-| Base | Async `copy_stream` LRU (`--promote 3`, DSA sparse) | 4096 | 128 | **693.72** | 62.33 | 99.1% | - |
-| MTP (d=3) | Static zero-dup (`--promote 0`) | 512 | 128 | 445.05 | 89.88 | 77.2% | 59.4% (2.78 tok/step) |
-| MTP (d=3) | Static zero-dup (`--promote 0`) | 2048 | 129 | 439.41 | 90.10 | 77.3% | 64.4% (2.93 tok/step) |
-| MTP (d=3) | Static zero-dup (`--promote 0`, DSA sparse) | 4096 | 129 | 432.01 | 87.72 | 77.4% | 62.2% (2.87 tok/step) |
-| MTP (d=3) | Async `copy_stream` LRU (`--promote 3`, warm) | 512 | 128 | **768.30** | **92.92** | 97.6% | 59.4% (2.78 tok/step) |
-| MTP (d=3) | Async `copy_stream` LRU (`--promote 3`, warm) | 2048 | 129 | **718.95** | 80.60 | 98.7% | 52.0% (2.56 tok/step) |
-| MTP (d=3) | Async `copy_stream` LRU (`--promote 3`, DSA sparse) | 4096 | 129 | **666.06** | 83.25 | 99.0% | 54.4% (2.63 tok/step) |
-
-Real interactive prompts on 2x RTX 3090 (`--promote 0 --mtp 1 --mtp-depth 3`):
-- Math (`--reasoning high`, 182 tok): **96.08 tok/s** (`64.5%` MTP accept, `2.94 tok/step`)
-- Python Code (`is_prime(n)`, 80 tok): **92.19 tok/s** (`64.3%` MTP accept, `2.93 tok/step`, 100% bit-exact with Base `66.60 tok/s`)
-
-### 1x RTX 3090 (24 GB VRAM)
-
-Load time: **9.52 s** (Base `--promote 3`) / **12.53 s** (MTP `--promote 3`). Dense + KV + scratch = `8.26 GiB` (Base) or `8.56 GiB` (MTP); VRAM experts = `13.60 GiB` (30.5%) / `13.27 GiB` (28.7%).
-
-| Mode | Placement | Prompt (tok) | Gen (tok) | pp (tok/s) | tg (tok/s) | VRAM Hit% | MTP Accept |
-|---|---|---:|---:|---:|---:|---:|---|
-| Base | Static zero-dup (`--promote 0`, 31.0 GiB RAM) | 512 | 128 | 168.81 | 48.19 | 30.7% | - |
-| Base | Static zero-dup (`--promote 0`, 31.0 GiB RAM) | 2048 | 128 | 172.21 | 48.33 | 31.2% | - |
-| Base | Static zero-dup (`--promote 0`, DSA sparse) | 4096 | 128 | 174.65 | 48.28 | 31.0% | - |
-| Base | Async `copy_stream` LRU (`--promote 3`, warm) | 512 | 128 | **328.15** | **56.01** | 85.7% | - |
-| Base | Async `copy_stream` LRU (`--promote 3`, warm) | 2048 | 128 | **306.84** | **54.02** | 86.6% | - |
-| Base | Async `copy_stream` LRU (`--promote 3`, DSA sparse) | 4096 | 128 | **302.27** | **53.86** | 86.9% | - |
-| MTP (d=3) | Async `copy_stream` LRU (`--promote 3`, warm) | 512 | 128 | 258.48 | 62.51 | 78.3% | 52.0% (2.56 tok/step) |
-| MTP (d=3) | Async `copy_stream` LRU (`--promote 3`, warm) | 2048 | 128 | **285.30** | 62.72 | 83.0% | 48.7% (2.46 tok/step) |
-| MTP (d=3) | Async `copy_stream` LRU (`--promote 3`, DSA sparse) | 4096 | 128 | 271.85 | **71.76** | 84.2% | 59.4% (2.78 tok/step) |
-
-### Roofline Kernel Optimization Impact (`nsys`, 2x RTX 3090, Base `--promote 0`)
-
-| Kernel / Phase | Before (Initial) | After (Roofline Pass) | Speedup |
-|---|---:|---:|---:|
-| Prefill `pp=512` GPU kernel total | 1,188.5 ms | 517.2 ms | **2.30x** |
-| Prefill `k_mxfp4_w1_act_grouped` | 853.1 ms | 177.9 ms | **4.80x** |
-| Prefill `k_gdp_recurrence` (`128x16` -> `128x8`) | 88.0 ms | 72.6 ms | **1.21x** |
-| Decode per-tok GPU kernel total | 16.60 ms | 12.99 ms | **1.28x** |
-| Decode `k_bf16_gemv` (fused 6->1 GDP, 5->1 DSA, `M=1`) | 10.79 ms (413 calls) | 9.94 ms (229 calls, 871 GB/s) | **1.09x** |
-| Decode `k_mxfp4_w1 + w2` (0B smem, `uint4`, `0xC8643210u`) | 2.67 ms | 1.45 ms | **1.84x** |
-| Decode `k_moe_router_topk` (serial -> 256-thr parallel) | 0.94 ms | 0.15 ms | **6.37x** |
-| Decode `k_wide_read_rmsnorm` (2-pass -> 1-pass `float4`) | 0.90 ms | 0.33 ms | **2.70x** |
+Peak short/long-form highlights (`PL 280W`):
+- `Q4_K_M` Pipeline MTP `d=2` (`--ctx 16384`, 10,831 tokens real code): **`144.97 tok/s` sustained** (`98.7%` VRAM hit, `81.4%` MTP accept).
+- `Q4_K_M` Peer-Direct MTP `d=2` (`--ctx 8192`, 4K prompt): **`133.13 tok/s`** (`980.62 tok/s` pp, `96.3%` VRAM hit).
+- Official `BF16 + MXFP4` Peer-Direct MTP `d=2` (`--ctx 16384`, 11,600 tokens real code, `24.28 GiB` Host RAM): **`109.32 tok/s` sustained** (`98.0%` VRAM hit, `82.2%` MTP accept).
