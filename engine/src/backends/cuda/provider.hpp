@@ -357,7 +357,7 @@ class Provider {
         return Reason::unqualified;
     }
 public:
-    // Parse the legacy study names only at the provider boundary. Exact UD
+    // Parse prepared-prefill profile names only at the provider boundary. Exact
     // configurations never pass through this native-only entry point.
     static std::optional<operations::PreparedPrefill> prepare_prefill(
         execution::Backend backend,int cc,bool native,memory::KvFormat kv,std::string_view choice,

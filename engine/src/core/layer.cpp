@@ -213,10 +213,10 @@ void layer_set_native_bf16(bool enabled) { native_bf16_projections = enabled; }
 void layer_set_native_flash_attn_short(bool enabled) { native_flash_attn_short = enabled; }
 namespace { bool g_kv_int8 = false, g_kv_q4 = false, g_kv_hybrid = false, g_kv_int8_rot = false; }
 memory::KvFormat qsa_storage_format() {
-    if (g_kv_int8) return memory::KvFormat::Int8;
-    const auto* policy = execution::PolicyBinding::current();
-    return policy && policy->kv_format() == memory::KvFormat::Bf16 ? memory::KvFormat::Bf16
-                                                                    : memory::KvFormat::Fp16;
+    if(g_kv_int8)return memory::KvFormat::Int8;
+    const auto* policy=execution::PolicyBinding::current();
+    return policy && policy->kv_format()==memory::KvFormat::Bf16 ?
+        memory::KvFormat::Bf16 : memory::KvFormat::Fp16;
 }
 void qsa_set_kv_int8(bool enabled) { g_kv_int8 = enabled; }
 void qsa_set_kv_int8_rotate(bool enabled) { g_kv_int8_rot = enabled; }
@@ -1271,7 +1271,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     const int64_t pages = p.pages;
     Cursor c{(uint8_t*) base};
-    st.storage = qsa_storage_format();
+    st.storage=qsa_storage_format();
     st.kv_int8 = g_kv_int8 && !g_kv_q4;
     st.kv_q4 = g_kv_q4;
     // Hybrid K8V4, main layers only (the drafter's state is created with the globals toggled to INT8 -

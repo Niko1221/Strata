@@ -38,7 +38,7 @@ struct QsaAttnPools {
 #if defined(STRATA_KV_FP8)
     bool fp8 = kv_fp8_enabled();
 #endif
-    memory::KvFormat storage = memory::KvFormat::Fp16;
+    memory::KvFormat storage=memory::KvFormat::Fp16;
 };
 /// True when the pools hold E4M3 bytes (--kv fp8); constant false in a build without STRATA_KV_FP8.
 STRATA_KVF8_HD bool qsa_pools_fp8(const QsaAttnPools& p) {

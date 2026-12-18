@@ -831,7 +831,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         // STRATA_BATCH_DIRECT_SLOT=1: shared weight-owner & fused batch drafter only; slot drafters own per-slot K/V.
         // Populate format/context metadata on st_ so can_draft_slots() validates compatibility without allocating VRAM.
         st_ = QsaState{};
-        st_.storage = qsa_storage_format();
+        st_.storage=qsa_storage_format();
         st_.kv_int8 = qsa_kv_int8() && !qsa_kv_q4();
         st_.kv_q4 = qsa_kv_q4();
         st_.kv_hybrid = false;

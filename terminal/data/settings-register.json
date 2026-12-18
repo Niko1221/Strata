@@ -1022,7 +1022,7 @@
    "reads": [
     {
      "file": "engine/include/strata/program/runtime_config.hpp",
-     "line": 115,
+     "line": 116,
      "backend": "cuda-hip",
      "fn": "lookup"
     }
@@ -1036,11 +1036,6 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "f814437d4b",
-   "first_date": "2026-12-18",
-   "since": null,
-   "last_commit": "f814437d4b",
-   "last_date": "2026-12-18",
    "status": "research",
    "owner": "program",
    "note": "Opt-in diagnostic disable (=1, off by default): disables aligned prefix clone in RuntimeConfig admission.",
@@ -2836,7 +2831,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 9231,
+     "line": 9252,
      "backend": "cuda-hip",
      "fn": "value"
     }
@@ -3183,7 +3178,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 21843,
+     "line": 22170,
      "backend": "cuda-hip",
      "fn": "value"
     }
@@ -3244,19 +3239,19 @@
    "reads": [
     {
      "file": "engine/src/core/mtp.cpp",
-     "line": 3532,
+     "line": 3533,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/mtp.cpp",
-     "line": 4331,
+     "line": 4332,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 10380,
+     "line": 10381,
      "backend": "cuda-hip",
      "fn": "value"
     }
@@ -3762,13 +3757,13 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 1977,
+     "line": 2091,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 18654,
+     "line": 18807,
      "backend": "cuda-hip",
      "fn": "value"
     }
@@ -3837,7 +3832,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 89,
+     "line": 91,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -3899,7 +3894,7 @@
     },
     {
      "file": "engine/include/strata/program/runtime_config.hpp",
-     "line": 124,
+     "line": 125,
      "backend": "cuda-hip",
      "fn": "number"
     }
@@ -3913,11 +3908,6 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "f814437d4b",
-   "first_date": "2026-12-18",
-   "since": null,
-   "last_commit": "f814437d4b",
-   "last_date": "2026-12-18",
    "status": "research",
    "owner": "program",
    "note": "Opt-in (=1, off by default): enables BatchWindowPlanner for exact batch window sizing.",
@@ -4312,13 +4302,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 21002,
+     "line": 21158,
      "backend": "cuda-hip",
      "fn": "value"
     },
     {
      "file": "engine/include/strata/program/runtime_config.hpp",
-     "line": 80,
+     "line": 81,
      "backend": "cuda-hip",
      "fn": "lookup"
     }
@@ -4332,11 +4322,6 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "f814437d4b",
-   "first_date": "2026-12-18",
-   "since": null,
-   "last_commit": "f814437d4b",
-   "last_date": "2026-12-18",
    "status": "research",
    "owner": "program",
    "note": "Opt-in diagnostic path (unset = off): captures exact batch-generation logits for verification.",
@@ -7756,19 +7741,19 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 1976,
+     "line": 2090,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 18653,
+     "line": 18806,
      "backend": "cuda-hip",
      "fn": "value"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 33747,
+     "line": 34898,
      "backend": "cuda-hip",
      "fn": "value"
     }
@@ -7796,19 +7781,19 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 2274,
+     "line": 2388,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 18717,
+     "line": 18870,
      "backend": "cuda-hip",
      "fn": "value"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 33785,
+     "line": 34936,
      "backend": "cuda-hip",
      "fn": "value"
     }
@@ -10067,13 +10052,13 @@
     },
     {
      "file": "engine/include/strata/program/runtime_config.hpp",
-     "line": 119,
+     "line": 120,
      "backend": "cuda-hip",
      "fn": "lookup"
     },
     {
      "file": "engine/include/strata/program/runtime_config.hpp",
-     "line": 119,
+     "line": 120,
      "backend": "cuda-hip",
      "fn": "flag"
     }
@@ -10104,11 +10089,6 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "f814437d4b",
-   "first_date": "2026-12-18",
-   "since": null,
-   "last_commit": "f814437d4b",
-   "last_date": "2026-12-18",
    "status": "research",
    "owner": "spec",
    "note": "Opt-in override (unset = auto): enables/disables exact suffix draft-copy proposal path.",
@@ -10156,7 +10136,7 @@
    "reads": [
     {
      "file": "engine/include/strata/program/runtime_config.hpp",
-     "line": 123,
+     "line": 124,
      "backend": "cuda-hip",
      "fn": "flag"
     }
@@ -10170,11 +10150,6 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "f814437d4b",
-   "first_date": "2026-12-18",
-   "since": null,
-   "last_commit": "f814437d4b",
-   "last_date": "2026-12-18",
    "status": "research",
    "owner": "program",
    "note": "Opt-in diagnostic flag (=1, off by default): records per-proposer draft counts in RuntimeConfig.",
@@ -10261,7 +10236,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 5890,
+     "line": 5881,
      "backend": "cuda-hip",
      "fn": "value"
     }
@@ -10289,7 +10264,7 @@
    "reads": [
     {
      "file": "engine/include/strata/program/runtime_config.hpp",
-     "line": 122,
+     "line": 123,
      "backend": "cuda-hip",
      "fn": "lookup"
     }
@@ -10303,11 +10278,6 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "f814437d4b",
-   "first_date": "2026-12-18",
-   "since": null,
-   "last_commit": "f814437d4b",
-   "last_date": "2026-12-18",
    "status": "research",
    "owner": "program",
    "note": "Opt-in proposer list (unset = default): selects active span draft proposers.",
@@ -10641,7 +10611,7 @@
      "fn": "lookup"
     }
    ],
-   "parse": "flag",
+   "parse": "string",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -10650,11 +10620,6 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "f814437d4b",
-   "first_date": "2026-12-18",
-   "since": null,
-   "last_commit": "f814437d4b",
-   "last_date": "2026-12-18",
    "status": "research",
    "owner": "kernels",
    "note": "Opt-in (=1, off by default): exact E12 decode QSA block scoring path.",
@@ -50048,7 +50013,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/native_mmvq.cu",
-     "line": 2552,
+     "line": 2557,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -51618,7 +51583,7 @@
    "reads": [
     {
      "file": "engine/include/strata/program/runtime_config.hpp",
-     "line": 75,
+     "line": 76,
      "backend": "cuda-hip",
      "fn": "lookup"
     }
@@ -51632,11 +51597,6 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "f814437d4b",
-   "first_date": "2026-12-18",
-   "since": null,
-   "last_commit": "f814437d4b",
-   "last_date": "2026-12-18",
    "status": "research",
    "owner": "program",
    "note": "Opt-in diagnostic guard (unset = off): disables exact prepared prefill during native kernel study.",
@@ -53927,7 +53887,7 @@
    "reads": [
     {
      "file": "engine/include/strata/program/runtime_config.hpp",
-     "line": 71,
+     "line": 72,
      "backend": "cuda-hip",
      "fn": "flag"
     }
@@ -53941,11 +53901,6 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "f814437d4b",
-   "first_date": "2026-12-18",
-   "since": null,
-   "last_commit": "f814437d4b",
-   "last_date": "2026-12-18",
    "status": "research",
    "owner": "program",
    "note": "Opt-in (=1, off by default): paired Q8 W=32 execution path when dense I8 TC is off.",
@@ -54765,7 +54720,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 1775,
+     "line": 1880,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -54933,7 +54888,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 2286,
+     "line": 2400,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -57038,7 +56993,7 @@
    "reads": [
     {
      "file": "engine/include/strata/program/runtime_config.hpp",
-     "line": 110,
+     "line": 111,
      "backend": "cuda-hip",
      "fn": "flag"
     }
@@ -57052,11 +57007,6 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "f814437d4b",
-   "first_date": "2026-12-18",
-   "since": null,
-   "last_commit": "f814437d4b",
-   "last_date": "2026-12-18",
    "status": "research",
    "owner": "program",
    "note": "Opt-in (=1, off by default): double-staged GDN prefill schedule.",
@@ -58629,7 +58579,7 @@
    "reads": [
     {
      "file": "engine/include/strata/program/runtime_config.hpp",
-     "line": 110,
+     "line": 111,
      "backend": "cuda-hip",
      "fn": "flag"
     }
@@ -58643,11 +58593,6 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "f814437d4b",
-   "first_date": "2026-12-18",
-   "since": null,
-   "last_commit": "f814437d4b",
-   "last_date": "2026-12-18",
    "status": "research",
    "owner": "program",
    "note": "Opt-in (=1, off by default): whole-stage routed MoE prefill schedule.",
@@ -59025,6 +58970,62 @@
    "status": "research",
    "owner": "inkling2/cuda",
    "note": "Debug: synchronise after every prefill step to find which kernel faults (FIX-ENGINE).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PF_TERMINAL_PRUNE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 28726,
+     "backend": "cuda-hip",
+     "fn": "value"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "program",
+   "note": "Opt-in (=1, off by default): prunes unused non-terminal rows on final prefill layer.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PF_TERMINAL_PRUNE_WIDE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 5224,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "prefill",
+   "note": "Opt-in (=1, off by default): extends terminal-layer prefill pruning to wide batches.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -73024,13 +73025,13 @@
    "reads": [
     {
      "file": "engine/include/strata/program/runtime_config.hpp",
-     "line": 78,
+     "line": 79,
      "backend": "cuda-hip",
      "fn": "flag"
     },
     {
      "file": "engine/include/strata/program/runtime_config.hpp",
-     "line": 80,
+     "line": 81,
      "backend": "cuda-hip",
      "fn": "lookup"
     }
@@ -73044,11 +73045,6 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "f814437d4b",
-   "first_date": "2026-12-18",
-   "since": null,
-   "last_commit": "f814437d4b",
-   "last_date": "2026-12-18",
    "status": "research",
    "owner": "program",
    "note": "Opt-in (=1, off by default): queue-start memory scheduling in RuntimeConfig.",
@@ -82322,13 +82318,13 @@
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 12999,
+     "line": 13101,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 13063,
+     "line": 13165,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -90402,7 +90398,7 @@
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 366,
+     "line": 371,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -92861,7 +92857,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 1879,
+     "line": 1993,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -92889,7 +92885,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 1880,
+     "line": 1994,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -94751,6 +94747,5 @@
     "terminal/strata_control/qwen4_family.py": "STRP_PROFILE_ENV = \"STRATA_QWEN4_STRP_PROFILE\""
    }
   }
- ],
- "count": 2391
+ ]
 }

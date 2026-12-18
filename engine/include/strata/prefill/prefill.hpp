@@ -74,11 +74,11 @@ public:
     bool draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
                   std::string& err, const char** why = nullptr);
     Prefill();
-    explicit Prefill(const execution::RuntimePolicy& policy) : Prefill() {
-        prefill_policy_ = policy.prefill;
-        schedule_ = policy.schedule;
-        prepared_ = policy.prepared;
-        selector_op_ = policy.selector;
+    explicit Prefill(const execution::RuntimePolicy& policy):Prefill(){
+        prefill_policy_=policy.prefill;
+        schedule_=policy.schedule;
+        prepared_=policy.prepared;
+        selector_op_=policy.selector;
     }
     ~Prefill();
     Prefill(const Prefill&) = delete;
@@ -104,6 +104,8 @@ public:
     /// `tail` (>= 0, a fused layout only): the MMQ rows, in tokens, the layout holds for a chunk below the stream floor
     /// (loan_rules.hpp: a lent layout is sized for its segment's own short last chunk, not for floor - 1); -1: floor - 1.
     bool relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err, int64_t tail = -1);
+    // On the owning device, after graph capture and before lending any expert slots.
+    uint64_t prepare_residency(int64_t chunk,execution::ExecutionBudget budget);
     int64_t chunk() const;
 #ifdef STRATA_RTX30_CUDA
     int64_t chunk_max() const;

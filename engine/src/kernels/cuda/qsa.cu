@@ -121,9 +121,8 @@ void validate(const QsaShapes& s, const char* who) {
 __device__ __forceinline__ float h2f(uint16_t bits) { return f32_from_f16(bits); }
 
 __device__ __forceinline__ uint16_t store16(float v, memory::KvFormat storage) {
-    return storage == memory::KvFormat::Bf16 ? kv16::write_bf16(v) : f16_from_f32(v);
+    return storage==memory::KvFormat::Bf16 ? kv16::write_bf16(v) : f16_from_f32(v);
 }
-
 // ================= 1. kv_append =================
 
 __global__ void kv_append_kernel(uint16_t* __restrict__ k_pool, uint16_t* __restrict__ v_pool,
@@ -626,15 +625,13 @@ const int32_t* step_upload_width(int64_t width, const QsaShapes& s) {
 // buffer and forward this token's counts as the capacities.
 
 void kv_append_step(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, const int32_t* step,
-                    const float* kcur, const float* vcur, const QsaShapes& s, void* stream, const KvHostPools* host,
-                    memory::KvFormat storage) {
+                    const float* kcur, const float* vcur, const QsaShapes& s, void* stream, const KvHostPools* host, memory::KvFormat storage) {
     validate(s, "kv_append");
     if (step == nullptr) fail("kv_append: step is null");
     // The grid is the head x dim count, which is a CONSTANT - `kv_append` writes one cell.
     const long long n = s.n_head_kv * s.head_dim;
-    if (storage != memory::KvFormat::Fp16 && storage != memory::KvFormat::Bf16) fail("invalid 16-bit KV format");
-    strata::dispatch::Stats::get().note(storage == memory::KvFormat::Bf16 ? "kv_append_kernel_bf16"
-                                                                           : "kv_append_kernel_fp16");
+    if (storage!=memory::KvFormat::Fp16 && storage!=memory::KvFormat::Bf16) fail("invalid 16-bit KV format");
+    strata::dispatch::Stats::get().note(storage==memory::KvFormat::Bf16?"kv_append_kernel_bf16":"kv_append_kernel_fp16");
     kv_append_kernel<<<grid_for(n, THREADS), THREADS, 0, (cudaStream_t) stream>>>(
         k_pool, v_pool, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
         host ? *host : KvHostPools{}, storage);
@@ -654,9 +651,8 @@ void kv_append_steps(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_tab
     }
     const long long n = s.n_head_kv * s.head_dim;
     const dim3 grid(grid_for(n, 256), (unsigned) n_tokens);
-    if (storage != memory::KvFormat::Fp16 && storage != memory::KvFormat::Bf16) fail("invalid 16-bit KV format");
-    strata::dispatch::Stats::get().note(storage == memory::KvFormat::Bf16 ? "kv_append_steps_kernel_bf16"
-                                                                           : "kv_append_steps_kernel_fp16");
+    if (storage!=memory::KvFormat::Fp16 && storage!=memory::KvFormat::Bf16) fail("invalid 16-bit KV format");
+    strata::dispatch::Stats::get().note(storage==memory::KvFormat::Bf16?"kv_append_steps_kernel_bf16":"kv_append_steps_kernel_fp16");
     kv_append_steps_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(
         k_pool, v_pool, page_table, steps, step_stride, kcur, vcur, cur_stride, (int) s.n_head_kv, (int) s.head_dim,
         (int) s.page_size, host ? *host : KvHostPools{}, storage);
