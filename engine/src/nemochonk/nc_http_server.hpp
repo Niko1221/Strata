@@ -929,7 +929,7 @@ inline int run_openai_http_server(NcEngine& eng,
 
         while (client_alive && gen_cnt < max_tokens) {
             if (!consume_token(next_id)) break;
-            if (pl.mtp_loaded && temp <= 0.0f) {
+            if ((pl.mtp_loaded || opts.lookup_min_match > 0) && temp <= 0.0f) {
                 std::vector<int> step_toks;
                 if (!eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)) {
                     std::fprintf(stderr, "[nc-http] MTP step error: %s\n", err.c_str());
