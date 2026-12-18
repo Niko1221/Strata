@@ -80,3 +80,61 @@ def test_npu_server_engine_cancellation_and_missing_model(tmp_path: Path) -> Non
         pieces.append(piece)
         cancel.set()
     assert pieces == ["Hello"]
+
+
+def test_resolve_chat_template_precedence_and_in_memory_render(tmp_path: Path) -> None:
+    import json
+    from serve.frontend import ChatTemplate
+
+    model_dir = tmp_path / "ov-model"
+    model_dir.mkdir()
+    tok_dir = tmp_path / "tokenizer"
+    tok_dir.mkdir()
+    fallback = tmp_path / "global.jinja"
+    fallback.write_text("GLOBAL", encoding="utf-8")
+
+    # 5. Global fallback when nothing else exists
+    p, src, origin = npu_backend.resolve_chat_template({"model_path": str(model_dir)}, tok_dir, fallback)
+    assert p == fallback and src is None and origin == "strata_default"
+
+    # 4. Configured tokenizer_dir/chat_template.jinja
+    tok_tpl = tok_dir / "chat_template.jinja"
+    tok_tpl.write_text("TOKDIR", encoding="utf-8")
+    p, src, origin = npu_backend.resolve_chat_template({"model_path": str(model_dir)}, tok_dir, fallback)
+    assert p == tok_tpl and src is None and origin == "tokenizer_dir/chat_template.jinja"
+
+    # 3. model_dir/tokenizer_config.json (string chat_template, read in memory without writing to model_dir)
+    qwen25_tpl = (
+        "{%- for message in messages -%}"
+        "<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n"
+        "{%- endfor -%}"
+        "{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}"
+    )
+    (model_dir / "tokenizer_config.json").write_text(json.dumps({"chat_template": qwen25_tpl}), encoding="utf-8")
+    p, src, origin = npu_backend.resolve_chat_template({"model_path": str(model_dir)}, tok_dir, fallback)
+    assert p is None and src == qwen25_tpl and origin == "model_dir/tokenizer_config.json"
+    rendered = ChatTemplate(p, source=src).render([{"role": "user", "content": "7 * 9"}])
+    assert "<|im_start|>user\n7 * 9<|im_end|>" in rendered
+    assert "<think>" not in rendered
+
+    # 3b. model_dir/tokenizer_config.json with list-of-dicts format
+    (model_dir / "tokenizer_config.json").write_text(
+        json.dumps({"chat_template": [{"name": "tool", "template": "TOOL"}, {"name": "default", "template": qwen25_tpl}]}),
+        encoding="utf-8",
+    )
+    p, src, origin = npu_backend.resolve_chat_template({"model_path": str(model_dir)}, tok_dir, fallback)
+    assert p is None and src == qwen25_tpl and origin == "model_dir/tokenizer_config.json"
+
+    # 2. model_dir/chat_template.jinja beats tokenizer_config.json
+    model_jinja = model_dir / "chat_template.jinja"
+    model_jinja.write_text("MODEL_JINJA", encoding="utf-8")
+    p, src, origin = npu_backend.resolve_chat_template({"model_path": str(model_dir)}, tok_dir, fallback)
+    assert p == model_jinja and src is None and origin == "model_dir/chat_template.jinja"
+
+    # 1. Explicit chat_template_file (--chat-template) beats everything
+    explicit = tmp_path / "override.jinja"
+    explicit.write_text("EXPLICIT", encoding="utf-8")
+    p, src, origin = npu_backend.resolve_chat_template(
+        {"model_path": str(model_dir), "chat_template_file": str(explicit)}, tok_dir, fallback
+    )
+    assert p == explicit and src is None and origin == "explicit (override.jinja)"

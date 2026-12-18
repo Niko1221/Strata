@@ -51,7 +51,7 @@ class TemplateRequestError(jinja2.exceptions.TemplateError, ValueError):
 class ChatTemplate:
     """The model's chat template, rendered with the same Jinja settings as transformers' apply_chat_template."""
 
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path | None = None, *, source: str | None = None):
         def raise_exception(message):
             raise TemplateRequestError(message)
 
@@ -62,7 +62,12 @@ class ChatTemplate:
                                             extensions=["jinja2.ext.loopcontrols", _GenerationExtension])
         env.filters["tojson"] = tojson
         env.globals["raise_exception"] = raise_exception
-        self.source = Path(path).read_text(encoding="utf-8")
+        if source is not None:
+            self.source = str(source)
+        elif path is not None:
+            self.source = Path(path).read_text(encoding="utf-8")
+        else:
+            raise ValueError("ChatTemplate requires either a path or source string")
         self._is_hy4 = "<tool_calls{}>" in self.source or "<\uff5creasoning_mode" in self.source
         self._is_inkling2 = "<|content_invoke_tool_json|>" in self.source or "tool_declare<|content_xml|>" in self.source
         from serve import toolformat as _toolformat

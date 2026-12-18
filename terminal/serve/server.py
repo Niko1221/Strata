@@ -10320,9 +10320,16 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             cycle=getattr(a, "script_cycle", False),
             delay_s=getattr(a, "script_delay", 0.0) or 0.0), None, {}
     # the model's own chat template (exported with its tokenizer), else custom override, else the original model's
-    custom_tpl = Path(cfg["chat_template_file"]) if cfg.get("chat_template_file") else None
-    tpl = custom_tpl if (custom_tpl and custom_tpl.exists()) else (tpath / "chat_template.jinja")
-    svc = Service(engine, tok, ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja"),
+    if is_npu_backend:
+        from serve.npu_backend import resolve_chat_template
+        tpl_path, tpl_source, tpl_origin = resolve_chat_template(cfg, tpath, ROOT / "serve/chat_template.jinja")
+        print(f"[strata] chat template: {tpl_origin}", flush=True)
+        chat_tpl = ChatTemplate(tpl_path, source=tpl_source)
+    else:
+        custom_tpl = Path(cfg["chat_template_file"]) if cfg.get("chat_template_file") else None
+        tpl = custom_tpl if (custom_tpl and custom_tpl.exists()) else (tpath / "chat_template.jinja")
+        chat_tpl = ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja")
+    svc = Service(engine, tok, chat_tpl,
                   model_name=default_model_name(cfg), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))

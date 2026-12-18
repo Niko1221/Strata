@@ -1140,8 +1140,10 @@ def _run_custom_npu_launch(a: argparse.Namespace, *, machine: bool, fail) -> int
         "port": port,
     }
     if plan_only:
+        from serve.npu_backend import resolve_chat_template
+        _tpl_p, _tpl_s, tpl_origin = resolve_chat_template(cfg, cfg_dir / "tokenizer", Path(__file__).resolve().parents[2] / "serve" / "chat_template.jinja")
         if machine:
-            print(json.dumps({"schema_version": 1, "ok": True, "device": a.device, "npu": npu_dev, "provider": provider, "readiness": readiness, "hf": hf_info, "tier_plan": tier_plan, "config": cfg}, indent=2))
+            print(json.dumps({"schema_version": 1, "ok": True, "device": a.device, "npu": npu_dev, "provider": provider, "readiness": readiness, "chat_template": tpl_origin, "hf": hf_info, "tier_plan": tier_plan, "config": cfg}, indent=2))
         else:
             _say(f"Model:        {label} ({raw_model if hf_info else model_path})")
             if hf_info:
@@ -1149,6 +1151,7 @@ def _run_custom_npu_launch(a: argparse.Namespace, *, machine: bool, fail) -> int
             _say(f"Device:       {a.device} (provider: {provider}, NPU: {(npu_dev or {}).get('name', 'auto')})")
             devs = ", ".join(readiness.get("available_devices") or []) or "none"
             _say(f"Readiness:    hardware={'yes' if readiness['hardware_detected'] else 'no'} | genai={'yes' if readiness['genai_available'] else 'no'} | runtime={'yes' if readiness['runtime_initializable'] else 'no'} (devices: {devs})")
+            _say(f"Template:     {tpl_origin}")
             _say(f"Tier split:   mode={tier_plan['tier_mode']} | NPU={tier_plan['npu_gb']} GB | RAM={tier_plan['ram_gb']} GB | SSD={tier_plan['ssd_gb']} GB | fits={tier_plan['fits']}")
             if loras:
                 notes = [f"{x['name']} (scale={x['scale']}" + (f", {x['auto_action']}" if x.get("auto_action") else "") + ")" for x in loras]

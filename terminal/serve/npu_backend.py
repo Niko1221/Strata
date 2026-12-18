@@ -342,3 +342,74 @@ class NpuTokenEngine:
 
     def close(self) -> None:
         self.npu.stop()
+
+
+def _extract_tokenizer_config_template(config_path: Path) -> str | None:
+    """Read `chat_template` from a Hugging Face / OpenVINO `tokenizer_config.json` without writing anything."""
+    import json
+    try:
+        doc = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    raw = doc.get("chat_template")
+    if isinstance(raw, str) and raw.strip():
+        return raw
+    if isinstance(raw, list):
+        default_entry = next(
+            (e for e in raw if isinstance(e, dict) and e.get("name") == "default" and isinstance(e.get("template"), str) and e["template"].strip()),
+            None,
+        )
+        if default_entry is not None:
+            return default_entry["template"]
+        first_entry = next(
+            (e for e in raw if isinstance(e, dict) and isinstance(e.get("template"), str) and e["template"].strip()),
+            None,
+        )
+        if first_entry is not None:
+            return first_entry["template"]
+    return None
+
+
+def resolve_chat_template(
+    cfg: dict[str, Any],
+    tokenizer_dir: Path,
+    fallback_path: Path,
+) -> tuple[Path | None, str | None, str]:
+    """Resolve the chat template for an NPU model without mutating the model directory.
+
+    Precedence:
+      1. Explicit override (`cfg["chat_template_file"]` / `--chat-template`)
+      2. Model directory `chat_template.jinja`
+      3. Model directory `tokenizer_config.json` -> `chat_template` (loaded in memory)
+      4. Configured tokenizer directory `chat_template.jinja`
+      5. Global Strata fallback (`fallback_path`)
+
+    Returns `(template_path, template_source, origin_label)`.
+    """
+    explicit = cfg.get("chat_template_file")
+    if explicit:
+        ep = Path(str(explicit))
+        if ep.is_file():
+            return ep, None, f"explicit ({ep.name})"
+
+    raw_model = cfg.get("model_path") or cfg.get("custom_source")
+    if raw_model:
+        mp = Path(str(raw_model))
+        model_dir = mp if mp.is_dir() else mp.parent
+        if model_dir.is_dir():
+            jinja_file = model_dir / "chat_template.jinja"
+            if jinja_file.is_file():
+                return jinja_file, None, "model_dir/chat_template.jinja"
+            tok_cfg = model_dir / "tokenizer_config.json"
+            if tok_cfg.is_file():
+                extracted = _extract_tokenizer_config_template(tok_cfg)
+                if extracted:
+                    return None, extracted, "model_dir/tokenizer_config.json"
+
+    tok_tpl = Path(tokenizer_dir) / "chat_template.jinja"
+    if tok_tpl.is_file():
+        return tok_tpl, None, "tokenizer_dir/chat_template.jinja"
+
+    return Path(fallback_path), None, "strata_default"

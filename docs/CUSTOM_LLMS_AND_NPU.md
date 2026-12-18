@@ -139,6 +139,13 @@ Additional `strata launch` flags:
 >
 > **Important (Windows WMI Safety):** Following Strata's `#4975` / `#5185` rules, neither `terminal/strata_control/npu_probe.py` nor `app/host/server/hardware.mjs` calls WMI on Windows. Both read the `ComputeAccelerator` PnP registry class directly.
 >
+> **Important (Automatic Chat Template Discovery for NPU Models):** When launching an NPU model (`--model-path DIR --device npu`), Strata resolves the chat template in strict order without modifying `DIR`:
+> 1. Explicit `--chat-template FILE` (`chat_template_file` in config)
+> 2. `DIR/chat_template.jinja`
+> 3. `DIR/tokenizer_config.json` (`"chat_template"`, loaded in memory)
+> 4. Configured tokenizer directory `chat_template.jinja`
+> 5. Global Strata fallback (`terminal/serve/chat_template.jinja`)
+>
 > **Important (Intel Meteor Lake `NPU37XX` Quantization):** Meteor Lake NPUs (such as Intel Core Ultra 7 165U) require **channel-wise INT4** OpenVINO IR models (`*-int4-cw-ov`, e.g. `OpenVINO/Qwen2.5-Coder-1.5B-Instruct-int4-cw-ov`, `OpenVINO/Phi-3.5-mini-instruct-int4-cw-ov`, `OpenVINO/gemma-3-4b-it-int4-cw-ov`). Group-wise asymmetric `*-int4-ov` models fail `vpux-compiler` on `NPU37XX` with `Unsupported DequantizeOp configuration`.
 
 ---
