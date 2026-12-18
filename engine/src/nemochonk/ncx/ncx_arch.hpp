@@ -155,7 +155,7 @@ inline void arch_apply_env(ArchConfig& k) {
     k.scratch_div = env_int("NCX_SCRATCH_DIV", k.scratch_div);
     k.scratch_max = env_int("NCX_SCRATCH_MAX", k.scratch_max);
     if (const char* v = std::getenv("NCX_RESERVE_GIB")) k.reserve_gib = std::atof(v);
-    if (const char* v = std::getenv("NCX_OVERLAP")) k.overlap_copy = std::atoi(v) != 0;
+    if (const char* v = std::getenv("NCX_COPY_OVERLAP")) k.overlap_copy = std::atoi(v) != 0;
     if (const char* v = std::getenv("NCX_CPU_LINK_GBS")) k.cpu_off_link_gbs = (float)std::atof(v);
     if (const char* v = std::getenv("NCX_DRAFT")) k.drafting_default_on = std::atoi(v) != 0;
     if (const char* v = std::getenv("NCX_DCUT")) k.dcut = (float)std::atof(v);
