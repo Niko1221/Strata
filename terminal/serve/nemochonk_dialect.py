@@ -12,8 +12,8 @@ from __future__ import annotations
 import json
 
 THINK_OPEN, THINK_CLOSE = "[THINK]", "[/THINK]"
-CALLS_TAG, ARGS_TAG = "[CALLS]", "[ARGS]"
-_TAGS = (THINK_OPEN, THINK_CLOSE, CALLS_TAG)
+TOOL_CALLS_TAG, CALLS_TAG, ARGS_TAG = "[TOOL_CALLS]", "[CALLS]", "[ARGS]"
+_TAGS = (THINK_OPEN, THINK_CLOSE, TOOL_CALLS_TAG, CALLS_TAG)
 _MAX_TAG = max(len(t) for t in _TAGS)
 
 
@@ -53,7 +53,7 @@ def render_v15_prompt(
                 args = fn.get("arguments", {})
                 if not isinstance(args, str):
                     args = json.dumps(args, ensure_ascii=False)
-                parts.append(f"[CALLS]{name}[ARGS]{args}")
+                parts.append(f"[TOOL_CALLS]{name}[ARGS]{args}")
             parts.append("</s>")
         elif role == "tool":
             parts.append(f"[TOOL_RESULTS]{content}[/TOOL_RESULTS]")
@@ -146,7 +146,7 @@ class NemochonkDialect:
                     out.append("<think>")
                 elif which == THINK_CLOSE:
                     out.append("</think>")
-                elif which == CALLS_TAG:
+                elif which in (TOOL_CALLS_TAG, CALLS_TAG):
                     self.in_call = True
                     self.in_args = False
                     self.call_name = ""

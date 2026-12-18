@@ -90,3 +90,16 @@ class TestNemochonkTui(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+    def test_nemochonk_dialect_official_tool_calls_tag(self):
+        d = nemochonk_dialect.NemochonkDialect()
+        chunks = [
+            "[TOOL_CAL",
+            "LS]search_docs[AR",
+            "GS]{\"query\": \"strata\"}",
+        ]
+        out = "".join(d.feed(c) for c in chunks) + d.feed("", final=True)
+        self.assertEqual(
+            out,
+            "<tool_call>\n<function=search_docs>\n<parameter=query>\nstrata\n</parameter>\n</function>\n</tool_call>",
+        )
