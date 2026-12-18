@@ -54,6 +54,27 @@ def _render_content(content) -> str:
     return str(content or "")
 
 
+def _v15_tool(tool: dict) -> dict:
+    """Normalize an OpenAI or unwrapped Strata tool dict to Mistral v15's canonical shape.
+
+    `frontend.openai_to_messages()` and `responses.request_tools()` unwrap OpenAI tools into bare
+    function dicts for Qwen Jinja templates. Mistral v15 (`mistral-common` `InstructTokenizerV15`,
+    `instruct.py:552-553`, and `mistralai-NemoChonk.jinja`) expects `{"type": "function",
+    "function": {"name", "description", "parameters"}}` with `strict` and any extra keys dropped.
+    """
+    if not isinstance(tool, dict):
+        return tool
+    fn = tool["function"] if isinstance(tool.get("function"), dict) else tool
+    return {
+        "type": "function",
+        "function": {
+            "name": fn.get("name", ""),
+            "description": fn.get("description") or "",
+            "parameters": fn.get("parameters") if fn.get("parameters") is not None else {},
+        },
+    }
+
+
 def render_v15_prompt(
     messages: list[dict],
     tools: list[dict] | None = None,
@@ -61,11 +82,11 @@ def render_v15_prompt(
 ) -> str:
     """Render OpenAI-style messages into Mistral v15 chat format.
 
-    Matches `engine/src/nemochonk/nc_tekken.hpp::encode_chat_v15_messages`:
-    `<s>`, `[SYSTEM_PROMPT]...[/SYSTEM_PROMPT]`, `[MODEL_SETTINGS]...[/MODEL_SETTINGS]`,
-    turns (`[INST]...[/INST]`, assistant + `</s>`, `[TOOL_RESULTS]...[/TOOL_RESULTS]`),
-    and trailing `[THINK][/THINK]` when `reasoning_effort == "none"` and the last message
-    is not from `assistant`.
+    Matches `mistral-common` `InstructTokenizerV15` and `mistralai-NemoChonk.jinja`:
+    `<s>`, `[SYSTEM_PROMPT]...[/SYSTEM_PROMPT]`, `[AVAILABLE_TOOLS]...[/AVAILABLE_TOOLS]`,
+    `[MODEL_SETTINGS]...[/MODEL_SETTINGS]`, turns (`[INST]...[/INST]`, assistant + `</s>`,
+    `[TOOL_RESULTS]...[/TOOL_RESULTS]`), and trailing `[THINK][/THINK]` when
+    `reasoning_effort == "none"` and the last message is not from `assistant`.
     """
     parts: list[str] = ["<s>"]
 
@@ -76,7 +97,8 @@ def render_v15_prompt(
     if sys_chunks:
         parts.append("[SYSTEM_PROMPT]" + "\n\n".join(sys_chunks) + "[/SYSTEM_PROMPT]")
     if tools:
-        parts.append("[AVAILABLE_TOOLS]" + json.dumps(tools, ensure_ascii=False, separators=(",", ":")) + "[/AVAILABLE_TOOLS]")
+        v15_tools = [_v15_tool(t) for t in tools]
+        parts.append("[AVAILABLE_TOOLS]" + json.dumps(v15_tools, ensure_ascii=False) + "[/AVAILABLE_TOOLS]")
 
     if reasoning_effort and reasoning_effort != "none":
         eff = "max" if reasoning_effort == "xhigh" else reasoning_effort
