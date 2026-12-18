@@ -15,8 +15,10 @@
 // never takes a CPU that shares a core with a worker (that would steal the worker's cycles): with nothing spare the
 // feature does nothing.  A list (`--aux-cpus 24,26`) is taken as given, minus the host's CPU and the workers' CPUs.
 //
-// Linux only (the other systems get empty functions).  Header-only on purpose: the callers sit in four libraries that
-// do not link each other.  No output of the engine depends on where a thread runs.
+// Linux and Windows (the other systems get empty functions).  Header-only on purpose: the callers sit in four libraries
+// that do not link each other.  Windows places the threads by the process's default CPU Sets: the functions a library
+// calls for one thread do nothing there, and those the program calls are in src/kernels/cpu/aux_cpus_win.cpp.
+//  No output of the engine depends on where a thread runs.
 #pragma once
 
 #include "strata/platform/thread_name.hpp"
@@ -374,8 +376,8 @@ inline std::vector<LogicalCpu> read_topology(const std::vector<int>& cpus) {
 
 /// Works the plan out once the pool exists: `host_cpu` is the CPU the host thread is pinned to (-1: unknown) and
 /// `worker_cpus` the CPUs of the pool's workers.  With the start-up setting on, the placement starts now.  Returns one
-/// line for the log.
-inline std::string set_topology(int host_cpu, const std::vector<int>& worker_cpus) {
+/// line for the log.  The workers without a CPU of their own only matter on Windows: here they are owned threads.
+inline std::string set_topology(int host_cpu, const std::vector<int>& worker_cpus, int /*floating_workers*/ = 0) {
     detail::State& s = detail::state();
     std::vector<int> plan;
     std::string note;
@@ -404,22 +406,34 @@ inline std::string set_topology(int host_cpu, const std::vector<int>& worker_cpu
             : plan.empty() ? " (nothing to do)" : " (on; " + std::to_string(moved) + " threads placed so far)");
 }
 
-#else  // not Linux: the same names, doing nothing
+#else
 
+#if defined(_WIN32)   // src/kernels/cpu/aux_cpus_win.cpp; see there
+bool configure(const std::string& spec, std::string& err);
+void set_enabled(bool on);
+bool enabled();
+std::vector<int> plan();
+std::vector<LogicalCpu> read_topology(const std::vector<int>& cpus);
+/// `floating_workers`: the pool's workers without a CPU of their own; with any, nothing is placed.
+std::string set_topology(int host_cpu, const std::vector<int>& worker_cpus, int floating_workers = 0);
+#else   // neither Linux nor Windows: the same names, doing nothing
 inline bool configure(const std::string& spec, std::string& err) {
     Config cfg;
     return parse_spec(spec, cfg, err);
 }
+inline void set_enabled(bool) {}
+inline bool enabled() { return false; }
+inline std::vector<int> plan() { return {}; }
+inline std::string set_topology(int, const std::vector<int>&, int = 0) { return "strata aux cpus: not available on this system"; }
+#endif
+
+// nothing to do for a single thread: the process default places it (Windows), or nothing does
 inline void note_owned_thread() {}
 inline int sweep() { return 0; }
 inline void pin_current_thread() {}
 inline int restore() { return 0; }
-inline void set_enabled(bool) {}
-inline bool enabled() { return false; }
 inline bool place_off_host() { return false; }   // (a new thread does not inherit the host's CPU set here)
 inline int release_host_inheritors() { return 0; }
-inline std::vector<int> plan() { return {}; }
-inline std::string set_topology(int, const std::vector<int>&) { return "strata aux cpus: not available on this system"; }
 
 #endif
 

@@ -5123,7 +5123,7 @@ int main(int argc, char **argv) try {
         const auto& cores = pool.worker_cores();
         const auto n = std::min<size_t>(pool.workers(), cores.size());
         std::fprintf(stderr, "%s\n", strata::aux_cpus::set_topology(
-            ht.host_core, std::vector<int>(cores.begin(), cores.begin() + n)).c_str());
+            ht.host_core, std::vector<int>(cores.begin(), cores.begin() + n), pool.workers() - (int) n).c_str());
     }
     const bool aux_start = strata::aux_cpus::enabled();
     if (o.no_ple_prefetch) strata::kernels::ple_prefetch_enable(false);
