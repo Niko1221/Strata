@@ -9,6 +9,26 @@ EXE_PREFIX = "strata-nemochonk"
 REFERENCE = "component:strata-nemochonk"
 END_TEXTS = ("</s>",)
 READY_WINDOW_S = 600.0
+NO_IMAGES_REPLY = "this NemoChonk server was started without a vision projector (--mmproj), so it cannot read images"
+_LITERAL_MARKERS = (
+    "[IMG]",
+    "[IMG_BREAK]",
+    "[IMG_END]",
+    "[INST]",
+    "[/INST]",
+    "[SYSTEM_PROMPT]",
+    "[/SYSTEM_PROMPT]",
+    "[MODEL_SETTINGS]",
+    "[/MODEL_SETTINGS]",
+    "[AVAILABLE_TOOLS]",
+    "[/AVAILABLE_TOOLS]",
+    "[TOOL_RESULTS]",
+    "[/TOOL_RESULTS]",
+    "[TOOL_CALLS]",
+    "[ARGS]",
+    "[THINK]",
+    "[/THINK]",
+)
 
 REFUSED = {
     "logprobs": "logprobs: not supported by strata-nemochonk",
@@ -101,6 +121,40 @@ def refuse(engine, req: dict) -> None:
         v = req.get(key)
         if isinstance(v, (int, float)) and not isinstance(v, bool) and float(v) != 0.0:
             raise ValueError(REFUSED[key])
+
+
+def encode_path(path) -> str:
+    """A file path as the protocol's `image=` value: spaces as %20 and percent signs as %25."""
+    from serve import hy4_kind
+
+    return hy4_kind.encode_path(path)
+
+
+def write_images(sources, load, normalize, cancel=None, folder=None) -> list[str]:
+    """Normalize and write request images to temporary files in prompt order for `strata-nemochonk --serve`."""
+    import tempfile
+    from serve import hy4_kind
+
+    return hy4_kind.write_images(
+        sources,
+        load,
+        normalize,
+        cancel,
+        folder or Path(tempfile.gettempdir()) / "strata-nemochonk-images",
+    )
+
+
+def literal_tags(tokenizer) -> list[str]:
+    """Tekken v15 special markers that must stay literal text when written inside user/tool messages."""
+    tags: list[str] = list(_LITERAL_MARKERS)
+    types = getattr(tokenizer, "token_types", None) or []
+    toks = getattr(tokenizer, "tokens", None) or []
+    seen = set(tags)
+    for i, ty in enumerate(types):
+        if ty == 4 and i < len(toks) and toks[i] not in seen:
+            seen.add(toks[i])
+            tags.append(toks[i])
+    return tags
 
 
 def end_ids(tokenizer) -> set[int]:

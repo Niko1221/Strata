@@ -2934,6 +2934,19 @@ static bool test_prefix_split_pos() {
     return ok;
 }
 
+static bool test_decode_serve_path() {
+    bool ok = true;
+    ok &= (nc_decode_serve_path("/tmp/a.png") == "/tmp/a.png");
+    ok &= (nc_decode_serve_path("/tmp/my%20pic%251.png") == "/tmp/my pic%1.png");
+    // Single-pass decode: `%2520` must become literal `%20`, never a space.
+    ok &= (nc_decode_serve_path("a%2520b") == "a%20b");
+    ok &= (nc_decode_serve_path("trail%") == "trail%");
+    ok &= (nc_decode_serve_path("") == "");
+    std::printf("[%s] Serve image path percent-decoding: %s\n",
+                ok ? "PASS/CHECK" : "FAIL", ok ? "OK" : "FAIL");
+    return ok;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -2976,6 +2989,7 @@ int main() {
     ok &= test_max_verify_drafts();
     ok &= test_rollback_copy();
     ok &= test_prefix_split_pos();
+    ok &= test_decode_serve_path();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

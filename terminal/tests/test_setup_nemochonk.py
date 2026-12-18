@@ -573,6 +573,70 @@ class TestNemochonkTui(unittest.TestCase):
             (unrepairable / "vocab.json").write_text((out / "vocab.json").read_text(encoding="utf-8"), encoding="utf-8")
             self.assertFalse(server._ensure_shape_tokenizer({"arch": "nemochonk", "args": ["--model", str(Path(tmp) / "missing.gguf")]}, unrepairable))
 
+    def test_nemochonk_monitor_telemetry_and_vision_plumbing(self):
+        from serve import nemochonk_dialect, nemochonk_kind
+
+        # 1. Monitor INFO + DONE parsing (Experts in VRAM bar + Hit % column)
+        eng = object.__new__(server.StrataEngine)
+        eng.info = {}
+        eng.last = {}
+        eng._update_info(
+            "INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=1 blocks=44 vocab=262144 "
+            "chunk=1024 vram_experts=4032/4096 expert_slots=4032 experts=4096 expert_cache_mib=36120 mtp=1 images=1"
+        )
+        self.assertEqual(eng.info["expert_slots"], 4032)
+        self.assertEqual(eng.info["experts"], 4096)
+        self.assertEqual(eng.info["expert_cache_mib"], 36120)
+        self.assertEqual(eng.info["images"], 1)
+
+        eng._parse_done("DONE 64 512 480.00 410.00 stop 42 50 128 31744 32000")
+        self.assertEqual(eng.last["hits"], 31744)
+        self.assertEqual(eng.last["lookups"], 32000)
+        self.assertEqual(eng.last["reused"], 128)
+
+        # 2. has_vision() reflects INFO images=1 for nemochonk engines
+        class _FakeTok:
+            control_tokens = ["[IMG]", "[INST]", "[/INST]"]
+            token_types = []
+            tokens = []
+            def encode(self, text, parse_special=True):
+                return [2] if text == "</s>" else [1]
+
+        eng.nemochonk_engine = True
+        svc = server.Service(eng, _FakeTok(), None, model_name="nemochonk-nano")
+        self.assertTrue(svc.has_vision())
+        eng.info["images"] = 0
+        self.assertFalse(svc.has_vision())
+
+        # 3. Multimodal v15 prompt rendering inserts [IMG] placeholders in exact order
+        prompt = nemochonk_dialect.render_v15_prompt(
+            [
+                {"role": "system", "content": "Be brief."},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image", "source": "data:image/png;base64,AAA"},
+                        {"type": "text", "text": " vs "},
+                        {"type": "image", "source": "data:image/png;base64,BBB"},
+                    ],
+                },
+            ],
+            reasoning_effort="none",
+        )
+        self.assertEqual(
+            prompt,
+            "<s>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][INST][IMG] vs [IMG][/INST][THINK][/THINK]",
+        )
+
+        # 4. sampling_keys emits percent-encoded image= keys for nemochonk
+        keys = server.StrataEngine.sampling_keys(
+            {"temperature": 0.2, "strata_hy4_images": ["/tmp/my pic%1.png", "/tmp/b.jpg"]},
+            nemochonk=True,
+        )
+        self.assertIn("image=/tmp/my%20pic%251.png", keys)
+        self.assertIn("image=/tmp/b.jpg", keys)
+        self.assertIn("[IMG]", nemochonk_kind.literal_tags(_FakeTok()))
+
 
 if __name__ == "__main__":
     unittest.main()

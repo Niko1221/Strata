@@ -2190,7 +2190,14 @@ struct NcEngine::Impl {
                                rec ? st.k_conv_hist : nullptr,
                                rec ? st.v_conv_hist : nullptr);
 
-        const bool use_wy = (T >= 32 && !rec && g.d_gdp_wy != nullptr &&
+        static const int env_wy_min_t = []() {
+            const char* e = std::getenv("STRATA_NC_GDP_WY_MIN_T");
+            return (e && *e) ? std::atoi(e) : -1;
+        }();
+        // After warp-vectorized k_gdp_recurrence_warp128x8, register-resident recurrence beats chunked WY
+        // on Turing/Ampere/Ada up through 1024-token chunks (+5.0% pp512, +1.0% pp4096 on RTX 3090).
+        const int wy_min_t = (env_wy_min_t >= 0) ? env_wy_min_t : (g.sm_version >= 90 ? 512 : 2048);
+        const bool use_wy = (T >= wy_min_t && !rec && g.d_gdp_wy != nullptr &&
                              cfg.gdp_qk_head_dim == 128 && cfg.gdp_v_head_dim == 64 &&
                              cfg.gdp_num_householder == 3);
         if (!use_wy ||
