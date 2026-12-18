@@ -1831,6 +1831,16 @@ bool router_shared_coop_r97(const RouterSharedCoopArgsR97& a, int n_tok, void* s
 #endif
 }
 
+int shared_expert_w64_tc_min_tok() {
+#if !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
+    const int m = sh_w64_tc::mode();
+    if (m <= 0) return 0;
+    return (m >= 2) ? 9 : 24;
+#else
+    return 0;
+#endif
+}
+
 void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, const NativeSharedWeights& nw,
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
 #ifdef STRATA_WITH_LOOP
@@ -1856,14 +1866,37 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
 #if !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
     bool w64_tc_gate_done = false;
     const bool want_w64_gate = !gate_deferred && native_bf16 && batch && n_tok > 1;
+    bool w64_tc_ran = false;
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION) && (STRATA_VERIFY_MAX_T > 16)
+    if (n_tok > 16 && n_tok <= 32 && nw.gate_type == 8 && nw.up_type == 8
 #ifdef STRATA_WITH_LOOP
-    const bool w64_tc_ran = !has_sh_lora &&
-                            sh_w64_tc::launch(n_tok, x, nw, x_q8_1, gate_inp_bf16, gate, g, out, n_embd, n_ff,
-                                              want_w64_gate, w64_tc_gate_done, cs);
-#else
-    const bool w64_tc_ran = sh_w64_tc::launch(n_tok, x, nw, x_q8_1, gate_inp_bf16, gate, g, out, n_embd, n_ff,
-                                              want_w64_gate, w64_tc_gate_done, cs);
+        && !has_sh_lora
 #endif
+        && native_t32_dense_exact_q8_multi(x_q8_1, (int) n_embd, n_tok,
+                                           nw.gate_data, gate, (int) n_ff,
+                                           nw.up_data, up, (int) n_ff,
+                                           nullptr, nullptr, 0, stream)) {
+        const int n_sh = (int) (n_ff * n_tok);
+        if (fused_swiglu_q81_enabled()) {
+            native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
+        } else {
+            native_swiglu_kernel<<<(unsigned) ((n_sh + THREADS - 1) / THREADS), THREADS, 0, cs>>>(gate, up, gate, n_sh);
+            native_quantize_q8_1(gate, nw.q8_1, (int) n_ff, n_tok, stream);
+        }
+        native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+        w64_tc_ran = true;
+    }
+#endif
+    if (!w64_tc_ran) {
+#ifdef STRATA_WITH_LOOP
+        w64_tc_ran = !has_sh_lora &&
+                     sh_w64_tc::launch(n_tok, x, nw, x_q8_1, gate_inp_bf16, gate, g, out, n_embd, n_ff,
+                                       want_w64_gate, w64_tc_gate_done, cs);
+#else
+        w64_tc_ran = sh_w64_tc::launch(n_tok, x, nw, x_q8_1, gate_inp_bf16, gate, g, out, n_embd, n_ff,
+                                       want_w64_gate, w64_tc_gate_done, cs);
+#endif
+    }
     if (w64_tc_ran && w64_tc_gate_done) {
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));
@@ -1889,7 +1922,12 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         native_q8_1_interleave(x_q8_1, nw.q8_1_il, (int) n_embd, n_tok, stream);
         native_mmvq_il(nw.gate_type, nw.gate_data, x_q8_1, nw.q8_1_il, gate, (int) n_embd, (int) n_ff, n_tok, stream);
         native_mmvq_il(nw.up_type, nw.up_data, x_q8_1, nw.q8_1_il, up, (int) n_embd, (int) n_ff, n_tok, stream);
-    } else if (!((pair
+    } else if (!(nw.gate_type == 8 && nw.up_type == 8 &&
+                 native_q8_0_tc_exact_v2_multi(x_q8_1, (int) n_embd, n_tok,
+                                               nw.gate_data, gate, (int) n_ff,
+                                               nw.up_data, up, (int) n_ff,
+                                               nullptr, nullptr, 0, stream)) &&
+               !((pair
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
                   || ((strata::core::r9700_q4_mmvq_lds() || strata::core::kqp_amd_dec()) && n_tok <= 16)
                   || (strata::core::kqp_amd_wmma_dense() && n_tok >= 4 && n_tok <= 128)
