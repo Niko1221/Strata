@@ -175,6 +175,35 @@ class StaysReasoning(Feeds):
         self.stays("Reading it now:" + self.CALL, tools=[])
 
 
+class Dialects(unittest.TestCase):
+    HY4 = ("<tool_calls:opensource><tool_call:opensource>read<arg_key:opensource>path</arg_key:opensource><arg_value:opensource>a.go</arg_value:opensource>"
+           "</tool_call:opensource></tool_calls:opensource>")
+
+    def feed(self, cls, text, step, **kw):
+        p = cls(thinking=True, tools=TOOLS, stream_tools=True, recover=True, **kw)
+        ev = []
+        for k in range(0, len(text), step):
+            ev += p.feed(text[k:k + step])
+        return ev + p.finish("stop")
+
+    def test_hy4_calls_after_prose_in_its_thinking(self):
+        # the tagged call of Hy4-Flash is translated to the same text: written behind its prose it was lost the same way
+        from serve.frontend import Hy4OutputParser
+        for step in (1, 7, 100000):
+            ev = self.feed(Hy4OutputParser, "plan the read now:" + self.HY4, step)
+            self.assertEqual(calls(ev), [("read", {"path": "a.go"})], step)
+            self.assertEqual(kind(ev, "reasoning"), "plan the read now:", step)
+
+    def test_the_json_form_is_not_read_behind_prose_in_the_thinking(self):
+        # the rescue reads the template's XML form only; the JSON wrapper of Qwen3 / Hermes in the thinking is as before
+        from serve.frontend import JsonOutputParser
+        text = 'plan:<tool_call>\n{"name": "read", "arguments": {"path": "a.go"}}\n</tool_call>'
+        for step in (1, 100000):
+            ev = self.feed(JsonOutputParser, text, step)
+            self.assertEqual(calls(ev), [], step)
+            self.assertEqual(kind(ev, "reasoning"), text, step)
+
+
 class Answer(unittest.TestCase):
     def test_a_call_in_the_answer_is_unchanged(self):
         for step in (1, 7, 100000):
