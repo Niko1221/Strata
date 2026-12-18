@@ -29,6 +29,7 @@ void launch_decode_f32(int code, const uint8_t* src, int rows, int cols, bool fw
 void launch_gather_embed(const __nv_bfloat16* table, const int* d_ids, int T, int H, __nv_bfloat16* out, cudaStream_t st);
 extern void (*g_probe)(const char*);
 extern int g_expert_mode;
+void set_expert_shapes(int w1r, int w2p);
 void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaStream_t st);
 void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale,
                          const uint8_t* e8p, ExpertScratch& sc, cudaStream_t st);

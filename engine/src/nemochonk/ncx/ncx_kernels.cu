@@ -7,12 +7,6 @@
 #include <cstdio>
 #include <cstdlib>
 
-#ifndef NCX_W1R
-#define NCX_W1R 4
-#endif
-#ifndef NCX_W2P
-#define NCX_W2P 4
-#endif
 
 namespace ncx {
 
@@ -119,6 +113,7 @@ __global__ void k_latent_prep(const __nv_bfloat16* __restrict__ z, int L, float*
 }
 
 // W1: h[p][r] = dot(row r of w1 (4096 x 768), x), one warp per row; grid (4096/8, P)
+template <int NCX_W1R>
 __global__ void k_expert_w1(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
                             const __nv_bfloat16* __restrict__ zb, const uint8_t* __restrict__ e8p, int K10,
                             float* __restrict__ h) {
@@ -192,6 +187,7 @@ __global__ void k_expert_act(const ExpDesc* __restrict__ tab, const int* __restr
 }
 
 // W2: y[p][r] = dot(row r of w2 (768 x 4096), a[p]); grid (768/8, P)
+template <int NCX_W2P>
 __global__ void k_expert_w2(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
                             const float* __restrict__ hbuf, float clamp_scale, const uint8_t* __restrict__ e8p, float* __restrict__ y) {
     constexpr int ROWS = 768, COLS = 4096;
@@ -259,6 +255,8 @@ __global__ void k_expert_combine(const float* __restrict__ y, const float* __res
 
 void (*g_probe)(const char*) = nullptr;
 int g_expert_mode = 0;  // kbench only: 1 = w1 kernel only, 2 = w2 kernel only
+int g_w1r = 4, g_w2p = 4;  // launch shapes from the arch table (ncx_arch.hpp)
+void set_expert_shapes(int w1r, int w2p) { g_w1r = w1r; g_w2p = w2p; }
 void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaStream_t st) {
     sc.z = z;  // the latent transform now happens inside the w1 kernel (no separate launch)
 }
@@ -267,9 +265,23 @@ void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pair
                          const uint8_t* e8p, ExpertScratch& sc, cudaStream_t st) {
     if (np <= 0) return;
     if (g_probe) g_probe("x_prep");
-    if (g_expert_mode != 2) k_expert_w1<<<dim3(4096 / (8 * NCX_W1R), np), 256, 0, st>>>(tab, d_ids, d_pairs, sc.z, e8p, K10, sc.h);
+    if (g_expert_mode != 2) {
+        const dim3 g1(4096 / (8 * g_w1r), np);
+        switch (g_w1r) {
+            case 1: k_expert_w1<1><<<g1, 256, 0, st>>>(tab, d_ids, d_pairs, sc.z, e8p, K10, sc.h); break;
+            case 2: k_expert_w1<2><<<g1, 256, 0, st>>>(tab, d_ids, d_pairs, sc.z, e8p, K10, sc.h); break;
+            default: k_expert_w1<4><<<g1, 256, 0, st>>>(tab, d_ids, d_pairs, sc.z, e8p, K10, sc.h); break;
+        }
+    }
     if (g_probe) g_probe("x_w1");
-    if (g_expert_mode != 1) k_expert_w2<<<dim3(768 / (8 * NCX_W2P), np), 256, 4096 * sizeof(float), st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, e8p, sc.y);
+    if (g_expert_mode != 1) {
+        const dim3 g2(768 / (8 * g_w2p), np);
+        switch (g_w2p) {
+            case 1: k_expert_w2<1><<<g2, 256, 4096 * sizeof(float), st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, e8p, sc.y); break;
+            case 2: k_expert_w2<2><<<g2, 256, 4096 * sizeof(float), st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, e8p, sc.y); break;
+            default: k_expert_w2<4><<<g2, 256, 4096 * sizeof(float), st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, e8p, sc.y); break;
+        }
+    }
     if (g_probe) g_probe("x_w2");
 }
 void launch_expert_combine(const float* y, const float* wts, int T, int K10, __nv_bfloat16* z_out, cudaStream_t st) {

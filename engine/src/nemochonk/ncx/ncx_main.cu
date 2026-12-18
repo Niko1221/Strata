@@ -11,6 +11,7 @@
 //   ncx golden  --model PACK --prompts prompts.json --out DIR [--max-prompts N]   teacher-forced top-64 + lse per position
 //   ncx dumptaps --model PACK --ids ... --taps DIR    streams after every block (first 24 tokens), float32
 #include "nc_kernels.cuh"
+#include "ncx_arch.hpp"
 #include "ncx_kernels.hpp"
 #include "ncx_pack.hpp"
 #include "ncx_vision.hpp"
@@ -195,6 +196,9 @@ struct Engine {
     // ---- optional per-phase GPU timing (NCX_PROF=1): intervals between event marks attributed to the tag of the later mark
     bool use_graph = std::getenv("NCX_NO_GRAPH") == nullptr;
     bool use_fused = std::getenv("NCX_NO_FUSED") == nullptr;
+    ncx::ArchInfo arch;
+    ncx::ArchConfig acfg;
+    bool arch_ready = false;
     bool img_active = false;
     std::vector<uint16_t> img_emb;  // [img_count, 3072] bf16 rows from the vision encoder
     size_t img_count = 0, img_next = 0;
@@ -433,7 +437,7 @@ struct Engine {
         const double budget = (cap_gib > 0 ? std::min(total_gib, cap_gib) : total_gib);
         p.budget = budget;
         const double fixed = p.ctx_gib + p.trunk + p.state + p.scratch + vision_gib_plan;
-        const double avail = budget - fixed - 0.375;
+        const double avail = budget - fixed - acfg.reserve_gib;
         if (e_total / GIB + 0.0625 <= avail) { p.full = true; p.experts = e_total / GIB; }
         else {
             p.full = false;
@@ -513,6 +517,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     {
         size_t fb0 = 0, tb0 = 0;
         cudaMemGetInfo(&fb0, &tb0);
+        if (!arch_ready) { ncx::detect_arch(0, arch); acfg = ncx::arch_table(arch.cls); ncx::arch_apply_env(acfg); ncx::set_expert_shapes(acfg.w1_rows_per_warp, acfg.w2_passes); ncx::arch_print(arch, acfg); arch_ready = true; }
         Plan p = plan(tb0 / 1073741824.0, vram_cap_gib);
         plan_total_gib = p.total;
         std::fprintf(stderr, "[ncx] PLAN: context %.2f + trunk %.2f + state %.2f + scratch %.2f + experts %.2f (%s%s) = %.2f GiB of budget %.2f GiB\n", p.ctx_gib, p.trunk,
@@ -717,7 +722,7 @@ void Engine::setup_experts() {
     const size_t used_now = tb - fb;
     size_t budget_total = tb;
     if (vram_cap_gib > 0) budget_total = std::min<size_t>(tb, (size_t)(vram_cap_gib * 1073741824.0));
-    const size_t reserve = (size_t)(384ull << 20) + (size_t)(vision_gib_plan * 1073741824.0);
+    const size_t reserve = (size_t)(acfg.reserve_gib * 1073741824.0) + (size_t)(vision_gib_plan * 1073741824.0);
     const size_t avail = budget_total > used_now + reserve ? budget_total - used_now - reserve : 0;
     uint32_t max_slab = 0;
     for (auto& x : pack.experts) max_slab = std::max(max_slab, x.bytes);
@@ -781,7 +786,7 @@ void Engine::setup_experts() {
     // ---- POOL ----
     tier.nslots = (int)std::min<size_t>(total_experts, avail / tier.slot_bytes);
     if (tier.nslots < 24) { std::fprintf(stderr, "[ncx] VRAM budget too small for the expert pool (%d slots)\n", tier.nslots); std::exit(6); }
-    tier.nscratch = std::min(std::max(16, tier.nslots / 8), 128);
+    tier.nscratch = std::min(std::max(acfg.scratch_min, tier.nslots / std::max(1, acfg.scratch_div)), acfg.scratch_max);
     tier.nscratch = std::min(tier.nscratch, tier.nslots / 2);
     const size_t pool_bytes = (size_t)tier.nslots * tier.slot_bytes;
     planned_bytes = used_now + pool_bytes;
@@ -1072,7 +1077,7 @@ void Engine::forward(const int* ids, int T) {
     };
     // T == 1 decode in FULL mode: the position-independent runs of layers (everything but the DSA layers, whose kernels take
     // the KV position as an argument) are captured once as CUDA graphs and replayed with one launch per run
-    const bool graphs = use_graph && T <= 8 && tier.full && taps_dir.empty() && !prof;
+    const bool graphs = use_graph && acfg.graphs && T <= acfg.graph_max_t && tier.full && taps_dir.empty() && !prof;
     const int nl = (int)L.size();
     for (int i = 0; i < nl;) {
         if (graphs && L[(size_t)i].mixer != 2) {
@@ -1209,7 +1214,7 @@ int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: ncx s5check|run|golden|dumptaps --model PACK ...\n"); return 1; }
     std::string cmd = argv[1], model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file;
     bool vision_gpu = false;
-    int gen = 0, max_prompts = 1 << 30, ctx = 8192, tmax = 512, first = 0;
+    int gen = 0, max_prompts = 1 << 30, ctx = 8192, tmax = -1, first = 0;
     double vram_cap = 0, ram_gib_arg = -1, plan_total = 0;
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
@@ -1233,6 +1238,11 @@ int main(int argc, char** argv) {
         else if (a == "--vram-gib") vram_cap = std::atof(nx().c_str());
         else if (a == "--gpu-total-gib") plan_total = std::atof(nx().c_str());
         else if (a == "--ram-gib") ram_gib_arg = std::atof(nx().c_str());
+    }
+    if (tmax <= 0) {
+        ncx::ArchInfo ai0;
+        tmax = 512;
+        if (cudaSetDevice(0) == cudaSuccess && ncx::detect_arch(0, ai0)) { ncx::ArchConfig ac0 = ncx::arch_table(ai0.cls); ncx::arch_apply_env(ac0); tmax = ac0.default_tmax; }
     }
     if (cmd == "s5check") return cmd_s5check(model);
     if (cmd == "plan") {

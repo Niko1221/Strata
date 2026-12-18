@@ -1,0 +1,160 @@
+// ncx_arch.hpp - ARCH FRAME: NVIDIA architecture classes and the per-class tuning table of the ncx runtime.
+//
+// Why: one set of kernel shapes does not fit every card (Strata keeps separate paths per class for Qwen4 / Inkling-2:
+// core/nv_defaults.hpp, core/ink_sm120_table.hpp, inkling2/cuda/ink_rtx5090_cfg.cuh ...). This file is the small frame for
+// NemoChonk: detect the class once at load, pick a ArchConfig from the table, let env variables override single fields.
+// Rules (same as nv_defaults.hpp): a user override always wins; the table is used only when every visible device is in the
+// same class; every entry says which card measured it - an entry with measured == false is a COPY of the PRO 6000 numbers
+// waiting for its lane to measure and fill it in (tokens + golden must be checked per class before flipping `measured`).
+//
+//   BW_BIG    RTX 5090, RTX PRO 6000 (GB202, 170/188 SMs, 96-128 MB L2, 1.8 TB/s)        sm_120   -> measured: PRO 6000
+//   BW_SMALL  5080, 5070 Ti, 5070, 5060 Ti, 5050, PRO 4000/5000 (fewer SMs, smaller L2)  sm_120   -> nc-vast
+//   ADA       RTX 40 series / L40S / 6000 Ada                                            sm_89    -> nc-vast
+//   AMPERE    RTX 30 series / A100 / A6000                                               sm_80/86 -> nc-sm86
+//   GB10      DGX Spark (UMA)                                                            sm_121   -> nc-spark
+//   TURING / VOLTA / PASCAL                                                              sm_75 / 70 / 60,61 -> nc-vast2
+//   HOPPER    H100 / H200                                                                sm_90    (not a target, falls back to the AMPERE-like defaults)
+#pragma once
+#include <cstdint>
+#include <cstdlib>
+#include <cstdio>
+#include <cstring>
+#include <string>
+
+#include <cuda_runtime.h>
+
+namespace ncx {
+
+enum class ArchClass : int { UNKNOWN = 0, BW_BIG, BW_SMALL, ADA, AMPERE, HOPPER, GB10, TURING, VOLTA, PASCAL };
+
+inline const char* arch_class_name(ArchClass c) {
+    switch (c) {
+        case ArchClass::BW_BIG: return "BW-big";
+        case ArchClass::BW_SMALL: return "BW-small";
+        case ArchClass::ADA: return "Ada";
+        case ArchClass::AMPERE: return "Ampere";
+        case ArchClass::HOPPER: return "Hopper";
+        case ArchClass::GB10: return "GB10";
+        case ArchClass::TURING: return "Turing";
+        case ArchClass::VOLTA: return "Volta";
+        case ArchClass::PASCAL: return "Pascal";
+        default: return "unknown";
+    }
+}
+
+struct ArchInfo {
+    int dev = 0, sm = 0, sm_count = 0;
+    size_t l2_bytes = 0, vram_bytes = 0;
+    std::string name;
+    bool integrated = false;
+    ArchClass cls = ArchClass::UNKNOWN;
+};
+
+// kernel configs, launch shapes, graph policy, expert-pool policy and drafting policy of one class
+struct ArchConfig {
+    // --- expert kernels (launch shapes) ---
+    int w1_rows_per_warp = 4;   // k_expert_w1: rows per warp {1,2,4}
+    int w2_passes = 4;          // k_expert_w2: 8-row passes per block {1,2,4}
+    // --- graph policy ---
+    bool graphs = true;         // capture position-independent layer runs as CUDA graphs
+    int graph_max_t = 8;        // largest token count captured
+    // --- expert pool (VRAM tier) policy ---
+    int scratch_div = 8;        // scratch region = nslots / scratch_div ...
+    int scratch_min = 16, scratch_max = 128;  // ... clamped to [min, max] slots
+    double reserve_gib = 0.375; // VRAM kept free beyond the plan
+    // --- drafting policy ---
+    bool drafting_default_on = false;  // DMTP-5 is off by default until it measures faster than plain decode on this class
+    float dcut = 0.22f;
+    int max_draft_slots = 4;
+    // --- misc ---
+    int default_tmax = 512;     // prefill chunk (tokens) when --tmax is not given
+    bool measured = false;      // true only for entries measured on a card of this class
+    const char* source = "";    // which card measured the numbers (or what they were copied from)
+};
+
+inline ArchClass classify_arch(int sm, int sm_count, bool integrated) {
+    if (sm == 121) return ArchClass::GB10;
+    if (sm >= 100 && sm < 121) return (sm_count >= 160 ? ArchClass::BW_BIG : ArchClass::BW_SMALL);  // sm_120 reports 120
+    if (sm == 120) return sm_count >= 160 ? ArchClass::BW_BIG : ArchClass::BW_SMALL;
+    if (sm == 90) return ArchClass::HOPPER;
+    if (sm == 89) return ArchClass::ADA;
+    if (sm == 86 || sm == 87 || sm == 80) return ArchClass::AMPERE;
+    if (sm == 75) return ArchClass::TURING;
+    if (sm == 70 || sm == 72) return ArchClass::VOLTA;
+    if (sm == 60 || sm == 61 || sm == 62) return ArchClass::PASCAL;
+    (void)integrated;
+    return ArchClass::UNKNOWN;
+}
+
+inline bool detect_arch(int dev, ArchInfo& a) {
+    cudaDeviceProp p;
+    if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) return false;
+    a.dev = dev;
+    a.sm = p.major * 10 + p.minor;
+    a.sm_count = p.multiProcessorCount;
+    a.l2_bytes = (size_t)p.l2CacheSize;
+    a.vram_bytes = p.totalGlobalMem;
+    a.name = p.name;
+    a.integrated = p.integrated != 0;
+    a.cls = classify_arch(a.sm, a.sm_count, a.integrated);
+    if (const char* f = std::getenv("NCX_ARCH_CLASS")) {  // force a class (testing a table entry on another card)
+        const struct { const char* n; ArchClass c; } m[] = {{"bw-big", ArchClass::BW_BIG}, {"bw-small", ArchClass::BW_SMALL}, {"ada", ArchClass::ADA},
+                                                            {"ampere", ArchClass::AMPERE}, {"hopper", ArchClass::HOPPER}, {"gb10", ArchClass::GB10},
+                                                            {"turing", ArchClass::TURING}, {"volta", ArchClass::VOLTA}, {"pascal", ArchClass::PASCAL}};
+        for (auto& e : m) if (std::strcmp(f, e.n) == 0) a.cls = e.c;
+    }
+    return true;
+}
+
+// The table. Fill in a class by measuring on that card (ncx kbench / bench / golden), then set measured = true.
+inline ArchConfig arch_table(ArchClass c) {
+    ArchConfig k;  // defaults = what the PRO 6000 measured
+    switch (c) {
+        case ArchClass::BW_BIG:
+            k.measured = true;
+            k.source = "RTX PRO 6000 Blackwell (188 SMs, 128 MB L2) 12-18: kbench + bench";
+            break;
+        case ArchClass::BW_SMALL: k.source = "COPY of BW-big (PRO 6000), not measured: fewer SMs / smaller L2 (nc-vast)"; break;
+        case ArchClass::ADA: k.source = "COPY of BW-big (PRO 6000), not measured (nc-vast)"; break;
+        case ArchClass::AMPERE: k.source = "COPY of BW-big (PRO 6000), not measured (nc-sm86)"; k.default_tmax = 256; break;
+        case ArchClass::GB10: k.source = "COPY of BW-big (PRO 6000), not measured: UMA, 48 SMs (nc-spark)"; break;
+        case ArchClass::TURING:
+        case ArchClass::VOLTA:
+        case ArchClass::PASCAL: k.source = "COPY of BW-big (PRO 6000), not measured (nc-vast2)"; k.default_tmax = 256; break;
+        case ArchClass::HOPPER: k.source = "COPY of BW-big (PRO 6000), not measured (no Hopper lane)"; break;
+        default: k.source = "unknown class: PRO 6000 defaults"; break;
+    }
+    return k;
+}
+
+inline int env_int(const char* n, int dflt) {
+    const char* v = std::getenv(n);
+    return v ? std::atoi(v) : dflt;
+}
+
+// env overrides (a user setting always wins over the table)
+inline void arch_apply_env(ArchConfig& k) {
+    k.w1_rows_per_warp = env_int("NCX_W1R", k.w1_rows_per_warp);
+    k.w2_passes = env_int("NCX_W2P", k.w2_passes);
+    if (std::getenv("NCX_NO_GRAPH")) k.graphs = false;
+    k.graph_max_t = env_int("NCX_GRAPH_MAX_T", k.graph_max_t);
+    k.scratch_div = env_int("NCX_SCRATCH_DIV", k.scratch_div);
+    k.scratch_max = env_int("NCX_SCRATCH_MAX", k.scratch_max);
+    if (const char* v = std::getenv("NCX_RESERVE_GIB")) k.reserve_gib = std::atof(v);
+    if (const char* v = std::getenv("NCX_DRAFT")) k.drafting_default_on = std::atoi(v) != 0;
+    if (const char* v = std::getenv("NCX_DCUT")) k.dcut = (float)std::atof(v);
+    k.default_tmax = env_int("NCX_TMAX", k.default_tmax);
+    if (k.w1_rows_per_warp != 1 && k.w1_rows_per_warp != 2 && k.w1_rows_per_warp != 4) k.w1_rows_per_warp = 4;
+    if (k.w2_passes != 1 && k.w2_passes != 2 && k.w2_passes != 4) k.w2_passes = 4;
+}
+
+inline void arch_print(const ArchInfo& a, const ArchConfig& k) {
+    std::fprintf(stderr,
+                 "[ncx] ARCH %s: sm_%d, %d SMs, L2 %.0f MiB, VRAM %.1f GiB (%s) -> class %s, table: %s%s | w1 rows/warp %d, w2 passes %d, graphs %s (T<=%d), "
+                 "scratch 1/%d [%d..%d] slots, reserve %.3f GiB, drafting default %s, tmax %d\n",
+                 a.name.c_str(), a.sm, a.sm_count, a.l2_bytes / 1048576.0, a.vram_bytes / 1073741824.0, a.integrated ? "UMA" : "discrete", arch_class_name(a.cls),
+                 k.source, k.measured ? "" : " [UNMEASURED COPY]", k.w1_rows_per_warp, k.w2_passes, k.graphs ? "on" : "off", k.graph_max_t, k.scratch_div,
+                 k.scratch_min, k.scratch_max, k.reserve_gib, k.drafting_default_on ? "on" : "off", k.default_tmax);
+}
+
+}  // namespace ncx
