@@ -1,0 +1,66 @@
+// ncx_cpu_expert_impl.hpp - internals shared by the ncx CPU expert translation units (scalar / AVX2 / AVX-512).
+#pragma once
+#include <cstdint>
+#include <cstring>
+
+namespace ncx::cpux {
+
+enum : int { DC_S3 = 3, DC_S4 = 4, DC_S6 = 6, DC_E8P = 7, DC_S8 = 8, DC_MX = 9 };
+
+inline int sb_bytes(int code) {
+    switch (code) {
+        case DC_E8P: return 70;
+        case DC_S3: return 102;
+        case DC_S4: return 134;
+        case 5: return 166;
+        case DC_S6: return 198;
+        case DC_S8: return 262;
+        default: return 0;
+    }
+}
+
+inline float half_to_float(uint16_t h) {
+    const uint32_t s = (uint32_t)(h & 0x8000u) << 16;
+    uint32_t e = (h >> 10) & 0x1Fu, m = h & 0x3FFu, bits;
+    if (e == 0) {
+        if (m == 0) bits = s;
+        else {  // subnormal half -> normal float
+            int sh = 0;
+            while (!(m & 0x400u)) { m <<= 1; ++sh; }
+            m &= 0x3FFu;
+            bits = s | ((uint32_t)(127 - 15 + 1 - sh) << 23) | (m << 13);
+        }
+    } else if (e == 31) bits = s | 0x7F800000u | (m << 13);
+    else bits = s | ((e + 112u) << 23) | (m << 13);
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+inline float ld_half_le(const uint8_t* p) { return half_to_float((uint16_t)(p[0] | (p[1] << 8))); }
+
+// Decode tables built once per pool (all fit in L1/L2 together: ~29 KB)
+struct Tables {
+    alignas(64) float e8p_mag[256][8];     // e8p[idx][k] as float
+    alignas(64) uint32_t sign8[256][8];    // 0x80000000 where bit k of the byte is set (xor -> negate)
+    alignas(64) float s3_lo[256][4];       // (2-bit field k of the byte) - 3.5
+    alignas(64) float s3_hi[256][8];       // 4.0 where bit k of the byte is set
+    alignas(64) float mx_half[256];        // 0.5 * 2^(e-127): pairs with the 2x E2M1 int8 LUT
+    alignas(64) float mx_one[256];         // 2^(e-127)
+    uint8_t e8p_raw[256 * 8];
+    void build(const uint8_t* e8p);
+};
+
+// out[i] = dot(row r0+i of the [rows, K] matrix in `code` at base, x[0..K)), i < nrows
+using RowsDotFn = void (*)(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
+                           const float* x, float* out);
+
+void rows_dot_scalar(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const float* x,
+                     float* out);
+#if defined(NCX_CPUX_HAVE_X86)
+void rows_dot_avx2(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const float* x,
+                   float* out);
+void rows_dot_avx512(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const float* x,
+                     float* out);
+#endif
+
+}  // namespace ncx::cpux
