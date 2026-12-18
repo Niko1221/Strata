@@ -65,6 +65,24 @@ void native_qsa_indexer_append_groups(const float* raw, const int32_t* pos, int 
                                       const float* gamma, float epsilon, const QsaIndexerAppendGroups& groups,
                                       const QsaShapes& shapes, const RopeScaling& scaling, void* stream);
 
+// Batched commit-time QSA indexer restore + multi-step append across up to 32 slots in one launch.
+struct QsaIndexerCommitGroups {
+    static constexpr int kMax = 32;
+    struct Group {
+        QsaIndexerBuffers buffers;
+        const float* tail_src = nullptr;
+        const int32_t* pos = nullptr;
+        int first = 0;
+        int ntok = 0;
+        int max_cells = 0;
+    } group[kMax]{};
+    int ng = 0;
+};
+static_assert(sizeof(QsaIndexerCommitGroups) + 256 < 4096);
+void native_qsa_indexer_commit_groups(const float* raw, const float* gamma, float epsilon,
+                                      const QsaIndexerCommitGroups& groups, const QsaShapes& shapes,
+                                      const RopeScaling& scaling, void* stream);
+
 // engine-latency: the commit's append of the same window rows into several QSA layers in one launch.  Layer i reads
 // raw0 + i * raw_stride and its own gamma/buffers; with tail_src[i] set its tail is first restored from there (the
 // commit's snapshot, mapped memory), as copy_from_mapped did before the per-layer append.  Bitwise the per-layer calls.

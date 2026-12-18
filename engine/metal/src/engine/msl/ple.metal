@@ -77,8 +77,10 @@ kernel void ple_gate_norm(device const float* key [[buffer(0)]], device const fl
 // stride rinfo[7] floats, row t at rinfo[8 + 4 t] = {slot, ...}); the three taps before the row itself always read the history.
 constant bool PLE_ROWS_C [[function_constant(32)]];
 constant bool ple_rows = is_function_constant_defined(PLE_ROWS_C) && PLE_ROWS_C;
+constant bool PLE_SHIFT_C [[function_constant(33)]];
+constant bool ple_shift = is_function_constant_defined(PLE_SHIFT_C) && PLE_SHIFT_C;
 
-kernel void ple_conv_add(device const float* hist [[buffer(0)]], device const float* norm_w [[buffer(1)]],
+kernel void ple_conv_add(device float* hist [[buffer(0)]], device const float* norm_w [[buffer(1)]],
                          device const half* kw [[buffer(2)]], device const float* gated [[buffer(3)]],
                          device float* R [[buffer(4)]], constant PleArgs& a [[buffer(5)]],
                          device const uint* rinfo [[buffer(6), function_constant(ple_rows)]],
@@ -86,11 +88,14 @@ kernel void ple_conv_add(device const float* hist [[buffer(0)]], device const fl
     const uint ch = tg.x * 256 + tid, t = tg.y, hcd = a.hc * a.n_embd;
     if (ch >= hcd) return;
     if (ple_rows) hist += ulong(rinfo[8 + 4 * t]) * rinfo[7];
+    const float nw = norm_w[t * hcd + ch];
     float acc = 0.0f;
     for (int k = 0; k < 4; ++k) {
         float v;
         if (ple_rows) {
-            v = k == 3 ? norm_w[t * hcd + ch] : hist[uint(9 - (3 - k) * 3) + 9 * ch];
+            const uint loc = rinfo[8 + 4 * t + 2] >> 8;
+            const int p = int(loc) - (3 - k) * 3;
+            v = p >= 0 ? norm_w[uint(int(t) - (3 - k) * 3) * hcd + ch] : hist[uint(9 + p) + 9 * ch];
         } else {
             const int p = int(t) - (3 - k) * 3;   // the row this tap reads: < 0 = the committed history
             v = p >= 0 ? norm_w[uint(p) * hcd + ch] : hist[uint(9 + p) + 9 * ch];
@@ -100,4 +105,30 @@ kernel void ple_conv_add(device const float* hist [[buffer(0)]], device const fl
     const float conv = acc / (1.0f + exp(-acc));
     device float* r = R + t * hcd;
     r[ch] = r[ch] + gated[t * hcd + ch] + conv;
+    if (ple_rows && ple_shift) {
+        device float* col = hist + 9 * ch;
+        for (int s = 0; s < 8; ++s) col[s] = col[s + 1];
+        col[8] = nw;
+    }
+}
+
+// Multi-row batch slot PLE history commit: ginfo[4*g + 0..3] = {set, row0, parity, keep}.
+// Grid (hc * n_embd / 256, G), 256 threads.
+kernel void ple_commit_grp(device float* hist [[buffer(0)]], device const float* norm_w [[buffer(1)]],
+                           device const uint* rinfo [[buffer(2)]], device const uint* ginfo [[buffer(3)]],
+                           constant PleArgs& a [[buffer(4)]],
+                           uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    const uint ch = tg.x * 256 + tid, g = tg.y, hcd = a.hc * a.n_embd;
+    if (ch >= hcd) return;
+    const ulong sl = ginfo[4 * g + 0];
+    const uint row0 = ginfo[4 * g + 1];
+    const uint keep = ginfo[4 * g + 3];
+    if (keep == 0) return;
+    device float* col = hist + sl * rinfo[7] + 9 * ch;
+    if (keep >= 9) {
+        for (uint r = 0; r < 9; ++r) col[r] = norm_w[(row0 + keep - 9 + r) * hcd + ch];
+    } else {
+        for (uint r = 0; r < 9 - keep; ++r) col[r] = col[r + keep];
+        for (uint r = 0; r < keep; ++r) col[9 - keep + r] = norm_w[(row0 + r) * hcd + ch];
+    }
 }
