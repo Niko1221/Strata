@@ -3037,6 +3037,62 @@ void NcEngine::unload() {
     active_tokens_.clear();
 }
 
+NcHostLink nc_probe_host_link(int dev) {
+    NcHostLink r;
+    if (cudaSetDevice(dev) != cudaSuccess) { cudaGetLastError(); return r; }
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+        r.total_mem = prop.totalGlobalMem;
+        r.sm_version = prop.major * 10 + prop.minor;
+    }
+    constexpr size_t kBig = 64ull << 20;
+    constexpr size_t kSmall = 4096;
+    void* h = nullptr;
+    void* d = nullptr;
+    cudaStream_t s = nullptr;
+    cudaEvent_t e0 = nullptr, e1 = nullptr;
+    bool ok = cudaMallocHost(&h, kBig) == cudaSuccess && cudaMalloc(&d, kBig) == cudaSuccess &&
+              cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) == cudaSuccess &&
+              cudaEventCreate(&e0) == cudaSuccess && cudaEventCreate(&e1) == cudaSuccess;
+    if (ok) {
+        std::memset(h, 0, kBig);
+        ok = cudaMemcpyAsync(d, h, kBig, cudaMemcpyHostToDevice, s) == cudaSuccess &&
+             cudaStreamSynchronize(s) == cudaSuccess;                                   // warm-up
+        std::vector<float> ms_runs;
+        for (int i = 0; ok && i < 3; ++i) {
+            float ms = 0.0f;
+            ok = cudaEventRecord(e0, s) == cudaSuccess &&
+                 cudaMemcpyAsync(d, h, kBig, cudaMemcpyHostToDevice, s) == cudaSuccess &&
+                 cudaEventRecord(e1, s) == cudaSuccess && cudaEventSynchronize(e1) == cudaSuccess &&
+                 cudaEventElapsedTime(&ms, e0, e1) == cudaSuccess;
+            if (ok) ms_runs.push_back(ms);
+        }
+        std::vector<double> us;
+        for (int i = 0; ok && i < 21; ++i) {
+            const auto t0 = std::chrono::steady_clock::now();
+            ok = cudaMemcpyAsync(h, d, kSmall, cudaMemcpyDeviceToHost, s) == cudaSuccess &&
+                 cudaStreamSynchronize(s) == cudaSuccess;
+            us.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
+        }
+        if (ok && ms_runs.size() == 3 && !us.empty()) {
+            std::sort(ms_runs.begin(), ms_runs.end());
+            std::sort(us.begin(), us.end());
+            if (ms_runs[1] > 0.0f) {
+                r.h2d_gbs = (double)kBig / 1e9 / (ms_runs[1] / 1e3);
+                r.d2h_small_us = us[us.size() / 2];
+                r.ok = true;
+            }
+        }
+    }
+    if (e0) cudaEventDestroy(e0);
+    if (e1) cudaEventDestroy(e1);
+    if (s) cudaStreamDestroy(s);
+    if (d) cudaFree(d);
+    if (h) cudaFreeHost(h);
+    cudaGetLastError();
+    return r;
+}
+
 bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     unload();
     opts_ = opts;

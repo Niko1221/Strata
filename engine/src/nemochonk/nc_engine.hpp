@@ -1,5 +1,6 @@
 // engine/src/nemochonk/nc_engine.hpp - Native Strata multi-GPU + hybrid CPU/GPU engine for Mistral 5 NemoChonk-Nano-95B-A7B.
 #pragma once
+#include <cmath>
 
 #include "nc_config.hpp"
 #include "nc_cpu_mxfp4.hpp"
@@ -231,6 +232,33 @@ struct NcPrefixKvTracker {
         return best_idx;
     }
 };
+
+// Host <-> GPU link of one CUDA device: a pinned 64 MiB H2D copy (median of 3) and a 4 KiB D2H round trip (median
+// of 21, host clock, what a per-layer routing read pays). Used by --peer-auto (nc_main.cpp). Leaves `dev` current.
+struct NcHostLink {
+    bool ok = false;
+    double h2d_gbs = 0.0;
+    double d2h_small_us = 0.0;
+    size_t total_mem = 0;
+    int sm_version = 0;
+};
+NcHostLink nc_probe_host_link(int dev);
+
+// --peer-auto: the peer's link is clearly better when its H2D bandwidth is >= 1.4x the primary's and its small-copy
+// latency is at most 10% higher. Two links of a pair rarely differ by less than a PCIe generation or width.
+inline bool nc_peer_link_better(const NcHostLink& primary, const NcHostLink& peer) {
+    if (!primary.ok || !peer.ok) return false;
+    if (!(primary.h2d_gbs > 0.0) || !(peer.h2d_gbs > 0.0) ||
+        !(primary.d2h_small_us > 0.0) || !(peer.d2h_small_us > 0.0)) return false;   // also rejects NaN
+    return peer.h2d_gbs >= 1.4 * primary.h2d_gbs && peer.d2h_small_us <= 1.1 * primary.d2h_small_us;
+}
+
+// --peer-auto swaps the two cards only when either could hold the primary's share: same SM and total VRAM within 5%.
+inline bool nc_peer_swap_safe(const NcHostLink& primary, const NcHostLink& peer) {
+    if (primary.sm_version != peer.sm_version || primary.total_mem == 0 || peer.total_mem == 0) return false;
+    const double a = (double)primary.total_mem, b = (double)peer.total_mem;
+    return std::fabs(a - b) <= 0.05 * std::max(a, b);
+}
 
 class NcEngine {
 public:

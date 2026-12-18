@@ -108,6 +108,18 @@ Or integrated into the main Strata engine build (`-DSTRATA_BUILD_NEMOCHONK=ON`).
 
 In **Strata Web UI**, add an OpenAI-compatible connection pointing to `http://127.0.0.1:8081/v1` (or launch via Strata TUI / `strata serve`, which speaks the native `--serve` stdin/stdout protocol wired in `terminal/serve/nemochonk_kind.py`).
 
+### 3. Choosing the primary GPU in Peer-Direct
+
+In Peer-Direct the primary card runs every dense layer, holds the KV cache, takes the LRU promotions and pays the per-layer routing reads, while the peer only holds a static expert tier. When the two cards sit on host links of different speed (an M.2 or x16 slot next to a Thunderbolt / USB4 eGPU or an x4 riser), the card on the faster link should be the primary. `--peer-auto 1` measures both links at start (pinned 64 MiB H2D, 4 KiB D2H round trip) and swaps the two when the peer's link is clearly faster (>= 1.4x the bandwidth, latency at most 10% higher, twice in a row) and both cards have the same SM and VRAM within 5%. Without it the order given is used.
+
+2x RTX 3090 (one on M.2 PCIe 4.0 x4: 6.1 GB/s, 6 us; one on Thunderbolt PCIe 3.0 x4: 2.4 GB/s, 14 us), i7-12700H, Windows 11, AtomicChat `MXFP4_MOE` GGUF, `--gpu-ids 0 --peer-device 1 --peer-direct 1 --ctx 8192 --mtp-dir <official> --mtp-depth 2 --vram-reserve-gb 0.5 --promote 16`, same expert profile for every run, `--bench --pp 512,4096 --tg 256 --repeats 2`:
+
+| Primary | pp 512 / 4096 (tok/s) | tg (tok/s) |
+|---|---:|---:|
+| Thunderbolt card | 839-1,160 / 1,473-1,475 | 79.6-87.7 |
+| Thunderbolt card first, `--peer-auto 1` (swapped) | 911-1,395 / 1,728-1,739 | 103.6-119.2 |
+| M.2 card | 902-1,417 / 1,723-1,738 | 104.3-123.0 |
+
 ---
 
 ## Verification & Quality Gates
