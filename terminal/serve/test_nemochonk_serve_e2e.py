@@ -230,6 +230,15 @@ class NemochonkServeE2E(unittest.TestCase):
             post_json(f"{h.base}/v1/chat/completions", {"messages": [{"role": "user", "content": "b"}], "reasoning_effort": "max"})
             self.assertIn('"reasoning_effort": "max"', h.gens()[1][1])
 
+    def test_a_config_with_xhigh_starts_and_renders_max(self):
+        # the app's run-config check allows reasoning_effort xhigh: clean_shared_defaults reads it as max for this family (as for Hy4), it starts, and a request that names none gets max
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), ["a" + EOS, "b" + EOS], cfg_extra={"reasoning_effort": "xhigh"}) as h:
+            post_json(f"{h.base}/v1/chat/completions", {"messages": [{"role": "user", "content": "x"}]})
+            self.assertIn('"reasoning_effort": "max"', h.gens()[0][1])
+            self.assertNotIn("xhigh", h.gens()[0][1])
+            post_json(f"{h.base}/v1/chat/completions", {"messages": [{"role": "user", "content": "x"}], "reasoning_effort": "low"})
+            self.assertIn('"reasoning_effort": "low"', h.gens()[1][1])                       # a request's own wins
+
     def test_tool_call_non_stream_and_stream(self):
         scripts = ["I'll look it up.\n" + CALL + EOS] * 2
         body = {"messages": [{"role": "user", "content": "Weather in Paris?"}], "tools": TOOLS}
