@@ -132,7 +132,7 @@ struct Rng {
 };
 
 // ============================================================================
-// Part 1: Env parsing, decoupled slots, arena right-sizing, Tier-2/QSA gates
+// Part 1: Env parsing, decoupled slots, arena right-sizing, reduced-precision and QSA gates
 // ============================================================================
 
 void test_env_and_caps() {
@@ -187,7 +187,7 @@ void test_env_and_caps() {
     expect(verifier_window_max_t(4, 8, true, true, 32, 0) == 32, "B=8 DF2 on MAX_T=32 -> 32");
     expect(verifier_window_max_t(4, 8, true, true, 32, 16) == 16, "B=8 DF2 on MAX_T=32 CAP=16 -> 16");
 
-    // Tier-2 w64 TC 0-ULP gate
+    // Check when the planner allows reduced-precision w64 TC kernels.
     expect(allow_tier2_w64_tc(-1, 0), "stock (planner=0) keeps sm_120 default w64 TC");
     expect(!allow_tier2_w64_tc(-1, 1), "Track-A (planner=1) blocks silent auto w64 TC for strict 0-ULP");
     expect(allow_tier2_w64_tc(-1, 2), "Track-B (planner=2) allows auto w64 TC for T=32 A/B");
@@ -195,7 +195,7 @@ void test_env_and_caps() {
     expect(allow_tier2_w64_tc(2, 1), "explicit user STRATA_*_W64_TC=2 overrides Track-A");
     expect(!allow_tier2_w64_tc(0, 2), "explicit user STRATA_*_W64_TC=0 always disables");
 
-    // dense_i8_tc decode 0-ULP gate (prevents dense_i8_tc from shadowing q8_tc_exact_w32 under Track-A)
+    // dense_i8_tc decode 0-ULP gate (prevents dense_i8_tc from shadowing q8_tc_exact_w32 in mode 1)
     expect(allow_dense_i8_tc_decode(-1, 0), "stock (planner=0) keeps default dense_i8_tc decode unchanged");
     expect(!allow_dense_i8_tc_decode(-1, 1), "Track-A (planner=1) disables auto dense_i8_tc so q8_tc_exact_w32 is never shadowed");
     expect(allow_dense_i8_tc_decode(-1, 2), "Track-B (planner=2) keeps auto dense_i8_tc decode enabled");

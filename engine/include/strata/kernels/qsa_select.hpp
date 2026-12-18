@@ -231,7 +231,7 @@ void qsa_e12_decode_release_scratch(int device, void* stream);
 /// (`session_capture`, `session_capture_token`), released when the owning graph set is freed.
 void* qsa_e12_decode_set_capture_key(void* key);
 
-/// B2 (STRATA_SHARED_IDX_POOL=1): Pooled CoW paged idx_pooled readers & prefill linear gather (Track-A 0-ULP).
+/// B2 (STRATA_SHARED_IDX_POOL=1): Pooled CoW paged idx_pooled readers & prefill linear gather (0-ULP).
 /// Logical block `b < n_bid` indexes `pooled[page_table[b]]`; tail block `b == n_bid` reads `dead` directly.
 struct QsaScorePageTables {
     const int32_t* pt[kScoreMaxGroups] = {};

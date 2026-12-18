@@ -10718,7 +10718,7 @@ bool qsa_block_select_ward_lsa(const QsaWardState& ward, const float* ix_pooled,
     return true;
 }
 
-// ==== STRATA_E12_DECODE v4 (Track-A 0-ULP split-plane INT8/FP16 decode QSA 2-kernel pipeline) ====
+// ==== STRATA_E12_DECODE v4 (0-ULP split-plane INT8/FP16 decode QSA 2-kernel pipeline) ====
 #if !defined(__HIPCC__)
 namespace {
 

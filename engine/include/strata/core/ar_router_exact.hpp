@@ -4,7 +4,7 @@
 // route_topk_logits<256, 8> (compiled with nvcc --use_fast_math: --ftz=true, __expf, div.full.ftz.f32),
 // whereas stock AR=1 fuses routing into verify_kernels.cu's route_and_plan_256x8 (or PLAN=true of
 // router_gemv_and_plan_256x8), compiled without --use_fast_math (IEEE expf + /, no FTZ). That TU split
-// causes 1-8 ULP differences on ~70% of routed weights from T1/k0 across all 40 layers, which
+// causes 1-8 ULP differences on ~70% of routed weights from T=1/k=0 across all 40 layers, which
 // compounds across deep autoregressive steps into token flips vs AR=0.
 //
 // STRATA_AR_ROUTER_EXACT (CUDA-only, strictly opt-in; default 0 / unset = 100% byte-identical stock):

@@ -19,11 +19,11 @@ inline constexpr int kMinExplicitWindowCap = 8;
 
 /// Strict fail-closed parser for STRATA_BATCH_WINDOW_PLANNER:
 ///   unset / "" / "0" -> 0 (default OFF, 100% byte-identical stock)
-///   "1"              -> 1 (ON, Track-A strict 0-ULP: decoupled slots, canonical epoch
+///   "1"              -> 1 (ON, 0-ULP, decoupled slots, canonical epoch
 ///                          partitioner, T=17..32 fused QSA/Q8_0 verify, declines auto
-///                          non-0-ULP Tier-2 w64 TC unless explicitly requested)
-///   "2"              -> 2 (ON, Track-B: same planner + T=17..32 fused verify while
-///                          allowing stock sm_120 Tier-2 sh_w64_tc / moe_w64_tc_kq)
+///                          reduced-precision w64 TC unless explicitly requested)
+///   "2"              -> 2 (ON, same planner + T=17..32 fused verify while
+///                          allowing stock sm_120 reduced-precision sh_w64_tc / moe_w64_tc_kq)
 ///   anything else    -> 0 (fail-closed reject)
 inline constexpr int parse_planner_mode(const char* raw) noexcept {
     if (raw == nullptr || raw[0] == '\0') return 0;
@@ -61,7 +61,7 @@ inline bool planner_enabled() noexcept {
     return planner_mode() > 0;
 }
 
-/// Track-A strict 0-ULP mode (=1): prevents silent Tier-2 w64 TC auto-trigger at T=24..32.
+/// Mode 1 prevents automatic reduced-precision w64 TC dispatch at T=24..32.
 inline bool planner_strict_0ulp() noexcept {
     return planner_mode() == 1;
 }
@@ -108,7 +108,7 @@ inline constexpr int verifier_window_max_t(int spec, int batch_slots, bool batch
     return (safe_spec > need) ? safe_spec : need;
 }
 
-/// Whether Tier-2 (non-0-ULP) w64 TC kernels (sh_w64_tc at T>=24, moe_w64_tc_kq at T>=32)
+/// Whether reduced-precision w64 TC kernels (sh_w64_tc at T>=24, moe_w64_tc_kq at T>=32)
 /// may auto-dispatch when their own env var is unset (explicit_env_want < 0).
 /// Explicit user overrides (explicit_env_want >= 0) always win.
 inline constexpr bool allow_tier2_w64_tc(int explicit_env_want, int mode) noexcept {
@@ -119,9 +119,9 @@ inline constexpr bool allow_tier2_w64_tc(int explicit_env_want, int mode) noexce
 
 /// Whether non-0-ULP dense_i8_tc decode kernels (dense_i8_tc_mmvq / dense_i8_tc_q8_multi_mmvq,
 /// default ON on sm_75+ at T>=9) may auto-dispatch when STRATA_DENSE_I8_TC is unset
-/// (explicit_env_want < 0). Under Track-A strict 0-ULP (mode == 1), auto dense_i8_tc is
+/// (explicit_env_want < 0). In 0-ULP mode (mode == 1), auto dense_i8_tc is
 /// declined so q8_tc_exact_w32 (T=17..32) and exact T<=16 paths are never shadowed; stock
-/// (mode == 0), Track-B (mode == 2), and explicit STRATA_DENSE_I8_TC overrides stay unchanged.
+/// (mode == 0), mode 2, and explicit STRATA_DENSE_I8_TC overrides stay unchanged.
 inline constexpr bool allow_dense_i8_tc_decode(int explicit_env_want, int mode) noexcept {
     if (explicit_env_want > 0) return true;
     if (explicit_env_want == 0) return false;

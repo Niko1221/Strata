@@ -4,8 +4,8 @@
 //    delta_x = ((double)xh - (double)xf) + (double)xl is exact in binary64, with r_x = max(|delta_x|, |xl|)
 //    satisfying |xl| <= r_x and |xh| <= |xf| + 2 * r_x unconditionally (including the 2^-137 subnormal edge case).
 // 2. The FP16-vs-3xTF32 bound: across random, wide/subnormal, small-integer, aligned worst-rounding, exact RN-even
-//    vs RNA tie, and pure-FP16-subnormal vectors under three MMA models — exact rounding, single-step 17-addend
-//    no-guard-bit truncating (mma_trunc<16>), and 2x k=8 sub-step truncating (<=20 ulps vs kUlpsF16=32) — against
+//    vs RNA tie, and pure-FP16-subnormal vectors under three MMA models (exact rounding, single-step 17-addend
+//    no-guard-bit truncating (mma_trunc<16>), and 2x k=8 sub-step truncating (<=20 ulps vs kUlpsF16=32)) against
 //    9-addend m16n8k8 3xTF32, |S1_f16 - S3_tf32| <= eps_f16 holds.
 // 3. The exact order-statistic bracket [tlo_k, thi_k]: host mirror of tp_band_f16_kernel matches block_topk_kernel's
 //    selection ID-for-ID and order-for-order across adversarial perturbations, ties, plateaus, outliers, and all

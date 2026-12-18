@@ -6,7 +6,7 @@
 //                              (exact bijection: idx_block == page_size == 4). Requires
 //                              STRATA_SHARED_KV_POOL=1 and native QSA indexer; CUDA only.
 //
-// Architectural Guarantee (Track-A 0-ULP, Zero PCIe Traffic, Milestone A/B/C #1 Enabler):
+// The index shares the KV page mapping without rounding or additional PCIe transfers.
 //   - Logical indexer block `b` covers cells `[4b, 4b + 3]`, which is identically logical KV page `b`.
 //   - Every session reuses its EXISTING fixed-address `st.page_table` (`logical block b -> phys page`)
 //     with ZERO extra page table, ZERO extra CoW refcount table, and ZERO quantization.

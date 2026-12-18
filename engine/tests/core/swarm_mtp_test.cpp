@@ -525,7 +525,7 @@ void test_cascade_planner_and_cow_lifecycle() {
               desc.shared_hi == 4096 + 448 * 64 && desc.left_len[0] == 0 && desc.left_len[7] == 0,
           "CoW lifecycle: exact 448 shared chunks (87.5% of 32K window) with left_len=0");
 
-    // 3b. Drifted pos at window=32768 (different win_start[b]) MUST decline cleanly (Track-A 0-ULP guarantee!)
+    // 3b. Drifted pos at window=32768 (different win_start[b]) must decline to preserve bitwise equality.
     strata::core::QsaCascadeSlotView drifted_views[kB];
     for (int b = 0; b < kB; ++b) {
         drifted_views[b] = {&arena_tok, slot_pt[(size_t) b].data(), kMaxPages, 36863 + b * 3};
@@ -638,7 +638,7 @@ void test_trailing_unmapped_and_taint_safety() {
 
 void test_bit_exact_cascade_oracles() {
     // Test ALL 3 KV formats (FP16=0, INT8=1, Q4_0=2) and BOTH geometries (q4_lite G=8, Flash-Next G=12)
-    // across ALL 5 scenarios — unconditional 0-ULP (max_ulp == 0, memcmp == 0) in EVERY single case:
+    // across all five scenarios. Require max_ulp == 0 and memcmp == 0 in each case.
     //   (a) window=0 shared prefix + non-64-aligned drifted suffixes -> active=1, 0-ULP!
     //   (b) window=512 equal-pos past window -> active=1, 0-ULP!
     //   (c) window=512 drifted-pos within window (all win_start==0) -> active=1, 0-ULP!

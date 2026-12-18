@@ -10,7 +10,7 @@
 //      Prefill::draft_kv / OOM-fallback infrastructure.
 //   3. Shares the solo drafter's scratch `arena_`, `head_logits_`, and `slot_mtp_rows` across non-concurrent
 //      batch slot drafters (`!piped_mtp && !STRATA_BATCH_CONCURRENT_READ`), and sizes `head_logits_` to
-//      `n_dvocab_` when a draft-vocab subset is active, saving ~116 MiB (+32.5 MiB off auto-cache reserve).
+//      `n_dvocab_` when a draft-vocab subset is active, saving about 0.113 GiB (+32.5 MiB off auto-cache reserve).
 #pragma once
 
 #include <algorithm>

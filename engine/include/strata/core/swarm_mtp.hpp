@@ -5,7 +5,7 @@
 //                                    conversation_kv_copy instead of round-tripping through pageable host RAM.
 //   * STRATA_MTP_PREFIX_CASCADE=1  : back solo mtp + all slot_mtp[b] with a shared 1-layer SharedKvArena (CoW prefix
 //                                    sharing) AND run cross-slot prefix cascade attention in MtpDrafter::draft_slots
-//                                    so shared prefix K/V pages are read once across grouped batch slots (0-ULP Track A).
+//                                    so shared prefix K/V pages are read once across grouped batch slots (0-ULP).
 //   * STRATA_MTP_SHARED_KV_CELLS=N : optional pooled cell capacity for the 1-layer MTP SharedKvArena (0 = auto).
 //
 // Header-only standard C++17 (no CUDA/HIP/SYCL/Metal types, no <windows.h> min/max macro hazards).
@@ -156,7 +156,7 @@ struct QsaCascadeSlotView {
 ///  * Because `win_start[t] == shared_lo` for every slot (`left_len[t] == 0` unconditionally), every slot's window
 ///    `[shared_lo, cell_t]` is partitioned disjointly into `[shared_lo, shared_hi) U [shared_hi, cell_t + 1)` with
 ///    every 64-cell chunk covering the exact same 64 cells in the exact same order as stock `qsa_decode_attn_slots`
-///    (strict Track-A 0-ULP bit-for-bit identical across all `window == 0`, `cell < window`, equal-pos `window > 0`,
+///    (bitwise identical across all `window == 0`, `cell < window`, equal-pos `window > 0`,
 ///    and clean `active == 0` fallback when drifted `window > 0` shifts any slot's window start).
 inline bool mtp_build_cascade_desc(const QsaCascadeSlotView* slots, int n_slots,
                                    int64_t window, int64_t page_size,
@@ -189,7 +189,7 @@ inline bool mtp_build_cascade_desc(const QsaCascadeSlotView* slots, int n_slots,
             min_end = end_c;
             min_max_pages = slots[t].max_pages;
         } else {
-            // Unconditional Track-A 0-ULP: require matching window starts (left_len[t] == 0).
+            // Bitwise equality requires matching window starts (left_len[t] == 0).
             if (ws != shared_lo) return false;
             if (end_c < min_end) min_end = end_c;
             if (slots[t].max_pages < min_max_pages) min_max_pages = slots[t].max_pages;

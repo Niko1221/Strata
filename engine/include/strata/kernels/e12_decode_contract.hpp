@@ -1,4 +1,4 @@
-// include/strata/kernels/e12_decode_contract.hpp - Track-A 0-ULP E12-DECODE v4 contract.
+// include/strata/kernels/e12_decode_contract.hpp - 0-ULP E12-DECODE v4 contract.
 //
 // Strictly opt-in (default OFF) split-plane INT8 / FP16 decode QSA shadow + 2-kernel
 // parallel histogram-band & warp-ballot union-rescore contract, shared by CUDA kernels,
