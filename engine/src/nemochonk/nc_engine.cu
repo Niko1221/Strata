@@ -843,7 +843,7 @@ struct NcEngine::Impl {
     // Zero-duplication placed expert loader:
     // - If ALL MXFP4 experts fit in VRAM (`slots >= mxfp4_count`) OR static mode (`promote_thresh == 0`),
     //   VRAM-pinned MXFP4 experts are streamed straight to VRAM with ZERO duplicate host RAM copy!
-    //   (Saves 22+ GiB DDR4 RAM on Flash-422B Q148 and 35+ GiB on Nano-95B static!)
+    //   (Saves 22+ GiB DDR4 RAM on large mixed-precision MoE checkpoints and 35+ GiB on Nano-95B static!)
     // - Non-VRAM experts (and all MXFP4 experts when dynamic LRU eviction can occur) live in `m.host_arena`.
     bool load_moe_experts_placed(GpuCtx& g, MoeLayerWeights& m, const NcConfig& cfg,
                                  int slots, int promote_thresh, std::string& err,

@@ -119,18 +119,22 @@ In **Strata Web UI**, add an OpenAI-compatible connection pointing to `http://12
 
 ---
 
-## Benchmarks Summary (2x RTX 3090, PL 280W)
+## Benchmarks Summary (1x & 2x RTX 3090, PL 280W)
 
 All measurements on 2x NVIDIA GeForce RTX 3090 (`sm_86`, **enforced power limit `PL 280W` per GPU**), AMD Ryzen Threadripper PRO 3945WX (22 AVX2 threads), 125 GiB DDR4, CUDA 13.2.86, driver `595.112.07`. Full context tables (`512 -> 262,144`) and commands are in [docs/benchmarks/2026-12-17-nemochonk-nano-95b-rtx3090-pl280w.md](benchmarks/2026-12-17-nemochonk-nano-95b-rtx3090-pl280w.md).
 
-### `Q4_K_M` GGUF (`AtomicChat/NemoChonk-Nano-95B-A7B-Preview-Uncensored-GGUF`, `--ctx 262272`)
+### Complete 1x & 2x RTX 3090 (`PL 280W`) Summary (`--ctx 262272`, 512 -> 256K)
 
-| Configuration (2x RTX 3090, PL 280W) | Host RAM | pp 2K | pp 16K | pp 64K | pp 256K | tg 2K | tg 64K | tg 256K |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Peer-Direct Base (`--gpus 1 --peer-device 1 --peer-direct 1`) | 29.90 GiB | 1,008.1 | **1,097.3** | 977.9 | **661.8** | 95.38 | 93.24 | 89.54 |
-| Peer-Direct MTP `d=2` (`--mtp-dir`) | 31.55 GiB | 863.6 | 953.9 | 873.9 | 609.3 | 111.22 | 102.70 | 69.80 |
-| Pipeline Base (`--gpus 2`) | 51.89 GiB | 921.3 | 885.8 | 807.1 | 585.7 | 104.59 | 98.38 | **94.70** |
-| Pipeline MTP `d=2` (`--gpus 2 --mtp-dir`) | 53.48 GiB | 823.7 | 799.9 | 737.1 | 551.4 | **130.84** | 100.02 | 73.35 |
+| Model & Configuration (`PL 280W`) | Hardware | Host RAM | pp 16K | pp 256K | tg 2K | tg 64K | tg 128K | tg 256K |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `Q4_K_M` Pipeline MTP `d=2` (`--gpus 2 --mtp-dir`) | 2x RTX 3090 | 53.48 GiB | 799.9 | 551.4 | **130.84** | 100.02 | 94.87 | 73.35 |
+| `Q4_K_M` Pipeline Base (`--gpus 2`) | 2x RTX 3090 | 51.89 GiB | 885.8 | 585.7 | 104.59 | 98.38 | **97.16** | **94.70** |
+| `Q4_K_M` Peer-Direct MTP `d=2` (`--peer-direct 1 --mtp-dir`) | 2x RTX 3090 | 31.55 GiB | 953.9 | 609.3 | 111.22 | **102.70** | 95.60 | 69.80 |
+| `Q4_K_M` Peer-Direct Base (`--peer-direct 1`) | 2x RTX 3090 | 29.90 GiB | 1,097.3 | 661.8 | 95.38 | 93.24 | 90.87 | 89.54 |
+| `Q4_K_M` Single-GPU MTP `d=2` (`--gpus 1 --mtp-dir`) | 1x RTX 3090 | 53.48 GiB | 416.7 | 393.3 | **74.29** | 65.45 | 67.03 | 53.23 |
+| `Q4_K_M` Single-GPU Base (`--gpus 1`) | 1x RTX 3090 | 51.89 GiB | 483.1 | 448.0 | 63.35 | 60.01 | 59.10 | **58.42** |
+| `BF16+MXFP4` Peer-Direct MTP `d=2` (`--mtp 1`) | 2x RTX 3090 | 24.28 GiB | 986.7 | 609.5 | 85.92 | 87.13 | 67.87 | 68.13 |
+| `BF16+MXFP4` Peer-Direct Base (`--peer-direct 1`) | 2x RTX 3090 | **22.66 GiB** | **1,118.7** | **662.3** | 66.06 | 64.76 | 63.87 | 62.93 |
 
 Peak short/long-form highlights (`PL 280W`):
 - `Q4_K_M` Pipeline MTP `d=2` (`--ctx 16384`, 10,831 tokens real code): **`144.97 tok/s` sustained** (`98.7%` VRAM hit, `81.4%` MTP accept).
