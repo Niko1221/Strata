@@ -351,9 +351,13 @@ class TestNemochonkTui(unittest.TestCase):
         )
         self.assertEqual(s_asst, "<s>[INST]Hi[/INST]Hello</s>")
 
-        # Mistral v15: [AVAILABLE_TOOLS] sits after [/SYSTEM_PROMPT] and before [MODEL_SETTINGS] with compact JSON
+        # Mistral v15: [AVAILABLE_TOOLS] sits after [/SYSTEM_PROMPT] and before [MODEL_SETTINGS]
+        # with canonical {"type": "function", "function": {"name", "description", "parameters"}} JSON
         tools = [{"type": "function", "function": {"name": "get_weather", "parameters": {}}}]
-        tools_str = json.dumps(tools, ensure_ascii=False, separators=(",", ":"))
+        expected_tools = json.dumps(
+            [{"type": "function", "function": {"name": "get_weather", "description": "", "parameters": {}}}],
+            ensure_ascii=False,
+        )
         s_tools = nemochonk_dialect.render_v15_prompt(
             [{"role": "system", "content": "Be brief"}, {"role": "user", "content": "Hi"}],
             tools=tools,
@@ -362,7 +366,7 @@ class TestNemochonkTui(unittest.TestCase):
         self.assertEqual(
             s_tools,
             "<s>[SYSTEM_PROMPT]Be brief[/SYSTEM_PROMPT]"
-            f"[AVAILABLE_TOOLS]{tools_str}[/AVAILABLE_TOOLS]"
+            f"[AVAILABLE_TOOLS]{expected_tools}[/AVAILABLE_TOOLS]"
             '[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS]'
             "[INST]Hi[/INST]",
         )
@@ -375,10 +379,48 @@ class TestNemochonkTui(unittest.TestCase):
         )
         self.assertEqual(
             s_tools_only,
-            f"<s>[AVAILABLE_TOOLS]{tools_str}[/AVAILABLE_TOOLS]"
+            f"<s>[AVAILABLE_TOOLS]{expected_tools}[/AVAILABLE_TOOLS]"
             '[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS]'
             "[INST]Hi[/INST]",
         )
+
+    def test_nemochonk_v15_available_tools_spec(self):
+        # End-to-end with frontend.openai_to_messages(), which unwraps tools to bare dicts for Qwen templates:
+        # render_v15_prompt() must restore {"type": "function", "function": {"name", "description", "parameters"}}
+        # and strip `strict` as well as any unknown extra keys (matching mistral-common InstructTokenizerV15).
+        req = {
+            "messages": [{"role": "system", "content": "Be brief"}, {"role": "user", "content": "Hi"}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "Get weather",
+                    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+                    "strict": True,
+                    "x-meta": 1,
+                },
+            }],
+        }
+        msgs, unwrapped_tools, _ = frontend.openai_to_messages(req)
+        self.assertNotIn("function", unwrapped_tools[0])
+        s_oai = nemochonk_dialect.render_v15_prompt(msgs, tools=unwrapped_tools, reasoning_effort="low")
+        expected_oai_tools = json.dumps([{
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Get weather",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+            },
+        }], ensure_ascii=False)
+        self.assertEqual(
+            s_oai,
+            "<s>[SYSTEM_PROMPT]Be brief[/SYSTEM_PROMPT]"
+            f"[AVAILABLE_TOOLS]{expected_oai_tools}[/AVAILABLE_TOOLS]"
+            '[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS]'
+            "[INST]Hi[/INST]",
+        )
+        self.assertNotIn('"strict"', s_oai)
+        self.assertNotIn('"x-meta"', s_oai)
 
     def test_nemochonk_dialect_official_tool_calls_tag(self):
         d = nemochonk_dialect.NemochonkDialect()
