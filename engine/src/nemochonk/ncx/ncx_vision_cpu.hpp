@@ -79,6 +79,7 @@ bool avx2_available();
 
 struct CpuVision {
     int threads = 0;
+    bool round_bf16 = true;  // round activations to bf16 where the reference stores bf16 (false: fp32 throughout)
     bool load(const ncx::Pack& pk, std::string& err);
     bool encode(const float* chw, int h, int w, std::vector<uint16_t>& out, double ms[4], std::string& err);
     size_t ram_bytes() const;

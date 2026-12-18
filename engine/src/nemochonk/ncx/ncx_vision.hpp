@@ -6,11 +6,15 @@
 // (n_tokens = (h/28)*(w/28), row-major over the merged grid; the caller inserts [IMG_BREAK] after every grid row and
 // [IMG_END] at the end).
 //
-// Two paths with the same numerics (bf16 activations at the same rounding points as the reference, fp32 accumulate):
-//   GPU: S8_K weights kept as int8 + per-64 scales in VRAM, dequantised (+inverse FWHT128) per layer into a BF16
-//        scratch and applied with cuBLAS; attention with cuBLAS batched GEMMs + a softmax kernel.
+// Two paths computing the same function:
+//   GPU: S8_K weights stay in VRAM in the pack's encoding (262 B / 256 weights), decoded (+inverse FWHT128) per matrix
+//        into one scratch and applied with cuBLAS; attention with cuBLAS batched GEMMs + a softmax kernel.
 //   CPU: S8_K weights kept as int8 + scales in RAM in a 16-row packed layout, multithreaded AVX2/FMA GEMM
 //        (the FWHT128 is applied to the activations: W x = W' (H x)); BF16 weights packed as fp32.
+// Precision: this 30-layer encoder amplifies bf16 activation rounding a lot (the reference run in bf16 differs from
+// the same reference in fp32 by token cos mean 0.986, min 0.37; torch-CUDA vs torch-CPU bf16: mean 0.994, min 0.85).
+// So the default keeps activations in fp32 (GPU: TF32 tensor-core GEMMs; CPU: fp32 FMA): token cos vs the fp32
+// reference >= 0.9991 (GPU) / 0.999998 (CPU). bf16 mode (reference rounding points) is the fastest GPU option.
 // Policy (owner): cards with < 24 GB VRAM run it on the CPU, >= 24 GB (and UMA devices) on the GPU; a flag overrides
 // (ncx_vision_pick_gpu).
 #pragma once
@@ -31,6 +35,11 @@ struct NcxVision {
     // knobs (set before load)
     int cuda_device = 0;  // GPU path
     int threads = 0;      // CPU path worker threads (0 = all hardware threads)
+    // true (default): fp32 activations (weights exact from the pack). false: bf16 activations rounded where the
+    // reference rounds them (reference numerics, fastest on the GPU, but ~1% token-cos noise, see above).
+    bool fp32_activations = true;
+    // GPU + fp32_activations: TF32 tensor-core GEMMs (default; 1.8x faster than exact fp32, cos >= 0.999 vs fp32).
+    bool allow_tf32 = true;
 
     bool load(const std::string& vision_pack, bool use_gpu, std::string& err);
     // rgb_chw_normalized: [3, h, w] float, already normalised; h, w multiples of 28.

@@ -1,5 +1,6 @@
 // ncx_vision_test - run the Pixtral vision encoder of a NemoChonk Vision pack on one image.
 //   ncx_vision_test --pack Vision.strata --image X.png [--size HxW] [--cpu|--gpu|--auto] [--threads N] [--reps N]
+//                   [--tf32 (default: fp32 activations, TF32 GEMMs on GPU) | --fp32 (exact fp32) | --bf16 (reference numerics)]
 //                   [--dump out.bin (bf16 [n_tokens, 3072])] [--dump-input in.f32 (float [3, H, W])]
 //   or --input-f32 in.f32 --size HxW to feed an already normalised image.
 #include "ncx_vision.hpp"
@@ -26,6 +27,7 @@ static float bf(uint16_t h) {
 int main(int argc, char** argv) {
     std::string pack, image, inf32, dump, dump_in, mode = "auto";
     int th = 0, tw = 0, threads = 0, reps = 3, dev = 0;
+    bool fp32 = true, tf32 = true;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto nx = [&]() -> std::string { return i + 1 < argc ? argv[++i] : ""; };
@@ -40,6 +42,9 @@ int main(int argc, char** argv) {
         } else if (a == "--cpu") mode = "cpu";
         else if (a == "--gpu") mode = "gpu";
         else if (a == "--auto") mode = "auto";
+        else if (a == "--fp32") fp32 = true, tf32 = false;
+        else if (a == "--bf16") fp32 = tf32 = false;
+        else if (a == "--tf32") fp32 = tf32 = true;
         else if (a == "--threads") threads = std::atoi(nx().c_str());
         else if (a == "--reps") reps = std::max(1, std::atoi(nx().c_str()));
         else if (a == "--device") dev = std::atoi(nx().c_str());
@@ -50,7 +55,7 @@ int main(int argc, char** argv) {
     }
     if (pack.empty() || (image.empty() && inf32.empty())) {
         std::fprintf(stderr, "usage: ncx_vision_test --pack Vision.strata --image X.png [--size HxW] [--cpu|--gpu|--auto] "
-                             "[--threads N] [--reps N] [--dump out.bin] [--dump-input in.f32]\n");
+                             "[--threads N] [--reps N] [--tf32|--fp32|--bf16] [--dump out.bin] [--dump-input in.f32]\n");
         return 2;
     }
     std::vector<float> chw;
@@ -82,11 +87,13 @@ int main(int argc, char** argv) {
     }
     std::string why;
     const bool gpu = ncx_vision_pick_gpu(mode, dev, &why);
-    std::printf("image %dx%d -> %d patches, %d tokens; path: %s (%s)\n", h, w, (h / 14) * (w / 14), (h / 28) * (w / 28),
-                gpu ? "GPU" : "CPU", why.c_str());
+    std::printf("image %dx%d -> %d patches, %d tokens; path: %s (%s), activations %s\n", h, w, (h / 14) * (w / 14), (h / 28) * (w / 28),
+                gpu ? "GPU" : "CPU", why.c_str(), !fp32 ? "bf16" : (tf32 && gpu) ? "fp32, TF32 GEMMs" : "fp32");
     NcxVision vis;
     vis.cuda_device = dev;
     vis.threads = threads;
+    vis.fp32_activations = fp32;
+    vis.allow_tf32 = tf32;
     std::string err;
     double t0 = now_ms();
     if (!vis.load(pack, gpu, err)) {

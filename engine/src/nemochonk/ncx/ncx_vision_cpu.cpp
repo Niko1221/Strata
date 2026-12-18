@@ -296,21 +296,24 @@ void cpu_linear(Pool& pool, const CpuMat& W, const float* X, int M, size_t ldx, 
 // ------------------------------------------------------------------------------------------------
 // small ops
 // ------------------------------------------------------------------------------------------------
-static void rmsnorm_rows(Pool& pool, const float* x, const float* w, int M, int D, float eps, float* y) {
+static inline float rnd(bool rb, float x) { return rb ? bf16r(x) : x; }
+
+static void rmsnorm_rows(Pool& pool, const float* x, const float* w, int M, int D, float eps, float* y, bool rb) {
     pool.run(M, [&](int m, int) {
         const float* r = x + (size_t)m * D;
         float* o = y + (size_t)m * D;
         double ss = 0;
         for (int i = 0; i < D; ++i) ss += (double)r[i] * r[i];
         const float inv = 1.0f / std::sqrt((float)(ss / D) + eps);
-        for (int i = 0; i < D; ++i) o[i] = bf16r(r[i] * inv * w[i]);
+        for (int i = 0; i < D; ++i) o[i] = rnd(rb, r[i] * inv * w[i]);
     });
 }
 
-static void round_rows(Pool& pool, float* x, int M, int D) {
+static void round_rows(Pool& pool, float* x, int M, int D, bool rb) {
+    if (!rb) return;
     pool.run(M, [&](int m, int) {
         float* r = x + (size_t)m * D;
-        for (int i = 0; i < D; ++i) r[i] = bf16r(r[i]);
+        for (int i = 0; i < D; ++i) r[i] = rnd(rb, r[i]);
     });
 }
 
@@ -351,7 +354,7 @@ static void axpy128(float a, const float* x, float* y) {
 }
 
 // O[n, 2048] = softmax(Q K^T / sqrt(128)) V per head (16 heads x 128)
-static void attention(Pool& pool, const float* Q, const float* K, const float* V, int n, float* O) {
+static void attention(Pool& pool, const float* Q, const float* K, const float* V, int n, float* O, bool rb) {
     const int QB = 4;
     const int nqb = (n + QB - 1) / QB;
     const float scale = 1.0f / std::sqrt(128.0f);
@@ -377,7 +380,7 @@ static void attention(Pool& pool, const float* Q, const float* K, const float* V
             for (int j = 0; j < n; ++j) axpy128(sc[j], V + (size_t)j * 2048 + h * 128, acc);
             float* o = O + (size_t)i * 2048 + h * 128;
             const float il = 1.0f / l;
-            for (int d = 0; d < 128; ++d) o[d] = bf16r(acc[d] * il);
+            for (int d = 0; d < 128; ++d) o[d] = rnd(rb, acc[d] * il);
         }
     });
 }
@@ -480,6 +483,7 @@ bool CpuVision::encode(const float* chw, int h, int w, std::vector<uint16_t>& ou
     const int hp = h / 14, wp = w / 14, n = hp * wp;
     const int D = 2048, FF = 6144;
     const float eps = 1e-5f;
+    const bool rb = round_bf16;
     std::vector<float> xs;  // linear input scratch
     // ---- patch conv as a GEMM: patches [n, 588] (pixels rounded to bf16 like img.to(bf16)), c-major then ky, kx
     std::vector<float> pt((size_t)n * 588);
@@ -489,13 +493,13 @@ bool CpuVision::encode(const float* chw, int h, int w, std::vector<uint16_t>& ou
         for (int c = 0; c < 3; ++c)
             for (int ky = 0; ky < 14; ++ky)
                 for (int kx = 0; kx < 14; ++kx)
-                    d[c * 196 + ky * 14 + kx] = bf16r(chw[((size_t)c * h + (size_t)(py * 14 + ky)) * w + (size_t)(px * 14 + kx)]);
+                    d[c * 196 + ky * 14 + kx] = rnd(rb, chw[((size_t)c * h + (size_t)(py * 14 + ky)) * w + (size_t)(px * 14 + kx)]);
     });
     std::vector<float> hid((size_t)n * D), xn((size_t)n * D), q((size_t)n * D), k((size_t)n * D), v((size_t)n * D),
         ao((size_t)n * D), a((size_t)n * FF), b((size_t)n * FF);
     cpu_linear(P, patch, pt.data(), n, 588, a.data(), xs);  // a used as [n, 2048] scratch
-    round_rows(P, a.data(), n, D);
-    rmsnorm_rows(P, a.data(), ln_pre.data(), n, D, eps, hid.data());
+    round_rows(P, a.data(), n, D, rb);
+    rmsnorm_rows(P, a.data(), ln_pre.data(), n, D, eps, hid.data(), rb);
     // ---- 2D RoPE tables: pair i < 32 -> row * theta^(-4i/128), i >= 32 -> col * theta^(-(4(i-32)+2)/128)
     std::vector<float> rc((size_t)n * 64), rs((size_t)n * 64);
     {
@@ -519,8 +523,8 @@ bool CpuVision::encode(const float* chw, int h, int w, std::vector<uint16_t>& ou
                 for (int i = 0; i < 64; ++i) {
                     float* e = r + hh * 128 + 2 * i;
                     const float t0v = e[0], t1v = e[1];
-                    e[0] = bf16r(t0v * c[i] - t1v * s[i]);
-                    e[1] = bf16r(t0v * s[i] + t1v * c[i]);
+                    e[0] = rnd(rb, t0v * c[i] - t1v * s[i]);
+                    e[1] = rnd(rb, t0v * s[i] + t1v * c[i]);
                 }
         });
     };
@@ -528,24 +532,24 @@ bool CpuVision::encode(const float* chw, int h, int w, std::vector<uint16_t>& ou
         const int chunks = 256;
         P.run(chunks, [&](int ci, int) {
             const size_t lo = cnt * (size_t)ci / chunks, hi = cnt * (size_t)(ci + 1) / chunks;
-            for (size_t i = lo; i < hi; ++i) dst[i] = bf16r(dst[i] + bf16r(src[i]));
+            for (size_t i = lo; i < hi; ++i) dst[i] = rnd(rb, dst[i] + rnd(rb, src[i]));
         });
     };
     const double t1 = now_ms();
     for (const Layer& L : layers) {
-        rmsnorm_rows(P, hid.data(), L.attn_norm.data(), n, D, eps, xn.data());
+        rmsnorm_rows(P, hid.data(), L.attn_norm.data(), n, D, eps, xn.data(), rb);
         cpu_linear(P, L.wq, xn.data(), n, D, q.data(), xs);
         cpu_linear(P, L.wk, xn.data(), n, D, k.data(), xs);
         cpu_linear(P, L.wv, xn.data(), n, D, v.data(), xs);
-        round_rows(P, q.data(), n, D);
-        round_rows(P, k.data(), n, D);
-        round_rows(P, v.data(), n, D);
+        round_rows(P, q.data(), n, D, rb);
+        round_rows(P, k.data(), n, D, rb);
+        round_rows(P, v.data(), n, D, rb);
         rope(q.data());
         rope(k.data());
-        attention(P, q.data(), k.data(), v.data(), n, ao.data());
+        attention(P, q.data(), k.data(), v.data(), n, ao.data(), rb);
         cpu_linear(P, L.wo, ao.data(), n, D, q.data(), xs);
         add_round(hid.data(), q.data(), (size_t)n * D);
-        rmsnorm_rows(P, hid.data(), L.ffn_norm.data(), n, D, eps, xn.data());
+        rmsnorm_rows(P, hid.data(), L.ffn_norm.data(), n, D, eps, xn.data(), rb);
         cpu_linear(P, L.w1, xn.data(), n, D, a.data(), xs);
         cpu_linear(P, L.w3, xn.data(), n, D, b.data(), xs);
         {
@@ -554,9 +558,9 @@ bool CpuVision::encode(const float* chw, int h, int w, std::vector<uint16_t>& ou
             P.run(chunks, [&](int ci, int) {
                 const size_t lo = cnt * (size_t)ci / chunks, hi = cnt * (size_t)(ci + 1) / chunks;
                 for (size_t i = lo; i < hi; ++i) {
-                    const float x1 = bf16r(a[i]), x3 = bf16r(b[i]);
-                    const float sl = bf16r(x1 / (1.0f + std::exp(-x1)));
-                    a[i] = bf16r(sl * x3);
+                    const float x1 = rnd(rb, a[i]), x3 = rnd(rb, b[i]);
+                    const float sl = rnd(rb, x1 / (1.0f + std::exp(-x1)));
+                    a[i] = rnd(rb, sl * x3);
                 }
             });
         }
@@ -565,7 +569,7 @@ bool CpuVision::encode(const float* chw, int h, int w, std::vector<uint16_t>& ou
     }
     const double t2 = now_ms();
     // ---- pre_mm norm, 2x2 unfold (channel-major: c*4 + ky*2 + kx), merger, adapter
-    rmsnorm_rows(P, hid.data(), pre_mm.data(), n, D, eps, xn.data());
+    rmsnorm_rows(P, hid.data(), pre_mm.data(), n, D, eps, xn.data(), rb);
     const int gh = hp / 2, gw = wp / 2, nt = gh * gw;
     std::vector<float> unf((size_t)nt * 4 * D);
     P.run(nt, [&](int l, int) {
@@ -579,12 +583,12 @@ bool CpuVision::encode(const float* chw, int h, int w, std::vector<uint16_t>& ou
     });
     std::vector<float> mg((size_t)nt * D), ai((size_t)nt * 3072), yo((size_t)nt * 3072);
     cpu_linear(P, merger, unf.data(), nt, (size_t)4 * D, mg.data(), xs);
-    round_rows(P, mg.data(), nt, D);
+    round_rows(P, mg.data(), nt, D, rb);
     cpu_linear(P, w_in, mg.data(), nt, D, ai.data(), xs);
     for (size_t i = 0; i < ai.size(); ++i) {
-        const float x = bf16r(ai[i]);
+        const float x = rnd(rb, ai[i]);
         const float g = 0.5f * x * (1.0f + std::tanh(0.7978845608028654f * (x + 0.044715f * x * x * x)));
-        ai[i] = bf16r(g);
+        ai[i] = rnd(rb, g);
     }
     cpu_linear(P, w_out, ai.data(), nt, 3072, yo.data(), xs);
     out.resize(yo.size());
