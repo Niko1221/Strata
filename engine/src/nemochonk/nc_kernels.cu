@@ -4976,6 +4976,11 @@ __device__ __forceinline__ uint64_t nc_globaltimer_ns() {
     uint64_t t;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
     return t;
+#elif defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
+    // clock64(): GPU cycles. The exact clock is not known inside the kernel, so
+    // timeouts through this path are approximate (the iteration cap in
+    // k_wait_flag_ge still bounds them; ~2.5 GHz on RDNA3 means 1 ns ~ 2.5 cycles).
+    return (uint64_t)clock64() * 2ULL;
 #else
     return 0ULL;
 #endif

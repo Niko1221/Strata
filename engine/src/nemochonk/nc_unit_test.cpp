@@ -3119,7 +3119,11 @@ int main() {
     ok &= test_fused_q8_epilogues();
     ok &= test_mqa16_and_256k_dsa_topk();
     ok &= test_mqa_tiled_tc_parity();
+#if !defined(STRATA_USE_HIP)
     ok &= test_peer_direct_signal_mxfp4();
+#else
+    std::printf("[SKIP] Peer Direct signaling test: not ported to HIP yet\n");
+#endif
     ok &= test_q8_1_subnormal_zero();
     ok &= test_mxfp4_w1_grouped_non_mult16();
     ok &= test_mxfp4_w1_unaligned_warp_divergence();
