@@ -262,6 +262,13 @@ inline bool nc_peer_swap_safe(const NcHostLink& primary, const NcHostLink& peer)
     return std::fabs(a - b) <= 0.05 * std::max(a, b);
 }
 
+// Longest draft (MTP depth or --lookup proposal) one verify pass can check: the verify runs [last, drafts...] as ONE
+// forward of `drafts + 1` tokens, and must stay one chunk, since each chunk would restart the GDP history at slot 0
+// and the lm_head reads the verify rows from a max_chunk-row buffer. 0 means plain decode.
+inline int nc_max_verify_drafts(int requested, int max_chunk) {
+    return std::max(0, std::min(requested, max_chunk - 1));
+}
+
 class NcEngine {
 public:
     NcEngine();
