@@ -151,6 +151,28 @@ foreach(_f IN LISTS _src_files)
   if(_rel MATCHES "^src/(ling32|q4lite)/" AND _rel MATCHES "\\.cu$")
     continue()
   endif()
+  # src/bridge is the same orphan class, found by the moko hybrid LINK gate at
+  # 0.2.34 (pin-1218c; the q4_codec include above fixed, the full compile
+  # finished, and the link died on two undefined references from the mirrored
+  # q4_cache_bridge_cuda.hip): strata::bridge::gdn_head_view and
+  # CacheBridge::gdn_block_live, both defined in src/bridge/q4_cache_bridge.cpp
+  # -- a .cpp the mirror carries as an inert symlink that no linked archive
+  # compiles. strata_bridge is what backends/bridge.cmake's own header says: a
+  # portable C++20 library, no GPU dependency, the cache translator between two
+  # MODEL geometries for .strata-bridge containers, "Opt-in: no engine binary
+  # links it". It is built only behind STRATA_BUILD_TESTS or STRATA_BUILD_BRIDGE
+  # (the nix package passes TESTS=OFF, BRIDGE defaults OFF), and its
+  # q4_cache_bridge_cuda.cu -- the batched GDN-state GEMMs -- compiles into it
+  # only under STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP. Nothing in a
+  # hybrid engine runtime needs it: the translator is between model geometries,
+  # not between devices, and the engine's two-device machinery (the expert
+  # cache, the helper tier) names no bridge symbol -- the link named exactly
+  # these two, from exactly this one object. The family joins the
+  # dsv41/split/image/inkling2/hy4flash_gguf/ling32/q4lite exclusions: mere
+  # presence in src/ is not a consumer.
+  if(_rel MATCHES "^src/bridge/")
+    continue()
+  endif()
   if(_rel MATCHES "\\.cu$")
     # Keep the .cu name so a sibling #include "foo.cu" still resolves, and
     # compile a .hip link of the same file. Tests, benches, and the NVFP4
