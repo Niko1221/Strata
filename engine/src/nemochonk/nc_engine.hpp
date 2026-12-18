@@ -37,6 +37,8 @@ struct NcEngineOpts {
     int mtp_depth = 3;                  // 1..5 draft steps when load_mtp=true
     int lookup_min_match = 0;           // --lookup N: suffix-lookup min match (0 = off, 3 = recommended)
     int lookup_max_t = 5;               // --lookup-max-t N: max suffix-lookup draft tokens (1..5)
+    bool elastic = false;               // --elastic: CUDA VMM dynamic KV <-> experts borrowing
+    int kv_init_tokens = 4096;          // --kv-init: initial mapped KV tokens when elastic=true
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
     bool quiet = false;
 };
@@ -53,11 +55,14 @@ struct NcStats {
     uint64_t lookup_drafted = 0;
     uint64_t lookup_accepted = 0;
     uint64_t lookup_steps = 0;
+    uint64_t elastic_borrows = 0;
+    uint64_t elastic_returns = 0;
 
     void reset() {
         total_expert_lookups = vram_expert_hits = peer_expert_hits = cpu_expert_misses = lru_promotions = 0;
         mtp_drafted = mtp_accepted = mtp_steps = 0;
         lookup_drafted = lookup_accepted = lookup_steps = 0;
+        elastic_borrows = elastic_returns = 0;
     }
 };
 

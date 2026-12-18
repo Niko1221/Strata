@@ -2,6 +2,7 @@
 // Supports Mistral 5 NemoChonk-Nano-95B AND NemoChonk-Flash-422B (BF16 + FP8-E4M3 block-32 dense,
 // MXFP4 + Strata S4_K/S3_K/S2_K routed experts, GDP, DSA MQA, Wide Residual, MTP).
 #include "nc_engine.hpp"
+#include "nc_elastic.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 
 #include <algorithm>
@@ -214,6 +215,9 @@ struct DsaCache {
     __nv_bfloat16* k_cache = nullptr;
     __nv_bfloat16* v_cache = nullptr;
     __nv_bfloat16* idx_k_cache = nullptr;
+    NcVmmRange k_vmm;
+    NcVmmRange v_vmm;
+    NcVmmRange idx_vmm;
 };
 
 struct MtpWeights {
@@ -369,6 +373,14 @@ struct GpuCtx {
     int32_t*       d_argmax_id = nullptr;
     float*         d_argmax_val = nullptr;
 
+    // Elastic VRAM (--elastic): per-GPU VMM expert pool & DSA KV tracking
+    NcVmmRange elastic_exp_vmm;
+    std::vector<MoeLayerWeights*> elastic_moes;
+    std::vector<size_t> elastic_moe_off;
+    std::vector<int> elastic_moe_max_slots;
+    std::vector<DsaCache*> elastic_dsas;
+    int kv_mapped_tokens = 0;
+
     template <typename T>
     T* dev_alloc(size_t count, std::string& err) {
         void* p = nullptr;
@@ -392,6 +404,12 @@ struct GpuCtx {
         }
         for (void* p : allocs) cudaFree(p);
         allocs.clear();
+        elastic_exp_vmm.release();
+        elastic_moes.clear();
+        elastic_moe_off.clear();
+        elastic_moe_max_slots.clear();
+        elastic_dsas.clear();
+        kv_mapped_tokens = 0;
         auto free_host = [](auto*& p) { if (p) { cudaFreeHost(p); p = nullptr; } };
         free_host(h_topk_ids); free_host(h_topk_wts);
         free_host(h_latent_in); free_host(h_latent_cpu);
@@ -613,6 +631,180 @@ struct NcEngine::Impl {
         std::vector<GdpLayerSnap> gdp;
         std::vector<uint16_t> saved_last_h;
     };
+    // ---- Elastic VRAM helpers (per-GPU VMM KV <-> MoE expert borrowing) ----
+    static int64_t kv_chunks_for_tokens(int tokens, int elem_dim, uint64_t gran) {
+        if (tokens <= 0 || gran == 0) return 0;
+        const uint64_t bytes = (uint64_t)tokens * (uint64_t)elem_dim * sizeof(__nv_bfloat16);
+        return (int64_t)((bytes + gran - 1) / gran);
+    }
+
+    static void sync_elastic_moe_slots(GpuCtx& g) {
+        const uint64_t mapped_b = g.elastic_exp_vmm.mapped_bytes();
+        for (size_t i = 0; i < g.elastic_moes.size(); ++i) {
+            MoeLayerWeights* mp = g.elastic_moes[i];
+            const size_t off_b = g.elastic_moe_off[i];
+            const int max_sl = g.elastic_moe_max_slots[i];
+            const size_t eb_tot = mp->eb.total();
+            int new_sl = 0;
+            if (mapped_b > off_b && eb_tot > 0) {
+                new_sl = (int)std::min<uint64_t>((uint64_t)max_sl, (mapped_b - off_b) / eb_tot);
+            }
+            if (new_sl < mp->vram_slots) {
+                for (int s = new_sl; s < mp->vram_slots; ++s) {
+                    const int e = mp->slot_to_expert[(size_t)s];
+                    if (e >= 0) {
+                        mp->expert_to_slot[(size_t)e] = -1;
+                        mp->slot_to_expert[(size_t)s] = -1;
+                    }
+                    mp->slot_last_use[(size_t)s] = 0;
+                }
+            }
+            mp->vram_slots = new_sl;
+        }
+    }
+
+    static uint64_t borrow_expert_chunk(GpuCtx& g, NcStats& stats) {
+        const int64_t mapped_n = g.elastic_exp_vmm.mapped_prefix();
+        if (mapped_n <= 0) return 0;
+        const uint64_t h = g.elastic_exp_vmm.unmap(mapped_n - 1);
+        if (h == 0) return 0;
+        sync_elastic_moe_slots(g);
+        stats.elastic_borrows += 1;
+        return h;
+    }
+
+    static bool map_dsa_to_tokens(GpuCtx& g, DsaCache& dc, const NcConfig& cfg, int tokens,
+                                  NcStats* stats, std::string& err) {
+        const uint64_t gran = dc.k_vmm.granularity();
+        const int64_t ck = kv_chunks_for_tokens(tokens, cfg.head_dim, gran);
+        const int64_t cv = kv_chunks_for_tokens(tokens, cfg.head_dim, gran);
+        const int64_t ci = kv_chunks_for_tokens(tokens, cfg.dsa_head_dim, gran);
+        auto take_fn = [&]() -> uint64_t {
+            uint64_t h = nc_vmm_chunk_new(g.dev_id, gran);
+            if (h != 0) return h;
+            return stats ? borrow_expert_chunk(g, *stats) : 0;
+        };
+        if (!dc.k_vmm.map_range(0, ck, take_fn) ||
+            !dc.v_vmm.map_range(0, cv, take_fn) ||
+            !dc.idx_vmm.map_range(0, ci, take_fn)) {
+            err = "Elastic KV out of VRAM on GPU " + std::to_string(g.dev_id) +
+                  " at " + std::to_string(tokens) + " tokens";
+            return false;
+        }
+        return true;
+    }
+
+    bool alloc_dsa_cache(GpuCtx& g, DsaCache& dc, const NcConfig& cfg, const NcEngineOpts& opts, std::string& err) {
+        if (!opts.elastic) {
+            if (!(dc.k_cache     = g.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg.head_dim, err))) return false;
+            if (!(dc.v_cache     = g.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg.head_dim, err))) return false;
+            if (!(dc.idx_k_cache = g.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg.dsa_head_dim, err))) return false;
+            return true;
+        }
+        if (nc_vmm_granularity(g.dev_id) == 0) {
+            err = "CUDA VMM (--elastic) is not supported on GPU " + std::to_string(g.dev_id);
+            return false;
+        }
+        if (!dc.k_vmm.reserve(g.dev_id, (uint64_t)opts.max_ctx * cfg.head_dim * 2) ||
+            !dc.v_vmm.reserve(g.dev_id, (uint64_t)opts.max_ctx * cfg.head_dim * 2) ||
+            !dc.idx_vmm.reserve(g.dev_id, (uint64_t)opts.max_ctx * cfg.dsa_head_dim * 2)) {
+            err = "CUDA VMM reserve failed for DSA KV cache on GPU " + std::to_string(g.dev_id);
+            return false;
+        }
+        dc.k_cache     = reinterpret_cast<__nv_bfloat16*>(dc.k_vmm.base());
+        dc.v_cache     = reinterpret_cast<__nv_bfloat16*>(dc.v_vmm.base());
+        dc.idx_k_cache = reinterpret_cast<__nv_bfloat16*>(dc.idx_vmm.base());
+        const int init_tok = std::min(opts.max_ctx, std::max(256, opts.kv_init_tokens));
+        if (!map_dsa_to_tokens(g, dc, cfg, init_tok, nullptr, err)) return false;
+        g.elastic_dsas.push_back(&dc);
+        g.kv_mapped_tokens = std::max(g.kv_mapped_tokens, init_tok);
+        return true;
+    }
+
+    static void drain_elastic_gpu(GpuCtx& g) {
+        cudaSetDevice(g.dev_id);
+        cudaStreamSynchronize(g.stream);
+        if (g.copy_stream) cudaStreamSynchronize(g.copy_stream);
+        for (MoeLayerWeights* mp : g.elastic_moes) {
+            if (mp->promo_in_flight) {
+                for (int pi = 0; pi < mp->promo_count; ++pi) {
+                    const int c = mp->promo_cands[pi];
+                    const int sl = mp->promo_slots[pi];
+                    if (sl >= 0 && sl < mp->vram_slots && c >= 0 && c < (int)mp->expert_to_slot.size()) {
+                        mp->expert_to_slot[(size_t)c] = sl;
+                        mp->slot_to_expert[(size_t)sl] = c;
+                        mp->slot_last_use[(size_t)sl] = ++mp->lru_clock;
+                    }
+                }
+                mp->promo_in_flight = false;
+                mp->promo_count = 0;
+            }
+        }
+    }
+
+    bool ensure_kv_mapped(int need_tokens, const NcConfig& cfg, const NcEngineOpts& opts, NcStats& stats, std::string& err) {
+        if (!opts.elastic) return true;
+        const int step = std::max(1024, opts.kv_init_tokens);
+        const int target = std::min(opts.max_ctx, ((need_tokens + step - 1) / step) * step);
+        for (auto& g : gpus) {
+            if (g.elastic_dsas.empty() || target <= g.kv_mapped_tokens) continue;
+            drain_elastic_gpu(g);
+            for (DsaCache* dc : g.elastic_dsas) {
+                if (!map_dsa_to_tokens(g, *dc, cfg, target, &stats, err)) return false;
+            }
+            g.kv_mapped_tokens = target;
+        }
+        return true;
+    }
+
+    void shrink_kv_to_init(const NcConfig& cfg, const NcEngineOpts& opts, NcStats& stats) {
+        if (!opts.elastic) return;
+        const int init_tok = std::min(opts.max_ctx, std::max(256, opts.kv_init_tokens));
+        bool any_shrunk = false;
+        for (auto& g : gpus) {
+            if (g.elastic_dsas.empty() || g.kv_mapped_tokens <= init_tok) continue;
+            any_shrunk = true;
+            drain_elastic_gpu(g);
+            std::vector<uint64_t> freed;
+            for (DsaCache* dc : g.elastic_dsas) {
+                const uint64_t gran = dc->k_vmm.granularity();
+                auto shrink_one = [&](NcVmmRange& r, int elem_dim) {
+                    const int64_t keep = kv_chunks_for_tokens(init_tok, elem_dim, gran);
+                    for (int64_t c = r.chunks() - 1; c >= keep; --c) {
+                        uint64_t h = r.unmap(c);
+                        if (h != 0) freed.push_back(h);
+                    }
+                };
+                shrink_one(dc->k_vmm, cfg.head_dim);
+                shrink_one(dc->v_vmm, cfg.head_dim);
+                shrink_one(dc->idx_vmm, cfg.dsa_head_dim);
+            }
+            g.kv_mapped_tokens = init_tok;
+            if (!freed.empty() && g.elastic_exp_vmm.chunks() > 0) {
+                size_t fi = 0;
+                const int64_t cur_mapped = g.elastic_exp_vmm.mapped_prefix();
+                const int64_t want = std::min<int64_t>(g.elastic_exp_vmm.chunks(), cur_mapped + (int64_t)freed.size());
+                g.elastic_exp_vmm.map_range(cur_mapped, want, [&]() -> uint64_t {
+                    return (fi < freed.size()) ? freed[fi++] : 0;
+                });
+                for (; fi < freed.size(); ++fi) nc_vmm_chunk_free(freed[fi]);
+                sync_elastic_moe_slots(g);
+                stats.elastic_returns += (uint64_t)fi;
+            } else {
+                for (uint64_t h : freed) nc_vmm_chunk_free(h);
+            }
+        }
+        if (any_shrunk) {
+            if ((int)prefix_kv.kv_tokens.size() > init_tok) prefix_kv.kv_tokens.resize((size_t)init_tok);
+            if ((int)prefix_kv.mtp_kv_tokens.size() > init_tok) prefix_kv.mtp_kv_tokens.resize((size_t)init_tok);
+            checkpoints.erase(
+                std::remove_if(checkpoints.begin(), checkpoints.end(), [&](const PrefixCheckpoint& c) {
+                    return c.pos > init_tok || c.mtp_pos > init_tok;
+                }),
+                checkpoints.end());
+        }
+    }
+
     static constexpr size_t kMaxCheckpoints = 4;
     std::vector<PrefixCheckpoint> checkpoints;
     NcPrefixKvTracker prefix_kv;
@@ -1042,8 +1234,9 @@ struct NcEngine::Impl {
         m.peer_expert_to_slot.assign((size_t)E, -1);
         m.peer_slot_to_expert.assign((size_t)m.peer_vram_slots, -1);
 
-        // Permanently pinned if either ALL MXFP4 experts fit in GPU0+Peer VRAM or LRU promotion is disabled
-        const bool skip_host_for_vram = (m.vram_slots + m.peer_vram_slots >= (int)mxfp4_ids.size()) || (promote_thresh <= 0);
+        // Permanently pinned if either ALL MXFP4 experts fit in GPU0+Peer VRAM or LRU promotion is disabled (unless elastic!)
+        const bool skip_host_for_vram = (g.elastic_exp_vmm.chunks() == 0) &&
+            ((m.vram_slots + m.peer_vram_slots >= (int)mxfp4_ids.size()) || (promote_thresh <= 0));
         m.pinned_mxfp4_no_host = skip_host_for_vram;
 
         std::vector<bool> in_vram((size_t)E, false);
@@ -1063,7 +1256,7 @@ struct NcEngine::Impl {
         }
         m.lru_clock = 1;
 
-        if (m.vram_slots > 0) {
+        if (m.vram_slots > 0 && !m.d_expert_pool) {
             cudaSetDevice(g.dev_id);
             m.d_expert_pool = g.dev_alloc<uint8_t>((size_t)m.vram_slots * eb.total(), err);
             if (!m.d_expert_pool) return false;
@@ -1577,7 +1770,8 @@ struct NcEngine::Impl {
         m.peer_expert_to_slot.assign((size_t)E, -1);
         m.peer_slot_to_expert.assign((size_t)m.peer_vram_slots, -1);
 
-        const bool skip_host_for_vram = (m.vram_slots + m.peer_vram_slots >= E) || (promote_thresh <= 0);
+        const bool skip_host_for_vram = (g.elastic_exp_vmm.chunks() == 0) &&
+            ((m.vram_slots + m.peer_vram_slots >= E) || (promote_thresh <= 0));
         m.pinned_mxfp4_no_host = skip_host_for_vram;
 
         std::vector<bool> in_vram((size_t)E, false);
@@ -1597,7 +1791,7 @@ struct NcEngine::Impl {
         }
         m.lru_clock = 1;
 
-        if (m.vram_slots > 0) {
+        if (m.vram_slots > 0 && !m.d_expert_pool) {
             cudaSetDevice(g.dev_id);
             m.d_expert_pool = g.dev_alloc<uint8_t>((size_t)m.vram_slots * m.eb.total(), err);
             if (!m.d_expert_pool) return false;
@@ -2439,6 +2633,13 @@ struct NcEngine::Impl {
                 int victim_slot = -1;
                 uint64_t best_ts = UINT64_MAX;
                 for (int sl = 0; sl < m.vram_slots; ++sl) {
+                    if (m.slot_to_expert[(size_t)sl] < 0) {
+                        bool already_claimed = false;
+                        for (int pi = 0; pi < launched; ++pi) {
+                            if (m.promo_slots[pi] == sl) { already_claimed = true; break; }
+                        }
+                        if (!already_claimed) { victim_slot = sl; break; }
+                    }
                     if (m.slot_to_expert[(size_t)sl] >= 0 &&
                         m.slot_last_use[(size_t)sl] <= safe_ts_cap &&
                         m.slot_last_use[(size_t)sl] < best_ts) {
@@ -2923,9 +3124,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             } else {
                 if (!impl_->gguf_load_dsa(g, bpref, cfg_, bw.dsa, err)) return false;
                 auto& dc = impl_->dsa_caches[(size_t)spec.dsa_idx];
-                if (!(dc.k_cache     = g.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg_.head_dim, err))) return false;
-                if (!(dc.v_cache     = g.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg_.head_dim, err))) return false;
-                if (!(dc.idx_k_cache = g.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg_.dsa_head_dim, err))) return false;
+                if (!impl_->alloc_dsa_cache(g, dc, cfg_, opts, err)) return false;
             }
 
             if (spec.ffn == FfnKind::DENSE) {
@@ -2988,9 +3187,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             } else {
                 if (!impl_->load_dsa(g, mpref + ".attention", cfg_, bw.dsa, err)) return false;
                 auto& dc = impl_->dsa_caches[(size_t)spec.dsa_idx];
-                if (!(dc.k_cache     = g.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg_.head_dim, err))) return false;
-                if (!(dc.v_cache     = g.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg_.head_dim, err))) return false;
-                if (!(dc.idx_k_cache = g.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg_.dsa_head_dim, err))) return false;
+                if (!impl_->alloc_dsa_cache(g, dc, cfg_, opts, err)) return false;
             }
 
             if (spec.ffn == FfnKind::DENSE) {
@@ -3046,9 +3243,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             if (!impl_->load_dsa(gl, "mtp_layers.0.attention", cfg_, m.dsa, err)) return false;
             if (!impl_->upload_bf16(gl, "mtp_layers.0.ffn_norm.weight", H, m.ffn_norm, err)) return false;
             if (!impl_->load_moe_dense_only(gl, "mtp_layers.0", cfg_, false, m.moe, err)) return false;
-            if (!(m.cache.k_cache     = gl.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg_.head_dim, err))) return false;
-            if (!(m.cache.v_cache     = gl.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg_.head_dim, err))) return false;
-            if (!(m.cache.idx_k_cache = gl.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg_.dsa_head_dim, err))) return false;
+            if (!impl_->alloc_dsa_cache(gl, m.cache, cfg_, opts, err)) return false;
             if (!(gl.d_mtp_concat     = gl.dev_alloc<__nv_bfloat16>((size_t)Tmax * 2 * H, err))) return false;
             if (!(gl.d_mtp_x          = gl.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
             if (!(gl.d_mtp_res        = gl.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
@@ -3215,12 +3410,36 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             size_t cap_b = (size_t)(opts.vram_experts_cap_gib * 1024.0 * 1024.0 * 1024.0);
             avail_b = std::min(avail_b, cap_b);
         }
+        if (opts.elastic) {
+            const size_t gran = (size_t)nc_vmm_granularity(g.dev_id);
+            avail_b = (avail_b > gran) ? (avail_b - gran) : 0;
+        }
         int slots_per_layer = 0;
         if (!gpu_moes.empty()) {
             size_t sum_eb = 0;
             for (auto& pr : gpu_moes) sum_eb += pr.first->eb.total();
             if (sum_eb > 0) slots_per_layer = (int)(avail_b / sum_eb);
             slots_per_layer = std::min(slots_per_layer, cfg_.num_experts);
+        }
+        if (opts.elastic && !gpu_moes.empty() && slots_per_layer > 0) {
+            size_t total_exp_bytes = 0;
+            for (auto& pr : gpu_moes) {
+                MoeLayerWeights* mp = pr.first;
+                g.elastic_moes.push_back(mp);
+                g.elastic_moe_off.push_back(total_exp_bytes);
+                g.elastic_moe_max_slots.push_back(slots_per_layer);
+                total_exp_bytes += (size_t)slots_per_layer * mp->eb.total();
+            }
+            if (!g.elastic_exp_vmm.reserve(g.dev_id, total_exp_bytes) ||
+                !g.elastic_exp_vmm.map_range(0, g.elastic_exp_vmm.chunks(), [&]() {
+                    return nc_vmm_chunk_new(g.dev_id, g.elastic_exp_vmm.granularity());
+                })) {
+                err = "CUDA VMM (--elastic) expert pool allocation failed on GPU " + std::to_string(g.dev_id);
+                return false;
+            }
+            for (size_t i = 0; i < g.elastic_moes.size(); ++i) {
+                g.elastic_moes[i]->d_expert_pool = g.elastic_exp_vmm.base() + g.elastic_moe_off[i];
+            }
         }
         placement_.vram_slots_per_moe[(size_t)gi] = slots_per_layer;
         for (auto& pr : gpu_moes) {
@@ -3312,6 +3531,7 @@ void NcEngine::reset_state() {
         }
     }
     if (impl_->mtp.loaded) impl_->mtp.pos = 0;
+    impl_->shrink_kv_to_init(cfg_, opts_, stats_);
     for (auto& g : impl_->gpus) {
         cudaSetDevice(g.dev_id);
         cudaStreamSynchronize(g.stream);
@@ -3502,6 +3722,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
     int done = 0;
     while (done < T) {
         int chunk = std::min(T - done, opts_.max_chunk);
+        if (!impl_->ensure_kv_mapped(cur_pos_ + chunk, cfg_, opts_, stats_, err)) return false;
         bool is_last_chunk = (done + chunk == T);
         const int H = cfg_.dim;
         const int R = cfg_.num_residuals;
@@ -3743,6 +3964,8 @@ bool NcEngine::step_mtp_greedy(int last_token, int depth, std::vector<int>& out_
             return true;
         }
         // 1. Draft `depth` tokens sequentially using 1-layer MTP head
+        const int need_mtp_kv = std::min(opts_.max_ctx, std::max(cur_pos_, m.pos) + depth + 1);
+        if (!impl_->ensure_kv_mapped(need_mtp_kv, cfg_, opts_, stats_, err)) return false;
         draft_ids.reserve((size_t)depth);
         int cur_tok = last_token;
         __nv_bfloat16* cur_h = gl.d_saved_last_h;

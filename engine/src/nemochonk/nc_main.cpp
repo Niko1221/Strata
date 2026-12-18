@@ -178,6 +178,8 @@ void print_usage() {
         "  --chunk N              Prefill chunk size (default: 256)\n"
         "  --vram-experts-gb F    Cap VRAM expert cache per GPU in GiB (-1 = auto fill)\n"
         "  --vram-reserve-gb F    VRAM headroom per GPU in GiB (default: 0.375)\n"
+        "  --elastic 0|1          Enable CUDA VMM elastic KV <-> experts VRAM borrowing (default: 0)\n"
+        "  --kv-init N            Initial mapped KV tokens when --elastic 1 (default: 4096)\n"
         "  --promote N            Dynamic LRU expert promotion threshold in decode (default: 3, 0 = off)\n"
         "  --expert-profile P     Hot-expert preload profile: auto | off | PATH (default: auto)\n"
         "  --overlap 0|1          Shortcut MoE CPU/GPU overlap (default: 1)\n"
@@ -613,6 +615,11 @@ int main(int argc, char** argv) {
         else if (a == "--chunk") opts.max_chunk = std::atoi(nx().c_str());
         else if (a == "--vram-experts-gb") opts.vram_experts_cap_gib = std::atof(nx().c_str());
         else if (a == "--vram-reserve-gb") opts.vram_reserve_gib = std::atof(nx().c_str());
+        else if (a == "--elastic") {
+            const std::string v = nx();
+            opts.elastic = (v == "1" || v == "on" || v == "true");
+        }
+        else if (a == "--kv-init") opts.kv_init_tokens = std::max(256, std::atoi(nx().c_str()));
         else if (a == "--promote") opts.promote_thresh = std::atoi(nx().c_str());
         else if (a == "--expert-profile") opts.expert_profile = nx();
         else if (a == "--overlap") opts.shortcut_overlap = (std::atoi(nx().c_str()) != 0);
@@ -778,6 +785,10 @@ int main(int argc, char** argv) {
                      100.0 * (double)st.lookup_accepted / std::max<double>(1.0, (double)st.lookup_drafted),
                      (double)(st.lookup_accepted + st.lookup_steps) / (double)st.lookup_steps);
     }
+    if (st.elastic_borrows > 0 || st.elastic_returns > 0) {
+        std::fprintf(stderr, "[nc] Elastic VMM: borrowed=%llu chunks, returned=%llu chunks\n",
+                     (unsigned long long)st.elastic_borrows, (unsigned long long)st.elastic_returns);
+    }
                 std::fflush(stdout);
             }
         }
@@ -898,6 +909,10 @@ int main(int argc, char** argv) {
                      (unsigned long long)st.lookup_accepted, (unsigned long long)st.lookup_drafted,
                      100.0 * (double)st.lookup_accepted / std::max<double>(1.0, (double)st.lookup_drafted),
                      (double)(st.lookup_accepted + st.lookup_steps) / (double)st.lookup_steps);
+    }
+    if (st.elastic_borrows > 0 || st.elastic_returns > 0) {
+        std::fprintf(stderr, "[nc] Elastic VMM: borrowed=%llu chunks, returned=%llu chunks\n",
+                     (unsigned long long)st.elastic_borrows, (unsigned long long)st.elastic_returns);
     }
     return 0;
 }

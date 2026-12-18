@@ -2,6 +2,7 @@
 #include "nc_config.hpp"
 #include "nc_cpu_mxfp4.hpp"
 #include "nc_engine.hpp"
+#include "nc_elastic.hpp"
 #include "nc_kernels.cuh"
 #include "nc_tekken.hpp"
 
@@ -1447,6 +1448,66 @@ static bool test_prefix_kv_invalidation() {
     return ok;
 }
 
+static bool test_elastic_vmm() {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const uint64_t gran = nc_vmm_granularity(dev);
+    if (gran == 0) {
+        std::printf("[SKIP] Elastic VMM test: CUDA VMM unsupported on device %d\n", dev);
+        return true;
+    }
+    NcVmmRange exp_r, kv_r;
+    if (!exp_r.reserve(dev, 4 * gran) || !kv_r.reserve(dev, 4 * gran)) {
+        std::printf("[FAIL] Elastic VMM reserve failed\n");
+        return false;
+    }
+    if (!exp_r.map_range(0, 4, [&]() { return nc_vmm_chunk_new(dev, gran); })) {
+        std::printf("[FAIL] Elastic VMM initial map_range failed\n");
+        return false;
+    }
+    // Write sentinel into expert chunk 0 and chunk 3
+    uint32_t w0 = 0xCAFEBABEu, w3 = 0xDEADBEEFu, r0 = 0, r3 = 0;
+    cudaMemcpy(exp_r.base(), &w0, 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(exp_r.base() + 3 * gran, &w3, 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(&r0, exp_r.base(), 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(&r3, exp_r.base() + 3 * gran, 4, cudaMemcpyDeviceToHost);
+    if (r0 != w0 || r3 != w3 || exp_r.mapped_prefix() != 4) {
+        std::printf("[FAIL] Elastic VMM initial RW mismatch\n");
+        return false;
+    }
+    // Borrow 2 tail chunks from exp_r -> kv_r
+    auto borrow_fn = [&]() -> uint64_t {
+        int64_t m = exp_r.mapped_prefix();
+        return m > 0 ? exp_r.unmap(m - 1) : 0;
+    };
+    if (!kv_r.map_range(0, 2, borrow_fn)) {
+        std::printf("[FAIL] Elastic VMM borrow failed\n");
+        return false;
+    }
+    if (exp_r.mapped_prefix() != 2 || kv_r.mapped_prefix() != 2) {
+        std::printf("[FAIL] Elastic VMM count mismatch after borrow\n");
+        return false;
+    }
+    uint32_t kv_w = 0x12345678u, kv_rval = 0;
+    cudaMemcpy(kv_r.base() + gran, &kv_w, 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(&kv_rval, kv_r.base() + gran, 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(&r0, exp_r.base(), 4, cudaMemcpyDeviceToHost);
+    if (kv_rval != kv_w || r0 != w0) {
+        std::printf("[FAIL] Elastic VMM RW mismatch after borrow\n");
+        return false;
+    }
+    // Return 1 chunk from kv_r -> exp_r
+    uint64_t ret_h = kv_r.unmap(1);
+    if (ret_h == 0 || !exp_r.map_range(2, 3, [&]() { return ret_h; })) {
+        std::printf("[FAIL] Elastic VMM return failed\n");
+        return false;
+    }
+    bool pass = (exp_r.mapped_prefix() == 3 && kv_r.mapped_prefix() == 1);
+    std::printf("[%s] Elastic CUDA VMM (dev=%d, gran=%llu MiB): borrow 2 chunks & return 1 OK\n",
+                pass ? "PASS/CHECK" : "FAIL", dev, (unsigned long long)(gran >> 20));
+    return pass;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -1466,6 +1527,7 @@ int main() {
     ok &= test_mxfp4_w1_grouped_non_mult16();
     ok &= test_router_topk_nonfinite_logits();
     ok &= test_prefix_kv_invalidation();
+    ok &= test_elastic_vmm();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
