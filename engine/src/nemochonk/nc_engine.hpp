@@ -424,4 +424,26 @@ inline void nc_assign_vram_peer_slots(const std::vector<int>& ordered,
     }
 }
 
+// Decode a `--serve` `image=` path value (`%20` -> space, `%25` -> `%`, single-pass inverse of encode_path).
+inline std::string nc_decode_serve_path(const std::string& in) {
+    std::string out;
+    out.reserve(in.size());
+    for (size_t i = 0; i < in.size(); ++i) {
+        if (in[i] == '%' && i + 2 < in.size()) {
+            if (in[i + 1] == '2' && in[i + 2] == '0') {
+                out.push_back(' ');
+                i += 2;
+                continue;
+            }
+            if (in[i + 1] == '2' && in[i + 2] == '5') {
+                out.push_back('%');
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back(in[i]);
+    }
+    return out;
+}
+
 }  // namespace strata::nemochonk
