@@ -9,6 +9,7 @@
 #pragma once
 
 #include "strata/kernels/cpu/pool.hpp"
+#include "strata/kernels/window_limits.hpp"
 
 #include <array>
 #include <cassert>
@@ -18,7 +19,7 @@
 namespace strata::core {
 
 /// Room for the experts one window can open a job for (its entries; expert_source.cpp's kMaxWindowEntries is the same number).
-constexpr int kWindowJobsMax = 128;
+constexpr int kWindowJobsMax = strata::kernels::kWindowMaxT * 10 > 128 ? strata::kernels::kWindowMaxT * 10 : 128;
 
 class WindowJobs {
 public:

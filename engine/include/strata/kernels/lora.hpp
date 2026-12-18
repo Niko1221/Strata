@@ -63,6 +63,26 @@ struct Lora {
     bool covers(int64_t l) const { return loaded && l >= 0 && l < (int64_t) adapted.size() && adapted[(size_t) l]; }
 };
 
+#if defined(STRATA_GPU_METAL)
+inline const Lora& lora() {
+    static const Lora empty;
+    return empty;
+}
+inline bool lora_upload(const std::vector<LoraLayerHost>&, std::string& err) {
+    err = "LoRA adapters are not supported on Metal";
+    return false;
+}
+inline bool lora_update(const std::vector<LoraLayerHost>& layers, std::string& err) {
+    return lora_upload(layers, err);
+}
+inline bool lora_replicate(std::string&) { return true; }
+inline void lora_set_enabled(bool) {}
+inline bool lora_enabled() { return false; }
+inline uint64_t lora_device_bytes() { return 0; }
+inline uint64_t lora_device_bytes(const std::vector<LoraLayerHost>&) { return 0; }
+inline void lora_apply(int64_t, const float*, int64_t, int64_t, float*, int64_t, void*) {}
+inline void lora_apply_f16(int64_t, const uint16_t*, int64_t, int64_t, float*, int64_t, void*) {}
+#else
 /// The loaded adapter (empty until `lora_upload`).
 const Lora& lora();
 
@@ -98,5 +118,6 @@ uint64_t lora_device_bytes(const std::vector<LoraLayerHost>& layers);
 void lora_apply(int64_t layer, const float* x, int64_t ldx, int64_t n, float* y, int64_t ldy, void* stream);
 /// The same with x as FP16 bits (the prompt path's gated attention, `attn_h`).
 void lora_apply_f16(int64_t layer, const uint16_t* x, int64_t ldx, int64_t n, float* y, int64_t ldy, void* stream);
+#endif
 
 }  // namespace strata::kernels

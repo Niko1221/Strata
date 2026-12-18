@@ -14,13 +14,27 @@
 #define P_NG 0
 #define P_IGU 4
 #define P_IDN 8
+#ifdef STRATA_KQP_METAL_ON
+#define P_MAXE 640
+#else
 #define P_MAXE 128
+#endif
 #define P_GEXP 16
 #define P_GSTART (P_GEXP + P_MAXE)
 #define P_ETOK (P_GSTART + P_MAXE + 4)
 #define P_EW (P_ETOK + P_MAXE)
 #define P_TOKENT (P_EW + P_MAXE)
+#ifdef STRATA_KQP_METAL_ON
+#define P_ICOLD_GU (P_TOKENT + P_MAXE)
+#define P_IHOT_GU (P_ICOLD_GU + 4)
+#define P_ICOLD_DN (P_IHOT_GU + 4)
+#define P_IHOT_DN (P_ICOLD_DN + 4)
+#define P_COLD_G (P_IHOT_DN + 4)
+#define P_HOT_G (P_COLD_G + P_MAXE)
+#define P_INTS (P_HOT_G + P_MAXE)
+#else
 #define P_INTS (P_TOKENT + P_MAXE)
+#endif
 
 // experts per token (Flash-Next 10); the host prelude (engine/geo.h) defines GEO_TOPK for another shape
 #ifndef ROUTE_K
@@ -68,13 +82,24 @@ static inline device const uchar* arena_slot(uint v, device const uchar* W, devi
 
 static inline void plan_body(device const int* ids, device const float* w, device int* plan, constant MoeArgs& a,
                              ushort tid, ushort nth, ushort sg, ushort lane, threadgroup int* s_grp,
-                             threadgroup int* s_ent) {
+                             threadgroup int* s_ent
+#ifdef STRATA_KQP_METAL_ON
+                             , threadgroup short* s_ids
+#endif
+                             ) {
     const int ne = int(a.n_tok * a.topk);
     // one thread per expert id (nth == n_expert, at most 1024)
     const int e = tid;
     int cnt = 0;
+#ifdef STRATA_KQP_METAL_ON
+    for (int i = tid; i < ne; i += nth) s_ids[i] = short(ids[i]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (e < int(a.n_expert))
+        for (int i = 0; i < ne; ++i) cnt += (int(s_ids[i]) == e);
+#else
     if (e < int(a.n_expert))
         for (int i = 0; i < ne; ++i) cnt += ids[i] == e;
+#endif
     const int has = cnt > 0;
     const int pg = simd_prefix_exclusive_sum(has), pe = simd_prefix_exclusive_sum(cnt);
     if (lane == 31) { s_grp[sg] = pg + has; s_ent[sg] = pe + cnt; }
@@ -95,19 +120,53 @@ static inline void plan_body(device const int* ids, device const float* w, devic
         plan[P_GSTART + og] = oe;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int my_gi = has ? (s_grp[sg] + pg) : -1;
     if (has) {
-        const int gi = s_grp[sg] + pg, off = s_ent[sg] + pe;
+        const int gi = my_gi, off = s_ent[sg] + pe;
         plan[P_GEXP + gi] = e;
         plan[P_GSTART + gi] = off;
         int j = 0;
-        for (int i = 0; i < ne; ++i)
+        for (int i = 0; i < ne; ++i) {
+#ifdef STRATA_KQP_METAL_ON
+            if (int(s_ids[i]) == e) {
+#else
             if (ids[i] == e) {
+#endif
                 plan[P_ETOK + off + j] = i / int(a.topk);
                 plan[P_EW + off + j] = as_type<int>(w[i]);
                 plan[P_TOKENT + i] = off + j;
                 ++j;
             }
+        }
     }
+#ifdef STRATA_KQP_METAL_ON
+    // Split active expert groups into cold (cnt <= 4: zero-spill stock GEMV) and hot (cnt >= 5: single-pass SG GEMM)
+    {
+        const int is_cold = (cnt > 0 && cnt <= 4) ? 1 : 0;
+        const int is_hot  = (cnt >= 5) ? 1 : 0;
+        const int pc = simd_prefix_exclusive_sum(is_cold);
+        const int ph = simd_prefix_exclusive_sum(is_hot);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 31) { s_grp[sg] = pc + is_cold; s_ent[sg] = ph + is_hot; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            int oc = 0, oh = 0;
+            const int nsg = (nth + 31) / 32;
+            for (int i = 0; i < nsg; ++i) {
+                const int c_n = s_grp[i], h_n = s_ent[i];
+                s_grp[i] = oc; s_ent[i] = oh;
+                oc += c_n; oh += h_n;
+            }
+            plan[P_ICOLD_GU] = int(a.gx_gu);        plan[P_ICOLD_GU + 1] = oc; plan[P_ICOLD_GU + 2] = 1;
+            plan[P_IHOT_GU]  = int(a.n_ff / 8u);    plan[P_IHOT_GU + 1]  = oh; plan[P_IHOT_GU + 2]  = 1;
+            plan[P_ICOLD_DN] = int(a.gx_dn);        plan[P_ICOLD_DN + 1] = oc; plan[P_ICOLD_DN + 2] = 1;
+            plan[P_IHOT_DN]  = int(a.n_embd / 32u); plan[P_IHOT_DN + 1]  = oh; plan[P_IHOT_DN + 2]  = 1;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (is_cold) plan[P_COLD_G + s_grp[sg] + pc] = my_gi;
+        if (is_hot)  plan[P_HOT_G  + s_ent[sg] + ph] = my_gi;
+    }
+#endif
 }
 
 kernel void moe_plan(device const int* ids [[buffer(0)]], device const float* w [[buffer(1)]],
@@ -115,7 +174,12 @@ kernel void moe_plan(device const int* ids [[buffer(0)]], device const float* w 
                      ushort tid [[thread_position_in_threadgroup]], ushort nth [[threads_per_threadgroup]],
                      ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     threadgroup int s_grp[32], s_ent[32];
+#ifdef STRATA_KQP_METAL_ON
+    threadgroup short s_ids[P_MAXE];
+    plan_body(ids, w, plan, a, tid, nth, sg, lane, s_grp, s_ent, s_ids);
+#else
     plan_body(ids, w, plan, a, tid, nth, sg, lane, s_grp, s_ent);
+#endif
 }
 
 // The router's tail for the window, then the plan, in one threadgroup of n_expert (512) threads: simdgroup t routes
@@ -171,12 +235,23 @@ kernel void moe_route(device const float* logits [[buffer(0)]], device int* ids 
                       ushort tid [[thread_position_in_threadgroup]], ushort nth [[threads_per_threadgroup]],
                       ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     threadgroup int s_grp[32], s_ent[32];
+#ifdef STRATA_KQP_METAL_ON
+    threadgroup short s_ids[P_MAXE];
+    const uint nsg_r = uint(nth) >> 5;
+    for (uint t = sg; t < a.n_tok; t += nsg_r) {
+        if (a.n_expert == 256) route_tok<8>(logits + t * 512, ids + t * ROUTE_K, w + t * ROUTE_K, lane);
+        else route_tok<16>(logits + t * 512, ids + t * ROUTE_K, w + t * ROUTE_K, lane);
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    plan_body(ids, w, plan, a, tid, nth, sg, lane, s_grp, s_ent, s_ids);
+#else
     if (sg < a.n_tok) {
         if (a.n_expert == 256) route_tok<8>(logits + sg * 512, ids + sg * ROUTE_K, w + sg * ROUTE_K, lane);
         else route_tok<16>(logits + sg * 512, ids + sg * ROUTE_K, w + sg * ROUTE_K, lane);
     }
     threadgroup_barrier(mem_flags::mem_device);
     plan_body(ids, w, plan, a, tid, nth, sg, lane, s_grp, s_ent);
+#endif
 }
 
 // ---- gate + up + SwiGLU -------------------------------------------------------------------------------------------
@@ -605,3 +680,392 @@ DN16(T_Q2_0R, 32, 1, 4) DN16(T_Q2_0R, 2, 2, 4)
 // Gyro-Coder-L: the pair-trellis experts (TQP5 / TQP6 / TQP7), any of the three in a gate/up or down position
 GU_SET(T_TQP5) GU_SET(T_TQP6) GU_SET(T_TQP7)
 DN_SET(T_TQP5) DN_SET(T_TQP6) DN_SET(T_TQP7)
+
+#ifdef STRATA_KQP_METAL_ON
+// ---- STRATA_KQP_METAL=1: bit-exact (0-ULP) K-quant down activation prep (zero extra register pressure) ------------
+// moe_hprep: prepares raw SwiGLU activations h[n_ent][n_ff] into pre-scaled hp[n_ent][n_ff] and sequential 16-element
+// sums hs16[n_ent][n_ff/16] matching xd16() bit-for-bit, once per entry instead of 1024x redundantly in moe_down_k.
+// kind = 4 for Q4_K/Q5_K (XK_P4 scaling), kind = 2 for Q2_K/Q3_K/Q6_K (XK_P2 scaling).
+kernel void moe_hprep(device const float* h [[buffer(0)]], device float* hp [[buffer(1)]],
+                      device float* hs16 [[buffer(2)]], constant uint& n_ff [[buffer(3)]],
+                      constant uint& n_ent [[buffer(4)]], constant uint& kind [[buffer(5)]],
+                      uint gid [[thread_position_in_grid]]) {
+    const uint per = n_ff >> 4;
+    if (gid >= per * n_ent) return;
+    const uint e = gid / per, i = gid % per;
+    device const float* p = h + e * n_ff + (i << 4);
+    device float* dst = hp + e * n_ff + (i << 4);
+    float s = 0.0f;
+    for (int j = 0; j < 16; ++j) {
+        const float v = p[j];
+        s += v;
+        dst[j] = kind == 4
+                     ? v * (j & 3 ? (j & 3) == 1 ? 0.00390625f : (j & 3) == 2 ? 1.52587890625e-05f : 5.9604644775390625e-08f : 1.0f)
+                     : ((j & 1) ? v * 0.00390625f : v);
+    }
+    hs16[e * per + i] = s;
+}
+
+// Prepared K-quant down: uses stock moe_down (NE=1..4, zero register spill!) reading pre-prepared (hp, hs16) via X<F>::load.
+#define DNP(F, L, R, S) template [[host_name("moe_down_p_" #F "_" #L "_" #R "_" #S)]] kernel decltype(moe_down<F, L, R, S>) moe_down<F, L, R, S>;
+#define DNP_SET(F) DNP(F, 8, 1, 4) DNP(F, 8, 2, 4) DNP(F, 8, 4, 4) DNP(F, 4, 1, 4) DNP(F, 4, 2, 4) DNP(F, 4, 4, 4)
+DNP_SET(T_Q2_K) DNP_SET(T_Q3_K) DNP_SET(T_Q4_K) DNP_SET(T_Q5_K) DNP_SET(T_Q6_K)
+
+// ---- STRATA_KQP_METAL=1: Cold/Hot split MoE (zero-spill stock cold <=4, single-pass 0-ULP SG hot >=5) --------------
+template <int F>
+kernel void moe_gu_cold(device const uchar* W [[buffer(0)]], device const float* x [[buffer(1)]],
+                        device float* h [[buffer(2)]], device const int* plan [[buffer(3)]],
+                        constant MoeArgs& a [[buffer(4)]], device const float* xs16 [[buffer(5)]],
+                        device const uint* smap [[buffer(6)]], device const uchar* W1 [[buffer(7)]],
+                        device const uchar* W2 [[buffer(8)]], device const uchar* W3 [[buffer(9)]],
+                        uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                        ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
+    threadgroup uint tab[fmt<F>::TAB];
+    if (moe_probe != 1) {
+        load_tab<F>(tab, tid, 128);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const int g = plan[P_COLD_G + int(tg.y)];
+    const int row0 = int(tg.x) * 4 + int(sg);
+    const ulong ex = (ulong)plan[P_GEXP + g];
+    const int c = plan[P_GSTART + g], ne = plan[P_GSTART + g + 1] - c;
+    device const int* etok = plan + P_ETOK + c;
+    device const uchar* E = kArena ? arena_slot(smap[ex], W, W1, W2, W3) : W + ex * a.gu_stride;
+    device const uchar* g0 = E + a.gate_off + ulong(row0) * a.gu_row;
+    device const uchar* u0 = E + a.up_off + ulong(row0) * a.gu_row;
+    switch (ne) {
+        case 1: gu_body<F, 32, 1, 1>(g0, u0, x, xs16, h, etok, c, row0, int(lane), a, tab); break;
+        case 2: gu_body<F, 32, 1, 2>(g0, u0, x, xs16, h, etok, c, row0, int(lane), a, tab); break;
+        case 3: gu_body<F, 32, 1, 3>(g0, u0, x, xs16, h, etok, c, row0, int(lane), a, tab); break;
+        default: gu_body<F, 32, 1, 4>(g0, u0, x, xs16, h, etok, c, row0, int(lane), a, tab); break;
+    }
+}
+
+template <int F>
+kernel void moe_down_cold(device const uchar* W [[buffer(0)]], device const float* h [[buffer(1)]],
+                          device float* ye [[buffer(2)]], device const int* plan [[buffer(3)]],
+                          constant MoeArgs& a [[buffer(4)]], device const float* hs16 [[buffer(5)]],
+                          device const uint* smap [[buffer(6)]], device const uchar* W1 [[buffer(7)]],
+                          device const uchar* W2 [[buffer(8)]], device const uchar* W3 [[buffer(9)]],
+                          uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                          ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
+    threadgroup uint tab[fmt<F>::TAB];
+    load_tab<F>(tab, tid, 128);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int g = plan[P_COLD_G + int(tg.y)];
+    const int li = int(lane & 3u);
+    const int row0 = ((int(tg.x) * 4 + int(sg)) * 8 + int(lane >> 2)) * 2;
+    const ulong ex = (ulong)plan[P_GEXP + g];
+    const int c = plan[P_GSTART + g], ne = plan[P_GSTART + g + 1] - c;
+    device const uchar* d0 = (kArena ? arena_slot(smap[ex], W, W1, W2, W3) : W + ex * a.d_stride) + a.down_off + ulong(row0) * a.d_row;
+    switch (ne) {
+        case 1: dn_body<F, 4, 2, 1>(d0, h, hs16, ye, plan, c, row0, li, a, tab); break;
+        case 2: dn_body<F, 4, 2, 2>(d0, h, hs16, ye, plan, c, row0, li, a, tab); break;
+        case 3: dn_body<F, 4, 2, 3>(d0, h, hs16, ye, plan, c, row0, li, a, tab); break;
+        default: dn_body<F, 4, 2, 4>(d0, h, hs16, ye, plan, c, row0, li, a, tab); break;
+    }
+}
+
+template <int F>
+kernel void moe_gu_sg(device const uchar* W [[buffer(0)]], device const float* x [[buffer(1)]],
+                      device float* h [[buffer(2)]], device const int* plan [[buffer(3)]],
+                      constant MoeArgs& a [[buffer(4)]], device const float* xs16 [[buffer(5)]],
+                      device const uint* smap [[buffer(6)]], device const uchar* W1 [[buffer(7)]],
+                      device const uchar* W2 [[buffer(8)]], device const uchar* W3 [[buffer(9)]],
+                      uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                      ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr int UNIT = fmt<F>::UNIT;
+    constexpr int NTH = 128;
+    constexpr int BSTRIDE = 16;
+    threadgroup uint tab[fmt<F>::TAB];
+    if (moe_probe != 1) {
+        load_tab<F>(tab, tid, NTH);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const int g = plan[P_HOT_G + int(tg.y)];
+    const ulong ex = (ulong)plan[P_GEXP + g];
+    const int c = plan[P_GSTART + g], ne = plan[P_GSTART + g + 1] - c;
+    device const int* etok = plan + P_ETOK + c;
+    device const uchar* E = kArena ? arena_slot(smap[ex], W, W1, W2, W3) : W + ex * a.gu_stride;
+    const int row0_tg = int(tg.x) * 8;
+
+    threadgroup float xb[4][4][8 * BSTRIDE];
+    threadgroup float xsum_tg[4][2][BSTRIDE];
+    threadgroup float wag[4][4][64];
+    threadgroup float wau[4][4][64];
+    threadgroup float4 scg[4][8];
+    threadgroup float4 scu[4][8];
+    threadgroup float red_g[4][8][16];
+    threadgroup float red_u[4][8][16];
+
+    const uint qid = lane >> 2;
+    const uint fm = (qid & 4) + ((lane >> 1) & 3);
+    const uint fn = (qid & 2) * 2 + (lane & 1) * 2;
+    const uint U = a.n_embd / uint(UNIT);
+    const uint s16n = a.n_embd / 16u;
+
+    for (int e0 = 0; e0 < ne; e0 += 16) {
+        const int nt = min(16, ne - e0);
+        const int ntb = (nt + 7) / 8;
+
+        for (uint i = lane; i < 4u * 8u * BSTRIDE; i += 32u) xb[sg][i / (8u * BSTRIDE)][i % (8u * BSTRIDE)] = 0.0f;
+        for (uint i = lane; i < 2u * BSTRIDE; i += 32u) xsum_tg[sg][i / BSTRIDE][i % BSTRIDE] = 0.0f;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        float stk_g[3][4], stk_u[3][4];
+        float sub_g[4] = {0, 0, 0, 0}, sub_u[4] = {0, 0, 0, 0};
+
+        // Zero-inner-barrier SG=4 K-split over exact simd_sum (xor_up 1,2,4,8,16) 8-leaf subtrees
+        for (int lk = 0; lk < 8; ++lk) {
+            const uint li = uint(sg) * 8u + uint(lk);
+            float leaf_g[4] = {0, 0, 0, 0}, leaf_u[4] = {0, 0, 0, 0};
+
+            for (uint u = li; u < U; u += 32u) {
+                if (lane < 8u) {
+                    float q[UNIT];
+                    float4 sc;
+                    Dec<F>::run(E + a.gate_off + ulong(row0_tg + int(lane)) * a.gu_row, int(u), q, sc, tab);
+                    scg[sg][lane] = sc;
+                    for (int j = 0; j < 8; ++j) {
+                        wag[sg][0][lane * 8 + j] = q[2 * j];
+                        wag[sg][1][lane * 8 + j] = q[2 * j + 1];
+                        wag[sg][2][lane * 8 + j] = q[16 + 2 * j];
+                        wag[sg][3][lane * 8 + j] = q[17 + 2 * j];
+                    }
+                } else if (lane < 16u) {
+                    const uint wr = lane - 8u;
+                    float q[UNIT];
+                    float4 sc;
+                    Dec<F>::run(E + a.up_off + ulong(row0_tg + int(wr)) * a.gu_row, int(u), q, sc, tab);
+                    scu[sg][wr] = sc;
+                    for (int j = 0; j < 8; ++j) {
+                        wau[sg][0][wr * 8 + j] = q[2 * j];
+                        wau[sg][1][wr * 8 + j] = q[2 * j + 1];
+                        wau[sg][2][wr * 8 + j] = q[16 + 2 * j];
+                        wau[sg][3][wr * 8 + j] = q[17 + 2 * j];
+                    }
+                } else if (int(lane) < 16 + nt) {
+                    const uint xt = lane - 16u;
+                    const int tok = etok[e0 + int(xt)];
+                    float xs[UNIT], xsum[2];
+                    X<F>::load(x + ulong(tok) * a.n_embd, xs16 + ulong(tok) * s16n, int(u), xs, xsum);
+                    xsum_tg[sg][0][xt] = xsum[0];
+                    xsum_tg[sg][1][xt] = xsum[1];
+                    for (int j = 0; j < 8; ++j) {
+                        xb[sg][0][j * BSTRIDE + xt] = xs[2 * j];
+                        xb[sg][1][j * BSTRIDE + xt] = xs[2 * j + 1];
+                        xb[sg][2][j * BSTRIDE + xt] = xs[16 + 2 * j];
+                        xb[sg][3][j * BSTRIDE + xt] = xs[17 + 2 * j];
+                    }
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                simdgroup_float8x8 ag0, ag1, ag2, ag3, au0, au1, au2, au3;
+                simdgroup_load(ag0, &wag[sg][0][0], 8); simdgroup_load(ag1, &wag[sg][1][0], 8);
+                simdgroup_load(ag2, &wag[sg][2][0], 8); simdgroup_load(ag3, &wag[sg][3][0], 8);
+                simdgroup_load(au0, &wau[sg][0][0], 8); simdgroup_load(au1, &wau[sg][1][0], 8);
+                simdgroup_load(au2, &wau[sg][2][0], 8); simdgroup_load(au3, &wau[sg][3][0], 8);
+                const float4 sg_sc = scg[sg][fm];
+                const float4 su_sc = scu[sg][fm];
+
+                for (int tb = 0; tb < ntb; ++tb) {
+                    const uint t0 = uint(tb) * 8u;
+                    simdgroup_float8x8 b0, b1, b2, b3, c0, c1, c2, c3;
+                    simdgroup_load(b0, &xb[sg][0][t0], BSTRIDE); simdgroup_load(b1, &xb[sg][1][t0], BSTRIDE);
+                    simdgroup_load(b2, &xb[sg][2][t0], BSTRIDE); simdgroup_load(b3, &xb[sg][3][t0], BSTRIDE);
+                    const float2 xs0 = float2(xsum_tg[sg][0][t0 + fn], xsum_tg[sg][0][t0 + fn + 1]);
+                    const float2 xs1 = float2(xsum_tg[sg][1][t0 + fn], xsum_tg[sg][1][t0 + fn + 1]);
+
+                    simdgroup_multiply(c0, ag0, b0); simdgroup_multiply(c1, ag1, b1);
+                    simdgroup_multiply(c2, ag2, b2); simdgroup_multiply(c3, ag3, b3);
+                    const float2 dg = sg_sc.x * (*(thread const float2*)&c0 + *(thread const float2*)&c1) +
+                                      sg_sc.y * (*(thread const float2*)&c2 + *(thread const float2*)&c3) -
+                                      (sg_sc.z * xs0 + sg_sc.w * xs1);
+                    leaf_g[2 * tb + 0] += dg.x;
+                    leaf_g[2 * tb + 1] += dg.y;
+
+                    simdgroup_multiply(c0, au0, b0); simdgroup_multiply(c1, au1, b1);
+                    simdgroup_multiply(c2, au2, b2); simdgroup_multiply(c3, au3, b3);
+                    const float2 du = su_sc.x * (*(thread const float2*)&c0 + *(thread const float2*)&c1) +
+                                      su_sc.y * (*(thread const float2*)&c2 + *(thread const float2*)&c3) -
+                                      (su_sc.z * xs0 + su_sc.w * xs1);
+                    leaf_u[2 * tb + 0] += du.x;
+                    leaf_u[2 * tb + 1] += du.y;
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            int lvl = 0, m = lk;
+            while (m & 1) {
+                for (int e = 0; e < 4; ++e) {
+                    leaf_g[e] = stk_g[lvl][e] + leaf_g[e];
+                    leaf_u[e] = stk_u[lvl][e] + leaf_u[e];
+                }
+                m >>= 1;
+                ++lvl;
+            }
+            if (lvl < 3) {
+                for (int e = 0; e < 4; ++e) { stk_g[lvl][e] = leaf_g[e]; stk_u[lvl][e] = leaf_u[e]; }
+            } else {
+                for (int e = 0; e < 4; ++e) { sub_g[e] = leaf_g[e]; sub_u[e] = leaf_u[e]; }
+            }
+        }
+
+        for (int tb = 0; tb < ntb; ++tb) {
+            const uint tt = uint(tb) * 8u + fn;
+            red_g[sg][fm][tt]      = sub_g[2 * tb + 0];
+            red_g[sg][fm][tt + 1u] = sub_g[2 * tb + 1];
+            red_u[sg][fm][tt]      = sub_u[2 * tb + 0];
+            red_u[sg][fm][tt + 1u] = sub_u[2 * tb + 1];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint rr = tid >> 4;
+        const uint tt = tid & 15;
+        if (int(tt) < nt) {
+            const float gv = (red_g[0][rr][tt] + red_g[1][rr][tt]) + (red_g[2][rr][tt] + red_g[3][rr][tt]);
+            const float uv = (red_u[0][rr][tt] + red_u[1][rr][tt]) + (red_u[2][rr][tt] + red_u[3][rr][tt]);
+            h[(c + e0 + int(tt)) * int(a.n_ff) + row0_tg + int(rr)] = gv / (1.0f + exp(-gv)) * uv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+template <int F>
+kernel void moe_down_sg(device const uchar* W [[buffer(0)]], device const float* h [[buffer(1)]],
+                        device float* ye [[buffer(2)]], device const int* plan [[buffer(3)]],
+                        constant MoeArgs& a [[buffer(4)]], device const float* hs16 [[buffer(5)]],
+                        device const uint* smap [[buffer(6)]], device const uchar* W1 [[buffer(7)]],
+                        device const uchar* W2 [[buffer(8)]], device const uchar* W3 [[buffer(9)]],
+                        uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                        ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr int UNIT = fmt<F>::UNIT;
+    constexpr int NTH = 128;
+    constexpr int BSTRIDE = 32;
+    threadgroup uint tab[fmt<F>::TAB];
+    load_tab<F>(tab, tid, NTH);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int g = plan[P_HOT_G + int(tg.y)];
+    const ulong ex = (ulong)plan[P_GEXP + g];
+    const int c = plan[P_GSTART + g], ne = plan[P_GSTART + g + 1] - c;
+    device const uchar* E = (kArena ? arena_slot(smap[ex], W, W1, W2, W3) : W + ex * a.d_stride) + a.down_off;
+    const int row0_tg = int(tg.x) * 32;
+
+    threadgroup float xb[4][8 * BSTRIDE];
+    threadgroup float xsum_tg[2][BSTRIDE];
+    threadgroup float wa[4][4][64];
+    threadgroup float4 wsc[4][8];
+
+    const uint rg = sg;
+    const uint qid = lane >> 2;
+    const uint fm = (qid & 4) + ((lane >> 1) & 3);
+    const uint fn = (qid & 2) * 2 + (lane & 1) * 2;
+    const uint U = a.n_ff / uint(UNIT);
+    const uint s16n = a.n_ff / 16u;
+    const uchar rev2[4] = {0, 2, 1, 3};
+
+    for (int e0 = 0; e0 < ne; e0 += 32) {
+        const int nt = min(32, ne - e0);
+        const int ntb = (nt + 7) / 8;
+        for (uint i = tid; i < 4u * 8u * BSTRIDE; i += NTH) xb[i / (8u * BSTRIDE)][i % (8u * BSTRIDE)] = 0.0f;
+        for (uint i = tid; i < 2u * BSTRIDE; i += NTH) xsum_tg[i / BSTRIDE][i % BSTRIDE] = 0.0f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float out_v[8];
+        float stk[2][8];
+
+        for (int k = 0; k < 4; ++k) {
+            const uint li = rev2[k];
+            float leaf[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            for (uint u = li; u < U; u += 4u) {
+                if (tid < 32u) {
+                    float q[UNIT];
+                    float4 sc;
+                    Dec<F>::run(E + ulong(row0_tg + int(tid)) * a.d_row, int(u), q, sc, tab);
+                    const uint wrg = tid >> 3, wlr = tid & 7;
+                    wsc[wrg][wlr] = sc;
+                    for (int j = 0; j < 8; ++j) {
+                        wa[wrg][0][wlr * 8 + j] = q[2 * j];
+                        wa[wrg][1][wlr * 8 + j] = q[2 * j + 1];
+                        wa[wrg][2][wlr * 8 + j] = q[16 + 2 * j];
+                        wa[wrg][3][wlr * 8 + j] = q[17 + 2 * j];
+                    }
+                } else if (int(tid) < 32 + nt) {
+                    const uint xt = tid - 32u;
+                    const int ent = c + e0 + int(xt);
+                    float xs[UNIT], xsum[2];
+                    X<F>::load(h + ulong(ent) * a.n_ff, hs16 + ulong(ent) * s16n, int(u), xs, xsum);
+                    xsum_tg[0][xt] = xsum[0];
+                    xsum_tg[1][xt] = xsum[1];
+                    for (int j = 0; j < 8; ++j) {
+                        xb[0][j * BSTRIDE + xt] = xs[2 * j];
+                        xb[1][j * BSTRIDE + xt] = xs[2 * j + 1];
+                        xb[2][j * BSTRIDE + xt] = xs[16 + 2 * j];
+                        xb[3][j * BSTRIDE + xt] = xs[17 + 2 * j];
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                simdgroup_float8x8 a0, a1, a2, a3;
+                simdgroup_load(a0, &wa[rg][0][0], 8); simdgroup_load(a1, &wa[rg][1][0], 8);
+                simdgroup_load(a2, &wa[rg][2][0], 8); simdgroup_load(a3, &wa[rg][3][0], 8);
+                const float4 sc = wsc[rg][fm];
+                for (int tb = 0; tb < ntb; ++tb) {
+                    const uint t0 = uint(tb) * 8u;
+                    simdgroup_float8x8 b0, b1, b2, b3, c0, c1, c2, c3;
+                    simdgroup_load(b0, &xb[0][t0], BSTRIDE); simdgroup_load(b1, &xb[1][t0], BSTRIDE);
+                    simdgroup_load(b2, &xb[2][t0], BSTRIDE); simdgroup_load(b3, &xb[3][t0], BSTRIDE);
+                    simdgroup_multiply(c0, a0, b0); simdgroup_multiply(c1, a1, b1);
+                    simdgroup_multiply(c2, a2, b2); simdgroup_multiply(c3, a3, b3);
+                    const float2 e0v = *(thread const float2*)&c0;
+                    const float2 o0v = *(thread const float2*)&c1;
+                    const float2 e1v = *(thread const float2*)&c2;
+                    const float2 o1v = *(thread const float2*)&c3;
+                    const float2 xs0 = float2(xsum_tg[0][t0 + fn], xsum_tg[0][t0 + fn + 1]);
+                    const float2 xs1 = float2(xsum_tg[1][t0 + fn], xsum_tg[1][t0 + fn + 1]);
+                    const float2 dot = sc.x * (e0v + o0v) + sc.y * (e1v + o1v) - (sc.z * xs0 + sc.w * xs1);
+                    leaf[2 * tb + 0] += dot.x;
+                    leaf[2 * tb + 1] += dot.y;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            int lvl = 0, m = k;
+            while (m & 1) {
+                for (int e = 0; e < 8; ++e) leaf[e] = stk[lvl][e] + leaf[e];
+                m >>= 1;
+                ++lvl;
+            }
+            if (lvl < 2) {
+                for (int e = 0; e < 8; ++e) stk[lvl][e] = leaf[e];
+            } else {
+                for (int e = 0; e < 8; ++e) out_v[e] = leaf[e];
+            }
+        }
+
+        const int r = row0_tg + int(rg) * 8 + int(fm);
+        for (int tb = 0; tb < ntb; ++tb) {
+            const uint t0 = uint(tb) * 8u + fn;
+            for (uint p = 0; p < 2u; ++p) {
+                const int t = int(t0 + p);
+                if (t < nt) {
+                    const int ent = c + e0 + t;
+                    ye[ent * int(a.n_embd) + r] = as_type<float>(plan[P_EW + ent]) * out_v[2 * tb + p];
+                }
+            }
+        }
+    }
+}
+
+#define GUC_(F) template [[host_name("moe_gu_cold_" #F)]] kernel decltype(moe_gu_cold<F>) moe_gu_cold<F>;
+#define DNC_(F) template [[host_name("moe_down_cold_" #F)]] kernel decltype(moe_down_cold<F>) moe_down_cold<F>;
+#define GUSG_(F) template [[host_name("moe_gu_sg_" #F)]] kernel decltype(moe_gu_sg<F>) moe_gu_sg<F>;
+#define DNSG_(F) template [[host_name("moe_down_sg_" #F)]] kernel decltype(moe_down_sg<F>) moe_down_sg<F>;
+#define GUC(F) GUC_(F)
+#define DNC(F) DNC_(F)
+#define GUSG(F) GUSG_(F)
+#define DNSG(F) DNSG_(F)
+GUC(T_IQ4_XS) GUC(T_Q4_K) GUC(T_Q3_K) GUC(T_Q2_K) GUC(T_Q5_K) GUC(T_Q6_K) GUC(T_Q8_0)
+DNC(T_IQ4_XS) DNC(T_Q4_K) DNC(T_Q3_K) DNC(T_Q2_K) DNC(T_Q5_K) DNC(T_Q6_K) DNC(T_Q8_0)
+GUSG(T_IQ4_XS) GUSG(T_Q4_K) GUSG(T_Q3_K) GUSG(T_Q2_K) GUSG(T_Q5_K) GUSG(T_Q6_K) GUSG(T_Q8_0)
+DNSG(T_IQ4_XS) DNSG(T_Q4_K) DNSG(T_Q3_K) DNSG(T_Q2_K) DNSG(T_Q5_K) DNSG(T_Q6_K) DNSG(T_Q8_0)
+#endif   // STRATA_KQP_METAL_ON

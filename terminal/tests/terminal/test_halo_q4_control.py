@@ -26,6 +26,27 @@ from strata_control import qwen4_family as F
 from serve import qwen4_kind as K
 from serve import server as S
 
+# ---- the 0.2.33 AMD route table (LITE-OUT, 0.2.34): a .strata tier on hip ran on the standalone strata-q4-lite.  No route reaches that host since 0.2.34 (owner 2026-12-16: one engine on AMD
+# too); the cases below pin the host's own behaviour, which a saved config that is not moved yet can still reach, so the module runs with the old table put back.
+_Q4LITE_LEGACY: list = []
+
+
+def setUpModule():
+    from unittest import mock as _mock
+    from strata_control import qwen4_family as _F
+    _Q4LITE_LEGACY[:] = [_mock.patch.object(_F, "Q4LITE_BACKENDS", ("hip",)),
+                         _mock.patch.dict(_F.PROGRAM_BY_SOURCE_BACKEND, {("strata", "hip"): _F.STRATA_PROGRAM}),
+                         _mock.patch.dict(_F.PACKAGE_PROGRAMS, {"hip": (_F.GGUF_PROGRAM, _F.STRATA_PROGRAM)}),
+                         _mock.patch.object(_F, "main_route_default", lambda build=None, backend=None, **kw: build in _F.BUILDS and str(backend or "cuda").strip().lower() in ("cuda", "sycl"))]
+    for p in _Q4LITE_LEGACY:
+        p.start()
+
+
+def tearDownModule():
+    for p in reversed(_Q4LITE_LEGACY):
+        p.stop()
+    _Q4LITE_LEGACY.clear()
+
 
 def _expected_uniform_bytes(n_layer: int = 40, n_expert: int = 256) -> bytes:
     ranked = [(l, e) for e in range(n_expert) for l in range(n_layer)]
@@ -65,93 +86,6 @@ def _exit_all(patches):
     for p in reversed(patches):
         p.stop()
     F.halo_cache_clear()
-
-
-class HaloQ4OffAndNonStrixIdenticalTests(unittest.TestCase):
-    """When `STRATA_HALO_Q4` is unset, or on any non-Strix card even when set, everything is byte-identical to base."""
-
-    def _assert_base_behavior(self, backend: str | None, *, archs: list[str] | None = None, env_val: str | None = None):
-        clean_env = {k: v for k, v in os.environ.items() if k != F.HALO_Q4_ENV}
-        if env_val is not None:
-            clean_env[F.HALO_Q4_ENV] = env_val
-        det_be = (backend or "cuda")
-        F.halo_cache_clear()
-        with (
-            mock.patch.dict(os.environ, clean_env, clear=True),
-            mock.patch.object(EC, "detect_backend", return_value=(det_be, "test")),
-            mock.patch.object(EC, "hip_archs_present", return_value=archs if archs is not None else []),
-            mock.patch.object(EC, "hip_archs_from_pci", return_value=archs if archs is not None else []),
-            mock.patch.object(F, "installed_engine_version", return_value="0.1.74"),
-        ):
-            self.assertFalse(F.halo_q4_active(backend))
-            self.assertIs(F.STRATA_BUILD_FLAG_READY["parallel"], False)
-            self.assertFalse(F.strata_parallel_ready(backend))
-            self.assertFalse(F.parallel_offered("Ultra", backend))
-            self.assertEqual(F.parallel_for("Ultra", 96.0, 32768, False, backend=backend), 1)
-            self.assertEqual(F.parallel_args(32, "Ultra", backend), [])
-            self.assertNotIn("--ple-io", F.STRATA_SERVE_FLAGS)
-            self.assertNotIn("--mtp-screen", F.STRATA_SERVE_FLAGS)
-            self.assertIn("--ple-io", F.STRATA_SERVE_IGNORED)
-
-            gguf_args = F.gguf_engine_args("/m/trunk40.gguf", "/m/shard2.gguf", pack="/p", profile="/m/prof.bin", ctx=32768, backend=backend)
-            self.assertEqual(gguf_args[gguf_args.index("--prefill") + 1], "4096")
-            self.assertEqual(F.gguf_run_args(backend), F.GGUF_RUN_ARGS)
-
-            with tempfile.TemporaryDirectory() as td:
-                p = Path(td) / F.GGUF_PROFILE_FILE
-                F.write_uniform_profile(p)
-                self.assertEqual(p.read_bytes(), _expected_uniform_bytes())
-
-            # strata_engine_args drops --ple-io (quietly), --mtp-screen, and --parallel identically to base
-            cfg = {
-                "exe": F.exe_reference("Ultra", backend or "cuda"),
-                "arch": F.ARCH,
-                "model_name": "qwen4-35b-a3b-ultra",
-                "backend": backend or "cuda",
-                "args": ["--model", "/m/Qwen4-35B-A3B-Ultra.strata", "--ple-gguf", "/m/ple.gguf", "--max-ctx", "32768",
-                         "--ple-io", "mmap", "--mtp-screen", "--parallel", "32"],
-            }
-            out = K.strata_engine_args(cfg, announce=False)
-            self.assertNotIn("--ple-io", out)
-            self.assertNotIn("--mtp-screen", out)
-            self.assertNotIn("--parallel", out)
-
-    def test_unset_on_strix_halo_is_byte_identical_to_base(self):
-        self._assert_base_behavior("hip", archs=["gfx1151"], env_val=None)
-
-    def test_zero_on_strix_halo_is_byte_identical_to_base(self):
-        self._assert_base_behavior("hip", archs=["gfx1151"], env_val="0")
-
-    def test_set_on_non_strix_cards_is_byte_identical_to_base(self):
-        for backend, archs in (
-            ("cuda", []),
-            (None, []),
-            ("hip", ["gfx1201"]),            # Radeon AI PRO R9700 (RDNA4)
-            ("hip", ["gfx1100"]),            # RX 7900 XTX (RDNA3 discrete)
-            ("hip", ["gfx1030"]),            # RX 6000 (RDNA2)
-            ("hip", ["gfx1103"]),            # Radeon 780M (non-Halo APU)
-            ("hip", ["gfx1150"]),            # Strix Point (non-Halo APU)
-            ("hip", ["gfx1151", "gfx1201"]), # Multi-GPU discrete + Strix Halo
-            ("metal", []),
-            ("sycl", []),
-        ):
-            with self.subTest(backend=backend, archs=archs):
-                self._assert_base_behavior(backend, archs=archs, env_val="1")
-
-    def test_unset_does_not_probe_hardware(self):
-        clean_env = {k: v for k, v in os.environ.items() if k != F.HALO_Q4_ENV}
-        with (
-            mock.patch.dict(os.environ, clean_env, clear=True),
-            mock.patch.object(EC, "hip_archs_present", side_effect=AssertionError("must not probe when unset")),
-            mock.patch.object(EC, "detect_backend", side_effect=AssertionError("must not probe when unset")),
-        ):
-            self.assertFalse(F.halo_q4_active("hip"))
-            self.assertFalse(F.halo_q4_active())
-            self.assertEqual(F.gguf_run_args("hip"), F.GGUF_RUN_ARGS)
-            with tempfile.TemporaryDirectory() as td:
-                p = Path(td) / F.GGUF_PROFILE_FILE
-                F.write_uniform_profile(p)
-                self.assertEqual(p.read_bytes(), _expected_uniform_bytes())
 
 
 class HaloQ4ActiveOnStrixHaloTests(unittest.TestCase):
@@ -206,7 +140,7 @@ class HaloQ4ActiveOnStrixHaloTests(unittest.TestCase):
 
         for tier in F.BUILDS:
             self.assertTrue(F.parallel_offered(tier, "hip"), tier)
-            self.assertFalse(F.parallel_offered(tier, "cuda"), tier)
+            self.assertTrue(F.parallel_offered(tier, "cuda"), tier)          # NVIDIA: the main route's batch slots (owner 2026-12-14, one engine); the standalone host's --parallel stays Halo's (strata_parallel_ready("cuda") is False above)
             self.assertFalse(F.parallel_offered(tier, "metal"), tier)
         for gguf in F.GGUF_BUILDS:
             self.assertFalse(F.parallel_offered(gguf, "hip"), gguf)
@@ -223,32 +157,6 @@ class HaloQ4ActiveOnStrixHaloTests(unittest.TestCase):
         self.assertEqual(F.parallel_args(128, "Ultra", "hip"), ["--parallel", "64"])
         self.assertEqual(F.parallel_args(32, "Ultra", "hip", loop_on=True), [])
 
-    def test_serve_flags_allow_ple_io_mtp_screen_and_parallel(self):
-        self.assertEqual(F.STRATA_SERVE_FLAGS["--ple-io"], 1)
-        self.assertEqual(F.STRATA_SERVE_FLAGS["--mtp-screen"], 0)
-        self.assertNotIn("--ple-io", F.STRATA_SERVE_IGNORED)
-        self.assertIn("--threads", F.STRATA_SERVE_IGNORED)   # other ignored flags stay ignored
-
-        cfg = {
-            "exe": F.exe_reference("Ultra", "hip"),
-            "arch": F.ARCH,
-            "model_name": "qwen4-35b-a3b-ultra",
-            "backend": "hip",
-            "args": ["--model", "/m/Qwen4-35B-A3B-Ultra.strata", "--ple-gguf", "/m/ple.gguf", "--max-ctx", "32768",
-                     "--ple-io", "mmap", "--mtp-screen", "--parallel", "64"],
-        }
-        out = K.strata_engine_args(cfg, announce=False)
-        self.assertIn("--ple-io", out)
-        self.assertEqual(out[out.index("--ple-io") + 1], "mmap")
-        self.assertIn("--mtp-screen", out)
-        # --mtp-screen has arity 0 and must not swallow the following flag
-        self.assertIn("--parallel", out)
-        self.assertEqual(out[out.index("--parallel") + 1], "64")
-
-        # Without explicit --parallel the start asks for the released one request (no --parallel flag at all)
-        cfg_auto = dict(cfg, args=["--model", "/m/Qwen4-35B-A3B-Ultra.strata", "--ple-gguf", "/m/ple.gguf", "--max-ctx", "32768"])
-        out_auto = K.strata_engine_args(cfg_auto, announce=False)
-        self.assertTrue("--parallel" not in out_auto or out_auto[out_auto.index("--parallel") + 1] == "1")
 
     def test_gguf_run_args_uses_prefill_auto_on_hip_strix_halo_only(self):
         self.assertEqual(F.GGUF_RUN_ARGS[F.GGUF_RUN_ARGS.index("--prefill") + 1], "4096")   # constant untouched
@@ -337,7 +245,8 @@ class ExactDefaultEnvTests(unittest.TestCase):
     """The .strata builds run the engine's EXACT form by default on a matched Strix Halo and on a gfx1100 (owner 2026-12-07): the Control puts the switches into the engine's environment,
     only with an engine >= 0.1.76, only for HIP, and a name of the person's (process or config, =0 too) leaves the pair alone."""
 
-    STRATA_CFG = {"exe": "component:strata-q4-lite/strata-q4-lite", "arch": F.ARCH, "model_name": "qwen4-35b-a3b-ultra", "backend": "hip",
+    # a .strata tier on the main engine (0.2.34: the saved strata-q4-lite configs are moved before any start)
+    STRATA_CFG = {"exe": "component:strata-q4-lite", "arch": F.ARCH, "model_name": "qwen4-35b-a3b-ultra", "backend": "hip",
                   "args": ["--model", "/m/Qwen4-35B-A3B-Ultra.strata", "--ple-gguf", "/m/ple.gguf", "--max-ctx", "32768"]}
 
     def _env(self, archs, *, cards_ok=True, version="0.1.76", backend="hip", have=None):

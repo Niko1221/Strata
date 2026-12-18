@@ -227,6 +227,53 @@ void test_type(int ggml_type, const char* name, int n_in, int n_out, bool bench)
         }
     }
 
+    // Multi-round CUDA graph replay check: replaying a captured vhead_bitplane_argmax graph with fresh inputs
+    // on Round 2+ must track the new inputs and fresh materialized logits (regression guard for per-T bitplane state).
+    {
+        constexpr int GT = 4;
+        const size_t qrow_bytes = strata::kernels::native_q8_1_bytes(n_in, 1);
+        void* d_xq_replay = nullptr;
+        ck(cudaMalloc(&d_xq_replay, (size_t) GT * qrow_bytes), "malloc xq_replay");
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "bp cap beg");
+        if (!strata::kernels::vhead_bitplane_argmax(bh, d_xq_replay, GT, d_out, s)) {
+            std::fprintf(stderr, "vhead_bitplane_test: graph capture launch failed for %s\n", name);
+            std::exit(1);
+        }
+        ck(cudaStreamEndCapture(s, &graph), "bp cap end");
+        ck(cudaGraphInstantiate(&exec, graph, 0), "bp graph inst");
+        ck(cudaGraphDestroy(graph), "bp graph dest");
+
+        // Two distinct rounds with disjoint activation slices (rows 0..3, then rows 4..7)
+        for (int round = 0; round < 2; ++round) {
+            const int base_t = round * GT;
+            strata::kernels::native_quantize_q8_1(d_x + (size_t) base_t * (size_t) n_in, d_xq_replay, n_in, GT, s);
+            ck(cudaGraphLaunch(exec, s), "bp graph launch");
+            strata::kernels::native_mmvq(ggml_type, d_w, d_xq_replay, d_logits, n_in, n_out, GT, s);
+            ck(cudaStreamSynchronize(s), "bp replay sync");
+            std::vector<int32_t> got_tok(GT, -1);
+            std::vector<float> h_logits((size_t) GT * (size_t) n_out);
+            ck(cudaMemcpy(got_tok.data(), d_out, (size_t) GT * sizeof(int32_t), cudaMemcpyDeviceToHost), "D2H replay out");
+            ck(cudaMemcpy(h_logits.data(), d_logits, h_logits.size() * sizeof(float), cudaMemcpyDeviceToHost), "D2H replay logits");
+            for (int t = 0; t < GT; ++t) {
+                const float* row = h_logits.data() + (size_t) t * n_out;
+                float bv = row[0];
+                int32_t br = 0;
+                for (int r = 1; r < n_out; ++r) {
+                    if (row[r] > bv) { bv = row[r]; br = r; }
+                }
+                if (got_tok[t] != br) {
+                    std::fprintf(stderr, "FAIL %s graph replay round=%d tok=%d: got=%d vs ref=%d\n",
+                                 name, round, t, got_tok[t], br);
+                    std::exit(1);
+                }
+            }
+        }
+        ck(cudaGraphExecDestroy(exec), "bp exec dest");
+        ck(cudaFree(d_xq_replay), "free xq_replay");
+    }
+
     strata::kernels::vhead_bitplane_destroy(bh);
     ck(cudaStreamDestroy(s), "destroy stream");
     ck(cudaFree(d_w), "free"); ck(cudaFree(d_x), "free"); ck(cudaFree(d_xq), "free");

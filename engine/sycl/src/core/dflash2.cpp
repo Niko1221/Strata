@@ -775,7 +775,20 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
 
 bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t anchor, int32_t* drafts, float* probs, std::string& err) try {
     if (!bound_) { err = "dflash2: not bound"; return false; }
-    if (n_new < 1 || n_new > kRows) { err = "dflash2: draft rows out of range"; return false; }
+    if (n_new < 1) { err = "dflash2: draft rows out of range"; return false; }
+    if (n_new > kRows) {
+        // Wide verify windows (e.g. T=16 via --lookup-chain on STRATA_KQP_B70=1): ingest prefix rows
+        // via context() and stage the final row at taps[0] so the captured exec_[1] graph stays valid.
+        const int head = n_new - 1;
+        if (!context(taps, head, pos0, err)) return false;
+        const size_t row_bytes = (size_t) taps_.size() * (size_t) N_ * sizeof(float);
+        {
+            const OnDevice on_device(device_);
+            cs_->memcpy(const_cast<float*>(taps), taps + (size_t) head * (size_t) taps_.size() * (size_t) N_, row_bytes);
+            cs_->wait();
+        }
+        return draft(taps, 1, pos0 + head, anchor, drafts, probs, err);
+    }
     const OnDevice on_device(device_);
     const Clock::time_point t0 = Clock::now();
     if (graph_taps_ != nullptr && graph_taps_ != taps) { err = "dflash2: the taps buffer moved after capture"; return false; }
