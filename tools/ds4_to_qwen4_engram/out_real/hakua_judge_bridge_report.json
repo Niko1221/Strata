@@ -1,0 +1,18 @@
+{
+  "belief_id": "engram_suffix_4361147584507015941_o3",
+  "old_memory_id": 8,
+  "new_memory_id": 9,
+  "evaluation_id": "eval_5e1fff40281d",
+  "verdict": "ACCEPT_NEW",
+  "ebbinghaus_counts": {
+    "memories": 9,
+    "memory_relations": 2,
+    "correction_rehearsals": 1,
+    "memory_events": 1
+  },
+  "semantic_counts": {
+    "evaluations": 1,
+    "memory_state_cache": 2
+  },
+  "mode": "sandbox_clone"
+}

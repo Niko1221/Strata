@@ -1,0 +1,6 @@
+CPP20_ONLINE_RESIDUAL_OK
+update_64_facts_ms=5.911
+exact_recall=64/64
+contradiction_jsonl={"type":"engram_contradiction","suffix_hash":9334407403780538701,"order":3,"old_token":42,"new_token":99,"old_provenance_id":100,"new_provenance_id":9001,"old_weight":11.075,"new_weight":11.175}
+ebbinghaus_quarantined=64
+lookup_avg_ns=19.6 (hits=100000)

@@ -1,0 +1,16 @@
+{
+  "gguf_path": "H:\\Strata\\tools\\ds4_to_qwen4_engram\\out_real\\ds4_to_qwen4_ple_ridge.gguf",
+  "gguf_bytes": 39916448,
+  "safetensors_path": "H:\\Strata\\tools\\ds4_to_qwen4_engram\\out_real\\ds4_to_qwen4_ple_ridge.safetensors",
+  "safetensors_bytes": 39916508,
+  "n_tensors": 9,
+  "metrics": {
+    "kl_val": 0.024741,
+    "mse_ple_val": 0.044944,
+    "cos_ple_val": 0.6183,
+    "cos_ple_key": 0.916,
+    "cos_emb": 0.5302
+  },
+  "elapsed_s": 169.65,
+  "verified_roundtrip": true
+}

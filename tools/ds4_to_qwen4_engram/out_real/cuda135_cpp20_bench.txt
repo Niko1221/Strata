@@ -1,0 +1,7 @@
+CUDA_DEVICE=NVIDIA GeForce RTX 5060 Ti sm_120 runtime=13.5
+GGUF_LOADED=H:\Strata\tools\ds4_to_qwen4_engram\out_real\ds4_to_qwen4_ple_ridge.gguf tensors=9 kl_val=0.024741 cos_ple_val=0.6183
+CUDA135_CPP20_FULL_STACK_OK
+vram_slots=1973790 (512 MiB) nvme_cold_4096_s=4.121 dequant_max_rel_err=0.00386
+fused_b64_ms_per_tok=0.00094 (1063980 tok/s)
+fused_b1_ms_per_tok=0.07293 (13711 tok/s)
+hakua_contradiction_bridge={"type":"engram_contradiction","suffix_hash":4361147584507015941,"order":3,"old_token":42,"new_token":99,"old_provenance_id":1,"new_provenance_id":2,"old_weight":10.5944,"new_weight":10.5944}
