@@ -5,6 +5,7 @@
  *   made for Strata from sine waves, no sample).
  * - A desktop notification when Manual mode waits for an approval and Strata is in the background. The desktop app shows it through its own
  *   shell (the host passes it on, so it also works while the window is hidden in the tray); a browser uses the page's notifications.
+ * - A desktop notification when work finishes and Strata is in the background, so the person can step away (opt-in, off by default).
  */
 import { api } from './client';
 import { tr } from './i18n';
@@ -86,6 +87,17 @@ function pageNotification(notice: Notice): boolean {
 export function approvalNeeded(enabled: boolean, tool: string, focused = windowInFront()): Promise<boolean> {
   if (!enabled || focused) return Promise.resolve(false);
   return showNotice(approvalNotice(tool));
+}
+
+/** The sentence of the finished-work notification, in the person's language. */
+export function finishNotice(): Notice {
+  return { title: tr('Strata finished its work'), body: tr('Open Strata to see the result.') };
+}
+
+/** A desktop notification when work finishes and Strata is not in front, so the person can step away. Only a window that is not in front needs it. */
+export function workFinishedNotice(enabled: boolean, focused = windowInFront()): Promise<boolean> {
+  if (!enabled || focused) return Promise.resolve(false);
+  return showNotice(finishNotice());
 }
 
 /** Turning approval notifications on in a browser asks the page's permission once; the desktop shell needs none. */

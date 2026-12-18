@@ -16,7 +16,7 @@ import { LOOP_USAGE, parseLoop, type LoopCommand } from './loop';
 import { LoopScheduler } from './loop-runner';
 import { applyStatusFrame, clearStatus } from './live-status';
 import { isProgressiveActivityUpdate } from './work-log';
-import { approvalNeeded, questionAsked, workFinished } from './attention';
+import { approvalNeeded, questionAsked, workFinished, workFinishedNotice } from './attention';
 import { applyGoalFrame } from './goal';
 import { tidyAnswer } from './answer-text';
 import { appendText, mergeDeliverable, readDeliverable, readGroup, readSkills, upsertGroup } from './deliverables';
@@ -119,6 +119,8 @@ export interface AppState {
   doneSound: boolean;
   /** Opt-in: a desktop notification when Manual mode waits for an approval (#3477). */
   approvalNotify: boolean;
+  /** Opt-in: a desktop notification when work finishes and Strata is in the background. */
+  finishNotify: boolean;
   /** Helpers show their own to-do list, a progress bar and the percentage of work done. */
   helperProgress: boolean;
   /** Helpers show how many tokens per second they produce while they work. */
@@ -224,6 +226,7 @@ export interface Prefs {
   electricityCurrency: string;
   doneSound: boolean;
   approvalNotify: boolean;
+  finishNotify: boolean;
   helperProgress: boolean;
   helperSpeed: boolean;
   helperHealth: boolean;
@@ -289,6 +292,7 @@ const PREFS_DEFAULTS: Prefs = {
   electricityCurrency: '',
   doneSound: false,
   approvalNotify: false,
+  finishNotify: false,
   helperProgress: true,
   helperSpeed: true,
   helperHealth: true,
@@ -364,6 +368,7 @@ function loadPrefs(): Prefs {
         electricityCurrency: typeof parsed.electricityCurrency === 'string' && /^[A-Za-z]{3}$/.test(parsed.electricityCurrency) ? parsed.electricityCurrency.toUpperCase() : '',
         doneSound: parsed.doneSound === true,
         approvalNotify: parsed.approvalNotify === true,
+        finishNotify: parsed.finishNotify === true,
         helperProgress: parsed.helperProgress !== false,
         helperSpeed: parsed.helperSpeed !== false,
         helperHealth: parsed.helperHealth !== false,
@@ -427,6 +432,7 @@ let state: AppState = {
   electricityCurrency: prefs.electricityCurrency,
   doneSound: prefs.doneSound,
   approvalNotify: prefs.approvalNotify,
+  finishNotify: prefs.finishNotify,
   helperProgress: prefs.helperProgress !== false,
   helperSpeed: prefs.helperSpeed !== false,
   helperHealth: prefs.helperHealth !== false,
@@ -698,6 +704,7 @@ function savePrefs() {
     electricityCurrency: state.electricityCurrency,
     doneSound: state.doneSound,
     approvalNotify: state.approvalNotify,
+    finishNotify: state.finishNotify,
     helperProgress: state.helperProgress,
     helperSpeed: state.helperSpeed,
     helperHealth: state.helperHealth,
@@ -970,6 +977,12 @@ export function setApprovalNotify(approvalNotify: boolean) {
   savePrefs();
 }
 
+/** Settings > General: a desktop notification when work finishes and Strata is in the background. */
+export function setFinishNotify(finishNotify: boolean) {
+  set({ finishNotify });
+  savePrefs();
+}
+
 /** Settings > Helpers & subagents: each helper shows its own to-do list and progress. */
 export function setHelperProgress(helperProgress: boolean) {
   set({ helperProgress: helperProgress !== false });
@@ -1224,7 +1237,7 @@ function applyEvent(e: StreamEvent) {
       const t = data as unknown as { title?: string; status?: string; attention?: string | null; error?: string | null };
       if (t.status === 'error') pushToast('error', 'Task failed', String(t.title ?? ''));
       else if (t.attention) { pushToast('warn', 'Task needs your yes', String(t.title ?? '')); void approvalNeeded(state.approvalNotify, String(t.title ?? '')); }
-      else if (t.status === 'done') { pushToast('success', 'Task finished', String(t.title ?? '')); workFinished(state.doneSound, Infinity); }
+      else if (t.status === 'done') { pushToast('success', 'Task finished', String(t.title ?? '')); workFinished(state.doneSound, Infinity); void workFinishedNotice(state.finishNotify); }
       break;
     }
     case 'chats':
@@ -2694,6 +2707,7 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
         } else if (type === 'done') {
           clearStatus(sessionId);
           workFinished(state.doneSound, Number(frame.durationMs ?? performance.now() - started));
+          void workFinishedNotice(state.finishNotify);
           patchSession(sessionId, (sess) => ({
             ...sess,
             tokensIn: sess.tokensIn + Number(frame.tokensIn ?? 0),
