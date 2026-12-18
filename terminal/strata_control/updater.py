@@ -772,9 +772,12 @@ def _choose_engine(feed: feedmod.Feed, ctx: Context, state: State) -> tuple[dict
               "reasons": reasons, "status": "none-for-this-pc", "download_bytes": 0,
               "previous": section.get("previous"), "pinned": section.get("pinned"),
               "problem": missing_reason if installed is None and missing_reason and "holds no engine" not in missing_reason else None}
-    damaged = damaged_engines(ctx.components, ctx.hardware)
-    if damaged:                                             # #10186: said by the check, so the app and `strata update --check` can offer the repair (the update is the repair)
-        report["damaged"] = damaged
+    if installed is None and missing_reason and "failed its integrity check" in missing_reason:
+        # #10186: nothing usable is installed because a copy is damaged: say which, so the app and `strata update --check` can offer the repair (the update is the repair).
+        # (Only this case hashes the copies again; with a usable engine the check hashes the offered version's folder once, below.)
+        damaged = damaged_engines(ctx.components, ctx.hardware)
+        if damaged:
+            report["damaged"] = damaged
     if offered is None:
         if not feed.engine:
             report["status"] = "not-in-feed"
@@ -799,7 +802,9 @@ def _choose_engine(feed: feedmod.Feed, ctx: Context, state: State) -> tuple[dict
         report["status"] = "available"
     # The offered engine is already installed (the person switched to an older one for a test): the update only makes it the engine in use again,
     # with nothing to download. A version the person switched away from is never hidden from the update (owner, 11-01).
-    local = installed_copy(ctx.components, offered)
+    local, damaged_copy = _copy_state(ctx.components, offered) if report["status"] == "available" else (None, None)
+    if damaged_copy is not None:                            # #10186: the folder is the offered version's, its manifest is the feed's, its files are not: the update downloads a clean copy
+        report["damaged"] = [damaged_copy]
     if report["status"] == "available" and local:
         report["installed_locally"] = local
         report["download_bytes"] = 0
@@ -848,18 +853,27 @@ def _failed_by_an_older_control(mark: dict) -> bool:
     return mark.get("control") != mine if mine else mark.get("control") is None
 
 
-def installed_copy(root: Path, pkg: feedmod.EnginePackage) -> str | None:
-    """The installed package folder that is byte for byte the feed's ``pkg`` (same name, same manifest hash, and every file the hash the manifest
-    names), or None. A folder whose manifest matches but whose files do not (a corrupt or partial download, #10186) is not "installed": switching
-    to it made the start refuse it, and the update then threw the clean copy it had just downloaded away."""
+def _copy_state(root: Path, pkg: feedmod.EnginePackage) -> tuple[str | None, dict | None]:
+    """(the folder's name, None) when the installed package folder is byte for byte the feed's ``pkg`` (same name, same manifest hash, and every file the
+    hash the manifest names); (None, {folder, version, backend, problem}) when its manifest is the feed's but a file is missing or differs (a corrupt or
+    partial download, #10186); (None, None) when there is no such folder. Every file is hashed once."""
     folder = ec.engine_dir(root) / folder_name(pkg)
     try:
         if (folder / ec.MANIFEST).is_file() and _manifest_sha(folder) == pkg.manifest_sha256:
-            ec.verify(ec.read_manifest(folder), full=True)
-            return folder.name
-    except (OSError, ec.ComponentProblem):
+            try:
+                ec.verify(ec.read_manifest(folder), full=True)
+                return folder.name, None
+            except ec.ComponentProblem as exc:
+                return None, {"folder": folder.name, "version": pkg.version, "backend": pkg.backend, "problem": str(exc)}
+    except OSError:
         pass
-    return None
+    return None, None
+
+
+def installed_copy(root: Path, pkg: feedmod.EnginePackage) -> str | None:
+    """The installed package folder that is byte for byte the feed's ``pkg``, or None. A damaged one is not "installed": switching to it made the start
+    refuse it, and the update then threw the clean copy it had just downloaded away (#10186)."""
+    return _copy_state(root, pkg)[0]
 
 
 def damaged_engines(root: Path, hardware: dict | None = None) -> list[dict]:
@@ -882,6 +896,8 @@ def damaged_engines(root: Path, hardware: dict | None = None) -> list[dict]:
             ec.verify(item, full=True)
         except ec.ComponentProblem as exc:
             out.append({"folder": item.root.name, "version": item.version, "backend": item.backend, "problem": str(exc)})
+        except Exception:                                   # noqa: BLE001 - a copy that cannot be read at all is not claimed to be "damaged" by this list
+            continue
     return out
 
 
