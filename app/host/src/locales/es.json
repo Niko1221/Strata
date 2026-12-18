@@ -3708,5 +3708,7 @@
   "s9231": "Muestra un botón en la barra del chat que cambia lo ancha que es una respuesta, solo para ese chat. Desactivado, se sigue el ajuste Ancho de respuesta.",
   "s9232": "Ancho de respuesta: {0}. Cambiar a {1}.",
   "s9233": "Registro de trabajo legible",
-  "s9234": "Muestra cuándo comenzó cada paso, agrupa pasos repetidos en una línea y marca los más lentos."
+  "s9234": "Muestra cuándo comenzó cada paso, agrupa pasos repetidos en una línea y marca los más lentos.",
+  "s9235": "Ayudantes a la vez",
+  "s9236": "Cuántos ayudantes pueden trabajar a la vez en una conversación. Lo automático deja que los espacios de petición del motor decidan; un número más bajo hace esperar a los ayudantes extras."
 }

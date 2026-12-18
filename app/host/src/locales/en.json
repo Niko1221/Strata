@@ -3708,5 +3708,7 @@
   "s9231": "Shows a button in the chat toolbar that changes how wide an answer is, for that chat only. Leave it off to follow the Reply width setting.",
   "s9232": "Reply width: {0}. Switch to {1}.",
   "s9233": "Readable work log",
-  "s9234": "Shows when each step began, groups repeated steps into one line and marks the slow ones."
+  "s9234": "Shows when each step began, groups repeated steps into one line and marks the slow ones.",
+  "s9235": "Helpers at once",
+  "s9236": "How many helpers may work at the same time in one chat. Automatic lets the engine’s request slots decide; a lower number makes the extra helpers wait for their turn."
 }

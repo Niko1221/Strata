@@ -3708,5 +3708,7 @@
   "s9231": "Zeigt eine Schaltfläche in der Chat-Symbolleiste, die die Breite einer Antwort nur für diesen Chat ändert. Ausgeschaltet gilt die Einstellung „Antwortbreite“.",
   "s9232": "Antwortbreite: {0}. Wechseln zu {1}.",
   "s9233": "Lesbares Arbeitsprotokoll",
-  "s9234": "Zeigt, wann jeder Schritt begann, fasst wiederholte Schritte in einer Zeile zusammen und markiert die langsamen."
+  "s9234": "Zeigt, wann jeder Schritt begann, fasst wiederholte Schritte in einer Zeile zusammen und markiert die langsamen.",
+  "s9235": "Helfer gleichzeitig",
+  "s9236": "Wie viele Helfer in einer Unterhaltung gleichzeitig arbeiten dürfen. Automatisch entscheiden die Anfrage-Slots der Engine; eine niedrigere Zahl lässt zusätzliche Helfer warten."
 }

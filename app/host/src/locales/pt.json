@@ -3708,5 +3708,7 @@
   "s9231": "Mostra um botão na barra do chat que altera a largura de uma resposta, apenas para esse chat. Desligue para seguir a definição Largura da resposta.",
   "s9232": "Largura da resposta: {0}. Mudar para {1}.",
   "s9233": "Registo de atividade legível",
-  "s9234": "Mostra quando cada passo começou, agrupa passos repetidos numa só linha e marca os mais lentos."
+  "s9234": "Mostra quando cada passo começou, agrupa passos repetidos numa só linha e marca os mais lentos.",
+  "s9235": "Ajudantes ao mesmo tempo",
+  "s9236": "Quantos ajudantes podem trabalhar ao mesmo tempo numa conversa. O automático usa os espaços de pedido do motor; um número mais baixo faz os ajudantes extras esperarem pela sua vez."
 }
