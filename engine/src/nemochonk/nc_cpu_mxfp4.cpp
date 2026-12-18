@@ -1156,6 +1156,18 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                 inter_buf_.data() + static_cast<size_t>(idx) * I,
                 kq_inter_q8_.data() + static_cast<size_t>(idx) * kq_per_I, I);
         }
+    } else if (p == 3) {
+        const size_t out_elems = static_cast<size_t>(cur_n_tokens_) * static_cast<size_t>(H);
+        const size_t span = (out_elems + static_cast<size_t>(num_threads_) - 1) / static_cast<size_t>(num_threads_);
+        const size_t i0 = std::min(static_cast<size_t>(tid) * span, out_elems);
+        const size_t i1 = std::min(i0 + span, out_elems);
+        for (size_t b = i0; b < i1; b += 256) {
+            const size_t e = std::min(b + 256, i1);
+            for (int t = 0; t < num_threads_; ++t) {
+                const float* src = tls_out_.data() + static_cast<size_t>(t) * out_elems;
+                for (size_t i = b; i < e; ++i) cur_out_[i] += src[i];
+            }
+        }
     } else {
         constexpr int TILE = 32;
         const int tiles_per_grp = (H + TILE - 1) / TILE;
@@ -1353,9 +1365,13 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
     run_phase(1);
 
     const size_t out_elems = static_cast<size_t>(n_tokens) * static_cast<size_t>(latent_dim);
-    for (int t = 0; t < num_threads_; ++t) {
-        const float* src = tls_out_.data() + static_cast<size_t>(t) * out_elems;
-        for (size_t i = 0; i < out_elems; ++i) out_accum[i] += src[i];
+    if (out_elems >= 4096 && num_threads_ > 1) {
+        run_phase(3);
+    } else {
+        for (int t = 0; t < num_threads_; ++t) {
+            const float* src = tls_out_.data() + static_cast<size_t>(t) * out_elems;
+            for (size_t i = 0; i < out_elems; ++i) out_accum[i] += src[i];
+        }
     }
 }
 
