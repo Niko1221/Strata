@@ -86,7 +86,16 @@ static int ncx_sample(const std::vector<float>& lg, float temp, float top_p, flo
     return idx[0];
 }
 
-static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts) {
+static std::string ncx_pct_decode(const std::string& s) {
+    std::string o;
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == (char)37 && i + 2 < s.size() + 0 && std::isxdigit((unsigned char)s[i + 1]) && std::isxdigit((unsigned char)s[i + 2])) { o.push_back((char)std::strtol(s.substr(i + 1, 2).c_str(), nullptr, 16)); i += 2; }
+        else o.push_back(s[i]);
+    }
+    return o;
+}
+
+static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, NcxVision* vis) {
     struct Q {
         std::mutex mu;
         std::condition_variable cv;
@@ -108,9 +117,9 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts) 
         q.cv.notify_all();
     });
     std::printf("INFO engine=ncx-serve-0 arch=nemochonk backend=cuda gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d "
-                "expert_cache_mib=%d mtp=0 images=0 prefix_cache=%d\n",
+                "expert_cache_mib=%d mtp=0 images=%d prefix_cache=%d\n",
                 VOCAB, tmax, e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots, (int)e.pack.experts.size(), e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots,
-                (int)e.pack.experts.size(), 0, prefix_cache ? 1 : 0);
+                (int)e.pack.experts.size(), 0, vis ? 1 : 0, prefix_cache ? 1 : 0);
     std::printf("READY %d stop\n", e.max_ctx);
     std::fflush(stdout);
 
@@ -124,8 +133,9 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts) 
             if (ncx_lcp(cks[i].toks, live, cks[i].toks.size()) < cks[i].toks.size()) cks.erase(cks.begin() + (long)i); else ++i;
         }
     };
+    bool cur_img = false;  // the running request carries images: no checkpoints (token ids do not describe its KV)
     auto add_ckpt = [&]() {
-        if (!prefix_cache || e.pos < 16) return;
+        if (!prefix_cache || cur_img || e.pos < 16) return;
         for (auto& c : cks) if (c.toks.size() == (size_t)e.pos && ncx_lcp(c.toks, live, c.toks.size()) == c.toks.size()) { c.used = ++clock; return; }
         if ((int)cks.size() >= max_ckpts) {
             size_t v = 0;
@@ -160,6 +170,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts) 
         int top_k = 0;
         uint64_t seed = 42;
         bool prefill_only = false;
+        std::vector<std::string> image_paths;
         std::string tok, csv, predcsv;
         while (iss >> tok) {
             const size_t eq = tok.find('=');
@@ -171,6 +182,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts) 
             else if (k == "top_k") top_k = std::atoi(v.c_str());
             else if (k == "seed") seed = (uint64_t)std::strtoull(v.c_str(), nullptr, 10);
             else if (k == "prefill") prefill_only = std::atoi(v.c_str()) != 0;
+            else if (k == "image") image_paths.push_back(ncx_pct_decode(v));
             else if (k == "predict") predcsv = v;  // nc-fastmtp: predicted output (token ids): a draft source of the verify loop
         }
         if (prefill_only) max_new = 0;
@@ -194,7 +206,40 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts) 
         // ---- choose the checkpoint to resume from ----
         int reused = 0;
         const NcxCkpt* best = nullptr;
-        if (prefix_cache) {
+        const bool has_img = !image_paths.empty();
+        cur_img = has_img;
+        e.img_active = false;
+        if (has_img) {
+            // vision: every image -> merged-grid embeddings, concatenated in the order of the [IMG] (id 10) placeholders of the prompt
+            if (!vis) { std::printf("ERR images_not_enabled (start with --vision PACK)\n"); std::fflush(stdout); continue; }
+            std::vector<uint16_t> all;
+            size_t total = 0;
+            bool bad = false;
+            for (auto& pth : image_paths) {
+                std::vector<float> chw;
+                int ih = 0, iw = 0, gh = 0, gw = 0;
+                std::string verr;
+                std::vector<uint16_t> emb;
+                if (!ncx_load_image_rgb(pth, 0, 0, chw, &ih, &iw) || !vis->encode(chw.data(), ih, iw, emb, gh, gw, verr)) {
+                    std::printf("ERR image_failed %s\n", verr.c_str());
+                    bad = true;
+                    break;
+                }
+                total += (size_t)gh * (size_t)gw;
+                all.insert(all.end(), emb.begin(), emb.end());
+            }
+            if (bad) { std::fflush(stdout); continue; }
+            size_t n10 = 0;
+            for (int t : ids) n10 += (t == 10);
+            if (n10 != total) { std::printf("ERR image_token_count %zu placeholders vs %zu image tokens\n", n10, total); std::fflush(stdout); continue; }
+            e.img_emb.swap(all);
+            e.img_count = total;
+            e.img_next = 0;
+            e.img_active = true;
+            cks.clear();   // the KV of an image prompt is not described by token ids alone
+            live.clear();
+        }
+        if (prefix_cache && !has_img) {
             for (auto& c : cks) {
                 const size_t pc = c.toks.size();
                 if (pc >= ids.size()) continue;
