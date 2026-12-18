@@ -86,6 +86,7 @@
 //
 // The RAW tail is fp32 for the same reason and because it is only `idx_block - 1` rows.
 #pragma once
+#include "strata/memory/kv_format.hpp"
 
 #include "strata/core/geometry.hpp"
 
@@ -368,12 +369,14 @@ struct KvHostPools;   // kv_stream.hpp
 /// the cell is written there too, and to VRAM only if its block is resident.
 void kv_append_step(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, const int32_t* step,
                     const float* kcur, const float* vcur, const QsaShapes& s, void* stream,
-                    const KvHostPools* host = nullptr);
+                    const KvHostPools* host = nullptr,
+                    memory::KvFormat storage = memory::KvFormat::Fp16);
 
 /// Batched `kv_append_step` for `n_tokens` tokens (token `j` reads `steps + j * step_stride` and
 /// `kcur / vcur + j * cur_stride`) in one launch; bitwise the same stores as `n_tokens` calls to `kv_append_step`.
 void kv_append_steps(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, const int32_t* steps,
                      int step_stride, const float* kcur, const float* vcur, int cur_stride, int n_tokens,
-                     const QsaShapes& s, void* stream, const KvHostPools* host = nullptr);
+                     const QsaShapes& s, void* stream, const KvHostPools* host = nullptr,
+                     memory::KvFormat storage = memory::KvFormat::Fp16);
 
 }  // namespace strata::kernels

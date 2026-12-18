@@ -116,6 +116,8 @@ struct SessionState {
 /// a candidate range before anything is allocated, which is how the layer-split search prices a placement.
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo = 0,
                        int64_t layer_hi = -1, const SharedKvSessionConfig* shared_kv = nullptr);
+/// Analytic pinned host KV bytes `session_init` will allocate for layers `[layer_lo, layer_hi)` (0 when resident in VRAM).
+uint64_t session_kv_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo = 0, int64_t layer_hi = -1);
 /// Carves `base` (DEVICE memory) into `s`.  Returns the bytes used.  Same range convention as `session_bytes`.
 /// Supports optional shared paged KV (`shared_kv->arena != nullptr`) and/or slim batch slots
 /// (`shared_kv->borrow_scratch == true`, borrowing `share_rope_from` and omitting single-token scratch).
