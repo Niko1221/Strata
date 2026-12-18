@@ -5558,6 +5558,18 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     }
     reset_state();
 
+    {
+        const auto rs = nc_gguf_read_stats();
+        if (rs.calls > 0) {
+            std::fprintf(stderr, "[nc] GGUF positional reads: %llu calls, %.2f GiB, %.2f s (avg %.2f ms/call, %.0f MB/s)\n",
+                         (unsigned long long)rs.calls,
+                         (double)rs.bytes / (1024.0 * 1024.0 * 1024.0),
+                         (double)rs.us / 1e6,
+                         (double)rs.us / 1e3 / (double)rs.calls,
+                         (rs.us > 0) ? ((double)rs.bytes / 1048576.0 / ((double)rs.us / 1e6)) : 0.0);
+        }
+    }
+
     double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (!opts.quiet) {
         std::fprintf(stderr, "[nc] Loaded in %.2fs | CPU=%d thr (mxfp4=%s, sk=%s) | FP8=%d KQ_lin=%d KQ_exp=%d SK=%d | P2P=%d | overlap=%d | promote=%d | MTP=%d | eprof=%d | kv=%s | chunk=%d\n",

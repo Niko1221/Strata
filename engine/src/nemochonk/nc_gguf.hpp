@@ -5,6 +5,8 @@
 #include "nc_iq_tables.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -22,6 +24,16 @@
 #endif
 
 namespace strata::nemochonk {
+
+// Windows loader I/O stats (see read_raw): accumulates positional-read time/bytes/calls
+// so a model load can report exactly how much of its wall time was spent reading GGUFs.
+struct NcGgufReadStats { uint64_t us; uint64_t bytes; uint64_t calls; };
+inline std::atomic<uint64_t> nc_gguf_read_us{0};
+inline std::atomic<uint64_t> nc_gguf_read_bytes{0};
+inline std::atomic<uint64_t> nc_gguf_read_calls{0};
+inline NcGgufReadStats nc_gguf_read_stats() {
+    return NcGgufReadStats{ nc_gguf_read_us.load(), nc_gguf_read_bytes.load(), nc_gguf_read_calls.load() };
+}
 
 // Unified quantization type across BOTH Safetensors (BF16/FP8/MXFP4_OCP/S*_K) and GGUF (F32/F16/Q*_K/Q8_0/MXFP4_BLK).
 enum class NcQuantType : uint8_t {
@@ -1034,11 +1046,46 @@ private:
         }
         return true;
 #else
-        std::ifstream ifs(shard_paths_[(size_t)shard_idx], std::ios::binary);
-        if (!ifs) { err = "open failed: " + shard_paths_[(size_t)shard_idx]; return false; }
-        ifs.seekg((std::streamoff)offset);
-        ifs.read(static_cast<char*>(dst), (std::streamsize)nbytes);
-        if (!ifs) { err = "read failed: " + shard_paths_[(size_t)shard_idx]; return false; }
+        // Persistent per-thread, per-reader FILE handles: the Windows port of the pread() path above.
+        // The previous code opened a FRESH std::ifstream for every tensor read; a NemoChonk load
+        // issues ~30k such reads (2 per expert x 14,848 experts + ~600 block tensors), and on
+        // Windows that open/seek/read/close pattern measured 43 MB/s aggregate with 16 loader
+        // threads at <1% CPU, while positional reads on a persistent handle measured ~1 GB/s on
+        // the same volume. Each thread keeps its own handles (own file position state), so no
+        // locking is required — the same semantics pread() gives the POSIX branch.
+        static thread_local std::unordered_map<const void*, std::vector<FILE*>> tls_handles;
+        auto& mine = tls_handles[reinterpret_cast<const void*>(this)];
+        if (mine.size() != shard_paths_.size()) mine.assign(shard_paths_.size(), nullptr);
+        FILE* f = mine[(size_t)shard_idx];
+        if (!f) {
+            if (fopen_s(&f, shard_paths_[(size_t)shard_idx].c_str(), "rb") != 0 || !f) {
+                err = "open failed: " + shard_paths_[(size_t)shard_idx];
+                return false;
+            }
+            setvbuf(f, nullptr, _IONBF, 0);  // large reads go straight to ReadFile, no double copy
+            mine[(size_t)shard_idx] = f;
+        }
+        const auto t_rd = std::chrono::steady_clock::now();
+        if (_fseeki64(f, (__int64)offset, SEEK_SET) != 0) {
+            err = "seek failed on GGUF shard " + shard_paths_[(size_t)shard_idx];
+            return false;
+        }
+        uint8_t* p = static_cast<uint8_t*>(dst);
+        size_t done = 0;
+        while (done < nbytes) {
+            size_t got = fread(p + done, 1, nbytes - done, f);
+            if (got == 0) {
+                err = "read failed: " + shard_paths_[(size_t)shard_idx];
+                return false;
+            }
+            done += got;
+        }
+        {
+            const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_rd).count();
+            nc_gguf_read_us.fetch_add((uint64_t)us);
+            nc_gguf_read_bytes.fetch_add((uint64_t)nbytes);
+            nc_gguf_read_calls.fetch_add(1ull);
+        }
         return true;
 #endif
     }
