@@ -5,9 +5,19 @@ from __future__ import annotations
 DEFAULT_CONTEXT = 8192
 MAX_CONTEXT = 1048576
 CONTEXTS = (4096, 8192, 16384, 32768, 65536)
+DEFAULT_MTP_DEPTH = 2
 
 DENSE_PLUS_KV_GIB = 8.6
 MODEL_TOTAL_GIB = 63.33
+# Measured Host RAM footprints (docs/benchmarks/2026-12-17-nemochonk-nano-95b-rtx3090-pl280w.md):
+# - Pipeline / Single-GPU keep full MoE host backing store for LRU promotion + CPU overlap:
+#   51.89 GiB base, 53.48 GiB with MTP (+1.6 GiB).
+# - Peer-Direct offloads peer GPU's MoE tier (~peer_vram - 2.0 GiB reserve) off Host RAM:
+#   29.90 GiB base / 31.55 GiB MTP on 2x 24 GiB RTX 3090.
+HOST_EXPERTS_BASE_GIB = 51.9
+MTP_HOST_RAM_GIB = 1.6
+PEER_RESERVE_GIB = 2.0
+PEER_DIRECT_MIN_RAM_GIB = 8.0
 
 
 def _cc_tuple(gpu: dict) -> tuple[int, int]:
@@ -76,17 +86,20 @@ def plan_nemochonk(
     *,
     ctx: int = DEFAULT_CONTEXT,
     mtp: bool = True,
+    mtp_depth: int = DEFAULT_MTP_DEPTH,
     promote: int = 3,
     gguf: bool = False,
 ) -> dict:
     """Build recommended `strata-nemochonk` launch plan & CLI args for the detected hardware."""
     asym = asymmetric_pair(gpus)
+    use_mtp = bool(mtp and not gguf)
     args: list[str] = ["--ctx", str(ctx), "--promote", str(promote)]
-    if mtp and not gguf:
-        args += ["--mtp", "1", "--mtp-depth", "3"]
+    if use_mtp:
+        args += ["--mtp", "1", "--mtp-depth", str(mtp_depth)]
     else:
         args += ["--mtp", "0"]
 
+    mtp_extra = MTP_HOST_RAM_GIB if use_mtp else 0.0
     if asym is not None:
         mode = "peer_direct"
         args = [
@@ -97,24 +110,27 @@ def plan_nemochonk(
             *args,
         ]
         note = f"Asymmetric dual-GPU: primary={asym['primary']}, peer={asym['peer']} (direct PCIe signal)"
+        peer_gpu = next((g for g in gpus if int(g.get("index", -1)) == asym["peer"]), gpus[1])
+        peer_offload = max(0.0, _vram_gib(peer_gpu) - PEER_RESERVE_GIB)
+        est_ram_needed = max(PEER_DIRECT_MIN_RAM_GIB, HOST_EXPERTS_BASE_GIB + mtp_extra - peer_offload)
     elif len(gpus) >= 2:
         mode = "split_pipeline"
         ids = ",".join(str(int(g.get("index", i))) for i, g in enumerate(gpus[:2]))
         args = ["--gpus", "2", "--gpu-ids", ids, *args]
         note = "Symmetric dual-GPU pipeline split"
+        est_ram_needed = HOST_EXPERTS_BASE_GIB + mtp_extra
     else:
         mode = "single_gpu"
         gid = str(int(gpus[0].get("index", 0))) if gpus else "0"
         args = ["--gpus", "1", "--gpu-ids", gid, *args]
         note = "Single-GPU + Host RAM MoE overlap"
+        est_ram_needed = HOST_EXPERTS_BASE_GIB + mtp_extra
 
-    total_vram = sum(_vram_gib(g) for g in gpus[:2]) if gpus else 16.0
-    est_ram_needed = max(0.0, MODEL_TOTAL_GIB - max(0.0, total_vram - DENSE_PLUS_KV_GIB))
     return {
         "mode": mode,
         "args": args,
         "ctx": ctx,
-        "mtp": bool(mtp and not gguf),
+        "mtp": use_mtp,
         "promote": promote,
         "ram_needed_gb": round(est_ram_needed, 1),
         "ram_ok": ram_gb >= est_ram_needed * 0.9,

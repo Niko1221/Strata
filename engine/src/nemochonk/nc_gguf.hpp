@@ -3,6 +3,7 @@
 #pragma once
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -117,8 +118,10 @@ inline size_t nc_qtype_block_bytes(NcQuantType qt) noexcept {
 inline size_t nc_qtype_row_bytes(NcQuantType qt, int64_t K) noexcept {
     const int be = nc_qtype_block_elems(qt);
     const size_t bb = nc_qtype_block_bytes(qt);
-    if (be <= 0 || bb == 0 || (K % be) != 0) return 0;
-    return (size_t)(K / be) * bb;
+    if (K <= 0 || be <= 0 || bb == 0 || (K % be) != 0) return 0;
+    const uint64_t nblk = (uint64_t)(K / be);
+    if (nblk > (uint64_t)(SIZE_MAX / bb)) return 0;
+    return (size_t)nblk * bb;
 }
 
 inline bool nc_qtype_is_kquant(NcQuantType qt) noexcept {
@@ -418,6 +421,7 @@ public:
 #endif
         fds_.clear();
         shard_paths_.clear();
+        shard_sizes_.clear();
         meta_.clear();
         tensors_.clear();
     }
@@ -485,7 +489,7 @@ public:
                     no = no * 10 + (a - '0');
                     n  = n  * 10 + (b - '0');
                 }
-                if (digits_ok && n >= 1 && no >= 1 && no <= n) {
+                if (digits_ok && n >= 1 && n <= 1024 && no >= 1 && no <= n) {
                     is_split = true;
                     n_shards = n;
                 }
@@ -508,6 +512,7 @@ public:
         }
 
         shard_paths_ = std::move(shards);
+        shard_sizes_.assign(shard_paths_.size(), 0);
         fds_.assign(shard_paths_.size(), -1);
         for (size_t si = 0; si < shard_paths_.size(); ++si) {
             if (!parse_shard((int)si, shard_paths_[si], err)) {
@@ -544,9 +549,12 @@ public:
         auto it = tensors_.find(name);
         if (it == tensors_.end()) { err = "missing GGUF tensor: " + name; return false; }
         const auto& ti = it->second;
-        if (byte_off + nbytes > ti.nbytes) {
-            err = "GGUF read_slice out of bounds for " + name + " (" +
-                  std::to_string(byte_off + nbytes) + " > " + std::to_string(ti.nbytes) + ")";
+        if (byte_off > ti.nbytes || (uint64_t)nbytes > ti.nbytes - byte_off) {
+            err = "GGUF read_slice out of bounds for " + name;
+            return false;
+        }
+        if (ti.file_offset > UINT64_MAX - byte_off) {
+            err = "GGUF read_slice offset overflow for " + name;
             return false;
         }
         return read_raw(ti.shard_idx, ti.file_offset + byte_off, dst, nbytes, err);
@@ -569,9 +577,17 @@ public:
         if (it == tensors_.end()) { err = "missing GGUF tensor: " + name; return false; }
         const auto& ti = it->second;
         int64_t total = 1;
-        for (int64_t d : ti.dims) total *= d;
+        for (int64_t d : ti.dims) {
+            if (d <= 0 || total > INT64_MAX / d) { err = "GGUF tensor dims overflow for " + name; return false; }
+            total *= d;
+        }
+        if ((uint64_t)total > (1ULL << 32) || (uint64_t)total > SIZE_MAX / sizeof(float)) {
+            err = "GGUF tensor too large for f32 load: " + name;
+            return false;
+        }
         out.resize((size_t)total);
         if (ti.qtype == NcQuantType::F32) {
+            if ((uint64_t)total * 4ULL != ti.nbytes) { err = "GGUF F32 size mismatch for " + name; return false; }
             return read_raw(ti.shard_idx, ti.file_offset, out.data(), (size_t)total * 4, err);
         }
         std::vector<uint8_t> raw((size_t)ti.nbytes);
@@ -590,7 +606,16 @@ public:
     }
 
 private:
+    static constexpr uint64_t kMaxTensors    = 1ULL << 20;
+    static constexpr uint64_t kMaxKv         = 1ULL << 20;
+    static constexpr uint64_t kMaxArrayElems = 16ULL * 1024ULL * 1024ULL;
+    static constexpr uint64_t kMaxStrBytes   = 1ULL << 26;
+    static constexpr uint64_t kMaxAlignment  = 1ULL << 24;
+    static constexpr uint64_t kMaxDim        = 1ULL << 40;
+    static constexpr int      kMaxArrayDepth = 8;
+
     std::vector<std::string> shard_paths_;
+    std::vector<uint64_t> shard_sizes_;
     std::vector<int> fds_;
     std::unordered_map<std::string, GgufMetaVal> meta_;
     std::unordered_map<std::string, GgufTensorInfo> tensors_;
@@ -598,6 +623,11 @@ private:
     bool read_raw(int shard_idx, uint64_t offset, void* dst, size_t nbytes, std::string& err) const {
         if (shard_idx < 0 || shard_idx >= (int)shard_paths_.size()) {
             err = "invalid GGUF shard index";
+            return false;
+        }
+        const uint64_t fsz = shard_sizes_[(size_t)shard_idx];
+        if (offset > fsz || (uint64_t)nbytes > fsz - offset) {
+            err = "GGUF read out of file bounds on shard " + shard_paths_[(size_t)shard_idx];
             return false;
         }
 #ifndef _WIN32
@@ -631,7 +661,7 @@ private:
     static bool rd_str(std::ifstream& ifs, std::string& out) {
         uint64_t n = 0;
         if (!rd_pod(ifs, n)) return false;
-        if (n > (1ULL << 28)) return false;
+        if (n > kMaxStrBytes) return false;
         out.resize((size_t)n);
         if (n > 0 && !ifs.read(out.data(), (std::streamsize)n)) return false;
         return true;
@@ -656,12 +686,14 @@ private:
         }
     }
 
-    static bool read_meta_val(std::ifstream& ifs, uint32_t vt, GgufMetaVal& out, bool keep_large_arrays) {
+    static bool read_meta_val(std::ifstream& ifs, uint32_t vt, GgufMetaVal& out, bool keep_large_arrays, int depth = 0) {
+        if (depth > kMaxArrayDepth) return false;
         out.type = vt;
         if (vt != 9) return skip_or_read_scalar(ifs, vt, out, true);
         uint32_t et = 0;
         uint64_t cnt = 0;
         if (!rd_pod(ifs, et) || !rd_pod(ifs, cnt)) return false;
+        if (cnt > kMaxArrayElems) return false;
         out.elem_type = et;
         const bool keep = keep_large_arrays || cnt <= 4096;
         if (et == 8) {
@@ -683,10 +715,10 @@ private:
             return true;
         }
         if (et == 9) {
-            // nested arrays (rare)
+            if (depth >= kMaxArrayDepth) return false;
             for (uint64_t i = 0; i < cnt; ++i) {
                 GgufMetaVal sub;
-                if (!read_meta_val(ifs, 9, sub, false)) return false;
+                if (!read_meta_val(ifs, 9, sub, false, depth + 1)) return false;
             }
             return true;
         }
@@ -700,6 +732,11 @@ private:
     }
 
     bool parse_shard(int shard_idx, const std::string& path, std::string& err) {
+        std::error_code ec;
+        const uint64_t file_size = (uint64_t)std::filesystem::file_size(path, ec);
+        if (ec) { err = "cannot stat GGUF file: " + path; return false; }
+        shard_sizes_[(size_t)shard_idx] = file_size;
+
         std::ifstream ifs(path, std::ios::binary);
         if (!ifs) { err = "cannot open GGUF file: " + path; return false; }
 
@@ -718,6 +755,10 @@ private:
             err = "truncated GGUF header in " + path;
             return false;
         }
+        if (n_tensors > kMaxTensors || n_kv > kMaxKv) {
+            err = "GGUF header counts exceed safety caps in " + path;
+            return false;
+        }
 
         uint64_t alignment = 32;
         for (uint64_t i = 0; i < n_kv; ++i) {
@@ -730,13 +771,16 @@ private:
             // Keep tokenizer tokens & types in full; skip huge tokenizer.ggml.merges array (532K strings) since Tekken uses vocab rank order!
             const bool keep_large = (key == "tokenizer.ggml.tokens" || key == "tokenizer.ggml.token_type");
             GgufMetaVal val;
-            if (!read_meta_val(ifs, vt, val, keep_large)) {
+            if (!read_meta_val(ifs, vt, val, keep_large, 0)) {
                 err = "failed parsing GGUF KV value for key " + key + " in " + path;
                 return false;
             }
             if (key == "general.alignment") {
-                uint64_t a = (uint64_t)val.as_i64(32);
-                if (a >= 1 && (a & (a - 1)) == 0) alignment = a;
+                const int64_t a_raw = val.as_i64(32);
+                if (a_raw >= 1 && (uint64_t)a_raw <= kMaxAlignment) {
+                    const uint64_t a = (uint64_t)a_raw;
+                    if ((a & (a - 1)) == 0) alignment = a;
+                }
             }
             if (shard_idx == 0 || meta_.find(key) == meta_.end()) {
                 meta_[std::move(key)] = std::move(val);
@@ -762,6 +806,10 @@ private:
             for (uint32_t k = 0; k < nd; ++k) {
                 uint64_t dim = 0;
                 if (!rd_pod(ifs, dim)) { err = "truncated GGUF tensor dims in " + path; return false; }
+                if (dim == 0 || dim > kMaxDim) {
+                    err = "invalid GGUF tensor dim for " + d.name + " in " + path;
+                    return false;
+                }
                 d.info.dims[k] = (int64_t)dim;
             }
             if (!rd_pod(ifs, d.info.gguf_type) || !rd_pod(ifs, d.rel_off)) {
@@ -773,17 +821,45 @@ private:
 
             int64_t K = nd >= 1 ? d.info.dims[0] : 1;
             int64_t rows = 1;
-            for (uint32_t k = 1; k < nd; ++k) rows *= d.info.dims[k];
+            for (uint32_t k = 1; k < nd; ++k) {
+                if (rows > INT64_MAX / d.info.dims[k]) {
+                    err = "GGUF tensor row count overflow for " + d.name + " in " + path;
+                    return false;
+                }
+                rows *= d.info.dims[k];
+            }
             size_t rb = nc_qtype_row_bytes(d.info.qtype, K);
+            if (rb > 0 && (uint64_t)rows > UINT64_MAX / (uint64_t)rb) {
+                err = "GGUF tensor byte size overflow for " + d.name + " in " + path;
+                return false;
+            }
             d.info.nbytes = (uint64_t)rows * (uint64_t)rb;
             descs.push_back(std::move(d));
         }
 
-        uint64_t hdr_end = (uint64_t)ifs.tellg();
-        uint64_t data_base = ((hdr_end + alignment - 1) / alignment) * alignment;
+        const std::streamoff pos = ifs.tellg();
+        if (pos < 0) { err = "failed reading GGUF header end offset in " + path; return false; }
+        const uint64_t hdr_end = (uint64_t)pos;
+        if (hdr_end > UINT64_MAX - (alignment - 1)) {
+            err = "GGUF alignment overflow in " + path;
+            return false;
+        }
+        const uint64_t data_base = ((hdr_end + alignment - 1) / alignment) * alignment;
+        if (data_base > file_size) {
+            err = "GGUF data_base exceeds file size in " + path;
+            return false;
+        }
 
         for (auto& d : descs) {
+            if (d.rel_off > file_size - data_base) {
+                err = "GGUF tensor offset out of file bounds for " + d.name + " in " + path;
+                return false;
+            }
             d.info.file_offset = data_base + d.rel_off;
+            if (d.info.nbytes > file_size - d.info.file_offset) {
+                err = "GGUF tensor payload exceeds file size for " + d.name + " in " + path;
+                return false;
+            }
             tensors_[std::move(d.name)] = std::move(d.info);
         }
         return true;

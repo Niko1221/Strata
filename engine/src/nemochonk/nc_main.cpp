@@ -5,17 +5,24 @@
 #include "nc_http_server.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <numeric>
 #include <random>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifndef NEMOCHONK_VERSION
@@ -26,14 +33,59 @@ using namespace strata::nemochonk;
 
 namespace {
 
+bool parse_i32_safe(const std::string& s, int& out) {
+    if (s.empty()) return false;
+    errno = 0;
+    char* end = nullptr;
+    long long v = std::strtoll(s.c_str(), &end, 10);
+    if (end == s.c_str() || *end != '\0' || errno == ERANGE || v < INT_MIN || v > INT_MAX) return false;
+    out = (int)v;
+    return true;
+}
+
+bool parse_u64_safe(const std::string& s, uint64_t& out) {
+    if (s.empty() || s[0] == '-') return false;
+    errno = 0;
+    char* end = nullptr;
+    unsigned long long v = std::strtoull(s.c_str(), &end, 10);
+    if (end == s.c_str() || *end != '\0' || errno == ERANGE) return false;
+    out = (uint64_t)v;
+    return true;
+}
+
+bool parse_f32_safe(const std::string& s, float& out) {
+    if (s.empty()) return false;
+    errno = 0;
+    char* end = nullptr;
+    float v = std::strtof(s.c_str(), &end);
+    if (end == s.c_str() || *end != '\0' || errno == ERANGE || !std::isfinite(v)) return false;
+    out = v;
+    return true;
+}
+
 std::vector<int> parse_csv_ints(const std::string& s) {
     std::vector<int> out;
     std::stringstream ss(s);
     std::string item;
     while (std::getline(ss, item, ',')) {
-        if (!item.empty()) out.push_back(std::stoi(item));
+        int v = 0;
+        if (!item.empty() && parse_i32_safe(item, v)) out.push_back(v);
     }
     return out;
+}
+
+bool parse_csv_ints_strict(const std::string& s, std::vector<int>& out) {
+    out.clear();
+    if (s.empty()) return false;
+    std::stringstream ss(s);
+    std::string item;
+    while (std::getline(ss, item, ',')) {
+        if (item.empty()) continue;
+        int v = 0;
+        if (!parse_i32_safe(item, v)) return false;
+        out.push_back(v);
+    }
+    return !out.empty();
 }
 
 int sample_logits(const std::vector<float>& logits, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
@@ -202,95 +254,310 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
     std::printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=%d blocks=%d vocab=%d chunk=%d vram_experts=%d/%d mtp=%d\n",
                 pl.num_gpus, cfg.num_blocks(), cfg.vocab_size, opts.max_chunk,
                 pl.total_vram_experts, pl.total_moe_experts, (int)pl.mtp_loaded);
-    std::printf("READY %d 2\n", opts.max_ctx);
+    std::printf("READY %d stop\n", opts.max_ctx);
     std::fflush(stdout);
 
-    std::string line;
-    while (std::getline(std::cin, line)) {
+    struct ServeCmd {
+        uint64_t seq = 0;
+        std::string line;
+    };
+    struct ServeStdinQueue {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::deque<ServeCmd> cmds;
+        bool eof = false;
+        std::atomic<uint64_t> gen_seq{0};
+        std::atomic<uint64_t> stop_seq{0};
+        std::atomic<bool> stop_requested{false};
+        std::atomic<bool> quit_requested{false};
+    } sq;
+
+    std::thread stdin_thread([&sq]() {
+        std::string ln;
+        while (std::getline(std::cin, ln)) {
+            while (!ln.empty() && (ln.back() == '\r' || ln.back() == '\n')) ln.pop_back();
+            if (ln.empty()) continue;
+            if (ln == "STOP") {
+                const uint64_t cur = sq.gen_seq.load(std::memory_order_acquire);
+                sq.stop_seq.store(cur, std::memory_order_release);
+                sq.stop_requested.store(true, std::memory_order_release);
+                continue;
+            }
+            if (ln == "QUIT" || ln == "EXIT") {
+                const uint64_t cur = sq.gen_seq.load(std::memory_order_acquire);
+                sq.stop_seq.store(cur, std::memory_order_release);
+                sq.stop_requested.store(true, std::memory_order_release);
+                sq.quit_requested.store(true, std::memory_order_release);
+                {
+                    std::lock_guard<std::mutex> lk(sq.mu);
+                    sq.cmds.push_back({0, std::move(ln)});
+                }
+                sq.cv.notify_one();
+                break;
+            }
+            uint64_t seq = 0;
+            if (ln.rfind("GEN ", 0) == 0) {
+                seq = sq.gen_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
+            }
+            {
+                std::lock_guard<std::mutex> lk(sq.mu);
+                sq.cmds.push_back({seq, std::move(ln)});
+            }
+            sq.cv.notify_one();
+        }
+        {
+            std::lock_guard<std::mutex> lk(sq.mu);
+            sq.eof = true;
+        }
+        sq.cv.notify_all();
+    });
+
+    for (;;) {
+        ServeCmd cmd;
+        {
+            std::unique_lock<std::mutex> lk(sq.mu);
+            sq.cv.wait(lk, [&]() { return !sq.cmds.empty() || sq.eof; });
+            if (sq.cmds.empty()) break;
+            cmd = std::move(sq.cmds.front());
+            sq.cmds.pop_front();
+        }
+
+        const std::string& line = cmd.line;
         if (line.empty()) continue;
         if (line == "QUIT" || line == "EXIT") break;
+
         if (line.rfind("GEN ", 0) == 0) {
+            const uint64_t my_seq = cmd.seq;
+            sq.stop_requested.store(sq.stop_seq.load(std::memory_order_acquire) >= my_seq,
+                                    std::memory_order_release);
+            auto is_stopped = [&]() -> bool {
+                return sq.quit_requested.load(std::memory_order_acquire) ||
+                       sq.stop_seq.load(std::memory_order_acquire) >= my_seq ||
+                       sq.stop_requested.load(std::memory_order_acquire);
+            };
+
             std::istringstream iss(line.substr(4));
+            std::string max_new_str;
             int max_new = 128;
-            iss >> max_new;
+            if (!(iss >> max_new_str) || !parse_i32_safe(max_new_str, max_new)) {
+                std::printf("ERR invalid_max_new\n");
+                std::fflush(stdout);
+                continue;
+            }
+            if (max_new < 0) max_new = 0;
+
             float temp = 0.0f, top_p = 1.0f, min_p = 0.005f;
             int top_k = 0;
             uint64_t seed = 42;
+            bool prefill_only = false;
             std::string tok_csv;
             std::string tok;
             while (iss >> tok) {
-                if (tok.rfind("temperature=", 0) == 0) temp = std::stof(tok.substr(12));
-                else if (tok.rfind("top_p=", 0) == 0) top_p = std::stof(tok.substr(6));
-                else if (tok.rfind("min_p=", 0) == 0) min_p = std::stof(tok.substr(6));
-                else if (tok.rfind("top_k=", 0) == 0) top_k = std::stoi(tok.substr(6));
-                else if (tok.rfind("seed=", 0) == 0) seed = std::stoull(tok.substr(5));
-                else if (tok.find('=') == std::string::npos) tok_csv = tok;
+                const size_t eq = tok.find('=');
+                if (eq != std::string::npos) {
+                    const std::string k = tok.substr(0, eq);
+                    const std::string v = tok.substr(eq + 1);
+                    if (k == "temperature" || k == "temp") {
+                        float fv = temp;
+                        if (parse_f32_safe(v, fv)) temp = fv;
+                    } else if (k == "top_p") {
+                        float fv = top_p;
+                        if (parse_f32_safe(v, fv)) top_p = fv;
+                    } else if (k == "min_p") {
+                        float fv = min_p;
+                        if (parse_f32_safe(v, fv)) min_p = fv;
+                    } else if (k == "top_k") {
+                        int iv = top_k;
+                        if (parse_i32_safe(v, iv)) top_k = iv;
+                    } else if (k == "seed") {
+                        uint64_t uv = seed;
+                        if (parse_u64_safe(v, uv)) seed = uv;
+                    } else if (k == "prefill") {
+                        int iv = 0;
+                        if (parse_i32_safe(v, iv) && iv != 0) prefill_only = true;
+                    }
+                    // Ignore unknown key=val gracefully
+                } else {
+                    tok_csv = tok;
+                }
             }
-            auto ids = parse_csv_ints(tok_csv);
-            if (ids.empty()) { std::printf("ERR empty_prompt\n"); std::fflush(stdout); continue; }
+            if (prefill_only) max_new = 0;
 
-            eng.reset_state();
-            std::mt19937_64 rng(seed);
-            std::vector<float> logits;
-            int next_id = 0;
+            std::vector<int> ids;
+            if (!parse_csv_ints_strict(tok_csv, ids)) {
+                std::printf("ERR empty_prompt\n");
+                std::fflush(stdout);
+                continue;
+            }
+            if ((int)ids.size() > opts.max_ctx) {
+                std::printf("ERR prompt_exceeds_ctx\n");
+                std::fflush(stdout);
+                continue;
+            }
+
+            if (is_stopped()) {
+                std::printf("DONE 0 %zu 0.00 0.00 stopped 0 0 0\n", ids.size());
+                std::fflush(stdout);
+                continue;
+            }
+
             std::string err;
-            auto t0 = std::chrono::steady_clock::now();
-            if (!eng.forward_tokens(ids.data(), (int)ids.size(), temp > 0.0f,
-                                    temp > 0.0f ? &logits : nullptr, &next_id, err)) {
+            const int reused = eng.reuse_prefix(ids.data(), (int)ids.size(), err);
+            if (reused < 0) {
                 std::printf("ERR %s\n", err.c_str());
                 std::fflush(stdout);
                 continue;
             }
-            if (temp > 0.0f) next_id = sample_logits(logits, temp, top_p, min_p, top_k, rng);
-            auto t1 = std::chrono::steady_clock::now();
-            double pp_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-            std::printf("PP %zu %.2f\n", ids.size(), pp_ms);
-            std::fflush(stdout);
 
+            std::mt19937_64 rng(seed);
+            std::vector<float> logits;
+            int next_id = 0;
+            const int delta = (int)ids.size() - reused;
+            const int step_chunk = std::max(1, opts.max_chunk);
+            bool prefill_err = false;
+            bool stopped_prefill = false;
+
+            eng.reset_stats();
+            auto t0 = std::chrono::steady_clock::now();
+            int off = 0;
+            while (off < delta) {
+                if (is_stopped()) {
+                    stopped_prefill = true;
+                    break;
+                }
+                const int chunk = std::min(delta - off, step_chunk);
+                const bool is_last = (off + chunk == delta);
+                const bool want_logits = is_last && (max_new > 0) && (temp > 0.0f);
+                int* greedy_ptr = (is_last && max_new > 0) ? &next_id : nullptr;
+                if (!eng.forward_tokens(ids.data() + reused + off, chunk, want_logits,
+                                        want_logits ? &logits : nullptr, greedy_ptr, err)) {
+                    std::printf("ERR %s\n", err.c_str());
+                    std::fflush(stdout);
+                    prefill_err = true;
+                    break;
+                }
+                off += chunk;
+                const double cur_pp_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t0).count();
+                const double pp_tps = (cur_pp_ms > 1e-6) ? ((double)off * 1000.0 / cur_pp_ms) : 0.0;
+                std::printf("PP %d %zu %.2f %.2f\n", reused + off, ids.size(), cur_pp_ms, pp_tps);
+                std::fflush(stdout);
+            }
+            if (prefill_err) continue;
+
+            const double pp_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+
+            if (!stopped_prefill && eng.cur_pos() >= 16) {
+                eng.save_prefix_checkpoint();
+            }
+            if (stopped_prefill) {
+                std::printf("DONE 0 %zu %.2f 0.00 stopped 0 0 %d\n", ids.size(), pp_ms, reused);
+                std::fflush(stdout);
+                continue;
+            }
+            if (max_new == 0) {
+                std::printf("DONE 0 %zu %.2f 0.00 length 0 0 %d\n", ids.size(), pp_ms, reused);
+                std::fflush(stdout);
+                continue;
+            }
+            if (temp > 0.0f) {
+                next_id = sample_logits(logits, temp, top_p, min_p, top_k, rng);
+            }
+
+            eng.reset_stats();
             int gen_cnt = 0;
+            const char* finish = "length";
+            bool decode_err = false;
             auto tg0 = std::chrono::steady_clock::now();
             while (gen_cnt < max_new) {
-                std::printf("TOK %d\n", next_id);
+                if (is_stopped()) {
+                    finish = "stopped";
+                    break;
+                }
+                std::printf("T %d\n", next_id);
                 std::fflush(stdout);
                 gen_cnt++;
-                if (next_id == TekkenTokenizer::ID_EOS) break;
-                if (gen_cnt >= max_new) break;
-                if (opts.load_mtp && temp <= 0.0f) {
+                if (next_id == TekkenTokenizer::ID_EOS) {
+                    finish = "stop";
+                    break;
+                }
+                if (gen_cnt >= max_new || eng.cur_pos() >= opts.max_ctx) {
+                    finish = "length";
+                    break;
+                }
+                if (is_stopped()) {
+                    finish = "stopped";
+                    break;
+                }
+                if (pl.mtp_loaded && temp <= 0.0f) {
                     std::vector<int> step_toks;
                     if (!eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)) {
                         std::printf("ERR %s\n", err.c_str());
                         std::fflush(stdout);
+                        decode_err = true;
                         break;
                     }
-                    bool stop = false;
+                    if (is_stopped()) {
+                        finish = "stopped";
+                        break;
+                    }
+                    bool stop_loop = false;
                     for (size_t si = 0; si < step_toks.size(); ++si) {
                         int tid = step_toks[si];
                         if (si + 1 < step_toks.size()) {
-                            std::printf("TOK %d\n", tid);
+                            if (is_stopped()) {
+                                finish = "stopped";
+                                stop_loop = true;
+                                break;
+                            }
+                            std::printf("T %d\n", tid);
                             std::fflush(stdout);
                             gen_cnt++;
-                            if (tid == TekkenTokenizer::ID_EOS || gen_cnt >= max_new) { stop = true; break; }
+                            if (tid == TekkenTokenizer::ID_EOS) {
+                                finish = "stop";
+                                stop_loop = true;
+                                break;
+                            }
+                            if (gen_cnt >= max_new) {
+                                finish = "length";
+                                stop_loop = true;
+                                break;
+                            }
                         } else {
                             next_id = tid;
                         }
                     }
-                    if (stop) break;
+                    if (stop_loop) break;
                 } else {
                     if (!eng.forward_tokens(&next_id, 1, temp > 0.0f,
                                             temp > 0.0f ? &logits : nullptr, &next_id, err)) {
                         std::printf("ERR %s\n", err.c_str());
                         std::fflush(stdout);
+                        decode_err = true;
                         break;
                     }
                     if (temp > 0.0f) next_id = sample_logits(logits, temp, top_p, min_p, top_k, rng);
                 }
             }
-            auto tg1 = std::chrono::steady_clock::now();
-            double tg_ms = std::chrono::duration<double, std::milli>(tg1 - tg0).count();
-            std::printf("DONE %d %.2f\n", gen_cnt, tg_ms);
+            if (decode_err) continue;
+
+            const double tg_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - tg0).count();
+            if (gen_cnt > 0 && eng.cur_pos() >= 16) {
+                eng.save_prefix_checkpoint();
+            }
+            const auto& st = eng.stats();
+            std::printf("DONE %d %zu %.2f %.2f %s %llu %llu %d\n",
+                        gen_cnt, ids.size(), pp_ms, tg_ms, finish,
+                        (unsigned long long)st.mtp_accepted,
+                        (unsigned long long)st.mtp_drafted,
+                        reused);
             std::fflush(stdout);
         }
     }
+
+    if (stdin_thread.joinable()) stdin_thread.join();
     return 0;
 }
 
@@ -350,7 +617,7 @@ int main(int argc, char** argv) {
         else if (a == "--top-p") top_p = std::strtof(nx().c_str(), nullptr);
         else if (a == "--min-p") min_p = std::strtof(nx().c_str(), nullptr);
         else if (a == "--top-k") top_k = std::atoi(nx().c_str());
-        else if (a == "--seed") seed = std::stoull(nx().c_str());
+        else if (a == "--seed") { uint64_t uv = seed; if (parse_u64_safe(nx(), uv)) seed = uv; }
         else if (a == "--mtp") opts.load_mtp = (std::atoi(nx().c_str()) != 0);
         else if (a == "--mtp-dir") { opts.mtp_dir = nx(); opts.load_mtp = true; }
         else if (a == "--mtp-depth") opts.mtp_depth = std::atoi(nx().c_str());

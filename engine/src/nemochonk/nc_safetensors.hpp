@@ -4,7 +4,9 @@
 #include "../image/vae/safetensors_lite.hpp"
 
 #include <algorithm>
+#include <climits>
 #include <cstdint>
+#include <exception>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -29,7 +31,9 @@ struct TensorLoc {
 
 struct SafetensorsDir {
     std::string dir;
+    static constexpr size_t kMaxTensors = 1u << 20;
     std::vector<std::string> shard_paths;
+    std::vector<uint64_t> shard_sizes;
     std::vector<int> shard_fds;  // persistent read-only fds for fast thread-safe pread()
     std::unordered_map<std::string, TensorLoc> tensors;
 
@@ -46,6 +50,7 @@ struct SafetensorsDir {
 #endif
         shard_fds.clear();
         shard_paths.clear();
+        shard_sizes.clear();
         tensors.clear();
     }
 
@@ -72,14 +77,38 @@ struct SafetensorsDir {
         }
         std::sort(files.begin(), files.end());
         shard_paths = std::move(files);
+        shard_sizes.assign(shard_paths.size(), 0);
         shard_fds.assign(shard_paths.size(), -1);
         tensors.reserve(65536);
 
         for (size_t s = 0; s < shard_paths.size(); ++s) {
+            const uint64_t fsz = (uint64_t)fs::file_size(shard_paths[s], ec);
+            if (ec) {
+                err = "cannot stat safetensors shard: " + shard_paths[s];
+                close();
+                return false;
+            }
+            shard_sizes[s] = fsz;
+
             strata::image::StFile st;
-            std::string serr = strata::image::st_read_header(shard_paths[s], st);
+            std::string serr;
+            try {
+                serr = strata::image::st_read_header(shard_paths[s], st);
+            } catch (const std::exception& ex) {
+                serr = std::string("malformed safetensors header: ") + ex.what();
+            }
             if (!serr.empty()) {
                 err = "safetensors header error (" + shard_paths[s] + "): " + serr;
+                close();
+                return false;
+            }
+            if (st.data_start > fsz) {
+                err = "safetensors data_start exceeds file size (" + shard_paths[s] + ")";
+                close();
+                return false;
+            }
+            if (tensors.size() + st.tensors.size() > kMaxTensors) {
+                err = "safetensors tensor count exceeds safety cap";
                 close();
                 return false;
             }
@@ -92,7 +121,22 @@ struct SafetensorsDir {
             }
             shard_fds[s] = fd;
 #endif
+            const uint64_t data_avail = fsz - st.data_start;
             for (const auto& kv : st.tensors) {
+                if (kv.second.end < kv.second.begin || kv.second.begin > data_avail || kv.second.end > data_avail) {
+                    err = "safetensors tensor offset out of bounds: " + kv.first;
+                    close();
+                    return false;
+                }
+                int64_t elem_prod = 1;
+                for (int64_t d : kv.second.shape) {
+                    if (d < 0 || (d > 0 && elem_prod > INT64_MAX / d)) {
+                        err = "safetensors tensor shape overflow: " + kv.first;
+                        close();
+                        return false;
+                    }
+                    elem_prod *= d;
+                }
                 TensorLoc loc;
                 loc.shard_idx = (int)s;
                 loc.dtype = kv.second.dtype;
@@ -111,8 +155,17 @@ struct SafetensorsDir {
     }
 
     bool read_into(const TensorLoc& loc, void* dst, size_t expected_bytes, std::string& err) const {
+        if (loc.shard_idx < 0 || (size_t)loc.shard_idx >= shard_paths.size()) {
+            err = "invalid safetensors shard index";
+            return false;
+        }
         if (loc.nbytes != expected_bytes) {
             err = "size mismatch: got " + std::to_string(loc.nbytes) + " expected " + std::to_string(expected_bytes);
+            return false;
+        }
+        const uint64_t fsz = shard_sizes[(size_t)loc.shard_idx];
+        if (loc.abs_offset > fsz || (uint64_t)expected_bytes > fsz - loc.abs_offset) {
+            err = "safetensors read exceeds shard file size";
             return false;
         }
 #if !defined(_WIN32)
@@ -158,6 +211,7 @@ struct SafetensorsDir {
     bool read_as_f32(const std::string& name, std::vector<float>& out, size_t expected_elems, std::string& err) const {
         const TensorLoc* loc = find(name);
         if (!loc) { err = "missing tensor: " + name; return false; }
+        if (expected_elems > SIZE_MAX / sizeof(float)) { err = name + ": element count overflow"; return false; }
         out.resize(expected_elems);
         if (loc->dtype == "F32") {
             return read_into(*loc, out.data(), expected_elems * sizeof(float), err);
@@ -178,6 +232,7 @@ struct SafetensorsDir {
     bool read_bf16(const std::string& name, void* dst, size_t expected_elems, std::string& err) const {
         const TensorLoc* loc = find(name);
         if (!loc) { err = "missing tensor: " + name; return false; }
+        if (expected_elems > SIZE_MAX / sizeof(float)) { err = name + ": element count overflow"; return false; }
         if (loc->dtype == "BF16") {
             return read_into(*loc, dst, expected_elems * 2, err);
         }

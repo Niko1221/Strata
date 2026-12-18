@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 ARCH = "nemochonk"
 EXE_PREFIX = "strata-nemochonk"
 REFERENCE = "component:strata-nemochonk"
@@ -39,8 +41,75 @@ def is_nemochonk_model_path(path) -> bool:
     return "nemochonk" in name
 
 
-def engine_args(cfg: dict | None) -> list[str]:
-    args = [str(a) for a in ((cfg or {}).get("args") or [])]
-    if "--serve" not in args:
-        args.append("--serve")
+def engine_args(cfg: dict | None, exe: str | None = None, *, announce: bool = True) -> list[str]:
+    """Arguments for `strata-nemochonk` without `--serve` (`server.py` prepends `--serve` on spawn)."""
+    from strata_control import user_args
+
+    cfg = cfg or {}
+    args = [str(a) for a in (cfg.get("args") or []) if str(a) != "--serve"]
+    mine = user_args.capture(cfg)
+    if mine:
+        args = [str(a) for a in user_args.merge(args, mine) if str(a) != "--serve"]
+    if "--pool-workers" in args:
+        pw_val = None
+        out_args: list[str] = []
+        i = 0
+        while i < len(args):
+            if args[i] == "--pool-workers":
+                if i + 1 < len(args) and not str(args[i + 1]).startswith("--"):
+                    pw_val = str(args[i + 1])
+                    i += 2
+                else:
+                    i += 1
+            else:
+                out_args.append(args[i])
+                i += 1
+        args = out_args
+        if pw_val and pw_val.isdigit() and int(pw_val) > 0 and "--cpu-threads" not in args:
+            args += ["--cpu-threads", pw_val]
     return args
+
+
+def ready_window(cfg: dict | None) -> float | None:
+    return None if isinstance(cfg, dict) and cfg.get("engine_ready_s") is not None else READY_WINDOW_S
+
+
+def model_path(cfg: dict) -> Path | None:
+    args = cfg.get("args") or []
+    for key in ("--model", "--native"):
+        if key in args and args.index(key) + 1 < len(args):
+            return Path(args[args.index(key) + 1])
+    return None
+
+
+def refuse(engine, req: dict) -> None:
+    """Refuse request options `strata-nemochonk` does not support (HTTP 400 before send)."""
+    if getattr(engine, "nemochonk_engine", False) is not True:
+        return
+    from serve.server_parts.core import top_logprobs
+
+    if top_logprobs(req) is not None:
+        raise ValueError(REFUSED["logprobs"])
+    if not isinstance(req, dict):
+        return
+    if req.get("logit_bias"):
+        raise ValueError(REFUSED["logit_bias"])
+    v = req.get("repetition_penalty")
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and float(v) != 1.0:
+        raise ValueError(REFUSED["repetition_penalty"])
+    for key in ("frequency_penalty", "presence_penalty"):
+        v = req.get(key)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and float(v) != 0.0:
+            raise ValueError(REFUSED[key])
+
+
+def end_ids(tokenizer) -> set[int]:
+    ids: set[int] = set()
+    for text in END_TEXTS:
+        try:
+            got = tokenizer.encode(text, parse_special=True)
+        except Exception:  # noqa: BLE001
+            continue
+        if len(got) == 1:
+            ids.add(int(got[0]))
+    return ids

@@ -152,8 +152,9 @@ __device__ __forceinline__ void d_store_q8_block_8x4(
     amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
     amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
     amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
-    const float d  = amax * (1.0f / 127.0f);
-    const float id = (amax >= 1e-30f) ? (127.0f / amax) : 0.0f;
+    const bool live = (amax >= 1e-30f);
+    const float d  = live ? (amax * (1.0f / 127.0f)) : 0.0f;
+    const float id = live ? (127.0f / amax) : 0.0f;
     const int q0 = max(-127, min(127, __float2int_rn(y0 * id)));
     const int q1 = max(-127, min(127, __float2int_rn(y1 * id)));
     const int q2 = max(-127, min(127, __float2int_rn(y2 * id)));
@@ -179,8 +180,9 @@ __device__ __forceinline__ void d_store_q8_block_32x1(
     float amax = fabsf(y);
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
-    const float d  = amax * (1.0f / 127.0f);
-    const float id = (amax >= 1e-30f) ? (127.0f / amax) : 0.0f;
+    const bool live = (amax >= 1e-30f);
+    const float d  = live ? (amax * (1.0f / 127.0f)) : 0.0f;
+    const float id = live ? (127.0f / amax) : 0.0f;
     const int q = max(-127, min(127, __float2int_rn(y * id)));
     reinterpret_cast<int8_t*>(act_q8)[blk * 32 + lane] = (int8_t)q;
     int sq = q;
@@ -1102,9 +1104,10 @@ void nc_linear(cublasHandle_t handle,
                const __nv_bfloat16* A, const NcLinearWeight& W,
                __nv_bfloat16* C, int M,
                __nv_bfloat16* scratch, cudaStream_t stream,
-               const uint8_t* A_act_img, uint8_t* act_scratch) {
+               const uint8_t* A_act_img, uint8_t* act_scratch,
+               size_t scratch_elems) {
     if (W.qtype != NcQuantType::BF16 && W.qtype != NcQuantType::FP8_B32) {
-        nc_kquant_linear(handle, A, A_act_img, W, C, M, scratch, act_scratch, stream);
+        nc_kquant_linear(handle, A, A_act_img, W, C, M, scratch, act_scratch, stream, scratch_elems);
         return;
     }
     if (!W.is_fp8 && W.qtype == NcQuantType::BF16) {
@@ -1115,12 +1118,29 @@ void nc_linear(cublasHandle_t handle,
         k_fp8_block32_gemv_m1<__nv_bfloat16><<<(W.N + 3) / 4, 128, 0, stream>>>(A, W.fp8, W.e8m0, C, W.N, W.K);
         return;
     }
-    if (M <= 4 && (W.K & 15) == 0) {
+    if (M <= 6 && (W.K & 15) == 0) {
         k_fp8_block32_gemv_vec<__nv_bfloat16><<<(W.N + 3) / 4, 128, 0, stream>>>(A, W.fp8, W.e8m0, C, M, W.N, W.K);
         return;
     }
-    int64_t total = (int64_t)W.N * W.K;
-    if (current_device_sm() >= 80) {
+    const int64_t total = (int64_t)W.N * W.K;
+    const bool has_bf16_tc = (current_device_sm() >= 80);
+    const size_t need = has_bf16_tc
+        ? (size_t)total
+        : ((size_t)total + (size_t)M * (size_t)W.K + (size_t)M * (size_t)W.N);
+    if (scratch == nullptr || (scratch_elems > 0 && scratch_elems < need)) {
+        if ((W.K & 15) == 0) {
+            for (int m = 0; m < M; m += 6) {
+                int mc = (M - m < 6) ? (M - m) : 6;
+                k_fp8_block32_gemv_vec<__nv_bfloat16><<<(W.N + 3) / 4, 128, 0, stream>>>(
+                    A + (int64_t)m * W.K, W.fp8, W.e8m0, C + (int64_t)m * W.N, mc, W.N, W.K);
+            }
+            return;
+        }
+        std::fprintf(stderr, "[nc] ERROR: nc_linear FP8 scratch undersized (have=%zu need=%zu ptr=%p)\n",
+                     scratch_elems, need, (const void*)scratch);
+        return;
+    }
+    if (has_bf16_tc) {
         k_fp8_block32_dequant_bf16<<<(int)((total + 255) / 256), 256, 0, stream>>>(W.fp8, W.e8m0, scratch, W.N, W.K);
         nc_bf16_linear(handle, A, scratch, C, M, W.N, W.K, stream, nullptr);
     } else {
@@ -1143,9 +1163,10 @@ void nc_linear_f32(cublasHandle_t handle,
                    const __nv_bfloat16* A, const NcLinearWeight& W,
                    float* C, int M,
                    __nv_bfloat16* scratch, cudaStream_t stream,
-                   const uint8_t* A_act_img, uint8_t* act_scratch) {
+                   const uint8_t* A_act_img, uint8_t* act_scratch,
+                   size_t scratch_elems) {
     if (W.qtype != NcQuantType::BF16 && W.qtype != NcQuantType::FP8_B32) {
-        nc_kquant_linear_f32(handle, A, A_act_img, W, C, M, scratch, act_scratch, stream);
+        nc_kquant_linear_f32(handle, A, A_act_img, W, C, M, scratch, act_scratch, stream, scratch_elems);
         return;
     }
     if (!W.is_fp8 && W.qtype == NcQuantType::BF16) {
@@ -1156,12 +1177,29 @@ void nc_linear_f32(cublasHandle_t handle,
         k_fp8_block32_gemv_m1<float><<<(W.N + 3) / 4, 128, 0, stream>>>(A, W.fp8, W.e8m0, C, W.N, W.K);
         return;
     }
-    if (M <= 4 && (W.K & 15) == 0) {
+    if (M <= 6 && (W.K & 15) == 0) {
         k_fp8_block32_gemv_vec<float><<<(W.N + 3) / 4, 128, 0, stream>>>(A, W.fp8, W.e8m0, C, M, W.N, W.K);
         return;
     }
-    int64_t total = (int64_t)W.N * W.K;
-    if (current_device_sm() >= 80) {
+    const int64_t total = (int64_t)W.N * W.K;
+    const bool has_bf16_tc = (current_device_sm() >= 80);
+    const size_t need = has_bf16_tc
+        ? (size_t)total
+        : ((size_t)total + (size_t)M * (size_t)W.K);
+    if (scratch == nullptr || (scratch_elems > 0 && scratch_elems < need)) {
+        if ((W.K & 15) == 0) {
+            for (int m = 0; m < M; m += 6) {
+                int mc = (M - m < 6) ? (M - m) : 6;
+                k_fp8_block32_gemv_vec<float><<<(W.N + 3) / 4, 128, 0, stream>>>(
+                    A + (int64_t)m * W.K, W.fp8, W.e8m0, C + (int64_t)m * W.N, mc, W.N, W.K);
+            }
+            return;
+        }
+        std::fprintf(stderr, "[nc] ERROR: nc_linear_f32 FP8 scratch undersized (have=%zu need=%zu ptr=%p)\n",
+                     scratch_elems, need, (const void*)scratch);
+        return;
+    }
+    if (has_bf16_tc) {
         k_fp8_block32_dequant_bf16<<<(int)((total + 255) / 256), 256, 0, stream>>>(W.fp8, W.e8m0, scratch, W.N, W.K);
         nc_bf16_linear_f32(handle, A, scratch, C, M, W.N, W.K, stream, nullptr);
     } else {
@@ -2057,7 +2095,34 @@ void nc_mqa_attention(const __nv_bfloat16* q,
 // ============================================================================
 // 6. Parallel 256-Thread MoE Router Top-K (17x faster, exact tie-breaking!)
 // ============================================================================
+__device__ __forceinline__ bool nc_f32_isnan_bits(float x) {
+    return (__float_as_uint(x) & 0x7FFFFFFFu) > 0x7F800000u;
+}
+
+__device__ __forceinline__ bool nc_f32_isfinite_bits(float x) {
+    return (__float_as_uint(x) & 0x7F800000u) != 0x7F800000u;
+}
+
+__device__ __forceinline__ float nc_sanitize_router_key(float v) {
+    if (nc_f32_isnan_bits(v)) return -FLT_MAX;
+    if (!nc_f32_isfinite_bits(v)) return (__float_as_uint(v) & 0x80000000u) ? -FLT_MAX : FLT_MAX;
+    return v;
+}
+
+__device__ __forceinline__ float nc_safe_sigmoid(float lg) {
+    if (nc_f32_isnan_bits(lg)) return 0.0f;
+    if (!nc_f32_isfinite_bits(lg)) return (__float_as_uint(lg) & 0x80000000u) ? 0.0f : 1.0f;
+    if (lg <= -88.0f) return 0.0f;
+    if (lg >= 88.0f)  return 1.0f;
+    float s = d_sigmoid(lg);
+    return nc_f32_isfinite_bits(s) ? s : 0.0f;
+}
+
 __device__ __forceinline__ bool better_pair(float v_a, int i_a, float v_b, int i_b) {
+    const bool va = (i_a != 0x7FFFFFFF);
+    const bool vb = (i_b != 0x7FFFFFFF);
+    if (va != vb) return va;
+    if (!va) return false;
     return (v_a > v_b) || (v_a == v_b && i_a < i_b);
 }
 
@@ -2077,19 +2142,23 @@ __global__ void k_moe_router_topk_par(const float* __restrict__ logits,
     const int e0 = tid;
     const int e1 = tid + 256;
 
+    int32_t id0 = (e0 < E) ? e0 : 0x7FFFFFFF;
+    int32_t id1 = (e1 < E) ? e1 : 0x7FFFFFFF;
     float ky0 = -FLT_MAX, sc0 = 0.0f;
     float ky1 = -FLT_MAX, sc1 = 0.0f;
     if (e0 < E) {
         float lg = l_row[e0];
-        sc0 = d_sigmoid(lg);
+        sc0 = nc_safe_sigmoid(lg);
         float b = biases ? biases[e0] : 0.0f;
-        ky0 = bias_in_score_space ? (sc0 + b) : (lg + b);
+        if (nc_f32_isnan_bits(b)) b = 0.0f;
+        ky0 = nc_sanitize_router_key(bias_in_score_space ? (sc0 + b) : (lg + b));
     }
     if (e1 < E) {
         float lg = l_row[e1];
-        sc1 = d_sigmoid(lg);
+        sc1 = nc_safe_sigmoid(lg);
         float b = biases ? biases[e1] : 0.0f;
-        ky1 = bias_in_score_space ? (sc1 + b) : (lg + b);
+        if (nc_f32_isnan_bits(b)) b = 0.0f;
+        ky1 = nc_sanitize_router_key(bias_in_score_space ? (sc1 + b) : (lg + b));
     }
 
     __shared__ float   s_val[8];
@@ -2104,9 +2173,9 @@ __global__ void k_moe_router_topk_par(const float* __restrict__ logits,
 
     for (int k = 0; k < K; ++k) {
         float   bv = ky0;
-        int32_t bi = e0;
+        int32_t bi = id0;
         float   bs = sc0;
-        if (better_pair(ky1, e1, bv, bi)) { bv = ky1; bi = e1; bs = sc1; }
+        if (better_pair(ky1, id1, bv, bi)) { bv = ky1; bi = id1; bs = sc1; }
 
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
@@ -2131,16 +2200,18 @@ __global__ void k_moe_router_topk_par(const float* __restrict__ logits,
             }
             if (lane == 0) {
                 s_win = wi;
-                ids[k] = wi;
-                s_out_w[k] = ws;
-                sum_w += ws;
+                const bool valid_win = (wi >= 0 && wi < E);
+                ids[k] = valid_win ? wi : 0;
+                const float safe_ws = valid_win ? ws : 0.0f;
+                s_out_w[k] = safe_ws;
+                sum_w += safe_ws;
             }
         }
         __syncthreads();
 
         int32_t win = s_win;
-        if (e0 == win) ky0 = -FLT_MAX;
-        if (e1 == win) ky1 = -FLT_MAX;
+        if (id0 == win) { id0 = 0x7FFFFFFF; ky0 = -FLT_MAX; sc0 = 0.0f; }
+        if (id1 == win) { id1 = 0x7FFFFFFF; ky1 = -FLT_MAX; sc1 = 0.0f; }
     }
 
     if (tid == 0) {
@@ -2405,6 +2476,19 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w2_accum_grouped(
     }
 }
 
+void nc_mxfp4_w1_act_grouped(
+    const __nv_bfloat16* latent_in,
+    const GpuExpertGroup* d_groups, int n_groups,
+    const int32_t* d_group_tok_ids,
+    __nv_bfloat16* inter_out,
+    int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream) {
+    if (n_groups <= 0 || inter_dim <= 0) return;
+    dim3 g1((inter_dim + 15) / 16, n_groups);
+    k_mxfp4_w1_act_grouped<<<g1, 128, 0, stream>>>(
+        latent_in, d_groups, d_group_tok_ids, inter_out,
+        inter_dim, latent_dim, clamp_scale, 1.0f / clamp_scale);
+}
+
 void nc_mxfp4_experts_gpu_grouped(
     const __nv_bfloat16* latent_in,
     const GpuExpertGroup* d_groups, int n_groups,
@@ -2453,8 +2537,9 @@ __global__ void k_fwht64_quant_q8_1(const float* __restrict__ x,
     float t1 = (v0 - v1) * 0.125f;
 
     float amax = warp_reduce_max(fmaxf(fabsf(t0), fabsf(t1)));
-    float d = amax / 127.0f;
-    float inv_d = (d > 0.0f) ? (127.0f / amax) : 0.0f;
+    const bool live = (amax >= 1e-30f);
+    const float d = live ? (amax * (1.0f / 127.0f)) : 0.0f;
+    const float inv_d = live ? (127.0f / amax) : 0.0f;
     int q0 = max(-127, min(127, __float2int_rn(t0 * inv_d)));
     int q1 = max(-127, min(127, __float2int_rn(t1 * inv_d)));
 
@@ -2619,7 +2704,38 @@ void nc_argmax_f32(const float* logits, int V, int32_t* d_out_id, float* d_out_v
     k_argmax_f32_p2<<<1, 32, 0, stream>>>(d_out_val + 1, d_out_id + 1, blocks, d_out_id, d_out_val);
 }
 
-// ---- Asymmetric Peer Experts Direct Hardware Signaling ----
+// ---- Asymmetric Peer Experts Direct Hardware Signaling (PTX system-scope release/acquire + bounded timeout) ----
+__device__ __forceinline__ void nc_st_release_sys_u32(uint32_t* ptr, uint32_t val) {
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
+#else
+    __threadfence_system();
+    atomicExch_system(ptr, val);
+#endif
+}
+
+__device__ __forceinline__ uint32_t nc_ld_acquire_sys_u32(const volatile uint32_t* ptr) {
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    uint32_t v;
+    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
+    return v;
+#else
+    uint32_t v = *ptr;
+    __threadfence_system();
+    return v;
+#endif
+}
+
+__device__ __forceinline__ uint64_t nc_globaltimer_ns() {
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+    uint64_t t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+#else
+    return 0ULL;
+#endif
+}
+
 __global__ void __launch_bounds__(256, 4) k_peer_copy_and_signal(
     const float* __restrict__ src,
     float* __restrict__ dst_mapped,
@@ -2645,21 +2761,38 @@ __global__ void __launch_bounds__(256, 4) k_peer_copy_and_signal(
     __shared__ bool is_last_block;
     if (threadIdx.x == 0) {
         __threadfence_system();
-        int ticket = atomicAdd(d_blocks_finished, 1);
+        int ticket = atomicAdd_system(d_blocks_finished, 1);
         is_last_block = (ticket == (int)gridDim.x - 1);
     }
     __syncthreads();
     if (is_last_block && threadIdx.x == 0) {
-        *d_blocks_finished = 0;
-        *(volatile uint32_t*)d_flag_dev = val;
+        nc_st_release_sys_u32(reinterpret_cast<uint32_t*>(d_blocks_finished), 0u);
         __threadfence_system();
+        nc_st_release_sys_u32(d_flag_dev, val);
     }
 }
 
 __global__ void __launch_bounds__(1, 1) k_wait_flag_ge(
     const volatile uint32_t* __restrict__ d_flag_dev,
-    uint32_t want_val) {
-    while (*d_flag_dev < want_val) {
+    uint32_t want_val,
+    const volatile uint32_t* __restrict__ d_abort_dev,
+    uint64_t timeout_ns,
+    uint32_t* __restrict__ d_timed_out) {
+    const uint64_t t0 = nc_globaltimer_ns();
+    uint64_t iters = 0;
+    constexpr uint64_t kMaxSpinIters = 100000000ULL;
+    while (nc_ld_acquire_sys_u32(d_flag_dev) < want_val) {
+        if (d_abort_dev && nc_ld_acquire_sys_u32(d_abort_dev) != 0u) {
+            if (d_timed_out) nc_st_release_sys_u32(d_timed_out, 2u);
+            return;
+        }
+        if (timeout_ns > 0ULL) {
+            const uint64_t now = nc_globaltimer_ns();
+            if ((now >= t0 && (now - t0) >= timeout_ns) || (++iters >= kMaxSpinIters)) {
+                if (d_timed_out) nc_st_release_sys_u32(d_timed_out, 1u);
+                return;
+            }
+        }
 #if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
         __nanosleep(64);
 #endif
@@ -2679,8 +2812,9 @@ void nc_peer_copy_and_signal(const float* src, float* dst_mapped, int n_floats,
         src, dst_mapped, n_floats, d_blocks_finished, d_flag_dev, val);
 }
 
-void nc_wait_flag_ge(const volatile uint32_t* d_flag_dev, uint32_t want_val, cudaStream_t stream) {
-    k_wait_flag_ge<<<1, 1, 0, stream>>>(d_flag_dev, want_val);
+void nc_wait_flag_ge(const volatile uint32_t* d_flag_dev, uint32_t want_val, cudaStream_t stream,
+                     const volatile uint32_t* d_abort_dev, uint64_t timeout_ns, uint32_t* d_timed_out) {
+    k_wait_flag_ge<<<1, 1, 0, stream>>>(d_flag_dev, want_val, d_abort_dev, timeout_ns, d_timed_out);
 }
 
 }  // namespace strata::nemochonk

@@ -34,14 +34,15 @@ bool nc_cpu_has_avx2() noexcept {
     __cpuid(regs, 1);
     bool osxsave = (regs[2] & (1 << 27)) != 0;
     bool avx     = (regs[2] & (1 << 28)) != 0;
+    bool f16c    = (regs[2] & (1 << 29)) != 0;
     bool fma     = (regs[2] & (1 << 12)) != 0;
-    if (!osxsave || !avx || !fma) return false;
+    if (!osxsave || !avx || !f16c || !fma) return false;
     unsigned long long xcr0 = _xgetbv(0);
     if ((xcr0 & 0x6ULL) != 0x6ULL) return false;
     __cpuidex(regs, 7, 0);
     return (regs[1] & (1 << 5)) != 0;
 #elif defined(__GNUC__) || defined(__clang__)
-    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c");
 #else
     return false;
 #endif

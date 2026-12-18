@@ -5,7 +5,9 @@
 #include "nc_tekken_unicode.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <climits>
+#include <cstdlib>
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
@@ -36,6 +38,32 @@ struct TekkenTokenizer {
     std::vector<bool> is_control;
     std::unordered_map<std::string, int> bytes_to_rank;
     std::unordered_map<std::string, int> special_to_id;
+
+    static std::string json_escape_str(const std::string& in) {
+        std::string out;
+        out.reserve(in.size() + 8);
+        for (unsigned char c : in) {
+            switch (c) {
+                case '"':  out += "\\\""; break;
+                case '\\': out += "\\\\"; break;
+                case '\b': out += "\\b"; break;
+                case '\f': out += "\\f"; break;
+                case '\n': out += "\\n"; break;
+                case '\r': out += "\\r"; break;
+                case '\t': out += "\\t"; break;
+                default:
+                    if (c < 0x20) {
+                        char buf[8];
+                        std::snprintf(buf, sizeof(buf), "\\u%04x", (unsigned)c);
+                        out += buf;
+                    } else {
+                        out.push_back((char)c);
+                    }
+                    break;
+            }
+        }
+        return out;
+    }
 
     static std::string base64_decode(const std::string& in) {
         static const int8_t T[256] = {
@@ -135,9 +163,15 @@ struct TekkenTokenizer {
             skip_ws(p);
             size_t s = p;
             if (p < data.size() && data[p] == '-') ++p;
+            size_t d0 = p;
             while (p < data.size() && data[p] >= '0' && data[p] <= '9') ++p;
-            if (p == s) return false;
-            out = std::stoi(data.substr(s, p - s));
+            if (p == d0) return false;
+            std::string tok = data.substr(s, p - s);
+            errno = 0;
+            char* endp = nullptr;
+            long long v = std::strtoll(tok.c_str(), &endp, 10);
+            if (endp == tok.c_str() || *endp != '\0' || errno == ERANGE || v < INT_MIN || v > INT_MAX) return false;
+            out = (int)v;
             return true;
         };
         auto skip_val = [&](size_t& p) -> bool {
@@ -155,43 +189,57 @@ struct TekkenTokenizer {
                         if (ch == '"') in_s = false;
                     } else {
                         if (ch == '"') in_s = true;
-                        else if (ch == open) ++d;
+                        else if (ch == open) { if (++d > 64) return false; }
                         else if (ch == close && --d == 0) return true;
                     }
                 }
                 return false;
             }
-            while (p < data.size() && data[p] != ',' && data[p] != '}' && data[p] != ']' && data[p] != ' ' && data[p] != '\n' && data[p] != '\r') ++p;
+            while (p < data.size() && data[p] != ',' && data[p] != '}' && data[p] != ']' && data[p] != ' ' && data[p] != '\n' && data[p] != '\r' && data[p] != '\t') ++p;
             return true;
         };
 
+        static constexpr int kMaxVocabSize = 2000000;
         size_t pos = 0;
         skip_ws(pos);
         if (pos >= data.size() || data[pos++] != '{') { err = "bad tekken.json root"; return false; }
 
         while (pos < data.size()) {
             skip_ws(pos);
-            if (pos < data.size() && data[pos] == '}') break;
+            if (pos >= data.size()) { err = "unexpected EOF in tekken.json"; return false; }
+            if (data[pos] == '}') break;
             std::string key;
             if (!parse_str(pos, key)) { err = "bad key in tekken.json"; return false; }
             skip_ws(pos);
             if (pos >= data.size() || data[pos++] != ':') { err = "missing : in tekken.json"; return false; }
             skip_ws(pos);
+            if (pos >= data.size()) { err = "unexpected EOF after : in tekken.json"; return false; }
 
             if (key == "config" && data[pos] == '{') {
                 ++pos;
                 while (pos < data.size()) {
                     skip_ws(pos);
+                    if (pos >= data.size()) { err = "unexpected EOF in config"; return false; }
                     if (data[pos] == '}') { ++pos; break; }
                     std::string ck;
                     if (!parse_str(pos, ck)) return false;
-                    skip_ws(pos); if (data[pos++] != ':') return false;
-                    if (ck == "default_num_special_tokens") parse_int(pos, num_special_tokens);
-                    else if (ck == "default_vocab_size") parse_int(pos, vocab_size);
-                    else skip_val(pos);
+                    skip_ws(pos);
+                    if (pos >= data.size() || data[pos++] != ':') return false;
+                    if (ck == "default_num_special_tokens") {
+                        int v = 0;
+                        if (!parse_int(pos, v) || v < 0 || v > kMaxVocabSize) { err = "invalid default_num_special_tokens"; return false; }
+                        num_special_tokens = v;
+                    } else if (ck == "default_vocab_size") {
+                        int v = 0;
+                        if (!parse_int(pos, v) || v <= 0 || v > kMaxVocabSize) { err = "invalid default_vocab_size"; return false; }
+                        vocab_size = v;
+                    } else {
+                        if (!skip_val(pos)) return false;
+                    }
                     skip_ws(pos);
                     if (pos < data.size() && data[pos] == ',') ++pos;
                 }
+                if (num_special_tokens > vocab_size) num_special_tokens = vocab_size;
                 if ((int)id_to_bytes.size() < vocab_size) {
                     id_to_bytes.resize((size_t)vocab_size);
                     is_control.resize((size_t)vocab_size, false);
@@ -200,6 +248,7 @@ struct TekkenTokenizer {
                 ++pos;
                 while (pos < data.size()) {
                     skip_ws(pos);
+                    if (pos >= data.size()) { err = "unexpected EOF in special_tokens"; return false; }
                     if (data[pos] == ']') { ++pos; break; }
                     if (data[pos++] != '{') { err = "bad special_tokens entry"; return false; }
                     int rank = -1;
@@ -207,18 +256,22 @@ struct TekkenTokenizer {
                     bool ctrl = true;
                     while (pos < data.size()) {
                         skip_ws(pos);
+                        if (pos >= data.size()) { err = "unexpected EOF in special_tokens entry"; return false; }
                         if (data[pos] == '}') { ++pos; break; }
                         std::string fk;
                         if (!parse_str(pos, fk)) return false;
-                        skip_ws(pos); if (data[pos++] != ':') return false;
-                        if (fk == "rank") parse_int(pos, rank);
-                        else if (fk == "token_str") parse_str(pos, tstr);
+                        skip_ws(pos);
+                        if (pos >= data.size() || data[pos++] != ':') return false;
+                        if (fk == "rank") { if (!parse_int(pos, rank)) return false; }
+                        else if (fk == "token_str") { if (!parse_str(pos, tstr)) return false; }
                         else if (fk == "is_control") {
                             skip_ws(pos);
-                            if (data.compare(pos, 4, "true") == 0) { ctrl = true; pos += 4; }
-                            else if (data.compare(pos, 5, "false") == 0) { ctrl = false; pos += 5; }
-                            else skip_val(pos);
-                        } else skip_val(pos);
+                            if (pos + 4 <= data.size() && data.compare(pos, 4, "true") == 0) { ctrl = true; pos += 4; }
+                            else if (pos + 5 <= data.size() && data.compare(pos, 5, "false") == 0) { ctrl = false; pos += 5; }
+                            else if (!skip_val(pos)) return false;
+                        } else {
+                            if (!skip_val(pos)) return false;
+                        }
                         skip_ws(pos);
                         if (pos < data.size() && data[pos] == ',') ++pos;
                     }
@@ -234,25 +287,28 @@ struct TekkenTokenizer {
                 ++pos;
                 while (pos < data.size()) {
                     skip_ws(pos);
+                    if (pos >= data.size()) { err = "unexpected EOF in vocab"; return false; }
                     if (data[pos] == ']') { ++pos; break; }
                     if (data[pos++] != '{') { err = "bad vocab entry"; return false; }
                     int rank = -1;
                     std::string b64;
                     while (pos < data.size()) {
                         skip_ws(pos);
+                        if (pos >= data.size()) { err = "unexpected EOF in vocab entry"; return false; }
                         if (data[pos] == '}') { ++pos; break; }
                         std::string fk;
                         if (!parse_str(pos, fk)) return false;
-                        skip_ws(pos); if (data[pos++] != ':') return false;
-                        if (fk == "rank") parse_int(pos, rank);
-                        else if (fk == "token_bytes") parse_str(pos, b64);
-                        else skip_val(pos);
+                        skip_ws(pos);
+                        if (pos >= data.size() || data[pos++] != ':') return false;
+                        if (fk == "rank") { if (!parse_int(pos, rank)) return false; }
+                        else if (fk == "token_bytes") { if (!parse_str(pos, b64)) return false; }
+                        else { if (!skip_val(pos)) return false; }
                         skip_ws(pos);
                         if (pos < data.size() && data[pos] == ',') ++pos;
                     }
-                    if (rank >= 0) {
+                    if (rank >= 0 && rank <= (int)id_to_bytes.size() - num_special_tokens) {
                         int tid = num_special_tokens + rank;
-                        if (tid < (int)id_to_bytes.size()) {
+                        if (tid >= 0 && tid < (int)id_to_bytes.size()) {
                             std::string raw = base64_decode(b64);
                             bytes_to_rank[raw] = rank;
                             id_to_bytes[(size_t)tid] = std::move(raw);
@@ -262,7 +318,7 @@ struct TekkenTokenizer {
                     if (pos < data.size() && data[pos] == ',') ++pos;
                 }
             } else {
-                skip_val(pos);
+                if (!skip_val(pos)) return false;
             }
             skip_ws(pos);
             if (pos < data.size() && data[pos] == ',') ++pos;
@@ -469,8 +525,9 @@ struct TekkenTokenizer {
             ids.push_back(ID_SYS_END);
         }
         if (!reasoning_effort.empty() && reasoning_effort != "none") {
+            std::string eff = (reasoning_effort == "xhigh") ? "max" : reasoning_effort;
             ids.push_back(ID_SETTINGS);
-            std::string js = "{\"reasoning_effort\": \"" + reasoning_effort + "\"}";
+            std::string js = "{\"reasoning_effort\": \"" + json_escape_str(eff) + "\"}";
             auto jids = encode_plain(js);
             ids.insert(ids.end(), jids.begin(), jids.end());
             ids.push_back(ID_SETTINGS_END);
@@ -512,7 +569,7 @@ struct TekkenTokenizer {
         if (!reasoning_effort.empty() && reasoning_effort != "none") {
             std::string eff = (reasoning_effort == "xhigh") ? "max" : reasoning_effort;
             ids.push_back(ID_SETTINGS);
-            std::string js = "{\"reasoning_effort\": \"" + eff + "\"}";
+            std::string js = "{\"reasoning_effort\": \"" + json_escape_str(eff) + "\"}";
             auto jids = encode_plain(js);
             ids.insert(ids.end(), jids.begin(), jids.end());
             ids.push_back(ID_SETTINGS_END);

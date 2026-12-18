@@ -306,14 +306,66 @@ static inline bool send_str(nc_sock_t fd, const std::string& s) {
     return send_all(fd, s.data(), s.size());
 }
 
-static inline void send_json_response(nc_sock_t fd, int status_code, const char* status_text, const std::string& body) {
+static inline bool is_loopback_host(const std::string& host) {
+    if (host == "localhost" || host == "::1") return true;
+    if (host.empty() || host == "0.0.0.0") return false;
+    in_addr ia{};
+    if (::inet_pton(AF_INET, host.c_str(), &ia) == 1) {
+        return (ntohl(ia.s_addr) >> 24) == 127u;
+    }
+    return false;
+}
+
+static inline bool is_loopback_origin(const std::string& origin) {
+    if (origin.empty() || origin.size() > 256) return false;
+    for (unsigned char c : origin) {
+        if (c < 0x20 || c == 0x7F) return false; // reject CR/LF/control chars
+    }
+    static const char* const kPrefixes[] = {
+        "http://localhost", "https://localhost",
+        "http://127.0.0.1", "https://127.0.0.1",
+        "http://[::1]",     "https://[::1]",
+    };
+    for (const char* pref : kPrefixes) {
+        const size_t n = std::strlen(pref);
+        if (origin.size() >= n && origin.compare(0, n, pref) == 0) {
+            if (origin.size() == n) return true;
+            const char next = origin[n];
+            if (next == ':') {
+                // Verify port digits only
+                size_t i = n + 1;
+                if (i >= origin.size()) return false;
+                while (i < origin.size() && origin[i] >= '0' && origin[i] <= '9') ++i;
+                return i == origin.size();
+            }
+        }
+    }
+    return false;
+}
+
+static inline std::string build_cors_headers(bool bind_loopback, const std::string& req_origin) {
+    if (bind_loopback) {
+        return "Access-Control-Allow-Origin: *\r\n"
+               "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+               "Access-Control-Allow-Headers: Content-Type, Authorization\r\n";
+    }
+    if (is_loopback_origin(req_origin)) {
+        return "Access-Control-Allow-Origin: " + req_origin + "\r\n"
+               "Vary: Origin\r\n"
+               "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+               "Access-Control-Allow-Headers: Content-Type, Authorization\r\n";
+    }
+    // Non-loopback bind: never emit wildcard Access-Control-Allow-Origin: *
+    return "Vary: Origin\r\n";
+}
+
+static inline void send_json_response(nc_sock_t fd, int status_code, const char* status_text,
+                                      const std::string& body, const std::string& cors_hdrs = "") {
     std::ostringstream oss;
     oss << "HTTP/1.1 " << status_code << " " << status_text << "\r\n"
         << "Content-Type: application/json; charset=utf-8\r\n"
         << "Content-Length: " << body.size() << "\r\n"
-        << "Access-Control-Allow-Origin: *\r\n"
-        << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-        << "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+        << cors_hdrs
         << "Connection: close\r\n\r\n"
         << body;
     send_str(fd, oss.str());
@@ -515,6 +567,7 @@ inline int run_openai_http_server(NcEngine& eng,
         if (model_id.empty()) model_id = "nemochonk-nano-95b";
     }
 
+    const bool bind_loopback = is_loopback_host(scfg.host);
     std::fprintf(stderr,
         "[nc-http] OpenAI-compatible HTTP+SSE server listening on http://%s:%d/v1\n"
         "[nc-http] model=%s gpus=%d peer=%d mtp=%d (depth=%d) max_ctx=%d vram_experts=%d/%d\n"
@@ -522,6 +575,12 @@ inline int run_openai_http_server(NcEngine& eng,
         scfg.host.c_str(), scfg.port, model_id.c_str(), pl.num_gpus, opts.peer_device,
         (int)pl.mtp_loaded, opts.mtp_depth, opts.max_ctx, pl.total_vram_experts, pl.total_moe_experts,
         scfg.host.c_str(), scfg.port);
+    if (!bind_loopback) {
+        std::fprintf(stderr,
+            "[nc-http] WARNING: binding to non-loopback host '%s' without authentication! "
+            "Wildcard CORS disabled (loopback Origin only); protect this port with a firewall or reverse proxy.\n",
+            scfg.host.c_str());
+    }
     std::fflush(stderr);
 
     uint64_t req_counter = 0;
@@ -553,12 +612,14 @@ inline int run_openai_http_server(NcEngine& eng,
             continue;
         }
 
+        std::string req_origin;
+        if (auto oit = req.headers.find("origin"); oit != req.headers.end()) req_origin = oit->second;
+        const std::string cors_hdrs = build_cors_headers(bind_loopback, req_origin);
+
         if (req.method == "OPTIONS") {
             std::string resp =
-                "HTTP/1.1 204 No Content\r\n"
-                "Access-Control-Allow-Origin: *\r\n"
-                "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-                "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+                "HTTP/1.1 204 No Content\r\n" +
+                cors_hdrs +
                 "Content-Length: 0\r\nConnection: close\r\n\r\n";
             send_str(cli, resp);
             nc_close_sock(cli);
@@ -577,7 +638,7 @@ inline int run_openai_http_server(NcEngine& eng,
                 << ",\"vram_experts\":" << pl.total_vram_experts
                 << ",\"total_experts\":" << pl.total_moe_experts
                 << ",\"requests_served\":" << req_counter << "}";
-            send_json_response(cli, 200, "OK", oss.str());
+            send_json_response(cli, 200, "OK", oss.str(), cors_hdrs);
             nc_close_sock(cli);
             continue;
         }
@@ -587,7 +648,7 @@ inline int run_openai_http_server(NcEngine& eng,
             oss << "{\"default_generation_settings\":{\"n_ctx\":" << opts.max_ctx
                 << "},\"total_slots\":1,\"arch\":\"nemochonk\",\"model_path\":\""
                 << json_escape(model_id) << "\"}";
-            send_json_response(cli, 200, "OK", oss.str());
+            send_json_response(cli, 200, "OK", oss.str(), cors_hdrs);
             nc_close_sock(cli);
             continue;
         }
@@ -596,13 +657,13 @@ inline int run_openai_http_server(NcEngine& eng,
             std::ostringstream oss;
             oss << "{\"object\":\"list\",\"data\":[{\"id\":\"" << json_escape(model_id)
                 << "\",\"object\":\"model\",\"created\":1700000000,\"owned_by\":\"strata-nemochonk\"}]}";
-            send_json_response(cli, 200, "OK", oss.str());
+            send_json_response(cli, 200, "OK", oss.str(), cors_hdrs);
             nc_close_sock(cli);
             continue;
         }
 
         if (req.method != "POST" || (req.path != "/v1/chat/completions" && req.path != "/chat/completions")) {
-            send_json_response(cli, 404, "Not Found", "{\"error\":{\"message\":\"Not found\",\"type\":\"not_found\"}}");
+            send_json_response(cli, 404, "Not Found", "{\"error\":{\"message\":\"Not found\",\"type\":\"not_found\"}}", cors_hdrs);
             nc_close_sock(cli);
             continue;
         }
@@ -610,14 +671,14 @@ inline int run_openai_http_server(NcEngine& eng,
         JVal jreq;
         JParser parser{req.body, 0};
         if (!parser.parse_value(jreq) || jreq.type != JVal::Obj) {
-            send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid JSON body\",\"type\":\"invalid_request_error\"}}");
+            send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid JSON body\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
             nc_close_sock(cli);
             continue;
         }
 
         const JVal* jmsgs = jreq.get("messages");
         if (!jmsgs || jmsgs->type != JVal::Arr || jmsgs->arr.empty()) {
-            send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Missing messages array\",\"type\":\"invalid_request_error\"}}");
+            send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Missing messages array\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
             nc_close_sock(cli);
             continue;
         }
@@ -666,8 +727,7 @@ inline int run_openai_http_server(NcEngine& eng,
 
         std::vector<int> prompt_ids = tok.encode_chat_v15_messages(msgs, reasoning_effort);
         if ((int)prompt_ids.size() >= opts.max_ctx) {
-            send_json_response(cli, 400, "Bad Request",
-                               "{\"error\":{\"message\":\"Prompt exceeds configured max_ctx\",\"type\":\"invalid_request_error\"}}");
+            send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Prompt exceeds configured max_ctx\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
             nc_close_sock(cli);
             continue;
         }
@@ -682,8 +742,7 @@ inline int run_openai_http_server(NcEngine& eng,
         std::string err;
         const int cache_n = eng.reuse_prefix(prompt_ids.data(), (int)prompt_ids.size(), err);
         if (cache_n < 0) {
-            send_json_response(cli, 500, "Internal Server Error",
-                               "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}");
+            send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
             nc_close_sock(cli);
             continue;
         }
@@ -706,24 +765,21 @@ inline int run_openai_http_server(NcEngine& eng,
         }
         if (split_pos > cache_n && split_pos < (int)prompt_ids.size()) {
             if (!eng.forward_tokens(prompt_ids.data() + cache_n, split_pos - cache_n, false, nullptr, nullptr, err)) {
-                send_json_response(cli, 500, "Internal Server Error",
-                                   "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}");
+                send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
                 nc_close_sock(cli);
                 continue;
             }
             eng.save_prefix_checkpoint();
             if (!eng.forward_tokens(prompt_ids.data() + split_pos, (int)prompt_ids.size() - split_pos,
                                     temp > 0.0f, temp > 0.0f ? &logits : nullptr, &next_id, err)) {
-                send_json_response(cli, 500, "Internal Server Error",
-                                   "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}");
+                send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
                 nc_close_sock(cli);
                 continue;
             }
         } else {
             if (!eng.forward_tokens(prompt_ids.data() + cache_n, delta_n, temp > 0.0f,
                                     temp > 0.0f ? &logits : nullptr, &next_id, err)) {
-                send_json_response(cli, 500, "Internal Server Error",
-                                   "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}");
+                send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
                 nc_close_sock(cli);
                 continue;
             }
@@ -740,8 +796,8 @@ inline int run_openai_http_server(NcEngine& eng,
                 "HTTP/1.1 200 OK\r\n"
                 "Content-Type: text/event-stream; charset=utf-8\r\n"
                 "Cache-Control: no-cache\r\n"
-                "X-Accel-Buffering: no\r\n"
-                "Access-Control-Allow-Origin: *\r\n"
+                "X-Accel-Buffering: no\r\n" +
+                cors_hdrs +
                 "Connection: close\r\n\r\n";
             client_alive = send_str(cli, sse_hdr);
             if (client_alive) {
@@ -757,9 +813,11 @@ inline int run_openai_http_server(NcEngine& eng,
         auto t_tg0 = std::chrono::steady_clock::now();
         bool in_think = false;
         std::string utf8_pending;
+        std::string stop_pending;
         std::string reasoning_acc, content_acc;
         int gen_cnt = 0;
         const char* finish_reason = "length";
+        bool hit_stop_seq = false;
 
         auto emit_piece = [&](const std::string& piece, bool is_reasoning) -> bool {
             if (piece.empty()) return true;
@@ -775,16 +833,62 @@ inline int run_openai_http_server(NcEngine& eng,
             return send_str(cli, ev.str());
         };
 
-        auto check_stop = [&]() -> bool {
-            if (stop_seqs.empty() || in_think) return false;
+        // Process visible content through stop_pending holdback so stop sequences NEVER leak to SSE.
+        // Returns true if generation should continue, false if a stop sequence matched or socket closed.
+        auto feed_visible_piece = [&](const std::string& piece) -> bool {
+            if (piece.empty()) return true;
+            if (stop_seqs.empty()) {
+                if (!emit_piece(piece, false)) { client_alive = false; return false; }
+                return true;
+            }
+            stop_pending += piece;
+            size_t earliest = std::string::npos;
             for (const auto& s : stop_seqs) {
-                if (content_acc.size() >= s.size() &&
-                    content_acc.compare(content_acc.size() - s.size(), s.size(), s) == 0) {
-                    content_acc.resize(content_acc.size() - s.size());
-                    return true;
+                if (s.empty()) continue;
+                size_t p = stop_pending.find(s);
+                if (p != std::string::npos && (earliest == std::string::npos || p < earliest)) {
+                    earliest = p;
                 }
             }
-            return false;
+            if (earliest != std::string::npos) {
+                if (earliest > 0) {
+                    if (!emit_piece(stop_pending.substr(0, earliest), false)) client_alive = false;
+                }
+                stop_pending.clear();
+                finish_reason = "stop";
+                hit_stop_seq = true;
+                return false;
+            }
+            size_t hold = 0;
+            for (const auto& s : stop_seqs) {
+                if (s.size() <= 1) continue;
+                const size_t max_k = std::min(stop_pending.size(), s.size() - 1);
+                for (size_t k = max_k; k > hold; --k) {
+                    if (stop_pending.compare(stop_pending.size() - k, k, s, 0, k) == 0) {
+                        hold = k;
+                        break;
+                    }
+                }
+            }
+            size_t emit_len = stop_pending.size() - hold;
+            // Never split a multi-byte UTF-8 sequence when holding back a suffix
+            while (emit_len > 0 && (((unsigned char)stop_pending[emit_len] & 0xC0u) == 0x80u)) {
+                --emit_len;
+            }
+            if (emit_len > 0) {
+                std::string safe_out = stop_pending.substr(0, emit_len);
+                stop_pending.erase(0, emit_len);
+                if (!emit_piece(safe_out, false)) { client_alive = false; return false; }
+            }
+            return true;
+        };
+
+        auto flush_stop_pending = [&]() -> bool {
+            if (stop_pending.empty()) return true;
+            std::string rem = std::move(stop_pending);
+            stop_pending.clear();
+            if (!emit_piece(rem, false)) { client_alive = false; return false; }
+            return true;
         };
 
         auto consume_token = [&](int tid) -> bool {
@@ -795,9 +899,11 @@ inline int run_openai_http_server(NcEngine& eng,
             ++gen_cnt;
             if (tid == TekkenTokenizer::ID_THINK) {
                 if (!utf8_pending.empty()) {
-                    if (!emit_piece(utf8_pending, in_think)) { client_alive = false; return false; }
+                    bool ok_p = in_think ? emit_piece(utf8_pending, true) : feed_visible_piece(utf8_pending);
                     utf8_pending.clear();
+                    if (!ok_p) { if (!hit_stop_seq) client_alive = false; return false; }
                 }
+                if (!in_think && !flush_stop_pending()) return false;
                 in_think = true;
                 return gen_cnt < max_tokens;
             }
@@ -812,11 +918,11 @@ inline int run_openai_http_server(NcEngine& eng,
             utf8_pending += tok.decode_token(tid, false);
             std::string ready = flush_complete_utf8(utf8_pending);
             if (!ready.empty()) {
-                if (!emit_piece(ready, in_think)) { client_alive = false; return false; }
-            }
-            if (check_stop()) {
-                finish_reason = "stop";
-                return false;
+                if (in_think) {
+                    if (!emit_piece(ready, true)) { client_alive = false; return false; }
+                } else {
+                    if (!feed_visible_piece(ready)) return false;
+                }
             }
             return gen_cnt < max_tokens;
         };
@@ -844,9 +950,15 @@ inline int run_openai_http_server(NcEngine& eng,
                 if (temp > 0.0f) next_id = sample_fn(logits, temp, top_p, min_p, top_k, rng);
             }
         }
-        if (client_alive && !utf8_pending.empty()) {
-            emit_piece(utf8_pending, in_think);
-            utf8_pending.clear();
+        if (client_alive && !hit_stop_seq) {
+            if (!utf8_pending.empty()) {
+                if (in_think) emit_piece(utf8_pending, true);
+                else feed_visible_piece(utf8_pending);
+                utf8_pending.clear();
+            }
+            if (client_alive && !hit_stop_seq) {
+                flush_stop_pending();
+            }
         }
 
         auto t_tg1 = std::chrono::steady_clock::now();
@@ -896,7 +1008,7 @@ inline int run_openai_http_server(NcEngine& eng,
                 body << ",\"reasoning_content\":\"" << json_escape(reasoning_acc) << "\"";
             }
             body << "},\"finish_reason\":\"" << finish_reason << "\"}]," << tail.str() << "}";
-            send_json_response(cli, 200, "OK", body.str());
+            send_json_response(cli, 200, "OK", body.str(), cors_hdrs);
         }
 
         std::fprintf(stderr,

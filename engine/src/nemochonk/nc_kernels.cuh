@@ -125,13 +125,15 @@ void nc_linear(cublasHandle_t handle,
                const __nv_bfloat16* A, const NcLinearWeight& W,
                __nv_bfloat16* C, int M,
                __nv_bfloat16* scratch, cudaStream_t stream,
-               const uint8_t* A_act_img = nullptr, uint8_t* act_scratch = nullptr);
+               const uint8_t* A_act_img = nullptr, uint8_t* act_scratch = nullptr,
+               size_t scratch_elems = 0);
 
 void nc_linear_f32(cublasHandle_t handle,
                    const __nv_bfloat16* A, const NcLinearWeight& W,
                    float* C, int M,
                    __nv_bfloat16* scratch, cudaStream_t stream,
-                   const uint8_t* A_act_img = nullptr, uint8_t* act_scratch = nullptr);
+                   const uint8_t* A_act_img = nullptr, uint8_t* act_scratch = nullptr,
+                   size_t scratch_elems = 0);
 
 // ---- K-Quant DP4A / Prefill Dequant / MoE K-Quant CUDA API (nc_kquant_kernels.cu) ----
 void nc_quant_bf16_to_act_img(const __nv_bfloat16* x, uint8_t* act_img,
@@ -147,13 +149,13 @@ void nc_kquant_linear(cublasHandle_t handle,
                       const __nv_bfloat16* A, const uint8_t* A_act_img,
                       const NcLinearWeight& W, __nv_bfloat16* C, int M,
                       __nv_bfloat16* deq_scratch, uint8_t* act_scratch,
-                      cudaStream_t stream);
+                      cudaStream_t stream, size_t scratch_elems = 0);
 
 void nc_kquant_linear_f32(cublasHandle_t handle,
                           const __nv_bfloat16* A, const uint8_t* A_act_img,
                           const NcLinearWeight& W, float* C, int M,
                           __nv_bfloat16* deq_scratch, uint8_t* act_scratch,
-                          cudaStream_t stream);
+                          cudaStream_t stream, size_t scratch_elems = 0);
 
 // ---- GDP (Gated Delta Product, num_householder=3, conv_k=4, mamba2 output gate) ----
 void nc_gdp_conv1d_silu(const __nv_bfloat16* in, __nv_bfloat16* out,
@@ -230,6 +232,13 @@ struct GpuExpertGroup {
     int32_t count;        // 1..8 tokens in this group
 };
 
+void nc_mxfp4_w1_act_grouped(
+    const __nv_bfloat16* latent_in,
+    const GpuExpertGroup* d_groups, int n_groups,
+    const int32_t* d_group_tok_ids,
+    __nv_bfloat16* inter_out,
+    int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream);
+
 void nc_mxfp4_experts_gpu_grouped(
     const __nv_bfloat16* latent_in,
     const GpuExpertGroup* d_groups, int n_groups,
@@ -290,6 +299,9 @@ void nc_peer_copy_and_signal(const float* src, float* dst_mapped, int n_floats,
                              int* d_blocks_finished, uint32_t* d_flag_dev, uint32_t val,
                              cudaStream_t stream);
 
-void nc_wait_flag_ge(const volatile uint32_t* d_flag_dev, uint32_t want_val, cudaStream_t stream);
+void nc_wait_flag_ge(const volatile uint32_t* d_flag_dev, uint32_t want_val, cudaStream_t stream,
+                     const volatile uint32_t* d_abort_dev = nullptr,
+                     uint64_t timeout_ns = 5000000000ULL,
+                     uint32_t* d_timed_out = nullptr);
 
 }  // namespace strata::nemochonk

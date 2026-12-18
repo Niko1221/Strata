@@ -81,17 +81,24 @@ set(_nc_core_srcs
   nc_engine.cu
 )
 if(_nc_is_x86)
-  list(APPEND _nc_core_srcs nc_cpu_mxfp4_avx2.cpp)
+  # Isolate AVX2+FMA+F16C strictly to runtime-dispatched x86 TUs (never compile baseline TUs or sk_codecs.cpp unconditionally with AVX2)
+  list(APPEND _nc_core_srcs
+    nc_cpu_mxfp4_avx2.cpp
+    nc_sk_dispatch.cpp
+    ${_engine_root}/src/quant/sk_codecs_base.cpp
+    ${_engine_root}/src/quant/x86/sk_codecs_avx2.cpp
+  )
+else()
+  list(APPEND _nc_core_srcs ${_engine_root}/src/quant/sk_codecs.cpp)
 endif()
-
-# Compile Strata native sk_codecs.cpp directly (matches engine/src/ling32/CMakeLists.txt; keeps check_isa_guard 0-violation clean!)
-list(APPEND _nc_core_srcs ${_engine_root}/src/quant/sk_codecs.cpp)
 
 add_library(nemochonk_core STATIC ${_nc_core_srcs})
 target_include_directories(nemochonk_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
   ${_engine_root}/include
   ${_engine_root}
+  PRIVATE
+  ${_engine_root}/src/quant
 )
 target_link_libraries(nemochonk_core PUBLIC
   CUDA::cudart
@@ -99,15 +106,18 @@ target_link_libraries(nemochonk_core PUBLIC
   Threads::Threads
 )
 
-# Per-TU SIMD flags (baseline ISA on nc_cpu_mxfp4.cpp for zero-SIGILL startup; AVX2+FMA isolated in nc_cpu_mxfp4_avx2.cpp)
+# Per-TU SIMD flags: baseline ISA on nc_cpu_mxfp4.cpp, nc_sk_dispatch.cpp, sk_codecs_base.cpp; AVX2+FMA+F16C isolated in AVX2 TUs only
 if(_nc_is_x86)
-  target_compile_definitions(nemochonk_core PRIVATE NC_HAVE_AVX2_TU=1)
+  target_compile_definitions(nemochonk_core PRIVATE NC_HAVE_AVX2_TU=1 STRATA_SK_X86_TIERS=1)
   if(MSVC)
     set_source_files_properties(nc_cpu_mxfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-    set_source_files_properties(${_engine_root}/src/quant/sk_codecs.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    set_source_files_properties(${_engine_root}/src/quant/x86/sk_codecs_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
   else()
     set_source_files_properties(nc_cpu_mxfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "-O3;-mavx2;-mfma;-mf16c")
-    set_source_files_properties(${_engine_root}/src/quant/sk_codecs.cpp PROPERTIES COMPILE_OPTIONS "-O3;-mavx2;-mfma;-mf16c")
+    set_source_files_properties(${_engine_root}/src/quant/sk_codecs_base.cpp PROPERTIES
+                                COMPILE_OPTIONS "-O3;-ffp-contract=off;-mno-avx;-mno-avx2;-mno-fma;-mno-f16c")
+    set_source_files_properties(${_engine_root}/src/quant/x86/sk_codecs_avx2.cpp PROPERTIES
+                                COMPILE_OPTIONS "-O3;-mavx2;-mfma;-mf16c;-ffp-contract=off")
   endif()
 endif()
 
@@ -148,4 +158,10 @@ if(_nc_target_cuda_archs)
 endif()
 if(MSVC)
   set_target_properties(nc_unit_test PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
+endif()
+if(_nc_standalone)
+  enable_testing()
+endif()
+if(_nc_standalone OR STRATA_BUILD_TESTS)
+  add_test(NAME nc_unit_test COMMAND nc_unit_test)
 endif()
