@@ -3,6 +3,7 @@
 #include "nc_engine.hpp"
 #include "nc_tekken.hpp"
 #include "nc_http_server.hpp"
+#include "nc_sampling.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -89,67 +90,7 @@ bool parse_csv_ints_strict(const std::string& s, std::vector<int>& out) {
 }
 
 int sample_logits(const std::vector<float>& logits, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
-    const int V = (int)logits.size();
-    if (temp <= 0.0f) {
-        int best = 0;
-        float bv = logits[0];
-        for (int i = 1; i < V; ++i) {
-            if (logits[(size_t)i] > bv) { bv = logits[(size_t)i]; best = i; }
-        }
-        return best;
-    }
-
-    float max_l = logits[0];
-    for (int i = 1; i < V; ++i) if (logits[(size_t)i] > max_l) max_l = logits[(size_t)i];
-    const float inv_t = 1.0f / temp;
-
-    // Pre-filter candidates using min_p in log-space for fast O(V) sampling over 262k vocab
-    float min_logit_cut = -1e30f;
-    if (min_p > 0.0f && min_p < 1.0f) {
-        min_logit_cut = max_l + temp * std::log(min_p);
-    }
-    std::vector<std::pair<float, int>> cands;
-    cands.reserve(4096);
-    for (int i = 0; i < V; ++i) {
-        float l = logits[(size_t)i];
-        if (l >= min_logit_cut) cands.push_back({l, i});
-    }
-    if (cands.empty()) {
-        int best = 0;
-        for (int i = 1; i < V; ++i) if (logits[(size_t)i] > logits[(size_t)best]) best = i;
-        return best;
-    }
-
-    std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-    if (top_k > 0 && (int)cands.size() > top_k) cands.resize((size_t)top_k);
-
-    double sum = 0.0;
-    std::vector<double> probs(cands.size());
-    for (size_t i = 0; i < cands.size(); ++i) {
-        probs[i] = std::exp((double)((cands[i].first - max_l) * inv_t));
-        sum += probs[i];
-    }
-    double inv_sum = 1.0 / sum;
-    for (auto& p : probs) p *= inv_sum;
-
-    size_t keep = probs.size();
-    if (top_p > 0.0f && top_p < 1.0f) {
-        double cum = 0.0;
-        for (size_t i = 0; i < probs.size(); ++i) {
-            cum += probs[i];
-            if (cum >= (double)top_p) { keep = i + 1; break; }
-        }
-    }
-    double kept_sum = 0.0;
-    for (size_t i = 0; i < keep; ++i) kept_sum += probs[i];
-    std::uniform_real_distribution<double> dist(0.0, kept_sum);
-    double r = dist(rng);
-    double acc = 0.0;
-    for (size_t i = 0; i < keep; ++i) {
-        acc += probs[i];
-        if (r <= acc) return cands[i].second;
-    }
-    return cands[keep - 1].second;
+    return nc_sample_logits(logits.data(), (int)logits.size(), NcSamplingParams{temp, top_p, min_p, top_k}, rng);
 }
 
 void print_usage() {
