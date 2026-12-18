@@ -122,6 +122,7 @@ __global__ void k_expert_w1(const ExpDesc* __restrict__ tab, const int* __restri
     const int p = pl ? pl[blockIdx.y] : blockIdx.y;
     const int t = p / K10;
     const ExpDesc d = tab[ids[p]];
+    if (d.base == nullptr) return;  // expert owned by another GPU (ncx_peer): the whole block skips
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (warp < COLS / 128) {  // latent chunk of 128 -> (optionally H-transformed) float in smem
         float v[4];
@@ -202,6 +203,7 @@ __global__ void k_expert_w2(const ExpDesc* __restrict__ tab, const int* __restri
     extern __shared__ __align__(16) float xs[];  // 4096 floats
     const int p = pl ? pl[blockIdx.y] : blockIdx.y;
     const ExpDesc d = tab[ids[p]];
+    if (d.base == nullptr) return;  // expert owned by another GPU (ncx_peer): the whole block skips
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     // a = clamped relu^2 of the w1 output, (optionally) H-transformed per 128 chunk, straight into smem
     for (int ch = warp; ch < COLS / 128; ch += 8) {
@@ -261,6 +263,7 @@ __global__ void k_expert_w1q(const ExpDesc* __restrict__ tab, const int* __restr
     const int p = pl ? pl[blockIdx.y] : blockIdx.y;
     const int t = p / K10;
     const ExpDesc d = tab[ids[p]];
+    if (d.base == nullptr) return;  // expert owned by another GPU (ncx_peer): the whole block skips
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (warp < COLS / 128) {
         float v[4];
@@ -316,6 +319,7 @@ __global__ void k_expert_w2q(const ExpDesc* __restrict__ tab, const int* __restr
     __shared__ float xsc[COLS / 64];
     const int p = pl ? pl[blockIdx.y] : blockIdx.y;
     const ExpDesc d = tab[ids[p]];
+    if (d.base == nullptr) return;  // expert owned by another GPU (ncx_peer): the whole block skips
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     for (int ch = warp; ch < COLS / 128; ch += 8) {
         const float4 hv = *reinterpret_cast<const float4*>(hbuf + (size_t)p * COLS + ch * 128 + lane * 4);
