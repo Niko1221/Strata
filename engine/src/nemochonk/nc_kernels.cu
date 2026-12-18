@@ -861,9 +861,11 @@ k_bf16_gemv_m(const __nv_bfloat16* __restrict__ A,
     const int K8 = K >> 3;
     const uint4* w_row = reinterpret_cast<const uint4*>(W + (int64_t)row * K);
 
-    float acc[M_CONST];
+    // nc-fastmtp: the SAME accumulation as k_bf16_gemv_m1 (two chains of four products per 8 values, summed at the end), so a row's
+    // result does not depend on how many rows share the launch: a verify window gives the bits a plain step gives.
+    float acc[M_CONST], accb[M_CONST];
     #pragma unroll
-    for (int m = 0; m < M_CONST; ++m) acc[m] = 0.0f;
+    for (int m = 0; m < M_CONST; ++m) { acc[m] = 0.0f; accb[m] = 0.0f; }
 
     for (int j = lane; j < K8; j += 32) {
         uint4 wv = nc_ld_cs_u4(w_row + j);
@@ -879,15 +881,13 @@ k_bf16_gemv_m(const __nv_bfloat16* __restrict__ A,
             float2 a1 = nc_bf162_to_f32x2_dev(av.y);
             float2 a2 = nc_bf162_to_f32x2_dev(av.z);
             float2 a3 = nc_bf162_to_f32x2_dev(av.w);
-            acc[m] = fmaf(w0.x, a0.x, fmaf(w0.y, a0.y,
-                     fmaf(w1.x, a1.x, fmaf(w1.y, a1.y,
-                     fmaf(w2.x, a2.x, fmaf(w2.y, a2.y,
-                     fmaf(w3.x, a3.x, fmaf(w3.y, a3.y, acc[m]))))))));
+            acc[m]  = fmaf(w0.x, a0.x, fmaf(w0.y, a0.y, fmaf(w1.x, a1.x, fmaf(w1.y, a1.y, acc[m]))));
+            accb[m] = fmaf(w2.x, a2.x, fmaf(w2.y, a2.y, fmaf(w3.x, a3.x, fmaf(w3.y, a3.y, accb[m]))));
         }
     }
     #pragma unroll
     for (int m = 0; m < M_CONST; ++m) {
-        float s = warp_reduce_sum(acc[m]);
+        float s = warp_reduce_sum(acc[m] + accb[m]);
         if (lane == 0) {
             if constexpr (std::is_same_v<OutT, __nv_bfloat16>)
                 C[(int64_t)m * N + row] = nc_f32_to_bf16_dev(s);
@@ -907,7 +907,9 @@ static void launch_bf16_gemv_small(const __nv_bfloat16* A, const __nv_bfloat16* 
         case 3: k_bf16_gemv_m<OutT, 3><<<blocks, 128, 0, stream>>>(A, W, C, N, K); break;
         case 4: k_bf16_gemv_m<OutT, 4><<<blocks, 128, 0, stream>>>(A, W, C, N, K); break;
         case 5: k_bf16_gemv_m<OutT, 5><<<blocks, 128, 0, stream>>>(A, W, C, N, K); break;
-        default: k_bf16_gemv_m<OutT, 6><<<blocks, 128, 0, stream>>>(A, W, C, N, K); break;
+        case 6: k_bf16_gemv_m<OutT, 6><<<blocks, 128, 0, stream>>>(A, W, C, N, K); break;
+        case 7: k_bf16_gemv_m<OutT, 7><<<blocks, 128, 0, stream>>>(A, W, C, N, K); break;
+        default: k_bf16_gemv_m<OutT, 8><<<blocks, 128, 0, stream>>>(A, W, C, N, K); break;
     }
 }
 
@@ -915,7 +917,7 @@ void nc_bf16_linear(cublasHandle_t handle,
                     const __nv_bfloat16* A, const __nv_bfloat16* W,
                     __nv_bfloat16* C, int M, int N, int K, cudaStream_t stream,
                     __nv_bfloat16* sm75_scratch) {
-    if (M <= 6 && (K & 7) == 0) {
+    if (M <= 8 && (K & 7) == 0) {  // nc-fastmtp: up to 8 rows (a verify window) stay on the row-invariant GEMV
         launch_bf16_gemv_small<__nv_bfloat16>(A, W, C, M, N, K, stream);
         return;
     }
@@ -980,7 +982,7 @@ void nc_bf16_linear_f32(cublasHandle_t handle,
                         const __nv_bfloat16* A, const __nv_bfloat16* W,
                         float* C, int M, int N, int K, cudaStream_t stream,
                         __nv_bfloat16* sm75_scratch) {
-    if (M <= 6 && (K & 7) == 0) {
+    if (M <= 8 && (K & 7) == 0) {  // nc-fastmtp: up to 8 rows (a verify window) stay on the row-invariant GEMV
         launch_bf16_gemv_small<float>(A, W, C, M, N, K, stream);
         return;
     }
@@ -2993,7 +2995,7 @@ void nc_mqa_attention(const __nv_bfloat16* q,
     const int K_tot = n_heads * head_dim;
 #if !defined(STRATA_USE_HIP)
     if (use_tc && kv_type == NcKvType::BF16 && head_dim == 256 && (n_heads & 15) == 0 &&
-        T > 6 && out_act_q8 == nullptr) {
+        T > 8 && out_act_q8 == nullptr) {
         if (sparse_idx != nullptr) {
             if (n_heads == 16) {
                 k_mqa_attn_tiled_tc<1, true><<<T, 32, 0, stream>>>(
@@ -3021,7 +3023,8 @@ void nc_mqa_attention(const __nv_bfloat16* q,
 #endif
     if (head_dim == 256 && (n_heads & 15) == 0) {
         int n_splits = 1;
-        if (T == 1 && max_kv >= 512) n_splits = 32;
+        if (T <= 8) n_splits = 32;  // nc-fastmtp: one split count for every row of a decode window, so a row gives the bits it gives alone (T == 1)
+        else if (T == 1 && max_kv >= 512) n_splits = 32;
         else if (T <= 4 && max_kv >= 256) n_splits = 16;
         else if (T <= 6 && max_kv >= 256) n_splits = 8;
         else if (T <= 16 && max_kv >= 512) n_splits = 4;
