@@ -489,53 +489,85 @@ void launch_xprep_act(const __nv_bfloat16* x, int M, int K, bool fwht, float cs,
     k_xprep_act<<<dim3(K / 128, M), 128, 0, st>>>(x, K, fwht ? 1 : 0, cs, xh);
 }
 
-template <int MT, int KT, typename OutT>
+// nc-fastmtp: RW weight rows per warp. A window's rows share every weight load AND every activation load across the RW rows, so the L1 traffic of
+// the activations (the cost of an extra window row: 64 B of x per row per 16 weights) drops RW times. Each (row, m) keeps the exact arithmetic of the
+// one-row kernel (same chunk order, same fmaf chain, same shuffle tree): the bits do not change.
+template <int MT, int KT, int RW, typename OutT>
 __global__ void k_gemv_q8(const int8_t* __restrict__ q, const float* __restrict__ sc, const float* __restrict__ xh, int M, int N,
                           int K_unused, OutT* __restrict__ y) {
     constexpr int K = KT;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int row = blockIdx.x * 8 + warp;
-    if (row >= N) return;
-    float acc[MT];
+    const int row0 = (blockIdx.x * 8 + warp) * RW;
+    if (row0 >= N) return;
+    float acc[RW][MT];
     #pragma unroll
-    for (int m = 0; m < MT; ++m) acc[m] = 0.f;
-    const int8_t* qr = q + (size_t)row * K;
-    const float* sr = sc + (size_t)row * (K >> 6);
+    for (int r = 0; r < RW; ++r) {
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) acc[r][m] = 0.f;
+    }
+    const int8_t* qr[RW];
+    const float* sr[RW];
+    #pragma unroll
+    for (int r = 0; r < RW; ++r) {
+        const int row = min(row0 + r, N - 1);  // rows past N read the last row and are not written
+        qr[r] = q + (size_t)row * K;
+        sr[r] = sc + (size_t)row * (K >> 6);
+    }
     #pragma unroll
     for (int c = 0; c < K; c += 512) {
         const int base = c + lane * 16;
-        const uint4 qq = __ldcs(reinterpret_cast<const uint4*>(qr + base));
-        const float e = sr[base >> 6];
-        const int8_t* qb = reinterpret_cast<const int8_t*>(&qq);
+        uint4 qq[RW];
+        float e[RW];
+        #pragma unroll
+        for (int r = 0; r < RW; ++r) {
+            qq[r] = __ldcs(reinterpret_cast<const uint4*>(qr[r] + base));
+            e[r] = sr[r][base >> 6];
+        }
         #pragma unroll
         for (int m = 0; m < MT; ++m) {
             if (m < M) {
                 const float4* xp = reinterpret_cast<const float4*>(xh + (size_t)m * K + base);
-                float s = 0.f;
+                float4 xv[4];
                 #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    const float4 xv = xp[i];
-                    s = fmaf((float)qb[4 * i + 0], xv.x, s);
-                    s = fmaf((float)qb[4 * i + 1], xv.y, s);
-                    s = fmaf((float)qb[4 * i + 2], xv.z, s);
-                    s = fmaf((float)qb[4 * i + 3], xv.w, s);
+                for (int i = 0; i < 4; ++i) xv[i] = xp[i];
+                #pragma unroll
+                for (int r = 0; r < RW; ++r) {
+                    const int8_t* qb = reinterpret_cast<const int8_t*>(&qq[r]);
+                    float s = 0.f;
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        s = fmaf((float)qb[4 * i + 0], xv[i].x, s);
+                        s = fmaf((float)qb[4 * i + 1], xv[i].y, s);
+                        s = fmaf((float)qb[4 * i + 2], xv[i].z, s);
+                        s = fmaf((float)qb[4 * i + 3], xv[i].w, s);
+                    }
+                    acc[r][m] = fmaf(e[r], s, acc[r][m]);
                 }
-                acc[m] = fmaf(e, s, acc[m]);
             }
         }
     }
     #pragma unroll
-    for (int m = 0; m < MT; ++m) {
-        float a = acc[m];
+    for (int r = 0; r < RW; ++r) {
         #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
-        if (lane == 0 && m < M) y[(size_t)m * N + row] = cvt_out<OutT>(a);
+        for (int m = 0; m < MT; ++m) {
+            float a = acc[r][m];
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+            if (lane == 0 && m < M && row0 + r < N) y[(size_t)m * N + row0 + r] = cvt_out<OutT>(a);
+        }
     }
 }
 template <typename OutT>
 static void gemv_dispatch(const int8_t* q, const float* sc, const float* xh, int M, int N, int K, OutT* y, cudaStream_t st) {
-    const dim3 grid((N + 7) / 8);
-#define NCX_GEMV_MT(MTV, KTV) k_gemv_q8<MTV, KTV, OutT><<<grid, 256, 0, st>>>(q, sc, xh, M, N, K, y)
+    static const int rw_env = std::getenv("NCX_GEMV_RW") ? std::atoi(std::getenv("NCX_GEMV_RW")) : 4;
+    const int RWV = (M >= 2 && rw_env >= 4) ? 4 : ((M >= 2 && rw_env >= 2) ? 2 : 1);
+    const dim3 grid((N + 8 * RWV - 1) / (8 * RWV));
+#define NCX_GEMV_MT(MTV, KTV)                                                                                \
+    do {                                                                                                     \
+        if (RWV == 4) k_gemv_q8<MTV, KTV, 4, OutT><<<grid, 256, 0, st>>>(q, sc, xh, M, N, K, y);           \
+        else if (RWV == 2) k_gemv_q8<MTV, KTV, 2, OutT><<<grid, 256, 0, st>>>(q, sc, xh, M, N, K, y);      \
+        else k_gemv_q8<MTV, KTV, 1, OutT><<<grid, 256, 0, st>>>(q, sc, xh, M, N, K, y);                    \
+    } while (0)
 #define NCX_GEMV_K(MTV)                                                                   \
     switch (K) {                                                                          \
         case 1536: NCX_GEMV_MT(MTV, 1536); break;                                         \
