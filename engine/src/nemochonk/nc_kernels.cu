@@ -4265,7 +4265,8 @@ __device__ __forceinline__ float nc_splitmix_u01(uint64_t seed, uint32_t idx) {
     z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
     z = z ^ (z >> 31);
     // Open interval (0, 1) so logf(-logf(u)) is always finite
-    return ((float)((z >> 40) & 0xFFFFFFu) + 0.5f) * (1.0f / 16777216.0f);
+    // 0xFFFFFF + 0.5 rounds to 2^24 in float, so the top draw would be exactly 1.0 and -logf(-logf(1)) = +inf: clamp below 1
+    return fminf(((float)((z >> 40) & 0xFFFFFFu) + 0.5f) * (1.0f / 16777216.0f), 0.99999994f);
 }
 
 __global__ void k_sample_gumbel_f32_p1(const float* __restrict__ logits, int V,
