@@ -1,5 +1,9 @@
 #pragma once
 
+// Windows maps this name to an ANSI or Unicode print API.
+#pragma push_macro("DeviceCapabilities")
+#undef DeviceCapabilities
+
 // Preserve the caller's Windows macros without exposing them to standard headers.
 #pragma push_macro("min")
 #pragma push_macro("max")
@@ -487,3 +491,5 @@ inline std::optional<Provider> make_cuda_provider(const CudaExecutionConfig& cfg
     return Provider(profile, policy, cfg.toolkit, cfg.routes, cfg.nv8211, cfg.wide, nt512, knobs.legacy_routes);
 }
 } // namespace strata::cuda_provider
+
+#pragma pop_macro("DeviceCapabilities")

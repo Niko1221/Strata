@@ -1,11 +1,25 @@
 // Emulate a Windows header included after the C++ standard library.
 #include <algorithm>
+#include <string_view>
+
+// Simulate Win32 aliases at the declaration and use sites. Each header must restore its caller's alias.
+#define PROVIDER_TEST_STRINGIFY_IMPL(x) #x
+#define PROVIDER_TEST_STRINGIFY(x) PROVIDER_TEST_STRINGIFY_IMPL(x)
+#define DeviceCapabilities DeviceCapabilitiesA
 #include "strata/execution/capabilities.hpp"
+static_assert(std::string_view{PROVIDER_TEST_STRINGIFY(DeviceCapabilities)} == "DeviceCapabilitiesA");
+#undef DeviceCapabilities
+
+#define DeviceCapabilities DeviceCapabilitiesW
 #ifndef min
 #define min(a, b) failed_macro_expansion
 #endif
 #include "../src/backends/cuda/provider.hpp"
 #undef min
+static_assert(std::string_view{PROVIDER_TEST_STRINGIFY(DeviceCapabilities)} == "DeviceCapabilitiesW");
+#undef DeviceCapabilities
+#undef PROVIDER_TEST_STRINGIFY
+#undef PROVIDER_TEST_STRINGIFY_IMPL
 
 #include "../src/backends/cuda/startup.hpp"
 #include "../src/backends/cuda/prepared_moe.hpp"
@@ -27,6 +41,7 @@ int main() {
     CHECK(strata::parse_emulated_cc("121") == 121);
     CHECK(strata::parse_emulated_cc("86") == 86);
     CHECK(strata::parse_emulated_cc("62") == 0);
+    static_assert(std::is_same_v<decltype(Profile::device), DeviceCapabilities>);
     static_assert(std::is_trivially_copyable_v<DeviceCapabilities>);
     static_assert(std::is_trivially_copyable_v<ProviderPolicy>);
     static_assert(std::is_trivially_copyable_v<MoEBlockDesc>);

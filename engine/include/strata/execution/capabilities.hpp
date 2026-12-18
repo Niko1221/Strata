@@ -1,5 +1,9 @@
 #pragma once
 
+// Windows maps this name to an ANSI or Unicode print API.
+#pragma push_macro("DeviceCapabilities")
+#undef DeviceCapabilities
+
 #include <cstddef>
 #include <cstdint>
 
@@ -49,3 +53,5 @@ private:
 };
 
 } // namespace strata::execution
+
+#pragma pop_macro("DeviceCapabilities")
