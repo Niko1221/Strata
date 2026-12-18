@@ -183,6 +183,7 @@ class AdoptAndModelFiles(unittest.TestCase):
         self.assertEqual(value(a, "--mtp-dir"), str(self.dir / F.DMTP5_FILE))
         self.assertEqual(value(a, "--mmproj"), str(self.dir / F.VISION_FILE))
         self.assertEqual(cfg[F.DMTP5_CONFIG_KEY], str(self.dir / F.DMTP5_FILE))
+        self.assertEqual((cfg[F.VISION_DEVICE_KEY], cfg[F.VISION_RAM_KEY]), ("gpu", 0.0))      # a 24 GB card
         self.assertEqual(cfg["tokenizer"], str(self.dir / "tokenizer"))
         self.assertEqual(cfg["backend"], "cuda")
 

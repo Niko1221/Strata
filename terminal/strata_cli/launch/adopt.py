@@ -323,6 +323,8 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
             cfg[nemochonk_family.DMTP5_CONFIG_KEY] = str(dm)
         if vis is not None:
             cfg[nemochonk_family.VISION_CONFIG_KEY] = str(vis)
+            cfg[nemochonk_family.VISION_DEVICE_KEY] = pl.get("vision_device") or "cpu"          # a card under 24 GB reads pictures on the processor (owner rule), 24 GB or more on the card
+            cfg[nemochonk_family.VISION_RAM_KEY] = pl.get("vision_ram_gib", 0.0)
         if backend:
             cfg["backend"] = backend
         return cfg, []
