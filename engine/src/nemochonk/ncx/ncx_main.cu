@@ -18,6 +18,10 @@
 #include "ncx_peer.hpp"
 #include "ncx_vision.hpp"
 
+#ifndef NCX_VERSION
+#define NCX_VERSION "0.2.35-ncx"
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -1315,6 +1319,18 @@ std::vector<int> parse_ids(const std::string& s) {
     return v;
 }
 
+// --info FILE [--kv]: what the pack is (section sizes, experts); --kv adds the manifest JSON (Section 0)
+int cmd_info(const std::string& model, bool kv) {
+    ncx::Pack p;
+    std::string err;
+    if (model.empty() || !p.open(model, err)) { std::fprintf(stderr, "info: %s\n", err.empty() ? "no pack given (--info FILE)" : err.c_str()); return 1; }
+    std::printf("file:        %s\nformat:      NemoChonk .strata v3.1 (profile %u)\nsize:        %.2f GiB\n", model.c_str(), (unsigned)p.profile, p.size / 1073741824.0);
+    for (int s = 0; s < 6; ++s) std::printf("section %d:   %.3f GiB\n", s, p.sec_len[s] / 1073741824.0);
+    std::printf("tensors:     %zu\nmoe layers:  %zu\nexperts:     %d per layer (%zu slabs)\n", p.tensors.size(), p.moe_ids.size(), p.n_experts, p.experts.size());
+    if (kv) std::printf("%s\n", p.manifest_text.c_str());
+    return 0;
+}
+
 int cmd_s5check(const std::string& model) {
     ncx::Pack pk;
     std::string err;
@@ -1380,16 +1396,34 @@ int main(int argc, char** argv) {
     int cpu_experts_arg = -1, prefix_cache_arg = 1, max_ckpts_arg = 12;
     std::string predict_arg;
     bool no_mtp_arg = false, no_look_arg = false, no_pred_arg = false;
-    std::string cmd = argv[1], model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file;
+    // strata-nemochonk compatible entry points: --version, --info FILE [--kv], --serve (flags in any order)
+    if (std::string(argv[1]) == "--version" || std::string(argv[1]) == "-v") {
+        std::printf("strata-nemochonk %s (ncx runtime, NemoChonk .strata v3.1, CUDA)\n", NCX_VERSION);
+        return 0;
+    }
+    int arg_start = 2;
+    std::string cmd = argv[1];
+    if (cmd.rfind("--", 0) == 0) {
+        arg_start = 1;
+        cmd = "";
+        for (int i = 1; i < argc; ++i) {
+            if (std::string(argv[i]) == "--serve") cmd = "serve";
+            else if (std::string(argv[i]) == "--info" && cmd.empty()) cmd = "info";
+        }
+        if (cmd.empty()) { std::fprintf(stderr, "ncx: no command (use serve / --serve, --info FILE, --version)\n"); return 1; }
+    }
+    std::string model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file;
+    bool info_kv = false;
     bool vision_gpu = false;
     int gen = 0, max_prompts = 1 << 30, ctx = 8192, tmax = -1, first = 0;
     double vram_cap = 0, ram_gib_arg = -1, plan_total = 0, vram_cap1 = 0, peer_share0_arg = -1;
     int peer_dev_arg = -1;
     bool peer_staged_arg = false;
-    for (int i = 2; i < argc; ++i) {
+    for (int i = arg_start; i < argc; ++i) {
         std::string a = argv[i];
         auto nx = [&]() { return std::string(i + 1 < argc ? argv[++i] : ""); };
-        if (a == "--model") model = nx();
+        if (a == "--model" || a == "--info") model = nx();
+        else if (a == "--kv") info_kv = true;
         else if (a == "--ids") ids_s = nx();
         else if (a == "--gen") gen = std::atoi(nx().c_str());
         else if (a == "--prompts") prompts = nx();
@@ -1432,6 +1466,7 @@ int main(int argc, char** argv) {
         if (cudaSetDevice(0) == cudaSuccess && ncx::detect_arch(0, ai0)) { ncx::ArchConfig ac0 = ncx::arch_table(ai0.cls); ncx::arch_apply_env(ac0); tmax = ac0.default_tmax; }
     }
     if (cmd == "s5check") return cmd_s5check(model);
+    if (cmd == "info") return cmd_info(model, info_kv);
     if (cmd == "plan") {
         Engine pe;
         std::string err;
