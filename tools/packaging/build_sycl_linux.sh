@@ -2,7 +2,7 @@
 # Build the Linux Intel Arc (SYCL) engine package for the release feed.
 #
 #   tools/packaging/build_sycl_linux.sh                       # the release package: GPU code JIT-compiled from SPIR-V (A-series and B-series)
-#   AOT=bmg-g21,bmg-g31 tools/packaging/build_sycl_linux.sh   # a Battlemage-only build of your own, GPU code built ahead of time (not a release package)
+#   AOT=bmg-g21,bmg-g31 MIN_RUNTIME=0.1.78 tools/packaging/build_sycl_linux.sh  # a Battlemage-only build of your own (not a release package)
 #   SHAPE=q4_lite tools/packaging/build_sycl_linux.sh         # the engine of a model shape, its own component (tools/packaging/shape_build.sh)
 #
 # Run it on a Linux x86_64 box with Intel oneAPI DPC++ (icx / icpx 2026.1 or newer, oneMKL) installed under $ONEAPI (default
@@ -22,6 +22,13 @@ case "$aot" in
   ""|bmg-*|bmg-*,bmg-*) ;;
   *) echo "build_sycl_linux.sh: AOT is empty (the release package) or a Battlemage device list such as bmg-g21,bmg-g31" >&2; exit 2 ;;
 esac
+min_runtime=${MIN_RUNTIME:-}
+if [ -n "$aot" ] && [ -z "$min_runtime" ]; then
+  case ",$aot," in
+    *,spir64,*) ;;
+    *) echo "build_sycl_linux.sh: AOT=$aot has no SPIR-V fallback: set MIN_RUNTIME to a Control version with the Intel card check (0.1.78 or newer)" >&2; exit 2 ;;
+  esac
+fi
 oneapi=${ONEAPI:-/opt/intel/oneapi}
 out=${OUT:-$repo/out-engine-sycl}
 build=${BUILD:-$repo/engine/build-sycl}
@@ -45,23 +52,40 @@ cmake -S engine/sycl -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_C
     -DSTRATA_SYCL_PARITY=OFF -DSTRATA_SYCL_IQ_DECODE_FAST=${IQ_DECODE_FAST:-ON} ${aot:+"-DSTRATA_SYCL_AOT=$aot"} "-DCMAKE_EXE_LINKER_FLAGS=-Wl,--build-id=sha1" ${STRATA_CMAKE_EXTRA:-} $shape_cmake $sym_cmake   # STRATA_CMAKE_EXTRA: e.g. -DSTRATA_GEOMETRY_FILE=/abs/path/geometry.hpp
 cmake --build "$build" --target strata -j "$jobs"
 
+# SHAPE=q4_lite: the CPU picture reader (tools/packaging/vision_cpu.py; Strata's own reader, portable, no GPU runtime) goes in the package, so the main `strata` route of a Qwen4 tier reads pictures on
+# Intel Arc and package_engine.py declares the capability word `strata_vision`.  READER=0 leaves it out (the 0.1.79 / 0.1.80 shape).  The Flash-Next package (no SHAPE) is unchanged.
+reader=""
+if [ "${SHAPE:-}" = q4_lite ] && [ "${READER:-1}" != 0 ]; then
+  "$py" tools/packaging/vision_cpu.py --build-dir "$build-vision" --jobs "$jobs" ${sym_cmake:+--symbols}
+  reader="$build-vision/bin/strata-vision"
+  [ -x "$reader" ] || { echo "build_sycl_linux.sh: the picture reader was not built ($reader)" >&2; exit 1; }
+fi
+
 ver=$(sed -n 's/^[[:space:]]*project([^)]*VERSION[[:space:]]*\([0-9][0-9.]*\).*/\1/p' engine/CMakeLists.txt | head -1)
 commit=${COMMIT:-$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)}   # a git archive has no .git: pass COMMIT=
 stage=$(mktemp -d "${TMPDIR:-/tmp}/strata-sycl-stage.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 cp "$build/strata" "$stage/"
+[ -z "$reader" ] || cp "$reader" "$stage/"
 code=${aot:+AOT $aot}; code=${code:-JIT from SPIR-V}
-echo "{\"version\": \"$ver\", \"source\": \"tools/packaging/build_sycl_linux.sh\", \"sycl\": \"oneAPI DPC++ $iccver ($code)\", \"portable\": false}" > "$stage/BUILD.json"
+# a wide-window build (-DSTRATA_WINDOW_MAX_T=128 in STRATA_CMAKE_EXTRA) says so: the Control turns batched KQP on only for a package with "verify_max_t"
+wmax=$(printf '%s\n' ${STRATA_CMAKE_EXTRA:-} | sed -n 's/^-DSTRATA_WINDOW_MAX_T\(:STRING\)\{0,1\}=\([0-9][0-9]*\)$/\2/p' | tail -1)
+window_json=""
+[ -z "$wmax" ] || window_json=", \"verify_max_t\": $wmax"
+# the KQP fixes the source carries (tools/packaging/kqp_fix.py, found in the code): the Control's KQP default needs "kqp_fix" too
+fix=$("$py" tools/packaging/kqp_fix.py sycl --repo "$repo") || { echo "build_sycl_linux.sh: kqp_fix.py failed" >&2; exit 1; }
+[ -z "$fix" ] || window_json="$window_json, \"kqp_fix\": $fix"
+echo "{\"version\": \"$ver\", \"source\": \"tools/packaging/build_sycl_linux.sh\", \"sycl\": \"oneAPI DPC++ $iccver ($code)\", \"portable\": false$window_json}" > "$stage/BUILD.json"
 # libsycl and the MKL SYCL libraries come through ldd; the Unified Runtime adapters (level zero, opencl) are dlopen'd, so they are named
 "$py" tools/packaging/collect_libs.py --binary "$build/strata" --search "$oneapi/compiler/latest/lib" --search "$oneapi/mkl/latest/lib" \
     --also 'libur_adapter_level_zero*.so*' --also 'libur_adapter_opencl*.so*' --bundle-system 'libz.so.1' --out "$stage"
 pkg_sym="$(if [ -n "${SHAPE:-}" ]; then echo "strata-$(echo "$SHAPE" | tr _ -)"; else echo strata-engine; fi)-$ver-linux-x86_64-sycl"
-symbols_keep elf "$repo" "$pkg_sym" "$stage/strata"   # strip BEFORE patchelf so objcopy never leaves .dynstr outside PT_LOAD (#7663)
+symbols_keep elf "$repo" "$pkg_sym" "$stage/strata" ${reader:+"$stage/strata-vision"}   # strip BEFORE patchelf so objcopy never leaves .dynstr outside PT_LOAD (#7663)
 # RUNPATH $ORIGIN on the engine and on every bundled library (the same way tools/packaging/build_hip_linux.sh does it)
-for f in "$stage/strata" "$stage"/*.so "$stage"/*.so.*; do
+for f in "$stage/strata" "$stage/strata-vision" "$stage"/*.so "$stage"/*.so.*; do
   [ -f "$f" ] && [ ! -L "$f" ] && patchelf --set-rpath '$ORIGIN' "$f"
 done
-for f in "$stage/strata" "$stage"/*.so "$stage"/*.so.*; do
+for f in "$stage/strata" "$stage/strata-vision" "$stage"/*.so "$stage"/*.so.*; do
   [ -f "$f" ] && [ ! -L "$f" ] && { readelf -d "$f" | grep -q 'RUNPATH.*\[\$ORIGIN\]' || { echo "build_sycl_linux.sh: $(basename "$f") has no RUNPATH \$ORIGIN" >&2; exit 1; }; }
 done
 if [ -n "${SYMBOLS_DIR:-}" ] && [ -f "$SYMBOLS_DIR/$pkg_sym/symbols.json" ]; then
@@ -70,11 +94,14 @@ fi
 shape_check "$stage/strata"
 if [ -n "$aot" ]; then arch_args=$(echo "$aot" | tr ',' '\n' | sed 's/^/--arch /' | tr '\n' ' '); else arch_args="--arch intel-arc"; fi
 mkdir -p "$out"
+set --
+[ -z "$min_runtime" ] || set -- --min-runtime "$min_runtime"
 # shellcheck disable=SC2086
 "$py" tools/packaging/package_engine.py --src "$stage" --backend sycl --version "$ver" --out "$out" $arch_args \
-    --platform linux-x86_64 --build-id "${commit}-oneapi${iccver}" --include SYSTEM-LIBS.txt --include 'licenses/*' $shape_pkg
+    --platform linux-x86_64 --build-id "${commit}-oneapi${iccver}" --include SYSTEM-LIBS.txt --include 'licenses/*' $shape_pkg "$@"
 for d in "$out"/*/; do
   "$py" tools/packaging/package_engine.py --verify "$d"; "$py" tools/packaging/binary_deps.py "$d"
   env -i "$d/strata" --version > /dev/null || { echo "build_sycl_linux.sh: env -i $d/strata --version does not run" >&2; exit 1; }
+  [ ! -f "$d/strata-vision" ] || env -i "$d/strata-vision" --version > /dev/null || { echo "build_sycl_linux.sh: env -i $d/strata-vision --version does not run" >&2; exit 1; }
 done
 echo "built: $out"

@@ -159,7 +159,7 @@ class StopR3(unittest.TestCase):
         probe = socket.socket()
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
-        probe.listen(1)
+        probe.listen(64)                                          # a roomy backlog: Windows answers a connect to a full one with a refusal after 2 s, as it does to a closed port
         threading.Timer(1.0, probe.close).start()                 # the engine under the server lets go of its port a second later
         out = self.host(1, port)._stop_child()
         self.assertTrue(out["ok"], out)
@@ -169,7 +169,7 @@ class StopR3(unittest.TestCase):
     def test_exit_code_one_with_the_port_still_held_is_still_a_failed_stop(self):
         held = socket.socket()
         held.bind(("127.0.0.1", 0))
-        held.listen(1)
+        held.listen(64)                                           # (never accepted, but the kernel completes the connects: something holds the port)
         self.addCleanup(held.close)
         with mock.patch.object(runtime, "STOP_SETTLE", 0.5):
             out = self.host(1, held.getsockname()[1])._stop_child()

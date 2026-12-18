@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { readGpuTelemetry } from '../server/device-probes.mjs';
 import { luidName, parseDxAdapters, windowsOtherGpus, parseGpuCounterLine, createWindowsGpuReader } from '../server/windows-gpu.mjs';
 
 const dxRaw = JSON.stringify([
@@ -85,4 +86,39 @@ test('the PowerShell script that asks D3DKMT is single-quote safe and uses adapt
   assert.ok(script.includes('Add-Type -TypeDefinition'), 'compiled once, before the loop');
   assert.ok(script.indexOf('Add-Type') < script.indexOf('while($true)'));
   assert.match(script, /try\{Add-Type[^]*\}catch\{\}/, 'a failed compile must not stop load and memory');
+});
+
+function matchedWindowsCards(rows, entries) {
+  const dx = parseDxAdapters(JSON.stringify(entries.map(([Description, Luid, gb]) => ({
+    Description, Luid: String(Luid), Dedicated: String(gb * 1024 ** 3), VendorId: '4098', Software: '0',
+  }))));
+  return windowsOtherGpus(rows.map((Name, i) => ({ Name, PNPDeviceID: `PCI-${i}` })), dx);
+}
+
+test('Windows Monitor uses live duplicate adapters while retaining static card sizes', async () => {
+  const r9700 = 'AMD Radeon AI PRO R9700', r9070 = 'AMD Radeon RX 9070 XT', igpu = 'AMD Radeon(TM) Graphics';
+  const cards = matchedWindowsCards([r9700, r9070, igpu], [
+    [igpu, 238158, 2], [r9070, 0, 16], [r9700, 0, 32],
+    [igpu, 142964, 2], [r9070, 165562, 16], [r9700, 154076, 0],
+  ]);
+  assert.deepEqual(cards.map(c => c.vramGb), [32, 16, 2]);
+  assert.deepEqual(cards.map(c => c.luid), [154076, 165562, 238158].map(luidName));
+  const counters = new Map([
+    [154076, 89, 31, 490], [165562, 25, 15, 455], [142964, 3, 1, 390],
+  ].map(([id, busy, gb, temp]) => [luidName(id), parseGpuCounterLine(`G ${luidName(id)} ${busy} ${gb * 1024 ** 3} ${temp}`)]));
+  const windowsRead = luid => counters.get(luid) ?? null;
+  const quiet = await readGpuTelemetry(cards, { windowsRead: () => { throw new Error('polling disabled'); }, windowsPoll: false });
+  assert.ok(quiet.every(row => row.utilizationPct === null));
+  const before = await readGpuTelemetry(cards, { windowsRead: () => null });
+  assert.ok(before.every(row => row.utilizationPct === null));
+  const readings = await readGpuTelemetry(cards, { windowsRead });
+  assert.deepEqual(readings.map(row => [row.utilizationPct, row.memoryUsedGb, row.temperatureC]), [[89, 31, 49], [25, 15, 46], [3, 1, 39]]);
+});
+
+test('Windows Monitor does not reuse a same-name card’s primary or an already recorded alternate', async () => {
+  const name = 'AMD Radeon RX 9070 XT';
+  const cards = matchedWindowsCards([name, name, name], [[name, 11, 16], [name, 22, 16], [name, 33, 16], [name, 44, 16]]);
+  const counters = new Map([[luidName(22), { utilizationPct: 22, memoryUsedGb: 1 }], [luidName(44), { utilizationPct: 44, memoryUsedGb: 2 }]]);
+  const readings = await readGpuTelemetry(cards, { windowsRead: luid => counters.get(luid) ?? null });
+  assert.deepEqual(readings.map(row => row.utilizationPct), [44, 22, null]);
 });

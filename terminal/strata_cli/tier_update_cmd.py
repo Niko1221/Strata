@@ -5,7 +5,7 @@
       {"event": "progress", "step", "done", "total"} for the download, {"event": "line", "text"} for the rest, then one {"event": "result", "updated", "needed", "failed", "route_changed", "note"}
   strata models update qwen4-35b-a3b-compact          the model by name (its installed run config is found)
 
-The v2 file is a valid install: nothing runs this on its own, only the person's Update (the app) or this command.  A failed update is not an error here: the result says updated false and why, and the model keeps running as before.
+The v2 file is a valid install: nothing runs this on its own, only the person's Update (the app) or this command.  A failed update is not an error here: the result says updated false and why, and nothing was changed.
 """
 from __future__ import annotations
 
@@ -16,6 +16,8 @@ import sys
 from pathlib import Path
 
 STEP = "Updating to the v3 file…"
+ENGINE_STEP = "Updating the Qwen4 engine, then downloading v3…"          # the engine step of the same click (W1-13); the line setup.py prints for it starts "Updating the Qwen4 engine"
+ENGINE_LINE = "Updating the Qwen4 engine"
 RESULT_PREFIX = "UPDATE-RESULT "
 
 
@@ -65,6 +67,8 @@ def check(cfg_path: Path) -> dict | None:
         build = qwen4_family.build_of_config(cfg)
         if folder is not None and build in qwen4_family.BUILDS and qwen4_update.recover(folder, build):
             info = qwen4_update.update_for_config(cfg)
+        if info is not None:                                 # W1-13: the engine step of the same click (None: the engine here is good enough), read from the manifests and the kept feed, no network
+            info = {**info, "engine": qwen4_update.engine_plan(cfg)}
     except Exception:                                        # noqa: BLE001
         return None
     return info
@@ -82,6 +86,7 @@ def run_update(cfg_path: Path, on_event=None, proc_holder: list | None = None) -
     emit = on_event or (lambda _e: None)
     result: dict = {}
     note = ""
+    step = STEP
     try:
         proc = subprocess.Popen([sys.executable, str(root / "setup.py"), "--update-tier", str(cfg_path)], cwd=str(root), env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
@@ -97,16 +102,20 @@ def run_update(cfg_path: Path, on_event=None, proc_holder: list | None = None) -
                 except ValueError:
                     pass
                 continue
+            if ENGINE_LINE in line:
+                step = ENGINE_STEP
+            elif "Downloading the new file" in line:
+                step = STEP
             got = _figures(line)
-            emit({"event": "progress", "step": STEP, "done": got[0], "total": got[1]} if got else {"event": "line", "text": line.strip()})
+            emit({"event": "progress", "step": step, "done": got[0], "total": got[1]} if got else {"event": "line", "text": line.strip()})
             if line.lstrip().startswith("[!]"):
                 note = line.lstrip()[3:].strip()
         proc.wait()
     except OSError as e:
-        return {"needed": True, "updated": False, "failed": True, "rebuilt": False, "route_changed": False, "note": f"The update could not be started ({e.strerror or e}). The model keeps running as it is."}
+        return {"needed": True, "updated": False, "failed": True, "rebuilt": False, "route_changed": False, "note": f"The update could not be started ({e.strerror or e}). Nothing was changed."}
     if not result:
         result = {"needed": True, "updated": False, "failed": True, "rebuilt": False, "route_changed": False,
-                  "note": note or "The update did not finish. The model keeps running as it is."}
+                  "note": note or "The update did not finish. Nothing was changed."}
     return result
 
 
@@ -127,7 +136,8 @@ def run(a) -> int:
     if a.check:
         emit({"ok": True, "update": info})
         if not machine:
-            print("update available: " + f"{info['name']} v2 -> v3 ({info['new_bytes'] / 1e9:.1f} GB)" if info else "nothing to update")
+            eng = (info or {}).get("engine")
+            print("update available: " + f"{info['name']} v2 -> v3 ({info['new_bytes'] / 1e9:.1f} GB" + (f", after the Qwen4 engine {eng.get('to') or 'update'}" + (f" ({eng['bytes'] / 1e9:.1f} GB)" if eng.get("bytes") else "") if eng else "") + ")" if info else "nothing to update")
         return 0
     if info is None:
         emit({"ok": True, "event": "result", "updated": False, "needed": False, "failed": False, "note": ""})
@@ -141,7 +151,7 @@ def run(a) -> int:
             print(ev["text"])
 
     res = run_update(cfg_path, on_event)
-    emit({"ok": True, "event": "result", **{k: res.get(k) for k in ("updated", "needed", "failed", "rebuilt", "route_changed", "note")}})
+    emit({"ok": True, "event": "result", **{k: res.get(k) for k in ("updated", "needed", "failed", "rebuilt", "route_changed", "note", "engine_failed")}})
     if not machine:
-        print("Updated to the v3 file." if res.get("updated") else (res.get("note") or "The update did not finish: the model keeps running as before."))
+        print("Updated to the v3 file." if res.get("updated") else (res.get("note") or "The update did not finish: nothing was changed."))
     return 0

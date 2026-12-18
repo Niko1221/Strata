@@ -129,12 +129,12 @@ class SelectionOnLinux(unittest.TestCase):
         self.assertEqual(feedmod.engine_fit_reasons(both, hw(["bmg-g21"])), [])
 
     def test_the_build_script_makes_min_runtime_explicit_for_a_pure_aot_build(self):
-        text = (Path(__file__).resolve().parents[2] / "tools" / "packaging" / "build_sycl_port_linux.sh").read_text(encoding="utf-8")
-        self.assertIn("--min-runtime $MIN_RUNTIME", text)
+        text = (Path(__file__).resolve().parents[2] / "tools" / "packaging" / "build_sycl_linux.sh").read_text(encoding="utf-8")
+        self.assertIn('set -- --min-runtime "$min_runtime"', text)
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux packaging script")
     def test_pure_aot_requires_min_runtime_before_checking_build_tools(self):
-        script = Path(__file__).resolve().parents[2] / "tools" / "packaging" / "build_sycl_port_linux.sh"
+        script = Path(__file__).resolve().parents[2] / "tools" / "packaging" / "build_sycl_linux.sh"
         shell, dirname = shutil.which("sh"), shutil.which("dirname")
         self.assertIsNotNone(shell)
         self.assertIsNotNone(dirname)
@@ -201,6 +201,8 @@ class TheToolingWritesMinRuntime(unittest.TestCase):
         import json
         import feed_tool
         from tests.terminal import update_fixture as fx
+        if sys.platform == "darwin":
+            fx.cuda_pc(self)             # this package is a Linux PC's: on a Mac the fixture's stand-in library is the Metal one, which has no licence notice rule (the packager refuses it)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             key = fx.make_key()

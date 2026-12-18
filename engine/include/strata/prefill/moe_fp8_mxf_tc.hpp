@@ -27,7 +27,13 @@ bool wanted(int gu_type, int d_type);
 /// Quantize x [rows][cols] FP32 (cols a multiple of 64) into `xa` (80 bytes per 64 values: 64 E4M3 + 2 UE8M0 + pad).
 void quantize_act(const float* x, int64_t rows, int64_t cols, void* xa, void* stream);
 
-/// Run gate+up (+ fused SwiGLU + MXFP8 H quantize into `ha`) and down (into `dm` [n][kMoeEmbd] FP32) for [b.e0, b.e1).
+/// Request FP16 down-projection output in `dm` for the next `experts()` call (STRATA_PF_DM16).
+void want_dm_f16(bool on);
+
+/// True when the last `experts()` call on this host thread wrote FP16 rows into `dm`.
+bool dm_f16_used();
+
+/// Run gate+up (+ fused SwiGLU + MXFP8 H quantize into `ha`) and down (into `dm` [n][kMoeEmbd] FP32 or FP16) for [b.e0, b.e1).
 void experts(const strata::prefill::fused::Batch& b, const strata::prefill::fused::NativeGeom& g, int n_expert,
              int64_t n, const void* scratch, const void* xa, const int32_t* src, void* ha, float* dm, void* stream);
 
