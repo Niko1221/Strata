@@ -22,5 +22,6 @@ def _no_card_unless_a_test_names_one(request):
     if request.module.__name__.rsplit(".", 1)[-1].startswith("test_drafting"):
         yield                                    # these name their card themselves (setUpModule / per test)
         return
-    with mock.patch.object(drafting, "detect_hardware", return_value=("cpu", [])):
+    from strata_control import qwen4_family
+    with mock.patch.object(drafting, "detect_hardware", return_value=("cpu", [])),             mock.patch.object(qwen4_family, "route_vram_gib", return_value=None):          # the Qwen4 route default reads this PC's card: a test that is about the route names the card (vram_gib=, or its own patch)
         yield

@@ -36,18 +36,26 @@ gguf.GGUFWriter.ggml_pad = staticmethod(lambda x, n: ((int(x) + n - 1) // n) * n
 
 f = open(A.strata, "rb")
 mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+DAMAGED = "the picture file {} is damaged or was not downloaded completely ({}): delete it and its .done mark and run setup again, it is downloaded again"
 if mm[:8] != b"STRATA\x00\x01":
     sys.exit("not a .strata file")
 sec = {}
 for i in range(6):
     fo, bl, _sha, sid, _fl, _rs = struct.unpack_from("<QQ32sIIQ", mm, 0x20 + i * 64)
     sec[sid] = (fo, bl)
-if A.manifest:
-    man = json.load(open(A.manifest))
-else:
-    import zstandard
-    fo, bl = sec[0]
-    man = json.loads(zstandard.ZstdDecompressor().decompressobj().decompress(mm[fo:fo + bl]))
+    if fo + bl > len(mm):         # a header that points past the end of the file: the file was cut short
+        sys.exit(DAMAGED.format(os.path.basename(A.strata), f"it is {len(mm):,} bytes, its header names {fo + bl:,}"))
+try:
+    if A.manifest:
+        man = json.load(open(A.manifest))
+    else:
+        import zstandard
+        fo, bl = sec[0]
+        man = json.loads(zstandard.ZstdDecompressor().decompressobj().decompress(mm[fo:fo + bl]))
+except ImportError:
+    raise
+except Exception as e:     # a ValueError (json.JSONDecodeError), zstandard.ZstdError, a short slice: the table of a damaged file
+    sys.exit(DAMAGED.format(os.path.basename(A.strata), f"its table cannot be read: {type(e).__name__}"))
 vc = man["vision_config"]
 if man.get("shard_role") != "vision_encoder" or int(vc["depth"]) != 27:
     sys.exit("not the Qwen4 vision tower")
@@ -70,7 +78,8 @@ W, H = int(vc["hidden_size"]), int(vc["num_heads"])
 FF, OUT, PATCH, MERGE = int(vc["intermediate_size"]), int(vc["out_hidden_size"]), int(vc["patch_size"]), int(vc["spatial_merge_size"])
 IMG = int(round(np.sqrt(int(vc["num_position_embeddings"])))) * PATCH
 V = gguf.GGUFValueType
-w = gguf.GGUFWriter(A.out, arch="clip")
+TMP_OUT = A.out + ".part"
+w = gguf.GGUFWriter(TMP_OUT, arch="clip")
 ents = [
     ("general.type", "mmproj", V.STRING, None),
     ("general.sampling.top_k", 20, V.INT32, None),
@@ -135,10 +144,32 @@ for a, b in (("linear_fc1", "mm.0"), ("linear_fc2", "mm.2")):
     put_bf16(b + ".weight", raw_bf16(V0 + "merger." + a + ".weight"))
     put_f32(b + ".bias", f32(V0 + "merger." + a + ".bias"))
 
-w.write_header_to_file()
-w.write_kv_data_to_file()
-w.write_tensors_to_file(progress=False)
-w.close()
+try:
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file(progress=False)
+    w.close()
+    os.replace(TMP_OUT, A.out)
+except BaseException:
+    try:
+        w.close()
+    except Exception:
+        pass
+    try:
+        if os.path.exists(TMP_OUT):
+            os.remove(TMP_OUT)
+    except OSError:
+        pass
+    raise
+finally:
+    try:
+        mm.close()
+    except Exception:
+        pass
+    try:
+        f.close()
+    except Exception:
+        pass
 print("wrote %s: %d tensors" % (A.out, len(keep)))
 
 if A.check_template:

@@ -95,6 +95,12 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
                            int64_t grid_groups = 0);
+/// Addition 2 Stage 2: R9700 fused MoE GU + atomic-weighted-combine DOWN directly into bo_ (skips combine_k_vec4 & parts_out).
+bool native_expert_grouped_atomic_r97(const NativeExpertLayout& L, const unsigned long long* grp_ptr,
+                                      const int32_t* grp_start, const int32_t* n_groups,
+                                      const int32_t* ent_dst, const int32_t* ent_tok, const float* ent_w,
+                                      int64_t cap_groups, int64_t cap_entries, const void* x_q8_1,
+                                      void* scratch, float* bo_out, void* stream);
 /// OWN-I8 (research, off by default): the same call as `native_expert_grouped` on our own int8 dot-product kernels - a tile of
 /// 64 weight rows x 32..64 entries per block, each weight sub-block decoded once per tile into int8 in shared memory, `dp4a`
 /// products, SwiGLU and the q8_1 quantization of H in the gate/up epilogue (gate/up never go to memory).  For cards with no

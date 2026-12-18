@@ -29,6 +29,27 @@ HW_HALO = {**HW_12, "ram_gb": 128.0, "disk_free_gb": 900.0, "engine_vendor": "am
 CFG = {"exe": "component:strata-q4-lite/strata-q4-lite", "arch": "qwen4exp_q4_lite", "model_name": "qwen4-35b-a3b-compact", "port": 8080, "tokenizer": "/m/tok",
        "args": ["--model", "/m/Qwen4-35B-A3B-Compact.strata", "--ple-gguf", "/m/PLE-Q4.gguf", "--max-ctx", "32768"]}
 
+# ---- the 0.2.33 AMD route table (LITE-OUT, 0.2.34): a .strata tier on hip ran on the standalone strata-q4-lite.  No route reaches that host since 0.2.34 (owner 2026-12-16: one engine on AMD
+# too); the cases below pin the host's own behaviour, which a saved config that is not moved yet can still reach, so the module runs with the old table put back.
+_Q4LITE_LEGACY: list = []
+
+
+def setUpModule():
+    from unittest import mock as _mock
+    from strata_control import qwen4_family as _F
+    _Q4LITE_LEGACY[:] = [_mock.patch.object(_F, "Q4LITE_BACKENDS", ("hip",)),
+                         _mock.patch.dict(_F.PROGRAM_BY_SOURCE_BACKEND, {("strata", "hip"): _F.STRATA_PROGRAM}),
+                         _mock.patch.dict(_F.PACKAGE_PROGRAMS, {"hip": (_F.GGUF_PROGRAM, _F.STRATA_PROGRAM)}),
+                         _mock.patch.object(_F, "main_route_default", lambda build=None, backend=None, **kw: build in _F.BUILDS and str(backend or "cuda").strip().lower() in ("cuda", "sycl"))]
+    for p in _Q4LITE_LEGACY:
+        p.start()
+
+
+def tearDownModule():
+    for p in reversed(_Q4LITE_LEGACY):
+        p.stop()
+    _Q4LITE_LEGACY.clear()
+
 
 def ready():
     """The engine takes --parallel (0.1.75.1 and later)."""
@@ -44,9 +65,11 @@ class FitNumber(unittest.TestCase):
         s = S.LaunchSettings(family="qwen4-35b-a3b", model=model, context=32768, loop=loop)
         return fit_parallel_for(catalog(HW_NVIDIA), s, vram, backend)
 
-    def test_cuda_keeps_the_measured_number(self):
+    def test_cuda_asks_for_the_fitted_number_capped_at_the_main_route_window(self):          # one engine (owner 2026-12-14): every NVIDIA tier is on the main route, whose default is one request (the person asks for more); strata-q4-lite's fitted number is gone with the program
         with ready():
             want = F.parallel_for("Compact", 24.0, 32768, False, backend="cuda")
+            self.assertEqual(want, min(F.parallel_default("Compact", 24.0, 32768), F.MAIN_PARALLEL_MAX))          # the q4-lite rule's number, capped at the batch window (owner 2026-12-14, one engine; PAR measured main --batch >= q4-lite at N = 2..4)
+            self.assertEqual(want, 8)
             self.assertGreater(want, 1, "the 24 GB card runs more than one request: the test would prove nothing otherwise")
             self.assertEqual(self.fit("cuda"), want)
             self.assertEqual(self.fit(None), want, "no backend named: cuda, as before")
@@ -86,10 +109,11 @@ class LaunchProfile(unittest.TestCase):
         prof, _rev = profiles.load(r.profile)
         return dict(prof.get("overrides") or {})
 
-    def test_cuda_writes_the_fitted_number_as_before(self):
+    def test_cuda_writes_the_fitted_number_capped_at_the_main_route_window(self):
         ov = self.overrides(None, hw=HW_NVIDIA, detected="cuda")
         self.assertEqual(ov.get("parallel"), F.parallel_for("Compact", 24.0, 32768, False, backend="cuda"))
         self.assertGreater(ov["parallel"], 1)
+        self.assertLessEqual(ov["parallel"], F.MAIN_PARALLEL_MAX)
 
     def test_hip_run_config_writes_no_more_than_one(self):
         ov = self.overrides("hip", hw=HW_HALO, detected="hip")
@@ -106,47 +130,32 @@ class LaunchProfile(unittest.TestCase):
         for backend in ("metal", "sycl"):
             self.assertIn(self.overrides(backend, hw=HW_HALO, detected=backend).get("parallel"), (None, 1), backend)
 
+    def test_an_explicit_parallel_still_wins_on_nvidia(self):
+        self.assertEqual(self.overrides(None, hw=HW_NVIDIA, parallel=4, detected="cuda").get("parallel"), 4)
+
     def test_an_explicit_parallel_still_wins_on_hip(self):
         self.assertEqual(self.overrides("hip", hw=HW_HALO, parallel=4, detected="hip").get("parallel"), 4)
 
 
-class LaunchNotices(unittest.TestCase):
-    def test_cuda_gguf_reports_the_requested_slots_and_the_memory_cost(self):
+class CudaGgufLaunchNotices(unittest.TestCase):
+    def test_a_small_gguf_slot_request_is_supported(self):
         for build in ("GSQ-RCO-IQ3_XXS", "UD-Q4_K_XL"):
-            with self.subTest(build=build):
-                settings = S.LaunchSettings(family="qwen4-35b-a3b", model=build, context=1048576, parallel=3)
-                note, = S.check_parallel(settings, vram_gb=16, ram_gb=64, vendor="nvidia")
-                self.assertIn("requests 3 concurrent slots", note.line())
-                self.assertIn("shorter context", note.line())
+            with self.subTest(build=build), mock.patch.object(S, "qwen4_planned_slots", return_value=None):
+                settings = S.LaunchSettings(family="qwen4-35b-a3b", model=build, parallel=3)
+                self.assertEqual(S.check_parallel(settings, vram_gb=None, vendor="nvidia"), [])
 
-    def test_cuda_gguf_loop_and_parallel_are_incompatible(self):
+    def test_the_notice_keeps_the_engine_slot_cap(self):
+        settings = S.LaunchSettings(family="qwen4-35b-a3b", model="UD-Q4_K_XL", parallel=64)
+        for planned, cap in ((None, 8), (32, 32)):
+            with self.subTest(planned=planned), mock.patch.object(S, "qwen4_planned_slots", return_value=planned):
+                note, = S.check_parallel(settings, vram_gb=None, vendor="nvidia")
+                self.assertIn(f"it keeps {cap}", note.line())
+
+    def test_loop_still_limits_a_supported_gguf_build_to_one_request(self):
         settings = S.LaunchSettings(family="qwen4-35b-a3b", model="UD-Q4_K_XL", loop="on", parallel=3)
-        note, = S.check_parallel(settings, vram_gb=16, ram_gb=64, vendor="nvidia")
-        self.assertIn("unavailable with Loop", note.line())
-        self.assertIn("--parallel 1", note.line())
-
-    def test_single_slot_gguf_and_standalone_host_keep_their_own_notices(self):
-        settings = S.LaunchSettings(family="qwen4-35b-a3b", model="UD-Q4_K_XL", parallel=1)
-        self.assertEqual(S.check_parallel(settings, vram_gb=16, ram_gb=64, vendor="nvidia"), [])
-        with ready():
-            standalone = settings.copy(model="Compact", parallel=3, loop="on")
-            note, = S.check_parallel(standalone, vram_gb=16, ram_gb=64, vendor="nvidia")
-        self.assertIn("--parallel 3 is not used while Loop is on.", note.line())
-
-
-class ServerSide(unittest.TestCase):
-    """The server's own rule (serve/qwen4_kind.py _with_parallel) already reads the config's backend: no --parallel unless asked on a card that is not NVIDIA."""
-
-    def test_hip_config_without_a_number_adds_no_parallel_flag(self):
-        from serve import qwen4_kind
-        base = ["--model", "/m/Qwen4-35B-A3B-Compact.strata", "--max-ctx", "32768"]
-        with ready():
-            hip = qwen4_kind._with_parallel(list(base), {"backend": "hip"}, "Compact", announce=False)
-            self.assertNotIn("--parallel", hip)
-            asked = qwen4_kind._with_parallel(list(base), {"backend": "hip", "parallel": 4}, "Compact", announce=False)
-            self.assertEqual(asked[asked.index("--parallel") + 1], "4", "a person's number still goes through")
-            one = qwen4_kind._with_parallel(list(base), {"backend": "hip", "parallel": 1}, "Compact", announce=False)
-            self.assertNotIn("--parallel", one)
+        with mock.patch.object(F, "loop_ready", return_value=True):
+            note, = S.check_parallel(settings, vram_gb=None, vendor="nvidia")
+        self.assertIn("--parallel 3 is not used while Loop is on", note.line())
 
 
 if __name__ == "__main__":
