@@ -360,6 +360,11 @@ def apply_nemochonk_choices(cfg: dict, args: list, s: S.LaunchSettings) -> dict:
     if s.vision in ("off", "no"):
         drop(flags["mmproj"])
         cfg.pop(NF.VISION_CONFIG_KEY, None)
+        cfg.pop(NF.VISION_DEVICE_KEY, None)
+        cfg.pop(NF.VISION_RAM_KEY, None)
+    elif s.vision in ("cpu", "gpu"):                          # the device the person (or the 24 GB rule) chose; the engine has no flag for it yet (nemochonk_fit.ENGINE_FLAGS["vision_device"]), the key carries it
+        cfg[NF.VISION_DEVICE_KEY] = s.vision
+        cfg[NF.VISION_RAM_KEY] = round(NF.gib_of(NF.VISION_FILE), 2) if s.vision == "cpu" else 0.0
     cfg["args"] = args
     return cfg
 
@@ -1703,7 +1708,19 @@ class Runner:
             row = pick_row(self.catalog.rows(), s)
             images = bool(row.images) if row is not None else False
             s.vision = ("on" if images else "off") if self.is_native_strata_family() else self.catalog.picture_default(images)
+        if self.is_nemochonk() and s.vision in ("on", "yes"):
+            s.vision = self.nemochonk_vision_device()                      # the owner rule: a card under 24 GB reads pictures on the processor, 24 GB or more (and a unified-memory PC) on the card
         return s.vision
+
+    def nemochonk_vision_device(self) -> str:
+        """"cpu" or "gpu" for the picture reader of this computer (strata_control/nemochonk_fit.vision_device)."""
+        from strata_control import nemochonk_fit
+        try:
+            comp = self.catalog.computer()
+            unified = any((g.get("unified_gb") or g.get("uma") or str(g.get("vendor") or "").lower() == "apple") for g in (comp.usable_gpus or comp.gpus or []))
+            return nemochonk_fit.vision_device(None, comp.main_vram_gb or None, unified)
+        except Exception:                                                   # noqa: BLE001 - not knowing the card is the processor
+            return "cpu"
 
     def vision_word(self) -> str:
         """What setup is told for the picture choice. "on" is setup's "yes": setup (Control mode) picks the CPU encoder on a card under 24 GB
@@ -1714,6 +1731,8 @@ class Runner:
             return "no"
         if self.is_ling32():                                 # Ling-3.2-Air: `gpu` / `cpu` choose the picture encoder's device (the engine's --vision-device), `on` leaves it to the engine
             return "yes" if s.vision == "on" else s.vision
+        if self.is_nemochonk():                              # NemoChonk: `gpu` / `cpu` (the person's, or the 24 GB rule's) go to setup, which writes nemochonk_vision_device
+            return s.vision if s.vision in ("gpu", "cpu") else "yes"
         if self.is_native_strata_family():
             return "yes"
         return "yes" if s.vision == "on" else s.vision

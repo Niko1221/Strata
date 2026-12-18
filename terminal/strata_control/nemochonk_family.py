@@ -126,6 +126,13 @@ DEFAULT_KV = "bf16"
 BACKENDS = ("cuda", "hip", "metal", "sycl")
 #: DMTP-5 drafting (the 1.00 GiB DMTP5 shard): on by default, `--mtp off` turns it off; the engine takes it as `--mtp 1 --mtp-depth 2 --mtp-dir FILE` (nemochonk_fit.ENGINE_FLAGS)
 DEFAULT_DMTP5 = True
+#: Where the Vision shard (the Pixtral picture encoder, 1.62 GiB) runs (owner rule 2026-12-18): a card of LESS than VISION_GPU_MIN_GIB reads pictures on the processor (the weights sit in RAM), a card of that size or more
+#: keeps them in video memory; a unified-memory PC (Strix Halo, a Mac, DGX Spark) counts as 24 GB or more.  A person's own choice (`--vision gpu|cpu`, the config key, the environment) wins.
+VISION_DEVICES = ("auto", "cpu", "gpu")
+VISION_GPU_MIN_GIB = 24.0
+VISION_DEVICE_KEY = "nemochonk_vision_device"          # the run config's word: "cpu" | "gpu" (what the plan decided or the person chose; the app reads it)
+VISION_RAM_KEY = "nemochonk_vision_ram_gib"            # the RAM the picture reader takes on the processor (0 on the card)
+VISION_DEVICE_ENV = "STRATA_NEMOCHONK_VISION_DEVICE"   # cpu | gpu: overrides the plan's choice for a start
 DMTP5_CONFIG_KEY = "nemochonk_dmtp5"
 VISION_CONFIG_KEY = "nemochonk_vision"
 

@@ -15877,7 +15877,7 @@ def nemochonk_cards(gpu, multi) -> tuple[list, bool, bool]:
 def nemochonk_plan(a, build, cards, ram_gib, unified, mac, ctx, vision, dmtp5_path=None, vision_path=None) -> dict:
     """The plan of a NemoChonk start (strata_control/nemochonk_fit.py launch_plan): placement words and numbers, and the engine arguments the engine parses.  The model path is added by the caller."""
     return nemochonk_fit.launch_plan(build, cards, ram_gib, ctx=ctx, kv=nemochonk_kv(a), tier=getattr(a, "tier", None) or "auto", unified=unified, mac=mac, vision=vision,
-                                     dmtp5=getattr(a, "mtp", None), dmtp5_path=dmtp5_path, vision_path=vision_path, vram_budget_gib=getattr(a, "vram_budget_gib", None) or None,
+                                     vision_device_choice=getattr(a, "vision", None), dmtp5=getattr(a, "mtp", None), dmtp5_path=dmtp5_path, vision_path=vision_path, vram_budget_gib=getattr(a, "vram_budget_gib", None) or None,
                                      cpu_threads=getattr(a, "cpu_coexec", None) or None)
 
 
@@ -15934,6 +15934,8 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
     say()
     say("  memory plan: " + plan["words"])
     say(f"    video memory in use {plan['vram_use_gib']:.1f} GiB, RAM {plan['ram_use_gib']:.1f} GiB, read from the SSD {plan['ssd_gib']:.1f} GiB" + (f", {len(plan['cards'])} cards together" if len(plan["cards"]) > 1 else ""))
+    if vision:
+        say("    " + plan["vision_words"])
     for w in plan["warnings"]:
         warn(w)
     if not plan["fits"]:
@@ -16007,6 +16009,9 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
         cfg[nemochonk_family.VISION_CONFIG_KEY] = str(vis_path)
     if dmtp5_path is not None:
         cfg[nemochonk_family.DMTP5_CONFIG_KEY] = str(dmtp5_path)
+    if vis_path is not None:                                                  # where the picture encoder runs (owner rule: a card under 24 GB reads on the processor) and the RAM it takes
+        cfg[nemochonk_family.VISION_DEVICE_KEY] = plan.get("vision_device") or "cpu"
+        cfg[nemochonk_family.VISION_RAM_KEY] = plan.get("vision_ram_gib", 0.0)
     cfg["nemochonk_plan"] = {k: plan[k] for k in ("tier", "tier_mode", "words", "vram_use_gib", "ram_use_gib", "ssd_gib") if k in plan}      # what the launcher and the app say about the placement
     if nemochonk_fit.tier_flag(getattr(a, "tier", None)) != "auto":
         cfg["nemochonk_tier"] = nemochonk_fit.tier_flag(a.tier)                      # asked for: the engine has no flag for it yet (nemochonk_fit.ENGINE_FLAGS["tier"]), serve and the plan carry it

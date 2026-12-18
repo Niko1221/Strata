@@ -58,10 +58,13 @@ class Profiles(unittest.TestCase):
         self.assertEqual(N.plan("Compact", [16], 64)["tier"], "hybrid")
 
     def test_24_and_32_gb_cards_hold_the_hot_experts(self):
+        self.assertEqual(N.plan("Compact", [24], 64)["tier"], "hybrid")
+        self.assertEqual(N.plan("Compact", [24], 64)["ssd_gib"], 0.0)
+        ultra = N.plan("Ultra", [24], 64)                      # the picture encoder on the card takes 1.62 GiB of the experts' room: a sliver is read from the SSD
+        self.assertLess(ultra["ssd_gib"], 3.0)
+        self.assertGreater(ultra["resident_pct"], 30)
         for build in ("Ultra", "Compact"):
             p = N.plan(build, [24], 64)
-            self.assertEqual(p["tier"], "hybrid", build)
-            self.assertLess(p["ssd_gib"], N.SSD_NOTICE_GIB)
             self.assertGreater(p["resident_pct"], 30)
         self.assertGreater(N.plan("Ultra", [32], 64)["resident_pct"], N.plan("Ultra", [24], 64)["resident_pct"])
 
@@ -219,6 +222,55 @@ class LaunchPlan(unittest.TestCase):
         self.assertEqual(out["mode"], "single_gpu")
         self.assertEqual(out["tier"], "vram")
         self.assertNotIn("--elastic", out["args"])
+
+
+class VisionDevice(unittest.TestCase):
+    """Owner rule 2026-12-18: below 24 GB of video memory the picture encoder (Vision.strata, 1.62 GiB) runs on the processor with its weights in RAM; 24 GB or more keeps them in video memory; a
+    unified-memory PC counts as 24 GB or more; the person's word and STRATA_NEMOCHONK_VISION_DEVICE win."""
+
+    def test_the_rule_by_card_size(self):
+        for gb, device in ((8, "cpu"), (10, "cpu"), (12, "cpu"), (16, "cpu"), (20, "cpu"), (24, "gpu"), (23.6, "gpu"), (32, "gpu"), (96, "gpu")):
+            self.assertEqual(N.vision_device(None, gb, False, env={}), device, gb)
+            self.assertEqual(N.plan("Compact", [gb], 64, vision_device_choice=None)["vision_device"], device if gb != 23.6 else "gpu", gb)
+
+    def test_unified_memory_and_no_card(self):
+        self.assertEqual(N.vision_device(None, None, True, env={}), "gpu")
+        p = N.plan("Ultra", [], 128, unified=True)
+        self.assertEqual((p["vision_device"], p["vision_ram_gib"]), ("gpu", 0.0))
+        self.assertEqual(N.plan("Ultra", [], 64)["vision_device"], "cpu")                  # no card: the processor
+        mac = N.plan("Compact", [], 64, unified=True, mac=True)
+        self.assertEqual(mac["vision_device"], "gpu")
+
+    def test_the_ram_it_counts(self):
+        cpu = N.plan("Ultra", [16], 64)
+        self.assertEqual(cpu["vision_device"], "cpu")
+        self.assertAlmostEqual(cpu["vision_ram_gib"], 1.62, places=2)
+        self.assertIn("processor", cpu["vision_words"])
+        self.assertIn("1.62 GiB of RAM", cpu["vision_words"])
+        gpu = N.plan("Ultra", [32], 64)
+        self.assertEqual((gpu["vision_device"], gpu["vision_ram_gib"]), ("gpu", 0.0))
+        self.assertIn("on the card", gpu["vision_words"])
+        # on the card the 1.62 GiB comes out of the experts' room, on the processor out of the RAM
+        no_pic = N.plan("Ultra", [32], 64, vision=False)
+        self.assertGreater(no_pic["experts_vram_gib"], gpu["experts_vram_gib"])
+        self.assertAlmostEqual(no_pic["experts_vram_gib"] - gpu["experts_vram_gib"], 1.62, delta=0.05)
+        self.assertGreater(N.plan("Ultra", [16], 64)["ram_use_gib"], N.plan("Ultra", [16], 64, vision=False)["ram_use_gib"])       # the reader's weights take RAM the experts could have used
+        self.assertIsNone(N.plan("Ultra", [16], 64, vision=False)["vision_device"])
+        self.assertEqual(N.plan("Ultra", [16], 64, vision=False)["vision_words"], "pictures are off")
+
+    def test_the_person_wins(self):
+        self.assertEqual(N.vision_device("gpu", 8, False, env={}), "gpu")
+        self.assertEqual(N.vision_device("cpu", 96, False, env={}), "cpu")
+        self.assertEqual(N.vision_device(None, 8, False, env={F.VISION_DEVICE_ENV: "gpu"}), "gpu")
+        self.assertEqual(N.vision_device("on", 8, False, env={F.VISION_DEVICE_ENV: "nonsense"}), "cpu")      #  is no device: the rule decides
+        self.assertEqual(N.plan("Ultra", [12], 64, vision_device_choice="gpu")["vision_device"], "gpu")
+        self.assertEqual(N.plan("Ultra", [48], 96, vision_device_choice="cpu")["vision_device"], "cpu")
+
+    def test_the_engine_has_no_flag_for_it_yet(self):
+        self.assertIsNone(N.ENGINE_FLAGS["vision_device"])
+        out = N.launch_plan("Ultra", [card(0, 12)], 64.0, vision_path="/m/V.strata")
+        self.assertNotIn("--vision-device", out["args"])
+        self.assertEqual(out["vision_device"], "cpu")
 
 
 if __name__ == "__main__":

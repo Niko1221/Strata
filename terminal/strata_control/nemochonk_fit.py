@@ -58,8 +58,10 @@ DSA_LAYERS = 8
 SMALL_CARD_GIB = 12.0               # a card under this starts without the drafter unless asked: its head and extra KV layer take room the experts need
 ELASTIC_ABOVE_CTX = 262_144
 MIN_CONTEXT = 4096
+VISION_SLACK_GIB = 1.0                # a 24 GB card shows 23.5 to 23.99 GiB: it is a 24 GB card for the picture rule
 SSD_NOTICE_GIB = 0.5                # less than this much read from the SSD is page cache, not a tier of its own
 MIN_RAM_GIB = 16
+RECOMMEND_SSD_GIB = 4.0              # Ultra is recommended unless more than this much of it would be read from the SSD (a few GiB of cold experts are served by the OS file cache)
 MAX_GPUS = 2                        # --gpus 1 or 2 (nc_main.cpp)
 
 MODE_OF = {"vram": "A", "hybrid": "B", "nvme": "C"}
@@ -72,7 +74,7 @@ ENGINE_FLAGS = {
     "vram_reserve": "--vram-reserve-gb", "vram_experts": "--vram-experts-gb", "cpu_threads": "--cpu-threads",
     "gpus": "--gpus", "gpu_ids": "--gpu-ids", "peer_device": "--peer-device", "peer_direct": "--peer-direct",
     # the pack engine's flags (nemochonk_main.cpp) that the community engine does not parse: set one to its spelling once nc-cuda's engine takes it
-    "tier": None, "slots": None, "kv_host": None, "ep": None, "dmtp5": None, "tokenizer": None, "script_filter": None, "gpu_plan": None,
+    "vision_device": None, "tier": None, "slots": None, "kv_host": None, "ep": None, "dmtp5": None, "tokenizer": None, "script_filter": None, "gpu_plan": None,
 }
 
 
@@ -262,6 +264,29 @@ def dmtp5_wanted(choice, vram_gib: float | None, unified: bool = False) -> bool:
     return bool(vram_gib) and float(vram_gib) >= SMALL_CARD_GIB
 
 
+def vision_device(choice=None, vram_gib: float | None = None, unified: bool = False, env=None) -> str:
+    """"cpu" or "gpu": where the picture encoder (the Vision shard) runs.  The person's word wins (`--vision gpu|cpu`, then STRATA_NEMOCHONK_VISION_DEVICE); with none: a unified-memory PC counts as 24 GB or more
+    (gpu), a card of 24 GiB or more is gpu, a smaller card (8 / 10 / 12 / 16 / 20 GB) and no card at all are cpu.  A 24 GB card reports about 23.5 GiB: the rule reads it with the same 1 GiB slack the other
+    24 GB rules of Strata use (VISION_SLACK_GIB)."""
+    import os
+    word = str(choice or "").strip().lower()
+    if word not in ("cpu", "gpu"):
+        word = str((env if env is not None else os.environ).get(F.VISION_DEVICE_ENV) or "").strip().lower()
+    if word in ("cpu", "gpu"):
+        return word
+    if unified:
+        return "gpu"
+    return "gpu" if vram_gib and float(vram_gib) + VISION_SLACK_GIB >= F.VISION_GPU_MIN_GIB else "cpu"
+
+
+def vision_words(device: str, vision: bool = True) -> str:
+    """The plan line about pictures."""
+    if not vision:
+        return "pictures are off"
+    gib = F.gib_of(F.VISION_FILE)
+    return (f"pictures are read on the processor ({gib:.2f} GiB of RAM)" if device == "cpu" else f"pictures are read on the card ({gib:.2f} GiB of video memory)")
+
+
 def pick_cards(cards, unified: bool = False) -> list[float]:
     """The cards the engine uses, the biggest first: one, or the two biggest (the engine takes `--gpus 1` or `2`)."""
     sizes = sorted((float(c) for c in (cards or []) if c and float(c) > 0), reverse=True)
@@ -282,7 +307,7 @@ def tier_flag(word) -> str:
 
 
 def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slots: int = 1, vision: bool = True, dmtp5=None, kv: str = F.DEFAULT_KV,
-         tier: str = "auto", unified: bool = False, mac: bool = False, disk_free_gib: float | None = None, vram_budget_gib: float | None = None) -> dict:
+         tier: str = "auto", unified: bool = False, mac: bool = False, disk_free_gib: float | None = None, vram_budget_gib: float | None = None, vision_device_choice=None) -> dict:
     """The placement of one start.  `cards`: the usable cards' video memory in GiB (empty: no card, the processor runs everything); `ram_gib`: the PC's RAM; `unified`: one memory pool (Strix Halo,
     DGX Spark, a Mac; `mac` for the Metal share).  Returns a dict: tier (vram | hybrid | nvme), tier_mode (A | B | C), ctx, kv, slots (always 1 while the engine has no slot flag), dmtp5, vision,
     vram_use_gib, ram_use_gib, ssd_gib, resident_pct, fits, need_more_gib, words, warnings, cards."""
@@ -315,7 +340,11 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
     kv_total = kv_gib(want_ctx, kv, use_dmtp5)
     # a long context grows on demand (--elastic): the placement counts what the card holds at the start
     kv_on_card = min(kv_total, kv_gib(min(want_ctx, F.DEFAULT_CONTEXT), kv, use_dmtp5)) if elastic else kv_total
-    vision_ram = F.gib_of(F.VISION_FILE) if vision else 0.0
+    vdev = vision_device(vision_device_choice, vram if discrete else None, unified)
+    vision_gib = F.gib_of(F.VISION_FILE) if vision else 0.0
+    vision_ram = vision_gib if (vision and vdev == "cpu") else 0.0           # on the processor the shard's weights sit in RAM; on the card (or the shared pool) they are part of the card's use
+    if discrete and vision and vdev == "gpu":
+        fixed += vision_gib
     if discrete:
         per_fixed = fixed + kv_on_card
         second = sum(c - SECOND_CARD_RESERVE_GIB for c in used_cards[1:])         # the second card holds experts only
@@ -329,10 +358,10 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
         host_fixed = 0.0
     elif unified:
         per_fixed = fixed + kv_on_card
-        exp_vram = max(0.0, min(experts, vram - per_fixed - vision_ram))
+        exp_vram = max(0.0, min(experts, vram - per_fixed - vision_gib))
         exp_ram = 0.0
         ssd = max(0.0, experts - exp_vram)
-        vram_use = min(vram, per_fixed + exp_vram + vision_ram)
+        vram_use = min(vram, per_fixed + exp_vram + vision_gib)
         host_fixed = 0.0
     else:                                             # no card: the processor holds everything the RAM can
         host_fixed = fixed + kv_on_card
@@ -368,7 +397,7 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
     if len(cards or []) > MAX_GPUS and not unified:
         warnings.append(f"The engine uses two cards at most: the {MAX_GPUS} biggest are used.")
     return {"build": build, "tier": chosen, "tier_mode": MODE_OF[chosen], "tier_flag": tier, "ctx": want_ctx, "kv": kv, "slots": slots, "elastic": elastic,
-            "dmtp5": use_dmtp5, "vision": bool(vision), "vram_use_gib": round(vram_use, 2), "ram_use_gib": round(ram_use, 2), "ssd_gib": round(ssd, 2), "experts_gib": round(experts, 2),
+            "dmtp5": use_dmtp5, "vision": bool(vision), "vision_device": vdev if vision else None, "vision_ram_gib": round(vision_ram, 2), "vision_words": vision_words(vdev, bool(vision)), "vram_use_gib": round(vram_use, 2), "ram_use_gib": round(ram_use, 2), "ssd_gib": round(ssd, 2), "experts_gib": round(experts, 2),
             "experts_vram_gib": round(exp_vram, 2), "experts_ram_gib": round(exp_ram, 2), "resident_pct": round(resident_pct, 1), "fits": fits, "need_more_gib": round(need_more, 2),
             "words": words, "warnings": warnings, "unified": bool(unified), "cards": used_cards, "source": "table"}
 
@@ -392,21 +421,19 @@ def describe(tier: str, vram_use: float, ram_use: float, ssd: float, exp_vram: f
 
 
 def recommend(cards, ram_gib: float, *, unified: bool = False, mac: bool = False, **kw) -> str:
-    """The build this PC should get: Ultra (the better one) unless it would be read from the SSD and Compact would not; Compact when both would (it reads less)."""
+    """The build this PC should get: Ultra (the better one) unless more than RECOMMEND_SSD_GIB of it would be read from the SSD; then Compact (it reads less)."""
     ultra = plan("Ultra", cards, ram_gib, unified=unified, mac=mac, **kw)
-    if ultra["tier"] != "nvme" or not ultra["fits"]:
-        return "Ultra" if ultra["fits"] else "Compact"
-    return "Compact"
+    return "Ultra" if (ultra["fits"] and ultra["ssd_gib"] <= RECOMMEND_SSD_GIB) else "Compact"
 
 
 def launch_plan(build: str, gpus: list[dict], ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, kv: str = F.DEFAULT_KV, tier: str = "auto", unified: bool = False, mac: bool = False,
-                vision: bool = True, dmtp5=None, dmtp5_path=None, vision_path=None, lookup: int = 0, expert_profile: str | None = None, vram_budget_gib: float | None = None,
+                vision: bool = True, vision_device_choice=None, dmtp5=None, dmtp5_path=None, vision_path=None, lookup: int = 0, expert_profile: str | None = None, vram_budget_gib: float | None = None,
                 ram_budget_gib: float | None = None, cpu_threads: int | None = None, promote: int = 3, disk_free_gib: float | None = None) -> dict:
     """The whole plan of a start: our placement words and numbers (`plan`) with the engine arguments PR #10138's planner writes for the cards (`plan_nemochonk`).  `gpus`: dicts with index,
     vram_gb, compute_cap ... (empty for a unified-memory PC or no card).  The DMTP5 / Vision paths are written only when they are given (a file that is not there is no flag).
     Keys of `plan`, plus args, mode (single_gpu | peer_direct | split_pipeline), note, ram_needed_gb, ram_ok."""
     cards = [] if unified else [_vram_gib(g) for g in (gpus or [])]
-    p = plan(build, cards, ram_gib, ctx=ctx, vision=vision, dmtp5=dmtp5, kv=kv, tier=tier, unified=unified, mac=mac, vram_budget_gib=vram_budget_gib, disk_free_gib=disk_free_gib)
+    p = plan(build, cards, ram_gib, ctx=ctx, vision=vision, dmtp5=dmtp5, kv=kv, tier=tier, unified=unified, mac=mac, vram_budget_gib=vram_budget_gib, disk_free_gib=disk_free_gib, vision_device_choice=vision_device_choice)
     use_dmtp5 = bool(p["dmtp5"] and dmtp5_path)
     chosen_gpus = list(gpus or [])
     if len(chosen_gpus) > MAX_GPUS:

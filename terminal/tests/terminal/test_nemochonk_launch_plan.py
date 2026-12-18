@@ -94,6 +94,35 @@ class ApplyChoices(unittest.TestCase):
         self.assertNotIn(F.VISION_CONFIG_KEY, out)
 
 
+class Vision(unittest.TestCase):
+    def test_a_chosen_device_reaches_the_config(self):
+        cpu = R.apply_choices(BASE, S.LaunchSettings(family="nemochonk", vision="cpu"))
+        self.assertEqual((cpu[F.VISION_DEVICE_KEY], cpu[F.VISION_RAM_KEY]), ("cpu", 1.62))
+        gpu = R.apply_choices(BASE, S.LaunchSettings(family="nemochonk", vision="gpu"))
+        self.assertEqual((gpu[F.VISION_DEVICE_KEY], gpu[F.VISION_RAM_KEY]), ("gpu", 0.0))
+        self.assertIn("--mmproj", gpu["args"])                          # the engine has no device flag: the projector stays, the key says where it runs
+        off = R.apply_choices({**BASE, F.VISION_DEVICE_KEY: "cpu"}, S.LaunchSettings(family="nemochonk", vision="off"))
+        self.assertNotIn(F.VISION_DEVICE_KEY, off)
+
+    def test_the_rule_by_computer(self):
+        for gb, unified, want in ((8, False, "cpu"), (12, False, "cpu"), (16, False, "cpu"), (20, False, "cpu"), (24, False, "gpu"), (32, False, "gpu"), (0, True, "gpu")):
+            r = runner_for("nemochonk")
+            comp = mock.Mock(main_vram_gb=gb, usable_gpus=[{"vram_gb": gb, "unified_gb": 64.0 if unified else None}], gpus=[])
+            r._catalog = mock.Mock()
+            r._catalog.computer.return_value = comp
+            with mock.patch.object(R.Runner, "catalog", new=r._catalog, create=True):
+                self.assertEqual(r.nemochonk_vision_device(), want, (gb, unified))
+
+    def test_nothing_chosen_resolves_to_the_rule_and_setup_is_told(self):
+        r = runner_for("nemochonk", vision="on")
+        with mock.patch.object(R.Runner, "nemochonk_vision_device", return_value="cpu"):
+            self.assertEqual(r.resolved_vision(), "cpu")
+            self.assertEqual(r.vision_word(), "cpu")
+        r2 = runner_for("nemochonk", vision="gpu")
+        self.assertEqual(r2.vision_word(), "gpu")
+        self.assertEqual(runner_for("nemochonk", vision="off").vision_word(), "no")
+
+
 class Derive(unittest.TestCase):
     def test_effort_and_config_keys(self):
         cfg = derive(effort="xhigh")

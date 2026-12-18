@@ -153,6 +153,8 @@ class Install(unittest.TestCase):
                 self.assertEqual(cfg["model_name"], "nemochonk-compact")
                 self.assertEqual("--mtp-dir" in args, vram >= 12.0)                # a card under 12 GB starts without the drafter
                 self.assertIn("--mmproj", args)
+                self.assertEqual(cfg[F.VISION_DEVICE_KEY], "gpu" if vram >= 24.0 else "cpu", vram)          # the owner rule: under 24 GB pictures are read on the processor
+                self.assertEqual(cfg[F.VISION_RAM_KEY], 0.0 if vram >= 24.0 else 1.62, vram)
                 self.assertEqual(cfg[F.VISION_CONFIG_KEY], str(folder / F.VISION_FILE))
                 self.assertTrue(cfg["tokenizer"].endswith("tokenizer"))
                 for bad in ("--tier", "--max-running", "--kv-host", "--ep", "--dmtp5", "--tokenizer", "--max-context"):
