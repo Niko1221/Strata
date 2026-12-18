@@ -93271,7 +93271,7 @@
    "family": "nemochonk",
    "status": "default",
    "default": "",
-   "note": "the file that supplies the MTP head: our DMTP5 shard (a GGUF: --mtp-gguf); written with --mtp 1 --mtp-depth 2 only when the shard is on the disk",
+   "note": "PR #10138 engine (community GGUF / safetensors): the file that supplies the MTP head: our DMTP5 shard (a GGUF: --mtp-gguf); written with --mtp 1 --mtp-depth 2 only when the shard is on the disk",
    "where": {
     "terminal/strata_control/nemochonk_fit.py": "\"mtp_file\": \"--mtp-dir\""
    }
@@ -93282,7 +93282,7 @@
    "family": "nemochonk",
    "status": "default",
    "default": "",
-   "note": "the picture reader: our Vision shard (a community GGUF: its mmproj-*.gguf beside it); written only when the file is there",
+   "note": "PR #10138 engine (community GGUF / safetensors): the picture reader: our Vision shard (a community GGUF: its mmproj-*.gguf beside it); written only when the file is there",
    "where": {
     "terminal/strata_control/nemochonk_fit.py": "\"mmproj\": \"--mmproj\""
    }
@@ -93293,7 +93293,7 @@
    "family": "nemochonk",
    "status": "default",
    "default": "1 when part of the experts is not on the card",
-   "note": "the CUDA VMM lets the KV cache and the expert cache borrow video memory from each other: written when the placement is not all in video memory, and for a context of 256K or more",
+   "note": "PR #10138 engine (community GGUF / safetensors): the CUDA VMM lets the KV cache and the expert cache borrow video memory from each other: written when the placement is not all in video memory, and for a context of 256K or more",
    "where": {
     "terminal/strata_control/nemochonk_fit.py": "\"elastic\": \"--elastic\""
    }
@@ -93307,6 +93307,39 @@
    "note": "the context in tokens (4K to 1M); the model's own contexts are the list of nemochonk_family.CONTEXTS",
    "where": {
     "terminal/strata_control/nemochonk_fit.py": "\"ctx\": \"--ctx\""
+   }
+  },
+  {
+   "name": "--dmtp5 FILE",
+   "kind": "engine-flag",
+   "family": "nemochonk",
+   "status": "opt-in",
+   "default": "",
+   "note": "ncx (the runtime of our .strata packs): the DMTP5 drafter shard; written only on `--mtp on` and only when the shard is on the disk (drafting is off by default: net slower on every measured device)",
+   "where": {
+    "terminal/strata_control/nemochonk_fit.py": "\"dmtp5\": \"--dmtp5\""
+   }
+  },
+  {
+   "name": "--vision FILE --vision-mode cpu/gpu",
+   "kind": "engine-flag",
+   "family": "nemochonk",
+   "status": "default",
+   "default": "cpu under 24 GB, gpu from 24 GB",
+   "note": "ncx: the Vision shard and where its encoder runs (the owner rule; `--vision gpu|cpu` of the launcher or STRATA_NEMOCHONK_VISION_DEVICE wins); written only when the shard is on the disk",
+   "where": {
+    "terminal/strata_control/nemochonk_fit.py": "\"vision_mode\": \"--vision-mode\""
+   }
+  },
+  {
+   "name": "--peer-device N",
+   "kind": "engine-flag",
+   "family": "nemochonk",
+   "status": "default",
+   "default": "",
+   "note": "ncx: the second card of a two-card start holds the expert tier; the stronger card of an asymmetric pair leads",
+   "where": {
+    "terminal/strata_control/nemochonk_fit.py": "\"peer_device\": \"--peer-device\""
    }
   }
  ]

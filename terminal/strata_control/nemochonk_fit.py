@@ -139,6 +139,43 @@ def asymmetric_pair(gpus: list[dict]) -> dict | None:
     }
 
 
+#: The flags of `ncx` (nc-cuda's runtime that loads OUR `.strata` packs: engine/src/nemochonk/ncx/ncx_main.cu, `ncx serve --model PACK ...`, nc/cuda 5c9afea826).  A pack start is
+#:   --model PACK --ctx N   [--vision VISIONPACK --vision-mode cpu|gpu]   [--dmtp5 FILE]   [--peer-device N]   [--vram-gib X] [--ram-gib Y] [--cpu-experts N]
+#: ncx plans the tiers, the KV and the experts by itself and ignores unknown flags silently, so NOTHING else is written (no --tier / --kv / --promote / --elastic / --gpus / --mtp* / --mmproj);
+#: `--prefix-cache 1` is its default and is left out.  The PR #10138 engine (ENGINE_FLAGS above) loads community GGUF / safetensors models; a pack never gets its flags.
+PACK_ENGINE_FLAGS = {"model": "--model", "ctx": "--ctx", "vision": "--vision", "vision_mode": "--vision-mode", "dmtp5": "--dmtp5", "peer_device": "--peer-device", "peer_auto": "--peer-auto",
+                     "vram_gib": "--vram-gib", "ram_gib": "--ram-gib", "cpu_experts": "--cpu-experts", "prefix_cache": "--prefix-cache"}
+#: both sets, keyed by the kind of model file the start is for
+ENGINE_FLAGS_BY_KIND = {"gguf": ENGINE_FLAGS, "pack": PACK_ENGINE_FLAGS}
+
+
+def engine_flags(model_path=None, kind: str | None = None) -> dict:
+    """The flag set of a start: `pack` for one of our `.strata` files (ncx), else `gguf` (the PR engine: community GGUF and the original safetensors folder)."""
+    k = kind or ("pack" if str(model_path or "").lower().endswith(".strata") else "gguf")
+    return ENGINE_FLAGS_BY_KIND[k]
+
+
+def pack_args(ctx: int, *, vision_path=None, vision_device: str | None = None, dmtp5_path=None, peer_device=None, vram_gib=None, ram_gib=None, cpu_experts=None) -> list[str]:
+    """The arguments of a pack start (PACK_ENGINE_FLAGS), in this order; each optional one only when it is given."""
+    f = PACK_ENGINE_FLAGS
+    a = [f["ctx"], str(int(ctx))]
+    if vision_path:
+        a += [f["vision"], str(vision_path)]
+        if vision_device in ("cpu", "gpu"):
+            a += [f["vision_mode"], vision_device]
+    if dmtp5_path:
+        a += [f["dmtp5"], str(dmtp5_path)]
+    if peer_device is not None:
+        a += [f["peer_device"], str(int(peer_device))]
+    if vram_gib:
+        a += [f["vram_gib"], f"{float(vram_gib):g}"]
+    if ram_gib:
+        a += [f["ram_gib"], f"{float(ram_gib):g}"]
+    if cpu_experts:
+        a += [f["cpu_experts"], str(int(cpu_experts))]
+    return a
+
+
 def _flag(name: str):
     return ENGINE_FLAGS.get(name)
 
@@ -445,7 +482,7 @@ def recommend(cards, ram_gib: float, *, unified: bool = False, mac: bool = False
 def launch_plan(build: str, gpus: list[dict], ram_gib: float, *, backend: str = "cuda", ctx: int = F.DEFAULT_CONTEXT, kv: str = F.DEFAULT_KV, tier: str = "auto", unified: bool = False, mac: bool = False,
                 vision: bool = True, vision_device_choice=None, dmtp5=None, dmtp5_path=None, vision_path=None, lookup: int = 0, expert_profile: str | None = None, vram_budget_gib: float | None = None,
                 ram_budget_gib: float | None = None, cpu_threads: int | None = None, promote: int = 3, disk_free_gib: float | None = None) -> dict:
-    """The whole plan of a start: our placement words and numbers (`plan`) with the engine arguments PR #10138's planner writes for the cards (`plan_nemochonk`).  `gpus`: dicts with index,
+    """The whole plan of a start: our placement words and numbers (`plan`) with the engine arguments of a pack start (`pack_args`: ncx's flags, PACK_ENGINE_FLAGS).  `gpus`: dicts with index,
     vram_gb, compute_cap ... (empty for a unified-memory PC or no card).  The DMTP5 / Vision paths are written only when they are given (a file that is not there is no flag).
     Keys of `plan`, plus args, mode (single_gpu | peer_direct | split_pipeline), note, ram_needed_gb, ram_ok."""
     if backend == "metal":                               # a Mac: `--ctx N` only (METAL_ENGINE_FLAGS); no pictures, no drafting, one pool
@@ -458,17 +495,17 @@ def launch_plan(build: str, gpus: list[dict], ram_gib: float, *, backend: str = 
     chosen_gpus = list(gpus or [])
     if len(chosen_gpus) > MAX_GPUS:
         chosen_gpus = sorted(chosen_gpus, key=_vram_gib, reverse=True)[:MAX_GPUS]
-    pn = plan_nemochonk(chosen_gpus, ram_gib, ctx=p["ctx"], mtp=use_dmtp5, promote=promote, lookup=lookup, elastic=bool(p["elastic"] or (p["tier"] != "vram" and p["cards"] and not unified)),
-                        expert_profile=expert_profile, mtp_gguf=str(dmtp5_path) if use_dmtp5 else None, mmproj=str(vision_path) if (vision and vision_path) else None, build=build, kv=p["kv"],
-                        vram_reserve_gb=(max(SECOND_CARD_RESERVE_GIB, cards[0] - float(vram_budget_gib)) if (vram_budget_gib and cards and cards[0] > float(vram_budget_gib)) else None),
-                        cpu_threads=cpu_threads)
-    out = {**p, "args": pn["args"], "mode": pn["mode"], "note": pn["note"], "ram_needed_gb": pn["ram_needed_gb"], "ram_ok": pn["ram_ok"], "dmtp5": use_dmtp5, "mtp": pn["mtp"], "promote": promote}
-    out["dmtp5_planned"] = p["dmtp5"]                 # the plan wanted the drafter; `dmtp5` says whether the shard is there to write the flags for
-    # tier / slots / host KV have no engine flag yet (ENGINE_FLAGS): the plan says them in words, the arguments carry only what the engine parses
-    for name, value in (("tier", p["tier_flag"] if p["tier_flag"] != "auto" else None),):
-        flag = ENGINE_FLAGS.get(name)
-        if flag and value:
-            out["args"] = [*out["args"], flag, value]
+    asym = asymmetric_pair(chosen_gpus)
+    peer = None
+    if len(chosen_gpus) >= 2:                          # a two-card plan: ncx takes the other card as the expert tier (`--peer-device N`); the first card (or the stronger of an asymmetric pair) leads
+        peer = asym["peer"] if asym else int(chosen_gpus[1].get("index", 1))
+    show_vision = bool(vision and vision_path)
+    pn = plan_nemochonk(chosen_gpus, ram_gib, ctx=p["ctx"], mtp=use_dmtp5, build=build)                  # (only the host-RAM figures and the mode words are used from it)
+    args = pack_args(p["ctx"], vision_path=vision_path if show_vision else None, vision_device=p["vision_device"] if show_vision else None, dmtp5_path=dmtp5_path if use_dmtp5 else None,
+                     peer_device=peer, vram_gib=vram_budget_gib, cpu_experts=cpu_threads)
+    out = {**p, "args": args, "mode": pn["mode"], "note": pn["note"], "ram_needed_gb": pn["ram_needed_gb"], "ram_ok": pn["ram_ok"], "dmtp5": use_dmtp5, "mtp": use_dmtp5, "promote": promote}
+    out["dmtp5_planned"] = p["dmtp5"]                 # the plan wanted the drafter; `dmtp5` says whether the shard is there to write the flag for
+    out["engine"] = "ncx"
     return out
 
 

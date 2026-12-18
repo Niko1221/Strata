@@ -23,9 +23,14 @@ from strata_control import nemochonk_fit, tune_knobs
 PACK = "C:/m/" + F.MODEL_FILES["Ultra"]
 DM = "C:/m/" + F.DMTP5_FILE
 VIS = "C:/m/" + F.VISION_FILE
+#: a start of one of our packs: ncx's flags (nemochonk_fit.PACK_ENGINE_FLAGS)
 BASE = {"exe": "component:strata-nemochonk", "arch": "nemochonk", "model_name": "nemochonk-ultra", "port": 8095, "drafting": "off",
-        "args": ["--model", PACK, "--gpus", "1", "--gpu-ids", "0", "--ctx", "131072", "--promote", "3", "--mtp", "1", "--mtp-depth", "2", "--mtp-dir", DM, "--elastic", "1", "--mmproj", VIS],
+        "args": ["--model", PACK, "--ctx", "131072", "--vision", VIS, "--vision-mode", "cpu", "--dmtp5", DM],
         F.DMTP5_CONFIG_KEY: DM, F.VISION_CONFIG_KEY: VIS}
+#: a start of a community GGUF: the PR #10138 engine's flags (nemochonk_fit.ENGINE_FLAGS)
+GGUF = "C:/m/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL.gguf"
+GGUF_BASE = {"exe": "component:strata-nemochonk", "arch": "nemochonk", "model_name": "nemochonk-ud-q4_k_xl", "port": 8095, "drafting": "off",
+             "args": ["--model", GGUF, "--gpus", "1", "--gpu-ids", "0", "--ctx", "131072", "--promote", "3", "--mtp", "0", "--mmproj", "C:/m/mmproj.gguf"]}
 
 
 def runner_for(family, **kw):
@@ -60,8 +65,22 @@ class Which(unittest.TestCase):
 
 
 class ApplyChoices(unittest.TestCase):
-    def test_context_kv_and_elastic(self):
+    def test_a_pack_takes_the_context_and_no_pr_engine_flag(self):
         out = R.apply_choices(BASE, S.LaunchSettings(family="nemochonk", context=262144, kv="q8_0"))
+        a = out["args"]
+        self.assertEqual(value(a, "--ctx"), "262144")
+        for bad in ("--kv", "--elastic", "--promote", "--gpus", "--mtp", "--mmproj"):
+            self.assertNotIn(bad, a)                                       # ncx plans the KV and the tiers itself
+        self.assertEqual(BASE["args"][BASE["args"].index("--ctx") + 1], "131072")      # the input is not touched
+
+    def test_a_pack_config_of_an_earlier_build_loses_the_pr_engine_flags(self):
+        old = {**BASE, "args": ["--model", PACK, "--gpus", "1", "--gpu-ids", "0", "--ctx", "131072", "--promote", "3", "--mtp", "1", "--mtp-depth", "2", "--mtp-dir", DM, "--elastic", "1", "--mmproj", VIS]}
+        a = R.apply_choices(old, S.LaunchSettings(family="nemochonk", context=65536))["args"]
+        self.assertEqual(a, ["--model", PACK, "--ctx", "65536"])
+
+    def test_context_kv_and_elastic_of_a_community_gguf(self):
+        cfg = {**GGUF_BASE}
+        out = R.apply_choices(cfg, S.LaunchSettings(family="nemochonk", context=262144, kv="q8_0"))
         a = out["args"]
         self.assertEqual(value(a, "--ctx"), "262144")
         self.assertEqual(value(a, "--kv"), "q8_0")
@@ -69,27 +88,28 @@ class ApplyChoices(unittest.TestCase):
         small = R.apply_choices(out, S.LaunchSettings(family="nemochonk", context=8192, kv="bf16"))
         self.assertEqual(value(small["args"], "--ctx"), "8192")
         self.assertNotIn("--kv", small["args"])                          # bf16 is the engine's own default
-        self.assertEqual(BASE["args"][BASE["args"].index("--ctx") + 1], "131072")      # the input is not touched
+        off = R.apply_choices(GGUF_BASE, S.LaunchSettings(family="nemochonk", vision="off"))
+        self.assertNotIn("--mmproj", off["args"])
+        self.assertEqual(GGUF_BASE["args"][GGUF_BASE["args"].index("--ctx") + 1], "131072")      # the input is not touched
 
     def test_a_flag_the_engine_does_not_parse_is_never_written(self):
         out = R.apply_choices(BASE, S.LaunchSettings(family="nemochonk", context=65536, kv="q4_0", tier="C", parallel=4, mtp="on"))
         a = out["args"]
-        for bad in ("--tier", "--max-running", "--kv-host", "--ep", "--dmtp5", "--max-context", "--tokenizer", "--script-filter"):
+        for bad in ("--tier", "--max-running", "--kv-host", "--ep", "--max-context", "--tokenizer", "--script-filter", "--kv", "--mtp"):
             self.assertNotIn(bad, a)
         self.assertEqual(out["nemochonk_tier"], "nvme")                  # asked for: kept as a key, the engine has no flag for it yet
 
     def test_drafting_off_takes_the_shard_out(self):
         out = R.apply_choices(BASE, S.LaunchSettings(family="nemochonk", mtp="off"))
         a = out["args"]
-        self.assertNotIn("--mtp", a)                                   # no flag at all: the engine's own default is off
-        for gone in ("--mtp-dir", "--mtp-depth"):
-            self.assertNotIn(gone, a)
+        self.assertNotIn("--dmtp5", a)                                 # no drafting flag at all: ncx's own default is off
         self.assertNotIn(DM, a)
         self.assertNotIn(F.DMTP5_CONFIG_KEY, out)
 
     def test_pictures_off_takes_the_projector_out(self):
         out = R.apply_choices(BASE, S.LaunchSettings(family="nemochonk", vision="off"))
-        self.assertNotIn("--mmproj", out["args"])
+        for gone in ("--vision", "--vision-mode"):
+            self.assertNotIn(gone, out["args"])
         self.assertNotIn(VIS, out["args"])
         self.assertNotIn(F.VISION_CONFIG_KEY, out)
 
@@ -100,7 +120,8 @@ class Vision(unittest.TestCase):
         self.assertEqual((cpu[F.VISION_DEVICE_KEY], cpu[F.VISION_RAM_KEY]), ("cpu", 1.62))
         gpu = R.apply_choices(BASE, S.LaunchSettings(family="nemochonk", vision="gpu"))
         self.assertEqual((gpu[F.VISION_DEVICE_KEY], gpu[F.VISION_RAM_KEY]), ("gpu", 0.0))
-        self.assertIn("--mmproj", gpu["args"])                          # the engine has no device flag: the projector stays, the key says where it runs
+        self.assertEqual(value(gpu["args"], "--vision-mode"), "gpu")           # ncx takes the mode explicitly: the owner rule's word, or the person's
+        self.assertEqual(value(cpu["args"], "--vision-mode"), "cpu")
         off = R.apply_choices({**BASE, F.VISION_DEVICE_KEY: "cpu"}, S.LaunchSettings(family="nemochonk", vision="off"))
         self.assertNotIn(F.VISION_DEVICE_KEY, off)
 
@@ -180,8 +201,11 @@ class AdoptAndModelFiles(unittest.TestCase):
         a = cfg["args"]
         self.assertEqual(a[:2], ["--model", str(pack)])
         self.assertEqual(value(a, "--ctx"), "65536")
-        self.assertEqual(value(a, "--mtp-dir"), str(self.dir / F.DMTP5_FILE))
-        self.assertEqual(value(a, "--mmproj"), str(self.dir / F.VISION_FILE))
+        self.assertEqual(value(a, "--dmtp5"), str(self.dir / F.DMTP5_FILE))
+        self.assertEqual(value(a, "--vision"), str(self.dir / F.VISION_FILE))
+        self.assertEqual(value(a, "--vision-mode"), "gpu")                    # a 24 GB card: the pictures are read on the card
+        for bad in ("--mtp", "--mmproj", "--gpus", "--promote", "--elastic"):
+            self.assertNotIn(bad, a)
         self.assertEqual(cfg[F.DMTP5_CONFIG_KEY], str(self.dir / F.DMTP5_FILE))
         self.assertEqual((cfg[F.VISION_DEVICE_KEY], cfg[F.VISION_RAM_KEY]), ("gpu", 0.0))      # a 24 GB card
         self.assertEqual(cfg["tokenizer"], str(self.dir / "tokenizer"))

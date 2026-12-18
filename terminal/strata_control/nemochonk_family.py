@@ -177,7 +177,7 @@ def not_shipped_words(backend: str | None, platform: str | None = None, machine:
     return NOT_SHIPPED_WORDS.format(backend=names.get(str(backend or "cuda"), str(backend)), platform=platform_key(platform, machine))
 #: DMTP-5 drafting (the 1.00 GiB DMTP5 shard) is OFF by default: the release decision of 2026-12-18 21:15 (coordinator): drafting is net slower on every measured device (RTX PRO 6000 131.6 -> 109.6 tok/s,
 #: RTX 3060 27.1 -> 14.0).  So the shard is not downloaded, not counted in the memory plan and no `--mtp` flag is written, until the person opts in (`--mtp on`, the launcher / app setting); then setup fetches the
-#: shard and the engine gets `--mtp 1 --mtp-depth 2 --mtp-dir FILE` (nemochonk_fit.ENGINE_FLAGS).  THE one switch: flip it to True only when a net-positive drafting path lands (the coordinator says when).
+#: shard and ncx gets `--dmtp5 FILE` (nemochonk_fit.PACK_ENGINE_FLAGS; a community GGUF takes the PR engine's `--mtp 1 --mtp-dir FILE`).  THE one switch: flip it to True only when a net-positive drafting path lands (the coordinator says when).
 DEFAULT_DMTP5 = False
 #: Where the Vision shard (the Pixtral picture encoder, 1.62 GiB) runs (owner rule 2026-12-18): a card of LESS than VISION_GPU_MIN_GIB reads pictures on the processor (the weights sit in RAM), a card of that size or more
 #: keeps them in video memory; a unified-memory PC (Strix Halo, a Mac, DGX Spark) counts as 24 GB or more.  A person's own choice (`--vision gpu|cpu`, the config key, the environment) wins.
@@ -493,8 +493,6 @@ def build_run_config(
         vis = companion_of(p, VISION_FILE)
         plan = nemochonk_fit.launch_plan(build, gpus, ram_gb, ctx=ctx, dmtp5=("on" if mtp else "off"), dmtp5_path=str(mtp_gguf or dm) if (mtp_gguf or dm) else None,
                                          vision_path=str(mmproj or vis) if (mmproj or vis) else None, vision=bool(mmproj or vis), lookup=lookup, expert_profile=expert_profile, promote=promote)
-        if elastic and "--elastic" not in plan["args"]:
-            plan["args"] += ["--elastic", "1"]
     else:
         is_gguf = p.suffix.lower() == ".gguf"
         eff_mtp_gguf = str(mtp_gguf) if mtp_gguf else (_find_companion_gguf(p, ("mtp",)) if (is_gguf and mtp) else None)

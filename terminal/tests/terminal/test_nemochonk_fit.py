@@ -188,13 +188,16 @@ class PrApi(unittest.TestCase):
         self.assertEqual({v for v in N.ENGINE_FLAGS.values() if v}, parsed)
         for flag in ("--tier", "--max-running", "--kv-host", "--ep", "--dmtp5", "--tokenizer", "--script-filter", "--max-context"):
             self.assertNotIn(flag, N.ENGINE_FLAGS.values())
+        # the PR engine's start (a community GGUF): its own flags only
+        gg = N.plan_nemochonk([card(0, 16)], 64.0, mtp=True, mtp_gguf="/m/mtp.gguf", mmproj="/m/mmproj.gguf", kv="q8_0", elastic=True, cpu_threads=8, vram_reserve_gb=2.0)
+        self.assertLessEqual({a for a in gg["args"] if str(a).startswith("--")}, parsed)
+        self.assertEqual(gg["args"][gg["args"].index("--vram-reserve-gb") + 1], "2")
+        # one of our packs: ncx's flags only
         out = N.launch_plan("Ultra", [card(0, 16)], 64.0, tier="C", dmtp5="on", dmtp5_path="/m/D.strata", vision_path="/m/V.strata", cpu_threads=8, vram_budget_gib=14)
         flags = {a for a in out["args"] if str(a).startswith("--")}
-        self.assertLessEqual(flags, parsed)
-        self.assertIn("--mtp-dir", flags)
-        self.assertIn("--mmproj", flags)
-        self.assertIn("--cpu-threads", flags)
-        self.assertEqual(out["args"][out["args"].index("--vram-reserve-gb") + 1], "2")      # 16 GiB card, 14 GiB asked for: 2 GiB kept back
+        self.assertLessEqual(flags, set(N.PACK_ENGINE_FLAGS.values()))
+        self.assertEqual(flags, {"--ctx", "--vision", "--vision-mode", "--dmtp5", "--vram-gib", "--cpu-experts"})
+        self.assertEqual(out["args"][out["args"].index("--vram-gib") + 1], "14")
 
 
 class DraftingIsOptIn(unittest.TestCase):
@@ -209,7 +212,7 @@ class DraftingIsOptIn(unittest.TestCase):
 
     def test_no_mtp_flag_and_no_shard_without_the_opt_in(self):
         out = N.launch_plan("Ultra", [card(0, 24)], 64.0, dmtp5_path="/m/D.strata", vision_path="/m/V.strata")       # the shard is there, drafting is not asked for
-        for flag in ("--mtp", "--mtp-depth", "--mtp-dir", "--mtp-gguf"):
+        for flag in ("--mtp", "--mtp-depth", "--mtp-dir", "--mtp-gguf", "--dmtp5"):
             self.assertNotIn(flag, out["args"])
         self.assertFalse(out["dmtp5"])
         self.assertFalse(out["dmtp5_planned"])
@@ -225,7 +228,9 @@ class DraftingIsOptIn(unittest.TestCase):
     def test_opting_in_writes_the_flags(self):
         out = N.launch_plan("Ultra", [card(0, 24)], 64.0, dmtp5="on", dmtp5_path="/m/D.strata")
         a = out["args"]
-        self.assertEqual((a[a.index("--mtp") + 1], a[a.index("--mtp-depth") + 1], a[a.index("--mtp-dir") + 1]), ("1", "2", "/m/D.strata"))
+        self.assertEqual(a[a.index("--dmtp5") + 1], "/m/D.strata")
+        for flag in ("--mtp", "--mtp-depth", "--mtp-dir"):
+            self.assertNotIn(flag, a)                                   # ncx's own word is --dmtp5; the PR engine's --mtp* belongs to a GGUF
         self.assertTrue(out["dmtp5"])
         self.assertEqual(N.plan("Ultra", [8], 32, dmtp5="on")["dmtp5"], True)         # a person who asks gets it even on a small card
 
@@ -234,20 +239,16 @@ class LaunchPlan(unittest.TestCase):
     def test_a_start_on_a_24gb_card(self):
         out = N.launch_plan("Ultra", [card(0, 24)], 64.0, dmtp5="on", dmtp5_path="/m/D.strata", vision_path="/m/V.strata")
         a = out["args"]
-        self.assertEqual(a[a.index("--ctx") + 1], str(F.DEFAULT_CONTEXT))
-        self.assertEqual(a[a.index("--mtp") + 1], "1")
-        self.assertEqual(a[a.index("--mtp-dir") + 1], "/m/D.strata")
-        self.assertEqual(a[a.index("--mmproj") + 1], "/m/V.strata")
-        self.assertIn("--elastic", a)                                   # not all in video memory: the KV and the experts share it
-        self.assertNotIn("--kv", a)                                     # bf16 is the engine's own default
+        self.assertEqual(a, ["--ctx", str(F.DEFAULT_CONTEXT), "--vision", "/m/V.strata", "--vision-mode", "gpu", "--dmtp5", "/m/D.strata"])
         self.assertEqual(out["mode"], "single_gpu")
         self.assertTrue(out["dmtp5"])
+        self.assertEqual(out["engine"], "ncx")
 
     def test_q8_kv_and_a_96gb_card(self):
         out = N.launch_plan("Compact", [card(0, 96)], 128.0, kv="q8_0", dmtp5="on", dmtp5_path="/m/D.strata")
         a = out["args"]
-        self.assertEqual(a[a.index("--kv") + 1], "q8_0")
-        self.assertNotIn("--elastic", a)                                # everything fits: no borrowing
+        self.assertEqual(a, ["--ctx", str(F.DEFAULT_CONTEXT), "--dmtp5", "/m/D.strata"])
+        self.assertNotIn("--kv", a)                                     # ncx has no KV flag: it plans the KV itself
         self.assertEqual(out["tier"], "vram")
 
     def test_unified_memory_and_no_card_have_no_gpu_flags_beyond_the_engines(self):

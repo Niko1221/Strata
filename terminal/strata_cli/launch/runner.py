@@ -342,6 +342,33 @@ def apply_nemochonk_choices(cfg: dict, args: list, s: S.LaunchSettings) -> dict:
             cfg.pop(key, None)
         cfg["args"] = args
         return cfg
+    model_arg = args[args.index("--model") + 1] if "--model" in args[:-1] else ""
+    if str(model_arg).lower().endswith(".strata"):             # one of our packs: ncx's flags (nemochonk_fit.PACK_ENGINE_FLAGS); an earlier build's PR-engine flags go
+        pf = NFIT.PACK_ENGINE_FLAGS
+        for gone in ("--mtp", "--mtp-depth", "--mtp-dir", "--mtp-gguf", "--mmproj", "--elastic", "--kv", "--gpus", "--gpu-ids", "--promote", "--cpu-threads"):
+            drop(gone)
+        if s.context:
+            put(pf["ctx"], str(max(NFIT.MIN_CONTEXT, min(int(s.context), NF.MAX_CONTEXT))))
+        if s.tier not in (None, ""):
+            if NFIT.tier_flag(s.tier) != "auto":
+                cfg["nemochonk_tier"] = NFIT.tier_flag(s.tier)    # ncx plans the tiers itself: the word is the plan's and serve's, never a flag
+            else:
+                cfg.pop("nemochonk_tier", None)
+        if s.mtp == "off":
+            drop(pf["dmtp5"])
+            cfg.pop(NF.DMTP5_CONFIG_KEY, None)
+        if s.vision in ("off", "no"):
+            drop(pf["vision"])
+            drop(pf["vision_mode"])
+            for key in (NF.VISION_CONFIG_KEY, NF.VISION_DEVICE_KEY, NF.VISION_RAM_KEY):
+                cfg.pop(key, None)
+        elif s.vision in ("cpu", "gpu"):
+            if pf["vision"] in args:
+                put(pf["vision_mode"], s.vision)
+            cfg[NF.VISION_DEVICE_KEY] = s.vision
+            cfg[NF.VISION_RAM_KEY] = round(NF.gib_of(NF.VISION_FILE), 2) if s.vision == "cpu" else 0.0
+        cfg["args"] = args
+        return cfg
     flags = NFIT.ENGINE_FLAGS
     if s.kv and str(s.kv).lower() in NF.KV_FORMATS:
         kv = str(s.kv).lower()
@@ -1085,8 +1112,26 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
         cargs_n = [str(a) for a in cfg.get("args") or []]
         model_n = cargs_n[cargs_n.index("--model") + 1] if "--model" in cargs_n[:-1] else None
         _fl = _NFIT.ENGINE_FLAGS
-        mtp_file_at = next((i for i, a in enumerate(cargs_n[:-1]) if a in (_fl["mtp_file"], _fl["mtp_gguf"])), None)
-        if str(cfg.get("backend") or "").lower() == "metal":
+        is_pack = bool(model_n) and str(model_n).lower().endswith(".strata")
+        if is_pack and str(cfg.get("backend") or "").lower() != "metal":     # one of our packs: the ncx flags (nemochonk_fit.PACK_ENGINE_FLAGS): --dmtp5 FILE only on `--mtp on`, --vision FILE --vision-mode cpu|gpu
+            _pf = _NFIT.PACK_ENGINE_FLAGS
+            if s.mtp == "on" and _pf["dmtp5"] not in cargs_n:
+                shard = _NF.companion_of(model_n, _NF.DMTP5_FILE)
+                if shard is not None:
+                    cargs_n += [_pf["dmtp5"], str(shard)]
+                    cfg[_NF.DMTP5_CONFIG_KEY] = str(shard)
+            if s.vision in ("on", "gpu", "cpu", "yes") and _pf["vision"] not in cargs_n:
+                vshard = _NF.companion_of(model_n, _NF.VISION_FILE)
+                if vshard is not None:
+                    dev = s.vision if s.vision in ("cpu", "gpu") else cfg.get(_NF.VISION_DEVICE_KEY)
+                    cargs_n += [_pf["vision"], str(vshard)] + ([_pf["vision_mode"], dev] if dev in ("cpu", "gpu") else [])
+                    cfg[_NF.VISION_CONFIG_KEY] = str(vshard)
+            mtp_file_at = None
+        else:
+            mtp_file_at = next((i for i, a in enumerate(cargs_n[:-1]) if a in (_fl["mtp_file"], _fl["mtp_gguf"])), None)
+        if is_pack:
+            pass
+        elif str(cfg.get("backend") or "").lower() == "metal":
             pass                                                              # no drafting on the Mac (apply_nemochonk_choices drops it below)
         elif s.mtp == "on" and mtp_file_at is None and model_n:                   # drafting is opt-in (nemochonk_family.DEFAULT_DMTP5 is False): only `--mtp on` brings the shard in
             shard = _NF.companion_of(model_n, _NF.DMTP5_FILE)         # the DMTP5 shard beside the pack: the engine's MTP head (`--mtp 1 --mtp-depth K --mtp-dir FILE`)
@@ -1099,7 +1144,7 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
                 cfg[_NF.DMTP5_CONFIG_KEY] = str(shard)
         elif mtp_file_at is not None and not cfg.get(_NF.DMTP5_CONFIG_KEY):
             cfg[_NF.DMTP5_CONFIG_KEY] = cargs_n[mtp_file_at + 1]
-        if s.vision in ("on", "gpu", "cpu", "yes") and model_n and _fl["mmproj"] not in cargs_n:
+        if not is_pack and s.vision in ("on", "gpu", "cpu", "yes") and model_n and _fl["mmproj"] not in cargs_n:
             vshard = _NF.companion_of(model_n, _NF.VISION_FILE)
             if vshard is not None:
                 cargs_n += [_fl["mmproj"], str(vshard)]

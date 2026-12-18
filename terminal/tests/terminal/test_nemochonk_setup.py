@@ -151,14 +151,16 @@ class Install(unittest.TestCase):
                 self.assertEqual(args[args.index("--ctx") + 1], "65536")
                 self.assertEqual(cfg["nemochonk_plan"]["tier_mode"], tier, (vram, ram))
                 self.assertEqual(cfg["model_name"], "nemochonk-compact")
-                self.assertNotIn("--mtp-dir", args)                                 # drafting is opt-in: no shard flag, no --mtp (F.DEFAULT_DMTP5 is False)
+                self.assertNotIn("--dmtp5", args)                                   # drafting is opt-in: no shard flag (F.DEFAULT_DMTP5 is False)
                 self.assertNotIn("--mtp", args)
-                self.assertIn("--mmproj", args)
+                self.assertEqual(args[args.index("--vision") + 1], str(folder / F.VISION_FILE))        # ncx's flags: --vision PACK --vision-mode cpu|gpu
+                self.assertEqual(args[args.index("--vision-mode") + 1], "gpu" if vram >= 24.0 else "cpu", vram)
+                self.assertNotIn("--mmproj", args)
                 self.assertEqual(cfg[F.VISION_DEVICE_KEY], "gpu" if vram >= 24.0 else "cpu", vram)          # the owner rule: under 24 GB pictures are read on the processor
                 self.assertEqual(cfg[F.VISION_RAM_KEY], 0.0 if vram >= 24.0 else 1.62, vram)
                 self.assertEqual(cfg[F.VISION_CONFIG_KEY], str(folder / F.VISION_FILE))
                 self.assertTrue(cfg["tokenizer"].endswith("tokenizer"))
-                for bad in ("--tier", "--max-running", "--kv-host", "--ep", "--dmtp5", "--tokenizer", "--max-context"):
+                for bad in ("--tier", "--max-running", "--kv-host", "--ep", "--tokenizer", "--max-context", "--promote", "--elastic", "--gpus", "--kv"):
                     self.assertNotIn(bad, args)
 
 
@@ -178,8 +180,8 @@ class Install(unittest.TestCase):
                 with mock.patch.object(strata_setup, "verify_sha256"), mock.patch.object(strata_setup, "done", return_value=True),                         mock.patch.object(strata_setup, "download", side_effect=AssertionError("the DMTP5 shard must not be downloaded unless drafting is on")):
                     self.assertEqual(self.run_install(a, nv, 64.0, home_dir), 0, mtp)
                 cfg = json.loads((home_dir / "strata-nemochonk-compact.json").read_text(encoding="utf-8"))
-                self.assertEqual("--mtp-dir" in cfg["args"], want, mtp)
-                self.assertEqual("--mtp" in cfg["args"], want, mtp)
+                self.assertEqual("--dmtp5" in cfg["args"], want, mtp)
+                self.assertNotIn("--mtp", cfg["args"])
                 self.assertEqual(F.DMTP5_CONFIG_KEY in cfg, want, mtp)
 
 
