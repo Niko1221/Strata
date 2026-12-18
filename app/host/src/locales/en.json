@@ -3692,5 +3692,14 @@
   "s9215": "Remove \"{0}\" from your library?",
   "s9216": "Share on local network",
   "s9217": "Switch between installed engine versions or remove unused ones.",
-  "s9218": "A model is running. Unload it in Models first, then try again."
+  "s9218": "A model is running. Unload it in Models first, then try again.",
+  "s9219": "Run limit",
+  "s9220": "The clock time a run must stop by",
+  "s9221": "Start {0} → Stop {1} · {2}",
+  "s9222": "Leave empty for the default 15-minute limit. Set a time to let a run work longer, up to the next day.",
+  "s9223": "The stop time cannot be worked out for this schedule — change the schedule above.",
+  "s9224": "Each run may last up to {0}",
+  "s9225": "{0} h",
+  "s9226": "{0} h {1} min",
+  "s9227": "{0} min"
 }

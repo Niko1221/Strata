@@ -3,6 +3,7 @@ import { Icon } from './ui';
 import { Markdown } from './Markdown';
 import { ErrorNotice } from './ui';
 import type { Task } from '../lib/tasks';
+import { durationText } from '../lib/tasks';
 
 const FREQUENCY: Record<string, string> = { hourly: 'Every hour', daily: 'Every day', weekdays: 'Weekdays', weekly: 'Every week' };
 const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
@@ -33,7 +34,8 @@ export function TaskDetail({ task }: { task: Task }) {
     <h2 className="task-name">{task.title}</h2>
     <section className="st-card task-facts" aria-label={tr("Task summary")}>
       <div><span className="label">{tr("Schedule")}</span><strong><Icon name="clock" size={16}/>{scheduleText(task)}</strong>
-        <span className="small muted">{tr(state === 'paused' ? 'Paused' : task.nextRunAt ? tr("Next: {0}", [when(task.nextRunAt)]) : 'Calculating the next run…')}</span></div>
+        <span className="small muted">{tr(state === 'paused' ? 'Paused' : task.nextRunAt ? tr("Next: {0}", [when(task.nextRunAt)]) : 'Calculating the next run…')}</span>
+        {task.timeoutMs ? <span className="small muted">{tr("Each run may last up to {0}", [durationText(task.timeoutMs)])}</span> : null}</div>
       <div><span className="label">{tr("What it may do")}</span><strong><Icon name="shield" size={16}/>{tr(MODE[task.mode ?? 'plan'])}</strong></div>
       <div><span className="label">{tr("Last result")}</span><strong className={result.tone}>{result.tone === 'is-good' ? <Icon name="check" size={16}/> : null}{tr(result.label)}</strong>
         <span className="small muted">{when(task.lastRunAt)}</span></div>
