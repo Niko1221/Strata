@@ -18,6 +18,8 @@
 #include "../../include/strata/nemochonk/nemochonk_kernels.hpp"
 #endif
 
+#include "nemochonk_cuda_stage.cuh"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -642,6 +644,9 @@ void gdp_p3_forward(
         gdp_p3_chunk64_wy_forward(stream, q_seq, k_seq, v_seq, beta_seq, decay_seq, s_init, out_seq, s_final, T, H, Dk, Dv, P);
         return;
     }
+#if (defined(__CUDACC__) || defined(__HIPCC__)) && !defined(NEMOCHONK_SIM_GPU)
+    const auto native_st = stream.native_handle();
+#endif
     stream.enqueue([=]() {
         if (T == 0u) {
             if (s_final != s_init) {
@@ -650,13 +655,30 @@ void gdp_p3_forward(
             return;
         }
 #if (defined(__CUDACC__) || defined(__HIPCC__)) && !defined(NEMOCHONK_SIM_GPU)
-        if (Dv % 8u == 0u && Dk <= 256u) {
-            const dim3 grid(H, Dv / 8u);
-            const dim3 block(Dk);
-            dev::gdp_p3_row_tile_kernel<8u><<<grid, block, 0, stream.native_handle()>>>(
-                q_seq, k_seq, v_seq, beta_seq, decay_seq, s_init, out_seq, s_final, T, H, Dk, Dv, P
-            );
-            return;
+        // Real device scan: one CTA per (head, 8-row V slice), Dk lanes (full warps,
+        // <= 4 warps because `sm_reduce` holds 4 partials per row).
+        if (Dv % 8u == 0u && Dk % 32u == 0u && Dk <= 128u) {
+            devstage::Stager sg(native_st);
+            const size_t state_n = static_cast<size_t>(H) * Dv * Dk;
+            const float* d_q  = sg.in(q_seq, static_cast<size_t>(T) * H * Dk);
+            const float* d_k  = sg.in(k_seq, static_cast<size_t>(T) * H * P * Dk);
+            const float* d_v  = sg.in(v_seq, static_cast<size_t>(T) * H * P * Dv);
+            const float* d_b  = sg.in(beta_seq, static_cast<size_t>(T) * H * P);
+            const float* d_dc = sg.in(decay_seq, static_cast<size_t>(T) * H);
+            const float* d_s0 = sg.in(s_init, state_n);
+            float*       d_o  = sg.out(out_seq, static_cast<size_t>(T) * H * Dv);
+            float*       d_s1 = sg.out(s_final, state_n);
+            if (sg.ok()) {
+                const dim3 grid(H, Dv / 8u);
+                const dim3 block(Dk);
+                dev::gdp_p3_row_tile_kernel<8u><<<grid, block, 0, native_st>>>(
+                    d_q, d_k, d_v, d_b, d_dc, d_s0, d_o, d_s1, T, H, Dk, Dv, P
+                );
+            }
+            const bool dev_ok = sg.finish("gdp_p3_row_tile_kernel");
+            gpu::note_device_launch(dev_ok);
+            if (dev_ok) return;
+            // fall through to the host scan on any CUDA failure (counted in device_fallbacks)
         }
 #endif
         // Row-decoupled `[8, 128]` register-tile scan (or smaller `Dv` tile on compact fixtures)

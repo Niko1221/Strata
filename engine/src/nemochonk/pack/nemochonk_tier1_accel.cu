@@ -300,7 +300,7 @@ __global__ void blackwell_mxfp4_mxfp8_block_scale_gemm_kernel(
                         const uint8_t bv = smem_w[stage][nr * 32u + sub * 16u + j];
                         const float a0 = fp8_e4m3_to_fp32(smem_a[stage][mr * 64u + sub * 32u + 2u * j + 0u]);
                         const float a1 = fp8_e4m3_to_fp32(smem_a[stage][mr * 64u + sub * 32u + 2u * j + 1u]);
-                        bsum += kMxfp4E2m1Lut[bv & 0x0Fu] * a0 + kMxfp4E2m1Lut[(bv >> 4) & 0x0Fu] * a1;
+                        bsum += mxfp4_nib_e2m1_f32(bv & 0x0Fu) * a0 + mxfp4_nib_e2m1_f32((bv >> 4) & 0x0Fu) * a1;
                     }
                     sum += (sa * sw) * bsum;
                 }
