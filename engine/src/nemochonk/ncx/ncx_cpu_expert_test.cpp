@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <random>
 #include <string>
 #include <thread>
@@ -131,6 +132,13 @@ void acc_err(Err& e, const float* y, const double* r) {
     e.maxrel_l2 = std::max(e.maxrel_l2, d > 0 ? std::sqrt(n / d) : 0.0);
 }
 
+// "avx512q" = avx512 + int8 activations
+bool select_isa(ncx::NcxCpuExpertPool& pool, const char* isa) {
+    if (!std::strcmp(isa, "avx512q")) return pool.force_isa("avx512") && pool.set_int8(true);
+    pool.set_int8(false);
+    return pool.force_isa(isa);
+}
+
 double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 std::string pair_name(int c1, int c2) {
@@ -146,7 +154,7 @@ int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: %s <pack.strata> [--n-acc N] [--n-bench N] [--threads 1,8,16] [--iters N] [--gpu]\n", argv[0]); return 1; }
     std::string path = argv[1];
     int n_acc = 60, n_bench = 480, iters = 3, seed = 1;
-    bool gpu = false;
+    bool gpu = false, indep = false;
     std::vector<int> thr = {1, 8, 16};
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
@@ -156,6 +164,7 @@ int main(int argc, char** argv) {
         else if (a == "--iters") iters = std::atoi(nx());
         else if (a == "--seed") seed = std::atoi(nx());
         else if (a == "--gpu") gpu = true;
+        else if (a == "--indep") indep = true;
         else if (a == "--threads") {
             thr.clear();
             std::string s = nx();
@@ -255,7 +264,7 @@ int main(int argc, char** argv) {
 
     // ---- accuracy per ISA ----
     int fails = 0;
-    const char* isas[] = {"scalar", "avx2", "avx512"};
+    const char* isas[] = {"scalar", "avx2", "avx512", "avx512q"};
     std::vector<float> ycpu((size_t)NA * L);
     std::vector<float> ybest;
     std::string best_isa;
@@ -265,7 +274,8 @@ int main(int argc, char** argv) {
         std::printf("\n== accuracy vs double reference (rel L2 = ||y-ref||/||ref|| pooled; max per expert) ==\n");
         std::printf("%-7s %-8s %4s %12s %12s %12s\n", "isa", "pair", "n", "max_abs", "relL2_pool", "relL2_max");
         for (const char* isa : isas) {
-            if (!pool.force_isa(isa)) { std::printf("%-7s (not supported)\n", isa); continue; }
+            if (!select_isa(pool, isa)) { std::printf("%-7s (not supported)\n", isa); continue; }
+            const bool qmode = !std::strcmp(isa, "avx512q");
             std::fill(ycpu.begin(), ycpu.end(), NAN);
             auto jobs = make_jobs(acc_ids, acc_ptr, zs.data(), L, ycpu.data());
             pool.run(jobs.data(), (int)jobs.size());
@@ -281,11 +291,23 @@ int main(int argc, char** argv) {
                             (int)std::count_if(acc_ids.begin(), acc_ids.end(), [&](size_t id) { return pk.experts[id].c1 == kv.first.first && pk.experts[id].c2 == kv.first.second; }),
                             kv.second.maxabs, std::sqrt(kv.second.num / kv.second.den), kv.second.maxrel_l2);
             const double rl = std::sqrt(all.num / all.den);
-            const bool ok = std::isfinite(rl) && all.maxrel_l2 < 1e-4;
+            const bool ok = std::isfinite(rl) && all.maxrel_l2 < (qmode ? 2e-2 : 1e-4);
             std::printf("%-7s %-8s %4d %12.4e %12.4e %12.4e  %s\n", isa, "ALL", NA, all.maxabs, rl, all.maxrel_l2, ok ? "PASS" : "FAIL");
             if (!ok) ++fails;
-            ybest = ycpu;
-            best_isa = isa;
+            // the row-split layouts (few jobs per run) must give bit-identical results to the whole-expert layout
+            {
+                std::vector<float> y2((size_t)NA * L, NAN);
+                auto j2 = make_jobs(acc_ids, acc_ptr, zs.data(), L, y2.data());
+                int o = 0, g = 1;
+                while (o < NA) { const int c = std::min(g, NA - o); pool.run(j2.data() + o, c); o += c; g = g % 7 + 1; }
+                size_t mism = 0;
+                for (size_t i = 0; i < y2.size(); ++i) if (std::memcmp(&y2[i], &ycpu[i], 4) != 0) ++mism;
+                std::printf("%-7s split-layout runs (n=1..7 per call) vs one batch: %zu / %zu floats differ  %s\n", isa, mism, y2.size(),
+                            mism ? "FAIL" : "PASS");
+                if (mism) ++fails;
+            }
+            if (!qmode) ybest = ycpu;
+            if (!qmode) best_isa = isa;
         }
     }
 
@@ -357,14 +379,35 @@ int main(int argc, char** argv) {
     std::printf("%-7s %3s %-10s %5s %10s %10s %10s\n", "isa", "thr", "mode", "n", "ms/run", "experts/s", "GiB/s");
     for (int T : thr) {
         ncx::NcxCpuExpertPool pool(T, pk.e8p);
-        for (const char* isa : {"avx512", "avx2"}) {
-            if (!pool.force_isa(isa)) continue;
+        for (const char* isa : {"avx512q", "avx512", "avx2"}) {
+            if (!select_isa(pool, isa)) continue;
             // whole bench set in one run()
             auto jobs = make_jobs(bench_ids, bench_ptr, zb.data(), L, yb.data());
             pool.run(jobs.data(), NB);  // warm (page-in)
             double best = 1e30;
             for (int it = 0; it < iters; ++it) { const double a = now_s(); pool.run(jobs.data(), NB); best = std::min(best, now_s() - a); }
             std::printf("%-7s %3d %-10s %5d %10.2f %10.0f %10.2f\n", isa, T, "batch-all", NB, best * 1e3, NB / best, bench_bytes / best / 1073741824.0);
+            if (T > 1 && indep) {
+                // scaling check without the shared pool: T plain threads, each with a 1-thread pool on its own slice
+                std::vector<std::unique_ptr<ncx::NcxCpuExpertPool>> pp;
+                for (int t = 0; t < T; ++t) {
+                    pp.emplace_back(new ncx::NcxCpuExpertPool(1, pk.e8p));
+                    select_isa(*pp.back(), isa);
+                }
+                double bi = 1e30;
+                for (int it = 0; it < iters; ++it) {
+                    const double a = now_s();
+                    std::vector<std::thread> th;
+                    for (int t = 0; t < T; ++t)
+                        th.emplace_back([&, t] {
+                            const int lo = NB * t / T, hi = NB * (t + 1) / T;
+                            pp[(size_t)t]->run(jobs.data() + lo, hi - lo);
+                        });
+                    for (auto& x : th) x.join();
+                    bi = std::min(bi, now_s() - a);
+                }
+                std::printf("%-7s %3d %-10s %5d %10.2f %10.0f %10.2f\n", isa, T, "indep-thr", NB, bi * 1e3, NB / bi, bench_bytes / bi / 1073741824.0);
+            }
             // per codec pair
             std::map<std::pair<int, int>, std::vector<int>> pj;
             for (int j = 0; j < NB; ++j) pj[{jobs[(size_t)j].c1, jobs[(size_t)j].c2}].push_back(j);

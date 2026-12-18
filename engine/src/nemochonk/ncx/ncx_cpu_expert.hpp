@@ -37,6 +37,11 @@ public:
     const char* isa() const;  // "avx512", "avx2" or "scalar"
     // force a kernel set ("avx512", "avx2", "scalar"); returns false if the CPU lacks it. For tests.
     bool force_isa(const char* name);
+    // Optional int8-activation kernels for S2_E8P / S3_K (activations quantised per 64-block, ~4e-3 rel. L2 error vs
+    // ~2e-7 for float, faster per core). Needs AVX-512 VNNI+VBMI and the avx512 ISA; returns whether it is active.
+    // Default off (env NCX_CPU_INT8=1 turns it on).
+    bool set_int8(bool on);
+    bool int8() const;
 
     struct Impl;
 private:

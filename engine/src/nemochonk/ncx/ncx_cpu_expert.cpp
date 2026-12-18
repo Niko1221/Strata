@@ -134,6 +134,8 @@ bool cpu_has(const char* what) {
     if (!std::strcmp(what, "avx512"))
         return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512vl") &&
                __builtin_cpu_supports("avx512dq") && __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+    if (!std::strcmp(what, "avx512vnni"))
+        return cpu_has("avx512") && __builtin_cpu_supports("avx512vnni") && __builtin_cpu_supports("avx512vbmi");
 #endif
     return false;
 #elif defined(_M_X64)
@@ -148,6 +150,7 @@ bool cpu_has(const char* what) {
     if (!std::strcmp(what, "avx2")) return avx2;
     if (!std::strcmp(what, "avx512"))
         return avx2 && zmm && ((r7[1] >> 16) & 1) && ((r7[1] >> 30) & 1) && ((r7[1] >> 31) & 1) && ((r7[1] >> 17) & 1);
+    if (!std::strcmp(what, "avx512vnni")) return cpu_has("avx512") && ((r7[2] >> 11) & 1) && ((r7[2] >> 1) & 1);
     return false;
 #else
     (void)what;
@@ -166,11 +169,11 @@ struct NcxCpuExpertPool::Impl {
 
     // ticket = gen (24 bit) | total items (20 bit) | next item (20 bit); claimed with CAS so a late worker of an
     // older generation can never take an item of a newer one
-    std::atomic<uint64_t> ticket{0};
-    std::atomic<uint32_t> wake_gen{0};
+    alignas(64) std::atomic<uint64_t> ticket{0};
+    alignas(64) std::atomic<uint32_t> wake_gen{0};
     std::atomic<int> sleepers{0};
     std::atomic<bool> stop{false};
-    std::atomic<int> done{0};
+    alignas(64) std::atomic<int> done{0};
     uint32_t gen = 0;
 
     // batch (stable while its generation runs)
@@ -182,15 +185,32 @@ struct NcxCpuExpertPool::Impl {
     std::unique_ptr<std::atomic<int>[]> p1_left;   // per job
     int p1_cap = 0;
 
+    // int8 activation mode (S2_E8P / S3_K kernels that take QAct)
+    RowsDotQFn qdot = nullptr;
+    bool use_q = false;
+    struct QBuf {
+        std::vector<int8_t> qn, qs;
+        std::vector<float> d, s;
+        void resize(size_t n) { qn.resize(n); qs.resize(n); d.resize(n / 64); s.resize(n / 64); }
+        QAct at(size_t off) const { return QAct{qn.data() + off, qs.data() + off, d.data() + off / 64, s.data() + off / 64}; }
+    };
+    QBuf q1, q2;                 // q1: [n][768] W1 inputs, q2: [n][4096] W2 inputs
+    std::vector<int> q1idx;      // job -> row of q1
+
     static constexpr uint64_t MASK20 = 0xFFFFFull;
 
-    void do_item(int it) {
-        const int n1 = n * P1_ITEMS;
-        if (it < n1) {
-            const int j = it / P1_ITEMS, b = it % P1_ITEMS;
-            const NcxCpuExpertJob& jb = jobs[j];
+    // item layout of the current batch: whole-expert items (many jobs) or row-split W1/W2 items (few jobs)
+    bool whole = false;
+    int m1 = 1, m2 = 1;          // FWHT blocks per W1 item, 16-row groups per W2 item
+    int i1 = P1_ITEMS, i2 = P2_ITEMS;  // items per job in each phase
+
+    // W1 rows [b*128, (b+nb)*128) of job j -> act -> FWHT -> a (and its int8 copy)
+    void w1_blocks(int j, int b, int nb) {
+        const NcxCpuExpertJob& jb = jobs[j];
+        for (int bb = b; bb < b + nb; ++bb) {
             alignas(64) float h[P1_BLK];
-            dot(T, jb.c1, jb.slab, W1_ROWS, W1_COLS, b * P1_BLK, P1_BLK, x1[(size_t)j], h);
+            if (use_q) qdot(T, jb.c1, jb.slab, W1_ROWS, W1_COLS, bb * P1_BLK, P1_BLK, x1[(size_t)j], q1.at((size_t)q1idx[(size_t)j] * W1_COLS), h);
+            else dot(T, jb.c1, jb.slab, W1_ROWS, W1_COLS, bb * P1_BLK, P1_BLK, x1[(size_t)j], h);
             for (int i = 0; i < P1_BLK; ++i) {
                 const float v = h[i];
                 float r = 0.f;
@@ -198,15 +218,36 @@ struct NcxCpuExpertPool::Impl {
                 h[i] = r * r;
             }
             if (jb.flags & 2) fwht128(h);
-            std::memcpy(a_buf.data() + (size_t)j * W1_ROWS + (size_t)b * P1_BLK, h, sizeof(h));
+            const size_t off = (size_t)j * W1_ROWS + (size_t)bb * P1_BLK;
+            std::memcpy(a_buf.data() + off, h, sizeof(h));
+            if (use_q) quant_act(h, P1_BLK, q2.qn.data() + off, q2.qs.data() + off, q2.d.data() + off / 64, q2.s.data() + off / 64);
+        }
+    }
+    void w2_rows(int j, int r0, int nr) {
+        const NcxCpuExpertJob& jb = jobs[j];
+        if (use_q)
+            qdot(T, jb.c2, jb.slab + jb.w2off, W2_ROWS, W2_COLS, r0, nr, a_buf.data() + (size_t)j * W1_ROWS,
+                 q2.at((size_t)j * W1_ROWS), jb.y + r0);
+        else
+            dot(T, jb.c2, jb.slab + jb.w2off, W2_ROWS, W2_COLS, r0, nr, a_buf.data() + (size_t)j * W1_ROWS, jb.y + r0);
+    }
+
+    void do_item(int it) {
+        if (whole) {
+            w1_blocks(it, 0, P1_ITEMS);
+            w2_rows(it, 0, W2_ROWS);
+            return;
+        }
+        const int n1 = n * i1;
+        if (it < n1) {
+            const int j = it / i1, b = it % i1;
+            w1_blocks(j, b * m1, m1);
             p1_left[j].fetch_sub(1, std::memory_order_release);
         } else {
-            const int i2 = it - n1;
-            const int j = i2 / P2_ITEMS, b = i2 % P2_ITEMS;
+            const int k = it - n1;
+            const int j = k / i2, b = k % i2;
             while (p1_left[j].load(std::memory_order_acquire) != 0) NCX_CPU_PAUSE();
-            const NcxCpuExpertJob& jb = jobs[j];
-            dot(T, jb.c2, jb.slab + jb.w2off, W2_ROWS, W2_COLS, b * P2_BLK, P2_BLK, a_buf.data() + (size_t)j * W1_ROWS,
-                jb.y + (size_t)b * P2_BLK);
+            w2_rows(j, b * P2_BLK * m2, P2_BLK * m2);
         }
     }
 
@@ -262,6 +303,7 @@ NcxCpuExpertPool::NcxCpuExpertPool(int threads, const uint8_t* e8p) : p_(new Imp
     if (!(force && force_isa(force))) {
         if (!force_isa("avx512") && !force_isa("avx2")) force_isa("scalar");
     }
+    if (const char* s = std::getenv("NCX_CPU_INT8")) set_int8(std::atoi(s) != 0);
     for (int i = 1; i < I.nthreads; ++i) I.workers.emplace_back([&I] { I.worker_main(); });
 }
 
@@ -278,23 +320,50 @@ const char* NcxCpuExpertPool::isa() const { return p_->isa_name; }
 
 bool NcxCpuExpertPool::force_isa(const char* name) {
     Impl& I = *p_;
-    if (!std::strcmp(name, "scalar")) { I.dot = rows_dot_scalar; I.isa_name = "scalar"; return true; }
+    if (!std::strcmp(name, "scalar")) { I.dot = rows_dot_scalar; I.isa_name = "scalar"; I.use_q = false; return true; }
 #if defined(NCX_CPUX_HAVE_X86)
-    if (!std::strcmp(name, "avx2") && cpu_has("avx2")) { I.dot = rows_dot_avx2; I.isa_name = "avx2"; return true; }
+    if (!std::strcmp(name, "avx2") && cpu_has("avx2")) { I.dot = rows_dot_avx2; I.isa_name = "avx2"; I.use_q = false; return true; }
     if (!std::strcmp(name, "avx512") && cpu_has("avx512")) { I.dot = rows_dot_avx512; I.isa_name = "avx512"; return true; }
 #endif
     return false;
 }
 
+bool NcxCpuExpertPool::set_int8(bool on) {
+    Impl& I = *p_;
+    I.use_q = false;
+#if defined(NCX_CPUX_HAVE_X86)
+    if (on && I.dot == rows_dot_avx512 && cpu_has("avx512vnni")) {
+        I.qdot = rows_dot_q_avx512vnni;
+        I.use_q = true;
+    }
+#endif
+    (void)on;
+    return I.use_q;
+}
+bool NcxCpuExpertPool::int8() const { return p_->use_q; }
+
 void NcxCpuExpertPool::run(const NcxCpuExpertJob* jobs, int n) {
     if (n <= 0) return;
     Impl& I = *p_;
-    const int total = n * (P1_ITEMS + P2_ITEMS);
-    if (total > (int)Impl::MASK20) {  // split huge batches
-        const int per = (int)(Impl::MASK20 / (P1_ITEMS + P2_ITEMS));
-        for (int o = 0; o < n; o += per) run(jobs + o, std::min(per, n - o));
+    if (n > 65536) {  // keep the item count inside the 20-bit ticket field
+        for (int o = 0; o < n; o += 65536) run(jobs + o, std::min(65536, n - o));
         return;
     }
+    // Item layout. Many jobs: one item = one whole expert (long sequential slab streams, no phase wait). Few jobs:
+    // row-split items, sized for ~4 items per thread in each phase.
+    const int nt = I.nthreads;
+    I.whole = (nt == 1) || (n >= 2 * nt);
+    I.m1 = 1;
+    I.m2 = 1;
+    if (!I.whole) {
+        const int want = 4 * nt;
+        while (I.m1 < 8 && n * (P1_ITEMS / (I.m1 * 2)) >= want) I.m1 *= 2;
+        for (int c : {2, 3, 4, 6, 8, 12})
+            if (n * (P2_ITEMS / c) >= want) I.m2 = c;
+    }
+    I.i1 = P1_ITEMS / I.m1;
+    I.i2 = P2_ITEMS / I.m2;
+    const int total = I.whole ? n : n * (I.i1 + I.i2);
     I.jobs = jobs;
     I.n = n;
     I.x1.resize((size_t)n);
@@ -309,7 +378,7 @@ void NcxCpuExpertPool::run(const NcxCpuExpertJob* jobs, int n) {
     size_t zi = 0;
     for (int j = 0; j < n; ++j) {
         const NcxCpuExpertJob& jb = jobs[j];
-        I.p1_left[j].store(P1_ITEMS, std::memory_order_relaxed);
+        I.p1_left[j].store(I.i1, std::memory_order_relaxed);
         if (!(jb.flags & 1)) { I.x1[(size_t)j] = jb.z; continue; }
         if (jb.zh) { I.x1[(size_t)j] = jb.zh; continue; }
         // jobs sharing the same z (same token, adjacent in the list) share one transform
@@ -322,6 +391,25 @@ void NcxCpuExpertPool::run(const NcxCpuExpertJob* jobs, int n) {
         std::memcpy(d, jb.z, W1_COLS * sizeof(float));
         for (int b = 0; b < W1_COLS; b += 128) fwht128(d + b);
         I.x1[(size_t)j] = d;
+    }
+    if (I.use_q) {
+        // quantise each distinct W1 input once
+        I.q1idx.resize((size_t)n);
+        I.q1.resize((size_t)n * W1_COLS);
+        I.q2.resize((size_t)n * W1_ROWS);
+        int nq = 0;
+        for (int j = 0; j < n; ++j) {
+            int found = -1;
+            for (int k = std::max(0, j - 16); k < j; ++k)
+                if (I.x1[(size_t)k] == I.x1[(size_t)j]) { found = I.q1idx[(size_t)k]; break; }
+            if (found < 0) {
+                found = nq++;
+                const size_t off = (size_t)found * W1_COLS;
+                quant_act(I.x1[(size_t)j], W1_COLS, I.q1.qn.data() + off, I.q1.qs.data() + off, I.q1.d.data() + off / 64,
+                          I.q1.s.data() + off / 64);
+            }
+            I.q1idx[(size_t)j] = found;
+        }
     }
     I.done.store(0, std::memory_order_relaxed);
     I.gen = (I.gen + 1) & 0xFFFFFFu;
