@@ -151,7 +151,7 @@ HY4_SHAPE = "hy4"
 INKLING_SHAPE = "inkling2"
 #: inclusionAI Ling-3.2-Air is the third one (`strata-ling32`, component id strata-ling32 by the general rule): own program, no Qwen geometry, `--version` names it.
 LING32_SHAPE = "ling32"
-#: Mistral 5 NemoChonk-Nano-95B-A7B is the fourth one (`strata-nemochonk`, component id strata-nemochonk by the general rule): own program, no Qwen geometry, `--version` names it.
+#: Mistral 5 NemoChonk-Nano-95B-A7B is the fourth (`strata-nemochonk`, component id strata-nemochonk by the general rule): own program, no Qwen geometry, `--version` names it.
 NEMOCHONK_SHAPE = "nemochonk"
 CUSTOM_SHAPES = frozenset({HY4_SHAPE, INKLING_SHAPE, LING32_SHAPE, NEMOCHONK_SHAPE})
 
@@ -297,7 +297,7 @@ def _test_start(exe: Path, timeout: float = 120.0, shape: str | None = None) -> 
         if not first.startswith("strata-ling32"):
             return False, NO_SHAPE_ANSWER
     elif shape == NEMOCHONK_SHAPE:
-        # NemoChonk's engine has no Qwen geometry: `strata-nemochonk --version` names it ("strata-nemochonk <version> (.strata v1.2/v3.1 ...)")
+        # NemoChonk-Nano-95B-A7B's engine has no Qwen geometry either: `strata-nemochonk --version` names it ("strata-nemochonk <version> ...")
         if not first.startswith("strata-nemochonk"):
             return False, NO_SHAPE_ANSWER
     elif shape:
