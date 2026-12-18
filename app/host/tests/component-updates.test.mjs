@@ -390,6 +390,50 @@ test('packaged: an app update that ends the app is recorded as finished by the n
   } finally { if (before === undefined) delete process.env.STRATA_APP_VERSION; else process.env.STRATA_APP_VERSION = before; await f.native.close(); f.cleanup(); }
 });
 
+test('#10194: an app update whose installer could not be started says why, with the Windows error number the shell recorded', async () => {
+  const before = { v: process.env.STRATA_APP_VERSION, f: process.env.STRATA_APP_UPDATE_FAILURE_FILE };
+  process.env.STRATA_APP_VERSION = '0.2.33';
+  const f = fixture({ withApp: true, appInstall: () => new Promise(() => {}) });
+  try {
+    await f.native.refresh(true);
+    const started = f.native.operation('update-strata', {});
+    await new Promise(r => setTimeout(r, 60));
+    const saved = JSON.parse(readFileSync(join(f.data, 'native-jobs.json'), 'utf8')).find(j => j.id === started.id);
+    assert.equal(saved.appUpdateFrom, '0.2.33');
+    // the shell could not start the installer (updater.rs write_failure_record), started Strata again as 0.2.33, and named the file for the new host
+    const record = join(f.data, 'app-update-failure.json');
+    const reason = 'could not start the installer: Windows blocked the installer under an application control policy (Smart App Control, App Control for Business or AppLocker) (Windows error 4551)';
+    writeFileSync(record, JSON.stringify({ from: '0.2.33', to: saved.appUpdateTo ?? '0.2.34', reason, at: 1 }));
+    process.env.STRATA_APP_UPDATE_FAILURE_FILE = record;
+    const again = createNativeControl({ control: f.control, directory: f.data, spawnProcess: () => { throw new Error('no process'); }, fetcher: async () => Response.json({}), requests: () => [] });
+    const job = again.state().jobs.find(j => j.id === started.id);
+    assert.equal(job.state, 'error');
+    assert.match(job.error, /Windows would not start the installer, so Strata is still 0\.2\.33/);
+    assert.match(job.error, /Windows error 4551/, 'the number the shell recorded is in the message');
+    assert.match(job.error, /not code-signed.*Smart App Control/s, 'and the policy block says what it is');
+    assert.doesNotMatch(job.error, /started again/, 'no longer the unexplained sentence');
+    assert.equal(existsSync(record), false, 'the record is said once and removed');
+    await again.close();
+    // no record (an installer that started and failed, or an older shell): the sentence points at the log line that holds the reason
+    delete process.env.STRATA_APP_UPDATE_FAILURE_FILE;
+    const plain = createNativeControl({ control: f.control, directory: f.data, spawnProcess: () => { throw new Error('no process'); }, fetcher: async () => Response.json({}), requests: () => [] });
+    const none = plain.state().jobs.find(j => j.id === started.id);
+    assert.match(none.error, /old version 0\.2\.33 started again/);
+    assert.match(none.error, /Save logs.*\[shell\] app update:/s);
+    await plain.close();
+    // a record about another update is not used
+    writeFileSync(record, JSON.stringify({ from: '0.2.30', to: '0.2.31', reason: 'old news (Windows error 5)', at: 1 }));
+    process.env.STRATA_APP_UPDATE_FAILURE_FILE = record;
+    const other = createNativeControl({ control: f.control, directory: f.data, spawnProcess: () => { throw new Error('no process'); }, fetcher: async () => Response.json({}), requests: () => [] });
+    assert.doesNotMatch(other.state().jobs.find(j => j.id === started.id).error, /old news/);
+    await other.close();
+  } finally {
+    if (before.v === undefined) delete process.env.STRATA_APP_VERSION; else process.env.STRATA_APP_VERSION = before.v;
+    if (before.f === undefined) delete process.env.STRATA_APP_UPDATE_FAILURE_FILE; else process.env.STRATA_APP_UPDATE_FAILURE_FILE = before.f;
+    await f.native.close(); f.cleanup();
+  }
+});
+
 test('packaged: an update job an OLDER host left running is finished when the app program file is newer than the job', async () => {
   // <install>/strata-desktop(.exe) as seen from <install>/host; native-control.mjs looks for the name of the platform it runs on
   const exe = new URL(process.platform === 'win32' ? '../../strata-desktop.exe' : '../../strata-desktop', import.meta.url);
