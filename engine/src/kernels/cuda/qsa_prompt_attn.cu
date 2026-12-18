@@ -6615,7 +6615,9 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
                 return launch_wmma_halo_kv<2>(q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream);
             if (pools.k_q != nullptr && pools.k_scale != nullptr && pools.v_q4 != nullptr)
                 return launch_wmma_halo_kv<3>(q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream);
-            if (pools.k_pool != nullptr && pools.v_pool != nullptr && pools.k_q == nullptr && pools.k_q4 == nullptr)
+            // Halo's 16-bit WMMA path loads raw FP16. Keep BF16 on the format-aware fallback.
+            if (pools.storage == memory::KvFormat::Fp16 && pools.k_pool != nullptr && pools.v_pool != nullptr &&
+                pools.k_q == nullptr && pools.k_q4 == nullptr)
                 return launch_wmma_halo_kv<0>(q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream);
         }
     }
