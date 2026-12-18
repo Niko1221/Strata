@@ -20,6 +20,7 @@ import { ContextOptimizerSetting } from '../components/ContextOptimizerSetting';
 import { RamReserveSetting } from '../components/RamReserveSetting';
 import { HelperLimitSetting } from '../components/HelperLimitSetting';
 import { MaxHelpersSetting } from '../components/MaxHelpersSetting';
+import { HelperModelSetting } from '../components/HelperModelSetting';
 import { ChatDefaultsSetting } from '../components/ChatDefaultsSetting';
 import { LANGUAGES } from '../lib/i18n';
 import { setLanguage, setWhileBusy } from '../lib/store';
@@ -63,6 +64,7 @@ export function SettingsScreen() {
         { section: 'System RAM', label: 'RAM to keep free (GiB) (experimental)', hint: 'Keep system RAM available when loading local models. Applies to all profiles the next time they load.', aliases: 'ram headroom free memory model weights cache keep reserve', control: <RamReserveSetting /> },
         { section: 'General', label: 'Helper time limit', hint: 'Stops a helper that keeps working longer than this. Off lets helpers run as long as they need.', aliases: 'helper subagent agent time limit timeout stop long running minutes hours', advanced: true, control: <HelperLimitSetting /> },
         { section: 'Helpers & subagents', label: 'Helpers at once', hint: 'How many helpers may work at the same time in one chat. Automatic lets the engine’s request slots decide; a lower number makes the extra helpers wait for their turn.', aliases: 'subagent helper concurrency limit parallel max count at once running several', advanced: true, control: <MaxHelpersSetting /> },
+        { section: 'Helpers & subagents', label: 'Default helper model', hint: 'The model a helper starts on when no model is named. Automatic keeps the model of the current chat.', aliases: 'subagent helper default model choose which start on', advanced: true, control: <HelperModelSetting /> },
         { section: 'Helpers & subagents', label: 'Show helper progress', hint: 'Each helper shows its own to-do list, a progress bar and the percentage of work done.', aliases: 'subagent helper progress todo checklist percentage', control: <button className="st-toggle" role="switch" aria-checked={prefs.helperProgress} aria-label={tr("Show helper progress")} onClick={() => setHelperProgress(!prefs.helperProgress)}/> },
         { section: 'Helpers & subagents', label: 'Show helper speed', hint: 'Shows how many tokens per second a helper produces while it works.', aliases: 'subagent helper speed tokens per second tps ticker', control: <button className="st-toggle" role="switch" aria-checked={prefs.helperSpeed} aria-label={tr("Show helper speed")} onClick={() => setHelperSpeed(!prefs.helperSpeed)}/> },
         { section: 'Helpers & subagents', label: 'Helper health warnings', hint: 'Notes a helper that has shown no activity for five minutes, and one that has used a very large number of tokens.', aliases: 'subagent helper stuck stalled watchdog tokens warning', control: <button className="st-toggle" role="switch" aria-checked={prefs.helperHealth} aria-label={tr("Helper health warnings")} onClick={() => setHelperHealth(!prefs.helperHealth)}/> },
