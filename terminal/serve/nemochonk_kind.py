@@ -144,6 +144,40 @@ def write_images(sources, load, normalize, cancel=None, folder=None) -> list[str
     return hy4_kind.write_images(sources, load, normalize, cancel, folder or Path(tempfile.gettempdir()) / "strata-nemochonk-images")
 
 
+def _drop(args: list[str], flag: str) -> list[str]:
+    """`args` without `flag` and its value."""
+    out, i = [], 0
+    while i < len(args):
+        if args[i] == flag:
+            i += 2 if i + 1 < len(args) and not str(args[i + 1]).startswith("--") else 1
+            continue
+        out.append(args[i])
+        i += 1
+    return out
+
+
+def _pack_keys(args: list[str], cfg: dict, mine: list[str]) -> list[str]:
+    """For one of our `.strata` packs (the ncx engine) the run config's keys are the truth about the drafter and the picture reader, not the flags written beside them: the app's drafting switch
+    and its picture-device choice edit the KEYS (`nemochonk_dmtp5` = the DMTP5 shard's path, `nemochonk_vision` = the Vision shard's path, `nemochonk_vision_device` = cpu | gpu) and a key that is
+    gone means off.  So `--dmtp5 FILE` and `--vision FILE [--vision-mode cpu|gpu]` are made from the keys at every start; one the person wrote by hand (user_args) stays as it is.  A community GGUF
+    (the PR engine) is untouched.  `nemochonk_tier` is not a flag: ncx plans the tiers by itself (nemochonk_fit.PACK_ENGINE_FLAGS), the key is the plan's word for the app and the status."""
+    model = next((str(args[i + 1]) for i, a in enumerate(args[:-1]) if a == "--model"), "")
+    if not model.lower().endswith(".strata"):
+        return args
+    drafter = cfg.get("nemochonk_dmtp5")
+    if "--dmtp5" not in mine:
+        args = _drop(args, "--dmtp5")
+        if isinstance(drafter, str) and drafter:
+            args = [*args, "--dmtp5", drafter]
+    shard = cfg.get("nemochonk_vision")
+    if "--vision" not in mine and "--vision-mode" not in mine:
+        args = _drop(_drop(args, "--vision"), "--vision-mode")
+        if isinstance(shard, str) and shard:
+            device = str(cfg.get("nemochonk_vision_device") or "").lower()
+            args = [*args, "--vision", shard, *(["--vision-mode", device] if device in ("cpu", "gpu") else [])]
+    return args
+
+
 def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
     """The arguments of a NemoChonk start: the config's (the launcher wrote --model, --ctx, --chunk, --promote, --mtp, --kv, --gpus ...), the options the person set by hand over them, and
     `--pool-workers N` as `--cpu-threads N`.  Nothing else is added: speculative decoding and the picture projector are the launcher's words (`--mtp`, `--mmproj`).  `--serve` is put first by the caller."""
@@ -169,7 +203,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         args = out_args
         if pw_val and pw_val.isdigit() and int(pw_val) > 0 and "--cpu-threads" not in args:
             args += ["--cpu-threads", pw_val]
-    return args
+    return _pack_keys(args, cfg, [str(a) for a in mine])
 
 
 def ready_window(cfg: dict | None) -> float | None:
