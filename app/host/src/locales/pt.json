@@ -3692,5 +3692,16 @@
   "s9215": "Remover \"{0}\" da sua biblioteca?",
   "s9216": "Compartilhar na rede local",
   "s9217": "Alterne entre as versões instaladas do motor ou remova as que não estiver usando.",
-  "s9218": "Há um modelo em execução. Descarregue-o primeiro em Modelos e tente novamente."
+  "s9218": "Há um modelo em execução. Descarregue-o primeiro em Modelos e tente novamente.",
+  "s9219": "Progresso dos ajudantes",
+  "s9220": "{0} de {1} feitos · {2}% · {3} restantes",
+  "s9221": "Sem atividade há 5 minutos — este ajudante pode estar bloqueado.",
+  "s9222": "Este ajudante já usou mais de 1M de tokens.",
+  "s9223": "Tokens por segundo",
+  "s9224": "Mostrar progresso dos ajudantes",
+  "s9225": "Cada ajudante mostra a sua própria lista de tarefas, uma barra de progresso e a percentagem de trabalho concluído.",
+  "s9226": "Mostrar velocidade dos ajudantes",
+  "s9227": "Mostra quantos tokens por segundo um ajudante produz enquanto trabalha.",
+  "s9228": "Avisos de saúde dos ajudantes",
+  "s9229": "Avisa quando um ajudante está sem atividade há cinco minutos ou já usou um número muito grande de tokens."
 }
