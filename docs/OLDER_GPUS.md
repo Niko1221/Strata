@@ -26,7 +26,7 @@ unchanged. Numbers are the reporters' own, on one machine each, unless the text 
 | Tesla P40 / P4, GTX 10 series | 6.1 | the CUDA 12 engine | BF16 projections through fp32 (cuBLAS has no BF16 GEMM there); dense weights dequantized by a wide kernel; expert mode 8 and its own interleaved-matvec table; opt-in `STRATA_DENSE_F32=1` ([below](#tesla-p40-sm_61-what-was-measured-and-changed)) |
 | Tesla V100, Titan V | 7.0 | the CUDA 12 engine | BF16 projections on the FP16 tensor cores; prompt attention on `mma.m8n8k4`; a leaner attention kernel. See [NVIDIA_V100.md](NVIDIA_V100.md) |
 | RTX 20 (Turing) | 7.5 | **supported**, the ready-made engine | BF16 projections run on the FP16 tensor cores (the sm_75 default table, `STRATA_SM75_PERF=0` or `STRATA_BF16_TC=0` turns it off) |
-| GTX 16 series, Quadro T/T1000/T2000/T400/T600/T1200 | 7.5 | **supported**, the ready-made engine | no FP16 tensor cores: the sm_75 default table stays off (BF16 projections use cuBLAS's BF16 path); the five switches can be set by hand |
+| GTX 16 series, Quadro T/T1000/T2000/T400/T600/T1200 | 7.5 | **supported**, the ready-made engine | no FP16 tensor cores: the sm_75 default table stays off (BF16 projections use cuBLAS's BF16 path); the switches can be set by hand |
 
 A card needs enough VRAM to be useful. 12 GB or more is recommended, as for every card. A 2 GB GT 1030 is compute capability 6.1
 too and cannot hold any of the model.
@@ -140,7 +140,7 @@ not bitwise the same as cuBLAS's BF16 kernel, because FP16 tensor-core sums roun
 | `STRATA_SM61_TABLE=0` | sm_61 | on | Back to the CUDA expert layout and `native_mmvq`. |
 | `STRATA_DENSE_F32=1` | Pascal | off | Large dense GEMMs as `cublasSgemm`. |
 | `STRATA_BF16_TC=0\|1` | sm_7x | on below sm_80 (sm_75 table on tensor-core Turing) | BF16 projections on the FP16 tensor cores. |
-| `STRATA_SM75_PERF=0` | sm_75 | on | Turns off the sm_75 default table on Turing cards with FP16 tensor cores (FP16 tensor-core projections, SIMT QSA scorer, v2 prompt attention, widened CPU share). Cards without tensor cores, such as GTX 16, do not take the table. |
+| `STRATA_SM75_PERF=0` | sm_75 | on | Turns off the sm_75 default table on Turing cards with FP16 tensor cores (FP16 tensor-core projections, SIMT QSA scorer, v2 prompt attention). Cards without tensor cores, such as GTX 16, do not take the table. The widened CPU share stays opt-in. |
 | `STRATA_PROMPT_ATTN_OLD=1` | Volta | off | The decode kernel for prompts instead of the Volta kernel. |
 | `STRATA_ATTN_PRE75=0` | sm_70, gfx103x | on | Turns the #540 attention kernel off. `=1` turns it on for another wave32 AMD card. |
 
@@ -285,11 +285,14 @@ switches yourself:
 - `STRATA_SELECT_SIMT=1` uses the tiled FP32 QSA block scorer on the pre-sm_80 CUDA path instead of the warp scorer; `=0` keeps
   the warp scorer. It does not enable TF32 and its summation order differs.
 - `STRATA_PA_V2T=1` uses the v2 prompt attention kernel with register staging on Turing; `=0` keeps v1.
-- `STRATA_PREFILL_CPU_SHARE_MAX=6144` and `STRATA_PREFILL_CPU_SHARE_NT=32` let the idle CPU take more of the prompt's experts.
+
+The widened CPU share (`STRATA_PREFILL_CPU_SHARE_MAX=6144` and `STRATA_PREFILL_CPU_SHARE_NT=32`) is not part of the table:
+it depends on the CPU and the card/PCIe link, so set them by hand on a machine where they were measured.
 
 The table was measured on an RTX 2060 SUPER 8 GB with Qwen4-35B-A3B GSQ-RCO-IQ2_S (q4_lite), a 30,023-token prompt and 128
-output tokens: request wall 24.36 s without it, 18.11 s with it (BF16_TC 20.08 s; adding the CPU share 19.13 s; adding the
-QSA and attention switches 18.11 s). `STRATA_BF16_TC=1` improved prompt throughput by 20-34% on one Quadro RTX 8000 and changed
+output tokens: request wall 24.36 s without it, 20.08 s with BF16_TC alone; adding the widened CPU share gave 19.13 s, and
+adding the QSA and attention switches with the share gave 18.11 s. The exact combination of the three table switches without
+the CPU share has not been re-measured. `STRATA_BF16_TC=1` improved prompt throughput by 20-34% on one Quadro RTX 8000 and changed
 replies in 3 of 9 paired requests, so use the table only if different rounding is acceptable. It did not improve decode.
 Numbers are in the history section. These switches are existing code
 ([gemm.cu](../engine/src/prefill/gemm.cu), [qsa_select.cu](../engine/src/kernels/cuda/qsa_select.cu),

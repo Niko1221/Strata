@@ -299,19 +299,18 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
         else if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
     } else if (mj == 7 && mn == 5) {
         // Turing with FP16 tensor cores (RTX 20 / TITAN RTX / Quadro RTX / Tesla T; sm_75): FP16 tensor-core projection
-        // path, SIMT QSA block scorer, V2 prompt attention and the widened CPU share.  Measured on an RTX 2060 SUPER 8 GB,
-        // Qwen4-35B-A3B GSQ-RCO-IQ2_S (q4_lite), 30,023-token prompt + 128 output tokens, engine 0.1.84, single profile run
-        // per arm: request wall 24.36 s without the table against 18.11 s with it (BF16_TC 20.08, + CPU share 19.13, +
-        // SELECT_SIMT + PA_V2T 18.11).  These switches round differently from the paths they replace (FP16 tensor cores,
-        // FP32 scorer, v2 attention, CPU-share experts); STRATA_SM75_PERF=0 and STRATA_DEFAULTS=026 leave the table out,
-        // and each switch can be set by hand.  GTX 16 and other sm_75 parts without tensor cores keep the old paths.
+        // path, SIMT QSA block scorer and V2 prompt attention.  Measured on an RTX 2060 SUPER 8 GB, Qwen4-35B-A3B
+        // GSQ-RCO-IQ2_S (q4_lite), 30,023-token prompt + 128 output tokens, engine 0.1.84, single profile run per arm:
+        // request wall 24.36 s baseline, 20.08 s with BF16_TC alone; the widened CPU share was measured with it (19.13 s)
+        // and SELECT_SIMT + PA_V2T with it (18.11 s), but the CPU share stays opt-in because it depends on the CPU and
+        // PCIe link.  These switches round differently from the paths they replace (FP16 tensor cores, FP32 scorer, v2
+        // attention); STRATA_SM75_PERF=0 and STRATA_DEFAULTS=026 leave the table out, and each switch can be set by hand.
+        // GTX 16 and other sm_75 parts without tensor cores keep the old paths.
         if (!sm75_tensor_cores || off("STRATA_SM75_PERF") || defaults026) return t;
         t = {
             {"STRATA_BF16_TC", "1"},
             {"STRATA_SELECT_SIMT", "1"},
             {"STRATA_PA_V2T", "1"},
-            {"STRATA_PREFILL_CPU_SHARE_MAX", "6144"},
-            {"STRATA_PREFILL_CPU_SHARE_NT", "32"},
         };
     } else if (mj == 7 && (mn == 0 || mn == 2)) {
         // Volta (Tesla V100 / Titan V / Quadro GV100, sm_70): 21 validated bit-exact switches measured on locked-clock

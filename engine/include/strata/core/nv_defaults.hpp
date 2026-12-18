@@ -9,9 +9,9 @@
 //   STRATA_SM86_PERF=0   turns the sm_86 table off (cards of compute capability 8.6: RTX 3050-3090, RTX A2000-A6000)
 //   STRATA_SM75_PERF=0   turns the sm_75 table off (Turing with FP16 tensor cores: RTX 20 / TITAN RTX / Quadro RTX /
 //                        Tesla T; also off under STRATA_DEFAULTS=026).  Its switches change the prompt's rounding (FP16
-//                        tensor-core projections, SIMT block scorer, v2 prompt attention, CPU-share experts) and were
-//                        measured on an RTX 2060 SUPER.  GTX 16 and the other sm_75 parts without tensor cores do not
-//                        take the table (sm75_tensor_core_card)
+//                        tensor-core projections, SIMT block scorer, v2 prompt attention) and were measured on an RTX 2060
+//                        SUPER.  The widened CPU share is not in the table because it depends on the CPU and PCIe link.
+//                        GTX 16 and the other sm_75 parts without tensor cores do not take the table (sm75_tensor_core_card)
 //   STRATA_SM70_PERF=0   turns the sm_70 table off (Volta: Tesla V100 / Titan V / Quadro GV100; also off under STRATA_DEFAULTS=026)
 //   STRATA_SM60_PERF=0   turns the sm_60 table off (Pascal GP100: Tesla P100)
 //   STRATA_SM121_PERF=0  turns the sm_121 table off (GB10: NVIDIA DGX Spark; new in 0.2.7.1, also off under STRATA_DEFAULTS=026).  Its
