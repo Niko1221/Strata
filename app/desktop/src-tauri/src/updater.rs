@@ -298,7 +298,10 @@ async fn apply_bytes(app: AppHandle, staged_update: StagedUpdate, progress: Arc<
     }
     // Tauri checked the installer's minisign signature during `update.download`. On Windows this app lives in a kill-on-close
     // Job Object, so `launch_installer` starts NSIS outside the job before exiting; elsewhere `update.install` replaces in place.
-    match launch_installer(&staged_update.update.version, &staged_update.bytes) {
+    // A panic in the start must still end in a reason and a working app (a task that panics ends without a word, and the window then has nothing behind it).
+    let launched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| launch_installer(&staged_update.update.version, &staged_update.bytes)))
+        .unwrap_or_else(|_| Err("the installer start failed unexpectedly (an internal error; the log has the details)".to_string()));
+    match launched {
         Ok(()) => {
             update_log("the installer started; closing Strata for it");
             progress.lock().unwrap().state = "done";
@@ -415,6 +418,30 @@ async fn install(app: AppHandle, progress: Arc<Mutex<Progress>>, staged: Arc<Mut
     apply_bytes(app, ready, progress).await;
 }
 
+/// The thread's error mode while a process is created: SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, so Windows returns an error for a file it cannot start
+/// instead of putting up a message box and waiting for it to be closed. The previous mode comes back when the guard is dropped.
+#[cfg(windows)]
+mod errormode {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetThreadErrorMode(new_mode: u32, old_mode: *mut u32) -> i32;
+    }
+    pub struct Guard(Option<u32>);
+    pub fn quiet() -> Guard {
+        let mut old = 0u32;
+        let ok = unsafe { SetThreadErrorMode(0x0001 | 0x8000, &mut old) };
+        Guard(if ok != 0 { Some(old) } else { None })
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Some(old) = self.0 {
+                let mut ignored = 0u32;
+                unsafe { SetThreadErrorMode(old, &mut ignored) };
+            }
+        }
+    }
+}
+
 /// Windows: write the verified installer to a temp folder and start it detached and outside the app's Job Object.
 /// Passes `/D=<running_install_dir>` as the final unquoted NSIS argument (#6573) so a manually relocated installation
 /// updates in place and refreshes Windows's registered install path instead of updating a stale old folder.
@@ -441,7 +468,15 @@ fn launch_installer(version: &str, bytes: &[u8]) -> Result<(), String> {
             // NSIS requires `/D=...` to be the final unquoted argument even when the path contains spaces.
             cmd.raw_arg(d);
         }
-        cmd.creation_flags(flags).spawn().map(|_| ())
+        update_log(&format!("creating the installer process (flags {flags:#x}, arguments {:?}{})", base_args, d_arg.as_deref().map(|d| format!(" {d}")).unwrap_or_default()));
+        // Without this, Windows shows its own "not compatible" / "bad image" box for a file it cannot start and CreateProcess waits for a click (a person on a desktop
+        // saw that box before any word of ours; a session with no desktop waited for ever, found on the clean-PC test, #10194). With it the error comes back at once.
+        let started = {
+            let _quiet = errormode::quiet();
+            cmd.creation_flags(flags).spawn()
+        };
+        update_log(&format!("the process call returned: {}", match &started { Ok(child) => format!("started, pid {}", child.id()), Err(e) => format!("error {e}") }));
+        started.map(|_| ())
     };
     update_log(&format!("saved the installer to {} ({} bytes); starting it outside the app", installer.display(), bytes.len()));
     match start(CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS) {
