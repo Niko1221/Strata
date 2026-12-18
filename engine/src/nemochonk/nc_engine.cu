@@ -2971,7 +2971,39 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                                  reinterpret_cast<uint16_t*>(impl_->tok_emb_raw.get()), emb_elems, err)) return false;
     }
 
-    const int Tmax = opts.max_chunk;
+    int Tmax = opts.max_chunk;
+    if (Tmax <= 0) {
+        size_t sum_free_b = 0;
+        for (int gi = 0; gi < n_gpus; ++gi) {
+            NC_CUDA_CHECK(cudaSetDevice(opts.gpu_ids[(size_t)gi]));
+            size_t fb = 0, tb = 0;
+            cudaMemGetInfo(&fb, &tb);
+            size_t rb = (size_t)(opts.vram_reserve_gib * 1024.0 * 1024.0 * 1024.0);
+            if (fb > rb) sum_free_b += (fb - rb);
+        }
+        if (opts.peer_device >= 0) {
+            NC_CUDA_CHECK(cudaSetDevice(opts.peer_device));
+            size_t fb = 0, tb = 0;
+            cudaMemGetInfo(&fb, &tb);
+            size_t rb = (size_t)(opts.vram_reserve_gib * 1024.0 * 1024.0 * 1024.0);
+            if (fb > rb) sum_free_b += (fb - rb);
+        }
+        size_t model_bytes = 0;
+        if (impl_->is_gguf) {
+            for (const auto& kv : impl_->gguf.tensors()) model_bytes += (size_t)kv.second.nbytes;
+        } else {
+            for (const auto& kv : impl_->st.tensors) model_bytes += kv.second.nbytes;
+        }
+        const size_t kv_est = (size_t)opts.max_ctx * (size_t)cfg_.num_dsa_layers *
+                              (size_t)(2 * cfg_.head_dim + cfg_.dsa_head_dim) * 2u;
+        const size_t need_b = model_bytes + kv_est;
+        const size_t headroom = (sum_free_b > need_b) ? (sum_free_b - need_b) : 0;
+        if (headroom >= (8ULL << 30))      Tmax = 4096;
+        else if (headroom >= (4ULL << 30)) Tmax = 2048;
+        else if (headroom >= (1536ULL << 20)) Tmax = 1024;
+        else                               Tmax = 256;
+    }
+    opts_.max_chunk = Tmax;
     const int H = cfg_.dim;
     const int R = cfg_.num_residuals;
     const int L = cfg_.expert_latent_dim;
@@ -3481,11 +3513,11 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
 
     double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (!opts.quiet) {
-        std::fprintf(stderr, "[nc] Loaded in %.2fs | CPU=%d thr (mxfp4=%s, sk=%s) | FP8=%d KQ_lin=%d KQ_exp=%d SK=%d | P2P=%d | overlap=%d | promote=%d | MTP=%d | eprof=%d\n",
+        std::fprintf(stderr, "[nc] Loaded in %.2fs | CPU=%d thr (mxfp4=%s, sk=%s) | FP8=%d KQ_lin=%d KQ_exp=%d SK=%d | P2P=%d | overlap=%d | promote=%d | MTP=%d | eprof=%d | chunk=%d\n",
                      load_s, impl_->cpu_pool->num_threads(), active_mxfp4_cpu_isa(), strata::quant::sk::active_sk_isa(),
                      impl_->fp8_linear_count, impl_->kquant_linear_count, impl_->kquant_expert_count, impl_->sk_expert_count,
                      (int)impl_->p2p_ok, (int)opts.shortcut_overlap, opts.promote_thresh, (int)impl_->mtp.loaded,
-                     (int)placement_.eprof_loaded);
+                     (int)placement_.eprof_loaded, opts_.max_chunk);
         for (int gi = 0; gi < n_gpus; ++gi) {
             const auto& g = impl_->gpus[(size_t)gi];
             std::fprintf(stderr, "[nc]   GPU %d (%s, sm_%d %s, blocks %d..%d): dense=%.2f GiB, kv+scratch=%.2f GiB, experts=%.2f GiB (%d/%d slots/MoE = %.1f%%)\n",
