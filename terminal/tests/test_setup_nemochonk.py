@@ -87,10 +87,6 @@ class TestNemochonkTui(unittest.TestCase):
         self.assertIn("[SYSTEM_PROMPT]Be brief[/SYSTEM_PROMPT]", s)
         self.assertTrue(s.endswith("[INST]Hi[/INST]"))
 
-
-if __name__ == "__main__":
-    unittest.main()
-
     def test_nemochonk_dialect_official_tool_calls_tag(self):
         d = nemochonk_dialect.NemochonkDialect()
         chunks = [
@@ -103,3 +99,14 @@ if __name__ == "__main__":
             out,
             "<tool_call>\n<function=search_docs>\n<parameter=query>\nstrata\n</parameter>\n</function>\n</tool_call>",
         )
+
+    def test_nemochonk_output_parser_tool_call_flush(self):
+        p = frontend.NemochonkOutputParser()
+        evs = p.feed("[TOOL_CALLS]run[ARGS]{\"x\": 1}") + p.finish("stop")
+        tool_evs = [e for e in evs if e.kind == "tool_call"]
+        self.assertEqual(len(tool_evs), 1)
+        self.assertEqual(tool_evs[0].call.name, "run")
+
+
+if __name__ == "__main__":
+    unittest.main()

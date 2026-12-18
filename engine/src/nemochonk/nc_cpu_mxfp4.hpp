@@ -5,7 +5,9 @@
 #include "strata/quant/sk_codecs.hpp"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -98,6 +100,8 @@ private:
     std::atomic<bool> stop_{false};
     std::atomic<uint64_t> epoch_{0};
     std::atomic<int> done_count_{0};
+    std::mutex worker_mu_;
+    std::condition_variable worker_cv_;
 
     const CpuExpertGroup* cur_groups_ = nullptr;
     int cur_n_groups_ = 0;
@@ -125,6 +129,8 @@ private:
     std::thread async_thread_;
     std::atomic<uint64_t> async_epoch_{0};
     std::atomic<bool> async_done_{true};
+    std::mutex async_mu_;
+    std::condition_variable async_cv_;
     const CpuExpertGroup* async_groups_ = nullptr;
     int async_n_groups_ = 0;
     const float* async_latent_all_ = nullptr;
