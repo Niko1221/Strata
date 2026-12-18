@@ -53,6 +53,16 @@ export const maxHelpersCap = value => {
   const n = typeof value === 'number' ? value : typeof value === 'string' && /^[0-9]+$/.test(value) ? Number(value) : NaN;
   return MAX_HELPER_COUNTS.includes(n) ? n : null;
 };
+/**
+ * The model a helper starts on when no model is named (Settings > Helpers & subagents); null uses this chat's own model. A choice names one
+ * local instance ({ instanceId }) or one saved API model ({ connectionId, modelId }); buildProfile turns it into a route or drops it.
+ */
+export const helperModelChoice = value => {
+  if (!value || typeof value !== 'object') return null;
+  if (typeof value.instanceId === 'string' && value.instanceId) return { instanceId: value.instanceId };
+  if (typeof value.connectionId === 'string' && value.connectionId && typeof value.modelId === 'string' && value.modelId) return { connectionId: value.connectionId, modelId: value.modelId };
+  return null;
+};
 
 /** What a helper is doing, in words (shown as the row's description while it works). */
 export function activityOf(name, args = {}) {
