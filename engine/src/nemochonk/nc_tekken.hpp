@@ -27,8 +27,14 @@ struct TekkenTokenizer {
     static constexpr int ID_EOS = 2;           // </s>
     static constexpr int ID_INST = 3;          // [INST]
     static constexpr int ID_INST_END = 4;      // [/INST]
+    static constexpr int ID_AVAIL_TOOLS = 5;   // [AVAILABLE_TOOLS]
+    static constexpr int ID_AVAIL_TOOLS_END = 6; // [/AVAILABLE_TOOLS]
+    static constexpr int ID_TOOL_RESULTS = 7;  // [TOOL_RESULTS]
+    static constexpr int ID_TOOL_RESULTS_END = 8; // [/TOOL_RESULTS]
+    static constexpr int ID_TOOL_CALLS = 9;    // [TOOL_CALLS]
     static constexpr int ID_SYS = 17;          // [SYSTEM_PROMPT]
     static constexpr int ID_SYS_END = 18;      // [/SYSTEM_PROMPT]
+    static constexpr int ID_ARGS = 32;         // [ARGS]
     static constexpr int ID_THINK = 34;        // [THINK]
     static constexpr int ID_THINK_END = 35;    // [/THINK]
     static constexpr int ID_SETTINGS = 36;     // [MODEL_SETTINGS]
@@ -543,14 +549,21 @@ struct TekkenTokenizer {
         return ids;
     }
 
+    struct ToolCall {
+        std::string name;
+        std::string arguments;
+    };
+
     struct ChatMessage {
         std::string role;
         std::string content;
         std::string reasoning_content;
+        std::vector<ToolCall> tool_calls;
     };
 
     std::vector<int> encode_chat_v15_messages(const std::vector<ChatMessage>& messages,
-                                              const std::string& reasoning_effort = "low") const {
+                                              const std::string& reasoning_effort = "low",
+                                              const std::string& tools_json = "") const {
         std::vector<int> ids;
         ids.push_back(ID_BOS);
         std::string sys_combined;
@@ -560,10 +573,22 @@ struct TekkenTokenizer {
                 sys_combined += m.content;
             }
         }
-        if (!sys_combined.empty()) {
+        if (!tools_json.empty() || !sys_combined.empty()) {
             ids.push_back(ID_SYS);
-            auto sids = encode_plain(sys_combined);
-            ids.insert(ids.end(), sids.begin(), sids.end());
+            if (!tools_json.empty()) {
+                ids.push_back(ID_AVAIL_TOOLS);
+                auto tids = encode_plain(tools_json);
+                ids.insert(ids.end(), tids.begin(), tids.end());
+                ids.push_back(ID_AVAIL_TOOLS_END);
+                if (!sys_combined.empty()) {
+                    auto sep = encode_plain("\n\n");
+                    ids.insert(ids.end(), sep.begin(), sep.end());
+                }
+            }
+            if (!sys_combined.empty()) {
+                auto sids = encode_plain(sys_combined);
+                ids.insert(ids.end(), sids.begin(), sids.end());
+            }
             ids.push_back(ID_SYS_END);
         }
         if (!reasoning_effort.empty() && reasoning_effort != "none") {
@@ -587,7 +612,20 @@ struct TekkenTokenizer {
                     auto aids = encode_plain(m.content);
                     ids.insert(ids.end(), aids.begin(), aids.end());
                 }
+                for (const auto& tc : m.tool_calls) {
+                    ids.push_back(ID_TOOL_CALLS);
+                    auto nids = encode_plain(tc.name);
+                    ids.insert(ids.end(), nids.begin(), nids.end());
+                    ids.push_back(ID_ARGS);
+                    auto arids = encode_plain(tc.arguments);
+                    ids.insert(ids.end(), arids.begin(), arids.end());
+                }
                 ids.push_back(ID_EOS);
+            } else if (m.role == "tool") {
+                ids.push_back(ID_TOOL_RESULTS);
+                auto trids = encode_plain(m.content);
+                ids.insert(ids.end(), trids.begin(), trids.end());
+                ids.push_back(ID_TOOL_RESULTS_END);
             } else {
                 ids.push_back(ID_INST);
                 auto uids = encode_plain(m.content);

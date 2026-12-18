@@ -82,6 +82,73 @@ struct JVal {
     double as_num(double def = 0.0) const { return type == Num ? n : def; }
     int as_int(int def = 0) const { return type == Num ? (int)std::llround(n) : def; }
     bool as_bool(bool def = false) const { return type == Bool ? b : def; }
+
+    static void append_escaped(std::ostringstream& os, const std::string& s) {
+        os << '"';
+        for (unsigned char c : s) {
+            switch (c) {
+                case '"':  os << "\\\""; break;
+                case '\\': os << "\\\\"; break;
+                case '\b': os << "\\b"; break;
+                case '\f': os << "\\f"; break;
+                case '\n': os << "\\n"; break;
+                case '\r': os << "\\r"; break;
+                case '\t': os << "\\t"; break;
+                default:
+                    if (c < 0x20) {
+                        char buf[8];
+                        std::snprintf(buf, sizeof(buf), "\\u%04x", (unsigned)c);
+                        os << buf;
+                    } else {
+                        os << (char)c;
+                    }
+            }
+        }
+        os << '"';
+    }
+
+    void dump_to(std::ostringstream& os) const {
+        switch (type) {
+            case Null: os << "null"; break;
+            case Bool: os << (b ? "true" : "false"); break;
+            case Num: {
+                double iv = 0.0;
+                if (std::isfinite(n) && std::modf(n, &iv) == 0.0 && std::fabs(n) < 9e15) {
+                    os << (long long)iv;
+                } else {
+                    os << n;
+                }
+                break;
+            }
+            case Str: append_escaped(os, s); break;
+            case Arr:
+                os << '[';
+                for (size_t i = 0; i < arr.size(); ++i) {
+                    if (i > 0) os << ',';
+                    arr[i].dump_to(os);
+                }
+                os << ']';
+                break;
+            case Obj:
+                os << '{';
+                bool first = true;
+                for (const auto& kv : obj) {
+                    if (!first) os << ',';
+                    first = false;
+                    append_escaped(os, kv.first);
+                    os << ':';
+                    kv.second.dump_to(os);
+                }
+                os << '}';
+                break;
+        }
+    }
+
+    std::string dump() const {
+        std::ostringstream os;
+        dump_to(os);
+        return os.str();
+    }
 };
 
 struct JParser {
@@ -691,7 +758,30 @@ inline int run_openai_http_server(NcEngine& eng,
             if (const auto* r = jm.get("role")) m.role = r->as_str("user");
             if (const auto* c = jm.get("content")) m.content = extract_message_text(*c);
             if (const auto* rc = jm.get("reasoning_content")) m.reasoning_content = rc->as_str();
+            if (const auto* tcs = jm.get("tool_calls"); tcs && tcs->type == JVal::Arr) {
+                for (const auto& jtc : tcs->arr) {
+                    if (jtc.type != JVal::Obj) continue;
+                    const JVal* jfn = jtc.get("function");
+                    const JVal* src = (jfn && jfn->type == JVal::Obj) ? jfn : &jtc;
+                    TekkenTokenizer::ToolCall tc;
+                    if (const auto* nm = src->get("name")) tc.name = nm->as_str();
+                    if (const auto* ar = src->get("arguments")) {
+                        tc.arguments = (ar->type == JVal::Str) ? ar->s : ar->dump();
+                    }
+                    if (tc.arguments.empty()) tc.arguments = "{}";
+                    if (!tc.name.empty()) m.tool_calls.push_back(std::move(tc));
+                }
+            }
             msgs.push_back(std::move(m));
+        }
+
+        std::string tools_json;
+        const JVal* jtc_choice = jreq.get("tool_choice");
+        const bool tools_disabled = (jtc_choice && jtc_choice->type == JVal::Str && jtc_choice->s == "none");
+        if (!tools_disabled) {
+            if (const auto* jtools = jreq.get("tools"); jtools && jtools->type == JVal::Arr && !jtools->arr.empty()) {
+                tools_json = jtools->dump();
+            }
         }
 
         bool stream = jreq.get("stream") ? jreq.get("stream")->as_bool(false) : false;
@@ -725,7 +815,7 @@ inline int run_openai_http_server(NcEngine& eng,
             }
         }
 
-        std::vector<int> prompt_ids = tok.encode_chat_v15_messages(msgs, reasoning_effort);
+        std::vector<int> prompt_ids = tok.encode_chat_v15_messages(msgs, reasoning_effort, tools_json);
         if ((int)prompt_ids.size() >= opts.max_ctx) {
             send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Prompt exceeds configured max_ctx\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
             nc_close_sock(cli);
@@ -812,12 +902,49 @@ inline int run_openai_http_server(NcEngine& eng,
         eng.reset_stats();
         auto t_tg0 = std::chrono::steady_clock::now();
         bool in_think = false;
+        bool in_tool_call = false;
+        bool in_tool_args = false;
+        std::string cur_call_name;
+        std::string cur_call_args;
+        struct OutToolCall {
+            std::string id;
+            std::string name;
+            std::string arguments;
+        };
+        std::vector<OutToolCall> tool_calls_acc;
         std::string utf8_pending;
         std::string stop_pending;
         std::string reasoning_acc, content_acc;
         int gen_cnt = 0;
         const char* finish_reason = "length";
         bool hit_stop_seq = false;
+
+        auto flush_current_tool_call = [&]() -> bool {
+            if (!in_tool_call) return true;
+            in_tool_call = false;
+            in_tool_args = false;
+            if (cur_call_name.empty()) {
+                cur_call_args.clear();
+                return true;
+            }
+            OutToolCall tc;
+            const size_t idx = tool_calls_acc.size();
+            tc.id = "call_nc_" + std::to_string(req_counter) + "_" + std::to_string(idx);
+            tc.name = std::move(cur_call_name);
+            tc.arguments = cur_call_args.empty() ? "{}" : std::move(cur_call_args);
+            cur_call_name.clear();
+            cur_call_args.clear();
+            tool_calls_acc.push_back(tc);
+            if (!stream) return true;
+            std::ostringstream ev;
+            ev << "data: {\"id\":\"" << comp_id << "\",\"object\":\"chat.completion.chunk\",\"created\":"
+               << created_ts << ",\"model\":\"" << json_escape(model_id)
+               << "\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":" << idx
+               << ",\"id\":\"" << tc.id << "\",\"type\":\"function\",\"function\":{\"name\":\""
+               << json_escape(tc.name) << "\",\"arguments\":\"" << json_escape(tc.arguments)
+               << "\"}}]},\"finish_reason\":null}]}\n\n";
+            return send_str(cli, ev.str());
+        };
 
         auto emit_piece = [&](const std::string& piece, bool is_reasoning) -> bool {
             if (piece.empty()) return true;
@@ -915,11 +1042,36 @@ inline int run_openai_http_server(NcEngine& eng,
                 in_think = false;
                 return gen_cnt < max_tokens;
             }
+            if (!in_think && tid == TekkenTokenizer::ID_TOOL_CALLS) {
+                if (!utf8_pending.empty()) {
+                    if (in_tool_call) {
+                        (in_tool_args ? cur_call_args : cur_call_name) += utf8_pending;
+                    } else if (!feed_visible_piece(utf8_pending)) {
+                        return false;
+                    }
+                    utf8_pending.clear();
+                }
+                if (!in_tool_call && !flush_stop_pending()) return false;
+                if (!flush_current_tool_call()) { client_alive = false; return false; }
+                in_tool_call = true;
+                in_tool_args = false;
+                return gen_cnt < max_tokens;
+            }
+            if (!in_think && in_tool_call && tid == TekkenTokenizer::ID_ARGS) {
+                if (!utf8_pending.empty()) {
+                    cur_call_name += utf8_pending;
+                    utf8_pending.clear();
+                }
+                in_tool_args = true;
+                return gen_cnt < max_tokens;
+            }
             utf8_pending += tok.decode_token(tid, false);
             std::string ready = flush_complete_utf8(utf8_pending);
             if (!ready.empty()) {
                 if (in_think) {
                     if (!emit_piece(ready, true)) { client_alive = false; return false; }
+                } else if (in_tool_call) {
+                    (in_tool_args ? cur_call_args : cur_call_name) += ready;
                 } else {
                     if (!feed_visible_piece(ready)) return false;
                 }
@@ -953,12 +1105,17 @@ inline int run_openai_http_server(NcEngine& eng,
         if (client_alive && !hit_stop_seq) {
             if (!utf8_pending.empty()) {
                 if (in_think) emit_piece(utf8_pending, true);
+                else if (in_tool_call) (in_tool_args ? cur_call_args : cur_call_name) += utf8_pending;
                 else feed_visible_piece(utf8_pending);
                 utf8_pending.clear();
             }
+            if (in_tool_call && !flush_current_tool_call()) client_alive = false;
             if (client_alive && !hit_stop_seq) {
                 flush_stop_pending();
             }
+        }
+        if (!tool_calls_acc.empty() && std::string(finish_reason) == "stop") {
+            finish_reason = "tool_calls";
         }
 
         auto t_tg1 = std::chrono::steady_clock::now();
@@ -1002,10 +1159,25 @@ inline int run_openai_http_server(NcEngine& eng,
             std::ostringstream body;
             body << "{\"id\":\"" << comp_id << "\",\"object\":\"chat.completion\",\"created\":"
                  << created_ts << ",\"model\":\"" << json_escape(model_id)
-                 << "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\""
-                 << json_escape(content_acc) << "\"";
+                 << "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":";
+            if (content_acc.empty() && !tool_calls_acc.empty()) {
+                body << "null";
+            } else {
+                body << "\"" << json_escape(content_acc) << "\"";
+            }
             if (!reasoning_acc.empty()) {
                 body << ",\"reasoning_content\":\"" << json_escape(reasoning_acc) << "\"";
+            }
+            if (!tool_calls_acc.empty()) {
+                body << ",\"tool_calls\":[";
+                for (size_t i = 0; i < tool_calls_acc.size(); ++i) {
+                    if (i > 0) body << ',';
+                    body << "{\"id\":\"" << json_escape(tool_calls_acc[i].id)
+                         << "\",\"type\":\"function\",\"function\":{\"name\":\""
+                         << json_escape(tool_calls_acc[i].name) << "\",\"arguments\":\""
+                         << json_escape(tool_calls_acc[i].arguments) << "\"}}";
+                }
+                body << "]";
             }
             body << "},\"finish_reason\":\"" << finish_reason << "\"}]," << tail.str() << "}";
             send_json_response(cli, 200, "OK", body.str(), cors_hdrs);
