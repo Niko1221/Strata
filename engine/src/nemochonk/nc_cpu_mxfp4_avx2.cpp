@@ -424,14 +424,19 @@ void nc_q3k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* cons
                 av[4 * n + k] = _mm256_abs_epi8(qv[4 * n + k]);
             }
         }
+        __m256i scv[8];
+        for (int b = 0; b < 8; ++b) {
+            // low 128-bit lane = first 16 weights (scale sc[2b]), high lane = next 16 (scale sc[2b+1])
+            scv[b] = _mm256_set_m128i(_mm_set1_epi16((short)sc[2 * b + 1]), _mm_set1_epi16((short)sc[2 * b]));
+        }
         for (int m = 0; m < cnt; ++m) {
             const NcCpuActQ8_1* a = act_ptrs[m] + (sb << 3);
             float s = acc[m];
             for (int b = 0; b < 8; ++b) {
                 __m256i aq = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a[b].qs));
-                int lo16, hi16;
-                dot_u8s8_halves_avx2(av[b], _mm256_sign_epi8(aq, qv[b]), lo16, hi16);
-                s += (d * a[b].d) * (float)(sc[2 * b] * lo16 + sc[2 * b + 1] * hi16);
+                const __m256i p16 = _mm256_maddubs_epi16(av[b], _mm256_sign_epi8(aq, qv[b]));
+                const int dot = hsum256_epi32_avx2(_mm256_madd_epi16(p16, scv[b]));
+                s += (d * a[b].d) * (float)dot;
             }
             acc[m] = s;
         }
