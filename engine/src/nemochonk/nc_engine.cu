@@ -3442,11 +3442,11 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     opts_.max_chunk = Tmax;
     // Opt-in: only the routed MoE needs the whole prefill chunk (it amortizes cold-expert transfers); the mixer, the
     // dense FFN and the shared expert run in sub-chunks of Tmix tokens, so their ~200 KB/token of buffers scale with
-    // Tmix instead of Tmax. Not with MTP (its batched catch-up reuses these buffers at chunk - 1 tokens).
+    // Tmix instead of Tmax. The MTP prefill catch-up runs in Tmix pieces; not with lookup decoding.
     int Tmix = Tmax;
     if (const char* mc = std::getenv("STRATA_NC_MIX_CHUNK")) {
         const int v = std::atoi(mc);
-        if (v >= 32 && v < Tmax && !opts.load_mtp && opts.lookup_min_match <= 0) Tmix = v;
+        if (v >= 32 && v < Tmax && opts.lookup_min_match <= 0) Tmix = v;
     }
     impl_->mix_chunk = (Tmix < Tmax) ? Tmix : 0;
     if (impl_->mix_chunk > 0) std::fprintf(stderr, "[nc]   prefill: chunk %d, mixer/dense/shared sub-chunk %d (STRATA_NC_MIX_CHUNK)\n", Tmax, Tmix);
@@ -3747,9 +3747,9 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 if (!impl_->load_moe_dense_only(gl, "mtp_layers.0", cfg_, false, m.moe, err)) return false;
             }
             if (!impl_->alloc_dsa_cache(gl, m.cache, cfg_, opts, err)) return false;
-            if (!(gl.d_mtp_concat     = gl.dev_alloc<__nv_bfloat16>((size_t)Tmax * 2 * H, err))) return false;
-            if (!(gl.d_mtp_x          = gl.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
-            if (!(gl.d_mtp_res        = gl.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
+            if (!(gl.d_mtp_concat     = gl.dev_alloc<__nv_bfloat16>((size_t)Tmix * 2 * H, err))) return false;
+            if (!(gl.d_mtp_x          = gl.dev_alloc<__nv_bfloat16>((size_t)Tmix * H, err))) return false;
+            if (!(gl.d_mtp_res        = gl.dev_alloc<__nv_bfloat16>((size_t)Tmix * H, err))) return false;
             impl_->max_eb_total = std::max(impl_->max_eb_total, m.moe.eb.total());
             m.loaded = true;
             placement_.mtp_loaded = true;
@@ -4671,9 +4671,11 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
             }
             if (chunk > 1) {
                 int mtp_batch = std::min(chunk - 1, opts_.max_ctx - impl_->mtp.pos);
-                if (mtp_batch > 0) {
-                    impl_->run_mtp_batch(gl, cfg_, token_ids + done + 1, gl.d_final_h,
-                                         mtp_batch, nullptr, opts_.shortcut_overlap, 0, stats_);
+                // With STRATA_NC_MIX_CHUNK the MTP buffers hold mix_chunk tokens: catch up in pieces (causal, same result).
+                const int piece = impl_->mix_chunk > 0 ? impl_->mix_chunk : mtp_batch;
+                for (int o = 0; o < mtp_batch; o += piece) {
+                    impl_->run_mtp_batch(gl, cfg_, token_ids + done + 1 + o, gl.d_final_h + (size_t)o * H,
+                                         std::min(piece, mtp_batch - o), nullptr, opts_.shortcut_overlap, 0, stats_);
                 }
             }
         }
