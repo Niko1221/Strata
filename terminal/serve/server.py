@@ -636,6 +636,8 @@ def echo_requests(log_path: str, offset: int) -> None:
 
 
 OPENS_BROWSER = False        # set in main() when the server was started with --open: only then may a message say a browser opens
+# the engine's start-up line when the card is nearly full (generate.cpp): "226 MiB of VRAM free with everything loaded - LOW: requests may stall; add --vram-reserve-mib 414 ..."
+LOW_VRAM_LINE = re.compile(r"(?P<free>\d+) MiB of VRAM free with everything loaded - LOW: requests may stall; add --vram-reserve-mib (?P<want>\d+)")
 
 
 def narrate_start(log_path: str, offset: int, args: list, done: threading.Event, heartbeat=20.0) -> None:
@@ -686,6 +688,14 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
                     say("cache", f"[strata] filling the GPU's expert cache ({n}) ...")
                 elif "session is up" in line:
                     say("up", "[strata] almost ready ...")
+                elif "of VRAM free with everything loaded - LOW" in line:
+                    # #10201: the engine says this only in its own log, which a person has to dig out; the reporter ran for hours
+                    # at 226 MiB free and found the line when asked.  Said here, once, in the window people read.
+                    m = LOW_VRAM_LINE.search(line)
+                    if m:
+                        say("low_vram", f"[strata] WARNING: only {m['free']} MiB of video memory are free with the model loaded. The engine says "
+                                        "requests may stall at this level (Windows moves GPU memory to system RAM when a card is this full). "
+                                        f"Leave room: add --vram-reserve-mib {m['want']} to this model's options, or lower the context.")
         if time.time() - last > heartbeat:
             last = time.time()
             print(f"[strata] still starting ({time.time() - t0:.0f} s) - please wait ...", flush=True)
@@ -4889,12 +4899,16 @@ class Service:
             self.admission_reserved -= 1
             self.admission_changed.notify_all()
 
-    def note_client_disconnect(self, cancel: threading.Event) -> None:
-        """Cancel once; count only work that was still queued or active when the client left."""
+    def note_client_disconnect(self, cancel: threading.Event, why: str = "the client closed its connection") -> None:
+        """Cancel once; count only work that was still queued or active when the client left.  `why` is kept on the
+        event: the request's `done:` line says who ended it (#10201: "cancel=True" alone did not tell a client that hung
+        up from a write that failed, and the reporter could not tell which of his requests the client had given up)."""
         with self.status_lock:
             if not cancel.is_set():
                 request_id = getattr(cancel, "_strata_request_id", None)
                 active = request_id in self.terminal_requests
+                if getattr(cancel, "_strata_cancel_why", None) is None:
+                    cancel._strata_cancel_why = why
                 cancel.set()
                 if active:
                     self.client_disconnect_cancels += 1
@@ -6713,6 +6727,10 @@ class Service:
                             queued_counted = False
                             self.terminal_requests[request_id].update(state="admitted", admitted_at=time.time())
                             self._terminal_event_locked(request_id, "admitted")
+                            waited_s = time.perf_counter() - waiting
+                            if waited_s >= 2.0:                  # #10201: a request that stood behind others says so (a clock and its id)
+                                print(f"[strata] request {request_id}: {len(ids):,} prompt tokens, waited {waited_s:.0f} s for the engine "
+                                      f"({self.status['queued']} still waiting) [{time.strftime('%Y-%m-%d %H:%M:%S')}]", flush=True)
                     # issue #27: it died in an earlier request (or was unloaded) - start it again instead of failing
                     # (parallel requests do not hold the fifo: one of them starts it, the others wait for that).
                     # #1603: a parallel request stays counted as queued until it is registered as running below -
@@ -7180,8 +7198,13 @@ class Service:
                             if hit_msg and pcie_share:
                                 hit_msg += f" (+{pcie_share*100:.1f}% of the routed experts over PCIe)"
                             rate_txt = f"{rate:.1f} tok/s" if rate is not None else "no speed"
+                            # #10201: who ended it, which request it was and when - the reporter's log had no clock and no
+                            # way to tell a client that hung up from a request the server ended
+                            why = getattr(cancel, "_strata_cancel_why", None) if cancel.is_set() else None
+                            why_msg = f": {why}" if why else ""
                             print(f"[strata] done: {n} tokens in {el:.0f} s ({rate_txt}) "
-                                  f"({finish}, cancel={cancel.is_set()}){hit_msg}", flush=True)
+                                  f"({finish}, cancel={cancel.is_set()}{why_msg}){hit_msg} "
+                                  f"[request {request_id}, {time.strftime('%Y-%m-%d %H:%M:%S')}]", flush=True)
                             if finish == "length" and parser.state in ("reasoning", "rcall"):   # #530
                                 print("[strata] the reply reached max tokens while still thinking, so it has no "
                                       "answer: a thinking budget (reasoning_budget_tokens, in the request or in "
@@ -7899,7 +7922,7 @@ def make_handler(svc: Service):
                         return
                     if gone and not done.is_set():
                         self._note(outcome="disconnected")
-                        svc.note_client_disconnect(cancel)
+                        svc.note_client_disconnect(cancel, "the client closed its connection (seen by the 0.5 s watcher)")
                         return
 
             threading.Thread(target=watch, daemon=True, name="strata-client-watch").start()
@@ -9012,9 +9035,9 @@ def make_handler(svc: Service):
                         self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
                     self.wfile.flush()
                 self.wfile.write(b"data: [DONE]\n\n")
-            except OSError:
+            except OSError as e:
                 self._note(outcome="disconnected")
-                svc.note_client_disconnect(cancel)           # client went away: stop the engine
+                svc.note_client_disconnect(cancel, f"writing to the client failed ({type(e).__name__})")   # client went away: stop the engine
                 chunks.close()
             except EngineDied as e:                          # mid-stream: say so, then end the stream properly
                 self._chat_failed(died_note(e))
@@ -9159,9 +9182,9 @@ def make_handler(svc: Service):
                         send(e)
                         last = time.monotonic()
                     self.wfile.flush()
-            except OSError:
+            except OSError as e:
                 self._note(outcome="disconnected")
-                svc.note_client_disconnect(cancel)           # client went away: stop the engine
+                svc.note_client_disconnect(cancel, f"writing to the client failed ({type(e).__name__})")   # client went away: stop the engine
                 items.close()
             except EngineDied as e:                          # mid-stream: response.failed, then the stream ends
                 self._responses_failed(asm, died_note(e), "server_error", send)
@@ -9323,9 +9346,9 @@ def make_handler(svc: Service):
                         self.wfile.write(f"event: {name}\n".encode() + b"data: " +
                                          json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
                     self.wfile.flush()
-            except OSError:
+            except OSError as e:
                 self._note(outcome="disconnected")
-                svc.note_client_disconnect(cancel)
+                svc.note_client_disconnect(cancel, f"writing to the client failed ({type(e).__name__})")
                 events.close()
             except EngineDied as e:                          # mid-stream: Anthropic's error event
                 err = {"type": "error", "error": {"type": "api_error", "message": died_note(e)}}
