@@ -1,11 +1,12 @@
 # Mistral 5 NemoChonk-Nano-95B-A7B-Preview on 1x and 2x RTX 3090 (PL 280W): 512 to 256K Context Benchmarks
 
-**Evidence status: source build on branch `feat/nemochonk-nano-95b` (PR #10138, commits `a7ea86c35` for `512 -> 32K`, warm expert-profile, Elastic VMM, and HTTP Prefix Cache; `783a94ad7` for the `64K -> 256K` tail rows).**
+**Evidence status: source build on branch `feat/nemochonk-nano-95b` (PR #10138, commits `a31f10fdb` for Section 7 exact-kernel refresh + Unsloth `UD-Q4_K_XL` + Pixtral vision; `a7ea86c35` for Sections 1-5 `512 -> 32K`, Elastic VMM, and HTTP Prefix Cache; `783a94ad7` for the `64K -> 256K` tail rows).**
 Author: Ruben Torney. Date: 2026-12-18.
 
-This report measures `strata-nemochonk` (native Strata multi-SM CUDA + AVX2 engine, zero third-party inference runtime dependencies) across the full context ladder from 512 to 262,144 tokens (`--ctx 262272`) on:
+This report measures `strata-nemochonk` (native Strata multi-SM CUDA + AVX2 engine, zero third-party inference runtime dependencies) across the full context ladder from 512 to 262,144 tokens (`--ctx 262272`) and the `a31f10fdb` exact-kernel refresh (`--ctx 32768`) on:
 1. **`AtomicChat/NemoChonk-Nano-95B-A7B-Preview-Uncensored-GGUF` (`Q4_K_M`, 55.00 GiB across 2 GGUF shards)** on both **Single RTX 3090 (`1x RTX 3090, PL 280W`)** and **Dual RTX 3090 (`2x RTX 3090, PL 280W`, Peer-Direct & Pipeline)**, in both **Base** and **Lossless MTP (`d=2`)** modes.
-2. **Official `mistralai/NemoChonk-Nano-95B-A7B-Preview` (`BF16 + MXFP4`, 63.33 GB safetensors)** on **Dual RTX 3090 (`2x RTX 3090, PL 280W`, Peer-Direct)** in both **Base** and **Lossless MTP (`d=2`)** modes.
+2. **Official `mistralai/NemoChonk-Nano-95B-A7B-Preview` (`BF16 + MXFP4`, 63.33 GB safetensors)** on both **Single** and **Dual RTX 3090 (`PL 280W`, Peer-Direct)** in both **Base** and **Lossless MTP (`d=2`)** modes.
+3. **`unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` (`UD-Q4_K_XL`, 49.72 GiB across 2 GGUF shards: native `MXFP4` routed experts + dynamic `Q4_K`/`Q6_K`/`Q8_0` dense layers, standalone `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`, and `mmproj-BF16.gguf`)** on both **Single** and **Dual RTX 3090 (`PL 280W`, Peer-Direct)**, plus live Pixtral vision verification.
 
 ## Hardware and Build Specification
 
@@ -261,6 +262,63 @@ CUDA VMM dynamically lends unused 256K KV cache VRAM to MoE expert slots (`183/5
 | `BF16+MXFP4` Peer-Direct Base (`eprof=1` / cold) | 2x RTX 3090 | **21.79 GiB** | 1,151.5 | **662.3** | 69.28 | 65.70 | 64.76 | 63.87 | 62.93 |
 
 Key takeaways:
-- **Peak Prefill & Lowest Host RAM**: Official `BF16 + MXFP4` Peer-Direct Base reaches **`1,233.70 tok/s` pp2K** (`1,164.45 tok/s` cold pp4K) with only **`21.79 GiB` Host RAM**, while `Q4_K_M` Peer-Direct Base reaches **`1,230.25 tok/s` pp2K** (`1,176.75 tok/s` pp16K) on **`29.09 GiB` Host RAM**.
-- **Peak Decode Throughput**: `Q4_K_M` Peer-Direct MTP `d=2` + Elastic VMM + `eprof=1` delivers **`141.3 - 147.6 tok/s`** at `--ctx 262272` (**`149.61 tok/s`** at `--ctx 8192`), while `Q4_K_M` Pipeline Base holds **`94.70 tok/s` pure base decode at full 256K**.
-- **Single-GPU Viability**: A single 24 GiB RTX 3090 (`PL 280W`) runs the full 95.2B model all the way to **256K context** at **`58.42 - 66.91 tok/s` Base** (`574.71 tok/s` peak prefill) and **`65.45 - 80.19 tok/s` MTP `d=2`**.
+- **Peak Prefill & Lowest Host RAM**: Official `BF16 + MXFP4` Peer-Direct Base reaches **`1,955.99 tok/s` pp4K** (Section 7, `a31f10fdb`) with only **`21.88 GiB` Host RAM**, while `Unsloth UD-Q4_K_XL` reaches **`1,948.69 tok/s` pp4K** (`99.9%` VRAM hit, `105.39 tok/s` Base decode) and `Q4_K_M` reaches **`1,631.32 tok/s` pp4K**.
+- **Peak Decode Throughput**: `Q4_K_M` Peer-Direct MTP `d=2` hits **`147.84 - 155.04 tok/s`** (`146.21 tok/s` at 16K), `Unsloth UD-Q4_K_XL` hits **`148.77 tok/s` MTP / `105.39 tok/s` Base** at `99.4% - 99.9%` VRAM hit, and `Q4_K_M` Pipeline Base holds **`94.70 tok/s` pure base decode at full 256K**.
+- **Single-GPU Viability**: A single 24 GiB RTX 3090 (`PL 280W`) runs the full 95.2B model at **`96.35 tok/s` MTP `d=2` / `758.65 tok/s` Base prefill** on `Unsloth UD-Q4_K_XL` (`92.37 tok/s` MTP / `617.67 tok/s` prefill on `Q4_K_M`, `77.55 tok/s` MTP on `BF16+MXFP4`) and scales all the way to **256K context** with zero OOM.
+
+---
+
+## 7. Exact-Kernel Refresh (`a31f10fdb`, `--ctx 32768`, `eprof=1`, `PL 280W`): `Unsloth UD-Q4_K_XL`, `BF16+MXFP4`, and `Q4_K_M`
+
+Commit `a31f10fdb` combines PRs `#32` to `#38` (auto `--chunk 1024` on `>= 20 GiB` / multi-GPU rigs, parallel L1-tiled CPU `tls_out_` reduction, AVX2 Peer `f32->bf16` staging, opt-in Pascal `sm_61` FP32-SIMT prefill, Pixtral 2D-RoPE / `patch_merger` / GELU fixes, HTTP UTF-8 sanitization, and H2D-bandwidth auto-gated PCIe cold-expert prefill) with 100% mathematically exact CUDA kernels (`5ae3aa870`):
+- Exact FP32 WY chunked Householder-3 GDP prefill (`nc_gdp_wy_prefill`, `out_cos = 1.0000000`, `ssm_cos = 1.0000000`, zero-VRAM scratch aliasing + load-time `cublasSgemmStridedBatched` warmup).
+- Exact tiled `cp.async` + BF16 `mma.sync.m16n8k16` MQA prefill with `hi+lo` FP32 softmax residual (`sm_80+`, dense + sparse top-2048, `cos = 1.0000000`).
+- Streaming `ld.global.cs.v4.u32` + branchless 3-op `prmt.b32` E2M1->BF16 LUT (MXFP4 `T=1`), 2-way ILP BF16 GEMV `M=1` + templated `M=2..6`, and streaming `warp_dot_q4k`.
+- Direct shared-memory gather in `k_kquant_moe_w1_grouped` (skips `k_gather_act_img` on Nano `L=768`).
+- Zero-sync 32-slot `GpuGroupPacket` ring on GPU 0 + Peer GPU 1 for MTP verify (`T=2..6`), contiguous router+latent D2H packet, and `T<=6` fused Q8_1 epilogues across WideResidual RMSNorm, latent RMSNorm, and `bf16_to_f32` (`0` byte diff across 7 fused kernels).
+- Exponential decode heat decay (`expert_hits[e] >>= 1` every 128 routed tokens).
+
+**Verification on `a31f10fdb` (6-SM fatbin `75;80;86;89;90;120a`)**:
+- **0 bytes stack / 0 bytes local / 0 register spills** across all 6 SMs (`cuobjdump -res-usage`).
+- **`nc_unit_test`**: **33/33 suites PASS**; `tests.test_setup_nemochonk`: **23/23 PASS**; `check_no_ggml`, `check_no_mmq`, `check_isa_guard` (`0` violations), and `check_links`: all CLEAN.
+- **Exact KL parity (`--dump-taps`, 192-token prompt, `baf8bbfc0` vs `5ae3aa870`)**:
+  - `Q4_K_M`: `KL(base || new) = 2.11e-08`, `top1_base = 34 == top1_new = 34`.
+  - `BF16+MXFP4`: `KL(base || new) = 4.33e-08`, `top1_base = 34 == top1_new = 34`.
+
+### 7A. `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` (`UD-Q4_K_XL`, 49.72 GiB + `mtp-Q8_0.gguf`, `PL 280W`)
+
+Native OCP `MXFP4` routed experts + dynamic `Q4_K`/`Q6_K`/`Q8_0` dense layers (`4.86 GiB` Base / `5.22 GiB` MTP dense on GPU 0) fit **`89.8%` Base (`12,880/14,336`)** and **`85.9%` MTP (`12,760/14,848`)** of all 95.2B experts directly in 2x RTX 3090 VRAM (`21.88 - 23.47 GiB` Host RAM):
+
+| Mode & Hardware (`PL 280W`, `--ctx 32768`) | Prompt (tok) | Gen (tok) | Prefill (tok/s) | Decode (tok/s) | VRAM Hit% | MTP Accept / Notes |
+|---|---:|---:|---:|---:|---:|---|
+| **2x RTX 3090 Peer-Direct MTP `d=2`** (`eprof=1`) | 512 | 129 | 1,107.38 | **148.77** | 99.1% | 74.0% (2.48 tok/step) |
+| **2x RTX 3090 Peer-Direct MTP `d=2`** (`eprof=1`) | 2,048 | 130 | 1,863.97 | 141.49 | **99.4%** | 75.5% (2.45 tok/step) |
+| **2x RTX 3090 Peer-Direct MTP `d=2`** (`eprof=1`) | 4,096 | 128 | **1,885.47** | 146.20 | **99.4%** | 78.0% (2.56 tok/step) |
+| **2x RTX 3090 Peer-Direct MTP `d=2`** (`eprof=1`) | 16,384 | 129 | 1,836.42 | 136.82 | 99.0% | 75.5% (2.48 tok/step) |
+| **2x RTX 3090 Peer-Direct Base `mtp=0`** (`eprof=1`) | 512 | 128 | 1,156.39 | **105.39** | 99.8% | `21.88 GiB` Host RAM |
+| **2x RTX 3090 Peer-Direct Base `mtp=0`** (`eprof=1`) | 2,048 | 128 | 1,944.63 | 99.28 | 99.8% | `89.8%` experts in VRAM |
+| **2x RTX 3090 Peer-Direct Base `mtp=0`** (`eprof=1`) | 4,096 | 128 | **1,948.69** | 99.14 | **99.9%** | Only 2 promotes |
+| **2x RTX 3090 Peer-Direct Base `mtp=0`** (`eprof=1`) | 16,384 | 128 | 1,902.74 | 98.05 | 99.8% | Flat through 16K |
+| **1x RTX 3090 MTP `d=2`** (`36.7%` VRAM, `eprof=1`) | 512 | 130 | 508.08 | 85.73 | 80.5% | 73.3% (2.45 tok/step) |
+| **1x RTX 3090 MTP `d=2`** (`36.7%` VRAM, `eprof=1`) | 2,048 | 129 | 665.82 | 93.58 | **85.6%** | 73.8% (2.43 tok/step) |
+| **1x RTX 3090 MTP `d=2`** (`36.7%` VRAM, `eprof=1`) | 4,096 | 129 | **678.94** | **96.35** | 83.5% | 81.6% (2.63 tok/step) |
+| **1x RTX 3090 Base `mtp=0`** (`38.9%` VRAM, `eprof=1`) | 512 | 128 | 622.59 | 68.56 | 84.2% | `44.62 GiB` Host RAM |
+| **1x RTX 3090 Base `mtp=0`** (`38.9%` VRAM, `eprof=1`) | 2,048 | 128 | 674.74 | **72.50** | **88.8%** | `5,572/14,336` VRAM |
+| **1x RTX 3090 Base `mtp=0`** (`38.9%` VRAM, `eprof=1`) | 4,096 | 128 | **758.65** | 71.68 | 88.5% | Single 24 GiB GPU |
+
+**Live Pixtral Vision check (`UD-Q4_K_XL` + `mmproj-BF16.gguf`, `--reasoning none --temp 0`)**: synthetic `280x140` PNG (red square on left, blue circle on right) encoded cleanly (`[mmproj] 280x140 -> 20x10 patches -> 54 vision tokens (rms=0.0723, nans=0)`) and produced: *"A red square on the left and a blue circle on the right."*
+
+### 7B. `AtomicChat Q4_K_M` & Official `BF16 + MXFP4` (`a31f10fdb` vs `baf8bbfc0`, `--ctx 32768`, `eprof=1`, `PL 280W`)
+
+| Model & Mode (`PL 280W`, `--ctx 32768`) | Hardware | Prompt (tok) | `pp` Before (`baf8bbfc0`) | `pp` After (`a31f10fdb`) | `pp` Gain | `tg` Before | `tg` After | VRAM Hit% |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `BF16+MXFP4` Peer Base `mtp=0` | 2x RTX 3090 | 4,096 | 1,327.66 | **1,955.99** | **+47.3%** | 70.41 | **72.32** | 99.1% |
+| `BF16+MXFP4` Peer MTP `d=2` | 2x RTX 3090 | 4,096 | 1,270.42 | **1,850.55** | **+45.7%** | 108.65 | **110.73** | 98.1% |
+| `BF16+MXFP4` Peer MTP `d=2` | 2x RTX 3090 | 16,384 | 1,247.16 | **1,844.47** | **+47.9%** | 86.73 | **105.71** | 97.6% |
+| `Q4_K_M` Peer Base `mtp=0` | 2x RTX 3090 | 4,096 | 1,270.58 | **1,631.32** | **+28.4%** | 114.00 | **116.69** | 98.7% |
+| `Q4_K_M` Peer MTP `d=2` | 2x RTX 3090 | 2,048 | 1,104.76 | **1,453.45** | **+31.6%** | 129.11 | **147.84** | 98.2% |
+| `Q4_K_M` Peer MTP `d=2` | 2x RTX 3090 | 4,096 | 1,138.46 | **1,502.03** | **+31.9%** | 120.78 | **133.70** | 97.8% |
+| `Q4_K_M` Peer MTP `d=2` | 2x RTX 3090 | 16,384 | 1,130.06 | **1,478.34** | **+30.8%** | 121.42 | **146.21** | 97.1% |
+| `Q4_K_M` Single-GPU MTP `d=2` | 1x RTX 3090 | 2,048 | 469.83 | **617.67** | **+31.5%** | 84.80 | **91.23** | 83.8% |
+| `Q4_K_M` Single-GPU MTP `d=2` | 1x RTX 3090 | 4,096 | 485.28 | **556.24** | **+14.6%** | 82.50 | **92.37** | 83.1% |
+| `BF16+MXFP4` Single-GPU MTP `d=2` | 1x RTX 3090 | 4,096 | 452.44 | 445.42 | -1.5% | 67.12 | **77.55** | 79.1% |

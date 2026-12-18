@@ -3,7 +3,7 @@
 Native Strata multi-SM CUDA + cross-ISA CPU inference engine for the Mistral 5 NemoChonk architecture, loading both Hugging Face sharded safetensors (`params.json`, `tekken.json`, `consolidated-*.safetensors`) and multi-shard native GGUF across all 19 quant formats (`Q4_K`, `Q6_K`, `Q5_K`, `Q3_K`, `Q2_K`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS`, plus `MXFP4`, `F16`, `BF16`, `F32`) directly with zero external runtime dependencies.
 
 Supports both preview scales natively from `params.json` or GGUF metadata:
-- **`mistralai/NemoChonk-Nano-95B-A7B-Preview`** (95.2B total, 6.7B active, 63.33 GB native BF16 + MXFP4 safetensors, or 55.00 GiB `Q4_K_M` GGUF)
+- **`mistralai/NemoChonk-Nano-95B-A7B-Preview`** (95.2B total, 6.7B active: 63.33 GB native BF16 + MXFP4 safetensors, 49.72 GiB Unsloth `UD-Q4_K_XL` native MXFP4 + dynamic K-quant GGUF + standalone `mtp-Q8_0.gguf` + `mmproj-BF16.gguf`, or 55.00 GiB `Q4_K_M` GGUF)
 - **`mistralai/NemoChonk-Flash-422B-A24B-Preview`** (422B total, 24B active, including mixed-precision FP8-block32 + MXFP4 + Strata `S4_K`/`S3_K`/`S2_K` checkpoints)
 
 Author: Ruben Torney
@@ -112,12 +112,11 @@ In **Strata Web UI**, add an OpenAI-compatible connection pointing to `http://12
 
 ## Verification & Quality Gates
 
-- **Unit tests (`nc_unit_test`)**: **21/21 suites PASS** across MXFP4, GDP Householder-3, DSA 256K parallel radix top-2048 (`bad=0` over 65,536 scores), FP8-E4M3 block-32, Strata `S4_K`/`S3_K`/`S2_K` CUDA DP4A (`cos=1.0000000`), all 19 GGUF quant formats (`cos=0.999983-1.000000`), fused Q8_1 epilogues (`0` byte diff), MQA-16 Shared-KV (`cos=0.9999987`), Peer Direct Signal (`L=768` & `L=4096`, timeout/abort), Q8_1 subnormal guards, non-finite router top-k, Prefix KV invalidation, Elastic CUDA VMM borrow/return, 1:1 Peer balanced placement, GPU-side sampling, WMMA TC grouped MXFP4 (`cos=1.0000000`, `3.80x` on RTX 3090), and `mmproj` guard.
-- **TUI & serve unit tests**: `PYTHONPATH=terminal python3 -m unittest tests.test_setup_nemochonk -v` -> **22/22 PASS**.
-- **FP32 NumPy parity**: `block_00..04` real-weight taps verified at `cos = 0.9999943 - 0.9999951`.
-- **Bit-exact greedy parity**: `diff -u` verified **0 diff** between `eprof=0` vs `eprof=1`, `1x GPU` vs `2x GPU Peer-Direct`, `BF16 Base` vs `BF16 MTP`, and `Q4_K_M Base` vs `Q4_K_M + --mtp-dir` (equal-slot, 3/3 prompts).
-- **Live HTTP `tools` & Prefix Cache**: verified `finish_reason: "tool_calls"` and `71.4x` prefill speedup on a `10,818`-token multi-turn prompt.
-- **Strata CI gates**: `check_no_ggml.py` (sources + both binaries CLEAN), `check_no_mmq.py` (CLEAN), `check_isa_guard.py` (`0` wide-ISA violations across 4,436 functions), `check_links.py` (CLEAN), and **0 register spills across `sm_75;80;86;89;90;120a`**.
+- **Unit tests (`nc_unit_test`)**: **33/33 suites PASS** across MXFP4, GDP Householder-3 + exact FP32 WY chunked prefill (`cos=1.0000000`), tiled `cp.async` + BF16 `mma.sync` MQA prefill (`cos=1.0000000`), DSA 256K parallel radix top-2048 (`bad=0` over 65,536 scores), FP8-E4M3 block-32, BF16/F16 prefill parity, Strata `S4_K`/`S3_K`/`S2_K` CUDA DP4A (`cos=1.0000000`), all 19 GGUF quant formats (`cos=0.999983-1.000000`), `T<=6` fused Q8_1 epilogues (7 kernels, `0` byte diff), MQA-16 Shared-KV (`cos=0.9999987`), AVX2 `f32->bf16` Peer staging (`bad=0`), Peer Direct Signal (`L=768` & `L=4096`, timeout/abort), Q8_1 subnormal guards, non-finite router top-k, Prefix KV invalidation, Elastic CUDA VMM borrow/return, 1:1 Peer balanced placement, GPU-side sampling, WMMA TC grouped MXFP4 (`cos=1.0000000`, `3.81x` on RTX 3090), DSA Indexer WMMA TC (`2.95x`), Dense BF16 prefill cache, DSA KV quant parity, MTP speculative sampling, Tekken v15 normalization, HTTP UTF-8 JSON sanitization, and `mmproj` guard.
+- **TUI & serve unit tests**: `PYTHONPATH=terminal python3 -m unittest tests.test_setup_nemochonk -v` -> **23/23 PASS**.
+- **Exact numerical & KL parity**: `block_00..04` real-weight taps vs FP32 NumPy verified at `cos = 0.9999943 - 0.9999951`; exact-kernel refresh (`a31f10fdb` vs `baf8bbfc0`, 192-tok prompt) verified at `KL = 2.11e-08` (`Q4_K_M`) and `KL = 4.33e-08` (`BF16+MXFP4`) with identical `top1` token; bit-exact greedy parity (`0` diff) verified for `eprof=0` vs `eprof=1`, `1x` vs `2x` Peer-Direct, and Base vs MTP.
+- **Live Pixtral Vision & HTTP `tools` / Prefix Cache**: verified live multimodal output on `UD-Q4_K_XL` + `mmproj-BF16.gguf` (`54 vision tokens, nans=0`), `finish_reason: "tool_calls"`, and `71.4x` prefill speedup on a `10,818`-token multi-turn prompt.
+- **Strata CI gates**: `check_no_ggml.py` (sources + both binaries CLEAN), `check_no_mmq.py` (CLEAN across 2,154 device functions), `check_isa_guard.py` (`0` wide-ISA violations), `check_links.py` (CLEAN across 142 pages), and **0 register spills across `sm_75;80;86;89;90;120a`** (plus opt-in Pascal `sm_61` FP32-SIMT prefill on CUDA 12.x).
 
 ---
 
@@ -138,7 +137,10 @@ All measurements on 2x NVIDIA GeForce RTX 3090 (`sm_86`, **enforced power limit 
 | `BF16+MXFP4` Peer-Direct MTP `d=2` (`--mtp 1`) | 2x RTX 3090 | 23.38 GiB | 1,023.5 | 609.5 | 91.06 | 87.13 | 67.87 | 68.13 |
 | `BF16+MXFP4` Peer-Direct Base (`eprof=1` / cold) | 2x RTX 3090 | **21.79 GiB** | 1,151.5 | **662.3** | 69.28 | 64.76 | 63.87 | 62.93 |
 
-Peak highlights (`PL 280W`):
-- `Q4_K_M` Peer-Direct MTP `d=2` + `eprof=1` (`--ctx 8192`): **`149.61 tok/s` decode** and **`1,217.65 tok/s` pp2K** (`98.0%` VRAM hit, `30.71 GiB` Host RAM); with `--elastic 1 --ctx 262272`: **`147.55 tok/s` decode** at 4K and **`1,221.57 tok/s` pp2K**.
-- Official `BF16 + MXFP4` Peer-Direct Base (`eprof=1`, `21.79 GiB` Host RAM): **`1,233.70 tok/s` pp2K** (`1,164.45 tok/s` cold pp4K); MTP `d=2` sustained 11,600 tokens real code: **`109.32 tok/s`**.
-- Multi-turn HTTP Prefix Cache (`10,818`-token context): **`71.4x` faster prefill** (`9,521 ms -> 133 ms`, `24.8x` faster total turn wall time).
+Peak highlights (`PL 280W`, commit `a31f10fdb`, `--ctx 32768`, `eprof=1`):
+- **`unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` (`UD-Q4_K_XL`, 49.72 GiB, native MXFP4 experts + `mtp-Q8_0.gguf`)**:
+  - **2x RTX 3090 Peer-Direct**: **`1,948.69 tok/s` pp4K** / **`105.39 tok/s` Base decode** (`99.9%` VRAM hit, `21.88 GiB` Host RAM) and **`1,885.47 tok/s` pp4K** / **`148.77 tok/s` MTP `d=2` decode** (`99.4%` VRAM hit, `23.47 GiB` Host RAM).
+  - **1x RTX 3090**: **`758.65 tok/s` pp4K Base** (`72.50 tok/s` Base decode) and **`96.35 tok/s` MTP `d=2` decode** (`678.94 tok/s` pp4K, `85.6%` VRAM hit).
+- **Official `BF16 + MXFP4` (63.33 GB safetensors, 2x RTX 3090 Peer-Direct)**: **`1,955.99 tok/s` pp4K Base** (`21.88 GiB` Host RAM) and **`1,850.55 tok/s` pp4K / `1,844.47 tok/s` pp16K MTP `d=2`** (`105.71 - 110.73 tok/s` decode, up to `121.60 tok/s` at 82.7% accept).
+- **`AtomicChat Q4_K_M` (55.00 GiB GGUF)**: **2x RTX 3090 Peer-Direct** **`1,631.32 tok/s` pp4K Base** and **`1,502.03 tok/s` pp4K / `147.84 tok/s` MTP `d=2` decode** (`146.21 tok/s` at 16K); **1x RTX 3090** **`617.67 tok/s` pp2K / `92.37 tok/s` MTP `d=2` decode**.
+- **Multi-turn HTTP Prefix Cache (`10,818`-token context)**: **`71.4x` faster prefill** (`9,521 ms -> 133 ms`, `24.8x` faster total turn wall time).
