@@ -135,6 +135,7 @@ void acc_err(Err& e, const float* y, const double* r) {
 // "avx512q" = avx512 + int8 activations
 bool select_isa(ncx::NcxCpuExpertPool& pool, const char* isa) {
     if (!std::strcmp(isa, "avx512q")) return pool.force_isa("avx512") && pool.set_int8(true);
+    if (!std::strcmp(isa, "avx2q")) return pool.force_isa("avx2") && pool.set_int8(true);
     pool.set_int8(false);
     return pool.force_isa(isa);
 }
@@ -273,7 +274,7 @@ int main(int argc, char** argv) {
 
     // ---- accuracy per ISA ----
     int fails = 0;
-    const char* isas[] = {"scalar", "avx2", "avx512", "avx512q"};
+    const char* isas[] = {"scalar", "avx2", "avx512", "avx2q", "avx512q"};
     std::vector<float> ycpu((size_t)NA * L);
     std::vector<float> ybest;
     std::string best_isa;
@@ -284,7 +285,7 @@ int main(int argc, char** argv) {
         std::printf("%-7s %-8s %4s %12s %12s %12s\n", "isa", "pair", "n", "max_abs", "relL2_pool", "relL2_max");
         for (const char* isa : isas) {
             if (!select_isa(pool, isa)) { std::printf("%-7s (not supported)\n", isa); continue; }
-            const bool qmode = !std::strcmp(isa, "avx512q");
+            const bool qmode = isa[std::strlen(isa) - 1] == 'q';
             std::fill(ycpu.begin(), ycpu.end(), NAN);
             auto jobs = make_jobs(acc_ids, acc_ptr, zs.data(), L, ycpu.data());
             pool.run(jobs.data(), (int)jobs.size());
@@ -462,7 +463,7 @@ int main(int argc, char** argv) {
     std::printf("%-7s %3s %-10s %5s %10s %10s %10s\n", "isa", "thr", "mode", "n", "ms/run", "experts/s", "GiB/s");
     for (int T : thr) {
         ncx::NcxCpuExpertPool pool(T, pk.e8p);
-        for (const char* isa : {"avx512q", "avx512", "avx2"}) {
+        for (const char* isa : {"avx512q", "avx512", "avx2q", "avx2"}) {
             if (!select_isa(pool, isa)) continue;
             // whole bench set in one run()
             auto jobs = make_jobs(bench_ids, bench_ptr, zb.data(), L, yb.data());
@@ -524,7 +525,7 @@ int main(int argc, char** argv) {
                 std::printf("%-7s %3d %-10s %5d %10.3f %10.0f %10.2f\n", isa, T, m, nper, dt / runs * 1e3, runs * nper / dt, by / dt / 1073741824.0);
             }
             // multi-token: E experts x M tokens per run (prefill / speculative batch); experts/s counts token-expert evals
-            if (!lat_only && std::strcmp(isa, "avx512q") != 0) {
+            if (!lat_only && isa[std::strlen(isa) - 1] != 'q') {
                 const int E = std::max(1, std::min(60, NB / 8));
                 uint64_t by = 0;
                 for (int e = 0; e < E; ++e) by += pk.experts[bench_ids[(size_t)e]].bytes;
