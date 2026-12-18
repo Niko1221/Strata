@@ -874,7 +874,8 @@ class Strata:
         rec = nemochonk_fit.recommend(cards, ram_gib, **kw)
         return {"tier": p["tier_mode"], "tier_word": p["tier"], "placement": {"vram_gb": p["vram_use_gib"], "ram_gb": p["ram_use_gib"], "ssd_gb": p["ssd_gib"]}, "mode": "cross_tier_ssd" if p["tier_mode"] == "C" else "ram_vram_zero_ssd",
                 "words": p["words"], "recommended": build == rec, "unified": unified, "context": p["ctx"], "warnings": p["warnings"], "feasible": bool(p["fits"]), "need_more_gb": p["need_more_gib"], "vision": bool(vision),
-                "dmtp5": p["dmtp5"], "kv": p["kv"], "elastic": p["elastic"], "resident_pct": p["resident_pct"], "backend": backend, "mac": backend == "metal", "no_card": not cards and not unified, "cards": len(p["cards"])}
+                "dmtp5": p["dmtp5"], "kv": p["kv"], "elastic": p["elastic"], "resident_pct": p["resident_pct"], "backend": backend, "mac": backend == "metal", "no_card": not cards and not unified, "cards": len(p["cards"]),
+                "shipped": nemochonk_family.backend_shipped(backend), "backend_words": None if nemochonk_family.backend_shipped(backend) else nemochonk_family.not_shipped_words(backend)}
 
     def nemochonk_size(self, family, model) -> dict | None:
         """One build of NemoChonk-Nano-95B-A7B as a model-table row: the download is the pack, the Vision shard and the DMTP5 shard (both on by default) and the tokenizer folder; the footprint is the pack."""
@@ -2131,6 +2132,7 @@ class Strata:
                     nemo = self.nemochonk_fit_row(m, ram if ram else None, usable)
                     on_disk, rem_gb = (False, None) if tag in have else self._local_build_status(S, f, m, d, fd)
                     sizes.append({"model": m, "about": d["about"], "download_gb": d["download_gb"],
+                                  **({"offered": False, "offered_note": nemo["backend_words"]} if (nemo and not nemo.get("shipped", True)) else {}),
                                   **({"nemochonk": nemo} if nemo else {}),
                                   **({"files_on_disk": True, "remaining_download_gb": rem_gb} if on_disk else {}),
                                   "experimental": False, "images": True,
@@ -2386,7 +2388,9 @@ class Strata:
                     ink = self.inkling_fit_row(m, ram, usable)
                     verdict = None if ink is None else ("may run slower" if ink["mode"] == "cross_tier_ssd" else "fits")
                 intel_blocked = any(g.get("vendor") == "intel" for g in usable) and not _intel_route_here(d, m, f)
+                nemo_blocked = bool(nemo and not nemo.get("shipped", True))          # THE switch (nemochonk_family.SHIPPED_BACKENDS): no NemoChonk engine for this backend in this release
                 sizes.append({"model": m, "about": d["about"], "download_gb": self.qwen4_download_gb(m, ram, usable, d["download_gb"]) if d.get("qwen4") else d["download_gb"],
+                              **({"offered": False, "offered_note": nemo["backend_words"]} if nemo_blocked else {}),
                               **({"offered": False, "offered_note": "No Intel Arc engine for Windows yet for this model: it runs on Linux; Ling-3.2-Air, Inkling-2-Mini and the Qwen3.8-Flash-Next Coder IQ1_M, IQ2_XS and IQ3_S sizes run on an Arc card on Windows."} if intel_blocked else {}),
                               **({"hy4": hy4} if hy4 else {}),
                               **({"inkling": ink} if ink else {}),
@@ -3820,6 +3824,8 @@ class Tools:
                 fit = None if row is None else ("may run slower" if row["mode"] == "cross_tier_ssd" else "fits")
             elif md.get("nemochonk"):
                 row = s.nemochonk_fit_row(model, ram, s.engine_gpus(hw), context, vision != "no")
+                if row is not None and not row.get("shipped", True):
+                    raise ToolError(row["backend_words"])
                 fit = None if row is None else ("may run slower" if row["mode"] == "cross_tier_ssd" or not row["feasible"] else "fits")
             elif md.get("qwen4"):
                 row = s.qwen4_fit_row(model, ram, s.engine_gpus(hw), context, vision != "no", loop == "on", kv)

@@ -15764,6 +15764,10 @@ def nemochonk_offered(a=None, hip=None, gpu=None) -> bool:
     """Is NemoChonk in the menu: released (data/nemochonk-sources.json), a download source by hand, STRATA_NEMOCHONK_SHOW=1, or its files are already in the model folder.  (`hip` and `gpu` are
     PR #10138's arguments of the same name: NVIDIA, AMD, Intel and Apple get their own engine package, so they do not change the answer.)"""
     try:
+        asked = getattr(a, "backend", None) if a is not None else None
+        backend = {"nvidia": "cuda", "amd": "hip", "intel": "sycl"}.get(str(asked or ""), asked) if asked not in (None, "auto") else None
+        if not (nemochonk_family.backend_shipped(backend) if backend else bool(nemochonk_family.shipped_backends())):
+            return False                               # THE switch (nemochonk_family.SHIPPED_BACKENDS): no engine for this backend / platform in this release
         return nemochonk_family.shown(folder=nemochonk_folder(a) if a is not None else None)
     except Exception:                                  # noqa: BLE001 - the menu never fails on this
         return False
@@ -15892,6 +15896,8 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
     ok(f"model: {fam['title']}")
     say(f"  Its license: {fam['license']}")
     backend = nemochonk_backend(a, hip, amd)
+    if not nemochonk_family.backend_shipped(backend):
+        fail(nemochonk_family.not_shipped_words(backend), f"use a PC with an NVIDIA card; STRATA_NEMOCHONK_BACKENDS=all lets a developer try it")
     cards, unified, mac = nemochonk_cards(gpu, multi)
     vram_gib, ram_gib, _unified = hy4_pc(gpu, ram)
     vision = getattr(a, "vision", None) not in ("no", "none")

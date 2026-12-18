@@ -11,7 +11,7 @@ import { build } from 'esbuild';
 import {
   isNemochonk, isNemochonkFamily, isNemochonkInstance, nemochonkVisionShard, withoutNemochonkVision, nemochonkEffortWord, nemochonkEffortChoice, nemochonkEffortPatch, nemochonkMtpChoice, nemochonkMtpPatch,
   NEMOCHONK_READY_S, NEMOCHONK_DRAIN_S, NEMOCHONK_MODELS, NEMOCHONK_FAMILY, NEMOCHONK_ARCH, NEMOCHONK_DMTP5_KEY, NEMOCHONK_VISION_KEY, NEMOCHONK_DMTP5_FILE, NEMOCHONK_VISION_FILE, NEMOCHONK_CONTEXTS,
-  NEMOCHONK_DEFAULT_CONTEXT, NEMOCHONK_PARALLEL_MAX, NEMOCHONK_SAMPLING,
+  NEMOCHONK_DEFAULT_CONTEXT, NEMOCHONK_PARALLEL_MAX, NEMOCHONK_SAMPLING, NEMOCHONK_DEFAULT_DMTP5, NEMOCHONK_DMTP5_GIB, nemochonkDraftingOn,
 } from '../server/nemochonk.mjs';
 import { isNativeStrata, isNativeStrataFamily, nativeStrataVisionShard, withoutNativeStrataVision } from '../server/native-strata.mjs';
 import { runtimeVision, markPictures } from '../server/native-vision.mjs';
@@ -49,8 +49,8 @@ test('the names of the app are the names of the Python family module', () => {
   assert.equal(NEMOCHONK_DEFAULT_CONTEXT, 131072);
   assert.match(python, /CONTEXTS = \(4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576\)/);
   assert.deepEqual([...NEMOCHONK_CONTEXTS], [4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576]);
-  assert.match(python, /PARALLEL_MAX = 8/);
-  assert.equal(NEMOCHONK_PARALLEL_MAX, 8);
+  assert.match(python, /^PARALLEL_MAX = 1\b/m, 'one request at a time: the PR engine has no slot flag');
+  assert.equal(NEMOCHONK_PARALLEL_MAX, 1);
   assert.match(python, /"temperature": 1\.0, "top_p": 1\.0, "min_p": 0\.005/);
   assert.deepEqual({ ...NEMOCHONK_SAMPLING }, { temperature: 1.0, top_p: 1.0, min_p: 0.005 });
   assert.match(python, /REASONING_LEVELS = \("low", "high", "max"\)/);
@@ -206,14 +206,25 @@ test('the host installs and loads NemoChonk like the other native programs, with
   assert.equal(isNemochonkInstance({ apiModelId: 'nemochonk-nano-95b-a7b' }), true);
 });
 
-test('the Draft layer choice is DMTP5: off is the switch false, on forces it, auto is the family default (on)', () => {
+test('the Draft layer choice is DMTP5: off is the switch false, on forces it, auto is the family default, which is OFF in 0.2.35', () => {
   assert.equal(nemochonkMtpChoice({ mtp: false }), 'off');
   assert.equal(nemochonkMtpChoice({ mtp: true }), 'on');
   assert.equal(nemochonkMtpChoice({}), 'auto');
   assert.deepEqual(nemochonkMtpPatch('off'), { mtp: false });
   assert.deepEqual(nemochonkMtpPatch('on'), { mtp: true });
-  assert.deepEqual(nemochonkMtpPatch('auto'), { mtp: null });
+  assert.deepEqual(nemochonkMtpPatch('auto'), { mtp: null, nemochonk_dmtp5: null }, 'Auto is the default again: the shard\'s key goes');
   for (const word of ['auto', 'on', 'off']) assert.equal(nemochonkMtpChoice(Object.fromEntries(Object.entries(nemochonkMtpPatch(word)).filter(([, v]) => v !== null))), word);
+  // the default is ONE constant, the Python family's: drafting is net slower on every measured device, so it is an opt-in
+  assert.equal(NEMOCHONK_DEFAULT_DMTP5, false);
+  assert.match(python, /^DEFAULT_DMTP5 = False/m, 'the Python family module says the same');
+  assert.equal(nemochonkMtpChoice({ nemochonk_dmtp5: '/m/D.strata' }), 'on', 'a named shard is a choice made (the launcher writes the key only when drafting is on)');
+  assert.equal(nemochonkMtpChoice({ mtp: false, nemochonk_dmtp5: '/m/D.strata' }), 'off');
+  assert.equal(nemochonkDraftingOn({}), false, 'nothing said: off');
+  assert.equal(nemochonkDraftingOn({ mtp: true }), true);
+  assert.equal(nemochonkDraftingOn({ nemochonk_dmtp5: '/m/D.strata' }), true);
+  assert.equal(nemochonkDraftingOn({ mtp: false, nemochonk_dmtp5: '/m/D.strata' }), false);
+  assert.equal(NEMOCHONK_DMTP5_GIB, 1.0);
+  assert.match(python, /NemoChonk-Nano-95B-A7B-DMTP5\.strata": \(1_075_544_064,/);
   const control = src('server/native-control.mjs');
   assert.match(control, /nemochonkMtpPatch\(value\)/, 'the settings save turns the choice into the run config words');
   assert.match(control, /values\.ling_mtp=nemochonkMtpChoice\(config\)/);
@@ -221,14 +232,14 @@ test('the Draft layer choice is DMTP5: off is the switch false, on forces it, au
   assert.match(control, /key==='nemo_effort'/);
   assert.match(control, /isNemochonk\(cfg\)&&cfg\.ling_mtp!==undefined/, 'the host turns the choice of a Load into the run config words');
   assert.match(control, /lingMtp:isLing32\(cfg\)\?ling32MtpChoice\(cfg\):isNemochonk\(cfg\)\?nemochonkMtpChoice\(cfg\)/);
-  assert.match(control, /isNemochonk\(cfg\)\?\(cfg\.mtp===true\|\|\(cfg\.mtp!==false&&!!cfg\[NEMOCHONK_DMTP5_KEY\]\)\)/, 'the switch shows what the saved model does');
+  assert.match(control, /isNemochonk\(cfg\)\?nemochonkDraftingOn\(cfg\):/, 'the switch shows what the saved model does');
 });
 
 test('NemoChonk\'s settings: the effort default and the draft layer choice, none of the Flash-Next fields, no expert skip', async () => {
   const settings = src('src/components/NativeSettings.tsx');
-  assert.match(settings, /const NEMO_HIDDEN_FIELDS = new Set\(\[[^\]]*'drafting'[^\]]*'thinking'\]/);
+  assert.match(settings, /const NEMO_HIDDEN_FIELDS = new Set\(\[[^\]]*'drafting'[^\]]*'thinking', 'parallel'\]/);
   assert.match(settings, /\(!isNemo \|\| !NEMO_HIDDEN_FIELDS\.has\(f\.id\)\)/);
-  assert.doesNotMatch(settings.match(/const NEMO_HIDDEN_FIELDS = new Set\(\[[^\]]*\]/)[0], /'parallel'/, 'Concurrent requests (1 to 8) stay');
+  assert.match(settings.match(/const NEMO_HIDDEN_FIELDS = new Set\(\[[^\]]*\]/)[0], /'parallel'/, 'one request at a time: no Concurrent requests setting');
   const { nativeFieldShown } = await bundle('./src/lib/qwen4');
   const none = { isLing: false, isQwen4: false, ownQuant4: false };
   assert.equal(nativeFieldShown('nemo_effort', { ...none, isNemo: true }), true);
@@ -241,8 +252,6 @@ test('NemoChonk\'s settings: the effort default and the draft layer choice, none
   assert.equal(nativeFieldShown('thinking', { ...none, isNemo: true }), false);
   assert.equal(nativeFieldShown('effort', { ...none, isNemo: true }), false, 'the Qwen4 effort field is not this one');
   assert.equal(nativeFieldShown('aliases', { ...none, isNemo: true }), true);
-  const parallel = NATIVE_FIELDS.find(f => f.id === 'parallel');
-  assert.equal(parallel.max, 8);
 });
 
 test('the Models panel treats NemoChonk like Ling for the engine and the drafting dropdown, without the Computer use choice', () => {
