@@ -103,6 +103,7 @@ def write_split_gguf(
     source_kv: dict[str, Any],
     tensor_entries: list[dict[str, Any]],
     role: str,
+    shard_remaining: dict[str, int] | None = None,
 ) -> Path:
     """Stream raw quantized tensor bytes from source shards into a standalone split GGUF."""
     if not tensor_entries:
@@ -147,26 +148,57 @@ def write_split_gguf(
     header_buf.extend(b"\x00" * pad_header)
 
     tmp_path = out_path.with_suffix(".gguf.tmp")
+    resume = tmp_path.exists() and tmp_path.stat().st_size >= len(header_buf)
+    resume_offsets: dict[str, int] = {}
+    if resume:
+        from dsv41.pack_gguf import Gguf  # type: ignore[import-not-found]
+
+        # The existing header IS the plan of the earlier run: its tensor table keeps the
+        # order and offsets even when some source shards were already deleted.  Never
+        # rewrite it - a fresh inspection sees fewer tensors than the header holds.
+        _old = Gguf(tmp_path)
+        resume_offsets = {name: _old.data_start + off for name, _typ, _dims, off in _old.tensors}
+        LOGGER.info("Resuming %s from an existing %s (%d tensors in its header)",
+                    out_path.name, tmp_path.name, len(resume_offsets))
     open_files: dict[str, Any] = {}
     try:
-        with tmp_path.open("wb") as out_f:
-            out_f.write(header_buf)
+        with tmp_path.open("r+b" if resume else "wb") as out_f:
+            cur = len(header_buf)
+            if not resume:
+                out_f.seek(0)
+                out_f.write(header_buf)
             for entry in tensor_entries:
                 fpath = entry["file"]
+                padded = ((int(entry["bytes"]) + align - 1) // align) * align
+                if resume and entry["name"] in resume_offsets:
+                    write_at = resume_offsets[entry["name"]]
+                elif resume:
+                    LOGGER.warning("Resume: %s is not in the old header; skipped", entry["name"])
+                    continue
+                else:
+                    write_at = cur
                 if fpath not in open_files:
                     open_files[fpath] = open(fpath, "rb")
                 src_f = open_files[fpath]
                 src_f.seek(int(entry["abs_offset"]))
                 remaining = int(entry["bytes"])
+                out_f.seek(write_at)
                 while remaining > 0:
                     chunk = src_f.read(min(remaining, 16 << 20))
                     if not chunk:
                         raise EOFError(f"Unexpected EOF reading {entry['name']} from {fpath}")
                     out_f.write(chunk)
                     remaining -= len(chunk)
-                pad = ((int(entry["bytes"]) + align - 1) // align) * align - int(entry["bytes"])
+                pad = padded - int(entry["bytes"])
                 if pad:
                     out_f.write(b"\x00" * pad)
+                cur += padded
+                if shard_remaining is not None:
+                    shard_remaining[fpath] -= 1
+                    if shard_remaining[fpath] == 0:
+                        open_files.pop(fpath).close()
+                        Path(fpath).unlink()
+                        LOGGER.info("Deleted consumed shard %s", fpath)
     finally:
         for fh in open_files.values():
             fh.close()
@@ -184,9 +216,18 @@ def main() -> int:
     parser.add_argument("--trunk-layers", type=int, default=None, help="Override trunk layer count (layers >= N -> mtp)")
     parser.add_argument("--roles", default="engram,mtp", help="Comma-separated roles to emit: engram,mtp,trunk")
     parser.add_argument("--inspect-only", action="store_true", help="Only inspect tensor classification and sizes")
+    parser.add_argument("--only-shards", default=None, help="Comma-separated shard filename substrings to include")
+    parser.add_argument(
+        "--delete-consumed",
+        action="store_true",
+        help="Delete each source shard once every tensor in it has been written to a requested role output",
+    )
     args = parser.parse_args()
 
     shards = sorted(p for p in args.input_dir.glob("*.gguf") if not p.name.endswith(".tmp"))
+    if args.only_shards:
+        wanted = [w.strip() for w in args.only_shards.split(",") if w.strip()]
+        shards = [p for p in shards if any(w in p.name for w in wanted)]
     if not shards:
         LOGGER.error("No .gguf shards found in %s", args.input_dir)
         return 1
@@ -211,12 +252,30 @@ def main() -> int:
 
     src_kv = Gguf(shards[0]).kv
     roles = [r.strip().lower() for r in args.roles.split(",") if r.strip()]
+    shard_roles: dict[str, set[str]] = {}
+    for tensor_role, entries in info["tensors"].items():
+        for entry in entries:
+            shard_roles.setdefault(entry["file"], set()).add(tensor_role)
+
+    shard_sizes = {s: Path(s).stat().st_size if Path(s).exists() else 0 for s in shard_roles}
+    remaining = {s: len([e for r in roles for e in (info["tensors"].get(r) or []) if e["file"] == s]) for s in shard_roles}
+    written: set[str] = set()
     for role in roles:
         entries = info["tensors"].get(role) or []
         if not entries:
             LOGGER.warning("Role '%s' has 0 tensors; skipping.", role)
             continue
-        write_split_gguf(args.out_dir / f"dsv41-{role}.gguf", src_kv, entries, role)
+        entries = sorted(entries, key=lambda e: (shard_sizes.get(e["file"], 0), e["file"]))
+        write_split_gguf(
+            args.out_dir / f"dsv41-{role}.gguf", src_kv, entries, role,
+            shard_remaining=remaining if args.delete_consumed else None,
+        )
+        written.add(role)
+        if args.delete_consumed:
+            for shard, needed in shard_roles.items():
+                if needed <= written and Path(shard).exists():
+                    Path(shard).unlink()
+                    LOGGER.info("Deleted consumed shard %s", shard)
     return 0
 
 
