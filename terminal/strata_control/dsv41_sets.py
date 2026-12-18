@@ -40,12 +40,14 @@ def tables() -> dict | None:
         new1, six = getattr(module, "DSV41_NEW_SHARD1", {}), getattr(module, "DSV41_ISTA6_FILES", {})
         result: dict = {"sets": {}, "engram": {}}
         for model, entry in family["models"].items():
-            if entry.get("recipe") not in ("ista", "udlow", "coder"):
+            if entry.get("recipe") not in ("ista", "udlow", "coder", "atomicchat"):
                 continue                                # Unsloth's 508 GB set is not an "already have it" case of the app
-            ista = {**ista, **getattr(module, "DSV41_UD_FILES", {}), **getattr(module, "DSV41_CODER_FILES", {})}
+            ista = {**ista, **getattr(module, "DSV41_UD_FILES", {}), **getattr(module, "DSV41_CODER_FILES", {}), **getattr(module, "DSV41_1214_FILES", {})}
             shards = {name: ista[name][0] for name in entry["shards"]}
             old = {renamed[name]: legacy[renamed[name]][0] for name in entry["shards"] if name in renamed and renamed[name] in legacy}
-            alt = entry.get("engram_shard")             # Unsloth's UD-IQ1 sets: shard 5 is the Engram (the same data as ISTA-DAS's file)
+            # Unsloth's UD-IQ1 sets: shard 5 is the Engram (the same data as ISTA-DAS's file). The 1214 set's Engram is one of its
+            # own shards already, so it is not counted a second time.
+            alt = entry.get("engram_shard") if entry.get("engram_shard") not in entry["shards"] else None
             result["sets"][model] = {"label": entry.get("label", model), "shards": shards, "legacy": old, "generic": bool(entry.get("generic_names")),
                                      "engram_alt": {alt: ista[alt][0]} if alt else {},
                                      "new1": {name: new1[name][0] for name in entry["shards"] if name in new1},

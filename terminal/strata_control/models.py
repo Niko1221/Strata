@@ -1045,6 +1045,26 @@ def _dsv41_files(folder: Path) -> dict[str, int]:
     return found
 
 
+NEMOCHONK_ARCH = "nemochonk"
+
+
+def nemochonk_files(path: Path) -> list[Path]:
+    """The NemoChonk GGUF files at `path` (one file, or a folder with them), recognised by the first file's header
+    (general.architecture nemochonk, gguf_preflight.inspect_metadata): [] for another model or a file that cannot be read.
+    The local strata-nemochonk engine is what runs them (setup.py NEMOCHONK_FAMILIES)."""
+    p = Path(path).expanduser()
+    files = sorted(p.glob("*.gguf")) if p.is_dir() else ([p] if p.is_file() and p.suffix.lower() == ".gguf" else [])
+    files = [f for f in files if not f.name.lower().startswith(("mmproj", "dspark"))]
+    if not files:
+        return []
+    try:
+        if inspect_metadata(files[0]).get("architecture") != NEMOCHONK_ARCH:
+            return []
+    except Exception:                                   # noqa: BLE001 - a file that cannot be judged is not matched
+        return []
+    return files
+
+
 def _dsv41_plan(path: Path, details) -> dict | None:
     """The preview of a folder (or one file) of an official DeepSeek-V4.1-Flash set: the ISTA-DAS 1.75 / 2.00 / 2.25 shards, under their
     official names or the first release's, with or without the n-gram table (Engram). Recognised from the pinned names and sizes
@@ -1146,6 +1166,19 @@ def plan_import(raw_path: str) -> dict:
     official_deepseek = _dsv41_plan(path, details)         # ISTA-DAS sets under their official or first-release names
     if official_deepseek is not None:
         return official_deepseek
+    nemo = nemochonk_files(path)                            # NemoChonk-Nano-95B-A7B: the local strata-nemochonk engine runs it
+    if nemo:
+        return {"source": str(path), "model_dir": str(nemo[0].parent), "scope": "local_gguf_candidate",
+                "files": [{"name": f.name, "path": str(f), "bytes": f.stat().st_size, "gguf_version": None} for f in nemo],
+                "file_count": len(nemo), "total_bytes": sum(f.stat().st_size for f in nemo), "metadata": None,
+                "candidate_selection": {"family": "nemochonk", "model": "local", "basis": "gguf_architecture", "expected_expert_types": [],
+                                        "expected_tensor_count": None,
+                                        "setup_args_hint": ["--family", "nemochonk", "--model", "local", "--gguf-dir", str(nemo[0].parent)]},
+                "plain_issues": [], "observed_expert_types": [], "observed_tensor_count": 0, "ignored_auxiliary_files": [], "projectors": [],
+                "messages": ["This is NemoChonk-Nano-95B-A7B: it runs on a local strata-nemochonk engine build."],
+                "already_set_up": None, "reads_pictures": False, "folder_holds": [], "missing_shards": [],
+                "file_set_status": "plausible", "issues": [], "adoption_status": "requires_engine_checks", "execution_compatibility": "unverified",
+                "would_write": False, "notes": ["The sizes are read from your files; no model is adopted or copied by this preview"]}
     notes: list[str] = []
     folder_holds: list[dict] = []
     issues: list[str] = []

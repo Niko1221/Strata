@@ -23,7 +23,8 @@ export const shapeEngineUsable = (native: NativeState | null | undefined, family
  *  (owner decision 2026-10-18) and says so before and during the download; loading says the same with the next step.
  *  Suppressed for shape-engine families (`inkling-2-mini`, `hy4-flash`) when their shape engine is already installed and usable. */
 export const engineMissing = (native: NativeState | null | undefined, family?: string | null) =>
-  !!native?.engine && native.engine.usable === false && !shapeEngineUsable(native, family);
+  !!native?.engine && native.engine.usable === false && !shapeEngineUsable(native, family)
+  && family !== 'nemochonk';   // NemoChonk runs on its own local strata-nemochonk program, not the Strata engine (its unavailable reason covers no engine)
 
 /** `onSetup` (the Models page passes it): a way to the guided setup, whose first card downloads the engine (#5529: someone who chose "Only connect to Strata on another computer" adds the engine later from here). */
 export function EngineWarning({ native, family, onSetup }: { native: NativeState | null | undefined; family?: string | null; onSetup?: () => void }) {

@@ -32,7 +32,7 @@ def _merge_families(cat: Any, families: dict) -> dict:
             all_fams.update(strata.own_families())
             s = strata.setup_module()
             if s is not None:
-                for tbl in ("OWN_PATH_FAMILIES", "MULTI_FILE_FAMILIES", "HY4_FAMILIES", "INKLING_FAMILIES", "LING32_FAMILIES", "QWEN4_FAMILIES"):
+                for tbl in ("OWN_PATH_FAMILIES", "MULTI_FILE_FAMILIES", "HY4_FAMILIES", "INKLING_FAMILIES", "LING32_FAMILIES", "NEMOCHONK_FAMILIES", "QWEN4_FAMILIES"):
                     for f, d in (getattr(s, tbl, None) or {}).items():
                         all_fams.setdefault(f, d)
     except Exception:                                  # noqa: BLE001
@@ -135,6 +135,7 @@ class ModelRow:
     update_hint: str = ""         # a Qwen4 Compact / Balanced v2 on an AMD card the v3 file no longer fits: "v3 may run slower on this PC." (qwen4_family.tier_update_hint)
     credit: str = ""              # the line of credit shown with the model (GSQ-RCO: "GSQ + RCO by IST Austria DASLab, Apache-2.0")
     custom: bool = False          # a custom build: the person's own compatible .strata / .gguf files; `id` is its run config's id, `model` its base model
+    local_only: bool = False      # files the person already has (DSV41_1214, NemoChonk): never downloaded by Strata
     display_name: str = ""        # ... and the name they gave it
     custom_bytes: int = 0         # ... and the size of its files (the fit figures are the base model's, scaled by this)
 
@@ -594,6 +595,9 @@ class Catalog:
         if family == "qwen4-35b-a3b":
             from strata_control import qwen4_fit
             return qwen4_fit.contexts_for(model)                 # one maximum per source (qwen4_fit.contexts_for: 1M for every build today)
+        if family == "nemochonk":
+            from strata_control import nemochonk_family
+            return list(nemochonk_family.CONTEXTS)
         return self.contexts()
 
     def pack_limit(self, family: str | None, model: str | None) -> int | None:
@@ -634,7 +638,8 @@ class Catalog:
                     memory_gb=float(size.get("memory_gb") or 0), fit_gb=float(size.get("fit_gb") or size.get("memory_gb") or 0),
                     recommended=(rec.get("family") == fam["family"] and rec.get("model") == size["model"]),
                     offered=size.get("offered", True) is not False, credit=str(size.get("credit") or ""), update=bool(size.get("update_available")),
-                    update_hint=str((size.get("qwen4") or {}).get("update_hint") or "") if size.get("update_available") else ""))
+                    update_hint=str((size.get("qwen4") or {}).get("update_hint") or "") if size.get("update_available") else "",
+                    local_only=bool(size.get("local_only"))))
         self.apply_disk(out, hw, own)
         for row in self.custom_rows(out, hw):                  # under the family of their base model, after its official builds
             at = max((i for i, r in enumerate(out) if r.family == row.family), default=len(out) - 1)
@@ -805,7 +810,7 @@ class Catalog:
         is what `strata models explain` reads."""
         _m, all_families, _c, _s = self.tables()
         models = Path(base) / "models"
-        if all_families.get(family, {}).get("hy4") or all_families.get(family, {}).get("inkling") or all_families.get(family, {}).get("ling32") or all_families.get(family, {}).get("qwen4"):
+        if all_families.get(family, {}).get("hy4") or all_families.get(family, {}).get("inkling") or all_families.get(family, {}).get("ling32") or all_families.get(family, {}).get("qwen4") or all_families.get(family, {}).get("nemochonk"):
             fam_dir = models / family
             return {"folder": fam_dir, "rule": "exact" if fam_dir.is_dir() else "fallback", "tried": [{"path": fam_dir, "rule": "exact", "exists": fam_dir.is_dir()}]}
         own = models / (all_families[family].get("tag", "") + model)

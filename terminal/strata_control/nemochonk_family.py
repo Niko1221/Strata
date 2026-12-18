@@ -3,9 +3,10 @@
 AtomicChat's NemoChonk-Nano-95B-A7B-Preview-Uncensored (GGUF architecture ``nemochonk``: a hybrid
 Mamba/GDN + full-attention stack with hyper-connections, a sparse-attention indexer and a latent MoE).
 The Strata engine reads and checks its metadata and tensor layout (engine/include/strata/artifact/
-gguf_reader.hpp, engine/include/strata/core/family_layout.hpp), but no runner computes it yet: the
-family is listed with UNAVAILABLE_REASON and is never offered for install.  data/nemochonk-sources.json
-holds the source list and the release switch (``released``), false until an engine exists.
+gguf_reader.hpp, engine/include/strata/core/family_layout.hpp), and the local ``strata-nemochonk`` runner
+computes it (engine/src/nemochonk).  No engine component is distributed yet, so the family is listed with
+UNAVAILABLE_REASON unless a local build is present (local_engine); data/nemochonk-sources.json holds the
+source list and the release switch (``released``), false until a distributed engine exists.
 """
 
 from __future__ import annotations
@@ -21,6 +22,9 @@ TITLE = "NemoChonk-Nano-95B-A7B"
 BY = "AtomicChat's GGUF quantization of mistralai's NemoChonk"
 REPO = "AtomicChat/NemoChonk-Nano-95B-A7B-Preview-Uncensored-GGUF"
 CONTEXT = 1_048_576
+#: The context sizes the launch offers (its own maximum is CONTEXT; the engine reports what it really reads in READY).
+CONTEXTS = (8192, 16384, 32768, 65536, 131072, 262144, 524288, 1_048_576)
+DEFAULT_CONTEXT = 32768
 LICENSE_NOTE = ("Mistral 5 Ecosystem Open Weight License: "
                 "https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-Preview-Uncensored-GGUF")
 #: Shown beside the family everywhere it is listed (setup, the Terminal, the app) instead of a size list.
@@ -29,6 +33,83 @@ UNAVAILABLE_ADVICE = "use a model this Strata version runs (strata --families li
 
 SOURCES_FILE = Path(__file__).resolve().parents[1] / "data" / "nemochonk-sources.json"
 SOURCE_ENV = "STRATA_NEMOCHONK_SOURCE"
+#: The engine program this family runs on (a local build until a component is distributed): `strata-nemochonk`.
+EXE_ENV = "STRATA_NEMOCHONK_EXE"
+MODEL_ENV = "STRATA_NEMOCHONK_MODEL"
+ENGINE_DIR = "engine-nemochonk"          # beside the engine, the DeepSeek package's own folder's shape (setup.py DSV41_ENGINE_DIR)
+EXE_NAMES = ("strata-nemochonk.exe", "strata-nemochonk")
+
+
+def _exe_in(folder: Path) -> Path | None:
+    for name in EXE_NAMES:
+        p = Path(folder) / name
+        if p.is_file():
+            return p
+    return None
+
+
+def local_engine(engine_dir: Path | None = None) -> Path | None:
+    """The locally built `strata-nemochonk` program, or None: STRATA_NEMOCHONK_EXE (a file or its folder), then its own
+    folder beside the engine, the engine folder itself, and PATH.  A distributed engine component is not this: the
+    release switch (`released`) stays false until one exists, but a build the person has runs."""
+    own = (os.environ.get(EXE_ENV) or "").strip()
+    if own:
+        p = Path(own)
+        found = _exe_in(p) if p.is_dir() else p
+        return found if found is not None and Path(found).is_file() else None
+    roots = ([Path(engine_dir)] if engine_dir else []) + [Path(__file__).resolve().parents[1] / "engine"]
+    for root in roots:
+        found = _exe_in(root) or _exe_in(Path(root) / ENGINE_DIR)
+        if found is not None:
+            return found
+    import shutil
+    which = shutil.which("strata-nemochonk")
+    return Path(which) if which else None
+
+
+def local_model(models_dir: Path | None = None) -> Path | None:
+    """The person's own NemoChonk GGUF, or None: STRATA_NEMOCHONK_MODEL (a file or a folder), then the first .gguf
+    in <models>/nemochonk.  Nothing is downloaded: no source is offered until the family is released."""
+    own = (os.environ.get(MODEL_ENV) or "").strip()
+    if own:
+        p = Path(own)
+        if p.is_file() and p.suffix.lower() == ".gguf":
+            return p
+        if p.is_dir():
+            return next(iter(sorted(p.glob("*.gguf"))), None)
+        return None
+    if models_dir:
+        return next(iter(sorted((Path(models_dir) / FAMILY).glob("*.gguf"))), None)
+    return None
+
+
+def gguf_at(path: Path | str | None) -> Path | None:
+    """The NemoChonk GGUF at a file or in a folder as given (no family subfolder is added): the model file, or the first
+    .gguf of the folder.  None when there is none.  local_model is the same for the models folder's own nemochonk/."""
+    if not path:
+        return None
+    p = Path(path)
+    if p.is_file() and p.suffix.lower() == ".gguf":
+        return p
+    if p.is_dir():
+        return next(iter(sorted(p.glob("*.gguf"))), None)
+    return None
+
+
+def available(engine_dir: Path | None = None) -> bool:
+    """Can this family run here: it is released, or the person has a local `strata-nemochonk` build.  The reason below is
+    for the other case; never a download source on its own."""
+    return released() or local_engine(engine_dir) is not None
+
+
+def availability(engine_dir: Path | None = None) -> tuple[bool, str]:
+    """(can it run, the plain line for the catalog): the local engine's own words when one is here."""
+    engine = local_engine(engine_dir)
+    if engine is not None:
+        return True, f"NemoChonk runs on the local engine build {engine.name} ({engine.parent}); no download is offered."
+    if released():
+        return True, UNAVAILABLE_REASON
+    return False, UNAVAILABLE_REASON
 
 
 def released(shipped: Path | None = None) -> bool:

@@ -1089,14 +1089,37 @@ class MacCatalog(unittest.TestCase):
             self.assertNotIn("qwen4-35b-a3b", [f["family"] for f in s.model_table(hw)])
 
     def test_the_model_list_lists_nemochonk_with_its_unavailable_reason(self):
+        from strata_control import nemochonk_family
         s = M.Strata(HERE.parent)
-        rows = s.model_table({"ram_gb": 32, "gpus": []})
+        with mock.patch.object(nemochonk_family, "local_engine", return_value=None):
+            rows = s.model_table({"ram_gb": 32, "gpus": []})
         nc = next((f for f in rows if f["family"] == "nemochonk"), None)
         self.assertIsNotNone(nc, "the NemoChonk family is listed")
         self.assertEqual(nc["title"], "NemoChonk-Nano-95B-A7B")
         self.assertFalse(nc["available"])
         self.assertIn("no Strata engine", nc["unavailable_reason"])
         self.assertEqual(nc["sizes"], [])                     # nothing is offered while no engine runs it
+
+    def test_the_model_list_shows_nemochonk_when_a_local_engine_is_here(self):
+        from strata_control import nemochonk_family
+        s = M.Strata(HERE.parent)
+        with mock.patch.object(nemochonk_family, "local_engine", return_value=Path("C:/x/strata-nemochonk.exe")):
+            rows = s.model_table({"ram_gb": 32, "gpus": []})
+        nc = next((f for f in rows if f["family"] == "nemochonk"), None)
+        self.assertIsNotNone(nc)
+        self.assertTrue(nc.get("available"))                  # a local build counts, the release switch stays false
+        self.assertNotIn("unavailable_reason", nc)
+        self.assertEqual([x["model"] for x in nc["sizes"]], ["local"])
+        self.assertFalse(nc["sizes"][0]["images"])
+
+    def test_the_model_list_carries_ds41214(self):
+        s = M.Strata(HERE.parent)
+        rows = s.model_table({"ram_gb": 32, "gpus": []})
+        ds = next(f for f in rows if f["family"] == "deepseek41")
+        row = next((x for x in ds["sizes"] if x["model"] == "IQ2_XXS-1214"), None)
+        self.assertIsNotNone(row, "the 1214 Uncensored set is listed")
+        self.assertAlmostEqual(row["download_gb"], 355.8, delta=0.1)
+        self.assertTrue(row["multi_file"])
 
     def test_the_install_plan_on_a_mac_has_no_card_kv_or_ram_options(self):
         s, hw = self.hw(32)

@@ -10,7 +10,21 @@
   "shards": 7,
   "total_gib": 231.89,
   "engram_shard": "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00003-of-00007.gguf",
+  "meta_shard": "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf",
   "splitter": "tools/dsv41_split_gguf.py",
   "engine": "strata-dsv41",
-  "hakua_features": ["STRATA_HP_RESIDUAL", "STRATA_HP_LIGHTCONE", "kIQ2_XXS"]
+  "hakua_features": ["STRATA_HP_RESIDUAL", "STRATA_HP_LIGHTCONE", "kIQ2_XXS"],
+  "files": {
+    "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf": 5779232,
+    "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00002-of-00007.gguf": 455086304,
+    "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00003-of-00007.gguf": 208902215392,
+    "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00004-of-00007.gguf": 37857465952,
+    "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00005-of-00007.gguf": 37282531776,
+    "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00006-of-00007.gguf": 36755743168,
+    "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00007-of-00007.gguf": 26039645760
+  },
+  "dspark": {"name": "DeepSeek-V4.1-Flash-1214-DSpark.gguf", "bytes": 8506279680},
+  "mmproj": {"name": "mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf", "bytes": 972208064},
+  "sha256_pinned": false,
+  "note": "The file sizes were read from the pack's own files on the owner's disk (2026-12-19); no SHA-256 is pinned for this set yet, so its files are checked by name and size (setup says so) and Strata never downloads it. Shard 00003 is the n-gram table (read from the SSD), 00001 the metadata shard."
 }

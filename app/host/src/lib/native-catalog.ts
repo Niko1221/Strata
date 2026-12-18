@@ -31,7 +31,7 @@ export function orderQwen36Sizes<T extends {model:string;sourceFamily?:string;cu
  const rank=(s:T)=>{if(s.custom)return 10;if(s.sourceFamily===ORNITH_FAMILY)return 2;return /^UD-Q4_K_XL$/i.test(s.model)?0:1;};
  return sizes.map((s,i)=>({s,i})).sort((a,b)=>rank(a.s)-rank(b.s)||a.i-b.i).map(x=>x.s);
 }
-export const hasKvChoice=(group?:string)=>group!=='qwen3.6'&&group!==ORNITH_FAMILY&&!isNativeStrataFamily(group);
+export const hasKvChoice=(group?:string)=>group!=='qwen3.6'&&group!==ORNITH_FAMILY&&group!==NEMOCHONK_FAMILY&&!isNativeStrataFamily(group);
 /** Ornith-1.5-35B-A3B (setup.py OWN_PATH_FAMILIES['ornith'], the Qwen3.6 engine path): listed inside Qwen3.6-35B-A3B's version dropdown after Qwen3.6's own quants (with UD-Q4_K_XL first). */
 export const ORNITH_FAMILY='ornith';
 const isOrnithFamily=(family:{family:string;title?:string})=>family.family===ORNITH_FAMILY||/ornith/i.test(family.title??'');
@@ -71,7 +71,7 @@ function officialCatalogModels(families:NativeFamily[]):CatalogModel[]{
  for(const family of families){
   if(isNativeStrataFamily(family.family)){const ordered=family.family===INKLING_FAMILY?orderInklingSizes(family.sizes):family.family===LING_FAMILY?family.sizes:family.family===QWEN4_FAMILY?orderQwen4Sizes(family.sizes):orderHy4Sizes(family.sizes);groups.push({family:family.family,title:family.title,about:family.about??'',experimental:false,images:family.images,sizes:ordered.map(size=>({...size,sourceFamily:family.family,edition:family.family===INKLING_FAMILY?(/^UD-/i.test(size.model)?'Unsloth':/^GSQ-RCO-/i.test(size.model)?'GSQ-RCO':/^Unbound-v3\.1-/i.test(size.model)?'Unbound':/^Cyber-/i.test(size.model)?'Cyber':''):family.family===QWEN4_FAMILY?'':size.format==='gguf'?'GGUF · NVIDIA':'',images:family.images}))});continue;}
   if(isDsv41Family(family)){groups.push({family:family.family,title:family.title||'DeepSeek-V4.1-Flash',about:family.about??'',experimental:false,images:family.images,available:family.available,unavailable_reason:family.unavailable_reason,sizes:family.sizes.map(size=>({...size,sourceFamily:family.family,edition:/^IQ[123]_/i.test(size.model)?'GSQ-RCO':'',images:family.images}))});continue;}
- if(family.family===NEMOCHONK_FAMILY){groups.push({family:family.family,title:family.title,about:family.about??'',experimental:false,images:false,available:family.available??false,unavailable_reason:family.unavailable_reason??'No Strata engine runs this model yet',sizes:family.sizes.map(size=>({...size,sourceFamily:family.family,edition:'',images:false}))});continue;}
+ if(family.family===NEMOCHONK_FAMILY){groups.push({family:family.family,title:family.title,about:family.about??'',experimental:false,images:false,...(family.available===false?{available:false,unavailable_reason:family.unavailable_reason??'No Strata engine runs this model yet'}:{available:true}),sizes:family.sizes.map(size=>({...size,sourceFamily:family.family,edition:'',images:false}))});continue;}
   if(family.feed){groups.push({family:family.family,title:family.title,about:family.about??'',experimental:false,images:family.images,available:family.available,unavailable_reason:family.unavailable_reason,feed:true,sizes:family.sizes.map(size=>({...size,sourceFamily:family.family,edition:'',images:family.images}))});continue;}
   if(isOrnithFamily(family)){groups[1].images ||= family.images;groups[1].sizes.push(...family.sizes.map(size=>({...size,sourceFamily:family.family,edition:'Ornith',images:family.images})));continue;}
   // Qwen4-35B-A3B (Uncensored) runs on its own q4_lite shape engine and keeps qwen4_family's KV

@@ -1175,6 +1175,34 @@ DSV41_ALT_NAMES = {DSV41_MMPROJ: (DSV41_CODER["mmproj"],)} if (DSV41_CODER_REPO 
 # by DSV41_SHA_ALSO), so it never replaces that pin: one Engram file, on the SSD, shared by every set (a copy of either file already here is used where it is).
 DSV41_ALL_FILES = {**DSV41_FILES, **DSV41_ISTA_FILES, **DSV41_ISTA6_FILES, **DSV41_LEGACY_FILES, **DSV41_UD_FILES,
                    **{n: v for n, v in DSV41_CODER_FILES.items() if n not in (DSV41_MMPROJ, DSV41_ISTA_ENGRAM)}}
+# The 1214 Uncensored pack (AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF, IQ2_XXS): seven files whose third is the
+# Q8_0 n-gram table (208.9 GB, read from the SSD), a DSpark drafter and a picture file beside them.  Names and sizes are ONE file,
+# data/dsv41/atomicchat-1214-iq2_xxs.json (strata_control/dsv41_fit.py reads it too); no SHA-256 is pinned for it yet, so it is a set
+# for files the person already has (--gguf-dir / --model-path), never a download of Strata's.
+DSV41_1214_JSON = ROOT / "data" / "dsv41" / "atomicchat-1214-iq2_xxs.json"
+try:
+    DSV41_1214 = json.loads(DSV41_1214_JSON.read_text(encoding="utf-8"))
+except (OSError, ValueError):
+    DSV41_1214 = {}                      # a checkout or a package without the file: the set is simply not offered
+DSV41_1214_MODEL = DSV41_1214.get("model") or "IQ2_XXS-1214"
+DSV41_1214_REPO = DSV41_1214.get("repo") or ""
+DSV41_1214_SUBDIR = DSV41_1214.get("subdir") or None
+DSV41_1214_SHARDS = list(DSV41_1214.get("files") or {})
+DSV41_1214_ENGRAM = DSV41_1214.get("engram_shard") or ""
+DSV41_1214_META = DSV41_1214.get("meta_shard") or ""
+DSV41_1214_DSPARK = str((DSV41_1214.get("dspark") or {}).get("name") or "")
+DSV41_1214_MMPROJ = str((DSV41_1214.get("mmproj") or {}).get("name") or "")
+DSV41_1214_FILES = {n: (int(v), "") for n, v in (DSV41_1214.get("files") or {}).items()}      # sizes only: no SHA-256 is pinned
+if DSV41_1214_DSPARK and (DSV41_1214.get("dspark") or {}).get("bytes"):
+    DSV41_1214_FILES[DSV41_1214_DSPARK] = (int(DSV41_1214["dspark"]["bytes"]), "")
+if DSV41_1214_MMPROJ and (DSV41_1214.get("mmproj") or {}).get("bytes"):
+    DSV41_1214_FILES[DSV41_1214_MMPROJ] = (int(DSV41_1214["mmproj"]["bytes"]), "")
+DSV41_ALL_FILES.update(DSV41_1214_FILES)
+if DSV41_1214_MMPROJ:                             # the 1214 picture file is the shared one under another name (and a slightly different header)
+    DSV41_ALT_NAMES.setdefault(DSV41_MMPROJ, ())
+    DSV41_ALT_NAMES[DSV41_MMPROJ] = (*DSV41_ALT_NAMES[DSV41_MMPROJ], DSV41_1214_MMPROJ)
+    DSV41_ALT_FILES.setdefault(DSV41_MMPROJ, [])
+    DSV41_ALT_FILES[DSV41_MMPROJ].append(DSV41_1214_FILES[DSV41_1214_MMPROJ])
 
 
 def dsv41_also(name: str) -> tuple:
@@ -1255,6 +1283,18 @@ MULTI_FILE_FAMILIES["deepseek41"]["models"] = {
         "ram_gb": 306, "recipe": "ud", "subdir": "UD-Q8_K_XL", "shards": [DSV41_SHARD.format(i=i) for i in range(1, 10)],
         "shared": []},
 }
+
+if DSV41_1214_FILES and DSV41_1214_REPO and DSV41_1214_SHARDS:
+    MULTI_FILE_FAMILIES["deepseek41"]["models"][DSV41_1214_MODEL] = {
+        "label": DSV41_1214.get("display_name") or "GSQ-RCO IQ2_XXS (1214 Uncensored)",
+        "about": "AtomicChat's 1214 Uncensored build of DeepSeek-V4.1-Flash: IQ2_XXS model shards with a Q8_0 n-gram table (208.9 GB) as shard 3, "
+                 "a DSpark drafter and a picture file; it runs on the DeepSeek engine like the ISTA-DAS sets. Its files are checked by size only "
+                 "(no SHA-256 is pinned yet), so it is used from files you already have (--gguf-dir / --model-path), never downloaded by Strata",
+        "ram_gb": 40, "recipe": "atomicchat", "subdir": DSV41_1214_SUBDIR, "legacy_subdir": None,
+        "profile": None, "hf": f"{hf_endpoint()}/{DSV41_1214_REPO}/resolve/main/" + (DSV41_1214_SUBDIR + "/" if DSV41_1214_SUBDIR else ""),   # no revision is pinned: nothing is fetched
+        "shards": list(DSV41_1214_SHARDS), "engram_shard": DSV41_1214_ENGRAM, "meta_shard": DSV41_1214_META,
+        "local_only": True, "shared": [n for n in (DSV41_1214_DSPARK,) if n],   # the n-gram and metadata shards are shards of the set itself
+    }
 
 # Every model file Strata downloads has a fixed size and SHA-256: (repository, file name) -> (bytes, sha256).  download()
 # checks the file against it as soon as it is whole (a wrong file is deleted and setup stops), and stops before the
@@ -11304,10 +11344,14 @@ NEMOCHONK_FAMILIES = {
     nemochonk_family.FAMILY: {
         "title": nemochonk_family.TITLE, "by": nemochonk_family.BY, "tag": nemochonk_family.TAG,
         "name": nemochonk_family.FAMILY, "arch": nemochonk_family.ARCH, "nemochonk": True,
-        "about": "a 95B-A7B hybrid mixture-of-experts model: no Strata engine runs it yet",
+        "about": "a 95B-A7B hybrid mixture-of-experts model (7B active): it runs on a local strata-nemochonk engine build",
         "license": nemochonk_family.LICENSE_NOTE,
+        # The release switch: the family is listed as unavailable until an engine component is distributed; a local
+        # engine build counts for this PC (nemochonk_family.available, asked live by the catalog and by install_nemochonk).
         "available": False, "unavailable_reason": nemochonk_family.UNAVAILABLE_REASON,
-        "models": {},
+        "engine": "strata-nemochonk",
+        "models": {"local": {"about": "your own NemoChonk GGUF file, used where it is (the engine takes --model and --ctx)",
+                              "ram_gb": 8}},
     }
 }
 
@@ -14880,8 +14924,11 @@ def dsv41_shared_missing(model: str, models_dir, gguf_dir=None, vision: bool = T
         f = dsv41_find_shared(a, n, folder, shared_dir, (md["engram_shard"],) if (udlow and n == DSV41_ISTA_ENGRAM) else ())
         if f.exists() and (done(f) or a.gguf_dir or f.parent != shared_dir):
             continue
-        have = setup_partial_bytes(f, fam["sha256"][n][0])
-        out.append((n, max(fam["sha256"][n][0] - have, 0)))
+        pin = fam["sha256"].get(n) or (0, "")
+        if f.exists() and not pin[1] and f.stat().st_size == pin[0]:
+            continue
+        have = setup_partial_bytes(f, pin[0])
+        out.append((n, max(pin[0] - have, 0)))
     return out
 
 
@@ -14910,8 +14957,9 @@ def dsv41_pack_cmd(folder: Path, shards: list, engram: Path, meta: Path, dspark:
     the ISTA-DAS GGUFs do not carry them, and a pack with noise id 0 drafts deep less often (decode ~10% slower with DSpark).  --shards names the four files, so an Engram or another
     set in the same folder is not read as part of the model."""
     return [sys.executable, str(ROOT / "tools" / "dsv41" / "pack_gguf.py"), "--model", str(folder), "--shards", *[Path(n).name for n in shards],
-            "--engram", str(engram), "--engram-meta", str(meta), "--dspark-gguf", str(dspark),
-            "--dspark-noise-token", "128799", "--dspark-markov-rank", "256", *(["--mmproj", str(mmproj)] if mmproj else []), "--out", str(pack)]
+            "--engram", str(engram), "--engram-meta", str(meta),
+            *(["--dspark-gguf", str(dspark), "--dspark-noise-token", "128799", "--dspark-markov-rank", "256"] if dspark else []),
+            *(["--mmproj", str(mmproj)] if mmproj else []), "--out", str(pack)]
 
 
 # Pictures on a card with memory of its own (HIP / CUDA): the engine keeps --reserve-mib free on each card (default 600) and a picture turn takes the tower's encode buffers and
@@ -15980,6 +16028,58 @@ def dsv41_pack_changed(pack: Path) -> str | None:
     return None
 
 
+def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
+    """Steps 2-7 for NemoChonk-Nano-95B-A7B when a local `strata-nemochonk` engine build is present: nothing is downloaded (the
+    release switch stays false until an engine component is distributed); the person's GGUF is used where it is, the tokenizer
+    and the chat template are read from it, and a run config for serve is written (the engine takes --model and --ctx only).
+    No engine: the same plain refusal as before."""
+    fam = NEMOCHONK_FAMILIES[family]
+    say()
+    say(f"  {fam['title']} - {fam['by']}: {fam['about']}")
+    ok(f"model: {fam['title']}")
+    say(f"  Its license: {fam['license']}")
+    exe = nemochonk_family.local_engine(ROOT / "engine")
+    if exe is None:
+        fail(f"{fam['title']}: {nemochonk_family.UNAVAILABLE_REASON}", nemochonk_family.UNAVAILABLE_ADVICE)
+    gguf = nemochonk_family.gguf_at(a.gguf_dir) if a.gguf_dir else nemochonk_family.local_model(Path(a.models_dir))
+    if gguf is None:
+        fail("No NemoChonk GGUF file was found",
+             "put the model's .gguf in <models>/nemochonk, or name its folder with --gguf-dir (in the launch: --model-path)")
+    ctx = int(a.context or nemochonk_family.DEFAULT_CONTEXT)
+    if ctx < 1024 or ctx > nemochonk_family.CONTEXT:
+        fail(f"context {ctx} is not one NemoChonk reads",
+             f"--context takes 1024 up to {nemochonk_family.CONTEXT} (its own maximum); the default is {nemochonk_family.DEFAULT_CONTEXT}")
+    ok(f"engine: {exe}")
+    ok(f"model file: {gguf} ({gguf.stat().st_size / 1e9:.1f} GB, used where it is)")
+    tag = fam["tag"] + "local"
+    tok = Path(a.models_dir).parent / "packs" / tag.lower() / "tokenizer"
+    if not (tok / "vocab.json").exists():
+        step(3, "reading the tokenizer and the chat template from the model file")
+        run([sys.executable, str(ROOT / "tools" / "strata_tokenizer.py"), "--gguf", str(gguf), "--out", str(tok)])
+        if not (tok / "vocab.json").exists():
+            fail("the tokenizer could not be read from the model file", "the file may be incomplete: check it, then run setup again")
+    cfg = {"exe": str(exe), "args": ["--model", str(gguf), "--ctx", str(ctx)], "cwd": str(exe.parent),
+           "tokenizer": str(tok), "model_name": nemochonk_family.FAMILY, "arch": nemochonk_family.ARCH,
+           "log": str(home() / f"strata-{tag.lower()}.log"), "port": port, "engine_ready_s": 3600, "drafting": "off"}
+    if a.host:
+        cfg["host"] = a.host
+    if a.api_key:
+        cfg["api_key"] = a.api_key
+    if a.browser is not None:
+        cfg["open_browser"] = a.browser
+    cfg_path = home() / f"strata-{tag.lower()}.json"
+    step(7, "writing the start script")
+    write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None, explicit_args(a))
+    script = write_run_script(tag, cfg_path, port, cfg.get("open_browser") is not False)
+    ok(f"start script: {script.name}")
+    say()
+    say("All set.")
+    say(f"  API (OpenAI):     http://127.0.0.1:{port}/v1   (any API key; model name: anything)")
+    if a.no_start:
+        return 0
+    return start(cfg_path, port)
+
+
 def install_dsv41(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted, all_cards=None):
     """Steps 2-7 for DeepSeek-V4.1-Flash (MULTI_FILE_FAMILIES): where it fits (strata_control/dsv41_fit.py, said plainly: a 508 GB
     download and a model larger than most computers' memory are warnings, never a refusal), the engine (strata-dsv41), the nine
@@ -16017,9 +16117,11 @@ def install_dsv41(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted, 
                               "Unsloth (huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF); the Engram table is the same data as ISTA-DAS's, so a copy of it already here is used"
                               if md.get("recipe") == "udlow" else
                               f"{DSV41_CODER_REPO} (huggingface.co); its Engram table is the same data as ISTA-DAS's, so a copy of it already here is used"
-                              if md.get("recipe") == "coder" else "Unsloth (huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF)"))
+                              if md.get("recipe") == "coder" else
+                              f"AtomicChat ({DSV41_1214_REPO}, huggingface.co), from files you already have: this set is not downloaded by Strata"
+                              if md.get("recipe") == "atomicchat" else "Unsloth (huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF)"))
     udlow = md.get("recipe") in ("udlow", "coder")     # Unsloth's UD-IQ1_S / UD-IQ1_M and the ISTA-DAS Coder: packed and checked like the ISTA-DAS sets; the set's last file is the Engram
-    ista = md.get("recipe") in ("ista", "udlow", "coder")
+    ista = md.get("recipe") in ("ista", "udlow", "coder", "atomicchat")
     tag = fam["tag"] + model
     named = cards_named(a, hip)
     cards = dsv41_cards(gpu, all_cards, named)
@@ -16051,14 +16153,19 @@ def install_dsv41(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted, 
             if not f.is_file():
                 fail(f"{f} is missing", f"put {f.name} in {folder}, or drop --gguf-dir to download it")
 
+    def pinned(f: Path) -> tuple:
+        return fam["sha256"].get(f.name) or (0, "")
+
     def partial(f: Path) -> int:
-        return setup_partial_bytes(f, fam["sha256"][f.name][0])
+        return setup_partial_bytes(f, pinned(f)[0])
 
     def owed(f: Path) -> int:
         # Already here, or a --gguf-dir file (no finish mark yet).
         if f.exists() and (done(f) or a.gguf_dir or own_files.get(f) or f.name in DSV41_LEGACY_FILES):
             return 0
-        return max(fam["sha256"][f.name][0] - partial(f), 0)
+        if f.exists() and not pinned(f)[1] and f.stat().st_size == pinned(f)[0]:
+            return 0                                   # a set with no pinned SHA-256 (DSV41_1214): a complete file by size is done
+        return max(pinned(f)[0] - partial(f), 0)
 
     pending = [(f.parent, owed(f)) for f in [*shards, *shared]]
     pending = [(dest, n) for dest, n in pending if n > 0]
@@ -16074,7 +16181,7 @@ def install_dsv41(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted, 
             f"is {left * 1e9 / 50e6 / 3600:.1f} hours. Files you already have: --gguf-dir DIR.")
     else:
         say("  Nothing to download: the files are already here.")
-    unchecked = [f for f in [*shards, *shared] if f.exists() and not any(
+    unchecked = [f for f in [*shards, *shared] if f.exists() and fam['sha256'].get(f.name, (0, ""))[1] and not any(
         f"sha256 {x}" in (mark_text(f) or "")
         for x in (fam['sha256'][f.name][1], *dsv41_also(f.name)))]
     if unchecked:
@@ -16179,21 +16286,36 @@ def install_dsv41(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted, 
             if a.gguf_dir and not f.exists():
                 fail(f"{f} is missing", f"put {f.name} in {folder}, or drop --gguf-dir to download it")
             if not a.gguf_dir and f.name not in DSV41_LEGACY_FILES:      # (a first-release file is checked, never fetched under its old name)
+                if md.get("local_only") and not f.exists():
+                    fail(f"{f.name} is missing", f"this set is used from files you already have: put it in {folder}, or name the folder with --gguf-dir")
                 download((md.get("hf") or fam["hf"]) + f.name, f)
         if f.name in DSV41_LEGACY_FILES:
             ok(f"{f.name}: a file of the first release of this set (the same weights); it is used as it is")
-        pin = fam["sha256"][f.name]
+        pin = fam["sha256"].get(f.name) or (0, "")
         new = DSV41_NEW_SHARD1.get(f.name)
         if new and a.gguf_dir and f.is_file() and f.stat().st_size == new[0] and f.stat().st_size != pin[0]:      # shard 1 with the 2026-10-26 chat template
             pin = new
             ok(f"{f.name}: the version with ISTA's newer chat template (the same weights); it is used as it is")
+        if not pin[1]:                               # a set with no pinned SHA-256 (DSV41_1214): its size is the check
+            if not f.is_file() or f.stat().st_size != pin[0]:
+                fail(f"{f.name} is missing or not the published size ({pin[0]:,} bytes)", "copy the whole file into the folder; nothing was changed")
+            ok(f"{f.name}: {pin[0] / 1e9:.1f} GB, checked by size (this set has no pinned SHA-256)")
+            continue
         verify_sha256(f, *pin, own=bool(a.gguf_dir) or f.name in DSV41_LEGACY_FILES)
     for f in shared:                                  # the Engram, the drafter, the metadata shard: once for every official set
-        if f.exists() and (done(f) or own_files[f]):
+        pin = dsv41_pin_of(f, fam["sha256"].get(f.name) or (0, ""))
+        if f.exists() and (done(f) or own_files[f] or (not pin[1] and f.stat().st_size == pin[0])):
             ok(f"{f.name} already here ({f.parent})")
+        elif f.name not in DSV41_SHARED:
+            fail(f"{f.name} is missing", "this set is used from files you already have: put it beside the model files, or name their folder with --gguf-dir")
         else:
             download(DSV41_SHARED[f.name] + f.name, f)
-        verify_sha256(f, *dsv41_pin_of(f, fam["sha256"][f.name]), own=own_files[f], also=dsv41_also(f.name))
+        if not pin[1]:
+            if not f.is_file() or f.stat().st_size != pin[0]:
+                fail(f"{f.name} is missing or not the published size ({pin[0]:,} bytes)", "copy the whole file into the folder; nothing was changed")
+            ok(f"{f.name}: {pin[0] / 1e9:.1f} GB, checked by size (this set has no pinned SHA-256)")
+            continue
+        verify_sha256(f, *pin, own=own_files[f], also=dsv41_also(f.name))
     ok(f"model files: {folder} ({len(shards)} shards" + (f"; shared files: {shared_dir if any(not own_files[f] for f in shared) else shared[0].parent}" if shared else "") + ")")
 
     step(6, "preparing the model for Strata")
@@ -16222,6 +16344,9 @@ def install_dsv41(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted, 
         if ista:
             if udlow:       # the set's own shard 1 carries the metadata (and the drafter's geometry); shared = [Engram, drafter]
                 run(dsv41_pack_cmd(folder, [f.name for f in shards], shared[0], shards[0], shared[1], pack, mmproj_file))
+            elif md.get("recipe") == "atomicchat":      # the 1214 set: its n-gram table and metadata are shards 3 and 1 of the set
+                dspark = next((folder / n for n in md.get("shared") or [] if n == DSV41_1214_DSPARK and (folder / n).is_file()), None)
+                run(dsv41_pack_cmd(folder, [f.name for f in shards], folder / md["engram_shard"], folder / md["meta_shard"], dspark, pack, mmproj_file))
             else:
                 run(dsv41_pack_cmd(folder, [f.name for f in shards], shared[0], shared[1], shared[2], pack, mmproj_file))
             dsv41_write_pack_source(pack)
@@ -16229,8 +16354,8 @@ def install_dsv41(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted, 
             run([sys.executable, str(ROOT / "tools" / "dsv41" / "pack_gguf.py"), "--model", str(folder), "--out", str(pack),
                  *(["--mmproj", str(mmproj_file)] if mmproj_file else [])])
     if ista:
-        prof = DSV41_PROFILES / md["profile"]          # which experts are used most: the RAM store starts with them (the engine reads <pack>/expert-profile.bin)
-        if prof.is_file() and not (pack / "expert-profile.bin").exists():
+        prof = DSV41_PROFILES / md["profile"] if md.get("profile") else None   # which experts are used most: the RAM store starts with them (the engine reads <pack>/expert-profile.bin)
+        if prof is not None and prof.is_file() and not (pack / "expert-profile.bin").exists():
             pack.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(prof, pack / "expert-profile.bin")
         state, reason = dsv41_pack_state(exe, pack, lib_dirs)
@@ -17528,7 +17653,8 @@ def main() -> int:
                 *(f for f in QWEN4_FAMILIES if qwen4_offered(a))]
         for j, f in enumerate(rest, len(fams) + 1):    # families with an engine path of their own
             d = {**FAMILIES, **OWN_PATH_FAMILIES, **MULTI_FILE_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES}[f]
-            say(f"  {j}) {d['title']:20s} {d['by']} - {d['about']}   [new]" + (f"   ({FEED_UNAVAILABLE[f]['reason']})" if f in FEED_UNAVAILABLE else ""))
+            say(f"  {j}) {d['title']:20s} {d['by']} - {d['about']}   [new]" + (f"   ({FEED_UNAVAILABLE[f]['reason']})" if f in FEED_UNAVAILABLE else "")
+                + (f"   ({d['unavailable_reason']})" if f in NEMOCHONK_FAMILIES and not nemochonk_family.available(ROOT / 'engine') else ""))
         for u in FEED_UNAVAILABLE.values():            # a feed model this engine does not run: said, never offered (unless the owner's rule allows it, above)
             if not u.get("allowed"):
                 say(f"  -) {u['title']:20s} {u['by']} - {u['reason']}")
@@ -17549,9 +17675,8 @@ def main() -> int:
         return install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
     if family in QWEN4_FAMILIES:                       # Qwen4-35B-A3B: the engine of the shape q4_lite (strata-q4-lite), the build by the PC, its own steps 2-7
         return install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
-    if family in NEMOCHONK_FAMILIES:                    # NemoChonk: the GGUF is recognised, but no engine computes it yet
-        fail(f"{NEMOCHONK_FAMILIES[family]['title']}: {NEMOCHONK_FAMILIES[family]['unavailable_reason']}",
-             nemochonk_family.UNAVAILABLE_ADVICE)
+    if family in NEMOCHONK_FAMILIES:                    # NemoChonk: runs on a local strata-nemochonk build, else the plain refusal
+        return install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
     fam = FAMILIES[family]
     SHAPE_ENGINE.clear()
     if fam.get("shape"):                               # a feed model of its own shape: its own engine component (strata_control/shape_engine.py)

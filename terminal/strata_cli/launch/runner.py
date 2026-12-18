@@ -1418,6 +1418,13 @@ class Runner:
         if self.multi_file():                                # DeepSeek: its own engine package (setup fetches it); the Strata engine is not used
             self.emit("engine", "DeepSeek runs on its own engine package, so the Strata engine is not downloaded for it.", 100)
             return
+        if self.is_nemochonk():                              # NemoChonk: a local strata-nemochonk build (no engine component is distributed yet)
+            from strata_control import nemochonk_family
+            exe = nemochonk_family.local_engine(Path(self.catalog.src) / "engine")
+            if exe is None:
+                raise LaunchError(nemochonk_family.UNAVAILABLE_REASON, nemochonk_family.UNAVAILABLE_ADVICE, 2)
+            self.emit("engine", f"Using the local NemoChonk engine: {exe}", 100)
+            return
         shape = self.model_shape()
         if shape:                                            # a Qwen4 model of its own shape: its engine is a separate component (strata_control/shape_engine.py)
             self.ensure_shape_engine(shape)
@@ -2563,6 +2570,33 @@ class Runner:
                 return m, d, folder
         return None
 
+    def is_nemochonk(self) -> bool:
+        """This launch is for NemoChonk-Nano-95B-A7B (its family, or its run config's arch)."""
+        if self.s.family == "nemochonk":
+            return True
+        try:
+            return self.config_path is not None and read_config(self.config_path).get("arch") == "nemochonk"
+        except (OSError, ValueError):
+            return False
+
+    def nemochonk_files(self) -> bool:
+        """--model-path names NemoChonk's GGUF (its header says nemochonk): it is that model, whatever the Flash-Next fingerprint table
+        says.  True when it did (s.family / s.model / s.model_path set); the local strata-nemochonk engine is checked at the start."""
+        s = self.s
+        try:
+            from strata_control import models
+            files = models.nemochonk_files(Path(s.model_path)) if s.model_path else []
+        except Exception:                                    # noqa: BLE001 - not NemoChonk's: the usual check goes on
+            return False
+        if not files:
+            return False
+        if s.family and s.family != "nemochonk":
+            raise LaunchError(f"These are NemoChonk's files, not {s.family} {s.model}'s.", "Leave --family out, or use --family nemochonk.", 2)
+        s.family, s.model = "nemochonk", "local"
+        s.model_path = str(files[0]) if len(files) == 1 else str(files[0].parent)
+        self.emit("model", "These files are NemoChonk-Nano-95B-A7B; they are used where they are.", None)
+        return True
+
     def deepseek_files(self) -> bool:
         """--model-path names DeepSeek-V4.1-Flash's shards (a folder, the repository's folder with the set's own folder inside - UD-Q8_K_XL,
         2.00bpw, 2.25bpw - or one shard): they are that model, whatever the fingerprint table of the Flash-Next files says.  True when it did
@@ -2674,6 +2708,8 @@ class Runner:
         if problem:                                          # before the engine or setup are touched, with the path as typed
             raise LaunchError(problem[0], problem[1], 2)
         if self.deepseek_files():
+            return
+        if self.nemochonk_files():
             return
         path = Path(s.model_path).expanduser()
         if path.is_file() and path.suffix.lower() == ".strata" and s.family in (None, "hy4-flash"):
@@ -2970,6 +3006,17 @@ class Runner:
         if base.get("arch") == "hy4-flash":
             from strata_control import hy4_flash
             hy4_flash.defaults(self.s, self.catalog.computer(), self.catalog.src)
+        if self.is_nemochonk():
+            # NemoChonk takes none of the Flash-Next options: the config setup wrote (exe, --model, --ctx) plus this launch's host, port and key
+            cfg = dict(base)
+            cfg.update(host=acc.host_for(self.s.access), port=int(self.s.port), open_browser=False)
+            if self.s.api_key:
+                cfg["api_key"] = self.s.api_key
+            out = launch_dir() / f"{self.name}.json"
+            refuse_other_models_launch(read_config(out) if out.exists() else None, cfg, out)
+            write_private(out, cfg)
+            self.config_path = out
+            return out
         try:
             previous = read_config(launch_dir() / f"{self.name}.json")
         except (OSError, ValueError):                        # no earlier launch of this name, or an unreadable file: nothing to keep from it
@@ -3806,6 +3853,10 @@ class Runner:
         st = self.model_state()
         parts = [{"kind": p.kind, "label": p.label, "gb": round(p.gb, 1)} for p in st.parts if p.gb >= 0.05]     # a part already on disk is not a download
         row = self.row()
+        if row is not None and getattr(row, "local_only", False) and not st.own_files:
+            # a set Strata never downloads (DSV41_1214, NemoChonk): the plan says where its files come from instead of a download figure
+            return {"gb": 0, "parts": [], "engine_missing": None, "own_files": False, "local_only": True,
+                    "text": "No download: this set is used from files you already have. Point --model-path (or --gguf-dir) at them."}
         helpers = s.family in modelstate.HELPER_FAMILIES
         wants_pictures = s.vision not in (None, "off") and row is not None and bool(row.images)
         if helpers and (st.own_files or not st.installed):
@@ -4028,6 +4079,11 @@ class Runner:
             hy4_flash.engine_path(s, self.catalog.src)
         warns = [n.line() for n in (*S.check_access(s),)]
         warns += self.preflight_words()
+        if s.family == "nemochonk":                          # the plan says it plainly when the local engine is not here
+            from strata_control import nemochonk_family
+            engine_ok, engine_line = nemochonk_family.availability(Path(self.catalog.src) / "engine")
+            if not engine_ok:
+                warns.append(f"{engine_line} {nemochonk_family.UNAVAILABLE_ADVICE}")
         row = self.row()
         try:
             self.resolved_vision()
@@ -4326,6 +4382,8 @@ class Runner:
             if sys.platform == "darwin":
                 return "Drafting: off (DeepSeek's drafter was not faster on a Mac)"
             return "Drafting: DSpark (used when it speeds up answers on this computer)"
+        if self.is_nemochonk():                              # the NemoChonk runner has no drafter
+            return "Drafting: off"
         try:
             base, cfg = self.installed_state()
             want = self.drafting_inputs(cfg or {})

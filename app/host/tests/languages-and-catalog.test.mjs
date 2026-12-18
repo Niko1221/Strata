@@ -7,7 +7,7 @@ const catalogs=Object.fromEntries(await Promise.all(languages.map(async language
 const english=catalogs.en;
 const slots=text=>[...text.matchAll(/\{\d+\}/g)].map(match=>match[0]).sort();
 const compiled=await build({stdin:{contents:"export * from './src/lib/i18n'; export * from './src/lib/native-catalog'; export * from './src/lib/session-title';",resolveDir:process.cwd()},bundle:true,write:false,platform:'node',format:'esm'});
-const {tr,setTranslationLanguage,currentLanguage,localeTag,nativeCatalogModels,catalogVersionLabel,sessionTitle,loadCatalog }=await import(`data:text/javascript;base64,${Buffer.from(compiled.outputFiles[0].text).toString('base64')}`);
+const {tr,setTranslationLanguage,currentLanguage,localeTag,nativeCatalogModels,catalogVersionLabel,hasKvChoice,sessionTitle,loadCatalog }=await import(`data:text/javascript;base64,${Buffer.from(compiled.outputFiles[0].text).toString('base64')}`);
 for (const l of ['zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he']) await loadCatalog(l);  // the non-English catalogs load on first use (src/lib/i18n.ts loadCatalog); load them before the first tr()
 test('every language covers every interface key and preserves interpolation slots',()=>{
  for(const language of languages){
@@ -50,6 +50,20 @@ test('NemoChonk is its own display group, listed as unavailable until a Strata e
  assert.equal(group.title,'NemoChonk-Nano-95B-A7B');assert.equal(group.available,false);assert.equal(group.unavailable_reason,nc.unavailable_reason);
  assert.equal(group.sizes.length,0);        // nothing is offered while no engine runs it
  assert.deepEqual(groups.map(item=>item.family),['qwen3.8','qwen3.6','nemochonk']);
+});
+test('NemoChonk with a local engine is listed as available with its size, and has no KV choice',()=>{
+ setTranslationLanguage('en');
+ const nc={...family('nemochonk','NemoChonk-Nano-95B-A7B',false,[size('nemochonk-local','local')]),available:true};
+ const group=nativeCatalogModels([nc]).find(item=>item.family==='nemochonk');
+ assert.equal(group.available,true);assert.equal(group.unavailable_reason,undefined);
+ assert.deepEqual(group.sizes.map(s=>[s.id,s.sourceFamily]),[['nemochonk-local','nemochonk']]);
+ assert.equal(hasKvChoice('nemochonk'),false);assert.equal(hasKvChoice('deepseek41'),true);
+});
+test('the 1214 DeepSeek size keeps its own label',()=>{
+ setTranslationLanguage('en');
+ const ds=family('deepseek41','DeepSeek-V4.1-Flash',false,[size('deepseek41-iq2_xxs-1214','IQ2_XXS-1214')]);
+ const v=nativeCatalogModels([ds]).find(f=>f.family==='deepseek41').sizes[0];
+ assert.equal(catalogVersionLabel(v),'GSQ-RCO · IQ2_XXS (1214 Uncensored)');
 });
 
 test('only the two requested display families exist; engine IDs and per-version capabilities survive grouping',()=>{

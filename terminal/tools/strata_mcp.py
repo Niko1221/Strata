@@ -657,10 +657,15 @@ class Strata:
         if self.ling32_visible():                       # inclusionAI Ling-3.2-Air (setup.py LING32_FAMILIES): its own engine program (strata-ling32); no picture reader yet
             for f, d in (getattr(s, "LING32_FAMILIES", None) or {}).items():
                 out[f] = {"title": d["title"], "about": d.get("about"), "tag": d["tag"], "license": d.get("license"), "vision": bool(d.get("vision", True)), "own_path": True, "ling32": True}
-        for f, d in (getattr(s, "NEMOCHONK_FAMILIES", None) or {}).items():   # NemoChonk-Nano-95B-A7B: always listed, as unavailable, until an engine runs it (no sizes)
-            out[f] = {"title": d["title"], "about": d.get("about"), "tag": d["tag"], "license": d.get("license"),
-                      "vision": False, "own_path": True, "nemochonk": True,
-                      **({"available": False, "unavailable_reason": d["unavailable_reason"]} if d.get("available") is False else {})}
+        nemo = getattr(s, "NEMOCHONK_FAMILIES", None) or {}
+        if nemo:                                       # NemoChonk-Nano-95B-A7B: available when a local strata-nemochonk build is here (or it is released), else listed with its reason
+            from strata_control import nemochonk_family
+            nemo_ok, nemo_line = nemochonk_family.availability(Path(self.src) / "engine")
+            for f, d in nemo.items():
+                out[f] = {"title": d["title"], "about": d.get("about"), "tag": d["tag"], "license": d.get("license"),
+                          "vision": False, "own_path": True, "nemochonk": True,
+                          **({"available": True, "availability_note": nemo_line} if nemo_ok else
+                             {"available": False, "unavailable_reason": d.get("unavailable_reason") or nemochonk_family.UNAVAILABLE_REASON})}
         if self.qwen4_visible():                        # Qwen Qwen4-35B-A3B (setup.py QWEN4_FAMILIES): the engine of the shape q4_lite (strata-q4-lite); unreleased until data/qwen4-sources.json says so
             for f, d in (getattr(s, "QWEN4_FAMILIES", None) or {}).items():
                 out[f] = {"title": d["title"], "about": d.get("about"), "tag": d["tag"], "license": d.get("license"), "vision": bool(d.get("vision", True)), "own_path": True, "qwen4": True}
@@ -1144,6 +1149,19 @@ class Strata:
                 # 0.2.23 lineup: only d["models"] are offered; a legacy quant is listed only because it is installed ("no longer offered", never recommended, never downloaded)
                 "offered": model in d["models"], "credit": known[model].get("credit")}
 
+    def nemochonk_size(self, family, model) -> dict | None:
+        """NemoChonk-Nano-95B-A7B on a local engine build: the person's own GGUF (nothing is downloaded), its size as the memory
+        estimate - the engine reads it where it is and pages it.  None when the family or the size is not known."""
+        d = (getattr(self.setup_module(), "NEMOCHONK_FAMILIES", None) or {}).get(family)
+        if not d or model not in (d.get("models") or {}):
+            return None
+        from strata_control import nemochonk_family
+        file = nemochonk_family.local_model(self.data_dir() / "models")
+        gb = round(file.stat().st_size / 1e9, 1) if file is not None else 0.0
+        return {"about": d["models"][model]["about"], "download_gb": gb, "ram_gb": gb or 8.0, "arena_gb": 0.0,
+                "mem_total": False, "vision": False, "engine": None, "families": (family,), "local_only": True,
+                "nemochonk": True, "file": str(file) if file is not None else None}
+
     def own_size(self, family, model) -> dict | None:
         """One size of an own-path family as a model-table row for install_plan / model_table (None: not an own-path size).
         The download is the GGUF; the picture reader (mmproj, ~0.9 GB) is counted by the plan when pictures are on."""
@@ -1153,7 +1171,8 @@ class Strata:
             gb = sum(big["sha256"][n][0] for n in [*big["models"][model]["shards"], *big["models"][model].get("shared", [])]) / 1e9
             return {"about": big["models"][model]["about"], "download_gb": round(gb, 1), "ram_gb": big["models"][model]["ram_gb"],
                     "arena_gb": round(float(big["models"][model]["ram_gb"]) - 17.0, 1), "mem_total": True, "vision": bool(big.get("vision", True)),
-                    "engine": None, "families": (family,), "multi_file": True}
+                    "engine": None, "families": (family,), "multi_file": True,
+                    **({"local_only": True} if big["models"][model].get("local_only") else {})}
         d = (getattr(self.setup_module(), "OWN_PATH_FAMILIES", None) or {}).get(family)
         if not d and family in (getattr(self.setup_module(), "HY4_FAMILIES", None) or {}):
             return self.hy4_size(family, model)
@@ -1163,6 +1182,8 @@ class Strata:
             return self.ling32_size(family, model)
         if not d and family in (getattr(self.setup_module(), "QWEN4_FAMILIES", None) or {}):
             return self.qwen4_size(family, model)
+        if not d and family in (getattr(self.setup_module(), "NEMOCHONK_FAMILIES", None) or {}):
+            return self.nemochonk_size(family, model)
         if not d or model not in d["models"]:
             return None
         size_gb = d["sha256"][d["file"].format(q=model)][0] / 1e9
@@ -1187,7 +1208,8 @@ class Strata:
                or (getattr(self.setup_module(), "HY4_FAMILIES", None) or {}).get(family)
                or (getattr(self.setup_module(), "INKLING_FAMILIES", None) or {}).get(family)
                or (getattr(self.setup_module(), "LING32_FAMILIES", None) or {}).get(family)
-               or (getattr(self.setup_module(), "QWEN4_FAMILIES", None) or {}).get(family))
+               or (getattr(self.setup_module(), "QWEN4_FAMILIES", None) or {}).get(family)
+               or (getattr(self.setup_module(), "NEMOCHONK_FAMILIES", None) or {}).get(family))
         if own:
             out = list(own["models"])
             if own.get("legacy_models"):                # Inkling-2-Mini: a quant that is no longer offered stays in the list while it is installed (never deleted, never recommended)
@@ -2338,7 +2360,10 @@ class Strata:
         out = []
         for f, fd in sorted(families.items(), key=lambda kv: bool(kv[1].get("feed"))):      # the signed feed's models after the built-in ones (False sorts first, the order is kept)
             sizes = []
-            all_sizes = self.sizes_of(models, f)
+            if fd.get("nemochonk") and fd.get("available") is False:   # nothing is offered while no engine runs it
+                all_sizes = []
+            else:
+                all_sizes = self.sizes_of(models, f)
             if q4_offered is not None and f == "qwen4-35b-a3b":          # the engine package's own order (Intel Arc: the UD builds first, the tiers after as options: qwen4_family.offered_builds)
                 all_sizes = [m for m in q4_offered if m in all_sizes] + [m for m in all_sizes if m not in q4_offered]
             for m in all_sizes:
@@ -2405,6 +2430,7 @@ class Strata:
                               # RAM + VRAM the weights need together, WITHOUT the n-gram table (that stays on the SSD): Gyro states it
                               # (mem_total), for the rest the experts plus ~1 GB for the dense part (Swift IQ2_XS: 35.5 + 1 = 36.5)
                               "mem_total": bool(d.get("mem_total")), "multi_file": bool(own and own.get("multi_file")),
+                              **({"local_only": True} if d.get("local_only") else {}),
                               # DeepSeek only: the free disk the set needs, from the set itself (the download: model files, n-gram table, drafter and
                               # metadata, plus the pack folder and room to work, strata_control/dsv41_fit.DISK_HEADROOM_GB): 2.00 and 2.25 differ
                               "disk_gb": self.dsv41_disk_gb(d) if own and own.get("multi_file") else None,
@@ -2431,6 +2457,8 @@ class Strata:
                    "sizes": sizes}
             if fd.get("available") is False:            # a family this build lists but does not run (NemoChonk): the app shows the reason
                 row["available"], row["unavailable_reason"] = False, fd.get("unavailable_reason") or ""
+            elif fd.get("available") is True:            # a local engine build is here: said plainly, no reason
+                row["available"] = True
             out.append(row)
         return self._feed_rows(out, S)
 
@@ -3682,7 +3710,9 @@ class Tools:
                 try:
                     preview = local_models.plan_import(str(local))
                 except ProfileError as error:
-                    raise ToolError(str(error)) from error
+                    if family != "nemochonk" or not local_models.nemochonk_files(local):
+                        raise ToolError(str(error)) from error
+                    preview = {}                           # NemoChonk's own GGUF: its runner reads it where it is (setup.py NEMOCHONK_FAMILIES)
             if preview.get("local_runtime") == "PrismML":
                 raise ToolError("These GGUF files require PrismML and cannot use native Qwen Q2_0 preparation. "
                                 "In Models, choose Load with Strata (PrismML). "

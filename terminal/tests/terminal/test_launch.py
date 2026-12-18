@@ -115,7 +115,7 @@ class CatalogRules(unittest.TestCase):
                 want = sizes[(r.family, r.model)]["download_gb"] if r.family in own else models[r.model]["download_gb"]
                 self.assertAlmostEqual(r.download_gb, want)
                 if r.family == "deepseek41":                           # its sizes are in MULTI_FILE_FAMILIES (shards + shared files), not in MODELS
-                    self.assertAlmostEqual(r.download_gb, {"UD-Q8_K_XL": 508.4, "IST-DAS-2.00bpw": 256.8, "IST-DAS-2.25bpw": 273.8, "IST-DAS-1.75bpw": 239.3, "ISTA-DAS-Coder": 190.7, "UD-IQ1_S": 241.0, "UD-IQ1_M": 258.4}[r.model], delta=0.1)
+                    self.assertAlmostEqual(r.download_gb, {"UD-Q8_K_XL": 508.4, "IST-DAS-2.00bpw": 256.8, "IST-DAS-2.25bpw": 273.8, "IST-DAS-1.75bpw": 239.3, "ISTA-DAS-Coder": 190.7, "UD-IQ1_S": 241.0, "UD-IQ1_M": 258.4, "IQ2_XXS-1214": 355.8}[r.model], delta=0.1)
                     continue
             # The two families share a quantization name, not a download size.
             by_id = {(r.family, r.model): r.download_gb for r in rows}
@@ -182,6 +182,29 @@ class CatalogRules(unittest.TestCase):
             self.assertEqual(cat.computer().line(), "Apple M4 · 32 GB unified memory · " + cat.computer().line().split(" · ")[-1])
             # no "0 GB" of video memory in the card part of the line (the free-disk figure after it may end in a zero: "60 GB free")
             self.assertNotIn("0 GB", " · ".join(cat.computer().line().split(" · ")[:2]))
+
+    def test_ds41214_is_listed_for_the_dsv41_engine(self):
+        with Home():
+            cat = catalog(HW_12)
+            rows = {r.model: r for r in cat.rows() if r.family == "deepseek41"}
+        self.assertIn("IQ2_XXS-1214", rows)
+        self.assertTrue(rows["IQ2_XXS-1214"].local_only)        # files the person has: Strata never downloads it
+        self.assertNotEqual(rows["IQ2_XXS-1214"].verdict, "no")
+
+    def test_nemochonk_is_listed_with_its_honest_availability(self):
+        from strata_control import nemochonk_family
+        with Home():
+            cat = catalog(HW_12)
+            with mock.patch.object(nemochonk_family, "local_engine", return_value=None):
+                off = {f["family"]: f for f in cat.strata.model_table(cat.hardware())}["nemochonk"]
+            with mock.patch.object(nemochonk_family, "local_engine", return_value=Path("C:/x/strata-nemochonk.exe")):
+                on = {f["family"]: f for f in cat.strata.model_table(cat.hardware())}["nemochonk"]
+        self.assertIs(off["available"], False)
+        self.assertIn("no Strata engine", off["unavailable_reason"])
+        self.assertEqual(off["sizes"], [])                      # nothing is offered while no engine runs it
+        self.assertIs(on["available"], True)
+        self.assertNotIn("unavailable_reason", on)
+        self.assertEqual([s["model"] for s in on["sizes"]], ["local"])
 
     def test_verdict_words_never_block(self):
         self.assertEqual(verdict("fits")[0], "fits")

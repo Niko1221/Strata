@@ -117,6 +117,31 @@ if CODER:
         "unproven_uma": "Not run on a Ryzen AI Max (Strix Halo) or a DGX Spark yet: the sizes above are exact, the speed is not measured on a shared-memory computer.",
         "disk_total": round((_coder_bytes + ISTA_ENGRAM_BYTES + ISTA_DSPARK_BYTES) / GB),
         "quality": "ISTA-DAS's coding version, half of the model's experts removed (192 of 384 in every layer); against the original model perplexity +48% and KL 0.40 (code and agent work: KL 0.23 and 0.20; 2.00 bpw 0.10 and 0.11)"}
+# The 1214 Uncensored pack (AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF, IQ2_XXS) is another set of the same
+# model, but its n-gram table is a Q8_0 file inside the set (208.9 GB, shard 3 of 7) instead of the shared IQ4_NL one.  Its file
+# names and sizes are data/dsv41/atomicchat-1214-iq2_xxs.json (setup.py DSV41_1214 reads the same file); no SHA-256 is pinned
+# for it yet, so it is a set for files already on the computer, never a download of Strata's.
+def atomicchat_1214() -> dict | None:
+    """data/dsv41/atomicchat-1214-iq2_xxs.json as a dict, None when the checkout or package does not have it."""
+    import json
+    from pathlib import Path
+    try:
+        return json.loads((Path(__file__).resolve().parents[1] / "data" / "dsv41" / "atomicchat-1214-iq2_xxs.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+_1214 = atomicchat_1214() or {}
+DS41214_MODEL = _1214.get("model") or "IQ2_XXS-1214"
+if _1214.get("files"):
+    _1214_set_bytes = sum(int(v) for v in _1214["files"].values())
+    _1214_engram_bytes = int(_1214["files"].get(_1214.get("engram_shard"), 0))
+    ISTA_SETS[DS41214_MODEL] = {
+        "title": "GSQ-RCO IQ2_XXS (1214 Uncensored)", "set_bytes": _1214_set_bytes,
+        "experts_gb": round((_1214_set_bytes - _1214_engram_bytes) / GB - 6.16, 2),       # 6.16 GB of dense weights, the ISTA-DAS sets' own figure
+        "profile": None, "meta_bytes": 0, "engram_bytes": _1214_engram_bytes, "engram_in_set": True,
+        "ppl": "?", "ram_ok_gb": 40.0, "disk_total": round((_1214_set_bytes + ISTA_DSPARK_BYTES) / GB),
+        "quality": "not measured on our side yet: AtomicChat's 1214 Uncensored IQ2_XXS build of the model"}
 ISTA_DENSE_GB = 6.16                  # the dense weights in the shards (attention, router, shared experts, the head; the embedding stays on the CPU)
 ISTA_DENSE_ON_GPU_GB = 4.5            # (the old plan's figure, kept for the Unsloth Q8 plan above; the official sets use the measured ones below)
 # What the engine really puts on a card, from its own startup line ("CUDA0 layers [0, 39] + head: weights 5.86 GB, experts 25.29 GB (2566 of 15360 in
@@ -134,6 +159,8 @@ ISTA_DENSE_ON_GPU_GB = 4.5            # (the old plan's figure, kept for the Uns
 # ISTA-DAS Coder: the engine's startup lines on r9700 with this branch at 128K context, 11-01: one R9700 weights 5.70 GB, experts 24.91 GB (2,859 of 7,680); four R9700 weights
 # 0.74 + 0.87 + 2.25 + 2.56 = 6.42 GB and all 7,680 experts in graphics memory -> base 5.46 + 0.24 for each card (5.70 on one, 6.42 on four).
 ISTA_DENSE_GPU_BASE_GB = {CODER_MODEL: 5.46, "IST-DAS-2.00bpw": 5.62, "IST-DAS-2.25bpw": 5.62, "IST-DAS-1.75bpw": 5.62, "UD-IQ1_S": 6.34, "UD-IQ1_M": 7.37}
+if DS41214_MODEL in ISTA_SETS:
+    ISTA_DENSE_GPU_BASE_GB[DS41214_MODEL] = 5.62           # the same IQ2_XXS layout and dense weights as the 2.00 set
 CARD_DENSE_REPEAT_GB = 0.24
 ENGINE_FREE_GB = 0.62
 CARD_OTHER_GB = {"amd": 1.60, "amd_low_share": 2.58, "other": 3.6}
@@ -260,7 +287,8 @@ def variant_key(model: str | None) -> str | None:
 
 def ista_download_bytes(model: str, have_engram: bool = False) -> int:
     v = variant(model)
-    return v["set_bytes"] + ISTA_DSPARK_BYTES + v.get("meta_bytes", ISTA_META_BYTES) + (0 if have_engram else ISTA_ENGRAM_BYTES)
+    return (v["set_bytes"] + ISTA_DSPARK_BYTES + v.get("meta_bytes", ISTA_META_BYTES)
+            + (0 if have_engram or v.get("engram_in_set") else ISTA_ENGRAM_BYTES))
 
 
 def recommend(ram_gb: float | None, disk_free_gb: float | None = None) -> str:
@@ -341,19 +369,21 @@ def _plan_ista(model: str, cards: list[dict] | None, ram_gb: float | None, disk_
     expert_gb = v["experts_gb"] / n_experts
     set_gb = v["set_bytes"] / GB
     download = ista_download_bytes(model) / GB
+    engram_gb = float(v.get("engram_bytes", ISTA_ENGRAM_BYTES)) / GB
     out: dict[str, Any] = {"variant": model, "cards": [], "experts_total": n_experts, "experts_in_vram": 0, "vram_experts_gb": 0.0,
                            "cpu_experts_gb": v["experts_gb"], "weights_gb": _round1(set_gb), "experts_gb": _round1(v["experts_gb"]),
-                           "dense_gb": _round1(dense_gb_v), "engram_gb": _round1(ISTA_ENGRAM_BYTES / GB), "download_gb": _round1(download),
+                           "dense_gb": _round1(dense_gb_v), "engram_gb": _round1(engram_gb), "download_gb": _round1(download),
                            "tp": tp_for(n, keep), "args": [], "measured": measured_v, "lines": [], "warnings": [], "ram_gb": ram_gb,
                            "context": context, "disk_total_gb": v["disk_total"]}
     need_disk = download + DISK_HEADROOM_GB
     out["disk_need_gb"] = _round1(need_disk)
     out["disk_ok"] = None if disk_free_gb is None else disk_free_gb >= need_disk
     lines, warns = out["lines"], out["warnings"]
-    lines.append(f"DeepSeek-V4.1-Flash, {v['title']}: a {download:.0f} GB download ({set_gb:.0f} GB of model, {ISTA_ENGRAM_BYTES / GB:.0f} GB "
+    lines.append(f"DeepSeek-V4.1-Flash, {v['title']}: a {download:.0f} GB download ({set_gb:.0f} GB of model, {engram_gb:.0f} GB "
                  f"n-gram table, {ISTA_DSPARK_BYTES / GB:.0f} GB drafter). Quality: {v['quality']}.")
     lines.append("The n-gram table stays on the SSD and is read a few rows for each word: use an NVMe drive for the model files (a slow "
-                 "disk makes every word slower). The same table serves every ISTA-DAS set, so installing another one downloads it once.")
+                 "disk makes every word slower)." + ("" if v.get("engram_in_set") else
+                 " The same table serves every ISTA-DAS set, so installing another one downloads it once."))
     if n == 0:
         out["verdict"] = "no_card"
         warns.append("No graphics card Strata can use was found: this model needs one or more cards (8 GB or more; 12 GB is what it was "
