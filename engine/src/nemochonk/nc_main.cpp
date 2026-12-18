@@ -931,6 +931,37 @@ int main(int argc, char** argv) {
         return run_openai_http_server(eng, tok, opts, http_cfg, sample_logits);
     }
 
+    // NC_KL_DUMP=OUT with NC_BENCH_PROMPT_FILE and --bench: teacher-forced decode for KL comparisons between weight
+    // conversions. NC_KL_SEGS segments (default 4) spread over the file; each prefills NC_KL_PREFIX tokens (default 1024),
+    // then feeds the next NC_KL_N tokens (default 256) one at a time and appends each step's FP32 logits to OUT.
+    if (do_bench && std::getenv("NC_KL_DUMP") && std::getenv("NC_BENCH_PROMPT_FILE")) {
+        std::ifstream f(std::getenv("NC_BENCH_PROMPT_FILE"), std::ios::binary);
+        std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        const std::vector<int> all = tok.encode_plain(text);
+        auto envi = [](const char* k, int d) { const char* v = std::getenv(k); return v ? std::atoi(v) : d; };
+        const int segs = envi("NC_KL_SEGS", 4), pre = envi("NC_KL_PREFIX", 1024), n = envi("NC_KL_N", 256);
+        const int span = pre + n;
+        if ((int)all.size() < segs * span) { std::fprintf(stderr, "[kl] prompt file too short\n"); return 1; }
+        FILE* out = std::fopen(std::getenv("NC_KL_DUMP"), "wb");
+        if (!out) { std::fprintf(stderr, "[kl] cannot open dump\n"); return 1; }
+        const int stride = ((int)all.size() - span) / std::max(1, segs - 1);
+        std::vector<float> logits;
+        for (int sgi = 0; sgi < segs; ++sgi) {
+            const int* seg = all.data() + (size_t)sgi * stride;
+            std::vector<int> pr; pr.push_back(TekkenTokenizer::ID_BOS); pr.insert(pr.end(), seg, seg + pre);
+            eng.reset_state();
+            if (!eng.forward_tokens(pr.data(), (int)pr.size(), false, nullptr, nullptr, err)) { std::fprintf(stderr, "[kl] %s\n", err.c_str()); return 1; }
+            for (int i = 0; i < n; ++i) {
+                if (!eng.forward_tokens(seg + pre + i, 1, true, &logits, nullptr, err)) { std::fprintf(stderr, "[kl] %s\n", err.c_str()); return 1; }
+                std::fwrite(logits.data(), sizeof(float), logits.size(), out);
+            }
+            std::fprintf(stderr, "[kl] segment %d/%d done (offset %d)\n", sgi + 1, segs, sgi * stride);
+        }
+        std::fclose(out);
+        std::fprintf(stderr, "[kl] wrote %d x %zu logits\n", segs * n, logits.size());
+        return 0;
+    }
+
     if (do_bench) {
         auto pp_lens = parse_csv_ints(pp_csv);
         std::printf("\n| Mode | GPUs | Prompt (tok) | Gen (tok) | pp (tok/s) | tg (tok/s) | VRAM Hit%% | Promotes |\n");
