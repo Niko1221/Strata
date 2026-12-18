@@ -183,3 +183,73 @@ def remove_reference(path: str | os.PathLike) -> list[str]:
         except OSError:
             continue
     return removed
+
+
+def parse_lora_arg(spec: str) -> dict[str, Any]:
+    """Parse `--lora <path>[:scale]` (preserving Windows drive letters like `C:\\...`)."""
+    raw = str(spec or "").strip()
+    if not raw:
+        raise ValueError("Empty --lora specification")
+    path_str = raw
+    scale = 1.0
+    idx = raw.rfind(":")
+    if idx > 1:
+        tail = raw[idx + 1:]
+        try:
+            parsed = float(tail)
+        except ValueError:
+            parsed = -1.0
+        if 0.0 <= parsed <= 4.0:
+            path_str = raw[:idx]
+            scale = parsed
+    p = Path(path_str).expanduser().resolve()
+    return {"path": str(p), "scale": scale, "name": clean_label(p.stem) or "lora"}
+
+
+def list_loras(config_path: str | os.PathLike) -> list[dict[str, Any]]:
+    """List LoRA adapters attached to a custom run config."""
+    item = read_custom(Path(config_path))
+    if item is None:
+        return []
+    loras = item["cfg"].get("loras")
+    return [dict(x) for x in loras if isinstance(x, dict) and x.get("path")] if isinstance(loras, list) else []
+
+
+def attach_lora(config_path: str | os.PathLike, lora_spec: str) -> list[dict[str, Any]]:
+    """Attach (or update scale of) a LoRA adapter on a custom run config without touching model weights."""
+    p = Path(config_path)
+    item = read_custom(p)
+    if item is None:
+        raise ValueError(f"{p.name} is not a custom build")
+    entry = parse_lora_arg(lora_spec)
+    cfg = dict(item["cfg"])
+    loras = [dict(x) for x in (cfg.get("loras") or []) if isinstance(x, dict) and x.get("path")]
+    norm = os.path.normcase(os.path.abspath(entry["path"]))
+    loras = [x for x in loras if os.path.normcase(os.path.abspath(str(x["path"]))) != norm]
+    loras.append(entry)
+    cfg["loras"] = loras
+    p.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    return loras
+
+
+def detach_lora(config_path: str | os.PathLike, name_or_path: str) -> list[dict[str, Any]]:
+    """Detach a LoRA adapter by name or path from a custom run config."""
+    p = Path(config_path)
+    item = read_custom(p)
+    if item is None:
+        raise ValueError(f"{p.name} is not a custom build")
+    cfg = dict(item["cfg"])
+    want = str(name_or_path or "").strip().lower()
+    loras = [dict(x) for x in (cfg.get("loras") or []) if isinstance(x, dict) and x.get("path")]
+    kept = [
+        x for x in loras
+        if str(x.get("name") or "").lower() != want
+        and str(x.get("path") or "").lower() != want
+        and Path(str(x.get("path") or "")).name.lower() != want
+    ]
+    if kept:
+        cfg["loras"] = kept
+    else:
+        cfg.pop("loras", None)
+    p.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    return kept

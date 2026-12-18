@@ -4784,12 +4784,13 @@ class Service:
         # encode in full.
         self.prompts = None
         if hasattr(tokenizer, "encode_marked") and hasattr(tokenizer, "max_special_len"):
-            from strata_tokenizer import PromptEncoder
-            # one kept prompt per conversation the engine's cache can hold (--conversation-cache-slots); the
-            # encoder's own default without that setting
-            slots = conversation_slots(engine)
-            self.prompts = PromptEncoder(tokenizer, keep=slots) if slots is not None and slots > 0 \
-                else PromptEncoder(tokenizer)
+            try:
+                from strata_tokenizer import PromptEncoder
+                slots = conversation_slots(engine)
+                self.prompts = PromptEncoder(tokenizer, keep=slots) if slots is not None and slots > 0 \
+                    else PromptEncoder(tokenizer)
+            except ImportError:
+                self.prompts = None
 
     def set_family(self, family: str | None) -> None:
         """The model family (None: the Qwen form this server was written for)."""
@@ -9944,7 +9945,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             event_sink = None
 
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--engine", choices=["mock", "strata"], default="mock")
+    ap.add_argument("--engine", choices=["mock", "strata", "npu"], default="mock")
     ap.add_argument("--config", help="strata engine config (JSON: exe, args, cwd, tokenizer, model_name), "
                                      "written by setup.py")
     ap.add_argument("--host", default=None,
@@ -10151,9 +10152,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     tok = ByteTokenizer()
     tcfg = {}
     tpath = Path(a.tokenizer)
-    if a.engine == "strata" and not (tpath / "vocab.json").exists():
+    is_npu_backend = a.engine == "npu" or (a.engine == "strata" and cfg.get("backend") == "npu")
+    if a.engine == "strata" and not is_npu_backend and not (tpath / "vocab.json").exists():
         _ensure_shape_tokenizer(cfg, tpath)
-    if a.engine == "strata" and not (tpath / "vocab.json").exists():
+    if a.engine == "strata" and not is_npu_backend and not (tpath / "vocab.json").exists():
         ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
     if (tpath / "vocab.json").exists():
         import strata_tokenizer as ST
@@ -10189,7 +10191,20 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if blocked:
             ap.error("--offline cannot be strict for this profile: " + "; ".join(blocked))
     lazy = False
-    if a.engine == "strata":
+    groups = []
+    split = None
+    effort_end = []
+    loop_think = []
+    env = child_env(cfg, offline=a.offline) if cfg else dict(os.environ)
+    if is_npu_backend:
+        if not cfg:
+            ap.error("--engine npu (or backend='npu') needs --config")
+        from serve.npu_backend import NpuTokenEngine
+        sampling_defaults = sampling_defaults_from_config(cfg)
+        lazy = a.lazy or cfg.get("lazy_load") is True
+        print(f"[strata] loading NPU model ({cfg.get('npu_provider') or 'auto'}) ...", flush=True)
+        engine, vision = NpuTokenEngine(tok, {**cfg, "lazy_load": lazy}, end_token=IM_END), None
+    elif a.engine == "strata":
         if not cfg:
             ap.error("--engine strata needs --config")
         cfg = vision_policy(apply_vision_defaults(with_component_engine(qwen4_kind.amd_main_cpu_reader(cfg))))          # (#5266: Read pictures off = no --vision and no reader, whatever the args say; AMD main route: the CPU reader, qwen4_kind.amd_main_cpu_reader)
@@ -10304,9 +10319,17 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             "Thinking about it.</think>\n\nHello from the mock engine."],
             cycle=getattr(a, "script_cycle", False),
             delay_s=getattr(a, "script_delay", 0.0) or 0.0), None, {}
-    # the model's own chat template (exported with its tokenizer), else the original model's
-    tpl = tpath / "chat_template.jinja"
-    svc = Service(engine, tok, ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja"),
+    # the model's own chat template (exported with its tokenizer), else custom override, else the original model's
+    if is_npu_backend:
+        from serve.npu_backend import resolve_chat_template
+        tpl_path, tpl_source, tpl_origin = resolve_chat_template(cfg, tpath, ROOT / "serve/chat_template.jinja")
+        print(f"[strata] chat template: {tpl_origin}", flush=True)
+        chat_tpl = ChatTemplate(tpl_path, source=tpl_source)
+    else:
+        custom_tpl = Path(cfg["chat_template_file"]) if cfg.get("chat_template_file") else None
+        tpl = custom_tpl if (custom_tpl and custom_tpl.exists()) else (tpath / "chat_template.jinja")
+        chat_tpl = ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja")
+    svc = Service(engine, tok, chat_tpl,
                   model_name=default_model_name(cfg), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))
@@ -10543,7 +10566,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             print("[strata] Monitor: watching " + ", ".join(
                 f"GPU {c} ({roles.get(c, 'main')})" for c in base) + " (as nvidia-smi numbers them)", flush=True)
     svc.terminal_visibility_order = visible_device_order(monitor_env, telemetry_backend)
-    svc.terminal_topology_mode = ("replicas (configured)" if a.engine == "strata" and groups
+    svc.terminal_topology_mode = ("npu" if is_npu_backend
+                                  else "replicas (configured)" if a.engine == "strata" and groups
                                   else "split serve (configured)" if a.engine == "strata" and split
                                   else "layer split (configured)" if a.engine == "strata" and layer_split_of(cfg)
                                   else "single GPU or CPU" if a.engine == "strata" else "mock")

@@ -6,7 +6,7 @@
  * what was found.
  */
 import os from 'node:os';
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 import { parseCpuTopology, parseWindowsProcessors, parseNvidiaDevices, detectDrmGpus } from './device-probes.mjs';
 import { CONTEXT_TOKENS, VARIANTS, footprint } from './catalog.mjs';
 import { MODELS_DIR, diskFreeGb, diskTotalGb } from './store.mjs';
@@ -53,6 +53,7 @@ export async function detect({ force = false } = {}) {
 
   const cpu = await detectCpu(platform);
   const gpus = forced?.gpus ?? await detectGpus(platform, totalGb);
+  const npu = forced?.npu !== undefined ? forced.npu : await detectNpu(platform, arch);
   const accelerator = pickAccelerator(gpus, cpu, totalGb);
 
   const hw = {
@@ -79,6 +80,7 @@ export async function detect({ force = false } = {}) {
       modelsDir: MODELS_DIR,
     },
     gpus,
+    npu,
     accelerator,
     checks: [],
     verdict: { ok: true, headline: '', detail: '' },
@@ -319,4 +321,31 @@ function recommend(hw) {
 
 function platformLabel(platform) {
   return platform === 'darwin' ? 'macOS' : platform === 'win32' ? 'Windows' : platform === 'linux' ? 'Linux' : platform;
+}
+
+/** Zero-WMI cross-platform NPU detection (Intel AI Boost, AMD Ryzen AI XDNA, Qualcomm Hexagon, Apple ANE). */
+export async function detectNpu(platform, arch) {
+  if (platform === 'darwin' && arch === 'arm64') {
+    return { vendor: 'apple', name: 'Apple Neural Engine (ANE)', arch: 'apple_ane', provider: 'coreml', unifiedMemory: true };
+  }
+  if (platform === 'linux') {
+    try {
+      const names = (await readdir('/sys/class/accel')).sort();
+      for (const name of names) {
+        const vendor = (await readFile(`/sys/class/accel/${name}/device/vendor`, 'utf8').catch(() => '')).trim().toLowerCase();
+        if (vendor === '0x1022') return { vendor: 'amd', name: 'AMD Ryzen AI NPU (XDNA)', arch: 'amd_xdna', provider: 'ryzen_ai', unifiedMemory: true };
+        if (vendor === '0x8086') return { vendor: 'intel', name: 'Intel AI Boost NPU', arch: 'intel_vpu', provider: 'openvino', unifiedMemory: true };
+      }
+    } catch {}
+    return null;
+  }
+  if (platform === 'win32') {
+    const out = await probe('reg', ['query', 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Class\\{f01a9d53-3ff6-48d2-9f97-c8a7004be10c}', '/s', '/v', 'DriverDesc']);
+    if (!out) return null;
+    const low = out.toLowerCase();
+    if (low.includes('intel')) return { vendor: 'intel', name: 'Intel AI Boost NPU', arch: 'intel_vpu', provider: 'openvino', unifiedMemory: true };
+    if (low.includes('amd') || low.includes('ryzen') || low.includes('ipu') || low.includes('xdna')) return { vendor: 'amd', name: 'AMD Ryzen AI NPU (XDNA)', arch: 'amd_xdna', provider: 'ryzen_ai', unifiedMemory: true };
+    if (low.includes('qualcomm') || low.includes('hexagon') || low.includes('snapdragon')) return { vendor: 'qualcomm', name: 'Qualcomm Hexagon NPU', arch: 'hexagon_qnn', provider: 'qnn', unifiedMemory: true };
+  }
+  return null;
 }

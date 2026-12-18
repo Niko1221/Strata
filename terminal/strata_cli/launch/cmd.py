@@ -203,6 +203,19 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
     g.add_argument("--backend", metavar="nvidia|amd|intel|auto",
                    help="which make of graphics card the engine uses on a PC that has cards of more than one make (default: auto = NVIDIA first, "
                         "then AMD, then Intel). Your choice is remembered for the next launch, update and app; 'auto' forgets it")
+    g.add_argument("--device", choices=("auto", "gpu", "cpu", "npu", "npu-hybrid"), default=None,
+                   metavar="auto|gpu|cpu|npu|npu-hybrid",
+                   help="compute device for custom models: auto, gpu, cpu, npu (standalone NPU), or npu-hybrid (NPU prefill/dense/LoRA + 3-tier RAM/SSD MoE)")
+    g.add_argument("--npu-provider", choices=("auto", "openvino", "ryzen_ai", "qnn", "coreml"), default="auto",
+                   metavar="auto|openvino|ryzen_ai|qnn|coreml",
+                   help="NPU runtime provider when --device is npu or npu-hybrid (default: auto)")
+    g.add_argument("--lora", action="append", default=[], metavar="PATH[:SCALE]",
+                   help="attach a LoRA adapter (.gguf or PEFT folder) with optional scale (repeatable, e.g. --lora my.gguf:0.85)")
+    g.add_argument("--chat-template", metavar="FILE",
+                   help="custom Jinja chat template file override for a custom or fine-tuned model")
+    g.add_argument("--ssd-stream", choices=("auto", "on", "off"), default="auto",
+                   metavar="auto|on|off",
+                   help="Tier 3 NVMe SSD cold-expert streaming for custom MoE models (default: auto)")
     g.add_argument("--gpu-roles", metavar="LIST", help="a role for each graphics card: main, helper or off, e.g. 1=main,0=helper (cards you do not name are off). "
                    "Main does the last steps of every answer; a helper holds part of the model")
     g.add_argument("--tune", type=_choice("a tuning mode", S.TUNE_MODES), metavar="quick|thorough|skip", help="find the fastest settings first (default: skip)")
@@ -1006,6 +1019,157 @@ def setup_config_keys(wanted: str | None = None) -> list[tuple[str, Path, str]]:
     return found
 
 
+def _resolve_lora_for_launch(spec: str, cache_dir: Path, *, plan_only: bool = False) -> dict:
+    """Resolve `--lora PATH[:SCALE]` (local `.gguf`, PEFT safetensors folder, or `hf://` repo).
+
+    Automatically converts PEFT folders (`adapter_config.json` + `adapter_model.safetensors`) to GGUF v3
+    via `tools/lora_gguf.py` so users never have to run a separate conversion command.
+    """
+    from strata_cli.launch import custom as cli_custom
+    from strata_control import custom_models
+    from tools import hf_import, lora_gguf
+
+    raw = str(spec or "").strip()
+    scale = 1.0
+    path_part = raw
+    # Split optional :scale while preserving hf:// and Windows drive letters (C:\...)
+    idx = raw.rfind(":")
+    if idx > 1 and not raw[idx:].startswith("://"):
+        try:
+            parsed = float(raw[idx + 1:])
+        except ValueError:
+            parsed = -1.0
+        if 0.0 <= parsed <= 4.0:
+            path_part = raw[:idx]
+            scale = parsed
+
+    if hf_import.is_hf_spec(path_part):
+        if plan_only:
+            return {"path": path_part, "scale": scale, "name": path_part.rsplit("/", 1)[-1], "auto_action": "download_hf_lora"}
+        local_path = hf_import.download_hf_repo(path_part, cache_dir / "hf-loras", progress=lambda m: _say(f"  {m}"))
+    else:
+        entry = cli_custom.parse_lora_arg(spec)
+        local_path = Path(entry["path"])
+        scale = float(entry["scale"])
+
+    if local_path.is_dir() and (local_path / "adapter_config.json").is_file() and (local_path / "adapter_model.safetensors").is_file():
+        out_gguf = cache_dir / "converted-loras" / f"{custom_models.slug(local_path.name)}.gguf"
+        if plan_only:
+            return {"path": str(out_gguf), "source": str(local_path), "scale": scale, "name": custom_models.clean_label(local_path.name, "lora"), "auto_action": "convert_peft_to_gguf"}
+        if not out_gguf.is_file():
+            _say(f"Converting PEFT LoRA '{local_path.name}' -> {out_gguf.name} ...")
+            lora_gguf.convert_peft_to_gguf(local_path, out_gguf)
+        return {"path": str(out_gguf), "source": str(local_path), "scale": scale, "name": custom_models.clean_label(local_path.name, "lora")}
+
+    return {"path": str(local_path), "scale": scale, "name": custom_models.clean_label(local_path.stem, "lora")}
+
+
+def _run_custom_npu_launch(a: argparse.Namespace, *, machine: bool, fail) -> int:
+    """Handle `strata launch --model-path <PATH|hf://repo> --device npu|npu-hybrid [--lora <gguf|peft_dir|hf://>[:scale]] [--plan]`."""
+    from strata_control import custom_models, custom_moe_fit, gguf_preflight, npu_probe
+    from tools import hf_import
+
+    cfg_dir = Path(getattr(a, "data_dir", None) or (Path.home() / ".strata"))
+    raw_model = str(a.model_path).strip()
+    plan_only = bool(getattr(a, "plan", False))
+
+    hf_info = None
+    if hf_import.is_hf_spec(raw_model):
+        if plan_only:
+            try:
+                hf_info = hf_import.inspect_remote_hf_repo(raw_model)
+            except Exception as exc:  # noqa: BLE001
+                return fail(str(exc), 5)
+            model_path = cfg_dir / "hf-models" / custom_models.slug(hf_info["repo"])
+        else:
+            try:
+                model_path = hf_import.download_hf_repo(raw_model, cfg_dir / "hf-models", progress=lambda m: _say(f"  {m}"))
+            except Exception as exc:  # noqa: BLE001
+                return fail(str(exc), 5)
+    else:
+        model_path = Path(raw_model).expanduser().resolve()
+        if not model_path.exists():
+            return fail(f"Model path does not exist: {model_path}", 5)
+
+    npu_dev = npu_probe.primary_npu()
+    provider = str(getattr(a, "npu_provider", "auto") or "auto")
+    if provider == "auto":
+        if npu_dev is None:
+            return fail("No NPU detected on this computer. Use --device gpu or --device cpu instead.", 5)
+        provider = str(npu_dev.get("provider") or "openvino")
+    readiness = npu_probe.provider_readiness(provider, hardware_detected=npu_dev is not None)
+    if not readiness["ready"]:
+        return fail(f"NPU provider '{provider}' is not ready ({readiness['reason']}): {readiness['hint']}", 5)
+
+    try:
+        loras = [_resolve_lora_for_launch(spec, cfg_dir, plan_only=plan_only) for spec in (getattr(a, "lora", None) or [])]
+    except Exception as exc:  # noqa: BLE001
+        return fail(f"LoRA setup failed: {exc}", 5)
+
+    label = getattr(a, "custom_label", None) or (hf_info["repo"].rsplit("/", 1)[-1] if hf_info else model_path.stem)
+    slug = custom_models.slug(label)
+    ctx = int(getattr(a, "context", None) or 4096)
+    port = int(getattr(a, "port", None) or S.DEFAULT_PORT)
+    host = "127.0.0.1" if (getattr(a, "access", None) in (None, "local")) else "0.0.0.0"
+
+    if model_path.is_file() and model_path.suffix.lower() == ".gguf":
+        profile = gguf_preflight.inspect_moe_lora(model_path)
+    elif model_path.exists():
+        total_b = sum(p.stat().st_size for p in model_path.rglob("*") if p.is_file()) if model_path.is_dir() else model_path.stat().st_size
+        profile = {"file_bytes": total_b, "dense_bytes": total_b, "expert_bytes": 0, "block_count": 28, "head_count": 16, "head_count_kv": 4, "embedding_length": 2048, "expert_count": 0}
+    else:
+        profile = {"file_bytes": 0, "dense_bytes": 0, "expert_bytes": 0, "block_count": 28, "head_count": 16, "head_count_kv": 4, "embedding_length": 2048, "expert_count": 0}
+
+    tier_plan = custom_moe_fit.place_custom_3tier(
+        profile, vram_gib=None, ram_gib=16.0, ctx=ctx, loras=loras,
+        device_mode=str(a.device), npu={**(npu_dev or {}), "provider": provider},
+        ssd_stream=str(getattr(a, "ssd_stream", "auto") or "auto"),
+    )
+    cfg = {
+        **custom_models.run_fields(
+            label, "custom-moe" if tier_plan["is_moe"] else "custom-gguf", "custom",
+            int(profile.get("file_bytes") or 0), str(model_path),
+            backend="npu", device_mode=str(a.device), npu_provider=provider,
+            loras=loras or None, chat_template_file=getattr(a, "chat_template", None),
+            hf_source={"repo": hf_info["repo"], "revision": hf_info["revision"]} if hf_info else None,
+        ),
+        "model_name": f"{slug}-npu",
+        "model_path": str(model_path),
+        "max_context": ctx,
+        "host": host,
+        "port": port,
+    }
+    if plan_only:
+        from serve.npu_backend import resolve_chat_template
+        _tpl_p, _tpl_s, tpl_origin = resolve_chat_template(cfg, cfg_dir / "tokenizer", Path(__file__).resolve().parents[2] / "serve" / "chat_template.jinja")
+        if machine:
+            print(json.dumps({"schema_version": 1, "ok": True, "device": a.device, "npu": npu_dev, "provider": provider, "readiness": readiness, "chat_template": tpl_origin, "hf": hf_info, "tier_plan": tier_plan, "config": cfg}, indent=2))
+        else:
+            _say(f"Model:        {label} ({raw_model if hf_info else model_path})")
+            if hf_info:
+                _say(f"Hugging Face: {hf_info['repo']}@{hf_info['revision']} (kind: {hf_info['kind']}; will download automatically)")
+            _say(f"Device:       {a.device} (provider: {provider}, NPU: {(npu_dev or {}).get('name', 'auto')})")
+            devs = ", ".join(readiness.get("available_devices") or []) or "none"
+            _say(f"Readiness:    hardware={'yes' if readiness['hardware_detected'] else 'no'} | genai={'yes' if readiness['genai_available'] else 'no'} | runtime={'yes' if readiness['runtime_initializable'] else 'no'} (devices: {devs})")
+            _say(f"Template:     {tpl_origin}")
+            _say(f"Tier split:   mode={tier_plan['tier_mode']} | NPU={tier_plan['npu_gb']} GB | RAM={tier_plan['ram_gb']} GB | SSD={tier_plan['ssd_gb']} GB | fits={tier_plan['fits']}")
+            if loras:
+                notes = [f"{x['name']} (scale={x['scale']}" + (f", {x['auto_action']}" if x.get("auto_action") else "") + ")" for x in loras]
+                _say(f"LoRAs:        {', '.join(notes)}")
+            _say(f"Server:       http://{host}:{port} (Strata built-in server)")
+        return 0
+
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    cfg_path = cfg_dir / f"strata-npu-{slug}.json"
+    cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    import subprocess
+    server_py = Path(__file__).resolve().parents[2] / "serve" / "server.py"
+    cmd = [sys.executable, str(server_py), "--engine", "strata", "--config", str(cfg_path), "--port", str(port), "--host", host]
+    if not machine:
+        _say(f"Starting Strata on {a.device} ({provider}) -> http://{host}:{port}")
+    return subprocess.call(cmd)
+
+
 def run_launch(a: argparse.Namespace) -> int:
     from strata_cli.launch import store
     from strata_cli.launch.catalog import Catalog, CatalogUnavailable
@@ -1070,6 +1234,9 @@ def run_launch(a: argparse.Namespace) -> int:
                 if getattr(a, "model", None):
                     return fail(f"No model set up by setup.py matches '{a.model}' and has an API key, and no launch is running.", 5)
             return fail("There is no API key for that launch." + ("" if a.preset else " Name a preset with --preset NAME, or a model set up by setup.py with --model NAME."), 5)
+
+        if getattr(a, "device", None) in ("npu", "npu-hybrid") and getattr(a, "model_path", None):
+            return _run_custom_npu_launch(a, machine=machine, fail=fail)
 
         backend_note = None
         if getattr(a, "backend", None):

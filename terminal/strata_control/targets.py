@@ -28,6 +28,7 @@ BACKEND_MATRIX: dict[str, tuple[str, ...]] = {
     "hip": ("windows-x86_64", "linux-x86_64"),
     "sycl": ("linux-x86_64",),
     "cpu": ("macos-arm64", "macos-x86_64", "windows-x86_64", "linux-x86_64"),
+    "npu": ("windows-x86_64", "windows-arm64", "linux-x86_64", "macos-arm64"),
 }
 
 def _sycl_ling_ships() -> bool:

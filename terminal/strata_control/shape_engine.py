@@ -151,7 +151,9 @@ HY4_SHAPE = "hy4"
 INKLING_SHAPE = "inkling2"
 #: inclusionAI Ling-3.2-Air is the third one (`strata-ling32`, component id strata-ling32 by the general rule): own program, no Qwen geometry, `--version` names it.
 LING32_SHAPE = "ling32"
-CUSTOM_SHAPES = frozenset({HY4_SHAPE, INKLING_SHAPE, LING32_SHAPE})
+#: Opt-in 3-tier VRAM/RAM/SSD custom MoE + LoRA engine (`strata-custom-moe`, component id strata-custom-moe).
+CUSTOM_MOE_SHAPE = "custom_moe"
+CUSTOM_SHAPES = frozenset({HY4_SHAPE, INKLING_SHAPE, LING32_SHAPE, CUSTOM_MOE_SHAPE})
 
 
 def exe_name(shape: str | None = None, *, target: str | None = None) -> str:
@@ -161,6 +163,8 @@ def exe_name(shape: str | None = None, *, target: str | None = None) -> str:
         base = "strata-inkling"
     elif shape == LING32_SHAPE:
         base = "strata-ling32"
+    elif shape == CUSTOM_MOE_SHAPE:
+        base = "strata-custom-moe"
     else:
         base = "strata"
     win = target.startswith("windows") if target else (os.name == "nt")
