@@ -12,7 +12,7 @@
 //   k_expert_act    (existing) clamped relu^2 and the optional H-transform of the w1 output;
 //   k_expert_w2_m   the same for w2 with K = 4096 in tiles of 1024 held in shared memory.
 // TF32 inputs (10 mantissa bits) with fp32 accumulation: not bit-identical to the fp32 per-pair kernels; checked by the golden top-1 / KL.
-// NCX_NO_GROUPED=1 turns it off (per-pair kernels).
+// Selected by the arch table (grouped_prefill; GB10 on); NCX_NO_GROUPED=1 / NCX_GROUPED=1 override.
 #define NCX_GPC 16  // pairs per work item = the M of the mma
 
 __device__ __forceinline__ uint32_t to_tf32(float x) {
@@ -217,8 +217,7 @@ static bool g_grouped_attr = false;
 // true when the grouped path ran
 static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, int np, int K10, float clamp_scale, const uint8_t* e8p,
                                         ExpertScratch& sc, cudaStream_t st) {
-    static const bool off = std::getenv("NCX_NO_GROUPED") != nullptr;
-    if (off || np < 128 || np > (1 << 20) || g_expert_mode != 0 || sc.a == nullptr) return false;
+    if (!g_grouped_on || np < 128 || np > (1 << 20) || g_expert_mode != 0 || sc.a == nullptr) return false;
     const int need2 = 512 + (np + NCX_GPC - 1) / NCX_GPC;
     if (np > g_gs.cap || need2 > g_gs.cap2) {
         if (g_gs.order) { cudaFree(g_gs.order); cudaFree(g_gs.wl); cudaFree(g_gs.ng); }

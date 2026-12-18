@@ -68,6 +68,7 @@ struct ArchConfig {
     float dcut = 0.22f;
     int max_draft_slots = 4;
     // --- misc ---
+    bool grouped_prefill = false;  // tensor-core prefill of the routed experts grouped by expert (ncx_expert_grouped.inc); off until measured on the class
     int default_tmax = 512;     // prefill chunk (tokens) when --tmax is not given
     bool measured = false;      // true only for entries measured on a card of this class
     const char* source = "";    // which card measured the numbers (or what they were copied from)
@@ -118,7 +119,13 @@ inline ArchConfig arch_table(ArchClass c) {
         case ArchClass::BW_SMALL: k.source = "COPY of BW-big (PRO 6000), not measured: fewer SMs / smaller L2 (nc-vast)"; break;
         case ArchClass::ADA: k.source = "COPY of BW-big (PRO 6000), not measured (nc-vast)"; break;
         case ArchClass::AMPERE: k.source = "COPY of BW-big (PRO 6000), not measured (nc-sm86)"; k.default_tmax = 256; break;
-        case ArchClass::GB10: k.source = "COPY of BW-big (PRO 6000), not measured: UMA, 48 SMs (nc-spark)"; break;
+        case ArchClass::GB10:  // DGX Spark, measured by nc-spark on a Vast GB10 (12-18); decode shapes: see the sweep in phaseA-tests/notes-nc-spark.md
+            k.measured = true;
+            k.grouped_prefill = true;  // TF32 tensor-core experts for prefill: 181 -> 884 tok/s (Compact, tmax 1024), golden unchanged
+            k.default_tmax = 1024;     // 740 tok/s at 512, 884 at 1024
+            k.drafting_default_on = false;  // DMTP-5 measured x1.0 to x1.06 here (cycle cost about 2 plain steps)
+            k.source = "DGX Spark GB10 (48 SMs, UMA, 273 GB/s) 12-18: bench / longctx / golden (nc-spark)";
+            break;
         case ArchClass::TURING:
         case ArchClass::VOLTA:
         case ArchClass::PASCAL: k.source = "COPY of BW-big (PRO 6000), not measured (nc-vast2)"; k.default_tmax = 256; break;
@@ -146,6 +153,8 @@ inline void arch_apply_env(ArchConfig& k) {
     if (const char* v = std::getenv("NCX_DCUT")) k.dcut = (float)std::atof(v);
     k.default_tmax = env_int("NCX_TMAX", k.default_tmax);
     if (const char* v = std::getenv("NCX_EXPERT_INT8")) k.expert_int8 = std::atoi(v) != 0;
+    if (std::getenv("NCX_NO_GROUPED")) k.grouped_prefill = false;
+    if (const char* v = std::getenv("NCX_GROUPED")) k.grouped_prefill = std::atoi(v) != 0;
     if (k.w1_rows_per_warp != 1 && k.w1_rows_per_warp != 2 && k.w1_rows_per_warp != 4) k.w1_rows_per_warp = 4;
     if (k.w2_passes != 1 && k.w2_passes != 2 && k.w2_passes != 4) k.w2_passes = 4;
 }

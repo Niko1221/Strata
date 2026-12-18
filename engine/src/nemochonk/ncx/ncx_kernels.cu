@@ -371,9 +371,12 @@ __global__ void k_expert_combine(const float* __restrict__ y, const float* __res
 
 void (*g_probe)(const char*) = nullptr;
 int g_expert_mode = 0;  // kbench only: 1 = w1 kernel only, 2 = w2 kernel only
+static int g_grouped_on = 0;  // set from the arch table (set_grouped_prefill)
 #include "ncx_expert_grouped.inc"
 int g_w1r = 4, g_w2p = 4;  // launch shapes from the arch table (ncx_arch.hpp)
 int g_expert_int8 = 0;      // int8 activations + dp4a expert kernels (arch table / NCX_EXPERT_INT8)
+
+void set_grouped_prefill(bool on) { g_grouped_on = on ? 1 : 0; }
 void set_expert_shapes(int w1r, int w2p, int int8) { g_w1r = w1r; g_w2p = w2p; g_expert_int8 = int8; }
 void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaStream_t st) {
     sc.z = z;  // the latent transform now happens inside the w1 kernel (no separate launch)

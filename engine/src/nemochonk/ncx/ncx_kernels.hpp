@@ -30,6 +30,7 @@ void launch_gather_embed(const __nv_bfloat16* table, const int* d_ids, int T, in
 extern void (*g_probe)(const char*);
 extern int g_expert_mode;
 void set_expert_shapes(int w1r, int w2p, int int8);
+void set_grouped_prefill(bool on);
 void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaStream_t st);
 void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale,
                          const uint8_t* e8p, ExpertScratch& sc, cudaStream_t st);
