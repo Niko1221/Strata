@@ -136,4 +136,65 @@ __device__ __forceinline__ float lane_dot_sb(int code, const uint8_t* base, int 
     return acc;
 }
 
+// ---- the same dot split into explicit load phases so that many independent chains can be in flight at once ----
+struct SbRaw {
+    float eff;
+    uint32_t a, b, c;
+};
+// phase 1: header + payload (independent global loads)
+__device__ __forceinline__ void sb_load1(int code, const uint8_t* base, int rows, int K, int row, int sbi, int lane, SbRaw& r) {
+    if (code == DC_MX) {
+        const uint8_t* p0 = base + (size_t)row * (K >> 1) + (size_t)sbi * 128;
+        const uint8_t* sc = base + (size_t)rows * (K >> 1) + (size_t)row * (K >> 5) + (size_t)sbi * 8;
+        r.a = *reinterpret_cast<const uint32_t*>(p0 + lane * 4);
+        r.eff = ldexpf(1.0f, (int)sc[lane >> 2] - 127);
+        return;
+    }
+    const uint8_t* sb = base + ((size_t)row * (K >> 8) + (size_t)sbi) * (size_t)sb_bytes(code);
+    r.eff = ld_half_le(sb) * ((float)sb[2 + (lane >> 3)] * (1.0f / 255.0f));
+    r.a = *reinterpret_cast<const uint16_t*>(sb + 6 + 2 * lane);
+    r.b = (code == DC_S3) ? (uint32_t)sb[70 + lane] : 0u;
+}
+// phase 2: dependent gather (E8P magnitude table)
+__device__ __forceinline__ void sb_load2(int code, SbRaw& r, const uint8_t* e8p) {
+    if (code == DC_E8P) {
+        const uint2 tv = *reinterpret_cast<const uint2*>(e8p + (r.a & 255u) * 8);
+        r.b = tv.x;
+        r.c = tv.y;
+    }
+}
+// phase 3: arithmetic
+__device__ __forceinline__ float sb_dot(int code, const SbRaw& r, const float* xs, int lane) {
+    const float4 xa = *reinterpret_cast<const float4*>(xs + lane * 8);
+    const float4 xb = *reinterpret_cast<const float4*>(xs + lane * 8 + 4);
+    const float xv[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+    float acc = 0.f;
+    if (code == DC_MX) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t byte = (r.a >> (8 * j)) & 0xFFu;
+            acc = fmaf(e2m1_val(byte & 15), xv[2 * j], acc);
+            acc = fmaf(e2m1_val(byte >> 4), xv[2 * j + 1], acc);
+        }
+        return acc * r.eff;
+    }
+    if (code == DC_E8P) {
+        const uint32_t sg = r.a >> 8;
+        const uint32_t mw[2] = {r.b, r.c};
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float mag = (float)((mw[k >> 2] >> (8 * (k & 3))) & 0xFFu);
+            acc = fmaf(((sg >> k) & 1u) ? -mag : mag, xv[k], acc);
+        }
+        return acc * r.eff;
+    }
+    // S3_K
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const uint32_t q = ((r.a >> (2 * k)) & 3u) | (((r.b >> k) & 1u) << 2);
+        acc = fmaf((float)q - 3.5f, xv[k], acc);
+    }
+    return acc * r.eff;
+}
+
 }  // namespace ncx
