@@ -1,5 +1,6 @@
 import argparse
 import json
+import struct
 import sys
 import tempfile
 import unittest
@@ -91,6 +92,33 @@ class TestNemochonkTui(unittest.TestCase):
         # Even if a legacy config had --serve in args, engine_args strips it (server.py prepends --serve itself)
         cfg_with_serve = {**cfg, "args": ["--serve", *cfg["args"]]}
         self.assertNotIn("--serve", nemochonk_kind.engine_args(cfg_with_serve))
+
+    def test_gguf_embedded_mtp_honors_setup_preference(self):
+        gpu = {"index": 0, "name": "RTX 3090", "compute_cap": "8.6", "vram_gb": 24}
+        with tempfile.TemporaryDirectory() as directory:
+            model = Path(directory) / "NemoChonk-MXFP4.gguf"
+            for blocks, nextn, requested, enabled in (
+                (40, None, True, False),
+                (40, 0, True, False),
+                (41, 1, True, True),
+                (41, 1, False, False),
+                (41, 2, True, False),
+                (1, 1, True, False),
+            ):
+                with self.subTest(blocks=blocks, nextn=nextn, requested=requested):
+                    metadata = {"nemochonk.block_count": blocks}
+                    if nextn is not None:
+                        metadata["nemochonk.nextn_predict_layers"] = nextn
+                    header = struct.pack("<4sIQQ", b"GGUF", 3, 0, len(metadata))
+                    for key, value in metadata.items():
+                        key_bytes = key.encode()
+                        header += struct.pack("<Q", len(key_bytes)) + key_bytes
+                        header += struct.pack("<II", 4, value)
+                    model.write_bytes(header + bytes(-len(header) % 32))
+                    config = nemochonk_family.build_run_config(model, "strata-nemochonk", [gpu], mtp=requested)
+                    self.assertIs(config["mtp"], enabled)
+                    args = nemochonk_kind.engine_args(config)
+                    self.assertEqual(args[args.index("--mtp") + 1], str(int(enabled)))
 
     def test_server_engine_args_routes_to_nemochonk_kind(self):
         gpus = [{"index": 0, "name": "RTX 3090", "compute_cap": "8.6", "vram_gb": 24}]
