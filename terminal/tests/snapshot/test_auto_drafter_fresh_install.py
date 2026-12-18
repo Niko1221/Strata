@@ -141,7 +141,7 @@ def net_launch(m, s, extra=(), offline=False, setup_disagrees=False):
         with world.patched(), ExitStack() as st:
             if offline:
                 from strata_control import netpolicy
-                world.setup_said = ["  [X]  " + netpolicy.WORDS["offline"].format(host="huggingface.co", what="the draft layer")]   # tools/mtp_fetch.py's line
+                world.setup_said = ["  [X]  " + netpolicy.WORDS["offline"].format(host="huggingface.co", what="the draft layer")]   # strata-prepare mtp-fetch's line
                 st.enter_context(mock.patch.object(driver, "setup_fetches_layer", lambda *a, **k: None))
                 st.enter_context(mock.patch.object(drafting_fetch, "online", lambda *a, **k: False))
             if setup_disagrees == "blocked":

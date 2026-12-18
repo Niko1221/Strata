@@ -1,7 +1,7 @@
 """Prepare one GGUF build for the engine with the CONTROL'S OWN SETUP CODE of the branch (the trunk view, the pack, the draft-layer runtime, the uniform profile, the tokenizer), as `strata setup` does.
 
 usage: prep_gguf.py <repo> <cache> <ud|gsq|df2>
-  ud   UD-Q4_K_XL        (draft layer by the BF16 route: tools/mtp_fetch.py -> bin/strata-prepare mtp-pack -> mtp-rt, "mtp-rt")
+  ud   UD-Q4_K_XL        (draft layer by the BF16 route: bin/strata-prepare mtp-fetch -> mtp-pack -> mtp-rt, "mtp-rt")
   gsq  GSQ-RCO-IQ3_S     (draft layer in the file: bin/strata-prepare qwen4-mtp-rt, "mtp-rt-blk40")
   df2  the Qwen4 DFlash2 pack (bin/strata-prepare dflash2-pack --q4_0 from the pinned safetensors, size and SHA-256 checked against drafting.QWEN4_PACK_*)
 Run with the venv python; HOME and the Strata home point into the cache so nothing is written to the runner user's own folders.

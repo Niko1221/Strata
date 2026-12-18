@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import random
+import subprocess
 import sys
 import tempfile
 import types
@@ -18,9 +19,8 @@ from unittest import mock
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(1, str(HERE.parent))
-import gsq_mtp_patch as G  # noqa: E402
-import mtp_fetch  # noqa: E402
 import setup  # noqa: E402
+from test_mtp_fetch import Mirror, environment, free_port  # noqa: E402
 from strata_control import drafter_source as DS  # noqa: E402
 from strata_control import prepared_files, qwen4_family as F  # noqa: E402
 
@@ -68,7 +68,7 @@ class UnslothDrafter(unittest.TestCase):
         def run(cmd, **kw):
             tool = Path(cmd[1]).name
             calls.append((tool, list(cmd)))
-            if tool == "mtp_fetch.py":
+            if tool == "mtp-fetch":
                 return R(fetch_code)
             if boom_at == tool:
                 raise SystemExit(1)
@@ -92,7 +92,7 @@ class UnslothDrafter(unittest.TestCase):
             self.assertEqual(DS.state(rt, UD), "old")
             calls = []
             self.assertEqual(self.go(folder, self.fake_run(calls)), rt)
-            self.assertEqual([c[0] for c in calls], ["mtp_fetch.py", "mtp-pack", "mtp-rt"])
+            self.assertEqual([c[0] for c in calls], ["mtp-fetch", "mtp-pack", "mtp-rt"])
             self.assertEqual(calls[0][1][calls[0][1].index("--repo") + 1], HF)               # the pinned new revision
             self.assertEqual((rt / "dense.bin").read_bytes(), b"NEW")
             self.assertEqual((rt / "draft_vocab.bin").read_bytes(), b"my subset")             # the person's subset is carried over
@@ -176,23 +176,25 @@ class GsqDrafter(unittest.TestCase):
         patcher = mock.patch.dict(F.GGUF_QUANTS, {GSQ: row})
         patcher.start()
         self.addCleanup(patcher.stop)
-        self.ranges = []
-        self.net_ok = True
+        self.mirror = Mirror({"/repo/m.gguf": Shard.NEW})
+        self.addCleanup(self.mirror.close)
+        self.home = tempfile.TemporaryDirectory()                                   # the program's own HOME, apart from the model folder
+        self.addCleanup(self.home.cleanup)
+        self.url = self.mirror.repo + "m.gguf"
         self.addCleanup(mock.patch.stopall)
 
-    def serve(self, url, start=None, end=None, retries=6):
-        self.ranges.append((start, end))
-        if not self.net_ok:
-            from strata_control import netpolicy
-            raise netpolicy.NetFailure("huggingface.co", "offline")
-        return Shard.NEW[start:end + 1]
+    @property
+    def ranges(self):
+        return [tuple(map(int, r.split("=")[1].split("-"))) for _p, r in self.mirror.asked if r]
+
+    def urls(self, role, build=None):
+        return [self.url]
 
     def fake_cmd(self, cmd, **kw):
-        tool = Path(cmd[1]).name
+        tool = cmd[1]
         self.tools.append(tool)
-        if tool == "gsq_mtp_patch.py":
-            with mock.patch.object(mtp_fetch, "get", self.serve), mock.patch.object(G, "say", lambda *a: None):
-                return R(G.main(cmd[2:]))
+        if tool == "gsq-mtp-patch":                                                  # the real program, against the local server
+            return R(subprocess.run(cmd, capture_output=True, env=environment(Path(self.home.name)), timeout=300).returncode)
         out = Path(cmd[cmd.index("--out") + 1])                                    # strata-prepare qwen4-mtp-rt: reads the shard's draft layer
         out.mkdir(parents=True, exist_ok=True)
         tail = Path(cmd[cmd.index("--gguf") + 1]).read_bytes()[Shard.OFFSET:]
@@ -218,12 +220,12 @@ class GsqDrafter(unittest.TestCase):
         before = shard.stat().st_mtime_ns
         self.tools = []
         a, b, c = quiet()
-        with a, b, c, mock.patch.object(setup, "run", self.fake_cmd), mock.patch.object(setup, "qwen4_gguf_urls", lambda role, build=None: ["https://huggingface.co/x/m.gguf"]):
+        with a, b, c, mock.patch.object(setup, "run", self.fake_cmd), mock.patch.object(setup, "qwen4_gguf_urls", self.urls):
             self.assertEqual(setup.refresh_stale_drafter(cfg), 0)
         self.assertEqual(hashlib.sha256(shard.read_bytes()).hexdigest(), Shard.NEW_SHA, "the whole file is the new one")
         self.assertTrue(self.ranges and all(s >= Shard.OFFSET for s, _e in self.ranges), self.ranges)
         self.assertEqual(sum(e - s + 1 for s, e in self.ranges), Shard.SIZE - Shard.OFFSET)     # 0.7 of 3.7 MB: here, 464 MiB of 13 to 16 GB
-        self.assertEqual(self.tools, ["gsq_mtp_patch.py", "qwen4-mtp-rt"])
+        self.assertEqual(self.tools, ["gsq-mtp-patch", "qwen4-mtp-rt"])
         self.assertEqual((rt / "dense.bin").read_bytes(), hashlib.sha256(Shard.NEW_TAIL).digest())
         self.assertEqual(DS.state(rt, GSQ), "current")
         self.assertEqual(shard.stat().st_mtime_ns, before, "the file keeps its time: the trunk view and the pack are not taken for out of date")
@@ -238,10 +240,10 @@ class GsqDrafter(unittest.TestCase):
 
     def test_without_a_connection_the_old_file_and_runtime_stay_and_nothing_is_lost(self):
         shard, rt, trunk, cfg = self.setup_old_install()
-        self.net_ok = False
+        self.url = "http://127.0.0.1:%d/m.gguf" % free_port()                      # no connection
         self.tools = []
         a, b, c = quiet()
-        with a, b, c, mock.patch.object(setup, "run", self.fake_cmd), mock.patch.object(setup, "qwen4_gguf_urls", lambda role, build=None: ["https://huggingface.co/x/m.gguf"]):
+        with a, b, c, mock.patch.object(setup, "run", self.fake_cmd), mock.patch.object(setup, "qwen4_gguf_urls", self.urls):
             self.assertEqual(setup.refresh_stale_drafter(cfg), 0)
         self.assertEqual(shard.read_bytes(), Shard.OLD)
         self.assertNotIn("qwen4-mtp-rt", self.tools, "no rebuild from the old file")
@@ -254,10 +256,10 @@ class GsqDrafter(unittest.TestCase):
         shard, rt, trunk, cfg = self.setup_old_install()
         self.tools = []
         a, b, c = quiet()
-        with a, b, c, mock.patch.object(setup, "run", self.fake_cmd), mock.patch.object(setup, "qwen4_gguf_urls", lambda role, build=None: ["https://huggingface.co/x/m.gguf"]):
+        with a, b, c, mock.patch.object(setup, "run", self.fake_cmd), mock.patch.object(setup, "qwen4_gguf_urls", self.urls):
             self.assertEqual(setup.qwen4_gguf_upgrade_shard1(None, shard, GSQ), "new")
             self.assertEqual(setup.qwen4_gguf_upgrade_shard1(None, shard, GSQ), "new")           # the finish mark says so: the tool does not run again
-            self.assertEqual(self.tools, ["gsq_mtp_patch.py"])
+            self.assertEqual(self.tools, ["gsq-mtp-patch"])
             self.assertEqual(setup.qwen4_gguf_upgrade_shard1(None, shard, GSQ, own=True), "skip")        # the person's own file is never changed
             self.assertEqual(setup.qwen4_gguf_upgrade_shard1(None, shard, UD), "skip")                   # an Unsloth build has no such stretch
             self.assertEqual(setup.qwen4_gguf_upgrade_shard1(None, self.folder / "nothing.gguf", GSQ), "skip")
@@ -357,7 +359,6 @@ class EngineSeesNothingNew(unittest.TestCase):
         # the engine reads the same folder (dense.bin, experts.bin, draft_vocab.bin) made by the same tools; --mtp / --spec flags are the ones of 0.1.76
         a = F.gguf_engine_args("/t/trunk", "/t/s2", mtp_rt="/t/rt", backend="cuda")
         self.assertEqual(a[a.index("--mtp"):a.index("--mtp") + 6], ["--mtp", "/t/rt", "--spec", "3", "--spec-min-p", "0.5"])
-        self.assertEqual(F.GGUF_MTP_FETCH, "tools/mtp_fetch.py")
         self.assertEqual((F.GGUF_MTP_RT, F.GGUF_MTP_RT_FILE), ("mtp-rt", "mtp-rt-blk40"))
 
 

@@ -217,7 +217,7 @@ class AutoFetchesTheDraftLayer(Base):
         self.assertNotIn("dflash2", kinds)
 
     def test_the_size_in_the_plan_is_the_size_setup_fetches(self):
-        """tools/mtp_fetch.py reads the same 31 pinned tensors of the checkpoint for every set (5.214 GB) and packs them into the 0.9 GB layer the engine loads; the plan, the
+        """bin/strata-prepare mtp-fetch reads the same 31 pinned tensors of the checkpoint for every set (5.214 GB) and packs them into the 0.9 GB layer the engine loads; the plan, the
         plan line, `strata drafting plan` and setup's own disk check all use that one number."""
         from strata_control.discovery import MTP_FETCH_GB
         r = self.runner(cards(2), gpus=[0, 1])

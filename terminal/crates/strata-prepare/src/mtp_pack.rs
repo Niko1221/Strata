@@ -67,7 +67,7 @@ impl Format {
     }
 }
 
-/// A tensor of the fetched draft layer, as `tools/mtp_fetch.py` lists it.
+/// A tensor of the fetched draft layer, as `mtp-fetch` lists it.
 #[derive(Deserialize)]
 struct Entry {
     name: String,

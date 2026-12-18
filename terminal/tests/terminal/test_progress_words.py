@@ -89,7 +89,7 @@ class StepWords(unittest.TestCase):
 
     def test_step_six_the_draft_layer_download_then_its_preparation(self):
         fetch = ["  [ok] model prepared: y", "  The MTP draft layer (speculative decoding, ~2x faster output) comes from the original Qwen checkpoint:",
-                 "  only its ~5 GB of MTP tensors are downloaded.", "  > python tools/mtp_fetch.py fetch --out z",
+                 "  only its ~5 GB of MTP tensors are downloaded.", "  > /x/bin/strata-prepare mtp-fetch fetch --out z",
                  "  MTP draft layer:   1.65 / 5.21 GB (31%)"]
         p, label, phase = prog(HEAD + STEP5 + STEP6 + fetch)
         self.assertEqual(phase, "draft_download")

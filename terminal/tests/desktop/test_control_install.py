@@ -54,7 +54,7 @@ class ControlModeTests(unittest.TestCase):
 
     def test_only_this_python_running_a_bundled_tool_may_run(self):
         S = self.S
-        tool = ROOT / "tools" / "mtp_fetch.py"
+        tool = ROOT / "tools" / "nvfp4_local_pack.py"
         for refused in (
             [sys.executable, "-m", "pip", "install", "numpy"],
             ["pip", "install", "numpy"],
@@ -173,16 +173,16 @@ class ControlModeTests(unittest.TestCase):
         finally:
             sys.path.pop(0)
         tools = stage.local_imports(ROOT, stage.INSTALLER_TOOLS)
-        for need in ("strata_mcp", "gguf_reader", "mtp_fetch", "strata_tokenizer", "draft_vocab", "calibrate"):
+        for need in ("strata_mcp", "gguf_reader", "strata_tokenizer", "draft_vocab", "calibrate"):
             self.assertIn(need, tools)
         out = Path(self.tmp.name) / "control"
         out.mkdir()
         record = stage.add_installer(out)
         for name in ("setup.py", "tools/strata_mcp.py", "data/draft_vocab.bin"):
             self.assertTrue((out / name).is_file(), name)
-        self.assertIn("tools/mtp_fetch.py", record["files"])
+        self.assertIn("tools/strata_tokenizer.py", record["files"])
         # every module setup.py's preparation steps run exists in the bundle
-        for tool in ("strata_tokenizer", "mtp_fetch"):
+        for tool in ("strata_tokenizer", "nvfp4_local_pack"):
             self.assertTrue((out / "tools" / f"{tool}.py").is_file(), tool)
 
 

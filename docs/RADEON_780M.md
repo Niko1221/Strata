@@ -47,7 +47,7 @@ they run and pass with the table set), 2 environmental failures (`ple_parity` ne
 
 The model: a GSQ-RCO Q2_0 pack (`terminal/bin/strata-prepare iq-pack`, the experts read from the GGUF in place), the PLE table on
 the SSD (`--ple-io direct`), `--mmap-experts --expert-cache 24576`, `--prefill auto`, MTP from
-`terminal/tools/mtp_fetch.py` + `strata-prepare mtp-pack` + `mtp-rt`. GTT must be raised for this model (`ttm.pages_limit`; setup
+`terminal/bin/strata-prepare mtp-fetch` + `mtp-pack` + `mtp-rt`. GTT must be raised for this model (`ttm.pages_limit`; setup
 changes no host setting).
 
 ## 3. The hipBLASLt table

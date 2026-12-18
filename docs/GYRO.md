@@ -211,7 +211,7 @@ keep it on a fast local SSD. `--load-check` must end with `0 failures`.
 ### 3. Draft head
 
 ```sh
-terminal/.venv/bin/python terminal/tools/mtp_fetch.py fetch --out mtp
+terminal/bin/strata-prepare mtp-fetch fetch --out mtp
 terminal/bin/strata-prepare mtp-pack --src mtp --experts q2_0 --out mtp/mtp-q2_0.gguf
 terminal/bin/strata-prepare mtp-rt --gguf mtp/mtp-q2_0.gguf --out mtp/rt
 cp terminal/data/draft_vocab.bin mtp/rt/draft_vocab.bin

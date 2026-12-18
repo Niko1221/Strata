@@ -1,3 +1,5 @@
+pub mod rule;
+
 use ureq::tls::TlsConfig;
 
 /// TLS through rustls and ring (pure Rust and a little C, nothing to install), trusting the system's certificate store (the

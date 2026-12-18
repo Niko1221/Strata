@@ -13,7 +13,7 @@ SOURCE = '''
 def tool_step():
     run([sys.executable, str(ROOT / "tools" / "nvfp4_local_pack.py"), "--src", "x"])
 def isolated_step():
-    run([sys.executable, "-I", "-B", str(ROOT / "tools" / "mtp_fetch.py")])
+    run([sys.executable, "-I", "-B", str(ROOT / "tools" / "strata_bench.py")])
 def module_step():
     run([sys.executable, "-m", "pip", "install", "x"])
 def pip_install():

@@ -321,7 +321,7 @@ def proc_children_map() -> dict:
 
 def proc_tree_snapshot(pid) -> list:
     """Every process below `pid` as [(pid, identity)], taken NOW: once a middle process of the tree ends, taskkill /T can no longer reach
-    what it started (#3257: a cancelled install left tools/mtp_fetch.py writing).  Windows only; [] elsewhere (a process group does that)."""
+    what it started (#3257: a cancelled install left the draft layer's download writing).  Windows only; [] elsewhere (a process group does that)."""
     kids = proc_children_map()
     out, seen, todo = [], {int(pid)}, [int(pid)]
     while todo:
@@ -2658,7 +2658,7 @@ def files_progress(prog: dict, job: dict, files: list) -> dict:
 
 
 def draft_progress(prog: dict, job: dict, dl: dict) -> dict:
-    """Setup step 6 downloads the ~5 GB of MTP tensors (tools/mtp_fetch.py prints `MTP draft layer: 1.2 / 5.0 GB (24%)`).  The figure
+    """Setup step 6 downloads the ~5 GB of MTP tensors (bin/strata-prepare mtp-fetch prints `MTP draft layer: 1.2 / 5.0 GB (24%)`).  The figure
     the app shows is the whole job's: the model files (done by now) plus this part, so the bar does not fall back to 0 (#3257)."""
     done_gb, total_gb = float(dl.get("done_gb") or 0), float(dl.get("total_gb") or 0)
     parts = []

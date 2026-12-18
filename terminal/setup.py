@@ -178,7 +178,7 @@ def file_pin(url: str):
 # ModelScope (www.modelscope.cn) hosts every repository above under the same name, with the same file paths and
 # sizes, and is reachable from mainland China where huggingface.co often is not.  It serves a repository's current
 # files (no pinned revision), so a file from it is checked against the SHA-256 ModelScope publishes for it, and the
-# MTP tensors against the pinned checkpoint's own hashes (tools/mtp_fetch.py).
+# MTP tensors against the pinned checkpoint's own hashes (bin/strata-prepare mtp-fetch).
 # --source / STRATA_SOURCE: huggingface (what auto means), or modelscope: only when asked for (a different host
 # serving current files, not our pinned revision: setup never switches to it by itself, it recommends it, #908).
 MS_DEFAULT = "https://www.modelscope.cn"
@@ -1236,7 +1236,7 @@ def run(cmd, cwd=None, env=None, check=True, quiet=False):
     else:                                                   # unset, or "1" inherited from the desktop app's own hand-off:
         env["STRATA_EXIT_WITH_PARENT"] = str(os.getpid())   # our id, not "1".  .venv\Scripts\python.exe on Windows is a launcher
         # that spawns the interpreter as its child, so a tool watching its parent id would watch a stub that lives exactly as
-        # long as the download does, and a cancel would stop nothing (tools/mtp_fetch.py exit_with_parent, #3257).
+        # long as the download does, and a cancel would stop nothing (bin/strata-prepare follows it, #3257).
     r = subprocess.run([str(c) for c in cmd], cwd=cwd, env=env,
                        stdout=subprocess.PIPE if quiet else None, stderr=subprocess.STDOUT if quiet else None,
                        text=True, errors="replace")
@@ -1248,9 +1248,9 @@ def run(cmd, cwd=None, env=None, check=True, quiet=False):
 
 
 def fetch_mtp(mtp: Path, env: dict, tries: int = 3):
-    """The ~5 GB of MTP tensors (tools/mtp_fetch.py).  A timeout or a dropped connection stops one run, not the install (#3214 #3193):
+    """The ~5 GB of MTP tensors (bin/strata-prepare mtp-fetch).  A timeout or a dropped connection stops one run, not the install (#3214 #3193):
     it is run again, and each run continues where the last one stopped.  The progress lines it prints are what the app shows."""
-    cmd = [sys.executable, str(ROOT / "tools" / "mtp_fetch.py"), "fetch", "--out", str(mtp)]
+    cmd = prepare_command("mtp-fetch", "fetch", "--out", str(mtp))
     env = {**env, "STRATA_SOURCE": model_source()}
     def on_disk() -> int:
         try:
@@ -1263,11 +1263,11 @@ def fetch_mtp(mtp: Path, env: dict, tries: int = 3):
         rc = 0 if r is None else r.returncode              # (a test double answers None)
         if rc == 0:
             return True
-        if rc == 5:                                        # tools/mtp_fetch.py OFFLINE: its [X] lines above say so; the model is set up and starts without the layer,
+        if rc == 5:                                        # mtp-fetch OFFLINE: its [X] lines above say so; the model is set up and starts without the layer,
             return False                                   # and the next launch with a connection fetches it (offline users: never a stop)
-        if rc == 6:                                        # tools/mtp_fetch.py SLOW: too slow or stalled for good (it said why, #7918); the layer is optional, the model
+        if rc == 6:                                        # mtp-fetch SLOW: too slow or stalled for good (it said why, #7918); the layer is optional, the model
             return False                                   # starts without it, and the next launch / `--mtp on` fetches what is missing (what came is kept)
-        if rc == 4:                                       # tools/mtp_fetch.py NO_ANSWER: its [X] lines above name the host and the next step
+        if rc == 4:                                       # mtp-fetch NO_ANSWER: its [X] lines above name the host and the next step
             say("\nSetup stopped. Fix the item above and run it again - everything already done is kept and skipped.")
             sys.exit(1)
         if r is not None and on_disk() <= before:          # the network rule: run again only when the last run moved bytes
@@ -8510,12 +8510,12 @@ def desktop_reserve_note() -> list[str]:
 
 
 def mtp_corrupt(mtp: Path, env=None) -> bool:
-    """#327: True when the MTP tensors an install fetched are not the pinned checkpoint's (tools/mtp_fetch.py verify,
+    """#327: True when the MTP tensors an install fetched are not the pinned checkpoint's (bin/strata-prepare mtp-fetch verify,
     which hashes only files that changed since they last checked out).  A mirror that ignored range requests left the
     shards' starts there instead, and the draft layer built from them accepted nothing - with no error anywhere."""
     if not (mtp / "tensors").is_dir():
         return False
-    r = subprocess.run([sys.executable, str(ROOT / "tools" / "mtp_fetch.py"), "verify", "--out", str(mtp)], env=env,
+    r = subprocess.run(prepare_command("mtp-fetch", "verify", "--out", str(mtp)), env=env,
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
     return r.returncode == 3
 
@@ -10830,7 +10830,8 @@ def qwen4_gguf_tool(what: str, build: str | None = None, *args) -> list[str]:
 def prepare_command(command: str, *args) -> list[str]:
     """The argv of a command of bin/strata-prepare (terminal/crates/strata-prepare): `iq-pack` writes a model's native pack, `tokenizer` its
     tokenizer/ folder (both what the engine reads beside the GGUF), `pack-index` the index of a canonical pack, `mtp-pack` the draft layer's GGUF
-    from its fetched tensors, `mtp-rt` and `qwen4-mtp-rt` the draft layer's runtime."""
+    from its fetched tensors (`mtp-fetch` fetches them by range requests), `mtp-rt` and `qwen4-mtp-rt` the draft layer's runtime, `gsq-mtp-patch`
+    a GSQ-RCO file's new draft layer."""
     return [str(native_helpers.program("prepare")), command, *args]
 
 
@@ -10875,7 +10876,7 @@ def qwen4_gguf_prepare(folder: Path, shard1: Path, pack: Path, build: str | None
 
 def qwen4_mtp_repo() -> str:
     """Where the Qwen4 draft layer's tensors are read from, like every other download: --source modelscope reads ModelScope's copy of the repository
-    (its current files, every tensor still checked against the pinned SHA-256 in tools/mtp_fetch.py), HF_ENDPOINT a Hugging Face mirror, else
+    (its current files, every tensor still checked against the pinned SHA-256 in strata-prepare mtp-fetch), HF_ENDPOINT a Hugging Face mirror, else
     huggingface.co at the pinned revision (#7909: it named huggingface.co whatever the person chose)."""
     return qwen4_mtp_repos(probe=False)[0]
 
@@ -10886,7 +10887,7 @@ MTP_PROBE_SHARD = ("model-00031-of-00033.safetensors", 3_840_087_952)       # on
 def qwen4_mtp_repos(probe: bool = True) -> list:
     """The sources of the Qwen4 draft layer's tensors in the order to try.  --source modelscope / the setting: ModelScope, then Hugging Face; huggingface (or
     an HF_ENDPOINT mirror chosen on purpose): that one only; Automatic: the faster of the two by a short measurement (qwen4_pick_source, the one the GGUF
-    files already made in this run), the other after it.  Every tensor is checked against the pinned SHA-256 whichever one served it (tools/mtp_fetch.py)."""
+    files already made in this run), the other after it.  Every tensor is checked against the pinned SHA-256 whichever one served it (strata-prepare mtp-fetch)."""
     hf = f"{hf_endpoint()}/{qwen4_family.MTP_REPO}/resolve/{qwen4_family.HF_REVISION}/"
     ms = f"{ms_endpoint()}/models/{qwen4_family.MTP_REPO}/resolve/master/"
     choice, _where = source_setting()
@@ -10900,10 +10901,10 @@ def qwen4_mtp_repos(probe: bool = True) -> list:
 
 
 def qwen4_gguf_mtp_rt(folder: Path, build: str | None = None) -> Path | None:
-    """The drafter of the UD-Q4_K_XL build, built at install the BF16 way (#7779): tools/mtp_fetch.py fetches only the `mtp.*` tensors of the PINNED Qwen revision by range requests (resumable, public Hugging Face),
+    """The drafter of the UD-Q4_K_XL build, built at install the BF16 way (#7779): bin/strata-prepare mtp-fetch fetches only the `mtp.*` tensors of the PINNED Qwen revision by range requests (resumable, public Hugging Face),
     bin/strata-prepare mtp-pack packs them with q8_0 experts and mtp-rt makes the runtime folder <folder>/mtp-rt (923 MiB).  An existing runtime is reused when it was built from the pinned revision's weights (strata_control/drafter_source.py:
-    Qwen replaced the draft layer on 2026-12-07; a runtime of the earlier weights is made again ONCE, into mtp-rt.new, and put in place only when whole, so a rebuild that fails leaves the old, working one).  Any step that fails or whose
-    tool this Strata does not have gives one warning and None (a first build) or the old runtime (a rebuild): MTP is off or old for this build, the install goes on (MTP is optional and never stops it)."""
+    Qwen replaced the draft layer on 2026-12-07; a runtime of the earlier weights is made again ONCE, into mtp-rt.new, and put in place only when whole, so a rebuild that fails leaves the old, working one).  Any step that fails
+    gives one warning and None (a first build) or the old runtime (a rebuild): MTP is off or old for this build, the install goes on (MTP is optional and never stops it)."""
     build = build or qwen4_family.GGUF_BUILD
     rt = folder / qwen4_family.GGUF_MTP_RT
     drafter_source.recover(rt)
@@ -10912,10 +10913,6 @@ def qwen4_gguf_mtp_rt(folder: Path, build: str | None = None) -> Path | None:
     if have in ("current", "own"):
         return rt
     older = have == "old"
-    fetch = ROOT / qwen4_family.GGUF_MTP_FETCH
-    if not fetch.is_file():
-        warn(f"the tool that prepares the draft layer ({qwen4_family.GGUF_MTP_FETCH}) is not in this Strata yet: " + ("the earlier draft layer is used" if older else "MTP is off for this build"))
-        return rt if older else None
     work = folder / qwen4_family.GGUF_MTP_WORKDIR
     packed = work / qwen4_family.GGUF_MTP_PACKED
     out = rt.with_name(rt.name + ".new") if older else rt                      # a rebuild is made beside the working runtime and swapped in
@@ -10937,32 +10934,28 @@ def qwen4_gguf_mtp_rt(folder: Path, build: str | None = None) -> Path | None:
         warn(said or f"MTP is off for this build ({why})")
         return None
     repos = qwen4_mtp_repos()
-    steps = (("fetching the draft layer's tensors", [sys.executable, str(fetch), "fetch", "--out", str(work), "--repo", repos[0]]),
-             ("packing the draft layer", prepare_command("mtp-pack", "--src", str(work), "--experts", "q8_0", "--out", str(packed))),
-             ("making the draft layer's runtime", prepare_command("mtp-rt", "--gguf", str(packed), "--out", str(out))))
     try:
         work.mkdir(parents=True, exist_ok=True)
-        for what, cmd in steps:
-            if cmd[2] != "fetch":
-                say(f"  {what} ...")
-                run(cmd)
+        # the one network step: its own exit codes (strata-prepare mtp-fetch SLOW 6 / OFFLINE 5 / NO_ANSWER 4).  A source that is too slow or fails hands over to
+        # the next one (the tensors are checked against the same pinned SHA-256 either way); offline ends it.
+        for j, repo in enumerate(repos):
+            say(f"  fetching the draft layer's tensors from {repo.split('/')[2]} ...")
+            r = run(prepare_command("mtp-fetch", "fetch", "--out", str(work), "--repo", repo), check=False)
+            code = 0 if r is None else r.returncode
+            if code == 0:
+                break
+            if code == 5:                                                         # offline: it said so
+                return gave_up("no connection")
+            if j + 1 < len(repos):
+                warn(f"{repo.split('/')[2]} did not deliver the draft layer's tensors (exit {code}); trying {repos[j + 1].split('/')[2]}")
                 continue
-            # the one network step: its own exit codes (tools/mtp_fetch.py SLOW / OFFLINE / NO_ANSWER).  A source that is too slow or fails hands over to the
-            # next one (the tensors are checked against the same pinned SHA-256 either way); offline ends it.
-            for j, repo in enumerate(repos):
-                say(f"  {what} from {repo.split('/')[2]} ...")
-                r = run([sys.executable, str(fetch), "fetch", "--out", str(work), "--repo", repo], check=False)     # spelled out: the app's run() allow-list (and the app gate's scan) reads argv[1] as the bundled tool
-                code = 0 if r is None else r.returncode
-                if code == 0:
-                    break
-                if code == 5:                                                     # offline: it said so
-                    return gave_up("no connection")
-                if j + 1 < len(repos):
-                    warn(f"{repo.split('/')[2]} did not deliver the draft layer's tensors (exit {code}); trying {repos[j + 1].split('/')[2]}")
-                    continue
-                if code == 6:                                                     # too slow / stalled for good: it said why (and kept what came)
-                    return gave_up("its tensors were too slow to download; run setup again later to get them")
-                fail(f"command failed (exit {code}): mtp_fetch.py")
+            if code == 6:                                                         # too slow / stalled for good: it said why (and kept what came)
+                return gave_up("its tensors were too slow to download; run setup again later to get them")
+            fail(f"command failed (exit {code}): strata-prepare mtp-fetch")
+        for what, cmd in (("packing the draft layer", prepare_command("mtp-pack", "--src", str(work), "--experts", "q8_0", "--out", str(packed))),
+                          ("making the draft layer's runtime", prepare_command("mtp-rt", "--gguf", str(packed), "--out", str(out)))):
+            say(f"  {what} ...")
+            run(cmd)
     except (SystemExit, subprocess.SubprocessError, OSError, acquisition.AcquisitionRefused) as e:      # the optional drafter never stops an install (the app only runs its bundled tools: a refusal is MTP off too)
         return gave_up(str(e), f"the draft layer could not be prepared ({e}): MTP is off for this build")
     if not (out / "dense.bin").is_file():
@@ -10999,7 +10992,7 @@ def qwen4_drafter_room(folder: Path, need_bytes: float, already_bytes: float = 0
 
 def qwen4_gguf_upgrade_shard1(a, dst: Path, build: str | None, own: bool = False, rt: Path | None = None) -> str:
     """A GSQ-RCO model file (shard 1) downloaded before 2026-12-07 holds ISTA-DASLab's earlier draft layer (its last 464 MiB): only that stretch changed, so it is fetched alone and written into the file
-    (tools/gsq_mtp_patch.py: the whole new file is checked by its pinned SHA-256 before and after).  Not a 13-16 GB download.  Returns "new" (it was, or is now, the new file; its finish mark says so),
+    (bin/strata-prepare gsq-mtp-patch: the whole new file is checked by its pinned SHA-256 before and after).  Not a 13-16 GB download.  Returns "new" (it was, or is now, the new file; its finish mark says so),
     "old" (still the earlier file, which is verified and used: no connection, a stop, a file in use; the next run tries again) or "skip" (nothing to do here: not a GSQ-RCO build, the person's own file, a file that is not the
     pinned size or not that file at all: the ordinary checks decide)."""
     row = qwen4_family.GGUF_QUANTS.get(build or "") or {}
@@ -11010,11 +11003,10 @@ def qwen4_gguf_upgrade_shard1(a, dst: Path, build: str | None, own: bool = False
     kept = mark_text(dst)
     if kept is not None and f"sha256 {sha}" in kept:
         return "new"
-    tool = ROOT / "tools" / "gsq_mtp_patch.py"
-    if Path(dst).stat().st_size != size or Path(dst).with_name(Path(dst).name + ".part").exists() or not tool.is_file():
+    if Path(dst).stat().st_size != size or Path(dst).with_name(Path(dst).name + ".part").exists():
         return "skip"
     before = Path(dst).stat()
-    argv = [sys.executable, str(tool), "--file", str(dst), "--offset", str(patch["offset"]), "--size", str(size), "--sha256", sha]
+    argv = prepare_command("gsq-mtp-patch", "--file", str(dst), "--offset", str(patch["offset"]), "--size", str(size), "--sha256", sha)
     for url in qwen4_gguf_urls("shard1", build):
         argv += ["--url", url]
     if rt is not None and drafter_source.in_use(rt):                              # never under a running engine: the switch waits for the next start

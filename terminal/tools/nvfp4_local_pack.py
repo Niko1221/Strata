@@ -408,7 +408,7 @@ def f32_to_bf16_bits(x: np.ndarray) -> np.ndarray:
 
 
 def cmd_mtp(a) -> int:
-    """The MTP head in tools/mtp_fetch.py's folder form (raw BF16 files + mtp-manifest.json), so bin/strata-prepare mtp-pack and
+    """The MTP head in the folder form of strata-prepare mtp-fetch (raw BF16 files + mtp-manifest.json), so bin/strata-prepare mtp-pack and
     mtp-rt take it as they take Qwen's own: the 31 tensors, experts fused as gate_up_proj / down_proj."""
     import hashlib
     ck = Checkpoint(a.model, partial_ok=True)

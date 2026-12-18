@@ -74,9 +74,9 @@ class ByPathToolsAreBundled(unittest.TestCase):
     def test_the_scan_finds_the_by_path_tools(self):
         # (a scan that finds nothing would make the next test pass for the wrong reason)
         refs = referenced_tools()
-        for name in ("tools/mtp_fetch.py",):
+        for name in ("tools/nvfp4_local_pack.py",):
             self.assertIn(name, refs)
-        self.assertGreaterEqual(len(refs), 6)
+        self.assertGreaterEqual(len(refs), 5)
 
     def test_every_file_run_by_path_is_in_the_bundle(self):
         missing = {p: sorted(by) for p, by in referenced_tools().items() if p not in NOT_BUNDLED and not (self.root / p).is_file()}

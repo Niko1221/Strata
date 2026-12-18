@@ -26,7 +26,7 @@ H, FF, NE = 128, 64, 4
 
 
 def fake_fetch(d: Path) -> None:
-    """What tools/mtp_fetch.py fetch writes: one raw BF16 file per tensor and mtp-manifest.json."""
+    """What strata-prepare mtp-fetch fetch writes: one raw BF16 file per tensor and mtp-manifest.json."""
     rng = np.random.default_rng(7)
     tensors = {
         "mtp.layers.0.mlp.experts.gate_up_proj": [NE, 2 * FF, H],

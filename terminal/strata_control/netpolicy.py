@@ -27,8 +27,9 @@ the screen. The rule here:
 6. When the connection phase has not ended after ``WAIT_LINE_AFTER_S``, a line names the host (``WaitLine``), again every
    ``WAIT_LINE_EVERY_S``.
 
-The words people read are in ``WORDS`` (one place, so a wording change is one edit). Proxy settings (HTTPS_PROXY, the system's) work
-as with ``urllib.request.urlopen``: only the connection class differs.
+The words people read are in ``WORDS``, read from data/net_words.json (one place, so a wording change is one edit; the Rust programs
+that reach the network read the same file). Proxy settings (HTTPS_PROXY, the system's) work as with ``urllib.request.urlopen``: only the
+connection class differs.
 """
 
 from __future__ import annotations
@@ -61,22 +62,8 @@ REFUSED_NOTE_S = 6 * 3600.0     # rule 4b: a refused host is not asked again by 
 REFUSED_NOTE_NAME = "refused-hosts.json"
 RETRY_HTTP = (408, 429, 500, 502, 503, 504)
 
-# The words. {host} is a host name, {seconds} a whole number, {what} what was being fetched ("the picture reader").
-WORDS = {
-    "waiting": "Waiting for {host} to answer ({seconds} s so far)",
-    "no_answer": "{host} did not answer within {seconds} seconds, so {what} could not be downloaded.",
-    "offline": "This computer could not connect to {host} (it looks offline), so {what} could not be downloaded.",
-    "again": "{host} did not answer a moment ago either, so {what} could not be downloaded.",
-    "next": ("Check that this computer can open https://{host}, then run the same command again: what is already downloaded is kept. "
-             "Models that are already on this computer still start without the internet."),
-    "stalled": "No data arrived for {minutes} minutes, so the download of {what} stopped at {percent}%.",
-    "stalled_next": "Run the same command again: it continues where it stopped.",
-    "update_no_answer": ("{host} did not answer within {seconds} seconds, so the update check could not run. Check that this computer can open "
-                         "https://{host}, then try again. Strata keeps working with what is installed."),
-    # (W7's two companions, owner 11-10)
-    "update_offline": "this computer could not connect to {host} (it looks offline), so the update check could not run. Strata keeps working with what is installed.",
-    "update_again": "{host} did not answer a moment ago, so the update check was not tried again. Strata keeps working with what is installed.",
-}
+# The words (data/net_words.json). {host} is a host name, {seconds} a whole number, {what} what was being fetched ("the picture reader").
+WORDS = json.loads((Path(__file__).resolve().parents[1] / "data" / "net_words.json").read_text(encoding="utf-8"))
 
 #: the waiting line as setup prints it ("  Waiting for github.com to answer (15 s so far) ..."), for the progress readers
 WAITING_RE = re.compile(r"^\s*Waiting for (?P<host>\S+) to answer \((?P<seconds>\d+) s so far\)")

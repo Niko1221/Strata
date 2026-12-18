@@ -1334,6 +1334,10 @@ version = "0.1.0"
 dependencies = [
  "rustls",
  "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "strata-helper",
+ "tempfile",
  "ureq",
 ]
 
@@ -1352,8 +1356,10 @@ dependencies = [
  "sha2",
  "strata-gguf",
  "strata-helper",
+ "strata-net",
  "sysinfo",
  "tempfile",
+ "ureq",
 ]
 
 [[package]]

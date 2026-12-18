@@ -162,7 +162,7 @@ def check(folder: Path) -> int:
         return done.returncode
     # the installer: its catalog, a GPU probe and its imports work on the bundled Python alone (nothing is installed or fetched)
     probe = ("import sys; sys.path.insert(0, %r); import importlib.util as u; s = u.spec_from_file_location('s', %r); m = u.module_from_spec(s); "
-             "s.loader.exec_module(m); import mtp_fetch; "
+             "s.loader.exec_module(m); "
              "print('installer ok: %%d models, %%d families' %% (len(m.MODELS), len(m.FAMILIES)))") % (str(folder / "tools"), str(folder / "setup.py"))
     env["STRATA_CONTROL_INSTALL"] = "1"
     again = subprocess.run([str(python), "-c", probe], capture_output=True, text=True, env=env, cwd=str(folder), timeout=120)

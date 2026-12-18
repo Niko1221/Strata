@@ -259,11 +259,12 @@ def _tools_in_a_control_folder(S, guard: Guard) -> None:
     with tempfile.TemporaryDirectory(prefix="gate-ctl-") as tmp:
         root = Path(tmp) / "Control"
         (root / "tools").mkdir(parents=True)
-        (root / "tools" / "mtp_fetch.py").write_text("# stand-in", encoding="utf-8")
+        (root / "tools" / "nvfp4_local_pack.py").write_text("# stand-in", encoding="utf-8")
         with mock.patch.object(S, "ROOT", root):
-            guard.check([sys.executable, str(root / "tools" / "mtp_fetch.py"), "--check"], "recorder", " (a Control-shaped folder)")
-            for command in ("iq-pack", "tokenizer", "qwen4-trunk", "pack-index", "mtp-pack", "mtp-rt", "qwen4-mtp-rt", "qwen4-strata-gguf", "qwen4-pack-fix",
-                            "qwen4-mtp-strata-gguf", "qwen4-mtp-strata-rt", "qwen4-vision-gguf", "metal-repack", "stream-experts", "strata-pack"):
+            guard.check([sys.executable, str(root / "tools" / "nvfp4_local_pack.py"), "--check"], "recorder", " (a Control-shaped folder)")
+            for command in ("iq-pack", "tokenizer", "qwen4-trunk", "pack-index", "mtp-fetch", "mtp-pack", "mtp-rt", "qwen4-mtp-rt", "qwen4-strata-gguf",
+                            "qwen4-pack-fix", "qwen4-mtp-strata-gguf", "qwen4-mtp-strata-rt", "qwen4-vision-gguf", "metal-repack", "stream-experts", "strata-pack",
+                            "gsq-mtp-patch"):
                 guard.check([str(S.native_helpers.program("prepare")), command, "--help"], "recorder", " (bin/strata-prepare)")
 
 

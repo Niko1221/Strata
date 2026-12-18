@@ -28,7 +28,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-# What setup still has to fetch for an installed model whose helper files are gone (setup.py: tools/mtp_fetch.py reads the 31 MTP tensors of
+# What setup still has to fetch for an installed model whose helper files are gone (setup.py: bin/strata-prepare mtp-fetch reads the 31 MTP tensors of
 # the pinned checkpoint, 5.214 GB, and packs them into a 0.9 GB draft layer; the picture reader is one 0.9 GB file).
 MTP_FETCH_GB = 5.2
 MMPROJ_GB = 0.9

@@ -55,18 +55,6 @@ class FetchMtp(unittest.TestCase):
         result, calls = self.run_with([5])
         self.assertEqual((result, len(calls)), ("ok", 1))
 
-    def test_the_fetch_says_offline_with_its_own_exit_code(self):
-        import mtp_fetch
-        from strata_control import netpolicy
-        for kind, code in (("offline", mtp_fetch.OFFLINE), ("no_answer", mtp_fetch.NO_ANSWER)):
-            with self.subTest(kind=kind), mock.patch.object(sys, "argv", ["mtp_fetch.py", "inventory", "--out", "x"]), \
-                    mock.patch.object(mtp_fetch, "exit_with_parent", lambda: None), \
-                    mock.patch.object(mtp_fetch, "resolve_repo", mock.Mock(side_effect=netpolicy.NetFailure("huggingface.co", kind))), \
-                    mock.patch("sys.stderr", new=__import__("io").StringIO()):
-                with self.assertRaises(SystemExit) as got:
-                    mtp_fetch.main()
-                self.assertEqual(got.exception.code, code)
-
     def test_a_stopped_download_is_run_again_and_continues(self):
         result, calls = self.run_with([1, 1, 0])
         self.assertEqual((result, len(calls)), ("ok", 3))
@@ -97,7 +85,7 @@ class RunEndsWithSetup(unittest.TestCase):
             setup.run([sys.executable, "x.py"])
             self.assertEqual(seen["env"]["STRATA_EXIT_WITH_PARENT"], str(os.getpid()),
                              "setup names the id a tool should follow: its own, not 1, because a venv launcher on Windows "
-                             "would be watched in its place (tools/mtp_fetch.py exit_with_parent)")
+                             "would be watched in its place (bin/strata-prepare follows that id)")
             self.assertIn("PATH", seen["env"] if os.name != "nt" else {k.upper(): v for k, v in seen["env"].items()})
             setup.run([sys.executable, "x.py"], env={"B": "2", "STRATA_EXIT_WITH_PARENT": "0"})
             self.assertEqual(seen["env"]["STRATA_EXIT_WITH_PARENT"], "0", "a value the caller set is kept")

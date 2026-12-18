@@ -1,0 +1,12 @@
+{
+  "waiting": "Waiting for {host} to answer ({seconds} s so far)",
+  "no_answer": "{host} did not answer within {seconds} seconds, so {what} could not be downloaded.",
+  "offline": "This computer could not connect to {host} (it looks offline), so {what} could not be downloaded.",
+  "again": "{host} did not answer a moment ago either, so {what} could not be downloaded.",
+  "next": "Check that this computer can open https://{host}, then run the same command again: what is already downloaded is kept. Models that are already on this computer still start without the internet.",
+  "stalled": "No data arrived for {minutes} minutes, so the download of {what} stopped at {percent}%.",
+  "stalled_next": "Run the same command again: it continues where it stopped.",
+  "update_no_answer": "{host} did not answer within {seconds} seconds, so the update check could not run. Check that this computer can open https://{host}, then try again. Strata keeps working with what is installed.",
+  "update_offline": "this computer could not connect to {host} (it looks offline), so the update check could not run. Strata keeps working with what is installed.",
+  "update_again": "{host} did not answer a moment ago, so the update check was not tried again. Strata keeps working with what is installed."
+}

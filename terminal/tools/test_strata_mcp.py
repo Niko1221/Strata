@@ -1392,7 +1392,7 @@ class DraftLayerAndCancel(unittest.TestCase):
     """#3257: the draft layer's download shows real progress, and a cancel ends the whole tree."""
 
     def test_step_6_shows_the_draft_layer_download_added_to_the_finished_model_files(self):
-        lines = ["=== Step 6: preparing the model for Strata ===", "  > python mtp_fetch.py fetch",
+        lines = ["=== Step 6: preparing the model for Strata ===", "  > /x/bin/strata-prepare mtp-fetch fetch --out z",
                  "  MTP draft layer:   2.00 / 5.00 GB (40%)"]
         with tempfile.TemporaryDirectory() as d:
             shard = Path(d) / "m-00001-of-00001.gguf"

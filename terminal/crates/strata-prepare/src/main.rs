@@ -2,8 +2,12 @@ mod canonical;
 mod dflash2;
 mod encode;
 mod files;
+mod gsq_patch;
 mod metal;
+#[cfg(test)]
+mod mirror;
 mod mtp;
+mod mtp_fetch;
 mod mtp_pack;
 mod nvfp4;
 mod pack;
@@ -76,9 +80,48 @@ enum Command {
         #[arg(long)]
         out: PathBuf,
     },
-    /// The draft layer's GGUF from its `mtp.*` tensors fetched by tools/mtp_fetch.py: the routed experts quantized, the rest kept.
+    /// The draft layer's `mtp.*` tensors from the BF16 checkpoint (Qwen/Qwen3.8-Flash-Next at its pinned revision, or `--repo`), by
+    /// range requests: the checkpoint itself is never downloaded.
+    MtpFetch {
+        /// What to do.
+        #[arg(value_enum)]
+        action: mtp_fetch::Action,
+        /// The folder of the fetched tensors.
+        #[arg(long)]
+        out: PathBuf,
+        /// Only the tensors whose name holds this.
+        #[arg(long)]
+        only: Option<String>,
+        /// Another checkpoint's resolve address to read the tensors from (a finetune that keeps them,
+        /// `https://huggingface.co/<user>/<repo>/resolve/main/`): its tensors are not checked against the pinned SHA-256.
+        #[arg(long)]
+        repo: Option<String>,
+    },
+    /// Brings a GSQ-RCO model file (shard 1) to the draft layer of December 7 by fetching only its last stretch, the whole file
+    /// checked against the new SHA-256 before anything is written and again after.
+    GsqMtpPatch {
+        /// The model file.
+        #[arg(long)]
+        file: PathBuf,
+        /// Where the draft layer's stretch starts; it runs to the end of the file.
+        #[arg(long)]
+        offset: u64,
+        /// The size of the new (and the old) file.
+        #[arg(long)]
+        size: u64,
+        /// The new file's SHA-256.
+        #[arg(long)]
+        sha256: String,
+        /// Where the new file is (the whole file's address; only the stretch is read), in the order they are tried.
+        #[arg(long, required = true)]
+        url: Vec<String>,
+        /// Ranges read at once (0: STRATA_DL_CONNECTIONS, at most 4).
+        #[arg(long, default_value_t = 0)]
+        workers: usize,
+    },
+    /// The draft layer's GGUF from its `mtp.*` tensors fetched by `mtp-fetch`: the routed experts quantized, the rest kept.
     MtpPack {
-        /// The folder tools/mtp_fetch.py fetched into.
+        /// The folder `mtp-fetch` fetched into.
         #[arg(long)]
         src: PathBuf,
         /// The format of the routed experts.
@@ -355,6 +398,22 @@ fn main() -> ExitCode {
             out,
             check_experts,
         } => mtp_pack::pack(&src, experts, &out, check_experts),
+        Command::MtpFetch {
+            action,
+            out,
+            only,
+            repo,
+        } => mtp_fetch::run(action, &out, only.as_deref(), repo.as_deref()),
+        Command::GsqMtpPatch {
+            file,
+            offset,
+            size,
+            sha256,
+            url,
+            workers,
+        } => Ok(gsq_patch::patch(
+            &file, offset, size, &sha256, &url, workers,
+        )),
         Command::MtpRt { gguf, out } => mtp::runtime(&gguf, &out),
         Command::PackIndex { pack, out } => pack_index::index(&pack, out),
         Command::Qwen4MtpRt {

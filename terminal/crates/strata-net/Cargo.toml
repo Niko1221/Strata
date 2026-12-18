@@ -4,7 +4,12 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "The TLS every Strata program that reaches the network uses: the system's certificate store."
+description = "What every Strata program that reaches the network shares: TLS with the system's certificate store, and the network rule (bounded waits, one retry, plain words when a host cannot be reached)."
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+strata-helper = { path = "../strata-helper" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
@@ -13,6 +18,9 @@ ureq = { version = "3.6", default-features = false, features = ["rustls-no-provi
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 ureq = { version = "3.6", default-features = false, features = ["native-tls-no-default"] }
+
+[dev-dependencies]
+tempfile = "3.27"
 
 [lints]
 workspace = true

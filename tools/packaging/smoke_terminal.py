@@ -22,6 +22,7 @@ anything reaching for the internet fails loudly. It then checks, through the bun
     strata-prepare dflash2-pack   bin/strata-prepare must pack a tiny DFlash2 checkpoint (the drafter's download is packed this way)
     strata-prepare metal-repack   bin/strata-prepare must repack a tiny GGUF for the Metal engine, its n-gram table left out (the Mac install of Unsloth's sets)
     strata-prepare strata-pack    bin/strata-prepare must build and verify the canonical pack of that GGUF (the Q2_0 AVX-512 route, without experts)
+    strata-prepare mtp-fetch      bin/strata-prepare must check a draft layer's tensors against their pinned SHA-256 (setup's check of an install; no network)
     strata doctor                 read-only inventory
     strata profile list           saved profiles (none in a clean profile)
     strata serve --engine mock    the server on the scripted engine: /health, /v1/models and a chat answer
@@ -324,6 +325,11 @@ def main() -> int:
         if r["rc"] == 0:
             r = run([str(prepare), "strata-pack", "verify", "--gguf", str(tiny_gguf), "--out", str(canonical_pack), "--expert-every", "0"], env, root)
         check("bin/strata-prepare builds and verifies a canonical pack", r["rc"] == 0 and "verify: 2 tensors, 8 elements, 0 bad" in r["stdout"],
+              rc=r["rc"], output=r["stdout"].strip()[-300:], stderr=r["stderr"].strip()[-300:])
+        fetched = sandbox / "tiny-mtp-fetch"
+        (fetched / "tensors").mkdir(parents=True)
+        r = run([str(prepare), "mtp-fetch", "verify", "--out", str(fetched)], env, root)
+        check("bin/strata-prepare checks a draft layer's tensors against their pins", r["rc"] == 3 and r["stderr"].count("MTP tensor missing or corrupt: mtp.") == 31,
               rc=r["rc"], output=r["stdout"].strip()[-300:], stderr=r["stderr"].strip()[-300:])
 
         r = run([*strata, "doctor"], env, root)

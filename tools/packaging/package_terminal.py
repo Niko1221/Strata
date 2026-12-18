@@ -127,6 +127,7 @@ PAYLOAD = (
     "data/gguf_fingerprints.json",     # `strata models import --plan` names a known file set from this table
     "data/ggml_types.json",            # tools/gguf_reader.py reads its ggml type table here (bin/strata-gguf has it built in)
     "data/tokenizer_split.json",       # tools/strata_tokenizer.py reads its split rules here (bin/strata-prepare has them built in)
+    "data/net_words.json",             # strata_control/netpolicy.py reads the network rule's words here (the Rust programs have them built in)
     "bench/prompts/standard-v1",       # `strata bench run` (the standard benchmark) sends these frozen requests; hashed byte for byte
 )
 
@@ -146,12 +147,12 @@ INSTALLER_FILES = ("setup.py",)
 #: calibrate: setup.py imports it after a tune (calibrate_config, and the earlier tuning that a rerun applies); it was missing from this
 #: list in 0.1.47, so every launch after a tune failed (#3613, #3467). setup_tool_imports() below also reads setup.py itself, so a tools/
 #: module it starts to import is never forgotten again; tests/terminal/test_bundle_imports.py checks the staged bundle.
-INSTALLER_TOOLS = ("strata_mcp", "mtp_fetch", "draft_vocab",
+INSTALLER_TOOLS = ("strata_mcp", "draft_vocab",
                    "strata_tokenizer", "gguf_reader", "calibrate")
 #: tools run BY PATH (`python tools/.../x.py`) by setup.py, strata_cli or strata_control: no import names them, so setup_tool_imports() cannot find
 #: them.  setup.py's by-path tools (nvfp4_local_pack, strata_bench, strata_inspect) were missing from the bundle once.
 #: tests/terminal/test_bundle_tools_paths.py reads the by-path references out of the source and fails when one is missing from the bundle.
-INSTALLER_SCRIPTS = ("nvfp4_local_pack", "strata_bench", "strata_inspect", "gsq_mtp_patch")
+INSTALLER_SCRIPTS = ("nvfp4_local_pack", "strata_bench", "strata_inspect")
 INSTALLER_DATA = "data"           # draft vocabularies, expert profiles: 2 MB
 #: gguf-py and llama.cpp's HF converter at the llama.cpp pin (third_party/strata-gguf-py, 1.8 MB, MIT): the preparation tools import them, so
 #: no llama.cpp download is needed to prepare a model (before 0.2.15 the installed Terminal fetched the 170 MB zip for this)

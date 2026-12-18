@@ -155,27 +155,6 @@ class HuggingFacePins(unittest.TestCase):
             self.assertTrue(setup.done(dst))
         self.assertEqual(seen, [("HEAD", None)])
 
-    def test_mtp_fetch_is_pinned_and_stops_when_the_revision_is_gone(self):
-        import mtp_fetch
-        self.assertRegex(mtp_fetch.REPO, SHA)
-        self.assertIn(mtp_fetch.REVISION, mtp_fetch.REPO)
-        pinned = mtp_fetch.REPO
-
-        def urlopen(req, timeout=None):
-            raise not_found(req.full_url)
-
-        try:
-            with mock.patch.object(mtp_fetch.netpolicy, "urlopen", urlopen),                     mock.patch.dict(mtp_fetch.os.environ, {"STRATA_ALLOW_UNPINNED": ""}):
-                with self.assertRaises(SystemExit) as stop:
-                    mtp_fetch.resolve_repo()
-                self.assertIn("no longer on Hugging Face", str(stop.exception))
-                self.assertEqual(mtp_fetch.REPO, pinned)
-            with mock.patch.object(mtp_fetch.netpolicy, "urlopen", urlopen),                     mock.patch.dict(mtp_fetch.os.environ, {"STRATA_ALLOW_UNPINNED": "1"}),                     contextlib.redirect_stderr(io.StringIO()) as err:
-                self.assertEqual(mtp_fetch.resolve_repo(), "https://huggingface.co/Qwen/Qwen3.8-Flash-Next/resolve/main/")
-            self.assertIn("STRATA_ALLOW_UNPINNED=1", err.getvalue())
-        finally:
-            mtp_fetch.REPO = pinned
-
     def test_hf_endpoint(self):
         # #495: HF_ENDPOINT (a mirror) serves the same pinned revision; a trailing slash and blanks are dropped
         repo = "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF"
@@ -190,19 +169,6 @@ class HuggingFacePins(unittest.TestCase):
                 self.assertEqual(setup.hf_unpinned(url + "x.gguf"), f"https://hf-mirror.com/{repo}/resolve/main/x.gguf")
             setup.os.environ["HF_ENDPOINT"] = ""
             self.assertEqual(setup.hf_endpoint(), "https://huggingface.co")
-
-    def test_mtp_fetch_honours_hf_endpoint(self):
-        import importlib
-        import mtp_fetch
-        try:
-            with mock.patch.dict(mtp_fetch.os.environ, {"HF_ENDPOINT": "https://hf-mirror.com/"}):
-                importlib.reload(mtp_fetch)
-                self.assertTrue(mtp_fetch.REPO.startswith("https://hf-mirror.com/Qwen/Qwen3.8-Flash-Next/resolve/"))
-                self.assertRegex(mtp_fetch.REPO, SHA)
-                self.assertTrue(mtp_fetch.pinned())                 # the tensors' SHA-256 checks still apply
-        finally:
-            importlib.reload(mtp_fetch)
-        self.assertTrue(mtp_fetch.REPO.startswith("https://huggingface.co/"))
 
     def test_step5_names_the_folder(self):
         # #495: where setup expects the model files, and how to give it files downloaded by hand

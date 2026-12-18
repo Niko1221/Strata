@@ -135,7 +135,7 @@ size stops it before the download starts.
 - The app installs these models by running the same setup, so it has the same checks. The app's host also keeps a short
   starter list of its own (`app/host/server/real-model-catalog.mjs`). It is for display only. The host refuses to download
   from it, because its files have no hash, and says that models come from the Models screen.
-  (`setup.py`: `REPO_PINS`, `download`, `verify_sha256`; `terminal/tools/mtp_fetch.py`; `app/host/server/image-models.mjs`.)
+  (`setup.py`: `REPO_PINS`, `download`, `verify_sha256`; `terminal/crates/strata-prepare` (`mtp-fetch`); `app/host/server/image-models.mjs`.)
 
 **Engine in the source route.** `setup.py` checks the engine zip against the SHA-256 that GitHub's API publishes for that
 release file. If GitHub cannot say (offline, rate limit), setup warns and installs anyway. `STRATA_SKIP_SHA256=1` switches the
@@ -202,7 +202,7 @@ To report a security problem, use GitHub's private reporting (the repository's *
 
 | Topic | Files |
 | --- | --- |
-| Model downloads and pins | `setup.py`, `terminal/tools/mtp_fetch.py`, `terminal/tools/image/qimage.py`, `app/host/server/models.mjs`, `image-models.mjs` |
+| Model downloads and pins | `setup.py`, `terminal/crates/strata-prepare` (`mtp-fetch`), `terminal/tools/image/qimage.py`, `app/host/server/models.mjs`, `image-models.mjs` |
 | Update feed, signatures | `terminal/strata_control/feed.py`, `signing.py`, `transfer.py`, `update_keys.json`, `terminal/strata_cli/update_cmd.py` |
 | App updater | `app/desktop/src-tauri/src/updater.rs`, `app/desktop/src-tauri/tauri.conf.json` |
 | Downloads refused while running | `terminal/strata_control/acquisition.py`, `app/host/server/acquisition.mjs` |

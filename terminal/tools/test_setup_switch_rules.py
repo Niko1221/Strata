@@ -55,7 +55,7 @@ class Rule1_NoLeftovers(unittest.TestCase):
 
             def run(cmd, **kw):
                 tool = Path(cmd[1]).name
-                if tool == "mtp_fetch.py":                                             # the fetch leaves its work files and a half-written range temp
+                if tool == "mtp-fetch":                                                # the fetch leaves its work files and a half-written range temp
                     work = Path(cmd[cmd.index("--out") + 1])
                     (work / "tensors").mkdir(parents=True, exist_ok=True)
                     (work / "tensors" / "mtp.x.weight.bin").write_bytes(b"t")
@@ -76,7 +76,7 @@ class Rule1_NoLeftovers(unittest.TestCase):
             before = sorted(p.name for p in t.folder.iterdir())
             t.tools = []
             a, b, c = D.quiet()
-            with a, b, c, mock.patch.object(setup, "run", t.fake_cmd), mock.patch.object(setup, "qwen4_gguf_urls", lambda role, build=None: ["https://huggingface.co/x/m.gguf"]), \
+            with a, b, c, mock.patch.object(setup, "run", t.fake_cmd), mock.patch.object(setup, "qwen4_gguf_urls", t.urls), \
                     mock.patch.object(DS, "in_use", lambda p: False):
                 setup.refresh_stale_drafter(cfg)
             self.assertEqual(sorted(p.name for p in t.folder.iterdir()), before)             # the same names: no .new/.old/.part/.mtp-patch and no second copy of the shard
@@ -165,7 +165,7 @@ class Rule3_FailuresKeepTheModelWorking(unittest.TestCase):
             work = folder / "mtp-bf16" / "tensors"
 
             def stopped(cmd, **kw):
-                if Path(cmd[1]).name == "mtp_fetch.py":
+                if cmd[1] == "mtp-fetch":
                     work.mkdir(parents=True, exist_ok=True)
                     (work / "a.bin").write_bytes(b"x" * 100)
                     return D.R(6)
@@ -176,7 +176,7 @@ class Rule3_FailuresKeepTheModelWorking(unittest.TestCase):
             seen = []
 
             def second(cmd, **kw):
-                if Path(cmd[1]).name == "mtp_fetch.py":
+                if cmd[1] == "mtp-fetch":
                     seen.append((work / "a.bin").is_file())                            # still there when the next fetch starts: it continues
                 return D.UnslothDrafter().fake_run([])(cmd, **kw)
 
@@ -227,14 +227,14 @@ class Rule3_FailuresKeepTheModelWorking(unittest.TestCase):
             self.assertLessEqual(DS.RETRY_AFTER_S, 1800)
 
     def test_a_hash_mismatch_of_the_gsq_file_after_the_patch_keeps_the_old_file_untouched(self):
-        # (the tool never writes unless head + fetched stretch hash to the pinned SHA-256: tools/test_gsq_mtp_patch.py test_a_server_that_sends_other_bytes_changes_nothing)
+        # (the tool never writes unless head + fetched stretch hash to the pinned SHA-256: tools/test_gsq_mtp_patch.py and the program's own tests)
         t = D.GsqDrafter("test_without_a_connection_the_old_file_and_runtime_stay_and_nothing_is_lost")
         t.setUp()
         try:
             shard, rt, trunk, cfg = t.setup_old_install()
             wrong = types.SimpleNamespace(returncode=3)                                 # the tool says: not a file it can fix
             a, b, c = D.quiet()
-            with a, b, c, mock.patch.object(setup, "run", lambda cmd, **kw: wrong), mock.patch.object(setup, "qwen4_gguf_urls", lambda role, build=None: ["https://x/m.gguf"]), \
+            with a, b, c, mock.patch.object(setup, "run", lambda cmd, **kw: wrong), mock.patch.object(setup, "qwen4_gguf_urls", t.urls), \
                     mock.patch.object(DS, "in_use", lambda p: False):
                 self.assertEqual(setup.qwen4_gguf_upgrade_shard1(None, shard, D.GSQ, rt=rt), "skip")
             self.assertEqual(shard.read_bytes(), D.Shard.OLD)
@@ -269,7 +269,7 @@ class Rule4_ItIsVisible(unittest.TestCase):
             shard, rt, trunk, cfg = g.setup_old_install()
             said = []
             g.tools = []
-            with mock.patch.object(setup, "run", g.fake_cmd), mock.patch.object(setup, "qwen4_gguf_urls", lambda role, build=None: ["https://x/m.gguf"]), \
+            with mock.patch.object(setup, "run", g.fake_cmd), mock.patch.object(setup, "qwen4_gguf_urls", g.urls), \
                     mock.patch.object(setup, "say", lambda *a, **k: said.append(" ".join(map(str, a)))), mock.patch.object(setup, "ok", lambda *a, **k: said.append(" ".join(map(str, a)))), \
                     mock.patch.object(setup, "warn", lambda *a, **k: None), mock.patch.object(DS, "in_use", lambda p: False):
                 setup.refresh_stale_drafter(cfg)
@@ -408,11 +408,11 @@ class Rule6_NeverUnderARunningEngine(unittest.TestCase):
             shard, rt, trunk, cfg = t.setup_old_install()
             t.tools = []
             a, b, c = D.quiet()
-            with a, b, c, mock.patch.object(setup, "run", t.fake_cmd), mock.patch.object(setup, "qwen4_gguf_urls", lambda role, build=None: ["https://x/m.gguf"]), \
+            with a, b, c, mock.patch.object(setup, "run", t.fake_cmd), mock.patch.object(setup, "qwen4_gguf_urls", t.urls), \
                     mock.patch.object(DS, "in_use", lambda p: True):
                 self.assertEqual(setup.refresh_stale_drafter(cfg), 0)
             self.assertEqual(shard.read_bytes(), D.Shard.OLD)
-            self.assertNotIn("gsq_mtp_patch.py", t.tools)
+            self.assertNotIn("gsq-mtp-patch", t.tools)
             self.assertNotIn("qwen4-mtp-rt", t.tools)
             self.assertEqual(DS.state(rt, D.GSQ), "old")
         finally:

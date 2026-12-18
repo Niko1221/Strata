@@ -3857,8 +3857,8 @@ class Runner:
             self._layer_fetch = False
 
     def note_setup_lines(self, lines: list[str]) -> None:
-        """Remember that setup could not fetch the draft layer because this computer is offline: tools/mtp_fetch.py's own line (netpolicy "offline"),
-        after which setup goes on without the layer (setup.fetch_mtp, mtp_fetch exit 5)."""
+        """Remember that setup could not fetch the draft layer because this computer is offline: strata-prepare mtp-fetch's own line (the network rule's
+        "offline" words), after which setup goes on without the layer (setup.fetch_mtp, mtp-fetch exit 5)."""
         from strata_control import netpolicy
         tail = netpolicy.WORDS["offline"].split("{host}", 1)[1].format(what="the draft layer")
         if any(tail in str(line) for line in lines or []):

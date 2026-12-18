@@ -52,11 +52,9 @@ class TheDrafterNeverStopsAnInstall(unittest.TestCase):
     def test_in_app_mode_the_three_steps_run_without_a_refusal(self):
         rt, calls, warnings = self.run_chain()
         self.assertEqual(len(calls), 3, calls)                                                  # fetch, pack, make: each one run() accepted
-        self.assertEqual(Path(calls[0][0]), Path(sys.executable))
-        self.assertEqual(Path(calls[0][1]).resolve().parent, (setup.ROOT / "tools").resolve(), calls[0])   # a bundled tool, not a flag
-        for argv in calls[1:]:
-            self.assertEqual(argv[0], str(setup.native_helpers.program("prepare")))                     # then this Strata's bin/strata-prepare
-        self.assertEqual([Path(a[1]).name for a in calls], ["mtp_fetch.py", "mtp-pack", "mtp-rt"])
+        for argv in calls:
+            self.assertEqual(argv[0], str(setup.native_helpers.program("prepare")))                     # this Strata's bin/strata-prepare
+        self.assertEqual([a[1] for a in calls], ["mtp-fetch", "mtp-pack", "mtp-rt"])
         self.assertIsNone(rt)                                                                    # nothing was written (the processes are mocked): MTP off, said once, the install goes on
         self.assertTrue(any("runtime was not written" in w for w in warnings), warnings)
 
@@ -71,7 +69,7 @@ class TheDrafterNeverStopsAnInstall(unittest.TestCase):
 
     def test_the_guard_itself_stays_strict(self):
         with mock.patch.object(setup, "CONTROL", True), mock.patch.object(setup.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="")) as sp, mock.patch.object(setup, "say"):
-            for cmd in ([sys.executable, "-I", "-B", str(setup.ROOT / "tools" / "mtp_fetch.py")], [sys.executable, "-m", "pip", "install", "x"], [sys.executable, "-c", "print(1)"],
+            for cmd in ([sys.executable, "-I", "-B", str(setup.ROOT / "tools" / "nvfp4_local_pack.py")], [sys.executable, "-m", "pip", "install", "x"], [sys.executable, "-c", "print(1)"],
                         ["/usr/bin/cmake", "--build", "."], [sys.executable, str(Path(sys.executable).parent / "evil.py")]):
                 with self.assertRaises(acquisition.AcquisitionRefused, msg=cmd):
                     setup.run(cmd)
@@ -79,7 +77,7 @@ class TheDrafterNeverStopsAnInstall(unittest.TestCase):
             with self.assertRaises(acquisition.AcquisitionRefused):
                 setup.run([str(setup.native_helpers.program("fetch")), "hash", "x"])                # another of this Terminal's programs: not a preparation step
             sp.assert_not_called()
-            setup.run([sys.executable, str(setup.ROOT / "tools" / "mtp_fetch.py"), "fetch"])      # a bundled tool: allowed
+            setup.run([sys.executable, str(setup.ROOT / "tools" / "nvfp4_local_pack.py"), "prepare"])      # a bundled tool: allowed
             sp.assert_called_once()
             setup.run([str(setup.native_helpers.program("prepare")), "qwen4-trunk"])              # bin/strata-prepare: allowed
             self.assertEqual(sp.call_count, 2)

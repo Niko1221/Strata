@@ -1,21 +1,24 @@
-"""Tests for tools/mtp_fetch.py (#327): a range read needs a 206 with the asked Content-Range, the pinned revision's
-tensors are checked against their sha256 (a wrong one is fetched again; a corrupt install is found by `verify` and
-setup fetches it again), and an inventory from another revision is read again.  A fake checkpoint behind a mocked
-urlopen - nothing is downloaded.
+"""bin/strata-prepare mtp-fetch against a local mirror, and setup's use of it: the files it writes, the lines setup and the app read, its exit
+codes, the one fetch a folder takes at a time, the end with its parent, and the source setup reads the Qwen4 draft layer from.  The reader,
+the pins, the watchdog and the network rule have their own tests in Rust (terminal/crates/strata-prepare, strata-net).
 
     python -m unittest tools.test_mtp_fetch
 """
 from __future__ import annotations
 
-import contextlib
 import hashlib
-import io
+import http.server
 import json
 import os
+import re
+import socket
+import socketserver
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -23,397 +26,263 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
-import mtp_fetch as M  # noqa: E402
+import setup  # noqa: E402
+from strata_control import native_helpers, qwen4_family  # noqa: E402
+
+A = bytes(range(256)) * 12                      # mtp.a.weight: 3072 bytes
+B = bytes(reversed(range(256))) * 20            # mtp.b.weight: 5120 bytes
+HF4 = f"https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/{qwen4_family.HF_REVISION}/"
+MS4 = "https://www.modelscope.cn/models/Qwen/Qwen4-35B-A3B/resolve/master/"
+LINE = re.compile(r"\s*(\S.*?): +([\d.]+) / ([\d.]+) GB \((\d+)%\)")     # the shape tools/strata_mcp.py install_progress reads
 
 
-def shard(tensors):
-    """A safetensors file: [u64 header length][JSON header][data]."""
-    header, data = {}, b""
-    for name, blob in tensors:
+def shard(tensors: dict[str, bytes]) -> bytes:
+    header, data = {"__metadata__": {"format": "pt"}}, b""
+    for name, blob in tensors.items():
         header[name] = {"dtype": "BF16", "shape": [len(blob) // 2], "data_offsets": [len(data), len(data) + len(blob)]}
         data += blob
-    h = json.dumps(header).encode()
-    return struct.pack("<Q", len(h)) + h + data
+    text = json.dumps(header).encode()
+    return struct.pack("<Q", len(text)) + text + data
 
 
-A, B, X = bytes(range(64)), bytes(range(100, 164)) * 2, b"\x07" * 48
-FILES = {"model-1.safetensors": shard([("model.x", X), ("mtp.a", A)]), "model-2.safetensors": shard([("mtp.b", B)])}
-INDEX = json.dumps({"weight_map": {"model.x": "model-1.safetensors", "mtp.a": "model-1.safetensors",
-                                   "mtp.b": "model-2.safetensors"}}).encode()
-HASHES = {"mtp.a": hashlib.sha256(A).hexdigest(), "mtp.b": hashlib.sha256(B).hexdigest()}
-
-
-class Response(io.BytesIO):
-    def __init__(self, body, status, headers):
-        super().__init__(body)
-        self.status, self.headers = status, headers
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        self.close()
+FILES = {
+    "/repo/model.safetensors.index.json": json.dumps({"weight_map": {"mtp.a.weight": "s1.safetensors", "mtp.b.weight": "s2.safetensors",
+                                                                     "model.embed.weight": "s1.safetensors"}}).encode(),
+    "/repo/s1.safetensors": shard({"model.embed.weight": b"\0" * 64, "mtp.a.weight": A}),
+    "/repo/s2.safetensors": shard({"mtp.b.weight": B}),
+}
 
 
 class Mirror:
-    """urlopen for the fake checkpoint.  `ignore_range`: 200 and the whole file (`cut`: cut to the asked length, as
-    the proxy in #327 did); `wrong`: the bytes of these tensors' ranges are flipped (a source that sends bad data)."""
+    """A local server of FILES that answers byte ranges with a 206 (or, `ignore_range`, the whole file)."""
 
-    def __init__(self, ignore_range=False, cut=False, wrong=()):
-        self.ignore_range, self.cut, self.wrong, self.ranges = ignore_range, cut, set(wrong), []
+    def __init__(self, files=FILES):
+        self.files, self.asked = files, []
+        mirror = self
 
-    def __call__(self, req, timeout=None):
-        name = req.full_url.rsplit("/", 1)[1]
-        body = INDEX if name == "model.safetensors.index.json" else FILES[name]
-        rng = req.get_header("Range")
-        if rng is None:
-            return Response(body, 200, {"Content-Length": str(len(body))})
-        a, b = map(int, rng.split("=")[1].split("-"))
-        self.ranges.append((name, a, b))
-        if self.ignore_range:
-            return Response(body[:b - a + 1] if self.cut else body, 200, {})
-        part = body[a:b + 1]
-        if any(t in self.wrong and self.span(name, t) == (a, b) for t in ("mtp.a", "mtp.b")):
-            part = bytes(x ^ 0xFF for x in part)
-        return Response(part, 206, {"Content-Range": "bytes %d-%d/%d" % (a, b, len(body))})
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
 
-    @staticmethod
-    def span(name, tensor):
-        raw = FILES[name]
-        n = struct.unpack("<Q", raw[:8])[0]
-        meta = json.loads(raw[8:8 + n]).get(tensor)
-        return (8 + n + meta["data_offsets"][0], 8 + n + meta["data_offsets"][1] - 1) if meta else None
+            def do_HEAD(self):
+                self.do_GET(head=True)
+
+            def do_GET(self, head=False):
+                mirror.asked.append((self.path, self.headers.get("Range")))
+                data = mirror.files.get(self.path)
+                if data is None:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                span = self.headers.get("Range")
+                if span:
+                    start, end = map(int, span.split("=")[1].split("-"))
+                    end = min(end, len(data) - 1)
+                    body = data[start:end + 1]
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
+                else:
+                    body = data
+                    self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if not head:
+                    self.wfile.write(body)
+
+        class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+            daemon_threads = True
+
+        self.server = Server(("127.0.0.1", 0), Handler)
+        self.repo = f"http://127.0.0.1:{self.server.server_address[1]}/repo/"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
 
 
-class FetchCase(unittest.TestCase):
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def environment(home: Path, **more) -> dict:
+    env = {k: v for k, v in os.environ.items() if k not in ("STRATA_EXIT_WITH_PARENT", "STRATA_SOURCE", "HF_ENDPOINT", "STRATA_MTP_REVISION")
+           and "proxy" not in k.lower()}
+    return {**env, "HOME": str(home), "XDG_STATE_HOME": str(home / "state"), "LOCALAPPDATA": str(home / "local"), "STRATA_DL_CONNECTIONS": "4",
+            **more}
+
+
+def fetch(*args, home: Path, **more) -> subprocess.CompletedProcess:
+    return subprocess.run([str(native_helpers.program("prepare")), "mtp-fetch", *args], capture_output=True, text=True,
+                          env=environment(home, **more), timeout=300)
+
+
+class Fetch(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.out = Path(self.tmp.name)
-        self.patches = [mock.patch.object(M, "SHA256", HASHES), mock.patch.object(M.time, "sleep", lambda s: None),
-                        mock.patch.object(M, "REPO", M.PINNED)]
-        for p in self.patches:
-            p.start()
+        self.mirror = Mirror()
+        self.addCleanup(self.mirror.close)
+        self.home = Path(tempfile.mkdtemp())
+        self.out = self.home / "mtp"
 
-    def tearDown(self):
-        for p in reversed(self.patches):
-            p.stop()
-        self.tmp.cleanup()
+    def run_fetch(self, *more):
+        return fetch("fetch", "--out", str(self.out), "--repo", self.mirror.repo.rstrip("/"), *more, home=self.home)
 
-    def fetch(self, mirror):
-        with mock.patch.object(M.netpolicy, "urlopen", mirror), contextlib.redirect_stdout(io.StringIO()), \
-                contextlib.redirect_stderr(io.StringIO()) as err:
-            M.fetch(str(self.out), None)
-        return err.getvalue()
+    def test_the_tensors_their_inventory_and_manifest(self):
+        done = self.run_fetch()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual((self.out / "tensors" / "mtp.a.weight.bin").read_bytes(), A)
+        self.assertEqual((self.out / "tensors" / "mtp.b.weight.bin").read_bytes(), B)
+        listing = json.loads((self.out / "mtp-inventory.json").read_text(encoding="utf-8"))
+        self.assertEqual((listing["repo"], listing["total_bytes"]), (self.mirror.repo, len(A) + len(B)))
+        manifest = json.loads((self.out / "mtp-manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual([(m["name"], m["sha256"], m["file"]) for m in manifest],
+                         [("mtp.a.weight", hashlib.sha256(A).hexdigest(), os.path.join("tensors", "mtp.a.weight.bin")),
+                          ("mtp.b.weight", hashlib.sha256(B).hexdigest(), os.path.join("tensors", "mtp.b.weight.bin"))])
+        self.assertIn("| `mtp.b.weight` | BF16 | 2560 | 0.0 |", done.stdout)
+        self.assertIn("this revision has no pinned SHA-256 for its tensors", done.stderr)    # another repository: not checked against the pins
+        self.assertIn("mtp.b.weight done", done.stderr)
+        self.assertFalse(any("embed" in path for path, _ in self.mirror.asked if path.endswith("s1.safetensors") and _ and not _.startswith("bytes=0-")))
 
-    def tensor(self, name):
-        return (self.out / "tensors" / (name + ".bin")).read_bytes()
+    def test_progress_lines_name_the_whole_download_and_end_at_100(self):
+        done = self.run_fetch()
+        lines = [x for x in done.stderr.splitlines() if "MTP draft layer:" in x]
+        self.assertTrue(lines)
+        self.assertIn("/ %.2f GB" % ((len(A) + len(B)) / 1e9), lines[-1])
+        self.assertIn("(100%)", lines[-1])
+        for line in lines:
+            self.assertTrue(LINE.match(line), line)
+        again = self.run_fetch()
+        self.assertIn("(100%)", [x for x in again.stderr.splitlines() if "MTP draft layer:" in x][0])   # a resumed fetch starts from what is there
+
+    def test_only_and_a_resumed_tensor(self):
+        listed = fetch("inventory", "--out", str(self.out), "--repo", self.mirror.repo, home=self.home)
+        self.assertEqual(listed.returncode, 0, listed.stderr)                          # a tensor is resumed only from the same address's inventory
+        (self.out / "tensors").mkdir(parents=True)
+        (self.out / "tensors" / "mtp.b.weight.bin").write_bytes(B[:1000])
+        done = self.run_fetch("--only", "mtp.b")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual((self.out / "tensors" / "mtp.b.weight.bin").read_bytes(), B)
+        self.assertFalse((self.out / "tensors" / "mtp.a.weight.bin").exists())
+        ranges = [r for p, r in self.mirror.asked if p.endswith("s2.safetensors") and r]
+        self.assertIn(len(B) - 1000, [int(r.split("-")[1]) - int(r.split("=")[1].split("-")[0]) + 1 for r in ranges])
+
+    @unittest.skipIf(os.name == "nt", "the lock is taken with flock here")
+    def test_a_second_fetch_in_the_same_folder_waits_for_the_first(self):
+        import fcntl
+        self.out.mkdir(parents=True)
+        with open(self.out / ".mtp_fetch.lock", "a+b") as held:
+            fcntl.flock(held.fileno(), fcntl.LOCK_EX)
+            proc = subprocess.Popen([str(native_helpers.program("prepare")), "mtp-fetch", "fetch", "--out", str(self.out), "--repo", self.mirror.repo],
+                                    stderr=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True, env=environment(self.home))
+            first = proc.stderr.readline()
+            self.assertIn("another MTP download is writing", first)
+            self.assertIsNone(proc.poll())
+        _, err = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertEqual((self.out / "tensors" / "mtp.a.weight.bin").read_bytes(), A)
 
 
-class Ranges(FetchCase):
-    def test_check_range(self):
-        M.check_range(206, "bytes 10-19/100", 10, 19)
-        for status, cr in ((200, None), (200, "bytes 10-19/100"), (206, "bytes 0-9/100"), (206, None)):
-            with self.subTest(status=status, cr=cr), self.assertRaises(IOError):
-                M.check_range(status, cr, 10, 19)
+class Ends(unittest.TestCase):
+    def test_an_offline_computer_ends_it_with_its_own_code_and_plain_words(self):
+        home = Path(tempfile.mkdtemp())
+        port = free_port()
+        done = fetch("fetch", "--out", str(home / "mtp"), "--repo", f"http://127.0.0.1:{port}/repo/", home=home)
+        self.assertEqual(done.returncode, 5, done.stderr)
+        self.assertIn("  [X]  This computer could not connect to 127.0.0.1 (it looks offline), so the draft layer could not be downloaded.",
+                      done.stderr)
+        self.assertIn("       Check that this computer can open https://127.0.0.1, then run the same command again", done.stderr)
+        note = json.loads((home / "state" / "strata" / "net" / "refused-hosts.json").read_text())
+        self.assertEqual(list(note), [f"127.0.0.1:{port}"])                              # the network rule's note of refused hosts
 
-    def test_a_mirror_that_ignores_range_is_refused(self):
-        for cut in (False, True):                 # the whole file, or cut to the asked length (#327's proxy)
-            with self.subTest(cut=cut), mock.patch.object(M.netpolicy, "urlopen", Mirror(True, cut)), \
-                    contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(IOError, "not honoured"):
-                M.get(M.REPO + "model-1.safetensors", 8, 15)
+    def test_verify_names_what_is_missing_only_for_the_pinned_revision(self):
+        home = Path(tempfile.mkdtemp())
+        (home / "mtp" / "tensors").mkdir(parents=True)
+        done = fetch("verify", "--out", str(home / "mtp"), home=home)
+        self.assertEqual(done.returncode, 3)
+        self.assertEqual(len([x for x in done.stderr.splitlines() if x.startswith("MTP tensor missing or corrupt: mtp.")]), 31)
+        other = fetch("verify", "--out", str(home / "mtp"), "--repo", "https://huggingface.co/someone/tune/resolve/main", home=home)
+        self.assertEqual((other.returncode, other.stderr), (0, ""))
 
-    def test_fetch_from_an_honest_mirror(self):
-        self.fetch(Mirror())
-        self.assertEqual((self.tensor("mtp.a"), self.tensor("mtp.b")), (A, B))
-        manifest = json.loads((self.out / "mtp-manifest.json").read_text())
-        self.assertEqual({r["name"]: r["sha256"] for r in manifest}, HASHES)
-        self.assertEqual(M.verify(str(self.out)), [])
-
-    def test_ranges_are_read_in_parallel_and_come_back_in_order(self):
-        data = bytes(range(256)) * 40
-        seen = []
-
-        def get(url, a, b):
-            seen.append((a, b))
-            return data[a:b + 1]
-
-        for workers in (1, 4, 32):
-            seen.clear()
-            with self.subTest(workers=workers), mock.patch.object(M, "get", get):
-                got = b"".join(M.ranged("u", 100, len(data) - 1, 1000, workers))
-            self.assertEqual(got, data[100:])
-            self.assertEqual(sorted(seen)[0], (100, 1099))
-        with mock.patch.dict(M.os.environ, {"STRATA_DL_CONNECTIONS": "1"}):
-            self.assertEqual(M.connections(), 1)
-        with mock.patch.dict(M.os.environ, {"STRATA_DL_CONNECTIONS": ""}):
-            self.assertEqual(M.connections(), 16)
-
-    def test_the_cdn_address_is_reused_and_forgotten_after_an_error(self):
-        """HF redirects /resolve/ to a signed CDN address: only the first range goes through the redirect (the rest of a
-        tensor's ranges use the CDN address), and any error makes the next try ask the original address again."""
-        asked = []
-
-        def opener(req, timeout=None):
-            asked.append(req.full_url)
-            a, b = (int(x) for x in req.headers["Range"].split("=")[1].split("-"))
-            r = Response(bytes(b - a + 1), 206, {"Content-Range": "bytes %d-%d/1000" % (a, b)})
-            r.geturl = lambda: "https://cdn.example/x?sig=1"
-            return r
-
-        M._cdn.clear()
-        with mock.patch.object(M.netpolicy, "urlopen", opener):
-            for a in (0, 100, 200):
-                M.get("https://hf.example/f", a, a + 99)
-            self.assertEqual(asked, ["https://hf.example/f"] + ["https://cdn.example/x?sig=1"] * 2)
-            asked.clear()
-            fails = [True]
-
-            def flaky(req, timeout=None):
-                if fails.pop() if fails else False:
-                    raise IOError("expired")
-                return opener(req, timeout)
-
-            with mock.patch.object(M.netpolicy, "urlopen", flaky), mock.patch.object(M.time, "sleep", lambda s: None),                     contextlib.redirect_stderr(io.StringIO()):
-                M.get("https://hf.example/f", 300, 399)
-            self.assertEqual(asked, ["https://hf.example/f"])               # the cached address failed: the original is asked again
-        M._cdn.clear()
-
-    def test_a_slow_first_range_does_not_stop_the_ones_behind_it(self):
-        import threading
-        gate = threading.Event()
-        started = []
-
-        def get(url, a, b):
-            started.append(a)
-            if a == 0:
-                gate.wait(5)
-            return bytes(b - a + 1)
-
-        def release():                                   # lets the first range go once the later ones have been started
-            for _ in range(200):
-                if len(started) >= 9:
+    @unittest.skipIf(os.name == "nt", "a black hole and a parent that ends hard, POSIX here")
+    def test_a_fetch_ends_with_the_process_that_started_it(self):
+        """#3257: setup killed, its child must not go on (setup passes its own id in STRATA_EXIT_WITH_PARENT)."""
+        home = Path(tempfile.mkdtemp())
+        with socket.socket() as hole:
+            hole.bind(("127.0.0.1", 0))
+            hole.listen()
+            repo = "http://127.0.0.1:%d/repo/" % hole.getsockname()[1]
+            child = [str(native_helpers.program("prepare")), "mtp-fetch", "inventory", "--out", str(home / "mtp"), "--repo", repo]
+            parent = ("import os, subprocess, sys, time; env = dict(os.environ, STRATA_EXIT_WITH_PARENT=str(os.getpid())); "
+                      "p = subprocess.Popen(%r, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); print(p.pid, flush=True); "
+                      "time.sleep(1); os._exit(0)" % (child,))
+            run = subprocess.run([sys.executable, "-c", parent], capture_output=True, text=True, env=environment(home), timeout=60)
+            pid = int(run.stdout.split()[0])
+            end = time.time() + 15
+            while time.time() < end:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
                     break
-                M.time.sleep(0.01)
-            gate.set()
-
-        threading.Thread(target=release, daemon=True).start()
-        with mock.patch.object(M, "get", get):
-            list(M.ranged("u", 0, 40 * 1000 - 1, 1000, 4))
-        self.assertGreaterEqual(len(started), 9)                           # four connections, nine ranges started before range 0 ended
-
-    def test_a_failing_range_stops_the_parallel_read(self):
-        def get(url, a, b):
-            if a >= 2000:
-                raise IOError("boom")
-            return bytes(b - a + 1)
-
-        with mock.patch.object(M, "get", get), self.assertRaises(IOError):
-            list(M.ranged("u", 0, 9999, 1000, 4))
-
-    def test_wrong_bytes_are_fetched_again_once_then_refused(self):
-        self.fetch(Mirror())
-        bad = bytes(len(A))                       # an install the #327 mirror corrupted: right size, wrong bytes
-        (self.out / "tensors" / "mtp.a.bin").write_bytes(bad)
-        self.assertEqual(M.verify(str(self.out)), ["mtp.a"])
-        err = self.fetch(Mirror())                # setup runs fetch again: the bad one is fetched again
-        self.assertIn("mtp.a: wrong bytes", err)
-        self.assertEqual(self.tensor("mtp.a"), A)
-        self.assertEqual(M.verify(str(self.out)), [])
-        os.remove(self.out / "tensors" / "mtp.b.bin")
-        with self.assertRaises(SystemExit) as cm:
-            self.fetch(Mirror(wrong={"mtp.b"}))     # a source that keeps sending wrong data
-        self.assertIn("is not the checkpoint's", str(cm.exception))
-        self.assertFalse((self.out / "tensors" / "mtp.b.bin").exists())
-
-    def test_an_inventory_from_another_revision_is_read_again(self):
-        self.fetch(Mirror())
-        inv = json.loads((self.out / "mtp-inventory.json").read_text())
-        inv["repo"] = "https://huggingface.co/Qwen/Qwen3.8-Flash-Next/resolve/main/"
-        for r in inv["tensors"]:
-            r["start"] += 1                        # that revision's ranges: not this one's
-            r["end"] += 1
-        (self.out / "mtp-inventory.json").write_text(json.dumps(inv))
-        (self.out / "tensors" / "mtp.b.bin").write_bytes(B[:10])     # half a tensor from that revision
-        mirror = Mirror()
-        self.fetch(mirror)
-        self.assertEqual(json.loads((self.out / "mtp-inventory.json").read_text())["repo"], M.REPO)
-        self.assertEqual((self.tensor("mtp.a"), self.tensor("mtp.b")), (A, B))
-        fetched = [r for r in mirror.ranges if r[2] - r[1] + 1 in (len(A), len(B))]
-        self.assertEqual(fetched, [("model-2.safetensors",) + Mirror.span("model-2.safetensors", "mtp.b")],
-                         "mtp.a was right and is kept; mtp.b is fetched whole")
-
-    def test_verify_keeps_its_verdict_and_skips_other_revisions(self):
-        self.fetch(Mirror())
-        self.assertEqual(M.verify(str(self.out)), [])
-        stamps = json.loads((self.out / "tensors" / "verified.json").read_text())
-        self.assertEqual(sorted(stamps), ["mtp.a", "mtp.b"])
-        with mock.patch.object(M, "sha256_of", side_effect=AssertionError("hashed an unchanged file")):
-            self.assertEqual(M.verify(str(self.out)), [])
-        with mock.patch.object(M, "REPO", "https://huggingface.co/Qwen/Qwen3.8-Flash-Next/resolve/main/"):
-            (self.out / "tensors" / "mtp.a.bin").write_bytes(b"x")
-            self.assertEqual(M.verify(str(self.out)), [])          # STRATA_MTP_REVISION: other hashes
-        self.assertEqual(M.verify(str(self.out)), ["mtp.a"])
-        self.assertEqual(M.verify(str(self.out / "nothing")), [])
-
-
-class Pinned(unittest.TestCase):
-    def test_every_tensor_has_a_hash(self):
-        self.assertEqual(len(M.SHA256), 31)
-        for name, h in M.SHA256.items():
-            self.assertTrue(name.startswith("mtp."))
-            self.assertRegex(h, "^[0-9a-f]{64}$")
-        self.assertIn(M.PINNED_REVISION, M.PINNED)
+                time.sleep(0.3)
+            else:
+                os.kill(pid, 9)
+                self.fail("the fetch kept running after the process that started it ended")
 
 
 class Setup(unittest.TestCase):
     def test_setup_rebuilds_a_corrupt_install(self):
-        import setup
         with tempfile.TemporaryDirectory() as d:
             mtp = Path(d)
             self.assertFalse(setup.mtp_corrupt(mtp))              # no tensors kept: nothing to check
             (mtp / "tensors").mkdir()
             for code, want in ((0, False), (3, True), (1, False)):
-                with self.subTest(code=code), mock.patch.object(
-                        setup.subprocess, "run", return_value=mock.Mock(returncode=code)) as run:
+                with self.subTest(code=code), mock.patch.object(setup.subprocess, "run", return_value=mock.Mock(returncode=code)) as run:
                     self.assertEqual(setup.mtp_corrupt(mtp), want)
-                    self.assertIn("verify", run.call_args[0][0])
-
-
-
-
-class Progress(FetchCase):
-    """#3257: the fetch says how far it is in the form of setup's own download line, so the app can show it."""
-
-    def test_progress_lines_name_the_whole_download_and_end_at_100(self):
-        err = self.fetch(Mirror())
-        lines = [x for x in err.splitlines() if "MTP draft layer:" in x]
-        total = len(A) + len(B)
-        self.assertTrue(lines)
-        self.assertIn("/ %.2f GB" % (total / 1e9), lines[-1])
-        self.assertIn("(100%)", lines[-1])
-        import re
-        for x in lines:                                  # the shape tools/strata_mcp.py install_progress reads
-            self.assertTrue(re.match(r"\s*(\S.*?): +([\d.]+) / ([\d.]+) GB \((\d+)%\)", x), x)
-
-    def test_a_resumed_fetch_starts_from_what_is_already_there(self):
-        self.fetch(Mirror())
-        err = self.fetch(Mirror())
-        self.assertIn("(100%)", [x for x in err.splitlines() if "MTP draft layer:" in x][0])
+                    self.assertEqual(run.call_args[0][0][1:3], ["mtp-fetch", "verify"])
 
     def test_the_progress_figure_follows_the_job_in_strata_mcp(self):
         import strata_mcp as MCP
-        got = MCP.install_progress(["=== Step 6: preparing the model for Strata ===",
-                                    "  MTP draft layer:   1.23 / 5.04 GB (24%)"])
+        got = MCP.install_progress(["=== Step 6: preparing the model for Strata ===", "  MTP draft layer:   1.23 / 5.04 GB (24%)"])
         self.assertEqual(got["download"], {"file": "MTP draft layer", "done_gb": 1.23, "total_gb": 5.04, "percent": 24})
 
+    def test_the_pinned_revision_is_the_one_setup_installs(self):
+        source = (ROOT / "crates" / "strata-prepare" / "src" / "mtp_fetch.rs").read_text(encoding="utf-8")
+        self.assertIn(f'const QWEN4_REVISION: &str = "{qwen4_family.HF_REVISION}";', source)
 
-class Flaky(FetchCase):
-    def test_a_connection_that_drops_mid_tensor_does_not_end_the_run(self):
-        """#3214: every range of the tensor fails past get()'s own retries once: the tensor is tried again (fewer connections)."""
-        honest, fails = Mirror(), [0]
+    def test_the_draft_layer_follows_the_source(self):
+        env = {k: v for k, v in os.environ.items() if k not in ("STRATA_SOURCE", "HF_ENDPOINT", "MODELSCOPE_ENDPOINT")}
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(setup.qwen4_mtp_repo(), HF4)
+        with mock.patch.dict(os.environ, {**env, "STRATA_SOURCE": "modelscope"}, clear=True):
+            self.assertEqual(setup.qwen4_mtp_repo(), MS4)
+        with mock.patch.dict(os.environ, {**env, "STRATA_SOURCE": "modelscope", "MODELSCOPE_ENDPOINT": "https://ms.example"}, clear=True):
+            self.assertEqual(setup.qwen4_mtp_repo(), "https://ms.example/models/Qwen/Qwen4-35B-A3B/resolve/master/")
+        with mock.patch.dict(os.environ, {**env, "HF_ENDPOINT": "https://hf-mirror.example/"}, clear=True):
+            self.assertEqual(setup.qwen4_mtp_repo(), f"https://hf-mirror.example/Qwen/Qwen4-35B-A3B/resolve/{qwen4_family.HF_REVISION}/")
 
-        def mirror(req, timeout=None):
-            if req.get_header("Range") and req.full_url.endswith("model-2.safetensors") and fails[0] < 12:
-                a, b = map(int, req.get_header("Range").split("=")[1].split("-"))
-                if (a, b) == Mirror.span("model-2.safetensors", "mtp.b"):
-                    fails[0] += 1
-                    raise IOError("timed out")
-            return honest(req, timeout)
+    def test_the_gguf_files_follow_the_source_too(self):
+        env = {k: v for k, v in os.environ.items() if k not in ("STRATA_SOURCE", "HF_ENDPOINT", "MODELSCOPE_ENDPOINT")}
+        with mock.patch.dict(os.environ, {**env, "STRATA_SOURCE": "modelscope"}, clear=True), mock.patch.object(qwen4_family, "sources", lambda: []):
+            urls = setup.qwen4_gguf_urls("shard1", "UD-Q4_K_XL")
+        self.assertEqual(len(urls), 2)
+        self.assertTrue(urls[0].startswith("https://www.modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF/resolve/master/UD-Q4_K_XL/"), urls)
+        self.assertTrue(urls[1].startswith("https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/"), urls)         # Hugging Face stays as the fallback
 
-        err = self.fetch(mirror)
-        self.assertEqual(self.tensor("mtp.b"), B)
-        self.assertIn("continuing with", err)
-
-    def test_a_link_that_never_works_ends_with_a_plain_sentence(self):
-        def mirror(req, timeout=None):
-            if req.get_header("Range") and req.full_url.endswith("model-2.safetensors"):
-                a, b = map(int, req.get_header("Range").split("=")[1].split("-"))
-                if (a, b) == Mirror.span("model-2.safetensors", "mtp.b"):
-                    raise IOError("timed out")
-            return Mirror()(req, timeout)
-
-        with self.assertRaisesRegex(SystemExit, "keeps failing"):
-            self.fetch(mirror)
-
-
-class OneAtATime(unittest.TestCase):
-    def test_a_second_fetch_in_the_same_folder_waits_for_the_first(self):
+    def test_a_slow_fetch_leaves_the_build_without_mtp_and_does_not_stop_the_install(self):
         with tempfile.TemporaryDirectory() as d:
-            first = M.lock_folder(d)
-            told = io.StringIO()
-            with mock.patch.object(M.time, "sleep", lambda s: None), contextlib.redirect_stderr(told), \
-                    self.assertRaisesRegex(SystemExit, "another MTP download"):
-                M.lock_folder(d, wait=0.0)
-            first.close()
-            M.lock_folder(d).close()                     # free again once the first ends
+            calls, warned = [], []
 
-    def _spawn_parent_that_exits(self, flag_expr):
-        """Start a parent that starts a child, tells us the child's own pid, and then ends hard.
-
-        ``flag_expr`` is the expression the *parent* evaluates to build the flag, so it can name the
-        parent's own id ("os.getpid()", as setup.py does) or the shell's literal ("1").
-
-        The child is what stands in for a setup download; it prints its own process id, because a venv's
-        python.exe on Windows is a launcher that spawns the interpreter, so the id Popen reports is not the
-        id of the process that runs the code.  Returns (child pid, whether a launcher sits between us).
-        """
-        interp = getattr(sys, "_base_executable", None) or sys.executable
-        child_code = ("import sys,time,os; sys.path.insert(0, %r); import mtp_fetch as M; M.exit_with_parent(); "
-                      "print('pid', os.getpid(), flush=True); print('up', flush=True); time.sleep(60)" % str(ROOT / "tools"))
-        parent_code = ("import subprocess,sys,os,time; env=dict(os.environ, STRATA_EXIT_WITH_PARENT=str(%s)); "
-                       "p=subprocess.Popen([%r,'-c',%r], env=env, stdout=subprocess.PIPE, text=True); "
-                       "print('spawned', p.pid, flush=True); print(p.stdout.readline().strip(), flush=True); "
-                       "print(p.stdout.readline().strip(), flush=True); sys.stdout.flush(); time.sleep(1); os._exit(0)"
-                       % (flag_expr, interp, child_code))
-        r = subprocess.Popen([sys.executable, "-c", parent_code], stdout=subprocess.PIPE, text=True)
-        spawned = int(r.stdout.readline().split()[1])
-        child_pid = int(r.stdout.readline().split()[1])
-        self.assertEqual(r.stdout.readline().strip(), "up", "the child never armed its parent watch")
-        r.wait(30)
-        r.stdout.close()                                      # otherwise the harness leaks a pipe handle
-        return child_pid, (child_pid != spawned)
-
-    @staticmethod
-    def _alive(pid):
-        import subprocess
-        if os.name == "nt":
-            out = subprocess.run(["tasklist", "/FI", "PID eq %d" % pid], capture_output=True, text=True).stdout
-            return str(pid) in out
-        try:
-            os.kill(pid, 0)
-        except OSError:
-            return False
-        return True
-
-    def _wait_for_exit(self, pid, seconds=15):
-        import time
-        end = time.time() + seconds
-        while time.time() < end and self._alive(pid):
-            time.sleep(0.5)
-        alive = self._alive(pid)
-        if alive:                                              # do not leave a 60-second sleeper behind
-            if os.name == "nt":
-                subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True)
-            else:
-                os.kill(pid, 9)
-        return alive
-
-    def test_a_download_ends_with_the_process_that_started_it(self):
-        """#3257: setup killed, its child must not go on.  setup.py passes its own id, which is the one the
-        watcher has to follow: a venv launcher would otherwise be watched in its place."""
-        child_pid, stub = self._spawn_parent_that_exits("os.getpid()")
-        self.assertFalse(self._wait_for_exit(child_pid),
-                         "the download kept running after the process that started it ended")
-
-    def test_the_shell_style_flag_still_follows_a_direct_parent(self):
-        """STRATA_EXIT_WITH_PARENT=1 means "whoever started me" and is what the desktop app hands down; it has to
-        keep arming a watch.  The child is started with the base interpreter so nothing sits between the two
-        processes here, which is the case where "1" is the correct thing to pass.  Guards the order of the checks
-        in exit_with_parent: "1".isdigit() is true, so reading digits first turns "1" into pid 1 and arms nothing."""
-        child_pid, stub = self._spawn_parent_that_exits("1")
-        self.assertFalse(stub, "the base interpreter was expected to start with no launcher in between")
-        self.assertFalse(self._wait_for_exit(child_pid),
-                         "the download kept running after its direct parent ended")
+            def fake_run(cmd, **kw):
+                calls.append(cmd[1])
+                return mock.Mock(returncode=6)                                       # mtp-fetch SLOW
+            with mock.patch.object(setup, "run", fake_run), mock.patch.object(setup, "warn", warned.append), mock.patch.object(setup, "say", lambda *a: None), \
+                    mock.patch.object(setup, "qwen4_mtp_repos", lambda probe=True: [HF4]):
+                self.assertIsNone(setup.qwen4_gguf_mtp_rt(Path(d)))
+            self.assertEqual(calls, ["mtp-fetch"])                                  # nothing after it (pack, runtime): MTP is off for this build
+            self.assertTrue(any("too slow" in w for w in warned), warned)
 
 
 if __name__ == "__main__":

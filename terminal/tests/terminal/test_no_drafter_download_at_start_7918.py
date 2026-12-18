@@ -129,7 +129,7 @@ class ANamedDrafterIsStillFetched(unittest.TestCase):
         self.assertEqual(r.notices, [])
 
     def test_the_named_layer_is_fetched_by_setup_and_a_failed_or_partial_one_never_stops_the_launch(self):
-        """case 5: an interrupted / bad download ends in LaunchError; the launch goes on without drafting (setup resumes the partial file next time, tools/mtp_fetch.py checks it)"""
+        """case 5: an interrupted / bad download ends in LaunchError; the launch goes on without drafting (setup resumes the partial file next time, strata-prepare mtp-fetch checks it)"""
         with Home():
             r, _events = make(drafting="mtp")
             want = {**WANT, "mtp_here": False}
