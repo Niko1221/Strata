@@ -2,6 +2,7 @@
 #include "nc_config.hpp"
 #include "nc_cpu_mxfp4.hpp"
 #include "nc_engine.hpp"
+#include "nc_gguf.hpp"
 #include "nc_elastic.hpp"
 #include "nc_kernels.cuh"
 #include "nc_mmproj.hpp"
@@ -2228,6 +2229,155 @@ static bool test_dsa_kv_quant_parity() {
     return pass;
 }
 
+// --kv q5_0: the GPU writes ggml block_q5_0 bit-exactly as ggml's quantize_row_q5_0_ref (so the cache holds
+// what llama.cpp's q5_0 cache would), the GGUF loader's CPU decoder reads it back, and both attention kernels use it:
+// the 16-head mqa16 kernel (dense and DSA-sparse) and the generic split kernel (8 heads).
+static bool test_dsa_kv_q5_0() {
+    const int kv_len = 640, head_dim = 256, topk = 256;
+    if (nc_kv_row_bytes(head_dim, NcKvType::Q5_0) != 176) {
+        std::printf("[FAIL] nc_kv_row_bytes(Q5_0) != 176\n");
+        return false;
+    }
+    std::mt19937 rng(2027);
+    std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+    auto f32_to_bf16_u16 = [](float x) -> uint16_t {
+        uint32_t u = 0; std::memcpy(&u, &x, 4);
+        return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+    };
+    auto bf16_u16_to_f32 = [](uint16_t h) -> float {
+        uint32_t u = static_cast<uint32_t>(h) << 16;
+        float x = 0.0f; std::memcpy(&x, &u, 4); return x;
+    };
+    std::vector<uint16_t> h_k((size_t)kv_len * head_dim), h_v((size_t)kv_len * head_dim);
+    for (auto& x : h_k) x = f32_to_bf16_u16(dist(rng));
+    for (auto& x : h_v) x = f32_to_bf16_u16(dist(rng));
+    for (int d = 0; d < 32; ++d) h_k[d] = 0;                    // an all-zero block (d = 0)
+    for (int d = 32; d < 64; ++d) h_k[d] = f32_to_bf16_u16(0.25f); // a constant block (all at the clamp)
+
+    const size_t row_q5 = nc_kv_row_bytes(head_dim, NcKvType::Q5_0);
+    const size_t row_bf = nc_kv_row_bytes(head_dim, NcKvType::BF16);
+    void *d_k_in = nullptr, *d_v_in = nullptr, *d_k_q5 = nullptr, *d_v_q5 = nullptr, *d_k_bf = nullptr, *d_v_bf = nullptr;
+    cudaMalloc(&d_k_in, h_k.size() * 2);
+    cudaMalloc(&d_v_in, h_v.size() * 2);
+    cudaMalloc(&d_k_q5, (size_t)kv_len * row_q5);
+    cudaMalloc(&d_v_q5, (size_t)kv_len * row_q5);
+    cudaMalloc(&d_k_bf, (size_t)kv_len * row_bf);
+    cudaMalloc(&d_v_bf, (size_t)kv_len * row_bf);
+    cudaMemcpy(d_k_in, h_k.data(), h_k.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_v_in, h_v.data(), h_v.size() * 2, cudaMemcpyHostToDevice);
+    const auto* kin = (const __nv_bfloat16*)d_k_in;
+    const auto* vin = (const __nv_bfloat16*)d_v_in;
+    for (NcKvType kt : {NcKvType::Q5_0, NcKvType::BF16}) {   // two chunks: pos_start > 0 too
+        void* kc = (kt == NcKvType::BF16) ? d_k_bf : d_k_q5;
+        void* vc = (kt == NcKvType::BF16) ? d_v_bf : d_v_q5;
+        nc_kv_cache_append(kin, vin, kc, vc, 0, 600, head_dim, 0, kt);
+        nc_kv_cache_append(kin + 600 * head_dim, vin + 600 * head_dim, kc, vc, 600, 40, head_dim, 0, kt);
+    }
+    cudaDeviceSynchronize();
+
+    // 1) Format, against a CPU copy of ggml's quantize_row_q5_0_ref.
+    auto f32_to_f16_u16 = [](float f) -> uint16_t {   // round-to-nearest-even, normal range (|d| < 1 here)
+        uint32_t u = 0; std::memcpy(&u, &f, 4);
+        const uint32_t sign = (u >> 16) & 0x8000u;
+        const int32_t e = (int32_t)((u >> 23) & 0xFF) - 127 + 15;
+        uint32_t m = u & 0x7FFFFFu;
+        if (e <= 0) {                                   // subnormal half
+            if (e < -10) return (uint16_t)sign;
+            m |= 0x800000u;
+            const int shift = 14 - e;
+            uint32_t h = m >> shift;
+            const uint32_t rem = m & ((1u << shift) - 1u), half = 1u << (shift - 1);
+            if (rem > half || (rem == half && (h & 1u))) ++h;
+            return (uint16_t)(sign | h);
+        }
+        uint32_t h = ((uint32_t)e << 10) | (m >> 13);
+        const uint32_t rem = m & 0x1FFFu;
+        if (rem > 0x1000u || (rem == 0x1000u && (h & 1u))) ++h;
+        return (uint16_t)(sign | h);
+    };
+    bool fmt_ok = true;
+    int64_t n_vals = 0, n_off1 = 0, n_bad = 0, n_scale_bad = 0;
+    std::vector<uint8_t> h_q5((size_t)kv_len * row_q5);
+    for (int which = 0; which < 2; ++which) {
+        cudaMemcpy(h_q5.data(), which ? d_v_q5 : d_k_q5, h_q5.size(), cudaMemcpyDeviceToHost);
+        const auto& src = which ? h_v : h_k;
+        for (int64_t b = 0; b < (int64_t)kv_len * (head_dim / 32); ++b) {
+            const uint8_t* blk = h_q5.data() + b * 22;
+            float x[32], amax = 0.0f, vmax = 0.0f;
+            for (int i = 0; i < 32; ++i) {
+                x[i] = bf16_u16_to_f32(src[(size_t)b * 32 + i]);
+                if (std::fabs(x[i]) > amax) { amax = std::fabs(x[i]); vmax = x[i]; }
+            }
+            const float d = vmax / -16.0f, id = d ? 1.0f / d : 0.0f;
+            uint16_t dh = 0; std::memcpy(&dh, blk, 2);
+            if (dh != f32_to_f16_u16(d)) ++n_scale_bad;
+            uint32_t qh = 0; std::memcpy(&qh, blk + 2, 4);
+            for (int j = 0; j < 16; ++j) {
+                for (int half = 0; half < 2; ++half) {
+                    const int i = j + 16 * half;
+                    volatile float t = x[i] * id;        // two roundings, as ggml's C code (no FMA contraction)
+                    const int ref = std::min(31, (int)(int8_t)(t + 16.5f));
+                    const int got = (half ? (blk[6 + j] >> 4) : (blk[6 + j] & 0xF)) | (int)(((qh >> i) & 1u) << 4);
+                    ++n_vals;
+                    if (got != ref) { if (std::abs(got - ref) == 1) ++n_off1; else ++n_bad; }
+                }
+            }
+            float out[32];                               // and the loader's decoder agrees with the codes
+            nc_dq::dequant_q5_0_block(blk, out);
+            const float dd = nc_dq::fp16_to_f32(dh);
+            for (int j = 0; j < 16; ++j) {
+                const int lo = (blk[6 + j] & 0xF) | (int)(((qh >> j) & 1u) << 4);
+                const int hi = (blk[6 + j] >> 4) | (int)(((qh >> (j + 16)) & 1u) << 4);
+                if (out[j] != dd * (float)(lo - 16) || out[j + 16] != dd * (float)(hi - 16)) ++n_bad;
+            }
+        }
+    }
+    fmt_ok = n_bad == 0 && n_scale_bad == 0 && n_off1 == 0;
+
+    // 2) Attention through both kernels, against the BF16 cache.
+    void *d_q = nullptr, *d_sp = nullptr, *d_o_bf = nullptr, *d_o_q5 = nullptr, *d_split_o = nullptr, *d_split_ml = nullptr;
+    const int max_heads = 16;
+    std::vector<uint16_t> h_q((size_t)max_heads * head_dim);
+    for (auto& x : h_q) x = f32_to_bf16_u16(dist(rng));
+    std::vector<int32_t> h_sparse(topk);
+    for (int i = 0; i < topk; ++i) h_sparse[i] = (i * 2 + 1) % kv_len;
+    cudaMalloc(&d_q, h_q.size() * 2);
+    cudaMalloc(&d_sp, h_sparse.size() * sizeof(int32_t));
+    cudaMalloc(&d_o_bf, h_q.size() * 2);
+    cudaMalloc(&d_o_q5, h_q.size() * 2);
+    cudaMalloc(&d_split_o, (size_t)max_heads * 32 * head_dim * sizeof(float));
+    cudaMalloc(&d_split_ml, (size_t)max_heads * 32 * 2 * sizeof(float));
+    cudaMemcpy(d_q, h_q.data(), h_q.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_sp, h_sparse.data(), h_sparse.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+    auto cos_vs_bf16 = [&](int n_heads, const int32_t* sp) {
+        nc_mqa_attention((const __nv_bfloat16*)d_q, d_k_bf, d_v_bf, sp, topk, (__nv_bfloat16*)d_o_bf, (float*)d_split_o, (float*)d_split_ml, kv_len - 1, 1, n_heads, head_dim, 0, nullptr, NcKvType::BF16);
+        nc_mqa_attention((const __nv_bfloat16*)d_q, d_k_q5, d_v_q5, sp, topk, (__nv_bfloat16*)d_o_q5, (float*)d_split_o, (float*)d_split_ml, kv_len - 1, 1, n_heads, head_dim, 0, nullptr, NcKvType::Q5_0);
+        cudaDeviceSynchronize();
+        const size_t n = (size_t)n_heads * head_dim;
+        std::vector<uint16_t> a(n), b(n);
+        cudaMemcpy(a.data(), d_o_bf, n * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(b.data(), d_o_q5, n * 2, cudaMemcpyDeviceToHost);
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            const double fa = bf16_u16_to_f32(a[i]), fb = bf16_u16_to_f32(b[i]);
+            dot += fa * fb; na += fa * fa; nb += fb * fb;
+        }
+        return dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12);
+    };
+    const double c16_dense = cos_vs_bf16(16, nullptr);
+    const double c16_sp    = cos_vs_bf16(16, (const int32_t*)d_sp);
+    const double c8_dense  = cos_vs_bf16(8, nullptr);      // (n_heads & 15) != 0 -> k_mqa_attn_split
+    const bool cuda_ok = cudaGetLastError() == cudaSuccess;
+
+    for (void* p : {d_k_in, d_v_in, d_k_q5, d_v_q5, d_k_bf, d_v_bf, d_q, d_sp, d_o_bf, d_o_q5, d_split_o, d_split_ml}) cudaFree(p);
+
+    const bool pass = cuda_ok && fmt_ok && c16_dense > 0.997 && c16_sp > 0.997 && c8_dense > 0.997;
+    std::printf("[%s] DSA KV Q5_0 (ggml format %s: %lld codes, %lld off by 1, %lld bad, %lld bad scales | mqa16 dense cos=%.6f, sparse cos=%.6f | split cos=%.6f)\n",
+                pass ? "PASS/CHECK" : "FAIL", fmt_ok ? "OK" : "MISMATCH", (long long)n_vals, (long long)n_off1,
+                (long long)n_bad, (long long)n_scale_bad, c16_dense, c16_sp, c8_dense);
+    return pass;
+}
+
 #ifdef NC_SAMPLING_AVX2
 static bool test_sampling_scans_avx2() {
     if (!nc_cpu_has_avx2()) {
@@ -3427,6 +3577,7 @@ int main() {
     ok &= test_dsa_indexer_tc_parity();
     ok &= test_dense_bf16_prefill_cache();
     ok &= test_dsa_kv_quant_parity();
+    ok &= test_dsa_kv_q5_0();
 #ifdef NC_SAMPLING_AVX2
     ok &= test_sampling_scans_avx2();
 #endif

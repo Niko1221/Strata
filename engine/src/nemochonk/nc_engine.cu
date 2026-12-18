@@ -4348,7 +4348,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!impl_->st.open(opts.model_dir, err)) return false;
     }
     if (opts.kv_type != NcKvType::BF16 && (cfg_.head_dim % 32) != 0) {
-        err = "Quantized KV cache (--kv q8_0/q4_0) requires head_dim % 32 == 0 (got " + std::to_string(cfg_.head_dim) + ")";
+        err = "Quantized KV cache (--kv q8_0/q5_0/q4_0) requires head_dim % 32 == 0 (got " + std::to_string(cfg_.head_dim) + ")";
         return false;
     }
     std::string eff_mtp_dir = opts.mtp_dir;
