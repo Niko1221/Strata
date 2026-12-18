@@ -1,0 +1,9 @@
+/* Settings-free chat search: the popover box, its match counter and jump buttons, and the mark on messages that hold the text. */
+.chat-search { display: flex; flex-direction: column; gap: 10px; }
+.chat-search__bar { display: flex; align-items: center; gap: 8px; }
+.chat-search__bar .spacer { flex: 1; }
+.chat-search__nav { min-width: 30px; min-height: 30px; }
+.chat-search__arrow { display: inline-flex; }
+.chat-search__arrow[data-down] { transform: rotate(180deg); }
+/* A message that holds the searched text is marked while the search is open, so the person can see where it sits. */
+.st-msg[data-search-hit='true'] .st-bubble { outline: 2px solid var(--st-accent); outline-offset: 2px; border-radius: 10px; }
