@@ -9,6 +9,7 @@
 //
 // Requires the native weights (`--native`): every quantized projection must carry its GGUF blocks.
 #pragma once
+#include "strata/execution/runtime_policy.hpp"
 
 #include <array>
 
@@ -59,6 +60,10 @@ void warm_gemm_libraries(int device);
 
 
 class Prefill {
+    operations::PrefillOp prefill_policy_{};
+    operations::PrefillSchedule schedule_{};
+    operations::PreparedPrefill prepared_;
+    operations::SelectorOp selector_op_{};
 public:
     /// E-9: the draft layer's K/V for prompt cells [cell0, cell0 + n) from their final residual rows `R_rows`
     /// (device) and `next_tokens` (host: the token at cell+1), in batches through this path's GEMMs and its idle
@@ -69,6 +74,12 @@ public:
     bool draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
                   std::string& err, const char** why = nullptr);
     Prefill();
+    explicit Prefill(const execution::RuntimePolicy& policy) : Prefill() {
+        prefill_policy_ = policy.prefill;
+        schedule_ = policy.schedule;
+        prepared_ = policy.prepared;
+        selector_op_ = policy.selector;
+    }
     ~Prefill();
     Prefill(const Prefill&) = delete;
     Prefill& operator=(const Prefill&) = delete;
@@ -190,6 +201,10 @@ public:
     /// True when every stream of this path has finished.  The room's close needs it: what a prompt staged into those
     /// slots is written over by the lender's own bytes, and a prompt pass still reading them would take the DMA.
     bool idle(std::string& err);
+
+    /// Rebinds this prompt path's target SessionState to a batch slot session (STRATA_BATCH_DIRECT_SLOT=1).
+    /// Graph-free and allocation-free: validates matching layer range, context cap, and expert k.
+    bool set_session(core::SessionState* ss, std::string& err);
 
     /// Device bytes `init` needs for a chunk of `chunk` tokens (what a borrowed region must hold).  `src`: init gets an
     /// ExpertSource (carve picks the fused MoE layout only then).
@@ -384,6 +399,18 @@ public:
     /// exact single-prompt M, zero `session_copy` D2D traffic; borrows main session's read-only PLE table/weights/scratch
     /// while updating `dst_ss.ple_hist` and `dst_ss.ple_prev` in place). Single-GPU only.
     bool run_into_slot(core::SessionState& dst_ss, const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
+
+    /// Optional per-segment chunk callback invoked by `run_suffix_batch` after each packed slice finishes its layers
+    /// (with the prefill stream synchronized), allowing followers to populate their own `slot_mtp` draft KV.
+    std::function<bool(size_t seg_idx, const float* R_rows, int64_t T, int64_t pos0, std::string& err)> on_multi_chunk;
+
+    /// Check whether `run_suffix_batch` can run `segs` on this instance without mutating any session state.
+    bool suffix_batch_can_run(const std::vector<Seg>& segs, std::string* why = nullptr) const;
+
+    /// Opt-in (STRATA_SUFFIX_BATCH_PREFILL=1): zero-extra-VRAM 0-ULP chunk-major batched suffix prefill across
+    /// multiple segments (each with its own `pos0` and `stage_ss[0]`). Runs PLE/HC/attention/router/shared-expert
+    /// per segment at exact M=S_i and runs routed MoE experts ONCE across all packed tokens in existing `m.T` buffers.
+    bool run_suffix_batch(const std::vector<Seg>& segs, std::string& err);
 
     bool layer_major_mid() const {
         const Prefill* p = this;

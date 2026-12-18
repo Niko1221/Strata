@@ -23,6 +23,7 @@
 #include "strata/core/kqp_amd.hpp"
 #include "strata/core/kqp_parallel.hpp"
 #include "strata/core/r9700_q4.hpp"
+#include "strata/program/batch_window_planner.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -4609,7 +4610,8 @@ bool dense_i8_tc_decode_enabled() {
         if (v == nullptr || v[0] == '\0') return -1;
         return std::atoi(v) != 0 ? 1 : 0;
     }();
-    if (env == 0) return false;
+    if (!strata::program::batch_window_planner::allow_dense_i8_tc_decode(
+            env, strata::program::batch_window_planner::planner_mode())) return false;
     return dense_i8_tc_supported();
 }
 

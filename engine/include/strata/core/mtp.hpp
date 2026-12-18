@@ -23,7 +23,9 @@
 #include "strata/core/mtp_head_rule.hpp"
 #include "strata/core/pinned_ring.hpp"
 #include "strata/core/session.hpp"
+#include "strata/core/shared_kv_pool.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/sampler.hpp"
 
 #include <cuda_runtime.h>
@@ -32,6 +34,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -53,8 +56,11 @@ public:
 
     /// Loads `rt_dir` (from tools/mtp_rt.py) and allocates the layer's K/V and buffers for up to `max_t` rows.
     /// Call before the VRAM expert tier is sized: this takes ~0.9 GB (Q2_0) or ~1.6 GB (Q4_0 / IQ4_NL).
+    /// When `skip_kv` is true (STRATA_BATCH_DIRECT_SLOT=1 with --batch-mtp), the drafter loads shared weights and
+    /// buffers for `draft_slots()` while skipping its private K/V arena (slot drafters own per-slot K/V).
     bool load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
-              int64_t window = 32768, const MtpDrafter* shared = nullptr);
+              int64_t window = 32768, const MtpDrafter* shared = nullptr, bool skip_kv = false);
+    bool has_kv() const { return !kv_skipped_; }
     /// Estimated VRAM reserve (MiB) for the layer split search before `load()` runs: `base_mib` (1000 MiB) assumes
     /// Flash-Next's 512 S2 experts (~675 MiB) plus dense/KV overhead, and scales up only when `experts.bin` exceeds
     /// that baseline (so smaller 256-expert q4_lite packs are not over-reserved).
@@ -67,6 +73,10 @@ public:
     /// R9700 Phase-3 Breakthrough B: feed Target Layer 39 QSA selected cell IDs so blk.40 attends to
     /// <= 512 cells (top-K sparse + local window) constant from 4K to 128K instead of scanning 32K dense KV.
     void set_qsa_sel(const int32_t* sel_row_dev, int sel_cap) { qsa_sel_row_ = sel_row_dev; qsa_sel_cap_ = sel_cap; }
+    /// SWARM-MTP (STRATA_MTP_PREFIX_CASCADE=1, before load()): back solo + all slot drafters with a shared 1-layer
+    /// SharedKvArena of `cells` pooled cells (0 = off, default private K/V).
+    void set_shared_kv_cells(int64_t cells) { shared_kv_cells_ = cells > 0 ? cells : 0; }
+    const std::shared_ptr<SharedKvArena>& shared_kv_arena() const { return kv_arena_; }
     /// STRATA_ROUTE_RESIDENT_MTP=1 (EXPERIMENTAL, opt-in, changes the output): the draft layer's router is biased like
     /// the verifier's STRATA_ROUTE_RESIDENT, with `res_row` (a device residency row of 512 experts: slot or -1) as the
     /// table.  nullptr switches it off.
@@ -79,6 +89,9 @@ public:
     /// and borrow all execution buffers and head logits from the solo drafter's `draft_slots()` workspace.
     void set_kv_only_slot(bool on) { kv_only_slot_ = on; }
     bool kv_only_slot() const { return kv_only_slot_; }
+    /// STRATA_BATCH_MTP_INDIRECT=2 (opt-in, before load): widens ONLY the solo batch-slot workspace
+    /// (`bm_work_t_`) up to 16 while keeping `max_t_ <= kVerifyNarrowT` (8) untouched for solo draft/chain/prefill.
+    void set_batch_slot_cap(int cap) { bm_req_cap_ = cap; }
     /// --mtp-hnorm stream (opt-in; before the first draft or prefill): pre_fc_norm_hidden normalizes each
     /// hyper-connection stream on its own, as llama.cpp's qwen4exp MTP graph does, instead of one RMS over all four.
     void set_hnorm_per_stream(bool on) { hnorm_stream_ = on; }
@@ -113,6 +126,7 @@ public:
     }
     int max_t() const { return max_t_; }
     uint64_t vram_bytes() const { return vram_; }
+    bool owns_arena() const { return owns_arena_; }
 
     /// THE PROMPT ROOM (STRATA_MTP_ROOM_MIN).  The layer's 512 routed experts (708 MB) are read by the DECODE alone:
     /// `record_rest` is their only reader, and every prompt pass - the capture's K/V (record_front) and the prompt
@@ -312,13 +326,17 @@ private:
     bool ensure_batch_mtp_buffers(std::string& err, int64_t slot_cap_hint = 0);
     bool record_front_slots(int T, const int32_t* tok_d, const int32_t* step_d, const int32_t* pos_d,
                             const float* Rin_d, QsaState* const* states, cudaStream_t cs, std::string& err,
-                            const int32_t* pos_kv_d = nullptr);
+                            const int32_t* pos_kv_d = nullptr,
+                            const strata::kernels::QsaAttnPools* pools_d = nullptr);
     bool record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d, QsaState* const* states, cudaStream_t cs,
                            std::string& err, int64_t slot_window = -1, int64_t slot_cap = -1, int out_step = 0,
-                           const int32_t* floor_d = nullptr);
+                           const int32_t* floor_d = nullptr,
+                           const strata::kernels::QsaAttnPools* pools_d = nullptr,
+                           int kv_mode = 0, bool kv_fp8 = false);
     bool capture_batch_slots(const std::vector<uintptr_t>& key, int n_cu, QsaState* const* states_cu, int n_acc,
                              QsaState* const* states_acc, cudaGraphExec_t& out_exec, std::string& err,
-                             int64_t slot_window = -1, int64_t slot_cap = -1, int n_drafts = 1, bool has_floor = false);
+                             int64_t slot_window = -1, int64_t slot_cap = -1, int n_drafts = 1, bool has_floor = false,
+                             bool indirect = false, int kv_mode = 0, bool kv_fp8 = false);
     void norm_rope(float* data, const float* gamma, int rows, int cols, const int32_t* p, cudaStream_t cs);
     bool capture_prefill(int T, std::string& err);
     bool capture_prefill_dev(int T, std::string& err);   ///< E-4: without the mapped staging (inputs copied on device)
@@ -432,6 +450,10 @@ private:
     // Slot drafters borrow immutable weights and head; each still owns its state and scratch.
     bool owns_weights_ = true;
     bool owns_draft_head_ = true;
+    bool owns_arena_ = true;
+    bool owns_head_logits_ = true;
+    uint64_t arena_bytes_ = 0;
+    int64_t head_logits_cols_ = 0;
     bool dhead_plain_ = false;               ///< the subset is the main head's rows as gathered (no Q4_0 copy, no repack)
     void* state_arena_ = nullptr;
     QsaState st_;
@@ -454,6 +476,7 @@ private:
     int64_t window_ = 0;        // attention over the last window_ cells (0 = every cell)
     int64_t cell_floor_ = 0;    // KVA: no draft cell below this one is read or built (set_cell_floor)
     bool floor_on_ = false;     // enable_cell_floor: the attention goes through window_ids_floor
+    bool kv_skipped_ = false;   // true when loaded weight-only (no private state_arena_)
     int32_t *h_floor_ = nullptr, *m_floor_ = nullptr;   // the floor, mapped: the kernel reads it when it runs
     const int32_t* qsa_sel_row_ = nullptr;
     int qsa_sel_cap_ = 0;
@@ -500,7 +523,10 @@ private:
     // STRATA_BATCH_MTP_FUSED=1: lazily allocated only on first draft_slots() call (0 B when off)
     bool kv_only_slot_ = false;
     bool bm_ready_ = false;
+    int bm_req_cap_ = 0;
+    int bm_work_t_ = 0;
     int bm_max_t_ = 0;
+    bool bm_indirect_disabled_ = false;
     void* bm_arena_ = nullptr;
     float *bm_Rin_cu_ = nullptr, *bm_Rin_acc_ = nullptr;
     int32_t *bm_tok_ = nullptr, *bm_step_ = nullptr, *bm_pos_ = nullptr, *bm_pos_kv_ = nullptr, *bm_floor_ = nullptr;
@@ -515,6 +541,11 @@ private:
     uint8_t *bm_q8_adown_ = nullptr, *bm_q8_aup_ = nullptr, *bm_q8_ainj_ = nullptr;
     uint8_t *bm_q8_mdown_ = nullptr, *bm_q8_mup_ = nullptr, *bm_q8_minj_ = nullptr;
     uint8_t *bm_q8_hdown_ = nullptr, *bm_q8_hup_ = nullptr;
+    float* bm_cascade_scratch_ = nullptr;   // SWARM-MTP: aliases bm_attn_scratch_ or dedicated <= 64 MiB slice
+    int bm_cascade_slots_ = 0;
+    strata::kernels::QsaCascadeDesc *h_bm_cascade_ = nullptr, *m_bm_cascade_ = nullptr, *bm_cascade_ = nullptr;
+    int64_t shared_kv_cells_ = 0;
+    std::shared_ptr<SharedKvArena> kv_arena_;
     int32_t *h_bm_tok_ = nullptr, *m_bm_tok_ = nullptr;
     int32_t *h_bm_step_ = nullptr, *m_bm_step_ = nullptr;
     int32_t *h_bm_pos_ = nullptr, *m_bm_pos_ = nullptr;
@@ -522,6 +553,9 @@ private:
     int32_t *h_bm_floor_ = nullptr, *m_bm_floor_ = nullptr;
     int32_t *h_bm_out_ = nullptr, *m_bm_out_ = nullptr;
     float *h_bm_prob_ = nullptr, *m_bm_prob_ = nullptr;
+    // STRATA_BATCH_MTP_INDIRECT=1|2 (opt-in, default off): mapped+device indirect pool & R-row tables (0 B when off)
+    strata::kernels::QsaAttnPools *h_bm_pools_ = nullptr, *m_bm_pools_ = nullptr, *bm_pools_ = nullptr;
+    const float **h_bm_R_src_ = nullptr, **m_bm_R_src_ = nullptr, **bm_R_src_ = nullptr;
     std::map<std::vector<uintptr_t>, cudaGraphExec_t> bm_graphs_;
     std::map<std::vector<uintptr_t>, uint64_t> bm_used_;
     uint64_t bm_tick_ = 0;

@@ -136,6 +136,12 @@ void doorbell_publish_value(const float* x, const int32_t* ids, const float* wei
                             void* stream);
 void doorbell_publish_res(const float* x, const int32_t* ids, const int32_t* d_res, int n_expert, int64_t n, int64_t k,
                           float* x_out, int32_t* ids_out, uint32_t* d_seq, void* stream);
+/// Opt-in `STRATA_DEVICE_PCIE_FILL=1`: skips copying `x` (`xm`) and `ids` over PCIe when `*skip == ring`
+/// (the device planner already wrote `plan` and `*dev_skip_host = 1`), still advancing `*d_seq` to `ring`.
+/// On fallback (`*skip != ring`), publishes `ids` and `x` before advancing `*d_seq` to `ring`.
+void doorbell_publish_skip(const float* x, const int32_t* ids, int64_t n, int64_t k,
+                           float* x_out, int32_t* ids_out, uint32_t* d_seq,
+                           const uint32_t* skip, uint32_t ring, void* stream);
 /// SYCL: publishes launched or recorded while `on` store the payload with plain stores instead of uncached ones, for
 /// a caller that reads the payload only after the publishing kernel has ended (the stepped verify window).
 void doorbell_plain_payload(bool on);
@@ -166,5 +172,10 @@ struct MappedCopy {
     int64_t words = 0;
 };
 void copy_from_mapped_multi(const MappedCopy* copies, int n, void* stream);
+
+/// Graph-capturable indirect row gather: copies `row_floats` floats from `src_ptrs_d[r]`
+/// into `dst + r * row_floats` for `r = 0..n_rows-1` in one launch (replaces per-slot D2D memcpy).
+void gather_rows_indirect_f32(const float* const* src_ptrs_d, float* dst, int n_rows, int64_t row_floats,
+                              void* stream);
 
 }  // namespace strata::kernels

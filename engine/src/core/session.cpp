@@ -6,6 +6,8 @@
 #include "strata/core/progress.hpp"
 
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/qsa_select.hpp"
+#include "strata/kernels/e12_decode_contract.hpp"
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/loop_adapter.hpp"
 #endif
@@ -58,6 +60,44 @@ GdnElasticPool* gdn_pool_get(int32_t idx) {
     return g_gdn_pools[(size_t) idx].get();
 }
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+struct ScopedE12CaptureKey {
+    void* prev = nullptr;
+    explicit ScopedE12CaptureKey(void* key) : prev(strata::kernels::qsa_e12_decode_set_capture_key(key)) {}
+    ~ScopedE12CaptureKey() { (void) strata::kernels::qsa_e12_decode_set_capture_key(prev); }
+};
+
+void* next_e12_capture_tag() {
+    static std::atomic<uintptr_t> seq{1u};
+    return reinterpret_cast<void*>((seq.fetch_add(1u, std::memory_order_relaxed) << 1) | 1u);
+}
+
+bool prepare_e12_graph_scratch(const SessionState& s, int& out_dev, void*& out_tag, std::string& err,
+                               const char* caller) {
+    out_dev = -1;
+    out_tag = nullptr;
+    if (!strata::kernels::e12_decode::e12_decode_enabled() || s.qsa_alloc <= 0 || s.qsa_states == nullptr) {
+        return true;
+    }
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        dev = 0;
+    }
+    const QsaState& q0 = s.qsa_states[s.qsa_primary()];
+    const int64_t idx_blk = strata::kernels::qsa_real_shapes().idx_block;
+    const int64_t calc_blocks = (q0.max_cells / idx_blk) + 2;
+    const int64_t max_blocks = q0.idx_pooled_rows > calc_blocks ? q0.idx_pooled_rows : calc_blocks;
+    void* tag = next_e12_capture_tag();
+    if (!strata::kernels::qsa_e12_decode_prepare_scratch(dev, tag, /*nq_cap=*/1, max_blocks)) {
+        err = std::string(caller) + ": E12 decode scratch allocation failed";
+        return false;
+    }
+    out_dev = dev;
+    out_tag = tag;
+    return true;
+}
+#endif
 }  // namespace
 
 void session_set_slot_gdn_elastic(bool enabled) { g_slot_gdn_elastic = enabled; }
@@ -155,6 +195,7 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     const int64_t gdn_n = std::max<int64_t>((layer_hi - layer_lo) - std::max<int64_t>(q_hi - q_lo, 0), 0);
 #endif
     const bool ext_kv = shared_kv != nullptr && shared_kv->arena != nullptr;
+    const bool ext_idx = ext_kv && shared_kv->arena->idx_pooled_enabled;
     const bool ext_rope = shared_kv != nullptr && shared_kv->share_rope_from != nullptr;
     const bool omit_scr = shared_kv != nullptr && shared_kv->borrow_scratch;
     uint64_t n = 0;
@@ -163,8 +204,8 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     // One QSA state carries the RoPE table; the others borrow it (P7: 64 MiB per layer at 262K).
     // Slim/shared batch slots borrow the stage's main session RoPE table and omit single-token scratch.
     if (g.n_qsa_layers() > 0)
-        n += qsa_state_bytes(g, max_cells, !ext_rope, 0, ext_kv, true) +
-             (uint64_t) (q_n - 1) * qsa_state_bytes(g, max_cells, false, 0, ext_kv, !ext_kv);
+        n += qsa_state_bytes(g, max_cells, !ext_rope, 0, ext_kv, true, ext_idx) +
+             (uint64_t) (q_n - 1) * qsa_state_bytes(g, max_cells, false, 0, ext_kv, !ext_kv, ext_idx);
     if (!omit_scr) {
         n += qsa_buffers_bytes(g, max_cells);
         n += moe_buffers_bytes(g, k);
@@ -172,6 +213,20 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     }
     n += ple_hist_bytes();                       // the PLE's NG_HIST normalized history rows
     return align_up(n, SESSION_STATE_ALIGN) + 4096;
+}
+
+uint64_t session_kv_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo, int64_t layer_hi) {
+    if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
+    if (layer_lo < 0) layer_lo = 0;
+    const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
+    const int64_t q_n_range = layer_hi / I - layer_lo / I;
+#ifdef STRATA_WITH_LOOP
+    const int64_t extra_q = strata::kernels::loop_extra_qsa_slots(layer_lo, layer_hi, I);
+    const int64_t q_alloc = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0) + extra_q;
+#else
+    const int64_t q_alloc = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0);
+#endif
+    return q_alloc > 0 ? (uint64_t) q_alloc * qsa_state_host_bytes(g, max_cells) : 0;
 }
 
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
@@ -253,8 +308,9 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // same way, which is a coupling with nothing to gain.  Only the range's ordinals are initialized; the
     // rest stay value-initialized nulls.  The FIRST ALLOCATED one (the session's primary, ordinal qsa_ord0)
     // owns the RoPE table that the others - and the prefill staging identity, and the MTP drafter - borrow.
-    const uint64_t first = qsa_state_bytes(g, max_cells, ext_rope == nullptr, 0, ext_kv, true);
-    const uint64_t rest = qsa_state_bytes(g, max_cells, false, 0, ext_kv, !ext_kv);
+    const bool ext_idx = ext_kv && shared_kv->arena->idx_pooled_enabled;
+    const uint64_t first = qsa_state_bytes(g, max_cells, ext_rope == nullptr, 0, ext_kv, true, ext_idx);
+    const uint64_t rest = qsa_state_bytes(g, max_cells, false, 0, ext_kv, !ext_kv, ext_idx);
     s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? first + (uint64_t) (s.qsa_alloc - 1) * rest : 0);
 #ifdef STRATA_WITH_LOOP
     const int64_t qsa_arr_n = std::max<int64_t>(g.n_qsa_layers() + extra_q, s.qsa_ord0 + s.qsa_alloc);
@@ -304,7 +360,94 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // THE PLE HISTORY: NG_HIST rows of hc_dim floats, row-fastest.  Sequence state, carved here and zeroed by
     // `session_zero`; it survives every token, which is the whole point of a conv history.
     s.ple_hist = (float*) take(ple_hist_bytes());
+    s.meta_only = false;
     return used;
+}
+
+bool session_init_meta(const ModelGeometry& g, int64_t max_cells, int64_t k, SessionState& s,
+                       const SessionState& prototype, int64_t layer_lo, int64_t layer_hi) {
+    if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
+    if (layer_lo < 0) layer_lo = 0;
+    if (prototype.meta_only || prototype.layer_lo != layer_lo || prototype.layer_hi != layer_hi ||
+        prototype.max_cells != max_cells || prototype.k != k) {
+        return false;
+    }
+    const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
+    const int64_t q_n_range = layer_hi / I - layer_lo / I;
+#ifdef STRATA_WITH_LOOP
+    const int64_t extra_q = strata::kernels::loop_extra_qsa_slots(layer_lo, layer_hi, I);
+    const int64_t extra_g = strata::kernels::loop_extra_gdn_slots(layer_lo, layer_hi, I);
+    const int64_t q_alloc = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0) + extra_q;
+    const int64_t g_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0) + extra_g;
+#else
+    const int64_t q_alloc = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0);
+    const int64_t g_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0);
+#endif
+    const int64_t q_ord0 = layer_lo / I;
+    const int64_t g_ord0 = layer_lo - layer_lo / I;
+    if (prototype.qsa_ord0 != q_ord0 || prototype.qsa_alloc != q_alloc ||
+        prototype.gdn_ord0 != g_ord0 || prototype.gdn_alloc != g_alloc) {
+        return false;
+    }
+    if (q_alloc > 0 && prototype.qsa_states == nullptr) return false;
+
+    s.max_cells = max_cells;
+    s.k = k;
+    s.layer_lo = layer_lo;
+    s.layer_hi = layer_hi;
+    s.qsa_ord0 = q_ord0;
+    s.qsa_alloc = q_alloc;
+    s.gdn_ord0 = g_ord0;
+    s.gdn_alloc = g_alloc;
+
+    s.gdn = GdnBuffers{};
+    s.gdn_state = nullptr;
+    s.gdn_defer = nullptr;
+    s.gdn_defer_owner.reset();
+    s.gdn_defer_heads = 0;
+    s.gdn_defer_device = -1;
+    s.gdn_defer_layers = 0;
+    s.gdn_defer_state_stride = 0;
+    s.qsa_state_arena = nullptr;
+    s.qsa_buf_arena = nullptr;
+    s.qsa_bufs = QsaBuffers{};
+    s.moe_arena = nullptr;
+    s.moe = MoEBuffers{};
+    s.block_arena = nullptr;
+    s.block = BlockBuffers{};
+    s.ple_hist = nullptr;
+    s.R = nullptr;
+    s.shared_kv.reset();
+    s.borrowed_scratch = false;
+
+    delete[] s.qsa_states;
+#ifdef STRATA_WITH_LOOP
+    const int64_t qsa_arr_n = std::max<int64_t>(g.n_qsa_layers() + extra_q, s.qsa_ord0 + s.qsa_alloc);
+#else
+    const int64_t qsa_arr_n = std::max<int64_t>(g.n_qsa_layers(), s.qsa_ord0 + s.qsa_alloc);
+#endif
+    s.qsa_states = qsa_arr_n > 0 ? new QsaState[(size_t) qsa_arr_n]() : nullptr;
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+        const QsaState& src = prototype.qsa_states[s.qsa_ord0 + j];
+        QsaState& dst = s.qsa_states[s.qsa_ord0 + j];
+        dst.max_cells = src.max_cells;
+        dst.n_pages = src.n_pages;
+        dst.n_slots = src.n_slots;
+        dst.kv_mode = src.kv_mode;
+        dst.kv_int8 = src.kv_int8;
+        dst.kv_q4 = src.kv_q4;
+        dst.kv_hybrid = src.kv_hybrid;
+        dst.kv_rot = src.kv_rot;
+        dst.idx_pooled_rows = src.idx_pooled_rows;
+        dst.cos_tab = src.cos_tab;
+        dst.sin_tab = src.sin_tab;
+        dst.owns_rope = false;
+        dst.kv_elastic = -1;
+        dst.shared_kv.reset();
+        dst.shared_kv_layer_idx = -1;
+    }
+    s.meta_only = true;
+    return true;
 }
 
 bool SessionState::init_gdn_deferred(const ModelGeometry& g, int device, std::string& error) {
@@ -396,6 +539,11 @@ void session_release(SessionState& s) {
         }
         qsa_state_elastic_release(qs);
     }
+    if (s.meta_only) {
+        delete[] s.qsa_states;
+        s.qsa_states = nullptr;
+        s.meta_only = false;
+    }
 }
 
 #if defined(STRATA_GPU_METAL)
@@ -407,6 +555,10 @@ namespace strata::core {
 #endif
 
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream) {
+    if (s.meta_only) {
+        std::fprintf(stderr, "session_zero: cannot zero a metadata-only SessionState\n");
+        std::abort();
+    }
 #if defined(STRATA_GPU_METAL)
     // the running state lives in the Metal decode window; the session's own device buffers are not read there
     (void) g; (void) R_init; (void) stream;
@@ -485,6 +637,14 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
     }
     gr.split_captured = split;
     gr.n = 0;
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+    if (!prepare_e12_graph_scratch(s, gr.e12_scratch_dev, gr.e12_scratch_tag, err, "session_capture")) {
+        session_graphs_free(gr);
+        return false;
+    }
+    ScopedE12CaptureKey e12_scope(gr.e12_scratch_tag);
+#endif
 
     int64_t qsa_index = s.qsa_ord0;
     for (int64_t l = layer_lo; l < layer_hi; ++l) {
@@ -802,6 +962,13 @@ void session_graphs_free(SessionGraphs& gr) {
     gr.parts_dev = nullptr;
     gr.n = 0;
     gr.captured = false;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+    if (gr.e12_scratch_tag != nullptr) {
+        strata::kernels::qsa_e12_decode_release_scratch(gr.e12_scratch_dev, gr.e12_scratch_tag);
+        gr.e12_scratch_tag = nullptr;
+        gr.e12_scratch_dev = -1;
+    }
+#endif
 }
 
 bool SessionLoopScratch::init(size_t parts_bytes_in, std::string& err) {
@@ -1140,13 +1307,31 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
         err = "session_capture_token: the parts staging is not mapped pinned memory";
         return false;
     }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+    if (!prepare_e12_graph_scratch(s, tg.e12_scratch_dev, tg.e12_scratch_tag, err, "session_capture_token")) {
+        return false;
+    }
+    auto release_tg_e12 = [&]() {
+        if (tg.e12_scratch_tag != nullptr) {
+            strata::kernels::qsa_e12_decode_release_scratch(tg.e12_scratch_dev, tg.e12_scratch_tag);
+            tg.e12_scratch_tag = nullptr;
+            tg.e12_scratch_dev = -1;
+        }
+    };
+#else
+    auto release_tg_e12 = [&]() {};
+#endif
     cudaStream_t cs = nullptr;
-    if (cudaStreamCreate(&cs) != cudaSuccess) { err = "session_capture_token: stream create failed"; return false; }
+    if (cudaStreamCreate(&cs) != cudaSuccess) { release_tg_e12(); err = "session_capture_token: stream create failed"; return false; }
     if (cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         cudaStreamDestroy(cs);
+        release_tg_e12();
         err = "session_capture_token: begin capture failed";
         return false;
     }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+    ScopedE12CaptureKey e12_scope(tg.e12_scratch_tag);
+#endif
     int64_t qsa_index = 0;
     bool ok = true;
     for (int64_t l = 0; l < g.n_layers && ok; ++l) {
@@ -1178,14 +1363,16 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
     cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cs, &graph);
     cudaStreamDestroy(cs);
-    if (!ok) { if (graph) cudaGraphDestroy(graph); return false; }
+    if (!ok) { if (graph) cudaGraphDestroy(graph); release_tg_e12(); return false; }
     if (ce != cudaSuccess) {
+        release_tg_e12();
         err = std::string("session_capture_token: end capture: ") + cudaGetErrorString(ce);
         return false;
     }
     const cudaError_t ie = cudaGraphInstantiate(&tg.exec, graph, 0);
     cudaGraphDestroy(graph);
     if (ie != cudaSuccess) {
+        release_tg_e12();
         err = std::string("session_capture_token: instantiate: ") + cudaGetErrorString(ie);
         return false;
     }
@@ -1262,6 +1449,11 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
 
 void token_graph_free(TokenGraph& tg) {
     if (tg.exec) cudaGraphExecDestroy(tg.exec);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+    if (tg.e12_scratch_tag != nullptr) {
+        strata::kernels::qsa_e12_decode_release_scratch(tg.e12_scratch_dev, tg.e12_scratch_tag);
+    }
+#endif
     tg = TokenGraph{};
 }
 

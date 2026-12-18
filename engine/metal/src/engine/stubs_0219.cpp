@@ -54,6 +54,11 @@ bool qsa_block_scores_slot_groups(const QsaScoreGroups&, const float*, const int
     return false;
 }
 
+bool qsa_block_scores_slot_groups(const operations::SelectorOp&, const QsaScoreGroups&, const float*, const int32_t*, int64_t,
+                                  const QsaShapes&, float*, void*) {
+    return false;
+}
+
 }  // namespace strata::kernels
 
 namespace strata::prefill {

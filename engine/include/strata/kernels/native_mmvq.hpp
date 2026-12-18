@@ -158,10 +158,26 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
 /// bitwise the two calls. Returns false (nothing launched) where that is not the case (Q8_0, 2-8 columns only).
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
                       int n_in, int n_out, int ncols, void* stream);
+/// Opt-in 0-ULP Q8_0 INT8 Tensor Core v2 multi-matrix MMVQ (STRATA_Q8_TC_EXACT_V2=1|2|3, ncols = 5..16, sm_80+):
+/// evaluates 1, 2, or 3 Q8_0 matrices sharing x_q8_1 in ONE launch (bitwise native_mmvq's exact layout, +0 B VRAM).
+/// Returns false (nothing launched) when disabled, non-CUDA, packed, or ineligible.
+bool native_q8_0_tc_exact_v2_multi(const void* x_q8_1, int n_in, int ncols,
+                                   const void* w0, float* y0, int n0,
+                                   const void* w1, float* y1, int n1,
+                                   const void* w2, float* y2, int n2,
+                                   void* stream);
 
 // Fork F4 (Eddoursul): 2..4 columns also INTERLEAVED, so one 16-byte load reads a position of every column: CP = 2 (2
 // columns) or 4 (3-4), zero-padded; nb = n_in / 32 blocks; int32 bm[nb][8][CP] (block-major), int32 pm[8][nb][CP]
 // (position-major), float d[nb][CP] (each block's scale as the dots read it, __low2float of ds).
+/// 512-thread (2 CTAs/SM) single-pass 0-ULP Q8_0 Tensor Core multi-matrix MMVQ for T = 17..32
+/// (1..3 matrices sharing x_q8_1; CUDA sm_80+, opt-in via STRATA_T32_DENSE_EXACT=1|3 on MAX_T>16 builds).
+bool native_t32_dense_exact_q8_multi(const void* x_q8_1, int n_in, int ncols,
+                                     const void* w0, float* y0, int n0,
+                                     const void* w1, float* y1, int n1,
+                                     const void* w2, float* y2, int n2,
+                                     void* stream);
+
 constexpr int native_q8_1_il_cp(int ncols) { return ncols <= 2 ? 2 : ncols <= 4 ? 4 : 8; }
 std::size_t native_q8_1_il_bytes(int n_in, int ncols);
 // Writes the interleaved copy of 2..4 columns of plain q8_1 blocks (native_quantize_q8_1's, or a fused producer's)
@@ -183,5 +199,14 @@ void native_mmvq_il_tune(int rows);
 // Tests and benchmarks: the P1 / P2 kernel variant for every native_mmvq_il call (0: today's kernel, 2-6 as
 // STRATA_MMVQ_IL_PF; -1: the environment).
 void native_mmvq_il_pf(int pf);
+
+/// Single-pass 0-ULP Q8_0 Tensor Core multi-matrix MMVQ for T = 17..32 (1..3 matrices sharing x_q8_1;
+/// CUDA sm_80+, opt-in via STRATA_BATCH_WINDOW_PLANNER=1|2 on STRATA_WINDOW_MAX_T > 16 builds).
+/// Returns false without launching when disabled, unsupported, or outside T = 17..32.
+bool native_q8_0_tc_exact_w32_multi(const void* x_q8_1, int n_in, int ncols,
+                                    const void* w0, float* y0, int n0,
+                                    const void* w1, float* y1, int n1,
+                                    const void* w2, float* y2, int n2,
+                                    void* stream);
 
 } // namespace strata::kernels
