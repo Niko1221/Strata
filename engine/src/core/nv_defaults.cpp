@@ -536,7 +536,7 @@ std::vector<std::pair<std::string, std::string>> nv_mixed_default_env(
     };
     if (all_ampere_plus && !out.empty()) {
         if (!has_key("STRATA_ADAPT_LAG")) out.push_back({"STRATA_ADAPT_LAG", "2"});
-        // STRATA_PHOTON_KV stays opt-in (8 kernels/layer regresses short/medium-ctx decode & prefill).
+        // STRATA_PHOTON_KV is on by default (owner decision 2026-12-19); =0 turns it off (8 kernels/layer can regress short/medium-ctx decode & prefill).
         // STRATA_VERIFY_DEVICE_HITS=1 keeps expert hit dispatch on-device (zero host round-trips).
         // Enable automatically on mixed-arch Ampere+/Blackwell rigs with >= 24 GiB aggregate VRAM
         // (e.g., RTX 5060 Ti 16GB + RTX 3080 10GB = 25.9 GiB) where Q4 Lite 100% VRAM layer-split
