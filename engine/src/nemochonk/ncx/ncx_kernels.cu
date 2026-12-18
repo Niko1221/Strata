@@ -380,7 +380,9 @@ __global__ void k_expert_combine(const float* __restrict__ y, const float* __res
     }
 }
 
+#if !defined(STRATA_USE_HIP)  // Ampere (sm_86) int8 dp4a expert kernels: PTX inline asm, CUDA only
 #include "ncx_sm86_experts.cuh"
+#endif
 
 void (*g_probe)(const char*) = nullptr;
 int g_expert_i8 = 0;
@@ -397,11 +399,13 @@ void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pair
                          const uint8_t* e8p, ExpertScratch& sc, cudaStream_t st) {
     if (np <= 0) return;
     if (g_probe) g_probe("x_prep");
+#if !defined(STRATA_USE_HIP)
     if (g_expert_i8 && sc.aq && sc.as) {
         sm86q::launch_pairs_q(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, st, g_expert_mode, g_expert_i8);
         if (g_probe) g_probe("x_w2");
         return;
     }
+#endif
     if (g_expert_mode != 2) {
         const dim3 g1(4096 / (8 * g_w1r), np);
         if (g_expert_int8) {
@@ -616,10 +620,13 @@ __global__ void k_gemv_q8f(const int8_t* __restrict__ q, const float* __restrict
     if (lane == 0) y[row] = cvt_out<OutT>(acc);
 }
 bool gemv_fused_supported(int K) { return K == 1536 || K == 3072 || K == 4096 || K == 6144; }
+#if !defined(STRATA_USE_HIP)
 #include "ncx_sm86_trunk.cuh"
+#endif
 template <bool ACT, typename OutT>
 static void gemv_fused_dispatch(const int8_t* q, const float* sc, const __nv_bfloat16* x, int N, int K, bool fwht, float cs, OutT* y, cudaStream_t st) {
     const dim3 grid((N + 7) / 8);
+#if !defined(STRATA_USE_HIP)
     if (g_trunk_dp) {
         switch (K) {
             case 1536: sm86q::k_gemv_q8dp<1536, ACT, OutT><<<grid, 256, 0, st>>>(q, sc, x, N, fwht ? 1 : 0, cs, y); return;
@@ -629,6 +636,7 @@ static void gemv_fused_dispatch(const int8_t* q, const float* sc, const __nv_bfl
             default: break;
         }
     }
+#endif
     switch (K) {
         case 1536: k_gemv_q8f<1536, ACT, OutT><<<grid, 256, 0, st>>>(q, sc, x, N, fwht ? 1 : 0, cs, y); break;
         case 3072: k_gemv_q8f<3072, ACT, OutT><<<grid, 256, 0, st>>>(q, sc, x, N, fwht ? 1 : 0, cs, y); break;
