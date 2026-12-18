@@ -127,7 +127,9 @@ struct Tier {
     bool full = true;
     uint8_t* d_pool = nullptr;
     size_t slot_bytes = 0;
-    int nslots = 0, nscratch = 0;
+    int nslots = 0, nscratch = 0, nhot = 0;  // slots [0,nhot) exact-size hot slots, [nhot,nslots) uniform scratch slots
+    std::vector<size_t> slot_off;   // slot -> byte offset in d_pool
+    std::vector<uint32_t> slot_cap;  // slot -> capacity in bytes
     std::vector<int> slot_g;      // slot -> global expert (-1 free)
     std::vector<int> res;         // global expert -> slot (-1 not resident)
     std::vector<uint64_t> last;   // slot -> last use clock
@@ -470,7 +472,7 @@ struct Engine {
             uint32_t mx = 0;
             for (auto& x : pack.experts) mx = std::max(mx, x.bytes);
             p.nslots = (int)std::min<double>((double)pack.experts.size(), std::max(0.0, avail) * GIB / (double)mx);
-            p.experts = (double)p.nslots * mx / GIB;
+            p.experts = std::max(0.0, avail);  // exact-size slots: the whole budget is pool (see setup_experts)
         }
         p.total = fixed + p.experts;
         return p;
@@ -515,7 +517,7 @@ struct Engine {
     void setup_experts();
     void run_moe_pool(Layer& l, int T);
     void fetch_expert(int g, int slot);
-    int pick_victim(const std::vector<char>& protect, bool allow_hot);
+    int pick_victim(const std::vector<char>& protect, bool hot_region, uint32_t need);
     void forward(const int* ids, int T);
     void run_gdp(Layer& l, int T);
     void run_dsa(Dsa& d, int p0, int T);
@@ -812,11 +814,36 @@ void Engine::setup_experts() {
         return;
     }
     // ---- POOL ----
-    tier.nslots = (int)std::min<size_t>(total_experts, avail / tier.slot_bytes);
-    if (tier.nslots < 24) { std::fprintf(stderr, "[ncx] VRAM budget too small for the expert pool (%d slots)\n", tier.nslots); std::exit(6); }
-    tier.nscratch = std::min(std::max(acfg.scratch_min, tier.nslots / std::max(1, acfg.scratch_div)), acfg.scratch_max);
-    tier.nscratch = std::min(tier.nscratch, tier.nslots / 2);
-    const size_t pool_bytes = (size_t)tier.nslots * tier.slot_bytes;
+    // Exact-size packing: the hot slots are as large as the slab of the expert seeded into them (the pack mixes slab sizes from
+    // 1680 to 3264 KiB), the scratch slots used by prefill batches stay uniform at the largest size.
+    const size_t pool_bytes = avail & ~(size_t)16383;
+    const int neq = (int)std::min<size_t>(total_experts, pool_bytes / tier.slot_bytes);  // slots of the largest size that would fit
+    if (neq < 24) { std::fprintf(stderr, "[ncx] VRAM budget too small for the expert pool (%d slots)\n", neq); std::exit(6); }
+    tier.nscratch = std::min(std::max(acfg.scratch_min, neq / std::max(1, acfg.scratch_div)), acfg.scratch_max);
+    tier.nscratch = std::min(tier.nscratch, neq / 2);
+    std::vector<int> order(total_experts);
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return pack.experts[(size_t)a].p_hit > pack.experts[(size_t)b].p_hit; });
+    const size_t hot_bytes = pool_bytes - (size_t)tier.nscratch * tier.slot_bytes;
+    {
+        size_t off = 0;
+        int nh = 0;
+        for (int g : order) {
+            const uint32_t b = pack.experts[(size_t)g].bytes;
+            if (off + b > hot_bytes) break;
+            tier.slot_off.push_back(off);
+            tier.slot_cap.push_back(b);
+            off += b;
+            ++nh;
+        }
+        tier.nhot = nh;
+        for (int i = 0; i < tier.nscratch; ++i) {
+            tier.slot_off.push_back(off);
+            tier.slot_cap.push_back(tier.slot_bytes);
+            off += tier.slot_bytes;
+        }
+        tier.nslots = nh + tier.nscratch;
+    }
     planned_bytes = used_now + pool_bytes;
     tier.d_pool = dalloc<uint8_t>(pool_bytes, &bytes_experts);
     tier.slot_g.assign((size_t)tier.nslots, -1);
@@ -838,10 +865,6 @@ void Engine::setup_experts() {
             std::fprintf(stderr, "[ncx] CPU experts: %d threads (%s), misses of decode steps are computed in place from RAM; promotion after %d misses\n", thr, cpool->isa(), cpu_admit);
         }
     }
-    // hot order = routing prior of the pack (STRP p_hit)
-    std::vector<int> order(total_experts);
-    std::iota(order.begin(), order.end(), 0);
-    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return pack.experts[(size_t)a].p_hit > pack.experts[(size_t)b].p_hit; });
     // pinned host copy of the hottest slabs (RAM tier); the rest is read from the mmap'd pack (page cache / SSD)
     {
         double ram_budget_gib = ram_gib;
@@ -879,11 +902,11 @@ void Engine::setup_experts() {
         }
     }
     // seed the hot slots (everything but the scratch region) in descending prior order
-    const int hot_slots = tier.nslots - tier.nscratch;
+    const int hot_slots = tier.nhot;
     for (int s = 0; s < hot_slots && s < (int)order.size(); ++s) fetch_expert(order[(size_t)s], s), tier.res[(size_t)order[(size_t)s]] = s, tier.slot_g[(size_t)s] = order[(size_t)s], tier.last[(size_t)s] = 1;
     CK(cudaStreamSynchronize(st));
-    std::fprintf(stderr, "[ncx] experts: POOL %d slots x %.2f MiB (%.2f GiB VRAM; %d scratch), pinned RAM %.2f GiB, seeded %d hot experts in %.1fs\n", tier.nslots,
-                 tier.slot_bytes / 1048576.0, pool_bytes / 1073741824.0, tier.nscratch, tier.pin_bytes / 1073741824.0, std::min(hot_slots, (int)order.size()),
+    std::fprintf(stderr, "[ncx] experts: POOL %d exact-size hot slots + %d scratch x %.2f MiB (%.2f GiB VRAM), pinned RAM %.2f GiB, seeded %d hot experts in %.1fs\n", tier.nhot, tier.nscratch,
+                 tier.slot_bytes / 1048576.0, pool_bytes / 1073741824.0, tier.pin_bytes / 1073741824.0, std::min(hot_slots, (int)order.size()),
                  now_s() - t0);
 }
 
@@ -904,27 +927,32 @@ void Engine::fetch_expert(int g, int slot) {
         if (tier.stage_used[si]) CK(cudaEventSynchronize(tier.stage_ev[si]));
         uint8_t* hb = tier.h_stage + (size_t)si * tier.slot_bytes;
         if (!pack.pread_all(hb, x.off, x.bytes)) { std::fprintf(stderr, "expert read failed\n"); std::exit(8); }
-        CK(cudaMemcpyAsync(tier.d_pool + (size_t)slot * tier.slot_bytes, hb, x.bytes, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(tier.d_pool + tier.slot_off[(size_t)slot], hb, x.bytes, cudaMemcpyHostToDevice, st));
         CK(cudaEventRecord(tier.stage_ev[si], st));
         tier.stage_used[si] = true;
         tier.fetch_bytes += x.bytes;
         return;
     }
-    CK(cudaMemcpyAsync(tier.d_pool + (size_t)slot * tier.slot_bytes, src, x.bytes, cudaMemcpyHostToDevice, st));
+    CK(cudaMemcpyAsync(tier.d_pool + tier.slot_off[(size_t)slot], src, x.bytes, cudaMemcpyHostToDevice, st));
     tier.fetch_bytes += x.bytes;
 }
 
 // least recently used slot that is not protected (hot region only unless allow_scratch)
-int Engine::pick_victim(const std::vector<char>& protect, bool hot_region) {
-    const int lo = hot_region ? 0 : tier.nslots - tier.nscratch;
-    const int hi = hot_region ? tier.nslots - tier.nscratch : tier.nslots;
-    int best = -1;
-    uint64_t bl = ~0ull;
+int Engine::pick_victim(const std::vector<char>& protect, bool hot_region, uint32_t need) {
+    const int lo = hot_region ? 0 : tier.nhot;
+    const int hi = hot_region ? tier.nhot : tier.nslots;
+    // slots are exact-size: take the LRU slot of the same size class first, else the LRU of any slot that is large enough
+    int best = -1, best_any = -1;
+    uint64_t bl = ~0ull, bl_any = ~0ull;
     for (int s = lo; s < hi; ++s) {
         if (protect[(size_t)s]) continue;
-        if (tier.last[(size_t)s] < bl) { bl = tier.last[(size_t)s]; best = s; }
+        const uint32_t cap = tier.slot_cap[(size_t)s];
+        if (cap < need) continue;
+        const uint64_t lu = tier.last[(size_t)s];
+        if (cap == need) { if (lu < bl) { bl = lu; best = s; } }
+        else if (lu < bl_any) { bl_any = lu; best_any = s; }
     }
-    return best;
+    return best >= 0 ? best : best_any;
 }
 
 // MoE routed branch in POOL mode: needs the router ids on the host
@@ -954,7 +982,7 @@ void Engine::run_moe_pool(Layer& l, int T) {
         for (int e : experts) {
             const int g = base_g + e;
             ncx::ExpDesc d = h_tab_meta[(size_t)g];
-            d.base = tier.d_pool + (size_t)tier.res[(size_t)g] * tier.slot_bytes;
+            d.base = tier.d_pool + tier.slot_off[(size_t)tier.res[(size_t)g]];
             tab[(size_t)e] = d;
             for (int p : by_e[(size_t)e]) pairs.push_back(p);
         }
@@ -1000,11 +1028,11 @@ void Engine::run_moe_pool(Layer& l, int T) {
         std::vector<int> grp;
         std::vector<char> protect((size_t)tier.nslots, 0);
         const bool hot = decode_like;
-        const int cap = hot ? (tier.nslots - tier.nscratch) : tier.nscratch;
+        const int cap = hot ? tier.nhot : tier.nscratch;
         while (i < missing.size() && (int)grp.size() < cap) {
             const int e = missing[i++];
             const int g = base_g + e;
-            int s = pick_victim(protect, hot);
+            int s = pick_victim(protect, hot, pack.experts[(size_t)g].bytes);
             if (s < 0) { --i; break; }
             protect[(size_t)s] = 1;
             if (tier.slot_g[(size_t)s] >= 0) tier.res[(size_t)tier.slot_g[(size_t)s]] = -1;
