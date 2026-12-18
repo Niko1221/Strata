@@ -63,7 +63,7 @@ test('the page: Settings has the row, the component offers the choices, the host
   const index = readFileSync(new URL('../server/index.mjs', import.meta.url), 'utf8');
   assert.match(index, /maxHelpers: \(\) => maxHelpersCap\(store\.get\(\)\.agentChat\?\.maxHelpers\)/);
   assert.match(index, /path === '\/api\/agent\/max-helpers' && method === 'POST'/);
-  assert.match(readFileSync(new URL('../server/store.mjs', import.meta.url), 'utf8'), /agentChat: \{ thresholdRatio: null, headroomFraction: null, helperLimitMin: null, maxHelpers: null \}/);
+  assert.match(readFileSync(new URL('../server/store.mjs', import.meta.url), 'utf8'), /agentChat: \{ thresholdRatio: null, headroomFraction: null, helperLimitMin: null, maxHelpers: null, helperModel: null \}/);
 });
 
 test('the texts are in the catalog in all ten languages', () => {
