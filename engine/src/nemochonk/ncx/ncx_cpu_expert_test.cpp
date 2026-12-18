@@ -156,6 +156,7 @@ int main(int argc, char** argv) {
     int n_acc = 60, n_bench = 480, iters = 3, seed = 1;
     bool gpu = false, indep = false;
     int stress = 0;
+    bool lat_only = false;
     std::vector<int> thr = {1, 8, 16};
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
@@ -167,6 +168,7 @@ int main(int argc, char** argv) {
         else if (a == "--gpu") gpu = true;
         else if (a == "--indep") indep = true;
         else if (a == "--stress") stress = std::atoi(nx());
+        else if (a == "--lat-only") lat_only = true;
         else if (a == "--threads") {
             thr.clear();
             std::string s = nx();
@@ -461,8 +463,8 @@ int main(int argc, char** argv) {
             auto jobs = make_jobs(bench_ids, bench_ptr, zb.data(), L, yb.data());
             pool.run(jobs.data(), NB);  // warm (page-in)
             double best = 1e30;
-            for (int it = 0; it < iters; ++it) { const double a = now_s(); pool.run(jobs.data(), NB); best = std::min(best, now_s() - a); }
-            std::printf("%-7s %3d %-10s %5d %10.2f %10.0f %10.2f\n", isa, T, "batch-all", NB, best * 1e3, NB / best, bench_bytes / best / 1073741824.0);
+            for (int it = 0; it < (lat_only ? 0 : iters); ++it) { const double a = now_s(); pool.run(jobs.data(), NB); best = std::min(best, now_s() - a); }
+            if (!lat_only) std::printf("%-7s %3d %-10s %5d %10.2f %10.0f %10.2f\n", isa, T, "batch-all", NB, best * 1e3, NB / best, bench_bytes / best / 1073741824.0);
             if (T > 1 && indep) {
                 // scaling check without the shared pool: T plain threads, each with a 1-thread pool on its own slice
                 std::vector<std::unique_ptr<ncx::NcxCpuExpertPool>> pp;
@@ -488,6 +490,7 @@ int main(int argc, char** argv) {
             std::map<std::pair<int, int>, std::vector<int>> pj;
             for (int j = 0; j < NB; ++j) pj[{jobs[(size_t)j].c1, jobs[(size_t)j].c2}].push_back(j);
             for (auto& kv : pj) {
+                if (lat_only) break;
                 std::vector<ncx::NcxCpuExpertJob> sub;
                 uint64_t by = 0;
                 for (int j : kv.second) { sub.push_back(jobs[(size_t)j]); by += pk.experts[bench_ids[(size_t)j]].bytes; }
@@ -497,7 +500,7 @@ int main(int argc, char** argv) {
                             sub.size() / b2, by / b2 / 1073741824.0);
             }
             // decode-like latency: runs of 1 and 4 experts, cycling over the bench set (cold in cache)
-            for (int nper : {1, 4}) {
+            for (int nper : {1, 2, 4, 10}) {
                 const int runs = std::min(NB / nper, 96);
                 uint64_t by = 0;
                 const double a = now_s();
@@ -511,7 +514,7 @@ int main(int argc, char** argv) {
                 std::printf("%-7s %3d %-10s %5d %10.3f %10.0f %10.2f\n", isa, T, m, nper, dt / runs * 1e3, runs * nper / dt, by / dt / 1073741824.0);
             }
             // multi-token: E experts x M tokens per run (prefill / speculative batch); experts/s counts token-expert evals
-            if (std::strcmp(isa, "avx512q") != 0) {
+            if (!lat_only && std::strcmp(isa, "avx512q") != 0) {
                 const int E = std::max(1, std::min(60, NB / 8));
                 uint64_t by = 0;
                 for (int e = 0; e < E; ++e) by += pk.experts[bench_ids[(size_t)e]].bytes;

@@ -1,7 +1,7 @@
 // ncx_cpu_expert_avx2.cpp - AVX2+FMA+F16C row kernels for the CPU expert path (compiled with -mavx2 -mfma -mf16c,
 // called only after a runtime CPU check). Float activations; weights are decoded to float in registers:
 //   S2_E8P: 8 weights = one (idx, sign) byte pair -> float magnitude row from a 256x8 table, sign by xor with a
-//           256x8 sign-mask table
+//           256x8 sign-mask table; two rows per pass share the activation loads
 //   S3_K:   8 weights = 2 low-bit bytes + 1 high-bit byte -> (q-3.5) from two small float tables, added
 //   MXFP4:  32 weights = 16 nibble bytes -> pshufb with the 2x E2M1 int8 LUT (idea from PR #10138 nc_cpu_mxfp4_avx2.cpp)
 //           -> int32 -> float, one FMA per 8, block scale 0.5*2^(e-127)
@@ -25,32 +25,35 @@ inline float sb_scale(const uint8_t* sb, int j) {
     return D * ((float)sb[2 + j] * (1.0f / 255.0f));
 }
 
-inline float row_e8p(const Tables& T, const uint8_t* rowp, int nsb, const float* x) {
-    __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+// R rows at once (x loaded once per group for all rows); the 16 (idx, sign) bytes of a 64-weight sub-block come in as
+// two u64 and are split with shifts instead of 16 byte loads
+template <int R>
+inline void rows_e8p_r(const Tables& T, const uint8_t* rowp0, size_t rowb, int nsb, const float* x, float* out) {
+    __m256 acc[R];
+    for (int r = 0; r < R; ++r) acc[r] = _mm256_setzero_ps();
     for (int s = 0; s < nsb; ++s) {
-        const uint8_t* sb = rowp + (size_t)s * 70;
-        const uint8_t* q = sb + 6;
         const float* xs = x + s * 256;
         for (int j = 0; j < 4; ++j) {
-            __m256 b[4];
-            for (int u = 0; u < 4; ++u) {
-                const int g = 8 * j + u;
-                const __m256 w = _mm256_xor_ps(_mm256_load_ps(T.e8p_mag[q[2 * g]]),
-                                               _mm256_castsi256_ps(_mm256_load_si256((const __m256i*)T.sign8[q[2 * g + 1]])));
-                b[u] = _mm256_mul_ps(w, _mm256_loadu_ps(xs + 8 * g));
+            uint64_t qw[R][2];
+            for (int r = 0; r < R; ++r) std::memcpy(qw[r], rowp0 + (size_t)r * rowb + (size_t)s * 70 + 6 + 16 * j, 16);
+            __m256 b[R][2];
+            for (int u = 0; u < 8; ++u) {
+                const __m256 xv = _mm256_loadu_ps(xs + 64 * j + 8 * u);
+                for (int r = 0; r < R; ++r) {
+                    const uint32_t pr = (uint32_t)(qw[r][u >> 2] >> (16 * (u & 3)));
+                    const __m256 w = _mm256_xor_ps(_mm256_load_ps(T.e8p_mag[pr & 0xFFu]),
+                                                   _mm256_castsi256_ps(_mm256_load_si256((const __m256i*)T.sign8[(pr >> 8) & 0xFFu])));
+                    if (u < 2) b[r][u] = _mm256_mul_ps(w, xv);
+                    else b[r][u & 1] = _mm256_fmadd_ps(w, xv, b[r][u & 1]);
+                }
             }
-            for (int u = 0; u < 4; ++u) {
-                const int g = 8 * j + 4 + u;
-                const __m256 w = _mm256_xor_ps(_mm256_load_ps(T.e8p_mag[q[2 * g]]),
-                                               _mm256_castsi256_ps(_mm256_load_si256((const __m256i*)T.sign8[q[2 * g + 1]])));
-                b[u] = _mm256_fmadd_ps(w, _mm256_loadu_ps(xs + 8 * g), b[u]);
+            for (int r = 0; r < R; ++r) {
+                const uint8_t* sb = rowp0 + (size_t)r * rowb + (size_t)s * 70;
+                acc[r] = _mm256_fmadd_ps(_mm256_add_ps(b[r][0], b[r][1]), _mm256_set1_ps(sb_scale(sb, j)), acc[r]);
             }
-            const __m256 blk = _mm256_add_ps(_mm256_add_ps(b[0], b[1]), _mm256_add_ps(b[2], b[3]));
-            if (j & 1) acc1 = _mm256_fmadd_ps(blk, _mm256_set1_ps(sb_scale(sb, j)), acc1);
-            else acc0 = _mm256_fmadd_ps(blk, _mm256_set1_ps(sb_scale(sb, j)), acc0);
         }
     }
-    return hsum8(_mm256_add_ps(acc0, acc1));
+    for (int r = 0; r < R; ++r) out[r] = hsum8(acc[r]);
 }
 
 inline float row_s3(const Tables& T, const uint8_t* rowp, int nsb, const float* x) {
@@ -122,9 +125,15 @@ void rows_dot_avx2(const Tables& T, int code, const uint8_t* base, int rows, int
     if ((code == DC_E8P || code == DC_S3) && (K & 255) == 0) {
         const int nsb = K >> 8;
         const size_t rowb = (size_t)nsb * (size_t)sb_bytes(code);
+        if (code == DC_E8P) {
+            int i = 0;
+            for (; i + 2 <= nrows; i += 2) rows_e8p_r<2>(T, base + (size_t)(r0 + i) * rowb, rowb, nsb, x, out + i);
+            if (i < nrows) rows_e8p_r<1>(T, base + (size_t)(r0 + i) * rowb, rowb, nsb, x, out + i);
+            return;
+        }
         for (int i = 0; i < nrows; ++i) {
             const uint8_t* rowp = base + (size_t)(r0 + i) * rowb;
-            out[i] = code == DC_E8P ? row_e8p(T, rowp, nsb, x) : row_s3(T, rowp, nsb, x);
+            out[i] = row_s3(T, rowp, nsb, x);
         }
         return;
     }

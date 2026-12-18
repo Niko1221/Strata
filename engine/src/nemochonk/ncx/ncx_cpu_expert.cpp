@@ -175,6 +175,7 @@ struct NcxCpuExpertPool::Impl {
     const char* isa_name = "scalar";
     int nthreads = 1;
     int spin_us = 200;
+    int items_per_thread = 4;  // row-split layout: target items per thread per phase (env NCX_CPU_ITEMS)
     std::vector<std::thread> workers;
 
     // unclaimed items of the open batch; CLOSED (negative) between batches (see work())
@@ -350,6 +351,7 @@ NcxCpuExpertPool::NcxCpuExpertPool(int threads, const uint8_t* e8p) : p_(new Imp
     I.T.build(e8p);
     I.nthreads = std::max(1, threads);
     if (const char* s = std::getenv("NCX_CPU_SPIN_US")) I.spin_us = std::max(0, std::atoi(s));
+    if (const char* s = std::getenv("NCX_CPU_ITEMS")) I.items_per_thread = std::max(1, std::atoi(s));
     const char* force = std::getenv("NCX_CPU_ISA");
     if (!(force && force_isa(force))) {
         if (!force_isa("avx512") && !force_isa("avx2")) force_isa("scalar");
@@ -435,7 +437,7 @@ void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n) {
     I.m1 = 1;
     I.m2 = 1;
     if (!I.whole) {
-        const int want = 4 * nt;
+        const int want = I.items_per_thread * nt;
         while (I.m1 < 8 && nu * (P1_ITEMS / (I.m1 * 2)) >= want) I.m1 *= 2;
         for (int c : {2, 3, 4, 6, 8, 12})
             if (nu * (P2_ITEMS / c) >= want) I.m2 = c;
