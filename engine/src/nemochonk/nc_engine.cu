@@ -2358,8 +2358,11 @@ struct NcEngine::Impl {
                 }
                 for (const auto& kv : hot) plan.promote_candidates.push_back(kv.second);
             }
-            const bool use_mxfp4_tc = (T >= 32 && g.sm_version >= 80 && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4);
-            const size_t max_gpu_g = use_mxfp4_tc ? 64 : ((cfg.expert_latent_dim > 1024) ? 4 : 8);
+            const bool mxfp4_tc_shape = (!m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4 &&
+                                         (cfg.expert_latent_dim & 31) == 0 && (cfg.expert_hidden_dim & 31) == 0);
+            const size_t base_gpu_g = (cfg.expert_latent_dim > 1024) ? 4 : 8;
+            const size_t max_gpu_g  = (T >= 32 && g.sm_version >= 80 && mxfp4_tc_shape) ? 64 : base_gpu_g;
+            const size_t max_peer_g = (T >= 32 && peer.active() && peer.sm_version >= 80 && mxfp4_tc_shape) ? 64 : base_gpu_g;
             int tok_off = 0, grp_cnt = 0;
             int p_tok_off = 0, p_grp_cnt = 0;
             for (int e = 0; e < E; ++e) {
@@ -2387,8 +2390,8 @@ struct NcEngine::Impl {
                     const auto& pb = peer_buckets[(size_t)e];
                     if (!pb.empty()) {
                         int pslot = m.peer_expert_to_slot[(size_t)e];
-                        for (size_t i = 0; i < pb.size(); i += max_gpu_g) {
-                            int c = (int)std::min<size_t>(max_gpu_g, pb.size() - i);
+                        for (size_t i = 0; i < pb.size(); i += max_peer_g) {
+                            int c = (int)std::min<size_t>(max_peer_g, pb.size() - i);
                             GpuExpertGroup grp;
                             grp.w1_packed  = m.peer_w1_p(pslot, m.eb);
                             grp.w1_scale   = m.peer_w1_s(pslot, m.eb);

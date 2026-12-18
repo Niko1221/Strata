@@ -1147,7 +1147,9 @@ private:
                 return false;
             }
             // Keep tokenizer tokens & types in full; skip huge tokenizer.ggml.merges array (532K strings) since Tekken uses vocab rank order!
-            const bool keep_large = (key == "tokenizer.ggml.tokens" || key == "tokenizer.ggml.token_type");
+            static const char* const kTokKey = "tokenizer.ggml.tokens";
+            static const char* const kTypKey = "tokenizer.ggml.token_type";
+            const bool keep_large = (std::strcmp(key.c_str(), kTokKey) == 0 || std::strcmp(key.c_str(), kTypKey) == 0);
             GgufMetaVal val;
             if (!read_meta_val(ifs, vt, val, keep_large, 0)) {
                 err = "failed parsing GGUF KV value for key " + key + " in " + path;

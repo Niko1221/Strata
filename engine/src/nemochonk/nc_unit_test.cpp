@@ -1590,6 +1590,8 @@ static bool test_eprof_peer_interleave_placement() {
     }
     std::printf("[PASS/CHECK] eprof + Peer 1:1 balanced placement (5 cases, bijection + monotonic + 50/50 top split): OK\n");
     return true;
+}
+
 static bool test_gpu_sampling() {
     const int V = 262144;
     std::vector<float> h_logits(V, -20.0f);
@@ -1632,6 +1634,8 @@ static bool test_gpu_sampling() {
     std::printf("[%s] GPU Sampling (V=%d): c100=%d c200=%d bad=%d filtered_cnt=%d\n",
                 pass ? "PASS/CHECK" : "FAIL", V, c100, c200, bad, cnt);
     return pass;
+}
+
 static bool test_mxfp4_tc_grouped_parity() {
     const int T = 32, L = 768, I = 768;
     const float clamp_s = 16.0f;
@@ -1778,10 +1782,10 @@ static bool test_mmproj_gguf() {
         std::printf("[FAIL] mmproj encode_rgb should fail when unloaded\n");
         return false;
     }
-    const char* mp = "D:/StrataModels/mmproj-q8_0.gguf";
-    FILE* fp = std::fopen(mp, "rb");
+    const char* mp = std::getenv("STRATA_TEST_MMPROJ");
+    FILE* fp = (mp && mp[0]) ? std::fopen(mp, "rb") : nullptr;
     if (!fp) {
-        std::printf("[PASS/CHECK] mmproj GGUF guard OK (mmproj-q8_0.gguf not present, skipped live encode)\n");
+        std::printf("[PASS/CHECK] mmproj GGUF guard OK (STRATA_TEST_MMPROJ unset, skipped live encode)\n");
         return true;
     }
     std::fclose(fp);
