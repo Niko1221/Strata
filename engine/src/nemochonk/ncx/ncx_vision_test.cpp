@@ -87,6 +87,7 @@ int main(int argc, char** argv) {
     }
     std::string why;
     const bool gpu = ncx_vision_pick_gpu(mode, dev, &why);
+    if (!gpu) why += std::string(", ") + ncx_vision_cpu_isa();
     std::printf("image %dx%d -> %d patches, %d tokens; path: %s (%s), activations %s\n", h, w, (h / 14) * (w / 14), (h / 28) * (w / 28),
                 gpu ? "GPU" : "CPU", why.c_str(), !fp32 ? "bf16" : (tf32 && gpu) ? "fp32, TF32 GEMMs" : "fp32");
     NcxVision vis;

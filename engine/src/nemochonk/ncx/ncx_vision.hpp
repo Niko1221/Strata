@@ -66,3 +66,6 @@ bool ncx_vision_pick_gpu(const std::string& mode, int cuda_device, std::string* 
 // multiple of 28 (mistral_common ImageEncoder rule). chw receives [3, H, W]; out_h/out_w the final size.
 bool ncx_load_image_rgb(const std::string& path, int target_h, int target_w, std::vector<float>& chw,
                         int* out_h = nullptr, int* out_w = nullptr, int max_side = 1540);
+
+// "avx512" | "avx2" | "scalar": the kernel set the CPU path uses on this machine (env NCXV_NO_AVX512=1 skips AVX-512)
+const char* ncx_vision_cpu_isa();

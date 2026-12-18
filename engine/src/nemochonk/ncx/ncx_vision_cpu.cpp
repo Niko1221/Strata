@@ -4,6 +4,7 @@
 #include "ncx_vision_cpu.hpp"
 
 #include "ncx_pack.hpp"
+#include "ncx_vision.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -17,8 +18,10 @@
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <intrin.h>
 #define NCXV_AVX2
+#define NCXV_AVX512
 #else
 #define NCXV_AVX2 __attribute__((target("avx2,fma")))
+#define NCXV_AVX512 __attribute__((target("avx512f")))
 #endif
 #else
 #define NCXV_X86 0
@@ -106,6 +109,25 @@ bool avx2_available() {
 #endif
 }
 static const bool g_avx2 = avx2_available();
+
+static bool avx512_available() {
+    if (!g_avx2) return false;
+    if (const char* e = std::getenv("NCXV_NO_AVX512"))
+        if (e[0] == '1') return false;
+#if NCXV_X86
+#if defined(_MSC_VER) && !defined(__clang__)
+    int r[4];
+    __cpuidex(r, 7, 0);
+    if (!((r[1] >> 16) & 1)) return false;          // avx512f
+    return (_xgetbv(0) & 0xE6) == 0xE6;              // xmm, ymm, opmask, zmm state enabled
+#else
+    return __builtin_cpu_supports("avx512f");
+#endif
+#else
+    return false;
+#endif
+}
+static const bool g_avx512 = avx512_available();
 
 // ------------------------------------------------------------------------------------------------
 // packing
@@ -236,9 +258,62 @@ NCXV_AVX2 static void deq_avx2(const int8_t* q, const float* s, int k0, int kc, 
         _mm256_storeu_ps(wb + k * 16 + 8, _mm256_mul_ps(hi, _mm256_loadu_ps(sg + 8)));
     }
 }
+
+// AVX-512: 12 rows x 1 or 2 panels (16 or 32 columns), named zmm accumulators
+#define NCXV_R12(M) M(0) M(1) M(2) M(3) M(4) M(5) M(6) M(7) M(8) M(9) M(10) M(11)
+template <int NPAN>
+NCXV_AVX512 static void ukr512(const float* X, size_t ldx, const float* w0p, const float* w1p, int kc, float* C, size_t ldc, bool acc) {
+#define NCXV_DECL(i) __m512 a##i, b##i; const float* x##i = X + (i) * ldx;
+    NCXV_R12(NCXV_DECL)
+#undef NCXV_DECL
+    if (acc) {
+#define NCXV_LD(i) a##i = _mm512_loadu_ps(C + (i) * ldc); b##i = NPAN == 2 ? _mm512_loadu_ps(C + (i) * ldc + 16) : _mm512_setzero_ps();
+        NCXV_R12(NCXV_LD)
+#undef NCXV_LD
+    } else {
+#define NCXV_Z(i) a##i = _mm512_setzero_ps(); b##i = _mm512_setzero_ps();
+        NCXV_R12(NCXV_Z)
+#undef NCXV_Z
+    }
+    for (int k = 0; k < kc; ++k) {
+        const __m512 w0 = _mm512_loadu_ps(w0p + k * 16);
+        const __m512 w1 = NPAN == 2 ? _mm512_loadu_ps(w1p + k * 16) : w0;
+#define NCXV_FM(i)                                         \
+    {                                                      \
+        const __m512 x = _mm512_set1_ps(x##i[k]);          \
+        a##i = _mm512_fmadd_ps(x, w0, a##i);               \
+        if (NPAN == 2) b##i = _mm512_fmadd_ps(x, w1, b##i); \
+    }
+        NCXV_R12(NCXV_FM)
+#undef NCXV_FM
+    }
+#define NCXV_ST(i) _mm512_storeu_ps(C + (i) * ldc, a##i); if (NPAN == 2) _mm512_storeu_ps(C + (i) * ldc + 16, b##i);
+    NCXV_R12(NCXV_ST)
+#undef NCXV_ST
+}
+
+// mr (1..12) rows x np (1 or 2) panels; remainder rows through zero-padded copies
+static void ukr12(int mr, int np, const float* X, size_t ldx, const float* w0, const float* w1, int kc, float* C, size_t ldc, bool acc) {
+    if (mr == 12) {
+        if (np == 2) ukr512<2>(X, ldx, w0, w1, kc, C, ldc, acc);
+        else ukr512<1>(X, ldx, w0, w0, kc, C, ldc, acc);
+        return;
+    }
+    alignas(64) float xt[12 * KC];
+    alignas(64) float ct[12 * 32];
+    const int nc = 16 * np;
+    for (int i = 0; i < 12; ++i) {
+        for (int k = 0; k < kc; ++k) xt[i * KC + k] = i < mr ? X[i * ldx + k] : 0.f;
+        for (int j = 0; j < nc; ++j) ct[i * 32 + j] = (i < mr && acc) ? C[i * ldc + j] : 0.f;
+    }
+    if (np == 2) ukr512<2>(xt, KC, w0, w1, kc, ct, 32, acc);
+    else ukr512<1>(xt, KC, w0, w0, kc, ct, 32, acc);
+    for (int i = 0; i < mr; ++i)
+        for (int j = 0; j < nc; ++j) C[i * ldc + j] = ct[i * 32 + j];
+}
 #endif
 
-static void ukr(int mr, const float* X, size_t ldx, const float* wb, int kc, float* C, size_t ldc, bool acc) {
+static void ukr(int mr,const float* X, size_t ldx, const float* wb, int kc, float* C, size_t ldc, bool acc) {
 #if NCXV_X86
     if (g_avx2) {
         if (mr == 6) {
@@ -290,8 +365,14 @@ void cpu_linear(Pool& pool, const CpuMat& W, const float* X, int M, size_t ldx, 
     const int npan = N / 16;
     const int ngrp = (npan + NP - 1) / NP;
     const int nth = pool.size();
-    int mch = std::max(1, std::min((3 * nth + ngrp - 1) / ngrp, (M + 5) / 6));
-    int MB = ((M + mch - 1) / mch + 5) / 6 * 6;
+#if NCXV_X86
+    const bool z = g_avx512;
+#else
+    const bool z = false;
+#endif
+    const int MR = z ? 12 : 6;
+    int mch = std::max(1, std::min((3 * nth + ngrp - 1) / ngrp, (M + MR - 1) / MR));
+    int MB = ((M + mch - 1) / mch + MR - 1) / MR * MR;
     mch = (M + MB - 1) / MB;
     pool.run(ngrp * mch, [&](int task, int) {
         alignas(32) static thread_local float wbuf[NP][KC * 16];
@@ -316,9 +397,18 @@ void cpu_linear(Pool& pool, const CpuMat& W, const float* X, int M, size_t ldx, 
                     wb[j] = W.f.data() + ((size_t)nb * Kp + k0) * 16;
                 }
             }
-            for (int m0 = mlo; m0 < mhi; m0 += 6) {
-                const int mr = std::min(6, mhi - m0);
+            for (int m0 = mlo; m0 < mhi; m0 += MR) {
+                const int mr = std::min(MR, mhi - m0);
                 const float* xt = Xp + (size_t)m0 * ldp + k0;
+#if NCXV_X86
+                if (z) {
+                    for (int j = 0; j < np; j += 2) {
+                        const int n2 = std::min(2, np - j);
+                        ukr12(mr, n2, xt, ldp, wb[j], wb[j + n2 - 1], kc, Y + (size_t)m0 * N + (size_t)(p0 + j) * 16, (size_t)N, k0 > 0);
+                    }
+                    continue;
+                }
+#endif
                 for (int j = 0; j < np; ++j)
                     ukr(mr, xt, ldp, wb[j], kc, Y + (size_t)m0 * N + (size_t)(p0 + j) * 16, (size_t)N, k0 > 0);
             }
@@ -685,3 +775,11 @@ bool CpuVision::encode(const float* chw, int h, int w, std::vector<uint16_t>& ou
 }
 
 }  // namespace ncxv
+
+const char* ncx_vision_cpu_isa() {
+#if NCXV_X86
+    if (ncxv::g_avx512) return "avx512";
+    if (ncxv::g_avx2) return "avx2";
+#endif
+    return "scalar";
+}
