@@ -1536,6 +1536,7 @@ int main(int argc, char** argv) {
         std::vector<int> corpus;
         for (auto& pj : j.arr) for (auto& v : pj.get("ids")->arr) corpus.push_back((int)v.i64());
         std::vector<int> sizes = parse_ids(ids_s.empty() ? "4096" : ids_s);
+        const bool deep_decode = std::getenv("NCX_BENCH_DEEP") && std::atoi(std::getenv("NCX_BENCH_DEEP")) != 0;
         std::vector<float> row(VOCAB);
         std::string res = "{";
         char buf[512];
@@ -1559,10 +1560,13 @@ int main(int argc, char** argv) {
             double dt = now_s() - t0;
             pf.emplace_back(sz, sz / dt);
             std::fprintf(stderr, "[bench] prefill %d tokens: %.2fs = %.1f tok/s\n", sz, dt, sz / dt);
+            if (deep_decode && sz == sizes.back()) {  // NCX_BENCH_DEEP=1: keep the cache of the last prefill and decode from its end
+                CK(cudaMemcpy(row.data(), e.d_logits, VOCAB * 4, cudaMemcpyDeviceToHost));
+            }
         }
-        // decode: continue greedily from the first prompt
-        e.reset();
-        {
+        // decode: continue greedily from the first prompt (or, with NCX_BENCH_DEEP=1, from the end of the last prefill = decode at depth)
+        if (!deep_decode) e.reset();
+        if (!deep_decode) {
             std::vector<int> ids;
             for (auto& v : j.arr[0].get("ids")->arr) ids.push_back((int)v.i64());
             e.forward(ids.data(), (int)ids.size());
