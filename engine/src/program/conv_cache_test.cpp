@@ -17,9 +17,11 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <vector>
 
 using strata::program::conv_cache::eviction_victim;
+using strata::program::conv_cache::park_gain_skip;
 using strata::program::conv_cache::restore_fits;
 using strata::program::conv_cache::rewind_keep;
 using strata::program::conv_cache::spread_victim;
@@ -183,6 +185,21 @@ int main() {
         check(!rewind_keep(slot_live.data(), 5000, slot_prompt.data(), 4500, 4096), "the slot's tokens differ below the resume: parks");
         check(!rewind_keep(live.data(), 200, prompt.data(), 200, 4096), "resume at the end: parked (strict bound)");
         check(!rewind_keep(live.data(), 0, prompt.data(), 0, 4096), "empty live session: never skips");
+    }
+    {   // --conversation-cache-park-gain N in park_slot: skip redundant slot re-parks below gain, keep BYIELD partials
+        check(!park_gain_skip(68350, 68000, 0), "park_gain 0: never skips");
+        check(!park_gain_skip(68350, 68000, -1), "negative park_gain: never skips");
+        check(!park_gain_skip(68350, 0, 2048), "no parked prefix (park_held 0): parks");
+        check(park_gain_skip(68350, 68000, 2048), "350 tokens past parked prefix (< 2048): skips redundant park");
+        check(park_gain_skip(70047, 68000, 2048), "2047 tokens past parked prefix (gain - 1): skips");
+        check(!park_gain_skip(70048, 68000, 2048), "2048 tokens past parked prefix (exact gain): parks");
+        check(!park_gain_skip(72000, 68000, 2048), "4000 tokens past parked prefix (> gain): parks");
+        check(park_gain_skip(68000, 68000, 2048), "equal length to parked prefix: skips");
+        check(park_gain_skip(67000, 68000, 2048), "shorter than parked prefix: skips");
+        check(!park_gain_skip(68350, 68000, 2048, /*partial=*/true), "BYIELD partial prompt: never skips");
+        check(park_gain_skip(68350, 68000, std::numeric_limits<int64_t>::max()), "huge park_gain: overflow-safe skip");
+        check(!park_gain_skip(68350, 68000, std::numeric_limits<int64_t>::max(), /*partial=*/true),
+              "huge park_gain with partial: still parks");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
