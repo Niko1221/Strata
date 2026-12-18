@@ -3075,10 +3075,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                               (2u * kv_row_b + (size_t)cfg_.dsa_head_dim * 2u);
         const size_t need_b = model_bytes + kv_est;
         const size_t headroom = (sum_free_b > need_b) ? (sum_free_b - need_b) : 0;
-        if (headroom >= (8ULL << 30))      Tmax = 4096;
-        else if (headroom >= (4ULL << 30)) Tmax = 2048;
-        else if (headroom >= (1536ULL << 20)) Tmax = 1024;
-        else                               Tmax = 256;
+        if (headroom >= (8ULL << 30))                                        Tmax = 4096;
+        else if (headroom >= (4ULL << 30))                                   Tmax = 2048;
+        else if (headroom >= (1536ULL << 20) || sum_free_b >= (12ULL << 30)) Tmax = 1024;
+        else                                                                 Tmax = 256;
     }
     opts_.max_chunk = Tmax;
     const int H = cfg_.dim;
