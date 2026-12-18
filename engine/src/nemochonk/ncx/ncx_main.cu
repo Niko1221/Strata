@@ -1503,7 +1503,18 @@ int main(int argc, char** argv) {
     }
     if (!e.load(model, ctx, tmax)) return 1;
     if (!dmtp_path.empty() && !e.load_dmtp(dmtp_path)) return 1;
-    if (cmd == "serve") return run_serve_ncx(e, tmax, prefix_cache_arg != 0, max_ckpts_arg);
+    if (cmd == "serve") {
+        NcxVision vision_enc;
+        NcxVision* vp = nullptr;
+        if (!vision_pack.empty()) {
+            std::string verr;
+            const double tl = now_s();
+            if (!vision_enc.load(vision_pack, vision_gpu, verr)) { std::fprintf(stderr, "vision load: %s\n", verr.c_str()); return 1; }
+            std::fprintf(stderr, "[ncx] vision encoder on %s: VRAM %.2f GiB, RAM %.2f GiB (%.1fs)\n", vision_enc.on_gpu() ? "GPU" : "CPU", vision_enc.vram_bytes() / 1073741824.0, vision_enc.ram_bytes() / 1073741824.0, now_s() - tl);
+            vp = &vision_enc;
+        }
+        return run_serve_ncx(e, tmax, prefix_cache_arg != 0, max_ckpts_arg, vp);
+    }
     if (cmd == "image") {
         // image --vision VPACK [--vision-mode auto|gpu|cpu] --image PATH --ids-file F (prompt ids with the [IMG]=10 placeholders) --gen N
         if (vision_pack.empty() || image_path.empty() || ids_file.empty()) { std::fprintf(stderr, "image needs --vision, --image, --ids-file\n"); return 1; }
