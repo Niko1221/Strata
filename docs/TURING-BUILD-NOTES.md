@@ -39,7 +39,7 @@ cleanly; on this branch they were 3-way merged onto the 0.1.82 generation.
   The committed diff is identical to the original patch (569 insertions,
   3 deletions across the three files).
 - Original build: /root/build/strata-q077-gdn on 2026-12-12 (base 84b1e8307
-  + qwen4-kqd r1 patch 9c1e3f71, written via OpenCode/DeepSeek).
+  + qwen4-kqd r1 patch 9c1e3f71).
 
 ## Measured (Quadro RTX 6000, Qwen4-35B-A3B UD-Q4_K_XL)
 
@@ -59,6 +59,3 @@ cleanly; on this branch they were 3-way merged onto the 0.1.82 generation.
   invalid-argument issue on sm_75 has the env workaround STRATA_Q4_NO_CHUNK=1
   (or --chunk 32) in the 0.1.77 generation.
 
-Original patch authorship: qwen4-kqd executor / Claude (CT102 builds); GDN
-work via OpenCode/DeepSeek. Applied to the fork's main and documented by
-Mk1, 2026-12-16.
