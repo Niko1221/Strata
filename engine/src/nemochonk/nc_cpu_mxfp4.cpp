@@ -419,7 +419,7 @@ CpuMxfp4Pool::CpuMxfp4Pool(int num_threads) {
     use_avx2_ = nc_cpu_has_avx2();
     if (num_threads <= 0) {
         int hc = static_cast<int>(std::thread::hardware_concurrency());
-        num_threads_ = std::max(1, hc > 4 ? hc - 2 : hc);
+        num_threads_ = std::max(1, hc);
     } else {
         num_threads_ = std::max(1, num_threads);
     }
