@@ -90,15 +90,30 @@ def plan_nemochonk(
     promote: int = 3,
     gguf: bool = False,
     gguf_has_mtp: bool = False,
+    lookup: int = 0,
+    elastic: bool = False,
+    expert_profile: str | None = None,
+    mtp_gguf: str | None = None,
+    mmproj: str | None = None,
 ) -> dict:
     """Build recommended `strata-nemochonk` launch plan & CLI args for the detected hardware."""
     asym = asymmetric_pair(gpus)
-    use_mtp = bool(mtp and (not gguf or gguf_has_mtp))
+    use_mtp = bool(mtp and (not gguf or gguf_has_mtp or mtp_gguf))
     args: list[str] = ["--ctx", str(ctx), "--promote", str(promote)]
     if use_mtp:
         args += ["--mtp", "1", "--mtp-depth", str(mtp_depth)]
+        if mtp_gguf:
+            args += ["--mtp-gguf", str(mtp_gguf)]
     else:
         args += ["--mtp", "0"]
+    if lookup and lookup > 0:
+        args += ["--lookup", str(int(lookup))]
+    if elastic:
+        args += ["--elastic", "1"]
+    if expert_profile:
+        args += ["--expert-profile", str(expert_profile)]
+    if mmproj:
+        args += ["--mmproj", str(mmproj)]
 
     mtp_extra = MTP_HOST_RAM_GIB if use_mtp else 0.0
     if asym is not None:
