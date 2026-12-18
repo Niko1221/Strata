@@ -3511,7 +3511,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         appended_q8_groups = true;
                     }
 #endif
-                    }
                 }
 #endif
                 if (appended_q8_groups) {
@@ -5777,6 +5776,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     uint32_t ple_rows[kVerifyLongT * PLE_N_HEADS];
     if (do_ple) {
         if (as_tree(T)) {
+            const int32_t* tpar = active_tree16_ != nullptr ? active_tree16_->parent : active_tree_->parent;
             for (int u = 0; u < T; ++u) {
                 const int p1 = tpar[u];
                 int32_t prev[2];
