@@ -435,7 +435,7 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
  function customModelArgs(args){
   if(args.customModelId===undefined)return args;
   const {entry,config}=record(args.customModelId);
-  const family=config?.base_family,model=config?.base_model,source=config?.custom_source,label=customLabel(config?.display_name);
+  const family=config?.base_family,model=config?.base_model,source=config?.custom_source||config?.own_gguf_dir/* an import that did not record custom_source still names its folder (own_gguf_dir): the person's files are found, the official model is never planned (#10210) */,label=customLabel(config?.display_name);
   if(config?.custom!==true||typeof family!=='string'||!family.trim()||typeof model!=='string'||!model.trim()||!label)throw new Error('Choose an installed custom model.');
   if(typeof source!=='string'||!isAbsolute(source)||!existsSync(source))throw new Error(`The original model files for "${label}" are unavailable.`);
   const files=config.own_gguf_files;
