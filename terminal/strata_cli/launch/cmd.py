@@ -603,8 +603,8 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
                 notices.append(S.Notice("warn", f"{r.title} cannot read pictures yet, so pictures are off.", ""))
                 s.vision = "off"
             if s.vision is None:                             # nobody chose: on when the model and the engine can, silently off otherwise
-                s.vision = ("on" if r.images else "off") if s.family in ("hy4-flash", "ling-3.2-air", S.QWEN4_FAMILY) else catalog.picture_default(r.images)
-                if s.vision == "off" and r.images and s.family not in ("hy4-flash", "ling-3.2-air", S.QWEN4_FAMILY) and catalog.reader_state() == "missing":
+                s.vision = ("on" if r.images else "off") if s.family in ("hy4-flash", "ling-3.2-air", "nemochonk", S.QWEN4_FAMILY) else catalog.picture_default(r.images)
+                if s.vision == "off" and r.images and s.family not in ("hy4-flash", "ling-3.2-air", "nemochonk", S.QWEN4_FAMILY) and catalog.reader_state() == "missing":
                     notices.append(S.Notice("warn", "The engine installed here has no picture reader, so pictures are off.",
                                             "Update the engine to read pictures, or add --vision off to silence this."))
         notices += S.check_context(s, max_fit_tokens=None)
@@ -622,6 +622,7 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
     notices += S.check_access(s)
     vram = comp.main_vram_gb or None
     notices += S.check_parallel(s, vram_gb=vram, ram_gb=comp.ram_gb, vendor=comp.engine_vendor)
+    notices += S.check_nemochonk(s, vram_gb=vram, ram_gb=comp.ram_gb, vendor=comp.engine_vendor, cards=comp.gpus)
     notices += S.check_ling32(s, vram_gb=vram, ram_gb=comp.ram_gb, disk_free_gb=_disk_free(catalog), vendor=comp.engine_vendor, cards=comp.gpus)
     notices += S.check_qwen4(s, vram_gb=vram, ram_gb=comp.ram_gb, disk_free_gb=_disk_free(catalog), unified=bool(comp.usable_gpus and comp.usable_gpus[0].get("unified_gb")),
                              vendor=comp.engine_vendor, cards=comp.usable_gpus)

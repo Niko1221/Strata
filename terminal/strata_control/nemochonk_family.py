@@ -85,8 +85,8 @@ GDP_STATE_MIB_PER_SLOT = 15.09
 DEFAULT_CONTEXT = 131_072
 MAX_CONTEXT = 1_048_576
 CONTEXTS = (4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576)
-PARALLEL_CHOICES = (1, 2, 4, 8)
-PARALLEL_MAX = 8                # the engine's continuous-batching window C1..C8
+PARALLEL_CHOICES = (1,)
+PARALLEL_MAX = 1                # the PR engine has no slot flag: one request at a time until the engine batches (then raise this and fit.ENGINE_FLAGS["slots"])
 DEFAULT_PARALLEL = 1
 
 # ---- Tekken v15 control tokens, from the model's own tekken.json ----
@@ -121,13 +121,25 @@ DEFAULT_SCRIPT_FILTER = "auto"
 TIERS = ("auto", "vram", "hybrid", "nvme")
 TIER_ABOUT = {"auto": "Strata chooses from your video memory, RAM and disk", "vram": "everything in video memory", "hybrid": "the hot experts in video memory, the rest in RAM",
               "nvme": "hot experts in video memory, a warm part in RAM, the rest read from the SSD (slow)"}
-KV_FORMATS = ("fp8", "k8v4", "bf16")
-DEFAULT_KV = "fp8"
+KV_FORMATS = ("bf16", "q8_0", "q4_0")        # what strata-nemochonk --kv takes (PR #10138 engine, nc_main.cpp); the pack ABI's fp8 / k8v4 are not parsed by it
+DEFAULT_KV = "bf16"
 BACKENDS = ("cuda", "hip", "metal", "sycl")
-#: DMTP-5 drafting (the 1.00 GiB DMTP5 shard): on by default, `--mtp off` turns it off; the engine takes the path as `--dmtp5 FILE`
+#: DMTP-5 drafting (the 1.00 GiB DMTP5 shard): on by default, `--mtp off` turns it off; the engine takes it as `--mtp 1 --mtp-depth 2 --mtp-dir FILE` (nemochonk_fit.ENGINE_FLAGS)
 DEFAULT_DMTP5 = True
+#: Where the Vision shard (the Pixtral picture encoder, 1.62 GiB) runs (owner rule 2026-12-18): a card of LESS than VISION_GPU_MIN_GIB reads pictures on the processor (the weights sit in RAM), a card of that size or more
+#: keeps them in video memory; a unified-memory PC (Strix Halo, a Mac, DGX Spark) counts as 24 GB or more.  A person's own choice (`--vision gpu|cpu`, the config key, the environment) wins.
+VISION_DEVICES = ("auto", "cpu", "gpu")
+VISION_GPU_MIN_GIB = 24.0
+VISION_DEVICE_KEY = "nemochonk_vision_device"          # the run config's word: "cpu" | "gpu" (what the plan decided or the person chose; the app reads it)
+VISION_RAM_KEY = "nemochonk_vision_ram_gib"            # the RAM the picture reader takes on the processor (0 on the card)
+VISION_DEVICE_ENV = "STRATA_NEMOCHONK_VISION_DEVICE"   # cpu | gpu: overrides the plan's choice for a start
 DMTP5_CONFIG_KEY = "nemochonk_dmtp5"
 VISION_CONFIG_KEY = "nemochonk_vision"
+
+
+def backend_of(*, hip: bool = False, darwin: bool = False, sycl: bool = False) -> str:
+    """The engine backend of this computer: "metal" on a Mac, "sycl" for Intel, "hip" with an AMD card, else "cuda"."""
+    return "metal" if darwin else "sycl" if sycl else "hip" if hip else "cuda"
 
 
 def reasoning_level(value) -> str | None:
@@ -324,3 +336,131 @@ def companion_of(model_path, name: str) -> Path | None:
         return p if p.is_file() and p.stat().st_size == FILES[name][0] else None
     except (OSError, KeyError):
         return None
+
+
+# ---- files a person already has: community GGUF builds and the original safetensors folder (the formats PR #10138's engine reads) ----
+
+SAFETENSORS_SIZE = "BF16-MXFP4"
+#: names setup, the launcher and the model lists know for such files (never offered for download; the quant word of a GGUF file name, GGUF when it has none we know)
+COMMUNITY_SIZES = (SAFETENSORS_SIZE, "Q4_K_M", "MXFP4_MOE", "UD-Q4_K_XL", "Q3_K_M", "Q8_0", "GGUF")
+_QUANT_WORD = None
+
+
+def community_size(path) -> str | None:
+    """The size name of a file of the person's own: the original safetensors folder is BF16-MXFP4, a GGUF is its quant word (Q4_K_M, MXFP4_MOE, UD-Q4_K_XL ...), else GGUF; None for anything else."""
+    import re
+    p = Path(str(path))
+    name = p.name
+    try:
+        if p.is_dir():
+            return SAFETENSORS_SIZE if ((p / "params.json").is_file() and (p / "tekken.json").is_file()) else None
+    except OSError:
+        return None
+    if not name.lower().endswith(".gguf"):
+        return None
+    up = name.upper()
+    m = re.search(r"(UD-Q\d_K_[A-Z]+|MXFP4_MOE|Q\d_K_[MSL]|Q\d_\d|BF16)", up)
+    word = m.group(1) if m else None
+    return word if word in COMMUNITY_SIZES else "GGUF"
+
+
+def local_model_in(folder) -> Path | None:
+    """The one model a folder of the person's own holds: one of our packs, else a GGUF (the first shard of a split one), else the folder itself when it is the original safetensors folder."""
+    d = Path(str(folder))
+    try:
+        packs = [q for q in sorted(d.glob("*.strata")) if is_nemochonk_model_path(q) and not is_companion_path(q)]
+        if len(packs) == 1:
+            return packs[0]
+        ggufs = [q for q in sorted(d.glob("*.gguf")) if is_nemochonk_path(q)]
+        if ggufs:
+            firsts = [q for q in ggufs if "-00001-of-" in q.name.lower()]
+            return (firsts or ggufs)[0]
+        if (d / "params.json").is_file() and (d / "tekken.json").is_file():
+            return d
+    except OSError:
+        return None
+    return None
+
+
+# ---- the run-config builder of PR #10138 (kept: its runner and tests call it), extended for our packs ----
+
+def _gguf_has_embedded_mtp(path: Path) -> bool:
+    from tools.gguf_reader import GGUFFile
+
+    try:
+        metadata = GGUFFile(path).metadata
+    except (OSError, ValueError):
+        return False
+    nextn = metadata.get("nemochonk.nextn_predict_layers")
+    blocks = metadata.get("nemochonk.block_count")
+    return type(nextn) is int and nextn == 1 and type(blocks) is int and blocks > nextn
+
+
+def _find_companion_gguf(model_path: Path, prefixes: tuple[str, ...]) -> str | None:
+    parent = model_path.parent if model_path.is_file() else model_path
+    if not parent.is_dir():
+        return None
+    for cand in sorted(parent.glob("*.gguf")):
+        low = cand.name.lower()
+        if any(low.startswith(p) for p in prefixes) and cand != model_path:
+            if "mmproj" in prefixes:
+                try:
+                    from strata_control.gguf_preflight import inspect_metadata
+                    pt = inspect_metadata(cand).get("projector_type")
+                    if pt and pt != "pixtral":
+                        continue
+                except Exception:                                  # noqa: BLE001 - a file that cannot be read as a projector is taken as it is
+                    pass
+            return str(cand)
+    return None
+
+
+def build_run_config(
+    model_path: str | Path,
+    exe_path: str | Path,
+    gpus: list[dict],
+    ram_gb: float = 64.0,
+    *,
+    ctx: int = DEFAULT_CONTEXT,
+    mtp: bool = True,
+    promote: int = 3,
+    lookup: int = 0,
+    elastic: bool = False,
+    expert_profile: str | None = None,
+    mtp_gguf: str | Path | None = None,
+    mmproj: str | Path | None = None,
+) -> dict:
+    """The run config of a NemoChonk start (arch nemochonk, exe component:strata-nemochonk or a path, args `--model PATH ...`): for our `.strata` packs the plan of nemochonk_fit.launch_plan (with
+    the DMTP5 and Vision shards that sit beside the pack), for a community GGUF or the original safetensors folder PR #10138's plan_nemochonk as it was."""
+    from strata_control import nemochonk_fit
+    p = Path(model_path)
+    if is_nemochonk_model_path(p) and not is_companion_path(p):
+        build = build_of_file(p)
+        dm = companion_of(p, DMTP5_FILE) if mtp else None
+        vis = companion_of(p, VISION_FILE)
+        plan = nemochonk_fit.launch_plan(build, gpus, ram_gb, ctx=ctx, dmtp5=("on" if mtp else "off"), dmtp5_path=str(mtp_gguf or dm) if (mtp_gguf or dm) else None,
+                                         vision_path=str(mmproj or vis) if (mmproj or vis) else None, vision=bool(mmproj or vis), lookup=lookup, expert_profile=expert_profile, promote=promote)
+        if elastic and "--elastic" not in plan["args"]:
+            plan["args"] += ["--elastic", "1"]
+    else:
+        is_gguf = p.suffix.lower() == ".gguf"
+        eff_mtp_gguf = str(mtp_gguf) if mtp_gguf else (_find_companion_gguf(p, ("mtp",)) if (is_gguf and mtp) else None)
+        eff_mmproj = str(mmproj) if mmproj else _find_companion_gguf(p, ("mmproj",))
+        plan = nemochonk_fit.plan_nemochonk(
+            gpus, ram_gb, ctx=ctx, mtp=mtp, promote=promote, gguf=is_gguf,
+            gguf_has_mtp=mtp and is_gguf and _gguf_has_embedded_mtp(p),
+            lookup=lookup, elastic=elastic, expert_profile=expert_profile,
+            mtp_gguf=eff_mtp_gguf, mmproj=eff_mmproj,
+        )
+    return {
+        "arch": ARCH,
+        "family": FAMILY,
+        "title": TITLE,
+        "exe": str(exe_path),
+        "model": str(p),
+        "args": ["--model", str(p), *plan["args"]],
+        "ctx": plan["ctx"],
+        "mtp": plan["mtp"],
+        "mode": plan["mode"],
+        "note": plan["note"],
+    }

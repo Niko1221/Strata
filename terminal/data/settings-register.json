@@ -93183,6 +93183,131 @@
    "where": {
     "terminal/strata_control/qwen4_family.py": "STRP_PROFILE_ENV = \"STRATA_QWEN4_STRP_PROFILE\""
    }
+  },
+  {
+   "name": "STRATA_NEMOCHONK_SOURCE",
+   "kind": "env",
+   "family": "nemochonk",
+   "status": "opt-in",
+   "default": "",
+   "note": "a base URL that holds the NemoChonk-Nano-95B-A7B files (the packs at its root, the tokenizer files under tokenizer/); the shipped sources of data/nemochonk-sources.json count only once `released` is true",
+   "where": {
+    "terminal/strata_control/nemochonk_family.py": "SOURCE_ENV = \"STRATA_NEMOCHONK_SOURCE\""
+   }
+  },
+  {
+   "name": "STRATA_NEMOCHONK_SHOW",
+   "kind": "env",
+   "family": "nemochonk",
+   "status": "research",
+   "default": "",
+   "note": "1 lists NemoChonk-Nano-95B-A7B in the model list without a source or a file (the tests use it); the release itself is the one word released in data/nemochonk-sources.json",
+   "where": {
+    "terminal/strata_control/nemochonk_family.py": "SHOW_ENV = \"STRATA_NEMOCHONK_SHOW\""
+   }
+  },
+  {
+   "name": "--tier auto/A/B/C",
+   "kind": "launcher-flag",
+   "family": "nemochonk",
+   "status": "default",
+   "default": "auto",
+   "note": "where the experts go: auto lets Strata choose from video memory, RAM and disk (A all on the card, B the hot ones on the card and the rest in RAM, C part read from the SSD). The community engine has no flag for it yet: the choice is the run config's key nemochonk_tier and the words of the plan (nemochonk_fit.ENGINE_FLAGS[\"tier\"])",
+   "where": {
+    "terminal/strata_cli/launch/runner.py": "nemochonk_tier",
+    "terminal/strata_control/nemochonk_fit.py": "\"tier\": None"
+   }
+  },
+  {
+   "name": "--effort off/low/high/xhigh",
+   "kind": "launcher-flag",
+   "family": "nemochonk",
+   "status": "default",
+   "default": "high",
+   "note": "how much it thinks: low / high / max (xhigh) are the model card's levels, off leaves the [MODEL_SETTINGS] block out; written as the run config's reasoning_effort, a request can still ask the other way",
+   "where": {
+    "terminal/strata_cli/launch/runner.py": "reasoning_effort"
+   }
+  },
+  {
+   "name": "--kv bf16/q8_0/q4_0",
+   "kind": "launcher-flag",
+   "family": "nemochonk",
+   "status": "default",
+   "default": "bf16",
+   "note": "the attention memory format the engine's --kv takes; bf16 (its own default, nothing written) is exact, q8_0 and q4_0 halve and quarter the cache (the 8 sparse-attention layers keep 1152 / 672 / 416 bytes a token and layer)",
+   "where": {
+    "terminal/strata_cli/launch/runner.py": "apply_nemochonk_choices",
+    "terminal/strata_control/nemochonk_family.py": "KV_FORMATS"
+   }
+  },
+  {
+   "name": "--vision on/off",
+   "kind": "launcher-flag",
+   "family": "nemochonk",
+   "status": "default",
+   "default": "on",
+   "note": "pictures: on by default (the Vision shard NemoChonk-Nano-95B-A7B-Vision.strata, 1.62 GiB, is in the download set); off leaves the shard out and takes --mmproj away",
+   "where": {
+    "terminal/strata_cli/launch/runner.py": "apply_nemochonk_choices",
+    "terminal/setup.py": "nemochonk_fetch_optional"
+   }
+  },
+  {
+   "name": "--mtp on/off (DMTP5)",
+   "kind": "launcher-flag",
+   "family": "nemochonk",
+   "status": "default",
+   "default": "on",
+   "note": "the DMTP5 drafter shard (1.00 GiB, NemoChonk-Nano-95B-A7B-DMTP5.strata): on by default except on a card under 12 GB (it takes room the experts need); off writes --mtp 0",
+   "where": {
+    "terminal/strata_control/nemochonk_fit.py": "dmtp5_wanted",
+    "terminal/strata_cli/launch/runner.py": "NemoChonk-Nano-95B-A7B"
+   }
+  },
+  {
+   "name": "--mtp-dir FILE",
+   "kind": "engine-flag",
+   "family": "nemochonk",
+   "status": "default",
+   "default": "",
+   "note": "the file that supplies the MTP head: our DMTP5 shard (a GGUF: --mtp-gguf); written with --mtp 1 --mtp-depth 2 only when the shard is on the disk",
+   "where": {
+    "terminal/strata_control/nemochonk_fit.py": "\"mtp_file\": \"--mtp-dir\""
+   }
+  },
+  {
+   "name": "--mmproj FILE",
+   "kind": "engine-flag",
+   "family": "nemochonk",
+   "status": "default",
+   "default": "",
+   "note": "the picture reader: our Vision shard (a community GGUF: its mmproj-*.gguf beside it); written only when the file is there",
+   "where": {
+    "terminal/strata_control/nemochonk_fit.py": "\"mmproj\": \"--mmproj\""
+   }
+  },
+  {
+   "name": "--elastic 1",
+   "kind": "engine-flag",
+   "family": "nemochonk",
+   "status": "default",
+   "default": "1 when part of the experts is not on the card",
+   "note": "the CUDA VMM lets the KV cache and the expert cache borrow video memory from each other: written when the placement is not all in video memory, and for a context of 256K or more",
+   "where": {
+    "terminal/strata_control/nemochonk_fit.py": "\"elastic\": \"--elastic\""
+   }
+  },
+  {
+   "name": "--ctx N",
+   "kind": "engine-flag",
+   "family": "nemochonk",
+   "status": "default",
+   "default": "131072",
+   "note": "the context in tokens (4K to 1M); the model's own contexts are the list of nemochonk_family.CONTEXTS",
+   "where": {
+    "terminal/strata_control/nemochonk_fit.py": "\"ctx\": \"--ctx\""
+   }
   }
  ]
 }

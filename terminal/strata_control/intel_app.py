@@ -50,7 +50,8 @@ def can_download(family: str, model: str | None = None, family_def: dict | None 
     try:
         fd = family_def or {}
         kind = ("ling32" if family == "ling-3.2-air" or fd.get("ling32") else "inkling" if family == "inkling-2-mini" or fd.get("inkling")
-                else "hy4" if family == "hy4-flash" or fd.get("hy4") else "qwen4" if family == "qwen4-35b-a3b" or fd.get("qwen4") else "qwen")
+                else "hy4" if family == "hy4-flash" or fd.get("hy4") else "qwen4" if family == "qwen4-35b-a3b" or fd.get("qwen4")
+                else "nemochonk" if family == "nemochonk" or fd.get("nemochonk") else "qwen")
         if kind != "qwen":
             return route_here(kind, platform)
         if fd.get("feed"):
@@ -68,6 +69,8 @@ def supported_here(platform: str | None = None) -> bool:
 #: THE Windows Intel switches, one per model family (0.2.25 scope, owner / coordinator 2026-12-03): Ling-3.2-Air has its own (ling32_family.SYCL_ENGINE_SHIPPED); Inkling-2-Mini ships on the Windows B70 (INK-B70 gated
 #: f-ink-b70 e3b494577a on devcloud2: all five packs identical); Qwen3.8-Flash-Next waits for QFN-B70's B70 gate (flip when it passes); Hy4-Flash only if a gated Windows Intel engine exists.  Linux is on for all.
 INKLING_SYCL_WINDOWS_SHIPPED = True
+#: NemoChonk-Nano-95B-A7B on an Intel Arc card: Linux runs wherever the engine package exists; the Windows SYCL engine is not shipped (nc-sycl has not run the model on a card yet)
+NEMOCHONK_SYCL_WINDOWS_SHIPPED = False
 QWEN_SYCL_WINDOWS_SHIPPED = True
 HY4_SYCL_WINDOWS_SHIPPED = False
 QWEN4_SYCL_WINDOWS_SHIPPED = True
@@ -159,7 +162,8 @@ def route_here(kind: str, platform: str | None = None, model: str | None = None,
             return False
         from strata_control import ling32_family
         return {"ling32": bool(ling32_family.sycl_available()), "inkling": bool(INKLING_SYCL_WINDOWS_SHIPPED), "hy4": bool(HY4_SYCL_WINDOWS_SHIPPED),
-                "qwen4": bool(QWEN4_SYCL_WINDOWS_SHIPPED), "qwen": bool(QWEN_SYCL_WINDOWS_SHIPPED)}.get(kind, False)
+                "qwen4": bool(QWEN4_SYCL_WINDOWS_SHIPPED), "qwen": bool(QWEN_SYCL_WINDOWS_SHIPPED),
+                "nemochonk": bool(NEMOCHONK_SYCL_WINDOWS_SHIPPED)}.get(kind, False)
     except Exception:                                          # noqa: BLE001
         return False
 
@@ -175,7 +179,7 @@ def cards_supported_here(platform: str | None = None) -> bool:
 def family_kind(md: dict | None) -> str:
     """The route kind of a model-table entry (strata_mcp): "ling32", "inkling", "hy4", "qwen4" or "qwen" (every other family)."""
     md = md or {}
-    return "ling32" if md.get("ling32") else "inkling" if md.get("inkling") else "hy4" if md.get("hy4") else "qwen4" if md.get("qwen4") else "qwen"
+    return "ling32" if md.get("ling32") else "inkling" if md.get("inkling") else "hy4" if md.get("hy4") else "qwen4" if md.get("qwen4") else "nemochonk" if md.get("nemochonk") else "qwen"
 
 
 def windows_arc_cards(adapters=None) -> list[dict]:
