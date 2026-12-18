@@ -6,6 +6,7 @@
 #include "nc_kernels.cuh"
 #include "nc_mmproj.hpp"
 #include "nc_tekken.hpp"
+#include "nc_http_server.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -2247,6 +2248,19 @@ static bool test_tekken_consecutive_turns() {
     return pass;
 }
 
+static bool test_http_json_escape_utf8() {
+    // Valid ASCII, 2-byte (é), 3-byte (€), 4-byte (😀), plus invalid/truncated bytes (0x9c, 0xc5)
+    std::string raw = "hi \xC3\xA9 \xE2\x82\xAC \xF0\x9F\x98\x80 ";
+    raw.push_back((char)0x9C);
+    raw.push_back((char)0xC5);
+    std::string esc = http_detail::json_escape(raw);
+    std::string expected = "hi \xC3\xA9 \xE2\x82\xAC \xF0\x9F\x98\x80 \xEF\xBF\xBD\xEF\xBF\xBD";
+    bool pass = (esc == expected);
+    std::printf("[%s] HTTP json_escape UTF-8 sanitization (valid + 0x9c/0xc5)\n",
+                pass ? "PASS/CHECK" : "FAIL");
+    return pass;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -2278,6 +2292,7 @@ int main() {
     ok &= test_mtp_spec_sampling_single_step();
     ok &= test_mtp_spec_sampling_chain();
     ok &= test_tekken_consecutive_turns();
+    ok &= test_http_json_escape_utf8();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
