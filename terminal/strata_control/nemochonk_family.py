@@ -133,11 +133,14 @@ METAL_NO_DRAFTING_WORDS = "drafting is not on the Mac yet"
 #: THE switch (coordinator, 2026-12-18): which engine backends this release SHIPS a package for, per platform row of the feed.  Control, the launcher, setup, the model table (strata_mcp.py) and the app's fit
 #: offer NemoChonk on a computer only where its backend is True here; anywhere else the model is listed as "no engine here yet", never recommended, never downloaded.  rc0235 flips a value from the frozen
 #: notes (one edit); STRATA_NEMOCHONK_BACKENDS=all (or a list: cuda,hip) lifts it for a developer's run and for tests.
+#: The ship set planned for 0.2.35 (rc0235 flips the values from the frozen notes; today only NVIDIA on windows / linux x86_64 is True):
+#:   windows-x86_64: cuda, hip        linux-x86_64: cuda, hip        linux-aarch64: cuda (DGX Spark)        macos-arm64: metal (no pictures: nemochonk_family.METAL_NO_PICTURES_WORDS)
+#: sycl (Intel Arc) is False on EVERY row in 0.2.35 and says SYCL_LATER_WORDS.
 SHIPPED_BACKENDS = {
-    "windows-x86_64": {"cuda": True, "hip": False, "sycl": False, "metal": False},
-    "linux-x86_64": {"cuda": True, "hip": False, "sycl": False, "metal": False},
-    "linux-aarch64": {"cuda": False, "hip": False, "sycl": False, "metal": False},
-    "macos-arm64": {"cuda": False, "hip": False, "sycl": False, "metal": False},
+    "windows-x86_64": {"cuda": True, "hip": False, "sycl": False, "metal": False},     # rc0235: hip -> True
+    "linux-x86_64": {"cuda": True, "hip": False, "sycl": False, "metal": False},       # rc0235: hip -> True
+    "linux-aarch64": {"cuda": False, "hip": False, "sycl": False, "metal": False},     # DGX Spark: rc0235: cuda -> True
+    "macos-arm64": {"cuda": False, "hip": False, "sycl": False, "metal": False},       # rc0235: metal -> True
 }
 BACKENDS_ENV = "STRATA_NEMOCHONK_BACKENDS"
 NOT_SHIPPED_WORDS = "NemoChonk-Nano-95B-A7B has no engine for {backend} on {platform} in this release yet: it runs on an NVIDIA card on Windows or Linux."
@@ -168,11 +171,52 @@ def backend_shipped(backend: str | None, platform: str | None = None, machine: s
     return bool(SHIPPED_BACKENDS.get(platform_key(platform, machine), {}).get(b, False))
 
 
+NO_FEED_ROW_WORDS = "NemoChonk-Nano-95B-A7B has no engine for this computer in the update feed yet."
+
+
+def feed_has_engine(feed, backend: str | None, platform: str | None = None, machine: str | None = None) -> bool | None:
+    """Does a loaded feed carry a `strata-nemochonk` engine row (feed member shape_engines, shape "nemochonk") for this platform and backend.  None when no feed is loaded (the static switch and a locally
+    installed engine decide); True / False when one is.  Never raises."""
+    if feed is None:
+        return None
+    try:
+        row = platform_key(platform, machine)
+        want = str(backend or "cuda").strip().lower()
+        return any(str(getattr(p, "shape", "")) == SHAPE and str(getattr(p, "platform", "")) == row and str(getattr(p, "backend", "")).lower() == want
+                   for p in (getattr(feed, "shape_engines", None) or ()))
+    except Exception:                                    # noqa: BLE001 - a feed this reads wrongly is no feed
+        return None
+
+
+def engine_offered(backend: str | None, feed=None, platform: str | None = None, machine: str | None = None, env: dict | None = None) -> bool:
+    """THE owner rule: a NemoChonk model is offered only where this release ships a strata-nemochonk engine for the computer's OS and backend (no row = no offer): the static switch
+    (SHIPPED_BACKENDS) AND, when a feed is loaded, an engine row of that feed for this platform and backend.  A developer's STRATA_NEMOCHONK_BACKENDS lifts the feed check too."""
+    if not backend_shipped(backend, platform, machine, env):
+        return False
+    if str((os.environ if env is None else env).get(BACKENDS_ENV) or "").strip():
+        return True
+    return feed_has_engine(feed, backend, platform, machine) is not False
+
+
+def not_offered_words(backend: str | None, feed=None, platform: str | None = None, machine: str | None = None, env: dict | None = None) -> str | None:
+    """The plain reason a NemoChonk row is not offered on this backend, None when it is offered."""
+    if engine_offered(backend, feed, platform, machine, env):
+        return None
+    return not_shipped_words(backend, platform, machine) if not backend_shipped(backend, platform, machine, env) else NO_FEED_ROW_WORDS
+
+
 def shipped_backends(platform: str | None = None, machine: str | None = None, env: dict | None = None) -> tuple[str, ...]:
     return tuple(b for b in BACKENDS if backend_shipped(b, platform, machine, env))
 
 
+#: Intel Arc (sycl) is NOT in 0.2.35 (coordinator decision 2026-12-18: the Intel engine core has no --serve yet; 0.2.36): every row says False and the reason is this one sentence, in the launcher, setup, the model
+#: table's row (backend_words / offered_note, so the app too) and the installer's refusal.  STRATA_NEMOCHONK_BACKENDS=sycl stays the only developer's way in.
+SYCL_LATER_WORDS = "Coming in a later version."
+
+
 def not_shipped_words(backend: str | None, platform: str | None = None, machine: str | None = None) -> str:
+    if str(backend or "").lower() == "sycl":
+        return SYCL_LATER_WORDS
     names = {"cuda": "an NVIDIA card", "hip": "an AMD card", "sycl": "an Intel Arc card", "metal": "a Mac"}
     return NOT_SHIPPED_WORDS.format(backend=names.get(str(backend or "cuda"), str(backend)), platform=platform_key(platform, machine))
 #: DMTP-5 drafting (the 1.00 GiB DMTP5 shard) is OFF by default: the release decision of 2026-12-18 21:15 (coordinator): drafting is net slower on every measured device (RTX PRO 6000 131.6 -> 109.6 tok/s,

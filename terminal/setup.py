@@ -15766,8 +15766,14 @@ def nemochonk_offered(a=None, hip=None, gpu=None) -> bool:
     try:
         asked = getattr(a, "backend", None) if a is not None else None
         backend = {"nvidia": "cuda", "amd": "hip", "intel": "sycl"}.get(str(asked or ""), asked) if asked not in (None, "auto") else None
-        if not (nemochonk_family.backend_shipped(backend) if backend else bool(nemochonk_family.shipped_backends())):
-            return False                               # THE switch (nemochonk_family.SHIPPED_BACKENDS): no engine for this backend / platform in this release
+        feed = None
+        try:
+            from strata_control import feed_models
+            feed = feed_models.cached_feed()           # the loaded feed: no strata-nemochonk row for this platform and backend in it = no offer
+        except Exception:                              # noqa: BLE001
+            feed = None
+        if not (nemochonk_family.engine_offered(backend, feed) if backend else any(nemochonk_family.engine_offered(b, feed) for b in nemochonk_family.BACKENDS)):
+            return False                               # THE switch (nemochonk_family.SHIPPED_BACKENDS) and the feed: no engine for this backend / platform in this release
         return nemochonk_family.shown(folder=nemochonk_folder(a) if a is not None else None)
     except Exception:                                  # noqa: BLE001 - the menu never fails on this
         return False
@@ -15897,7 +15903,7 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
     say(f"  Its license: {fam['license']}")
     backend = nemochonk_backend(a, hip, amd)
     if not nemochonk_family.backend_shipped(backend):
-        fail(nemochonk_family.not_shipped_words(backend), f"use a PC with an NVIDIA card; STRATA_NEMOCHONK_BACKENDS=all lets a developer try it")
+        fail(nemochonk_family.not_shipped_words(backend), "choose another model or another computer; STRATA_NEMOCHONK_BACKENDS lets a developer try it" if backend == "sycl" else "use a PC with an NVIDIA card; STRATA_NEMOCHONK_BACKENDS=all lets a developer try it")
     cards, unified, mac = nemochonk_cards(gpu, multi)
     vram_gib, ram_gib, _unified = hy4_pc(gpu, ram)
     vision = getattr(a, "vision", None) not in ("no", "none")

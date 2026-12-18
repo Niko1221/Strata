@@ -69,8 +69,6 @@ def supported_here(platform: str | None = None) -> bool:
 #: THE Windows Intel switches, one per model family (0.2.25 scope, owner / coordinator 2026-12-03): Ling-3.2-Air has its own (ling32_family.SYCL_ENGINE_SHIPPED); Inkling-2-Mini ships on the Windows B70 (INK-B70 gated
 #: f-ink-b70 e3b494577a on devcloud2: all five packs identical); Qwen3.8-Flash-Next waits for QFN-B70's B70 gate (flip when it passes); Hy4-Flash only if a gated Windows Intel engine exists.  Linux is on for all.
 INKLING_SYCL_WINDOWS_SHIPPED = True
-#: NemoChonk-Nano-95B-A7B on an Intel Arc card: Linux runs wherever the engine package exists; the Windows SYCL engine is not shipped (nc-sycl has not run the model on a card yet)
-NEMOCHONK_SYCL_WINDOWS_SHIPPED = False
 QWEN_SYCL_WINDOWS_SHIPPED = True
 HY4_SYCL_WINDOWS_SHIPPED = False
 QWEN4_SYCL_WINDOWS_SHIPPED = True
@@ -151,6 +149,9 @@ def linux_intel_archs(root: str = "/sys/class/drm") -> list[str]:
 def route_here(kind: str, platform: str | None = None, model: str | None = None, family: str | None = None, adapters=None) -> bool:
     """Can the Intel Arc route of this model family (`kind`: "ling32", "inkling", "hy4", "qwen") run on this PC: Linux yes; Windows by the family's switch; a Mac never.  Never raises."""
     plat = platform or sys.platform
+    if kind == "nemochonk":                                        # on every platform: NemoChonk has no Intel Arc row in 0.2.35
+        from strata_control import nemochonk_family
+        return nemochonk_family.backend_shipped("sycl")
     if plat.startswith("linux"):
         return True
     if not plat.startswith("win"):
@@ -161,9 +162,11 @@ def route_here(kind: str, platform: str | None = None, model: str | None = None,
         if kind == "qwen4" and "bmg-g31" not in windows_intel_archs(adapters):          # Windows Qwen4 runs on the engine built for bmg-g31 (B70 / B65) only: any other Intel card sees what 0.2.29 said
             return False
         from strata_control import ling32_family
+        if kind == "nemochonk":
+            from strata_control import nemochonk_family
+            return nemochonk_family.backend_shipped("sycl")      # no Intel Arc row in 0.2.35 (nemochonk_family.SYCL_LATER_WORDS); STRATA_NEMOCHONK_BACKENDS=sycl is the developer's way in
         return {"ling32": bool(ling32_family.sycl_available()), "inkling": bool(INKLING_SYCL_WINDOWS_SHIPPED), "hy4": bool(HY4_SYCL_WINDOWS_SHIPPED),
-                "qwen4": bool(QWEN4_SYCL_WINDOWS_SHIPPED), "qwen": bool(QWEN_SYCL_WINDOWS_SHIPPED),
-                "nemochonk": bool(NEMOCHONK_SYCL_WINDOWS_SHIPPED)}.get(kind, False)
+                "qwen4": bool(QWEN4_SYCL_WINDOWS_SHIPPED), "qwen": bool(QWEN_SYCL_WINDOWS_SHIPPED)}.get(kind, False)
     except Exception:                                          # noqa: BLE001
         return False
 

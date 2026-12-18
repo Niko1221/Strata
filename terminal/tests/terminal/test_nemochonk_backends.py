@@ -73,12 +73,12 @@ class Gate(unittest.TestCase):
         return argparse.Namespace(**{"backend": None, "gguf_dir": None, "models_dir": tempfile.gettempdir() + "/nc-nowhere", **kw})
 
     def test_setup_menu_offers_it_only_where_a_backend_ships(self):
-        with mock.patch.object(F, "shipped_backends", return_value=("cuda",)):
+        with mock.patch.object(F, "backend_shipped", side_effect=lambda b, *a, **k: b == "cuda"):
             self.assertTrue(strata_setup.nemochonk_offered(self.args()))
             self.assertTrue(strata_setup.nemochonk_offered(self.args(backend="nvidia")))
             self.assertFalse(strata_setup.nemochonk_offered(self.args(backend="amd")))
             self.assertFalse(strata_setup.nemochonk_offered(self.args(backend="intel")))
-        with mock.patch.object(F, "shipped_backends", return_value=()):
+        with mock.patch.object(F, "backend_shipped", return_value=False):
             self.assertFalse(strata_setup.nemochonk_offered(self.args()))
 
     def test_the_installer_stops_plainly_on_a_backend_without_a_package(self):
@@ -107,6 +107,119 @@ class Gate(unittest.TestCase):
         self.assertFalse(b["Ultra"]["nemochonk"]["shipped"])
         with mock.patch.object(F, "backend_shipped", return_value=True):                      # one flip and the AMD rows are offered
             self.assertTrue(all(s.get("offered", True) for s in sizes(amd).values()))
+
+
+class IntelArc(unittest.TestCase):
+    """No Intel Arc row in 0.2.35 (the Intel engine core has no --serve yet; 0.2.36): every surface says the same sentence."""
+
+    def test_family(self):
+        self.assertEqual(F.SYCL_LATER_WORDS, "Coming in a later version.")
+        for row, backends in F.SHIPPED_BACKENDS.items():
+            self.assertFalse(backends["sycl"], row)
+        for plat, mach in (("win32", "AMD64"), ("linux", "x86_64"), ("linux", "aarch64"), ("darwin", "arm64")):
+            self.assertFalse(F.backend_shipped("sycl", plat, mach, {}), plat)
+            self.assertEqual(F.not_shipped_words("sycl", plat, mach), "Coming in a later version.")
+        self.assertIn("AMD", F.not_shipped_words("hip", "win32", "AMD64"))                 # the other backends keep their own wording
+        self.assertTrue(F.backend_shipped("sycl", "linux", "x86_64", {F.BACKENDS_ENV: "sycl"}))   # the developer's way in
+        self.assertFalse(F.backend_shipped("hip", "linux", "x86_64", {F.BACKENDS_ENV: "sycl"}))
+
+    def test_the_ship_set_rows_exist_with_their_current_values(self):
+        self.assertEqual(set(F.SHIPPED_BACKENDS), {"windows-x86_64", "linux-x86_64", "linux-aarch64", "macos-arm64"})
+        self.assertEqual({(r, b) for r, bs in F.SHIPPED_BACKENDS.items() for b, on in bs.items() if on}, {("windows-x86_64", "cuda"), ("linux-x86_64", "cuda")})
+        self.assertFalse(hasattr(__import__("strata_control.intel_app", fromlist=["x"]), "NEMOCHONK_SYCL_WINDOWS_SHIPPED"))      # the Intel route switch is gone
+
+    def test_the_intel_route_is_closed_everywhere(self):
+        from strata_control import intel_app
+        for plat in ("linux", "win32", "darwin"):
+            self.assertFalse(intel_app.route_here("nemochonk", plat), plat)
+        self.assertFalse(intel_app.can_download("nemochonk", "Ultra", {"nemochonk": True}, "linux"))
+        self.assertEqual(intel_app.family_kind({"nemochonk": True}), "nemochonk")
+        with mock.patch.dict(os.environ, {F.BACKENDS_ENV: "sycl"}):
+            self.assertTrue(intel_app.route_here("nemochonk", "linux"))
+
+    def test_setup_does_not_offer_it_and_refuses_with_the_sentence(self):
+        with mock.patch.dict(os.environ, {F.SHOW_ENV: "1"}):
+            os.environ.pop(F.BACKENDS_ENV, None)
+            self.assertFalse(strata_setup.nemochonk_offered(argparse.Namespace(backend="intel", gguf_dir=None, models_dir=tempfile.gettempdir() + "/nc-nowhere")))
+            said = []
+            with mock.patch.object(strata_setup, "fail", side_effect=lambda *a, **k: (said.append(a[0]), (_ for _ in ()).throw(SystemExit(1)))[1]),                     mock.patch.object(strata_setup, "nemochonk_backend", return_value="sycl"):
+                with self.assertRaises(SystemExit):
+                    strata_setup.install_nemochonk(argparse.Namespace(yes=True, backend="sycl", model=None, gguf_dir=None, models_dir=None, vision=None, mtp=None, kv=None, tier=None, context=None, parallel=None),
+                                                   F.FAMILY, {"index": 0, "name": "Arc B580", "vram_gb": 12.0}, False, [], None, [], 8080, 32.0, None)
+            self.assertEqual(said, ["Coming in a later version."])
+
+    def test_the_launcher_says_it_too(self):
+        notes = S.check_nemochonk(S.LaunchSettings(family="nemochonk", model="Compact"), vram_gb=12.0, ram_gb=32.0, vendor="intel", cards=[])
+        self.assertTrue(any(n.text == "Coming in a later version." for n in notes))
+
+    def test_the_model_row_is_not_offered_with_the_sentence(self):
+        from tools import strata_mcp
+        hw = {"ram_gb": 32.0, "gpus": [{"vendor": "intel", "name": "Intel Arc B580", "vram_gb": 12.0, "usable": True, "arch": "xe2"}], "mac": False}
+        with mock.patch.dict(os.environ, {F.SHOW_ENV: "1"}):
+            os.environ.pop(F.BACKENDS_ENV, None)
+            fam = next((f for f in strata_mcp.Strata(ROOT, ROOT).model_table(hw) if f["family"] == "nemochonk"), None)
+        self.assertTrue(fam)
+        for size in fam["sizes"]:
+            self.assertIs(size.get("offered"), False)
+            self.assertEqual(size["offered_note"], "Coming in a later version.")
+            self.assertEqual(size["nemochonk"]["backend_words"], "Coming in a later version.")
+            self.assertFalse(size["nemochonk"]["shipped"])
+
+
+class FeedRow(unittest.TestCase):
+    """The owner rule: a NemoChonk row is offered only where the feed ships a strata-nemochonk engine row for the computer's OS and backend (no row = no offer); no feed loaded = the static switch decides."""
+
+    @staticmethod
+    def feed(*rows):
+        import types
+        return types.SimpleNamespace(shape_engines=tuple(types.SimpleNamespace(shape=s, platform=p, backend=b) for s, p, b in rows))
+
+    def test_family_rule(self):
+        here = F.platform_key()
+        ok = self.feed(("nemochonk", here, "cuda"))
+        other_row = self.feed(("nemochonk", "linux-aarch64" if here != "linux-aarch64" else "windows-x86_64", "cuda"))
+        other_shape = self.feed(("ling32", here, "cuda"))
+        env = {}
+        with mock.patch.object(F, "backend_shipped", side_effect=lambda b, *a, **k: b == "cuda"):
+            self.assertIsNone(F.feed_has_engine(None, "cuda"))
+            self.assertTrue(F.engine_offered("cuda", None, env=env))                       # no feed loaded: the switch decides
+            self.assertTrue(F.engine_offered("cuda", ok, env=env))
+            self.assertFalse(F.engine_offered("cuda", other_row, env=env))                 # a feed with no row for this machine
+            self.assertFalse(F.engine_offered("cuda", other_shape, env=env))
+            self.assertFalse(F.engine_offered("cuda", self.feed(("nemochonk", here, "hip")), env=env))      # the row of another backend does not count
+            self.assertEqual(F.not_offered_words("cuda", other_row, env=env), F.NO_FEED_ROW_WORDS)
+            self.assertIsNone(F.not_offered_words("cuda", ok, env=env))
+            self.assertFalse(F.engine_offered("hip", ok, env=env))                          # the static switch says no first
+            self.assertIn("AMD", F.not_offered_words("hip", ok, env=env))
+        self.assertTrue(F.engine_offered("cuda", other_row, env={F.BACKENDS_ENV: "cuda"}))      # the developer's override lifts the feed check too
+
+    def test_the_model_rows_the_setup_menu_and_the_download(self):
+        from tools import strata_mcp
+        here = F.platform_key()
+        hw = {"ram_gb": 64.0, "gpus": [{"vendor": "nvidia", "name": "RTX 4090", "vram_gb": 24.0, "usable": True, "arch": "89"}], "mac": False}
+        no_row = self.feed(("nemochonk", "linux-aarch64" if here != "linux-aarch64" else "windows-x86_64", "cuda"))
+        has_row = self.feed(("nemochonk", here, "cuda"))
+
+        def table(feed):
+            from strata_control import feed_models
+            with mock.patch.dict(os.environ, {F.SHOW_ENV: "1"}), mock.patch.object(feed_models, "cached_feed", return_value=feed):
+                os.environ.pop(F.BACKENDS_ENV, None)
+                fam = next((f for f in strata_mcp.Strata(ROOT, ROOT).model_table(hw) if f["family"] == "nemochonk"), None)
+                menu = strata_setup.nemochonk_offered(argparse.Namespace(backend=None, gguf_dir=None, models_dir=tempfile.gettempdir() + "/nc-nowhere"))
+            return fam, menu
+
+        if not F.backend_shipped("cuda"):
+            self.skipTest("this platform row does not ship cuda")
+        fam, menu = table(None)                                    # no feed: the switch decides
+        self.assertTrue(menu and all(s.get("offered", True) for s in fam["sizes"]))
+        fam, menu = table(has_row)
+        self.assertTrue(menu and all(s.get("offered", True) for s in fam["sizes"]))
+        fam, menu = table(no_row)                                  # a feed without a nemochonk row for this machine: nothing offered
+        self.assertFalse(menu)
+        for s in fam["sizes"]:
+            self.assertIs(s.get("offered"), False)
+            self.assertEqual(s["offered_note"], F.NO_FEED_ROW_WORDS)
+            self.assertFalse(s["nemochonk"]["shipped"])
 
 
 if __name__ == "__main__":
