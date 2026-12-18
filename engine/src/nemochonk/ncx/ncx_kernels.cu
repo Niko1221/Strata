@@ -617,7 +617,7 @@ __global__ void k_stream_slabs(const ExpDesc* __restrict__ tab, const int* __res
     const uint32_t n16 = nbytes[p] / 16;
     unsigned long long acc = 0;
     for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n16; i += gridDim.x * blockDim.x) {
-        const uint4 v = __ldcs(b + i);
+        const uint4 v = ncx_ldcs_u4(b + i);
         acc += v.x ^ v.y ^ v.z ^ v.w;
     }
     if (acc == 0x123456789ull) sink[0] = acc;

@@ -317,8 +317,7 @@ struct Engine {
         // the attention / indexer kernels read whole tiles past the last valid position (masked): map a margin of rows, never past the reserved range
         const int upto_m = std::min(max_ctx, ((upto + 255) / 256) * 256 + 512);
         for (size_t i = 0; i < ekv.size(); ++i) {
-            if (!ekv[i].ensure(std::min((size_t)upto_m * ekv_bpt[i], ekv[i].reserved_bytes()))) { std::fprintf(stderr, "elastic KV: cannot map memory for %d tokens
-", upto_m); std::exit(2); }
+            if (!ekv[i].ensure(std::min((size_t)upto_m * ekv_bpt[i], ekv[i].reserved_bytes()))) { std::fprintf(stderr, "elastic KV: cannot map memory for %d tokens\n", upto_m); std::exit(2); }
         }
         size_t tot = 0;
         for (auto& b : ekv) tot += b.mapped_bytes();
