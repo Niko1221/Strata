@@ -132,6 +132,11 @@ Additional `strata launch` flags:
 | **Qualcomm Snapdragon X** (Hexagon) | Windows `winreg` (`QCOM` / `VEN_17CB`) | `windows-arm64` | `qnn` | `onnxruntime-genai` + Qualcomm QNN HTP runtime |
 | **Apple Silicon** (ANE) | `sysinfo.system() == "Darwin"` + `arm64` | `macos-arm64` | `coreml` | `pip install coremltools` |
 
+> **Important (3-Stage NPU Readiness):** `npu_probe.provider_readiness()` and `detect_npus()` separate three distinct stages so missing packages or missing userspace drivers never report false-ready:
+> - `hardware_detected`: OS/PCI/sysfs/registry detected NPU silicon (`/dev/accel/accel*`, Windows `ComputeAccelerator`, Apple arm64 ANE).
+> - `genai_available`: required GenAI inference package is installed (e.g. `openvino_genai`, not base `openvino` alone).
+> - `runtime_initializable`: the runtime initializes and exposes an NPU device (`"NPU"` / `"NPU.*"` in `openvino.Core().available_devices`). On Linux, if `/dev/accel/accel0` exists but Intel's Level Zero NPU userspace libraries (`intel-driver-compiler-npu` / `intel-level-zero-npu`) are missing, OpenVINO exposes only `["CPU"]` and Strata reports `reason: "missing_userspace_driver"` with remediation steps.
+>
 > **Important (Windows WMI Safety):** Following Strata's `#4975` / `#5185` rules, neither `terminal/strata_control/npu_probe.py` nor `app/host/server/hardware.mjs` calls WMI on Windows. Both read the `ComputeAccelerator` PnP registry class directly.
 >
 > **Important (Intel Meteor Lake `NPU37XX` Quantization):** Meteor Lake NPUs (such as Intel Core Ultra 7 165U) require **channel-wise INT4** OpenVINO IR models (`*-int4-cw-ov`, e.g. `OpenVINO/Qwen2.5-Coder-1.5B-Instruct-int4-cw-ov`, `OpenVINO/Phi-3.5-mini-instruct-int4-cw-ov`, `OpenVINO/gemma-3-4b-it-int4-cw-ov`). Group-wise asymmetric `*-int4-ov` models fail `vpux-compiler` on `NPU37XX` with `Unsupported DequantizeOp configuration`.
@@ -190,7 +195,9 @@ Binary lookup order (opt-in; never bundled into official Strata installers):
 ## Measured Results & Validation
 
 ### Live Hardware Measurements
-> **Measured on:** Windows 11 AMD64, Intel Core Ultra 7 165U, 15.4 GiB RAM, Intel(R) AI Boost NPU (`PCI\VEN_8086&DEV_7D1D`, `NPU37XX`), OpenVINO `2026.4.1`, `openvino_genai 2026.4.1.0`, branch `feat/custom-llms`.
+> **Measured on (Windows):** Windows 11 AMD64, Intel Core Ultra 7 165U, 15.4 GiB RAM, Intel(R) AI Boost NPU (`PCI\VEN_8086&DEV_7D1D`, `NPU37XX`), OpenVINO `2026.4.1`, `openvino_genai 2026.4.1.0`, branch `feat/custom-llms`.
+>
+> **Independent check (Linux):** Ubuntu 26.04, GCC 13 (`cpu-check` preset with `-DSTRATA_BUILD_CUSTOM_MOE=ON`), Intel Core Ultra 7 155H laptop (`/dev/accel/accel0`), Intel 1.39.1 Level Zero userspace libraries, OpenVINO `2026.5.1`, `openvino_genai 2026.5.1.0`: `strata-custom-moe` built and `lora_adapter_test`, `custom_moe_test`, and `npu_delegate_test` passed; FP16 matmul matched NumPy on `NPU.0`; `NpuServerEngine` loaded `OpenVINO/Qwen2.5-Coder-1.5B-Instruct-int4-cw-ov` (`fcf38bc9`, 512-token context) and streamed correct temperature-0 answers (backend wrapper exercised directly; HTTP adapter and throughput not measured on Linux).
 
 | Test | Measured Result |
 | --- | --- |

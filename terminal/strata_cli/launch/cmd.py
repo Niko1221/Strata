@@ -1097,9 +1097,9 @@ def _run_custom_npu_launch(a: argparse.Namespace, *, machine: bool, fail) -> int
         if npu_dev is None:
             return fail("No NPU detected on this computer. Use --device gpu or --device cpu instead.", 5)
         provider = str(npu_dev.get("provider") or "openvino")
-    ready, hint = npu_probe.check_provider_runtime(provider)
-    if not ready:
-        return fail(f"NPU provider '{provider}' is not ready: {hint}", 5)
+    readiness = npu_probe.provider_readiness(provider, hardware_detected=npu_dev is not None)
+    if not readiness["ready"]:
+        return fail(f"NPU provider '{provider}' is not ready ({readiness['reason']}): {readiness['hint']}", 5)
 
     try:
         loras = [_resolve_lora_for_launch(spec, cfg_dir, plan_only=plan_only) for spec in (getattr(a, "lora", None) or [])]
@@ -1141,12 +1141,14 @@ def _run_custom_npu_launch(a: argparse.Namespace, *, machine: bool, fail) -> int
     }
     if plan_only:
         if machine:
-            print(json.dumps({"schema_version": 1, "ok": True, "device": a.device, "npu": npu_dev, "provider": provider, "hf": hf_info, "tier_plan": tier_plan, "config": cfg}, indent=2))
+            print(json.dumps({"schema_version": 1, "ok": True, "device": a.device, "npu": npu_dev, "provider": provider, "readiness": readiness, "hf": hf_info, "tier_plan": tier_plan, "config": cfg}, indent=2))
         else:
             _say(f"Model:        {label} ({raw_model if hf_info else model_path})")
             if hf_info:
                 _say(f"Hugging Face: {hf_info['repo']}@{hf_info['revision']} (kind: {hf_info['kind']}; will download automatically)")
             _say(f"Device:       {a.device} (provider: {provider}, NPU: {(npu_dev or {}).get('name', 'auto')})")
+            devs = ", ".join(readiness.get("available_devices") or []) or "none"
+            _say(f"Readiness:    hardware={'yes' if readiness['hardware_detected'] else 'no'} | genai={'yes' if readiness['genai_available'] else 'no'} | runtime={'yes' if readiness['runtime_initializable'] else 'no'} (devices: {devs})")
             _say(f"Tier split:   mode={tier_plan['tier_mode']} | NPU={tier_plan['npu_gb']} GB | RAM={tier_plan['ram_gb']} GB | SSD={tier_plan['ssd_gb']} GB | fits={tier_plan['fits']}")
             if loras:
                 notes = [f"{x['name']} (scale={x['scale']}" + (f", {x['auto_action']}" if x.get("auto_action") else "") + ")" for x in loras]

@@ -61,6 +61,9 @@ class OpenVinoNpuProvider:
     def is_available(self) -> tuple[bool, str]:
         return npu_probe.check_provider_runtime("openvino")
 
+    def readiness(self) -> dict[str, Any]:
+        return npu_probe.provider_readiness("openvino")
+
     def load(self, model_path: str, loras: list[dict[str, Any]], cfg: dict[str, Any]) -> None:
         ready, hint = self.is_available()
         if not ready:
@@ -139,6 +142,9 @@ class OnnxGenAiNpuProvider:
     def is_available(self) -> tuple[bool, str]:
         return npu_probe.check_provider_runtime(self.name)
 
+    def readiness(self) -> dict[str, Any]:
+        return npu_probe.provider_readiness(self.name)
+
     def load(self, model_path: str, loras: list[dict[str, Any]], cfg: dict[str, Any]) -> None:
         ready, hint = self.is_available()
         if not ready:
@@ -188,6 +194,9 @@ class CoreMlAneProvider:
 
     def is_available(self) -> tuple[bool, str]:
         return npu_probe.check_provider_runtime("coreml")
+
+    def readiness(self) -> dict[str, Any]:
+        return npu_probe.provider_readiness("coreml")
 
     def load(self, model_path: str, loras: list[dict[str, Any]], cfg: dict[str, Any]) -> None:
         ready, hint = self.is_available()

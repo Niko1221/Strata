@@ -97,3 +97,74 @@ def test_standalone_npu_and_hybrid_npu_3tier_moe_lora_planning() -> None:
     assert "--npu-provider" in hybrid["engine_args"] and "ryzen_ai" in hybrid["engine_args"]
     assert "--npu-offload" in hybrid["engine_args"]
     assert "--ssd-stream" in hybrid["engine_args"] and "on" in hybrid["engine_args"]
+
+
+def test_openvino_without_openvino_genai_is_not_ready(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression: base `openvino` alone must never report ready (OpenVinoNpuProvider.load requires openvino_genai)."""
+    from serve import npu_backend
+
+    npu_probe.clear_runtime_cache()
+    monkeypatch.setattr(npu_probe, "_module_present", lambda name: name == "openvino")
+    rd = npu_probe.provider_readiness("openvino", hardware_detected=True)
+    assert rd["hardware_detected"] is True
+    assert rd["genai_available"] is False
+    assert rd["runtime_initializable"] is False
+    assert rd["ready"] is False
+    assert rd["reason"] == "missing_genai"
+    assert "openvino-genai" in rd["hint"]
+
+    ready, hint = npu_probe.check_provider_runtime("openvino")
+    assert ready is False
+    assert "openvino-genai" in hint
+
+    prov = npu_backend.OpenVinoNpuProvider()
+    assert prov.is_available()[0] is False
+    with pytest.raises(npu_backend.NpuUnavailable):
+        prov.load("/tmp/fake-ov-model", [], {})
+
+
+def test_linux_accel_present_but_missing_level_zero_userspace_driver(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression: /dev/accel/accel0 + openvino_genai present, but OpenVINO only exposes ['CPU'] -> not ready."""
+    npu_probe.clear_runtime_cache()
+    intel = tmp_path / "accel0" / "device"
+    intel.mkdir(parents=True)
+    (intel / "vendor").write_text("0x8086\n", encoding="utf-8")
+    (intel / "uevent").write_text("DRIVER=intel_vpu\n", encoding="utf-8")
+
+    monkeypatch.setattr(npu_probe.sysinfo, "system", lambda: "Linux")
+    monkeypatch.setattr(npu_probe, "_module_present", lambda name: name in ("openvino", "openvino_genai"))
+    monkeypatch.setattr(npu_probe, "_probe_openvino_npu_device", lambda: (False, ["CPU"], ""))
+
+    found = npu_probe._probe_linux(tmp_path)
+    assert len(found) == 1
+    dev = found[0]
+    assert dev["hardware_detected"] is True
+    assert dev["genai_available"] is True
+    assert dev["runtime_initializable"] is False
+    assert dev["runtime_ready"] is False
+    assert dev["readiness_reason"] == "missing_userspace_driver"
+    assert dev["available_devices"] == ["CPU"]
+    assert "Level Zero" in dev["runtime_hint"] and "/dev/accel" in dev["runtime_hint"]
+
+
+def test_linux_accel_with_npu0_device_and_runtime_init_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    npu_probe.clear_runtime_cache()
+    intel = tmp_path / "accel0" / "device"
+    intel.mkdir(parents=True)
+    (intel / "vendor").write_text("0x8086\n", encoding="utf-8")
+    (intel / "uevent").write_text("DRIVER=intel_vpu\n", encoding="utf-8")
+
+    monkeypatch.setattr(npu_probe, "_module_present", lambda name: name in ("openvino", "openvino_genai"))
+    monkeypatch.setattr(npu_probe, "_probe_openvino_npu_device", lambda: (True, ["CPU", "NPU.0"], ""))
+    found = npu_probe._probe_linux(tmp_path)
+    assert found[0]["runtime_ready"] is True
+    assert found[0]["hardware_detected"] is True
+    assert found[0]["genai_available"] is True
+    assert found[0]["runtime_initializable"] is True
+    assert found[0]["readiness_reason"] == "ready"
+
+    monkeypatch.setattr(npu_probe, "_probe_openvino_npu_device", lambda: (False, [], "RuntimeError: zeInit failed"))
+    rd = npu_probe.provider_readiness("openvino", hardware_detected=True)
+    assert rd["ready"] is False
+    assert rd["reason"] == "runtime_init_failed"
+    assert "zeInit failed" in rd["hint"]

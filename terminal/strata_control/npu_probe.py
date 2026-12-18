@@ -39,26 +39,192 @@ def _module_present(name: str) -> bool:
         return False
 
 
-def check_provider_runtime(provider: str) -> tuple[bool, str]:
-    """Return `(ready, hint)` for a given NPU runtime provider without importing heavy SDKs."""
+_RUNTIME_PROBE_CACHE: dict[str, tuple[bool, list[str], str]] = {}
+
+
+def clear_runtime_cache() -> None:
+    """Clear cached runtime device-initialization probe results (for tests or after driver install)."""
+    _RUNTIME_PROBE_CACHE.clear()
+
+
+def _probe_openvino_npu_device() -> tuple[bool, list[str], str]:
+    """Verify OpenVINO can initialize and expose an NPU device ('NPU' or 'NPU.*').
+
+    Catches the Linux case where /dev/accel/accel0 and openvino_genai are present,
+    but Intel's Level Zero userspace NPU libraries are missing so OpenVINO only exposes ['CPU'].
+    """
+    cached = _RUNTIME_PROBE_CACHE.get("openvino")
+    if cached is not None:
+        return cached
+    try:
+        os.environ.setdefault("OPENVINO_TELEMETRY_ENABLED", "0")
+        import openvino as ov  # type: ignore[import-not-found]
+        devices = [str(d) for d in ov.Core().available_devices]
+        has_npu = any(d == "NPU" or d.startswith("NPU.") for d in devices)
+        res = (has_npu, devices, "")
+    except Exception as exc:  # noqa: BLE001 - never crash probe on broken driver/permissions
+        res = (False, [], f"{type(exc).__name__}: {exc}")
+    _RUNTIME_PROBE_CACHE["openvino"] = res
+    return res
+
+
+def _probe_onnx_ep(ep_name: str) -> tuple[bool, list[str], str]:
+    """Verify onnxruntime exposes the expected NPU Execution Provider (e.g. VitisAIExecutionProvider / QNNExecutionProvider)."""
+    cached = _RUNTIME_PROBE_CACHE.get(ep_name)
+    if cached is not None:
+        return cached
+    try:
+        import onnxruntime as ort  # type: ignore[import-not-found]
+        eps = [str(x) for x in ort.get_available_providers()]
+        res = (ep_name in eps, eps, "")
+    except Exception as exc:  # noqa: BLE001
+        res = (False, [], f"{type(exc).__name__}: {exc}")
+    _RUNTIME_PROBE_CACHE[ep_name] = res
+    return res
+
+
+def provider_readiness(
+    provider: str,
+    *,
+    hardware_detected: bool | None = None,
+    probe_device: bool = True,
+) -> dict[str, Any]:
+    """Return a structured 3-stage readiness report distinguishing:
+      1. `hardware_detected`: NPU silicon / device node present (when known)
+      2. `genai_available`: required GenAI inference package installed (e.g. `openvino_genai`, not base `openvino`)
+      3. `runtime_initializable`: runtime actually initializes and exposes an NPU execution target
+    """
     p = str(provider or "").strip().lower()
+    base: dict[str, Any] = {
+        "provider": p,
+        "hardware_detected": hardware_detected,
+        "genai_available": False,
+        "runtime_initializable": False,
+        "available_devices": [],
+        "ready": False,
+        "reason": "unknown_provider",
+        "hint": f"Unknown NPU provider: {provider!r}",
+    }
+
     if p == "openvino":
-        ready = _module_present("openvino_genai") or _module_present("openvino")
-        return ready, "" if ready else PROVIDER_HINTS["openvino"]
+        has_genai = _module_present("openvino_genai")
+        base["genai_available"] = has_genai
+        if not has_genai:
+            base["reason"] = "missing_genai"
+            if _module_present("openvino"):
+                base["hint"] = "OpenVINO is installed, but openvino-genai is missing. Install it with: pip install openvino-genai"
+            else:
+                base["hint"] = PROVIDER_HINTS["openvino"]
+            return base
+        if not probe_device:
+            base["runtime_initializable"] = True
+        else:
+            ok, devs, err = _probe_openvino_npu_device()
+            base["available_devices"] = devs
+            base["runtime_initializable"] = ok
+            if not ok:
+                if err:
+                    base["reason"] = "runtime_init_failed"
+                    base["hint"] = f"OpenVINO failed to initialize NPU runtime ({err})."
+                else:
+                    base["reason"] = "missing_userspace_driver"
+                    shown = ", ".join(devs) if devs else "none"
+                    if sysinfo.system() == "Linux":
+                        base["hint"] = (
+                            f"OpenVINO does not expose an NPU device (available: {shown}). "
+                            "Install Intel's Level Zero NPU userspace libraries (intel-driver-compiler-npu / intel-level-zero-npu) "
+                            "and ensure read/write access to /dev/accel/accel*."
+                        )
+                    else:
+                        base["hint"] = f"OpenVINO does not expose an NPU device (available: {shown}). Install or update the Intel NPU driver."
+                return base
+        if hardware_detected is False:
+            base["reason"] = "no_hardware"
+            base["hint"] = "No Intel NPU hardware was detected on this machine."
+            return base
+        base["ready"] = True
+        base["reason"] = "ready"
+        base["hint"] = ""
+        return base
+
     if p == "ryzen_ai":
-        ready = _module_present("onnxruntime_genai") or shutil.which("lemonade-server") is not None
-        return ready, "" if ready else PROVIDER_HINTS["ryzen_ai"]
+        has_lemonade = shutil.which("lemonade-server") is not None
+        has_genai = _module_present("onnxruntime_genai") or has_lemonade
+        base["genai_available"] = has_genai
+        if not has_genai:
+            base["reason"] = "missing_genai"
+            base["hint"] = PROVIDER_HINTS["ryzen_ai"]
+            return base
+        if has_lemonade or not probe_device:
+            base["runtime_initializable"] = True
+        else:
+            ok, eps, err = _probe_onnx_ep("VitisAIExecutionProvider")
+            base["available_devices"] = eps
+            base["runtime_initializable"] = ok
+            if not ok:
+                base["reason"] = "runtime_init_failed" if err else "missing_userspace_driver"
+                base["hint"] = err or f"ONNX Runtime does not expose VitisAIExecutionProvider (available: {', '.join(eps) or 'none'}). Install AMD Ryzen AI userspace drivers."
+                return base
+        if hardware_detected is False:
+            base["reason"] = "no_hardware"
+            base["hint"] = "No AMD Ryzen AI NPU hardware was detected on this machine."
+            return base
+        base["ready"] = True
+        base["reason"] = "ready"
+        base["hint"] = ""
+        return base
+
     if p == "qnn":
-        ready = _module_present("onnxruntime_genai") and (
-            _module_present("onnxruntime") or bool(os.environ.get("QNN_SDK_ROOT"))
-        )
-        return ready, "" if ready else PROVIDER_HINTS["qnn"]
+        has_genai = _module_present("onnxruntime_genai")
+        base["genai_available"] = has_genai
+        if not has_genai:
+            base["reason"] = "missing_genai"
+            base["hint"] = PROVIDER_HINTS["qnn"]
+            return base
+        if not probe_device:
+            base["runtime_initializable"] = _module_present("onnxruntime") or bool(os.environ.get("QNN_SDK_ROOT"))
+        else:
+            ok, eps, err = _probe_onnx_ep("QNNExecutionProvider")
+            base["available_devices"] = eps
+            base["runtime_initializable"] = ok or bool(os.environ.get("QNN_SDK_ROOT"))
+            if not base["runtime_initializable"]:
+                base["reason"] = "runtime_init_failed" if err else "missing_userspace_driver"
+                base["hint"] = err or f"ONNX Runtime does not expose QNNExecutionProvider (available: {', '.join(eps) or 'none'}). Install Qualcomm QNN HTP runtime."
+                return base
+        if hardware_detected is False:
+            base["reason"] = "no_hardware"
+            base["hint"] = "No Qualcomm Hexagon NPU hardware was detected on this machine."
+            return base
+        base["ready"] = True
+        base["reason"] = "ready"
+        base["hint"] = ""
+        return base
+
     if p == "coreml":
-        ready = sysinfo.system() == "Darwin" and sysinfo.machine().lower() in ("arm64", "aarch64") and (
-            _module_present("coremltools") or _module_present("mlx")
-        )
-        return ready, "" if ready else PROVIDER_HINTS["coreml"]
-    return False, f"Unknown NPU provider: {provider!r}"
+        is_apple = sysinfo.system() == "Darwin" and sysinfo.machine().lower() in ("arm64", "aarch64")
+        has_genai = _module_present("coremltools") or _module_present("mlx")
+        base["genai_available"] = has_genai
+        base["runtime_initializable"] = is_apple and has_genai
+        if not is_apple:
+            base["reason"] = "no_hardware"
+            base["hint"] = "Apple Neural Engine (CoreML) is only available on Apple Silicon (macOS arm64)."
+            return base
+        if not has_genai:
+            base["reason"] = "missing_genai"
+            base["hint"] = PROVIDER_HINTS["coreml"]
+            return base
+        base["ready"] = True
+        base["reason"] = "ready"
+        base["hint"] = ""
+        return base
+
+    return base
+
+
+def check_provider_runtime(provider: str, *, probe_device: bool = True) -> tuple[bool, str]:
+    """Return `(ready, hint)` for a given NPU runtime provider (backward-compatible wrapper over `provider_readiness`)."""
+    r = provider_readiness(provider, probe_device=probe_device)
+    return bool(r["ready"]), str(r["hint"])
 
 
 def _classify_pci(vendor_hex: str, desc: str = "") -> dict[str, Any] | None:
@@ -121,8 +287,18 @@ def _probe_linux(accel_root: Path | None = None) -> list[dict[str, Any]]:
                 break
         info = _classify_pci(vendor, driver)
         if info:
-            ready, hint = check_provider_runtime(info["provider"])
-            out.append({**info, "device_path": f"/dev/accel/{entry.name}", "runtime_ready": ready, "runtime_hint": hint})
+            rd = provider_readiness(info["provider"], hardware_detected=True)
+            out.append({
+                **info,
+                "device_path": f"/dev/accel/{entry.name}",
+                "hardware_detected": True,
+                "genai_available": rd["genai_available"],
+                "runtime_initializable": rd["runtime_initializable"],
+                "available_devices": rd["available_devices"],
+                "readiness_reason": rd["reason"],
+                "runtime_ready": rd["ready"],
+                "runtime_hint": rd["hint"],
+            })
     return out
 
 
@@ -173,8 +349,17 @@ def _probe_windows() -> list[dict[str, Any]]:
                     vendor_hex = upper.split("VEN_", 1)[1][:4]
                 info = _classify_pci(vendor_hex, f"{desc} {match_id}")
                 if info:
-                    ready, hint = check_provider_runtime(info["provider"])
-                    out.append({**info, "runtime_ready": ready, "runtime_hint": hint})
+                    rd = provider_readiness(info["provider"], hardware_detected=True)
+                    out.append({
+                        **info,
+                        "hardware_detected": True,
+                        "genai_available": rd["genai_available"],
+                        "runtime_initializable": rd["runtime_initializable"],
+                        "available_devices": rd["available_devices"],
+                        "readiness_reason": rd["reason"],
+                        "runtime_ready": rd["ready"],
+                        "runtime_hint": rd["hint"],
+                    })
             finally:
                 winreg.CloseKey(sub)
     finally:
@@ -185,15 +370,20 @@ def _probe_windows() -> list[dict[str, Any]]:
 def _probe_macos() -> list[dict[str, Any]]:
     if sysinfo.machine().lower() not in ("arm64", "aarch64"):
         return []
-    ready, hint = check_provider_runtime("coreml")
+    rd = provider_readiness("coreml", hardware_detected=True)
     return [{
         "vendor": "apple",
         "name": "Apple Neural Engine (ANE)",
         "arch": "apple_ane",
         "provider": "coreml",
         "unified_memory": True,
-        "runtime_ready": ready,
-        "runtime_hint": hint,
+        "hardware_detected": True,
+        "genai_available": rd["genai_available"],
+        "runtime_initializable": rd["runtime_initializable"],
+        "available_devices": rd["available_devices"],
+        "readiness_reason": rd["reason"],
+        "runtime_ready": rd["ready"],
+        "runtime_hint": rd["hint"],
     }]
 
 
