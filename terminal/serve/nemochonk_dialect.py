@@ -30,7 +30,7 @@ EFFORT = {
     "disabled": None,
     "false": None,
     "low": "low",
-    "medium": "medium",
+    "medium": "high",
     "high": "high",
     "xhigh": "max",
     "max": "max",
@@ -134,7 +134,7 @@ def render_v15_prompt(
     if json_schema is not None:
         settings["json_schema"] = json_schema
     if reasoning_effort and reasoning_effort != "none":
-        eff = "max" if reasoning_effort == "xhigh" else reasoning_effort
+        eff = "max" if reasoning_effort == "xhigh" else ("high" if reasoning_effort == "medium" else reasoning_effort)
         settings["reasoning_effort"] = eff
     if settings:
         # Sort only top-level setting names (json_schema before reasoning_effort), preserving nested
