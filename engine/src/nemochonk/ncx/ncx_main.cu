@@ -916,6 +916,29 @@ void Engine::setup_experts() {
     {
         int thr = cpu_threads;
         if (thr < 0) thr = (std::thread::hardware_concurrency() >= 16) ? (int)std::min<unsigned>(16, std::thread::hardware_concurrency() / 2) : 0;
+#if defined(STRATA_USE_HIP)
+        // AMD / HIP: computing misses on the CPU only pays when the host link is slow. Measured on the R9700 (PCIe 5.0 x16, 28 GB/s pinned H2D):
+        // decode 51.4 tok/s with the CPU pool off, 41.7 with 4 threads, 35.6 with 10 (a 3.2 MiB slab copy is ~0.12 ms, cheaper than a CPU expert).
+        // Probe the pinned H2D bandwidth (3 x 32 MiB, host clock) and keep the CPU pool off at >= 20 GB/s. NCX_CPU_EXPERTS=<n> overrides.
+        if (thr > 0 && std::getenv("NCX_CPU_EXPERTS") == nullptr && cpu_threads < 0) {
+            void* hp = nullptr;
+            void* dp = nullptr;
+            const size_t pb = 32u << 20;
+            if (cudaMallocHost(&hp, pb) == cudaSuccess && cudaMalloc(&dp, pb) == cudaSuccess) {
+                cudaMemcpyAsync(dp, hp, pb, cudaMemcpyHostToDevice, st);
+                cudaStreamSynchronize(st);
+                const double t0 = now_s();
+                for (int r = 0; r < 3; ++r) cudaMemcpyAsync(dp, hp, pb, cudaMemcpyHostToDevice, st);
+                cudaStreamSynchronize(st);
+                const double gbs = 3.0 * pb / (now_s() - t0) / 1e9;
+                std::fprintf(stderr, "[ncx] pinned H2D probe: %.1f GB/s%s\n", gbs, gbs >= 20.0 ? " -> CPU expert pool off (copy the slab instead)" : "");
+                if (gbs >= 20.0) thr = 0;
+            }
+            if (dp) cudaFree(dp);
+            if (hp) cudaFreeHost(hp);
+            (void)cudaGetLastError();
+        }
+#endif
         if (const char* v = std::getenv("NCX_CPU_EXPERTS")) thr = std::atoi(v);
         if (thr > 0) {
             cpool.reset(new ncx::NcxCpuExpertPool(thr, pack.e8p));
