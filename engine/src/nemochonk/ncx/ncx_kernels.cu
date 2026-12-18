@@ -53,7 +53,7 @@ __device__ __forceinline__ void warp_fwht128(float (&v)[4], int lane) {
 __device__ __forceinline__ float act_relu2(float x, float clamp_scale) {
     const float c = clamp_scale * tanhf(x / clamp_scale);
     const float r = c > 0.f ? c : 0.f;
-    return r * r;
+    return __fmul_rn(r, r);  // nc-fastmtp: never contracted into the transform's first add (fma(r, r, x)), so fused and unfused paths round alike
 }
 
 template <typename OutT> __device__ __forceinline__ OutT cvt_out(float v);
@@ -318,6 +318,23 @@ __global__ void k_xprep(const __nv_bfloat16* __restrict__ x, int K, int fwht, fl
 }
 void launch_xprep(const __nv_bfloat16* x, int M, int K, bool fwht, float* xh, cudaStream_t st) {
     k_xprep<<<dim3(K / 128, M), 128, 0, st>>>(x, K, fwht ? 1 : 0, xh);
+}
+// nc-fastmtp: the same with the clamped relu^2 applied in float before the transform, exactly as the fused single-row GEMV (k_gemv_q8f<ACT>) does,
+// so a row of a window gives the bits it gives alone (the bf16 round trip of nc_clamped_relu2_inplace made them differ).
+__global__ void k_xprep_act(const __nv_bfloat16* __restrict__ x, int K, int fwht, float cs, float* __restrict__ xh) {
+    __shared__ float s[128];
+    const int m = blockIdx.y, cb = blockIdx.x * 128, tid = threadIdx.x;
+    float v = act_relu2(__bfloat162float(x[(size_t)m * K + cb + tid]), cs);
+    if (fwht) {
+        s[tid] = v;
+        __syncthreads();
+        fwht128_smem(s, tid);
+        v = s[tid];
+    }
+    xh[(size_t)m * K + cb + tid] = v;
+}
+void launch_xprep_act(const __nv_bfloat16* x, int M, int K, bool fwht, float cs, float* xh, cudaStream_t st) {
+    k_xprep_act<<<dim3(K / 128, M), 128, 0, st>>>(x, K, fwht ? 1 : 0, cs, xh);
 }
 
 template <int MT, int KT, typename OutT>

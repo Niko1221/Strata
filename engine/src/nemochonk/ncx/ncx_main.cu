@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <functional>
 #include <numeric>
 #include <sstream>
@@ -344,6 +345,11 @@ struct Engine {
     // y = W relu2(x): the activation of the shared / dense expert middle layer fused into the GEMV when possible
     void qlin_act(const QLin& w, bf16* x, int M, bf16* y) {
         if (!w.bf && M == 1 && use_fused && ncx::gemv_fused_supported(w.K)) { ncx::launch_gemv_q8f_bf16(w.q, w.sc, x, w.N, w.K, w.fwht, true, CLAMP, y, st); return; }
+        if (!w.bf && M >= 1 && M <= 8) {  // nc-fastmtp: window rows take the single-row GEMV's arithmetic (relu^2 in float, no bf16 round trip)
+            ncx::launch_xprep_act(x, M, w.K, w.fwht, CLAMP, d_xh, st);
+            ncx::launch_gemv_q8_bf16(w.q, w.sc, d_xh, M, w.N, w.K, y, st);
+            return;
+        }
         nc_clamped_relu2_inplace(x, (int64_t)M * w.K, CLAMP, st);
         qlin(w, x, M, y);
     }
@@ -440,6 +446,8 @@ struct Engine {
 
     // ---- DMTP-5 speculative drafting (ncx_dmtp.inc) ----
     bool record_hist = false;
+    std::function<void(int, int)> tap_cb;  // debug (ncx ident): called after each layer of an eager forward with (layer index, rows)
+    std::function<void(const char*, const void*, size_t)> sub_cb;  // debug (ncx ident): named intermediates of a layer, device pointer + bytes for all rows
     struct Mtp {
         bool loaded = false;
         ncx::Pack pack;
@@ -1029,6 +1037,7 @@ void Engine::forward(const int* ids, int T) {
             nc_bf16_linear_f32(cb, d_shortcut, l.gate, d_router, T, NEXP, H, st);
             nc_moe_router_topk(d_router, l.router_bias, d_topk_ids, d_topk_wts, T, NEXP, TOPK, ROUTED_SCALE, true, st);
             pmark("moe_router");
+            if (sub_cb) { sub_cb("shortcut", d_shortcut, (size_t)T * H * 2); sub_cb("router_f32", d_router, (size_t)T * NEXP * 4); sub_cb("topk_ids", d_topk_ids, (size_t)T * TOPK * 4); sub_cb("topk_wts", d_topk_wts, (size_t)T * TOPK * 4); }
             nc_bf16_linear(cb, d_shortcut, l.down, d_latent, T, LAT, H, st);
             if (tier.full) {
                 ncx::launch_routed_experts(d_exp + (size_t)l.moe_slot * NEXP, d_topk_ids, d_topk_wts, d_latent, T, TOPK, CLAMP, d_e8p, xs,
@@ -1037,9 +1046,11 @@ void Engine::forward(const int* ids, int T) {
                 run_moe_pool(l, T);
             }
             pmark("moe_experts");
+            if (sub_cb) { sub_cb("latent", d_latent, (size_t)T * LAT * 2); sub_cb("zroute", d_zroute, (size_t)T * LAT * 2); }
             nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, T, LAT, EPS, st);
             nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, T, H, LAT, st);
             pmark("moe_norm_up");
+            if (sub_cb) sub_cb("routed_out", d_routed_out, (size_t)T * H * 2);
         }
         if (l.mixer) {
             nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, T, H, R, EPS, st, false, nullptr);
@@ -1047,6 +1058,7 @@ void Engine::forward(const int* ids, int T) {
             else run_dsa(l.dsa, pos, T);
             nc_wide_write(d_streams, d_mixer, nullptr, l.a_write, l.a_ret, MAX_FORGET, T, H, R, st, false);
             pmark(l.mixer == 1 ? "mixer_gdp" : "mixer_dsa");
+            if (sub_cb) { sub_cb("normed", d_normed, (size_t)T * H * 2); sub_cb("mixer", d_mixer, (size_t)T * H * 2); }
         }
         if (l.ffn == 1) {
             nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, false, nullptr);
@@ -1057,10 +1069,12 @@ void Engine::forward(const int* ids, int T) {
         } else if (l.ffn == 2) {
             nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, false, nullptr);
             qlin(l.sh_w1, d_ffn_in, T, d_shared_inter);
+            if (sub_cb) { sub_cb("ffn_in", d_ffn_in, (size_t)T * H * 2); sub_cb("shared_inter", d_shared_inter, (size_t)T * IDIM * 2); }
             qlin_act(l.sh_w2, d_shared_inter, T, d_shared_out);
             nc_wide_write(d_streams, d_routed_out, d_shared_out, l.f_write, l.f_ret, MAX_FORGET, T, H, R, st, false);
         }
         pmark(l.ffn == 1 ? "ffn_dense" : (l.ffn == 2 ? "ffn_moe_rest" : "other"));
+        if (sub_cb && l.ffn == 2) sub_cb("shared_out", d_shared_out, (size_t)T * H * 2);
     };
     // T == 1 decode in FULL mode: the position-independent runs of layers (everything but the DSA layers, whose kernels take
     // the KV position as an argument) are captured once as CUDA graphs and replayed with one launch per run
@@ -1098,6 +1112,7 @@ void Engine::forward(const int* ids, int T) {
             FILE* f = std::fopen(fn, "wb");
             if (f) { std::fwrite(h.data(), 4, h.size(), f); std::fclose(f); }
         }
+        if (tap_cb) tap_cb(bi, T);
         ++bi;
         cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) { std::fprintf(stderr, "CUDA error after block %d (lid %d): %s\n", bi - 1, L[(size_t)i].lid, cudaGetErrorString(e)); std::exit(5); }
@@ -1115,6 +1130,8 @@ void Engine::logits(int row0, int n) {
 }
 
 #include "ncx_dmtp.inc"
+#include "ncx_fastmtp.inc"
+#include "ncx_fastmtp_prof.inc"
 
 // ---------------------------------------------------------------------------------------------
 void top64(const float* row, int* ids, float* vals, float* lse) {
@@ -1244,6 +1261,8 @@ int main(int argc, char** argv) {
     e.want_golden = (cmd == "golden");
     if (!e.load(model, ctx, tmax)) return 1;
     if (!dmtp_path.empty() && !e.load_dmtp(dmtp_path)) return 1;
+    if (cmd == "ident") return cmd_ident(e, prompts, first, gen > 0 ? gen : 4);
+    if (cmd == "tprof") return cmd_tprof(e, prompts, gen > 0 ? gen : 1);
     if (cmd == "kbench") {
         // kbench: time launch_expert_pairs for T tokens x 10 experts of one codec pair class (all layers' slabs are resident in FULL mode)
         if (!e.tier.full) { std::fprintf(stderr, "kbench needs full mode\n"); return 1; }
