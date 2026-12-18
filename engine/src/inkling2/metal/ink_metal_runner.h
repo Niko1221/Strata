@@ -2018,43 +2018,63 @@ struct InkMetalRunner {
                         }
                     } else {
                         InkAttnArgs aa{};
-                        aa.M = M;
                         aa.is_swa = is_swa ? 1 : 0;
                         aa.swa_win = c.swa_win;
                         aa.rel_extent = c.rel_extent;
                         aa.kv_stride = visit_kv_stride[visit];
                         aa.kv_fp8 = kv_is_fp8 ? 1 : 0;
                         aa.scale = 1.0f / std::sqrt((float)c.head_dim);
-                        int max_p = 0;
-                        for (int m = 0; m < M; ++m) if (step.pos[m] > max_p) max_p = step.pos[m];
                         const int splitk_min_p = is_apple10 ? 64 : 256;
-                        if (M <= 32 && max_p >= splitk_min_p) {
-                            mtl::Dispatch d1;
-                            d1.p = kv_is_fp8 ? &p_relpos_gqa_splitk_fp8 : &p_relpos_gqa_splitk;
-                            d1.grid[0] = (uint32_t)M; d1.grid[1] = (uint32_t)c.n_kv; d1.grid[2] = 8u; d1.tg[0] = 128;
-                            d1.args = {mtl::Arg::B(b_q), mtl::Arg::B(b_r),
-                                       mtl::Arg::B(mod->rel_proj_t_f16_buf, (size_t)ip * 1025 * 16 * 2),
-                                       mtl::Arg::B(kv_k[visit]), mtl::Arg::B(kv_v[visit]),
-                                       mtl::Arg::B(b_slot_ids), mtl::Arg::B(b_pos),
-                                       mtl::Arg::B(b_attn_part_o), mtl::Arg::B(b_attn_part_ml), mtl::Arg::V(aa)};
-                            ds.push_back(std::move(d1));
-                            mtl::Dispatch d2;
-                            d2.p = &p_relpos_gqa_splitk_red;
-                            d2.grid[0] = (uint32_t)M; d2.grid[1] = (uint32_t)c.n_head; d2.tg[0] = 128;
-                            d2.args = {mtl::Arg::B(b_attn_part_o), mtl::Arg::B(b_attn_part_ml),
-                                       mtl::Arg::B(b_sinks), mtl::Arg::B(b_gate_attn), mtl::Arg::B(b_attn_out)};
-                            ds.push_back(std::move(d2));
-                        } else {
-                            mtl::Dispatch da;
-                            da.p = kv_is_fp8 ? &p_relpos_gqa_fp8 : &p_relpos_gqa;
-                            da.grid[0] = (uint32_t)M; da.grid[1] = (uint32_t)c.n_head; da.tg[0] = 128;
-                            da.args = {mtl::Arg::B(b_q), mtl::Arg::B(b_r),
-                                       mtl::Arg::B(mod->rel_proj_t_f16_buf, (size_t)ip * 1025 * 16 * 2),
-                                       mtl::Arg::B(b_sinks), mtl::Arg::B(b_gate_attn),
-                                       mtl::Arg::B(kv_k[visit]), mtl::Arg::B(kv_v[visit]),
-                                       mtl::Arg::B(b_slot_ids), mtl::Arg::B(b_pos),
-                                       mtl::Arg::B(b_attn_out), mtl::Arg::V(aa)};
-                            ds.push_back(std::move(da));
+                        const bool per_row = verify_m1_match && M >= 2 && M <= 8;
+                        int max_p = 0;
+                        if (!per_row) {
+                            for (int m = 0; m < M; ++m) max_p = std::max(max_p, step.pos[m]);
+                        }
+                        // In an invariant window keep each row on its single-token kernel. Only split
+                        // the attention grid: ShortConv and the KV stores above still run once per batch.
+                        for (int first = 0; first < M;) {
+                            const bool splitk = per_row ? step.pos[first] >= splitk_min_p : (M <= 32 && max_p >= splitk_min_p);
+                            int end = M;
+                            if (per_row) {
+                                end = first + 1;
+                                while (end < M && (step.pos[end] >= splitk_min_p) == splitk) ++end;
+                            }
+                            aa.M = end - first;
+                            const size_t head = (size_t)first * c.n_head;
+                            const size_t q_off = head * c.head_dim * sizeof(float);
+                            const size_t r_off = head * c.d_rel * sizeof(float);
+                            const size_t sink_off = head * sizeof(float);
+                            const size_t idx_off = (size_t)first * sizeof(int32_t);
+                            if (splitk) {
+                                const size_t part_o_off = q_off * 8, part_ml_off = sink_off * 8 * 2;
+                                mtl::Dispatch d1;
+                                d1.p = kv_is_fp8 ? &p_relpos_gqa_splitk_fp8 : &p_relpos_gqa_splitk;
+                                d1.grid[0] = (uint32_t)aa.M; d1.grid[1] = (uint32_t)c.n_kv; d1.grid[2] = 8u; d1.tg[0] = 128;
+                                d1.args = {mtl::Arg::B(b_q, q_off), mtl::Arg::B(b_r, r_off),
+                                           mtl::Arg::B(mod->rel_proj_t_f16_buf, (size_t)ip * 1025 * 16 * 2),
+                                           mtl::Arg::B(kv_k[visit]), mtl::Arg::B(kv_v[visit]),
+                                           mtl::Arg::B(b_slot_ids, idx_off), mtl::Arg::B(b_pos, idx_off),
+                                           mtl::Arg::B(b_attn_part_o, part_o_off), mtl::Arg::B(b_attn_part_ml, part_ml_off), mtl::Arg::V(aa)};
+                                ds.push_back(std::move(d1));
+                                mtl::Dispatch d2;
+                                d2.p = &p_relpos_gqa_splitk_red;
+                                d2.grid[0] = (uint32_t)aa.M; d2.grid[1] = (uint32_t)c.n_head; d2.tg[0] = 128;
+                                d2.args = {mtl::Arg::B(b_attn_part_o, part_o_off), mtl::Arg::B(b_attn_part_ml, part_ml_off),
+                                           mtl::Arg::B(b_sinks, sink_off), mtl::Arg::B(b_gate_attn, q_off), mtl::Arg::B(b_attn_out, q_off)};
+                                ds.push_back(std::move(d2));
+                            } else {
+                                mtl::Dispatch da;
+                                da.p = kv_is_fp8 ? &p_relpos_gqa_fp8 : &p_relpos_gqa;
+                                da.grid[0] = (uint32_t)aa.M; da.grid[1] = (uint32_t)c.n_head; da.tg[0] = 128;
+                                da.args = {mtl::Arg::B(b_q, q_off), mtl::Arg::B(b_r, r_off),
+                                           mtl::Arg::B(mod->rel_proj_t_f16_buf, (size_t)ip * 1025 * 16 * 2),
+                                           mtl::Arg::B(b_sinks, sink_off), mtl::Arg::B(b_gate_attn, q_off),
+                                           mtl::Arg::B(kv_k[visit]), mtl::Arg::B(kv_v[visit]),
+                                           mtl::Arg::B(b_slot_ids, idx_off), mtl::Arg::B(b_pos, idx_off),
+                                           mtl::Arg::B(b_attn_out, q_off), mtl::Arg::V(aa)};
+                                ds.push_back(std::move(da));
+                            }
+                            first = end;
                         }
                     }
                 }
