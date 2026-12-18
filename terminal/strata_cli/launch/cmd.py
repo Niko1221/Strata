@@ -1157,6 +1157,7 @@ def _run_custom_npu_launch(a: argparse.Namespace, *, machine: bool, fail) -> int
     cfg_dir.mkdir(parents=True, exist_ok=True)
     cfg_path = cfg_dir / f"strata-npu-{slug}.json"
     cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    import subprocess
     server_py = Path(__file__).resolve().parents[2] / "serve" / "server.py"
     cmd = [sys.executable, str(server_py), "--engine", "strata", "--config", str(cfg_path), "--port", str(port), "--host", host]
     if not machine:
