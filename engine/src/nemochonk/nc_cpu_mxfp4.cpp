@@ -804,6 +804,25 @@ void nc_quant_f32_to_q8_1_cpu(const float* x, NcCpuActQ8_1* out, int K) noexcept
     quant_f32_to_q8_1_scalar(x, out, K);
 }
 
+void nc_f32_to_bf16_cpu(const float* src, uint16_t* dst, size_t n) noexcept {
+#if defined(NC_HAVE_AVX2_TU)
+    if (nc_cpu_has_avx2() && n >= 8) {
+        nc_f32_to_bf16_avx2_impl(src, dst, n);
+        return;
+    }
+#endif
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t u = 0;
+        std::memcpy(&u, src + i, 4);
+        if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+            dst[i] = static_cast<uint16_t>((u >> 16) | 0x0040u);
+        } else {
+            u += 0x7FFFu + ((u >> 16) & 1u);
+            dst[i] = static_cast<uint16_t>(u >> 16);
+        }
+    }
+}
+
 void nc_kquant_row_multi_tok_cpu(NcQuantType qt, const uint8_t* row,
                                  const NcCpuActQ8_1* const* act_ptrs, int cnt, int K, float* out_m) noexcept {
 #if defined(NC_HAVE_AVX2_TU)
