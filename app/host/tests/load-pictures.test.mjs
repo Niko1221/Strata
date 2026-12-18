@@ -394,7 +394,8 @@ test('the Models page sends a plain Load, not the installer, when the only gap i
   assert.deepEqual(PICTURE_FETCH_FAMILIES.slice().sort(), ['coder', 'gyro', 'hy4-flash', 'inkling-2-mini', 'ling-3.2-air', 'qwen', 'qwen4-35b-a3b', 'swift', 'unsloth']);
   const screen = read('../src/components/NativeModels.tsx');
   assert.match(screen, /const picturesByLoad = fetchesPictures\(selectedSize, native\?\.packaged\)/);
-  assert.match(screen, /\(!selectedSize\?\.images \|\| vision === 'no' \|\| picturesByLoad \|\| installed\.images && installed\.images !== 'off'\)/, 'the shortcut to a plain Load no longer needs the pictures to be prepared');
+  assert.match(screen, /picturesByLoad, isLingSelected, isQ4Selected, q4Own/, 'the page hands the picture-by-Load fact to the load-or-prepare decision (W1-14: src/lib/load-decision.ts)');
+  assert.match(read('../src/lib/load-decision.ts'), /\(!c\.imagesOffered \|\| c\.vision === 'no' \|\| \(!!installed\.images && installed\.images !== 'off'\) \|\| \(c\.picturesByLoad && !c\.isQ4Selected\)\)/, 'the shortcut to a plain Load: the Load fetches the picture files itself for every family but Qwen4, whose config needs its picture setting prepared (defect D)');
   assert.match(screen, /loadedSelected\?\.picturesNote \? <p className="small muted native-vision-note" role="status">/, 'a failed picture download keeps one clear line under the checkbox');
   assert.doesNotMatch(screen, /Download picture-reading files|Picture reading needs a few more files/, 'GUI-FB2 item 1: no button and no offer sentence: Load model does it');
   assert.doesNotMatch(screen, /kind: 'pictures'/, 'the page no longer posts the picture-only step');
@@ -544,9 +545,9 @@ test('Qwen4 Compact on CUDA, Control says the engine has no reader (an older eng
   } finally { await f.native.close(); f.cleanup(); }
 });
 
-test('Qwen4 Compact on AMD (hip): Read pictures is not offered and the start carries no --vision, even when the saved config has it and the load asks for pictures (an AMD user who ticked it in 0.2.28); sycl the same', async () => {
+test('Qwen4 Compact on AMD (hip): Read pictures is not offered and the start carries no --vision, even when the saved config has it and the load asks for pictures (an AMD user who ticked it in 0.2.28); Intel Arc (sycl) is the other table (qwen4-intel-tiers.test.mjs)', async () => {
   /* AMD-CHECK, RX 7900 XT 20 GB, Ultra, rx7900 0.1.76: with --vision the engine reserves card memory for the reader at START (no --vision-reserve-mib on hip): experts on the card 97.3% -> 78.8%, decode 70.3 -> 22.9 tok/s, before any picture is sent. HIP stays as in 0.2.28. */
-  for (const backend of ['hip', 'sycl']) {
+  for (const backend of ['hip']) {
     for (const ask of [{ vision: 'yes' }, { vision: 'cpu' }, {}, { vision: 'no' }]) {
       const f = fixture({ q4: { backend, images: true } });          // the saved run config of this fixture holds --vision <Vision.strata>, as 0.2.28 wrote it when the person ticked Read pictures
       try {

@@ -16,6 +16,7 @@
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kqp_b70.hpp"
 #include "strata/core/geometry.hpp"
 
 #include <algorithm>
@@ -32,6 +33,8 @@ namespace strata::kernels {
 // SYCL port only (iq_kernels.dp.cpp): the K-quant / Q5_1 / Q8_0 lane kernels with (true, the default) or without the
 // multi-entry split; STRATA_KQ_SPLIT=0 at startup is false
 void native_expert_set_kq_split(bool on);
+// SYCL port only: the STRATA_IQ_DECODE_FAST expert kernels on (1) or off (0) whatever the environment says, -1 the environment's
+void native_expert_set_iq_decode_fast(int on);
 }
 namespace k = strata::kernels;
 
@@ -65,6 +68,8 @@ const char* name_of(int t) {
         case 23: return "IQ4_XS";
         case 29: return "IQ1_M";
         case 42: return "Q2_0";
+        case 10: return "Q2_K";
+        case 11: return "Q3_K";
         case 12: return "Q4_K";
         case 13: return "Q5_K";
         case 14: return "Q6_K";
@@ -87,6 +92,18 @@ std::vector<uint8_t> random_rows(int t, int64_t rows, int64_t n, std::mt19937& r
         if (t == 40) {
             // NVFP4: 4 UE4M3 scales at bytes [0..3], keep modest finite non-NaN values (0x18..0x37)
             for (int k = 0; k < 4; ++k) w[o + k] = (uint8_t) (0x18 + (byte(rng) & 0x1F));
+        } else if (t == 10) {
+            // Q2_K: dm (d, dmin) are two fp16 values at bytes 80 and 82
+            const int e = 1 + ex(rng) % 4;
+            const uint16_t h = (uint16_t) ((sgn(rng) ? 0x8000 : 0) | (e << 10) | man(rng));
+            const uint16_t m = (uint16_t) ((sgn(rng) ? 0x8000 : 0) | ((1 + ex(rng) % 4) << 10) | man(rng));
+            std::memcpy(&w[o + 80], &h, 2);
+            std::memcpy(&w[o + 82], &m, 2);
+        } else if (t == 11) {
+            // Q3_K: d is one fp16 at byte 108 (scales can be up to +-32)
+            const int e = 1 + ex(rng) % 4;
+            const uint16_t h = (uint16_t) ((sgn(rng) ? 0x8000 : 0) | (e << 10) | man(rng));
+            std::memcpy(&w[o + 108], &h, 2);
         } else if (t == 29) {
             // IQ1_M: the fp16 scale is the top nibbles of its four scale words (bytes 48..55), the sign and the
             // exponent's top bits in the last: 0x1 / 0x2 there (0x9 / 0xA negative) keeps it in 2^-11 .. 2^-3
@@ -509,6 +526,38 @@ void check_kq(int gu, int dt, int64_t H, int64_t FF, dpct::queue_ptr s, std::mt1
     g_fail += bad;
 }
 
+// ------------------------------------------------------------------------------------------------ --iq
+// SYCL port: the STRATA_IQ_DECODE_FAST expert kernels (native_expert_set_iq_decode_fast) against the current ones,
+// bitwise: every IQ gate/up format with both IQ down formats, groups of 1..6 entries (the chunks of 4 and 2 and the
+// single tail), entries from 0 and from past 0, scattered destinations, stale scratch; the rows the call must not
+// write included (both start from the same NaN pattern).  The fast kernels take 8 lanes a row (the default split).
+void check_iq(int gu, int dt, int64_t H, int64_t FF, dpct::queue_ptr s, std::mt19937& rng) {
+    Setup S(gu, dt, H, FF, 6, 4, 9, rng, s);   // 6 tokens x 4 experts: cap 24 entries
+    int calls = 0, bad = 0;
+    size_t written = 0;
+    for (const int base : {0, 7})
+        for (const int groups : {1, 2, 3, 5, 8, 24}) {
+            const int ng = S.plan(groups, base, rng);
+            k::native_expert_set_iq_decode_fast(0);
+            const auto a = S.result(false, 0, 0x00, s);
+            k::native_expert_set_iq_decode_fast(1);
+            const auto b = S.result(false, 0, 0x7F, s);
+            k::native_expert_set_iq_decode_fast(-1);
+            ++calls;
+            size_t diff = 0;
+            for (size_t i = 0; i < a.size(); ++i) { diff += a[i] != b[i]; written += a[i] != 0xFFFFFFFFu; }
+            if (diff) {
+                std::printf("  %-8s/%-7s base %d, %d groups: fast vs current: %zu of %zu floats differ  FAIL\n", name_of(gu),
+                            name_of(dt), base, ng, diff, a.size());
+                ++bad;
+            }
+        }
+    std::printf("%-8s/%-7s %5lld x %4lld  %d calls: %s (%zu output floats written in all)\n", name_of(gu), name_of(dt),
+                (long long) H, (long long) FF, calls, bad ? "FAIL" : "fast decode bitwise equal to the current kernels", written);
+    if (written == 0) { std::printf("  nothing was written: the check checked nothing  FAIL\n"); ++bad; }
+    g_fail += bad;
+}
+
 // ------------------------------------------------------------------------------------------------ --bench
 // A window's 48 calls, one per layer, each with ITS OWN experts as the layers have: copies of the Setup's blobs in one
 // arena, so the weights stream from DRAM as in the engine.  (48 calls re-reading the same 28 experts - 73 MB, about an
@@ -714,6 +763,65 @@ void kq_bench(dpct::queue_ptr s, std::mt19937& rng, int nl, bool host) {
     dpct::destroy_event(e1);
 }
 
+void kqp_bench(dpct::queue_ptr s, std::mt19937& rng, int nl) {
+    const int pairs[][2] = {{10, 10}, {11, 11}, {11, 12}, {12, 12}, {23, 23}, {42, 10}};
+    std::vector<int> w1(8, 1);
+    std::vector<int> w4(8, 1); w4.insert(w4.end(), 12, 2);                   // 20 groups, 32 entries
+    std::vector<int> w8(8, 1); w8.insert(w8.end(), 8, 2); w8.insert(w8.end(), 4, 4); w8.insert(w8.end(), 4, 6); // 24 groups, 64 entries
+    const struct { const char* what; int T; const std::vector<int>* sizes; } shapes[] = {
+        {"T=1  8g/8e", 1, &w1}, {"T=4 20g/32e", 4, &w4}, {"T=8 24g/64e", 8, &w8}};
+    dpct::event_ptr e0 = new sycl::event(), e1 = new sycl::event();
+    std::printf("\n--kqp-bench (2048x512, K=8, %d layers): stock (OFF) vs KQP_B70 (ON) us/call\n", nl);
+    for (const auto& pr : pairs) {
+        for (const auto& sh : shapes) {
+            Setup S(pr[0], pr[1], 2048, 512, sh.T, 8, 24, rng, s);
+            const int ng = S.plan_sizes(*sh.sizes, 0, rng);
+            uint8_t* arena = dalloc<uint8_t>(S.slot * (size_t) (nl * ng));
+            std::vector<unsigned long long*> lp;
+            for (int l = 0; l < nl; ++l) {
+                std::vector<unsigned long long> p;
+                for (int j = 0; j < ng; ++j) {
+                    uint8_t* d = arena + S.slot * (size_t) (l * ng + j);
+                    dpct::get_in_order_queue().memcpy(d, S.blobs + S.slot * (size_t) (j % S.n_blobs), S.L.bytes).wait();
+                    p.push_back((unsigned long long) d);
+                }
+                unsigned long long* dp = dalloc<unsigned long long>(p.size());
+                dpct::get_in_order_queue().memcpy(dp, p.data(), p.size() * 8).wait();
+                lp.push_back(dp);
+            }
+            auto run_mode = [&](int mode) -> double {
+                k::native_expert_set_kqp_b70(mode);
+                dpct::experimental::command_graph_ptr g;
+                dpct::experimental::begin_recording(s);
+                for (int l = 0; l < nl; ++l)
+                    k::native_expert_grouped(S.L, lp[l], S.start, S.n, S.dst, S.tok, S.cap, S.cap, S.xq, S.scr, S.out, s, 0);
+                dpct::experimental::end_recording(s, &g);
+                auto* ge = new sycl::ext::oneapi::experimental::command_graph<
+                    sycl::ext::oneapi::experimental::graph_state::executable>(g->finalize());
+                delete g;
+                std::vector<float> t;
+                for (int i = 0; i < 60; ++i) {
+                    const float us = launch_us(s, ge, e0, e1) * 40.0f / (float) nl;
+                    if (i >= 20) t.push_back(us);
+                }
+                delete ge;
+                k::native_expert_set_kqp_b70(-1);
+                return median(t);
+            };
+            const double us_off = run_mode(0);
+            const double us_on  = run_mode(1);
+            const double mb = (double) ng * (double) S.L.bytes / 1e6;
+            std::printf("  %-7s/%-6s %-13s  OFF %7.2f us (%5.1f GB/s) | ON %7.2f us (%5.1f GB/s) | %.2fx\n",
+                        name_of(pr[0]), name_of(pr[1]), sh.what,
+                        us_off, mb * 1e3 / us_off, us_on, mb * 1e3 / us_on, us_off / us_on);
+            for (auto* p : lp) sycl::free(p, dpct::get_in_order_queue());
+            sycl::free(arena, dpct::get_in_order_queue());
+        }
+    }
+    dpct::destroy_event(e0);
+    dpct::destroy_event(e1);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -726,6 +834,24 @@ int main(int argc, char** argv) {
         kq_bench(s, rng, argc > 2 ? std::atoi(argv[2]) : 16, argc > 3 && std::string(argv[3]) == "host");
         dpct::get_current_device().destroy_queue(s);
         return 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "--kqp-bench") {
+        kqp_bench(s, rng, argc > 2 ? std::atoi(argv[2]) : 16);
+        dpct::get_current_device().destroy_queue(s);
+        return 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "--iq") {   // the STRATA_IQ_DECODE_FAST kernels against the current ones
+        if (std::getenv("STRATA_GU_LANES") || std::getenv("STRATA_DOWN_LANES")) {
+            std::fprintf(stderr, "--iq: unset STRATA_GU_LANES / STRATA_DOWN_LANES (the fast decodes take 8 lanes a row)\n");
+            return 2;
+        }
+        for (int gu : {16, 17, 18, 21, 22})
+            for (int dt : {20, 42}) check_iq(gu, dt, 512, 256, s, rng);
+        const int pairs[][2] = {{16, 42}, {17, 20}, {18, 20}, {21, 42}, {22, 42}};   // Flash-Next's expert pairs
+        for (const auto& pr : pairs) check_iq(pr[0], pr[1], 2560, 640, s, rng);     // at the model's shapes
+        std::printf("native_grouped_parity --iq: %d failures\n", g_fail);
+        dpct::get_current_device().destroy_queue(s);
+        return g_fail ? 1 : 0;
     }
     // Q4-KQ: the K-quant downs of a UD file at expert widths divisible by 256 (Qwen3.6's UD-Q4_K_XL: Q4_K / Q5_K gate/up, Q5_K / Q6_K
     // down, 2048 x 512), split vs per-entry bitwise and the GPU against the CPU reference, at the widths 512 and 1024
@@ -822,6 +948,53 @@ int main(int argc, char** argv) {
                     name_of(gu), name_of(dt), (long long) H, (long long) FF, bad ? "FAIL" : "OK", bit_diffs, max_rel);
         g_fail += bad;
     };
+    if (argc > 1 && std::string(argv[1]) == "--kqp-b70") {
+        // Verify STRATA_KQP_B70=1 (KqSplit<10/11>, SG16 fused GU+SwiGLU+Q8_1, SG16 E4/E2 Down) is bit-identical to
+        // stock across all 18 GSQ-RCO kquant trunk pairs at q4_lite (2048 x 512), including E=1,2,3,4,8 groups.
+        const int pairs[][2] = {
+            {10, 10}, {10, 11}, {10, 23},
+            {11, 10}, {11, 11}, {11, 12}, {11, 23}, {11, 42},
+            {12, 12}, {12, 23},
+            {13, 10},
+            {23, 11}, {23, 12}, {23, 23},
+            {42, 10}, {42, 11}, {42, 12}, {42, 42},
+        };
+        for (const auto& pr : pairs) {
+            Setup S(pr[0], pr[1], 2048, 512, 8, 8, 12, rng, s);
+            int bad = 0;
+            size_t bit_diffs = 0;
+            double max_rel = 0.0;
+            for (int ng : {1, 2, 4, 8, 12}) {
+                S.plan(ng, 0, rng);
+                k::native_expert_set_kqp_b70(0);
+                const auto r0 = S.result(false, 0, 0x7F, s);
+                k::native_expert_set_kqp_b70(1);
+                const auto r1 = S.result(false, 0, 0x7F, s);
+                k::native_expert_set_kqp_b70(-1);
+                double emax = 0.0, amax = 0.0;
+                for (size_t i = 0; i < r0.size(); ++i) {
+                    const uint32_t u0 = r0[i], u1 = r1[i];
+                    float f0, f1;
+                    std::memcpy(&f0, &u0, 4);
+                    std::memcpy(&f1, &u1, 4);
+                    if (std::isnan(f0) && std::isnan(f1)) continue;
+                    if (u0 != u1) ++bit_diffs;
+                    if (!std::isfinite(f1)) { ++bad; break; }
+                    emax = std::max(emax, (double) std::fabs(f0 - f1));
+                    amax = std::max(amax, (double) std::fabs(f0));
+                }
+                const double rel = amax > 0 ? emax / amax : 0.0;
+                max_rel = std::max(max_rel, rel);
+                if (bit_diffs != 0) ++bad;
+            }
+            std::printf("kqp-b70 %-6s/%-6s 2048 x 512: %s (bit_diffs %zu, max_rel %.2e)\n",
+                        name_of(pr[0]), name_of(pr[1]), bad ? "FAIL" : "OK", bit_diffs, max_rel);
+            g_fail += bad;
+        }
+        std::printf("native_grouped_parity --kqp-b70: %d failures\n", g_fail);
+        dpct::get_current_device().destroy_queue(s);
+        return g_fail ? 1 : 0;
+    }
     if (argc > 1 && std::string(argv[1]) == "--kq") {   // the K-quant split and the CPU reference only
         const int pairs[][2] = {{12, 7}, {12, 8}, {13, 8}, {14, 8}, {8, 8}, {13, 7}, {40, 40}, {40, 8}, {12, 40}};
         for (const auto& pr : pairs) check_kq(pr[0], pr[1], 2560, 640, s, rng);   // the model's shapes

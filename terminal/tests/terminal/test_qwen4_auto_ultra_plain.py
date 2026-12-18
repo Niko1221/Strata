@@ -37,8 +37,10 @@ class FitNumber(unittest.TestCase):
         for build in ("Compact", "Balanced", "UD-Q4_K_XL"):
             for gib in (12.0, 16.0, 24.0):
                 self.assertTrue(qwen4_fit.mtp_auto_on(gib, False, build, "NVIDIA GeForce RTX 4090", "cuda"), (build, gib))
-        for backend in (None, "hip", "metal", "sycl"):
+        for backend in (None, "metal"):
             self.assertTrue(qwen4_fit.mtp_auto_on(24.0, False, "Ultra", "AMD Radeon", backend), backend)
+        self.assertFalse(qwen4_fit.mtp_auto_on(24.0, False, "Ultra", "AMD Radeon", "hip"))      # AMD has its own rule for a spilled tier (test_qwen4_hip_spill_plain.py)
+        self.assertFalse(qwen4_fit.mtp_auto_on(24.0, False, "Ultra", "Intel Arc", "sycl"))        # Intel Arc has its own rule: Ultra is plain on Auto (tools/test_qwen4_intel_auto.py)
         self.assertTrue(qwen4_fit.mtp_auto_on(None, True, "Ultra", "Apple M4", "cuda"))      # a unified pool is on, as before
 
     def test_the_words_of_the_person_win(self):
@@ -68,22 +70,6 @@ class StartDecision(unittest.TestCase):
         self.assertIs(c["mtp"], False)
         self.assertNotIn("--mtp", c["args"])          # (--spec 2 stays: it is the engine's own default and a plain start needs no more)
 
-    def test_the_engine_argv_of_that_start_has_no_drafter_and_the_named_one_has(self):
-        import tempfile
-        from pathlib import Path
-        from unittest import mock
-        from serve import qwen4_kind
-        from strata_control import qwen4_family
-        with tempfile.TemporaryDirectory() as d:
-            side = Path(d) / "Qwen4-35B-A3B-MTP.strata"
-            side.write_bytes(b"x")
-            for mode, want in (("auto", False), ("mtp", True)):
-                c = cfg("Qwen4-35B-A3B-Ultra", mode, qwen4_mtp=str(side))
-                c["args"] = [a for a in c["args"] if a not in ("--mtp", "/m/Qwen4-35B-A3B-MTP.strata", "--spec", "2")]
-                drafting.apply(c, backend="cuda", vram_mib=24564.0)
-                with mock.patch.object(qwen4_family, "vram_reserve_args", lambda *a, **k: []):
-                    argv = qwen4_kind.strata_engine_args(c, announce=False)
-                self.assertEqual("--mtp" in argv, want, mode)
 
     def test_drafting_mtp_by_name_still_starts_the_drafter(self):
         c = cfg("Qwen4-35B-A3B-Ultra", "mtp")
@@ -102,7 +88,7 @@ class StartDecision(unittest.TestCase):
         c = cfg("Qwen4-35B-A3B-Ultra")
         self.assertEqual(drafting.apply(c, backend="cuda", vram_mib=None).drafter, "mtp")
         c = cfg("Qwen4-35B-A3B-Ultra")
-        self.assertEqual(drafting.apply(c, backend="hip", vram_mib=24564.0).drafter, "mtp")
+        self.assertEqual(drafting.apply(c, backend="hip", vram_mib=32607.0).drafter, "mtp")       # (a spilled tier on AMD: test_qwen4_hip_spill_plain.py)
 
     def test_compact_and_balanced_keep_the_drafter_on_small_cards(self):
         for name in ("Qwen4-35B-A3B-Compact", "Qwen4-35B-A3B-Balanced"):

@@ -26,12 +26,22 @@
 #include "hy4_io.h"
 #include "strata/artifact/strata_reader.hpp"
 #include "sy_common.h"
+#include "sy_gpuexp.h"
 #include "sy_vram_cache.h"
 
 namespace hy4s {
 
 class SyPeerExperts {
 public:
+    static bool xmx_overlap_optin() {
+        static const bool on = [] {
+            const char* v = std::getenv("STRATA_HY4_PEER_XMX");
+            return v != nullptr && std::strcmp(v, "1") == 0;
+        }();
+        return on;
+    }
+    bool xmx_overlap_enabled() const { return active() && xmx_overlap_optin(); }
+
     static constexpr int MAX_DEC_T = SyVramExpertCache::MAX_T;
     static constexpr int MAX_DEC_PAIRS = SyVramExpertCache::MAX_PAIRS;
     static constexpr int MAX_PF_TILE_T = 256;
@@ -56,6 +66,7 @@ public:
         size_t dev_bytes = 0;
         int n_experts = 0;
         bool p2p_ok = false;
+        bool has_sg16 = false;
 
         sycl::queue* q = nullptr;
         std::vector<Slab> slabs;
@@ -71,6 +82,40 @@ public:
         int32_t* h_tok_off = nullptr;   // [MAX_PF_TILE_T + 1]
         half* d_hmid = nullptr;         // [MAX_PF_PAIRS * 1536]
         float* d_ye = nullptr;          // [MAX_PF_PAIRS * 1536]
+
+        // Opt-in SG16 deduplicated decode scratch (STRATA_HY4_PEER_XMX=1, #6923)
+        vcache_detail::VramExpertGroup* d_grps = nullptr;
+        vcache_detail::VramExpertGroup* h_grps = nullptr;
+        float* d_pair_w = nullptr;
+        float* h_pair_w = nullptr;
+        int8_t* d_zq = nullptr;
+        float* d_zd = nullptr;
+        int8_t* d_hq = nullptr;
+        float* d_hd = nullptr;
+        int planned_groups = 0;
+        int planned_max_ntok = 0;
+
+        // Opt-in async grouped-XMX prefill scratch (STRATA_HY4_PEER_XMX=1, #6923)
+        int pf_cap_t = 0;
+        int pf_cap_p = 0;
+        int pf_cap_items = 0;
+        float* pf_d_z = nullptr;
+        float* pf_d_zout = nullptr;
+        float* pf_h_zout = nullptr;
+        float* pf_d_zpeer0 = nullptr;
+        half* pf_zg = nullptr;          // [(pf_cap_p + 64) * 1536] (+64 mapped tail rows for 8-row joint_matrix_load)
+        half* pf_hb = nullptr;          // [(pf_cap_p + 64) * 1536]
+        float* pf_ye = nullptr;         // [pf_cap_p * 1536]
+        PeerXmxItem* pf_d_items = nullptr;
+        PeerXmxItem* pf_h_items = nullptr;
+        int32_t* pf_d_ptok = nullptr;
+        int32_t* pf_h_ptok = nullptr;
+        int32_t* pf_d_red = nullptr;
+        int32_t* pf_h_red = nullptr;
+        float* pf_d_pw = nullptr;
+        float* pf_h_pw = nullptr;
+        bool pf_active_launch = false;
+        sycl::event pf_done_ev;
 
         int planned_pairs = 0;
         int planned_T = 0;
@@ -120,14 +165,39 @@ public:
                 if (p.h_tok_off) sycl::free(p.h_tok_off, *p.q);
                 if (p.d_hmid) sycl::free(p.d_hmid, *p.q);
                 if (p.d_ye) sycl::free(p.d_ye, *p.q);
+                if (p.d_grps) sycl::free(p.d_grps, *p.q);
+                if (p.h_grps) sycl::free(p.h_grps, *p.q);
+                if (p.d_pair_w) sycl::free(p.d_pair_w, *p.q);
+                if (p.h_pair_w) sycl::free(p.h_pair_w, *p.q);
+                if (p.d_zq) sycl::free(p.d_zq, *p.q);
+                if (p.d_zd) sycl::free(p.d_zd, *p.q);
+                if (p.d_hq) sycl::free(p.d_hq, *p.q);
+                if (p.d_hd) sycl::free(p.d_hd, *p.q);
+                if (p.pf_d_z) sycl::free(p.pf_d_z, *p.q);
+                if (p.pf_d_zout) sycl::free(p.pf_d_zout, *p.q);
+                if (p.pf_h_zout) sycl::free(p.pf_h_zout, *p.q);
+                if (p.pf_zg) sycl::free(p.pf_zg, *p.q);
+                if (p.pf_hb) sycl::free(p.pf_hb, *p.q);
+                if (p.pf_ye) sycl::free(p.pf_ye, *p.q);
+                if (p.pf_d_items) sycl::free(p.pf_d_items, *p.q);
+                if (p.pf_h_items) sycl::free(p.pf_h_items, *p.q);
+                if (p.pf_d_ptok) sycl::free(p.pf_d_ptok, *p.q);
+                if (p.pf_h_ptok) sycl::free(p.pf_h_ptok, *p.q);
+                if (p.pf_d_red) sycl::free(p.pf_d_red, *p.q);
+                if (p.pf_h_red) sycl::free(p.pf_h_red, *p.q);
+                if (p.pf_d_pw) sycl::free(p.pf_d_pw, *p.q);
+                if (p.pf_h_pw) sycl::free(p.pf_h_pw, *p.q);
                 delete p.q;
                 p.q = nullptr;
             }
             if (p.d_zpeer0) { dfree(p.d_zpeer0); p.d_zpeer0 = nullptr; }
+            if (p.pf_d_zpeer0) { dfree(p.pf_d_zpeer0); p.pf_d_zpeer0 = nullptr; }
             p.slabs.clear();
         }
         peers_.clear();
         if (h_pf_z_) { sycl::free(h_pf_z_, Q()); h_pf_z_ = nullptr; }
+        if (h_pf_xmx_z_) { sycl::free(h_pf_xmx_z_, Q()); h_pf_xmx_z_ = nullptr; }
+        h_pf_xmx_cap_t_ = 0;
         owner_.clear();
         d_ptr_.clear();
         meta_.clear();
@@ -237,6 +307,9 @@ public:
             auto dev = all_devs[pidx];
             pd.name = dev.get_info<sycl::info::device::name>();
             pd.global_mem = dev.get_info<sycl::info::device::global_mem_size>();
+            for (auto s : dev.get_info<sycl::info::device::sub_group_sizes>()) {
+                if (s == 16) pd.has_sg16 = true;
+            }
             try {
                 pd.q = new sycl::queue(dev, sycl::property_list{sycl::property::queue::in_order()});
             } catch (const sycl::exception& e) {
@@ -314,6 +387,22 @@ public:
                 err = "peer-sycl: scratch allocation failed on GPU " + std::to_string(pd.dev_idx);
                 return false;
             }
+            if (xmx_overlap_optin() && pd.has_sg16) {
+                pd.d_grps = sycl::malloc_device<vcache_detail::VramExpertGroup>(MAX_DEC_PAIRS, *pd.q);
+                pd.h_grps = sycl::malloc_host<vcache_detail::VramExpertGroup>(MAX_DEC_PAIRS, *pd.q);
+                pd.d_pair_w = sycl::malloc_device<float>(MAX_DEC_PAIRS, *pd.q);
+                pd.h_pair_w = sycl::malloc_host<float>(MAX_DEC_PAIRS, *pd.q);
+                pd.d_zq = sycl::malloc_device<int8_t>((size_t)MAX_DEC_T * vcache_detail::VC_K, *pd.q);
+                pd.d_zd = sycl::malloc_device<float>((size_t)MAX_DEC_T * vcache_detail::VC_NG, *pd.q);
+                pd.d_hq = sycl::malloc_device<int8_t>((size_t)MAX_DEC_PAIRS * vcache_detail::VC_K, *pd.q);
+                pd.d_hd = sycl::malloc_device<float>((size_t)MAX_DEC_PAIRS * vcache_detail::VC_NG, *pd.q);
+                if (!pd.d_grps || !pd.h_grps || !pd.d_pair_w || !pd.h_pair_w ||
+                    !pd.d_zq || !pd.d_zd || !pd.d_hq || !pd.d_hd) {
+                    af.close();
+                    err = "peer-sycl: SG16 decode scratch allocation failed on GPU " + std::to_string(pd.dev_idx);
+                    return false;
+                }
+            }
             uint8_t* h_stage = sycl::aligned_alloc_host<uint8_t>(4096, slot_bytes, *pd.q);
             if (!h_stage) {
                 af.close();
@@ -382,6 +471,8 @@ public:
     int plan_decode(int L, int T, const int32_t* idx_host, const float* w_host, uint8_t* use_cpu) {
         for (auto& pd : peers_) {
             pd.planned_pairs = 0;
+            pd.planned_groups = 0;
+            pd.planned_max_ntok = 0;
             pd.planned_T = T;
             pd.active_launch = false;
         }
@@ -390,6 +481,13 @@ public:
         int total_hits = 0;
         for (size_t pi = 0; pi < peers_.size(); ++pi) {
             PeerDev& pd = peers_[pi];
+            const bool use_sg16_dedup = xmx_overlap_optin() && pd.has_sg16 && pd.h_grps != nullptr;
+            int16_t exp_grp[512];
+            int ngroups = 0;
+            int max_ntok = 0;
+            if (use_sg16_dedup) {
+                for (int i = 0; i < 512; ++i) exp_grp[i] = -1;
+            }
             int npairs = 0;
             pd.h_tok_off[0] = 0;
             for (int t = 0; t < T; ++t) {
@@ -414,17 +512,41 @@ public:
                     const int k = hit_k[a];
                     const int e = idx_host[t * vcache_detail::VC_NTOP + k];
                     const Meta& m = meta_[(size_t)L * 512 + e];
-                    vcache_detail::VramPair& vp = pd.h_pairs[npairs++];
-                    vp.body = d_ptr_[(size_t)L * 512 + e];
-                    vp.dn_off = m.dn_off;
-                    vp.tok = t;
-                    vp.gu = m.gu;
-                    vp.dn = m.dn;
-                    vp.weight = w_host[t * vcache_detail::VC_NTOP + k];
+                    const int p = npairs++;
+                    if (use_sg16_dedup) {
+                        pd.h_pair_w[p] = w_host[t * vcache_detail::VC_NTOP + k];
+                        int gi = exp_grp[e];
+                        if (gi < 0 || pd.h_grps[gi].ntok >= vcache_detail::VC_GRP_MAX_T) {
+                            gi = ngroups++;
+                            vcache_detail::VramExpertGroup& vg = pd.h_grps[gi];
+                            vg.body = d_ptr_[(size_t)L * 512 + e];
+                            vg.dn_off = m.dn_off;
+                            vg.gu = m.gu;
+                            vg.dn = m.dn;
+                            vg.ntok = 0;
+                            vg.pad0 = 0;
+                            exp_grp[e] = (int16_t)gi;
+                        }
+                        vcache_detail::VramExpertGroup& vg = pd.h_grps[gi];
+                        const int slot = vg.ntok++;
+                        vg.tok[slot] = t;
+                        vg.pair_idx[slot] = p;
+                        if (vg.ntok > max_ntok) max_ntok = vg.ntok;
+                    } else {
+                        vcache_detail::VramPair& vp = pd.h_pairs[p];
+                        vp.body = d_ptr_[(size_t)L * 512 + e];
+                        vp.dn_off = m.dn_off;
+                        vp.tok = t;
+                        vp.gu = m.gu;
+                        vp.dn = m.dn;
+                        vp.weight = w_host[t * vcache_detail::VC_NTOP + k];
+                    }
                 }
                 pd.h_tok_off[t + 1] = npairs;
             }
             pd.planned_pairs = npairs;
+            pd.planned_groups = ngroups;
+            pd.planned_max_ntok = max_ntok;
         }
         return total_hits;
     }
@@ -560,9 +682,241 @@ public:
         }
     }
 
+    // Opt-in async grouped-XMX peer prefill (STRATA_HY4_PEER_XMX=1, #6923): launched BEFORE primary GPU 0 runs its
+    // local routed experts so both GPUs execute XMX grouped GEMMs concurrently across the full chunk T.
+    void launch_prefill_async(int L, int T, const float* z_dev_g0, const int32_t* idx_host, const float* w_host) {
+        for (auto& pd : peers_) pd.pf_active_launch = false;
+        if (!xmx_overlap_enabled() || T <= 0) return;
+
+        const size_t nz = (size_t)T * vcache_detail::VC_K;
+        std::vector<int> peer_p(peers_.size(), 0);
+        std::vector<int> peer_nitems(peers_.size(), 0);
+        int total_hits = 0;
+        bool need_non_p2p = false;
+
+        std::vector<int32_t> cnt(512), st(513), cur(512);
+        std::vector<int32_t> pos((size_t)T * vcache_detail::VC_NTOP);
+        for (size_t pi = 0; pi < peers_.size(); ++pi) {
+            PeerDev& pd = peers_[pi];
+            std::fill(cnt.begin(), cnt.end(), 0);
+            const int npair = T * vcache_detail::VC_NTOP;
+            for (int i = 0; i < npair; ++i) {
+                const int e = idx_host[i];
+                if ((unsigned)e < 512u && owner_[(size_t)L * 512 + e] == (int)pi) ++cnt[e];
+            }
+            int acc = 0, nitems = 0;
+            for (int e = 0; e < 512; ++e) {
+                st[e] = acc;
+                cur[e] = acc;
+                if (cnt[e] > 0) nitems += (cnt[e] + 63) / 64;
+                acc += cnt[e];
+            }
+            st[512] = acc;
+            const int P = acc;
+            if (P <= 0) continue;
+            if (!ensure_prefill_xmx_buffers(pd, T, P, nitems)) return;
+
+            int it_idx = 0;
+            for (int e = 0; e < 512; ++e) {
+                if (cnt[e] <= 0) continue;
+                const Meta& m = meta_[(size_t)L * 512 + e];
+                for (int tt = 0; tt < cnt[e]; tt += 64) {
+                    PeerXmxItem& it = pd.pf_h_items[it_idx++];
+                    it.body_ptr = d_ptr_[(size_t)L * 512 + e];
+                    it.dn_off = m.dn_off;
+                    it.pbase = (uint32_t)(st[e] + tt);
+                    it.ntok = (uint32_t)std::min(64, cnt[e] - tt);
+                    it.gu = m.gu;
+                    it.dn = m.dn;
+                    it.pad0 = 0;
+                }
+            }
+            for (int t = 0; t < T; ++t) {
+                for (int k = 0; k < vcache_detail::VC_NTOP; ++k) {
+                    const int slot = t * vcache_detail::VC_NTOP + k;
+                    const int e = idx_host[slot];
+                    if ((unsigned)e < 512u && owner_[(size_t)L * 512 + e] == (int)pi) {
+                        const int p = cur[e]++;
+                        pd.pf_h_ptok[p] = t;
+                        pd.pf_h_pw[p] = w_host[slot];
+                        pos[slot] = p;
+                    } else {
+                        pos[slot] = -1;
+                    }
+                }
+                int ks[vcache_detail::VC_NTOP], n = 0;
+                for (int k = 0; k < vcache_detail::VC_NTOP; ++k) {
+                    if (pos[t * vcache_detail::VC_NTOP + k] >= 0) {
+                        int j = n++;
+                        while (j > 0 && idx_host[t * vcache_detail::VC_NTOP + ks[j - 1]] > idx_host[t * vcache_detail::VC_NTOP + k]) {
+                            ks[j] = ks[j - 1];
+                            --j;
+                        }
+                        ks[j] = k;
+                    }
+                }
+                for (int a = 0; a < vcache_detail::VC_NTOP; ++a)
+                    pd.pf_h_red[t * vcache_detail::VC_NTOP + a] = a < n ? pos[t * vcache_detail::VC_NTOP + ks[a]] : -1;
+            }
+            peer_p[pi] = P;
+            peer_nitems[pi] = nitems;
+            total_hits += P;
+            if (!pd.p2p_ok) need_non_p2p = true;
+        }
+        if (total_hits <= 0) return;
+
+        if (need_non_p2p) {
+            if ((size_t)T > h_pf_xmx_cap_t_) {
+                if (h_pf_xmx_z_) sycl::free(h_pf_xmx_z_, Q());
+                h_pf_xmx_cap_t_ = (size_t)std::max(T, 1024);
+                h_pf_xmx_z_ = halloc<float>(h_pf_xmx_cap_t_ * vcache_detail::VC_K);
+            }
+            Q().memcpy(h_pf_xmx_z_, z_dev_g0, nz * sizeof(float)).wait();
+        } else {
+            Q().wait();
+        }
+
+        for (size_t pi = 0; pi < peers_.size(); ++pi) {
+            const int P = peer_p[pi];
+            if (P <= 0) continue;
+            PeerDev& pd = peers_[pi];
+            sycl::queue& pq = *pd.q;
+            pq.memcpy(pd.pf_d_z, pd.p2p_ok ? z_dev_g0 : h_pf_xmx_z_, nz * sizeof(float));
+            pq.memcpy(pd.pf_d_items, pd.pf_h_items, (size_t)peer_nitems[pi] * sizeof(PeerXmxItem));
+            pq.memcpy(pd.pf_d_ptok, pd.pf_h_ptok, (size_t)P * sizeof(int32_t));
+            pq.memcpy(pd.pf_d_pw, pd.pf_h_pw, (size_t)P * sizeof(float));
+            pq.memcpy(pd.pf_d_red, pd.pf_h_red, (size_t)T * vcache_detail::VC_NTOP * sizeof(int32_t));
+            run_peer_xmx_batch(pq, pd.pf_d_z, pd.pf_d_ptok, pd.pf_zg, pd.pf_d_items, peer_nitems[pi], P,
+                               pd.pf_hb, pd.pf_ye, pd.pf_d_red, pd.pf_d_pw, pd.pf_d_zout, T);
+            if (pd.p2p_ok) {
+                pd.pf_done_ev = pq.memcpy(pd.pf_d_zpeer0, pd.pf_d_zout, nz * sizeof(float));
+            } else {
+                pd.pf_done_ev = pq.memcpy(pd.pf_h_zout, pd.pf_d_zout, nz * sizeof(float));
+            }
+            pd.pf_active_launch = true;
+        }
+    }
+
+    void finish_prefill_async(int T, float* zout_f_g0) {
+        if (!xmx_overlap_enabled() || T <= 0) return;
+        const size_t nz = (size_t)T * vcache_detail::VC_K;
+        for (auto& pd : peers_) {
+            if (!pd.pf_active_launch) continue;
+            pd.pf_done_ev.wait();
+            pd.pf_active_launch = false;
+            if (!pd.p2p_ok) {
+                h2d(pd.pf_d_zpeer0, pd.pf_h_zout, nz * sizeof(float));
+            }
+            SyVramExpertCache::add_zout(zout_f_g0, pd.pf_d_zpeer0, nz);
+        }
+    }
+
 private:
+    bool ensure_prefill_xmx_buffers(PeerDev& pd, int T, int P, int nitems) {
+        sycl::queue& pq = *pd.q;
+        if (T > pd.pf_cap_t) {
+            pq.wait();
+            if (pd.pf_d_z) sycl::free(pd.pf_d_z, pq);
+            if (pd.pf_d_zout) sycl::free(pd.pf_d_zout, pq);
+            if (pd.pf_h_zout) sycl::free(pd.pf_h_zout, pq);
+            if (pd.pf_d_red) sycl::free(pd.pf_d_red, pq);
+            if (pd.pf_h_red) sycl::free(pd.pf_h_red, pq);
+            if (pd.pf_d_zpeer0) dfree(pd.pf_d_zpeer0);
+            const int nt = std::max(T, std::max(pd.pf_cap_t * 2, 1024));
+            pd.pf_d_z = sycl::malloc_device<float>((size_t)nt * vcache_detail::VC_K, pq);
+            pd.pf_d_zout = sycl::malloc_device<float>((size_t)nt * vcache_detail::VC_K, pq);
+            pd.pf_h_zout = sycl::malloc_host<float>((size_t)nt * vcache_detail::VC_K, pq);
+            pd.pf_d_red = sycl::malloc_device<int32_t>((size_t)nt * vcache_detail::VC_NTOP, pq);
+            pd.pf_h_red = sycl::malloc_host<int32_t>((size_t)nt * vcache_detail::VC_NTOP, pq);
+            pd.pf_d_zpeer0 = dalloc<float>((size_t)nt * vcache_detail::VC_K);
+            if (!pd.pf_d_z || !pd.pf_d_zout || !pd.pf_h_zout || !pd.pf_d_red || !pd.pf_h_red || !pd.pf_d_zpeer0)
+                return false;
+            pd.pf_cap_t = nt;
+        }
+        if (P > pd.pf_cap_p) {
+            pq.wait();
+            if (pd.pf_zg) sycl::free(pd.pf_zg, pq);
+            if (pd.pf_hb) sycl::free(pd.pf_hb, pq);
+            if (pd.pf_ye) sycl::free(pd.pf_ye, pq);
+            if (pd.pf_d_ptok) sycl::free(pd.pf_d_ptok, pq);
+            if (pd.pf_h_ptok) sycl::free(pd.pf_h_ptok, pq);
+            if (pd.pf_d_pw) sycl::free(pd.pf_d_pw, pq);
+            if (pd.pf_h_pw) sycl::free(pd.pf_h_pw, pq);
+            const int np = std::max(P, std::max(pd.pf_cap_p * 2, 4096));
+            // Reserve +64 mapped tail rows so 8-row joint_matrix_load tiles never overread past page boundaries when ntok % 8 != 0 (#6923).
+            pd.pf_zg = sycl::malloc_device<half>(((size_t)np + 64) * vcache_detail::VC_K, pq);
+            pd.pf_hb = sycl::malloc_device<half>(((size_t)np + 64) * vcache_detail::VC_K, pq);
+            pd.pf_ye = sycl::malloc_device<float>((size_t)np * vcache_detail::VC_K, pq);
+            pd.pf_d_ptok = sycl::malloc_device<int32_t>(np, pq);
+            pd.pf_h_ptok = sycl::malloc_host<int32_t>(np, pq);
+            pd.pf_d_pw = sycl::malloc_device<float>(np, pq);
+            pd.pf_h_pw = sycl::malloc_host<float>(np, pq);
+            if (!pd.pf_zg || !pd.pf_hb || !pd.pf_ye || !pd.pf_d_ptok || !pd.pf_h_ptok || !pd.pf_d_pw || !pd.pf_h_pw)
+                return false;
+            pq.memset(pd.pf_zg, 0, ((size_t)np + 64) * vcache_detail::VC_K * sizeof(half));
+            pq.memset(pd.pf_hb, 0, ((size_t)np + 64) * vcache_detail::VC_K * sizeof(half));
+            pq.wait();
+            pd.pf_cap_p = np;
+        }
+        if (nitems > pd.pf_cap_items) {
+            pq.wait();
+            if (pd.pf_d_items) sycl::free(pd.pf_d_items, pq);
+            if (pd.pf_h_items) sycl::free(pd.pf_h_items, pq);
+            const int ni = std::max(nitems, std::max(pd.pf_cap_items * 2, 1024));
+            pd.pf_d_items = sycl::malloc_device<PeerXmxItem>(ni, pq);
+            pd.pf_h_items = sycl::malloc_host<PeerXmxItem>(ni, pq);
+            if (!pd.pf_d_items || !pd.pf_h_items) return false;
+            pd.pf_cap_items = ni;
+        }
+        return true;
+    }
+
     void enqueue_peer_eval(PeerDev& pd, int T, int npairs) {
         sycl::queue& pq = *pd.q;
+        if (xmx_overlap_optin() && pd.has_sg16 && pd.d_grps != nullptr && pd.planned_groups > 0 && T <= MAX_DEC_T) {
+            const int ngrps = pd.planned_groups;
+            const int max_nt = pd.planned_max_ntok;
+            pq.memcpy(pd.d_grps, pd.h_grps, (size_t)ngrps * sizeof(vcache_detail::VramExpertGroup));
+            pq.memcpy(pd.d_pair_w, pd.h_pair_w, (size_t)npairs * sizeof(float));
+            pq.memcpy(pd.d_tok_off, pd.h_tok_off, (size_t)(T + 1) * sizeof(int32_t));
+            if (q8_act_) {
+                vcache_detail::k_quant_q8_1_g64<float>(pd.d_z, T, pd.d_zq, pd.d_zd, pq);
+                if (max_nt <= 1) vcache_detail::k_vcache_gemm1_q8<1>(pd.d_grps, ngrps, pd.d_zq, pd.d_zd, pd.d_hmid, pq);
+                else if (max_nt <= 2) vcache_detail::k_vcache_gemm1_q8<2>(pd.d_grps, ngrps, pd.d_zq, pd.d_zd, pd.d_hmid, pq);
+                else if (max_nt <= 4) vcache_detail::k_vcache_gemm1_q8<4>(pd.d_grps, ngrps, pd.d_zq, pd.d_zd, pd.d_hmid, pq);
+                else vcache_detail::k_vcache_gemm1_q8<8>(pd.d_grps, ngrps, pd.d_zq, pd.d_zd, pd.d_hmid, pq);
+
+                vcache_detail::k_quant_q8_1_g64<half>(pd.d_hmid, npairs, pd.d_hq, pd.d_hd, pq);
+                if (max_nt <= 1) vcache_detail::k_vcache_gemm2_q8<1>(pd.d_grps, ngrps, pd.d_hq, pd.d_hd, pd.d_ye, pq);
+                else if (max_nt <= 2) vcache_detail::k_vcache_gemm2_q8<2>(pd.d_grps, ngrps, pd.d_hq, pd.d_hd, pd.d_ye, pq);
+                else if (max_nt <= 4) vcache_detail::k_vcache_gemm2_q8<4>(pd.d_grps, ngrps, pd.d_hq, pd.d_hd, pd.d_ye, pq);
+                else vcache_detail::k_vcache_gemm2_q8<8>(pd.d_grps, ngrps, pd.d_hq, pd.d_hd, pd.d_ye, pq);
+            } else {
+                if (max_nt <= 1) vcache_detail::k_vcache_gemm1_fp<1>(pd.d_grps, ngrps, pd.d_z, pd.d_hmid, pq);
+                else if (max_nt <= 2) vcache_detail::k_vcache_gemm1_fp<2>(pd.d_grps, ngrps, pd.d_z, pd.d_hmid, pq);
+                else if (max_nt <= 4) vcache_detail::k_vcache_gemm1_fp<4>(pd.d_grps, ngrps, pd.d_z, pd.d_hmid, pq);
+                else vcache_detail::k_vcache_gemm1_fp<8>(pd.d_grps, ngrps, pd.d_z, pd.d_hmid, pq);
+
+                if (max_nt <= 1) vcache_detail::k_vcache_gemm2_fp<1>(pd.d_grps, ngrps, pd.d_hmid, pd.d_ye, pq);
+                else if (max_nt <= 2) vcache_detail::k_vcache_gemm2_fp<2>(pd.d_grps, ngrps, pd.d_hmid, pd.d_ye, pq);
+                else if (max_nt <= 4) vcache_detail::k_vcache_gemm2_fp<4>(pd.d_grps, ngrps, pd.d_hmid, pd.d_ye, pq);
+                else vcache_detail::k_vcache_gemm2_fp<8>(pd.d_grps, ngrps, pd.d_hmid, pd.d_ye, pq);
+            }
+            const float* ye = pd.d_ye;
+            const float* pw = pd.d_pair_w;
+            float* zout_dev = pd.d_zout;
+            const int32_t* toff = pd.d_tok_off;
+            pq.parallel_for(NR(T, 256), [=](sycl::nd_item<1> it) REQD_SG16 {
+                const int t = (int)it.get_group(0), tid = (int)it.get_local_id(0);
+                const int p0 = toff[t], p1 = toff[t + 1];
+                for (int d = tid; d < vcache_detail::VC_K; d += 256) {
+                    float acc = 0.0f;
+                    for (int p = p0; p < p1; ++p) acc += ye[(size_t)p * vcache_detail::VC_K + d] * pw[p];
+                    zout_dev[(size_t)t * vcache_detail::VC_K + d] = acc;
+                }
+            });
+            return;
+        }
         pq.memcpy(pd.d_pairs, pd.h_pairs, (size_t)npairs * sizeof(vcache_detail::VramPair));
         pq.memcpy(pd.d_tok_off, pd.h_tok_off, (size_t)(T + 1) * sizeof(int32_t));
 
@@ -630,6 +984,8 @@ private:
     std::vector<uint8_t*> d_ptr_; // [nlayers * 512]: device ptr on owning peer
     std::vector<PeerDev> peers_;
     float* h_pf_z_ = nullptr;     // pinned host bounce for non-P2P prefill tiles
+    float* h_pf_xmx_z_ = nullptr; // pinned host bounce for opt-in full-chunk XMX peer prefill
+    size_t h_pf_xmx_cap_t_ = 0;
 };
 
 }  // namespace hy4s

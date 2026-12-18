@@ -25,6 +25,7 @@
 #include <vector>
 
 namespace strata::spec { class SuffixDrafter; }
+namespace strata::q4lite::gpu { struct BwTree16Dev; }
 
 namespace strata::q4lite {
 
@@ -70,6 +71,13 @@ public:
     bool spec_init(int K, std::string& err);
     bool spec_prime(int pn, int d1, int* drafts, std::string& err);
     bool spec_enqueue_wait(const Q4Engine::SpecDev& sd, int N, int* rep, std::string& err);
+    // R9700 GPU-resident tree round: gathers winning tree path residuals & tokens from `tr`, refreshes MTP KV,
+    // and chains K-1 draft steps on stream `st` (0 host syncs, HIP-Graph capturable).
+    bool record_tree_round_dev(const Q4Engine::SpecDev& sd, const gpu::BwTree16Dev& tr, int N, cudaStream_t st, std::string& err);
+    const int*   d_drafts() const;
+    const int*   d_drafts_alt() const;
+    const float* d_draft_conf() const;
+    const int*   d_fork0_cont() const;
     void set_graphs(bool on);
     bool load_screen(const Q4File& target, std::string& err);   // draft over the 65536 token ids of the target file's Section 2 screen head (S4_K)
     bool set_tail(int T, std::string& err);   // --mtp-tail T (0..8, 0 = off): windows wider than T refresh only the last T kept rows in the drafter (one pass of T rows)
@@ -103,7 +111,7 @@ struct SpecSampling {
     int pen_last_n = 64, pen_from = -1;
     bool has_penalty() const { return pen_repeat != 1.0f || pen_freq != 0.0f || pen_present != 0.0f; }
 };
-bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, const SpecSampling& sp, std::vector<int>& out, SpecStats& st, std::string& err);
+bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, const SpecSampling& sp, std::vector<int>& out, SpecStats& st, std::string& err, bool force_host = false);
 
 // Host-side lossless rejection sampling of point-mass greedy drafts win[1..N-1] against N x V window logits win_lg.
 void spec_accept_sampled_host(const float* win_lg, int N, int V, const int* win, const SpecSampling& sp,

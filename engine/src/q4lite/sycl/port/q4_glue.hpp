@@ -52,6 +52,7 @@ void loop_scale_add(float* y, const float* dy, const float* d_omega, float fixed
 
 void bias_gelu_erf(float* x, const float* b, int N, int D, cudaStream_t s);
 void bias_add(float* x, const float* b, int N, int D, cudaStream_t s);
+void df2_capture_tap(const float* x, float* taps_out, int N, int D, int n_taps, int tap_slot, cudaStream_t s);
 
 struct Q4VisionGpuArena {
     uint8_t* arena = nullptr;

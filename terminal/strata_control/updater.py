@@ -355,6 +355,12 @@ def detect_hardware(environ=None) -> dict:
         hw["gpu_names"] = _amd_card_names()
         if len(ec.hip_counted(hw["gfx"])) > 1:                 # several cards: the one the model runs on picks between builds (#6650)
             hw["gfx_main"] = ec.hip_main_arch(ec.hip_cards_present(), environ) if os.name != "nt" else ""
+    elif backend == "sycl" and hw["platform"].startswith("windows"):
+        from strata_control import intel_app                   # Control 0.1.78: the Windows SYCL packages are built for bmg-g31 only (feed.engine_fit_reasons reads this)
+        hw["intel_archs"] = intel_app.windows_intel_archs()
+    elif backend == "sycl" and hw["platform"].startswith("linux"):
+        from strata_control import intel_app                   # the Linux follow-up: the same PCI-id table from /sys/class/drm; [] = not readable (a package built ahead of time is then refused)
+        hw["intel_archs"] = intel_app.linux_intel_archs()
     return hw
 
 
@@ -1664,10 +1670,10 @@ def default_test_start(stage_root: Path, component: ec.EngineComponent, ctx: Con
         with _patched_environ(env):
             os.environ.pop("STRATA_API_KEY", None)
             profiles.create(name, str(config_path))
-            started = None
             try:
+                # The isolated owner also stops its server if the updater exits before it can finish cleanup.
                 started = runtime.start(name, wait=min(ctx.test_timeout, 600), shutdown_timeout=20,
-                                        on_status=_test_progress(ctx, component))
+                                        die_with_pid=os.getpid(), on_status=_test_progress(ctx, component))
                 if started.get("ok") and started.get("state") == "ready" and started.get("generation_ready") is not True:
                     # a server that loads its model on the first request is "ready" without having generated anything:
                     # force the load and the one-token probe, because that is what the new engine has to be able to do
@@ -1675,11 +1681,7 @@ def default_test_start(stage_root: Path, component: ec.EngineComponent, ctx: Con
                     started = {**started, **runtime.verify(name, timeout=min(ctx.test_timeout, 600), load=True)}
                 if not started.get("ok") or started.get("state") != "ready" or started.get("generation_ready") is not True:
                     _keep_log(sandbox, component, ctx)
-                    _keep_records(sandbox, component, ctx)
                     raise _test_start_failure(component, started, ctx, _log_tail(sandbox, component))
-                _keep_log(sandbox, component, ctx)
-                return {"mode": "full", "model": cfg.get("model_name") or source.stem, "state": started["state"],
-                        "generation_ready": True, "detail": "started, answered a one-token probe, stopped"}
             except TestStartFailed:
                 _keep_log(sandbox, component, ctx)
                 _keep_records(sandbox, component, ctx)
@@ -1690,9 +1692,20 @@ def default_test_start(stage_root: Path, component: ec.EngineComponent, ctx: Con
                 raise TestStartFailed(component.version, f"{type(exc).__name__}: {exc}") from None
             finally:
                 try:
-                    runtime.stop(name, timeout=60)
-                except Exception:                       # noqa: BLE001 - stopping a sandbox is best effort
-                    pass
+                    stopped = runtime.stop(name, timeout=60)
+                    stop_error = (None if stopped.get("ok") and stopped.get("state") == "stopped"
+                                  else stopped.get("error") or stopped.get("state") or "no stop confirmation")
+                except Exception as exc:               # noqa: BLE001 - keep the original error if the probe already failed
+                    stop_error = f"{type(exc).__name__}: {exc}"
+            _keep_log(sandbox, component, ctx)
+            if stop_error is not None:
+                _keep_records(sandbox, component, ctx)
+                logs = updates_dir(ctx.components) / "logs" / f"test-start-{component.version}-failed"
+                raise UpdateError(f"The updater could not confirm that the test server stopped ({stop_error}). "
+                                  "Your current engine is unchanged. Run `strata update` again. "
+                                  f"If it fails again, report it with the logs in {logs}.")
+            return {"mode": "full", "model": cfg.get("model_name") or source.stem, "state": started["state"],
+                    "generation_ready": True, "detail": "started, answered a one-token probe, stopped"}
     finally:
         shutil.rmtree(longpath.long_path(sandbox), ignore_errors=True)
 
@@ -2340,7 +2353,13 @@ def update_control(ctx: Context, feed: feedmod.Feed, state: State) -> dict:
     terminal at it (``components/control/active.json``). The running Control is never modified."""
     decision = decide_control(feed, ctx, state)
     result = {"component": "control", "status": decision["status"], "changed": False, "installed_before": decision["installed"]}
+    from strata_control import run_shortcuts
+    controls = control_dir(ctx.components)
     if decision["status"] != "available":
+        active = active_control(ctx.components)
+        if active and active.get("folder"):
+            for note in run_shortcuts.repair(controls, controls / active["folder"], ctx.environ):
+                ctx.say("repair", note, component="control")
         return result
     pkg = next(p for p in feed.control if p.platform == ctx.hardware["platform"])
     root = ctx.components
@@ -2380,6 +2399,8 @@ def update_control(ctx: Context, feed: feedmod.Feed, state: State) -> dict:
         for entry_dir in control_dir(root).iterdir():
             if entry_dir.is_dir() and entry_dir.name not in keep and not folder_use.in_use(entry_dir):      # (never the Control a running server runs from)
                 shutil.rmtree(longpath.long_path(entry_dir), ignore_errors=True)
+        for note in run_shortcuts.repair(controls, final, ctx.environ):
+            ctx.say("repair", note, component="control")
         state.history({"at": (ctx.now or dt.datetime.now(dt.timezone.utc)).isoformat(), "action": "update-control",
                        "from": decision["installed"], "to": pkg.version, "ok": True})
         archive.unlink(missing_ok=True)
@@ -2530,6 +2551,51 @@ def _shape_steps(ctx: Context, feed: feedmod.Feed, engine: bool) -> list:
     return [(shape_engine.component_id(shape), (lambda shape=shape: step(shape))) for shape in shape_engine.installed_shapes(ctx.components)]
 
 
+MOVE_COMPONENT = "model-move"
+
+
+def _move_steps(ctx: Context, engine: bool) -> list:
+    """The step AFTER the engine steps (owner, 2026-12-14: one engine): an installed Qwen4-35B-A3B .strata config that runs on strata-q4-lite and that the route rule now sends to the main `strata` (the engine this update
+    just installed declares what the rule asks for) is moved there once, inside the update's own progress (setup.py --move-to-main: made from the files on the disk, nothing downloaded, the run config written only when
+    it worked).  The list of configs is read when the step runs, after the engine is in.  A PC with nothing to move gets no result row; a move that does not happen (short disk, a conversion that failed) is a row, never a failed update."""
+    if not engine:
+        return []
+
+    def step():
+        from strata_cli import route_move_cmd
+        configs = route_move_cmd.pending_configs()
+        if not configs:
+            return None
+        try:
+            busy = bool(ctx.serving())
+        except Exception:                                  # noqa: BLE001 - not knowing is not a reason to move under a running model
+            busy = True
+        result = {"component": MOVE_COMPONENT, "status": "current", "changed": False, "moved": [], "failed": [], "note": ""}
+        if busy:
+            result.update(status="skipped", note="A model is running, so the move to the faster engine waits: it happens at the next update, or the first time the model is loaded.")
+            return result
+        for path in configs:
+            if ctx.cancel is not None and ctx.cancel.is_set():
+                break
+
+            def on_event(ev: dict, path=path) -> None:
+                text = ev.get("text") or ev.get("step") or ""
+                if text:
+                    ctx.say("move", str(text), component=MOVE_COMPONENT, **({"done": ev["done"], "total": ev["total"]} if ev.get("event") == "progress" else {}))
+            got = route_move_cmd.run_move(path, on_event)
+            if got.get("moved"):
+                result["moved"].append(path.name)
+            elif got.get("failed") or got.get("reason"):
+                result["failed"].append({"config": path.name, "note": got.get("note") or ""})
+        if result["moved"]:
+            result.update(status="moved", changed=True, note="Moved to the faster engine: " + ", ".join(result["moved"]) + ".")
+        if result["failed"]:
+            result["status"] = "moved" if result["moved"] else "not-moved"
+            result["note"] = (result["note"] + " " if result["note"] else "") + " ".join(f["note"] for f in result["failed"] if f["note"])
+        return result
+    return [(MOVE_COMPONENT, step)]
+
+
 def run_update(ctx: Context, *, engine: bool = True, control: bool = True, app: bool = False, want_engine: bool = False) -> dict:
     """`strata update`: the feed once, then the engine, Control and (if asked) the app installer, each reported separately.
     A component that fails does not undo one that succeeded; the exit code is the worst one.
@@ -2544,11 +2610,14 @@ def run_update(ctx: Context, *, engine: bool = True, control: bool = True, app: 
         _model_check(ctx, feed, state, engine=engine, control=control)
         steps = ([("engine", lambda: update_engine(ctx, feed, state))] if engine and qwen_engine_wanted(ctx, want_engine) else []) + \
                 _shape_steps(ctx, feed, engine) + \
+                _move_steps(ctx, engine) + \
                 ([("control", lambda: update_control(ctx, feed, state))] if control else []) + \
                 ([("app", lambda: update_app(ctx, feed))] if app else [])
         for name, step in steps:
             try:
-                results.append(step())
+                row = step()
+                if row is not None:                       # (the move step has nothing to say on a PC with nothing to move)
+                    results.append(row)
             except UpdateError as exc:
                 results.append({"component": name, "status": "failed", "changed": False, "error": str(exc), "exit_code": exc.exit_code,
                                 "installed_before": _installed_before(name, ctx)})

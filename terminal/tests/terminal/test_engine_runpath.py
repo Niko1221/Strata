@@ -77,6 +77,33 @@ class Packaging(unittest.TestCase):
             folder = self.package(td, "windows-x86_64", {"strata.exe": elf_with(["/usr/lib"])})          # a Windows package has no RUNPATH rule
             self.assertTrue((folder / "engine-component.json").is_file())
 
+    def test_unmapped_dynstr_is_refused_while_mapped_dynstr_passes(self):
+        def elf_with_phdr(load_vaddr: int, load_filesz: int, strtab_vaddr: int, strsz: int = 16) -> bytes:
+            dyn = (struct.pack("<qQ", 5, strtab_vaddr) + struct.pack("<qQ", 10, strsz) +
+                   struct.pack("<qQ", 29, 1) + struct.pack("<qQ", 0, 0))
+            dynstr = b"\0$ORIGIN\0" + b"\0" * 8
+            phoff = 64
+            phentsize, phnum = 56, 2
+            off_dynstr = phoff + phentsize * phnum
+            off_dyn = off_dynstr + len(dynstr)
+            off_dyn += (-off_dyn) % 8
+            shoff = off_dyn + len(dyn)
+            header = (b"\x7fELF" + bytes([2, 1, 1, 0]) + bytes(8) +
+                      struct.pack("<HHIQQQIHHHHHH", 3, 0x3E, 1, 0, phoff, shoff, 0, 64, phentsize, phnum, 64, 3, 0))
+            ph_load = struct.pack("<IIQQQQQQ", 1, 5, 0, load_vaddr, load_vaddr, load_filesz, load_filesz, 0x1000)
+            ph_dyn = struct.pack("<IIQQQQQQ", 2, 6, off_dyn, 0x2000, 0x2000, len(dyn), len(dyn), 8)
+            sh_null = bytes(64)
+            sh_dynamic = struct.pack("<IIQQQQIIQQ", 0, 6, 0, 0x2000, off_dyn, len(dyn), 2, 0, 8, 16)
+            sh_dynstr = struct.pack("<IIQQQQIIQQ", 0, 3, 0, strtab_vaddr, off_dynstr, len(dynstr), 0, 0, 1, 0)
+            return header + ph_load + ph_dyn + dynstr + bytes(off_dyn - off_dynstr - len(dynstr)) + dyn + sh_null + sh_dynamic + sh_dynstr
+
+        self.assertTrue(elf_check.dynstr_mapped(elf_with_phdr(0x1000, 0x400, 0x1100, 16)))
+        self.assertFalse(elf_check.dynstr_mapped(elf_with_phdr(0x1000, 0x100, 0x5000, 16)))
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            with self.assertRaises(SystemExit) as caught:
+                self.package(td, "linux-x86_64", {"strata": elf_with_phdr(0x1000, 0x100, 0x5000, 16)})
+            self.assertIn(".dynstr", str(caught.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

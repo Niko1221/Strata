@@ -18,6 +18,7 @@
 
 #include "q4_batch.hpp"
 #include "q4_serve.hpp"
+#include "../program/prefill_yield.hpp"   // STRATA_PREFILL_YIELD_TOKENS: the pass's tokens beside decoding slots
 
 #include <functional>
 
@@ -328,12 +329,16 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         if (quit || (in.at_eof() && !any_busy())) break;
 
         // ---- one prompt chunk of the oldest admission
+        // (STRATA_PREFILL_YIELD_TOKENS=N, opt-in: with a slot decoding the pass reads at most N tokens - prefill_yield.hpp; off, or with no slot
+        // decoding, `pass` is cfg.chunk and nothing below changes - so the decode step below comes every N prompt tokens)
+        const int pass = cfg.prefill_yield_tokens > 0 ? strata::program::prefill_yield::q4_pass_tokens(cfg.chunk, cfg.prefill_yield_tokens, cfg.prefill_yield_exact, any_decode())
+                                                      : cfg.chunk;
         if (adm.size() > 1 || (adm.size() == 1 && sl[adm.front()].co)) {
             // several prompts at once (BGEN / BCO lines that arrived together): ONE pass over the rows of all of them, so every routed expert and dense weight is read once for all the prompts.
             // The pass holds at most one chunk of rows; the shortest remainders are served in full, the longer ones share what is left.
             std::vector<int> order(adm.begin(), adm.end());
             std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return sl[a].goal - sl[a].done < sl[b].goal - sl[b].done; });
-            int left = cfg.chunk, cnt = static_cast<int>(order.size());
+            int left = pass, cnt = static_cast<int>(order.size());
             jk.clear(); jn.clear(); jw.clear(); jids.clear();
             for (int k : order) {
                 const Sl& s = sl[k];
@@ -379,9 +384,9 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             const int k = adm.front();
             Sl& s = sl[k];
             E.select_slot(k);
-            const int n = std::min(cfg.chunk, s.T0 - s.done);
+            const int n = std::min(pass, s.T0 - s.done);
             const bool last = s.done + n >= s.T0;
-            if (!last) E.hint_next(s.q.ids.data() + s.done + n, std::min(cfg.chunk, s.T0 - s.done - n));
+            if (!last) E.hint_next(s.q.ids.data() + s.done + n, std::min(pass, s.T0 - s.done - n));
             s.lg.clear();
             if (!E.forward(s.q.ids.data() + s.done, n, last ? 1 : 0, last ? &s.lg : nullptr, err)) { proto("ERR forward: %s", err.c_str()); return 1; }
             s.done += n;

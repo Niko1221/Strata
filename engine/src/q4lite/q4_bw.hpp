@@ -56,11 +56,22 @@ enum class BwSku : uint8_t {
     TuringRtx20Class = 16,
     // Volta (sm_70)
     VoltaV100 = 17,
+#ifdef STRATA_RTX30_CUDA
+    // Opt-in Ampere sm_86 workstation / entry profiles (STRATA_RTX30_Q4=1)
+    RtxA4000Class = 18,
+    Rtx3050_3060_8GClass = 19,
+#endif  // STRATA_RTX30_CUDA
 };
 
 struct BwDeviceProfile {
+#ifdef STRATA_RTX30_CUDA
+    bool enabled = false;        // true iff (STRATA_BW_Q4=1 || STRATA_NV_Q4=1 || STRATA_RTX30_Q4=1) AND this CUDA device passed strict guard
+    bool exact = false;          // true iff *_EXACT=1
+    bool rtx30_optin = false;    // true iff activated via STRATA_RTX30_Q4 / STRATA_RTX30_Q4_EXACT on sm_86
+#else  // not STRATA_RTX30_CUDA: the base text
     bool enabled = false;        // true iff (STRATA_BW_Q4=1 || STRATA_NV_Q4=1) AND this CUDA device passed strict guard
     bool exact = false;          // true iff STRATA_BW_Q4_EXACT=1 || STRATA_NV_Q4_EXACT=1
+#endif  // STRATA_RTX30_CUDA
     BwSku sku = BwSku::None;
     const char* sku_name = "none";
     int device = -1;
@@ -122,8 +133,14 @@ inline const BwDeviceProfile& device_profile(int dev) {
     (void)dev;
     static std::once_flag said;
     std::call_once(said, [] {
+#ifdef STRATA_RTX30_CUDA
+        if (env_flag_set("STRATA_BW_Q4", false) || env_flag_set("STRATA_NV_Q4", false) ||
+            env_flag_set("STRATA_RTX30_Q4", false) || env_flag_set("STRATA_RTX30_Q4_EXACT", false))
+            std::fprintf(stderr, "q4lite nv: STRATA_NV_Q4/STRATA_BW_Q4/STRATA_RTX30_Q4 ignored: this strata-q4-lite was built without -DQ4LITE_BW_Q4=ON; running stock path\n");
+#else  // not STRATA_RTX30_CUDA: the base text
         if (env_flag_set("STRATA_BW_Q4", false) || env_flag_set("STRATA_NV_Q4", false))
             std::fprintf(stderr, "q4lite nv: STRATA_NV_Q4/STRATA_BW_Q4 ignored: this strata-q4-lite was built without -DQ4LITE_BW_Q4=ON; running stock path\n");
+#endif  // STRATA_RTX30_CUDA
     });
     return kOff;
 #else
@@ -141,8 +158,23 @@ inline const BwDeviceProfile& device_profile(int dev) {
         if (!inited[dev]) {
             BwDeviceProfile p{};
             p.device = dev;
+#ifdef STRATA_RTX30_CUDA
+            const bool nv_req = env_flag_set("STRATA_BW_Q4", false) || env_flag_set("STRATA_NV_Q4", false);
+            const char* rtx_q = std::getenv("STRATA_RTX30_Q4");
+            const char* rtx_ex = std::getenv("STRATA_RTX30_Q4_EXACT");
+            int rtx30_mode = 0;   // 0 = off, 1 = exact, 2 = fast
+            if (rtx_q && rtx_q[0]) {
+                if (env_flag_set("STRATA_RTX30_Q4", false))
+                    rtx30_mode = (rtx_ex && rtx_ex[0] && env_flag_set("STRATA_RTX30_Q4_EXACT", false)) ? 1 : 2;
+            } else if (rtx_ex && rtx_ex[0] && env_flag_set("STRATA_RTX30_Q4_EXACT", false)) {
+                rtx30_mode = 1;
+            }
+            const bool req = nv_req || (rtx30_mode > 0);
+            const bool exact = env_flag_set("STRATA_BW_Q4_EXACT", false) || env_flag_set("STRATA_NV_Q4_EXACT", false) || (rtx30_mode == 1);
+#else  // not STRATA_RTX30_CUDA: the base text
             const bool req = env_flag_set("STRATA_BW_Q4", false) || env_flag_set("STRATA_NV_Q4", false);
             const bool exact = env_flag_set("STRATA_BW_Q4_EXACT", false) || env_flag_set("STRATA_NV_Q4_EXACT", false);
+#endif  // STRATA_RTX30_CUDA
             p.exact = exact;
 
             if (req) {
@@ -210,6 +242,14 @@ inline const BwDeviceProfile& device_profile(int dev) {
                             matched = BwSku::Rtx3080_3060Class;
                         } else if ((str_icontains(dp.name, "3070") || str_icontains(dp.name, "3060 Ti")) && sms >= 36 && sms <= 50 && vram >= 7ULL * kGiB && vram <= 10ULL * kGiB) {
                             matched = BwSku::Rtx3070Class;
+#ifdef STRATA_RTX30_CUDA
+                        } else if (rtx30_mode > 0 && str_icontains(dp.name, "A4000") && sms >= 44 && sms <= 52 && vram >= 14ULL * kGiB && vram <= 18ULL * kGiB) {
+                            matched = BwSku::RtxA4000Class;
+                        } else if (rtx30_mode > 0 &&
+                                   ((str_icontains(dp.name, "3050") && sms >= 14 && sms <= 24 && vram >= 5ULL * kGiB && vram <= 9ULL * kGiB) ||
+                                    (str_icontains(dp.name, "3060") && !str_icontains(dp.name, "3060 Ti") && sms >= 26 && sms <= 32 && vram >= 7ULL * kGiB && vram <= 11ULL * kGiB))) {
+                            matched = BwSku::Rtx3050_3060_8GClass;
+#endif  // STRATA_RTX30_CUDA
                         }
                     } else if (is_sm75 && !is_laptop) {
                         if ((str_icontains(dp.name, "2080 Ti") && sms >= 64 && sms <= 72 && vram >= 10ULL * kGiB && vram <= 13ULL * kGiB) ||
@@ -227,8 +267,16 @@ inline const BwDeviceProfile& device_profile(int dev) {
                         }
                     }
 
+#ifdef STRATA_RTX30_CUDA
+                    if (matched != BwSku::None && (!nv_req && rtx30_mode > 0 && !is_sm86)) {
+                        matched = BwSku::None;
+                    }
+#endif  // STRATA_RTX30_CUDA
                     if (matched != BwSku::None) {
                         p.enabled = true;
+#ifdef STRATA_RTX30_CUDA
+                        p.rtx30_optin = (rtx30_mode > 0 && is_sm86);
+#endif  // STRATA_RTX30_CUDA
                         p.sku = matched;
                         p.cc_major = maj;
                         p.cc_minor = minr;
@@ -378,6 +426,24 @@ inline const BwDeviceProfile& device_profile(int dev) {
                                 p.prefill_chunk_tokens = (vram >= 20ULL * kGiB) ? 1024 : 512;
                                 p.allow_qp_full = false;
                                 break;
+#ifdef STRATA_RTX30_CUDA
+                            case BwSku::RtxA4000Class:
+                                p.sku_name = "NVIDIA RTX A4000 Ampere (opt-in)";
+                                p.l2_persist_pin_bytes = 0u;   // 4 MiB L2: keep dynamic
+                                p.gdn_wy_tiles_per_head = 2;   // 64 CTAs (48 SMs)
+                                p.gdn_tc_ntl = 2;
+                                p.prefill_chunk_tokens = 512;
+                                p.allow_qp_full = false;
+                                break;
+                            case BwSku::Rtx3050_3060_8GClass:
+                                p.sku_name = "GeForce RTX 3050 / 3060 8GB Ampere (opt-in)";
+                                p.l2_persist_pin_bytes = 0u;   // 2-3 MiB L2: keep dynamic
+                                p.gdn_wy_tiles_per_head = 1;   // conservative scratch & CTA grid
+                                p.gdn_tc_ntl = 1;
+                                p.prefill_chunk_tokens = 256;
+                                p.allow_qp_full = false;
+                                break;
+#endif  // STRATA_RTX30_CUDA
                             default:
                                 break;
                         }
@@ -479,6 +545,10 @@ inline bool win_group_on(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW_
 inline bool hc_prefill_on(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW_Q4_HC_PF", true); }     // Fused prefill HC4 (bit-exact norm+rot/act+rot in EXACT; zero-u/zero-hn FP16 TC in FAST on sm_80+)
 inline bool spec_boost_on(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW_Q4_SPEC_BOOST", false) && !sub_lossless_on(dev, "STRATA_BW_Q4_FIXED_SPEC", false); } // Opt-in adaptive MTP K=4 (default OFF: K=2 is faster & 100% IDENTICAL)
 inline bool host_stage_on(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW_Q4_HOST_STAGE", true); } // H2D DMA staging of host-overflow MoE experts during prefill (partial-VRAM cards, bitwise identical)
+#ifdef STRATA_RTX30_CUDA
+inline int  rtx30_stage_nbuf_override() { return env_int_val("STRATA_RTX30_Q4_STAGE_NBUF", -1); }   // -1 = auto, 0/1/2 explicit
+inline int  rtx30_stage_mib_override()  { return env_int_val("STRATA_RTX30_Q4_STAGE_MIB", 0); }     // 0 = auto, 32/64/96 explicit
+#endif  // STRATA_RTX30_CUDA
 
 // Stage 9 switches (1,000+ tok/s C1: native DFlash2, m=16 Hybrid Tree verify, m16n8k32 verify dense/MoE, Zero-Doorbell WHILE graph)
 inline bool df2_on(int dev = -1) {

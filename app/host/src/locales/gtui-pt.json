@@ -131,5 +131,19 @@
  "q472": "Descarregar quando ocioso",
  "q473": "Cache de prompt",
  "q474": "Nível de raciocínio",
- "q475": "Memória gráfica mantida livre"
+ "q475": "Memória gráfica mantida livre",
+ "q476": "Usar o motor strata principal",
+ "q477": "Usar sempre o motor principal do strata para Compact/Balanced/Ultra (define STRATA_QWEN4_ON_MAIN=1). Desligado: o Strata o escolhe sozinho quando o modelo não cabe na placa de vídeo (NVIDIA e Intel).",
+ "q478": "Atualização disponível: v3",
+ "q479": "Há um arquivo mais recente (v3) deste modelo. O arquivo atual continua funcionando. A atualização baixa {0} e só o substitui quando o novo arquivo estiver completo e verificado.",
+ "q480": "Mais tarde",
+ "q481": "No seu PC, a v3 pode funcionar mais devagar.",
+ "q482": "A atualização instala primeiro o motor Qwen4 mais recente e depois baixa o arquivo novo. Se o motor não puder ser instalado, nada mais muda.",
+ "q483": "Tabela de palavras",
+ "q484": "{0} · +{1} GB de download",
+ "q485": "{0} · +{1} GB de download · lida do disco aqui",
+ "q486": "Tabela de palavras padrão",
+ "q487": "Tabela de palavras de precisão total",
+ "q488": "Um pouco mais próxima do modelo original nas versões maiores (até alguns por cento no Q4_K_S), sem mudança na menor.",
+ "q489": "Neste PC ela é lida do disco: as respostas começam um pouco mais tarde."
 }

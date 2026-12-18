@@ -35,7 +35,15 @@ const qwen4Efforts = QWEN4_EFFORT_MENU;
 /** The most tokens a reply may spend thinking (the server's reasoning_budget_tokens); 0 = no limit. */
 const THINKING_BUDGETS: [number, string][] = [[0, 'No limit'], [2048, '2K'], [8192, '8K'], [32768, '32K']];
 const textTypes = /\.(txt|md|markdown|csv|tsx?|jsx?|py|json|css|rs|go|sh|html?|ya?ml|toml|xml|log)$/i;
-const photoTypes = /\.(png|jpe?g|webp|gif|svg)$/i;
+const photoTypes = /\.(png|jpe?g|webp|gif|svg|bmp)$/i;
+const isPhoto = (file: File) => file.type.startsWith('image/') || photoTypes.test(file.name);
+const photoErrors = new Set([
+    'Attach a PNG, JPEG or WebP picture. Other images can be opened in preview.',
+    'Attach up to three pictures per message.',
+    'Choose a picture smaller than 2 MB.',
+    'Could not store this picture. Check browser storage.',
+    'This picture could not be saved.',
+]);
 export function ComposerControls({ session, onPreview, onAttach, onAttachFile, onError, onSlash, streaming, draft, onDraft }: {
     draft: string;
     onDraft: (text: string) => void;
@@ -49,6 +57,7 @@ export function ComposerControls({ session, onPreview, onAttach, onAttachFile, o
 }) {
     const remoteModel = useStore(s => s.remoteModel);
     const defaultMode = useStore(s => s.chatDefaults.mode);
+    const defaultThinking = useStore(s => s.chatDefaults.thinking);
     const native = useNative();
     const nativeModel = native?.instances.find(i => i.id === native.defaultId);
     const [toolsOpen, setToolsOpen] = useState(false);
@@ -92,7 +101,9 @@ export function ComposerControls({ session, onPreview, onAttach, onAttachFile, o
     const isQwen4Active = (!remoteModel && !!nativeModel && (isQwen4Model(nativeModel.arch, nativeModel.model) || isQwen4Model(null, nativeModel.apiModelId))) || (!!apiModel && /^qwen4-35b-a3b/i.test(apiModel.id));
     const activeEfforts = isHy4Active ? hy4Efforts : isLingActive ? lingEfforts : isQwen4Active ? qwen4Efforts : efforts;
     const mode = modes.find(m => m.value === (session?.preferences?.mode ?? defaultMode)) ?? modes.find(m => m.value === 'manual') ?? modes[0];
-    const effort = activeEfforts.includes(session?.preferences?.thinking ?? '') ? session!.preferences!.thinking! : (isQwen4Active ? QWEN4_DEFAULT_EFFORT_MENU : isHy4Active ? 'High' : isInklingActive ? 'Low' : isLingActive ? 'Off' : 'Medium');
+    const selectedThinking = isQwen4Active && !session ? defaultThinking : session?.preferences?.thinking;
+    const mappedThinking = isQwen4Active && selectedThinking === 'Max' ? 'X-High' : selectedThinking;
+    const effort = mappedThinking && activeEfforts.includes(mappedThinking) ? mappedThinking : (isQwen4Active ? QWEN4_DEFAULT_EFFORT_MENU : isHy4Active ? 'High' : isInklingActive ? 'Low' : isLingActive ? 'Off' : 'Medium');
     const budget = session?.preferences?.thinkingBudget ?? 0;
     const shortcut = MOD === '⌘' ? '⌘⇧A' : 'Ctrl+Shift+A';
     async function openFile(selected: File | undefined) {
@@ -102,7 +113,7 @@ export function ComposerControls({ session, onPreview, onAttach, onAttachFile, o
             onError('Choose a file smaller than 20 MB.');
             return;
         }
-        const isPdf = /\.pdf$/i.test(selected.name), isImage = photoTypes.test(selected.name), isTable = /\.csv$/i.test(selected.name), isCode = /\.(tsx?|jsx?|py|json|css|rs|go|sh)$/i.test(selected.name), isHtml = /\.html?$/i.test(selected.name);
+        const isPdf = /\.pdf$/i.test(selected.name), isImage = isPhoto(selected), isTable = /\.csv$/i.test(selected.name), isCode = /\.(tsx?|jsx?|py|json|css|rs|go|sh)$/i.test(selected.name), isHtml = /\.html?$/i.test(selected.name);
         try {
             onPreview({ id: crypto.randomUUID(), kind: isPdf ? 'pdf' : isImage ? 'image' : isTable ? 'table' : isCode ? 'code' : isHtml ? 'website' : 'markdown', title: selected.name, ...(isPdf || isImage ? { url: URL.createObjectURL(selected) } : { content: await selected.text() }) });
         }
@@ -116,6 +127,7 @@ export function ComposerControls({ session, onPreview, onAttach, onAttachFile, o
         setReading(true);
         onError('');
         const texts: string[] = [];
+        const notices = new Set<string>();
         let bytes = 0;
         let skipped = 0;
         try {
@@ -125,8 +137,13 @@ export function ComposerControls({ session, onPreview, onAttach, onAttachFile, o
                     skipped++;
                     continue;
                 }
-                if (!directory && photoTypes.test(file.name) && pictures.ok) {
-                    await attachChatPhoto(file, session?.id);
+                if (!directory && isPhoto(file) && pictures.ok) {
+                    try {
+                        await attachChatPhoto(file, session?.id);
+                    } catch (error) {
+                        const message = error instanceof Error && photoErrors.has(error.message) ? error.message : 'Some files could not be read. Try adding them separately.';
+                        notices.add(tr(message));
+                    }
                     continue;
                 }
                 if (!directory && session?.id && /\.pdf$/i.test(file.name) && file.size <= 12 * 1024 * 1024) {
@@ -138,9 +155,9 @@ export function ComposerControls({ session, onPreview, onAttach, onAttachFile, o
                         pushToast('success', 'PDF added', `${saved.name} is in this chat. Ask about it in your next message.`);
                     continue;
                 }
-                if (!directory && (photoTypes.test(file.name) || /\.pdf$/i.test(file.name))) {
+                if (!directory && (isPhoto(file) || /\.pdf$/i.test(file.name))) {
                     await openFile(file);
-                    if (photoTypes.test(file.name))
+                    if (isPhoto(file))
                         onError(`${pictures.ok ? '' : tr(pictures.message)} ${tr('It is open in preview.')}`);
                     continue;
                 }
@@ -160,7 +177,9 @@ export function ComposerControls({ session, onPreview, onAttach, onAttachFile, o
                 attachLatest.current(directory ? (selected[0].webkitRelativePath.split('/')[0] || 'Folder') : selected.filter(f => textTypes.test(f.name)).map(f => f.name).join(', '), texts.join('\n\n'));
             skipped += Math.max(0, selected.length - 64);
             if (skipped)
-                onError(`${skipped} file${skipped === 1 ? ' was' : 's were'} skipped. Add up to 64 text files, with 256 KB of text in total. Photos and PDFs can be opened separately.`);
+                notices.add(`${skipped} file${skipped === 1 ? ' was' : 's were'} skipped. Add up to 64 text files, with 256 KB of text in total. Photos and PDFs can be opened separately.`);
+            if (notices.size)
+                onError([...notices].join(' '));
         }
         catch {
             onError('Some files could not be read. Try adding them separately.');

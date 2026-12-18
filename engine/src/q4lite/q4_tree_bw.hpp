@@ -18,25 +18,36 @@
 namespace strata::q4lite::gpu {
 
 struct BwGpuSuffixIndex {
-    static constexpr int kBuckets     = 65536;
-    static constexpr int kMask        = kBuckets - 1;
-    static constexpr int kWays        = 8;
-    static constexpr int kWays2       = 4;
-    static constexpr int kMaxDraft    = 63;
-    static constexpr int kMaxCtxScore = 16;
+    static constexpr int kBuckets          = 65536;
+    static constexpr int kMask             = kBuckets - 1;
+    static constexpr int kWays             = 8;
+    static constexpr int kWays2            = 4;
+    static constexpr int kWays6            = 4;
+    static constexpr int kWays10           = 4;
+    static constexpr int kWays16           = 4;
+    static constexpr int kMaxDraft         = 63;
+    static constexpr int kMaxCtxScore      = 32;
+    static constexpr int kMaxCtxScoreR9700 = 64;
 
     int32_t*  d_ring        = nullptr;  // [ring_cap] rolling token history on device
     int32_t*  d_table       = nullptr;  // [kBuckets * kWays] 8-way ring positions for 3-gram hash (-1 = empty)
     uint32_t* d_cnt3        = nullptr;  // [kBuckets] write counters for 8-way 3-gram buckets
     int32_t*  d_table2      = nullptr;  // [kBuckets * kWays2] 4-way ring positions for 2-gram hash (-1 = empty)
     uint32_t* d_cnt2        = nullptr;  // [kBuckets] write counters for 4-way 2-gram buckets
+    int32_t*  d_table6      = nullptr;  // [kBuckets * kWays6] 4-way ring positions for 6-gram hash (collision-free at 20K-128K ctx!)
+    uint32_t* d_cnt6        = nullptr;  // [kBuckets] write counters for 4-way 6-gram buckets
+    int32_t*  d_table10     = nullptr;  // [kBuckets * kWays10] R9700-only 10-gram recency table (null unless STRATA_R9700_Q4=1)
+    uint32_t* d_cnt10       = nullptr;  // [kBuckets] write counters for 10-gram buckets
+    int32_t*  d_table16     = nullptr;  // [kBuckets * kWays16] R9700-only 16-gram recency table (null unless STRATA_R9700_Q4=1)
+    uint32_t* d_cnt16       = nullptr;  // [kBuckets] write counters for 16-gram buckets
     int32_t*  d_out_toks    = nullptr;  // [64] proposed draft tokens
     int32_t*  d_out_len     = nullptr;  // [1] proposed draft length (0..63)
-    int32_t*  d_out_ctx_len = nullptr;  // [1] exact matched trailing context length (0, 2..16)
+    int32_t*  d_out_ctx_len = nullptr;  // [1] exact matched trailing context length (0, 2..64)
     int32_t*  d_ring_len    = nullptr;  // [1] device-resident ring_len (single source of truth!)
     int32_t*  d_stage       = nullptr;  // [64] staging buffer for dynamic host ingest
     int ring_cap = 0;
     int ring_len = 0;
+    bool r9700_multi_order = false;
 
     bool init(int max_ctx, cudaStream_t s);
     void reset(cudaStream_t s);
@@ -85,7 +96,7 @@ BwTreeVerifyOutcome bw_verify_tree16(const BwSpecTree16Window& win, const int32_
 // =====================================================================================================================
 // 100% GPU-Resident Tree16 State & Kernels (CUDA-Graph & Zero-Doorbell Conditional-Loop Safe!)
 // =====================================================================================================================
-static constexpr int kBwTreeMaxGdnSave = 6;   // max distinct branch parents in a 16-node tree (6 * 4 KiB = 24 KiB SMEM)
+static constexpr int kBwTreeMaxGdnSave = 8;   // max distinct branch parents in a 16-node tree (6 * 4 KiB = 24 KiB SMEM)
 
 struct BwTree16Dev {
     int32_t*  d_tokens        = nullptr;  // [16] token ids of tree nodes 0..N-1
@@ -135,6 +146,18 @@ void bw_tree16_build_mtp_dev(const BwTree16Dev& tr, int N,
                              const int32_t* d_mtp_tok, int K_mtp,
                              const int32_t* d_suf_tok, const int32_t* d_suf_len,
                              cudaStream_t s);
+
+// Build N-node (N in [2, 16]) R9700 Hybrid MTP + Confidence-Fork + 6-gram GPU SuffixIndex tree on GPU!
+// Combines primary MTP chain, top-confidence-gap runner-up forks (d_mtp_alt), and GPU SuffixIndex graft
+// (prioritizing strong long-context suffix matches on code/JSON edits). 100% HIP-Graph capturable & lossless!
+void bw_tree16_build_mtp_hybrid_dev(const BwTree16Dev& tr, int N,
+                                    const int32_t* d_anchor,
+                                    const int32_t* d_mtp_tok, const float* d_mtp_prob,
+                                    const int32_t* d_mtp_alt, int K_mtp,
+                                    const int32_t* d_suf_tok, const int32_t* d_suf_len,
+                                    const int32_t* d_suf_ctx_len,
+                                    cudaStream_t s,
+                                    const int32_t* d_fork0_cont = nullptr);
 
 // Lossless greedy tree verification on GPU: finds exact longest path matching d_target_argmax[u].
 // Writes d_keep, d_win_slots, d_accepted_toks, d_next_anchor, d_is_linear (100% bit-identical to T=1!).
