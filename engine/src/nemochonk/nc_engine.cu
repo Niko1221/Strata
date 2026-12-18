@@ -546,6 +546,7 @@ struct NcEngine::Impl {
     std::vector<bool> p2p_pair; // p2p_pair[gi] = true if GPU gi-1 <-> GPU gi supports peer access
     bool taps_dumped = false;
     bool record_gdp_hist = false;
+    std::vector<float> h_spec_logits;      // one verify row of logits for MTP speculative sampling
     int fp8_linear_count = 0;
     int kquant_linear_count = 0;
     int kquant_expert_count = 0;
@@ -3565,12 +3566,30 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
 }
 
 bool NcEngine::step_mtp_greedy(int last_token, int depth, std::vector<int>& out_tokens, std::string& err) {
+    return step_mtp_impl(last_token, depth, nullptr, nullptr, out_tokens, err);
+}
+
+bool NcEngine::step_mtp_sample(int last_token, int depth, const NcSamplingParams& sp, std::mt19937_64& rng,
+                               std::vector<int>& out_tokens, std::string& err) {
+    return step_mtp_impl(last_token, depth, &sp, &rng, out_tokens, err);
+}
+
+// sp == nullptr: greedy verification (accept drafts while they equal the target argmax).
+// sp != nullptr: speculative sampling against the target distribution sp (nc_spec_verify_drafts).
+bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* sp, std::mt19937_64* rng,
+                             std::vector<int>& out_tokens, std::string& err) {
     out_tokens.clear();
     depth = std::min(depth, std::min(5, std::max(0, opts_.max_ctx - cur_pos_ - 1))); // history holds up to 1 + 5 = 6 positions
     if (opts_.max_chunk > 1) depth = std::min(depth, opts_.max_chunk - 1);
     if (!impl_->mtp.loaded || depth <= 0) {
         int nxt = 0;
-        if (!forward_tokens(&last_token, 1, false, nullptr, &nxt, err)) return false;
+        if (sp) {
+            std::vector<float> lg;
+            if (!forward_tokens(&last_token, 1, true, &lg, nullptr, err)) return false;
+            nxt = nc_sample_logits(lg.data(), (int)lg.size(), *sp, *rng);
+        } else if (!forward_tokens(&last_token, 1, false, nullptr, &nxt, err)) {
+            return false;
+        }
         out_tokens.push_back(nxt);
         return true;
     }
@@ -3621,26 +3640,47 @@ bool NcEngine::step_mtp_greedy(int last_token, int depth, std::vector<int>& out_
     // 3. Exact greedy verification over all Vlen<=4 verify positions in ONE single batched lm_head read!
     NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
     nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, Vlen, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8, gl.fp8_deq_elems);
-    for (int i = 0; i < Vlen; ++i) {
-        nc_argmax_f32(gl.d_logits + (size_t)i * cfg_.vocab_size, cfg_.vocab_size,
-                      gl.d_argmax_id + i, gl.d_argmax_val + i, gl.stream);
-    }
-    std::vector<int> target_ids((size_t)Vlen);
-    cudaMemcpyAsync(target_ids.data(), gl.d_argmax_id, (size_t)Vlen * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream);
-    cudaStreamSynchronize(gl.stream);
-
     int accepted = 0;
-    for (int d = 0; d < (int)draft_ids.size(); ++d) {
-        if (target_ids[(size_t)d] == draft_ids[(size_t)d]) {
-            out_tokens.push_back(draft_ids[(size_t)d]);
-            accepted++;
-        } else {
-            out_tokens.push_back(target_ids[(size_t)d]);
-            break;
+    if (!sp) {
+        for (int i = 0; i < Vlen; ++i) {
+            nc_argmax_f32(gl.d_logits + (size_t)i * cfg_.vocab_size, cfg_.vocab_size,
+                          gl.d_argmax_id + i, gl.d_argmax_val + i, gl.stream);
         }
-    }
-    if (accepted == (int)draft_ids.size()) {
-        out_tokens.push_back(target_ids[(size_t)draft_ids.size()]);
+        std::vector<int> target_ids((size_t)Vlen);
+        cudaMemcpyAsync(target_ids.data(), gl.d_argmax_id, (size_t)Vlen * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream);
+        cudaStreamSynchronize(gl.stream);
+
+        for (int d = 0; d < (int)draft_ids.size(); ++d) {
+            if (target_ids[(size_t)d] == draft_ids[(size_t)d]) {
+                out_tokens.push_back(draft_ids[(size_t)d]);
+                accepted++;
+            } else {
+                out_tokens.push_back(target_ids[(size_t)d]);
+                break;
+            }
+        }
+        if (accepted == (int)draft_ids.size()) {
+            out_tokens.push_back(target_ids[(size_t)draft_ids.size()]);
+        }
+    } else {
+        // Speculative sampling instead of greedy verification (nc_sampling.hpp). Logit rows are copied one at a time,
+        // so a rejected draft skips the rows behind it.
+        const int V = cfg_.vocab_size;
+        std::vector<float>& row = impl_->h_spec_logits;
+        row.resize((size_t)V);
+        std::string copy_err;
+        auto target_logits = [&](int i) -> const float* {
+            cudaError_t ce = cudaMemcpyAsync(row.data(), gl.d_logits + (size_t)i * V, (size_t)V * sizeof(float),
+                                             cudaMemcpyDeviceToHost, gl.stream);
+            if (ce == cudaSuccess) ce = cudaStreamSynchronize(gl.stream);
+            if (ce != cudaSuccess) { copy_err = cudaGetErrorString(ce); return nullptr; }
+            return row.data();
+        };
+        accepted = nc_spec_verify_drafts(draft_ids, V, *sp, target_logits, *rng, out_tokens);
+        if (accepted < 0) {
+            err = "MTP speculative sampling: logits copy failed: " + copy_err;
+            return false;
+        }
     }
 
     stats_.mtp_drafted += (uint64_t)draft_ids.size();

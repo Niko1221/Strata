@@ -89,6 +89,7 @@ bool parse_csv_ints_strict(const std::string& s, std::vector<int>& out) {
     return !out.empty();
 }
 
+// Shared with MTP speculative sampling (nc_sampling.hpp), so both draw from exactly the same distribution.
 int sample_logits(const std::vector<float>& logits, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
     return nc_sample_logits(logits.data(), (int)logits.size(), NcSamplingParams{temp, top_p, min_p, top_k}, rng);
 }
@@ -130,6 +131,7 @@ void print_usage() {
         "  --mtp 0|1              Enable MTP speculative head (default: 0)\n"
         "  --mtp-dir PATH         External Safetensors dir supplying MTP head (e.g. for GGUF)\n"
         "  --mtp-depth K          MTP draft depth 1..5 (default: 3)\n"
+        "  --mtp-sample 0|1       Use MTP drafts for --temp > 0 too, via exact speculative sampling (default: 1)\n"
         "  --dump-taps DIR        Dump FP32 layer taps & top-32 logits for parity verification\n"
         "  --bench                Run official pp/tg benchmark sweep\n"
         "  --pp CSV               Prefill lengths for --bench (default: 512,2048)\n"
@@ -405,6 +407,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             if (temp > 0.0f) {
                 next_id = sample_logits(logits, temp, top_p, min_p, top_k, rng);
             }
+            const NcSamplingParams sp{temp, top_p, min_p, top_k};
 
             eng.reset_stats();
             int gen_cnt = 0;
@@ -431,9 +434,12 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     finish = "stopped";
                     break;
                 }
-                if (pl.mtp_loaded && temp <= 0.0f) {
+                if (pl.mtp_loaded && (temp <= 0.0f || opts.mtp_sample)) {
                     std::vector<int> step_toks;
-                    if (!eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)) {
+                    const bool step_ok = temp <= 0.0f
+                        ? eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)
+                        : eng.step_mtp_sample(next_id, opts.mtp_depth, sp, rng, step_toks, err);
+                    if (!step_ok) {
                         std::printf("ERR %s\n", err.c_str());
                         std::fflush(stdout);
                         decode_err = true;
@@ -562,6 +568,7 @@ int main(int argc, char** argv) {
         else if (a == "--mtp") opts.load_mtp = (std::atoi(nx().c_str()) != 0);
         else if (a == "--mtp-dir") { opts.mtp_dir = nx(); opts.load_mtp = true; }
         else if (a == "--mtp-depth") opts.mtp_depth = std::atoi(nx().c_str());
+        else if (a == "--mtp-sample") opts.mtp_sample = (std::atoi(nx().c_str()) != 0);
         else if (a == "--dump-taps") opts.dump_taps_dir = nx();
         else if (a == "--pp") pp_csv = nx();
         else if (a == "--tg") bench_tg = std::atoi(nx().c_str());
@@ -776,9 +783,13 @@ int main(int argc, char** argv) {
         if (next_id == TekkenTokenizer::ID_EOS) break;
         if (gen_cnt >= gen_n) break;
 
-        if (opts.load_mtp && temp <= 0.0f) {
+        if (opts.load_mtp && (temp <= 0.0f || opts.mtp_sample)) {
             std::vector<int> step_toks;
-            if (!eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)) {
+            const bool step_ok = temp <= 0.0f
+                ? eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)
+                : eng.step_mtp_sample(next_id, opts.mtp_depth, NcSamplingParams{temp, top_p, min_p, top_k}, rng,
+                                      step_toks, err);
+            if (!step_ok) {
                 std::fprintf(stderr, "\nERROR in MTP decode: %s\n", err.c_str());
                 return 1;
             }
