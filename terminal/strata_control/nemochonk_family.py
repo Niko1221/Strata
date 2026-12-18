@@ -18,8 +18,11 @@ import json
 import os
 from pathlib import Path
 
-FAMILY = "nemochonk-nano-95b-a7b"
-TAG = "nemochonk-nano-95b-a7b-"            # run config file: strata-nemochonk-nano-95b-a7b-ultra.json (the usual strata-<tag><model>.json)
+#: ONE family module: this file replaces PR #10138's strata_control/nemochonk_family.py and keeps its public names (FAMILY, TAG, ARCH, SHAPE, COMPONENT, EXE, TITLE, BY, REPO, DEFAULT_CONTEXT, MAX_CONTEXT,
+#: is_nemochonk_path); the run-config builder stays in nemochonk_fit.py / the launcher.
+FAMILY = "nemochonk"
+TAG = "nemochonk-"                          # run config file: strata-nemochonk-ultra.json (the usual strata-<tag><model>.json); model ids nemochonk-ultra / nemochonk-compact
+MODEL_NAME = "NemoChonk-Nano-95B-A7B"        # what people read
 ARCH = "nemochonk"                          # the run config's "arch"; serve and Control decide the engine kind by it
 SHAPE = "nemochonk"                         # the engine component is shape `nemochonk`: component:strata-nemochonk (strata_control/shape_engine.py)
 COMPONENT = "strata-nemochonk"
@@ -29,6 +32,7 @@ BY = "Strata's own quantization of Mistral AI's model"
 HF_REPO = "strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata"
 HF_REVISION = "d3b310494081437ae27c6617e733d733ce43a098"      # the repository revision the pins below were taken from
 ORIGINAL_REPO = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+REPO = ORIGINAL_REPO                        # PR #10138's name for the original (BF16 + MXFP4 safetensors) model
 FILE_PREFIX = "NemoChonk-Nano-95B-A7B-"
 BUILDS = ("Ultra", "Compact")
 DEFAULT_BUILD = "Ultra"
@@ -167,14 +171,14 @@ def gib_of(name: str) -> float | None:
 
 
 def model_key(build: str = DEFAULT_BUILD) -> str:
-    """"Ultra" -> the lower-case model id in a config's model_name: nemochonk-nano-95b-a7b-ultra."""
+    """"Ultra" -> the lower-case model id in a config's model_name: nemochonk-ultra."""
     return TAG + build.lower()
 
 
 def build_of_model_name(model_name: str | None) -> str | None:
     """"nemochonk-nano-95b-a7b-compact" -> "Compact"; the bare family name is the default build; None for any other model."""
     low = str(model_name or "").strip().lower()
-    if low == FAMILY:
+    if low in (FAMILY, "nemochonk-nano-95b-a7b", "nemochonk-nano-95b-a7b-preview"):
         return DEFAULT_BUILD
     for b in BUILDS:
         if low == model_key(b):
@@ -199,6 +203,22 @@ def is_nemochonk_model_path(path) -> bool:
     """True when a path names a NemoChonk-Nano-95B-A7B `.strata` pack (a build, the DMTP5 shard or the Vision shard)."""
     name = _base(path)
     return name.startswith("nemochonk-nano-95b-a7b") and name.endswith(".strata")
+
+
+def is_nemochonk_path(path) -> bool:
+    """True for anything the engine can load as NemoChonk: one of our `.strata` packs, a NemoChonk GGUF file (not an MTP or mmproj companion), or the original safetensors folder (params.json + tekken.json)."""
+    p = Path(str(path))
+    name = p.name.lower()
+    if is_nemochonk_model_path(name):
+        return not is_companion_path(name)
+    try:
+        if p.is_file() and name.endswith(".gguf"):
+            return "nemochonk" in name and not name.startswith(("mtp-", "mmproj-"))
+        if p.is_dir() and (p / "params.json").is_file() and (p / "tekken.json").is_file():
+            return "nemochonk" in name or "mistral" in name
+    except OSError:
+        return False
+    return False
 
 
 def is_companion_path(path) -> bool:
