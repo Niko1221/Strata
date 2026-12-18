@@ -7479,6 +7479,7 @@ textarea {
 .native-choice__row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 14px 20px; margin-bottom: 4px; }
 .native-choice__row > .native-choice__col:first-child { flex: 0 1 240px; min-width: 200px; }
 .native-choice__row > .native-choice__col:last-child { flex: 0 1 auto; }
+.native-choice__row--top { align-items: flex-start; }        /* the Qwen4 Loop + Word table row: the word table's description under its select keeps the Loop select level with it */
 .native-choice__col .native-resource-choice { margin-top: 0; height: 44px; box-sizing: border-box; align-items: center; align-self: flex-start; }
 .native-choice__col .native-resource-choice button { height: 36px; }
 
@@ -7613,7 +7614,14 @@ textarea {
 .md-math .katex-display { margin: 0; }
 
 /* A message the person typed keeps its line breaks (#3720). */
-.st-bubble__text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.st-bubble__text { display: block; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* Resolve each paragraph's direction from its text, including each preserved line of a typed message. */
+.st-bubble > :is(.st-bubble__text, p:not(.act__output), h2, h3, h4, blockquote),
+.st-bubble > :is(ul, ol) li,
+.st-bubble > .md-table-wrap :is(th, td) {
+  unicode-bidi: plaintext;
+}
 
 /* ---- the approval dock: a question for the person stays above the message box while a long reply scrolls (#4725) ---- */
 .approvaldock { display: flex; flex-direction: column; gap: 6px; max-height: 40vh; overflow-y: auto; margin: 0 0 10px; }
@@ -7666,6 +7674,7 @@ html[data-motion='reduced'] .native-progress__bar[data-indeterminate] > i { anim
 
 /* ---- Context memory: the one line under the chosen format (#3723) ---- */
 .native-kv-hint { display: block; margin-top: 6px; line-height: 1.5; }
+.native-ple-hint { display: block; margin-top: 6px; line-height: 1.5; max-width: 34ch; }
 /* the info icon after a Models-page label (Loop (2 steps)): the popover is the version tooltip */
 .native-info-icon { display: inline-flex; align-items: center; margin-left: 6px; padding: 0; border: 0; background: none; color: var(--st-ink-muted); cursor: help; vertical-align: middle; }
 .native-info-icon:hover, .native-info-icon:focus-visible { color: var(--st-ink); }
