@@ -3710,5 +3710,7 @@
   "s9233": "Journal de travail lisible",
   "s9234": "Indique quand chaque étape a commencé, regroupe les étapes répétées sur une ligne et marque les plus lentes.",
   "s9235": "Assistants à la fois",
-  "s9236": "Combien d’assistants peuvent travailler en même temps dans une conversation. Le mode automatique laisse les espaces de requête du moteur décider  ; un nombre plus bas fait attendre les assistants supplémentaires."
+  "s9236": "Combien d’assistants peuvent travailler en même temps dans une conversation. Le mode automatique laisse les espaces de requête du moteur décider  ; un nombre plus bas fait attendre les assistants supplémentaires.",
+  "s9237": "Modèle par défaut des assistants",
+  "s9238": "Le modèle sur lequel un assistant démarre quand aucun modèle n’est nommé. Le automatique garde le modèle de la conversation en cours."
 }
