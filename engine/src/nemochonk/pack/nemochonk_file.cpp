@@ -537,6 +537,169 @@ uint8_t parse_codec_id_from_obj(const JsonValue& obj) noexcept {
     return CODEC_NONE;
 }
 
+void parse_shape_full(const JsonValue* shp, std::vector<uint64_t>& out) {
+    out.clear();
+    if (!shp || shp->type != JsonValue::Arr) {
+        return;
+    }
+    out.reserve(shp->a.size());
+    for (const auto& d : shp->a) {
+        out.push_back(d.as_u64(0));
+    }
+}
+
+// Splits `layers.<lid>.<suffix>` / `model.layers.<lid>.<suffix>` / `mtp_layers.<lid>.<suffix>`.
+// `stem_out` is "layers" or "mtp_layers" (the `model.` prefix is dropped).
+bool split_layer_tensor_name(
+    const std::string& name,
+    std::string&       stem_out,
+    uint32_t&          lid_out,
+    std::string&       suffix_out
+) {
+    std::string n = name;
+    if (n.rfind("model.", 0) == 0) {
+        n = n.substr(6u);
+    }
+    size_t pos = 0;
+    if (n.rfind("layers.", 0) == 0) {
+        stem_out = "layers";
+        pos = 7u;
+    } else if (n.rfind("mtp_layers.", 0) == 0) {
+        stem_out = "mtp_layers";
+        pos = 11u;
+    } else {
+        return false;
+    }
+    const size_t dot = n.find('.', pos);
+    if (dot == std::string::npos || dot == pos || dot - pos > 6u) {
+        return false;
+    }
+    uint32_t lid = 0;
+    for (size_t i = pos; i < dot; ++i) {
+        if (n[i] < '0' || n[i] > '9') {
+            return false;
+        }
+        lid = lid * 10u + static_cast<uint32_t>(n[i] - '0');
+    }
+    lid_out    = lid;
+    suffix_out = n.substr(dot + 1u);
+    return true;
+}
+
+struct RealTrunkCensus {
+    uint32_t n_gdp     = 0;
+    uint32_t n_dsa     = 0;
+    uint32_t n_dense   = 0;
+    uint32_t n_moe     = 0; // count of `router_biases` tensors (any stem)
+    uint32_t n_experts = 0; // router_biases length
+    std::vector<uint32_t> gdp_lids, dsa_lids, dense_lids, moe_lids, all_lids;
+};
+
+// Fills ModelConfig defaults from the real pack's trunk tensor names and shapes. The real
+// manifests carry no `vocab_size` / `dim` / head counts: they follow from the tensors
+// (tok_embeddings [V, D], decay.A_log [H], w_conv1d [C, K], wq/wk, indexer, ffn, experts).
+// Manifest keys, when present, still override these values afterwards.
+RealTrunkCensus infer_config_from_trunk(const std::vector<TrunkTensorMeta>& trunk, ModelConfig& cfg) {
+    RealTrunkCensus c{};
+    const TrunkTensorMeta* emb = nullptr;
+    const TrunkTensorMeta* out = nullptr;
+    uint64_t dsa_q_rows = 0;
+    auto add_lid = [](std::vector<uint32_t>& v, uint32_t lid) {
+        if (std::find(v.begin(), v.end(), lid) == v.end()) v.push_back(lid);
+    };
+    for (const auto& t : trunk) {
+        std::string nm = t.name;
+        if (nm.rfind("model.", 0) == 0) nm = nm.substr(6u);
+        if (nm == "tok_embeddings.weight" && t.shape.size() == 2u) { emb = &t; continue; }
+        if (nm == "output.weight" && t.shape.size() == 2u) { out = &t; continue; }
+        std::string stem, suffix;
+        uint32_t lid = 0;
+        if (!split_layer_tensor_name(t.name, stem, lid, suffix)) continue;
+        const uint64_t d0 = t.shape.empty() ? 0ull : t.shape[0];
+        const uint64_t d1 = t.shape.size() >= 2u ? t.shape[1] : 0ull;
+        if (suffix == "router_biases") {
+            ++c.n_moe;
+            c.n_experts = static_cast<uint32_t>(d0);
+            if (stem == "layers") add_lid(c.moe_lids, lid);
+        }
+        if (stem != "layers") continue;
+        add_lid(c.all_lids, lid);
+        if (suffix == "attention.w_gdp_in.weight") { ++c.n_gdp; add_lid(c.gdp_lids, lid); }
+        else if (suffix == "attention.decay.A_log" && d0 > 0) { cfg.gdp_heads = static_cast<uint32_t>(d0); }
+        else if (suffix == "attention.w_conv1d.weight" && d1 > 0) { cfg.gdp_conv_kernel = static_cast<uint32_t>(d1); }
+        else if (suffix == "attention.wq.weight") { ++c.n_dsa; add_lid(c.dsa_lids, lid); dsa_q_rows = d0; }
+        else if (suffix == "attention.wk.weight" && d0 > 0) { cfg.dsa_head_dim = static_cast<uint32_t>(d0); }
+        else if (suffix == "attention.indexer.wk.weight" && d0 > 0) { cfg.dsa_idx_dim = static_cast<uint32_t>(d0); }
+        else if (suffix == "attention.indexer.weights_proj.weight" && d0 > 0) { cfg.dsa_idx_heads = static_cast<uint32_t>(d0); }
+        else if (suffix == "ffn.ffn.w1.weight") { ++c.n_dense; add_lid(c.dense_lids, lid); if (d0 > 0) cfg.dense_hidden_dim = static_cast<uint32_t>(d0); }
+        else if (suffix == "shared_experts.w1.weight" && d0 > 0) { cfg.shared_hidden_dim = static_cast<uint32_t>(d0); }
+        else if (suffix == "routed_expert_down_proj.weight" && d0 > 0) { cfg.latent_dim = static_cast<uint32_t>(d0); }
+    }
+    if (!emb) emb = out;
+    if (emb) {
+        cfg.vocab_size = static_cast<uint32_t>(emb->shape[0]);
+        cfg.dim        = static_cast<uint32_t>(emb->shape[1]);
+    }
+    if (c.n_dsa > 0u && cfg.dsa_head_dim > 0u && dsa_q_rows > 0u) {
+        cfg.dsa_q_heads       = static_cast<uint32_t>(dsa_q_rows / cfg.dsa_head_dim);
+        cfg.dsa_kv_latent_dim = 2u * cfg.dsa_head_dim;
+    }
+    if (c.n_gdp > 0u || c.n_dsa > 0u) {
+        cfg.n_gdp_layers   = c.n_gdp;
+        cfg.n_dsa_layers   = c.n_dsa;
+        cfg.n_dense_layers = c.n_dense;
+        cfg.n_logical_sublayers = c.n_gdp + c.n_dsa + c.n_dense + c.n_moe;
+    }
+    return c;
+}
+
+// Real-pack tensor suffix -> engine-internal suffix (see NemoChonkModelWeights::set_trunk_tensor).
+const char* engine_suffix_for(const std::string& suffix, MixerKind mixer) noexcept {
+    struct Map { const char* real; const char* eng; };
+    static constexpr Map kCommon[] = {
+        {"attention_norm.weight", "attn_norm"},
+        {"ffn_norm.weight", "ffn_norm"},
+        {"ffn.ffn.w1.weight", "dense.w1"},
+        {"ffn.ffn.w2.weight", "dense.w2"},
+        {"gate.weight", "moe.gate"},
+        {"router_biases", "moe.router_biases"},
+        {"routed_expert_down_proj.weight", "moe.down_proj"},
+        {"routed_expert_up_proj.weight", "moe.up_proj"},
+        {"shared_experts.w1.weight", "moe.shared_w1"},
+        {"shared_experts.w2.weight", "moe.shared_w2"},
+        {"shortcut_moe_pre_norm.weight", "moe.sc_pre_norm"},
+    };
+    static constexpr Map kGdp[] = {
+        {"attention.w_gdp_in.weight", "gdp.w_in"},
+        {"attention.w_conv1d.weight", "gdp.w_conv"},
+        {"attention.decay.A_log", "gdp.A_log"},
+        {"attention.decay.dt_bias", "gdp.dt_bias"},
+        {"attention.o_norm.weight", "gdp.o_norm"},
+        {"attention.wo.weight", "gdp.wo"},
+    };
+    static constexpr Map kDsa[] = {
+        {"attention.wq.weight", "dsa.wq"},
+        {"attention.wk.weight", "dsa.wk"},
+        {"attention.wv.weight", "dsa.wv"},
+        {"attention.wo.weight", "dsa.wo"},
+        {"attention.indexer.wq_b.weight", "dsa.indexer.wq_b"},
+        {"attention.indexer.wk.weight", "dsa.indexer.wk"},
+        {"attention.indexer.weights_proj.weight", "dsa.indexer.w_proj"},
+        {"attention.indexer.q_input_norm.weight", "dsa.indexer.q_norm_w"},
+        {"attention.indexer.q_input_norm.bias", "dsa.indexer.q_norm_b"},
+        {"attention.indexer.k_norm.weight", "dsa.indexer.k_norm_w"},
+        {"attention.indexer.k_norm.bias", "dsa.indexer.k_norm_b"},
+        {"attention.attn_sinks", "dsa.attn_sinks"},
+    };
+    for (const auto& m : kCommon) if (suffix == m.real) return m.eng;
+    if (mixer == MixerKind::GdpP3) {
+        for (const auto& m : kGdp) if (suffix == m.real) return m.eng;
+    } else if (mixer == MixerKind::NopeDsaMqa) {
+        for (const auto& m : kDsa) if (suffix == m.real) return m.eng;
+    }
+    return nullptr;
+}
+
 void parse_shape_dims(const JsonValue* shp, uint32_t& rows, uint32_t& cols) noexcept {
     rows = 0;
     cols = 0;
@@ -594,6 +757,31 @@ bool extract_manifest_data(
             return def;
         };
 
+        // Parse trunk_tensors first: the real manifests derive vocab/dim/head counts from them.
+        trunk_out.clear();
+        trunk_idx_out.clear();
+        if (const JsonValue* tt = root.get("trunk_tensors")) {
+            if (tt->type == JsonValue::Arr) {
+                trunk_out.reserve(tt->a.size());
+                for (const auto& item : tt->a) {
+                    if (item.type != JsonValue::Obj) continue;
+                    TrunkTensorMeta m{};
+                    if (const JsonValue* nm = item.get("name")) m.name = nm->as_str();
+                    if (const JsonValue* of = item.get("offset")) m.offset = of->as_u64(0);
+                    if (const JsonValue* by = item.get("bytes")) m.bytes = by->as_u64(0);
+                    parse_shape_dims(item.get("shape"), m.rows, m.cols);
+                    parse_shape_full(item.get("shape"), m.shape);
+                    m.code_id = parse_codec_id_from_obj(item);
+                    if (const JsonValue* fw = item.get("fwht128")) m.fwht128 = fw->as_bool(false);
+                    if (!m.name.empty()) {
+                        trunk_idx_out[m.name] = trunk_out.size();
+                        trunk_out.push_back(std::move(m));
+                    }
+                }
+            }
+        }
+        const RealTrunkCensus census = infer_config_from_trunk(trunk_out, cfg);
+
         if (const JsonValue* v = find_key("arch")) {
             if (v->type == JsonValue::Str && !v->as_str().empty()) cfg.arch = v->as_str();
         } else if (const JsonValue* v2 = find_key("architecture")) {
@@ -637,6 +825,13 @@ bool extract_manifest_data(
         } else if (const JsonValue* v2 = find_key("num_moe_layers")) {
             cfg.n_moe_layers = static_cast<uint32_t>(v2->as_u64(cfg.n_moe_layers));
             explicit_moe_counts_out = true;
+        } else if (census.n_moe > 0u) {
+            // Real DMTP5 pack: no layer count key; one MoE layer (`mtp_layers.0.router_biases`).
+            cfg.n_moe_layers = census.n_moe;
+            if (census.n_experts > 0u) {
+                cfg.n_experts = census.n_experts;
+                explicit_moe_counts_out = true;
+            }
         }
         if (const JsonValue* v = find_key("n_experts")) {
             cfg.n_experts = static_cast<uint32_t>(v->as_u64(cfg.n_experts));
@@ -673,7 +868,43 @@ bool extract_manifest_data(
         const JsonValue* moe_lids = find_key("moe_layer_ids");
         const JsonValue* dsa_lids = find_key("dsa_layer_ids");
         const JsonValue* dns_lids = find_key("dense_layer_ids");
-        if (all_lids && all_lids->type == JsonValue::Arr && !all_lids->a.empty() &&
+        if (census.n_gdp > 0u || census.n_dsa > 0u) {
+            // Real pack: block kinds follow from which tensors each layer has.
+            std::vector<uint32_t> lids;
+            if (all_lids && all_lids->type == JsonValue::Arr && !all_lids->a.empty()) {
+                for (const auto& lv : all_lids->a) lids.push_back(static_cast<uint32_t>(lv.as_u64(0)));
+            } else {
+                lids = census.all_lids;
+                std::sort(lids.begin(), lids.end());
+            }
+            auto has = [](const std::vector<uint32_t>& v, uint32_t lid) {
+                return std::find(v.begin(), v.end(), lid) != v.end();
+            };
+            std::vector<MegatronBlockDesc> real_blocks;
+            real_blocks.reserve(lids.size());
+            int16_t g_idx = 0, d_idx = 0, dns_idx = 0, m_idx = 0;
+            for (uint32_t lid : lids) {
+                MegatronBlockDesc bd{};
+                bd.lid = static_cast<uint16_t>(lid);
+                if (has(census.gdp_lids, lid)) {
+                    bd.mixer = MixerKind::GdpP3;
+                    bd.mixer_slot = g_idx++;
+                } else if (has(census.dsa_lids, lid)) {
+                    bd.mixer = MixerKind::NopeDsaMqa;
+                    bd.mixer_slot = d_idx++;
+                }
+                if (has(census.dense_lids, lid)) {
+                    bd.ffn = FfnKind::DenseRelu2;
+                    bd.ffn_slot = dns_idx++;
+                } else if (has(census.moe_lids, lid)) {
+                    bd.ffn = FfnKind::ShortcutMoE;
+                    bd.ffn_slot = m_idx++;
+                }
+                real_blocks.push_back(bd);
+            }
+            cfg.blocks = std::move(real_blocks);
+            cfg.n_megatron_blocks = static_cast<uint32_t>(cfg.blocks.size());
+        } else if (all_lids && all_lids->type == JsonValue::Arr && !all_lids->a.empty() &&
             all_lids->a.size() != 44u) {
             auto contains_u16 = [](const JsonValue* arr, uint16_t val) {
                 if (!arr || arr->type != JsonValue::Arr) return false;
@@ -711,29 +942,6 @@ bool extract_manifest_data(
             }
             cfg.blocks = std::move(custom_blocks);
             cfg.n_megatron_blocks = static_cast<uint32_t>(cfg.blocks.size());
-        }
-
-        // Parse trunk_tensors
-        trunk_out.clear();
-        trunk_idx_out.clear();
-        if (const JsonValue* tt = root.get("trunk_tensors")) {
-            if (tt->type == JsonValue::Arr) {
-                trunk_out.reserve(tt->a.size());
-                for (const auto& item : tt->a) {
-                    if (item.type != JsonValue::Obj) continue;
-                    TrunkTensorMeta m{};
-                    if (const JsonValue* nm = item.get("name")) m.name = nm->as_str();
-                    if (const JsonValue* of = item.get("offset")) m.offset = of->as_u64(0);
-                    if (const JsonValue* by = item.get("bytes")) m.bytes = by->as_u64(0);
-                    parse_shape_dims(item.get("shape"), m.rows, m.cols);
-                    m.code_id = parse_codec_id_from_obj(item);
-                    if (const JsonValue* fw = item.get("fwht128")) m.fwht128 = fw->as_bool(false);
-                    if (!m.name.empty()) {
-                        trunk_idx_out[m.name] = trunk_out.size();
-                        trunk_out.push_back(std::move(m));
-                    }
-                }
-            }
         }
 
         // Parse section2_preknowing / section2_layout / section2_tensors
@@ -777,6 +985,41 @@ bool extract_manifest_data(
     } catch (const std::exception& ex) {
         err = ex.what();
         return false;
+    }
+}
+
+// Alias index: `model.<name>` <-> `<name>`, and the engine-internal names
+// (`layers.<lid>.gdp.w_in`, ...) for real-pack tensors. Exact names always win.
+void build_trunk_aliases(
+    std::vector<TrunkTensorMeta>&                  trunk,
+    const std::unordered_map<std::string, size_t>& exact,
+    const ModelConfig&                             cfg,
+    std::unordered_map<std::string, size_t>&       alias_out
+) {
+    alias_out.clear();
+    auto add = [&](const std::string& a, size_t idx) {
+        if (a.empty() || exact.count(a) != 0u) return;
+        alias_out.emplace(a, idx);
+    };
+    for (size_t i = 0; i < trunk.size(); ++i) {
+        TrunkTensorMeta& t = trunk[i];
+        if (t.name.rfind("model.", 0) == 0) {
+            add(t.name.substr(6u), i);
+        } else {
+            add("model." + t.name, i);
+        }
+        std::string stem, suffix;
+        uint32_t lid = 0;
+        if (!split_layer_tensor_name(t.name, stem, lid, suffix) || stem != "layers") continue;
+        MixerKind mixer = MixerKind::None;
+        for (const auto& b : cfg.blocks) {
+            if (b.lid == lid) { mixer = b.mixer; break; }
+        }
+        const char* eng = engine_suffix_for(suffix, mixer);
+        if (!eng) continue;
+        t.engine_name = "layers." + std::to_string(lid) + "." + eng;
+        add(t.engine_name, i);
+        add("model." + t.engine_name, i);
     }
 }
 
@@ -949,6 +1192,9 @@ void NemoChonkPackReader::close() noexcept {
     manifest_json_.clear();
     trunk_tensors_.clear();
     trunk_index_.clear();
+    trunk_alias_index_.clear();
+    expert_p_hit_.clear();
+    expert_aux_bytes_ = false;
     section2_blobs_.clear();
     section2_index_.clear();
     experts_.clear();
@@ -1106,6 +1352,7 @@ bool NemoChonkPackReader::open(const std::string& path, std::string& err, bool m
         close();
         return false;
     }
+    build_trunk_aliases(trunk_tensors_, trunk_index_, cfg_, trunk_alias_index_);
 
     // Section 3: Expert directory (+ optional vram_load_order)
     if (header_.sections[3].byte_length > 0ull) {
@@ -1170,6 +1417,41 @@ bool NemoChonkPackReader::open(const std::string& path, std::string& err, bool m
                 vram_load_order_.data(),
                 s3_raw.data() + n_entries * sizeof(StrataExpertEntryV11),
                 n_entries * sizeof(uint16_t));
+        }
+    }
+
+    // Real packs store the w1/w2 encoded byte lengths in aux0/aux1 (aux0 == w2_offset); the
+    // synthetic fixtures store a layer id and a float p_hit there.
+    if (!experts_.empty()) {
+        expert_aux_bytes_ = std::all_of(experts_.begin(), experts_.end(), [](const StrataExpertEntryV11& e) {
+            return e.aux0 == e.w2_offset && e.aux1 != 0u;
+        });
+        expert_p_hit_.assign(experts_.size(), 0.0f);
+        const uint64_t need = static_cast<uint64_t>(experts_.size()) * sizeof(float);
+        const Section2BlobMeta* prior = find_section2_blob("strp_prior_f32");
+        const bool dmtp5_raw_prior =
+            prior == nullptr && section2_blobs_.empty() &&
+            cfg_.arch.size() > 6u && cfg_.arch.compare(cfg_.arch.size() - 6u, 6u, "_dmtp5") == 0 &&
+            header_.sections[2].byte_length >= need;
+        if (prior != nullptr && prior->bytes == need) {
+            std::string tmp_err;
+            if (!read_section_range(2u, prior->offset, expert_p_hit_.data(), static_cast<size_t>(need), tmp_err)) {
+                err = tmp_err;
+                close();
+                return false;
+            }
+        } else if (dmtp5_raw_prior) {
+            // Real DMTP5 pack: Section 2 is a bare float32[512] MTP routing prior (no layout key).
+            std::string tmp_err;
+            if (!read_section_range(2u, 0ull, expert_p_hit_.data(), static_cast<size_t>(need), tmp_err)) {
+                err = tmp_err;
+                close();
+                return false;
+            }
+        } else if (!expert_aux_bytes_) {
+            for (size_t i = 0; i < experts_.size(); ++i) {
+                expert_p_hit_[i] = experts_[i].empirical_p_hit();
+            }
         }
     }
 
@@ -1319,10 +1601,14 @@ bool NemoChonkPackReader::read_section(
 
 const TrunkTensorMeta* NemoChonkPackReader::find_trunk_tensor(const std::string& name) const noexcept {
     const auto it = trunk_index_.find(name);
-    if (it == trunk_index_.end()) {
-        return nullptr;
+    if (it != trunk_index_.end()) {
+        return &trunk_tensors_[it->second];
     }
-    return &trunk_tensors_[it->second];
+    const auto ia = trunk_alias_index_.find(name);
+    if (ia != trunk_alias_index_.end()) {
+        return &trunk_tensors_[ia->second];
+    }
+    return nullptr;
 }
 
 const Section2BlobMeta* NemoChonkPackReader::find_section2_blob(const std::string& name) const noexcept {
@@ -1439,7 +1725,193 @@ bool NemoChonkPackReader::read_expert_slab(
     return read_section_range(4u, e->body_offset, dst, e->body_bytes, err);
 }
 
+namespace {
+
+// Real-pack Section 5 (packer `build_selfcheck_section_v31`, version 31; Vision uses 11):
+//   [u32 json_len][JSON {"version","seed","x_offset","records":[{"code","code_id","sb_bytes",
+//   "n_elems","enc_offset","enc_bytes","dec_f16_offset","dot_f32","dot_fwht128"}]}][blob]
+// with all offsets relative to the blob start (4 + json_len). The blob holds each record's
+// encoded bytes, its decoded fp16 reference, and one float32 test vector x at x_offset.
+bool verify_section5_json(
+    const std::vector<uint8_t>& s5,
+    const uint8_t               tab[256][8],
+    std::string&                err,
+    Section5CheckReport*        report
+) {
+    if (s5.size() < 4u) {
+        err = "Section 5 self-check is truncated (< 4 B)";
+        return false;
+    }
+    uint32_t json_len = 0;
+    std::memcpy(&json_len, s5.data(), sizeof(uint32_t));
+    if (json_len == 0u || static_cast<uint64_t>(json_len) + 4u > s5.size() || s5[4] != '{') {
+        err = "Invalid Section 5: neither STCHK31\\0 binary header nor u32 json_len + JSON object "
+              "(json_len=" + std::to_string(json_len) + ", section bytes=" + std::to_string(s5.size()) + ")";
+        return false;
+    }
+    JsonValue root;
+    try {
+        root = JsonParser(reinterpret_cast<const char*>(s5.data()) + 4, json_len).parse();
+    } catch (const std::exception& ex) {
+        err = std::string("Section 5 JSON: ") + ex.what();
+        return false;
+    }
+    const JsonValue* ver  = root.get("version");
+    const JsonValue* xoff = root.get("x_offset");
+    const JsonValue* recs = root.get("records");
+    if (root.type != JsonValue::Obj || !ver || !xoff || !recs || recs->type != JsonValue::Arr) {
+        err = "Section 5 JSON lacks version / x_offset / records";
+        return false;
+    }
+    const uint64_t version = ver->as_u64(0);
+    if (version != 31u && version != 11u) {
+        err = "Unsupported Section 5 self-check version " + std::to_string(version) + " (known: 31, 11)";
+        return false;
+    }
+    if (recs->a.empty()) {
+        err = "Section 5 self-check contains 0 records";
+        return false;
+    }
+    if (report) {
+        report->format  = "json";
+        report->version = static_cast<uint32_t>(version);
+        report->records.clear();
+    }
+
+    const size_t   base      = 4u + static_cast<size_t>(json_len);
+    const uint64_t blob_len  = s5.size() - base;
+    const uint64_t x_offset  = xoff->as_u64(UINT64_MAX);
+    const uint8_t* blob      = s5.data() + base;
+    auto in_blob = [&](uint64_t off, uint64_t len) { return off <= blob_len && len <= blob_len - off; };
+
+    std::vector<float>  got, x, xf;
+    for (size_t ri = 0; ri < recs->a.size(); ++ri) {
+        const JsonValue& r = recs->a[ri];
+        const std::string where = "Section 5 record " + std::to_string(ri);
+        const JsonValue* code_v = r.get("code");
+        const JsonValue* cid_v  = r.get("code_id");
+        const JsonValue* n_v    = r.get("n_elems");
+        const JsonValue* eo_v   = r.get("enc_offset");
+        const JsonValue* eb_v   = r.get("enc_bytes");
+        const JsonValue* do_v   = r.get("dec_f16_offset");
+        if (r.type != JsonValue::Obj || !cid_v || !n_v || !eo_v || !eb_v || !do_v) {
+            err = where + " lacks code_id / n_elems / enc_offset / enc_bytes / dec_f16_offset";
+            return false;
+        }
+        const uint64_t cid64 = cid_v->as_u64(0);
+        const uint8_t  code  = static_cast<uint8_t>(cid64);
+        const uint64_t n     = n_v->as_u64(0);
+        const uint64_t eoff  = eo_v->as_u64(UINT64_MAX);
+        const uint64_t eb    = eb_v->as_u64(0);
+        const uint64_t doff  = do_v->as_u64(UINT64_MAX);
+        const std::string cname = codec_name(code);
+        if (cid64 > 255u || cname == "UNKNOWN" || code == CODEC_BF16 || code == CODEC_F32) {
+            err = where + " has unsupported code_id=" + std::to_string(cid64);
+            return false;
+        }
+        if (code_v && code_v->type == JsonValue::Str && code_v->as_str() != cname) {
+            err = where + " code '" + code_v->as_str() + "' does not match code_id=" +
+                  std::to_string(cid64) + " (" + cname + ")";
+            return false;
+        }
+        const uint64_t unit = (code == CODEC_MXFP4) ? kMxfp4BlockWeights : kSuperblockWeights;
+        if (n == 0u || n > (1u << 24) || (n % unit) != 0u || (n % 128u) != 0u) {
+            err = where + " (" + cname + ") has invalid n_elems=" + std::to_string(n);
+            return false;
+        }
+        if (eb != encoded_matrix_bytes(1u, n, code)) {
+            err = where + " (" + cname + ") enc_bytes=" + std::to_string(eb) + " != " +
+                  std::to_string(encoded_matrix_bytes(1u, n, code)) + " for " + std::to_string(n) + " elems";
+            return false;
+        }
+        if (!in_blob(eoff, eb) || !in_blob(doff, 2u * n) || !in_blob(x_offset, 4u * n)) {
+            err = where + " (" + cname + ") enc/dec/x range exceeds the Section 5 blob";
+            return false;
+        }
+
+        got.assign(static_cast<size_t>(n), 0.0f);
+        if (!dequant_matrix(blob + eoff, 1u, static_cast<size_t>(n), code, got.data(), tab)) {
+            err = where + " (" + cname + ") dequant_matrix failed";
+            return false;
+        }
+        if (code == CODEC_MXFP4) {
+            std::vector<float> iso(static_cast<size_t>(n));
+            dequant_mxfp4_int8x2_isomorphism(blob + eoff, 1u, static_cast<size_t>(n), iso.data());
+            for (size_t i = 0; i < n; ++i) {
+                if (std::isnan(iso[i]) != std::isnan(got[i]) || (!std::isnan(got[i]) && iso[i] != got[i])) {
+                    err = where + " MXFP4 2*E2M1 INT8 isomorphism mismatch at elem " + std::to_string(i);
+                    return false;
+                }
+            }
+        }
+
+        Section5RecordCheck rc{};
+        rc.code    = cname;
+        rc.code_id = code;
+        rc.n_elems = static_cast<uint32_t>(n);
+        // fp16 reference: allow 1e-3 relative (fp16 rounding is <= 4.9e-4) plus a subnormal floor.
+        for (size_t i = 0; i < n; ++i) {
+            uint16_t h = 0;
+            std::memcpy(&h, blob + doff + 2u * i, sizeof(uint16_t));
+            const double ref  = static_cast<double>(fp16_to_fp32(h));
+            const double g    = static_cast<double>(got[i]);
+            const double diff = std::fabs(g - ref);
+            if (std::isnan(diff) || diff > 1e-3 * std::fabs(ref) + 1e-7) {
+                err = where + " (" + cname + ") decode mismatch at elem " + std::to_string(i) +
+                      ": got=" + std::to_string(g) + ", fp16 reference=" + std::to_string(ref);
+                return false;
+            }
+            rc.max_abs_err = std::max(rc.max_abs_err, diff);
+            if (ref != 0.0) rc.max_rel_err = std::max(rc.max_rel_err, diff / std::fabs(ref));
+        }
+
+        const JsonValue* df_v = r.get("dot_f32");
+        const JsonValue* dw_v = r.get("dot_fwht128");
+        if (df_v && dw_v) {
+            x.assign(static_cast<size_t>(n), 0.0f);
+            std::memcpy(x.data(), blob + x_offset, static_cast<size_t>(4u * n));
+            xf = x;
+            fwht128_inplace(xf.data(), xf.size());
+            double dot = 0.0, dotw = 0.0, mag = 0.0, magw = 0.0;
+            for (size_t i = 0; i < n; ++i) {
+                dot  += static_cast<double>(got[i]) * x[i];
+                dotw += static_cast<double>(got[i]) * xf[i];
+                mag  += std::fabs(static_cast<double>(got[i]) * x[i]);
+                magw += std::fabs(static_cast<double>(got[i]) * xf[i]);
+            }
+            rc.has_dots     = true;
+            rc.dot_f32_ref  = df_v->as_f64(0.0);
+            rc.dot_fwht_ref = dw_v->as_f64(0.0);
+            rc.dot_f32_got  = dot;
+            rc.dot_fwht_got = dotw;
+            if (!(std::fabs(dot - rc.dot_f32_ref) <= 1e-4 * mag + 1e-6)) {
+                err = where + " (" + cname + ") dot(dec, x) = " + std::to_string(dot) +
+                      " != stored dot_f32 " + std::to_string(rc.dot_f32_ref);
+                return false;
+            }
+            if (!(std::fabs(dotw - rc.dot_fwht_ref) <= 1e-4 * magw + 1e-6)) {
+                err = where + " (" + cname + ") dot(dec, FWHT128(x)) = " + std::to_string(dotw) +
+                      " != stored dot_fwht128 " + std::to_string(rc.dot_fwht_ref);
+                return false;
+            }
+        }
+        rc.ok = true;
+        if (report) report->records.push_back(rc);
+    }
+    return true;
+}
+
+} // namespace
+
 bool NemoChonkPackReader::verify_section5_selfcheck(std::string& err, float tol) const {
+    return verify_section5_selfcheck(err, tol, nullptr);
+}
+
+bool NemoChonkPackReader::verify_section5_selfcheck(
+    std::string&         err,
+    float                tol,
+    Section5CheckReport* report
+) const {
     if (!is_open()) {
         err = "Reader is not open";
         return false;
@@ -1457,11 +1929,27 @@ bool NemoChonkPackReader::verify_section5_selfcheck(std::string& err, float tol)
         return false;
     }
 
+    // Golden vectors decode with the pack's own Gosset table when it ships one.
+    alignas(64) uint8_t tab[256][8];
+    std::memcpy(tab, e8p_table_, sizeof(tab));
+    if (const TrunkTensorMeta* e8p_meta = find_trunk_tensor("sq.e8p_tables");
+        e8p_meta != nullptr && e8p_meta->bytes == sizeof(tab)) {
+        std::string tmp_err;
+        if (!read_trunk_tensor_bytes("sq.e8p_tables", tab, sizeof(tab), tmp_err)) {
+            err = "Section 5: cannot read sq.e8p_tables: " + tmp_err;
+            return false;
+        }
+    }
+
     Section5SelfCheckHeader hdr{};
     std::memcpy(&hdr, s5.data(), sizeof(Section5SelfCheckHeader));
     if (std::memcmp(hdr.magic, kSelfCheckMagic, sizeof(kSelfCheckMagic)) != 0) {
-        err = "Invalid Section 5 magic (expected STCHK31\\0)";
-        return false;
+        return verify_section5_json(s5, tab, err, report);
+    }
+    if (report) {
+        report->format  = "STCHK31";
+        report->version = 31u;
+        report->records.clear();
     }
     if (hdr.num_records == 0u) {
         err = "Section 5 self-check contains 0 records";
@@ -1524,7 +2012,7 @@ bool NemoChonkPackReader::verify_section5_selfcheck(std::string& err, float tol)
         const uint8_t* ref_ptr = s5.data() + pos + ref_off;
 
         got.resize(n_elems);
-        if (!dequant_matrix(raw_ptr, 1u, n_elems, code_u8, got.data(), e8p_table_)) {
+        if (!dequant_matrix(raw_ptr, 1u, n_elems, code_u8, got.data(), tab)) {
             err = "Section 5 dequant_matrix failed for code_id=" + std::to_string(code_id);
             return false;
         }
@@ -1541,6 +2029,10 @@ bool NemoChonkPackReader::verify_section5_selfcheck(std::string& err, float tol)
             }
         }
 
+        Section5RecordCheck rc{};
+        rc.code    = codec_name(code_u8);
+        rc.code_id = code_u8;
+        rc.n_elems = static_cast<uint32_t>(n_elems);
         for (size_t i = 0; i < n_elems; ++i) {
             float ref_v = 0.0f;
             std::memcpy(&ref_v, ref_ptr + i * sizeof(float), sizeof(float));
@@ -1551,7 +2043,10 @@ bool NemoChonkPackReader::verify_section5_selfcheck(std::string& err, float tol)
                       ": got=" + std::to_string(got[i]) + ", expected=" + std::to_string(ref_v);
                 return false;
             }
+            rc.max_abs_err = std::max(rc.max_abs_err, static_cast<double>(diff));
         }
+        rc.ok = true;
+        if (report) report->records.push_back(rc);
         pos += rec_sz;
     }
 
@@ -1664,8 +2159,9 @@ DryRunMemoryPlan NemoChonkPackReader::compute_dry_run_gpu_plan(const DryRunPlanO
     } else {
         std::iota(order.begin(), order.end(), 0u);
         std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
-            const float pa = experts_[a].empirical_p_hit();
-            const float pb = experts_[b].empirical_p_hit();
+            const bool  have = expert_p_hit_.size() == experts_.size();
+            const float pa = have ? expert_p_hit_[a] : experts_[a].empirical_p_hit();
+            const float pb = have ? expert_p_hit_[b] : experts_[b].empirical_p_hit();
             const bool a_valid = std::isfinite(pa) && pa >= 0.0f && pa <= 1.0f;
             const bool b_valid = std::isfinite(pb) && pb >= 0.0f && pb <= 1.0f;
             if (a_valid && b_valid && pa != pb) {

@@ -29,6 +29,34 @@ struct TrunkTensorMeta {
     uint32_t    cols    = 0;
     uint8_t     code_id = CODEC_NONE;
     bool        fwht128 = false;
+    // Full manifest shape (rows/cols above flatten the leading dims).
+    std::vector<uint64_t> shape;
+    // Engine-internal name (`layers.<lid>.gdp.w_in`, `layers.<lid>.moe.gate`, ...) for a
+    // real-pack tensor (`layers.<lid>.attention.w_gdp_in.weight`, ...); empty if none.
+    std::string engine_name;
+};
+
+// One Section 5 golden record as checked against the engine's own codec decoders.
+struct Section5RecordCheck {
+    std::string code;
+    uint8_t     code_id      = CODEC_NONE;
+    uint32_t    n_elems      = 0;
+    double      max_abs_err  = 0.0;  // |decode - stored reference|
+    double      max_rel_err  = 0.0;  // relative to |reference| (nonzero elems)
+    double      dot_f32_ref  = 0.0;
+    double      dot_f32_got  = 0.0;
+    double      dot_fwht_ref = 0.0;
+    double      dot_fwht_got = 0.0;
+    bool        has_dots     = false;
+    bool        ok           = false;
+};
+
+struct Section5CheckReport {
+    // "STCHK31" (binary header + f32 references, synthetic fixtures) or
+    // "json" (u32 json_len + JSON records + blob with fp16 references and dots, real packs).
+    std::string                      format;
+    uint32_t                         version = 0;
+    std::vector<Section5RecordCheck> records;
 };
 
 struct Section2BlobMeta {
@@ -86,8 +114,21 @@ public:
     void close() noexcept;
     bool is_open() const noexcept { return !parts_.empty(); }
 
-    // Validates every `"STCHK31\0"` codec golden vector in Section 5 at load time.
+    // Validates every codec golden vector in Section 5 at load time. Two wire formats:
+    //  - binary `"STCHK31\0"` (f32 references, `tol` = max abs error), used by the synthetic fixtures;
+    //  - real packs: `u32 json_len` + JSON `{version, seed, x_offset, records[]}` + blob holding the
+    //    encoded bytes, fp16 decoded references and a float32 test vector x. Each record is decoded
+    //    with the engine codecs and compared to the fp16 reference (rel 1e-3) and to dot_f32 =
+    //    dot(dec, x) and dot_fwht128 = dot(dec, FWHT128(x)) (1e-4 of sum |dec*x|).
     bool verify_section5_selfcheck(std::string& err, float tol = 1e-4f) const;
+    bool verify_section5_selfcheck(std::string& err, float tol, Section5CheckReport* report) const;
+
+    // Per-expert routing prior used for residency order: Section 2 `strp_prior_f32` when the
+    // pack has it (real packs), else the directory aux1 float (synthetic fixtures). Same order as experts().
+    const std::vector<float>& expert_p_hit() const noexcept { return expert_p_hit_; }
+    // True when Section 3 aux0/aux1 carry the w1/w2 encoded byte lengths (real packs:
+    // aux0 == w2_offset for every entry) instead of a layer id and a p_hit float.
+    bool expert_aux_is_byte_lengths() const noexcept { return expert_aux_bytes_; }
 
     const StrataFileHeaderV12&            header() const noexcept { return header_; }
     const ModelConfig&                    config() const noexcept { return cfg_; }
@@ -156,6 +197,9 @@ private:
     std::string                               manifest_json_;
     std::vector<TrunkTensorMeta>              trunk_tensors_;
     std::unordered_map<std::string, size_t>   trunk_index_;
+    std::unordered_map<std::string, size_t>   trunk_alias_index_;
+    std::vector<float>                        expert_p_hit_;
+    bool                                      expert_aux_bytes_ = false;
     std::vector<Section2BlobMeta>             section2_blobs_;
     std::unordered_map<std::string, size_t>   section2_index_;
     std::vector<StrataExpertEntryV11>         experts_;
