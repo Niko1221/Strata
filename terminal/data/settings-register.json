@@ -58273,6 +58273,62 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PF_TERMINAL_PRUNE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 26815,
+     "backend": "cuda-hip",
+     "fn": "value"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "program",
+   "note": "Opt-in (=1, off by default): prunes unconsumed non-terminal rows on Layer 39 during single-request prefill while preserving KV/indexer state.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PF_TERMINAL_PRUNE_WIDE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 5039,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "prefill",
+   "note": "Opt-in (=1, off by default): extends Layer-39 terminal prefill pruning to 16-bit (FP16/BF16) KV pools with STRATA_QSA_PA_V3=1 and gated prompt attention.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PF_TILE_DEBUG",
    "backends": [
     "cuda-hip"

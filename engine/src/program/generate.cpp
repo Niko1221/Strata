@@ -1,3 +1,4 @@
+#include "../prefill/terminal.hpp"
 #include "strata/core/logit_bias.hpp"
 #include "strata/core/tap_plan.hpp"
 #include "../comm/split_dflash2.hpp"
@@ -26260,6 +26261,11 @@ int main(int argc, char** argv) {
             auto refill_wait = [&](PfPart& p, std::string& e) -> bool {
                 const strata::core::OnDevice on(p.dev);
                 if (!p.cache->sync_queued(e)) return false;
+                if (p.lent_chunk >= 16384 && o.batch <= 1 && !p.lent.empty()) {
+                    size_t fb = 0, tb = 0;
+                    if (cudaMemGetInfo(&fb, &tb) == cudaSuccess)
+                        std::fprintf(stderr, "prefill residency: restored=%zu free=%zu\n", p.lent.size(), fb);
+                }
 #if defined(_WIN32)
                 // The copies have landed: the file pages touched by the loan need not stay in the working set.
                 for (const auto& [i, slot] : p.lent)
@@ -26494,6 +26500,26 @@ int main(int argc, char** argv) {
                             std::fprintf(stderr, "strata serve: the loan for a chunk of %lld tokens (%lld slots) is larger than the "
                                          "auto chunk's (%lld slots): starting it earlier (#2090)\n", (long long) want_p,
                                          (long long) need_p, (long long) (p.cache->slots() - p.first));
+                        // The initial full loan remains available if the late allocation fails.
+                        // All prior users of this loan have been refilled. Never share this segment
+                        // with a second session, partition, alias, or a paged cache lender.
+                        if (resolved_policy.memory.partial_loan && tail_ok && p.cache == &xcache && !kvg.slot_borrow && srcp &&
+                            p.cache->slots() == g.n_layers * g.n_expert && want_p >= 16384) {
+                            const uint64_t need = Prefill::bytes_needed(g, *p.ses, want_p, true, tail_p);
+                            const strata::execution::ExecutionBudget budget{strata::kernels::kVerifyMaxT, SIZE_MAX,
+                                size_t(std::max(1536, o.vram_reserve_mib)) * strata::memory::MiB};
+                            const uint64_t owned = p.sp->prepare_residency(want_p, budget);
+                            if (owned && owned < need) {
+                                const int64_t reduced = cache_slots_for(*p.cache, need - owned);
+                                if (reduced > 0 && reduced < need_p &&
+                                    part_bytes(p, int32_t(p.cache->slots() - reduced)) >= need - owned) {
+                                    std::fprintf(stderr, "prefill residency: slots=%lld reduced=%lld need=%llu suffix=%llu\n",
+                                                 (long long) need_p, (long long) reduced, (unsigned long long) need,
+                                                 (unsigned long long) part_bytes(p, int32_t(p.cache->slots() - reduced)));
+                                    need_p = reduced;
+                                }
+                            }
+                        }
                         first = (int32_t) (p.cache->slots() - need_p);
                     }
                     if (want_p != p.sp->chunk() || first != p.first_now || (tail_p >= 0 && tail_p != p.sp->layout_tail())) {
@@ -26775,6 +26801,20 @@ int main(int argc, char** argv) {
                             sp.set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking,
                                                 think_before(q));
 #endif
+                        // Opt-in Layer-39 terminal dead-row pruning: the target stores KV for every
+                        // prompt row; only the drafter reads the terminal hidden rows.
+                        const bool single = !multi_gpu && q == 0 && o.batch <= 1 && o.prompt_cache == 0 &&
+                            pp_next_check == INT64_MAX && req_imgs.empty() && co_set.empty()
+#if defined(STRATA_HAVE_DFLASH2)
+                            && !use_df2
+#endif
+                            ;
+                        const auto first = !single ? 0 : !use_mtp ? int64_t(r) :
+                            (mtp.window() == 32768 && mtp.cell_floor() == 0 ?
+                                mtp.first_needed() : int64_t(0));
+                        const char* term_prune_env = ::strata::program::RuntimeConfig::value("STRATA_PF_TERMINAL_PRUNE");
+                        const bool term_prune_on = term_prune_env != nullptr && term_prune_env[0] != '\0' && std::strcmp(term_prune_env, "0") != 0;
+                        strata::prefill::TerminalRead consumer(&sp, first, term_prune_on);
                         run_ok = sp.run(ids.data() + q, r - q, q, e);
                     }
                     if (run_ok && q == 0 && sp.kva_floor() > 0) {   // KVA approximated the start of this prompt: remember which tokens

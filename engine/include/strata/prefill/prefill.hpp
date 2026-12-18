@@ -104,6 +104,8 @@ public:
     /// `tail` (>= 0, a fused layout only): the MMQ rows, in tokens, the layout holds for a chunk below the stream floor
     /// (loan_rules.hpp: a lent layout is sized for its segment's own short last chunk, not for floor - 1); -1: floor - 1.
     bool relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err, int64_t tail = -1);
+    // On the owning device, after graph capture and before lending any expert slots.
+    uint64_t prepare_residency(int64_t chunk, execution::ExecutionBudget budget);
     int64_t chunk() const;
 #ifdef STRATA_RTX30_CUDA
     int64_t chunk_max() const;
