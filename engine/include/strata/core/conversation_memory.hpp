@@ -48,6 +48,8 @@ struct HostMemoryReading {
     uint64_t current = 0;        ///< memory.current (meminfo: MemTotal - MemAvailable), before the credit
     uint64_t credit = 0;         ///< the clean inactive file cache counted as reclaimable (0 for meminfo)
     uint64_t mem_available = 0;
+    bool own_mapped_excluded = false;   ///< true when a cgroup limit excluded this process's own unlocked RssFile
+    bool current_from_cgroup = false;   ///< true when `current` came from cgroup memory.current / usage_in_bytes
 };
 
 /// The files the sampler reads; the defaults are the real ones (tests point them at a fixture directory).
@@ -136,6 +138,41 @@ inline int64_t auto_conversation_cache_mib(std::optional<uint64_t> available, in
     if (mib > 8192) mib = 8192;
     mib -= mib % 256;
     return mib >= 1024 ? mib : 0;
+}
+
+/// Host RAM left for conversation-cache sizing after accounting for an unlocked, memory-mapped PLE table.
+/// Linux `MemAvailable` counts clean evictable file pages (such as a mapped PLE table whose `mlock` fell back
+/// under `RLIMIT_MEMLOCK=0`, or `--ple-io mmap`) as available; sizing anonymous conversation caches against the
+/// unadjusted reading can push `kswapd` to evict the PLE table back to SSD.
+///   * Direct, locked, absent, or #4518-unlocked PLE (`unlocked_ple_bytes == 0`): unchanged.
+///   * Pre-faulted unlocked PLE (`ple_faulted == true`) under a tight cgroup whose `cache_credit_for_limit()`
+///     already excluded this process's `RssFile` (`own_mapped_excluded == true`): unchanged (avoids double-subtraction).
+///   * Pre-faulted unlocked PLE under cgroup/flag with `current_from_cgroup == true` and `!own_mapped_excluded`:
+///     `current` already includes the resident pages and at most `credit` was credited back, so deduct `min(credit, unlocked_ple_bytes)`.
+///   * Otherwise (`meminfo`, flag without cgroup usage, or unfaulted `--ple-io mmap`): deduct `unlocked_ple_bytes`.
+inline uint64_t conversation_cache_room_for_unlocked_ple(const HostMemoryReading& reading,
+                                                         uint64_t unlocked_ple_bytes,
+                                                         bool ple_faulted) {
+    if (unlocked_ple_bytes == 0) return reading.available;
+    uint64_t reserve = unlocked_ple_bytes;
+    if (ple_faulted) {
+        if (reading.own_mapped_excluded) return reading.available;
+        if (reading.current_from_cgroup) reserve = reading.credit < unlocked_ple_bytes ? reading.credit : unlocked_ple_bytes;
+    }
+    return reading.available > reserve ? reading.available - reserve : 0;
+}
+
+/// True when an explicit `--conversation-cache-mib` budget exceeds the host RAM left after reserving an unlocked
+/// mapped PLE table (`explicit_mib + unaccounted_unlocked_ple > reading.available`).  Used only to emit a startup
+/// warning without altering the operator's explicit cache budget.
+inline bool explicit_conversation_cache_crowds_unlocked_ple(std::optional<HostMemoryReading> reading,
+                                                            int64_t explicit_mib,
+                                                            uint64_t unlocked_ple_bytes,
+                                                            bool ple_faulted) {
+    if (!reading || explicit_mib <= 0 || unlocked_ple_bytes == 0) return false;
+    const uint64_t room_after_ple = conversation_cache_room_for_unlocked_ple(*reading, unlocked_ple_bytes, ple_faulted);
+    if ((uint64_t) explicit_mib > (UINT64_MAX >> 20)) return true;
+    return ((uint64_t) explicit_mib << 20) > room_after_ple;
 }
 
 std::optional<uint64_t> conversation_mem_available(std::istream& meminfo);

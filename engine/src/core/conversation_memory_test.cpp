@@ -2,12 +2,17 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <optional>
 #include <sstream>
+#include <string>
 #include <vector>
 
 #if defined(_WIN32)
+#include <process.h>
+#define getpid _getpid
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -15,6 +20,8 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#else
+#include <unistd.h>
 #endif
 
 using namespace strata::core;
@@ -159,6 +166,116 @@ int main() {
     check(auto_conversation_cache_mib(GiB(40), 2560) == 8192, "capped at 8 GiB");
     check(auto_conversation_cache_mib(GiB(1000), 0) == 8192, "a big server: still the cap");
     check(auto_conversation_cache_mib(GiB(40), 1000000) == 0, "a floor above the RAM: off, no underflow");
+    // Unlocked mapped PLE table accounting in automatic conversation cache sizing + explicit warning boundary
+    {
+        namespace fs = std::filesystem;
+        const uint64_t ple = GiB(38);
+        HostMemoryReading meminfo_r{};
+        meminfo_r.available = GiB(46);
+        meminfo_r.source = MemorySource::meminfo;
+        meminfo_r.mem_available = GiB(46);
+        // Locked / direct / absent PLE (unlocked_ple_bytes == 0): 0 change
+        check(conversation_cache_room_for_unlocked_ple(meminfo_r, 0, true) == GiB(46),
+              "locked or direct PLE leaves available RAM unchanged");
+        check(auto_conversation_cache_mib(conversation_cache_room_for_unlocked_ple(meminfo_r, 0, true), 2560) == 8192,
+              "locked or direct PLE keeps existing 8192 MiB auto cap");
+        // Unlocked faulted PLE (--ple-io ram with RLIMIT_MEMLOCK=0) under MemAvailable: deducts 38 GiB -> 8 GiB -> 2048 MiB cache
+        const uint64_t adj_mem = conversation_cache_room_for_unlocked_ple(meminfo_r, ple, /*ple_faulted=*/true);
+        check(adj_mem == GiB(8), "unlocked faulted PLE under meminfo reserves table bytes");
+        check(auto_conversation_cache_mib(adj_mem, 2560) == 2048,
+              "46 GiB MemAvailable - 38 GiB unlocked PLE -> 8 GiB -> 2048 MiB cache instead of 8192 MiB");
+        // Underflow clamp when unlocked PLE >= available
+        HostMemoryReading tight_r = meminfo_r;
+        tight_r.available = GiB(30);
+        check(conversation_cache_room_for_unlocked_ple(tight_r, ple, true) == 0,
+              "unlocked PLE exceeding available clamps cleanly to 0");
+        check(auto_conversation_cache_mib(conversation_cache_room_for_unlocked_ple(tight_r, ple, true), 2560) == 0,
+              "clamped room disables automatic cache cleanly");
+        // Unlocked unfaulted PLE (--ple-io mmap) under both meminfo and tight cgroup: deducts table bytes
+        check(conversation_cache_room_for_unlocked_ple(meminfo_r, ple, /*ple_faulted=*/false) == GiB(8),
+              "unlocked mmap PLE under meminfo reserves table bytes");
+        HostMemoryReading cg_excl{};
+        cg_excl.available = GiB(60);
+        cg_excl.source = MemorySource::cgroup;
+        cg_excl.own_mapped_excluded = true;
+        cg_excl.current_from_cgroup = true;
+        check(conversation_cache_room_for_unlocked_ple(cg_excl, ple, /*ple_faulted=*/true) == GiB(60),
+              "faulted unlocked PLE under tight cgroup (own_mapped_excluded) is NOT double-subtracted");
+        check(conversation_cache_room_for_unlocked_ple(cg_excl, ple, /*ple_faulted=*/false) == GiB(22),
+              "unfaulted mmap PLE under tight cgroup IS reserved because pages are not yet in memory.current");
+        // Cgroup/flag where current includes faulted pages without own_mapped exclusion: deducts min(credit, table)
+        HostMemoryReading cg_inact{};
+        cg_inact.available = GiB(60);
+        cg_inact.source = MemorySource::cgroup;
+        cg_inact.credit = GiB(10);
+        cg_inact.own_mapped_excluded = false;
+        cg_inact.current_from_cgroup = true;
+        check(conversation_cache_room_for_unlocked_ple(cg_inact, ple, /*ple_faulted=*/true) == GiB(50),
+              "cgroup without own_mapped exclusion reserves at most credited reclaimable bytes");
+        cg_inact.credit = GiB(50);
+        check(conversation_cache_room_for_unlocked_ple(cg_inact, ple, /*ple_faulted=*/true) == GiB(22),
+              "cgroup credit larger than table caps reservation at table_bytes");
+        // End-to-end sample_host_memory() fixture test: tight cgroup v2 sets own_mapped_excluded=true, flag clears it
+        {
+            const fs::path fdir = fs::temp_directory_path() /
+                ("strata_conv_mem_ple_" + std::to_string((long) ::getpid()));
+            std::error_code ec;
+            fs::remove_all(fdir, ec);
+            fs::create_directories(fdir / "cgroup", ec);
+            std::ofstream(fdir / "meminfo", std::ios::binary)
+                << "MemTotal:       268435456 kB\nMemAvailable:   200000000 kB\n";
+            std::ofstream(fdir / "self_cgroup", std::ios::binary) << "0::/\n";
+            std::ofstream(fdir / "cgroup/memory.max", std::ios::binary) << std::to_string(GiB(100)) << "\n";
+            std::ofstream(fdir / "cgroup/memory.current", std::ios::binary) << std::to_string(GiB(52)) << "\n";
+            std::ofstream(fdir / "cgroup/memory.stat", std::ios::binary)
+                << "inactive_file " << std::to_string(GiB(12)) << "\nactive_file " << std::to_string(GiB(38)) << "\n";
+            std::ofstream(fdir / "status", std::ios::binary)
+                << "Name:\tstrata\nRssFile:\t" << std::to_string(38ULL * 1024 * 1024) << " kB\n";
+            MemoryProbePaths paths{};
+            paths.meminfo = (fdir / "meminfo").string();
+            paths.self_cgroup = (fdir / "self_cgroup").string();
+            paths.cgroup_root = (fdir / "cgroup").string();
+            paths.self_status = (fdir / "status").string();
+            paths.zfs_arcstats = (fdir / "no_arc").string();
+            set_locked_own_file_bytes(0);
+            const auto cg_r = sample_host_memory(paths, 0);
+            check(cg_r.has_value() && cg_r->source == MemorySource::cgroup && cg_r->available == GiB(60) &&
+                  cg_r->own_mapped_excluded && cg_r->current_from_cgroup,
+                  "fixture tight cgroup v2 marks own_mapped_excluded=true and excludes 38 GiB RssFile");
+            check(conversation_cache_room_for_unlocked_ple(*cg_r, ple, true) == GiB(60),
+                  "fixture cgroup v2 does not double-subtract faulted unlocked PLE");
+            // Tighter --memory-limit-mib flag overrides cgroup and clears own_mapped_excluded
+            const auto flag_r = sample_host_memory(paths, GiB(80));
+            check(flag_r.has_value() && flag_r->source == MemorySource::flag && !flag_r->own_mapped_excluded &&
+                  flag_r->current_from_cgroup && flag_r->credit == GiB(12),
+                  "tighter flag clears own_mapped_excluded and keeps current_from_cgroup=true");
+            check(conversation_cache_room_for_unlocked_ple(*flag_r, ple, true) == flag_r->available - GiB(12),
+                  "flag with cgroup root_current reserves only credited inactive_file bytes");
+            fs::remove_all(fdir, ec);
+        }
+        // Explicit --conversation-cache-mib warning boundary (never alters explicit budget)
+        HostMemoryReading g4_r{};
+        g4_r.available = GiB(110);
+        g4_r.source = MemorySource::meminfo;
+        check(!explicit_conversation_cache_crowds_unlocked_ple(std::nullopt, 81920, ple, true),
+              "unknown telemetry does not warn");
+        check(!explicit_conversation_cache_crowds_unlocked_ple(g4_r, 0, ple, true),
+              "explicit 0 (cache off) does not warn");
+        check(!explicit_conversation_cache_crowds_unlocked_ple(g4_r, 81920, 0, true),
+              "locked or direct PLE does not warn on explicit budget");
+        check(!explicit_conversation_cache_crowds_unlocked_ple(g4_r, 72 * 1024, ple, true),
+              "explicit budget equal to available - unlocked_ple (72 GiB) does not warn");
+        check(explicit_conversation_cache_crowds_unlocked_ple(g4_r, 72 * 1024 + 1, ple, true),
+              "explicit budget 1 MiB above available - unlocked_ple warns");
+        check(explicit_conversation_cache_crowds_unlocked_ple(g4_r, 80 * 1024, ple, true),
+              "80 GiB explicit cache + 38 GiB unlocked PLE > 110 GiB available warns");
+        check(!explicit_conversation_cache_crowds_unlocked_ple(cg_excl, 60 * 1024, ple, true),
+              "tight cgroup already excluding RssFile does not falsely warn at 60 GiB");
+        check(explicit_conversation_cache_crowds_unlocked_ple(cg_excl, 60 * 1024 + 1, ple, true),
+              "tight cgroup warns cleanly when explicit budget exceeds remaining room");
+        check(explicit_conversation_cache_crowds_unlocked_ple(g4_r, std::numeric_limits<int64_t>::max(), ple, true),
+              "huge explicit MiB value warns without shifting overflow");
+    }
     // Test the real provider without assuming any particular amount of free RAM.
     const auto available = available_host_bytes();
     check(!available || conversation_memory_admit(available, 0, 0), "provider returns bytes or unknown");
