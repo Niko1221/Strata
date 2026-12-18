@@ -1,0 +1,412 @@
+"""NemoChonk-Nano-95B-A7B's text spelling (Mistral Tekken v15), translated for serve's OutputParser.
+
+What the model writes (the ids are the model's own tekken.json: [THINK] 34, [/THINK] 35, [TOOL_CALLS] 9, [ARGS] 32; they are control tokens, so they decode to their text):
+
+    [THINK]reasoning[/THINK]answer text</s>
+    [THINK]reasoning[/THINK][TOOL_CALLS]NAME[ARGS]{"k": "v"}</s>
+    [TOOL_CALLS]NAME[ARGS]{...}[TOOL_CALLS]NAME2[ARGS]{...}</s>          (parallel calls: the tag again for each one)
+
+and, as the integration pack's guide also documents (accepted, never written by the template): `[TOOL_CALLS][{"name": NAME, "arguments": {...}}, ...]`.
+
+`NemochonkDialect.feed_channels()` turns the stream into typed chunks, `("reasoning", text)` and `("content", text)`; a whole tool call is a content chunk in the form OutputParser reads,
+`<tool_call>\\n<function=NAME>\\n<arguments>{raw JSON}</arguments>\\n</function>\\n</tool_call>`: the arguments are the model's own JSON object, so every value keeps its type (a string "42" stays
+a string, nested objects stay objects); parse_tool_call reads that form in recovery mode, which the NemochonkOutputParser always turns on.  The chunks of one call are held until its JSON object is
+whole (a half-written call is never run).
+
+What it does NOT do (each is a bug of the community engine's dialect, PR #10138, found in its review):
+  * there is no `[CALLS]` tag (the token does not exist);
+  * a literal `<think>` in prose or in an argument is plain text: this module never writes or strips `<think>` (the reasoning is a channel of its own);
+  * inside `[THINK]...[/THINK]` a `[TOOL_CALLS]` is reasoning text: it never opens a call and never swallows the `[/THINK]` after it;
+  * a malformed or empty `[ARGS]` ends in a call with no arguments (empty) or in the text as written (anything that is not a JSON object): the stream goes on, it never waits until the end;
+  * the end of the reply (`final=True`) flushes everything held, and the parser always gets that call too (OutputParser.finish() calls feed("")): see frontend.NemochonkOutputParser.
+"""
+from __future__ import annotations
+
+import json
+import re
+
+_ARRAY_OPEN = re.compile(r"\[\s*\{")
+_ARRAY_WAIT = re.compile(r"\[\s+")
+THINK, THINK_END = "[THINK]", "[/THINK]"
+CALLS, ARGS = "[TOOL_CALLS]", "[ARGS]"
+#: the control tokens a quoted message must not be able to write (serve encodes everything else of the template's own as plain): the ids and texts are strata_control/nemochonk_family.py's
+MAX_NAME_CHARS = 256
+MAX_ARGS_CHARS = 4 * 1024 * 1024
+MAX_GAP_CHARS = 64          # whitespace after [ARGS] / [TOOL_CALLS] before anything else
+WRAP_UP = "\n\nI have thought about this long enough; time to give my answer.[/THINK]"
+WRAP_UP_SHORT = THINK_END
+
+_NAME_STOPS = (ARGS, CALLS, THINK, THINK_END)
+
+
+def _partial_at(buf: str, tags) -> int:
+    """Where the tail of `buf` starts a proper prefix of one of `tags` (so it must wait for more text); -1 when it does not."""
+    start = max(0, len(buf) - max(len(t) for t in tags) + 1)
+    j = buf.find("[", start)
+    while j >= 0:
+        tail = buf[j:]
+        if any(t.startswith(tail) and t != tail for t in tags):
+            return j
+        j = buf.find("[", j + 1)
+    return -1
+
+
+def _earliest(buf: str, tags):
+    best, which = -1, None
+    for t in tags:
+        i = buf.find(t)
+        if i >= 0 and (best < 0 or i < best):
+            best, which = i, t
+    return best, which
+
+
+def _scan_balanced(s: str, open_ch: str, close_ch: str) -> int:
+    """`s` starts (after whitespace) with `open_ch`: the index just past its matching `close_ch` (strings and escapes respected), -1 while it is not closed yet, -2 when `s` does not start with it."""
+    i = 0
+    while i < len(s) and s[i].isspace():
+        i += 1
+    if i >= len(s):
+        return -1
+    if s[i] != open_ch:
+        return -2
+    depth, in_str, esc = 0, False, False
+    for k in range(i, len(s)):
+        c = s[k]
+        if in_str:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                in_str = False
+        elif c == '"':
+            in_str = True
+        elif c in "{[":
+            depth += 1
+        elif c in "}]":
+            depth -= 1
+            if depth == 0:
+                return k + 1 if c == close_ch else -2
+    return -1
+
+
+def call_text(name: str, args_json: str) -> str:
+    """One whole call in the form OutputParser reads (the arguments as the model's own JSON object)."""
+    return f"<tool_call>\n<function={name.strip()}>\n<arguments>{args_json}</arguments>\n</function>\n</tool_call>"
+
+
+class NemochonkDialect:
+    """Stateful: one per reply."""
+
+    def __init__(self, *, max_args_chars: int = MAX_ARGS_CHARS):
+        self.state = "text"          # text | think | name | args | array
+        self.buf = ""
+        self.name = ""
+        self.calls = 0
+        self.max_args_chars = max_args_chars
+        self._call_text = ""         # what the open call has consumed so far, as written (returned as text when it turns out to be no call)
+
+    # ------------------------------------------------------------------ the stream
+    @property
+    def in_think(self) -> bool:
+        return self.state == "think"
+
+    def feed_channels(self, text: str = "", final: bool = False, reason=None) -> list[tuple[str, str]]:
+        self.buf += text
+        out: list[tuple[str, str]] = []
+        while True:
+            if not self._step(out, final):
+                break
+        if final:
+            self._flush(out)
+        return [(k, t) for k, t in out if t]
+
+    def feed(self, text: str = "", final: bool = False) -> str:
+        """The stream as one text for tests and the Monitor: reasoning between <think>..</think> (a view only; serve uses feed_channels)."""
+        parts, open_ = [], False
+        for kind, chunk in self.feed_channels(text, final=final):
+            if kind == "reasoning" and not open_:
+                parts.append("<think>")
+                open_ = True
+            elif kind != "reasoning" and open_:
+                parts.append("</think>")
+                open_ = False
+            parts.append(chunk)
+        if open_ and not self.in_think:
+            parts.append("</think>")
+        return "".join(parts)
+
+    def _hold_or_pass(self, tags, kind: str, out: list, final: bool) -> bool:
+        """No tag in the buffer: pass the text on, except a partial tag at its end; True when something moved (never loops)."""
+        hold = -1 if final else _partial_at(self.buf, tags)
+        end = len(self.buf) if hold < 0 else hold
+        if end:
+            out.append((kind, self.buf[:end]))
+            self.buf = self.buf[end:]
+        return False
+
+    def _step(self, out: list, final: bool) -> bool:
+        s = self.state
+        if s == "text":
+            i, tag = _earliest(self.buf, (THINK, CALLS))
+            if tag is None:
+                stray = self.buf.find(THINK_END)
+                if stray >= 0:                                       # a stray [/THINK] outside a thinking block: dropped
+                    if stray:
+                        out.append(("content", self.buf[:stray]))
+                    self.buf = self.buf[stray + len(THINK_END):]
+                    return True
+                return self._hold_or_pass((THINK, CALLS, THINK_END), "content", out, final)
+            stray = self.buf.find(THINK_END)
+            if 0 <= stray < i:
+                out.append(("content", self.buf[:stray]))
+                self.buf = self.buf[stray + len(THINK_END):]
+                return True
+            if i:
+                out.append(("content", self.buf[:i]))
+            self.buf = self.buf[i + len(tag):]
+            if tag == THINK:
+                self.state = "think"
+            else:
+                self.state, self.name, self._call_text = "name", "", CALLS
+            return True
+        if s == "think":
+            i = self.buf.find(THINK_END)
+            if i < 0:
+                return self._hold_or_pass((THINK_END,), "reasoning", out, final)
+            if i:
+                out.append(("reasoning", self.buf[:i]))
+            self.buf = self.buf[i + len(THINK_END):]
+            self.state = "text"
+            return True
+        if s == "name":
+            return self._step_name(out, final)
+        if s == "args":
+            return self._step_args(out, final)
+        if s == "array":
+            return self._step_array(out, final)
+        return False
+
+    # ------------------------------------------------------------------ a call
+    def _abort(self, out: list) -> None:
+        """What the call consumed so far was no call: it is text as it was written."""
+        if self._call_text:
+            out.append(("content", self._call_text))
+        self._call_text, self.name, self.state = "", "", "text"
+
+    def _step_name(self, out: list, final: bool) -> bool:
+        stripped = self.buf.lstrip()
+        if not self.name and stripped.startswith("["):                # the array form: [TOOL_CALLS][{"name": ..., "arguments": ...}]
+            if _ARRAY_OPEN.match(stripped):
+                self.state = "array"
+                return True
+            if (stripped == "[" or _ARRAY_WAIT.fullmatch(stripped)) and not final:
+                return False                                           # could still become either: wait for the next character
+        i, tag = _earliest(self.buf, _NAME_STOPS)
+        if tag is None:
+            if len(self.name) + len(self.buf) > MAX_NAME_CHARS:      # no name: text
+                self._call_text += self.buf
+                self.buf = ""
+                self._abort(out)
+                return False
+            if final:
+                self._call_text += self.buf
+                self.name += self.buf
+                self.buf = ""
+                self._abort(out)
+                return False
+            hold = _partial_at(self.buf, _NAME_STOPS)
+            end = len(self.buf) if hold < 0 else hold
+            self.name += self.buf[:end]
+            self._call_text += self.buf[:end]
+            self.buf = self.buf[end:]
+            return False
+        self.name += self.buf[:i]
+        self._call_text += self.buf[:i]
+        self.buf = self.buf[i + len(tag):]
+        if tag == ARGS:
+            if not self.name.strip() or len(self.name) > MAX_NAME_CHARS or any(c in self.name for c in "<>\n"):
+                self._call_text += tag
+                self._abort(out)
+                return True
+            self._call_text += tag
+            self.state = "args"
+            return True
+        # another structural tag before [ARGS]: the call never got its arguments, so it is not run; the text stays as it was written, the tag is read again
+        self.buf = tag + self.buf
+        self._abort(out)
+        return True
+
+    def _step_args(self, out: list, final: bool) -> bool:
+        end = _scan_balanced(self.buf, "{", "}")
+        if end == -2:                                                # not a JSON object
+            stripped = self.buf.lstrip()
+            nxt, tag = _earliest(stripped, (CALLS, THINK, THINK_END))
+            if not final and nxt < 0 and any(t.startswith(stripped) for t in (CALLS, THINK, THINK_END)):
+                return False                                         # half of the next tag: wait for the rest
+            if not stripped or nxt == 0:                           # [ARGS] followed by nothing or by the next tag: a call with no arguments
+                if not stripped and not final and len(self.buf) <= MAX_GAP_CHARS:
+                    return False
+                self.buf = stripped
+                self._emit(out, "{}")
+                return True
+            self._call_text += self.buf[:len(self.buf) - len(stripped)]
+            self.buf = stripped
+            self._abort(out)                                         # non-JSON after [ARGS]: it is text; whatever follows goes on as text too
+            return True
+        if end == -1:
+            if not self.buf.strip():
+                if final or len(self.buf) > MAX_GAP_CHARS:
+                    self.buf = ""
+                    self._emit(out, "{}")
+                    return True
+                return False
+            if len(self.buf) > self.max_args_chars:                  # a JSON object that never closes: not a call
+                self._call_text += self.buf
+                self.buf = ""
+                self._abort(out)
+                return False
+            if final:                                                # the reply ended inside the arguments: text, never run
+                self._call_text += self.buf
+                self.buf = ""
+                self._abort(out)
+            return False
+        raw, self.buf = self.buf[:end].strip(), self.buf[end:]
+        try:
+            ok = isinstance(json.loads(raw), dict)
+        except ValueError:
+            ok = False
+        if not ok:
+            self._call_text += raw
+            self._abort(out)
+            return True
+        self._emit(out, raw)
+        return True
+
+    def _emit(self, out: list, args_json: str) -> None:
+        out.append(("content", call_text(self.name, args_json)))
+        self.calls += 1
+        self.state, self.name, self._call_text = "text", "", ""
+
+    def _step_array(self, out: list, final: bool) -> bool:
+        end = _scan_balanced(self.buf, "[", "]")
+        if end == -2 or (end == -1 and final):
+            self._call_text += self.buf
+            self.buf = ""
+            self._abort(out)
+            return False
+        if end == -1:
+            if len(self.buf) > self.max_args_chars:
+                self._call_text += self.buf
+                self.buf = ""
+                self._abort(out)
+            return False
+        raw, self.buf = self.buf[:end].strip(), self.buf[end:]
+        try:
+            items = json.loads(raw)
+        except ValueError:
+            items = None
+        if not isinstance(items, list) or not items or not all(isinstance(x, dict) and isinstance(x.get("name"), str) and isinstance(x.get("arguments", {}), (dict, str)) for x in items):
+            self._call_text += raw
+            self._abort(out)
+            return True
+        for x in items:
+            args = x.get("arguments", {})
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except ValueError:
+                    args = None
+                if not isinstance(args, dict):
+                    out.append(("content", ""))
+                    continue
+            out.append(("content", call_text(x["name"], json.dumps(args, ensure_ascii=False))))
+            self.calls += 1
+        self.state, self.name, self._call_text = "text", "", ""
+        return True
+
+    def _flush(self, out: list) -> None:
+        """The reply ended: what is held goes out as what it is.  An open call has been settled by _step with final=True; text and thinking pass."""
+        if self.buf:
+            kind = "reasoning" if self.state == "think" else "content"
+            out.append((kind, self.buf))
+            self.buf = ""
+        self.state = "text" if self.state != "think" else "think"
+
+
+def translate(text: str) -> str:
+    """The whole text at once (tests, the Monitor's views)."""
+    return NemochonkDialect().feed(text, final=True)
+
+
+def force_text(force):
+    """forced_call's opening of the call the reply must make (Qwen's spelling) in Nemochonk's: `<tool_call>\\n<function=NAME>\\n` -> `[TOOL_CALLS]NAME[ARGS]`."""
+    if not isinstance(force, str):
+        return force
+    import re
+    m = re.fullmatch(r"<tool_call>\n(?:<function=([^>\n]+)>\n)?", force)
+    if not m:
+        return force
+    return CALLS + ((m.group(1) + ARGS) if m.group(1) else "")
+
+
+# ---- reasoning effort and the template's variables ----
+
+_OFF = frozenset({"none", "off", "no_think", "disabled", "false", "0", "no"})
+_DEFAULT = "high"
+
+
+def set_default(word) -> None:
+    """The run config's reasoning default: low / high / max / none (anything unknown is high)."""
+    global _DEFAULT
+    from strata_control import nemochonk_family as fam
+    w = str(word if word is not None else fam.DEFAULT_REASONING).strip().lower()
+    _DEFAULT = w if w in _OFF or w in fam.REASONING_ALIASES else fam.DEFAULT_REASONING
+
+
+def default_effort() -> str:
+    return _DEFAULT
+
+
+def effort_of(kwargs: dict | None) -> str | None:
+    """The level a render with these kwargs asks for: "low" / "high" / "max", or None for none (no [MODEL_SETTINGS] block).  `enable_thinking: false` is none; `reasoning_effort` / `thinking_mode`
+    name a level; else the config's default."""
+    from strata_control import nemochonk_family as fam
+    kwargs = kwargs or {}
+    en = kwargs.get("enable_thinking")
+    if en is False or (en is not None and not isinstance(en, bool) and str(en).strip().lower() in _OFF):
+        return None
+    for key in ("reasoning_effort", "thinking_mode"):
+        value = kwargs.get(key)
+        if value is None or value == "":
+            continue
+        return fam.reasoning_level(value)
+    return fam.reasoning_level(_DEFAULT)
+
+
+#: reasoning "none": the template leaves the [MODEL_SETTINGS] block out (tekken.json: `accepts_none`), and this prefill closes an empty thinking block right after the last turn, so the reply starts on
+#: the answer or the call (the integration pack's guide, 04 section 2.2).  NOT yet checked against the real model: the first real chat decides (set False for the template alone).
+NONE_PREFILL = True
+
+
+def finish_prompt(text: str, messages, kwargs: dict, add_generation_prompt: bool = True) -> str:
+    """The rendered prompt, plus the empty thinking block when the reasoning is none and the reply is next (the last message is not an assistant's)."""
+    if (NONE_PREFILL and add_generation_prompt and kwargs.get("reasoning_effort") is None
+            and messages and isinstance(messages[-1], dict) and messages[-1].get("role") != "assistant"):
+        return text + THINK + THINK_END
+    return text
+
+
+def wants_thinking(kwargs: dict | None) -> bool:
+    return effort_of(kwargs) is not None
+
+
+def template_kwargs(kwargs: dict | None) -> dict:
+    """The variables the pack's template reads, from the ones the frontends build: `reasoning_effort` (low / high / max; None leaves the block out) and the two control texts (the template writes
+    `bos_token` and `eos_token`, serve does not define them).  The words the template does not read are dropped."""
+    out = dict(kwargs or {})
+    out["reasoning_effort"] = effort_of(out)
+    out.pop("enable_thinking", None)
+    out.pop("thinking_mode", None)
+    out["bos_token"], out["eos_token"] = "<s>", "</s>"
+    return out
