@@ -106,3 +106,10 @@ target_link_libraries(ncx PRIVATE nemochonk_core ncx_zstd)
 if(WIN32)
   target_link_libraries(ncx PRIVATE ws2_32)
 endif()
+
+set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/nc_lbench.cu PROPERTIES LANGUAGE HIP)
+add_executable(nc_lbench ${CMAKE_CURRENT_SOURCE_DIR}/nc_lbench.cu)
+target_link_libraries(nc_lbench PRIVATE nemochonk_core)
+
+add_executable(nc_vmm_probe ${CMAKE_CURRENT_SOURCE_DIR}/nc_vmm_probe.cpp)
+target_link_libraries(nc_vmm_probe PRIVATE nemochonk_core)

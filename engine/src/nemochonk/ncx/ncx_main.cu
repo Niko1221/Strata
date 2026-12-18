@@ -13,6 +13,7 @@
 #include "nc_kernels.cuh"
 #include "ncx_kernels.hpp"
 #include "ncx_pack.hpp"
+#include "ncx_elastic_hip.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -157,6 +158,10 @@ struct Engine {
     bf16* d_lm_scratch = nullptr;   // lm_head dequant scratch (only when more than 8 logit rows are asked)
     ncx::ExpDesc* d_tab = nullptr;  // [512] per-group table in POOL mode
     int* d_pairs = nullptr;         // pair list scratch
+    static constexpr int NRING = 8;  // pinned host staging for the per-group table / pair list (pageable async copies are synchronous on HIP)
+    ncx::ExpDesc* h_tab_ring[NRING] = {};
+    int* h_pairs_ring[NRING] = {};
+    int ring_i = 0;
     int32_t* h_ids = nullptr;       // pinned [Tmax*10]
     size_t planned_bytes = 0, used_scratch = 0;
     double plan_total_gib = 0;
@@ -211,6 +216,7 @@ struct Engine {
     size_t pn = 0;
     std::vector<std::pair<std::string, double>> pacc;
     bool err_trace = std::getenv("NCX_ERR_TRACE") != nullptr;
+    double hp_sync = 0, hp_logic = 0;  // host seconds in the per-layer pool sync (GPU work + D2H wait) and in the pool bookkeeping/copy issue (NCX_PROF)
     void pmark(const char* tag) {
         if (err_trace) {
             // NCX_ERR_TRACE=1: name the first phase after which the runtime reports an error (launch configuration errors are sticky)
@@ -241,6 +247,8 @@ struct Engine {
         for (auto& a : pacc) tot += a.second;
         for (auto& a : pacc) std::fprintf(stderr, "[prof] %-14s %8.3f ms/token (%4.1f%%)\n", a.first.c_str(), a.second / ntok, 100.0 * a.second / tot);
         std::fprintf(stderr, "[prof] total GPU-timed %.3f ms/token\n", tot / ntok);
+        std::fprintf(stderr, "[prof] host: pool sync wait %.3f ms/token, pool bookkeeping + copy issue %.3f ms/token\n", 1e3 * hp_sync / ntok, 1e3 * hp_logic / ntok);
+        hp_sync = hp_logic = 0;
     }
 
     template <typename T>
@@ -253,6 +261,66 @@ struct Engine {
         }
         if (acct) *acct += n * sizeof(T);
         return (T*)p;
+    }
+
+    // KV buffers: plain device memory, or (HIP, VMM available, NCX_ELASTIC_KV=1) a reserved address range whose physical memory follows the context
+#if defined(STRATA_USE_HIP)
+    std::vector<ncx::ElasticBuf> ekv;
+    std::vector<size_t> ekv_bpt;  // bytes per token of each elastic buffer
+    bool elastic_kv = false;
+    size_t kv_logged = 0;
+#endif
+    bf16* kv_alloc(size_t n, int per_token_elems, size_t* acct) {
+#if defined(STRATA_USE_HIP)
+        if (elastic_kv) {
+            ncx::ElasticBuf b;
+            if (b.reserve(0, n * sizeof(bf16))) {
+                *acct += n * sizeof(bf16);
+                ekv_bpt.push_back((size_t)per_token_elems * sizeof(bf16));
+                ekv.push_back(b);
+                return reinterpret_cast<bf16*>(b.base());
+            }
+            std::fprintf(stderr, "[ncx] elastic KV reserve failed, falling back to plain allocations\n");
+            elastic_kv = false;
+        }
+#endif
+        (void)per_token_elems;
+        return dalloc<bf16>(n, acct);
+    }
+    void kv_ensure(int upto) {
+#if defined(STRATA_USE_HIP)
+        if (!elastic_kv) return;
+        // the attention / indexer kernels read whole tiles past the last valid position (masked): map a margin of rows, never past the reserved range
+        const int upto_m = std::min(max_ctx, ((upto + 255) / 256) * 256 + 512);
+        for (size_t i = 0; i < ekv.size(); ++i) {
+            if (!ekv[i].ensure(std::min((size_t)upto_m * ekv_bpt[i], ekv[i].reserved_bytes()))) { std::fprintf(stderr, "elastic KV: cannot map memory for %d tokens
+", upto_m); std::exit(2); }
+        }
+        size_t tot = 0;
+        for (auto& b : ekv) tot += b.mapped_bytes();
+        if (tot >= kv_logged + (256u << 20)) {
+            kv_logged = tot;
+            size_t fb = 0, tb = 0;
+            cudaMemGetInfo(&fb, &tb);
+            std::fprintf(stderr, "[kv] ctx %d: KV mapped %.3f GiB, GPU used %.2f GiB\n", upto, tot / 1073741824.0, (tb - fb) / 1073741824.0);
+        }
+#else
+        (void)upto;
+#endif
+    }
+    void kv_trim() {
+#if defined(STRATA_USE_HIP)
+        if (!elastic_kv) return;
+        size_t tot = 0;
+        for (auto& b : ekv) tot += b.mapped_bytes();
+        for (auto& b : ekv) b.trim(0);
+        if (tot) {
+            size_t fb = 0, tb = 0;
+            cudaMemGetInfo(&fb, &tb);
+            std::fprintf(stderr, "[kv] reset: KV unmapped %.3f GiB, GPU used %.2f GiB\n", tot / 1073741824.0, (tb - fb) / 1073741824.0);
+        }
+        kv_logged = 0;
+#endif
     }
 
     const ncx::Tensor* tensor(const std::string& n) {
@@ -505,7 +573,22 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         if (!pack.read_sec1(err)) { std::fprintf(stderr, "%s\n", err.c_str()); return false; }
         std::fprintf(stderr, "[ncx] Section 1 (%.2f GiB) read sequentially in %.1fs\n", pack.sec_len[1] / 1073741824.0, now_s() - ts);
     }
+#if defined(STRATA_USE_HIP)
+    // The pool path synchronizes the stream once per MoE layer (router ids to the host): spin-wait instead of the default blocking wait
+    // (the wake-up latency of a blocking wait is paid 28 times per decoded token). NCX_SPIN=0 keeps the default.
+    {
+        const char* sp = std::getenv("NCX_SPIN");
+        if (sp == nullptr || sp[0] != '0') (void)hipSetDeviceFlags(hipDeviceScheduleSpin);
+    }
+#endif
     CK(cudaSetDevice(0));
+#if defined(STRATA_USE_HIP)
+    {
+        const char* ek = std::getenv("NCX_ELASTIC_KV");
+        elastic_kv = (ek != nullptr && ek[0] == '1') && ncx::ElasticBuf::supported(0);  // opt-in until the results match the plain allocation
+        std::fprintf(stderr, "[ncx] KV cache: %s\n", elastic_kv ? "elastic (hipMemAddressReserve + 2 MiB chunks mapped as the context grows)" : "plain allocation");
+    }
+#endif
     {
         size_t fb0 = 0, tb0 = 0;
         cudaMemGetInfo(&fb0, &tb0);
@@ -581,9 +664,9 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                 d.kn_w = up_bf16(p + "attention.indexer.k_norm.weight", 1, IDX_HD);
                 d.kn_b = up_bf16(p + "attention.indexer.k_norm.bias", 1, IDX_HD);
                 d.idx_wp = up_bf16(p + "attention.indexer.weights_proj.weight", IDX_HEADS, H);
-                d.kc = dalloc<bf16>((size_t)max_ctx * ATT_HD, &bytes_state);
-                d.vc = dalloc<bf16>((size_t)max_ctx * ATT_HD, &bytes_state);
-                d.ikc = dalloc<bf16>((size_t)max_ctx * IDX_HD, &bytes_state);
+                d.kc = kv_alloc((size_t)max_ctx * ATT_HD, ATT_HD, &bytes_state);
+                d.vc = kv_alloc((size_t)max_ctx * ATT_HD, ATT_HD, &bytes_state);
+                d.ikc = kv_alloc((size_t)max_ctx * IDX_HD, IDX_HD, &bytes_state);
             }
         }
         if (tensor(p + "ffn_norm.weight")) {
@@ -680,6 +763,10 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     if (Tmax > 8) d_wscratch = dalloc<bf16>(wscratch_elems);
     d_tab = dalloc<ncx::ExpDesc>(NEXP);
     d_pairs = dalloc<int>((size_t)Tmax * TOPK);
+    for (int i = 0; i < NRING; ++i) {
+        CK(cudaMallocHost(&h_tab_ring[i], NEXP * sizeof(ncx::ExpDesc)));
+        CK(cudaMallocHost(&h_pairs_ring[i], (size_t)Tmax * TOPK * 4));
+    }
     CK(cudaMallocHost(&h_ids, (size_t)Tmax * TOPK * 4));
     used_scratch = 0;
     {
@@ -886,10 +973,13 @@ int Engine::pick_victim(const std::vector<char>& protect, bool hot_region) {
 
 // MoE routed branch in POOL mode: needs the router ids on the host
 void Engine::run_moe_pool(Layer& l, int T) {
+    const double hp_t0 = prof ? now_s() : 0.0;
     const int P = T * TOPK;
     CK(cudaMemcpyAsync(h_ids, d_topk_ids, (size_t)P * 4, cudaMemcpyDeviceToHost, st));
     ncx::launch_expert_prep(d_latent, T, xs, st);
     CK(cudaStreamSynchronize(st));
+    ring_i = 0;  // everything queued before this sync has finished reading the pinned staging ring
+    const double hp_t1 = prof ? now_s() : 0.0;
     const int base_g = l.moe_slot * NEXP;
     // pairs per expert
     std::vector<std::vector<int>> by_e(NEXP);
@@ -910,8 +1000,14 @@ void Engine::run_moe_pool(Layer& l, int T) {
             tab[(size_t)e] = d;
             for (int p : by_e[(size_t)e]) pairs.push_back(p);
         }
-        CK(cudaMemcpyAsync(d_tab, tab.data(), tab.size() * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(d_pairs, pairs.data(), pairs.size() * 4, cudaMemcpyHostToDevice, st));
+        if (ring_i == NRING) { CK(cudaStreamSynchronize(st)); ring_i = 0; }
+        ncx::ExpDesc* pt = h_tab_ring[ring_i];
+        int* pp = h_pairs_ring[ring_i];
+        ++ring_i;
+        std::memcpy(pt, tab.data(), tab.size() * sizeof(ncx::ExpDesc));
+        std::memcpy(pp, pairs.data(), pairs.size() * 4);
+        CK(cudaMemcpyAsync(d_tab, pt, tab.size() * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_pairs, pp, pairs.size() * 4, cudaMemcpyHostToDevice, st));
         ncx::launch_expert_pairs(d_tab, d_topk_ids, d_pairs, (int)pairs.size(), TOPK, CLAMP, d_e8p, xs, st);
     };
     // resident experts first: no copies
@@ -954,6 +1050,7 @@ void Engine::run_moe_pool(Layer& l, int T) {
         }
     }
     ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
+    if (prof) { const double hp_t2 = now_s(); hp_sync += hp_t1 - hp_t0; hp_logic += hp_t2 - hp_t1; }
 }
 
 void Engine::reset() {
@@ -967,6 +1064,7 @@ void Engine::reset() {
         }
     }
     CK(cudaStreamSynchronize(st));
+    kv_trim();
 }
 
 void Engine::run_gdp(Layer& l, int T) {
@@ -1031,6 +1129,7 @@ void Engine::run_dsa(Dsa& d, int p0, int T) {
 void Engine::forward(const int* ids, int T) {
     if (T > Tmax || pos + T > max_ctx) { std::fprintf(stderr, "forward: T=%d pos=%d exceeds limits\n", T, pos); std::exit(4); }
     pmark("start");
+    kv_ensure(pos + T);
     embed_rows(ids, T);
     nc_embed_to_wide_streams(d_emb, d_streams, T, H, R, st);
     int bi = 0;
@@ -1405,6 +1504,21 @@ int main(int argc, char** argv) {
             double dt = now_s() - t0;
             pf.emplace_back(sz, sz / dt);
             std::fprintf(stderr, "[bench] prefill %d tokens: %.2fs = %.1f tok/s\n", sz, dt, sz / dt);
+            if (std::getenv("NCX_BENCH_DECODE_AT") != nullptr && sz + 24 <= ctx) {
+                // decode speed at this depth: 8 warm-up tokens, then 16 timed ones, greedy from the prefilled context
+                CK(cudaMemcpy(row.data(), e.d_logits, VOCAB * 4, cudaMemcpyDeviceToHost));
+                int lastd = (int)(std::max_element(row.begin(), row.end()) - row.begin());
+                double td = 0;
+                for (int g = 0; g < 24; ++g) {
+                    if (g == 8) { CK(cudaDeviceSynchronize()); td = now_s(); }
+                    e.forward(&lastd, 1);
+                    e.logits(0, 1);
+                    lastd = e.argmax_row0();
+                }
+                CK(cudaDeviceSynchronize());
+                const double dd = now_s() - td;
+                std::fprintf(stderr, "[bench] decode@%d: 16 tokens %.3fs = %.2f tok/s\n", sz, dd, 16 / dd);
+            }
         }
         // decode: continue greedily from the first prompt
         e.reset();
@@ -1418,6 +1532,7 @@ int main(int argc, char** argv) {
         int last = (int)(std::max_element(row.begin(), row.end()) - row.begin());
         e.tier.hits = e.tier.misses = e.tier.fetch_bytes = e.tier.ssd_reads = 0;
         e.pacc.clear();
+        e.hp_sync = e.hp_logic = 0;
         double t0 = now_s();
         for (int g = 0; g < gen; ++g) {
             e.forward(&last, 1);
