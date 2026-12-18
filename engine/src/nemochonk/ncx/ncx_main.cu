@@ -12,6 +12,7 @@
 //   ncx dumptaps --model PACK --ids ... --taps DIR    streams after every block (first 24 tokens), float32
 #include "nc_kernels.cuh"
 #include "ncx_arch.hpp"
+#include "ncx_cpu_expert.hpp"
 #include "ncx_kernels.hpp"
 #include "ncx_pack.hpp"
 #include "ncx_vision.hpp"
@@ -19,11 +20,17 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <iostream>
+#include <mutex>
+#include <random>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <functional>
 #include <numeric>
 #include <sstream>
@@ -47,6 +54,12 @@ static double now_s() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+static inline float bf2f_host(uint16_t b) {
+    uint32_t u = (uint32_t)b << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
 static uint16_t f2bf(float f) {
     uint32_t b;
     std::memcpy(&b, &f, 4);
@@ -122,7 +135,8 @@ struct Tier {
     uint8_t* h_pin = nullptr;     // pinned copy of the hottest slabs
     std::vector<int64_t> pin_off; // global expert -> offset in h_pin (-1 not pinned)
     uint64_t pin_bytes = 0;
-    uint64_t hits = 0, misses = 0, fetch_bytes = 0, ssd_reads = 0, scratch_fetch = 0;
+    uint64_t hits = 0, misses = 0, fetch_bytes = 0, ssd_reads = 0, scratch_fetch = 0, cpu_expert_calls = 0;
+    std::vector<uint8_t> miss_heat;  // consecutive CPU-served misses per expert (promotion into VRAM at cpu_admit)
     static constexpr int NSTAGE = 16;  // pinned staging ring for slabs that are not in the pinned RAM tier
     uint8_t* h_stage = nullptr;
     cudaEvent_t stage_ev[NSTAGE] = {};
@@ -196,6 +210,13 @@ struct Engine {
     // ---- optional per-phase GPU timing (NCX_PROF=1): intervals between event marks attributed to the tag of the later mark
     bool use_graph = std::getenv("NCX_NO_GRAPH") == nullptr;
     bool use_fused = std::getenv("NCX_NO_FUSED") == nullptr;
+    // CPU compute of pool misses (decode): threads (-1 auto, 0 off), promotion threshold, host buffers
+    std::unique_ptr<ncx::NcxCpuExpertPool> cpool;
+    int cpu_threads = -1, cpu_admit = 3;
+    std::vector<uint16_t> h_lat;
+    std::vector<float> h_zf, h_ycpu;
+    float* d_ycpu = nullptr;
+    int* d_cpidx = nullptr;
     ncx::ArchInfo arch;
     ncx::ArchConfig acfg;
     bool arch_ready = false;
@@ -353,6 +374,11 @@ struct Engine {
     // y = W relu2(x): the activation of the shared / dense expert middle layer fused into the GEMV when possible
     void qlin_act(const QLin& w, bf16* x, int M, bf16* y) {
         if (!w.bf && M == 1 && use_fused && ncx::gemv_fused_supported(w.K)) { ncx::launch_gemv_q8f_bf16(w.q, w.sc, x, w.N, w.K, w.fwht, true, CLAMP, y, st); return; }
+        if (!w.bf && M >= 1 && M <= 8) {  // nc-fastmtp: window rows take the single-row GEMV's arithmetic (relu^2 in float, no bf16 round trip)
+            ncx::launch_xprep_act(x, M, w.K, w.fwht, CLAMP, d_xh, st);
+            ncx::launch_gemv_q8_bf16(w.q, w.sc, d_xh, M, w.N, w.K, y, st);
+            return;
+        }
         nc_clamped_relu2_inplace(x, (int64_t)M * w.K, CLAMP, st);
         qlin(w, x, M, y);
     }
@@ -452,6 +478,8 @@ struct Engine {
 
     // ---- DMTP-5 speculative drafting (ncx_dmtp.inc) ----
     bool record_hist = false;
+    std::function<void(int, int)> tap_cb;  // debug (ncx ident): called after each layer of an eager forward with (layer index, rows)
+    std::function<void(const char*, const void*, size_t)> sub_cb;  // debug (ncx ident): named intermediates of a layer, device pointer + bytes for all rows
     struct Mtp {
         bool loaded = false;
         ncx::Pack pack;
@@ -521,7 +549,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     {
         size_t fb0 = 0, tb0 = 0;
         cudaMemGetInfo(&fb0, &tb0);
-        if (!arch_ready) { ncx::detect_arch(0, arch); acfg = ncx::arch_table(arch.cls); ncx::arch_apply_env(acfg); ncx::set_expert_shapes(acfg.w1_rows_per_warp, acfg.w2_passes); ncx::arch_print(arch, acfg); arch_ready = true; }
+        if (!arch_ready) { ncx::detect_arch(0, arch); acfg = ncx::arch_table(arch.cls); ncx::arch_apply_env(acfg); ncx::set_expert_shapes(acfg.w1_rows_per_warp, acfg.w2_passes, acfg.expert_int8 ? 1 : 0); ncx::arch_print(arch, acfg); arch_ready = true; }
         Plan p = plan(tb0 / 1073741824.0, vram_cap_gib);
         plan_total_gib = p.total;
         std::fprintf(stderr, "[ncx] PLAN: context %.2f + trunk %.2f + state %.2f + scratch %.2f + experts %.2f (%s%s) = %.2f GiB of budget %.2f GiB\n", p.ctx_gib, p.trunk,
@@ -801,6 +829,21 @@ void Engine::setup_experts() {
     tier.last.assign((size_t)tier.nslots, 0);
     tier.res.assign(total_experts, -1);
     tier.pin_off.assign(total_experts, -1);
+    tier.miss_heat.assign(total_experts, 0);
+    {
+        int thr = cpu_threads;
+        if (thr < 0) thr = (std::thread::hardware_concurrency() >= 16) ? (int)std::min<unsigned>(16, std::thread::hardware_concurrency() / 2) : 0;
+        if (const char* v = std::getenv("NCX_CPU_EXPERTS")) thr = std::atoi(v);
+        if (thr > 0) {
+            cpool.reset(new ncx::NcxCpuExpertPool(thr, pack.e8p));
+            h_lat.assign((size_t)Tmax * LAT, 0);
+            h_zf.assign((size_t)Tmax * LAT, 0.f);
+            h_ycpu.assign((size_t)Tmax * TOPK * LAT, 0.f);
+            d_ycpu = dalloc<float>((size_t)Tmax * TOPK * LAT);
+            d_cpidx = dalloc<int>((size_t)Tmax * TOPK);
+            std::fprintf(stderr, "[ncx] CPU experts: %d threads (%s), misses of decode steps are computed in place from RAM; promotion after %d misses\n", thr, cpool->isa(), cpu_admit);
+        }
+    }
     // hot order = routing prior of the pack (STRP p_hit)
     std::vector<int> order(total_experts);
     std::iota(order.begin(), order.end(), 0);
@@ -897,19 +940,24 @@ int Engine::pick_victim(const std::vector<char>& protect, bool hot_region) {
 // MoE routed branch in POOL mode: needs the router ids on the host
 void Engine::run_moe_pool(Layer& l, int T) {
     const int P = T * TOPK;
+    const bool decode_like = (T <= 8);
+    const bool use_cpu = cpool && decode_like;
     CK(cudaMemcpyAsync(h_ids, d_topk_ids, (size_t)P * 4, cudaMemcpyDeviceToHost, st));
+    if (use_cpu) CK(cudaMemcpyAsync(h_lat.data(), d_latent, (size_t)T * LAT * 2, cudaMemcpyDeviceToHost, st));
     ncx::launch_expert_prep(d_latent, T, xs, st);
     CK(cudaStreamSynchronize(st));
     const int base_g = l.moe_slot * NEXP;
     // pairs per expert
     std::vector<std::vector<int>> by_e(NEXP);
     for (int p = 0; p < P; ++p) by_e[(size_t)h_ids[p]].push_back(p);
-    std::vector<int> resident, missing;
+    std::vector<int> resident, missing, cpu_list;
     for (int e = 0; e < NEXP; ++e) {
         if (by_e[(size_t)e].empty()) continue;
-        if (tier.res[(size_t)(base_g + e)] >= 0) resident.push_back(e); else missing.push_back(e);
+        if (tier.res[(size_t)(base_g + e)] >= 0) { resident.push_back(e); continue; }
+        // a miss: computed in place on the CPU from the RAM slab; an expert that keeps missing is promoted into VRAM
+        if (use_cpu && ++tier.miss_heat[(size_t)(base_g + e)] < cpu_admit) cpu_list.push_back(e);
+        else { missing.push_back(e); if (use_cpu) tier.miss_heat[(size_t)(base_g + e)] = 0; }
     }
-    const bool decode_like = (T <= 8);
     auto run_group = [&](const std::vector<int>& experts) {
         std::vector<ncx::ExpDesc> tab((size_t)NEXP, ncx::ExpDesc{nullptr, 0, 0, 0, 0});
         std::vector<int> pairs;
@@ -990,6 +1038,33 @@ void Engine::run_moe_pool(Layer& l, int T) {
         for (int e : resident) { tier.last[(size_t)tier.res[(size_t)(base_g + e)]] = tier.clock++; ++tier.hits; }
         run_group(resident);
     }
+    // CPU experts: start them now so they run while the GPU works on the resident group and the promoted misses
+    std::vector<ncx::NcxCpuExpertJob> cjobs;
+    std::vector<int> cpair;
+    if (!cpu_list.empty()) {
+        for (int i = 0; i < T * LAT; ++i) h_zf[(size_t)i] = bf2f_host(h_lat[(size_t)i]);
+        for (int e : cpu_list) {
+            const int g = base_g + e;
+            const ncx::Expert& x = pack.experts[(size_t)g];
+            const uint8_t* slab = tier.pin_off[(size_t)g] >= 0 ? tier.h_pin + tier.pin_off[(size_t)g] : pack.map + x.off;
+            if (tier.pin_off[(size_t)g] < 0) ++tier.ssd_reads;
+            for (int p : by_e[(size_t)e]) {
+                ncx::NcxCpuExpertJob j;
+                j.slab = slab;
+                j.w2off = h_tab_meta[(size_t)g].w2off;
+                j.c1 = h_tab_meta[(size_t)g].c1;
+                j.c2 = h_tab_meta[(size_t)g].c2;
+                j.flags = h_tab_meta[(size_t)g].flags;
+                j.z = h_zf.data() + (size_t)(p / TOPK) * LAT;
+                j.zh = nullptr;
+                j.y = h_ycpu.data() + cjobs.size() * LAT;
+                cjobs.push_back(j);
+                cpair.push_back(p);
+            }
+            ++tier.cpu_expert_calls;
+        }
+        cpool->submit(cjobs.data(), (int)cjobs.size());
+    }
     // missing experts: decode steps admit them into the hot region (LRU), prefill batches use the scratch region
     size_t i = 0;
     while (i < missing.size()) {
@@ -1023,6 +1098,12 @@ void Engine::run_moe_pool(Layer& l, int T) {
                 tier.last[(size_t)s] = 0;
             }
         }
+    }
+    if (!cjobs.empty()) {
+        cpool->wait();
+        CK(cudaMemcpyAsync(d_ycpu, h_ycpu.data(), cjobs.size() * LAT * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_cpidx, cpair.data(), cpair.size() * 4, cudaMemcpyHostToDevice, st));
+        ncx::launch_scatter_rows(d_ycpu, d_cpidx, (int)cjobs.size(), xs.y, st);
     }
     ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
 }
@@ -1090,12 +1171,12 @@ void Engine::run_dsa(Dsa& d, int p0, int T) {
             const int tc = std::min(IDX_TILE, T - t0);
             nc_dsa_indexer_topk(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS, d.ikc, d_idx_scores,
                                 d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, IDX_HEADS, IDX_HD, DSA_TOPK, st, d_idx_topk_scratch,
-                                true);
+                                nc_device_sm_version(0) >= 80);  // sm_80+ tensor-core indexer (the PR engine passes sm_version >= 80)
         }
         sparse = d_idx_topk;
     }
     nc_mqa_attention(d_dsa_q, d.kc, d.vc, sparse, DSA_TOPK, d_dsa_o, d_split_o, d_split_ml, p0, T, ATT_HEADS, ATT_HD, st, nullptr,
-                     NcKvType::BF16, true);
+                     NcKvType::BF16, nc_device_sm_version(0) >= 80);  // tiled cp.async+mma MQA prefill is sm_80+ only
     qlin(d.wo, d_dsa_o, T, d_mixer);
 }
 
@@ -1113,6 +1194,7 @@ void Engine::forward(const int* ids, int T) {
             nc_bf16_linear_f32(cb, d_shortcut, l.gate, d_router, T, NEXP, H, st);
             nc_moe_router_topk(d_router, l.router_bias, d_topk_ids, d_topk_wts, T, NEXP, TOPK, ROUTED_SCALE, true, st);
             pmark("moe_router");
+            if (sub_cb) { sub_cb("shortcut", d_shortcut, (size_t)T * H * 2); sub_cb("router_f32", d_router, (size_t)T * NEXP * 4); sub_cb("topk_ids", d_topk_ids, (size_t)T * TOPK * 4); sub_cb("topk_wts", d_topk_wts, (size_t)T * TOPK * 4); }
             nc_bf16_linear(cb, d_shortcut, l.down, d_latent, T, LAT, H, st);
             if (tier.full) {
                 ncx::launch_routed_experts(d_exp + (size_t)l.moe_slot * NEXP, d_topk_ids, d_topk_wts, d_latent, T, TOPK, CLAMP, d_e8p, xs,
@@ -1121,9 +1203,11 @@ void Engine::forward(const int* ids, int T) {
                 run_moe_pool(l, T);
             }
             pmark("moe_experts");
+            if (sub_cb) { sub_cb("latent", d_latent, (size_t)T * LAT * 2); sub_cb("zroute", d_zroute, (size_t)T * LAT * 2); }
             nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, T, LAT, EPS, st);
             nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, T, H, LAT, st);
             pmark("moe_norm_up");
+            if (sub_cb) sub_cb("routed_out", d_routed_out, (size_t)T * H * 2);
         }
         if (l.mixer) {
             nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, T, H, R, EPS, st, false, nullptr);
@@ -1131,6 +1215,7 @@ void Engine::forward(const int* ids, int T) {
             else run_dsa(l.dsa, pos, T);
             nc_wide_write(d_streams, d_mixer, nullptr, l.a_write, l.a_ret, MAX_FORGET, T, H, R, st, false);
             pmark(l.mixer == 1 ? "mixer_gdp" : "mixer_dsa");
+            if (sub_cb) { sub_cb("normed", d_normed, (size_t)T * H * 2); sub_cb("mixer", d_mixer, (size_t)T * H * 2); }
         }
         if (l.ffn == 1) {
             nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, false, nullptr);
@@ -1141,10 +1226,12 @@ void Engine::forward(const int* ids, int T) {
         } else if (l.ffn == 2) {
             nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, false, nullptr);
             qlin(l.sh_w1, d_ffn_in, T, d_shared_inter);
+            if (sub_cb) { sub_cb("ffn_in", d_ffn_in, (size_t)T * H * 2); sub_cb("shared_inter", d_shared_inter, (size_t)T * IDIM * 2); }
             qlin_act(l.sh_w2, d_shared_inter, T, d_shared_out);
             nc_wide_write(d_streams, d_routed_out, d_shared_out, l.f_write, l.f_ret, MAX_FORGET, T, H, R, st, false);
         }
         pmark(l.ffn == 1 ? "ffn_dense" : (l.ffn == 2 ? "ffn_moe_rest" : "other"));
+        if (sub_cb && l.ffn == 2) sub_cb("shared_out", d_shared_out, (size_t)T * H * 2);
     };
     // T == 1 decode in FULL mode: the position-independent runs of layers (everything but the DSA layers, whose kernels take
     // the KV position as an argument) are captured once as CUDA graphs and replayed with one launch per run
@@ -1182,6 +1269,7 @@ void Engine::forward(const int* ids, int T) {
             FILE* f = std::fopen(fn, "wb");
             if (f) { std::fwrite(h.data(), 4, h.size(), f); std::fclose(f); }
         }
+        if (tap_cb) tap_cb(bi, T);
         ++bi;
         cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) { std::fprintf(stderr, "CUDA error after block %d (lid %d): %s\n", bi - 1, L[(size_t)i].lid, cudaGetErrorString(e)); std::exit(5); }
@@ -1199,6 +1287,9 @@ void Engine::logits(int row0, int n) {
 }
 
 #include "ncx_dmtp.inc"
+#include "ncx_serve.inc"
+#include "ncx_fastmtp.inc"
+#include "ncx_fastmtp_prof.inc"
 
 // ---------------------------------------------------------------------------------------------
 void top64(const float* row, int* ids, float* vals, float* lse) {
@@ -1283,6 +1374,7 @@ int cmd_s5check(const std::string& model) {
 
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: ncx s5check|run|golden|dumptaps --model PACK ...\n"); return 1; }
+    int cpu_experts_arg = -1, prefix_cache_arg = 1, max_ckpts_arg = 12;
     std::string cmd = argv[1], model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file;
     bool vision_gpu = false;
     int gen = 0, max_prompts = 1 << 30, ctx = 8192, tmax = -1, first = 0;
@@ -1297,6 +1389,9 @@ int main(int argc, char** argv) {
         else if (a == "--out") out = nx();
         else if (a == "--teacher-dir") teacher_dir = nx();
         else if (a == "--dmtp5") dmtp_path = nx();
+        else if (a == "--cpu-experts") cpu_experts_arg = std::atoi(nx().c_str());
+        else if (a == "--prefix-cache") prefix_cache_arg = std::atoi(nx().c_str());
+        else if (a == "--max-ckpts") max_ckpts_arg = std::atoi(nx().c_str());
         else if (a == "--vision") vision_pack = nx();
         else if (a == "--vision-mode") vision_mode = nx();
         else if (a == "--image") image_path = nx();
@@ -1330,6 +1425,7 @@ int main(int argc, char** argv) {
     }
     Engine e;
     e.taps_dir = taps;
+    e.cpu_threads = cpu_experts_arg;
     e.prof = std::getenv("NCX_PROF") != nullptr;
     g_prof_engine = &e;
     if (e.prof) ncx::g_probe = [](const char* t) { g_prof_engine->pmark(t); };
@@ -1347,6 +1443,7 @@ int main(int argc, char** argv) {
     }
     if (!e.load(model, ctx, tmax)) return 1;
     if (!dmtp_path.empty() && !e.load_dmtp(dmtp_path)) return 1;
+    if (cmd == "serve") return run_serve_ncx(e, tmax, prefix_cache_arg != 0, max_ckpts_arg);
     if (cmd == "image") {
         // image --vision VPACK [--vision-mode auto|gpu|cpu] --image PATH --ids-file F (prompt ids with the [IMG]=10 placeholders) --gen N
         if (vision_pack.empty() || image_path.empty() || ids_file.empty()) { std::fprintf(stderr, "image needs --vision, --image, --ids-file\n"); return 1; }
@@ -1392,6 +1489,8 @@ int main(int argc, char** argv) {
         std::printf("\n");
         return 0;
     }
+    if (cmd == "ident") return cmd_ident(e, prompts, first, gen > 0 ? gen : 4);
+    if (cmd == "tprof") return cmd_tprof(e, prompts, gen > 0 ? gen : 1);
     if (cmd == "kbench") {
         // kbench: time launch_expert_pairs for T tokens x 10 experts of one codec pair class (all layers' slabs are resident in FULL mode)
         if (!e.tier.full) { std::fprintf(stderr, "kbench needs full mode\n"); return 1; }
@@ -1427,6 +1526,28 @@ int main(int argc, char** argv) {
             CK(cudaEventElapsedTime(&ms, a, b));
             std::printf("kbench T=%d %-8s %zu pairs, %.2f MB of slabs: %.1f us/layer-call = %.0f GB/s\n", Tk, c.name, ids.size(), bytes / 1e6, 1000.0 * ms / it,
                         (double)bytes / (1e-3 * ms / it) / 1e9);
+            {   // streaming upper bound: the same slabs read with plain 16-byte loads
+                std::vector<uint32_t> nb(ids.size());
+                for (size_t i = 0; i < ids.size(); ++i) nb[i] = e.pack.expert(3, ids[i]).bytes;
+                uint32_t* d_nb = nullptr;
+                unsigned long long* d_sink = nullptr;
+                CK(cudaMalloc(&d_nb, nb.size() * 4));
+                CK(cudaMalloc(&d_sink, 8));
+                CK(cudaMemcpy(d_nb, nb.data(), nb.size() * 4, cudaMemcpyHostToDevice));
+                for (int bx : {8, 16, 32}) {
+                    cudaEvent_t s0, s1;
+                    CK(cudaEventCreate(&s0)); CK(cudaEventCreate(&s1));
+                    for (int w = 0; w < 5; ++w) ncx::launch_stream_slabs(e.d_exp + 3 * NEXP, e.d_topk_ids, (int)ids.size(), d_nb, d_sink, bx, e.st);
+                    CK(cudaEventRecord(s0, e.st));
+                    for (int w = 0; w < 100; ++w) ncx::launch_stream_slabs(e.d_exp + 3 * NEXP, e.d_topk_ids, (int)ids.size(), d_nb, d_sink, bx, e.st);
+                    CK(cudaEventRecord(s1, e.st));
+                    CK(cudaEventSynchronize(s1));
+                    float sm = 0;
+                    CK(cudaEventElapsedTime(&sm, s0, s1));
+                    std::printf("      stream-only (16 B loads, %d blocks per slab): %.1f us = %.0f GB/s\n", bx, 10.0 * sm, (double)bytes / (1e-5 * sm) / 1e9);
+                }
+                CK(cudaFree(d_nb)); CK(cudaFree(d_sink));
+            }
             cudaEvent_t e0, e1, e2, e3;
             CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1)); CK(cudaEventCreate(&e2)); CK(cudaEventCreate(&e3));
             float t_w1 = 0, t_w2 = 0, t_c = 0;

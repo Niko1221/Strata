@@ -1,5 +1,5 @@
 # engine/src/nemochonk/CMakeLists.txt - Native Strata engine for Mistral 5 NemoChonk (Nano-95B & Flash-422B).
-# Zero llama.cpp / zero GGML dependencies. Reuses Strata native sk_codecs.cpp + safetensors_lite.hpp + dp4a.hpp.
+# No third-party tensor-library dependency. Reuses Strata native sk_codecs.cpp + safetensors_lite.hpp + dp4a.hpp.
 # Supports CUDA 11.8 / 12.x / 13.x across Turing (sm_75), Ampere (sm_80/86), Ada (sm_89), Hopper (sm_90), Blackwell (sm_100/120), plus Pascal (sm_61) on CUDA 11.8/12.x.
 cmake_minimum_required(VERSION 3.24)
 
@@ -242,4 +242,42 @@ endif()
 if(_nc_target_cuda_archs)
   set_target_properties(ncx_vision PROPERTIES CUDA_ARCHITECTURES "${_nc_target_cuda_archs}")
   set_target_properties(ncx_vision_test PROPERTIES CUDA_ARCHITECTURES "${_nc_target_cuda_archs}")
+endif()
+
+# ---- ncx CPU routed experts (nc-cuda lane): compute VRAM-pool misses in place on the CPU from RAM slabs ----
+# Baseline TU (pool, scalar kernels, dispatch) + AVX2 / AVX-512 TUs with per-file flags, chosen at runtime.
+set(_ncx_cpuexp_srcs ncx/ncx_cpu_expert.cpp)
+if(_nc_is_x86)
+  list(APPEND _ncx_cpuexp_srcs ncx/ncx_cpu_expert_avx2.cpp ncx/ncx_cpu_expert_avx2q.cpp ncx/ncx_cpu_expert_avx512.cpp
+       ncx/ncx_cpu_expert_avx512vnni.cpp)
+endif()
+add_library(ncx_cpuexp STATIC ${_ncx_cpuexp_srcs})
+target_include_directories(ncx_cpuexp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/ncx)
+target_compile_features(ncx_cpuexp PUBLIC cxx_std_20)
+target_link_libraries(ncx_cpuexp PUBLIC Threads::Threads)
+if(_nc_is_x86)
+  target_compile_definitions(ncx_cpuexp PRIVATE NCX_CPUX_HAVE_X86=1)
+  if(MSVC)
+    set_source_files_properties(ncx/ncx_cpu_expert_avx2.cpp ncx/ncx_cpu_expert_avx2q.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    set_source_files_properties(ncx/ncx_cpu_expert_avx512.cpp ncx/ncx_cpu_expert_avx512vnni.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+  else()
+    set_source_files_properties(ncx/ncx_cpu_expert_avx512vnni.cpp PROPERTIES
+                                COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx2;-mfma;-mf16c;-mbmi2")
+    target_compile_options(ncx_cpuexp PRIVATE -O3)
+    set_source_files_properties(ncx/ncx_cpu_expert_avx2.cpp ncx/ncx_cpu_expert_avx2q.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+    set_source_files_properties(ncx/ncx_cpu_expert_avx512.cpp PROPERTIES
+                                COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx2;-mfma;-mf16c;-mbmi2")
+  endif()
+elseif(NOT MSVC)
+  target_compile_options(ncx_cpuexp PRIVATE -O3)
+endif()
+target_link_libraries(ncx PRIVATE ncx_cpuexp)
+
+add_executable(ncx_cpu_expert_test ncx/ncx_cpu_expert_test.cpp ncx/ncx_kernels.cu ncx/ncx_pack.cpp)
+target_include_directories(ncx_cpu_expert_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ncx)
+target_link_libraries(ncx_cpu_expert_test PRIVATE ncx_cpuexp ncx_zstd CUDA::cudart)
+target_compile_options(ncx_cpu_expert_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr>
+                       $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-O2>)
+if(_nc_target_cuda_archs)
+  set_target_properties(ncx_cpu_expert_test PROPERTIES CUDA_ARCHITECTURES "${_nc_target_cuda_archs}")
 endif()

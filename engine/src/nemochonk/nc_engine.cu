@@ -1513,7 +1513,7 @@ struct NcEngine::Impl {
     }
 
 
-    // ---- Native Zero-GGML GGUF Loaders (Weights Kept Quantized in VRAM!) ----
+    // ---- Native GGUF loaders (weights kept quantized in VRAM) ----
     bool gguf_upload_bf16(const NcGgufDir& src, GpuCtx& g, const std::string& name, size_t elems, __nv_bfloat16*& dst, std::string& err) {
         std::vector<float> tmp;
         if (!src.read_tensor_f32(name, tmp, err)) return false;

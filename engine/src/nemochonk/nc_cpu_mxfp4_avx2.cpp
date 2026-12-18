@@ -71,14 +71,8 @@ inline int dot_u8s8_sum32_avx2(__m256i u, __m256i s) noexcept {
     return hsum256_epi32_avx2(p32);
 }
 
-inline void get_scale_min_k4_avx2(int j, const uint8_t* q, uint8_t& d, uint8_t& m) noexcept {
-    if (j < 4) {
-        d = q[j] & 63u;
-        m = q[j + 4] & 63u;
-    } else {
-        d = (uint8_t)((q[j + 4] & 15u) | ((q[j - 4] >> 6) << 4));
-        m = (uint8_t)((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
-    }
+inline void k4_scale_min_avx2(int j, const uint8_t* s, uint8_t& sc, uint8_t& mn) noexcept {
+    nc_dq::k4_scale_min(j, s, sc, mn);
 }
 
 }  // namespace
@@ -275,8 +269,8 @@ void nc_q4k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* cons
         float ds[8], mn[8];
         for (int g = 0; g < 4; ++g) {
             uint8_t sc0, m0, sc1, m1;
-            get_scale_min_k4_avx2(2 * g,     sc, sc0, m0);
-            get_scale_min_k4_avx2(2 * g + 1, sc, sc1, m1);
+            k4_scale_min_avx2(2 * g,     sc, sc0, m0);
+            k4_scale_min_avx2(2 * g + 1, sc, sc1, m1);
             ds[2 * g]     = d * (float)sc0; mn[2 * g]     = dmin * (float)m0;
             ds[2 * g + 1] = d * (float)sc1; mn[2 * g + 1] = dmin * (float)m1;
             __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qs + 32 * g));
@@ -319,8 +313,8 @@ void nc_q5k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* cons
         float ds[8], mn[8];
         for (int g = 0; g < 4; ++g) {
             uint8_t sc0, m0, sc1, m1v;
-            get_scale_min_k4_avx2(2 * g,     sc, sc0, m0);
-            get_scale_min_k4_avx2(2 * g + 1, sc, sc1, m1v);
+            k4_scale_min_avx2(2 * g,     sc, sc0, m0);
+            k4_scale_min_avx2(2 * g + 1, sc, sc1, m1v);
             ds[2 * g]     = d * (float)sc0; mn[2 * g]     = dmin * (float)m0;
             ds[2 * g + 1] = d * (float)sc1; mn[2 * g + 1] = dmin * (float)m1v;
             __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qs + 32 * g));

@@ -1,4 +1,4 @@
-// engine/src/nemochonk/nc_mmproj.hpp - Native Zero-GGML Pixtral GGUF vision encoder (mmproj) for NemoChonk.
+// engine/src/nemochonk/nc_mmproj.hpp - Native Pixtral vision encoder (mmproj tensors in a GGUF file) for NemoChonk.
 #pragma once
 
 #include "nc_gguf.hpp"
@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -215,8 +216,8 @@ public:
         if (!rgb || src_w <= 0 || src_h <= 0) { err = "invalid RGB image"; return false; }
 
         const int unit = cfg_.patch_size * cfg_.spatial_merge_size;
-        // Matches llama.cpp mtmd (Pixtral, image_resize_algo=bicubic_opencv): cap longest edge at image_size,
-        // round to nearest, align UP to patch*merge, OpenCV bicubic (a=-0.75, half-pixel centres), no clipping.
+        // Image preparation as the Pixtral preprocessor config describes it (bicubic): cap the longest edge at image_size,
+        // round to nearest, align UP to patch*merge, cubic convolution kernel with a=-0.75 and half-pixel centres, no clipping.
         const double ratio = std::max(1.0, (double)std::max(src_w, src_h) / (double)cfg_.image_size);
         auto align_up = [&](int n) {
             int v = std::max(1, (int)std::nearbyint((double)n / ratio));
@@ -552,7 +553,7 @@ private:
     }
 
     static void build_2d_rope(int nh, int nw, int hd, float base, float* out_cos, float* out_sin) {
-        // Matches llama.cpp pixtral.cpp: build_rope_2d(ctx0, cur, pos_h, pos_w, rope_theta, interleave_freq=true)
+        // Pixtral 2D RoPE as in the model card: row and column positions rotate alternate frequency slots (interleaved).
         // Normal (non-NeoX) adjacent pairs (2*i, 2*i+1) in each half:
         //   first half  [0, hd/2):    pos_h (py), inv_freq_even = base^(-4*i / hd)
         //   second half [hd/2, hd):   pos_w (px), inv_freq_odd  = base^(-(4*i + 2) / hd)
@@ -599,24 +600,13 @@ private:
     }
 
     static std::vector<uint8_t> decode_base64(const char* s, size_t len) {
-        static const int8_t T[256] = {
-            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
-            52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
-            -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
-            15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
-            -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
-            41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
-            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
-        };
+        static const std::array<int8_t, 256> T = [] {
+            std::array<int8_t, 256> t{};
+            t.fill(-1);
+            const char* alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            for (int i = 0; i < 64; ++i) t[(uint8_t)alphabet[i]] = (int8_t)i;
+            return t;
+        }();
         std::vector<uint8_t> out;
         out.reserve((len * 3) / 4);
         uint32_t val = 0;

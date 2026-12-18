@@ -1,8 +1,7 @@
-// engine/src/nemochonk/nc_gguf.hpp - Clean-room multi-shard GGUF v2/v3 reader & K-quant geometry/dequant helpers.
-// Strictly zero llama.cpp / zero external library dependencies. Thread-safe POSIX pread() / portable fallback.
+// engine/src/nemochonk/nc_gguf.hpp - Multi-shard GGUF v2/v3 reader & K-quant geometry/dequant helpers.
+// Own multi-shard GGUF reader, no external library dependency. Thread-safe POSIX pread() / portable fallback.
 #pragma once
 
-#include "nc_iq_tables.hpp"
 
 #include <algorithm>
 #include <climits>
@@ -39,16 +38,7 @@ enum class NcQuantType : uint8_t {
     S4_K      = 11,  // Strata S4_K (256 elems, 134 B, fwht64)
     S3_K      = 12,  // Strata S3_K (256 elems, 102 B, fwht64)
     S2_K      = 13,  // Strata S2_K (256 elems, 70 B, fwht64)
-    IQ2_XXS   = 14,  // 256 elems, 66 B
-    IQ2_XS    = 15,  // 256 elems, 74 B
-    IQ3_XXS   = 16,  // 256 elems, 98 B
     Q2_K      = 17,  // 256 elems, 84 B
-    IQ1_S     = 18,  // 256 elems, 50 B
-    IQ4_NL    = 19,  // 32 elems, 18 B
-    IQ3_S     = 20,  // 256 elems, 110 B
-    IQ2_S     = 21,  // 256 elems, 82 B
-    IQ4_XS    = 22,  // 256 elems, 136 B
-    IQ1_M     = 23,  // 256 elems, 56 B
     Q4_0      = 24,  // 32 elems, 18 B
     Q4_1      = 25,  // 32 elems, 20 B
     Q5_0      = 26,  // 32 elems, 22 B
@@ -70,15 +60,6 @@ inline bool nc_qtype_from_gguf(uint32_t gid, NcQuantType& out) noexcept {
         case 12: out = NcQuantType::Q4_K;      return true;
         case 13: out = NcQuantType::Q5_K;      return true;
         case 14: out = NcQuantType::Q6_K;      return true;
-        case 16: out = NcQuantType::IQ2_XXS;   return true;
-        case 17: out = NcQuantType::IQ2_XS;    return true;
-        case 18: out = NcQuantType::IQ3_XXS;   return true;
-        case 19: out = NcQuantType::IQ1_S;     return true;
-        case 20: out = NcQuantType::IQ4_NL;    return true;
-        case 21: out = NcQuantType::IQ3_S;     return true;
-        case 22: out = NcQuantType::IQ2_S;     return true;
-        case 23: out = NcQuantType::IQ4_XS;    return true;
-        case 29: out = NcQuantType::IQ1_M;     return true;
         case 30: out = NcQuantType::BF16;      return true;
         case 39: out = NcQuantType::MXFP4_BLK; return true;
         default: out = NcQuantType::UNKNOWN;   return false;
@@ -106,15 +87,6 @@ inline const char* nc_qtype_name(NcQuantType qt) noexcept {
         case NcQuantType::S4_K:      return "S4_K";
         case NcQuantType::S3_K:      return "S3_K";
         case NcQuantType::S2_K:      return "S2_K";
-        case NcQuantType::IQ2_XXS:   return "IQ2_XXS";
-        case NcQuantType::IQ2_XS:    return "IQ2_XS";
-        case NcQuantType::IQ3_XXS:   return "IQ3_XXS";
-        case NcQuantType::IQ1_S:     return "IQ1_S";
-        case NcQuantType::IQ1_M:     return "IQ1_M";
-        case NcQuantType::IQ4_NL:    return "IQ4_NL";
-        case NcQuantType::IQ3_S:     return "IQ3_S";
-        case NcQuantType::IQ2_S:     return "IQ2_S";
-        case NcQuantType::IQ4_XS:    return "IQ4_XS";
         default:                     return "UNKNOWN";
     }
 }
@@ -130,7 +102,6 @@ inline int nc_qtype_block_elems(NcQuantType qt) noexcept {
         case NcQuantType::Q5_0:
         case NcQuantType::Q5_1:
         case NcQuantType::Q8_0:
-        case NcQuantType::IQ4_NL:
         case NcQuantType::MXFP4_OCP:
         case NcQuantType::MXFP4_BLK: return 32;
         case NcQuantType::Q2_K:
@@ -141,14 +112,7 @@ inline int nc_qtype_block_elems(NcQuantType qt) noexcept {
         case NcQuantType::S4_K:
         case NcQuantType::S3_K:
         case NcQuantType::S2_K:
-        case NcQuantType::IQ2_XXS:
-        case NcQuantType::IQ2_XS:
-        case NcQuantType::IQ3_XXS:
-        case NcQuantType::IQ1_S:
-        case NcQuantType::IQ1_M:
-        case NcQuantType::IQ3_S:
-        case NcQuantType::IQ2_S:
-        case NcQuantType::IQ4_XS:    return 256;
+        return 256;
         default:                     return 0;
     }
 }
@@ -174,15 +138,6 @@ inline size_t nc_qtype_block_bytes(NcQuantType qt) noexcept {
         case NcQuantType::S4_K:      return 134;
         case NcQuantType::S3_K:      return 102;
         case NcQuantType::S2_K:      return 70;
-        case NcQuantType::IQ2_XXS:   return 66;
-        case NcQuantType::IQ2_XS:    return 74;
-        case NcQuantType::IQ3_XXS:   return 98;
-        case NcQuantType::IQ1_S:     return 50;
-        case NcQuantType::IQ1_M:     return 56;
-        case NcQuantType::IQ4_NL:    return 18;
-        case NcQuantType::IQ3_S:     return 110;
-        case NcQuantType::IQ2_S:     return 82;
-        case NcQuantType::IQ4_XS:    return 136;
         default:                     return 0;
     }
 }
@@ -201,12 +156,7 @@ inline bool nc_qtype_is_kquant(NcQuantType qt) noexcept {
            qt == NcQuantType::Q5_0 || qt == NcQuantType::Q5_1 ||
            qt == NcQuantType::Q8_0 || qt == NcQuantType::Q2_K ||
            qt == NcQuantType::Q3_K || qt == NcQuantType::Q4_K ||
-           qt == NcQuantType::Q5_K || qt == NcQuantType::Q6_K ||
-           qt == NcQuantType::IQ2_XXS || qt == NcQuantType::IQ2_XS ||
-           qt == NcQuantType::IQ3_XXS || qt == NcQuantType::IQ1_S ||
-           qt == NcQuantType::IQ1_M   || qt == NcQuantType::IQ4_NL ||
-           qt == NcQuantType::IQ3_S   || qt == NcQuantType::IQ2_S ||
-           qt == NcQuantType::IQ4_XS;
+           qt == NcQuantType::Q5_K || qt == NcQuantType::Q6_K;
 }
 
 inline bool nc_qtype_is_sk(NcQuantType qt) noexcept {
@@ -266,14 +216,18 @@ inline float e8m0_to_f32(uint8_t e) noexcept {
     float f; std::memcpy(&f, &u, 4); return f;
 }
 
-inline void get_scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) noexcept {
+// 6-bit (scale, min) pair number j (0..7) of a Q4_K / Q5_K block: s points at its 12 scale bytes.
+// Pairs 0..3 are the low 6 bits of bytes 0..3 (scales) and 4..7 (mins); pairs 4..7 keep their low 4 bits in
+// byte 8+i (scale: low nibble, min: high nibble) and their top 2 bits in the two high bits of byte i (scale) and byte 4+i (min), i = j-4.
+inline void k4_scale_min(int j, const uint8_t* s, uint8_t& sc, uint8_t& mn) noexcept {
     if (j < 4) {
-        d = q[j] & 63u;
-        m = q[j + 4] & 63u;
-    } else {
-        d = (uint8_t)((q[j + 4] & 15u) | ((q[j - 4] >> 6) << 4));
-        m = (uint8_t)((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
+        sc = (uint8_t)(s[j] & 0x3Fu);
+        mn = (uint8_t)(s[j + 4] & 0x3Fu);
+        return;
     }
+    const int i = j - 4;
+    sc = (uint8_t)((s[8 + i] & 0x0Fu) | ((s[i] >> 6) << 4));
+    mn = (uint8_t)((s[8 + i] >> 4) | ((s[4 + i] >> 6) << 4));
 }
 
 inline void dequant_q8_0_block(const uint8_t* b, float* out) noexcept {
@@ -281,68 +235,56 @@ inline void dequant_q8_0_block(const uint8_t* b, float* out) noexcept {
     for (int i = 0; i < 32; ++i) out[i] = (float)(int8_t)b[2 + i] * d;
 }
 
+// Q4_K, 144 B / 256 elements: d, dmin (fp16), 12 scale bytes, 128 nibble bytes.  Sub-block j = 2*(e/64) + (e%64)/32 has 32 elements;
+// even sub-blocks use the low nibbles of qs[32*(j/2) ..+32], odd ones the high nibbles of the same bytes.
 inline void dequant_q4_k_block(const uint8_t* b, float* out) noexcept {
     const float d = fp16_to_f32(rd_u16(b));
     const float dmin = fp16_to_f32(rd_u16(b + 2));
     const uint8_t* sc = b + 4;
     const uint8_t* qs = b + 16;
-    for (int g = 0; g < 4; ++g) {
-        uint8_t sc0, m0, sc1, m1;
-        get_scale_min_k4(2 * g,     sc, sc0, m0);
-        get_scale_min_k4(2 * g + 1, sc, sc1, m1);
-        const float d0 = d * (float)sc0, n0 = dmin * (float)m0;
-        const float d1 = d * (float)sc1, n1 = dmin * (float)m1;
-        for (int l = 0; l < 32; ++l) {
-            const uint8_t v = qs[32 * g + l];
-            out[64 * g + l]      = d0 * (float)(v & 15u) - n0;
-            out[64 * g + 32 + l] = d1 * (float)(v >> 4)  - n1;
-        }
+    for (int e = 0; e < 256; ++e) {
+        const int j = (e >> 5);                    // sub-block 0..7
+        const uint8_t byte = qs[((j >> 1) << 5) + (e & 31)];
+        const uint32_t n = (j & 1) ? (uint32_t)(byte >> 4) : (uint32_t)(byte & 15u);
+        uint8_t s, m;
+        k4_scale_min(j, sc, s, m);
+        out[e] = (d * (float)s) * (float)n - (dmin * (float)m);
     }
 }
 
+// Q5_K, 176 B / 256 elements: as Q4_K plus 32 bytes qh whose bit j of byte (e%32) is the 5th bit of element e in sub-block j.
 inline void dequant_q5_k_block(const uint8_t* b, float* out) noexcept {
     const float d = fp16_to_f32(rd_u16(b));
     const float dmin = fp16_to_f32(rd_u16(b + 2));
     const uint8_t* sc = b + 4;
     const uint8_t* qh = b + 16;
     const uint8_t* qs = b + 48;
-    for (int g = 0; g < 4; ++g) {
-        uint8_t sc0, m0, sc1, m1;
-        get_scale_min_k4(2 * g,     sc, sc0, m0);
-        get_scale_min_k4(2 * g + 1, sc, sc1, m1);
-        const float d0 = d * (float)sc0, n0 = dmin * (float)m0;
-        const float d1 = d * (float)sc1, n1 = dmin * (float)m1;
-        for (int l = 0; l < 32; ++l) {
-            const uint8_t v = qs[32 * g + l];
-            const int q0 = (int)(v & 15u) | (int)(((qh[l] >> (2 * g)) & 1u) << 4);
-            const int q1 = (int)(v >> 4)  | (int)(((qh[l] >> (2 * g + 1)) & 1u) << 4);
-            out[64 * g + l]      = d0 * (float)q0 - n0;
-            out[64 * g + 32 + l] = d1 * (float)q1 - n1;
-        }
+    for (int e = 0; e < 256; ++e) {
+        const int j = (e >> 5);
+        const int l = e & 31;
+        const uint8_t byte = qs[((j >> 1) << 5) + l];
+        const uint32_t n = ((j & 1) ? (uint32_t)(byte >> 4) : (uint32_t)(byte & 15u)) | ((uint32_t)((qh[l] >> j) & 1u) << 4);
+        uint8_t s, m;
+        k4_scale_min(j, sc, s, m);
+        out[e] = (d * (float)s) * (float)(int)n - (dmin * (float)m);
     }
 }
 
+// Q6_K, 210 B / 256 elements: ql[128] (4 low bits), qh[64] (2 high bits), 16 int8 scales (one per 16 elements), d (fp16) at byte 208.
+// Element e: half h = e/128, quarter s = (e%128)/32, lane l = e%32.  Low bits: ql[64h + l + 32*(s&1)], low nibble for s<2 and high nibble for s>=2.
+// High bits: (qh[32h + l] >> 2s) & 3.  Scale: sc[8h + l/16 + 2s].
 inline void dequant_q6_k_block(const uint8_t* b, float* out) noexcept {
     const uint8_t* ql = b;
     const uint8_t* qh = b + 128;
     const int8_t*  sc = reinterpret_cast<const int8_t*>(b + 192);
     const float d = fp16_to_f32(rd_u16(b + 208));
-    for (int n = 0; n < 2; ++n) {
-        const uint8_t* qln = ql + 64 * n;
-        const uint8_t* qhn = qh + 32 * n;
-        const int8_t*  scn = sc + 8 * n;
-        float* y = out + 128 * n;
-        for (int l = 0; l < 32; ++l) {
-            const int is = l >> 4;
-            const int q1 = (int)((qln[l] & 0x0Fu)      | (((qhn[l] >> 0) & 3u) << 4)) - 32;
-            const int q2 = (int)((qln[l + 32] & 0x0Fu) | (((qhn[l] >> 2) & 3u) << 4)) - 32;
-            const int q3 = (int)((qln[l] >> 4)         | (((qhn[l] >> 4) & 3u) << 4)) - 32;
-            const int q4 = (int)((qln[l + 32] >> 4)    | (((qhn[l] >> 6) & 3u) << 4)) - 32;
-            y[l +  0] = d * (float)scn[is + 0] * (float)q1;
-            y[l + 32] = d * (float)scn[is + 2] * (float)q2;
-            y[l + 64] = d * (float)scn[is + 4] * (float)q3;
-            y[l + 96] = d * (float)scn[is + 6] * (float)q4;
-        }
+    for (int e = 0; e < 256; ++e) {
+        const int h = e >> 7, s = (e >> 5) & 3, l = e & 31;
+        const uint8_t lo_byte = ql[(h << 6) + l + ((s & 1) << 5)];
+        const int lo = (s < 2) ? (lo_byte & 0x0F) : (lo_byte >> 4);
+        const int hi = (qh[(h << 5) + l] >> (2 * s)) & 3;
+        const int q = (lo | (hi << 4)) - 32;
+        out[e] = d * (float)sc[(h << 3) + (l >> 4) + 2 * s] * (float)q;
     }
 }
 
@@ -382,264 +324,65 @@ inline void dequant_mxfp4_blk(const uint8_t* b, float* out) noexcept {
         out[j + 16] = sc * kLut[v >> 4];
     }
 }
-
-inline void dequant_iq2_xxs_block(const uint8_t* p, float* out) noexcept {
-    const float d = fp16_to_f32(rd_u16(p));
-    const uint8_t* qs = p + 2;
-    for (int ib32 = 0; ib32 < 8; ++ib32) {
-        const uint32_t aux0 = rd_u32(qs + ib32 * 8);
-        const uint32_t aux1 = rd_u32(qs + ib32 * 8 + 4);
-        const float db = d * (0.5f + (float)(aux1 >> 28)) * 0.25f;
-        for (int l = 0; l < 4; ++l) {
-            const uint8_t grid_idx = (uint8_t)((aux0 >> (8 * l)) & 0xFFu);
-            const uint64_t grid = iq::iq2xxs_grid[grid_idx];
-            const uint8_t signs = iq::ksigns_iq2xs[(aux1 >> (7 * l)) & 127u];
-            for (int j = 0; j < 8; ++j) {
-                const float gval = (float)((uint8_t)((grid >> (8 * j)) & 0xFFu));
-                out[ib32 * 32 + l * 8 + j] = db * gval * ((signs & iq::kmask_iq2xs[j]) ? -1.0f : 1.0f);
-            }
-        }
-    }
-}
-
-inline void dequant_iq2_xs_block(const uint8_t* p, float* out) noexcept {
-    const float d = fp16_to_f32(rd_u16(p));
-    const uint8_t* qs = p + 2;
-    const uint8_t* sc = p + 66;
-    for (int ib32 = 0; ib32 < 8; ++ib32) {
-        const float db0 = d * (0.5f + (float)(sc[ib32] & 0xFu)) * 0.25f;
-        const float db1 = d * (0.5f + (float)(sc[ib32] >> 4)) * 0.25f;
-        for (int l = 0; l < 4; ++l) {
-            const uint16_t q16 = rd_u16(qs + (ib32 * 4 + l) * 2);
-            const uint64_t grid = iq::iq2xs_grid[q16 & 511u];
-            const uint8_t signs = iq::ksigns_iq2xs[q16 >> 9];
-            const float db = (l < 2) ? db0 : db1;
-            for (int j = 0; j < 8; ++j) {
-                const float gval = (float)((uint8_t)((grid >> (8 * j)) & 0xFFu));
-                out[ib32 * 32 + l * 8 + j] = db * gval * ((signs & iq::kmask_iq2xs[j]) ? -1.0f : 1.0f);
-            }
-        }
-    }
-}
-
-inline void dequant_iq3_xxs_block(const uint8_t* p, float* out) noexcept {
-    const float d = fp16_to_f32(rd_u16(p));
-    const uint8_t* qs = p + 2;
-    const uint8_t* sc = p + 66;
-    for (int ib32 = 0; ib32 < 8; ++ib32) {
-        const uint32_t aux1 = rd_u32(sc + ib32 * 4);
-        const float db = d * (0.5f + (float)(aux1 >> 28)) * 0.5f;
-        for (int l = 0; l < 4; ++l) {
-            const uint32_t g0 = iq::iq3xxs_grid[qs[ib32 * 8 + 2 * l]];
-            const uint32_t g1 = iq::iq3xxs_grid[qs[ib32 * 8 + 2 * l + 1]];
-            const uint8_t signs = iq::ksigns_iq2xs[(aux1 >> (7 * l)) & 127u];
-            for (int j = 0; j < 4; ++j) {
-                const float v0 = (float)((uint8_t)((g0 >> (8 * j)) & 0xFFu));
-                const float v1 = (float)((uint8_t)((g1 >> (8 * j)) & 0xFFu));
-                out[ib32 * 32 + l * 8 + j]     = db * v0 * ((signs & iq::kmask_iq2xs[j]) ? -1.0f : 1.0f);
-                out[ib32 * 32 + l * 8 + 4 + j] = db * v1 * ((signs & iq::kmask_iq2xs[j + 4]) ? -1.0f : 1.0f);
-            }
-        }
-    }
-}
-
+// Q2_K, 84 B / 256 elements: 16 scale bytes (low nibble scale, high nibble min; one per 16 elements), qs[64] of 2-bit values, d, dmin (fp16).
+// Element e: half h = e/128, plane s = (e%128)/32, lane l = e%32 -> 2 bits at shift 2s of qs[32h + l].
 inline void dequant_q2_k_block(const uint8_t* p, float* out) noexcept {
     const uint8_t* sc = p;
     const uint8_t* qs = p + 16;
     const float d = fp16_to_f32(rd_u16(p + 80));
     const float dmin = fp16_to_f32(rd_u16(p + 82));
-    int is = 0;
-    for (int n = 0; n < 2; ++n) {
-        const uint8_t* q = qs + 32 * n;
-        for (int shift = 0; shift < 8; shift += 2) {
-            for (int l = 0; l < 16; ++l) {
-                const uint8_t s0 = sc[is];
-                const float dl0 = d * (float)(s0 & 15u);
-                const float ml0 = dmin * (float)(s0 >> 4);
-                out[128 * n + 16 * shift + l] = dl0 * (float)((q[l] >> shift) & 3u) - ml0;
-            }
-            ++is;
-            for (int l = 0; l < 16; ++l) {
-                const uint8_t s1 = sc[is];
-                const float dl1 = d * (float)(s1 & 15u);
-                const float ml1 = dmin * (float)(s1 >> 4);
-                out[128 * n + 16 * shift + 16 + l] = dl1 * (float)((q[l + 16] >> shift) & 3u) - ml1;
-            }
-            ++is;
-        }
+    for (int e = 0; e < 256; ++e) {
+        const int h = e >> 7, s = (e >> 5) & 3, l = e & 31;
+        const uint32_t q = (qs[(h << 5) + l] >> (2 * s)) & 3u;
+        const uint8_t sm = sc[e >> 4];
+        out[e] = (d * (float)(sm & 15u)) * (float)q - (dmin * (float)(sm >> 4));
     }
 }
-
-inline void dequant_iq2_s_block(const uint8_t* p, float* out) noexcept {
-    const float d = fp16_to_f32(rd_u16(p));
-    const uint8_t* qs = p + 2;
-    const uint8_t* signs = qs + 32;
-    const uint8_t* qh = p + 66;
-    const uint8_t* sc = p + 74;
-    for (int ib32 = 0; ib32 < 8; ++ib32) {
-        const float db0 = d * (0.5f + (float)(sc[ib32] & 0xFu)) * 0.25f;
-        const float db1 = d * (0.5f + (float)(sc[ib32] >> 4)) * 0.25f;
-        for (int l = 0; l < 4; ++l) {
-            const uint32_t gidx = (uint32_t)qs[ib32 * 4 + l] | (((uint32_t)(qh[ib32] >> (2 * l)) & 3u) << 8);
-            const uint64_t grid = iq::iq2s_grid[gidx];
-            const uint8_t sb = signs[ib32 * 4 + l];
-            const float db = (l < 2) ? db0 : db1;
-            for (int j = 0; j < 8; ++j) {
-                const float gval = (float)((uint8_t)((grid >> (8 * j)) & 0xFFu));
-                out[ib32 * 32 + l * 8 + j] = db * gval * ((sb & iq::kmask_iq2xs[j]) ? -1.0f : 1.0f);
-            }
-        }
-    }
-}
-
-inline void dequant_iq3_s_block(const uint8_t* p, float* out) noexcept {
-    const float d = fp16_to_f32(rd_u16(p));
-    const uint8_t* qs = p + 2;
-    const uint8_t* qh = p + 66;
-    const uint8_t* signs = p + 74;
-    const uint8_t* sc = p + 106;
-    for (int ib32 = 0; ib32 < 8; ++ib32) {
-        const uint8_t sc4 = (ib32 & 1) ? (sc[ib32 >> 1] >> 4) : (sc[ib32 >> 1] & 0xFu);
-        const float db = d * (1.0f + 2.0f * (float)sc4);
-        for (int l = 0; l < 4; ++l) {
-            const uint32_t i0 = (uint32_t)qs[ib32 * 8 + 2 * l]     | (((uint32_t)(qh[ib32] >> (2 * l))     & 1u) << 8);
-            const uint32_t i1 = (uint32_t)qs[ib32 * 8 + 2 * l + 1] | (((uint32_t)(qh[ib32] >> (2 * l + 1)) & 1u) << 8);
-            const uint32_t g0 = iq::iq3s_grid[i0];
-            const uint32_t g1 = iq::iq3s_grid[i1];
-            const uint8_t sb = signs[ib32 * 4 + l];
-            for (int j = 0; j < 4; ++j) {
-                const float v0 = (float)((uint8_t)((g0 >> (8 * j)) & 0xFFu));
-                const float v1 = (float)((uint8_t)((g1 >> (8 * j)) & 0xFFu));
-                out[ib32 * 32 + l * 8 + j]     = db * v0 * ((sb & iq::kmask_iq2xs[j])     ? -1.0f : 1.0f);
-                out[ib32 * 32 + l * 8 + 4 + j] = db * v1 * ((sb & iq::kmask_iq2xs[j + 4]) ? -1.0f : 1.0f);
-            }
-        }
-    }
-}
-
-inline void dequant_iq4_nl_block(const uint8_t* p, float* out) noexcept {
-    const float d = fp16_to_f32(rd_u16(p));
-    const uint8_t* qs = p + 2;
-    for (int j = 0; j < 16; ++j) {
-        out[j]      = d * (float)iq::kvalues_iq4nl[qs[j] & 15u];
-        out[j + 16] = d * (float)iq::kvalues_iq4nl[qs[j] >> 4];
-    }
-}
-
-inline void dequant_iq4_xs_block(const uint8_t* p, float* out) noexcept {
-    const float d = fp16_to_f32(rd_u16(p));
-    const uint16_t sh = rd_u16(p + 2);
-    const uint8_t* sl = p + 4;
-    const uint8_t* qs = p + 8;
-    for (int ib = 0; ib < 8; ++ib) {
-        const int ls = ((sl[ib >> 1] >> (4 * (ib & 1))) & 15) | (((sh >> (2 * ib)) & 3) << 4);
-        const float dl = d * (float)(ls - 32);
-        for (int j = 0; j < 16; ++j) {
-            const uint8_t q = qs[16 * ib + j];
-            out[32 * ib + j]      = dl * (float)iq::kvalues_iq4nl[q & 15u];
-            out[32 * ib + 16 + j] = dl * (float)iq::kvalues_iq4nl[q >> 4];
-        }
-    }
-}
-
-inline void dequant_iq1_s_block(const uint8_t* p, float* out) noexcept {
-    const float d = fp16_to_f32(rd_u16(p));
-    const uint8_t* qs = p + 2;
-    const uint8_t* qh = p + 34;
-    for (int ib = 0; ib < 8; ++ib) {
-        const uint16_t qhv = rd_u16(qh + ib * 2);
-        const float dl = d * (float)(2 * ((qhv >> 12) & 7u) + 1);
-        const float delta = (qhv & 0x8000u) ? -0.125f : 0.125f;
-        for (int l = 0; l < 4; ++l) {
-            const uint32_t gidx = (uint32_t)qs[4 * ib + l] | (((uint32_t)(qhv >> (3 * l)) & 7u) << 8);
-            const uint64_t grid = iq::iq1s_grid[gidx];
-            for (int j = 0; j < 8; ++j) {
-                const int8_t gv = (int8_t)((grid >> (8 * j)) & 0xFFu);
-                out[ib * 32 + l * 8 + j] = dl * ((float)gv + delta);
-            }
-        }
-    }
-}
-
+// Q4_0, 18 B / 32 elements: d (fp16) then 16 bytes; element i < 16 is the low nibble of byte i, element i >= 16 the high nibble of byte i-16; value (n-8)*d.
 inline void dequant_q4_0_block(const uint8_t* p, float* out) noexcept {
     const float d = fp16_to_f32(rd_u16(p));
     const uint8_t* qs = p + 2;
-    for (int j = 0; j < 16; ++j) {
-        out[j]      = d * (float)((int)(qs[j] & 15u) - 8);
-        out[j + 16] = d * (float)((int)(qs[j] >> 4)  - 8);
+    for (int i = 0; i < 32; ++i) {
+        const int n = (i < 16) ? (qs[i] & 15) : (qs[i - 16] >> 4);
+        out[i] = d * (float)(n - 8);
     }
 }
 
+// Q4_1, 20 B / 32 elements: d, m (fp16) then 16 nibble bytes laid out as Q4_0; value n*d + m.
 inline void dequant_q4_1_block(const uint8_t* p, float* out) noexcept {
     const float d = fp16_to_f32(rd_u16(p));
     const float m = fp16_to_f32(rd_u16(p + 2));
     const uint8_t* qs = p + 4;
-    for (int j = 0; j < 16; ++j) {
-        out[j]      = d * (float)(qs[j] & 15u) + m;
-        out[j + 16] = d * (float)(qs[j] >> 4)  + m;
+    for (int i = 0; i < 32; ++i) {
+        const int n = (i < 16) ? (qs[i] & 15) : (qs[i - 16] >> 4);
+        out[i] = d * (float)n + m;
     }
 }
 
+// Q5_0, 22 B / 32 elements: d (fp16), qh (32 bits, bit i = 5th bit of element i), 16 nibble bytes laid out as Q4_0; value (n | bit<<4) - 16, times d.
 inline void dequant_q5_0_block(const uint8_t* p, float* out) noexcept {
     const float d = fp16_to_f32(rd_u16(p));
     const uint32_t qh = rd_u32(p + 2);
     const uint8_t* qs = p + 6;
-    for (int j = 0; j < 16; ++j) {
-        const int x0 = (int)((qs[j] & 15u) | (((qh >> j) << 4) & 0x10u)) - 16;
-        const int x1 = (int)((qs[j] >> 4)  | ((qh >> (j + 12)) & 0x10u)) - 16;
-        out[j]      = d * (float)x0;
-        out[j + 16] = d * (float)x1;
+    for (int i = 0; i < 32; ++i) {
+        const int n = (i < 16) ? (qs[i] & 15) : (qs[i - 16] >> 4);
+        const int x = (n | (int)(((qh >> i) & 1u) << 4)) - 16;
+        out[i] = d * (float)x;
     }
 }
 
+// Q5_1, 24 B / 32 elements: d, m (fp16), qh (32 bits), 16 nibble bytes; value (n | bit<<4)*d + m.
 inline void dequant_q5_1_block(const uint8_t* p, float* out) noexcept {
     const float d = fp16_to_f32(rd_u16(p));
     const float m = fp16_to_f32(rd_u16(p + 2));
     const uint32_t qh = rd_u32(p + 4);
     const uint8_t* qs = p + 8;
-    for (int j = 0; j < 16; ++j) {
-        const int x0 = (int)((qs[j] & 15u) | (((qh >> j) << 4) & 0x10u));
-        const int x1 = (int)((qs[j] >> 4)  | ((qh >> (j + 12)) & 0x10u));
-        out[j]      = d * (float)x0 + m;
-        out[j + 16] = d * (float)x1 + m;
+    for (int i = 0; i < 32; ++i) {
+        const int n = (i < 16) ? (qs[i] & 15) : (qs[i - 16] >> 4);
+        const int x = n | (int)(((qh >> i) & 1u) << 4);
+        out[i] = d * (float)x + m;
     }
 }
-
-inline void dequant_iq1_m_block(const uint8_t* p, float* out) noexcept {
-    const uint8_t* qs = p;
-    const uint8_t* qh = p + 32;
-    const uint16_t sc[4] = { rd_u16(p + 48), rd_u16(p + 50), rd_u16(p + 52), rd_u16(p + 54) };
-    const uint16_t scale_u16 = (uint16_t)((sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0u) |
-                                          ((sc[2] >> 4) & 0x0F00u) | (sc[3] & 0xF000u));
-    const float d = fp16_to_f32(scale_u16);
-    for (int ib = 0; ib < 8; ++ib) {
-        const uint16_t sc_ib = (uint16_t)(sc[ib >> 1] >> (6 * (ib & 1)));
-        const float dl1 = d * (float)(2 * (sc_ib & 7u) + 1);
-        const float dl2 = d * (float)(2 * ((sc_ib >> 3) & 7u) + 1);
-        const uint8_t qh0 = qh[2 * ib], qh1 = qh[2 * ib + 1];
-        const uint32_t idx[4] = {
-            (uint32_t)qs[4 * ib + 0] | (((uint32_t)qh0 << 8) & 0x700u),
-            (uint32_t)qs[4 * ib + 1] | (((uint32_t)qh0 << 4) & 0x700u),
-            (uint32_t)qs[4 * ib + 2] | (((uint32_t)qh1 << 8) & 0x700u),
-            (uint32_t)qs[4 * ib + 3] | (((uint32_t)qh1 << 4) & 0x700u)
-        };
-        const float delta[4] = {
-            (qh0 & 0x08u) ? -0.125f : 0.125f,
-            (qh0 & 0x80u) ? -0.125f : 0.125f,
-            (qh1 & 0x08u) ? -0.125f : 0.125f,
-            (qh1 & 0x80u) ? -0.125f : 0.125f
-        };
-        for (int l = 0; l < 4; ++l) {
-            const uint64_t grid = iq::iq1s_grid[idx[l]];
-            const float dl = (l < 2) ? dl1 : dl2;
-            for (int j = 0; j < 8; ++j) {
-                const int8_t gv = (int8_t)((grid >> (8 * j)) & 0xFFu);
-                out[ib * 32 + l * 8 + j] = dl * ((float)gv + delta[l]);
-            }
-        }
-    }
-}
-
 inline bool dequant_row_f32(NcQuantType qt, const uint8_t* src, float* dst, int64_t K) noexcept {
     switch (qt) {
         case NcQuantType::F32:
@@ -666,35 +409,8 @@ inline bool dequant_row_f32(NcQuantType qt, const uint8_t* src, float* dst, int6
         case NcQuantType::Q3_K:
             for (int64_t b = 0; b < K / 256; ++b) dequant_q3_k_block(src + b * 110, dst + b * 256);
             return true;
-        case NcQuantType::IQ2_XXS:
-            for (int64_t b = 0; b < K / 256; ++b) dequant_iq2_xxs_block(src + b * 66, dst + b * 256);
-            return true;
-        case NcQuantType::IQ2_XS:
-            for (int64_t b = 0; b < K / 256; ++b) dequant_iq2_xs_block(src + b * 74, dst + b * 256);
-            return true;
-        case NcQuantType::IQ3_XXS:
-            for (int64_t b = 0; b < K / 256; ++b) dequant_iq3_xxs_block(src + b * 98, dst + b * 256);
-            return true;
         case NcQuantType::Q2_K:
             for (int64_t b = 0; b < K / 256; ++b) dequant_q2_k_block(src + b * 84, dst + b * 256);
-            return true;
-        case NcQuantType::IQ2_S:
-            for (int64_t b = 0; b < K / 256; ++b) dequant_iq2_s_block(src + b * 82, dst + b * 256);
-            return true;
-        case NcQuantType::IQ3_S:
-            for (int64_t b = 0; b < K / 256; ++b) dequant_iq3_s_block(src + b * 110, dst + b * 256);
-            return true;
-        case NcQuantType::IQ4_NL:
-            for (int64_t b = 0; b < K / 32; ++b) dequant_iq4_nl_block(src + b * 18, dst + b * 32);
-            return true;
-        case NcQuantType::IQ4_XS:
-            for (int64_t b = 0; b < K / 256; ++b) dequant_iq4_xs_block(src + b * 136, dst + b * 256);
-            return true;
-        case NcQuantType::IQ1_S:
-            for (int64_t b = 0; b < K / 256; ++b) dequant_iq1_s_block(src + b * 50, dst + b * 256);
-            return true;
-        case NcQuantType::IQ1_M:
-            for (int64_t b = 0; b < K / 256; ++b) dequant_iq1_m_block(src + b * 56, dst + b * 256);
             return true;
         case NcQuantType::Q4_0:
             for (int64_t b = 0; b < K / 32; ++b) dequant_q4_0_block(src + b * 18, dst + b * 32);
@@ -742,7 +458,7 @@ inline void convert_mxfp4_blk_to_ocp(const uint8_t* src, uint8_t* dst_packed, ui
 
 }  // namespace nc_dq
 
-// ---- Clean-room Multi-Shard GGUF v2/v3 Reader ----
+// ---- Multi-Shard GGUF v2/v3 Reader ----
 struct GgufMetaVal {
     uint32_t type = 0;      // 0..12
     uint32_t elem_type = 0; // when type == 9 (array)
