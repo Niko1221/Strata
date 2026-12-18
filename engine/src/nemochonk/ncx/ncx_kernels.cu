@@ -5,6 +5,14 @@
 #include "ncx_codec.cuh"
 
 #include <cstdio>
+#include <cstdlib>
+
+#ifndef NCX_W1R
+#define NCX_W1R 4
+#endif
+#ifndef NCX_W2P
+#define NCX_W2P 4
+#endif
 
 namespace ncx {
 
@@ -23,6 +31,29 @@ __device__ __forceinline__ void fwht128_smem(float* s, int tid) {
     __syncthreads();
     s[tid] *= 0.08838834764831845f;  // 1/sqrt(128)
     __syncthreads();
+}
+
+// Normalised 128-point Walsh-Hadamard transform of 128 values held by one warp (lane owns elements 4*lane .. 4*lane+3)
+__device__ __forceinline__ void warp_fwht128(float (&v)[4], int lane) {
+    float a = v[0] + v[1], b = v[0] - v[1], c = v[2] + v[3], d = v[2] - v[3];
+    v[0] = a + c; v[2] = a - c; v[1] = b + d; v[3] = b - d;
+    #pragma unroll
+    for (int sh = 1; sh < 32; sh <<= 1) {
+        const bool up = (lane & sh) != 0;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float o = __shfl_xor_sync(0xffffffffu, v[i], sh);
+            v[i] = up ? (o - v[i]) : (v[i] + o);
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] *= 0.08838834764831845f;
+}
+
+__device__ __forceinline__ float act_relu2(float x, float clamp_scale) {
+    const float c = clamp_scale * tanhf(x / clamp_scale);
+    const float r = c > 0.f ? c : 0.f;
+    return r * r;
 }
 
 template <typename OutT> __device__ __forceinline__ OutT cvt_out(float v);
@@ -89,25 +120,47 @@ __global__ void k_latent_prep(const __nv_bfloat16* __restrict__ z, int L, float*
 
 // W1: h[p][r] = dot(row r of w1 (4096 x 768), x), one warp per row; grid (4096/8, P)
 __global__ void k_expert_w1(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
-                            const float* __restrict__ zp, const float* __restrict__ zh, const uint8_t* __restrict__ e8p, int K10,
+                            const __nv_bfloat16* __restrict__ zb, const uint8_t* __restrict__ e8p, int K10,
                             float* __restrict__ h) {
     constexpr int ROWS = 4096, COLS = 768;
     __shared__ __align__(16) float xs[COLS];
     const int p = pl ? pl[blockIdx.y] : blockIdx.y;
     const int t = p / K10;
     const ExpDesc d = tab[ids[p]];
-    const float* x = (d.flags & 1) ? (zh + (size_t)t * COLS) : (zp + (size_t)t * COLS);
-    for (int i = threadIdx.x; i < COLS; i += blockDim.x) xs[i] = x[i];
-    __syncthreads();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int r = blockIdx.x * 8 + warp;
-    if (r >= ROWS) return;
-    float acc = 0.f;
+    if (warp < COLS / 128) {  // latent chunk of 128 -> (optionally H-transformed) float in smem
+        float v[4];
+        const __nv_bfloat16* zr = zb + (size_t)t * COLS + warp * 128 + lane * 4;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = __bfloat162float(zr[i]);
+        if (d.flags & 1) warp_fwht128(v, lane);
+        *reinterpret_cast<float4*>(xs + warp * 128 + lane * 4) = make_float4(v[0], v[1], v[2], v[3]);
+    }
+    __syncthreads();
+    const int r0 = (blockIdx.x * 8 + warp) * NCX_W1R;
+    float acc[NCX_W1R];
+    SbRaw rr[NCX_W1R][COLS / 256];
     #pragma unroll
-    for (int sbi = 0; sbi < COLS / 256; ++sbi) acc += lane_dot_sb(d.c1, d.base, ROWS, COLS, r, sbi, xs + sbi * 256, lane, e8p);
+    for (int j = 0; j < NCX_W1R; ++j)
+        #pragma unroll
+        for (int sbi = 0; sbi < COLS / 256; ++sbi) sb_load1(d.c1, d.base, ROWS, COLS, r0 + j, sbi, lane, rr[j][sbi]);
     #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
-    if (lane == 0) h[(size_t)p * ROWS + r] = acc;
+    for (int j = 0; j < NCX_W1R; ++j)
+        #pragma unroll
+        for (int sbi = 0; sbi < COLS / 256; ++sbi) sb_load2(d.c1, rr[j][sbi], e8p);
+    #pragma unroll
+    for (int j = 0; j < NCX_W1R; ++j) {
+        acc[j] = 0.f;
+        #pragma unroll
+        for (int sbi = 0; sbi < COLS / 256; ++sbi) acc[j] += sb_dot(d.c1, rr[j][sbi], xs + sbi * 256, lane);
+    }
+    #pragma unroll
+    for (int j = 0; j < NCX_W1R; ++j) {
+        float v = acc[j];
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if (lane == 0) h[(size_t)p * ROWS + r0 + j] = v;
+    }
 }
 
 // a = clamped relu^2 of h, then (when the w2 matrix wants it) FWHT128 over the 4096; block per pair, 128 threads
@@ -137,37 +190,54 @@ __global__ void k_expert_act(const ExpDesc* __restrict__ tab, const int* __restr
 
 // W2: y[p][r] = dot(row r of w2 (768 x 4096), a[p]); grid (768/8, P)
 __global__ void k_expert_w2(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
-                            const float* __restrict__ a, const uint8_t* __restrict__ e8p, float* __restrict__ y) {
+                            const float* __restrict__ hbuf, float clamp_scale, const uint8_t* __restrict__ e8p, float* __restrict__ y) {
     constexpr int ROWS = 768, COLS = 4096;
     extern __shared__ __align__(16) float xs[];  // 4096 floats
     const int p = pl ? pl[blockIdx.y] : blockIdx.y;
     const ExpDesc d = tab[ids[p]];
-    for (int i = threadIdx.x; i < COLS; i += blockDim.x) xs[i] = a[(size_t)p * COLS + i];
-    __syncthreads();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const uint8_t* base = d.base + d.w2off;
-    const int r0 = blockIdx.x * 8;
-    __shared__ float part[8][8];
-    // warp w owns superblocks w and w+8 of the 16 of a row, for all 8 rows of the block (16 independent load chains)
-    float acc[8];
-    #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        acc[j] = lane_dot_sb(d.c2, base, ROWS, COLS, r0 + j, warp, xs + warp * 256, lane, e8p) +
-                 lane_dot_sb(d.c2, base, ROWS, COLS, r0 + j, warp + 8, xs + (warp + 8) * 256, lane, e8p);
-    }
-    #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        float v = acc[j];
-        #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-        if (lane == 0) part[warp][j] = v;
+    // a = clamped relu^2 of the w1 output, (optionally) H-transformed per 128 chunk, straight into smem
+    for (int ch = warp; ch < COLS / 128; ch += 8) {
+        const float4 hv = *reinterpret_cast<const float4*>(hbuf + (size_t)p * COLS + ch * 128 + lane * 4);
+        float v[4] = {act_relu2(hv.x, clamp_scale), act_relu2(hv.y, clamp_scale), act_relu2(hv.z, clamp_scale), act_relu2(hv.w, clamp_scale)};
+        if (d.flags & 2) warp_fwht128(v, lane);
+        *reinterpret_cast<float4*>(xs + ch * 128 + lane * 4) = make_float4(v[0], v[1], v[2], v[3]);
     }
     __syncthreads();
-    if (threadIdx.x < 8) {
-        float s = 0.f;
+    const uint8_t* base = d.base + d.w2off;
+    __shared__ float part[8][8];
+    // warp w owns superblocks w and w+8 of the 16 of a row, for all 8 rows of a pass (16 independent load chains per pass)
+    for (int ps = 0; ps < NCX_W2P; ++ps) {
+        const int r0 = (blockIdx.x * NCX_W2P + ps) * 8;
+        float acc[8];
+        SbRaw rr[8][2];
         #pragma unroll
-        for (int w = 0; w < 8; ++w) s += part[w][threadIdx.x];
-        y[(size_t)p * ROWS + r0 + threadIdx.x] = s;
+        for (int j = 0; j < 8; ++j) {
+            sb_load1(d.c2, base, ROWS, COLS, r0 + j, warp, lane, rr[j][0]);
+            sb_load1(d.c2, base, ROWS, COLS, r0 + j, warp + 8, lane, rr[j][1]);
+        }
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            sb_load2(d.c2, rr[j][0], e8p);
+            sb_load2(d.c2, rr[j][1], e8p);
+        }
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) acc[j] = sb_dot(d.c2, rr[j][0], xs + warp * 256, lane) + sb_dot(d.c2, rr[j][1], xs + (warp + 8) * 256, lane);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            float v = acc[j];
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+            if (lane == 0) part[warp][j] = v;
+        }
+        __syncthreads();
+        if (threadIdx.x < 8) {
+            float s = 0.f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) s += part[w][threadIdx.x];
+            y[(size_t)p * ROWS + r0 + threadIdx.x] = s;
+        }
+        __syncthreads();
     }
 }
 
@@ -182,19 +252,18 @@ __global__ void k_expert_combine(const float* __restrict__ y, const float* __res
 }
 
 void (*g_probe)(const char*) = nullptr;
+int g_expert_mode = 0;  // kbench only: 1 = w1 kernel only, 2 = w2 kernel only
 void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaStream_t st) {
-    k_latent_prep<<<T, 128, 0, st>>>(z, 768, sc.zp, sc.zh);
+    sc.z = z;  // the latent transform now happens inside the w1 kernel (no separate launch)
 }
 // run the pairs in d_pairs[0..np) (or all T*K10 pairs when d_pairs == nullptr); tab is indexed by expert id
 void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale,
                          const uint8_t* e8p, ExpertScratch& sc, cudaStream_t st) {
     if (np <= 0) return;
     if (g_probe) g_probe("x_prep");
-    k_expert_w1<<<dim3(4096 / 8, np), 256, 0, st>>>(tab, d_ids, d_pairs, sc.zp, sc.zh, e8p, K10, sc.h);
+    if (g_expert_mode != 2) k_expert_w1<<<dim3(4096 / (8 * NCX_W1R), np), 256, 0, st>>>(tab, d_ids, d_pairs, sc.z, e8p, K10, sc.h);
     if (g_probe) g_probe("x_w1");
-    k_expert_act<<<dim3(32, np), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.a);
-    if (g_probe) g_probe("x_act");
-    k_expert_w2<<<dim3(768 / 8, np), 256, 4096 * sizeof(float), st>>>(tab, d_ids, d_pairs, sc.a, e8p, sc.y);
+    if (g_expert_mode != 1) k_expert_w2<<<dim3(768 / (8 * NCX_W2P), np), 256, 4096 * sizeof(float), st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, e8p, sc.y);
     if (g_probe) g_probe("x_w2");
 }
 void launch_expert_combine(const float* y, const float* wts, int T, int K10, __nv_bfloat16* z_out, cudaStream_t st) {
@@ -245,9 +314,10 @@ void launch_xprep(const __nv_bfloat16* x, int M, int K, bool fwht, float* xh, cu
     k_xprep<<<dim3(K / 128, M), 128, 0, st>>>(x, K, fwht ? 1 : 0, xh);
 }
 
-template <int MT, typename OutT>
+template <int MT, int KT, typename OutT>
 __global__ void k_gemv_q8(const int8_t* __restrict__ q, const float* __restrict__ sc, const float* __restrict__ xh, int M, int N,
-                          int K, OutT* __restrict__ y) {
+                          int K_unused, OutT* __restrict__ y) {
+    constexpr int K = KT;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row = blockIdx.x * 8 + warp;
     if (row >= N) return;
@@ -256,9 +326,10 @@ __global__ void k_gemv_q8(const int8_t* __restrict__ q, const float* __restrict_
     for (int m = 0; m < MT; ++m) acc[m] = 0.f;
     const int8_t* qr = q + (size_t)row * K;
     const float* sr = sc + (size_t)row * (K >> 6);
+    #pragma unroll
     for (int c = 0; c < K; c += 512) {
         const int base = c + lane * 16;
-        const uint4 qq = *reinterpret_cast<const uint4*>(qr + base);
+        const uint4 qq = __ldcs(reinterpret_cast<const uint4*>(qr + base));
         const float e = sr[base >> 6];
         const int8_t* qb = reinterpret_cast<const int8_t*>(&qq);
         #pragma unroll
@@ -289,16 +360,96 @@ __global__ void k_gemv_q8(const int8_t* __restrict__ q, const float* __restrict_
 template <typename OutT>
 static void gemv_dispatch(const int8_t* q, const float* sc, const float* xh, int M, int N, int K, OutT* y, cudaStream_t st) {
     const dim3 grid((N + 7) / 8);
-    if (M <= 1) k_gemv_q8<1, OutT><<<grid, 256, 0, st>>>(q, sc, xh, M, N, K, y);
-    else if (M <= 2) k_gemv_q8<2, OutT><<<grid, 256, 0, st>>>(q, sc, xh, M, N, K, y);
-    else if (M <= 4) k_gemv_q8<4, OutT><<<grid, 256, 0, st>>>(q, sc, xh, M, N, K, y);
-    else k_gemv_q8<8, OutT><<<grid, 256, 0, st>>>(q, sc, xh, M, N, K, y);
+#define NCX_GEMV_MT(MTV, KTV) k_gemv_q8<MTV, KTV, OutT><<<grid, 256, 0, st>>>(q, sc, xh, M, N, K, y)
+#define NCX_GEMV_K(MTV)                                                                   \
+    switch (K) {                                                                          \
+        case 1536: NCX_GEMV_MT(MTV, 1536); break;                                         \
+        case 3072: NCX_GEMV_MT(MTV, 3072); break;                                         \
+        case 4096: NCX_GEMV_MT(MTV, 4096); break;                                         \
+        case 6144: NCX_GEMV_MT(MTV, 6144); break;                                         \
+        case 12288: NCX_GEMV_MT(MTV, 12288); break;                                       \
+        default: std::fprintf(stderr, "gemv: unsupported K=%d\n", K); std::abort();       \
+    }
+    if (M <= 1) { NCX_GEMV_K(1) }
+    else if (M <= 2) { NCX_GEMV_K(2) }
+    else if (M <= 4) { NCX_GEMV_K(4) }
+    else { NCX_GEMV_K(8) }
+#undef NCX_GEMV_K
+#undef NCX_GEMV_MT
 }
 void launch_gemv_q8_bf16(const int8_t* q, const float* sc, const float* xh, int M, int N, int K, __nv_bfloat16* y, cudaStream_t st) {
     gemv_dispatch<__nv_bfloat16>(q, sc, xh, M, N, K, y, st);
 }
 void launch_gemv_q8_f32(const int8_t* q, const float* sc, const float* xh, int M, int N, int K, float* y, cudaStream_t st) {
     gemv_dispatch<float>(q, sc, xh, M, N, K, y, st);
+}
+
+// Fused single-token GEMV: the block first turns x (bf16) into float in smem - optionally through the clamped relu^2 and the
+// 128-point Hadamard transform - then every warp does its rows of the int8 matrix. Saves the xprep / relu^2 launches.
+template <int KT, bool ACT, typename OutT>
+__global__ void k_gemv_q8f(const int8_t* __restrict__ q, const float* __restrict__ sc, const __nv_bfloat16* __restrict__ x, int N, int fwht,
+                           float clamp_scale, OutT* __restrict__ y) {
+    constexpr int K = KT;
+    __shared__ __align__(16) float xs[K];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    for (int ch = warp; ch < K / 128; ch += 8) {
+        float v[4];
+        const __nv_bfloat16* xr = x + ch * 128 + lane * 4;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float f = __bfloat162float(xr[i]);
+            v[i] = ACT ? act_relu2(f, clamp_scale) : f;
+        }
+        if (fwht) warp_fwht128(v, lane);
+        *reinterpret_cast<float4*>(xs + ch * 128 + lane * 4) = make_float4(v[0], v[1], v[2], v[3]);
+    }
+    __syncthreads();
+    const int row = blockIdx.x * 8 + warp;
+    if (row >= N) return;
+    float acc = 0.f;
+    const int8_t* qr = q + (size_t)row * K;
+    const float* sr = sc + (size_t)row * (K >> 6);
+    #pragma unroll
+    for (int c = 0; c < K; c += 512) {
+        const int base = c + lane * 16;
+        const uint4 qq = __ldcs(reinterpret_cast<const uint4*>(qr + base));
+        const float e = sr[base >> 6];
+        const int8_t* qb = reinterpret_cast<const int8_t*>(&qq);
+        const float4* xp = reinterpret_cast<const float4*>(xs + base);
+        float s = 0.f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float4 xv = xp[i];
+            s = fmaf((float)qb[4 * i + 0], xv.x, s);
+            s = fmaf((float)qb[4 * i + 1], xv.y, s);
+            s = fmaf((float)qb[4 * i + 2], xv.z, s);
+            s = fmaf((float)qb[4 * i + 3], xv.w, s);
+        }
+        acc = fmaf(e, s, acc);
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    if (lane == 0) y[row] = cvt_out<OutT>(acc);
+}
+bool gemv_fused_supported(int K) { return K == 1536 || K == 3072 || K == 4096 || K == 6144; }
+template <bool ACT, typename OutT>
+static void gemv_fused_dispatch(const int8_t* q, const float* sc, const __nv_bfloat16* x, int N, int K, bool fwht, float cs, OutT* y, cudaStream_t st) {
+    const dim3 grid((N + 7) / 8);
+    switch (K) {
+        case 1536: k_gemv_q8f<1536, ACT, OutT><<<grid, 256, 0, st>>>(q, sc, x, N, fwht ? 1 : 0, cs, y); break;
+        case 3072: k_gemv_q8f<3072, ACT, OutT><<<grid, 256, 0, st>>>(q, sc, x, N, fwht ? 1 : 0, cs, y); break;
+        case 4096: k_gemv_q8f<4096, ACT, OutT><<<grid, 256, 0, st>>>(q, sc, x, N, fwht ? 1 : 0, cs, y); break;
+        case 6144: k_gemv_q8f<6144, ACT, OutT><<<grid, 256, 0, st>>>(q, sc, x, N, fwht ? 1 : 0, cs, y); break;
+        default: std::fprintf(stderr, "fused gemv: unsupported K=%d\n", K); std::abort();
+    }
+}
+void launch_gemv_q8f_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* x, int N, int K, bool fwht, bool act, float cs, __nv_bfloat16* y,
+                          cudaStream_t st) {
+    if (act) gemv_fused_dispatch<true, __nv_bfloat16>(q, sc, x, N, K, fwht, cs, y, st);
+    else gemv_fused_dispatch<false, __nv_bfloat16>(q, sc, x, N, K, fwht, cs, y, st);
+}
+void launch_gemv_q8f_f32(const int8_t* q, const float* sc, const __nv_bfloat16* x, int N, int K, bool fwht, float* y, cudaStream_t st) {
+    gemv_fused_dispatch<false, float>(q, sc, x, N, K, fwht, 0.f, y, st);
 }
 
 // q8 -> BF16 [N,K] (with the inverse FWHT128 over the columns), block per row

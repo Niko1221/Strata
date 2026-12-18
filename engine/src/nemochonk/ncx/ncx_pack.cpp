@@ -316,6 +316,8 @@ bool Pack::open(const std::string& p, std::string& err) {
     if (const Json* a = manifest.get("all_megatron_layer_ids")) for (auto& v : a->arr) layer_ids.push_back((int)v.i64());
     if (const Json* a = manifest.get("moe_layer_ids")) for (auto& v : a->arr) moe_ids.push_back((int)v.i64());
     if (const Json* a = manifest.get("num_experts_per_layer")) n_experts = (int)a->i64();
+    else if (const Json* a2 = manifest.get("num_experts")) n_experts = (int)a2->i64();  // DMTP5 pack
+    if (moe_ids.empty() && n_experts > 0 && sec_len[3] > 0) moe_ids.push_back(0);  // single MTP MoE block
     // Section 1 trunk tensors
     if (const Json* tt = manifest.get("trunk_tensors")) {
         for (auto& j : tt->arr) {
