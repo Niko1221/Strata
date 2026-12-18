@@ -486,8 +486,12 @@ struct Engine {
     bool load(const std::string& path, int ctx, int tmax);
     void setup_experts();
     void run_moe_pool(Layer& l, int T);
-    void fetch_expert(int g, int slot);
+    void fetch_expert(int g, int slot, cudaStream_t s = nullptr);
     int pick_victim(const std::vector<char>& protect, bool allow_hot);
+    // nc-vast: copy/compute overlap for pool-mode expert misses (acfg.overlap_copy): the misses of a layer are copied on `cp`
+    // while the resident experts (decode) / the previous group (prefill) compute on `st`
+    cudaStream_t cp = nullptr;
+    cudaEvent_t ev_cp[2] = {}, ev_st[2] = {};
     void forward(const int* ids, int T);
     void run_gdp(Layer& l, int T);
     void run_dsa(Dsa& d, int p0, int T);
@@ -524,6 +528,8 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                      p.state, p.scratch, p.experts, p.full ? "full" : "pool ", p.full ? "" : std::to_string(p.nslots).c_str(), p.total, p.budget);
     }
     CK(cudaStreamCreate(&st));
+    CK(cudaStreamCreateWithFlags(&cp, cudaStreamNonBlocking));
+    for (int i = 0; i < 2; ++i) { CK(cudaEventCreateWithFlags(&ev_cp[i], cudaEventDisableTiming)); CK(cudaEventCreateWithFlags(&ev_st[i], cudaEventDisableTiming)); }
     if (cublasCreate(&cb) != CUBLAS_STATUS_SUCCESS) { std::fprintf(stderr, "cublasCreate failed\n"); return false; }
     cublasSetStream(cb, st);
     CK(cudaMalloc(&d_cublas_ws, 32u << 20));
@@ -844,7 +850,8 @@ void Engine::setup_experts() {
                  now_s() - t0);
 }
 
-void Engine::fetch_expert(int g, int slot) {
+void Engine::fetch_expert(int g, int slot, cudaStream_t fs) {
+    if (!fs) fs = st;
     const ncx::Expert& x = pack.experts[(size_t)g];
     const uint8_t* src;
     if (tier.pin_off[(size_t)g] >= 0) src = tier.h_pin + tier.pin_off[(size_t)g];
@@ -861,13 +868,13 @@ void Engine::fetch_expert(int g, int slot) {
         if (tier.stage_used[si]) CK(cudaEventSynchronize(tier.stage_ev[si]));
         uint8_t* hb = tier.h_stage + (size_t)si * tier.slot_bytes;
         if (!pack.pread_all(hb, x.off, x.bytes)) { std::fprintf(stderr, "expert read failed\n"); std::exit(8); }
-        CK(cudaMemcpyAsync(tier.d_pool + (size_t)slot * tier.slot_bytes, hb, x.bytes, cudaMemcpyHostToDevice, st));
-        CK(cudaEventRecord(tier.stage_ev[si], st));
+        CK(cudaMemcpyAsync(tier.d_pool + (size_t)slot * tier.slot_bytes, hb, x.bytes, cudaMemcpyHostToDevice, fs));
+        CK(cudaEventRecord(tier.stage_ev[si], fs));
         tier.stage_used[si] = true;
         tier.fetch_bytes += x.bytes;
         return;
     }
-    CK(cudaMemcpyAsync(tier.d_pool + (size_t)slot * tier.slot_bytes, src, x.bytes, cudaMemcpyHostToDevice, st));
+    CK(cudaMemcpyAsync(tier.d_pool + (size_t)slot * tier.slot_bytes, src, x.bytes, cudaMemcpyHostToDevice, fs));
     tier.fetch_bytes += x.bytes;
 }
 
@@ -914,6 +921,67 @@ void Engine::run_moe_pool(Layer& l, int T) {
         CK(cudaMemcpyAsync(d_pairs, pairs.data(), pairs.size() * 4, cudaMemcpyHostToDevice, st));
         ncx::launch_expert_pairs(d_tab, d_topk_ids, d_pairs, (int)pairs.size(), TOPK, CLAMP, d_e8p, xs, st);
     };
+    // nc-vast: overlapped copies (acfg.overlap_copy). The misses are copied on `cp` while `st` computes the resident experts
+    // (decode) or the previous group (prefill, scratch region split in two halves, double buffered).
+    if (acfg.overlap_copy && !missing.empty()) {
+        const int cap_hot = tier.nslots - tier.nscratch;
+        if (!decode_like || (int)missing.size() <= cap_hot) {
+            std::vector<char> protect((size_t)tier.nslots, 0);
+            for (int e : resident) {
+                const int s = tier.res[(size_t)(base_g + e)];
+                protect[(size_t)s] = 1;
+                tier.last[(size_t)s] = tier.clock++;
+                ++tier.hits;
+            }
+            const int half = decode_like ? cap_hot : std::max(1, tier.nscratch / 2);
+            std::vector<std::vector<int>> groups;
+            for (size_t i0 = 0; i0 < missing.size(); i0 += (size_t)half)
+                groups.emplace_back(missing.begin() + (long)i0, missing.begin() + (long)std::min(missing.size(), i0 + (size_t)half));
+            auto issue = [&](size_t k) {  // choose the slots of group k and start its copies on cp
+                const int h = (int)(k & 1);
+                if (!decode_like && k >= 2) CK(cudaStreamWaitEvent(cp, ev_st[h], 0));  // the slots of group k-2 are free once its compute is done
+                int nxt = (tier.nslots - tier.nscratch) + h * half;
+                for (int e : groups[k]) {
+                    const int g = base_g + e;
+                    int s;
+                    if (decode_like) {
+                        s = pick_victim(protect, true);
+                        if (s < 0) { std::fprintf(stderr, "expert pool deadlock (overlap)\n"); std::exit(7); }
+                        protect[(size_t)s] = 1;
+                    } else {
+                        s = nxt++;
+                    }
+                    if (tier.slot_g[(size_t)s] >= 0) tier.res[(size_t)tier.slot_g[(size_t)s]] = -1;
+                    fetch_expert(g, s, cp);
+                    tier.res[(size_t)g] = s;
+                    tier.slot_g[(size_t)s] = g;
+                    tier.last[(size_t)s] = tier.clock++;
+                    ++tier.misses;
+                    if (!decode_like) ++tier.scratch_fetch;
+                }
+                CK(cudaEventRecord(ev_cp[h], cp));
+            };
+            issue(0);
+            if (!resident.empty()) run_group(resident);  // computes while group 0 is copied
+            for (size_t k = 0; k < groups.size(); ++k) {
+                if (k + 1 < groups.size()) issue(k + 1);
+                CK(cudaStreamWaitEvent(st, ev_cp[k & 1], 0));
+                run_group(groups[k]);
+                if (!decode_like) {
+                    CK(cudaEventRecord(ev_st[k & 1], st));
+                    for (int e : groups[k]) {  // scratch slots are not kept
+                        const int g = base_g + e;
+                        const int s = tier.res[(size_t)g];
+                        tier.res[(size_t)g] = -1;
+                        tier.slot_g[(size_t)s] = -1;
+                        tier.last[(size_t)s] = 0;
+                    }
+                }
+            }
+            ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
+            return;
+        }
+    }
     // resident experts first: no copies
     if (!resident.empty()) {
         for (int e : resident) { tier.last[(size_t)tier.res[(size_t)(base_g + e)]] = tier.clock++; ++tier.hits; }

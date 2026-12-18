@@ -62,6 +62,7 @@ struct ArchConfig {
     int scratch_div = 8;        // scratch region = nslots / scratch_div ...
     int scratch_min = 16, scratch_max = 128;  // ... clamped to [min, max] slots
     double reserve_gib = 0.375; // VRAM kept free beyond the plan
+    bool overlap_copy = false;  // pool mode: copy the missed experts on a second stream while the resident ones compute (nc-vast)
     // --- drafting policy ---
     bool drafting_default_on = false;  // DMTP-5 is off by default until it measures faster than plain decode on this class
     float dcut = 0.22f;
@@ -141,6 +142,7 @@ inline void arch_apply_env(ArchConfig& k) {
     k.scratch_div = env_int("NCX_SCRATCH_DIV", k.scratch_div);
     k.scratch_max = env_int("NCX_SCRATCH_MAX", k.scratch_max);
     if (const char* v = std::getenv("NCX_RESERVE_GIB")) k.reserve_gib = std::atof(v);
+    if (const char* v = std::getenv("NCX_OVERLAP")) k.overlap_copy = std::atoi(v) != 0;
     if (const char* v = std::getenv("NCX_DRAFT")) k.drafting_default_on = std::atoi(v) != 0;
     if (const char* v = std::getenv("NCX_DCUT")) k.dcut = (float)std::atof(v);
     k.default_tmax = env_int("NCX_TMAX", k.default_tmax);
