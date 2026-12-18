@@ -13,6 +13,7 @@
 #include "nc_kernels.cuh"
 #include "ncx_kernels.hpp"
 #include "ncx_pack.hpp"
+#include "ncx_vision.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -159,6 +160,7 @@ struct Engine {
     int32_t* h_ids = nullptr;       // pinned [Tmax*10]
     size_t planned_bytes = 0, used_scratch = 0;
     double plan_total_gib = 0;
+    double vision_gib_plan = 0;  // Vision pack VRAM counted in the plan when the encoder runs on the GPU (>= 22 GiB budget)
     bool want_golden = false;
     std::vector<ncx::ExpDesc> h_tab_meta;  // per global expert: codecs, flags, w2 offset (base filled per use)
     uint8_t* d_stage = nullptr;
@@ -193,6 +195,9 @@ struct Engine {
     // ---- optional per-phase GPU timing (NCX_PROF=1): intervals between event marks attributed to the tag of the later mark
     bool use_graph = std::getenv("NCX_NO_GRAPH") == nullptr;
     bool use_fused = std::getenv("NCX_NO_FUSED") == nullptr;
+    bool img_active = false;
+    std::vector<uint16_t> img_emb;  // [img_count, 3072] bf16 rows from the vision encoder
+    size_t img_count = 0, img_next = 0;
     std::vector<std::pair<uint64_t, cudaGraphExec_t>> seg_graphs;
     int32_t* d_amax_id = nullptr;
     float* d_amax_val = nullptr;
@@ -365,6 +370,9 @@ struct Engine {
         for (int t = 0; t < T; ++t) std::memcpy(h_emb_raw + (size_t)t * emb_row_bytes, emb_host.data() + (size_t)ids[t] * emb_row_bytes, emb_row_bytes);
         CK(cudaMemcpyAsync(d_emb_raw, h_emb_raw, (size_t)T * emb_row_bytes, cudaMemcpyHostToDevice, st));
         ncx::launch_decode_bf16(embed_t->code, d_emb_raw, T, H, embed_t->fwht, d_e8p, d_emb, st);
+        if (img_active)  // [IMG] (id 10) positions take the next row of the vision encoder output
+            for (int t = 0; t < T; ++t)
+                if (ids[t] == 10 && img_next < img_count) { CK(cudaMemcpyAsync(d_emb + (size_t)t * H, img_emb.data() + img_next * H, (size_t)H * 2, cudaMemcpyHostToDevice, st)); ++img_next; }
     }
 
     // Metadata-only plan of the start VRAM (no GPU needed): trunk + state + scratch + expert tier + CUDA context.
@@ -424,7 +432,7 @@ struct Engine {
         p.scratch = sc / GIB;
         const double budget = (cap_gib > 0 ? std::min(total_gib, cap_gib) : total_gib);
         p.budget = budget;
-        const double fixed = p.ctx_gib + p.trunk + p.state + p.scratch;
+        const double fixed = p.ctx_gib + p.trunk + p.state + p.scratch + vision_gib_plan;
         const double avail = budget - fixed - 0.375;
         if (e_total / GIB + 0.0625 <= avail) { p.full = true; p.experts = e_total / GIB; }
         else {
@@ -709,7 +717,7 @@ void Engine::setup_experts() {
     const size_t used_now = tb - fb;
     size_t budget_total = tb;
     if (vram_cap_gib > 0) budget_total = std::min<size_t>(tb, (size_t)(vram_cap_gib * 1073741824.0));
-    const size_t reserve = (size_t)(384ull << 20);
+    const size_t reserve = (size_t)(384ull << 20) + (size_t)(vision_gib_plan * 1073741824.0);
     const size_t avail = budget_total > used_now + reserve ? budget_total - used_now - reserve : 0;
     uint32_t max_slab = 0;
     for (auto& x : pack.experts) max_slab = std::max(max_slab, x.bytes);
@@ -1199,7 +1207,8 @@ int cmd_s5check(const std::string& model) {
 
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: ncx s5check|run|golden|dumptaps --model PACK ...\n"); return 1; }
-    std::string cmd = argv[1], model, ids_s, prompts, out, taps, teacher_dir, dmtp_path;
+    std::string cmd = argv[1], model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file;
+    bool vision_gpu = false;
     int gen = 0, max_prompts = 1 << 30, ctx = 8192, tmax = 512, first = 0;
     double vram_cap = 0, ram_gib_arg = -1, plan_total = 0;
     for (int i = 2; i < argc; ++i) {
@@ -1212,6 +1221,10 @@ int main(int argc, char** argv) {
         else if (a == "--out") out = nx();
         else if (a == "--teacher-dir") teacher_dir = nx();
         else if (a == "--dmtp5") dmtp_path = nx();
+        else if (a == "--vision") vision_pack = nx();
+        else if (a == "--vision-mode") vision_mode = nx();
+        else if (a == "--image") image_path = nx();
+        else if (a == "--ids-file") ids_file = nx();
         else if (a == "--taps") taps = nx();
         else if (a == "--max-prompts") max_prompts = std::atoi(nx().c_str());
         else if (a == "--first-prompt") first = std::atoi(nx().c_str());
@@ -1242,8 +1255,62 @@ int main(int argc, char** argv) {
     e.vram_cap_gib = vram_cap;
     e.ram_gib = ram_gib_arg;
     e.want_golden = (cmd == "golden");
+    {
+        // owner rule: the vision encoder runs on the CPU below 24 GB of VRAM (22 GiB cut: a 24 GB card reports ~23.5 GiB), on the GPU above
+        size_t fb = 0, tb = 0;
+        CK(cudaSetDevice(0));
+        cudaMemGetInfo(&fb, &tb);
+        const double budget = (vram_cap > 0 ? std::min(vram_cap, tb / 1073741824.0) : tb / 1073741824.0);
+        vision_gpu = vision_mode == "gpu" || (vision_mode == "auto" && budget >= 22.0);
+        if (!vision_pack.empty() && vision_gpu) e.vision_gib_plan = 1.9;
+    }
     if (!e.load(model, ctx, tmax)) return 1;
     if (!dmtp_path.empty() && !e.load_dmtp(dmtp_path)) return 1;
+    if (cmd == "image") {
+        // image --vision VPACK [--vision-mode auto|gpu|cpu] --image PATH --ids-file F (prompt ids with the [IMG]=10 placeholders) --gen N
+        if (vision_pack.empty() || image_path.empty() || ids_file.empty()) { std::fprintf(stderr, "image needs --vision, --image, --ids-file\n"); return 1; }
+        std::ifstream f(ids_file);
+        std::stringstream ss;
+        ss << f.rdbuf();
+        std::vector<int> ids = parse_ids(ss.str());
+        NcxVision v;
+        std::string err;
+        double tl = now_s();
+        if (!v.load(vision_pack, vision_gpu, err)) { std::fprintf(stderr, "vision load: %s\n", err.c_str()); return 1; }
+        std::vector<float> chw;
+        int ih = 0, iw = 0;
+        if (!ncx_load_image_rgb(image_path, 0, 0, chw, &ih, &iw)) { std::fprintf(stderr, "cannot read image %s\n", image_path.c_str()); return 1; }
+        int gh = 0, gw = 0;
+        double te = now_s();
+        if (!v.encode(chw.data(), ih, iw, e.img_emb, gh, gw, err)) { std::fprintf(stderr, "vision encode: %s\n", err.c_str()); return 1; }
+        size_t n10 = 0;
+        for (int t : ids) n10 += (t == 10);
+        std::fprintf(stderr, "[ncx] vision %s: image %dx%d -> %dx%d merged grid = %d tokens in %.3fs (load %.1fs); vision VRAM %.2f GiB RAM %.2f GiB; prompt has %zu [IMG] tokens\n",
+                     v.on_gpu() ? "GPU" : "CPU", ih, iw, gh, gw, gh * gw, now_s() - te, te - tl, v.vram_bytes() / 1073741824.0, v.ram_bytes() / 1073741824.0, n10);
+        if (n10 != (size_t)gh * gw) { std::fprintf(stderr, "prompt [IMG] count %zu != %d image tokens\n", n10, gh * gw); return 1; }
+        e.img_count = (size_t)gh * gw;
+        e.img_next = 0;
+        e.img_active = true;
+        e.reset();
+        std::vector<float> row(VOCAB);
+        double t0 = now_s();
+        for (size_t o = 0; o < ids.size(); o += (size_t)tmax) {
+            int T = (int)std::min<size_t>((size_t)tmax, ids.size() - o);
+            e.forward(ids.data() + o, T);
+            if (o + T == ids.size()) e.logits(T - 1, 1);
+        }
+        int last = e.argmax_row0();
+        std::printf("prefill %zu tokens %.3fs\nIMGGEN:", ids.size(), now_s() - t0);
+        for (int g = 0; g < gen; ++g) {
+            std::printf(" %d", last);
+            if (last == 2) break;
+            e.forward(&last, 1);
+            e.logits(0, 1);
+            last = e.argmax_row0();
+        }
+        std::printf("\n");
+        return 0;
+    }
     if (cmd == "kbench") {
         // kbench: time launch_expert_pairs for T tokens x 10 experts of one codec pair class (all layers' slabs are resident in FULL mode)
         if (!e.tier.full) { std::fprintf(stderr, "kbench needs full mode\n"); return 1; }
