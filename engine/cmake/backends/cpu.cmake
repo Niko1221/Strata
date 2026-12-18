@@ -333,6 +333,9 @@ else()
               src/kernels/cpu/expert_layout.cpp src/kernels/cpu/hadamard.cpp)
 endif()
 target_include_directories(strata_kernels_cpu PUBLIC include)
+if(WIN32)
+  target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/aux_cpus_win.cpp)   # --aux-cpus
+endif()
 # expert_layout.cpp (above) names the AVX1 rung of the Q2_0 rows and the activation quantizer; with STRATA_NATIVE_EXPERTS=ON
 # q2_avx1.cpp joins the library in the native-experts section below (default, release builds).  Without it the library has
 # to carry that file itself, or every program that links it fails with undefined *_avx1 symbols.
@@ -878,10 +881,13 @@ if(STRATA_BUILD_TESTS)
     target_include_directories(direct_file_ansi_path_win_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME direct_file_ansi_path_win_test COMMAND direct_file_ansi_path_win_test)
   endif()
-  # --aux-cpus: the CPU-set derivation (pure) and the placement of live threads; header-only, no GPU
+  # --aux-cpus: the CPU-set derivation (pure) and the placement of live threads; no GPU
   add_executable(aux_cpus_test tests/platform/aux_cpus_test.cpp)
   target_include_directories(aux_cpus_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(aux_cpus_test PRIVATE Threads::Threads)
+  if(WIN32)
+    target_link_libraries(aux_cpus_test PRIVATE strata_kernels_cpu)   # the Windows half is not header-only
+  endif()
   add_test(NAME aux_cpus_test COMMAND aux_cpus_test)
 endif()
 endmacro()

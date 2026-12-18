@@ -235,6 +235,9 @@ target_link_libraries(strata_spec PUBLIC strata_includes)
 strata_resolve(_cpu src/kernels/cpu/expert.cpp src/kernels/cpu/pool.cpp src/kernels/cpu/expert_layout.cpp
                     src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/hadamard.cpp)   # hadamard.cpp: expert_layout.cpp reads hadamard.txt
 add_library(strata_kernels_cpu STATIC ${_cpu})
+if(WIN32)
+  target_sources(strata_kernels_cpu PRIVATE ${STRATA_ROOT}/src/kernels/cpu/aux_cpus_win.cpp)   # --aux-cpus
+endif()
 set_source_files_properties(${STRATA_ROOT}/src/kernels/cpu/expert.cpp PROPERTIES COMPILE_OPTIONS
   "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mf16c;-mfma")
 set_source_files_properties(${STRATA_ROOT}/src/kernels/cpu/q2_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
@@ -650,6 +653,9 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   add_executable(aux_cpus_test ${STRATA_ROOT}/tests/platform/aux_cpus_test.cpp)
   target_include_directories(aux_cpus_test PRIVATE ${STRATA_ROOT}/include)
   target_link_libraries(aux_cpus_test PRIVATE strata_core Threads::Threads)
+  if(WIN32)
+    target_link_libraries(aux_cpus_test PRIVATE strata_kernels_cpu)   # the Windows half is not header-only
+  endif()
   add_test(NAME aux_cpus_test COMMAND aux_cpus_test)
   add_executable(window_wait_test ${CMAKE_CURRENT_SOURCE_DIR}/src/core/window_wait_test.cpp)
   target_include_directories(window_wait_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
