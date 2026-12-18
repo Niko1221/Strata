@@ -5,6 +5,7 @@
 #include "nc_elastic.hpp"
 #include "nc_kernels.cuh"
 #include "nc_mmproj.hpp"
+#include "nc_strata.hpp"
 #include "nc_tekken.hpp"
 #include "nc_http_server.hpp"
 
@@ -3055,6 +3056,340 @@ static bool test_decode_serve_path() {
     return ok;
 }
 
+static bool test_strata_v3_kernels() {
+    bool ok = true;
+    // 1. FWHT-128 GPU vs CPU exact parity
+    {
+        const int T = 4, K = 768;
+        std::vector<float> hx((size_t)T * K);
+        for (size_t i = 0; i < hx.size(); ++i) hx[i] = std::sin((float)i * 0.137f) * 1.5f;
+        float* dx = nullptr;
+        NcBlockQ8_1_G64* dq = nullptr;
+        cudaMalloc(&dx, hx.size() * 4);
+        cudaMalloc(&dq, (size_t)T * (K / 64) * sizeof(NcBlockQ8_1_G64));
+        cudaMemcpy(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice);
+        nc_fwht128_quant_q8_1_f32_gpu(dx, dq, T, K, nullptr, true);
+        cudaDeviceSynchronize();
+        std::vector<NcBlockQ8_1_G64> gq((size_t)T * (K / 64));
+        cudaMemcpy(gq.data(), dq, gq.size() * sizeof(NcBlockQ8_1_G64), cudaMemcpyDeviceToHost);
+        cudaFree(dx); cudaFree(dq);
+
+        std::vector<float> rot((size_t)K);
+        std::vector<strata::quant::sk::BlockQ8_1_G64> cq((size_t)(K / 64));
+        double max_d_err = 0.0;
+        int max_q_diff = 0;
+        for (int t = 0; t < T; ++t) {
+            nc_fwht128_f32_cpu(hx.data() + (size_t)t * K, rot.data(), (size_t)K);
+            strata::quant::sk::quantize_q8_1_g64(rot.data(), cq.data(), (size_t)K);
+            for (int b = 0; b < K / 64; ++b) {
+                const auto& gb = gq[(size_t)t * (K / 64) + b];
+                const auto& cb = cq[(size_t)b];
+                max_d_err = std::max(max_d_err, (double)std::fabs(gb.d - cb.d));
+                for (int j = 0; j < 64; ++j) max_q_diff = std::max(max_q_diff, std::abs((int)gb.qs[j] - (int)cb.qs[j]));
+            }
+        }
+        const bool pass = (max_d_err < 1e-4 && max_q_diff <= 1);
+        std::printf("[%s] .strata FWHT-128 + Q8_1_G64 GPU vs CPU: max_d_err=%.2e max_q_diff=%d\n",
+                    pass ? "PASS/CHECK" : "FAIL", max_d_err, max_q_diff);
+        ok &= pass;
+    }
+
+    // 2. S8_K DP4A GEMV (M=1, M=4) + fused dequant+FWHT128 BF16 parity
+    {
+        const int M = 4, N = 64, K = 512;
+        const int n_sb = K / 256;
+        std::vector<uint8_t> hw((size_t)N * (size_t)n_sb * 262u, 0);
+        for (int r = 0; r < N; ++r) {
+            for (int s = 0; s < n_sb; ++s) {
+                uint8_t* blk = hw.data() + ((size_t)r * n_sb + s) * 262u;
+                // D = 0.05 in fp16 (~0x2A66)
+                blk[0] = 0x66; blk[1] = 0x2A;
+                for (int g = 0; g < 4; ++g) blk[2 + g] = (uint8_t)(120 + ((r + s + g) * 31) % 135);
+                for (int i = 0; i < 256; ++i) {
+                    int v = (((r * 17 + s * 73 + i * 29) % 251) - 125);
+                    blk[6 + i] = static_cast<uint8_t>(static_cast<int8_t>(v));
+                }
+            }
+        }
+        std::vector<float> ha_f((size_t)M * K);
+        std::vector<uint16_t> ha_b((size_t)M * K);
+        for (size_t i = 0; i < ha_f.size(); ++i) {
+            ha_f[i] = std::cos((float)i * 0.091f) * 1.2f;
+            ha_b[i] = f32_to_bf16(ha_f[i]);
+            ha_f[i] = bf16_to_f32(ha_b[i]);
+        }
+        // CPU reference: dequant S8_K + inverse FWHT-128 -> dot with ha_f
+        std::vector<float> ref((size_t)M * N, 0.0f);
+        std::vector<float> wrow((size_t)K);
+        for (int r = 0; r < N; ++r) {
+            strata::quant::sk::dequant_sk_row(hw.data() + (size_t)r * n_sb * 262u,
+                                              strata::quant::sk::SkCode::S8_K, wrow.data(), (size_t)K);
+            nc_fwht128_f32_cpu(wrow.data(), wrow.data(), (size_t)K);
+            for (int m = 0; m < M; ++m) {
+                double acc = 0.0;
+                for (int k = 0; k < K; ++k) acc += (double)wrow[(size_t)k] * (double)ha_f[(size_t)m * K + k];
+                ref[(size_t)m * N + r] = (float)acc;
+            }
+        }
+
+        cublasHandle_t cublas = nullptr;
+        cublasCreate(&cublas);
+        uint8_t *dw = nullptr, *dact = nullptr;
+        __nv_bfloat16 *da = nullptr, *dscr = nullptr;
+        float *dc_gemv = nullptr, *dc_tc = nullptr;
+        cudaMalloc(&dw, hw.size());
+        cudaMalloc(&dact, (size_t)6 * (K / 64) * sizeof(NcBlockQ8_1_G64));
+        cudaMalloc(&da, ha_b.size() * 2);
+        cudaMalloc(&dscr, (size_t)N * K * 2);
+        cudaMalloc(&dc_gemv, (size_t)M * N * 4);
+        cudaMalloc(&dc_tc, (size_t)M * N * 4);
+        cudaMemcpy(dw, hw.data(), hw.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(da, ha_b.data(), ha_b.size() * 2, cudaMemcpyHostToDevice);
+
+        NcLinearWeight lw;
+        lw.qtype = NcQuantType::S8_K; lw.raw = dw; lw.N = N; lw.K = K; lw.fwht128 = true;
+        nc_s8k_linear_f32_gpu(cublas, da, lw, dc_gemv, M, dscr, dact, nullptr, (size_t)N * K);
+        nc_s8k_dequant_fwht128_bf16_gpu(dw, dscr, N, K, true, nullptr);
+        nc_bf16_linear_f32(cublas, da, dscr, dc_tc, M, N, K, nullptr, nullptr);
+        cudaDeviceSynchronize();
+
+        std::vector<float> og((size_t)M * N), ot((size_t)M * N);
+        cudaMemcpy(og.data(), dc_gemv, og.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(ot.data(), dc_tc, ot.size() * 4, cudaMemcpyDeviceToHost);
+
+        // Also test M=1, M=2, M=3 2-row/warp fast paths (k_s8k_gemv_dp4a_m1_r2 & m_r2<2|3>)
+        auto cos_f = [](const std::vector<float>& a, const std::vector<float>& b) {
+            double d = 0, na = 0, nb = 0;
+            for (size_t i = 0; i < a.size(); ++i) { d += (double)a[i] * b[i]; na += (double)a[i] * a[i]; nb += (double)b[i] * b[i]; }
+            return d / (std::sqrt(na * nb) + 1e-12);
+        };
+        double min_r2 = 1.0;
+        for (int tm : {1, 2, 3}) {
+            nc_s8k_linear_f32_gpu(cublas, da, lw, dc_gemv, tm, dscr, dact, nullptr, (size_t)N * K);
+            cudaDeviceSynchronize();
+            std::vector<float> ogm((size_t)tm * N), refm(ref.begin(), ref.begin() + (size_t)tm * N);
+            cudaMemcpy(ogm.data(), dc_gemv, (size_t)tm * N * 4, cudaMemcpyDeviceToHost);
+            min_r2 = std::min(min_r2, cos_f(refm, ogm));
+        }
+        const double cg = cos_f(ref, og), ct = cos_f(ref, ot);
+        const bool pass = (cg > 0.9998 && min_r2 > 0.9998 && ct > 0.99995);
+        std::printf("[%s] .strata S8_K GPU DP4A(M=1..4) & dequant+FWHT128 TC vs CPU: cos_m4=%.7f min_r2=%.7f cos_tc=%.7f\n",
+                    pass ? "PASS/CHECK" : "FAIL", cg, min_r2, ct);
+        ok &= pass;
+        cudaFree(dw); cudaFree(dact); cudaFree(da); cudaFree(dscr); cudaFree(dc_gemv); cudaFree(dc_tc);
+        cublasDestroy(cublas);
+    }
+
+    // 3. AVX2 S2_E8P CPU dot + multi-token GEMM bit-exact parity vs scalar
+    {
+        const size_t nrows = 32, ncols = 512, n_sb = ncols / 256, cnt = 6;
+        std::vector<uint8_t> e8p_tab(2048);
+        for (size_t i = 0; i < e8p_tab.size(); ++i) e8p_tab[i] = (uint8_t)((i * 37 + 13) % 120);
+        std::vector<uint8_t> hw(nrows * n_sb * 70u, 0);
+        for (size_t r = 0; r < nrows; ++r) {
+            for (size_t s = 0; s < n_sb; ++s) {
+                uint8_t* blk = hw.data() + (r * n_sb + s) * 70u;
+                blk[0] = 0x66; blk[1] = 0x2A; // fp16 ~0.05
+                for (int g = 0; g < 4; ++g) blk[2 + g] = (uint8_t)(80 + ((r * 19 + s * 7 + g * 31) % 170));
+                for (int i = 0; i < 64; ++i) blk[6 + i] = (uint8_t)((r * 53 + s * 17 + i * 29) & 0xFF);
+            }
+        }
+        std::vector<strata::quant::sk::BlockQ8_1_G64> xs(cnt * (ncols / 64));
+        for (size_t m = 0; m < cnt; ++m) {
+            std::vector<float> v(ncols);
+            for (size_t k = 0; k < ncols; ++k) v[k] = std::sin((float)(m * ncols + k) * 0.173f) * 1.3f;
+            strata::quant::sk::quantize_q8_1_g64(v.data(), xs.data() + m * (ncols / 64), ncols);
+        }
+        std::vector<float> ref_gemm(cnt * nrows, 0.0f);
+        for (size_t r = 0; r < nrows; ++r) {
+            const uint8_t* row = hw.data() + r * n_sb * 70u;
+            for (size_t m = 0; m < cnt; ++m) {
+                float acc = 0.0f;
+                for (size_t s = 0; s < n_sb; ++s) {
+                    const uint8_t* blk = row + s * 70u;
+                    const float D = nc_dq::fp16_to_f32(nc_dq::rd_u16(blk));
+                    for (int g = 0; g < 4; ++g) {
+                        const float eff = D * ((float)blk[2 + g] * (1.0f / 255.0f));
+                        const auto& xb = xs[m * (ncols / 64) + s * 4 + g];
+                        int32_t isum = 0;
+                        for (int l = 0; l < 8; ++l) {
+                            const uint8_t idx = blk[6 + (g * 8 + l) * 2 + 0];
+                            const uint8_t sgn = blk[6 + (g * 8 + l) * 2 + 1];
+                            for (int j = 0; j < 8; ++j) {
+                                int w = ((sgn >> j) & 1u) ? -(int)e8p_tab[idx * 8 + j] : (int)e8p_tab[idx * 8 + j];
+                                isum += w * (int)xb.qs[l * 8 + j];
+                            }
+                        }
+                        acc += eff * xb.d * (float)isum;
+                    }
+                }
+                ref_gemm[m * nrows + r] = acc;
+            }
+        }
+        bool pass = true;
+        double max_dot_err = 0.0, max_gemm_err = 0.0;
+#if defined(NC_HAVE_AVX2_TU)
+        if (nc_cpu_has_avx2()) {
+            for (size_t r = 0; r < nrows; ++r) {
+                float d = nc_s2_e8p_dot_q8_1_avx2_impl(hw.data() + r * n_sb * 70u, e8p_tab.data(), xs.data(), ncols);
+                max_dot_err = std::max(max_dot_err, (double)std::fabs(d - ref_gemm[r]));
+            }
+            std::vector<float> got_gemm(cnt * nrows, 0.0f);
+            nc_s2_e8p_gemm_q8_1_avx2_impl(hw.data(), e8p_tab.data(), xs.data(), got_gemm.data(), nrows, ncols, cnt);
+            for (size_t i = 0; i < ref_gemm.size(); ++i) {
+                max_gemm_err = std::max(max_gemm_err, (double)std::fabs(got_gemm[i] - ref_gemm[i]));
+            }
+            pass = (max_dot_err < 1e-4 && max_gemm_err < 1e-4);
+        }
+#endif
+        std::printf("[%s] .strata S2_E8P CPU AVX2 dot & gemm vs scalar: max_dot=%.2e max_gemm=%.2e\n",
+                    pass ? "PASS/CHECK" : "FAIL", max_dot_err, max_gemm_err);
+        ok &= pass;
+    }
+
+    // 4. .strata Mixed-Codec WMMA TC Prefill (MXFP4, S3_K, S2_E8P, T=40) vs DP4A grouped parity
+#if !defined(STRATA_USE_HIP)
+    {
+        int dev = 0;
+        cudaDeviceProp prop{};
+        cudaGetDevice(&dev);
+        cudaGetDeviceProperties(&prop, dev);
+        if (prop.major >= 8) {
+            const int T = 40, L = 256, I = 512, K_exp = 3;
+            std::vector<uint8_t> e8p_tab(2048);
+            for (size_t i = 0; i < e8p_tab.size(); ++i) e8p_tab[i] = (uint8_t)((i * 23 + 5) % 64);
+            nc_strata_upload_e8p_table(e8p_tab.data(), dev);
+
+            auto make_w = [&](uint8_t code, int out_d, int in_d, int seed) -> std::vector<uint8_t> {
+                if (code == 9) {
+                    const size_t nib = (size_t)out_d * (in_d / 2);
+                    const size_t sc  = (size_t)out_d * (in_d / 32);
+                    std::vector<uint8_t> buf(nib + sc);
+                    for (size_t i = 0; i < nib; ++i) buf[i] = (uint8_t)((i * 37 + seed * 11) & 0xFF);
+                    for (size_t i = 0; i < sc; ++i)  buf[nib + i] = (uint8_t)(122 + ((i + seed) % 6));
+                    return buf;
+                } else if (code == 3) {
+                    const size_t n_sb = (size_t)out_d * (in_d / 256);
+                    std::vector<uint8_t> buf(n_sb * 102u);
+                    for (size_t s = 0; s < n_sb; ++s) {
+                        uint8_t* p = buf.data() + s * 102u;
+                        p[0] = 0x66; p[1] = 0x2E; // ~0.10
+                        for (int g = 0; g < 4; ++g) p[2 + g] = (uint8_t)(100 + ((s + g + seed) * 29) % 150);
+                        for (int i = 0; i < 96; ++i) p[6 + i] = (uint8_t)((s * 31 + i * 19 + seed) & 0xFF);
+                    }
+                    return buf;
+                } else {
+                    const size_t n_sb = (size_t)out_d * (in_d / 256);
+                    std::vector<uint8_t> buf(n_sb * 70u);
+                    for (size_t s = 0; s < n_sb; ++s) {
+                        uint8_t* p = buf.data() + s * 70u;
+                        p[0] = 0x66; p[1] = 0x26; // ~0.025
+                        for (int g = 0; g < 4; ++g) p[2 + g] = (uint8_t)(100 + ((s + g + seed) * 37) % 150);
+                        for (int i = 0; i < 64; ++i) p[6 + i] = (uint8_t)((s * 43 + i * 17 + seed) & 0xFF);
+                    }
+                    return buf;
+                }
+            };
+
+            const uint8_t codes[3] = {9, 3, 7};
+            std::vector<uint8_t*> d_w1(3), d_w2(3);
+            for (int e = 0; e < 3; ++e) {
+                auto b1 = make_w(codes[e], I, L, e * 10 + 1);
+                auto b2 = make_w(codes[e], L, I, e * 10 + 2);
+                cudaMalloc(&d_w1[e], b1.size()); cudaMemcpy(d_w1[e], b1.data(), b1.size(), cudaMemcpyHostToDevice);
+                cudaMalloc(&d_w2[e], b2.size()); cudaMemcpy(d_w2[e], b2.data(), b2.size(), cudaMemcpyHostToDevice);
+            }
+
+            std::vector<float> h_lat((size_t)T * L);
+            for (size_t i = 0; i < h_lat.size(); ++i) h_lat[i] = std::sin((float)i * 0.113f) * 0.9f;
+
+            // Build DP4A groups (max 8/group) vs TC groups (up to 64/group -> 1 group of 40 per expert)
+            std::vector<NcStrataMoeGroup> h_grp_dp4a, h_grp_tc;
+            std::vector<int32_t> h_toks;
+            std::vector<float>   h_wts;
+            for (int e = 0; e < 3; ++e) {
+                int start = (int)h_toks.size();
+                for (int t = 0; t < T; ++t) {
+                    h_toks.push_back(t);
+                    h_wts.push_back(0.25f + 0.1f * (float)e);
+                }
+                h_grp_tc.push_back(NcStrataMoeGroup{d_w1[e], d_w2[e], start, T, codes[e], codes[e], 0});
+                for (int t0 = 0; t0 < T; t0 += 8) {
+                    int c = std::min(8, T - t0);
+                    h_grp_dp4a.push_back(NcStrataMoeGroup{d_w1[e], d_w2[e], start + t0, c, codes[e], codes[e], 0});
+                }
+            }
+            const int total_tasks = (int)h_toks.size();
+
+            float *d_lat = nullptr, *d_inter = nullptr, *d_acc_dp4a = nullptr, *d_acc_tc = nullptr, *d_wts = nullptr;
+            __nv_bfloat16* d_lat_bf16 = nullptr;
+            NcBlockQ8_1_G64 *d_lat_q8 = nullptr, *d_int_q8 = nullptr;
+            NcStrataMoeGroup *d_gd = nullptr, *d_gt = nullptr;
+            int32_t* d_toks = nullptr;
+            cudaMalloc(&d_lat, h_lat.size() * 4);
+            cudaMalloc(&d_lat_bf16, h_lat.size() * 2);
+            cudaMalloc(&d_lat_q8, (size_t)T * (L / 64) * sizeof(NcBlockQ8_1_G64));
+            cudaMalloc(&d_inter, (size_t)total_tasks * I * 4);
+            cudaMalloc(&d_int_q8, std::max((size_t)total_tasks * (I / 64) * sizeof(NcBlockQ8_1_G64), (size_t)T * L * 2));
+            cudaMalloc(&d_acc_dp4a, (size_t)T * L * 4);
+            cudaMalloc(&d_acc_tc, (size_t)T * L * 4);
+            cudaMalloc(&d_gd, h_grp_dp4a.size() * sizeof(NcStrataMoeGroup));
+            cudaMalloc(&d_gt, h_grp_tc.size() * sizeof(NcStrataMoeGroup));
+            cudaMalloc(&d_toks, h_toks.size() * 4);
+            cudaMalloc(&d_wts, h_wts.size() * 4);
+            cudaMemcpy(d_lat, h_lat.data(), h_lat.size() * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(d_gd, h_grp_dp4a.data(), h_grp_dp4a.size() * sizeof(NcStrataMoeGroup), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_gt, h_grp_tc.data(), h_grp_tc.size() * sizeof(NcStrataMoeGroup), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_toks, h_toks.data(), h_toks.size() * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(d_wts, h_wts.data(), h_wts.size() * 4, cudaMemcpyHostToDevice);
+            cudaMemset(d_acc_dp4a, 0, (size_t)T * L * 4);
+            cudaMemset(d_acc_tc, 0, (size_t)T * L * 4);
+
+            nc_fwht128_quant_q8_1_f32_gpu(d_lat, d_lat_q8, T, L, nullptr, true);
+            nc_strata_moe_grouped_gpu(d_gd, (int)h_grp_dp4a.size(), total_tasks, d_toks, d_wts,
+                                      d_lat, d_lat_q8, d_inter, d_int_q8, d_acc_dp4a,
+                                      L, I, 10.0f, true, nullptr, T, d_lat_bf16, false);
+            nc_strata_moe_grouped_gpu(d_gt, (int)h_grp_tc.size(), total_tasks, d_toks, d_wts,
+                                      d_lat, d_lat_q8, d_inter, d_int_q8, d_acc_tc,
+                                      L, I, 10.0f, true, nullptr, T, d_lat_bf16, true);
+            cudaDeviceSynchronize();
+
+            std::vector<float> od((size_t)T * L), ot((size_t)T * L);
+            cudaMemcpy(od.data(), d_acc_dp4a, od.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(ot.data(), d_acc_tc, ot.size() * 4, cudaMemcpyDeviceToHost);
+            double dot = 0, na = 0, nb = 0;
+            for (size_t i = 0; i < od.size(); ++i) {
+                dot += (double)od[i] * ot[i]; na += (double)od[i] * od[i]; nb += (double)ot[i] * ot[i];
+            }
+            const double cos_tc = dot / (std::sqrt(na * nb) + 1e-12);
+            const bool pass = (cos_tc > 0.9995);
+            std::printf("[%s] .strata Mixed-Codec WMMA TC prefill (MXFP4+S3_K+S2_E8P, T=40) vs DP4A: cos=%.7f\n",
+                        pass ? "PASS/CHECK" : "FAIL", cos_tc);
+            ok &= pass;
+
+            for (int e = 0; e < 3; ++e) { cudaFree(d_w1[e]); cudaFree(d_w2[e]); }
+            cudaFree(d_lat); cudaFree(d_lat_bf16); cudaFree(d_lat_q8); cudaFree(d_inter); cudaFree(d_int_q8);
+            cudaFree(d_acc_dp4a); cudaFree(d_acc_tc); cudaFree(d_gd); cudaFree(d_gt); cudaFree(d_toks); cudaFree(d_wts);
+            (void)K_exp;
+        }
+    }
+#endif
+
+    // 5. Optional live Section 5 check if STRATA_TEST_STRATA is set
+    if (const char* sp = std::getenv("STRATA_TEST_STRATA")) {
+        if (sp[0]) {
+            NcStrataFile sf;
+            std::string err;
+            int nrec = 0;
+            const bool pass = sf.open(sp, err) && sf.verify_section5_cpu(err, &nrec) && nrec > 0;
+            std::printf("[%s] .strata Section 5 live check (%s): %d codecs %s\n",
+                        pass ? "PASS/CHECK" : "FAIL", sp, nrec, pass ? "OK" : err.c_str());
+            ok &= pass;
+        }
+    }
+    return ok;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -3106,6 +3441,7 @@ int main() {
     ok &= test_rollback_copy();
     ok &= test_prefix_split_pos();
     ok &= test_decode_serve_path();
+    ok &= test_strata_v3_kernels();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

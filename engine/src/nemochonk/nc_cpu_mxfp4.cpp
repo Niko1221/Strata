@@ -72,7 +72,7 @@ const char* active_mxfp4_cpu_isa() noexcept {
 }
 
 static inline float e8m0_to_f32(uint8_t e) noexcept {
-    if (e == 0) return 0.0f;
+    if (e == 0 || e == 255) return 0.0f;
     uint32_t bits = static_cast<uint32_t>(e) << 23;
     float v;
     std::memcpy(&v, &bits, sizeof(float));
@@ -103,6 +103,104 @@ static inline strata::quant::sk::SkCode fmt_to_sk(ExpertFmt f) noexcept {
     return SkCode::S2_K;
 }
 
+static void fwht128_f32_baseline(const float* src, float* dst, size_t n) noexcept {
+    constexpr float kNorm = 0.08838834764831845f; // 1 / sqrt(128)
+    if (src != dst) std::memcpy(dst, src, n * sizeof(float));
+    for (size_t base = 0; base + 128 <= n; base += 128) {
+        float* b = dst + base;
+        for (size_t step = 1; step < 128; step <<= 1) {
+            for (size_t i = 0; i < 128; i += (step << 1)) {
+                for (size_t j = 0; j < step; ++j) {
+                    const float u = b[i + j];
+                    const float v = b[i + j + step];
+                    b[i + j]        = u + v;
+                    b[i + j + step] = u - v;
+                }
+            }
+        }
+        for (size_t i = 0; i < 128; ++i) b[i] *= kNorm;
+    }
+}
+
+static float dot_s2_e8p_q8_1_row_cpu(bool use_avx2, const uint8_t* raw, const uint8_t* e8p_tab,
+                                     const strata::quant::sk::BlockQ8_1_G64* x, size_t n) noexcept {
+#if defined(NC_HAVE_AVX2_TU)
+    if (use_avx2) return nc_s2_e8p_dot_q8_1_avx2_impl(raw, e8p_tab, x, n);
+#else
+    (void)use_avx2;
+#endif
+    const size_t n_sb = n >> 8;
+    float total = 0.0f;
+    for (size_t s = 0; s < n_sb; ++s) {
+        const uint8_t* blk = raw + s * 70u;
+        const float D = nc_dq::fp16_to_f32(nc_dq::rd_u16(blk));
+        const uint8_t* u = blk + 2;
+        const uint8_t* pl = blk + 6;
+        for (int g = 0; g < 4; ++g) {
+            const float eff = D * (static_cast<float>(u[g]) * (1.0f / 255.0f));
+            const auto& xb = x[s * 4 + static_cast<size_t>(g)];
+            int32_t isum = 0;
+            for (int l = 0; l < 8; ++l) {
+                const uint8_t idx = pl[(g * 8 + l) * 2 + 0];
+                const uint8_t sgn = pl[(g * 8 + l) * 2 + 1];
+                const uint8_t* cb = e8p_tab + static_cast<size_t>(idx) * 8u;
+                const int8_t* qs = xb.qs + l * 8;
+                for (int j = 0; j < 8; ++j) {
+                    const int w = ((sgn >> j) & 1u) ? -static_cast<int>(cb[j]) : static_cast<int>(cb[j]);
+                    isum += w * static_cast<int>(qs[j]);
+                }
+            }
+            total += eff * xb.d * static_cast<float>(isum);
+        }
+    }
+    return total;
+}
+
+static void gemm_s2_e8p_q8_1_cpu(bool use_avx2, const uint8_t* weights, const uint8_t* e8p_tab,
+                                 const strata::quant::sk::BlockQ8_1_G64* xs,
+                                 float* out, size_t nrows, size_t ncols, size_t cnt) noexcept {
+#if defined(NC_HAVE_AVX2_TU)
+    if (use_avx2) {
+        nc_s2_e8p_gemm_q8_1_avx2_impl(weights, e8p_tab, xs, out, nrows, ncols, cnt);
+        return;
+    }
+#else
+    (void)use_avx2;
+#endif
+    const size_t n_sb = ncols >> 8;
+    const size_t row_bytes = n_sb * 70u;
+    const size_t x_stride = ncols >> 6;
+    for (size_t r = 0; r < nrows; ++r) {
+        const uint8_t* row = weights + r * row_bytes;
+        float acc[8] = {};
+        for (size_t s = 0; s < n_sb; ++s) {
+            const uint8_t* blk = row + s * 70u;
+            const float D = nc_dq::fp16_to_f32(nc_dq::rd_u16(blk));
+            const uint8_t* u = blk + 2;
+            const uint8_t* pl = blk + 6;
+            for (int g = 0; g < 4; ++g) {
+                const float eff = D * (static_cast<float>(u[g]) * (1.0f / 255.0f));
+                int w64[64];
+                for (int l = 0; l < 8; ++l) {
+                    const uint8_t idx = pl[(g * 8 + l) * 2 + 0];
+                    const uint8_t sgn = pl[(g * 8 + l) * 2 + 1];
+                    const uint8_t* cb = e8p_tab + static_cast<size_t>(idx) * 8u;
+                    for (int j = 0; j < 8; ++j) {
+                        w64[l * 8 + j] = ((sgn >> j) & 1u) ? -static_cast<int>(cb[j]) : static_cast<int>(cb[j]);
+                    }
+                }
+                for (size_t m = 0; m < cnt; ++m) {
+                    const auto& xb = xs[m * x_stride + s * 4 + static_cast<size_t>(g)];
+                    int32_t isum = 0;
+                    for (int k = 0; k < 64; ++k) isum += w64[k] * static_cast<int>(xb.qs[k]);
+                    acc[m] += eff * xb.d * static_cast<float>(isum);
+                }
+            }
+        }
+        for (size_t m = 0; m < cnt; ++m) out[m * nrows + r] = acc[m];
+    }
+}
+
 static constexpr float kE2M1Lut[16] = {
      0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
     -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
@@ -121,7 +219,7 @@ static float mxfp4_dot_f32_neon(const uint8_t* packed_row, const uint8_t* scale_
     const int n_blocks = K >> 5;
     for (int b = 0; b < n_blocks; ++b) {
         const uint8_t e = scale_row[b];
-        if (e == 0) continue;
+        if (e == 0 || e == 255) continue;
         const float32x4_t vs = vdupq_n_f32(0.5f * e8m0_to_f32(e));
         const uint8x16_t raw = vld1q_u8(packed_row + (b << 4));
         const int8x16_t lo = vqtbl1q_s8(lut, vandq_u8(raw, mask_lo));
@@ -1133,6 +1231,108 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                         inter_buf_[static_cast<size_t>(ioff + m) * I + r] = clamped_relu2_scalar(om[m], cur_clamp_);
                     }
                 }
+            } else if (grp.fmt == ExpertFmt::STRATA_MIXED) {
+                const int nrows = r1 - r0;
+                if (grp.w1_code == 9) {
+                    const uint8_t* s1 = grp.w1_scale ? grp.w1_scale : (grp.w1_packed + static_cast<size_t>(I) * w1_pstride);
+                    if (cnt == 1) {
+                        const float* x = cur_latent_all_ + static_cast<size_t>(grp.token_idx[0]) * H;
+                        float* dst = inter_buf_.data() + static_cast<size_t>(ioff) * I;
+                        int r = r0;
+                        for (; r + 3 < r1; r += 4) {
+                            float o4[4];
+                            mxfp4_gemv_4rows(
+                                use_avx2_,
+                                grp.w1_packed + static_cast<size_t>(r) * w1_pstride, w1_pstride,
+                                s1            + static_cast<size_t>(r) * w1_sstride, w1_sstride,
+                                x, H, o4);
+                            dst[r + 0] = clamped_relu2_scalar(o4[0], cur_clamp_);
+                            dst[r + 1] = clamped_relu2_scalar(o4[1], cur_clamp_);
+                            dst[r + 2] = clamped_relu2_scalar(o4[2], cur_clamp_);
+                            dst[r + 3] = clamped_relu2_scalar(o4[3], cur_clamp_);
+                        }
+                        for (; r < r1; ++r) {
+                            dst[r] = clamped_relu2_scalar(
+                                mxfp4_dot_f32_avx2(grp.w1_packed + static_cast<size_t>(r) * w1_pstride,
+                                                   s1            + static_cast<size_t>(r) * w1_sstride, x, H),
+                                cur_clamp_);
+                        }
+                    } else {
+                        const float* x_ptrs[8];
+                        for (int m = 0; m < cnt; ++m) x_ptrs[m] = cur_latent_all_ + static_cast<size_t>(grp.token_idx[m]) * H;
+                        float om[8];
+                        for (int r = r0; r < r1; ++r) {
+                            mxfp4_row_multi_tok(
+                                use_avx2_,
+                                grp.w1_packed + static_cast<size_t>(r) * w1_pstride,
+                                s1            + static_cast<size_t>(r) * w1_sstride,
+                                x_ptrs, cnt, H, om);
+                            for (int m = 0; m < cnt; ++m) {
+                                inter_buf_[static_cast<size_t>(ioff + m) * I + r] = clamped_relu2_scalar(om[m], cur_clamp_);
+                            }
+                        }
+                    }
+                } else if (grp.w1_code == 3) {
+                    const size_t row_bytes = static_cast<size_t>(H >> 8) * 102u;
+                    if (cnt == 1) {
+                        const auto* qx = strata_x_q8_.data() + static_cast<size_t>(grp.token_idx[0]) * q8_per_H;
+                        float* dst = inter_buf_.data() + static_cast<size_t>(ioff) * I;
+                        for (int r = r0; r < r1; ++r) {
+                            float v = strata::quant::sk::dot_sk_q8_1_row(
+                                grp.w1_packed + static_cast<size_t>(r) * row_bytes,
+                                strata::quant::sk::SkCode::S3_K, qx, static_cast<size_t>(H));
+                            dst[r] = clamped_relu2_scalar(v, cur_clamp_);
+                        }
+                    } else {
+                        qx_grp.resize(static_cast<size_t>(cnt) * q8_per_H);
+                        for (int m = 0; m < cnt; ++m) {
+                            std::memcpy(qx_grp.data() + static_cast<size_t>(m) * q8_per_H,
+                                        strata_x_q8_.data() + static_cast<size_t>(grp.token_idx[m]) * q8_per_H,
+                                        q8_per_H * sizeof(strata::quant::sk::BlockQ8_1_G64));
+                        }
+                        sk_tile_out.resize(static_cast<size_t>(cnt) * static_cast<size_t>(nrows));
+                        strata::quant::sk::gemm_sk_q8_1(
+                            grp.w1_packed + static_cast<size_t>(r0) * row_bytes,
+                            strata::quant::sk::SkCode::S3_K, qx_grp.data(), sk_tile_out.data(),
+                            static_cast<size_t>(nrows), static_cast<size_t>(H), static_cast<size_t>(cnt));
+                        for (int m = 0; m < cnt; ++m) {
+                            float* dst = inter_buf_.data() + static_cast<size_t>(ioff + m) * I + r0;
+                            const float* src = sk_tile_out.data() + static_cast<size_t>(m) * nrows;
+                            for (int j = 0; j < nrows; ++j) dst[j] = clamped_relu2_scalar(src[j], cur_clamp_);
+                        }
+                    }
+                } else {
+                    const size_t row_bytes = static_cast<size_t>(H >> 8) * 70u;
+                    if (cnt == 1) {
+                        const auto* qx = strata_x_q8_.data() + static_cast<size_t>(grp.token_idx[0]) * q8_per_H;
+                        float* dst = inter_buf_.data() + static_cast<size_t>(ioff) * I;
+                        for (int r = r0; r < r1; ++r) {
+                            float v = dot_s2_e8p_q8_1_row_cpu(
+                                use_avx2_,
+                                grp.w1_packed + static_cast<size_t>(r) * row_bytes,
+                                grp.e8p_table, qx, static_cast<size_t>(H));
+                            dst[r] = clamped_relu2_scalar(v, cur_clamp_);
+                        }
+                    } else {
+                        qx_grp.resize(static_cast<size_t>(cnt) * q8_per_H);
+                        for (int m = 0; m < cnt; ++m) {
+                            std::memcpy(qx_grp.data() + static_cast<size_t>(m) * q8_per_H,
+                                        strata_x_q8_.data() + static_cast<size_t>(grp.token_idx[m]) * q8_per_H,
+                                        q8_per_H * sizeof(strata::quant::sk::BlockQ8_1_G64));
+                        }
+                        sk_tile_out.resize(static_cast<size_t>(cnt) * static_cast<size_t>(nrows));
+                        gemm_s2_e8p_q8_1_cpu(
+                            use_avx2_,
+                            grp.w1_packed + static_cast<size_t>(r0) * row_bytes,
+                            grp.e8p_table, qx_grp.data(), sk_tile_out.data(),
+                            static_cast<size_t>(nrows), static_cast<size_t>(H), static_cast<size_t>(cnt));
+                        for (int m = 0; m < cnt; ++m) {
+                            float* dst = inter_buf_.data() + static_cast<size_t>(ioff + m) * I + r0;
+                            const float* src = sk_tile_out.data() + static_cast<size_t>(m) * nrows;
+                            for (int j = 0; j < nrows; ++j) dst[j] = clamped_relu2_scalar(src[j], cur_clamp_);
+                        }
+                    }
+                }
             } else {
                 // Strata native S4_K / S3_K / S2_K with fwht64 + Q8_1_G64 (uses multi-token gemm_sk_q8_1 for cnt>1!)
                 auto code = fmt_to_sk(grp.fmt);
@@ -1261,6 +1461,110 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                         my_out[static_cast<size_t>(grp.token_idx[m]) * H + r] += om[m] * grp.weight[m];
                     }
                 }
+            } else if (grp.fmt == ExpertFmt::STRATA_MIXED) {
+                const int nrows = r1 - r0;
+                if (grp.w2_code == 9) {
+                    const uint8_t* s2 = grp.w2_scale ? grp.w2_scale : (grp.w2_packed + static_cast<size_t>(H) * w2_pstride);
+                    if (cnt == 1) {
+                        const float* x = inter_buf_.data() + static_cast<size_t>(ioff) * I;
+                        float* dst = my_out + static_cast<size_t>(grp.token_idx[0]) * H;
+                        const float wt = grp.weight[0];
+                        int r = r0;
+                        for (; r + 3 < r1; r += 4) {
+                            float o4[4];
+                            mxfp4_gemv_4rows(
+                                use_avx2_,
+                                grp.w2_packed + static_cast<size_t>(r) * w2_pstride, w2_pstride,
+                                s2            + static_cast<size_t>(r) * w2_sstride, w2_sstride,
+                                x, I, o4);
+                            dst[r + 0] += o4[0] * wt;
+                            dst[r + 1] += o4[1] * wt;
+                            dst[r + 2] += o4[2] * wt;
+                            dst[r + 3] += o4[3] * wt;
+                        }
+                        for (; r < r1; ++r) {
+                            dst[r] += mxfp4_dot_f32_avx2(
+                                grp.w2_packed + static_cast<size_t>(r) * w2_pstride,
+                                s2            + static_cast<size_t>(r) * w2_sstride, x, I) * wt;
+                        }
+                    } else {
+                        const float* x_ptrs[8];
+                        for (int m = 0; m < cnt; ++m) x_ptrs[m] = inter_buf_.data() + static_cast<size_t>(ioff + m) * I;
+                        float om[8];
+                        for (int r = r0; r < r1; ++r) {
+                            mxfp4_row_multi_tok(
+                                use_avx2_,
+                                grp.w2_packed + static_cast<size_t>(r) * w2_pstride,
+                                s2            + static_cast<size_t>(r) * w2_sstride,
+                                x_ptrs, cnt, I, om);
+                            for (int m = 0; m < cnt; ++m) {
+                                my_out[static_cast<size_t>(grp.token_idx[m]) * H + r] += om[m] * grp.weight[m];
+                            }
+                        }
+                    }
+                } else {
+                    if (cached_sk_grp != g_i) {
+                        rot_tmp.resize(static_cast<size_t>(I));
+                        qi_tmp.resize(static_cast<size_t>(cnt) * q8_per_I);
+                        for (int m = 0; m < cnt; ++m) {
+                            const float* xm = inter_buf_.data() + static_cast<size_t>(ioff + m) * I;
+                            fwht128_f32_baseline(xm, rot_tmp.data(), static_cast<size_t>(I));
+                            strata::quant::sk::quantize_q8_1_g64(rot_tmp.data(), qi_tmp.data() + static_cast<size_t>(m) * q8_per_I, static_cast<size_t>(I));
+                        }
+                        cached_sk_grp = g_i;
+                    }
+                    if (grp.w2_code == 3) {
+                        const size_t row_bytes = static_cast<size_t>(I >> 8) * 102u;
+                        if (cnt == 1) {
+                            float* dst = my_out + static_cast<size_t>(grp.token_idx[0]) * H;
+                            const float wt = grp.weight[0];
+                            for (int r = r0; r < r1; ++r) {
+                                float v = strata::quant::sk::dot_sk_q8_1_row(
+                                    grp.w2_packed + static_cast<size_t>(r) * row_bytes,
+                                    strata::quant::sk::SkCode::S3_K, qi_tmp.data(), static_cast<size_t>(I));
+                                dst[r] += v * wt;
+                            }
+                        } else {
+                            sk_tile_out.resize(static_cast<size_t>(cnt) * static_cast<size_t>(nrows));
+                            strata::quant::sk::gemm_sk_q8_1(
+                                grp.w2_packed + static_cast<size_t>(r0) * row_bytes,
+                                strata::quant::sk::SkCode::S3_K, qi_tmp.data(), sk_tile_out.data(),
+                                static_cast<size_t>(nrows), static_cast<size_t>(I), static_cast<size_t>(cnt));
+                            for (int m = 0; m < cnt; ++m) {
+                                float* dst = my_out + static_cast<size_t>(grp.token_idx[m]) * H + r0;
+                                const float* src = sk_tile_out.data() + static_cast<size_t>(m) * nrows;
+                                const float wt = grp.weight[m];
+                                for (int j = 0; j < nrows; ++j) dst[j] += src[j] * wt;
+                            }
+                        }
+                    } else {
+                        const size_t row_bytes = static_cast<size_t>(I >> 8) * 70u;
+                        if (cnt == 1) {
+                            float* dst = my_out + static_cast<size_t>(grp.token_idx[0]) * H;
+                            const float wt = grp.weight[0];
+                            for (int r = r0; r < r1; ++r) {
+                                float v = dot_s2_e8p_q8_1_row_cpu(
+                                    use_avx2_,
+                                    grp.w2_packed + static_cast<size_t>(r) * row_bytes,
+                                    grp.e8p_table, qi_tmp.data(), static_cast<size_t>(I));
+                                dst[r] += v * wt;
+                            }
+                        } else {
+                            sk_tile_out.resize(static_cast<size_t>(cnt) * static_cast<size_t>(nrows));
+                            gemm_s2_e8p_q8_1_cpu(
+                                use_avx2_,
+                                grp.w2_packed + static_cast<size_t>(r0) * row_bytes,
+                                grp.e8p_table, qi_tmp.data(), sk_tile_out.data(),
+                                static_cast<size_t>(nrows), static_cast<size_t>(I), static_cast<size_t>(cnt));
+                            for (int m = 0; m < cnt; ++m) {
+                                float* dst = my_out + static_cast<size_t>(grp.token_idx[m]) * H + r0;
+                                const float* src = sk_tile_out.data() + static_cast<size_t>(m) * nrows;
+                                const float wt = grp.weight[m];
+                                for (int j = 0; j < nrows; ++j) dst[j] += src[j] * wt;
+                            }
+                        }
+                    }
+                }
             } else {
                 auto code = fmt_to_sk(grp.fmt);
                 const size_t row_bytes = static_cast<size_t>(I / strata::quant::sk::QK_S) * strata::quant::sk::superblock_bytes(code);
@@ -1318,10 +1622,12 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
     int total_toks = 0;
     has_sk_groups_ = false;
     has_kq_groups_ = false;
+    has_strata_groups_ = false;
     for (int g = 0; g < n_groups; ++g) {
         grp_inter_off_[static_cast<size_t>(g)] = total_toks;
         total_toks += groups[g].count;
         if (groups[g].fmt == ExpertFmt::KQUANT) has_kq_groups_ = true;
+        else if (groups[g].fmt == ExpertFmt::STRATA_MIXED) has_strata_groups_ = true;
         else if (groups[g].fmt != ExpertFmt::MXFP4) has_sk_groups_ = true;
     }
     cur_total_group_toks_ = total_toks;
@@ -1333,6 +1639,15 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
         for (int t = 0; t < n_tokens; ++t) {
             strata::quant::sk::fwht64_f32(latent_in_all + static_cast<size_t>(t) * latent_dim, rot.data(), static_cast<size_t>(latent_dim));
             strata::quant::sk::quantize_q8_1_g64(rot.data(), sk_x_q8_.data() + static_cast<size_t>(t) * q8_per_H, static_cast<size_t>(latent_dim));
+        }
+    }
+    if (has_strata_groups_) {
+        const size_t q8_per_H = static_cast<size_t>(latent_dim >> 6);
+        strata_x_q8_.resize(static_cast<size_t>(n_tokens) * q8_per_H);
+        std::vector<float> rot(static_cast<size_t>(latent_dim));
+        for (int t = 0; t < n_tokens; ++t) {
+            fwht128_f32_baseline(latent_in_all + static_cast<size_t>(t) * latent_dim, rot.data(), static_cast<size_t>(latent_dim));
+            strata::quant::sk::quantize_q8_1_g64(rot.data(), strata_x_q8_.data() + static_cast<size_t>(t) * q8_per_H, static_cast<size_t>(latent_dim));
         }
     }
     if (has_kq_groups_) {

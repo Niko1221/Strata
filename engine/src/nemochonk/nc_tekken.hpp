@@ -763,7 +763,18 @@ struct TekkenTokenizer {
         namespace fs = std::filesystem;
         std::error_code ec;
         if (fs::is_directory(model_path, ec)) {
-            return load((fs::path(model_path) / "tekken.json").string(), err);
+            const fs::path p1 = fs::path(model_path) / "tekken.json";
+            if (fs::is_regular_file(p1, ec)) return load(p1.string(), err);
+            const fs::path p2 = fs::path(model_path) / "tokenizer" / "tekken.json";
+            if (fs::is_regular_file(p2, ec)) return load(p2.string(), err);
+            return load(p1.string(), err);
+        }
+        if (model_path.size() >= 7 && model_path.compare(model_path.size() - 7, 7, ".strata") == 0) {
+            const fs::path dir = fs::path(model_path).parent_path();
+            const fs::path p1 = dir / "tokenizer" / "tekken.json";
+            if (fs::is_regular_file(p1, ec)) return load(p1.string(), err);
+            const fs::path p2 = dir / "tekken.json";
+            if (fs::is_regular_file(p2, ec)) return load(p2.string(), err);
         }
         return load(model_path, err);
     }

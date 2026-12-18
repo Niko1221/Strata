@@ -1,6 +1,7 @@
 // engine/src/nemochonk/nc_main.cpp - `strata-nemochonk` native Strata CLI, benchmark runner, and --serve protocol.
 #include "nc_config.hpp"
 #include "nc_engine.hpp"
+#include "nc_strata.hpp"
 #include "nc_tekken.hpp"
 #include "nc_http_server.hpp"
 #include "nc_sampling.hpp"
@@ -104,7 +105,8 @@ void print_usage() {
         "  strata-nemochonk --model DIR --serve [options]\n"
         "  strata-nemochonk --model DIR --port 8080 [--host 127.0.0.1] [options]\n\n"
         "Options:\n"
-        "  --model PATH           HF safetensors directory OR GGUF file/directory (auto-detected, native Strata)\n"
+        "  --model PATH           HF safetensors directory, GGUF file/dir, or .strata file (auto-detected, native Strata)\n"
+        "  --tokenizer PATH       Optional explicit tekken.json / tokenizer directory (auto-discovered near --model)\n"
         "  --chat TEXT            User message formatted with Mistral v15 chat + reasoning template\n"
         "  --system TEXT          Optional system prompt for --chat\n"
         "  --reasoning EFFORT     low | high | max | none (default: low)\n"
@@ -164,8 +166,29 @@ int run_info(const std::string& model_dir) {
     NcConfig cfg;
     std::string err;
     size_t n_shards = 0, n_tensors = 0;
-    const bool is_gguf = NcGgufDir::is_gguf_path(model_dir);
-    if (is_gguf) {
+    const bool is_strata = NcStrataFile::is_strata_path(model_dir);
+    const bool is_gguf   = !is_strata && NcGgufDir::is_gguf_path(model_dir);
+    std::string fmt_desc;
+    if (is_strata) {
+        NcStrataFile sf;
+        if (!sf.open(model_dir, err)) {
+            std::fprintf(stderr, "ERROR: %s\n", err.c_str());
+            return 1;
+        }
+        int s5_n = 0;
+        if (!sf.verify_section5_cpu(err, &s5_n)) {
+            std::fprintf(stderr, "ERROR: %s\n", err.c_str());
+            return 1;
+        }
+        if (!parse_nc_config_from_strata(sf, cfg, err)) {
+            std::fprintf(stderr, "ERROR: %s\n", err.c_str());
+            return 1;
+        }
+        n_shards = 1;
+        n_tensors = sf.experts().size();
+        fmt_desc = "Native .strata (" + sf.format_version() + ", tier=" + sf.tier() +
+                   ", section5=" + std::to_string(s5_n) + " codecs PASS)";
+    } else if (is_gguf) {
         NcGgufDir gguf;
         if (!gguf.open(model_dir, err) || !parse_nc_config_from_gguf(gguf, cfg, err)) {
             std::fprintf(stderr, "ERROR: %s\n", err.c_str());
@@ -173,6 +196,7 @@ int run_info(const std::string& model_dir) {
         }
         n_shards = gguf.shard_paths().size();
         n_tensors = gguf.tensors().size();
+        fmt_desc = "Native GGUF (native Strata)";
     } else {
         if (!parse_nc_config(model_dir + "/params.json", cfg, err)) {
             std::fprintf(stderr, "ERROR: %s\n", err.c_str());
@@ -185,10 +209,11 @@ int run_info(const std::string& model_dir) {
         }
         n_shards = st.shard_paths.size();
         n_tensors = st.tensors.size();
+        fmt_desc = "Safetensors";
     }
     std::printf("architecture:       MistralLarge5 / NemoChonk\n");
-    std::printf("format:             %s (%zu shard(s), %zu tensors)\n",
-                is_gguf ? "Native GGUF (native Strata)" : "Safetensors", n_shards, n_tensors);
+    std::printf("format:             %s (%zu shard(s), %zu %s)\n",
+                fmt_desc.c_str(), n_shards, n_tensors, is_strata ? "routed experts" : "tensors");
     std::printf("sublayers:          %d -> %d fused blocks (%d GDP, %d DSA, %d MoE, %d Dense)\n",
                 cfg.n_sublayers, cfg.num_blocks(), cfg.num_gdp_layers, cfg.num_dsa_layers,
                 cfg.num_moe_layers, cfg.num_dense_layers);
@@ -744,6 +769,7 @@ int main(int argc, char** argv) {
     bool do_info = false, do_bench = false, do_serve = false;
     NcHttpServerConfig http_cfg;
     int http_port = 0;
+    std::string tokenizer_path;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -760,6 +786,7 @@ int main(int argc, char** argv) {
         else if (a == "--host") http_cfg.host = nx();
         else if (a == "--served-model-name") http_cfg.served_model_name = nx();
         else if (a == "--model") opts.model_dir = nx();
+        else if (a == "--tokenizer") tokenizer_path = nx();
         else if (a == "--chat") chat_msg = nx();
         else if (a == "--system") system_msg = nx();
         else if (a == "--reasoning") reasoning_effort = nx();
@@ -872,7 +899,8 @@ int main(int argc, char** argv) {
     std::string err;
     if (!do_serve && (http_port > 0 || do_bench || !chat_msg.empty() || !prompt_txt.empty() || gen_n > 0)) {
         auto tt0 = std::chrono::steady_clock::now();
-        if (!tok.load_auto(opts.model_dir, err)) {
+        const std::string& tok_src = tokenizer_path.empty() ? opts.model_dir : tokenizer_path;
+        if (!tok.load_auto(tok_src, err)) {
             std::fprintf(stderr, "ERROR loading tokenizer: %s\n", err.c_str());
             return 1;
         }

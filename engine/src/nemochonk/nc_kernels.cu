@@ -1208,6 +1208,10 @@ void nc_linear(cublasHandle_t handle,
         nc_bf16_linear(handle, A, W.bf16, C, M, W.N, W.K, stream, scratch);
         return;
     }
+    if (W.qtype == NcQuantType::S8_K) {
+        nc_s8k_linear_gpu(handle, A, W, C, M, scratch, act_scratch, stream, scratch_elems);
+        return;
+    }
     if (W.qtype != NcQuantType::BF16 && W.qtype != NcQuantType::FP8_B32) {
         nc_kquant_linear(handle, A, A_act_img, W, C, M, scratch, act_scratch, stream, scratch_elems);
         return;
@@ -1283,7 +1287,7 @@ bool nc_can_cache_linear_bf16(const NcLinearWeight& W) {
     return W.raw != nullptr && (
         W.qtype == NcQuantType::Q4_K || W.qtype == NcQuantType::Q6_K ||
         W.qtype == NcQuantType::Q5_K || W.qtype == NcQuantType::Q3_K ||
-        W.qtype == NcQuantType::Q8_0);
+        W.qtype == NcQuantType::Q8_0 || W.qtype == NcQuantType::S8_K);
 }
 
 void nc_cache_linear_bf16(const NcLinearWeight& W, __nv_bfloat16* dst_bf16, cudaStream_t stream) {
@@ -1291,6 +1295,8 @@ void nc_cache_linear_bf16(const NcLinearWeight& W, __nv_bfloat16* dst_bf16, cuda
     const int64_t total = (int64_t)W.N * W.K;
     if (W.qtype == NcQuantType::FP8_B32 || W.is_fp8) {
         k_fp8_block32_dequant_bf16<<<(int)((total + 255) / 256), 256, 0, stream>>>(W.fp8, W.e8m0, dst_bf16, W.N, W.K);
+    } else if (W.qtype == NcQuantType::S8_K) {
+        nc_s8k_dequant_fwht128_bf16_gpu(W.raw, dst_bf16, W.N, W.K, W.fwht128, stream);
     } else {
         nc_dequant_to_bf16(W.qtype, W.raw, dst_bf16, total, stream);
     }
@@ -1304,6 +1310,10 @@ void nc_linear_f32(cublasHandle_t handle,
                    size_t scratch_elems) {
     if (M > 6 && W.bf16 != nullptr) {
         nc_bf16_linear_f32(handle, A, W.bf16, C, M, W.N, W.K, stream, scratch);
+        return;
+    }
+    if (W.qtype == NcQuantType::S8_K) {
+        nc_s8k_linear_f32_gpu(handle, A, W, C, M, scratch, act_scratch, stream, scratch_elems);
         return;
     }
     if (W.qtype != NcQuantType::BF16 && W.qtype != NcQuantType::FP8_B32) {

@@ -128,9 +128,10 @@ struct NcLinearWeight {
         uint8_t*   fp8;                   // alias for FP8_B32 callers
     };
     uint8_t*       e8m0   = nullptr;      // [N, K/32] UE8M0 block scales when qtype == FP8_B32
-    int            N      = 0;
-    int            K      = 0;
-    bool           is_fp8 = false;        // kept in sync with qtype == FP8_B32 for unit tests
+    int            N       = 0;
+    int            K       = 0;
+    bool           is_fp8  = false;       // kept in sync with qtype == FP8_B32 for unit tests
+    bool           fwht128 = false;       // true for .strata S8_K / S6_K matrices stored in FWHT-128 K-domain
 };
 
 // Dispatch ANY NcLinearWeight type (optional pre-quantized Q8_1 activation image A_act_img + scratch act_scratch)
@@ -346,6 +347,68 @@ void nc_fwht64_quant_q8_1_gpu(const float* x, NcBlockQ8_1_G64* out, int T, int K
 void nc_sk_gemv_gpu(const uint8_t* weights, int sk_bits,
                     const NcBlockQ8_1_G64* x_q8, float* out,
                     int nrows, int ncols, cudaStream_t stream);
+
+// ---- Native CUDA .strata v3.1 Kernels (FWHT-128, S8_K dense, mixed MXFP4/S3_K/S2_E8P MoE, Draft32K) ----
+struct alignas(8) NcStrataMoeTask {
+    const uint8_t* w1_ptr;
+    const uint8_t* w2_ptr;
+    int32_t        tok_idx;
+    float          weight;
+    uint8_t        w1_code; // 9=MXFP4, 3=S3_K, 7=S2_E8P
+    uint8_t        w2_code;
+    uint16_t       pad;
+};
+
+struct alignas(8) NcStrataMoeGroup {
+    const uint8_t* w1_ptr;
+    const uint8_t* w2_ptr;
+    int32_t        tok_start;
+    int32_t        tok_count; // 1..8 (DP4A) or 1..64 (BF16 WMMA TC prefill)
+    uint8_t        w1_code;
+    uint8_t        w2_code;
+    uint16_t       pad;
+};
+
+void nc_strata_upload_e8p_table(const uint8_t* h_table, int dev_id);
+void nc_fwht128_quant_q8_1_bf16_gpu(const __nv_bfloat16* x, NcBlockQ8_1_G64* out, int T, int K,
+                                    cudaStream_t stream, bool do_fwht128 = true);
+void nc_fwht128_quant_q8_1_f32_gpu(const float* x, NcBlockQ8_1_G64* out, int T, int K,
+                                   cudaStream_t stream, bool do_fwht128 = true);
+void nc_s8k_dequant_fwht128_bf16_gpu(const uint8_t* src, __nv_bfloat16* dst, int N, int K,
+                                     bool do_fwht128, cudaStream_t stream);
+void nc_s8k_linear_gpu(cublasHandle_t handle,
+                       const __nv_bfloat16* A, const NcLinearWeight& W,
+                       __nv_bfloat16* C, int M,
+                       __nv_bfloat16* scratch, uint8_t* act_scratch,
+                       cudaStream_t stream, size_t scratch_elems = 0);
+void nc_s8k_linear_f32_gpu(cublasHandle_t handle,
+                           const __nv_bfloat16* A, const NcLinearWeight& W,
+                           float* C, int M,
+                           __nv_bfloat16* scratch, uint8_t* act_scratch,
+                           cudaStream_t stream, size_t scratch_elems = 0);
+void nc_strata_moe_tasks_gpu(const NcStrataMoeTask* d_tasks, int n_tasks,
+                             const float* latent_f32, const NcBlockQ8_1_G64* latent_q8,
+                             float* inter_f32, NcBlockQ8_1_G64* inter_q8,
+                             float* latent_accum,
+                             int latent_dim, int inter_dim, float clamp_scale,
+                             bool any_w2_fwht, cudaStream_t stream);
+void nc_strata_moe_grouped_gpu(const NcStrataMoeGroup* d_groups, int n_groups, int total_tasks,
+                               const int32_t* d_tok_ids, const float* d_tok_wts,
+                               const float* latent_f32, const NcBlockQ8_1_G64* latent_q8,
+                               float* inter_f32, NcBlockQ8_1_G64* inter_q8,
+                               float* latent_accum,
+                               int latent_dim, int inter_dim, float clamp_scale,
+                               bool any_w2_fwht, cudaStream_t stream,
+                               int T = 0, __nv_bfloat16* latent_bf16 = nullptr, bool use_tc = false,
+                               bool skip_lat_prep = false);
+void nc_mxfp4_shortlist_argmax_gpu(const __nv_bfloat16* h,
+                                   const uint8_t* w_packed, const uint8_t* w_scales,
+                                   const int32_t* d_ids,
+                                   float* d_logits, int N, int K,
+                                   int32_t* d_out_id, float* d_out_val,
+                                   cudaStream_t stream);
+void nc_dmtp5_add_bias_bf16_gpu(__nv_bfloat16* y, const __nv_bfloat16* delta, const float* pos_emb,
+                                int H, cudaStream_t stream);
 
 // Fast GPU argmax for greedy decoding
 void nc_argmax_f32(const float* logits, int V, int32_t* d_out_id, float* d_out_val, cudaStream_t stream);

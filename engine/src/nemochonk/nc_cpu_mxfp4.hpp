@@ -17,8 +17,9 @@ enum class ExpertFmt : uint8_t {
     MXFP4 = 0, // Official OCP MXFP4 (E2M1 nibbles + UE8M0/32w scales)
     S4_K  = 1, // Strata S4_K (134 B / 256w, fwht64)
     S3_K  = 2, // Strata S3_K (102 B / 256w, fwht64)
-    S2_K  = 3, // Strata S2_K (70  B / 256w, fwht64)
-    KQUANT = 4, // Native GGUF K-quant / Q8_0 (see w1_qtype / w2_qtype)
+    S2_K         = 3, // Strata S2_K (70  B / 256w, fwht64)
+    KQUANT       = 4, // Native GGUF K-quant / Q8_0 (see w1_qtype / w2_qtype)
+    STRATA_MIXED = 5, // Native .strata v3.1 per-expert mixed codec (w1_code/w2_code in {9=MXFP4, 3=S3_K, 7=S2_E8P} + fwht128)
 };
 
 // 40-byte CPU activation Q8_1 block (32 signed int8 quants + float scale d + exact float sum s = d * sum(qs))
@@ -37,6 +38,9 @@ struct CpuExpertGroup {
     const uint8_t* w1_scale  = nullptr;  // MXFP4 w1 UE8M0 scales (null for K-quant / S_K)
     const uint8_t* w2_packed = nullptr;  // MXFP4 w2, K-quant w2, or S_K w2 bytes
     const uint8_t* w2_scale  = nullptr;  // MXFP4 w2 UE8M0 scales (null for K-quant / S_K)
+    const uint8_t* e8p_table = nullptr;  // 256x8 E8P codebook for STRATA_MIXED S2_E8P
+    uint8_t w1_code = 9;                 // STRATA_MIXED: 9=MXFP4, 3=S3_K, 7=S2_E8P
+    uint8_t w2_code = 9;                 // STRATA_MIXED: 9=MXFP4, 3=S3_K, 7=S2_E8P
     int count = 0;                       // 1..8 tokens hitting this expert
     int token_idx[8] = {};
     float weight[8]  = {};
@@ -124,8 +128,10 @@ private:
     // Pre-transformed activation caches
     bool has_sk_groups_ = false;
     bool has_kq_groups_ = false;
+    bool has_strata_groups_ = false;
     int  cur_total_group_toks_ = 0;
     std::vector<strata::quant::sk::BlockQ8_1_G64> sk_x_q8_;
+    std::vector<strata::quant::sk::BlockQ8_1_G64> strata_x_q8_;
     std::vector<NcCpuActQ8_1> kq_x_q8_;
     std::vector<NcCpuActQ8_1> kq_inter_q8_;
     std::vector<int> grp_inter_off_;
@@ -172,6 +178,11 @@ void nc_q6k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* cons
                                     int cnt, int K, float* out_m) noexcept;
 void nc_q5k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
                                     int cnt, int K, float* out_m) noexcept;
+float nc_s2_e8p_dot_q8_1_avx2_impl(const uint8_t* raw, const uint8_t* e8p_tab,
+                                   const strata::quant::sk::BlockQ8_1_G64* x, size_t n) noexcept;
+void nc_s2_e8p_gemm_q8_1_avx2_impl(const uint8_t* weights, const uint8_t* e8p_tab,
+                                   const strata::quant::sk::BlockQ8_1_G64* xs,
+                                   float* out, size_t nrows, size_t ncols, size_t cnt) noexcept;
 void nc_q3k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
                                     int cnt, int K, float* out_m) noexcept;
 void nc_q8_0_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,

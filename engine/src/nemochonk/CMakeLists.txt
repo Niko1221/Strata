@@ -6,7 +6,7 @@ cmake_minimum_required(VERSION 3.24)
 # Standalone vs parent Strata engine/CMakeLists.txt detection
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   set(_nc_standalone ON)
-  project(strata_nemochonk LANGUAGES CXX)
+  project(strata_nemochonk LANGUAGES C CXX)
 else()
   set(_nc_standalone OFF)
 endif()
@@ -99,6 +99,7 @@ set(_nc_core_srcs
   nc_cpu_mxfp4.cpp
   nc_kernels.cu
   nc_kquant_kernels.cu
+  nc_strata_kernels.cu
   nc_engine.cu
 )
 if(_nc_is_x86)
@@ -114,27 +115,52 @@ else()
 endif()
 
 list(APPEND _nc_core_srcs ${_engine_root}/src/spec/suffix_drafter.cpp)
+
+# Vendored zero-dep ZSTD decoder for native .strata v3.1 manifests (Section 0)
+set(_nc_zstd_dir "${_engine_root}/third_party/zstd-dec")
+if(NOT TARGET strata_zstd_dec)
+  add_library(strata_zstd_dec STATIC
+    ${_nc_zstd_dir}/common/debug.c
+    ${_nc_zstd_dir}/common/entropy_common.c
+    ${_nc_zstd_dir}/common/error_private.c
+    ${_nc_zstd_dir}/common/fse_decompress.c
+    ${_nc_zstd_dir}/common/xxhash.c
+    ${_nc_zstd_dir}/common/zstd_common.c
+    ${_nc_zstd_dir}/decompress/huf_decompress.c
+    ${_nc_zstd_dir}/decompress/zstd_ddict.c
+    ${_nc_zstd_dir}/decompress/zstd_decompress.c
+    ${_nc_zstd_dir}/decompress/zstd_decompress_block.c
+  )
+  target_include_directories(strata_zstd_dec PUBLIC ${_nc_zstd_dir} PRIVATE ${_nc_zstd_dir}/common)
+  target_compile_definitions(strata_zstd_dec PRIVATE ZSTD_DISABLE_ASM=1)
+  if(NOT MSVC)
+    target_compile_options(strata_zstd_dec PRIVATE -O3)
+  endif()
+endif()
+
 add_library(nemochonk_core STATIC ${_nc_core_srcs})
 target_include_directories(nemochonk_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
   ${_engine_root}/include
   ${_engine_root}
+  ${_nc_zstd_dir}
   PRIVATE
   ${_engine_root}/src/quant
 )
 if(NEMOCHONK_HIP)
   set(_nc_hip_compat "${_engine_root}/include/strata/hip_compat")
-  set_source_files_properties(nc_kernels.cu nc_kquant_kernels.cu nc_engine.cu nc_main.cpp nc_unit_test.cpp PROPERTIES LANGUAGE HIP)
+  set_source_files_properties(nc_kernels.cu nc_kquant_kernels.cu nc_strata_kernels.cu nc_engine.cu nc_main.cpp nc_unit_test.cpp PROPERTIES LANGUAGE HIP)
   target_include_directories(nemochonk_core BEFORE PUBLIC "${_nc_hip_compat}")
   target_compile_definitions(nemochonk_core PUBLIC STRATA_USE_HIP=1)
   # The shim renames the CUDA runtime to HIP; force-include it into every host and device source, as the main engine does.
   target_compile_options(nemochonk_core PUBLIC
     "$<$<COMPILE_LANGUAGE:CXX,HIP>:SHELL:-include ${_nc_hip_compat}/cuda_runtime.h>")
-  target_link_libraries(nemochonk_core PUBLIC hip::host roc::hipblas Threads::Threads)
+  target_link_libraries(nemochonk_core PUBLIC hip::host roc::hipblas strata_zstd_dec Threads::Threads)
 else()
   target_link_libraries(nemochonk_core PUBLIC
     CUDA::cudart
     CUDA::cublas
+    strata_zstd_dec
     Threads::Threads
   )
 endif()

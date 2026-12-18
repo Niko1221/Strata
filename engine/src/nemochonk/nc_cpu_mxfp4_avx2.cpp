@@ -82,7 +82,7 @@ inline uint16_t rd_u16_avx2(const uint8_t* p) noexcept {
 }
 
 inline float e8m0_to_f32_avx2(uint8_t e) noexcept {
-    if (e == 0) return 0.0f;
+    if (e == 0 || e == 255) return 0.0f;
     uint32_t bits = static_cast<uint32_t>(e) << 23;
     float f;
     std::memcpy(&f, &bits, sizeof(f));
@@ -128,7 +128,7 @@ float nc_mxfp4_dot_f32_avx2_impl(const uint8_t* packed_row, const uint8_t* scale
 
     for (int b = 0; b < n_blocks; ++b) {
         const uint8_t e = scale_row[b];
-        if (e == 0) continue;
+        if (e == 0 || e == 255) continue;
         const float half_scale = 0.5f * e8m0_to_f32_avx2(e);
         const __m256 vscale = _mm256_set1_ps(half_scale);
 
@@ -174,7 +174,7 @@ void nc_mxfp4_gemv_4rows_avx2_impl(const uint8_t* packed_base, size_t packed_str
         const __m256 x0 = _mm256_loadu_ps(xb + 0),  x1 = _mm256_loadu_ps(xb + 8);
         const __m256 x2 = _mm256_loadu_ps(xb + 16), x3 = _mm256_loadu_ps(xb + 24);
         auto do_row = [&](const uint8_t* pr, uint8_t e, __m256& acc) {
-            if (e == 0) return;
+            if (e == 0 || e == 255) return;
             const __m256 vs = _mm256_set1_ps(0.5f * e8m0_to_f32_avx2(e));
             const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(pr + (b << 4)));
             const __m128i lo = _mm_shuffle_epi8(lut_2x, _mm_and_si128(raw, mask_lo));
@@ -211,7 +211,7 @@ void nc_mxfp4_row_multi_tok_avx2_impl(const uint8_t* packed_row, const uint8_t* 
 
     for (int b = 0; b < n_blocks; ++b) {
         const uint8_t e = scale_row[b];
-        if (e == 0) continue;
+        if (e == 0 || e == 255) continue;
         const __m256 vs = _mm256_set1_ps(0.5f * e8m0_to_f32_avx2(e));
         const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(packed_row + (b << 4)));
         const __m128i lo = _mm_shuffle_epi8(lut_2x, _mm_and_si128(raw, mask_lo));
@@ -533,6 +533,131 @@ void nc_f32_to_bf16_avx2_impl(const float* src, uint16_t* dst, size_t n) noexcep
             dst[i] = static_cast<uint16_t>(u >> 16);
         }
     }
+}
+
+float nc_s2_e8p_dot_q8_1_avx2_impl(const uint8_t* raw, const uint8_t* e8p_tab,
+                                   const strata::quant::sk::BlockQ8_1_G64* x, size_t n) noexcept {
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+    const size_t n_sb = n >> 8;
+    const __m256i bit_mask = _mm256_setr_epi8(
+        1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128,
+        1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128);
+    const __m256i ones8  = _mm256_set1_epi8(1);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    constexpr uint64_t kRep = 0x0101010101010101ULL;
+
+    float total = 0.0f;
+    for (size_t s = 0; s < n_sb; ++s) {
+        const uint8_t* blk = raw + s * 70u;
+        const float D = fp16_u16_to_f32_avx2(rd_u16_avx2(blk));
+        const uint8_t* u = blk + 2;
+        const uint8_t* pl = blk + 6;
+        for (int g = 0; g < 4; ++g) {
+            const float eff = D * (static_cast<float>(u[g]) * (1.0f / 255.0f));
+            const auto& xb = x[s * 4 + static_cast<size_t>(g)];
+            const uint8_t* pg = pl + static_cast<size_t>(g) * 16u;
+
+            uint64_t c0, c1, c2, c3, c4, c5, c6, c7;
+            std::memcpy(&c0, e8p_tab + static_cast<size_t>(pg[0])  * 8u, 8);
+            std::memcpy(&c1, e8p_tab + static_cast<size_t>(pg[2])  * 8u, 8);
+            std::memcpy(&c2, e8p_tab + static_cast<size_t>(pg[4])  * 8u, 8);
+            std::memcpy(&c3, e8p_tab + static_cast<size_t>(pg[6])  * 8u, 8);
+            std::memcpy(&c4, e8p_tab + static_cast<size_t>(pg[8])  * 8u, 8);
+            std::memcpy(&c5, e8p_tab + static_cast<size_t>(pg[10]) * 8u, 8);
+            std::memcpy(&c6, e8p_tab + static_cast<size_t>(pg[12]) * 8u, 8);
+            std::memcpy(&c7, e8p_tab + static_cast<size_t>(pg[14]) * 8u, 8);
+
+            const __m256i mag0 = _mm256_setr_epi64x((long long)c0, (long long)c1, (long long)c2, (long long)c3);
+            const __m256i mag1 = _mm256_setr_epi64x((long long)c4, (long long)c5, (long long)c6, (long long)c7);
+            const __m256i sr0  = _mm256_setr_epi64x(
+                (long long)(pg[1] * kRep), (long long)(pg[3] * kRep),
+                (long long)(pg[5] * kRep), (long long)(pg[7] * kRep));
+            const __m256i sr1  = _mm256_setr_epi64x(
+                (long long)(pg[9] * kRep), (long long)(pg[11] * kRep),
+                (long long)(pg[13] * kRep), (long long)(pg[15] * kRep));
+
+            const __m256i sgn0 = _mm256_or_si256(_mm256_cmpeq_epi8(_mm256_and_si256(sr0, bit_mask), bit_mask), ones8);
+            const __m256i sgn1 = _mm256_or_si256(_mm256_cmpeq_epi8(_mm256_and_si256(sr1, bit_mask), bit_mask), ones8);
+
+            const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb.qs));
+            const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb.qs + 32));
+            const __m256i p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(mag0, _mm256_sign_epi8(x0, sgn0)), ones16);
+            const __m256i p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(mag1, _mm256_sign_epi8(x1, sgn1)), ones16);
+            const int isum = hsum256_epi32_avx2(_mm256_add_epi32(p0, p1));
+            total += eff * xb.d * static_cast<float>(isum);
+        }
+    }
+    return total;
+#else
+    (void)raw; (void)e8p_tab; (void)x; (void)n;
+    return 0.0f;
+#endif
+}
+
+void nc_s2_e8p_gemm_q8_1_avx2_impl(const uint8_t* weights, const uint8_t* e8p_tab,
+                                   const strata::quant::sk::BlockQ8_1_G64* xs,
+                                   float* out, size_t nrows, size_t ncols, size_t cnt) noexcept {
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+    const size_t n_sb = ncols >> 8;
+    const size_t row_bytes = n_sb * 70u;
+    const size_t x_stride = ncols >> 6;
+    const __m256i bit_mask = _mm256_setr_epi8(
+        1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128,
+        1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128);
+    const __m256i ones8  = _mm256_set1_epi8(1);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    constexpr uint64_t kRep = 0x0101010101010101ULL;
+
+    for (size_t r = 0; r < nrows; ++r) {
+        const uint8_t* row = weights + r * row_bytes;
+        float acc[8] = {};
+        for (size_t s = 0; s < n_sb; ++s) {
+            const uint8_t* blk = row + s * 70u;
+            const float D = fp16_u16_to_f32_avx2(rd_u16_avx2(blk));
+            const uint8_t* u = blk + 2;
+            const uint8_t* pl = blk + 6;
+            for (int g = 0; g < 4; ++g) {
+                const float eff = D * (static_cast<float>(u[g]) * (1.0f / 255.0f));
+                const uint8_t* pg = pl + static_cast<size_t>(g) * 16u;
+
+                uint64_t c0, c1, c2, c3, c4, c5, c6, c7;
+                std::memcpy(&c0, e8p_tab + static_cast<size_t>(pg[0])  * 8u, 8);
+                std::memcpy(&c1, e8p_tab + static_cast<size_t>(pg[2])  * 8u, 8);
+                std::memcpy(&c2, e8p_tab + static_cast<size_t>(pg[4])  * 8u, 8);
+                std::memcpy(&c3, e8p_tab + static_cast<size_t>(pg[6])  * 8u, 8);
+                std::memcpy(&c4, e8p_tab + static_cast<size_t>(pg[8])  * 8u, 8);
+                std::memcpy(&c5, e8p_tab + static_cast<size_t>(pg[10]) * 8u, 8);
+                std::memcpy(&c6, e8p_tab + static_cast<size_t>(pg[12]) * 8u, 8);
+                std::memcpy(&c7, e8p_tab + static_cast<size_t>(pg[14]) * 8u, 8);
+
+                const __m256i mag0 = _mm256_setr_epi64x((long long)c0, (long long)c1, (long long)c2, (long long)c3);
+                const __m256i mag1 = _mm256_setr_epi64x((long long)c4, (long long)c5, (long long)c6, (long long)c7);
+                const __m256i sr0  = _mm256_setr_epi64x(
+                    (long long)(pg[1] * kRep), (long long)(pg[3] * kRep),
+                    (long long)(pg[5] * kRep), (long long)(pg[7] * kRep));
+                const __m256i sr1  = _mm256_setr_epi64x(
+                    (long long)(pg[9] * kRep), (long long)(pg[11] * kRep),
+                    (long long)(pg[13] * kRep), (long long)(pg[15] * kRep));
+
+                const __m256i sgn0 = _mm256_or_si256(_mm256_cmpeq_epi8(_mm256_and_si256(sr0, bit_mask), bit_mask), ones8);
+                const __m256i sgn1 = _mm256_or_si256(_mm256_cmpeq_epi8(_mm256_and_si256(sr1, bit_mask), bit_mask), ones8);
+
+                const size_t x_off = s * 4 + static_cast<size_t>(g);
+                for (size_t m = 0; m < cnt; ++m) {
+                    const auto& xb = xs[m * x_stride + x_off];
+                    const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb.qs));
+                    const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb.qs + 32));
+                    const __m256i p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(mag0, _mm256_sign_epi8(x0, sgn0)), ones16);
+                    const __m256i p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(mag1, _mm256_sign_epi8(x1, sgn1)), ones16);
+                    acc[m] += eff * xb.d * static_cast<float>(hsum256_epi32_avx2(_mm256_add_epi32(p0, p1)));
+                }
+            }
+        }
+        for (size_t m = 0; m < cnt; ++m) out[m * nrows + r] = acc[m];
+    }
+#else
+    (void)weights; (void)e8p_tab; (void)xs; (void)out; (void)nrows; (void)ncols; (void)cnt;
+#endif
 }
 
 }  // namespace strata::nemochonk

@@ -2,6 +2,7 @@
 #pragma once
 
 #include "nc_gguf.hpp"
+#include "nc_strata.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -275,11 +276,52 @@ public:
     ~NcMmprojEncoder() { unload(); }
 
     bool is_loaded() const { return loaded_; }
+    bool needs_img_break() const { return loaded_ && img_break_.empty(); }
+    void set_img_break_bf16(const uint16_t* bf16, int dim) {
+        if (!bf16 || dim <= 0) return;
+        img_break_.resize((size_t)dim);
+        for (int i = 0; i < dim; ++i) img_break_[(size_t)i] = nc_dq::bf16_to_f32(bf16[i]);
+    }
     const NcMmprojConfig& config() const { return cfg_; }
 
     bool load(const std::string& path, int cuda_dev, std::string& err) {
         unload();
         cuda_dev_ = cuda_dev;
+        if (NcStrataFile::is_strata_path(path)) {
+            if (!strata_.open(path, err)) return false;
+            int s5_v = 0;
+            if (!strata_.verify_section5_cpu(err, &s5_v)) { strata_.close(); return false; }
+            std::fprintf(stderr, "[mmproj] .strata Vision Section 5 self-check PASS (%d codecs, arch=%s)\n",
+                         s5_v, strata_.architecture().c_str());
+            is_strata_ = true;
+            cfg_ = NcMmprojConfig{};
+            if (const auto* w_out = strata_.find_trunk("vision_language_adapter.w_out.weight")) {
+                if (!w_out->shape.empty()) cfg_.projection_dim = (int)w_out->shape[0];
+            }
+            if (const auto* ln = strata_.find_trunk("vision_encoder.ln_pre.weight")) {
+                if (!ln->shape.empty()) cfg_.hidden_size = (int)ln->shape[0];
+            }
+            if (const auto* w1 = strata_.find_trunk("vision_encoder.transformer.layers.0.feed_forward.w1.weight")) {
+                if (!w1->shape.empty()) cfg_.ffn_size = (int)w1->shape[0];
+            }
+            int nb = 0;
+            while (strata_.has_trunk("vision_encoder.transformer.layers." + std::to_string(nb) + ".attention_norm.weight")) ++nb;
+            if (nb > 0) cfg_.block_count = nb;
+
+            if (!strata_.read_trunk_as_f32("vision_encoder.patch_conv.weight", patch_embd_, 0, err)) return false;
+            if (!strata_.read_trunk_as_f32("vision_encoder.ln_pre.weight", pre_ln_, (size_t)cfg_.hidden_size, err)) return false;
+            if (!strata_.read_trunk_as_f32("pre_mm_projector_norm.weight", mm_input_norm_, (size_t)cfg_.hidden_size, err)) return false;
+            if (!strata_.read_trunk_as_f32("patch_merger.merging_layer.weight", mm_patch_merger_, 0, err)) return false;
+            ln1_.resize((size_t)cfg_.block_count);
+            ln2_.resize((size_t)cfg_.block_count);
+            for (int i = 0; i < cfg_.block_count; ++i) {
+                std::string p = "vision_encoder.transformer.layers." + std::to_string(i);
+                if (!strata_.read_trunk_as_f32(p + ".attention_norm.weight", ln1_[(size_t)i], (size_t)cfg_.hidden_size, err)) return false;
+                if (!strata_.read_trunk_as_f32(p + ".ffn_norm.weight", ln2_[(size_t)i], (size_t)cfg_.hidden_size, err)) return false;
+            }
+            loaded_ = true;
+            return true;
+        }
         if (!gguf_.open(path, err)) return false;
         if (!parse_mmproj_config(gguf_, cfg_, err)) { gguf_.close(); return false; }
 
@@ -304,7 +346,9 @@ public:
 
     void unload() {
         loaded_ = false;
+        is_strata_ = false;
         gguf_.close();
+        strata_.close();
         patch_embd_.clear();
         pre_ln_.clear();
         mm_input_norm_.clear();
@@ -558,10 +602,45 @@ public:
         }
         std::vector<float> wf;
         std::vector<uint16_t> wb,ab,bb;
+        auto read_linear_f32 = [&](const std::string& tname, int out_d, int in_d, std::vector<float>& out_w) -> bool {
+            if (!is_strata_) return gguf_.read_tensor_f32(tname, out_w, err);
+            std::string sname = tname;
+            if (tname == "mm.1.weight") sname = "vision_language_adapter.w_in.weight";
+            else if (tname == "mm.2.weight") sname = "vision_language_adapter.w_out.weight";
+            else if (tname.rfind("v.blk.", 0) == 0) {
+                size_t dot = tname.find('.', 6);
+                std::string idx = tname.substr(6, dot - 6);
+                std::string tail = tname.substr(dot + 1);
+                std::string pref = "vision_encoder.transformer.layers." + idx + ".";
+                if (tail == "attn_q.weight") sname = pref + "attention.wq.weight";
+                else if (tail == "attn_k.weight") sname = pref + "attention.wk.weight";
+                else if (tail == "attn_v.weight") sname = pref + "attention.wv.weight";
+                else if (tail == "attn_out.weight") sname = pref + "attention.wo.weight";
+                else if (tail == "ffn_gate.weight") sname = pref + "feed_forward.w1.weight";
+                else if (tail == "ffn_down.weight") sname = pref + "feed_forward.w2.weight";
+                else if (tail == "ffn_up.weight") sname = pref + "feed_forward.w3.weight";
+            }
+            const auto* t = strata_.find_trunk(sname);
+            if (!t) { err = "missing .strata vision tensor: " + sname; return false; }
+            if (t->format == "S8_K") {
+                const size_t row_b = (size_t)(in_d / 256) * 262u;
+                std::vector<uint8_t> raw((size_t)out_d * row_b);
+                if (!strata_.read_trunk_raw(sname, raw.data(), raw.size(), err)) return false;
+                out_w.resize((size_t)out_d * (size_t)in_d);
+                for (int r = 0; r < out_d; ++r) {
+                    float* dst = out_w.data() + (size_t)r * (size_t)in_d;
+                    strata::quant::sk::dequant_sk_row(raw.data() + (size_t)r * row_b,
+                                                      strata::quant::sk::SkCode::S8_K, dst, (size_t)in_d);
+                    if (t->fwht128) nc_fwht128_f32_cpu(dst, dst, (size_t)in_d);
+                }
+                return true;
+            }
+            return strata_.read_trunk_as_f32(sname, out_w, (size_t)out_d * (size_t)in_d, err);
+        };
         auto linear = [&](const std::string& name,int rows,int in_d,int out_d,
                           const void* input,void* output) {
             wf.clear();
-            if (!gguf_.read_tensor_f32(name,wf,err)) return false;
+            if (!read_linear_f32(name,out_d,in_d,wf)) return false;
             if (wf.size()!=size_t(in_d)*out_d || wf.size()>max_w_elems) {
                 err="mmproj linear dim mismatch for "+name; return false;
             }
@@ -909,9 +988,11 @@ private:
     }
 
     bool loaded_ = false;
+    bool is_strata_ = false;
     int cuda_dev_ = 0;
     NcMmprojConfig cfg_;
     NcGgufDir gguf_;
+    NcStrataFile strata_;
     std::vector<float> patch_embd_, pre_ln_, mm_input_norm_, mm_patch_merger_, img_break_;
     std::vector<std::vector<float>> ln1_, ln2_;
 };
