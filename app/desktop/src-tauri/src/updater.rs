@@ -288,20 +288,30 @@ async fn apply_bytes(app: AppHandle, staged_update: StagedUpdate, progress: Arc<
         p.error = Some(message);
     };
     progress.lock().unwrap().state = "installing";
+    update_log(&format!("the verified installer for {} is in memory ({} bytes); stopping the App Host first", staged_update.update.version, staged_update.bytes.len()));
     #[cfg(windows)]
     {
         // Stop the App Host and Control Python tree before starting NSIS so DLLs/_bz2.pyd are unlocked (#7396).
         let app_stop = app.clone();
         let _ = tauri::async_runtime::spawn_blocking(move || crate::stop_host(&app_stop)).await;
+        update_log("the App Host is stopped; starting the installer");
     }
     // Tauri checked the installer's minisign signature during `update.download`. On Windows this app lives in a kill-on-close
     // Job Object, so `launch_installer` starts NSIS outside the job before exiting; elsewhere `update.install` replaces in place.
     match launch_installer(&staged_update.update.version, &staged_update.bytes) {
         Ok(()) => {
+            update_log("the installer started; closing Strata for it");
             progress.lock().unwrap().state = "done";
             app.exit(0);
         }
         Err(first) => install_fallback(&app, &staged_update, &progress, first, &fail),
+    }
+}
+
+/// One line in the run log for a step of the app update, so a failure always leaves the step it reached (#10194: the log had only the line of a refused start).
+fn update_log(text: &str) {
+    if let Some(log) = crate::desktoplog::run_log() {
+        log.line("shell", &format!("app update: {text}"));
     }
 }
 
@@ -433,9 +443,11 @@ fn launch_installer(version: &str, bytes: &[u8]) -> Result<(), String> {
         }
         cmd.creation_flags(flags).spawn().map(|_| ())
     };
+    update_log(&format!("saved the installer to {} ({} bytes); starting it outside the app", installer.display(), bytes.len()));
     match start(CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS) {
         Ok(()) => Ok(()),
         Err(first) => {
+            update_log(&format!("the first start was refused: {}", plain_os_reason(&first)));
             // A job around this app that does not allow breakaway (a launcher, a scheduled task) refuses the flag. The installer then starts inside
             // this app's own job, and the job is told not to end it when the app exits (the installer must outlive the app, or it is cut off half way).
             if !crate::disarm_app_job() {
@@ -664,7 +676,7 @@ pub(crate) fn plain_os_reason(err: &std::io::Error) -> String {
         Some(225) | Some(226) => Some("the installer was blocked by security software (Windows reported a virus or unwanted software)".to_string()),
         Some(5) => Some("Windows denied access to the installer file".to_string()),
         Some(740) => Some("the installer needs administrator rights".to_string()),
-        Some(193) => Some("the installer file is not a valid Windows program (it may be incomplete or damaged)".to_string()),
+        Some(193) | Some(216) => Some("the installer file is not a valid Windows program (it may be incomplete or damaged)".to_string()),
         Some(2) | Some(3) => Some("the installer file could not be found (security software may have removed it)".to_string()),
         Some(32) | Some(33) => Some("the installer file is in use by another program (a virus scanner may still be reading it)".to_string()),
         _ => None,
@@ -825,6 +837,8 @@ mod tests {
         assert!(blocked.contains("application control policy") && blocked.contains("Smart App Control") && blocked.ends_with("(Windows error 4551)"), "{blocked}");
         let bad = plain_os_reason(&std::io::Error::from_raw_os_error(193));
         assert!(bad.contains("not a valid Windows program") && bad.ends_with("(Windows error 193)"), "{bad}");
+        let wrong_machine = plain_os_reason(&std::io::Error::from_raw_os_error(216));      // what a damaged "installer" gave on Windows 11 (strix, 12-18)
+        assert!(wrong_machine.contains("not a valid Windows program") && wrong_machine.ends_with("(Windows error 216)"), "{wrong_machine}");
         assert!(plain_os_reason(&std::io::Error::from_raw_os_error(225)).contains("security software"));
         assert!(plain_os_reason(&std::io::Error::from_raw_os_error(5)).contains("denied access"));
         assert!(plain_os_reason(&std::io::Error::from_raw_os_error(740)).contains("administrator"));
