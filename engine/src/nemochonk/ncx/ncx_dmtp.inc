@@ -131,6 +131,9 @@ bool Engine::load_dmtp(const std::string& path) {
     m.cproj = dalloc<bf16>(64 * 64);
     m.pall = dalloc<bf16>(4 * 64 * 64);
     m.d_lg = dalloc<float>((size_t)4 * 32768);
+    m.d_tp = dalloc<int>(32);
+    m.d_tv = dalloc<float>(32);
+    m.d_pm = dalloc<float>(4);
     // GDP state history + rollback descriptors
     std::vector<NcRollbackDesc> desc;
     for (auto& L2 : L) {
@@ -231,16 +234,16 @@ int Engine::spec_generate(const std::vector<int>& prompt, int max_new, std::vect
     std::vector<float> lg((size_t)4 * 32768);
     while ((int)out.size() < max_new && y_cur != EOS) {
         ++m.cycles;
+        const double tc0 = now_s();
         // ---- Pass 1 ----
         mtp_forward(&y_cur, m.h_prev, 1, nullptr, true);
         nc_bf16_linear_f32(cb, m.out, m.head, m.d_lg, 1, 32768, H, st);
-        CK(cudaMemcpyAsync(lg.data(), m.d_lg, 32768 * 4, cudaMemcpyDeviceToHost, st));
+        ncx::launch_top8_softmax(m.d_lg, 1, 32768, m.d_tp, m.d_tv, m.d_pm, st);
+        CK(cudaMemcpyAsync(m.h_tp, m.d_tp, 8 * 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaMemcpyAsync(m.h_pm, m.d_pm, 4, cudaMemcpyDeviceToHost, st));
         CK(cudaStreamSynchronize(st));
-        int a1 = 0;
-        for (int i = 1; i < 32768; ++i) if (lg[(size_t)i] > lg[(size_t)a1]) a1 = i;
-        double se = 0;
-        for (int i = 0; i < 32768; ++i) se += std::exp((double)lg[(size_t)i] - (double)lg[(size_t)a1]);
-        const float p1_max = (float)(1.0 / se);
+        const int a1 = m.h_tp[0];
+        const float p1_max = m.h_pm[0];
         const int d0 = m.ids32k[(size_t)a1];
         std::vector<int> chain{d0};
         const int rem = max_new - (int)out.size();
@@ -258,22 +261,20 @@ int Engine::spec_generate(const std::vector<int>& prompt, int max_new, std::vect
             for (int s = 0; s < 4; ++s) CK(cudaMemcpyAsync(m.hid4 + (size_t)s * H, m.h_prev, (size_t)H * 2, cudaMemcpyDeviceToDevice, st));
             mtp_forward(d0x4, m.hid4, 4, m.slot_off, false);
             nc_bf16_linear_f32(cb, m.out, m.head, m.d_lg, 4, 32768, H, st);
-            CK(cudaMemcpyAsync(lg.data(), m.d_lg, (size_t)4 * 32768 * 4, cudaMemcpyDeviceToHost, st));
+            ncx::launch_top8_softmax(m.d_lg, 4, 32768, m.d_tp, m.d_tv, m.d_pm, st);
+            CK(cudaMemcpyAsync(m.h_tp, m.d_tp, 32 * 4, cudaMemcpyDeviceToHost, st));
+            CK(cudaMemcpyAsync(m.h_tv, m.d_tv, 32 * 4, cudaMemcpyDeviceToHost, st));
+            CK(cudaMemcpyAsync(m.h_pm, m.d_pm, 4 * 4, cudaMemcpyDeviceToHost, st));
             CK(cudaMemcpyAsync(hs_host.data(), m.out, (size_t)4 * H * 2, cudaMemcpyDeviceToHost, st));
             CK(cudaStreamSynchronize(st));
             const int max_extra = std::min(4, rem - 1);
-            // top-8 candidates per slot
-            int cand[4][8], cpos[4][8];
+            // top-8 candidates per slot (computed on the GPU)
+            int cand[4][8];
+            float cval[4][8];
             float p_top[4];
-            for (int s = 0; s < max_extra; ++s) {
-                const float* row = lg.data() + (size_t)s * 32768;
-                std::vector<int> idx(32768);
-                std::iota(idx.begin(), idx.end(), 0);
-                std::partial_sort(idx.begin(), idx.begin() + 8, idx.end(), [&](int a, int b) { return row[a] > row[b] || (row[a] == row[b] && a < b); });
-                double s2 = 0;
-                for (int i = 0; i < 32768; ++i) s2 += std::exp((double)row[i] - (double)row[idx[0]]);
-                p_top[s] = (float)(1.0 / s2);
-                for (int k = 0; k < 8; ++k) { cpos[s][k] = idx[(size_t)k]; cand[s][k] = m.ids32k[(size_t)idx[(size_t)k]]; }
+            for (int s = 0; s < 4; ++s) {
+                p_top[s] = m.h_pm[s];
+                for (int k = 0; k < 8; ++k) { cval[s][k] = m.h_tv[s * 8 + k]; cand[s][k] = m.ids32k[(size_t)m.h_tp[s * 8 + k]]; }
             }
             // embeddings: row 0 = d0, rows 1 + 8 s + k = candidate k of slot s; and LiteTree projections on the GPU
             int ids33[33];
@@ -307,7 +308,7 @@ int Engine::spec_generate(const std::vector<int>& prompt, int max_new, std::vect
                         sc += h_silu(q) * (pp * rs) * bf2f(cp[(size_t)(1 + 8 * s + k) * 64 + r]);
                     }
                     sc *= rs;
-                    const float tot = lg[(size_t)s * 32768 + (size_t)cpos[s][k]] + sc;
+                    const float tot = cval[s][k] + sc;
                     if (tot > best_v) { best_v = tot; best_k = k; }
                 }
                 const int best_c = cand[s][best_k];
@@ -321,6 +322,7 @@ int Engine::spec_generate(const std::vector<int>& prompt, int max_new, std::vect
         }
         const int K = (int)chain.size();
         m.drafted += (uint64_t)K;
+        const double tcv = now_s(); m.t_draft += tcv - tc0;
         // ---- batched verification: trunk over [y_cur, chain...] with GDP history ----
         std::vector<int> vt((size_t)K + 1);
         vt[0] = y_cur;
@@ -345,6 +347,7 @@ int Engine::spec_generate(const std::vector<int>& prompt, int max_new, std::vect
         if (!stop && (int)out.size() < max_new) out.push_back(bonus);
         m.accepted += (uint64_t)n_acc;
         m.emitted += (uint64_t)n_acc + 1;
+        const double tcp = now_s(); m.t_verify += tcp - tcv;
         // roll the GDP state and the KV position back to "after y_cur + n_acc drafts"
         nc_rollback_copy(m.d_rb, m.n_rb, n_acc, m.rb_max, st);
         pos = pos0 + n_acc + 1;
@@ -352,6 +355,7 @@ int Engine::spec_generate(const std::vector<int>& prompt, int max_new, std::vect
         if (n_acc > 0 && !stop && (int)out.size() < max_new) mtp_forward(chain.data(), d_final_h, n_acc, nullptr, true);
         CK(cudaMemcpyAsync(m.h_prev, d_final_h + (size_t)n_acc * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, st));
         y_cur = bonus;
+        m.t_post += now_s() - tcp;
         if (stop) break;
     }
     return (int)out.size();

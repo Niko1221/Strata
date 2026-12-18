@@ -416,7 +416,7 @@ struct Engine {
         const ncx::Tensor* et = pack.find("tok_embeddings.weight");
         const double emb_rb = et ? (double)ncx::matrix_bytes(et->code, 1, H) : 0.0;
         double wsc_elems = 1;
-        for (const auto& t : pack.tensors) if (t.code == ncx::C_S8_K && t.name != "output.weight") wsc_elems = std::max(wsc_elems, (double)t.numel());
+        for (const auto& t : pack.tensors) if (t.code == ncx::C_S8_K && t.name != "output.weight" && t.name != "tok_embeddings.weight") wsc_elems = std::max(wsc_elems, (double)t.numel());
         double state = 0;
         int ngdp = 0, ndsa = 0;
         for (int lid : pack.layer_ids) {
@@ -484,8 +484,11 @@ struct Engine {
         bf16 *pe = nullptr, *ph = nullptr, *pair = nullptr, *u0 = nullptr, *u1 = nullptr, *out = nullptr, *h_prev = nullptr, *hid4 = nullptr,
              *slot_off = nullptr, *pair1 = nullptr, *hlow = nullptr, *delta = nullptr, *qbuf = nullptr, *cproj = nullptr, *pall = nullptr;
         float* d_lg = nullptr;  // [4, 32768]
+        int* d_tp = nullptr; float* d_tv = nullptr; float* d_pm = nullptr;
+        int h_tp[32] = {}; float h_tv[32] = {}; float h_pm[4] = {};
         float dcut = 0.22f;
         uint64_t cycles = 0, drafted = 0, accepted = 0, emitted = 0;
+        double t_draft = 0, t_verify = 0, t_post = 0;
         NcRollbackDesc* d_rb = nullptr;
         int n_rb = 0;
         size_t rb_max = 0;
@@ -1123,13 +1126,13 @@ void Engine::forward(const int* ids, int T) {
     };
     // T == 1 decode in FULL mode: the position-independent runs of layers (everything but the DSA layers, whose kernels take
     // the KV position as an argument) are captured once as CUDA graphs and replayed with one launch per run
-    const bool graphs = use_graph && T == 1 && tier.full && taps_dir.empty() && !prof;
+    const bool graphs = use_graph && T <= 8 && tier.full && taps_dir.empty() && !prof;
     const int nl = (int)L.size();
     for (int i = 0; i < nl;) {
         if (graphs && L[(size_t)i].mixer != 2) {
             int j = i;
             while (j < nl && L[(size_t)j].mixer != 2) ++j;
-            const uint64_t key = (uint64_t)i * 1000 + (uint64_t)j;
+            const uint64_t key = ((uint64_t)i * 1000 + (uint64_t)j) * 64 + (uint64_t)T * 2 + (record_hist ? 1u : 0u);
             cudaGraphExec_t ge = nullptr;
             for (auto& g : seg_graphs) if (g.first == key) ge = g.second;
             if (!ge) {
@@ -1397,6 +1400,7 @@ int main(int argc, char** argv) {
             e.spec_generate(ids, gen, o1, false);
             double t1 = now_s();
             e.mtp.cycles = e.mtp.drafted = e.mtp.accepted = e.mtp.emitted = 0;
+            e.mtp.t_draft = e.mtp.t_verify = e.mtp.t_post = 0;
             e.spec_generate(ids, gen, o2, true);
             double t2 = now_s();
             size_t k = 0;
@@ -1408,6 +1412,7 @@ int main(int argc, char** argv) {
                         e.mtp.cycles ? (double)e.mtp.emitted / (double)e.mtp.cycles : 0.0);
             std::fflush(stdout);
         }
+        std::printf("SPEC phases of the last prompt: draft %.1f ms, verify %.1f ms, post %.1f ms per cycle (%llu cycles)\n", 1e3 * e.mtp.t_draft / std::max<uint64_t>(1, e.mtp.cycles), 1e3 * e.mtp.t_verify / std::max<uint64_t>(1, e.mtp.cycles), 1e3 * e.mtp.t_post / std::max<uint64_t>(1, e.mtp.cycles), (unsigned long long)e.mtp.cycles);
         std::printf("SPEC TOTAL plain %.1f tok/s, dmtp5 %.1f tok/s (x%.2f), prefix agreement %.1f%%\n", ntp / tp, nts / ts, (nts / ts) / (ntp / tp), 100.0 * same / std::max<uint64_t>(1, cmp));
         return 0;
     }

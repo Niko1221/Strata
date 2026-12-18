@@ -164,10 +164,12 @@ __device__ __forceinline__ void sb_load2(int code, SbRaw& r, const uint8_t* e8p)
     }
 }
 // phase 3: arithmetic
-__device__ __forceinline__ float sb_dot(int code, const SbRaw& r, const float* xs, int lane) {
+__device__ __forceinline__ void load_x8(const float* xs, int lane, float (&xv)[8]) {
     const float4 xa = *reinterpret_cast<const float4*>(xs + lane * 8);
     const float4 xb = *reinterpret_cast<const float4*>(xs + lane * 8 + 4);
-    const float xv[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+    xv[0] = xa.x; xv[1] = xa.y; xv[2] = xa.z; xv[3] = xa.w; xv[4] = xb.x; xv[5] = xb.y; xv[6] = xb.z; xv[7] = xb.w;
+}
+__device__ __forceinline__ float sb_dot_x(int code, const SbRaw& r, const float (&xv)[8]) {
     float acc = 0.f;
     if (code == DC_MX) {
         #pragma unroll
@@ -195,6 +197,11 @@ __device__ __forceinline__ float sb_dot(int code, const SbRaw& r, const float* x
         acc = fmaf((float)q - 3.5f, xv[k], acc);
     }
     return acc * r.eff;
+}
+__device__ __forceinline__ float sb_dot(int code, const SbRaw& r, const float* xs, int lane) {
+    float xv[8];
+    load_x8(xs, lane, xv);
+    return sb_dot_x(code, r, xv);
 }
 
 }  // namespace ncx
