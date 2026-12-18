@@ -291,8 +291,10 @@ static inline bool send_all(nc_sock_t fd, const char* data, size_t len) {
     while (off < len) {
 #ifdef _WIN32
         int n = ::send(fd, data + off, (int)std::min<size_t>(len - off, 1u << 20), 0);
-#else
+#elif defined(MSG_NOSIGNAL)
         ssize_t n = ::send(fd, data + off, len - off, MSG_NOSIGNAL);
+#else
+        ssize_t n = ::send(fd, data + off, len - off, 0);
 #endif
         if (n <= 0) return false;
         off += (size_t)n;
@@ -343,7 +345,7 @@ static inline bool decode_chunked_body(const std::string& raw, std::string& out)
         size_t sz = (size_t)std::strtoull(hex.c_str(), nullptr, 16);
         p = crlf + 2;
         if (sz == 0) return true;
-        if (p + sz + 2 > raw.size()) return false;
+        if (sz > raw.size() - p || raw.size() - p - sz < 2) return false;
         out.append(raw, p, sz);
         p += sz + 2;
     }
@@ -415,7 +417,11 @@ static inline bool read_http_request(nc_sock_t fd, HttpRequest& req) {
     size_t content_len = 0;
     auto cl_it = req.headers.find("content-length");
     if (cl_it != req.headers.end()) {
-        content_len = (size_t)std::strtoull(cl_it->second.c_str(), nullptr, 10);
+        const char* cs = cl_it->second.c_str();
+        while (*cs == ' ' || *cs == '\t') ++cs;
+        if (*cs == '-') return false;
+        content_len = (size_t)std::strtoull(cs, nullptr, 10);
+        if (content_len > 64 * 1024 * 1024) return false;
     }
     while (rest.size() < content_len) {
 #ifdef _WIN32
@@ -531,6 +537,15 @@ inline int run_openai_http_server(NcEngine& eng,
         if (cli == NC_INVALID_SOCK) continue;
         int nodelay = 1;
         ::setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+#ifdef _WIN32
+        DWORD rcv_to = 30000;
+        ::setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rcv_to), sizeof(rcv_to));
+        ::setsockopt(cli, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&rcv_to), sizeof(rcv_to));
+#else
+        timeval rcv_to{30, 0};
+        ::setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, &rcv_to, sizeof(rcv_to));
+        ::setsockopt(cli, SOL_SOCKET, SO_SNDTIMEO, &rcv_to, sizeof(rcv_to));
+#endif
 
         HttpRequest req;
         if (!read_http_request(cli, req)) {
@@ -666,6 +681,12 @@ inline int run_openai_http_server(NcEngine& eng,
 
         std::string err;
         const int cache_n = eng.reuse_prefix(prompt_ids.data(), (int)prompt_ids.size(), err);
+        if (cache_n < 0) {
+            send_json_response(cli, 500, "Internal Server Error",
+                               "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}");
+            nc_close_sock(cli);
+            continue;
+        }
         const int delta_n = (int)prompt_ids.size() - cache_n;
         eng.reset_stats();
         std::vector<float> logits;

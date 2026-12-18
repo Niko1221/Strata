@@ -3193,8 +3193,7 @@ class NemochonkOutputParser(OutputParser):
                 out.extend(super().feed(translated[:idx]))
             self.state = "reasoning"
             translated = translated[idx + 7:]
-        if translated:
-            out.extend(super().feed(translated))
+        out.extend(super().feed(translated))
         return out
 
     def finish(self, reason: str | None = None) -> list[Event]:

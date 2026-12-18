@@ -153,7 +153,7 @@ __device__ __forceinline__ void d_store_q8_block_8x4(
     amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
     amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
     const float d  = amax * (1.0f / 127.0f);
-    const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    const float id = (amax >= 1e-30f) ? (127.0f / amax) : 0.0f;
     const int q0 = max(-127, min(127, __float2int_rn(y0 * id)));
     const int q1 = max(-127, min(127, __float2int_rn(y1 * id)));
     const int q2 = max(-127, min(127, __float2int_rn(y2 * id)));
@@ -180,7 +180,7 @@ __device__ __forceinline__ void d_store_q8_block_32x1(
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
     const float d  = amax * (1.0f / 127.0f);
-    const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    const float id = (amax >= 1e-30f) ? (127.0f / amax) : 0.0f;
     const int q = max(-127, min(127, __float2int_rn(y * id)));
     reinterpret_cast<int8_t*>(act_q8)[blk * 32 + lane] = (int8_t)q;
     int sq = q;
@@ -2290,11 +2290,11 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w1_act_grouped(
     const int sub_lane = threadIdx.x & 7;
     const int row      = blockIdx.x * 16 + sub_wid;
     const int cnt      = grp.count;
-    if (row >= inter_dim) return;
 
     __shared__ int32_t s_toks[8];
     if (threadIdx.x < cnt) s_toks[threadIdx.x] = group_tok_ids[grp.tok_offset + threadIdx.x];
     __syncthreads();
+    if (row >= inter_dim) return;
 
     const int n_blocks = latent_dim >> 5;
     const uint4* wp = reinterpret_cast<const uint4*>(grp.w1_packed + (int64_t)row * (latent_dim >> 1));

@@ -433,8 +433,16 @@ CpuMxfp4Pool::CpuMxfp4Pool(int num_threads) {
 CpuMxfp4Pool::~CpuMxfp4Pool() {
     wait_groups_async();
     stop_.store(true, std::memory_order_release);
-    epoch_.fetch_add(1, std::memory_order_release);
-    async_epoch_.fetch_add(1, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(worker_mu_);
+        epoch_.fetch_add(1, std::memory_order_release);
+    }
+    worker_cv_.notify_all();
+    {
+        std::lock_guard<std::mutex> lk(async_mu_);
+        async_epoch_.fetch_add(1, std::memory_order_release);
+    }
+    async_cv_.notify_all();
     if (async_thread_.joinable()) async_thread_.join();
     for (auto& w : workers_) if (w.joinable()) w.join();
 }
@@ -450,8 +458,13 @@ void CpuMxfp4Pool::async_loop() {
                 cpu_relax();
             }
             if (cur == seen) {
-                std::this_thread::yield();
-                continue;
+                std::unique_lock<std::mutex> lk(async_mu_);
+                async_cv_.wait(lk, [&]() {
+                    return async_epoch_.load(std::memory_order_acquire) != seen ||
+                           stop_.load(std::memory_order_acquire);
+                });
+                cur = async_epoch_.load(std::memory_order_acquire);
+                if (cur == seen && stop_.load(std::memory_order_acquire)) break;
             }
         }
         seen = cur;
@@ -478,7 +491,11 @@ void CpuMxfp4Pool::start_groups_async(const CpuExpertGroup* groups, int n_groups
     async_inter_dim_ = inter_dim;
     async_clamp_ = clamp_scale;
     async_done_.store(false, std::memory_order_release);
-    async_epoch_.fetch_add(1, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(async_mu_);
+        async_epoch_.fetch_add(1, std::memory_order_release);
+    }
+    async_cv_.notify_one();
 }
 
 void CpuMxfp4Pool::wait_groups_async() {
@@ -502,8 +519,13 @@ void CpuMxfp4Pool::worker_loop(int tid) {
                 cpu_relax();
             }
             if (cur == seen) {
-                std::this_thread::yield();
-                continue;
+                std::unique_lock<std::mutex> lk(worker_mu_);
+                worker_cv_.wait(lk, [&]() {
+                    return epoch_.load(std::memory_order_acquire) != seen ||
+                           stop_.load(std::memory_order_acquire);
+                });
+                cur = epoch_.load(std::memory_order_acquire);
+                if (cur == seen && stop_.load(std::memory_order_acquire)) break;
             }
         }
         seen = cur;
@@ -804,7 +826,13 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
         phase_.store(ph, std::memory_order_relaxed);
         next_work_.store(0, std::memory_order_relaxed);
         done_count_.store(0, std::memory_order_release);
-        if (num_threads_ > 1) epoch_.fetch_add(1, std::memory_order_release);
+        if (num_threads_ > 1) {
+            {
+                std::lock_guard<std::mutex> lk(worker_mu_);
+                epoch_.fetch_add(1, std::memory_order_release);
+            }
+            worker_cv_.notify_all();
+        }
         run_single_range(0);
         while (done_count_.load(std::memory_order_acquire) < num_threads_ - 1) {
             cpu_relax();

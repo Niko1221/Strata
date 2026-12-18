@@ -18,7 +18,7 @@ def _cc_tuple(gpu: dict) -> tuple[int, int]:
             return (int(parts[0]), int(parts[1]))
         except ValueError:
             pass
-    sm = gpu.get("sm") or gpu.get("sm_version") or 0
+    sm = gpu.get("sm") or gpu.get("sm_version") or gpu.get("arch") or 0
     try:
         sm_i = int(sm)
         return (sm_i // 10, sm_i % 10) if sm_i >= 10 else (0, 0)

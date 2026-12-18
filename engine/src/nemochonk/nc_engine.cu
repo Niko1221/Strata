@@ -1912,6 +1912,7 @@ struct NcEngine::Impl {
             }
             for (int k = 0; k < K; ++k) {
                 int e = h_tids[k];
+                if (e < 0 || e >= E) continue;
                 float wt = h_twts[k];
                 stats.total_expert_lookups++;
                 m.expert_hits[(size_t)e]++;
@@ -2010,6 +2011,7 @@ struct NcEngine::Impl {
             for (int t = 0; t < T; ++t) {
                 for (int k = 0; k < K; ++k) {
                     int e = g.h_topk_ids[t * K + k];
+                    if (e < 0 || e >= E) continue;
                     float wt = g.h_topk_wts[t * K + k];
                     stats.total_expert_lookups++;
                     int slot = m.expert_to_slot[(size_t)e];
@@ -3276,27 +3278,34 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
     const size_t v_bytes = (size_t)cfg_.gdp_v_dim() * 3 * 2;
     const size_t s_bytes = (size_t)cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim * sizeof(float);
 
+    auto cuda_chk = [&](cudaError_t ce) -> bool {
+        if (ce == cudaSuccess) return true;
+        err = std::string("reuse_prefix CUDA error: ") + cudaGetErrorString(ce);
+        reset_state();
+        return false;
+    };
+
     for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
         const auto& bw = impl_->blocks[(size_t)b];
         if (bw.spec.mixer != MixerKind::GDP) continue;
         auto& g = impl_->gpus[(size_t)bw.gpu_slot];
-        NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+        if (!cuda_chk(cudaSetDevice(g.dev_id))) return -1;
         auto& gs = impl_->gdp_states[(size_t)bw.spec.gdp_idx];
         const auto& snap = best->gdp[(size_t)bw.spec.gdp_idx];
-        NC_CUDA_CHECK(cudaMemcpyAsync(gs.q_conv, snap.q_conv.data(), q_bytes, cudaMemcpyHostToDevice, g.stream));
-        NC_CUDA_CHECK(cudaMemcpyAsync(gs.k_conv, snap.k_conv.data(), k_bytes, cudaMemcpyHostToDevice, g.stream));
-        NC_CUDA_CHECK(cudaMemcpyAsync(gs.v_conv, snap.v_conv.data(), v_bytes, cudaMemcpyHostToDevice, g.stream));
-        NC_CUDA_CHECK(cudaMemcpyAsync(gs.ssm,    snap.ssm.data(),    s_bytes, cudaMemcpyHostToDevice, g.stream));
+        if (!cuda_chk(cudaMemcpyAsync(gs.q_conv, snap.q_conv.data(), q_bytes, cudaMemcpyHostToDevice, g.stream))) return -1;
+        if (!cuda_chk(cudaMemcpyAsync(gs.k_conv, snap.k_conv.data(), k_bytes, cudaMemcpyHostToDevice, g.stream))) return -1;
+        if (!cuda_chk(cudaMemcpyAsync(gs.v_conv, snap.v_conv.data(), v_bytes, cudaMemcpyHostToDevice, g.stream))) return -1;
+        if (!cuda_chk(cudaMemcpyAsync(gs.ssm,    snap.ssm.data(),    s_bytes, cudaMemcpyHostToDevice, g.stream))) return -1;
     }
 
     auto& gl = impl_->gpus.back();
-    NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
-    NC_CUDA_CHECK(cudaMemcpyAsync(gl.d_saved_last_h, best->saved_last_h.data(),
-                                  (size_t)cfg_.dim * 2, cudaMemcpyHostToDevice, gl.stream));
+    if (!cuda_chk(cudaSetDevice(gl.dev_id))) return -1;
+    if (!cuda_chk(cudaMemcpyAsync(gl.d_saved_last_h, best->saved_last_h.data(),
+                                  (size_t)cfg_.dim * 2, cudaMemcpyHostToDevice, gl.stream))) return -1;
 
     for (auto& g : impl_->gpus) {
-        NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
-        NC_CUDA_CHECK(cudaStreamSynchronize(g.stream));
+        if (!cuda_chk(cudaSetDevice(g.dev_id))) return -1;
+        if (!cuda_chk(cudaStreamSynchronize(g.stream))) return -1;
     }
 
     cur_pos_ = best->pos;
@@ -3464,6 +3473,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
             }
         }
 
+        const bool had_prev = (cur_pos_ > 0);
         cur_pos_ += chunk;
         auto& gl = impl_->gpus[(size_t)(n_gpus - 1)];
         NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
@@ -3472,17 +3482,19 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                              gl.d_final_norm_w, gl.d_final_h,
                              chunk, H, R, cfg_.norm_eps, gl.stream, cfg_.is_gguf, head_q8);
 
-        // If MTP is loaded and this is a multi-token prefill, populate MTP KV cache in ONE batched pass
-        // including the boundary pair (token[done], prev_chunk_last_h) when done > 0!
-        if (token_ids && impl_->mtp.loaded && T > 1) {
-            if (done > 0 && impl_->mtp.pos < opts_.max_ctx) {
+        // If MTP is loaded, populate MTP KV cache for (token[done], prev_last_h) whenever continuing
+        // an existing sequence (had_prev || done > 0), then batch-populate the remaining chunk - 1 pairs.
+        if (token_ids && impl_->mtp.loaded) {
+            if ((done > 0 || had_prev) && impl_->mtp.pos < opts_.max_ctx) {
                 impl_->run_mtp_step(gl, cfg_, token_ids[done], gl.d_saved_last_h,
                                     nullptr, opts_.shortcut_overlap, 0, stats_);
             }
-            int mtp_batch = std::min(chunk - 1, opts_.max_ctx - impl_->mtp.pos);
-            if (mtp_batch > 0) {
-                impl_->run_mtp_batch(gl, cfg_, token_ids + done + 1, gl.d_final_h,
-                                     mtp_batch, nullptr, opts_.shortcut_overlap, 0, stats_);
+            if (chunk > 1) {
+                int mtp_batch = std::min(chunk - 1, opts_.max_ctx - impl_->mtp.pos);
+                if (mtp_batch > 0) {
+                    impl_->run_mtp_batch(gl, cfg_, token_ids + done + 1, gl.d_final_h,
+                                         mtp_batch, nullptr, opts_.shortcut_overlap, 0, stats_);
+                }
             }
         }
 
@@ -3534,13 +3546,14 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
 
 bool NcEngine::step_mtp_greedy(int last_token, int depth, std::vector<int>& out_tokens, std::string& err) {
     out_tokens.clear();
+    depth = std::min(depth, std::min(5, std::max(0, opts_.max_ctx - cur_pos_ - 1))); // history holds up to 1 + 5 = 6 positions
+    if (opts_.max_chunk > 1) depth = std::min(depth, opts_.max_chunk - 1);
     if (!impl_->mtp.loaded || depth <= 0) {
         int nxt = 0;
         if (!forward_tokens(&last_token, 1, false, nullptr, &nxt, err)) return false;
         out_tokens.push_back(nxt);
         return true;
     }
-    depth = std::min(depth, std::min(5, std::max(0, opts_.max_ctx - cur_pos_ - 1))); // history holds up to 1 + 5 = 6 positions
 
     const int H = cfg_.dim;
     auto& gl = impl_->gpus[(size_t)impl_->mtp.gpu_slot];

@@ -304,6 +304,7 @@ int main(int argc, char** argv) {
     int gen_n = 128;
     int bench_tg = 128;
     int bench_repeats = 1;
+    bool explicit_gpu_ids = false;
     int num_gpus_flag = -1;
     float temp = 0.0f, top_p = 1.0f, min_p = 0.005f;
     int top_k = 0;
@@ -334,7 +335,7 @@ int main(int argc, char** argv) {
         else if (a == "--ids") ids_csv = nx();
         else if (a == "--gen") gen_n = std::atoi(nx().c_str());
         else if (a == "--gpus") num_gpus_flag = std::atoi(nx().c_str());
-        else if (a == "--gpu-ids") opts.gpu_ids = parse_csv_ints(nx());
+        else if (a == "--gpu-ids") { opts.gpu_ids = parse_csv_ints(nx()); explicit_gpu_ids = true; }
         else if (a == "--peer-device") opts.peer_device = std::atoi(nx().c_str());
         else if (a == "--peer-direct") opts.peer_direct_signal = std::atoi(nx().c_str());
         else if (a == "--split") opts.split_block = std::atoi(nx().c_str());
@@ -367,7 +368,7 @@ int main(int argc, char** argv) {
     }
     if (do_info) return run_info(opts.model_dir);
 
-    if (num_gpus_flag > 0) {
+    if (num_gpus_flag > 0 && !explicit_gpu_ids) {
         opts.gpu_ids.clear();
         for (int g = 0; g < num_gpus_flag; ++g) opts.gpu_ids.push_back(g);
     }
