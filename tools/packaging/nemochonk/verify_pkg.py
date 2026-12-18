@@ -135,6 +135,8 @@ def check(folder: Path, *, run: bool = True, fixture: Path | None = None, notes:
         problems.append(f"entrypoint is {component.entrypoint!r}, expected {exe_name!r}")
     if component.backend != "cpu" and not component.archs:
         problems.append("no arch in the manifest")
+    if component.backend == "cpu" and not allow_sim:
+        problems.append("a `cpu` package is the CPU-simulated build (build.py --backend cpu): a test of the packaging, never a release package (--allow-sim for the test)")
     for rel, _digest, _size in component.files:
         low = rel.lower()
         if low.endswith(MODEL_SUFFIXES) or low.rsplit("/", 1)[-1] in MODEL_NAMES:

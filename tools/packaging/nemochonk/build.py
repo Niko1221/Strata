@@ -53,7 +53,8 @@ import engine_version  # noqa: E402
 SHAPE = "nemochonk"
 PROGRAM = "strata-nemochonk"
 MODEL_FAMILY = "nemochonk-nano-95b-a7b"
-BACKENDS = ("cuda", "hip", "sycl", "metal")
+#: "cpu" is the CPU-SIMULATED build (NEMOCHONK_SIM_GPU): for the tests of this packaging on a PC with no GPU toolkit, never a release package (verify_pkg.py needs --allow-sim for it)
+BACKENDS = ("cuda", "hip", "sycl", "metal", "cpu")
 PLATFORMS = ("linux-x86_64", "linux-aarch64", "windows-x86_64", "macos-arm64")
 
 #: the CUDA architectures of each package, as the CMake list the pack checklist names ("a" = the architecture-specific feature set: Hopper sm_90a, Blackwell sm_120a / sm_121a)
@@ -176,6 +177,10 @@ def make_plan(*, backend: str, platform: str | None = None, variant: str | None 
         manifest_archs = sycl_arch_words(cmake_archs)
         cfg += ["-DCMAKE_C_COMPILER=icx", "-DCMAKE_CXX_COMPILER=" + ("icx" if platform.startswith("windows") else "icpx"), "-DNEMOCHONK_SYCL=ON", f"-DNEMOCHONK_SYCL_TARGETS={cmake_archs}"]
         toolkit = "oneapi"
+    elif backend == "cpu":
+        manifest_archs = []
+        toolkit = "host-compiler"
+        notes.append("CPU-simulated build: a test of the packaging, not an engine anyone runs a model on")
     else:                                     # metal: the engine's own clang script, no cmake
         manifest_archs = ["apple-gpu"]
         cfg = ["bash", str(src / "metal" / "build_mac.sh")]
@@ -346,7 +351,7 @@ def execute(plan: Plan, args) -> int:
     finally:
         shutil.rmtree(stage, ignore_errors=True)
     for folder in sorted(p for p in out.iterdir() if p.is_dir() and not p.name.startswith(".")):
-        sh([sys.executable, str(HERE / "verify_pkg.py"), str(folder)])
+        sh([sys.executable, str(HERE / "verify_pkg.py"), str(folder)] + (["--allow-sim"] if backend == "cpu" else []))
     print("built:", out)
     return 0
 
@@ -368,11 +373,12 @@ def main(argv=None) -> int:
     ap.add_argument("--rocm", default="")
     ap.add_argument("--oneapi", default=os.environ.get("ONEAPI_ROOT") or "")
     ap.add_argument("--extra-cmake", default="", help="more configure arguments, space separated")
+    ap.add_argument("--repo", type=Path, default=None, help="a source tree other than this checkout (tests: a patched copy of engine/)")
     ap.add_argument("--dry-run", action="store_true", help="print the plan as JSON and stop: no toolchain is looked for, nothing is built")
     a = ap.parse_args(argv)
     a.extra = a.extra_cmake.split()
     plan = make_plan(backend=a.backend, platform=a.platform, variant=a.variant, cuda_archs=a.cuda_archs, hip_archs=a.hip_archs, sycl_targets=a.sycl_targets, ptx_mxf4=a.ptx_mxf4,
-                     extra_cmake=a.extra, build_dir=a.build_dir, out=a.out, version=a.version or None)
+                     extra_cmake=a.extra, build_dir=a.build_dir, out=a.out, version=a.version or None, repo=a.repo)
     if a.dry_run:
         print(json.dumps(plan, indent=1))
         return 0
