@@ -143,7 +143,7 @@ __global__ void k_expert_w1(const ExpDesc* __restrict__ tab, const int* __restri
     for (int j = 0; j < NCX_W1R; ++j)
         #pragma unroll
         for (int sbi = 0; sbi < COLS / 256; ++sbi) {
-#ifndef NCX_KDBG_LOADONLY
+#if !defined(NCX_KDBG_LOADONLY) && !defined(NCX_KDBG_NOGATHER)
             sb_load2(d.c1, rr[j][sbi], e8p);
 #endif
         }
