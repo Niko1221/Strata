@@ -2651,6 +2651,150 @@ static bool test_mqa_tiled_tc_parity() {
     return ok;
 }
 
+static bool test_gdp_warp_fast_paths() {
+    bool ok = true;
+    /* 1. nc_gdp_recurrence with ssm_hist != nullptr (MTP rollback snapshots) + hh_outer + prebaked A */
+    {
+        const int T = 4, H = 24, dk = 128, dv = 64, n_hh = 3;
+        const float decay_lb = -20.0f;
+        std::mt19937 rng(4242);
+        std::uniform_real_distribution<float> dist(-0.4f, 0.4f);
+        auto mk_bf16 = [&](size_t n) {
+            std::vector<uint16_t> v(n);
+            for (auto& x : v) x = f32_to_bf16(dist(rng));
+            return v;
+        };
+        auto hq = mk_bf16((size_t)T * H * dk);
+        auto hk = mk_bf16((size_t)T * H * n_hh * dk);
+        auto hv = mk_bf16((size_t)T * H * n_hh * dv);
+        auto hdec = mk_bf16((size_t)T * H);
+        auto hbet = mk_bf16((size_t)T * H * n_hh);
+        std::vector<float> hA(H), hdt(H), hssm0((size_t)H * dv * dk);
+        for (int h = 0; h < H; ++h) { hA[h] = -std::exp(dist(rng)); hdt[h] = dist(rng); }
+        for (auto& x : hssm0) x = dist(rng) * 0.25f;
+
+        std::vector<float> ref_s = hssm0;
+        std::vector<float> ref_hist((size_t)T * H * dv * dk, 0.0f);
+        std::vector<float> ref_o((size_t)T * H * dv, 0.0f);
+        for (int t = 0; t < T; ++t) {
+            for (int h = 0; h < H; ++h) {
+                float d_in = bf16_to_f32(hdec[(size_t)t * H + h]) + hdt[h];
+                float sp = (d_in <= 20.0f) ? std::log1p(std::exp(d_in)) : d_in;
+                float dec_f = std::exp(std::max(hA[h] * sp, decay_lb));
+                float* S = ref_s.data() + (size_t)h * dv * dk;
+                for (int i = 0; i < dv * dk; ++i) S[i] *= dec_f;
+                for (int hh = 0; hh < n_hh; ++hh) {
+                    size_t kh = ((size_t)t * n_hh + hh) * H + h;
+                    double ksq = 0.0;
+                    std::vector<double> kf(dk);
+                    for (int i = 0; i < dk; ++i) { kf[i] = bf16_to_f32(hk[kh * dk + i]); ksq += kf[i] * kf[i]; }
+                    double kinv = 1.0 / std::sqrt(ksq + 1e-6);
+                    for (int i = 0; i < dk; ++i) kf[i] *= kinv;
+                    double bet = 1.0 / (1.0 + std::exp(-(double)bf16_to_f32(hbet[kh])));
+                    for (int r = 0; r < dv; ++r) {
+                        double kv = 0.0;
+                        for (int i = 0; i < dk; ++i) kv += (double)S[(size_t)r * dk + i] * kf[i];
+                        double delta = ((double)bf16_to_f32(hv[kh * dv + r]) - kv) * bet;
+                        for (int i = 0; i < dk; ++i) S[(size_t)r * dk + i] = (float)((double)S[(size_t)r * dk + i] + delta * kf[i]);
+                    }
+                }
+                double qsq = 0.0;
+                std::vector<double> qf(dk);
+                for (int i = 0; i < dk; ++i) { qf[i] = bf16_to_f32(hq[((size_t)t * H + h) * dk + i]); qsq += qf[i] * qf[i]; }
+                double qinv = 1.0 / (std::sqrt(qsq + 1e-6) * std::sqrt((double)dk));
+                for (int i = 0; i < dk; ++i) qf[i] *= qinv;
+                for (int r = 0; r < dv; ++r) {
+                    double acc = 0.0;
+                    for (int i = 0; i < dk; ++i) acc += (double)S[(size_t)r * dk + i] * qf[i];
+                    ref_o[((size_t)t * H + h) * dv + r] = (float)acc;
+                }
+                std::memcpy(ref_hist.data() + ((size_t)t * H + h) * dv * dk, S, (size_t)dv * dk * sizeof(float));
+            }
+        }
+
+        __nv_bfloat16 *dq, *dkp, *dvp, *ddec, *dbet, *dout;
+        float *dA, *ddt, *dssm, *dhist;
+        cudaMalloc(&dq, hq.size() * 2); cudaMalloc(&dkp, hk.size() * 2); cudaMalloc(&dvp, hv.size() * 2);
+        cudaMalloc(&ddec, hdec.size() * 2); cudaMalloc(&dbet, hbet.size() * 2); cudaMalloc(&dout, ref_o.size() * 2);
+        cudaMalloc(&dA, H * 4); cudaMalloc(&ddt, H * 4);
+        cudaMalloc(&dssm, hssm0.size() * 4); cudaMalloc(&dhist, ref_hist.size() * 4);
+        cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dkp, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dvp, hv.data(), hv.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(ddec, hdec.data(), hdec.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dbet, hbet.data(), hbet.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dA, hA.data(), H * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(ddt, hdt.data(), H * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dssm, hssm0.data(), hssm0.size() * 4, cudaMemcpyHostToDevice);
+
+        nc_gdp_recurrence(dq, dkp, dvp, ddec, dbet, dA, ddt, dssm, dout,
+                          T, H, dk, dv, n_hh, decay_lb, nullptr, dhist, true, true);
+        cudaDeviceSynchronize();
+        std::vector<uint16_t> go(ref_o.size());
+        std::vector<float> gs(ref_s.size()), gh(ref_hist.size());
+        cudaMemcpy(go.data(), dout, go.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(gs.data(), dssm, gs.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(gh.data(), dhist, gh.size() * 4, cudaMemcpyDeviceToHost);
+        double max_o = 0.0, max_s = 0.0, max_h = 0.0;
+        for (size_t i = 0; i < go.size(); ++i)
+            max_o = std::max(max_o, (double)std::abs(bf16_to_f32(go[i]) - bf16_to_f32(f32_to_bf16(ref_o[i]))));
+        for (size_t i = 0; i < gs.size(); ++i) max_s = std::max(max_s, (double)std::abs(gs[i] - ref_s[i]));
+        for (size_t i = 0; i < gh.size(); ++i) max_h = std::max(max_h, (double)std::abs(gh[i] - ref_hist[i]));
+        bool pass = (max_o <= 1e-2 && max_s < 1e-4 && max_h < 1e-4);
+        std::printf("[%s] GDP warp128x8 MTP+ssm_hist+hh_outer (T=4, H=24): max_o=%.6f max_s=%.2e max_hist=%.2e\n",
+                    pass ? "PASS/CHECK" : "FAIL", max_o, max_s, max_h);
+        ok &= pass;
+        cudaFree(dhist); cudaFree(dssm); cudaFree(ddt); cudaFree(dA);
+        cudaFree(dout); cudaFree(dbet); cudaFree(ddec); cudaFree(dvp); cudaFree(dkp); cudaFree(dq);
+    }
+
+    /* 2. nc_gdp_o_norm_gated prefill warp64 path (T=64, H=24, dv=64, out_act_q8=nullptr) */
+    {
+        const int T = 64, H = 24, dv = 64;
+        const float eps = 1e-5f;
+        std::mt19937 rng(5151);
+        std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+        std::vector<uint16_t> hx((size_t)T * H * dv), hz((size_t)T * H * dv), hw((size_t)H * dv);
+        for (auto& x : hx) x = f32_to_bf16(dist(rng));
+        for (auto& x : hz) x = f32_to_bf16(dist(rng));
+        for (auto& x : hw) x = f32_to_bf16(dist(rng) + 1.0f);
+        __nv_bfloat16 *dx, *dz, *dw, *dout;
+        cudaMalloc(&dx, hx.size() * 2); cudaMalloc(&dz, hz.size() * 2);
+        cudaMalloc(&dw, hw.size() * 2); cudaMalloc(&dout, hx.size() * 2);
+        cudaMemcpy(dx, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dz, hz.data(), hz.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dw, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice);
+        nc_gdp_o_norm_gated(dx, dz, dw, dout, T, H, dv, eps, nullptr, nullptr);
+        cudaDeviceSynchronize();
+        std::vector<uint16_t> go(hx.size());
+        cudaMemcpy(go.data(), dout, go.size() * 2, cudaMemcpyDeviceToHost);
+        double max_d = 0.0;
+        for (int t = 0; t < T; ++t) {
+            for (int h = 0; h < H; ++h) {
+                size_t base = ((size_t)t * H + h) * dv;
+                double ss = 0.0;
+                double g[64];
+                for (int i = 0; i < dv; ++i) {
+                    double zv = bf16_to_f32(hz[base + i]);
+                    g[i] = bf16_to_f32(hx[base + i]) * (zv / (1.0 + std::exp(-zv)));
+                    ss += g[i] * g[i];
+                }
+                double inv = 1.0 / std::sqrt(ss / (double)dv + (double)eps);
+                for (int i = 0; i < dv; ++i) {
+                    float ref = bf16_to_f32(f32_to_bf16((float)(g[i] * inv * (double)bf16_to_f32(hw[(size_t)h * dv + i]))));
+                    max_d = std::max(max_d, (double)std::abs(bf16_to_f32(go[base + i]) - ref));
+                }
+            }
+        }
+        bool pass = (max_d <= 1e-2);
+        std::printf("[%s] GDP o_norm_gated warp64 prefill (T=64, H=24, dv=64): max_abs=%.6f\n",
+                    pass ? "PASS/CHECK" : "FAIL", max_d);
+        ok &= pass;
+        cudaFree(dout); cudaFree(dw); cudaFree(dz); cudaFree(dx);
+    }
+    return ok;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -2659,6 +2803,7 @@ int main() {
     ok &= test_mxfp4_cpu_gpu_parity();
     ok &= test_grouped_gpu_vs_cpu_mxfp4();
     ok &= test_gdp_recurrence_parity();
+    ok &= test_gdp_warp_fast_paths();
     ok &= test_gdp_wy_prefill_parity();
     ok &= test_dsa_radix_topk_and_mqa();
     ok &= test_fp8_block32_linear();
