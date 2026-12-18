@@ -1116,8 +1116,96 @@ def _close_verdict(after: str, final: bool) -> str:
 
 
 
+_LOOSE_OPENER = re.compile(r"<parameter=([^<>\n]*)>[ \t]*(\r?\n)?")
+_LINE_CLOSER = re.compile(r"^</(?:function|tool_call)>", re.M)
+
+
+def loose_end(text: str, final: bool, names) -> tuple[str, int] | None:
+    """#10203 (recover): where the value at the start of `text` ends when the model wrote no `</parameter>` for it (Hy4-Flash writes
+    `<parameter=a>` + value, `<parameter=b>` + value, `</tool_call>` and no closer at all).  Only text before the first `</parameter>` of
+    `text` is looked at, and a candidate stands only when what follows it is the no-closer shape: a file that documents the call format has
+    the same lines inside a value, but its pair is closed (`</parameter>`) before anything else follows.  The value ends at
+      - the start of a line that is the opener of a declared parameter not set yet (`names`) and ends its line (`<parameter=newString>` + line break;
+        `<parameter=limit>25</parameter>` inside a value is a quoted pair), provided the next thing after that opener is another such opener or the
+        call's end - not a `</parameter>`; or
+      - a `</function>` / `</tool_call>` that starts a line and ends the call: nothing, another call, or the end of the turn after it (_close_verdict).
+    -> ("end", position); ("hold", position) while the text from there may still become an end (streaming: a partial opener, an opener whose
+    follower has not arrived, a closing tag awaiting its own); None for neither.  The earliest candidate decides; at the end of the turn (`final`)
+    an opener with nothing after it counts as the end."""
+    f1 = text.find(PARAM_END)
+    limit = len(text) if f1 < 0 else f1
+    names = set(names or ())
+
+    def closing(start: int):
+        for c in (_LINE_CLOSER.finditer(text, start, limit) if FUNC_END in text or CALL_END in text else ()):
+            verdict = _close_verdict(text[c.start():] if final else text[c.start():c.start() + CLOSE_LOOKAHEAD_CHARS], final)
+            if verdict == "end" and not final and not re.match(r"</function>\s*<function=", text[c.start():c.start() + 64]):
+                verdict = "hold"        # a streamed call is ended by its closing tags only when the turn is over (or its next function follows): a quoted format may go on
+            if verdict != "continue":
+                return ("end" if verdict == "end" else "hold", c.start())
+        return None
+
+    def openers(start: int, allowed: set):
+        """the line-start openers at or after `start` and before `limit` -> (match, name, complete: its line ends)"""
+        for m in (_LOOSE_OPENER.finditer(text, start, limit) if PARAM_START in text else ()):
+            if m.start() and text[m.start() - 1] != "\n":
+                continue
+            name = param_name(m.group(1), allowed)
+            if name in allowed:
+                yield m, name, bool(m.group(2))
+
+    found = None
+    for m, name, complete in openers(0, names):
+        if not complete:
+            if m.end() == len(text) and not final:
+                found = ("hold", m.start())            # its line break has not arrived
+                break
+            continue
+        if any(c for _, _, c in openers(m.end(), names - {name})):
+            found = ("end", m.start())                   # another opener of the no-closer shape follows
+        else:
+            after = closing(m.end())
+            if after is not None:
+                found = (after[0], m.start())            # "end", or "hold" while the closing tag's follower has not arrived
+            elif f1 < 0:
+                found = ("end" if final else "hold", m.start())      # nothing has followed it so far
+            # else a `</parameter>` came first: it closes this opener's pair, a quotation in the value, and so does every opener after it
+        break
+    first = closing(0)
+    if first is not None and (found is None or first[1] < found[1]):
+        return first
+    if found:
+        return found
+    if not final:
+        tail_at = text.rfind("\n") + 1
+        if tail_at < limit and loose_tail(text[tail_at:], names):
+            return ("hold", tail_at)
+    return None
+
+
+def loose_tail(tail: str, names) -> bool:
+    """#10203: `tail`, the last line of a value that is still arriving, may become the opener of a declared parameter or a closing tag of the call."""
+    return tail.startswith("<") and (
+        PARAM_START.startswith(tail) or FUNC_END.startswith(tail) or CALL_END.startswith(tail)
+        or (tail.startswith(PARAM_START) and ">" not in tail and "<" not in tail[1:]
+            and any(n.startswith(tail[len(PARAM_START):].strip()) for n in names or ())))
+
+
 def param_end(text: str, final: bool = False, name: str | None = None, hold: bool = True,
               allow_reopen: bool = False, names=None, closer: str | None = None) -> int:
+    """Where a parameter value in `text` ends (param_end_strict's rule).  #10203 (recover: `names` is a set): a value the model wrote without
+    its `</parameter>` ends where loose_end says, when that is before the strict answer's closer; -2 while the text may still become that."""
+    at = param_end_strict(text, final, name, hold, allow_reopen, names, closer)
+    if names is None or closer is not None or not hold:
+        return at
+    loose = loose_end(text, final, names)
+    if loose is None:
+        return at
+    return loose[1] if loose[0] == "end" else -2
+
+
+def param_end_strict(text: str, final: bool = False, name: str | None = None, hold: bool = True,
+                     allow_reopen: bool = False, names=None, closer: str | None = None) -> int:
     """Where a parameter value in `text` ends: the first PARAM_END followed (after whitespace) by the next
     PARAM_START or FUNC_END, or by the wrapper's CALL_END when the call's `</function>` was left out (#4427) - the
     same text inside a value (a file that documents the call format, #210) is
@@ -1455,9 +1543,10 @@ def forced_call(tool_choice, tools: list[dict] | None, callable_tools: list[dict
 PARAM_START = "<parameter="
 
 
-def function_end(text: str) -> int:
+def function_end(text: str, names=None, final: bool = False) -> int:
     """Where a `<function=NAME>...</function>` at the start of `text` ends (just past `</function>`), walking its
-    parameters with param_end like call_end does; -1: not complete (or not in the call format)."""
+    parameters with param_end like call_end does; -1: not complete (or not in the call format).  #10203 (recover): `names`, the declared
+    parameters of the call's tool, lets a value the model wrote without its `</parameter>` end where loose_end says."""
     s = text.lstrip()
     pos = len(text) - len(s)
     if not s.startswith(FUNC_START):
@@ -1466,6 +1555,7 @@ def function_end(text: str) -> int:
     if gt < 0:
         return -1
     pos = gt + 1
+    seen = set()
     while True:
         rest = text[pos:]
         s = rest.lstrip()
@@ -1474,9 +1564,17 @@ def function_end(text: str) -> int:
             gt = text.find(">", pos)
             if gt < 0:
                 return -1
-            end = param_end(text[gt + 1:], name=param_name(text[pos:gt].split("=", 1)[1]), hold=False, allow_reopen=True)   # a bare or unwrapped call: the old rule
+            pname = param_name(text[pos:gt].split("=", 1)[1])
+            end = param_end(text[gt + 1:], name=pname, hold=False, allow_reopen=True)   # a bare or unwrapped call: the old rule
+            if end < 0 and names is not None:
+                lo = loose_end(text[gt + 1:], final, set(names) - seen - {pname})
+                if lo is not None and lo[0] == "end":
+                    seen.add(pname)
+                    pos = gt + 1 + lo[1]
+                    continue
             if end < 0:
                 return -1
+            seen.add(pname)
             pos = gt + 1 + end + len(PARAM_END)
         elif s.startswith(FUNC_END):
             return pos + len(FUNC_END)
@@ -2334,7 +2432,7 @@ class OutputParser:
             self._function_end_checked = len(self.buf)
             return -1
         self._restore_scan_body()
-        end = function_end(self.buf)
+        end = function_end(self.buf, self._call_names(), self._final)
         self._function_end_checked = -1 if end >= 0 else len(self.buf)
         return end
 
@@ -2487,8 +2585,11 @@ class OutputParser:
                     self.svstart = self.sp
                 # the walk starts at the value (a quoted call's opener counts); only a close in the new text can end it
                 closers = (PARAM_END, self.scloser) if self.scloser else (PARAM_END,)
+                # #10203 (recover): a value the model wrote without its `</parameter>` ends at the next declared opener or at the call's end
+                loose = self.snames is not None and self.scloser is None
                 end = param_end(self.buf[self.svstart:], self._final, name=self.spname, allow_reopen=True,
-                                names=self.snames, closer=self.scloser) if any(c in rest for c in closers) else -1
+                                names=self.snames, closer=self.scloser) \
+                    if any(c in rest for c in closers) or (loose and (PARAM_START in rest or FUNC_END in rest or CALL_END in rest)) else -1
                 end = end - (self.sp - self.svstart) if end >= 0 else end
                 if end >= 0:
                     value = rest[:end]
@@ -2499,8 +2600,19 @@ class OutputParser:
                     self.ss = "between"
                     continue
                 # an undecided </parameter> (-2) is held from its start, like a tag still arriving
-                safe = min(k for k in (rest.find(c) for c in closers) if k >= 0) if end == -2 \
-                    else len(rest) - self._hold(rest, closers)
+                held_at = [k for k in (rest.find(c) for c in closers) if k >= 0]
+                safe = min(held_at) if end == -2 and held_at else len(rest) if end == -2 else len(rest) - self._hold(rest, closers)
+                if loose and not self._final:
+                    # ... and so is text that may still become the end of a value that has no closer: an opener or closing tag awaiting its follower, or a tag
+                    # starting at the beginning of the last line (only a tag at the start of a line can end a value; no `</parameter>` before it)
+                    lh = None
+                    tail = rest[rest.rfind("\n") + 1:]
+                    if PARAM_START in rest or FUNC_END in rest or CALL_END in rest:
+                        lh = loose_end(self.buf[self.svstart:], self._final, self.snames)
+                    elif loose_tail(tail, self.snames) and self.buf.find(PARAM_END, self.svstart) < 0:
+                        lh = ("hold", len(self.buf) - len(tail) - self.svstart)
+                    if lh is not None and lh[0] == "hold":
+                        safe = min(safe, max(0, lh[1] - (self.sp - self.svstart)))
                 if safe > 0 and rest[safe - 1] == "\n":   # may be the trailing newline before </parameter>
                     safe -= 1
                 if safe > 0:
@@ -3092,8 +3204,8 @@ class OutputParser:
                     pass
         if self.pending:
             out += self._release(reason in (None, "stop") and self.state == "reasoning" and not self.buf)
-        if self.state == "call" and self.bare and function_end(self.buf) >= 0:
-            i = function_end(self.buf)          # recover: a bare call is whole at its </function>
+        if self.state == "call" and self.bare and function_end(self.buf, self._call_names(), True) >= 0:
+            i = function_end(self.buf, self._call_names(), True)          # recover: a bare call is whole at its </function>
             body, rest = self.buf[:i], self.buf[i:].strip()
             self.buf = ""
             out += self._finish_call(body)
