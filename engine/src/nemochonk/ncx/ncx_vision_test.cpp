@@ -24,7 +24,35 @@ static float bf(uint16_t h) {
     return f;
 }
 
+// --cap-test: the image loader refuses a picture above the pixel cap from its header alone (no decode, no allocation) and still loads a small one
+static int cap_test() {
+    const std::string big = "ncx_cap_test_big.png", small = "ncx_cap_test_small.ppm";
+    {   // PNG signature + IHDR claiming 20000 x 20000 (400 MP), nothing else: stbi_info reads only this
+        static const unsigned char png[] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, 'I', 'H', 'D', 'R', 0, 0, 0x4E, 0x20, 0, 0, 0x4E, 0x20, 8, 6, 0, 0, 0, 0, 0, 0, 0};
+        FILE* f = std::fopen(big.c_str(), "wb");
+        if (!f) return 1;
+        std::fwrite(png, 1, sizeof png, f);
+        std::fclose(f);
+    }
+    {
+        FILE* f = std::fopen(small.c_str(), "wb");
+        if (!f) return 1;
+        std::fputs("P6\n4 4\n255\n", f);
+        for (int i = 0; i < 48; ++i) std::fputc(i * 5, f);
+        std::fclose(f);
+    }
+    std::vector<float> chw;
+    int h = 0, w = 0;
+    const bool big_ok = ncx_load_image_rgb(big, 0, 0, chw, &h, &w);
+    const bool small_ok = ncx_load_image_rgb(small, 0, 0, chw, &h, &w);
+    std::remove(big.c_str());
+    std::remove(small.c_str());
+    std::printf("[cap-test] 20000x20000 PNG refused: %s; 4x4 PPM loaded (%dx%d): %s\n", big_ok ? "NO" : "yes", h, w, small_ok ? "yes" : "NO");
+    return (!big_ok && small_ok) ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "--cap-test") return cap_test();
     std::string pack, image, inf32, dump, dump_in, mode = "auto";
     int th = 0, tw = 0, threads = 0, reps = 3, dev = 0;
     bool fp32 = true, tf32 = false;

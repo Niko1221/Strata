@@ -101,17 +101,24 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         std::condition_variable cv;
         std::deque<std::string> cmds;
         bool eof = false;
-        std::atomic<bool> stop{false};
-    } q;
-    std::thread rd([&q]() {
+        // STOP cancels the GEN it follows: stop_for = number of GEN lines queued when the STOP arrived (a later GEN has a higher number and is not cancelled)
+        std::atomic<uint64_t> stop_for{0};
+    };
+    // the reader thread is detached (it can sit in getline after QUIT), so the queue lives as long as the longer of the two
+    const std::shared_ptr<Q> qp = std::make_shared<Q>();
+    Q& q = *qp;
+    std::thread rd([qp]() {
+        Q& q = *qp;
+        uint64_t nq = 0;
         std::string ln;
         while (std::getline(std::cin, ln)) {
             while (!ln.empty() && (ln.back() == '\r' || ln.back() == '\n')) ln.pop_back();
             if (ln.empty()) continue;
-            if (ln == "STOP") { q.stop.store(true); continue; }
+            if (ln == "STOP") { q.stop_for.store(nq); continue; }
+            if (ln.rfind("GEN ", 0) == 0) ++nq;
             { std::lock_guard<std::mutex> lk(q.mu); q.cmds.push_back(ln); }
             q.cv.notify_one();
-            if (ln == "QUIT" || ln == "EXIT") { q.stop.store(true); break; }
+            if (ln == "QUIT" || ln == "EXIT") { q.stop_for.store(UINT64_MAX); break; }
         }
         { std::lock_guard<std::mutex> lk(q.mu); q.eof = true; }
         q.cv.notify_all();
@@ -149,6 +156,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         cks.push_back(std::move(c));
     };
 
+    uint64_t gen_seq = 0;
     for (;;) {
         std::string line;
         {
@@ -160,7 +168,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         }
         if (line == "QUIT" || line == "EXIT") break;
         if (line.rfind("GEN ", 0) != 0) continue;
-        q.stop.store(false);
+        const uint64_t gen_no = ++gen_seq;
+        auto stop_req = [&]() { return q.stop_for.load() >= gen_no; };
         std::istringstream iss(line.substr(4));
         int max_new = 128;
         std::string mn;
@@ -199,6 +208,11 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             }
         }
         if (ids.empty()) { std::printf("ERR empty_prompt\n"); std::fflush(stdout); continue; }
+        {
+            bool bad = false;
+            for (int t : ids) if (t < 0 || t >= VOCAB) { bad = true; break; }
+            if (bad) { std::printf("ERR bad_token\n"); std::fflush(stdout); continue; }
+        }
         if ((int)ids.size() >= e.max_ctx) { std::printf("ERR prompt_exceeds_ctx\n"); std::fflush(stdout); continue; }
         std::mt19937_64 rng(seed);
         const uint64_t h0 = e.tier.hits, m0 = e.tier.misses;
@@ -280,7 +294,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 std::fflush(stdout);
                 last_pp = nw;
             }
-            if (q.stop.load()) { stopped = true; break; }
+            if (stop_req()) { stopped = true; break; }
         }
         const double pp_ms = (now_s() - t0) * 1000.0;
         if (stopped) {
@@ -323,6 +337,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 while (*p) {
                     long v = std::strtol(p, &endp, 10);
                     if (endp == p) break;
+                    if (v < 0 || v >= VOCAB) { pred.clear(); break; }  // a draft outside the vocabulary is dropped (drafts are only guesses)
                     pred.push_back((int)v);
                     p = endp;
                     if (*p == ',') ++p;
@@ -339,7 +354,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             ++gen_cnt;
             if (y == 2) finish = "stop";
             while (std::strcmp(finish, "length") == 0 && gen_cnt < max_new && e.pos + 2 < e.max_ctx) {
-                if (q.stop.load()) { finish = "stopped"; break; }
+                if (stop_req()) { finish = "stopped"; break; }
                 S.cfg.max_t = std::max(1, std::min(8, e.max_ctx - e.pos - 1));
                 bool stop = false;
                 const int n = spec2_cycle(S, y, max_new - gen_cnt, emitted, stop);
@@ -358,7 +373,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (gen_cnt >= max_new && std::strcmp(finish, "stop") != 0 && std::strcmp(finish, "stopped") != 0) finish = "length";
         }
         while (next >= 0 && gen_cnt < max_new) {
-            if (q.stop.load()) { finish = "stopped"; break; }
+            if (stop_req()) { finish = "stopped"; break; }
             std::printf("T %d\n", next);
             std::fflush(stdout);
             ++gen_cnt;
