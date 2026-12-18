@@ -2,6 +2,7 @@
 #pragma once
 
 #include "nc_gguf.hpp"
+#include "nc_tekken_unicode.hpp"
 
 #include <algorithm>
 #include <climits>
@@ -269,24 +270,121 @@ struct TekkenTokenizer {
         return !bytes_to_rank.empty();
     }
 
-    static bool is_ascii_letter(unsigned char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
-    static bool is_ascii_digit(unsigned char c) { return (c >= '0' && c <= '9'); }
-
-    static int next_utf8_class(const std::string& s, size_t pos, size_t& len) {
-        unsigned char c = (unsigned char)s[pos];
-        if (c < 0x80) {
-            len = 1;
-            if (is_ascii_letter(c)) return 1;
-            if (is_ascii_digit(c)) return 2;
-            if (c == '\r' || c == '\n') return 3;
-            if (c == ' ' || c == '\t') return 4;
-            return 5;
+    static void decode_utf8_codepoints(const std::string& s,
+                                       std::vector<uint32_t>& cps,
+                                       std::vector<size_t>& byte_offs) {
+        cps.clear();
+        byte_offs.clear();
+        size_t i = 0, n = s.size();
+        cps.reserve(n);
+        byte_offs.reserve(n + 1);
+        while (i < n) {
+            byte_offs.push_back(i);
+            unsigned char c = (unsigned char)s[i];
+            uint32_t cp = c;
+            size_t len = 1;
+            if (c < 0x80) {
+                len = 1;
+            } else if ((c & 0xE0) == 0xC0 && i + 1 < n) {
+                cp = ((uint32_t)(c & 0x1F) << 6) | ((uint32_t)((unsigned char)s[i + 1] & 0x3F));
+                len = 2;
+            } else if ((c & 0xF0) == 0xE0 && i + 2 < n) {
+                cp = ((uint32_t)(c & 0x0F) << 12) |
+                     ((uint32_t)((unsigned char)s[i + 1] & 0x3F) << 6) |
+                     ((uint32_t)((unsigned char)s[i + 2] & 0x3F));
+                len = 3;
+            } else if ((c & 0xF8) == 0xF0 && i + 3 < n) {
+                cp = ((uint32_t)(c & 0x07) << 18) |
+                     ((uint32_t)((unsigned char)s[i + 1] & 0x3F) << 12) |
+                     ((uint32_t)((unsigned char)s[i + 2] & 0x3F) << 6) |
+                     ((uint32_t)((unsigned char)s[i + 3] & 0x3F));
+                len = 4;
+            }
+            cps.push_back(cp);
+            i += len;
         }
-        if ((c & 0xE0) == 0xC0) len = std::min<size_t>(2, s.size() - pos);
-        else if ((c & 0xF0) == 0xE0) len = std::min<size_t>(3, s.size() - pos);
-        else if ((c & 0xF8) == 0xF0) len = std::min<size_t>(4, s.size() - pos);
-        else len = 1;
-        return 1;
+        byte_offs.push_back(n);
+    }
+
+    static size_t match_tekken_v15_piece(const std::vector<uint32_t>& cps, size_t i) {
+        const size_t n = cps.size();
+        auto is_alt1_prefix = [](uint32_t cp) {
+            return cp != '\r' && cp != '\n' && !tekken_uni::is_L(cp) && !tekken_uni::is_N(cp);
+        };
+
+        // Alt 1: [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+
+        for (int with_pref = 1; with_pref >= 0; --with_pref) {
+            if (with_pref && !is_alt1_prefix(cps[i])) continue;
+            size_t p0 = with_pref ? (i + 1) : i;
+            size_t u = p0;
+            while (u < n && tekken_uni::is_upper_mix(cps[u])) ++u;
+            size_t l = u;
+            while (l < n && tekken_uni::is_lower_mix(cps[l])) ++l;
+            if (l == u && u > p0 && tekken_uni::is_lower_mix(cps[u - 1])) {
+                l = u;
+                --u;
+            }
+            if (l > u) return l;
+        }
+
+        // Alt 2: [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*
+        for (int with_pref = 1; with_pref >= 0; --with_pref) {
+            if (with_pref && !is_alt1_prefix(cps[i])) continue;
+            size_t p0 = with_pref ? (i + 1) : i;
+            size_t u = p0;
+            while (u < n && tekken_uni::is_upper_mix(cps[u])) ++u;
+            if (u > p0) {
+                size_t l = u;
+                while (l < n && tekken_uni::is_lower_mix(cps[l])) ++l;
+                return l;
+            }
+        }
+
+        // Alt 3 & 4: \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})) | \p{N}{1,2}
+        if (tekken_uni::is_N(cps[i])) {
+            size_t j = i;
+            while (j < n && tekken_uni::is_N(cps[j])) ++j;
+            size_t rem = (j - i) % 3;
+            return i + (rem == 0 ? 3 : rem);
+        }
+
+        // Alt 5:  ?[^\s\p{L}\p{N}]+[\r\n/]*
+        {
+            size_t p0 = (cps[i] == ' ') ? (i + 1) : i;
+            size_t j = p0;
+            while (j < n && !tekken_uni::is_ws(cps[j]) && !tekken_uni::is_L(cps[j]) && !tekken_uni::is_N(cps[j])) ++j;
+            if (j > p0) {
+                while (j < n && (cps[j] == '\r' || cps[j] == '\n' || cps[j] == '/')) ++j;
+                return j;
+            }
+        }
+
+        // Alt 6: \s*[\r\n]+
+        {
+            size_t j = i;
+            while (j < n && tekken_uni::is_ws(cps[j])) ++j;
+            while (j > i && cps[j - 1] != '\r' && cps[j - 1] != '\n') --j;
+            if (j > i) return j;
+        }
+
+        // Alt 7: \s+(?!\S)
+        {
+            size_t j = i;
+            while (j < n && tekken_uni::is_ws(cps[j])) ++j;
+            if (j > i) {
+                if (j == n) return j;
+                if (j - i >= 2) return j - 1;
+            }
+        }
+
+        // Alt 8: \s+
+        {
+            size_t j = i;
+            while (j < n && tekken_uni::is_ws(cps[j])) ++j;
+            if (j > i) return j;
+        }
+
+        return i + 1;
     }
 
     void bpe_encode_piece(const std::string& piece, std::vector<int>& out) const {
@@ -342,63 +440,19 @@ struct TekkenTokenizer {
 
     std::vector<int> encode_plain(const std::string& text) const {
         std::vector<int> out;
+        if (text.empty()) return out;
+        std::vector<uint32_t> cps;
+        std::vector<size_t> byte_offs;
+        decode_utf8_codepoints(text, cps, byte_offs);
         size_t i = 0;
-        const size_t n = text.size();
+        const size_t n = cps.size();
         while (i < n) {
-            size_t clen = 0;
-            int cls = next_utf8_class(text, i, clen);
-            size_t start = i;
-
-            if ((cls == 4 || cls == 5) && i + clen < n) {
-                size_t nlen = 0;
-                int ncls = next_utf8_class(text, i + clen, nlen);
-                if (ncls == 1 && (cls == 4 || text[i] != '\n')) {
-                    i += clen;
-                    while (i < n) {
-                        size_t tlen = 0;
-                        if (next_utf8_class(text, i, tlen) != 1) break;
-                        i += tlen;
-                    }
-                    bpe_encode_piece(text.substr(start, i - start), out);
-                    continue;
-                }
-            }
-            if (cls == 1) {
-                while (i < n) {
-                    size_t tlen = 0;
-                    if (next_utf8_class(text, i, tlen) != 1) break;
-                    i += tlen;
-                }
-            } else if (cls == 2) {
-                size_t j = i;
-                while (j < n && is_ascii_digit((unsigned char)text[j])) ++j;
-                size_t total_d = j - i;
-                size_t first = total_d % 3;
-                if (first == 0) first = 3;
-                i += first;
-            } else if (cls == 3) {
-                while (i < n && (text[i] == '\r' || text[i] == '\n')) ++i;
-            } else if (cls == 4) {
-                size_t j = i;
-                while (j < n && (text[j] == ' ' || text[j] == '\t')) ++j;
-                if (j < n && (text[j] == '\r' || text[j] == '\n')) {
-                    while (j < n && (text[j] == '\r' || text[j] == '\n')) ++j;
-                    i = j;
-                } else if (j - i > 1 && j < n) {
-                    i = j - 1;
-                } else {
-                    i = j;
-                }
-            } else {
-                while (i < n) {
-                    size_t tlen = 0;
-                    int tc = next_utf8_class(text, i, tlen);
-                    if (tc != 5) break;
-                    i += tlen;
-                }
-                while (i < n && (text[i] == '\r' || text[i] == '\n')) ++i;
-            }
-            bpe_encode_piece(text.substr(start, i - start), out);
+            size_t next_i = match_tekken_v15_piece(cps, i);
+            if (next_i <= i) next_i = i + 1;
+            size_t b0 = byte_offs[i];
+            size_t b1 = byte_offs[next_i];
+            bpe_encode_piece(text.substr(b0, b1 - b0), out);
+            i = next_i;
         }
         return out;
     }

@@ -107,6 +107,12 @@ __device__ __forceinline__ float d_clamped_relu2(float x, float clamp_scale, flo
     return (c > 0.0f) ? (c * c) : 0.0f;
 }
 
+__device__ __forceinline__ float d_clamped_relu2_fp32(float x, float clamp_scale, float inv_clamp) {
+    if (x <= 0.0f) return 0.0f;
+    float c = clamp_scale * tanhf(x * inv_clamp);
+    return (c > 0.0f) ? (c * c) : 0.0f;
+}
+
 __device__ __forceinline__ float d_e8m0_to_f32(uint8_t e) {
     if (e == 0) return 0.0f;
     return __uint_as_float(static_cast<uint32_t>(e) << 23);
@@ -553,7 +559,7 @@ __global__ void k_clamped_relu2_inplace(__nv_bfloat16* __restrict__ x, int64_t n
     int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     float v = nc_bf16_to_f32_dev(x[i]);
-    __nv_bfloat16 ob = nc_f32_to_bf16_dev(d_clamped_relu2(v, clamp_scale, inv_clamp));
+    __nv_bfloat16 ob = nc_f32_to_bf16_dev(d_clamped_relu2_fp32(v, clamp_scale, inv_clamp));
     x[i] = ob;
     if (out_act_q8 != nullptr) {
         d_store_q8_block_32x1(nc_bf16_to_f32_dev(ob), (int)(i >> 5), (int)(i & 31), out_act_q8, (int)n, dsz);

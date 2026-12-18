@@ -33,6 +33,39 @@ static inline uint16_t host_f32_to_bf16(float x) {
     return (uint16_t)(u >> 16);
 }
 
+static inline float host_bf16_to_f32(uint16_t b) {
+    uint32_t u = (uint32_t)b << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+static inline float host_e4m3fn_roundtrip(float x) {
+    if (x == 0.0f) return 0.0f;
+    uint32_t u = 0;
+    std::memcpy(&u, &x, sizeof(u));
+    uint32_t sign = u & 0x80000000u;
+    float ax = (x < 0.0f) ? -x : x;
+    if (ax >= 448.0f) {
+        return sign ? -448.0f : 448.0f;
+    }
+    uint32_t au = u & 0x7FFFFFFFu;
+    int exp_unbiased = (int)(au >> 23) - 127;
+    if (exp_unbiased < -6) {
+        float r = std::nearbyintf(ax * 512.0f) * (1.0f / 512.0f);
+        return sign ? -r : r;
+    }
+    uint32_t lsb = (au >> 20) & 1u;
+    au += 0x7FFFFu + lsb;
+    au &= ~0xFFFFFu;
+    uint32_t out_u = sign | au;
+    float r = 0.0f;
+    std::memcpy(&r, &out_u, sizeof(r));
+    if (r > 448.0f) r = 448.0f;
+    if (r < -448.0f) r = -448.0f;
+    return r;
+}
+
 struct ExpertBytes {
     size_t w1_packed = 0; // 16-byte aligned slot stride for w1
     size_t w1_scale  = 0; // MXFP4 w1 scales (0 for K-quant)
@@ -612,6 +645,46 @@ struct NcEngine::Impl {
     }
 
     // Unified BF16 OR FP8-E4M3 block-32 Safetensors linear loader
+    const TensorLoc* find_qscale_tensor(const std::string& weight_name) const {
+        std::string base = weight_name;
+        if (base.size() >= 7 && base.compare(base.size() - 7, 7, ".weight") == 0) {
+            base = base.substr(0, base.size() - 7);
+        }
+        return st.find(base + ".qscale_weight");
+    }
+
+    bool apply_qscale_if_present(const std::string& weight_name, int N, int K, uint16_t* w_bf16, std::string& err) {
+        if ((K & 31) != 0) return true;
+        const TensorLoc* sloc = find_qscale_tensor(weight_name);
+        if (!sloc) return true;
+        if (sloc->dtype != "F32") {
+            err = weight_name + ": unsupported qscale_weight dtype " + sloc->dtype;
+            return false;
+        }
+        const int blocks_per_row = K / 32;
+        const size_t s_elems = (size_t)N * (size_t)blocks_per_row;
+        std::vector<float> scales(s_elems);
+        if (!st.read_into(*sloc, scales.data(), s_elems * sizeof(float), err)) return false;
+        for (int r = 0; r < N; ++r) {
+            const float* rs = scales.data() + (size_t)r * (size_t)blocks_per_row;
+            uint16_t* rw = w_bf16 + (size_t)r * (size_t)K;
+            for (int blk = 0; blk < blocks_per_row; ++blk) {
+                const float s = rs[blk];
+                if (s <= 0.0f) {
+                    std::memset(rw + (size_t)blk * 32, 0, 32 * sizeof(uint16_t));
+                    continue;
+                }
+                const float inv_s = 1.0f / s;
+                for (int j = 0; j < 32; ++j) {
+                    float w = host_bf16_to_f32(rw[(size_t)blk * 32 + (size_t)j]);
+                    float q = host_e4m3fn_roundtrip(w * inv_s) * s;
+                    rw[(size_t)blk * 32 + (size_t)j] = host_f32_to_bf16(q);
+                }
+            }
+        }
+        return true;
+    }
+
     bool upload_linear(GpuCtx& g, const std::string& weight_name, int N, int K, NcLinearWeight& out, std::string& err,
                        bool track_prefill_deq = true) {
         out = NcLinearWeight{};
@@ -627,6 +700,16 @@ struct NcEngine::Impl {
         if (loc->dtype == "BF16") {
             out.qtype = NcQuantType::BF16;
             out.is_fp8 = false;
+            if (find_qscale_tensor(weight_name)) {
+                const size_t elems = (size_t)N * (size_t)K;
+                std::vector<uint16_t> buf(elems);
+                if (!st.read_bf16(weight_name, buf.data(), elems, err)) return false;
+                if (!apply_qscale_if_present(weight_name, N, K, buf.data(), err)) return false;
+                out.bf16 = g.dev_alloc<__nv_bfloat16>(elems, err);
+                if (!out.bf16) return false;
+                NC_CUDA_CHECK(cudaMemcpy(out.bf16, buf.data(), elems * sizeof(uint16_t), cudaMemcpyHostToDevice));
+                return true;
+            }
             return upload_bf16(g, weight_name, (size_t)N * K, out.bf16, err);
         } else if (loc->dtype == "F8_E4M3" || loc->dtype == "U8") {
             out.qtype = NcQuantType::FP8_B32;
@@ -708,7 +791,9 @@ struct NcEngine::Impl {
             size_t row_off = 0;
             for (const auto& it : items) {
                 size_t elems = (size_t)it.second * (size_t)K;
-                if (!st.read_bf16(it.first, buf.data() + row_off * (size_t)K, elems, err)) return false;
+                uint16_t* dst = buf.data() + row_off * (size_t)K;
+                if (!st.read_bf16(it.first, dst, elems, err)) return false;
+                if (!apply_qscale_if_present(it.first, it.second, K, dst, err)) return false;
                 row_off += (size_t)it.second;
             }
             out.bf16 = g.dev_alloc<__nv_bfloat16>((size_t)total_N * (size_t)K, err);
