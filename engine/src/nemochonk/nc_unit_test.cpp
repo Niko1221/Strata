@@ -2368,6 +2368,43 @@ static bool test_tekken_consecutive_turns() {
     return pass;
 }
 
+static bool test_tekken_available_tools_placement() {
+    using Msg = TekkenTokenizer::ChatMessage;
+    TekkenTokenizer tok;
+    const std::string tools_json = "[{\"type\":\"function\"}]";
+    auto idx_of = [](const std::vector<int>& v, int id) -> ptrdiff_t {
+        auto it = std::find(v.begin(), v.end(), id);
+        return it == v.end() ? -1 : (it - v.begin());
+    };
+
+    // 1. System + tools: [SYSTEM_PROMPT]...[/SYSTEM_PROMPT][AVAILABLE_TOOLS]...[/AVAILABLE_TOOLS][MODEL_SETTINGS]...
+    std::vector<Msg> both = {
+        {"system", "Be brief", "", {}},
+        {"user", "Hi", "", {}},
+    };
+    auto ids_both = tok.encode_chat_v15_messages(both, "low", tools_json);
+    const ptrdiff_t p_sys = idx_of(ids_both, TekkenTokenizer::ID_SYS);
+    const ptrdiff_t p_sys_end = idx_of(ids_both, TekkenTokenizer::ID_SYS_END);
+    const ptrdiff_t p_tools = idx_of(ids_both, TekkenTokenizer::ID_AVAIL_TOOLS);
+    const ptrdiff_t p_tools_end = idx_of(ids_both, TekkenTokenizer::ID_AVAIL_TOOLS_END);
+    const ptrdiff_t p_settings = idx_of(ids_both, TekkenTokenizer::ID_SETTINGS);
+    bool pass = (p_sys == 1) && (p_sys_end > p_sys) &&
+                (p_tools == p_sys_end + 1) && (p_tools_end > p_tools) &&
+                (p_settings == p_tools_end + 1);
+
+    // 2. Tools without system: no [SYSTEM_PROMPT] wrapper, [AVAILABLE_TOOLS] directly after BOS
+    std::vector<Msg> tools_only = {{"user", "Hi", "", {}}};
+    auto ids_only = tok.encode_chat_v15_messages(tools_only, "low", tools_json);
+    pass &= (idx_of(ids_only, TekkenTokenizer::ID_SYS) == -1) &&
+            (idx_of(ids_only, TekkenTokenizer::ID_SYS_END) == -1) &&
+            (idx_of(ids_only, TekkenTokenizer::ID_AVAIL_TOOLS) == 1) &&
+            (idx_of(ids_only, TekkenTokenizer::ID_SETTINGS) == idx_of(ids_only, TekkenTokenizer::ID_AVAIL_TOOLS_END) + 1);
+
+    std::printf("[%s] Tekken v15 [AVAILABLE_TOOLS] placed after [/SYSTEM_PROMPT] before [MODEL_SETTINGS]\n",
+                pass ? "PASS/CHECK" : "FAIL");
+    return pass;
+}
+
 static bool test_f32_to_bf16_cpu() {
     std::mt19937 rng(777);
     std::uniform_real_distribution<float> dist(-25.0f, 25.0f);
@@ -2921,6 +2958,7 @@ int main() {
     ok &= test_mtp_spec_sampling_single_step();
     ok &= test_mtp_spec_sampling_chain();
     ok &= test_tekken_consecutive_turns();
+    ok &= test_tekken_available_tools_placement();
     ok &= test_http_json_escape_utf8();
     ok &= test_peer_link_decision();
     ok &= test_rollback_copy();

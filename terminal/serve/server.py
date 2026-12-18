@@ -9867,12 +9867,10 @@ def _autocorrect_shape_config(cfg: dict) -> None:
 
 
 def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
-    """Auto-generate missing `vocab.json` on the fly locally for Hy4-Flash or Inkling-2-Mini (`.strata`/`.gguf`) models
-    before failing with 'the model's tokenizer is missing'. Local-only (zero network calls on the start path)."""
-    if (tpath / "vocab.json").exists():
-        return True
+    """Auto-generate missing `vocab.json` on the fly locally for Hy4-Flash, Inkling-2-Mini, Ling-3.2-Air, or NemoChonk
+    (`.strata`/`.gguf`) models before failing with 'the model's tokenizer is missing'. Local-only (zero network calls)."""
     if not isinstance(cfg, dict):
-        return False
+        return (tpath / "vocab.json").exists()
     is_hy4 = hy4_kind.is_hy4(cfg)
     is_ink = inkling_kind.is_inkling(cfg)
     is_ling = ling32_kind.is_ling32(cfg)                # Ling-3.2-Air (tools/ling32_tokenizer.py)
@@ -9889,7 +9887,11 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
         elif model_raw and "inkling" in model_raw.lower():
             is_ink = True
         else:
-            return False
+            return (tpath / "vocab.json").exists()
+    # NemoChonk dirs extracted before PR #48 have vocab.json without tokenizer.json, which would make
+    # server.py fall back to pre="qwen35". Regenerate when tokenizer.json is missing.
+    if (tpath / "vocab.json").exists() and (not is_nemo or (tpath / "tokenizer.json").exists()):
+        return True
     cwd = Path(str(cfg.get("cwd") or "."))
     model_path = None
     if model_raw:
@@ -9908,7 +9910,7 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
     if is_nemo and model_path is not None and model_path.is_file() and model_path.suffix.lower() == ".gguf":
         try:
             tok_mod.convert_gguf(model_path, tpath)
-            if (tpath / "vocab.json").exists():
+            if (tpath / "vocab.json").exists() and (tpath / "tokenizer.json").exists():
                 print(f"[strata] generated missing tokenizer from {model_path.name} -> {tpath}", flush=True)
                 return True
         except Exception:                               # noqa: BLE001
@@ -9967,7 +9969,7 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
                         return True
         except Exception:                               # noqa: BLE001
             pass
-    return (tpath / "vocab.json").exists()
+    return (tpath / "vocab.json").exists() and (not is_nemo or (tpath / "tokenizer.json").exists())
 
 
 def thinking_level_line(config_effort: str | None, inkling: bool, source: str | None = None) -> str | None:
@@ -10209,7 +10211,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     tok = ByteTokenizer()
     tcfg = {}
     tpath = Path(a.tokenizer)
-    if a.engine == "strata" and not (tpath / "vocab.json").exists():
+    if a.engine == "strata" and (
+        not (tpath / "vocab.json").exists()
+        or (nemochonk_kind.is_nemochonk(cfg) and not (tpath / "tokenizer.json").exists())
+    ):
         _ensure_shape_tokenizer(cfg, tpath)
     if a.engine == "strata" and not (tpath / "vocab.json").exists():
         ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
@@ -10225,8 +10230,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             tcfg = json.loads((tpath / "tokenizer.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             pass
+        default_pre = "tekken-num3" if nemochonk_kind.is_nemochonk(cfg) else "qwen35"
         try:
-            tok = ST.Tokenizer(tokens, merges, types, tcfg.get("pre") or "qwen35", tcfg.get("special_ids") or None, normalizer=tcfg.get("normalizer"))
+            tok = ST.Tokenizer(tokens, merges, types, tcfg.get("pre") or default_pre, tcfg.get("special_ids") or None, normalizer=tcfg.get("normalizer"))
         except ST.UnknownPreTokenizer as e:             # a model with its own splitting rule: stop here, never split with another's
             ap.error(f"the model's tokenizer ({tpath}): {e}")
     if a.engine == "strata" and not cfg.get("arch") and arch_from_tokenizer(None, tcfg.get("pre")):

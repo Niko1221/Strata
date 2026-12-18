@@ -351,6 +351,35 @@ class TestNemochonkTui(unittest.TestCase):
         )
         self.assertEqual(s_asst, "<s>[INST]Hi[/INST]Hello</s>")
 
+        # Mistral v15: [AVAILABLE_TOOLS] sits after [/SYSTEM_PROMPT] and before [MODEL_SETTINGS] with compact JSON
+        tools = [{"type": "function", "function": {"name": "get_weather", "parameters": {}}}]
+        tools_str = json.dumps(tools, ensure_ascii=False, separators=(",", ":"))
+        s_tools = nemochonk_dialect.render_v15_prompt(
+            [{"role": "system", "content": "Be brief"}, {"role": "user", "content": "Hi"}],
+            tools=tools,
+            reasoning_effort="low",
+        )
+        self.assertEqual(
+            s_tools,
+            "<s>[SYSTEM_PROMPT]Be brief[/SYSTEM_PROMPT]"
+            f"[AVAILABLE_TOOLS]{tools_str}[/AVAILABLE_TOOLS]"
+            '[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS]'
+            "[INST]Hi[/INST]",
+        )
+
+        # Tools without a system prompt do not emit an empty [SYSTEM_PROMPT] wrapper
+        s_tools_only = nemochonk_dialect.render_v15_prompt(
+            [{"role": "user", "content": "Hi"}],
+            tools=tools,
+            reasoning_effort="low",
+        )
+        self.assertEqual(
+            s_tools_only,
+            f"<s>[AVAILABLE_TOOLS]{tools_str}[/AVAILABLE_TOOLS]"
+            '[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS]'
+            "[INST]Hi[/INST]",
+        )
+
     def test_nemochonk_dialect_official_tool_calls_tag(self):
         d = nemochonk_dialect.NemochonkDialect()
         chunks = [
@@ -486,6 +515,63 @@ class TestNemochonkTui(unittest.TestCase):
             self.assertEqual(args[args.index("--elastic") + 1], "1")
             self.assertIn("--expert-profile", args)
             self.assertEqual(args[args.index("--expert-profile") + 1], "auto")
+
+    def test_nemochonk_tokenizer_extract_and_legacy_dir_repair(self):
+        tools_dir = str(TERMINAL_DIR / "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        from gguf_writer import GGUFWriter
+        import nemochonk_tokenizer
+        import strata_tokenizer as ST
+
+        toks = ["<unk>", "<s>", "</s>", "a", "b", "c", "ab", "abc", "12", "345"]
+        types = [3, 3, 3, 1, 1, 1, 1, 1, 1, 1]
+        w = GGUFWriter()
+        w.add("tokenizer.ggml.model", "gpt2")
+        w.add("tokenizer.ggml.pre", "tekken-num3")
+        w.add("tokenizer.ggml.tokens", toks, "array:string")
+        w.add("tokenizer.ggml.merges", ["a b"], "array:string")
+        w.add("tokenizer.ggml.token_type", types, "array:i32")
+        w.add("tokenizer.ggml.bos_token_id", 1, "u32")
+        w.add("tokenizer.ggml.eos_token_id", 2, "u32")
+
+        with tempfile.TemporaryDirectory(prefix="strata-nemo-tok-") as tmp:
+            gp = w.write(Path(tmp) / "NemoChonk-Nano.gguf")
+            out = Path(tmp) / "tok"
+            nemochonk_tokenizer.convert_gguf(gp, out)
+
+            # Verify server.py's loader path reads tokenizer.json and never falls back to qwen35
+            tcfg = json.loads((out / "tokenizer.json").read_text(encoding="utf-8"))
+            self.assertEqual(tcfg["pre"], "tekken-num3")
+            self.assertEqual(tcfg["special_ids"], {"bos": 1, "eos": 2})
+            vocab = json.loads((out / "vocab.json").read_text(encoding="utf-8"))
+            loaded_toks = [None] * len(vocab)
+            for t, i in vocab.items():
+                loaded_toks[i] = t
+            merges = (out / "merges.txt").read_text(encoding="utf-8").split("\n")
+            loaded_types = json.loads((out / "token_type.json").read_text(encoding="utf-8"))
+            tk = ST.Tokenizer(loaded_toks, merges, loaded_types, tcfg.get("pre") or "qwen35", tcfg.get("special_ids") or None)
+            self.assertEqual(tk.pre, "tekken-num3")
+            self.assertTrue(tk.ignore_merges)
+            self.assertEqual(tk.encode("abc", parse_special=False), [7])
+            self.assertEqual(tk.encode("12345", parse_special=False), [8, 9])
+
+            # Legacy pre-PR #48 dir (vocab.json without tokenizer.json) regenerates tokenizer.json on startup
+            legacy = Path(tmp) / "tok-legacy"
+            legacy.mkdir()
+            for fname in ("vocab.json", "merges.txt", "token_type.json"):
+                (legacy / fname).write_text((out / fname).read_text(encoding="utf-8"), encoding="utf-8")
+            self.assertFalse((legacy / "tokenizer.json").exists())
+            repaired = server._ensure_shape_tokenizer({"arch": "nemochonk", "args": ["--model", str(gp)]}, legacy)
+            self.assertTrue(repaired)
+            self.assertTrue((legacy / "tokenizer.json").is_file())
+            self.assertEqual(json.loads((legacy / "tokenizer.json").read_text(encoding="utf-8"))["pre"], "tekken-num3")
+
+            # Missing GGUF cannot repair a legacy dir and returns False instead of claiming success
+            unrepairable = Path(tmp) / "tok-missing-gguf"
+            unrepairable.mkdir()
+            (unrepairable / "vocab.json").write_text((out / "vocab.json").read_text(encoding="utf-8"), encoding="utf-8")
+            self.assertFalse(server._ensure_shape_tokenizer({"arch": "nemochonk", "args": ["--model", str(Path(tmp) / "missing.gguf")]}, unrepairable))
 
 
 if __name__ == "__main__":
