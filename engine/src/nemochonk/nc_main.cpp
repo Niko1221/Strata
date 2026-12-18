@@ -127,6 +127,7 @@ void print_usage() {
         "  --vram-experts-gb F    Cap VRAM expert cache per GPU in GiB (-1 = auto fill)\n"
         "  --vram-reserve-gb F    VRAM headroom per GPU in GiB (default: 0.375)\n"
         "  --promote N            Dynamic LRU expert promotion threshold in decode (default: 3, 0 = off)\n"
+        "  --expert-profile P     Hot-expert preload profile: auto | off | PATH (default: auto)\n"
         "  --overlap 0|1          Shortcut MoE CPU/GPU overlap (default: 1)\n"
         "  --cpu-threads N        AVX2 CPU cold-expert threads (default: auto)\n"
         "  --temp F               Sampling temperature (default: 0.0 greedy; recommended: 1.0)\n"
@@ -344,6 +345,7 @@ int main(int argc, char** argv) {
         else if (a == "--vram-experts-gb") opts.vram_experts_cap_gib = std::atof(nx().c_str());
         else if (a == "--vram-reserve-gb") opts.vram_reserve_gib = std::atof(nx().c_str());
         else if (a == "--promote") opts.promote_thresh = std::atoi(nx().c_str());
+        else if (a == "--expert-profile") opts.expert_profile = nx();
         else if (a == "--overlap") opts.shortcut_overlap = (std::atoi(nx().c_str()) != 0);
         else if (a == "--cpu-threads") opts.cpu_threads = std::atoi(nx().c_str());
         else if (a == "--temp") temp = std::strtof(nx().c_str(), nullptr);

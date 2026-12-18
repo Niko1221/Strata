@@ -29,6 +29,7 @@ struct NcEngineOpts {
     double vram_experts_cap_gib = -1.0; // <0 = use all remaining VRAM after dense+KV+scratch
     int cpu_threads = 0;                // 0 = auto
     int promote_thresh = 3;             // dynamic LRU promote threshold during decode (0 = off/static)
+    std::string expert_profile = "auto"; // --expert-profile PATH|auto|off: hot-expert preloading profile
     bool shortcut_overlap = true;       // overlap CPU cold experts with GPU mixer + shared + hot experts
     bool load_mtp = false;              // load mtp_layers.0 + mtp_linear for speculative drafting
     std::string mtp_dir;                // optional Safetensors dir supplying MTP head for GGUF models
@@ -71,6 +72,7 @@ struct NcPlacementSummary {
     int total_peer_experts = 0;
     bool peer_direct_signal = false;
     bool mtp_loaded = false;
+    bool eprof_loaded = false;
 };
 
 class NcEngine {
