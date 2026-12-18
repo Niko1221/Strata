@@ -2247,10 +2247,42 @@ static bool test_tekken_consecutive_turns() {
     return pass;
 }
 
+static bool test_f32_to_bf16_cpu() {
+    std::mt19937 rng(777);
+    std::uniform_real_distribution<float> dist(-25.0f, 25.0f);
+    const size_t N = 1029; // non-multiple of 8 to test scalar tail too
+    std::vector<float> src(N);
+    for (size_t i = 0; i < N; ++i) src[i] = dist(rng);
+    // Inject edge cases: 0, -0, ties, inf, -inf, NaN
+    src[0] = 0.0f;
+    src[1] = -0.0f;
+    uint32_t tie_even = 0x3F808000u; std::memcpy(&src[2], &tie_even, 4);
+    uint32_t tie_odd  = 0x3F818000u; std::memcpy(&src[3], &tie_odd, 4);
+    src[4] = std::numeric_limits<float>::infinity();
+    src[5] = -std::numeric_limits<float>::infinity();
+    src[6] = std::numeric_limits<float>::quiet_NaN();
+
+    std::vector<uint16_t> dst(N, 0);
+    nc_f32_to_bf16_cpu(src.data(), dst.data(), N);
+    int bad = 0;
+    for (size_t i = 0; i < N; ++i) {
+        uint32_t u = 0; std::memcpy(&u, &src[i], 4);
+        uint16_t ref = ((u & 0x7FFFFFFFu) > 0x7F800000u)
+                       ? static_cast<uint16_t>((u >> 16) | 0x0040u)
+                       : static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+        if (dst[i] != ref) ++bad;
+    }
+    bool pass = (bad == 0);
+    std::printf("[%s] AVX2 f32->bf16 CPU staging parity (N=%zu): bad=%d\n",
+                pass ? "PASS/CHECK" : "FAIL", N, bad);
+    return pass;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
     ok &= test_auto_cpu_threads();
+    ok &= test_f32_to_bf16_cpu();
     ok &= test_mxfp4_cpu_gpu_parity();
     ok &= test_grouped_gpu_vs_cpu_mxfp4();
     ok &= test_gdp_recurrence_parity();

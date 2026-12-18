@@ -467,4 +467,35 @@ void nc_q8_0_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* con
 #endif
 }
 
+void nc_f32_to_bf16_avx2_impl(const float* src, uint16_t* dst, size_t n) noexcept {
+    size_t i = 0;
+    const __m256i v_abs_mask = _mm256_set1_epi32(0x7FFFFFFF);
+    const __m256i v_exp_mask = _mm256_set1_epi32(0x7F800000);
+    const __m256i v_round    = _mm256_set1_epi32(0x7FFF);
+    const __m256i v_one      = _mm256_set1_epi32(1);
+    const __m256i v_qnan     = _mm256_set1_epi32(0x0040);
+    for (; i + 8 <= n; i += 8) {
+        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
+        const __m256i abs_v = _mm256_and_si256(v, v_abs_mask);
+        const __m256i is_nan = _mm256_cmpgt_epi32(abs_v, v_exp_mask);
+        const __m256i hi16 = _mm256_srli_epi32(v, 16);
+        const __m256i lsb = _mm256_and_si256(hi16, v_one);
+        const __m256i rounded = _mm256_srli_epi32(_mm256_add_epi32(_mm256_add_epi32(v, v_round), lsb), 16);
+        const __m256i nan_val = _mm256_or_si256(hi16, v_qnan);
+        const __m256i res32 = _mm256_blendv_epi8(rounded, nan_val, is_nan);
+        const __m256i packed = _mm256_permute4x64_epi64(_mm256_packus_epi32(res32, res32), 0xD8);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), _mm256_castsi256_si128(packed));
+    }
+    for (; i < n; ++i) {
+        uint32_t u = 0;
+        std::memcpy(&u, src + i, 4);
+        if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+            dst[i] = static_cast<uint16_t>((u >> 16) | 0x0040u);
+        } else {
+            u += 0x7FFFu + ((u >> 16) & 1u);
+            dst[i] = static_cast<uint16_t>(u >> 16);
+        }
+    }
+}
+
 }  // namespace strata::nemochonk

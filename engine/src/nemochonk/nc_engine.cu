@@ -2471,7 +2471,7 @@ struct NcEngine::Impl {
                 peer.in_ring_busy[islot] = false;
             }
             uint16_t* dst_bf16 = reinterpret_cast<uint16_t*>(peer.h_latent_in_ring[islot]);
-            for (int i = 0; i < n_lat; ++i) dst_bf16[i] = host_f32_to_bf16(h_latf[i]);
+            nc_f32_to_bf16_cpu(h_latf, dst_bf16, (size_t)n_lat);
 
             cudaMemsetAsync(peer.d_latent_accum, 0, (size_t)n_lat * sizeof(float), peer.stream);
             cudaMemcpyAsync(peer.d_latent_in, peer.h_latent_in_ring[islot], (size_t)n_lat * sizeof(__nv_bfloat16),
