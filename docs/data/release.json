@@ -3,7 +3,7 @@
   "tag": "v0.13.0",
   "product_version": "0.13.0",
   "control_version": "0.8.2",
-  "engine_version": "0.11.15",
+  "engine_version": "0.12.7",
   "planned_families": [
     "ling32"
   ],
@@ -528,6 +528,6 @@
     }
   ],
   "terminal_version": "0.13.0",
-  "engine_source_version": "0.1.82",
+  "engine_source_version": "0.12.7",
   "status": "unreleased"
 }

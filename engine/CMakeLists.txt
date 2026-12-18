@@ -10,7 +10,7 @@
 # building for a pre-Ampere arch would produce a binary that runs and is wrong about its own performance, which is
 # the worst of both outcomes.
 cmake_minimum_required(VERSION 3.24)
-project(strata VERSION 0.1.84 LANGUAGES CXX)
+project(strata VERSION 0.12.7 LANGUAGES CXX)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_geometry.cmake)   # -DSTRATA_GEOMETRY=<name>: the model shape the kernels are compiled for (default flash_next, no flag added)
 # The build is cut by backend (cleanup 5.4): each file below only DEFINES macros (strata_<part>()), which run here, in this scope, at the place their
 # block used to be - so this file reads in the order the old single CMakeLists.txt evaluated.
@@ -472,6 +472,11 @@ if(STRATA_BUILD_TESTS)
   add_executable(model_family_test tests/core/model_family_test.cpp)
   target_link_libraries(model_family_test PRIVATE strata_artifact)
   add_test(NAME model_family_test COMMAND model_family_test)
+  # NemoChonk's CPU forward (header-only, GPU-free) on synthetic tensors: the wide residual, all four
+  # layer kinds, and the GDP / MQA / latent-MoE math against hand-computed values
+  add_executable(nemochonk_forward_test tests/core/nemochonk_forward_test.cpp)
+  target_link_libraries(nemochonk_forward_test PRIVATE strata_artifact)
+  add_test(NAME nemochonk_forward_test COMMAND nemochonk_forward_test)
   # how --batch cuts a prompt read into pieces (a layer split with no slot decoding must still reach a BYIELD)
   add_executable(batch_read_test tests/program/batch_read_test.cpp)
   target_include_directories(batch_read_test PRIVATE include)
@@ -1076,6 +1081,26 @@ endif()
 if(STRATA_ENABLE_CUDA AND STRATA_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bench/micro/hit_cpu_order_parity.cu")
   add_executable(hit_cpu_order_parity bench/micro/hit_cpu_order_parity.cu)
   target_link_libraries(hit_cpu_order_parity PRIVATE strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
+endif()
+
+# NemoChonk (nemochonk): the reference CPU forward and its `strata` dispatch, opt-in until its gates
+# pass.  The forward itself is header-only (include/strata/nemochonk/forward.hpp) and its test builds
+# in every configuration above; the runner library is what `strata` switches to for a nemochonk file.
+# It needs strata_quant to dequantize the file's rows (a build without the quant layer keeps refusing
+# nemochonk, as before).
+option(STRATA_BUILD_NEMOCHONK "Build the NemoChonk (nemochonk) reference runner and its `strata` dispatch (opt-in until its gates pass)" OFF)
+if(STRATA_BUILD_NEMOCHONK AND TARGET strata)
+  if(TARGET strata_quant)
+    add_library(strata_nemochonk STATIC src/nemochonk/nemochonk_main.cpp)
+    target_include_directories(strata_nemochonk PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(strata_nemochonk PRIVATE strata_artifact strata_quant strata_warnings)
+    add_executable(strata-nemochonk src/nemochonk/nemochonk_cli.cpp)
+    target_link_libraries(strata-nemochonk PRIVATE strata_nemochonk)
+    target_link_libraries(strata PRIVATE strata_nemochonk)
+    target_compile_definitions(strata PRIVATE STRATA_HAVE_NEMOCHONK=1)
+  else()
+    message(STATUS "STRATA_BUILD_NEMOCHONK: no strata_quant in this build; the nemochonk runner is not built")
+  endif()
 endif()
 
 strata_cpu_tests()
