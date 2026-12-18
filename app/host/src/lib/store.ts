@@ -5,7 +5,7 @@ import { TRANSPARENCY_CHOSEN_KEY, effectiveTransparency, isLinuxDesktop } from '
 import { detectLanguage } from './language-detect';
 import { HIDE_FAILED_TOOLS_BY_DEFAULT } from './features';
 import { validWhileBusy, type WhileBusy } from './while-busy';
-import { validReplyWidth, type ReplyWidth } from './reply-width';
+import { effectiveReplyWidth, validReplyWidth, type ReplyWidth } from './reply-width';
 import { repairSession } from './session-repair';
 import { addToQuotes, takeQuoteSources, type Quote } from './quotes';
 import { readAsk, type AgentAnswer, type AgentAsk } from './agent-ask';
@@ -103,6 +103,8 @@ export interface AppState {
   density: 'comfortable' | 'compact';
   /** How wide the text of an answer may run (#5066). */
   replyWidth: ReplyWidth;
+  /** Chats show a button in the toolbar that cycles their own reply width; off follows the global Reply width. */
+  replyWidthToggle: boolean;
   motion: 'system' | 'full' | 'reduced';
   /** Translucent materials, or flat surfaces for anyone who prefers them. */
   transparency: 'translucent' | 'opaque';
@@ -210,6 +212,8 @@ export interface Prefs {
   density: 'comfortable' | 'compact';
   /** How wide the text of an answer may run (#5066). */
   replyWidth: ReplyWidth;
+  /** Show the per-chat reply width button in chat toolbars; off makes every chat follow the global Reply width. */
+  replyWidthToggle: boolean;
   motion: 'system' | 'full' | 'reduced';
   transparency: 'translucent' | 'opaque';
   uiScale: number;
@@ -273,6 +277,7 @@ const PREFS_DEFAULTS: Prefs = {
   contentFontSize: DEFAULT_CONTENT_FS,
   density: 'comfortable',
   replyWidth: 'comfortable',
+  replyWidthToggle: true,
   motion: 'system',
   transparency: 'translucent',
   uiScale: DEFAULT_UI_SCALE,
@@ -365,6 +370,7 @@ function loadPrefs(): Prefs {
         autoChatTitle: parsed.autoChatTitle === true,
         whileBusy: validWhileBusy(parsed.whileBusy) ? parsed.whileBusy : 'wait',
         replyWidth: validReplyWidth(parsed.replyWidth),
+        replyWidthToggle: parsed.replyWidthToggle !== false,
         chatDefaults: validChatDefaults(parsed.chatDefaults),
         transparency: linuxTransparency(parsed.transparency === 'opaque' ? 'opaque' : 'translucent'),
       };
@@ -407,6 +413,7 @@ let state: AppState = {
   contentFontSize: prefs.contentFontSize,
   density: prefs.density,
   replyWidth: prefs.replyWidth,
+  replyWidthToggle: prefs.replyWidthToggle,
   motion: prefs.motion,
   transparency: prefs.transparency,
   uiScale: prefs.uiScale,
@@ -480,6 +487,7 @@ function set(patch: Partial<AppState> | ((s: AppState) => Partial<AppState>)) {
     const chosen = state.sessions.find(s => s.id === state.activeSession)?.preferences?.remoteModel ?? null;
     state = { ...state, remoteModel: 'remoteModel' in next ? state.remoteModel : chosen, streaming: !!state.activeSession && liveTurns.has(state.activeSession) };
   }
+  if ('sessions' in next || 'activeSession' in next || 'replyWidth' in next || 'replyWidthToggle' in next) applyMeasure();
   for (const l of listeners) l();
 }
 
@@ -614,6 +622,17 @@ export function dismissToast(id: string) {
 
 /* ------------------------------------------------------------------- prefs */
 
+/** The width the open chat resolves to: its own choice when the toggle is on, otherwise the global Reply width. */
+function activeReplyWidth() {
+  const chat = state.sessions.find(x => x.id === state.activeSession);
+  return effectiveReplyWidth(state.replyWidth, chat?.preferences?.replyWidth, state.replyWidthToggle);
+}
+/** Repaints the page root's width token for the open chat; switching chats or cycling the width updates it at once. */
+function applyMeasure() {
+  if (typeof document === 'undefined') return;
+  document.documentElement.dataset.measure = activeReplyWidth();
+}
+
 /**
  * Preferences live on <html> as data attributes plus one custom property, so CSS
  * owns presentation and React owns state — the same split the theme already
@@ -631,7 +650,7 @@ function applyPrefs() {
   document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')?.setAttribute('content', root.dataset.theme === 'dark' ? '#0e1113' : '#f9fafb');
   root.dataset.contrast = state.contrast;
   root.dataset.density = state.density;
-  root.dataset.measure = state.replyWidth;
+  applyMeasure();
   root.style.setProperty('--st-content-fs', `${state.contentFontSize}px`);
   // The interface size (#3970): the whole page is scaled, so every text, button, menu and dialog follows, not only the parts that were
   // written with the scale token. The token stays at 1 so nothing is scaled twice. The reading size stays separate: someone who needs
@@ -664,6 +683,7 @@ function savePrefs() {
     contentFontSize: state.contentFontSize,
     density: state.density,
     replyWidth: state.replyWidth,
+    replyWidthToggle: state.replyWidthToggle,
     motion: state.motion,
     transparency: state.transparency,
     uiScale: state.uiScale,
@@ -754,6 +774,7 @@ export function resetAppearance() {
     contentFontSize: PREFS_DEFAULTS.contentFontSize,
     density: PREFS_DEFAULTS.density,
     replyWidth: PREFS_DEFAULTS.replyWidth,
+    replyWidthToggle: PREFS_DEFAULTS.replyWidthToggle,
     motion: PREFS_DEFAULTS.motion,
     transparency: (() => { try { localStorage.removeItem(TRANSPARENCY_CHOSEN_KEY); } catch { /* nothing saved */ } return linuxTransparency(PREFS_DEFAULTS.transparency); })(),
     uiScale: PREFS_DEFAULTS.uiScale,
@@ -787,6 +808,11 @@ export function setDensity(density: 'comfortable' | 'compact') {
 
 export function setReplyWidth(replyWidth: ReplyWidth) {
   set({ replyWidth: validReplyWidth(replyWidth) });
+  savePrefs();
+}
+
+export function setReplyWidthToggle(replyWidthToggle: boolean) {
+  set({ replyWidthToggle });
   savePrefs();
 }
 
@@ -1746,6 +1772,10 @@ export function setChatPreferences(id: string | undefined, preferences: NonNulla
   patchSession(sessionId, s => ({ ...s, preferences: { ...s.preferences, ...preferences } }), false);
   // A mode change applies to the very next tool call of a turn that is already running (a goal and its helpers included).
   if (preferences.mode && liveTurns.get(sessionId)?.agent) void api.post('/api/chat/mode', { sessionId, mode: preferences.mode }).catch(() => undefined);
+}
+/** This chat's own reply width from the toolbar; stored on the chat and flushed like its other preferences. */
+export function setChatReplyWidth(id: string, width: ReplyWidth) {
+  patchSession(id, s => ({ ...s, preferences: { ...s.preferences, replyWidth: validReplyWidth(width) } }), false);
 }
 export function setPreviewTabClosed(sessionId:string|undefined, artifactId:string, closed:boolean, selected:string|null) {
   if(!sessionId)return;
