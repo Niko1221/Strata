@@ -13,8 +13,11 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <random>
 #include <set>
@@ -1875,6 +1878,121 @@ static bool test_mmproj_gguf() {
     bool pass = (toks == 5 && (int)out.size() == 5 * 3072);
     std::printf("[%s] mmproj GGUF Pixtral (56x56 -> %d vision tokens, dim=%d)\n",
                 pass ? "PASS/CHECK" : "FAIL", toks, enc.config().projection_dim);
+    return pass;
+}
+
+// Minimal single-tensor F32 GGUF writer for reader-lifetime tests.
+static bool write_minimal_gguf(const std::filesystem::path& path, float value) {
+    std::vector<uint8_t> bytes;
+    auto put_u32 = [&](uint32_t v) {
+        for (int i = 0; i < 4; ++i) bytes.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+    };
+    auto put_u64 = [&](uint64_t v) {
+        for (int i = 0; i < 8; ++i) bytes.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+    };
+    auto put_str = [&](const std::string& s) {
+        put_u64(static_cast<uint64_t>(s.size()));
+        for (char c : s) bytes.push_back(static_cast<uint8_t>(c));
+    };
+
+    bytes.insert(bytes.end(), {'G', 'G', 'U', 'F'});
+    put_u32(3);         // GGUF version
+    put_u64(1);         // tensor count
+    put_u64(0);         // metadata KV count
+    put_str("x");       // tensor name
+    put_u32(1);         // ndim
+    put_u64(1);         // dim[0]
+    put_u32(0);         // gguf type: F32
+    put_u64(0);         // relative offset
+
+    while (bytes.size() % 32 != 0) bytes.push_back(0);
+
+    uint32_t fbits = 0;
+    std::memcpy(&fbits, &value, sizeof(fbits));
+    for (int i = 0; i < 4; ++i) bytes.push_back(static_cast<uint8_t>((fbits >> (8 * i)) & 0xFF));
+
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    if (!f) return false;
+    f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    return static_cast<bool>(f);
+}
+
+// Regression test for the persistent per-thread Windows FILE-handle cache: after switching,
+// reopening, or concurrently using readers, positional reads must return each shard path's own
+// data. Guards the path-keyed handle hardening (5ea0ed998) with pure value assertions, so the
+// same cases also run on POSIX, where pread() covers them natively.
+static bool test_gguf_handle_lifetime() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "strata_nc_gguf_handle_test";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    const fs::path file_a = dir / "a.gguf";
+    const fs::path file_b = dir / "b.gguf";
+
+    bool pass = true;
+    do {
+        if (!write_minimal_gguf(file_a, 1.0f) || !write_minimal_gguf(file_b, 2.0f)) {
+            std::printf("[FAIL] could not create minimal GGUF test files\n");
+            pass = false;
+            break;
+        }
+        auto read_val = [&](NcGgufDir& g, const char* what, float want) -> bool {
+            std::string err;
+            std::vector<float> out;
+            if (!g.read_tensor_f32("x", out, err)) {
+                std::printf("[FAIL] %s read failed: %s\n", what, err.c_str());
+                return false;
+            }
+            if (out.size() != 1 || out[0] != want) {
+                std::printf("[FAIL] %s returned wrong value (expected %.1f)\n", what, want);
+                return false;
+            }
+            return true;
+        };
+
+        // 1) One reader object, switched across GGUFs: the handle cache must not alias the
+        //    previous shard's handle when the path changes, nor a stale handle on reopen.
+        {
+            NcGgufDir gguf;
+            std::string err;
+            if (!gguf.open(file_a.string(), err)) { std::printf("[FAIL] open(a): %s\n", err.c_str()); pass = false; break; }
+            if (!read_val(gguf, "a.gguf", 1.0f)) { pass = false; break; }
+            gguf.close();
+            if (!gguf.open(file_b.string(), err)) { std::printf("[FAIL] open(b): %s\n", err.c_str()); pass = false; break; }
+            if (!read_val(gguf, "b.gguf after switch", 2.0f)) { pass = false; break; }
+            gguf.close();
+            if (!gguf.open(file_a.string(), err)) { std::printf("[FAIL] reopen(a): %s\n", err.c_str()); pass = false; break; }
+            if (!read_val(gguf, "a.gguf after reopen", 1.0f)) { pass = false; break; }
+            gguf.close();
+        }
+
+        // 2) Concurrent readers: distinct paths interleaved, plus two readers sharing one path
+        //    (one shared handle per path, positional reads keep them independent).
+        {
+            NcGgufDir ga, gb, ga2;
+            std::string err;
+            if (!ga.open(file_a.string(), err) || !gb.open(file_b.string(), err) ||
+                !ga2.open(file_a.string(), err)) {
+                std::printf("[FAIL] concurrent open: %s\n", err.c_str());
+                pass = false;
+                break;
+            }
+            if (!read_val(ga, "concurrent a (1st)", 1.0f) ||
+                !read_val(gb, "concurrent b (1st)", 2.0f) ||
+                !read_val(ga2, "concurrent a2 shared path", 1.0f) ||
+                !read_val(gb, "concurrent b (2nd)", 2.0f) ||
+                !read_val(ga, "concurrent a (2nd)", 1.0f)) {
+                pass = false;
+                break;
+            }
+            ga.close();
+            gb.close();
+            ga2.close();
+        }
+    } while (false);
+
+    fs::remove_all(dir, ec);
+    std::printf("[%s] GGUF reader lifetime (switch/reopen/concurrent path keying)\n", pass ? "PASS/CHECK" : "FAIL");
     return pass;
 }
 
@@ -3776,6 +3894,7 @@ int main() {
     ok &= test_gpu_sampling();
     ok &= test_mxfp4_tc_grouped_parity();
     ok &= test_mmproj_gguf();
+    ok &= test_gguf_handle_lifetime();
     ok &= test_dsa_indexer_tc_parity();
     ok &= test_dense_bf16_prefill_cache();
     ok &= test_dsa_kv_quant_parity();
