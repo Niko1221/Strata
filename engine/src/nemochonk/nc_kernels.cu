@@ -5,7 +5,7 @@
 #if !defined(STRATA_USE_HIP)
 #include <mma.h>
 #endif
-
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
