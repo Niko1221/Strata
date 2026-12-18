@@ -806,6 +806,16 @@ inline int run_openai_http_server(NcEngine& eng,
             nc_close_sock(cli);
             continue;
         }
+        if (const JVal* jrf = jreq.get("response_format"); jrf && jrf->type != JVal::Null) {
+            const bool is_text = (jrf->type == JVal::Obj && jrf->get("type") && jrf->get("type")->as_str() == "text");
+            if (!is_text) {
+                send_json_response(cli, 400, "Bad Request",
+                    "{\"error\":{\"message\":\"response_format is not supported by standalone --port; use serve.server for structured outputs\",\"type\":\"invalid_request_error\"}}",
+                    cors_hdrs);
+                nc_close_sock(cli);
+                continue;
+            }
+        }
 
         std::vector<TekkenTokenizer::ChatMessage> msgs;
         std::vector<std::string> image_urls;
