@@ -14236,33 +14236,41 @@ int main(int argc, char** argv) {
     };
     // Room for `cells` cells (rounded up to a step).  `quiesce` must leave nothing running on the device and land
     // the adaptive tier's swaps (a swap in flight could still be writing a slot given up here).
-    auto kvg_ensure = [&](int64_t cells, const std::function<void()>& quiesce) -> bool {
-        // Lazy streamed host K/V (STRATA_KV_HOST_LAZY=1): pin host steps before any device copy touches them.
-        if (strata::core::qsa_kv_host_lazy() &&
-            !strata::core::qsa_kv_host_ensure(std::min<int64_t>(o.max_context, cells)))
-            return false;
-        if (!kvg.on || cells <= kvg.cells) return true;
+    enum class KvGrowResult { ready, reserve_denied, failed };
+    auto kvg_try_ensure = [&](int64_t cells, const std::function<void()>& quiesce) -> KvGrowResult {
+        // A reserve denial must leave both the host and the device pools untouched.
+        auto ensure_host = [&]() {
+            return !strata::core::qsa_kv_host_lazy() ||
+                   strata::core::qsa_kv_host_ensure(std::min<int64_t>(o.max_context, cells));
+        };
+        if (!kvg.on || cells <= kvg.cells)
+            return ensure_host() ? KvGrowResult::ready : KvGrowResult::failed;
         const int64_t target = strata::core::kv_grow_target(cells, kvg.step, o.max_context);
         const int64_t need = strata::core::qsa_kv_elastic_need(target);
-        if (need == 0) { kvg.cells = strata::core::qsa_kv_elastic_cells(); return true; }
-        int64_t gave = 0, moved = 0;
 #if defined(STRATA_USE_HIP) && defined(__linux__) && !defined(STRATA_HIP_GFX906)
-        if (kvg.reserve_mib > 0) {
+        if (need > 0 && kvg.reserve_mib > 0) {
             // At the cache floor the grow falls back to fresh physical chunks. Reject before
             // moving any experts if that fallback would spend the external client's reserve.
             const int64_t extra = need - hip_lendable();
             if (extra > 0) {
                 size_t fb = 0, tb = 0;
                 const uint64_t keep = (uint64_t) (kvg.reserve_mib + hip_margin_mib) << 20;
-                if (cudaMemGetInfo(&fb, &tb) != cudaSuccess || fb < keep ||
+                if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) return KvGrowResult::failed;
+                if (fb < keep ||
                     (fb - keep) / strata::core::vmm_granularity() < (uint64_t) extra) {
                     std::fprintf(stderr, "strata: K/V growth would consume the active HIP reserve\n");
-                    return false;
+                    return KvGrowResult::reserve_denied;
                 }
             }
         }
 #endif
-        if (!kvg_take(need, quiesce, gave, moved)) return false;
+        if (!ensure_host()) return KvGrowResult::failed;
+        if (need == 0) {
+            kvg.cells = strata::core::qsa_kv_elastic_cells();
+            return KvGrowResult::ready;
+        }
+        int64_t gave = 0, moved = 0;
+        if (!kvg_take(need, quiesce, gave, moved)) return KvGrowResult::failed;
         int64_t fresh = 0;
         auto grow_take = [&]() -> strata::core::VmmChunk {
             if (kvg.spare.empty()) { ++fresh; return 0; }   // the cache is at its floor: new memory
@@ -14292,7 +14300,10 @@ int main(int argc, char** argv) {
         if (!ok)
             std::fprintf(stderr, "strata: the K/V could not grow to %lld cells (%s)\n", (long long) target,
                          cudaGetErrorString(cudaGetLastError()));
-        return ok;
+        return ok ? KvGrowResult::ready : KvGrowResult::failed;
+    };
+    auto kvg_ensure = [&](int64_t cells, const std::function<void()>& quiesce) -> bool {
+        return kvg_try_ensure(cells, quiesce) == KvGrowResult::ready;
     };
     // Refill only slots with all of their chunks mapped. Use detached chunks before new VRAM.
     auto kvg_give_back = [&](int64_t fresh, int64_t& got) -> bool {
@@ -24699,8 +24710,17 @@ int main(int argc, char** argv) {
                         if (static_cast<int64_t>(c.ids.size()) > kv_need_cells)
                             kv_need_cells = static_cast<int64_t>(c.ids.size());
                 }
-                // a failed growth may leave the tier half-changed: the engine stops (as for any CUDA failure)
-                if (!kvg_ensure(kv_need_cells + 256, kv_quiesce)) {
+                const auto growth = kvg_try_ensure(kv_need_cells + 256, kv_quiesce);
+                if (growth == KvGrowResult::reserve_denied) {
+                    // Admission only: no K/V mapping, eviction or prompt processing has started.
+                    if (head_restore() != 0) return 1;
+                    std::printf("ERR the K/V cannot grow to this prompt without consuming the active VRAM reserve; "
+                                "reduce the reserve or shorten the prompt\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                // A failed allocation or device operation can leave the tier partially changed.
+                if (growth == KvGrowResult::failed) {
                     std::printf("ERR the K/V cannot grow to this prompt: %s\n",
                                 kvg.on ? "no VRAM is left" : "no pinned RAM is left");
                     std::fflush(stdout);

@@ -139,6 +139,13 @@ class Route(unittest.TestCase):
         with mock.patch.object(self.svc, "free_vram_mib", return_value=None):
             self.assertEqual(self.request("/v1/status")[1]["vram"]["vram_free_mib"], 8468)
 
+    def test_unloaded_shared_hip_has_no_stale_slots(self):
+        self.engine.loaded = False
+        self.engine.info["vram"] = dict(hip_shared=1, reserve_mib=24364, expert_slots=1012, kv_cells=16384)
+        row = self.request("/v1/status")[1]
+        self.assertFalse(row["loaded"])
+        self.assertEqual(row["vram"], {"elastic": False})
+
     def test_resize_and_status(self):
         self.engine.loaded = True
         code, body = self.request("/v1/vram", {"reserve_mib": 4000})
