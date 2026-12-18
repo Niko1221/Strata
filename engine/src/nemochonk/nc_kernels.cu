@@ -2715,6 +2715,103 @@ void nc_argmax_f32(const float* logits, int V, int32_t* d_out_id, float* d_out_v
     k_argmax_f32_p2<<<1, 32, 0, stream>>>(d_out_val + 1, d_out_id + 1, blocks, d_out_id, d_out_val);
 }
 
+__device__ __forceinline__ float nc_splitmix_u01(uint64_t seed, uint32_t idx) {
+    uint64_t z = seed ^ ((uint64_t)idx * 0x9E3779B97F4A7C15ULL + 0xBF58476D1CE4E5B9ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z = z ^ (z >> 31);
+    // Open interval (0, 1) so logf(-logf(u)) is always finite
+    return ((float)((z >> 40) & 0xFFFFFFu) + 0.5f) * (1.0f / 16777216.0f);
+}
+
+__global__ void k_sample_gumbel_f32_p1(const float* __restrict__ logits, int V,
+                                       const float* __restrict__ d_max_val,
+                                       float inv_temp, float min_log_cut_off, uint64_t seed,
+                                       float* __restrict__ blk_val, int32_t* __restrict__ blk_idx) {
+    __shared__ float s_val[8];
+    __shared__ int32_t s_idx[8];
+    const int tid = threadIdx.x;
+    const int gid = blockIdx.x * blockDim.x + tid;
+    const int stride = gridDim.x * blockDim.x;
+    const float max_l = d_max_val[0];
+    const float cut = max_l + min_log_cut_off;
+
+    float bv = -FLT_MAX;
+    int32_t bi = 0;
+    for (int i = gid; i < V; i += stride) {
+        const float l = logits[i];
+        if (l >= cut) {
+            const float u = nc_splitmix_u01(seed, (uint32_t)i);
+            const float g = -logf(-logf(u));
+            const float sc = (l - max_l) * inv_temp + g;
+            if (sc > bv) { bv = sc; bi = i; }
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+        int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    const int lane = tid & 31, wid = tid >> 5;
+    if (lane == 0) { s_val[wid] = bv; s_idx[wid] = bi; }
+    __syncthreads();
+    if (wid == 0) {
+        float wv = (lane < 8) ? s_val[lane] : -FLT_MAX;
+        int32_t wi = (lane < 8) ? s_idx[lane] : 0;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            float ov = __shfl_xor_sync(0xFFFFFFFFu, wv, off);
+            int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, wi, off);
+            if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
+        }
+        if (lane == 0) { blk_val[blockIdx.x] = wv; blk_idx[blockIdx.x] = wi; }
+    }
+}
+
+void nc_sample_gumbel_f32(const float* logits, int V, float temp, float min_p, uint64_t seed,
+                          int32_t* d_out_id, float* d_out_val, cudaStream_t stream) {
+    nc_argmax_f32(logits, V, d_out_id, d_out_val, stream);
+    const float inv_t = 1.0f / fmaxf(temp, 1e-6f);
+    const float min_off = (min_p > 0.0f && min_p < 1.0f) ? (temp * logf(min_p)) : -1e30f;
+    constexpr int blocks = 32;
+    k_sample_gumbel_f32_p1<<<blocks, 256, 0, stream>>>(
+        logits, V, d_out_val, inv_t, min_off, seed, d_out_val + 1, d_out_id + 1);
+    k_argmax_f32_p2<<<1, 32, 0, stream>>>(d_out_val + 1, d_out_id + 1, blocks, d_out_id, d_out_val);
+}
+
+__global__ void k_filter_logits_f32(const float* __restrict__ logits, int V,
+                                    const float* __restrict__ d_max_val, float min_log_cut_off,
+                                    int32_t* __restrict__ d_cand_cnt,
+                                    float* __restrict__ d_cand_val, int32_t* __restrict__ d_cand_id,
+                                    int max_cands) {
+    const int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+    const float cut = d_max_val[0] + min_log_cut_off;
+    for (int i = gid; i < V; i += stride) {
+        const float l = logits[i];
+        if (l >= cut) {
+            const int slot = atomicAdd(d_cand_cnt, 1);
+            if (slot < max_cands) {
+                d_cand_val[slot] = l;
+                d_cand_id[slot] = i;
+            }
+        }
+    }
+}
+
+void nc_filter_logits_f32(const float* logits, int V, float temp, float min_p,
+                          float* d_max_val, int32_t* d_cand_cnt,
+                          float* d_cand_val, int32_t* d_cand_id, int max_cands,
+                          cudaStream_t stream) {
+    nc_argmax_f32(logits, V, d_cand_id + max_cands, d_max_val, stream);
+    cudaMemsetAsync(d_cand_cnt, 0, sizeof(int32_t), stream);
+    const float eff_min_p = (min_p > 0.0f && min_p < 1.0f) ? min_p : 1e-6f;
+    const float min_off = temp * logf(eff_min_p);
+    k_filter_logits_f32<<<32, 256, 0, stream>>>(
+        logits, V, d_max_val, min_off, d_cand_cnt, d_cand_val, d_cand_id, max_cands);
+}
+
 // ---- Asymmetric Peer Experts Direct Hardware Signaling (PTX system-scope release/acquire + bounded timeout) ----
 __device__ __forceinline__ void nc_st_release_sys_u32(uint32_t* ptr, uint32_t val) {
 #if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)

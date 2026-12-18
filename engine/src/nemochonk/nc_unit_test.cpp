@@ -1508,6 +1508,50 @@ static bool test_elastic_vmm() {
     return pass;
 }
 
+static bool test_gpu_sampling() {
+    const int V = 262144;
+    std::vector<float> h_logits(V, -20.0f);
+    h_logits[100] = 10.0f;
+    h_logits[200] = 10.0f;
+    h_logits[300] = 0.0f; // below min_p=0.05 cutoff (exp(-10) << 0.05)
+
+    float* d_logits = nullptr;
+    float* d_max_val = nullptr;
+    int32_t* d_out_id = nullptr;
+    int32_t* d_cand_cnt = nullptr;
+    float* d_cand_val = nullptr;
+    int32_t* d_cand_id = nullptr;
+    cudaMalloc(&d_logits, (size_t)V * sizeof(float));
+    cudaMalloc(&d_max_val, 64 * sizeof(float));
+    cudaMalloc(&d_out_id, 64 * sizeof(int32_t));
+    cudaMalloc(&d_cand_cnt, sizeof(int32_t));
+    cudaMalloc(&d_cand_val, 1024 * sizeof(float));
+    cudaMalloc(&d_cand_id, (1024 + 64) * sizeof(int32_t));
+    cudaMemcpy(d_logits, h_logits.data(), (size_t)V * sizeof(float), cudaMemcpyHostToDevice);
+
+    int c100 = 0, c200 = 0, bad = 0;
+    for (uint64_t s = 1; s <= 100; ++s) {
+        nc_sample_gumbel_f32(d_logits, V, 1.0f, 0.05f, s * 1337ULL, d_out_id, d_max_val, nullptr);
+        int32_t id = -1;
+        cudaMemcpy(&id, d_out_id, sizeof(int32_t), cudaMemcpyDeviceToHost);
+        if (id == 100) c100++;
+        else if (id == 200) c200++;
+        else bad++;
+    }
+
+    nc_filter_logits_f32(d_logits, V, 1.0f, 0.05f, d_max_val, d_cand_cnt, d_cand_val, d_cand_id, 1024, nullptr);
+    int32_t cnt = -1;
+    cudaMemcpy(&cnt, d_cand_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost);
+
+    cudaFree(d_logits); cudaFree(d_max_val); cudaFree(d_out_id);
+    cudaFree(d_cand_cnt); cudaFree(d_cand_val); cudaFree(d_cand_id);
+
+    bool pass = (bad == 0 && c100 > 25 && c200 > 25 && cnt == 2);
+    std::printf("[%s] GPU Sampling (V=%d): c100=%d c200=%d bad=%d filtered_cnt=%d\n",
+                pass ? "PASS/CHECK" : "FAIL", V, c100, c200, bad, cnt);
+    return pass;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -1528,6 +1572,7 @@ int main() {
     ok &= test_router_topk_nonfinite_logits();
     ok &= test_prefix_kv_invalidation();
     ok &= test_elastic_vmm();
+    ok &= test_gpu_sampling();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

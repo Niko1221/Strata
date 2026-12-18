@@ -257,6 +257,11 @@ public:
                         int* out_greedy_id,
                         std::string& err);
 
+    // GPU-side sampling path (eliminates 1 MiB/token D2H logits copy when temp > 0).
+    bool forward_and_sample(const int* token_ids, int T,
+                            float temp, float top_p, float min_p, int top_k,
+                            uint64_t rng_seed, int* out_id, std::string& err);
+
     // Process a batch of pre-projected BF16 embeddings (T * config().dim uint16_t elements, e.g. from
     // an external vision projector) without touching the token embedding table.
     bool forward_embeddings_bf16(const uint16_t* emb_bf16, int T,

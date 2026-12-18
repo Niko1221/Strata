@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <numeric>
+#include <random>
 #include <thread>
 
 namespace strata::nemochonk {
@@ -372,6 +373,9 @@ struct GpuCtx {
     float*         d_logits = nullptr;
     int32_t*       d_argmax_id = nullptr;
     float*         d_argmax_val = nullptr;
+    int32_t*       d_cand_cnt = nullptr;
+    float*         d_cand_val = nullptr;
+    int32_t*       d_cand_id = nullptr;
 
     // Elastic VRAM (--elastic): per-GPU VMM expert pool & DSA KV tracking
     NcVmmRange elastic_exp_vmm;
@@ -3263,6 +3267,9 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!(gl.d_logits       = gl.dev_alloc<float>((size_t)6 * cfg_.vocab_size, err))) return false;
         if (!(gl.d_argmax_id    = gl.dev_alloc<int32_t>(64, err))) return false;
         if (!(gl.d_argmax_val   = gl.dev_alloc<float>(64, err))) return false;
+        if (!(gl.d_cand_cnt     = gl.dev_alloc<int32_t>(1, err))) return false;
+        if (!(gl.d_cand_val     = gl.dev_alloc<float>(1024, err))) return false;
+        if (!(gl.d_cand_id      = gl.dev_alloc<int32_t>(1024 + 64, err))) return false;
 
         if (opts.load_mtp && cfg_.has_mtp && impl_->st.find("mtp_linear.weight")) {
             auto& m = impl_->mtp;
@@ -3724,6 +3731,105 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
                               int* out_greedy_id,
                               std::string& err) {
     return forward_input_impl(token_ids, nullptr, T, need_full_logits, out_last_logits, out_greedy_id, err);
+}
+
+bool NcEngine::forward_and_sample(const int* token_ids, int T,
+                                  float temp, float top_p, float min_p, int top_k,
+                                  uint64_t rng_seed, int* out_id, std::string& err) {
+    if (!out_id) { err = "forward_and_sample: out_id is null"; return false; }
+    if (temp <= 0.0f) {
+        return forward_tokens(token_ids, T, false, nullptr, out_id, err);
+    }
+    if (!forward_tokens(token_ids, T, true, nullptr, nullptr, err)) return false;
+
+    auto& gl = impl_->gpus.back();
+    NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
+    const int V = cfg_.vocab_size;
+
+    if (top_p >= 1.0f && top_k <= 0) {
+        nc_sample_gumbel_f32(gl.d_logits, V, temp, min_p, rng_seed,
+                             gl.d_argmax_id, gl.d_argmax_val, gl.stream);
+        int32_t pred = 0;
+        NC_CUDA_CHECK(cudaMemcpyAsync(&pred, gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
+        NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+        *out_id = pred;
+        return true;
+    }
+
+    constexpr int MAX_CAND = 1024;
+    nc_filter_logits_f32(gl.d_logits, V, temp, min_p, gl.d_argmax_val,
+                         gl.d_cand_cnt, gl.d_cand_val, gl.d_cand_id, MAX_CAND, gl.stream);
+    int32_t cnt = 0;
+    NC_CUDA_CHECK(cudaMemcpyAsync(&cnt, gl.d_cand_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
+    NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+
+    std::vector<std::pair<float, int>> cands;
+    if (cnt > 0 && cnt <= MAX_CAND) {
+        std::vector<float> vals((size_t)cnt);
+        std::vector<int32_t> ids((size_t)cnt);
+        NC_CUDA_CHECK(cudaMemcpyAsync(vals.data(), gl.d_cand_val, (size_t)cnt * sizeof(float), cudaMemcpyDeviceToHost, gl.stream));
+        NC_CUDA_CHECK(cudaMemcpyAsync(ids.data(), gl.d_cand_id, (size_t)cnt * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
+        NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+        cands.reserve((size_t)cnt);
+        for (int i = 0; i < cnt; ++i) cands.push_back({vals[(size_t)i], ids[(size_t)i]});
+    } else {
+        std::vector<float> logits((size_t)V);
+        NC_CUDA_CHECK(cudaMemcpyAsync(logits.data(), gl.d_logits, (size_t)V * sizeof(float), cudaMemcpyDeviceToHost, gl.stream));
+        NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+        float max_l = logits[0];
+        for (int i = 1; i < V; ++i) if (logits[(size_t)i] > max_l) max_l = logits[(size_t)i];
+        float cut = (min_p > 0.0f && min_p < 1.0f) ? (max_l + temp * std::log(min_p)) : -1e30f;
+        cands.reserve(4096);
+        for (int i = 0; i < V; ++i) {
+            if (logits[(size_t)i] >= cut) cands.push_back({logits[(size_t)i], i});
+        }
+    }
+
+    std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    if (top_k > 0 && (int)cands.size() > top_k) cands.resize((size_t)top_k);
+
+    const float max_l = cands.empty() ? 0.0f : cands[0].first;
+    const float inv_t = 1.0f / temp;
+    std::vector<double> probs(cands.size());
+    double sum_p = 0.0;
+    for (size_t i = 0; i < cands.size(); ++i) {
+        double p = std::exp((double)(cands[i].first - max_l) * (double)inv_t);
+        probs[i] = p;
+        sum_p += p;
+    }
+    if (sum_p <= 0.0 || cands.empty()) { *out_id = cands.empty() ? 0 : cands[0].second; return true; }
+    for (double& p : probs) p /= sum_p;
+
+    if (min_p > 0.0f && min_p < 1.0f) {
+        double thr = (double)min_p * probs[0];
+        size_t keep = 1;
+        while (keep < probs.size() && probs[keep] >= thr) ++keep;
+        probs.resize(keep);
+        cands.resize(keep);
+    }
+    if (top_p > 0.0f && top_p < 1.0f) {
+        double cum = 0.0;
+        size_t keep = 0;
+        for (size_t i = 0; i < probs.size(); ++i) {
+            cum += probs[i];
+            keep = i + 1;
+            if (cum >= (double)top_p) break;
+        }
+        probs.resize(keep);
+        cands.resize(keep);
+    }
+
+    double tot = 0.0;
+    for (double p : probs) tot += p;
+    std::mt19937_64 rgen(rng_seed);
+    std::uniform_real_distribution<double> u01(0.0, tot);
+    double r = u01(rgen), acc = 0.0;
+    for (size_t i = 0; i < probs.size(); ++i) {
+        acc += probs[i];
+        if (r <= acc) { *out_id = cands[i].second; return true; }
+    }
+    *out_id = cands.back().second;
+    return true;
 }
 
 bool NcEngine::forward_embeddings_bf16(const uint16_t* emb_bf16, int T,

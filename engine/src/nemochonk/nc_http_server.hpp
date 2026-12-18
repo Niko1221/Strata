@@ -838,6 +838,7 @@ inline int run_openai_http_server(NcEngine& eng,
         }
         const int delta_n = (int)prompt_ids.size() - cache_n;
         eng.reset_stats();
+        std::mt19937_64 rng(seed);
         std::vector<float> logits;
         int next_id = 0;
         auto t_pp0 = std::chrono::steady_clock::now();
@@ -860,15 +861,15 @@ inline int run_openai_http_server(NcEngine& eng,
                 continue;
             }
             eng.save_prefix_checkpoint();
-            if (!eng.forward_tokens(prompt_ids.data() + split_pos, (int)prompt_ids.size() - split_pos,
-                                    temp > 0.0f, temp > 0.0f ? &logits : nullptr, &next_id, err)) {
+            if (!eng.forward_and_sample(prompt_ids.data() + split_pos, (int)prompt_ids.size() - split_pos,
+                                        temp, top_p, min_p, top_k, rng(), &next_id, err)) {
                 send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
                 nc_close_sock(cli);
                 continue;
             }
         } else {
-            if (!eng.forward_tokens(prompt_ids.data() + cache_n, delta_n, temp > 0.0f,
-                                    temp > 0.0f ? &logits : nullptr, &next_id, err)) {
+            if (!eng.forward_and_sample(prompt_ids.data() + cache_n, delta_n,
+                                        temp, top_p, min_p, top_k, rng(), &next_id, err)) {
                 send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
                 nc_close_sock(cli);
                 continue;
@@ -877,8 +878,6 @@ inline int run_openai_http_server(NcEngine& eng,
         auto t_pp1 = std::chrono::steady_clock::now();
         double pp_ms = std::chrono::duration<double, std::milli>(t_pp1 - t_pp0).count();
         if ((int)prompt_ids.size() >= 16) eng.save_prefix_checkpoint();
-        std::mt19937_64 rng(seed);
-        if (temp > 0.0f) next_id = sample_fn(logits, temp, top_p, min_p, top_k, rng);
 
         bool client_alive = true;
         if (stream) {
@@ -1094,12 +1093,10 @@ inline int run_openai_http_server(NcEngine& eng,
                 if (!keep_going || !client_alive || gen_cnt >= max_tokens) break;
                 next_id = step_toks.back();
             } else {
-                if (!eng.forward_tokens(&next_id, 1, temp > 0.0f,
-                                        temp > 0.0f ? &logits : nullptr, &next_id, err)) {
+                if (!eng.forward_and_sample(&next_id, 1, temp, top_p, min_p, top_k, rng(), &next_id, err)) {
                     std::fprintf(stderr, "[nc-http] decode error: %s\n", err.c_str());
                     break;
                 }
-                if (temp > 0.0f) next_id = sample_fn(logits, temp, top_p, min_p, top_k, rng);
             }
         }
         if (client_alive && !hit_stop_seq) {
