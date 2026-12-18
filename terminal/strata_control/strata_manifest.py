@@ -24,7 +24,7 @@ INKLING = "inkling-2-mini"
 HY4 = "hy4-flash"
 LING32 = "ling-3.2-air"
 QWEN4 = "qwen4-35b-a3b"
-NEMOCHONK = "nemochonk-nano-95b-a7b"
+NEMOCHONK = "nemochonk"
 _INKLING_WORDS = re.compile(r"inkling")
 _HY4_WORDS = re.compile(r"hy[-_ ]?4|hy4|hunyuan")
 #: Ling-3.2-Air: the manifest says bailing_moe_v3 / bailing_moe_v3_vl / bailing_hybrid (strata_family, model_type), the file name Ling-3.2-Air-...; checked BEFORE the size guess, since its 86.8 GB would read as HY-4 Flash

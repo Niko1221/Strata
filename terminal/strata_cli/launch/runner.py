@@ -265,14 +265,14 @@ def desc_matches(desc: dict, s: S.LaunchSettings, *, arch: str | None = None) ->
     (The graphics cards are not part of it: they go into each launch's own config, see apply_cards.)"""
     if s.context and desc.get("context") != s.context:
         return False
-    if s.family in ("ling-3.2-air", "nemochonk-nano-95b-a7b", "qwen4-35b-a3b") and s.mtp in ("on", "off") and desc.get("mtp") not in (None, s.mtp):
+    if s.family in ("ling-3.2-air", "nemochonk", "qwen4-35b-a3b") and s.mtp in ("on", "off") and desc.get("mtp") not in (None, s.mtp):
         return False                                         # the installed config has (or lacks) the MTP sidecar the other way round: setup runs again
     q36 = arch == "qwen35moe" or s.family in ("qwen36", "ornith")
     q36_kv = own_path_fit.kv_format(s.kv) if q36 else None
     if q36_kv is not None:
         if own_path_fit.kv_format(desc.get("kv")) != q36_kv:
             return False
-    elif s.family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk-nano-95b-a7b", "qwen4-35b-a3b"):
+    elif s.family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b"):
         want_kv = s.kv or ("int8" if (s.context or 32768) > 8192 else "fp16")
         if desc.get("kv") not in (None, want_kv) and (s.context or 32768) > 8192:
             return False
@@ -282,7 +282,7 @@ def desc_matches(desc: dict, s: S.LaunchSettings, *, arch: str | None = None) ->
     want_off = s.vision in ("off", "no")
     if want_off != (images == "off"):
         return False
-    if s.family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk-nano-95b-a7b", "qwen4-35b-a3b") and s.vision in ("gpu", "cpu") and images != s.vision:
+    if s.family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b") and s.vision in ("gpu", "cpu") and images != s.vision:
         return False
     return True
 
@@ -380,7 +380,7 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
         else:
             args.extend([flag, value])
 
-    if s.family in ("nemochonk-nano-95b-a7b",) or str(cfg.get("arch") or "").lower() == "nemochonk":     # NemoChonk-Nano-95B-A7B: --max-context, --kv fp8|k8v4|bf16, --tier, --max-running, the DMTP5 shard (--dmtp5 FILE) and the Vision shard (a config key)
+    if s.family in ("nemochonk",) or str(cfg.get("arch") or "").lower() == "nemochonk":     # NemoChonk-Nano-95B-A7B: --max-context, --kv fp8|k8v4|bf16, --tier, --max-running, the DMTP5 shard (--dmtp5 FILE) and the Vision shard (a config key)
         return apply_nemochonk_choices(cfg, args, s)
     if s.family in ("ling-3.2-air", "qwen4-35b-a3b") or str(cfg.get("arch") or "").lower() in ("ling32", "qwen4exp_q4_lite"):     # Ling-3.2-Air and Qwen4-35B-A3B: `--ctx`, and the Vision shard (`--vision FILE`, the encoder's `--vision-device`)
         if str(cfg.get("arch") or "").lower() == "qwen4exp_q4_lite" or s.family == "qwen4-35b-a3b":        # Qwen4: the .strata builds take --max-ctx and no --kv, the GGUF build --max-context and --kv (qwen4_family.KV_CHOICES)
@@ -922,7 +922,7 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
     is_ling32 = (cfg.get("arch") == "ling32" or cfg.get("exe") == "component:strata-ling32"
                  or exe_low.startswith("strata-ling32") or s.family == "ling-3.2-air")
     is_qwen4 = (cfg.get("arch") == "qwen4exp_q4_lite" or str(cfg.get("exe") or "").split("/")[0] == "component:strata-q4-lite" or s.family == "qwen4-35b-a3b")
-    is_nemochonk = (cfg.get("arch") == "nemochonk" or cfg.get("exe") == "component:strata-nemochonk" or exe_low.startswith("strata-nemochonk") or s.family == "nemochonk-nano-95b-a7b")
+    is_nemochonk = (cfg.get("arch") == "nemochonk" or cfg.get("exe") == "component:strata-nemochonk" or exe_low.startswith("strata-nemochonk") or s.family == "nemochonk")
     is_native_strata = is_inkling or is_hy4 or is_ling32 or is_qwen4 or is_nemochonk
     drafting_off = _drafting.normalize(chosen if chosen is not None else cfg.get("drafting")) == "off"
     if is_inkling and isinstance(cfg.get("args"), list):
@@ -2469,7 +2469,7 @@ class Runner:
         data_dir = Path(s.data_dir) if s.data_dir else cat.data_dir()
         if s.model_path:
             model_dir = Path(s.model_path)
-        elif s.family in ("inkling-2-mini", "hy4-flash", "ling-3.2-air", "nemochonk-nano-95b-a7b", "qwen4-35b-a3b"):
+        elif s.family in ("inkling-2-mini", "hy4-flash", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b"):
             model_dir = data_dir / "models" / s.family
         else:
             model_dir = data_dir / "models" / (fam.get("tag", "") + s.model)
@@ -2485,14 +2485,14 @@ class Runner:
                             model_dir = prev_dir
                 except Exception:                            # noqa: BLE001
                     pass
-        if model_dir.is_file() and s.family not in ("inkling-2-mini", "hy4-flash", "ling-3.2-air", "nemochonk-nano-95b-a7b", "qwen4-35b-a3b"):
+        if model_dir.is_file() and s.family not in ("inkling-2-mini", "hy4-flash", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b"):
             model_dir = model_dir.parent
         try:
             backend = engine_component.detect_backend()[0]
         except Exception:                                    # noqa: BLE001
             backend = None
         pack_dir = data_dir / "packs" / tag.lower()
-        if s.family not in ("inkling-2-mini", "hy4-flash", "ling-3.2-air", "nemochonk-nano-95b-a7b", "qwen4-35b-a3b"):
+        if s.family not in ("inkling-2-mini", "hy4-flash", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b"):
             files = adopt.model_files(model_dir, s.family or "", fam) if fam.get("feed") else adopt.find_shards(model_dir)   # a feed model can be one GGUF
             if backend == "sycl" and files and not (pack_dir / "experts.bin").exists() and not (
                     (pack_dir / "index.txt").exists() and (pack_dir / "tokenizer" / "vocab.json").exists()):

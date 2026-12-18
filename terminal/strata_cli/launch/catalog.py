@@ -588,7 +588,7 @@ class Catalog:
         if family == "ling-3.2-air":
             from strata_control import ling32_family
             return list(ling32_family.CONTEXTS)
-        if family == "nemochonk-nano-95b-a7b":
+        if family == "nemochonk":
             from strata_control import nemochonk_family
             return list(nemochonk_family.CONTEXTS)
         if family == "qwen4-35b-a3b":
@@ -700,7 +700,7 @@ class Catalog:
                         from strata_control import ling32_family
                         got = sum(f.stat().st_size for f in folder.glob("*.strata")
                                   if f.name in ling32_family.FILES) / 1e9
-                    elif r.family == "nemochonk-nano-95b-a7b":
+                    elif r.family == "nemochonk":
                         from strata_control import nemochonk_family
                         got = sum(f.stat().st_size for f in folder.glob("*.strata")
                                   if f.name in nemochonk_family.FILES) / 1e9
@@ -820,7 +820,7 @@ class Catalog:
         if family == "ling-3.2-air":
             from strata_control import ling32_fit
             return tokens * ling32_fit.LATENT_BYTES_PER_TOKEN / 1e9          # the 7 MLA layers' float32 latent cache; the 35 KDA layers keep a fixed state
-        if family == "nemochonk-nano-95b-a7b":
+        if family == "nemochonk":
             from strata_control import nemochonk_fit
             return nemochonk_fit.kv_gib(tokens, kv if kv in ("fp8", "k8v4", "bf16") else "fp8") * 1.073741824      # the 8 DSA layers' K/V by format; the 32 GDP layers keep a fixed state
         if family == "qwen4-35b-a3b":
@@ -835,7 +835,7 @@ class Catalog:
         the one rule of the app, the Terminal and setup). A Mac keeps its unified-memory rule."""
         from strata_control import default_context
         hw = hw or self.hardware()
-        if hw.get("mac") and hw.get("ram_gb") and family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk-nano-95b-a7b", "qwen4-35b-a3b"):
+        if hw.get("mac") and hw.get("ram_gb") and family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b"):
             mac = self.strata.mac()                           # a Mac: the context by unified memory (strata_control/mac_fit.py)
             if mac is not None:
                 return int(mac.recommend_context(float(hw["ram_gb"])))
@@ -891,7 +891,7 @@ class Catalog:
     def reader_state(self, family: str | None = None) -> str:
         """"present" when the installed engine carries the picture reader (strata-vision; built into strata-hy4 for Hy4-Flash), "missing" when an engine is installed without it,
         "unknown" before any engine is installed (the first launch fetches one that has it)."""
-        if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk-nano-95b-a7b", "qwen4-35b-a3b"):
+        if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b"):
             return "present"
         try:
             rep = self.engine_report()
@@ -908,7 +908,7 @@ class Catalog:
         """The picture setting nobody chose: off for a model that cannot read pictures or an engine without the reader; else on, with the
         reader the one rule of strata_control/vision_reader.py gives: the CPU reader under 24 GB of graphics memory, the GPU reader from 24 GB,
         on every make of card (owner decision 2026-10-18); on a Mac the Metal reader (unified memory). Without a usable graphics card there is nothing to read on: the CPU reader."""
-        if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk-nano-95b-a7b", "qwen4-35b-a3b"):
+        if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b"):
             return "on" if images else "off"
         from strata_control import vision_reader as VR
         if not images or self.reader_state() == "missing" or self.pictures_not_on_card():
@@ -923,7 +923,7 @@ class Catalog:
         """T14: an Intel Arc card on Linux whose engine does not carry the picture reader (the engine route that builds the model's pack from the files itself
         fetches none) starts the engine text-only, so offering "Yes" would say "Pictures on" and then answer "I don't see a picture" (USERTEST-LIN, A750).
         An engine that carries the reader (reader_state "present", the B-series decision of 2026-10-22; or strata-hy4's native SYCL vision) keeps pictures on."""
-        if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk-nano-95b-a7b", "qwen4-35b-a3b") or not sys.platform.startswith("linux"):
+        if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b") or not sys.platform.startswith("linux"):
             return False
         try:
             return self.engine_backend() == "sycl" and self.reader_state() != "present"

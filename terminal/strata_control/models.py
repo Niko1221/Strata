@@ -463,7 +463,7 @@ def _strata_build_for(family: str, total_bytes: int, name: str) -> str:
     """The closest published build of a .strata file of this family: by a size word in its name (sq-64 ...), else by size."""
     if family == "ling-3.2-air":
         return "SQ-96"                                   # the one build
-    if family == "nemochonk-nano-95b-a7b":
+    if family == "nemochonk":
         from strata_control import nemochonk_family
         return nemochonk_family.build_of_file(name) or min(nemochonk_family.BUILDS, key=lambda b: abs(nemochonk_family.FILES[nemochonk_family.MODEL_FILES[b]][0] - total_bytes))
     if family == "qwen4-35b-a3b":
@@ -484,7 +484,7 @@ def _official_strata(family: str, name: str, total_bytes: int) -> bool:
     if family == "ling-3.2-air":
         from strata_control import ling32_family
         return ling32_family.size_of(name) == total_bytes
-    if family == "nemochonk-nano-95b-a7b":
+    if family == "nemochonk":
         from strata_control import nemochonk_family
         return nemochonk_family.size_of(name) == total_bytes
     if family == "qwen4-35b-a3b":
@@ -574,8 +574,8 @@ def _plan_import_strata(path: Path, is_dir: bool) -> dict:
     arch = None
     if family and not issues:
         build = _strata_build_for(family, total_bytes, shards[0].name)
-        arch = {"inkling-2-mini": "inkling2_loop", "ling-3.2-air": "ling32", "qwen4-35b-a3b": "qwen4exp_q4_lite", "nemochonk-nano-95b-a7b": "nemochonk"}.get(family, "hy4flash")
-        basis = {"inkling-2-mini": "inkling2_strata", "ling-3.2-air": "ling32_strata", "qwen4-35b-a3b": "qwen4_strata", "nemochonk-nano-95b-a7b": "nemochonk_strata"}.get(family, "hy4_strata")
+        arch = {"inkling-2-mini": "inkling2_loop", "ling-3.2-air": "ling32", "qwen4-35b-a3b": "qwen4exp_q4_lite", "nemochonk": "nemochonk"}.get(family, "hy4flash")
+        basis = {"inkling-2-mini": "inkling2_strata", "ling-3.2-air": "ling32_strata", "qwen4-35b-a3b": "qwen4_strata", "nemochonk": "nemochonk_strata"}.get(family, "hy4_strata")
         candidate = {"family": family, "model": build, "basis": basis, "expected_expert_types": [], "expected_tensor_count": None,
                      "setup_args_hint": ["--family", family, "--model", build, "--gguf-dir", str(shards[0])]}
         _custom_candidate_info(candidate, official=_official_strata(family, shards[0].name, total_bytes),
