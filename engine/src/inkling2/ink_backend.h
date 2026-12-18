@@ -319,6 +319,17 @@ public:
         (void)slot; (void)ids; (void)count; (void)err;
         return false;
     }
+
+    // 5. Opt-in SinkLoop shallow-prefill Pass-2 reuse (STRATA_INK_SINKLOOP, default off).
+    virtual bool supports_sinkloop() const noexcept { return false; }
+    // Maximum contiguous prefill chunk executed without backend sub-splitting (0 = unspecified).
+    virtual int sinkloop_max_chunk() const noexcept { return effective_chunk(); }
+    // Actual SinkLoop outcome of the most recent forward_batch/forward_batch_cand call (for exact provenance).
+    virtual void last_sinkloop_step_stats(int& slot, int& cal_tokens, int& skip_tokens) const noexcept {
+        slot = -1;
+        cal_tokens = 0;
+        skip_tokens = 0;
+    }
 };
 
 // Factory functions (CPU always built; GPU backends plug in via CMake compile definitions!)

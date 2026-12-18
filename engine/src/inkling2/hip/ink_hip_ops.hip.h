@@ -7,6 +7,7 @@
 
 #include "ink_hip_codecs.hip.h"
 #include "../cuda/ink_tail_skip.cuh"
+#include "../ink_sinkloop.h"
 
 namespace strata::inkling2::hip {
 
@@ -4251,6 +4252,406 @@ __global__ void __launch_bounds__(256) k_dbg_hash_rows(const float* __restrict__
         __syncthreads();
     }
     if (threadIdx.x == 0) out[static_cast<size_t>(blockIdx.x) * nslots + slot] = sh[0];
+}
+
+// =================================================================================================
+// Opt-in SinkLoop (arXiv:2612.26528): Welford Per-Head Pass-1 -> Pass-2 KV Calibration & Alignment
+// =================================================================================================
+// Grid: (n_kv = 8,), Block: 128 (4 Wave32 warps, 1 dim per thread; requires warpSize == 32)
+// Uses Welford's online variance/covariance + valid_n tracking (no catastrophic cancellation, no
+// per-thread early return before __syncthreads).
+template <bool FP8_KV>
+__global__ void __launch_bounds__(128) k_sinkloop_calibrate_hip(
+    const int32_t* __restrict__ pt1, int mpp1,
+    const void* __restrict__ k1_pool, const void* __restrict__ v1_pool,
+    const float* __restrict__ k1_scales, const float* __restrict__ v1_scales,
+    const int32_t* __restrict__ pt2, int mpp2,
+    const void* __restrict__ k2_pool, const void* __restrict__ v2_pool,
+    const float* __restrict__ k2_scales, const float* __restrict__ v2_scales,
+    int slot, int p_start, int n_cal, int n_kv, int head_dim, int swa_ring,
+    float drift_thr, int copy_only,
+    strata::ink::SinkLoopHeadParams* __restrict__ out_params) {
+    const int h = blockIdx.x;
+    const int d = threadIdx.x;
+    if (h >= n_kv) return;
+    const bool active_d = (d < head_dim);
+    const int elems = n_kv * head_dim;
+    const int hd_off = h * head_dim + d;
+
+    if (copy_only) {
+        if (d == 0) {
+            out_params[h].alpha = 1.0f;
+            out_params[h].drift_k = 0.0f;
+            out_params[h].drift_v = 0.0f;
+            out_params[h].flags = strata::ink::kSinkLoopFlagKIdentity |
+                                  strata::ink::kSinkLoopFlagVIdentity |
+                                  strata::ink::kSinkLoopFlagCalibrated;
+        }
+        if (active_d) {
+            out_params[h].b[d] = 0.0f;
+            out_params[h].d[d] = 0.0f;
+        }
+        return;
+    }
+
+    float mk1 = 0.0f, mk2 = 0.0f, m2k1 = 0.0f, m2k2 = 0.0f, covk = 0.0f;
+    float mv1 = 0.0f, mv2 = 0.0f;
+    float sdiff_k = 0.0f, sk1_sq = 0.0f;
+    float sdiff_v = 0.0f, sv1_sq = 0.0f;
+    int valid_n = 0;
+
+    for (int i = 0; i < n_cal; ++i) {
+        const int p = p_start + i;
+        const int pi = (swa_ring > 0) ? (p % swa_ring) : p;
+        const int lp = pi >> 6;
+        const int po = pi & 63;
+        if (lp < 0 || lp >= mpp1 || lp >= mpp2) continue;
+        const int ph1 = pt1[slot * mpp1 + lp];
+        const int ph2 = pt2[slot * mpp2 + lp];
+        if (ph1 < 0 || ph2 < 0) continue;
+        ++valid_n;
+        if (!active_d) continue;
+        const size_t t1 = static_cast<size_t>(ph1) * 64 + po;
+        const size_t t2 = static_cast<size_t>(ph2) * 64 + po;
+        const size_t e1 = t1 * elems + hd_off;
+        const size_t e2 = t2 * elems + hd_off;
+        float k1, v1, k2, v2;
+        if constexpr (FP8_KV) {
+            const float ks1 = k1_scales ? k1_scales[t1] : 1.0f;
+            const float vs1 = v1_scales ? v1_scales[t1] : 1.0f;
+            const float ks2 = k2_scales ? k2_scales[t2] : 1.0f;
+            const float vs2 = v2_scales ? v2_scales[t2] : 1.0f;
+            k1 = e4m3fn_to_f32(static_cast<const uint8_t*>(k1_pool)[e1]) * ks1;
+            v1 = e4m3fn_to_f32(static_cast<const uint8_t*>(v1_pool)[e1]) * vs1;
+            k2 = e4m3fn_to_f32(static_cast<const uint8_t*>(k2_pool)[e2]) * ks2;
+            v2 = e4m3fn_to_f32(static_cast<const uint8_t*>(v2_pool)[e2]) * vs2;
+        } else {
+            k1 = static_cast<float>(static_cast<const half_t*>(k1_pool)[e1]);
+            v1 = static_cast<float>(static_cast<const half_t*>(v1_pool)[e1]);
+            k2 = static_cast<float>(static_cast<const half_t*>(k2_pool)[e2]);
+            v2 = static_cast<float>(static_cast<const half_t*>(v2_pool)[e2]);
+        }
+        const float inv_n = 1.0f / static_cast<float>(valid_n);
+        const float dx1 = k1 - mk1;
+        const float dx2 = k2 - mk2;
+        mk1 += dx1 * inv_n;
+        mk2 += dx2 * inv_n;
+        m2k1 += dx1 * (k1 - mk1);
+        m2k2 += dx2 * (k2 - mk2);
+        covk += dx1 * (k2 - mk2);
+
+        mv1 += (v1 - mv1) * inv_n;
+        mv2 += (v2 - mv2) * inv_n;
+
+        const float dk = k2 - k1;
+        const float dv = v2 - v1;
+        sdiff_k += dk * dk;
+        sk1_sq  += k1 * k1;
+        sdiff_v += dv * dv;
+        sv1_sq  += v1 * v1;
+    }
+
+    const int wave = d >> 5;
+    const int lane = d & 31;
+    __shared__ float s_red[7][4];
+    float vals[7] = {
+        active_d ? m2k1 : 0.0f,
+        active_d ? m2k2 : 0.0f,
+        active_d ? covk : 0.0f,
+        active_d ? sdiff_k : 0.0f,
+        active_d ? sk1_sq : 0.0f,
+        active_d ? sdiff_v : 0.0f,
+        active_d ? sv1_sq : 0.0f,
+    };
+#pragma unroll
+    for (int r = 0; r < 7; ++r) {
+        const float ws = wave32_sum(vals[r]);
+        if (lane == 0) s_red[r][wave] = ws;
+    }
+    __syncthreads();
+
+    float tot[7];
+#pragma unroll
+    for (int r = 0; r < 7; ++r) {
+        tot[r] = s_red[r][0] + s_red[r][1] + s_red[r][2] + s_red[r][3];
+    }
+
+    const float drift_k = (valid_n >= 16) ? sqrtf(tot[3] / (tot[4] + 1e-8f)) : 0.0f;
+    const float drift_v = (valid_n >= 16) ? sqrtf(tot[5] / (tot[6] + 1e-8f)) : 0.0f;
+    const float shrink = (valid_n > 0) ? (static_cast<float>(valid_n) / static_cast<float>(valid_n + 16)) : 0.0f;
+
+    float alpha = 1.0f, bd = 0.0f, dd = 0.0f;
+    uint32_t flags = strata::ink::kSinkLoopFlagCalibrated;
+    if (valid_n >= 16 && isfinite(drift_k) && drift_k > drift_thr) {
+        if (tot[2] > 0.0f && tot[0] > 1e-8f) {
+            const float ra = sqrtf(tot[1] / (tot[0] + 1e-8f));
+            if (isfinite(ra)) alpha = fminf(1.35f, fmaxf(0.75f, ra));
+        }
+        bd = shrink * (mk2 - alpha * mk1);
+        if (!isfinite(bd)) bd = 0.0f;
+    } else {
+        flags |= strata::ink::kSinkLoopFlagKIdentity;
+    }
+
+    // Stored V is unit-RMS (post-RMSNorm): apply spherical tangent shift (beta=1) + RMSNorm.
+    if (valid_n >= 16 && isfinite(drift_v) && drift_v > drift_thr) {
+        dd = shrink * (mv2 - mv1);
+        if (!isfinite(dd)) dd = 0.0f;
+    } else {
+        flags |= strata::ink::kSinkLoopFlagVIdentity;
+    }
+
+    if (d == 0) {
+        out_params[h].alpha   = alpha;
+        out_params[h].drift_k = isfinite(drift_k) ? drift_k : 0.0f;
+        out_params[h].drift_v = isfinite(drift_v) ? drift_v : 0.0f;
+        out_params[h].flags   = flags;
+    }
+    if (active_d) {
+        out_params[h].b[d] = bd;
+        out_params[h].d[d] = dd;
+    }
+}
+
+// Project Pass 1 KV -> Pass 2 KV with zero double-quantization fast path for copy-compatible heads.
+// Grid: (M_eff,), Block: 256 (8 Wave32 warps = 8 KV heads, 4 dims per lane = 128 dims/head).
+template <bool FP8_KV>
+__global__ void __launch_bounds__(256) k_sinkloop_align_kv_hip(
+    const int32_t* __restrict__ pt1, int mpp1,
+    const void* __restrict__ k1_pool, const void* __restrict__ v1_pool,
+    const float* __restrict__ k1_scales, const float* __restrict__ v1_scales,
+    const int32_t* __restrict__ pt2, int mpp2,
+    void* __restrict__ k2_pool, void* __restrict__ v2_pool,
+    float* __restrict__ k2_scales, float* __restrict__ v2_scales,
+    const strata::ink::SinkLoopHeadParams* __restrict__ params,
+    int slot, int p0, int M, int n_kv, int head_dim, int swa_ring, float qk_clip, float rms_eps) {
+    const int m = blockIdx.x;
+    if (m >= M || n_kv != 8 || head_dim != 128) return;
+    const int tid = threadIdx.x;
+    const int h = tid >> 5;
+    const int lane = tid & 31;
+    const int p = p0 + m;
+    const int pi = (swa_ring > 0) ? (p % swa_ring) : p;
+    const int lp = pi >> 6;
+    const int po = pi & 63;
+    if (lp < 0 || lp >= mpp1 || lp >= mpp2) return;
+    const int ph1 = pt1[slot * mpp1 + lp];
+    const int ph2 = pt2[slot * mpp2 + lp];
+    if (ph1 < 0 || ph2 < 0) return;
+
+    const size_t elems = static_cast<size_t>(n_kv) * static_cast<size_t>(head_dim);
+    const size_t t1 = static_cast<size_t>(ph1) * 64 + po;
+    const size_t t2 = static_cast<size_t>(ph2) * 64 + po;
+    const size_t b1 = t1 * elems + static_cast<size_t>(h) * static_cast<size_t>(head_dim);
+    const size_t b2 = t2 * elems + static_cast<size_t>(h) * static_cast<size_t>(head_dim);
+
+    const strata::ink::SinkLoopHeadParams& hp = params[h];
+    const bool k_id = (hp.flags & strata::ink::kSinkLoopFlagKIdentity) != 0;
+    const bool v_id = (hp.flags & strata::ink::kSinkLoopFlagVIdentity) != 0;
+
+    if constexpr (!FP8_KV) {
+        // FP16: per-head raw copy whenever identity -> bit-exact, zero extra rounding.
+        const half_t* ks = static_cast<const half_t*>(k1_pool) + b1;
+        const half_t* vs = static_cast<const half_t*>(v1_pool) + b1;
+        half_t* kd = static_cast<half_t*>(k2_pool) + b2;
+        half_t* vd = static_cast<half_t*>(v2_pool) + b2;
+        if (k_id) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int d = lane + j * 32;
+                kd[d] = ks[d];
+            }
+        } else {
+            float k2[4];
+            float ssk = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int d = lane + j * 32;
+                const float kv = fmaf(hp.alpha, static_cast<float>(ks[d]), hp.b[d]);
+                k2[j] = kv;
+                ssk = fmaf(kv, kv, ssk);
+            }
+            ssk = wave32_sum(ssk);
+            const float k_mul = fminf(1.0f, qk_clip / (sqrtf(ssk) + 1e-6f));
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int d = lane + j * 32;
+                const float val = fminf(fmaxf(k2[j] * k_mul, -65504.0f), 65504.0f);
+                kd[d] = static_cast<half_t>(val);
+            }
+        }
+        if (v_id) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int d = lane + j * 32;
+                vd[d] = vs[d];
+            }
+        } else {
+            float v2[4];
+            float ssv = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int d = lane + j * 32;
+                const float vv = static_cast<float>(vs[d]) + hp.d[d];
+                v2[j] = vv;
+                ssv = fmaf(vv, vv, ssv);
+            }
+            ssv = wave32_sum(ssv);
+            const float v_mul = rsqrtf(ssv * (1.0f / static_cast<float>(head_dim)) + rms_eps);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int d = lane + j * 32;
+                const float val = fminf(fmaxf(v2[j] * v_mul, -65504.0f), 65504.0f);
+                vd[d] = static_cast<half_t>(val);
+            }
+        }
+        return;
+    }
+
+    // FP8_KV: HIP shares one per-token scale across all 8 heads. Check if all heads are identity for K or V
+    // to take a bit-exact raw byte+scale copy with zero double-quantization.
+    __shared__ uint32_t s_all_flags;
+    if (tid == 0) {
+        uint32_t m_all = strata::ink::kSinkLoopFlagKIdentity | strata::ink::kSinkLoopFlagVIdentity;
+        for (int w = 0; w < n_kv; ++w) m_all &= params[w].flags;
+        s_all_flags = m_all;
+    }
+    __syncthreads();
+    const bool all_k_id = (s_all_flags & strata::ink::kSinkLoopFlagKIdentity) != 0;
+    const bool all_v_id = (s_all_flags & strata::ink::kSinkLoopFlagVIdentity) != 0;
+
+    const uint8_t* ks = static_cast<const uint8_t*>(k1_pool) + b1;
+    const uint8_t* vs = static_cast<const uint8_t*>(v1_pool) + b1;
+    uint8_t* kd = static_cast<uint8_t*>(k2_pool) + b2;
+    uint8_t* vd = static_cast<uint8_t*>(v2_pool) + b2;
+
+    if (all_k_id) {
+        if (tid == 0 && k2_scales) k2_scales[t2] = k1_scales ? k1_scales[t1] : 1.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int d = lane + j * 32;
+            kd[d] = ks[d];
+        }
+    } else {
+        const float ks1 = k1_scales ? k1_scales[t1] : 1.0f;
+        float k2[4];
+        if (k_id) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int d = lane + j * 32;
+                k2[j] = e4m3fn_to_f32(ks[d]) * ks1;
+            }
+        } else {
+            float ssk = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int d = lane + j * 32;
+                const float kv = fmaf(hp.alpha, e4m3fn_to_f32(ks[d]) * ks1, hp.b[d]);
+                k2[j] = kv;
+                ssk = fmaf(kv, kv, ssk);
+            }
+            ssk = wave32_sum(ssk);
+            const float k_mul = fminf(1.0f, qk_clip / (sqrtf(ssk) + 1e-6f));
+#pragma unroll
+            for (int j = 0; j < 4; ++j) k2[j] *= k_mul;
+        }
+        __shared__ float s_wk[8], s_ik;
+        float km = fmaxf(fmaxf(fabsf(k2[0]), fabsf(k2[1])), fmaxf(fabsf(k2[2]), fabsf(k2[3])));
+        km = wave32_max(km);
+        if (lane == 0) s_wk[h] = km;
+        __syncthreads();
+        if (tid == 0) {
+            float mk = 0.0f;
+            for (int w = 0; w < n_kv; ++w) mk = fmaxf(mk, s_wk[w]);
+            const float sck = (mk > 1e-12f) ? (mk * (1.0f / 448.0f)) : 1.0f;
+            if (k2_scales) k2_scales[t2] = sck;
+            s_ik = 1.0f / sck;
+        }
+        __syncthreads();
+        const float ik = s_ik;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int d = lane + j * 32;
+            kd[d] = f32_to_e4m3fn(k2[j] * ik);
+        }
+    }
+
+    if (all_v_id) {
+        if (tid == 0 && v2_scales) v2_scales[t2] = v1_scales ? v1_scales[t1] : 1.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int d = lane + j * 32;
+            vd[d] = vs[d];
+        }
+    } else {
+        const float vs1 = v1_scales ? v1_scales[t1] : 1.0f;
+        float v2[4];
+        if (v_id) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int d = lane + j * 32;
+                v2[j] = e4m3fn_to_f32(vs[d]) * vs1;
+            }
+        } else {
+            float ssv = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int d = lane + j * 32;
+                const float vv = e4m3fn_to_f32(vs[d]) * vs1 + hp.d[d];
+                v2[j] = vv;
+                ssv = fmaf(vv, vv, ssv);
+            }
+            ssv = wave32_sum(ssv);
+            const float v_mul = rsqrtf(ssv * (1.0f / static_cast<float>(head_dim)) + rms_eps);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) v2[j] *= v_mul;
+        }
+        __shared__ float s_wv[8], s_iv;
+        float vm = fmaxf(fmaxf(fabsf(v2[0]), fabsf(v2[1])), fmaxf(fabsf(v2[2]), fabsf(v2[3])));
+        vm = wave32_max(vm);
+        if (lane == 0) s_wv[h] = vm;
+        __syncthreads();
+        if (tid == 0) {
+            float mv = 0.0f;
+            for (int w = 0; w < n_kv; ++w) mv = fmaxf(mv, s_wv[w]);
+            const float scv = (mv > 1e-12f) ? (mv * (1.0f / 448.0f)) : 1.0f;
+            if (v2_scales) v2_scales[t2] = scv;
+            s_iv = 1.0f / scv;
+        }
+        __syncthreads();
+        const float iv = s_iv;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int d = lane + j * 32;
+            vd[d] = f32_to_e4m3fn(v2[j] * iv);
+        }
+    }
+}
+
+// Single batched kernel copying Pass-1 -> Pass-2 ShortConv lag histories across all core layers
+// (replaces 48 hipMemcpyAsync calls; works identically on VRAM and UMA/GTT).
+// Grid: (core_len, 4), Block: 256
+__global__ void __launch_bounds__(256) k_sinkloop_copy_sconv_hip(
+    uint16_t* __restrict__ sc_k,
+    uint16_t* __restrict__ sc_v,
+    uint16_t* __restrict__ sc_attn,
+    uint16_t* __restrict__ sc_mlp,
+    int core_start, int core_len, int slot, int max_slots, int kv_dim, int hidden) {
+    const int ci = blockIdx.x;
+    const int which = blockIdx.y;
+    if (ci >= core_len || which >= 4) return;
+    const int v1 = core_start + core_len + ci;
+    const int v2 = core_start + 2 * core_len + ci;
+    const int dim = (which < 2) ? kv_dim : hidden;
+    const int total = 3 * dim;
+    uint16_t* base = (which == 0) ? sc_k : (which == 1) ? sc_v : (which == 2) ? sc_attn : sc_mlp;
+    const size_t vs = static_cast<size_t>(max_slots) * static_cast<size_t>(total);
+    const size_t ob = static_cast<size_t>(slot) * static_cast<size_t>(total);
+    const uint16_t* src = base + static_cast<size_t>(v1) * vs + ob;
+    uint16_t* dst       = base + static_cast<size_t>(v2) * vs + ob;
+    for (int i = threadIdx.x; i < total; i += blockDim.x) {
+        dst[i] = src[i];
+    }
 }
 
 }  // namespace strata::inkling2::hip

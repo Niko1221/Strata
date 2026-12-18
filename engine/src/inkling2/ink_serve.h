@@ -30,6 +30,7 @@
 #include "ink_gov.h"
 #include "ink_manifest.h"
 #include "ink_pic_reuse.h"
+#include "ink_sinkloop.h"
 #include "ink_vision.h"
 #include "ink_vision_policy.h"
 
@@ -510,6 +511,14 @@ struct ActiveReq {
     int gov_win_steps = 0;     // speculative steps in the current window
     int gov_win_emit = 0;      // tokens those steps produced
     double gov_gain = -1.0;    // smoothed gain of the last windows (< 0: none yet)
+    // Opt-in STRATA_INK_SINKLOOP provenance & per-request diagnostics (always 0 when disabled).
+    // *_skip_end stores the exclusive end position of the last Pass-2-skipped token (0 = exact full depth).
+    int slot_sinkloop_skip_end = 0;
+    int prompt_ckpt_skip_end = 0;
+    int shared_ckpt_skip_end = 0;
+    int sinkloop_cal_chunks = 0;
+    int sinkloop_skip_chunks = 0;
+    int sinkloop_skip_tokens = 0;
 };
 
 struct ServeConfig {
@@ -576,6 +585,12 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
     PicCache pic_cache(256ull << 20);
     if (const char* e = std::getenv("STRATA_INK_PIC_CACHE_MB"); e && *e) pic_cache.set_cap(static_cast<size_t>(std::max(0, std::atoi(e))) << 20);
     const bool use_dspark = (cfg.draft_mode != "off") && backend.dspark_ready();   // the backend says whether a drafter runs: DSpark from the model file, or the DFlash 2 sidecar beside it
+    const strata::ink::SinkLoopCfg& sinkloop_cfg = strata::ink::ink_sinkloop_cfg();
+    const bool sinkloop_avail = sinkloop_cfg.on && !use_dspark && backend.supports_sinkloop();
+    if (sinkloop_cfg.on && !sinkloop_avail) {
+        std::fprintf(stderr, "[InkSinkLoop] disabled for this launch (%s)\n",
+                     use_dspark ? "drafter active" : "backend or configuration ineligible");
+    }
     // STRATA_INK_SPEC=block: measurement switch, greedy requests use the linear block-8 drafter + batch verify instead of the beam tree
     const char* spec_env = std::getenv("STRATA_INK_SPEC");
     const bool spec_tree = !(spec_env && std::string(spec_env) == "block");
@@ -746,6 +761,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
     };
     // the slot's conversation (rq.prompt_ckpt_prefix is what its checkpoint covers) goes to host RAM; false: nothing parked (too short, off, no room, the backend cannot)
     auto park_current = [&](ActiveReq& rq) -> bool {
+        if (rq.prompt_ckpt_skip_end > 0) return false;   // never park approximate SinkLoop state into RAM/disk conversation cache
         const int n = static_cast<int>(rq.prompt_ckpt_prefix.size());
         if ((park_budget == 0 && !disk_on) || n < kParkMinTokens) return false;
         for (auto& p : parked) if (p.prefix == rq.prompt_ckpt_prefix && pics_match(p.pics, n, rq.ckpt_pics) && pics_match(rq.ckpt_pics, n, p.pics)) { p.used = now_s(); return false; }   // already parked
@@ -898,17 +914,32 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         // (even if hidden thinking or stop tokens differed) AND exact repeats reuse the full prior prompt!
         // A prompt with pictures (STRATA_INK_PIC_REUSE, default on) takes the same test, plus: the pictures inside the resident prefix must be the same pictures
         // (a SHA-256 of the exact pixels and the pad run's position, ink_pic_reuse.h). The shared (pinned) prefix stays text only.
+        const int req_ckpt_at = pg.images.empty() ? prompt_ckpt_position(rq.prompt_ids, cfg.tail_role_token) : rq.prompt_len - 1;
+        const int req_ckpt_cut = (!pg.no_ckpt && rq.prompt_len >= 16 && req_ckpt_at > 0 &&
+                                  (!backend.prefers_async_prompt_ckpt() || req_ckpt_at != rq.prompt_len - 1))
+                                     ? req_ckpt_at
+                                     : 0;
+        const int req_pin_cut = pg.images.empty() ? pg.pin : 0;
+        const int req_bg_end = rq.prompt_len - sinkloop_cfg.suffix_tokens;
+        const bool req_sinkloop_ok = sinkloop_avail && pg.images.empty() &&
+            strata::ink::ink_sinkloop_prompt_eligible_fresh(
+                rq.prompt_len, chunk_sz, backend.sinkloop_max_chunk(), req_ckpt_cut, req_pin_cut, sinkloop_cfg);
+        const auto approx_reuse_ok = [&](int skip_end) noexcept -> bool {
+            return skip_end == 0 || (req_sinkloop_ok && skip_end <= req_bg_end);
+        };
         int reuse = 0;
         if (pg.images.empty() || pic_reuse) {
             int full_match = 0;
-            if (!rq.cached_prefix.empty() && static_cast<int>(rq.cached_prefix.size()) < rq.prompt_len) {
+            if (!rq.cached_prefix.empty() && static_cast<int>(rq.cached_prefix.size()) < rq.prompt_len &&
+                approx_reuse_ok(rq.slot_sinkloop_skip_end)) {
                 const int clen = static_cast<int>(rq.cached_prefix.size());
                 int m = 0;
                 while (m < clen && rq.cached_prefix[m] == rq.prompt_ids[m]) ++m;
                 if (m == clen && pics_match(rq.cached_pics, clen, rq.prompt_pics)) full_match = clen;
             }
             int ckpt_match = 0;
-            if (!rq.prompt_ckpt_prefix.empty() && static_cast<int>(rq.prompt_ckpt_prefix.size()) < rq.prompt_len) {
+            if (!rq.prompt_ckpt_prefix.empty() && static_cast<int>(rq.prompt_ckpt_prefix.size()) < rq.prompt_len &&
+                approx_reuse_ok(rq.prompt_ckpt_skip_end)) {
                 const int plen = static_cast<int>(rq.prompt_ckpt_prefix.size());
                 int m = 0;
                 while (m < plen && rq.prompt_ckpt_prefix[m] == rq.prompt_ids[m]) ++m;
@@ -916,6 +947,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             }
             int shared_match = 0;
             if (pg.images.empty() && pg.pin > 0 && static_cast<int>(rq.shared_prefix.size()) == pg.pin &&
+                approx_reuse_ok(rq.shared_ckpt_skip_end) &&
                 std::equal(rq.shared_prefix.begin(), rq.shared_prefix.end(), rq.prompt_ids.begin())) {
                 shared_match = pg.pin;
             }
@@ -972,12 +1004,18 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                         rq.prompt_ckpt_prefix = taken.prefix;          // the checkpoint came back with it: the next request can use it again
                         rq.ckpt_pics = taken.pics;
                         rq.shared_prefix.clear();                      // the K/V it pinned was rewritten
+                        rq.slot_sinkloop_skip_end = 0;
+                        rq.prompt_ckpt_skip_end = 0;
+                        rq.shared_ckpt_skip_end = 0;
                         std::fprintf(stderr, "[ink-serve] slot %d: parked conversation of %d tokens put back (%zu parked, %.0f MiB)\n", rq.slot, pl, parked.size(), parked_bytes / 1048576.0);
                     } else {
                         backend.reset_slot(rq.slot);                   // the K/V may be half written: read from the start
                         rq.cached_prefix.clear();
                         rq.prompt_ckpt_prefix.clear();
                         rq.shared_prefix.clear();
+                        rq.slot_sinkloop_skip_end = 0;
+                        rq.prompt_ckpt_skip_end = 0;
+                        rq.shared_ckpt_skip_end = 0;
                         std::fprintf(stderr, "[ink-serve] slot %d: the parked conversation of %d tokens could not be put back\n", rq.slot, pl);
                     }
                 } else if (full_match == 0 && ckpt_match == 0) {
@@ -990,18 +1028,23 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 backend.restore_shared_checkpoint(rq.slot, shared_match)) {
                 reuse = shared_match;
                 rq.cached_prefix = rq.shared_prefix;
+                rq.slot_sinkloop_skip_end = rq.shared_ckpt_skip_end;
                 // The next branch overwrites global KV after the shared boundary.
                 rq.prompt_ckpt_prefix.clear();
+                rq.prompt_ckpt_skip_end = 0;
             } else if (full_match > 0 && full_match >= ckpt_match) {
                 reuse = full_match;
             } else if (ckpt_match > 0 && backend.restore_prompt_checkpoint(rq.slot, ckpt_match)) {
                 reuse = ckpt_match;
                 rq.cached_prefix = rq.prompt_ckpt_prefix;
+                rq.slot_sinkloop_skip_end = rq.prompt_ckpt_skip_end;
             } else if (shared_match > 0 && shared_match > full_match &&
                        backend.restore_shared_checkpoint(rq.slot, shared_match)) {
                 reuse = shared_match;
                 rq.cached_prefix = rq.shared_prefix;
+                rq.slot_sinkloop_skip_end = rq.shared_ckpt_skip_end;
                 rq.prompt_ckpt_prefix.clear();
+                rq.prompt_ckpt_skip_end = 0;
             } else if (full_match > 0) {
                 reuse = full_match;
             }
@@ -1012,12 +1055,21 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             rq.prompt_ckpt_prefix.clear();
             rq.ckpt_pics.clear();
             rq.shared_prefix.clear();
+            rq.slot_sinkloop_skip_end = 0;
+            rq.prompt_ckpt_skip_end = 0;
+            rq.shared_ckpt_skip_end = 0;
         } else {
             proto("RESUME %d", reuse);
         }
         // the slot's resident prefix now continues as this request's prompt: its pictures are this prompt's pictures (the ones inside the reused part are equal by the test above)
         rq.cached_pics = rq.prompt_pics;
-        if (reuse < static_cast<int>(rq.shared_prefix.size())) rq.shared_prefix.clear();
+        if (reuse < static_cast<int>(rq.shared_prefix.size())) {
+            rq.shared_prefix.clear();
+            rq.shared_ckpt_skip_end = 0;
+        }
+        rq.sinkloop_cal_chunks = 0;
+        rq.sinkloop_skip_chunks = 0;
+        rq.sinkloop_skip_tokens = 0;
         rq.pin = pg.images.empty() ? pg.pin : 0;
         rq.shared_pending = rq.pin > reuse && static_cast<int>(rq.shared_prefix.size()) != rq.pin;
         rq.reused_tokens = reuse;
@@ -1089,6 +1141,9 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     reqs[s].cached_prefix.clear();
                     reqs[s].prompt_ckpt_prefix.clear();
                     reqs[s].shared_prefix.clear();
+                    reqs[s].slot_sinkloop_skip_end = 0;
+                    reqs[s].prompt_ckpt_skip_end = 0;
+                    reqs[s].shared_ckpt_skip_end = 0;
                     reqs[s].cached_pics.clear();
                     reqs[s].ckpt_pics.clear();
                     if (backend.supports_bco_prewarm() && !cids.empty() && static_cast<int>(cids.size()) < eff_max_ctx) {
@@ -1338,6 +1393,9 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                         rq.cached_prefix.clear();
                         rq.prompt_ckpt_prefix.clear();
                         rq.shared_prefix.clear();
+                        rq.slot_sinkloop_skip_end = 0;
+                        rq.prompt_ckpt_skip_end = 0;
+                        rq.shared_ckpt_skip_end = 0;
                         backend.reset_slot(rq.slot);
                         finish_req(rq, "nonfinite");
                         done = true;
@@ -1509,6 +1567,13 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     if (rq.shared_pending && rq.prefill_pos < rq.pin) {
                         take = std::min(take, rq.pin - rq.prefill_pos);
                     }
+                    if (sinkloop_avail && logit_slots.empty() && rq.img_embeds.empty() && rq.reused_tokens == 0) {
+                        const auto sp = strata::ink::ink_sinkloop_plan_chunk(
+                            rq.prefill_pos, rq.prompt_len, take, backend.sinkloop_max_chunk(),
+                            rq.sinkloop_cal_chunks > 0, sinkloop_cfg);
+                        take = sp.take;
+                        batch.sinkloop_mode = sp.mode;
+                    }
                     const int img_base = static_cast<int>(merged_img_embeds.size()) / c.hidden;
                     if (!rq.img_embeds.empty()) {
                         merged_img_embeds.insert(merged_img_embeds.end(), rq.img_embeds.begin(), rq.img_embeds.end());
@@ -1543,6 +1608,14 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                         }
                         if (rq.shared_pending && rq.prefill_pos < rq.pin) {
                             take = std::min(take, rq.pin - rq.prefill_pos);
+                        }
+                        if (sinkloop_avail && pf_slots.size() == 1 && logit_slots.empty() &&
+                            rq.img_embeds.empty() && rq.reused_tokens == 0) {
+                            const auto sp = strata::ink::ink_sinkloop_plan_chunk(
+                                rq.prefill_pos, rq.prompt_len, take, backend.sinkloop_max_chunk(),
+                                rq.sinkloop_cal_chunks > 0, sinkloop_cfg);
+                            take = sp.take;
+                            batch.sinkloop_mode = sp.mode;
                         }
                         const int img_base = static_cast<int>(merged_img_embeds.size()) / c.hidden;
                         if (!rq.img_embeds.empty()) {
@@ -1606,6 +1679,11 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         }
         const double step_ms = (now_s() - t_step0) * 1000.0;
 
+        int sl_step_slot = -1, sl_step_cal_toks = 0, sl_step_skip_toks = 0;
+        if (sinkloop_avail) {
+            backend.last_sinkloop_step_stats(sl_step_slot, sl_step_cal_toks, sl_step_skip_toks);
+        }
+
         // Update prefill progress & emit PP lines (+ save prompt-end checkpoint at prompt_len - 1 for #6627!)
         for (int s = 0; s < P; ++s) {
             if (prefill_fed[s] > 0) {
@@ -1614,11 +1692,21 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 rq.prefill_pos += prefill_fed[s];
                 rq.cur_pos = rq.prefill_pos;
                 rq.prompt_ms += step_ms;
+                if (sl_step_slot == s) {
+                    if (sl_step_cal_toks > 0) ++rq.sinkloop_cal_chunks;
+                    if (sl_step_skip_toks > 0) {
+                        rq.slot_sinkloop_skip_end = std::max(rq.slot_sinkloop_skip_end, rq.prefill_pos);
+                        ++rq.sinkloop_skip_chunks;
+                        rq.sinkloop_skip_tokens += sl_step_skip_toks;
+                    }
+                }
                 if (rq.shared_pending && rq.prefill_pos == rq.pin) {
                     rq.shared_pending = false;
                     rq.shared_prefix.clear();
+                    rq.shared_ckpt_skip_end = 0;
                     if (backend.save_shared_checkpoint(rq.slot, rq.pin)) {
                         rq.shared_prefix.assign(rq.prompt_ids.begin(), rq.prompt_ids.begin() + rq.pin);
+                        rq.shared_ckpt_skip_end = std::min(rq.slot_sinkloop_skip_end, rq.pin);
                     }
                 }
                 if (rq.ckpt_pending && (rq.prefill_pos == rq.ckpt_at || (backend.prefers_async_prompt_ckpt() && rq.ckpt_at == rq.prompt_len - 1 && rq.prefill_pos == rq.prompt_len))) {
@@ -1628,8 +1716,18 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     if (backend.save_prompt_checkpoint(rq.slot, ckpt_pos)) {
                         rq.prompt_ckpt_prefix.assign(rq.prompt_ids.begin(), rq.prompt_ids.begin() + ckpt_pos);
                         rq.ckpt_pics = rq.prompt_pics;      // pics_match() looks only at the pictures that start inside the checkpoint prefix
+                        rq.prompt_ckpt_skip_end = std::min(rq.slot_sinkloop_skip_end, ckpt_pos);
                     }
                     admit_ckpt_ms += (now_s() - admit_c0) * 1000.0;
+                }
+                if (sinkloop_cfg.stats && rq.prefill_pos == rq.prompt_len &&
+                    (rq.sinkloop_cal_chunks > 0 || rq.sinkloop_skip_chunks > 0)) {
+                    std::fprintf(stderr,
+                                 "[InkSinkLoop] slot=%d prompt=%d mode=%s cal_chunks=%d skip_chunks=%d skip_tokens=%d (%.1f%%) prompt_ms=%.1f\n",
+                                 rq.slot, rq.prompt_len, sinkloop_cfg.copy_only ? "copy" : "align",
+                                 rq.sinkloop_cal_chunks, rq.sinkloop_skip_chunks, rq.sinkloop_skip_tokens,
+                                 rq.prompt_len > 0 ? (100.0 * rq.sinkloop_skip_tokens / rq.prompt_len) : 0.0,
+                                 rq.prompt_ms);
                 }
                 if (rq.is_solo || !rq.admitted) {
                     const double ppts = step_ms > 0.0 ? (prefill_fed[s] * 1000.0 / step_ms) : 0.0;
@@ -1659,6 +1757,9 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 rq.cached_prefix.clear();
                 rq.prompt_ckpt_prefix.clear();
                 rq.shared_prefix.clear();
+                rq.slot_sinkloop_skip_end = 0;
+                rq.prompt_ckpt_skip_end = 0;
+                rq.shared_ckpt_skip_end = 0;
                 backend.reset_slot(rq.slot);
                 finish_req(rq, "nonfinite");
                 continue;
