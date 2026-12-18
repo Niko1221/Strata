@@ -6722,6 +6722,11 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
     constexpr bool kDownSplit = kSplit<TD> || (TD == 7);
     constexpr bool kCanSub8 = kDownSplit && (TD != 8);
     constexpr bool kCanSub16 = kSplit<TD> && (TD != 40 && TD != 42 && TD != 20);
+#if defined(__HIPCC__)
+    constexpr bool kSub16Prefetch = true;    // measured on gfx1031
+#else
+    constexpr bool kSub16Prefetch = false;   // not measured on NVIDIA, where it adds registers (sm_86: 73 -> 82 to 78 -> 97)
+#endif
     const bool use_sub8 = NT == 256 && kCanSub8 && (n_items == 40 || n_items == 20 || n_items == 24 ||
                                      (NV16_SUB8 && TD == 40 && n_items == 16));
     const bool use_sub16 = NT == 256 && kCanSub16 && !use_sub8 &&
@@ -6821,7 +6826,7 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
             }
             continue;
         }
-        if constexpr (kCanSub16 && (TD == 10 || TD == 11)) if (use_sub16 && n_items == 16) {
+        if constexpr (kSub16Prefetch && kCanSub16 && (TD == 10 || TD == 11)) if (use_sub16 && n_items == 16) {
             // A 16-item row (Q2_K / Q3_K down of an n_ff 512 expert) is one item per lane, so the 4 passes below
             // were 4 serialized DRAM round trips.  Load all 4 passes' items first, then the same per-row arithmetic
             // (0 + apply, subwarp_sum<16>, one write per row): bitwise the same outputs.
