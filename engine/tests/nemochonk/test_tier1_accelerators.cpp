@@ -984,8 +984,22 @@ int main() {
     std::printf("Running Tier 1 Kernel & Long-Context Accelerator Tests...\n");
     test_prefix_cache();
     test_bucketed_shortcut_moe();
+#if defined(NEMOCHONK_CUDA_REAL)
+    // Real CUDA build: Stage 1/2 indexer kernels and both MXFP4 GEMM kernels must run on
+    // the device with no host fallback
+#define NC_EXPECT_GPU(before) do { CHECK(gpu::device_fallbacks() == 0u); CHECK(gpu::device_kernel_launches() > (before)); } while (0)
+#else
+#define NC_EXPECT_GPU(before) do { (void)(before); } while (0)
+#endif
+    uint64_t l0 = gpu::device_kernel_launches();
     test_two_stage_dsa_indexer();
+    NC_EXPECT_GPU(l0);
+    l0 = gpu::device_kernel_launches();
     test_blackwell_mxfp4_gemm();
+    NC_EXPECT_GPU(l0);
+    std::printf("[gpu] device kernel launches=%llu host fallbacks=%llu\n",
+                static_cast<unsigned long long>(gpu::device_kernel_launches()),
+                static_cast<unsigned long long>(gpu::device_fallbacks()));
     std::printf("PASS: test_tier1_accelerators (NemoChonkPrefixCache, BucketedShortcutMoE, TwoStageDsaIndexer, BlackwellMxfp4BlockScaleGemm)\n");
     return 0;
 }

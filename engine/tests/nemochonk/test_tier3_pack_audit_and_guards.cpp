@@ -762,13 +762,13 @@ void test_cmake_and_forbidden_guards(const fs::path& repo_root) {
     CHECK(root_cm.find("option(STRATA_BUILD_NEMOCHONK") != std::string::npos);
     CHECK(root_cm.find("add_subdirectory(src/nemochonk nemochonk)") != std::string::npos);
 
-    // 2. Scan every file under engine/include/strata/nemochonk, engine/src/nemochonk,
+    // 2. Scan every file under engine/include/strata/nemochonk, engine/src/nemochonk/pack,
     //    and our new audit/test files for zero forbidden tokens
     const auto forbidden = build_forbidden_tokens();
     std::vector<fs::path> scan_targets;
     for (const fs::path& dir : {
              repo_root / "engine/include/strata/nemochonk",
-             repo_root / "engine/src/nemochonk",
+             repo_root / "engine/src/nemochonk/pack", // pack sources only: engine/src/nemochonk/ also holds the PR #10138 GGUF runtime
          }) {
         CHECK(fs::exists(dir));
         for (const auto& ent : fs::recursive_directory_iterator(dir)) {

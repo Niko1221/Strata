@@ -17,6 +17,8 @@
 #include "../../include/strata/nemochonk/nemochonk_tier1_accel.hpp"
 #endif
 
+#include "nemochonk_cuda_stage.cuh"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -58,12 +60,17 @@ __device__ __forceinline__ void tier1_fwht128_warp(float v[4], int lane) noexcep
     for (int i = 0; i < 4; ++i) v[i] *= kInvSqrt128;
 }
 
+// Stage 1 page bound. Mirrors `TwoStageDsaIndexer::page_upper_bound` exactly (fp64
+// accumulation, the same Stage-2 fp32 rounding slack, explicit round-to-nearest ops
+// so no FMA contraction): `out_ub[p] + out_err[p]` is the same provable 0-false-negative
+// bound the host computes, bit for bit.
 __global__ void dsa_stage1_page_ub_kernel(
     const float* __restrict__ iq,
     const float* __restrict__ w_idx,
     const float* __restrict__ page_ik_min,
     const float* __restrict__ page_ik_max,
     float*       __restrict__ out_ub,
+    float*       __restrict__ out_err,
     uint32_t num_pages,
     uint32_t idx_heads,
     uint32_t idx_dim
@@ -75,26 +82,27 @@ __global__ void dsa_stage1_page_ub_kernel(
     const float* __restrict__ mx = page_ik_max + static_cast<size_t>(p) * idx_dim;
     gpu::pdl_wait_primary();
 
-    float ub = 0.0f;
+    double ub_total    = 0.0;
+    double abs_err_acc = 0.0;
     for (uint32_t h = 0u; h < idx_heads; ++h) {
         const float* __restrict__ qh = iq + static_cast<size_t>(h) * idx_dim;
         const float wh = (w_idx != nullptr) ? w_idx[h] : 1.0f;
-        float dot_b = 0.0f;
-        if (wh >= 0.0f) {
-            for (uint32_t d = 0u; d < idx_dim; ++d) {
-                const float qv = qh[d];
-                dot_b += (qv >= 0.0f) ? (qv * mx[d]) : (qv * mn[d]);
-            }
-            ub += wh * fmaxf(0.0f, dot_b);
-        } else {
-            for (uint32_t d = 0u; d < idx_dim; ++d) {
-                const float qv = qh[d];
-                dot_b += (qv >= 0.0f) ? (qv * mn[d]) : (qv * mx[d]);
-            }
-            ub += wh * fmaxf(0.0f, dot_b);
+        double dot_b = 0.0;
+        double abs_b = 0.0;
+        for (uint32_t d = 0u; d < idx_dim; ++d) {
+            const double qv = static_cast<double>(qh[d]);
+            const bool   use_max = (wh >= 0.0f) ? (qv >= 0.0) : (qv < 0.0);
+            const double term = __dmul_rn(qv, static_cast<double>(use_max ? mx[d] : mn[d]));
+            dot_b = __dadd_rn(dot_b, term);
+            abs_b = __dadd_rn(abs_b, fabs(term));
         }
+        const double head_ulp = __dadd_rn(__dmul_rn(abs_b, __dmul_rn(static_cast<double>(idx_dim), 1.5e-7)), 1e-7);
+        const double relu_b   = fmax(0.0, __dadd_rn(dot_b, (wh >= 0.0f ? head_ulp : -head_ulp)));
+        ub_total    = __dadd_rn(ub_total, __dmul_rn(static_cast<double>(wh), relu_b));
+        abs_err_acc = __dadd_rn(abs_err_acc, __dmul_rn(fabs(static_cast<double>(wh)), head_ulp));
     }
-    out_ub[p] = ub;
+    out_ub[p]  = static_cast<float>(ub_total);
+    out_err[p] = static_cast<float>(__dadd_rn(abs_err_acc, 1e-6));
     gpu::pdl_trigger_dependents();
 }
 
@@ -116,16 +124,18 @@ __global__ void dsa_stage2_exact_page_kernel(
     const uint32_t pos = p * page_tokens + threadIdx.x;
     if (threadIdx.x >= page_tokens || pos >= visible_len) return;
 
+    // Same op order and rounding as `TwoStageDsaIndexer::exact_token_score` (explicit
+    // round-to-nearest, no FMA contraction): device and host scores are bit-identical.
     const float* __restrict__ ik = ik_storage + static_cast<size_t>(pos) * idx_dim;
     float score = 0.0f;
     for (uint32_t h = 0u; h < idx_heads; ++h) {
         const float* __restrict__ qh = iq + static_cast<size_t>(h) * idx_dim;
         float dot = 0.0f;
         for (uint32_t d = 0u; d < idx_dim; ++d) {
-            dot += qh[d] * ik[d];
+            dot = __fadd_rn(dot, __fmul_rn(qh[d], ik[d]));
         }
-        const float wh = (w_idx != nullptr) ? w_idx[h] : 1.0f;
-        score += wh * fmaxf(0.0f, dot);
+        const float relu_d = (dot > 0.0f) ? dot : 0.0f;
+        score = __fadd_rn(score, (w_idx != nullptr) ? __fmul_rn(w_idx[h], relu_d) : relu_d);
     }
     out_scores[static_cast<size_t>(sp) * page_tokens + threadIdx.x] = score;
 }
@@ -300,9 +310,9 @@ __global__ void blackwell_mxfp4_mxfp8_block_scale_gemm_kernel(
                         const uint8_t bv = smem_w[stage][nr * 32u + sub * 16u + j];
                         const float a0 = fp8_e4m3_to_fp32(smem_a[stage][mr * 64u + sub * 32u + 2u * j + 0u]);
                         const float a1 = fp8_e4m3_to_fp32(smem_a[stage][mr * 64u + sub * 32u + 2u * j + 1u]);
-                        bsum += mxfp4_nib_e2m1_f32(bv & 0x0Fu) * a0 + mxfp4_nib_e2m1_f32((bv >> 4) & 0x0Fu) * a1;
+                        bsum = __fadd_rn(bsum, __fadd_rn(__fmul_rn(mxfp4_nib_e2m1_f32(bv & 0x0Fu), a0), __fmul_rn(mxfp4_nib_e2m1_f32((bv >> 4) & 0x0Fu), a1)));
                     }
-                    sum += (sa * sw) * bsum;
+                    sum = __fadd_rn(sum, __fmul_rn(__fmul_rn(sa, sw), bsum));
                 }
                 acc[0] += sum;
             }
@@ -362,7 +372,7 @@ __global__ void mxfp4_int8_iso_gemm_kernel(
     for (uint32_t b = 0u; b < k_blk; ++b) {
         const BlockQ8_1_G32& xb = aq[b];
         if (xb.d == 0.0f) continue;
-        const float half_sc = ldexpf(1.0f, static_cast<int>(ws[b]) - 128);
+        const float half_sc = (ws[b] == 255u) ? __int_as_float(0x7fffffff) : ldexpf(1.0f, static_cast<int>(ws[b]) - 128);
         const uint8_t* wb = wn + static_cast<size_t>(b) * 16u;
         int32_t isum = 0;
         for (uint32_t j = 0u; j < 16u; j += 2u) {
@@ -372,7 +382,7 @@ __global__ void mxfp4_int8_iso_gemm_kernel(
             memcpy(&x_s8x4, xb.qs + 2u * j, sizeof(int32_t));
             isum = gpu::dp4a_s32(static_cast<int32_t>(w_s8x4), x_s8x4, isum);
         }
-        acc += (half_sc * xb.d) * static_cast<float>(isum);
+        acc = __fadd_rn(acc, __fmul_rn(__fmul_rn(half_sc, xb.d), static_cast<float>(isum)));
     }
     c_out[static_cast<size_t>(m) * N + n] = acc;
 }
@@ -1803,7 +1813,32 @@ TwoStageDsaResult TwoStageDsaIndexer::select_topk_two_stage(
             };
             std::vector<PageUb> page_ubs;
             page_ubs.reserve(full_pages);
-            for (uint32_t p = 0u; p < full_pages; ++p) {
+            const uint32_t H_idx = cfg_.idx_heads;
+            const uint32_t D_idx = cfg_.idx_dim;
+#if (defined(__CUDACC__) || defined(__HIPCC__)) && !defined(NEMOCHONK_SIM_GPU)
+            // Real device Stage 1 (`dsa_stage1_page_ub_kernel`, bit-identical to
+            // `page_upper_bound`), one thread per full page.
+            if (full_pages > 0u) {
+                std::vector<float> ub_d(full_pages, 0.0f), err_d(full_pages, 0.0f);
+                devstage::Stager sg(stream.native_handle());
+                const float* d_iq = sg.in(iq_f32, static_cast<size_t>(H_idx) * D_idx);
+                const float* d_w  = sg.in(w_idx, H_idx);
+                const float* d_mn = sg.in(page_ik_min_.data(), static_cast<size_t>(full_pages) * D_idx);
+                const float* d_mx = sg.in(page_ik_max_.data(), static_cast<size_t>(full_pages) * D_idx);
+                float*       d_ub = sg.out(ub_d.data(), full_pages);
+                float*       d_er = sg.out(err_d.data(), full_pages);
+                if (sg.ok()) {
+                    dev::dsa_stage1_page_ub_kernel<<<(full_pages + 127u) / 128u, 128u, 0, stream.native_handle()>>>(
+                        d_iq, d_w, d_mn, d_mx, d_ub, d_er, full_pages, H_idx, D_idx);
+                }
+                const bool ok = sg.finish("dsa_stage1_page_ub_kernel");
+                gpu::note_device_launch(ok);
+                if (ok) {
+                    for (uint32_t p = 0u; p < full_pages; ++p) page_ubs.push_back(PageUb{p, ub_d[p] + err_d[p]});
+                }
+            }
+#endif
+            for (uint32_t p = 0u; p < full_pages && page_ubs.size() < full_pages; ++p) {
                 float abs_err = 0.0f;
                 const float ub = page_upper_bound(p, iq_f32, w_idx, &abs_err);
                 page_ubs.push_back(PageUb{p, ub + abs_err});
@@ -1820,16 +1855,73 @@ TwoStageDsaResult TwoStageDsaIndexer::select_topk_two_stage(
                 full_pages, ((k_target + p_sz - 1u) / p_sz) + cfg_.seed_margin_pages
             );
 
+            // Exact Stage-2 scores per full page: precomputed on the device in two launches
+            // (seed pages, then every page whose bound still reaches the post-seed K-th
+            // score: a superset of what the pruning loop below visits), else on the host.
+            std::vector<float>   page_scores;
+            std::vector<uint8_t> page_have(full_pages, 0u);
+#if (defined(__CUDACC__) || defined(__HIPCC__)) && !defined(NEMOCHONK_SIM_GPU)
+            page_scores.assign(static_cast<size_t>(full_pages) * p_sz, 0.0f);
+            auto score_pages_device = [&](uint32_t idx0, uint32_t idx1) {
+                if (idx1 <= idx0) return;
+                std::vector<uint32_t> pages;
+                pages.reserve(idx1 - idx0);
+                for (uint32_t i = idx0; i < idx1; ++i) pages.push_back(page_ubs[i].page);
+                const uint32_t n_sp = static_cast<uint32_t>(pages.size());
+                std::vector<float> sc(static_cast<size_t>(n_sp) * p_sz, 0.0f);
+                devstage::Stager sg(stream.native_handle());
+                const float*    d_iq = sg.in(iq_f32, static_cast<size_t>(H_idx) * D_idx);
+                const float*    d_w  = sg.in(w_idx, H_idx);
+                const float*    d_ik = sg.in(ik_storage_.data(), static_cast<size_t>(full_pages) * p_sz * D_idx);
+                const uint32_t* d_sp = sg.in(pages.data(), pages.size());
+                float*          d_sc = sg.out(sc.data(), sc.size());
+                if (sg.ok() && p_sz <= 1024u) {
+                    dev::dsa_stage2_exact_page_kernel<<<n_sp, p_sz, 0, stream.native_handle()>>>(
+                        d_iq, d_w, d_ik, d_sp, n_sp, p_sz, full_pages * p_sz, H_idx, D_idx, d_sc);
+                } else {
+                    sg.fail();
+                }
+                const bool ok = sg.finish("dsa_stage2_exact_page_kernel");
+                gpu::note_device_launch(ok);
+                if (!ok) return;
+                for (uint32_t i = 0u; i < n_sp; ++i) {
+                    std::copy_n(sc.data() + static_cast<size_t>(i) * p_sz, p_sz,
+                                page_scores.data() + static_cast<size_t>(pages[i]) * p_sz);
+                    page_have[pages[i]] = 1u;
+                }
+            };
+            score_pages_device(0u, k_seed_pages);
+            bool pass2_done = false;
+#endif
+
             for (uint32_t idx = 0u; idx < full_pages; ++idx) {
                 const PageUb& pu = page_ubs[idx];
                 if (idx >= k_seed_pages && heap.size() >= k_target && pu.ub_safe < heap.top().score) {
                     // Every subsequent page in descending-UB order also has `ub_safe < kth_exact_score`.
                     break;
                 }
+#if (defined(__CUDACC__) || defined(__HIPCC__)) && !defined(NEMOCHONK_SIM_GPU)
+                if (idx >= k_seed_pages && !pass2_done) {
+                    pass2_done = true;
+                    uint32_t idx_end = full_pages;
+                    if (heap.size() >= k_target) {
+                        const float kth = heap.top().score;
+                        idx_end = idx;
+                        while (idx_end < full_pages && !(page_ubs[idx_end].ub_safe < kth)) ++idx_end;
+                    }
+                    score_pages_device(idx, idx_end);
+                }
+#endif
                 const uint32_t s0 = pu.page * p_sz;
                 const uint32_t s1 = s0 + p_sz;
-                for (uint32_t pos = s0; pos < s1; ++pos) {
-                    push_candidate(pos, exact_token_score(pos, iq_f32, w_idx));
+                if (page_have[pu.page] != 0u) {
+                    for (uint32_t pos = s0; pos < s1; ++pos) {
+                        push_candidate(pos, page_scores[static_cast<size_t>(pos)]);
+                    }
+                } else {
+                    for (uint32_t pos = s0; pos < s1; ++pos) {
+                        push_candidate(pos, exact_token_score(pos, iq_f32, w_idx));
+                    }
                 }
                 ++pages_scored;
             }
@@ -2008,6 +2100,9 @@ BlackwellGemmTelemetry BlackwellMxfp4BlockScaleGemm::gemm(
         telem.used_tma_pingpong = false;
     }
 
+#if (defined(__CUDACC__) || defined(__HIPCC__)) && !defined(NEMOCHONK_SIM_GPU)
+    const auto native_st = stream.native_handle();
+#endif
     stream.enqueue([=]() {
         const uint32_t k_half  = K / 2u;
         const uint32_t k_blk   = K / 32u;
@@ -2018,6 +2113,27 @@ BlackwellGemmTelemetry BlackwellMxfp4BlockScaleGemm::gemm(
             std::vector<uint8_t> a_e4m3(static_cast<size_t>(M) * K, 0u);
             std::vector<uint8_t> a_ue8m0(static_cast<size_t>(M) * k_blk, 0u);
             quantize_activations_mxfp8_ue8m0(A_f32, M, K, a_e4m3.data(), a_ue8m0.data());
+
+#if (defined(__CUDACC__) || defined(__HIPCC__)) && !defined(NEMOCHONK_SIM_GPU)
+            // Real device tile kernel (scalar shared-memory MXFP4 x MXFP8 path; the native
+            // mxf8f6f4 MMA and TMA branches need NEMOCHONK_ENABLE_PTX_MXF4 / _TMA, off here).
+            {
+                devstage::Stager sg(native_st);
+                const uint8_t* d_wn = sg.in(w_nib, static_cast<size_t>(N) * k_half);
+                const uint8_t* d_ws = sg.in(w_scale, static_cast<size_t>(N) * k_blk);
+                const uint8_t* d_aq = sg.in(a_e4m3.data(), a_e4m3.size());
+                const uint8_t* d_as = sg.in(a_ue8m0.data(), a_ue8m0.size());
+                float*         d_c  = sg.out(C_f32, static_cast<size_t>(M) * N);
+                if (sg.ok()) {
+                    const dim3 grid((N + 7u) / 8u, (M + 15u) / 16u);
+                    dev::blackwell_mxfp4_mxfp8_block_scale_gemm_kernel<<<grid, 128u, 0, native_st>>>(
+                        d_wn, d_ws, d_aq, d_as, d_c, M, N, K);
+                }
+                const bool ok = sg.finish("blackwell_mxfp4_mxfp8_block_scale_gemm_kernel");
+                gpu::note_device_launch(ok);
+                if (ok) return;
+            }
+#endif
 
             // Tile shape m16n8k64 (2 x 32-element UE8M0 blocks per k64 step)
             std::fill_n(C_f32, static_cast<size_t>(M) * N, 0.0f);
@@ -2066,6 +2182,24 @@ BlackwellGemmTelemetry BlackwellMxfp4BlockScaleGemm::gemm(
                 K
             );
         }
+
+#if (defined(__CUDACC__) || defined(__HIPCC__)) && !defined(NEMOCHONK_SIM_GPU)
+        // Real device INT8-isomorphism kernel (dp4a), bit-identical to the host loop below
+        {
+            devstage::Stager sg(native_st);
+            const uint8_t*       d_wn = sg.in(w_nib, static_cast<size_t>(N) * k_half);
+            const uint8_t*       d_ws = sg.in(w_scale, static_cast<size_t>(N) * k_blk);
+            const BlockQ8_1_G32* d_aq = sg.in(a_q8.data(), a_q8.size());
+            float*               d_c  = sg.out(C_f32, static_cast<size_t>(M) * N);
+            if (sg.ok()) {
+                const dim3 grid((N + 127u) / 128u, M);
+                dev::mxfp4_int8_iso_gemm_kernel<<<grid, 128u, 0, native_st>>>(d_wn, d_ws, d_aq, d_c, M, N, K);
+            }
+            const bool ok = sg.finish("mxfp4_int8_iso_gemm_kernel");
+            gpu::note_device_launch(ok);
+            if (ok) return;
+        }
+#endif
 
         for (uint32_t m = 0u; m < M; ++m) {
             const BlockQ8_1_G32* aq = a_q8.data() + static_cast<size_t>(m) * k_blk;

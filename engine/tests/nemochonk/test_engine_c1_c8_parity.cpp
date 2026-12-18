@@ -151,7 +151,16 @@ void test_44block_graph_vs_oracle_and_c1_vs_c8_identity() {
 } // namespace
 
 int main() {
+    const uint64_t l0 = gpu::device_kernel_launches();
     test_44block_graph_vs_oracle_and_c1_vs_c8_identity();
+    std::printf("[gpu] device kernel launches=%llu host fallbacks=%llu\n",
+                static_cast<unsigned long long>(gpu::device_kernel_launches() - l0),
+                static_cast<unsigned long long>(gpu::device_fallbacks()));
+#if defined(NEMOCHONK_CUDA_REAL)
+    // Real CUDA build: GDP scan + WideResidual write + DSA envelope ran on the device
+    CHECK(gpu::device_fallbacks() == 0u);
+    CHECK(gpu::device_kernel_launches() > l0);
+#endif
     std::printf("PASS: test_engine_c1_c8_parity (44-block 7-bucket graphs, oracle parity, C1==C8 bitwise, short-read fold, prefill preemption)\n");
     return 0;
 }
