@@ -5,6 +5,13 @@
 #include "strata/core/nv8211.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/core/r9700_q4.hpp"
+#include "strata/core/kqp_parallel.hpp"
+#if __has_include("strata/core/kqp_cuda.hpp")
+#include "strata/core/kqp_cuda.hpp"
+#define STRATA_NATIVE_BF16_HAS_KQP_CUDA 1
+#else
+#define STRATA_NATIVE_BF16_HAS_KQP_CUDA 0
+#endif
 #include "s26_tsum.cuh"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/pdl.hpp"
@@ -2001,15 +2008,28 @@ static bool bf16_tc_dsm_ks_dispatch(int ks_req, const float* x, int64_t ldx, con
 }
 #endif
 
+static bool bf16_kqp_exact() {
+#if defined(__HIPCC__)
+    return false;
+#else
+    return strata::core::kqp_parallel_exact()
+#if STRATA_NATIVE_BF16_HAS_KQP_CUDA
+           || strata::core::kqp_cuda_exact()
+#endif
+        ;
+#endif
+}
+
 static bool bf16_tc_enabled() {
 #if defined(__HIPCC__)
     return false;
 #else
     static const int env = [] {
         const char* v = std::getenv("STRATA_BF16_TC");
-        return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 1;
+        return (v != nullptr && v[0] != '\0') ? std::atoi(v) : -1;
     }();
     if (env == 0) return false;
+    if (env < 0 && bf16_kqp_exact()) return false;
     static std::atomic<int> ok[64]{};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
@@ -2111,7 +2131,7 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
             const char* v = std::getenv("STRATA_ROUTER_WIDE");
             return v != nullptr && v[0] == '1' && v[1] == '\0';
         }();
-        if (router_wide) {
+        if (router_wide || bf16_kqp_exact()) {
             const cudaStream_t st = (cudaStream_t) stream;
             const dim3 grid((unsigned) n_out, (unsigned) ((n_tok + 15) / 16));
 #define STRATA_ROUTER_WIDE_CASE(N) case N: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 16, false, true>, grid, dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast()); break
@@ -2128,7 +2148,7 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
         }
     }
 #endif
-    if (n_tok >= 9 && n_tok <= 64 && n_in >= 64 && (n_in % 64) == 0 && (n_out % 16) == 0 && n_out >= 64 &&
+    if (n_tok >= 9 && n_tok <= STRATA_VERIFY_MAX_T && n_in >= 64 && (n_in % 64) == 0 && (n_out % 16) == 0 && n_out >= 64 &&
         (reinterpret_cast<uintptr_t>(w) & 3u) == 0 && bf16_tc_enabled()) {
         const cudaStream_t st_tc = (cudaStream_t) stream;
         const unsigned g_tc = (unsigned) ((n_out + 15) / 16);
@@ -2136,7 +2156,17 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
 #if !defined(__HIPCC__) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12000) && (STRATA_VERIFY_MAX_T >= 16)
         const int dsm_ks = bf16_tc_dsm_ks_mode();
         if (dsm_ks > 0 && n_out <= 512 && n_in >= 1024) {
-            dsm_ran = bf16_tc_dsm_ks_dispatch(dsm_ks, x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok, st_tc);
+            if (n_tok <= 64) {
+                dsm_ran = bf16_tc_dsm_ks_dispatch(dsm_ks, x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok, st_tc);
+            } else {
+                bool ok_all = true;
+                for (int t0 = 0; t0 < n_tok && ok_all; t0 += 64) {
+                    const int nt = (n_tok - t0) < 64 ? (n_tok - t0) : 64;
+                    ok_all = bf16_tc_dsm_ks_dispatch(dsm_ks, x + (size_t) t0 * (size_t) ldx, ldx, w,
+                                                     y + (size_t) t0 * (size_t) ldy, ldy, (int) n_in, (int) n_out, nt, st_tc);
+                }
+                dsm_ran = ok_all;
+            }
         }
 #endif
         const bool tc_ks_legacy = !dsm_ran && [] {

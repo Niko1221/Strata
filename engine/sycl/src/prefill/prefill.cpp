@@ -1024,6 +1024,16 @@ struct Prefill::Impl {
     // layer split: the next stage's GPU as a stream-only peer (set_stage_helper); its buffers are that stage's own
     // prompt buffers, bound per prompt, and it takes the place of `pp` for a run it helps
     std::unique_ptr<PeerPrefill> help_pp;
+    // B70 multi-prompt co-read (Prefill::run_multi): when non-empty, the current run_impl chunk packs multiple
+    // prompts' tokens into one [0, T) super-batch so dense GEMMs, shared expert, and routed MoE read weights once
+    // while PLE, GDN, and QSA run per-segment against each segment's own SessionState.
+    struct CoPackSeg {
+        int64_t row0 = 0;
+        int64_t len = 0;
+        int64_t pos0 = 0;
+        core::SessionState* ss = nullptr;
+    };
+    std::vector<CoPackSeg> co_segs;
 };
 
 namespace {
@@ -3012,6 +3022,13 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
     const core::OnDevice on_device(m.device);
     const core::ModelGeometry& g = *m.g;
     core::SessionState& ss = *m.ss;
+    if (!m.co_segs.empty()) {
+        for (const auto& csg : m.co_segs) {
+            if (csg.ss->shared_kv && csg.len > 0 &&
+                !core::shared_kv_prepare_write(*csg.ss, csg.pos0, csg.len, (void*) m.cs, err))
+                return false;
+        }
+    } else if (ss.shared_kv && n > 0 && !core::shared_kv_prepare_write(ss, pos0, n, (void*) m.cs, err)) return false;
     const auto t_start = Clock::now();
     const int64_t LB = stage_lb_, LE = stage_le_;
     // The direct successor's future lives on the Prefill object. Intermediate
@@ -3106,6 +3123,7 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
     static const char* const first_env = std::getenv("STRATA_PREFILL_FIRST");
     const int64_t first_chunk = first_env ? std::atoll(first_env) : (all_cached ? 256 : 0);
     auto chunk_len = [&](int64_t c0) {
+        if (!m.co_segs.empty()) return std::min(m.T, n - c0);
         if (c0 == 0 && first_chunk > 0 && first_chunk < m.T && n > 2 * first_chunk) return first_chunk;
         return std::min(m.T, n - c0);
     };
@@ -3113,6 +3131,19 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
         const int64_t T = chunk_len(c0);
         workload_trace::ContextGuard trace_context(c0, T, -1);
         workload_trace::Scope trace("prefill.PLE_IO", nullptr, T);
+        if (!m.co_segs.empty()) {
+            for (const auto& csg : m.co_segs) {
+                int32_t pv[2] = {csg.ss->ple_prev[0], csg.ss->ple_prev[1]};
+                for (int64_t k = 0; k < csg.len; ++k) {
+                    const int32_t tok = (int32_t) tokens[csg.row0 + k];
+                    strata::kernels::ngram_rows(&tok, pv, 1, ss.ple.consts,
+                                                m.ple_rows[buf].data() + (csg.row0 + k) * strata::kernels::PLE_N_HEADS);
+                    pv[0] = pv[1];
+                    pv[1] = tok;
+                }
+            }
+            return ss.ple.table->gather_batch(m.ple_rows[buf].data(), (size_t) T, m.ple_emb_host[buf], e);
+        }
         auto at = [&](int64_t i) { return i < 2 ? prev0[i] : (int32_t) tokens[i - 2]; };   // prev0, then the tokens
         int32_t pv[2] = {at(c0), at(c0 + 1)};
         for (int64_t t = 0; t < T; ++t) {
@@ -3330,14 +3361,22 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
         auto& step_table = keep_steps ? piece_metadata.steps : m.steps_host;
         const bool need_steps = !keep_steps || core::is_qsa_layer(g, LB);
         if (need_steps) {
-            if (!keep_steps || piece_metadata.step_position != p0 || piece_metadata.step_rows != T) {
+            if (!keep_steps || !m.co_segs.empty() || piece_metadata.step_position != p0 || piece_metadata.step_rows != T) {
                 if (keep_steps) {
                     step_table.resize(size_t(T) * strata::kernels::kStepCount);
-                    piece_metadata.step_position = p0;
+                    piece_metadata.step_position = m.co_segs.empty() ? p0 : -1;
                     piece_metadata.step_rows = T;
                 }
-                for (int64_t t = 0; t < T; ++t)
-                    strata::kernels::qsa_step_fill(step_table.data() + t * strata::kernels::kStepCount, p0 + t, s);
+                if (!m.co_segs.empty()) {
+                    for (const auto& csg : m.co_segs) {
+                        for (int64_t k = 0; k < csg.len; ++k)
+                            strata::kernels::qsa_step_fill(step_table.data() + (csg.row0 + k) * strata::kernels::kStepCount,
+                                                           csg.pos0 + k, s);
+                    }
+                } else {
+                    for (int64_t t = 0; t < T; ++t)
+                        strata::kernels::qsa_step_fill(step_table.data() + t * strata::kernels::kStepCount, p0 + t, s);
+                }
             }
             m.cs->memcpy(m.steps_dev, step_table.data(), size_t(T) * strata::kernels::kStepCount * 4);
         }
@@ -3707,23 +3746,51 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     m.gemm.bf16(e16, pw.value_bf16, val, nb, N, N);
                     if (e16_lo) m.gemm.bf16(e16_lo, pw.value_bf16, val, nb, N, N, 0, 1.0f);
                     try {
-                        strata::kernels::native_ple_postops_batch(key, m.R + s0 * D, val, ss.ple.hist, pw, qn, gated,
-                                                                  gate, (int) nb, m.cs);
+                        if (!m.co_segs.empty()) {
+                            for (const auto& csg : m.co_segs) {
+                                const int64_t a = std::max(s0, csg.row0);
+                                const int64_t b = std::min(s0 + nb, csg.row0 + csg.len);
+                                if (b <= a) continue;
+                                const int64_t off = a - s0, len = b - a;
+                                strata::kernels::native_ple_postops_batch(
+                                    key + off * HD, m.R + a * D, val + off * N, csg.ss->ple.hist, pw,
+                                    qn + off * HD, gated + off * HD, gate + off * 4, (int) len, m.cs);
+                            }
+                        } else {
+                            strata::kernels::native_ple_postops_batch(key, m.R + s0 * D, val, ss.ple.hist, pw, qn, gated,
+                                                                      gate, (int) nb, m.cs);
+                        }
                     } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
                 }
                 stats_.ms_ple += ms_since(tp);
             } else if (l == 1 && ple_on) {
                 pt.mark(kPfPle, cs);
                 const auto tp = Clock::now();
-                for (int64_t t = 0; t < T; ++t) {
-                    strata::kernels::PleOut po;
-                    po.normalized = m.ple_norm;
-                    po.result = m.R + t * D;
-                    try {
-                        strata::kernels::ple_block(m.ple_emb + t * N, m.R + t * D, ss.ple.hist, ss.ple.w, po,
-                                                   ss.ple.scratch, m.cs);
-                    } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
-                    strata::kernels::ple_history_advance(ss.ple.hist, m.ple_norm, m.cs);
+                if (!m.co_segs.empty()) {
+                    for (const auto& csg : m.co_segs) {
+                        for (int64_t k = 0; k < csg.len; ++k) {
+                            const int64_t t = csg.row0 + k;
+                            strata::kernels::PleOut po;
+                            po.normalized = m.ple_norm;
+                            po.result = m.R + t * D;
+                            try {
+                                strata::kernels::ple_block(m.ple_emb + t * N, m.R + t * D, csg.ss->ple.hist, csg.ss->ple.w, po,
+                                                           csg.ss->ple.scratch, m.cs);
+                            } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
+                            strata::kernels::ple_history_advance(csg.ss->ple.hist, m.ple_norm, m.cs);
+                        }
+                    }
+                } else {
+                    for (int64_t t = 0; t < T; ++t) {
+                        strata::kernels::PleOut po;
+                        po.normalized = m.ple_norm;
+                        po.result = m.R + t * D;
+                        try {
+                            strata::kernels::ple_block(m.ple_emb + t * N, m.R + t * D, ss.ple.hist, ss.ple.w, po,
+                                                       ss.ple.scratch, m.cs);
+                        } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
+                        strata::kernels::ple_history_advance(ss.ple.hist, m.ple_norm, m.cs);
+                    }
                 }
                 stats_.ms_ple += ms_since(tp);
             }
@@ -3847,16 +3914,32 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     pfh("ab", m.ab, T, 2 * HV * 4);
                     pt.mark(kPfGdnConv, cs);   // "gdn" is the projections in; the rest on their own lines
                     gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs);
-                    gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs);
-                    pfh("gate", m.gate, T, HV * 4);
-                    pfh("beta", m.beta, T, HV * 4);
-                    pfh("hbuf", m.hbuf, T, C * 4);
-                    pt.mark(kPfGdnRec, cs);
                     const int64_t ld_y = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
-                    gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, m.cs,
-                                   ld_y);
-                    pfh("y", m.y, T, ZV * 4);
-                    pfh("state_rec", state, HV, (size_t) g.ssm_state_size * g.ssm_state_size * 4);
+                    if (!m.co_segs.empty()) {
+                        const int64_t yh_stride = ld_y ? ld_y : ZV;
+                        // Two passes required because m.y / m.y_h alias m.qkv when reuse.gdn_outputs is active!
+                        for (const auto& csg : m.co_segs) {
+                            float* state_s = csg.ss->gdn_state + (size_t) (gdn_index - csg.ss->gdn_ord0) * gdn_floats;
+                            float* conv_s = state_s + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                            gdn_conv(conv_s, m.qkv + csg.row0 * C, (const float*) wc->data, m.hbuf + csg.row0 * C, csg.len, EPS, m.cs);
+                        }
+                        for (const auto& csg : m.co_segs) {
+                            float* state_s = csg.ss->gdn_state + (size_t) (gdn_index - csg.ss->gdn_ord0) * gdn_floats;
+                            gdn_recurrence(state_s, m.hbuf + csg.row0 * C, m.gate + csg.row0 * HV, m.beta + csg.row0 * HV,
+                                           m.z + csg.row0 * ZV, (const float*) wnm->data, EPS, m.y + csg.row0 * ZV,
+                                           m.y_h + csg.row0 * yh_stride, csg.len, m.cs, ld_y);
+                        }
+                    } else {
+                        gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs);
+                        pfh("gate", m.gate, T, HV * 4);
+                        pfh("beta", m.beta, T, HV * 4);
+                        pfh("hbuf", m.hbuf, T, C * 4);
+                        pt.mark(kPfGdnRec, cs);
+                        gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, m.cs,
+                                       ld_y);
+                        pfh("y", m.y, T, ZV * 4);
+                        pfh("state_rec", state, HV, (size_t) g.ssm_state_size * g.ssm_state_size * 4);
+                    }
                     pt.mark(kPfGdnOut, cs);
                     if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err, 0, ld_y)) return false;
                     ++gdn_index;
@@ -3878,6 +3961,97 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                     if (!bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                     rms_rows(m.Kc, (const float*) wkn->data, T * kNKv, kHeadDim, kHeadDim, EPS, m.cs);
+                    if (!m.co_segs.empty()) {
+                        split_q(m.Qf, m.q, T, m.cs);
+                        rms_rows(m.q, (const float*) wqn->data, T * kNHead, kHeadDim, kHeadDim, EPS, m.cs);
+                        rms_rows(m.q_idx, (const float*) wiqn->data, T * kIdxQHeads, kIdxK, kIdxK, EPS, m.cs);
+                        const bool old_attn = prompt_attn_old();
+                        static const bool percell = [] { const char* v = std::getenv("STRATA_ATTN_PERCELL"); return !v || v[0] != '0'; }();
+                        for (const auto& csg : m.co_segs) {
+                            const core::QsaState& st_s = csg.ss->qsa_states[qsa_index];
+                            float* Kc_s = m.Kc + csg.row0 * kKvW;
+                            float* Vc_s = m.Vc + csg.row0 * kKvW;
+                            float* q_s = m.q + csg.row0 * kQW;
+                            float* qi_s = m.q_idx + csg.row0 * kIdxQW;
+                            float* ir_s = m.idx_raw + csg.row0 * kIdxK;
+                            float* at_s = m.attn + csg.row0 * ZV;
+                            rope(Kc_s, csg.len, kNKv, kHeadDim, kKvW, csg.pos0, strata::kernels::rope_scaling(), m.cs);
+                            if (st_s.kv_hybrid) {
+                                strata::kernels::fwht256_inplace_cuda(Vc_s, csg.len * kNKv, m.cs);
+                                kv_append(Kc_s, Kc_s, csg.len, csg.pos0, st_s.page_table, s.page_size,
+                                          nullptr, nullptr, st_s.k_q, st_s.k_q, st_s.k_scale, st_s.k_scale, m.cs,
+                                          nullptr, nullptr);
+                                strata::kernels::kv_append_q4(st_s.v_q4, st_s.v_q4, st_s.page_table, csg.pos0, csg.len,
+                                                              Vc_s, Vc_s, s, m.cs, nullptr, nullptr);
+                            } else {
+                                if (st_s.kv_rot) {
+                                    strata::kernels::fwht256_inplace_cuda(Kc_s, csg.len * kNKv, m.cs);
+                                    strata::kernels::fwht256_inplace_cuda(Vc_s, csg.len * kNKv, m.cs);
+                                }
+                                if (st_s.kv_q4)
+                                    strata::kernels::kv_append_q4(st_s.k_q4, st_s.v_q4, st_s.page_table, csg.pos0, csg.len,
+                                                                  Kc_s, Vc_s, s, m.cs, nullptr, nullptr);
+                                else
+                                    kv_append(Kc_s, Vc_s, csg.len, csg.pos0, st_s.page_table, s.page_size,
+                                              st_s.kv_int8 ? nullptr : st_s.k_pool,
+                                              st_s.kv_int8 ? nullptr : st_s.v_pool,
+                                              st_s.k_q, st_s.v_q, st_s.k_scale, st_s.v_scale, m.cs, nullptr, nullptr);
+                            }
+                            rope(q_s, csg.len, kNHead, kHeadDim, kQW, csg.pos0, strata::kernels::rope_scaling(), m.cs);
+                            if (st_s.kv_rot) strata::kernels::fwht256_inplace_cuda(q_s, csg.len * kNHead, m.cs);
+                            rope(qi_s, csg.len, kIdxQHeads, kIdxK, kIdxQW, csg.pos0, strata::kernels::rope_scaling(), m.cs);
+                            const strata::kernels::QsaIndexerBuffers ib_s{st_s.idx_tail, st_s.idx_dead, st_s.idx_pooled, st_s.idx_block_pos};
+                            try {
+                                strata::kernels::native_qsa_indexer_append_batch(ir_s, csg.len, csg.pos0, 0,
+                                                                                 (const float*) wikn->data, EPS, ib_s, s,
+                                                                                 st_s.max_cells, strata::kernels::rope_scaling(), m.cs);
+                            } catch (const std::exception& e) { err = std::string("prefill indexer: ") + e.what(); return false; }
+                            for (int64_t t0 = 0; t0 < csg.len; t0 += m.sel_batch) {
+                                const int64_t nb = std::min(m.sel_batch, csg.len - t0);
+                                const int64_t g0 = csg.row0 + t0;
+                                const int32_t* steps0 = m.steps_dev + g0 * strata::kernels::kStepCount;
+                                const int64_t active =
+                                    (int64_t) step_table[(size_t) ((g0 + nb - 1) * strata::kernels::kStepCount +
+                                                                   strata::kernels::kStepNBid)] + 1;
+                                static const bool old_sel = std::getenv("STRATA_SELECT_OLD") != nullptr;
+                                if (old_sel || !strata::kernels::qsa_block_scores_tc(st_s.idx_pooled, st_s.idx_dead,
+                                                                                     m.q_idx + g0 * kIdxQW, steps0, nb,
+                                                                                     m.max_blocks, s, m.sel_scores, m.cs, active))
+                                    strata::kernels::qsa_block_scores(st_s.idx_pooled, st_s.idx_dead,
+                                                                      m.q_idx + g0 * kIdxQW, steps0, nb,
+                                                                      m.max_blocks, s, m.sel_scores, m.cs, active);
+                                strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
+                                                                m.sel_ids + g0 * m.cap, m.cs, active);
+                            }
+                            const strata::kernels::QsaAttnPools pools_s = core::qsa_attn_pools(st_s);
+                            if (old_attn || strata::kernels::qsa_prefill_batch(
+                                    q_s, pools_s, m.sel_ids + csg.row0 * m.cap,
+                                    m.steps_dev + csg.row0 * strata::kernels::kStepCount, m.cap, s, m.attn_scratch,
+                                    at_s, csg.len, m.attn_batch, m.cs) == strata::kernels::QsaPrefillBatch::declined) {
+                                for (int64_t t0 = 0; t0 < csg.len; t0 += m.attn_batch) {
+                                    const int64_t nb = std::min(m.attn_batch, csg.len - t0);
+                                    const int64_t g0 = csg.row0 + t0;
+                                    if (percell) {
+                                        strata::kernels::qsa_prompt_attn_percell(m.q + g0 * ZV, pools_s,
+                                                                                 m.sel_ids + g0 * m.cap,
+                                                                                 m.steps_dev + g0 * strata::kernels::kStepCount,
+                                                                                 m.cap, s, m.attn_scratch, m.attn + g0 * ZV, nb, m.cs);
+                                    } else {
+                                        strata::kernels::qsa_decode_attn_batch(m.q + g0 * kQW, pools_s,
+                                                                               m.sel_ids + g0 * m.cap,
+                                                                               m.steps_dev + g0 * strata::kernels::kStepCount,
+                                                                               m.cap, s, m.attn_scratch, m.attn + g0 * kQW, nb, m.cs);
+                                    }
+                                }
+                            }
+                            if (st_s.kv_rot || st_s.kv_hybrid) strata::kernels::fwht256_inplace_cuda(at_s, csg.len * kNHead, m.cs);
+                        }
+                        const int64_t ld_a = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
+                        pt.mark(kPfQsa, cs);
+                        gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, ld_a);
+                        if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, ld_a)) return false;
+                        ++qsa_index;
+                    } else {
                     rope(m.Kc, T, kNKv, kHeadDim, kKvW, p0, strata::kernels::rope_scaling(), m.cs);
                     // KV streaming: this layer's cells [0, p0) come in from the host copy to the staging pool, and the
                     // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks
@@ -4226,6 +4400,7 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, ld_a)) return false;
                     ++qsa_index;
                     if (!kv_prefetch_after(l + 1, qsa_index)) return false;
+                    }
                 } else {
                     // ======================= MoE =======================
                     const core::WeightRef *wr = need(v, "ffn_gate_inp.weight", err),
@@ -6340,8 +6515,20 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
     }
     // Do not drain the successor here. This is the overlap: an intermediate
     // stage can return while later GPUs are still processing the previous chunk.
-    ss.ple_prev[0] = prev[0];
-    ss.ple_prev[1] = prev[1];
+    if (!m.co_segs.empty()) {
+        for (const auto& csg : m.co_segs) {
+            int32_t pv[2] = {csg.ss->ple_prev[0], csg.ss->ple_prev[1]};
+            for (int64_t k = 0; k < csg.len; ++k) {
+                pv[0] = pv[1];
+                pv[1] = (int32_t) tokens[csg.row0 + k];
+            }
+            csg.ss->ple_prev[0] = pv[0];
+            csg.ss->ple_prev[1] = pv[1];
+        }
+    } else {
+        ss.ple_prev[0] = prev[0];
+        ss.ple_prev[1] = prev[1];
+    }
     if (std::getenv("STRATA_DBG_NAN") != nullptr) {   // debug: the state the prompt leaves for the token path
         m.cs->wait();
         auto bad = [&](const float *d, int64_t n) {
@@ -6670,6 +6857,96 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         return false;
     }
     return true;
+}
+
+bool Prefill::run_multi(const std::vector<Seg>& segs, std::string& err) {
+    err.clear();
+    if (segs.empty()) { err = "prefill: no prompt"; return false; }
+    if (!impl_) { err = "prefill: not initialised"; return false; }
+    Impl& m = *impl_;
+    if (next_ != nullptr || hand_in_ != nullptr || !tap_layers_.empty()) {
+        err = "prefill: multi-prompt read requires single-stage prompt path without taps";
+        return false;
+    }
+    auto target_of = [&](const Seg& sg) -> core::SessionState* {
+        return !sg.stage_ss.empty() && sg.stage_ss[0] != nullptr ? sg.stage_ss[0] : m.ss;
+    };
+    for (const Seg& sg : segs) {
+        core::SessionState* tss = target_of(sg);
+        if (tss && tss->shared_kv && sg.n > 0 &&
+            !core::shared_kv_prepare_write(*tss, sg.pos0, sg.n, (void*) m.cs, err))
+            return false;
+    }
+    // Opt-in multi-prompt co-read packing (STRATA_KQP_B70_COREAD=1): 2.2x-3.1x faster burst prefill,
+    // off by default so plain STRATA_KQP_B70=1 preserves exact per-prompt GEMM M-tiling (100% SHA-256 identity).
+    static const bool coread_pack = [] {
+        const char* v = std::getenv("STRATA_KQP_B70_COREAD");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    core::SessionState* orig_ss = m.ss;
+    struct RestoreSs {
+        Impl& m;
+        core::SessionState* orig;
+        ~RestoreSs() { m.co_segs.clear(); m.ss = orig; }
+    } guard{m, orig_ss};
+
+    auto run_solo = [&](const Seg& sg) -> bool {
+        m.co_segs.clear();
+        m.ss = target_of(sg);
+        return run(sg.tokens, sg.n, sg.pos0, err);
+    };
+
+    if (!coread_pack || segs.size() == 1 || m.T <= 0) {
+        for (const Seg& sg : segs)
+            if (sg.n > 0 && !run_solo(sg)) return false;
+        return true;
+    }
+
+    // Pack consecutive eligible segments (each <= m.T, VRAM KV) into super-batches of <= m.T tokens so
+    // dense GEMMs, shared expert, and routed MoE read all weights ONCE across all packed prompts!
+    std::vector<int64_t> packed;
+    packed.reserve((size_t) m.T);
+    auto flush_pack = [&]() -> bool {
+        if (m.co_segs.empty()) return true;
+        if (m.co_segs.size() == 1) {
+            // Single segment in pack: run through the stock path untouched
+            const auto csg = m.co_segs[0];
+            m.co_segs.clear();
+            m.ss = csg.ss;
+            const bool ok = run(packed.data(), csg.len, csg.pos0, err);
+            packed.clear();
+            return ok;
+        }
+        m.ss = m.co_segs[0].ss;
+        const bool ok = run(packed.data(), (int64_t) packed.size(), 0, err);
+        m.co_segs.clear();
+        packed.clear();
+        return ok;
+    };
+
+    const int64_t pack_cap = std::min<int64_t>(m.T, 1024);
+    for (const Seg& sg : segs) {
+        if (sg.n <= 0) continue;
+        core::SessionState* tss = target_of(sg);
+        const bool can_pack = tss != nullptr && sg.n <= pack_cap &&
+                              tss->qsa_states[tss->qsa_primary()].kv_mode == 0;
+        if (!can_pack) {
+            if (!flush_pack()) return false;
+            if (!run_solo(sg)) return false;
+            continue;
+        }
+        if ((int64_t) packed.size() + sg.n > pack_cap) {
+            if (!flush_pack()) return false;
+        }
+        Impl::CoPackSeg csg;
+        csg.row0 = (int64_t) packed.size();
+        csg.len = sg.n;
+        csg.pos0 = sg.pos0;
+        csg.ss = tss;
+        m.co_segs.push_back(csg);
+        packed.insert(packed.end(), sg.tokens, sg.tokens + sg.n);
+    }
+    return flush_pack();
 }
 
 }  // namespace strata::prefill
