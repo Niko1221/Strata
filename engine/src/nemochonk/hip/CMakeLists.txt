@@ -98,7 +98,7 @@ add_library(ncx_zstd STATIC
   ${_ncx_zd}/decompress/zstd_decompress.c ${_ncx_zd}/decompress/zstd_decompress_block.c)
 target_include_directories(ncx_zstd PUBLIC ${_ncx_zd} ${_ncx_zd}/common ${_ncx_zd}/decompress)
 target_compile_definitions(ncx_zstd PRIVATE ZSTD_DISABLE_ASM=1)
-set(_ncx_cu ${_nc_dir}/ncx/ncx_main.cu ${_nc_dir}/ncx/ncx_kernels.cu)
+set(_ncx_cu ${_nc_dir}/ncx/ncx_main.cu ${_nc_dir}/ncx/ncx_kernels.cu ${_nc_dir}/ncx/ncx_peer.cu)
 set_source_files_properties(${_ncx_cu} PROPERTIES LANGUAGE HIP)
 set(_ncx_vis ${_nc_dir}/ncx/ncx_vision.cu)
 set_source_files_properties(${_ncx_vis} PROPERTIES LANGUAGE HIP)
@@ -135,3 +135,8 @@ if(_nc_is_x86)
 endif()
 target_link_libraries(ncx_cpuexp PUBLIC Threads::Threads)
 target_link_libraries(ncx PRIVATE ncx_cpuexp)
+
+# naming: the ncx runtime ships as strata-nemochonk (--serve / --version / --info entry points); the PR #10138 engine exe is built as strata-nemochonk-pr
+set_target_properties(ncx PROPERTIES OUTPUT_NAME strata-nemochonk)
+set_target_properties(strata-nemochonk PROPERTIES OUTPUT_NAME strata-nemochonk-pr)
+target_compile_definitions(ncx PRIVATE NCX_VERSION="${NEMOCHONK_VERSION}")

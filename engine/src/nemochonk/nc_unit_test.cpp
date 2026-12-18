@@ -1623,6 +1623,26 @@ static bool test_eprof_peer_interleave_placement() {
     return true;
 }
 
+// Regression (fork PR #67): the top 24 SplitMix bits 0xFFFFFF + 0.5 round to 1.0 in float, -logf(-logf(1)) = +inf, and a token with
+// logit -20 beat logit 0. With the draw clamped below 1 the logit-0 token must win for this seed.
+static bool test_gumbel_top_draw_clamp() {
+    float h[2] = {-20.0f, 0.0f};
+    float* d_logits = nullptr;
+    float* d_val = nullptr;
+    int32_t* d_id = nullptr;
+    cudaMalloc(&d_logits, sizeof(h));
+    cudaMalloc(&d_val, 64 * sizeof(float));
+    cudaMalloc(&d_id, 64 * sizeof(int32_t));
+    cudaMemcpy(d_logits, h, sizeof(h), cudaMemcpyHostToDevice);
+    nc_sample_gumbel_f32(d_logits, 2, 1.0f, 0.0f, 0x70c243c2e68f4879ULL, d_id, d_val, nullptr);
+    int32_t id = -1;
+    cudaMemcpy(&id, d_id, sizeof(int32_t), cudaMemcpyDeviceToHost);
+    cudaFree(d_logits); cudaFree(d_val); cudaFree(d_id);
+    const bool ok = (id == 1);
+    std::printf("[%s] Gumbel sampler top-draw clamp (seed 0x70c243c2e68f4879, logits [-20, 0]): picked %d\n", ok ? "PASS/CHECK" : "FAIL", (int)id);
+    return ok;
+}
+
 static bool test_gpu_sampling() {
     const int V = 262144;
     std::vector<float> h_logits(V, -20.0f);
@@ -2962,6 +2982,7 @@ int main() {
     ok &= test_elastic_vmm();
     ok &= test_eprof_peer_interleave_placement();
     ok &= test_gpu_sampling();
+    ok &= test_gumbel_top_draw_clamp();
     ok &= test_mxfp4_tc_grouped_parity();
     ok &= test_mmproj_gguf();
     ok &= test_dsa_indexer_tc_parity();

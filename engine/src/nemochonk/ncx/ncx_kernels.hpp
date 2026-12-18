@@ -20,6 +20,8 @@ struct ExpertScratch {
     float* a = nullptr;   // [P,4096] (unused since the activation is fused into the w2 kernel)
     const __nv_bfloat16* z = nullptr;  // latent input of the current call
     float* y = nullptr;   // [P,768]
+    int8_t* aq = nullptr; // [P,8192] activation planes of the second matrix (Ampere int8 expert path, ncx_sm86_experts.cuh)
+    float* as = nullptr;  // [P,32] its per-128 scales
 };
 
 void launch_decode_bf16(int code, const uint8_t* src, int rows, int cols, bool fwht, const uint8_t* e8p,
@@ -29,6 +31,8 @@ void launch_decode_f32(int code, const uint8_t* src, int rows, int cols, bool fw
 void launch_gather_embed(const __nv_bfloat16* table, const int* d_ids, int T, int H, __nv_bfloat16* out, cudaStream_t st);
 extern void (*g_probe)(const char*);
 extern int g_expert_mode;
+extern int g_trunk_dp;  // Ampere class: dp4a single-token trunk GEMV (ncx_sm86_trunk.cuh)
+extern int g_expert_i8;  // Ampere class (ncx_sm86_experts.cuh): 1 = int8 activations, 2 = 16-bit activations (two int8 planes); needs ExpertScratch::aq / as
 void set_expert_shapes(int w1r, int w2p, int int8);
 void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaStream_t st);
 void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale,
@@ -36,6 +40,7 @@ void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pair
 void launch_expert_combine(const float* y, const float* wts, int T, int K10, __nv_bfloat16* z_out, cudaStream_t st);
 void launch_relayout_s8(const uint8_t* raw, size_t nsb, int8_t* q, float* sc, cudaStream_t st);
 void launch_xprep(const __nv_bfloat16* x, int M, int K, bool fwht, float* xh, cudaStream_t st);
+void launch_xprep_act(const __nv_bfloat16* x, int M, int K, bool fwht, float cs, float* xh, cudaStream_t st);
 void launch_gemv_q8_bf16(const int8_t* q, const float* sc, const float* xh, int M, int N, int K, __nv_bfloat16* y, cudaStream_t st);
 void launch_gemv_q8_f32(const int8_t* q, const float* sc, const float* xh, int M, int N, int K, float* y, cudaStream_t st);
 bool gemv_fused_supported(int K);
@@ -46,6 +51,8 @@ void launch_gemv_q8f_bf16(const int8_t* q, const float* sc, const __nv_bfloat16*
                           cudaStream_t st);
 void launch_gemv_q8f_f32(const int8_t* q, const float* sc, const __nv_bfloat16* x, int N, int K, bool fwht, float* y, cudaStream_t st);
 void launch_dequant_q8(const int8_t* q, const float* sc, int N, int K, bool fwht, __nv_bfloat16* out, cudaStream_t st);
+void launch_sort_topk_rows(int32_t* rows, int nrows, int topk, cudaStream_t st);
+void launch_topk_det(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st);
 void launch_routed_experts(const ExpDesc* tab, const int* d_ids, const float* d_wts, const __nv_bfloat16* z, int T,
                            int K10, float clamp_scale, const uint8_t* e8p, ExpertScratch& sc, __nv_bfloat16* z_out,
                            cudaStream_t st);

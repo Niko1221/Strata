@@ -35,8 +35,8 @@ void Tables::build(const uint8_t* e8p) {
             s3_hi[i][k] = ((i >> k) & 1) ? 4.0f : 0.0f;
         }
         for (int k = 0; k < 4; ++k) s3_lo[i][k] = (float)((i >> (2 * k)) & 3) - 3.5f;
-        mx_one[i] = std::ldexp(1.0f, i - 127);
-        mx_half[i] = std::ldexp(1.0f, i - 128);
+        mx_one[i] = i == 255 ? 0.0f : std::ldexp(1.0f, i - 127);
+        mx_half[i] = i == 255 ? 0.0f : std::ldexp(1.0f, i - 128);
     }
 }
 
