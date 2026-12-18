@@ -162,6 +162,7 @@ from serve import inkling_dialect  # noqa: E402
 from serve import ling32_kind  # noqa: E402
 from serve import ling32_dialect  # noqa: E402
 from serve import qwen4_kind  # noqa: E402
+from serve import nemochonk_kind  # noqa: E402
 from serve import hip_graph_env  # noqa: E402
 from serve import kqp_default  # noqa: E402
 from serve import qwen4_dialect  # noqa: E402
@@ -1419,9 +1420,10 @@ class StrataEngine:
         from strata_control import qwen4_family as _q4fam
         self.q4s_engine = _q4fam.program_of(exe) == _q4fam.STRATA_PROGRAM   # 0.2.34 moved the program name into qwen4_family (is_strata_q4_exe is gone)
         self.ling32_engine = ling32_kind.is_ling32_exe(exe)      # Ling-3.2-Air (serve/ling32_kind.py): one request at a time, a memory tier, no logprobs, no logit bias, no penalties
+        self.nemochonk_engine = nemochonk_kind.is_nemochonk_exe(exe)   # NemoChonk-Nano-95B-A7B (serve/nemochonk_kind.py): one request at a time, no logprobs, no logit bias
         self.stat = {}                   # the last request's STAT line (Ling: lookahead hit rate, bytes per token, tok/s), see ling32_kind.parse_stat
         self.session_save_reclaim = '--session-save-reclaim' in args
-        paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack", "--output-language") or (self.ling32_engine and k == "--model")}
+        paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack", "--output-language") or ((self.ling32_engine or self.nemochonk_engine) and k == "--model")}
         self.model_path = paths.get("--model") or paths.get("--native") or paths.get("--pack", "pack/full")
         self.output_language = paths.get("--output-language", "model-default")
         self.log_path = log
@@ -4988,7 +4990,7 @@ def mtp_retry_args(cfg: dict, exe: str | None, extra: list[str] | None = None) -
     """The arguments to start again with when an Auto start that picked DFlash2 ends before the engine is ready: the same start with the MTP (or no drafter, when
     the MTP layer is not on this computer). None when there is nothing to retry: the person named DFlash2 themselves (that start fails with its reason, as it
     should), the choice was not DFlash2, or the MTP arguments are the same. Builds the arguments without any line or note (engine_args announce=False)."""
-    if hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg) or ling32_kind.is_ling32(cfg):
+    if hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg) or ling32_kind.is_ling32(cfg) or nemochonk_kind.is_nemochonk(cfg):
         return None
     if drafting.normalize(cfg.get("drafting")) != "auto" or "args" not in cfg or drafting.q4_lite_draft_mode(cfg) == "dflash2":
         return None
@@ -5006,7 +5008,7 @@ def nodraft_retry_args(cfg: dict, exe: str | None, extra: list[str] | None = Non
     """The arguments to start again with when an Auto start ends before the engine is ready because a card ran out of memory: the same start with no drafter
     (the draft layer and DFlash2's buffers are the biggest optional part on a card that is short), never the MTP in place of DFlash2.  None when the drafting
     was not Auto (the person named a drafter: that start fails with the engine's reason), when the first start has no drafter anyway, or when nothing differs."""
-    if hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg) or ling32_kind.is_ling32(cfg):
+    if hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg) or ling32_kind.is_ling32(cfg) or nemochonk_kind.is_nemochonk(cfg):
         return None
     if drafting.normalize(cfg.get("drafting")) != "auto" or "args" not in cfg or drafting.q4_lite_draft_mode(cfg) == "dflash2":
         return None
@@ -5091,7 +5093,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         raise ValueError("projection requested without a verified control vector")
     if requested and (cfg.get("split_fallback") or cfg.get("replicas") or cfg.get("arch") not in
                       (None, "", "qwen4exp", "qwen38_dense") or hy4_kind.is_hy4(cfg) or
-                      inkling_kind.is_inkling(cfg) or ling32_kind.is_ling32(cfg) or qwen4_kind.is_qwen4(cfg)):
+                      inkling_kind.is_inkling(cfg) or ling32_kind.is_ling32(cfg) or qwen4_kind.is_qwen4(cfg) or nemochonk_kind.is_nemochonk(cfg)):
         raise ValueError("control vector unsupported for selected adapter or fallback")
     argv = _adapter_args(cfg, exe, announce=announce)
     if control_vector.split(argv)[1] != requested:
@@ -5115,6 +5117,8 @@ def _adapter_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -
         return inkling_kind.engine_args(cfg, exe, announce=announce)
     if ling32_kind.is_ling32(cfg):               # the Ling-3.2-Air engine takes its own flags (serve/ling32_kind.py)
         return ling32_kind.engine_args(cfg, exe, announce=announce)
+    if nemochonk_kind.is_nemochonk(cfg):         # the NemoChonk engine takes its own flags (serve/nemochonk_kind.py)
+        return nemochonk_kind.engine_args(cfg, exe, announce=announce)
     args = list(cfg["args"])
     # "user_args" (strata_control/user_args.py): the options the person set by hand, over the generated ones at every start,
     # so a setup run or the app rewriting "args" cannot undo them (#3216 #3215 #3270)
@@ -6396,6 +6400,7 @@ def refuse_for_split(engine, req: dict) -> None:
     hy4_kind.refuse(engine, req)
     inkling_kind.refuse(engine, req)
     ling32_kind.refuse(engine, req)
+    nemochonk_kind.refuse(engine, req)
     if not getattr(engine, "split_engine", False):
         return
     if top_logprobs(req) is not None:
@@ -6681,6 +6686,7 @@ class Service:
         self.hy4 = getattr(engine, "hy4_engine", False) is True      # the Hy4-Flash engine: its end tokens, its tagged texts that stay text in a message
         self.inkling = getattr(engine, "inkling_engine", False) is True   # the Inkling-2-Mini engine: its end tokens & channel tags
         self.ling32 = getattr(engine, "ling32_engine", False) is True    # the Ling-3.2-Air engine: its end tokens, its tagged texts that stay text in a message
+        self.nemochonk = getattr(engine, "nemochonk_engine", False) is True   # the NemoChonk engine: its template writes no reasoning markers
         if self.ling32:
             self.stop_ids |= ling32_kind.end_ids(tokenizer)
             self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())) + ling32_kind.literal_tags(tokenizer))
@@ -13069,7 +13075,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     split_joined_args(cfg)
     if control_vector.split(native_merged_args(cfg))[1] and (a.engine != "strata" or a.slot_save_path or cfg.get("slot_save_path")):
         ap.error("control vectors require native execution without external slot save/restore")
-    if a.config and a.engine == "strata" and not hy4_kind.is_hy4(cfg) and not inkling_kind.is_inkling(cfg) and not ling32_kind.is_ling32(cfg):     # (custom shape engines have no Flash-Next tuning knobs)
+    if a.config and a.engine == "strata" and not hy4_kind.is_hy4(cfg) and not inkling_kind.is_inkling(cfg) and not ling32_kind.is_ling32(cfg) and not nemochonk_kind.is_nemochonk(cfg):     # (custom shape engines have no Flash-Next tuning knobs)
         cfg = apply_saved_tuning(cfg)
     attestation_key = os.environ.pop("STRATA_OWNER_ATTEST_KEY", None)
     launch_attestation = None
@@ -13386,7 +13392,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         svc.model_arch = cfg.get("arch") or "qwen4exp"
-        svc.set_family("hy4" if svc.hy4 else "inkling2" if svc.inkling else "ling32" if svc.ling32 else "hy4-flash" if svc.model_arch == "hy4-flash" else "deepseek41" if svc.model_arch == "deepseek41"
+        svc.set_family("hy4" if svc.hy4 else "inkling2" if svc.inkling else "ling32" if svc.ling32 else "nemochonk" if svc.nemochonk else "hy4-flash" if svc.model_arch == "hy4-flash" else "deepseek41" if svc.model_arch == "deepseek41"
                        else "qwen4" if qwen4_kind.is_qwen4(cfg) or getattr(svc.template, "_is_qwen4", False) else None)
         if svc.hy4:
             svc._force_text = hy4_dialect.force_text

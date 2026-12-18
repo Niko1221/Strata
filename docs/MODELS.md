@@ -1,4 +1,4 @@
-﻿# Which model? Sizes, versions and what fits
+# Which model? Sizes, versions and what fits
 
 This page helps you choose a model and check that your computer can run it. It covers
 Qwen3.8-Flash-Next (and its variants), Qwen3.6-35B-A3B, Ornith-1.5-35B-A3B, Tencent Hy4-Flash, and Inkling-2-Mini. For installing, see [INSTALL.md](INSTALL.md).
@@ -516,6 +516,11 @@ and 7B active, with up to 1,048,576 tokens of context. Its file says `nemochonk`
 **Strata reads the file but does not run it yet.** This version checks the model's metadata and its
 tensor layout, and lists the family as unavailable with that reason. It is not offered for download,
 and no engine is installed for it. `strata --families` lists what this build runs.
+
+**GSQ-RCO packs work without a separate reader.** GSQ-RCO is a name for GGUF packs of the standard
+i-quant types (IQ1_M, IQ2_XXS, IQ2_XS, IQ3_S and their siblings), not a new type. The NemoChonk
+runner dequantizes one row at a time through the same path for all of them, and its CUDA path reads
+the same types in their GGUF form through the engine's native GEMV kernels.
 
 ## Adding or switching models
 

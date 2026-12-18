@@ -88,6 +88,18 @@ DEEPSEEK3_PATTERNS = (
 )
 
 
+# Mistral's Tekken pre-tokenizer, transcribed from llama.cpp master src/llama-vocab.cpp,
+# case LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3 (fetched 2026-12-19): Tekken's case-run arms, and digits split into
+# RIGHT-ALIGNED groups of three ("...|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}|...").
+# NemoChonk-Nano-95B-A7B's GGUF says tokenizer.ggml.pre = "tekken-num3".  The oracle's capturing groups are
+# written non-capturing here (same matches; findall would return group tuples otherwise).
+TEKKEN_NUM3_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?(?:(?=[\p{L}\p{M}])[^a-z])*(?:(?=[\p{L}\p{M}])[^A-Z])+"
+    r"|[^\r\n\p{L}\p{N}]?(?:(?=[\p{L}\p{M}])[^a-z])+(?:(?=[\p{L}\p{M}])[^A-Z])*"
+    r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+
 # Inkling-2-Mini pre-tokenizer: o200k regex before byte-level BPE with ignore_merges.
 O200K_PATTERN = (
     r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
@@ -174,6 +186,8 @@ def pre_tokenizer_kind(pre) -> str | None:
         return "ling32"
     if p.startswith("deepseek") or p in DEEPSEEK3_PRES:
         return "deepseek3"
+    if p in ("tekken", "tekken-num3"):
+        return "tekken"
     if p in O200K_PRES:
         return "o200k"
     return None
@@ -238,6 +252,9 @@ class Tokenizer:
             self._split = self._re.findall
         elif pre_tokenizer_kind(pre) == "ling32":
             self._re = regex.compile(LING32_PATTERN)
+            self._split = self._re.findall
+        elif pre_tokenizer_kind(pre) == "tekken":
+            self._re = regex.compile(TEKKEN_NUM3_PATTERN)
             self._split = self._re.findall
         elif pre_tokenizer_kind(pre) == "inkling2":
             self._re = regex.compile(O200K_PATTERN)
