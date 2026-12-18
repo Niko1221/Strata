@@ -37,8 +37,9 @@ class FitNumber(unittest.TestCase):
         for build in ("Compact", "Balanced", "UD-Q4_K_XL"):
             for gib in (12.0, 16.0, 24.0):
                 self.assertTrue(qwen4_fit.mtp_auto_on(gib, False, build, "NVIDIA GeForce RTX 4090", "cuda"), (build, gib))
-        for backend in (None, "hip", "metal"):
+        for backend in (None, "metal"):
             self.assertTrue(qwen4_fit.mtp_auto_on(24.0, False, "Ultra", "AMD Radeon", backend), backend)
+        self.assertFalse(qwen4_fit.mtp_auto_on(24.0, False, "Ultra", "AMD Radeon", "hip"))      # AMD has its own rule for a spilled tier (test_qwen4_hip_spill_plain.py)
         self.assertFalse(qwen4_fit.mtp_auto_on(24.0, False, "Ultra", "Intel Arc", "sycl"))        # Intel Arc has its own rule: Ultra is plain on Auto (tools/test_qwen4_intel_auto.py)
         self.assertTrue(qwen4_fit.mtp_auto_on(None, True, "Ultra", "Apple M4", "cuda"))      # a unified pool is on, as before
 
@@ -103,7 +104,7 @@ class StartDecision(unittest.TestCase):
         c = cfg("Qwen4-35B-A3B-Ultra")
         self.assertEqual(drafting.apply(c, backend="cuda", vram_mib=None).drafter, "mtp")
         c = cfg("Qwen4-35B-A3B-Ultra")
-        self.assertEqual(drafting.apply(c, backend="hip", vram_mib=24564.0).drafter, "mtp")
+        self.assertEqual(drafting.apply(c, backend="hip", vram_mib=32607.0).drafter, "mtp")       # (a spilled tier on AMD: test_qwen4_hip_spill_plain.py)
 
     def test_compact_and_balanced_keep_the_drafter_on_small_cards(self):
         for name in ("Qwen4-35B-A3B-Compact", "Qwen4-35B-A3B-Balanced"):

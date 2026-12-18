@@ -80,14 +80,14 @@ def test_it_is_labelled_uncensored_and_credited() -> None:
     assert BUILD in F.METAL_NEW_ENGINE_QUANTS, "on a Mac it follows Unsloth's Q6 rule"
 
 
-def test_an_app_older_than_0_2_32_is_not_shown_it_the_terminal_and_a_new_app_are() -> None:
+def test_an_app_older_than_0_2_34_is_not_shown_it_the_terminal_and_a_new_app_are() -> None:
     with mock.patch.object(F, "installed_engine_version", lambda components=None: None):
-        for app in ("0.2.29", "0.2.31", "0.2.31.9", "garbage"):
+        for app in ("0.2.29", "0.2.31", "0.2.32", "0.2.33", "0.2.33.9", "garbage"):
             with mock.patch.dict("os.environ", {"STRATA_APP_VERSION": app}):
-                assert F.gsq_hidden(BUILD, "cuda") == "UD-Q6_K_XL uncensored (Huihui GGUF) needs Strata app 0.2.32 or newer", app
+                assert F.gsq_hidden(BUILD, "cuda") == "UD-Q6_K_XL uncensored (Huihui GGUF) needs Strata app 0.2.34 or newer", app
                 assert BUILD not in F.offered_builds("cuda"), app
                 assert BASE in F.offered_builds("cuda"), app
-        for env in ({"STRATA_APP_VERSION": "0.2.32"}, {"STRATA_APP_VERSION": "0.3.0"}, {}):
+        for env in ({"STRATA_APP_VERSION": "0.2.34"}, {"STRATA_APP_VERSION": "0.3.0"}, {}):
             with mock.patch.dict("os.environ", env, clear=not env):
                 assert F.gsq_hidden(BUILD, "cuda") is None, env
                 assert F.offered_builds("cuda")[-1] == BUILD, env

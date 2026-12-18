@@ -13,6 +13,9 @@
 #include "q4_prefill.hpp"       // dense_gemm: the tensor-core path of prefill batches
 #include "q4_verify_bw.hpp"     // Blackwell sm_120 m16n8k32 N=2..16 verify dense & MoE kernels
 #include "q4_vhead_bw.hpp"      // Blackwell lossless kBlocks=64 bit-plane S8_K lm_head verifier
+#include "q4_r9700.hpp"         // R9700 (gfx1201) per-device guard & sub-switches
+#include "q4_verify_r9700.hpp"  // R9700 gfx1201 Wave32 WMMA N=2..16 verify dense & MoE kernels
+#include "q4_vhead_r9700.hpp"   // R9700 gfx1201 lossless bit-plane S8_K lm_head verifier
 #include "strata/q4lite/q4_file.hpp"
 
 #include <cuda_runtime.h>
@@ -93,6 +96,8 @@ inline bool g_halo_s6_q8 = false;
 inline void gemv_dense(const DevMat& m, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
     if (g_win_gemv && N >= 2 && N <= 64 && g_win_dev >= 0 &&
         gpu::bw_verify_dense(m.p, m.code, m.rows, m.cols, m.qp, m.ep, x, N, out, out_stride, g_win_dev, s)) return;
+    if (g_win_gemv && N >= 2 && N <= 16 && g_win_dev >= 0 &&
+        gpu::r9700_verify_dense(m.p, m.code, m.rows, m.cols, m.qp, m.ep, x, N, out, out_stride, g_win_dev, s)) return;
     if (!m.p && m.qp && m.ep) {
         if (N <= d_gemv_nmax()) { gpu::gemv_s8_split(m.qp, m.ep, m.rows, m.cols, x, N, out, out_stride, s); return; }
         if (N > 1 && !(g_win_gemv && g_win_dev >= 0 && bw::exact_mode(g_win_dev)) && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n &&

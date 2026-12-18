@@ -66,8 +66,11 @@ targets=$(engine_targets "$cmake" "$build")
 # SHAPE=q4_lite: the package carries TWO programs, `strata` (the GGUF engine above) and `strata-q4-lite` (the standalone host of the owner's .strata
 # files, engine/src/q4lite: its own CMake project, the main engine CMake does not build it); as tools/packaging/build_cuda_linux.sh does on x86.
 # Without SHAPE nothing here changes.
+# One engine (owner decision 2026-12-14, release 0.2.32): a cuda package carries no strata-q4-lite (tools/packaging/package_engine.py Q4LITE_PACKAGE_BACKENDS refuses it), so the
+# program is built only for a lab build with Q4LITE_IN_CUDA_PACKAGE=1, as tools/packaging/build_cuda_linux.sh does on x86.
+q4lite_in_cuda_package=${Q4LITE_IN_CUDA_PACKAGE:-0}
 q4lite_bin=""
-if [ "${SHAPE:-}" = q4_lite ] && [ -f engine/src/q4lite/CMakeLists.txt ]; then
+if [ "${SHAPE:-}" = q4_lite ] && [ "$q4lite_in_cuda_package" = 1 ] && [ -f engine/src/q4lite/CMakeLists.txt ]; then
   q4a=$(echo "$archs" | tr ',' ';')      # 121 on a GB10 (Q4-CORE's q4lite CMake takes the list as CMAKE_CUDA_ARCHITECTURES)
   q4build=${Q4LITE_BUILD:-$repo/build-q4lite-spark}
   "$cmake" -G Ninja -S engine/src/q4lite -B "$q4build" -DCMAKE_BUILD_TYPE=Release "-DQ4LITE_CUDA_ARCH=$q4a" -DQ4LITE_VENDORED_ZSTD=ON \
