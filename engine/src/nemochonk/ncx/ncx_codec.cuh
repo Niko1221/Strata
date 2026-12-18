@@ -10,6 +10,8 @@
 namespace ncx {
 
 enum : int { DC_S3 = 3, DC_S4 = 4, DC_S6 = 6, DC_E8P = 7, DC_S8 = 8, DC_MX = 9 };
+// UE8M0 block scale: 2^(e-127); the pack defines e == 255 as 0 (not NaN / inf)
+__device__ __forceinline__ float ue8m0_f(int e) { return e == 255 ? 0.0f : ldexpf(1.0f, e - 127); }
 
 __device__ __constant__ float kE2M1[16] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f,
                                            -0.f, -0.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
@@ -77,7 +79,7 @@ __device__ __forceinline__ float mat_dec(int code, const uint8_t* base, int rows
         const uint8_t byte = w[(size_t)row * (cols >> 1) + (col >> 1)];
         const int nib = (col & 1) ? (byte >> 4) : (byte & 15);
         const int e = s[(size_t)row * (cols >> 5) + (col >> 5)];
-        return kE2M1[nib] * ldexpf(1.0f, e - 127);
+        return kE2M1[nib] * ue8m0_f(e);
     }
     const size_t el = (size_t)row * (size_t)cols + (size_t)col;
     const uint8_t* sb = base + (el >> 8) * (size_t)sb_bytes(code);
@@ -97,7 +99,7 @@ __device__ __forceinline__ float lane_dot_sb(int code, const uint8_t* base, int 
         const uint8_t* p0 = base + (size_t)row * (K >> 1) + (size_t)sbi * 128;
         const uint8_t* sc = base + (size_t)rows * (K >> 1) + (size_t)row * (K >> 5) + (size_t)sbi * 8;
         const uint32_t nb = *reinterpret_cast<const uint32_t*>(p0 + lane * 4);
-        const float m = ldexpf(1.0f, (int)sc[lane >> 2] - 127);
+        const float m = ue8m0_f((int)sc[lane >> 2]);
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const uint32_t byte = (nb >> (8 * j)) & 0xFFu;
@@ -147,7 +149,7 @@ __device__ __forceinline__ void sb_load1(int code, const uint8_t* base, int rows
         const uint8_t* p0 = base + (size_t)row * (K >> 1) + (size_t)sbi * 128;
         const uint8_t* sc = base + (size_t)rows * (K >> 1) + (size_t)row * (K >> 5) + (size_t)sbi * 8;
         r.a = *reinterpret_cast<const uint32_t*>(p0 + lane * 4);
-        r.eff = ldexpf(1.0f, (int)sc[lane >> 2] - 127);
+        r.eff = ue8m0_f((int)sc[lane >> 2]);
         return;
     }
     const uint8_t* sb = base + ((size_t)row * (K >> 8) + (size_t)sbi) * (size_t)sb_bytes(code);

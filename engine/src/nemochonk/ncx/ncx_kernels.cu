@@ -142,7 +142,11 @@ __global__ void k_expert_w1(const ExpDesc* __restrict__ tab, const int* __restri
     #pragma unroll
     for (int j = 0; j < NCX_W1R; ++j)
         #pragma unroll
-        for (int sbi = 0; sbi < COLS / 256; ++sbi) sb_load2(d.c1, rr[j][sbi], e8p);
+        for (int sbi = 0; sbi < COLS / 256; ++sbi) {
+#ifndef NCX_KDBG_LOADONLY
+            sb_load2(d.c1, rr[j][sbi], e8p);
+#endif
+        }
     float xr[COLS / 256][8];
     #pragma unroll
     for (int sbi = 0; sbi < COLS / 256; ++sbi) load_x8(xs + sbi * 256, lane, xr[sbi]);
@@ -150,7 +154,11 @@ __global__ void k_expert_w1(const ExpDesc* __restrict__ tab, const int* __restri
     for (int j = 0; j < NCX_W1R; ++j) {
         acc[j] = 0.f;
         #pragma unroll
+#ifdef NCX_KDBG_LOADONLY  // experiment: weight loads + prologue + reduction, no decode / dot
+        for (int sbi = 0; sbi < COLS / 256; ++sbi) acc[j] += (float)(rr[j][sbi].a ^ rr[j][sbi].b ^ rr[j][sbi].c) * xr[sbi][0];
+#else
         for (int sbi = 0; sbi < COLS / 256; ++sbi) acc[j] += sb_dot_x(d.c1, rr[j][sbi], xr[sbi]);
+#endif
     }
     #pragma unroll
     for (int j = 0; j < NCX_W1R; ++j) {
