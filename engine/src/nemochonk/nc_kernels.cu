@@ -4465,4 +4465,26 @@ void nc_wait_flag_ge(const volatile uint32_t* d_flag_dev, uint32_t want_val, cud
     k_wait_flag_ge<<<1, 1, 0, stream>>>(d_flag_dev, want_val, d_abort_dev, timeout_ns, d_timed_out);
 }
 
+__global__ void k_rollback_copy(const NcRollbackDesc* __restrict__ desc, int accepted) {
+    const NcRollbackDesc r = desc[blockIdx.y];
+    const uint8_t* src = static_cast<const uint8_t*>(r.hist) + (size_t)accepted * r.bytes;
+    uint8_t* dst = static_cast<uint8_t*>(r.dst);
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    const size_t tid = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if ((((uintptr_t)src | (uintptr_t)dst | (uintptr_t)r.bytes) & 15u) == 0) {
+        const uint4* s4 = reinterpret_cast<const uint4*>(src);
+        uint4* d4 = reinterpret_cast<uint4*>(dst);
+        for (size_t i = tid; i < r.bytes / 16; i += stride) d4[i] = s4[i];
+    } else {
+        for (size_t i = tid; i < r.bytes; i += stride) dst[i] = src[i];
+    }
+}
+
+void nc_rollback_copy(const NcRollbackDesc* d_desc, int n_desc, int accepted, size_t max_bytes, cudaStream_t stream) {
+    if (n_desc <= 0) return;
+    const size_t n16 = (max_bytes + 15) / 16;
+    const unsigned gx = (unsigned)std::max<size_t>(1, std::min<size_t>(64, (n16 + 255) / 256));
+    k_rollback_copy<<<dim3(gx, (unsigned)n_desc), 256, 0, stream>>>(d_desc, accepted);
+}
+
 }  // namespace strata::nemochonk
