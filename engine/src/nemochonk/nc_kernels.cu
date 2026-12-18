@@ -2504,14 +2504,179 @@ void nc_mxfp4_w1_act_grouped(
         inter_dim, latent_dim, clamp_scale, 1.0f / clamp_scale);
 }
 
-// Tensor Core (sm_80+/sm_89/sm_120a) BF16 WMMA Grouped MXFP4 W1+ReLU^2 (32 rows x 16-token tiles, grp.count up to 64)
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH_FEAT_SM120_ALL)
+__device__ __forceinline__ uint32_t nc_smem_u32(const void* p) {
+    return (uint32_t)__cvta_generic_to_shared(p);
+}
+__device__ __forceinline__ void nc_ldsm4(uint32_t (&r)[4], const void* src_smem) {
+    const uint32_t a = nc_smem_u32(src_smem);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(a));
+}
+__device__ __forceinline__ void nc_mma_mxfp8_m16n8k32(float (&d)[4], const uint32_t (&a)[4],
+                                                      uint32_t b0, uint32_t b1,
+                                                      uint32_t sfa, uint32_t sfb) {
+    asm volatile(
+        "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, "
+        "%10, {0, 0}, %11, {0, 0};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
+          "r"(b0), "r"(b1), "r"(sfa), "r"(sfb));
+}
+__device__ __forceinline__ uint32_t nc_pack_e4m3x4(float f0, float f1, float f2, float f3) {
+    uint16_t lo, hi;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(lo) : "f"(f0), "f"(f1));
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(hi) : "f"(f2), "f"(f3));
+    return (uint32_t)lo | ((uint32_t)hi << 16);
+}
+__device__ __forceinline__ void nc_amax_to_ue8m0(float amax, uint8_t& ue8m0, float& inv) {
+    if (amax > 0.0f) {
+        const float req = amax * (1.0f / 448.0f);
+        const uint32_t u = __float_as_uint(req);
+        int e = (int)((u >> 23) & 0xFFu) - 127;
+        if ((u & 0x007FFFFFu) != 0u) ++e;
+        e = max(-126, min(126, e));
+        ue8m0 = (uint8_t)(e + 127);
+        inv = __uint_as_float((uint32_t)(127 - e) << 23);
+    } else {
+        ue8m0 = 1u;
+        inv = 0.0f;
+    }
+}
+__device__ __forceinline__ uint8_t nc_e2m1_to_e4m3_u8(uint32_t nib) {
+    static constexpr uint8_t LUT[16] = {
+        0x00, 0x30, 0x38, 0x3C, 0x40, 0x44, 0x48, 0x4C,
+        0x80, 0xB0, 0xB8, 0xBC, 0xC0, 0xC4, 0xC8, 0xCC
+    };
+    return LUT[nib & 15u];
+}
+#endif
+
+// Tensor Core Grouped Prefill W1+ReLU^2 (sm_120a native mxf8f6f4 block-scaled MMA, sm_80..sm_90 WMMA BF16)
 __global__ void __launch_bounds__(64, 8) k_mxfp4_w1_tc_grouped(
     const __nv_bfloat16* __restrict__ latent_in,
     const GpuExpertGroup* __restrict__ groups,
     const int32_t* __restrict__ group_tok_ids,
     __nv_bfloat16* __restrict__ inter_out,
     int inter_dim, int latent_dim, float clamp_scale, float inv_clamp) {
-#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH_FEAT_SM120_ALL)
+    const GpuExpertGroup grp = groups[blockIdx.y];
+    const int row0 = blockIdx.x * 32;
+    const int tid  = threadIdx.x;       // 0..63
+    const int wid  = tid >> 5;          // 0..1
+    const int lane = tid & 31;
+    const int cnt  = grp.count;
+    if (row0 >= inter_dim || cnt <= 0) return;
+
+    __shared__ int32_t s_toks[64];
+    if (tid < cnt) s_toks[tid] = group_tok_ids[grp.tok_offset + tid];
+    __syncthreads();
+
+    __shared__ uint8_t s_A_q[16][32];
+    __shared__ uint8_t s_A_sc[16];
+    __shared__ uint8_t s_W_q[32][32];
+    __shared__ uint8_t s_W_sc[32];
+
+    const int g      = lane >> 2;
+    const int tig    = lane & 3;
+    const int lm     = lane >> 3;
+    const int l8     = lane & 7;
+    const int tidx_a = g + (tig & 1) * 8;
+    const int n_blocks = latent_dim >> 5;
+
+    for (int t0 = 0; t0 < cnt; t0 += 16) {
+        const int tc = (cnt - t0 < 16) ? (cnt - t0) : 16;
+        float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+        for (int blk = 0; blk < n_blocks; ++blk) {
+            {
+                const int r = tid >> 2;
+                const int ql = tid & 3;
+                float f[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                float amax = 0.0f;
+                if (r < tc) {
+                    const uint4 v = __ldg(reinterpret_cast<const uint4*>(
+                        latent_in + (int64_t)s_toks[t0 + r] * latent_dim + blk * 32 + ql * 8));
+                    float2 p0 = nc_bf162_to_f32x2_dev(v.x);
+                    float2 p1 = nc_bf162_to_f32x2_dev(v.y);
+                    float2 p2 = nc_bf162_to_f32x2_dev(v.z);
+                    float2 p3 = nc_bf162_to_f32x2_dev(v.w);
+                    f[0] = p0.x; f[1] = p0.y; f[2] = p1.x; f[3] = p1.y;
+                    f[4] = p2.x; f[5] = p2.y; f[6] = p3.x; f[7] = p3.y;
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) amax = fmaxf(amax, fabsf(f[i]));
+                }
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+                uint8_t ue8 = 1u;
+                float inv = 0.0f;
+                nc_amax_to_ue8m0(amax, ue8, inv);
+                if (ql == 0) s_A_sc[r] = ue8;
+                *reinterpret_cast<uint2*>(&s_A_q[r][ql * 8]) = make_uint2(
+                    nc_pack_e4m3x4(f[0] * inv, f[1] * inv, f[2] * inv, f[3] * inv),
+                    nc_pack_e4m3x4(f[4] * inv, f[5] * inv, f[6] * inv, f[7] * inv));
+            }
+            {
+                const int rr = tid >> 1;
+                const int half = tid & 1;
+                const int gr = row0 + rr;
+                if (gr < inter_dim) {
+                    if (half == 0) s_W_sc[rr] = __ldg(grp.w1_scale + (int64_t)gr * n_blocks + blk);
+                    const uint8_t* wp = grp.w1_packed + (int64_t)gr * (latent_dim >> 1) + blk * 16 + half * 8;
+                    const uint2 w2 = *reinterpret_cast<const uint2*>(wp);
+                    const uint32_t ww[2] = {w2.x, w2.y};
+                    #pragma unroll
+                    for (int u = 0; u < 2; ++u) {
+                        uint32_t p = ww[u];
+                        uint32_t out0 = (uint32_t)nc_e2m1_to_e4m3_u8(p) |
+                                        ((uint32_t)nc_e2m1_to_e4m3_u8(p >> 4) << 8) |
+                                        ((uint32_t)nc_e2m1_to_e4m3_u8(p >> 8) << 16) |
+                                        ((uint32_t)nc_e2m1_to_e4m3_u8(p >> 12) << 24);
+                        uint32_t out1 = (uint32_t)nc_e2m1_to_e4m3_u8(p >> 16) |
+                                        ((uint32_t)nc_e2m1_to_e4m3_u8(p >> 20) << 8) |
+                                        ((uint32_t)nc_e2m1_to_e4m3_u8(p >> 24) << 16) |
+                                        ((uint32_t)nc_e2m1_to_e4m3_u8(p >> 28) << 24);
+                        *reinterpret_cast<uint2*>(&s_W_q[rr][half * 16 + u * 8]) = make_uint2(out0, out1);
+                    }
+                } else {
+                    if (half == 0) s_W_sc[rr] = 1u;
+                    *reinterpret_cast<uint4*>(&s_W_q[rr][half * 16]) = make_uint4(0, 0, 0, 0);
+                }
+            }
+            __syncthreads();
+
+            uint32_t a[4], bq[4];
+            nc_ldsm4(a,  &s_W_q[wid * 16 + 8 * (lm & 1) + l8][(lm >> 1) * 16]);
+            nc_ldsm4(bq, &s_A_q[8 * (lm >> 1) + l8][16 * (lm & 1)]);
+            const uint32_t sfa  = (uint32_t)s_W_sc[wid * 16 + tidx_a];
+            const uint32_t sfb0 = (uint32_t)s_A_sc[g];
+            const uint32_t sfb1 = (uint32_t)s_A_sc[8 + g];
+            nc_mma_mxfp8_m16n8k32(acc0, a, bq[0], bq[1], sfa, sfb0);
+            nc_mma_mxfp8_m16n8k32(acc1, a, bq[2], bq[3], sfa, sfb1);
+            __syncthreads();
+        }
+
+        const int r0 = row0 + wid * 16 + g;
+        const int r1 = r0 + 8;
+        const int c0 = 2 * tig;
+        const int c1 = c0 + 1;
+        if (r0 < inter_dim) {
+            if (c0 < tc) inter_out[(int64_t)(grp.tok_offset + t0 + c0) * inter_dim + r0] = nc_f32_to_bf16_dev(d_clamped_relu2(acc0[0], clamp_scale, inv_clamp));
+            if (c1 < tc) inter_out[(int64_t)(grp.tok_offset + t0 + c1) * inter_dim + r0] = nc_f32_to_bf16_dev(d_clamped_relu2(acc0[1], clamp_scale, inv_clamp));
+            if (8 + c0 < tc) inter_out[(int64_t)(grp.tok_offset + t0 + 8 + c0) * inter_dim + r0] = nc_f32_to_bf16_dev(d_clamped_relu2(acc1[0], clamp_scale, inv_clamp));
+            if (8 + c1 < tc) inter_out[(int64_t)(grp.tok_offset + t0 + 8 + c1) * inter_dim + r0] = nc_f32_to_bf16_dev(d_clamped_relu2(acc1[1], clamp_scale, inv_clamp));
+        }
+        if (r1 < inter_dim) {
+            if (c0 < tc) inter_out[(int64_t)(grp.tok_offset + t0 + c0) * inter_dim + r1] = nc_f32_to_bf16_dev(d_clamped_relu2(acc0[2], clamp_scale, inv_clamp));
+            if (c1 < tc) inter_out[(int64_t)(grp.tok_offset + t0 + c1) * inter_dim + r1] = nc_f32_to_bf16_dev(d_clamped_relu2(acc0[3], clamp_scale, inv_clamp));
+            if (8 + c0 < tc) inter_out[(int64_t)(grp.tok_offset + t0 + 8 + c0) * inter_dim + r1] = nc_f32_to_bf16_dev(d_clamped_relu2(acc1[2], clamp_scale, inv_clamp));
+            if (8 + c1 < tc) inter_out[(int64_t)(grp.tok_offset + t0 + 8 + c1) * inter_dim + r1] = nc_f32_to_bf16_dev(d_clamped_relu2(acc1[3], clamp_scale, inv_clamp));
+        }
+    }
+#elif !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     const GpuExpertGroup grp = groups[blockIdx.y];
     const int row0 = blockIdx.x * 32;
     const int tid  = threadIdx.x;       // 0..63
@@ -2608,7 +2773,126 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
     const float* __restrict__ group_weights,
     float* __restrict__ latent_accum,
     int latent_dim, int inter_dim) {
-#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH_FEAT_SM120_ALL)
+    const GpuExpertGroup grp = groups[blockIdx.y];
+    const int row0 = blockIdx.x * 32;
+    const int tid  = threadIdx.x;
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+    const int cnt  = grp.count;
+    if (row0 >= latent_dim || cnt <= 0) return;
+
+    __shared__ int32_t s_toks[64];
+    __shared__ float s_wts[64];
+    if (tid < cnt) {
+        s_toks[tid] = group_tok_ids[grp.tok_offset + tid];
+        s_wts[tid]  = group_weights[grp.tok_offset + tid];
+    }
+    __syncthreads();
+
+    __shared__ uint8_t s_A_q[16][32];
+    __shared__ uint8_t s_A_sc[16];
+    __shared__ uint8_t s_W_q[32][32];
+    __shared__ uint8_t s_W_sc[32];
+
+    const int g      = lane >> 2;
+    const int tig    = lane & 3;
+    const int lm     = lane >> 3;
+    const int l8     = lane & 7;
+    const int tidx_a = g + (tig & 1) * 8;
+    const int n_blocks = inter_dim >> 5;
+
+    for (int t0 = 0; t0 < cnt; t0 += 16) {
+        const int tc = (cnt - t0 < 16) ? (cnt - t0) : 16;
+        float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+        for (int blk = 0; blk < n_blocks; ++blk) {
+            {
+                const int r = tid >> 2;
+                const int ql = tid & 3;
+                float f[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                float amax = 0.0f;
+                if (r < tc) {
+                    const uint4 v = __ldg(reinterpret_cast<const uint4*>(
+                        inter_in + (int64_t)(grp.tok_offset + t0 + r) * inter_dim + blk * 32 + ql * 8));
+                    float2 p0 = nc_bf162_to_f32x2_dev(v.x);
+                    float2 p1 = nc_bf162_to_f32x2_dev(v.y);
+                    float2 p2 = nc_bf162_to_f32x2_dev(v.z);
+                    float2 p3 = nc_bf162_to_f32x2_dev(v.w);
+                    f[0] = p0.x; f[1] = p0.y; f[2] = p1.x; f[3] = p1.y;
+                    f[4] = p2.x; f[5] = p2.y; f[6] = p3.x; f[7] = p3.y;
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) amax = fmaxf(amax, fabsf(f[i]));
+                }
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+                uint8_t ue8 = 1u;
+                float inv = 0.0f;
+                nc_amax_to_ue8m0(amax, ue8, inv);
+                if (ql == 0) s_A_sc[r] = ue8;
+                *reinterpret_cast<uint2*>(&s_A_q[r][ql * 8]) = make_uint2(
+                    nc_pack_e4m3x4(f[0] * inv, f[1] * inv, f[2] * inv, f[3] * inv),
+                    nc_pack_e4m3x4(f[4] * inv, f[5] * inv, f[6] * inv, f[7] * inv));
+            }
+            {
+                const int rr = tid >> 1;
+                const int half = tid & 1;
+                const int gr = row0 + rr;
+                if (gr < latent_dim) {
+                    if (half == 0) s_W_sc[rr] = __ldg(grp.w2_scale + (int64_t)gr * n_blocks + blk);
+                    const uint8_t* wp = grp.w2_packed + (int64_t)gr * (inter_dim >> 1) + blk * 16 + half * 8;
+                    const uint2 w2 = *reinterpret_cast<const uint2*>(wp);
+                    const uint32_t ww[2] = {w2.x, w2.y};
+                    #pragma unroll
+                    for (int u = 0; u < 2; ++u) {
+                        uint32_t p = ww[u];
+                        uint32_t out0 = (uint32_t)nc_e2m1_to_e4m3_u8(p) |
+                                        ((uint32_t)nc_e2m1_to_e4m3_u8(p >> 4) << 8) |
+                                        ((uint32_t)nc_e2m1_to_e4m3_u8(p >> 8) << 16) |
+                                        ((uint32_t)nc_e2m1_to_e4m3_u8(p >> 12) << 24);
+                        uint32_t out1 = (uint32_t)nc_e2m1_to_e4m3_u8(p >> 16) |
+                                        ((uint32_t)nc_e2m1_to_e4m3_u8(p >> 20) << 8) |
+                                        ((uint32_t)nc_e2m1_to_e4m3_u8(p >> 24) << 16) |
+                                        ((uint32_t)nc_e2m1_to_e4m3_u8(p >> 28) << 24);
+                        *reinterpret_cast<uint2*>(&s_W_q[rr][half * 16 + u * 8]) = make_uint2(out0, out1);
+                    }
+                } else {
+                    if (half == 0) s_W_sc[rr] = 1u;
+                    *reinterpret_cast<uint4*>(&s_W_q[rr][half * 16]) = make_uint4(0, 0, 0, 0);
+                }
+            }
+            __syncthreads();
+
+            uint32_t a[4], bq[4];
+            nc_ldsm4(a,  &s_W_q[wid * 16 + 8 * (lm & 1) + l8][(lm >> 1) * 16]);
+            nc_ldsm4(bq, &s_A_q[8 * (lm >> 1) + l8][16 * (lm & 1)]);
+            const uint32_t sfa  = (uint32_t)s_W_sc[wid * 16 + tidx_a];
+            const uint32_t sfb0 = (uint32_t)s_A_sc[g];
+            const uint32_t sfb1 = (uint32_t)s_A_sc[8 + g];
+            nc_mma_mxfp8_m16n8k32(acc0, a, bq[0], bq[1], sfa, sfb0);
+            nc_mma_mxfp8_m16n8k32(acc1, a, bq[2], bq[3], sfa, sfb1);
+            __syncthreads();
+        }
+
+        const int r0 = row0 + wid * 16 + g;
+        const int r1 = r0 + 8;
+        const int c0 = 2 * tig;
+        const int c1 = c0 + 1;
+        if (r0 < latent_dim) {
+            if (c0 < tc) atomicAdd(&latent_accum[(int64_t)s_toks[t0 + c0] * latent_dim + r0], s_wts[t0 + c0] * acc0[0]);
+            if (c1 < tc) atomicAdd(&latent_accum[(int64_t)s_toks[t0 + c1] * latent_dim + r0], s_wts[t0 + c1] * acc0[1]);
+            if (8 + c0 < tc) atomicAdd(&latent_accum[(int64_t)s_toks[t0 + 8 + c0] * latent_dim + r0], s_wts[t0 + 8 + c0] * acc1[0]);
+            if (8 + c1 < tc) atomicAdd(&latent_accum[(int64_t)s_toks[t0 + 8 + c1] * latent_dim + r0], s_wts[t0 + 8 + c1] * acc1[1]);
+        }
+        if (r1 < latent_dim) {
+            if (c0 < tc) atomicAdd(&latent_accum[(int64_t)s_toks[t0 + c0] * latent_dim + r1], s_wts[t0 + c0] * acc0[2]);
+            if (c1 < tc) atomicAdd(&latent_accum[(int64_t)s_toks[t0 + c1] * latent_dim + r1], s_wts[t0 + c1] * acc0[3]);
+            if (8 + c0 < tc) atomicAdd(&latent_accum[(int64_t)s_toks[t0 + 8 + c0] * latent_dim + r1], s_wts[t0 + 8 + c0] * acc1[2]);
+            if (8 + c1 < tc) atomicAdd(&latent_accum[(int64_t)s_toks[t0 + 8 + c1] * latent_dim + r1], s_wts[t0 + 8 + c1] * acc1[3]);
+        }
+    }
+#elif !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     const GpuExpertGroup grp = groups[blockIdx.y];
     const int row0 = blockIdx.x * 32;
     const int tid  = threadIdx.x;       // 0..63
