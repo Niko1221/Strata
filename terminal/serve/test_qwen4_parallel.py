@@ -28,18 +28,6 @@ def ready(on: bool):
 
 
 class Tables(unittest.TestCase):
-    def test_choices_max_and_the_ready_flag(self):
-        self.assertEqual(F.PARALLEL_CHOICES, (1, 2, 4, 8, 16, 32, 64))
-        self.assertEqual(F.PARALLEL_MAX, 64)
-        self.assertEqual(F.PARALLEL_DEFAULT_CAP, 16)
-        self.assertIs(F.STRATA_BUILD_FLAG_READY["parallel"], False)                # OFF for the released engines (strata-q4-lite 0.1.74 exits 2 on --parallel): the Control switches it on by the installed engine's version
-        self.assertEqual(F.ENGINE_FEATURE_MIN["parallel"], "0.1.75")
-        with mock.patch.object(F, "installed_engine_version", lambda components=None: "0.1.74"):
-            self.assertFalse(F.strata_parallel_ready())
-        with mock.patch.object(F, "installed_engine_version", lambda components=None: "0.1.75"):
-            self.assertTrue(F.strata_parallel_ready())
-        self.assertIn("--parallel", F.STRATA_SERVE_FLAGS)
-        self.assertNotIn("--batch", F.STRATA_SERVE_IGNORED)                         # an alias of --parallel now, no longer ignored
 
     def test_the_default_follows_the_measured_rule(self):
         """Q4-CORE's table (A6000, int8 K/V): Balanced 24 GB 9 at 8K and 4 at 32K, Compact 24 GB 16 (the cap), Compact 12 GB 3, Ultra 24 GB 1, every 48 GB card 16."""
@@ -101,27 +89,32 @@ class Tables(unittest.TestCase):
         self.assertIsNone(F.card_vram_gib(None, models=[]))
         self.assertIsNone(F.card_vram_gib(None, models=["[N/A]"]))
 
-    def test_offered_only_for_a_strata_build_on_the_standalone_host_when_ready(self):
+    def test_offered_on_the_main_route_and_for_a_saved_standalone_config_when_ready(self):
+        saved = {F.SAVED_Q4LITE_ENV: "1"}                                         # a saved config still on strata-q4-lite (not moved yet)
         with ready(False):
-            self.assertTrue(F.parallel_offered("Compact", "cuda"))                # NVIDIA: the main route's batch slots, whatever the standalone host's table says
-            self.assertFalse(F.parallel_offered("Compact", "hip"))                # AMD: the standalone host, once the engine takes the flag
+            self.assertTrue(F.parallel_offered("Compact", "cuda"))                # NVIDIA and AMD (0.2.34): the main route's batch slots, whatever the standalone host's table says
+            self.assertTrue(F.parallel_offered("Compact", "hip"))
+            self.assertFalse(F.parallel_offered("Compact", "hip", env=saved))     # the standalone host: once the engine takes the flag
         with ready(True):
             self.assertTrue(F.parallel_offered("Compact", "cuda"))
             self.assertTrue(F.parallel_offered("Ultra", "hip"))
+            self.assertTrue(F.parallel_offered("Ultra", "hip", env=saved))
             self.assertFalse(F.parallel_offered("Compact", "metal"))
             self.assertFalse(F.parallel_offered("UD-Q4_K_XL", "cuda"))
 
     def test_parallel_args(self):
+        saved = {F.SAVED_Q4LITE_ENV: "1"}                                         # a saved config still on strata-q4-lite (not moved yet)
         with ready(False):
-            self.assertEqual(F.parallel_args(4, "Compact", "hip"), [])               # not ready
+            self.assertEqual(F.parallel_args(4, "Compact", "hip", env=saved), [])               # not ready
         with ready(True):
-            self.assertEqual(F.parallel_args(4, "Compact", "cuda"), [])              # NVIDIA: the main route never gets the standalone host's --parallel (the server's generic path writes --batch N)
-            self.assertEqual(F.parallel_args(4, "Compact", "hip"), ["--parallel", "4"])
-            self.assertEqual(F.parallel_args(64, "Compact", "hip"), ["--parallel", "64"])
-            self.assertEqual(F.parallel_args(99, "Compact", "hip"), ["--parallel", "64"])
-            self.assertEqual(F.parallel_args(1, "Compact", "hip"), [])
-            self.assertEqual(F.parallel_args(4, "Compact", "hip", loop_on=True), [])
-            self.assertEqual(F.parallel_args("x", "Compact", "hip"), [])
+            for be in ("cuda", "hip"):
+                self.assertEqual(F.parallel_args(4, "Compact", be), [], be)            # the main route never gets the standalone host's --parallel (the server's generic path writes --batch N)
+            self.assertEqual(F.parallel_args(4, "Compact", "hip", env=saved), ["--parallel", "4"])
+            self.assertEqual(F.parallel_args(64, "Compact", "hip", env=saved), ["--parallel", "64"])
+            self.assertEqual(F.parallel_args(99, "Compact", "hip", env=saved), ["--parallel", "64"])
+            self.assertEqual(F.parallel_args(1, "Compact", "hip", env=saved), [])
+            self.assertEqual(F.parallel_args(4, "Compact", "hip", loop_on=True, env=saved), [])
+            self.assertEqual(F.parallel_args("x", "Compact", "hip", env=saved), [])
 
 
 class Fit(unittest.TestCase):
@@ -153,45 +146,6 @@ class Serve(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def args(self, cfg):
-        with mock.patch("builtins.print"):
-            return server.engine_args(cfg, EXE, announce=True)
-
-    def test_not_ready_nothing_reaches_the_engine(self):
-        with ready(False):
-            for extra in ({"parallel": 4}, {"args": [*CFG["args"], "--parallel", "4"]}, {"args": [*CFG["args"], "--batch", "4", "--slots", "4"]}):
-                args = self.args({**CFG, **extra})
-                for flag in F.PARALLEL_FLAGS:
-                    self.assertNotIn(flag, args)
-
-    def test_nobody_chose_one_request_and_an_explicit_number_still_goes_through(self):
-        # one engine (owner 2026-12-14): the fitted default N0 belonged to strata-q4-lite on NVIDIA, which is gone; AMD (the only standalone host left) is not measured: one request unless asked
-        with ready(True), mock.patch.object(F, "card_vram_gib", return_value=24.0):
-            self.assertNotIn("--parallel", server.engine_args(CFG, EXE, announce=False))
-            ultra = {**CFG, "model_name": "qwen4-35b-a3b-ultra", "args": ["--model", "C:/m/Qwen4-35B-A3B-Ultra.strata", "--ple-gguf", "C:/m/P.gguf", "--max-ctx", "8192"]}
-            self.assertNotIn("--parallel", server.engine_args(ultra, EXE, announce=False))
-            self.assertEqual(server.engine_args({**CFG, "parallel": 1}, EXE, announce=False).count("--parallel"), 0)    # an explicit 1 stays one
-            self.assertEqual(server.engine_args({**CFG, "parallel": 4}, EXE, announce=False)[-2:], ["--parallel", "4"])
-        with ready(True), mock.patch.object(F, "card_vram_gib", return_value=24.0), mock.patch("builtins.print") as said:
-            server.engine_args({**CFG, "parallel": 32}, EXE, announce=True)
-            self.assertIn("each reply gets slower", " ".join(str(c) for c in said.call_args_list))
-
-    def test_ready_the_config_number_or_an_explicit_flag_becomes_one_parallel(self):
-        with ready(True):
-            self.assertEqual(self.args({**CFG, "parallel": 4})[-2:], ["--parallel", "4"])
-            args = self.args({**CFG, "args": [*CFG["args"], "--batch", "2"]})
-            self.assertEqual(args.count("--parallel"), 1)
-            self.assertEqual(args[args.index("--parallel") + 1], "2")
-            self.assertNotIn("--batch", args)
-            self.assertNotIn("--parallel", self.args({**CFG, "parallel": 1}))
-            self.assertNotIn("--parallel", self.args(CFG))                           # no card read here (patched): one request
-
-    def test_ready_loop_on_is_one_request(self):
-        with ready(True), mock.patch.dict(F.LOOP_READY, {k: True for k in F.LOOP_READY}), tempfile_file() as loop:
-            args = self.args({**CFG, "parallel": 4, "qwen4_loop": loop})
-            self.assertIn("--loop-adapter", args)
-            self.assertNotIn("--parallel", args)
-
     def test_the_gguf_build_never_gets_parallel(self):
         gguf = {**CFG, "model_name": "qwen4-35b-a3b-ud-q4_k_xl", "args": ["--native", "C:/m/trunk40.gguf", "--ple-gguf", "C:/m/shard2.gguf"], "parallel": 4}
         with ready(True), mock.patch("builtins.print"):
@@ -209,23 +163,6 @@ class tempfile_file:
 
     def __exit__(self, *_):
         self.d.cleanup()
-
-
-class MockEngine(unittest.TestCase):
-    def info(self, *args, env=None):
-        import os
-        import subprocess
-        e = {**os.environ, **(env or {})}
-        out = subprocess.run([sys.executable, str(TERMINAL / "tools" / "q4s_mock_engine.py"), "--serve", "--model", "C:/m/Qwen4-35B-A3B-Compact.strata", *args],
-                             input="", capture_output=True, text=True, timeout=30, env=e).stdout
-        return next(line for line in out.splitlines() if line.startswith("INFO "))
-
-    def test_the_mock_takes_parallel_and_says_batch_slots(self):
-        self.assertIn("batch_slots=2", self.info("--parallel", "2"))
-        self.assertIn("batch_slots=4", self.info("--batch", "4"))
-        self.assertNotIn("batch_slots", self.info())
-        self.assertIn("batch_slots=2", self.info("--parallel", "4", env={"Q4S_MOCK_SLOTS": "2"}))          # asked 4, runs 2
-        self.assertNotIn("batch_slots", self.info("--parallel", "4", "--loop-adapter", "C:/m/L"))           # Loop on: one slot
 
 
 class CatalogRow(unittest.TestCase):

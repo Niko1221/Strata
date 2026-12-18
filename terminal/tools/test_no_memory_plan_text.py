@@ -24,7 +24,7 @@ BANNED = re.compile(r"memory plan|never wrong|least-used|replies get slower|read
 
 class SetupSaysNone(unittest.TestCase):
     def test_every_qwen4_install_says_no_plan_paragraph(self):
-        for name, build in (("strata", T4.Install), ("gguf", T4.GgufBuild)):
+        for name, build in (("gguf", T4.GgufBuild),):          # (the .strata builds' standalone-host install is gone since 0.2.34)
             for kw in ({"model": "Balanced"} if name == "strata" else {"model": "UD-Q4_K_XL"},
                        {"model": "Ultra", "vram_gb": 12.0, "ram": 16} if name == "strata" else {"model": "UD-Q4_K_XL", "vram_gb": 8.0, "ram": 16}):
                 with self.subTest(build=name, **kw):

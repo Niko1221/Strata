@@ -3,6 +3,7 @@
 #include "strata/kernels/window_limits.hpp"
 #include "strata/core/dflash2_attention_mode.hpp"
 #include "strata/core/geometry.hpp"
+#include "strata/core/kqp_amd.hpp"
 #include "strata/core/r9700_q4_draft.hpp"
 #ifdef STRATA_RTX30_CUDA
 #include "strata/core/rtx30_q4.hpp"
@@ -556,7 +557,7 @@ bool Dflash2Drafter::alloc(std::string& err) {
         vram_ += n * sizeof(T);
         return true;
     };
-    const bool r97_2br = r9700_q4_draft_active();
+    const bool r97_2br = r9700_q4_draft_active() && !strata::core::kqp_strix_active();
     const size_t B = kRows;
     const size_t B_blk = r97_2br ? (2u * B) : B;
     const size_t D_blk = r97_2br ? (2u * (size_t) kDrafts) : (size_t) kDrafts;
@@ -573,7 +574,8 @@ bool Dflash2Drafter::alloc(std::string& err) {
               dev(&hsel_, D_blk * rank_) && dev(&topscratch_, D_blk * kernels::kDf2TopBlocks * kernels::kDf2TopK * 2);
     if (ok && r97_2br) ok = dev(&fn_2br_, D_blk * N_);
     ok = ok && dev(&landing_, (size_t) std::max<int>(kRows, strata::kernels::kVerifyLongT) * std::max<size_t>(taps_.size(), 1) * (size_t) N_);
-    ring_bf16_ = kernels::df2_bf16_ring_supported() || r9700_q4_draft_part("STRATA_R9700_Q4_DF2_SPARSE_KV", true);
+    ring_bf16_ = kernels::df2_bf16_ring_supported() ||
+                 (!strata::core::kqp_strix_active() && r9700_q4_draft_part("STRATA_R9700_Q4_DF2_SPARSE_KV", true));
     const size_t ring_bytes = (size_t) kRing * (size_t) NKV_ * (size_t) HD_ * (ring_bf16_ ? sizeof(uint16_t) : sizeof(float));
     for (int l = 0; ok && l < L_; ++l) {
         ok = cudaMalloc(&kring_[l], ring_bytes) == cudaSuccess && cudaMalloc(&vring_[l], ring_bytes) == cudaSuccess;
@@ -660,11 +662,23 @@ bool Dflash2Drafter::alloc(std::string& err) {
             (void) cudaGetLastError();
         }
     }
-    // R9700 Addition 1: 128K QSA-sparse BF16 drafter KV pool (strictly gated on STRATA_R9700_Q4=1)
+    // R9700 / CUDA KQP Addition 1: 128K QSA-sparse BF16 drafter KV pool (strictly gated on active draft switch)
     sparse_kv_on_ = ring_bf16_ && r9700_q4_draft_part("STRATA_R9700_Q4_DF2_SPARSE_KV", true);
     if (sparse_kv_on_) {
+        int def_long_cap = 24576;
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+        // Preserve 100% expert residency on 24 GB consumer cards (RTX 4090 / 3090): 8192 BF16 slots = 80 MiB
+        // (more than offset by the -158 MiB Q4_0 draft head savings!).
+        {
+            cudaDeviceProp dp{};
+            if (cudaGetDeviceProperties(&dp, device_) == cudaSuccess &&
+                static_cast<uint64_t>(dp.totalGlobalMem) < (28ULL << 30)) {
+                def_long_cap = 8192;
+            }
+        }
+#endif
         const char* ce = std::getenv("STRATA_R9700_Q4_DF2_LONG_CAP");
-        long_cap_ = (ce && ce[0]) ? std::clamp(std::atoi(ce), 4096, 65536) : 24576;
+        long_cap_ = (ce && ce[0]) ? std::clamp(std::atoi(ce), 4096, 65536) : def_long_cap;
         const char* le = std::getenv("STRATA_R9700_Q4_DF2_LOCAL_KEEP");
         local_keep_ = (le && le[0]) ? std::clamp(std::atoi(le), 256, 2048) : 1912;
         const char* me = std::getenv("STRATA_R9700_Q4_DF2_MAX_LONG");
@@ -771,7 +785,7 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
         }
         // R9700 L3-resident Q4_0 draft head vocab cap (default 49152 + specials ~= 55.1 MiB fits in 64 MiB L3,
         // halving native_mmvq 0.340->0.169ms and accelerating all 4 classes incl. multilingual; set =0 for full vocab).
-        if (!vocab.empty() && r9700_q4_draft_active()) {
+        if (!vocab.empty() && !strata::core::kqp_strix_active() && (r9700_q4_draft_active() || strata::core::kqp_r9700_active())) {
             const char* ve = std::getenv("STRATA_R9700_Q4_DF2_VOCAB");
             const int cap = (ve && ve[0]) ? std::atoi(ve) : 49152;
             if (cap >= 8192 && (size_t) cap < vocab.size()) {
@@ -863,7 +877,7 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
     int64_t eff_row_bytes = row_bytes;
 #ifdef STRATA_DF2_Q4_HEAD
     if (!vocab.empty() && dhead_ != nullptr && !dhead_shared_ && eff_head_type != GGML_Q4_0 && (N_ % 32) == 0 &&
-        r9700_q4_draft_part("STRATA_R9700_Q4_DF2_HEAD_Q4", true)) {
+        (r9700_q4_draft_part("STRATA_R9700_Q4_DF2_HEAD_Q4", true) || strata::core::kqp_amd_active())) {
         const size_t in_rb = (size_t) row_bytes;
         const size_t out_rb = (size_t) (N_ / 32) * 18;
         if (out_rb < in_rb) {
@@ -2456,14 +2470,19 @@ bool Dflash2Drafter::record_block_eagle(cudaStream_t cs, int n_prefix, std::stri
             df2_conv_quant(xn_, dyn_, conv_stride(), base_a, B, N_, group_, xqp_, xdp_, cs);
             gemm({qp.c_str(), kp.c_str(), vp.c_str()}, {q_, k_, v_}, B, cs, xqp_, xdp_);
             df2_norm_rope_qk(q_, k_, f32(p + "self_attn.q_norm.weight"), f32(p + "self_attn.k_norm.weight"), rt_blk_, qn_, kblk_, B, NH_, NKV_, eps_, cs);
-            const size_t sp_off = (size_t) l * (size_t) NKV_ * (size_t) max_long_keys_ * (size_t) HD_;
-            df2_attention_bf16_sparse(qn_, static_cast<const uint16_t*>(kring_[l]), static_cast<const uint16_t*>(vring_[l]),
-                                      (sparse_kv_on_ && ksparse_all_) ? (ksparse_all_ + sp_off) : nullptr,
-                                      (sparse_kv_on_ && vsparse_all_) ? (vsparse_all_ + sp_off) : nullptr,
-                                      (sparse_kv_on_ && ksparse_all_) ? max_long_keys_ : 0, nullptr,
-                                      (sparse_kv_on_ && ksparse_all_) ? d_nlong_ : nullptr, local_keep_,
-                                      kdraft_[l], vdraft_[l], d_meta_ + 22, kblk_, v_, d_meta_ + 17, kRing, window_, NH_, NKV_,
-                                      part_, xqp_, xdp_, cs, tag_, d_meta_ + 18, causal);
+            if (ring_bf16_) {
+                const size_t sp_off = (size_t) l * (size_t) NKV_ * (size_t) max_long_keys_ * (size_t) HD_;
+                df2_attention_bf16_sparse(qn_, static_cast<const uint16_t*>(kring_[l]), static_cast<const uint16_t*>(vring_[l]),
+                                          (sparse_kv_on_ && ksparse_all_) ? (ksparse_all_ + sp_off) : nullptr,
+                                          (sparse_kv_on_ && vsparse_all_) ? (vsparse_all_ + sp_off) : nullptr,
+                                          (sparse_kv_on_ && ksparse_all_) ? max_long_keys_ : 0, nullptr,
+                                          (sparse_kv_on_ && ksparse_all_) ? d_nlong_ : nullptr, local_keep_,
+                                          kdraft_[l], vdraft_[l], d_meta_ + 22, kblk_, v_, d_meta_ + 17, kRing, window_, NH_, NKV_,
+                                          part_, xqp_, xdp_, cs, tag_, d_meta_ + 18, causal);
+            } else {
+                df2_attention(qn_, static_cast<const float*>(kring_[l]), static_cast<const float*>(vring_[l]),
+                              kblk_, v_, d_meta_ + 17, kRing, window_, NH_, NKV_, part_, xqp_, xdp_, cs, tag_, d_meta_ + 18, causal);
+            }
             gemm({op.c_str()}, {o_}, B, cs, xqp_, xdp_);
             df2_conv_rms_quant(o_, dyn_ + conv_stride() / 2, conv_stride(), base_a + 2 * N_, h_, f32(p + "post_attention_layernorm.weight"), xn_, B, N_, group_, eps_, xqp_, xdp_, cs);
             gemm({mkp.c_str()}, {dyn_}, B, cs, xqp_, xdp_);

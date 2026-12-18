@@ -39,6 +39,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from strata_control import hipblaslt_tuning as ht  # noqa: E402
+sys.path.insert(0, str(ROOT.parent / "tools" / "packaging"))
+import kqp_fix  # noqa: E402  (the "kqp_fix" mark of BUILD.json)
 
 ASSET = "strata-windows-x64-hip.zip"
 PROGRAMS = ("strata.exe", "strata-device.exe")
@@ -200,6 +202,9 @@ def main() -> int:
         meta.update({"vision": "gpu", "vision_gpu": a.vision_hip.name, "vision_archs": archs})
     if split2 is not None and split2.is_file():
         meta["split"] = ["strata-split-2-amd.exe"]
+    fix = kqp_fix.level("hip", ROOT.parent)
+    if fix is not None:                                 # the source carries the KQP fixes: the Control's R9700 KQP default needs the mark
+        meta[kqp_fix.KEY] = fix
     (stage / "BUILD.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
     # the hipBLASLt tuning tables of tools/hip for these archs and exactly this hipBLASLt version, in tuning/ (strata_control/hipblaslt_tuning.py):
     # the engine start points STRATA_HIPBLASLT_TUNING at the one for the card; an arch without a table keeps plain hipBLAS
