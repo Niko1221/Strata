@@ -148,11 +148,14 @@ __global__ void k_expert_w1(const ExpDesc* __restrict__ tab, const int* __restri
     for (int j = 0; j < NCX_W1R; ++j)
         #pragma unroll
         for (int sbi = 0; sbi < COLS / 256; ++sbi) sb_load2(d.c1, rr[j][sbi], e8p);
+    float xr[COLS / 256][8];
+    #pragma unroll
+    for (int sbi = 0; sbi < COLS / 256; ++sbi) load_x8(xs + sbi * 256, lane, xr[sbi]);
     #pragma unroll
     for (int j = 0; j < NCX_W1R; ++j) {
         acc[j] = 0.f;
         #pragma unroll
-        for (int sbi = 0; sbi < COLS / 256; ++sbi) acc[j] += sb_dot(d.c1, rr[j][sbi], xs + sbi * 256, lane);
+        for (int sbi = 0; sbi < COLS / 256; ++sbi) acc[j] += sb_dot_x(d.c1, rr[j][sbi], xr[sbi]);
     }
     #pragma unroll
     for (int j = 0; j < NCX_W1R; ++j) {
@@ -221,8 +224,11 @@ __global__ void k_expert_w2(const ExpDesc* __restrict__ tab, const int* __restri
             sb_load2(d.c2, rr[j][0], e8p);
             sb_load2(d.c2, rr[j][1], e8p);
         }
+        float x0[8], x1[8];
+        load_x8(xs + warp * 256, lane, x0);
+        load_x8(xs + (warp + 8) * 256, lane, x1);
         #pragma unroll
-        for (int j = 0; j < 8; ++j) acc[j] = sb_dot(d.c2, rr[j][0], xs + warp * 256, lane) + sb_dot(d.c2, rr[j][1], xs + (warp + 8) * 256, lane);
+        for (int j = 0; j < 8; ++j) acc[j] = sb_dot_x(d.c2, rr[j][0], x0) + sb_dot_x(d.c2, rr[j][1], x1);
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
             float v = acc[j];
