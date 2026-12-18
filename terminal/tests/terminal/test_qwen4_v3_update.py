@@ -242,7 +242,9 @@ class TierUpdateOffer(unittest.TestCase):
         self.assertIsNone(F.tier_update_hint("Compact", "cuda", 15.9))                  # NVIDIA: the main route is there for it
         self.assertIsNone(F.tier_update_hint("Compact", "hip", 48.0))                   # fits both
         self.assertIsNone(F.tier_update_hint("Compact", "hip", 8.0))                    # fits neither
-        self.assertEqual(F.tier_update_hint("Compact", "hip", 15.9), "v3 may run slower on this PC.")
+        self.assertIsNone(F.tier_update_hint("Compact", "hip", 15.9))                   # 0.2.34: an AMD tier's update goes to the main route, where v3 is not slower
+        with mock.patch.object(F, "uses_main_converter", return_value=False):          # a saved config still on strata-q4-lite (the q4-lite fit numbers)
+            self.assertEqual(F.tier_update_hint("Compact", "hip", 15.9), "v3 may run slower on this PC.")
         self.assertIsNone(F.tier_update_hint("Ultra", "hip", 15.9))
 
 

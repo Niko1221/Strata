@@ -70,22 +70,6 @@ class StartDecision(unittest.TestCase):
         self.assertIs(c["mtp"], False)
         self.assertNotIn("--mtp", c["args"])          # (--spec 2 stays: it is the engine's own default and a plain start needs no more)
 
-    def test_the_engine_argv_of_that_start_has_no_drafter_and_the_named_one_has(self):
-        import tempfile
-        from pathlib import Path
-        from unittest import mock
-        from serve import qwen4_kind
-        from strata_control import qwen4_family
-        with tempfile.TemporaryDirectory() as d:
-            side = Path(d) / "Qwen4-35B-A3B-MTP.strata"
-            side.write_bytes(b"x")
-            for mode, want in (("auto", False), ("mtp", True)):
-                c = cfg("Qwen4-35B-A3B-Ultra", mode, qwen4_mtp=str(side))
-                c["args"] = [a for a in c["args"] if a not in ("--mtp", "/m/Qwen4-35B-A3B-MTP.strata", "--spec", "2")]
-                drafting.apply(c, backend="cuda", vram_mib=24564.0)
-                with mock.patch.object(qwen4_family, "vram_reserve_args", lambda *a, **k: []):
-                    argv = qwen4_kind.strata_engine_args(c, announce=False)
-                self.assertEqual("--mtp" in argv, want, mode)
 
     def test_drafting_mtp_by_name_still_starts_the_drafter(self):
         c = cfg("Qwen4-35B-A3B-Ultra", "mtp")

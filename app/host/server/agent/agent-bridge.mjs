@@ -694,7 +694,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       }
       if (fit?.action === 'summarize') {
         reporter.set({ phase: 'compacting', code: 'compacting', text: FIT_TEXT.summarizing, key: FIT_TEXT.summarizing, values: [] });
-        const done = await beforeAbort(() => compactChat(runtime, sessionId), setupSignal);
+        const done = await beforeAbort(() => compactChat(runtime, sessionId, setupSignal), setupSignal);
         reporter.clear();
         if (done.ok) emit(summarizedNote(done.before, done.after, fit.window));
       }
@@ -2004,10 +2004,10 @@ ${note.text}
    * Summarise the older part of a chat with the Harness's /compact and say what happened. Never throws.
    * ok:true carries the figures before and after; ok:false says why (nothing to summarise, busy, failed).
    */
-  async function compactChat(runtime, sessionId) {
+  async function compactChat(runtime, sessionId, signal) {
     const before = await contextOf(runtime, sessionId);
     let result;
-    try { result = (await runtime.gw.rpc('commands/execute', { agentId: sessionId, line: '/compact', submittedAttachments: [] }))?.result; }
+    try { result = (await runtime.gw.rpc('commands/execute', { agentId: sessionId, line: '/compact', submittedAttachments: [] }, { signal }))?.result; }
     catch (e) { return { ok: false, reason: /not.found|no such/i.test(String(e.message)) ? 'nothing' : 'failed', before, text: String(e.message ?? e) }; }
     const text = String(result?.text ?? '');
     log('agent · compact: ' + (result?.kind ?? 'none') + ' ' + text.slice(0, 140));
@@ -2045,7 +2045,7 @@ ${note.text}
     c.wake?.close(); c.wake = null;
     let done;
     c.holding = true;   // a restart of the Harness waits until the summary is done (busyChats)
-    try { done = await compactChat(runtime, known); }
+    try { done = await compactChat(runtime, known, signal); }
     finally { c.holding = false; notifyIdle(); if (watched && !c.turn && !c.starting && rt === runtime && !c.wake) armWake(c, runtime, known); }
     if (done.ok) {
       const note = summarizedNote(done.before, done.after, 0);

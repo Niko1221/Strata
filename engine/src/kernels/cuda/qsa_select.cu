@@ -13,6 +13,7 @@
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/amd_community.hpp"
 #include "strata/core/r9700_q4.hpp"
+#include "strata/core/kqp_amd.hpp"
 #include "strata/core/r9700_q4_pf.hpp"
 #ifdef STRATA_RTX30_CUDA
 #include "strata/core/rtx30_q4.hpp"
@@ -2879,6 +2880,9 @@ int qsa_halo_mode() {
         const bool got = cudaGetDeviceProperties(&p, dev) == cudaSuccess && cudaDeviceGetAttribute(&integ, cudaDevAttrIntegrated, dev) == cudaSuccess;
         cudaGetLastError();
         ok[dev] = got && gfx_arch_is_gfx1151(p.gcnArchName) && (p.multiProcessorCount == 20 || p.multiProcessorCount == 40) && integ == 1 ? 1 : 2;
+#if defined(STRATA_HIP_GFX1150)
+        if (got && integ == 1 && strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1150")) ok[dev] = 1;   // Strix Point (890M / 880M)
+#endif
     }
     return ok[dev] == 1 ? env : 0;
 }
@@ -3870,7 +3874,7 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
         std::exit(1);
     }
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    if (strata::core::r9700_q4_qsa_scores_thread() && scores_multi_on() && active_blocks <= 0 && nq >= 4 && nq <= 32) {
+    if ((strata::core::r9700_q4_qsa_scores_thread() || strata::core::kqp_amd_dec()) && scores_multi_on() && active_blocks <= 0 && nq >= 4 && nq <= 32) {
         cudaStream_t st = (cudaStream_t) stream;
         if (nq <= 16) {
             block_scores_thread_decode_r97_kernel<16><<<256, 64, 0, st>>>(pooled, q_idx, steps, (int) nq, max_blocks, scores);

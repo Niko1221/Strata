@@ -1,7 +1,7 @@
 """The move of an installed Qwen4-35B-A3B .strata config from `strata-q4-lite` to the main `strata` route (owner, 2026-12-14: one engine).
 
 A run config that was written for strata-q4-lite (an installed v2 or v3 Compact / Balanced / Ultra) runs there until the route rule says main for it.  The rule says main for every tier on NVIDIA and Intel Arc
-(qwen4_family.uses_main_converter: one engine, no fit / RAM / v2 / picture carve-out, those packages hold no strata-q4-lite); only AMD keeps q4-lite, so a config there needs no move.  On Intel Arc a tier that read pictures
+(qwen4_family.uses_main_converter: one engine, no fit / RAM / v2 / picture carve-out, those packages hold no strata-q4-lite); AMD too since 0.2.34 (every card class, one request or several).  On Intel Arc a tier that read pictures
 moves with pictures off (the main route has no reader there yet: `pictures_dropped`).  The move makes the main route's one-time conversion of the files that are on the disk already (nothing is
 downloaded: setup.qwen4_main_prepare_if_needed) and writes the run config for it.  This module holds the part that needs no conversion tool: whether a config needs the move, whether the disk and the engine
 package allow it, the plain words for the Models page, and the one-time minutes.  setup.py (`--move-to-main CONFIG`) does the work; `strata models move` (strata_cli/route_move_cmd.py) and the app's Load call it.
@@ -84,7 +84,7 @@ def _flag(args, flag):
 
 def of_config(cfg, *, env: dict | None = None, components=None, vram_gib=None, ram_gib=None, free_bytes: int | None = None, reader=None) -> dict | None:
     """Does this saved run config need the move to the main route, and does this PC allow it now?  None: no move (not a Qwen4 .strata config of strata-q4-lite, the person's own files, already on the main
-    route, AMD (its tiers stay on strata-q4-lite), or an installed engine older than the main route).  Otherwise
+    route, or an installed engine older than the main route).  Otherwise
     {"needed": True, "build", "minutes", "pictures", "need_gb", "free_gb", "disk_ok", "reader_ok", "ok", "reason": None | "disk" | "reader", "note": None | one plain sentence for the Models page,
     "strata", "folder"}.  `ok` is True when the move can start now.  `reader`, `free_bytes`, `vram_gib`, `ram_gib` and `components` are for tests; None reads them from this PC."""
     try:
