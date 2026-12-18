@@ -1,0 +1,7 @@
+L14_ONLY         cache=  0MiB COLD | 134.185 ms/tok | hit=  0.0% | nvme_reads=  6144 | mean_l2=28.230
+L14_ONLY         cache=  0MiB WARM | 97.119 ms/tok | hit=  0.0% | nvme_reads=  6144 | mean_l2=28.230
+L14_ONLY         cache= 64MiB COLD | 61.408 ms/tok | hit=  0.7% | nvme_reads=  6102 | mean_l2=28.230
+L14_ONLY         cache= 64MiB WARM | 15.181 ms/tok | hit=100.0% | nvme_reads=     0 | mean_l2=28.230
+BOTH_L1_L14      cache= 64MiB COLD | 173.011 ms/tok | hit=  0.8% | nvme_reads= 12188 | mean_l2=28.381
+BOTH_L1_L14      cache= 64MiB WARM | 15.085 ms/tok | hit=100.0% | nvme_reads=     0 | mean_l2=28.381
+CPP20_NVME_CACHE_OK
