@@ -19,6 +19,7 @@ static int cmd_ident(Engine& e, const std::string& prompts, int first, int K) {
     std::vector<int> ids;
     for (auto& v : j.arr[(size_t)first].get("ids")->arr) ids.push_back((int)v.i64());
     e.use_graph = false;
+    e.cpu_experts_on = false;
     const int Pn = (int)ids.size();
     auto prefill = [&]() {
         e.reset();
