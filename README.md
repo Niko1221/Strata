@@ -251,3 +251,4 @@ All supporters and how to support Strata: [SUPPORTERS.md](SUPPORTERS.md)
 
 **Sponsorships, hardware partnerships or collaborations:** [niko.veit@outlook.com](mailto:niko.veit@outlook.com).
 
+conflict line
