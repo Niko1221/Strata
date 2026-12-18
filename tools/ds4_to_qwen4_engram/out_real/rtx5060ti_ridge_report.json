@@ -1,0 +1,94 @@
+{
+  "hardware": {
+    "device": "NVIDIA GeForce RTX 5060 Ti",
+    "sm": [
+      12,
+      0
+    ],
+    "torch": "2.16.0+cu135",
+    "cuda": "13.5"
+  },
+  "dataset": {
+    "n_train": 18038,
+    "n_val": 2005,
+    "feature": "ds4_l14_6144d"
+  },
+  "closed_form_ridge": {
+    "gram_s": 1.148,
+    "total_4lam_s": 2.92,
+    "best_lambda": 10000.0,
+    "sweep": {
+      "100.0": {
+        "kl_val": 0.066938,
+        "mse_ple_val": 0.07416,
+        "cos_ple_val": 0.5797,
+        "cos_ple_key": 0.8648,
+        "cos_emb": 0.5152
+      },
+      "500.0": {
+        "kl_val": 0.041089,
+        "mse_ple_val": 0.060143,
+        "cos_ple_val": 0.5929,
+        "cos_ple_key": 0.8859,
+        "cos_emb": 0.5226
+      },
+      "2000.0": {
+        "kl_val": 0.028582,
+        "mse_ple_val": 0.049916,
+        "cos_ple_val": 0.6068,
+        "cos_ple_key": 0.9047,
+        "cos_emb": 0.529
+      },
+      "10000.0": {
+        "kl_val": 0.026998,
+        "mse_ple_val": 0.046493,
+        "cos_ple_val": 0.6123,
+        "cos_ple_key": 0.9135,
+        "cos_emb": 0.5282
+      }
+    }
+  },
+  "ridge_plus_residual_mlp": {
+    "ep1": {
+      "kl_val": 0.025647,
+      "mse_ple_val": 0.045813,
+      "cos_ple_val": 0.6144,
+      "cos_ple_key": 0.9142,
+      "cos_emb": 0.5288,
+      "elapsed_s": 5.45
+    },
+    "ep5": {
+      "kl_val": 0.025211,
+      "mse_ple_val": 0.045527,
+      "cos_ple_val": 0.6151,
+      "cos_ple_key": 0.9146,
+      "cos_emb": 0.5285,
+      "elapsed_s": 16.17
+    },
+    "ep10": {
+      "kl_val": 0.024904,
+      "mse_ple_val": 0.045175,
+      "cos_ple_val": 0.6169,
+      "cos_ple_key": 0.9153,
+      "cos_emb": 0.5294,
+      "elapsed_s": 24.75
+    },
+    "ep15": {
+      "kl_val": 0.024839,
+      "mse_ple_val": 0.04508,
+      "cos_ple_val": 0.6171,
+      "cos_ple_key": 0.9154,
+      "cos_emb": 0.5295,
+      "elapsed_s": 36.66
+    }
+  },
+  "vram_q8_cache_5060ti": {
+    "vram_budget_mib": 512,
+    "resident_slots": 1973790,
+    "cold_4096_rows_nvme_s": 5.285,
+    "warm_b64_ms_per_tok": 0.0182,
+    "warm_b64_tok_per_s": 54855.3,
+    "warm_b1_ms_per_tok": 1.0124,
+    "peak_vram_mib": 644.1
+  }
+}
