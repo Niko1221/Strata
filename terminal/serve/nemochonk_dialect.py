@@ -555,6 +555,52 @@ def merge_turns(messages):
     return out if changed else messages
 
 
+def canonical_arguments(arguments) -> str:
+    """The text mistral_common writes after `[ARGS]` for a call kept in the history, whatever form the client sent it in: a JSON string is parsed and written again with json.dumps's own
+    separators (", " and ": ") and UTF-8 kept (`{"a":1}` becomes `{"a": 1}`, `\\u00e9` becomes é); a dict the same; a string that is not JSON becomes a JSON string of itself (`"not json"`, with
+    the quotes: that is what the model was trained on); nothing or an empty string is `{}`.  The model reads these from the history and writes the next call in the form it sees there: compact or
+    re-ordered JSON made it invent names (a fork's BFCL run: 26/40 and prefixed tool names with compact JSON, 33/40 and none with this form)."""
+    if arguments is None or arguments == "":
+        return "{}"
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except ValueError:
+            pass
+    return json.dumps(arguments, ensure_ascii=False)
+
+
+def canonicalize_calls(messages):
+    """The messages with every assistant tool call's `arguments` as canonical_arguments writes it (a string, so the template writes it as it is).  The same list comes back when nothing changes."""
+    if not isinstance(messages, list):
+        return messages
+    out, changed = [], False
+    for m in messages:
+        calls = m.get("tool_calls") if isinstance(m, dict) and m.get("role") == "assistant" else None
+        if not calls:
+            out.append(m)
+            continue
+        new_calls = []
+        for tc in calls:
+            if not isinstance(tc, dict):
+                new_calls.append(tc)
+                continue
+            fn = tc["function"] if isinstance(tc.get("function"), dict) else tc
+            args = canonical_arguments(fn.get("arguments"))
+            if fn.get("arguments") == args:
+                new_calls.append(tc)
+                continue
+            changed = True
+            new_calls.append({**tc, "function": {**fn, "arguments": args}} if fn is tc.get("function") else {**tc, "arguments": args})
+        out.append({**m, "tool_calls": new_calls} if new_calls != calls else m)
+    return out if changed else messages
+
+
+def prepare_messages(messages):
+    """What the pinned template is given: consecutive turns merged (merge_turns), call arguments in mistral_common's form (canonicalize_calls)."""
+    return canonicalize_calls(merge_turns(messages))
+
+
 def settings_json(effort: str | None, json_schema) -> str | None:
     """The text between `[MODEL_SETTINGS]` and `[/MODEL_SETTINGS]` when a response schema is given: top-level keys sorted (`json_schema` before `reasoning_effort`), the schema as the client
     wrote it (its property order is the order the model writes them in), `json.dumps` defaults, no ASCII escaping.  None when there is no schema (the template writes its own block)."""
