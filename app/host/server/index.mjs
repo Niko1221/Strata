@@ -2428,6 +2428,11 @@ async function api(req, res, path, method, url) {
     store.update({ agentChat: { ...(store.get().agentChat ?? {}), helperModel: choice } });
     return json(res, 200, { helperModel: choice });
   }
+  // The helpers running right now across every chat, for the Monitor's helpers card. Each row names its chat so the person can see where the work is.
+  if (path === '/api/agent/helpers' && method === 'GET') {
+    const titles = new Map(chatStore.list().map(c => [c.id, c.title]));
+    return json(res, 200, { helpers: agent.allHelpers().map(h => ({ ...h, chatTitle: titles.get(h.chatId) ?? '' })) });
+  }
   if (path === '/api/agent/compaction' && method === 'POST') {
     const body = await readBody(req);
     const saved = store.get().agentChat ?? {};

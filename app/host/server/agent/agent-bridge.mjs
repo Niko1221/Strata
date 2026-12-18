@@ -2305,7 +2305,28 @@ ${note.text}
       ?? null;
   }
 
-  return { prepareForUpdate, resumeAfterUpdate, compactCommand, messageHelper, stopHelper, helperState, answerQuestion, goalState, goalControl, harnessDir, status, turnOf, runningTurns, wokenTurns, attach, runTurn, goalCommand, planCommand, researchCommand, llmTarget, noteToolMarker, setPlanBriefing, resetSession, reopenPlan, skipStep, planGoal, planControl, planState, steerMessage, queueMessage, cancelQueued, takeQueue, forget, approve, setMode, stop, pendingFor, pendingAll, close, sessionOf: chatId => sessionMap[chatId]?.sessionId ?? null, workingFolder: chatId => sessionMap[chatId]?.cwd ?? null, isRunning: chatId => !!chats.get(chatId)?.turn, _debug: () => ({ rt, sessionMap, chats }) };
+  /** The helpers running right now across every chat (queued or working), for the Monitor's helpers card. Finished ones are left out. */
+  function allHelpers() {
+    return collectActiveHelpers(chats);
+  }
+
+  return { prepareForUpdate, resumeAfterUpdate, compactCommand, messageHelper, stopHelper, helperState, allHelpers, answerQuestion, goalState, goalControl, harnessDir, status, turnOf, runningTurns, wokenTurns, attach, runTurn, goalCommand, planCommand, researchCommand, llmTarget, noteToolMarker, setPlanBriefing, resetSession, reopenPlan, skipStep, planGoal, planControl, planState, steerMessage, queueMessage, cancelQueued, takeQueue, forget, approve, setMode, stop, pendingFor, pendingAll, close, sessionOf: chatId => sessionMap[chatId]?.sessionId ?? null, workingFolder: chatId => sessionMap[chatId]?.cwd ?? null, isRunning: chatId => !!chats.get(chatId)?.turn, _debug: () => ({ rt, sessionMap, chats }) };
+}
+
+/**
+ * The helpers running right now across every chat, one row each: { chatId, id, name, status, durationMs, tokens }. A child that has already
+ * finished is left out; a chat with no turn or no children contributes nothing. Pure, so the Monitor's card can be tested without a Harness.
+ */
+export function collectActiveHelpers(chats) {
+  const out = [];
+  for (const [chatId, c] of chats) {
+    for (const child of c?.turn?.children?.values() ?? []) {
+      if (child.done) continue;
+      const a = child.cp?.agent?.();
+      if (a) out.push({ chatId, id: a.id, name: a.name, status: a.status, durationMs: a.durationMs, tokens: a.tokens });
+    }
+  }
+  return out;
 }
 
 /** A goal that stopped by itself, in words. */
