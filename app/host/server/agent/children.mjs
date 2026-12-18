@@ -47,6 +47,12 @@ export const helperLimitMin = value => {
   const n = typeof value === 'number' ? value : typeof value === 'string' && /^[0-9]+$/.test(value) ? Number(value) : NaN;
   return HELPER_LIMITS.includes(n) ? n : null;
 };
+/** How many helpers one chat may have at once (Settings > Helpers & subagents); null is Automatic, which lets the engine's request slots decide. */
+export const MAX_HELPER_COUNTS = Object.freeze([2, 4, 8, 16]);
+export const maxHelpersCap = value => {
+  const n = typeof value === 'number' ? value : typeof value === 'string' && /^[0-9]+$/.test(value) ? Number(value) : NaN;
+  return MAX_HELPER_COUNTS.includes(n) ? n : null;
+};
 
 /** What a helper is doing, in words (shown as the row's description while it works). */
 export function activityOf(name, args = {}) {
