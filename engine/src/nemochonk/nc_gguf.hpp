@@ -1046,24 +1046,26 @@ private:
         }
         return true;
 #else
-        // Persistent per-thread, per-reader FILE handles: the Windows port of the pread() path above.
-        // The previous code opened a FRESH std::ifstream for every tensor read; a NemoChonk load
-        // issues ~30k such reads (2 per expert x 14,848 experts + ~600 block tensors), and on
-        // Windows that open/seek/read/close pattern measured 43 MB/s aggregate with 16 loader
-        // threads at <1% CPU, while positional reads on a persistent handle measured ~1 GB/s on
-        // the same volume. Each thread keeps its own handles (own file position state), so no
-        // locking is required — the same semantics pread() gives the POSIX branch.
-        static thread_local std::unordered_map<const void*, std::vector<FILE*>> tls_handles;
-        auto& mine = tls_handles[reinterpret_cast<const void*>(this)];
-        if (mine.size() != shard_paths_.size()) mine.assign(shard_paths_.size(), nullptr);
-        FILE* f = mine[(size_t)shard_idx];
+        // Persistent per-thread, path-keyed FILE handles: the Windows port of the pread() path above.
+        // Keyed by shard path (not `this`) and closed automatically on thread exit via RAII so
+        // repeated load()/unload() never aliases a stale handle or leaks/locks Windows FILE* handles.
+        struct WinTlsFileMap {
+            std::unordered_map<std::string, FILE*> map;
+            ~WinTlsFileMap() {
+                for (auto& kv : map) {
+                    if (kv.second) std::fclose(kv.second);
+                }
+            }
+        };
+        static thread_local WinTlsFileMap tls_handles;
+        const std::string& shard_path = shard_paths_[(size_t)shard_idx];
+        FILE*& f = tls_handles.map[shard_path];
         if (!f) {
-            if (fopen_s(&f, shard_paths_[(size_t)shard_idx].c_str(), "rb") != 0 || !f) {
-                err = "open failed: " + shard_paths_[(size_t)shard_idx];
+            if (fopen_s(&f, shard_path.c_str(), "rb") != 0 || !f) {
+                err = "open failed: " + shard_path;
                 return false;
             }
             setvbuf(f, nullptr, _IONBF, 0);  // large reads go straight to ReadFile, no double copy
-            mine[(size_t)shard_idx] = f;
         }
         const auto t_rd = std::chrono::steady_clock::now();
         if (_fseeki64(f, (__int64)offset, SEEK_SET) != 0) {
