@@ -10,6 +10,7 @@
 // `model_family_test --real SHARD`: the same view of a real model (headers only): family, geometry, the kernels'
 // verdict and the layout check over every shard.
 #include "gguf_fixture.hpp"
+#include "nemochonk_fixture.hpp"
 
 #include "strata/core/family_layout.hpp"
 
@@ -89,49 +90,11 @@ std::vector<Kv> metadata(const char* arch, const Dims& d, uint64_t vocab) {
     return kv;
 }
 
-// NemoChonk-Nano-95B-A7B (AtomicChat/NemoChonk-...-GGUF, architecture nemochonk): the header values of the
-// published IQ1_S - 40 blocks, hidden 3072, 16 Q heads x 256, 8 full-attention blocks with one KV head, 24 GDN
-// groups x 128, 512 experts top-10 through a 768-wide latent with one shared expert, hyper-connections 3.
-struct NemoDims {
-    uint64_t block_count, embd, heads, experts, used, shared, ff, conv, state, groups, v_heads, inner, hc,
-        idx_heads, idx_key, latent;
-};
-const NemoDims kNemo = {40, 3072, 16, 512, 10, 1, 4096, 4, 128, 24, 24, 1536, 3, 4, 128, 768};
-const uint64_t kNemoVocab = 262144;
-
-std::vector<Kv> nemochonk_metadata(const NemoDims& d, const std::vector<uint64_t>& head_count_kv,
-                                   const std::vector<uint64_t>& feed_forward,
-                                   const std::vector<uint64_t>& expert_feed_forward, uint64_t vocab) {
-    const std::string p = "nemochonk.";
-    std::vector<Kv> kv = {fixture::str("general.architecture", "nemochonk"),
-                          fixture::u32(p + "block_count", d.block_count),
-                          fixture::u32(p + "embedding_length", d.embd),
-                          fixture::u32(p + "attention.head_count", d.heads),
-                          fixture::u32(p + "attention.key_length", 256),
-                          fixture::u32(p + "attention.value_length", 256),
-                          fixture::u32(p + "expert_count", d.experts),
-                          fixture::u32(p + "expert_used_count", d.used),
-                          fixture::u32(p + "expert_shared_count", d.shared),
-                          fixture::u32(p + "moe_latent_size", d.latent),
-                          fixture::u32(p + "ssm.conv_kernel", d.conv),
-                          fixture::u32(p + "ssm.group_count", d.groups),
-                          fixture::u32(p + "ssm.state_size", d.state),
-                          fixture::u32(p + "ssm.time_step_rank", d.v_heads),
-                          fixture::u32(p + "ssm.inner_size", d.inner),
-                          fixture::u32(p + "hyper_connection.count", d.hc),
-                          fixture::u32(p + "attention.indexer.head_count", d.idx_heads),
-                          fixture::u32(p + "attention.indexer.key_length", d.idx_key),
-                          fixture::u32(p + "attention.indexer.top_k", 2048),
-                          fixture::u32(p + "vocab_size", vocab),
-                          fixture::f32(p + "attention.layer_norm_rms_epsilon", 1e-5f),
-                          fixture::u32s(p + "attention.head_count_kv", head_count_kv),
-                          fixture::u32s(p + "feed_forward_length", feed_forward),
-                          fixture::u32s(p + "expert_feed_forward_length", expert_feed_forward)};
-    std::vector<std::string> tokens;
-    for (uint64_t i = 0; i < vocab; ++i) tokens.push_back("t" + std::to_string(i));
-    kv.push_back(fixture::str_array("tokenizer.ggml.tokens", tokens));
-    return kv;
-}
+// NemoChonk-Nano-95B-A7B's metadata and dimensions: nemochonk_fixture.hpp (shared with the forward test).
+using nemofixture::kNemo;
+using nemofixture::kNemoVocab;
+using nemofixture::NemoDims;
+using nemofixture::nemochonk_metadata;
 
 /// The tensors the layout table of `g` names, as F32 fixtures.
 std::vector<Tensor> tensors_of(const strata::core::ModelGeometry& g) {

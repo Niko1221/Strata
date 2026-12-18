@@ -224,6 +224,9 @@
 #endif
 #include "strata/qwen35/kv_layout.hpp"
 #endif
+#if defined(STRATA_HAVE_NEMOCHONK)
+#include "strata/nemochonk/engine.hpp"
+#endif
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -4377,6 +4380,9 @@ int main(int argc, char** argv) {
 #if defined(STRATA_ENABLE_Q38)
             std::printf(" qwen35");  // fork dense Q38 (same GGUF arch string)
 #endif
+#if defined(STRATA_HAVE_NEMOCHONK)
+            std::printf(" nemochonk");
+#endif
             std::printf("\n");
             return 0;
         }
@@ -4553,6 +4559,9 @@ int main(int argc, char** argv) {
 #endif
 #if defined(STRATA_HAVE_QWEN35)
         if (family == strata::ModelFamily::Qwen35Moe) return strata::qwen35::run(argc, argv);
+#endif
+#if defined(STRATA_HAVE_NEMOCHONK)
+        if (family == strata::ModelFamily::NemoChonk) return strata::nemochonk::run(argc, argv);
 #endif
 #if defined(STRATA_HAVE_HY4_FLASH)
         if (family == strata::ModelFamily::Hy4Flash) return strata::hy4_flash::run(argc, argv);

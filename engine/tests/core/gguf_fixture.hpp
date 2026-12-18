@@ -64,6 +64,8 @@ struct Tensor {
     /// malformed tensor - a 96-value row declared as a 256-block quant, say - can only be tested against a file
     /// that holds one, and `write` otherwise computes the size and rejects exactly that case.
     uint64_t bytes_override = 0;
+    /// An explicit payload (its full byte count, for a tensor of real values); the pattern is used when empty.
+    std::vector<uint8_t> payload;
 };
 
 inline uint8_t pattern(uint8_t seed, uint64_t i) { return (uint8_t) ((seed * 131u + i * 7u + i / 4093u) & 0xffu); }
@@ -136,6 +138,12 @@ inline Written write(const std::filesystem::path& path, const std::vector<Kv>& k
     b.resize((size_t) w.data_start, 0);
     for (size_t i = 0; i < ts.size(); ++i) {
         b.resize((size_t) (w.data_start + w.offsets[i]), 0);
+        if (!ts[i].payload.empty()) {
+            if (ts[i].payload.size() != bytes[i])
+                throw std::runtime_error("fixture: " + ts[i].name + "'s payload is not its tensor's byte count");
+            b.insert(b.end(), ts[i].payload.begin(), ts[i].payload.end());
+            continue;
+        }
         for (uint64_t j = 0; j < bytes[i]; ++j) b.push_back(pattern(ts[i].seed, j));
     }
     if (cut > b.size()) cut = b.size();
