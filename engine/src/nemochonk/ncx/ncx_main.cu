@@ -880,7 +880,10 @@ void Engine::fetch_expert(int g, int slot, cudaStream_t fs) {
 
 // least recently used slot that is not protected (hot region only unless allow_scratch)
 int Engine::pick_victim(const std::vector<char>& protect, bool hot_region) {
-    const int lo = hot_region ? 0 : tier.nslots - tier.nscratch;
+    // nc-vast: the first pin_frac of the hot slots hold the experts with the highest routing prior (seeded in that order) and are
+    // never evicted by the LRU; only the rest of the hot region is recycled (acfg.pin_frac, 0 = plain LRU over all hot slots)
+    const int hot_n = tier.nslots - tier.nscratch;
+    const int lo = hot_region ? std::min(hot_n - 1, (int)(acfg.pin_frac * (float)hot_n)) : tier.nslots - tier.nscratch;
     const int hi = hot_region ? tier.nslots - tier.nscratch : tier.nslots;
     int best = -1;
     uint64_t bl = ~0ull;
