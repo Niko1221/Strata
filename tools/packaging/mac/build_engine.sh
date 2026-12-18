@@ -77,7 +77,7 @@ if has engine; then
   rm -rf "$BUILD"
   # shellcheck disable=SC2086
   nice -n 19 "$CMAKE" -S engine/metal -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_MAKE_PROGRAM="$NINJA" -DMETAL_CPP_DIR="$METAL_CPP_DIR" \
-      -DSTRATA_BUILD_ID="$BUILD_ID" -DSTRATA_METAL_VERSION="$VERSION-metal" $GEOM_CMAKE $sym_cmake > "$WORK/metal-cfg.log" 2>&1 || { tail -30 "$WORK/metal-cfg.log"; exit 1; }
+      -DSTRATA_BUILD_ID="$BUILD_ID" -DSTRATA_METAL_VERSION="$VERSION-metal" $GEOM_CMAKE $sym_cmake ${STRATA_CMAKE_EXTRA:-} > "$WORK/metal-cfg.log" 2>&1 || { tail -30 "$WORK/metal-cfg.log"; exit 1; }
   nice -n 19 "$NINJA" -j"$JOBS" -C "$BUILD" strata > "$WORK/metal-build.log" 2>&1 || { tail -30 "$WORK/metal-build.log"; exit 1; }
   tail -3 "$WORK/metal-build.log"
 fi
@@ -117,7 +117,11 @@ if has pkg; then
     SHAPE_ARGS=()
   fi
   cp terminal/data/expert-profile.bin terminal/data/draft_vocab.bin "$STAGE/metal/data/"
-  echo '{"version": "'"$VERSION"'", "source": "tools/packaging/mac/build_engine.sh '"$BUILD_ID"'", "backend": "metal", "kernels": "compiled at start from engine/metal/ beside the binary", "portable": true, "vision": "metal"'"$GEOM_JSON"'}' > "$STAGE/BUILD.json"
+  # a wide-window build (STRATA_CMAKE_EXTRA=-DSTRATA_WINDOW_MAX_T=64) says so: the Control turns batched KQP on only for a package with "verify_max_t"
+  WMAX=$(printf '%s\n' ${STRATA_CMAKE_EXTRA:-} | sed -n 's/^-DSTRATA_WINDOW_MAX_T\(:STRING\)\{0,1\}=\([0-9][0-9]*\)$/\2/p' | tail -1)
+  WINDOW_JSON=""
+  [ -z "$WMAX" ] || WINDOW_JSON=', "verify_max_t": '"$WMAX"
+  echo '{"version": "'"$VERSION"'", "source": "tools/packaging/mac/build_engine.sh '"$BUILD_ID"'", "backend": "metal", "kernels": "compiled at start from engine/metal/ beside the binary", "portable": true, "vision": "metal"'"$GEOM_JSON$WINDOW_JSON"'}' > "$STAGE/BUILD.json"
   rm -rf "$OUT"; mkdir -p "$OUT"
   python3 tools/packaging/package_engine.py --src "$STAGE" --backend metal --version "$VERSION" --out "$OUT" --arch apple-gpu --build-id "$BUILD_ID+metal" --platform macos-arm64 --tree "${SHAPE_ARGS[@]}"
   python3 tools/packaging/package_engine.py --verify "$PKG"

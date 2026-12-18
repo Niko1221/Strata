@@ -791,12 +791,29 @@ bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::
     // ("an illegal memory access") or session_init's zeroing.
     std::vector<int64_t> fresh;
     bool mapped_all = true;
+#if defined(STRATA_Q4_OPT) && !defined(_WIN32)
+    // Linux HIP, the Qwen4 (q4_lite) build: only the scale arrays (the arrays with the smaller per-cell size) of the new chunks are
+    // zeroed, as strata-q4-lite's elastic K/V does; a cell's K and V are written before any attention reads them.  With this, the
+    // residency table moved before the unmap and a sync before the grow (generate.cpp kvg_ensure), an RX 7900 XT (ROCm, Balanced,
+    // p4k x4 + p16k x4) had 0 of 30 fresh starts fault, against 4 of 30 before ("Memory Fault Error" / "hipMemMap failed: an
+    // illegal memory access" at the 16K grow); strata-q4-lite 0.1.81 on the same card: 0 of 30 (R9700-DEC, 2026-12-17).
+    uint64_t max_per = 0;
+    for (const uint64_t b : p.per_slot) max_per = std::max(max_per, b);
+    for (size_t a = 0; a < p.off.size() && mapped_all; ++a) {
+        const int64_t c0 = (int64_t) (p.off[a] / G), c1 = c0 + pool_array_chunks(p, a, cells);
+        const size_t had = fresh.size();
+        const bool zero_it = a < p.per_slot.size() && p.per_slot[a] < max_per;
+        for (int64_t c = c0; c < c1; ++c)
+            if (!p.range.mapped(c)) fresh.push_back(zero_it ? c : -1 - c);
+        if (fresh.size() == had) continue;
+#else
     for (size_t a = 0; a < p.off.size() && mapped_all; ++a) {
         const int64_t c0 = (int64_t) (p.off[a] / G), c1 = c0 + pool_array_chunks(p, a, cells);
         const size_t had = fresh.size();
         for (int64_t c = c0; c < c1; ++c)
             if (!p.range.mapped(c)) fresh.push_back(c);
         if (fresh.size() == had) continue;
+#endif
         if (!p.range.map_range(c0, c1, take)) {
             std::fprintf(stderr, "strata: the elastic K/V could not map %zu chunks (the driver has no VRAM left)\n",
                          fresh.size() - had);
@@ -806,7 +823,11 @@ bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::
     // what the chunks held before (another pool's cells, an expert) is not K/V: zeroed, as a new session is - also the
     // ones a failed map left mapped, which a later grow no longer counts as new
     for (const int64_t c : fresh)
+#if defined(STRATA_Q4_OPT) && !defined(_WIN32)
+        if (c >= 0 && p.range.mapped(c) && cudaMemset(p.range.base() + (uint64_t) c * G, 0, (size_t) G) != cudaSuccess) {
+#else
         if (p.range.mapped(c) && cudaMemset(p.range.base() + (uint64_t) c * G, 0, (size_t) G) != cudaSuccess) {
+#endif
             std::fprintf(stderr, "strata: the elastic K/V could not clear a chunk: %s\n", cudaGetErrorString(cudaGetLastError()));
             return false;
         }
