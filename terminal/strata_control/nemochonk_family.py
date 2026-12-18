@@ -32,6 +32,18 @@ def is_nemochonk_path(path: str | Path) -> bool:
     return "nemochonk" in name
 
 
+def _gguf_has_embedded_mtp(path: Path) -> bool:
+    from tools.gguf_reader import GGUFFile
+
+    try:
+        metadata = GGUFFile(path).metadata
+    except (OSError, ValueError):
+        return False
+    nextn = metadata.get("nemochonk.nextn_predict_layers")
+    blocks = metadata.get("nemochonk.block_count")
+    return type(nextn) is int and nextn == 1 and type(blocks) is int and blocks > nextn
+
+
 def build_run_config(
     model_path: str | Path,
     exe_path: str | Path,
@@ -44,7 +56,10 @@ def build_run_config(
 ) -> dict:
     p = Path(model_path)
     is_gguf = p.suffix.lower() == ".gguf"
-    plan = nemochonk_fit.plan_nemochonk(gpus, ram_gb, ctx=ctx, mtp=mtp, promote=promote, gguf=is_gguf)
+    plan = nemochonk_fit.plan_nemochonk(
+        gpus, ram_gb, ctx=ctx, mtp=mtp, promote=promote, gguf=is_gguf,
+        gguf_has_mtp=mtp and is_gguf and _gguf_has_embedded_mtp(p),
+    )
     return {
         "arch": ARCH,
         "family": FAMILY,

@@ -89,10 +89,11 @@ def plan_nemochonk(
     mtp_depth: int = DEFAULT_MTP_DEPTH,
     promote: int = 3,
     gguf: bool = False,
+    gguf_has_mtp: bool = False,
 ) -> dict:
     """Build recommended `strata-nemochonk` launch plan & CLI args for the detected hardware."""
     asym = asymmetric_pair(gpus)
-    use_mtp = bool(mtp and not gguf)
+    use_mtp = bool(mtp and (not gguf or gguf_has_mtp))
     args: list[str] = ["--ctx", str(ctx), "--promote", str(promote)]
     if use_mtp:
         args += ["--mtp", "1", "--mtp-depth", str(mtp_depth)]

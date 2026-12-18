@@ -90,6 +90,7 @@ struct NcConfig {
 
     // MTP
     bool has_mtp = true;
+    int gguf_mtp_block = -1;  // trailing NextN block in a combined GGUF
     int mtp_depth = 3;
     int mtp_n_layers = 1;
     bool mtp_is_moe = true;
@@ -439,10 +440,21 @@ inline bool parse_nc_config_from_gguf(const NcGgufDir& gguf, NcConfig& cfg, std:
         return v ? (float)v->as_f64(def) : def;
     };
 
-    const int n_blocks = get_i("nemochonk.block_count", 0);
-    if (n_blocks <= 0) {
+    const int total_blocks = get_i("nemochonk.block_count", 0);
+    if (total_blocks <= 0) {
         err = "missing or invalid nemochonk.block_count in GGUF metadata";
         return false;
+    }
+    const auto* nextn_meta = gguf.get_meta("nemochonk.nextn_predict_layers");
+    const int64_t nextn_blocks = nextn_meta ? nextn_meta->as_i64(-1) : 0;
+    if (nextn_blocks < 0 || nextn_blocks > 1 || nextn_blocks >= total_blocks) {
+        err = "invalid or unsupported nemochonk.nextn_predict_layers in GGUF metadata";
+        return false;
+    }
+    const int n_blocks = total_blocks - static_cast<int>(nextn_blocks);
+    if (nextn_blocks == 1) {
+        cfg.gguf_mtp_block = n_blocks;
+        cfg.mtp_shortcut_moe = gguf.has("blk." + std::to_string(n_blocks) + ".ffn_pre_exp_norm.weight");
     }
 
     cfg.dim = get_i("nemochonk.embedding_length", 3072);
@@ -572,7 +584,8 @@ inline bool parse_nc_config_from_gguf(const NcGgufDir& gguf, NcConfig& cfg, std:
     }
 
     cfg.n_sublayers = (int)cfg.hybrid_layer_pattern.size();
-    cfg.has_mtp = gguf.has("mtp.0.attn_norm.weight") || gguf.has("mtp_layers.0.attention_norm.weight");
+    cfg.has_mtp = cfg.gguf_mtp_block >= 0 ||
+        gguf.has("mtp.0.attn_norm.weight") || gguf.has("mtp_layers.0.attention_norm.weight");
     return true;
 }
 
