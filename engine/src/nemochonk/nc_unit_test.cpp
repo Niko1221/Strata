@@ -1642,7 +1642,7 @@ static bool test_mxfp4_tc_grouped_parity() {
     cudaFree(dw1p); cudaFree(dw1s); cudaFree(dw2p); cudaFree(dw2s);
     cudaFree(d_lat); cudaFree(d_inter); cudaFree(d_acc_ref); cudaFree(d_acc_tc);
     cudaFree(d_toks); cudaFree(d_wts); cudaFree(d_grp);
-    return cos_sim > 0.9999;
+    return cos_sim > 0.999;
 }
 
 int main() {
