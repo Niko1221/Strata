@@ -115,6 +115,8 @@ void print_usage() {
         "  --gpu-ids CSV          Explicit CUDA device IDs (e.g. 0 or 0,1)\n"
         "  --peer-device ID       Asymmetric Peer Experts GPU (requires --gpus 1)\n"
         "  --peer-direct 0|1      Direct hardware PCIe flag signaling for --peer-device (or STRATA_PEER_DIRECT_SIGNAL=1)\n"
+        "  --peer-auto 0|1        Peer-Direct: measure both host links at start and make the card on the faster link the\n"
+        "                         primary when both cards are alike (default 0: the order given is used)\n"
         "  --split B              Block split index for 2-GPU pipeline (default: auto=21)\n"
         "  --ctx N                Max KV context length (default: 8192)\n"
         "  --chunk N              Prefill chunk size (default: 0 = auto 256..4096)\n"
@@ -527,6 +529,7 @@ int main(int argc, char** argv) {
     int bench_tg = 128;
     int bench_repeats = 1;
     bool explicit_gpu_ids = false;
+    bool peer_auto = false;
     int num_gpus_flag = -1;
     float temp = 0.0f, top_p = 1.0f, min_p = 0.005f;
     int top_k = 0;
@@ -560,6 +563,7 @@ int main(int argc, char** argv) {
         else if (a == "--gpu-ids") { opts.gpu_ids = parse_csv_ints(nx()); explicit_gpu_ids = true; }
         else if (a == "--peer-device") opts.peer_device = std::atoi(nx().c_str());
         else if (a == "--peer-direct") opts.peer_direct_signal = std::atoi(nx().c_str());
+        else if (a == "--peer-auto") peer_auto = std::atoi(nx().c_str()) != 0;
         else if (a == "--split") opts.split_block = std::atoi(nx().c_str());
         else if (a == "--ctx") opts.max_ctx = std::atoi(nx().c_str());
         else if (a == "--chunk") opts.max_chunk = std::max(0, std::atoi(nx().c_str()));
@@ -616,6 +620,43 @@ int main(int argc, char** argv) {
     if (num_gpus_flag > 0 && !explicit_gpu_ids) {
         opts.gpu_ids.clear();
         for (int g = 0; g < num_gpus_flag; ++g) opts.gpu_ids.push_back(g);
+    }
+
+    // --peer-auto (opt-in): Peer-Direct puts every dense layer, the KV cache, the LRU promotions and the per-layer
+    // routing reads on the primary card, while the peer only holds a static expert tier, so the primary should be the
+    // card on the faster host link (docs/NEMOCHONK.md, "Choosing the primary GPU"). Measure both links; swap the
+    // cards when the peer's is clearly faster (twice in a row) and either card can hold the primary's share.
+    if (peer_auto && opts.peer_device >= 0 && opts.gpu_ids.size() == 1 && opts.peer_device != opts.gpu_ids[0]) {
+        const char* env_ds = std::getenv("STRATA_PEER_DIRECT_SIGNAL");
+        const bool direct = opts.peer_direct_signal >= 0 ? opts.peer_direct_signal != 0
+                                                         : (env_ds != nullptr && std::atoi(env_ds) != 0);
+        if (!direct) {
+            std::fprintf(stderr, "[nc] --peer-auto: needs Peer-Direct (--peer-direct 1); the GPU order is kept\n");
+        } else {
+            const int prim = opts.gpu_ids[0], peer = opts.peer_device;
+            const NcHostLink lp = nc_probe_host_link(prim);
+            const NcHostLink lq = nc_probe_host_link(peer);
+            if (!lp.ok || !lq.ok) {
+                std::fprintf(stderr, "[nc] --peer-auto: the host link measurement failed; the GPU order is kept\n");
+            } else {
+                std::fprintf(stderr, "[nc] --peer-auto: primary GPU %d %.1f GB/s H2D, %.0f us 4 KiB D2H | "
+                             "peer GPU %d %.1f GB/s H2D, %.0f us 4 KiB D2H\n",
+                             prim, lp.h2d_gbs, lp.d2h_small_us, peer, lq.h2d_gbs, lq.d2h_small_us);
+                bool better = nc_peer_link_better(lp, lq);
+                if (better) better = nc_peer_link_better(nc_probe_host_link(prim), nc_probe_host_link(peer));
+                if (!better) {
+                    std::fprintf(stderr, "[nc] --peer-auto: the primary GPU %d keeps its role\n", prim);
+                } else if (!nc_peer_swap_safe(lp, lq)) {
+                    std::fprintf(stderr, "[nc] --peer-auto: the peer GPU %d has the faster link but differs in SM or VRAM; "
+                                 "the GPU order is kept (swap --gpu-ids / --peer-device by hand if it fits)\n", peer);
+                } else {
+                    opts.gpu_ids[0] = peer;
+                    opts.peer_device = prim;
+                    std::fprintf(stderr, "[nc] --peer-auto: GPU %d (faster host link) is now the primary, GPU %d the peer\n",
+                                 peer, prim);
+                }
+            }
+        }
     }
 
     // Load tokenizer when needed

@@ -2008,6 +2008,31 @@ static bool test_auto_cpu_threads() {
     return ok;
 }
 
+// --peer-auto decision (no GPU needed): 2x RTX 3090, M.2 PCIe 4.0 x4 (~6.5 GB/s) vs Thunderbolt PCIe 3.0 x4 (~2.6 GB/s).
+static bool test_peer_link_decision() {
+    auto link = [](double gbs, double us, size_t mem = 24ull << 30, int sm = 86) {
+        NcHostLink l; l.ok = true; l.h2d_gbs = gbs; l.d2h_small_us = us; l.total_mem = mem; l.sm_version = sm; return l;
+    };
+    const NcHostLink m2 = link(6.5, 18.0), tb = link(2.6, 30.0);
+    bool ok = true;
+    ok = ok && nc_peer_link_better(tb, m2);                        // eGPU primary, M.2 peer: swap
+    ok = ok && !nc_peer_link_better(m2, tb);                       // already right
+    ok = ok && !nc_peer_link_better(m2, m2);                       // equal links: keep
+    ok = ok && nc_peer_link_better(link(4.0, 20.0), link(5.6, 22.0));    // exactly 1.4x bandwidth, exactly 1.1x latency
+    ok = ok && !nc_peer_link_better(link(4.0, 20.0), link(5.59, 20.0));  // just under 1.4x
+    ok = ok && !nc_peer_link_better(link(4.0, 20.0), link(8.0, 22.1));   // faster but latency over 1.1x
+    NcHostLink bad = m2; bad.ok = false;
+    ok = ok && !nc_peer_link_better(tb, bad) && !nc_peer_link_better(bad, m2);
+    ok = ok && !nc_peer_link_better(tb, link(0.0, 18.0)) && !nc_peer_link_better(tb, link(std::nan(""), 18.0));
+    ok = ok && nc_peer_swap_safe(tb, m2);                          // same SM and VRAM
+    ok = ok && nc_peer_swap_safe(link(2.6, 30.0, 24ull << 30), link(6.5, 18.0, 23ull << 30));   // within 5%
+    ok = ok && !nc_peer_swap_safe(link(2.6, 30.0, 16ull << 30), link(6.5, 18.0, 24ull << 30));  // VRAM differs
+    ok = ok && !nc_peer_swap_safe(link(2.6, 30.0, 16ull << 30, 120), link(6.5, 18.0, 16ull << 30, 89));   // SM differs
+    std::printf("[PASS/CHECK] --peer-auto link decision (better / keep / thresholds / invalid / swap guard): %s\n",
+                ok ? "OK" : "FAIL");
+    return ok;
+}
+
 static bool test_dsa_kv_quant_parity() {
     if (nc_kv_row_bytes(256, NcKvType::BF16) != 512 ||
         nc_kv_row_bytes(256, NcKvType::Q8_0) != 272 ||
@@ -2832,6 +2857,7 @@ int main() {
     ok &= test_mtp_spec_sampling_chain();
     ok &= test_tekken_consecutive_turns();
     ok &= test_http_json_escape_utf8();
+    ok &= test_peer_link_decision();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
