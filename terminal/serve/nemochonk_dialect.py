@@ -38,20 +38,42 @@ EFFORT = {
 }
 
 
-def _render_content(content) -> str:
-    """Render string or multimodal content parts (text + `[IMG]` image placeholders in order)."""
+def _append_content(content, parts: list[str], had_text: bool) -> bool:
+    """Append string or multimodal content parts to `parts` and return updated `had_text` state.
+
+    Matches `mistralai-NemoChonk.jinja`'s `content(message, state)` macro: consecutive text blocks
+    across merged turns are separated by `\\n\\n`, while an `[IMG]` placeholder resets `had_text`
+    to `False` so `A[IMG]` followed by `B` renders `A[IMG]B` rather than `A[IMG]\\n\\nB`.
+    """
+    sep = "\n\n" if had_text else ""
     if isinstance(content, list):
-        out: list[str] = []
         for item in content:
             if not isinstance(item, dict):
                 continue
             kind = item.get("type")
             if kind == "image":
-                out.append("[IMG]")
+                parts.append("[IMG]")
+                sep = ""
+                had_text = False
             elif kind == "text" or "text" in item:
-                out.append(str(item.get("text") or ""))
-        return "".join(out)
-    return str(content or "")
+                txt = str(item.get("text") or "")
+                if txt:
+                    parts.append(sep + txt)
+                    sep = ""
+                    had_text = True
+        return had_text
+    txt = str(content or "")
+    if txt:
+        parts.append(sep + txt)
+        had_text = True
+    return had_text
+
+
+def _render_content(content) -> str:
+    """Render string or multimodal content parts (text + `[IMG]` image placeholders in order)."""
+    out: list[str] = []
+    _append_content(content, out, False)
+    return "".join(out)
 
 
 def render_v15_prompt(
@@ -61,18 +83,25 @@ def render_v15_prompt(
 ) -> str:
     """Render OpenAI-style messages into Mistral v15 chat format.
 
-    Matches `engine/src/nemochonk/nc_tekken.hpp::encode_chat_v15_messages`:
-    `<s>`, `[SYSTEM_PROMPT]...[/SYSTEM_PROMPT]`, `[MODEL_SETTINGS]...[/MODEL_SETTINGS]`,
-    turns (`[INST]...[/INST]`, assistant + `</s>`, `[TOOL_RESULTS]...[/TOOL_RESULTS]`),
-    and trailing `[THINK][/THINK]` when `reasoning_effort == "none"` and the last message
-    is not from `assistant`.
+    Matches `mistral-common` `InstructTokenizerV15` and `mistralai-NemoChonk.jinja`:
+    `<s>`, `[SYSTEM_PROMPT]...[/SYSTEM_PROMPT]`, `[AVAILABLE_TOOLS]...[/AVAILABLE_TOOLS]`,
+    `[MODEL_SETTINGS]...[/MODEL_SETTINGS]`, merged consecutive `user`/`assistant` turns
+    (`[INST]...[/INST]`, inline `[THINK]...[/THINK]`, assistant + `</s>`, `[TOOL_RESULTS]...[/TOOL_RESULTS]`),
+    and trailing `[THINK][/THINK]` when `reasoning_effort == "none"` and the last turn is not `assistant`.
     """
     parts: list[str] = ["<s>"]
 
     sys_chunks: list[str] = []
+    conv: list[tuple[str, dict]] = []
     for m in messages:
-        if m.get("role") in ("system", "developer") and m.get("content"):
-            sys_chunks.append(_render_content(m["content"]))
+        role = m.get("role", "")
+        if role in ("system", "developer"):
+            txt = _render_content(m.get("content"))
+            if txt:
+                sys_chunks.append(txt)
+        else:
+            eff_role = "assistant" if role == "assistant" else ("tool" if role == "tool" else "user")
+            conv.append((eff_role, m))
     if sys_chunks:
         parts.append("[SYSTEM_PROMPT]" + "\n\n".join(sys_chunks) + "[/SYSTEM_PROMPT]")
     if tools:
@@ -82,31 +111,42 @@ def render_v15_prompt(
         eff = "max" if reasoning_effort == "xhigh" else reasoning_effort
         parts.append(f"[MODEL_SETTINGS]{{\"reasoning_effort\": \"{eff}\"}}[/MODEL_SETTINGS]")
 
-    for m in messages:
-        role = m.get("role", "")
-        if role in ("system", "developer"):
-            continue
-        content = _render_content(m.get("content"))
+    had_text = False
+    pending_calls: list[dict] = []
+    for i, (role, m) in enumerate(conv):
+        first = (i == 0) or (conv[i - 1][0] != role)
+        last = (i == len(conv) - 1) or (conv[i + 1][0] != role)
+        if first:
+            had_text = False
         if role == "assistant":
-            rc = m.get("reasoning_content") or ""
+            rc = str(m.get("reasoning_content") or "")
             if rc:
                 parts.append(f"[THINK]{rc}[/THINK]")
-            if content:
-                parts.append(content)
-            for tc in m.get("tool_calls") or []:
-                fn = tc.get("function") or tc
-                name = fn.get("name", "")
-                args = fn.get("arguments", {})
-                if not isinstance(args, str):
-                    args = json.dumps(args, ensure_ascii=False)
-                parts.append(f"[TOOL_CALLS]{name}[ARGS]{args}")
-            parts.append("</s>")
+                had_text = False
+            had_text = _append_content(m.get("content"), parts, had_text)
+            if first:
+                pending_calls = []
+            pending_calls.extend(m.get("tool_calls") or [])
+            if last:
+                for tc in pending_calls:
+                    fn = tc.get("function") or tc
+                    name = fn.get("name", "")
+                    args = fn.get("arguments", {})
+                    if not isinstance(args, str):
+                        args = json.dumps(args, ensure_ascii=False)
+                    parts.append(f"[TOOL_CALLS]{name}[ARGS]{args}")
+                pending_calls = []
+                parts.append("</s>")
         elif role == "tool":
-            parts.append(f"[TOOL_RESULTS]{content}[/TOOL_RESULTS]")
+            parts.append(f"[TOOL_RESULTS]{_render_content(m.get('content'))}[/TOOL_RESULTS]")
         else:
-            parts.append(f"[INST]{content}[/INST]")
+            if first:
+                parts.append("[INST]")
+            had_text = _append_content(m.get("content"), parts, had_text)
+            if last:
+                parts.append("[/INST]")
 
-    if reasoning_effort == "none" and messages and messages[-1].get("role") != "assistant":
+    if reasoning_effort == "none" and conv and conv[-1][0] != "assistant":
         parts.append(f"{THINK_OPEN}{THINK_CLOSE}")
     return "".join(parts)
 

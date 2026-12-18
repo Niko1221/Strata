@@ -637,6 +637,58 @@ class TestNemochonkTui(unittest.TestCase):
         self.assertIn("image=/tmp/b.jpg", keys)
         self.assertIn("[IMG]", nemochonk_kind.literal_tags(_FakeTok()))
 
+    def test_nemochonk_v15_consecutive_turn_parity(self):
+        # Consecutive user turns (including empty middle turn) merge with \n\n;
+        # consecutive assistant turns keep each [THINK] block inline (matching mistral-common & mistralai-NemoChonk.jinja)
+        s_two_think = nemochonk_dialect.render_v15_prompt(
+            [
+                {"role": "user", "content": "U1"},
+                {"role": "user", "content": ""},
+                {"role": "user", "content": [{"type": "text", "text": "U2"}]},
+                {"role": "assistant", "content": "A1", "reasoning_content": "R1"},
+                {"role": "assistant", "content": "A2", "reasoning_content": "R2"},
+            ],
+            reasoning_effort="low",
+        )
+        self.assertEqual(
+            s_two_think,
+            '<s>[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS]'
+            "[INST]U1\n\nU2[/INST]"
+            "[THINK]R1[/THINK]A1[THINK]R2[/THINK]A2</s>",
+        )
+
+        # After an [IMG] placeholder, the next merged user turn does not get an extra \n\n (matches mistralai-NemoChonk.jinja)
+        s_img_merge = nemochonk_dialect.render_v15_prompt(
+            [
+                {"role": "user", "content": [{"type": "text", "text": "A"}, {"type": "image", "source": "x"}]},
+                {"role": "user", "content": "B"},
+            ],
+            reasoning_effort="low",
+        )
+        self.assertEqual(
+            s_img_merge,
+            '<s>[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS][INST]A[IMG]B[/INST]',
+        )
+
+        # Consecutive assistant turns where only the first has reasoning merge content with \n\n and flush tool_calls at end
+        s_call_then_text = nemochonk_dialect.render_v15_prompt(
+            [
+                {"role": "user", "content": "Run"},
+                {"role": "assistant", "content": "A1", "reasoning_content": "R1",
+                 "tool_calls": [{"function": {"name": "fn", "arguments": "{}"}}]},
+                {"role": "assistant", "content": "A2"},
+                {"role": "tool", "content": "ok"},
+            ],
+            reasoning_effort="low",
+        )
+        self.assertEqual(
+            s_call_then_text,
+            '<s>[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS]'
+            "[INST]Run[/INST]"
+            "[THINK]R1[/THINK]A1\n\nA2[TOOL_CALLS]fn[ARGS]{}</s>"
+            "[TOOL_RESULTS]ok[/TOOL_RESULTS]",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
