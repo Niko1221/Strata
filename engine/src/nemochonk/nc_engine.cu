@@ -792,13 +792,26 @@ struct NcEngine::Impl {
     }
 
     static bool map_dsa_to_tokens(GpuCtx& g, DsaCache& dc, const NcConfig& cfg, int tokens,
-                                  NcStats* stats, std::string& err) {
+                                  NcStats* stats, std::string& err, size_t keep_free_b = 0) {
         const uint64_t gran = dc.k_vmm.granularity();
         const size_t kv_row_b = nc_kv_row_bytes(cfg.head_dim, dc.kv_type);
         const int64_t ck = kv_chunks_for_bytes(tokens, kv_row_b, gran);
         const int64_t cv = kv_chunks_for_bytes(tokens, kv_row_b, gran);
         const int64_t ci = kv_chunks_for_bytes(tokens, (size_t)cfg.dsa_head_dim * sizeof(__nv_bfloat16), gran);
         auto take_fn = [&]() -> uint64_t {
+            // Honour --vram-reserve-gb while the context grows: once a new chunk would eat into the
+            // reserve (kept free for the vision encoder and cuBLAS workspaces), take the chunk from the
+            // expert pool instead of from free VRAM.
+            if (stats && keep_free_b) {
+                size_t fb = 0, tb = 0;
+                int prev_dev = -1;
+                cudaGetDevice(&prev_dev);
+                const bool got = cudaSetDevice(g.dev_id) == cudaSuccess && cudaMemGetInfo(&fb, &tb) == cudaSuccess;
+                if (prev_dev >= 0 && prev_dev != g.dev_id) cudaSetDevice(prev_dev);
+                if (got && fb < keep_free_b + gran) {
+                    if (auto h = borrow_expert_chunk(g, *stats)) return h;
+                }
+            }
             uint64_t h = nc_vmm_chunk_new(g.dev_id, gran);
             if (h != 0) return h;
             return stats ? borrow_expert_chunk(g, *stats) : 0;
@@ -870,8 +883,9 @@ struct NcEngine::Impl {
         for (auto& g : gpus) {
             if (g.elastic_dsas.empty() || target <= g.kv_mapped_tokens) continue;
             drain_elastic_gpu(g);
+            const size_t keep_free_b = (size_t)(opts.vram_reserve_gib * 1024.0 * 1024.0 * 1024.0);
             for (DsaCache* dc : g.elastic_dsas) {
-                if (!map_dsa_to_tokens(g, *dc, cfg, target, &stats, err)) return false;
+                if (!map_dsa_to_tokens(g, *dc, cfg, target, &stats, err, keep_free_b)) return false;
             }
             g.kv_mapped_tokens = target;
         }
