@@ -18,6 +18,9 @@ class StructuredOutputError(RuntimeError):
 class _ObjectOnly:
     """The validator for json_object, and for json_schema without jsonschema: one JSON object."""
 
+    def __init__(self, schema: dict | None = None):
+        self.schema = schema if isinstance(schema, dict) else {"type": "object"}
+
     def iter_errors(self, value):
         if not isinstance(value, dict):
             yield _ObjectError()
@@ -120,7 +123,17 @@ def _only_objects(node, root, refs=()):
     return isinstance(branches, list) and any(_only_objects(b, root, refs) for b in branches)
 
 
-def prepare_format(response_format, messages, with_tools=False):
+def schema_of(validator) -> dict | None:
+    """Return the normalized JSON Schema attached to a validator built by `prepare_format`."""
+    if validator is None:
+        return None
+    if isinstance(validator, _Repairing):
+        return schema_of(validator.inner)
+    schema = getattr(validator, "schema", None)
+    return schema if isinstance(schema, dict) else None
+
+
+def prepare_format(response_format, messages, with_tools=False, *, inject_prompt: bool = True):
     if response_format is None:
         return messages, None
     if not isinstance(response_format, dict):
@@ -158,7 +171,7 @@ def prepare_format(response_format, messages, with_tools=False):
                 check_refs(value)
     check_refs(schema)
     if modules is None:
-        validator = _ObjectOnly()
+        validator = _ObjectOnly(schema)
     else:
         validators, SchemaError, Registry, NoSuchResource = modules
 
@@ -171,6 +184,10 @@ def prepare_format(response_format, messages, with_tools=False):
             validator = cls(schema, registry=Registry(retrieve=no_remote))
         except SchemaError as exc:
             raise ValueError(f"invalid response_format schema: {exc.message}") from exc
+    if response_format.get("repair_latex_escapes") is True:
+        validator = _Repairing(validator)
+    if not inject_prompt:
+        return messages, validator
     directive = ("OUTPUT FORMAT REQUIREMENT: Return exactly one JSON object matching the JSON Schema below. "
                  "No Markdown, headings, code fences, commentary, or text outside the JSON. "
                  "Use every required field, correct types, and only allowed fields. "
@@ -180,8 +197,6 @@ def prepare_format(response_format, messages, with_tools=False):
         # /v1/responses (#782): the schema is for the final answer; a turn that calls a tool is not an answer
         directive += ("\nThis applies only to your final answer. To use a tool, call it as usual; the JSON object is "
                       "what you write once you are done with the tools.")
-    if response_format.get("repair_latex_escapes") is True:
-        validator = _Repairing(validator)
     messages = [dict(message) for message in messages]
     if messages and messages[0].get("role") == "system":
         content = messages[0].get("content") or ""

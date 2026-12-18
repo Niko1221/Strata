@@ -353,7 +353,7 @@ from serve.server_parts.openai_api import (  # noqa: F401  (moved unchanged, fil
 from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_END, ChatTemplate, Event,  # noqa: E402
                             Hy4OutputParser, InklingOutputParser, JsonOutputParser, NemochonkOutputParser, OutputParser,
                             parser_for_template, anthropic_to_messages, anthropic_tools,
-                            forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
+                            forced_call, images_of, literal_tags, mark_json_literals, mark_think_literals, openai_to_messages, require_messages,
                             tool_choice_of, unmark_think_literals, thinking_enabled)
 from serve.mcp import McpCancelled, hub_from_config, resolve_image_results  # noqa: E402
 from serve import appendlog  # noqa: E402
@@ -395,7 +395,7 @@ from serve import owner_guard  # noqa: E402
 from serve import launch_identity  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
 from serve import lifeline  # noqa: E402
-from serve.structured import StructuredOutputError, prepare_format, validated_json, extract_json  # noqa: E402
+from serve.structured import StructuredOutputError, prepare_format, schema_of, validated_json, extract_json  # noqa: E402
 from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
 from serve import images as images_api  # noqa: E402
@@ -6029,7 +6029,12 @@ class Service:
             return self.template.render(messages, tools=tools, **ling32_dialect.template_kwargs(kwargs))
         if getattr(self, "nemochonk", False):         # Mistral 5 NemoChonk: Tekken v15 prompt format (serve/nemochonk_dialect.py)
             effort = "none" if kwargs.get("enable_thinking") is False else (kwargs.get("reasoning_effort") or "low")
-            return nemochonk_dialect.render_v15_prompt(messages, tools=tools, reasoning_effort=str(effort))
+            return nemochonk_dialect.render_v15_prompt(
+                messages,
+                tools=tools,
+                reasoning_effort=str(effort),
+                json_schema=kwargs.get("json_schema"),
+            )
         if getattr(self, "family", None) == "qwen4":   # Qwen4-35B-A3B: its own levels (serve/qwen4_dialect.py); the history is at the request's level, no effort-end rewrite
             return self.template.render(messages, tools=tools, **qwen4_dialect.template_kwargs(kwargs))
         if self.inkling:                               # Inkling-2-Mini: the request's thinking level reaches the template; level 0 skips the thinking turn at the prompt boundary (#6612, #6620, #6627)
@@ -6064,7 +6069,13 @@ class Service:
         the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
         prompts without adding or replacing one."""
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
-        prompt = self.render_prompt(marked, marked_tools, kwargs)
+        render_kw = kwargs
+        if getattr(self, "nemochonk", False) and kwargs.get("json_schema") is not None:
+            marked_schema, schema_changed = mark_json_literals(kwargs["json_schema"], self.literals)
+            if schema_changed:
+                render_kw = {**kwargs, "json_schema": marked_schema}
+                changed = True
+        prompt = self.render_prompt(marked, marked_tools, render_kw)
         plain = ()
         if changed:
             prompt, plain = unmark_think_literals(prompt, self.literals)
@@ -8978,7 +8989,15 @@ def make_handler(svc: Service):
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
                 tools = None
             force = svc.force_text(forced_call(req.get("tool_choice"), tools))      # a bad value is a 400 before anything is sent
-            messages, validator = prepare_format(req.get("response_format"), messages, with_tools=bool(tools))
+            native_schema = getattr(svc, "nemochonk", False)
+            messages, validator = prepare_format(
+                req.get("response_format"),
+                messages,
+                with_tools=bool(tools),
+                inject_prompt=not native_schema,
+            )
+            if validator is not None and native_schema:
+                kw = {**kw, "json_schema": schema_of(validator)}
             if validator is not None and req.get("strata_mcp"):
                 raise ValueError("structured response_format with MCP is not supported")
             svc.load()
@@ -9242,10 +9261,18 @@ def make_handler(svc: Service):
                 self._no_local_images(messages)              # as on the chat route: no file read for a foreign page
             except ValueError as e:
                 raise ResponsesError(str(e), "input") from None
+            native_schema = getattr(svc, "nemochonk", False)
             try:
-                messages, validator = prepare_format(responses_api.text_format(req), messages, with_tools=bool(tools))
+                messages, validator = prepare_format(
+                    responses_api.text_format(req),
+                    messages,
+                    with_tools=bool(tools),
+                    inject_prompt=not native_schema,
+                )
             except ValueError as e:
                 raise ResponsesError(str(e).replace("response_format", "text.format"), "text.format") from None
+            if validator is not None and native_schema:
+                kw = {**kw, "json_schema": schema_of(validator)}
             noted = svc.__dict__.setdefault("hosted_tools_noted", set())   # said once per tool, not per request
             if set(skipped) - noted:
                 print(f"[strata] /v1/responses: left out the hosted tools {', '.join(sorted(set(skipped) - noted))} "

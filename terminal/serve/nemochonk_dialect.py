@@ -79,6 +79,7 @@ def render_v15_prompt(
     messages: list[dict],
     tools: list[dict] | None = None,
     reasoning_effort: str = "low",
+    json_schema: dict | None = None,
 ) -> str:
     """Render OpenAI-style messages into Mistral v15 chat format.
 
@@ -100,9 +101,17 @@ def render_v15_prompt(
         v15_tools = [_v15_tool(t) for t in tools]
         parts.append("[AVAILABLE_TOOLS]" + json.dumps(v15_tools, ensure_ascii=False) + "[/AVAILABLE_TOOLS]")
 
+    settings: dict = {}
+    if json_schema is not None:
+        settings["json_schema"] = json_schema
     if reasoning_effort and reasoning_effort != "none":
         eff = "max" if reasoning_effort == "xhigh" else reasoning_effort
-        parts.append(f"[MODEL_SETTINGS]{{\"reasoning_effort\": \"{eff}\"}}[/MODEL_SETTINGS]")
+        settings["reasoning_effort"] = eff
+    if settings:
+        # Sort only top-level setting names (json_schema before reasoning_effort), preserving nested
+        # JSON Schema property order per mistral-common InstructTokenizerV15._encode_settings.
+        ordered = {k: settings[k] for k in sorted(settings)}
+        parts.append("[MODEL_SETTINGS]" + json.dumps(ordered, ensure_ascii=False) + "[/MODEL_SETTINGS]")
 
     for m in messages:
         role = m.get("role", "")

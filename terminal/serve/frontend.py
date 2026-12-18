@@ -430,6 +430,34 @@ def _has_tag(v, tags: dict[str, str] = LITERAL_TAGS) -> bool:
     return False
 
 
+def _has_tag_with_keys(v, tags: dict[str, str] = LITERAL_TAGS) -> bool:
+    if isinstance(v, str):
+        return any(tag in v for tag in tags)
+    if isinstance(v, dict):
+        return any((isinstance(k, str) and any(tag in k for tag in tags)) or _has_tag_with_keys(x, tags)
+                   for k, x in v.items())
+    if isinstance(v, list):
+        return any(_has_tag_with_keys(x, tags) for x in v)
+    return False
+
+
+def _mark_deep_with_keys(v, tags: dict[str, str] = LITERAL_TAGS):
+    if isinstance(v, str):
+        return _mark(v, tags)
+    if isinstance(v, dict):
+        return {(_mark(k, tags) if isinstance(k, str) else k): _mark_deep_with_keys(x, tags) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_mark_deep_with_keys(x, tags) for x in v]
+    return v
+
+
+def mark_json_literals(value, tags: dict[str, str] = LITERAL_TAGS):
+    """Mark literal control tags in both dict keys and string values of a JSON structure (e.g. a JSON Schema)."""
+    if not _has_tag_with_keys(value, tags):
+        return value, False
+    return _mark_deep_with_keys(value, tags), True
+
+
 _TOOL_RESULT_OPEN, _TOOL_RESULT_CLOSE = "<tool_response>", "</tool_response>"
 
 
