@@ -1,0 +1,85 @@
+{
+  "device": "cuda:1",
+  "d4q4_path": "H:\\Strata\\tools\\ds4_to_qwen4_engram\\out_real\\ds4_to_qwen4_ple_distill.d4q4",
+  "d4q4_bytes": 75563335,
+  "val_tokens": 2005,
+  "parity_probe": {
+    "py_out_l2": 48.8209,
+    "py_out0": -0.110947,
+    "py_out1": -0.21075
+  },
+  "alpha_sweep": [
+    {
+      "alpha": 0.0,
+      "kl_ple_val": -0.0,
+      "kl_ple_key": -0.0,
+      "cos_ple_val": 1.0,
+      "cos_ple_key": 1.0,
+      "cos_emb": 1.0
+    },
+    {
+      "alpha": 0.05,
+      "kl_ple_val": 7.3e-05,
+      "kl_ple_key": 1.3e-05,
+      "cos_ple_val": 0.9997,
+      "cos_ple_key": 0.9998,
+      "cos_emb": 0.9997
+    },
+    {
+      "alpha": 0.1,
+      "kl_ple_val": 0.00029,
+      "kl_ple_key": 5.2e-05,
+      "cos_ple_val": 0.9989,
+      "cos_ple_key": 0.9992,
+      "cos_emb": 0.9989
+    },
+    {
+      "alpha": 0.25,
+      "kl_ple_val": 0.001785,
+      "kl_ple_key": 0.000312,
+      "cos_ple_val": 0.9913,
+      "cos_ple_key": 0.9951,
+      "cos_emb": 0.9911
+    },
+    {
+      "alpha": 0.5,
+      "kl_ple_val": 0.007004,
+      "kl_ple_key": 0.001205,
+      "cos_ple_val": 0.9483,
+      "cos_ple_key": 0.9789,
+      "cos_emb": 0.9432
+    },
+    {
+      "alpha": 0.75,
+      "kl_ple_val": 0.015517,
+      "kl_ple_key": 0.002775,
+      "cos_ple_val": 0.8257,
+      "cos_ple_key": 0.9499,
+      "cos_emb": 0.7808
+    },
+    {
+      "alpha": 1.0,
+      "kl_ple_val": 0.027265,
+      "kl_ple_key": 0.005522,
+      "cos_ple_val": 0.5749,
+      "cos_ple_key": 0.9071,
+      "cos_emb": 0.3982
+    }
+  ],
+  "latency_fp32_ms_per_tok": 2.1809,
+  "latency_fp16_ms_per_tok": 2.5629,
+  "lru_hot_cache_sim_20k_tok": {
+    "64MiB": {
+      "cap_rows": 246723,
+      "hit_rate": 0.5653
+    },
+    "256MiB": {
+      "cap_rows": 986895,
+      "hit_rate": 0.5653
+    },
+    "1024MiB": {
+      "cap_rows": 3947580,
+      "hit_rate": 0.5653
+    }
+  }
+}
