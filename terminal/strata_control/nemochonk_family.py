@@ -170,7 +170,7 @@ def not_shipped_words(backend: str | None, platform: str | None = None, machine:
     names = {"cuda": "an NVIDIA card", "hip": "an AMD card", "sycl": "an Intel Arc card", "metal": "a Mac"}
     return NOT_SHIPPED_WORDS.format(backend=names.get(str(backend or "cuda"), str(backend)), platform=platform_key(platform, machine))
 #: DMTP-5 drafting (the 1.00 GiB DMTP5 shard): on by default, `--mtp off` turns it off; the engine takes it as `--mtp 1 --mtp-depth 2 --mtp-dir FILE` (nemochonk_fit.ENGINE_FLAGS)
-DEFAULT_DMTP5 = True
+DEFAULT_DMTP5 = False
 #: Where the Vision shard (the Pixtral picture encoder, 1.62 GiB) runs (owner rule 2026-12-18): a card of LESS than VISION_GPU_MIN_GIB reads pictures on the processor (the weights sit in RAM), a card of that size or more
 #: keeps them in video memory; a unified-memory PC (Strix Halo, a Mac, DGX Spark) counts as 24 GB or more.  A person's own choice (`--vision gpu|cpu`, the config key, the environment) wins.
 VISION_DEVICES = ("auto", "cpu", "gpu")
