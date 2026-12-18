@@ -1,0 +1,32 @@
+[
+ {
+  "id": "P1_chips",
+  "expected": 902,
+  "kind": "three_digits",
+  "prompt": "There are $25$ indistinguishable white chips and $25$ indistinguishable black chips, find the number of ways to place some of these chips in a $5 \\times 5$ grid such that: \n each cell contains at most one chip \n all chips in the same row and all chips in the same column have the same colour \n any additional chip placed on the grid would violate one or more of the previous two conditions. Please think step by step, and then display the answer at the very end of your response. The answer is an integer consisting of exactly 3 digits (including leading zeros), ranging from 000 to 999, inclusive. For example, the answer might be 068 or 972. If you cannot determine the correct answer, take your best guess. Remember to have the three digits as the last part of the response."
+ },
+ {
+  "id": "P2_modpow",
+  "expected": 13,
+  "kind": "answer_line",
+  "prompt": "Compute $17^{23} \\bmod 100$.\n\nPlease think step by step, and then at the very end of your response print a line of the form:\nANSWER: <integer>\nIf you cannot determine the correct answer, take your best guess."
+ },
+ {
+  "id": "P3_count",
+  "expected": 401,
+  "kind": "answer_line",
+  "prompt": "How many positive integers $n$ with $1 \\le n \\le 1000$ are divisible by 3 or by 5, but not by 7?\n\nPlease think step by step, and then at the very end of your response print a line of the form:\nANSWER: <integer>\nIf you cannot determine the correct answer, take your best guess."
+ },
+ {
+  "id": "P4_digitsum",
+  "expected": 115,
+  "kind": "answer_line",
+  "prompt": "What is the sum of all the decimal digits of $2^{100}$?\n\nPlease think step by step, and then at the very end of your response print a line of the form:\nANSWER: <integer>\nIf you cannot determine the correct answer, take your best guess."
+ },
+ {
+  "id": "P5_recip",
+  "expected": 9,
+  "kind": "answer_line",
+  "prompt": "How many ordered pairs $(a, b)$ of positive integers satisfy $\\frac{1}{a} + \\frac{1}{b} = \\frac{1}{6}$?\n\nPlease think step by step, and then at the very end of your response print a line of the form:\nANSWER: <integer>\nIf you cannot determine the correct answer, take your best guess."
+ }
+]

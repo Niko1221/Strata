@@ -1,0 +1,84 @@
+{
+ "runs": [
+  {
+   "engine": "0.1.77",
+   "max_tokens": 49152,
+   "answer": 902,
+   "correct": true,
+   "finish_reason": "stop",
+   "seconds": 94.4,
+   "usage": {
+    "prompt_tokens": 206,
+    "completion_tokens": 17420,
+    "total_tokens": 17626,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 16662
+    }
+   },
+   "tail": "ing$** (so $R_B = C_B = [5]$): the all\u2011black grid \u2014 1 way.  **Case 3: $R_W = C_W = [5]$**: the all\u2011white grid \u2014 1 way.  (Any mixed case fails: e.g. $R_W \\neq \\varnothing$ with $C_W = \\varnothing$ is impossible since white chips must lie in $R_W \\times C_W$.)  ## Total  $$900 + 1 + 1 = 902$$  **902**"
+  },
+  {
+   "engine": "0.1.77",
+   "max_tokens": null,
+   "answer": 902,
+   "correct": true,
+   "finish_reason": "stop",
+   "seconds": 93.5,
+   "usage": {
+    "prompt_tokens": 206,
+    "completion_tokens": 17420,
+    "total_tokens": 17626,
+    "prompt_tokens_details": {
+     "cached_tokens": 202
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 16662
+    }
+   },
+   "tail": "ing$** (so $R_B = C_B = [5]$): the all\u2011black grid \u2014 1 way.  **Case 3: $R_W = C_W = [5]$**: the all\u2011white grid \u2014 1 way.  (Any mixed case fails: e.g. $R_W \\neq \\varnothing$ with $C_W = \\varnothing$ is impossible since white chips must lie in $R_W \\times C_W$.)  ## Total  $$900 + 1 + 1 = 902$$  **902**"
+  },
+  {
+   "engine": "0.1.83",
+   "max_tokens": 49152,
+   "answer": 902,
+   "correct": true,
+   "finish_reason": "stop",
+   "seconds": 94.1,
+   "usage": {
+    "prompt_tokens": 206,
+    "completion_tokens": 17420,
+    "total_tokens": 17626,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 16662
+    }
+   },
+   "tail": "ing$** (so $R_B = C_B = [5]$): the all\u2011black grid \u2014 1 way.  **Case 3: $R_W = C_W = [5]$**: the all\u2011white grid \u2014 1 way.  (Any mixed case fails: e.g. $R_W \\neq \\varnothing$ with $C_W = \\varnothing$ is impossible since white chips must lie in $R_W \\times C_W$.)  ## Total  $$900 + 1 + 1 = 902$$  **902**"
+  },
+  {
+   "engine": "0.1.83",
+   "max_tokens": null,
+   "answer": 902,
+   "correct": true,
+   "finish_reason": "stop",
+   "seconds": 92.4,
+   "usage": {
+    "prompt_tokens": 206,
+    "completion_tokens": 17420,
+    "total_tokens": 17626,
+    "prompt_tokens_details": {
+     "cached_tokens": 202
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 16662
+    }
+   },
+   "tail": "ing$** (so $R_B = C_B = [5]$): the all\u2011black grid \u2014 1 way.  **Case 3: $R_W = C_W = [5]$**: the all\u2011white grid \u2014 1 way.  (Any mixed case fails: e.g. $R_W \\neq \\varnothing$ with $C_W = \\varnothing$ is impossible since white chips must lie in $R_W \\times C_W$.)  ## Total  $$900 + 1 + 1 = 902$$  **902**"
+  }
+ ]
+}
