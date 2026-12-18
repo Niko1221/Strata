@@ -263,8 +263,8 @@ inline void kquant_row_multi_tok_scalar(NcQuantType qt, const uint8_t* row,
             const uint8_t* qs = p + 16;
             for (int g = 0; g < 4; ++g) {
                 uint8_t sc0, m0, sc1, m1;
-                nc_dq::get_scale_min_k4(2 * g,     sc, sc0, m0);
-                nc_dq::get_scale_min_k4(2 * g + 1, sc, sc1, m1);
+                nc_dq::k4_scale_min(2 * g,     sc, sc0, m0);
+                nc_dq::k4_scale_min(2 * g + 1, sc, sc1, m1);
                 const float d0 = d * (float)sc0, n0 = dmin * (float)m0;
                 const float d1 = d * (float)sc1, n1 = dmin * (float)m1;
                 for (int m = 0; m < cnt; ++m) {
@@ -291,8 +291,8 @@ inline void kquant_row_multi_tok_scalar(NcQuantType qt, const uint8_t* row,
             const uint8_t* qs = p + 48;
             for (int g = 0; g < 4; ++g) {
                 uint8_t sc0, m0, sc1, m1;
-                nc_dq::get_scale_min_k4(2 * g,     sc, sc0, m0);
-                nc_dq::get_scale_min_k4(2 * g + 1, sc, sc1, m1);
+                nc_dq::k4_scale_min(2 * g,     sc, sc0, m0);
+                nc_dq::k4_scale_min(2 * g + 1, sc, sc1, m1);
                 const float d0 = d * (float)sc0, n0 = dmin * (float)m0;
                 const float d1 = d * (float)sc1, n1 = dmin * (float)m1;
                 for (int m = 0; m < cnt; ++m) {

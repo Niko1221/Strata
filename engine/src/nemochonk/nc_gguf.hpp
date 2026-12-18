@@ -216,14 +216,18 @@ inline float e8m0_to_f32(uint8_t e) noexcept {
     float f; std::memcpy(&f, &u, 4); return f;
 }
 
-inline void get_scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) noexcept {
+// 6-bit (scale, min) pair number j (0..7) of a Q4_K / Q5_K block: s points at its 12 scale bytes.
+// Pairs 0..3 are the low 6 bits of bytes 0..3 (scales) and 4..7 (mins); pairs 4..7 keep their low 4 bits in
+// byte 8+i (scale: low nibble, min: high nibble) and their top 2 bits in the two high bits of byte i (scale) and byte 4+i (min), i = j-4.
+inline void k4_scale_min(int j, const uint8_t* s, uint8_t& sc, uint8_t& mn) noexcept {
     if (j < 4) {
-        d = q[j] & 63u;
-        m = q[j + 4] & 63u;
-    } else {
-        d = (uint8_t)((q[j + 4] & 15u) | ((q[j - 4] >> 6) << 4));
-        m = (uint8_t)((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
+        sc = (uint8_t)(s[j] & 0x3Fu);
+        mn = (uint8_t)(s[j + 4] & 0x3Fu);
+        return;
     }
+    const int i = j - 4;
+    sc = (uint8_t)((s[8 + i] & 0x0Fu) | ((s[i] >> 6) << 4));
+    mn = (uint8_t)((s[8 + i] >> 4) | ((s[4 + i] >> 6) << 4));
 }
 
 inline void dequant_q8_0_block(const uint8_t* b, float* out) noexcept {
@@ -231,68 +235,56 @@ inline void dequant_q8_0_block(const uint8_t* b, float* out) noexcept {
     for (int i = 0; i < 32; ++i) out[i] = (float)(int8_t)b[2 + i] * d;
 }
 
+// Q4_K, 144 B / 256 elements: d, dmin (fp16), 12 scale bytes, 128 nibble bytes.  Sub-block j = 2*(e/64) + (e%64)/32 has 32 elements;
+// even sub-blocks use the low nibbles of qs[32*(j/2) ..+32], odd ones the high nibbles of the same bytes.
 inline void dequant_q4_k_block(const uint8_t* b, float* out) noexcept {
     const float d = fp16_to_f32(rd_u16(b));
     const float dmin = fp16_to_f32(rd_u16(b + 2));
     const uint8_t* sc = b + 4;
     const uint8_t* qs = b + 16;
-    for (int g = 0; g < 4; ++g) {
-        uint8_t sc0, m0, sc1, m1;
-        get_scale_min_k4(2 * g,     sc, sc0, m0);
-        get_scale_min_k4(2 * g + 1, sc, sc1, m1);
-        const float d0 = d * (float)sc0, n0 = dmin * (float)m0;
-        const float d1 = d * (float)sc1, n1 = dmin * (float)m1;
-        for (int l = 0; l < 32; ++l) {
-            const uint8_t v = qs[32 * g + l];
-            out[64 * g + l]      = d0 * (float)(v & 15u) - n0;
-            out[64 * g + 32 + l] = d1 * (float)(v >> 4)  - n1;
-        }
+    for (int e = 0; e < 256; ++e) {
+        const int j = (e >> 5);                    // sub-block 0..7
+        const uint8_t byte = qs[((j >> 1) << 5) + (e & 31)];
+        const uint32_t n = (j & 1) ? (uint32_t)(byte >> 4) : (uint32_t)(byte & 15u);
+        uint8_t s, m;
+        k4_scale_min(j, sc, s, m);
+        out[e] = (d * (float)s) * (float)n - (dmin * (float)m);
     }
 }
 
+// Q5_K, 176 B / 256 elements: as Q4_K plus 32 bytes qh whose bit j of byte (e%32) is the 5th bit of element e in sub-block j.
 inline void dequant_q5_k_block(const uint8_t* b, float* out) noexcept {
     const float d = fp16_to_f32(rd_u16(b));
     const float dmin = fp16_to_f32(rd_u16(b + 2));
     const uint8_t* sc = b + 4;
     const uint8_t* qh = b + 16;
     const uint8_t* qs = b + 48;
-    for (int g = 0; g < 4; ++g) {
-        uint8_t sc0, m0, sc1, m1;
-        get_scale_min_k4(2 * g,     sc, sc0, m0);
-        get_scale_min_k4(2 * g + 1, sc, sc1, m1);
-        const float d0 = d * (float)sc0, n0 = dmin * (float)m0;
-        const float d1 = d * (float)sc1, n1 = dmin * (float)m1;
-        for (int l = 0; l < 32; ++l) {
-            const uint8_t v = qs[32 * g + l];
-            const int q0 = (int)(v & 15u) | (int)(((qh[l] >> (2 * g)) & 1u) << 4);
-            const int q1 = (int)(v >> 4)  | (int)(((qh[l] >> (2 * g + 1)) & 1u) << 4);
-            out[64 * g + l]      = d0 * (float)q0 - n0;
-            out[64 * g + 32 + l] = d1 * (float)q1 - n1;
-        }
+    for (int e = 0; e < 256; ++e) {
+        const int j = (e >> 5);
+        const int l = e & 31;
+        const uint8_t byte = qs[((j >> 1) << 5) + l];
+        const uint32_t n = ((j & 1) ? (uint32_t)(byte >> 4) : (uint32_t)(byte & 15u)) | ((uint32_t)((qh[l] >> j) & 1u) << 4);
+        uint8_t s, m;
+        k4_scale_min(j, sc, s, m);
+        out[e] = (d * (float)s) * (float)(int)n - (dmin * (float)m);
     }
 }
 
+// Q6_K, 210 B / 256 elements: ql[128] (4 low bits), qh[64] (2 high bits), 16 int8 scales (one per 16 elements), d (fp16) at byte 208.
+// Element e: half h = e/128, quarter s = (e%128)/32, lane l = e%32.  Low bits: ql[64h + l + 32*(s&1)], low nibble for s<2 and high nibble for s>=2.
+// High bits: (qh[32h + l] >> 2s) & 3.  Scale: sc[8h + l/16 + 2s].
 inline void dequant_q6_k_block(const uint8_t* b, float* out) noexcept {
     const uint8_t* ql = b;
     const uint8_t* qh = b + 128;
     const int8_t*  sc = reinterpret_cast<const int8_t*>(b + 192);
     const float d = fp16_to_f32(rd_u16(b + 208));
-    for (int n = 0; n < 2; ++n) {
-        const uint8_t* qln = ql + 64 * n;
-        const uint8_t* qhn = qh + 32 * n;
-        const int8_t*  scn = sc + 8 * n;
-        float* y = out + 128 * n;
-        for (int l = 0; l < 32; ++l) {
-            const int is = l >> 4;
-            const int q1 = (int)((qln[l] & 0x0Fu)      | (((qhn[l] >> 0) & 3u) << 4)) - 32;
-            const int q2 = (int)((qln[l + 32] & 0x0Fu) | (((qhn[l] >> 2) & 3u) << 4)) - 32;
-            const int q3 = (int)((qln[l] >> 4)         | (((qhn[l] >> 4) & 3u) << 4)) - 32;
-            const int q4 = (int)((qln[l + 32] >> 4)    | (((qhn[l] >> 6) & 3u) << 4)) - 32;
-            y[l +  0] = d * (float)scn[is + 0] * (float)q1;
-            y[l + 32] = d * (float)scn[is + 2] * (float)q2;
-            y[l + 64] = d * (float)scn[is + 4] * (float)q3;
-            y[l + 96] = d * (float)scn[is + 6] * (float)q4;
-        }
+    for (int e = 0; e < 256; ++e) {
+        const int h = e >> 7, s = (e >> 5) & 3, l = e & 31;
+        const uint8_t lo_byte = ql[(h << 6) + l + ((s & 1) << 5)];
+        const int lo = (s < 2) ? (lo_byte & 0x0F) : (lo_byte >> 4);
+        const int hi = (qh[(h << 5) + l] >> (2 * s)) & 3;
+        const int q = (lo | (hi << 4)) - 32;
+        out[e] = d * (float)sc[(h << 3) + (l >> 4) + 2 * s] * (float)q;
     }
 }
 
@@ -332,73 +324,63 @@ inline void dequant_mxfp4_blk(const uint8_t* b, float* out) noexcept {
         out[j + 16] = sc * kLut[v >> 4];
     }
 }
+// Q2_K, 84 B / 256 elements: 16 scale bytes (low nibble scale, high nibble min; one per 16 elements), qs[64] of 2-bit values, d, dmin (fp16).
+// Element e: half h = e/128, plane s = (e%128)/32, lane l = e%32 -> 2 bits at shift 2s of qs[32h + l].
 inline void dequant_q2_k_block(const uint8_t* p, float* out) noexcept {
     const uint8_t* sc = p;
     const uint8_t* qs = p + 16;
     const float d = fp16_to_f32(rd_u16(p + 80));
     const float dmin = fp16_to_f32(rd_u16(p + 82));
-    int is = 0;
-    for (int n = 0; n < 2; ++n) {
-        const uint8_t* q = qs + 32 * n;
-        for (int shift = 0; shift < 8; shift += 2) {
-            for (int l = 0; l < 16; ++l) {
-                const uint8_t s0 = sc[is];
-                const float dl0 = d * (float)(s0 & 15u);
-                const float ml0 = dmin * (float)(s0 >> 4);
-                out[128 * n + 16 * shift + l] = dl0 * (float)((q[l] >> shift) & 3u) - ml0;
-            }
-            ++is;
-            for (int l = 0; l < 16; ++l) {
-                const uint8_t s1 = sc[is];
-                const float dl1 = d * (float)(s1 & 15u);
-                const float ml1 = dmin * (float)(s1 >> 4);
-                out[128 * n + 16 * shift + 16 + l] = dl1 * (float)((q[l + 16] >> shift) & 3u) - ml1;
-            }
-            ++is;
-        }
+    for (int e = 0; e < 256; ++e) {
+        const int h = e >> 7, s = (e >> 5) & 3, l = e & 31;
+        const uint32_t q = (qs[(h << 5) + l] >> (2 * s)) & 3u;
+        const uint8_t sm = sc[e >> 4];
+        out[e] = (d * (float)(sm & 15u)) * (float)q - (dmin * (float)(sm >> 4));
     }
 }
+// Q4_0, 18 B / 32 elements: d (fp16) then 16 bytes; element i < 16 is the low nibble of byte i, element i >= 16 the high nibble of byte i-16; value (n-8)*d.
 inline void dequant_q4_0_block(const uint8_t* p, float* out) noexcept {
     const float d = fp16_to_f32(rd_u16(p));
     const uint8_t* qs = p + 2;
-    for (int j = 0; j < 16; ++j) {
-        out[j]      = d * (float)((int)(qs[j] & 15u) - 8);
-        out[j + 16] = d * (float)((int)(qs[j] >> 4)  - 8);
+    for (int i = 0; i < 32; ++i) {
+        const int n = (i < 16) ? (qs[i] & 15) : (qs[i - 16] >> 4);
+        out[i] = d * (float)(n - 8);
     }
 }
 
+// Q4_1, 20 B / 32 elements: d, m (fp16) then 16 nibble bytes laid out as Q4_0; value n*d + m.
 inline void dequant_q4_1_block(const uint8_t* p, float* out) noexcept {
     const float d = fp16_to_f32(rd_u16(p));
     const float m = fp16_to_f32(rd_u16(p + 2));
     const uint8_t* qs = p + 4;
-    for (int j = 0; j < 16; ++j) {
-        out[j]      = d * (float)(qs[j] & 15u) + m;
-        out[j + 16] = d * (float)(qs[j] >> 4)  + m;
+    for (int i = 0; i < 32; ++i) {
+        const int n = (i < 16) ? (qs[i] & 15) : (qs[i - 16] >> 4);
+        out[i] = d * (float)n + m;
     }
 }
 
+// Q5_0, 22 B / 32 elements: d (fp16), qh (32 bits, bit i = 5th bit of element i), 16 nibble bytes laid out as Q4_0; value (n | bit<<4) - 16, times d.
 inline void dequant_q5_0_block(const uint8_t* p, float* out) noexcept {
     const float d = fp16_to_f32(rd_u16(p));
     const uint32_t qh = rd_u32(p + 2);
     const uint8_t* qs = p + 6;
-    for (int j = 0; j < 16; ++j) {
-        const int x0 = (int)((qs[j] & 15u) | (((qh >> j) << 4) & 0x10u)) - 16;
-        const int x1 = (int)((qs[j] >> 4)  | ((qh >> (j + 12)) & 0x10u)) - 16;
-        out[j]      = d * (float)x0;
-        out[j + 16] = d * (float)x1;
+    for (int i = 0; i < 32; ++i) {
+        const int n = (i < 16) ? (qs[i] & 15) : (qs[i - 16] >> 4);
+        const int x = (n | (int)(((qh >> i) & 1u) << 4)) - 16;
+        out[i] = d * (float)x;
     }
 }
 
+// Q5_1, 24 B / 32 elements: d, m (fp16), qh (32 bits), 16 nibble bytes; value (n | bit<<4)*d + m.
 inline void dequant_q5_1_block(const uint8_t* p, float* out) noexcept {
     const float d = fp16_to_f32(rd_u16(p));
     const float m = fp16_to_f32(rd_u16(p + 2));
     const uint32_t qh = rd_u32(p + 4);
     const uint8_t* qs = p + 8;
-    for (int j = 0; j < 16; ++j) {
-        const int x0 = (int)((qs[j] & 15u) | (((qh >> j) << 4) & 0x10u));
-        const int x1 = (int)((qs[j] >> 4)  | ((qh >> (j + 12)) & 0x10u));
-        out[j]      = d * (float)x0 + m;
-        out[j + 16] = d * (float)x1 + m;
+    for (int i = 0; i < 32; ++i) {
+        const int n = (i < 16) ? (qs[i] & 15) : (qs[i - 16] >> 4);
+        const int x = n | (int)(((qh >> i) & 1u) << 4);
+        out[i] = d * (float)x + m;
     }
 }
 inline bool dequant_row_f32(NcQuantType qt, const uint8_t* src, float* dst, int64_t K) noexcept {
