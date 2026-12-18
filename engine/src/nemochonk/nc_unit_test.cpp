@@ -4,6 +4,7 @@
 #include "nc_engine.hpp"
 #include "nc_elastic.hpp"
 #include "nc_kernels.cuh"
+#include "nc_mmproj.hpp"
 #include "nc_tekken.hpp"
 
 #include <cmath>
@@ -1508,6 +1509,37 @@ static bool test_elastic_vmm() {
     return pass;
 }
 
+static bool test_mmproj_gguf() {
+    NcMmprojEncoder enc;
+    std::vector<uint16_t> out;
+    int toks = 0;
+    std::string err;
+    if (enc.encode_rgb(nullptr, 0, 0, out, toks, err)) {
+        std::printf("[FAIL] mmproj encode_rgb should fail when unloaded\n");
+        return false;
+    }
+    const char* mp = "D:/StrataModels/mmproj-q8_0.gguf";
+    FILE* fp = std::fopen(mp, "rb");
+    if (!fp) {
+        std::printf("[PASS/CHECK] mmproj GGUF guard OK (mmproj-q8_0.gguf not present, skipped live encode)\n");
+        return true;
+    }
+    std::fclose(fp);
+    if (!enc.load(mp, 0, err)) {
+        std::printf("[FAIL] mmproj load failed: %s\n", err.c_str());
+        return false;
+    }
+    std::vector<uint8_t> rgb(56 * 56 * 3, 128);
+    if (!enc.encode_rgb(rgb.data(), 56, 56, out, toks, err)) {
+        std::printf("[FAIL] mmproj encode_rgb(56x56) failed: %s\n", err.c_str());
+        return false;
+    }
+    bool pass = (toks == 5 && (int)out.size() == 5 * 3072);
+    std::printf("[%s] mmproj GGUF Pixtral (56x56 -> %d vision tokens, dim=%d)\n",
+                pass ? "PASS/CHECK" : "FAIL", toks, enc.config().projection_dim);
+    return pass;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -1528,6 +1560,7 @@ int main() {
     ok &= test_router_topk_nonfinite_logits();
     ok &= test_prefix_kv_invalidation();
     ok &= test_elastic_vmm();
+    ok &= test_mmproj_gguf();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

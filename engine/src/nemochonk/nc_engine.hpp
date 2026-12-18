@@ -39,6 +39,7 @@ struct NcEngineOpts {
     int lookup_max_t = 5;               // --lookup-max-t N: max suffix-lookup draft tokens (1..5)
     bool elastic = false;               // --elastic: CUDA VMM dynamic KV <-> experts borrowing
     int kv_init_tokens = 4096;          // --kv-init: initial mapped KV tokens when elastic=true
+    std::string mmproj_path;            // --mmproj PATH: optional GGUF Pixtral vision projector
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
     bool quiet = false;
 };
@@ -264,6 +265,12 @@ public:
                                  std::vector<float>* out_last_logits,
                                  int* out_greedy_id,
                                  std::string& err);
+
+    bool has_mmproj() const;
+    bool encode_image_file(const std::string& path, std::vector<uint16_t>& out_bf16,
+                           int& out_tokens, std::string& err) const;
+    bool encode_image_url(const std::string& url, std::vector<uint16_t>& out_bf16,
+                          int& out_tokens, std::string& err) const;
 
     // Optional MTP draft + target verification step (when load_mtp=true).
     // Given the last accepted token id and the trunk's final normalized hidden state (saved internally),

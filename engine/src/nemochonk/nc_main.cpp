@@ -192,6 +192,8 @@ void print_usage() {
         "  --mtp 0|1              Enable MTP speculative head (default: 0)\n"
         "  --mtp-dir PATH         External Safetensors dir supplying MTP head (e.g. for GGUF)\n"
         "  --mtp-depth K          MTP draft depth 1..5 (default: 3)\n"
+        "  --mmproj PATH          Pixtral GGUF vision projector (mmproj-q8_0.gguf)\n"
+        "  --image PATH           Image file to attach to --chat (requires --mmproj)\n"
         "  --lookup N             N-gram / suffix lookup min match (0 = off, 3 = recommended)\n"
         "  --lookup-max-t N       Max suffix lookup draft tokens 1..5 (default: 5)\n"
         "  --dump-taps DIR        Dump FP32 layer taps & top-32 logits for parity verification\n"
@@ -570,7 +572,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
 
 int main(int argc, char** argv) {
     NcEngineOpts opts;
-    std::string chat_msg, system_msg, prompt_txt, ids_csv;
+    std::string chat_msg, system_msg, prompt_txt, ids_csv, image_path;
     std::string reasoning_effort = "low";
     std::string pp_csv = "512,2048";
     int gen_n = 128;
@@ -632,6 +634,8 @@ int main(int argc, char** argv) {
         else if (a == "--mtp") opts.load_mtp = (std::atoi(nx().c_str()) != 0);
         else if (a == "--mtp-dir") { opts.mtp_dir = nx(); opts.load_mtp = true; }
         else if (a == "--mtp-depth") opts.mtp_depth = std::atoi(nx().c_str());
+        else if (a == "--mmproj") opts.mmproj_path = nx();
+        else if (a == "--image") image_path = nx();
         else if (a == "--lookup") opts.lookup_min_match = std::atoi(nx().c_str());
         else if (a == "--lookup-max-t") opts.lookup_max_t = std::atoi(nx().c_str());
         else if (a == "--dump-taps") opts.dump_taps_dir = nx();
@@ -821,7 +825,41 @@ int main(int argc, char** argv) {
     bool need_logits = (temp > 0.0f) || !opts.dump_taps_dir.empty();
 
     auto t_pp0 = std::chrono::steady_clock::now();
-    if (!eng.forward_tokens(prompt_ids.data(), (int)prompt_ids.size(), need_logits,
+    if (!image_path.empty()) {
+        if (!eng.has_mmproj()) {
+            std::fprintf(stderr, "ERROR: --image requires --mmproj PATH\n");
+            return 2;
+        }
+        std::vector<uint16_t> img_bf16;
+        int img_toks = 0;
+        if (!eng.encode_image_file(image_path, img_bf16, img_toks, err)) {
+            std::fprintf(stderr, "ERROR encoding image: %s\n", err.c_str());
+            return 1;
+        }
+        // Inject image embeddings right after [INST] (or BOS if --prompt)
+        int split_idx = 1;
+        for (size_t i = 0; i < prompt_ids.size(); ++i) {
+            if (prompt_ids[i] == TekkenTokenizer::ID_INST) { split_idx = (int)i + 1; break; }
+        }
+        if (!eng.forward_tokens(prompt_ids.data(), split_idx, false, nullptr, nullptr, err)) {
+            std::fprintf(stderr, "ERROR in prefill prefix: %s\n", err.c_str());
+            return 1;
+        }
+        if (!eng.forward_embeddings_bf16(img_bf16.data(), img_toks, false, nullptr, nullptr, err)) {
+            std::fprintf(stderr, "ERROR in image prefill: %s\n", err.c_str());
+            return 1;
+        }
+        const int img_end_id = 13; // [IMG_END]
+        if (!eng.forward_tokens(&img_end_id, 1, false, nullptr, nullptr, err)) {
+            std::fprintf(stderr, "ERROR in image_end prefill: %s\n", err.c_str());
+            return 1;
+        }
+        if (!eng.forward_tokens(prompt_ids.data() + split_idx, (int)prompt_ids.size() - split_idx,
+                                need_logits, need_logits ? &logits : nullptr, &next_id, err)) {
+            std::fprintf(stderr, "ERROR in prefill suffix: %s\n", err.c_str());
+            return 1;
+        }
+    } else if (!eng.forward_tokens(prompt_ids.data(), (int)prompt_ids.size(), need_logits,
                             need_logits ? &logits : nullptr, &next_id, err)) {
         std::fprintf(stderr, "ERROR in prefill: %s\n", err.c_str());
         return 1;
