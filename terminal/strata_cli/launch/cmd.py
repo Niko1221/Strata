@@ -224,6 +224,9 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                         "Off unless you ask (STRATA_DETERMINISTIC=1)")
     g.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                    help="an advanced engine setting or STRATA_* variable, e.g. prefill=65536 (repeat); unknown names get a warning, not a refusal")
+    g.add_argument("--clear-set", action="store_true",
+                   help="drop the advanced settings (--set) a saved preset holds, so only the --set values of this command stay (with --save-preset the preset loses them too). "
+                        "The Docker image does this at every start: STRATA_SET is the whole list there, and a name taken out of it is gone")
     g.add_argument("--pool-cores", metavar="LIST",
                    help="experimental: pin the CPU workers to exactly these logical processors, e.g. 2,4,6,8 or 2-14:2 (the numbers Task Manager or "
                         "lscpu show). The default is one worker per physical core, which the engine's start line names; "
@@ -318,6 +321,10 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
     from strata_cli.launch import store
     notices: list[str] = []
     s = store.load(a.preset) if a.preset else S.LaunchSettings()
+    if getattr(a, "clear_set", False):
+        # #10202: a preset saves its --set values (--save-preset) and puts them back at every start, so a name taken out of the command line (a wrong
+        # `drafting=DFlash2`, fixed in Docker's STRATA_SET) kept coming back and the engine kept refusing it ("unknown argument: --drafting").
+        s.extra = {}
     if a.preset and s.family == "hy4-flash" and getattr(a, "resident_experts", None) is not None:
         s.extra.pop("--expert-host", None)
     if a.preset and getattr(a, "dfly_model", None):
