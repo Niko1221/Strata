@@ -100,7 +100,18 @@ O200K_PATTERN = (
 )
 O200K_PRES = ("o200k", "o200k_base", "gpt-4o", "inkling", "inkling2")
 # Qwen4 (`tokenizer.ggml.pre = "qwen4"`) uses the qwen35 splitting rule with ignore_merges=true (llama.cpp src/llama-vocab.cpp).
-IGNORE_MERGES_PRES = O200K_PRES + ("qwen4",)
+# Tekken v15 (Mistral 5 NemoChonk, `tokenizer.ggml.pre = "tekken-num3"`): 3-digit right-aligned numbers, no English contraction arms, ignore_merges=True.
+TEKKEN_NUM3_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))"
+    r"|\p{N}{1,2}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+"
+)
+IGNORE_MERGES_PRES = O200K_PRES + ("qwen4", "tekken-num3")
 
 
 # The `qwen2` pre-tokenizer (Qwen2 / Qwen3-Next; llama.cpp LLAMA_VOCAB_PRE_TYPE_QWEN2,
@@ -164,6 +175,8 @@ def pre_tokenizer_kind(pre) -> str | None:
         return "qwen2"
     if p == "ling32":
         return "ling32"
+    if p == "tekken-num3":
+        return "tekken-num3"
     if p.startswith("deepseek") or p in DEEPSEEK3_PRES:
         return "deepseek3"
     if p in O200K_PRES:
@@ -230,6 +243,9 @@ class Tokenizer:
             self._split = self._re.findall
         elif pre_tokenizer_kind(pre) == "ling32":
             self._re = regex.compile(LING32_PATTERN)
+            self._split = self._re.findall
+        elif pre_tokenizer_kind(pre) == "tekken-num3":
+            self._re = regex.compile(TEKKEN_NUM3_PATTERN)
             self._split = self._re.findall
         elif pre_tokenizer_kind(pre) == "inkling2":
             self._re = regex.compile(O200K_PATTERN)

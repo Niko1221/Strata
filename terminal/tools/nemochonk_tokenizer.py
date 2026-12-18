@@ -28,6 +28,16 @@ def convert_gguf(gguf_path: Path, out_dir: Path) -> None:
     (out_dir / "vocab.json").write_text(json.dumps(vocab, ensure_ascii=False), encoding="utf-8")
     (out_dir / "merges.txt").write_text("\n".join(str(m) for m in merges), encoding="utf-8")
     (out_dir / "token_type.json").write_text(json.dumps(list(types)), encoding="utf-8")
+    special_ids = {}
+    for name in ("bos", "eos", "unknown", "padding"):
+        val = meta.get(f"tokenizer.ggml.{name}_token_id")
+        if val is not None:
+            special_ids[name] = int(val)
+    tok_json = {
+        "pre": str(meta.get("tokenizer.ggml.pre") or "tekken-num3"),
+        "special_ids": special_ids,
+    }
+    (out_dir / "tokenizer.json").write_text(json.dumps(tok_json, indent=2), encoding="utf-8")
     cfg_path = out_dir / "tokenizer_config.json"
     if not cfg_path.exists():
         cfg_path.write_text(json.dumps({"bos_token": "<s>", "eos_token": "</s>"}), encoding="utf-8")
