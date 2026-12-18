@@ -49,7 +49,7 @@ TURBO_SSD_NOTE = "--turbo-ssd: faster, may change answers. It only acts in tier 
 DRAFTING_MODES = ("auto", "mtp", "dflash2", "off")
 #: setup.py DRAFT_VOCABS (tests/terminal/test_launch_draft_vocab.py keeps the two the same)
 DRAFT_VOCAB_MODES = ("cjk", "en", "cyrillic", "fr", "latin", "arabic")
-KV_MODES = ("int8", "q4_0", "k8v4", "fp16", "fp8", "k8v8")
+KV_MODES = ("int8", "q4_0", "k8v4", "fp16", "fp8", "k8v8", "bf16", "q8_0")      # bf16 and q8_0: NemoChonk-Nano-95B-A7B (its --kv takes bf16 | q8_0 | q4_0)
 INKLING_KV_MODES_CUDA = ("fp16", "fp8", "k8v8", "k8v4")
 INKLING_KV_MODES_SAFE = ("fp16", "fp8")        # #6681: HIP/Metal/SYCL support fp16 and fp8 only (k8v4/k8v8 OOM on HIP)
 
@@ -513,7 +513,6 @@ def check_nemochonk(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float |
     another make, and a plain line for a NemoChonk-only flag given to another model.  Never an error: recommend, never force."""
     out: list[Notice] = []
     if s.family != "nemochonk":
-        chose = [n for n, v in (("--effort", s.effort if s.family != QWEN4_FAMILY else None),) if v]
         return out
     try:
         from strata_control import nemochonk_family, nemochonk_fit
@@ -541,7 +540,7 @@ def check_ling32(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | No
     model.  Never an error: recommend, never force."""
     out: list[Notice] = []
     is_ling = s.family == "ling-3.2-air"
-    chose = [n for n, v in (("--thinking", s.thinking if s.family != QWEN4_FAMILY else None), ("--tier", s.tier if s.tier not in (None, "auto") else None), ("--vram-budget-gib", s.vram_budget),
+    chose = [n for n, v in (("--thinking", s.thinking if s.family != QWEN4_FAMILY else None), ("--tier", s.tier if s.tier not in (None, "auto") and s.family != "nemochonk" else None), ("--vram-budget-gib", s.vram_budget if s.family != "nemochonk" else None),
                             ("--ram-budget-gib", s.ram_budget), ("--turbo-ssd", s.turbo_ssd or None)) if v]
     if not is_ling:
         if chose and s.family:
@@ -590,7 +589,7 @@ def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | Non
     Qwen4-only flag (--ple) given to another model.  Never an error: recommend, never force."""
     out: list[Notice] = []
     if s.family != QWEN4_FAMILY:
-        chose4 = [n for n, v in (("--ple", s.ple), ("--effort", s.effort), ("--loop", s.loop if s.loop == "on" else None)) if v]
+        chose4 = [n for n, v in (("--ple", s.ple), ("--effort", s.effort if s.family != "nemochonk" else None), ("--loop", s.loop if s.loop == "on" else None)) if v]
         if chose4 and s.family:
             out.append(Notice("warn", f"{', '.join(chose4)} {'is' if len(chose4) == 1 else 'are'} for Qwen4-35B-A3B only and {'is' if len(chose4) == 1 else 'are'} not used with this model.", ""))
         return out

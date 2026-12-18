@@ -124,7 +124,7 @@ TIER_ABOUT = {"auto": "Strata chooses from your video memory, RAM and disk", "vr
 KV_FORMATS = ("bf16", "q8_0", "q4_0")        # what strata-nemochonk --kv takes (PR #10138 engine, nc_main.cpp); the pack ABI's fp8 / k8v4 are not parsed by it
 DEFAULT_KV = "bf16"
 BACKENDS = ("cuda", "hip", "metal", "sycl")
-#: DMTP-5 drafting (the 1.00 GiB DMTP5 shard): on by default, `--mtp off` turns it off; the engine takes the path as `--dmtp5 FILE`
+#: DMTP-5 drafting (the 1.00 GiB DMTP5 shard): on by default, `--mtp off` turns it off; the engine takes it as `--mtp 1 --mtp-depth 2 --mtp-dir FILE` (nemochonk_fit.ENGINE_FLAGS)
 DEFAULT_DMTP5 = True
 DMTP5_CONFIG_KEY = "nemochonk_dmtp5"
 VISION_CONFIG_KEY = "nemochonk_vision"
