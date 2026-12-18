@@ -652,15 +652,7 @@ bool gemv_fused_supported(int K) { return K == 1536 || K == 3072 || K == 4096 ||
 template <bool ACT, typename OutT>
 static void gemv_fused_dispatch(const int8_t* q, const float* sc, const __nv_bfloat16* x, int N, int K, bool fwht, float cs, OutT* y, cudaStream_t st) {
     const dim3 grid((N + 7) / 8);
-    if (g_trunk_dp) {
-        switch (K) {
-            case 1536: sm86q::k_gemv_q8dp<1536, ACT, OutT><<<grid, 256, 0, st>>>(q, sc, x, N, fwht ? 1 : 0, cs, y); return;
-            case 3072: sm86q::k_gemv_q8dp<3072, ACT, OutT><<<grid, 256, 0, st>>>(q, sc, x, N, fwht ? 1 : 0, cs, y); return;
-            case 4096: sm86q::k_gemv_q8dp<4096, ACT, OutT><<<grid, 256, 0, st>>>(q, sc, x, N, fwht ? 1 : 0, cs, y); return;
-            case 6144: sm86q::k_gemv_q8dp<6144, ACT, OutT><<<grid, 256, 0, st>>>(q, sc, x, N, fwht ? 1 : 0, cs, y); return;
-            default: break;
-        }
-    }
+    if (g_trunk_dp) { sm86q::launch_dm<ACT, OutT>(q, sc, x, 1, N, K, fwht, cs, y, st); return; }
     switch (K) {
         case 1536: k_gemv_q8f<1536, ACT, OutT><<<grid, 256, 0, st>>>(q, sc, x, N, fwht ? 1 : 0, cs, y); break;
         case 3072: k_gemv_q8f<3072, ACT, OutT><<<grid, 256, 0, st>>>(q, sc, x, N, fwht ? 1 : 0, cs, y); break;
@@ -676,6 +668,16 @@ void launch_gemv_q8f_bf16(const int8_t* q, const float* sc, const __nv_bfloat16*
 }
 void launch_gemv_q8f_f32(const int8_t* q, const float* sc, const __nv_bfloat16* x, int N, int K, bool fwht, float* y, cudaStream_t st) {
     gemv_fused_dispatch<false, float>(q, sc, x, N, K, fwht, 0.f, y, st);
+}
+// Ampere class: 1..8 rows with dp4a (ncx_sm86_trunk.cuh); the same arithmetic for every row count (K = 1536 / 3072 / 4096 / 6144)
+bool gemv_dm_supported(int K) { return g_trunk_dp && (K == 1536 || K == 3072 || K == 4096 || K == 6144); }
+void launch_gemv_dm_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, bool act, float cs, __nv_bfloat16* y,
+                         cudaStream_t st) {
+    if (act) sm86q::launch_dm<true, __nv_bfloat16>(q, sc, x, M, N, K, fwht, cs, y, st);
+    else sm86q::launch_dm<false, __nv_bfloat16>(q, sc, x, M, N, K, fwht, cs, y, st);
+}
+void launch_gemv_dm_f32(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, float* y, cudaStream_t st) {
+    sm86q::launch_dm<false, float>(q, sc, x, M, N, K, fwht, 0.f, y, st);
 }
 
 // CPU-computed expert outputs go into their pair rows of the y buffer (the combine kernel then sums all ten per token)
