@@ -216,7 +216,7 @@ struct Engine {
     cudaStream_t stc = nullptr;
     cudaEvent_t ev_copy = nullptr;
     cudaEvent_t ev_cp[2] = {}, ev_comp[2] = {};  // prefill pipeline: copy of group i+1 overlaps the compute of group i
-    struct PoolPending { std::vector<std::vector<int>> by_e; std::vector<int> grp, cpair; std::vector<ncx::NcxCpuExpertJob> cjobs; int base_g = 0; bool active = false; } pp;
+    struct PoolPending { std::vector<std::vector<int>> by_e; std::vector<int> touched, grp, cpair; std::vector<ncx::NcxCpuExpertJob> cjobs; int base_g = 0; bool active = false; } pp;
     std::unique_ptr<ncx::NcxCpuExpertPool> cpool;
     int cpu_threads = -1, cpu_admit = 3;
     std::vector<uint16_t> h_lat;
@@ -982,8 +982,11 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     CK(cudaStreamSynchronize(st));
     const int base_g = l.moe_slot * NEXP;
     // pairs per expert
-    std::vector<std::vector<int>> by_e(NEXP);
-    for (int p = 0; p < P; ++p) by_e[(size_t)h_ids[p]].push_back(p);
+    std::vector<std::vector<int>>& by_e = pp.by_e;  // persistent: only the experts touched by the previous layer are cleared
+    if (by_e.empty()) by_e.resize(NEXP);
+    for (int e : pp.touched) by_e[(size_t)e].clear();
+    pp.touched.clear();
+    for (int p = 0; p < P; ++p) { auto& v = by_e[(size_t)h_ids[p]]; if (v.empty()) pp.touched.push_back(h_ids[p]); v.push_back(p); }
     std::vector<int> resident, missing, cpu_list;
     for (int e = 0; e < NEXP; ++e) {
         if (by_e[(size_t)e].empty()) continue;
@@ -1048,7 +1051,6 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             pp.grp.push_back(e);
         }
         if (!pp.grp.empty()) CK(cudaEventRecord(ev_copy, stc));
-        pp.by_e = std::move(by_e);
         pp.base_g = base_g;
         pp.active = true;
         return;
@@ -1409,6 +1411,13 @@ int cmd_s5check(const std::string& model) {
 
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: ncx s5check|run|golden|dumptaps --model PACK ...\n"); return 1; }
+    {   // host wake-up policy of the per-layer router sync (NCX_SCHED=auto|spin|yield|block; spin measured no faster on the 3090 box)
+        const char* sv = std::getenv("NCX_SCHED");
+        const std::string sm = sv ? sv : "auto";
+        unsigned fl = cudaDeviceScheduleAuto;
+        if (sm == "spin") fl = cudaDeviceScheduleSpin; else if (sm == "yield") fl = cudaDeviceScheduleYield; else if (sm == "block") fl = cudaDeviceScheduleBlockingSync;
+        cudaSetDeviceFlags(fl);
+    }
     int cpu_experts_arg = -1, prefix_cache_arg = 1, max_ckpts_arg = 12;
     std::string cmd = argv[1], model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file;
     bool vision_gpu = false;
