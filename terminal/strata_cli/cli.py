@@ -212,6 +212,13 @@ def parser() -> argparse.ArgumentParser:
     models_reset.add_argument("--install-dir", help="absolute path to a Strata installation")
     models_reset.add_argument("--yes", action="store_true", help="do it; without it nothing is removed and the command only says what would be")
     models_reset.add_argument("--output", choices=("human", "json"), default="human")
+    models_remote = models_sp.add_parser("remote", help="list GGUF models on the Hugging Face Hub that this engine can run (asks the Hub; downloads nothing)")
+    models_remote.add_argument("--search", default="", help="only repositories whose name contains this word")
+    models_remote.add_argument("--limit", type=int, default=20, help="how many repositories to look at (1-50)")
+    models_remote.add_argument("--refresh", action="store_true", help="ask the Hub even when the saved answer is still recent")
+    models_remote.add_argument("--max-age", type=float, default=24.0, help="hours a saved answer is used without asking the Hub again")
+    models_remote.add_argument("--timeout", type=float, default=20.0, help="seconds to wait for the Hub")
+    models_remote.add_argument("--output", choices=("human", "json"), default="human")
     models_move = models_sp.add_parser("move", help="move the model files (models, packs, mtp) to another folder: copied, checked, then the old copies removed")
     models_move.add_argument("to", metavar="NEW_FOLDER", nargs="?", help="not needed with --resume, --leave or --status")
     models_move.add_argument("--resume", action="store_true", help="finish a move that was interrupted")
@@ -616,6 +623,9 @@ def _source(ref: str) -> tuple[Path, dict | None, str | None, dict]:
 
 def _models(a: argparse.Namespace) -> int:
     from strata_control import models
+    if a.models_command == "remote":
+        from strata_cli import hf_models_cmd
+        return hf_models_cmd.run(a)
     if a.models_command == "explain":
         from strata_cli import models_explain
         try:

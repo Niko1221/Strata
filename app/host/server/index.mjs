@@ -92,6 +92,7 @@ import { transitionRefusal } from './serve-lifecycle.mjs';
 import { compactPlain } from './plain-compaction.mjs';
 import { btwRequest } from './chat-btw.mjs';
 import { createModelProviders } from './model-providers.mjs';
+import { createHfDiscovery, createHfDiscoveryApi } from './hf-discovery.mjs';
 import { isInklingOsConnection } from './inkling-os.mjs';
 import { createForkTimeskip } from './timeskip-fork.mjs';
 import { prepareOversized } from './oversize.mjs';
@@ -177,6 +178,8 @@ const trackChatSave = fn => {
 };
 const helperRecords = createHelperRecords(chatStore.root);
 const modelProviders = createModelProviders({ directory: store.DATA_DIR, knownThinks: (connection, modelId) => visionProbe.knownThinks(connection, modelId), changed: value => hub.send('providers', withPictureAnswers(value)) });
+const hfDiscovery = createHfDiscovery({ directory: store.DATA_DIR });
+const hfDiscoveryApi = createHfDiscoveryApi(hfDiscovery);
 const imageModels = createImageModels({ dataDir: store.DATA_DIR, modelsDir: () => store.MODELS_DIR, real: models.REAL, changed: value => hub.send('image-models', value) });
 /* The installed app ships Strata Control (python + strata_control) next to the host; a source checkout has none and keeps its older paths. */
 const CONTROL = findControl();
@@ -1769,6 +1772,15 @@ async function api(req, res, path, method, url) {
   }
   const providerMatch = /^\/api\/model-providers\/([a-zA-Z0-9-]+)$/.exec(path);
   if (providerMatch && method === 'DELETE') return json(res, 200, withPictureAnswers(modelProviders.remove(providerMatch[1])));
+
+  // Hugging Face Hub discovery is opt-in: the GET reads the saved answer and only the POST asks the Hub.
+  if (path === '/api/hf-discovery' || path === '/api/hf-discovery/refresh') {
+    const controller = new AbortController();
+    res.on('close', () => { if (!res.writableEnded) controller.abort(); });
+    const body = method === 'POST' ? await readBody(req) : undefined;
+    const answer = await hfDiscoveryApi.handle({ method, path, body, signal: controller.signal });
+    if (answer) return json(res, answer.status, answer.body);
+  }
 
   if(path === '/api/artifacts/open' && method === 'POST') {
     const body=await readBody(req, 30*1024*1024);
