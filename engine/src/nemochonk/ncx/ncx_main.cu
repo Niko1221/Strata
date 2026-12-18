@@ -213,10 +213,11 @@ struct Engine {
     // CPU compute of pool misses (decode): threads (-1 auto, 0 off), promotion threshold, host buffers
     // decode copy overlap (Ampere class and any pool run): the routed branch is split around the mixer + shared expert so the PCIe copies of the missed experts run on a second stream while the mixer computes
     bool pool_overlap = std::getenv("NCX_POOL_OVERLAP") == nullptr || std::atoi(std::getenv("NCX_POOL_OVERLAP")) != 0;
+    bool pool_fuse = std::getenv("NCX_POOL_FUSE") == nullptr || std::atoi(std::getenv("NCX_POOL_FUSE")) != 0;
     cudaStream_t stc = nullptr;
     cudaEvent_t ev_copy = nullptr, ev_ids = nullptr;
     cudaEvent_t ev_cp[2] = {}, ev_comp[2] = {};  // prefill pipeline: copy of group i+1 overlaps the compute of group i
-    struct PoolPending { std::vector<std::vector<int>> by_e; std::vector<int> touched, grp, cpair; std::vector<ncx::NcxCpuExpertJob> cjobs; int base_g = 0; bool active = false; } pp;
+    struct PoolPending { std::vector<std::vector<int>> by_e; std::vector<int> touched, grp, cpair, res_list; std::vector<ncx::NcxCpuExpertJob> cjobs; int base_g = 0; bool active = false; } pp;
     std::unique_ptr<ncx::NcxCpuExpertPool> cpool;
     int cpu_threads = -1, cpu_admit = 3;
     std::vector<uint16_t> h_lat;
@@ -964,10 +965,13 @@ void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::
 }
 
 void Engine::run_moe_pool(Layer& l, int T, int phase) {
-    if (phase == 2) {  // finish of a decode step whose copies were issued by phase 1: wait for them, run the promoted misses, collect the CPU experts, combine
-        if (!pp.grp.empty()) {
-            CK(cudaStreamWaitEvent(st, ev_copy, 0));
-            pool_group(pp.grp, pp.by_e, pp.base_g, T);
+    if (phase == 2) {  // finish of a decode step whose copies were issued by phase 3: wait for them, run the experts, collect the CPU experts, combine
+        if (!pp.grp.empty()) CK(cudaStreamWaitEvent(st, ev_copy, 0));
+        if (!pp.res_list.empty() || !pp.grp.empty()) {
+            std::vector<int> all(pp.res_list);
+            all.insert(all.end(), pp.grp.begin(), pp.grp.end());
+            pool_group(all, pp.by_e, pp.base_g, T);
+            pp.res_list.clear();
         }
         if (!pp.cjobs.empty()) {
             cpool->wait();
@@ -1015,7 +1019,8 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     // resident experts first: no copies
     if (!resident.empty()) {
         for (int e : resident) { tier.last[(size_t)tier.res[(size_t)(base_g + e)]] = tier.clock++; ++tier.hits; }
-        run_group(resident);
+        if (phase == 3 && pool_fuse) pp.res_list = resident;  // launched together with the promoted misses in phase 2 (one launch pair, no idle wait for the copies)
+        else run_group(resident);
     }
     // CPU experts: start them now so they run while the GPU works on the resident group and the promoted misses
     std::vector<ncx::NcxCpuExpertJob>& cjobs = pp.cjobs;
@@ -1470,7 +1475,7 @@ int main(int argc, char** argv) {
     if (tmax <= 0) {
         ncx::ArchInfo ai0;
         tmax = 512;
-        if (cudaSetDevice(0) == cudaSuccess && ncx::detect_arch(0, ai0)) { ncx::ArchConfig ac0 = ncx::arch_table(ai0.cls); ncx::arch_apply_env(ac0); tmax = ac0.default_tmax; }
+        if (cudaSetDevice(0) == cudaSuccess && ncx::detect_arch(0, ai0)) { ncx::ArchConfig ac0 = ncx::arch_table(ai0.cls); ncx::arch_apply_env(ac0); tmax = ac0.default_tmax; if (!std::getenv("NCX_TMAX") && ai0.vram_bytes < (size_t)16 << 30) tmax = std::min(tmax, 512); }  // a big prefill chunk costs scratch VRAM: cards under 16 GiB keep 512 at most
     }
     if (cmd == "s5check") return cmd_s5check(model);
     if (cmd == "plan") {
@@ -1715,7 +1720,10 @@ int main(int argc, char** argv) {
             double t1 = now_s();
             e.mtp.cycles = e.mtp.drafted = e.mtp.accepted = e.mtp.emitted = 0;
             e.mtp.t_draft = e.mtp.t_verify = e.mtp.t_post = 0;
+            e.pacc.clear();
+            e.ht_sync = e.ht_host = 0; e.ht_n = 0;
             e.spec_generate(ids, gen, o2, true);
+            if (e.prof) { std::fprintf(stderr, "[prof] DMTP5 run of %s: per cycle (%llu cycles)\n", id.c_str(), (unsigned long long)e.mtp.cycles); e.pprint((int)std::max<uint64_t>(1, e.mtp.cycles)); }
             double t2 = now_s();
             size_t k = 0;
             while (k < o1.size() && k < o2.size() && o1[k] == o2[k]) ++k;
