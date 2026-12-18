@@ -5,8 +5,13 @@
 // the rest are streamed from the memory-mapped pack (page cache / SSD) into scratch slots on a miss.
 // =============================================================================
 #include "ncsy_kernels.hpp"
+#include "ncsy_xmx.hpp"
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -23,6 +28,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <psapi.h>
 #else
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -102,6 +108,7 @@ struct Opts {
     std::string pack, idx;
     int max_ctx = 32768;
     int chunk = 1024;
+    double ram_gib = -1;          // pinned RAM tier for non-resident experts (-1: available RAM - 7 GiB)
     double reserve_gib = 2.0;     // VRAM kept free for activations, KV and the driver
     double pool_gib = -1;         // expert pool cap (-1: all that fits)
     bool prof = false;
@@ -110,6 +117,66 @@ struct Opts {
 struct Prof {
     std::map<std::string, double> t;
     std::map<std::string, long> n;
+};
+
+// small persistent thread pool: run(n, f) calls f(0..n-1) on the workers and the caller, returns when all are done
+struct Pool {
+    std::vector<std::thread> th;
+    std::mutex mu;
+    std::condition_variable cv, cv_done;
+    std::function<void(int)> fn;
+    std::atomic<int> next{0};
+    int n = 0, active = 0;
+    uint64_t gen = 0;
+    bool stop = false;
+    explicit Pool(int nthreads) {
+        for (int i = 0; i < nthreads; ++i) th.emplace_back([this] { loop(); });
+    }
+    ~Pool() {
+        { std::lock_guard<std::mutex> lk(mu); stop = true; ++gen; }
+        cv.notify_all();
+        for (auto& t : th) t.join();
+    }
+    void work() {
+        for (;;) {
+            const int i = next.fetch_add(1);
+            if (i >= n) break;
+            fn(i);
+        }
+    }
+    void loop() {
+        uint64_t seen = 0;
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait(lk, [&] { return stop || gen != seen; });
+                if (stop) return;
+                seen = gen;
+            }
+            work();
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                --active;
+            }
+            cv_done.notify_all();
+        }
+    }
+    void run(int count, std::function<void(int)> f) {
+        if (count <= 0) return;
+        if (count == 1) { f(0); return; }
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            fn = std::move(f);
+            n = count;
+            next.store(0);
+            active = static_cast<int>(th.size());  // every worker acknowledges every run
+            ++gen;
+        }
+        cv.notify_all();
+        work();
+        std::unique_lock<std::mutex> lk(mu);
+        cv_done.wait(lk, [&] { return active == 0; });
+    }
 };
 
 class Engine {
@@ -128,15 +195,36 @@ public:
 
     // expert residency
     std::vector<uint8_t*> exp_dev;  // per (slot*512+e): device pointer or null
-    static constexpr int kScratch = 16;
+    static constexpr int kScratch = 64;  // two banks of 32 expert slots (prefill rounds) / the first 10 slots (decode)
     uint8_t* scratch[kScratch] = {};
+    uint8_t* pin[kScratch] = {};         // pinned host staging, one slot per scratch slot
+    sycl::queue qc;                      // copy queue (host -> VRAM expert streaming)
+    Tile* tiles_d = nullptr;
+    Tile* tiles_h = nullptr;
+    float *y1 = nullptr, *xall = nullptr;
+    sycl::half *xh = nullptr, *xall_h = nullptr, *y1_h = nullptr;
+    // matrix product Y[M][N] = X[M][K] . W[N][K]^T: XMX (fp16 DPAS) for prefill chunks, the scalar kernels for decode and odd shapes
+    void mm(int code, const uint8_t* W, int N, int K, const float* X, float* Y, int M) {
+        if (M >= 32 && !no_xmx && N % 16 == 0 && K % 32 == 0 && code != C_F32 && code != C_S2K) {
+            to_half(q, X, xh, static_cast<size_t>(M) * K);
+            if (gemm_xmx(q, code, W, N, K, xh, Y, M, e8p)) return;
+        }
+        gemv(q, code, W, N, K, X, Y, M, e8p);
+    }
+    bool no_xmx = false;
+    uint8_t *rf1_d = nullptr, *rf2_d = nullptr;
+    size_t tiles_cap = 0;
+    struct Pool* pool = nullptr;
+    void stage_slots(const std::vector<std::pair<int, const ExpertEntry*>>& slots, int first_slot, sycl::event* done);
     size_t scratch_bytes = 0;
     int scratch_next = 0;
     bool uniform_flags = false;
     MultiItem *items_d = nullptr, *items_h = nullptr;
     float *xin10 = nullptr, *h10 = nullptr;
-    long n_hit = 0, n_miss = 0;
-    size_t pool_bytes = 0, trunk_bytes = 0;
+    long n_hit = 0, n_miss = 0, n_ram_hit = 0, n_disk_hit = 0;
+    size_t pool_bytes = 0, trunk_bytes = 0, ram_bytes = 0;
+    int n_ram = 0;
+    std::vector<uint8_t*> exp_host;  // per expert: pinned RAM copy (RAM tier) or null
     int n_resident = 0;
 
     // state
@@ -151,7 +239,7 @@ public:
     float *st_a, *st_b, *st_m, *xa, *xb, *xt, *proj, *co, *qn, *kn, *beta, *decay, *gout, *gu, *qd, *ikr, *ato, *glog, *wts, *zin, *eo, *zr, *zn, *ur, *us, *um, *uf, *hbuf, *xin, *obuf, *emb, *hfin, *logits;
     int32_t *ids_d, *idx_d, *rows_d, *pos_d, *am_d, *sel_d;
 
-    Engine() : q(sycl::gpu_selector_v, sycl::property_list{sycl::property::queue::in_order()}) {}
+    Engine() : q(sycl::gpu_selector_v, sycl::property_list{sycl::property::queue::in_order()}), qc(q.get_context(), q.get_device(), sycl::property_list{sycl::property::queue::in_order()}) {}
 
     template <class T>
     T* dalloc(size_t n) {
@@ -198,6 +286,7 @@ public:
     void gdp_layer(int lid, int T);
     void dsa_layer(int lid, int T);
     void moe_layer(int lid, int T);
+    void moe_layer_simple(int lid, int T);
     void dense_ffn(int lid, int T);
 
     float* cur;  // state buffer currently holding the residual streams

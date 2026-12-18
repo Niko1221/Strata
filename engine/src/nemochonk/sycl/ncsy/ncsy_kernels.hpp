@@ -148,7 +148,9 @@ inline void gemv_code(sycl::queue& q, const uint8_t* W, int N, int K, const floa
     }
 }
 
+inline bool gemv1(sycl::queue& q, int code, const uint8_t* W, int N, int K, const float* x, float* y, const uint8_t* e8p);
 inline void gemv(sycl::queue& q, int code, const uint8_t* W, int N, int K, const float* X, float* Y, int M, const uint8_t* e8p) {
+    if (M == 1 && (code != C_S8K || N <= 1024) && gemv1(q, code, W, N, K, X, Y, e8p)) return;
     switch (code) {
         case C_S2K: gemv_code<C_S2K>(q, W, N, K, X, Y, M, e8p); break;
         case C_S3K: gemv_code<C_S3K>(q, W, N, K, X, Y, M, e8p); break;
@@ -165,6 +167,127 @@ inline void gemv(sycl::queue& q, int code, const uint8_t* W, int N, int K, const
 }
 
 // ---------------------------------------------------------------------------------------------
+// grouped small-M gemm for the routed experts of a prefill chunk: one launch covers every (expert, 8-row tile, output row)
+//   tile: weights of one expert matrix, rows [row0, row0+nrows) of the expert-sorted activation buffer X[., K]
+//   Y row = ymap ? ymap[row] : row ; Y[(row)*N + n] = W[n] . X[row]
+// ---------------------------------------------------------------------------------------------
+struct Tile {
+    const uint8_t* W;
+    int32_t code;
+    int32_t row0;
+    int32_t nrows;
+    int32_t pad;
+};
+
+template <int CODE, int MB>
+inline void tile_body(const uint8_t* W, int N, int K, int n, const float* const* xp, float* acc, int l, const uint8_t* e8p) {
+    if constexpr (CODE >= 2 && CODE <= 8) {
+        constexpr int BS = (CODE == 2) ? 70 : (CODE == 3) ? 102 : (CODE == 4) ? 134 : (CODE == 5) ? 166 : (CODE == 6) ? 198 : (CODE == 7) ? 70 : 262;
+        const int nsb = K >> 8;
+        const uint8_t* rp = W + static_cast<size_t>(n) * nsb * BS;
+        for (int i = 0; i < nsb; ++i) {
+            const uint8_t* bp = rp + static_cast<size_t>(i) * BS;
+            const float D = rd_half(bp);
+            const uint8_t* pl = bp + 6;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const int t = l + 16 * j;
+                const float eff = D * (static_cast<float>(bp[2 + (j >> 2)]) * (1.0f / 255.0f));
+                const float w = sb_weight<CODE>(pl, t, eff, e8p);
+#pragma unroll
+                for (int m = 0; m < MB; ++m) acc[m] += w * xp[m][(i << 8) + t];
+            }
+        }
+    } else {  // MXFP4
+        const uint8_t* wr = W + static_cast<size_t>(n) * (K >> 1);
+        const uint8_t* sr = W + static_cast<size_t>(N) * (K >> 1) + static_cast<size_t>(n) * (K >> 5);
+        for (int k0 = 0; k0 < K; k0 += 32) {
+            const int k = k0 + l * 2;
+            const int byte = wr[k >> 1];
+            const float sc = ue8m0(sr[k0 >> 5]);
+            const float w0 = mx_lut(byte & 15) * sc, w1 = mx_lut(byte >> 4) * sc;
+#pragma unroll
+            for (int m = 0; m < MB; ++m) acc[m] += w0 * xp[m][k] + w1 * xp[m][k + 1];
+        }
+    }
+}
+
+inline void gemm_grouped(sycl::queue& q, const Tile* tiles, int ntiles, int N, int K, const float* X, float* Y, const int32_t* ymap, const uint8_t* e8p) {
+    if (ntiles <= 0) return;
+    const size_t gsz = (static_cast<size_t>(ntiles) * N * 16 + 63) / 64 * 64;
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(gsz, 64), [=](sycl::nd_item<1> it) NCSY_SG16 {
+            auto sg = it.get_sub_group();
+            const size_t row = it.get_global_id(0) >> 4;
+            const int l = static_cast<int>(sg.get_local_linear_id());
+            if (row >= static_cast<size_t>(ntiles) * N) return;
+            const int ti = static_cast<int>(row / N), n = static_cast<int>(row % N);
+            const Tile tl = tiles[ti];
+            const float* xp[8];
+            for (int m = 0; m < 8; ++m) xp[m] = X + static_cast<size_t>(tl.row0 + (m < tl.nrows ? m : tl.nrows - 1)) * K;
+            float acc[8];
+            for (int m = 0; m < 8; ++m) acc[m] = 0.f;
+            switch (tl.code) {
+                case C_S2K: tile_body<C_S2K, 8>(tl.W, N, K, n, xp, acc, l, e8p); break;
+                case C_S3K: tile_body<C_S3K, 8>(tl.W, N, K, n, xp, acc, l, e8p); break;
+                case C_S4K: tile_body<C_S4K, 8>(tl.W, N, K, n, xp, acc, l, e8p); break;
+                case C_S5K: tile_body<C_S5K, 8>(tl.W, N, K, n, xp, acc, l, e8p); break;
+                case C_S6K: tile_body<C_S6K, 8>(tl.W, N, K, n, xp, acc, l, e8p); break;
+                case C_E8P: tile_body<C_E8P, 8>(tl.W, N, K, n, xp, acc, l, e8p); break;
+                case C_S8K: tile_body<C_S8K, 8>(tl.W, N, K, n, xp, acc, l, e8p); break;
+                default: tile_body<C_MXFP4, 8>(tl.W, N, K, n, xp, acc, l, e8p); break;
+            }
+#pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                const float s = sycl::reduce_over_group(sg, acc[m], sycl::plus<float>());
+                if (l == 0 && m < tl.nrows) {
+                    const int r = tl.row0 + m;
+                    Y[static_cast<size_t>(ymap ? ymap[r] : r) * N + n] = s;
+                }
+            }
+        });
+    });
+}
+
+// FWHT-128 of the 128-blocks of the rows of X whose flag is set (flags per row)
+inline void fwht128_flagged(sycl::queue& q, float* X, int nrows, int blocks_per_row, const uint8_t* flag) {
+    const size_t nblocks = static_cast<size_t>(nrows) * blocks_per_row;
+    const size_t gsz = (nblocks * 16 + 63) / 64 * 64;
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(gsz, 64), [=](sycl::nd_item<1> it) NCSY_SG16 {
+            auto sg = it.get_sub_group();
+            const size_t b = it.get_global_id(0) >> 4;
+            const int l = static_cast<int>(sg.get_local_linear_id());
+            if (b >= nblocks) return;
+            if (!flag[b / blocks_per_row]) return;
+            float v[8];
+            float* p = X + b * 128 + l * 8;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) v[e] = p[e];
+#pragma unroll
+            for (int s = 1; s < 8; s <<= 1) {
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    if ((e & s) == 0) { const float a = v[e], c = v[e + s]; v[e] = a + c; v[e + s] = a - c; }
+                }
+            }
+#pragma unroll
+            for (int s = 1; s < 16; s <<= 1) {
+                const bool hi = (l & s) != 0;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const float o = sycl::permute_group_by_xor(sg, v[e], static_cast<unsigned>(s));
+                    v[e] = hi ? (o - v[e]) : (v[e] + o);
+                }
+            }
+            constexpr float inv = 0.08838834764831845f;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) p[e] = v[e] * inv;
+        });
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
 // batched single-row gemv over up to 10 items with different weights / codecs (one launch for all routed experts of a decode token)
 // item i: y_i[n] = W_i[n] . x_i  (N and K are the same for all items of one call)
 // ---------------------------------------------------------------------------------------------
@@ -176,14 +299,15 @@ struct MultiItem {
     int pad;
 };
 
+// one output row of a single-row product, K split over nparts sub-groups (part = this sub-group's index)
 template <int CODE>
-inline float dot_row1(const uint8_t* W, int N, int K, int n, const float* x, int l, const uint8_t* e8p) {
+inline float dot_row1(const uint8_t* W, int N, int K, int n, const float* x, int l, const uint8_t* e8p, int part = 0, int nparts = 1) {
     float acc = 0.f;
     if constexpr (CODE >= 2 && CODE <= 8) {
         constexpr int BS = (CODE == 2) ? 70 : (CODE == 3) ? 102 : (CODE == 4) ? 134 : (CODE == 5) ? 166 : (CODE == 6) ? 198 : (CODE == 7) ? 70 : 262;
         const int nsb = K >> 8;
         const uint8_t* rp = W + static_cast<size_t>(n) * nsb * BS;
-        for (int i = 0; i < nsb; ++i) {
+        for (int i = part; i < nsb; i += nparts) {
             const uint8_t* bp = rp + static_cast<size_t>(i) * BS;
             const float D = rd_half(bp);
             const uint8_t* pl = bp + 6;
@@ -197,38 +321,85 @@ inline float dot_row1(const uint8_t* W, int N, int K, int n, const float* x, int
     } else if constexpr (CODE == C_MXFP4) {
         const uint8_t* wr = W + static_cast<size_t>(n) * (K >> 1);
         const uint8_t* sr = W + static_cast<size_t>(N) * (K >> 1) + static_cast<size_t>(n) * (K >> 5);
-        for (int k0 = 0; k0 < K; k0 += 16) {
-            const int k = k0 + l;
-            acc += mx_lut((wr[k >> 1] >> (4 * (k & 1))) & 15) * ue8m0(sr[k >> 5]) * x[k];
+        for (int k0 = part * 32; k0 < K; k0 += 32 * nparts) {  // 32-weight blocks (one scale each) per part, 2 weights per lane
+            const int k = k0 + l * 2;
+            const int byte = wr[k >> 1];
+            const float sc = ue8m0(sr[k0 >> 5]);
+            acc += (mx_lut(byte & 15) * x[k] + mx_lut(byte >> 4) * x[k + 1]) * sc;
         }
+    } else if constexpr (CODE == C_BF16) {
+        const uint16_t* wr = reinterpret_cast<const uint16_t*>(W) + static_cast<size_t>(n) * K;
+        for (int k0 = part * 16; k0 < K; k0 += 16 * nparts) acc += bf16f(wr[k0 + l]) * x[k0 + l];
+    } else {  // F32
+        const float* wr = reinterpret_cast<const float*>(W) + static_cast<size_t>(n) * K;
+        for (int k0 = part * 16; k0 < K; k0 += 16 * nparts) acc += wr[k0 + l] * x[k0 + l];
     }
     return acc;
 }
 
+constexpr int kSplit = 4;  // sub-groups per row in the single-row kernels
+
+template <int CODE>
+inline void gemv1_launch(sycl::queue& q, const uint8_t* W, int N, int K, const float* x, float* y, const uint8_t* e8p) {
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> red(sycl::range<1>(16 * 4), h);
+        h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(N) * 16 * kSplit, 16 * kSplit), [=](sycl::nd_item<1> it) NCSY_SG16 {
+            auto sg = it.get_sub_group();
+            const int n = static_cast<int>(it.get_group(0));
+            const int l = static_cast<int>(sg.get_local_linear_id());
+            const int part = static_cast<int>(it.get_local_id(0)) >> 4;
+            float acc = dot_row1<CODE>(W, N, K, n, x, l, e8p, part, kSplit);
+            acc = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+            if (l == 0) red[part] = acc;
+            sycl::group_barrier(it.get_group());
+            if (it.get_local_id(0) == 0) y[n] = red[0] + red[1] + red[2] + red[3];
+        });
+    });
+}
+
+inline bool gemv1(sycl::queue& q, int code, const uint8_t* W, int N, int K, const float* x, float* y, const uint8_t* e8p) {
+    switch (code) {
+        case C_S2K: gemv1_launch<C_S2K>(q, W, N, K, x, y, e8p); break;
+        case C_S3K: gemv1_launch<C_S3K>(q, W, N, K, x, y, e8p); break;
+        case C_S4K: gemv1_launch<C_S4K>(q, W, N, K, x, y, e8p); break;
+        case C_S5K: gemv1_launch<C_S5K>(q, W, N, K, x, y, e8p); break;
+        case C_S6K: gemv1_launch<C_S6K>(q, W, N, K, x, y, e8p); break;
+        case C_E8P: gemv1_launch<C_E8P>(q, W, N, K, x, y, e8p); break;
+        case C_S8K: gemv1_launch<C_S8K>(q, W, N, K, x, y, e8p); break;
+        case C_MXFP4: gemv1_launch<C_MXFP4>(q, W, N, K, x, y, e8p); break;
+        case C_BF16: gemv1_launch<C_BF16>(q, W, N, K, x, y, e8p); break;
+        case C_F32: gemv1_launch<C_F32>(q, W, N, K, x, y, e8p); break;
+        default: return false;
+    }
+    return true;
+}
+
 inline void gemv_multi(sycl::queue& q, const MultiItem* it_, int nitems, int N, int K, const uint8_t* e8p) {
     const size_t rows = static_cast<size_t>(nitems) * N;
-    const size_t gsz = (rows * 16 + 63) / 64 * 64;
     q.submit([&](sycl::handler& h) {
-        h.parallel_for(sycl::nd_range<1>(gsz, 64), [=](sycl::nd_item<1> it) NCSY_SG16 {
+        sycl::local_accessor<float, 1> red(sycl::range<1>(4), h);
+        h.parallel_for(sycl::nd_range<1>(rows * 16 * kSplit, 16 * kSplit), [=](sycl::nd_item<1> it) NCSY_SG16 {
             auto sg = it.get_sub_group();
-            const size_t row = it.get_global_id(0) >> 4;
+            const size_t row = it.get_group(0);
             const int l = static_cast<int>(sg.get_local_linear_id());
-            if (row >= rows) return;
+            const int part = static_cast<int>(it.get_local_id(0)) >> 4;
             const int idx = static_cast<int>(row / N), n = static_cast<int>(row % N);
             const MultiItem& m = it_[idx];
             float acc = 0.f;
             switch (m.code) {
-                case C_S2K: acc = dot_row1<C_S2K>(m.W, N, K, n, m.x, l, e8p); break;
-                case C_S3K: acc = dot_row1<C_S3K>(m.W, N, K, n, m.x, l, e8p); break;
-                case C_S4K: acc = dot_row1<C_S4K>(m.W, N, K, n, m.x, l, e8p); break;
-                case C_S5K: acc = dot_row1<C_S5K>(m.W, N, K, n, m.x, l, e8p); break;
-                case C_S6K: acc = dot_row1<C_S6K>(m.W, N, K, n, m.x, l, e8p); break;
-                case C_E8P: acc = dot_row1<C_E8P>(m.W, N, K, n, m.x, l, e8p); break;
-                case C_S8K: acc = dot_row1<C_S8K>(m.W, N, K, n, m.x, l, e8p); break;
-                default: acc = dot_row1<C_MXFP4>(m.W, N, K, n, m.x, l, e8p); break;
+                case C_S2K: acc = dot_row1<C_S2K>(m.W, N, K, n, m.x, l, e8p, part, kSplit); break;
+                case C_S3K: acc = dot_row1<C_S3K>(m.W, N, K, n, m.x, l, e8p, part, kSplit); break;
+                case C_S4K: acc = dot_row1<C_S4K>(m.W, N, K, n, m.x, l, e8p, part, kSplit); break;
+                case C_S5K: acc = dot_row1<C_S5K>(m.W, N, K, n, m.x, l, e8p, part, kSplit); break;
+                case C_S6K: acc = dot_row1<C_S6K>(m.W, N, K, n, m.x, l, e8p, part, kSplit); break;
+                case C_E8P: acc = dot_row1<C_E8P>(m.W, N, K, n, m.x, l, e8p, part, kSplit); break;
+                case C_S8K: acc = dot_row1<C_S8K>(m.W, N, K, n, m.x, l, e8p, part, kSplit); break;
+                default: acc = dot_row1<C_MXFP4>(m.W, N, K, n, m.x, l, e8p, part, kSplit); break;
             }
             acc = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
-            if (l == 0) m.y[n] = acc;
+            if (l == 0) red[part] = acc;
+            sycl::group_barrier(it.get_group());
+            if (it.get_local_id(0) == 0) m.y[n] = red[0] + red[1] + red[2] + red[3];
         });
     });
 }

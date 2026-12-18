@@ -75,6 +75,19 @@ void Engine::load(const Opts& op) {
     for (auto& e : ents) maxbody = std::max<size_t>(maxbody, e.body_bytes);
     scratch_bytes = maxbody;
     for (int i = 0; i < kScratch; ++i) scratch[i] = dalloc<uint8_t>(scratch_bytes);
+    for (int i = 0; i < kScratch; ++i) pin[i] = static_cast<uint8_t*>(sycl::malloc_host(scratch_bytes, q));
+    tiles_cap = 2 * (static_cast<size_t>(CH) * 10 / 8 + 1100);
+    tiles_d = dalloc<Tile>(tiles_cap);
+    tiles_h = static_cast<Tile*>(sycl::malloc_host(tiles_cap * sizeof(Tile), q));
+    y1 = dalloc<float>(static_cast<size_t>(CH) * 10 * 4096);
+    xall = dalloc<float>(static_cast<size_t>(CH) * 10 * 768);
+    xh = dalloc<sycl::half>(static_cast<size_t>(CH + 64) * 12288);
+    xall_h = dalloc<sycl::half>(static_cast<size_t>(CH) * 10 * 768 + 64 * 768);
+    y1_h = dalloc<sycl::half>(static_cast<size_t>(CH) * 10 * 4096 + 64 * 4096);
+    no_xmx = std::getenv("NCSY_NO_XMX") != nullptr;
+    rf1_d = dalloc<uint8_t>(static_cast<size_t>(CH) * 10);
+    rf2_d = dalloc<uint8_t>(static_cast<size_t>(CH) * 10);
+    pool = new Pool(std::max(2u, std::min(12u, std::thread::hardware_concurrency() / 2)));
     items_d = dalloc<MultiItem>(20);
     items_h = static_cast<MultiItem*>(sycl::malloc_host(20 * sizeof(MultiItem), q));
     xin10 = dalloc<float>(10 * 768);
@@ -114,6 +127,52 @@ void Engine::load(const Opts& op) {
         q.wait();
     }
     std::fprintf(stderr, "[ncsy] experts resident %d / %zu (%.2f GiB), load done %.1fs\n", n_resident, ents.size(), pool_bytes / 1073741824.0, now_s() - t0);
+    // RAM tier: the non-resident experts, hottest first, in pinned host memory (copied to VRAM straight from there on a miss)
+    exp_host.assign(ents.size(), nullptr);
+    if (!ents.empty()) {
+        double ram_budget = o.ram_gib;
+        if (ram_budget < 0) {
+#ifdef _WIN32
+            K32EmptyWorkingSet(GetCurrentProcess());  // the mapped pack pages touched so far go back to the standby list (still cached, counted as available)
+            MEMORYSTATUSEX ms;
+            ms.dwLength = sizeof(ms);
+            GlobalMemoryStatusEx(&ms);
+            ram_budget = static_cast<double>(ms.ullAvailPhys) / 1073741824.0 - 8.0;
+            std::fprintf(stderr, "[ncsy] available RAM %.2f GiB of %.2f GiB\n", ms.ullAvailPhys / 1073741824.0, ms.ullTotalPhys / 1073741824.0);
+#else
+            ram_budget = 8.0;
+#endif
+        }
+        std::fprintf(stderr, "[ncsy] RAM tier budget %.2f GiB\n", ram_budget);
+        if (ram_budget > 0.1) {
+            std::vector<int> order;
+            for (size_t i = 0; i < ents.size(); ++i) if (!exp_dev[i]) order.push_back(static_cast<int>(i));
+            const float* prior = reinterpret_cast<const float*>(mf.p + sec[2][0]);
+            std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return prior[a] > prior[b]; });
+            const size_t bud = static_cast<size_t>(ram_budget * 1073741824.0);
+            const size_t chunk_sz = 256u << 20;
+            uint8_t* cur = nullptr;
+            size_t used = 0, cap = 0;
+            std::vector<std::pair<uint8_t*, int>> todo;
+            for (int i : order) {
+                const size_t bb = ents[i].body_bytes;
+                if (ram_bytes + bb > bud) continue;
+                if (!cur || used + bb > cap) {
+                    cap = std::max(chunk_sz, bb);
+                    cur = static_cast<uint8_t*>(sycl::malloc_host(cap, q));
+                    if (!cur) break;
+                    used = 0;
+                }
+                exp_host[i] = cur + used;
+                used += bb;
+                ram_bytes += bb;
+                todo.push_back({exp_host[i], i});
+            }
+            pool->run(static_cast<int>(todo.size()), [&](int k) { std::memcpy(todo[k].first, sec4 + ents[todo[k].second].body_off, ents[todo[k].second].body_bytes); });
+            n_ram = static_cast<int>(todo.size());
+        }
+    }
+    std::fprintf(stderr, "[ncsy] RAM tier: %d experts (%.2f GiB pinned), total load %.1fs\n", n_ram, ram_bytes / 1073741824.0, now_s() - t0);
 }
 
 void Engine::alloc_state() {
@@ -184,7 +243,7 @@ static void coeffs(const Engine& E, const std::string& pf_read, const std::strin
     do {                                                                                            \
         const Tensor& _t = T(tn);                                                                   \
         if (_t.fwht) fwht128(q, X, static_cast<size_t>(M) * (_t.cols / 128));                       \
-        gemv(q, _t.code, _t.dev, _t.rows, _t.cols, X, Y, M, e8p);                                   \
+        mm(_t.code, _t.dev, _t.rows, _t.cols, X, Y, M);                                   \
     } while (0)
 
 void Engine::gdp_layer(int lid, int Tn) {
@@ -206,21 +265,21 @@ void Engine::dsa_layer(int lid, int Tn) {
     {
         const Tensor& t = T(pf + "wq.weight");
         if (t.fwht) fwht128(q, xt, static_cast<size_t>(Tn) * (t.cols / 128));
-        gemv(q, t.code, t.dev, t.rows, t.cols, xt, qd, Tn, e8p);
+        mm(t.code, t.dev, t.rows, t.cols, xt, qd, Tn);
     }
     float* Kp = kc[di] + static_cast<size_t>(past) * 256;
     float* Vp = vc[di] + static_cast<size_t>(past) * 256;
-    { const Tensor& t = T(pf + "wk.weight"); gemv(q, t.code, t.dev, t.rows, t.cols, xa, Kp, Tn, e8p); }
-    { const Tensor& t = T(pf + "wv.weight"); gemv(q, t.code, t.dev, t.rows, t.cols, xa, Vp, Tn, e8p); }
-    { const Tensor& t = T(pf + "indexer.wk.weight"); gemv(q, t.code, t.dev, t.rows, t.cols, xa, ikr, Tn, e8p); }
+    { const Tensor& t = T(pf + "wk.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, Kp, Tn); }
+    { const Tensor& t = T(pf + "wv.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, Vp, Tn); }
+    { const Tensor& t = T(pf + "indexer.wk.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, ikr, Tn); }
     layernorm_rows(q, ikr, reinterpret_cast<const float*>(T(pf + "indexer.k_norm.weight").dev), reinterpret_cast<const float*>(T(pf + "indexer.k_norm.bias").dev),
                    ikc[di] + static_cast<size_t>(past) * 128, Tn, 128, 1e-6f);
     const int kvlen = past + Tn;
     const int32_t* sel = nullptr;
     if (kvlen > 2048) {
         layernorm_rows(q, xa, reinterpret_cast<const float*>(T(pf + "indexer.q_input_norm.weight").dev), reinterpret_cast<const float*>(T(pf + "indexer.q_input_norm.bias").dev), qin, Tn, D, 1e-6f);
-        { const Tensor& t = T(pf + "indexer.wq_b.weight"); gemv(q, t.code, t.dev, t.rows, t.cols, qin, qi, Tn, e8p); }
-        { const Tensor& t = T(pf + "indexer.weights_proj.weight"); gemv(q, t.code, t.dev, t.rows, t.cols, xa, wi, Tn, e8p); }
+        { const Tensor& t = T(pf + "indexer.wq_b.weight"); mm(t.code, t.dev, t.rows, t.cols, qin, qi, Tn); }
+        { const Tensor& t = T(pf + "indexer.weights_proj.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, wi, Tn); }
         scale_inplace(q, wi, static_cast<size_t>(Tn) * 4, 0.04419417382415922f);  // 512^-0.5
         dsa_scores(q, qi, wi, ikc[di], scores, static_cast<size_t>(o.max_ctx), Tn, past);
         dsa_topk(q, scores, static_cast<size_t>(o.max_ctx), sel_d, Tn, past, 2048);
@@ -237,15 +296,15 @@ void Engine::dense_ffn(int lid, int Tn) {
     GEMV_T(pf + "w2.weight", hbuf, uf, Tn);
 }
 
-void Engine::moe_layer(int lid, int Tn) {
+void Engine::moe_layer_simple(int lid, int Tn) {
     // xa = routed-expert input (shortcut reader on the pre-mixer state), xb = shared-expert input
     const std::string pf = "layers." + std::to_string(lid) + ".";
     int slot = 0;
     for (size_t i = 0; i < moe_lids.size(); ++i) if (moe_lids[i] == lid) slot = static_cast<int>(i);
     double t0 = now_s();
-    { const Tensor& t = T(pf + "gate.weight"); gemv(q, t.code, t.dev, t.rows, t.cols, xa, glog, Tn, e8p); }
+    { const Tensor& t = T(pf + "gate.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, glog, Tn); }
     moe_route(q, glog, reinterpret_cast<const float*>(T(pf + "router_biases").dev), idx_d, wts, Tn, 3.16f);
-    { const Tensor& t = T(pf + "routed_expert_down_proj.weight"); gemv(q, t.code, t.dev, t.rows, t.cols, xa, zin, Tn, e8p); }
+    { const Tensor& t = T(pf + "routed_expert_down_proj.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, zin, Tn); }
     std::vector<int32_t> idx(static_cast<size_t>(Tn) * 10);
     q.memcpy(idx.data(), idx_d, idx.size() * 4).wait();
     tick("moe_route", t0);
@@ -293,10 +352,10 @@ void Engine::moe_layer(int lid, int Tn) {
         const uint8_t* slab = expert_slab(slot, e, en, exp_dev[slot * 512 + e] ? -1 : (miss_slot++ % kScratch));
         gather_rows(q, zin, rows_d + off[e], xin, R, 768);
         if ((en->flags & 1) && en->w1_code != C_MXFP4) fwht128(q, xin, static_cast<size_t>(R) * 6);
-        gemv(q, en->w1_code, slab, 4096, 768, xin, hbuf, R, e8p);
+        mm(en->w1_code, slab, 4096, 768, xin, hbuf, R);
         relu2(q, hbuf, static_cast<size_t>(R) * 4096);
         if ((en->flags & 2) && en->w2_code != C_MXFP4) fwht128(q, hbuf, static_cast<size_t>(R) * 32);
-        gemv(q, en->w2_code, slab + en->w2_off, 768, 4096, hbuf, obuf, R, e8p);
+        mm(en->w2_code, slab + en->w2_off, 768, 4096, hbuf, obuf, R);
         scatter_rows(q, obuf, pos_d + off[e], eo, R, 768);
     }
     q.wait();
@@ -305,7 +364,7 @@ void Engine::moe_layer(int lid, int Tn) {
     t0 = now_s();
     moe_combine(q, eo, wts, zr, Tn);
     rms_rows(q, zr, has(pf + "routed_expert_norm.weight") ? reinterpret_cast<const float*>(T(pf + "routed_expert_norm.weight").dev) : nullptr, zn, Tn, 768, 1e-5f);
-    { const Tensor& t = T(pf + "routed_expert_up_proj.weight"); gemv(q, t.code, t.dev, t.rows, t.cols, zn, ur, Tn, e8p); }
+    { const Tensor& t = T(pf + "routed_expert_up_proj.weight"); mm(t.code, t.dev, t.rows, t.cols, zn, ur, Tn); }
     GEMV_T(pf + "shared_experts.w1.weight", xb, hbuf, Tn);
     relu2(q, hbuf, static_cast<size_t>(Tn) * T(pf + "shared_experts.w1.weight").rows);
     GEMV_T(pf + "shared_experts.w2.weight", hbuf, us, Tn);
@@ -389,7 +448,7 @@ void Engine::prefill_chunk(const int32_t* ids, int n, bool want_logits, int nlog
             const int nr = std::min(32, n - r0);
             wide_read_rms(q, cur + static_cast<size_t>(r0) * 3 * D, a[0], a[1], a[2], reinterpret_cast<const float*>(T("norm.weight").dev), hfin, nr, D, 1e-5f);
             if (to.fwht) fwht128(q, hfin, static_cast<size_t>(nr) * (D / 128));
-            gemv(q, to.code, to.dev, to.rows, to.cols, hfin, logits, nr, e8p);
+            mm(to.code, to.dev, to.rows, to.cols, hfin, logits, nr);
             q.memcpy(host.data(), logits, static_cast<size_t>(nr) * V * 4).wait();
             all_cb(host.data(), past - n + r0, nr);
         }
@@ -403,7 +462,7 @@ void Engine::prefill_chunk(const int32_t* ids, int n, bool want_logits, int nlog
         wide_read_rms(q, cur + static_cast<size_t>(r0) * 3 * D, a[0], a[1], a[2], reinterpret_cast<const float*>(T("norm.weight").dev), hfin, nlog, D, 1e-5f);
         const Tensor& to = T("output.weight");
         if (to.fwht) fwht128(q, hfin, static_cast<size_t>(nlog) * (D / 128));
-        gemv(q, to.code, to.dev, to.rows, to.cols, hfin, logits, nlog, e8p);
+        mm(to.code, to.dev, to.rows, to.cols, hfin, logits, nlog);
         tick("lm_head", t0);
     }
 }

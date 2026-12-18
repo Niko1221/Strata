@@ -10,7 +10,7 @@ set(NCSY_TARGETS "intel_gpu_bmg_g31" CACHE STRING "SYCL AOT device targets")
 set(NCSY_EXTRA_FLAGS "" CACHE STRING "extra compile+link flags")
 option(NCSY_WITH_PACK_KERNELS "also build the pack's own SYCL kernels into the binary" ON)
 get_filename_component(_ncroot "${CMAKE_CURRENT_SOURCE_DIR}/../../../.." ABSOLUTE)  # engine/
-set(_srcs ncsy_main.cpp ncsy_engine.cpp)
+set(_srcs ncsy_main.cpp ncsy_engine.cpp ncsy_moe.cpp)
 if(NCSY_WITH_PACK_KERNELS)
   foreach(k core k_gdp k_dsa k_moe_xmx k_spec)
     list(APPEND _srcs ${CMAKE_CURRENT_SOURCE_DIR}/../nemochonk_sy_${k}.cpp)
