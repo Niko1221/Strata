@@ -36,6 +36,18 @@ Intel Arc on Linux, so do not assume every machine without an NVIDIA or AMD disc
 has no graphics card Strata can use (only an Intel UHD or Iris chip, a virtual machine, or Windows on ARM), Strata says so
 and there is nothing to install. Verify `strata launch --status` and `/health` before calling the installation successful.
 
+**The engine download times out at `github.com`.**
+From a browser or another computer that can reach the [release page](https://github.com/Niko1221/Strata/releases/latest),
+download the engine archive for your operating system, GPU and model. Copy the file to the affected computer without
+extracting it. On the app's first-run engine screen, select **Choose a downloaded file** or **I already have the file**.
+If you already have the `strata` command, you can install the archive from a terminal instead:
+
+```sh
+strata components install-file "path/to/engine-archive.tar.gz"
+```
+
+Strata verifies the signed package locally. This installs only the engine, so you can keep your downloaded model files.
+
 **"This model needs a newer engine." (the app), or a button called Update engine.**
 Some models need an engine newer than the one installed: Gyro needs 0.1.45.1 or newer, NVFP4 needs 0.1.44, and NVFP4
 (NVIDIA, trained for FP4) needs 0.1.45. Minimum versions vary by model and backend, so check the model guide and the
