@@ -419,12 +419,21 @@ bool GpuModel::build_packed_s8(uint64_t keep_free, std::string& err) {
     size_t freeb = 0, totalb = 0;
     freeb = static_cast<size_t>(q4_free_device_bytes(device_, nullptr)); (void)totalb;
     const uint64_t r97_extra = r97_on ? (1536ull << 20) : 0ull;
-    if (need + keep_free + r97_extra > freeb) return true;   // not enough room: keep VRAM for 100% resident experts + 128K KV
+    const char* pp = std::getenv("STRATA_Q4_PACK_PARTIAL");
+    const bool partial = pp && pp[0] == 1;
+    if (!partial && need + keep_free + r97_extra > freeb) return true;   // not enough room: keep VRAM for 100% resident experts + 128K KV
+    uint64_t used = 0;
+    size_t packed_mats = 0;
     for (DevMat* m : mats) {
         const size_t qb = static_cast<size_t>(m->rows) * m->cols, eb = static_cast<size_t>(m->rows) * (m->cols / 64) * 4;
+        const uint64_t bytes = static_cast<uint64_t>(qb) + eb;
+        if (partial && used + bytes + keep_free + r97_extra > freeb) continue;   // pack what fits in list order; the rest keep the file-form GEMV
         void* buf = nullptr;
         cudaError_t e = cudaMalloc(&buf, qb + eb);
-        if (e != cudaSuccess) { err = cuda_err(e, "cudaMalloc (packed S8_K)"); return false; }
+        if (e != cudaSuccess) {
+            if (partial) break;   // fragmented: what is packed so far still helps
+            err = cuda_err(e, "cudaMalloc (packed S8_K)"); return false;
+        }
         packed_bufs_.push_back(buf);
         int8_t* q = static_cast<int8_t*>(buf);
         float* ep = reinterpret_cast<float*>(static_cast<uint8_t*>(buf) + qb);
@@ -432,7 +441,11 @@ bool GpuModel::build_packed_s8(uint64_t keep_free, std::string& err) {
         m->qp = q;
         m->ep = ep;
         packed_bytes += qb + eb;
+        used += bytes;
+        ++packed_mats;
     }
+    if (partial) std::fprintf(stderr, "pack-partial: %zu/%zu S8_K mats packed (%.2f GiB of %.2f wanted; free %.2f GiB, keep %.2f GiB)\n",
+                              packed_mats, mats.size(), packed_bytes / 1073741824.0, need / 1073741824.0, freeb / 1073741824.0, keep_free / 1073741824.0);
     cudaDeviceSynchronize();
     return true;
 }

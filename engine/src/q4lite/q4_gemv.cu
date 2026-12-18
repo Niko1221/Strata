@@ -10,6 +10,7 @@
 #include <cuda_fp16.h>
 
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 
 namespace strata::q4lite::gpu {
@@ -473,6 +474,8 @@ void launch_swiglu2(const int8_t* qg, const float* epg, const int8_t* qu, const 
 }  // namespace
 
 void gemv_s8f(const uint8_t* W, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
+    static const bool glog = [] { const char* e = std::getenv("STRATA_Q4_GEMV_LOG"); return e && e[0] == '1'; }();
+    if (glog) std::fprintf(stderr, "GEMVF rows=%d K=%d N=%d\n", rows, K, N);
     switch (N) {
         case 1: launch_f<1>(W, rows, K, x, out, out_stride, N, s); break;
         case 2: launch_f<2>(W, rows, K, x, out, out_stride, N, s); break;
@@ -495,6 +498,8 @@ void gemv_s8f(const uint8_t* W, int rows, int K, const float* x, int N, float* o
 }
 
 void gemv_s8_split(const int8_t* q, const float* ep, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
+    static const bool glog2 = [] { const char* e = std::getenv("STRATA_Q4_GEMV_LOG"); return e && e[0] == '1'; }();
+    if (glog2) std::fprintf(stderr, "GEMVS rows=%d K=%d N=%d\n", rows, K, N);
     for (int t0 = 0; t0 < N; t0 += 16) {
         const int nb = N - t0 < 16 ? N - t0 : 16;
         const float* xb = x + static_cast<size_t>(t0) * K;
@@ -521,6 +526,8 @@ void gemv_s8_split(const int8_t* q, const float* ep, int rows, int K, const floa
 }
 
 void gemv2_swiglu_s8_split(const int8_t* qg, const float* epg, const int8_t* qu, const float* epu, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
+    static const bool glog3 = [] { const char* e = std::getenv("STRATA_Q4_GEMV_LOG"); return e && e[0] == '1'; }();
+    if (glog3) std::fprintf(stderr, "GEMV2 rows=%d K=%d N=%d\n", rows, K, N);
     for (int t0 = 0; t0 < N; t0 += 16) {
         const int nb = N - t0 < 16 ? N - t0 : 16;
         const float* xb = x + static_cast<size_t>(t0) * K;
