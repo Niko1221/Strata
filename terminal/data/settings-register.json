@@ -57014,6 +57014,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PF_GDN_INLINE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/program/runtime_config.hpp",
+     "line": 112,
+     "backend": "cuda-hip",
+     "fn": "flag"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "program",
+   "note": "Prepare Q and K inside the GDN recurrence on supported CUDA devices. Set to 1 to request it. The default is off.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PF_GEMM",
    "backends": [
     "cuda-hip",
@@ -57318,6 +57346,34 @@
    "status": "opt-in",
    "owner": "sycl/prefill",
    "note": "[reviewed] Int8 prompt path on B70, +20% at 1K prompt, identical output. [phaseA-tests/notes-151-b70.md:15]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PF_INT8_STAGED",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/program/runtime_config.hpp",
+     "line": 112,
+     "backend": "cuda-hip",
+     "fn": "flag"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "program",
+   "note": "Stage INT8 prompt attention in shared memory on supported CUDA devices. Set to 1 to request it. The default is off.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -58568,6 +58624,34 @@
    "status": "opt-in",
    "owner": "prefill",
    "note": "Zero-VRAM scaled FP16 hyper-connection residual (R16 = fp16(R * 0.25)) during CUDA prefill, halving residual DRAM traffic.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PF_ROUTED_QUEUE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/program/runtime_config.hpp",
+     "line": 112,
+     "backend": "cuda-hip",
+     "fn": "flag"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "program",
+   "note": "Queue independent routed expert tiles during prefill on supported CUDA devices. Set to 1 to request it. The default is off.",
    "retire_after": "",
    "retired_in": ""
   },

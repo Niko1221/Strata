@@ -293,6 +293,18 @@ int main() {
     CHECK(paired_shape(2048, 32, 8192, 4096, 0) && !paired_shape(2048, 16, 8192, 4096, 0));
     CHECK(qualify_paired(true, 32, 120, 170, 13000, 1, 65536));
     CHECK(!qualify_paired(true, 16, 120, 170, 13000, 1, 65536));
+    const auto fast = qualify_schedule({false, false, true, true, true}, {120, 170, 13000, true, false, false, 101376});
+    CHECK(fast.routed_queue && fast.gdn_inline && fast.int8_staged && fast.any());
+    CHECK(!qualify_schedule(fast, {120, 170, 13000, false, false, false, 101376}).any());
+    CHECK(!qualify_schedule(fast, {120, 170, 13000, true, true, false, 101376}).any());
+    CHECK(!qualify_schedule(fast, {90, 170, 13000, true, false, false, 101376}).any());
+    const auto alias = qualify_schedule({false, true, true, true, true}, {120, 170, 13000, true, false, true, 101376});
+    CHECK(alias.gdn_inline && !alias.gdn_inline_double_stage);
+    {
+        ScheduleScope outer(fast);
+        { ScheduleScope inner({}); CHECK(!active_schedule.any()); }
+        CHECK(active_schedule.int8_staged);
+    }
     const auto sched = qualify_schedule({true, true}, {120, 170, 13000, true, false, false, 101376});
     CHECK(sched.routed_whole_stage && sched.gdn_inline_double_stage && sched.any());
     CHECK(!active_schedule.any());

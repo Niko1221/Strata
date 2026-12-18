@@ -108,7 +108,8 @@ public:
         p.selector.sm75_perf=flag("STRATA_SM75_PERF",true);
         p.selector.e12=kernels::e12_decode::parse_e12_mode_env(lookup("STRATA_E12_DECODE")) !=
                        kernels::e12_decode::kE12ModeOff;
-        p.schedule={flag("STRATA_PF_ROUTED_WHOLE_STAGE"),flag("STRATA_PF_GDN_DOUBLE_STAGE")};
+        p.schedule = {flag("STRATA_PF_ROUTED_WHOLE_STAGE"), flag("STRATA_PF_GDN_DOUBLE_STAGE"),
+                      flag("STRATA_PF_ROUTED_QUEUE"), flag("STRATA_PF_GDN_INLINE"), flag("STRATA_PF_INT8_STAGED")};
         p.prefill.legacy_selector=lookup("STRATA_SELECT_OLD")!=nullptr;
         p.prefill.routed=prefill::routed_stream::enabled_from(lookup("STRATA_PREFILL_ROUTED_STREAM"));
         p.prefill.depth=number("STRATA_PREFILL_ROUTED_STREAM_DEPTH").value_or(16);

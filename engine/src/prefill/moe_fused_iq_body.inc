@@ -54,8 +54,8 @@
     const int b_off = (nb0 + 8 * (lm >> 1) + l8) * AB + 16 * (lm & 1);
     // this thread's decode unit (the first 2 WR threads): local weight row ur, sub-block uj of each stage
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
-    constexpr bool halves = SWT && WT == T_Q6_K && !GU;
-    constexpr bool rotate = SWT && (WT == T_Q4_K || WT == T_Q5_K);
+    constexpr bool halves = scheduled && SWT && WT == T_Q6_K && !GU;
+    constexpr bool rotate = scheduled && SWT && (WT == T_Q4_K || WT == T_Q5_K);
 #else
     constexpr bool halves = false, rotate = false;
 #endif
@@ -67,22 +67,15 @@
     // Put extra activation and raw window copies on warps without a decode unit.
     const int copy_tid = rotate ? (tid ^ (NT / 2)) : tid;
     const int t0 = tb.ts[b.e0], nwork = (tb.ts[b.e1] - t0) * NFB;
-#if defined(__HIPCC__)
-    constexpr bool queued = false;
-#else
-    constexpr bool queued = !F16 && !DM16 && WW == 2 && NT == THREADS &&
-        (GU ? (WT == T_Q4_K || WT == T_Q5_K) : (WT == T_Q5_K || WT == T_Q6_K));
-#endif
-    __shared__ int granted;
-    for (int ticket = blockIdx.x; ; ticket += gridDim.x) {
-        int w = ticket;
-        if constexpr (queued) {
+    for (int w = blockIdx.x; scheduled || w < nwork; w += gridDim.x) {
+        if constexpr (scheduled) {
+            __shared__ int granted;
             __syncthreads();
             if (tid == 0) granted = atomicAdd(tb.fill, 1);
             __syncthreads();
             w = granted;
+            if (w >= nwork) break;
         }
-        if (w >= nwork) break;
         const int2 tl = tb.tiles[t0 + w / NFB];
         const int fb = w % NFB, e = tl.x, row0 = tl.y;
         if ((row0 - tb.off[e]) % TR != 0) continue;              // a 64-row tile inside an earlier item's TR rows
@@ -332,7 +325,7 @@
                 ws[buf * WS_FLOATS + ur * 4 + part] = half_at(raw[8]) * (float)(int8_t)(raw[8] >> 16);
                 return;
             }
-            if constexpr (KLEAN && !F16 && (WT == T_Q4_K || WT == T_Q5_K)) {
+            if constexpr (scheduled && KLEAN && !F16 && (WT == T_Q4_K || WT == T_Q5_K)) {
                 // Each lane owns 16 adjacent bytes. Write both nibbles locally.
                 // The two lanes still publish the original pair of scale/minimum records.
                 const uint32_t h = raw[5], ib = h >> 24;

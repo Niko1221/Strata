@@ -15,6 +15,27 @@ int main() {
     auto policy=cfg.resolve(32,facts,{16},64,1536);
     using Quality=execution::Quality;
     assert(policy && policy->dense_off && policy->memory.queue_start && policy->prefill.depth==16);
+    assert(!policy->schedule.any());
+    {
+        const char* names[] = {"STRATA_PF_ROUTED_QUEUE", "STRATA_PF_GDN_INLINE", "STRATA_PF_INT8_STAGED"};
+        for (int i = 0; i < 3; ++i) {
+            for (const char* value : {"0", "1", "invalid"}) {
+                std::string option = std::string(names[i]) + "=" + value;
+                char* args[] = {dense, option.data(), nullptr};
+                const auto r = C(args).resolve(32, facts, {16}, 64);
+                if (std::strcmp(value, "invalid") == 0) {
+                    assert(!r);
+                    continue;
+                }
+                const bool on = *value == '1';
+                assert(r && r->schedule.any() == on);
+                assert(r->schedule.routed_queue == (i == 0 && on));
+                assert(r->schedule.gdn_inline == (i == 1 && on));
+                assert(r->schedule.int8_staged == (i == 2 && on));
+                assert(!r->schedule.routed_whole_stage && !r->schedule.gdn_inline_double_stage);
+            }
+        }
+    }
     assert(C(nullptr).resolve(16,facts,{16},64) && !C(nullptr).resolve(32,facts,{16},64));
     assert(C(nullptr).resolve(64,facts,{64},64) && C(nullptr).resolve(128,facts,{128},64));
     char bad[]="STRATA_DENSE_I8_TC=1";good[0]=bad;

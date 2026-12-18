@@ -9,6 +9,8 @@
 #include "strata/core/halo_env.hpp"
 #include "strata/core/gfx12_platform_defaults.hpp"
 #include "strata/core/q4_arch_switch.hpp"
+#include "strata/core/q4_opt.hpp"
+#include "../../backends/cuda/schedule_scope.hpp"
 #include "strata/core/r9700_q4_pf.hpp"
 #ifdef STRATA_RTX30_CUDA
 #include "strata/core/rtx30_q4.hpp"
@@ -6697,8 +6699,9 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
 #endif
             strata::dispatch::Stats::get().note("kv_prompt_int8_imma");
 #if !defined(__HIPCC__) && defined(STRATA_Q4_OPT)
-            if (p2_mode==0 && s.page_size==4 && s.n_head_kv==2 && cap>0 && cap<=2051 &&
-                n_q>=128 && n_q<=65535 && pa_device_cc_v3()==120) {
+            if (cuda_provider::active_schedule.int8_staged && strata::core::q4_opt_enabled() &&
+                p2_mode == 0 && s.page_size == 4 && s.n_head_kv == 2 && cap > 0 && cap <= 2051 &&
+                n_q >= 128 && n_q <= 65535 && pa_device_cc_v3() == 120) {
                 static thread_local int configured=-1;
                 int dev=-1;
                 if (cudaGetDevice(&dev)==cudaSuccess && dev!=configured) {

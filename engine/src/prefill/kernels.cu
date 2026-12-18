@@ -6190,6 +6190,8 @@ bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* co
 #if defined(__HIPCC__)
     return gdn_fused_impl(history, qkv, conv_w, hbuf, state, gate, beta, z, gamma, eps, l2eps, y, y16, T, stream, ld16, out_bf16, qkv_ld, z_ld, qkv_bf16, z_bf16);
 #else
+    const auto& schedule = cuda_provider::active_schedule;
+    if ((!schedule.gdn_inline && !schedule.gdn_inline_double_stage) || !y16) return false;
     static const bool eligible=[]{
         const auto* tc=std::getenv("STRATA_GDN_TC");
         const auto* mode=std::getenv("STRATA_GDN_CONVL2");
@@ -6205,9 +6207,15 @@ bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* co
             cudaDeviceGetAttribute(&major,cudaDevAttrComputeCapabilityMajor,dev)!=cudaSuccess ||
             cudaDeviceGetAttribute(&minor,cudaDevAttrComputeCapabilityMinor,dev)!=cudaSuccess ||
             major!=12 || minor!=0) return false;
-        if (cuda_provider::active_schedule.gdn_inline_double_stage && C==8192 && HV==32 && S==128 &&
+        if (schedule.gdn_inline_double_stage && C==8192 && HV==32 && S==128 &&
             qkv!=y && ((uintptr_t)y & 7u)==0) {
             static thread_local const bool enabled=[] {
+                cudaFuncAttributes attributes{};
+                if (cudaFuncGetAttributes(&attributes, gdn_scan_double<4,3>) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    return false;
+                }
+                if (attributes.binaryVersion < 80 || attributes.ptxVersion < 80) return false;
                 auto e=cudaFuncSetAttribute(gdn_scan_double<4,3>,cudaFuncAttributeMaxDynamicSharedMemorySize,100464);
                 if(e!=cudaSuccess)cudaGetLastError();
                 return e==cudaSuccess;
@@ -6230,7 +6238,12 @@ bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* co
                 return true;
             }
         }
+        // Inline preparation copies the values first. With aliased storage,
+        // the scan can overwrite only QKV rows consumed by earlier blocks.
+        if (!schedule.gdn_inline || C != 2 * HV * S || GSB < 8) return false;
         if (gdn_rec_tc(state,hbuf,gate,beta,y,T,cs,true,3,nullptr,4,history,qkv,conv_w,hbuf)!=cudaSuccess) return false;
+        check("inline GDN");
+        strata::dispatch::Stats::get().note("gdn_inline");
         strata::dispatch::Stats::get().note("gdn_qk_prep");
         gdn_out_norm_kernel<<<dim3((unsigned)T,HV),S,0,cs>>>(z,gamma,eps,y,y16,ld16>0?ld16:HV*S);
         check("GDN with inline QK convolution");
