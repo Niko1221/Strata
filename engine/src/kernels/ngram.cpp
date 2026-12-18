@@ -17,6 +17,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <memory>
 #if !defined(_WIN32)
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -280,6 +281,7 @@ static_assert(PLE_ROW_BYTES_MAX >= PLE_ROW_BYTES && PLE_ROW_BYTES_MAX >= PLE_ROW
 
 struct PleTable::Impl {
     GgufFile* file = nullptr;
+    uint8_t* anon = nullptr;
     const uint8_t* data = nullptr;
     uint64_t n_rows = 0;
     const PleFormatInfo* fmt = &ple_format_info(PleFormat::IQ4_NL);   // the table's format (#296: Q5_0 is one of them)
@@ -472,6 +474,39 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         impl_->reader.set_keepalive(io.keepalive_ms, io.keepalive_window_s);
         impl_->n_rows = n_rows;
     }
+    if (io.mode == PleIo::Anon) {
+        const uint64_t offset = impl_->file->data_start() + t->offset;
+        delete impl_->file;
+        impl_->file = nullptr;
+        impl_->data = nullptr;
+
+        auto fail = [&](const char* why) {
+            err = std::string("PLE table: ") + why + ": " + gguf_path;
+            close();
+            return false;
+        };
+        std::unique_ptr<std::FILE, decltype(&std::fclose)> f(std::fopen(gguf_path.c_str(), "rb"), &std::fclose);
+        if (!f) return fail("cannot open file");
+#if defined(_WIN32)
+        if (_fseeki64(f.get(), offset, SEEK_SET) != 0) return fail("cannot seek to table");
+        void* p = VirtualAlloc(nullptr, need, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!p) return fail("anonymous allocation failed");
+#else
+        if (fseeko(f.get(), offset, SEEK_SET) != 0) return fail("cannot seek to table");
+        void* p = mmap(nullptr, need, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) return fail("anonymous allocation failed");
+#endif
+        impl_->anon = static_cast<uint8_t*>(p);
+        constexpr size_t chunk = 4u << 20;
+        for (uint64_t done = 0; done < need;) {
+            const size_t n = std::min<uint64_t>(chunk, need - done);
+            if (std::fread(impl_->anon + done, 1, n, f.get()) != n) return fail("incomplete table read");
+            done += n;
+            strata::core::progress_beat();
+        }
+        impl_->data = impl_->anon;
+        impl_->faulted = true;
+    }
     if (io.mode == PleIo::Mmap && io.lock && impl_->data != nullptr) {
 #if defined(_WIN32)
         // Windows has no mlock: the platform helper raises the process's minimum working set and
@@ -608,6 +643,14 @@ void PleTable::close() {
     delete impl_->file;
     impl_->file = nullptr;
     impl_->data = nullptr;
+    if (impl_->anon) {
+#if defined(_WIN32)
+        VirtualFree(impl_->anon, 0, MEM_RELEASE);
+#else
+        munmap(impl_->anon, table_bytes());
+#endif
+        impl_->anon = nullptr;
+    }
     impl_->n_rows = 0;
     impl_->rb = PLE_ROW_BYTES;
     impl_->fmt = &ple_format_info(PleFormat::IQ4_NL);
