@@ -50,15 +50,37 @@ class MonitoredGpu(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             amd_tree(d)
             with mock.patch.object(telemetry, "SYSFS", d):
-                index = server.monitored_gpu([], {"HIP_VISIBLE_DEVICES": "1"}, "hip")
-                reader = telemetry.gpu_reader(index, amd=True)
+                cfg = {"env": {"STRATA_ENGINE_BACKEND": "hip-rdna2", "HIP_VISIBLE_DEVICES": "1"}}
+                env = server.child_env(cfg)
+                backend = server.monitor_backend(cfg, env)
+                index = server.monitored_gpu([], env, backend)
+                self.assertEqual(server.visible_device_order(env, backend), [1])
+                reader = telemetry.gpu_reader(index, amd=backend == "hip")
                 self.assertIn("R9700", reader.name())
                 self.assertEqual(reader.read()["util"], 97)
                 self.assertIn("MI50", telemetry.gpu_reader(0, amd=True).name(), "card 0 is the idle one the Monitor used to read")
 
-    def test_the_server_sets_its_card_through_monitored_gpu(self):
-        src = Path(server.__file__).read_text(encoding="utf-8")
-        self.assertIn('svc.gpu_index = monitored_gpu(gpu_list(cfg), env if a.engine == "strata" else None, cfg.get("backend"))', src)
+    def test_monitor_backend_keeps_explicit_config_and_ignores_unknown_hints(self):
+        for hint in ("hip", "amd", "hip-rdna2"):
+            with self.subTest(hint=hint):
+                self.assertEqual(server.monitor_backend({}, {"STRATA_ENGINE_BACKEND": hint}), "hip")
+                self.assertEqual(server.monitor_backend({"backend": "cuda"}, {"STRATA_ENGINE_BACKEND": hint}), "cuda")
+        with mock.patch.object(server.engine_component, "saved_backend", return_value=None):
+            self.assertIsNone(server.monitor_backend({}, {"STRATA_ENGINE_BACKEND": "unknown"}))
+            self.assertIsNone(server.monitor_backend({}, {}))
+        self.assertIsNone(server.monitor_backend({}, None))
+
+    def test_the_saved_engine_family_names_the_card_when_the_config_does_not(self):
+        """#9990: an RTX 5080 beside an RX 6900 XT, the engine started on the AMD card by the saved `--backend` choice: the Monitor,
+        /v1/status and the bench report named the NVIDIA card."""
+        with mock.patch.object(server.engine_component, "saved_backend", return_value="hip") as saved:
+            self.assertEqual(server.monitor_backend({}, {"PATH": "/usr/bin"}), "hip")
+            self.assertEqual(server.monitor_backend({"backend": "cuda"}, {"PATH": "/usr/bin"}), "cuda")                        # the config's own word wins
+            self.assertEqual(server.monitor_backend({}, {"STRATA_ENGINE_BACKEND": "cuda"}), "cuda")            # then the engine's env hint
+            self.assertIsNone(server.monitor_backend({}, None))                                                 # no engine of ours: nothing is guessed
+        self.assertEqual(saved.call_count, 1)
+        with mock.patch.object(server.engine_component, "saved_backend", return_value="martian"):
+            self.assertIsNone(server.monitor_backend({}, {"PATH": "/usr/bin"}))
 
 
 if __name__ == "__main__":

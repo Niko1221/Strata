@@ -34,9 +34,10 @@ def _plan(**kw) -> dict:
 
 class SetupFirstLoadAndStartAgree(unittest.TestCase):
     def test_on_a_12_gb_and_a_24_gb_cuda_card(self):
+        """(sm_89: on an sm_86 card with known memory outside the 12 GB class, Auto is the MTP for IQ3_S since 0.2.32, drafting.AUTO_MTP_FASTER; test_drafting_auto_mtp_sm86.py)"""
         for vram_mib, expected in ((12288, "mtp"), (24576, "dflash2")):
             with self.subTest(vram_mib=vram_mib), tempfile.TemporaryDirectory() as tmp, \
-                    mock.patch.object(drafting_cmd, "_hardware", return_value=("cuda", ["sm_86"])), \
+                    mock.patch.object(drafting_cmd, "_hardware", return_value=("cuda", ["sm_89"])), \
                     mock.patch.object(drafting, "card_vram_mib", return_value=float(vram_mib)), \
                     mock.patch.object(drafting_cmd, "_split_expected", return_value=False), \
                     mock.patch.object(drafting_cmd, "_installed_dflash2_configs", return_value=[]):
@@ -53,7 +54,7 @@ class SetupFirstLoadAndStartAgree(unittest.TestCase):
                 path.write_text(json.dumps(cfg), encoding="utf-8")
                 self.assertEqual(_plan(config=str(path))["choice"], expected)
                 # 3. the start (serve/server.py runs drafting.apply on the same config): the same choice
-                self.assertEqual(drafting.choice_of("auto", model_name=cfg["model_name"], backend="cuda", archs=["sm_86"], args=cfg["args"], vram_mib=float(vram_mib)), expected)
+                self.assertEqual(drafting.choice_of("auto", model_name=cfg["model_name"], backend="cuda", archs=["sm_89"], args=cfg["args"], vram_mib=float(vram_mib)), expected)
 
 
 if __name__ == "__main__":

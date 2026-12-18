@@ -37,10 +37,13 @@ void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv
                        int qk_heads, float eps, int n_tok, void* stream, int t_begin = 0, bool commit = false);
 
 /// Independent slot histories and their contiguous rows in one convolution launch.
+/// Max distinct slot groups in a single GDN conv/step launch (<= 64 keeps pass-by-value structs <= 2048 B even at W=128).
+inline constexpr int kGdnGroupsMax = kVerifyMaxT <= 64 ? kVerifyMaxT : 64;
+
 struct GdnConvGroups {
-    float* conv[kVerifyMaxT] = {};
-    int first[kVerifyMaxT] = {};
-    int ntok[kVerifyMaxT] = {};
+    float* conv[kGdnGroupsMax] = {};
+    int first[kGdnGroupsMax] = {};
+    int ntok[kGdnGroupsMax] = {};
     int n = 0;
 };
 static_assert(sizeof(GdnConvGroups) <= 2048, "sm_86 4KB kernel param limit");
@@ -61,11 +64,21 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
 /// *n_keep tokens are run and the state is written (commit; `y` may be scratch).  Bitwise `fused_gdn_step_norm`.
 /// Batch windows: up to kVerifyMaxT slot groups in one launch - group i is rows [first[i], first[i] + ntok[i]) of the
 /// window's buffers, recurring over its own slot's state[i] (and committing keep[i] tokens when keep is given).
+struct GdnConvCommitGroups {
+    float* conv[kGdnGroupsMax] = {};
+    const int32_t* keep[kGdnGroupsMax] = {};
+    int first[kGdnGroupsMax] = {};
+    int n = 0;
+};
+static_assert(sizeof(GdnConvCommitGroups) <= 2048, "sm_86 4KB kernel param limit");
+/// Batched gdn_conv_commit over up to kGdnGroupsMax slots in one launch (grid.y = group; bit-identical to per-slot calls).
+void gdn_conv_commit_groups(const GdnConvCommitGroups& groups, const float* qkv, int channels, void* stream);
+
 struct GdnGroups {
-    float* state[kVerifyMaxT] = {};
-    const int32_t* keep[kVerifyMaxT] = {};
-    int first[kVerifyMaxT] = {};
-    int ntok[kVerifyMaxT] = {};
+    float* state[kGdnGroupsMax] = {};
+    const int32_t* keep[kGdnGroupsMax] = {};
+    int first[kGdnGroupsMax] = {};
+    int ntok[kGdnGroupsMax] = {};
     int n = 0;
 };
 static_assert(sizeof(GdnGroups) <= 2048, "sm_86 4KB kernel param limit");
@@ -90,10 +103,10 @@ struct GdnDeferredHead {
     float delta[kGdnDeferredR][kGdnDeferredS];
 };
 struct GdnDeferredGroups {
-    float* state[kVerifyMaxT] = {};
-    GdnDeferredHead* deferred[kVerifyMaxT] = {};
-    int first[kVerifyMaxT] = {};
-    int ntok[kVerifyMaxT] = {};
+    float* state[kGdnGroupsMax] = {};
+    GdnDeferredHead* deferred[kGdnGroupsMax] = {};
+    int first[kGdnGroupsMax] = {};
+    int ntok[kGdnGroupsMax] = {};
     int n = 0;
 };
 static_assert(sizeof(GdnDeferredGroups) < 3800, "CUDA kernel argument limit");
@@ -107,6 +120,13 @@ void gdn_deferred_flush(float* state, GdnDeferredHead* deferred, int h_v, void* 
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
                          const int32_t* n_keep, void* stream, int t_out_begin = 0, void* xq_out = nullptr);
+/// Addition 2 Stage 3B: 64-CTA Cooperative GDN Mixer Mega-Kernel (conv + ab WMMA + 64-CU split-8 rec + out_norm+q8).
+void gdn_mixer_coop_init_r97();
+bool gdn_mixer_coop_r97(float* state, const float* conv_hist, const float* qkv, const float* conv_w,
+                        float* h_out, const float* xm, const uint16_t* wa, const uint16_t* wb,
+                        const float* dt, const float* ssm_a, float* gate_out, float* beta_out,
+                        const float* z, const float* gamma, float eps, float* y_out,
+                        int conv_channels, int h_k, int h_v, int n_tok, void* xq_out, void* stream);
 /// The commit of `n_layers` GDN layers in two launches (engine-latency): layer i's conv history is
 /// `state + i * state_stride + conv_off` and its qkv rows `qkv + i * qkv_stride`, as gdn_conv_commit; its recurrence
 /// state `state + i * state_stride` over the first *n_keep rows of `h + i * h_stride` / `gate|beta + i * gb_stride`, as
@@ -322,5 +342,8 @@ void window_ids(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_str
 /// selects exactly what window_ids selects.  CUDA / HIP only.
 void window_ids_floor(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_stride, const int32_t* floor_cell,
                       void* stream);
+/// Per-row floor variant of window_ids_floor: row q starts no lower than floor_cells[q].  CUDA / HIP only.
+void window_ids_floors(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_stride, const int32_t* floor_cells,
+                       void* stream);
 
 }  // namespace strata::kernels

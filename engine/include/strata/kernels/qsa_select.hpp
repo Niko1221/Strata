@@ -76,7 +76,7 @@ bool qsa_block_scores_slots(const float* const* pooled, const float* const* dead
 /// Slot-grouped block scores: contiguous queries of the same slot share one read of that slot's
 /// `pooled`/`dead` keys across all `ntok[g]` rows in a single launch (`grid = (256, ng)`), bitwise identical to
 /// per-query `qsa_block_scores`. Sized well under Ampere sm_86's 4 KB pass-by-value kernel parameter limit.
-inline constexpr int kScoreMaxGroups = kWindowMaxT;
+inline constexpr int kScoreMaxGroups = kWindowMaxT <= 64 ? kWindowMaxT : 64;
 struct QsaScoreGroups {
     const float* pooled[kScoreMaxGroups] = {};
     const float* dead[kScoreMaxGroups] = {};
@@ -179,7 +179,8 @@ int64_t qsa_lsa_bucket_blocks(int64_t n_kv, int64_t max_blocks);
 uint64_t qsa_lsa_scratch_bytes(int64_t nq);
 bool qsa_block_select_lsa(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
                           int64_t nq, int64_t max_blocks, int64_t cap, const QsaShapes& s, int32_t* ids,
-                          void* stream, int64_t active_blocks, void* scratch = nullptr, uint64_t scratch_bytes = 0);
+                          void* stream, int64_t active_blocks, void* scratch = nullptr, uint64_t scratch_bytes = 0,
+                          int64_t pooled_prep_blocks = 0);
 
 /// PR 3.3 (--qsa-lsa / STRATA_QSA_WARD_LSA): Opt-in Semantic Mutual-NN Ward Clustering.
 /// Explicitly opt-in ONLY (default OFF even under STRATA_Q4_ARCH=1; disabled in EXACT mode).

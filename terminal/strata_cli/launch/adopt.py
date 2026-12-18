@@ -232,7 +232,9 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         if sidecar is None and not draft_off and notes is not None:
             notes.append(f"No {inkling_family.DFLASH2_FILE} beside the model: it runs without a drafter. `strata launch` downloads it for a model Strata installed; for your own files put it next to the model.")
         asked = str(drafting or "").strip().lower()
-        mode = "off" if (draft_off or sidecar is None) else (
+        # 0.2.32: only the person's Off is written as `--draft off`; a missing dflash2.safetensors is decided at each start (serve/inkling_kind.engine_args), so the drafter
+        # comes back once the file is there (a later setup, update or the app's Load fetch), instead of a run config that stays off for good
+        mode = "off" if draft_off else (
             "auto" if asked == "auto" else inkling_family.DEFAULT_DRAFTER if asked in ("dflash2", "dspark", "on") else inkling_family.default_drafting(backend))
         if mode == "off":
             args += ["--draft", "off"]
@@ -323,6 +325,10 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         folder = Path(model_dir)
         trunk = folder / qwen4_family.gguf_trunk_view(model)
         shard2 = folder / qwen4_family.gguf_files(model)["shard2"][0]
+        bf16_role = qwen4_family.gguf_ple_role(model, "bf16")
+        ple_word = None
+        if not shard2.is_file() and bf16_role != "shard2" and (folder / qwen4_family.gguf_files(model)[bf16_role][0]).is_file():
+            shard2, ple_word = folder / qwen4_family.gguf_files(model)[bf16_role][0], "bf16"      # the full-precision table the person chose (a kquants build, GSQ-RCO-IQ3_S): it is the PLE table here
         tag = (pack_name or (qwen4_family.TAG + model)).lower()
         tokenizer = Path(data_dir) / "packs" / tag / "tokenizer"
         if not trunk.is_file():
@@ -338,10 +344,10 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         mtp_rt = next((p for p in (d / qwen4_family.gguf_mtp_rt_name(model) for d in places) if p.exists()), None)
         pack = Path(data_dir) / 'packs' / tag
         profile = folder / qwen4_family.GGUF_PROFILE_FILE
-        if not profile.is_file():
-            try:
-                qwen4_family.write_uniform_profile(profile)
-            except OSError:
+        try:
+            qwen4_family.ensure_gguf_profile(profile, backend=backend)
+        except OSError:
+            if not profile.is_file():
                 profile = None
         # pictures need the strata-vision program of the engine package, which only setup places in the config (its "vision" section): a re-adopted config starts without them
         args = qwen4_family.gguf_engine_args(trunk, shard2, pack=pack if pack.is_dir() else None, profile=profile, mtp_rt=None, vision=None, ctx=context, kv=kv, backend=backend, vram_gb=vram_gb or None, ram_gb=ram_gb or None)
@@ -350,6 +356,8 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
                "drafting": "off", **qwen4_family.effort_keys(qwen4_family.DEFAULT_EFFORT)}
         if qwen4_family.gguf_run_env(model):                 # a GSQ-RCO build's own env (STRATA_SPEC_COST=1), as setup writes it; nothing for an Unsloth build
             cfg["env"] = qwen4_family.gguf_run_env(model)
+        if qwen4_family.gguf_ple_options(model):
+            cfg[qwen4_family.PLE_CHOICE_KEY] = ple_word or "default"
         if mtp_rt is not None:                               # the sidecar's rt folder is a config key like the other builds' (serve adds `--mtp <rt> --spec 4` at the start)
             cfg[qwen4_family.MTP_CONFIG_KEY] = str(mtp_rt)
             cfg[qwen4_family.MTP_MODE_KEY] = qwen4_family.DEFAULT_MTP_MODE
@@ -390,7 +398,7 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         if loop == "on" and qwen4_family.loop_ready(build, backend) and loop_path is None and notes is not None:
             notes.append(f"No {qwen4_family.LOOP_FILE} beside the model: it starts without Loop. `strata launch --loop on` downloads it for a model Strata installed.")
         args = qwen4_family.engine_args(native, ple=ple_path, vision=vision_path, ctx=context, kv=kv, backend=backend)             # the sidecar and the Loop file are config keys (serve makes their flags at the start)
-        cfg = {"exe": qwen4_family.exe_reference(build), "args": args, "cwd": str(src), "tokenizer": str(tokenizer),
+        cfg = {"exe": qwen4_family.q4lite_exe_reference(), "args": args, "cwd": str(src), "tokenizer": str(tokenizer),          # the file is a .strata tier: the config is written in the q4-lite shape on every backend, and on NVIDIA / AMD / Intel the move to the main engine converts it right after (runner.move_adopted_tier; one engine, owner 2026-12-14, AMD 2026-12-16)
                "model_name": model_name, "arch": qwen4_family.ARCH, "log": str(log), "lib_dirs": [], "port": 8080,
                "drafting": "off", **qwen4_family.effort_keys(qwen4_family.DEFAULT_EFFORT)}
         mtp_path = qwen4_family.find_mtp(native, places) if qwen4_family.mtp_ready(build) else None      # (a .strata build: the engine takes no MTP yet, so no key)
