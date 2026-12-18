@@ -1,6 +1,9 @@
 // engine/src/nemochonk/nc_kernels.cu - Multi-SM (sm_75..sm_120) roofline CUDA kernels for Mistral 5 NemoChonk.
 #include "nc_kernels.cuh"
 #include "strata/kernels/dp4a.hpp"
+#if !defined(STRATA_USE_HIP)
+#include <mma.h>
+#endif
 
 #if !defined(STRATA_USE_HIP)
 #include <mma.h>
@@ -1601,6 +1604,99 @@ k_dsa_indexer_scores_vec(const __nv_bfloat16* __restrict__ q_idx,
     }
 }
 
+// Tensor Core (sm_80+/sm_89/sm_120a) DSA Lightning Indexer prefill scorer:
+// 32 query tokens x 32 keys per CTA (64 threads = 2 warps), 32x less K-cache DRAM traffic + BF16 WMMA TC.
+__global__ void __launch_bounds__(64, 8)
+k_dsa_indexer_scores_tc(const __nv_bfloat16* __restrict__ q_idx,
+                        const __nv_bfloat16* __restrict__ w_idx,
+                        const __nv_bfloat16* __restrict__ idx_k_cache,
+                        float* __restrict__ scores,
+                        int pos_start, int T, int score_stride, int idx_heads, float w_scale) {
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const int j0  = blockIdx.x * 32;
+    const int t0  = blockIdx.y * 32;
+    const int tid = threadIdx.x;       // 0..63
+    const int wid = tid >> 5;          // 0..1 (16 query tokens each)
+    const int tc  = min(32, T - t0);
+    if (tc <= 0 || j0 > pos_start + t0 + tc - 1) return;
+    const int jc  = min(32, (pos_start + t0 + tc) - j0);
+
+    __shared__ __nv_bfloat16 s_Q[32][128];
+    __shared__ __nv_bfloat16 s_K[32][128];
+    __shared__ float s_W[32][8];
+    __shared__ float s_dot[32][32];
+    __shared__ float s_tot[32][32];
+
+    for (int idx = tid; idx < 32 * 32; idx += 64) {
+        s_tot[idx >> 5][idx & 31] = 0.0f;
+    }
+    if (tid < 32) {
+        for (int h = 0; h < idx_heads; ++h) {
+            s_W[tid][h] = (tid < tc)
+                ? (nc_bf16_to_f32_dev(__ldg(w_idx + (int64_t)(t0 + tid) * idx_heads + h)) * w_scale)
+                : 0.0f;
+        }
+    }
+
+    // Load K[j0..j0+31][0..127] once into s_K (32 * 16 uint4s = 512 uint4s -> 8 uint4s/thread)
+    for (int idx = tid; idx < 512; idx += 64) {
+        const int jr = idx >> 4;       // 0..31
+        const int kc = (idx & 15) << 3;
+        *reinterpret_cast<uint4*>(&s_K[jr][kc]) = (jr < jc)
+            ? __ldg(reinterpret_cast<const uint4*>(idx_k_cache + (int64_t)(j0 + jr) * 128 + kc))
+            : make_uint4(0u, 0u, 0u, 0u);
+    }
+    __syncthreads();
+
+    for (int h = 0; h < idx_heads; ++h) {
+        for (int idx = tid; idx < 512; idx += 64) {
+            const int qr = idx >> 4;
+            const int kc = (idx & 15) << 3;
+            *reinterpret_cast<uint4*>(&s_Q[qr][kc]) = (qr < tc)
+                ? __ldg(reinterpret_cast<const uint4*>(
+                      q_idx + ((int64_t)(t0 + qr) * idx_heads + h) * 128 + kc))
+                : make_uint4(0u, 0u, 0u, 0u);
+        }
+        __syncthreads();
+
+        nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> c0, c1;
+        nvcuda::wmma::fill_fragment(c0, 0.0f);
+        nvcuda::wmma::fill_fragment(c1, 0.0f);
+        #pragma unroll
+        for (int k0 = 0; k0 < 128; k0 += 16) {
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::row_major> a;
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::col_major> b0, b1;
+            nvcuda::wmma::load_matrix_sync(a,  &s_Q[wid * 16][k0], 128);
+            nvcuda::wmma::load_matrix_sync(b0, &s_K[0][k0],  128);
+            nvcuda::wmma::load_matrix_sync(b1, &s_K[16][k0], 128);
+            nvcuda::wmma::mma_sync(c0, a, b0, c0);
+            nvcuda::wmma::mma_sync(c1, a, b1, c1);
+        }
+        nvcuda::wmma::store_matrix_sync(&s_dot[wid * 16][0],  c0, 32, nvcuda::wmma::mem_row_major);
+        nvcuda::wmma::store_matrix_sync(&s_dot[wid * 16][16], c1, 32, nvcuda::wmma::mem_row_major);
+        __syncthreads();
+
+        for (int idx = tid; idx < 32 * 32; idx += 64) {
+            const int qr = idx >> 5;
+            const int jr = idx & 31;
+            s_tot[qr][jr] = fmaf(s_W[qr][h], fmaxf(0.0f, s_dot[qr][jr]), s_tot[qr][jr]);
+        }
+        __syncthreads();
+    }
+
+    for (int idx = tid; idx < 32 * 32; idx += 64) {
+        const int qr = idx >> 5;
+        const int jr = idx & 31;
+        if (qr < tc && (j0 + jr) <= (pos_start + t0 + qr)) {
+            scores[(int64_t)(t0 + qr) * score_stride + (j0 + jr)] = s_tot[qr][jr];
+        }
+    }
+#else
+    (void)q_idx; (void)w_idx; (void)idx_k_cache; (void)scores;
+    (void)pos_start; (void)T; (void)score_stride; (void)idx_heads; (void)w_scale;
+#endif
+}
+
 __device__ __forceinline__ uint32_t float_to_ordered_u32(float f) {
     uint32_t u = __float_as_uint(f);
     return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
@@ -1825,12 +1921,23 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          const __nv_bfloat16* idx_k_cache,
                          float* score_scratch, int32_t* topk_out,
                          int pos_start, int T, int idx_heads, int idx_dim, int topk,
-                         cudaStream_t stream, uint32_t* topk_scratch) {
+                         cudaStream_t stream, uint32_t* topk_scratch, bool use_tc) {
     int max_kv = pos_start + T;
     float w_scale = 1.0f / sqrtf((float)(idx_dim * idx_heads));
-    dim3 grid((max_kv + 7) / 8, T);
-    k_dsa_indexer_scores_vec<<<grid, 128, 0, stream>>>(
-        q_idx, w_idx, idx_k_cache, score_scratch, pos_start, max_kv, idx_heads, w_scale);
+#if !defined(STRATA_USE_HIP)
+    if (use_tc && T >= 16 && idx_dim == 128 && idx_heads <= 8) {
+        dim3 grid_tc((max_kv + 31) / 32, (T + 31) / 32);
+        k_dsa_indexer_scores_tc<<<grid_tc, 64, 0, stream>>>(
+            q_idx, w_idx, idx_k_cache, score_scratch, pos_start, T, max_kv, idx_heads, w_scale);
+    } else
+#else
+    (void)use_tc;
+#endif
+    {
+        dim3 grid((max_kv + 7) / 8, T);
+        k_dsa_indexer_scores_vec<<<grid, 128, 0, stream>>>(
+            q_idx, w_idx, idx_k_cache, score_scratch, pos_start, max_kv, idx_heads, w_scale);
+    }
 
     if (T == 1 && max_kv > 8192 && max_kv > topk && topk_scratch != nullptr) {
         uint32_t* g_hist = topk_scratch;

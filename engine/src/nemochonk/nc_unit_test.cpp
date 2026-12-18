@@ -1804,6 +1804,64 @@ static bool test_mmproj_gguf() {
     return pass;
 }
 
+static bool test_dsa_indexer_tc_parity() {
+    const int T = 256, kv_len = 32768, H = 4, D = 128, K = 2048;
+    const int pos_start = kv_len - T;
+    std::mt19937 rng(777);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::vector<uint16_t> hq((size_t)T * H * D), hw((size_t)T * H), hk((size_t)kv_len * D);
+    for (auto& v : hq) v = f32_to_bf16(dist(rng));
+    for (auto& v : hw) v = f32_to_bf16(std::abs(dist(rng)) + 0.1f);
+    for (auto& v : hk) v = f32_to_bf16(dist(rng));
+
+    __nv_bfloat16 *dq, *dw, *dk;
+    float* d_sc;
+    int32_t *d_top_ref, *d_top_tc;
+    cudaMalloc(&dq, hq.size() * 2); cudaMalloc(&dw, hw.size() * 2); cudaMalloc(&dk, hk.size() * 2);
+    cudaMalloc(&d_sc, (size_t)T * kv_len * sizeof(float));
+    cudaMalloc(&d_top_ref, (size_t)T * K * sizeof(int32_t));
+    cudaMalloc(&d_top_tc, (size_t)T * K * sizeof(int32_t));
+    cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dw, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dk, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice);
+
+    nc_dsa_indexer_topk(dq, dw, dk, d_sc, d_top_ref, pos_start, T, H, D, K, nullptr, nullptr, false);
+    nc_dsa_indexer_topk(dq, dw, dk, d_sc, d_top_tc,  pos_start, T, H, D, K, nullptr, nullptr, true);
+    cudaDeviceSynchronize();
+
+    std::vector<int32_t> href((size_t)T * K), htc((size_t)T * K);
+    cudaMemcpy(href.data(), d_top_ref, href.size() * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(htc.data(),  d_top_tc,  htc.size() * 4,  cudaMemcpyDeviceToHost);
+    int mismatch = 0;
+    for (int t = 0; t < T; ++t) {
+        std::set<int32_t> sref(href.begin() + (size_t)t * K, href.begin() + (size_t)(t + 1) * K);
+        for (int i = 0; i < K; ++i) {
+            if (!sref.count(htc[(size_t)t * K + i])) mismatch++;
+        }
+    }
+
+    cudaEvent_t e0, e1, e2;
+    cudaEventCreate(&e0); cudaEventCreate(&e1); cudaEventCreate(&e2);
+    cudaEventRecord(e0);
+    for (int it = 0; it < 5; ++it)
+        nc_dsa_indexer_topk(dq, dw, dk, d_sc, d_top_ref, pos_start, T, H, D, K, nullptr, nullptr, false);
+    cudaEventRecord(e1);
+    for (int it = 0; it < 5; ++it)
+        nc_dsa_indexer_topk(dq, dw, dk, d_sc, d_top_tc,  pos_start, T, H, D, K, nullptr, nullptr, true);
+    cudaEventRecord(e2);
+    cudaEventSynchronize(e2);
+    float ref_ms = 0, tc_ms = 0;
+    cudaEventElapsedTime(&ref_ms, e0, e1);
+    cudaEventElapsedTime(&tc_ms,  e1, e2);
+    cudaEventDestroy(e0); cudaEventDestroy(e1); cudaEventDestroy(e2);
+    cudaFree(dq); cudaFree(dw); cudaFree(dk); cudaFree(d_sc); cudaFree(d_top_ref); cudaFree(d_top_tc);
+
+    bool pass = (mismatch <= T * 4);
+    std::printf("[%s] DSA Indexer WMMA TC (T=%d, kv=%d, K=%d): mismatch=%d | ref=%.3fms tc=%.3fms (%.2fx)\n",
+                pass ? "PASS/CHECK" : "FAIL", T, kv_len, K, mismatch, ref_ms * 0.2f, tc_ms * 0.2f, ref_ms / (tc_ms + 1e-6f));
+    return pass;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -1828,6 +1886,7 @@ int main() {
     ok &= test_gpu_sampling();
     ok &= test_mxfp4_tc_grouped_parity();
     ok &= test_mmproj_gguf();
+    ok &= test_dsa_indexer_tc_parity();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
