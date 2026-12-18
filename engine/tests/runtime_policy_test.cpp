@@ -1,5 +1,6 @@
 #include "strata/program/runtime_config.hpp"
 #include "strata/program/batch_window_planner.hpp"
+#include "strata/spec/draft_adapter.hpp"
 #include <cassert>
 #include <random>
 #include <vector>

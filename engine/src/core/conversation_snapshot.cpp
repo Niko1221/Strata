@@ -446,15 +446,41 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     if (st.shared_kv) {
         image.dev_tag = 0;
         const int64_t n_pages = l.cells / l.page_size;
+        int64_t save_pages = n_pages;
+        if (!index && st.shared_kv->arena) {
+            // Draft MTP KV may leave up to a window of trailing finish tokens unmapped on EOS/length
+            // (or 1 trailing token on n % page_size == 1 before draft_first). Save all contiguous mapped
+            // pages and zero-fill only that small trailing tail; fail closed on any interior hole (> 16 cells).
+            const int64_t mapped_cells = shared_kv_mapped_prefix_cells(*st.shared_kv, upto);
+            if (upto - mapped_cells > 16) {
+                error = "shared_kv_pool: unmapped draft KV pages";
+                return false;
+            }
+            save_pages = mapped_cells > 0 ? (mapped_cells + l.page_size - 1) / l.page_size : 0;
+            if (save_pages > n_pages) save_pages = n_pages;
+        }
         for (size_t i = 0; i < 4; ++i) {
             dst[i]->resize(sizes[i]);
             if (sizes[i] == 0) continue;
-            if (!shared_kv_save_layer_array(*st.shared_kv, st.shared_kv_layer_idx, (int) i, n_pages,
+            if (save_pages > 0 && !shared_kv_save_layer_array(*st.shared_kv, st.shared_kv_layer_idx, (int) i, save_pages,
                     [&](size_t logical_off, const void* dev_src, size_t bytes) {
                         return dst[i]->visit(logical_off, bytes, [&](uint8_t* p, size_t n, size_t at) {
                             return transfer(p, static_cast<const uint8_t*>(dev_src) + (at - logical_off), n, error);
                         });
                     }, error)) return false;
+            if (save_pages < n_pages && n_pages > 0) {
+                const size_t pb = sizes[i] / (size_t) n_pages;
+                const size_t tail_off = (size_t) save_pages * pb;
+                const size_t tail_bytes = (size_t) (n_pages - save_pages) * pb;
+                if (tail_bytes > 0 && tail_off + tail_bytes <= sizes[i] &&
+                    !dst[i]->visit(tail_off, tail_bytes, [](uint8_t* p, size_t n, size_t) {
+                        std::memset(p, 0, n);
+                        return true;
+                    })) {
+                    error = "shared_kv_pool: failed zeroing trailing draft KV pages";
+                    return false;
+                }
+            }
         }
         dst[4]->resize(sizes[4]);
         if (sizes[4] > 0 && !dst[4]->visit(0, sizes[4], [&](uint8_t* p, size_t n, size_t at) {

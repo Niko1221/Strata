@@ -679,6 +679,34 @@ void copy_from_mapped_multi(const MappedCopy* copies, int n, void* stream) {
     check_launch("copy_from_mapped_multi");
 }
 
+__global__ void gather_rows_indirect_f32_kernel(const float* const* __restrict__ src_ptrs,
+                                                float* __restrict__ dst,
+                                                int64_t row_floats) {
+    const int r = (int) blockIdx.y;
+    const float* __restrict__ src = src_ptrs[r];
+    float* __restrict__ out = dst + (size_t) r * (size_t) row_floats;
+    const int64_t i0 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t st = (int64_t) gridDim.x * blockDim.x;
+    if ((row_floats & 3) == 0 && (((uintptr_t) src) & 15) == 0 && (((uintptr_t) out) & 15) == 0) {
+        const float4* s4 = reinterpret_cast<const float4*>(src);
+        float4* d4 = reinterpret_cast<float4*>(out);
+        const int64_t n4 = row_floats >> 2;
+        for (int64_t i = i0; i < n4; i += st) d4[i] = s4[i];
+    } else {
+        for (int64_t i = i0; i < row_floats; i += st) out[i] = src[i];
+    }
+}
+
+void gather_rows_indirect_f32(const float* const* src_ptrs_d, float* dst, int n_rows, int64_t row_floats,
+                              void* stream) {
+    if (n_rows <= 0 || row_floats <= 0) return;
+    const int64_t units = (row_floats & 3) == 0 ? (row_floats >> 2) : row_floats;
+    const unsigned bx = (unsigned) ((units + 255) / 256 < 64 ? (units + 255) / 256 : 64);
+    gather_rows_indirect_f32_kernel<<<dim3(bx < 1 ? 1 : bx, (unsigned) n_rows), 256, 0, (cudaStream_t) stream>>>(
+        src_ptrs_d, dst, row_floats);
+    check_launch("gather_rows_indirect_f32");
+}
+
 void doorbell_ring(uint32_t* d_seq, void* stream) {
     if (d_seq == nullptr) return;
     doorbell_ring_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(d_seq);

@@ -3237,6 +3237,46 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_BATCH_MTP_INDIRECT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/mtp.cpp",
+     "line": 3532,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/mtp.cpp",
+     "line": 4331,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 10380,
+     "backend": "cuda-hip",
+     "fn": "value"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "core",
+   "note": "Opt-in (=1, off by default): single-launch indirect batched MTP front-end and KV append.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_BATCH_MTP_NOGRAPH",
    "backends": [
     "cuda-hip"
@@ -5453,6 +5493,34 @@
    "status": "rollback",
    "owner": "core",
    "note": "threads of the load-time model conversion (default: the machine's threads, up to 8); 1 = the old single-threaded loop; the bytes do not depend on the count (RESULTS-0217-FIXSPEED.md)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_CONV_CACHE_GDSF",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/conversation_cache.hpp",
+     "line": 50,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "core",
+   "note": "Opt-in (=1, off by default): GDSF eviction scoring for the conversation cache.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -9992,6 +10060,12 @@
    ],
    "reads": [
     {
+     "file": "engine/src/spec/suffix_drafter.cpp",
+     "line": 1779,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/include/strata/program/runtime_config.hpp",
      "line": 119,
      "backend": "cuda-hip",
@@ -10007,7 +10081,24 @@
    "parse": "string",
    "default_state": "off",
    "code_default": null,
-   "engine_sets": [],
+   "engine_sets": [
+    {
+     "file": "engine/src/spec/draft_copy_test.cpp",
+     "line": 278
+    },
+    {
+     "file": "engine/src/spec/draft_copy_test.cpp",
+     "line": 280
+    },
+    {
+     "file": "engine/src/spec/draft_copy_test.cpp",
+     "line": 284
+    },
+    {
+     "file": "engine/src/spec/draft_copy_test.cpp",
+     "line": 286
+    }
+   ],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
@@ -10159,6 +10250,34 @@
    "status": "research",
    "owner": "program",
    "note": "[auto] diagnostic / trace / measurement switch by name or by code, not documented for users",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DRAFT_METHOD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 5890,
+     "backend": "cuda-hip",
+     "fn": "value"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "program",
+   "note": "Opt-in selector (unset = default): chooses linear draft proposer source.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -50448,6 +50567,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MTP_DIRECT_ADMIT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/swarm_mtp.hpp",
+     "line": 35,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "core",
+   "note": "Opt-in (=1, off by default): direct MTP admission for swarm/parallel slots.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MTP_DUAL_STREAM",
    "backends": [
     "cuda"
@@ -50812,6 +50959,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MTP_PREFIX_CASCADE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/swarm_mtp.hpp",
+     "line": 47,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "core",
+   "note": "Opt-in (=1, off by default): prefix cascade sharing across batched MTP slots.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MTP_PRIORITY",
    "backends": [
     "cuda",
@@ -51013,6 +51188,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MTP_SHARED_KV_CELLS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/swarm_mtp.hpp",
+     "line": 59,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "core",
+   "note": "Opt-in (=1, off by default): shared KV cell pool for batched MTP slots.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MTP_SIDE_STREAM",
    "backends": [
     "hip"
@@ -51044,6 +51247,34 @@
    "status": "research",
    "owner": "core",
    "note": "[reviewed] gfx103x-only stream behaviour, no effect elsewhere; hardware-specific experiment. [_issues_dump/3695.md:156]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MTP_SLIM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/mtp_slim.hpp",
+     "line": 35,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "core",
+   "note": "Opt-in (=1, off by default): slim MTP per-slot buffer allocation.",
    "retire_after": "",
    "retired_in": ""
   },

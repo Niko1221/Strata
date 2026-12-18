@@ -47,6 +47,7 @@
 
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/kv_stream.hpp"
+#include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/rope.hpp"
 #include "strata/kernels/mrope.hpp"
 
@@ -876,6 +877,38 @@ void qsa_gate_apply(const float* attn, const float* q_full, const QsaShapes& s, 
                                                                               (int) s.head_dim, out);
     check_launch("qsa_gate_apply");
     if (stream == nullptr) check_sync("qsa_gate_apply");
+}
+
+__global__ void kv_append_fp16_indirect_kernel(const QsaAttnPools* __restrict__ pools_d,
+                                               const int32_t* __restrict__ steps, int step_stride,
+                                               const float* __restrict__ kcur, const float* __restrict__ vcur,
+                                               int cur_stride, int kv_heads, int head_dim, int page_size) {
+    const int tok = (int) blockIdx.y;
+    const QsaAttnPools p = pools_d[tok];
+    const long long pos = (long long) __ldg(steps + (size_t) tok * step_stride + kStepPos);
+    const int i = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= kv_heads * head_dim) return;
+    const long long page = (long long) p.page_table[pos / page_size];
+    if (page < 0) return;
+    const int h = i / head_dim, d = i - h * head_dim;
+    const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
+    const_cast<uint16_t*>(p.k_pool)[row * head_dim + d] = store16(kcur[(size_t) tok * cur_stride + i], p.storage);
+    const_cast<uint16_t*>(p.v_pool)[row * head_dim + d] = store16(vcur[(size_t) tok * cur_stride + i], p.storage);
+}
+
+void kv_append_fp16_indirect(const QsaAttnPools* pools_d, const int32_t* steps, int step_stride,
+                             const float* kcur, const float* vcur, int cur_stride, int n_tokens,
+                             const QsaShapes& s, void* stream) {
+    validate(s, "kv_append_fp16_indirect");
+    if (n_tokens <= 0 || pools_d == nullptr) return;
+    if (steps == nullptr) fail("kv_append_fp16_indirect: steps is null");
+    const long long n = s.n_head_kv * s.head_dim;
+    kv_append_fp16_indirect_kernel<<<dim3(grid_for(n, THREADS), (unsigned) n_tokens), THREADS, 0,
+                                     (cudaStream_t) stream>>>(
+        pools_d, steps, step_stride, kcur, vcur, cur_stride, (int) s.n_head_kv, (int) s.head_dim,
+        (int) s.page_size);
+    check_launch("kv_append_fp16_indirect");
+    if (stream == nullptr) check_sync("kv_append_fp16_indirect");
 }
 
 }  // namespace strata::kernels

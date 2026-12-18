@@ -364,6 +364,7 @@ void qsa_attend_step(const float* q, const uint16_t* k_scratch, const uint16_t* 
                      void* stream);
 
 struct KvHostPools;   // kv_stream.hpp
+struct QsaAttnPools;  // qsa_decode_attn.hpp
 
 /// The cell's position comes from `step`, so this is the form a graph may contain. With a host copy (KV streaming)
 /// the cell is written there too, and to VRAM only if its block is resident.
@@ -378,5 +379,11 @@ void kv_append_steps(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_tab
                      int step_stride, const float* kcur, const float* vcur, int cur_stride, int n_tokens,
                      const QsaShapes& s, void* stream, const KvHostPools* host = nullptr,
                      memory::KvFormat storage = memory::KvFormat::Fp16);
+
+/// Single-launch indirect FP16 KV append across `n_tokens` slots (token `t` reads its own pool/page_table
+/// from device array `pools_d[t]`). Bit-identical to `n_tokens` calls to `kv_append_step` (VRAM-only, no host spill).
+void kv_append_fp16_indirect(const QsaAttnPools* pools_d, const int32_t* steps, int step_stride,
+                             const float* kcur, const float* vcur, int cur_stride, int n_tokens,
+                             const QsaShapes& s, void* stream);
 
 }  // namespace strata::kernels

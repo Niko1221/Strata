@@ -173,4 +173,9 @@ struct MappedCopy {
 };
 void copy_from_mapped_multi(const MappedCopy* copies, int n, void* stream);
 
+/// Graph-capturable indirect row gather: copies `row_floats` floats from `src_ptrs_d[r]`
+/// into `dst + r * row_floats` for `r = 0..n_rows-1` in one launch (replaces per-slot D2D memcpy).
+void gather_rows_indirect_f32(const float* const* src_ptrs_d, float* dst, int n_rows, int64_t row_floats,
+                              void* stream);
+
 }  // namespace strata::kernels
