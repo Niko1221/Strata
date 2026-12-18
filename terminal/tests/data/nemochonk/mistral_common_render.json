@@ -1,0 +1,1135 @@
+{
+ "user_only": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hello there"
+   }
+  ],
+  "tools": null,
+  "effort": "high",
+  "text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hello there[/INST]",
+  "tokens": [
+   1,
+   36,
+   3745,
+   69242,
+   1322,
+   7435,
+   1719,
+   1449,
+   1557,
+   1418,
+   34037,
+   23665,
+   37,
+   3,
+   21424,
+   3223,
+   4
+  ]
+ },
+ "system_user": {
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are terse."
+   },
+   {
+    "role": "user",
+    "content": "Say hi"
+   }
+  ],
+  "tools": null,
+  "effort": "high",
+  "text": "<s>[SYSTEM_PROMPT]You are terse.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Say hi[/INST]",
+  "tokens": [
+   1,
+   17,
+   8683,
+   1907,
+   1265,
+   14716,
+   1046,
+   18,
+   36,
+   3745,
+   69242,
+   1322,
+   7435,
+   1719,
+   1449,
+   1557,
+   1418,
+   34037,
+   23665,
+   37,
+   3,
+   83906,
+   8892,
+   4
+  ]
+ },
+ "effort_low": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ],
+  "tools": null,
+  "effort": "low",
+  "text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Hi[/INST]",
+  "tokens": [
+   1,
+   36,
+   3745,
+   69242,
+   1322,
+   7435,
+   1719,
+   1449,
+   1557,
+   1418,
+   2358,
+   23665,
+   37,
+   3,
+   25415,
+   4
+  ]
+ },
+ "effort_max": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ],
+  "tools": null,
+  "effort": "max",
+  "text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"max\"}[/MODEL_SETTINGS][INST]Hi[/INST]",
+  "tokens": [
+   1,
+   36,
+   3745,
+   69242,
+   1322,
+   7435,
+   1719,
+   1449,
+   1557,
+   1418,
+   5332,
+   23665,
+   37,
+   3,
+   25415,
+   4
+  ]
+ },
+ "effort_none": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ],
+  "tools": null,
+  "effort": null,
+  "text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hi[/INST]",
+  "tokens": [
+   1,
+   36,
+   3745,
+   69242,
+   1322,
+   7435,
+   1719,
+   1449,
+   1557,
+   1418,
+   34037,
+   23665,
+   37,
+   3,
+   25415,
+   4
+  ]
+ },
+ "tools": {
+  "messages": [
+   {
+    "role": "system",
+    "content": "Use tools."
+   },
+   {
+    "role": "user",
+    "content": "Weather in Paris?"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Get the weather for a city.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string"
+       },
+       "days": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "read_file",
+     "description": "Read a file.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "path"
+      ]
+     }
+    }
+   }
+  ],
+  "effort": "high",
+  "text": "<s>[SYSTEM_PROMPT]Use tools.[/SYSTEM_PROMPT][AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"read_file\", \"description\": \"Read a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}}, \"required\": [\"path\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Weather in Paris?[/INST]",
+  "tokens": [
+   1,
+   17,
+   17379,
+   12017,
+   1046,
+   18,
+   5,
+   1091,
+   3745,
+   4999,
+   1557,
+   1418,
+   3980,
+   1588,
+   1418,
+   3980,
+   1557,
+   6333,
+   2061,
+   1557,
+   1418,
+   1751,
+   1095,
+   45333,
+   1588,
+   1418,
+   8490,
+   1557,
+   1418,
+   4180,
+   1327,
+   29317,
+   1476,
+   1263,
+   11205,
+   11069,
+   1418,
+   27766,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   6692,
+   1588,
+   1418,
+   58455,
+   1557,
+   6333,
+   27348,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   3711,
+   10274,
+   1418,
+   48897,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   37375,
+   23665,
+   2424,
+   1418,
+   21036,
+   1557,
+   10003,
+   27348,
+   6230,
+   3500,
+   2424,
+   6333,
+   4999,
+   1557,
+   1418,
+   3980,
+   1588,
+   1418,
+   3980,
+   1557,
+   6333,
+   2061,
+   1557,
+   1418,
+   3010,
+   10400,
+   1588,
+   1418,
+   8490,
+   1557,
+   1418,
+   9758,
+   1263,
+   4035,
+   11069,
+   1418,
+   27766,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   6692,
+   1588,
+   1418,
+   58455,
+   1557,
+   6333,
+   8261,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   3711,
+   23665,
+   2424,
+   1418,
+   21036,
+   1557,
+   10003,
+   8261,
+   6230,
+   3500,
+   11686,
+   6,
+   36,
+   3745,
+   69242,
+   1322,
+   7435,
+   1719,
+   1449,
+   1557,
+   1418,
+   34037,
+   23665,
+   37,
+   3,
+   54892,
+   1320,
+   13125,
+   1063,
+   4
+  ]
+ },
+ "multi_turn": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   },
+   {
+    "role": "assistant",
+    "content": "Hello! How can I help?"
+   },
+   {
+    "role": "user",
+    "content": "Tell me a joke"
+   }
+  ],
+  "tools": null,
+  "effort": "high",
+  "text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hi[/INST]Hello! How can I help?</s>[INST]Tell me a joke[/INST]",
+  "tokens": [
+   1,
+   36,
+   3745,
+   69242,
+   1322,
+   7435,
+   1719,
+   1449,
+   1557,
+   1418,
+   34037,
+   23665,
+   37,
+   3,
+   25415,
+   4,
+   21424,
+   1033,
+   4989,
+   2093,
+   1408,
+   5485,
+   1063,
+   2,
+   3,
+   177312,
+   1775,
+   1263,
+   133394,
+   4
+  ]
+ },
+ "think_history": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "2+2?"
+   },
+   {
+    "role": "assistant",
+    "content": "4",
+    "reasoning_content": "Add two and two."
+   },
+   {
+    "role": "user",
+    "content": "and 3+3?"
+   }
+  ],
+  "tools": null,
+  "effort": "high",
+  "text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]2+2?[/INST][THINK]Add two and two.[/THINK]4</s>[INST]and 3+3?[/INST]",
+  "tokens": [
+   1,
+   36,
+   3745,
+   69242,
+   1322,
+   7435,
+   1719,
+   1449,
+   1557,
+   1418,
+   34037,
+   23665,
+   37,
+   3,
+   1050,
+   1043,
+   1050,
+   1063,
+   4,
+   34,
+   5532,
+   4195,
+   1413,
+   4195,
+   1046,
+   35,
+   1052,
+   2,
+   3,
+   1445,
+   1032,
+   1051,
+   1043,
+   1051,
+   1063,
+   4
+  ]
+ },
+ "tool_round": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "Weather in Paris?"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "abc123xyz",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": {
+        "city": "Paris",
+        "days": 2
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "abc123xyz",
+    "name": "get_weather",
+    "content": "Sunny, 22C"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Get the weather for a city.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string"
+       },
+       "days": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "read_file",
+     "description": "Read a file.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "path"
+      ]
+     }
+    }
+   }
+  ],
+  "effort": "high",
+  "text": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"read_file\", \"description\": \"Read a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}}, \"required\": [\"path\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Weather in Paris?[/INST][TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\", \"days\": 2}</s>[TOOL_RESULTS]Sunny, 22C[/TOOL_RESULTS]",
+  "tokens": [
+   1,
+   5,
+   1091,
+   3745,
+   4999,
+   1557,
+   1418,
+   3980,
+   1588,
+   1418,
+   3980,
+   1557,
+   6333,
+   2061,
+   1557,
+   1418,
+   1751,
+   1095,
+   45333,
+   1588,
+   1418,
+   8490,
+   1557,
+   1418,
+   4180,
+   1327,
+   29317,
+   1476,
+   1263,
+   11205,
+   11069,
+   1418,
+   27766,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   6692,
+   1588,
+   1418,
+   58455,
+   1557,
+   6333,
+   27348,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   3711,
+   10274,
+   1418,
+   48897,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   37375,
+   23665,
+   2424,
+   1418,
+   21036,
+   1557,
+   10003,
+   27348,
+   6230,
+   3500,
+   2424,
+   6333,
+   4999,
+   1557,
+   1418,
+   3980,
+   1588,
+   1418,
+   3980,
+   1557,
+   6333,
+   2061,
+   1557,
+   1418,
+   3010,
+   10400,
+   1588,
+   1418,
+   8490,
+   1557,
+   1418,
+   9758,
+   1263,
+   4035,
+   11069,
+   1418,
+   27766,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   6692,
+   1588,
+   1418,
+   58455,
+   1557,
+   6333,
+   8261,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   3711,
+   23665,
+   2424,
+   1418,
+   21036,
+   1557,
+   10003,
+   8261,
+   6230,
+   3500,
+   11686,
+   6,
+   36,
+   3745,
+   69242,
+   1322,
+   7435,
+   1719,
+   1449,
+   1557,
+   1418,
+   34037,
+   23665,
+   37,
+   3,
+   54892,
+   1320,
+   13125,
+   1063,
+   4,
+   9,
+   1751,
+   1095,
+   45333,
+   32,
+   3745,
+   27348,
+   1557,
+   1418,
+   65852,
+   1588,
+   1418,
+   48897,
+   1557,
+   1032,
+   1050,
+   1125,
+   2,
+   7,
+   51182,
+   7167,
+   1044,
+   1032,
+   2251,
+   1067,
+   8
+  ]
+ },
+ "tool_round_parallel": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "Read a and b"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "aaaaaaaaa",
+      "type": "function",
+      "function": {
+       "name": "read_file",
+       "arguments": {
+        "path": "a.txt"
+       }
+      }
+     },
+     {
+      "id": "bbbbbbbbb",
+      "type": "function",
+      "function": {
+       "name": "read_file",
+       "arguments": {
+        "path": "b.txt"
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "aaaaaaaaa",
+    "name": "read_file",
+    "content": "AAA"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "bbbbbbbbb",
+    "name": "read_file",
+    "content": "BBB"
+   },
+   {
+    "role": "assistant",
+    "content": "Both read."
+   },
+   {
+    "role": "user",
+    "content": "thanks"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Get the weather for a city.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string"
+       },
+       "days": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "read_file",
+     "description": "Read a file.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "path"
+      ]
+     }
+    }
+   }
+  ],
+  "effort": "max",
+  "text": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"read_file\", \"description\": \"Read a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}}, \"required\": [\"path\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"max\"}[/MODEL_SETTINGS][INST]Read a and b[/INST][TOOL_CALLS]read_file[ARGS]{\"path\": \"a.txt\"}[TOOL_CALLS]read_file[ARGS]{\"path\": \"b.txt\"}</s>[TOOL_RESULTS]AAA[/TOOL_RESULTS][TOOL_RESULTS]BBB[/TOOL_RESULTS]Both read.</s>[INST]thanks[/INST]",
+  "tokens": [
+   1,
+   5,
+   1091,
+   3745,
+   4999,
+   1557,
+   1418,
+   3980,
+   1588,
+   1418,
+   3980,
+   1557,
+   6333,
+   2061,
+   1557,
+   1418,
+   1751,
+   1095,
+   45333,
+   1588,
+   1418,
+   8490,
+   1557,
+   1418,
+   4180,
+   1327,
+   29317,
+   1476,
+   1263,
+   11205,
+   11069,
+   1418,
+   27766,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   6692,
+   1588,
+   1418,
+   58455,
+   1557,
+   6333,
+   27348,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   3711,
+   10274,
+   1418,
+   48897,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   37375,
+   23665,
+   2424,
+   1418,
+   21036,
+   1557,
+   10003,
+   27348,
+   6230,
+   3500,
+   2424,
+   6333,
+   4999,
+   1557,
+   1418,
+   3980,
+   1588,
+   1418,
+   3980,
+   1557,
+   6333,
+   2061,
+   1557,
+   1418,
+   3010,
+   10400,
+   1588,
+   1418,
+   8490,
+   1557,
+   1418,
+   9758,
+   1263,
+   4035,
+   11069,
+   1418,
+   27766,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   6692,
+   1588,
+   1418,
+   58455,
+   1557,
+   6333,
+   8261,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   3711,
+   23665,
+   2424,
+   1418,
+   21036,
+   1557,
+   10003,
+   8261,
+   6230,
+   3500,
+   11686,
+   6,
+   36,
+   3745,
+   69242,
+   1322,
+   7435,
+   1719,
+   1449,
+   1557,
+   1418,
+   5332,
+   23665,
+   37,
+   3,
+   9758,
+   1263,
+   1413,
+   1308,
+   4,
+   9,
+   3010,
+   10400,
+   32,
+   3745,
+   8261,
+   1557,
+   1418,
+   1097,
+   14734,
+   23665,
+   9,
+   3010,
+   10400,
+   32,
+   3745,
+   8261,
+   1557,
+   1418,
+   1098,
+   14734,
+   23665,
+   2,
+   7,
+   67543,
+   8,
+   7,
+   174462,
+   8,
+   82212,
+   5325,
+   1046,
+   2,
+   3,
+   167390,
+   4
+  ]
+ },
+ "unicode": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "你好 é 😀 \"quoted\" <b>x</b> & 'y'"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Get the weather for a city.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string"
+       },
+       "days": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "effort": "low",
+  "text": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]你好 é 😀 \"quoted\" <b>x</b> & 'y'[/INST]",
+  "tokens": [
+   1,
+   5,
+   1091,
+   3745,
+   4999,
+   1557,
+   1418,
+   3980,
+   1588,
+   1418,
+   3980,
+   1557,
+   6333,
+   2061,
+   1557,
+   1418,
+   1751,
+   1095,
+   45333,
+   1588,
+   1418,
+   8490,
+   1557,
+   1418,
+   4180,
+   1327,
+   29317,
+   1476,
+   1263,
+   11205,
+   11069,
+   1418,
+   27766,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   6692,
+   1588,
+   1418,
+   58455,
+   1557,
+   6333,
+   27348,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   3711,
+   10274,
+   1418,
+   48897,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   37375,
+   23665,
+   2424,
+   1418,
+   21036,
+   1557,
+   10003,
+   27348,
+   6230,
+   3500,
+   11686,
+   6,
+   36,
+   3745,
+   69242,
+   1322,
+   7435,
+   1719,
+   1449,
+   1557,
+   1418,
+   2358,
+   23665,
+   37,
+   3,
+   93159,
+   1885,
+   55793,
+   1128,
+   1418,
+   27884,
+   1321,
+   1034,
+   1453,
+   1098,
+   137829,
+   1853,
+   1098,
+   1062,
+   2018,
+   1558,
+   1121,
+   1039,
+   4
+  ]
+ }
+}
