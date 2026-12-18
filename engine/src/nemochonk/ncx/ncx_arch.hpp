@@ -68,6 +68,7 @@ struct ArchConfig {
     float dcut = 0.22f;
     int max_draft_slots = 4;
     // --- expert kernels, int8 dp4a path (ncx_sm86_experts.cuh): activation quantised per 128-block, weights decoded to packed int8 ---
+    bool trunk_dp = false;      // dp4a single-token trunk GEMV with 16-bit activation planes (ncx_sm86_trunk.cuh)
     int expert_i8 = 0;          // 0 float kernels, 1 int8 activations, 2 16-bit activations (two int8 planes)
     // --- misc ---
     int default_tmax = 512;     // prefill chunk (tokens) when --tmax is not given
@@ -119,7 +120,16 @@ inline ArchConfig arch_table(ArchClass c) {
             break;
         case ArchClass::BW_SMALL: k.source = "COPY of BW-big (PRO 6000), not measured: fewer SMs / smaller L2 (nc-vast)"; break;
         case ArchClass::ADA: k.source = "COPY of BW-big (PRO 6000), not measured (nc-vast)"; break;
-        case ArchClass::AMPERE: k.source = "COPY of BW-big (PRO 6000), not measured (nc-sm86)"; k.default_tmax = 256; break;
+        case ArchClass::AMPERE:
+            // RTX 3090 (Vast, EPYC 7B12, PCIe4 x16), Compact + Ultra, 12-18: kbench layer-call 103-144 us -> 53-58 us with the dp4a expert path (16-bit activations,
+            // golden unchanged); the launch shapes only matter for the float path (kept at the measured best 2 / 2); default_tmax is re-measured below.
+            k.measured = true;
+            k.source = "RTX 3090 sm_86 (82 SMs, 6 MiB L2, PCIe4 x16) nc-sm86 12-18";
+            k.expert_i8 = 2;
+            k.w1_rows_per_warp = 2;
+            k.w2_passes = 2;
+            k.default_tmax = 1024;  // 3090 Compact prefill 4096: tmax 128 272, 256 369, 512 480, 1024 593, 2048 680 tok/s (decode 90.5 / 90.2 / 89.8 / 89.5 / 88.8)
+            break;
         case ArchClass::GB10: k.source = "COPY of BW-big (PRO 6000), not measured: UMA, 48 SMs (nc-spark)"; break;
         case ArchClass::TURING:
         case ArchClass::VOLTA:
@@ -148,6 +158,7 @@ inline void arch_apply_env(ArchConfig& k) {
     if (const char* v = std::getenv("NCX_DCUT")) k.dcut = (float)std::atof(v);
     k.default_tmax = env_int("NCX_TMAX", k.default_tmax);
     k.expert_i8 = env_int("NCX_EXP_I8", k.expert_i8);
+    k.trunk_dp = env_int("NCX_TRUNK_DP", k.trunk_dp ? 1 : 0) != 0;
     if (const char* v = std::getenv("NCX_EXPERT_INT8")) k.expert_int8 = std::atoi(v) != 0;
     if (k.w1_rows_per_warp != 1 && k.w1_rows_per_warp != 2 && k.w1_rows_per_warp != 4) k.w1_rows_per_warp = 4;
     if (k.w2_passes != 1 && k.w2_passes != 2 && k.w2_passes != 4) k.w2_passes = 4;
