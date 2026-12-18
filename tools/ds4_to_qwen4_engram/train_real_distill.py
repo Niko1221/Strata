@@ -334,9 +334,10 @@ def main() -> int:
     tr_e14 = torch.from_numpy(e14_all[:n_train])
     tr_q4 = torch.from_numpy(q4_all[:n_train])
 
-    va_e1 = torch.from_numpy(e1_all[n_train:]).to(device=device, dtype=torch.float32)
-    va_e14 = torch.from_numpy(e14_all[n_train:]).to(device=device, dtype=torch.float32)
-    va_q4 = torch.from_numpy(q4_all[n_train:]).to(device=device, dtype=torch.float32)
+    # Keep validation tensors on CPU to stay well under tight VRAM (<850 MiB free on cuda:1)
+    va_e1 = torch.from_numpy(e1_all[n_train:])
+    va_e14 = torch.from_numpy(e14_all[n_train:])
+    va_q4 = torch.from_numpy(q4_all[n_train:])
 
     model = Ds4ToQwen4PleDistillAdapter(
         d_src=6144, d_out=2048, hidden=args.hidden, dropout=args.dropout
@@ -355,25 +356,36 @@ def main() -> int:
         return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog))
 
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda)
+    use_amp = device.type == "cuda"
 
     @torch.no_grad()
     def eval_val() -> dict[str, float]:
         model.eval()
-        # Chunked val eval to stay well within 2.4 GB free VRAM
-        preds = []
-        for i in range(0, len(va_q4), 512):
-            preds.append(model(va_e1[i : i + 512], va_e14[i : i + 512]))
-        pred = torch.cat(preds, dim=0)
-
-        mse_emb = float(F.mse_loss(pred, va_q4).item())
-        cos_emb = float(F.cosine_similarity(pred, va_q4, dim=-1).mean().item())
-        pv, tv = F.linear(pred, w_val), F.linear(va_q4, w_val)
-        pk, tk = F.linear(pred, w_key), F.linear(va_q4, w_key)
-        mse_val = float(F.mse_loss(pv, tv).item())
-        cos_val = float(F.cosine_similarity(pv, tv, dim=-1).mean().item())
-        cos_key = float(F.cosine_similarity(pk, tk, dim=-1).mean().item())
-        kl_val = float(subspace_kl(pv, tv, temp=1.0).item())
-        kl_key = float(subspace_kl(pk, tk, temp=1.0).item())
+        n_val = len(va_q4)
+        mse_emb_s = cos_emb_s = mse_val_s = cos_val_s = cos_key_s = kl_val_s = kl_key_s = 0.0
+        for i in range(0, n_val, 256):
+            ce1 = va_e1[i : i + 256].to(device=device, dtype=torch.float32)
+            ce14 = va_e14[i : i + 256].to(device=device, dtype=torch.float32)
+            cq4 = va_q4[i : i + 256].to(device=device, dtype=torch.float32)
+            bs = len(cq4)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                pred = model(ce1, ce14).float()
+            pv, tv = F.linear(pred, w_val), F.linear(cq4, w_val)
+            pk, tk = F.linear(pred, w_key), F.linear(cq4, w_key)
+            mse_emb_s += float(F.mse_loss(pred, cq4).item()) * bs
+            cos_emb_s += float(F.cosine_similarity(pred, cq4, dim=-1).sum().item())
+            mse_val_s += float(F.mse_loss(pv, tv).item()) * bs
+            cos_val_s += float(F.cosine_similarity(pv, tv, dim=-1).sum().item())
+            cos_key_s += float(F.cosine_similarity(pk, tk, dim=-1).sum().item())
+            kl_val_s += float(subspace_kl(pv, tv, temp=1.0).item()) * bs
+            kl_key_s += float(subspace_kl(pk, tk, temp=1.0).item()) * bs
+        mse_emb = mse_emb_s / n_val
+        cos_emb = cos_emb_s / n_val
+        mse_val = mse_val_s / n_val
+        cos_val = cos_val_s / n_val
+        cos_key = cos_key_s / n_val
+        kl_val = kl_val_s / n_val
+        kl_key = kl_key_s / n_val
         score = mse_emb + mse_val + kl_val
         model.train()
         return {
@@ -393,7 +405,7 @@ def main() -> int:
     best_score = float("inf")
     best_epoch = 0
     best_eval = init_eval
-    best_sd = copy.deepcopy(model.state_dict())
+    best_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
 
     t_tr = time.perf_counter()
     history = [{"epoch": 0, **init_eval}]
@@ -411,14 +423,16 @@ def main() -> int:
             bq4 = tr_q4[idx].to(device=device, dtype=torch.float32)
 
             opt.zero_grad(set_to_none=True)
-            pred = model(be1, be14)
-            pv, tv = F.linear(pred, w_val), F.linear(bq4, w_val)
-            pk, tk = F.linear(pred, w_key), F.linear(bq4, w_key)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                pred = model(be1, be14)
+                pv, tv = F.linear(pred, w_val), F.linear(bq4, w_val)
+                pk, tk = F.linear(pred, w_key), F.linear(bq4, w_key)
+            pred_f, pv_f, tv_f, pk_f, tk_f = pred.float(), pv.float(), tv.float(), pk.float(), tk.float()
 
-            loss_emb = F.mse_loss(pred, bq4) + 0.5 * (1.0 - F.cosine_similarity(pred, bq4, dim=-1).mean())
-            loss_val = F.mse_loss(pv, tv) + 0.5 * (1.0 - F.cosine_similarity(pv, tv, dim=-1).mean())
-            loss_key = 0.5 * F.mse_loss(pk, tk) + 0.25 * (1.0 - F.cosine_similarity(pk, tk, dim=-1).mean())
-            loss_kl = 2.0 * subspace_kl(pv, tv, temp=1.0) + 1.0 * subspace_kl(pk, tk, temp=1.0)
+            loss_emb = F.mse_loss(pred_f, bq4) + 0.5 * (1.0 - F.cosine_similarity(pred_f, bq4, dim=-1).mean())
+            loss_val = F.mse_loss(pv_f, tv_f) + 0.5 * (1.0 - F.cosine_similarity(pv_f, tv_f, dim=-1).mean())
+            loss_key = 0.5 * F.mse_loss(pk_f, tk_f) + 0.25 * (1.0 - F.cosine_similarity(pk_f, tk_f, dim=-1).mean())
+            loss_kl = 2.0 * subspace_kl(pv_f, tv_f, temp=1.0) + 1.0 * subspace_kl(pk_f, tk_f, temp=1.0)
             loss = loss_emb + loss_val + loss_key + loss_kl
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -433,7 +447,7 @@ def main() -> int:
             best_score = ev["val_score"]
             best_epoch = ep
             best_eval = ev
-            best_sd = copy.deepcopy(model.state_dict())
+            best_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
 
         if ep in (1, 5, 10, 15, 20, 25, args.epochs):
             history.append({"epoch": ep, **ev})
@@ -442,7 +456,7 @@ def main() -> int:
     tr_s = time.perf_counter() - t_tr
 
     # Restore best-validation checkpoint before export
-    model.load_state_dict(best_sd)
+    model.load_state_dict({k: v.to(device) for k, v in best_sd.items()})
     print(f"[4/4] Exporting BEST-VAL checkpoint (epoch {best_epoch})...", flush=True)
     d4q4_path = model.export_d4q4_v2(OUT_REAL_DIR / "ds4_to_qwen4_ple_distill.d4q4")
     st_path = OUT_REAL_DIR / "ds4_to_qwen4_ple_distill.safetensors"
@@ -478,7 +492,7 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except BaseException:
+    except Exception:
         import traceback
         OUT_REAL_DIR.mkdir(parents=True, exist_ok=True)
         (OUT_REAL_DIR / "error.txt").write_text(traceback.format_exc(), encoding="utf-8")
