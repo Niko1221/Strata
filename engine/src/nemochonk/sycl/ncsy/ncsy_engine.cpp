@@ -74,7 +74,14 @@ void Engine::load(const Opts& op) {
     size_t maxbody = 0;
     for (auto& e : ents) maxbody = std::max<size_t>(maxbody, e.body_bytes);
     scratch_bytes = maxbody;
-    for (int i = 0; i < 2; ++i) scratch[i] = dalloc<uint8_t>(scratch_bytes);
+    for (int i = 0; i < kScratch; ++i) scratch[i] = dalloc<uint8_t>(scratch_bytes);
+    items_d = dalloc<MultiItem>(20);
+    items_h = static_cast<MultiItem*>(sycl::malloc_host(20 * sizeof(MultiItem), q));
+    xin10 = dalloc<float>(10 * 768);
+    h10 = dalloc<float>(10 * 4096);
+    uniform_flags = !ents.empty();
+    for (auto& e : ents) if (e.flags != 3) uniform_flags = false;
+    std::fprintf(stderr, "[ncsy] expert flags uniform (FWHT on w1 and w2): %d\n", uniform_flags ? 1 : 0);
     double fg = free_gib();
     double budget = fg > 0 ? fg - o.reserve_gib : 20.0;
     if (o.pool_gib >= 0) budget = std::min(budget, o.pool_gib);
@@ -82,12 +89,9 @@ void Engine::load(const Opts& op) {
     if (!ents.empty() && budget > 0.1) {
         std::vector<int> order(ents.size());
         std::iota(order.begin(), order.end(), 0);
-        std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
-            float pa, pb;
-            std::memcpy(&pa, &ents[a].aux1, 4);
-            std::memcpy(&pb, &ents[b].aux1, 4);
-            return pa > pb;
-        });
+        // residency prior: Section 2 strp_prior_f32 [28][512] at the start of the section (Section 3 aux0/aux1 are the w1/w2 byte lengths)
+        const float* prior = reinterpret_cast<const float*>(mf.p + sec[2][0]);
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return prior[a] > prior[b]; });
         const size_t chunk_sz = 1u << 30;
         uint8_t* cur_chunk = nullptr;
         size_t used = 0, cap = 0;
@@ -143,6 +147,8 @@ void Engine::alloc_state() {
     logits = dalloc<float>(static_cast<size_t>(64) * V);
     ids_d = dalloc<int32_t>(C); idx_d = dalloc<int32_t>(C * 10); rows_d = dalloc<int32_t>(C * 10); pos_d = dalloc<int32_t>(C * 10);
     am_d = dalloc<int32_t>(16); sel_d = dalloc<int32_t>(C * 2048);
+    qin = dalloc<float>(C * 3072); qi = dalloc<float>(C * 512); wi = dalloc<float>(C * 4);
+    scores = dalloc<float>(C * static_cast<size_t>(o.max_ctx));
     cur = st_a; alt = st_b;
     reset();
 }
@@ -154,13 +160,13 @@ void Engine::reset() {
     q.wait();
 }
 
-uint8_t* Engine::expert_slab(int slot, int e, const ExpertEntry*& en) {
+uint8_t* Engine::expert_slab(int slot, int e, const ExpertEntry*& en, int scratch_slot) {
     const int i = slot * 512 + e;
     en = &ents[i];
     if (exp_dev[i]) { ++n_hit; return exp_dev[i]; }
     ++n_miss;
-    uint8_t* d = scratch[scratch_next];
-    scratch_next ^= 1;
+    if (scratch_slot < 0) { scratch_slot = scratch_next; scratch_next = (scratch_next + 1) % 2; }
+    uint8_t* d = scratch[scratch_slot];
     q.memcpy(d, sec4 + en->body_off, en->body_bytes);
     return d;
 }
@@ -212,7 +218,13 @@ void Engine::dsa_layer(int lid, int Tn) {
     const int kvlen = past + Tn;
     const int32_t* sel = nullptr;
     if (kvlen > 2048) {
-        throw std::runtime_error("DSA top-2048 indexer path not implemented yet (context > 2048)");
+        layernorm_rows(q, xa, reinterpret_cast<const float*>(T(pf + "indexer.q_input_norm.weight").dev), reinterpret_cast<const float*>(T(pf + "indexer.q_input_norm.bias").dev), qin, Tn, D, 1e-6f);
+        { const Tensor& t = T(pf + "indexer.wq_b.weight"); gemv(q, t.code, t.dev, t.rows, t.cols, qin, qi, Tn, e8p); }
+        { const Tensor& t = T(pf + "indexer.weights_proj.weight"); gemv(q, t.code, t.dev, t.rows, t.cols, xa, wi, Tn, e8p); }
+        scale_inplace(q, wi, static_cast<size_t>(Tn) * 4, 0.04419417382415922f);  // 512^-0.5
+        dsa_scores(q, qi, wi, ikc[di], scores, static_cast<size_t>(o.max_ctx), Tn, past);
+        dsa_topk(q, scores, static_cast<size_t>(o.max_ctx), sel_d, Tn, past, 2048);
+        sel = sel_d;
     }
     dsa_attn(q, qd, kc[di], vc[di], sel, 2048, ato, Tn, past);
     GEMV_T(pf + "wo.weight", ato, um, Tn);
@@ -238,28 +250,56 @@ void Engine::moe_layer(int lid, int Tn) {
     q.memcpy(idx.data(), idx_d, idx.size() * 4).wait();
     tick("moe_route", t0);
     t0 = now_s();
-    // group (t,j) by expert
+    if (Tn == 1 && uniform_flags) {
+        const ExpertEntry* en[10];
+        uint8_t* slab[10];
+        for (int j = 0; j < 10; ++j) slab[j] = expert_slab(slot, idx[j], en[j], j);
+        for (int j = 0; j < 10; ++j) {
+            items_h[j] = MultiItem{slab[j], xin10 + j * 768, h10 + j * 4096, en[j]->w1_code, 0};
+            items_h[10 + j] = MultiItem{slab[j] + en[j]->w2_off, h10 + j * 4096, eo + j * 768, en[j]->w2_code, 0};
+        }
+        q.memcpy(items_d, items_h, 20 * sizeof(MultiItem));
+        replicate_row(q, zin, xin10, 10, 768);
+        uint32_t m1 = 0, m2 = 0;  // MXFP4 expert slabs are NOT rotated even though the pack sets flags=3 on every slab (found by nc-cuda)
+        for (int j = 0; j < 10; ++j) {
+            if ((en[j]->flags & 1) && en[j]->w1_code != C_MXFP4) m1 |= 1u << j;
+            if ((en[j]->flags & 2) && en[j]->w2_code != C_MXFP4) m2 |= 1u << j;
+        }
+        fwht128(q, xin10, 10 * 6, m1, 6);
+        gemv_multi(q, items_d, 10, 4096, 768, e8p);
+        relu2(q, h10, 10 * 4096);
+        fwht128(q, h10, 10 * 32, m2, 32);
+        gemv_multi(q, items_d + 10, 10, 768, 4096, e8p);
+    } else {
+    // group (t,j) by expert; one upload of all row/position lists, then no host waits between experts (in-order queue)
     std::vector<std::vector<int32_t>> byexp(512);
     for (int t = 0; t < Tn; ++t) for (int j = 0; j < 10; ++j) byexp[idx[static_cast<size_t>(t) * 10 + j]].push_back(t * 10 + j);
+    std::vector<int32_t> rows_all, pos_all;
+    rows_all.reserve(static_cast<size_t>(Tn) * 10);
+    pos_all.reserve(static_cast<size_t>(Tn) * 10);
+    std::vector<int> off(513, 0);
     for (int e = 0; e < 512; ++e) {
-        const auto& lst = byexp[e];
-        if (lst.empty()) continue;
-        const int R = static_cast<int>(lst.size());
+        off[e] = static_cast<int>(rows_all.size());
+        for (int p : byexp[e]) { rows_all.push_back(p / 10); pos_all.push_back(p); }
+    }
+    off[512] = static_cast<int>(rows_all.size());
+    q.memcpy(rows_d, rows_all.data(), rows_all.size() * 4);
+    q.memcpy(pos_d, pos_all.data(), pos_all.size() * 4);
+    int miss_slot = 0;
+    for (int e = 0; e < 512; ++e) {
+        const int R = off[e + 1] - off[e];
+        if (R == 0) continue;
         const ExpertEntry* en;
-        const uint8_t* slab = expert_slab(slot, e, en);
-        std::vector<int32_t> rows(R);
-        for (int r = 0; r < R; ++r) rows[r] = lst[r] / 10;
-        q.memcpy(rows_d, rows.data(), R * 4);
-        q.memcpy(pos_d, lst.data(), R * 4);
-        gather_rows(q, zin, rows_d, xin, R, 768);
-        if (en->flags & 1) fwht128(q, xin, static_cast<size_t>(R) * 6);
+        const uint8_t* slab = expert_slab(slot, e, en, exp_dev[slot * 512 + e] ? -1 : (miss_slot++ % kScratch));
+        gather_rows(q, zin, rows_d + off[e], xin, R, 768);
+        if ((en->flags & 1) && en->w1_code != C_MXFP4) fwht128(q, xin, static_cast<size_t>(R) * 6);
         gemv(q, en->w1_code, slab, 4096, 768, xin, hbuf, R, e8p);
         relu2(q, hbuf, static_cast<size_t>(R) * 4096);
-        if (en->flags & 2) fwht128(q, hbuf, static_cast<size_t>(R) * 32);
+        if ((en->flags & 2) && en->w2_code != C_MXFP4) fwht128(q, hbuf, static_cast<size_t>(R) * 32);
         gemv(q, en->w2_code, slab + en->w2_off, 768, 4096, hbuf, obuf, R, e8p);
-        scatter_rows(q, obuf, pos_d, eo, R, 768);
-        // the in-order queue keeps rows_d/pos_d valid for this expert only until the next memcpy: force completion of the pair
-        q.wait();
+        scatter_rows(q, obuf, pos_d + off[e], eo, R, 768);
+    }
+    q.wait();
     }
     tick("moe_experts", t0);
     t0 = now_s();
@@ -339,6 +379,22 @@ void Engine::prefill_chunk(const int32_t* ids, int n, bool want_logits, int nlog
         if (trace) trace_state(*this, lids[bi], n, "block");
     }
     past += n;
+    if (all_cb) {
+        // logits of every position of this chunk, 32 rows at a time (golden / KL runs)
+        float a[3];
+        for (int s = 0; s < 3; ++s) a[s] = static_cast<float>(sigm(hostf("wide_residual_readout.read_logit", s)));
+        const Tensor& to = T("output.weight");
+        std::vector<float> host(static_cast<size_t>(32) * V);
+        for (int r0 = 0; r0 < n; r0 += 32) {
+            const int nr = std::min(32, n - r0);
+            wide_read_rms(q, cur + static_cast<size_t>(r0) * 3 * D, a[0], a[1], a[2], reinterpret_cast<const float*>(T("norm.weight").dev), hfin, nr, D, 1e-5f);
+            if (to.fwht) fwht128(q, hfin, static_cast<size_t>(nr) * (D / 128));
+            gemv(q, to.code, to.dev, to.rows, to.cols, hfin, logits, nr, e8p);
+            q.memcpy(host.data(), logits, static_cast<size_t>(nr) * V * 4).wait();
+            all_cb(host.data(), past - n + r0, nr);
+        }
+        return;
+    }
     if (want_logits) {
         const double t0 = now_s();
         float a[3];

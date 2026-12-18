@@ -1,12 +1,24 @@
 # ncsy: Intel SYCL engine for NemoChonk-Nano-95B-A7B (.strata v3.1).  Standalone build:
 #   cmake -S engine/src/nemochonk/sycl/ncsy -B build -G Ninja -DCMAKE_CXX_COMPILER=icx -DNCSY_TARGETS=intel_gpu_bmg_g31
+# NCSY_WITH_PACK_KERNELS=ON also compiles + links the pack's own SYCL kernel files (../nemochonk_sy_*.cpp) so that `ncsy --spills`
+# reports the spill size of every kernel of both sets.
 cmake_minimum_required(VERSION 3.24)
 project(ncsy LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(NCSY_TARGETS "intel_gpu_bmg_g31" CACHE STRING "SYCL AOT device targets")
-set(NCSY_EXTRA_FLAGS "" CACHE STRING "extra compile+link flags (e.g. spill reports)")
-add_executable(ncsy ncsy_main.cpp ncsy_engine.cpp)
+set(NCSY_EXTRA_FLAGS "" CACHE STRING "extra compile+link flags")
+option(NCSY_WITH_PACK_KERNELS "also build the pack's own SYCL kernels into the binary" ON)
+get_filename_component(_ncroot "${CMAKE_CURRENT_SOURCE_DIR}/../../../.." ABSOLUTE)  # engine/
+set(_srcs ncsy_main.cpp ncsy_engine.cpp)
+if(NCSY_WITH_PACK_KERNELS)
+  foreach(k core k_gdp k_dsa k_moe_xmx k_spec)
+    list(APPEND _srcs ${CMAKE_CURRENT_SOURCE_DIR}/../nemochonk_sy_${k}.cpp)
+  endforeach()
+endif()
+add_executable(ncsy ${_srcs})
+target_include_directories(ncsy PRIVATE ${_ncroot}/include/strata/sycl_compat ${_ncroot}/include ${_ncroot}/src/nemochonk)
+target_compile_definitions(ncsy PRIVATE STRATA_USE_SYCL=1)
 if(WIN32)
   target_compile_definitions(ncsy PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
   target_compile_options(ncsy PRIVATE /fsycl /O2 /fp:precise "-fsycl-targets=${NCSY_TARGETS}")

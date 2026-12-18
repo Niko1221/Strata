@@ -21,10 +21,75 @@ static void topk64(const float* l, int V, int32_t* ids, float* vals, float* lse)
     for (int i = 0; i < 64; ++i) { ids[i] = ix[i]; vals[i] = l[ix[i]]; }
 }
 
+// unit check of the top-2048 selection kernel against a CPU selection (ties included)
+static int selftest_topk() {
+    sycl::queue q(sycl::gpu_selector_v, sycl::property_list{sycl::property::queue::in_order()});
+    const int T = 4, past = 3000, stride = 8192, k = 2048;
+    std::vector<float> sc(static_cast<size_t>(T) * stride, 0.f);
+    uint32_t s = 12345u;
+    for (auto& v : sc) { s = s * 1664525u + 1013904223u; v = static_cast<float>(static_cast<int>(s >> 20) % 400 - 200) * 0.25f; }  // many ties
+    float* d = sycl::malloc_device<float>(sc.size(), q);
+    int32_t* sel = sycl::malloc_device<int32_t>(static_cast<size_t>(T) * k, q);
+    q.memcpy(d, sc.data(), sc.size() * 4).wait();
+    ncsy::dsa_topk(q, d, stride, sel, T, past, k);
+    std::vector<int32_t> hs(static_cast<size_t>(T) * k);
+    q.memcpy(hs.data(), sel, hs.size() * 4).wait();
+    int bad = 0;
+    for (int t = 0; t < T; ++t) {
+        const int n = past + t + 1;
+        std::vector<float> v(sc.begin() + static_cast<size_t>(t) * stride, sc.begin() + static_cast<size_t>(t) * stride + n);
+        std::vector<float> sorted = v;
+        std::nth_element(sorted.begin(), sorted.begin() + (k - 1), sorted.end(), std::greater<float>());
+        const float thr = sorted[k - 1];
+        int gt = 0;
+        for (float x : v) gt += x > thr;
+        std::vector<char> seen(n, 0);
+        int cgt = 0, ceq = 0, dup = 0, oob = 0, other = 0;
+        for (int j = 0; j < k; ++j) {
+            const int i = hs[static_cast<size_t>(t) * k + j];
+            if (i < 0 || i >= n) { ++oob; continue; }
+            if (seen[i]) ++dup;
+            seen[i] = 1;
+            if (v[i] > thr) ++cgt; else if (v[i] == thr) ++ceq; else ++other;
+        }
+        const bool ok = (cgt == gt && ceq == k - gt && !dup && !oob && !other);
+        std::printf("topk t=%d n=%d thr=%.3f gt=%d  got gt=%d eq=%d dup=%d oob=%d below=%d  %s\n", t, n, thr, gt, cgt, ceq, dup, oob, other, ok ? "OK" : "FAIL");
+        bad += !ok;
+    }
+    return bad;
+}
+
+// every kernel of the binary: spill memory (bytes) and the compiled sub-group size, from the Level Zero module properties
+static int report_spills() {
+    sycl::queue q(sycl::gpu_selector_v);
+    auto dev = q.get_device();
+    int n = 0, spilled = 0;
+    size_t worst = 0;
+    for (auto& id : sycl::get_kernel_ids()) {
+        try {
+            auto kb = sycl::get_kernel_bundle<sycl::bundle_state::executable>(q.get_context(), {id});
+            auto k = kb.get_kernel(id);
+            const size_t sp = k.get_info<sycl::ext::intel::info::kernel_device_specific::spill_memory_size>(dev);
+            const size_t priv = k.get_info<sycl::info::kernel_device_specific::private_mem_size>(dev);
+            const size_t sgs = k.get_info<sycl::info::kernel_device_specific::compile_sub_group_size>(dev);
+            ++n;
+            if (sp) { ++spilled; worst = std::max(worst, sp); }
+            std::printf("kernel spill=%zu private=%zu sg=%zu %s\n", sp, priv, sgs, id.get_name());
+        } catch (const std::exception& e) {
+            std::printf("kernel ? %s (%s)\n", id.get_name(), e.what());
+        }
+    }
+    std::printf("SPILL SUMMARY kernels=%d with_spills=%d worst_spill_bytes=%zu\n", n, spilled, worst);
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i) if (std::string(argv[i]) == "--selftest-topk") return selftest_topk() ? 1 : 0;
+    for (int i = 1; i < argc; ++i) if (std::string(argv[i]) == "--spills") return report_spills();
     Opts o;
     std::string prompts, dump;
     int gen = 16, bench_prefill = 0, bench_decode = 0;
+    bool golden = false;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto nx = [&]() -> std::string { if (i + 1 >= argc) { std::fprintf(stderr, "missing value for %s\n", a.c_str()); std::exit(2); } return argv[++i]; };
@@ -38,6 +103,7 @@ int main(int argc, char** argv) {
         else if (a == "--pool-gib") o.pool_gib = std::atof(nx().c_str());
         else if (a == "--reserve-gib") o.reserve_gib = std::atof(nx().c_str());
         else if (a == "--prof") o.prof = true;
+        else if (a == "--golden") golden = true;
         else if (a == "--bench-prefill") bench_prefill = std::atoi(nx().c_str());
         else if (a == "--bench-decode") bench_decode = std::atoi(nx().c_str());
         else { std::fprintf(stderr, "unknown arg %s\n", a.c_str()); return 2; }
@@ -60,6 +126,24 @@ int main(int argc, char** argv) {
                 while (ss >> x) ids.push_back(x);
                 if (ids.empty()) continue;
                 E.reset();
+                if (golden) {  // teacher-forced: top-64 + logsumexp of every position
+                    const double g0 = now_s();
+                    int32_t hdr[3] = {static_cast<int32_t>(name.size()), static_cast<int32_t>(ids.size()), static_cast<int32_t>(ids.size())};
+                    std::fwrite(hdr, 4, 3, df);
+                    std::fwrite(name.data(), 1, name.size(), df);
+                    E.all_cb = [&](const float* l, int, int nr) {
+                        for (int r = 0; r < nr; ++r) {
+                            int32_t tid[64]; float tv[64], lse;
+                            topk64(l + static_cast<size_t>(r) * V, V, tid, tv, &lse);
+                            std::fwrite(tid, 4, 64, df); std::fwrite(tv, 4, 64, df); std::fwrite(&lse, 4, 1, df);
+                        }
+                    };
+                    E.forward(ids.data(), static_cast<int>(ids.size()), nullptr, 0);
+                    E.all_cb = nullptr;
+                    std::printf("golden %s: %zu positions in %.1fs\n", name.c_str(), ids.size(), now_s() - g0);
+                    std::fflush(stdout);
+                    continue;
+                }
                 const double t0 = now_s();
                 std::vector<float> lg;
                 const int nlog = std::min<int>(64, static_cast<int>(ids.size()));

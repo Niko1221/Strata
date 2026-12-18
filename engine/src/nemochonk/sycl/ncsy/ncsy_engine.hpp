@@ -128,9 +128,13 @@ public:
 
     // expert residency
     std::vector<uint8_t*> exp_dev;  // per (slot*512+e): device pointer or null
-    uint8_t* scratch[2] = {nullptr, nullptr};
+    static constexpr int kScratch = 16;
+    uint8_t* scratch[kScratch] = {};
     size_t scratch_bytes = 0;
     int scratch_next = 0;
+    bool uniform_flags = false;
+    MultiItem *items_d = nullptr, *items_h = nullptr;
+    float *xin10 = nullptr, *h10 = nullptr;
     long n_hit = 0, n_miss = 0;
     size_t pool_bytes = 0, trunk_bytes = 0;
     int n_resident = 0;
@@ -143,6 +147,7 @@ public:
 
     // activation buffers
     int CH = 1024;
+    float *qin, *qi, *wi, *scores;
     float *st_a, *st_b, *st_m, *xa, *xb, *xt, *proj, *co, *qn, *kn, *beta, *decay, *gout, *gu, *qd, *ikr, *ato, *glog, *wts, *zin, *eo, *zr, *zn, *ur, *us, *um, *uf, *hbuf, *xin, *obuf, *emb, *hfin, *logits;
     int32_t *ids_d, *idx_d, *rows_d, *pos_d, *am_d, *sel_d;
 
@@ -184,8 +189,9 @@ public:
         return b;
     }
     void prefill_chunk(const int32_t* ids, int n, bool want_logits, int nlog);
+    std::function<void(const float* logits, int pos0, int nrows)> all_cb;  // when set, forward() returns the logits of every position through it
 
-    uint8_t* expert_slab(int slot, int e, const ExpertEntry*& en);
+    uint8_t* expert_slab(int slot, int e, const ExpertEntry*& en, int scratch_slot = -1);
     void sync() { q.wait(); }
 
     void run_block(int bi, int T, int pos0);
