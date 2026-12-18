@@ -53,8 +53,15 @@ int main() {
         const auto ex_lin = gfx11_discrete_exact_env(g, false, false);
         const auto ex_win = gfx11_discrete_exact_env(g, false, true);
         const auto wm     = gfx11_discrete_wmma_env(g, false);
+#if !(defined(STRATA_Q4_OPT) && defined(STRATA_USE_HIP))
         CHECK(ex_lin.size() == 24);
         CHECK(ex_win.size() == 26);
+        CHECK(has_kv(ex_lin, "STRATA_ATTN_LANECELL", "1"));
+#else
+        CHECK(ex_lin.size() == 23);   // the HIP Qwen4 (q4_lite) build: no STRATA_ATTN_LANECELL
+        CHECK(ex_win.size() == 25);
+        CHECK(!has_kv(ex_lin, "STRATA_ATTN_LANECELL", "1"));
+#endif
         CHECK(wm.size() == 12);
         CHECK(has_kv(ex_lin, "STRATA_GDN_HEAD", "1"));
         CHECK(has_kv(ex_lin, "STRATA_GDN_PP", "2"));
