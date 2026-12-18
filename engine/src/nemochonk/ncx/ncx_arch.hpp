@@ -64,6 +64,7 @@ struct ArchConfig {
     int scratch_min = 16, scratch_max = 128;  // ... clamped to [min, max] slots
     double reserve_gib = 0.375; // VRAM kept free beyond the plan
     float pin_frac = 0.f;       // pool mode: fraction of the hot slots (highest routing prior) that the LRU never evicts (nc-vast)
+    float cpu_off_link_gbs = 18.f;  // pool mode, CPU-expert auto policy: off when the measured pinned H2D bandwidth is at least this (GB/s)
     bool overlap_copy = false;  // pool mode: copy the missed experts on a second stream while the resident ones compute (nc-vast)
     // --- drafting policy ---
     bool drafting_default_on = false;  // DMTP-5 is off by default until it measures faster than plain decode on this class
@@ -157,6 +158,7 @@ inline void arch_apply_env(ArchConfig& k) {
     if (const char* v = std::getenv("NCX_RESERVE_GIB")) k.reserve_gib = std::atof(v);
     if (const char* v = std::getenv("NCX_OVERLAP")) k.overlap_copy = std::atoi(v) != 0;
     if (const char* v = std::getenv("NCX_PIN_FRAC")) k.pin_frac = (float)std::atof(v);
+    if (const char* v = std::getenv("NCX_CPU_LINK_GBS")) k.cpu_off_link_gbs = (float)std::atof(v);
     if (const char* v = std::getenv("NCX_DRAFT")) k.drafting_default_on = std::atoi(v) != 0;
     if (const char* v = std::getenv("NCX_DCUT")) k.dcut = (float)std::atof(v);
     k.default_tmax = env_int("NCX_TMAX", k.default_tmax);

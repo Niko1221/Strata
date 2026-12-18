@@ -213,6 +213,7 @@ struct Engine {
     // CPU compute of pool misses (decode): threads (-1 auto, 0 off), promotion threshold, host buffers
     std::unique_ptr<ncx::NcxCpuExpertPool> cpool;
     int cpu_threads = -1, cpu_admit = 3;
+    double link_gbs = 0;  // measured pinned H2D bandwidth at load (CPU-expert policy)
     std::vector<uint16_t> h_lat;
     std::vector<float> h_zf, h_ycpu;
     float* d_ycpu = nullptr;
@@ -833,6 +834,24 @@ void Engine::setup_experts() {
     {
         int thr = cpu_threads;
         if (thr < 0) thr = (std::thread::hardware_concurrency() >= 16) ? (int)std::min<unsigned>(16, std::thread::hardware_concurrency() / 2) : 0;
+        if (cpu_threads < 0 && thr > 0 && !std::getenv("NCX_CPU_EXPERTS")) {
+            // nc-vast: computing a miss on the CPU only pays when the host link is slow. On a fast link (PCIe 4 x16 / 5 x8 and up, measured
+            // 24-57 GB/s: 5090, 5080, 5070 Ti, 5070, 4090, 3090 x16) copying the slab beats the CPU GEMV; on PCIe 3 / x8 PCIe 4 (10-15 GB/s:
+            // 4070 Ti, 5060 Ti, 3090 x8) the CPU path wins by 7-13%.
+            void* hp = nullptr;
+            void* dp = nullptr;
+            const size_t nb = (size_t)64 << 20;
+            if (cudaMallocHost(&hp, nb) == cudaSuccess && cudaMalloc(&dp, nb) == cudaSuccess) {
+                cudaMemcpy(dp, hp, nb, cudaMemcpyHostToDevice);
+                const double tb = now_s();
+                for (int r = 0; r < 4; ++r) cudaMemcpy(dp, hp, nb, cudaMemcpyHostToDevice);
+                link_gbs = 4.0 * nb / (now_s() - tb) / 1e9;
+                if (link_gbs >= acfg.cpu_off_link_gbs) thr = 0;
+                std::fprintf(stderr, "[ncx] host link %.1f GB/s (pinned H2D): CPU experts %s (off at >= %.0f GB/s)\n", link_gbs, thr > 0 ? "on" : "off", acfg.cpu_off_link_gbs);
+            }
+            if (dp) cudaFree(dp);
+            if (hp) cudaFreeHost(hp);
+        }
         if (const char* v = std::getenv("NCX_CPU_EXPERTS")) thr = std::atoi(v);
         if (const char* v = std::getenv("NCX_CPU_ADMIT")) cpu_admit = std::max(1, std::atoi(v));
         if (thr > 0) {
