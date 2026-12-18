@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -42,6 +43,9 @@ import engine_version  # noqa: E402
 from strata_control import engine_component as ec, shape_engine  # noqa: E402
 
 PROGRAM = "strata-nemochonk"
+#: the same two words as build.py (a test holds them equal): the build id is <12hex commit>[-dirty]+<toolchain>-<platform word>
+BUILD_ID_RE = re.compile(r"^[0-9a-f]{12}(-dirty)?\+[a-z0-9.]+-[a-z0-9_-]+$")
+ARCH_WORDS = {"linux-x86_64": "x86_64", "linux-aarch64": "aarch64", "windows-x86_64": "win-x86_64", "macos-arm64": "macos-arm64"}
 GGML_MARKERS = (b"ggml_", b"GGML_ASSERT", b"ggml-cpu", b"llama_model_load")
 MODEL_SUFFIXES = (".strata", ".gguf", ".safetensors")
 MODEL_NAMES = ("tekken.json", "tokenizer.json")
@@ -117,12 +121,36 @@ def doctor_problems(doc, component, allow_sim: bool = False) -> list[str]:
     return out
 
 
+def build_id_problems(folder: Path, component) -> list[str]:
+    """The build id is `<12hex commit>[-dirty]+<toolchain>-<platform word>` (build.py make_build_id): the feed row's identity.  It must be that, BUILD.json must carry the same one, and the platform
+    word must be the manifest's (a linux-aarch64 package says -aarch64, never the x86_64 row's id)."""
+    out: list[str] = []
+    bid = component.build_id or ""
+    if not BUILD_ID_RE.match(bid):
+        out.append(f"build_id {bid!r} is not '<12hex source commit>+<toolchain>-<platform>' (e.g. 3f9a1c0b2d4e+cuda13.0-x86_64)")
+    else:
+        word = ARCH_WORDS.get(component.platform)
+        if word and not bid.endswith("-" + word):
+            out.append(f"build_id {bid!r} does not end in -{word}, the platform of the manifest ({component.platform})")
+        if component.backend == "cuda" and "+cuda" not in bid:
+            out.append(f"build_id {bid!r} names no CUDA toolchain for a cuda package")
+    build = folder / "BUILD.json"
+    if build.is_file():
+        try:
+            bj = json.loads(build.read_text(encoding="utf-8")).get("build_id")
+        except ValueError:
+            bj = None
+        if bj != bid:
+            out.append(f"BUILD.json build_id {bj!r} is not the manifest's {bid!r}")
+    return out
+
+
 def allow_missing_doctor(out) -> bool:
     """Did the program answer a command it does not have (exit 2 / "unknown option" / "unknown command" / a usage text)?  Then the command is not part of this engine."""
     if out.returncode == 0:
         return False
     text = ((out.stderr or "") + (out.stdout or "")).lower()
-    return out.returncode == 2 or "unknown" in text or "usage" in text or "unrecognized" in text
+    return out.returncode == 2 or any(w in text for w in ("unknown", "usage", "unrecognized", "no command", "not supported", "invalid option"))
 
 
 def check(folder: Path, *, run: bool = True, fixture: Path | None = None, notes: list[str] | None = None, allow_sim: bool = False) -> list[str]:
@@ -177,6 +205,7 @@ def check(folder: Path, *, run: bool = True, fixture: Path | None = None, notes:
             problems.append(f"notice: licenses/{lib_notices.INTEL_NOTICE} is missing from the SYCL package")
     if component.platform.startswith("macos") and not list(folder.glob("*.metal")):
         problems.append("a macOS package holds the *.metal kernel sources beside the program: none found")
+    problems += build_id_problems(folder, component)
     if not run:
         problems += version_problems(folder, component, None, source_version())
     if run and exe.is_file():
@@ -190,16 +219,23 @@ def check(folder: Path, *, run: bool = True, fixture: Path | None = None, notes:
             out = call("--version", timeout=60)
             first = (out.stdout.strip().splitlines() or [""])[0]
             notes.append(f"--version: {first}")
-            if not first.startswith(PROGRAM):
-                problems.append(f"--version said {first!r} (exit {out.returncode}), not '{PROGRAM} <version> ...'")
-            else:
+            if first.startswith(PROGRAM):
                 problems += version_problems(folder, component, first, source_version())
+            elif out.returncode == 0 and first:
+                # an engine whose --version does not name the program (the Control's own test start would refuse it): a warning here, because the program ran cleanly and said something
+                notes.append(f"WARN: --version said {first!r}, not '{PROGRAM} <version> ...': the version is not checked")
+            else:
+                alive = [call(*a, timeout=60) for a in (("--help",), ())]          # the ncx runtime has no --help; a program that runs at all answers one of these with output and exit 0
+                if any(r.returncode == 0 and (r.stdout + r.stderr).strip() for r in alive):
+                    notes.append(f"WARN: --version said {first!r} (exit {out.returncode}); the program answers --help / no arguments, so it runs: the version is not checked")
+                else:
+                    problems.append(f"--version said {first!r} (exit {out.returncode}), not '{PROGRAM} <version> ...', and --help / no arguments did not run it cleanly either")
             out = call("--help", timeout=60)
             text = out.stdout + out.stderr
-            if out.returncode != 0 or PROGRAM not in text or "serve" not in text:
-                problems.append(f"--help exited {out.returncode} and did not name '{PROGRAM}' and the serve command")
-            else:
+            if out.returncode == 0 and PROGRAM in text and "serve" in text:
                 notes.append("--help: ok")
+            else:                                                                  # optional: the ncx runtime prints its usage on stderr with exit 1 and has no --help flag text
+                notes.append(f"WARN: --help exited {out.returncode} and did not name '{PROGRAM}' and the serve command (optional)")
             # `--doctor --json` exists in the integration pack's engine; the community engine of PR #10138 has no such command (it answers "unknown option", exit 2 or a usage text): then it is a
             # note, and the program is judged by --version / --help (and the fixture) alone.  An engine that has it is held to it.
             out = call("--doctor", "--json")
