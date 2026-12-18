@@ -1,0 +1,163 @@
+#pragma once
+#include "strata/execution/runtime_policy.hpp"
+#include "strata/spec/window_rule.hpp"
+#include "strata/prefill/routed_stream.hpp"
+#include <atomic>
+#include <map>
+#include <mutex>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string_view>
+#include <memory>
+#if defined(__APPLE__)
+#include <crt_externs.h>
+#elif !defined(_WIN32)
+#include <unistd.h>
+#endif
+namespace strata::program {
+class RuntimeConfig {
+    mutable std::mutex mu_;
+    mutable std::map<std::string,std::string,std::less<>> values_;
+    inline static std::atomic<const RuntimeConfig*> bound_{nullptr};
+    static bool tracked(std::string_view k){
+        return k.starts_with("STRATA_") || k=="CUDA_LAUNCH_BLOCKING" ||
+               k=="DEBUG_HIP_DYNAMIC_QUEUES" || k=="GPU_MAX_HW_QUEUES" ||
+               k=="GPU_PINNED_MIN_XFER_SIZE";
+    }
+    const char* lookup(const char* name) const {
+        if(!name || !*name)return nullptr;
+        std::lock_guard<std::mutex> lock(mu_);
+        auto it=values_.find(name);
+        return it==values_.end()?nullptr:it->second.c_str();
+    }
+    void insert_default(const char* key,const char* val) const {
+        if(!key || !*key || !val || !tracked(key))return;
+        std::lock_guard<std::mutex> lock(mu_);
+        values_.emplace(key,val);
+    }
+public:
+    explicit RuntimeConfig(char* const* settings) {
+        for(auto e=settings;e && *e;++e){
+            std::string_view full(*e);
+            const auto pos=full.find('=');
+            if(pos!=full.npos && tracked(full.substr(0,pos)))
+                values_.emplace(std::string(full.substr(0,pos)),std::string(full.substr(pos+1)));
+        }
+    }
+    std::optional<execution::RuntimePolicy> resolve(int width,const memory::Placement& facts,
+              execution::ProjectionQualification qualification,int64_t block,int64_t fixed_chunk=0,
+              std::optional<operations::PreparedPrefill> prepared={}) const {
+        execution::RuntimePolicy p;
+        bool malformed=false;
+        auto flag=[&](const char* name,bool d=false){
+            const char* v=lookup(name);
+            if(!v)return d;
+            if(!std::strcmp(v,"1"))return true;
+            if(!std::strcmp(v,"0"))return false;
+            malformed=true;return false;
+        };
+        auto number=[&](const char* name)->std::optional<int>{
+            const char* v=lookup(name);
+            if(!v || !*v)return {};
+            char* tail=nullptr;
+            long n=std::strtol(v,&tail,10);
+            if(*tail || n<-1000000 || n>1000000)malformed=true;
+            return static_cast<int>(n);
+        };
+        const auto dense=lookup("STRATA_DENSE_I8_TC");
+        p.dense_off=dense && !std::strcmp(dense,"0");
+        if(!qualification.accepts(width,p.dense_off) || block<=0)return {};
+        p.paired_q8=flag("STRATA_PAIRED_Q8_W32") && p.dense_off && width==32 && !lookup("STRATA_EMULATE_CC");
+        p.memory.kv=facts.kv;
+        p.prepared.kv=facts.kv;
+        if(prepared) p.prepared=std::move(*prepared);
+        if(p.prepared.exact() && lookup("STRATA_NATIVE_STUDY"))return {};
+        if(facts.kv==memory::KvFormat::Bf16 &&
+           (lookup("STRATA_PROMPT_ATTN_OLD") || !flag("STRATA_QSA_PA_V3")))return {};
+        p.memory.queue_start=flag("STRATA_QUEUE_START");
+        p.memory.total_slots=facts.total_slots;
+        p.memory.verify_uploads=lookup("STRATA_QUEUE_START") && lookup("STRATA_BGEN_LOGITS");
+        p.memory.partial_loan=flag("STRATA_PREFILL_TAIL_LOAN",facts.can_lend());
+        p.selector.rows=flag("STRATA_QSA_ROWS");
+        p.selector.cluster=flag("STRATA_QSA_CLUSTER",true);
+        p.selector.old=lookup("STRATA_TOPK_OLD")!=nullptr;
+        p.selector.capacity_guard=lookup("STRATA_TOPK_CAPACITY_GUARD")!=nullptr;
+        p.selector.any_card=flag("STRATA_TOPK_ACTIVE_ANY");
+        p.selector.min_blocks=number("STRATA_TOPK_REG_MIN_BLOCKS").value_or(-1);
+        p.selector.thread=number("STRATA_SCORES_THREAD").value_or(-1);
+        p.selector.log_thread=lookup("STRATA_SCORES_THREAD_TRACE")!=nullptr;
+        p.selector.early_exit=flag("STRATA_QSA_EARLY_EXIT",true);
+        p.selector.sample=number("STRATA_TOPK_SAMPLE").value_or(-1);
+        p.selector.split=number("STRATA_TOPK_SPLIT").value_or(-1);
+        auto truthy=[&](const char* k){
+            const char* v=lookup(k);
+            return v && *v && !std::strchr("0fFnN",*v);
+        };
+        const char* scan=lookup("STRATA_QSA_LSA_SCAN");
+        p.selector.lsa=scan && *scan ? truthy("STRATA_QSA_LSA_SCAN"):
+            (truthy("STRATA_Q4_ARCH") || truthy("STRATA_Q4_ARCH_EXACT"));
+        p.selector.halve=number("STRATA_SCORES_HALVE").value_or(-1);
+        p.selector.multi=flag("STRATA_SCORES_MULTI",true);
+        p.selector.stream=flag("STRATA_TOPK_STREAM",true);
+        if(auto n=number("STRATA_TOPK_WIDE_V2"))p.selector.wide_threshold=*n==0?-1:*n>1?*n:4096;
+        if(lookup("STRATA_TOPK_512"))p.selector.block512=flag("STRATA_TOPK_512");
+        const char* defaults=lookup("STRATA_DEFAULTS");
+        p.selector.sm70_perf=flag("STRATA_SM70_PERF",true) && (!defaults || std::strcmp(defaults,"026"));
+        p.selector.sm75_perf=flag("STRATA_SM75_PERF",true);
+        const char* e12=lookup("STRATA_E12_DECODE");
+        p.selector.e12=e12 && (e12[0]=='1' || e12[0]=='2') && e12[1]=='\0';
+        p.schedule={flag("STRATA_PF_ROUTED_WHOLE_STAGE"),flag("STRATA_PF_GDN_DOUBLE_STAGE")};
+        p.prefill.legacy_selector=lookup("STRATA_SELECT_OLD")!=nullptr;
+        p.prefill.routed=prefill::routed_stream::enabled_from(lookup("STRATA_PREFILL_ROUTED_STREAM"));
+        p.prefill.depth=number("STRATA_PREFILL_ROUTED_STREAM_DEPTH").value_or(16);
+        p.admission.block=block;
+        p.admission.allow_clone=p.admission.aligned(fixed_chunk) && !lookup("STRATA_ADMISSION_NO_CLONE");
+        auto& s=p.spec;
+        s.lookup_skip=number("STRATA_DF2_LOOKUP_SKIP");
+        s.shadow_skip=number("STRATA_DF2_SHADOW_SKIP");
+        if(lookup("STRATA_DRAFT_COPY"))s.copy=flag("STRATA_DRAFT_COPY");
+        s.confidence=spec::parse_mtp_tau(lookup("STRATA_MTP_CONF_TAU"));
+        s.stochastic=spec::parse_mtp_tau(lookup("STRATA_MTP_STOCH_TAU"));
+        if(auto list=lookup("STRATA_DRAFT_PROPOSERS"))s.proposers=list;
+        s.counts=flag("STRATA_DRAFT_COUNTS");
+        const int planner=number("STRATA_BATCH_WINDOW_PLANNER").value_or(0);
+        if (planner<0 || planner>1) malformed=true;
+        const auto quality=p.prepared.exact() ? execution::Quality::bitwise : execution::Quality::bounded_drift;
+        if(malformed || !p.valid(quality,width,facts,fixed_chunk))return {};
+        return p;
+    }
+    static RuntimeConfig snapshot() {
+#if defined(__APPLE__)
+        auto env=*_NSGetEnviron();
+#elif defined(_WIN32)
+        auto env=_environ;
+#else
+        auto env=::environ;
+#endif
+        return RuntimeConfig(env);
+    }
+    class Lease {
+        bool installed=false;
+    public:
+        explicit Lease(const RuntimeConfig& cfg) {
+            const RuntimeConfig* none=nullptr;
+            installed=bound_.compare_exchange_strong(none,&cfg);
+        }
+        Lease(const RuntimeConfig&&)=delete;
+        Lease(const Lease&)=delete;
+        Lease& operator=(const Lease&)=delete;
+        ~Lease(){if(installed)bound_.store(nullptr);}
+        explicit operator bool() const noexcept {return installed;}
+    };
+    const char* get(const char* name) const { return lookup(name); }
+    static const char* value(const char* name) {
+        auto cfg=bound_.load();
+        return cfg?cfg->lookup(name):std::getenv(name);
+    }
+    static void set_default(const char* key,const char* val) {
+        if(!key || !*key || !val)return;
+        if(auto cfg=bound_.load())cfg->insert_default(key,val);
+    }
+};
+}

@@ -1,3 +1,5 @@
+#include "../../backends/cuda/native_bf16.cuh"
+#include "strata/core/dispatch_stats.hpp"
 // src/kernels/cuda/qsa_decode_attn.cu - see include/strata/kernels/qsa_decode_attn.hpp.
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/core/r9700_q4.hpp"
@@ -12,6 +14,7 @@
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
+#include "strata/kernels/attn_pre75_pipe.hpp"
 
 #if defined(__HIPCC__) || (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 900))
 #define STRATA_PDL_RESTRICT_SM90 __restrict__
@@ -21,6 +24,7 @@
 #if defined(STRATA_HIP_GFX906)
 #include "strata/kernels/gfx_arch.hpp"
 #endif
+#include "strata/program/batch_window_planner.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -57,6 +61,15 @@ __device__ __forceinline__ float warp_max(float v) {
 __device__ __forceinline__ void load8_f16(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
     const uint16_t* base = (value ? p.v_pool : p.k_pool) + row * HD + d0;
     const uint4 raw = *reinterpret_cast<const uint4*>(base);
+    if (p.storage == memory::KvFormat::Bf16) {
+        const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            out[2 * j] = kv16::read_bf16(uint16_t(words[j]));
+            out[2 * j + 1] = kv16::read_bf16(uint16_t(words[j] >> 16));
+        }
+        return;
+    }
     const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -334,7 +347,7 @@ __device__ __forceinline__ void attn_chunk_body(const float* STRATA_PDL_RESTRICT
         if (srow[c] < 0) continue;   // masked above, weight 0
         float v;
         if constexpr (KV_MODE == 0) {
-            v = __half2float(__ushort_as_half(p.v_pool[srow[c] * HD + t]));
+            v = kv16::read(p.v_pool[srow[c] * HD + t], p.storage);
         } else if constexpr (KV_MODE == 1) {
             const float sc = __half2float(__ushort_as_half(p.v_scale[srow[c] * (HD / KV_Q8_GROUP) + t / KV_Q8_GROUP]));
             v = Q8_CODE(p, p.v_q[srow[c] * HD + t]) * sc;
@@ -374,17 +387,18 @@ static_assert(sizeof(QsaAttnLegacySlots) + 256 <= 4096, "kernel parameter budget
 
 // Each homogeneous KV mode uses at most five pointers, including its page table.
 struct QsaAttnSlotPtrs { const void* k; const void* v; const uint16_t* ks; const uint16_t* vs; const int32_t* pages; };
-struct QsaAttnSlotPtrs64 { QsaAttnSlotPtrs p[kQsaAttnMaxSlots]; };
+struct QsaAttnSlotPtrs64 { QsaAttnSlotPtrs p[kQsaAttnMaxSlots]; memory::KvFormat storage; };
 static_assert(sizeof(QsaAttnSlotPtrs) == 5 * sizeof(void*), "unexpected pointer layout");
 static_assert(sizeof(QsaAttnSlotPtrs64) + 256 <= 3840, "kernel parameter budget");
 
 template <int MODE>
-__device__ __forceinline__ QsaAttnPools unpack_attn_slot(const QsaAttnSlotPtrs& x) {
+__device__ __forceinline__ QsaAttnPools unpack_attn_slot(const QsaAttnSlotPtrs& x, memory::KvFormat storage) {
     QsaAttnPools p{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, x.pages
 #if defined(STRATA_KV_FP8)
                    , false
 #endif
     };
+    p.storage = storage;
     if constexpr (MODE == 0) { p.k_pool = (const uint16_t*) x.k; p.v_pool = (const uint16_t*) x.v; }
     else if constexpr (MODE == 1) { p.k_q = (const int8_t*) x.k; p.v_q = (const int8_t*) x.v; p.k_scale = x.ks; p.v_scale = x.vs; }
     else if constexpr (MODE == 2) { p.k_q4 = (const uint8_t*) x.k; p.v_q4 = (const uint8_t*) x.v; }
@@ -417,7 +431,7 @@ template <int KV_MODE, bool LANE_CELL>
 __global__ void __launch_bounds__(THREADS) attn_chunk_slots64_kernel(const float* __restrict__ q, STRATA_ATTN_GRID_CONSTANT QsaAttnSlotPtrs64 ps,
         const int32_t* __restrict__ ids, const int32_t* __restrict__ step, int n_kv_heads, int page_size, float scale,
         float* __restrict__ part_acc, float* __restrict__ part_m, float* __restrict__ part_l, int n_chunks, int cap, long long stride) {
-    const QsaAttnPools p = unpack_attn_slot<KV_MODE>(ps.p[blockIdx.z]);
+    const QsaAttnPools p = unpack_attn_slot<KV_MODE>(ps.p[blockIdx.z], ps.storage);
     attn_chunk_body<KV_MODE, LANE_CELL, false, false>(q, p, ids, step, n_kv_heads, page_size, scale,
                                                      part_acc, part_m, part_l, n_chunks, cap, stride);
 }
@@ -429,7 +443,7 @@ template <int KV_MODE>
 __global__ void __launch_bounds__(THREADS) attn_chunk_slots64_r97_kernel(const float* __restrict__ q, STRATA_ATTN_GRID_CONSTANT QsaAttnSlotPtrs64 ps,
         const int32_t* __restrict__ ids, const int32_t* __restrict__ step, int n_kv_heads, int page_size, float scale,
         float* __restrict__ part_acc, float* __restrict__ part_m, float* __restrict__ part_l, int n_chunks, int cap, long long stride) {
-    const QsaAttnPools p = unpack_attn_slot<KV_MODE>(ps.p[blockIdx.z]);
+    const QsaAttnPools p = unpack_attn_slot<KV_MODE>(ps.p[blockIdx.z], ps.storage);
     attn_chunk_body<KV_MODE, false, false, true>(q, p, ids, step, n_kv_heads, page_size, scale,
                                                  part_acc, part_m, part_l, n_chunks, cap, stride);
 }
@@ -452,7 +466,7 @@ __global__ void __launch_bounds__(THREADS, 2) attn_flash_wmma_slots64_r97_kernel
     const int qi_b = (int) blockIdx.x;
     const int kvh  = (int) blockIdx.y;
     const int sp_i = (int) blockIdx.z;
-    const QsaAttnPools p = unpack_attn_slot<KV_MODE>(ps.p[qi_b]);
+    const QsaAttnPools p = unpack_attn_slot<KV_MODE>(ps.p[qi_b], ps.storage);
 
     q        += (size_t) qi_b * (size_t) (n_kv_heads * G) * HD;
     ids      += (size_t) qi_b * (size_t) cap;
@@ -925,7 +939,7 @@ __device__ __forceinline__ int head_of_lane(int lane) {
 template <int KV_MODE>
 __device__ __forceinline__ float load_v1(const QsaAttnPools& p, long long row, int d) {
     if constexpr (KV_MODE == 0) {
-        return __half2float(__ushort_as_half(p.v_pool[row * HD + d]));
+        return kv16::read(p.v_pool[row * HD + d], p.storage);
     } else if constexpr (KV_MODE == 1) {
         const float sc = __half2float(__ushort_as_half(p.v_scale[row * (HD / KV_Q8_GROUP) + d / KV_Q8_GROUP]));
         return Q8_CODE(p, p.v_q[row * HD + d]) * sc;
@@ -1128,7 +1142,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_slots64_pre75_kernel(
     const float* __restrict__ q, STRATA_ATTN_GRID_CONSTANT QsaAttnSlotPtrs64 ps, const int32_t* __restrict__ ids,
     const int32_t* __restrict__ step, int n_kv_heads, int page_size, float scale, float* __restrict__ part_acc,
     float* __restrict__ part_m, float* __restrict__ part_l, int n_chunks, int cap, long long stride) {
-    const QsaAttnPools p = unpack_attn_slot<KV_MODE>(ps.p[blockIdx.z]);
+    const QsaAttnPools p = unpack_attn_slot<KV_MODE>(ps.p[blockIdx.z], ps.storage);
     attn_chunk_pre75_body<KV_MODE, NC_, DPP_>(q, p, ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l,
                                               n_chunks, cap, stride);
 }
@@ -2155,6 +2169,546 @@ __global__ void __launch_bounds__(HD) attn_merge_v2_gate_q8_r97_kernel(
 }
 #endif
 
+#if defined(STRATA_ATTN_PRE75_BUILT)
+// Opt-in (STRATA_ATTN_PRE75_PIPE=1..3, default 0): 0-ULP pipelined pre75 decode attention.
+// Four SASS-verified fixes over attn_chunk_pre75_body while preserving identical FP32 operands and reduction order:
+//   1. Compile-time bool KV_FP8 specialization (eliminates dead E4M3 decode branch in --kv int8, REG 60..64 -> 48).
+//   2. Bijective XOR swizzle on sq[G][HD] (2-way -> 1-way LDS.128) and float4-aligned spt stride (8-way -> 4-way STS.32).
+//   3. One-stage register-buffered K/V load lookahead (PIPE_KV=true, KV_MODE=1, !KV_FP8) with identical ascending fold order.
+//   4. Empty-chunk dead-write skip (skip_dead!=0 when attn_merge_v2_kernel bounds by n_act = ceil(width / CHUNK)).
+template <bool KV_FP8>
+__device__ __forceinline__ void load8_q8_pipe(const QsaAttnPools& p, long long row, int d0, float* out) {
+    const int8_t* codes = p.k_q + row * HD + d0;
+    const uint16_t sbits = p.k_scale[row * (HD / KV_Q8_GROUP) + d0 / KV_Q8_GROUP];
+    const float sc = __half2float(__ushort_as_half(sbits));
+    const uint2 raw = *reinterpret_cast<const uint2*>(codes);
+    const int8_t* c = reinterpret_cast<const int8_t*>(&raw);
+#if defined(STRATA_KV_FP8)
+    if constexpr (KV_FP8) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) out[j] = kv_fp8_to_f32((uint8_t) c[j]) * sc;
+        return;
+    }
+#endif
+#pragma unroll
+    for (int j = 0; j < 8; ++j) out[j] = (float) c[j] * sc;
+}
+
+template <int KV_MODE, bool KV_FP8>
+__device__ __forceinline__ void load8_k_pipe(const QsaAttnPools& p, long long row, int d0, float* out) {
+    if constexpr (KV_MODE == 0) {
+        load8_f16(p, false, row, d0, out);
+    } else if constexpr (KV_MODE == 1) {
+        load8_q8_pipe<KV_FP8>(p, row, d0, out);
+    } else if constexpr (KV_MODE == 3) {
+        load8_q8_pipe<false>(p, row, d0, out);
+    } else {
+        load8_q4(p, false, row, d0, out);
+    }
+}
+
+template <int KV_MODE, bool KV_FP8>
+__device__ __forceinline__ float load_v1_pipe(const QsaAttnPools& p, long long row, int d) {
+    if constexpr (KV_MODE == 0) {
+        return kv16::read(p.v_pool[row * HD + d],p.storage);
+    } else if constexpr (KV_MODE == 1) {
+        const float sc = __half2float(__ushort_as_half(p.v_scale[row * (HD / KV_Q8_GROUP) + d / KV_Q8_GROUP]));
+#if defined(STRATA_KV_FP8)
+        if constexpr (KV_FP8) return kv_fp8_to_f32((uint8_t) p.v_q[row * HD + d]) * sc;
+#endif
+        return (float) p.v_q[row * HD + d] * sc;
+    } else {
+        constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
+        const int b = d / QK4_0;
+        const int rem = d % QK4_0;
+        const block_q4_0* blk = reinterpret_cast<const block_q4_0*>(p.v_q4 + row * bytes_per_head) + b;
+        const float dd = __half2float(__ushort_as_half(blk->d));
+        const int j = rem < 16 ? rem : (rem - 16);
+        const uint8_t byte = blk->qs[j];
+        const int nibble = (rem < 16) ? ((byte & 0x0F) - 8) : ((byte >> 4) - 8);
+        return (float) nibble * dd;
+    }
+}
+
+template <int KV_MODE, int NC_, bool DPP_, bool KV_FP8, bool PIPE_KV>
+__device__ __forceinline__ void attn_chunk_pre75_pipe_body(const float* q_, const QsaAttnPools& p,
+                                                           const int32_t* ids_, const int32_t* step_,
+                                                           int n_kv_heads, int page_size, float scale,
+                                                           float* part_acc_, float* part_m_, float* part_l_,
+                                                           int n_chunks, int cap, long long scratch_stride,
+                                                           int skip_dead) {
+    pdl_wait();
+    pdl_trigger();
+    const float* STRATA_PDL_RESTRICT_SM90 q = q_;
+    const int32_t* STRATA_PDL_RESTRICT_SM90 ids = ids_;
+    const int32_t* STRATA_PDL_RESTRICT_SM90 step = step_;
+    float* STRATA_PDL_RESTRICT_SM90 part_acc = part_acc_;
+    float* STRATA_PDL_RESTRICT_SM90 part_m = part_m_;
+    float* STRATA_PDL_RESTRICT_SM90 part_l = part_l_;
+    q += (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
+    ids += (size_t) blockIdx.z * (size_t) cap;
+    step += (size_t) blockIdx.z * kStepCount;
+    part_acc += (size_t) blockIdx.z * (size_t) scratch_stride;
+    part_m += (size_t) blockIdx.z * (size_t) scratch_stride;
+    part_l += (size_t) blockIdx.z * (size_t) scratch_stride;
+    __shared__ __align__(16) float sq[G][HD];
+    __shared__ float sp[G][CHUNK];
+    __shared__ long long srow[CHUNK];
+    constexpr int kSptStride = attn_pre75_spt_stride(G);
+    static_assert(CHUNK * kSptStride <= G * HD, "padded spt must fit in sq");
+    static_assert(kSptStride % 4 == 0 && kSptStride >= G, "spt stride must preserve float4 alignment");
+    float (*const spt)[kSptStride] = reinterpret_cast<float (*)[kSptStride]>(&sq[0][0]);
+#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    const int n_ids = step[kStepWidth];
+#else
+    const int n_ids = __ldg(step + kStepWidth);
+#endif
+    const int chunk = blockIdx.x, kvh = blockIdx.y;
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int c0 = chunk * CHUNK;
+    const int n_here = min(CHUNK, n_ids - c0);
+    const int slot = kvh * n_chunks + chunk;
+    if (n_here <= 0) {
+        if (!skip_dead && t < G) {
+            part_m[slot * G + t] = -FLT_MAX;
+            part_l[slot * G + t] = 0.0f;
+        }
+        return;
+    }
+    // Load Q into sq with bijective XOR swizzle (eliminates 2-way LDS.128 bank conflict in score loop; 0-conflict STS).
+    for (int i = t; i < G * HD; i += THREADS) {
+        const int d = i % HD;
+        sq[i / HD][attn_pre75_sq_col(d)] = q[(size_t) (kvh * G) * HD + i];
+    }
+    if (t < CHUNK) {
+        long long r = -1;
+        if (t < n_here) {
+            const int cell = ids[c0 + t];
+            const long long page = (long long) p.page_table[cell / page_size];
+            if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+        }
+        srow[t] = r;
+    }
+    __syncthreads();
+
+    constexpr int NC = NC_;
+    constexpr int kCellsPerWarp = CHUNK / WARPS;
+    static_assert(kCellsPerWarp % NC == 0, "cells per warp must divide NC");
+    constexpr int kSteps = kCellsPerWarp / NC;
+    const int hd = head_of_lane(lane);
+    const int qflip = lane & 4;
+
+    // Phase 2: Scores. When PIPE_KV && KV_MODE==1 && !KV_FP8 && kSteps>1 and all 8 warp cells are valid,
+    // overlap iteration (st+1)'s raw K/scale loads with iteration (st)'s FMAs and reduce12 shuffles.
+    if constexpr (PIPE_KV && KV_MODE == 1 && !KV_FP8 && kSteps > 1) {
+        bool all_warp_ok = (warp + WARPS * (kCellsPerWarp - 1) < n_here);
+        if (all_warp_ok) {
+#pragma unroll
+            for (int k = 0; k < kCellsPerWarp; ++k) {
+                if (srow[warp + WARPS * k] < 0) all_warp_ok = false;
+            }
+        }
+        if (all_warp_ok) {
+            const int sc_off = (lane * 8) / KV_Q8_GROUP;
+            uint2 cur_kq[NC];
+            uint16_t cur_ks[NC];
+#pragma unroll
+            for (int j = 0; j < NC; ++j) {
+                const long long r = srow[warp + WARPS * j];
+                cur_kq[j] = *reinterpret_cast<const uint2*>(p.k_q + r * HD + lane * 8);
+                cur_ks[j] = p.k_scale[r * (HD / KV_Q8_GROUP) + sc_off];
+            }
+#pragma unroll
+            for (int st = 0; st < kSteps; ++st) {
+                uint2 nxt_kq[NC];
+                uint16_t nxt_ks[NC];
+                if (st + 1 < kSteps) {
+#pragma unroll
+                    for (int j = 0; j < NC; ++j) {
+                        const long long nr = srow[warp + WARPS * ((st + 1) * NC + j)];
+                        nxt_kq[j] = *reinterpret_cast<const uint2*>(p.k_q + nr * HD + lane * 8);
+                        nxt_ks[j] = p.k_scale[nr * (HD / KV_Q8_GROUP) + sc_off];
+                    }
+                }
+                float kk[NC][8];
+#pragma unroll
+                for (int j = 0; j < NC; ++j) {
+                    const float sc = __half2float(__ushort_as_half(cur_ks[j]));
+                    const int8_t* bytes = reinterpret_cast<const int8_t*>(&cur_kq[j]);
+#pragma unroll
+                    for (int b = 0; b < 8; ++b) kk[j][b] = (float) bytes[b] * sc;
+                }
+                float pp[NC][16];
+#pragma unroll
+                for (int h = 0; h < G; ++h) {
+                    const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + qflip]);
+                    const float4 qb = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + (qflip ^ 4)]);
+#pragma unroll
+                    for (int j = 0; j < NC; ++j)
+                        pp[j][h] = kk[j][0] * qa.x + kk[j][1] * qa.y + kk[j][2] * qa.z + kk[j][3] * qa.w +
+                                   kk[j][4] * qb.x + kk[j][5] * qb.y + kk[j][6] * qb.z + kk[j][7] * qb.w;
+                }
+#pragma unroll
+                for (int j = 0; j < NC; ++j) {
+#pragma unroll
+                    for (int h = G; h < 16; ++h) pp[j][h] = 0.0f;
+                    const float sj = reduce12<DPP_>(pp[j], lane);
+                    if ((lane & 1) == 0 && hd < G) sp[hd][warp + WARPS * (st * NC + j)] = sj * scale;
+                }
+                if (st + 1 < kSteps) {
+#pragma unroll
+                    for (int j = 0; j < NC; ++j) {
+                        cur_kq[j] = nxt_kq[j];
+                        cur_ks[j] = nxt_ks[j];
+                    }
+                }
+            }
+            goto pipe_scores_done;
+        }
+    }
+
+    for (int i = 0; i < kCellsPerWarp; i += NC) {
+        int cc[NC];
+        bool all_ok = true;
+#pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            cc[j] = warp + WARPS * (i + j);
+            all_ok = all_ok && cc[j] < n_here && srow[cc[j]] >= 0;
+        }
+        if (all_ok) {
+            float kk[NC][8];
+#pragma unroll
+            for (int j = 0; j < NC; ++j) load8_k_pipe<KV_MODE, KV_FP8>(p, srow[cc[j]], lane * 8, kk[j]);
+            float pp[NC][16];
+#pragma unroll
+            for (int h = 0; h < G; ++h) {
+                const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + qflip]);
+                const float4 qb = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + (qflip ^ 4)]);
+#pragma unroll
+                for (int j = 0; j < NC; ++j)
+                    pp[j][h] = kk[j][0] * qa.x + kk[j][1] * qa.y + kk[j][2] * qa.z + kk[j][3] * qa.w +
+                               kk[j][4] * qb.x + kk[j][5] * qb.y + kk[j][6] * qb.z + kk[j][7] * qb.w;
+            }
+#pragma unroll
+            for (int j = 0; j < NC; ++j) {
+#pragma unroll
+                for (int h = G; h < 16; ++h) pp[j][h] = 0.0f;
+                const float sj = reduce12<DPP_>(pp[j], lane);
+                if ((lane & 1) == 0 && hd < G) sp[hd][cc[j]] = sj * scale;
+            }
+        } else {
+            for (int k = 0; k < NC; ++k) {
+                const int c = cc[k];
+                if (c >= n_here || srow[c] < 0) {
+                    if (lane < G) sp[lane][c] = -FLT_MAX;
+                    continue;
+                }
+                float k8[8];
+                load8_k_pipe<KV_MODE, KV_FP8>(p, srow[c], lane * 8, k8);
+                float part[16];
+#pragma unroll
+                for (int h = 0; h < G; ++h) {
+                    const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + qflip]);
+                    const float4 qb = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + (qflip ^ 4)]);
+                    part[h] = k8[0] * qa.x + k8[1] * qa.y + k8[2] * qa.z + k8[3] * qa.w +
+                              k8[4] * qb.x + k8[5] * qb.y + k8[6] * qb.z + k8[7] * qb.w;
+                }
+#pragma unroll
+                for (int h = G; h < 16; ++h) part[h] = 0.0f;
+                const float s = reduce12<DPP_>(part, lane);
+                if ((lane & 1) == 0 && hd < G) sp[hd][c] = s * scale;
+            }
+        }
+    }
+
+pipe_scores_done:
+    __syncthreads();
+    // Phase 3: per-head chunk max and exp-sum into padded cell-major spt[CHUNK][kSptStride].
+    for (int h = warp; h < G; h += WARPS) {
+        const float a = sp[h][lane], b = sp[h][lane + 32];
+        const float m = warp_max_x<DPP_>(fmaxf(a, b));
+        const float ea = (lane < n_here && srow[lane] >= 0) ? __expf(a - m) : 0.0f;
+        const float eb = (lane + 32 < n_here && srow[lane + 32] >= 0) ? __expf(b - m) : 0.0f;
+        spt[lane][h] = ea;
+        spt[lane + 32][h] = eb;
+        const float l = warp_sum_x<DPP_>(ea + eb);
+        if (lane == 0) {
+            part_m[slot * G + h] = m;
+            part_l[slot * G + h] = l;
+        }
+    }
+    __syncthreads();
+
+    // Phase 4: Value accumulation in exact ascending cell order (0-ULP).
+    float acc[G];
+#pragma unroll
+    for (int h = 0; h < G; ++h) acc[h] = 0.0f;
+    const auto fold = [&](int c, float v) {
+        fold_cell<G>(acc, spt[c], v);
+    };
+    int c = 0;
+    if constexpr (PIPE_KV && KV_MODE == 1 && !KV_FP8) {
+        const int v_sc_off = t / KV_Q8_GROUP;
+        if (c + 4 <= n_here) {
+            const long long r0 = srow[0], r1 = srow[1], r2 = srow[2], r3 = srow[3];
+            if ((r0 | r1 | r2 | r3) >= 0) {
+                int8_t cq0 = p.v_q[r0 * HD + t], cq1 = p.v_q[r1 * HD + t];
+                int8_t cq2 = p.v_q[r2 * HD + t], cq3 = p.v_q[r3 * HD + t];
+                uint16_t cs0 = p.v_scale[r0 * (HD / KV_Q8_GROUP) + v_sc_off];
+                uint16_t cs1 = p.v_scale[r1 * (HD / KV_Q8_GROUP) + v_sc_off];
+                uint16_t cs2 = p.v_scale[r2 * (HD / KV_Q8_GROUP) + v_sc_off];
+                uint16_t cs3 = p.v_scale[r3 * (HD / KV_Q8_GROUP) + v_sc_off];
+                while (true) {
+                    const int cn = c + 4;
+                    bool has_next = (cn + 4 <= n_here);
+                    int8_t nq0 = 0, nq1 = 0, nq2 = 0, nq3 = 0;
+                    uint16_t ns0 = 0, ns1 = 0, ns2 = 0, ns3 = 0;
+                    if (has_next) {
+                        const long long nr0 = srow[cn], nr1 = srow[cn + 1], nr2 = srow[cn + 2], nr3 = srow[cn + 3];
+                        if ((nr0 | nr1 | nr2 | nr3) >= 0) {
+                            nq0 = p.v_q[nr0 * HD + t];
+                            nq1 = p.v_q[nr1 * HD + t];
+                            nq2 = p.v_q[nr2 * HD + t];
+                            nq3 = p.v_q[nr3 * HD + t];
+                            ns0 = p.v_scale[nr0 * (HD / KV_Q8_GROUP) + v_sc_off];
+                            ns1 = p.v_scale[nr1 * (HD / KV_Q8_GROUP) + v_sc_off];
+                            ns2 = p.v_scale[nr2 * (HD / KV_Q8_GROUP) + v_sc_off];
+                            ns3 = p.v_scale[nr3 * (HD / KV_Q8_GROUP) + v_sc_off];
+                        } else {
+                            has_next = false;
+                        }
+                    }
+                    const float v0 = (float) cq0 * __half2float(__ushort_as_half(cs0));
+                    const float v1 = (float) cq1 * __half2float(__ushort_as_half(cs1));
+                    const float v2 = (float) cq2 * __half2float(__ushort_as_half(cs2));
+                    const float v3 = (float) cq3 * __half2float(__ushort_as_half(cs3));
+                    fold(c, v0);
+                    fold(c + 1, v1);
+                    fold(c + 2, v2);
+                    fold(c + 3, v3);
+                    c = cn;
+                    if (!has_next) break;
+                    cq0 = nq0; cq1 = nq1; cq2 = nq2; cq3 = nq3;
+                    cs0 = ns0; cs1 = ns1; cs2 = ns2; cs3 = ns3;
+                }
+            }
+        }
+    } else {
+        for (; c + 4 <= n_here; c += 4) {
+            const long long r0 = srow[c], r1 = srow[c + 1], r2 = srow[c + 2], r3 = srow[c + 3];
+            if ((r0 | r1 | r2 | r3) < 0) break;
+            const float v0 = load_v1_pipe<KV_MODE, KV_FP8>(p, r0, t);
+            const float v1 = load_v1_pipe<KV_MODE, KV_FP8>(p, r1, t);
+            const float v2 = load_v1_pipe<KV_MODE, KV_FP8>(p, r2, t);
+            const float v3 = load_v1_pipe<KV_MODE, KV_FP8>(p, r3, t);
+            fold(c, v0);
+            fold(c + 1, v1);
+            fold(c + 2, v2);
+            fold(c + 3, v3);
+        }
+    }
+    for (; c < n_here; ++c) {
+        if (srow[c] < 0) continue;
+        fold(c, load_v1_pipe<KV_MODE, KV_FP8>(p, srow[c], t));
+    }
+#pragma unroll
+    for (int h = 0; h < G; ++h) part_acc[((size_t) slot * G + h) * HD + t] = acc[h];
+}
+
+template <int KV_MODE, int NC_, bool DPP_, bool KV_FP8, bool PIPE_KV>
+__global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75_pipe(
+    const float* q, QsaAttnPools p, const int32_t* ids, const int32_t* step, int n_kv_heads, int page_size,
+    float scale, float* part_acc, float* part_m, float* part_l, int n_chunks, int cap, long long scratch_stride,
+    int skip_dead) {
+    attn_chunk_pre75_pipe_body<KV_MODE, NC_, DPP_, KV_FP8, PIPE_KV>(
+        q, p, ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l, n_chunks, cap, scratch_stride,
+        skip_dead);
+}
+
+template <int KV_MODE, int NC_, bool DPP_, bool KV_FP8, bool PIPE_KV>
+__global__ void __launch_bounds__(THREADS) attn_chunk_slots_pre75_pipe_kernel(
+    const float* q, QsaAttnLegacySlots ps, const int32_t* ids, const int32_t* step, int n_kv_heads, int page_size,
+    float scale, float* part_acc, float* part_m, float* part_l, int n_chunks, int cap, long long scratch_stride,
+    int skip_dead) {
+    attn_chunk_pre75_pipe_body<KV_MODE, NC_, DPP_, KV_FP8, PIPE_KV>(
+        q, ps.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l, n_chunks, cap,
+        scratch_stride, skip_dead);
+}
+
+template <int KV_MODE, int NC_, bool DPP_, bool PIPE_KV>
+__global__ void __launch_bounds__(THREADS) attn_chunk_slots64_pre75_pipe_kernel(
+    const float* q, STRATA_ATTN_GRID_CONSTANT QsaAttnSlotPtrs64 ps, const int32_t* ids, const int32_t* step,
+    int n_kv_heads, int page_size, float scale, float* part_acc, float* part_m, float* part_l, int n_chunks, int cap,
+    long long stride, int skip_dead) {
+    const QsaAttnPools p = unpack_attn_slot<KV_MODE>(ps.p[blockIdx.z], ps.storage);
+    attn_chunk_pre75_pipe_body<KV_MODE, NC_, DPP_, false, PIPE_KV>(
+        q, p, ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l, n_chunks, cap, stride, skip_dead);
+}
+
+template <int KV_MODE, int NC_, bool DPP_, bool KV_FP8, bool PIPE_KV>
+__global__ void __launch_bounds__(THREADS) attn_chunk_rows_pre75_pipe_kernel(
+    const float* q, QsaAttnPoolsRows rows, const int32_t* ids, const int32_t* step, int n_kv_heads, int page_size,
+    float scale, float* part_acc, float* part_m, float* part_l, int n_chunks, int cap, long long scratch_stride,
+    int skip_dead) {
+    attn_chunk_pre75_pipe_body<KV_MODE, NC_, DPP_, KV_FP8, PIPE_KV>(
+        q, rows.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l, n_chunks, cap,
+        scratch_stride, skip_dead);
+}
+
+#if defined(__HIPCC__)
+constexpr int kPre75PipeNc = 8;
+constexpr bool kPre75PipeDpp = true;
+#else
+constexpr int kPre75PipeNc = 2;
+constexpr bool kPre75PipeDpp = false;
+#endif
+
+inline void launch_pre75_pipe_batch(int kv_mode, bool fp8, bool pipe_kv, int skip_dead, dim3 grid, cudaStream_t st,
+                                    const float* q, const QsaAttnPools& pools, const int32_t* ids,
+                                    const int32_t* steps, int n_kv_heads, int page_size, float scale,
+                                    float* part_acc, float* part_m, float* part_l, int n_chunks, int cap,
+                                    long long stride) {
+    strata::dispatch::note("attn_chunk_pre75_pipe");
+    if (kv_mode == 1) {
+#if defined(STRATA_KV_FP8)
+        if (fp8) {
+            launch_pdl(attn_chunk_kernel_pre75_pipe<1, kPre75PipeNc, kPre75PipeDpp, true, false>, grid, dim3(THREADS),
+                       0, st, q, pools, ids, steps, n_kv_heads, page_size, scale, part_acc, part_m, part_l, n_chunks,
+                       cap, stride, skip_dead);
+            return;
+        }
+#else
+        (void) fp8;
+#endif
+        if (pipe_kv)
+            launch_pdl(attn_chunk_kernel_pre75_pipe<1, kPre75PipeNc, kPre75PipeDpp, false, true>, grid, dim3(THREADS),
+                       0, st, q, pools, ids, steps, n_kv_heads, page_size, scale, part_acc, part_m, part_l, n_chunks,
+                       cap, stride, skip_dead);
+        else
+            launch_pdl(attn_chunk_kernel_pre75_pipe<1, kPre75PipeNc, kPre75PipeDpp, false, false>, grid, dim3(THREADS),
+                       0, st, q, pools, ids, steps, n_kv_heads, page_size, scale, part_acc, part_m, part_l, n_chunks,
+                       cap, stride, skip_dead);
+    } else if (kv_mode == 3) {
+        launch_pdl(attn_chunk_kernel_pre75_pipe<3, kPre75PipeNc, kPre75PipeDpp, false, false>, grid, dim3(THREADS), 0,
+                   st, q, pools, ids, steps, n_kv_heads, page_size, scale, part_acc, part_m, part_l, n_chunks, cap,
+                   stride, skip_dead);
+    } else if (kv_mode == 2) {
+        launch_pdl(attn_chunk_kernel_pre75_pipe<2, kPre75PipeNc, kPre75PipeDpp, false, false>, grid, dim3(THREADS), 0,
+                   st, q, pools, ids, steps, n_kv_heads, page_size, scale, part_acc, part_m, part_l, n_chunks, cap,
+                   stride, skip_dead);
+    } else {
+        launch_pdl(attn_chunk_kernel_pre75_pipe<0, kPre75PipeNc, kPre75PipeDpp, false, false>, grid, dim3(THREADS), 0,
+                   st, q, pools, ids, steps, n_kv_heads, page_size, scale, part_acc, part_m, part_l, n_chunks, cap,
+                   stride, skip_dead);
+    }
+}
+
+inline void launch_pre75_pipe_slots(int kv_mode, bool use64, bool fp8, bool pipe_kv, int skip_dead, dim3 grid,
+                                    cudaStream_t st, const float* q, const QsaAttnLegacySlots& legacy,
+                                    const QsaAttnSlotPtrs64& compact, const int32_t* ids, const int32_t* steps,
+                                    int n_kv_heads, int page_size, float scale, float* part_acc, float* part_m,
+                                    float* part_l, int n_chunks, int cap, long long stride) {
+    strata::dispatch::note("attn_chunk_pre75_pipe");
+    if (use64) {
+        if (kv_mode == 1) {
+            if (pipe_kv)
+                launch_pdl(attn_chunk_slots64_pre75_pipe_kernel<1, kPre75PipeNc, kPre75PipeDpp, true>, grid,
+                           dim3(THREADS), 0, st, q, compact, ids, steps, n_kv_heads, page_size, scale, part_acc,
+                           part_m, part_l, n_chunks, cap, stride, skip_dead);
+            else
+                launch_pdl(attn_chunk_slots64_pre75_pipe_kernel<1, kPre75PipeNc, kPre75PipeDpp, false>, grid,
+                           dim3(THREADS), 0, st, q, compact, ids, steps, n_kv_heads, page_size, scale, part_acc,
+                           part_m, part_l, n_chunks, cap, stride, skip_dead);
+        } else if (kv_mode == 3) {
+            launch_pdl(attn_chunk_slots64_pre75_pipe_kernel<3, kPre75PipeNc, kPre75PipeDpp, false>, grid,
+                       dim3(THREADS), 0, st, q, compact, ids, steps, n_kv_heads, page_size, scale, part_acc, part_m,
+                       part_l, n_chunks, cap, stride, skip_dead);
+        } else if (kv_mode == 2) {
+            launch_pdl(attn_chunk_slots64_pre75_pipe_kernel<2, kPre75PipeNc, kPre75PipeDpp, false>, grid,
+                       dim3(THREADS), 0, st, q, compact, ids, steps, n_kv_heads, page_size, scale, part_acc, part_m,
+                       part_l, n_chunks, cap, stride, skip_dead);
+        } else {
+            launch_pdl(attn_chunk_slots64_pre75_pipe_kernel<0, kPre75PipeNc, kPre75PipeDpp, false>, grid,
+                       dim3(THREADS), 0, st, q, compact, ids, steps, n_kv_heads, page_size, scale, part_acc, part_m,
+                       part_l, n_chunks, cap, stride, skip_dead);
+        }
+        return;
+    }
+    if (kv_mode == 1) {
+#if defined(STRATA_KV_FP8)
+        if (fp8) {
+            launch_pdl(attn_chunk_slots_pre75_pipe_kernel<1, kPre75PipeNc, kPre75PipeDpp, true, false>, grid,
+                       dim3(THREADS), 0, st, q, legacy, ids, steps, n_kv_heads, page_size, scale, part_acc, part_m,
+                       part_l, n_chunks, cap, stride, skip_dead);
+            return;
+        }
+#else
+        (void) fp8;
+#endif
+        if (pipe_kv)
+            launch_pdl(attn_chunk_slots_pre75_pipe_kernel<1, kPre75PipeNc, kPre75PipeDpp, false, true>, grid,
+                       dim3(THREADS), 0, st, q, legacy, ids, steps, n_kv_heads, page_size, scale, part_acc, part_m,
+                       part_l, n_chunks, cap, stride, skip_dead);
+        else
+            launch_pdl(attn_chunk_slots_pre75_pipe_kernel<1, kPre75PipeNc, kPre75PipeDpp, false, false>, grid,
+                       dim3(THREADS), 0, st, q, legacy, ids, steps, n_kv_heads, page_size, scale, part_acc, part_m,
+                       part_l, n_chunks, cap, stride, skip_dead);
+    } else if (kv_mode == 3) {
+        launch_pdl(attn_chunk_slots_pre75_pipe_kernel<3, kPre75PipeNc, kPre75PipeDpp, false, false>, grid,
+                   dim3(THREADS), 0, st, q, legacy, ids, steps, n_kv_heads, page_size, scale, part_acc, part_m, part_l,
+                   n_chunks, cap, stride, skip_dead);
+    } else if (kv_mode == 2) {
+        launch_pdl(attn_chunk_slots_pre75_pipe_kernel<2, kPre75PipeNc, kPre75PipeDpp, false, false>, grid,
+                   dim3(THREADS), 0, st, q, legacy, ids, steps, n_kv_heads, page_size, scale, part_acc, part_m, part_l,
+                   n_chunks, cap, stride, skip_dead);
+    } else {
+        launch_pdl(attn_chunk_slots_pre75_pipe_kernel<0, kPre75PipeNc, kPre75PipeDpp, false, false>, grid,
+                   dim3(THREADS), 0, st, q, legacy, ids, steps, n_kv_heads, page_size, scale, part_acc, part_m, part_l,
+                   n_chunks, cap, stride, skip_dead);
+    }
+}
+
+inline void launch_pre75_pipe_rows(int kv_mode, bool fp8, bool pipe_kv, int skip_dead, dim3 grid, cudaStream_t st,
+                                   const float* q, const QsaAttnPoolsRows& rows, const int32_t* ids,
+                                   const int32_t* steps, int n_kv_heads, int page_size, float scale, float* part_acc,
+                                   float* part_m, float* part_l, int n_chunks, int cap, long long stride) {
+    strata::dispatch::note("attn_chunk_pre75_pipe");
+    if (kv_mode == 1) {
+#if defined(STRATA_KV_FP8)
+        if (fp8) {
+            launch_pdl(attn_chunk_rows_pre75_pipe_kernel<1, kPre75PipeNc, kPre75PipeDpp, true, false>, grid,
+                       dim3(THREADS), 0, st, q, rows, ids, steps, n_kv_heads, page_size, scale, part_acc, part_m,
+                       part_l, n_chunks, cap, stride, skip_dead);
+            return;
+        }
+#else
+        (void) fp8;
+#endif
+        if (pipe_kv)
+            launch_pdl(attn_chunk_rows_pre75_pipe_kernel<1, kPre75PipeNc, kPre75PipeDpp, false, true>, grid,
+                       dim3(THREADS), 0, st, q, rows, ids, steps, n_kv_heads, page_size, scale, part_acc, part_m,
+                       part_l, n_chunks, cap, stride, skip_dead);
+        else
+            launch_pdl(attn_chunk_rows_pre75_pipe_kernel<1, kPre75PipeNc, kPre75PipeDpp, false, false>, grid,
+                       dim3(THREADS), 0, st, q, rows, ids, steps, n_kv_heads, page_size, scale, part_acc, part_m,
+                       part_l, n_chunks, cap, stride, skip_dead);
+    } else if (kv_mode == 3) {
+        launch_pdl(attn_chunk_rows_pre75_pipe_kernel<3, kPre75PipeNc, kPre75PipeDpp, false, false>, grid,
+                   dim3(THREADS), 0, st, q, rows, ids, steps, n_kv_heads, page_size, scale, part_acc, part_m, part_l,
+                   n_chunks, cap, stride, skip_dead);
+    } else if (kv_mode == 2) {
+        launch_pdl(attn_chunk_rows_pre75_pipe_kernel<2, kPre75PipeNc, kPre75PipeDpp, false, false>, grid,
+                   dim3(THREADS), 0, st, q, rows, ids, steps, n_kv_heads, page_size, scale, part_acc, part_m, part_l,
+                   n_chunks, cap, stride, skip_dead);
+    } else {
+        launch_pdl(attn_chunk_rows_pre75_pipe_kernel<0, kPre75PipeNc, kPre75PipeDpp, false, false>, grid,
+                   dim3(THREADS), 0, st, q, rows, ids, steps, n_kv_heads, page_size, scale, part_acc, part_m, part_l,
+                   n_chunks, cap, stride, skip_dead);
+    }
+}
+#endif  // STRATA_ATTN_PRE75_BUILT
+
+
 #if defined(STRATA_HIP_GFX906)
 // The compat backend can target other architectures. Check the calling thread's current device,
 // caching only its last ordinal so a layer split or another thread cannot reuse the wrong answer.
@@ -2429,6 +2983,15 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
                        (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
     } else
 #endif
+#if defined(STRATA_ATTN_PRE75_BUILT)
+    if (kernel < 0 && pre && attn_pre75_pipe_mode() != 0) {
+        const int pm = attn_pre75_pipe_mode();
+        launch_pre75_pipe_batch(kv_mode, qsa_pools_fp8(pools), attn_pre75_pipe_use_lookahead(pm),
+                                attn_pre75_pipe_skip_dead_writes(pm, attn_merge_v2() != 0) ? 1 : 0, grid, st, q, pools,
+                                ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l,
+                                n_chunks, (int) cap, stride);
+    } else
+#endif
     if (kv_mode == 3)
         launch_pdl(STRATA_ATTN_CHUNK_SEL(3, pre), grid, dim3(THREADS), 0, st, q, pools, ids, steps, (int) s.n_head_kv,
                    (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
@@ -2465,6 +3028,9 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         std::exit(1);
     }
     cudaStream_t st = (cudaStream_t) stream;
+    strata::dispatch::Stats::get().note(pools.k_q ? "kv_decode_int8"
+                                                  : pools.storage == memory::KvFormat::Bf16 ? "kv_decode_bf16"
+                                                                                            : "kv_decode_fp16");
     launch_chunks_batch(q, pools, ids, steps, cap, s, scratch, n_q, st, -1);
     launch_merge_batch(steps, cap, s, scratch, attn, n_q, attn_merge_v2(), st);
     const cudaError_t e = cudaGetLastError();
@@ -2560,6 +3126,9 @@ void qsa_decode_attn_batch_gated_q8(const float* q, const QsaAttnPools& pools, c
         attn_merge_v2_gate_q8_r97_kernel<kMergeU, 128><<<dim3((unsigned) s.n_head, (unsigned) n_q), dim3(HD), 0, st>>>(
             part_acc, part_m, part_l, n_chunks, steps, q_full, static_cast<QsaQ81Block*>(x_q8_1), stride);
     } else {
+        strata::dispatch::Stats::get().note(pools.k_q ? "kv_decode_int8"
+                                                      : pools.storage == memory::KvFormat::Bf16 ? "kv_decode_bf16"
+                                                                                                : "kv_decode_fp16");
         launch_chunks_batch(q, pools, ids, steps, cap, s, scratch, n_q, st, -1);
         const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);
         const long long stride = (long long) qsa_decode_attn_scratch_floats(cap, s);
@@ -2570,6 +3139,9 @@ void qsa_decode_attn_batch_gated_q8(const float* q, const QsaAttnPools& pools, c
             part_acc, part_m, part_l, n_chunks, steps, q_full, static_cast<QsaQ81Block*>(x_q8_1), stride);
     }
 #else
+    strata::dispatch::Stats::get().note(pools.k_q ? "kv_decode_int8"
+                                                  : pools.storage == memory::KvFormat::Bf16 ? "kv_decode_bf16"
+                                                                                            : "kv_decode_fp16");
     launch_chunks_batch(q, pools, ids, steps, cap, s, scratch, n_q, st, -1);
     (void) q_full; (void) x_q8_1;
 #endif
@@ -2590,8 +3162,12 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
     }
     static const bool batch64 = [] {
         const char* v = std::getenv("STRATA_QSA_ATTN_BATCH64");
-        if (v != nullptr && v[0] != '\0') return v[0] == '1' && v[1] == '\0';
-        return strata::core::r9700_q4_active() || strata::core::kqp_parallel_active() || strata::core::kqp_amd_batch();
+        if (!v || !*v) {
+            if (strata::core::r9700_q4_active() || strata::core::kqp_parallel_active() || strata::core::kqp_amd_batch())
+                return true;
+        }
+        return strata::program::batch_window_planner::qsa_attn_batch64_wanted(
+            v && v[0] == '1' && v[1] == '\0', strata::program::batch_window_planner::planner_enabled());
     }();
     // The compact descriptor does not carry upstream's optional FP8 flag.
     bool fp8 = false;
@@ -2651,6 +3227,10 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
 #endif
     QsaAttnLegacySlots legacy{};
     QsaAttnSlotPtrs64 compact{};
+    compact.storage = pools.p[0].storage;
+    for (int64_t i = 1; i < n_q; ++i) {
+        if (pools.p[i].storage != compact.storage) return false;
+    }
     for (int64_t z = 0; z < n_q; ++z) {
         const auto& p = pools.p[z];
         if (!use64) { legacy.p[z] = p; continue; }
@@ -2663,6 +3243,17 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
     cudaStream_t st = (cudaStream_t) stream;
 #if defined(STRATA_ATTN_PRE75_BUILT)
     if (use_pre75) {
+        const int pm = attn_pre75_pipe_mode();
+        bool all_fp8 = fp8;
+        if (fp8) {
+            for (int64_t z = 0; z < n_q; ++z) all_fp8 &= qsa_pools_fp8(pools.p[z]);
+        }
+        if (pm != 0 && (!fp8 || all_fp8)) {
+            launch_pre75_pipe_slots(kv_mode, use64, all_fp8, attn_pre75_pipe_use_lookahead(pm),
+                                    attn_pre75_pipe_skip_dead_writes(pm, attn_merge_v2() != 0) ? 1 : 0, grid, st, q,
+                                    legacy, compact, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc,
+                                    part_m, part_l, n_chunks, (int) cap, stride);
+        } else {
 #if defined(__HIPCC__)
 #define STRATA_ATTN_SLOTS_PRE75(M) do { if (use64) launch_pdl(attn_chunk_slots64_pre75_kernel<M, 8, true>, grid, dim3(THREADS), 0, st, q, compact, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride); else launch_pdl(attn_chunk_slots_pre75_kernel<M, 8, true>, grid, dim3(THREADS), 0, st, q, legacy, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride); } while (0)
 #else
@@ -2673,6 +3264,7 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
         else if (kv_mode == 1) STRATA_ATTN_SLOTS_PRE75(1);
         else STRATA_ATTN_SLOTS_PRE75(0);
 #undef STRATA_ATTN_SLOTS_PRE75
+        }
     } else
 #endif
     {
@@ -2780,6 +3372,22 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
     }
 #if defined(STRATA_ATTN_PRE75_BUILT)
     if (use_pre75) {
+        const int pm = attn_pre75_pipe_mode();
+        bool any_fp8 = false;
+        bool all_fp8 = true;
+        if (pm != 0) {
+            for (int64_t r = 0; r < n_q; ++r) {
+                const bool f = qsa_pools_fp8(rows.p[r]);
+                any_fp8 |= f;
+                all_fp8 &= f;
+            }
+        }
+        if (pm != 0 && (!any_fp8 || all_fp8)) {
+            launch_pre75_pipe_rows(kv_mode, all_fp8, attn_pre75_pipe_use_lookahead(pm),
+                                   attn_pre75_pipe_skip_dead_writes(pm, attn_merge_v2() != 0) ? 1 : 0, grid, st, q,
+                                   rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m,
+                                   part_l, n_chunks, (int) cap, stride);
+        } else {
 #if defined(__HIPCC__)
 #define STRATA_ATTN_ROWS_PRE75(M) launch_pdl(attn_chunk_rows_pre75_kernel<M, 8, true>, grid, dim3(THREADS), 0, st, q, rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
 #else
@@ -2790,6 +3398,7 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
         else if (kv_mode == 1) STRATA_ATTN_ROWS_PRE75(1);
         else STRATA_ATTN_ROWS_PRE75(0);
 #undef STRATA_ATTN_ROWS_PRE75
+        }
     } else
 #endif
     {
@@ -2842,6 +3451,15 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
         launch_pdl(attn_chunk_q8_v3_kernel, grid, dim3(THREADS), 0, st, q, pools, ids, step, (int) s.n_head_kv,
                    (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, 0, 0);
     else
+#endif
+#if defined(STRATA_ATTN_PRE75_BUILT)
+    if (pre75_attn() && attn_pre75_pipe_mode() != 0) {
+        const int pm = attn_pre75_pipe_mode();
+        launch_pre75_pipe_batch(kv_mode, qsa_pools_fp8(pools), attn_pre75_pipe_use_lookahead(pm),
+                                attn_pre75_pipe_skip_dead_writes(pm, attn_merge_v2() != 0) ? 1 : 0, grid, st, q, pools,
+                                ids, step, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l,
+                                n_chunks, 0, 0);
+    } else
 #endif
     if (kv_mode == 3)
         launch_pdl(STRATA_ATTN_CHUNK(3), grid, dim3(THREADS), 0, st, q, pools, ids, step, (int) s.n_head_kv,
@@ -3393,7 +4011,7 @@ __device__ __forceinline__ int verify_head_of_lane(int lane) {
 template <int KV_MODE>
 __device__ __forceinline__ float load_v1_shared(const QsaAttnPools& p, long long row, int d) {
     if constexpr (KV_MODE == 0) {
-        return __half2float(__ushort_as_half(__ldg(p.v_pool + row * HD + d)));
+        return kv16::read(__ldg(p.v_pool + row * HD + d), p.storage);
     } else if constexpr (KV_MODE == 1) {
         const float sc = __half2float(__ushort_as_half(__ldg(p.v_scale + row * (HD / KV_Q8_GROUP) + d / KV_Q8_GROUP)));
         return Q8_CODE(p, __ldg(p.v_q + row * HD + d)) * sc;

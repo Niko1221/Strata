@@ -2,6 +2,7 @@
 // Token equality, image identity, and steering mode are all required for reuse.
 #pragma once
 
+#include "strata/core/ckpt_cow.hpp"
 #include "strata/core/conversation_buffer.hpp"
 
 #include <algorithm>
@@ -68,10 +69,13 @@ struct ConversationCheckpoint {
     // Ordinary layer-split checkpoints retain each device's running state.
     // Whole-session parking is currently single-GPU and rejects these parts.
     std::vector<ConversationCheckpoint> stage_parts;
+    // STRATA_CKPT_COW=1 (opt-in, default off): immutable shared payload backing for zero-copy multi-slot checkpoints.
+    std::shared_ptr<const CheckpointSharedPayload> shared_payload;
 
     size_t bytes() const {
         size_t n = ids.capacity() * sizeof(int32_t) + imgs.capacity() * sizeof(ConversationImageKey) +
                gdn.capacity() + ple.capacity() + tails.capacity() + dead.capacity() + block_pos.capacity() +
+               (shared_payload ? shared_payload->bytes() : 0) +
                stage_parts.capacity() * sizeof(ConversationCheckpoint);
         for (const auto& part : stage_parts) n += part.bytes();
         return n;
@@ -164,6 +168,7 @@ inline ConversationCheckpointSplit conversation_checkpoints_split(std::vector<Co
             dst.gdn = std::move(src.gdn); dst.dev_tag = src.dev_tag; dst.ple = std::move(src.ple);
             dst.tails = std::move(src.tails); dst.dead = std::move(src.dead);
             dst.block_pos = std::move(src.block_pos);
+            dst.shared_payload = std::move(src.shared_payload);
         }
         c.stage_parts.clear();
         out.stage0.push_back(std::move(c));

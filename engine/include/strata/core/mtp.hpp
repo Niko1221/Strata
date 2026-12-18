@@ -53,8 +53,11 @@ public:
 
     /// Loads `rt_dir` (from tools/mtp_rt.py) and allocates the layer's K/V and buffers for up to `max_t` rows.
     /// Call before the VRAM expert tier is sized: this takes ~0.9 GB (Q2_0) or ~1.6 GB (Q4_0 / IQ4_NL).
+    /// When `skip_kv` is true (STRATA_BATCH_DIRECT_SLOT=1 with --batch-mtp), the drafter loads shared weights and
+    /// buffers for `draft_slots()` while skipping its private K/V arena (slot drafters own per-slot K/V).
     bool load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
-              int64_t window = 32768, const MtpDrafter* shared = nullptr);
+              int64_t window = 32768, const MtpDrafter* shared = nullptr, bool skip_kv = false);
+    bool has_kv() const { return !kv_skipped_; }
     /// Estimated VRAM reserve (MiB) for the layer split search before `load()` runs: `base_mib` (1000 MiB) assumes
     /// Flash-Next's 512 S2 experts (~675 MiB) plus dense/KV overhead, and scales up only when `experts.bin` exceeds
     /// that baseline (so smaller 256-expert q4_lite packs are not over-reserved).
@@ -454,6 +457,7 @@ private:
     int64_t window_ = 0;        // attention over the last window_ cells (0 = every cell)
     int64_t cell_floor_ = 0;    // KVA: no draft cell below this one is read or built (set_cell_floor)
     bool floor_on_ = false;     // enable_cell_floor: the attention goes through window_ids_floor
+    bool kv_skipped_ = false;   // true when loaded weight-only (no private state_arena_)
     int32_t *h_floor_ = nullptr, *m_floor_ = nullptr;   // the floor, mapped: the kernel reads it when it runs
     const int32_t* qsa_sel_row_ = nullptr;
     int qsa_sel_cap_ = 0;

@@ -21,8 +21,12 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "strata/kernels/native_moe.hpp"
+#if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
+#include "../../backends/cuda/prepared_moe.hpp"
+#endif
 #include "strata/kernels/pdl.hpp"
 #include "strata/core/nv8211.hpp"
+#include "strata/core/wide_lfuse_16.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/core/geometry.hpp"
 #include <cuda_runtime.h>
@@ -218,19 +222,30 @@ bool vec4_combine_supported(const float* parts, const float* shared, const float
            (((uintptr_t) parts | (uintptr_t) shared | (uintptr_t) output) & 15u) == 0;
 }
 template<bool ZADD, bool GATED>
-void launch_combine(const float* parts, const float* weights, const float* shared, float* output,
-                    int64_t n_embd, int64_t k, int n_tok, cudaStream_t s, const float* sg = nullptr) {
-    // 0.1.75.1 ran the zero-add / gated combines on the scalar kernel; their vec4 forms are #8211 parts (opt-in, strata/core/nv8211.hpp)
-    if (vec4_combine_supported(parts, shared, output, n_embd, k) && (!GATED || shared != nullptr) &&
-        ((!ZADD && !GATED) || strata::nv8211_current())) {
+bool launch_selected(bool vector, const float* parts, const float* weights, const float* shared, float* output,
+                    int64_t n_embd, int64_t k, int n_tok, cudaStream_t s, const float* sg) {
+    if (vector) {
         const int64_t n4 = n_embd >> 2;
         launch_pdl(combine_k_vec4<ZADD, GATED>, dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), dim3(128), 0, s,
                    reinterpret_cast<const float4*>(parts), weights, reinterpret_cast<const float4*>(shared),
                    reinterpret_cast<float4*>(output), n4, sg);
+        return true;
     } else {
         launch_pdl(combine<ZADD, GATED>, dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), dim3(256), 0, s,
                    parts, weights, shared, output, n_embd, int(k), sg);
     }
+    return false;
+}
+template<bool ZADD, bool GATED>
+bool launch_combine(const float* parts, const float* weights, const float* shared, float* output,
+                    int64_t n_embd, int64_t k, int n_tok, cudaStream_t s, const float* sg = nullptr) {
+    // 0.1.75.1 ran the zero-add / gated combines on the scalar kernel; their vec4 forms are #8211 parts (opt-in, strata/core/nv8211.hpp).
+    // Opt-in STRATA_WIDE_LFUSE_16=1 at T=9..16 keeps combine_k_vec4<ZADD,true> so non-nv8211 CUDA / HIP never demote 4x to scalar.
+    const bool wide_gated_vec4 =
+        strata::core::wide_lfuse_16_gated_vec4_allowed(strata::core::wide_lfuse_16_enabled(), GATED, n_tok);
+    const bool vector = (vec4_combine_supported(parts, shared, output, n_embd, k) && (!GATED || shared != nullptr) &&
+        ((!ZADD && !GATED) || strata::nv8211_current() || wide_gated_vec4));
+    return launch_selected<ZADD, GATED>(vector, parts, weights, shared, output, n_embd, k, n_tok, s, sg);
 }
 }
 void native_moe_combine_set_enabled(bool value) { enabled.store(value, std::memory_order_relaxed); }
@@ -304,3 +319,16 @@ void native_moe_combine_multi_hits(const float* hits, const float* weights, cons
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
 }
+
+#if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
+namespace strata::cuda_provider {
+GatedKernel launch_gated(GatedKernel expected, const operations::MoEBlockDesc& op, const CombineBindings& b) {
+    const auto stream = static_cast<cudaStream_t>(b.stream);
+    const bool vector = kernels::launch_selected<true, true>(expected == GatedKernel::vector4,
+        b.parts, b.weights, b.shared, b.output, op.geometry.hidden, op.geometry.routes, op.rows, stream, b.gate);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    return vector ? GatedKernel::vector4 : GatedKernel::scalar;
+}
+} // namespace strata::cuda_provider
+#endif

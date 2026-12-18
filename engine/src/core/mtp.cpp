@@ -1,5 +1,6 @@
 // src/core/mtp.cpp - see include/strata/core/mtp.hpp.
 #include "strata/core/mtp.hpp"
+#include "strata/core/batch_wide_groups.hpp"
 #include "strata/core/mtp_head_rule.hpp"
 #include "strata/core/pin_budget.hpp"
 #include "strata/core/per_device_flag.hpp"
@@ -441,9 +442,9 @@ bool MtpDrafter::make_q4_head(std::string& err) {
 }
 
 bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
-                      int64_t window, const MtpDrafter* shared) {
+                      int64_t window, const MtpDrafter* shared, bool skip_kv) {
 #if defined(STRATA_GPU_METAL)
-    (void) window; (void) shared;
+    (void) window; (void) shared; (void) skip_kv;
     g_ = &g;
     ss_ = &ss;
     max_t_ = max_t;
@@ -796,56 +797,96 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     const bool kv_int8_was = qsa_kv_int8();
     qsa_set_kv_hybrid(false);
     if (kv_hybrid_was) qsa_set_kv_int8(true);   // the drafter under --kv k8v4: plain INT8
-    uint64_t sb = 0;
-    const bool vram_ring_slot = (shared != nullptr && kv_only_slot_ && window > 0 && window < max_cells);
-    if (vram_ring_slot) {
-        // Pure VRAM-only modulo sliding ring (~0.9 MiB/slot for 512 cells, 0 B pinned host RAM):
-        // allocate only ring_cells physical KV pages and map all full_pages modulo st_.n_slots.
-        const int64_t ring_cells = ((window + 4 * 4 + 63) / 64) * 64;
-        const int64_t full_pages = (max_cells + s.page_size - 1) / s.page_size;
-        const uint64_t base_sb = qsa_state_bytes(g, ring_cells, false, -1);
-        const uint64_t pt_off = (base_sb + 15ull) & ~15ull;
-        sb = pt_off + (uint64_t) full_pages * sizeof(int32_t) + 64ull;
-        if (cudaMalloc(&state_arena_, sb) != cudaSuccess) {
-            qsa_set_kv_int8(kv_int8_was);
-            qsa_set_kv_hybrid(kv_hybrid_was);
-            err = "mtp: the ring K/V state does not fit";
-            return false;
-        }
-        if (qsa_state_init(g, ring_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], -1) == 0) {
-            cudaFree(state_arena_);
-            state_arena_ = nullptr;
-            qsa_set_kv_int8(kv_int8_was);
-            qsa_set_kv_hybrid(kv_hybrid_was);
-            err = "mtp: ring state init failed";
-            return false;
-        }
-        st_.page_table = (int32_t*) ((uint8_t*) state_arena_ + pt_off);
-        st_.n_pages = full_pages;
+    kv_skipped_ = skip_kv && shared == nullptr;
+    if (kv_skipped_) {
+        // STRATA_BATCH_DIRECT_SLOT=1: shared weight-owner & fused batch drafter only; slot drafters own per-slot K/V.
+        // Populate format/context metadata on st_ so can_draft_slots() validates compatibility without allocating VRAM.
+        st_ = QsaState{};
+        st_.storage = qsa_storage_format();
+        st_.kv_int8 = qsa_kv_int8() && !qsa_kv_q4();
+        st_.kv_q4 = qsa_kv_q4();
+        st_.kv_hybrid = false;
+        st_.kv_rot = st_.kv_q4 || (st_.kv_int8 && qsa_kv_int8_rotate());
+        st_.kv_mode = 0;
         st_.max_cells = max_cells;
-        st_.map.page_table = st_.page_table;
-        st_.map.n_blocks = full_pages;
-        strata::kernels::kv_ring_table(st_.page_table, full_pages, st_.n_slots, nullptr);
+        st_.cos_tab = ss.qsa_states[ss.qsa_primary()].cos_tab;
+        st_.sin_tab = ss.qsa_states[ss.qsa_primary()].sin_tab;
+        st_.owns_rope = false;
+        state_arena_ = nullptr;
+        qsa_set_kv_int8(kv_int8_was);
+        qsa_set_kv_hybrid(kv_hybrid_was);
     } else {
-        sb = qsa_state_bytes(g, max_cells, false, ring);
-        if (cudaMalloc(&state_arena_, sb) != cudaSuccess) { err = "mtp: the K/V state does not fit"; return false; }
-        if (qsa_state_init(g, max_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], ring) == 0) {
-            if (st_.kv_mode == 0) { err = "mtp: state init failed"; return false; }
-            std::fprintf(stderr, "strata mtp: no pinned RAM left for the draft layer's K/V copy; keeping it in VRAM\n");
-            cudaGetLastError();
-            cudaFree(state_arena_);
-            st_ = QsaState{};
-            ring = -1;   // fully resident
+        uint64_t sb = 0;
+        const bool vram_ring_slot = (shared != nullptr && kv_only_slot_ && window > 0 && window < max_cells);
+        if (vram_ring_slot) {
+            // Pure VRAM-only modulo sliding ring (~0.9 MiB/slot for 512 cells, 0 B pinned host RAM):
+            // allocate only ring_cells physical KV pages and map all full_pages modulo st_.n_slots.
+            const int64_t ring_cells = ((window + 4 * 4 + 63) / 64) * 64;
+            const int64_t full_pages = (max_cells + s.page_size - 1) / s.page_size;
+            const uint64_t base_sb = qsa_state_bytes(g, ring_cells, false, -1);
+            const uint64_t pt_off = (base_sb + 15ull) & ~15ull;
+            sb = pt_off + (uint64_t) full_pages * sizeof(int32_t) + 64ull;
+            if (cudaMalloc(&state_arena_, sb) != cudaSuccess) {
+                qsa_set_kv_int8(kv_int8_was);
+                qsa_set_kv_hybrid(kv_hybrid_was);
+                err = "mtp: the ring K/V state does not fit";
+                return false;
+            }
+            if (qsa_state_init(g, ring_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], -1) == 0) {
+                cudaFree(state_arena_);
+                state_arena_ = nullptr;
+                qsa_set_kv_int8(kv_int8_was);
+                qsa_set_kv_hybrid(kv_hybrid_was);
+                err = "mtp: ring state init failed";
+                return false;
+            }
+            st_.page_table = (int32_t*) ((uint8_t*) state_arena_ + pt_off);
+            st_.n_pages = full_pages;
+            st_.max_cells = max_cells;
+            st_.map.page_table = st_.page_table;
+            st_.map.n_blocks = full_pages;
+            strata::kernels::kv_ring_table(st_.page_table, full_pages, st_.n_slots, nullptr);
+        } else {
             sb = qsa_state_bytes(g, max_cells, false, ring);
-            if (cudaMalloc(&state_arena_, sb) != cudaSuccess) { err = "mtp: the K/V state does not fit"; return false; }
-            if (qsa_state_init(g, max_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], ring) == 0) { err = "mtp: state init failed"; return false; }
+            if (cudaMalloc(&state_arena_, sb) != cudaSuccess) {
+                qsa_set_kv_int8(kv_int8_was);
+                qsa_set_kv_hybrid(kv_hybrid_was);
+                err = "mtp: the K/V state does not fit";
+                return false;
+            }
+            if (qsa_state_init(g, max_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], ring) == 0) {
+                if (st_.kv_mode == 0) {
+                    qsa_set_kv_int8(kv_int8_was);
+                    qsa_set_kv_hybrid(kv_hybrid_was);
+                    err = "mtp: state init failed";
+                    return false;
+                }
+                std::fprintf(stderr, "strata mtp: no pinned RAM left for the draft layer's K/V copy; keeping it in VRAM\n");
+                cudaGetLastError();
+                cudaFree(state_arena_);
+                st_ = QsaState{};
+                ring = -1;   // fully resident
+                sb = qsa_state_bytes(g, max_cells, false, ring);
+                if (cudaMalloc(&state_arena_, sb) != cudaSuccess) {
+                    qsa_set_kv_int8(kv_int8_was);
+                    qsa_set_kv_hybrid(kv_hybrid_was);
+                    err = "mtp: the K/V state does not fit";
+                    return false;
+                }
+                if (qsa_state_init(g, max_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], ring) == 0) {
+                    qsa_set_kv_int8(kv_int8_was);
+                    qsa_set_kv_hybrid(kv_hybrid_was);
+                    err = "mtp: state init failed";
+                    return false;
+                }
+            }
         }
+        qsa_set_kv_int8(kv_int8_was);
+        qsa_set_kv_hybrid(kv_hybrid_was);
+        qsa_state_zero(st_, g, nullptr);
+        cudaDeviceSynchronize();
+        vram_ += sb;
     }
-    qsa_set_kv_int8(kv_int8_was);
-    qsa_set_kv_hybrid(kv_hybrid_was);
-    qsa_state_zero(st_, g, nullptr);
-    cudaDeviceSynchronize();
-    vram_ += sb;
 
     // ---- buffers
     window_ = (window > 0 && window < max_cells) ? window : 0;
@@ -1048,8 +1089,8 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             ? std::string("native ") + mtp_ggml_type_name(expert_layout_.gu_type) + "/" + mtp_ggml_type_name(expert_layout_.d_type)
             : std::string("Q2_0 S2");
 #endif
-        std::fprintf(stderr, "strata mtp: draft layer loaded (%s), %.0f MiB of VRAM (experts %.0f, dense %.0f), files read in %.2f s (%.0f MiB/s)\n",
-                     fmt_desc.c_str(), (double) vram_ / 1048576.0, exp_bytes_d / 1048576.0,
+        std::fprintf(stderr, "strata mtp: draft layer loaded (%s%s), %.0f MiB of VRAM (experts %.0f, dense %.0f), files read in %.2f s (%.0f MiB/s)\n",
+                     fmt_desc.c_str(), kv_skipped_ ? ", shared-weights only" : "", (double) vram_ / 1048576.0, exp_bytes_d / 1048576.0,
                      (double) tensors_.back().off / 1048576.0, files_s,
                      files_s > 0 ? (exp_bytes_d + (double) tensors_.back().off) / 1048576.0 / files_s : 0.0);
     }
@@ -2547,6 +2588,7 @@ void MtpDrafter::kv_restore(int64_t upto) {
 }
 
 bool MtpDrafter::prepare_prefill(std::string& err) {
+    if (kv_skipped_) { err = "mtp: this drafter owns shared weights only (no private K/V)"; return false; }
     const OnDevice on_device(device_);
     // Pure drafter: Verifier checks every draft token at 0-ULP exact, so running MTP in fast TC mode is 100% lossless.
     const strata::core::KqpFastDraftScope kqp_fast_draft(strata::core::kqp_parallel_active());
@@ -2581,6 +2623,7 @@ static bool prefill_per_group_sync() {
 }
 
 bool MtpDrafter::reserve_prefill(int64_t n, std::string& err) {
+    if (kv_skipped_) { err = "mtp: this drafter owns shared weights only (no private K/V)"; return false; }
     const OnDevice on_device(device_);
     // Pure drafter: Verifier checks every draft token at 0-ULP exact, so running MTP in fast TC mode is 100% lossless.
     const strata::core::KqpFastDraftScope kqp_fast_draft(strata::core::kqp_parallel_active());
@@ -2612,6 +2655,7 @@ bool MtpDrafter::reserve_prefill(int64_t n, std::string& err) {
 
 bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err,
                          bool sync) {
+    if (kv_skipped_) { err = "mtp: this drafter owns shared weights only (no private K/V)"; return false; }
 #if defined(STRATA_GPU_METAL)
     (void) R_rows; (void) sync;   // the rows are the decode window's own (the Metal drafter reads them in place)
     return strata::metal_engine::mtp_prefill(next_tokens, n, cell0, err);
@@ -2760,6 +2804,7 @@ void flush_mtp_profile_and_timing() {
 bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
                        float* probs, float min_p, int* n_drafts, DraftResult* result) {
     if (result) { *result = {}; if (n_drafts) *n_drafts = 0; }
+    if (kv_skipped_) { err = "mtp: this drafter owns shared weights only (no private K/V)"; return false; }
     if (!decode_ready(err)) return false;   // the steps read the 512 experts (record_rest)
 #if defined(STRATA_GPU_METAL)
     {
@@ -3076,6 +3121,11 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
 
 bool MtpDrafter::draft_long(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
                             float* probs, float min_p, int* n_drafts, DraftResult* result) {
+    if (kv_skipped_) {
+        if (result) { *result = {}; if (n_drafts) *n_drafts = 0; }
+        err = "mtp: this drafter owns shared weights only (no private K/V)";
+        return false;
+    }
     if (T < 1 || T > strata::kernels::kVerifyLongT || a < 0 || a >= T) {
         err = "mtp: draft arguments out of range";
         return false;
@@ -3108,6 +3158,7 @@ bool MtpDrafter::stage_source_R(int T, std::string& err) {
 }
 
 bool MtpDrafter::prepare_chain(std::string& err) {
+    if (kv_skipped_) { err = "mtp: this drafter owns shared weights only (no private K/V)"; return false; }
     const OnDevice on_device(device_);
     // Pure drafter: Verifier checks every draft token at 0-ULP exact, so running MTP in fast TC mode is 100% lossless.
     const strata::core::KqpFastDraftScope kqp_fast_draft(strata::core::kqp_parallel_active());
@@ -3134,6 +3185,7 @@ bool MtpDrafter::prepare_chain(std::string& err) {
 
 bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, const int32_t* force, int n_force,
                               int n_out, int n_early, std::string& err) {
+    if (kv_skipped_) { err = "mtp: this drafter owns shared weights only (no private K/V)"; return false; }
     const OnDevice on_device(device_);
     // Pure drafter: Verifier checks every draft token at 0-ULP exact, so running MTP in fast TC mode is 100% lossless.
     const strata::core::KqpFastDraftScope kqp_fast_draft(strata::core::kqp_parallel_active());
@@ -3251,6 +3303,7 @@ int MtpDrafter::chain_poll(std::string& err) {
 bool MtpDrafter::draft_first(int T, const float* R_row, int32_t token, int64_t cell, int32_t* drafts, std::string& err,
                              float* probs, float min_p, int* n_drafts, DraftResult* result) {
     if (result) { *result = {}; if (n_drafts) *n_drafts = 0; }
+    if (kv_skipped_) { err = "mtp: this drafter owns shared weights only (no private K/V)"; return false; }
     if (!decode_ready(err)) return false;   // the first round's steps read the 512 experts
 #if defined(STRATA_GPU_METAL)
     {   // the decode window's row 0 is the residual (the window that just ran)
@@ -3289,6 +3342,10 @@ bool MtpDrafter::can_draft_slots(const BatchSlotDraft* items, int n_items, int n
 #else
     if (experts_lent_ || chain_live_ || max_t_ < 2 || cell_floor_enabled() || mtp_catchup_all() || top2_env()) return false;
 #endif
+    if (ss_ == nullptr || ss_->k < 1) return false;
+    if (strata::core::batch_mtp_fused_chunk_cap(max_t_, strata::kernels::kFusedGrMaxT,
+                                                strata::kernels::kQsaAttnMaxSlots, ss_->k) < 2)
+        return false;
     if (rr_res_ != nullptr) return false;
     const int64_t sl_win = items[0].slot ? items[0].slot->window_ : -1;
     const int64_t sl_cap = items[0].slot ? items[0].slot->cap_ : -1;
@@ -3323,10 +3380,13 @@ bool MtpDrafter::can_draft_slots(const BatchSlotDraft* items, int n_items, int n
 
 bool MtpDrafter::ensure_batch_mtp_buffers(std::string& err, int64_t slot_cap_hint) {
     if (bm_ready_) return true;
-    const int max_m = strata::core::kqp_parallel_or_amd_batch()
-                          ? strata::kernels::kQsaAttnMaxSlots
-                          : (strata::core::r9700_q4_active() ? 32 : std::min(strata::kernels::kFusedGrMaxT, 8));
-    const int cap_m = std::min(max_t_, std::min(strata::kernels::kQsaAttnMaxSlots, max_m));
+    const int cap_m = strata::core::kqp_parallel_or_amd_batch()
+        ? std::min(max_t_, strata::kernels::kQsaAttnMaxSlots)
+        : strata::core::r9700_q4_active()
+        ? std::min(max_t_, std::min(strata::kernels::kQsaAttnMaxSlots, 32))
+        : strata::core::batch_mtp_fused_chunk_cap(
+              max_t_, strata::kernels::kFusedGrMaxT, strata::kernels::kQsaAttnMaxSlots,
+              ss_ != nullptr ? ss_->k : 1);
     if (cap_m < 2) { err = "mtp batch: max_t < 2"; return false; }
     const ModelGeometry& g = *g_;
     const uint64_t M = (uint64_t) cap_m, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc;
@@ -3964,22 +4024,37 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
         QsaState* states_cu[64] = {};
         QsaState* states_acc[64] = {};
         int cu_items[64] = {};
+        int keeps[64] = {};
         int n_cu = 0;
         int max_keep = 1;
         for (int i = 0; i < chunk; ++i) {
             const int idx = order[(size_t) (base + i)];
             const BatchSlotDraft& it = items[idx];
             states_acc[i] = &it.slot->kv_state_rw();
+            keeps[i] = it.keep;
             if (it.keep > max_keep) max_keep = it.keep;
-            if (it.keep == 2) {
-                cu_items[n_cu] = idx;
-                states_cu[n_cu] = states_acc[i];
-                ++n_cu;
-            }
         }
         const bool multi_mode = (n_drafts > 1) || (max_keep > 2) || (sl_win != window_) || (sl_cap != cap_) ||
                                 strata::core::kqp_parallel_or_amd_batch();
         const bool use_direct = multi_mode || (strata::core::r9700_q4_active() && direct_r97);
+        if (strata::core::r9700_q4_active() || multi_mode) {
+            for (int i = 0; i < chunk; ++i) {
+                const int idx = order[(size_t) (base + i)];
+                if (items[idx].keep == 2) {
+                    cu_items[n_cu] = idx;
+                    states_cu[n_cu] = states_acc[i];
+                    ++n_cu;
+                }
+            }
+        } else {
+            // Fixed-mask Pass 1: if any slot accepted its draft (keep == 2), run Pass 1 over all `chunk` slots
+            // so all 2^chunk - 1 non-empty acceptance masks share ONE captured CUDA graph.
+            n_cu = strata::core::batch_mtp_fused_catchup_count(keeps, chunk);
+            for (int c = 0; c < n_cu; ++c) {
+                cu_items[c] = order[(size_t) (base + c)];
+                states_cu[c] = states_acc[c];
+            }
+        }
         cudaGraphExec_t exec = nullptr;
         if (!use_direct) {
             std::vector<uintptr_t> key;

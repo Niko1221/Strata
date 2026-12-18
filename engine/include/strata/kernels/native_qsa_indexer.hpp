@@ -57,6 +57,8 @@ struct QsaIndexerAppendGroups {
         int64_t max_cells;
         int first;
         int ntok;
+        const int32_t* pos_ptr = nullptr;   ///< optional per-group device positions (stride 1, overrides shared `pos`)
+        const float* tail_src = nullptr;    ///< optional device tail snapshot copied into buffers.tail before appending
     } group[kMax]{};
     int ng = 0;
 };
