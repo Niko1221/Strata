@@ -2009,6 +2009,48 @@ static bool test_auto_cpu_threads() {
 }
 
 // --peer-auto decision (no GPU needed): 2x RTX 3090, M.2 PCIe 4.0 x4 (~6.5 GB/s) vs Thunderbolt PCIe 3.0 x4 (~2.6 GB/s).
+// MTP verify rollback (nc_rollback_copy): each descriptor gets exactly its history slot `accepted`, for aligned
+// (uint4 path) and misaligned / odd-sized (byte path) buffers, every accepted index of a 6-slot history.
+static bool test_rollback_copy() {
+    const size_t sizes[4] = {4096, 1536, 1000, 786432};   // aligned, aligned, odd, the Nano SSM state
+    const size_t offs[4]  = {0, 0, 3, 0};                  // the third one starts misaligned
+    const int slots = 6;
+    std::vector<uint8_t*> d_dst(4, nullptr), d_hist(4, nullptr);
+    std::vector<NcRollbackDesc> descs(4);
+    size_t max_b = 0;
+    bool ok = true;
+    for (int i = 0; i < 4; ++i) {
+        ok = ok && cudaMalloc(&d_dst[i], sizes[i] + 16) == cudaSuccess && cudaMalloc(&d_hist[i], sizes[i] * slots + 16) == cudaSuccess;
+        if (!ok) break;
+        std::vector<uint8_t> h(sizes[i] * slots);
+        for (size_t k = 0; k < h.size(); ++k) h[k] = (uint8_t)((k * 131u + (size_t)i * 17u) ^ (k >> 9));
+        cudaMemcpy(d_hist[i] + offs[i], h.data(), h.size(), cudaMemcpyHostToDevice);
+        cudaMemset(d_dst[i], 0xA5, sizes[i] + 16);
+        descs[(size_t)i] = {d_dst[i] + offs[i], d_hist[i] + offs[i], (unsigned long long)sizes[i]};
+        max_b = std::max(max_b, sizes[i]);
+    }
+    NcRollbackDesc* d_desc = nullptr;
+    ok = ok && cudaMalloc(&d_desc, sizeof(NcRollbackDesc) * 4) == cudaSuccess &&
+         cudaMemcpy(d_desc, descs.data(), sizeof(NcRollbackDesc) * 4, cudaMemcpyHostToDevice) == cudaSuccess;
+    for (int acc = 0; ok && acc < slots; ++acc) {
+        nc_rollback_copy(d_desc, 4, acc, max_b, 0);
+        ok = cudaDeviceSynchronize() == cudaSuccess;
+        for (int i = 0; ok && i < 4; ++i) {
+            std::vector<uint8_t> got(sizes[i] + 16), want(sizes[i]);
+            cudaMemcpy(got.data(), d_dst[i], got.size(), cudaMemcpyDeviceToHost);
+            cudaMemcpy(want.data(), d_hist[i] + offs[i] + (size_t)acc * sizes[i], sizes[i], cudaMemcpyDeviceToHost);
+            ok = std::equal(want.begin(), want.end(), got.begin() + (ptrdiff_t)offs[i]);
+            for (size_t k = 0; ok && k < offs[i]; ++k) ok = got[k] == 0xA5;                       // nothing before
+            for (size_t k = offs[i] + sizes[i]; ok && k < got.size(); ++k) ok = got[k] == 0xA5;   // nothing after
+        }
+    }
+    for (int i = 0; i < 4; ++i) { if (d_dst[i]) cudaFree(d_dst[i]); if (d_hist[i]) cudaFree(d_hist[i]); }
+    if (d_desc) cudaFree(d_desc);
+    std::printf("[PASS/CHECK] MTP rollback copy kernel (4 descriptors incl. misaligned/odd size, accepted 0..5): %s\n",
+                ok ? "OK" : "FAIL");
+    return ok;
+}
+
 static bool test_peer_link_decision() {
     auto link = [](double gbs, double us, size_t mem = 24ull << 30, int sm = 86) {
         NcHostLink l; l.ok = true; l.h2d_gbs = gbs; l.d2h_small_us = us; l.total_mem = mem; l.sm_version = sm; return l;
@@ -2881,6 +2923,7 @@ int main() {
     ok &= test_tekken_consecutive_turns();
     ok &= test_http_json_escape_utf8();
     ok &= test_peer_link_decision();
+    ok &= test_rollback_copy();
     ok &= test_prefix_split_pos();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;

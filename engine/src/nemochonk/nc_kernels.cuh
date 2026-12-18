@@ -359,6 +359,15 @@ void nc_peer_copy_and_signal(const float* src, float* dst_mapped, int n_floats,
                              int* d_blocks_finished, uint32_t* d_flag_dev, uint32_t val,
                              cudaStream_t stream);
 
+// MTP verify rollback: every descriptor copies `bytes` from `hist + accepted * bytes` to `dst` (one launch per GPU
+// instead of four cudaMemcpyAsync per GDP block). Byte-exact.
+struct NcRollbackDesc {
+    void* dst;
+    const void* hist;
+    unsigned long long bytes;
+};
+void nc_rollback_copy(const NcRollbackDesc* d_desc, int n_desc, int accepted, size_t max_bytes, cudaStream_t stream);
+
 void nc_wait_flag_ge(const volatile uint32_t* d_flag_dev, uint32_t want_val, cudaStream_t stream,
                      const volatile uint32_t* d_abort_dev = nullptr,
                      uint64_t timeout_ns = 5000000000ULL,
