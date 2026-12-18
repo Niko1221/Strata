@@ -876,12 +876,16 @@ void Engine::setup_experts() {
             // 4070 Ti, 5060 Ti, 3090 x8) the CPU path wins by 7-13%.
             void* hp = nullptr;
             void* dp = nullptr;
-            const size_t nb = (size_t)64 << 20;
+            const size_t nb = (size_t)256 << 20;
             if (cudaMallocHost(&hp, nb) == cudaSuccess && cudaMalloc(&dp, nb) == cudaSuccess) {
                 cudaMemcpy(dp, hp, nb, cudaMemcpyHostToDevice);
-                const double tb = now_s();
-                for (int r = 0; r < 4; ++r) cudaMemcpy(dp, hp, nb, cudaMemcpyHostToDevice);
-                link_gbs = 4.0 * nb / (now_s() - tb) / 1e9;
+                double best = 1e9;  // best of 5 copies: the link capability, not a momentary stall
+                for (int r = 0; r < 5; ++r) {
+                    const double tb = now_s();
+                    cudaMemcpy(dp, hp, nb, cudaMemcpyHostToDevice);
+                    best = std::min(best, now_s() - tb);
+                }
+                link_gbs = (double)nb / best / 1e9;
                 if (link_gbs >= acfg.cpu_off_link_gbs) thr = 0;
                 else cpu_admit = 2;  // slow link: promote an expert into VRAM after the 2nd CPU-served miss (3 -> 2: +4% 5060 Ti, +5% 4070 Ti)
                 std::fprintf(stderr, "[ncx] host link %.1f GB/s (pinned H2D): CPU experts %s (off at >= %.0f GB/s)\n", link_gbs, thr > 0 ? "on" : "off", acfg.cpu_off_link_gbs);
