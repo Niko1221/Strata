@@ -535,14 +535,12 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     }
                     if (stop_loop) break;
                 } else {
-                    if (!eng.forward_tokens(&next_id, 1, temp > 0.0f,
-                                            temp > 0.0f ? &logits : nullptr, &next_id, err)) {
+                    if (!eng.forward_and_sample(&next_id, 1, temp, top_p, min_p, top_k, rng(), &next_id, err)) {
                         std::printf("ERR %s\n", err.c_str());
                         std::fflush(stdout);
                         decode_err = true;
                         break;
                     }
-                    if (temp > 0.0f) next_id = sample_logits(logits, temp, top_p, min_p, top_k, rng);
                 }
             }
             if (decode_err) continue;
@@ -878,12 +876,10 @@ int main(int argc, char** argv) {
             if (next_id == TekkenTokenizer::ID_EOS || gen_cnt >= gen_n) break;
             next_id = step_toks.back();
         } else {
-            if (!eng.forward_tokens(&next_id, 1, temp > 0.0f,
-                                    temp > 0.0f ? &logits : nullptr, &next_id, err)) {
+            if (!eng.forward_and_sample(&next_id, 1, temp, top_p, min_p, top_k, rng(), &next_id, err)) {
                 std::fprintf(stderr, "\nERROR in decode: %s\n", err.c_str());
                 return 1;
             }
-            if (temp > 0.0f) next_id = sample_logits(logits, temp, top_p, min_p, top_k, rng);
         }
     }
     auto t_tg1 = std::chrono::steady_clock::now();
