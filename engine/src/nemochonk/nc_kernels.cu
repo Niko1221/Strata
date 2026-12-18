@@ -4727,20 +4727,35 @@ __global__ void k_s8k_gemv(const __nv_bfloat16* __restrict__ A,
         __half D_h;
         memcpy(&D_h, blk, 2);
         const float eff = __half2float(D_h) * ((float)blk[2 + g] * (1.0f / 255.0f));
-        int8_t q[8];
-        memcpy(q, blk + 6 + g * 64 + in_g, 8);
+        int32_t q0, q1;
+        memcpy(&q0, blk + 6 + g * 64 + in_g, 4);
+        memcpy(&q1, blk + 6 + g * 64 + in_g + 4, 4);
+        const float f0 = (float)(int8_t)(q0 & 0xFF);
+        const float f1 = (float)(int8_t)((q0 >> 8) & 0xFF);
+        const float f2 = (float)(int8_t)((q0 >> 16) & 0xFF);
+        const float f3 = (float)(int8_t)(q0 >> 24);
+        const float f4 = (float)(int8_t)(q1 & 0xFF);
+        const float f5 = (float)(int8_t)((q1 >> 8) & 0xFF);
+        const float f6 = (float)(int8_t)((q1 >> 16) & 0xFF);
+        const float f7 = (float)(int8_t)(q1 >> 24);
         const int k_base = s * 256 + g * 64 + in_g;
         #pragma unroll
         for (int m = 0; m < 6; ++m) {
             if (m < M) {
                 const uint4 a4 = *reinterpret_cast<const uint4*>(A + (int64_t)m * K + k_base);
-                const uint16_t* am = reinterpret_cast<const uint16_t*>(&a4);
-                float sub = 0.0f;
-                #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    uint32_t u = (uint32_t)am[i] << 16;
-                    sub = fmaf((float)q[i], __uint_as_float(u), sub);
-                }
+                const __nv_bfloat162* ab = reinterpret_cast<const __nv_bfloat162*>(&a4);
+                const float2 p0 = __bfloat1622float2(ab[0]);
+                const float2 p1 = __bfloat1622float2(ab[1]);
+                const float2 p2 = __bfloat1622float2(ab[2]);
+                const float2 p3 = __bfloat1622float2(ab[3]);
+                float sub = f0 * p0.x;
+                sub = fmaf(f1, p0.y, sub);
+                sub = fmaf(f2, p1.x, sub);
+                sub = fmaf(f3, p1.y, sub);
+                sub = fmaf(f4, p2.x, sub);
+                sub = fmaf(f5, p2.y, sub);
+                sub = fmaf(f6, p3.x, sub);
+                sub = fmaf(f7, p3.y, sub);
                 acc[m] = fmaf(eff, sub, acc[m]);
             }
         }
@@ -4874,16 +4889,21 @@ __device__ __forceinline__ float d_strata_dot_row(const uint8_t* mat_base, int r
         if (code_id == 7) {
             uint16_t u16;
             memcpy(&u16, pl + (g * 8 + (in_g >> 3)) * 2, 2);
-            const int idx = (u16 & 0xFFu) * 8;
+            const uint2 eu = reinterpret_cast<const uint2*>(s_e8p)[u16 & 0xFFu];
             const uint32_t sgn = u16 >> 8;
-            int8_t w8[8];
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                int q = (int)s_e8p[idx + j];
-                w8[j] = (int8_t)(((sgn >> j) & 1u) ? -q : q);
-            }
-            memcpy(&w4_0, w8, 4);
-            memcpy(&w4_1, w8 + 4, 4);
+            auto apply_sgn4 = [](uint32_t packed, uint32_t mask4) -> int {
+                int b0 = (int)(uint8_t)(packed);
+                int b1 = (int)(uint8_t)(packed >> 8);
+                int b2 = (int)(uint8_t)(packed >> 16);
+                int b3 = (int)(uint8_t)(packed >> 24);
+                if (mask4 & 1u) b0 = -b0;
+                if (mask4 & 2u) b1 = -b1;
+                if (mask4 & 4u) b2 = -b2;
+                if (mask4 & 8u) b3 = -b3;
+                return (b0 & 0xFF) | ((b1 & 0xFF) << 8) | ((b2 & 0xFF) << 16) | ((b3 & 0xFF) << 24);
+            };
+            w4_0 = apply_sgn4(eu.x, sgn & 0xFu);
+            w4_1 = apply_sgn4(eu.y, sgn >> 4);
         } else {
             const int bo = g * 16 + (in_g >> 2);
             uint8_t b0 = pl[bo + 0], b1 = pl[bo + 1];
@@ -5030,15 +5050,41 @@ __device__ __forceinline__ void d_strata_dot_row_grouped(const uint8_t* mat_base
             const uint8_t e8 = scale_row[b];
             const float sc = (e8 == 0 || e8 == 255) ? 0.0f : (__uint_as_float((uint32_t)e8 << 23) * 0.5f);
             const uint8_t* bp = row_ptr + (size_t)b * 16u;
+            uint32_t w[4];
+            memcpy(w, bp, 16);
+            float wf[32];
+            #pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const uint32_t ww = w[u];
+                wf[u * 8 + 0] = d_e2m1_2x_reg(ww & 0x0Fu);
+                wf[u * 8 + 1] = d_e2m1_2x_reg((ww >> 4)  & 0x0Fu);
+                wf[u * 8 + 2] = d_e2m1_2x_reg((ww >> 8)  & 0x0Fu);
+                wf[u * 8 + 3] = d_e2m1_2x_reg((ww >> 12) & 0x0Fu);
+                wf[u * 8 + 4] = d_e2m1_2x_reg((ww >> 16) & 0x0Fu);
+                wf[u * 8 + 5] = d_e2m1_2x_reg((ww >> 20) & 0x0Fu);
+                wf[u * 8 + 6] = d_e2m1_2x_reg((ww >> 24) & 0x0Fu);
+                wf[u * 8 + 7] = d_e2m1_2x_reg(ww >> 28);
+            }
             const size_t xoff = (size_t)b * 32u;
             for (int m = 0; m < cnt; ++m) {
-                const __nv_bfloat16* xb = x_bf16_ptrs[m] + xoff;
+                const uint4* xv = reinterpret_cast<const uint4*>(x_bf16_ptrs[m] + xoff);
                 float sub = 0.0f;
                 #pragma unroll
-                for (int j = 0; j < 16; ++j) {
-                    uint8_t byte = bp[j];
-                    sub = fmaf(d_e2m1_2x_reg(byte & 0x0Fu), nc_bf16_to_f32_dev(xb[2 * j]), sub);
-                    sub = fmaf(d_e2m1_2x_reg(byte >> 4),    nc_bf16_to_f32_dev(xb[2 * j + 1]), sub);
+                for (int u = 0; u < 4; ++u) {
+                    const uint4 x4 = xv[u];
+                    const __nv_bfloat162* xb2 = reinterpret_cast<const __nv_bfloat162*>(&x4);
+                    const float2 p0 = __bfloat1622float2(xb2[0]);
+                    const float2 p1 = __bfloat1622float2(xb2[1]);
+                    const float2 p2 = __bfloat1622float2(xb2[2]);
+                    const float2 p3 = __bfloat1622float2(xb2[3]);
+                    sub = fmaf(wf[u * 8 + 0], p0.x, sub);
+                    sub = fmaf(wf[u * 8 + 1], p0.y, sub);
+                    sub = fmaf(wf[u * 8 + 2], p1.x, sub);
+                    sub = fmaf(wf[u * 8 + 3], p1.y, sub);
+                    sub = fmaf(wf[u * 8 + 4], p2.x, sub);
+                    sub = fmaf(wf[u * 8 + 5], p2.y, sub);
+                    sub = fmaf(wf[u * 8 + 6], p3.x, sub);
+                    sub = fmaf(wf[u * 8 + 7], p3.y, sub);
                 }
                 out[m] = fmaf(sc, sub, out[m]);
             }
@@ -5064,16 +5110,21 @@ __device__ __forceinline__ void d_strata_dot_row_grouped(const uint8_t* mat_base
         if (code_id == 7) {
             uint16_t u16;
             memcpy(&u16, pl + (g * 8 + (in_g >> 3)) * 2, 2);
-            const int idx = (u16 & 0xFFu) * 8;
+            const uint2 eu = reinterpret_cast<const uint2*>(s_e8p)[u16 & 0xFFu];
             const uint32_t sgn = u16 >> 8;
-            int8_t w8[8];
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                int q = (int)s_e8p[idx + j];
-                w8[j] = (int8_t)(((sgn >> j) & 1u) ? -q : q);
-            }
-            memcpy(&w4_0, w8, 4);
-            memcpy(&w4_1, w8 + 4, 4);
+            auto apply_sgn4 = [](uint32_t packed, uint32_t mask4) -> int {
+                int b0 = (int)(uint8_t)(packed);
+                int b1 = (int)(uint8_t)(packed >> 8);
+                int b2 = (int)(uint8_t)(packed >> 16);
+                int b3 = (int)(uint8_t)(packed >> 24);
+                if (mask4 & 1u) b0 = -b0;
+                if (mask4 & 2u) b1 = -b1;
+                if (mask4 & 4u) b2 = -b2;
+                if (mask4 & 8u) b3 = -b3;
+                return (b0 & 0xFF) | ((b1 & 0xFF) << 8) | ((b2 & 0xFF) << 16) | ((b3 & 0xFF) << 24);
+            };
+            w4_0 = apply_sgn4(eu.x, sgn & 0xFu);
+            w4_1 = apply_sgn4(eu.y, sgn >> 4);
         } else {
             const int bo = g * 16 + (in_g >> 2);
             uint8_t b0 = pl[bo + 0], b1 = pl[bo + 1];
@@ -5120,19 +5171,22 @@ __global__ void k_strata_moe_w1_grouped(const NcBlockQ8_1_G64* __restrict__ lat_
                                         __nv_bfloat16* __restrict__ inter_out,
                                         int n_groups, int latent_dim, int inter_dim,
                                         float clamp_scale) {
-    __shared__ uint8_t s_e8p[256 * 8];
-    for (int i = threadIdx.x; i < 256; i += 128) {
-        reinterpret_cast<uint64_t*>(s_e8p)[i] = reinterpret_cast<const uint64_t*>(c_e8p_table)[i];
-    }
-    __syncthreads();
-
     const int gi   = blockIdx.y;
     const int row  = blockIdx.x * 4 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
-    if (gi >= n_groups || row >= inter_dim) return;
+    if (gi >= n_groups) return;
 
     const GpuExpertGroup grp = d_groups[gi];
     if (!grp.w1_packed || grp.count <= 0) return;
+
+    __shared__ __align__(8) uint8_t s_e8p[256 * 8];
+    if (grp.strata_gu_code == 7) {
+        for (int i = threadIdx.x; i < 256; i += 128) {
+            reinterpret_cast<uint64_t*>(s_e8p)[i] = reinterpret_cast<const uint64_t*>(c_e8p_table)[i];
+        }
+        __syncthreads();
+    }
+    if (row >= inter_dim) return;
     const int cnt = min(grp.count, 8);
     const NcBlockQ8_1_G64* x_q8_ptrs[8];
     const __nv_bfloat16* x_bf16_ptrs[8];
@@ -5162,19 +5216,22 @@ __global__ void k_strata_moe_w2_grouped(const NcBlockQ8_1_G64* __restrict__ inte
                                         const float* __restrict__ d_group_wts,
                                         float* __restrict__ latent_accum,
                                         int n_groups, int latent_dim, int inter_dim) {
-    __shared__ uint8_t s_e8p[256 * 8];
-    for (int i = threadIdx.x; i < 256; i += 128) {
-        reinterpret_cast<uint64_t*>(s_e8p)[i] = reinterpret_cast<const uint64_t*>(c_e8p_table)[i];
-    }
-    __syncthreads();
-
     const int gi   = blockIdx.y;
     const int row  = blockIdx.x * 4 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
-    if (gi >= n_groups || row >= latent_dim) return;
+    if (gi >= n_groups) return;
 
     const GpuExpertGroup grp = d_groups[gi];
     if (!grp.w2_packed || grp.count <= 0) return;
+
+    __shared__ __align__(8) uint8_t s_e8p[256 * 8];
+    if (grp.strata_dn_code == 7) {
+        for (int i = threadIdx.x; i < 256; i += 128) {
+            reinterpret_cast<uint64_t*>(s_e8p)[i] = reinterpret_cast<const uint64_t*>(c_e8p_table)[i];
+        }
+        __syncthreads();
+    }
+    if (row >= latent_dim) return;
     const int cnt = min(grp.count, 8);
     const NcBlockQ8_1_G64* x_q8_ptrs[8];
     const __nv_bfloat16* x_bf16_ptrs[8];
