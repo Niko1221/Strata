@@ -133,7 +133,22 @@ foreach(_f IN LISTS _src_files)
   # which the glob also carries, is the opposite case: strata_mgpu() is an unconditional
   # engine path (cmake/backends/mgpu.cmake) and its probe_kernels compile clean as HIP -
   # it stays in the mirror.
-  if(_rel MATCHES "^src/ling32/" OR _rel MATCHES "^src/q4lite/")
+  # 2026-12-18 (the moko flavor gate at 0.2.34, pin-1218b): the exclusion narrows
+  # to the COMPILATION units. The families' .cu files stay out of the mirror and out
+  # of strata_hip_objs exactly as before -- no consumer in a hybrid link, the
+  # whole-archive failure class this exclusion was written for. Their HEADERS mirror
+  # now, as the inert symlinks every other header already is: the fork's rtx30
+  # commit (86c52ebe8) put a main-tree cross-include into the excluded directory --
+  # src/kernels/cuda/q4s_expert.cu's "../../q4lite/q4_codec.hpp" -- and the HIP
+  # mirror of that unit resolved the relative include against hip-src/, where the
+  # directory-wide exclusion had left nothing (the fatal error that stopped the moko
+  # build at [~206/259]; the CUDA side compiles from the source tree and never saw
+  # it). q4_codec.hpp includes only <cmath> and <cstdint>, and it is the only
+  # q4lite/ling32 header any compiled main-tree TU includes (grepped at the pin),
+  # so the mirrored copy compiles clean under HIP clang and nothing else changes:
+  # q4s_expert.hip was already in the compile list -- this only makes its include
+  # resolvable.
+  if(_rel MATCHES "^src/(ling32|q4lite)/" AND _rel MATCHES "\\.cu$")
     continue()
   endif()
   if(_rel MATCHES "\\.cu$")
