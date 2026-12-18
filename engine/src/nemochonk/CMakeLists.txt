@@ -39,7 +39,24 @@ if((DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "
   set(_nc_arch_user_set ON)
 endif()
 
-if(_nc_standalone)
+# AMD wave32 (RDNA3 gfx1100 and later): the .cu sources compile as HIP through engine/include/strata/hip_compat,
+# which maps the CUDA runtime, cuBLAS and bfloat16 names onto HIP and hipBLAS.  Standalone builds only.
+option(NEMOCHONK_HIP "Build strata-nemochonk for AMD GPUs through HIP (standalone build)" OFF)
+if(NEMOCHONK_HIP AND NOT _nc_standalone)
+  message(FATAL_ERROR "NEMOCHONK_HIP needs the standalone build: cmake -S engine/src/nemochonk -DNEMOCHONK_HIP=ON")
+endif()
+
+if(NEMOCHONK_HIP)
+  if(NOT DEFINED CMAKE_HIP_ARCHITECTURES OR CMAKE_HIP_ARCHITECTURES STREQUAL "")
+    set(CMAKE_HIP_ARCHITECTURES "gfx1100" CACHE STRING "AMD GPU targets")
+  endif()
+  set(CMAKE_HIP_STANDARD 17)
+  set(CMAKE_HIP_STANDARD_REQUIRED ON)
+  enable_language(HIP)
+  find_package(hip REQUIRED)
+  find_package(hipblas REQUIRED)
+  set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+elseif(_nc_standalone)
   if(NOT _nc_arch_user_set)
     # Seed with baseline sm_75..89 before enable_language(CUDA), then upgrade to full version-matched list below
     set(CMAKE_CUDA_ARCHITECTURES "75;80;86;89" CACHE STRING "CUDA SM architectures")
@@ -48,11 +65,15 @@ if(_nc_standalone)
 endif()
 
 find_package(Threads REQUIRED)
-find_package(CUDAToolkit REQUIRED)
+if(NOT NEMOCHONK_HIP)
+  find_package(CUDAToolkit REQUIRED)
+endif()
 
 # Compute target CUDA architecture list when standalone and caller did not override
 set(_nc_target_cuda_archs "")
-if(_nc_standalone AND NOT _nc_arch_user_set)
+if(NEMOCHONK_HIP)
+  message(STATUS "strata-nemochonk: HIP ${hip_VERSION} targets = ${CMAKE_HIP_ARCHITECTURES}")
+elseif(_nc_standalone AND NOT _nc_arch_user_set)
   if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.8")
     set(_nc_target_cuda_archs "75;80;86;89;90;120a")
   elseif(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.0")
@@ -101,11 +122,22 @@ target_include_directories(nemochonk_core PUBLIC
   PRIVATE
   ${_engine_root}/src/quant
 )
-target_link_libraries(nemochonk_core PUBLIC
-  CUDA::cudart
-  CUDA::cublas
-  Threads::Threads
-)
+if(NEMOCHONK_HIP)
+  set(_nc_hip_compat "${_engine_root}/include/strata/hip_compat")
+  set_source_files_properties(nc_kernels.cu nc_kquant_kernels.cu nc_engine.cu nc_main.cpp nc_unit_test.cpp PROPERTIES LANGUAGE HIP)
+  target_include_directories(nemochonk_core BEFORE PUBLIC "${_nc_hip_compat}")
+  target_compile_definitions(nemochonk_core PUBLIC STRATA_USE_HIP=1)
+  # The shim renames the CUDA runtime to HIP; force-include it into every host and device source, as the main engine does.
+  target_compile_options(nemochonk_core PUBLIC
+    "$<$<COMPILE_LANGUAGE:CXX,HIP>:SHELL:-include ${_nc_hip_compat}/cuda_runtime.h>")
+  target_link_libraries(nemochonk_core PUBLIC hip::host roc::hipblas Threads::Threads)
+else()
+  target_link_libraries(nemochonk_core PUBLIC
+    CUDA::cudart
+    CUDA::cublas
+    Threads::Threads
+  )
+endif()
 
 # Per-TU SIMD flags: baseline ISA on nc_cpu_mxfp4.cpp, nc_sk_dispatch.cpp, sk_codecs_base.cpp; AVX2+FMA+F16C isolated in AVX2 TUs only
 if(_nc_is_x86)
@@ -131,6 +163,9 @@ target_compile_options(nemochonk_core PRIVATE
   $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math --expt-relaxed-constexpr ${_nc_cuda_extra_flags}>
   $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<BOOL:${NEMOCHONK_PTXAS_VERBOSE}>>:--ptxas-options=-v>
   $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-O3>
+  # nvcc --use_fast_math minus its finite-math assumption (softmax masks use -inf): the fused Q8_1 epilogues are bit-exact
+  # with the standalone quantizer only when x / 127.0f becomes x * (1 / 127.0f), as it does under nvcc.
+  $<$<COMPILE_LANGUAGE:HIP>:-O3 -freciprocal-math -ffp-contract=fast -fno-math-errno -fgpu-flush-denormals-to-zero>
 )
 
 if(_nc_target_cuda_archs)

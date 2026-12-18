@@ -38,6 +38,22 @@ EFFORT = {
 }
 
 
+def _render_content(content) -> str:
+    """Render string or multimodal content parts (text + `[IMG]` image placeholders in order)."""
+    if isinstance(content, list):
+        out: list[str] = []
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            kind = item.get("type")
+            if kind == "image":
+                out.append("[IMG]")
+            elif kind == "text" or "text" in item:
+                out.append(str(item.get("text") or ""))
+        return "".join(out)
+    return str(content or "")
+
+
 def render_v15_prompt(
     messages: list[dict],
     tools: list[dict] | None = None,
@@ -56,7 +72,7 @@ def render_v15_prompt(
     sys_chunks: list[str] = []
     for m in messages:
         if m.get("role") in ("system", "developer") and m.get("content"):
-            sys_chunks.append(str(m["content"]))
+            sys_chunks.append(_render_content(m["content"]))
     if sys_chunks:
         parts.append("[SYSTEM_PROMPT]" + "\n\n".join(sys_chunks) + "[/SYSTEM_PROMPT]")
     if tools:
@@ -70,13 +86,13 @@ def render_v15_prompt(
         role = m.get("role", "")
         if role in ("system", "developer"):
             continue
-        content = m.get("content") or ""
+        content = _render_content(m.get("content"))
         if role == "assistant":
             rc = m.get("reasoning_content") or ""
             if rc:
                 parts.append(f"[THINK]{rc}[/THINK]")
             if content:
-                parts.append(str(content))
+                parts.append(content)
             for tc in m.get("tool_calls") or []:
                 fn = tc.get("function") or tc
                 name = fn.get("name", "")
