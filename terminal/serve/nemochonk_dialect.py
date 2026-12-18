@@ -410,7 +410,11 @@ NONE_PREFILL = True
 
 
 def finish_prompt(text: str, messages, kwargs: dict, add_generation_prompt: bool = True) -> str:
-    """The rendered prompt, plus the empty thinking block when the reasoning is none and the reply is next (the last message is not an assistant's)."""
+    """The rendered prompt, plus the empty thinking block when the reasoning is none and the reply is next (the last message is not an assistant's).  A LAST assistant message that makes no
+    tool call is a prefill (the reply goes on from its text): mistral_common writes it without `</s>` (`continue_final_message`), so the end token the template put there is taken off."""
+    last = messages[-1] if messages and isinstance(messages[-1], dict) else None
+    if add_generation_prompt and last is not None and last.get("role") == "assistant" and not last.get("tool_calls") and text.endswith("</s>"):
+        return text[:-len("</s>")]
     if (NONE_PREFILL and add_generation_prompt and kwargs.get("reasoning_effort") is None
             and messages and isinstance(messages[-1], dict) and messages[-1].get("role") != "assistant"):
         return text + THINK + THINK_END
@@ -463,6 +467,138 @@ def canonical_tools(tools) -> list | None:
         out.append({"type": "function", "function": {"name": fn.get("name", ""), "description": fn.get("description") or "",
                                                      "parameters": params if isinstance(params, dict) else {"type": "object", "properties": {}}}})
     return out
+
+
+_TEXT_TYPES = (None, "text", "input_text")
+
+
+def _parts_of(content) -> list[dict]:
+    if content is None:
+        return []
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}]
+    if isinstance(content, list):
+        return [p if isinstance(p, dict) else {"type": "text", "text": str(p)} for p in content]
+    return [{"type": "text", "text": str(content)}]
+
+
+def _merge_users(run: list[dict]) -> dict:
+    """Consecutive user messages are ONE `[INST]..[/INST]` turn in mistral_common's Tekken v15: their texts are joined with a blank line, a message with no text adds nothing, and a picture ends the
+    text run (A [IMG] then B is A[IMG]B, not A[IMG]\\n\\nB).  The text blocks of one message follow each other as they are."""
+    parts, had_text = [], False
+    for m in run:
+        first_text = True
+        for p in _parts_of(m.get("content")):
+            if p.get("type") in _TEXT_TYPES:
+                text = p.get("text") if isinstance(p.get("text"), str) else str(p.get("text") or "")
+                if not text:
+                    continue
+                if first_text and had_text:
+                    text = "\n\n" + text
+                first_text, had_text = False, True
+                parts.append({"type": "text", "text": text})
+            else:
+                parts.append(p)
+                had_text = False
+    return {**run[0], "content": parts}
+
+
+def _merge_assistants(run: list[dict]) -> dict:
+    """Consecutive assistant messages are ONE turn: each message's `[THINK]..[/THINK]` stays in front of its own text (`[THINK]R1[/THINK]A1[THINK]R2[/THINK]A2`), a text that follows a text is
+    separated by a blank line, and every tool call of the run is written after all the text, before the one `</s>`."""
+    parts, calls, had_text = [], [], False
+    for m in run:
+        reasoning = m.get("reasoning_content") or m.get("thinking")
+        if reasoning:
+            parts.append({"type": "thinking", "thinking": str(reasoning)})
+            had_text = False
+        first_text = True
+        for p in _parts_of(m.get("content")):
+            if p.get("type") == "thinking":
+                parts.append({"type": "thinking", "thinking": str(p.get("thinking") or "")})
+                had_text = False
+            elif p.get("type") in _TEXT_TYPES:
+                text = p.get("text") if isinstance(p.get("text"), str) else str(p.get("text") or "")
+                if not text:
+                    continue
+                if first_text and had_text:
+                    text = "\n\n" + text
+                first_text, had_text = False, True
+                parts.append({"type": "text", "text": text})
+        calls.extend(m.get("tool_calls") or [])
+    merged = {k: v for k, v in run[0].items() if k not in ("reasoning_content", "thinking", "tool_calls")}
+    merged["content"] = parts
+    if calls:
+        merged["tool_calls"] = calls
+    return merged
+
+
+def merge_turns(messages):
+    """The messages as mistral_common's Tekken v15 reads them: a run of consecutive user messages becomes one, a run of consecutive assistant messages becomes one (see _merge_users,
+    _merge_assistants).  Tool messages stay one `[TOOL_RESULTS]` each.  The same list object comes back when no run is longer than one: the pack template renders it as it always did."""
+    if not isinstance(messages, list) or len(messages) < 2:
+        return messages
+    out, i, changed = [], 0, False
+    while i < len(messages):
+        m = messages[i]
+        role = m.get("role") if isinstance(m, dict) else None
+        j = i + 1
+        if role in ("user", "assistant"):
+            while j < len(messages) and isinstance(messages[j], dict) and messages[j].get("role") == role:
+                j += 1
+        if j - i > 1:
+            out.append((_merge_users if role == "user" else _merge_assistants)(messages[i:j]))
+            changed = True
+        else:
+            out.append(m)
+        i = j
+    return out if changed else messages
+
+
+def canonical_arguments(arguments) -> str:
+    """The text mistral_common writes after `[ARGS]` for a call kept in the history, whatever form the client sent it in: a JSON string is parsed and written again with json.dumps's own
+    separators (", " and ": ") and UTF-8 kept (`{"a":1}` becomes `{"a": 1}`, `\\u00e9` becomes é); a dict the same; a string that is not JSON becomes a JSON string of itself (`"not json"`, with
+    the quotes: that is what the model was trained on); nothing or an empty string is `{}`.  The model reads these from the history and writes the next call in the form it sees there: compact or
+    re-ordered JSON made it invent names (a fork's BFCL run: 26/40 and prefixed tool names with compact JSON, 33/40 and none with this form)."""
+    if arguments is None or arguments == "":
+        return "{}"
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except ValueError:
+            pass
+    return json.dumps(arguments, ensure_ascii=False)
+
+
+def canonicalize_calls(messages):
+    """The messages with every assistant tool call's `arguments` as canonical_arguments writes it (a string, so the template writes it as it is).  The same list comes back when nothing changes."""
+    if not isinstance(messages, list):
+        return messages
+    out, changed = [], False
+    for m in messages:
+        calls = m.get("tool_calls") if isinstance(m, dict) and m.get("role") == "assistant" else None
+        if not calls:
+            out.append(m)
+            continue
+        new_calls = []
+        for tc in calls:
+            if not isinstance(tc, dict):
+                new_calls.append(tc)
+                continue
+            fn = tc["function"] if isinstance(tc.get("function"), dict) else tc
+            args = canonical_arguments(fn.get("arguments"))
+            if fn.get("arguments") == args:
+                new_calls.append(tc)
+                continue
+            changed = True
+            new_calls.append({**tc, "function": {**fn, "arguments": args}} if fn is tc.get("function") else {**tc, "arguments": args})
+        out.append({**m, "tool_calls": new_calls} if new_calls != calls else m)
+    return out if changed else messages
+
+
+def prepare_messages(messages):
+    """What the pinned template is given: consecutive turns merged (merge_turns), call arguments in mistral_common's form (canonicalize_calls)."""
+    return canonicalize_calls(merge_turns(messages))
 
 
 def settings_json(effort: str | None, json_schema) -> str | None:

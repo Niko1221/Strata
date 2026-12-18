@@ -90,6 +90,8 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     FIT_MIN_ROOM,
     HIGH_EFFORT,
     HOLD_KEY,
+    SERVICE_TIER_REPORTED,
+    check_service_tier,
     IMAGE_PAD,
     IM_END,
     KEEPALIVE_S,
@@ -1562,6 +1564,9 @@ class StrataEngine:
             seed = sampling.get("seed")
             if isinstance(seed, int) and seed > 0:
                 keys += f" seed={seed}"
+            draft = sampling.get("strata_draft")                                # a predicted output (serve sets it only for an engine that says predict=1)
+            if isinstance(draft, list) and draft and all(isinstance(t, int) and not isinstance(t, bool) and t >= 0 for t in draft):
+                keys += " draft=" + ",".join(str(t) for t in draft)
             for p in sampling.get("strata_hy4_images") or []:                  # the pictures of the request: files the engine reads, one key each, in prompt order
                 keys += " image=" + nemochonk_kind.encode_path(p)
             return keys
@@ -2319,6 +2324,7 @@ class StrataEngine:
             raise EngineDied("the engine is unavailable; this request was not sent")
         self.progress, self.progress_ms, self.reused = None, 0, 0
         born = self.gen                                 # the engine process this request is sent to
+        cache_key = self.cache_key_of(sampling)          # `prompt_cache_key`: a slot-routing hint (pick_slot)
         hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
         keys0 = self.sampling_keys({k: v for k, v in (sampling or {}).items() if k != HOLD_KEY},
                                    hy4=getattr(self, "hy4_engine", False),
@@ -2478,10 +2484,11 @@ class StrataEngine:
                                 raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                             patience = pick_t0 + self.OWN_SLOT_WAIT_S
                             with self.slot_cv:
-                                slot = self.pick_slot(prompt, patience_until=patience)
+                                slot = self.pick_slot(prompt, patience_until=patience, key=cache_key)
                                 if slot is not None:
                                     self.slot_busy[slot] = True
                                     self.slot_claims.add(slot)
+                                    self.note_cache_key(cache_key, slot)
                                     if admit_wait:
                                         admit_wait = False
                                         self.admitting = max(0, self.admitting - 1)
@@ -2858,7 +2865,7 @@ class StrataEngine:
         "dflash2" (drafting.engine_info), and the check for "dspark" alone silently turned the slot-0 preference off."""
         return bool(getattr(self, "inkling_engine", False) and (getattr(self, "info", None) or {}).get("drafting") in ("dspark", "dflash2"))
 
-    def pick_slot(self, prompt: list[int], patience_until: float | None = None) -> int | None:
+    def _pick_slot(self, prompt: list[int], patience_until: float | None = None) -> int | None:
         """A free slot for `prompt` (the caller holds slot_cv): the one whose held tokens are the longest start of the
         prompt (the engine then reads only the rest), else an empty one, else the one used longest ago - so the
         conversations other slots hold stay for their next turns.  None: every slot is busy."""
@@ -2906,6 +2913,37 @@ class StrataEngine:
                                         bool(self.slot_held[b]),
                                         len(self.slot_held[b]) >= self.SIDE_REQUEST_MIN,
                                         self.slot_used[b]))
+
+    CACHE_KEYS_MAX = 256       # the `prompt_cache_key`s whose slot is remembered (a bounded memory of a routing hint, not an index of anything)
+
+    @staticmethod
+    def cache_key_of(sampling) -> str | None:
+        """The request's `prompt_cache_key` as a short digest (OpenAI's field: a string the client groups its requests by), or None.  Only a ROUTING HINT: the same key goes back to the same
+        batch slot when that slot is free, so the conversation the slot holds is found again; it never decides what a request may read (what is reused is what the prompt itself shares with the
+        slot's held tokens) and it is not a secret."""
+        v = (sampling or {}).get("prompt_cache_key") if isinstance(sampling, dict) else None
+        return hashlib.sha256(v.encode("utf-8", "replace")).hexdigest()[:16] if isinstance(v, str) and v else None
+
+    def note_cache_key(self, key: str | None, slot: int) -> None:
+        if key is None:
+            return
+        slots = self.__dict__.setdefault("cache_key_slots", {})
+        slots.pop(key, None)
+        slots[key] = slot                                  # (dict order = recency)
+        while len(slots) > self.CACHE_KEYS_MAX:
+            slots.pop(next(iter(slots)))
+
+    def pick_slot(self, prompt: list[int], patience_until: float | None = None, key: str | None = None) -> int | None:
+        """_pick_slot, with `prompt_cache_key`'s hint: when the key's earlier slot is free and holds at least as long a start of this prompt as the slot chosen by the rules (an empty slot
+        and a slot with nothing in common both count 0), the request goes there."""
+        slot = self._pick_slot(prompt, patience_until)
+        if key is None or slot is None:
+            return slot
+        want = self.__dict__.get("cache_key_slots", {}).get(key)
+        if want is None or want == slot or not (0 <= want < self.batch) or self.slot_busy[want]:
+            return slot
+        agreed: dict = {}
+        return want if self._slot_prefix(want, prompt, agreed) >= self._slot_prefix(slot, prompt, agreed) else slot
 
     def slots_view(self) -> list[dict]:
         """/metrics: each batch slot - idle (with the tokens it holds for a next turn), reading or decoding."""
@@ -5724,6 +5762,7 @@ class Service:
 
     def with_shared(self, req: dict, api: str) -> dict:
         """The request with the shared thinking level and max tokens filled in where it has none of its own."""
+        check_service_tier(req)                                  # a service_tier this server has no word for is a 400; the ones it knows change nothing (one tier, reported as standard)
         s = self.shared
         effort = self.effort_default()
         if not s and not effort:
@@ -7590,7 +7629,12 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                              # the part of the prompt the conversation cache already held (OpenAI's field)
                              "prompt_tokens_details": {"cached_tokens": x.get("reused") or 0},
                              # the tokens written while thinking (OpenAI's field): Inkling's hidden thinking counts too
-                             "completion_tokens_details": {"reasoning_tokens": x.get("reasoning_tokens") or 0}}
+                             "completion_tokens_details": {"reasoning_tokens": x.get("reasoning_tokens") or 0},
+                             "service_tier": SERVICE_TIER_REPORTED}
+            if req.get("strata_draft"):                 # a predicted output the engine took: what it says of it (STAT predict_accepted / predict_rejected), nothing when it said nothing
+                got = getattr(svc.engine, "stat", None) or {}
+                if "predict_accepted" in got and "predict_rejected" in got:
+                    last["usage"]["completion_tokens_details"].update(accepted_prediction_tokens=int(got["predict_accepted"]), rejected_prediction_tokens=int(got["predict_rejected"]))
             if x.get("timings"):
                 last["timings"] = x["timings"]          # llama.cpp's field: the speed its clients show
             if x.get("rejected_tool_calls"):
@@ -7664,7 +7708,7 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
     mid = "msg_" + uuid.uuid4().hex[:24]
     yield "message_start", {"type": "message_start", "message": {
         "id": mid, "type": "message", "role": "assistant", "model": svc.model_for(req), "content": [],
-        "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": len(ids), "output_tokens": 0}}}
+        "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": len(ids), "output_tokens": 0, "service_tier": SERVICE_TIER_REPORTED}}}
     index, open_kind, used_tool = -1, None, False
 
     def close():
@@ -7726,7 +7770,7 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
             read_now = whole - reused
             delta_event = {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": x.get("stop_sequence")},
                            "usage": {"input_tokens": 1, "cache_creation_input_tokens": read_now - 1,
-                                     "cache_read_input_tokens": reused, "output_tokens": x["completion_tokens"]}}
+                                     "cache_read_input_tokens": reused, "output_tokens": x["completion_tokens"], "service_tier": SERVICE_TIER_REPORTED}}
             if x.get("rejected_tool_calls"):
                 delta_event["strata_rejected_tool_calls"] = x["rejected_tool_calls"]     # #3796
             if x.get("unread_tool_markup"):
@@ -8978,6 +9022,9 @@ def make_handler(svc: Service):
 
         def _openai(self, req):
             req = svc.with_shared(req, "openai")
+            ck = req.get("prompt_cache_key")                  # OpenAI: a string the client groups requests by; here only a slot-routing hint (StrataEngine.cache_key_of)
+            if ck is not None and (not isinstance(ck, str) or len(ck) > 1024):
+                raise ValueError("prompt_cache_key must be a string of at most 1024 characters")
             bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
             messages, tools, kw = openai_to_messages(req)
             require_messages(messages)                # an empty conversation is a 400, as OpenAI answers it, not a reply to nothing
@@ -9030,6 +9077,10 @@ def make_handler(svc: Service):
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
+            if getattr(svc, "nemochonk", False):              # a predicted output (OpenAI `prediction`): a malformed one is a 400; sent to the engine only when it says predict=1 (serve/nemochonk_kind.py)
+                draft = nemochonk_kind.draft_ids(svc.tok, req)
+                if draft and nemochonk_kind.takes_predictions(getattr(svc.engine, "info", None)):
+                    req = {**req, "strata_draft": draft}
             svc.validate_loop_request(req)                    # ... and an unsupported loop_passes value
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
@@ -9244,6 +9295,7 @@ def make_handler(svc: Service):
 
         def _responses_prepare(self, req, cancel=None):
             responses_api.check_request(req)
+            req = {k: v for k, v in req.items() if k != "prompt_cache_key"}      # accepted and ignored here: Codex gives every sub-agent the same key (serve/responses.py)
             messages = responses_api.input_messages(req)
             tools, names, skipped = responses_api.request_tools(req)
             force = svc.force_text(forced_call(req.get("tool_choice"), tools))   # "required" / {"type": "function", "name": N}
@@ -9276,6 +9328,10 @@ def make_handler(svc: Service):
                 raise ResponsesError(str(e), "stop") from None
             try:
                 check_request_sampling(req)                   # the request is also the sampling dict (see below)
+                if getattr(svc, "nemochonk", False):              # a predicted output (OpenAI `prediction`): a malformed one is a 400; sent to the engine only when it says predict=1 (serve/nemochonk_kind.py)
+                    draft = nemochonk_kind.draft_ids(svc.tok, req)
+                    if draft and nemochonk_kind.takes_predictions(getattr(svc.engine, "info", None)):
+                        req = {**req, "strata_draft": draft}
             except ValueError as e:                           # its message starts with the field's name: the param
                 raise ResponsesError(str(e), str(e).partition(":")[0]) from None
             svc.load()
@@ -9330,6 +9386,7 @@ def make_handler(svc: Service):
         def _anthropic(self, req):
             svc.load()
             req = svc.with_shared(req, "anthropic")
+            req = {k: v for k, v in req.items() if k != "prompt_cache_key"}      # accepted and ignored on this route
             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
             self._no_local_images(messages)
             callable_tools, deferred = anthropic_tools(req)     # #4663: the deferred tools are callable, unlisted

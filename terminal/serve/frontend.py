@@ -87,7 +87,8 @@ class ChatTemplate:
         messages = [m for i, m in enumerate(messages)
                     if i == len(messages) - 1 or os.environ.get("STRATA_KEEP_EMPTY_TURNS") == "1" or not (isinstance(m, dict) and m.get("role") == "assistant"
                                                       and not _text_of(m.get("content")).strip()
-                                                      and not _has_image(m.get("content")) and not m.get("tool_calls"))]
+                                                      and not _has_image(m.get("content")) and not m.get("tool_calls")
+                                                      and not (self._is_nemochonk and (m.get("reasoning_content") or m.get("thinking"))))]     # (NemoChonk: a turn of reasoning only is a turn, `[THINK]..[/THINK]</s>`)
         if self._is_hy4 and kwargs:
             from serve import hy4_dialect
             kwargs = hy4_dialect.template_kwargs(kwargs)
@@ -102,7 +103,8 @@ class ChatTemplate:
             from serve import nemochonk_dialect
             schema = (kwargs or {}).get("json_schema")
             kwargs = nemochonk_dialect.template_kwargs({k: v for k, v in (kwargs or {}).items() if k != "json_schema"})
-            if self.native_json_schema:                          # the pinned template: tools in mistral_common's wrapped form, the response schema in the settings block
+            if self.native_json_schema:                          # the pinned template: consecutive turns merged, tools in mistral_common's wrapped form, the response schema in the settings block
+                messages = nemochonk_dialect.prepare_messages(messages)
                 tools = nemochonk_dialect.canonical_tools(tools)
                 settings = nemochonk_dialect.settings_json(kwargs["reasoning_effort"], schema)
                 if settings is not None:

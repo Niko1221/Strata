@@ -106,6 +106,47 @@ class GoldenTest(unittest.TestCase):
         self.assertIsNotNone(D.pinned_template(TEMPLATE.read_text(encoding="utf-8").replace("\n", "\r\n")))
 
 
+ARGS_GOLDEN = json.loads((DATA / "mistral_common_tool_args.json").read_text(encoding="utf-8"))
+
+
+class HistoryArgumentsTest(unittest.TestCase):
+    """How a call kept in the history is written after `[ARGS]` (mistral_common 1.13.1, tests/data/nemochonk/mistral_common_tool_args.json): the arguments, a JSON string or a dict, are
+    parsed and written again with json.dumps's separators (", " and ": "), UTF-8 kept; a string that is not JSON is written as a JSON string; none or empty is {}."""
+
+    @classmethod
+    def setUpClass(cls):
+        frontend.use_family("nemochonk")
+        cls.t = ChatTemplate(TEMPLATE)
+
+    @classmethod
+    def tearDownClass(cls):
+        frontend.use_family(None)
+
+    def history(self, args):
+        return [{"role": "user", "content": "q"}, {"role": "assistant", "content": "", "tool_calls": [{"id": "aaaaaaaaa", "type": "function", "function": {"name": "f", "arguments": args}}]},
+                {"role": "tool", "tool_call_id": "aaaaaaaaa", "name": "f", "content": "r"}]
+
+    def test_every_form_is_mistral_commons_text(self):
+        tools = [{"name": "f", "description": "d", "parameters": {"type": "object", "properties": {}}}]
+        self.assertGreaterEqual(len(ARGS_GOLDEN), 14)
+        for name, case in ARGS_GOLDEN.items():
+            self.assertNotIn("error", case, name)
+            text = self.t.render(self.history(case["arguments"]), tools=tools, reasoning_effort="high")
+            self.assertEqual(text.split("[/INST]", 1)[1], case["tail"], name)
+
+    def test_compact_json_in_the_history_is_written_with_spaces(self):
+        text = self.t.render(self.history('{"a":1,"b":[1,2],"c":{"d":null}}'), reasoning_effort="high")
+        self.assertIn('[ARGS]{"a": 1, "b": [1, 2], "c": {"d": null}}</s>', text)
+        self.assertNotIn('"a":1', text)
+
+    def test_the_same_list_comes_back_when_the_text_is_already_canonical(self):
+        msgs = self.history('{"a": 1}')
+        self.assertIs(D.canonicalize_calls(msgs), msgs)
+        self.assertEqual(D.canonical_arguments({"é": "你"}), '{"é": "你"}')
+        flat = [{"role": "assistant", "content": "", "tool_calls": [{"name": "f", "arguments": '{"a":1}'}]}]
+        self.assertEqual(D.canonicalize_calls(flat)[0]["tool_calls"][0]["arguments"], '{"a": 1}')
+
+
 class ToolsTest(unittest.TestCase):
     def test_canonical_form(self):
         got = D.canonical_tools([{"name": "g", "parameters": {"type": "object"}, "strict": True, "x-extra": 1},

@@ -56,9 +56,9 @@ class RenderAgainstMistralCommon(unittest.TestCase):
         self.assertEqual(text, "<s>[INST]Hi[/INST][THINK][/THINK]")
         self.assertNotIn("MODEL_SETTINGS", text)
 
-    def test_tool_arguments_given_as_a_json_string_are_kept_as_written(self):
+    def test_tool_arguments_given_as_a_json_string_are_written_in_mistral_commons_form(self):
         msgs = [{"role": "user", "content": "go"}, {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "f", "arguments": '{"a":1}'}}]}]
-        self.assertIn('[TOOL_CALLS]f[ARGS]{"a":1}</s>', self.t.render(msgs))
+        self.assertIn('[TOOL_CALLS]f[ARGS]{"a": 1}</s>', self.t.render(msgs))     # parsed and written again with json.dumps separators (test_nemochonk_format.HistoryArgumentsTest)
 
     def test_a_system_message_in_a_list_of_parts(self):
         msgs = [{"role": "system", "content": [{"type": "text", "text": "Be "}, {"type": "text", "text": "terse."}]}, {"role": "user", "content": "x"}]
