@@ -72,6 +72,8 @@ struct JVal {
     std::string s;
     std::vector<JVal> arr;
     std::map<std::string, JVal> obj;
+    std::vector<std::string> keys;   // object keys in request order (dump_py)
+    std::string raw;                 // number as written in the request (dump_py: 2.0 stays 2.0)
 
     const JVal* get(const std::string& k) const {
         if (type != Obj) return nullptr;
@@ -105,6 +107,46 @@ struct JVal {
             }
         }
         os << '"';
+    }
+
+    // Python json.dumps(..., ensure_ascii=False) layout: ", " and ": " separators, keys in request order, numbers as
+    // written. This is how mistral-common renders [AVAILABLE_TOOLS], the layout the model was trained on.
+    void dump_py(std::ostringstream& os) const {
+        switch (type) {
+            case Null: os << "null"; break;
+            case Bool: os << (b ? "true" : "false"); break;
+            case Num:
+                if (!raw.empty()) { os << raw; break; }
+                dump_to(os);
+                break;
+            case Str: append_escaped(os, s); break;
+            case Arr:
+                os << '[';
+                for (size_t i = 0; i < arr.size(); ++i) {
+                    if (i > 0) os << ", ";
+                    arr[i].dump_py(os);
+                }
+                os << ']';
+                break;
+            case Obj: {
+                os << '{';
+                bool first = true;
+                auto one = [&](const std::string& k, const JVal& v) {
+                    if (!first) os << ", ";
+                    first = false;
+                    append_escaped(os, k);
+                    os << ": ";
+                    v.dump_py(os);
+                };
+                if (keys.size() == obj.size()) {
+                    for (const auto& k : keys) one(k, obj.at(k));
+                } else {
+                    for (const auto& kv : obj) one(kv.first, kv.second);
+                }
+                os << '}';
+                break;
+            }
+        }
     }
 
     void dump_to(std::ostringstream& os) const {
@@ -150,6 +192,37 @@ struct JVal {
         return os.str();
     }
 };
+
+// [AVAILABLE_TOOLS] body as mistral-common writes it for Tekken v15: each tool normalized to
+// {"type": "function", "function": {"name": ..., "description": ..., "parameters": ...}} (description "" and
+// parameters {} when missing, other fields such as "strict" dropped), Python json.dumps layout, parameters in request
+// order. The previous compact dump sorted keys ({"function":{"description":...,"name":...},"type":...}) and the model
+// answered with names such as "function.Hotels_4_SearchHotel".
+inline std::string render_tools_v15(const JVal& tools) {
+    std::ostringstream os;
+    os << '[';
+    bool first = true;
+    for (const auto& t : tools.arr) {
+        const JVal* f = t.get("function");
+        if (t.type != JVal::Obj || f == nullptr || f->type != JVal::Obj) continue;
+        const JVal* name = f->get("name");
+        if (name == nullptr || name->type != JVal::Str) continue;
+        if (!first) os << ", ";
+        first = false;
+        os << "{\"type\": \"function\", \"function\": {\"name\": ";
+        JVal::append_escaped(os, name->s);
+        os << ", \"description\": ";
+        const JVal* desc = f->get("description");
+        JVal::append_escaped(os, (desc && desc->type == JVal::Str) ? desc->s : std::string());
+        os << ", \"parameters\": ";
+        const JVal* params = f->get("parameters");
+        if (params && params->type == JVal::Obj) params->dump_py(os);
+        else os << "{}";
+        os << "}}";
+    }
+    os << ']';
+    return os.str();
+}
 
 struct JParser {
     const std::string& src;
@@ -262,6 +335,7 @@ struct JParser {
                 ++pos;
                 JVal v;
                 if (!parse_value(v, depth + 1)) return false;
+                if (out.obj.find(k) == out.obj.end()) out.keys.push_back(k);
                 out.obj[std::move(k)] = std::move(v);
                 skip_ws();
                 if (pos < src.size() && src[pos] == ',') { ++pos; continue; }
@@ -296,6 +370,7 @@ struct JParser {
             if (endp == start) return false;
             out.type = JVal::Num;
             out.n = v;
+            out.raw.assign(start, (size_t)(endp - start));
             pos = (size_t)(endp - src.c_str());
             return true;
         }
@@ -834,7 +909,21 @@ inline int run_openai_http_server(NcEngine& eng,
                     TekkenTokenizer::ToolCall tc;
                     if (const auto* nm = src->get("name")) tc.name = nm->as_str();
                     if (const auto* ar = src->get("arguments")) {
-                        tc.arguments = (ar->type == JVal::Str) ? ar->s : ar->dump();
+                        // Re-serialize like mistral-common does for a history call ({"city": "Lisboa"}, not the
+                        // client's compact string); a string that is not JSON is kept as sent.
+                        JVal parsed;
+                        const JVal* argv = ar;
+                        if (ar->type == JVal::Str) {
+                            JParser ap{ar->s, 0};
+                            if (ap.parse_value(parsed)) { ap.skip_ws(); if (ap.pos == ar->s.size()) argv = &parsed; }
+                        }
+                        if (argv->type == JVal::Obj) {
+                            std::ostringstream as;
+                            argv->dump_py(as);
+                            tc.arguments = as.str();
+                        } else {
+                            tc.arguments = (ar->type == JVal::Str) ? ar->s : ar->dump();
+                        }
                     }
                     if (tc.arguments.empty()) tc.arguments = "{}";
                     if (!tc.name.empty()) m.tool_calls.push_back(std::move(tc));
@@ -848,7 +937,7 @@ inline int run_openai_http_server(NcEngine& eng,
         const bool tools_disabled = (jtc_choice && jtc_choice->type == JVal::Str && jtc_choice->s == "none");
         if (!tools_disabled) {
             if (const auto* jtools = jreq.get("tools"); jtools && jtools->type == JVal::Arr && !jtools->arr.empty()) {
-                tools_json = jtools->dump();
+                tools_json = render_tools_v15(*jtools);
             }
         }
 
