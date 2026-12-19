@@ -211,6 +211,7 @@ class Context:
     facts: dict[str, Any] = field(default_factory=dict)    # parsed from the base run's engine log
     engine_flags: Sequence[str] | None = None
     base_args: list[str] = field(default_factory=list)
+    hip_arches_mixed: bool = False        # the HIP probe lists architectures, without a selected GPU mapping
 
 
 def condition_holds(name: str, ctx: Context) -> bool:
@@ -474,6 +475,12 @@ def plan_arms(ctx: Context, *, mode: str = "quick", history_bad: set[str] | None
             if all(_current(ctx.base_args, f) == _norm(v) for f, v in args.items()) and not arm.env:
                 skip("already the current setting")
                 continue
+            if (arm.id == "kv_resident_64k" and ctx.backend == "hip" and not ctx.hip_arches_mixed
+                    and not condition_holds("discrete_gpu", ctx)):
+                current_cap = _as_number(_current(ctx.base_args, "--kv-resident"))
+                if current_cap is None or current_cap <= 0 or current_cap > args["--kv-resident"]:
+                    skip("this would keep fewer conversation tokens in shared memory")
+                    continue
             sig = signature(args, arm.env)
             if history_bad and (sig in history_bad or arm.id in history_bad):
                 skip("did not start on this PC before")

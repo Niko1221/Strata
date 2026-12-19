@@ -917,10 +917,12 @@ def context_from_config(cfg: dict[str, Any], *, engine_backend: str | None, opts
     backend = engine_backend or ("cuda" if any(g.get("vendor") == "nvidia" for g in cards) else
                                  "hip" if any(g.get("vendor") == "amd" for g in cards) else "cpu")
     arch = None
+    hip_arches_mixed = False
     if backend == "hip":
         try:
             archs = engine_component.hip_archs_present()
             arch = archs[0] if archs else None
+            hip_arches_mixed = len({name.split(":", 1)[0] for name in archs if name}) > 1
         except Exception:  # noqa: BLE001
             arch = None
     return tune_knobs.Context(
@@ -929,7 +931,8 @@ def context_from_config(cfg: dict[str, Any], *, engine_backend: str | None, opts
         ram_gib=int((mem.get("total_mib") or 0) // 1024), model_gib=model_gib_of(args),
         hybrid_cpu=bool(cpu.get("hybrid")), logical_threads=int(cpu.get("logical") or 0), arch=arch,
         context_tokens=ctx_tokens, goal=opts.goal, use=opts.use, allow_placement=opts.allow_placement,
-        allow_nonrepeatable=opts.allow_nonrepeatable, engine_flags=engine_flags, base_args=args)
+        allow_nonrepeatable=opts.allow_nonrepeatable, engine_flags=engine_flags, base_args=args,
+        hip_arches_mixed=hip_arches_mixed)
 
 
 # --------------------------------------------------------------------------- the short "still good?" re-check (8.3)
