@@ -15828,7 +15828,7 @@ def nemochonk_fetch(a, name: str, folder: Path, own: bool) -> Path:
         return dst
     if own:
         fail(f"{dst} is missing", f"put {name} in {dst.parent}, or drop --gguf-dir to download it")
-    srcs = nemochonk_family.sources(cfg=None)
+    srcs, mirrors, switch = nemochonk_source_plan(name)
     if not srcs:
         fail(f"no download source for {name} is configured", f"put the file in {dst.parent} (or set {nemochonk_family.SOURCE_ENV} to a base URL that holds it) and run this again")
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -15839,9 +15839,13 @@ def nemochonk_fetch(a, name: str, folder: Path, own: bool) -> Path:
             continue
         try:
             with next_source_follows(i + 1 < len(srcs)):
-                download(urls[0], dst, name)
+                download(urls[0], dst, name, mirrors=mirrors, switch_below=switch if i == 0 else None)
                 nemochonk_verify(dst, name, own)
             return dst
+        except SourceTooSlow as e:                     # another host was measured faster: the same file goes on there (same bytes by pin), what came is kept
+            nxt = next((u for s in srcs[i + 1:] for u in nemochonk_family.urls_for(name, s)), "")
+            warn(f"{name}: {urls[0].split('/')[2]} gives only {e.pace / 1e6:.1f} MB/s now; continuing from {nxt.split('/')[2] if nxt else 'the next host'} (the same file, checked against the same SHA-256)")
+            last = None
         except SystemExit as e:                        # fail() ended this source: the next one gets its turn
             last = e
             if i + 1 >= len(srcs):
@@ -15850,6 +15854,70 @@ def nemochonk_fetch(a, name: str, folder: Path, own: bool) -> Path:
     if last is not None:
         raise last
     fail(f"no source lists {name}")
+
+
+_NEMO_RATES: dict = {}                               # this run's measured pace (bytes/s, None = did not answer) of each host of the NemoChonk repo, by site
+_NEMO_SAID: set = set()                              # the one-line statements already made in this run
+_NEMO_SITE_ALIASES = {"huggingface.co": download_source.SITE_HF, "hf": download_source.SITE_HF, "hf.co": download_source.SITE_HF}
+
+
+def nemochonk_repo_sources(env=None) -> list:
+    """The NemoChonk download sources as nemochonk_family.sources lists them (the config's and STRATA_NEMOCHONK_SOURCE's first: untagged, they keep their place), with the shipped hosts tagged by
+    download_source's site names (data/nemochonk-sources.json says "huggingface.co") and MODELSCOPE_ENDPOINT applied, as Qwen4's repo sources are."""
+    env = os.environ if env is None else env
+    out = []
+    for s in nemochonk_family.sources(env, cfg=None):
+        site = download_source.site_of(s)
+        out.append(dict(s, site=_NEMO_SITE_ALIASES.get(site, site)) if site else s)
+    return download_source.with_endpoint(out, env.get("MODELSCOPE_ENDPOINT"))
+
+
+def nemochonk_repo_rates(srcs: list, sites: list, name: str, size: int | None) -> dict:
+    """The pace of each of `sites` for the NemoChonk repo, measured at most once per run on the first file big enough (the pack, a shard; the tokenizer files take what it measured), the same
+    measurement as Qwen4's (qwen4_repo_rates: 16 connections, a few seconds per host).  A host that does not answer (modelscope.cn answers 404 for this repo) costs only its probe."""
+    if not sites:
+        return {}
+    need = [s for s in sites if s not in _NEMO_RATES]
+    if need and size and size >= REPO_PROBE_MIN:
+        by_site = {download_source.site_of(s): s for s in srcs if download_source.site_of(s)}
+        say("  Download source: measuring " + ", ".join(download_source.SITE_NAMES.get(s, s) for s in need) + " for a few seconds ...")
+        for site in need:
+            urls = nemochonk_family.urls_for(name, by_site[site])
+            _NEMO_RATES[site] = download_source.measure(urls[0], size, _urlopen, conns=REPO_PROBE_CONNS, per=REPO_PROBE_BYTES, cap=REPO_PROBE_CAP_S) if urls else None
+    return {s: _NEMO_RATES[s] for s in sites if s in _NEMO_RATES}
+
+
+def nemochonk_source_plan(name: str) -> tuple[list, tuple, float | None]:
+    """(the NemoChonk sources of `name` in the order to try, the addresses that hold the same bytes, the pace under which a download leaves the first host, or None).  The Download source setting
+    decides (source_setting: --source / STRATA_SOURCE, the saved setting, else auto): under Automatic Hugging Face and the ModelScope hosts are measured (nemochonk_repo_rates) and the fastest goes
+    first; a host that did not answer while another did is left out quietly (no line, no try); nothing measured (offline, a small file first) keeps the listed order.  A source set by hand
+    (STRATA_NEMOCHONK_SOURCE, the config's nemochonk_source) always goes first and nothing is measured.  Every file is pinned (size and SHA-256), so a .part from one host is continued from another."""
+    choice, _where = source_setting()
+    srcs = nemochonk_repo_sources()
+    if any(not download_source.site_of(s) for s in srcs):
+        return srcs, (), None                          # the person's own source: theirs first, the shipped hosts after it as listed, no measurement
+    pin = nemochonk_family.FILES.get(name) or nemochonk_family.TOKENIZER_FILES.get(name)
+    rates = nemochonk_repo_rates(srcs, download_source.probe_sites(srcs, choice), name, pin[0] if pin else None)
+    ordered = download_source.arrange(srcs, choice, rates)
+    answered = any((r or 0) >= download_source.MIN_RATE for r in rates.values())
+    if answered:
+        ordered = [s for s in ordered if not (download_source.site_of(s) in rates and rates[download_source.site_of(s)] is None)]      # a host that did not answer (a 404) is skipped quietly
+    else:
+        rates = {}                                     # nothing answered (offline, every probe failed): the listed order, as before, and no line about it
+        ordered = download_source.arrange(srcs, choice, rates)
+    sites = [download_source.site_of(s) for s in ordered if download_source.site_of(s)]
+    mirrors = tuple(u for s in ordered for u in nemochonk_family.urls_for(name, s))
+    switch = download_source.switch_below(rates, sites) if sites and rates and len(sites) > 1 and rates.get(sites[0]) else None
+    said = (choice, tuple(sites), tuple(sorted((k, round(v or 0)) for k, v in rates.items())))
+    if sites and said not in _NEMO_SAID:
+        _NEMO_SAID.add(said)
+        names = {s: download_source.SITE_NAMES.get(s, s) for s in sites}
+        if rates:
+            ok(f"download source: {names[sites[0]]} first ({download_source.describe(rates, [s for s in sites if s in rates], names)}); "
+               f"measured just now. Change it with --source auto|huggingface|modelscope or the Download source setting.")
+        elif choice != "auto":
+            say(f"  Download source: {names[sites[0]]} first (your {'--source' if os.environ.get('STRATA_SOURCE') else 'Download source setting'}); the other hosts are the fallback.")
+    return ordered, mirrors, switch
 
 
 def nemochonk_fetch_optional(a, name: str, folder: Path, own: bool, what: str) -> Path | None:
