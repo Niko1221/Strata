@@ -201,6 +201,14 @@ whole program: press Update again. 225, 5 and 32 usually mean security software 
 With no number in the message (the installer started and then failed), open Settings, Save logs, and read the line that starts with `[shell] app update:`
 and the installer's own window.
 
+If the download stops at 100% and the old version returns (including `os error 4551`), check the app version after restart.
+The updater's download signature and Windows Authenticode are separate checks; see [Windows code signing](SAFETY.md).
+Keep Windows protections enabled. To confirm the block, open Event Viewer and go to **Applications and Services Logs →
+Microsoft → Windows → CodeIntegrity → Operational**, then look for an event naming the installer at the time of the failure.
+See the [App Control event guide](https://learn.microsoft.com/en-us/windows/security/application-security/application-control/windows-defender-application-control/operations/event-id-explanations).
+Check the [official releases](https://github.com/Niko1221/Strata/releases) for a supported installer, and avoid PowerShell snippets
+from untrusted replies.
+
 **"The installed engine is damaged" (a file is missing or changed), or a model that stopped loading after a broken engine download (#10186).**
 A start checks every file of the engine against the hashes in its signed manifest and refuses a copy that differs. Open Settings, About and press Update
 engine (Terminal: `strata update --check` names the damaged copy and the first file that differs, `strata update` replaces it). Strata downloads the engine
