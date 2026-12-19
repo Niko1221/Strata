@@ -4,6 +4,7 @@ run config of the plan for 8 GB / 24 GB / 96 GB machines."""
 
 from __future__ import annotations
 
+from nemochonk_sparse import make_sparse      # a fake pack is a sparse file: truncate() on NTFS writes the zeros (47 GiB)
 import argparse
 import json
 import sys
@@ -177,8 +178,7 @@ class AdoptAndModelFiles(unittest.TestCase):
         self.dir = Path(self.temp.name)
 
     def sparse(self, name):
-        with open(self.dir / name, "wb") as f:
-            f.truncate(F.FILES[name][0])
+        make_sparse(self.dir / name, F.FILES[name][0])
         return self.dir / name
 
     def tokenizer(self):

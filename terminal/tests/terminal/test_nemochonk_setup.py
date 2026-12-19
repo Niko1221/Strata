@@ -3,6 +3,7 @@ our packs on 8 GB / 24 GB / 96 GB machines (strata_control/nemochonk_fit.py), an
 
 from __future__ import annotations
 
+from nemochonk_sparse import make_sparse      # a fake pack is a sparse file: truncate() on NTFS writes the zeros (47 GiB)
 import argparse
 import contextlib
 import json
@@ -147,11 +148,9 @@ class Install(unittest.TestCase):
                 home_dir = Path(td)
                 folder = home_dir / "models" / F.FAMILY
                 (folder / "tokenizer").mkdir(parents=True)
-                with open(folder / F.MODEL_FILES["Compact"], "wb") as f:
-                    f.truncate(F.FILES[F.MODEL_FILES["Compact"]][0])
+                make_sparse(folder / F.MODEL_FILES["Compact"], F.FILES[F.MODEL_FILES["Compact"]][0])
                 for n in (F.DMTP5_FILE, F.VISION_FILE):
-                    with open(folder / n, "wb") as f:
-                        f.truncate(F.FILES[n][0])
+                    make_sparse(folder / n, F.FILES[n][0])
                 for n in F.TOKENIZER_NEEDED:
                     (folder / "tokenizer" / n).write_text("{}", encoding="utf-8")
                 a = ns(models_dir=str(home_dir / "models"), model="Compact", context=65536)
@@ -183,8 +182,7 @@ class Install(unittest.TestCase):
                 folder = home_dir / "models" / F.FAMILY
                 (folder / "tokenizer").mkdir(parents=True)
                 for n in (F.MODEL_FILES["Compact"], F.VISION_FILE) + ((F.DMTP5_FILE,) if want else ()):          # the shard is on the disk only for the opt-in run: nothing is downloaded otherwise
-                    with open(folder / n, "wb") as f:
-                        f.truncate(F.FILES[n][0])
+                    make_sparse(folder / n, F.FILES[n][0])
                 for n in F.TOKENIZER_NEEDED:
                     (folder / "tokenizer" / n).write_text("{}", encoding="utf-8")
                 a = ns(models_dir=str(home_dir / "models"), model="Compact", context=65536, mtp=mtp)

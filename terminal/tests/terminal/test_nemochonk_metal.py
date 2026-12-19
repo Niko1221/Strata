@@ -4,6 +4,7 @@ for macos-arm64 by default (rc0235 flips it) and a developer's override turns it
 
 from __future__ import annotations
 
+from nemochonk_sparse import make_sparse      # a fake pack is a sparse file: truncate() on NTFS writes the zeros (47 GiB)
 import argparse
 import json
 import os
@@ -74,8 +75,7 @@ class Adopt(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
             for n in (F.MODEL_FILES["Compact"], F.DMTP5_FILE, F.VISION_FILE):
-                with open(d / n, "wb") as f:
-                    f.truncate(F.FILES[n][0])
+                make_sparse(d / n, F.FILES[n][0])
             (d / "tokenizer").mkdir()
             for n in F.TOKENIZER_NEEDED:
                 (d / "tokenizer" / n).write_text("{}", encoding="utf-8")
@@ -134,8 +134,7 @@ class Install(unittest.TestCase):
     def prepare(self, home_dir):
         folder = home_dir / "models" / F.FAMILY
         (folder / "tokenizer").mkdir(parents=True)
-        with open(folder / F.MODEL_FILES["Compact"], "wb") as f:
-            f.truncate(F.FILES[F.MODEL_FILES["Compact"]][0])
+        make_sparse(folder / F.MODEL_FILES["Compact"], F.FILES[F.MODEL_FILES["Compact"]][0])
         for n in F.TOKENIZER_NEEDED:
             (folder / "tokenizer" / n).write_text("{}", encoding="utf-8")
         return folder

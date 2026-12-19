@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from nemochonk_sparse import make_sparse      # a fake pack is a sparse file: truncate() on NTFS writes the zeros (47 GiB)
 import json
 import struct
 import sys
@@ -149,8 +150,7 @@ class Sources(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d, self._patched():
             self.assertFalse(F.shown(env={}, folder=d))
             name = F.DMTP5_FILE
-            with open(Path(d) / name, "wb") as f:
-                f.truncate(F.FILES[name][0])                       # a sparse file of the pinned size
+            make_sparse(Path(d) / name, F.FILES[name][0])                       # a sparse file of the pinned size
             self.assertEqual(set(F.local_files(d)), {name})
             self.assertTrue(F.shown(env={}, folder=d))
 
