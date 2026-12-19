@@ -734,6 +734,7 @@ Tables in `terminal/tools/hip`:
 | `gfx1201-hipblaslt-100202.txt` | R9700, for hipBLASLt 1.2.2 | 24 of the gfx1100 table's 26 shapes |
 | `gfx1201-hipblaslt-100500.txt` | R9700, ROCm 10.2.0a20260914 (`gfx120X-all` nightly) | 32 rows. The engine can check only the version number, so recalibrate for a different 1.5.0 build. |
 | `gfx1200-hipblaslt-100202.txt` | RX 9060 XT | See [Community-validated cards](#community-validated-cards) |
+| `gfx1200-hipblaslt-100500.txt` | RX 9060 XT, system ROCm 10.2 (Arch/CachyOS packages, hipBLASLt 1.5.0) | 67 rows, the same cases as the 100202 table. Calibrated against that 1.5.0 build, not the `gfx120X-all` nightly: the engine can check only the version number, so recalibrate for a different 1.5.0 build. The gfx1201 100500 table does not help a gfx1200 card (the engine rejects its solutions). [Report](bench-results/2026-12-06-community-gfx1200-hipblaslt-100500/README.md). |
 | `gfx1151-hipblaslt-100400.txt`, `-100401.txt`, `-100500.txt` | Radeon 8060S (Strix Halo) | 100400 is for the 7.14.0a wheels setup installs; 90 rows. Used by default on Strix Halo. |
 | `gfx1150-hipblaslt-100401.txt`, `-100500.txt` | Radeon 890M | Setup does not use it; point `STRATA_HIPBLASLT_TUNING` at it |
 | `gfx1103-hipblaslt-100401.txt` | Radeon 780M | 143 rows. Setup installs for gfx1103 only with `STRATA_EXPERIMENTAL_GFX1103=1`. [Report](bench-results/2026-10-12-community-gfx1103/README.md). |

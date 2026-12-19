@@ -1,0 +1,155 @@
+===== U1-table  (67 rows)
+prefill gemm: hipBLASLt tuning enabled (67 rows, gfx1200, version 100500)
+prefill gemm: hipBLASLt summary launches=0 fallbacks=2 unique_fallback_shapes=2
+prefill gemm: hipBLASLt tuning enabled (67 rows, gfx1200, version 100500)
+strata serve: prompt 13 tokens = 0 reused + 13 read in 376 ms (34.6 tok/s), 8 generated in 335 ms (23.9 tok/s), drafts accepted 4 of 9, 1 checkpoints
+strata serve: prompt 3712 tokens = 0 reused + 3712 read in 8655 ms (428.9 tok/s), 4 generated in 107 ms (37.5 tok/s), drafts accepted 2 of 3, 1 checkpoints
+strata serve: prompt 4161 tokens = 0 reused + 4161 read in 4847 ms (858.5 tok/s), 64 generated in 1933 ms (33.1 tok/s), drafts accepted 41 of 54, 1 checkpoints
+strata serve: prompt 4175 tokens = 0 reused + 4175 read in 4883 ms (855.0 tok/s), 64 generated in 1565 ms (40.9 tok/s), drafts accepted 42 of 53, 1 checkpoints
+strata serve: prompt 4160 tokens = 0 reused + 4160 read in 4883 ms (851.9 tok/s), 64 generated in 1504 ms (42.6 tok/s), drafts accepted 42 of 53, 1 checkpoints
+strata serve: prompt 19762 tokens = 0 reused + 19762 read in 24771 ms (797.8 tok/s), 64 generated in 1605 ms (39.9 tok/s), drafts accepted 41 of 54, 1 checkpoints
+strata serve: prompt 19771 tokens = 0 reused + 19771 read in 24847 ms (795.7 tok/s), 64 generated in 1597 ms (40.1 tok/s), drafts accepted 41 of 54, 1 checkpoints
+strata serve: prompt 19806 tokens = 0 reused + 19806 read in 24782 ms (799.2 tok/s), 64 generated in 1628 ms (39.3 tok/s), drafts accepted 41 of 58, 1 checkpoints
+strata serve: prompt 71945 tokens = 0 reused + 71945 read in 76168 ms (944.6 tok/s), 64 generated in 1552 ms (41.2 tok/s), drafts accepted 42 of 53, 4 checkpoints
+prefill gemm: hipBLASLt summary launches=12662 fallbacks=4752 unique_fallback_shapes=48
+
+===== U2-none  (no table)
+prefill gemm: hipBLASLt summary launches=0 fallbacks=0 unique_fallback_shapes=0
+prefill gemm: hipBLASLt summary launches=0 fallbacks=0 unique_fallback_shapes=0
+strata serve: prompt 13 tokens = 0 reused + 13 read in 316 ms (41.1 tok/s), 8 generated in 284 ms (28.1 tok/s), drafts accepted 4 of 9, 1 checkpoints
+strata serve: prompt 3712 tokens = 0 reused + 3712 read in 24514 ms (151.4 tok/s), 4 generated in 106 ms (37.8 tok/s), drafts accepted 2 of 3, 1 checkpoints
+strata serve: the graphics driver paused the GPU for 14728 ms during this request while Linux moved memory the GPU uses; the request was slower by up to that mu
+strata serve: prompt 4161 tokens = 0 reused + 4161 read in 10196 ms (408.1 tok/s), 64 generated in 1944 ms (32.9 tok/s), drafts accepted 41 of 55, 1 checkpoints
+strata serve: prompt 4175 tokens = 0 reused + 4175 read in 10433 ms (400.2 tok/s), 64 generated in 1502 ms (42.6 tok/s), drafts accepted 42 of 50, 1 checkpoints
+strata serve: prompt 4160 tokens = 0 reused + 4160 read in 10261 ms (405.4 tok/s), 64 generated in 1685 ms (38.0 tok/s), drafts accepted 39 of 60, 1 checkpoints
+strata serve: prompt 19762 tokens = 0 reused + 19762 read in 47992 ms (411.8 tok/s), 64 generated in 1471 ms (43.5 tok/s), drafts accepted 42 of 50, 1 checkpoints
+strata serve: prompt 19771 tokens = 0 reused + 19771 read in 46637 ms (423.9 tok/s), 64 generated in 1524 ms (42.0 tok/s), drafts accepted 42 of 54, 1 checkpoints
+strata serve: prompt 19806 tokens = 0 reused + 19806 read in 45862 ms (431.9 tok/s), 64 generated in 1540 ms (41.6 tok/s), drafts accepted 41 of 53, 1 checkpoints
+strata serve: prompt 71945 tokens = 0 reused + 71945 read in 165250 ms (435.4 tok/s), 64 generated in 2067 ms (31.0 tok/s), drafts accepted 36 of 67, 4 checkpoints
+
+===== U3-none  (no table)
+prefill gemm: hipBLASLt summary launches=0 fallbacks=0 unique_fallback_shapes=0
+prefill gemm: hipBLASLt summary launches=0 fallbacks=0 unique_fallback_shapes=0
+strata serve: prompt 13 tokens = 0 reused + 13 read in 315 ms (41.3 tok/s), 8 generated in 297 ms (26.9 tok/s), drafts accepted 4 of 9, 1 checkpoints
+strata serve: prompt 3712 tokens = 0 reused + 3712 read in 37316 ms (99.5 tok/s), 4 generated in 105 ms (37.9 tok/s), drafts accepted 2 of 3, 1 checkpoints
+strata serve: the graphics driver paused the GPU for 27571 ms during this request while Linux moved memory the GPU uses; the request was slower by up to that mu
+strata serve: prompt 4161 tokens = 0 reused + 4161 read in 10196 ms (408.1 tok/s), 64 generated in 1943 ms (32.9 tok/s), drafts accepted 41 of 55, 1 checkpoints
+strata serve: prompt 4175 tokens = 0 reused + 4175 read in 10428 ms (400.4 tok/s), 64 generated in 1500 ms (42.7 tok/s), drafts accepted 42 of 50, 1 checkpoints
+strata serve: prompt 4160 tokens = 0 reused + 4160 read in 10278 ms (404.7 tok/s), 64 generated in 1676 ms (38.2 tok/s), drafts accepted 39 of 60, 1 checkpoints
+strata serve: prompt 19762 tokens = 0 reused + 19762 read in 48053 ms (411.3 tok/s), 64 generated in 1482 ms (43.2 tok/s), drafts accepted 42 of 50, 1 checkpoints
+strata serve: prompt 19771 tokens = 0 reused + 19771 read in 46666 ms (423.7 tok/s), 64 generated in 1535 ms (41.7 tok/s), drafts accepted 42 of 54, 1 checkpoints
+strata serve: prompt 19806 tokens = 0 reused + 19806 read in 45929 ms (431.2 tok/s), 64 generated in 1529 ms (41.9 tok/s), drafts accepted 41 of 53, 1 checkpoints
+strata serve: prompt 71945 tokens = 0 reused + 71945 read in 165239 ms (435.4 tok/s), 64 generated in 2072 ms (30.9 tok/s), drafts accepted 36 of 67, 4 checkpoints
+
+===== U4-table  (67 rows)
+prefill gemm: hipBLASLt tuning enabled (67 rows, gfx1200, version 100500)
+prefill gemm: hipBLASLt summary launches=0 fallbacks=2 unique_fallback_shapes=2
+prefill gemm: hipBLASLt tuning enabled (67 rows, gfx1200, version 100500)
+strata serve: prompt 13 tokens = 0 reused + 13 read in 317 ms (41.1 tok/s), 8 generated in 285 ms (28.1 tok/s), drafts accepted 4 of 9, 1 checkpoints
+strata serve: prompt 3712 tokens = 0 reused + 3712 read in 11633 ms (319.1 tok/s), 4 generated in 106 ms (37.8 tok/s), drafts accepted 2 of 3, 1 checkpoints
+strata serve: the graphics driver paused the GPU for 5099 ms during this request while Linux moved memory the GPU uses; the request was slower by up to that muc
+strata serve: prompt 4161 tokens = 0 reused + 4161 read in 4837 ms (860.2 tok/s), 64 generated in 1943 ms (32.9 tok/s), drafts accepted 41 of 54, 1 checkpoints
+strata serve: prompt 4175 tokens = 0 reused + 4175 read in 5023 ms (831.1 tok/s), 64 generated in 1549 ms (41.3 tok/s), drafts accepted 42 of 53, 1 checkpoints
+strata serve: prompt 4160 tokens = 0 reused + 4160 read in 4909 ms (847.5 tok/s), 64 generated in 1490 ms (43.0 tok/s), drafts accepted 42 of 53, 1 checkpoints
+strata serve: prompt 19762 tokens = 0 reused + 19762 read in 24798 ms (796.9 tok/s), 64 generated in 1598 ms (40.0 tok/s), drafts accepted 41 of 54, 1 checkpoints
+strata serve: prompt 19771 tokens = 0 reused + 19771 read in 23796 ms (830.8 tok/s), 64 generated in 1592 ms (40.2 tok/s), drafts accepted 41 of 54, 1 checkpoints
+strata serve: prompt 19806 tokens = 0 reused + 19806 read in 24277 ms (815.8 tok/s), 64 generated in 1631 ms (39.3 tok/s), drafts accepted 41 of 58, 1 checkpoints
+strata serve: prompt 71945 tokens = 0 reused + 71945 read in 76215 ms (944.0 tok/s), 64 generated in 1549 ms (41.3 tok/s), drafts accepted 42 of 53, 4 checkpoints
+prefill gemm: hipBLASLt summary launches=12662 fallbacks=4752 unique_fallback_shapes=48
+
+===== V1-up-79rows  (79 rows)
+prefill gemm: hipBLASLt tuning enabled (79 rows, gfx1200, version 100500)
+prefill gemm: hipBLASLt summary launches=0 fallbacks=2 unique_fallback_shapes=2
+prefill gemm: hipBLASLt tuning enabled (79 rows, gfx1200, version 100500)
+strata serve: prompt 13 tokens = 0 reused + 13 read in 317 ms (41.0 tok/s), 8 generated in 285 ms (28.0 tok/s), drafts accepted 4 of 9, 1 checkpoints
+strata serve: prompt 3712 tokens = 0 reused + 3712 read in 30293 ms (122.5 tok/s), 4 generated in 106 ms (37.6 tok/s), drafts accepted 2 of 3, 1 checkpoints
+strata serve: the graphics driver paused the GPU for 23726 ms during this request while Linux moved memory the GPU uses; the request was slower by up to that mu
+strata serve: prompt 4161 tokens = 0 reused + 4161 read in 4703 ms (884.8 tok/s), 64 generated in 1982 ms (32.3 tok/s), drafts accepted 40 of 56, 1 checkpoints
+strata serve: prompt 4175 tokens = 0 reused + 4175 read in 28799 ms (145.0 tok/s), 64 generated in 1620 ms (39.5 tok/s), drafts accepted 41 of 57, 1 checkpoints
+strata serve: the graphics driver paused the GPU for 23993 ms during this request while Linux moved memory the GPU uses; the request was slower by up to that mu
+strata serve: prompt 4160 tokens = 0 reused + 4160 read in 5730 ms (726.0 tok/s), 64 generated in 1599 ms (40.0 tok/s), drafts accepted 40 of 57, 1 checkpoints
+strata serve: prompt 19762 tokens = 0 reused + 19762 read in 23688 ms (834.3 tok/s), 64 generated in 1481 ms (43.2 tok/s), drafts accepted 42 of 50, 1 checkpoints
+strata serve: prompt 19771 tokens = 0 reused + 19771 read in 21782 ms (907.7 tok/s), 64 generated in 1632 ms (39.2 tok/s), drafts accepted 41 of 54, 1 checkpoints
+strata serve: prompt 19806 tokens = 0 reused + 19806 read in 21742 ms (911.0 tok/s), 64 generated in 1519 ms (42.1 tok/s), drafts accepted 42 of 55, 1 checkpoints
+strata serve: prompt 71945 tokens = 0 reused + 71945 read in 68333 ms (1052.9 tok/s), 64 generated in 1909 ms (33.5 tok/s), drafts accepted 38 of 55, 4 checkpoints
+prefill gemm: hipBLASLt summary launches=17414 fallbacks=0 unique_fallback_shapes=0
+
+===== V2-up-1201tbl  (shipped gfx1201-hipblaslt-100500.txt (32 rows))
+prefill gemm: hipBLASLt tuning enabled (32 rows, gfx1200, version 100500)
+prefill gemm: hipBLASLt summary launches=0 fallbacks=2 unique_fallback_shapes=2
+prefill gemm: hipBLASLt tuning enabled (32 rows, gfx1200, version 100500)
+strata serve: prompt 13 tokens = 0 reused + 13 read in 325 ms (40.0 tok/s), 8 generated in 284 ms (28.1 tok/s), drafts accepted 4 of 9, 1 checkpoints
+strata serve: prompt 3712 tokens = 0 reused + 3712 read in 20541 ms (180.7 tok/s), 4 generated in 125 ms (31.9 tok/s), drafts accepted 2 of 3, 1 checkpoints
+strata serve: the graphics driver paused the GPU for 10362 ms during this request while Linux moved memory the GPU uses; the request was slower by up to that mu
+strata serve: prompt 4161 tokens = 0 reused + 4161 read in 33379 ms (124.7 tok/s), 64 generated in 1946 ms (32.9 tok/s), drafts accepted 41 of 55, 1 checkpoints
+strata serve: the graphics driver paused the GPU for 23208 ms during this request while Linux moved memory the GPU uses; the request was slower by up to that mu
+strata serve: prompt 4175 tokens = 0 reused + 4175 read in 10349 ms (403.4 tok/s), 64 generated in 1503 ms (42.6 tok/s), drafts accepted 42 of 50, 1 checkpoints
+strata serve: prompt 4160 tokens = 0 reused + 4160 read in 10325 ms (402.9 tok/s), 64 generated in 1659 ms (38.6 tok/s), drafts accepted 39 of 60, 1 checkpoints
+strata serve: prompt 19762 tokens = 0 reused + 19762 read in 48955 ms (403.7 tok/s), 64 generated in 1483 ms (43.2 tok/s), drafts accepted 42 of 50, 1 checkpoints
+strata serve: prompt 19771 tokens = 0 reused + 19771 read in 46754 ms (422.9 tok/s), 64 generated in 1529 ms (41.9 tok/s), drafts accepted 42 of 54, 1 checkpoints
+strata serve: prompt 19806 tokens = 0 reused + 19806 read in 45873 ms (431.8 tok/s), 64 generated in 1536 ms (41.7 tok/s), drafts accepted 41 of 53, 1 checkpoints
+strata serve: stall report (engine 0.1.75.2): stage "reading the prompt (batched): layer 12 of the prompt chunk from token 55958" for 60 s; 0 layers served since the last finished step (0 = stopped, m
+
+===== V3-up-79rows  (79 rows)
+prefill gemm: hipBLASLt tuning enabled (79 rows, gfx1200, version 100500)
+prefill gemm: hipBLASLt summary launches=0 fallbacks=2 unique_fallback_shapes=2
+prefill gemm: hipBLASLt tuning enabled (79 rows, gfx1200, version 100500)
+strata serve: prompt 13 tokens = 0 reused + 13 read in 315 ms (41.2 tok/s), 8 generated in 284 ms (28.2 tok/s), drafts accepted 4 of 9, 1 checkpoints
+strata serve: prompt 3712 tokens = 0 reused + 3712 read in 7712 ms (481.3 tok/s), 4 generated in 106 ms (37.6 tok/s), drafts accepted 2 of 3, 1 checkpoints
+strata serve: the graphics driver paused the GPU for 1618 ms during this request while Linux moved memory the GPU uses; the request was slower by up to that muc
+strata serve: prompt 4161 tokens = 0 reused + 4161 read in 4700 ms (885.3 tok/s), 64 generated in 1984 ms (32.3 tok/s), drafts accepted 40 of 56, 1 checkpoints
+strata serve: prompt 4175 tokens = 0 reused + 4175 read in 4823 ms (865.6 tok/s), 64 generated in 1535 ms (41.7 tok/s), drafts accepted 42 of 54, 1 checkpoints
+strata serve: prompt 4160 tokens = 0 reused + 4160 read in 5603 ms (742.4 tok/s), 64 generated in 1476 ms (43.4 tok/s), drafts accepted 43 of 51, 1 checkpoints
+strata serve: prompt 19762 tokens = 0 reused + 19762 read in 22820 ms (866.0 tok/s), 64 generated in 1484 ms (43.1 tok/s), drafts accepted 42 of 49, 1 checkpoints
+strata serve: prompt 19771 tokens = 0 reused + 19771 read in 22673 ms (872.0 tok/s), 64 generated in 1559 ms (41.1 tok/s), drafts accepted 42 of 54, 1 checkpoints
+strata serve: prompt 19806 tokens = 0 reused + 19806 read in 22582 ms (877.1 tok/s), 64 generated in 1634 ms (39.2 tok/s), drafts accepted 40 of 56, 1 checkpoints
+strata serve: prompt 71945 tokens = 0 reused + 71945 read in 69483 ms (1035.4 tok/s), 64 generated in 1893 ms (33.8 tok/s), drafts accepted 38 of 55, 4 checkpoints
+prefill gemm: hipBLASLt summary launches=17414 fallbacks=0 unique_fallback_shapes=0
+
+===== V4-up-67rows  (67 rows)
+prefill gemm: hipBLASLt tuning enabled (67 rows, gfx1200, version 100500)
+prefill gemm: hipBLASLt summary launches=0 fallbacks=2 unique_fallback_shapes=2
+prefill gemm: hipBLASLt tuning enabled (67 rows, gfx1200, version 100500)
+strata serve: prompt 13 tokens = 0 reused + 13 read in 318 ms (40.8 tok/s), 8 generated in 286 ms (28.0 tok/s), drafts accepted 4 of 9, 1 checkpoints
+strata serve: prompt 3712 tokens = 0 reused + 3712 read in 11510 ms (322.5 tok/s), 4 generated in 106 ms (37.6 tok/s), drafts accepted 2 of 3, 1 checkpoints
+strata serve: the graphics driver paused the GPU for 4998 ms during this request while Linux moved memory the GPU uses; the request was slower by up to that muc
+strata serve: prompt 4161 tokens = 0 reused + 4161 read in 4835 ms (860.6 tok/s), 64 generated in 1963 ms (32.6 tok/s), drafts accepted 41 of 54, 1 checkpoints
+strata serve: prompt 4175 tokens = 0 reused + 4175 read in 4968 ms (840.5 tok/s), 64 generated in 1558 ms (41.1 tok/s), drafts accepted 42 of 53, 1 checkpoints
+strata serve: prompt 4160 tokens = 0 reused + 4160 read in 4875 ms (853.4 tok/s), 64 generated in 1497 ms (42.7 tok/s), drafts accepted 42 of 53, 1 checkpoints
+strata serve: prompt 19762 tokens = 0 reused + 19762 read in 23809 ms (830.0 tok/s), 64 generated in 1607 ms (39.8 tok/s), drafts accepted 41 of 54, 1 checkpoints
+strata serve: prompt 19771 tokens = 0 reused + 19771 read in 23787 ms (831.2 tok/s), 64 generated in 1599 ms (40.0 tok/s), drafts accepted 41 of 54, 1 checkpoints
+strata serve: prompt 19806 tokens = 0 reused + 19806 read in 23787 ms (832.6 tok/s), 64 generated in 1628 ms (39.3 tok/s), drafts accepted 41 of 58, 1 checkpoints
+strata serve: prompt 71945 tokens = 0 reused + 71945 read in 76181 ms (944.4 tok/s), 64 generated in 1554 ms (41.2 tok/s), drafts accepted 42 of 53, 4 checkpoints
+prefill gemm: hipBLASLt summary launches=12662 fallbacks=4752 unique_fallback_shapes=48
+
+===== V5-up-79rows  (79 rows)
+prefill gemm: hipBLASLt tuning enabled (79 rows, gfx1200, version 100500)
+prefill gemm: hipBLASLt summary launches=0 fallbacks=2 unique_fallback_shapes=2
+prefill gemm: hipBLASLt tuning enabled (79 rows, gfx1200, version 100500)
+strata serve: prompt 13 tokens = 0 reused + 13 read in 315 ms (41.3 tok/s), 8 generated in 284 ms (28.2 tok/s), drafts accepted 4 of 9, 1 checkpoints
+strata serve: prompt 3712 tokens = 0 reused + 3712 read in 6195 ms (599.2 tok/s), 4 generated in 106 ms (37.7 tok/s), drafts accepted 2 of 3, 1 checkpoints
+strata serve: prompt 4161 tokens = 0 reused + 4161 read in 4709 ms (883.6 tok/s), 64 generated in 1975 ms (32.4 tok/s), drafts accepted 40 of 56, 1 checkpoints
+strata serve: prompt 4175 tokens = 0 reused + 4175 read in 4813 ms (867.4 tok/s), 64 generated in 1551 ms (41.3 tok/s), drafts accepted 42 of 54, 1 checkpoints
+strata serve: prompt 4160 tokens = 0 reused + 4160 read in 4705 ms (884.2 tok/s), 64 generated in 1441 ms (44.4 tok/s), drafts accepted 43 of 51, 1 checkpoints
+strata serve: prompt 19762 tokens = 0 reused + 19762 read in 22951 ms (861.0 tok/s), 64 generated in 1482 ms (43.2 tok/s), drafts accepted 42 of 49, 1 checkpoints
+strata serve: prompt 19771 tokens = 0 reused + 19771 read in 23166 ms (853.4 tok/s), 64 generated in 1574 ms (40.7 tok/s), drafts accepted 42 of 54, 1 checkpoints
+strata serve: prompt 19806 tokens = 0 reused + 19806 read in 23021 ms (860.3 tok/s), 64 generated in 1618 ms (39.6 tok/s), drafts accepted 40 of 56, 1 checkpoints
+strata serve: prompt 71945 tokens = 0 reused + 71945 read in 68439 ms (1051.2 tok/s), 64 generated in 1858 ms (34.4 tok/s), drafts accepted 38 of 55, 4 checkpoints
+prefill gemm: hipBLASLt summary launches=17414 fallbacks=0 unique_fallback_shapes=0
+
+===== V6-up-79rows  (79 rows)
+prefill gemm: hipBLASLt tuning enabled (79 rows, gfx1200, version 100500)
+prefill gemm: hipBLASLt summary launches=0 fallbacks=2 unique_fallback_shapes=2
+prefill gemm: hipBLASLt tuning enabled (79 rows, gfx1200, version 100500)
+strata serve: prompt 13 tokens = 0 reused + 13 read in 316 ms (41.2 tok/s), 8 generated in 285 ms (28.1 tok/s), drafts accepted 4 of 9, 1 checkpoints
+strata serve: prompt 3712 tokens = 0 reused + 3712 read in 12209 ms (304.0 tok/s), 4 generated in 106 ms (37.6 tok/s), drafts accepted 2 of 3, 1 checkpoints
+strata serve: the graphics driver paused the GPU for 5675 ms during this request while Linux moved memory the GPU uses; the request was slower by up to that muc
+strata serve: prompt 4161 tokens = 0 reused + 4161 read in 4701 ms (885.1 tok/s), 64 generated in 1990 ms (32.2 tok/s), drafts accepted 40 of 56, 1 checkpoints
+strata serve: prompt 4175 tokens = 0 reused + 4175 read in 4902 ms (851.8 tok/s), 64 generated in 1543 ms (41.5 tok/s), drafts accepted 42 of 54, 1 checkpoints
+strata serve: prompt 4160 tokens = 0 reused + 4160 read in 5517 ms (754.0 tok/s), 64 generated in 1448 ms (44.2 tok/s), drafts accepted 43 of 51, 1 checkpoints
+strata serve: prompt 19762 tokens = 0 reused + 19762 read in 22916 ms (862.4 tok/s), 64 generated in 1466 ms (43.6 tok/s), drafts accepted 42 of 49, 1 checkpoints
+strata serve: prompt 19771 tokens = 0 reused + 19771 read in 22619 ms (874.1 tok/s), 64 generated in 1573 ms (40.7 tok/s), drafts accepted 42 of 54, 1 checkpoints
+strata serve: prompt 19806 tokens = 0 reused + 19806 read in 21795 ms (908.7 tok/s), 64 generated in 1639 ms (39.0 tok/s), drafts accepted 40 of 56, 1 checkpoints
+strata serve: prompt 71945 tokens = 0 reused + 71945 read in 68440 ms (1051.2 tok/s), 64 generated in 1868 ms (34.3 tok/s), drafts accepted 38 of 55, 4 checkpoints
+prefill gemm: hipBLASLt summary launches=17414 fallbacks=0 unique_fallback_shapes=0
+
