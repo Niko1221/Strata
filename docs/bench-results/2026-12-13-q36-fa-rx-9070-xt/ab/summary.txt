@@ -1,0 +1,8 @@
+ud       14794 tok | GEMM prompt    4362 (4225-4408) decode 53.9 (51.0-56.3) n=5 | FA prompt    4914 (4736-4922) decode 53.6 (51.0-56.6) n=5 | x1.13
+ud       44268 tok | GEMM prompt    3022 (2998-3029) decode 40.7 (38.3-45.1) n=5 | FA prompt    4539 (4450-4594) decode 40.0 (38.6-46.4) n=5 | x1.50
+ud       88402 tok | GEMM prompt    1622 (1617-1626) decode 30.3 (29.4-30.9) n=5 | FA prompt    3603 (3601-3616) decode 29.9 (29.5-30.4) n=5 | x2.22
+ud      126182 tok | GEMM prompt     995 (991-1000) decode 25.1 (24.4-25.5) n=5 | FA prompt    3086 (3078-3092) decode 27.2 (26.9-27.3) n=5 | x3.10
+ornith   14794 tok | GEMM prompt    3923 (3886-3924) decode 45.9 (45.7-46.2) n=3 | FA prompt    4150 (4139-4154) decode 46.0 (45.6-46.4) n=3 | x1.06
+ornith   44268 tok | GEMM prompt    2914 (2905-2915) decode 37.3 (37.0-37.5) n=3 | FA prompt    4226 (4212-4229) decode 35.7 (35.1-35.9) n=3 | x1.45
+ornith   88402 tok | GEMM prompt    1599 (1597-1600) decode 28.2 (27.4-28.3) n=3 | FA prompt    3448 (3437-3448) decode 27.9 (27.7-28.2) n=3 | x2.16
+ornith  126182 tok | GEMM prompt     986 (985-989) decode 25.6 (25.4-25.7) n=3 | FA prompt    2980 (2956-2986) decode 24.5 (24.3-24.7) n=3 | x3.02

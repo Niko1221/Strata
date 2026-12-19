@@ -40,6 +40,7 @@
 #include "strata/qwen35/expert_info.hpp"
 #include "strata/qwen35/hybrid_fit.hpp"
 #include "q36_kernels.cuh"
+#include "q36_fa_hip.cuh"
 #if defined(STRATA_Q36_CPU_POOL)
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/pool.hpp"
@@ -1656,6 +1657,7 @@ struct Engine {
     float* sk_part = nullptr;          // the split-K partials of the F32 projections: [kSplitK][tmax][<= 257]
     __half* att_p16 = nullptr;         // the probabilities in FP16 (kAttScoreFloats halves)
     __half *k16 = nullptr, *v16 = nullptr, *q16 = nullptr;   // the prompt attention's FP16 operands
+    float* att_fa = nullptr;           // STRATA_Q36_FA_HIP_CHECK: the flash kernel's output, compared with the hipBLAS branch
     size_t kAttScoreFloats = (size_t) 64 << 20;   // 256 MB (16 M floats when the experts' fit is close)
     // the prompt's experts on Strata's fused int8 kernels (moe_fused_iq_q36.cu, CUDA): per layer (fused_on), the rest on MMQ
     // where it has a tile, else the native grouped kernels.  use_pf: every layer's prompt chunks have one of the two, so the
@@ -1975,6 +1977,8 @@ struct Engine {
         qg = dalloc(T * 2 * g.n_head * g.head_dim); kx = dalloc(T * g.n_head_kv * g.head_dim);
         vx = dalloc(T * g.n_head_kv * g.head_dim); q = dalloc(T * g.n_head * g.head_dim);
         gate = dalloc(T * g.n_head * g.head_dim); att = dalloc(T * g.n_head * g.head_dim);
+        if (q36fa_hip::q36_fa_hip_enabled() && std::getenv("STRATA_Q36_FA_HIP_CHECK") != nullptr)
+            att_fa = dalloc(T * g.n_head * g.head_dim);
         logits_r = dalloc(T * (g.n_expert + 1));
         eparts = dalloc(T * Kp * N); moe_out = dalloc(T * N);
         sg = dalloc(T * g.n_ff_shexp); su = dalloc(T * g.n_ff_shexp); shh = dalloc(T * g.n_ff_shexp); sy = dalloc(T * N);
@@ -2705,6 +2709,39 @@ struct Engine {
         }
     }
 
+    /// STRATA_Q36_FA_HIP_CHECK=N (with STRATA_Q36_FA): the flash kernel writes att_fa and the hipBLAS branch still runs on
+    /// every chunk and gives the output the engine uses; every N-th layer chunk (empty or 1: every one) the two are
+    /// compared, 40 lines per process at most: the largest absolute difference, the largest reference value and the
+    /// worst cosine over the heads.
+    void fa_check(size_t li, int T, int P, int H, int HD) {
+        static const int every = std::max(1, std::atoi(std::getenv("STRATA_Q36_FA_HIP_CHECK")));
+        static int calls = 0, done = 0;
+        if (done >= 40 || calls++ % every != 0) return;
+        ++done;
+        const size_t n = (size_t) T * H * HD;
+        std::vector<float> a(n), b(n);
+        CK(cudaMemcpyAsync(a.data(), att_fa, n * sizeof(float), cudaMemcpyDeviceToHost, st));
+        CK(cudaMemcpyAsync(b.data(), att, n * sizeof(float), cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+        double worst = 0.0, scale = 0.0, worst_cos = 1.0;
+        bool finite = true;
+        for (int h = 0; h < H; ++h) {
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            for (int t = 0; t < T; ++t)
+                for (int d = 0; d < HD; ++d) {
+                    const size_t o = ((size_t) t * H + h) * HD + d;
+                    const double x = a[o], y = b[o];
+                    if (!std::isfinite(x)) finite = false;
+                    worst = std::max(worst, std::fabs(x - y));
+                    scale = std::max(scale, std::fabs(y));
+                    dot += x * y; na += x * x; nb += y * y;
+                }
+            worst_cos = std::min(worst_cos, dot / (std::sqrt(na) * std::sqrt(nb) + 1e-30));
+        }
+        std::fprintf(stderr, "q36-fa-check: layer %zu T %d P %d max_abs %.3e (max |ref| %.3e) worst cos %.7f%s\n", li, T,
+                     P, worst, scale, worst_cos, finite ? "" : " NOT FINITE");
+    }
+
     /// One layer for T rows: x (the residual) += mixer(h); then MoE; x += moe; `hout` = rms(x) * wn (the next norm).
     /// `li` indexes the layer's state; positions *dpos .. + T - 1 (device), p0 the same on the host (eager grids);
     /// `verify`: a verify window - the GDN state is read, not written (commit() writes it for the kept rows).
@@ -2825,7 +2862,12 @@ struct Engine {
                                                                             k16, v16, ctx, P, HD, HKV);
                 }
                 k_to_f16<<<grid1((int64_t) T * H * HD), kThreads, 0, st>>>(q, q16, (int64_t) T * H * HD);
-                for (int t0 = 0; t0 < T; t0 += tq) {
+                // STRATA_Q36_FA=1 (HIP gfx12, opt-in): one flash-attention kernel instead of the GEMMs below
+                // (q36_fa_hip.cuh). With STRATA_Q36_FA_HIP_CHECK it writes att_fa and the GEMMs still run, for a comparison.
+                const bool fa_ok = q36fa_hip::q36_fa_hip_launch(st, q16, k16, v16, att_fa ? att_fa : att, T, P, (int) p0,
+                                                                H, HKV, HD, 1.0f / sqrtf((float) HD));
+                const int gemm_rows = fa_ok && !att_fa ? 0 : T;
+                for (int t0 = 0; t0 < gemm_rows; t0 += tq) {
                     const int nt = std::min(tq, T - t0);
                     for (int kvh = 0; kvh < HKV; ++kvh) {
                         const __half* Kh = k16 + (size_t) kvh * P * HD;
@@ -2854,6 +2896,7 @@ struct Engine {
                         }
                     }
                 }
+                if (fa_ok && att_fa) fa_check(li, T, P, H, HD);
                 k_gate_mul<<<grid1((int64_t) T * H * HD), kThreads, 0, st>>>(att, gate, (int64_t) T * H * HD);
             } else {
                 // split-K over 256-cell chunks; the chunk grid covers every cell a row can see (graph mode: the whole

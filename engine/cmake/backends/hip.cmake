@@ -135,6 +135,14 @@ macro(strata_hip_prompt_tests)
     set_tests_properties(hip_prefill_decode_golden PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
     list(APPEND _strata_hip_tests hip_prefill_decode_golden)
 
+    # the q36 (Qwen3.6-35B-A3B) flash-attention prompt kernel against an FP64 reference, tails and causal edge (opt-in
+    # STRATA_Q36_FA in the engine; the test sets it; exit 77 off gfx12)
+    set_source_files_properties(tests/cuda/q36_fa_hip_test.cu PROPERTIES LANGUAGE HIP INCLUDE_DIRECTORIES "${STRATA_HIP_COMPAT_INCLUDE_DIR}")
+    add_executable(hip_q36_fa tests/cuda/q36_fa_hip_test.cu)
+    target_include_directories(hip_q36_fa PRIVATE src/qwen35 include)
+    target_link_libraries(hip_q36_fa PRIVATE strata_hip_runtime)
+    add_test(NAME hip_q36_fa COMMAND hip_q36_fa)
+    set_tests_properties(hip_q36_fa PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600 ENVIRONMENT "STRATA_Q36_FA=1")
 endmacro()
 
 # HIP gfx906: every CUDA source of the tree compiled as HIP

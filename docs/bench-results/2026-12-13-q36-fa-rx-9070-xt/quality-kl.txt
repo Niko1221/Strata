@@ -1,0 +1,8 @@
+prose-140000: base NLL 0.5115 | fa: KL mean 3.65e-03 max 2.62e-02 (step0 3.70e-03), top-1 same 98%, NLL 0.5351 | c1024: KL mean 6.18e-03 max 3.47e-02 (step0 4.38e-04), top-1 same 96%, NLL 0.5102
+code-140000: base NLL 0.3142 | fa: KL mean 1.36e-03 max 1.71e-02 (step0 1.30e-05), top-1 same 100%, NLL 0.3222 | c1024: KL mean 8.62e-04 max 8.94e-03 (step0 2.45e-05), top-1 same 100%, NLL 0.3149
+prose-8192: base NLL 3.1818 | fa: KL mean 1.48e-02 max 1.05e-01 (step0 9.15e-03), top-1 same 94%, NLL 3.1971 | c1024: KL mean 2.30e-02 max 2.57e-01 (step0 3.66e-02), top-1 same 90%, NLL 3.1723
+code-8192: base NLL 0.0052 | fa: KL mean 2.15e-04 max 5.11e-03 (step0 4.31e-06), top-1 same 100%, NLL 0.0061 | c1024: KL mean 2.64e-04 max 7.42e-03 (step0 9.16e-05), top-1 same 100%, NLL 0.0051
+prose-32768: base NLL 2.0740 | fa: KL mean 1.01e-02 max 9.95e-02 (step0 1.84e-02), top-1 same 96%, NLL 2.0639 | c1024: KL mean 1.24e-02 max 6.38e-02 (step0 3.81e-02), top-1 same 98%, NLL 2.0839
+code-32768: base NLL 0.0536 | fa: KL mean 2.56e-03 max 6.81e-02 (step0 6.81e-02), top-1 same 100%, NLL 0.0524 | c1024: KL mean 1.61e-03 max 2.88e-02 (step0 1.34e-03), top-1 same 100%, NLL 0.0426
+prose-98304: base NLL 3.3242 | fa: KL mean 1.16e-02 max 4.77e-02 (step0 3.94e-03), top-1 same 100%, NLL 3.3637 | c1024: KL mean 8.95e-03 max 6.82e-02 (step0 3.82e-03), top-1 same 96%, NLL 3.3739
+code-98304: base NLL 0.9437 | fa: KL mean 9.93e-03 max 8.20e-02 (step0 1.19e-05), top-1 same 96%, NLL 0.9603 | c1024: KL mean 9.48e-03 max 6.10e-02 (step0 6.13e-06), top-1 same 98%, NLL 0.9409

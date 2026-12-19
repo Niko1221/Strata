@@ -64928,6 +64928,85 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q36_FA",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_fa_hip.cuh",
+     "line": 324,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN36.md:135",
+    "docs/QWEN36.md:147",
+    "docs/QWEN36.md:179"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "qwen35/q36",
+   "note": "HIP gfx1200 / gfx1201: the q36 prompt attention as one flash-attention kernel (q36_fa_hip.cuh) instead of the hipBLAS GEMMs; not bitwise (docs/QWEN36.md)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q36_FA_HIP_CHECK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 1980,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 2717,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN36.md:175",
+    "docs/QWEN36.md:179"
+   ],
+   "status": "research",
+   "owner": "qwen35/q36",
+   "note": "with STRATA_Q36_FA=1: the GEMMs run as well and every N-th layer chunk prints the difference (40 lines at most)",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "",
+   "first_date": "",
+   "last_commit": "",
+   "last_date": "",
+   "since": null
+  },
+  {
    "name": "STRATA_Q36_FIXED_SLOTS",
    "backends": [
     "cuda-hip"
