@@ -331,6 +331,8 @@ struct Engine {
     void setup_experts_peer();
     int cpu_threads = -1, cpu_admit = 3;
     double link_gbs = 0;  // measured pinned H2D bandwidth at load (CPU-expert policy, nc-vast)
+    double cpu_calib_ratio = std::getenv("NCX_CPU_CALIB_RATIO") ? std::atof(std::getenv("NCX_CPU_CALIB_RATIO")) : 1.0;
+    bool cpu_calib = false;  // sp-itl: fast link, CPU experts kept only if the timed CPU path beats the copy path
     std::vector<uint16_t> h_lat;
     std::vector<float> h_zf, h_ycpu;
     float* d_ycpu = nullptr;
@@ -1230,9 +1232,12 @@ void Engine::setup_experts() {
                     best = std::min(best, now_s() - tb);
                 }
                 link_gbs = (double)nb / best / 1e9;
-                if (link_gbs >= acfg.cpu_off_link_gbs) thr = 0;
+                const bool fast_link = link_gbs >= acfg.cpu_off_link_gbs;
+                // sp-itl: a fast link no longer switches the CPU experts off by itself: the CPU path is timed against the copy path once the pinned RAM tier exists (below)
+                if (fast_link && !(std::getenv("NCX_CPU_CALIB") && std::atoi(std::getenv("NCX_CPU_CALIB")) == 0)) cpu_calib = true;
+                else if (fast_link) thr = 0;
                 else cpu_admit = 2;  // slow link: promote an expert into VRAM after the 2nd CPU-served miss (3 -> 2: +4% 5060 Ti, +5% 4070 Ti)
-                std::fprintf(stderr, "[ncx] host link %.1f GB/s (pinned H2D): CPU experts %s (off at >= %.0f GB/s)\n", link_gbs, thr > 0 ? "on" : "off", acfg.cpu_off_link_gbs);
+                std::fprintf(stderr, "[ncx] host link %.1f GB/s (pinned H2D): CPU experts %s (off at >= %.0f GB/s)\n", link_gbs, cpu_calib ? "to be timed against the copy path" : thr > 0 ? "on" : "off", acfg.cpu_off_link_gbs);
             }
             if (dp) cudaFree(dp);
             if (hp) cudaFreeHost(hp);
@@ -1294,6 +1299,48 @@ void Engine::setup_experts() {
                 });
             for (auto& x : th) x.join();
         }
+    }
+    if (cpu_calib && cpool) {
+        // sp-itl: time the CPU path on real pinned slabs: a layer of a decode step misses ~2-4 experts; compare the wall time of NJ jobs (all threads, the same
+        // submit/wait the layer step uses) with NJ slab copies over the measured link. The CPU path stays on if it is not slower than the copies it replaces.
+        const int NJ = 3;
+        std::vector<int> pick;
+        for (size_t i = order.size(); i-- > 0 && (int)pick.size() < 4 * NJ;) if (tier.pin_off[(size_t)order[i]] >= 0 && pack.experts[(size_t)order[i]].bytes > 0) pick.push_back(order[i]);
+        if ((int)pick.size() >= NJ) {
+            std::vector<float> zt((size_t)NJ * LAT), yt((size_t)NJ * LAT);
+            for (size_t i = 0; i < zt.size(); ++i) zt[i] = 0.01f * (float)((int)(i % 37) - 18);
+            std::vector<double> ts;
+            double bytes = 0;
+            for (int rep = 0; rep < 24; ++rep) {
+                std::vector<ncx::NcxCpuExpertJob> js;
+                bytes = 0;
+                for (int k = 0; k < NJ; ++k) {
+                    const int g = pick[(size_t)((rep * NJ + k) % (int)pick.size())];
+                    ncx::NcxCpuExpertJob j;
+                    j.slab = tier.h_pin + tier.pin_off[(size_t)g];
+                    j.w2off = h_tab_meta[(size_t)g].w2off;
+                    j.c1 = h_tab_meta[(size_t)g].c1;
+                    j.c2 = h_tab_meta[(size_t)g].c2;
+                    j.flags = h_tab_meta[(size_t)g].flags;
+                    j.z = zt.data() + (size_t)k * LAT;
+                    j.zh = nullptr;
+                    j.y = yt.data() + (size_t)k * LAT;
+                    js.push_back(j);
+                    bytes += pack.experts[(size_t)g].bytes;
+                }
+                const double t0c = now_s();
+                cpool->run(js.data(), NJ);
+                const double dtc = now_s() - t0c;
+                if (rep >= 8) ts.push_back(dtc);  // the first reps wake the threads and touch the slabs
+            }
+            std::sort(ts.begin(), ts.end());
+            const double t_cpu = ts[ts.size() / 2];
+            const double t_copy = bytes / (link_gbs * 1e9);
+            const bool keep = t_cpu <= cpu_calib_ratio * t_copy;
+            std::fprintf(stderr, "[ncx] CPU expert timing: %d jobs %.0f us (median of %zu) vs %d slab copies %.0f us (%.1f MiB at %.1f GB/s): CPU experts %s (keep if <= %.2f x copy)\n", NJ, 1e6 * t_cpu, ts.size(), NJ,
+                         1e6 * t_copy, bytes / 1048576.0, link_gbs, keep ? "ON" : "OFF", cpu_calib_ratio);
+            if (!keep) cpool.reset();
+        } else cpool.reset();
     }
     // seed the hot slots (everything but the scratch region) in descending prior order
     const int hot_slots = tier.nhot;
