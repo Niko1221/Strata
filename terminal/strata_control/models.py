@@ -647,12 +647,13 @@ def known_set_by_header(first_shard: Any) -> str | None:
 
 def _candidate_by_layout(shards: list[Path], tensors: int, payload: int, experts: set[str]) -> dict | None:
     """A qwen4exp file set that is no build Strata has tested (a fine-tune, a K-quant mix from another maker) but has the layout of one
-    (#3651 #3777): the closest row by expert formats, then by size. Strata uses the files as that model and says so; it never refuses a
-    working file for not being on the list (recommend, never force)."""
+    (#3651 #3777): the closest row by expert formats, then by the shard that holds the n-gram table, then by size. Strata uses the files as that
+    model and says so; it never refuses a working file for not being on the list (recommend, never force)."""
     try:
         catalog = json.loads((ROOT / "data" / "gguf_fingerprints.json").read_text(encoding="utf-8"))
     except (OSError, UnicodeError, ValueError):
         return None
+    table_shard = _table_shard(shards)
     best = None
     for selection in sorted(SUPPORTED_SELECTIONS):
         row = catalog.get(selection) if isinstance(catalog, dict) else None
@@ -661,7 +662,9 @@ def _candidate_by_layout(shards: list[Path], tensors: int, payload: int, experts
         have = set(row["expert_bytes"])
         union = have | experts
         score = (len(have & experts) / len(union)) if union else 0.0
-        key = (-score, abs(int(row.get("bytes") or 0) - payload), selection)
+        layout = {"swift": "first", "qwen": "last", "coder": "last"}.get(selection.split("/", 1)[0])
+        other_layout = table_shard is not None and layout is not None and layout != table_shard
+        key = (-score, other_layout, abs(int(row.get("bytes") or 0) - payload), selection)
         if score > 0 and (best is None or key < best[0]):
             best = (key, selection, have)
     if best is None:
@@ -670,6 +673,26 @@ def _candidate_by_layout(shards: list[Path], tensors: int, payload: int, experts
     return {"family": family, "model": model, "basis": "same_layout_other_build",
             "expected_expert_types": sorted(best[2] | experts), "expected_tensor_count": tensors,
             "setup_args_hint": ["--family", family, "--model", model, "--gguf-dir", str(shards[0].parent)]}
+
+
+def _table_shard(shards: list[Path]) -> str | None:
+    if len(shards) != 2:
+        return None
+    from strata_control import model_scan
+    try:
+        found = [(number, types) for number, types in enumerate(gguf_preflight.tensor_types(item) for item in shards)
+                 if "per_layer_token_embd.weight" in types]
+    except ProfileError:
+        return None
+    if len(found) != 1:
+        return None
+    number, types = found[0]
+    if number == 0:
+        return "first"
+    if number == len(shards) - 1 and model_scan.role_from_content({"format": "gguf", "tensors": len(types), "tensor_names": list(types)},
+                                                                    shards[number].name) == "ple":
+        return "last"
+    return None
 
 
 def _already_set_up(shards: list[Path], candidate: dict | None) -> dict | None:
