@@ -1419,7 +1419,7 @@ async function api(req, res, path, method, url) {
   if(path==='/api/native/models-folder/leave'&&method==='POST')return json(res,200,await native.leaveInterruptedMove());
   if(path==='/api/native/plan'&&method==='POST')return json(res,200,await native.plan(await readBody(req)));
   if(path==='/api/native/reset-plan'&&method==='POST')return json(res,200,await native.resetPlan(await readBody(req)));
-  if(path==='/api/native/operations'&&method==='POST'){if(storageChanging)return error(res,409,'Wait for the model folder check to finish.');const body=await readBody(req);return json(res,202,native.operation(body.kind,body.args));}
+  if(path==='/api/native/operations'&&method==='POST'){if(storageChanging)return error(res,409,'Wait for the model folder check to finish.');const body=await readBody(req);return json(res,202,await native.operation(body.kind,body.args));}
   if(path==='/api/native/engine-restart/dismiss'&&method==='POST')return json(res,200,native.dismissRestart());
   if(path==='/api/native/logs'&&method==='GET')return json(res,200,{logs:native.logs()});
   if(path==='/api/native/logs/save'&&method==='POST'){
@@ -1813,7 +1813,7 @@ async function api(req, res, path, method, url) {
     const target = join(folder, name);
     try {
       await pipeline(req, createWriteStream(target, { mode: 0o600 }));
-      return json(res, 202, native.operation('install-engine-file', { path: target }));
+      return json(res, 202, await native.operation('install-engine-file', { path: target }));
     } catch (err) {
       try { rmSync(target, { force: true }); } catch { /* best effort */ }
       throw err;
