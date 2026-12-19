@@ -595,6 +595,15 @@ int main() {
         check(!cache.put(std::move(huge)), "oversized image rejected");
         check(cache.size() == 1, "oversized put leaves cache unchanged");
         check(!cache.make_room(0, one*2+1), "held larger than budget cannot underflow");
+        // the direct-spill decision: an image larger than the budget alone is refused before any eviction
+        check(cache.budget() == one*2, "the cache reports its RAM budget");
+        check(cache.budget_fits(one*2) && !cache.budget_fits(one*2+1), "an image at or under the budget fits it");
+        check(cache.budget_fits(one, one) && !cache.budget_fits(one+1, one), "held bytes count against the budget");
+        check(!cache.budget_fits(0, one*2+1), "held over the budget cannot underflow");
+        const size_t before = cache.size();
+        check(!cache.make_room(one*2+1) && cache.size() == before, "an oversized image is refused before evicting entries");
+        ConversationCache off(0, 8);
+        check(!off.budget_fits(1) && off.budget() == 0, "a disabled cache fits nothing");
     }
     {
         // #342: MAIN -> SUB (9 turns) -> MAIN with 4 slots.  Every SUB turn parks the previous turn's live state

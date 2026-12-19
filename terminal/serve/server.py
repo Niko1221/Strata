@@ -718,6 +718,15 @@ class ConvCacheLog:
     EVENT = re.compile(r"conversation cache: (parked|skipped|restored) (\d+) tokens.*?parked=(\d+) bytes=(\d+)"
                        r"(?: evictions=(\d+))?")
     DROPPED = re.compile(r"conversation cache: dropped \d+ superseded .*?parked=(\d+)")
+    # Native Strata engine (conversation_spill.hpp): the SSD tier's start line, a spill and a read-back.
+    DISK_ON = re.compile(r"conversation cache: SSD tier in .*?, up to (\d+) MiB")
+    DISK_ADOPTED = re.compile(r"kept across restarts: (\d+) conversations? adopted from the last run, (\d+) MiB")
+    DISK_WRITE = re.compile(r"conversation cache: spilled \d+ tokens to the SSD tier .*?; on SSD (\d+), (\d+) MiB")
+    DISK_READ = re.compile(r"conversation cache: read \d+ tokens back from the SSD tier .*?; on SSD (\d+), (\d+) MiB")
+    # 0.1.75.2-restore64: a snapshot larger than the RAM cache budget captured and written straight to the SSD tier
+    # (--conversation-spill-direct).  It is a park on the disk, with its own counter and the image's real bytes.
+    DIRECT_SPILL = re.compile(r"conversation cache: direct_spill (\d+) tokens.*?snapshot_bytes=(\d+)"
+                              r".*?parked=(\d+) bytes=(\d+)")
     # #6081: a park the cache refused, by reason (the engine's "skip parking (...)" / "allocation failed" lines; a
     # "skipped N tokens" line is put()'s refusal).  The first match names the reason; any other text is the size
     # estimate's own error ("estimate").
@@ -745,7 +754,8 @@ class ConvCacheLog:
         self.after_write = False                        # the line before was a conversation file write: the RAM-park line that follows is the same park
         self.state = {"parked": 0, "bytes": 0, "evictions": 0, "parks": 0, "restores": 0, "last_event": None,
                       "last_tokens": None, "last_at": None, "refused": {}, "refused_total": 0, "last_refused": None,
-                      "disk_on": False, "disk_files": 0, "disk_mib": 0.0, "disk_cap_mib": 0.0, "disk_writes": 0, "disk_reads": 0}
+                      "disk_on": False, "disk_files": 0, "disk_mib": 0.0, "disk_cap_mib": 0.0, "disk_writes": 0, "disk_reads": 0,
+                      "direct_spill": 0, "snapshot_bytes": 0}
 
     def poll(self, path, start) -> dict:
         """The state after the log's new lines; `start` is where the engine's current run began in it.  One poll at a
@@ -830,6 +840,16 @@ class ConvCacheLog:
                 if self.CLEARED.fullmatch(line):
                     self.state["parked"] = self.state["bytes"] = 0
                 continue
+            m = self.DIRECT_SPILL.search(line)
+            if m:
+                st = self.state
+                st["direct_spill"] += 1
+                st["snapshot_bytes"] = int(m.group(2))
+                st["parked"], st["bytes"] = int(m.group(3)), int(m.group(4))
+                st["disk_writes"] += 1
+                st["parks"] += 1
+                st["last_event"], st["last_tokens"], st["last_at"] = "direct_spill", int(m.group(1)), now
+                continue
             m = self.EVENT.search(line)
             if m:
                 st = self.state
@@ -853,6 +873,26 @@ class ConvCacheLog:
                     self._refused("alloc")
                 else:
                     self._refused(next((r for k, r in self.REASONS if k in text), "estimate" if text else "other"))
+                continue
+            m = self.DISK_ON.search(line)
+            if m:
+                st = self.state
+                st["disk_on"], st["disk_cap_mib"] = True, float(m.group(1))
+                a = self.DISK_ADOPTED.search(line)
+                if a:
+                    st["disk_files"], st["disk_mib"] = int(a.group(1)), float(a.group(2))
+                continue
+            m = self.DISK_WRITE.search(line)
+            if m:
+                st = self.state
+                st["disk_on"], st["disk_files"], st["disk_mib"] = True, int(m.group(1)), float(m.group(2))
+                st["disk_writes"] += 1
+                continue
+            m = self.DISK_READ.search(line)
+            if m:
+                st = self.state
+                st["disk_on"], st["disk_files"], st["disk_mib"] = True, int(m.group(1)), float(m.group(2))
+                st["disk_reads"] += 1
         return dict(self.state)
 
 

@@ -1,4 +1,5 @@
 // The conversation cache's SSD tier: its folder per engine process and its budget (conversation_spill.hpp).  No GPU, no model.
+#include "strata/core/conversation_memory.hpp"
 #include "strata/core/conversation_spill.hpp"
 
 #include <algorithm>
@@ -405,6 +406,37 @@ int main() {
                   !sp.find(m.serial) && sp.size() == 5, "taken by its serial, byte for byte; it leaves the list");
             check(!sp.take_serial(m.serial, id, {}, back, err) && !sp.drop_serial(m.serial), "a gone serial: nothing");
             check(sp.drop_serial(done[0].serial) && sp.size() == 4, "dropped by its serial");
+            // the restore floor: a file that fits with 512 MiB to spare is refused under the 4096 MiB parking floor,
+            // and the same kind of entry reads back when only the restore floor (512 MiB) applies
+            const auto m2 = sp.best(std::vector<int32_t>{1, 2, 3, 9}, {}, true);
+            const auto e2 = m2.tokens == 3 ? sp.find(m2.serial) : std::nullopt;
+            check(e2.has_value(), "an entry for the restore-floor check");
+            if (e2) {
+                const uint64_t available = session_read_peak_bytes(e2->bytes) + (uint64_t(512) << 20);
+                uint64_t asked = 0;
+                SessionReadLimits strict;
+                strict.admit = [&](uint64_t need, std::string& why) {
+                    asked = need;
+                    if (!conversation_memory_admit(available, need, uint64_t(4096) << 20)) { why = "the parking floor"; return false; }
+                    return true;
+                };
+                check(!sp.take_serial(m2.serial, id, strict, back, err) && asked == session_read_peak_bytes(e2->bytes),
+                      "a restore that leaves 512 MiB is refused under the 4096 MiB parking floor");
+            }
+            const auto m3 = sp.best(std::vector<int32_t>{3, 4, 5, 9}, {}, true);
+            const auto e3 = m3.tokens == 3 ? sp.find(m3.serial) : std::nullopt;
+            check(e3.has_value(), "a second entry for the lowered restore floor");
+            if (e3) {
+                const uint64_t available = session_read_peak_bytes(e3->bytes) + (uint64_t(512) << 20);
+                SessionReadLimits low;
+                low.admit = [&](uint64_t need, std::string& why) {
+                    if (!conversation_memory_admit(available, need, uint64_t(512) << 20)) { why = "the restore floor"; return false; }
+                    return true;
+                };
+                check(sp.take_serial(m3.serial, id, low, back, err) &&
+                      back.live.ids == std::vector<int32_t>({3, 4, 5}),
+                      "the same headroom reads back with the 512 MiB restore floor");
+            }
             // a written image still in RAM: the prefix it gives, by the RAM cache's rule
             const auto p = conversation_image_prefix(done[5].item, std::vector<int32_t>{5, 6, 7, 1}, {}, true);
             check(p.first == 3 && p.second, "a held image's live prefix");

@@ -234,6 +234,8 @@ class ConversationCacheCard(unittest.TestCase):
     PARK = ("strata serve: conversation cache: parked 5000 tokens in 12.0 ms; parked=1 bytes=104857600 evictions=0 "
             "snapshot_bytes=104857600 reused_kv_bytes=0\n")
     RESTORE = "strata serve: conversation cache: restored 4000 tokens (exact) in 30.0 ms; parked=2 bytes=209715200\n"
+    DIRECT = ("strata serve: conversation cache: direct_spill 1048576 tokens in 12345.6 ms; snapshot_bytes=15728640000; "
+              "parked=0 bytes=0 evictions=0; on SSD 1, 15000 MiB\n")
 
     def test_the_log(self):
         from serve.server import ConvCacheLog
@@ -254,6 +256,21 @@ class ConversationCacheCard(unittest.TestCase):
             self.assertEqual(c.poll(str(log), start)["parked"], 1)
             self.assertEqual(c.poll(str(log), log.stat().st_size)["parked"], 0)   # the engine started again
             self.assertEqual(c.poll(None, None)["parked"], 0)
+
+    def test_direct_spill(self):
+        """A snapshot larger than the RAM budget written straight to the SSD tier is a disk park, with its bytes."""
+        from serve.server import ConvCacheLog
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "strata.log"
+            log.write_text("", encoding="utf-8")
+            c = ConvCacheLog()
+            with open(log, "a", encoding="utf-8") as f:
+                f.write(self.DIRECT)
+            st = c.poll(str(log), 0)
+            self.assertEqual((st["direct_spill"], st["snapshot_bytes"], st["disk_writes"], st["parks"]),
+                             (1, 15728640000, 1, 1))
+            self.assertEqual((st["last_event"], st["last_tokens"]), ("direct_spill", 1048576))
 
     SKIPS = [
         "strata serve: conversation cache: skip parking (12 tokens, below the 512 minimum ...)\n",

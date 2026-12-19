@@ -145,6 +145,14 @@ inline bool conversation_memory_admit(std::optional<uint64_t> available,
     return available && *available >= floor && allocation <= *available - floor;
 }
 
+/// The floor a session restore (a session file or an SSD spill entry) admits its parse against.  `restore_mib` is
+/// --conversation-restore-min-free-mib (-1: not given) and `parking_mib` is --conversation-cache-min-free-mib: the
+/// default keeps the parking floor, so the stock path is unchanged; an explicit 0 or more overrides it for restores
+/// only (parking and saving keep the parking floor).
+inline int64_t conversation_restore_floor_mib(int64_t restore_mib, int64_t parking_mib) {
+    return restore_mib >= 0 ? restore_mib : parking_mib;
+}
+
 /// #5697: the physical-RAM gate's eviction loop (generate.cpp, park_source).  `admit()` samples the memory reading and
 /// says whether the park fits; `available()` is the reading admit() took last (nullopt: unknown); `evict()` drops the
 /// oldest parked conversation that may go and returns its bytes (0: none could go).  Evicts until the park fits, at most
