@@ -825,8 +825,6 @@ struct NcEngine::Impl {
     // DFlash2 adaptive depth: measured wall-clock cost (ms, EMA) of one verify pass of n tokens, and of one draft pass.
     double df2_vcost[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     double df2_draft_ms = 0.0;
-    int df2_skip = 0;                 // plain steps left before the drafter is probed again after an adaptive k == 0
-    int df2_probe_every = 16;         // grows (16 -> 32 -> 64) while probes keep yielding k == 0; reset when one pays off
     bool df2_measured() const {
         for (int i = 1; i <= 7; ++i) if (df2_vcost[i] > 0) return true;
         return false;
@@ -6432,9 +6430,7 @@ void NcEngine::reset_state() {
     }
     if (impl_->mtp.loaded) impl_->mtp.pos = 0;
     if (impl_->dflash2.loaded) {
-        impl_->dflash2.reset();
-        impl_->df2_skip = 0;   // the costs stay measured, but a new prompt is probed at full depth
-        impl_->df2_probe_every = 16;
+        impl_->dflash2.reset();   // the costs stay measured, but a new prompt is probed at full depth
     }
     impl_->shrink_kv_to_init(cfg_, opts_, stats_);
     for (auto& g : impl_->gpus) {
@@ -7174,12 +7170,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
             }();
             // Explicit env override wins; otherwise --mtp-adaptive drives the DFlash2 adaptive depth too.
             const bool df2_adapt = df2_adapt_env >= 0 ? (df2_adapt_env != 0) : opts_.mtp_adaptive;
-            if (df2_adapt && impl_->df2_skip > 0) {
-                // The last adaptive pick was k == 0: take plain 1-token steps rather than pay for a draft that
-                // would be thrown away. The drafter is probed again once df2_skip reaches 0.
-                --impl_->df2_skip;
-                draft_ids.clear();
-            } else {
+            {
                 // Single-pass 5-layer DFlash2 block-diffusion draft (block_size=16: [last_token, mask x15])
                 const auto df2_t0 = std::chrono::steady_clock::now();
                 const int T = impl_->dflash2.block_size;
@@ -7252,16 +7243,10 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
                 }
                 // The first draft has no measured verify cost yet, so it keeps the full requested depth; the
                 // verify that follows measures it and the next drafts pick their depth from real costs.
-                if (use_prob && impl_->df2_measured()) {
-                    int k_eff = impl_->df2_pick_k(df2_probs, req_depth);
-                    if (k_eff == 0) {
-                        // predicted loss: skip drafting for a while; back off exponentially so repeated probes
-                        // (full-depth lm_head scoring) stay a negligible cost on prompts the drafter can't help.
-                        impl_->df2_skip = impl_->df2_probe_every;
-                        impl_->df2_probe_every = std::min(64, impl_->df2_probe_every * 2);
-                    } else {
-                        impl_->df2_probe_every = 16;
-                    }
+                if (df2_adapt && use_prob && impl_->df2_measured()) {
+                    const int k_eff = impl_->df2_pick_k(df2_probs, req_depth);
+                    // k_eff == 0: the drafted tokens would all be thrown away, verify a single token instead
+                    // (draft_ids.resize(0) -> plain step). The next step probes again with a fresh draft.
                     draft_ids.resize((size_t)k_eff);
                 }
             }
