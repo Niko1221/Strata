@@ -1625,6 +1625,8 @@ decode, but their greedy output was not yet shown identical to 0.1.75.1, so they
 
 The full story, with measurements, bottlenecks and what comes next: **[docs/paper/Strata-Paper.pdf](paper/Strata-Paper.pdf)**.
 
+For engine contributors: **[ARCHITECTURE.md](ARCHITECTURE.md)** documents the internal portable policy seams, backend provider boundaries, multi-model layering, shared vs private batch state, speculative decode boundary, and hybrid chunked prefill pipeline.
+
 ---
 
 ## Credits and licenses
