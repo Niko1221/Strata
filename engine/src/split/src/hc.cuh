@@ -16,11 +16,12 @@ namespace {
 
 // row groups of 96 rows: lo's quantization blocks (32 rows) never straddle two groups
 constexpr int H_SL = 512, H_NS = D / H_SL, H_SPS = N / H_SL, H_RPG = 96;
-constexpr int H_ROWS = LR + HC, H_RG = (H_ROWS + H_RPG - 1) / H_RPG;
-static_assert(H_RPG % 32 == 0, "lo blocks inside a group");
-constexpr int H_TPRD = 8, H_DT = (H_RPG * H_TPRD + 31) / 32 * 32, H_BLOCKS = H_NS * H_RG;
 // up: 32 columns per block, H_TPRU lanes per column; lane b < LR / 32 takes lo's 32-value block b
 constexpr int H_UPC = 32, H_TPRU = 16, H_UB = LR / 32;
+constexpr int H_ROWS = LR + HC, H_RG = N / (H_UPC * H_NS);
+static_assert(H_RPG % 32 == 0, "lo blocks inside a group");
+static_assert(H_RG * H_RPG >= H_ROWS, "row groups must cover down and inject rows");
+constexpr int H_TPRD = 8, H_DT = (H_RPG * H_TPRD + 31) / 32 * 32, H_BLOCKS = H_NS * H_RG;
 static_assert(H_BLOCKS * H_UPC == N, "one up block per down block");
 static_assert(H_UPC * H_TPRU <= H_DT && H_UB <= H_TPRU, "the up lanes");
 // the grid barrier's counter runs modulo hc_bar_mod(g), a multiple of the grid size g, so every barrier's g arrivals

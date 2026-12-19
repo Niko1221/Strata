@@ -195,13 +195,21 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     };
     if (from_parked > from_live) {
         park_live();
-        Conv c = std::move(cache_->parked[(size_t) best_parked]);
-        cache_->parked.erase(cache_->parked.begin() + best_parked);
+        const bool keep_root = cache_->parked[(size_t) best_parked].is_root;
+        Conv c;
+        if (keep_root) {
+            cache_->parked[(size_t) best_parked].used = ++cache_->clock;
+            c = cache_->parked[(size_t) best_parked];
+            c.is_root = false;
+        } else {
+            c = std::move(cache_->parked[(size_t) best_parked]);
+            cache_->parked.erase(cache_->parked.begin() + best_parked);
+        }
         const auto t_load = std::chrono::steady_clock::now();
         try {
             e_.load_state(*c.kv);
         } catch (const Refused&) {   // no pages for it: the lane holds what it held, and the conversation stays parked
-            cache_->parked.push_back(std::move(c));
+            if (!keep_root) cache_->parked.push_back(std::move(c));
             throw;
         }
         if (ck_parked >= 0) e_.load_state(*c.ckpts[(size_t) ck_parked]);
@@ -244,8 +252,10 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
                     root = i;
                     cps.push_back(i);
                     for (size_t k = ROOT_STEP; k < root; k += ROOT_STEP) cps.push_back(k);
+                    break;
                 }
-                break;
+                if (i + 1 >= body || (prompt[i + 1] != ROLE_SYSTEM && prompt[i + 1] != ROLE_DEVELOPER))
+                    break;
             }
     std::sort(cps.begin(), cps.end());
     cps.erase(std::unique(cps.begin(), cps.end()), cps.end());
@@ -278,6 +288,7 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
                     if (s->tokens.size() < root) c.ckpts.push_back(s);
                 c.len = root;
                 c.used = ++cache_->clock;
+                c.is_root = true;
                 cache_->parked.push_back(std::move(c));
                 std::fprintf(stderr, "conversation cache: the first message (%zu tokens) parked on its own with %zu checkpoints inside, in %.0f ms\n",
                              root, cache_->parked.back().ckpts.size(), ms_since(t_root));

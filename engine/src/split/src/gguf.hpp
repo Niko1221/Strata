@@ -97,6 +97,7 @@ private:
     int converted_ = 0;
     bool iq_experts_ = false;
     void load_shard(const std::string& path, bool meta);
+    void split_merged_tensors();
     void convert_small_tensors();
 };
 
