@@ -1788,7 +1788,9 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         CK(cudaEventRecord(ev_cp[h], stc));
         ++pf_gi;
     };
+#if !defined(STRATA_USE_HIP)
     if (pf_pipe) { pf_issue(); pf_issue(); }
+#endif
     // resident experts first: no copies
     if (!resident.empty()) {
         for (int e : resident) { tier.last[(size_t)tier.res[(size_t)(base_g + e)]] = tier.clock++; ++tier.hits; }
@@ -1796,6 +1798,9 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         else if (phase == 3 && pool_fuse && decode_like) pp.res_list = resident;  // launched together with the promoted misses in phase 2 (one launch pair, no idle wait for the copies)
         else run_group(resident);
     }
+#if defined(STRATA_USE_HIP)
+    if (pf_pipe) { pf_issue(); pf_issue(); }  // sp-hip: AMD launches the resident group first, then queues the first two copy groups (the E12 order, copies before the resident launch, cost the 7900 XT 21% of its 4K prefill)
+#endif
     // CPU experts: start them now so they run while the GPU works on the resident group and the promoted misses
     std::vector<ncx::NcxCpuExpertJob>& cjobs = pp.cjobs;
     std::vector<int>& cpair = pp.cpair;
