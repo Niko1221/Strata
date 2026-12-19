@@ -2,6 +2,7 @@
 machine already has; the objcopy / dsymutil steps are exercised by the release builds."""
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -48,9 +49,20 @@ class ParserTests(unittest.TestCase):
     def test_check_detects_different_code(self):
         with tempfile.TemporaryDirectory() as d:
             exe = first_existing("/bin/ls", "/usr/bin/ls", "/bin/sh")
-            other = first_existing("/bin/cat", "/usr/bin/cat", "/bin/echo")
-            if exe is None or other is None or ks.elf_sections(exe) is None or ks.elf_sections(other) is None:
-                self.skipTest("no two ELF files here")
+            sections = ks.elf_sections(exe) if exe else None
+            offset = next((off for name, off, size, typ in sections or ()
+                           if name == ".text" and size > 0 and typ != 8), None)
+            if offset is None:
+                self.skipTest("no ELF .text section here")
+            # On systems with multicall coreutils, ls and cat may share the same executable.
+            other = Path(d) / "different-text"
+            shutil.copyfile(exe, other)
+            with other.open("r+b") as f:
+                f.seek(offset)
+                first = f.read(1)
+                self.assertEqual(len(first), 1)
+                f.seek(offset)
+                f.write(bytes([first[0] ^ 1]))
             args = type("A", (), {"a": str(exe), "b": str(other)})()
             self.assertEqual(ks.do_check(args), 1)
 
