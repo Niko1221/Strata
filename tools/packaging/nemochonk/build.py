@@ -141,14 +141,17 @@ def has_option(src: Path, option: str) -> bool:
         return False
 
 
-#: the CUDA architectures of the PR engine's tree (its own auto list for CUDA 12.8+ is 75;80;86;89;90;120a): Pascal sm_61 runs on CUDA 12.x, Blackwell needs 12.8+ / 13
-PR_CUDA_ARCHS = {"cuda13": "75;80;86;89;90;120a", "cuda12": "61;75;80;86;89", "spark": "121a"}
+#: the CUDA architectures of the PR engine's tree (its own auto list for CUDA 12.8+ is 75;80;86;89;90;120a): Pascal sm_61 runs on CUDA 12.x, Blackwell needs 12.8+ / 13.
+#: cuda12 = the nc-final fleet list (61;70;75;80;86;89;90;120a): sm_60 is NOT in it (the ncx kernels use __dp4a, sm_61+); Volta sm_70 is.
+PR_CUDA_ARCHS = {"cuda13": "75;80;86;89;90;120a", "cuda12": "61;70;75;80;86;89;90;120a", "spark": "121a"}
 
 
 def release_flags(platform: str, dialect: str = "pack") -> list[str]:
     flags = ["-DCMAKE_BUILD_TYPE=Release"] + (["-DNEMOCHONK_VENDORED_ZSTD=ON"] if dialect == "pack" else [])
     if platform.startswith("linux"):
         flags += ["-DCMAKE_BUILD_RPATH=$ORIGIN", "-DCMAKE_INSTALL_RPATH=$ORIGIN", "-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON", "-DCMAKE_SKIP_BUILD_RPATH=OFF"]
+        if dialect == "pr":                   # ncx: no fleet DT_RPATH $ORIGIN:$ORIGIN/lib in a release package (RUNPATH $ORIGIN only, the libraries sit beside the program)
+            flags += ["-DNCX_FLEET_RPATH=OFF"]
     return flags
 
 
