@@ -405,20 +405,22 @@ def qwen4_planned_slots(build: str, backend: str, n: int) -> int | None:
 
 
 def qwen4_parallel_notices(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | None, vendor: str | None = None) -> list[Notice]:
-    """`--parallel N` for Qwen4-35B-A3B: a .strata build on NVIDIA or AMD runs up to qwen4_family.PARALLEL_MAX requests at once once the engine takes the flag (READY-TO-FILL: STRATA_BUILD_FLAG_READY["parallel"]);
-    the GGUF build, a Mac and an engine without slots answer one at a time; Loop (2 steps) runs one request at a time.  Warn, never block."""
+    """Warn when the engine caps the requested Qwen4 slots or Loop needs a single request."""
     from strata_control import qwen4_family, qwen4_fit
     out: list[Notice] = []
     n = int(s.parallel or 1)
     if n <= 1:
         return out
     build = str(s.model) if str(s.model) in qwen4_family.ALL_BUILDS else qwen4_family.DEFAULT_BUILD
-    backend = {"amd": "hip", "apple": "metal"}.get(str(vendor or "").lower(), "cuda")
-    if not qwen4_family.parallel_offered(build, backend):
+    make = str(vendor or "").lower()
+    backend = {"amd": "hip", "apple": "metal"}.get(make, "cuda")
+    cuda_gguf = make == "nvidia" and qwen4_family.is_gguf_build(build)
+    if not cuda_gguf and not qwen4_family.parallel_offered(build, backend):
         out.append(Notice("warn", f"Qwen4-35B-A3B answers one request at a time here, so --parallel {n} is not used.",
                           "Other requests wait their turn."))
         return out
-    if str(s.loop or "").lower() == "on":
+    loop = str(s.loop or "").lower() == "on"
+    if loop and (not cuda_gguf or qwen4_family.loop_ready(build, backend)):
         out.append(Notice("warn", qwen4_family.LOOP_ONE_REQUEST_NOTE, f"--parallel {n} is not used while Loop is on."))
         return out
     if backend == "metal":                                    # a Mac with STRATA_KQP_METAL's wide engine: as many requests as its memory holds with this model at this context (the server's cap, serve/server_parts/engines.py)
@@ -427,7 +429,8 @@ def qwen4_parallel_notices(s: LaunchSettings, *, vram_gb: float | None, ram_gb: 
             out.append(Notice("warn", f"{n} requests at once is more than this Mac's memory holds with {build} at this context: it keeps {held}.",
                               "The others wait their turn; a shorter context or a smaller model holds more."))
         return out
-    top = qwen4_family.MAIN_PARALLEL_MAX if qwen4_family.main_parallel_offered(build, backend) else qwen4_family.PARALLEL_MAX      # the main route's batch window holds eight rows
+    main_route = cuda_gguf or qwen4_family.main_parallel_offered(build, backend)
+    top = qwen4_family.MAIN_PARALLEL_MAX if main_route else qwen4_family.PARALLEL_MAX      # the main route's batch window holds eight rows
     planned = qwen4_planned_slots(build, backend, n)
     if planned is not None:
         top = planned                                         # a wide-window package or a KQP switch: the server's own number (engines.parallel_plan), the slot sessions the engine makes

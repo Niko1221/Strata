@@ -137,5 +137,26 @@ class LaunchProfile(unittest.TestCase):
         self.assertEqual(self.overrides("hip", hw=HW_HALO, parallel=4, detected="hip").get("parallel"), 4)
 
 
+class CudaGgufLaunchNotices(unittest.TestCase):
+    def test_a_small_gguf_slot_request_is_supported(self):
+        for build in ("GSQ-RCO-IQ3_XXS", "UD-Q4_K_XL"):
+            with self.subTest(build=build), mock.patch.object(S, "qwen4_planned_slots", return_value=None):
+                settings = S.LaunchSettings(family="qwen4-35b-a3b", model=build, parallel=3)
+                self.assertEqual(S.check_parallel(settings, vram_gb=None, vendor="nvidia"), [])
+
+    def test_the_notice_keeps_the_engine_slot_cap(self):
+        settings = S.LaunchSettings(family="qwen4-35b-a3b", model="UD-Q4_K_XL", parallel=64)
+        for planned, cap in ((None, 8), (32, 32)):
+            with self.subTest(planned=planned), mock.patch.object(S, "qwen4_planned_slots", return_value=planned):
+                note, = S.check_parallel(settings, vram_gb=None, vendor="nvidia")
+                self.assertIn(f"it keeps {cap}", note.line())
+
+    def test_loop_still_limits_a_supported_gguf_build_to_one_request(self):
+        settings = S.LaunchSettings(family="qwen4-35b-a3b", model="UD-Q4_K_XL", loop="on", parallel=3)
+        with mock.patch.object(F, "loop_ready", return_value=True):
+            note, = S.check_parallel(settings, vram_gb=None, vendor="nvidia")
+        self.assertIn("--parallel 3 is not used while Loop is on", note.line())
+
+
 if __name__ == "__main__":
     unittest.main()
