@@ -32,7 +32,7 @@ WITH_CHOICE = KQ + ("GSQ-RCO-IQ3_S",)
 
 
 def engine(version):
-    return mock.patch.object(F, "installed_engine_version", lambda components=None: version)
+    return mock.patch.object(F, "_gsq_engine_version", lambda backend, components=None: version)
 
 
 class Rows(unittest.TestCase):
@@ -145,7 +145,7 @@ class EngineAfterTheEngineStep(unittest.TestCase):
 
     def test_an_empty_shape_folder_then_an_older_engine_from_the_feed_stops_setup(self):
         installed = {"v": None}
-        with mock.patch.object(F, "KQ_PUBLIC", True), mock.patch.object(F, "installed_engine_version", lambda components=None: installed["v"]):
+        with mock.patch.object(F, "KQ_PUBLIC", True), mock.patch.object(F, "_gsq_engine_version", lambda backend, components=None: installed["v"]):
             for backend in ("metal", "cuda", "hip", "sycl"):
                 installed["v"] = None                                                              # the list: nothing installed, offered
                 self.assertIsNone(F.gsq_hidden("GSQ-RCO-Q4_K_S", backend), backend)

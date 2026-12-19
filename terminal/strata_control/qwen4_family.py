@@ -19,7 +19,9 @@ import json
 import os
 import re
 import sys
+from functools import cache
 from pathlib import Path
+from typing import Callable
 
 from strata_control import qwen4_fit
 
@@ -301,9 +303,17 @@ def metal_ud_hidden(build, backend, ram_gb, components=None) -> bool:
         return False
 
 
-def gsq_hidden(build, backend=None, components=None, *, public: bool | None = None) -> str | None:
+def _gsq_engine_version(backend, components) -> str | None:
+    from strata_control import engine_component as ec, shape_engine
+    try:
+        return shape_engine.find(SHAPE, components, backend=backend).version
+    except (ec.EngineMissing, ec.EngineIntegrityError):
+        return None  # The install can fetch a compatible engine when there is none yet.
+
+
+def gsq_hidden(build, backend=None, components=None, *, public: bool | None = None, selected_version: Callable[[], str | None] | None = None) -> str | None:
     """Why a GSQ-RCO build (ISTA-DASLab's GGUFs, GSQ_BUILDS) is not offered here, one plain sentence, or None when it is (and for every other build: never hidden by this).  The engine holds the types of these files on
-    NVIDIA, AMD and Intel Arc only (GGUF_QUANTS[...]["backends"]; GSQ-RCO-Q2_K_XL: Intel Arc only); an installed engine older than ENGINE_FEATURE_MIN["gsq_rco"] has no kernels for their IQ2 downs.  An unknown backend counts as NVIDIA (no backend: cuda); no engine installed
+    NVIDIA, AMD and Intel Arc only (GGUF_QUANTS[...]["backends"]; GSQ-RCO-Q2_K_XL: Intel Arc only); a selected engine older than ENGINE_FEATURE_MIN["gsq_rco"] has no kernels for their IQ2 downs.  An unknown backend counts as NVIDIA (no backend: cuda); no engine installed
     is not judged (the install fetches the current one).  UD-Q4_K_M is not a GSQ-RCO build but is hidden here too from an app whose tables do not name it (APP_FEATURE_MIN["ud_q4_k_m"])."""
     if build == "UD-Q4_K_M" and app_too_old("ud_q4_k_m"):
         return f"UD-Q4_K_M needs Strata app {APP_FEATURE_MIN['ud_q4_k_m']} or newer"
@@ -324,7 +334,7 @@ def gsq_hidden(build, backend=None, components=None, *, public: bool | None = No
         return f"{GGUF_QUANTS[build]['title']} needs Strata app {APP_FEATURE_MIN['gsq_ukis']} or newer"
     if build == "GSQ-RCO-Q2_K_XL" and app_too_old("gsq_rco_q2kxl"):          # the 0.2.29 app does not know this build (its tables name three GSQ-RCO builds): Terminal only until app 0.2.30
         return f"GSQ-RCO-Q2_K_XL needs Strata app {APP_FEATURE_MIN['gsq_rco_q2kxl']} or newer"
-    return gsq_engine_too_old(build, be, components)
+    return gsq_engine_too_old(build, be, components, selected_version=selected_version)
 
 
 #: THE line when the installed engine is older than a gated build's minimum (gsq_engine_need): the list hides the build with it, and setup stops with it when the engine it has just installed is
@@ -342,14 +352,14 @@ def gsq_engine_need(build, backend=None) -> str | None:
     return ENGINE_FEATURE_MIN["gsq_rco"]
 
 
-def gsq_engine_too_old(build, backend=None, components=None) -> str | None:
+def gsq_engine_too_old(build, backend=None, components=None, *, selected_version: Callable[[], str | None] | None = None) -> str | None:
     """ENGINE_TOO_OLD when an engine IS installed and is older than gsq_engine_need, else None (no engine installed: not judged, the install brings the current one; an unreadable version: not judged).
     Setup asks it again right after its engine step (qwen4_gguf_engine_gate), so an install never finishes on an engine below the row's minimum."""
     need = gsq_engine_need(build, backend)
     if not need:
         return None
     try:
-        version = installed_engine_version(components)
+        version = selected_version() if selected_version is not None else _gsq_engine_version(str(backend or "cuda").lower(), components)
         from strata_control import engine_component as ec
         if version and ec._version_key(version) < ec._version_key(need):
             return ENGINE_TOO_OLD.format(need=need)
@@ -370,7 +380,11 @@ def kq_backends(build, components=None) -> tuple:
 
 def offered_builds(backend=None, components=None, ram_gb=None, *, env: dict | None = None) -> tuple:
     """The builds this backend's engine can run, in the order the lists show them: the .strata tiers whose program the package holds, then the UD GGUF builds (their program, `strata`, is in every package)."""
-    ggufs = tuple(g for g in GGUF_BUILDS if not gsq_hidden(g, backend, components))          # the GSQ-RCO builds: only where the engine's kernels take their types
+    @cache
+    def selected_version():
+        return _gsq_engine_version(str(backend or "cuda").lower(), components)
+
+    ggufs = tuple(g for g in GGUF_BUILDS if not gsq_hidden(g, backend, components, selected_version=selected_version))
     if str(backend or "").lower() == "metal" and not engine_has("metal_q5_q8", components):
         ggufs = tuple(g for g in ggufs if g not in METAL_NEW_ENGINE_QUANTS and not metal_ud_hidden(g, backend, ram_gb, components))          # the released Metal engine: Q8_K_XL gives NaN, Q5 / Q6 and a quant that streams stop (0.1.74.1 fixes both)
     tiers = tuple(b for b in BUILDS if package_has_program(program_for(b, backend, env=env, components=components), backend, components))
