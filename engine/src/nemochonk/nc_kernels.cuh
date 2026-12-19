@@ -375,4 +375,9 @@ void nc_wait_flag_ge(const volatile uint32_t* d_flag_dev, uint32_t want_val, cud
                      uint64_t timeout_ns = 5000000000ULL,
                      uint32_t* d_timed_out = nullptr);
 
+// sp-trunk: fused T == 1 kernels of the MoE routed branch (nc_trunk_fused.inc); bit-identical to the unfused chains
+void nc_route_down_fused(const float* streams, const float* read_param, const __nv_bfloat16* norm_w, const __nv_bfloat16* Wg, const __nv_bfloat16* Wd,
+                         float* router, __nv_bfloat16* latent, int NG, int ND, float eps, cudaStream_t stream);
+void nc_rmsnorm_up_fused(const __nv_bfloat16* in, const __nv_bfloat16* nw, const __nv_bfloat16* Wu, __nv_bfloat16* out, int N, float eps, cudaStream_t stream);
+
 }  // namespace strata::nemochonk

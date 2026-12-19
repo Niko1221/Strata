@@ -33,10 +33,12 @@ __global__ void __launch_bounds__(256) k_gemv_q8dm(const int8_t* __restrict__ q,
         #pragma unroll
         for (int c = 0; c < NC; ++c) {
             const int base = c * 512 + lane * 16;
-            qq[c] = __ldcs(reinterpret_cast<const uint4*>(qr + base));
+            qq[c] = ncx_ldcs_u4(reinterpret_cast<const uint4*>(qr + base));
             e[c] = sr[base >> 6];
         }
     }
+    ncpdl::trigger();
+    ncpdl::wait();  // PDL: the weight words above are requested before the previous kernel has finished; x below is its output
     for (int it = warp; it < MT * NCH; it += 8) {
         const int m = it / NCH, ch = it % NCH;
         if (m >= M) continue;
@@ -93,7 +95,7 @@ static void launch_dm_inst(const int8_t* q, const float* sc, const __nv_bfloat16
         cudaFuncSetAttribute(k_gemv_q8dm<KT, MT, ACT, OutT>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes);
         attr_set = true;
     }
-    k_gemv_q8dm<KT, MT, ACT, OutT><<<dim3((N + 7) / 8), 256, bytes, st>>>(q, sc, x, M, N, fwht ? 1 : 0, cs, y);
+    ncpdl::launch(k_gemv_q8dm<KT, MT, ACT, OutT>, dim3((N + 7) / 8), dim3(256), bytes, st, q, sc, x, M, N, fwht ? 1 : 0, cs, y);
 }
 template <int KT, bool ACT, typename OutT>
 static void launch_dm_k(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, bool fwht, float cs, OutT* y, cudaStream_t st) {

@@ -116,7 +116,7 @@ STRATA_GPU_HD int32_t dp4a_s32(int32_t a, int32_t b, int32_t c) noexcept {
 STRATA_GPU_HD int32_t dp4a_su32(int32_t a_s8x4, uint32_t b_u8x4, int32_t c) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && !defined(NEMOCHONK_SIM_GPU) && \
     (defined(__gfx1030__) || defined(__GFX10__) || defined(__GFX11__) || defined(__GFX12__))
-    return __builtin_amdgcn_sudot4(a_s8x4, static_cast<int32_t>(b_u8x4), c, false);
+    return __builtin_amdgcn_sudot4(true, a_s8x4, false, static_cast<int32_t>(b_u8x4), c, false);
 #elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 610) && !defined(__HIP_DEVICE_COMPILE__) && !defined(NEMOCHONK_SIM_GPU)
     const int32_t b_s8 = static_cast<int32_t>(b_u8x4 ^ 0x80808080u);
     const int32_t dot_biased = __dp4a(a_s8x4, b_s8, c);

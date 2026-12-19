@@ -528,9 +528,9 @@ int test_cmake_and_spark(const fs::path& root, const std::vector<std::string>& f
     for (const char* tok : {
              "SHAPE:-",
              "nemochonk",
-             "-DNEMOCHONK_CUDA=ON",
-             "-DNEMOCHONK_CUDA_ARCH=",
-             "-DNEMOCHONK_VENDORED_ZSTD=ON",
+             "-DCMAKE_CUDA_ARCHITECTURES=",
+             "121a",
+             "--target strata-nemochonk ncx",
              "strata-nemochonk",
              "collect_libs.py",
              "--version",

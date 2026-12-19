@@ -48,18 +48,23 @@ ver=$(sed -n 's/^[[:space:]]*project([^)]*VERSION[[:space:]]*\([0-9][0-9.]*\).*/
 
 if [ "${SHAPE:-}" = "nemochonk" ]; then
   # SHAPE=nemochonk: standalone NemoChonk-Nano-95B-A7B CUDA engine (`strata-nemochonk`) for DGX Spark (sm_121, Linux-aarch64)
+  # The tree's CMake (engine/src/nemochonk) takes CMAKE_CUDA_ARCHITECTURES; the GB10 needs 121a (the family-specific "a" target:
+  # block-scaled MMA, mxf8f6f4).  ARCHS=121 would build the plain sm_121 target.
   cd "$repo"
+  nc_archs=${ARCHS:-121a}
   "$cmake" -G Ninja -S engine/src/nemochonk -B "$build" -DCMAKE_BUILD_TYPE=Release \
-      -DNEMOCHONK_CUDA=ON "-DNEMOCHONK_CUDA_ARCH=$archs" -DNEMOCHONK_VENDORED_ZSTD=ON \
+      "-DCMAKE_CUDA_ARCHITECTURES=$nc_archs" \
       -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_SKIP_BUILD_RPATH=OFF '-DCMAKE_INSTALL_RPATH=$ORIGIN' \
       ${STRATA_CMAKE_EXTRA:-} $sym_cmake
-  "$cmake" --build "$build" --target strata-nemochonk -j "$jobs"
+  # strata-nemochonk: the --serve / HTTP engine; ncx: the .strata v3.1 pack runtime (loader, tiers, codec-aware experts)
+  "$cmake" --build "$build" --target strata-nemochonk ncx -j "$jobs"
 
   rm -rf "$out"
   mkdir -p "$out"
-  cp "$build/strata-nemochonk" "$out/"
+  cp "$build/strata-nemochonk" "$build/ncx" "$out/"
   "$py" tools/packaging/collect_libs.py --binary "$build/strata-nemochonk" --search /usr/local/cuda/lib64 --out "$out" --also 'libcublasLt.so*'
-  echo "{\"version\": \"$ver\", \"shape\": \"nemochonk\", \"binary\": \"strata-nemochonk\", \"source\": \"engine/spark/build_engine.sh\", \"platform\": \"linux-aarch64\", \"archs\": \"$archs\", \"cuda\": \"$cudafull\", \"vendored_zstd\": true}" > "$out/BUILD.json"
+  "$py" tools/packaging/collect_libs.py --binary "$build/ncx" --search /usr/local/cuda/lib64 --out "$out" --also 'libcublasLt.so*'
+  echo "{\"version\": \"$ver\", \"shape\": \"nemochonk\", \"binary\": \"strata-nemochonk\", \"binaries\": [\"strata-nemochonk\", \"ncx\"], \"source\": \"engine/spark/build_engine.sh\", \"platform\": \"linux-aarch64\", \"archs\": \"$nc_archs\", \"cuda\": \"$cudafull\"}" > "$out/BUILD.json"
   "$out/strata-nemochonk" --version
   echo "built: $out"
   exit 0
