@@ -235,6 +235,11 @@ inline ArchConfig arch_table(ArchClass c) {
             k.gdp_wy = false;  // sp-hip PP: the chunked WY prefill (hipBLAS strided sgemm) costs 2.9 ms/token on the R9700 (58%% of the prefill) vs 0.026 with the per-token recurrence kernel; equal or better on gfx1100 (0.128 vs 0.087)
             k.trunk_dp = true; k.expert_i8 = 2;
             k.grouped_prefill = true;  // sp-hip PP: f16 WMMA grouped experts for prefill chunks (ncx_expert_grouped_hip.inc): R9700 4K prefill 272 -> 343 tok/s. The int8 trunk GEMM (wmma_gemm, ncx_hip_gemm.cuh) is slower than dequant + hipBLAS on gfx12 (287 vs 343 with both) and stays off.  // v_dot4 (sudot4/sdot4) int8 experts with 16-bit activations: golden-checked per row before this entry says measured
+            // sp-rdna4 12-19: lossless DMTP-5 drafting pays on this bandwidth-bound card: a 2-row verify window costs 15.9 ms against 12.9 ms for one row (the trunk is read once), so one
+            // draft per cycle (BW-big policy: gate 0, dcut 1.01) at tau 1.58 gives spec2 plain 72.6 -> 101.5 tok/s (x1.40), outputs identical 4/4; the default gate / dcut gave x1.18.
+            k.spec_mtp = true;
+            k.spec_gate = 0.0;
+            k.dcut = 1.01f;
             k.measured = true;  // R9700 (theompc, Windows) 12-19: Compact decode 47.5 -> 75.5 tok/s; the prefill chunk does not matter (tmax 512 / 1024 / 2048 / 4096: 260 / 253 / 266 / 262 prefill, 75.5 / 75.4 / 74.4 / 73.5 decode)
             k.source = "R9700 gfx1201 (theompc, sp-hip 12-19): int8 dot4 experts + trunk, pinned RAM tier on Windows"; break;
         case ArchClass::RDNA3:
