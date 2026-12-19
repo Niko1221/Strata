@@ -108,6 +108,9 @@ struct Spec2 {
     } st;
 
     explicit Spec2(Engine& eng) : e(eng) {
+        cfg.mtp_gate = e.acfg.spec_gate;  // per-class policy (ncx_arch.hpp); the env overrides below win
+        cfg.rho0 = e.acfg.spec_rho0;
+        cfg.max_t = e.acfg.spec_max_t;
         if (const char* v = std::getenv("NCX_SPEC_MTPGATE")) cfg.mtp_gate = std::atof(v);
         if (const char* v = std::getenv("NCX_SPEC_MTPMARGIN")) cfg.mtp_margin = std::atof(v);
         if (const char* v = std::getenv("NCX_SPEC_PROBE")) cfg.mtp_probe_every = std::max(1, std::atoi(v));
