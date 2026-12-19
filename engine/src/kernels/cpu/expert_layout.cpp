@@ -617,7 +617,11 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
             return false;
         }
         NativeFmt f;
-        if (!native_fmt((int) gt, (int) dt, H, FF, f, err)) return false;
+        if (!native_fmt((int) gt, (int) dt, H, FF, f, err)) {
+            err += " (native_experts.txt layer " + std::to_string(l) +
+                   ", compiled geometry " + strata::core::kGeometryName + ")";
+            return false;
+        }
         if (f.bytes != blob) {
             err = "native_experts.txt: layer " + std::to_string(l) + " blob is " + std::to_string(blob) +
                   " B but its formats make " + std::to_string(f.bytes);

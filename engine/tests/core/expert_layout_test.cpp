@@ -14,6 +14,7 @@
 #include "gguf_fixture.hpp"
 
 #include "strata/core/expert_source.hpp"
+#include "strata/core/geometry.hpp"
 #include "strata/core/pinned.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
@@ -27,6 +28,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -146,6 +148,24 @@ void columns() {
     check(!load(d.path, 2, 512, err), "two names are refused");
     write_text(d.path / "native_experts.txt", manifest(4, "a extra", blob));
     check(!load(d.path, 2, 512, err), "a column after the shard column is refused");
+
+    // This Qwen4 Q6_K layer has whole blocks at 2048 x 512. Flash-Next uses an FF width of 640.
+    constexpr std::string_view geometry = strata::core::kGeometryName;
+    if constexpr (geometry == "q4_lite" || geometry == "flash_next") {
+        constexpr int64_t q6_blob_bytes = 2580480;
+        write_text(d.path / "native_experts.txt", "# strata native experts v3: (n_expert 256)\n0 14 14 0 " +
+                   std::to_string(q6_blob_bytes) + " 100 200 300 A.gguf\n");
+        const bool q6_loaded = load(d.path, 1, 256, err);
+        if constexpr (geometry == "q4_lite") {
+            check(q6_loaded && L.blob_bytes(0) == q6_blob_bytes,
+                  "Q6_K loaded with Q4 Lite geometry has the expected blob size" + (q6_loaded ? "" : ": " + err));
+        } else {
+            check(!q6_loaded && err.find("n_embd=2560, n_ff=640") != std::string::npos &&
+                      err.find("d_type=14, d_block=256") != std::string::npos &&
+                      err.find("layer 0, compiled geometry flash_next") != std::string::npos,
+                  "Q6_K loaded with Flash-Next geometry reports the active dimensions and block size");
+        }
+    }
 }
 
 // ---- 3. the arena from synthetic shards
