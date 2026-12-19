@@ -620,7 +620,9 @@ bool PleTable::locked() const { return impl_->locked; }
 bool PleTable::unlock() {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (!impl_->locked || impl_->data == nullptr) return false;
-    strata::platform::unlock_resident((void*) impl_->data, impl_->n_rows * (uint64_t) impl_->rb);
+    const uint64_t bytes = impl_->n_rows * (uint64_t) impl_->rb;
+    strata::platform::unlock_resident((void*) impl_->data, bytes);
+    strata::platform::trim_resident((void*) impl_->data, bytes);   // the callers want the RAM back, not only the lock (#8918)
     impl_->locked = false;
     return true;
 }
