@@ -999,7 +999,7 @@ struct Options {
     int top_k = 20;
     float top_p = 0.95f;
     float temperature = 1.0f;
-    std::string dump_logits;          // one line of logits per generated position
+    std::string dump_logits;          // binary logits for selected input positions
     int64_t logits_stride = 1;        // storage selection; all prompt tokens remain conditioned
     /// **THE RESIDUAL, SO THE HEAD CAN BE CHECKED WITHOUT THE LAYERS.**
     ///
@@ -1549,7 +1549,7 @@ void usage() {
                  "  --greedy             argmax (the default)\n"
                  "  --seed S             enable sampling with this Philox seed\n"
                  "  --top-k N --top-p F --temperature F\n"
-                 "  --dump-logits PATH   write one line of raw logits per position\n"
+                 "  --dump-logits PATH   write binary logits (int32 vocab, int32 rows, FP32 rows) to a seekable file\n"
                  "  --logits-stride N    store every Nth row plus final input (default 1); N>1 requires --max-new 1\n"
                  "  --dump-residual PATH write the final R (hc x n_embd, f32) for head bisection\n"
                  "  --dump-layers PATH   write R after EVERY layer, per position: the C1 bisection ladder\n"
@@ -12932,11 +12932,11 @@ int main(int argc, char** argv) {
 
     mem_mark("the expert cache and the graphs");
     std::fprintf(stderr, "strata generate: session is up (engine %s)\n", STRATA_VERSION);
-    auto run_head = [&](void* stream) -> bool {
+    auto run_head = [&](const strata::core::BlockBuffers& block, void* stream, std::string& error) -> bool {
         if (!native_head.loaded())
-            return strata::core::lm_head(wt, g, ss.block, d_logits, stream, err);
-        return strata::core::lm_head_mix(wt, g, ss.block, stream, err) &&
-               native_head.run(ss.block.mixed, d_logits, stream, err);
+            return strata::core::lm_head(wt, g, block, d_logits, stream, error);
+        return strata::core::lm_head_mix(wt, g, block, stream, error) &&
+               native_head.run(block.mixed, d_logits, stream, error);
     };
     float* d_emb = nullptr;
     if (cudaMalloc(&d_emb, (size_t) g.n_embd * 4) != cudaSuccess) {
@@ -12993,33 +12993,44 @@ int main(int argc, char** argv) {
                          (unsigned long long) sp.seed);
     }
 
-    std::FILE* dump = nullptr;
-    // The logits header is written WITH THE FIRST ROW, not at open: a native pack never reaches the
-    // per-token dump site, and a header promising rows that were never written is worse than no file.
-    int32_t hdr[2] = {0, 0};
-    bool hdr_written = false;
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> dump(nullptr, &std::fclose);
+    int32_t logits_rows_written = 0;
     const int64_t dump_positions = (int64_t) o.tokens.size() - 1 + o.max_new;
     if (!o.dump_logits.empty()) {
+        if (o.serve || o.prefill_head_alias) {
+            std::fprintf(stderr, "strata generate: --dump-logits requires one-shot generation with the output head resident\n");
+            return 2;
+        }
         if (dump_positions > INT32_MAX || n_vocab > INT32_MAX) {
             std::fprintf(stderr, "strata generate: logits dump dimensions exceed int32\n");
             return 2;
         }
-        dump = std::fopen(o.dump_logits.c_str(), "wb");
-        if (dump == nullptr) {
+        dump.reset(std::fopen(o.dump_logits.c_str(), "wb"));
+        if (!dump) {
             std::fprintf(stderr, "strata generate: cannot write %s\n", o.dump_logits.c_str());
             return 1;
         }
-        // **THE COUNT IS `n_prompt - 1 + max_new`, NOT `n_prompt + max_new`.**  The loop writes one row per
-        // position from 0, and it stops once `produced` holds `max_new` tokens - and `produced` only starts
-        // receiving at position `n_prompt - 1`.  So a 5-token prompt with `--max-new 6` writes 10 rows, and the
-        // header used to claim 11.  A header that describes a different file from the one written is the same
-        // class of defect as a self-check that verifies the wrong invariant: anything reading the count instead
-        // of the size gets a wrong answer that looks authoritative.  `tools/logits_identical.py` caught it by
-        // parsing the header and refusing the file.
-        const int32_t n_rows = (int32_t) strata::program::logits_selection::row_count(dump_positions, o.logits_stride);
-        hdr[0] = n_vocab; hdr[1] = n_rows;
     }
-
+    auto write_logits_row = [&](int64_t pos, std::string& error) -> bool {
+        if (!std::all_of(logits.begin(), logits.end(), [](float v) { return std::isfinite(v); })) {
+            error = "non-finite logits at position " + std::to_string(pos);
+            return false;
+        }
+        // A run with no rows must leave an empty file. Only publish the count after the last row.
+        if (logits_rows_written == 0) {
+            const int32_t header[2] = {(int32_t) n_vocab, 0};
+            if (std::fwrite(header, sizeof header, 1, dump.get()) != 1) {
+                error = "cannot write logits header";
+                return false;
+            }
+        }
+        if (std::fwrite(logits.data(), sizeof(float), logits.size(), dump.get()) != logits.size()) {
+            error = "cannot write logits at position " + std::to_string(pos);
+            return false;
+        }
+        ++logits_rows_written;
+        return true;
+    };
     // ---- THE C1 ORACLE: ONE RESIDUAL SNAPSHOT PER LAYER PER POSITION, so the engine can be bisected against
     // `llama-debug`'s `l_last-<il>` node instead of against a single end-to-end perplexity.  The buffer is
     // PINNED because `session_loop` enqueues a device-to-host copy into it after every layer and the transfer
@@ -13283,7 +13294,7 @@ int main(int argc, char** argv) {
                 return 1;
             }
             const Clock::time_point t1 = Clock::now();
-            if (!run_head(main_cs)) {
+            if (!run_head(ss.block, main_cs, err)) {
                 std::fprintf(stderr, "strata generate: gpu-only-full lm_head: %s\n", err.c_str());
                 return 1;
             }
@@ -31931,6 +31942,29 @@ int main(int argc, char** argv) {
             prefill.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool { df2_tap_dump(taps, rows, pos0, (int64_t) df2.tap_layers().size() * g.n_embd); return df2.context(taps, rows, pos0, e); };
         }
 #endif
+        if (dump) {
+            // Prefill owns the residuals and has synchronized the chunk before calling this hook.
+            // The one-row head uses the session's head scratch without writing to the residual view.
+            auto draft_prompt_chunk = std::move(prefill.on_chunk);
+            prefill.on_chunk = [&, draft_prompt_chunk = std::move(draft_prompt_chunk)](
+                    const float* rows, int64_t count, int64_t pos0, std::string& error) -> bool {
+                auto block = ss.block;
+                for (int64_t i = 0; i < count; ++i) {
+                    const int64_t pos = pos0 + i;
+                    if (!strata::program::logits_selection::selected(pos, dump_positions, o.logits_stride)) continue;
+                    block.R = const_cast<float*>(rows + (size_t) i * g.hc * g.n_embd);
+                    if (!run_head(block, main_cs, error)) return false;
+                    if (cudaMemcpyAsync(logits.data(), d_logits, logits.size() * sizeof(float),
+                                        cudaMemcpyDeviceToHost, (cudaStream_t) main_cs) != cudaSuccess ||
+                        cudaStreamSynchronize((cudaStream_t) main_cs) != cudaSuccess) {
+                        error = "reading the prompt logits back failed at position " + std::to_string(pos);
+                        return false;
+                    }
+                    if (!write_logits_row(pos, error)) return false;
+                }
+                return !draft_prompt_chunk || draft_prompt_chunk(rows, count, pos0, error);
+            };
+        }
         if (!kvg_started) {   // the elastic K/V: every cell this run can reach (no loan)
             kvg_started = true;
             kvg_start(xcache.slots());
@@ -32131,7 +32165,7 @@ int main(int argc, char** argv) {
         if (half_dump != nullptr) {
             std::fwrite(half_stage, sizeof(float), (size_t) g.n_layers * (size_t) half_stride, half_dump);
         }
-        if (!run_head(token_stream)) {
+        if (!run_head(ss.block, token_stream, err)) {
             std::fprintf(stderr, "strata generate: lm_head: %s\n", err.c_str());
             return 1;
         }
@@ -32166,16 +32200,8 @@ int main(int argc, char** argv) {
                          (long long) n_vocab, (long long) pos);
             return 1;
         }
-        // the header with the first row (see `hdr`): a run that dumps nothing leaves an empty file
-        if (emit_logits && !hdr_written && std::fwrite(hdr, sizeof hdr, 1, dump) != 1) {
-            std::fprintf(stderr, "strata generate: cannot write logits header\n");
-            std::fclose(dump);
-            return 1;
-        }
-        if (emit_logits) hdr_written = true;
-        if (emit_logits && std::fwrite(logits.data(), sizeof(float), (size_t) n_vocab, dump) != (size_t) n_vocab) {
-            std::fprintf(stderr, "strata generate: cannot write logits at position %lld\n", (long long) pos);
-            std::fclose(dump);
+        if (emit_logits && !write_logits_row(pos, err)) {
+            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
         {
@@ -33317,13 +33343,33 @@ int main(int argc, char** argv) {
                 while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
                 if (ubtree_mode > 0 && !first_window && !from_sfx) ++ub_lin_rounds;
             }
+            if (dump) {
+                // The selected path is in emitted-token order, which can differ from the verifier's tree row order.
+                const int64_t remaining = max_new - (int64_t) produced.size();
+                for (int i = 0; i <= a && i < remaining; ++i) {
+                    const int64_t pos = p + i;
+                    if (strata::program::logits_selection::selected(pos, dump_positions, o.logits_stride)) {
+                        const int row = round_is_tree ? tree_path[i] : i;
+                        if (!ver.copy_logits(row, logits.data())) {
+                            std::fprintf(stderr, "strata generate: reading the verify logits back failed at position %lld\n",
+                                         (long long) pos);
+                            return 1;
+                        }
+                        if (!write_logits_row(pos, err)) {
+                            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                            return 1;
+                        }
+                    }
+                    if (o.stop_eos && std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end())
+                        break;
+                }
+            }
             const bool initial_round = first_window;   // a single-row window: no proposal to learn from
             if (first_window) {
                 first_window = false;
                 ttft_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
                 // Diagnostics: the first window runs the prompt's last token over the state the prompt path left
-                // (keys, values, recurrent state), so its logits carry whatever that path did. A native pack never
-                // runs the per-token loop --dump-logits reads; this is where prompt paths can be compared by output.
+                // (keys, values, recurrent state), so its logits carry whatever that path did.
                 if (const char* fl = std::getenv("STRATA_DUMP_FIRST_LOGITS")) {
                     std::vector<float> row((size_t) ver.vocab());
                     std::FILE* f = ver.copy_logits(0, row.data()) ? std::fopen(fl, "wb") : nullptr;
@@ -33555,9 +33601,18 @@ int main(int argc, char** argv) {
                         (double) mtp.vram_bytes() / 1048576.0);
     }
 
-    if (dump != nullptr && std::fclose(dump) != 0) {
-        std::fprintf(stderr, "strata generate: cannot finish logits dump\n");
-        return 1;
+    if (dump) {
+        // EOS and a forced continuation can end the run before max_new.
+        const int64_t actual = n_prompt - 1 + (int64_t) produced.size();
+        const int64_t expected = strata::program::logits_selection::row_count(actual, o.logits_stride);
+        if (logits_rows_written == 0 || logits_rows_written != expected || std::ferror(dump.get()) ||
+            std::fseek(dump.get(), (long) sizeof(int32_t), SEEK_SET) != 0 ||
+            std::fwrite(&logits_rows_written, sizeof logits_rows_written, 1, dump.get()) != 1 ||
+            std::fclose(dump.release()) != 0) {
+            std::fprintf(stderr, "strata generate: cannot finish logits dump (%d rows written)\n", logits_rows_written);
+            return 1;
+        }
+        std::printf("%-24s %s\n", "logits dumped", o.dump_logits.c_str());
     }
     if (layer_dump != nullptr) {
         std::fclose(layer_dump);
@@ -33728,8 +33783,6 @@ int main(int argc, char** argv) {
                         pool_positions, gr.ms_host / perlap);
         }
     }
-
-    if (dump != nullptr) std::printf("%-24s %s\n", "logits dumped", o.dump_logits.c_str());
 
     strata::core::session_graphs_free(gr);
     strata::core::doorbell_free(db);
