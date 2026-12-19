@@ -24154,12 +24154,18 @@ int main(int argc, char** argv) {
                 // outcome, tier (the path taken), the RAM decision (need/floor/available, MiB, -1 =
                 // unknown), and the session's path.  Emitted BEFORE the outcome line (SAVED/RESTORED/
                 // SERR): the exchange reads until the outcome, and a line after it would land in the
-                // next exchange's queue.
+                // next exchange's queue.  Written to BOTH channels: stdout is the protocol line the
+                // serve layer parses into its counters; stderr is the engine's log (strata.log), where
+                // the line is greppable — the review's finding: parsed-but-unlogged, the "one grep"
+                // promise went unfulfilled on the serve side.
                 auto sessop = [&](const char* op, const char* result, const char* tier, int64_t need_mib,
                                   int64_t floor_mib, int64_t avail_mib) {
                     std::printf("SESSOP %s %s %s %lld %lld %lld %s\n", op, result, tier,
                                 (long long) need_mib, (long long) floor_mib, (long long) avail_mib, path.c_str());
                     std::fflush(stdout);
+                    std::fprintf(stderr, "strata serve: SESSOP %s %s %s %lld %lld %lld %s\n", op, result, tier,
+                                 (long long) need_mib, (long long) floor_mib, (long long) avail_mib, path.c_str());
+                    std::fflush(stderr);
                 };
                 strata::core::progress_at(save ? "saving a session" : "restoring a session");
                 // the background copy of the last turn checkpoint (STRATA_CKPT_ASYNC) lands before anything below copies, frees
