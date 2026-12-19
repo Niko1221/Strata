@@ -158,7 +158,7 @@ inline ArchConfig arch_table(ArchClass c) {
             k.cpu_off_pool_frac = 0.35;  // 3090 Compact: pool 40% of the experts, copy path 90.7 tok/s vs CPU experts 83.7-85.5
             k.w1_rows_per_warp = 2;
             k.w2_passes = 2;
-            k.default_tmax = 1024;  // 3090 Compact prefill 4096: tmax 128 272, 256 369, 512 480, 1024 593, 2048 680 tok/s (decode 90.5 / 90.2 / 89.8 / 89.5 / 88.8)
+            k.default_tmax = 2048;  // sp-moe 12-19 with the grouped pool prefill (3090, 4096-token prefill / decode): tmax 1024 1192 / 91.2, 2048 1348 / 90.7, 4096 1469 / 89.5. Before: 3090 Compact prefill 4096: tmax 128 272, 256 369, 512 480, 1024 593, 2048 680 tok/s (decode 90.5 / 90.2 / 89.8 / 89.5 / 88.8)
             break;
         case ArchClass::GB10:  // DGX Spark, measured by nc-spark on a Vast GB10 (12-18); decode shapes: see the sweep in phaseA-tests/notes-nc-spark.md
             k.measured = true;

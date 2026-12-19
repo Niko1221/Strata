@@ -293,6 +293,7 @@ struct Engine {
         return (int)r;
     }
     bool prof = false;
+    long w_pairs = 0, w_uniq = 0;  // sp-moe: pairs and distinct experts of decode windows (T = 2..8)
     double ht_sync = 0, ht_host = 0;
     long ht_n = 0;
     std::vector<cudaEvent_t> pev;
@@ -324,6 +325,7 @@ struct Engine {
         for (auto& a : pacc) tot += a.second;
         for (auto& a : pacc) std::fprintf(stderr, "[prof] %-14s %8.3f ms/token (%4.1f%%)\n", a.first.c_str(), a.second / ntok, 100.0 * a.second / tot);
         std::fprintf(stderr, "[prof] total GPU-timed %.3f ms/token\n", tot / ntok);
+        if (w_pairs) std::fprintf(stderr, "[prof] windows: %ld pairs, %ld distinct experts (%.1f%% shared)\n", w_pairs, w_uniq, 100.0 * (1.0 - (double)w_uniq / (double)w_pairs));
         if (ht_n) std::fprintf(stderr, "[prof] pool layer step: D2H + sync wait for the router %.1f us, host work after the sync %.1f us (%ld steps)\n", 1e6 * ht_sync / ht_n, 1e6 * ht_host / ht_n, ht_n);
     }
 
@@ -1169,6 +1171,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     for (int e : pp.touched) by_e[(size_t)e].clear();
     pp.touched.clear();
     for (int p = 0; p < P; ++p) { auto& v = by_e[(size_t)h_ids[p]]; if (v.empty()) pp.touched.push_back(h_ids[p]); v.push_back(p); }
+    if (T > 1 && T <= 8) { w_pairs += P; w_uniq += (long)pp.touched.size(); }
     std::vector<int> resident, missing, cpu_list;
     for (int e = 0; e < NEXP; ++e) {
         if (by_e[(size_t)e].empty()) continue;
