@@ -17393,10 +17393,15 @@ int main(int argc, char** argv) {
             // estimate must stay uncapped: it counts the retained buffers'
             // capacity and directories, and put() charges that same true size -
             // a capped figure would under-evict and overfill the budget.
+            // A park that cannot make room must still leave a snapshot on the tier: the conversation it would
+            // have to evict is often the one this request is serving (pinned), so no eviction is possible, and
+            // skipping costs the next turn a full re-prefill of the whole prompt (measured: 690k tokens, 149 s).
+            // Capture the image as usual and write it to the SSD tier instead of the RAM tier.
+            bool park_tier_only = false;
             if (!conversations.make_room(estimate, held)) {
-                std::fprintf(stderr, "strata serve: conversation cache: skip parking (snapshot %zu MiB exceeds available budget)\n",
-                             estimate >> 20);
-                return true;
+                park_tier_only = true;
+                std::fprintf(stderr, "strata serve: conversation cache: no RAM room for a %zu MiB snapshot; "
+                                     "writing it to the tier instead\n", estimate >> 20);
             }
             const auto t0 = Clock::now();
             try {
@@ -17459,7 +17464,7 @@ int main(int argc, char** argv) {
                         cannot_help_note = note;
                     }
                 }
-                if (!fits) {
+                if (!fits && !park_tier_only) {
                     std::fprintf(stderr, "strata serve: conversation cache: skip parking (physical RAM admission; need %zu MiB plus %lld MiB floor, %s; evicted %zu, %zu still parked%s%s)\n",
                                  additional >> 20, (long long) o.conversation_cache_min_free_mib, ram_note(mem).c_str(),
                                  evicted, conversations.size(),
@@ -17513,6 +17518,12 @@ int main(int argc, char** argv) {
                             std::move(stage_reuse[k]), &reused_bytes))
                         return false;
                     image.stage_images.push_back(std::move(part));
+                }
+                if (park_tier_only) {
+                    if (spill_put(image, "no RAM room for a parked copy")) return true;
+                    std::fprintf(stderr, "strata serve: conversation cache: skip parking (no RAM room and the tier "
+                                         "refused the write)\n");
+                    return true;
                 }
                 auto mem_after = strata::core::sample_host_memory();
                 // (the park pools' idle memory is the first RAM to go back here too: a park the check refuses with the pools held would pass without them)

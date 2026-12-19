@@ -27,6 +27,7 @@
 #include <thread>
 #include <utility>
 #include <cstdio>
+#include <ctime>
 #include <filesystem>
 #include <random>
 #include <string>
@@ -187,6 +188,34 @@ public:
         if (persist_fp) {
             const std::filesystem::path pdir = root / keep;
             std::error_code e3;
+            // The folder name is the model's fingerprint, which a differently built engine can compute differently for
+            // the very same model.  The conversations in a sibling folder are still usable, so take over the newest one
+            // instead of starting empty; every entry is validated as it is adopted, so an incompatible folder simply
+            // yields no adopted conversations.
+            if (!std::filesystem::is_symlink(pdir, e3) && !std::filesystem::is_directory(pdir, e3)) {
+                std::filesystem::path best;
+                std::filesystem::file_time_type best_t{};
+                std::error_code e5;
+                for (std::filesystem::directory_iterator it(root, e5), end; !e5 && it != end; it.increment(e5)) {
+                    const std::filesystem::path cand = it->path();
+                    const std::string nm = cand.filename().string();
+                    std::error_code e6;
+                    if (nm == keep || nm.find(".orphan-") != std::string::npos) continue;
+                    if (it->is_symlink(e6) || !it->is_directory(e6) || !spill_detail::is_persist_name(nm)) continue;
+                    const spill_detail::LockHandle h2 = spill_detail::try_lock(cand / ".lock");
+                    if (h2 == spill_detail::no_lock()) continue;
+                    spill_detail::unlock(h2);
+                    const auto t = std::filesystem::last_write_time(cand, e6);
+                    if (best.empty() || (!e6 && t > best_t)) { best = cand; best_t = t; }
+                }
+                if (!best.empty()) {
+                    std::error_code e7;
+                    std::filesystem::rename(best, pdir, e7);
+                    if (!e7)
+                        std::fprintf(stderr, "strata serve: conversation cache: took over %s as %s (same model, another build)\n",
+                                     best.filename().string().c_str(), keep.c_str());
+                }
+            }
             if (!std::filesystem::is_symlink(pdir, e3) && (std::filesystem::is_directory(pdir, e3) || std::filesystem::create_directory(pdir, e3))) {
                 const spill_detail::LockHandle h = spill_detail::try_lock(pdir / ".lock");
                 if (h != spill_detail::no_lock()) {
@@ -239,6 +268,10 @@ public:
     /// taken - no process holds them.  Returns how many went.  Everything else under `root` is left alone.
     /// With `persist`, the unheld `fp-<hex>` folders other than `keep` go too (another model's spilled conversations).
     static size_t clean_dead(const std::filesystem::path& root, bool persist = false, const std::string& keep = {}) {
+        // A folder that is not the one this run uses is quarantined (renamed), never deleted on sight: the data in it may
+        // be perfectly usable - the same model, a differently built engine - and a restart must not throw away hours of
+        // spilled conversations because a folder name did not match.  Quarantined folders are bounded by a quota and
+        // pruned oldest-first once they exceed it (STRATA_ORPHAN_CAP_MIB, default 64 GiB), so they cannot fill the disk.
         size_t n = 0;
         std::error_code ec;
         for (std::filesystem::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
@@ -246,13 +279,61 @@ public:
             std::error_code e2;
             if (it->is_symlink(e2) || !it->is_directory(e2) || !(spill_detail::is_namespace_name(p.filename().string()) ||
                 (persist && spill_detail::is_persist_name(p.filename().string()) && p.filename().string() != keep))) continue;
+            if (p.filename().string().find(".orphan-") != std::string::npos) continue;   // already quarantined
             const spill_detail::LockHandle h = spill_detail::try_lock(p / ".lock");
             if (h == spill_detail::no_lock()) continue;   // a live engine holds it (or it cannot be checked): kept
             spill_detail::unlock(h);
-            std::filesystem::remove_all(p, e2);
-            if (!e2) ++n;
+            char stamp[32] = {0};
+            const std::time_t now_t = std::time(nullptr);
+            std::tm tm_buf{};
+            if (gmtime_r(&now_t, &tm_buf) != nullptr) std::strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &tm_buf);
+            std::filesystem::path q = p;
+            q += std::string(".orphan-") + (stamp[0] ? stamp : "x");
+            std::error_code e3;
+            std::filesystem::rename(p, q, e3);
+            if (!e3) ++n;
         }
+        prune_orphans(root);
         return n;
+    }
+
+    /// Drops the oldest quarantined folders once they exceed the quota (STRATA_ORPHAN_CAP_MIB, default 64 GiB).
+    static void prune_orphans(const std::filesystem::path& root) {
+        uint64_t cap = (uint64_t) 64 << 30;
+        if (const char* env = std::getenv("STRATA_ORPHAN_CAP_MIB")) {
+            const long long v = std::atoll(env);
+            if (v >= 0) cap = (uint64_t) v << 20;
+        }
+        struct Item { std::filesystem::path path; uint64_t bytes; std::filesystem::file_time_type when; };
+        std::vector<Item> items;
+        std::error_code ec;
+        uint64_t total = 0;
+        for (std::filesystem::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+            const std::filesystem::path p = it->path();
+            std::error_code e2;
+            if (p.filename().string().find(".orphan-") == std::string::npos || it->is_symlink(e2) || !it->is_directory(e2))
+                continue;
+            uint64_t b = 0;
+            std::filesystem::file_time_type when{};
+            for (std::filesystem::directory_iterator jt(p, e2), jend; !e2 && jt != jend; jt.increment(e2)) {
+                std::error_code e3;
+                if (!jt->is_regular_file(e3)) continue;
+                b += (uint64_t) jt->file_size(e3);
+                const auto t = jt->last_write_time(e3);
+                if (e3) continue;
+                if (when == std::filesystem::file_time_type{} || t > when) when = t;
+            }
+            items.push_back({p, b, when});
+            total += b;
+        }
+        if (total <= cap) return;
+        std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.when < b.when; });
+        for (const Item& it : items) {
+            if (total <= cap) break;
+            std::error_code e4;
+            std::filesystem::remove_all(it.path, e4);
+            if (!e4) total = total >= it.bytes ? total - it.bytes : 0;
+        }
     }
 
 private:
