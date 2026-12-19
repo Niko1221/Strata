@@ -5441,7 +5441,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         } else if (!g.has_bf16_tc) {
             need = std::max(std::max(g.max_linear_elems, max_q) + (size_t)Tmax * g.max_linear_io, f32_io_need);
         } else if (max_q > 0) {
-            need = std::max(max_q, f32_io_need);
+            need = max_q;
         }
         if (need > 0) {
             if (!(g.d_fp8_deq = g.dev_alloc<__nv_bfloat16>(need, err))) return false;
