@@ -6159,12 +6159,25 @@ def rocm_prefixes(named: Path) -> list[Path]:
 def rocm_clang(root: Path) -> Path:
     """#6071: ROCm's HIP compiler.  ROCm 7 and TheRock's wheels have <root>/llvm/bin/clang++; rocm-core 10.1 (Arch
     Linux) has only <root>/lib/llvm/bin/clang++; Fedora's packages keep it in <root>/lib64/rocm/llvm/bin (#6376).
-    The first that exists; when none does, the old place (callers name it)."""
+    The first that exists; when none does, the old place (callers name it).  Windows names it clang++.exe (a system
+    ROCm 7 keeps it in <root>/bin), so both spellings are tried."""
     for d in (root / "llvm" / "bin", root / "lib" / "llvm" / "bin", root / "lib64" / "llvm" / "bin",
-              root / "lib64" / "rocm" / "llvm" / "bin"):
-        if (d / "clang++").exists():
-            return d / "clang++"
-    return root / "llvm" / "bin" / "clang++"
+              root / "lib64" / "rocm" / "llvm" / "bin", root / "bin"):
+        for name in ("clang++", "clang++.exe"):
+            if (d / name).exists():
+                return d / name
+    return root / "llvm" / "bin" / ("clang++.exe" if WIN else "clang++")
+
+
+def hip_host_compiler_defs(root: Path) -> list:
+    """On Windows ROCm's clang compiles the host code too, against MSVC's headers and linker (tools/hip/
+    build_windows.bat): CMake refuses to mix cl.exe with Clang for HIP.  Linux builds keep the default host
+    compiler, as before."""
+    if not WIN:
+        return []
+    clang = rocm_clang(root)
+    return [f"-DCMAKE_C_COMPILER={clang.parent / clang.name.replace('++', '')}",
+            f"-DCMAKE_CXX_COMPILER={clang}"]
 
 
 def rocm_root(archs):
@@ -6205,7 +6218,7 @@ def rocm_root(archs):
     have = json.loads(stamp.read_text(encoding="utf-8")) if stamp.exists() else {}
     wheel = None
     if have.get("index") == index and have.get("version") and not ROCM_VERSION_OVERRIDE \
-            and (Path(sys.executable).parent / "rocm-sdk").exists() and have["version"] == ROCM_FAMILY_PINS.get(rocm_family(index), ROCM_VERSION_DEFAULT):
+            and (Path(sys.executable).parent / ("rocm-sdk.exe" if WIN else "rocm-sdk")).exists() and have["version"] == ROCM_FAMILY_PINS.get(rocm_family(index), ROCM_VERSION_DEFAULT):
         wheel = have["version"]                         # the family's pin is installed: no lookup
     if wheel is None:
         wheel, note = rocm_wanted(index)
@@ -6218,7 +6231,7 @@ def rocm_root(archs):
             run(pip + ["--force-reinstall", "--no-deps", f"rocm=={wheel}"])
         run(pip + [f"rocm[libraries,devel]=={wheel}"])
         stamp.write_text(json.dumps({"version": wheel, "index": index}))
-    sdk = Path(sys.executable).parent / "rocm-sdk"
+    sdk = Path(sys.executable).parent / ("rocm-sdk.exe" if WIN else "rocm-sdk")
     root = Path(out([str(sdk), "path", "--root"]).strip())
     if not rocm_clang(root).exists():
         fail(f"ROCm was installed but its compiler is missing ({root})",
@@ -6295,7 +6308,16 @@ def build_engine_hip(gpu, llama, vision="none") -> Path:
         return eng
     if engine_ok:
         return build_vision_hip(eng, stamp, meta, llama, vsrc, archs, vision)
-    if not (shutil.which("c++") or shutil.which("g++")) or not shutil.which("git"):
+    vcvars = find_vcvars() if WIN else None
+    if WIN:
+        # No c++/g++ on Windows: ROCm's clang compiles the host code against MSVC's headers and linker, so the
+        # requirement is Visual Studio's vcvars environment (found by vswhere, or STRATA_VCVARS), not a compiler
+        # name on PATH - a plain PowerShell has neither cl nor clang++ on PATH though VS2022 is installed.
+        if not vcvars or not shutil.which("git"):
+            fail("Visual Studio 2022 C++ build tools and git are needed to compile the AMD engine on Windows",
+                 "install Visual Studio 2022 Build Tools, workload 'Desktop development with C++' (or set "
+                 "STRATA_VCVARS=<its vcvars64.bat>), then run setup again")
+    elif not (shutil.which("c++") or shutil.which("g++")) or not shutil.which("git"):
         fail("a C++ compiler and git are needed to compile the AMD engine",
              "Ubuntu/Debian: sudo apt install build-essential git   Fedora: sudo dnf install gcc-c++ git")
     root, dirs = rocm_root(archs)
@@ -6318,7 +6340,8 @@ def build_engine_hip(gpu, llama, vision="none") -> Path:
                  f"-DCMAKE_HIP_COMPILER={rocm_clang(root)}", f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root}",
                  "-DCMAKE_PREFIX_PATH=" + ";".join([str(root), *libs]),
                  f"-DCMAKE_HIP_FLAGS=-isystem {root}/include --rocm-path={root} --rocm-device-lib-path={bitcode}",
-                 *isa_floor_defs(floor, ROOT / "build-hip", meta)], None, "")
+                 *hip_host_compiler_defs(root),
+                 *isa_floor_defs(floor, ROOT / "build-hip", meta)], vcvars, "build-hip.bat" if WIN else "")
     if stale_binary(ROOT / "build-hip" / EXE):            # #2054: no stamp for a binary of another version
         fail(f"the engine build finished without a new engine ({EXE} is version "
              f"{binary_engine_version(ROOT / 'build-hip' / EXE)}, this source is {source_version()}): "
@@ -6391,7 +6414,9 @@ def build_vision_hip(eng: Path, stamp: Path, meta: dict, llama, vsrc, archs: lis
                     ["-DSTRATA_VISION_HIP=ON", "-DSTRATA_VISION_HIP_ARCHS=" + ";".join(archs),
                      "-DSTRATA_PORTABLE=OFF", f"-DCMAKE_HIP_COMPILER={rocm_clang(root)}",
                      f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root}", "-DCMAKE_PREFIX_PATH=" + ";".join([str(root), *libs]),
-                     f"-DCMAKE_HIP_FLAGS=-isystem {root}/include --rocm-path={root} --rocm-device-lib-path={bitcode}"], None, "")
+                     f"-DCMAKE_HIP_FLAGS=-isystem {root}/include --rocm-path={root} --rocm-device-lib-path={bitcode}",
+                     *hip_host_compiler_defs(root)],
+                    find_vcvars() if WIN else None, "build-vision-hip.bat" if WIN else "")
         shutil.copy2(ROOT / "build-vision-hip" / "bin" / HVEXE, eng / HVEXE)
     except SystemExit:
         raise
