@@ -6,6 +6,8 @@ const metric = (value: unknown, fallback = 0) => typeof value === 'number' && Nu
 /** The steps of a helper as the log shows them: only well-formed ones, at most 20, each short. A frame without steps keeps the ones the row had. */
 export const MAX_STEPS = 20;
 export const MAX_REPLIES = 50;
+export const MAX_TODOS = 12;
+const todoStatuses = new Set(['pending', 'in_progress', 'completed']);
 const short = (value: unknown, max: number) => typeof value === 'string' && value.trim() ? value.slice(0, max) : undefined;
 export function stepsOf(value: unknown): { steps?: NonNullable<SessionAgent['steps']> } {
   if (!Array.isArray(value)) return {};
@@ -28,6 +30,20 @@ export function repliesOf(value: unknown): { replies?: NonNullable<SessionAgent[
   return replies.length ? { replies } : {};
 }
 
+/** The to-dos of a helper: only well-formed ones, at most 12, each short and a known status. A frame without todos keeps the ones the row had. */
+export function todosOf(value: unknown): { todos?: NonNullable<SessionAgent['todos']> } {
+  if (!Array.isArray(value)) return {};
+  const todos = value.flatMap((item): NonNullable<SessionAgent['todos']> => {
+    if (!item || typeof item !== 'object') return [];
+    const o = item as Record<string, unknown>;
+    const content = short(o.content, 160);
+    if (!content) return [];
+    const status = typeof o.status === 'string' && todoStatuses.has(o.status) ? o.status as 'pending' | 'in_progress' | 'completed' : 'pending';
+    return [{ content, status }];
+  }).slice(-MAX_TODOS);
+  return todos.length ? { todos } : {};
+}
+
 /** Merge partial agent frames without replacing other agents or their readings. */
 export function updateAgent(agents: SessionAgent[], frame: unknown, now = Date.now()): SessionAgent[] {
   if (!frame || typeof frame !== 'object') return agents;
@@ -47,6 +63,10 @@ export function updateAgent(agents: SessionAgent[], frame: unknown, now = Date.n
     updatedAt: at,
     ...stepsOf(next.steps ?? previous?.steps),
     ...repliesOf(next.replies ?? previous?.replies),
+    ...todosOf(Array.isArray(next.todos) ? next.todos : previous?.todos),
+    runningTool: next.runningTool === true,
+    ...(typeof next.tps === 'number' && Number.isFinite(next.tps) && next.tps > 0 ? { tps: next.tps } : {}),
+    ...(typeof next.outputTokens === 'number' && Number.isFinite(next.outputTokens) && next.outputTokens >= 0 ? { outputTokens: next.outputTokens } : {}),
   };
   return previous ? agents.map(a => a.id === agent.id ? agent : a) : [...agents, agent];
 }

@@ -123,7 +123,8 @@ test('liquid.css defines Liquid Glass × Studio tokens, concentric radii, scroll
 
 test('Chat.tsx collapses Work log by default and keeps composer__hint-action on the no-model hint', () => {
   const chat = read('src/screens/Chat.tsx');
-  assert.match(chat, /<details\s+className="activity-history">/, 'activity-history renders as a collapsed <details>');
+  // The work log <details> now carries data-readable for the "Readable work log" toggle, so the tag no longer ends at ">"; the collapse is still guaranteed by the open= check below.
+  assert.match(chat, /<details\s+className="activity-history"/, 'activity-history renders as a <details>, collapsed by default');
   assert.doesNotMatch(
     chat,
     /<details\s+className="activity-history"[^>]*\bopen=/,

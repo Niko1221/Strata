@@ -10,13 +10,15 @@ import { downloadSessionLog } from '../lib/session-log';
 import { SubagentRow } from './SubagentRow';
 import { ChatModelPicker } from './ChatModelPicker';
 import { HeaderContextMeter } from './TelemetryPopover';
+import { ChatSearch } from './ChatSearch';
 import { allCodePreviews } from '../lib/code-preview';
 import { previewVersion } from '../lib/preview-merge';
 import { agentCounts } from '../lib/agents';
-import { dismissAgent, newSession, pushToast, useStore } from '../lib/store';
+import { dismissAgent, exportConversation, newSession, pushToast, setChatReplyWidth, useStore } from '../lib/store';
 import { chooseChatFolder, setChatFolder, useChatFolder } from '../lib/chat-folder';
 import { recordOf, updateHelperRecords, useHelperRecords } from '../lib/helper-records';
 import { plainFailureText } from '../lib/plain-errors';
+import { effectiveReplyWidth, nextReplyWidth, replyWidthLabel } from '../lib/reply-width';
 import type { Session, SessionAgent } from '../lib/types';
 import type { PreviewArtifact } from '../lib/artifacts';
 export function ChatToolbar({ session, items, selected, onSelect, onClose, onCloseTab, inline, expanded, onExpand, extraTabs = [], previewWidth }: {
@@ -37,6 +39,11 @@ export function ChatToolbar({ session, items, selected, onSelect, onClose, onClo
     const remote = useStore(s => s.remoteModel);
     const streaming = useStore(s => s.streaming);
     const defaultMode = useStore(s => s.chatDefaults.mode);
+    const helperProgress = useStore(s => s.helperProgress);
+    const helperSpeed = useStore(s => s.helperSpeed);
+    const helperHealth = useStore(s => s.helperHealth);
+    const replyWidthToggle = useStore(s => s.replyWidthToggle);
+    const globalReplyWidth = useStore(s => s.replyWidth);
     const chatMode = session?.preferences?.mode ?? defaultMode;
     const [agents, setAgents] = useState(false), [menu, setMenu] = useState(false), [settings, setSettings] = useState(false);
     const [openHelperId, setOpenHelperId] = useState<string | null>(null);
@@ -72,6 +79,7 @@ export function ChatToolbar({ session, items, selected, onSelect, onClose, onClo
         finally { setArchiving(false); }
     }
     const renderHelper = (a: SessionAgent) => <SubagentRow key={a.id} agent={a} now={now} sessionId={sessionId} record={recordOf(records, a.id)}
+      showProgress={helperProgress} showSpeed={helperSpeed} showHealth={helperHealth}
       onOpenWork={() => setOpenHelperId(a.id)}
       onRemove={sessionId ? () => dismissAgent(sessionId, a.id) : undefined}/>;
     const previews = !!selected && inline;
@@ -107,9 +115,14 @@ export function ChatToolbar({ session, items, selected, onSelect, onClose, onClo
       : visible.length
         ? `0 working / ${notWorking} not working · View overview`
         : 'View subagent overview';
+    const widthNow = effectiveReplyWidth(globalReplyWidth, session?.preferences?.replyWidth, replyWidthToggle);
+    const widthNext = nextReplyWidth(widthNow);
+    const widthTitle = tr("Reply width: {0}. Switch to {1}.", [tr(replyWidthLabel(widthNow)), tr(replyWidthLabel(widthNext))]);
     return <header className="chat-toolbar" style={previews && !expanded && previewWidth ? { gridTemplateColumns: `minmax(0,1fr) ${previewWidth}px` } : undefined} data-timeskip={selected?.startsWith('time-skip:') || undefined} data-preview={previews || undefined} data-expanded={expanded && previews || undefined}>
     <div className="chat-toolbar__conversation"><h1 title={title}>{title}</h1><ChatModelPicker />{tr(chatMode !== 'chat' && !session?.showcase && activeFolder ? <button type="button" className="chat-folder-pill" disabled={streaming} title={tr("Project folder: {0}. Change it.", [activeFolder.path])} aria-label={tr("Project folder: {0}. Change it.", [activeFolder.name])} onClick={() => void chooseChatFolder(sessionId ?? (() => newSession().id)).catch(e => pushToast('error', tr("The folder was not changed"), plainFailureText(e instanceof Error ? e.message : String(e)).message))}><Icon name="folder" size={13}/><span>{activeFolder.name}</span></button> : null)}{rows.length > 0 ? <span className="chat-agents-wrap"><button ref={agentsRef} className="chat-agents" title={tr(agentsTitle)} aria-label={tr(count ? `${count} working, ${notWorking} not working — show overview` : visible.length ? `0 working, ${notWorking} not working — show overview` : 'Subagents — show overview')} aria-haspopup="dialog" aria-expanded={agents} data-working={count > 0 || undefined} onClick={() => setAgents(v => !v)}><Icon name="experts" size={17}/>{tr(count > 0 ? <span className="agent-live-dot"/> : null)}<span className="chat-agents__label">{tr("Subagents")}</span>{visible.length > 0 && <span className="chat-agents__count" aria-label={tr('{0} working, {1} not working', [count, notWorking])}>{count}/{notWorking}</span>}<Icon name="chevron" className={agents ? 'is-open' : ''} size={13}/></button>{count > 0 && !agents && <div className="chat-agents__hover" role="tooltip"><strong>{tr('{0} working / {1} not working', [count, notWorking])}</strong><ul>{workingList.slice(0, 5).map(a => <li key={a.id}><span>{a.name}</span><small>{tr(a.description)}</small></li>)}</ul></div>}</span> : null}<span className="spacer"/>
       <HeaderContextMeter session={session}/>
+      {tr(sessionId && replyWidthToggle ? <button type="button" className="st-btn st-btn--icon chat-width-toggle" title={widthTitle} aria-label={widthTitle} onClick={() => setChatReplyWidth(sessionId, widthNext)}><Icon name="expand" size={17}/></button> : null)}
+      <ChatSearch session={session}/>
       <button ref={menuRef} className="st-btn st-btn--icon" title={tr("Chat options")} aria-label={tr("Chat options")} aria-haspopup="menu" aria-expanded={menu} onClick={() => setMenu(v => !v)}><Icon name="ellipsis"/></button>{tr(!selected && (items.length || extraTabs.length) ? <button type="button" className="st-btn st-btn--icon chat-preview-toggle" data-unseen={unseenPreview || undefined} title={tr("Open previews")} aria-label={tr("Open previews")} onClick={() => { for (const t of tabSigs) seenRef.current.seen.add(t.sig); setSeenRev(v => v + 1); onSelect(unseenTab?.id ?? extraTabs.at(-1)?.id ?? items.at(-1)?.id ?? items[0].id); }}><Icon name="panel" size={18}/>{unseenPreview ? <i className="chat-preview-toggle__dot" aria-hidden="true"/> : null}</button> : null)}</div>
     {tr(previews ? <div className="chat-toolbar__previews"><ArtifactTabs extraTabs={extraTabs} onCloseTab={onCloseTab} items={items} selected={selected} onSelect={onSelect}/><div className="preview-window-actions"><IconBtn name={expanded ? 'contract' : 'expand'} title={tr(expanded ? 'Exit full screen preview' : 'Full screen preview')} onClick={onExpand}/><IconBtn name="panel" title={tr("Collapse preview sidebar")} onClick={onClose}/></div></div> : null)}
     {agents && <Popover anchor={agentsRef.current} title={visible.length || archived.length ? "Subagents" : "No subagents recorded"}
@@ -129,12 +142,13 @@ export function ChatToolbar({ session, items, selected, onSelect, onClose, onClo
       </section>}
     </Popover>}
     {openHelper && <Dialog open title={tr('{0} · work', [openHelper.name])} wide className="subagent-work-dialog" onClose={() => setOpenHelperId(null)} actions={<Btn onClick={() => setOpenHelperId(null)}>{tr('Done')}</Btn>}>
-      <SubagentRow agent={openHelper} now={now} sessionId={sessionId} record={recordOf(records, openHelper.id)} panel/>
+      <SubagentRow agent={openHelper} now={now} sessionId={sessionId} record={recordOf(records, openHelper.id)} panel showProgress={helperProgress} showSpeed={helperSpeed} showHealth={helperHealth}/>
     </Dialog>}
     {tr(menu ? <FloatingMenu anchor={menuRef.current} title={tr("Chat options")} width={272} onClose={() => setMenu(false)}>
       <button role="menuitem" className="menu__item" disabled={!!remote} title={tr(remote ? "API models use their provider’s response settings." : undefined)} onClick={() => { setMenu(false); setSettings(true); }}><Icon name="sliders"/>{tr("Response settings")}</button>
       {tr(chatMode !== 'chat' && !session?.showcase ? <button role="menuitem" className="menu__item" disabled={streaming} title={activeFolder ? activeFolder.path : tr("Choose the folder this chat works in")} onClick={() => { setMenu(false); void chooseChatFolder(sessionId ?? (() => newSession().id)).catch(e => pushToast('error', tr("The folder was not changed"), plainFailureText(e instanceof Error ? e.message : String(e)).message)); }}><Icon name="folder"/><span>{activeFolder ? tr("Project folder: {0}. Change it.", [activeFolder.name]) : tr("Select a folder")}</span></button> : null)}
       {tr(chatMode !== 'chat' && sessionId && activeFolder ? <button role="menuitem" className="menu__item" disabled={streaming} onClick={() => { setMenu(false); void setChatFolder(sessionId, null).catch(e => pushToast('error', tr("The folder was not changed"), plainFailureText(e instanceof Error ? e.message : String(e)).message)); }}><Icon name="x"/><span>{tr("Use the default folder")}</span></button> : null)}
+      <button role="menuitem" className="menu__item" disabled={!session || !session.messages.length} title={tr("Download the active conversation as Markdown")} onClick={() => { exportConversation(); setMenu(false); }}><Icon name="download"/>{tr("Export conversation")}</button>
       <button role="menuitem" className="menu__item" disabled={!session} onClick={() => { if (session)
         downloadSessionLog(session); setMenu(false); }}><Icon name="download"/>{tr("Download session log")}</button>
     </FloatingMenu> : null)}
