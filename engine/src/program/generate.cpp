@@ -18101,7 +18101,8 @@ int main(int argc, char** argv) {
         }
         const bool grow_tier = all_experts_resident && kvg.slot_borrow;
         auto tier_rests = [&] { return grow_tier && std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; }); };
-        if (o.adapt_every > 0 && o.adapt_swaps > 0 && (!all_experts_resident || grow_tier) && live_gpu_slots > 0)
+        if (strata::core::adapt_cache_tracking_allowed(!host_res.empty(), o.adapt_every, o.adapt_swaps) &&
+            (!all_experts_resident || grow_tier) && live_gpu_slots > 0)
             drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
         PcieAuto pcie_auto;
         if (o.pcie_frac_auto && !all_experts_resident && (o.batch == 0 || kqp_spill_on) && o.peer_device < 0 && (n_stages == 1 || pcie_auto_split_ok())) {
@@ -32434,7 +32435,8 @@ int main(int argc, char** argv) {
                 if (!o.adapt_decay_given) o.adapt_decay = 0.92f;
             }
         }
-        if (o.adapt_every > 0 && o.adapt_swaps > 0) drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
+        if (strata::core::adapt_cache_tracking_allowed(!host_res.empty(), o.adapt_every, o.adapt_swaps))
+            drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
         const char* fetch_off = d_res == nullptr ? "no residency table" : xcache.slots() <= 0 ? "0-slot expert cache" : o.spec_split ? "--spec-split"
                               : multi_gpu ? "a layer split" : drive.d.peer != nullptr ? "a peer tier"
                               : drive.d.remote_count > 0 ? "helper GPUs" : nullptr;
