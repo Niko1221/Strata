@@ -1221,9 +1221,10 @@ struct NcEngine::Impl {
     }
 
     ~Impl() {
-        // Stop primary CPU pool before partner pool (cpu_pool may reference cpu_pool1 via async_partner_).
+        // Stop primary CPU pool before partner pool and shared NcRowSplit state.
         cpu_pool.reset();
         cpu_pool1.reset();
+        numa_rs.reset();
         if (h_emb_stage) cudaFreeHost(h_emb_stage);
         if (h_streams_bridge) cudaFreeHost(h_streams_bridge);
     }
@@ -3990,9 +3991,10 @@ struct NcEngine::Impl {
                 const bool sig = g.h_cpu_flag != nullptr && T <= 6;
                 plan.cpu_signal_seq = sig ? ++g.cpu_flag_seq : 0u;
                 if (cpu_pool1 && m.numa_rows && numa_rs) {   // STRATA_NC_NUMA_ROWS: both pools, half the rows each
+                    cpu_pool->wait_groups_async();
+                    cpu_pool1->wait_groups_async();
                     numa_groups0.assign(plan.cpu_groups.begin(), plan.cpu_groups.end());
                     numa_groups1.assign(plan.cpu_groups.begin(), plan.cpu_groups.end());
-                    cpu_pool1->wait_groups_async();
                     cpu_pool1->start_groups_async(numa_groups1.data(), (int)numa_groups1.size(), h_latf, h_cpu,
                                                   T, L, cfg.expert_hidden_dim, cfg.clamp_scale, nullptr, 0u, nullptr, nullptr, true);
                     cpu_pool->start_groups_async(numa_groups0.data(), (int)numa_groups0.size(), h_latf, h_cpu, T, L,
@@ -4000,6 +4002,8 @@ struct NcEngine::Impl {
                                                  sig ? g.h_cpu_flag : nullptr, plan.cpu_signal_seq,
                                                  cpu_pool1.get(), nullptr, true);
                 } else if (cpu_pool1 && m.numa_off != SIZE_MAX) {   // STRATA_NC_NUMA_SPLIT
+                    cpu_pool->wait_groups_async();
+                    cpu_pool1->wait_groups_async();
                     numa_groups0.clear(); numa_groups1.clear();
                     const uint8_t* cut = m.host_arena.get() + m.numa_off;
                     for (const auto& cg : plan.cpu_groups) (cg.w1_packed >= cut ? numa_groups1 : numa_groups0).push_back(cg);
@@ -4008,7 +4012,6 @@ struct NcEngine::Impl {
                     std::memset(numa_out1.data(), 0, n_out * sizeof(float));
                     CpuMxfp4Pool* partner = nullptr;
                     if (!numa_groups1.empty()) {
-                        cpu_pool1->wait_groups_async();
                         cpu_pool1->start_groups_async(numa_groups1.data(), (int)numa_groups1.size(), h_latf, numa_out1.data(),
                                                       T, L, cfg.expert_hidden_dim, cfg.clamp_scale);
                         partner = cpu_pool1.get();
