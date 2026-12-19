@@ -73,6 +73,8 @@ struct Spec2Cfg {
     double margin = 0.03;        // a draft must beat a plain step by this much
     double rho0 = 0.29;          // prior: one more window row costs this fraction of a plain step (measured: Compact on a 5090)
     int mtp_probe_every = 24;    // while MTP loses, try it again this often
+    double mtp_gate = 1.0;       // an MTP cycle is tried every cycle while its measured rate ratio vs plain is >= this (0 = always); NCX_SPEC_MTPGATE
+    double mtp_margin = 0.015;   // MTP draft must beat a plain step by this much; NCX_SPEC_MTPMARGIN
 };
 
 struct Spec2 {
@@ -94,7 +96,8 @@ struct Spec2 {
     double mtp_draft_ms = 1.5;
     // acceptance estimates: per source and bin = (accepted + prior*n0) / (drafted + n0)
     struct Bin { double acc = 0, dr = 0; };
-    Bin pb[3], lb[4], mb[6];
+    Bin pb[3], lb[4], mb[6], m1[5];  // m1: acceptance of the FIRST MTP draft by the drafter's own top-1 probability bin
+    int last_b1 = 0;
     double mtp_rate_ratio = 1.0;  // EMA of (MTP cycle tokens per ms) / (plain tokens per ms)
     int since_mtp = 0;
     struct Stats {
@@ -104,7 +107,12 @@ struct Spec2 {
         double t_draft = 0, t_verify = 0;
     } st;
 
-    explicit Spec2(Engine& eng) : e(eng) {}
+    explicit Spec2(Engine& eng) : e(eng) {
+        if (const char* v = std::getenv("NCX_SPEC_MTPGATE")) cfg.mtp_gate = std::atof(v);
+        if (const char* v = std::getenv("NCX_SPEC_MTPMARGIN")) cfg.mtp_margin = std::atof(v);
+        if (const char* v = std::getenv("NCX_SPEC_PROBE")) cfg.mtp_probe_every = std::max(1, std::atoi(v));
+        if (const char* v = std::getenv("NCX_SPEC_MARGIN")) cfg.margin = std::atof(v);
+    }
 
     static uint64_t pkey(const int* p) {
         uint64_t h = 0x9E3779B97F4A7C15ull;
@@ -157,6 +165,7 @@ struct Spec2 {
 
     static double bin_q(const Bin& b, double prior, double n0 = 6.0) { return (b.acc + prior * n0) / (b.dr + n0); }
     int pred_bin() const { return prun < 3 ? 0 : (prun < 10 ? 1 : 2); }
+    static double m1_prior(int b) { static const double pr[5] = {0.15, 0.32, 0.5, 0.7, 0.88}; return pr[b]; }
     static int look_bin(int L) { return L < 4 ? 0 : (L < 6 ? 1 : (L < 12 ? 2 : 3)); }
 
     // cost of a verify window of t rows (ms)
@@ -367,12 +376,13 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
         bin = c.bin;
     } else if (have_mtp && !calibrating && budget > 1) {
         ++S.since_mtp;
-        if (S.mtp_rate_ratio >= 1.0 || S.since_mtp >= S.cfg.mtp_probe_every) {
+        if (S.mtp_rate_ratio >= S.cfg.mtp_gate || S.since_mtp >= S.cfg.mtp_probe_every) {
             S.since_mtp = 0;
             std::vector<int> ch;
             float p1 = 0;
             const double t0 = now_s();
             mtp_chain(e, y_cur, budget, ch, p1);
+            S.last_b1 = p1 < 0.25f ? 0 : (p1 < 0.45f ? 1 : (p1 < 0.65f ? 2 : (p1 < 0.85f ? 3 : 4)));
             const double dt = 1e3 * (now_s() - t0);
             S.mtp_draft_ms = 0.8 * S.mtp_draft_ms + 0.2 * dt;
             mtp_cell_done = true;
@@ -380,12 +390,12 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
             double E = 1.0, run = 1.0, best = 0;
             int k_best = 0;
             for (int k = 1; k <= (int)ch.size() && k <= S.cfg.max_t - 1; ++k) {
-                run *= Spec2::bin_q(S.mb[std::min(k - 1, 5)], k == 1 ? 0.5 : 0.35);
+                run *= (k == 1) ? Spec2::bin_q(S.m1[S.last_b1], Spec2::m1_prior(S.last_b1)) : Spec2::bin_q(S.mb[std::min(k - 1, 5)], 0.35);
                 E += run;
                 const double r = E / S.cost(k + 1);
                 if (r > best) { best = r; k_best = k; }
             }
-            if (k_best > 0 && best > plain_rate * (1.0 + S.cfg.margin * 0.5)) { chain.assign(ch.begin(), ch.begin() + k_best); src = 2; }
+            if (k_best > 0 && best > plain_rate * (1.0 + S.cfg.mtp_margin)) { chain.assign(ch.begin(), ch.begin() + k_best); src = 2; }
         }
     }
     if (have_mtp && !mtp_cell_done) {  // keep the MTP cache in step even when no MTP draft is made this cycle (K/V only)
@@ -443,7 +453,7 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
         else {
             for (int k = 0; k < K; ++k) {
                 if (k > n_acc) break;
-                Spec2::Bin& b = S.mb[std::min(k, 5)];
+                Spec2::Bin& b = (k == 0) ? S.m1[S.last_b1] : S.mb[std::min(k, 5)];
                 b.acc = 0.98 * b.acc + (k < n_acc ? 1 : 0);
                 b.dr = 0.98 * b.dr + 1;
             }
