@@ -20,6 +20,8 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-08: NVIDIA RTX 4080 SUPER 16 GB (sm_89), Ryzen 7 7800X3D, 64 GB RAM, Windows 10](bench-results/2026-12-08-standard-rtx-4080-super-qwen4-gsq-rco-iq3xxs/README.md):
+  `strata bench run` standard results on release `0.2.29` (engine `0.1.77`), `Qwen4-35B-A3B` `GSQ-RCO-IQ3_XXS`, 1M context, `--kv q4_0`, DFlash2, `--vram-reserve-mib 768`, `--resident-experts`: decode 284 / 257 / 259 tok/s, prefill 5,114 / 5,613 tok/s; UD-Q4_K_XL on the same engine 157 / 162 / 157 (reported by `@DanoxUnlimited`).
 - [2026-12-06: AMD Radeon RX 7900 XTX 24 GB (gfx1100), Windows 11, 32 GB RAM](bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md):
   official Strata desktop `0.2.28` (`strata-q4-lite` `0.1.75.1`, `windows-x86_64-hip-rdna3`), `Qwen4-35B-A3B` `UD-Q4_K_XL` (reported in #8330 by `@icocoon`; `--ram-keep-gib 4` restores the full lend region on 32 GB RAM).
 - [2026-12-06: NVIDIA RTX 5070 12 GB, Ryzen 7 9700X, 126 GB RAM, Windows 11](bench-results/2026-12-06-community-rtx-5070-12gb-qwen4-ultra-loop/README.md):
