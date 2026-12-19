@@ -30,6 +30,7 @@
 #include "strata/kernels/i8_expert_rule.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
+#include "strata/kernels/q3_k_scale.hpp"
 #include "strata/kernels/pdl.hpp"
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
 #include "strata/kernels/hip_unsloth_wmma.hpp"
@@ -734,13 +735,7 @@ __device__ __forceinline__ float vec_dot_q2_K_q8_1(const void* __restrict__ vbq,
     return d8 * (dm.x * (float) sumi - dm.y * (float) sumu);
 }
 // Q3_K (ggml type 11, 110 B / 256 values): 8 calls of 32 values (iqs in 0..7 = two 16-value sub-blocks with 6-bit signed scales).
-__device__ __forceinline__ int q3_k_scale_at(const uint8_t* __restrict__ scales, int is) {
-    const int us = is < 4  ? ((scales[is] & 0xF) | (((scales[is + 8] >> 0) & 3) << 4)) :
-                   is < 8  ? ((scales[is] & 0xF) | (((scales[is + 4] >> 2) & 3) << 4)) :
-                   is < 12 ? ((scales[is - 8] >> 4) | (((scales[is] >> 4) & 3) << 4)) :
-                             ((scales[is - 8] >> 4) | (((scales[is - 4] >> 6) & 3) << 4));
-    return us - 32;
-}
+// q3_k_scale_at: strata/kernels/q3_k_scale.hpp (branch-free; the per-lane four-way select diverged on RDNA).
 __device__ __forceinline__ float vec_dot_q3_K_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                    const int& kbx, const int& iqs) {
     const block_q3_K* b = (const block_q3_K*) vbq + kbx;
