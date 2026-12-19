@@ -1063,6 +1063,15 @@ class StrataEngine:
         self.nemochonk_engine = nemochonk_kind.is_nemochonk_exe(exe)   # NemoChonk-Nano-95B-A7B (serve/nemochonk_kind.py): one request at a time, a memory tier, no logprobs, no logit bias, no penalties; min_p is taken
         self.stat = {}                   # the last request's STAT line (Ling / NemoChonk: lookahead hit rate, bytes per token, tok/s), see ling32_kind.parse_stat
         self.session_save_reclaim = '--session-save-reclaim' in args
+        # One window's session-operation counters (spec 2026-12-18 §5): cumulative for the engine's
+        # lifetime — a restart resets them, so they are monotone WITHIN a window.  saves/restores
+        # attempted/ok/refused count from the exchange's own vocabulary (the command, SAVED, RESTORED,
+        # SERR); the tier detail (restores_streaming/restores_whole_image) and aborts come from the
+        # engine's SESSOP line; bytes_written sums the SAVED lines (an append's delta included).
+        self.session_ops = {"saves_attempted": 0, "saves_ok": 0, "saves_refused": 0,
+                            "restores_attempted": 0, "restores_ok": 0, "restores_refused": 0,
+                            "restores_streaming": 0, "restores_whole_image": 0,
+                            "aborts": 0, "bytes_written": 0}
         paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack") or ((self.ling32_engine or self.nemochonk_engine) and k == "--model")}
         self.model_path = paths.get("--native") or paths.get("--model") or paths.get("--pack", "pack/full")
         self.log_path = log
@@ -3351,6 +3360,7 @@ class StrataEngine:
         silence = float(self.silence_s or 0)
         heard = time.monotonic()
         want = "SAVED" if action == "save" else "RESTORED"
+        self.session_ops[action + "s_attempted"] += 1
 
         def out_of_step(line: str) -> EngineDied:
             self.ended = True                               # not alive from now: the next request restarts it
@@ -3412,7 +3422,27 @@ class StrataEngine:
                 parts = line.rstrip("\r\n").split(" ", 3)
                 if len(parts) != 4 or parts[1] not in SessionRefused.STATUS or parts[2] not in ("0", "1"):
                     raise out_of_step(line)
+                self.session_ops[action + "s_refused"] += 1
                 raise SessionRefused(parts[1], parts[3].strip(), parts[2] == "1")
+            if head == "SESSOP":                           # one line per session operation (spec §5): the
+                try:                                       # decision + outcome detail, emitted BEFORE the
+                    parts = line.rstrip("\r\n").split(" ", 7)   # outcome line — a line after it would land in
+                    if (len(parts) != 8 or parts[1] not in ("save", "restore") or
+                            parts[2] not in ("saved", "restored", "refused", "aborted") or
+                            parts[3] not in ("file-streaming", "file-whole-image", "n-a")):
+                        raise ValueError
+                    for x in parts[4:7]:                   # the decision numbers: MiB integers, -1 = unknown
+                        if not (x[:1] == "-" and x[1:].isdigit()) and not x.isdigit():
+                            raise ValueError
+                    if parts[2] == "aborted":
+                        self.session_ops["aborts"] += 1
+                    elif parts[2] == "restored":
+                        self.session_ops["restores_streaming" if parts[3] == "file-streaming"
+                                            else "restores_whole_image"] += 1
+                except (ValueError, IndexError):
+                    raise out_of_step(line) from None
+                heard = time.monotonic()
+                continue
             if head == want:
                 try:
                     if len(f) not in (4, 5):
@@ -3430,6 +3460,11 @@ class StrataEngine:
                     out["appended"] = f[4] == "1"     # and `bytes` is then the appended DELTA, not the whole file
                 if want == "RESTORED" and len(f) == 5:   # STRATA_SESSION_STREAM: the 5th field reports the
                     out["stream"] = True                  # streaming path; the whole-image line stays 4 fields
+                if want == "SAVED":
+                    self.session_ops["saves_ok"] += 1
+                    self.session_ops["bytes_written"] += size
+                else:
+                    self.session_ops["restores_ok"] += 1
                 return out
             if head == "INFO" or head == "WARN":          # engine log lines may interleave; they are not answers
                 heard = time.monotonic()
