@@ -13,6 +13,8 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from unittest import mock
+
 from strata_control import models
 
 NEMOCHONK_MERGES = 532_391
@@ -54,7 +56,8 @@ class Import(unittest.TestCase):
 
     def test_unsloth_ud_q4_k_xl_plans_end_to_end(self):
         p = self.write("NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL.gguf", make_gguf(tokens=131_072, merges=NEMOCHONK_MERGES))
-        plan = models.plan_import(str(p))
+        with mock.patch.object(models, "nemochonk_gguf_runs_here", return_value=True):
+            plan = models.plan_import(str(p))
         self.assertEqual(plan["file_set_status"], "plausible", plan["issues"])
         self.assertEqual(plan["issues"], [])
         cand = plan["candidate_selection"]
@@ -69,17 +72,27 @@ class Import(unittest.TestCase):
 
     def test_the_merges_of_the_real_tekken_vocabulary_are_not_refused(self):
         p = self.write("NemoChonk-MXFP4_MOE.gguf", make_gguf(tokens=262_144, merges=NEMOCHONK_MERGES, expert_type=42))
-        plan = models.plan_import(str(p))
+        with mock.patch.object(models, "nemochonk_gguf_runs_here", return_value=True):
+            plan = models.plan_import(str(p))
         self.assertEqual(plan["issues"], [])
         self.assertEqual(plan["candidate_selection"]["model"], "MXFP4_MOE")
 
     def test_a_file_with_no_quant_word_is_a_plain_gguf(self):
         p = self.write("nemochonk-mine.gguf", make_gguf())
-        self.assertEqual(models.plan_import(str(p))["candidate_selection"]["model"], "GGUF")
+        with mock.patch.object(models, "nemochonk_gguf_runs_here", return_value=True):
+            self.assertEqual(models.plan_import(str(p))["candidate_selection"]["model"], "GGUF")
+
+    def test_community_gguf_is_not_claimed_ready_on_strata_only_ncx_engine(self):
+        p = self.write("NemoChonk-Nano-95B-A7B-IQ2_XXS.gguf", make_gguf(tokens=131_072, merges=NEMOCHONK_MERGES))
+        plan = models.plan_import(str(p))
+        self.assertIsNone(plan["candidate_selection"])
+        self.assertIn("nemochonk_gguf_requires_strata_pack", plan["issues"])
+        self.assertFalse(any("runs from the terminal in this release" in m for m in plan["messages"]))
 
     def test_a_folder_with_the_model_and_its_projector_companions(self):
         self.write("NemoChonk-Nano-95B-A7B-Preview-Q4_K_M.gguf", make_gguf())
-        plan = models.plan_import(str(self.dir))
+        with mock.patch.object(models, "nemochonk_gguf_runs_here", return_value=True):
+            plan = models.plan_import(str(self.dir))
         self.assertEqual(plan["candidate_selection"]["model"], "Q4_K_M")
         self.assertEqual(plan["issues"], [])
 

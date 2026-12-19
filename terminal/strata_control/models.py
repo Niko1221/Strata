@@ -687,6 +687,14 @@ def _already_set_up(shards: list[Path], candidate: dict | None) -> dict | None:
 
 #: the one sentence for a Hy4-Flash GGUF on a computer where the Hy4 GGUF engine does not exist (it is in the NVIDIA CUDA engines only)
 HY4_GGUF_NEEDS_NVIDIA = "Hy4-Flash GGUF needs an NVIDIA GPU in this release"
+#: the one sentence for a NemoChonk community GGUF when only the .strata-only ncx engine is shipped
+NEMOCHONK_GGUF_NEEDS_STRATA_PACK = "NemoChonk community GGUF cannot start on this .strata-only strata-nemochonk engine; use an official NemoChonk .strata pack (Ultra or Compact)"
+
+
+def nemochonk_gguf_runs_here() -> bool:
+    """Whether the installed strata-nemochonk engine supports community GGUF files. In v0.2.35 the shipped
+    strata-nemochonk binary is the .strata-only ncx engine, which rejects GGUF files with 'not a .strata file'."""
+    return False
 
 
 def hy4_gguf_runs_here() -> bool:
@@ -700,6 +708,7 @@ ISSUE_WORDS = {
     "multiple_model_groups": "the folder holds more than one model",
     "incomplete_or_invalid_shard_set": "some parts of the model are missing",
     "unrecognized_or_unsupported_model_variant": "this is not a model size Strata knows",
+    "nemochonk_gguf_requires_strata_pack": "NemoChonk community GGUF cannot start on the .strata-only strata-nemochonk engine",
     "unsupported_or_missing_architecture": "this model type is not supported by the Strata engine (add it as a Custom model API with llama-server instead)",
     "unsupported_or_incomplete_tokenizer_metadata": "the file has no usable tokenizer",
     "missing_or_unexpected_expert_quantization": "its quantization is not one Strata knows",
@@ -1155,12 +1164,17 @@ def plan_import(raw_path: str) -> dict:
         messages.extend(p["plain"] for p in projectors)
     candidate = q36_candidate or inkling_candidate or (_candidate_selection(shards) if not (metadata and metadata["architecture"] in ("qwen35moe", *INKLING_ARCHS)) else None)
     if metadata is not None and metadata["architecture"] == "nemochonk":
-        # Mistral 5 NemoChonk-Nano-95B-A7B as a community GGUF (Unsloth's UD-Q4_K_XL, AtomicChat's MXFP4_MOE ...): the engine strata-nemochonk reads it as it is, from the terminal.  The size name
-        # is the quant word of the file (strata_control/nemochonk_family.py community_size); the expert quantization is the maker's own, so no expert-type list is held against it.
-        candidate = {"family": "nemochonk", "model": nemochonk_family.community_size(shards[0]) or "GGUF", "basis": "nemochonk_gguf", "launch_only": True,
-                     "expected_expert_types": sorted(observed_experts)}
-        if not issues:
-            messages.append(f'NemoChonk GGUF runs from the terminal in this release: strata launch --family nemochonk --model-path "{shards[0]}"')
+        if not nemochonk_gguf_runs_here():
+            candidate = None
+            issues.append("nemochonk_gguf_requires_strata_pack")
+            messages.append(NEMOCHONK_GGUF_NEEDS_STRATA_PACK + ".")
+        else:
+            # Mistral 5 NemoChonk-Nano-95B-A7B as a community GGUF (Unsloth's UD-Q4_K_XL, AtomicChat's MXFP4_MOE ...): the engine strata-nemochonk reads it as it is, from the terminal.  The size name
+            # is the quant word of the file (strata_control/nemochonk_family.py community_size); the expert quantization is the maker's own, so no expert-type list is held against it.
+            candidate = {"family": "nemochonk", "model": nemochonk_family.community_size(shards[0]) or "GGUF", "basis": "nemochonk_gguf", "launch_only": True,
+                         "expected_expert_types": sorted(observed_experts)}
+            if not issues:
+                messages.append(f'NemoChonk GGUF runs from the terminal in this release: strata launch --family nemochonk --model-path "{shards[0]}"')
     if metadata is not None and metadata["architecture"] == "hy_v4_flash":
         candidate = None
         if observed_experts and observed_experts <= {"Q4_K", "Q6_K", "Q8_0", "BF16"} and "Q4_K" in observed_experts:

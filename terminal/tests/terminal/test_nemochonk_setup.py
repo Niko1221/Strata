@@ -196,6 +196,27 @@ class Install(unittest.TestCase):
                 self.assertNotIn("--mtp", cfg["args"])
                 self.assertEqual(F.DMTP5_CONFIG_KEY in cfg, want, mtp)
 
+    def test_model_argparse_accepts_nemochonk_community_sizes_including_gguf(self):
+        src = (ROOT / "setup.py").read_text(encoding="utf-8")
+        self.assertIn("for f in NEMOCHONK_FAMILIES.values() for m in sizes_of_family(f)", src)
+        fam = strata_setup.NEMOCHONK_FAMILIES[F.FAMILY]
+        sizes = strata_setup.sizes_of_family(fam)
+        for name in F.COMMUNITY_SIZES:
+            self.assertIn(name, sizes)
+
+    def test_community_gguf_missing_tokenizer_warns_instead_of_claiming_ok(self):
+        nv = {"index": 0, "name": "24 GB card", "vram_gb": 24.0, "arch": "86"}
+        with tempfile.TemporaryDirectory(prefix="strata-nemo-gguf-notok-") as td:
+            home_dir = Path(td)
+            gguf = home_dir / "NemoChonk-Nano-95B-A7B-IQ2_XXS.gguf"
+            gguf.write_bytes(b"GGUF\x03\x00\x00\x00")
+            a = ns(models_dir=str(home_dir / "models"), gguf_dir=str(gguf), model="GGUF", context=65536)
+            warnings = []
+            with mock.patch.object(strata_setup, "warn", side_effect=warnings.append):
+                rc = self.run_install(a, nv, 64.0, home_dir)
+            self.assertEqual(rc, 0)
+            self.assertTrue(any("tokenizer" in w.lower() or "tekken.json" in w.lower() for w in warnings), warnings)
+
 
 if __name__ == "__main__":
     unittest.main()
