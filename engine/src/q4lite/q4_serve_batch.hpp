@@ -14,6 +14,7 @@
 // One loop: new requests join between steps; each pass reads one prompt chunk (of the oldest admission, or of all the waiting ones together: one chunk of rows in all), then runs ONE decode step for every decoding slot (dense, hyper-connection,
 // router and expert work batched over the slots' tokens; the recurrences per slot).  Greedy rows take the device argmax; sampled rows / penalties use the logits on the host.
 // MTP (when loaded) runs for the single request only (the drafter holds one sequence); with the Loop on the engine has one slot and this loop is not used.
+// The slots' DONE lines report drafts 0 0 by construction, not because the drafter broke (#7946, #8080): a batched slot decodes one token per step, and the drafter is only asked in the single request above.
 #pragma once
 
 #include "q4_batch.hpp"
@@ -30,6 +31,8 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
     proto("INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d host_ranks=%d spec=%s images=%d image_solo=1 loop=0 batch_slots=%d%s",
           cfg.model_base.c_str(), cfg.layers, V, cfg.chunk, cfg.tier.c_str(), cfg.vram_ranks, cfg.host_ranks, cfg.mtp ? "mtp" : "off", cfg.vision && E.mm_enabled() ? 1 : 0, S, cfg.extra_info.c_str());
     proto("READY %d stop", max_ctx);
+    if (cfg.mtp)   // C1-15 (#7946, #8080, #8252): say it before a request reads it as "MTP is on and drafts nothing"
+        std::fprintf(stderr, "q4-lite: MTP: the drafter runs for the single request only (one sequence); a batched slot decodes one token per step, so its DONE / BDONE lines report drafts 0 0 by construction (#7946, #8080, #8252).\n");
 
     bool mm_dirty = false;   // the engine's M-RoPE table holds a picture request's positions (picture requests run alone, as the single request)
     enum class St { Idle, Prefill, Decode };
