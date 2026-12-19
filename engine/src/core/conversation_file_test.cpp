@@ -1265,14 +1265,56 @@ int main() {
         size_t read2 = 0;
         SessionStatus st2;
         std::string serr2;
-        check(!session_file_read_streaming(good.string(), id, small2,
-                [&](const ConversationKv& kv, uint64_t j) {
-                    got2.push_back(kv);
-                    return j == 0;   // accept layer 0, refuse layer 1
-                },
-                read2, serr2, lim, &st2),
-              "streaming: a refusing callback fails the read");
+            check(!session_file_read_streaming(good.string(), id, small2,
+                    [&](const ConversationKv& kv, uint64_t j) {
+                        got2.push_back(kv);
+                        return j == 0;   // accept layer 0, refuse layer 1
+                    },
+                    read2, serr2, lim, &st2),
+                  "streaming: a refusing callback fails the read");
         check(got2.size() == 2, "streaming: the abort stops at the refusing layer");
+
+        // corruption injections (spec §1: full validation before the pools are written): a flipped
+        // byte inside the K/V section fails the read at the trailer's payload hash — every layer
+        // before the check did arrive (the contract: the read failed, `small` must not be used) —
+        // and a truncated file fails the header's size check before any parse.
+        {
+            std::vector<char> bad = slurp(good);
+            bad[bad.size() - 16 - 200] ^= 0xFF;   // inside the last layer's payload
+            const fs::path flipped = dir / "flipped.bin";
+            spit(flipped, bad);
+            SavedConversation smallf;
+            std::vector<ConversationKv> gotf;
+            size_t readf = 0;
+            SessionStatus stf;
+            std::string serrf;
+            check(!session_file_read_streaming(flipped.string(), id, smallf,
+                    [&](const ConversationKv& kv, uint64_t j) {
+                        gotf.push_back(kv);
+                        return true;
+                    },
+                    readf, serrf, lim, &stf),
+                  "streaming: a flipped K/V byte fails the read");
+            check(serrf.find("checksum") != std::string::npos,
+                  "streaming: the refusal is the payload hash");
+            check(gotf.size() == 3, "streaming: the layers all arrived — the read still refuses (small unusable)");
+        }
+        {
+            const std::vector<char> bytes = slurp(good);
+            const fs::path cut = dir / "cut.bin";
+            spit(cut, std::vector<char>(bytes.begin(), bytes.begin() + (bytes.size() - 4096)));
+            SavedConversation smallt;
+            int layerst = 0;
+            size_t readt = 0;
+            SessionStatus stt;
+            std::string serrt;
+            check(!session_file_read_streaming(cut.string(), id, smallt,
+                    [&](const ConversationKv&, uint64_t) { ++layerst; return true; },
+                    readt, serrt, lim, &stt),
+                  "streaming: a truncated file fails the read");
+            check(layerst == 0 && stt.error == SessionError::invalid,
+                  "streaming: the truncation refuses before any layer");
+        }
 
         // small parts first: a refusal in the live record delivers no layer at all
         SessionReadLimits lim0 = lim;
