@@ -4575,7 +4575,7 @@ textarea.st-input {
   scroll-margin-top: 90px;
 }
 @media (max-width: 1279px) {
-  .app {
+  .app:where([data-layout='compact'], [data-layout='mobile']) {
   grid-template-columns: 64px minmax(0, 1fr);
 }
 .app[data-nav-open='true'] {

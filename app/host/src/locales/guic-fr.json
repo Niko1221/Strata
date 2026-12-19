@@ -121,5 +121,7 @@
   "guic120": "Rédigez une nouvelle compétence ou ajoutez un dossier contenant SKILL.md.",
   "guic121": "Cliquez sur un raccourci puis appuyez sur les touches souhaitées. Les modifications sont enregistrées sur cet appareil. Échap annule l’enregistrement.",
   "guic122": "Fichiers locaux",
-  "guic123": "Ce circuit graphique Intel intégré au processeur n’est pas encore pris en charge sous Windows. Le moteur Intel de Strata pour Windows fonctionne sur les Arc Pro B70 / B65."
+  "guic123": "Ce circuit graphique Intel intégré au processeur n’est pas encore pris en charge sous Windows. Le moteur Intel de Strata pour Windows fonctionne sur les Arc Pro B70 / B65.",
+  "dockSidebarNarrow": "Ancrer la barre latérale dans les fenêtres étroites",
+  "dockSidebarNarrowHint": "Maintient la liste des discussions à côté de la conversation lorsque l'espace le permet."
 }

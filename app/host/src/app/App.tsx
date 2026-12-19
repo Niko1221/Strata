@@ -80,8 +80,9 @@ function AppShell() {
         window.addEventListener('keydown', handleAppShortcut);
         return () => window.removeEventListener('keydown', handleAppShortcut);
     }, []);
-    const compact = useMedia('(max-width: 1279px)');
+    const dockSidebar = useStore(s => s.dockSidebar);
     const mobile = useMedia('(max-width: 767px)');
+    const compact = useMedia('(max-width: 1279px)') && (!dockSidebar || mobile);
     const navOpen = useStore(s => s.navOpen);
     const navRef = useRef<HTMLElement>(null);
     useSurfaceFocus(navOpen && compact, navRef);
@@ -98,8 +99,8 @@ function AppShell() {
     const settingsWanted = location.query.get('settings') === '1';
     const settingsCode = useLoadedModule(loadSettings, settingsWanted);
     const routeShown = useDeferredValue(location.route);
-    return (<div className="app" data-rail={compact ? !navOpen : rail} data-layout={mobile ? 'mobile' : compact ? 'compact' : 'desktop'} data-nav-open={navOpen || undefined} data-focus={focus && location.route === 'chat' || undefined}>
-      <Sidebar containerRef={navRef}/>
+    return (<div className="app" data-rail={compact ? !navOpen : rail} data-layout={mobile ? 'mobile' : compact ? 'compact' : 'desktop'} data-nav-open={(compact && navOpen) || undefined} data-focus={focus && location.route === 'chat' || undefined}>
+      <Sidebar containerRef={navRef} compact={compact}/>
       {tr(navOpen && compact ? <button className="nav-scrim" tabIndex={-1} aria-hidden="true" aria-label={tr("Close navigation")} onClick={() => setNavOpen(false)}/> : null)}
       <main className="main">
         <div className="mobile-bar">

@@ -121,5 +121,7 @@
   "guic120": "新しいスキルを作成するか、SKILL.md を含むフォルダーを追加してください。",
   "guic121": "ショートカットをクリックしてから、使いたいキーを押してください。変更はこのデバイスに保存されます。Escape で記録をキャンセルします。",
   "guic122": "ローカルファイル",
-  "guic123": "プロセッサ内蔵のこの Intel グラフィックスは、Windows ではまだ対応していません。Strata の Windows 向け Intel エンジンは Arc Pro B70 / B65 で動作します。"
+  "guic123": "プロセッサ内蔵のこの Intel グラフィックスは、Windows ではまだ対応していません。Strata の Windows 向け Intel エンジンは Arc Pro B70 / B65 で動作します。",
+  "dockSidebarNarrow": "狭いウィンドウでサイドバーをドッキング",
+  "dockSidebarNarrowHint": "スペースに余裕がある場合、チャット一覧を会話の横に表示したままにします。"
 }

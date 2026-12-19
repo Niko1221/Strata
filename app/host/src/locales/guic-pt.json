@@ -121,5 +121,7 @@
   "guic120": "Crie uma nova habilidade ou adicione uma pasta contendo SKILL.md.",
   "guic121": "Clique em um atalho e pressione as teclas desejadas. As alterações são salvas neste dispositivo. Escape cancela a gravação.",
   "guic122": "Arquivos locais",
-  "guic123": "Esta placa gráfica Intel integrada ao processador ainda não é compatível com o Windows. O motor Intel do Strata para Windows funciona em Arc Pro B70 / B65."
+  "guic123": "Esta placa gráfica Intel integrada ao processador ainda não é compatível com o Windows. O motor Intel do Strata para Windows funciona em Arc Pro B70 / B65.",
+  "dockSidebarNarrow": "Acoplar a barra lateral em janelas estreitas",
+  "dockSidebarNarrowHint": "Mantém a lista de chats ao lado da conversa quando o espaço permitir."
 }

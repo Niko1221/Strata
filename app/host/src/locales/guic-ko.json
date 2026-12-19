@@ -121,5 +121,7 @@
   "guic120": "새 스킬을 작성하거나 SKILL.md가 포함된 폴더를 추가하세요.",
   "guic121": "단축키를 클릭한 다음 원하는 키를 누르세요. 변경 사항은 이 기기에 저장됩니다. Escape를 누르면 기록이 취소됩니다.",
   "guic122": "로컬 파일",
-  "guic123": "프로세서에 내장된 이 Intel 그래픽은 아직 Windows에서 지원되지 않습니다. Strata의 Windows용 Intel 엔진은 Arc Pro B70 / B65에서 실행됩니다."
+  "guic123": "프로세서에 내장된 이 Intel 그래픽은 아직 Windows에서 지원되지 않습니다. Strata의 Windows용 Intel 엔진은 Arc Pro B70 / B65에서 실행됩니다.",
+  "dockSidebarNarrow": "좁은 창에서 사이드바 도킹",
+  "dockSidebarNarrowHint": "공간이 허용할 때 채팅 목록을 대화 옆에 계속 표시합니다."
 }
