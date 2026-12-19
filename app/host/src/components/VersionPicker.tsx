@@ -7,7 +7,9 @@ import { versionNote, isInklingPrimary, orderInklingSizes, orderHy4Sizes, orderQ
 import { nvfp4Version } from '../lib/native-names';
 import { fitOn, recommendedVersions, versionFit, versionGroups, type CacheChoice, type FitHardware, type PcPick } from '../lib/native-fit';
 
-/** The name a version goes by in the list: the quantization, with the maker only where the quantization alone would be ambiguous. */
+/** The name a version goes by in the list: the quantization, with the maker only where the quantization alone would be ambiguous.
+ *  Every word that is a word (a tier like Compact / Balanced / Ultra) goes through tr(), so a language that has a name for it shows that
+ *  name; a quantization code (UD-Q4_K_XL, SQ-128) has no translation and comes back as it is. */
 export function versionName(v: CatalogVersion): string {
   if (v.custom && v.displayName) return v.displayName;      // the person's own build: the name they chose
   switch (v.sourceFamily) {
@@ -17,7 +19,7 @@ export function versionName(v: CatalogVersion): string {
     case 'coder': return `Coder ${v.model}`;
     case 'ornith': return `Ornith ${v.model}`;
     case 'inkling-2-mini': return /^GSQ-RCO-/i.test(v.model) ? `GSQ-RCO ${v.model.replace(/^GSQ-RCO-/i, '')}` : v.model;
-    default: return v.model;
+    default: return tr(v.model);
   }
 }
 
