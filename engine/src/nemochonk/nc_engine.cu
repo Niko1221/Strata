@@ -1120,6 +1120,271 @@ struct NcEngine::Impl {
     static constexpr size_t kMaxCheckpoints = 4;
     std::vector<PrefixCheckpoint> checkpoints;
     NcPrefixKvTracker prefix_kv;
+
+    // ---- Host-RAM conversation cache (--conversation-cache-mib) ----
+    // The VRAM checkpoints above hold only GDP state: once another conversation overwrites the DSA K/V rows,
+    // they are invalidated and the next turn of the first conversation is prefilled again from token 0.
+    // Each RamConv keeps a host copy of the DSA K/V and indexer-K rows [0, tokens.size()) of one
+    // conversation plus its checkpoints (pos <= tokens.size()). A prompt that matches a RamConv checkpoint
+    // further than any VRAM checkpoint gets the rows copied back, and the checkpoint joins the VRAM ring.
+    // A growing conversation copies only its new rows. Off with MTP (its KV is not kept) and for prompts
+    // with images (their placeholder token ids do not identify the picture).
+    struct RamConv {
+        std::vector<int> tokens;
+        std::vector<std::vector<uint8_t>> k, v, idx;  // per DSA cache (dsa_idx)
+        std::vector<PrefixCheckpoint> cps;
+        uint64_t last_use = 0;
+        size_t bytes = 0;
+    };
+    static constexpr size_t kRamCpsPerConv = 8;
+    std::vector<RamConv> ram_convs;
+    uint64_t ram_clock = 0;
+    uint64_t ram_evictions = 0;
+
+    static size_t ram_cp_bytes(const PrefixCheckpoint& c) {
+        size_t b = (c.tokens.size() + c.mtp_tokens.size()) * sizeof(int) + c.saved_last_h.size() * 2;
+        for (const auto& s : c.gdp) b += s.q_conv.size() + s.k_conv.size() + s.v_conv.size() + s.ssm.size();
+        return b;
+    }
+    static void ram_recount(RamConv& c) {
+        size_t b = c.tokens.size() * sizeof(int);
+        for (const auto& x : c.k) b += x.size();
+        for (const auto& x : c.v) b += x.size();
+        for (const auto& x : c.idx) b += x.size();
+        for (const auto& cp : c.cps) b += ram_cp_bytes(cp);
+        c.bytes = b;
+    }
+    size_t ram_total_bytes() const {
+        size_t b = 0;
+        for (const auto& c : ram_convs) b += c.bytes;
+        return b;
+    }
+
+    // Copy rows [r0, r1) of every DSA cache between VRAM and `c` (to_host grows c's buffers to r1 rows).
+    bool ram_copy_rows(RamConv& c, int r0, int r1, bool to_host, size_t kv_row_b, size_t idx_row_b, std::string& err) {
+        if (r1 <= r0) return true;
+        const size_t n_dsa = dsa_caches.size();
+        if (to_host) {
+            c.k.resize(n_dsa); c.v.resize(n_dsa); c.idx.resize(n_dsa);
+            for (size_t d = 0; d < n_dsa; ++d) {
+                c.k[d].resize((size_t)r1 * kv_row_b);
+                c.v[d].resize((size_t)r1 * kv_row_b);
+                c.idx[d].resize((size_t)r1 * idx_row_b);
+            }
+        } else if (c.k.size() != n_dsa) {
+            err = "conversation cache: entry does not match the DSA layout";
+            return false;
+        }
+        const size_t ko = (size_t)r0 * kv_row_b, kn = (size_t)(r1 - r0) * kv_row_b;
+        const size_t io = (size_t)r0 * idx_row_b, in = (size_t)(r1 - r0) * idx_row_b;
+        for (const auto& bw : blocks) {
+            if (bw.spec.mixer != MixerKind::DSA_MQA) continue;
+            const int d = bw.spec.dsa_idx;
+            auto& g = gpus[(size_t)bw.gpu_slot];
+            auto& dc = dsa_caches[(size_t)d];
+            if (cudaSetDevice(g.dev_id) != cudaSuccess) { err = "conversation cache: cudaSetDevice failed"; return false; }
+            uint8_t* dk = static_cast<uint8_t*>(dc.k_cache) + ko;
+            uint8_t* dv = static_cast<uint8_t*>(dc.v_cache) + ko;
+            uint8_t* di = reinterpret_cast<uint8_t*>(dc.idx_k_cache) + io;
+            uint8_t* hk = c.k[(size_t)d].data() + ko;
+            uint8_t* hv = c.v[(size_t)d].data() + ko;
+            uint8_t* hi = c.idx[(size_t)d].data() + io;
+            cudaError_t e = to_host
+                ? cudaMemcpyAsync(hk, dk, kn, cudaMemcpyDeviceToHost, g.stream)
+                : cudaMemcpyAsync(dk, hk, kn, cudaMemcpyHostToDevice, g.stream);
+            if (e == cudaSuccess) e = to_host
+                ? cudaMemcpyAsync(hv, dv, kn, cudaMemcpyDeviceToHost, g.stream)
+                : cudaMemcpyAsync(dv, hv, kn, cudaMemcpyHostToDevice, g.stream);
+            if (e == cudaSuccess) e = to_host
+                ? cudaMemcpyAsync(hi, di, in, cudaMemcpyDeviceToHost, g.stream)
+                : cudaMemcpyAsync(di, hi, in, cudaMemcpyHostToDevice, g.stream);
+            if (e != cudaSuccess) { err = std::string("conversation cache copy: ") + cudaGetErrorString(e); return false; }
+        }
+        for (auto& g : gpus) {
+            cudaSetDevice(g.dev_id);
+            const cudaError_t e = cudaStreamSynchronize(g.stream);
+            if (e != cudaSuccess) { err = std::string("conversation cache sync: ") + cudaGetErrorString(e); return false; }
+        }
+        return true;
+    }
+
+    // Called with every new VRAM checkpoint `cp` (the DSA rows [0, cp.pos) are resident and match cp.tokens).
+    void ram_save(const PrefixCheckpoint& cp, const NcConfig& cfg, const NcEngineOpts& opts) {
+        if (opts.conv_cache_mib <= 0 || mtp.loaded || cp.pos <= 0 || cp.pos < opts.conv_cache_min_tokens || (int)cp.tokens.size() != cp.pos) return;
+        for (int t : cp.tokens) if (t < 0) return;
+        const size_t budget = (size_t)opts.conv_cache_mib * 1048576u;
+        const size_t kv_row_b = nc_kv_row_bytes(cfg.head_dim, opts.kv_type);
+        const size_t idx_row_b = (size_t)cfg.dsa_head_dim * sizeof(__nv_bfloat16);
+        const int P = cp.pos;
+        const auto t0 = std::chrono::steady_clock::now();
+
+        int bi = -1, blcp = 0;
+        for (size_t i = 0; i < ram_convs.size(); ++i) {
+            const auto& t = ram_convs[i].tokens;
+            const int n = std::min((int)t.size(), P);
+            int l = 0;
+            while (l < n && t[(size_t)l] == cp.tokens[(size_t)l]) ++l;
+            if (l > blcp) { blcp = l; bi = (int)i; }
+        }
+        std::string err;
+        int copied = 0;
+        size_t ci = 0;
+        if (bi >= 0 && blcp == (int)ram_convs[(size_t)bi].tokens.size()) {
+            // The same conversation, grown: copy only the new rows.
+            ci = (size_t)bi;
+            RamConv& c = ram_convs[ci];
+            if (P > blcp) {
+                if (!ram_copy_rows(c, blcp, P, true, kv_row_b, idx_row_b, err)) {
+                    std::fprintf(stderr, "[nc] conversation cache: save failed (%s), entry dropped\n", err.c_str());
+                    ram_convs.erase(ram_convs.begin() + bi);
+                    return;
+                }
+                copied = P - blcp;
+                c.tokens = cp.tokens;
+            }
+        } else if (bi >= 0 && blcp >= 256 &&
+                   (int)ram_convs[(size_t)bi].tokens.size() - blcp <= 32768 &&
+                   2 * ((int)ram_convs[(size_t)bi].tokens.size() - blcp) <= blcp) {
+            // The next turn of the same conversation: the client sent the last answer back in a different form
+            // (without its reasoning, say), so only a short generated tail differs. Cut the tail and grow in place
+            // instead of keeping a second copy of the whole conversation.
+            ci = (size_t)bi;
+            RamConv& c = ram_convs[ci];
+            for (auto& x : c.k) x.resize((size_t)blcp * kv_row_b);
+            for (auto& x : c.v) x.resize((size_t)blcp * kv_row_b);
+            for (auto& x : c.idx) x.resize((size_t)blcp * idx_row_b);
+            c.tokens.resize((size_t)blcp);
+            c.cps.erase(std::remove_if(c.cps.begin(), c.cps.end(), [&](const PrefixCheckpoint& x) { return x.pos > blcp; }),
+                        c.cps.end());
+            if (!ram_copy_rows(c, blcp, P, true, kv_row_b, idx_row_b, err)) {
+                std::fprintf(stderr, "[nc] conversation cache: save failed (%s), entry dropped\n", err.c_str());
+                ram_convs.erase(ram_convs.begin() + bi);
+                return;
+            }
+            copied = P - blcp;
+            c.tokens = cp.tokens;
+        } else {
+            // A new conversation, or a branch of a cached one that keeps its own long tail (a sub-agent sharing
+            // the system prompt, an edited earlier turn): the common rows are copied host-side, the rest from VRAM.
+            RamConv nc;
+            int r0 = 0;
+            if (bi >= 0 && blcp >= 256) {
+                const RamConv& src = ram_convs[(size_t)bi];
+                const size_t n_dsa = src.k.size();
+                nc.k.resize(n_dsa); nc.v.resize(n_dsa); nc.idx.resize(n_dsa);
+                for (size_t d = 0; d < n_dsa; ++d) {
+                    nc.k[d].assign(src.k[d].begin(), src.k[d].begin() + (size_t)blcp * kv_row_b);
+                    nc.v[d].assign(src.v[d].begin(), src.v[d].begin() + (size_t)blcp * kv_row_b);
+                    nc.idx[d].assign(src.idx[d].begin(), src.idx[d].begin() + (size_t)blcp * idx_row_b);
+                }
+                for (const auto& sc : src.cps) if (sc.pos <= blcp) nc.cps.push_back(sc);
+                r0 = blcp;
+            }
+            nc.tokens = cp.tokens;
+            if (!ram_copy_rows(nc, r0, P, true, kv_row_b, idx_row_b, err)) {
+                std::fprintf(stderr, "[nc] conversation cache: save failed (%s)\n", err.c_str());
+                return;
+            }
+            copied = P - r0;
+            ram_convs.push_back(std::move(nc));
+            ci = ram_convs.size() - 1;
+        }
+
+        RamConv& c = ram_convs[ci];
+        bool replaced = false;
+        for (auto& x : c.cps) {
+            if (x.pos == P) { x = cp; replaced = true; break; }
+        }
+        if (!replaced) {
+            if (c.cps.size() >= kRamCpsPerConv) c.cps.erase(c.cps.begin());
+            c.cps.push_back(cp);
+        }
+        c.last_use = ++ram_clock;
+        ram_recount(c);
+        const uint64_t keep = c.last_use;
+
+        // Least recently used conversations go first; the one just saved only if it alone is over budget.
+        size_t total = ram_total_bytes();
+        int evicted = 0;
+        while (total > budget && !ram_convs.empty()) {
+            size_t lru = ram_convs.size();
+            for (size_t i = 0; i < ram_convs.size(); ++i) {
+                if (ram_convs[i].last_use == keep) continue;
+                if (lru == ram_convs.size() || ram_convs[i].last_use < ram_convs[lru].last_use) lru = i;
+            }
+            if (lru == ram_convs.size()) {
+                for (size_t i = 0; i < ram_convs.size(); ++i) if (ram_convs[i].last_use == keep) lru = i;
+            }
+            total -= ram_convs[lru].bytes;
+            ram_convs.erase(ram_convs.begin() + (std::ptrdiff_t)lru);
+            ++evicted;
+        }
+        ram_evictions += (uint64_t)evicted;
+        if (copied > 0 || evicted > 0) {
+            // The server's Monitor card parses "conversation cache: parked N tokens ... parked=P bytes=B evictions=E".
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            std::fprintf(stderr, "[nc] conversation cache: parked %d tokens (%d new rows, %.1f ms) parked=%zu bytes=%zu evictions=%llu\n",
+                         P, copied, ms, ram_convs.size(), total, (unsigned long long)ram_evictions);
+        }
+    }
+
+    // Before the VRAM checkpoint search: when a RAM checkpoint matches `ids` further than every VRAM checkpoint,
+    // copy its rows back (only those VRAM does not already hold) and add the checkpoint to the VRAM ring.
+    void ram_restore(const int* ids, int max_match, const NcConfig& cfg, const NcEngineOpts& opts, NcStats& stats) {
+        if (opts.conv_cache_mib <= 0 || mtp.loaded || ram_convs.empty()) return;
+        const int vi = prefix_kv.find_best_checkpoint_idx(ids, max_match, false, checkpoints);
+        int best = vi >= 0 ? checkpoints[(size_t)vi].pos : 0;
+        int ci = -1, cpi = -1;
+        for (size_t i = 0; i < ram_convs.size(); ++i) {
+            const auto& t = ram_convs[i].tokens;
+            const int n = std::min((int)t.size(), max_match);
+            int l = 0;
+            while (l < n && t[(size_t)l] == ids[l]) ++l;
+            if (l <= best) continue;
+            const auto& cps = ram_convs[i].cps;
+            for (size_t j = 0; j < cps.size(); ++j) {
+                if (cps[j].pos > best && cps[j].pos <= l) { best = cps[j].pos; ci = (int)i; cpi = (int)j; }
+            }
+        }
+        if (ci < 0) return;
+        RamConv& c = ram_convs[(size_t)ci];
+        const PrefixCheckpoint& cp = c.cps[(size_t)cpi];
+        const int P = cp.pos;
+        const auto t0 = std::chrono::steady_clock::now();
+        int r0 = 0;
+        {
+            const int n = std::min((int)prefix_kv.kv_tokens.size(), P);
+            while (r0 < n && prefix_kv.kv_tokens[(size_t)r0] == c.tokens[(size_t)r0]) ++r0;
+        }
+        std::string err;
+        if (!ensure_kv_mapped(P, cfg, opts, stats, err)) {
+            std::fprintf(stderr, "[nc] conversation cache: restore skipped (%s)\n", err.c_str());
+            return;
+        }
+        const size_t kv_row_b = nc_kv_row_bytes(cfg.head_dim, opts.kv_type);
+        const size_t idx_row_b = (size_t)cfg.dsa_head_dim * sizeof(__nv_bfloat16);
+        if (r0 < P) {
+            if (!ram_copy_rows(c, r0, P, false, kv_row_b, idx_row_b, err)) {
+                std::fprintf(stderr, "[nc] conversation cache: restore failed (%s)\n", err.c_str());
+                prefix_kv.on_trunk_write(r0, nullptr, P - r0, checkpoints);  // rows [r0, P) are now unknown
+                return;
+            }
+            prefix_kv.on_trunk_write(r0, c.tokens.data() + r0, P - r0, checkpoints);
+        }
+        PrefixCheckpoint copy = cp;
+        bool replaced = false;
+        for (auto& x : checkpoints) {
+            if (x.pos == P && x.tokens == copy.tokens) { x = std::move(copy); replaced = true; break; }
+        }
+        if (!replaced) {
+            if (checkpoints.size() >= kMaxCheckpoints) checkpoints.erase(checkpoints.begin());
+            checkpoints.push_back(std::move(copy));
+        }
+        c.last_use = ++ram_clock;
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "[nc] conversation cache: restored %d tokens (%d rows copied back, %.1f ms) parked=%zu bytes=%zu evictions=%llu\n",
+                     P, P - r0, ms, ram_convs.size(), ram_total_bytes(), (unsigned long long)ram_evictions);
+    }
     std::unique_ptr<strata::spec::SuffixDrafter> suffix_drafter;
     size_t suffix_synced_len = 0;
     double mtp_accept_ema = 0.70;
@@ -6073,6 +6338,8 @@ bool NcEngine::save_prefix_checkpoint() {
         NC_CUDA_CHECK(cudaStreamSynchronize(g.stream));
     }
 
+    impl_->ram_save(cp, cfg_, opts_);
+
     for (auto& existing : impl_->checkpoints) {
         if (existing.pos == cp.pos && existing.tokens == cp.tokens) {
             existing = std::move(cp);
@@ -6110,6 +6377,9 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
         }
         if (match) return cur_pos_;
     }
+
+    // A conversation whose DSA rows were overwritten may still be in the host-RAM cache.
+    impl_->ram_restore(token_ids, max_match, cfg_, opts_, stats_);
 
     // Search saved checkpoints for longest matching prefix <= max_match whose physical DSA & MTP KV is intact
     const int best_idx = impl_->prefix_kv.find_best_checkpoint_idx(

@@ -30,6 +30,8 @@ struct NcEngineOpts {
     int max_ctx = 8192;                 // max KV context length
     int max_chunk = 0;                  // max prefill chunk size (0 = auto: 256..4096 based on VRAM headroom)
     double vram_reserve_gib = 0.375;    // safety VRAM headroom per GPU (384 MiB)
+    int conv_cache_mib = 0;             // --conversation-cache-mib: host-RAM copy of prefix checkpoints' DSA KV rows (0 = off)
+    int conv_cache_min_tokens = 0;      // --conversation-cache-min-tokens: do not park conversations shorter than this
     double vram_experts_cap_gib = -1.0; // <0 = use all remaining VRAM after dense+KV+scratch
     int cpu_threads = 0;                // 0 = auto
     int promote_thresh = 3;             // dynamic LRU promote threshold during decode (0 = off/static)
@@ -337,6 +339,8 @@ public:
     void reset_stats() { stats_.reset(); }
     int cur_pos() const { return cur_pos_; }
     int max_ctx() const { return opts_.max_ctx; }
+    // Host-RAM conversation cache budget in MiB (0 = off; also 0 with MTP, whose KV it does not keep).
+    int conversation_cache_mib() const { return opts_.load_mtp ? 0 : opts_.conv_cache_mib; }
     int max_chunk() const { return opts_.max_chunk; }
 
 private:

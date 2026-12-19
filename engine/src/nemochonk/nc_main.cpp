@@ -127,6 +127,9 @@ void print_usage() {
         "  --chunk N              Prefill chunk size (default: 0 = auto 256..4096)\n"
         "  --vram-experts-gb F    Cap VRAM expert cache per GPU in GiB (-1 = auto fill)\n"
         "  --vram-reserve-gb F    VRAM headroom per GPU in GiB (default: 0.375)\n"
+        "  --conversation-cache-mib N  Park conversations' K/V rows in host RAM up to N MiB, so a conversation whose\n"
+        "                         cache another one overwrote resumes without reading its prompt again (default: 0 = off)\n"
+        "  --conversation-cache-min-tokens N  Do not park conversations shorter than N tokens (default: 0)\n"
         "  --elastic 0|1          Enable CUDA VMM elastic KV <-> experts VRAM borrowing (default: 0)\n"
         "  --kv-init N            Initial mapped KV tokens when --elastic 1 (default: 4096)\n"
         "  --kv bf16|q8_0|q5_0|q4_0  DSA K/V cache quantization format (default: bf16)\n"
@@ -242,11 +245,11 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
     for (double g : pl.expert_vram_gib) total_expert_vram_gib += g;
     const int expert_cache_mib = (int)std::llround(total_expert_vram_gib * 1024.0);
     std::printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=%d blocks=%d vocab=%d chunk=%d "
-                "vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d mtp=%d images=%d\n",
+                "vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d mtp=%d images=%d conversation_cache_mib=%d\n",
                 pl.num_gpus, cfg.num_blocks(), cfg.vocab_size, eng.max_chunk(),
                 total_gpu_experts, pl.total_moe_experts,
                 total_gpu_experts, pl.total_moe_experts, expert_cache_mib,
-                (int)pl.mtp_loaded, (int)eng.has_mmproj());
+                (int)pl.mtp_loaded, (int)eng.has_mmproj(), eng.conversation_cache_mib());
     std::printf("READY %d stop\n", eng.max_ctx());
     std::fflush(stdout);
 
@@ -806,6 +809,8 @@ int main(int argc, char** argv) {
         else if (a == "--chunk") opts.max_chunk = std::max(0, std::atoi(nx().c_str()));
         else if (a == "--vram-experts-gb") opts.vram_experts_cap_gib = std::atof(nx().c_str());
         else if (a == "--vram-reserve-gb") opts.vram_reserve_gib = std::atof(nx().c_str());
+        else if (a == "--conversation-cache-mib") opts.conv_cache_mib = std::max(0, std::atoi(nx().c_str()));
+        else if (a == "--conversation-cache-min-tokens") opts.conv_cache_min_tokens = std::max(0, std::atoi(nx().c_str()));
         else if (a == "--elastic") {
             const std::string v = nx();
             opts.elastic = (v == "1" || v == "on" || v == "true");
