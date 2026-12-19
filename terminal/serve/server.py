@@ -956,6 +956,8 @@ class StrataEngine:
         self.silent_note = None
         self.last_err = None
         self._last_exit_code = None
+        if "_slot_waiters" not in self.__dict__:   # like slot_cv, first admissions survive an engine restart
+            self._slot_waiters = {}
         try:                            # a ready-made engine's BUILD.json says its version
             self.info["version"] = json.loads((Path(exe).parent / "BUILD.json").read_text()).get("version")
         except (OSError, ValueError):
@@ -2085,15 +2087,18 @@ class StrataEngine:
 
     YIELDS_MAX = 2   # #656: how often one request's prompt read gives way to a shorter waiting one
 
-    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: bool = False, prompt=None):
+    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: bool = False, prompt=None,
+                      arrival=None):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
         `after_epoch`: a request whose read gave way lets the requests waiting then go first.
-        `new`: the request's first admission (STRATA_ADMIT_SHORT_FIRST orders only these)."""
-        entry = [plen, time.monotonic(), new, prompt, cancel]           # (length, arrival, ordered: STRATA_ADMIT_SHORT_FIRST; the prompt and request, for STRATA_COALESCE_PREFILL)
+        `new`: the request's first admission, including retries with the original `arrival` until it gets a slot."""
+        entry = [plen, time.monotonic() if arrival is None else arrival, new, prompt, cancel]
         with self.slot_cv:
             self.waiting += 1
             self.wait_lens.append(entry)
-            self.arrivals.append(entry[1])
+            # Move from the slot wait to the control wait under one lock. A retry isn't another burst arrival.
+            if arrival is None or self._slot_waiters.pop(cancel, None) is None:
+                self.arrivals.append(entry[1])
         beat = time.monotonic()
         try:
             while True:
@@ -2217,6 +2222,14 @@ class StrataEngine:
         Off (unset or 0): whoever gets the lock first, as before.  Only the order changes, never what is read."""
         now = time.monotonic()
         ordered = [e for e in self.wait_lens if len(e) > 2 and e[2]]
+        # A waiter woken by a free slot may still be asleep when another one gets here. A coalesced
+        # follower already owns its slot and must be able to run even when there are no free slots.
+        sleeping = getattr(self, "_slot_waiters", None)
+        if sleeping:
+            assigned = [e for e in ordered if len(e) > 4 and getattr(e[4], "_strata_preslot", None) is not None]
+            if assigned:
+                return min(assigned, key=lambda e: e[1])
+            ordered.extend(sleeping.values())
         if not ordered:
             return None
         return min(ordered, key=lambda e: (0 if e[0] <= ADMIT_SHORT_FIRST or now - e[1] >= ADMIT_MAX_WAIT_S else 1,
@@ -2370,7 +2383,8 @@ class StrataEngine:
         reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
         yielded_legs = []    # prompt reads that gave way before producing output
-        ok = yield from self._take_control(cancel, len(prompt), new=True,
+        arrival = time.monotonic() if ADMIT_SHORT_FIRST > 0 else None
+        ok = yield from self._take_control(cancel, len(prompt), new=True, arrival=arrival,
                                            prompt=prompt if (COALESCE_PREFILL > 1 and not embeddings) else None)
         if not ok:
             self._release_preslot(cancel)
@@ -2404,6 +2418,7 @@ class StrataEngine:
                 else:
                     solo = alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt))
                 if solo:
+                    arrival = None   # a promotion from solo is a continuation
                     if getattr(self, "inkling_engine", False) and self.batch:
                         if (self.batch == 1 and not self._side_note_said and len(self.slot_held[0]) >= self.SIDE_REQUEST_MIN
                                 and len(prompt) < self.SIDE_REQUEST_MIN and self._slot_prefix(0, prompt, {}) < self.INKLING_ROUTE_MIN):
@@ -2509,6 +2524,9 @@ class StrataEngine:
                                 if not admit_wait:          # #1603: counted while it waits for a slot (it holds no
                                     admit_wait, admit_since = True, time.monotonic()   # control lines then)
                                     self.admitting += 1
+                                if arrival is not None:
+                                    # Keep first admissions in order while they give back the control lines.
+                                    self._slot_waiters[cancel] = [len(prompt), arrival, True, None, cancel]
                             if holding:
                                 self.ctl.release()
                                 holding = False
@@ -2530,11 +2548,12 @@ class StrataEngine:
                             if cancel.is_set():
                                 return
                             if not holding:
-                                ok = yield from self._take_control(cancel, len(prompt))
+                                ok = yield from self._take_control(cancel, len(prompt), new=arrival is not None, arrival=arrival)
                                 if not ok:
                                     return
                                 holding, born = True, self.gen
                                 lines_q, sq = self.lines, self.slot_q   # (a slot is claimed below, on this engine)
+                    arrival = None   # owns a slot, including any preassigned or yielded read
                     if self._yielded is not None:           # it gave way: the others waiting then go first
                         self.slot_held[slot] = list(prompt[:self._yielded[1]])
                         self._yielded = None
@@ -2763,6 +2782,8 @@ class StrataEngine:
             if admit_wait:
                 with self.slot_cv:
                     self.admitting = max(0, self.admitting - 1)
+                    if arrival is not None and self._slot_waiters.pop(cancel, None) is not None:
+                        self.slot_cv.notify_all()
             # #4451 / #5657: capture this generation's slot tables before checking self.gen == born, after the drains and
             # waits above (a restart advances self.gen before replacing these objects for the new engine's requests)
             busy, claims, held, used, live_slots = (
