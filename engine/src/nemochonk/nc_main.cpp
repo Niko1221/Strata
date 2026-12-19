@@ -135,6 +135,12 @@ void print_usage() {
         "  --conversation-cache-min-tokens N  Do not park conversations shorter than N tokens (default: 0)\n"
         "  --image-cache-mib N    Keep encoded images in RAM by content up to N MiB, so pictures a conversation sends\n"
         "                         again are not encoded again (default: 2048, 0 = off)\n"
+        "  --image-cache-dir PATH Also keep encoded images on disk in PATH, so they outlive a restart (default: off;\n"
+        "                         strata serve passes <state>/images/<projector> with --image-cache-disk-mib)\n"
+        "  --image-cache-disk-mib N  Disk cache size cap, least recently used out first (default: 4096, 0 = off)\n"
+        "  --image-cache-disk-days D Remove disk entries unused for D days at start (default: 30, 0 = no age limit)\n"
+        "  --mmproj-ram 0|1       Keep the projector's weights in RAM as BF16 after the first image (default: 1;\n"
+        "                         0 reads and converts them again for every image, as before)\n"
         "  --elastic 0|1          Enable CUDA VMM elastic KV <-> experts VRAM borrowing (default: 0)\n"
         "  --kv-init N            Initial mapped KV tokens when --elastic 1 (default: 4096)\n"
         "  --kv bf16|q8_0|q5_0|q4_0  DSA K/V cache quantization format (default: bf16)\n"
@@ -454,11 +460,16 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 };
                 static NcImageCache img_cache;
                 img_cache.budget = (size_t)std::max(0, opts.image_cache_mib) * 1048576u;
-                int img_from_cache = 0;
+                int img_from_cache = 0, img_encoded = 0;
+                img_cache.disk_hits = 0;
                 std::vector<EncodedImg> enc_imgs(image_paths.size());
                 size_t img_total_tokens = 0;
                 bool img_encode_err = false;
                 auto t0 = std::chrono::steady_clock::now();
+                // "IMG <done> <of> <ms>": the pictures' progress before the prompt read starts (a server that does
+                // not know the line ignores it; strata's shows "Encoding images done / of").
+                std::printf("IMG 0 %zu 0.00\n", image_paths.size());
+                std::fflush(stdout);
                 for (size_t k = 0; k < image_paths.size(); ++k) {
                     if (is_stopped()) {
                         stopped_prefill = true;
@@ -477,9 +488,15 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                             img_encode_err = true;
                             break;
                         }
-                        if (enc_imgs[k].hashed) img_cache.put(enc_imgs[k].hash, enc_imgs[k].bf16, enc_imgs[k].tokens);
+                        ++img_encoded;
+                        // A picture shrunk because GPU memory was short stays out of the disk cache.
+                        if (enc_imgs[k].hashed)
+                            img_cache.put(enc_imgs[k].hash, enc_imgs[k].bf16, enc_imgs[k].tokens, !eng.last_image_shrunk());
                     }
                     img_total_tokens += (size_t)enc_imgs[k].tokens + 1; // vision tokens + [IMG_END]
+                    std::printf("IMG %zu %zu %.2f\n", k + 1, image_paths.size(),
+                                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+                    std::fflush(stdout);
                 }
                 if (img_encode_err) continue;
                 if (stopped_prefill) {
@@ -499,10 +516,12 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     continue;
                 }
 
-                if (img_from_cache > 0)
-                    std::fprintf(stderr, "[nc] images: %d of %zu from the image cache (%zu cached, %.0f MiB)\n",
-                                 img_from_cache, image_paths.size(), img_cache.map.size(),
-                                 (double)img_cache.bytes / 1048576.0);
+                std::fprintf(stderr, "[nc] images: %zu in %.1f s: %d from the image cache (%d of them from disk), %d encoded "
+                                     "(RAM cache %zu, %.0f MiB)\n",
+                             image_paths.size(),
+                             std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
+                             img_from_cache, img_cache.disk_hits, img_encoded, img_cache.map.size(),
+                             (double)img_cache.bytes / 1048576.0);
                 bool all_hashed = true;
                 for (const auto& e : enc_imgs) all_hashed = all_hashed && e.hashed;
                 // MTP and lookup drafting read the recorded ids as tokens; they keep the old path.
@@ -949,6 +968,10 @@ int main(int argc, char** argv) {
         else if (a == "--vram-reserve-gb") opts.vram_reserve_gib = std::atof(nx().c_str());
         else if (a == "--conversation-cache-mib") opts.conv_cache_mib = std::max(0, std::atoi(nx().c_str()));
         else if (a == "--image-cache-mib") opts.image_cache_mib = std::max(0, std::atoi(nx().c_str()));
+        else if (a == "--image-cache-dir") opts.image_cache_dir = nx();
+        else if (a == "--image-cache-disk-mib") opts.image_cache_disk_mib = std::max(0, std::atoi(nx().c_str()));
+        else if (a == "--image-cache-disk-days") opts.image_cache_disk_days = std::max(0, std::atoi(nx().c_str()));
+        else if (a == "--mmproj-ram") opts.mmproj_keep_weights = std::atoi(nx().c_str()) != 0;
         else if (a == "--conversation-cache-min-tokens") opts.conv_cache_min_tokens = std::max(0, std::atoi(nx().c_str()));
         else if (a == "--elastic") {
             const std::string v = nx();
@@ -1061,6 +1084,13 @@ int main(int argc, char** argv) {
     if (!eng.load(opts, err)) {
         std::fprintf(stderr, "ERROR loading engine: %s\n", err.c_str());
         return 1;
+    }
+    if (eng.has_mmproj() && !opts.image_cache_dir.empty() && opts.image_cache_disk_mib > 0) {
+        const uint64_t ident = NcImageDiskCache::identity(opts.mmproj_path, 0, 0, 0, eng.config().dim);
+        const std::string line = nc_image_disk().open(opts.image_cache_dir, ident,
+                                                      (size_t)opts.image_cache_disk_mib * 1048576u,
+                                                      std::max(0, opts.image_cache_disk_days), eng.config().dim);
+        std::fprintf(stderr, "[nc] %s\n", line.c_str());
     }
 
     if (do_serve) return run_serve(eng, opts);

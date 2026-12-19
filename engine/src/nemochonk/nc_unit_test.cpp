@@ -11,6 +11,7 @@
 #include "nc_http_server.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <cstdint>
@@ -4150,6 +4151,67 @@ static bool test_strata_fused_q8_epilogues() {
     return ok;
 }
 
+// The image disk cache: LRU by use under a size cap, damaged entries removed, age limit, other projectors' folders.
+static bool test_image_disk_cache() {
+    namespace fs = std::filesystem;
+    bool ok = true;
+    const fs::path root = fs::temp_directory_path() / ("nc_imgcache_test_" + std::to_string((long long)getpid()));
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    const int dim = 4, toks = 1000;
+    auto pic = [&](uint16_t seed) {
+        std::vector<uint16_t> v((size_t)dim * toks);
+        for (size_t i = 0; i < v.size(); ++i) v[i] = (uint16_t)(seed * 31 + i);
+        return v;
+    };
+    const size_t entry = sizeof(NcImageDiskCache::Header) + (size_t)dim * toks * 2;
+    {
+        NcImageDiskCache d;
+        d.open(root.string(), 0x1111, 2 * entry + 16, 30, dim);
+        ok &= d.on();
+        ok &= (fs::status(root).permissions() & fs::perms::all) == fs::perms::owner_all;
+        d.put(1, pic(1), toks);
+        d.put(2, pic(2), toks);
+        std::vector<uint16_t> got;
+        int t = 0;
+        ok &= d.get(1, got, t) && t == toks && got == pic(1);   // 1 is now the most recently used
+        d.put(3, pic(3), toks);                                    // over the cap: 2 goes
+        ok &= d.index.size() == 2 && d.index.count(1) && d.index.count(3) && !d.index.count(2) && d.evictions == 1;
+        ok &= !d.get(2, got, t);
+        d.put(4, pic(4), toks + 1);                                // wrong size for its token count: refused
+        ok &= !d.index.count(4);
+    }
+    {
+        NcImageDiskCache d;                                        // a restart reads the folder back
+        d.open(root.string(), 0x1111, 2 * entry + 16, 30, dim);
+        std::vector<uint16_t> got;
+        int t = 0;
+        ok &= d.index.size() == 2 && d.get(3, got, t) && got == pic(3);
+        std::fstream f(d.file_of(3), std::ios::in | std::ios::out | std::ios::binary);  // damage 3's data
+        f.seekp((std::streamoff)sizeof(NcImageDiskCache::Header) + 10);
+        f.put('x').put('y');
+        f.close();
+        ok &= !d.get(3, got, t) && !fs::exists(d.file_of(3)) && !d.index.count(3);
+        fs::last_write_time(d.file_of(1), fs::file_time_type::clock::now() - std::chrono::hours(24 * 40), ec);
+    }
+    {
+        NcImageDiskCache d;                                        // 1 is unused for 40 days: removed at start
+        d.open(root.string(), 0x1111, 2 * entry + 16, 30, dim);
+        ok &= d.index.empty();
+        d.put(5, pic(5), toks);
+    }
+    {
+        NcImageDiskCache d;                                        // another projector: the old folder goes
+        const std::string line = d.open(root.string(), 0x2222, 2 * entry + 16, 30, dim);
+        ok &= d.index.empty() && !fs::exists(root / NcImageDiskCache::hex16(0x1111)) &&
+              line.find("1 folder(s) of another projector") != std::string::npos;
+    }
+    fs::remove_all(root, ec);
+    std::printf("[%s] Image disk cache (LRU cap, checksum, age, projector identity): %s\n", ok ? "PASS/CHECK" : "FAIL",
+                ok ? "OK" : "BAD");
+    return ok;
+}
+
 static bool test_serve_hold_bounds() {
     bool ok = true;
     int hn = -1, hid = -1;
@@ -4623,6 +4685,7 @@ int main() {
     ok &= test_strata_v3_kernels();
     ok &= test_strata_fused_q8_epilogues();
     ok &= test_serve_hold_bounds();
+    ok &= test_image_disk_cache();
     ok &= test_kcopy_mapped_ring_coherence();
     ok &= test_bf16_gemv_r2_and_ksplit_parity();
     ok &= test_strata_direct_d2h_and_pkt_copy();
