@@ -38,6 +38,39 @@ from strata_cli.launch.custom import custom_alias
 ROOT = Path(__file__).resolve().parents[2]
 WINDOWS = os.name == "nt"
 
+#: The NemoChonk runner's expert-placement options (engine/src/nemochonk/nemochonk_main.cpp): the launch forwards
+#: them unchanged and --plan shows them. Their values are the engine's own units: a count of experts, MiB, folders.
+NEMOCHONK_PLACEMENT_FLAGS = ("--vram-experts", "--reserve-mib", "--ram-budget", "--nvme-dir", "--print-placement")
+#: The first-load knapsack profile the shared planner saves beside a model (engine/include/strata/plan/knapsack_profile.hpp):
+#: read back on later loads with the same model and budgets, and computed again when STRATA_KNAPSACK_REFRESH is set.
+KNAPSACK_PROFILE_FILE = "knapsack_profile.bin"
+KNAPSACK_REFRESH_ENV = "STRATA_KNAPSACK_REFRESH"
+
+
+def nvme_dirs(value: object) -> list[str]:
+    """The --nvme-dir value as folders: one folder, or the JSON list that repeated --nvme-dir flags are kept as."""
+    text = str(value or "")
+    if text.startswith("["):
+        try:
+            found = json.loads(text)
+        except ValueError:
+            return [text]
+        return [str(d) for d in found if str(d)] if isinstance(found, list) else [text]
+    return [text] if text else []
+
+
+def placement_flag_words(flags: dict[str, str]) -> str:
+    """The placement options as the engine takes them: `--vram-experts 12 --nvme-dir D:a D:b --print-placement`."""
+    words: list[str] = []
+    for flag, value in flags.items():
+        if flag == "--nvme-dir":
+            words += [flag, *nvme_dirs(value)]
+        elif str(value) in ("", "on"):
+            words.append(flag)
+        else:
+            words.append(f"{flag} {value}")
+    return " ".join(words)
+
 
 def install_isolation_words(catalog, data_dir: str | os.PathLike | None = None) -> list[str]:
     """Round 8, N5: a clean test (a scratch data folder) silently ran an OLDER install found elsewhere (its run config and engine 0.1.41).
@@ -1011,7 +1044,8 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
     if cfg.get("arch") == "deepseek41":                      # strata-dsv41 takes --mmap-experts on|off|auto: "off" must reach it as a word (#5027)
         bool_flags = bool_flags - tune_knobs.DSV41_WORD_FLAGS
         word_flags = word_flags | tune_knobs.DSV41_WORD_FLAGS
-    extra = s.extra
+    # the NemoChonk runner's placement options are written by its own branch (build_config): no other engine knows them
+    extra = {k: v for k, v in s.extra.items() if k not in NEMOCHONK_PLACEMENT_FLAGS}
     if is_ling32:                                            # --thinking is serve's (the chat template's switch), the rest are the engine's flags (strata_control/ling32_fit.py tier_args)
         from strata_control import ling32_fit
         if s.thinking:
@@ -1418,7 +1452,7 @@ class Runner:
         if self.multi_file():                                # DeepSeek: its own engine package (setup fetches it); the Strata engine is not used
             self.emit("engine", "DeepSeek runs on its own engine package, so the Strata engine is not downloaded for it.", 100)
             return
-        if self.is_nemochonk():                              # NemoChonk: a local strata-nemochonk build (no engine component is distributed yet)
+        if self.is_nemochonk():                              # NemoChonk: dispatched inside the one Strata engine (local_engine finds it)
             from strata_control import nemochonk_family
             exe = nemochonk_family.local_engine(Path(self.catalog.src) / "engine")
             if exe is None:
@@ -2581,7 +2615,7 @@ class Runner:
 
     def nemochonk_files(self) -> bool:
         """--model-path names NemoChonk's GGUF (its header says nemochonk): it is that model, whatever the Flash-Next fingerprint table
-        says.  True when it did (s.family / s.model / s.model_path set); the local strata-nemochonk engine is checked at the start."""
+        says.  True when it did (s.family / s.model / s.model_path set); the engine is checked at the start."""
         s = self.s
         try:
             from strata_control import models
@@ -3007,11 +3041,17 @@ class Runner:
             from strata_control import hy4_flash
             hy4_flash.defaults(self.s, self.catalog.computer(), self.catalog.src)
         if self.is_nemochonk():
-            # NemoChonk takes none of the Flash-Next options: the config setup wrote (exe, --model, --ctx) plus this launch's host, port and key
+            # NemoChonk takes none of the Flash-Next options: the config setup wrote (exe, --model, --ctx) plus this launch's host, port, key
+            # and its expert-placement flags (--vram-experts ... --print-placement)
             cfg = dict(base)
             cfg.update(host=acc.host_for(self.s.access), port=int(self.s.port), open_browser=False)
             if self.s.api_key:
                 cfg["api_key"] = self.s.api_key
+            try:
+                earlier = read_config(launch_dir() / f"{self.name}.json")
+            except (OSError, ValueError):                     # no earlier launch of this name, or an unreadable file
+                earlier = None
+            self.apply_nemochonk_placement(cfg, earlier if isinstance(earlier, dict) else None)
             out = launch_dir() / f"{self.name}.json"
             refuse_other_models_launch(read_config(out) if out.exists() else None, cfg, out)
             write_private(out, cfg)
@@ -4104,6 +4144,8 @@ class Runner:
             out["placement"] = self.placement()
             if self.s.parallel and self.s.parallel > 1:      # only when asked for: a plan without --parallel is what it was
                 out["parallel"] = self.parallel_plan()
+        if self.is_nemochonk():
+            out["moe_placement"] = self.moe_placement_plan()
         if S.is_hy4_gguf(s):
             from strata_control import tune_knobs
             preview = {"arch": "hy4-flash", "backend": "cuda", "exe": s.engine_path,
@@ -4541,6 +4583,110 @@ class Runner:
                 "experts_in_vram": p["experts_in_vram"], "experts_total": p["experts_total"], "vram_experts_gb": p["vram_experts_gb"],
                 "cpu_experts_gb": p["cpu_experts_gb"], "ram_needed_gb": p.get("ram_needed_gb"), "engram_gb": p["engram_gb"],
                 "download_gb": p["download_gb"], "measured": p["measured"]}
+
+    def nemochonk_model_file(self) -> Path | None:
+        """The NemoChonk GGUF this launch reads: the person's own files, else the one the installed run config names, else the
+        first GGUF of the models folder. None when there is none here yet."""
+        from strata_control import nemochonk_family
+        s = self.s
+        try:
+            if s.model_path:
+                found = nemochonk_family.gguf_at(s.model_path)
+                if found is not None:
+                    return Path(found)
+            _path, desc = self.installed_state()
+            if isinstance(desc, dict):
+                args = [str(a) for a in desc.get("args") or []]
+                for flag in ("--model", "--native"):
+                    if flag in args[:-1]:
+                        return Path(args[args.index(flag) + 1])
+        except Exception:                                    # noqa: BLE001 - the plan says what it cannot tell, never raises
+            pass
+        try:
+            base = Path(s.data_dir) if s.data_dir else Path(self.catalog.data_dir())
+            found = nemochonk_family.gguf_at(self.catalog.model_folder(base, "nemochonk", s.model or "local"))
+            return Path(found) if found is not None else None
+        except Exception:                                    # noqa: BLE001
+            return None
+
+    def knapsack_profile_folders(self) -> list[Path]:
+        """The folders the first-load knapsack profile can sit in for this model, each once: the model file's own folder (the
+        engine's model_dir) and the model's data folder."""
+        folders: list[Path] = []
+        model = self.nemochonk_model_file()
+        if model is not None:
+            folders.append(model.parent)
+        for folder in (self.existing_data_dir(), Path(self.s.data_dir) if self.s.data_dir else None):
+            if folder is not None and Path(folder) not in folders:
+                folders.append(Path(folder))
+        return folders
+
+    def nemochonk_placement_flags(self) -> dict[str, str]:
+        """This launch's NemoChonk placement options in the engine's own order (--vram-experts ... --print-placement),
+        from the dedicated flags or --set of the same names. Empty: none was given."""
+        extra = self.s.extra or {}
+        return {flag: str(extra[flag]) for flag in NEMOCHONK_PLACEMENT_FLAGS if flag in extra}
+
+    def apply_nemochonk_placement(self, cfg: dict, prev: dict | None = None) -> None:
+        """The placement flags this launch was given, over the model's saved ones, in "args" and in the person's "user_args"
+        (serve merges those at every start). "launch_set" marks them as this launch's, so leaving one out next time removes it
+        instead of it becoming a standing choice (strata_control/arg_layers.py). Nothing is written here: the caller writes cfg."""
+        from strata_control import arg_layers, tune_knobs, user_args
+        mine = self.nemochonk_placement_flags()
+        if not mine:
+            return
+        bool_flags = tune_knobs.BOOL_FLAGS | {"--print-placement"}
+        changes, _env = S.as_argv_changes(mine, bool_flags)
+        nvme = changes.pop("--nvme-dir", None)
+        arg_layers.layer(cfg, changes, prev, bool_flags)
+        if nvme is not None:                                 # repeated --nvme-dir: one pair per folder, every earlier one goes
+            dirs = nvme_dirs(nvme)
+            for key in ("args", user_args.USER_KEY):
+                if isinstance(cfg.get(key), list):
+                    kept = [g for g in user_args.groups(cfg[key]) if user_args.flag_of(g) != "--nvme-dir"]
+                    cfg[key] = user_args.flat(kept + [["--nvme-dir", d] for d in dirs])
+            cfg[arg_layers.EXPLICIT_KEY] = sorted({str(f) for f in cfg.get(arg_layers.EXPLICIT_KEY) or ()} | {"--nvme-dir"})
+        arg_layers.stamp(cfg)
+
+    def moe_placement_plan(self) -> dict:
+        """--plan for NemoChonk: the expert-placement flags this start forwards, and whether the first-load knapsack profile
+        is computed now or read back. Only file existence is read: nothing is changed or saved."""
+        from strata_control import user_args
+        flags = self.nemochonk_placement_flags()
+        saved: list[str] = []
+        try:
+            _path, desc = self.installed_state()
+            if isinstance(desc, dict):
+                merged = user_args.merge(desc.get("args") or [], desc.get(user_args.USER_KEY) or [])
+                saved = user_args.flat([g for g in user_args.groups(merged) if user_args.flag_of(g) in NEMOCHONK_PLACEMENT_FLAGS])
+        except Exception:                                    # noqa: BLE001 - a plan that cannot read the saved config still shows the rest
+            pass
+        refresh = str(os.environ.get(KNAPSACK_REFRESH_ENV) or "").strip() not in ("", "0")
+        folders = self.knapsack_profile_folders()
+        found = next((folder / KNAPSACK_PROFILE_FILE for folder in folders if (folder / KNAPSACK_PROFILE_FILE).is_file()), None)
+        where = found or next((folder / KNAPSACK_PROFILE_FILE for folder in folders), None)
+        lines: list[str] = []
+        if flags:
+            lines.append("engine flags: " + placement_flag_words(flags))
+        if saved:
+            lines.append("saved with the model: " + " ".join(saved))
+        if not flags and not saved:
+            lines.append("engine flags: none: the engine places the experts by itself (the graphics card first, then RAM, then the CPU lane).")
+        elif "--reserve-mib" not in flags and "--reserve-mib" not in saved:
+            lines.append("--reserve-mib is not set: the engine keeps 1024 MiB of the card free when it plans the placement.")
+        if refresh:
+            lines.append(f"profile: computed again on this load ({KNAPSACK_REFRESH_ENV} is set)" + (f", replacing {where}" if found else "") + ".")
+        elif found:
+            lines.append(f"profile: reusing {found} (the first load computed it; delete it or set {KNAPSACK_REFRESH_ENV}=1 to compute it again).")
+        elif where:
+            lines.append(f"profile: not here yet ({where}); the first load computes it once and saves it there, later loads reuse it.")
+        else:
+            lines.append("profile: the first load computes it once beside the model (knapsack_profile.bin) and later loads reuse it.")
+        lines.append("It is the expert placement the knapsack planner chose for this model and these memory budgets: the same model and budgets read it back instead of planning again.")
+        if "--print-placement" in flags:
+            lines.append("--print-placement is on: the engine prints the placement table and exits instead of serving.")
+        return {"flags": flags, "saved_flags": saved, "profile": str(where) if where else None,
+                "profile_present": found is not None, "refresh": refresh, "lines": lines}
 
     def run(self, *, start: bool = True) -> Result:
         self.restart_after = start

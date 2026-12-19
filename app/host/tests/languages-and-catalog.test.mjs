@@ -6,8 +6,8 @@ const languages=['en','zh','ja','de','es','ru','pt','ko','fr','he'];
 const catalogs=Object.fromEntries(await Promise.all(languages.map(async language=>[language,JSON.parse(await readFile(`src/locales/${language}.json`,'utf8'))])));
 const english=catalogs.en;
 const slots=text=>[...text.matchAll(/\{\d+\}/g)].map(match=>match[0]).sort();
-const compiled=await build({stdin:{contents:"export * from './src/lib/i18n'; export * from './src/lib/native-catalog'; export * from './src/lib/session-title';",resolveDir:process.cwd()},bundle:true,write:false,platform:'node',format:'esm'});
-const {tr,setTranslationLanguage,currentLanguage,localeTag,nativeCatalogModels,catalogVersionLabel,hasKvChoice,sessionTitle,loadCatalog }=await import(`data:text/javascript;base64,${Buffer.from(compiled.outputFiles[0].text).toString('base64')}`);
+const compiled=await build({stdin:{contents:"export * from './src/lib/i18n'; export * from './src/lib/native-catalog'; export * from './src/lib/session-title'; export * from './src/lib/moe-placement';",resolveDir:process.cwd()},bundle:true,write:false,platform:'node',format:'esm'});
+const {tr,setTranslationLanguage,currentLanguage,localeTag,nativeCatalogModels,catalogVersionLabel,hasKvChoice,sessionTitle,loadCatalog,moePlacementSummary,placementFlagWords,localEnginePresent }=await import(`data:text/javascript;base64,${Buffer.from(compiled.outputFiles[0].text).toString('base64')}`);
 for (const l of ['zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he']) await loadCatalog(l);  // the non-English catalogs load on first use (src/lib/i18n.ts loadCatalog); load them before the first tr()
 test('every language covers every interface key and preserves interpolation slots',()=>{
  for(const language of languages){
@@ -58,6 +58,26 @@ test('NemoChonk with a local engine is listed as available with its size, and ha
  assert.equal(group.available,true);assert.equal(group.unavailable_reason,undefined);
  assert.deepEqual(group.sizes.map(s=>[s.id,s.sourceFamily]),[['nemochonk-local','nemochonk']]);
  assert.equal(hasKvChoice('nemochonk'),false);assert.equal(hasKvChoice('deepseek41'),true);
+});
+test('NemoChonk placement summary names the flags and the knapsack profile state',()=>{
+ assert.equal(moePlacementSummary({family:'nemochonk',engineUsable:false}),null);   // no local engine: no card
+ assert.equal(moePlacementSummary({family:'qwen',engineUsable:true}),null);          // another family
+ const first=moePlacementSummary({family:'nemochonk',engineUsable:true,profilePresent:false});
+ assert.equal(first.title,'NemoChonk experts');
+ assert(first.lines.some(l=>l.includes('--vram-experts')&&l.includes('--nvme-dir')));
+ assert(first.lines.some(l=>l.includes('first load computes')&&l.includes('knapsack_profile.bin')));
+ const again=moePlacementSummary({family:'nemochonk',engineUsable:true,profilePresent:true});
+ assert(again.lines.some(l=>l.startsWith('Reusing the saved placement profile')));
+ const refresh=moePlacementSummary({family:'nemochonk',engineUsable:true,profilePresent:true,refresh:true});
+ assert(refresh.lines.some(l=>l.includes('STRATA_KNAPSACK_REFRESH')&&l.includes('computed again')));
+ assert(!refresh.lines.some(l=>l.startsWith('Reusing')));
+ const flagged=moePlacementSummary({family:'nemochonk',engineUsable:true,flags:['--vram-experts 12','--print-placement']});
+ assert(flagged.lines[0].includes('--vram-experts 12'));
+ assert.deepEqual(placementFlagWords(['--model','m.gguf','--vram-experts','12','--ctx','32768','--nvme-dir','D:/a','--print-placement']),['--vram-experts 12','--nvme-dir D:/a','--print-placement']);
+ assert.equal(localEnginePresent({catalogAvailable:true}),true);
+ assert.equal(localEnginePresent({engineUsable:true}),true);
+ assert.equal(localEnginePresent({installedModel:true}),true);
+ assert.equal(localEnginePresent({}),false);
 });
 test('the 1214 DeepSeek size keeps its own label',()=>{
  setTranslationLanguage('en');

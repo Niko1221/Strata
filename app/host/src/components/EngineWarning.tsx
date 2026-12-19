@@ -1,6 +1,7 @@
 import { tr } from '../lib/i18n';
 import { Btn, Icon } from './ui';
 import type { NativeState } from '../lib/native';
+import { MoePlacement } from './MoePlacement';
 
 const SHAPE_BY_FAMILY: Record<string, string> = {
   'inkling-2-mini': 'inkling2',
@@ -28,7 +29,7 @@ export const engineMissing = (native: NativeState | null | undefined, family?: s
 
 /** `onSetup` (the Models page passes it): a way to the guided setup, whose first card downloads the engine (#5529: someone who chose "Only connect to Strata on another computer" adds the engine later from here). */
 export function EngineWarning({ native, family, onSetup }: { native: NativeState | null | undefined; family?: string | null; onSetup?: () => void }) {
-  if (!engineMissing(native, family)) return null;
+  if (!engineMissing(native, family)) return <MoePlacement native={native} family={family}/>;   // NemoChonk's placement card; null for every other family
   if (native?.engine?.wrongMake && native.engine.notice) return <div className="engine-warning" role="status"><Icon name="info" size={18}/><div><p>{native.engine.notice}</p></div></div>;
   return <div className="engine-warning" role="status"><Icon name="info" size={18}/><div><p>{tr("Strata didn’t recognise an engine for this computer. The model will download, but it may not run until the right engine is installed (Settings → About).")}</p>{native?.engine?.notice ? <small className="muted">{native.engine.notice}</small> : null}{onSetup ? <p><Btn size="sm" onClick={onSetup}>{tr("Run guided setup")}</Btn></p> : null}</div></div>;
 }

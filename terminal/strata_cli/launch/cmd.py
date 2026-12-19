@@ -121,6 +121,17 @@ def _parallel(value: str) -> int:
     return p
 
 
+def _count(value: str) -> int:
+    """A whole number that may be 0 (expert counts, MiB budgets): the NemoChonk placement flags."""
+    try:
+        n = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"'{value}' is not a whole number.") from None
+    if n < 0:
+        raise argparse.ArgumentTypeError(f"{n} is below zero. Use 0 or a larger whole number.")
+    return n
+
+
 def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]:
     p = sp.add_parser(
         "launch", help="guided setup, serve and monitor (the screens), or the same with flags", epilog=EXAMPLES,
@@ -204,6 +215,16 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
     g.add_argument("--turbo-ssd", action="store_true",
                    help="Ling-3.2-Air tier C only: faster, may change answers. The engine skips a cold expert read from the SSD once the experts in memory cover enough of the "
                         "routing weight. Off unless you ask")
+    g.add_argument("--vram-experts", type=_count, metavar="N",
+                   help="NemoChonk only: how many experts the graphics card keeps (the rest go to RAM, an NVMe folder or the CPU lane)")
+    g.add_argument("--reserve-mib", type=_count, metavar="M",
+                   help="NemoChonk only: MiB of the card kept free for other programs when the expert placement is planned")
+    g.add_argument("--ram-budget", type=_count, metavar="M",
+                   help="NemoChonk only: MiB of RAM the experts pinned in memory may use")
+    g.add_argument("--nvme-dir", action="append", metavar="DIR",
+                   help="NemoChonk only: a folder on an NVMe drive for the experts that do not fit in memory (repeat for more folders)")
+    g.add_argument("--print-placement", action="store_true",
+                   help="NemoChonk only: print the expert placement table and exit (nothing is served)")
     g.add_argument("--expert-skip", choices=("off", "medium"), metavar="LEVEL",
                    help="Ling-3.2-Air only: medium = faster, slightly less exact (about 1 word in 60 differs): the engine leaves out an expert that carries little of a token's routing weight. "
                         "Offered on every Ling engine except the Mac's. Off unless you ask")
@@ -471,6 +492,18 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.no_key = False
     if a.set:
         s.extra = {**s.extra, **S.settings_from_pairs(a.set)}
+    for flag, value in (("--vram-experts", getattr(a, "vram_experts", None)), ("--reserve-mib", getattr(a, "reserve_mib", None)),
+                        ("--ram-budget", getattr(a, "ram_budget", None))):
+        if value is not None:
+            s.extra = {**s.extra, flag: str(value)}
+    if getattr(a, "nvme_dir", None):                         # one folder, or the list repeated flags are kept as (runner.nvme_dirs)
+        dirs = [str(Path(d).expanduser()) for d in a.nvme_dir]
+        s.extra = {**s.extra, "--nvme-dir": dirs[0] if len(dirs) == 1 else json.dumps(dirs)}
+    if getattr(a, "print_placement", False):
+        s.extra = {**s.extra, "--print-placement": "on"}
+        if not getattr(a, "plan", False):                     # the engine prints its table and exits: said before a start that would serve nothing
+            notices.append(S.Notice("warn", "--print-placement prints the expert placement table and exits: nothing is served.",
+                                    "Leave it out to serve the model."))
     if a.dspark:
         s.extra = {**s.extra, "--dspark": a.dspark}
         if a.dspark == "on" and sys.platform == "darwin":
@@ -550,6 +583,19 @@ def _parallel_lines(info: dict | None) -> None:
     import textwrap
     _say("  parallel")
     for line in info.get("lines") or []:
+        wrapped = textwrap.wrap(line, 94) or [""]
+        _say("    - " + wrapped[0])
+        for w in wrapped[1:]:
+            _say("      " + w)
+
+
+def _moe_placement_lines(placement: dict | None) -> None:
+    """NemoChonk's plan: the placement flags this start forwards, and whether the first-load knapsack profile is computed or reused."""
+    if not placement:
+        return
+    import textwrap
+    _say("  MoE experts")
+    for line in placement.get("lines") or []:
         wrapped = textwrap.wrap(line, 94) or [""]
         _say("    - " + wrapped[0])
         for w in wrapped[1:]:
@@ -1267,6 +1313,7 @@ def run_launch(a: argparse.Namespace) -> int:
                 if plan.get("speed"):
                     _say(f"  speed     {plan['speed'].replace('Speed: ', '', 1)}")
                 _placement_lines(plan.get("placement"))
+                _moe_placement_lines(plan.get("moe_placement"))
                 _parallel_lines(plan.get("parallel"))
                 tune_word = "built-in" if s.family in ("hy4-flash", "inkling-2-mini") else s.tune if s.tune == "skip" or runner.tuning_applies() else "skipped (no tuning settings)"
                 _say(f"  tuning    {tune_word}    access {S.ACCESS_WORDS[s.access]}, port {s.port}"

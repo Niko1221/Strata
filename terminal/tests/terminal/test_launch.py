@@ -15,7 +15,7 @@ from unittest import mock
 from strata_cli.launch import access, harness, params, settings as S, store
 from strata_cli.launch.catalog import Catalog, CatalogUnavailable, fit_on, verdict
 from strata_cli.launch.runner import LaunchError, Result, Runner, WEB_SAMPLING_KEYS, WEB_SETTINGS_KEYS, derive_config, desc_matches, tune_words
-from tests.terminal.launch_support import HW_12, HW_24, HW_2X16, Home, catalog, run_cli
+from tests.terminal.launch_support import HW_12, HW_24, HW_2X16, Home, catalog, not_intel, run_cli
 
 
 class SettingsRules(unittest.TestCase):
@@ -1073,6 +1073,90 @@ class FlagsCommand(unittest.TestCase):
         self.assertIn("--mtp off", p["flags"])
         code, out, err = run_cli(["launch", "--plan", "--mtp", "maybe"])
         self.assertNotEqual(code, 0)
+
+    def nemochonk_files(self, tmp: Path, *, profile: bool = False) -> Path:
+        """A folder holding one NemoChonk GGUF (only its header: the architecture is what the launch reads), with the
+        knapsack profile beside it when asked. Returns the folder."""
+        import struct
+        from tests.terminal.test_own_files import string
+        folder = tmp / "nemochonk"
+        folder.mkdir(exist_ok=True)
+        pairs = [("general.architecture", 8, string("nemochonk"))]
+        header = b"GGUF" + struct.pack("<IQQ", 3, 0, len(pairs)) + b"".join(string(k) + struct.pack("<I", kind) + value for k, kind, value in pairs)
+        header += b"\x00" * (-len(header) % 32)
+        (folder / "NemoChonk-Nano-95B-A7B-Q4_K_M.gguf").write_bytes(header)
+        if profile:
+            (folder / "knapsack_profile.bin").write_bytes(b"STRK")
+        return folder
+
+    def test_nemochonk_placement_flags_are_listed_planned_and_copyable(self):
+        """The NemoChonk runner's own placement options (engine/src/nemochonk/nemochonk_main.cpp) are flags of `strata launch`,
+        kept as the engine's own words in "extra" and shown by --plan with what they do."""
+        not_intel(self)
+        import tempfile
+        code, out, _err = run_cli(["launch", "--help"])
+        self.assertEqual(code, 0)
+        for flag in ("--vram-experts", "--reserve-mib", "--ram-budget", "--nvme-dir", "--print-placement"):
+            self.assertIn(flag, out)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = self.nemochonk_files(Path(tmp))
+            spill = Path(tmp) / "spill"
+            p = self.plan("--model-path", str(folder), "--vram-experts", "12", "--reserve-mib", "1024", "--ram-budget", "8192",
+                          "--nvme-dir", str(spill), "--print-placement")
+        extra = p["settings"]["extra"]
+        self.assertEqual((extra["--vram-experts"], extra["--reserve-mib"], extra["--ram-budget"]), ("12", "1024", "8192"))
+        self.assertEqual(extra["--nvme-dir"], str(spill))
+        self.assertEqual(extra["--print-placement"], "on")
+        self.assertIn("--set vram-experts=12", p["flags"])                    # the copyable line keeps the engine's words
+        moe = " ".join(p["moe_placement"]["lines"])
+        self.assertIn("--vram-experts 12", moe)
+        self.assertIn(str(spill), moe)
+        self.assertIn("--print-placement is on", moe)
+
+    def test_nemochonk_plan_says_whether_the_knapsack_profile_is_computed_or_reused(self):
+        """--plan checks for knapsack_profile.bin beside the model (file existence only): the first load computes and saves the
+        placement profile, later loads reuse it, and STRATA_KNAPSACK_REFRESH=1 computes it again."""
+        not_intel(self)
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = self.nemochonk_files(Path(tmp))
+            first = self.plan("--model-path", str(folder))["moe_placement"]
+            self.assertEqual(first["profile"], str(folder / "knapsack_profile.bin"))
+            self.assertFalse(first["profile_present"])
+            self.assertTrue(any("first load computes it" in line for line in first["lines"]), first["lines"])
+            self.nemochonk_files(Path(tmp), profile=True)          # the first load's file is now there
+            again = self.plan("--model-path", str(folder))["moe_placement"]
+            self.assertTrue(again["profile_present"])
+            self.assertTrue(any("reusing" in line for line in again["lines"]), again["lines"])
+            with mock.patch.dict(os.environ, {"STRATA_KNAPSACK_REFRESH": "1"}):
+                refresh = self.plan("--model-path", str(folder))["moe_placement"]
+            self.assertTrue(refresh["refresh"])
+            self.assertTrue(any("computed again" in line for line in refresh["lines"]), refresh["lines"])
+            code, out, _err = run_cli(["launch", "--plan", "--model-path", str(folder)])
+        self.assertEqual(code, 0)
+        self.assertIn("MoE experts", out)
+
+    def test_nemochonk_placement_flags_reach_the_engine_arguments(self):
+        """The flags become the engine's own argv (and the person's "user_args"), replacing an earlier value; the model's
+        other arguments stay untouched."""
+        not_intel(self)
+        r = Runner(S.LaunchSettings(family="nemochonk", model="local",
+                                    extra={"--vram-experts": "12", "--print-placement": "on", "--nvme-dir": json.dumps(["C:/a", "C:/b"])}),
+                   catalog=catalog(HW_12))
+        cfg = {"args": ["--model", "m.gguf", "--ctx", "32768"]}
+        r.apply_nemochonk_placement(cfg)
+        words = cfg["args"]
+        self.assertEqual(words[:4], ["--model", "m.gguf", "--ctx", "32768"])
+        self.assertEqual(words[words.index("--vram-experts") + 1], "12")
+        self.assertIn("--print-placement", words)
+        self.assertEqual([words[i + 1] for i, w in enumerate(words[:-1]) if w == "--nvme-dir"], ["C:/a", "C:/b"])
+        self.assertIn("--vram-experts", cfg["user_args"])
+        # the next launch with another value replaces it, not duplicates it
+        before = json.loads(json.dumps(cfg))
+        r2 = Runner(S.LaunchSettings(family="nemochonk", model="local", extra={"--vram-experts": "4"}), catalog=catalog(HW_12))
+        r2.apply_nemochonk_placement(cfg, before)
+        self.assertEqual(cfg["args"].count("--vram-experts"), 1)
+        self.assertEqual(cfg["args"][cfg["args"].index("--vram-experts") + 1], "4")
 
     def test_turbo_flags_are_listed_planned_and_copyable(self):
         """Owner 2026-11-26: --turbo and --turbo-max are the two opt-in Inkling tail-skip presets; both off unless asked, mapped onto STRATA_INK_TAIL_SKIP."""
