@@ -8,6 +8,9 @@
 * the Windows behaviour is the one of test_windows_intel_arch_0178.py (run beside this file)."""
 from __future__ import annotations
 
+import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -124,6 +127,33 @@ class SelectionOnLinux(unittest.TestCase):
             for archs in (["acm-g10"], [], None):
                 self.assertEqual(feedmod.engine_fit_reasons(row, hw(archs, plat)), [], (plat, archs))
         self.assertEqual(feedmod.engine_fit_reasons(both, hw(["bmg-g21"])), [])
+
+    def test_the_build_script_makes_min_runtime_explicit_for_a_pure_aot_build(self):
+        text = (Path(__file__).resolve().parents[2] / "tools" / "packaging" / "build_sycl_linux.sh").read_text(encoding="utf-8")
+        self.assertIn('set -- --min-runtime "$min_runtime"', text)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux packaging script")
+    def test_pure_aot_requires_min_runtime_before_checking_build_tools(self):
+        script = Path(__file__).resolve().parents[2] / "tools" / "packaging" / "build_sycl_linux.sh"
+        shell, dirname = shutil.which("sh"), shutil.which("dirname")
+        self.assertIsNotNone(shell)
+        self.assertIsNotNone(dirname)
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "dirname").symlink_to(dirname)
+            env = {**os.environ, "PATH": tmp, "JOBS": "1"}
+            env.pop("MIN_RUNTIME", None)
+            cases = (("bmg-g21,bmg-g31", None, "has no SPIR-V fallback: set MIN_RUNTIME"),
+                     ("bmg-g21,bmg-g31", "0.1.78", "patchelf is not on PATH"),
+                     ("bmg-g31,spir64", None, "patchelf is not on PATH"),
+                     ("", None, "patchelf is not on PATH"))
+            for aot, floor, expected in cases:
+                with self.subTest(aot=aot, min_runtime=floor):
+                    run_env = {**env, "AOT": aot}
+                    if floor is not None:
+                        run_env["MIN_RUNTIME"] = floor
+                    run = subprocess.run([shell, str(script)], env=run_env, capture_output=True, text=True, timeout=10)
+                    self.assertEqual(run.returncode, 2, run.stderr)
+                    self.assertIn(expected, run.stderr)
 
     def test_an_older_ahead_of_time_row_is_judged_as_before(self):
         old = pkg("0.1.74", archs=("bmg-g31",))                                                          # the gate starts at 0.1.78

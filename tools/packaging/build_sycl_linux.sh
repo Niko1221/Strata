@@ -2,7 +2,7 @@
 # Build the Linux Intel Arc (SYCL) engine package for the release feed.
 #
 #   tools/packaging/build_sycl_linux.sh                       # the release package: GPU code JIT-compiled from SPIR-V (A-series and B-series)
-#   AOT=bmg-g21,bmg-g31 tools/packaging/build_sycl_linux.sh   # a Battlemage-only build of your own, GPU code built ahead of time (not a release package)
+#   AOT=bmg-g21,bmg-g31 MIN_RUNTIME=0.1.78 tools/packaging/build_sycl_linux.sh  # a Battlemage-only build of your own (not a release package)
 #   SHAPE=q4_lite tools/packaging/build_sycl_linux.sh         # the engine of a model shape, its own component (tools/packaging/shape_build.sh)
 #
 # Run it on a Linux x86_64 box with Intel oneAPI DPC++ (icx / icpx 2026.1 or newer, oneMKL) installed under $ONEAPI (default
@@ -22,6 +22,13 @@ case "$aot" in
   ""|bmg-*|bmg-*,bmg-*) ;;
   *) echo "build_sycl_linux.sh: AOT is empty (the release package) or a Battlemage device list such as bmg-g21,bmg-g31" >&2; exit 2 ;;
 esac
+min_runtime=${MIN_RUNTIME:-}
+if [ -n "$aot" ] && [ -z "$min_runtime" ]; then
+  case ",$aot," in
+    *,spir64,*) ;;
+    *) echo "build_sycl_linux.sh: AOT=$aot has no SPIR-V fallback: set MIN_RUNTIME to a Control version with the Intel card check (0.1.78 or newer)" >&2; exit 2 ;;
+  esac
+fi
 oneapi=${ONEAPI:-/opt/intel/oneapi}
 out=${OUT:-$repo/out-engine-sycl}
 build=${BUILD:-$repo/engine/build-sycl}
@@ -87,9 +94,11 @@ fi
 shape_check "$stage/strata"
 if [ -n "$aot" ]; then arch_args=$(echo "$aot" | tr ',' '\n' | sed 's/^/--arch /' | tr '\n' ' '); else arch_args="--arch intel-arc"; fi
 mkdir -p "$out"
+set --
+[ -z "$min_runtime" ] || set -- --min-runtime "$min_runtime"
 # shellcheck disable=SC2086
 "$py" tools/packaging/package_engine.py --src "$stage" --backend sycl --version "$ver" --out "$out" $arch_args \
-    --platform linux-x86_64 --build-id "${commit}-oneapi${iccver}" --include SYSTEM-LIBS.txt --include 'licenses/*' $shape_pkg
+    --platform linux-x86_64 --build-id "${commit}-oneapi${iccver}" --include SYSTEM-LIBS.txt --include 'licenses/*' $shape_pkg "$@"
 for d in "$out"/*/; do
   "$py" tools/packaging/package_engine.py --verify "$d"; "$py" tools/packaging/binary_deps.py "$d"
   env -i "$d/strata" --version > /dev/null || { echo "build_sycl_linux.sh: env -i $d/strata --version does not run" >&2; exit 1; }
