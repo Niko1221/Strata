@@ -55,7 +55,7 @@ struct Fixture {
     MemoryProbePaths paths() const {
         // (#5519: the ZFS arcstats file is the fixture's too - absent unless a test writes it - never the real one)
         return {(dir / "meminfo").string(), (dir / "self_cgroup").string(), (dir / "cgroup").string(), (dir / "status").string(),
-                (dir / "arcstats").string()};
+                (dir / "arcstats").string(), (dir / "mountinfo").string()};
     }
     void rss_file(uint64_t bytes) { put("status", "Name:\tstrata\nRssFile:\t" + std::to_string(bytes / 1024) + " kB\n"); }
     std::optional<HostMemoryReading> sample(uint64_t explicit_limit = 0) const { return sample_host_memory(paths(), explicit_limit); }
@@ -580,6 +580,23 @@ int main() {
         f.put("arcstats", arcstats(60 * GiB, 4 * GiB));
         const auto with = f.sample();
         check(with && with->available == 108 * GiB, "with ZFS: MemAvailable + the ARC above its floor (52 + 56)");
+        // An LXCFS view accounts for a container whose ancestor limit is outside the visible cgroup mount.
+        // Its MemAvailable must not receive the host's ARC, even with no visible memory.max limit.
+        f.meminfo(64 * GiB, 42 * GiB);
+        f.put("cgroup/memory.current", 22 * GiB);
+        f.put("arcstats", arcstats(33 * GiB, 4 * GiB));
+        f.put("mountinfo", "21 10 0:5 / /proc rw,nosuid,nodev,noexec - proc proc rw\n"
+                           "23 21 0:44 /proc/meminfo /proc/meminfo rw,nosuid shared:8 - fuse.lxcfs lxcfs rw\n");
+        const auto scoped = f.sample();
+        check(scoped && scoped->available == 42 * GiB && scoped->limit == 64 * GiB &&
+              scoped->current == 22 * GiB && scoped->source == MemorySource::meminfo,
+              "container-scoped MemAvailable excludes host ARC with an invisible parent limit");
+        f.meminfo(94 * GiB, 42 * GiB);
+        f.put("cgroup/memory.current", 52 * GiB);
+        f.put("mountinfo", "21 10 0:5 / /proc rw - proc proc rw\n"
+                           "23 21 0:44 /proc/cpuinfo /proc/cpuinfo rw - fuse.lxcfs lxcfs rw\n");
+        const auto host = f.sample();
+        check(host && host->available == 71 * GiB, "an LXCFS mount of another proc file leaves the ARC rule alone");
         // a container's own limit still bounds it: the ARC is the host's
         f.self("0::/c");
         f.put("cgroup/c/memory.max", 40 * GiB); f.put("cgroup/c/memory.current", 30 * GiB);
