@@ -376,6 +376,8 @@ def carry_leg(carry: dict, leg: dict) -> None:
     carry.setdefault("prompt_ms", float(leg.get("prompt_ms") or 0.0))
     if leg.get("prompt_read") is not None:
         carry.setdefault("prompt_read", int(leg["prompt_read"]))
+    if leg.get("dflash2_no_room") is not None:
+        carry["dflash2_no_room"] = carry.get("dflash2_no_room", 0) + int(leg["dflash2_no_room"])
 
 
 def add_carry(carry: dict, last: dict) -> dict:
@@ -387,6 +389,8 @@ def add_carry(carry: dict, last: dict) -> dict:
         out[key] = previous + value if previous is not None and value is not None else None
     if "prompt_read" in carry:
         out["prompt_read"] = carry["prompt_read"]
+    if "dflash2_no_room" in carry:
+        out["dflash2_no_room"] = carry["dflash2_no_room"] + int(last.get("dflash2_no_room") or 0)
     return out
 
 
@@ -438,7 +442,7 @@ def request_stats(segments: list[dict]) -> dict:
             result[key] = segments[0][key]
         else:
             result.pop(key, None)
-    for key in ("prompt_ms", "decode_ms", "generated", "drafts_offered", "drafts_accepted",
+    for key in ("prompt_ms", "decode_ms", "generated", "drafts_offered", "drafts_accepted", "dflash2_no_room",
                 "hits", "lookups", "offloaded", "ram_blobs", "file_blobs", "file_mb", "experts_streamed"):
         if key in ("decode_ms", "generated") and any(segment.get(key) is None for segment in segments):
             result[key] = None
