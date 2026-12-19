@@ -51,17 +51,19 @@ class LaunchTuneR1(unittest.TestCase):
         return [ev.text for ev in self.lines]
 
     def test_a_qwen4_gguf_build_is_tuned_by_the_same_tune_as_tune_auto(self):
-        r = self.runner("UD-IQ3_XXS")
-        self.assertTrue(r.tuning_applies())
-        spawned = []
-        with mock.patch.object(Runner, "_spawn", lambda self, argv, **kw: spawned.append(argv) or FakeProc()), \
-                mock.patch.object(Runner, "stop_own_server_for_tuning"), mock.patch.object(Runner, "_cli", lambda self, *a: list(a)):
-            r.tune()
-        self.assertEqual(len(spawned), 1, "the launch ran the tune")
-        self.assertEqual(spawned[0][:2], ["tune", "auto"])
-        self.assertIn("thorough", spawned[0])
-        self.assertIsNotNone(r.tune_word, "the launch has a result of the tune to report")
-        self.assertFalse([t for t in self.texts() if "Tuning skipped" in t])
+        for model in ("UD-IQ3_XXS", "GSQ-RCO-IQ3_XXS"):
+            with self.subTest(model=model):
+                r = self.runner(model)
+                self.assertTrue(r.tuning_applies())
+                spawned = []
+                with mock.patch.object(Runner, "_spawn", lambda self, argv, **kw: spawned.append(argv) or FakeProc()), \
+                        mock.patch.object(Runner, "stop_own_server_for_tuning"), mock.patch.object(Runner, "_cli", lambda self, *a: list(a)):
+                    r.tune()
+                self.assertEqual(len(spawned), 1, "the launch ran the tune")
+                self.assertEqual(spawned[0][:2], ["tune", "auto"])
+                self.assertIn("thorough", spawned[0])
+                self.assertIsNotNone(r.tune_word, "the launch has a result of the tune to report")
+                self.assertFalse([t for t in self.texts() if "Tuning skipped" in t])
 
     def test_a_model_with_no_tuning_settings_says_so_in_one_line_and_never_says_tuned(self):
         for model in ("Compact", "Balanced", "Ultra"):                              # the .strata builds
