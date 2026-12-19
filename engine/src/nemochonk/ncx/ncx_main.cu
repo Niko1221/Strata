@@ -209,6 +209,9 @@ struct Engine {
     size_t wscratch_elems = 0;
     bf16* d_lm_scratch = nullptr;   // lm_head dequant scratch (only when more than 8 logit rows are asked)
     ncx::ExpDesc* d_tab = nullptr;  // [512] per-group table in POOL mode
+    ncx::ExpDesc* h_tab_ring = nullptr;  // sp-moe: pinned staging rings of the decode-step table / pair list (see pool_group)
+    int* h_pairs_ring = nullptr;
+    int ring_i = 0;
     int* d_pairs = nullptr;         // pair list scratch
     int32_t* h_ids = nullptr;       // pinned [Tmax*10]
     size_t planned_bytes = 0, used_scratch = 0;
@@ -810,6 +813,8 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     d_tab = dalloc<ncx::ExpDesc>(NEXP);
     d_pairs = dalloc<int>((size_t)Tmax * TOPK);
     CK(cudaMallocHost(&h_ids, (size_t)Tmax * TOPK * 4));
+    CK(cudaMallocHost(&h_tab_ring, (size_t)16 * NEXP * sizeof(ncx::ExpDesc)));
+    CK(cudaMallocHost(&h_pairs_ring, (size_t)16 * 128 * sizeof(int)));
     used_scratch = 0;
     {
         size_t fb = 0, tb = 0;
@@ -1083,19 +1088,36 @@ int Engine::pick_victim(const std::vector<char>& protect, bool hot_region, uint3
 
 // MoE routed branch in POOL mode: needs the router ids on the host
 void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::vector<int>>& by_e, int base_g, int T) {
-    (void)T;
-    std::vector<ncx::ExpDesc> tab((size_t)NEXP, ncx::ExpDesc{nullptr, 0, 0, 0, 0});
-    std::vector<int> pairs;
+    // sp-moe: a decode step (T <= 8) stages the table and the pair list in PINNED ring buffers: cudaMemcpyAsync from pageable memory is staged by the driver and
+    // blocks the host for ~10-20 us each (2 per layer, 28 layers), while the GPU idles behind it. The ring is safe because the host waits for the router ids of every layer
+    // (all earlier copies have run by then) and a layer makes at most 3 calls. Prefill groups keep the pageable path (several groups per layer, no wait between them).
+    const bool ring = (T <= 8) && h_tab_ring != nullptr;
+    std::vector<ncx::ExpDesc> tab_v;
+    std::vector<int> pairs_v;
+    ncx::ExpDesc* tab = nullptr;
+    int* pairs = nullptr;
+    int npairs = 0;
+    if (ring) {
+        ring_i = (ring_i + 1) & 15;
+        tab = h_tab_ring + (size_t)ring_i * NEXP;
+        pairs = h_pairs_ring + (size_t)ring_i * 128;
+    } else {
+        tab_v.assign((size_t)NEXP, ncx::ExpDesc{nullptr, 0, 0, 0, 0});
+        pairs_v.reserve((size_t)T * TOPK);
+        tab = tab_v.data();
+    }
+    if (ring) for (int e = 0; e < NEXP; ++e) tab[e] = ncx::ExpDesc{nullptr, 0, 0, 0, 0};
     for (int e : experts) {
         const int g = base_g + e;
         ncx::ExpDesc d = h_tab_meta[(size_t)g];
         d.base = tier.d_pool + tier.slot_off[(size_t)tier.res[(size_t)g]];
         tab[(size_t)e] = d;
-        for (int p : by_e[(size_t)e]) pairs.push_back(p);
+        for (int p : by_e[(size_t)e]) { if (ring) pairs[npairs++] = p; else pairs_v.push_back(p); }
     }
-    CK(cudaMemcpyAsync(d_tab, tab.data(), tab.size() * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice, st));
-    CK(cudaMemcpyAsync(d_pairs, pairs.data(), pairs.size() * 4, cudaMemcpyHostToDevice, st));
-    ncx::launch_expert_pairs(d_tab, d_topk_ids, d_pairs, (int)pairs.size(), TOPK, CLAMP, d_e8p, xs, st);
+    if (!ring) { pairs = pairs_v.data(); npairs = (int)pairs_v.size(); }
+    CK(cudaMemcpyAsync(d_tab, tab, (size_t)NEXP * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice, st));
+    CK(cudaMemcpyAsync(d_pairs, pairs, (size_t)npairs * 4, cudaMemcpyHostToDevice, st));
+    ncx::launch_expert_pairs(d_tab, d_topk_ids, d_pairs, npairs, TOPK, CLAMP, d_e8p, xs, st);
 }
 
 void Engine::run_moe_pool(Layer& l, int T, int phase) {

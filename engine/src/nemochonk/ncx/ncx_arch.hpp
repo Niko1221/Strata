@@ -124,6 +124,7 @@ inline ArchConfig arch_table(ArchClass c) {
             // sp-moe 12-19: the dp4a expert path (ncx_sm86_experts.cuh, 16-bit activation planes) was Ampere-only; on the PRO 6000 it is 2x faster than the float
             // kernels per layer call (kbench T=1 mixed 70 -> 25.5 us, T=5 173 -> 64 us) and moves pool-mode decode (30 GiB cap, ~5090) 137 -> 172 tok/s, prefill 601 -> 1269.
             k.expert_i8 = 2;
+            k.grouped_prefill = true;  // sp-moe 12-19: TF32 tensor-core experts grouped by expert for prefill chunks, now also in pool mode: 5090 4096-token prefill 1422 -> 2025 (tmax 1024), 2746 (tmax 4096)
             k.source = "RTX PRO 6000 Blackwell (188 SMs, 128 MB L2) 12-18: kbench + bench; sp-moe 12-19: dp4a experts";
             break;
         case ArchClass::BW_SMALL:
@@ -134,6 +135,7 @@ inline ArchConfig arch_table(ArchClass c) {
             k.measured = true;
             k.default_tmax = 1024;
             k.expert_i8 = 2;  // sp-moe 12-19: dp4a experts as BW-big (same sm_120 ISA; golden per class below)
+            k.grouped_prefill = true;  // sp-moe 12-19, see BW-big
             k.source = "RTX 5080/5070 Ti/5070/5060 Ti (Vast, nc-vast 12-18): pool mode is copy/miss bound; prefill chunk 1024; CPU experts only on slow host links; sp-moe 12-19: dp4a experts";
             break;
         case ArchClass::ADA:
@@ -141,6 +143,7 @@ inline ArchConfig arch_table(ArchClass c) {
             k.measured = true;
             k.default_tmax = 1024;
             k.expert_i8 = 2;  // sp-moe 12-19: dp4a experts as Ampere / BW-big
+            k.grouped_prefill = true;  // sp-moe 12-19, see BW-big
             k.cpu_off_pool_frac = 0.35;  // 4090 (24 GiB): the pool holds 40% of the Compact experts and the copy path wins (93 vs 63 tok/s with CPU experts); its host-link probe varies 10-23 GB/s with the load of the shared host
             k.source = "RTX 4090/4070 Ti (Vast, nc-vast 12-18): pool mode is copy/miss bound; prefill chunk 1024; CPU experts only on slow host links";
             break;
@@ -150,6 +153,7 @@ inline ArchConfig arch_table(ArchClass c) {
             k.measured = true;
             k.source = "RTX 3090 sm_86 (82 SMs, 6 MiB L2, PCIe4 x16) nc-sm86 12-18";
             k.expert_i8 = 2;
+            k.grouped_prefill = true;  // sp-moe 12-19: 3090 4096-token prefill 745 -> 1192 (tmax 1024), 1469 (tmax 4096); PCIe bound after that
             k.cpu_off_pool_frac = 0.35;  // 3090 Compact: pool 40% of the experts, copy path 90.7 tok/s vs CPU experts 83.7-85.5
             k.w1_rows_per_warp = 2;
             k.w2_passes = 2;
