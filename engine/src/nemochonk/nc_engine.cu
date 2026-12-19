@@ -60,6 +60,40 @@ static inline bool nc_hip_generic_cold_ok(bool is_kquant) {
         }                                                                       \
     } while (0)
 
+// Routed-expert tensors are host-resident unless promoted into a VRAM LRU slot; everything else uploaded to the GPU
+// is dense. token_embd.weight is also host-resident (staged per prompt token), so it does not consume VRAM either.
+static inline bool nc_gguf_is_routed_expert_tensor(const std::string& name) {
+    return name.find("ffn_up_exps.") != std::string::npos ||
+           name.find("ffn_down_exps.") != std::string::npos ||
+           name.find("ffn_gate_exps.") != std::string::npos;
+}
+
+// Split a GGUF directory's tensor bytes into resident dense weights and routed-expert bodies. MXFP4_BLK dense
+// linears are converted to BF16 at upload, so count their BF16 footprint for the prefill-chunk VRAM headroom.
+static void nc_gguf_account_vram(const NcGgufDir& src, size_t& dense_bytes, size_t& expert_bytes,
+                                 bool skip_output = false) {
+    for (const auto& kv : src.tensors()) {
+        const GgufTensorInfo& ti = kv.second;
+        if (nc_gguf_is_routed_expert_tensor(kv.first)) {
+            expert_bytes += (size_t)ti.nbytes;
+            continue;
+        }
+        if (kv.first == "token_embd.weight") continue;
+        // An external MTP GGUF shares the trunk's output head; its own output.weight is never uploaded.
+        if (skip_output && kv.first == "output.weight") continue;
+        size_t nb = (size_t)ti.nbytes;
+        if (ti.qtype == NcQuantType::MXFP4_BLK && ti.dims.size() >= 2) {
+            const size_t K = (size_t)ti.dims[0];
+            const size_t N = (size_t)ti.dims[1];
+            if (K > 0 && N > 0) {
+                const size_t bf16_b = N * K * 2u;
+                if (bf16_b > nb) nb = bf16_b;
+            }
+        }
+        dense_bytes += nb;
+    }
+}
+
 static inline uint16_t host_f32_to_bf16(float x) {
     uint32_t u = 0;
     std::memcpy(&u, &x, sizeof(u));
@@ -3701,8 +3735,12 @@ struct NcEngine::Impl {
                     if (use_pcie_cold && (m.slices[(size_t)e].fmt == ExpertFmt::MXFP4 || m.slices[(size_t)e].fmt == ExpertFmt::KQUANT)) {
                         plan.cold_pcie.push_back({e, std::move(cb)});
                     } else {
-                        for (size_t i = 0; i < cb.size(); i += 8) {
-                            int c = (int)std::min<size_t>(8, cb.size() - i);
+                        // K-quant AVX-512 rows decode each weight tile once for the whole token batch, so batch up to
+                        // 32 CPU hits per expert instead of 8 (less host weight traffic and unpack work on prefill).
+                        const size_t cpu_group_step =
+                            (m.slices[(size_t)e].fmt == ExpertFmt::KQUANT && nc_cpu_has_avx512()) ? (size_t)NC_KQUANT_MAX_GROUP : 8u;
+                        for (size_t i = 0; i < cb.size(); i += cpu_group_step) {
+                            int c = (int)std::min<size_t>(cpu_group_step, cb.size() - i);
                             CpuExpertGroup cg;
                             cg.fmt       = m.slices[(size_t)e].fmt;
                             cg.w1_qtype  = m.w1_qtype;
@@ -4841,25 +4879,54 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             size_t rb = (size_t)(opts.vram_reserve_gib * 1024.0 * 1024.0 * 1024.0);
             if (fb > rb) sum_free_b += (fb - rb);
         }
-        size_t model_bytes = 0;
+        // Routed experts can live in host RAM / be promoted on demand, so only resident dense weights consume
+        // guaranteed VRAM. Counting the full expert payload here collapsed auto-chunk to 256 on 12-16 GB cards
+        // and forced every prefill chunk to stream nearly every expert from host RAM again.
+        size_t dense_bytes = 0;
+        size_t expert_bytes = 0;
         if (impl_->is_strata) {
-            model_bytes = (size_t)(impl_->strata_file.section_bytes(1) + impl_->strata_file.section_bytes(4));
+            dense_bytes = (size_t)impl_->strata_file.section_bytes(1);
+            expert_bytes = (size_t)impl_->strata_file.section_bytes(4);
+            if (impl_->has_mtp_strata) {
+                dense_bytes += (size_t)impl_->mtp_strata_file.section_bytes(1);
+                expert_bytes += (size_t)impl_->mtp_strata_file.section_bytes(4);
+            }
         } else if (impl_->is_gguf) {
-            for (const auto& kv : impl_->gguf.tensors()) model_bytes += (size_t)kv.second.nbytes;
+            nc_gguf_account_vram(impl_->gguf, dense_bytes, expert_bytes);
+            if (impl_->has_mtp_gguf) nc_gguf_account_vram(impl_->mtp_gguf, dense_bytes, expert_bytes, true);
         } else {
-            for (const auto& kv : impl_->st.tensors) model_bytes += kv.second.nbytes;
+            for (const auto& kv : impl_->st.tensors) dense_bytes += (size_t)kv.second.nbytes;
         }
         const size_t kv_row_b = nc_kv_row_bytes(cfg_.head_dim, opts.kv_type);
         const size_t kv_est = (size_t)opts.max_ctx * (size_t)cfg_.num_dsa_layers *
                               (2u * kv_row_b + (size_t)cfg_.dsa_head_dim * 2u);
-        const size_t need_b = model_bytes + kv_est;
-        const size_t headroom = (sum_free_b > need_b) ? (sum_free_b - need_b) : 0;
+        const size_t need_b = dense_bytes + kv_est;
+        size_t headroom = (sum_free_b > need_b) ? (sum_free_b - need_b) : 0;
+        // If every expert already fits in the free VRAM, reserve their slots before sizing the activation scratch
+        // so a large-capacity card does not evict experts just to grow the chunk. When experts spill to host RAM
+        // (the common 12-24 GB case) the headroom above the dense+KV footprint is available to activation buffers.
+        const bool experts_fit_vram = (expert_bytes > 0 && expert_bytes < headroom);
+        if (experts_fit_vram) headroom -= expert_bytes;
         const bool allow_1024 = (opts.peer_device >= 0 || n_gpus > 1 || sum_free_b >= (20ULL << 30));
         if (headroom >= (8ULL << 30))                                        Tmax = 4096;
         else if (headroom >= (4ULL << 30))                                   Tmax = 2048;
         else if (headroom >= (1536ULL << 20) || (allow_1024 && sum_free_b >= (12ULL << 30))) Tmax = 1024;
         else                                                                 Tmax = 256;
         if ((impl_->is_strata || impl_->has_mtp_strata) && Tmax > 1024) Tmax = 1024;
+        // Host-offloaded MoE: the CPU pool dominates prefill and its intermediate buffers (T*K*I) stop fitting the
+        // last-level cache above ~512 tokens, while each extra chunk token also costs VRAM expert slots. Measured on
+        // 9950X3D + RTX 3080 Ti: 512 beat 1024/2048 by 5-10% with --elastic and beat 2048 without it. Cards where
+        // all experts fit VRAM keep the larger chunks above.
+        if (expert_bytes > 0 && !experts_fit_vram && Tmax > 512) Tmax = 512;
+        if (!opts.quiet) {
+            std::fprintf(stderr,
+                         "[nc]   auto chunk=%d: free=%.2f GiB, dense=%.2f GiB, kv_est=%.2f GiB, headroom=%.2f GiB, experts=%.2f GiB\n",
+                         Tmax, (double)sum_free_b / (1024.0 * 1024.0 * 1024.0),
+                         (double)dense_bytes / (1024.0 * 1024.0 * 1024.0),
+                         (double)kv_est / (1024.0 * 1024.0 * 1024.0),
+                         (double)headroom / (1024.0 * 1024.0 * 1024.0),
+                         (double)expert_bytes / (1024.0 * 1024.0 * 1024.0));
+        }
     }
     opts_.max_chunk = Tmax;
     // Opt-in: only the routed MoE needs the whole prefill chunk (it amortizes cold-expert transfers); the mixer, the

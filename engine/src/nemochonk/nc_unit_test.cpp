@@ -664,6 +664,111 @@ static void fill_valid_kquant(NcQuantType qt, uint8_t* dst, int rows, int K, std
     }
 }
 
+// AVX-512 VNNI K-quant CPU rows must be bit-identical to the AVX2+FMA multi-token kernels.
+static bool test_kquant_cpu_avx512_parity() {
+    if (!nc_cpu_has_avx512()) {
+        std::printf("[SKIP] K-quant CPU AVX-512 parity: AVX-512 VNNI not available at runtime\n");
+        return true;
+    }
+    if (!nc_cpu_has_avx2()) {
+        std::printf("[SKIP] K-quant CPU AVX-512 parity: AVX2 reference tier not available\n");
+        return true;
+    }
+    std::mt19937 rng(20261219);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    const NcQuantType qts[5] = {
+        NcQuantType::Q4_K, NcQuantType::Q6_K, NcQuantType::Q5_K, NcQuantType::Q3_K, NcQuantType::Q8_0
+    };
+    const int K_list[3] = {768, 4096, 32};
+    bool ok = true;
+    int total_checks = 0, total_mismatch = 0;
+    for (NcQuantType qt : qts) {
+        const int nK = (qt == NcQuantType::Q8_0) ? 3 : 2;
+        for (int ki = 0; ki < nK; ++ki) {
+            const int K = K_list[ki];
+            if (qt != NcQuantType::Q8_0 && K == 32) continue;
+            const int N = 4;
+            const size_t rb = nc_qtype_row_bytes(qt, K);
+            std::vector<uint8_t> weights((size_t)N * rb);
+            fill_valid_kquant(qt, weights.data(), N, K, rng);
+            for (int cnt = 1; cnt <= NC_KQUANT_MAX_GROUP; ++cnt) {
+                std::vector<float> act_f32((size_t)cnt * K);
+                std::vector<NcCpuActQ8_1> acts((size_t)cnt * (size_t)(K / 32));
+                for (float& x : act_f32) x = dist(rng);
+                for (int m = 0; m < cnt; ++m) {
+                    nc_quant_f32_to_q8_1_cpu(act_f32.data() + (size_t)m * K,
+                                             acts.data() + (size_t)m * (size_t)(K / 32), K);
+                }
+                const NcCpuActQ8_1* ptrs[NC_KQUANT_MAX_GROUP] = {};
+                for (int m = 0; m < cnt; ++m) ptrs[m] = acts.data() + (size_t)m * (size_t)(K / 32);
+                for (int r = 0; r < N; ++r) {
+                    const uint8_t* row = weights.data() + (size_t)r * rb;
+                    float ref[NC_KQUANT_MAX_GROUP] = {}, got[NC_KQUANT_MAX_GROUP] = {};
+                    nc_kquant_row_multi_tok_cpu_isa(1, qt, row, ptrs, cnt, K, ref);
+                    nc_kquant_row_multi_tok_cpu_isa(3, qt, row, ptrs, cnt, K, got);
+                    for (int m = 0; m < cnt; ++m) {
+                        uint32_t a = 0, b = 0;
+                        std::memcpy(&a, &ref[m], 4);
+                        std::memcpy(&b, &got[m], 4);
+                        ++total_checks;
+                        if (a != b) {
+                            ++total_mismatch;
+                            if (total_mismatch <= 8) {
+                                std::printf("[FAIL] K-quant AVX-512 parity %s K=%d cnt=%d row=%d tok=%d: avx2=%.9g avx512=%.9g\n",
+                                            nc_qtype_name(qt), K, cnt, r, m, ref[m], got[m]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ok &= (total_mismatch == 0);
+    std::printf("[%s] K-quant CPU AVX-512 vs AVX2 bit parity: checks=%d mismatches=%d\n",
+                ok ? "PASS/CHECK" : "FAIL", total_checks, total_mismatch);
+
+    // The CPU pool must evaluate a 32-token K-quant group identically to four 8-token groups (tokens are independent).
+    {
+        const int L = 768, I = 1024, T = NC_KQUANT_MAX_GROUP;
+        const size_t w1b = (size_t)I * nc_qtype_row_bytes(NcQuantType::Q4_K, L);
+        const size_t w2b = (size_t)L * nc_qtype_row_bytes(NcQuantType::Q6_K, I);
+        std::vector<uint8_t> w1(w1b), w2(w2b);
+        fill_valid_kquant(NcQuantType::Q4_K, w1.data(), I, L, rng);
+        fill_valid_kquant(NcQuantType::Q6_K, w2.data(), L, I, rng);
+        std::vector<float> lat((size_t)T * L);
+        for (float& x : lat) x = dist(rng);
+        std::vector<float> out32((size_t)T * L, 0.0f), out8((size_t)T * L, 0.0f);
+        CpuMxfp4Pool pool(4);
+        CpuExpertGroup g32{};
+        g32.fmt = ExpertFmt::KQUANT; g32.w1_qtype = NcQuantType::Q4_K; g32.w2_qtype = NcQuantType::Q6_K;
+        g32.w1_packed = w1.data(); g32.w2_packed = w2.data(); g32.count = T;
+        for (int t = 0; t < T; ++t) { g32.token_idx[t] = t; g32.weight[t] = 0.75f; }
+        pool.run_groups(&g32, 1, lat.data(), out32.data(), T, L, I, 16.0f);
+        CpuExpertGroup g8[4] = {};
+        for (int g = 0; g < 4; ++g) {
+            g8[g].fmt = ExpertFmt::KQUANT; g8[g].w1_qtype = NcQuantType::Q4_K; g8[g].w2_qtype = NcQuantType::Q6_K;
+            g8[g].w1_packed = w1.data(); g8[g].w2_packed = w2.data(); g8[g].count = 8;
+            for (int j = 0; j < 8; ++j) {
+                const int t = g * 8 + j;
+                g8[g].token_idx[j] = t; g8[g].weight[j] = 0.75f;
+            }
+        }
+        pool.run_groups(g8, 4, lat.data(), out8.data(), T, L, I, 16.0f);
+        int pool_mismatch = 0;
+        for (size_t i = 0; i < out32.size(); ++i) {
+            uint32_t a = 0, b = 0;
+            std::memcpy(&a, &out32[i], 4);
+            std::memcpy(&b, &out8[i], 4);
+            if (a != b) ++pool_mismatch;
+        }
+        const bool pool_ok = (pool_mismatch == 0);
+        std::printf("[%s] K-quant CPU pool 32-token group vs 4x8 groups: mismatches=%d\n",
+                    pool_ok ? "PASS/CHECK" : "FAIL", pool_mismatch);
+        ok &= pool_ok;
+    }
+    return ok;
+}
+
 static bool test_kquant_cuda_and_cpu_parity() {
     std::mt19937 rng(202607);
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
@@ -3864,6 +3969,7 @@ int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
     ok &= test_auto_cpu_threads();
+    ok &= test_kquant_cpu_avx512_parity();
     ok &= test_f32_to_bf16_cpu();
     ok &= test_mxfp4_cpu_gpu_parity();
     ok &= test_grouped_gpu_vs_cpu_mxfp4();

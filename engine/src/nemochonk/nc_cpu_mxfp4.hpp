@@ -30,7 +30,12 @@ struct NcCpuActQ8_1 {
     int8_t qs[32];
 };
 
-// A grouped CPU expert job: ONE expert evaluated across `count` (1..8) tokens in one pass over weight bytes!
+// Maximum token batch for one CPU expert job. Non-K-quant paths use groups of up to 8 tokens; the K-quant
+// kernels loop over up to 32 tokens per decoded weight tile (used when the AVX-512 tier is active).
+constexpr int NC_KQUANT_MAX_GROUP = 32;
+
+// A grouped CPU expert job: ONE expert evaluated across `count` tokens in one pass over weight bytes!
+// `count` is 1..8 for MXFP4/S_K/STRATA_MIXED, 1..NC_KQUANT_MAX_GROUP for K-quant groups.
 struct CpuExpertGroup {
     ExpertFmt fmt = ExpertFmt::MXFP4;
     NcQuantType w1_qtype = NcQuantType::MXFP4_OCP;
@@ -42,9 +47,9 @@ struct CpuExpertGroup {
     const uint8_t* e8p_table = nullptr;  // 256x8 E8P codebook for STRATA_MIXED S2_E8P
     uint8_t w1_code = 9;                 // STRATA_MIXED: 9=MXFP4, 3=S3_K, 7=S2_E8P
     uint8_t w2_code = 9;                 // STRATA_MIXED: 9=MXFP4, 3=S3_K, 7=S2_E8P
-    int count = 0;                       // 1..8 tokens hitting this expert
-    int token_idx[8] = {};
-    float weight[8]  = {};
+    int count = 0;                       // 1..8 tokens, or up to NC_KQUANT_MAX_GROUP for K-quant
+    int token_idx[NC_KQUANT_MAX_GROUP] = {};
+    float weight[NC_KQUANT_MAX_GROUP]  = {};
 };
 
 // Backwards-compatible single-token task helper (used by unit tests)
@@ -58,9 +63,10 @@ struct CpuExpertTask {
     int            token_idx = 0;
 };
 
-// Active CPU ISA name ("avx2-fma", "neon", or "scalar")
+// Active CPU ISA name ("avx512-vnni", "avx2-fma", "neon", or "scalar")
 const char* active_mxfp4_cpu_isa() noexcept;
 bool nc_cpu_has_avx2() noexcept;
+bool nc_cpu_has_avx512() noexcept;
 
 // Logical CPUs this process may run on: its affinity mask on Linux (a container cpuset, taskset, numactl),
 // std::thread::hardware_concurrency() elsewhere. Always >= 1.
@@ -75,6 +81,12 @@ void nc_f32_to_bf16_cpu(const float* src, uint16_t* dst, size_t n) noexcept;
 float nc_kquant_dot_q8_1_cpu(NcQuantType qt, const uint8_t* row, const NcCpuActQ8_1* act, int K) noexcept;
 void nc_kquant_row_multi_tok_cpu(NcQuantType qt, const uint8_t* row,
                                  const NcCpuActQ8_1* const* act_ptrs, int cnt, int K, float* out_m) noexcept;
+// Explicit ISA selection for parity tests and benchmarking: 0 = scalar, 1 = AVX2+FMA, 2 = fastest supported tier
+// (AVX-512 VNNI only for Q6_K, AVX2 for the other K-quants), 3 = force AVX-512 VNNI for every K-quant.
+// Supports up to NC_KQUANT_MAX_GROUP tokens. Falls back to the best supported tier at or below `isa` when a tier
+// is unavailable on this CPU/build.
+void nc_kquant_row_multi_tok_cpu_isa(int isa, NcQuantType qt, const uint8_t* row,
+                                     const NcCpuActQ8_1* const* act_ptrs, int cnt, int K, float* out_m) noexcept;
 
 class CpuMxfp4Pool {
 public:
@@ -211,6 +223,20 @@ void nc_q3k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* cons
 void nc_q8_0_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
                                      int cnt, int K, float* out_m) noexcept;
 void nc_f32_to_bf16_avx2_impl(const float* src, uint16_t* dst, size_t n) noexcept;
+#endif
+
+// Internal AVX-512 VNNI hooks (compiled in nc_cpu_mxfp4_avx512.cpp, called only when nc_cpu_has_avx512())
+#if defined(NC_HAVE_AVX512_TU)
+void nc_q4k_row_multi_tok_avx512_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                      int cnt, int K, float* out_m) noexcept;
+void nc_q6k_row_multi_tok_avx512_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                      int cnt, int K, float* out_m) noexcept;
+void nc_q5k_row_multi_tok_avx512_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                      int cnt, int K, float* out_m) noexcept;
+void nc_q3k_row_multi_tok_avx512_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                      int cnt, int K, float* out_m) noexcept;
+void nc_q8_0_row_multi_tok_avx512_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                       int cnt, int K, float* out_m) noexcept;
 #endif
 
 }  // namespace strata::nemochonk

@@ -63,7 +63,41 @@ bool nc_cpu_has_avx2() noexcept {
 #endif
 }
 
+bool nc_cpu_has_avx512() noexcept {
+#if defined(NC_HAVE_AVX512_TU)
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    int regs[4] = {0, 0, 0, 0};
+    __cpuid(regs, 0);
+    if (regs[0] < 7) return false;
+    __cpuid(regs, 1);
+    const bool osxsave = (regs[2] & (1 << 27)) != 0;
+    const bool avx     = (regs[2] & (1 << 28)) != 0;
+    const bool f16c    = (regs[2] & (1 << 29)) != 0;
+    const bool fma     = (regs[2] & (1 << 12)) != 0;
+    if (!osxsave || !avx || !f16c || !fma) return false;
+    const unsigned long long xcr0 = _xgetbv(0);
+    if ((xcr0 & 0xE6ULL) != 0xE6ULL) return false;   // SSE + AVX + opmask + ZMM_Hi256 + Hi16_ZMM
+    __cpuidex(regs, 7, 0);
+    const bool f512  = (regs[1] & (1 << 16)) != 0;  // AVX512F
+    const bool dq512 = (regs[1] & (1 << 17)) != 0;  // AVX512DQ
+    const bool bw512 = (regs[1] & (1 << 30)) != 0;  // AVX512BW
+    const bool vl512 = (regs[1] & (1U << 31)) != 0; // AVX512VL
+    const bool vnni  = (regs[2] & (1 << 11)) != 0;  // AVX512VNNI
+    return f512 && dq512 && bw512 && vl512 && vnni;
+#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+    return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
+           __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512dq") &&
+           __builtin_cpu_supports("avx512vnni");
+#else
+    return false;
+#endif
+#else
+    return false;
+#endif
+}
+
 const char* active_mxfp4_cpu_isa() noexcept {
+    if (nc_cpu_has_avx512()) return "avx512-vnni";
     if (nc_cpu_has_avx2()) return "avx2-fma";
 #if defined(__aarch64__) || defined(_M_ARM64)
     return "neon";
@@ -173,7 +207,7 @@ static void gemm_s2_e8p_q8_1_cpu(bool use_avx2, const uint8_t* weights, const ui
     const size_t x_stride = ncols >> 6;
     for (size_t r = 0; r < nrows; ++r) {
         const uint8_t* row = weights + r * row_bytes;
-        float acc[8] = {};
+        float acc[NC_KQUANT_MAX_GROUP] = {};
         for (size_t s = 0; s < n_sb; ++s) {
             const uint8_t* blk = row + s * 70u;
             const float D = nc_dq::fp16_to_f32(nc_dq::rd_u16(blk));
@@ -351,7 +385,7 @@ inline void quant_f32_to_q8_1_scalar(const float* x, NcCpuActQ8_1* out, int K) n
 inline void kquant_row_multi_tok_scalar(NcQuantType qt, const uint8_t* row,
                                         const NcCpuActQ8_1* const* act_ptrs, int cnt, int K,
                                         float* out_m) noexcept {
-    float acc[8] = {};
+    float acc[NC_KQUANT_MAX_GROUP] = {};
     if (qt == NcQuantType::Q4_K) {
         const int nsb = K >> 8;
         for (int sb = 0; sb < nsb; ++sb) {
@@ -922,10 +956,30 @@ void nc_f32_to_bf16_cpu(const float* src, uint16_t* dst, size_t n) noexcept {
     }
 }
 
-void nc_kquant_row_multi_tok_cpu(NcQuantType qt, const uint8_t* row,
-                                 const NcCpuActQ8_1* const* act_ptrs, int cnt, int K, float* out_m) noexcept {
+void nc_kquant_row_multi_tok_cpu_isa(int isa, NcQuantType qt, const uint8_t* row,
+                                     const NcCpuActQ8_1* const* act_ptrs, int cnt, int K, float* out_m) noexcept {
+    if (isa == 3 && nc_cpu_has_avx512()) {
+#if defined(NC_HAVE_AVX512_TU)
+        // Force the AVX-512 kernels for the parity tests (production dispatch picks the fastest tier per type).
+        switch (qt) {
+            case NcQuantType::Q4_K: nc_q4k_row_multi_tok_avx512_impl(row, act_ptrs, cnt, K, out_m); return;
+            case NcQuantType::Q6_K: nc_q6k_row_multi_tok_avx512_impl(row, act_ptrs, cnt, K, out_m); return;
+            case NcQuantType::Q5_K: nc_q5k_row_multi_tok_avx512_impl(row, act_ptrs, cnt, K, out_m); return;
+            case NcQuantType::Q3_K: nc_q3k_row_multi_tok_avx512_impl(row, act_ptrs, cnt, K, out_m); return;
+            case NcQuantType::Q8_0: nc_q8_0_row_multi_tok_avx512_impl(row, act_ptrs, cnt, K, out_m); return;
+            default: break;
+        }
+#endif
+    }
+    if (isa >= 2 && nc_cpu_has_avx512()) {
+#if defined(NC_HAVE_AVX512_TU)
+        // Microbenchmarks on the 9950X3D: the 512-bit Q4_K/Q5_K/Q3_K/Q8_0 kernels are slower than the 256-bit
+        // AVX2 kernels (extra unpack + dual-half horizontal sums; +4..23% for AVX2); only Q6_K wins (~+4%).
+        if (qt == NcQuantType::Q6_K) { nc_q6k_row_multi_tok_avx512_impl(row, act_ptrs, cnt, K, out_m); return; }
+#endif
+    }
+    if (isa >= 1 && nc_cpu_has_avx2()) {
 #if defined(NC_HAVE_AVX2_TU)
-    if (nc_cpu_has_avx2()) {
         switch (qt) {
             case NcQuantType::Q4_K: nc_q4k_row_multi_tok_avx2_impl(row, act_ptrs, cnt, K, out_m); return;
             case NcQuantType::Q6_K: nc_q6k_row_multi_tok_avx2_impl(row, act_ptrs, cnt, K, out_m); return;
@@ -934,9 +988,14 @@ void nc_kquant_row_multi_tok_cpu(NcQuantType qt, const uint8_t* row,
             case NcQuantType::Q8_0: nc_q8_0_row_multi_tok_avx2_impl(row, act_ptrs, cnt, K, out_m); return;
             default: break;
         }
-    }
 #endif
+    }
     kquant_row_multi_tok_scalar(qt, row, act_ptrs, cnt, K, out_m);
+}
+
+void nc_kquant_row_multi_tok_cpu(NcQuantType qt, const uint8_t* row,
+                                 const NcCpuActQ8_1* const* act_ptrs, int cnt, int K, float* out_m) noexcept {
+    nc_kquant_row_multi_tok_cpu_isa(2, qt, row, act_ptrs, cnt, K, out_m);
 }
 
 float nc_kquant_dot_q8_1_cpu(NcQuantType qt, const uint8_t* row, const NcCpuActQ8_1* act, int K) noexcept {
@@ -1291,11 +1350,11 @@ void CpuMxfp4Pool::run_single_range(int tid) {
             } else if (grp.fmt == ExpertFmt::KQUANT) {
                 const size_t rb = nc_qtype_row_bytes(grp.w1_qtype, H);
                 const size_t kq_per_H = static_cast<size_t>(H >> 5);
-                const NcCpuActQ8_1* act_ptrs[8];
+                const NcCpuActQ8_1* act_ptrs[NC_KQUANT_MAX_GROUP];
                 for (int m = 0; m < cnt; ++m) {
                     act_ptrs[m] = kq_x_q8_.data() + static_cast<size_t>(grp.token_idx[m]) * kq_per_H;
                 }
-                float om[8];
+                float om[NC_KQUANT_MAX_GROUP];
                 for (int r = r0; r < r1; ++r) {
                     nc_kquant_row_multi_tok_cpu(grp.w1_qtype, grp.w1_packed + static_cast<size_t>(r) * rb, act_ptrs, cnt, H, om);
                     for (int m = 0; m < cnt; ++m) {
@@ -1521,11 +1580,11 @@ void CpuMxfp4Pool::run_single_range(int tid) {
             } else if (grp.fmt == ExpertFmt::KQUANT) {
                 const size_t rb = nc_qtype_row_bytes(grp.w2_qtype, I);
                 const size_t kq_per_I = static_cast<size_t>(I >> 5);
-                const NcCpuActQ8_1* act_ptrs[8];
+                const NcCpuActQ8_1* act_ptrs[NC_KQUANT_MAX_GROUP];
                 for (int m = 0; m < cnt; ++m) {
                     act_ptrs[m] = kq_inter_q8_.data() + static_cast<size_t>(ioff + m) * kq_per_I;
                 }
-                float om[8];
+                float om[NC_KQUANT_MAX_GROUP];
                 for (int r = r0; r < r1; ++r) {
                     nc_kquant_row_multi_tok_cpu(grp.w2_qtype, grp.w2_packed + static_cast<size_t>(r) * rb, act_ptrs, cnt, I, om);
                     for (int m = 0; m < cnt; ++m) {
