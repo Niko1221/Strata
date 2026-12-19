@@ -8,8 +8,10 @@ import './helpers/isolate-profile.mjs';   // a test run never writes the owner's
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { qwen4MtpChoice } from '../server/qwen4.mjs';
+import { isQwen4Family, qwen4MtpChoice } from '../server/qwen4.mjs';
+import { capture as captureUserArgs, flagValue, merge as mergeUserArgs } from '../server/native-user-args.mjs';
 
 const src = readFileSync(fileURLToPath(new URL('../server/native-control.mjs', import.meta.url)), 'utf8');
 const loadBlock = src.slice(src.indexOf('let drafts=await draftPlan(args,configFile),noSplit=false;'), src.indexOf('const drafterOffer=drafterOfferOf(drafts,config,args)'));
@@ -60,6 +62,41 @@ test('the installer keeps Drafting Auto and fetches only the layer', () => {
   assert.match(src, /const MTP_REPAIR_SUMMARY='The draft layer \(MTP\) is missing; downloading it once so replies use it again…';/);
 });
 
+test('repair and explicit MTP installs carry the existing Qwen4 context to Setup', async () => {
+  const contextFn = src.match(/function qwen4DrafterContext\(args,config\)\{[\s\S]*?^\}/m)?.[0] ?? '';
+  const installFn = src.slice(src.indexOf('async function installMtpLayer('), src.indexOf('/* 0.2.32, the owner\'s "Auto-repair on Load"'));
+  const install = [];
+  const snapshot = { catalog: { families: [{ family: 'qwen4-35b-a3b', sizes: [{ id: 'compact', model: 'Compact' }] }] } };
+  const sourceDirFn = (src.match(/export function mtpSourceDir\(config,native\)\{[\s\S]*?^\}/m)?.[0] ?? '').replace(/^export /, '');
+  const create = new Function('snapshot', 'install', 'emit', 'flagValue', 'captureUserArgs', 'mergeUserArgs',
+    'isQwen4Family', 'dirname', 'basename', 'join', 'existsSync', 'MTP_REPAIR_ON', 'MTP_REPAIR_SUMMARY',
+    `${sourceDirFn}\n${contextFn}\n${installFn}\n${repairFn}\nreturn {repairMtpLayer,installMtpLayer};`);
+  const { repairMtpLayer, installMtpLayer } = create(snapshot, async (_job, args) => install.push(args), () => {},
+    flagValue, captureUserArgs, mergeUserArgs, isQwen4Family, dirname, basename, join, () => true, 'repair on disk', 'repair');
+  const job = { state: 'running' };
+  const args = { model: 'compact' };
+  for (const [words, asked, expected] of [
+    [['--max-context', '32768'], undefined, 32768],
+    [['--max-ctx', '65536'], undefined, 65536],
+    [['--ctx', 32768], 65536, 65536],
+    [['--max-ctx', '--vision', '--max-context', '32768'], '', 32768],
+    [['--max-context', '--vision'], undefined, undefined],
+  ]) {
+    const config = { args: [...words, '--native', join('models', 'Compact.gguf')], vision: true };
+    await repairMtpLayer(job, { ...args, context: asked }, config);
+    await installMtpLayer(job, { ...args, context: asked }, config, { keepRunning: true });
+    assert.equal(install.length, 2);
+    assert.equal(install[0].drafter, undefined);
+    assert.equal(install[1].drafter, 'mtp');
+    assert.equal(install[1].gguf_dir, 'models');
+    for (const payload of install.splice(0)) {
+      assert.equal(payload.context, expected);
+      assert.equal(payload.vision, 'yes');
+      assert.equal(payload.drafterOnly, true);
+    }
+  }
+});
+
 test('a layer file already on the disk (Control: mtp_gb 0) is turned back on without a download', () => {
   assert.match(src, /const MTP_REPAIR_ON='Turning the draft layer \(MTP\) back on: its file is already on this computer, nothing is downloaded…';/);
   assert.match(repairFn, /job\.summary=onDisk\?MTP_REPAIR_ON:MTP_REPAIR_SUMMARY;/);
@@ -70,4 +107,18 @@ test('a failed download never stops the Load and says one plain line', () => {
   assert.match(repairFn, /catch\{if\(job\.state==='running'\)\{job\.drafterNote=MTP_REPAIR_FAILED;emit\(\);\}return false;\}/);
   assert.match(loadBlock, /if\(\(await qwen4RepairPlan\(args,configFile\)\)\?\.mtp_needed===true\)\{job\.drafterNote=job\.drafterNote\?\?MTP_REPAIR_FAILED;\}/);
   assert.match(loadBlock, /job\.summary='Loading the model…';job\.details=undefined;emit\(\);\}/);
+});
+
+test('#9852: the MTP fetch names the folder that holds the tier file, never a Strata conversion folder (metal/<tier>, main/<tier>)', () => {
+  const sourceDirFn = (src.match(/export function mtpSourceDir\(config,native\)\{[\s\S]*?^\}/m)?.[0] ?? '').replace(/^export /, '');
+  assert.ok(sourceDirFn.length > 0);
+  const exists = new Set([join('home', 'mine')]);
+  const mtpSourceDir = new Function('dirname', 'basename', 'existsSync', `${sourceDirFn}\nreturn mtpSourceDir;`)(dirname, basename, p => exists.has(p));
+  const fam = join('models', 'qwen4-35b-a3b');
+  assert.equal(mtpSourceDir({}, join(fam, 'metal', 'compact', 'Qwen4-35B-A3B-Compact.gguf')), fam);
+  assert.equal(mtpSourceDir({}, join(fam, 'main', 'balanced', 'Qwen4-35B-A3B-Balanced.gguf')), fam);
+  assert.equal(mtpSourceDir({}, join('own', 'ggufs', 'Qwen4-UD-Q4_K_XL-00001-of-00002.gguf')), join('own', 'ggufs'));
+  assert.equal(mtpSourceDir({ own_gguf_dir: join('home', 'mine') }, join(fam, 'main', 'compact', 'C.gguf')), join('home', 'mine'));
+  assert.equal(mtpSourceDir({ own_gguf_dir: join('gone') }, join(fam, 'metal', 'compact', 'C.gguf')), fam, 'a remembered folder that is gone is not used');
+  assert.equal(mtpSourceDir({}, ''), undefined);
 });
