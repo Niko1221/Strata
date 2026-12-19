@@ -298,6 +298,8 @@ class Structured(unittest.TestCase):
             {"oneOf": [claim, empty]},
             {"allOf": [claim, {"required": ["claim_text"]}]},
             {"$ref": "#/$defs/claim", "$defs": {"claim": claim}},
+            {"$ref": "#/$defs/claim%20text", "$defs": {"claim text": claim}},
+            {"$ref": "#/$defs/result/oneOf/0", "$defs": {"result": {"oneOf": [claim, {"type": "null"}]}}},
             {"anyOf": [{"$ref": "#/$defs/claim"}, {"anyOf": [empty]}], "$defs": {"claim": claim}},
         ]
         for schema in schemas:
@@ -320,6 +322,11 @@ class Structured(unittest.TestCase):
             {"$ref": "#/$defs/a", "$defs": {"a": {"$ref": "#/$defs/a"}}},   # reference cycle
             {"$ref": "#/$defs/missing", "$defs": {}},
             {"$ref": "#/$defs/s", "$defs": {"s": {"type": "string"}}},
+            {"$ref": "#/$defs/result/oneOf/1", "$defs": {"result": {"oneOf": [obj, {"type": "null"}]}}},
+            {"$ref": "#/$defs/result/oneOf/-1", "$defs": {"result": {"oneOf": [obj]}}},
+            {"$ref": "#/$defs/result/oneOf/x", "$defs": {"result": {"oneOf": [obj]}}},
+            {"$ref": "#/$defs/result/oneOf/01", "$defs": {"result": {"oneOf": [obj, obj]}}},
+            {"$ref": "#/$defs/result/oneOf/2", "$defs": {"result": {"oneOf": [obj]}}},
         ]
         with mock.patch.object(self.svc, "load") as load:
             for schema in schemas:
