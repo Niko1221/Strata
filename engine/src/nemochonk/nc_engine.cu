@@ -559,6 +559,9 @@ struct GpuCtx {
     int            cpu_ring_cur = 0;
 
     float*         d_readout_logit = nullptr;
+    __nv_bfloat16* d_df2_taps_tmp = nullptr;    // --gpus 2 remote DFlash2 tap staging [max_ingest_chunk, 5*H]
+    float*         d_df2_readout_tmp = nullptr; // --gpus 2 copy of gl.d_readout_logit [R]
+    cudaEvent_t    ev_df2_tap = nullptr;
     __nv_bfloat16* d_final_norm_w = nullptr;
     NcLinearWeight output_w;
     __nv_bfloat16* d_final_h = nullptr;
@@ -6835,14 +6838,43 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                                   cfg_.wide_max_forget, chunk, H, R, g.stream, pb);
                 }
 
-                if (impl_->dflash2.loaded && g.dev_id == impl_->dflash2.dev_id) {
+                if (impl_->dflash2.loaded) {
                     const int n_cap = std::min(chunk, impl_->dflash2.max_ingest_chunk);
                     const int tok_start = chunk - n_cap;
                     for (int ti = 0; ti < 5; ++ti) {
                         if (b == impl_->dflash2.target_layers[ti]) {
+                            __nv_bfloat16* dst_taps = impl_->dflash2.d_taps_chunk;
+                            const float* ro_ptr = g.d_readout_logit;
+                            if (g.dev_id != impl_->dflash2.dev_id) {
+                                if (!g.d_df2_taps_tmp) {
+                                    g.d_df2_taps_tmp = g.dev_alloc<__nv_bfloat16>((size_t)impl_->dflash2.max_ingest_chunk * 5 * H, err);
+                                    if (!g.d_df2_taps_tmp) return false;
+                                }
+                                if (!g.d_df2_readout_tmp) {
+                                    g.d_df2_readout_tmp = g.dev_alloc<float>((size_t)R, err);
+                                    if (!g.d_df2_readout_tmp) return false;
+                                    auto& gl_ref = impl_->gpus[(size_t)(n_gpus - 1)];
+                                    NC_CUDA_CHECK(cudaMemcpy(g.d_df2_readout_tmp, gl_ref.d_readout_logit,
+                                                             (size_t)R * sizeof(float), cudaMemcpyDefault));
+                                }
+                                if (!g.ev_df2_tap) {
+                                    NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_df2_tap, cudaEventDisableTiming));
+                                }
+                                dst_taps = g.d_df2_taps_tmp;
+                                ro_ptr = g.d_df2_readout_tmp;
+                            }
                             k_df2_capture_taps<<<dim3((H + 255) / 256, n_cap), 256, 0, g.stream>>>(
-                                g.d_streams, g.d_readout_logit, impl_->dflash2.d_taps_chunk,
+                                g.d_streams, ro_ptr, dst_taps,
                                 tok_start, n_cap, ti, H, R, cfg_.is_gguf);
+                            if (g.dev_id != impl_->dflash2.dev_id) {
+                                const size_t pitch = (size_t)5 * H * sizeof(__nv_bfloat16);
+                                NC_CUDA_CHECK(cudaMemcpy2DAsync(
+                                    impl_->dflash2.d_taps_chunk + (size_t)ti * H, pitch,
+                                    g.d_df2_taps_tmp + (size_t)ti * H, pitch,
+                                    (size_t)H * sizeof(__nv_bfloat16), (size_t)n_cap,
+                                    cudaMemcpyDefault, g.stream));
+                                NC_CUDA_CHECK(cudaEventRecord(g.ev_df2_tap, g.stream));
+                            }
                             break;
                         }
                     }
@@ -6861,6 +6893,12 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         auto& gl = impl_->gpus[(size_t)(n_gpus - 1)];
         NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
         if (impl_->dflash2.loaded && gl.dev_id == impl_->dflash2.dev_id) {
+            for (int gi = 0; gi < n_gpus - 1; ++gi) {
+                auto& rg = impl_->gpus[(size_t)gi];
+                if (rg.dev_id != impl_->dflash2.dev_id && rg.ev_df2_tap) {
+                    NC_CUDA_CHECK(cudaStreamWaitEvent(gl.stream, rg.ev_df2_tap, 0));
+                }
+            }
             const int n_cap = std::min(chunk, impl_->dflash2.max_ingest_chunk);
             const int tok_start = chunk - n_cap;
             impl_->dflash2.ingest(n_cap, df2_pos0 + tok_start, gl.stream);
