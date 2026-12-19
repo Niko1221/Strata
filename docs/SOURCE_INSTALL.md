@@ -54,7 +54,7 @@ Clone or extract the source, enter its folder, then run:
 
 On Debian and Ubuntu, the wrapper can offer to install missing system packages through `sudo apt`.
 Other distributions need the equivalent dependencies installed first. Python dependencies use the checkout's
-`.venv`. NVIDIA source builds need the CUDA toolkit; AMD builds need HIP/ROCm. See [Linux details](DETAILS.md#linux).
+`terminal/.venv`. NVIDIA source builds need the CUDA toolkit; AMD builds need HIP/ROCm. See [Linux details](DETAILS.md#linux).
 
 Nix/NixOS users can enter the supplied development environment:
 
@@ -88,11 +88,11 @@ Run against the resulting binary and the matching model config. Use the build in
 [HIP](AMD_HIP.md), [SYCL](INTEL_ARC.md) or [Metal](MAC.md) when changing those backends.
 Follow [contribution validation requirements](../.github/CONTRIBUTING.md) before requesting review.
 
-For the Terminal monitor from a checkout:
+For the Terminal monitor from the repository root after `setup.sh`:
 
 ```bash
-.venv/bin/pip install -r terminal/requirements-monitor.txt
-STRATA_PYTHON="$PWD/.venv/bin/python3" terminal/bin/strata monitor --url http://127.0.0.1:8080
+terminal/.venv/bin/python -m pip install -r terminal/requirements-monitor.txt
+STRATA_PYTHON="$PWD/terminal/.venv/bin/python" terminal/bin/strata monitor --url http://127.0.0.1:8080
 ```
 
 ## From source: Mac
