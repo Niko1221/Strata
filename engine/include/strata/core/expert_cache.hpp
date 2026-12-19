@@ -32,6 +32,10 @@
 
 namespace strata::core {
 
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+class DenseStaging;
+#endif
+
 /// Where one expert's VRAM lives, or -1.  `int32_t` and not a bool because the slot index is what the kernel
 /// needs, and a table that has to be re-derived from a bitmask is a table that will be re-derived differently
 /// in the two places that use it.
@@ -85,7 +89,11 @@ struct BlobPart { const uint8_t* p; uint64_t n; uint64_t at; };
 
 class ExpertCache {
 public:
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+    ExpertCache();
+#else
     ExpertCache() = default;
+#endif
     ~ExpertCache();
     ExpertCache(const ExpertCache&) = delete;
     ExpertCache& operator=(const ExpertCache&) = delete;
@@ -266,6 +274,9 @@ private:
 #if defined(STRATA_USE_HIP)
     bool ensure_blocking_staging(std::size_t bytes, std::string& err);
     uint8_t* blocking_staging_ = nullptr;
+#if defined(_WIN32)
+    std::unique_ptr<DenseStaging> blocking_staging_owner_;
+#endif
     std::size_t blocking_staging_bytes_ = 0;
 #endif
     int64_t slot_end(int64_t n) const { return off_.empty() ? n * blob_ : (int64_t) off_[(size_t) n]; }

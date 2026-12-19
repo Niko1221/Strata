@@ -411,6 +411,9 @@ struct SessionLoopScratch {
     cudaEvent_t probe = nullptr;
     strata::kernels::cpu::ThreadAffinity pinned_core{};  ///< affinity to restore, or invalid if the host was not pinned
     bool pinned = false;
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+    bool y_miss_registered = false;  ///< y_miss owns a registered Windows region
+#endif
 
     /// Allocates the buffers and pins the host thread.  Call ONCE, at session setup.
     bool init(size_t parts_bytes_in, std::string& err);

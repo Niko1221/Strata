@@ -25,6 +25,16 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+#include <limits>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 // The doorbell spin.  x86 pauses, aarch64 yields (include/strata/platform/cpu_relax.hpp).
 #include "strata/platform/cpu_relax.hpp"
@@ -57,6 +67,28 @@ GdnElasticPool* gdn_pool_get(int32_t idx) {
     if (idx < 0 || (size_t) idx >= g_gdn_pools.size()) return nullptr;
     return g_gdn_pools[(size_t) idx].get();
 }
+
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+cudaError_t register_mapped_portable_pages(void** host, size_t bytes) {
+    // VirtualAlloc commits a whole, page-aligned region owned by this scratch object.
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const size_t page = info.dwPageSize;
+    if (page == 0 || bytes == 0 || bytes > (std::numeric_limits<size_t>::max)() - (page - 1))
+        return cudaErrorInvalidValue;
+    const size_t rounded = (bytes + page - 1) / page * page;
+    void* memory = VirtualAlloc(nullptr, rounded, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!memory) return cudaErrorMemoryAllocation;
+    const auto status = pin_register(memory, rounded, cudaHostRegisterMapped | cudaHostRegisterPortable);
+    if (status != cudaSuccess) {
+        (void) cudaGetLastError();
+        VirtualFree(memory, 0, MEM_RELEASE);
+        return status;
+    }
+    *host = memory;
+    return cudaSuccess;
+}
+#endif
 
 }  // namespace
 
@@ -811,10 +843,52 @@ bool SessionLoopScratch::init(size_t parts_bytes_in, std::string& err) {
     }
     parts_bytes = parts_bytes_in;
     // MAPPED as well as pinned: the token graph's handoff kernel reads it through its device pointer.
-    if (strata::core::host_alloc_guarded((void**) &y_miss, parts_bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+    void* memory = nullptr;
+    auto status = strata::core::host_alloc_guarded(&memory, parts_bytes, cudaHostAllocMapped | cudaHostAllocPortable);
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+    y_miss_registered = false;
+    if (status == cudaErrorMemoryAllocation) {
+        status = register_mapped_portable_pages(&memory, parts_bytes);
+        if (status != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = std::string("SessionLoopScratch: registered page allocation for the pool's staging failed: ") +
+                  cudaGetErrorString(status);
+            parts_bytes = 0;
+            return false;
+        }
+        y_miss = static_cast<float*>(memory);   // retain the CPU pointer for cleanup even if device alias fails
+        y_miss_registered = true;
+        void* device = nullptr;
+        status = cudaHostGetDevicePointer(&device, memory, 0);
+        if (status == cudaSuccess && !device) status = cudaErrorInvalidValue;
+        if (status != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = std::string("SessionLoopScratch: registered page mapping for the pool's staging failed: ") +
+                  cudaGetErrorString(status);
+            free();
+            return false;
+        }
+        static std::atomic<bool> reported{false};
+        if (!reported.exchange(true, std::memory_order_relaxed)) {
+            std::fprintf(stderr, "SessionLoopScratch: using registered Windows pages (%zu bytes) after hipHostMalloc OOM\n",
+                         parts_bytes);
+        }
+    } else if (status != cudaSuccess || memory == nullptr) {
+        err = status == cudaSuccess
+                  ? "SessionLoopScratch: cudaHostAlloc for the pool's staging returned null"
+                  : std::string("SessionLoopScratch: cudaHostAlloc for the pool's staging failed: ") + cudaGetErrorString(status);
+        parts_bytes = 0;
+        return false;
+    } else {
+        y_miss = static_cast<float*>(memory);
+    }
+#else
+    if (status != cudaSuccess) {
         err = "SessionLoopScratch: cudaHostAlloc for the pool's staging failed";
         return false;
     }
+    y_miss = static_cast<float*>(memory);
+#endif
     std::memset(y_miss, 0, parts_bytes);
     if (cudaEventCreate(&probe) != cudaSuccess) {
         err = "SessionLoopScratch: cudaEventCreate failed";
@@ -854,7 +928,26 @@ void SessionLoopScratch::free() {
         pinned_core = {};
     }
     if (probe != nullptr) { cudaEventDestroy(probe); probe = nullptr; }
-    if (y_miss != nullptr) { cudaFreeHost(y_miss); y_miss = nullptr; }
+    if (y_miss != nullptr) {
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+        if (y_miss_registered) {
+            const auto status = strata::core::pin_unregister(y_miss);
+            if (status != cudaSuccess) {
+                (void) cudaGetLastError();
+                std::fprintf(stderr, "SessionLoopScratch: could not unregister the staging page: %s\n",
+                             cudaGetErrorString(status));
+                return;
+            }
+            VirtualFree(y_miss, 0, MEM_RELEASE);
+            y_miss_registered = false;
+        } else {
+            cudaFreeHost(y_miss);
+        }
+#else
+        cudaFreeHost(y_miss);
+#endif
+        y_miss = nullptr;
+    }
     parts_bytes = 0;
 }
 

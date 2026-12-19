@@ -527,6 +527,20 @@ The shipped gfx1200 table (`gfx1200-hipblaslt-100202.txt`) against plain hipBLAS
 | 65,045 tokens | 754-757 tok/s | 380 tok/s | 1.99x |
 | 130,091 tokens | 719 tok/s | 363-370 tok/s | 1.98x |
 
+## Registered host memory in Windows HIP guests
+
+If the engine cannot allocate mapped host memory for its doorbell, it retries with registered Windows pages.
+The engine checks that the GPU and host can exchange a signal while a kernel is still running. A driver that
+registers pages but fails this check reports the failed handshake during startup.
+
+The two small QSA upload buffers also retry with registered pages on a pinned allocation failure due to
+insufficient memory. A `qsa_state_init` message names the affected buffer (`host_step` or `host_pos`).
+This retry does not cover the host copy of streamed KV.
+
+For diagnosis, `STRATA_HIP_DOORBELL_HOST_REGISTER=1` starts with registered pages for the doorbell.
+Use `STRATA_HIP_DOORBELL_HOST_REGISTER=0` to use the driver's mapped allocation alone. Leaving the variable
+unset uses registration only after an allocation reports out of memory.
+
 ## RDNA2 (gfx1030)
 
 The RX 6800 / 6800 XT / 6900 XT / 6950 XT run the same kernels: wave32 and 64 KiB of LDS per workgroup. RDNA2 has no

@@ -228,6 +228,10 @@ struct QsaState {
     /// K and V go through kv_q4.hpp's Walsh-Hadamard rotation before they are stored, the queries too, the output
     /// back: always for Q4_0, for INT8 by qsa_set_kv_int8_rotate (spreads outlier channels over the scale groups)
     bool kv_rot = false;
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+    bool registered_step = false;   ///< host_step owns a registered Windows region
+    bool registered_pos = false;    ///< host_pos owns a separate registered Windows region
+#endif
     int32_t* page_table = nullptr;   ///< (n_pages,) logical page -> physical page (-1: not resident, streamed)
     int64_t n_pages = 0;
     int64_t max_cells = 0;
@@ -351,7 +355,7 @@ bool qsa_kv_host_ensure(int64_t cells);
 bool qsa_kv_host_lazy();
 /// Minimum cells currently pinned across all lazy host copies (INT64_MAX when none are lazy): O(1) decode hot-loop guard.
 int64_t qsa_kv_host_pinned_cells();
-/// Release a single QsaState's lazy host copy (unpin all ranges, forget host_ranges, munmap, remove from registry).
+/// Release the Windows HIP upload buffers and the state's lazy host copy (unpin all ranges, forget host_ranges, munmap, remove from registry).
 void qsa_kv_host_release(QsaState& st);
 /// STRATA_KV_HOST_SHRINK=1 (opt-in, Linux, requires STRATA_KV_HOST_LAZY=1): reclaim steps past a shorter conversation.
 bool qsa_kv_host_shrink_on();
@@ -495,9 +499,12 @@ struct Doorbell {
     float* d_weights = nullptr;
     uint32_t* d_seq = nullptr;
     uint32_t* d_flag = nullptr;
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+    bool registered_pages = false;
+#endif
 };
 
-/// Allocates the four mapped-pinned regions.  Returns the bytes, or 0 on failure.
+/// Allocates the five mapped-pinned regions.  Returns the bytes, or 0 on failure.
 uint64_t doorbell_init(const ModelGeometry& g, int64_t k, Doorbell& db);
 void doorbell_free(Doorbell& db);
 /// Zeroes `h_seq` (and `h_flag`), so a caller can wait for it to become `expected` from a known state.

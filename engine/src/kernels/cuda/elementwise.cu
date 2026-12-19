@@ -4,6 +4,10 @@
 
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_bits.hpp"
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+#include "strata/platform/cpu_relax.hpp"
+#include <chrono>
+#endif
 
 #include <cuda_runtime.h>
 
@@ -220,11 +224,66 @@ __global__ void doorbell_wait_kernel(const volatile uint32_t* flag, const volati
     __threadfence_system();
 }
 
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+__global__ void doorbell_probe_kernel(uint32_t* seq, const volatile uint32_t* flag, long long ticks);
+bool doorbell_probe(uint32_t* h_seq, uint32_t* h_flag, uint32_t* d_seq, const uint32_t* d_flag) {
+    int device = 0, khz = 0;
+    if (cudaGetDevice(&device) != cudaSuccess ||
+        hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, device) != hipSuccess || khz <= 0) return false;
+    volatile uint32_t* const seq = h_seq;
+    volatile uint32_t* const flag = h_flag;
+    *seq = 0u;
+    *flag = 0u;
+    strata_store_fence();
+    cudaStream_t s = nullptr;
+    if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) return false;
+    doorbell_probe_kernel<<<1, 1, 0, s>>>(d_seq, d_flag, 500ll * khz);
+    bool ok = false;
+    if (cudaGetLastError() == cudaSuccess) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        bool observed = false;
+        do {
+            // WDDM can defer the request until the host queries the stream.
+            if (cudaStreamQuery(s) != cudaErrorNotReady) break;
+            observed = *seq == 1u;
+            if (observed) break;
+            strata_cpu_pause();
+        } while (std::chrono::steady_clock::now() < deadline);
+        if (observed) {
+            strata_load_fence();
+            *flag = 1u;
+            strata_store_fence();
+        }
+        // Even when the first signal is missing, let the bounded kernel exit before freeing mapped pages.
+        ok = cudaStreamSynchronize(s) == cudaSuccess && observed && *seq == 2u;
+    }
+    (void) cudaStreamDestroy(s);
+    *seq = 0u;
+    *flag = 0u;
+    return ok;
+}
+#endif
+
 void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, void* stream) {
     if (d_flag == nullptr || d_seq == nullptr) return;
     doorbell_wait_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(d_flag, d_seq);
     check_launch("doorbell_wait");
 }
+
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+// The startup probe bounds the device wait so a failed handshake can return an error.
+__global__ void doorbell_probe_kernel(uint32_t* seq, const volatile uint32_t* flag, long long ticks) {
+    __threadfence_system();
+    *(volatile uint32_t*) seq = 1u;
+    __threadfence_system();
+    const long long t0 = (long long) wall_clock64();
+    while (*flag != 1u)
+        if ((long long) wall_clock64() - t0 >= ticks) return;
+    __threadfence_system();
+    *(volatile uint32_t*) seq = 2u;
+    __threadfence_system();
+}
+#endif
 
 __global__ void copy_from_mapped_kernel(float4* __restrict__ dst, const volatile float4* src, int64_t n4) {
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (int64_t) gridDim.x * blockDim.x) {

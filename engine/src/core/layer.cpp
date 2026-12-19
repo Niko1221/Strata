@@ -51,6 +51,14 @@
 #include <type_traits>
 #ifndef _WIN32
 #include <sys/mman.h>
+#elif defined(STRATA_USE_HIP)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #endif
 #include <memory>
 #include <vector>
@@ -1056,7 +1064,92 @@ bool qsa_kv_host_lazy() { return !g_kv_lazy.empty(); }
 
 int64_t qsa_kv_host_pinned_cells() { return g_kv_lazy_min_cells; }
 
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+namespace {
+
+cudaError_t register_mapped_pages(void** host, size_t bytes, bool portable) {
+    // VirtualAlloc commits whole, page-aligned regions. Each field owns its own region.
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const size_t page = info.dwPageSize;
+    if (page == 0 || bytes == 0 || bytes > std::numeric_limits<size_t>::max() - (page - 1))
+        return cudaErrorInvalidValue;
+    const size_t rounded = (bytes + page - 1) / page * page;
+    void* memory = VirtualAlloc(nullptr, rounded, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!memory) return cudaErrorMemoryAllocation;
+    const auto status = portable ? pin_register(memory, rounded, cudaHostRegisterMapped | cudaHostRegisterPortable)
+                                 : cudaHostRegister(memory, rounded, cudaHostRegisterMapped);
+    if (status != cudaSuccess) {
+        VirtualFree(memory, 0, MEM_RELEASE);
+        return status;
+    }
+    *host = memory;
+    return cudaSuccess;
+}
+
+// Keep each graph input at a fixed address. HIP can accept a registered page even
+// when it refuses a small pinned allocation in a Windows GPU-P guest.
+bool qsa_alloc_host_staging(int32_t*& dst, bool& registered, size_t bytes, const char* name) {
+    void* memory = nullptr;
+    auto status = host_alloc_guarded(&memory, bytes, cudaHostAllocMapped | cudaHostAllocPortable);
+    registered = false;
+    if (status == cudaErrorMemoryAllocation) {
+        status = register_mapped_pages(&memory, bytes, true);
+        if (status == cudaSuccess) {
+            registered = true;
+            dst = static_cast<int32_t*>(memory);   // release on rollback even if the device alias fails
+            void* device = nullptr;
+            status = cudaHostGetDevicePointer(&device, memory, 0);
+            if (status == cudaSuccess && !device) status = cudaErrorInvalidValue;
+        }
+        if (status != cudaSuccess) {
+            (void) cudaGetLastError();
+            std::fprintf(stderr, "qsa_state_init: registered page %s for %s failed: %s\n",
+                         registered ? "mapping" : "allocation", name, cudaGetErrorString(status));
+            return false;
+        }
+        static std::atomic<bool> reported{false};
+        if (!reported.exchange(true, std::memory_order_relaxed))
+            std::fprintf(stderr, "qsa_state_init: using registered Windows pages for %s after hipHostMalloc OOM\n", name);
+        return true;
+    }
+    if (status != cudaSuccess || !memory) {
+        std::fprintf(stderr, "qsa_state_init: pinned allocation for %s (%zu bytes) failed: %s\n",
+                     name, bytes, status == cudaSuccess ? "null host pointer" : cudaGetErrorString(status));
+        return false;
+    }
+    dst = static_cast<int32_t*>(memory);
+    return true;
+}
+
+void qsa_release_staging(QsaState& st) {
+    auto release = [](int32_t*& host, bool& registered) {
+        if (!host) return;
+        if (registered) {
+            if (pin_unregister(host) != cudaSuccess) {
+                std::fprintf(stderr, "qsa_state_init: could not unregister the staging page\n");
+                return;
+            }
+            VirtualFree(host, 0, MEM_RELEASE);
+            registered = false;
+        } else {
+            auto& budget = pin_detail::st();
+            std::lock_guard<std::mutex> guard(budget.mu);
+            pin_detail::free_locked(budget, host);
+        }
+        host = nullptr;
+    };
+    release(st.host_step, st.registered_step);
+    release(st.host_pos, st.registered_pos);
+}
+
+}  // namespace
+#endif
+
 void qsa_kv_host_release(QsaState& st) {
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+    qsa_release_staging(st);
+#endif
     if (st.host_cpu_base == nullptr || g_kv_lazy.empty()) return;
     for (size_t i = 0; i < g_kv_lazy.size(); ++i) {
         if (g_kv_lazy[i].base != st.host_cpu_base) continue;
@@ -1398,12 +1491,20 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.attention_status = c.take<int32_t>(1);
     st.pos_dev = c.take<int32_t>((uint64_t) s.n_head);
     // the pinned staging the uploads copy FROM - see the note on `host_step` in the header
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+    if (!qsa_alloc_host_staging(st.host_step, st.registered_step, strata::kernels::qsa_step_bytes() + sizeof(int32_t), "host_step") ||
+        !qsa_alloc_host_staging(st.host_pos, st.registered_pos, (size_t) s.n_head * sizeof(int32_t), "host_pos")) {
+        qsa_release_staging(st);
+        return 0;
+    }
+#else
     if (strata::core::host_alloc_guarded((void**) &st.host_step, strata::kernels::qsa_step_bytes() + sizeof(int32_t),
                       cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
         strata::core::host_alloc_guarded((void**) &st.host_pos, (size_t) s.n_head * 4, cudaHostAllocMapped | cudaHostAllocPortable) !=
             cudaSuccess) {
         return 0;   // the caller sees a zero byte count; a half-built state is worse than none
     }
+#endif
     st.host_step[strata::kernels::kStepCount] = 0;
     // KV streaming: the authoritative K/V of every cell, pinned and device-mapped, in the identity layout
     st.host = strata::kernels::KvHostPools{};
@@ -1436,6 +1537,9 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                                  "(%.2f GiB pinned so far): RAM or the driver refused to pin it - lower the context, "
                                  "or run without --kv-resident\n", (double) bytes / 1073741824.0,
                                  (double) g_kv_host_bytes / 1073741824.0);
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+            qsa_release_staging(st);
+#endif
             return 0;
         }
         g_kv_host_bytes += bytes;   // full worst-case copy size kept for RAM accounting
@@ -1481,6 +1585,9 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                 (void) munmap(h, (size_t) bytes);
 #endif
                 kv_lazy_refresh_min_cells();
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+                qsa_release_staging(st);
+#endif
                 return 0;
             }
             kv_lazy_refresh_min_cells();
@@ -1898,11 +2005,98 @@ try {
 // ================================ THE DOORBELL ================================
 namespace {}
 // namespace
-uint64_t doorbell_init(const ModelGeometry& g, int64_t k, Doorbell& db) {    db.n_embd = g.n_embd;    db.k = k;    uint64_t bytes = 0;
-// ONE region per field, each MAPPED PINNED, so the device and the host have different pointers to the same
-// bytes and no copy is needed to publish them.
-auto alloc = [&](size_t n, void** h, void** d, const char* what) {        if (cudaHostAlloc(h, n, cudaHostAllocMapped) != cudaSuccess) {            std::fprintf(stderr, "doorbell_init: cudaHostAlloc(%s) failed\n", what);            return false;        }        if (cudaHostGetDevicePointer(d, *h, 0) != cudaSuccess) {            std::fprintf(stderr, "doorbell_init: cudaHostGetDevicePointer(%s) failed\n", what);            return false;        }        std::memset(*h, 0, n);        bytes += n;        return true;    };    if (!alloc((size_t) g.n_embd * 4, (void**) &db.h_x_f, (void**) &db.d_x_f, "x_f")) return 0;    if (!alloc((size_t) k * 4, (void**) &db.h_ids, (void**) &db.d_ids, "ids")) return 0;    if (!alloc((size_t) k * 4, (void**) &db.h_weights, (void**) &db.d_weights, "weights")) return 0;    if (!alloc(4, (void**) &db.h_seq, (void**) &db.d_seq, "seq")) return 0;    if (!alloc(4, (void**) &db.h_flag, (void**) &db.d_flag, "flag")) return 0;    return bytes;}
-void doorbell_free(Doorbell& db) {    if (db.h_x_f) (void) cudaFreeHost(db.h_x_f);    if (db.h_ids) (void) cudaFreeHost(db.h_ids);    if (db.h_weights) (void) cudaFreeHost(db.h_weights);    if (db.h_seq) (void) cudaFreeHost(db.h_seq);    if (db.h_flag) (void) cudaFreeHost(db.h_flag);    db = Doorbell{};}
+uint64_t doorbell_init(const ModelGeometry& g, int64_t k, Doorbell& db) {
+    uint64_t bytes = 0;
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+    bool allocation_oom = false;
+#endif
+    auto allocate = [&](size_t n, auto& h, auto& d, const char* field) {
+        void* host = nullptr;
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+        const auto status = db.registered_pages ? register_mapped_pages(&host, n, false)
+                                                : cudaHostAlloc(&host, n, cudaHostAllocMapped);
+#else
+        const auto status = cudaHostAlloc(&host, n, cudaHostAllocMapped);
+#endif
+        if (status != cudaSuccess || !host) {
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+            allocation_oom = status == cudaErrorMemoryAllocation;
+#endif
+            std::fprintf(stderr, "doorbell_init: mapped host allocation for %s failed: %s\n", field,
+                         status == cudaSuccess ? "null host pointer" : cudaGetErrorString(status));
+            return false;
+        }
+        h = static_cast<std::remove_reference_t<decltype(h)>>(host);
+        void* device = nullptr;
+        const auto alias = cudaHostGetDevicePointer(&device, host, 0);
+        if (alias != cudaSuccess || !device) {
+            std::fprintf(stderr, "doorbell_init: device alias for %s failed: %s\n", field,
+                         alias == cudaSuccess ? "null device alias" : cudaGetErrorString(alias));
+            return false;
+        }
+        d = static_cast<std::remove_reference_t<decltype(d)>>(device);
+        std::memset(host, 0, n);
+        bytes += n;
+        return true;
+    };
+    const auto allocate_fields = [&] {
+        db.n_embd = g.n_embd;
+        db.k = k;
+        return allocate(size_t(g.n_embd) * sizeof(float), db.h_x_f, db.d_x_f, "x_f") &&
+               allocate(size_t(k) * sizeof(int32_t), db.h_ids, db.d_ids, "ids") &&
+               allocate(size_t(k) * sizeof(float), db.h_weights, db.d_weights, "weights") &&
+               allocate(sizeof(uint32_t), db.h_seq, db.d_seq, "seq") &&
+               allocate(sizeof(uint32_t), db.h_flag, db.d_flag, "flag");
+    };
+
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+    const char* registration = std::getenv("STRATA_HIP_DOORBELL_HOST_REGISTER");
+    const bool force_registration = registration && std::strcmp(registration, "1") == 0;
+    const bool disable_registration = registration && std::strcmp(registration, "0") == 0;
+    if (!force_registration) {
+        if (allocate_fields()) return bytes;
+        doorbell_free(db);
+        if (disable_registration || !allocation_oom) return 0;
+        (void) cudaGetLastError();
+    }
+
+    // Retry the whole set. The flags tested by the running kernel then use the same kind of memory as its payload.
+    bytes = 0;
+    db.registered_pages = true;
+    if (allocate_fields()) {
+        if (strata::kernels::doorbell_probe(db.h_seq, db.h_flag, db.d_seq, db.d_flag)) {
+            std::fprintf(stderr, "doorbell_init: registered Windows pages passed the running-kernel handshake\n");
+            return bytes;
+        }
+        std::fprintf(stderr, "doorbell_init: registered pages failed the running-kernel handshake\n");
+    }
+#else
+    if (allocate_fields()) return bytes;
+#endif
+    doorbell_free(db);
+    return 0;
+}
+
+void doorbell_free(Doorbell& db) {
+    const auto release = [&](void* host) {
+        if (!host) return;
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+        if (db.registered_pages) {
+            const auto status = cudaHostUnregister(host);
+            if (status == cudaSuccess) VirtualFree(host, 0, MEM_RELEASE);
+            else std::fprintf(stderr, "doorbell_free: hipHostUnregister failed: %s\n", cudaGetErrorString(status));
+            return;
+        }
+#endif
+        (void) cudaFreeHost(host);
+    };
+    release(db.h_x_f);
+    release(db.h_ids);
+    release(db.h_weights);
+    release(db.h_seq);
+    release(db.h_flag);
+    db = Doorbell{};
+}
 void doorbell_reset(const Doorbell& db) {
     if (db.h_seq) *db.h_seq = 0;
     if (db.h_flag) *(volatile uint32_t*) db.h_flag = 0;
