@@ -219,9 +219,64 @@ def gpu_budget_gb(ram_gb: float) -> float:
 
 # The families the Mac app (setup.py's mac_control_setup and the app's model list) installs: the GSQ-RCO Qwen files, Unsloth's sets (several shards:
 # metal/tools/metal_repack.py writes one GGUF for the GPU) and Gyro.  A set with "missing" is left out (METAL_Q5_0_DOWN above).
+# Inkling has its own Mac installer path and is intentionally not in APP_FAMILIES.
 APP_FAMILIES = ("qwen", "unsloth", "gyro")
 #: the signed feed's models that run on a Mac (strata_control/feed_models.py adds them; empty without a feed list)
 FEED_FAMILIES: list = []
+
+# Capability descriptors for macOS resident-memory planning.  memory_style is
+# "arena" for models the Metal engine keeps in its arena and "mapped" for
+# models whose working set is primarily file-backed/mapped.  This is a thin
+# descriptor; it does not change launch defaults.
+_MAC_CAPABILITIES = {
+    "qwen": {
+        "memory_style": "arena",
+        "args_provider": "qwen",
+        "engine_component": "strata",
+        "overhead_gb": OVERHEAD_GB,
+        "min_ram_gb": 16,
+        "min_engine_version": "0.0.0",
+        "resident_metric": "rss",
+    },
+    "unsloth": {
+        "memory_style": "arena",
+        "args_provider": "qwen",
+        "engine_component": "strata",
+        "overhead_gb": OVERHEAD_GB,
+        "min_ram_gb": 16,
+        "min_engine_version": "0.0.0",
+        "resident_metric": "rss",
+    },
+    "gyro": {
+        "memory_style": "arena",
+        "args_provider": "qwen",
+        "engine_component": "strata",
+        "overhead_gb": OVERHEAD_GB,
+        "min_ram_gb": 16,
+        "min_engine_version": "0.0.0",
+        "resident_metric": "rss",
+    },
+    "inkling-2-mini": {
+        "memory_style": "mapped",
+        "args_provider": "inkling",
+        "engine_component": "strata-inkling",
+        "overhead_gb": 1.5,
+        "min_ram_gb": 16,
+        "min_engine_version": "0.1.70",
+        "resident_metric": "rss",
+    },
+}
+
+
+def capability(family: str, model: str = "") -> dict | None:
+    """Resident-memory capability descriptor for a Mac model family.
+
+    Returns None for unknown families. The descriptor is opt-in metadata used
+    by mac_memory planners; it does not change default launch behavior.
+    """
+    _ = model
+    d = _MAC_CAPABILITIES.get(str(family or ""))
+    return dict(d) if d else None
 
 
 def all_families() -> tuple:
