@@ -235,13 +235,15 @@ struct GroupedScratch {
 };
 static GroupedScratch g_gs;
 static bool g_grouped_attr = false;
+#include "ncx_expert_grouped_dp4a.inc"
 
 // true when the grouped path ran
 static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale, const uint8_t* e8p,
                                         ExpertScratch& sc, cudaStream_t st) {
     // The choice must not depend on how many pairs one launch holds (pool prefill splits a chunk into resident / scratch groups whose sizes change with the pool state):
     // that made the same pair TF32 in one run and dp4a in another (plain vs drafted prefill, golden md5). Rows of the call decide: chunks of >= 32 rows only, never decode windows.
-    if (!g_grouped_on || g_cur_T < NCX_GROUPED_MIN_T || np < 1 || np > (1 << 20) || g_expert_mode != 0 || sc.a == nullptr) return false;
+    const bool dp4a = g_grouped_dp4a && sc.aq && sc.as;
+    if ((!g_grouped_on && !dp4a) || g_cur_T < NCX_GROUPED_MIN_T || np < 1 || np > (1 << 20) || g_expert_mode != 0 || sc.a == nullptr) return false;
     const int need2 = 512 + (np + NCX_GPC - 1) / NCX_GPC;
     if (np > g_gs.cap || need2 > g_gs.cap2) {
         if (g_gs.order) { cudaFree(g_gs.order); cudaFree(g_gs.wl); cudaFree(g_gs.ng); }
@@ -255,6 +257,7 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
         g_gs.cap = cap;
         g_gs.cap2 = cap2;
     }
+    if (dp4a) return launch_grouped_dp4a(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, need2, st);
 #if defined(STRATA_USE_HIP)
     const size_t smem1 = 0, smem2 = 0;  // the WMMA kernels keep their half-precision activation tiles in static shared memory
 #else
