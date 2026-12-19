@@ -884,7 +884,7 @@ class Strata:
         rec = nemochonk_fit.recommend(cards, ram_gib, **kw)
         return {"tier": p["tier_mode"], "tier_word": p["tier"], "placement": {"vram_gb": p["vram_use_gib"], "ram_gb": p["ram_use_gib"], "ssd_gb": p["ssd_gib"]}, "mode": "cross_tier_ssd" if p["tier_mode"] == "C" else "ram_vram_zero_ssd",
                 "words": p["words"], "recommended": build == rec, "unified": unified, "context": p["ctx"], "warnings": p["warnings"], "feasible": bool(p["fits"]), "need_more_gb": p["need_more_gib"], "vision": bool(vision) and not metal,
-                "vision_words": p["vision_words"], "vision_device": p["vision_device"], "vision_ram_gib": p["vision_ram_gib"], "drafting_words": nemochonk_family.METAL_NO_DRAFTING_WORDS if metal else None,
+                "vision_words": p["vision_words"], "vision_device": p["vision_device"], "vision_ram_gib": p["vision_ram_gib"], "drafting_words": (nemochonk_family.METAL_DRAFTING_WORDS if p["dmtp5"] else nemochonk_family.METAL_NO_DRAFTING_WORDS) if metal else None,
                 "dmtp5": p["dmtp5"], "kv": p["kv"], "elastic": p["elastic"], "resident_pct": p["resident_pct"], "backend": backend, "mac": backend == "metal", "no_card": not cards and not unified, "cards": len(p["cards"]),
                 "shipped": nemochonk_family.engine_offered(backend, self.nemochonk_feed()), "backend_words": nemochonk_family.not_offered_words(backend, self.nemochonk_feed())}
 

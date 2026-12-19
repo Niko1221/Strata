@@ -1,6 +1,6 @@
-"""NemoChonk on a Mac (backend metal, macos-arm64): the Metal engine is FROZEN at nc/metal 0048114509: `strata-nemochonk-metal --serve --model PACK --ctx N` speaking serve's line protocol (no HTTP --port,
-no pictures, no logprobs, no DMTP5 in --serve), one unified-memory pool.  The launcher, setup, the run config and the strata_mcp rows must say and write exactly that; the shipped-backend switch stays off
-for macos-arm64 by default (rc0235 flips it) and a developer's override turns it on."""
+"""NemoChonk on a Mac (backend metal, macos-arm64): the Metal engine (nc/metal + sp/metal ac7fd26f9e): `strata-nemochonk-metal --serve --model PACK --ctx N [--spec-pack DMTP5]` speaking serve's line
+protocol (no HTTP --port, no pictures, no logprobs), one unified-memory pool; DMTP5 drafting inside --serve is ON by default on a Mac (F.DEFAULT_DMTP5_METAL) when the shard is there, `--mtp off` leaves it out.
+The launcher, setup, the run config and the strata_mcp rows must say and write exactly that; a developer's override of the shipped-backend switch turns it on."""
 
 from __future__ import annotations
 
@@ -55,7 +55,24 @@ class Plan(unittest.TestCase):
         self.assertEqual(small["tier"], "nvme")
         self.assertGreater(small["ssd_gib"], 0)
         self.assertEqual(N.launch_plan("Compact", [], 64.0, backend="metal")["tier"], "vram")
-        self.assertEqual(N.plan("Compact", [], 64.0, backend="metal", vision=True, dmtp5="on")["dmtp5"], False)
+        self.assertEqual(N.plan("Compact", [], 64.0, backend="metal", vision=True, dmtp5="on")["dmtp5"], True)       # drafting: on by default on a Mac, off when said
+        self.assertEqual(N.plan("Compact", [], 64.0, backend="metal")["dmtp5"], True)
+        self.assertEqual(N.plan("Compact", [], 64.0, backend="metal", dmtp5="off")["dmtp5"], False)
+
+    def test_the_mac_drafts_with_the_spec_pack_when_the_shard_is_given(self):
+        self.assertTrue(F.DEFAULT_DMTP5_METAL)
+        self.assertFalse(F.DEFAULT_DMTP5)                                            # CUDA / HIP / SYCL stay off (release decision of 12-18 21:15)
+        self.assertTrue(F.default_dmtp5("metal"))
+        self.assertFalse(F.default_dmtp5("cuda"))
+        p = N.launch_plan("Compact", [], 64.0, backend="metal", ctx=65536, dmtp5_path="/m/NemoChonk-Nano-95B-A7B-DMTP5.strata")
+        self.assertEqual(p["args"], ["--ctx", "65536", "--spec-pack", "/m/NemoChonk-Nano-95B-A7B-DMTP5.strata"])
+        self.assertEqual((p["dmtp5"], p["dmtp5_planned"], p["mtp"]), (True, True, True))
+        off = N.launch_plan("Compact", [], 64.0, backend="metal", ctx=65536, dmtp5="off", dmtp5_path="/m/NemoChonk-Nano-95B-A7B-DMTP5.strata")
+        self.assertEqual(off["args"], ["--ctx", "65536"])
+        self.assertEqual((off["dmtp5"], off["dmtp5_planned"]), (False, False))
+        self.assertEqual(N.launch_plan("Compact", [], 64.0, backend="metal")["dmtp5_planned"], True)   # wanted: setup fetches the shard
+        cuda = N.launch_plan("Compact", [{"index": 0, "vram_gb": 32.0}], 64.0, backend="cuda", dmtp5_path="/m/D.strata")
+        self.assertNotIn("--dmtp5", cuda["args"])                                    # the CUDA default stays off
 
     def test_the_flags_are_the_metal_programs(self):
         for flag in N.METAL_ENGINE_FLAGS.values():
@@ -70,7 +87,7 @@ class Plan(unittest.TestCase):
 
 
 class Adopt(unittest.TestCase):
-    def test_adopting_files_on_a_mac_writes_model_and_context_only(self):
+    def test_adopting_files_on_a_mac_writes_model_context_and_the_drafter(self):
         from strata_cli.launch import adopt
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
@@ -80,25 +97,43 @@ class Adopt(unittest.TestCase):
             (d / "tokenizer").mkdir()
             for n in F.TOKENIZER_NEEDED:
                 (d / "tokenizer" / n).write_text("{}", encoding="utf-8")
+            for drafting in ("on", None):                                         # asked for, and the Mac default
+                cfg, problems = adopt.plan(family="nemochonk", model="Compact", model_dir=d, data_dir=d / "data", src=d, context=65536, kv=None, model_name="nemochonk-compact", family_def={},
+                                           log=d / "x.log", backend="metal", vram_gb=0.0, ram_gb=64.0, drafting=drafting)
+                self.assertEqual(problems, [])
+                self.assertEqual(cfg["args"], ["--model", str(d / F.MODEL_FILES["Compact"]), "--ctx", "65536", "--spec-pack", str(d / F.DMTP5_FILE)], drafting)
+                self.assertEqual(cfg["backend"], "metal")
+                self.assertEqual(cfg[F.DMTP5_CONFIG_KEY], str(d / F.DMTP5_FILE))
+                for key in (F.VISION_CONFIG_KEY, F.VISION_DEVICE_KEY, F.VISION_RAM_KEY):
+                    self.assertNotIn(key, cfg)
             cfg, problems = adopt.plan(family="nemochonk", model="Compact", model_dir=d, data_dir=d / "data", src=d, context=65536, kv=None, model_name="nemochonk-compact", family_def={},
-                                       log=d / "x.log", backend="metal", vram_gb=0.0, ram_gb=64.0, drafting="on")
-            self.assertEqual(problems, [])
+                                       log=d / "x.log", backend="metal", vram_gb=0.0, ram_gb=64.0, drafting="off")
             self.assertEqual(cfg["args"], ["--model", str(d / F.MODEL_FILES["Compact"]), "--ctx", "65536"])
-            self.assertEqual(cfg["backend"], "metal")
-            for key in (F.VISION_CONFIG_KEY, F.DMTP5_CONFIG_KEY, F.VISION_DEVICE_KEY, F.VISION_RAM_KEY):
-                self.assertNotIn(key, cfg)
+            self.assertNotIn(F.DMTP5_CONFIG_KEY, cfg)
 
 
 class Launcher(unittest.TestCase):
     CFG = {"exe": "component:strata-nemochonk", "arch": "nemochonk", "backend": "metal", "model_name": "nemochonk-compact",
            "args": ["--model", "/Users/x/NemoChonk-Nano-95B-A7B-Compact.strata", "--ctx", "131072"]}
 
-    def test_choices_on_a_mac_touch_only_the_context(self):
+    def test_choices_on_a_mac_touch_the_context_and_keep_the_drafter(self):
         out = R.apply_choices({**self.CFG, F.VISION_CONFIG_KEY: "/m/V", F.DMTP5_CONFIG_KEY: "/m/D", "args": [*self.CFG["args"], "--mtp", "1", "--mmproj", "/m/V", "--kv", "q8_0"]},
                               S.LaunchSettings(family="nemochonk", context=32768, kv="q4_0", vision="on", mtp="on", tier="C"))
         self.assertEqual(out["args"], ["--model", "/Users/x/NemoChonk-Nano-95B-A7B-Compact.strata", "--ctx", "32768"])
-        for key in (F.VISION_CONFIG_KEY, F.DMTP5_CONFIG_KEY, F.VISION_DEVICE_KEY, F.VISION_RAM_KEY):
+        self.assertEqual(out[F.DMTP5_CONFIG_KEY], "/m/D")                         # serve writes --spec-pack from the key
+        for key in (F.VISION_CONFIG_KEY, F.VISION_DEVICE_KEY, F.VISION_RAM_KEY):
             self.assertNotIn(key, out)
+        off = R.apply_choices({**self.CFG, F.DMTP5_CONFIG_KEY: "/m/D", "args": [*self.CFG["args"], "--spec-pack", "/m/D"]}, S.LaunchSettings(family="nemochonk", mtp="off"))
+        self.assertEqual(off["args"], self.CFG["args"])
+        self.assertNotIn(F.DMTP5_CONFIG_KEY, off)
+
+    def test_serve_writes_the_spec_pack_from_the_key_on_a_mac(self):
+        sys.path.insert(0, str(ROOT))
+        from serve import nemochonk_kind as K
+        with mock.patch("strata_control.user_args.capture", return_value=[]):
+            args = K.engine_args({**self.CFG, F.DMTP5_CONFIG_KEY: "/m/D", "args": [*self.CFG["args"], "--dmtp5", "/old"]})
+            self.assertEqual(args, [*self.CFG["args"], "--spec-pack", "/m/D"])
+            self.assertEqual(K.engine_args(dict(self.CFG)), self.CFG["args"])
 
     def test_the_picture_choice_resolves_to_off_on_a_mac(self):
         r = object.__new__(R.Runner)
@@ -111,7 +146,7 @@ class Launcher(unittest.TestCase):
         s = S.LaunchSettings(family="nemochonk", model="Compact", vision="on", mtp="on")
         text = " | ".join(n.text for n in S.check_nemochonk(s, vram_gb=None, ram_gb=64.0, unified=True, vendor="apple", cards=[]))
         self.assertIn("Pictures are not on the Mac yet", text)
-        self.assertIn("Drafting is not on the Mac yet", text)
+        self.assertNotIn("Drafting", text)                                          # drafting is on the Mac now (on by default)
         self.assertIn("no engine for a Mac", text)                                         # and the switch is off for macos-arm64 until rc0235
 
 
@@ -150,21 +185,44 @@ class Install(unittest.TestCase):
                 self.run_install(ns(models_dir=str(home_dir / "models"), model="Compact", context=65536, vision="yes", mtp="on"), home_dir)
 
     def test_the_run_config_of_a_mac(self):
+        for mtp in (None, "on"):                                                    # the Mac default and asked for: the DMTP5 shard (here already beside the pack: no download) drafts
+            with self.subTest(mtp=mtp), tempfile.TemporaryDirectory(prefix="strata-nemo-mac-") as td, mock.patch.dict(os.environ, {F.BACKENDS_ENV: "metal"}):
+                home_dir = Path(td)
+                folder = self.prepare(home_dir)
+                with open(folder / F.DMTP5_FILE, "wb") as f:
+                    sparse_sized(f, F.FILES[F.DMTP5_FILE][0])
+                a = ns(models_dir=str(home_dir / "models"), model="Compact", context=65536, vision="yes", mtp=mtp)
+                self.assertEqual(self.run_install(a, home_dir), 0)
+                cfg = json.loads((home_dir / "strata-nemochonk-compact.json").read_text(encoding="utf-8"))
+                self.assertEqual(cfg["args"], ["--model", str(folder / F.MODEL_FILES["Compact"]), "--ctx", "65536", "--spec-pack", str(folder / F.DMTP5_FILE)])
+                self.assertEqual((cfg["arch"], cfg["backend"], cfg["model_name"]), ("nemochonk", "metal", "nemochonk-compact"))
+                self.assertTrue(cfg["exe"].endswith(F.METAL_EXE))
+                self.assertEqual(cfg[F.DMTP5_CONFIG_KEY], str(folder / F.DMTP5_FILE))
+                for key in (F.VISION_CONFIG_KEY, F.VISION_DEVICE_KEY, F.VISION_RAM_KEY):
+                    self.assertNotIn(key, cfg)
+                self.assertEqual(cfg["nemochonk_plan"]["tier_mode"], "A")
+                self.assertEqual(cfg["sampling"], {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005})
+                self.assertFalse((folder / F.VISION_FILE).exists())
+
+    def test_mtp_off_on_a_mac_downloads_and_writes_no_drafter(self):
         with tempfile.TemporaryDirectory(prefix="strata-nemo-mac-") as td, mock.patch.dict(os.environ, {F.BACKENDS_ENV: "metal"}):
             home_dir = Path(td)
             folder = self.prepare(home_dir)
-            a = ns(models_dir=str(home_dir / "models"), model="Compact", context=65536, vision="yes", mtp="on")
-            self.assertEqual(self.run_install(a, home_dir), 0)
+            a = ns(models_dir=str(home_dir / "models"), model="Compact", context=65536, vision="yes", mtp="off")
+            self.assertEqual(self.run_install(a, home_dir), 0)                    # (download is an AssertionError here: nothing is fetched)
             cfg = json.loads((home_dir / "strata-nemochonk-compact.json").read_text(encoding="utf-8"))
             self.assertEqual(cfg["args"], ["--model", str(folder / F.MODEL_FILES["Compact"]), "--ctx", "65536"])
-            self.assertEqual((cfg["arch"], cfg["backend"], cfg["model_name"]), ("nemochonk", "metal", "nemochonk-compact"))
-            self.assertTrue(cfg["exe"].endswith(F.METAL_EXE))
-            for key in (F.VISION_CONFIG_KEY, F.DMTP5_CONFIG_KEY, F.VISION_DEVICE_KEY, F.VISION_RAM_KEY):
-                self.assertNotIn(key, cfg)
-            self.assertEqual(cfg["nemochonk_plan"]["tier_mode"], "A")
-            self.assertEqual(cfg["sampling"], {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005})
-            self.assertFalse((folder / F.VISION_FILE).exists())
+            self.assertNotIn(F.DMTP5_CONFIG_KEY, cfg)
             self.assertFalse((folder / F.DMTP5_FILE).exists())
+
+    def test_the_mac_default_fetches_the_dmtp5_shard(self):
+        with tempfile.TemporaryDirectory(prefix="strata-nemo-mac-") as td, mock.patch.dict(os.environ, {F.BACKENDS_ENV: "metal"}):
+            home_dir = Path(td)
+            self.prepare(home_dir)
+            fetched = []
+            with mock.patch.object(strata_setup, "nemochonk_fetch_optional", side_effect=lambda a, n, folder, own, what: fetched.append(n)):
+                self.assertEqual(self.run_install(ns(models_dir=str(home_dir / "models"), model="Compact", context=65536), home_dir), 0)
+            self.assertEqual(fetched, [F.DMTP5_FILE])                              # the Vision shard is never asked for on a Mac
 
 
 class Rows(unittest.TestCase):
@@ -187,7 +245,7 @@ class Rows(unittest.TestCase):
             self.assertNotEqual(s.get("offered"), False)
             self.assertEqual(s["nemochonk"]["vision_words"], F.METAL_NO_PICTURES_WORDS)
             self.assertFalse(s["nemochonk"]["vision"])
-            self.assertEqual(s["nemochonk"]["drafting_words"], F.METAL_NO_DRAFTING_WORDS)
+            self.assertEqual(s["nemochonk"]["drafting_words"], F.METAL_DRAFTING_WORDS)        # on by default on a Mac
             self.assertTrue(s["nemochonk"]["unified"])
         self.assertEqual(sizes["Compact"]["nemochonk"]["tier"], "A")
         self.assertEqual(sizes["Ultra"]["nemochonk"]["tier"], "C")                 # 64 GB of unified memory: a few GiB of Ultra's experts are read from the SSD

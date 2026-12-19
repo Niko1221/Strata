@@ -332,13 +332,16 @@ def apply_nemochonk_choices(cfg: dict, args: list, s: S.LaunchSettings) -> dict:
             at = args.index(flag)
             del args[at:at + (2 if takes_value and at + 1 < len(args) and not args[at + 1].startswith("--") else 1)]
 
-    if str(cfg.get("backend") or "").lower() == "metal":      # the frozen Mac engine takes `--model PACK --ctx N` (nemochonk_fit.METAL_ENGINE_FLAGS): nothing else is written
+    if str(cfg.get("backend") or "").lower() == "metal":      # the Mac engine takes `--model PACK --ctx N [--spec-pack DMTP5]` (nemochonk_fit.METAL_ENGINE_FLAGS): nothing else is written
         if s.context:
             put(NFIT.METAL_ENGINE_FLAGS["ctx"], str(max(NFIT.MIN_CONTEXT, min(int(s.context), NF.MAX_CONTEXT))))
-        for gone in ("--mtp", "--mtp-depth", "--mtp-dir", "--mtp-gguf", "--mmproj", "--elastic", "--kv", "--gpus", "--gpu-ids", "--promote"):
+        for gone in ("--mtp", "--mtp-depth", "--mtp-dir", "--mtp-gguf", "--mmproj", "--elastic", "--kv", "--gpus", "--gpu-ids", "--promote", "--dmtp5"):
             drop(gone)
-        for key in (NF.DMTP5_CONFIG_KEY, NF.VISION_CONFIG_KEY, NF.VISION_DEVICE_KEY, NF.VISION_RAM_KEY):
+        for key in (NF.VISION_CONFIG_KEY, NF.VISION_DEVICE_KEY, NF.VISION_RAM_KEY):
             cfg.pop(key, None)
+        if s.mtp == "off":                                    # drafting is on by default on a Mac (NF.DEFAULT_DMTP5_METAL): the key (serve writes --spec-pack from it) goes only when it is turned off
+            drop(NFIT.METAL_ENGINE_FLAGS["dmtp5"])
+            cfg.pop(NF.DMTP5_CONFIG_KEY, None)
         cfg["args"] = args
         return cfg
     model_arg = args[args.index("--model") + 1] if "--model" in args[:-1] else ""
@@ -1128,10 +1131,13 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
             mtp_file_at = None
         else:
             mtp_file_at = next((i for i, a in enumerate(cargs_n[:-1]) if a in (_fl["mtp_file"], _fl["mtp_gguf"])), None)
-        if is_pack:
-            pass
-        elif str(cfg.get("backend") or "").lower() == "metal":
-            pass                                                              # no drafting on the Mac (apply_nemochonk_choices drops it below)
+        if str(cfg.get("backend") or "").lower() == "metal":             # the Mac: drafting ON by default (DEFAULT_DMTP5_METAL) when the shard is beside the pack; serve writes --spec-pack from the key
+            if is_pack and s.mtp != "off" and not cfg.get(_NF.DMTP5_CONFIG_KEY):
+                shard = _NF.companion_of(model_n, _NF.DMTP5_FILE)
+                if shard is not None:
+                    cfg[_NF.DMTP5_CONFIG_KEY] = str(shard)
+        elif is_pack:
+            pass                                                              # ncx's pack flags were written above
         elif s.mtp == "on" and mtp_file_at is None and model_n:                   # drafting is opt-in (nemochonk_family.DEFAULT_DMTP5 is False): only `--mtp on` brings the shard in
             shard = _NF.companion_of(model_n, _NF.DMTP5_FILE)         # the DMTP5 shard beside the pack: the engine's MTP head (`--mtp 1 --mtp-depth K --mtp-dir FILE`)
             if shard is not None:
@@ -4287,8 +4293,8 @@ class Runner:
             return "Drafting: MTP sidecar (on; --mtp off turns it off)"
         if self.is_nemochonk():                              # drafting (the DMTP5 shard) is opt-in: net slower on every measured device (nemochonk_family.DEFAULT_DMTP5 is False)
             from strata_control import nemochonk_family
-            if self.nemochonk_on_mac():
-                return "Drafting: off (" + nemochonk_family.METAL_NO_DRAFTING_WORDS + ")"
+            if self.nemochonk_on_mac():                      # the Mac: ON by default (nemochonk_family.DEFAULT_DMTP5_METAL), --mtp off leaves it out
+                return "Drafting: off (--mtp on turns it on)" if self.s.mtp == "off" else "Drafting: DMTP5 (on by default on a Mac; downloads a 1 GiB file; --mtp off turns it off)"
             return "Drafting: DMTP5 (on; downloads a 1 GiB file)" if self.s.mtp == "on" else "Drafting: off (--mtp on turns it on)"
         if S.is_hy4_gguf(self.s):
             if self.s.dfly_model:

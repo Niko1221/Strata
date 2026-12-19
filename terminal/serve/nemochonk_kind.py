@@ -165,6 +165,12 @@ def _pack_keys(args: list[str], cfg: dict, mine: list[str]) -> list[str]:
     if not model.lower().endswith(".strata"):
         return args
     drafter = cfg.get("nemochonk_dmtp5")
+    if str(cfg.get("backend") or "").lower() == "metal":          # the Mac engine: the drafter is `--spec-pack FILE` (nemochonk_fit.METAL_ENGINE_FLAGS); no pictures
+        if "--spec-pack" not in mine and "--dmtp5" not in mine:
+            args = _drop(_drop(args, "--dmtp5"), "--spec-pack")
+            if isinstance(drafter, str) and drafter:
+                args = [*args, "--spec-pack", drafter]
+        return _drop(_drop(args, "--vision"), "--vision-mode")
     if "--dmtp5" not in mine:
         args = _drop(args, "--dmtp5")
         if isinstance(drafter, str) and drafter:
