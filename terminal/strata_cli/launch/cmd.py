@@ -88,6 +88,17 @@ def _positive_float(value: str) -> float:
     return v
 
 
+DISK_NOTICE_START = "The download is "
+
+
+def drop_disk_notice_when_nothing_to_download(notes: list, left_gb: float | None) -> list:
+    """The settings check works out a model's whole download against the free disk; when the model is already on this computer (nothing left to fetch, the plan says
+    "Nothing to download") that line is wrong and is dropped (QA0234 boxia: "Nothing to download" beside "The download is 38 GB and the disk has N GB free")."""
+    if left_gb is None or left_gb >= 0.05:
+        return notes
+    return [n for n in notes if not str(n.text).startswith(DISK_NOTICE_START)]
+
+
 def _disk_free(catalog) -> float | None:
     """Free GB on the drive of the data folder (None when it cannot be told)."""
     try:
@@ -644,6 +655,19 @@ def roles_line(s: S.LaunchSettings, catalog) -> str | None:
         return None
 
 
+def split_across_card_families(s: S.LaunchSettings, comp) -> "S.Notice | None":
+    """An error notice when the cards named for this launch (--gpu with two or more cards, or two or more roles that are on) are AMD cards of different engine families: no single engine
+    package has code for both, so the launch is refused before anything is saved, with the best single card offered. None when it is fine (or the cards are not AMD / not known)."""
+    if str(comp.engine_vendor or "").lower() != "amd":
+        return None
+    named = {int(i) for i in (s.gpus or [])} | {int(k) for k, v in (s.gpu_roles or {}).items() if v != "off"}
+    if len(named) < 2:
+        return None
+    from strata_control import qwen4_fit
+    words = qwen4_fit.split_refusal_words([c for c in comp.usable_gpus if int(c.get("index", -1)) in named])
+    return S.Notice("error", words[0], words[1]) if words else None
+
+
 def gpu_notices(s: S.LaunchSettings, comp) -> list[S.Notice]:
     """Cards of another make than the engine drives: never offered, never mixed into a split. Said in plain words: a named card of the other
     make is refused with the reason, and a better card of the other make is mentioned once (recommend, never force)."""
@@ -664,6 +688,9 @@ def gpu_notices(s: S.LaunchSettings, comp) -> list[S.Notice]:
                                     f"A model cannot be split across {make} and {omake} cards. {gpu_fit.SECOND_MODEL_SENTENCE}",
                                     f"Name a {make} card (" + ", ".join(str(g.get("index")) for g in comp.usable_gpus) + f"), or install the {omake} "
                                     "build of Strata to use that card."))
+    refusal = split_across_card_families(s, comp)
+    if refusal is not None:
+        out.append(refusal)
     if s.gpu_roles and vendor:
         from strata_control import gpu_roles
         have = {int(c.get("index", -1)): c for c in gpu_roles.rows(comp.gpus, vendor)}
@@ -1133,6 +1160,7 @@ def run_launch(a: argparse.Namespace) -> int:
         if a.plan:
             runner.look_up_feed = True                       # the plan asks the signed feed whether the small tuned drafter is listed (it lists the size the launch fetches)
             plan = runner.plan()
+            notes = drop_disk_notice_when_nothing_to_download(notes, (plan.get("download") or {}).get("gb"))
             plan["warnings"] = [n.line() for n in notes]
             if machine:
                 print(json.dumps({"schema_version": 1, "ok": True, "plan": plan}))
@@ -1162,6 +1190,11 @@ def run_launch(a: argparse.Namespace) -> int:
                 _say(f"  same as   {S.flags_text(s)}")
                 _say("Nothing was changed.")
             return 0
+        try:
+            left = sum(float(p.gb) for p in runner.model_state().parts)       # what this start still fetches (0 when the model is all here)
+        except Exception:                                                     # noqa: BLE001 - the notice stays when the state cannot be read
+            left = None
+        notes = drop_disk_notice_when_nothing_to_download(notes, left)
         for n in notes:
             if not machine:
                 _say(f"[!] {n.line()}")

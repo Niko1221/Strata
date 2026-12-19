@@ -57,6 +57,7 @@ export function ComposerControls({ session, onPreview, onAttach, onAttachFile, o
 }) {
     const remoteModel = useStore(s => s.remoteModel);
     const defaultMode = useStore(s => s.chatDefaults.mode);
+    const defaultThinking = useStore(s => s.chatDefaults.thinking);
     const native = useNative();
     const nativeModel = native?.instances.find(i => i.id === native.defaultId);
     const [toolsOpen, setToolsOpen] = useState(false);
@@ -100,7 +101,9 @@ export function ComposerControls({ session, onPreview, onAttach, onAttachFile, o
     const isQwen4Active = (!remoteModel && !!nativeModel && (isQwen4Model(nativeModel.arch, nativeModel.model) || isQwen4Model(null, nativeModel.apiModelId))) || (!!apiModel && /^qwen4-35b-a3b/i.test(apiModel.id));
     const activeEfforts = isHy4Active ? hy4Efforts : isLingActive ? lingEfforts : isQwen4Active ? qwen4Efforts : efforts;
     const mode = modes.find(m => m.value === (session?.preferences?.mode ?? defaultMode)) ?? modes.find(m => m.value === 'manual') ?? modes[0];
-    const effort = activeEfforts.includes(session?.preferences?.thinking ?? '') ? session!.preferences!.thinking! : (isQwen4Active ? QWEN4_DEFAULT_EFFORT_MENU : isHy4Active ? 'High' : isInklingActive ? 'Low' : isLingActive ? 'Off' : 'Medium');
+    const selectedThinking = isQwen4Active && !session ? defaultThinking : session?.preferences?.thinking;
+    const mappedThinking = isQwen4Active && selectedThinking === 'Max' ? 'X-High' : selectedThinking;
+    const effort = mappedThinking && activeEfforts.includes(mappedThinking) ? mappedThinking : (isQwen4Active ? QWEN4_DEFAULT_EFFORT_MENU : isHy4Active ? 'High' : isInklingActive ? 'Low' : isLingActive ? 'Off' : 'Medium');
     const budget = session?.preferences?.thinkingBudget ?? 0;
     const shortcut = MOD === '⌘' ? '⌘⇧A' : 'Ctrl+Shift+A';
     async function openFile(selected: File | undefined) {

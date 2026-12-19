@@ -35,6 +35,8 @@ constant int GDN_NTOK [[function_constant(2)]];
 // output are row y of the window's arrays.  Off: exactly the plain kernel.
 constant bool GDN_ROWS_C [[function_constant(31)]];
 constant bool gdn_rows = is_function_constant_defined(GDN_ROWS_C) && GDN_ROWS_C;
+constant bool GDN_GRP_C [[function_constant(34)]];
+constant bool gdn_grp = is_function_constant_defined(GDN_GRP_C) && GDN_GRP_C;
 
 struct GdnArgs {
     uint h_k;        // 16
@@ -62,6 +64,7 @@ kernel void gdn_step_t(device float* state [[buffer(0)]], device float* hist [[b
                      device float* y [[buffer(10)]], constant GdnArgs& a [[buffer(11)]],
                      device float* hist_out [[buffer(12)]],
                      device const uint* rinfo [[buffer(13), function_constant(gdn_rows)]],
+                     device const uint* ginfo [[buffer(14), function_constant(gdn_grp)]],
                      uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                      ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     constexpr int S = 128;
@@ -75,9 +78,16 @@ kernel void gdn_step_t(device float* state [[buffer(0)]], device float* hist [[b
     const int cb = sg & 3, ib = sg >> 2;
     const int j = 32 * cb + lane, i0 = RPT * ib;
     const float scale = 1.0f / sqrt(float(S));
-    const int row0 = gdn_rows ? int(tg.y) : 0;
-    if (gdn_rows) {
-        const ulong sl = rinfo[8 + 4 * row0], par = rinfo[8 + 4 * row0 + 2];
+    const int grp = int(tg.y);
+    const int row0 = gdn_grp ? int(ginfo[4 * grp + 1]) : (gdn_rows ? int(tg.y) : 0);
+    const int ntok_run = gdn_grp ? int(ginfo[4 * grp + 3]) : GDN_NTOK;
+    if (gdn_grp) {
+        const ulong sl = ginfo[4 * grp + 0], par = ginfo[4 * grp + 2] & 1u;
+        state += sl * rinfo[5];
+        hist_out = hist + (sl * 2 + (1 - par)) * rinfo[6];
+        hist += (sl * 2 + par) * rinfo[6];
+    } else if (gdn_rows) {
+        const ulong sl = rinfo[8 + 4 * row0], par = rinfo[8 + 4 * row0 + 2] & 1u;
         state += sl * rinfo[5];
         hist_out = hist + (sl * 2 + (1 - par)) * rinfo[6];
         hist += (sl * 2 + par) * rinfo[6];
@@ -96,8 +106,8 @@ kernel void gdn_step_t(device float* state [[buffer(0)]], device float* hist [[b
     float st[RPT];
     for (int r = 0; r < RPT; ++r) st[r] = state[((i0 + r) * hv + h) * S + j];
 
-    const int commit_at = a.commit == 1u ? GDN_NTOK : (a.commit >> 8) ? int(a.commit & 0xFFu) : 0;
-    for (int t = 0; t < GDN_NTOK; ++t) {
+    const int commit_at = a.commit == 1u ? ntok_run : (a.commit >> 8) ? int(a.commit & 0xFFu) : 0;
+    for (int t = 0; t < ntok_run; ++t) {
         // conv + SiLU
         const int tr = t + row0;
         float cv = 0.0f;
@@ -174,7 +184,7 @@ kernel void gdn_step_t(device float* state [[buffer(0)]], device float* hist [[b
                 raw[a.plane] = yv * q2s[jj & 7];
                 raw[2 * a.plane] = yv * p4s[jj & 3];
                 raw[3 * a.plane] = (jj & 1) ? yv * 0.00390625f : yv;
-                if (xh16) put_x16(y, a.plane, t * hv * S + h * S + j, jj, yv);
+                if (xh16) put_x16(y, a.plane, tr * hv * S + h * S + j, jj, yv);
                 ys[j] = yv;
             }
         }

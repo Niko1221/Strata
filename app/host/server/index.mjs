@@ -1720,7 +1720,7 @@ async function api(req, res, path, method, url) {
 
   // --- Strata Control: what the installed app runs on, and what it will not do ---------------------
   if (path === '/api/control/status' && method === 'GET') {
-    const engine = control ? await control.engine().catch(e => ({ usable: false, notice: e.message })) : null;
+    const engine = control ? await control.engine({passive: process.platform === 'win32' && bundledEngineSettled}).catch(e => ({ usable: false, notice: e.message })) : null;
     // the first start copies the engine that came with the app (about a minute): say so instead of "no engine"
     if (engine && !engine.usable && !bundledEngineSettled) engine.notice = 'The engine that came with the app is being set up. This takes a minute the first time.';
     const shapeEngines = Array.isArray(engine?.shapes)
