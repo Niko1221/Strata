@@ -6298,6 +6298,15 @@ void NcEngine::reset_state() {
             cudaMemsetAsync(gs.k_conv, 0, (size_t)cfg_.gdp_k_dim() * 3 * 2, g.stream);
             cudaMemsetAsync(gs.v_conv, 0, (size_t)cfg_.gdp_v_dim() * 3 * 2, g.stream);
             cudaMemsetAsync(gs.ssm, 0, (size_t)cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim * sizeof(float), g.stream);
+            if (gs.ssm_hist != nullptr) {
+                // The verify rollback reads this history and it survives a reset, so a rejection in one
+                // request could replay the previous request's final verify state into the trunk.
+                cudaMemsetAsync(gs.q_conv_hist, 0, (size_t)6 * cfg_.gdp_q_dim() * 3 * 2, g.stream);
+                cudaMemsetAsync(gs.k_conv_hist, 0, (size_t)6 * cfg_.gdp_k_dim() * 3 * 2, g.stream);
+                cudaMemsetAsync(gs.v_conv_hist, 0, (size_t)6 * cfg_.gdp_v_dim() * 3 * 2, g.stream);
+                cudaMemsetAsync(gs.ssm_hist, 0, (size_t)6 * cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim *
+                                                      cfg_.gdp_qk_head_dim * sizeof(float), g.stream);
+            }
         }
     }
     if (impl_->mtp.loaded) impl_->mtp.pos = 0;
@@ -6923,6 +6932,10 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
     const bool have_lookup = (impl_->suffix_drafter && opts_.lookup_min_match > 0 && lookup_cap >= 1);
     depth = nc_max_verify_drafts(depth, opts_.max_chunk);   // --chunk 1: 0, plain decode
     int req_depth = depth;
+    // A rejected draft is rolled back from the recorded GDP history, and that history outlives a reset.
+    // Without every layer's buffers there is nothing recorded to roll back to, so no verify may run.
+    const bool hist_ok = std::all_of(impl_->gdp_states.begin(), impl_->gdp_states.end(),
+                                     [](const GdpState& s) { return s.ssm_hist != nullptr; });
     if (opts_.mtp_adaptive && impl_->mtp.loaded && depth > 1) {
         req_depth = std::clamp(impl_->mtp_eff_depth, 0, depth);
         if (req_depth == 0) {
@@ -6932,7 +6945,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
             }
         }
     }
-    if ((!impl_->mtp.loaded || req_depth <= 0) && !have_lookup) {
+    if ((!hist_ok || !impl_->mtp.loaded || req_depth <= 0) && !have_lookup) {
         int nxt = 0;
         if (sp) {
             std::vector<float> lg;
@@ -6969,7 +6982,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
     }
 
     if (!used_lookup) {
-        if (!impl_->mtp.loaded || req_depth <= 0) {
+        if (!hist_ok || !impl_->mtp.loaded || req_depth <= 0) {
             int nxt = 0;
             if (sp) {
                 std::vector<float> lg;
