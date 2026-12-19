@@ -2319,6 +2319,19 @@ def active_control(root: Path) -> dict | None:
         return None
 
 
+def installed_control_version(ctx: Context) -> str | None:
+    """Use the newer of the running Control and the cached update pointer (#10122)."""
+    cached = (active_control(ctx.components) or {}).get("version")
+    running = ec.runtime_version()
+    if not cached or not running:
+        return cached or running
+    try:
+        return max((cached, running), key=feedmod.version_key)
+    except feedmod.FeedError:
+        # Preserve the cached value and its existing validation when either version cannot be ordered.
+        return cached
+
+
 def source_tree_version(root: Path | None = None) -> str | None:
     """The version of a source checkout (it has no VERSION file): the project version in its CMakeLists.txt, the same rule `strata --version` uses.
     Used only to PRINT what a checkout runs (`update --check` said `Control  ?: available`); the decision to stage a Control copy does not use it."""
@@ -2333,7 +2346,7 @@ def source_tree_version(root: Path | None = None) -> str | None:
 def decide_control(feed: feedmod.Feed, ctx: Context, state: State) -> dict:
     here = ctx.hardware["platform"]
     pkg = next((p for p in feed.control if p.platform == here), None)
-    installed = (active_control(ctx.components) or {}).get("version") or ec.runtime_version()
+    installed = installed_control_version(ctx)
     report = {"installed": installed, "offered": pkg.version if pkg else None, "status": "not-in-feed", "download_bytes": 0}
     if pkg is None:
         return report
@@ -2566,7 +2579,7 @@ def _installed_before(name: str, ctx: Context):
         if name == "engine":
             return _engine_view(installed_engine(ctx.components, ctx.hardware)[0])
         if name == "control":
-            return (active_control(ctx.components) or {}).get("version") or ec.runtime_version()
+            return installed_control_version(ctx)
     except Exception:                                   # noqa: BLE001 - reporting only
         pass
     return None
