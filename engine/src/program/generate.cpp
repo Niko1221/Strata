@@ -86,6 +86,7 @@
 #include "strata/core/expert_source.hpp"
 #include "strata/core/foresight_swap.hpp"
 #include "strata/core/pinned.hpp"
+#include "strata/core/session_stream.hpp"
 #include "strata/core/pin_budget.hpp"
 #include "strata/core/uma_cache.hpp"
 #include "strata/core/remote_experts.hpp"
@@ -272,6 +273,45 @@ using DraftReady = DraftControl::Readiness;
 // REVIEW-NV M3: the engine's main card takes the #8211 drafting / batching defaults (a CUDA card of the strata/core/nv8211.hpp table).  Set once at
 // start; false on HIP, Metal and SYCL, which keep the 0.1.75.1 defaults (STRATA_SUFFIX_SHADOW, STRATA_BATCH_WIDE_DF2, STRATA_BATCH_ASYNC_COMMIT,
 // STRATA_SOLO_DF2_DEFER, the pipelined-groups MTP rows and the suffix index; each switch still wins in both directions).
+// The session streaming staging (spec 2026-12-18-session-streaming-design.md §1b): the pinned
+// ring the streaming session-file reader and writer share — allocated once on first use, joined
+// against the background park/checkpoint copies before it stages (an in-flight async copy and a
+// streaming restore never hold the same buffer). The engine binds the CUDA hooks here — the
+// park-async pattern, cudaMallocHost pairs (the hip_compat shim maps the names on the HIP
+// build). A failed allocation, or the STRATA_SESSION_STREAM hatch off, falls to the whole-image
+// path — the hatch's behavior — and the line says which path this process took; the keeper
+// window reads the pinned MiB there, where the cost is born.
+namespace {
+strata::core::SessionStreamStaging* session_stream_staging() {
+    static strata::core::SessionStreamStaging* staging = []() -> strata::core::SessionStreamStaging* {
+        const strata::core::SessionStreamConfig cfg = strata::core::session_stream_config_from_env();
+        if (!cfg.enabled) {
+            std::fprintf(stderr, "strata serve: session streaming off (STRATA_SESSION_STREAM); "
+                                 "session files take the whole-image path\n");
+            return nullptr;
+        }
+        auto* s = new strata::core::SessionStreamStaging();   // lives for the process; the ring is one per engine
+        const strata::core::SessionStreamHooks hooks{
+            +[](void** p, uint64_t n) { return cudaMallocHost(p, static_cast<size_t>(n)) == cudaSuccess; },
+            +[](void* p) { cudaFreeHost(p); },
+            +[] { strata::core::conversation_park_join(); },
+            +[] { strata::core::conversation_checkpoint_join(); },
+        };
+        std::string err;
+        if (!s->allocate(cfg.piece_bytes, cfg.pieces, hooks, err)) {
+            std::fprintf(stderr, "strata serve: %s; session files take the whole-image path\n", err.c_str());
+            delete s;
+            return nullptr;
+        }
+        std::fprintf(stderr, "strata serve: session streaming staging: %d x %llu MiB pinned "
+                             "(STRATA_SESSION_STREAM on)\n",
+                     s->pieces(), static_cast<unsigned long long>(s->piece_bytes() >> 20));
+        return s;
+    }();
+    return staging;
+}
+} // namespace
+
 static bool g_nv8211_main = false;
 #if defined(STRATA_GPU_METAL)
 #include <functional>
