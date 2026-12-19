@@ -6698,18 +6698,20 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
                               bool need_full_logits,
                               std::vector<float>* out_last_logits,
                               int* out_greedy_id,
-                              std::string& err) {
-    return forward_input_impl(token_ids, nullptr, T, need_full_logits, out_last_logits, out_greedy_id, err);
+                              std::string& err,
+                              const std::function<bool(int, int)>& progress_cb) {
+    return forward_input_impl(token_ids, nullptr, T, need_full_logits, out_last_logits, out_greedy_id, err, nullptr, progress_cb);
 }
 
 bool NcEngine::forward_and_sample(const int* token_ids, int T,
                                   float temp, float top_p, float min_p, int top_k,
-                                  uint64_t rng_seed, int* out_id, std::string& err) {
+                                  uint64_t rng_seed, int* out_id, std::string& err,
+                                  const std::function<bool(int, int)>& progress_cb) {
     if (!out_id) { err = "forward_and_sample: out_id is null"; return false; }
     if (temp <= 0.0f) {
-        return forward_tokens(token_ids, T, false, nullptr, out_id, err);
+        return forward_tokens(token_ids, T, false, nullptr, out_id, err, progress_cb);
     }
-    if (!forward_tokens(token_ids, T, true, nullptr, nullptr, err)) return false;
+    if (!forward_tokens(token_ids, T, true, nullptr, nullptr, err, progress_cb)) return false;
 
     auto& gl = impl_->gpus.back();
     NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
@@ -6810,8 +6812,9 @@ bool NcEngine::forward_embeddings_bf16(const uint16_t* emb_bf16, int T,
                                        std::vector<float>* out_last_logits,
                                        int* out_greedy_id,
                                        std::string& err,
-                                       const int* emb_ids) {
-    return forward_input_impl(nullptr, emb_bf16, T, need_full_logits, out_last_logits, out_greedy_id, err, emb_ids);
+                                       const int* emb_ids,
+                                       const std::function<bool(int, int)>& progress_cb) {
+    return forward_input_impl(nullptr, emb_bf16, T, need_full_logits, out_last_logits, out_greedy_id, err, emb_ids, progress_cb);
 }
 
 bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16, int T,
@@ -6819,7 +6822,8 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                                   std::vector<float>* out_last_logits,
                                   int* out_greedy_id,
                                   std::string& err,
-                                  const int* emb_ids) {
+                                  const int* emb_ids,
+                                  const std::function<bool(int, int)>& progress_cb) {
     if (T <= 0) return true;
     // The ids the prefix tracker and active_tokens_ record: the tokens, or the image ids given with embeddings.
     const int* rec_ids = token_ids ? token_ids : emb_ids;
@@ -7145,6 +7149,12 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         done += chunk;
         for (int ci = 0; ci < chunk; ++ci) {
             active_tokens_.push_back(rec_ids ? rec_ids[done - chunk + ci] : -1);
+        }
+
+        if (!is_last_chunk && progress_cb && !progress_cb(done, T)) {
+            NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+            err = "client disconnected during prefill";
+            return false;
         }
 
         if (is_last_chunk) {
